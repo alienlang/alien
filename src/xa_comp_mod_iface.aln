@@ -654,9 +654,7 @@
 (def- xa-trm-impl-head (f)
   (let ((h (xa-trm-impl-hdr-form f)))
     (if (and (pairp h) (pairp (cdr h)))
-      (let* ((tr (car h))
-             (ty0 (nth 1 h))
-             (ty (if (pairp ty0) (car ty0) ty0)))
+      (let* ((tr (car h)) (ty0 (nth 1 h)) (ty (if (pairp ty0) (car ty0) ty0)))
         (if (and (symbolp tr) (not (null tr)) (symbolp ty) (not (null ty)))
           (cons (string-downcase (str tr)) (string-downcase (str ty)))
           nil))
@@ -667,8 +665,7 @@
 (def- xa-trm-lower-method (m trait type)
   (if (and (pairp m) (symbolp (car m)) (xa-asm-proper-list-p m) (pairp (cdr m)) (pairp (cdr (cdr m)))
            (xa-trm-def-head-p (string-downcase (str (car m)))))
-    (let* ((hdr (nth 1 m))
-           (nm (xa-def-hdr-name hdr)))
+    (let* ((hdr (nth 1 m)) (nm (xa-def-hdr-name hdr)))
       (if (null nm)
         nil
         (let* ((lname (sym (xa-trm-impl-fn-name trait type (string-downcase (str nm)))))
@@ -698,8 +695,7 @@
 ;; Collect the method names a `(trait ...)` declaration introduces, so they become interface triggers. Wave-T11
 ;; `:super <spec>` entries contribute no method, and a default `(def lt ...)` method contributes `lt`.
 (def- xa-trm-trait-method-names (ms acc)
-  (let ((mems (xa-trm-trait-members ms nil)))
-    (xa-trm-trait-method-names-loop mems acc)))
+  (let ((mems (xa-trm-trait-members ms nil))) (xa-trm-trait-method-names-loop mems acc)))
 ;; Fold the method names of already `:super`-filtered trait body entries onto `acc`.
 (def- xa-trm-trait-method-names-loop (ms acc)
   (if (null (pairp ms))
@@ -759,8 +755,7 @@
 ;; Check whether a form's head symbol (case-insensitively) matches one of the names in `names`.
 (def- xa-xif-head-in-p (f names)
   (if (and (pairp f) (symbolp (car f)))
-    (let ((hn (string-downcase (str (car f)))))
-      (xa-air-dual-str-mem-p hn names))
+    (let ((hn (string-downcase (str (car f))))) (xa-air-dual-str-mem-p hn names))
     nil))
 ;; Filter a list of top-level forms down to those whose head symbol appears in `names`.
 (def- xa-xif-pick (forms names acc)
@@ -785,10 +780,7 @@
     (t (xa-xif-param-count (cdr ps) (+ n 1)))))
 ;; Test syntactically whether any parameter in `ps` carries a type annotation `(param type ...)`.
 (def- xa-xif-params-typed-p (ps)
-  (cond
-    ((null (pairp ps)) nil)
-    ((pairp (car ps)) t)
-    (t (xa-xif-params-typed-p (cdr ps)))))
+  (cond ((null (pairp ps)) nil) ((pairp (car ps)) t) (t (xa-xif-params-typed-p (cdr ps)))))
 ;; True for the head of a Wave-T9B/T21 length-indexed packed vector type (`(f64-vec N)` .. `(u8-vec N)`), including
 ;; its `!`-unique and `&`-borrowed spellings. The plain `(vec T N)` form is headed by `vec`.
 (def- xa-xif-lenvec-head-p (hs)
@@ -851,8 +843,7 @@
 (def- xa-xif-raw-has-fn-eff-p (stk)
   (if (null stk)
     nil
-    (let ((x (car stk))
-          (rem (cdr stk)))
+    (let ((x (car stk)) (rem (cdr stk)))
       (cond
         ((and (pairp x) (symbolp (car x)) (equal (string-downcase (str (car x))) "fn") (pairp (cdr x))
               (pairp (cdr (cdr x))) (pairp (cdr (cdr (cdr x))))
@@ -880,11 +871,9 @@
 (def- xa-xif-body-mv-count-stk (stk)
   (if (null stk)
     1
-    (let ((e (car stk))
-          (rem (cdr stk)))
+    (let ((e (car stk)) (rem (cdr stk)))
       (if (and (pairp e) (symbolp (car e)))
-        (let ((hn (string-downcase (str (car e))))
-              (args (cdr e)))
+        (let ((hn (string-downcase (str (car e)))) (args (cdr e)))
           (cond
             ((equal hn "values") (let ((n (xa-list-len args))) (if (> n 1) n (xa-xif-body-mv-count-stk rem))))
             ((or (equal hn "progn") (equal hn "with-arena"))
@@ -906,13 +895,10 @@
         (xa-xif-body-mv-count-stk rem)))))
 ;; Infer a static multi-value return count (> 1) from an untyped function body's tail expression, or 1 if scalar/unknown.
 (def- xa-xif-body-mv-count (body)
-  (let ((e (xa-xif-last-form body)))
-    (if (null e) 1 (xa-xif-body-mv-count-stk (list e)))))
+  (let ((e (xa-xif-last-form body))) (if (null e) 1 (xa-xif-body-mv-count-stk (list e)))))
 ;; Canonicalizes one compound linear length AST via `xa-vlin-parse` and `xa-vlin-fmt-user` into grammar-valid user AST.
 (def- xa-xif-canon-vlin-slot (expr)
-  (let* ((slot (xa-vlin-parse expr))
-         (txt (xa-vlin-fmt-user slot))
-         (fs (xa-std-parse-lisp txt)))
+  (let* ((slot (xa-vlin-parse expr)) (txt (xa-vlin-fmt-user slot)) (fs (xa-std-parse-lisp txt)))
     (if (pairp fs) (car fs) expr)))
 ;; Canonicalizes compound linear lengths across a list of raw type expressions, keeping non-tail recursion mutual.
 (def- xa-xif-canon-vlin-list (xs acc)
@@ -929,14 +915,12 @@
          ((null (and (pairp it) (xa-asm-proper-list-p it) (pairp (cdr it))))
           (xa-xif-canon-vlin-rec (cdr items) (cons it acc)))
          ((pairp (cdr (cdr it)))
-          (let* ((fty (nth 2 it))
-                 (bad (xa-xao-t21-direct-vlin-len fty)))
+          (let* ((fty (nth 2 it)) (bad (xa-xao-t21-direct-vlin-len fty)))
             (if (not (null bad))
               (error (cat "Type error: record field length " (cat (xa-std-format-sexp bad) " must be a length variable or a literal")))
               (xa-xif-canon-vlin-rec (cdr items) (cons (list (nth 0 it) (nth 1 it) (xa-xif-canon-vlin-raw1 fty)) acc)))))
          (t
-          (let* ((fty (nth 1 it))
-                 (bad (xa-xao-t21-direct-vlin-len fty)))
+          (let* ((fty (nth 1 it)) (bad (xa-xao-t21-direct-vlin-len fty)))
             (if (not (null bad))
               (error (cat "Type error: record field length " (cat (xa-std-format-sexp bad) " must be a length variable or a literal")))
               (xa-xif-canon-vlin-rec (cdr items) (cons (list (nth 0 it) (xa-xif-canon-vlin-raw1 fty)) acc))))))))))
@@ -957,12 +941,10 @@
       (cond
         ((equal hs "quote") ty)
         ((and (xa-xao-t21-vec-head-p hs) (equal (xa-list-len ty) 3))
-         (let ((et (xa-xif-canon-vlin-raw1 (nth 1 ty)))
-               (l0 (nth 2 ty)))
+         (let ((et (xa-xif-canon-vlin-raw1 (nth 1 ty))) (l0 (nth 2 ty)))
            (list (car ty) et (if (pairp l0) (xa-xif-canon-vlin-slot l0) l0))))
         ((and (xa-xao-t21-lenvec-head-p hs) (equal (xa-list-len ty) 2))
-         (let ((l0 (nth 1 ty)))
-           (list (car ty) (if (pairp l0) (xa-xif-canon-vlin-slot l0) l0))))
+         (let ((l0 (nth 1 ty))) (list (car ty) (if (pairp l0) (xa-xif-canon-vlin-slot l0) l0))))
         ((xa-xao-t21-rec-head-p hs) (cons (car ty) (xa-xif-canon-vlin-rec (cdr ty) nil)))
         ((and (equal hs "fn") (pairp (cdr ty)) (pairp (cdr (cdr ty))))
          (let ((ps (if (xa-asm-proper-list-p (nth 1 ty)) (xa-xif-canon-vlin-list (nth 1 ty) nil) (nth 1 ty)))
@@ -1082,12 +1064,10 @@
     ((null defs) (list acc seen t21p))
     ((null (xa-xif-def-shape-ok-p (car defs))) (xa-xif-sig-lines-t21 (cdr defs) stypes isgen seen acc t21p))
     (t
-     (let* ((f (car defs))
-            (nm (string-downcase (str (xa-def-hdr-name (nth 1 f))))))
+     (let* ((f (car defs)) (nm (string-downcase (str (xa-def-hdr-name (nth 1 f))))))
        (if (xa-sb-get nm seen)
          (xa-xif-sig-lines-t21 (cdr defs) stypes isgen seen acc t21p)
-         (let ((pr (xa-xif-sig-line-pair f stypes isgen))
-               (seen1 (xa-sb-put nm t seen)))
+         (let ((pr (xa-xif-sig-line-pair f stypes isgen)) (seen1 (xa-sb-put nm t seen)))
            (if (null pr)
              (xa-xif-sig-lines-t21 (cdr defs) stypes isgen seen1 acc t21p)
              (xa-xif-sig-lines-t21 (cdr defs) stypes isgen seen1 (cons (car pr) acc)
@@ -1131,8 +1111,7 @@
 (def- xa-xif-slash-mod-triggers (names seen acc)
   (if (null names)
     acc
-    (let* ((nm (car names))
-           (sl (string-find nm "/" 0)))
+    (let* ((nm (car names)) (sl (string-find nm "/" 0)))
       (if (and (> sl 0) (null (xa-avl-get (sub nm 0 sl) seen)))
         (let ((mp (sub nm 0 sl)))
           (xa-xif-slash-mod-triggers (cdr names) (xa-avl-put mp t seen) (cons (cat "mod:" mp) acc)))
@@ -1159,8 +1138,7 @@
       (cond
         ((or (equal hn "def") (equal hn "defun"))
          (if (and (pairp (cdr f)) (pairp (cdr (cdr f))) (pairp (cdr (cdr (cdr f)))))
-           (let* ((tail (cdr (cdr (cdr f))))
-                  (sig (xa-split-defun-sig tail)))
+           (let* ((tail (cdr (cdr (cdr f)))) (sig (xa-split-defun-sig tail)))
              (cond
                ((and (car sig) (nth 2 sig)) (list (car f) (nth 1 f) (nth 2 f) '-> (nth 1 sig) (nth 3 sig) nil))
                ((car sig) (list (car f) (nth 1 f) (nth 2 f) '-> (nth 1 sig) nil))
@@ -1198,8 +1176,7 @@
 (def- xa-xif-collect-type-syms (stk acc)
   (if (null stk)
     acc
-    (let ((x (car stk))
-          (rem (cdr stk)))
+    (let ((x (car stk)) (rem (cdr stk)))
       (cond
         ((symbolp x) (xa-xif-collect-type-syms rem (if (null x) acc (xa-avl-put (string-downcase (str x)) t acc))))
         ((pairp x) (xa-xif-collect-type-syms (cons (car x) (cons (cdr x) rem)) acc))
@@ -1361,8 +1338,7 @@
 (def- xa-xif-record-xu (name pu mod)
   (let ((umask (xa-xao-pu-mask pu 0 0)))
     (if (> umask 0)
-      (let* ((k (cat " ?xu " (string-downcase name)))
-             (nglobs (xa-sb-put k umask (xa-cmod-xcmglobs mod))))
+      (let* ((k (cat " ?xu " (string-downcase name))) (nglobs (xa-sb-put k umask (xa-cmod-xcmglobs mod))))
         (xa-cmod-upd mod :globs nglobs))
       mod)))
 ;; Check whether any raw type expression in worklist `stk` uses a parameterized container or generic type.
@@ -1373,8 +1349,7 @@
 (def- xa-xif-raw-has-param-p (stk stypes)
   (if (null stk)
     nil
-    (let ((x (car stk))
-          (rem (cdr stk)))
+    (let ((x (car stk)) (rem (cdr stk)))
       (cond
         ((xa-bor-type-p x) t)
         ((and (pairp x) (symbolp (car x)) (pairp (cdr x)))
@@ -1540,8 +1515,7 @@
 ;; Stubs are applied after the unit's own scan, but a generic/parameterized sibling stub must turn on `" ?has_gen"`
 ;; BEFORE it, so own functions record their raw `" ?gfn:"` signatures (and explicit `-> any` stays `any`).
 (def- xa-xif-pre-mark-gen (items ifm mod)
-  (let* ((tt (xa-cmod-typtbl mod))
-         (st (if (null tt) nil (car (cdr tt)))))
+  (let* ((tt (xa-cmod-typtbl mod)) (st (if (null tt) nil (car (cdr tt)))))
     (cond
       ((and (not (null st)) (xa-sb-has-p " ?has_gen" st)) mod)
       ((xa-xif-sigs-need-gen-p items ifm st) (xa-scan-pre-mark-gen mod))
@@ -1572,22 +1546,13 @@
 (def- xa-uxd-ws-p ((ch i64)) -> bool (or (equal ch 32) (equal ch 9) (equal ch 13)))
 ;; Advance an index past leading horizontal whitespace in a daemon manifest line.
 (def- xa-uxd-skip-ws-l ((s str) (i i64) (end i64)) -> i64
-  (cond
-    ((>= i end) i)
-    ((xa-uxd-ws-p (char-code-at s i)) (xa-uxd-skip-ws-l s (+ i 1) end))
-    (t i)))
+  (cond ((>= i end) i) ((xa-uxd-ws-p (char-code-at s i)) (xa-uxd-skip-ws-l s (+ i 1) end)) (t i)))
 ;; Trim trailing horizontal whitespace from a daemon manifest line.
 (def- xa-uxd-trim-ws-r ((s str) (l0 i64) (i i64)) -> i64
-  (cond
-    ((<= i l0) i)
-    ((xa-uxd-ws-p (char-code-at s (- i 1))) (xa-uxd-trim-ws-r s l0 (- i 1)))
-    (t i)))
+  (cond ((<= i l0) i) ((xa-uxd-ws-p (char-code-at s (- i 1))) (xa-uxd-trim-ws-r s l0 (- i 1))) (t i)))
 ;; Join a base directory and relative file path for daemon manifest resolution.
 (def- xa-uxd-join-path ((dir str) (rel str)) -> str
-  (cond
-    ((equal dir ".") rel)
-    ((equal dir "/") (cat "/" rel))
-    (t (cat dir (cat "/" rel)))))
+  (cond ((equal dir ".") rel) ((equal dir "/") (cat "/" rel)) (t (cat dir (cat "/" rel)))))
 ;; Check via `sys-stat` whether a path exists and is a regular file (rejects directories, FIFOs, sockets, and devices).
 (def- xa-uxd-regfile-p (p) !fs-ro (let ((st (sys-stat p))) (and (pairp st) (fx= (fxand (nth 2 st) 61440) 32768))))
 ;; Parse a newline-delimited manifest file (ignoring comments/blanks) and parse all referenced `.aln` source files.
@@ -1611,14 +1576,12 @@
 (def- xa-uxd-read-manifest (mpath cwd) !fs-ro
   (if (null (xa-uxd-regfile-p mpath))
     (cons nil (cat "manifest file not found: " mpath))
-    (let ((text (read-file mpath)))
-      (xa-uxd-man-loop text 0 (len text) cwd nil))))
+    (let ((text (read-file mpath))) (xa-uxd-man-loop text 0 (len text) cwd nil))))
 ;; Replace CR/LF bytes with spaces so daemon protocol replies remain single-line framed.
 (def- xa-uxd-one-line-loop ((s str) (i i64) (n i64) (acc xa-comp-str-list)) -> str
   (if (>= i n)
     (xa-join-rev acc)
-    (let* ((c (char-code-at s i))
-           (p (if (or (equal c 10) (equal c 13)) " " (sub s i (+ i 1)))))
+    (let* ((c (char-code-at s i)) (p (if (or (equal c 10) (equal c 13)) " " (sub s i (+ i 1)))))
       (xa-uxd-one-line-loop s (+ i 1) n (cons p acc)))))
 ;; Sanitize an arbitrary message string into a single-line daemon response.
 (def- xa-uxd-one-line ((s str)) -> str (xa-uxd-one-line-loop s 0 (len s) nil))
@@ -1628,10 +1591,7 @@
 (def- xa-uxd-eval-cap-safe-p ((c str)) -> bool (or (equal c "") (equal c "none")))
 ;; Verify every comma-separated capability token in a daemon eval request is safe (`none`).
 (def- xa-uxd-eval-caps-list-ok-p ((xs xa-comp-str-list)) -> bool
-  (cond
-    ((null xs) t)
-    ((xa-uxd-eval-cap-safe-p (car xs)) (xa-uxd-eval-caps-list-ok-p (cdr xs)))
-    (t nil)))
+  (cond ((null xs) t) ((xa-uxd-eval-cap-safe-p (car xs)) (xa-uxd-eval-caps-list-ok-p (cdr xs))) (t nil)))
 ;; Reject any daemon `(eval ...)` request asking for capabilities beyond `none`.
 (def- xa-uxd-eval-caps-ok-p (caps)
   (cond
@@ -1649,15 +1609,12 @@
       ((or (and (not (equal rlen 13)) (not (equal rlen 14))) (not (equal (nth 11 req) fingerprint)))
        (cons nil "bad compile request or compiler identity mismatch"))
       (t
-       (let* ((src-path (nth 1 req))
-              (out-path (nth 2 req))
-              (is-man (nth 9 req)))
+       (let* ((src-path (nth 1 req)) (out-path (nth 2 req)) (is-man (nth 9 req)))
          (cond
            ((or (null (xa-uxd-absolute-path-p src-path)) (null (xa-uxd-absolute-path-p out-path))
               (null (xa-uxd-absolute-path-p (nth 12 req))))
             (cons nil "bad compile paths"))
-           ((let ((st (sys-lstat out-path)))
-              (and (pairp st) (not (fx= (fxand (nth 2 st) 61440) 32768))))
+           ((let ((st (sys-lstat out-path))) (and (pairp st) (not (fx= (fxand (nth 2 st) 61440) 32768))))
             (cons nil "refusing symlink or non-regular output path"))
            (is-man (xa-uxd-read-manifest src-path (nth 12 req)))
            ((null (xa-uxd-regfile-p src-path)) (cons nil "file not found"))
@@ -1760,8 +1717,7 @@
       (let ((parsed (at pres 1)))
         (if (not (and (pairp (car parsed)) (null (cdr parsed)) (eq (car (car parsed)) 'compile-v2)))
           (cons nil "bad compile request")
-          (let* ((req (car parsed))
-                 (rres (xa-try (lambda () (xa-uxd-read-compile-req req fingerprint)))))
+          (let* ((req (car parsed)) (rres (xa-try (lambda () (xa-uxd-read-compile-req req fingerprint)))))
             (cond
               ((not (equal (at rres 0) 'ok)) (cons nil (xa-uxd-err-text (at rres 1))))
               ((null (car (at rres 1))) (cons nil (cdr (at rres 1))))
@@ -1810,8 +1766,7 @@
 ;; Warm compiler daemon (`alien --daemon-start`): listens on `sock-path` and serves AIR x86-64 compiles, evals and
 ;; control requests.
 (def xa-unix-daemon-serve-air (sock-path) (!exec !net !try !fs !jit)
-  (let* ((fingerprint (xa-uxd-self-fingerprint))
-         (lfd (unix-listen sock-path)))
+  (let* ((fingerprint (xa-uxd-self-fingerprint)) (lfd (unix-listen sock-path)))
     (if (null lfd) (error (cat "unix-listen failed: " sock-path)) (xa-uxd-loop-air lfd sock-path fingerprint))))
 
 ;;; --- Live Compiler IR Exporter for Lean 4 Certified Validator ---
@@ -1822,10 +1777,7 @@
 (def- xa-lean-nat (n) (if (and (numberp n) (>= n 0)) (str n) "999"))
 ;; Format a signed integer as a Lean 4 `Int` literal (parenthesizing negatives; invalid values emit out-of-range sentinel).
 (def- xa-lean-int (n)
-  (cond
-    ((null (numberp n)) "18446744073709551616")
-    ((< n 0) (xa-cat3 "(" (str n) ")"))
-    (t (str n))))
+  (cond ((null (numberp n)) "18446744073709551616") ((< n 0) (xa-cat3 "(" (str n) ")")) (t (str n))))
 ;; Emit a `.invalidOp` Lean 4 `RawEncCheck` record so unrecognized/unresolved IR opcodes fail verification closed.
 (def- xa-lean-push-invalid (op acc) (cons (cat ".invalidOp " (xa-lean-nat op)) acc))
 ;; Emit a `.branchRel` Lean 4 `RawEncCheck` with the resolved 32-bit PC-relative displacement.
@@ -1971,8 +1923,7 @@
   (if (fx>= i n)
     (if (null acc)
       (xa-cat3 "\"" s "\"")
-      (let ((tail (if (fx< start n) (cons (sub s start n) acc) acc)))
-        (xa-join-rev (cons "\"" tail))))
+      (let ((tail (if (fx< start n) (cons (sub s start n) acc) acc))) (xa-join-rev (cons "\"" tail))))
     (let* ((c (char-code-at s i))
            (esc (case c (92 "\\\\") (34 "\\\"") (10 "\\n") (13 "\\r") (9 "\\t") (else nil))))
       (if (null esc)
@@ -2000,22 +1951,18 @@
 (def- xa-ir-sexp-inst (ins)
   (let ((op (car ins)))
     (if (fx= op 48)
-      (let* ((arg (nth 1 ins))
-             (n (cond ((stringp arg) (len arg)) ((numberp arg) arg) (t 0))))
+      (let* ((arg (nth 1 ins)) (n (cond ((stringp arg) (len arg)) ((numberp arg) arg) (t 0))))
         (xa-cat3 "(48 " (str n) ")\n"))
       (let ((args (cdr ins)))
         (if (null args)
           (xa-cat3 "(" (str op) ")\n")
-          (let* ((a0 (xa-ir-sexp-arg (car args)))
-                 (r1 (cdr args)))
+          (let* ((a0 (xa-ir-sexp-arg (car args))) (r1 (cdr args)))
             (if (null r1)
               (xa-cat5 "(" (str op) " " a0 ")\n")
-              (let* ((a1 (xa-ir-sexp-arg (car r1)))
-                     (r2 (cdr r1)))
+              (let* ((a1 (xa-ir-sexp-arg (car r1))) (r2 (cdr r1)))
                 (if (null r2)
                   (xa-cat4 (xa-cat4 "(" (str op) " " a0) " " a1 ")\n")
-                  (let* ((a2 (xa-ir-sexp-arg (car r2)))
-                         (r3 (cdr r2)))
+                  (let* ((a2 (xa-ir-sexp-arg (car r2))) (r3 (cdr r2)))
                     (if (null r3)
                       (xa-cat4 (xa-cat4 "(" (str op) " " a0) (xa-cat3 " " a1 " ") a2 ")\n")
                       (xa-ir-sexp-args-loop args (cons (str op) (cons "(" nil))))))))))))))
@@ -2030,9 +1977,7 @@
 (def xa-assemble-raw-ir-elf (codeinsts) (xa-emit-elf-packed codeinsts nil 0))
 ;; Emit GNU assembler (`.s`) text for a raw code-IR instruction list to `out-path`.
 (def xa-emit-raw-ir-gas-to (codeinsts out-path) !fs-rw
-  (let* ((txt (xa-emit-gas codeinsts nil 0))
-         (_ (write-file out-path txt)))
-    "OK"))
+  (let* ((txt (xa-emit-gas codeinsts nil 0)) (_ (write-file out-path txt))) "OK"))
 ;; Return the byte length represented by one encoded assembler chunk (string, negative zero-fill, or packed word).
 (def- xa-enc-chunk-len (ch) (cond ((stringp ch) (len ch)) ((< ch 0) (- 0 ch)) (t (fxshr ch 56))))
 ;; Sum the encoded byte lengths of all chunks produced for a single IR instruction.
@@ -2148,10 +2093,7 @@
 (def xa-xif-abi-field-p (f k) (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) k)))
 ;; Field `(k ...)` of `abi-entry` record `m`, else nil.
 (def- xa-xif-abi-field (m k)
-  (cond
-    ((not (pairp m)) nil)
-    ((xa-xif-abi-field-p (car m) k) (car m))
-    (t (xa-xif-abi-field (cdr m) k))))
+  (cond ((not (pairp m)) nil) ((xa-xif-abi-field-p (car m) k) (car m)) (t (xa-xif-abi-field (cdr m) k))))
 ;; True for an `(abi-entry ...)` record form.
 (def- xa-xif-abi-entry-p (m) (and (pairp m) (symbolp (car m)) (equal (string-downcase (str (car m))) "abi-entry")))
 ;; Record fields of `m` (after the head and the two names) without the `obj` field.
@@ -2238,10 +2180,7 @@
 (def xa-xif-abi-entry-stale-items (items) (if (xa-xif-abi-any-p items) (xa-xif-abi-entry-stale-loop items nil) items))
 ;; True when some item of `items` is an `abi-entry` record.
 (def- xa-xif-abi-any-p (items)
-  (cond
-    ((null items) nil)
-    ((xa-xif-abi-item-p (car items)) t)
-    (t (xa-xif-abi-any-p (cdr items)))))
+  (cond ((null items) nil) ((xa-xif-abi-item-p (car items)) t) (t (xa-xif-abi-any-p (cdr items)))))
 
 ;;; ============================================================================
 ;;; Per-Unit XAO Macro Prelude Slice Extractor (Perf #1)
@@ -2259,8 +2198,7 @@
     ((null stk) nil)
     ((null (pairp (car stk))) (xa-xao-unit-has-import-stk (cdr stk)))
     (t
-     (let ((f (car (car stk)))
-           (rest (cdr (car stk))))
+     (let ((f (car (car stk))) (rest (cdr (car stk))))
        (cond
          ((and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "import")) t)
          ((and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "module") (pairp (cdr f)))

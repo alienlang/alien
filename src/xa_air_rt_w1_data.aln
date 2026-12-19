@@ -36,8 +36,7 @@
        xs
        (let ((fr (car stk)))
          (xa-air-rt-tmpl-subst-loop 0 (car fr) keys vals (cons xs (cdr fr)) (cdr stk)))))
-    ((null xs)
-     (xa-air-rt-tmpl-subst-loop 1 (reverse acc) keys vals nil stk))
+    ((null xs) (xa-air-rt-tmpl-subst-loop 1 (reverse acc) keys vals nil stk))
     ((not (pairp xs))
      (let* ((hit (if (symbolp xs) (xa-air-rt-tmpl-lookup xs keys vals) nil))
             (tail (if (null hit) xs (cdr hit))))
@@ -50,8 +49,7 @@
             (if (null hit)
               (xa-air-rt-tmpl-subst-loop 0 tl keys vals (cons h acc) stk)
               (xa-air-rt-tmpl-subst-loop 0 tl keys vals (xa-air-rt-tmpl-rev-push (cdr hit) acc) stk))))
-         ((pairp h)
-          (xa-air-rt-tmpl-subst-loop 0 h keys vals nil (cons (cons tl acc) stk)))
+         ((pairp h) (xa-air-rt-tmpl-subst-loop 0 h keys vals nil (cons (cons tl acc) stk)))
          ((symbolp h)
           (let ((hit (xa-air-rt-tmpl-lookup h keys vals)))
             (xa-air-rt-tmpl-subst-loop 0 tl keys vals (cons (if (null hit) h (cdr hit)) acc) stk)))
@@ -62,9 +60,7 @@
 (def xa-air-rt-tmpl-subst (tmpl keys vals)
   (cond
     ((pairp tmpl) (xa-air-rt-tmpl-subst-loop 0 tmpl keys vals nil nil))
-    ((symbolp tmpl)
-     (let ((hit (xa-air-rt-tmpl-lookup tmpl keys vals)))
-       (if (null hit) tmpl (cdr hit))))
+    ((symbolp tmpl) (let ((hit (xa-air-rt-tmpl-lookup tmpl keys vals))) (if (null hit) tmpl (cdr hit))))
     (t tmpl)))
 
 ;; Parse S-expression template string `s` and instantiate space-separated key symbols in `ks` with `vals` (0 static .bss).
@@ -72,20 +68,16 @@
   (xa-air-rt-tmpl-subst (car (xa-std-parse-lisp s)) (xa-std-parse-lisp ks) vals))
 
 ;; Direct 1-hole template substitution avoiding `(list ...)` allocation at the call site.
-(def xa-air-rt-tmpl-s1 (tmpl k0 v0)
-  (xa-air-rt-tmpl-subst tmpl (cons k0 nil) (cons v0 nil)))
+(def xa-air-rt-tmpl-s1 (tmpl k0 v0) (xa-air-rt-tmpl-subst tmpl (cons k0 nil) (cons v0 nil)))
 
 ;; Direct 2-hole template substitution avoiding `(list ...)` allocation at the call site.
-(def xa-air-rt-tmpl-s2 (tmpl keys v0 v1)
-  (xa-air-rt-tmpl-subst tmpl keys (list v0 v1)))
+(def xa-air-rt-tmpl-s2 (tmpl keys v0 v1) (xa-air-rt-tmpl-subst tmpl keys (list v0 v1)))
 
 ;; Direct 3-hole template substitution avoiding `(list ...)` allocation at the call site.
-(def xa-air-rt-tmpl-s3 (tmpl keys v0 v1 v2)
-  (xa-air-rt-tmpl-subst tmpl keys (list v0 v1 v2)))
+(def xa-air-rt-tmpl-s3 (tmpl keys v0 v1 v2) (xa-air-rt-tmpl-subst tmpl keys (list v0 v1 v2)))
 
 ;; Direct 4-hole template substitution avoiding `(list ...)` allocation at the call site.
-(def xa-air-rt-tmpl-s4 (tmpl keys v0 v1 v2 v3)
-  (xa-air-rt-tmpl-subst tmpl keys (list v0 v1 v2 v3)))
+(def xa-air-rt-tmpl-s4 (tmpl keys v0 v1 v2 v3) (xa-air-rt-tmpl-subst tmpl keys (list v0 v1 v2 v3)))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Stage-0 Static Table Builders (pure tail-recursive helpers)
@@ -99,8 +91,7 @@
     (xa-air-rt-w1d-byte-strs-rev (- b 1)
       (cons 16 (cons 24
         (xa-air-rt-w1d-rep-rev 0 6
-          (cons 1 (xa-air-rt-w1d-rep-rev 0 7
-            (cons b (xa-air-rt-w1d-rep-rev 0 7 acc))))))))))
+          (cons 1 (xa-air-rt-w1d-rep-rev 0 7 (cons b (xa-air-rt-w1d-rep-rev 0 7 acc))))))))))
 
 ;; Tail-recursively encodes 32-bit unsigned integers into reversed little-endian bytes for static tables.
 (def- xa-air-rt-w1d-u32s-to-le-rev (xs acc)
@@ -111,12 +102,10 @@
            (b1 (fxand (fxshr w 8) 255))
            (b2 (fxand (fxshr w 16) 255))
            (b3 (fxand (fxshr w 24) 255)))
-      (xa-air-rt-w1d-u32s-to-le-rev (cdr xs)
-        (cons b3 (cons b2 (cons b1 (cons b0 acc))))))))
+      (xa-air-rt-w1d-u32s-to-le-rev (cdr xs) (cons b3 (cons b2 (cons b1 (cons b0 acc))))))))
 
 ;; Serializes a list of 32-bit unsigned constants (SHA-256 H0 and K) to little-endian raw data bytes.
-(def xa-air-rt-w1d-u32s-to-le (xs)
-  (reverse (xa-air-rt-w1d-u32s-to-le-rev xs nil)))
+(def xa-air-rt-w1d-u32s-to-le (xs) (reverse (xa-air-rt-w1d-u32s-to-le-rev xs nil)))
 
 ;; Single bit-loop computing one entry of the Castagnoli CRC32C (0x82F63B78) lookup table.
 (def- xa-air-rt-w1d-crc32c-bits (c k)
@@ -136,8 +125,7 @@
 (def- xa-air-rt-w1d-crc32c-next (t0 prev i out)
   (if (fx>= i 256)
     out
-    (let* ((p (i64-vec-ref prev i))
-           (nx (fxxor (i64-vec-ref t0 (fxand p 255)) (fxshr p 8))))
+    (let* ((p (i64-vec-ref prev i)) (nx (fxxor (i64-vec-ref t0 (fxand p 255)) (fxshr p 8))))
       (xa-air-rt-w1d-crc32c-next t0 prev (fx+ i 1) (i64-vec-set out i nx)))))
 
 ;; Appends 256 u32 entries of one CRC32C table in little-endian order onto reversed byte list acc.
@@ -183,8 +171,7 @@
     (xa-air-rt-w1d-mask8-bytes-loop (fx+ m 1) (xa-air-rt-w1d-mask8-row m 0 0 acc))))
 
 ;; Returns the 2048-byte static LUT rt_d_mask8_idx mapping each 8-bit mask to 8 packed lane indices.
-(def xa-air-rt-w1d-mask8-bytes ()
-  (xa-air-rt-w1d-mask8-bytes-loop 0 nil))
+(def xa-air-rt-w1d-mask8-bytes () (xa-air-rt-w1d-mask8-bytes-loop 0 nil))
 
 ;; Tail-recursively zero-extends 32-bit constants to 64-bit little-endian bytes in reverse order.
 (def- xa-air-rt-w1d-u32s-to-u64-le-rev (xs acc)
@@ -199,8 +186,7 @@
         (cons 0 (cons 0 (cons 0 (cons 0 (cons b3 (cons b2 (cons b1 (cons b0 acc))))))))))))
 
 ;; Zero-extends SHA-256 round constants to 64-bit little-endian slots for unextended i64 loads.
-(def xa-air-rt-w1d-u32s-to-u64-le (xs)
-  (reverse (xa-air-rt-w1d-u32s-to-u64-le-rev xs nil)))
+(def xa-air-rt-w1d-u32s-to-u64-le (xs) (reverse (xa-air-rt-w1d-u32s-to-u64-le-rev xs nil)))
 
 ;; Generates one unrolled Alien-S v2 SHA-256 compression round, reading bswapped input pairs
 ;; for rounds 0..15 or expanding the message schedule W[t] on the fly for rounds 16..63.
@@ -330,19 +316,15 @@
         (cons b0 (cons b1 (cons b2 (cons b3 (cons 0 (cons 0 (cons 0 (cons 0 acc))))))))))))
 
 ;; Prepends n copies of byte b onto acc.
-(def xa-air-rt-w1d-rep-rev (b n acc)
-  (if (<= n 0) acc (xa-air-rt-w1d-rep-rev b (- n 1) (cons b acc))))
+(def xa-air-rt-w1d-rep-rev (b n acc) (if (<= n 0) acc (xa-air-rt-w1d-rep-rev b (- n 1) (cons b acc))))
 
 ;; Concatenates a list of routine-form lists in order; every shard aggregator uses it to splice its
 ;; per-part `def-` helpers back into one bundle `equal` to the original single quoted list.
-(def xa-air-rt-w1d-concat (parts)
-  (xa-air-rt-w1d-concat-rev (reverse parts) nil))
+(def xa-air-rt-w1d-concat (parts) (xa-air-rt-w1d-concat-rev (reverse parts) nil))
 
 ;; Tail-recursive worker for xa-air-rt-w1d-concat: prepends each part, last to first, onto acc.
 (def xa-air-rt-w1d-concat-rev (rparts acc)
-  (if (null rparts)
-    acc
-    (xa-air-rt-w1d-concat-rev (cdr rparts) (xa-append-fast (car rparts) acc))))
+  (if (null rparts) acc (xa-air-rt-w1d-concat-rev (cdr rparts) (xa-append-fast (car rparts) acc))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Public Export 1: Wave 1 Static Data Forms
@@ -664,8 +646,7 @@
 
 ;; Lazy helper routines keeping compacted part-02 unexpanded until reachable.
 (def- xa-air-rt-w1d-helper-routines-lazy ()
-  (xa-air-rt-w1d-helper-with
-    (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-helper-part-02) 'w2p nil nil)))
+  (xa-air-rt-w1d-helper-with (xa-air-rt-w1n-lazy-list (xa-air-rt-w1d-helper-part-02) 'w2p nil nil)))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Public Export 2: Wave 1 Routines
@@ -769,8 +750,7 @@
             (list (list 'portable ret-form)))))))
 
 ;; Replaces the OFF placeholder of a vector step template with a byte offset.
-(def- xa-air-rt-w1d-x64-subst-off (step off)
-  (xa-air-rt-w1d-x64-subst-sym step 'OFF off))
+(def- xa-air-rt-w1d-x64-subst-off (step off) (xa-air-rt-w1d-x64-subst-sym step 'OFF off))
 
 ;; Replaces symbol `from` with `to` throughout a nested statement template (explicit-stack tree walk).
 (def- xa-air-rt-w1d-x64-subst-sym (form from to)
@@ -782,9 +762,7 @@
 
 ;; Explicit-stack tree rebuild for `xa-air-rt-w1d-x64-subst-sym-list`: each frame is (pending . done-reversed).
 (def- xa-air-rt-w1d-x64-subst-walk (stk from to)
-  (let* ((fr (car stk))
-         (pending (car fr))
-         (done (cdr fr)))
+  (let* ((fr (car stk)) (pending (car fr)) (done (cdr fr)))
     (cond
       ((null pending)
        (let ((built (reverse done)))
@@ -839,8 +817,7 @@
         (cons (list 'routine (car s) ps '-> rets '(attrs noguard) (list 'xa-lazy-rt 'x64-ew s)) acc)))))
 
 ;; Returns the generated x86-64 elementwise kernels (AVX2 and SSE2 variants) eagerly expanded.
-(def- xa-air-rt-w1d-x64-ew-routines ()
-  (xa-air-rt-w1d-x64-ew-loop (xa-air-rt-w1d-x64-ew-specs) nil))
+(def- xa-air-rt-w1d-x64-ew-routines () (xa-air-rt-w1d-x64-ew-loop (xa-air-rt-w1d-x64-ew-specs) nil))
 
 ;; Lazy x86-64 elementwise kernels deferring kernel construction until actually reachable.
 (def- xa-air-rt-w1d-x64-ew-routines-lazy ()
@@ -884,8 +861,7 @@
 ;; Inserts `(aarch64 . S)` right after the `(x86-64 . S)` arm of a `(routine name params -> rets (attrs ...) (impl ...))`
 ;; form, raising if the form does not have that shape or already has an aarch64 arm.
 (def- xa-air-rt-w1d-add-a64-arm (f)
-  (let* ((impl (nth 6 f))
-         (x86 (if (and (pairp impl) (eq (car impl) 'impl)) (nth 1 impl) nil)))
+  (let* ((impl (nth 6 f)) (x86 (if (and (pairp impl) (eq (car impl) 'impl)) (nth 1 impl) nil)))
     (if (not (and (pairp x86) (eq (car x86) 'x86-64) (= (xa-list-len f) 7)
                   (not (xa-air-rt-w1d-has-arm-p (cdr impl) 'aarch64))))
       (error (cat "xa-air-rt-w1d: cannot share the x86-64 arm of " (str (nth 1 f))))
@@ -1701,21 +1677,12 @@
 ;; The f64 beam-block routine bundle with caller-supplied beam-run, beam-search, and code-scan groups (eager or lazy).
 (def- xa-air-rt-w1d-beam-with (br-rs bs-rs cs-rs lazy-p)
   (let* ((rest0 (xa-air-rt-w1d-concat
-                  (list
-                    (xa-air-rt-w1d-beam-sort)
-                    (xa-air-rt-w1d-beam-pub)
-                    (xa-air-rt-w1d-beam-step))))
+                  (list (xa-air-rt-w1d-beam-sort) (xa-air-rt-w1d-beam-pub) (xa-air-rt-w1d-beam-step))))
          (rest1 (if lazy-p
                   (xa-air-rt-w1n-lazy-list rest0 'w2p nil nil)
                   (xa-air-rt-w1n-expand-list rest0 nil (xa-air-rt-w1n-stmpl) nil))))
     (xa-air-rt-w1d-concat
-      (list
-        (xa-air-rt-w1d-beam-core)
-        (xa-air-rt-w1d-beam-merge)
-        br-rs
-        rest1
-        bs-rs
-        cs-rs))))
+      (list (xa-air-rt-w1d-beam-core) (xa-air-rt-w1d-beam-merge) br-rs rest1 bs-rs cs-rs))))
 
 ;; Internal helper assembling Wave 1 Data routines with caller-supplied eager or lazy groups.
 (def- xa-air-rt-w1d-routines-with (hlp-rs map-rs slice-rs vec-rs pvec-rs u8-2d-rs simd-rs bytes-rs beam-rs crypto-rs poly-rs aead-rs tail-rs lazy-p)

@@ -80,10 +80,8 @@
 ;; Part 20 of the Group B HAMT map routine bundle: `rt_b_map_put`, `rt_w1d_fbip_hnode_put_coll`, `rt_w1d_fbip_hnode_put` (3 routines).
 (def- xa-air-rt-w1d-hamt-p20 ()
   '(
-    (routine "rt_b_map_put" ((m val) (k val) (v val)) -> (val)
-      (attrs noguard)
-      (let ((w i64 (val->i64 m)))
-        (if (!= (and w 7) 5) (tailcall "rt_w1d_err_not_map_val"))
+    (routine "rt_b_map_put" ((m val) (k val) (v val)) -> (val) (attrs noguard)
+      (let ((w i64 (val->i64 m))) (if (!= (and w 7) 5) (tailcall "rt_w1d_err_not_map_val"))
         (let ((mp ptr (i64->ptr (- w 5))))
           (if (!= (load i64 mp 0) 6312) (tailcall "rt_w1d_err_not_map_val"))
           (let ((ad i64 (tc-load arena-depth)))
@@ -103,14 +101,12 @@
                 (if (== (val->i64 root) 7)
                   (let* ((cur i64 (hp-get)) (nxt i64 (+ cur 72)))
                     (if (u<= nxt (hl-get))
-                      (progn
-                        (hp-set nxt)
-                        (let ((p0 ptr (i64->ptr cur)))
-                          (store i64 p0 0 6152) (store val p0 8 k) (store val p0 16 v)
-                          (store i64 p0 24 6376) (store i64 p0 32 (zext i64 (loadx i32 bt (and h 31) 4 0)))
-                          (store val p0 40 (i64->val (or cur 1)))
-                          (store i64 p0 48 6312) (store i64 p0 56 1) (store val p0 64 (i64->val (or (+ cur 24) 5)))
-                          (ret (i64->val (or (+ cur 48) 5))))))
+                      (progn (hp-set nxt)
+                        (let ((p0 ptr (i64->ptr cur))) (store i64 p0 0 6152) (store val p0 8 k)
+                          (store val p0 16 v) (store i64 p0 24 6376)
+                          (store i64 p0 32 (zext i64 (loadx i32 bt (and h 31) 4 0)))
+                          (store val p0 40 (i64->val (or cur 1))) (store i64 p0 48 6312) (store i64 p0 56 1)
+                          (store val p0 64 (i64->val (or (+ cur 24) 5))) (ret (i64->val (or (+ cur 48) 5))))))
                     (tailcall "rt_w1d_map_put_empty_slow" h k v)))
                 (let* ((cp ptr (i64->ptr (- (val->i64 root) 5))) (bm i64 (load i64 cp 8))
                        (bit i64 (zext i64 (loadx i32 bt (and h 31) 4 0))) (slot_idx i64 (popcnt (and bm (- bit 1)))))
@@ -121,7 +117,6 @@
                       (if (== (val->i64 (load val (i64->ptr ew) 15)) (val->i64 v))
                         (ret m) (tailcall "rt_w1d_map_put_root_upd" m k v slot_idx))
                       (tailcall "rt_w1d_map_put_root_split" m k v h slot_idx))))))))))
-
     ;; Cold collision-bucket helper for `rt_w1d_fbip_hnode_put` (depth 65), kept out of the hot trie-node frame.
     (routine "rt_w1d_fbip_hnode_put_coll" ((hn val) (k val) (v val) (own_lo i64)) -> (val i64)
       (let* ((hdr i64 (load i64 (i64->ptr (- (val->i64 hn) 5)) 0))
@@ -148,7 +143,6 @@
                   (let ((nhn val (call "rt_w1d_hnode_replace" hn i npr))) (ret nhn 0))))))
           (set! i (+ i 1)))
         (let ((nhn val (call "rt_w1d_hnode_insert_kv" hn ns 4294967296 k v))) (ret nhn 1))))
-
     (routine "rt_w1d_fbip_hnode_put" ((hn val) (h_rem i64) (depth i64) (k val) (v val) (own_lo i64)) -> (val i64)
       (let ((bm i64 (load i64 (i64->ptr (- (val->i64 hn) 5)) 8)))
         (if (!= (shr bm 32) 0) (tailcall "rt_w1d_fbip_hnode_put_coll" hn k v own_lo))
@@ -247,13 +241,10 @@
 
 (def- xa-air-rt-w1d-hamt-part-27 ()
   '(
-    (routine "rt_w1d_hnode_del" ((hn val) ($x7 h_rem depth) (k val))
-      ->
-      (val i64)
+    (routine "rt_w1d_hnode_del" ((hn val) ($x7 h_rem depth) (k val)) -> (val i64)
       ($x9 (bm ($x6 (- (val->i64 hn) 5) 8))
         ($x12 (shr bm 32)
-          ($x8
-            (hdr ($x6 (- (val->i64 hn) 5) 0) ns (shr (- (shr hdr 8) 16) 3) i 0)
+          ($x8 (hdr ($x6 (- (val->i64 hn) 5) 0) ns (shr (- (shr hdr 8) 16) 3) i 0)
             (while (< i ns)
               (let*
                 ((pr val (loadx val (i64->ptr (- (val->i64 hn) 5)) i 8 16))
@@ -265,8 +256,7 @@
                     (let ((nhn val (call "rt_w1d_hnode_remove" hn i 4294967296))) (ret nhn 1)))))
               (set! i (+ i 1)))
             (ret hn 0)))
-        ($x9
-          (bit (zext i64 (loadx i32 (i64->ptr (val->i64 (data "rt_d_bit32"))) (and h_rem 31) 4 0)))
+        ($x9 (bit (zext i64 (loadx i32 (i64->ptr (val->i64 (data "rt_d_bit32"))) (and h_rem 31) 4 0)))
           ($x13 (and bm bit) (ret hn 0))
           (let*
             (($x2 slot_idx (popcnt (and bm (- bit 1))) hdr ($x6 (- (val->i64 hn) 5) 0) ns (shr (- (shr hdr 8) 16) 3))
@@ -275,18 +265,14 @@
             ($x13 (and ew 4)
               (let*
                 ((pk val (load val (i64->ptr ew) 7)) ($x2 pkw (val->i64 pk) kw (val->i64 k) ktg (and kw 7) matched 0))
-                (if (or (== ktg 3) (== ktg 0) (== ktg 7))
-                  ($x15 (== pkw kw) matched 1)
-                  (if
-                    (and (== ktg 2) (!= (tc-load sandbox) 2))
-                    (if (== pkw kw)
-                      (set! matched 1)
+                (if (or (== ktg 3) (== ktg 0) (== ktg 7)) ($x15 (== pkw kw) matched 1)
+                  (if (and (== ktg 2) (!= (tc-load sandbox) 2))
+                    (if (== pkw kw) (set! matched 1)
                       (if (== (and pkw 7) 2)
                         ($x9 (kl ($x6 kw 6))
                         ($x15 (== ($x6 pkw 6) kl) matched (call "rt_w1d_eq_bytes_raw" (+ pkw 14) kl (+ kw 14) kl)))))
                     (set! matched (call "rt_w1d_key_eq_rem" pk k 1025 -1))))
-                ($x11 (== matched 1)
-                  (if (<= ns 1) (ret (nil) 1))
+                ($x11 (== matched 1) (if (<= ns 1) (ret (nil) 1))
                   (if (== ns 2)
                     (let*
                       ((other_idx i64 ($x13 slot_idx 1 0))
@@ -296,11 +282,9 @@
                 (if (== matched 2)
                   (if (== (if (< depth 64) (shr (call "rt_val_hash" pk) depth) 0) h_rem) (call-void "rt_err_depth")))
                 (ret hn 0)))
-            (let-mv ((nc val) (deld i64))
-              (call "rt_w1d_hnode_del" el (shr h_rem 5) (+ depth 5) k)
+            (let-mv ((nc val) (deld i64)) (call "rt_w1d_hnode_del" el (shr h_rem 5) (+ depth 5) k)
               ($x13 deld (ret hn 0))
-              ($x11 (== (val->i64 nc) 7)
-                (if (<= ns 1) (ret (nil) 1))
+              ($x11 (== (val->i64 nc) 7) (if (<= ns 1) (ret (nil) 1))
                 (if (== ns 2)
                   (let*
                     ((other_idx i64 ($x13 slot_idx 1 0))
@@ -309,14 +293,9 @@
                 (let ((nhn val (call "rt_w1d_hnode_remove" hn slot_idx (xor bm bit)))) (ret nhn 1)))
               (if (and (== ns 1) (== (and (val->i64 nc) 7) 1)) (ret nc 1))
               (let ((nhn val (call "rt_w1d_hnode_replace" hn slot_idx nc))) (ret nhn 1)))))))
-    (routine "rt_w1d_map_del_h" ((m val) (h i64) (k val))
-      ->
-      (val)
-      (let
-        ((root val (load val (i64->ptr (- (val->i64 m) 5)) 16)))
-        (let-mv ((nroot val) (deld i64))
-          (call "rt_w1d_hnode_del" root h 0 k)
-          ($x13 deld (ret m))
+    (routine "rt_w1d_map_del_h" ((m val) (h i64) (k val)) -> (val)
+      (let ((root val (load val (i64->ptr (- (val->i64 m) 5)) 16)))
+        (let-mv ((nroot val) (deld i64)) (call "rt_w1d_hnode_del" root h 0 k) ($x13 deld (ret m))
           ($x16 (== (val->i64 nroot) 7) "rt_b_make_map")
           (if (== (and (val->i64 nroot) 7) 1)
             (let*
@@ -325,47 +304,32 @@
                 (cnt i64 ($x6 (- (val->i64 m) 5) 8)))
               (tailcall "rt_w1d_map_alloc" (- cnt 1) wrapped)))
           ($x9 (cnt ($x6 (- (val->i64 m) 5) 8)) (tailcall "rt_w1d_map_alloc" (- cnt 1) nroot)))))
-    (routine "rt_w1d_map_del_slow" ((m val) (k val))
-      ->
-      (val)
+    (routine "rt_w1d_map_del_slow" ((m val) (k val)) -> (val)
       ($x9 (h (call "rt_val_hash" k)) (tailcall "rt_w1d_map_del_h" m h k)))
-    (routine "rt_b_map_del" ((m val) (k val))
-      val
-      (let ((w i64 (val->i64 m)))
-        (if (!= (and w 7) 5) (tailcall "rt_w1d_err_not_map_val"))
+    (routine "rt_b_map_del" ((m val) (k val)) val
+      (let ((w i64 (val->i64 m))) (if (!= (and w 7) 5) (tailcall "rt_w1d_err_not_map_val"))
         (let ((mp ptr (i64->ptr (- w 5))))
           (if (!= (load i64 mp 0) 6312) (tailcall "rt_w1d_err_not_map_val"))
-          (let ((root val (load val mp 16)))
-            (if (== (val->i64 root) 7) (ret m))
+          (let ((root val (load val mp 16))) (if (== (val->i64 root) 7) (ret m))
             ($x8 (kw (val->i64 k) tg (and kw 7) h 0)
-              (if (== tg 3)
-                (set! h ($x6 kw 13))
+              (if (== tg 3) (set! h ($x6 kw 13))
                 (if (or (== tg 0) (== tg 7))
                   ($x8
-                    (seed
-                      (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0)
-                      x
-                      (xor kw seed)
-                      y
-                      (* (xor x (shr x 30)) -4658895280553007687)
-                      z
+                    (seed (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0) x (xor kw seed) y
+                      (* (xor x (shr x 30)) -4658895280553007687) z
                       (* (xor y (shr y 27)) -7723592293110705685))
                     (set! h (xor z (shr z 31))))
                   (if (and (== tg 2) (!= (tc-load sandbox) 2))
-                    ($x9 (slen ($x6 kw 6))
-                      ($x16 (u> slen 16) "rt_w1d_map_del_slow" m k)
+                    ($x9 (slen ($x6 kw 6)) ($x16 (u> slen 16) "rt_w1d_map_del_slow" m k)
                       ($x8
-                        (seed
-                        (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0)
-                        sn
-                        (* (xor seed slen) -1800455987208640293))
+                        (seed (load i64 (i64->ptr (sym-addr "rt_hash_seed")) 0) sn
+                          (* (xor seed slen) -1800455987208640293))
                         (if (u<= (- slen 1) 7)
-                        ($x8
+                          ($x8
                         (wv (shl ($x6 kw 14) (shl (- 8 slen) 3)) a (xor wv seed))
                         (set! h (xor (* a sn) (umulh a sn))))
-                        (if (== slen 0)
-                        (set! h (xor (* seed sn) (umulh seed sn)))
-                        ($x8
+                          (if (== slen 0) (set! h (xor (* seed sn) (umulh seed sn)))
+                            ($x8
                         (a (xor ($x6 kw 14) seed) b (xor (loadx i64 (i64->ptr kw) slen 1 6) sn))
                         (set! h (xor (* a b) (umulh a b))))))))
                     (tailcall "rt_w1d_map_del_slow" m k))))
@@ -374,8 +338,7 @@
                   ($x2 bm (load i64 cp 8)
                     bit
                     (zext i64 (loadx i32 (i64->ptr (val->i64 (data "rt_d_bit32"))) (and h 31) 4 0))))
-                ($x13 (and bm bit) (ret m))
-                (tailcall "rt_w1d_map_del_h" m h k)))))))))
+                ($x13 (and bm bit) (ret m)) (tailcall "rt_w1d_map_del_h" m h k)))))))))
 
 ;; Part 28 of the Group B HAMT map routine bundle assembled by xa-air-rt-w1d-map-routines:
 ;; `rt_w1d_key_rank` .. `rt_w1d_cmp_f64` (4 routines), verbatim in template order.
@@ -439,57 +402,38 @@
 ;; `rt_w1d_hnode_keys` .. `rt_w1d_hnode_merge_into` (6 routines), verbatim in template order.
 (def- xa-air-rt-w1d-hamt-part-34 ()
   '(
-    (routine "rt_w1d_hnode_keys" ((hn val) (acc val))
-      ->
-      (val)
-      (let*
-        ((ns i64 (shr (- (shr ($x6 (- (val->i64 hn) 5) 0) 8) 16) 3)) (cur val acc) (i i64 0))
+    (routine "rt_w1d_hnode_keys" ((hn val) (acc val)) -> (val)
+      (let* ((ns i64 (shr (- (shr ($x6 (- (val->i64 hn) 5) 0) 8) 16) 3)) (cur val acc) (i i64 0))
         (while (< i ns)
-          (let*
-            ((el val (loadx val (i64->ptr (- (val->i64 hn) 5)) i 8 16)) (ew i64 (val->i64 el)))
+          (let* ((el val (loadx val (i64->ptr (- (val->i64 hn) 5)) i 8 16)) (ew i64 (val->i64 el)))
             (if (== (and ew 7) 1)
               (let ((k val (load val (i64->ptr (- ew 1)) 8))) (set! cur (call "rt_b_cons" k cur)))
               (set! cur (call "rt_w1d_hnode_keys" el cur))))
           (set! i (+ i 1)))
         (ret cur)))
-    (routine "rt_w1d_map_keys_raw" ((m val))
-      ->
-      (val)
-      (let
-        ((root val (load val (i64->ptr (- (val->i64 m) 5)) 16)))
-        (if (== (val->i64 root) 7) (ret (nil)))
+    (routine "rt_w1d_map_keys_raw" ((m val)) -> (val)
+      (let ((root val (load val (i64->ptr (- (val->i64 m) 5)) 16))) (if (== (val->i64 root) 7) (ret (nil)))
         (tailcall "rt_w1d_hnode_keys" root (nil))))
-    (routine "rt_b_map_keys" ((m val))
-      ->
-      (val)
-      (let ((w i64 (val->i64 m)))
-        ($x11 (!= (and w 7) 5) (call-void "rt_err_not_map") (ret (nil)))
+    (routine "rt_b_map_keys" ((m val)) -> (val)
+      (let ((w i64 (val->i64 m))) ($x11 (!= (and w 7) 5) (call-void "rt_err_not_map") (ret (nil)))
         ($x11 (!= (load i64 (i64->ptr w) -5) 6312) (call-void "rt_err_not_map") (ret (nil)))
-        ($x9 (cnt (load i64 (i64->ptr w) 3))
-          ($x16 (<= cnt 1) "rt_w1d_map_keys_raw" m)
+        ($x9 (cnt (load i64 (i64->ptr w) 3)) ($x16 (<= cnt 1) "rt_w1d_map_keys_raw" m)
           (let*
-            ((v0 val (call "rt_w1d_alloc_nil_vec" cnt))
-              (v1 val (call "rt_w1d_alloc_nil_vec" cnt))
+            ((v0 val (call "rt_w1d_alloc_nil_vec" cnt)) (v1 val (call "rt_w1d_alloc_nil_vec" cnt))
               (root val (load val (i64->ptr (- (val->i64 m) 5)) 16))
               (_n i64 (call "rt_w1d_hnode_fill_keys" root v0 0)))
             (tailcall "rt_w1d_sort_keys_vec" v0 v1 cnt (nil))))))
-    (routine "rt_b_map_new" ((argc i64) (argv ptr))
-      ->
-      (val)
+    (routine "rt_b_map_new" ((argc i64) (argv ptr)) -> (val)
       ($x12 (and argc 1) (progn (call-void "rt_fatal_str" (data "rt_d_msg_map_odd")) (ret (nil))))
-      (let
-        ((av i64 (ptr->i64 argv)) (acc val (call "rt_b_make_map")) (i i64 0))
+      (let ((av i64 (ptr->i64 argv)) (acc val (call "rt_b_make_map")) (i i64 0))
         (while (< i argc)
           (let
             ((k val (loadx val (i64->ptr av) i 8 0)) (v val (loadx val (i64->ptr av) (+ i 1) 8 0)))
             (set! acc (call "rt_fbip_map_put" acc k v)))
           (set! i (+ i 2)))
         (ret acc)))
-    (routine "rt_b_map_from_pairs" ((pairs val))
-      ->
-      (val)
-      (let
-        ((cur val pairs) (acc val (call "rt_b_make_map")))
+    (routine "rt_b_map_from_pairs" ((pairs val)) -> (val)
+      (let ((cur val pairs) (acc val (call "rt_b_make_map")))
         (while (== (and (val->i64 cur) 7) 1)
           (let*
             ((cp ptr (i64->ptr (- (val->i64 cur) 1))) (pr val (load val cp 8))
@@ -500,14 +444,10 @@
               ((pk val (load val (i64->ptr (- pw 1)) 8)) (pv val (load val (i64->ptr (- pw 1)) 16)))
               ($x10 acc (call "rt_fbip_map_put" acc pk pv) cur tl))))
         (ret acc)))
-    (routine "rt_w1d_hnode_merge_into" ((hn val) (m val))
-      ->
-      (val)
-      (let*
-        ((ns i64 (shr (- (shr ($x6 (- (val->i64 hn) 5) 0) 8) 16) 3)) (acc val m) (i i64 0))
+    (routine "rt_w1d_hnode_merge_into" ((hn val) (m val)) -> (val)
+      (let* ((ns i64 (shr (- (shr ($x6 (- (val->i64 hn) 5) 0) 8) 16) 3)) (acc val m) (i i64 0))
         (while (< i ns)
-          (let*
-            ((el val (loadx val (i64->ptr (- (val->i64 hn) 5)) i 8 16)) (ew i64 (val->i64 el)))
+          (let* ((el val (loadx val (i64->ptr (- (val->i64 hn) 5)) i 8 16)) (ew i64 (val->i64 el)))
             ($x13 (and ew 4)
               (let
                 ((pk val (load val (i64->ptr ew) 7)) (pv val (load val (i64->ptr ew) 15)))
@@ -520,65 +460,46 @@
 ;; `rt_b_map_merge` .. `rt_map_get_str_range` (3 routines), verbatim in template order.
 (def- xa-air-rt-w1d-hamt-part-35 ()
   '(
-    (routine "rt_b_map_merge" ((m1 val) (m2 val))
-      ->
-      (val)
+    (routine "rt_b_map_merge" ((m1 val) (m2 val)) -> (val)
       ($x9 (w1 (val->i64 m1) w2 (val->i64 m2))
         ($x11 (!= (and w1 7) 5) (call-void "rt_err_not_map") (ret (nil)))
         ($x11 (!= ($x6 w1 -5) 6312) (call-void "rt_err_not_map") (ret (nil)))
         ($x11 (!= (and w2 7) 5) (call-void "rt_err_not_map") (ret (nil)))
         ($x11 (!= ($x6 w2 -5) 6312) (call-void "rt_err_not_map") (ret (nil)))
-        (let ((r1 val (load val (i64->ptr w1) 11)))
-          (if (== (val->i64 r1) 7) (ret m2))
-          (let
-            ((r2 val (load val (i64->ptr (val->i64 m2)) 11)))
-            ($x14 (== (val->i64 r2) 7) m1)
+        (let ((r1 val (load val (i64->ptr w1) 11))) (if (== (val->i64 r1) 7) (ret m2))
+          (let ((r2 val (load val (i64->ptr (val->i64 m2)) 11))) ($x14 (== (val->i64 r2) 7) m1)
             (let*
               ((cnt1 i64 ($x6 (val->i64 m1) 3))
                 (acc val (call "rt_w1d_map_alloc" cnt1 r1))
                 (r2b val (load val (i64->ptr (val->i64 m2)) 11)))
               (tailcall "rt_w1d_hnode_merge_into" r2b acc))))))
-    (routine "rt_w1d_slice_eq_range" ((sl val) ($x7 b2 len2))
-      i64
-      ($x9 (sw (val->i64 sl))
-        (if (!= (and sw 7) 5) (ret 0))
-        (let ((sp ptr (i64->ptr (- sw 5))))
-          (if (!= (and (load i64 sp 0) 248) 200) (ret 0))
+    (routine "rt_w1d_slice_eq_range" ((sl val) ($x7 b2 len2)) i64
+      ($x9 (sw (val->i64 sl)) (if (!= (and sw 7) 5) (ret 0))
+        (let ((sp ptr (i64->ptr (- sw 5)))) (if (!= (and (load i64 sp 0) 248) 200) (ret 0))
           (if (!= (load i64 sp 24) len2) (ret 0))
           (let*
             ((bstr val (load val sp 8)) ($x2 off (load i64 sp 16) b1 (+ (+ (- (val->i64 bstr) 2) 16) off)))
-            (if (== b1 b2) (ret 1))
-            (tailcall "rt_w1d_eq_bytes_raw" b1 len2 b2 len2)))))
-    (routine "rt_map_get_str_range" ((m val) (s val) (i val) (j val))
-      val
+            (if (== b1 b2) (ret 1)) (tailcall "rt_w1d_eq_bytes_raw" b1 len2 b2 len2)))))
+    (routine "rt_map_get_str_range" ((m val) (s val) (i val) (j val)) val
       ($x9 (wi (val->i64 i) wj (val->i64 j))
         (if (or (!= (and wi 7) 0) (!= (and wj 7) 0)) (tailcall "rt_prim_oob_val"))
-        ($x8
-          (si (sar wi 3) sj (sar wj 3) ws (val->i64 s) ts (and ws 7) base 0 slen 0)
-          (if (== ts 2)
-            (let ((os i64 (- ws 2))) ($x10 slen (load i64 (i64->ptr os) 8) base (+ os 16)))
-            (if
-              (and (== ts 5) (== (and (load i64 (i64->ptr (- ws 5)) 0) 248) 200))
+        ($x8 (si (sar wi 3) sj (sar wj 3) ws (val->i64 s) ts (and ws 7) base 0 slen 0)
+          (if (== ts 2) (let ((os i64 (- ws 2))) ($x10 slen (load i64 (i64->ptr os) 8) base (+ os 16)))
+            (if (and (== ts 5) (== (and (load i64 (i64->ptr (- ws 5)) 0) 248) 200))
               (let*
                 ((sp ptr (i64->ptr (- ws 5))) (bstr val (load val sp 8)) (off i64 (load i64 sp 16)))
                 ($x10 slen (load i64 sp 24) base (+ (+ (- (val->i64 bstr) 2) 16) off)))
               (tailcall "rt_w1d_err_not_str_val")))
           (if (or (< si 0) (> si sj) (> sj slen)) (tailcall "rt_prim_oob_val"))
-          ($x9 (wm (val->i64 m))
-            (if (!= (and wm 7) 5) (tailcall "rt_w1d_err_not_map_val"))
+          ($x9 (wm (val->i64 m)) (if (!= (and wm 7) 5) (tailcall "rt_w1d_err_not_map_val"))
             ($x16 (!= ($x42 wm) 168) "rt_w1d_err_not_map_val")
-            (let
-              ((cur val (load val (i64->ptr (- wm 5)) 16)))
-              (if (== (val->i64 cur) 7) (ret (nil)))
-              ($x8
-                (rptr (+ base si) rlen (- sj si) h (call "rt_w1d_hash_bytes" rptr rlen))
+            (let ((cur val (load val (i64->ptr (- wm 5)) 16))) (if (== (val->i64 cur) 7) (ret (nil)))
+              ($x8 (rptr (+ base si) rlen (- sj si) h (call "rt_w1d_hash_bytes" rptr rlen))
                 (call-void "rt_w1d_sb_fuel_chk")
                 (while (== 1 1)
-                  (let*
-                    ((cp ptr (i64->ptr (- (val->i64 cur) 5))) (bm i64 (load i64 cp 8)))
+                  (let* ((cp ptr (i64->ptr (- (val->i64 cur) 5))) (bm i64 (load i64 cp 8)))
                     ($x12 (shr bm 32)
-                      ($x8
-                        (hdr (load i64 cp 0) ns (shr (- (shr hdr 8) 16) 3) idx 0)
+                      ($x8 (hdr (load i64 cp 0) ns (shr (- (shr hdr 8) 16) 3) idx 0)
                         (while (< idx ns)
                         (let*
                         ((pr val (loadx val cp idx 8 16)) (pk val (load val (i64->ptr (- (val->i64 pr) 1)) 8)))
@@ -594,23 +515,16 @@
                         ((slot_idx i64 (popcnt (and bm (- bit 1)))) (el val (loadx val cp slot_idx 8 16))
                         (ew i64 (val->i64 el)))
                         (if (== (and ew 7) 1)
-                        (let
-                        ((pk val (load val (i64->ptr (- ew 1)) 8)))
-                        ($x12
-                        (call "rt_w1d_slice_eq_range" pk rptr rlen)
-                        (ret (load val (i64->ptr (- ew 1)) 16))
-                        (ret (nil)))))
+                          (let ((pk val (load val (i64->ptr (- ew 1)) 8)))
+                            ($x12 (call "rt_w1d_slice_eq_range" pk rptr rlen)
+                              (ret (load val (i64->ptr (- ew 1)) 16)) (ret (nil)))))
                         ($x10 cur el h (shr h 5))))))
                 (ret (nil))))))))
-    (routine "rt_w1d_hnode_fold" ((hn val) (fn val) (acc val))
-      ->
-      (val)
-      (let*
-        ((ns i64 (shr (- (shr ($x6 (- (val->i64 hn) 5) 0) 8) 16) 3)) (cur val acc) (i i64 0))
+    (routine "rt_w1d_hnode_fold" ((hn val) (fn val) (acc val)) -> (val)
+      (let* ((ns i64 (shr (- (shr ($x6 (- (val->i64 hn) 5) 0) 8) 16) 3)) (cur val acc) (i i64 0))
         (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ ns 1)))
         (while (< i ns)
-          (let*
-            ((el val (loadx val (i64->ptr (- (val->i64 hn) 5)) i 8 16)) (ew i64 (val->i64 el)))
+          (let* ((el val (loadx val (i64->ptr (- (val->i64 hn) 5)) i 8 16)) (ew i64 (val->i64 el)))
             (if (== (and ew 7) 1)
               (let*
                 ((pp ptr (i64->ptr (- ew 1))) (k val (load val pp 8)) (v val (load val pp 16)))
@@ -618,12 +532,9 @@
               (set! cur (call "rt_w1d_hnode_fold" el fn cur))))
           (set! i (+ i 1)))
         (ret cur)))
-    (routine "rt_b_map_fold" ((fn val) (init val) (m val))
-      ->
-      (val)
+    (routine "rt_b_map_fold" ((fn val) (init val) (m val)) -> (val)
       (if (!= (and (val->i64 fn) 7) 4) (progn (call-void "rt_err_notfn") (ret (nil))))
-      ($x9 (wm (val->i64 m))
-        ($x11 (!= (and wm 7) 5) (call-void "rt_err_not_map") (ret (nil)))
+      ($x9 (wm (val->i64 m)) ($x11 (!= (and wm 7) 5) (call-void "rt_err_not_map") (ret (nil)))
         (let ((mp ptr (i64->ptr (- wm 5))))
           ($x11 (!= (and (load i64 mp 0) 248) 168) (call-void "rt_err_not_map") (ret (nil)))
           (let ((root val (load val mp 16)))

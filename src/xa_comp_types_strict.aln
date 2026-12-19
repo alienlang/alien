@@ -6,8 +6,7 @@
 ;; Binds every unbound unification variable inside expected type `t2` to a fresh unforgeable opaque rigid type
 ;; `("tp" (nil . "#ap:<gid>"))` rather than gradual `any`, so a `--strict-types` `apply` mismatch on a rigid or
 ;; heterogeneous argument never erases the callee's return type into `any` and never collides with user names.
-(def xa-gtyp-absorb-opaque-deep (t2 dyn)
-  (xa-gtyp-absorb-opaque-loop (list t2) (car dyn) (cdr dyn) 0))
+(def xa-gtyp-absorb-opaque-deep (t2 dyn) (xa-gtyp-absorb-opaque-loop (list t2) (car dyn) (cdr dyn) 0))
 
 ;; Worker of `xa-gtyp-absorb-opaque-deep` over a worklist of type terms (bounded by 4x `xa-gtyp-size-lim` nodes).
 (def- xa-gtyp-absorb-opaque-loop (stk subst gid n)
@@ -35,27 +34,21 @@
 ;; Extracts the root user type-parameter name from a rigid `"tp"` identifier (`("a" . "#0#v")` -> `"a"`, `"a"` -> `"a"`),
 ;; so effect-carrying marks in `" ?efftp"` apply to values unpacked from a refined rigid type parameter.
 (def xa-gtyp-tp-root-name (nm)
-  (cond
-    ((pairp nm) (if (stringp (car nm)) (car nm) ""))
-    ((stringp nm) nm)
-    (t "")))
+  (cond ((pairp nm) (if (stringp (car nm)) (car nm) "")) ((stringp nm) nm) (t "")))
 
 ;; True when `t0` names a user struct or ADT in `" ?pidnoms"` whose declared fields transitively carry a typed `(pid M)`.
 (def- xa-gtyp-nom-pid-p (t0 subst)
   (let ((tbl (if (null subst) nil (get subst " ?pidnoms"))))
     (and (not (null tbl))
-      (let ((nm (xa-gtyp-claim-nom-name t0)))
-        (and (not (null nm)) (not (null (get tbl nm))))))))
+      (let ((nm (xa-gtyp-claim-nom-name t0))) (and (not (null nm)) (not (null (get tbl nm))))))))
 
 ;; `st0` with its typed-pid nominal table (`xa-gtyp-pid-noms` over `keys`) stored under `" ?pidnoms"` when non-empty.
 (def xa-gtyp-with-pid-noms (keys st0)
-  (let ((tbl (xa-gtyp-pid-noms keys st0)))
-    (if (null tbl) st0 (put st0 " ?pidnoms" tbl))))
+  (let ((tbl (xa-gtyp-pid-noms keys st0))) (if (null tbl) st0 (put st0 " ?pidnoms" tbl))))
 
 ;; Least-fixpoint table (`name -> t`) of user structs/ADTs whose declared fields transitively carry a typed `(pid M)`.
 (def- xa-gtyp-pid-noms (keys st0)
-  (let ((decls (xa-gtyp-claim-decls keys st0 nil)))
-    (if (null decls) nil (xa-gtyp-pid-fix decls nil))))
+  (let ((decls (xa-gtyp-claim-decls keys st0 nil))) (if (null decls) nil (xa-gtyp-pid-fix decls nil))))
 
 ;; Fixpoint loop of `xa-gtyp-pid-noms`; terminates in at most one pass per declaration (cycle-safe on recursive nominals).
 (def- xa-gtyp-pid-fix (decls tbl)
@@ -66,8 +59,7 @@
 (def- xa-gtyp-pid-pass (decls tbl moved pend)
   (if (null decls)
     (list moved tbl pend)
-    (let* ((d (car decls))
-           (s0 (xa-avl-put " ?pidnoms" tbl nil)))
+    (let* ((d (car decls)) (s0 (xa-avl-put " ?pidnoms" tbl nil)))
       (if (xa-gtyp-any-typed-pid-p (cdr d) s0)
         (xa-gtyp-pid-pass (cdr decls) (xa-avl-put (car d) t tbl) t pend)
         (xa-gtyp-pid-pass (cdr decls) tbl moved (cons d pend))))))
@@ -76,40 +68,32 @@
 (def- xa-gtyp-nom-fn-p (t0 subst)
   (let ((tbl (if (null subst) nil (get subst " ?fnnoms"))))
     (and (not (null tbl))
-      (let ((nm (xa-gtyp-claim-nom-name t0)))
-        (and (not (null nm)) (not (null (get tbl nm))))))))
+      (let ((nm (xa-gtyp-claim-nom-name t0))) (and (not (null nm)) (not (null (get tbl nm))))))))
 
 ;; `st0` with its function-carrying nominal table (`xa-gtyp-fn-noms` over `keys`) stored under `" ?fnnoms"` when non-empty.
 (def xa-gtyp-with-fn-noms (keys st0)
-  (let ((tbl (xa-gtyp-fn-noms keys st0)))
-    (if (null tbl) st0 (put st0 " ?fnnoms" tbl))))
+  (let ((tbl (xa-gtyp-fn-noms keys st0))) (if (null tbl) st0 (put st0 " ?fnnoms" tbl))))
 
 ;; Least-fixpoint table (`name -> t`) of user structs/ADTs whose declared fields transitively carry a `fn` type.
 (def- xa-gtyp-fn-noms (keys st0)
-  (let ((decls (xa-gtyp-claim-decls keys st0 nil)))
-    (if (null decls) nil (xa-gtyp-fn-fix decls nil))))
+  (let ((decls (xa-gtyp-claim-decls keys st0 nil))) (if (null decls) nil (xa-gtyp-fn-fix decls nil))))
 
 ;; Fixpoint loop of `xa-gtyp-fn-noms`; terminates in at most one pass per declaration (cycle-safe on recursive nominals).
 (def- xa-gtyp-fn-fix (decls tbl)
-  (let ((r (xa-gtyp-fn-pass decls tbl nil nil)))
-    (if (nth 0 r) (xa-gtyp-fn-fix (nth 2 r) (nth 1 r)) tbl)))
+  (let ((r (xa-gtyp-fn-pass decls tbl nil nil))) (if (nth 0 r) (xa-gtyp-fn-fix (nth 2 r) (nth 1 r)) tbl)))
 
 ;; One pass of `xa-gtyp-fn-fix`, returning `(moved-p tbl pending)`.
 (def- xa-gtyp-fn-pass (decls tbl moved pend)
   (if (null decls)
     (list moved tbl pend)
-    (let* ((d (car decls))
-           (s0 (xa-avl-put " ?fnnoms" tbl nil)))
+    (let* ((d (car decls)) (s0 (xa-avl-put " ?fnnoms" tbl nil)))
       (if (xa-gtyp-any-fn-p (cdr d) s0)
         (xa-gtyp-fn-pass (cdr decls) (xa-avl-put (car d) t tbl) t pend)
         (xa-gtyp-fn-pass (cdr decls) tbl moved (cons d pend))))))
 
 ;; True when any type term in `ts` contains a function type (directly or inside a nominal's fields).
 (def xa-gtyp-any-fn-p (ts subst)
-  (cond
-    ((null ts) nil)
-    ((xa-gtyp-type-has-fn-p (car ts) subst) t)
-    (t (xa-gtyp-any-fn-p (cdr ts) subst))))
+  (cond ((null ts) nil) ((xa-gtyp-type-has-fn-p (car ts) subst) t) (t (xa-gtyp-any-fn-p (cdr ts) subst))))
 
 ;; Pushes direct structural child types of dereferenced compound node `d` (including literal element lists) onto `rem`.
 (def xa-gtyp-push-sub-kids (d rem)
@@ -150,20 +134,17 @@
 (def- xa-gtyp-nom-nt-p (t0 st0)
   (let ((tbl (if (null st0) nil (xa-sb-get-val " ?ntnoms" st0))))
     (and (not (null tbl))
-      (let ((nm (xa-gtyp-claim-nom-name t0)))
-        (and (not (null nm)) (not (null (get tbl nm))))))))
+      (let ((nm (xa-gtyp-claim-nom-name t0))) (and (not (null nm)) (not (null (get tbl nm))))))))
 
 ;; `st0` with its newtype-carrying nominal table (`xa-gtyp-nt-noms` over `keys`) stored under `" ?ntnoms"` when non-empty.
 (def xa-gtyp-with-nt-noms (keys st0)
   (if (null (xa-nte-needed-p st0))
     st0
-    (let ((tbl (xa-gtyp-nt-noms keys st0)))
-      (if (null tbl) st0 (put st0 " ?ntnoms" tbl)))))
+    (let ((tbl (xa-gtyp-nt-noms keys st0))) (if (null tbl) st0 (put st0 " ?ntnoms" tbl)))))
 
 ;; Least-fixpoint table (`name -> t`) of user structs/ADTs whose declared fields transitively carry a nominal newtype.
 (def- xa-gtyp-nt-noms (keys st0)
-  (let ((decls (xa-gtyp-claim-decls keys st0 nil)))
-    (if (null decls) nil (xa-gtyp-nt-fix decls nil st0))))
+  (let ((decls (xa-gtyp-claim-decls keys st0 nil))) (if (null decls) nil (xa-gtyp-nt-fix decls nil st0))))
 
 ;; Fixpoint loop of `xa-gtyp-nt-noms`; terminates in at most one pass per declaration (cycle-safe on recursive nominals).
 (def- xa-gtyp-nt-fix (decls tbl st0)
@@ -174,18 +155,14 @@
 (def- xa-gtyp-nt-pass (decls tbl st0 moved pend)
   (if (null decls)
     (list moved tbl pend)
-    (let* ((d (car decls))
-           (st1 (if (null tbl) st0 (put st0 " ?ntnoms" tbl))))
+    (let* ((d (car decls)) (st1 (if (null tbl) st0 (put st0 " ?ntnoms" tbl))))
       (if (xa-gtyp-any-nt-p (cdr d) st1)
         (xa-gtyp-nt-pass (cdr decls) (xa-avl-put (car d) t tbl) st0 t pend)
         (xa-gtyp-nt-pass (cdr decls) tbl st0 moved (cons d pend))))))
 
 ;; True when any type term in `ts` contains a nominal newtype (directly or inside a nominal's declared fields).
 (def- xa-gtyp-any-nt-p (ts st0)
-  (cond
-    ((null ts) nil)
-    ((xa-gtyp-type-has-nt-p (car ts) st0 nil) t)
-    (t (xa-gtyp-any-nt-p (cdr ts) st0))))
+  (cond ((null ts) nil) ((xa-gtyp-type-has-nt-p (car ts) st0 nil) t) (t (xa-gtyp-any-nt-p (cdr ts) st0))))
 
 ;; Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code,
 ;; generic newtype application, or a user nominal whose declared fields transitively carry a newtype).
@@ -225,8 +202,7 @@
   (and (xa-gtyp-subst-strict-p subst)
     (let ((st0 (xa-sb-get-val " ?st0" subst)))
       (and (not (null st0))
-        (or (xa-gtyp-type-has-nt-p d1 st0 subst)
-            (xa-gtyp-type-has-nt-p d2 st0 subst))))))
+        (or (xa-gtyp-type-has-nt-p d1 st0 subst) (xa-gtyp-type-has-nt-p d2 st0 subst))))))
 
 ;; True under `--strict-types` when any slot type in `ts` carries a nominal newtype.
 (def xa-gtyp-strict-any-nt-p (ts subst)
@@ -277,26 +253,19 @@
 
 ;; Returns the flow-refined kind string of a refined rigid type parameter `("tp" name kind)`, else `nil`.
 (def xa-gtyp-tp-ref-kind (tp)
-  (if (and (xa-gtyp-tag-p tp "tp") (stringp (xa-nth-safe 2 tp)))
-    (nth 2 tp)
-    nil))
+  (if (and (xa-gtyp-tag-p tp "tp") (stringp (xa-nth-safe 2 tp))) (nth 2 tp) nil))
 
 ;; Builds an unforgeable derived opaque identifier `(root . path)` (always a pair, never equal to any user type-parameter
 ;; string) from rigid parameter `tp` and suffix `sfx`.
 (def- xa-gtyp-tp-derive-id (tp sfx)
-  (let ((nm (nth 1 tp)))
-    (if (pairp nm)
-      (cons (car nm) (cat (cdr nm) sfx))
-      (cons nm sfx))))
+  (let ((nm (nth 1 tp))) (if (pairp nm) (cons (car nm) (cat (cdr nm) sfx)) (cons nm sfx))))
 
 ;; Builds an opaque rigid element type derived from rigid parameter `tp` and tag `sfx` (e.g. `"#0"`, `"#e"`, `"#v"`),
 ;; keeping unpacked container elements and call results closed against `send`, `(pid M)`, and concrete forging.
-(def xa-gtyp-tp-elem (tp sfx)
-  (list "tp" (xa-gtyp-tp-derive-id tp sfx)))
+(def xa-gtyp-tp-elem (tp sfx) (list "tp" (xa-gtyp-tp-derive-id tp sfx)))
 
 ;; Builds a derived opaque container rigid type with flow-refined kind `rk` (e.g. `"vec"`, `"map"`, `"pair"`, `"pvec"`).
-(def xa-gtyp-tp-derived (tp sfx rk)
-  (list "tp" (xa-gtyp-tp-derive-id tp sfx) rk))
+(def xa-gtyp-tp-derived (tp sfx rk) (list "tp" (xa-gtyp-tp-derive-id tp sfx) rk))
 
 ;; True when refined kind `rk` is a scalar, packed numeric vector, or verified-safe concrete struct/ADT that cannot
 ;; carry an untyped `(pid M)` or closure payload, so directional upcasting and same-kind joins stay sound.
@@ -308,15 +277,12 @@
 
 ;; True when refined kind `rk` is a polymorphic container or callable (`pair`, `vec`, `map`, `pvec`, `future`, `fn`)
 ;; whose unpacked elements/results must stay opaque rigid types rather than erasing to gradual `any`.
-(def xa-gtyp-tp-poly-ref-p (rk)
-  (and (stringp rk) (xa-str-in rk "pair" "vec" "map" "pvec" "future" "fn")))
+(def xa-gtyp-tp-poly-ref-p (rk) (and (stringp rk) (xa-str-in rk "pair" "vec" "map" "pvec" "future" "fn")))
 
 ;; True when `d` is an opaque derived element `("tp" (root . path))` or a polymorphic container/callable-refined rigid
 ;; parameter `("tp" a kind)`, whose incompatible branch joins must stay closed unions under `--strict-types`.
 (def xa-gtyp-tp-closed-join-p (d)
-  (and (xa-gtyp-tag-p d "tp")
-    (or (xa-gtyp-tp-poly-ref-p (xa-gtyp-tp-ref-kind d))
-      (pairp (nth 1 d)))))
+  (and (xa-gtyp-tag-p d "tp") (or (xa-gtyp-tp-poly-ref-p (xa-gtyp-tp-ref-kind d)) (pairp (nth 1 d)))))
 
 ;; Structural container view of a polymorphic refined rigid parameter `tp` against expected type `dk0`: under
 ;; `--strict-types` (`strict-p`), binds open element variables to unforgeable opaque derived rigid types instead of
@@ -340,8 +306,7 @@
 ;; Join two function types `d1`/`d2`: rejects unequal arities under `--strict-types`, meets parameters contravariantly,
 ;; joins effects, and continues on returns.
 (def xa-gtyp-join-fn (d1 d2 subst kstk dyn n1 strict-p)
-  (let* ((p1 (nth 1 d1))
-         (p2 (nth 1 d2)))
+  (let* ((p1 (nth 1 d1)) (p2 (nth 1 d2)))
     (if (not (equal (xa-list-len p1) (xa-list-len p2)))
       (error
         (xa-cat5 "Strict type error: branches join function types " (xa-gtyp-fmt-eval d1 subst nil) " and " (xa-gtyp-fmt-eval d2 subst nil) " with different arities"))
@@ -365,8 +330,7 @@
     ((null stk) t)
     ((> n (xa-gtyp-size-lim)) nil)
     (t
-     (let ((t0 (xa-gtyp-deref (car stk) subst))
-           (rem (cdr stk)))
+     (let ((t0 (xa-gtyp-deref (car stk) subst)) (rem (cdr stk)))
        (cond
          ((or (null t0) (equal t0 "__err__") (equal t0 "__het__")) nil)
          ((stringp t0)
@@ -388,15 +352,12 @@
                         (xa-gtyp-struct-tp-safe-loop (xa-rev-prepend fts rem) st0 subst (xa-sb-put nm t seen) (+ n 1)))))))))
             (t nil)))
          ((not (pairp t0)) nil)
-         ((equal (car t0) "?")
-          (xa-gtyp-struct-tp-safe-loop (cons (nth 1 t0) rem) st0 subst seen (+ n 1)))
+         ((equal (car t0) "?") (xa-gtyp-struct-tp-safe-loop (cons (nth 1 t0) rem) st0 subst seen (+ n 1)))
          ((xa-gtyp-or-p t0)
           (xa-gtyp-struct-tp-safe-loop (xa-rev-prepend (nth 1 t0) rem) st0 subst seen (+ n 1)))
-         ((xa-gtyp-vn-p t0)
-          (xa-gtyp-struct-tp-safe-loop (cons (nth 2 t0) rem) st0 subst seen (+ n 1)))
+         ((xa-gtyp-vn-p t0) (xa-gtyp-struct-tp-safe-loop (cons (nth 2 t0) rem) st0 subst seen (+ n 1)))
          ((or (equal (car t0) "g") (equal (car t0) "m"))
-          (let ((nm (nth 1 t0))
-                (as (nth 2 t0)))
+          (let ((nm (nth 1 t0)) (as (nth 2 t0)))
             (cond
               ((xa-str-in nm "pid" "future") nil)
               ((xa-str-in nm "list" "vec" "pvec" "map" "pair" "tuple")
@@ -481,9 +442,7 @@
 (def- xa-gtyp-deref-last-uv (tp subst)
   (if (xa-gtyp-tag-p tp "uv")
     (let ((val (get subst (xa-gtyp-uv-key (nth 1 tp)))))
-      (if (xa-gtyp-tag-p val "uv")
-        (xa-gtyp-deref-last-uv val subst)
-        tp))
+      (if (xa-gtyp-tag-p val "uv") (xa-gtyp-deref-last-uv val subst) tp))
     nil))
 
 ;; Pushes `(da . k)` for every union member `k` in `ks` compatible with `da` under `dyn` onto `stk`.
@@ -520,8 +479,7 @@
       (cond
         ((or (null ta) (null tk) (null da)) (xa-gtyp-strict-pid-rebind-loop rem dyn (+ n 1) chg))
         ((xa-gtyp-tag-p tk "uv")
-         (let ((lv (xa-gtyp-deref-last-uv tk subst))
-               (b (xa-gtyp-deref tk subst)))
+         (let ((lv (xa-gtyp-deref-last-uv tk subst)) (b (xa-gtyp-deref tk subst)))
            (cond
              ((or (null b) (xa-gtyp-open-uv-p b)) (xa-gtyp-strict-pid-rebind-loop rem dyn (+ n 1) chg))
              ((and (xa-gtyp-type-has-bare-pid-p b subst) (xa-gtyp-type-has-typed-pid-p da subst))
@@ -638,8 +596,7 @@
 (def xa-gtyp-strict-pid-chk-erasure (hn args exps state dyn)
   (if (or (null (vec-ref state 10)) (null args) (null exps))
     t
-    (let ((ta (car args))
-          (tk (car exps)))
+    (let ((ta (car args)) (tk (car exps)))
       (if (and (not (null ta)) (not (null tk))
                (xa-gtyp-strict-pid-bare-erasure-loop (list (cons ta tk)) dyn 0))
         (xa-gtyp-arg-pair-err state hn tk ta (car dyn) "")
@@ -651,8 +608,7 @@
 (def- xa-gtyp-has-inv-container-loop (stk subst)
   (if (null stk)
     nil
-    (let ((d (xa-gtyp-deref (car stk) subst))
-          (rem (cdr stk)))
+    (let ((d (xa-gtyp-deref (car stk) subst)) (rem (cdr stk)))
       (cond
         ((not (pairp d)) (xa-gtyp-has-inv-container-loop rem subst))
         ((or (equal (car d) "g") (equal (car d) "m"))
@@ -663,15 +619,13 @@
         ((equal (car d) "fn") t)
         ((and (equal (car d) "?") (pairp (cdr d)))
          (xa-gtyp-has-inv-container-loop (cons (nth 1 d) rem) subst))
-        ((xa-gtyp-or-p d)
-         (xa-gtyp-has-inv-container-loop (xa-rev-prepend (nth 1 d) rem) subst))
+        ((xa-gtyp-or-p d) (xa-gtyp-has-inv-container-loop (xa-rev-prepend (nth 1 d) rem) subst))
         ((and (equal (car d) "values") (pairp (cdr d)))
          (xa-gtyp-has-inv-container-loop (xa-rev-prepend (nth 1 d) rem) subst))
         (t (xa-gtyp-has-inv-container-loop rem subst))))))
 
 ;; Tests whether expected type `tk` contains an invariant/contravariant container or function parameter.
-(def xa-gtyp-has-inv-container-p (tk subst)
-  (xa-gtyp-has-inv-container-loop (list tk) subst))
+(def xa-gtyp-has-inv-container-p (tk subst) (xa-gtyp-has-inv-container-loop (list tk) subst))
 
 ;; Stably partitions parallel `(args, exps)` so every argument whose expected type contains a non-covariant container
 ;; precedes the remaining arguments, returning `(reordered-args . reordered-exps)`.
@@ -709,8 +663,7 @@
         (t (xa-gtyp-type-has-bare-pid-loop (xa-gtyp-push-sub-kids d rem) subst))))))
 
 ;; True iff type term `t0` contains the bare untyped `pid` anywhere inside it.
-(def xa-gtyp-type-has-bare-pid-p (t0 subst)
-  (xa-gtyp-type-has-bare-pid-loop (list t0) subst))
+(def xa-gtyp-type-has-bare-pid-p (t0 subst) (xa-gtyp-type-has-bare-pid-loop (list t0) subst))
 
 ;; Fast predicate returning true iff type term `t0` contains a typed `(pid M)` anywhere inside it or in a nominal's fields.
 (def xa-gtyp-type-has-typed-pid-p (t0 subst)
@@ -732,10 +685,7 @@
 
 ;; True iff type term `t0` contains a rigid type parameter `("tp" ...)` anywhere inside it.
 (def xa-gtyp-type-has-tp-p (t0 subst)
-  (let ((d (xa-gtyp-deref t0 subst)))
-    (if (not (pairp d))
-      nil
-      (xa-gtyp-type-has-tp-loop (list d) subst))))
+  (let ((d (xa-gtyp-deref t0 subst))) (if (not (pairp d)) nil (xa-gtyp-type-has-tp-loop (list d) subst))))
 
 ;; Joins two compatible types `d1` and `d2` after unification, preserving typed `(pid M)` protocols recursively across
 ;; nested containers under `--strict-types` (`strict-p`) instead of letting bare `pid` overwrite them; falls back to
@@ -746,11 +696,9 @@
           (cond
             ((xa-gtyp-tree-eq fb d2) (xa-gtyp-bot-keep d1 fb (car dyn)))
             ((xa-gtyp-tree-eq fb d1) (xa-gtyp-bot-keep d2 fb (car dyn)))
-            (t
-             (xa-gtyp-bot-keep d1 (xa-gtyp-bot-keep d2 fb (car dyn)) (car dyn))))))
+            (t (xa-gtyp-bot-keep d1 (xa-gtyp-bot-keep d2 fb (car dyn)) (car dyn))))))
     (if (and strict-p
-             (or (xa-gtyp-type-has-typed-pid-p d1 (car dyn))
-                 (xa-gtyp-type-has-typed-pid-p d2 (car dyn))))
+             (or (xa-gtyp-type-has-typed-pid-p d1 (car dyn)) (xa-gtyp-type-has-typed-pid-p d2 (car dyn))))
       (let ((jr (xa-gtyp-join-eval d1 d2 nil dyn 0 t)))
         (if (null (car jr))
           (cons fb1 dyn)
@@ -759,8 +707,7 @@
 
 ;; Tests for the bare untyped `pid` (the type of `self`, `spawn` and `make-pid` results) or its nullable `(? pid)`.
 (def- xa-gtyp-bare-pid-p (d)
-  (or (equal d "pid")
-    (and (xa-gtyp-tag-p d "?") (pairp (cdr d)) (equal (nth 1 d) "pid"))))
+  (or (equal d "pid") (and (xa-gtyp-tag-p d "?") (pairp (cdr d)) (equal (nth 1 d) "pid"))))
 
 ;; True when a join meets a bare `pid` and a typed pid, a closed union of typed pids or a nullable one, in either
 ;; order: the gradual unification of the two takes whichever side comes last, which can drop the typed protocol.
@@ -771,9 +718,7 @@
 ;; `--strict-types` join of an `xa-gtyp-pid-gradual-pair-p` pair: the typed side, nullable when the bare side is,
 ;; so a container mixing a typed pid with `(self)` still checks every `send` read back out of it against the protocol.
 (def xa-gtyp-pid-strict-join (d1 d2)
-  (let* ((d1-typed (xa-gtyp-typed-pids-p d1))
-         (typed (if d1-typed d1 d2))
-         (bare (if d1-typed d2 d1)))
+  (let* ((d1-typed (xa-gtyp-typed-pids-p d1)) (typed (if d1-typed d1 d2)) (bare (if d1-typed d2 d1)))
     (if (pairp bare) (xa-gtyp-mk-opt-k typed t) typed)))
 
 ;; Resolve a literal slot read `(vec-ref|at target idx)` (`idx >= 1`) against struct/ADT metadata or match-narrowed
@@ -782,8 +727,7 @@
   (let* ((dyn1 (xa-gtyp-chk-arg1 hn (nth 1 arg_vals) "i64" state dyn))
          (vhit (if (and (symbolp arg0) (not (null (cdr env)))) (xa-avl-get (str arg0) (cdr env)) nil)))
     (cond
-      ((and (not (null vhit)) (<= idx (xa-list-len (cdr vhit))))
-       (cons (nth (- idx 1) (cdr vhit)) dyn1))
+      ((and (not (null vhit)) (<= idx (xa-list-len (cdr vhit)))) (cons (nth (- idx 1) (cdr vhit)) dyn1))
       ((xa-gtyp-tag-p t0 "g")
        (let ((tm (xa-sb-get-val (cat " ?typmeta:" (nth 1 t0)) st0)))
          (cond
@@ -806,8 +750,7 @@
             (xa-gtyp-adt-const-slot (nth 2 tm) idx (xa-gtyp-tm-own-tmap tm) st0 state dyn1))
            ((and (not (null tm)) (vec-ref state 10)) (cons "__unk__" dyn1))
            (t (xa-gtyp-nom-at-type t0 idx tm st0 dyn1)))))
-      ((xa-gtyp-or-p t0)
-       (xa-gtyp-eval-vecref-or hn (nth 1 t0) t0 idx args_orig arg_vals env state dyn1))
+      ((xa-gtyp-or-p t0) (xa-gtyp-eval-vecref-or hn (nth 1 t0) t0 idx args_orig arg_vals env state dyn1))
       (t (xa-gtyp-vecref-neg-chk hn t0 idx state (xa-gtyp-eval-vecref-prim t0 dyn1))))))
 
 ;; Joins a non-empty list of element types via `xa-gtyp-join2-strict` so `append` over typed pids or rigid type
@@ -816,9 +759,7 @@
   (if (null xs)
     (cons acc dyn)
     (let ((jr (xa-gtyp-join2-strict acc (car xs) dyn t)))
-      (if (null (car jr))
-        (cons nil (cdr jr))
-        (xa-gtyp-append-join-strict (cdr xs) (car jr) (cdr jr))))))
+      (if (null (car jr)) (cons nil (cdr jr)) (xa-gtyp-append-join-strict (cdr xs) (car jr) (cdr jr))))))
 
 ;; Collects element types from `append` operands that are typed lists `("g" "list" (E))`, heterogeneous list literals
 ;; `("h" "list" lits)`, proper `("g" "pair" ...)` spines, `pairp`/`null`-refined rigid type parameters, or `"nil"`,
@@ -860,12 +801,10 @@
         (t nil)))))
 
 ;; Repeats `x` `n` times into a list tail-recursively.
-(def- xa-gtyp-repeat-val (n x acc)
-  (if (<= n 0) acc (xa-gtyp-repeat-val (- n 1) x (cons x acc))))
+(def- xa-gtyp-repeat-val (n x acc) (if (<= n 0) acc (xa-gtyp-repeat-val (- n 1) x (cons x acc))))
 
 ;; Drops the first `n` elements of `xs` tail-recursively.
-(def xa-gtyp-drop-n (n xs)
-  (if (or (<= n 0) (null xs)) xs (xa-gtyp-drop-n (- n 1) (cdr xs))))
+(def xa-gtyp-drop-n (n xs) (if (or (<= n 0) (null xs)) xs (xa-gtyp-drop-n (- n 1) (cdr xs))))
 
 ;; Evaluates a list of AST expressions under `env`/`state`/`dyn`, returning `(types . dyn')`.
 (def- xa-gtyp-eval-exprs (xs env state dyn acc)
@@ -893,8 +832,7 @@
     ((null stk) (if (null acc) (cons nil dyn) (xa-gtyp-close-or-join (reverse acc) state dyn)))
     ((<= n 0) (cons nil dyn))
     (t
-     (let ((d (xa-gtyp-deref (car stk) (car dyn)))
-           (rem (cdr stk)))
+     (let ((d (xa-gtyp-deref (car stk) (car dyn))) (rem (cdr stk)))
        (cond
          ((equal d "nil") (xa-gtyp-apply-spread-loop rem state dyn acc (- n 1)))
          ((and (xa-gtyp-g-p d "list") (equal (xa-list-len (nth 2 d)) 1))
@@ -940,8 +878,7 @@
              nil
              (let ((er (xa-gtyp-eval-exprs telems env state dyn nil)))
                (list (xa-append-fast pvals (car er)) (xa-append-fast porig telems) (cdr er))))))
-        ((and (xa-gtyp-g-p dlval "pair")
-              (equal (xa-list-len (nth 2 dlval)) 2))
+        ((and (xa-gtyp-g-p dlval "pair") (equal (xa-list-len (nth 2 dlval)) 2))
          (let ((spn (xa-gtyp-pair-spine dlval (car dyn) nil)))
            (if (and (equal (cdr spn) "nil") (not (equal (+ npre (xa-list-len (car spn))) want)))
              (list (xa-append-fast pvals (car spn)) nil dyn)
@@ -977,21 +914,17 @@
           ((and (pairp lorig) (symbolp (car lorig))
                 (equal (xa-bi-name (str (car lorig))) "list")
                 (xa-gtyp-builtin-head-p (str (car lorig)) env state))
-           (let* ((telems (cdr lorig))
-                  (nt (xa-list-len telems)))
+           (let* ((telems (cdr lorig)) (nt (xa-list-len telems)))
              (if (or sp (equal (+ npre nt) want))
                (let ((er (xa-gtyp-eval-exprs telems env state dyn nil)))
                  (list (xa-append-fast pvals (car er)) (xa-append-fast porig telems) (cdr er) t))
                (list fps nil dyn nil))))
-          ((and (xa-gtyp-g-p dlval "list")
-                (equal (xa-list-len (nth 2 dlval)) 1) (<= npre want))
+          ((and (xa-gtyp-g-p dlval "list") (equal (xa-list-len (nth 2 dlval)) 1) (<= npre want))
            (list (xa-append-fast pvals (xa-gtyp-repeat-val (- want npre) (car (nth 2 dlval)) nil)) nil dyn t))
-          ((and (xa-gtyp-g-p dlval "pair")
-                (equal (xa-list-len (nth 2 dlval)) 2) (<= npre want))
+          ((and (xa-gtyp-g-p dlval "pair") (equal (xa-list-len (nth 2 dlval)) 2) (<= npre want))
            (let ((peeled (xa-gtyp-apply-peel-pairs dlval (- want npre) (car dyn) nil)))
              (cond
-               ((not (null peeled))
-                (list (xa-append-fast pvals peeled) nil dyn t))
+               ((not (null peeled)) (list (xa-append-fast pvals peeled) nil dyn t))
                ((and sp spread-p)
                 (let ((spn (xa-gtyp-pair-spine dlval (car dyn) nil)))
                   (if (equal (cdr spn) "nil")
@@ -1014,21 +947,18 @@
              (cond
                ((not (null (car sr)))
                 (list (xa-append-fast pvals (xa-gtyp-repeat-val (- want npre) (car sr) nil)) nil (cdr sr) t))
-               ((> npre 0)
-                (list (xa-append-fast pvals (xa-gtyp-drop-n npre fps)) nil (cdr sr) nil))
+               ((> npre 0) (list (xa-append-fast pvals (xa-gtyp-drop-n npre fps)) nil (cdr sr) nil))
                (t (list fps nil (cdr sr) nil)))))
           ((and (> npre 0) (<= npre want))
            (list (xa-append-fast pvals (xa-gtyp-drop-n npre fps)) nil dyn nil))
-          ((and sp (> npre want))
-           (list pvals porig dyn t))
+          ((and sp (> npre want)) (list pvals porig dyn t))
           (t (list fps nil dyn nil)))))))
 
 ;; True when `(apply f ...)` has no prefix arguments and a spread tail statically known to be empty (`nil`, `'()`,
 ;; `(list)`, or a `null`-refined type parameter).
 (def- xa-gtyp-apply-known-empty-p (rem-vals rem-orig env state subst)
   (if (and (pairp rem-vals) (null (cdr rem-vals)))
-    (let ((d (xa-gtyp-deref (car rem-vals) subst))
-          (lo (if (pairp rem-orig) (car rem-orig) nil)))
+    (let ((d (xa-gtyp-deref (car rem-vals) subst)) (lo (if (pairp rem-orig) (car rem-orig) nil)))
       (or (equal d "nil")
           (equal (xa-gtyp-tp-ref-kind d) "nil")
           (and (pairp rem-orig)
@@ -1062,10 +992,8 @@
         ((and (or (equal (car d) "g") (equal (car d) "m")) (equal (nth 1 d) "list")) t)
         ((and (equal (car d) "g") (equal (nth 1 d) "pair") (equal (xa-list-len (nth 2 d)) 2))
          (xa-gtyp-proper-list-tail-ok-p (nth 1 (nth 2 d)) subst strict-p (- n 1)))
-        ((equal (car d) "?")
-         (xa-gtyp-proper-list-tail-ok-p (nth 1 d) subst strict-p (- n 1)))
-        ((xa-gtyp-or-p d)
-         (xa-gtyp-proper-list-tail-all-p (nth 1 d) subst strict-p (- n 1)))
+        ((equal (car d) "?") (xa-gtyp-proper-list-tail-ok-p (nth 1 d) subst strict-p (- n 1)))
+        ((xa-gtyp-or-p d) (xa-gtyp-proper-list-tail-all-p (nth 1 d) subst strict-p (- n 1)))
         ((equal (car d) "tp")
          (let ((rk (xa-gtyp-tp-ref-kind d)))
            (if strict-p
@@ -1113,10 +1041,7 @@
 
 ;; True when any dereferenced type in `ts` is gradual `any` (`nil`).
 (def xa-gtyp-any-nil-p (ts subst)
-  (cond
-    ((null ts) nil)
-    ((null (xa-gtyp-deref (car ts) subst)) t)
-    (t (xa-gtyp-any-nil-p (cdr ts) subst))))
+  (cond ((null ts) nil) ((null (xa-gtyp-deref (car ts) subst)) t) (t (xa-gtyp-any-nil-p (cdr ts) subst))))
 
 ;; Positional `--strict-types` `apply`/`spawn` check covering both monomorphic and generic callees: exact positional
 ;; lists run `xa-gtyp-call-fn-type` so concrete and repeated-type-parameter mismatches never get swallowed, while
@@ -1152,10 +1077,7 @@
                  (_ng (xa-gtyp-tp-fn-neg-chk hn ft0 state (car dyn)))
                  (_sl0 (if (pairp args_orig) (xa-gtyp-chk-strict-lam-args (list (car args_orig)) nil state dyn) t)))
              (cons
-               (cond
-                 ((equal hn "spawn") "pid")
-                 ((vec-ref state 10) (xa-gtyp-tp-elem ft0 "#r"))
-                 (t nil))
+               (cond ((equal hn "spawn") "pid") ((vec-ref state 10) (xa-gtyp-tp-elem ft0 "#r")) (t nil))
                dyn)))
          (xa-gtyp-arg-fmt-err state hn " expected function, got " ft0 (car dyn))))
       ((and (vec-ref state 10)
@@ -1197,10 +1119,8 @@
                                      t))
                               (dyn1 (xa-gtyp-chk-apply-claims hn (cdr arg_vals) rem-orig (nth 1 ft0) env state (nth 2 ap))))
                          (xa-gtyp-call-fn-type hn ft0 (nth 0 ap) (nth 1 ap) env state dyn1)))))
-                  (has-vn
-                   (xa-vlu-apply-vn hn ft0 args_orig arg_vals env state dyn))
-                  (strict-pos
-                   (xa-gtyp-apply-strict-pos hn ft0 (cdr arg_vals) rem-orig env state dyn))
+                  (has-vn (xa-vlu-apply-vn hn ft0 args_orig arg_vals env state dyn))
+                  (strict-pos (xa-gtyp-apply-strict-pos hn ft0 (cdr arg_vals) rem-orig env state dyn))
                   (t
                    (let ((bad (if (and sp (null has-vn) (null is-rest))
                                 (xa-gtyp-apply-bad-arity (xa-list-len (nth 1 ft0)) (cdr arg_vals) rem-orig env state dyn)
@@ -1211,10 +1131,8 @@
                          (xa-gtyp-call-fn-type hn ft0 (nth 1 ft0) nil env state dyn1))))))))
          (if (equal hn "spawn") (cons "pid" (cdr r)) r)))
       ((or (null ft0) (equal ft0 "fn") (equal ft0 "__err__") (xa-gtyp-tag-p ft0 "uv"))
-       (let ((_tl (xa-gtyp-chk-apply-tail hn (cdr arg_vals) state (car dyn))))
-         nil))
-      (t
-       (xa-gtyp-arg-fmt-err state hn " expected function, got " ft0 (car dyn))))))
+       (let ((_tl (xa-gtyp-chk-apply-tail hn (cdr arg_vals) state (car dyn)))) nil))
+      (t (xa-gtyp-arg-fmt-err state hn " expected function, got " ft0 (car dyn))))))
 
 ;; Joins a fold's initial accumulator type `tinit` and step-result type `tret`: preserves typed `(pid M)` protocols
 ;; (including nested containers) under `--strict-types` instead of letting bare `pid` overwrite them via gradual
@@ -1227,8 +1145,7 @@
      (cons (xa-gtyp-fold-unk-join tinit tret (car dyn)) dyn))
     ((or (null tret) (xa-gtyp-ea-p tret) (xa-gtyp-ja-p tret))
      (cons (xa-gtyp-fold-unk-join tret tinit (car dyn)) dyn))
-    ((xa-gtyp-ja-wash-p tinit tret (car dyn))
-     (xa-gtyp-join2-strict tinit tret dyn strict-p))
+    ((xa-gtyp-ja-wash-p tinit tret (car dyn)) (xa-gtyp-join2-strict tinit tret dyn strict-p))
     ((and strict-p (xa-gtyp-pid-gradual-pair-p tinit tret))
      (cons (xa-gtyp-pid-strict-join tinit tret) dyn))
     (t
@@ -1247,8 +1164,7 @@
 ;; non-effect heterogeneous records in gradual mode, or `(val-type . dyn)` (closed union when strict or carrying
 ;; effects, negative obligations, or typed pids).
 (def xa-gtyp-rec-val-type (tm dyn strict-p)
-  (let* ((fv (xa-gtrec-flat tm (car dyn)))
-         (fs (xa-gtrec-f-fields fv)))
+  (let* ((fv (xa-gtrec-flat tm (car dyn))) (fs (xa-gtrec-f-fields fv)))
     (if (xa-gtrec-f-open fv)
       (cons 'open dyn)
       (let ((ftys (xa-gtrec-field-types fs nil)))
@@ -1269,10 +1185,7 @@
 ;; when `strict-p` or when either slot carries effects, negative obligations, or typed pids; returns `('wide . dyn)`
 ;; only in plain gradual mode.
 (def- xa-gtyp-merge-slot-closed (a b dyn strict-p)
-  (let* ((jr (xa-gtyp-join2-strict a b dyn t))
-         (jv (car jr))
-         (dyn1 (cdr jr))
-         (sub (car dyn1)))
+  (let* ((jr (xa-gtyp-join2-strict a b dyn t)) (jv (car jr)) (dyn1 (cdr jr)) (sub (car dyn1)))
     (if (not (or (null jv) (equal jv "__het__") (xa-gtyp-ja-p jv)))
       (cons jv dyn1)
       (let ((pair-ls (list a b)))
@@ -1330,9 +1243,7 @@
   (let ((sub (car dyn1)))
     (cond
       ((not (pairp lits)) (cons nil dyn1))
-      ((or (and (vec-ref state 10)
-                (null (xa-gtyp-any-tp-p lits sub))
-                (null (xa-gtyp-any-nil-p lits sub)))
+      ((or (and (vec-ref state 10) (null (xa-gtyp-any-tp-p lits sub)) (null (xa-gtyp-any-nil-p lits sub)))
            (xa-gtyp-any-typed-pid-p lits sub)
            (xa-gtyp-strict-any-nt-p lits sub)
            (and (not (xa-gtyp-any-neg-p lits sub)) (xa-gtyp-type-has-eff-p lits)))
@@ -1376,10 +1287,7 @@
 
 ;; True when any type term in `ts` contains a rigid type parameter `("tp" ...)`.
 (def xa-gtyp-any-tp-p (ts subst)
-  (cond
-    ((null ts) nil)
-    ((xa-gtyp-type-has-tp-p (car ts) subst) t)
-    (t (xa-gtyp-any-tp-p (cdr ts) subst))))
+  (cond ((null ts) nil) ((xa-gtyp-type-has-tp-p (car ts) subst) t) (t (xa-gtyp-any-tp-p (cdr ts) subst))))
 
 ;; True when dereferenced `t0` names a user struct or ADT (monomorphic `"struct:..."` or generic `("g" Name ...)`).
 (def xa-gtyp-nom-struct-or-adt-p (t0)
@@ -1449,9 +1357,7 @@
 
 ;; Collects all element types of a proper `("g" "pair" ...)` spine (`nil` when improper/unknown).
 (def xa-gtyp-pair-elems (t0 state subst)
-  (let* ((sp (xa-gtyp-pair-spine t0 subst nil))
-         (es (car sp))
-         (tl (cdr sp)))
+  (let* ((sp (xa-gtyp-pair-spine t0 subst nil)) (es (car sp)) (tl (cdr sp)))
     (cond
       ((equal tl "nil") es)
       ((and (xa-gtyp-g-p tl "list") (equal (xa-list-len (nth 2 tl)) 1))
@@ -1478,18 +1384,13 @@
 ;; Types `(reverse p)` on a `("g" "pair" ...)` chain: preserves single-element `(pair A nil)` and joins multi-element
 ;; proper spines into `(list E)` (closing heterogeneous spines under `--strict-types` or typed-pid/effect elements).
 (def xa-gtyp-reverse-pair (t0 state dyn)
-  (let* ((sub (car dyn))
-         (sp (xa-gtyp-pair-spine t0 sub nil))
-         (es (car sp))
-         (tl (cdr sp)))
+  (let* ((sub (car dyn)) (sp (xa-gtyp-pair-spine t0 sub nil)) (es (car sp)) (tl (cdr sp)))
     (if (and (equal tl "nil") (pairp es) (null (cdr es)))
       (cons t0 dyn)
       (let ((all (xa-gtyp-pair-elems t0 state sub)))
         (if (null all)
           (cons nil dyn)
-          (let* ((jr (xa-gtyp-join-list all dyn (vec-ref state 10)))
-                 (jt (car jr))
-                 (dyn1 (cdr jr)))
+          (let* ((jr (xa-gtyp-join-list all dyn (vec-ref state 10))) (jt (car jr)) (dyn1 (cdr jr)))
             (cond
               ((equal jt "__het__")
                (if (or (vec-ref state 10)
@@ -1502,8 +1403,7 @@
 
 ;; Extracts the element type of a typed list, proper pair spine, or heterogeneous list for `assoc`/`member`, or `nil`.
 (def- xa-gtyp-seq-list-elem (t1 state dyn)
-  (let* ((uw (xa-gtyp-unwrap-opt-loop t1 (car dyn) nil))
-         (d (car uw)))
+  (let* ((uw (xa-gtyp-unwrap-opt-loop t1 (car dyn) nil)) (d (car uw)))
     (cond
       ((and (xa-gtyp-g-p d "list") (equal (xa-list-len (nth 2 d)) 1))
        (cons (xa-gtyp-resolve-eval (car (nth 2 d)) (car dyn) nil) dyn))
@@ -1529,10 +1429,7 @@
        (t (xa-gtyp-vecref-neg-chk hn t1 nil state
             (cons (if (vec-ref state 10) (xa-gtyp-mk-opt (xa-gtyp-tp-derived t1 "#m" "pair")) nil) dyn)))))
     (t
-     (let* ((er (xa-gtyp-seq-list-elem t1 state dyn))
-            (el (car er))
-            (dyn1 (cdr er))
-            (sub (car dyn1)))
+     (let* ((er (xa-gtyp-seq-list-elem t1 state dyn)) (el (car er)) (dyn1 (cdr er)) (sub (car dyn1)))
        (cond
          ((null el) nil)
          ((equal hn "assoc")
@@ -1548,8 +1445,7 @@
 ;; Types a dynamic-index `(vec-get-or tup idx def)` on a tuple: closes all slot types plus `def` to a union under
 ;; `--strict-types` or when any member carries typed pids/positive effects, preserving gradual fallback otherwise.
 (def xa-gtyp-tuple-getor-dyn (hn t0 ts tdef state dyn1)
-  (let* ((all (cons tdef ts))
-         (sub (car dyn1)))
+  (let* ((all (cons tdef ts)) (sub (car dyn1)))
     (if (or (vec-ref state 10)
             (xa-gtyp-any-typed-pid-p all sub)
             (and (not (xa-gtyp-any-neg-p all sub)) (xa-gtyp-type-has-eff-p all)))
@@ -1570,8 +1466,7 @@
           (t
            (let ((rr (xa-gtyp-resolve-eval (nth 2 d) subst nil)))
              (xa-gtyp-mk-or
-               (list (list "g" "tuple" (list "sym:ok" rr))
-                     (list "g" "tuple" (list "sym:err" "str"))))))))
+               (list (list "g" "tuple" (list "sym:ok" rr)) (list "g" "tuple" (list "sym:err" "str"))))))))
       "vec")))
 
 ;; Continuation handler for `xa-gtyp-cont-at` kind-12 frames (`xa-try`, `catch-return`, `return-val`): runs
@@ -1617,9 +1512,7 @@
   (let* ((dyn2 (xa-gtyp-chk-arg1 hn t1 "i64" state dyn))
          (lits (if (xa-gtyp-tag-p t0 "h") (xa-nth-safe 2 t0) nil))
          (sub (car dyn2)))
-    (if (and (pairp lits)
-             (or (vec-ref state 10)
-                 (xa-gtyp-any-typed-pid-p (cons tval lits) sub)))
+    (if (and (pairp lits) (or (vec-ref state 10) (xa-gtyp-any-typed-pid-p (cons tval lits) sub)))
       (xa-gtyp-vecset-tuple-dyn t0 lits tval state dyn2)
       (cons (xa-gtyp-vecset-widen t0 tval "vec" sub) dyn2))))
 
@@ -1648,8 +1541,7 @@
 
 ;; Types `at`/`vec-ref` on a tuple `("g" "tuple" ts)` with constant-index bounds checking or dynamic slot join.
 (def xa-gtyp-eval-vecref-tuple (hn idx ts arg_vals state dyn)
-  (let* ((dyn1 (xa-gtyp-chk-arg1 hn (nth 1 arg_vals) "i64" state dyn))
-         (n (xa-list-len ts)))
+  (let* ((dyn1 (xa-gtyp-chk-arg1 hn (nth 1 arg_vals) "i64" state dyn)) (n (xa-list-len ts)))
     (if (and (numberp idx) (not (f64p idx)))
       (let ((ridx (if (< idx 0) (+ n idx) idx)))
         (if (or (< ridx 0) (>= ridx n))
@@ -1664,9 +1556,7 @@
 
 ;; Types `vec-set`/`put` on a tuple `t0 = ("g" "tuple" ts)` with constant-index bounds checking or dynamic slot update.
 (def xa-gtyp-eval-vecset-tuple (hn t0 idx t1 tval state dyn)
-  (let* ((dyn1 (xa-gtyp-chk-arg1 hn t1 "i64" state dyn))
-         (ts (nth 2 t0))
-         (n (xa-list-len ts)))
+  (let* ((dyn1 (xa-gtyp-chk-arg1 hn t1 "i64" state dyn)) (ts (nth 2 t0)) (n (xa-list-len ts)))
     (if (and (numberp idx) (not (f64p idx)))
       (let ((ridx (if (< idx 0) (+ n idx) idx)))
         (if (or (< ridx 0) (>= ridx n))
@@ -1685,9 +1575,7 @@
 (def- xa-gtyp-quoted-struct-tag (q)
   (if (and (pairp q) (equal (car q) 'quote) (pairp (cdr q)) (null (cdr (cdr q))) (symbolp (nth 1 q)))
     (let ((qs (string-downcase (str (nth 1 q)))))
-      (if (and (>= (len qs) 10) (equal (sub qs 0 9) "__struct_"))
-        (sub qs 9 (len qs))
-        nil))
+      (if (and (>= (len qs) 10) (equal (sub qs 0 9) "__struct_")) (sub qs 9 (len qs)) nil))
     nil))
 
 ;; Extracts the lowercase symbol name from `(quote <sym>)`, or nil.
@@ -1750,8 +1638,7 @@
                  (let ((sres (xa-gtyp-narrow-struct-type stag cur t t t (car dyn) (vec-ref state 3))))
                    (if (null sres) env (xa-gtyp-env-put vn (cdr sres) env))))
                 (t
-                 (let* ((ms (nth 1 cur))
-                        (kept (xa-gtyp-narrow-tuple-tag-ms ms qsym (car dyn) nil)))
+                 (let* ((ms (nth 1 cur)) (kept (xa-gtyp-narrow-tuple-tag-ms ms qsym (car dyn) nil)))
                    (if (and (pairp kept) (< (xa-list-len kept) (xa-list-len ms)))
                      (xa-gtyp-env-put vn (if (null (cdr kept)) (car kept) (xa-gtyp-mk-or kept)) env)
                      env)))))))))

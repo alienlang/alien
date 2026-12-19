@@ -796,8 +796,8 @@
     (let* ((k (car ks)) (p2 (fxshl 1 k)) (m (/ (+ p2 (- d 1)) d)) (rem (- (* m d) p2)))
       (if (and (< (* hi m) 4294967296) (< (* hi rem) p2))
         (let* ((cm (xa-air-opt-lv-sv-ic m vty ms fx))
-               (pr (xa-air-opt-loop-emit (cdr cm) "lv_dm" vty "v.mul" (list vx (car cm)) fx)))
-          (xa-air-opt-loop-emit (cdr pr) "lv_ds" vty "v.shr" (list (car pr) (xa-air-iop k)) fx))
+               (pr (xa-air-opt-le2 (cdr cm) "lv_dm" vty "v.mul" vx (car cm) fx)))
+          (xa-air-opt-le2 (cdr pr) "lv_ds" vty "v.shr" (car pr) (xa-air-iop k) fx))
         (xa-air-opt-lv-sv-small-div vx hi d (cdr ks) vty ms fx)))))
 
 ;;; ============================================================================
@@ -805,8 +805,7 @@
 ;;; ============================================================================
 
 ;; True when block `b` has the `loop-header` attribute.
-(def- xa-r8ml-lh-p (blk)
-  (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header"))
+(def- xa-r8ml-lh-p (blk) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header"))
 
 ;; Count loop-header blocks in `blocks[i..n)` (fast O(N) skip gate).
 (def- xa-r8ml-count-lh ((blocks vec) (i i64) (n i64) (c i64))
@@ -845,8 +844,7 @@
         ((eq tg 'blk-ref)
          (let ((tn (xa-air-v-op-arg1 a)))
            (xa-r8ml-count-term-preds (cdr xs) (put pc-m tn (fx+ (if (has pc-m tn) (get pc-m tn) 0) 1)))))
-        ((eq tg 'sw-arm)
-         (xa-r8ml-count-term-preds (cons (nth 2 a) (cdr xs)) pc-m))
+        ((eq tg 'sw-arm) (xa-r8ml-count-term-preds (cons (nth 2 a) (cdr xs)) pc-m))
         (t (xa-r8ml-count-term-preds (cdr xs) pc-m))))))
 
 ;; True when any operand in worklist `wl` references variable name `vn`.
@@ -891,16 +889,14 @@
          (cons bp (xa-air-v-op-arg1 dp))
          nil)))
     ((or (equal op "l.load") (equal op "l.store"))
-     (let ((bp (nth 1 args))
-           (of (nth 2 args)))
+     (let ((bp (nth 1 args)) (of (nth 2 args)))
        (cond
          ;; Direct `(l.load/store T base iv)`
          ((and (eq (xa-air-v-op-tag bp) 'var) (eq (xa-air-v-op-tag of) 'var) (equal (xa-air-v-op-arg1 of) iv))
           (cons bp 0))
          ;; `(l.load/store T base (+ iv D))` where `+` is defined in `ldef-m`
          ((and (eq (xa-air-v-op-tag bp) 'var) (eq (xa-air-v-op-tag of) 'var) (has ldef-m (xa-air-v-op-arg1 of)))
-          (let* ((ai (get ldef-m (xa-air-v-op-arg1 of)))
-                 (aa (xa-air-inst-args ai)))
+          (let* ((ai (get ldef-m (xa-air-v-op-arg1 of))) (aa (xa-air-inst-args ai)))
             (cond
               ((not (equal (str (xa-air-inst-op ai)) "l.add")) nil)
               ((and (eq (xa-air-v-op-tag (nth 0 aa)) 'var) (equal (xa-air-v-op-arg1 (nth 0 aa)) iv)
@@ -1017,8 +1013,7 @@
              (xa-r8ml-scan-copy-body insts (fx+ i 1) n iv mty ldef (list (xa-air-v-dst-name (car ds)) (car ad) (cdr ad)) nil))))
         ((and (or (equal op "l.store") (equal op "l.storex")) (not (null ld-info)) (null st-info)
               (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type) (equal (str (xa-air-v-op-arg1 (nth 0 as))) mty))
-         (let* ((vop (if (equal op "l.store") (nth 3 as) (nth 5 as)))
-                (ad (xa-r8ml-addr op as iv ldef)))
+         (let* ((vop (if (equal op "l.store") (nth 3 as) (nth 5 as))) (ad (xa-r8ml-addr op as iv ldef)))
            (if (and (not (null ad)) (eq (xa-air-v-op-tag vop) 'var) (equal (xa-air-v-op-arg1 vop) (nth 0 ld-info)))
              (xa-r8ml-scan-copy-body insts (fx+ i 1) n iv mty ldef ld-info ad)
              nil)))
@@ -1063,16 +1058,14 @@
          (xa-r8ml-scan-zero-body insts (fx+ i 1) n iv mty ldef st-info))
         ((and (or (equal op "l.store") (equal op "l.storex")) (null st-info)
               (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type) (equal (str (xa-air-v-op-arg1 (nth 0 as))) mty))
-         (let* ((vop (if (equal op "l.store") (nth 3 as) (nth 5 as)))
-                (ad (xa-r8ml-addr op as iv ldef)))
+         (let* ((vop (if (equal op "l.store") (nth 3 as) (nth 5 as))) (ad (xa-r8ml-addr op as iv ldef)))
            (if (and (not (null ad)) (fx= (cdr ad) 0) (xa-r8ml-zero-val-p vop ldef))
              (xa-r8ml-scan-zero-body insts (fx+ i 1) n iv mty ldef ad)
              nil)))
         (t nil)))))
 
 ;; Safe predecessor-count lookup in `pc-m`, returning 0 for unreachable blocks absent from `pc-m`.
-(def- xa-r8ml-pc (pc-m bn)
-  (if (has pc-m bn) (get pc-m bn) 0))
+(def- xa-r8ml-pc (pc-m bn) (if (has pc-m bn) (get pc-m bn) 0))
 
 ;; Redirect a single `blk-ref` to `old-nm` (with optional `want-zero-p` match) to `new-nm`.
 (def- xa-r8ml-redir-bref (opnd old-nm new-nm want-zero-p)
@@ -1253,12 +1246,9 @@
            (if (and (pairp ea) (null (cdr ea)) (eq (xa-air-v-op-tag (car ea)) 'imm-i)
                     (numberp (xa-air-v-op-arg1 (car ea))) (not (f64p (xa-air-v-op-arg1 (car ea)))))
              (let ((v (xa-air-v-op-arg1 (car ea))))
-               (if (or (eq found 'none) (= found v))
-                 (xa-r8ml-const-entry-in-args (cdr xs) hq-nm v)
-                 nil))
+               (if (or (eq found 'none) (= found v)) (xa-r8ml-const-entry-in-args (cdr xs) hq-nm v) nil))
              nil)))
-        ((eq tg 'sw-arm)
-         (xa-r8ml-const-entry-in-args (cons (nth 2 a) (cdr xs)) hq-nm found))
+        ((eq tg 'sw-arm) (xa-r8ml-const-entry-in-args (cons (nth 2 a) (cdr xs)) hq-nm found))
         (t (xa-r8ml-const-entry-in-args (cdr xs) hq-nm found))))))
 
 ;; Build blocks for overlapping 8B/4B/2B/1B + 16B SIMD zero-fill; returns `(cons entry-nm new-blks)`.
@@ -1401,8 +1391,7 @@
 (def- xa-r8ml-has-zero-entry-p ((blocks vec) (i i64) (n i64) skip-nm hq-nm)
   (if (fx>= i n)
     nil
-    (let* ((blk (vec-ref blocks i))
-           (tm (xa-air-blk-term blk)))
+    (let* ((blk (vec-ref blocks i)) (tm (xa-air-blk-term blk)))
       (cond
         ((or (equal (xa-air-blk-name blk) skip-nm) (null tm))
          (xa-r8ml-has-zero-entry-p blocks (fx+ i 1) n skip-nm hq-nm))
@@ -1529,9 +1518,7 @@
 
 ;; Pick the smallest `tag >= tag0` whose `mlc<tag>_` and `mlz<tag>_` prefixes are absent from `vt` and `bidx`.
 (def xa-r8ml-pick-tag ((tag i64) vt bidx) -> i64
-  (let* ((s (str tag))
-         (pc (cat "mlc" (cat s "_")))
-         (pz (cat "mlz" (cat s "_"))))
+  (let* ((s (str tag)) (pc (cat "mlc" (cat s "_"))) (pz (cat "mlz" (cat s "_"))))
     (if (and (or (not (mapp vt)) (and (xa-air-opt-bw-pfx-free-m vt pc) (xa-air-opt-bw-pfx-free-m vt pz)))
              (or (not (mapp bidx)) (and (xa-air-opt-bw-pfx-free-m bidx pc) (xa-air-opt-bw-pfx-free-m bidx pz))))
       tag
@@ -1542,8 +1529,7 @@
   (cond
     ((fx< i nv2) (xa-r8ml-scz-merge-vi vis (fx+ i 1) nv2 zis j nz ld-h st-h rmap vt taken (cons (vec-ref vis i) acc)))
     ((fx< j nz)
-     (let* ((zi (xa-air-opt-subst-inst (vec-ref zis j) rmap))
-            (ds (xa-air-inst-dsts zi)))
+     (let* ((zi (xa-air-opt-subst-inst (vec-ref zis j) rmap)) (ds (xa-air-inst-dsts zi)))
        (if (and (pairp ds) (null (cdr ds)))
          (let* ((old (xa-air-v-dst-name (car ds)))
                 (fr (xa-r8-fresh-var (cat "scz_" (cat old "_")) 0 vt taken))
@@ -2021,8 +2007,7 @@
         (let* ((tm (xa-air-blk-term blk))
                (oth1 (or has-other (and (not (null tm)) (equal (str (xa-air-term-op tm)) "ret")))))
           (xa-r8cr-scan blocks (fx+ i 1) n canon-m redir-m lh1 oth1))
-        (let* ((bn (xa-air-blk-name blk))
-               (oth1 (or has-other (> k 0))))
+        (let* ((bn (xa-air-blk-name blk)) (oth1 (or has-other (> k 0))))
           (if (has canon-m k)
             (xa-r8cr-scan blocks (fx+ i 1) n canon-m (put redir-m bn (get canon-m k)) lh1 oth1)
             (xa-r8cr-scan blocks (fx+ i 1) n (put canon-m k bn) redir-m lh1 oth1)))))))
@@ -2093,8 +2078,7 @@
 
 ;; Inspect single-pred empty-param block `inc-blk` for `(= (v1 i64) (l.add v (imm-i 1))); (jump (blk-ref jnm args-t))`.
 (def- xa-r8ic-match-arm (inc-blk jref)
-  (let* ((iv (xa-air-blk-insts inc-blk)) (tm (xa-air-blk-term inc-blk))
-         (at (xa-air-blk-attrs inc-blk)))
+  (let* ((iv (xa-air-blk-insts inc-blk)) (tm (xa-air-blk-term inc-blk)) (at (xa-air-blk-attrs inc-blk)))
     (if (not (and (null (xa-air-blk-params inc-blk)) (fx= (vec-len iv) 1)
                   (not (xa-air-v-has-attr-p at "loop-header")) (not (xa-air-v-has-attr-p at "handler"))
                   (not (null tm)) (equal (str (xa-air-term-op tm)) "jump")
@@ -2176,8 +2160,7 @@
     (cat "xa-s-sum|" (cat b (cat "|" a)))))
 
 ;; True when DBM atom `s` is a synthetic sum atom `"xa-s-sum|a|b"`.
-(def xa-air-rt-s-sum-atom-p (s)
-  (and (fx> (len s) 10) (equal (substring s 0 9) "xa-s-sum|")))
+(def xa-air-rt-s-sum-atom-p (s) (and (fx> (len s) 10) (equal (substring s 0 9) "xa-s-sum|")))
 
 ;; Extracts `(a . b)` from synthetic sum atom `"xa-s-sum|a|b"`, or nil if malformed (or containing an extra `'|'`).
 (def- xa-air-rt-s-sum-parts (s)
@@ -2193,8 +2176,7 @@
   (cond ((fx>= i n) -1) ((fx= (char-code-at s i) 124) i) (t (xa-air-rt-s-find-bar s (fx+ i 1) n))))
 
 ;; True when identifier string `s` contains no `'|'` delimiter (safe for `"xa-s-sum|a|b"` encoding).
-(def- xa-air-rt-s-no-bar-p (s)
-  (fx< (xa-air-rt-s-find-bar s 0 (len s)) 0))
+(def- xa-air-rt-s-no-bar-p (s) (fx< (xa-air-rt-s-find-bar s 0 (len s)) 0))
 
 ;; Collects every `"xa-s-sum|a|b"` atom in `atoms` where either `a == nm` or `b == nm`.
 (def- xa-air-rt-s-sum-atoms-for (atoms nm acc)
@@ -2211,16 +2193,13 @@
 (def- xa-air-rt-s-sum-noovf-p (fs a b)
   (if (not (and (xa-air-rt-s-no-bar-p a) (xa-air-rt-s-no-bar-p b)))
     nil
-    (let* ((z (xa-air-rt-s-zero))
-           (la (xa-air-rt-s-bound fs z a))
-           (lb (xa-air-rt-s-bound fs z b)))
+    (let* ((z (xa-air-rt-s-zero)) (la (xa-air-rt-s-bound fs z a)) (lb (xa-air-rt-s-bound fs z b)))
       (if (not (and (not (null la)) (<= la 0) (not (null lb)) (<= lb 0)))
         nil
         (let ((ls (xa-air-rt-s-bound fs z (xa-air-rt-s-sum-atom a b))))
           (if (and (not (null ls)) (<= ls 0))
             t
-            (let ((ha (xa-air-rt-s-bound fs a z))
-                  (hb (xa-air-rt-s-bound fs b z)))
+            (let ((ha (xa-air-rt-s-bound fs a z)) (hb (xa-air-rt-s-bound fs b z)))
               (and (not (null ha)) (not (null hb)) (<= (+ ha hb) 9223372036854775807)))))))))
 
 ;; Propagates lower-bound facts `other + lo_v <= sum` for every overflow-free `"xa-s-sum|a|b"` mentioning `v`.
@@ -2254,8 +2233,7 @@
 (def- xa-air-rt-s-sum-inb-scan (atoms a b n w fs)
   (if (null atoms)
     nil
-    (let* ((sa (car atoms))
-           (ps (xa-air-rt-s-sum-parts sa)))
+    (let* ((sa (car atoms)) (ps (xa-air-rt-s-sum-parts sa)))
       (if (and (not (null ps))
                (xa-air-rt-s-sum-noovf-p fs (car ps) (cdr ps))
                (xa-air-rt-s-prove fs sa n 0)
@@ -2282,8 +2260,7 @@
 (def- xa-air-rt-s-post-cmp-one (l fs)
   (if (null l)
     fs
-    (let* ((a (car l))
-           (ps (xa-air-rt-s-sum-parts a)))
+    (let* ((a (car l)) (ps (xa-air-rt-s-sum-parts a)))
       (cond
         ((not (null ps))
          (xa-air-rt-s-prop-sum-lb (list a) (cdr ps) (xa-air-rt-s-prop-sum-lb (list a) (car ps) fs)))
@@ -2293,8 +2270,7 @@
         (t fs)))))
 
 ;; Propagates overflow-free sum lower-bound facts after comparison facts on `(la, lb)` are recorded in `fs`.
-(def xa-air-rt-s-post-cmp-sums (la lb fs)
-  (xa-air-rt-s-post-cmp-one lb (xa-air-rt-s-post-cmp-one la fs)))
+(def xa-air-rt-s-post-cmp-sums (la lb fs) (xa-air-rt-s-post-cmp-one lb (xa-air-rt-s-post-cmp-one la fs)))
 
 ;; Eliminates every `"xa-s-sum|..."` atom mentioning `x` from `fs` before `x` is overwritten or shifted.
 (def xa-air-rt-s-elim-sums (fs x)
@@ -2303,8 +2279,7 @@
 
 ;; True when synthetic sum atom `a` mentions local name `x` as either addend.
 (def xa-air-rt-s-sum-has-p (a x)
-  (let ((ps (xa-air-rt-s-sum-parts a)))
-    (and (not (null ps)) (or (equal (car ps) x) (equal (cdr ps) x)))))
+  (let ((ps (xa-air-rt-s-sum-parts a))) (and (not (null ps)) (or (equal (car ps) x) (equal (cdr ps) x)))))
 
 ;;; ---- 3-variable exact sum loop invariant prover & zero-trip witness ----
 
@@ -2454,9 +2429,7 @@
   (if (null as) acc
     (let ((a (car as)) (z (xa-air-rt-s-zero)))
       (xa-air-rt-s-sum3-cands (cdr as) assigned fs
-        (if (xa-air-rt-s-prove fs z a 0)
-          (xa-air-rt-s-sum3-cands-b assigned a assigned fs acc)
-          acc)))))
+        (if (xa-air-rt-s-prove fs z a 0) (xa-air-rt-s-sum3-cands-b assigned a assigned fs acc) acc)))))
 
 ;; Verify each `(a b c)` triple over `(while cond body)` (requiring loop-invariant `bnd`) and inject `0 <= b`, `c <= bnd`, `xa-s-sum|a|b == c`.
 (def- xa-air-rt-s-sum3-check (triples cond-e body assigned entry-fs out-fs)
@@ -2554,9 +2527,7 @@
 (def- xa-air-dt-unsafe-insts-p (is (i i64) (n i64))
   (if (fx>= i n)
     nil
-    (let* ((ins (vec-ref is i))
-           (op (str (xa-air-inst-op ins)))
-           (args (xa-air-inst-args ins)))
+    (let* ((ins (vec-ref is i)) (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins)))
       (if (or (equal op "h.arena.enter") (equal op "h.arena.exit")
               (equal op "h.catch.enter") (equal op "h.catch.exit") (equal op "h.case")
               (and (equal op "call.rt") (pairp args) (xa-air-v-otel-scope-rt-p (xa-air-v-callee-name args))))
@@ -2567,8 +2538,7 @@
 (def xa-air-dt-unsafe-p (blks (bi i64) (nb i64))
   (if (fx>= bi nb)
     nil
-    (let* ((b (vec-ref blks bi))
-           (is (xa-air-blk-insts b)))
+    (let* ((b (vec-ref blks bi)) (is (xa-air-blk-insts b)))
       (if (or (xa-air-v-has-attr-p (xa-air-blk-attrs b) "handler")
               (and (vecp is) (xa-air-dt-unsafe-insts-p is 0 (vec-len is))))
         t
@@ -2578,12 +2548,10 @@
 (def- xa-air-dt-scan (blks (bi i64) seen redir)
   (if (fx<= bi 0)
     redir
-    (let* ((b (vec-ref blks bi))
-           (k (xa-air-dt-blk-key b)))
+    (let* ((b (vec-ref blks bi)) (k (xa-air-dt-blk-key b)))
       (if (null k)
         (xa-air-dt-scan blks (fx- bi 1) seen redir)
-        (let ((bn (xa-air-blk-name b))
-              (c (get seen k)))
+        (let ((bn (xa-air-blk-name b)) (c (get seen k)))
           (if (null c)
             (xa-air-dt-scan blks (fx- bi 1) (put seen k bn) redir)
             (xa-air-dt-scan blks (fx- bi 1) seen (put redir bn c))))))))
@@ -2592,8 +2560,7 @@
 (def- xa-air-dt-rw-ops (ops redir acc chg)
   (if (null ops)
     (if chg (reverse acc) nil)
-    (let* ((o (car ops))
-           (tg (if (pairp o) (car o) nil)))
+    (let* ((o (car ops)) (tg (if (pairp o) (car o) nil)))
       (cond
         ((eq tg 'blk-ref)
          (let ((nt (get redir (nth 1 o))))
@@ -2601,8 +2568,7 @@
              (xa-air-dt-rw-ops (cdr ops) redir (cons o acc) chg)
              (xa-air-dt-rw-ops (cdr ops) redir (cons (xa-air-bref nt (nth 2 o)) acc) t))))
         ((eq tg 'sw-arm)
-         (let* ((br (nth 2 o))
-                (nt (get redir (nth 1 br))))
+         (let* ((br (nth 2 o)) (nt (get redir (nth 1 br))))
            (if (null nt)
              (xa-air-dt-rw-ops (cdr ops) redir (cons o acc) chg)
              (xa-air-dt-rw-ops (cdr ops) redir (cons (list 'sw-arm (nth 1 o) (xa-air-bref nt (nth 2 br))) acc) t))))
@@ -2612,8 +2578,7 @@
 (def- xa-air-dt-apply (blks (bi i64) (nb i64) redir acc)
   (if (fx>= bi nb)
     (xa-air-list-to-vec (reverse acc))
-    (let* ((b (vec-ref blks bi))
-           (bn (xa-air-blk-name b)))
+    (let* ((b (vec-ref blks bi)) (bn (xa-air-blk-name b)))
       (if (has redir bn)
         (xa-air-dt-apply blks (fx+ bi 1) nb redir acc)
         (let* ((tm (xa-air-blk-term b))
@@ -2628,8 +2593,7 @@
 ;; in region/handler-free AIR-L functions after inlining and CFG optimizations (`-Os` and Wasm32).
 ;; Intentionally merges equivalent cold traps across distinct source locations; debug attribution uses the survivor.
 (def xa-air-opt-dedup-traps-fn (fn)
-  (let* ((blks (xa-air-fn-blocks fn))
-         (nb (if (vecp blks) (vec-len blks) 0)))
+  (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
     (if (or (fx<= nb 2) (xa-air-dt-unsafe-p blks 0 nb))
       fn
       (let ((redir (xa-air-dt-scan blks (fx- nb 1) (map) (map))))

@@ -4,16 +4,12 @@
 
 ;; Selftest helper: check whether an AArch64 IR list contains an instruction matching an exact tuple.
 (def xa-be-a64-ir-has-exact-op-p (ir pat)
-  (cond
-    ((null ir) nil)
-    ((equal (car ir) pat) t)
-    (t (xa-be-a64-ir-has-exact-op-p (cdr ir) pat))))
+  (cond ((null ir) nil) ((equal (car ir) pat) t) (t (xa-be-a64-ir-has-exact-op-p (cdr ir) pat))))
 ;; Selftest helper: count occurrences of a given mnemonic in an AArch64 IR list.
 (def xa-be-a64-ir-count-op-loop (ir op acc)
   (cond
     ((null ir) acc)
-    ((and (pairp (car ir)) (eq (car (car ir)) op))
-     (xa-be-a64-ir-count-op-loop (cdr ir) op (fx+ acc 1)))
+    ((and (pairp (car ir)) (eq (car (car ir)) op)) (xa-be-a64-ir-count-op-loop (cdr ir) op (fx+ acc 1)))
     (t (xa-be-a64-ir-count-op-loop (cdr ir) op acc))))
 ;; Concatenate a module's per-function IR lists.
 (def xa-be-a64-neon-cat-irs (irs acc)
@@ -307,9 +303,7 @@
             nhr))))))
 ;; Stream a list of AArch64 function IRs into packed stream `sst`.
 (def- xa-be-a64-stream-irs-loop (irs sst)
-  (if (null irs)
-    sst
-    (xa-be-a64-stream-irs-loop (cdr irs) (xa-be-a64-stream-add-fn-ir (car irs) 0 sst))))
+  (if (null irs) sst (xa-be-a64-stream-irs-loop (cdr irs) (xa-be-a64-stream-add-fn-ir (car irs) 0 sst))))
 ;; Compile `funcs` to IRs under `-Os` (collecting ISR labels), outline repeated epilogues, and stream into `sst`.
 (def- xa-be-a64-compile-fns-os-ir-loop (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr irs-acc isr-m)
   (if (null funcs)
@@ -435,8 +429,7 @@
   (xa-be-a64-compile-mod-packed-par-nhr funcs fn-lbl-map data-map cmod fast-ra-p check-p nil))
 ;; `xa-be-a64-compile-mod-packed-par` with no-heap-regs facts `nhr` (nil for runtime modules, a module map for user code).
 (def xa-be-a64-compile-mod-packed-par-nhr (funcs fn-lbl-map data-map cmod fast-ra-p check-p nhr)
-  (let ((nfuncs (xa-list-len funcs))
-        (sv-m (xa-be-a64-compute-sv-lbls funcs fn-lbl-map)))
+  (let ((nfuncs (xa-list-len funcs)) (sv-m (xa-be-a64-compute-sv-lbls funcs fn-lbl-map)))
     (if (or (< nfuncs 32) (not (null (xa-cmod-sandbox-p cmod))))
       (let ((r (if (and (xa-cmod-opt-size-p cmod) (null (xa-cmod-xcmdbg cmod)) (pairp funcs))
                  (let ((r0 (xa-be-a64-compile-fns-os-ir-loop funcs fn-lbl-map data-map cmod fast-ra-p check-p
@@ -451,9 +444,7 @@
                        (xa-air-ok2 (xa-be-a64-stream-finish-chunk sst2) (nth 1 pl)))))
                  (xa-be-a64-compile-fns-packed-loop-nhr funcs fn-lbl-map data-map cmod fast-ra-p check-p
                    (xa-air-ra-target-a64) (xa-be-a64-stream-new 0 nil) sv-m nhr))))
-        (if (xa-air-err-p r)
-          r
-          (xa-air-ok2 (list (nth 0 (cdr r))) (nth 1 (cdr r)))))
+        (if (xa-air-err-p r) r (xa-air-ok2 (list (nth 0 (cdr r))) (nth 1 (cdr r)))))
       (let* ((nworkers 8)
              (q (/ nfuncs nworkers))
              (r (mod nfuncs nworkers))
@@ -477,8 +468,7 @@
      (if (null next) (cons t deps) (xa-be-a64-rt-sv-body (car next) (cdr next) deps fn-lbl-map)))
     ((not (pairp (car xs))) (xa-be-a64-rt-sv-body (cdr xs) next deps fn-lbl-map))
     (t
-     (let* ((f (car xs))
-            (op (car f)))
+     (let* ((f (car xs)) (op (car f)))
        (case op
          (ret (if (pairp (cddr f)) nil (xa-be-a64-rt-sv-body (cdr xs) next deps fn-lbl-map)))
          (tailcall-clo nil)
@@ -509,8 +499,7 @@
            (nm (xa-be-a64-fn-lbl (xa-air-fn-name fn) fn-lbl-map))
            (r (xa-be-a64-sv-scan-blks blks 0 (xa-air-v-nblks blks) fn-lbl-map nil))
            (ok (and (car r) (xa-air-pwf-ro-cs-in-p (cdr r) sv-m))))
-      (and (equal (not (null ok)) (has sv-m nm))
-           (xa-be-a64-rt-sv-matches-p (cdr fns) fn-lbl-map sv-m)))))
+      (and (equal (not (null ok)) (has sv-m nm)) (xa-be-a64-rt-sv-matches-p (cdr fns) fn-lbl-map sv-m)))))
 ;; Build round-robin balanced AArch64 runtime worker tasks from bucket map `bmap`.
 (def- xa-be-a64-rr-rt-tasks (bmap k nworkers id0 id-step cmod fn-lbl-map data-map fast-p shared acc)
   (if (fx>= k nworkers)
@@ -549,8 +538,7 @@
       nil)))
 ;; A prediction mismatch discards every packed worker result before linking.
 (def- xa-be-a64-full-rt-lowered-p (chunks i n)
-  (or (fx>= i n)
-      (and (not (null (at chunks i))) (xa-be-a64-full-rt-lowered-p chunks (fx+ i 1) n))))
+  (or (fx>= i n) (and (not (null (at chunks i))) (xa-be-a64-full-rt-lowered-p chunks (fx+ i 1) n))))
 ;; Partition runtime forms round-robin across workers with optional `no-sb2-p` dead-sandbox folding and
 ;; closed-world `no-mv-p` `"sv-nomv-a64"` tagging.
 (def xa-be-a64-compile-full-rt-packed-opts (rforms sigs fn-lbl-map data-map cmod no-sb2-p no-mv-p)
@@ -605,10 +593,7 @@
 (def- xa-be-a64-ast-sv-expr-loop (stk fn-sigs fn-lbl-map deps)
   (if (null stk)
     (cons t deps)
-    (let* ((it (car stk))
-           (rem (cdr stk))
-           (e (car it))
-           (env (cdr it)))
+    (let* ((it (car stk)) (rem (cdr stk)) (e (car it)) (env (cdr it)))
       (cond
         ((or (not (pairp e)) (not (xa-air-proper-list-p e)))
          (xa-be-a64-ast-sv-expr-loop rem fn-sigs fn-lbl-map deps))
@@ -655,16 +640,14 @@
              ((or (equal hn "let") (equal hn "let*"))
               (if (or (null args) (not (xa-air-proper-list-p (car args))))
                 (cons nil nil)
-                (let ((nenv (xa-air-l-bind-let-names (car args) env))
-                      (bdy (cdr args)))
+                (let ((nenv (xa-air-l-bind-let-names (car args) env)) (bdy (cdr args)))
                   (xa-be-a64-ast-sv-expr-loop
                     (if (null bdy) rem (cons (cons (car (reverse bdy)) nenv) rem))
                     fn-sigs fn-lbl-map deps))))
              ((or (equal hn "mv-let") (equal hn "bind"))
               (if (or (null args) (null (cdr args)) (not (xa-air-proper-list-p (car args))))
                 (cons nil nil)
-                (let ((nenv (xa-air-l-bind-sym-names (car args) env))
-                      (bdy (cdr (cdr args))))
+                (let ((nenv (xa-air-l-bind-sym-names (car args) env)) (bdy (cdr (cdr args))))
                   (xa-be-a64-ast-sv-expr-loop
                     (if (null bdy) rem (cons (cons (car (reverse bdy)) nenv) rem))
                     fn-sigs fn-lbl-map deps))))
@@ -678,8 +661,7 @@
                                   (equal an "vec") (equal an "append") (equal an "string-append")))))
                 (xa-be-a64-ast-sv-expr-loop rem fn-sigs fn-lbl-map deps)
                 (cons nil nil)))
-             ((or (equal hn "catch-return") (equal hn "return-val") (equal hn "->>"))
-              (cons nil nil))
+             ((or (equal hn "catch-return") (equal hn "return-val") (equal hn "->>")) (cons nil nil))
              (is-ali
               (if (xa-be-a64-ast-sv-builtin-p hn)
                 (xa-be-a64-ast-sv-expr-loop rem fn-sigs fn-lbl-map deps)
@@ -688,8 +670,7 @@
              ((xa-sb-has-p hn fn-sigs)
               (xa-be-a64-ast-sv-expr-loop rem fn-sigs fn-lbl-map
                 (cons (xa-be-a64-fn-lbl hn fn-lbl-map) deps)))
-             ((xa-be-a64-ast-sv-builtin-p hn)
-              (xa-be-a64-ast-sv-expr-loop rem fn-sigs fn-lbl-map deps))
+             ((xa-be-a64-ast-sv-builtin-p hn) (xa-be-a64-ast-sv-expr-loop rem fn-sigs fn-lbl-map deps))
              (t (cons nil nil)))))))))
 ;; Initial scan of parsed top-level AST defs for single-value return eligibility in the fused parallel pipeline.
 (def- xa-be-a64-ast-sv-init (defs fn-sigs fn-lbl-map sv-m deps)
@@ -713,9 +694,7 @@
 ;; for the fused parallel AArch64 pipeline (`>=64` defs).
 (def xa-be-a64-compute-ast-sv-lbls (defs fn-sigs fn-lbl-map)
   (let ((ir (xa-be-a64-ast-sv-init defs fn-sigs fn-lbl-map (map) nil)))
-    (if (null (cdr ir))
-      (car ir)
-      (xa-be-x64-sv-fixpoint (cdr ir) (car ir)))))
+    (if (null (cdr ir)) (car ir) (xa-be-x64-sv-fixpoint (cdr ir) (car ir)))))
 ;; Partition top-level AST definitions into parallel tasks with disjoint label-id and data-id ranges
 ;; for the fused AST -> AIR-H -> AIR-L -> AArch64 packed pipeline (`prof` and `sv-m` ride along).
 (def xa-be-a64-split-fused-chunks-loop (items k nworkers q r id0 cmodp fn-sigs fn-lbl-map0 top-fn prof sv-m acc)
@@ -769,9 +748,7 @@
                      (xa-air-rt-jit-fn-name-p (xa-air-fn-name afn4))
                      (xa-air-m4b-any-full-runtime-ref-p fn-refs)
                      (and (not (eq nb-acc bclo-acc)) (xa-air-m4b-any-full-runtime-ref-p nb-acc))))
-           (rr (if jit1
-                 (cons rt-seen rt-acc)
-                 (xa-be-a64-dedup-refs-loop fn-refs rt-seen rt-acc)))
+           (rr (if jit1 (cons rt-seen rt-acc) (xa-be-a64-dedup-refs-loop fn-refs rt-seen rt-acc)))
            (res (xa-be-a64-compile-fn-with-tgt-sv-nhr afn4 fn-lbl-map data-map mod nil nil target sv-m 'local)))
       (if (xa-air-err-p res)
         (error (cdr res))
@@ -921,14 +898,10 @@
                     (fx>= (nth 1 ins2) 8) (fx<= (nth 1 ins2) 15) (equal (nth 2 ins2) 17)))))))
 ;; Flatten a forward list of `(ins-len . ins-list)` epilogue units into a plain instruction list.
 (def- xa-be-a64-epi-flat-units (us acc)
-  (if (null us)
-    (reverse acc)
-    (xa-be-a64-epi-flat-units (cdr us) (xa-rev-prepend (cdr (car us)) acc))))
+  (if (null us) (reverse acc) (xa-be-a64-epi-flat-units (cdr us) (xa-rev-prepend (cdr (car us)) acc))))
 ;; Push reversed units `urev` verbatim onto reversed IR accumulator `acc`.
 (def- xa-be-a64-epi-flush-rev (urev acc)
-  (if (null urev)
-    acc
-    (xa-be-a64-epi-flush-rev (cdr urev) (xa-rev-prepend (cdr (car urev)) acc))))
+  (if (null urev) acc (xa-be-a64-epi-flush-rev (cdr urev) (xa-rev-prepend (cdr (car urev)) acc))))
 ;; First label string of function IR `ir`, or `""` if none.
 (def- xa-be-a64-epi-fn-lbl (ir)
   (if (and (pairp ir) (eq (car (car ir)) 'lbl) (stringp (nth 1 (car ir)))) (nth 1 (car ir)) ""))
@@ -937,15 +910,13 @@
 (def- xa-be-a64-epi-trim-rev (urev cap acc tot)
   (if (or (null urev) (fx> (fx+ tot (car (car urev))) cap))
     (cons (reverse acc) tot)
-    (let ((u (car urev)))
-      (xa-be-a64-epi-trim-rev (cdr urev) cap (cons u acc) (fx+ tot (car u))))))
+    (let ((u (car urev))) (xa-be-a64-epi-trim-rev (cdr urev) cap (cons u acc) (fx+ tot (car u))))))
 ;; Split reversed epilogue unit list `urev` into `(cons keep-rev flush-fwd)` keeping at most `cap` trailing instructions
 ;; (flush-fwd contains any older overflow units in forward order so `rw-ir` preserves them verbatim).
 (def- xa-be-a64-epi-split-rev (urev cap keep tot)
   (if (or (null urev) (fx> (fx+ tot (car (car urev))) cap))
     (cons (reverse keep) (reverse urev))
-    (let ((u (car urev)))
-      (xa-be-a64-epi-split-rev (cdr urev) cap (cons u keep) (fx+ tot (car u))))))
+    (let ((u (car urev))) (xa-be-a64-epi-split-rev (cdr urev) cap (cons u keep) (fx+ tot (car u))))))
 ;; Scan one function IR for epilogue sites (`3 <= len <= 24`), returning `(list full-cnt full-ord sites tot-ins)`.
 (def- xa-be-a64-epi-scan-ir (xs urev ilen fcnt ford sites tot)
   (if (null xs)
@@ -964,8 +935,7 @@
          (xa-be-a64-epi-scan-ir (cdr r1) (cons (cons 2 (list ins (car r1))) urev) (fx+ ilen 2) fcnt ford sites (fx+ tot 2)))
         ((xa-be-a64-epi-ins1-ok-p ins)
          (xa-be-a64-epi-scan-ir r1 (cons (cons 1 (list ins)) urev) (fx+ ilen 1) fcnt ford sites (fx+ tot 1)))
-        (t
-         (xa-be-a64-epi-scan-ir r1 nil 0 fcnt ford sites (fx+ tot 1)))))))
+        (t (xa-be-a64-epi-scan-ir r1 nil 0 fcnt ford sites (fx+ tot 1)))))))
 ;; Scan all IR lists in `irs`, counting ALL functions' instructions in `tot-ins` (including skipped functions so
 ;; `+-128 MiB` branch reachability accounts for skipped text), and collecting sites only from non-skipped functions.
 (def- xa-be-a64-epi-scan-irs (irs skip-m fcnt ford sites tot)
@@ -981,8 +951,7 @@
 (def- xa-be-a64-epi-match-longest (units rem m pfx-rev)
   (if (fx< rem 3)
     nil
-    (let* ((seq (xa-be-a64-epi-flat-units units nil))
-           (hit (get m seq)))
+    (let* ((seq (xa-be-a64-epi-flat-units units nil)) (hit (get m seq)))
       (if (not (null hit))
         (cons pfx-rev hit)
         (let ((u0 (car units)))
@@ -1003,15 +972,13 @@
     (let* ((st (car sites)) (len (car st)) (us (cdr st)))
       (if (not (null (xa-be-a64-epi-match-longest us len chosen-m nil)))
         (xa-be-a64-epi-count-rem-sufs (cdr sites) chosen-m scnt sord rem-acc)
-        (let* ((u0 (car us))
-               (sr (xa-be-a64-epi-add-sufs (cdr us) (fx- len (car u0)) scnt sord)))
+        (let* ((u0 (car us)) (sr (xa-be-a64-epi-add-sufs (cdr us) (fx- len (car u0)) scnt sord)))
           (xa-be-a64-epi-count-rem-sufs (cdr sites) chosen-m (car sr) (cdr sr) (cons st rem-acc)))))))
 ;; Tally actual longest-match hits across `rem-sites` against `cand-m`.
 (def- xa-be-a64-epi-tally-hits (rem-sites cand-m hcnt)
   (if (null rem-sites)
     hcnt
-    (let* ((st (car rem-sites))
-           (hit (xa-be-a64-epi-match-longest (cdr st) (car st) cand-m nil)))
+    (let* ((st (car rem-sites)) (hit (xa-be-a64-epi-match-longest (cdr st) (car st) cand-m nil)))
       (if (null hit)
         (xa-be-a64-epi-tally-hits (cdr rem-sites) cand-m hcnt)
         (let* ((k (cdr hit)) (c0 (get hcnt k)))
@@ -1128,14 +1095,12 @@
 (def- xa-be-a64-obj-patch-map (patches m)
   (if (null patches)
     m
-    (let ((p (car patches)))
-      (xa-be-a64-obj-patch-map (cdr patches) (put m (car p) (cdr p))))))
+    (let ((p (car patches))) (xa-be-a64-obj-patch-map (cdr patches) (put m (car p) (cdr p))))))
 ;; Serialize packed AArch64 words `pvec[i..n)` with sparse `pmap` overrides into 1024-word string blocks,
 ;; enforcing zero raw Linux `svc` instructions on Apple targets.
 (def- xa-be-a64-obj-pvec-loop ((pvec i64-vec) (i i64) (n i64) pmap apple-p blk (nblk i64) done)
   (cond
-    ((fx>= i n)
-     (bytes-concat (reverse (if (null blk) done (cons (bytes-concat (reverse blk)) done)))))
+    ((fx>= i n) (bytes-concat (reverse (if (null blk) done (cons (bytes-concat (reverse blk)) done)))))
     ((fx>= nblk 1024)
      (xa-be-a64-obj-pvec-loop pvec i n pmap apple-p nil 0 (cons (bytes-concat (reverse blk)) done)))
     (t
@@ -1152,9 +1117,7 @@
 (def- xa-be-a64-obj-merge-sdefs (sdefs (cvbase i64) lbls seen acc)
   (if (null sdefs)
     (list lbls seen acc)
-    (let* ((ent (car sdefs))
-           (nm (car ent))
-           (off (fx+ cvbase (cdr ent))))
+    (let* ((ent (car sdefs)) (nm (car ent)) (off (fx+ cvbase (cdr ent))))
       (if (has lbls nm)
         (error (cat "Duplicate AArch64 label: " (str nm)))
         (xa-be-a64-obj-merge-sdefs (cdr sdefs) cvbase (put lbls nm (cons off t))
@@ -1178,8 +1141,7 @@
 ;; Convert one chunk's deferred relocations into `(patches trels-acc ext-set exts-acc syn-m syn-defs)`.
 (def- xa-be-a64-obj-chunk-rels (rels (cvbase i64) oenv prev-qs patches trels ext-set exts syn-m syn-defs)
   (if (null rels)
-    (let ((_u (xa-be-a64-qs-chk-unpaired prev-qs)))
-      (list patches trels ext-set exts syn-m syn-defs))
+    (let ((_u (xa-be-a64-qs-chk-unpaired prev-qs))) (list patches trels ext-set exts syn-m syn-defs))
     (let* ((rel (car rels))
            (kind (nth 0 rel))
            (widx (nth 1 rel))
@@ -1266,8 +1228,7 @@
            (xa-be-a64-obj-chunk-rels (cdr rels) cvbase oenv nil
              (cons (cons (fx+ widx 1) w1) (cons (cons widx w0) patches))
              (cons tr1 (cons tr0 trels)) ext-set exts (nth 1 sr) (nth 2 sr))))
-        (t
-         (error (cat "xa-be-a64-obj-chunk-rels: unknown reloc kind: " (str kind))))))))
+        (t (error (cat "xa-be-a64-obj-chunk-rels: unknown reloc kind: " (str kind))))))))
 ;; Patch and serialize all placed user code chunks into `(list bytes-list trels-rev ext-set exts-rev syn-defs)`.
 (def- xa-be-a64-obj-encode-chunks (placed oenv apple-p b-acc trels ext-set exts syn-m syn-defs)
   (if (null placed)

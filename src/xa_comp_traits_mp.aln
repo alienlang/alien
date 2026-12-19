@@ -25,46 +25,33 @@
 ;;; ---- trait record accessors ------------------------------------------------
 
 ;; Every type parameter of a trait record, in declaration order (a Wave-T11 record carries only the first).
-(def xa-trmp-trec-tps (trec)
-  (let ((tps (xa-nth-safe 4 trec)))
-    (if (pairp tps) tps (list (nth 1 trec)))))
+(def xa-trmp-trec-tps (trec) (let ((tps (xa-nth-safe 4 trec))) (if (pairp tps) tps (list (nth 1 trec)))))
 ;; Number of type parameters of a trait record.
-(def xa-trmp-trec-n (trec)
-  (xa-list-len (xa-trmp-trec-tps trec)))
+(def xa-trmp-trec-n (trec) (xa-list-len (xa-trmp-trec-tps trec)))
 ;; Supertraits of a trait record as `(super-low index ...)` entries; a Wave-T11 record maps its identity supers.
 (def xa-trmp-trec-smaps (trec)
-  (let ((sm (xa-nth-safe 5 trec)))
-    (if (pairp sm) sm (xa-trmp-ident-smaps (xa-nth-safe 3 trec) nil))))
+  (let ((sm (xa-nth-safe 5 trec))) (if (pairp sm) sm (xa-trmp-ident-smaps (xa-nth-safe 3 trec) nil))))
 ;; Identity index maps `(s 0)` of the Wave-T11 supertrait names of a single-parameter trait.
 (def- xa-trmp-ident-smaps (ss acc)
   (if (null (pairp ss)) (reverse acc) (xa-trmp-ident-smaps (cdr ss) (cons (list (car ss) 0) acc))))
 ;; Associated type declarations of a trait record, `((name-low disp (bound-low ...)) ...)`.
-(def xa-trmp-trec-assocs (trec)
-  (xa-nth-safe 6 trec))
+(def xa-trmp-trec-assocs (trec) (xa-nth-safe 6 trec))
 ;; Trait record of a lowercase trait name, or nil.
-(def xa-trmp-trec (tlow ctx)
-  (let ((h (xa-avl-get (cat "t:" tlow) ctx))) (if (null h) nil (cdr h))))
+(def xa-trmp-trec (tlow ctx) (let ((h (xa-avl-get (cat "t:" tlow) ctx))) (if (null h) nil (cdr h))))
 ;; Tests whether a trait takes the Wave-T15 path: several parameters, associated types or index-mapped supers.
-(def xa-trmp-mp-trec-p (trec)
-  (pairp (xa-nth-safe 4 trec)))
+(def xa-trmp-mp-trec-p (trec) (pairp (xa-nth-safe 4 trec)))
 
 ;;; ---- small helpers -----------------------------------------------------------
 
 ;; Tests whether a datum is a keyword symbol such as `:type` or `:where`.
-(def xa-trmp-kw-p (x)
-  (and (symbolp x) (not (null x)) (> (len (str x)) 1) (equal (at (str x) 0) 58)))
+(def xa-trmp-kw-p (x) (and (symbolp x) (not (null x)) (> (len (str x)) 1) (equal (at (str x) 0) 58)))
 ;; Tests whether a datum is the `:type` keyword that heads an associated type entry.
-(def- xa-trmp-type-kw-p (x)
-  (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) ":type")))
+(def- xa-trmp-type-kw-p (x) (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) ":type")))
 ;; Tests whether a trait or impl body entry is an associated type entry `(:type ...)`.
-(def xa-trmp-assoc-entry-p (e)
-  (and (pairp e) (xa-trmp-type-kw-p (car e))))
+(def xa-trmp-assoc-entry-p (e) (and (pairp e) (xa-trmp-type-kw-p (car e))))
 ;; Position of a string in a list, or -1.
 (def- xa-trmp-index-of (s xs i)
-  (cond
-    ((null (pairp xs)) -1)
-    ((equal s (car xs)) i)
-    (t (xa-trmp-index-of s (cdr xs) (+ i 1)))))
+  (cond ((null (pairp xs)) -1) ((equal s (car xs)) i) (t (xa-trmp-index-of s (cdr xs) (+ i 1)))))
 ;; Elements of `xs` at each index of `is`, in index order (nil for an out-of-range index).
 (def- xa-trmp-pick (xs is acc)
   (if (null (pairp is)) (reverse acc) (xa-trmp-pick xs (cdr is) (cons (xa-nth-safe (car is) xs) acc))))
@@ -75,14 +62,11 @@
     ((equal acc "") (xa-trmp-join (cdr xs) sep (car xs)))
     (t (xa-trmp-join (cdr xs) sep (cat acc (cat sep (car xs)))))))
 ;; Display form of a type tuple in diagnostics: `(i64 str)`.
-(def xa-trmp-tuple-show (tys)
-  (format-sexp tys))
+(def xa-trmp-tuple-show (tys) (format-sexp tys))
 ;; Canonical identity of a concrete type tuple: the Wave-T11 identity for one position, else the printed list
 ;; of the per-position structural keys (printing is injective under the One Reader rule).
 (def xa-trmp-tuple-ident (tys)
-  (if (null (cdr tys))
-    (xa-tr-ty-ident (car tys))
-    (format-sexp (xa-trmp-keys tys nil))))
+  (if (null (cdr tys)) (xa-tr-ty-ident (car tys)) (format-sexp (xa-trmp-keys tys nil))))
 ;; Structural keys of every type of a list.
 (def xa-trmp-keys (tys acc)
   (if (null (pairp tys)) (reverse acc) (xa-trmp-keys (cdr tys) (cons (xa-tr-ty-key (car tys)) acc))))
@@ -129,16 +113,12 @@
         (xa-trmp-nonident-super-p (cdr (cdr f)) (nth 1 hdr))))))
 ;; Tests whether a trait body declares an associated type.
 (def xa-trmp-has-assoc-p (xs)
-  (cond
-    ((null (pairp xs)) nil)
-    ((xa-trmp-assoc-entry-p (car xs)) t)
-    (t (xa-trmp-has-assoc-p (cdr xs)))))
+  (cond ((null (pairp xs)) nil) ((xa-trmp-assoc-entry-p (car xs)) t) (t (xa-trmp-has-assoc-p (cdr xs)))))
 ;; Tests whether a `:super` clause applies a supertrait to anything other than the single parameter `tp`.
 (def- xa-trmp-nonident-super-p (xs tp)
   (if (null (and (pairp xs) (xa-tr-super-kw-p (car xs)) (pairp (cdr xs)) (pairp (nth 1 xs))))
     nil
-    (let ((spec (nth 1 xs)))
-      (xa-trmp-nonident-loop (if (symbolp (car spec)) (list spec) spec) tp))))
+    (let ((spec (nth 1 xs))) (xa-trmp-nonident-loop (if (symbolp (car spec)) (list spec) spec) tp))))
 ;; Scans supertrait entries for one that is not a single-argument `(Super x)` (the Wave-T11 path validates those,
 ;; with its own diagnostics, when the declaring trait has one parameter).
 (def- xa-trmp-nonident-loop (es tp)
@@ -177,15 +157,13 @@
 (def- xa-trmp-super-idxs (xs tps sdisp disp acc)
   (if (null (pairp xs))
     (reverse acc)
-    (let* ((a (car xs))
-           (i (if (symbolp a) (xa-trmp-index-of (string-downcase (str a)) tps 0) -1)))
+    (let* ((a (car xs)) (i (if (symbolp a) (xa-trmp-index-of (string-downcase (str a)) tps 0) -1)))
       (if (< i 0)
         (error (cat "Trait error: supertrait " (cat sdisp (cat " of trait " (cat disp
           (cat " must be applied to type parameters of " disp))))))
         (xa-trmp-super-idxs (cdr xs) tps sdisp disp (cons i acc))))))
 ;; Transitive supertrait names of a work list (each visited once, the walk bounded), over index-mapped records.
-(def xa-trmp-super-names-close (work ctx)
-  (xa-trmp-snc-loop work ctx nil nil 0))
+(def xa-trmp-super-names-close (work ctx) (xa-trmp-snc-loop work ctx nil nil 0))
 ;; Breadth-first walk of `xa-trmp-super-names-close`.
 (def- xa-trmp-snc-loop (work ctx seen acc n)
   (cond
@@ -288,14 +266,12 @@
     ((xa-trmp-mentions-p (cdr (car ps)) tp ctx) i)
     (t (xa-trmp-param-mention (cdr ps) tp (+ i 1) ctx))))
 ;; Tests whether a type expression mentions the type variable `tp` outside the arguments of a projection.
-(def- xa-trmp-mentions-p (ty tp ctx)
-  (xa-trmp-mentions-loop (list ty) tp ctx))
+(def- xa-trmp-mentions-p (ty tp ctx) (xa-trmp-mentions-loop (list ty) tp ctx))
 ;; Explicit-stack walk of `xa-trmp-mentions-p`.
 (def- xa-trmp-mentions-loop (stk tp ctx)
   (if (null stk)
     nil
-    (let ((x (car stk))
-          (rem (cdr stk)))
+    (let ((x (car stk)) (rem (cdr stk)))
       (cond
         ((null x) (xa-trmp-mentions-loop rem tp ctx))
         ((symbolp x) (if (equal (string-downcase (str x)) tp) t (xa-trmp-mentions-loop rem tp ctx)))
@@ -306,8 +282,7 @@
 ;; names of the map it holds are expanded, otherwise every trait parameter is substituted at once through the
 ;; AVL map `env`, which is how an impl of a multi-parameter trait instantiates its signatures and default bodies.
 (def xa-trmp-subst-mode (ty env)
-  (let ((h (xa-avl-get " ?bare" env))
-        (nm (xa-avl-get " ?norm" env)))
+  (let ((h (xa-avl-get " ?bare" env)) (nm (xa-avl-get " ?norm" env)))
     (cond
       ((not (null h)) (xa-trat-bare-ty ty (cdr h)))
       ((null nm) (xa-tr-subst-env ty env))
@@ -331,8 +306,7 @@
     ((pairp (cdr f)) (xa-tref-strip-app (nth 1 f)))
     (t nil)))
 ;; Target types of an impl form, `(T1 ... Tn)`.
-(def- xa-trmp-impl-targets (f)
-  (let ((h (xa-trmp-impl-hdr f))) (if (pairp h) (cdr h) nil)))
+(def- xa-trmp-impl-targets (f) (let ((h (xa-trmp-impl-hdr f))) (if (pairp h) (cdr h) nil)))
 ;; Wave-T15 A+B: rejects an impl any of whose target positions is a structural record type, written directly or
 ;; through a type alias (impl variables shadow aliases of the same name). Records are not impl targets this wave.
 (def xa-trmp-chk-rec-targets (f ctx)
@@ -392,10 +366,7 @@
          (if (pairp ivs) "" "; a structured target is implemented by (impl ((a Trait) ...) (Trait (C a ...)) ...)"))))))))))
 ;; Tests whether every name of `xs` occurs in `ys`.
 (def xa-trmp-all-in-p (xs ys)
-  (cond
-    ((null xs) t)
-    ((xa-str-in-list-p (car xs) ys) (xa-trmp-all-in-p (cdr xs) ys))
-    (t nil)))
+  (cond ((null xs) t) ((xa-str-in-list-p (car xs) ys) (xa-trmp-all-in-p (cdr xs) ys)) (t nil)))
 ;; Parses every target position of an impl into patterns.
 (def- xa-trmp-parse-patterns (tys ivs tdisp tydisp ctx acc)
   (if (null (pairp tys))
@@ -429,10 +400,7 @@
     (t t)))
 ;; Mangled component of one pattern: a concrete type's component, a constructor's z-encoded head, or `zv`.
 (def- xa-trmp-pattern-comp (p)
-  (cond
-    ((eq (car p) 'c) (xa-tr-ty-comp (nth 1 p)))
-    ((eq (car p) 'k) (xa-tr-zenc (nth 1 p)))
-    (t "zv")))
+  (cond ((eq (car p) 'c) (xa-tr-ty-comp (nth 1 p))) ((eq (car p) 'k) (xa-tr-zenc (nth 1 p))) (t "zv")))
 ;; Component of a pattern tuple: per-position components joined by `__`.
 (def xa-trmp-patterns-comp (pats acc)
   (if (null pats)
@@ -455,8 +423,7 @@
     ((xa-trmp-pat-overlap-p (car ps) (car qs)) (xa-trmp-overlap-p (cdr ps) (cdr qs)))
     (t nil)))
 ;; Impl targets of one trait registered so far, `((patterns . tuple-display) ...)` (local and seeded).
-(def xa-trmp-ip-of (tlow ctx)
-  (let ((h (xa-avl-get (cat "ip:" tlow) ctx))) (if (null h) nil (cdr h))))
+(def xa-trmp-ip-of (tlow ctx) (let ((h (xa-avl-get (cat "ip:" tlow) ctx))) (if (null h) nil (cdr h))))
 ;; Local coherence: rejects an impl whose target tuple unifies with one already registered for the trait.
 (def xa-trmp-chk-overlap (pats tydisp tdisp ips)
   (cond
@@ -549,8 +516,7 @@
         (list (nth 5 info) (cdr (cdr p0)) (car (nth 3 info)) (nth 4 info) (nth 6 info)) ctx1)
       ctx1)))
 ;; Wave-T15 impls noted for the supertrait check.
-(def xa-trmp-notes (ctx)
-  (let ((h (xa-avl-get " ?mpimpls" ctx))) (if (null h) nil (cdr h))))
+(def xa-trmp-notes (ctx) (let ((h (xa-avl-get " ?mpimpls" ctx))) (if (null h) nil (cdr h))))
 ;; Records the in-scope constraints of each inherited default method (`dc:<helper>`), which Section 2.6 step 3
 ;; resolves its still-undetermined trait calls against.
 (def- xa-trmp-note-dc (ds cl ctx)
@@ -572,8 +538,7 @@
   (if (null ts) acc (xa-trmp-unary-cons-1 v (cdr ts) (cons (list (string-downcase (car ts)) (sym v)) acc))))
 ;; Supertrait closure of a constraint list through the index maps, each constraint kept once and the walk
 ;; bounded by `xa-tr-super-cap`.
-(def- xa-trmp-close-cons (cs ctx)
-  (xa-trmp-close-loop cs ctx nil nil 0))
+(def- xa-trmp-close-cons (cs ctx) (xa-trmp-close-loop cs ctx nil nil 0))
 ;; Work-list walk of `xa-trmp-close-cons`.
 (def- xa-trmp-close-loop (work ctx seen acc n)
   (cond
@@ -585,8 +550,7 @@
             (more (if (null r) nil (xa-trmp-super-insts (xa-trmp-trec-smaps r) (cdr c) nil))))
        (xa-trmp-close-loop (xa-append-fast (cdr work) more) ctx (xa-avl-put (xa-trmp-con-key c) t seen) (cons c acc) (+ n 1))))))
 ;; Key of one constraint: its trait and the structural keys of its arguments.
-(def- xa-trmp-con-key (c)
-  (xa-tr-k2 (car c) (format-sexp (xa-trmp-keys (cdr c) nil))))
+(def- xa-trmp-con-key (c) (xa-tr-k2 (car c) (format-sexp (xa-trmp-keys (cdr c) nil))))
 ;; The supertrait constraints one constraint's arguments induce through a trait's index maps.
 (def- xa-trmp-super-insts (sm args acc)
   (if (null sm)
@@ -685,14 +649,10 @@
 ;;; ---- pattern matching against concrete tuples ----------------------------------------
 
 ;; Parameterized impl records of a Wave-T15 trait, `((patterns ivars tydisp binds comp targets) ...)`.
-(def xa-trmp-pp-of (tlow ctx)
-  (let ((h (xa-avl-get (cat "pp:" tlow) ctx))) (if (null h) nil (cdr h))))
+(def xa-trmp-pp-of (tlow ctx) (let ((h (xa-avl-get (cat "pp:" tlow) ctx))) (if (null h) nil (cdr h))))
 ;; Tests whether every type of a tuple has a canonical identity (no unknown position).
 (def xa-trmp-closed-tuple-p (tys)
-  (cond
-    ((null tys) t)
-    ((null (xa-tr-ty-ident (car tys))) nil)
-    (t (xa-trmp-closed-tuple-p (cdr tys)))))
+  (cond ((null tys) t) ((null (xa-tr-ty-ident (car tys))) nil) (t (xa-trmp-closed-tuple-p (cdr tys)))))
 ;; Matches a pattern tuple against a type tuple, returning the AVL binding of the impl variables or `'fail`.
 (def xa-trmp-pats-match (pats tys env)
   (cond
@@ -725,14 +685,12 @@
 ;; Wildcard marker an expected type carries for a callee type variable it cannot fix (`" ?want"` hygiene).
 (def- xa-trmp-wild () '__xat_w)
 ;; Expected type of the expression being rewritten, or nil.
-(def xa-trmp-want-get (tps)
-  (let ((h (xa-avl-get " ?want" tps))) (if (null h) nil (cdr h))))
+(def xa-trmp-want-get (tps) (let ((h (xa-avl-get " ?want" tps))) (if (null h) nil (cdr h))))
 ;; The mode map with `w` as the expected type (unchanged when both are nil, so want-free code pays nothing).
 (def xa-trmp-want-put (tps w)
   (if (and (null w) (null (xa-trmp-want-get tps))) tps (xa-avl-put " ?want" w tps)))
 ;; The mode map with the expected type cleared.
-(def xa-trmp-want-clear (tps)
-  (xa-trmp-want-put tps nil))
+(def xa-trmp-want-clear (tps) (xa-trmp-want-put tps nil))
 ;; Replaces every callee type variable of `tpset` still free in an expected type by the wildcard, so a caller
 ;; variable can never be captured by a callee parameter of the same name.
 (def- xa-trmp-want-hyg (ty tpset)
@@ -742,8 +700,7 @@
     ((pairp ty) (cons (xa-trmp-want-hyg1 (car ty) tpset) (xa-trmp-want-hyg1 (cdr ty) tpset)))
     (t ty)))
 ;; Indirection keeping `xa-trmp-want-hyg` free of non-tail direct self-recursion.
-(def- xa-trmp-want-hyg1 (ty tpset)
-  (xa-trmp-want-hyg ty tpset))
+(def- xa-trmp-want-hyg1 (ty tpset) (xa-trmp-want-hyg ty tpset))
 ;; Tests whether an inferred or expected type is imprecise and binds nothing: unknown, `any`, the wildcard, or a
 ;; bare container name.
 (def- xa-trmp-wild-p (ty)
@@ -786,8 +743,7 @@
   (let ((h (or (xa-avl-get (cat "mkf:" hn) ctx) (xa-avl-get (cat "vf:" hn) ctx))))
     (if (or (null h) (null (xa-trmp-want-owner-p (car (cdr h)) w)))
       nil
-      (let* ((tvs (car (cdr (cdr h))))
-             (env (xa-tr-bind-ty-args tvs (if (pairp w) (cdr w) nil) nil)))
+      (let* ((tvs (car (cdr (cdr h)))) (env (xa-tr-bind-ty-args tvs (if (pairp w) (cdr w) nil) nil)))
         (xa-trmp-want-hyg-list (cdr (cdr (cdr h))) env (xa-str-list-to-avl tvs nil) nil)))))
 ;; Tests whether an expected type names the type a constructor builds (its head or bare name), so an unrelated
 ;; expected type (a union, another struct) never lends the constructor its arguments.
@@ -852,8 +808,7 @@
     ((pairp ty) (cons (xa-trmp-want-hyg-unbound1 (car ty) tpset ienv) (xa-trmp-want-hyg-unbound1 (cdr ty) tpset ienv)))
     (t ty)))
 ;; Indirection keeping `xa-trmp-want-hyg-unbound` free of non-tail direct self-recursion.
-(def- xa-trmp-want-hyg-unbound1 (ty tpset ienv)
-  (xa-trmp-want-hyg-unbound ty tpset ienv))
+(def- xa-trmp-want-hyg-unbound1 (ty tpset ienv) (xa-trmp-want-hyg-unbound ty tpset ienv))
 ;; Rewrites the arguments of one call with the expected types its callee gives them: an ordinary or plain generic
 ;; function's declared parameters, a trait method's parameters over the trait's type parameters, a constrained
 ;; generic's parameters, or a constructor's components under the call's own expected type.
@@ -869,8 +824,7 @@
        (xa-trmp-rw-args-w xs (xa-trmp-want-fields hn (xa-trmp-unopt w) ctx) nil nil env tc ctx st nil nil))
       (fh (xa-trmp-rw-args-w xs (xa-trmp-ptys (nth 0 (cdr fh)) nil) (nth 2 (cdr fh)) nil env tc ctx st nil nil))
       (mh
-       (let* ((trec (xa-trmp-trec (cdr mh) ctx))
-              (mrec (xa-tr-find-method (nth 2 trec) hn)))
+       (let* ((trec (xa-trmp-trec (cdr mh) ctx)) (mrec (xa-tr-find-method (nth 2 trec) hn)))
          (xa-trmp-rw-args-w xs (xa-trmp-pair-tys (nth 2 mrec) nil)
            (xa-str-list-to-avl (xa-trmp-trec-tps trec) nil) nil env tc ctx st nil nil)))
       (gh (xa-trmp-rw-args-w xs (xa-trmp-ptys (nth 2 (cdr gh)) nil) (nth 9 (cdr gh)) nil env tc ctx st nil nil))
@@ -885,15 +839,12 @@
 ;; (returning `'fail`) on a constructor mismatch, an arity mismatch or a second binding of one parameter to a
 ;; different type key; imprecise inferred types are wildcards, and projections are skipped (matched last by the
 ;; caller once their arguments are bound). Returns the extended AVL environment.
-(def- xa-trmp-match (pat ty tpset env ctx)
-  (xa-trmp-match-loop (list (cons pat ty)) tpset env ctx))
+(def- xa-trmp-match (pat ty tpset env ctx) (xa-trmp-match-loop (list (cons pat ty)) tpset env ctx))
 ;; Explicit-stack loop of `xa-trmp-match` over `(pattern . type)` pairs.
 (def- xa-trmp-match-loop (stk tpset env ctx)
   (if (null stk)
     env
-    (let* ((pat (car (car stk)))
-           (ty (cdr (car stk)))
-           (rem (cdr stk)))
+    (let* ((pat (car (car stk))) (ty (cdr (car stk))) (rem (cdr stk)))
       (cond
         ((or (null pat) (xa-trmp-wild-p ty)) (xa-trmp-match-loop rem tpset env ctx))
         ((and (numberp pat) (equal pat ty)) (xa-trmp-match-loop rem tpset env ctx))
@@ -910,8 +861,7 @@
         (t 'fail)))))
 ;; One symbol position of the checked matcher: binds or checks a parameter, or compares a concrete name.
 (def- xa-trmp-match-sym (pat ty rem tpset env ctx)
-  (let* ((s (string-downcase (str pat)))
-         (h (if (xa-sb-has-p s tpset) (xa-avl-get s env) nil)))
+  (let* ((s (string-downcase (str pat))) (h (if (xa-sb-has-p s tpset) (xa-avl-get s env) nil)))
     (cond
       ((and (xa-sb-has-p s tpset) (null h)) (xa-trmp-match-loop rem tpset (xa-avl-put s ty env) ctx))
       ((xa-sb-has-p s tpset)
@@ -1015,17 +965,12 @@
 ;;; ---- resolution of a Wave-T15 trait method call (Section 2.6) ----------------------------
 
 ;; Name of the definition being rewritten (diagnostics), from the mode map.
-(def xa-trmp-cur-fn (tps)
-  (let ((h (xa-avl-get " ?fn" tps))) (if (null h) "this definition" (cdr h))))
+(def xa-trmp-cur-fn (tps) (let ((h (xa-avl-get " ?fn" tps))) (if (null h) "this definition" (cdr h))))
 ;; Tests whether a type tuple mentions a type variable of the definition being rewritten.
 (def- xa-trmp-tuple-open-p (tys tps)
-  (cond
-    ((null tys) nil)
-    ((xa-tr-ty-open-p (car tys) tps) t)
-    (t (xa-trmp-tuple-open-p (cdr tys) tps))))
+  (cond ((null tys) nil) ((xa-tr-ty-open-p (car tys) tps) t) (t (xa-trmp-tuple-open-p (cdr tys) tps))))
 ;; Display of a constraint `(Trait T ...)`.
-(def- xa-trmp-con-show (tdisp tys)
-  (format-sexp (cons (sym tdisp) tys)))
+(def- xa-trmp-con-show (tdisp tys) (format-sexp (cons (sym tdisp) tys)))
 ;; Entailment of an open constraint inside a template: an in-scope constraint with the same key, or a
 ;; parameterized impl whose patterns match it and whose element constraints are themselves entailed.
 (def xa-trmp-chk-entailed (tlow tdisp tys tps ctx)
@@ -1035,8 +980,7 @@
 ;; Tests whether a constraint `(tlow tys ...)` holds inside a template: in scope, closed and implemented, or
 ;; matched by a parameterized impl of a Wave-T15 trait whose element constraints hold in turn (bounded depth).
 (def- xa-trmp-entailed-p (tlow tys tps ctx d)
-  (let ((h (xa-avl-get " ?cons" tps))
-        (trec (xa-trmp-trec tlow ctx)))
+  (let ((h (xa-avl-get " ?cons" tps)) (trec (xa-trmp-trec tlow ctx)))
     (cond
       ((> d (xa-tr-depth-cap)) nil)
       ((and h (xa-trmp-con-in-p (cons tlow tys) (cdr h))) t)
@@ -1059,8 +1003,7 @@
     ((xa-trmp-entailed-p1 (string-downcase (car trs)) (list ty) tps ctx d) (xa-trmp-entail-traits (cdr trs) ty tps ctx d))
     (t nil)))
 ;; Indirection keeping `xa-trmp-entailed-p` free of non-tail direct self-recursion.
-(def- xa-trmp-entailed-p1 (tlow tys tps ctx d)
-  (xa-trmp-entailed-p tlow tys tps ctx d))
+(def- xa-trmp-entailed-p1 (tlow tys tps ctx d) (xa-trmp-entailed-p tlow tys tps ctx d))
 ;; Entailment of an open single-parameter (Wave-T11) constraint the scope does not list: the parameterized impl of
 ;; the type's constructor (`p:`), or a matching Wave-T15 parameterized impl, exists AND each of its element
 ;; constraints is entailed in turn at the type arguments it binds.
@@ -1133,9 +1076,7 @@
 ;; variables (no concrete position meets an open type, no constrained impl variable is bound to one) and returns
 ;; its binding with every open-bound impl variable erased to `any`; `'fail` otherwise.
 (def- xa-trmp-erase-env (pats ivars tys env tps)
-  (cond
-    ((xa-trmp-open-c-p pats tys tps) 'fail)
-    (t (xa-trmp-erase-loop ivars env tps))))
+  (cond ((xa-trmp-open-c-p pats tys tps) 'fail) (t (xa-trmp-erase-loop ivars env tps))))
 ;; Tests whether some concrete pattern position of a match meets an open type.
 (def- xa-trmp-open-c-p (pats tys tps)
   (cond
@@ -1147,8 +1088,7 @@
   (cond
     ((null ivars) env)
     (t
-     (let* ((nm (car (car ivars)))
-            (h (xa-avl-get nm env)))
+     (let* ((nm (car (car ivars))) (h (xa-avl-get nm env)))
        (cond
          ((or (null h) (null (xa-tr-ty-open-p (cdr h) tps))) (xa-trmp-erase-loop (cdr ivars) env tps))
          ((pairp (cdr (car ivars))) 'fail)
@@ -1265,9 +1205,7 @@
              (xa-trmp-where-cons (cdr cs) fname alltp ctx un (cons (cons tlow (cdr c)) mu) eqs))))))))
 ;; Header type variables a constraint list mentions (anywhere in its arguments).
 (def- xa-trmp-cons-vars (cs alltp acc)
-  (if (null cs)
-    acc
-    (xa-trmp-cons-vars (cdr cs) alltp (xa-trmp-vars-in (list (cdr (car cs))) alltp acc))))
+  (if (null cs) acc (xa-trmp-cons-vars (cdr cs) alltp (xa-trmp-vars-in (list (cdr (car cs))) alltp acc))))
 ;; Header type variables occurring in a list of type expressions, accumulated into `acc` (no duplicates).
 (def- xa-trmp-vars-in (stk alltp acc)
   (cond
@@ -1311,8 +1249,7 @@
     ((null stk) t)
     ((null (pairp (car stk))) (xa-trmp-chk-proj-entail (cdr stk) cl alltp ctx))
     ((and (xa-trat-proj-p (car stk) ctx) (pairp (xa-trmp-vars-in (list (cdr (car stk))) alltp nil)))
-     (let* ((p (car stk))
-            (tlow (xa-trat-owner (string-downcase (str (car p))) ctx)))
+     (let* ((p (car stk)) (tlow (xa-trat-owner (string-downcase (str (car p))) ctx)))
        (if (xa-trmp-con-in-p (cons tlow (cdr p)) cl)
          (xa-trmp-chk-proj-entail (cons (cdr p) (cdr stk)) cl alltp ctx)
          (error (cat "Type error: projection " (cat (string-downcase (format-sexp p)) (cat " requires a "
@@ -1394,8 +1331,7 @@
 ;; inside a template an open constraint must be entailed, otherwise each must have an impl; each equality
 ;; constraint must hold after projection normalization.
 (def- xa-trmp-chk-gcons (mu eqs benv tps ctx fname)
-  (let ((_m (xa-trmp-chk-gcons-mu mu benv tps ctx)))
-    (xa-trmp-chk-gcons-eq eqs benv tps ctx fname)))
+  (let ((_m (xa-trmp-chk-gcons-mu mu benv tps ctx))) (xa-trmp-chk-gcons-eq eqs benv tps ctx fname)))
 ;; Multi-parameter constraint loop of `xa-trmp-chk-gcons`.
 (def- xa-trmp-chk-gcons-mu (mu benv tps ctx)
   (if (null mu)
@@ -1496,8 +1432,7 @@
         (if (null dc) nil (cdr dc)))
       ctx)))
 ;; Puts one entry into a mode map only when its value is non-nil.
-(def- xa-trmp-put-some (k v tps)
-  (if (null v) tps (xa-avl-put k v tps)))
+(def- xa-trmp-put-some (k v tps) (if (null v) tps (xa-avl-put k v tps)))
 ;; Mode map of an ordinary definition: its name for diagnostics and, for an inherited default method, the
 ;; in-scope constraints of its impl (Section 2.6 step 3).
 (def xa-trmp-def-tps (fnlow tps ctx)
@@ -1562,21 +1497,18 @@
     ((pairp ty) (cons (xa-trmp-tv-hide1 (car ty) tps) (xa-trmp-tv-hide1 (cdr ty) tps)))
     (t ty)))
 ;; Indirection keeping `xa-trmp-tv-hide` free of non-tail direct self-recursion.
-(def- xa-trmp-tv-hide1 (ty tps)
-  (xa-trmp-tv-hide ty tps))
+(def- xa-trmp-tv-hide1 (ty tps) (xa-trmp-tv-hide ty tps))
 ;; Restores every placeholder of `xa-trmp-tv-hide` to its type parameter.
 (def- xa-trmp-tv-unhide (ty)
   (cond
     ((null ty) ty)
     ((symbolp ty)
-     (let ((s (str ty))
-           (n (len (xa-trmp-tv-pfx))))
+     (let ((s (str ty)) (n (len (xa-trmp-tv-pfx))))
        (if (and (> (len s) n) (equal (sub s 0 n) (xa-trmp-tv-pfx))) (sym (sub s n (len s))) ty)))
     ((pairp ty) (cons (xa-trmp-tv-unhide1 (car ty)) (xa-trmp-tv-unhide1 (cdr ty))))
     (t ty)))
 ;; Indirection keeping `xa-trmp-tv-unhide` free of non-tail direct self-recursion.
-(def- xa-trmp-tv-unhide1 (ty)
-  (xa-trmp-tv-unhide ty))
+(def- xa-trmp-tv-unhide1 (ty) (xa-trmp-tv-unhide ty))
 ;; Fixes the projections of every declared parameter type of a binder list.
 (def xa-trmp-fix-params (ps tps ctx acc)
   (if (null (pairp ps))
@@ -1680,15 +1612,11 @@
     (if (null add-rev) acc (xa-append-fast acc (reverse add-rev)))))
 ;; Tests whether a published method list names a method.
 (def xa-trmp-ms-has-p (nm ms)
-  (cond
-    ((null (pairp ms)) nil)
-    ((equal (car (car ms)) nm) t)
-    (t (xa-trmp-ms-has-p nm (cdr ms)))))
+  (cond ((null (pairp ms)) nil) ((equal (car (car ms)) nm) t) (t (xa-trmp-ms-has-p nm (cdr ms)))))
 ;; Interface `def`s of a unit's impls plus, for each concrete Wave-T15 impl of a trait declared in the same unit,
 ;; one `def` per defaulted method it inherits, at its helper name with the trait's parameters instantiated at the
 ;; impl's targets, so a sibling calling an inherited method links against a published `S` stub.
-(def xa-trmp-iface-add-inherited (forms defs)
-  (xa-trmp-inh-defs forms forms defs))
+(def xa-trmp-iface-add-inherited (forms defs) (xa-trmp-inh-defs forms forms defs))
 ;; Linear O(N) collector for `xa-trmp-inh-defs` accumulating inherited stubs in reverse before one append.
 (def- xa-trmp-inh-defs-rev (fs forms add-rev)
   (if (null (pairp fs))
@@ -1756,8 +1684,7 @@
 (def- xa-trmp-iface-pats (tys ivs acc)
   (if (null (pairp tys))
     (reverse acc)
-    (let* ((ty (car tys))
-           (nm (xa-tr-tyname ty)))
+    (let* ((ty (car tys)) (nm (xa-tr-tyname ty)))
       (xa-trmp-iface-pats (cdr tys) ivs
         (cons (cond
                 ((and nm (xa-str-in-list-p nm ivs)) (sym nm))
@@ -1822,8 +1749,7 @@
 (def- xa-trmp-seed-methods2 (ms tps acc)
   (if (null ms)
     (reverse acc)
-    (let* ((m (car ms))
-           (ps (xa-tr-seed-params (nth 1 m) nil)))
+    (let* ((m (car ms)) (ps (xa-tr-seed-params (nth 1 m) nil)))
       (xa-trmp-seed-methods2 (cdr ms) tps
         (cons (list (string-downcase (nth 0 m)) (nth 0 m) ps (nth 2 m) (nth 3 m) (xa-tr-disp-idx ps (car tps) 0)
                 (xa-nth-safe 4 m) nil nil)
@@ -1841,11 +1767,7 @@
 (def- xa-trmp-unpub-pats (ps acc)
   (if (null ps) (reverse acc) (xa-trmp-unpub-pats (cdr ps) (cons (xa-trmp-unpub-pat (car ps)) acc))))
 ;; Target type expression one published pattern stands for (display and component computation).
-(def- xa-trmp-pat-type (p)
-  (cond
-    ((stringp p) (sym p))
-    ((pairp p) p)
-    (t p)))
+(def- xa-trmp-pat-type (p) (cond ((stringp p) (sym p)) ((pairp p) p) (t p)))
 ;; Display tuple of published patterns.
 (def- xa-trmp-pat-types (ps acc)
   (if (null ps) (reverse acc) (xa-trmp-pat-types (cdr ps) (cons (xa-trmp-pat-type (car ps)) acc))))

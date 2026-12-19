@@ -61,8 +61,7 @@
 
 ;; Look up the 6-bit value of the table character at offset i; a non-table byte means the table is corrupt.
 (def- xa-air-m4b-tmpl-ch (lut s i)
-  (let ((v (char-code-at lut (char-code-at s i))))
-    (if (fx> v 63) (xa-air-m4b-tmpl-corrupt) v)))
+  (let ((v (char-code-at lut (char-code-at s i)))) (if (fx> v 63) (xa-air-m4b-tmpl-corrupt) v)))
 
 ;; Read the two-character little-endian dictionary or pool index at offset i.
 (def xa-air-m4b-tmpl-idx (lut s i)
@@ -97,8 +96,7 @@
 
 ;; Return the end of the space-delimited token starting at i, bounded by the end of its line.
 (def xa-air-m4b-tmpl-tok-end (s i end)
-  (let ((sp (string-find s " " i)))
-    (if (or (fx< sp 0) (fx> sp end)) end sp)))
+  (let ((sp (string-find s " " i))) (if (or (fx< sp 0) (fx> sp end)) end sp)))
 
 ;; Decode eight table characters at i into one 48-bit little-endian value (six code bytes); the values are checked
 ;; together, since any non-table byte maps to 64 or more.
@@ -125,8 +123,7 @@
     (xa-air-m4b-tmpl-wpart lut s (fx+ i 1) j (fx+ shift 6) (fxor acc (fxshl (xa-air-m4b-tmpl-ch lut s i) shift)))))
 
 ;; Return the number of bytes held by the code run [i, j).
-(def xa-air-m4b-tmpl-run-len (i j)
-  (fxshr (fx* (fx- j i) 3) 2))
+(def xa-air-m4b-tmpl-run-len (i j) (fxshr (fx* (fx- j i) 3) 2))
 
 ;; Decode the code run [i, j) onto a reversed chunk accumulator as packed words of six bytes (fewer for the tail),
 ;; rejecting impossible tail lengths and non-canonical padding bits.
@@ -136,15 +133,13 @@
     (let ((nc (fx- j i)))
       (if (fx= nc 0)
         acc
-        (let ((nb (fxshr (fx* nc 3) 2))
-              (w (xa-air-m4b-tmpl-wpart lut s i j 0 0)))
+        (let ((nb (fxshr (fx* nc 3) 2)) (w (xa-air-m4b-tmpl-wpart lut s i j 0 0)))
           (if (or (fx= nb (fxshr (fx* (fx- nc 1) 3) 2)) (fx>= w (fxshl 1 (fx* nb 8))))
             (xa-air-m4b-tmpl-corrupt)
             (cons (fxor (fxshl nb 56) w) acc)))))))
 
 ;; Decode the table characters [i, j) into a byte string.
-(def xa-air-m4b-tmpl-bytes (lut s i j)
-  (xa-chunks-to-bytes (reverse (xa-air-m4b-tmpl-run lut s i j nil))))
+(def xa-air-m4b-tmpl-bytes (lut s i j) (xa-chunks-to-bytes (reverse (xa-air-m4b-tmpl-run lut s i j nil))))
 
 ;; Collect the space-separated words of [i, end) in order.
 (def- xa-air-m4b-tmpl-words (s i end acc)
@@ -157,8 +152,7 @@
 (def- xa-air-m4b-tmpl-pieces (lut s i end acc)
   (if (fx>= i end)
     (xa-air-list-to-vec (reverse acc))
-    (let* ((j (xa-air-m4b-tmpl-tok-end s i end))
-           (words (reverse (xa-air-m4b-tmpl-run lut s i j nil))))
+    (let* ((j (xa-air-m4b-tmpl-tok-end s i end)) (words (reverse (xa-air-m4b-tmpl-run lut s i j nil))))
       (xa-air-m4b-tmpl-pieces lut s (fx+ j 1) end (cons (cons (xa-air-m4b-tmpl-run-len i j) words) acc)))))
 
 ;; Map each routine name to the start of its record (after the * of an -O2 variant line): the record's byte offset
@@ -166,13 +160,10 @@
 (def- xa-air-m4b-tmpl-records (lut s i n dict shard acc acc2)
   (if (fx>= i n)
     (cons acc acc2)
-    (let* ((eol (string-find s "\n" i))
-           (o2 (fx= (char-code-at s i) 42))
-           (st (if o2 (fx+ i 1) i)))
+    (let* ((eol (string-find s "\n" i)) (o2 (fx= (char-code-at s i) 42)) (st (if o2 (fx+ i 1) i)))
       (if (fx< eol (fx+ st 3))
         (xa-air-m4b-tmpl-corrupt)
-        (let ((name (at dict (xa-air-m4b-tmpl-idx lut s st)))
-              (start (fx+ (fxshl st 4) shard)))
+        (let ((name (at dict (xa-air-m4b-tmpl-idx lut s st))) (start (fx+ (fxshl st 4) shard)))
           (if o2
             (xa-air-m4b-tmpl-records lut s (fx+ eol 1) n dict shard acc (xa-sb-put name start acc2))
             (xa-air-m4b-tmpl-records lut s (fx+ eol 1) n dict shard (xa-sb-put name start acc) acc2)))))))
@@ -181,8 +172,7 @@
 (def xa-air-m4b-tmpl-max-shards () 16)
 
 ;; Return the offset of the optional link line at line offset i (its first byte is =), or -1 when records start there.
-(def xa-air-m4b-tmpl-link-at (s i n)
-  (if (and (fx< i n) (fx= (char-code-at s i) 61)) i -1))
+(def xa-air-m4b-tmpl-link-at (s i n) (if (and (fx< i n) (fx= (char-code-at s i) 61)) i -1))
 
 ;; Read the optional feature-precondition lines between link metadata and machine records (public: the MIR
 ;; emitter in src/xa_comp_mod_mir.aln reads them too, so a per-module XAO build must link it).
@@ -201,8 +191,7 @@
   (let ((n (len text)))
     (if (fx= n 0)
       (list (vec text (vec) (vec) -1) o1 o2 fpre)
-      (let* ((e1 (string-find text "\n" 0))
-             (e2 (if (fx< e1 0) -1 (string-find text "\n" (fx+ e1 1)))))
+      (let* ((e1 (string-find text "\n" 0)) (e2 (if (fx< e1 0) -1 (string-find text "\n" (fx+ e1 1)))))
         (if (or (fx< e2 0) (not (fx= (char-code-at text (fx- n 1)) 10)))
           (xa-air-m4b-tmpl-corrupt)
           (let* ((lk (xa-air-m4b-tmpl-link-at text (fx+ e2 1) n))
@@ -242,22 +231,19 @@
       (xa-air-m4b-tmpl-fpre-only (cdr texts) next))))
 
 ;; True when the shard records a computed AVX2/FMA precondition for this routine.
-(def- xa-air-m4b-tmpl-fpre-p (index name)
-  (xa-sb-has-p name (xa-air-m4b-tmpl-fpre-table index)))
+(def- xa-air-m4b-tmpl-fpre-p (index name) (xa-sb-has-p name (xa-air-m4b-tmpl-fpre-table index)))
 
 ;; Return the packed start of the record to link for a routine into module `mod`: its -O2 variant when the module
 ;; compiles at -O2 and the routine has one, else its plain record; nil when the routine has no template.
 (def xa-air-m4b-tmpl-find (index name mod)
   (let ((o1 (xa-sb-get-val name (at index 3))))
     (if (and (not (null o1)) (xa-cmod-o2-p mod))
-      (let ((o2 (xa-sb-get-val name (at index 5))))
-        (if (null o2) o1 o2))
+      (let ((o2 (xa-sb-get-val name (at index 5)))) (if (null o2) o1 o2))
       o1)))
 
 ;; Test whether an x86-64 IR opcode (numeric or mnemonic) is an align8/align16 directive.
 (def- xa-air-m4b-tmpl-align-op-p (op)
-  (let ((id (if (numberp op) op (xa-op-id op))))
-    (or (fx= id 50) (fx= id 51))))
+  (let ((id (if (numberp op) op (xa-op-id op)))) (or (fx= id 50) (fx= id 51))))
 
 ;; Test whether a routine's IR contains alignment directives, whose padding depends on the routine's entry address.
 ;; Tracks the maximum required alignment (0, 16, 32, or 64) across the whole routine; only 64 can short-circuit.
@@ -289,15 +275,12 @@
                     ((fx= ak 32) (xa-align32-pad pos))
                     ((fx= ak 16) (if (xa-cmod-o2-p mod) (xa-align32-pad pos) (fxand (fx- 16 (fxand pos 15)) 15)))
                     (t 0))))
-    (if (fx= pad 0)
-      sst
-      (list (fx+ pos pad) (nth 1 sst) (xa-push-nops-raw pad (nth 2 sst))))))
+    (if (fx= pad 0) sst (list (fx+ pos pad) (nth 1 sst) (xa-push-nops-raw pad (nth 2 sst))))))
 
 ;; Apply one event at generator id `id` to a module whose counter already skipped the generator's other allocations:
 ;; Functionally replace the monotonic id counter (3rd cons slot) of an xa-cmod without relying on late macros.
 (def xa-air-m4b-cmod-set-id (mod nid)
-  (let ((r1 (cdr mod)))
-    (cons (car mod) (cons (car r1) (cons nid (cdr (cdr r1)))))))
+  (let ((r1 (cdr mod))) (cons (car mod) (cons (car r1) (cons nid (cdr (cdr r1)))))))
 
 ;; $ interns a string (a hit consumes no id, exactly as in live lowering), ' adds an f64 quote and & allocates a label.
 ;; Returns (label-prefix id mod) for the label the event names.
@@ -307,8 +290,7 @@
      (let ((r (xa-cmod-intern-str (xa-air-m4b-tmpl-bytes lut s (fx+ colon 1) j) mod)))
        (list "xstr_" (car r) (cdr r))))
     ((fx= c 39)
-     (let ((r (xa-cmod-add-quote (f64 (sub s (fx+ colon 1) j)) mod)))
-       (list "xq_" (car r) (cdr r))))
+     (let ((r (xa-cmod-add-quote (f64 (sub s (fx+ colon 1) j)) mod))) (list "xq_" (car r) (cdr r))))
     ((fx= (fx- j colon) 3)
      (let ((r (xa-cmod-next-id mod)))
        (list (at dict (xa-air-m4b-tmpl-idx lut s (fx+ colon 1))) (car r) (cdr r))))
@@ -335,9 +317,7 @@
 
 ;; Map a dictionary label through an event label map.
 (def- xa-air-m4b-tmpl-label (dict k labels)
-  (let* ((g (at dict k))
-         (hit (xa-sb-get-val g labels)))
-    (if (null hit) g hit)))
+  (let* ((g (at dict k)) (hit (xa-sb-get-val g labels))) (if (null hit) g hit)))
 
 ;; Collect a record's builtin-closure labels in order. Returns (i . labels).
 (def xa-air-m4b-tmpl-bclos (lut s i end dict acc)
@@ -377,8 +357,7 @@
     mod
     (let* ((lo (+ (char-code-at b p)
                   (* 256 (+ (char-code-at b (fx+ p 1))
-                            (* 256 (+ (char-code-at b (fx+ p 2))
-                                      (* 256 (char-code-at b (fx+ p 3)))))))))
+                            (* 256 (+ (char-code-at b (fx+ p 2)) (* 256 (char-code-at b (fx+ p 3)))))))))
            (b7 (char-code-at b (fx+ p 7)))
            (hi (+ (char-code-at b (fx+ p 4))
                   (* 256 (+ (char-code-at b (fx+ p 5))
@@ -401,9 +380,7 @@
 
 ;; Locate the end of the optional dependency token at record offset i.
 (def xa-air-m4b-tmpl-skip-deps (s i end)
-  (if (and (fx< i end) (fx= (char-code-at s i) 94))
-    (fx+ (xa-air-m4b-tmpl-tok-end s i end) 1)
-    i))
+  (if (and (fx< i end) (fx= (char-code-at s i) 94)) (fx+ (xa-air-m4b-tmpl-tok-end s i end) 1) i))
 
 ;; Return the end of the token at i, its next space or newline byte (every table line ends with a newline), without
 ;; scanning the rest of a long record line.
@@ -453,25 +430,21 @@
   (let ((subs (at index 0)))
     (if (fx>= k (vec-len subs))
       (cons names als)
-      (let* ((sub (at subs k))
-             (lk (if (fx> (vec-len sub) 3) (at sub 3) -1)))
+      (let* ((sub (at subs k)) (lk (if (fx> (vec-len sub) 3) (at sub 3) -1)))
         (if (fx< lk 0)
           nil
-          (let* ((s (at sub 0))
-                 (e (xa-air-m4b-tmpl-tok-end-nl s (fx+ lk 1))))
+          (let* ((s (at sub 0)) (e (xa-air-m4b-tmpl-tok-end-nl s (fx+ lk 1))))
             (xa-air-m4b-tmpl-link-info index (fx+ k 1)
               (xa-air-m4b-tmpl-push-deps (at index 4) (at sub 1) s (fx+ lk 1) e names)
               (xa-air-m4b-tmpl-link-aliases (at index 4) (at sub 1) s e als))))))))
 
 ;; Fail back to live runtime lowering until all alternatives are represented in the template shards.
 (def- xa-air-m4b-tmpl-have-jit-alts-p (alts recs)
-  (or (null alts)
-      (and (xa-sb-has-p (cdar alts) recs) (xa-air-m4b-tmpl-have-jit-alts-p (cdr alts) recs))))
+  (or (null alts) (and (xa-sb-has-p (cdar alts) recs) (xa-air-m4b-tmpl-have-jit-alts-p (cdr alts) recs))))
 
 ;; Return (routine-names aliases records), binding the given alias list `alts` when non-nil and present in shards.
 (def xa-air-m4b-tmpl-standalone-link-info-alts (index alts)
-  (let* ((li (xa-air-m4b-tmpl-link-info index 0 nil (map)))
-         (recs (at index 3)))
+  (let* ((li (xa-air-m4b-tmpl-link-info index 0 nil (map))) (recs (at index 3)))
     (cond
       ((null li) nil)
       ((null alts) (list (car li) (cdr li) recs))
@@ -510,8 +483,7 @@
 (def xa-air-m4b-tmpl-reach (wl visited recs als bclo-tbl index)
   (if (null wl)
     visited
-    (let ((sym (car wl))
-          (rest (cdr wl)))
+    (let ((sym (car wl)) (rest (cdr wl)))
       (if (or (not (stringp sym)) (xa-sb-has-p sym visited))
         (xa-air-m4b-tmpl-reach rest visited recs als bclo-tbl index)
         (let* ((start0 (xa-sb-get-val sym recs))
@@ -524,8 +496,7 @@
             ((null start)
              (let* ((clo (if (string-eq-at key 0 "rt_clo_") (xa-sb-get-val key bclo-tbl) nil))
                     (rest1 (if (null clo) (xa-air-rt-tramp-deps key rest) (cons (car clo) rest))))
-               (xa-air-m4b-tmpl-reach rest1 (xa-sb-put key t visited)
-                 recs als bclo-tbl index)))
+               (xa-air-m4b-tmpl-reach rest1 (xa-sb-put key t visited) recs als bclo-tbl index)))
             (t
              (let ((deps (xa-air-m4b-tmpl-start-deps index start rest)))
                (if (null deps)
@@ -546,8 +517,7 @@
 (def- xa-air-m4b-tmpl-code (lut s i end sub pos labels acc)
   (if (fx>= i end)
     (cons pos acc)
-    (let ((j (xa-air-m4b-tmpl-tok-end s i end))
-          (c (char-code-at s i)))
+    (let ((j (xa-air-m4b-tmpl-tok-end s i end)) (c (char-code-at s i)))
       (cond
         ((fx= c 64)
          (if (fx= (fx- j i) 3)
@@ -606,14 +576,10 @@
 
 ;; Test whether any shard still holds a table, so a stubbed (all-empty) build lowers every routine live.
 (def- xa-air-m4b-tmpl-any-text-p (texts)
-  (cond
-    ((null texts) nil)
-    ((fx> (len (car texts)) 0) t)
-    (t (xa-air-m4b-tmpl-any-text-p (cdr texts)))))
+  (cond ((null texts) nil) ((fx> (len (car texts)) 0) t) (t (xa-air-m4b-tmpl-any-text-p (cdr texts)))))
 
 ;; Test whether an air-m4b compile can link preassembled records instead of lowering the whole runtime.
-(def xa-air-m4b-tmpl-have-p ()
-  (xa-air-m4b-tmpl-any-text-p (xa-air-m4b-tmpl-texts)))
+(def xa-air-m4b-tmpl-have-p () (xa-air-m4b-tmpl-any-text-p (xa-air-m4b-tmpl-texts)))
 
 ;; An xa-jit-call reference by itself does not make a standalone ELF a JIT host. It checks the
 ;; immutable export table for xa-jit-compile BEFORE building or consuming the runtime symbol table.

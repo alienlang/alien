@@ -47,8 +47,7 @@
 ;;; ============================================================================
 
 ;; Flatten a list of Alien-S v2 form groups preserving declaration order.
-(def xa-acr-rt-concat (groups)
-  (reverse (xa-air-rt-w2p-concat-rev groups nil)))
+(def xa-acr-rt-concat (groups) (reverse (xa-air-rt-w2p-concat-rev groups nil)))
 
 ;; Prepend `n` zero `(quad-data 0)` items onto `acc` in tail-recursive order.
 (def xa-acr-emit-qzeros (n acc)
@@ -156,11 +155,7 @@
 ;; Emit the three-instruction poll, preserving the signed <= 0 slow-path check.
 (def- xa-acr-x64-poll-ir ()
   (reverse
-    (xa-asm nil
-      (label "rt_acr_poll")
-      xa-acr-x64-decrement-reds
-      (jcc "le" "rt_acr_poll_slow")
-      (ret))))
+    (xa-asm nil (label "rt_acr_poll") xa-acr-x64-decrement-reds (jcc "le" "rt_acr_poll_slow") (ret))))
 
 ;; Subtract one reduction from the r15-pinned TC (tc-r15 x86-64 Android) without touching %gs or a register.
 (def- xa-acr-x64-decrement-reds-r15 (acc)
@@ -172,11 +167,7 @@
 ;; Emit the tc-r15 poll fast path (x86-64 Android), with the same signed <= 0 slow-path check.
 (def- xa-acr-x64-poll-ir-r15 ()
   (reverse
-    (xa-asm nil
-      (label "rt_acr_poll")
-      xa-acr-x64-decrement-reds-r15
-      (jcc "le" "rt_acr_poll_slow")
-      (ret))))
+    (xa-asm nil (label "rt_acr_poll") xa-acr-x64-decrement-reds-r15 (jcc "le" "rt_acr_poll_slow") (ret))))
 
 ;; Drop a lookup/owner reference; only the last reference takes the freelist lock.
 (def- xa-acr-x64-desc-release-ir ()
@@ -494,57 +485,46 @@ kept)($x12 kept($x45(+ stc 126480)0($x6(+ stc 126512)0)))(ret requeued now)))"))
     (progn
       ;; Native main with an empty queue takes its fan-in lane (the wake sequence mseq was read first).
       (if (== is_green 0)
-        (if (!= (call "rt_acr_mlane_take_locked" act) 0)
-          (progn
-            (call-void "rt_spin_unlock" mlk)
-            (continue))))
+        (if (!= (call "rt_acr_mlane_take_locked" act) 0) (progn (call-void "rt_spin_unlock" mlk) (continue))))
       (if (== skip_lk 0)
-        (if (and (!= is_green 0) (== dl_ns -1))
-          (if (!= (call "rt_acr_try_recv_handoff" act) 0)
-            (continue))
+        (if (and (!= is_green 0) (== dl_ns -1)) (if (!= (call "rt_acr_try_recv_handoff" act) 0) (continue))
           (store-rel i64 (i64->ptr mlk) 0 0)))
       (if (== dl_ns 0) (ret (nil) 0))
       (let ((now i64 0))
         (if (!= is_green 0)
           (if (!= dl_ns -1)
-            (let ((stc i64 (load i64 (i64->ptr (+ (load i64 (i64->ptr (+ (tc-load base) 122896)) 0) 48))
-                             0)))
+            (let
+              ((stc i64 (load i64 (i64->ptr (+ (load i64 (i64->ptr (+ (tc-load base) 122896)) 0) 48)) 0)))
               ;; This wait's own timer fired: every park commit resets act+128, so -1 is this park's.
               (if (and (== is_green 2) (== (load i64 (i64->ptr act) 128) -1))
-                (progn
-                  (store i64 (i64->ptr act) 128 0)
-                  (ret (nil) 0)))
+                (progn (store i64 (i64->ptr act) 128 0) (ret (nil) 0)))
               (if (< dl_ns -1)
                 ;; Woken without mail or a fired timer: keep waiting on an absolute deadline from now on.
                 (if (== is_green 2)
                   (set! dl_ns (call "rt_acr_dl_after" (call "rt_acr_clock_now" stc) (- -2 dl_ns))))
-                (progn
-                  (if (>= (load i64 (i64->ptr (+ stc 126464)) 0) dl_ns) (ret (nil) 0))
-                  (set! now (call "rt_acr_clock_now" stc))
-                  (if (or (< now 0) (>= now dl_ns)) (ret (nil) 0))))))
+                (progn (if (>= (load i64 (i64->ptr (+ stc 126464)) 0) dl_ns) (ret (nil) 0))
+                  (set! now (call "rt_acr_clock_now" stc)) (if (or (< now 0) (>= now dl_ns)) (ret (nil) 0))))
+              )
+            )
           (if (> dl_ns 0)
-            (progn
-              (set! now (call "rt_acr_now_ns"))
-              (if (or (< now 0) (>= now dl_ns)) (ret (nil) 0)))))
+            (progn (set! now (call "rt_acr_now_ns")) (if (or (< now 0) (>= now dl_ns)) (ret (nil) 0)))))
         (if (!= is_green 0)
-          (let* ((tc i64 (tc-load base))
-                 (w i64 (load i64 (i64->ptr (+ tc 122896)) 0))
-                 (sched_rsp i64 (load i64 (i64->ptr w) 40))
-                 (sched_tc i64 (load i64 (i64->ptr w) 48)))
+          (let*
+            ((tc i64 (tc-load base)) (w i64 (load i64 (i64->ptr (+ tc 122896)) 0))
+              (sched_rsp i64 (load i64 (i64->ptr w) 40)) (sched_tc i64 (load i64 (i64->ptr w) 48)))
             ;; YIELD_PARK_RECV (6): no TC address is used after this switch. Unlike YIELD_PARK_IO,
             ;; this suspend point has no pending reactor waiter; rt_acr_tc_clean checks the callers.
             ;; ts_i is the only stack address this frame holds across the switch, and only native main
             ;; dereferences it, so a relocated green stack never uses a stale copy.
-            (if (!= (load i64 (i64->ptr (+ tc 69720)) 0) 0)
-              (call-void "rt_w2p_fut_drain_dead" tc))
+            (if (!= (load i64 (i64->ptr (+ tc 69720)) 0) 0) (call-void "rt_w2p_fut_drain_dead" tc))
             (if (> (load i64 (i64->ptr (sym-addr "acr_tc_attached")) 0)
                    (load i64 (i64->ptr (sym-addr "acr_tc_eff_cap")) 0))
               (call-void "rt_acr_park_evac"))
             (store i64 (i64->ptr (+ tc 122928)) 0 6) (store i64 (i64->ptr (+ tc 122936)) 0 dl_ns)
-            (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc) (call-void "rt_acr_finish_handoff")
+            (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc)
+            (call-void "rt_acr_finish_handoff")
             (if (!= (load i64 (i64->ptr act) 248) 0) (call-void "rt_acr_park_restore"))
-            (set! tc0 (tc-load base))
-            (set! is_green 2))
+            (set! tc0 (tc-load base)) (set! is_green 2))
           (progn
             ;; The deterministic simulator batches initial main-thread spawns. Its first blocking
             ;; wait releases the sole scheduler worker after the whole ready set exists.
@@ -599,8 +579,11 @@ kept)($x12 kept($x45(+ stc 126480)0($x6(+ stc 126512)0)))(ret requeued now)))"))
                           (store i64 tsp 0 sec) (store i64 tsp 8 nsec)
                           (sys-void futex (+ act 152) 128 mseq ts_i 0 0))
                         (sys-void futex (+ act 152) 128 mseq 0 0 0)))
-                    (store-rel i64 (i64->ptr act) 120 0))))))))
-      (continue))))
+                    (store-rel i64 (i64->ptr act) 120 0))))))
+          )
+        )
+      (continue))
+    ))
 
 ;; Build the lock-free private mailbox batch pop (4 KiB immediate page or odd-tagged glane chain).
 (def- xa-acr-rt-abi-mailbox-pop-batch ()
@@ -629,8 +612,7 @@ kept)($x12 kept($x45(+ stc 126480)0($x6(+ stc 126512)0)))(ret requeued now)))"))
              (let ((vc val (if (== p_car 6) (true) (i64->val p_car)))
                    (vd val (if (== p_cdr 6) (true) (i64->val p_cdr))))
                (ret (call "rt_b_cons" vc vd) 1)))
-           (if (== (and word 7) 2)
-             (ret (call "rt_acr_decode_local_down" word) 1))
+           (if (== (and word 7) 2) (ret (call "rt_acr_decode_local_down" word) 1))
            (ret (if (== word 6) (true) (i64->val word)) 1))))))
 
 ;; Emit the non-parking wire-decode unwind helper for detached ACR mailbox nodes.
@@ -660,9 +642,7 @@ $x45(+ tcr 69680)0 1)($x45(+ tcr 69688)0 0)(let-mv((mv val)(ok i64))(call\"rt_wi
                (ts_i i64 (ptr->i64 (alloca 16))))
           (while (== 1 1)
             (if (and (!= is_green 0) (== (load-acq i64 (i64->ptr act) 192) 2))
-              (progn
-                (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
-                (ret (nil) 0)))
+              (progn (call-void "rt_fatal_str" (data "acr_d_msg_killed")) (ret (nil) 0)))
             ;; Lock-free direct immediate slot (+122960): populated by rt_acr_deliver_msg when waking this
             ;; untimed parked actor with a single immediate word on an empty mailbox.
             (if (!= is_green 0)
@@ -671,20 +651,15 @@ $x45(+ tcr 69680)0 1)($x45(+ tcr 69688)0 0)(let-mv((mv val)(ok i64))(call\"rt_wi
                   (let ((word i64 (xor hw 3)))
                     (store-rel i64 (i64->ptr (+ tc0 122960)) 0 0)
                     (if (== (and word 7) 0) (ret (i64->val word) 1))
-                    (if (== (and word 7) 2)
-                      (ret (call "rt_acr_decode_local_down" word) 1))
+                    (if (== (and word 7) 2) (ret (call "rt_acr_decode_local_down" word) 1))
                     (ret (if (== word 6) (true) (i64->val word)) 1)))))
             ;; Private batch (act+232, free once spawn args are decoded): drained first, lock-free.
             ,(xa-acr-rt-abi-mailbox-pop-batch)
             ;; Native main's private lane batch (rt_acr_mlane_take_locked): the youngest words taken, lock-free.
             (if (== is_green 0)
               (let-mv ((lw i64) (lok i64)) (call "rt_acr_mlane_pop" act)
-                (if (!= lok 0)
-                  (ret (if (== lw 6) (true) (i64->val lw)) 1))))
-            (let ((mlk i64 (+ act 64))
-                  (m i64 0)
-                  (mseq i64 0)
-                  (skip_lk i64 0))
+                (if (!= lok 0) (ret (if (== lw 6) (true) (i64->val lw)) 1))))
+            (let ((mlk i64 (+ act 64)) (m i64 0) (mseq i64 0) (skip_lk i64 0))
               ;; Above the TC detach cap, skip locking an empty mailbox on a blocking recv: the scheduler park commit
               ;; locks mlk once and rechecks mail/glane/kill before publishing state 4.
               (if (and (!= is_green 0) (!= dl_ns 0)
@@ -696,8 +671,7 @@ $x45(+ tcr 69680)0 1)($x45(+ tcr 69688)0 0)(let-mv((mv val)(ok i64))(call\"rt_wi
                 (set! skip_lk 1))
               (if (== skip_lk 0)
                 (progn
-                  (if (!= (xchg i64 (i64->ptr mlk) 0 1) 0)
-                    (call-void "rt_spin_lock" mlk))
+                  (if (!= (xchg i64 (i64->ptr mlk) 0 1) 0) (call-void "rt_spin_lock" mlk))
                   (let ((inline_word i64 (load i64 (i64->ptr act) 200)))
                     (if (!= inline_word 0)
                       (let ((word i64 (xor inline_word 3)))
@@ -705,8 +679,7 @@ $x45(+ tcr 69680)0 1)($x45(+ tcr 69688)0 0)(let-mv((mv val)(ok i64))(call\"rt_wi
                         (store i64 (i64->ptr act) 168 (- (load i64 (i64->ptr act) 168) 1))
                         (store-rel i64 (i64->ptr mlk) 0 0)
                         (if (== (and word 7) 0) (ret (i64->val word) 1))
-                        (if (== (and word 7) 2)
-                          (ret (call "rt_acr_decode_local_down" word) 1))
+                        (if (== (and word 7) 2) (ret (call "rt_acr_decode_local_down" word) 1))
                         (ret (if (== word 6) (true) (i64->val word)) 1))))
                   (set! m (load i64 (i64->ptr act) 72))
                   (if (!= m 0)
@@ -717,8 +690,7 @@ $x45(+ tcr 69680)0 1)($x45(+ tcr 69688)0 0)(let-mv((mv val)(ok i64))(call\"rt_wi
                           (p_cdr i64 0))
                       (store i64 (i64->ptr act) 168 (- (load i64 (i64->ptr act) 168) 1))
                       (if (!= immediate 0)
-                        (let* ((ri i64 (load i64 (i64->ptr m) 24))
-                               (next_i i64 (+ ri 1)))
+                        (let* ((ri i64 (load i64 (i64->ptr m) 24)) (next_i i64 (+ ri 1)))
                           (set! word (loadx i64 (i64->ptr m) ri 8 40))
                           (if (== word 4)
                             (progn
@@ -726,9 +698,7 @@ $x45(+ tcr 69680)0 1)($x45(+ tcr 69688)0 0)(let-mv((mv val)(ok i64))(call\"rt_wi
                               (set! p_cdr (loadx i64 (i64->ptr m) (+ ri 2) 8 40))
                               (set! next_i (+ ri 3))))
                           (if (< next_i (load i64 (i64->ptr m) 32))
-                            (let ((end i64 (load i64 (i64->ptr m) 32))
-                                  (j i64 next_i)
-                                  (k i64 0))
+                            (let ((end i64 (load i64 (i64->ptr m) 32)) (j i64 next_i) (k i64 0))
                               (while (< j end)
                                 (set! j (+ j (if (== (loadx i64 (i64->ptr m) j 8 40) 4) 3 1)))
                                 (set! k (+ k 1)))
@@ -748,8 +718,7 @@ $x45(+ tcr 69680)0 1)($x45(+ tcr 69688)0 0)(let-mv((mv val)(ok i64))(call\"rt_wi
                             (let ((vc val (if (== p_car 6) (true) (i64->val p_car)))
                                   (vd val (if (== p_cdr 6) (true) (i64->val p_cdr))))
                               (ret (call "rt_b_cons" vc vd) 1)))
-                          (if (== (and word 7) 2)
-                            (ret (call "rt_acr_decode_local_down" word) 1))
+                          (if (== (and word 7) 2) (ret (call "rt_acr_decode_local_down" word) 1))
                           (ret (if (== word 6) (true) (i64->val word)) 1))))
                     (if (!= is_green 0)
                       (let ((gh i64 (load-acq i64 (i64->ptr act) 152)))
@@ -775,12 +744,10 @@ $x45(+ tcr 69680)0 1)($x45(+ tcr 69688)0 0)(let-mv((mv val)(ok i64))(call\"rt_wi
               (store-rel i64 (i64->ptr mlk) 0 0)
               ;; A linear-send token (flag bit 57) adopts its staged packed vector into this heap by moving its pages.
               (if (!= (and (load i64 (i64->ptr m) 16) (shl 1 57)) 0)
-                (let ((av val (call "rt_acr_mv_adopt" m)))
-                  (ret av 1)))
+                (let ((av val (call "rt_acr_mv_adopt" m))) (ret av 1)))
               ;; The remaining node is detached and contains a wire payload; decode in a fresh non-parking
               ;; frame so the 1-slot unwind record never touches ts_i across a relocated green stack.
-              (let-mv ((mv val) (ok i64)) (call "rt_acr_recv_decode_wire" m)
-                (if (!= ok 0) (ret mv 1)))))
+              (let-mv ((mv val) (ok i64)) (call "rt_acr_recv_decode_wire" m) (if (!= ok 0) (ret mv 1)))))
           (ret (nil) 0))))))
 
 ;; Emit the current actor PID builtin.
@@ -801,10 +768,7 @@ data\"acr_d_msg_ref_ovf\"))(ret(nil))))"))
 
 ;; Build descriptor initialization, publication, and failure cleanup.
 (def- xa-acr-rt-abi-spawn-publish ()
-  '(let ((c_fn val fn_keep)
-        (cap_b i64 0)
-        (cap_bump i64 0)
-        (cap_e i64 0))
+  '(let ((c_fn val fn_keep) (cap_b i64 0) (cap_bump i64 0) (cap_e i64 0))
     (if (or (== slab 0) (!= tc 0))
       (let-mv ((cf val) (cb i64) (cbump i64) (ce i64)) (call "rt_acr_copy_capture" fn_keep tc)
         (set! c_fn cf) (set! cap_b cb) (set! cap_bump cbump)
@@ -831,29 +795,25 @@ data\"acr_d_msg_ref_ovf\"))(ret(nil))))"))
           (store i64 tp 40 cap_b) (store i64 tp 48 cap_e) (store i64 tp 56 cap_bump) (store i64 tp 64 0)
           (store i64 tp 72 0)))
       (if (u> amsg 15) (set! amsg (call "rt_acr_sarg_compact" amsg)))
-      (let ((ap ptr (i64->ptr act)))
-        (store i64 ap 0 lid) (store i64 ap 8 widx) (store i64 ap 16 0) (store i64 ap 32 tc) (store i64 ap 40 stk)
-        (store i64 ap 48 stk_bytes) (store-rel i64 ap 88 1) (store val ap 104 c_fn) (store i64 ap 112 amsg)
-        (if (and (!= amsg 0) (u<= amsg 15))
-          (progn
-            (store i64 ap 224 sw0)
-            (store i64 ap 232 sw1)))
+      (let ((ap ptr (i64->ptr act))) (store i64 ap 0 lid) (store i64 ap 8 widx) (store i64 ap 16 0)
+        (store i64 ap 32 tc) (store i64 ap 40 stk) (store i64 ap 48 stk_bytes) (store-rel i64 ap 88 1)
+        (store val ap 104 c_fn) (store i64 ap 112 amsg)
+        (if (and (!= amsg 0) (u<= amsg 15)) (progn (store i64 ap 224 sw0) (store i64 ap 232 sw1)))
         (if (!= slab 0)
           ;; saved_rsp == 0 defers TC and frame setup to the worker that first runs this actor.
           (store i64 ap 24 0)
-          (let ((srsp i64 (call "rt_acr_init_tc" act w ns0 rb0)))
-            (store i64 (i64->ptr act) 24 srsp))))
+          (let ((srsp i64 (call "rt_acr_init_tc" act w ns0 rb0))) (store i64 (i64->ptr act) 24 srsp)))
+        )
       ;; Retain a locally spawned child in this worker's 1-slot cache (atomic xadd: a lock-free tbl_lookup walking
       ;; an older chain before unlink/recycle may hold a stray pin on this reused descriptor after desc_alloc).
       ;; Skip remote flood spawns so bulk fanout does not bounce descriptors across cores.
       (if (and (!= cur_w 0) (== w cur_w))
-        (let ((old_cached i64 (load i64 (i64->ptr cur_w) 104)))
-          (xadd i64 (i64->ptr act) 208 1)
+        (let ((old_cached i64 (load i64 (i64->ptr cur_w) 104))) (xadd i64 (i64->ptr act) 208 1)
           (store i64 (i64->ptr cur_w) 104 act) (store i64 (i64->ptr cur_w) 112 lid)
           (if (!= old_cached 0) (call-void "rt_acr_desc_release" old_cached))))
       ;; Commit point: publish in hash table, then enqueue lock-free (Split Chase-Lev / MPSC remote inbox) or locked.
-      (call-void "rt_acr_tbl_insert" act) (call-void "rt_acr_spawn_enqueue" w cur_w act)
-      (ret pid_val))))
+      (call-void "rt_acr_tbl_insert" act) (call-void "rt_acr_spawn_enqueue" w cur_w act) (ret pid_val))
+    ))
 
 ;; Emit worker-local live-actor credit reservation, cold reclaim, and sticky peer placement helpers for rt_acr_spawn.
 (def- xa-acr-rt-abi-spawn-helpers ()
@@ -915,21 +875,17 @@ pick0)))($x12 rp($x45 rp 0($x28(+ s 1)12($x28 pick 4 15))))(ret pick))))"))
           (if (== (and (tc-load caps-mask) 32) 0) (tailcall "rt_w2p_sb_cap_err_val"))
           (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err"))
           (ret (nil))))
-      (if (!= (and (val->i64 fn) 7) 4)
-        (progn (call-void "rt_err_notfn") (ret (nil))))
+      (if (!= (and (val->i64 fn) 7) 4) (progn (call-void "rt_err_notfn") (ret (nil))))
       ;; The argument list must be a proper list, as rt_b_spawn and alien-eval check: otherwise the caller gets a pid
       ;; and the child dies applying it. Reports the type of the improper tail like apply.
       (let ((cur i64 (val->i64 args)))
-        (while (== (and cur 7) 1)
-          (set! cur (val->i64 (load val (i64->ptr (- cur 1)) 16))))
-        (if (!= cur 7)
-          (progn (call-void "rt_err_expects" (data "acr_d_spawn_list") cur) (ret (nil)))))
+        (while (== (and cur 7) 1) (set! cur (val->i64 (load val (i64->ptr (- cur 1)) 16))))
+        (if (!= cur 7) (progn (call-void "rt_err_expects" (data "acr_d_spawn_list") cur) (ret (nil)))))
       (if (!= (and (load-acq i64 (i64->ptr (sym-addr "rt_ext_bytes_state")) 0) 2) 0)
         (progn
           (call-void "rt_ext_bytes_prescan_no_host" (val->i64 fn))
           (call-void "rt_ext_bytes_prescan_no_host" (val->i64 args))))
-      (if (== (load-acq i64 (i64->ptr (sym-addr "acr_inited")) 0) 0)
-        (call-void "rt_acr_ensure_sched"))
+      (if (== (load-acq i64 (i64->ptr (sym-addr "acr_inited")) 0) 0) (call-void "rt_acr_ensure_sched"))
       (let* ((fn_keep val fn)
              (args_keep val args)
              (live0 i64 (load i64 (i64->ptr (sym-addr "acr_live_actors")) 0))
@@ -1148,10 +1104,8 @@ dres 0)(call-void\"rt_fatal_str\"(data\"acr_d_msg_mbox_full\"))(ret(nil)))(ret m
     ;; waits forever, otherwise up to ms milliseconds. A timeout or a message of another kind raises an error.
     (routine "rt_acr_recv_vec_kind" ((ms val) (sub i64)) -> (val)
       (call-void "rt_w1s_chk_cap" 32)
-      (let ((wm i64 (val->i64 ms))
-            (v val (nil)))
-        (if (!= (and wm 7) 0)
-          (progn (call-void "rt_err_not_num") (ret (nil))))
+      (let ((wm i64 (val->i64 ms)) (v val (nil)))
+        (if (!= (and wm 7) 0) (progn (call-void "rt_err_not_num") (ret (nil))))
         (if (< wm 0)
           (set! v (call "rt_acr_recv"))
           (let ((r val (call "rt_acr_recv_timeout" ms)))
@@ -1164,17 +1118,14 @@ dres 0)(call-void\"rt_fatal_str\"(data\"acr_d_msg_mbox_full\"))(ret(nil)))(ret m
           (ret v))))
 
     ;; (acr_linear/recv-i64-vec ms) hook: the next message as a fresh `!i64-vec`.
-    (routine "rt_acr_recv_i64_vec" ((ms val)) -> (val)
-      (tailcall "rt_acr_recv_vec_kind" ms 136))
+    (routine "rt_acr_recv_i64_vec" ((ms val)) -> (val) (tailcall "rt_acr_recv_vec_kind" ms 136))
 
     ;; (acr_linear/recv-f64-vec ms) hook: the next message as a fresh `!f64-vec`.
-    (routine "rt_acr_recv_f64_vec" ((ms val)) -> (val)
-      (tailcall "rt_acr_recv_vec_kind" ms 56))
+    (routine "rt_acr_recv_f64_vec" ((ms val)) -> (val) (tailcall "rt_acr_recv_vec_kind" ms 56))
 
     ;; Fallback entry for rt_acr_recv so tailcall pops rt_acr_recv's fast-path frame before parking.
     (routine "rt_acr_recv_slow" () -> (val)
-      (let-mv ((mv val) (ok i64)) (call "rt_acr_recv_mbox_impl" -1)
-        (ret mv)))
+      (let-mv ((mv val) (ok i64)) (call "rt_acr_recv_mbox_impl" -1) (ret mv)))
 
     ;; Cold recv path for a non-empty act+232: pop the odd-tagged private glane batch, else take the slow path.
     (routine "rt_acr_recv_pbatch" () -> (val)
@@ -1217,12 +1168,9 @@ dres 0)(call-void\"rt_fatal_str\"(data\"acr_d_msg_mbox_full\"))(ret(nil)))(ret m
               (if (<= (load i64 (i64->ptr (sym-addr "acr_tc_attached")) 0)
                       (load i64 (i64->ptr (sym-addr "acr_tc_eff_cap")) 0))
                 (let ((mlk i64 (+ act 64)))
-                  (if (!= (xchg i64 (i64->ptr mlk) 0 1) 0)
-                    (call-void "rt_spin_lock" mlk))
+                  (if (!= (xchg i64 (i64->ptr mlk) 0 1) 0) (call-void "rt_spin_lock" mlk))
                   (if (== (load-acq i64 (i64->ptr act) 192) 2)
-                    (progn
-                      (store-rel i64 (i64->ptr mlk) 0 0)
-                      (tailcall "rt_acr_recv_slow")))
+                    (progn (store-rel i64 (i64->ptr mlk) 0 0) (tailcall "rt_acr_recv_slow")))
                   (let ((iw i64 (load i64 (i64->ptr act) 200)))
                     (if (!= iw 0)
                       (let ((word i64 (xor iw 3)))
@@ -1235,9 +1183,7 @@ dres 0)(call-void\"rt_fatal_str\"(data\"acr_d_msg_mbox_full\"))(ret(nil)))(ret m
                   ;; Armed glane actors decline the 1:1 direct handoff and handle Dekker park/drain in rt_acr_recv_slow.
                   (if (and (!= (load-acq i64 (i64->ptr (sym-addr "acr_glane_any")) 0) 0)
                            (!= (load-acq i64 (i64->ptr act) 152) 0))
-                    (progn
-                      (store-rel i64 (i64->ptr mlk) 0 0)
-                      (tailcall "rt_acr_recv_slow")))
+                    (progn (store-rel i64 (i64->ptr mlk) 0 0) (tailcall "rt_acr_recv_slow")))
                   (if (== (load i64 (i64->ptr act) 72) 0)
                     (let ((w i64 (load i64 (i64->ptr (+ tc 122896)) 0)))
                       (if (and (!= w 0)
@@ -1378,8 +1324,7 @@ ret(fix-word(shl ref 3)))))))"))
 ;; Preserve the demonitor header and capability check; without a transport no remote registration can exist.
 (def- xa-acr-rt-gate-demonitor (xs n head)
   (if (fx= n 0)
-    (xa-rev-prepend head
-      (list (list 'impl '(acr-no-node (ret (true))) (cons 'portable xs))))
+    (xa-rev-prepend head (list (list 'impl '(acr-no-node (ret (true))) (cons 'portable xs))))
     (xa-acr-rt-gate-demonitor (cdr xs) (fx- n 1) (cons (car xs) head))))
 
 ;; Attach compile-time gates to the two passive observers supplied by the supervision runtime.

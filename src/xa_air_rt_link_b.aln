@@ -31,9 +31,7 @@
     bits
     (let ((nm (car refs)))
       (xa-air-rt-diet-scan-bits (cdr refs)
-        (if (stringp nm)
-          (xa-air-rt-diet-ref-bits-hi nm (xa-air-rt-diet-ref-bits-lo nm bits))
-          bits)))))
+        (if (stringp nm) (xa-air-rt-diet-ref-bits-hi nm (xa-air-rt-diet-ref-bits-lo nm bits)) bits)))))
 
 ;; Allowlist of user runtime calls proven not to allocate compound values or need generic formatting/symbol interning.
 (def- xa-air-rt-cli-min-u-ref-ok-p (nm)
@@ -67,15 +65,13 @@
     bits elf-p acc))
 
 ;; Append closed-world subtype and pool-kind ELF aliases whose capability bit is clear in `bits` onto `acc`.
-(def- xa-air-rt-append-sub-elf-alts (bits acc)
-  (xa-air-rt-append-sub-alts bits t acc))
+(def- xa-air-rt-append-sub-elf-alts (bits acc) (xa-air-rt-append-sub-alts bits t acc))
 
 ;; True when any symbol in `refs` invokes `xa-try` (`rt_b_xa_try` / `rt_clo_xa_try`).
 (def xa-air-rt-refs-use-try-p (refs)
   (cond
     ((null refs) nil)
-    ((let ((nm (car refs)))
-       (and (stringp nm) (or (equal nm "rt_b_xa_try") (equal nm "rt_clo_xa_try"))))
+    ((let ((nm (car refs))) (and (stringp nm) (or (equal nm "rt_b_xa_try") (equal nm "rt_clo_xa_try"))))
      t)
     (t (xa-air-rt-refs-use-try-p (cdr refs)))))
 
@@ -258,10 +254,7 @@
 
 ;; True when any quote entry in `quos` qualifies for the lazy static-quote DAG (short-circuits on first match).
 (def- xa-qs-any-static-p (quos)
-  (cond
-    ((null quos) nil)
-    ((xa-qs-static-p (cdr (car quos))) t)
-    (t (xa-qs-any-static-p (cdr quos)))))
+  (cond ((null quos) nil) ((xa-qs-static-p (cdr (car quos))) t) (t (xa-qs-any-static-p (cdr quos)))))
 
 ;; Build the compact standalone ELF alias list with full module/export/profile context (`u-all` = user+bclo+init refs).
 (def xa-air-rt-compact-elf-alts-ext (u-refs u-all extra-roots daemon-p cmod cli-main-p all-zero-p has-repl-p)
@@ -310,9 +303,7 @@
          (a3c (if clo-p a3b (cons '("rt_err_arity_clo" . "rt_err_arity") a3b)))
          (a3c1 (if (or (xa-air-rt-in-list-p "rt_err_i64_val" u-both) (xa-air-rt-in-list-p "rt_err_i64_val" extra-roots))
                  a3c (cons '("rt_err_i64_msg" . "rt_err_type") a3c)))
-         (a3c2 (if arena-p
-                 a3c1
-                 (xa-append-fast (xa-air-rt-no-arena-elf-alts) a3c1)))
+         (a3c2 (if arena-p a3c1 (xa-append-fast (xa-air-rt-no-arena-elf-alts) a3c1)))
          (a3d (if try-p a3c2 (cons '("rt_fatal_str" . "rt_fatal_str_plain") a3c2)))
          (ubits (xa-air-rt-diet-scan-bits u-both 0))
          (no-consts (and (not (null cmod)) (null (xa-cmod-xcmsymord cmod))
@@ -386,8 +377,7 @@
 
 ;; Append closed-world subtype and pool-kind aliases onto `acc` for relocatable `.o`/`.obj` builds (routes dead
 ;; branches directly to `rt_err_type` rather than static-only `rt_lib_*` stubs).
-(def- xa-air-rt-append-sub-obj-alts (bits acc)
-  (xa-air-rt-append-sub-alts bits nil acc))
+(def- xa-air-rt-append-sub-obj-alts (bits acc) (xa-air-rt-append-sub-alts bits nil acc))
 
 ;; True when any symbol in `refs` enters an arena (`rt_arena_enter`).
 (def xa-air-rt-refs-use-arena-p (refs)
@@ -655,12 +645,10 @@
     (list (car dr) (cdr dr) sigs (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop forms (map))))))
 
 ;; Select the x86-64 SysV raw runtime for the template generator and stock x86-64 linker.
-(def xa-air-rt-full-raw-and-lbl-map ()
-  (xa-air-rt-full-raw-and-lbl-map-for "x86-64"))
+(def xa-air-rt-full-raw-and-lbl-map () (xa-air-rt-full-raw-and-lbl-map-for "x86-64"))
 
 ;; Analyze feature preconditions over the entire x86-64 runtime, never an individually compiled routine.
-(def xa-air-rt-fpre-table ()
-  (xa-be-x64-fpx-preconds (car (xa-air-rt-full-mod-and-lbl-map "x86-64"))))
+(def xa-air-rt-fpre-table () (xa-be-x64-fpx-preconds (car (xa-air-rt-full-mod-and-lbl-map "x86-64"))))
 
 ;; Builds a name -> t membership map over raw (routine ...) forms (stands in for lowered-function lookups).
 (def xa-air-rt-rform-names-map (rforms m)
@@ -860,16 +848,14 @@
   (if (null xs)
     (reverse acc)
     (let ((x (car xs)))
-      (xa-air-rt-jit-filter-keys (cdr xs)
-        (if (xa-air-rt-jit-skip-key-p x) acc (cons x acc))))))
+      (xa-air-rt-jit-filter-keys (cdr xs) (if (xa-air-rt-jit-skip-key-p x) acc (cons x acc))))))
 
 ;; Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures);
 ;; every source passes the skip filter, so no hand-assembled leaf or RW global in a raw-memory namespace is exported.
 (def- xa-air-rt-split-sp (s (i i64) (n i64) acc)
   (if (fx>= i n)
     (reverse acc)
-    (let* ((sp (string-find s " " i))
-           (end (if (fx< sp 0) n sp)))
+    (let* ((sp (string-find s " " i)) (end (if (fx< sp 0) n sp)))
       (xa-air-rt-split-sp s (fx+ end 1) n (cons (sub s i end) acc)))))
 
 (def xa-air-rt-jit-syms-from (lmap)
@@ -880,12 +866,10 @@
     (xa-air-rt-jit-syms-dedup (xa-air-rt-jit-filter-keys all nil) (map) nil)))
 
 ;; Returns the full deduplicated JIT runtime symbol table derived from the full merged label map.
-(def xa-air-rt-jit-syms ()
-  (xa-air-rt-jit-syms-from (xa-air-rt-full-fn-lbl-map)))
+(def xa-air-rt-jit-syms () (xa-air-rt-jit-syms-from (xa-air-rt-full-fn-lbl-map)))
 
 ;; Exclude closed-entry x64 routines from the JIT address table; only guarded runtime callers may reach them.
-(def xa-air-rt-jit-syms-x64 (lmap p)
-  (xa-air-rt-jit-drop-fpre (xa-air-rt-jit-syms-from lmap) p nil))
+(def xa-air-rt-jit-syms-x64 (lmap p) (xa-air-rt-jit-drop-fpre (xa-air-rt-jit-syms-from lmap) p nil))
 
 ;; Preserve export ordering while omitting entries that depend on an incoming feature proof.
 (def- xa-air-rt-jit-drop-fpre (names p rev)
@@ -907,10 +891,7 @@
 
 ;; Reports whether any symbol in a reference list invokes JIT or sandbox runtime support.
 (def xa-air-rt-any-jit-ref-p (refs)
-  (cond
-    ((null refs) nil)
-    ((xa-air-rt-jit-ref-p (car refs)) t)
-    (t (xa-air-rt-any-jit-ref-p (cdr refs)))))
+  (cond ((null refs) nil) ((xa-air-rt-jit-ref-p (car refs)) t) (t (xa-air-rt-any-jit-ref-p (cdr refs)))))
 
 ;; Tests whether a compiled module defines a JIT compiler entry function (xa-jit-compile*).
 (def xa-air-rt-jit-fn-name-p (nm)
@@ -944,16 +925,11 @@
 
 ;; Builds a name-presence map from a list of AIR functions for subset parity assertions.
 (def xa-air-rt-fn-names-map (fns m)
-  (if (null fns)
-    m
-    (xa-air-rt-fn-names-map (cdr fns) (xa-sb-put (xa-air-fn-name (car fns)) t m))))
+  (if (null fns) m (xa-air-rt-fn-names-map (cdr fns) (xa-sb-put (xa-air-fn-name (car fns)) t m))))
 
 ;; True when the string s is an element of the list xs.
 (def xa-air-rt-m4b-str-in-p (s xs)
-  (cond
-    ((null xs) nil)
-    ((equal (car xs) s) t)
-    (t (xa-air-rt-m4b-str-in-p s (cdr xs)))))
+  (cond ((null xs) nil) ((equal (car xs) s) t) (t (xa-air-rt-m4b-str-in-p s (cdr xs)))))
 
 ;;; ============================================================================
 ;;; 7. Self-Test (xa-air-rt-selftest)
@@ -970,8 +946,7 @@
 (def- xa-air-rt-index-routine-groups (groups forms by-name order)
   (cond
     ((not (null forms))
-     (let* ((f (car forms))
-            (nm (xa-air-rt-routine-name f)))
+     (let* ((f (car forms)) (nm (xa-air-rt-routine-name f)))
        (if (stringp nm)
          (let ((order1 (if (has by-name nm) order (cons nm order))))
            (xa-air-rt-index-routine-groups groups (cdr forms) (put by-name nm f) order1))
@@ -983,8 +958,7 @@
 (def- xa-air-rt-emit-routine-groups (order by-name acc)
   (if (null order)
     acc
-    (let* ((item (car order))
-           (form (if (stringp item) (get by-name item) (cdr item))))
+    (let* ((item (car order)) (form (if (stringp item) (get by-name item) (cdr item))))
       (xa-air-rt-emit-routine-groups (cdr order) by-name (cons form acc)))))
 
 ;; Merge raw runtime waves from an empty base in one index pass and one emission pass.
@@ -1014,8 +988,7 @@
             (deps
              (xa-air-rt-raw-worklist-indexed-loop (cdr deps) visited1 alias-m body-m target bclo-tbl index cache exp-m))
             (t
-             (let* ((raw-body (xa-sb-get-val canon body-m))
-                    (b0 (if (pairp raw-body) (car raw-body) nil)))
+             (let* ((raw-body (xa-sb-get-val canon body-m)) (b0 (if (pairp raw-body) (car raw-body) nil)))
                (if (and (pairp b0) (eq (car b0) 'xa-lazy-rt))
                  (let* ((ec (xa-air-rt-w1n-expand-lazy-tag-cached b0 cache))
                         (ef (car ec))
@@ -1049,8 +1022,7 @@
 (def xa-air-rt-live-data-forms (forms pal-m visited acc)
   (if (null forms)
     (reverse acc)
-    (let* ((f (car forms))
-           (lbl (if (and (pairp f) (pairp (cdr f))) (car (cdr f)) nil)))
+    (let* ((f (car forms)) (lbl (if (and (pairp f) (pairp (cdr f))) (car (cdr f)) nil)))
       (if (and (stringp lbl)
                (or (xa-sb-has-p lbl pal-m)
                    (not (xa-sb-has-p lbl visited))
@@ -1070,8 +1042,7 @@
 (def xa-air-rt-static-data-items (forms pal-m tbl acc)
   (if (null forms)
     (reverse acc)
-    (let* ((f (car forms))
-           (lbl (if (and (pairp f) (pairp (cdr f))) (car (cdr f)) nil)))
+    (let* ((f (car forms)) (lbl (if (and (pairp f) (pairp (cdr f))) (car (cdr f)) nil)))
       (if (and (stringp lbl) (xa-sb-has-p lbl pal-m))
         (xa-air-rt-static-data-items (cdr forms) pal-m tbl acc)
         (let ((dr (xa-air-parse-data f)))
@@ -1085,8 +1056,7 @@
 (def xa-air-rt-live-data-items (items visited acc bacc)
   (if (null items)
     (cons (reverse acc) (reverse bacc))
-    (let* ((it (car items))
-           (lbl (car (car it))))
+    (let* ((it (car items)) (lbl (car (car it))))
       (if (and (xa-sb-has-p lbl visited)
                (or (not (xa-air-rt-pal-ffi-str-p lbl)) (xa-sb-has-p "rt_ffi_trap_msg" visited)))
         (xa-air-rt-live-data-items (cdr items) visited (cons (car it) acc) (cons (cdr it) bacc))
@@ -1143,8 +1113,7 @@
     ((equal ty 1) t)
     ((not (stringp ty)) nil)
     ((xa-set-has ty " f64 str sym bool nil u8-vec i32-vec i64-vec f32-vec f64-vec ") t)
-    ((xa-typ-is-vecn-p ty)
-     (xa-set-has (xa-typ-vecn-kind ty) " u8-vec i32-vec i64-vec f32-vec f64-vec "))
+    ((xa-typ-is-vecn-p ty) (xa-set-has (xa-typ-vecn-kind ty) " u8-vec i32-vec i64-vec f32-vec f64-vec "))
     ((xa-typ-is-opt-p ty) (xa-air-rt-scalar-ty-p (xa-typ-opt-inner ty)))
     (t nil)))
 
@@ -1246,12 +1215,12 @@
                (if (eq (cdr hit) 'visiting) nil
                  (let ((d (cdr hit)))
                    (xa-air-rt-kara-dfs
-                     (cons (list nm cs1 (if sp-p add (fx+ add d)) (if sp-p (if (fx> d mx) d mx) mx) (nth 4 fr)) rest)
+                     (xa-cl5 nm cs1 (if sp-p add (fx+ add d)) (if sp-p (if (fx> d mx) d mx) mx) (nth 4 fr) rest)
                      info memo)))
                (let ((ci (xa-sb-get-val c info)))
                  (if (null ci) nil
                    (xa-air-rt-kara-dfs
-                     (cons (list c (cdr ci) (car ci) 0 sp-p) (cons (list nm cs1 add mx (nth 4 fr)) rest))
+                     (xa-cl5 c (cdr ci) (car ci) 0 sp-p (xa-cl5 nm cs1 add mx (nth 4 fr) rest))
                      info (xa-sb-put c 'visiting memo)))))))))))
 
 ;; Verify every function in `names` has BigInt doubling depth <= 5 with zero non-scalar-sig cycles.
@@ -1306,13 +1275,11 @@
       (cons '("rt_w1n_mul_kara_top" . "rt_w1n_mul_big64") a2) a2)))
 
 ;; Reverse-prepend the proper prefix of `xs` onto `acc`, stopping safely on any non-pair (improper/dotted) tail.
-(def- xa-rev-prepend-safe (xs acc)
-  (if (pairp xs) (xa-rev-prepend-safe (cdr xs) (cons (car xs) acc)) acc))
+(def- xa-rev-prepend-safe (xs acc) (if (pairp xs) (xa-rev-prepend-safe (cdr xs) (cons (car xs) acc)) acc))
 
 ;; True when 16-bit path-set `ps` contains any single execution path confirming both a repeating non-small format
 ;; and a large/computed 64-bit integer source: masks 7 (`bit0|bit1|bit2`), 12..15 (`bit2|bit3`), or bit 16 (hot lambda).
-(def- xa-air-rt-path-hot-p (ps)
-  (not (fx= (fxand ps 127104) 0)))
+(def- xa-air-rt-path-hot-p (ps) (not (fx= (fxand ps 127104) 0)))
 
 ;; Set every feature bit in 4-bit mask `m` (`1`=uncond str, `2`=self-call, `4`=large/computed i64, `8`=loop str) across `ps`.
 (def- xa-air-rt-pset-add-mask (ps m)
