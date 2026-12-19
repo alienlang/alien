@@ -1,0 +1,149 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Multi-value with-arena nursery evacuation: DAG aliasing, HAMT map fallback, 3-level nesting,
+;; catch-return unwind, streaming rewind, and MV/SV interleaved cooldown isolation.
+
+;; Build an `n`-element cons list of fixnums to churn the nursery.
+(def- build-trash ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (build-trash (fx- n 1) (cons n acc))))
+
+;; Streaming > 16 KiB MV loop returning fixnum + BigInt (exercises rt_w1s_arena_evac_nur_mv).
+(def- stream-mv ((i i64) (n i64) (sum i64) (big int)) -> (values i64 int)
+  (if (fx>= i n)
+    (values sum big)
+    (bind (s1 b1)
+      (with-arena
+        (let* ((tmp (u8-vec-make 16384 (fxand i 255)))
+               (tr (build-trash 100 nil))
+               (v1 (fx+ sum (fx+ (car tr) (u8-vec-ref tmp (fxand i 255)))))
+               (bn (if (fx= (fxand i 3) 0) (+ big 1152921504606846976) (u64+ big (u64 (fx+ i 1))))))
+          (values v1 bn)))
+      (stream-mv (fx+ i 1) n s1 b1))))
+
+;; Shared DAG aliasing + pre-arena capture + closure + returned HAMT map fallback.
+(def- test-dag-and-map () -> bool
+  (let ((pre (cat "pre-" (str 987654321))))
+    (bind (s v c fn d1 d2)
+      (with-arena
+        (let* ((_g (u8-vec-make 16384 3))
+               (sh (cons (cat "sh-" (str 42)) (vec 1 2 3)))
+               (s0 (cat "ok-" (str 123456789)))
+               (v0 (vec s0 sh pre))
+               (c0 (cons sh pre))
+               (k 7)
+               (f0 (lambda ((x i64)) -> i64 (fx+ x k))))
+          (values s0 v0 c0 f0 sh sh)))
+      (bind (mp tag)
+        (with-arena
+          (let* ((_g (u8-vec-make 16384 5))
+                 (m0 (map-put (map-put (map) "a" 11) "b" d1)))
+            (values m0 (cat "m-" (str 99)))))
+        (let ((_ch (build-trash 4000 nil)))
+          (and (equal s "ok-123456789")
+               (eq (at v 1) d1)
+               (eq d1 d2)
+               (eq (car c) d1)
+               (equal (cdr c) "pre-987654321")
+               (fx= (fn 5) 12)
+               (fx= (map-get-or mp "a" 0) 11)
+               (eq (map-get-or mp "b" nil) d1)
+               (equal tag "m-99")))))))
+
+;; 3-level nested MV with-arena + catch-return inside MV scope.
+(def- test-nested-and-catch () -> bool
+  (bind (o1 o2)
+    (with-arena
+      (let ((os (cat "o-" (str 111111))))
+        (bind (m1 m2)
+          (with-arena
+            (let ((mv (vec os 222)))
+              (bind (i1 i2)
+                (with-arena
+                  (let* ((_g (u8-vec-make 8192 9))
+                         (is (cat "i-" (str 333333))))
+                    (values is (cons is os))))
+                (values (cons i1 mv) i2))))
+          (values m1 (cons m2 os)))))
+    (bind (c1 c2)
+      (with-arena
+        (catch-return
+          (let ((_g (u8-vec-make 8192 4)))
+            (return-val (values (cat "cr-" (str 55)) (cons 77 88))))
+          (values "" nil)))
+      (let ((_ch (build-trash 4000 nil)))
+        (and (equal (car o1) "i-333333")
+             (equal (at (cdr o1) 0) "o-111111")
+             (equal (car (car o2)) "i-333333")
+             (equal (cdr o2) "o-111111")
+             (equal c1 "cr-55")
+             (fx= (car c2) 77)
+             (fx= (cdr c2) 88))))))
+
+;; Interleaved mostly-live MV + SV arenas exercising disjoint MV/SV cooldown slots.
+(def- test-mv-sv-inter ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (bind (buf p)
+      (with-arena
+        (let ((b (u8-vec-make 8192 (fxand i 255))))
+          (values b (cons i (u8-vec-ref b 0)))))
+      (let ((sv (with-arena (let ((_g (u8-vec-make 8192 7))) (cons i (len _g))))))
+        (test-mv-sv-inter (fx+ i 1) n (fx+ acc (fx+ (u8-vec-ref buf 0) (fx+ (car p) (car sv)))))))))
+
+;; Top-level single-value helper shadowed by parameter and `let*` in H1 MV arena tests.
+(def- h1-sv-fn () -> i64 42)
+
+;; H1 shape 1: `bind` multi-result consumer wrapping `with-arena` over single-value `if`/`cons` arms.
+(def- test-h1-bind-if ((flag bool) (n i64) (acc i64)) -> (list any)
+  (bind (a b)
+    (with-arena
+      (let ((_g (u8-vec-make 8192 1)))
+        (if flag (cons n nil) (cons acc nil))))
+    (list (car a) b)))
+
+;; H1 shape 2: parameter shadowing a top-level single-value function inside MV `with-arena`.
+(def- test-h1-param-shadow (h1-sv-fn (n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (bind (a b)
+      (with-arena
+        (let ((_g (u8-vec-make 8192 2)))
+          (h1-sv-fn)))
+      (test-h1-param-shadow h1-sv-fn (fx- n 1) (fx+ acc (fx+ a b))))))
+
+;; H1 shape 3: sequential `let*` shadowing of a top-level single-value function inside MV `with-arena`.
+(def- test-h1-letstar-shadow () -> i64
+  (let* ((h1-sv-fn (lambda () (values 1 2)))
+         (r (bind (a b)
+              (with-arena
+                (let ((_g (u8-vec-make 8192 3)))
+                  (h1-sv-fn)))
+              (fx+ a b))))
+    r))
+
+;; H1 shape 4: `or` and `and` producing multiple values inside `with-arena`.
+(def- test-h1-and-or-mv ((f1 any) (f2 any)) -> (list any)
+  (bind (a b)
+    (with-arena
+      (let ((_g (u8-vec-make 8192 4)))
+        (or f1 (values 11 22))))
+    (bind (c d)
+      (with-arena
+        (let ((_g (u8-vec-make 8192 5)))
+          (and f2 (values 33 44))))
+      (list a b c d))))
+
+;; Run all multi-value `with-arena` nursery evacuation and H1 lowered-arity regression checks.
+(def main ()
+  (bind (s b) (stream-mv 0 40 0 0)
+    (list
+      (fx> s 0)
+      (> b 0)
+      (test-dag-and-map)
+      (test-nested-and-catch)
+      (test-mv-sv-inter 0 120 0)
+      (test-h1-bind-if t 7 9)
+      (test-h1-bind-if nil 7 9)
+      (test-h1-param-shadow (lambda () (values 3 4)) 5 0)
+      (test-h1-letstar-shadow)
+      (test-h1-and-or-mv nil t)
+      (test-h1-and-or-mv 99 nil))))
