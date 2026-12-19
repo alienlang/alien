@@ -13,7 +13,7 @@ static inline int vlm_capture_decode_graph(VlmEngine *eng, int bucket_idx, int B
     auto *d_split_o = (float *)vlm_carve_ptr(&cur, Bm * eng->cfg.llm_heads * 32ULL * 128ULL * 4ULL);
     auto *d_split_l = (float *)vlm_carve_ptr(&cur, Bm * eng->cfg.llm_heads * 32ULL * 4ULL);
     auto *d_attn_o  = (__nv_bfloat16 *)vlm_carve_ptr(&cur, Bm * Hl * 2ULL);
-    auto *d_mlp_gu  = (__nv_bfloat16 *)vlm_carve_ptr(&cur, Bm * 2ULL * Il * 2ULL);
+    (void)vlm_carve_ptr(&cur, Bm * 2ULL * Il * 2ULL);
     auto *d_mlp_act = (__nv_bfloat16 *)vlm_carve_ptr(&cur, Bm * Il * 2ULL);
     auto *d_logits  = (float *)vlm_carve_ptr(&cur, Bm * eng->cfg.vocab_size * 4ULL);
 

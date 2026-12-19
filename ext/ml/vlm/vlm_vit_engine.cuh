@@ -95,7 +95,7 @@ static inline int vlm_run_encode_qwen(VlmEngine *eng, const VlmEncodeRequest *re
     uint64_t total_rgb = 0ULL, total_patches = 0ULL;
     for (uint32_t m = 0; m < req->num_media; ++m) {
         const VlmMediaDesc &md = req->media[m];
-        if (!md.h_in || !md.w_in || !md.t_frames || md.media_kind > VLM_MEDIA_VIDEO) {
+        if (!md.h_in || !md.w_in || !md.t_frames || md.media_kind > VLM_MEDIA_VIDEO || md.reserved != 0u) {
             vlm_set_err(err, VLM_ERR_INVALID_ARG, VLM_DMA_DRAINED, "invalid media dim/kind at %u", m);
             return VLM_ERR_INVALID_ARG;
         }

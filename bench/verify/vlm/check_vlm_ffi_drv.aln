@@ -1,0 +1,17 @@
+;;; check_vlm_ffi_drv.aln -- C-ABI export wrapper for live AlienVLM FFI whitebox verification.
+
+(import vlm_ffi)
+
+(export-c "drv_alloc_buf" ffi-alloc-buf ((n i64)) -> i64 :on-error -999)
+(export-c "drv_free_buf" ffi-free-buf ((p i64)) -> i64 :on-error -999)
+(export-c "drv_smart_resize_h" ffi-smart-resize-h ((h i64) (w i64) (min-px i64) (max-px i64)) -> i64 :on-error -999)
+(export-c "drv_smart_resize_w" ffi-smart-resize-w ((h i64) (w i64) (min-px i64) (max-px i64)) -> i64 :on-error -999)
+(export-c "drv_query_caps" ffi-query-caps ((dev-id i64) (out-caps i64) (err i64)) -> i64 :on-error -999)
+(export-c "drv_engine_create" ffi-engine-create ((dev-id i64) (cfg i64) (expected-plan i64) (out-eng i64) (err i64)) -> i64 :on-error -999)
+(export-c "drv_engine_destroy" ffi-engine-destroy ((eng i64)) -> i64 :on-error -999)
+(export-c "drv_load_model_dir" ffi-load-model-dir ((eng i64) (model-dir c-str) (err i64)) -> i64 :on-error -999)
+(export-c "drv_seq_alloc" ffi-seq-alloc ((eng i64) (max-slots i64) (rng-seed i64) (out-handle i64) (err i64)) -> i64 :on-error -999)
+(export-c "drv_seq_free" ffi-seq-free ((eng i64) (handle i64) (err i64)) -> i64 :on-error -999)
+(export-c "drv_encode_images" ffi-encode-images ((eng i64) (req i64) (out-manifest i64) (err i64)) -> i64 :on-error -999)
+(export-c "drv_prefill" ffi-prefill ((eng i64) (req i64) (err i64)) -> i64 :on-error -999)
+(export-c "drv_decode" ffi-decode ((eng i64) (req i64) (err i64)) -> i64 :on-error -999)

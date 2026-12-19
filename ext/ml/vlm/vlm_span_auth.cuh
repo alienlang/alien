@@ -136,15 +136,18 @@ static inline int vlm_validate_span(const VlmEngine *eng, const VlmBufSpan *sp,
             vlm_set_err(err, VLM_ERR_INVALID_ARG, VLM_DMA_DRAINED, "VMM input span lacks READWRITE at start");
             return VLM_ERR_INVALID_ARG;
         }
-        CUdeviceptr g = ((cur + 1 + gran - 1) / gran) * gran;
-        while (g < seg_end) {
-            flags = 0;
-            if (cuMemGetAccess(&flags, &loc, g) != CUDA_SUCCESS ||
-                flags != (unsigned long long)CU_MEM_ACCESS_FLAGS_PROT_READWRITE) {
-                vlm_set_err(err, VLM_ERR_INVALID_ARG, VLM_DMA_DRAINED, "VMM input span lacks READWRITE at granule");
-                return VLM_ERR_INVALID_ARG;
+        if (cur <= UINT64_MAX - (CUdeviceptr)gran) {
+            CUdeviceptr g = ((cur + (CUdeviceptr)gran) / (CUdeviceptr)gran) * (CUdeviceptr)gran;
+            while (g < seg_end) {
+                flags = 0;
+                if (cuMemGetAccess(&flags, &loc, g) != CUDA_SUCCESS ||
+                    flags != (unsigned long long)CU_MEM_ACCESS_FLAGS_PROT_READWRITE) {
+                    vlm_set_err(err, VLM_ERR_INVALID_ARG, VLM_DMA_DRAINED, "VMM input span lacks READWRITE at granule");
+                    return VLM_ERR_INVALID_ARG;
+                }
+                if (g > UINT64_MAX - (CUdeviceptr)gran) break;
+                g += (CUdeviceptr)gran;
             }
-            g += gran;
         }
         cur = seg_end;
     }

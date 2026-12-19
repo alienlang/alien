@@ -301,7 +301,7 @@ k_vlm_greedy_stage1(const float *__restrict__ logits, const VlmDeviceCtrl *__res
     sm_v[threadIdx.x] = tmax; sm_i[threadIdx.x] = tidx; __syncthreads();
     int any_bad = __syncthreads_or(bad);
     for (int s = 128; s > 0; s >>= 1) {
-        if (threadIdx.x < s) {
+        if ((int)threadIdx.x < s) {
             float v2 = sm_v[threadIdx.x + s]; int i2 = sm_i[threadIdx.x + s];
             if (v2 > sm_v[threadIdx.x] || (v2 == sm_v[threadIdx.x] && i2 < sm_i[threadIdx.x])) {
                 sm_v[threadIdx.x] = v2; sm_i[threadIdx.x] = i2;
