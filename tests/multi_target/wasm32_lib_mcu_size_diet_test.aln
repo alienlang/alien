@@ -175,6 +175,30 @@
        "      (t -1))))\n"
        "(export-c \"big_root_sweep\" big-root-sweep ((a i64) (b u64) (n i32)) -> i64)\n"))
 
+;; Fixture for retguard tailcall + sibling stack-overflow recovery regression at -O1 and -O2.
+(def- retguard-recovery-src () -> str
+  (cat "(def helper (x) (let* ((a (if (fx= 1 1) x nil))) a))\n"
+       "(def top () -> i64 (helper 42))\n"
+       "(def boom ((n i64)) -> i64 (if (fx<= n 0) 0 (fx+ 1 (boom (fx- n 1)))))\n"
+       "(export-c \"top\" top () -> i64)\n"
+       "(export-c \"boom\" boom ((n i64)) -> i64)\n"))
+
+;; Fixture for `exp-has-64 = nil` pure-MCU module (`i32` + 0-param exports).
+(def- mcu-i32-src () -> str
+  (cat "(def add32 ((a i64) (b i64)) -> i64 (fx+ a b))\n"
+       "(def const42 () -> i64 42)\n"
+       "(export-c \"add32\" add32 ((a i32) (b i32)) -> i64)\n"
+       "(export-c \"const42\" const42 () -> i64)\n"))
+
+;; Fixture for Wasm32 shift-fusion peephole edge cases (`k1+k2 < 64` vs `k1+k2 >= 64`).
+(def- shift-edge-src () -> str
+  (cat "(def shr-3-5 ((x i64)) -> i64 (fxshr (fxshr x 3) 5))\n"
+       "(def shr-40-23 ((x i64)) -> i64 (fxshr (fxshr x 40) 23))\n"
+       "(def shr-40-24 ((x i64)) -> i64 (fxshr (fxshr x 40) 24))\n"
+       "(export-c \"shr_3_5\" shr-3-5 ((x i64)) -> i64)\n"
+       "(export-c \"shr_40_23\" shr-40-23 ((x i64)) -> i64)\n"
+       "(export-c \"shr_40_24\" shr-40-24 ((x i64)) -> i64)\n"))
+
 ;; Comprehensive Node/Bun JS verifier decoding Wasm sections, enforcing size/section invariants, and running live tests.
 (def- verify-js () -> str
   (cat "import fs from 'node:fs';\n"
@@ -219,15 +243,31 @@
        "  assert.ok(!info.secs.has(9), 'pure leaf must omit elem section');\n"
        "  assert.ok(!info.secs.has(13), 'pure leaf must omit tag section');\n"
        "  assert.ok(!info.secs.has('custom:name'), 'pure leaf must strip name');\n"
-       "  assert.ok(info.secs.get(6).cnt <= 9, `pure leaf globals=${info.secs.get(6).cnt}`);\n"
+       "  assert.equal(info.secs.get(6).cnt, 1, `pure leaf globals=${info.secs.get(6).cnt}`);\n"
        "  assert.equal(info.secs.get(11).cnt, 1, 'pure leaf should have 1 data segment');\n"
-       "  assert.ok(info.raw <= 1100 && info.gz9 <= 700, `pure leaf size ${info.raw}/${info.gz9}`);\n"
+       "  assert.ok(info.raw <= 960 && info.gz9 <= 620, `pure leaf size ${info.raw}/${info.gz9}`);\n"
        "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
        "  assert.equal(e.memory.buffer.byteLength, 65536);\n"
        "  assert.equal(e.alien_lib_init(), 0);\n"
+       "  assert.equal(e.alien_abi_version(), 1);\n"
+       "  assert.equal(e.alien_wasm_alloc(1), 0);\n"
+       "  e.alien_wasm_free(0, 0);\n"
+       "  e.alien_wasm_gc_stress(0);\n"
+       "  assert.equal(e.alien_wasm_gc_stress_count(), 0n);\n"
+       "  assert.equal(e.alien_out_ptr(), 0);\n"
+       "  assert.equal(e.alien_out_len(), 0);\n"
+       "  e.alien_out_reset();\n"
+       "  assert.equal(e.alien_exit_code(), 0);\n"
+       "  assert.equal(e.alien_lib_thread_detach(), 0);\n"
+       "  assert.equal(e.alien_lib_thread_trim(), 0n);\n"
+       "  assert.equal(e.alien_lib_shutdown(), 0);\n"
        "  assert.equal(e.leaf_dot_step(253n, 5n, 100n), 85n);\n"
        "  assert.equal(e.leaf_dot_step(0n, 0n, -(1n << 60n)), -(1n << 60n));\n"
        "  assert.equal(e.leaf_dot_step(0n, 0n, (1n << 60n) - 1n), (1n << 60n) - 1n);\n"
+       "  assert.throws(() => e.leaf_dot_step(1n << 60n, 0n, 0n));\n"
+       "  assert.ok(readErr(e).includes('61-bit i64 range'));\n"
+       "  assert.equal(e.alien_lib_init(), 0);\n"
+       "  assert.equal(e.alien_last_error(), 0);\n"
        "  assert.throws(() => e.leaf_dot_step(1n << 60n, 0n, 0n));\n"
        "  assert.ok(readErr(e).includes('61-bit i64 range'));\n"
        "  assert.equal(e.leaf_dot_step(253n, 5n, 100n), 85n);\n"
@@ -317,11 +357,11 @@
        "}\n"
        "// 6. Embedded 1-page MCU kernels (dsp_signal, interlock_fsm, crc8_frame, power_budget) + live checksum parity\n"
        "const embExports = {};\n"
-       "for (const [nm, maxRaw, maxGz] of [['emb_dsp', 1450, 900], ['emb_fsm', 2400, 1400], ['emb_crc', 2600, 980], ['emb_pwr', 1300, 820]]) {\n"
+       "for (const [nm, maxRaw, maxGz] of [['emb_dsp', 1180, 740], ['emb_fsm', 1980, 1100], ['emb_crc', 2360, 830], ['emb_pwr', 1060, 670]]) {\n"
        "  const buf = fs.readFileSync(`${dir}/${nm}.wasm`);\n"
        "  const info = parseSections(buf);\n"
        "  assert.ok(!info.secs.has(4), `${nm} must omit table section`);\n"
-       "  assert.ok(info.secs.get(6).cnt <= 9, `${nm} globals=${info.secs.get(6).cnt}`);\n"
+       "  assert.equal(info.secs.get(6).cnt, 1, `${nm} globals=${info.secs.get(6).cnt}`);\n"
        "  assert.equal(info.secs.get(11).cnt, 1, `${nm} should have 1 data segment`);\n"
        "  assert.ok(info.raw <= maxRaw && info.gz9 <= maxGz, `${nm} size ${info.raw}/${info.gz9} > ${maxRaw}/${maxGz}`);\n"
        "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
@@ -334,9 +374,14 @@
        "  for (let i = 0n; i < 10000n; ++i) wantFld = (wantFld * 31n + ((i * 37n + 13n) & 1023n)) & 1073741823n;\n"
        "  assert.equal(embExports.emb_dsp.dsp_ring_fold(1n, 10000n), wantFld);\n"
        "  assert.equal(embExports.emb_dsp.dsp_ema_step(100n, 200n), 112n);\n"
+       "  assert.equal(embExports.emb_dsp.dsp_ema_step(-100n, -1n), -88n);\n"
        "  assert.equal(embExports.emb_dsp.dsp_clamp(-5n, 0n, 1023n), 0n);\n"
        "  assert.equal(embExports.emb_dsp.dsp_clamp(1500n, 0n, 1023n), 1023n);\n"
        "  assert.equal(embExports.emb_fsm.interlock_sweep_two(), 0n);\n"
+       "  assert.throws(() => embExports.emb_fsm.interlock_step(1n << 60n, 0n));\n"
+       "  assert.ok(readErr(embExports.emb_fsm).includes('61-bit i64 range'));\n"
+       "  assert.equal(embExports.emb_fsm.interlock_sweep_two(), 0n);\n"
+       "  assert.equal(embExports.emb_fsm.alien_last_error(), 0);\n"
        "  let st = embExports.emb_fsm.interlock_pack(0n, 0n, 0n, 0n, 0n);\n"
        "  st = embExports.emb_fsm.interlock_step(embExports.emb_fsm.interlock_step(embExports.emb_fsm.interlock_step(st, 0n), 5n), 2n);\n"
        "  assert.equal(st, 3n);\n"
@@ -457,6 +502,41 @@
        "  assert.ok(e.alien_wasm_gc_stress_count() > 0n);\n"
        "  e.alien_wasm_gc_stress(0);\n"
        "}\n"
+       "// 8f. Retguard tailcall + sibling stack-overflow recovery at both -O1 and -O2\n"
+       "for (const tag of ['retg_o1', 'retg_o2']) {\n"
+       "  const buf = fs.readFileSync(`${dir}/${tag}.wasm`);\n"
+       "  parseSections(buf);\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  assert.equal(e.top(), 42n, `${tag} pre-trap`);\n"
+       "  assert.throws(() => e.boom(10000n));\n"
+       "  assert.equal(e.top(), 42n, `${tag} post-trap recovery`);\n"
+       "}\n"
+       "// 8g. exp-has-64=nil pure-MCU module (i32 + 0-param) keeps all 15 ABI-v1 exports\n"
+       "{\n"
+       "  const buf = fs.readFileSync(`${dir}/mcu_i32.wasm`);\n"
+       "  parseSections(buf);\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  assert.equal(e.alien_abi_version(), 1);\n"
+       "  assert.equal(e.alien_lib_init(), 0);\n"
+       "  assert.equal(e.alien_wasm_alloc(1), 0);\n"
+       "  assert.equal(e.alien_out_len(), 0);\n"
+       "  assert.equal(e.alien_exit_code(), 0);\n"
+       "  assert.equal(e.alien_last_error(), 0);\n"
+       "  e.alien_wasm_reset();\n"
+       "  assert.equal(e.add32(100, -58), 42n);\n"
+       "  assert.equal(e.const42(), 42n);\n"
+       "}\n"
+       "// 8h. Shift-fusion peephole boundary parity (k1+k2 < 64 vs k1+k2 >= 64)\n"
+       "{\n"
+       "  const buf = fs.readFileSync(`${dir}/shift_edge.wasm`);\n"
+       "  parseSections(buf);\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  for (const x of [0n, 1n, -1n, -9n, 1024n, -(1n << 60n), (1n << 60n) - 1n]) {\n"
+       "    assert.equal(e.shr_3_5(x), (x >> 3n) >> 5n);\n"
+       "    assert.equal(e.shr_40_23(x), (x >> 40n) >> 23n);\n"
+       "    assert.equal(e.shr_40_24(x), (x >> 40n) >> 24n);\n"
+       "  }\n"
+       "}\n"
        "console.log('WASM_DIET_SUITE_OK');\n"))
 
 ;; Compile one test case and return updated fail count.
@@ -480,6 +560,9 @@
          (s-f32s (sh/path-join dir "f32_slow.aln"))
          (s-diam (sh/path-join dir "diamond_w.aln"))
          (s-bigw (sh/path-join dir "big_root_w.aln"))
+         (s-retg (sh/path-join dir "retguard_rec.aln"))
+         (s-mi32 (sh/path-join dir "mcu_i32.aln"))
+         (s-shft (sh/path-join dir "shift_edge.aln"))
          (js (sh/path-join dir "verify.mjs"))
          (_w1 (write-file s-leaf (pure-leaf-src)))
          (_w2 (write-file s-mix (mixed-mem-src)))
@@ -493,6 +576,9 @@
          (_w10 (write-file s-f32s (f32-slow-src)))
          (_w11 (write-file s-diam (diamond-witness-src)))
          (_w12 (write-file s-bigw (big-root-witness-src)))
+         (_w12b (write-file s-retg (retguard-recovery-src)))
+         (_w12c (write-file s-mi32 (mcu-i32-src)))
+         (_w12d (write-file s-shft (shift-edge-src)))
          (_w13 (write-file js (verify-js)))
          (f0 0)
          (f1 (build-case alien "pure_leaf" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" s-leaf "--out-obj" (sh/path-join dir "pure_leaf.wasm")) f0))
@@ -517,16 +603,20 @@
          (f20 (build-case alien "f32_slow_noeh" (list "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact" "--wasm-no-eh" "--wasm-strip" "--verify-ir" "--file" s-f32s "--out-obj" (sh/path-join dir "f32_slow_noeh.wasm")) f19))
          (f21 (build-case alien "diamond_w" (list "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact" "--wasm-no-eh" "--wasm-strip" "--verify-ir" "--file" s-diam "--out-obj" (sh/path-join dir "diamond_w.wasm")) f20))
          (f22 (build-case alien "big_root_w" (list "--target" "wasm32-web" "--lib" "-O2" "--wasm-embedded" "--verify-ir" "--file" s-bigw "--out-obj" (sh/path-join dir "big_root_w.wasm")) f21))
+         (f22a (build-case alien "retg_o1" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O1" "--verify-ir" "--file" s-retg "--out-obj" (sh/path-join dir "retg_o1.wasm")) f22))
+         (f22b (build-case alien "retg_o2" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" s-retg "--out-obj" (sh/path-join dir "retg_o2.wasm")) f22a))
+         (f22c (build-case alien "mcu_i32" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" s-mi32 "--out-obj" (sh/path-join dir "mcu_i32.wasm")) f22b))
+         (f22d (build-case alien "shift_edge" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" s-shft "--out-obj" (sh/path-join dir "shift_edge.wasm")) f22c))
          (node (sh/which "node"))
          (bun (sh/which "bun"))
          (f23 (cond
-                ((fx> f22 0) f22)
-                ((null node) (progn (print "  [SKIP] node not found") f22))
+                ((fx> f22d 0) f22d)
+                ((null node) (progn (print "  [SKIP] node not found") f22d))
                 (t (let ((r (sh/exec-cmd (list node js dir) "")))
                      (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "WASM_DIET_SUITE_OK"))
-                       "node live validation & execution across all 8 groups" (cat (at r 1) (at r 2)) f22)))))
+                       "node live validation & execution across all 8 groups" (cat (at r 1) (at r 2)) f22d)))))
          (f24 (cond
-                ((fx> f22 0) f23)
+                ((fx> f22d 0) f23)
                 ((null bun) (progn (print "  [SKIP] bun not found") f23))
                 (t (let ((r (sh/exec-cmd (list bun js dir) "")))
                      (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "WASM_DIET_SUITE_OK"))
