@@ -334,9 +334,9 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
     - **3.95x-6.03x** faster cold start (`20.6 s` 70B, `41.2 s` 235B MoE) at up to **1.87x** less VRAM
     - **1.14x-1.52x** higher throughput, **1.44x-2.97x** lower TTFT p50, and **11.0x-25.5x** lower tail stall (SGLang leads raw `C=32` ITL p99 at `75.4/77.8` vs `109.9/107.7 ms`, `Active WIP (optimization in progress)`)
 - **Dedicated Pure-OSS Serving, Embedding, Constrained Decoding & On-Device ML:**
-  - **[`AlienServe`](docs/ALIEN-SERVE.md) ([`ext/ml/serve/`](ext/ml/serve/), `2.3 MB` stripped zero-Python binary, `62/62` zero-spill A100 PTX entries):**
-    - **17/18** highest measured throughput vs tuned `vLLM 0.35.0` and `SGLang 1.0.0` (**6/6** Llama-3.1 BF16 up to **2,762.2 tok/s**, **6/6** Qwen3-8B BF16 up to **2,697.1 tok/s**, **5/6** Llama-3.1 AWQ up to **2,806.9 tok/s**; `1/18` AWQ W4 `1,396.6` vs `1,421.0 tok/s`, `-1.7%`, `Active WIP (optimization in progress)`)
-    - **7.8x-14.6x** faster cold start (`6.03-9.45 s` vs `70.0-96.7 s`) and **4.5x-7.0x** lower host RSS (`763-932 MB` vs `4,168-5,807 MB`)
+  - **[`AlienServe`](docs/ALIEN-SERVE.md) ([`ext/ml/serve/`](ext/ml/serve/), `3.5 MiB` zero-Python binary, `108/108` zero-spill `sm_80`+`sm_90a` kernels):**
+    - **24/24** core & AWQ W4A16 workloads at or above rival throughput (**18** clear wins `+1.1%..+22.4%`, **6** parity within `+/-1%`, **0** below parity vs `vLLM 0.35.0` & `SGLang 1.0.0`), plus Hopper `sm_90a` WGMMA **1.02x-2.35x** (up to **477.5 TFLOPS**)
+    - **7.8x-14.6x** faster cold start (`8.81 s` vs `82.01 s` AWQ; `6.03-9.45 s` BF16) and **4.5x-7.0x** lower host RSS (`763-932 MB` vs `4,168-5,807 MB`)
   - **[`AlienEmbed`](docs/ALIEN-EMBED.md) ([`ext/ml/embed/`](ext/ml/embed/), [`results.json`](bench/ml/embed/results.json), `0 B` KV cache, `32/32` zero-spill A100 PTX kernels):**
     - **1.19x-2.35x** offline throughput vs `vLLM 0.35.0` (**1.42x-7.23x** vs `PyTorch 2.14`) at **3.9x-43.4x** less HBM (`1,594` vs `69,086 MB`)
     - **1.25x-4.89x** online HTTP QPS (**5.15x** lower `c=1` p50 `3.99` vs `20.54 ms`) and `45M+ tok/s` pure-`.aln` BPE across `Qwen3-Embedding-0.6B`, `SigLIP2`, and `Qwen3-VL-8B`
