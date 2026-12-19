@@ -1321,6 +1321,182 @@
                       t))))
     _and-ok))
 
+;; Find AIR-L function named `nm` in `fns`, or nil if absent.
+(def- xa-acr-a64-st-find-fn (fns nm)
+  (cond
+    ((null fns) nil)
+    ((equal (xa-air-fn-name (car fns)) nm) (car fns))
+    (t (xa-acr-a64-st-find-fn (cdr fns) nm))))
+
+;; Resolve constant integer operand `op` directly (`imm-i`) or through `consts` (`l.const` map), else nil.
+(def- xa-acr-a64-st-op-int (op consts)
+  (let ((tg (xa-air-v-op-tag op)))
+    (cond
+      ((eq tg 'imm-i) (xa-air-v-op-arg1 op))
+      ((eq tg 'var) (get consts (xa-air-v-op-arg1 op)))
+      (t nil))))
+
+;; Extract SSA destination name of single-result AIR-L instruction `ins`, or nil.
+(def- xa-acr-a64-st-dst1 (ins)
+  (let ((ds (xa-air-inst-dsts ins)))
+    (if (and (pairp ds) (pairp (car ds))) (car (car ds)) nil)))
+
+;; Append instructions of block vector `insts` in order (reversed onto `acc`).
+(def- xa-acr-a64-st-blk-insts (insts i n acc)
+  (if (fx>= i n) acc
+    (xa-acr-a64-st-blk-insts insts (fx+ i 1) n (cons (xa-air-v-inst-at insts i) acc))))
+
+;; Collect all instructions across all basic blocks of `blks` in block order.
+(def- xa-acr-a64-st-fn-insts (blks i n acc)
+  (if (fx>= i n) (reverse acc)
+    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i))))
+      (xa-acr-a64-st-fn-insts blks (fx+ i 1) n
+        (xa-acr-a64-st-blk-insts insts 0 (xa-air-v-ninsts insts) acc)))))
+
+;; Collect `(consts allocas p2i job-ptrs)` from AIR-L instructions `insns` given `job-param`.
+(def- xa-acr-a64-st-fid-scan1 (insns job-param consts allocas p2i job-ptrs)
+  (if (null insns) (list consts allocas p2i job-ptrs)
+    (let* ((ins (car insns)) (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins)) (d (xa-acr-a64-st-dst1 ins)))
+      (cond
+        ((and (equal op "l.const") d (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-i))
+         (xa-acr-a64-st-fid-scan1 (cdr insns) job-param
+           (put consts d (xa-air-v-op-arg1 (car args))) allocas p2i job-ptrs))
+        ((and (equal op "l.alloca") d (pairp args))
+         (let ((sz (xa-acr-a64-st-op-int (car args) consts)))
+           (xa-acr-a64-st-fid-scan1 (cdr insns) job-param consts
+             (if (numberp sz) (put allocas d sz) allocas) p2i job-ptrs)))
+        ((and (equal op "l.ptr.to.i64") d (pairp args) (eq (xa-air-v-op-tag (car args)) 'var))
+         (xa-acr-a64-st-fid-scan1 (cdr insns) job-param consts allocas
+           (put p2i d (xa-air-v-op-arg1 (car args))) job-ptrs))
+        ((and (equal op "l.i64.to.ptr") d (pairp args) (eq (xa-air-v-op-tag (car args)) 'var)
+              (equal (xa-air-v-op-arg1 (car args)) job-param))
+         (xa-acr-a64-st-fid-scan1 (cdr insns) job-param consts allocas p2i (cons d job-ptrs)))
+        ((and (equal op "l.mov") d (pairp args) (eq (xa-air-v-op-tag (car args)) 'var))
+         (let* ((sv (xa-air-v-op-arg1 (car args)))
+                (c1 (let ((cv (get consts sv))) (if (numberp cv) (put consts d cv) consts)))
+                (a1 (let ((av (get allocas sv))) (if (numberp av) (put allocas d av) allocas)))
+                (p1 (let ((pv (get p2i sv))) (if (stringp pv) (put p2i d pv) p2i)))
+                (j1 (if (xa-air-rt-in-list-p sv job-ptrs) (cons d job-ptrs) job-ptrs)))
+           (xa-acr-a64-st-fid-scan1 (cdr insns) job-param c1 a1 p1 j1)))
+        (t (xa-acr-a64-st-fid-scan1 (cdr insns) job-param consts allocas p2i job-ptrs))))))
+
+;; Find the `l.alloca` SSA var passed to `rt_pal_fstat` (arg2) when its allocated size is >= 48 bytes; else nil.
+(def- xa-acr-a64-st-fid-stbuf (insns allocas p2i)
+  (if (null insns) nil
+    (let* ((ins (car insns)) (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins)))
+      (if (and (equal op "call") (fx>= (len args) 3)
+               (eq (xa-air-v-op-tag (nth 0 args)) 'imm-sym)
+               (equal (xa-air-v-op-arg1 (nth 0 args)) "rt_pal_fstat")
+               (eq (xa-air-v-op-tag (nth 2 args)) 'var))
+        (let* ((bvar (xa-air-v-op-arg1 (nth 2 args)))
+               (st-v (or (get p2i bvar) bvar))
+               (sz (get allocas st-v)))
+          (if (and (numberp sz) (fx>= sz 48)) st-v nil))
+        (xa-acr-a64-st-fid-stbuf (cdr insns) allocas p2i)))))
+
+;; Collect `(dev-vs ino-vs jdev-vs jino-vs)` loaded from `st-v+40`, `st-v+32`, `job+40`, `job+48`.
+(def- xa-acr-a64-st-fid-loads (insns consts st-v job-ptrs dev-vs ino-vs jdev-vs jino-vs)
+  (if (null insns) (list dev-vs ino-vs jdev-vs jino-vs)
+    (let* ((ins (car insns)) (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins)) (d (xa-acr-a64-st-dst1 ins)))
+      (if (and (equal op "l.load") d (fx>= (len args) 3) (eq (xa-air-v-op-tag (nth 1 args)) 'var))
+        (let ((base (xa-air-v-op-arg1 (nth 1 args)))
+              (off (xa-acr-a64-st-op-int (nth 2 args) consts)))
+          (cond
+            ((and (equal base st-v) (equal off 40))
+             (xa-acr-a64-st-fid-loads (cdr insns) consts st-v job-ptrs (cons d dev-vs) ino-vs jdev-vs jino-vs))
+            ((and (equal base st-v) (equal off 32))
+             (xa-acr-a64-st-fid-loads (cdr insns) consts st-v job-ptrs dev-vs (cons d ino-vs) jdev-vs jino-vs))
+            ((and (xa-air-rt-in-list-p base job-ptrs) (equal off 40))
+             (xa-acr-a64-st-fid-loads (cdr insns) consts st-v job-ptrs dev-vs ino-vs (cons d jdev-vs) jino-vs))
+            ((and (xa-air-rt-in-list-p base job-ptrs) (equal off 48))
+             (xa-acr-a64-st-fid-loads (cdr insns) consts st-v job-ptrs dev-vs ino-vs jdev-vs (cons d jino-vs)))
+            (t (xa-acr-a64-st-fid-loads (cdr insns) consts st-v job-ptrs dev-vs ino-vs jdev-vs jino-vs))))
+        (xa-acr-a64-st-fid-loads (cdr insns) consts st-v job-ptrs dev-vs ino-vs jdev-vs jino-vs)))))
+
+;; True when two operands `(a b)` compare one variable in `s1` against one variable in `s2` (in either order).
+(def- xa-acr-a64-st-cmp-pair-p (a b s1 s2)
+  (and (eq (xa-air-v-op-tag a) 'var) (eq (xa-air-v-op-tag b) 'var)
+       (let ((va (xa-air-v-op-arg1 a)) (vb (xa-air-v-op-arg1 b)))
+         (or (and (xa-air-rt-in-list-p va s1) (xa-air-rt-in-list-p vb s2))
+             (and (xa-air-rt-in-list-p vb s1) (xa-air-rt-in-list-p va s2))))))
+
+;; Verify capture stores of `dev-vs`->`job+40` and `ino-vs`->`job+48`, plus both `dev` and `ino` comparisons.
+(def- xa-acr-a64-st-fid-uses-ok-p (insns consts job-ptrs dev-vs ino-vs jdev-vs jino-vs cdev cino mdev mino)
+  (if (null insns) (and cdev cino mdev mino)
+    (let* ((ins (car insns)) (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins)))
+      (cond
+        ((and (equal op "l.store") (fx>= (len args) 4)
+              (eq (xa-air-v-op-tag (nth 1 args)) 'var) (eq (xa-air-v-op-tag (nth 3 args)) 'var)
+              (xa-air-rt-in-list-p (xa-air-v-op-arg1 (nth 1 args)) job-ptrs))
+         (let ((off (xa-acr-a64-st-op-int (nth 2 args) consts))
+               (vv (xa-air-v-op-arg1 (nth 3 args))))
+           (xa-acr-a64-st-fid-uses-ok-p (cdr insns) consts job-ptrs dev-vs ino-vs jdev-vs jino-vs
+             (or cdev (and (equal off 40) (xa-air-rt-in-list-p vv dev-vs)))
+             (or cino (and (equal off 48) (xa-air-rt-in-list-p vv ino-vs))) mdev mino)))
+        ((and (or (equal op "l.ne") (equal op "l.eq")) (fx>= (len args) 2))
+         (xa-acr-a64-st-fid-uses-ok-p (cdr insns) consts job-ptrs dev-vs ino-vs jdev-vs jino-vs cdev cino
+           (or mdev (xa-acr-a64-st-cmp-pair-p (nth 0 args) (nth 1 args) dev-vs jdev-vs))
+           (or mino (xa-acr-a64-st-cmp-pair-p (nth 0 args) (nth 1 args) ino-vs jino-vs))))
+        (t (xa-acr-a64-st-fid-uses-ok-p (cdr insns) consts job-ptrs dev-vs ino-vs jdev-vs jino-vs
+             cdev cino mdev mino))))))
+
+;; Verify Darwin AIR-L `rt_acr_dio_flock_identity`: >=48B alloca passed to `rt_pal_fstat`, st_dev@40 & st_ino@32
+;; loads, capture stores at job+40/+48, and both dev & ino identity comparisons.
+(def- xa-acr-a64-st-darwin-fid-ok-p (fns)
+  (let ((f (xa-acr-a64-st-find-fn fns "rt_acr_dio_flock_identity")))
+    (if (null f) nil
+      (let* ((ps (xa-air-fn-params f))
+             (job-p (if (and (pairp ps) (pairp (car ps))) (car (car ps)) nil))
+             (blks (xa-air-fn-blocks f))
+             (insns (xa-acr-a64-st-fn-insts blks 0 (xa-air-v-nblks blks) nil))
+             (s1 (xa-acr-a64-st-fid-scan1 insns job-p (map) (map) (map) nil))
+             (consts (nth 0 s1)) (allocas (nth 1 s1)) (p2i (nth 2 s1)) (jptrs (nth 3 s1))
+             (st-v (xa-acr-a64-st-fid-stbuf insns allocas p2i)))
+        (if (null st-v) nil
+          (let* ((lds (xa-acr-a64-st-fid-loads insns consts st-v jptrs nil nil nil nil))
+                 (dev-vs (nth 0 lds)) (ino-vs (nth 1 lds)) (jdev-vs (nth 2 lds)) (jino-vs (nth 3 lds)))
+            (and (not (null dev-vs)) (not (null ino-vs))
+                 (xa-acr-a64-st-fid-uses-ok-p insns consts jptrs dev-vs ino-vs jdev-vs jino-vs nil nil nil nil))))))))
+
+;; True when a `call`/`tailcall` argument list invokes `rt_acr_dio_fd_job` with immediate op `want-op`.
+(def- xa-acr-a64-st-fdjob-args-p (args consts want-op)
+  (and (fx>= (len args) 3)
+       (eq (xa-air-v-op-tag (nth 0 args)) 'imm-sym)
+       (equal (xa-air-v-op-arg1 (nth 0 args)) "rt_acr_dio_fd_job")
+       (equal (xa-acr-a64-st-op-int (nth 2 args) consts) want-op)))
+
+;; Scan `blks` for a `call` or `tailcall` to `rt_acr_dio_fd_job` carrying `want-op`.
+(def- xa-acr-a64-st-blks-fdjob-p (blks i n consts want-op)
+  (if (fx>= i n) nil
+    (let* ((blk (xa-air-v-blk-at blks i))
+           (tm (xa-air-blk-term blk))
+           (top (str (xa-air-term-op tm)))
+           (insts (xa-air-blk-insts blk)))
+      (if (or (and (equal top "tailcall") (xa-acr-a64-st-fdjob-args-p (xa-air-term-args tm) consts want-op))
+              (xa-acr-a64-st-insts-fdjob-p insts 0 (xa-air-v-ninsts insts) consts want-op))
+        t
+        (xa-acr-a64-st-blks-fdjob-p blks (fx+ i 1) n consts want-op)))))
+
+;; Scan instruction vector `insts` for a `call` to `rt_acr_dio_fd_job` carrying `want-op`.
+(def- xa-acr-a64-st-insts-fdjob-p (insts i n consts want-op)
+  (if (fx>= i n) nil
+    (let ((ins (xa-air-v-inst-at insts i)))
+      (if (and (equal (str (xa-air-inst-op ins)) "call")
+               (xa-acr-a64-st-fdjob-args-p (xa-air-inst-args ins) consts want-op))
+        t
+        (xa-acr-a64-st-insts-fdjob-p insts (fx+ i 1) n consts want-op)))))
+
+;; True when AIR-L function `nm` in `fns` calls or tailcalls `rt_acr_dio_fd_job` with op code `want-op`.
+(def- xa-acr-a64-st-fdjob-op-p (fns nm want-op)
+  (let ((f (xa-acr-a64-st-find-fn fns nm)))
+    (if (null f) nil
+      (let* ((blks (xa-air-fn-blocks f)) (nb (xa-air-v-nblks blks))
+             (insns (xa-acr-a64-st-fn-insts blks 0 nb nil))
+             (consts (nth 0 (xa-acr-a64-st-fid-scan1 insns "" (map) (map) (map) nil))))
+        (xa-acr-a64-st-blks-fdjob-p blks 0 nb consts want-op)))))
+
 ;; Check that Darwin uses no svc instructions and passes manifest and AIR verification.
 (def- xa-acr-a64-st-darwin ()
   (let* ((darwin-td (xa-tgt-lookup "aarch64-apple-darwin"))
@@ -1335,8 +1511,17 @@
                   (let* ((dvv (cdr darwin-vr))
                          (stock-raw (xa-air-rt-full-raw-and-lbl-map))
                          (dsigs (xa-acr-merge-map (nth 2 dvv) (nth 2 stock-raw)))
-                         (_dlv (xa-acr-a64-lower-and-verify-opt darwin-man (nth 0 dvv) (nth 1 dvv) dsigs darwin-td)))
-                    t))))
+                         (dlv (xa-acr-a64-lower-and-verify-opt darwin-man (nth 0 dvv) (nth 1 dvv) dsigs darwin-td))
+                         (dfns (car dlv)))
+                    (cond
+                      ((not (xa-acr-a64-st-darwin-fid-ok-p dfns))
+                       (error (cat "acr-a64-selftest: Darwin rt_acr_dio_flock_identity must allocate >=48B for "
+                                   "rt_pal_fstat, load st_dev@40/st_ino@32, capture job+40/+48, and compare both")))
+                      ((not (xa-acr-a64-st-fdjob-op-p dfns "rt_acr_io_fd_fdatasync" 24))
+                       (error "acr-a64-selftest: Darwin rt_acr_io_fd_fdatasync must offload via rt_acr_dio_fd_job OP 24"))
+                      ((not (xa-acr-a64-st-fdjob-op-p dfns "rt_acr_io_fd_fsync_dir" 25))
+                       (error "acr-a64-selftest: Darwin rt_acr_io_fd_fsync_dir must offload via rt_acr_dio_fd_job OP 25"))
+                      (t t))))))
     _d-ok))
 
 ;; Check frame-byte accounting, max-frame patching, and object target acceptance.

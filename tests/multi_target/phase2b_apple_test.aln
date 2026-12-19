@@ -404,12 +404,23 @@
     "    (print (str (recv)))\n"
     "    0))\n"))
 
-;; ACR program whose sys-readdir runs on a dirty-IO worker (C4: the Apple arm must use opendir/readdir/closedir).
+;; ACR program whose sys-readdir, fd-flock, fd-fdatasync, and fd-fsync-dir run on dirty-IO workers
+;; (C4: Apple uses opendir/readdir/closedir; fd-PAL: Apple flock identity uses rt_pal_fstat and syncs offload).
 (def p2b-audit-acr-rd-src () -> str
   (cat
-    "(def xa-cli-main () (!io !fs-ro !actors)\n"
-    "  (print (str (len (sys-readdir \"/tmp\"))))\n"
-    "  0)\n"))
+    "(def p2b-fd-act ((p any) (fd i64)) (!actors !fs)\n"
+    "  (let* ((fl (fd-flock fd 2))\n"
+    "         (ds (fd-fdatasync fd))\n"
+    "         (sd (fd-fsync-dir \"/tmp\")))\n"
+    "    (send p (fx+ fl (fx+ ds sd)))))\n"
+    "(def xa-cli-main () (!io !fs !actors)\n"
+    "  (let* ((me (self))\n"
+    "         (fd (fd-open \"/tmp/p2b_acr_fd.bin\" 86 420))\n"
+    "         (_ (spawn p2b-fd-act (list me fd)))\n"
+    "         (r (recv)))\n"
+    "    (if (fx>= fd 0) (fd-close fd) 0)\n"
+    "    (print (str (fx+ (len (sys-readdir \"/tmp\")) r)))\n"
+    "    0))\n"))
 
 ;; Darwin program reaching the JIT code buffer (C1: no MAP_32BIT, 64 KiB AArch64 alignment).
 (def p2b-audit-jit-src () -> str
@@ -1241,6 +1252,23 @@
     ((p2b-calls-with-p chunks (car labels) needle) t)
     (t (p2b-any-calls-with-p chunks (cdr labels) needle))))
 
+;; True when body contains a branch/call to any label in targets.
+(def- p2b-body-calls-any-p ((body str) (targets (list str))) -> bool
+  (cond
+    ((null targets) nil)
+    ((p2b-has-p body (cat "<" (car targets) ">\n")) t)
+    (t (p2b-body-calls-any-p body (cdr targets)))))
+
+;; Labels of chunks in chunks that call any label in targets and contain both n1 and n2.
+(def- p2b-callers-with-lbls ((chunks (list any)) (targets (list str)) (n1 str) (n2 str) (acc (list str))) -> (list str)
+  (if (null chunks)
+    (reverse acc)
+    (let ((c (car chunks)))
+      (p2b-callers-with-lbls (cdr chunks) targets n1 n2
+        (if (and (p2b-body-calls-any-p (cdr c) targets) (p2b-has-p (cdr c) n1) (p2b-has-p (cdr c) n2))
+          (cons (car c) acc)
+          acc)))))
+
 ;; Value of the hex digits of s from i up to the first byte that is not a lowercase hex digit.
 (def p2b-hex-at ((s str) (i i64) (acc i64)) -> i64
   (if (fx>= i (len s))
@@ -1529,6 +1557,275 @@
     (p2b-check s21 "audit R28/R31 negative controls: reject prefix, clobbered, mixed, GOT, multi-call, and no-newline _madvise"
       (p2b-madv-neg-ok-p))))
 
+;; Parse AArch64 `[base]` / `[base, #0x...]` / `[base, #-0x...]` memory operand in `ops` as `(base . offset)`,
+;; returning `("" . 0)` when absent or non-immediate.
+(def- p2b-mem-op ((ops str)) -> (pair str i64)
+  (let* ((lb (string-find ops "[" 0))
+         (rb (if (fx< lb 0) -1 (string-find ops "]" (fx+ lb 1)))))
+    (if (fx<= rb lb)
+      (cons "" 0)
+      (let* ((m (sub ops (fx+ lb 1) rb))
+             (cm (string-find m "," 0)))
+        (if (fx< cm 0)
+          (cons (s/trim m) 0)
+          (let ((base (s/trim (sub m 0 cm)))
+                (rest (s/trim (sub m (fx+ cm 1) (len m)))))
+            (cond
+              ((s/starts-with rest "#-0x") (cons base (fx- 0 (p2b-hex-at rest 4 0))))
+              ((s/starts-with rest "#0x") (cons base (p2b-hex-at rest 3 0)))
+              (t (cons "" 0)))))))))
+
+;; Extract the comma-separated register operand list preceding `[` in a load/store operand string.
+(def- p2b-mem-regs ((ops str)) -> (list str)
+  (let ((lb (string-find ops "[" 0)))
+    (if (fx<= lb 0)
+      nil
+      (let* ((pre0 (s/trim (sub ops 0 lb)))
+             (pre (if (s/ends-with pre0 ",") (s/trim (sub pre0 0 (fx- (len pre0) 1))) pre0)))
+        (if (equal pre "") nil (s/split-str pre ", "))))))
+
+;; Append immediately following continuation chunks referenced by label inside `acc`.
+(def- p2b-fn-cont ((rest (list any)) (acc str)) -> str
+  (if (or (null rest) (not (p2b-has-p acc (cat "<" (car (car rest))))))
+    acc
+    (p2b-fn-cont (cdr rest) (cat acc (cdr (car rest))))))
+
+;; Full disassembly body of function starting at `lbl` (entry chunk plus referenced continuation chunks).
+(def- p2b-fn-full-body ((chunks (list any)) (lbl str)) -> str
+  (cond
+    ((null chunks) "")
+    ((equal (car (car chunks)) lbl) (p2b-fn-cont (cdr chunks) (cdr (car chunks))))
+    (t (p2b-fn-full-body (cdr chunks) lbl))))
+
+;; Clear register name `r` when clobbered by `clob`.
+(def- p2b-clr ((r str) (clob str)) -> str (if (equal r clob) "" r))
+
+;; Scan pre-call instructions of `rt_acr_dio_flock_identity` up to `bl <fstat-lbl>`, verifying frame >= 48 B,
+;; `x1` stack buffer below every callee-saved spill slot, and capturing `(t post-ins job-reg buf-reg)`.
+(def- p2b-fid-pre ((ins (list str)) (fstat-lbl str) (fsz i64) (min-sp i64)
+                   (job-r str) (x1-src str) (fpoffs (list any))) -> (list any)
+  (if (null ins)
+    (list nil nil "" "")
+    (let* ((line (car ins))
+           (p (p2b-insn-parts line))
+           (mn (car p))
+           (ops (cdr p)))
+      (cond
+        ((and (equal mn "bl") (p2b-has-p line (cat "<" fstat-lbl ">")))
+         (let ((bp (assoc "x1" fpoffs)))
+           (if (null bp)
+             (list nil nil "" "")
+             (let ((boff (cdr bp)))
+               (if (and (fx>= fsz 48) (fx>= boff (fx- 0 fsz)) (fx<= (fx+ boff 48) min-sp)
+                        (not (equal job-r "x0")) (not (equal x1-src "")) (not (equal x1-src "x1")))
+                 (list t (cdr ins) job-r x1-src)
+                 (list nil nil "" ""))))))
+        ((and (equal mn "sub") (s/starts-with ops "sp, sp, #0x"))
+         (p2b-fid-pre (cdr ins) fstat-lbl (p2b-imm12 ops) min-sp job-r x1-src fpoffs))
+        ((and (or (equal mn "stp") (equal mn "stur") (equal mn "str")) (p2b-has-p ops "[x29, #-0x"))
+         (let* ((mo (p2b-mem-op ops))
+                (sp1 (if (and (equal (car mo) "x29") (fx< (cdr mo) min-sp)) (cdr mo) min-sp)))
+           (p2b-fid-pre (cdr ins) fstat-lbl fsz sp1 job-r x1-src fpoffs)))
+        ((equal mn "mov")
+         (let* ((ps (s/split-str ops ", "))
+                (d (if (fx= (len ps) 2) (nth 0 ps) ""))
+                (s (if (fx= (len ps) 2) (nth 1 ps) ""))
+                (job1 (if (and (equal job-r "x0") (equal s "x0") (not (equal d "x0"))) d job-r))
+                (sp-hit (if (and (equal s "sp") (fx> fsz 0)) (cons s (fx- 0 fsz)) (assoc s fpoffs)))
+                (fp1 (if (not (null sp-hit)) (cons (cons d (cdr sp-hit)) fpoffs) fpoffs))
+                (x1s (if (and (equal d "x1") (not (null sp-hit))) s x1-src)))
+           (p2b-fid-pre (cdr ins) fstat-lbl fsz min-sp job1 x1s fp1)))
+        ((and (equal mn "sub") (p2b-has-p ops ", x29, #0x"))
+         (let* ((ps (s/split-str ops ", "))
+                (d (if (fx>= (len ps) 3) (nth 0 ps) ""))
+                (off (fx- 0 (p2b-imm12 ops)))
+                (fp1 (if (not (equal d "")) (cons (cons d off) fpoffs) fpoffs))
+                (x1s (if (equal d "x1") "x1" x1-src)))
+           (p2b-fid-pre (cdr ins) fstat-lbl fsz min-sp job-r x1s fp1)))
+        ((and (equal mn "add") (fx> fsz 0) (p2b-has-p ops ", sp, #0x"))
+         (let* ((ps (s/split-str ops ", "))
+                (d (if (fx>= (len ps) 3) (nth 0 ps) ""))
+                (off (fx+ (fx- 0 fsz) (p2b-imm12 ops)))
+                (fp1 (if (not (equal d "")) (cons (cons d off) fpoffs) fpoffs)))
+           (p2b-fid-pre (cdr ins) fstat-lbl fsz min-sp job-r x1-src fp1)))
+        (t (p2b-fid-pre (cdr ins) fstat-lbl fsz min-sp job-r x1-src fpoffs))))))
+
+;; Scan post-fstat instructions of `rt_acr_dio_flock_identity` verifying exact `[buf,#0x20]` (ino) and
+;; `[buf,#0x28]` (dev) loads, capture stores of `(dev,ino)` to `[job,#0x28/+0x30]`, both compares, and -9 return.
+(def- p2b-fid-post ((ins (list str)) (job-r str) (buf-r str) (ino-r str) (dev-r str)
+                    (l-ino str) (l-dev str) (jd-r str) (ji-r str)
+                    (err-br bool) (ebadf bool) (cdev bool) (cino bool) (mdev bool) (mino bool)) -> bool
+  (if (null ins)
+    (and (not (equal ino-r "")) (not (equal dev-r "")) (not (equal ino-r dev-r))
+         err-br ebadf cdev cino mdev mino)
+    (let* ((p (p2b-insn-parts (car ins)))
+           (mn (car p))
+           (ops (cdr p)))
+      (cond
+        ((or (and (equal mn "cbnz") (s/starts-with ops "x0, "))
+             (and (equal mn "cmp") (equal ops "x0, #0x0")))
+         (p2b-fid-post (cdr ins) job-r buf-r ino-r dev-r l-ino l-dev jd-r ji-r t ebadf cdev cino mdev mino))
+        ((and (equal mn "mov") (equal ops "x0, #-0x9"))
+         (p2b-fid-post (cdr ins) job-r buf-r ino-r dev-r l-ino l-dev jd-r ji-r err-br t cdev cino mdev mino))
+        ((equal mn "ldp")
+         (let ((mo (p2b-mem-op ops)) (rs (p2b-mem-regs ops)))
+           (if (or (equal (car mo) "") (not (fx= (len rs) 2)))
+             (p2b-fid-post (cdr ins) job-r buf-r ino-r dev-r l-ino l-dev jd-r ji-r err-br ebadf cdev cino mdev mino)
+             (let ((base (car mo)) (off (cdr mo)) (r1 (nth 0 rs)) (r2 (nth 1 rs)))
+               (cond
+                 ((equal base buf-r)
+                  (if (fx= off 32)
+                    (p2b-fid-post (cdr ins) job-r buf-r r1 r2 r1 r2 jd-r ji-r err-br ebadf cdev cino mdev mino)
+                    nil))
+                 ((and (equal base job-r) (fx= off 40))
+                  (p2b-fid-post (cdr ins) job-r buf-r ino-r dev-r
+                    (p2b-clr (p2b-clr l-ino r1) r2) (p2b-clr (p2b-clr l-dev r1) r2)
+                    r1 r2 err-br ebadf cdev cino mdev mino))
+                 (t
+                  (p2b-fid-post (cdr ins) job-r buf-r ino-r dev-r
+                    (p2b-clr (p2b-clr l-ino r1) r2) (p2b-clr (p2b-clr l-dev r1) r2)
+                    (p2b-clr (p2b-clr jd-r r1) r2) (p2b-clr (p2b-clr ji-r r1) r2)
+                    err-br ebadf cdev cino mdev mino)))))))
+        ((or (equal mn "ldur") (equal mn "ldr"))
+         (let ((mo (p2b-mem-op ops)) (rs (p2b-mem-regs ops)))
+           (if (or (equal (car mo) "") (not (fx= (len rs) 1)))
+             (p2b-fid-post (cdr ins) job-r buf-r ino-r dev-r l-ino l-dev jd-r ji-r err-br ebadf cdev cino mdev mino)
+             (let ((base (car mo)) (off (cdr mo)) (r1 (nth 0 rs)))
+               (cond
+                 ((equal base buf-r)
+                  (cond
+                    ((fx= off 32)
+                     (p2b-fid-post (cdr ins) job-r buf-r r1 dev-r r1 (p2b-clr l-dev r1)
+                       (p2b-clr jd-r r1) (p2b-clr ji-r r1) err-br ebadf cdev cino mdev mino))
+                    ((fx= off 40)
+                     (p2b-fid-post (cdr ins) job-r buf-r ino-r r1 (p2b-clr l-ino r1) r1
+                       (p2b-clr jd-r r1) (p2b-clr ji-r r1) err-br ebadf cdev cino mdev mino))
+                    (t nil)))
+                 ((and (equal base job-r) (fx= off 40))
+                  (p2b-fid-post (cdr ins) job-r buf-r ino-r dev-r (p2b-clr l-ino r1) (p2b-clr l-dev r1)
+                    r1 (p2b-clr ji-r r1) err-br ebadf cdev cino mdev mino))
+                 ((and (equal base job-r) (fx= off 48))
+                  (p2b-fid-post (cdr ins) job-r buf-r ino-r dev-r (p2b-clr l-ino r1) (p2b-clr l-dev r1)
+                    (p2b-clr jd-r r1) r1 err-br ebadf cdev cino mdev mino))
+                 (t
+                  (p2b-fid-post (cdr ins) job-r buf-r ino-r dev-r (p2b-clr l-ino r1) (p2b-clr l-dev r1)
+                    (p2b-clr jd-r r1) (p2b-clr ji-r r1) err-br ebadf cdev cino mdev mino)))))))
+        ((equal mn "stp")
+         (let* ((mo (p2b-mem-op ops))
+                (rs (p2b-mem-regs ops))
+                (hit (and (fx= (len rs) 2) (equal (car mo) job-r) (fx= (cdr mo) 40)
+                          (not (equal dev-r "")) (not (equal ino-r ""))
+                          (equal (nth 0 rs) dev-r) (equal (nth 1 rs) ino-r))))
+           (p2b-fid-post (cdr ins) job-r buf-r ino-r dev-r l-ino l-dev jd-r ji-r
+             err-br ebadf (or cdev hit) (or cino hit) mdev mino)))
+        ((or (equal mn "stur") (equal mn "str"))
+         (let ((mo (p2b-mem-op ops)) (rs (p2b-mem-regs ops)))
+           (if (or (not (fx= (len rs) 1)) (not (equal (car mo) job-r)))
+             (p2b-fid-post (cdr ins) job-r buf-r ino-r dev-r l-ino l-dev jd-r ji-r
+               err-br ebadf cdev cino mdev mino)
+             (let ((off (cdr mo)) (r1 (nth 0 rs)))
+               (p2b-fid-post (cdr ins) job-r buf-r ino-r dev-r l-ino l-dev jd-r ji-r err-br ebadf
+                 (or cdev (and (fx= off 40) (not (equal dev-r "")) (equal r1 dev-r)))
+                 (or cino (and (fx= off 48) (not (equal ino-r "")) (equal r1 ino-r))) mdev mino)))))
+        ((equal mn "cmp")
+         (let* ((ps (s/split-str ops ", "))
+                (a (if (fx= (len ps) 2) (nth 0 ps) ""))
+                (b (if (fx= (len ps) 2) (nth 1 ps) ""))
+                (md1 (or mdev (and (not (equal l-dev "")) (not (equal jd-r ""))
+                                   (or (and (equal a l-dev) (equal b jd-r))
+                                       (and (equal b l-dev) (equal a jd-r))))))
+                (mi1 (or mino (and (not (equal l-ino "")) (not (equal ji-r ""))
+                                   (or (and (equal a l-ino) (equal b ji-r))
+                                       (and (equal b l-ino) (equal a ji-r)))))))
+           (p2b-fid-post (cdr ins) job-r buf-r ino-r dev-r l-ino l-dev jd-r ji-r
+             err-br ebadf cdev cino md1 mi1)))
+        (t (p2b-fid-post (cdr ins) job-r buf-r ino-r dev-r l-ino l-dev jd-r ji-r
+             err-br ebadf cdev cino mdev mino))))))
+
+;; Register-independent Mach-O disassembly check for Darwin `rt_acr_dio_flock_identity`.
+(def- p2b-fid-body-ok-p ((body str) (fstat-lbl str)) -> bool
+  (let* ((ins (p2b-insns (s/split-lines body) nil))
+         (pre (p2b-fid-pre ins fstat-lbl 0 0 "x0" "" nil)))
+    (and (nth 0 pre)
+         (p2b-fid-post (nth 1 pre) (nth 2 pre) (nth 3 pre) "" "" "" "" "" "" nil nil nil nil nil nil))))
+
+;; Collect labels of `_fstat` normalizer callers whose full function body passes `p2b-fid-body-ok-p`.
+(def- p2b-fid-verified-lbls ((all-chunks (list any)) (cur (list any)) (fstat-lbls (list str)) (acc (list str))) -> (list str)
+  (if (null cur)
+    (reverse acc)
+    (let* ((c (car cur))
+           (lbl (car c))
+           (body (cdr c))
+           (hit (p2b-fid-match-target all-chunks lbl body fstat-lbls)))
+      (p2b-fid-verified-lbls all-chunks (cdr cur) fstat-lbls (if hit (cons lbl acc) acc)))))
+
+;; True when chunk `lbl` calls some target in `fstat-lbls` and its full body passes `p2b-fid-body-ok-p`.
+(def- p2b-fid-match-target ((all-chunks (list any)) (lbl str) (body str) (fstat-lbls (list str))) -> bool
+  (cond
+    ((null fstat-lbls) nil)
+    ((and (p2b-has-p body (cat "<" (car fstat-lbls) ">\n"))
+          (p2b-fid-body-ok-p (p2b-fn-full-body all-chunks lbl) (car fstat-lbls)))
+     t)
+    (t (p2b-fid-match-target all-chunks lbl body (cdr fstat-lbls)))))
+
+;; Collect labels of `rt_pal_fstat` normalizers (`_fstat`, no `_fstatat`, stores normalized ino@0x20 and dev@0x28).
+(def- p2b-fstat-norm-lbls ((chunks (list any)) (acc (list str))) -> (list str)
+  (if (null chunks)
+    (reverse acc)
+    (let* ((c (car chunks)) (b (cdr c))
+           (ok (and (p2b-has-p b "BRANCH26\t_fstat\n") (not (p2b-has-p b "BRANCH26\t_fstatat\n"))
+                    (p2b-has-p b ", #0x20]") (p2b-has-p b ", #0x28]"))))
+      (p2b-fstat-norm-lbls (cdr chunks) (if ok (cons (car c) acc) acc)))))
+
+;; Fail-closed negative controls for `p2b-fid-body-ok-p`: reject wrong dev/ino offsets, wrong capture fields,
+;; swapped capture regs, dev-only compare, and stack buffer overlapping callee-saved spill slots.
+(def- p2b-acr-fd-neg-ok-p () -> bool
+  (let* ((head (cat "\tsub\tsp, sp, #0xa0\n\tstp\tx24, x23, [x29, #-0x20]\n\tstur\tx25, [x29, #-0x28]\n"
+                    "\tmov\tx23, x0\n\tmov\tx0, x1\n\tsub\tx25, x29, #0xa0\n\tmov\tx1, x25\n"
+                    "\tbl\t0x0 <l_fstat>\n\tcbnz\tx0, 0x64\n"))
+         (ok-b (cat head "\tldp\tx1, x0, [x25, #0x20]\n\tldur\tx2, [x23, #0x28]\n\tcmp\tx0, x2\n"
+                    "\tldur\tx0, [x23, #0x30]\n\tcmp\tx1, x0\n\tmov\tx0, #-0x9\n\tstp\tx0, x1, [x23, #0x28]\n"))
+         (m-dev48 (cat head "\tldur\tx1, [x25, #0x20]\n\tldur\tx0, [x25, #0x30]\n\tldur\tx2, [x23, #0x28]\n"
+                       "\tcmp\tx0, x2\n\tldur\tx0, [x23, #0x30]\n\tcmp\tx1, x0\n\tmov\tx0, #-0x9\n\tstp\tx0, x1, [x23, #0x28]\n"))
+         (m-dev0 (cat head "\tldur\tx1, [x25, #0x20]\n\tldur\tx0, [x25]\n\tldur\tx2, [x23, #0x28]\n"
+                      "\tcmp\tx0, x2\n\tldur\tx0, [x23, #0x30]\n\tcmp\tx1, x0\n\tmov\tx0, #-0x9\n\tstp\tx0, x1, [x23, #0x28]\n"))
+         (m-ino8 (cat head "\tldur\tx1, [x25, #0x8]\n\tldur\tx0, [x25, #0x28]\n\tldur\tx2, [x23, #0x28]\n"
+                      "\tcmp\tx0, x2\n\tldur\tx0, [x23, #0x30]\n\tcmp\tx1, x0\n\tmov\tx0, #-0x9\n\tstp\tx0, x1, [x23, #0x28]\n"))
+         (m-cap56 (cat head "\tldp\tx1, x0, [x25, #0x20]\n\tldur\tx2, [x23, #0x28]\n\tcmp\tx0, x2\n"
+                       "\tldur\tx0, [x23, #0x30]\n\tcmp\tx1, x0\n\tmov\tx0, #-0x9\n\tstp\tx0, x1, [x23, #0x38]\n"))
+         (m-swap (cat head "\tldp\tx1, x0, [x25, #0x20]\n\tldur\tx2, [x23, #0x28]\n\tcmp\tx0, x2\n"
+                      "\tldur\tx0, [x23, #0x30]\n\tcmp\tx1, x0\n\tmov\tx0, #-0x9\n\tstp\tx1, x0, [x23, #0x28]\n"))
+         (m-devonly (cat head "\tldp\tx1, x0, [x25, #0x20]\n\tldur\tx2, [x23, #0x28]\n\tcmp\tx0, x2\n"
+                         "\tmov\tx0, #-0x9\n\tstp\tx0, x1, [x23, #0x28]\n"))
+         (m-spill (cat "\tsub\tsp, sp, #0x50\n\tstp\tx24, x23, [x29, #-0x20]\n\tstur\tx25, [x29, #-0x28]\n"
+                       "\tmov\tx23, x0\n\tmov\tx0, x1\n\tsub\tx25, x29, #0x48\n\tmov\tx1, x25\n"
+                       "\tbl\t0x0 <l_fstat>\n\tcbnz\tx0, 0x64\n\tldp\tx1, x0, [x25, #0x20]\n"
+                       "\tldur\tx2, [x23, #0x28]\n\tcmp\tx0, x2\n\tldur\tx0, [x23, #0x30]\n\tcmp\tx1, x0\n"
+                       "\tmov\tx0, #-0x9\n\tstp\tx0, x1, [x23, #0x28]\n")))
+    (and (p2b-fid-body-ok-p ok-b "l_fstat")
+         (not (p2b-fid-body-ok-p m-dev48 "l_fstat"))
+         (not (p2b-fid-body-ok-p m-dev0 "l_fstat"))
+         (not (p2b-fid-body-ok-p m-ino8 "l_fstat"))
+         (not (p2b-fid-body-ok-p m-cap56 "l_fstat"))
+         (not (p2b-fid-body-ok-p m-swap "l_fstat"))
+         (not (p2b-fid-body-ok-p m-devonly "l_fstat"))
+         (not (p2b-fid-body-ok-p m-spill "l_fstat")))))
+
+;; Verify Darwin ACR dirty-IO fd offload: rt_acr_dio_flock_identity passes a non-overlapping >=48B buffer to
+;; rt_pal_fstat, loads st_ino@+0x20 & st_dev@+0x28 through that buffer reg, captures (dev,ino) at job+0x28/+0x30,
+;; compares both fields on retry, and OP 23/24/25 offload through rt_acr_dio_fd_job.
+(def- p2b-audit-acr-fd-ok ((b-rdacr bool) (n-rdacr str) (c-rdacr (list any))) -> bool
+  (let* ((fstat-lbls (p2b-fstat-norm-lbls c-rdacr nil))
+         (fid-lbls (p2b-fid-verified-lbls c-rdacr c-rdacr fstat-lbls nil))
+         (fdjob-lbls (p2b-callers-with-lbls c-rdacr fid-lbls "#0x17" ", #0x28]" nil)))
+    (and b-rdacr (p2b-acr-fd-neg-ok-p)
+         (p2b-all-p n-rdacr (list "_flock\n" "_fsync\n" "_fstat\n" "_openat\n"))
+         (fx>= (len (p2b-chunks-with c-rdacr "BRANCH26\t_fsync\n" nil)) 2)
+         (not (null fstat-lbls)) (not (null fid-lbls)) (not (null fdjob-lbls))
+         (p2b-any-calls-with-p c-rdacr fdjob-lbls "; =23\n")
+         (p2b-any-calls-with-p c-rdacr fdjob-lbls "; =24\n")
+         (p2b-any-calls-with-p c-rdacr fdjob-lbls "; =25\n"))))
+
 ;; mt2 audit 45871a80 checks (C1 C2 C3 C4 H1 H5 M1 M2 M3 M5) and the R28 HIGH-1 TC drop ranges over extra Apple
 ;; objects, read as relocated disassembly.
 (def p2b-audit ((tmp str) (st (list i64)) (alien str) (comp str) (od str) (nm str) (dd str)) -> (list i64) (!io !fs !exec)
@@ -1567,11 +1864,13 @@
            (d-dlib (p2b-dis-r od dlib))
            (d-ilib (p2b-dis-r od ilib))
            (d-racr (p2b-dis-r od racr))
+           (d-rdacr (p2b-dis-r od rdacr))
            (d-djit (p2b-dis-r od djit))
            (d-gacr (p2b-dis-r od gacr))
            (c-dlib (p2b-dis-chunks d-dlib))
            (c-ilib (p2b-dis-chunks d-ilib))
            (c-racr (p2b-dis-chunks d-racr))
+           (c-rdacr (p2b-dis-chunks d-rdacr))
            (c-mvacr (if b-mvacr (p2b-dis-chunks (p2b-dis-r od mvacr)) nil))
            (n-dlib (nth 1 (p2b-run (list nm "-u" dlib))))
            (n-ilib (nth 1 (p2b-run (list nm "-u" ilib))))
@@ -1625,12 +1924,16 @@
            (s9b (p2b-check s9 "audit fd-PAL: Apple fd-pread/pwrite/ftruncate/fdatasync/fsync-dir/flock import real libSystem symbols"
                   (and b-dlib (p2b-all-p n-dlib (list "_pread\n" "_pwrite\n" "_ftruncate\n" "_fsync\n" "_flock\n"))
                        (fx>= (len (p2b-chunks-with c-dlib "BRANCH26\t_fsync\n" nil)) 2))))
+           ;; Darwin ACR dirty-IO fd offload audit (rt_pal_fstat identity + OP 23/24/25 offload).
+           (s9c (p2b-check s9b "audit ACR fd-PAL: Darwin ACR flock identity uses rt_pal_fstat and syncs offload OP 24/25"
+                  (p2b-audit-acr-fd-ok b-rdacr n-rdacr c-rdacr)))
            ;; M1: every int-returning libSystem call is sign-extended before its result is tested.
-           (s10 (p2b-check s9b "audit M1: every int-returning libSystem / pthread call site is sign-extended (sxtw xN, w0)"
-                  (and b-ilib b-dlib b-racr
+           (s10 (p2b-check s9c "audit M1: every int-returning libSystem / pthread call site is sign-extended (sxtw xN, w0)"
+                  (and b-ilib b-dlib b-racr b-rdacr
                        (p2b-sxtw-all-p (s/split-lines d-ilib) (p2b-int-syms) 0 10)
                        (p2b-sxtw-all-p (s/split-lines d-dlib) (p2b-int-syms) 0 10)
-                       (p2b-sxtw-all-p (s/split-lines d-racr) (p2b-int-syms) 0 10))))
+                       (p2b-sxtw-all-p (s/split-lines d-racr) (p2b-int-syms) 0 10)
+                       (p2b-sxtw-all-p (s/split-lines d-rdacr) (p2b-int-syms) 0 10))))
            ;; M2: kqueue reactor retries EINTR, rejects maxev < 1, and decodes EV_EOF per filter.
            (kq-users (p2b-without (append (p2b-chunks-with c-racr "BRANCH26\t_kevent" nil)
                                           (p2b-chunks-with c-racr "BRANCH26\t_kqueue" nil))
