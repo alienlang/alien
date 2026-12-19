@@ -118,6 +118,43 @@
          (d (if (u64< y 100) (fx* y z) (fx+ y z))))
     (fx+ c d)))
 
+;; Exercise negative-index merge domination (`i32-vec-ref` followed by `i32-vec-set` at same `(v, idx)`).
+(def- neg-dom-rw ((v !i32-vec) (idx i64) (val i64)) -> !i32-vec
+  (let ((old (i32-vec-ref v idx)))
+    (i32-vec-set v idx (fx+ old val))))
+
+;; Exercise user `(u64< idx (len v))` after `(i32-vec-ref v idx)`: negative `idx` must STILL take false arm.
+(def- neg-dom-user-ult ((v &i32-vec) (idx i64)) -> i64
+  (let ((x (i32-vec-ref v idx)))
+    (if (u64< idx (len v)) (fx+ x 100) (fx+ x 200))))
+
+;; Exercise negative-offset window-guard fusion `(sp - 3, sp - 1)` including wraparound edge `sp = 1` / `sp = 2`.
+(def- neg-off-wg ((v &i32-vec) (sp i64)) -> i64
+  (fx+ (i32-vec-ref v (fx- sp 3)) (i32-vec-ref v (fx- sp 1))))
+
+;; Exercise constant header window-guard fusion `(0, 2, 3, 5, 7)` with early return before index 7 on short vec.
+(def- const-hdr-wg ((v &i32-vec) (early bool)) -> i64
+  (let ((a (i32-vec-ref v 0)) (b (i32-vec-ref v 2)))
+    (if early
+      (fx+ a b)
+      (fx+ (fx+ a b) (fx+ (i32-vec-ref v 3) (fx+ (i32-vec-ref v 5) (i32-vec-ref v 7)))))))
+
+;; Exercise downward monotonic loop-versioned BCE (`w >= 16, w -= 8`) with OOB & 0-trip edge cases.
+(def- down-bce-sum ((v &i32-vec) (w i64) (acc i64)) -> i64
+  (if (fx< w 16)
+    acc
+    (down-bce-sum v (fx- w 8) (fx+ acc (i32-vec-ref v (fx+ w 2))))))
+
+;; Exercise upward counted loop-versioned BCE (`i < n, i += 1`) with OOB & 0-trip edge cases.
+(def- up-bce-sum ((v &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (up-bce-sum v (fx+ i 1) n (fx+ acc (i32-vec-ref v i)))))
+
+;; Exercise `i32` overflow traps at `INT32_MAX + 1` and `INT32_MIN - 1` when NOT bounded by `l.ult len`.
+(def- i32-store-raw ((v !i32-vec) (x i64)) -> !i32-vec
+  (i32-vec-set v 0 x))
+
 ;; Run normal, negative-index, adjacent-OOB, i32-overflow, sar-cmp, sext-storex, subloop-layout, and audit reproducers.
 (def main () !try
   (let* (((v0 !i32-vec) (i32-vec-make 64 0))
@@ -157,5 +194,31 @@
          (c1a-traps (traps? (lambda () (bit-rng-i32-trap bsrc (i32-vec-make 1 0) (hide 0)))))
          (c1b-false (not (bit-rng-35b-hi (hide 2147483646) (hide 8))))
          (c2-neg (and (clamp0-neg-check (hide -1)) (clamp0-neg-check (hide -20))))
-         (c3-ok (fx= (boom-s3-blk0 (hide 5) (hide 10) (hide 7)) 71)))
-    (list res neg-ok adj-oob adj-in ovf-traps sar-res sx-ok sl-res c1a-traps c1b-false c2-neg c3-ok)))
+         (c3-ok (fx= (boom-s3-blk0 (hide 5) (hide 10) (hide 7)) 71))
+         ((nd0 !i32-vec) (i32-vec-make 4 10))
+         ((nd1 !i32-vec) (i32-vec-set nd0 3 33))
+         ((nd2 !i32-vec) (neg-dom-rw nd1 (hide -1) (hide 5)))
+         ((nd3 !i32-vec) (neg-dom-rw nd2 (hide -4) (hide 2)))
+         (r2-neg-rw
+           (and (fx= (i32-vec-ref nd3 3) 38) (fx= (i32-vec-ref nd3 0) 12)
+                (fx= (neg-dom-user-ult nd3 (hide -1)) 238) (fx= (neg-dom-user-ult nd3 (hide 0)) 112)))
+         (r2-neg-traps
+           (and (traps? (lambda () (neg-dom-rw (i32-vec-make 4 1) (hide -5) (hide 1))))
+                (traps? (lambda () (neg-dom-rw (i32-vec-make 4 1) (hide 4) (hide 1))))))
+         (r2-i32-traps
+           (and (traps? (lambda () (i32-store-raw (i32-vec-make 2 0) (hide 2147483648))))
+                (traps? (lambda () (i32-store-raw (i32-vec-make 2 0) (hide -2147483649))))))
+         (r2-wg-ok
+           (let ((s4 (i32-vec-set (i32-vec-set (i32-vec-make 4 5) 0 11) 2 19)))
+             (and (fx= (neg-off-wg s4 (hide 3)) 30) (fx= (neg-off-wg s4 (hide 1)) 30)
+                  (fx= (neg-off-wg s4 (hide 2)) 10) (traps? (lambda () (neg-off-wg s4 (hide -2))))
+                  (fx= (const-hdr-wg s4 (hide t)) 30) (fx= (const-hdr-wg (i32-vec-make 8 3) (hide nil)) 15)
+                  (traps? (lambda () (const-hdr-wg s4 (hide nil)))))))
+         (r2-bce-ok
+           (let ((v32 (i32-vec-make 32 4)))
+             (and (fx= (down-bce-sum v32 (hide 24) 0) 8) (fx= (down-bce-sum v32 (hide 8) 7) 7)
+                  (traps? (lambda () (down-bce-sum v32 (hide 32) 0)))
+                  (fx= (up-bce-sum v32 (hide 0) (hide 32) 0) 128) (fx= (up-bce-sum v32 (hide 50) (hide 40) 9) 9)
+                  (traps? (lambda () (up-bce-sum v32 (hide 0) (hide 33) 0)))))))
+    (list res neg-ok adj-oob adj-in ovf-traps sar-res sx-ok sl-res c1a-traps c1b-false c2-neg c3-ok
+      r2-neg-rw r2-neg-traps r2-i32-traps r2-wg-ok r2-bce-ok)))
