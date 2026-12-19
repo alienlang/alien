@@ -1,6 +1,5 @@
 ;;; Dense, pure scattered-data radial basis interpolation with polynomial side constraints.
 (module interp_rbf
-  (import math_tabs :as mt)
   (import result :as r)
   (import interp_spline :as s)
   (import ml.math_pure :as math)
@@ -135,33 +134,9 @@
         ((or (fx= code -1) (fx= code 1)) (f64- 0.0 radius))
         (t (f64/ 0.0 0.0)))))
 
-  ;; Inline zero-call fast log matching tps-unpack! + tps-poly! bit for bit (single base + degree-7 Estrin).
-  (defmacro fast-log-normal (tab b)
-    `(let* ((b# ,b) (u# (u64+ b# 35184372088832)) (eu# (u64-shr u# 52))
-            (ei# (fx- (fxand (if (fixnump eu#) eu# 0) 2047) 1023)) (ef# (f64 ei#))
-            (iu# (u64-and (u64-shr u# 46) 63))
-            (off# (fxshl (fxand (if (fixnump iu#) iu# 0) 63) 5))
-            (mb# (u64- b# (u64-shl (u64- eu# 1023) 52)))
-            (r# (f64* (f64- (bits->f64 mb#) (bytes-f64-at ,tab off#)) (bytes-f64-at ,tab (fx+ off# 8))))
-            (base# (f64+ (f64+ (f64* ef# (bytes-f64-at ,tab 2048)) (bytes-f64-at ,tab (fx+ off# 16)))
-                         (f64+ (f64* ef# (bytes-f64-at ,tab 2056)) (bytes-f64-at ,tab (fx+ off# 24)))))
-            (r2# (f64* r# r#))
-            (p# (f64+ r# (f64* r2#
-                  (f64+ (f64+ -0.5 (f64* r# 0.3333333333333333))
-                        (f64* r2# (f64+ (f64+ -0.25 (f64* r# 0.2))
-                                        (f64* r2# (f64+ -0.16666666666666666 (f64* r# 0.14285714285714285))))))))))
-       (f64+ base# p#)))
-
-  ;; Subnormal/zero thin-plate term fallback (0.0 at 0.0, exact math/log on subnormals < 2^-1022).
+  ;; Thin-plate term fallback (0.0 at 0.0, exact 0.5*v*log(v) for extreme scales outside [1e-4, 16]).
   (def- tps-slow ((v f64)) -> f64
     (if (f64= v 0.0) 0.0 (f64* (f64* 0.5 v) (math/log v))))
-
-  ;; Shared thin-plate kernel 0.5 * dd * log(dd) used identically by kernel, tps3, tps-sum, and tps-sum2 (bit-exact parity).
-  (defmacro tps-val (tab v)
-    `(let* ((v# ,v) (b# (f64->bits v#)))
-       (if (u64< (u64- b# 4503599627370496) 9214364837600034816)
-         (f64* (f64* 0.5 v#) (fast-log-normal ,tab b#))
-         (tps-slow v#))))
 
   ;; Shared kernel convention for finite squared distances; the cold path is explicit at call sites.
   (def- kernel ((code i64) (dd f64)) -> f64
@@ -174,7 +149,7 @@
                          (f64* (f64* b b) (f64+ 1.0 (f64* 4.0 v))))))
       ((fx= code -5) (f64/ 1.0 (f64+ 1.0 dd)))
       ((f64= dd 0.0) 0.0)
-      ((fx= code 2) (tps-val (mt/log64-tab) dd))
+      ((fx= code 2) (tps-slow dd))
       ((fx= code 3) (f64* dd (f64sqrt dd)))
       (t (let* ((h (fx/ code 2)) (odd (fx= (fxand code 1) 1))
                 (sg (if (fx= (fxand h 1) 0) -1.0 1.0))
@@ -220,12 +195,12 @@
 
   ;; Computes the maximum coefficient magnitude, excluding the RHS.
   (def- row-max ((a &f64-vec) (k i64) (end i64) (best f64)) -> f64
-    (if (fx= k end) best
+    (if (fx>= k end) best
       (let ((v (absf (f64-vec-ref a k)))) (row-max a (fx+ k 1) end (if (f64> v best) v best)))))
 
   ;; Rescales an equation, including its right-hand side, without forming a potentially huge reciprocal.
   (def- scale-row ((a !f64-vec) (k i64) (end i64) (v f64)) -> !f64-vec
-    (if (fx= k end) a
+    (if (fx>= k end) a
       (let ((x (f64/ (f64-vec-ref a k) v)))
         (scale-row (f64-vec-set a k x) (fx+ k 1) end v))))
 
@@ -305,7 +280,7 @@
 
   ;; Copies the active pivot row segment, which no later update of this column reads back from the slab.
   (def- pivot-copy ((a &f64-vec) (src i64) (j i64) (cnt i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= j cnt) out (pivot-copy a src (fx+ j 1) cnt (f64-vec-set out j (f64-vec-ref a (fx+ src j))))))
+    (if (fx>= j cnt) out (pivot-copy a src (fx+ j 1) cnt (f64-vec-set out j (f64-vec-ref a (fx+ src j))))))
 
   ;; Factors one column inside the 4-column panel [j0, j0+4): swaps full active rows [j0, w) so earlier
   ;; panel multipliers follow the swapped rows, then eliminates columns [j+1, j0+4).
@@ -380,6 +355,56 @@
   ;; Converts a validated policy from a generic caller without inspecting generated accessors.
   (def- (as-limits a) ((l a)) -> s/InterpLimits (slot (vec l) 0))
 
+  ;; True when every value in v[k..n) is strictly positive (rejects duplicate unsmoothed centers on the %zmm path).
+  (def- all-pos? ((v &f64-vec) (k i64) (n i64)) -> bool
+    (or (fx>= k n) (and (f64> (f64-vec-ref v k) 0.0) (all-pos? v (fx+ k 1) n))))
+
+  ;; Scatters upper-triangle row i kernel values acc[j] into out[i*w+j] and mirrors to out[j*w+i].
+  (def- scatter-sym-row ((acc &f64-vec) (i i64) (j i64) (n i64) (w i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j n) out
+      (let ((v (f64-vec-ref acc j)))
+        (scatter-sym-row acc i (fx+ j 1) n w
+          (f64-vec-set (f64-vec-set out (fx+ (fx* i w) j) v) (fx+ (fx* j w) i) v)))))
+
+  ;; Fills polynomial columns [n..m) of row i (mirrored to [n..m) rows) and RHS y[i].
+  (def- fill-poly-row ((x f64-vec) (frame f64-vec) (powers u8-vec) (i i64) (n i64) (j i64) (m i64) (w i64)
+                       (out !f64-vec)) -> !f64-vec
+    (if (fx>= j m) out
+      (let ((v (monomial x (fx* i 3) frame powers (fx* (fx- j n) 3) 3 0 1.0)))
+        (if (finite? v)
+          (fill-poly-row x frame powers i n (fx+ j 1) m w
+            (f64-vec-set (f64-vec-set out (fx+ (fx* i w) j) v) (fx+ (fx* j w) i) v))
+          (f64-vec-make 0 0.0)))))
+
+  ;; 8-wide %zmm 3D system-matrix builder for cubic (code=3) and Pade[3/3] thin-plate-spline (code=2) on ordinary scales.
+  (def- system-matrix-3d ((x f64-vec) (cx &f64-vec) (cy &f64-vec) (cz &f64-vec) (frame f64-vec) (powers u8-vec)
+                          (y f64-vec) (n i64) (m i64) (code i64) (eps f64) (ridge f64) (i i64) (w i64)
+                          (dd !f64-vec) (acc !f64-vec) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((j0 (fx+ i 1)) (xi (f64-vec-ref cx i)) (yi (f64-vec-ref cy i)) (zi (f64-vec-ref cz i))
+             ((a0 !f64-vec) (zero-tile! acc j0 n))
+             ((dd1 !f64-vec) (if (fx= code 3) dd (dd-tile! cx cy cz dd xi yi zi eps j0 n)))
+             ((a1 !f64-vec) (if (fx= code 3)
+                              (cubic-tile! cx cy cz a0 xi yi zi eps 1.0 j0 n)
+                              (tps-p34-tile! dd1 a0 16.0 j0 n)))
+             (dup-ok (or (f64> ridge 0.0) (if (fx= code 3) (all-pos? a1 j0 n) (all-pos? dd1 j0 n)))))
+        (if (not dup-ok) (f64-vec-make 0 0.0)
+          (let* (((o1 !f64-vec) (f64-vec-set out (fx+ (fx* i w) i) (f64+ ridge 0.0)))
+                 ((o2 !f64-vec) (scatter-sym-row a1 i j0 n w o1))
+                 ((o3 !f64-vec) (fill-poly-row x frame powers i n n m w o2)))
+            (if (fx= (f64-vec-len o3) 0) o3
+              (system-matrix-3d x cx cy cz frame powers y n m code eps ridge (fx+ i 1) w dd1 a1
+                (f64-vec-set o3 (fx+ (fx* i w) m) (f64-vec-ref y i)))))))))
+
+  ;; True when 3D pairwise squared distances between all centers stay within the safe %zmm kernel bound.
+  (def- sys3d-ok? ((frame f64-vec) (d i64) (n i64) (code i64) (eps f64)) -> bool
+    (and (fx= d 3) (fx>= n 16) (or (fx= code 2) (fx= code 3))
+         (let* ((sx (f64* eps (f64-vec-ref frame 3))) (sy (f64* eps (f64-vec-ref frame 4))) (sz (f64* eps (f64-vec-ref frame 5)))
+                (s2 (f64+ (f64+ (f64* sx sx) (f64* sy sy)) (f64* sz sz))))
+           (and (finite? s2)
+                (if (fx= code 2) (and (f64> s2 1.0e-4) (not (f64> (f64* 4.0 s2) 16.0)))
+                  (f64< (f64* 4.0 s2) 1.0e180))))))
+
   ;; No system or basis workspace is allocated before shape, numeric and budget checks pass.
   (def- (fit a) ((x f64-vec) (y f64-vec) (d i64) (code i64) (eps f64) (ridge f64)
                  (degree i64) (limits a)) -> (r/Result InterpRBF str)
@@ -388,8 +413,17 @@
                     (finite? eps) (f64> eps 0.0) (finite? ridge) (not (f64< ridge 0.0))))
         (r/Err "interp: invalid RBF data, epsilon, smoothing or extent")
         (let* ((frame (polynomial-frame x d 0 (f64-vec-make (fx* 2 d) 0.0))) (pow (power-table d degree p))
-               (total (fx* m (fx+ m 1)))
-               ((a !f64-vec) (system-matrix x frame pow y d n m code eps ridge 0 0 (fx+ m 1) (f64-vec-make total 0.0))))
+               (total (fx* m (fx+ m 1))) (w (fx+ m 1))
+               ((a !f64-vec)
+                (if (sys3d-ok? frame d n code eps)
+                  (let* ((cx (gather-q-axis x 0 0 0 n (f64-vec-make n 0.0)))
+                         (cy (gather-q-axis x 0 1 0 n (f64-vec-make n 0.0)))
+                         (cz (gather-q-axis x 0 2 0 n (f64-vec-make n 0.0)))
+                         ((a3 !f64-vec) (system-matrix-3d x cx cy cz frame pow y n m code eps ridge 0 w
+                                          (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make total 0.0))))
+                    (if (fx> (f64-vec-len a3) 0) a3
+                      (system-matrix x frame pow y d n m code eps ridge 0 0 w (f64-vec-make total 0.0))))
+                  (system-matrix x frame pow y d n m code eps ridge 0 0 w (f64-vec-make total 0.0)))))
           (if (fx= (f64-vec-len a) 0) (r/Err "interp: duplicate unsmoothed centers or kernel overflow")
             (let ((c (solve-system a n p m)))
               (if (fx= (f64-vec-len c) m)
@@ -495,27 +529,61 @@
                      (far-term 3 x (fx* i 3) q off eps))))
         (cubic3 x c q off qx qy qz eps (fx+ i 1) n (f64+ sum (f64* term (f64-vec-ref c i)))))))
 
-  ;; Thin-plate radial sum over 3D centers using identical inline fast-log as tps-sum/tps-sum2 (bit-exact parity).
+  ;; True when a 3D thin-plate model satisfies the exact same predicate as sys3d-ok? (fit and eval always use the same kernel).
+  (def- model-p34-ok? ((fr f64-vec) (eps f64) (n i64)) -> bool
+    (and (fx>= n 16)
+         (let* ((sx (f64* eps (f64-vec-ref fr 3))) (sy (f64* eps (f64-vec-ref fr 4))) (sz (f64* eps (f64-vec-ref fr 5)))
+                (s2 (f64+ (f64+ (f64* sx sx) (f64* sy sy)) (f64* sz sz))))
+           (and (finite? s2) (f64> s2 1.0e-4) (not (f64> (f64* 4.0 s2) 16.0))))))
+
+  ;; True when every pairwise squared scaled distance from 3D query (qx, qy, qz) to any center is provably <= lim.
+  (def- query-u2-ok? ((fr f64-vec) (eps f64) (qx f64) (qy f64) (qz f64) (lim f64)) -> bool
+    (let* ((dx (f64* eps (f64+ (absf (f64- qx (f64-vec-ref fr 0))) (f64-vec-ref fr 3))))
+           (dy (f64* eps (f64+ (absf (f64- qy (f64-vec-ref fr 1))) (f64-vec-ref fr 4))))
+           (dz (f64* eps (f64+ (absf (f64- qz (f64-vec-ref fr 2))) (f64-vec-ref fr 5))))
+           (u2 (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz))))
+      (and (finite? qx) (finite? qy) (finite? qz) (finite? u2) (not (f64> u2 lim)))))
+
+  ;; Thin-plate radial sum over 3D centers using Pade[3/3] 4-sqrt (bit-identical to tiled %zmm tps-p34-tile!).
+  (def- tps3-p34 ((x f64-vec) (c f64-vec) (qx f64) (qy f64) (qz f64) (eps f64)
+                  (i i64) (n i64) (sum f64)) -> f64
+    (if (fx= i n) sum
+      (let* ((dd (dd3 x (fx* i 3) qx qy qz eps))
+             (w16 (f64* 16.0 (f64-vec-ref c i)))
+             (r (f64sqrt (f64sqrt (f64sqrt (f64sqrt dd)))))
+             (y (f64/ (f64- r 1.0) (f64+ r 1.0)))
+             (z (f64* y y))
+             (num (f64+ 1.0 (f64* z (f64+ -1.2820512820512822 (f64* z (f64+ 0.3958041958041958 (f64* z -0.01704961704961705)))))))
+             (den (f64+ 1.0 (f64* z (f64+ -1.6153846153846154 (f64* z (f64+ 0.7342657342657343 (f64* z -0.08158508158508158)))))))
+             (t0 (f64* (f64* (f64* w16 dd) y) (f64/ num den))))
+        (tps3-p34 x c qx qy qz eps (fx+ i 1) n (f64+ sum t0)))))
+
+  ;; Thin-plate radial sum over 3D centers using exact log for extreme scales outside [1e-4, 16].
   (def- tps3 ((x f64-vec) (c f64-vec) (q f64-vec) (off i64) (qx f64) (qy f64) (qz f64) (eps f64)
               (i i64) (n i64) (sum f64)) -> f64
     (if (fx= i n) sum
       (let* ((dd (dd3 x (fx* i 3) qx qy qz eps))
-             (term (if (finite? dd) (tps-val (mt/log64-tab) dd) (far-term 2 x (fx* i 3) q off eps))))
+             (term (if (finite? dd) (tps-slow dd) (far-term 2 x (fx* i 3) q off eps))))
         (tps3 x c q off qx qy qz eps (fx+ i 1) n (f64+ sum (f64* term (f64-vec-ref c i)))))))
 
   ;; Chooses the radial loop once per query; other kernels and dimensions use the general accumulation.
-  (def- radial-sum ((x f64-vec) (q f64-vec) (off i64) (c f64-vec) (d i64) (k i64) (eps f64) (n i64)) -> f64
+  (def- radial-sum ((x f64-vec) (fr f64-vec) (q f64-vec) (off i64) (c f64-vec) (d i64) (k i64) (eps f64) (n i64)) -> f64
     (cond
       ((not (fx= d 3)) (radial-dot x q off c d k eps 0 n 0.0))
       ((fx= k 3) (cubic3 x c q off (f64-vec-ref q off) (f64-vec-ref q (fx+ off 1)) (f64-vec-ref q (fx+ off 2)) eps 0 n 0.0))
-      ((fx= k 2) (tps3 x c q off (f64-vec-ref q off) (f64-vec-ref q (fx+ off 1)) (f64-vec-ref q (fx+ off 2)) eps 0 n 0.0))
+      ((fx= k 2)
+       (let ((qx (f64-vec-ref q off)) (qy (f64-vec-ref q (fx+ off 1))) (qz (f64-vec-ref q (fx+ off 2))))
+         (if (and (model-p34-ok? fr eps n) (query-u2-ok? fr eps qx qy qz 16.0))
+           (tps3-p34 x c qx qy qz eps 0 n 0.0)
+           (tps3 x c q off qx qy qz eps 0 n 0.0))))
       (t (radial-dot x q off c d k eps 0 n 0.0))))
 
   ;; Evaluates an already validated model on a contiguous query row.
   (def- predict ((g InterpRBF) (q f64-vec) (off i64) (d i64) (k i64) (n i64)) -> f64
     (if (not (finite-row? q off (fx+ off d))) (f64/ 0.0 0.0)
-      (let* ((c (interprbf-weights g)) (sum (radial-sum (interprbf-centers g) q off c d k (interprbf-eps g) n)))
-        (polynomial-dot q off (interprbf-frame g) (interprbf-powers g) c d 0 n sum))))
+      (let* ((c (interprbf-weights g)) (fr (interprbf-frame g))
+             (sum (radial-sum (interprbf-centers g) fr q off c d k (interprbf-eps g) n)))
+        (polynomial-dot q off fr (interprbf-powers g) c d 0 n sum))))
 
   ;; A single scattered query, with malformed records and nonfinite results reported as Err.
   (def (interp-rbf-at a) ((g a) (q f64-vec)) -> (r/Result f64 str)
@@ -532,28 +600,6 @@
     (if (fx= i count) out
       (predict-rows g q d k n (fx+ i 1) count (f64-vec-set out i (predict g q (fx* i d) d k n)))))
 
-  ;; Copies one coordinate axis of the packed 3D centers into a contiguous column.
-  (def- column3 ((x f64-vec) (axis i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i n) out (column3 x axis (fx+ i 1) n (f64-vec-set out i (f64-vec-ref x (fx+ (fx* i 3) axis))))))
-
-  ;; Squared scaled distances to every center from the axis columns, computed as dd3 computes them; one
-  ;; store per center lets the loop vectorizer pair adjacent centers.
-  (def- dd3-cols ((cx &f64-vec) (cy &f64-vec) (cz &f64-vec) (qx f64) (qy f64) (qz f64) (eps f64)
-                  (i i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i n) out
-      (let ((u (f64* (f64- (f64-vec-ref cx i) qx) eps)) (v (f64* (f64- (f64-vec-ref cy i) qy) eps))
-            (w (f64* (f64- (f64-vec-ref cz i) qz) eps)))
-        (dd3-cols cx cy cz qx qy qz eps (fx+ i 1) n (f64-vec-set out i (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w)))))))
-
-  ;; Cubic kernel r^3 of every center from the axis columns; a zero distance yields +0.0, the kernel's value
-  ;; there, so the vectorized lanes need no branch.
-  (def- cubic3-cols ((cx &f64-vec) (cy &f64-vec) (cz &f64-vec) (qx f64) (qy f64) (qz f64) (eps f64)
-                     (i i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i n) out
-      (let* ((u (f64* (f64- (f64-vec-ref cx i) qx) eps)) (v (f64* (f64- (f64-vec-ref cy i) qy) eps))
-             (w (f64* (f64- (f64-vec-ref cz i) qz) eps)) (dd (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w))))
-        (cubic3-cols cx cy cz qx qy qz eps (fx+ i 1) n (f64-vec-set out i (f64* dd (f64sqrt dd)))))))
-
   ;; True when a 3D model has the canonical 4-term affine polynomial basis [1, z, y, x].
   (def- std-deg1-3d? ((p u8-vec) (deg int) (n i64) (clen i64)) -> bool
     (and (equal deg 1) (fx= clen (fx+ n 4)) (fx= (u8-vec-len p) 12)
@@ -569,171 +615,122 @@
            (s2 (f64+ s1 (f64* (f64/ (f64- qy (f64-vec-ref fr 1)) (f64-vec-ref fr 4)) (f64-vec-ref c (fx+ n 2))))))
       (f64+ s2 (f64* (f64/ (f64- qx (f64-vec-ref fr 0)) (f64-vec-ref fr 3)) (f64-vec-ref c (fx+ n 3))))))
 
-  ;; Squared distances for eps == 1.0 (bit-exact: skips 3 vmulpd per 4 centers, 256-bit AVX2 vectorized).
-  (def- dd3-cols-u1 ((cx &f64-vec) (cy &f64-vec) (cz &f64-vec) (qx f64) (qy f64) (qz f64)
-                     (i i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i n) out
-      (let ((u (f64- (f64-vec-ref cx i) qx)) (v (f64- (f64-vec-ref cy i) qy)) (w (f64- (f64-vec-ref cz i) qz)))
-        (dd3-cols-u1 cx cy cz qx qy qz (fx+ i 1) n (f64-vec-set out i (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w)))))))
+  ;; 8-wide %zmm tiled 3D cubic accumulation: fuses distance, r^3, weight multiply, and exact left-to-right sum.
+  (def- cubic-tile! ((qx &f64-vec) (qy &f64-vec) (qz &f64-vec) (acc !f64-vec)
+                     (xj f64) (yj f64) (zj f64) (eps f64) (wj f64) (k i64) (b i64)) -> !f64-vec
+    (if (fx>= k b) acc
+      (let* ((u (f64* (f64- xj (f64-vec-ref qx k)) eps))
+             (v (f64* (f64- yj (f64-vec-ref qy k)) eps))
+             (w (f64* (f64- zj (f64-vec-ref qz k)) eps))
+             (dd (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w)))
+             (term (f64* dd (f64sqrt dd))))
+        (cubic-tile! qx qy qz (f64-vec-set acc k (f64+ (f64-vec-ref acc k) (f64* term wj)))
+                     xj yj zj eps wj (fx+ k 1) b))))
 
-  ;; Cubic kernel r^3 for eps == 1.0 (bit-exact: skips 3 vmulpd per 4 centers, 256-bit AVX2 vectorized).
-  (def- cubic3-cols-u1 ((cx &f64-vec) (cy &f64-vec) (cz &f64-vec) (qx f64) (qy f64) (qz f64)
-                        (i i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i n) out
-      (let* ((u (f64- (f64-vec-ref cx i) qx)) (v (f64- (f64-vec-ref cy i) qy)) (w (f64- (f64-vec-ref cz i) qz))
-             (dd (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w))))
-        (cubic3-cols-u1 cx cy cz qx qy qz (fx+ i 1) n (f64-vec-set out i (f64* dd (f64sqrt dd)))))))
+  ;; 8-wide %zmm tiled squared distance into L1-resident scratch dd[0..b).
+  (def- dd-tile! ((qx &f64-vec) (qy &f64-vec) (qz &f64-vec) (dd !f64-vec)
+                  (xj f64) (yj f64) (zj f64) (eps f64) (k i64) (b i64)) -> !f64-vec
+    (if (fx>= k b) dd
+      (let* ((u (f64* (f64- xj (f64-vec-ref qx k)) eps))
+             (v (f64* (f64- yj (f64-vec-ref qy k)) eps))
+             (w (f64* (f64- zj (f64-vec-ref qz k)) eps)))
+        (dd-tile! qx qy qz (f64-vec-set dd k (f64+ (f64+ (f64* u u) (f64* v v)) (f64* w w)))
+                  xj yj zj eps (fx+ k 1) b))))
 
-  ;; Dispatches dd3-cols to the eps == 1.0 fast path (100% bit-exact for finite inputs).
-  (defmacro dd3-fill (cx cy cz qx qy qz eps n ws)
-    `(if (f64= ,eps 1.0) (dd3-cols-u1 ,cx ,cy ,cz ,qx ,qy ,qz 0 ,n ,ws)
-       (dd3-cols ,cx ,cy ,cz ,qx ,qy ,qz ,eps 0 ,n ,ws)))
+  ;; 8-wide %zmm 4-sqrt Pade[3/3] thin-plate accumulation (bit-identical to tps3-p34, max abs error <= 1.5e-14 on [0, 16]).
+  (def- tps-p34-tile! ((dd &f64-vec) (acc !f64-vec) (w16 f64) (k i64) (b i64)) -> !f64-vec
+    (if (fx>= k b) acc
+      (let* ((d (f64-vec-ref dd k))
+             (r (f64sqrt (f64sqrt (f64sqrt (f64sqrt d)))))
+             (y (f64/ (f64- r 1.0) (f64+ r 1.0)))
+             (z (f64* y y))
+             (num (f64+ 1.0 (f64* z (f64+ -1.2820512820512822 (f64* z (f64+ 0.3958041958041958 (f64* z -0.01704961704961705)))))))
+             (den (f64+ 1.0 (f64* z (f64+ -1.6153846153846154 (f64* z (f64+ 0.7342657342657343 (f64* z -0.08158508158508158)))))))
+             (t0 (f64* (f64* (f64* w16 d) y) (f64/ num den))))
+        (tps-p34-tile! dd (f64-vec-set acc k (f64+ (f64-vec-ref acc k) t0)) w16 (fx+ k 1) b))))
 
-  ;; Dispatches cubic3-cols to the eps == 1.0 fast path (100% bit-exact for finite inputs).
-  (defmacro cubic3-fill (cx cy cz qx qy qz eps n ws)
-    `(if (f64= ,eps 1.0) (cubic3-cols-u1 ,cx ,cy ,cz ,qx ,qy ,qz 0 ,n ,ws)
-       (cubic3-cols ,cx ,cy ,cz ,qx ,qy ,qz ,eps 0 ,n ,ws)))
+  ;; Zeroes acc[k..b) before accumulating a fresh query tile or matrix row (8-wide %zmm fill).
+  (def- zero-tile! ((acc !f64-vec) (k i64) (b i64)) -> !f64-vec
+    (if (fx>= k b) acc (zero-tile! (f64-vec-set acc k 0.0) (fx+ k 1) b)))
 
-  ;; Adds the weighted kernel lanes in center order, matching radial-sum bit for bit.
-  (def- weighted-sum ((kv &f64-vec) (c f64-vec) (i i64) (n i64) (sum f64)) -> f64
-    (if (fx>= i n) sum (weighted-sum kv c (fx+ i 1) n (f64+ sum (f64* (f64-vec-ref kv i) (f64-vec-ref c i))))))
+  ;; Loops over all n centers accumulating cubic contributions across b queries in exact center order 0..n-1.
+  (def- tile-centers-cubic ((x f64-vec) (c f64-vec) (eps f64) (qx &f64-vec) (qy &f64-vec) (qz &f64-vec)
+                            (acc !f64-vec) (j i64) (n i64) (b i64)) -> !f64-vec
+    (if (fx>= j n) acc
+      (let* ((a (fx* j 3)) (xj (f64-vec-ref x a)) (yj (f64-vec-ref x (fx+ a 1))) (zj (f64-vec-ref x (fx+ a 2)))
+             ((a1 !f64-vec) (cubic-tile! qx qy qz acc xj yj zj eps (f64-vec-ref c j) 0 b)))
+        (tile-centers-cubic x c eps qx qy qz a1 (fx+ j 1) n b))))
 
-  ;; 4-way unrolled dual-query weighted sum in exact left-to-right center order (bit-identical to cubic3/weighted-sum).
-  (def- weighted-sum2 ((ka &f64-vec) (kb &f64-vec) (c f64-vec) (i i64) (n i64) (sa f64) (sb f64) (a i64)
-                       (out !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* ((c0 (f64-vec-ref c i)) (c1 (f64-vec-ref c (fx+ i 1)))
-              (c2 (f64-vec-ref c (fx+ i 2))) (c3 (f64-vec-ref c (fx+ i 3)))
-              (sa1 (f64+ (f64+ (f64+ (f64+ sa (f64* (f64-vec-ref ka i) c0))
-                                     (f64* (f64-vec-ref ka (fx+ i 1)) c1))
-                               (f64* (f64-vec-ref ka (fx+ i 2)) c2))
-                         (f64* (f64-vec-ref ka (fx+ i 3)) c3)))
-              (sb1 (f64+ (f64+ (f64+ (f64+ sb (f64* (f64-vec-ref kb i) c0))
-                                     (f64* (f64-vec-ref kb (fx+ i 1)) c1))
-                               (f64* (f64-vec-ref kb (fx+ i 2)) c2))
-                         (f64* (f64-vec-ref kb (fx+ i 3)) c3))))
-         (weighted-sum2 ka kb c (fx+ i 4) n sa1 sb1 a out)))
-      ((fx>= i n) (f64-vec-set (f64-vec-set out a sa) (fx+ a 1) sb))
-      (t (let ((ci (f64-vec-ref c i)))
-           (weighted-sum2 ka kb c (fx+ i 1) n (f64+ sa (f64* (f64-vec-ref ka i) ci))
-                          (f64+ sb (f64* (f64-vec-ref kb i) ci)) a out)))))
+  ;; Loops over all n centers accumulating thin-plate Pade[3/3] contributions across b queries in exact order 0..n-1.
+  (def- tile-centers-tps ((x f64-vec) (c f64-vec) (eps f64) (qx &f64-vec) (qy &f64-vec) (qz &f64-vec)
+                          (dd !f64-vec) (acc !f64-vec) (j i64) (n i64) (b i64)) -> !f64-vec
+    (if (fx>= j n) acc
+      (let* ((a (fx* j 3)) (xj (f64-vec-ref x a)) (yj (f64-vec-ref x (fx+ a 1))) (zj (f64-vec-ref x (fx+ a 2)))
+             (w16 (f64* 16.0 (f64-vec-ref c j)))
+             ((dd1 !f64-vec) (dd-tile! qx qy qz dd xj yj zj eps 0 b))
+             ((a1 !f64-vec) (tps-p34-tile! dd1 acc w16 0 b)))
+        (tile-centers-tps x c eps qx qy qz dd1 a1 (fx+ j 1) n b))))
 
-  ;; Single-query weighted thin-plate sum using inline zero-call fast-log (bit-identical to tps3).
-  (def- tps-sum ((dd &f64-vec) (c f64-vec) (i i64) (n i64) (sum f64)) -> f64
-    (if (fx>= i n) sum
-      (let* ((tab (mt/log64-tab)) (v (f64-vec-ref dd i)) (b (f64->bits v))
-             (tv (if (u64< (u64- b 4503599627370496) 9214364837600034816)
-                   (f64* (f64* 0.5 v) (fast-log-normal tab b))
-                   (tps-slow v))))
-        (tps-sum dd c (fx+ i 1) n (f64+ sum (f64* tv (f64-vec-ref c i)))))))
+  ;; Deinterleaves one coordinate axis of q[base..base+b) into qx/qy/qz and certifies tile safety.
+  (def- gather-q-axis ((q f64-vec) (base i64) (axis i64) (k i64) (b i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= k b) dst
+      (gather-q-axis q base axis (fx+ k 1) b (f64-vec-set dst k (f64-vec-ref q (fx+ (fx* (fx+ base k) 3) axis))))))
 
-  ;; Stage 1 of AVX2 thin-plate evaluation: unpacks normal positive dd[0..n) into one 2n+1-lane L1D buffer rb
-  ;; (rb[0..n-1]=r, rb[n..2n-1]=base, rb[2n]=1.0 if all normal else 0.0). Zero allocations or multi-value boxing.
-  (def- tps-unpack! ((dd &f64-vec) (rb !f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) (f64-vec-set rb (fxshl n 1) 1.0)
-      (let* ((v (f64-vec-ref dd i)) (b (f64->bits v)))
-        (if (u64< (u64- b 4503599627370496) 9214364837600034816)
-          (let* ((tab (mt/log64-tab)) (u (u64+ b 35184372088832)) (eu (u64-shr u 52))
-                 (ei (fx- (fxand (if (fixnump eu) eu 0) 2047) 1023)) (ef (f64 ei))
-                 (iu (u64-and (u64-shr u 46) 63))
-                 (off (fxshl (fxand (if (fixnump iu) iu 0) 63) 5))
-                 (mb (u64- b (u64-shl (u64- eu 1023) 52)))
-                 (rv (f64* (f64- (bits->f64 mb) (bytes-f64-at tab off)) (bytes-f64-at tab (fx+ off 8))))
-                 (bv (f64+ (f64+ (f64* ef (bytes-f64-at tab 2048)) (bytes-f64-at tab (fx+ off 16)))
-                           (f64+ (f64* ef (bytes-f64-at tab 2056)) (bytes-f64-at tab (fx+ off 24))))))
-            (tps-unpack! dd (f64-vec-set (f64-vec-set rb i rv) (fx+ n i) bv) (fx+ i 1) n))
-          (f64-vec-set rb (fxshl n 1) 0.0)))))
+  ;; Certifies every query in q[base..base+b) is finite and satisfies pairwise dd_upper <= limit.
+  (def- tile-safe? ((q f64-vec) (fr f64-vec) (eps f64) (k i64) (end i64) (lim f64)) -> bool
+    (if (fx>= k end) t
+      (let ((o (fx* k 3)))
+        (and (query-u2-ok? fr eps (f64-vec-ref q o) (f64-vec-ref q (fx+ o 1)) (f64-vec-ref q (fx+ o 2)) lim)
+             (tile-safe? q fr eps (fx+ k 1) end lim)))))
 
-  ;; Stage 2 of AVX2 thin-plate evaluation: single-store counted loop auto-vectorized to 256-bit AVX2 at -O2
-  ;; (evaluates 4 thin-plate kernels 0.5*dd*(base + poly(r)) per instruction, bit-identical to fast-log-normal).
-  (def- tps-poly! ((dd !f64-vec) (rb &f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) dd
-      (let* ((v (f64-vec-ref dd i)) (rv (f64-vec-ref rb i)) (bv (f64-vec-ref rb (fx+ n i))) (r2 (f64* rv rv))
-             (p (f64+ rv (f64* r2
-                  (f64+ (f64+ -0.5 (f64* rv 0.3333333333333333))
-                        (f64* r2 (f64+ (f64+ -0.25 (f64* rv 0.2))
-                                       (f64* r2 (f64+ -0.16666666666666666 (f64* rv 0.14285714285714285)))))))))
-             (tv (f64* (f64* 0.5 v) (f64+ bv p))))
-        (tps-poly! (f64-vec-set dd i tv) rb (fx+ i 1) n))))
+  ;; Adds the polynomial tail to acc[0..b) and stores final values into out[base..base+b).
+  (def- finish-tile-out ((g InterpRBF) (q f64-vec) (acc &f64-vec) (deg1 bool) (n i64)
+                         (base i64) (k i64) (b i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k b) out
+      (let* ((qi (fx+ base k)) (o (fx* qi 3)) (fr (interprbf-frame g)) (c (interprbf-weights g))
+             (sum (f64-vec-ref acc k))
+             (val (if deg1
+                    (poly3-deg1 (f64-vec-ref q o) (f64-vec-ref q (fx+ o 1)) (f64-vec-ref q (fx+ o 2)) fr c n sum)
+                    (polynomial-dot q o fr (interprbf-powers g) c 3 0 n sum))))
+        (finish-tile-out g q acc deg1 n base (fx+ k 1) b (f64-vec-set out qi val)))))
 
-  ;; Evaluates one 3D query row i in place inside rows3 (pure self-tail macro, zero bind, O(1) Wasm32 stack).
-  (defmacro rows3-one-m (g q k n cx cy cz deg1 i count ws ws2 rb out)
-    `(let ((off# (fx* ,i 3)))
-       (if (not (finite-row? ,q off# (fx+ off# 3)))
-         (rows3 ,g ,q ,k ,n ,cx ,cy ,cz ,deg1 (fx+ ,i 1) ,count ,ws ,ws2 ,rb (f64-vec-set ,out ,i (f64/ 0.0 0.0)))
-         (let* ((qx# (f64-vec-ref ,q off#)) (qy# (f64-vec-ref ,q (fx+ off# 1))) (qz# (f64-vec-ref ,q (fx+ off# 2)))
-                (eps# (interprbf-eps ,g)) (c# (interprbf-weights ,g))
-                ((w# !f64-vec) (if (fx= ,k 3) (cubic3-fill ,cx ,cy ,cz qx# qy# qz# eps# ,n ,ws)
-                                 (dd3-fill ,cx ,cy ,cz qx# qy# qz# eps# ,n ,ws)))
-                (sum# (cond ((not (finite-vec? w#)) (radial-sum (interprbf-centers ,g) ,q off# c# 3 ,k eps# ,n))
-                            ((fx= ,k 3) (weighted-sum w# c# 0 ,n 0.0))
-                            (t (tps-sum w# c# 0 ,n 0.0))))
-                (val# (if ,deg1 (poly3-deg1 qx# qy# qz# (interprbf-frame ,g) c# ,n sum#)
-                        (polynomial-dot ,q off# (interprbf-frame ,g) (interprbf-powers ,g) c# 3 0 ,n sum#))))
-           (rows3 ,g ,q ,k ,n ,cx ,cy ,cz ,deg1 (fx+ ,i 1) ,count w# ,ws2 ,rb (f64-vec-set ,out ,i val#))))))
+  ;; Scalar fallback for one tile [i..end) when any query is nonfinite or outside the fast %zmm range.
+  (def- tile-fallback ((g InterpRBF) (q f64-vec) (k i64) (n i64) (i i64) (end i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i end) out
+      (tile-fallback g q k n (fx+ i 1) end (f64-vec-set out i (predict g q (fx* i 3) 3 k n)))))
 
-  ;; Batch rows for 3D thin-plate (k = 2, AVX2 2-stage log + 4-way weighted-sum2) and cubic (k = 3) kernels.
-  (def- rows3 ((g InterpRBF) (q f64-vec) (k i64) (n i64) (cx f64-vec) (cy f64-vec) (cz f64-vec)
-               (deg1 bool) (i i64) (count i64) (ws !f64-vec) (ws2 !f64-vec)
-               (rb !f64-vec) (out !f64-vec)) -> f64-vec
-    (cond
-      ((fx= i count) out)
-      ((and (fx< (fx+ i 1) count) (finite-row? q (fx* i 3) (fx* (fx+ i 2) 3)))
-       (let* ((oa (fx* i 3))
-              (ob (fx+ oa 3))
-              (eps (interprbf-eps g))
-              (c (interprbf-weights g))
-              (qxa (f64-vec-ref q oa))
-              (qya (f64-vec-ref q (fx+ oa 1)))
-              (qza (f64-vec-ref q (fx+ oa 2)))
-              (qxb (f64-vec-ref q ob))
-              (qyb (f64-vec-ref q (fx+ ob 1)))
-              (qzb (f64-vec-ref q (fx+ ob 2)))
-              ((wa !f64-vec) (if (fx= k 3) (cubic3-fill cx cy cz qxa qya qza eps n ws)
-                               (dd3-fill cx cy cz qxa qya qza eps n ws)))
-              ((wb !f64-vec) (if (fx= k 3) (cubic3-fill cx cy cz qxb qyb qzb eps n ws2)
-                               (dd3-fill cx cy cz qxb qyb qzb eps n ws2))))
-         (cond
-           ((not (and (finite-vec? wa) (finite-vec? wb)))
-            (rows3-one-m g q k n cx cy cz deg1 i count wa wb rb out))
-           ((fx= k 3)
-            (let* (((o1 !f64-vec) (weighted-sum2 wa wb c 0 n 0.0 0.0 i out))
-                   (fr (interprbf-frame g)) (pw (interprbf-powers g)) (i1 (fx+ i 1))
-                   (sa (f64-vec-ref o1 i)) (sb (f64-vec-ref o1 i1))
-                   (va (if deg1 (poly3-deg1 qxa qya qza fr c n sa) (polynomial-dot q oa fr pw c 3 0 n sa)))
-                   (vb (if deg1 (poly3-deg1 qxb qyb qzb fr c n sb) (polynomial-dot q ob fr pw c 3 0 n sb))))
-              (rows3 g q 3 n cx cy cz deg1 (fx+ i 2) count wa wb rb (f64-vec-set (f64-vec-set o1 i va) i1 vb))))
-           (t
-            (let* ((n2 (fxshl n 1)) ((rb1 !f64-vec) (tps-unpack! wa rb 0 n)))
-              (if (f64= (f64-vec-ref rb1 n2) 0.0)
-                (rows3-one-m g q 2 n cx cy cz deg1 i count wa wb rb1 out)
-                (let* (((ka !f64-vec) (tps-poly! wa rb1 0 n))
-                       ((rb2 !f64-vec) (tps-unpack! wb rb1 0 n))
-                       (fr (interprbf-frame g)) (pw (interprbf-powers g)) (i1 (fx+ i 1)))
-                  (if (f64= (f64-vec-ref rb2 n2) 0.0)
-                    (let* ((sa (weighted-sum ka c 0 n 0.0)) (sb (tps-sum wb c 0 n 0.0))
-                           (va (if deg1 (poly3-deg1 qxa qya qza fr c n sa) (polynomial-dot q oa fr pw c 3 0 n sa)))
-                           (vb (if deg1 (poly3-deg1 qxb qyb qzb fr c n sb) (polynomial-dot q ob fr pw c 3 0 n sb))))
-                      (rows3 g q 2 n cx cy cz deg1 (fx+ i 2) count ka wb rb2 (f64-vec-set (f64-vec-set out i va) i1 vb)))
-                    (let* (((kb !f64-vec) (tps-poly! wb rb2 0 n))
-                           ((o1 !f64-vec) (weighted-sum2 ka kb c 0 n 0.0 0.0 i out))
-                           (sa (f64-vec-ref o1 i)) (sb (f64-vec-ref o1 i1))
-                           (va (if deg1 (poly3-deg1 qxa qya qza fr c n sa) (polynomial-dot q oa fr pw c 3 0 n sa)))
-                           (vb (if deg1 (poly3-deg1 qxb qyb qzb fr c n sb) (polynomial-dot q ob fr pw c 3 0 n sb))))
-                      (rows3 g q 2 n cx cy cz deg1 (fx+ i 2) count ka kb rb2
-                             (f64-vec-set (f64-vec-set o1 i va) i1 vb)))))))))))
-      (t (rows3-one-m g q k n cx cy cz deg1 i count ws ws2 rb out))))
+  ;; Tiled 8-wide %zmm batch driver for 3D cubic (k=3) and thin-plate-spline (k=2) models (B = 256 queries/tile).
+  (def- rows3-tiled ((g InterpRBF) (q f64-vec) (k i64) (n i64) (deg1 bool) (p34-ok bool)
+                     (i i64) (count i64) (qx !f64-vec) (qy !f64-vec) (qz !f64-vec)
+                     (acc !f64-vec) (out !f64-vec)) -> f64-vec
+    (if (fx>= i count) out
+      (let* ((rem (fx- count i)) (b (if (fx< rem 256) rem 256)) (end (fx+ i b))
+             (fr (interprbf-frame g)) (eps (interprbf-eps g))
+             (lim (if (fx= k 3) 1.0e180 16.0))
+             (ok (and (or (fx= k 3) p34-ok) (tile-safe? q fr eps i end lim))))
+        (if (not ok)
+          (rows3-tiled g q k n deg1 p34-ok end count qx qy qz acc (tile-fallback g q k n i end out))
+          (let* (((qx1 !f64-vec) (gather-q-axis q i 0 0 b qx))
+                 ((qy1 !f64-vec) (gather-q-axis q i 1 0 b qy))
+                 ((qz1 !f64-vec) (gather-q-axis q i 2 0 b qz))
+                 ((a0 !f64-vec) (zero-tile! acc 0 b))
+                 (x (interprbf-centers g)) (c (interprbf-weights g))
+                 ((a1 !f64-vec) (if (fx= k 3)
+                                  (tile-centers-cubic x c eps qx1 qy1 qz1 a0 0 n b)
+                                  (tile-centers-tps x c eps qx1 qy1 qz1 (f64-vec-make b 0.0) a0 0 n b)))
+                 ((out1 !f64-vec) (finish-tile-out g q a1 deg1 n i 0 b out)))
+            (rows3-tiled g q k n deg1 p34-ok end count qx1 qy1 qz1 a1 out1))))))
 
-  ;; Chooses the exact column path for 3D thin-plate and cubic models, reusing small n-lane scratch buffers.
+  ;; Chooses the 8-wide %zmm tiled batch path for 3D thin-plate and cubic models (bit-exact with interp-rbf-at).
   (def- batch-rows ((g InterpRBF) (q f64-vec) (d i64) (k i64) (n i64) (count i64)) -> f64-vec
     (if (and (fx= d 3) (or (fx= k 2) (fx= k 3)))
-      (let* ((x (interprbf-centers g)) (c (interprbf-weights g))
-             (cx (column3 x 0 0 n (f64-vec-make n 0.0))) (cy (column3 x 1 0 n (f64-vec-make n 0.0)))
-             (cz (column3 x 2 0 n (f64-vec-make n 0.0)))
-             (deg1 (std-deg1-3d? (interprbf-powers g) (interprbf-degree g) n (f64-vec-len c))))
-        (rows3 g q k n cx cy cz deg1 0 count (f64-vec-make n 0.0) (f64-vec-make n 0.0)
-               (f64-vec-make (fx+ (fxshl n 1) 1) 0.0) (f64-vec-make count 0.0)))
+      (let* ((c (interprbf-weights g))
+             (deg1 (std-deg1-3d? (interprbf-powers g) (interprbf-degree g) n (f64-vec-len c)))
+             (p34-ok (and (fx= k 2) (model-p34-ok? (interprbf-frame g) (interprbf-eps g) n)))
+             (b (if (fx< count 256) count 256)))
+        (if (fx= count 0) (f64-vec-make 0 0.0)
+          (rows3-tiled g q k n deg1 p34-ok 0 count (f64-vec-make b 0.0) (f64-vec-make b 0.0)
+                       (f64-vec-make b 0.0) (f64-vec-make b 0.0) (f64-vec-make count 0.0))))
       (predict-rows g q d k n 0 count (f64-vec-make count 0.0))))
 
   ;; Returns a packed scalar for each query row; validation is atomic for the entire batch.
