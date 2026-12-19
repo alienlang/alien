@@ -79,12 +79,13 @@ static inline bool in_i32_nonneg(int64_t v) {
 
 static inline int32_t fill_preset_config(
     int64_t preset_id, int64_t mode, int64_t B, int64_t T, int64_t K,
-    int64_t lora_r, int64_t ckpt_mode, int64_t use_graph, int64_t det,
+    int64_t lora_r, int64_t ckpt_mode, int64_t use_graph, int64_t det, int64_t use_fp8,
     AtConfig *cfg
 ) {
     if (!in_i32_nonneg(preset_id) || !in_i32_nonneg(mode) || !in_i32_nonneg(B) ||
         !in_i32_nonneg(T) || !in_i32_nonneg(K) || !in_i32_nonneg(lora_r) ||
-        !in_i32_nonneg(ckpt_mode) || !in_i32_nonneg(use_graph) || !in_i32_nonneg(det)) {
+        !in_i32_nonneg(ckpt_mode) || !in_i32_nonneg(use_graph) || !in_i32_nonneg(det) ||
+        !in_i32_nonneg(use_fp8)) {
         return AT_ERR_INVALID_ARG;
     }
     if (B < 1 || T < 1 || K < 1) return AT_ERR_INVALID_ARG;
@@ -108,6 +109,7 @@ static inline int32_t fill_preset_config(
     cfg->ckpt_mode = (int32_t)ckpt_mode;
     cfg->use_cuda_graph = (int32_t)use_graph;
     cfg->deterministic = (int32_t)det;
+    cfg->use_fp8 = (int32_t)use_fp8;
     cfg->rope_scale_type = AT_ROPE_LLAMA3_SMOOTH;
     cfg->rope_orig_max_pos = 8192;
     cfg->rms_eps = 1e-5f;
@@ -169,12 +171,12 @@ static inline int32_t fill_preset_config(
 
 extern "C" {
 
-int64_t at_ffi_create_preset(
+int64_t at_ffi_create_preset_fp8(
     int64_t preset_id, int64_t mode, int64_t B, int64_t T, int64_t K,
-    int64_t lora_r, int64_t ckpt_mode, int64_t use_graph, int64_t det
+    int64_t lora_r, int64_t ckpt_mode, int64_t use_graph, int64_t det, int64_t use_fp8
 ) {
     AtConfig cfg;
-    int32_t rc = at_ffi::fill_preset_config(preset_id, mode, B, T, K, lora_r, ckpt_mode, use_graph, det, &cfg);
+    int32_t rc = at_ffi::fill_preset_config(preset_id, mode, B, T, K, lora_r, ckpt_mode, use_graph, det, use_fp8, &cfg);
     if (rc != AT_OK) return (int64_t)rc;
 
     AtArenaPlan plan;
@@ -219,6 +221,13 @@ int64_t at_ffi_create_preset(
     }
     at_engine_destroy(eng);
     return (int64_t)AT_ERR_HANDLE;
+}
+
+int64_t at_ffi_create_preset(
+    int64_t preset_id, int64_t mode, int64_t B, int64_t T, int64_t K,
+    int64_t lora_r, int64_t ckpt_mode, int64_t use_graph, int64_t det
+) {
+    return at_ffi_create_preset_fp8(preset_id, mode, B, T, K, lora_r, ckpt_mode, use_graph, det, 0);
 }
 
 int64_t at_ffi_destroy(int64_t h) {
