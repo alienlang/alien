@@ -32,10 +32,6 @@
 ;;; 1. Stage-0 List Helpers
 ;;; ============================================================================
 
-;; Flatten a list of Alien-S v2 form groups preserving declaration order.
-(def- xa-acr-par-concat (groups)
-  (reverse (xa-air-rt-w2p-concat-rev groups nil)))
-
 ;;; ============================================================================
 ;;; 2. Static .data Builtin Closures & Labels
 ;;; ============================================================================
@@ -837,7 +833,7 @@
 
 ;; Return the complete list of trusted Alien-S v2 forms for the ACR structured parallelism module.
 (def xa-acr-par-forms ()
-  (xa-acr-par-concat
+  (xa-acr-rt-concat
     (list (xa-acr-par-data-forms)
       (xa-acr-par-helper-routines)
       (xa-acr-par-abi-routines))))

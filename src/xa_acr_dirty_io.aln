@@ -24,10 +24,6 @@
 ;;; 1. Stage-0 List Helpers
 ;;; ============================================================================
 
-;; Flatten a list of Alien-S v2 form groups preserving declaration order.
-(def- xa-acr-dio-concat (groups)
-  (reverse (xa-air-rt-w2p-concat-rev groups nil)))
-
 ;;; ============================================================================
 ;;; 2. Static .data Globals & Builtin Closures
 ;;; ============================================================================
@@ -741,7 +737,7 @@
 ;; Collect actor-side wrappers in declaration order for both runtime manifests.
 (def- xa-acr-dio-abi-routines ()
   (xa-air-rt-w1n-expand-list
-    (xa-acr-dio-concat
+    (xa-acr-rt-concat
       (list (xa-acr-dio-abi-read) (xa-acr-dio-abi-write) (xa-acr-dio-abi-bytes-write)
         (xa-acr-dio-abi-metadata) (xa-acr-dio-abi-paths) (xa-acr-dio-abi-directory)
         (xa-acr-dio-abi-read-line) (xa-acr-dio-abi-exec) (xa-acr-dio-abi-proc-input)
@@ -750,7 +746,7 @@
 
 ;; Return the complete list of trusted Alien-S v2 forms for the ACR dirty I/O module.
 (def xa-acr-dio-forms ()
-  (xa-acr-dio-concat
+  (xa-acr-rt-concat
     (list (xa-acr-dio-data-forms)
       (xa-acr-dio-pool-routines)
       (xa-acr-dio-abi-routines))))

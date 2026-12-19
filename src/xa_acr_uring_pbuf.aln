@@ -1636,18 +1636,9 @@
 ;; staging slab pool (slot count + 1, map count, 128 slots). Emitters place it after all other data so no epoll
 ;; offset moves.
 (def xa-acr-upb-uring-data-ir ()
-  (reverse (xa-acr-upb-zero-quads
-    (xa-asm nil
-      (label "acr_uring_eexist") (quad-data 0)
-      (label "acr_uring_pbuf_on") (quad-data 0)
-      (label "acr_uring_batch_on") (quad-data 0)
-      (label "acr_uring_accept_ok") (quad-data 0)
-      (label "acr_upb_stg_cap") (quad-data 0)
-      (label "acr_upb_stg_miss") (quad-data 0)
-      (label "acr_uring_p3_ok") (quad-data 0)
-      (label "acr_uring_p3_stats")
-      (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-      (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-      (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-      (label "acr_upb_stg_slots"))
-    128)))
+  (reverse
+    (xa-acr-emit-qspecs
+      '("acr_uring_eexist" "acr_uring_pbuf_on" "acr_uring_batch_on" "acr_uring_accept_ok"
+        "acr_upb_stg_cap" "acr_upb_stg_miss" "acr_uring_p3_ok" "acr_uring_p3_stats" 13
+        "acr_upb_stg_slots" 127)
+      nil)))
