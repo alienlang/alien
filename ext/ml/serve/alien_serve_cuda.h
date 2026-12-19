@@ -168,6 +168,11 @@ float as_engine_verify_awq_dequant(
     int32_t   cols
 );
 
+/* Gate A diagnostic: bit-for-bit equality check of all 3 fused split-K epilogues
+ * (RMSNorm H=4096/8192 BF16/FP16, SwiGLU BF16/FP16, RoPE+KV scatter w/ and w/o QK-Norm).
+ * Returns 0 on exact bit equality, non-zero error code otherwise. */
+int32_t as_engine_verify_fused_epilogues(void);
+
 /* Query current GPU memory used in bytes */
 int64_t as_engine_gpu_mem_used(AsEngine* eng);
 
