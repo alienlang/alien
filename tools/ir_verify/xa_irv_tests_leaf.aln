@@ -1351,6 +1351,14 @@
                   (lbl ".Ldir") (mov-rr 0 1)
                   (lbl ".Lret") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
                   (lbl ".Lslow") (bl "rt_err_type") (brk 0)))
+               (is-pstr
+                '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                  (cmp-i 0 7) (bcond "eq" ".Ldir")
+                  (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lslow") (ldur-x 17 0 12) (cmp-i 17 1) (bcond "ne" ".Lslow")
+                  (mov-rr 9 0) (ldur-x 16 9 4) (mov-rr 0 1) (blr 16) (b ".Lret")
+                  (lbl ".Ldir") (movz 0 7 0)
+                  (lbl ".Lret") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                  (lbl ".Lslow") (bl "rt_err_type") (brk 0)))
                (t
                 '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31)
                   (cmp-i 0 7) (bcond "eq" ".Ldir")
@@ -1879,7 +1887,8 @@
       (list "a64-pos-sa-tag0-nt0-blr-cbz" t (xav-a64-tag0-nt0-blr-pos-dump 'cbz))
       (list "a64-pos-sa-tag0-nt0-blr-tstbm" t (xav-a64-tag0-nt0-blr-pos-dump 'tstbm))
       (list "a64-pos-sa-tag0-zeroarg-stin" t (xav-a64-tag0-nt0-blr-pos-dump 'zeroarg-stin))
-      (list "a64-pos-sa-tag0-ic-slot-overwrite" t (xav-a64-tag0-extra-pin-b-dump 'slot-ovr)))))
+      (list "a64-pos-sa-tag0-ic-slot-overwrite" t (xav-a64-tag0-extra-pin-b-dump 'slot-ovr))
+      (list "a64-pos-sa-tag0-ic-slot-overwrite-arity" t (xav-a64-tag0-ic-slot-clear-dump)))))
 
 ;; Build compact positive controls for `nt0` `cbz`/`tst-bm` `blr` filtering (`filter-nt0-am`) and zero-arg
 ;; `rt_call_clo` `staged-prov` isolation (`'cbz`, `'tstbm`, `'zeroarg-stin`).
@@ -2533,7 +2542,7 @@
                     '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
                       (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lslow") (ldur-x 17 0 12) (cmp-i 17 1) (bcond "ne" ".Lslow")
                       (stur-x 1 29 -24) (mov-rr 9 0) (ldur-x 16 9 4) (mov-rr 0 1) (blr 16)
-                      (mov-rr 4 0) (stur-x 0 29 -16) (ldur-x 3 29 -24) (stur-x 3 29 -16) (ldur-x 0 29 -16)
+                      (mov-rr 4 0) (stur-x 0 29 -16) (movz 3 7 0) (stur-x 3 29 -16) (ldur-x 0 29 -16)
                       (mov-rr 31 29) (ldp-post 29 30 31 2) (ret) (lbl ".Lslow") (bl "rt_err_type") (brk 0)))
                    (is-ind
                     '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31)
