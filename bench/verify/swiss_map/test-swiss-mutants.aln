@@ -1,0 +1,310 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing for the SwissTable Lean 4.36.0 formal verification suite.
+;;; Reads the 26-root manifest from bench/verify/swiss_map/swiss_roots.txt, positive-control checks
+;;; unmutated SwissMapExtracted + SwissMapProof first, then injects 18 strictly non-equivalent faults
+;;; directly into shared production macros/functions of temp copies of lib/swiss_map.aln, re-expands
+;;; and re-extracts SwissMapExtracted via build/alien-lean, compiles mutated SwissMapExtracted.olean
+;;; cleanly (rc=0), and asserts Lean 4.36.0 rejects the SPECIFIC pinned target theorem in the real
+;;; bench/verify/swiss_map/SwissMapProof.lean with a genuine proof error (running in parallel via
+;;; sh/run-parallel with --jobs N, default 6).
+(import sh :as sh)
+(import str :as s)
+
+;; Replace the unique occurrence of needle in haystack; fails closed if needle occurs 0 or >= 2 times.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; True iff lean --version reports exact release 4.36.0 (followed by comma, space, newline, or end).
+(def- exact-lean-4360? ((ver str)) -> bool
+  (let ((idx (string-find ver "version 4.36.0" 0)))
+    (if (fx< idx 0)
+      nil
+      (let ((k (fx+ idx 14)))
+        (if (fx>= k (len ver))
+          t
+          (let ((ch (byte ver k)))
+            (or (fx= ch 44) (fx= ch 32) (fx= ch 10) (fx= ch 13))))))))
+
+;; Lookup roots string for mod-name from shared manifest bench/verify/swiss_map/swiss_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; Locate 1-indexed closing line of a theorem body before the next top-level declaration or section.
+(def- find-thm-end ((lines (list str)) (ln i64)) -> i64
+  (if (null lines)
+    ln
+    (let ((t0 (car lines)))
+      (if (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
+              (s/starts-with t0 "def ") (s/starts-with t0 "private def ")
+              (s/starts-with t0 "/--") (s/starts-with t0 "/-!")
+              (s/starts-with t0 "#print ") (s/starts-with t0 "end "))
+        (fx- ln 1)
+        (find-thm-end (cdr lines) (fx+ ln 1))))))
+
+;; Locate 1-indexed (start . end) line span of `theorem <thm>` inside proof-file lines.
+(def- find-thm-span ((lines (list str)) (ln i64) (pfx str)) -> (pair i64 i64)
+  (cond
+    ((null lines) (cons -1 -1))
+    ((s/starts-with (car lines) pfx) (cons ln (find-thm-end (cdr lines) (fx+ ln 1))))
+    (t (find-thm-span (cdr lines) (fx+ ln 1) pfx))))
+
+;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
+(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len s))
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; True when Lean diagnostic reports a genuine proof error specifically inside [lo, hi] of proof-file.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
+               (fx< (string-find ln "linter." 0) 0)
+               (fx< (string-find ln "unused" 0) 0)
+               (fx< (string-find ln "heartbeat" 0) 0)
+               (fx< (string-find ln "maximum recursion" 0) 0)
+               (fx< (string-find ln "unknown module" 0) 0)
+               (fx< (string-find ln "no such file" 0) 0))
+        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
+          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
+        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; Positive control: compile AlienPrelude + unmutated SwissMapExtracted + unmutated SwissMapProof cleanly.
+(def- build-positive-control ((lean-bin str) (base-dir str)) -> bool (!io !fs !exec !try)
+  (let* ((r0 (sh/exec-cmd (list "env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "SwissMapExtracted.olean")
+                                  "bench/verify/swiss_map/SwissMapExtracted.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "bench/verify/swiss_map/SwissMapProof.lean") "")
+               r1)))
+    (if (fx= (at r2 0) 0)
+      (progn (print "[PASS] positive control: unmutated SwissMapExtracted & SwissMapProof compile cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
+
+;; Prepare isolated mutated workspace for every spec, validating unique match and target theorem span.
+(def- prep-mutants ((dir str) (orig str) (plines (list str)) (specs (list (list str)))
+                    (acc (list (list any)))) -> (values i64 (list (list any))) (!io !fs !try)
+  (if (null specs)
+    (values 0 (reverse acc))
+    (let* ((sp (car specs))
+           (label (nth 0 sp))
+           (thm (nth 1 sp))
+           (mdir (sh/path-join dir label))
+           (mlib (sh/path-join mdir "lib"))
+           (moln (sh/path-join mdir "olean"))
+           (span (find-thm-span plines 1 (cat "theorem " thm))))
+      (cond
+        ((fx< (car span) 0)
+         (progn (print-err (cat "[FAIL] mutant " label ": target theorem " thm " not found")) (values 1 nil)))
+        ((not (and (sh/mkdir-p mlib) (sh/mkdir-p moln)))
+         (progn (print-err (cat "[FAIL] mutant " label ": temp workspace setup failed")) (values 1 nil)))
+        (else
+         (bind ((ok bool) (mut str)) (replace-unique orig (nth 2 sp) (nth 3 sp))
+           (let ((tgt (sh/path-join mlib "swiss_map.aln")))
+             (if (or (not ok) (not (sh/write-atomic tgt mut 420)))
+               (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found or write failed")) (values 1 nil))
+               (prep-mutants dir orig plines (cdr specs)
+                 (cons (list label thm (car span) (cdr span) mdir mlib moln tgt) acc))))))))))
+
+;; Build sh/run-parallel job specs for stage kind ('expand, 'extract, 'olean, 'proof).
+(def- build-stage-jobs ((kind sym) (alien str) (alien-lean str) (lean-bin str)
+                        (base-dir str) (roots str) (preps (list (list any))) (acc (list any))) -> (list any)
+  (if (null preps)
+    (reverse acc)
+    (let* ((p (car preps))
+           (label (nth 0 p))
+           (mdir (nth 4 p))
+           (mlib (nth 5 p))
+           (moln (nth 6 p))
+           (tgt (nth 7 p))
+           (expanded (sh/path-join mdir "SwissMapExtracted.expanded.aln"))
+           (ext-lean (sh/path-join mdir "SwissMapExtracted.lean"))
+           (ext-oln (sh/path-join moln "SwissMapExtracted.olean"))
+           (lp (cat moln ":" base-dir))
+           (job
+             (cond
+               ((eq kind 'expand)
+                (vec label (list alien "--expand-macros" "--no-macro-cache" "--file" tgt "--lib-dir" mlib "--out" expanded)
+                     nil nil 60))
+               ((eq kind 'extract)
+                (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "SwissMapExtracted"
+                                 "--import-prelude" "--out" ext-lean)
+                     nil nil 60))
+               ((eq kind 'olean)
+                (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean)
+                     (list (cons "LEAN_PATH" lp)) nil 90))
+               (t
+                (vec label (list lean-bin "-DwarningAsError=true" "bench/verify/swiss_map/SwissMapProof.lean")
+                     (list (cons "LEAN_PATH" lp)) nil 120)))))
+      (build-stage-jobs kind alien alien-lean lean-bin base-dir roots (cdr preps) (cons job acc)))))
+
+;; Verify all parallel jobs in a prerequisite stage succeeded (rc == 0); returns failure count.
+(def- check-ok-stage ((stage str) (res (list any))) -> i64 !io
+  (if (null res)
+    0
+    (let* ((r (car res)) (id (str (at r 0))) (rc (at r 1)))
+      (fx+ (if (fx= rc 0)
+             0
+             (progn (print-err (cat "[FAIL] mutant " id " " stage " failed (rc=" (str rc) "): "
+                                    (str (at r 2)) (str (at r 3)))) 1))
+           (check-ok-stage stage (cdr res))))))
+
+;; Verify every parallel proof-stage run failed with a genuine proof error inside its pinned target theorem.
+(def- check-proof-kills ((preps (list (list any))) (res (list any))) -> i64 !io
+  (if (or (null preps) (null res))
+    0
+    (let* ((p (car preps))
+           (r (car res))
+           (label (nth 0 p))
+           (thm (nth 1 p))
+           (lo (nth 2 p))
+           (hi (nth 3 p))
+           (rc (at r 1))
+           (diag (cat (str (at r 2)) (str (at r 3))))
+           (hit (diag-hits-target-error? (s/split-lines diag) "bench/verify/swiss_map/SwissMapProof.lean:" lo hi))
+           (fail
+             (cond
+               ((fx= rc 0)
+                (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean 4.36.0 proof gate!")) 1))
+               ((not hit)
+                (progn (print-err (cat "[FAIL] mutant " label " did not fail inside target theorem "
+                                       thm " (" (str lo) ".." (str hi) "): " diag)) 1))
+               (else
+                (progn (print (cat "[PASS] mutant " label " KILLED in " thm
+                                   " (re-extracted lib/swiss_map.aln -> real SwissMapProof.lean rejected)")) 0)))))
+      (fx+ fail (check-proof-kills (cdr preps) (cdr res))))))
+
+;; Declarative list of 18 strictly non-equivalent production mutants targeting shared macros and functions.
+(def- mutant-specs () -> (list (list str))
+  (list
+    (list "M01_hash_even_mul" "swiss_hash_bijective"
+          "861740826845236827" "861740826845236826")
+    (list "M02_hash_sign_leak" "swiss_hash_bijective"
+          "(fxand (fxshr x# 31) 1073741823)" "(fxshr x# 31)")
+    (list "M03_h2_sentinel_coll" "h2_disjoint_from_sentinels"
+          "(defmacro sw-h2-expr (h) `(fxand ,h 127))" "(defmacro sw-h2-expr (h) `(fxand ,h 255))")
+    (list "M04_h1_mask_oob" "h1_in_group_bounds"
+          "(defmacro sw-h1-expr (h gmask) `(fxand (fxshr ,h 7) ,gmask))"
+          "(defmacro sw-h1-expr (h gmask) `(fxand (fxshr ,h 7) (fx+ ,gmask 1)))")
+    (list "M05_nm4_mycroft_borrow" "swar_match_exact"
+          "(fxor (fx+ (fxand x# 2139062143) 2139062143) x#)" "(fxor (fx- x# 16843009) x#)")
+    (list "M06_match4_drop_lane0" "swar_match_exact"
+          "(fxxor (fxand nm 2155905152) 2155905152)" "(fxxor (fxand nm 2155905024) 2155905024)")
+    (list "M07_empty4_wrong_tag" "swar_empty_exact"
+          "(swiss-swar-match4 w 128)" "(swiss-swar-match4 w 254)")
+    (list "M08_eb4_deleted_leak" "swar_empty_valid_exact"
+          "(defmacro sw-eb4 (w) `(fxand ,w (fxxor (fxshl ,w 1) -1)))" "(defmacro sw-eb4 (w) `,w)")
+    (list "M09_avail4_wrong_mask" "swar_avail_valid_exact"
+          "(defmacro sw-avail4 (w) `(fxand ,w 2155905152))" "(defmacro sw-avail4 (w) `(fxand ,w 2139062143))")
+    (list "M10_pack16_lane1_shift" "pack16_lane16_exact"
+          "(fxand (fxshr ,m1 6) 33686018)" "(fxand (fxshr ,m1 7) 33686018)")
+    (list "M11_pack_cm16_xor_mask" "pack_cm16_exact"
+          "(fxxor (sw-pack16-expr ,n0 ,n1 ,n2 ,n3) 252645135)"
+          "(fxxor (sw-pack16-expr ,n0 ,n1 ,n2 ,n3) 252645134)")
+    (list "M12_lane16_tz_shift" "pack16_lane16_exact"
+          "(fx+ (fxshl (fxand ,tz 3) 2) (fxshr ,tz 3))" "(fx+ (fxshl (fxand ,tz 3) 1) (fxshr ,tz 3))")
+    (list "M13_next_group_linear" "triangular_probe_step_closed_form"
+          "(defmacro sw-next-group-expr (g step gmask) `(fxand (fx+ ,g ,step) ,gmask))"
+          "(defmacro sw-next-group-expr (g step gmask) `(fxand (fx+ ,g 1) ,gmask))")
+    (list "M14_max_load_100pct" "load_factor_leaves_empty"
+          "(- cap (/ cap 8))" "cap")
+    (list "M15_pow2_cap_no_ceiling" "pow2_cap_valid"
+          "((fx> need 7340032) 0)" "((fx> need 7340032) 8388608)")
+    (list "M16_rehash_cap_m23_ovf" "rehash_cap_leaves_growth"
+          "((and (fx= cap 8388608) (fx< nlen 7340032)) 8388608)"
+          "((and (fx= cap 8388608) (fx< nlen 7340032)) 16777216)")
+    (list "M17_group_base_shift5" "ctrl_group_in_bounds"
+          "(defmacro sw-group-base-expr (g) `(fxshl ,g 4))" "(defmacro sw-group-base-expr (g) `(fxshl ,g 5))")
+    (list "M18_i64_from_u32s_shift31" "i64_u32_roundtrip"
+          "(defmacro sw-i64-from-u32s-expr (lo hi) `(fxor ,lo (fxshl ,hi 32)))"
+          "(defmacro sw-i64-from-u32s-expr (lo hi) `(fxor ,lo (fxshl ,hi 31)))")))
+
+;; Parse optional `--lean <path>` and `--jobs <N>` CLI arguments (jobs clamped to 1..8).
+(def- parse-args ((args (list str)) (lean-opt str) (jobs i64)) -> (values str i64) (!fs-ro !exec !try)
+  (cond
+    ((null args)
+     (let ((lb (if (fx> (len lean-opt) 0) lean-opt (let ((l (sh/find-lean))) (if (stringp l) l ""))))
+           (jb (cond ((fx< jobs 1) 1) ((fx> jobs 8) 8) (t jobs))))
+       (values lb jb)))
+    ((and (equal (car args) "--lean") (pairp (cdr args)))
+     (parse-args (cddr args) (cadr args) jobs))
+    ((and (equal (car args) "--jobs") (pairp (cdr args)))
+     (parse-args (cddr args) lean-opt (parse-uint (cadr args) 0 0 nil)))
+    (else (parse-args (cdr args) lean-opt jobs))))
+
+;; Execute all 4 parallel mutant-testing stages inside temp dir; returns total failure count.
+(def- run-all-stages ((dir str) (jobs i64) (alien str) (alien-lean str) (lean-bin str)
+                      (roots str) (orig str) (plines (list str)) (specs (list (list str)))) -> i64
+                     (!io !fs !exec !actors !try)
+  (let ((base-dir (sh/path-join dir "base")))
+    (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir)))
+      1
+      (bind ((pf i64) (preps (list (list any)))) (prep-mutants dir orig plines specs nil)
+        (if (not (fx= pf 0))
+          pf
+          (let ((f1 (check-ok-stage "expand"
+                      (sh/run-parallel jobs (build-stage-jobs 'expand alien alien-lean lean-bin base-dir roots preps nil)))))
+            (if (not (fx= f1 0))
+              f1
+              (let ((f2 (check-ok-stage "extract"
+                          (sh/run-parallel jobs (build-stage-jobs 'extract alien alien-lean lean-bin base-dir roots preps nil)))))
+                (if (not (fx= f2 0))
+                  f2
+                  (let ((f3 (check-ok-stage "compile mutated SwissMapExtracted"
+                              (sh/run-parallel jobs (build-stage-jobs 'olean alien alien-lean lean-bin base-dir roots preps nil)))))
+                    (if (not (fx= f3 0))
+                      f3
+                      (check-proof-kills preps
+                        (sh/run-parallel jobs (build-stage-jobs 'proof alien alien-lean lean-bin base-dir roots preps nil))))))))))))))
+
+;; Main CLI entry point verifying positive control and killing all 18 real-production SwissTable mutants.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (bind ((lean-bin str) (jobs i64)) (parse-args (cdr (sys-argv)) "" 6)
+    (let* ((alien (sh/abs-path "build/alien"))
+           (alien-lean (sh/abs-path "build/alien-lean"))
+           (r-ver (if (fx> (len lean-bin) 0) (sh/exec-cmd (list lean-bin "--version") "") (vec 1 "" "lean not found")))
+           (mraw (sh/read-file-or "bench/verify/swiss_map/swiss_roots.txt" ""))
+           (mlines (if (fx> (len mraw) 0) (s/split-lines mraw) nil))
+           (roots (find-manifest-roots mlines "SwissMapExtracted"))
+           (orig (sh/read-file-or "lib/swiss_map.aln" ""))
+           (pbody (sh/read-file-or "bench/verify/swiss_map/SwissMapProof.lean" ""))
+           (plines (if (fx> (len pbody) 0) (s/split-lines pbody) nil))
+           (specs (mutant-specs)))
+      (cond
+        ((not (sh/exec-p alien)) (progn (print-err "[FAIL] swiss mutants: build/alien not found") 1))
+        ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] swiss mutants: build/alien-lean not found") 1))
+        ((fx= (len roots) 0)
+         (progn (print-err "[FAIL] swiss mutants: missing SwissMapExtracted in bench/verify/swiss_map/swiss_roots.txt") 1))
+        ((or (fx= (len orig) 0) (null plines))
+         (progn (print-err "[FAIL] swiss mutants: missing lib/swiss_map.aln or SwissMapProof.lean") 1))
+        ((or (not (fx= (at r-ver 0) 0)) (not (exact-lean-4360? (at r-ver 1))))
+         (progn (print-err (cat "[FAIL] swiss mutants: requires exact Lean 4.36.0 (" lean-bin "), found: "
+                                (at r-ver 1) (at r-ver 2))) 1))
+        (else
+         (let ((fails
+                 (sh/with-temp-dir "swiss-mutants"
+                   (lambda ((dir str))
+                     (run-all-stages dir jobs alien alien-lean lean-bin roots orig plines specs)))))
+           (if (fx= fails 0)
+             (progn (print (cat "[PASS] all " (str (length specs)) "/" (str (length specs))
+                                " target-pinned real-production SwissTable mutants killed by SwissMapProof.lean on Lean 4.36.0")) 0)
+             1)))))))
