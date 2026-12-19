@@ -2194,7 +2194,7 @@
 ;; Compile AArch64 AIR-L functions sequentially without IPRA so every `call-leaf` preserves strict AAPCS64 call-clobbers.
 (def- xa-fs-a64-compile-fns (funcs lmap cmod target acc)
   (if (null funcs)
-    (xa-air-ok (list (reverse acc) cmod))
+    (xa-air-ok2 (reverse acc) cmod)
     (let ((r (xa-be-a64-compile-fn-with-tgt (car funcs) lmap (map) cmod nil t target)))
       (if (xa-air-err-p r)
         r
@@ -2336,7 +2336,7 @@
         (t
          (let* ((fr (xa-air-opt-fresh-var "_fshk_" id valtbl))
                 (vn (car fr))
-                (mi (xa-air-mk-inst (list (list vn "i64")) "l.add" (list (list 'imm-i bk) (list 'imm-i 0)) nil nil nil)))
+                (mi (xa-air-mki2 (list (list vn "i64")) "l.add" (list 'imm-i bk) (list 'imm-i 0) nil nil nil)))
            (xa-fs-hl-pick-n ks cnt-m pre-m valtbl (fx- rem 1) (cdr fr)
              (put km bk vn) (put pkm bk vn) (cons mi ins-acc))))))))
 
@@ -2459,7 +2459,7 @@
         (let* ((lca (get lca-m k))
                (fr (xa-air-opt-fresh-var "_fslca_" id valtbl))
                (vn (car fr))
-               (mi (xa-air-mk-inst (list (list vn "i64")) "l.add" (list (list 'imm-i k) (list 'imm-i 0)) nil nil nil))
+               (mi (xa-air-mki2 (list (list vn "i64")) "l.add" (list 'imm-i k) (list 'imm-i 0) nil nil nil))
                (prev (if (has pins-m lca) (get pins-m lca) nil)))
           (xa-fs-hl-pick-multi (cdr ks) lca-m cnt-m valtbl (cdr fr) (put target-m k lca)
             (put km k vn) (put pins-m lca (cons mi prev))))))))

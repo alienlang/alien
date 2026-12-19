@@ -2266,8 +2266,7 @@
            (rnm (if (and (equal op "l.val.bits") (fx= (xa-list-len as) 1) (eq (xa-air-v-op-tag (nth 0 as)) 'var))
                   (get pmap (xa-air-v-op-arg1 (nth 0 as))) nil))
            (nins (if (null rnm) ins
-                   (xa-air-mk-inst (xa-air-inst-dsts ins) "l.shl" (list (xa-air-vop rnm) (xa-air-iop 3))
-                     nil (xa-air-inst-src ins) nil))))
+                   (xa-air-mki2 (xa-air-inst-dsts ins) "l.shl" (xa-air-vop rnm) (xa-air-iop 3) nil (xa-air-inst-src ins) nil))))
       (xa-air-r1-lh-rw-insts-g insts (fx+ i 1) n pmap (cons nins acc)))))
 
 (def- xa-air-r1-lh-rep-ps (ps (i i64) rmap acc)
@@ -2610,8 +2609,7 @@
                      (sm (if (and (not (null tid)) (equal (get pred-cnt tid) 1))
                            (xa-air-r1-ua-safe-blks blocks 0 nb tid idom (map)) (map))))
                 (if (not (xa-air-r1-ua-all-ok-p blocks 0 nb dn sm len-m def-m)) nil
-                  (let* ((nins (xa-air-mk-inst (xa-air-inst-dsts si) "l.add" (list (xa-air-vop x) (xa-air-iop (fxshr k8 3)))
-                                 (xa-air-inst-facts si) (xa-air-inst-src si) (xa-air-inst-attrs si)))
+                  (let* ((nins (xa-air-mki2 (xa-air-inst-dsts si) "l.add" (xa-air-vop x) (xa-air-iop (fxshr k8 3)) (xa-air-inst-facts si) (xa-air-inst-src si) (xa-air-inst-attrs si)))
                          (ni (xa-air-r1-ua-rep-insts insts 0 n dn nins nil nil)))
                     (if (not (cdr ni)) nil
                       (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (car ni) tm (xa-air-blk-attrs blk)))))))))))))
@@ -2720,8 +2718,7 @@
               (fx= (fxand (xa-air-v-op-arg1 (nth 1 as)) 7) 0))
          (let* ((tn (xa-air-opt-loop-fresh-blk (cat "_r1ut_" (number-to-string b) "_") "" i vt taken))
                 (i0 (xa-air-mk-i2 tn "i64" op (xa-air-vop s) (xa-air-iop (fxshr (xa-air-v-op-arg1 (nth 1 as)) 3))))
-                (i1 (xa-air-mk-inst ds "l.shl" (list (xa-air-vop tn) (xa-air-iop 3))
-                      (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
+                (i1 (xa-air-mki2 ds "l.shl" (xa-air-vop tn) (xa-air-iop 3) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
            (xa-air-r1-ut-rw-insts insts (fx+ i 1) n b db v s vt (put taken tn t) sub-m (cons i1 (cons i0 acc)))))
         (t (xa-air-r1-ut-rw-insts insts (fx+ i 1) n b db v s vt taken sub-m (cons ins acc)))))))
 
@@ -2943,7 +2940,7 @@
                                         (xa-air-opt-gvn-prefix i1 0 (fx- n1 1) nil)))))
          (nb1 (xa-air-mk-blk b1id (xa-air-blk-name b1) (xa-air-blk-params b1)
                 (xa-air-list-to-vec nb1-i0)
-                (xa-air-mk-term "br" (list (xa-air-vop cf-nm) (xa-air-bref0 bf-nm) (xa-air-bref0 bs-nm)) (xa-air-term-src tm1) (xa-air-term-attrs tm1))
+                (xa-air-mkt3 "br" (xa-air-vop cf-nm) (xa-air-bref0 bf-nm) (xa-air-bref0 bs-nm) (xa-air-term-src tm1) (xa-air-term-attrs tm1))
                 (xa-air-blk-attrs b1)))
          (o3 (nth 9 m3)) (dir (null (nth 6 ml1))) (nml (if dir 1 2)) (rty (if dir (str (nth 5 ml1)) "i64"))
          (nb3 (xa-air-mk-blk b3id (xa-air-blk-name b3) (xa-air-blk-params b3)
@@ -2959,7 +2956,7 @@
                (xa-air-mk-jmp (xa-air-bref bj-nm (if dir (list (xa-air-vop fld1) (xa-air-vop fld2)) (list (xa-air-vop fex1) (xa-air-vop fex2))))) nil))
          (bs (xa-air-mk-blk -1 bs-nm nil
                (xa-air-list-to-vec (list (xa-air-mk-i2 cs-nm "b1" "l.ult" (xa-air-vop x) (xa-air-vop ln))))
-               (xa-air-mk-term "br" (list (xa-air-vop cs-nm) (nth 1 tas1) (nth 2 tas1)) (xa-air-term-src tm1) (xa-air-term-attrs tm1)) (list "cold")))
+               (xa-air-mkt3 "br" (xa-air-vop cs-nm) (nth 1 tas1) (nth 2 tas1) (xa-air-term-src tm1) (xa-air-term-attrs tm1)) (list "cold")))
          (sm (put (put (map) ex1 (xa-air-vop p1j)) ex2 (xa-air-vop p2j)))
          (bj-i (let ((sl (xa-air-r1-vec-slice i3 (fx+ o3 nml) n3 nil)))
                  (if (fx= o3 0) sl (xa-air-r1-prepend-vec (list (vec-ref i3 0)) sl 0 (vec-len sl) nil))))

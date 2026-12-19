@@ -84,16 +84,16 @@
              ((mapp x)
               (let ((alist (xa-be-a64-norm-qval-map-alist (map-keys x) x nil)))
                 (xa-be-a64-norm-qval-loop
-                  (cons (list 'eval alist) (cons (list 'mkmap) rem))
+                  (xa-cl2 'eval alist (cons (list 'mkmap) rem))
                   valstk)))
              ((vecp x)
               (let ((n (vec-len x)))
                 (xa-be-a64-norm-qval-loop
-                  (xa-be-x64-norm-qval-push-vec x (fx- n 1) n (cons (list 'mkvec n) rem))
+                  (xa-be-x64-norm-qval-push-vec x (fx- n 1) n (xa-cl2 'mkvec n rem))
                   valstk)))
              ((pairp x)
               (xa-be-a64-norm-qval-loop
-                (cons (list 'eval (car x)) (cons (list 'eval (cdr x)) (cons (list 'mkcons) rem)))
+                (xa-cl2 'eval (car x) (xa-cl2 'eval (cdr x) (cons (list 'mkcons) rem)))
                 valstk))
              (t (xa-be-a64-norm-qval-loop rem (cons x valstk))))))
         ((eq tag 'mkcons)
@@ -947,21 +947,21 @@
 (def xa-be-a64-emit-imm64-onto (rd val acc)
   (cond
     ((and (>= val 0) (<= val 65535))
-     (cons (list 'movz rd val 0) acc))
+     (xa-cl4 'movz rd val 0 acc))
     ((and (< val 0) (>= val -65536))
-     (cons (list 'movn rd (fx- -1 val) 0) acc))
+     (xa-cl4 'movn rd (fx- -1 val) 0 acc))
     (t
      (let* ((cs (xa-be-a64-u64-chunks val))
             (n0 (xa-be-a64-count-eq cs 0 0))
             (nf (xa-be-a64-count-eq cs 65535 0)))
        (cond
-         ((fx= n0 4) (cons (list 'movz rd 0 0) acc))
-         ((fx= nf 4) (cons (list 'movn rd 0 0) acc))
+         ((fx= n0 4) (xa-cl4 'movz rd 0 0 acc))
+         ((fx= nf 4) (xa-cl4 'movn rd 0 0 acc))
          ((and (fx< rd 31) (fx< n0 3) (fx< nf 3))
           (let ((bm (xa-be-a64-encode-bitmask val)))
             (cond
               ((not (null bm))
-               (cons (list (if (fx= (nth 0 bm) 1) 'orr-bm 'orr-bm0) rd 31 (nth 1 bm) (nth 2 bm)) acc))
+               (xa-cl5 (if (fx= (nth 0 bm) 1) 'orr-bm 'orr-bm0) rd 31 (nth 1 bm) (nth 2 bm) acc))
               ((fx> nf n0) (xa-be-a64-emit-imm64-movk-loop rd cs 0 nil t acc))
               (t (xa-be-a64-emit-imm64-movk-loop rd cs 0 nil nil acc)))))
          ((fx> nf n0) (xa-be-a64-emit-imm64-movk-loop rd cs 0 nil t acc))
@@ -1104,41 +1104,41 @@
   (let ((bm (xa-be-a64-encode-bitmask val)))
     (if (not (null bm))
       (let ((op (if (fx= (nth 0 bm) 1) bm-op (xa-be-a64-bm0-op bm-op))))
-        (cons (list op rd rn (nth 1 bm) (nth 2 bm)) acc))
+        (xa-cl5 op rd rn (nth 1 bm) (nth 2 bm) acc))
       (->> acc
         (xa-be-a64-emit-imm64-onto tmp val)
-        (cons (list rr-op rd rn tmp))))))
+        (xa-cl4 rr-op rd rn tmp)))))
 ;; Emit `rd = rn + off` using ADD/SUB imm12, shifted imm12 (<<12), 2-step 24-bit imm, or imm64 + ADD/ADD-EXT.
 (def xa-be-a64-emit-add-off-onto (rd rn off tmp acc)
   (cond
     ((equal off 0)
-     (if (fx= rd rn) acc (cons (list 'mov-rr rd rn) acc)))
+     (if (fx= rd rn) acc (xa-cl3 'mov-rr rd rn acc)))
     ((and (> off 0) (<= off 4095))
-     (cons (list 'add-i rd rn off) acc))
+     (xa-cl4 'add-i rd rn off acc))
     ((and (< off 0) (>= off -4095))
-     (cons (list 'sub-i rd rn (- 0 off)) acc))
+     (xa-cl4 'sub-i rd rn (- 0 off) acc))
     ((and (> off 0) (<= off 16773120) (fx= (mod off 4096) 0))
-     (cons (list 'add-i12 rd rn (/ off 4096)) acc))
+     (xa-cl4 'add-i12 rd rn (/ off 4096) acc))
     ((and (< off 0) (>= off -16773120) (fx= (mod (- 0 off) 4096) 0))
-     (cons (list 'sub-i12 rd rn (/ (- 0 off) 4096)) acc))
+     (xa-cl4 'sub-i12 rd rn (/ (- 0 off) 4096) acc))
     ((and (> off 0) (<= off 16777215))
      (let ((hi (/ off 4096))
            (lo (fxand off 4095)))
        (->> acc
-         (cons (list 'add-i12 rd rn hi))
-         (cons (list 'add-i rd rd lo)))))
+         (xa-cl4 'add-i12 rd rn hi)
+         (xa-cl4 'add-i rd rd lo))))
     ((and (< off 0) (>= off -16777215))
      (let* ((a (- 0 off))
             (hi (/ a 4096))
             (lo (fxand a 4095)))
        (->> acc
-         (cons (list 'sub-i12 rd rn hi))
-         (cons (list 'sub-i rd rd lo)))))
+         (xa-cl4 'sub-i12 rd rn hi)
+         (xa-cl4 'sub-i rd rd lo))))
     (t
      (let ((treg (if (or (fx= rd rn) (fx= rd 31)) tmp rd)))
        (->> acc
          (xa-be-a64-emit-imm64-onto treg off)
-         (cons (list (if (or (fx= rd 31) (fx= rn 31)) 'add-ext 'add-r) rd rn treg)))))))
+         (xa-cl4 (if (or (fx= rd 31) (fx= rn 31)) 'add-ext 'add-r) rd rn treg))))))
 ;; Smart load/store with arbitrary offset:
 ;; `width-kind`: 'x 'w 'sw 'h 'sh 'b 'sb 'd 's 'q
 ;; Map a width-kind symbol (`x/w/sw/h/sh/b/sb/d/s/q`) to its unscaled LDUR* mnemonic.
@@ -1187,9 +1187,9 @@
   (let ((scale (xa-be-a64-wk-scale wk)))
     (cond
       ((and (>= off -256) (<= off 255))
-       (cons (list (xa-be-a64-ld-unscaled-op wk) rt rn off) acc))
+       (xa-cl4 (xa-be-a64-ld-unscaled-op wk) rt rn off acc))
       ((and (>= off 0) (<= off (* 4095 scale)) (equal (mod off scale) 0))
-       (cons (list (xa-be-a64-ld-scaled-op wk) rt rn off) acc))
+       (xa-cl4 (xa-be-a64-ld-scaled-op wk) rt rn off acc))
       (t
        (let* ((is-fp (or (eq wk 'd) (eq wk 's) (eq wk 'q)))
               (areg (cond
@@ -1202,34 +1202,34 @@
               (cond
                 ((fx= (fxmod lo scale) 0)
                  (->> acc
-                   (cons (list 'add-i12 areg rn hi))
-                   (cons (list (xa-be-a64-ld-scaled-op wk) rt areg lo))))
+                   (xa-cl4 'add-i12 areg rn hi)
+                   (xa-cl4 (xa-be-a64-ld-scaled-op wk) rt areg lo)))
                 ((fx<= lo 255)
                  (->> acc
-                   (cons (list 'add-i12 areg rn hi))
-                   (cons (list (xa-be-a64-ld-unscaled-op wk) rt areg lo))))
+                   (xa-cl4 'add-i12 areg rn hi)
+                   (xa-cl4 (xa-be-a64-ld-unscaled-op wk) rt areg lo)))
                 (t
                  (let ((acc1 (xa-be-a64-emit-add-off-onto areg rn off (if (fx= areg 17) 16 17) acc)))
-                   (cons (list (xa-be-a64-ld-scaled-op wk) rt areg 0) acc1))))))
+                   (xa-cl4 (xa-be-a64-ld-scaled-op wk) rt areg 0 acc1))))))
            ((and (< off -256) (>= off -16777215) (fx> (/ (- 0 off) 4096) 0) (fx<= (fxand (- 0 off) 4095) 256))
             (let* ((a (- 0 off))
                    (hi (/ a 4096))
                    (lo (fxand a 4095)))
               (->> acc
-                (cons (list 'sub-i12 areg rn hi))
-                (cons (list (xa-be-a64-ld-unscaled-op wk) rt areg (fx- 0 lo))))))
+                (xa-cl4 'sub-i12 areg rn hi)
+                (xa-cl4 (xa-be-a64-ld-unscaled-op wk) rt areg (fx- 0 lo)))))
            (t
             (let ((acc1 (xa-be-a64-emit-add-off-onto areg rn off (if (fx= areg 17) 16 17) acc)))
-              (cons (list (xa-be-a64-ld-scaled-op wk) rt areg 0) acc1)))))))))
+              (xa-cl4 (xa-be-a64-ld-scaled-op wk) rt areg 0 acc1)))))))))
 ;; Emit a store to `[rn + off]` using STUR/STR, 2-insn `add-i12/sub-i12 + mem` for 24-bit offsets, else addr + STR
 ;; (preserving live `rt`/`rn` and adjusting `off` by +16 if an emergency stack push is needed when `rn == sp`).
 (def xa-be-a64-emit-store-off-onto (wk rt rn off tmp-hint acc)
   (let ((scale (xa-be-a64-wk-scale wk)))
     (cond
       ((and (>= off -256) (<= off 255))
-       (cons (list (xa-be-a64-st-unscaled-op wk) rt rn off) acc))
+       (xa-cl4 (xa-be-a64-st-unscaled-op wk) rt rn off acc))
       ((and (>= off 0) (<= off (* 4095 scale)) (equal (mod off scale) 0))
-       (cons (list (xa-be-a64-st-scaled-op wk) rt rn off) acc))
+       (xa-cl4 (xa-be-a64-st-scaled-op wk) rt rn off acc))
       (t
        (let* ((is-fp (or (eq wk 'd) (eq wk 's) (eq wk 'q)))
               (cand (if (and (not is-fp) (fx= tmp-hint rt)) (if (fx= tmp-hint 17) 16 17) tmp-hint))
@@ -1242,35 +1242,35 @@
                       ((and (not (fx= rt 14)) (not (fx= rn 14))) 14)
                       (t 13))))
               (->> acc
-                (cons (list 'sub-i 31 31 16)) (cons (list 'str-x sreg 31 0))
+                (xa-cl4 'sub-i 31 31 16) (xa-cl4 'str-x sreg 31 0)
                 (xa-be-a64-emit-add-off-onto sreg rn (if (fx= rn 31) (fx+ off 16) off) sreg)
-                (cons (list (xa-be-a64-st-scaled-op wk) rt sreg 0)) (cons (list 'ldr-x sreg 31 0))
-                (cons (list 'add-i 31 31 16)))))
+                (xa-cl4 (xa-be-a64-st-scaled-op wk) rt sreg 0) (xa-cl4 'ldr-x sreg 31 0)
+                (xa-cl4 'add-i 31 31 16))))
            ((and (> off 0) (<= off 16777215))
             (let ((hi (/ off 4096))
                   (lo (fxand off 4095)))
               (cond
                 ((fx= (fxmod lo scale) 0)
                  (->> acc
-                   (cons (list 'add-i12 areg rn hi))
-                   (cons (list (xa-be-a64-st-scaled-op wk) rt areg lo))))
+                   (xa-cl4 'add-i12 areg rn hi)
+                   (xa-cl4 (xa-be-a64-st-scaled-op wk) rt areg lo)))
                 ((fx<= lo 255)
                  (->> acc
-                   (cons (list 'add-i12 areg rn hi))
-                   (cons (list (xa-be-a64-st-unscaled-op wk) rt areg lo))))
+                   (xa-cl4 'add-i12 areg rn hi)
+                   (xa-cl4 (xa-be-a64-st-unscaled-op wk) rt areg lo)))
                 (t
                  (let ((acc1 (xa-be-a64-emit-add-off-onto areg rn off (if (fx= areg 17) 16 17) acc)))
-                   (cons (list (xa-be-a64-st-scaled-op wk) rt areg 0) acc1))))))
+                   (xa-cl4 (xa-be-a64-st-scaled-op wk) rt areg 0 acc1))))))
            ((and (< off -256) (>= off -16777215) (fx> (/ (- 0 off) 4096) 0) (fx<= (fxand (- 0 off) 4095) 256))
             (let* ((a (- 0 off))
                    (hi (/ a 4096))
                    (lo (fxand a 4095)))
               (->> acc
-                (cons (list 'sub-i12 areg rn hi))
-                (cons (list (xa-be-a64-st-unscaled-op wk) rt areg (fx- 0 lo))))))
+                (xa-cl4 'sub-i12 areg rn hi)
+                (xa-cl4 (xa-be-a64-st-unscaled-op wk) rt areg (fx- 0 lo)))))
            (t
             (let ((acc1 (xa-be-a64-emit-add-off-onto areg rn off (if (fx= areg 17) 16 17) acc)))
-              (cons (list (xa-be-a64-st-scaled-op wk) rt areg 0) acc1)))))))))
+              (xa-cl4 (xa-be-a64-st-scaled-op wk) rt areg 0 acc1)))))))))
 ;;; Layout & 2-Pass AArch64 Assembler + 2-Segment Static ELF64 Emitter
 
 ;; Compute the byte padding needed to advance `pos` to the next multiple of power-of-2 `align` (or general `align`).
@@ -1349,7 +1349,7 @@
            (if (or (< delta -1048576) (>= delta 1048576))
              (let ((far-op (case op (bcond 'bcond-far) (cbz 'cbz-far) (else 'cbnz-far))))
                (xa-be-a64-widen-bcond-loop (cdr forms) (+ pos sz) vbase lbls t
-                 (cons (list far-op (nth 1 form) (nth 2 form)) acc)))
+                 (xa-cl3 far-op (nth 1 form) (nth 2 form) acc)))
              (xa-be-a64-widen-bcond-loop (cdr forms) (+ pos sz) vbase lbls changed (cons form acc)))))
         ((or (eq op 'tbz) (eq op 'tbnz))
          (let* ((tgt (xa-be-a64-lookup-lbl (nth 3 form) lbls t))
@@ -1357,7 +1357,7 @@
            (if (or (< delta -32768) (>= delta 32768))
              (let ((far-op (if (eq op 'tbz) 'tbz-far 'tbnz-far)))
                (xa-be-a64-widen-bcond-loop (cdr forms) (+ pos sz) vbase lbls t
-                 (cons (list far-op (nth 1 form) (nth 2 form) (nth 3 form)) acc)))
+                 (xa-cl4 far-op (nth 1 form) (nth 2 form) (nth 3 form) acc)))
              (xa-be-a64-widen-bcond-loop (cdr forms) (+ pos sz) vbase lbls changed (cons form acc)))))
         (t
          (xa-be-a64-widen-bcond-loop (cdr forms) (+ pos sz) vbase lbls changed (cons form acc)))))))
@@ -1926,9 +1926,7 @@
         ((and (pairp f) (eq (car f) 'adr-ldr-x) (has qs-set (nth 2 f)))
          (xa-be-a64-qs-rewrite-obj-code (cdr forms) qs-set
            (cons f
-             (cons (list 'ldp-post 29 30 31 2)
-               (cons (list 'bl "xa_qs_chk")
-                 (cons (list 'stp-pre 29 30 31 -2) acc))))))
+             (xa-cl5 'ldp-post 29 30 31 2 (xa-cl2 'bl "xa_qs_chk" (xa-cl5 'stp-pre 29 30 31 -2 acc))))))
         ((and (pairp f) (not (eq (car f) 'lbl)) (xa-be-a64-qs-ops-in-set-p (cdr f) qs-set))
          (error (cat "xa-be-a64-qs-rewrite-obj-code: unguarded static quote op: " (str (car f)))))
         (t (xa-be-a64-qs-rewrite-obj-code (cdr forms) qs-set (cons f acc)))))))
@@ -2235,7 +2233,7 @@
                (sp-off (fx+ frame-sz off))
                (sc (nth 1 mi)))
           (if (and (fx< off 0) (fx>= sp-off 0) (fx<= sp-off (fx* 4095 sc)) (fx= (fxmod sp-off sc) 0))
-            (cons (list (nth 0 mi) (nth 1 i3) 31 sp-off) (cddr (cddr (cddr xs))))
+            (xa-cl4 (nth 0 mi) (nth 1 i3) 31 sp-off (cddr (cddr (cddr xs))))
             nil))
         nil))
     nil))

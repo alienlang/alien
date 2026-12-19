@@ -133,9 +133,9 @@
            (die (if has-loc
                   (xa-dw-join (list (xa-dw-u8 5) (xa-dw-u32 (car sr)) (xa-dw-u32 ty) (xa-dw-u32 lo)))
                   (xa-dw-join (list (xa-dw-u8 6) (xa-dw-u32 (car sr)) (xa-dw-u32 ty)))))
-           (rel0 (if elf-rel (cons (list (fx+ pos 1) 10 'str (car sr)) rel) rel))
+           (rel0 (if elf-rel (xa-cl4 (fx+ pos 1) 10 'str (car sr) rel) rel))
            (rel1 (if (and elf-rel has-loc)
-                   (cons (list (fx+ pos 9) 10 'loc lo) rel0)
+                   (xa-cl4 (fx+ pos 9) 10 'loc lo rel0)
                    rel0)))
       (xa-dwo-param-dies (cdr ps) ty-map (fx+ pos (string-length die)) elf-rel (cdr sr) (cons die acc) rel1))))
 
@@ -165,9 +165,9 @@
            (rel0 (if blk-p
                    (cons (if (null mrel1) (list (fx+ pos 1) 1 'text (at v 7)) (cons (fx+ pos 1) mrel1)) rel)
                    rel))
-           (rel1 (if elf-rel (cons (list (fx+ vpos 1) 10 'str (car sr)) rel0) rel0))
+           (rel1 (if elf-rel (xa-cl4 (fx+ vpos 1) 10 'str (car sr) rel0) rel0))
            (rel2 (if (and elf-rel (not (stringp expr)))
-                   (cons (list (fx+ vpos (fx- (string-length vdie) 4)) 10 'loc (at v 4)) rel1)
+                   (xa-cl4 (fx+ vpos (fx- (string-length vdie) 4)) 10 'loc (at v 4) rel1)
                    rel1)))
       (xa-dwo-var-dies (cdr vs) ty-map (fx+ pos (string-length die)) elf-rel mrel1 (cdr sr) (cons die acc) rel2))))
 
@@ -214,13 +214,13 @@
       (if (and (null ps) (null vs) (null inls))
         (let* ((dr (xa-dw-subprogram-die f st))
                (die (car dr))
-               (r1 (if elf-rel (cons (list (fx+ pos 1) 10 'str (xa-dwo-rd die 1 4)) r0) r0)))
+               (r1 (if elf-rel (xa-cl4 (fx+ pos 1) 10 'str (xa-dwo-rd die 1 4) r0) r0)))
           (xa-dwo-dies (cdr fs) pm vm inlm ty-map abs-map (fx+ pos (string-length die)) mrel1 (cdr dr) (cons die parts) r1))
         (let* ((sr (xa-dw-strtab-add (at f 2) st))
                (hdr (xa-dw-join (list (xa-dw-u8 4) (xa-dw-u32 (car sr)) (xa-dw-uleb (at f 4)) (xa-dw-uleb (at f 5))
                                       (xa-dw-u64 (at f 0)) (xa-dw-u32 (fx- (at f 1) (at f 0)))
                                       (xa-dw-u8 1) (xa-dw-u8 156))))
-               (r1 (if elf-rel (cons (list (fx+ pos 1) 10 'str (car sr)) r0) r0))
+               (r1 (if elf-rel (xa-cl4 (fx+ pos 1) 10 'str (car sr) r0) r0))
                (p1 (fx+ pos (string-length hdr)))
                (pr (if (null ps) (vec "" (cdr sr) r1) (xa-dwo-param-dies ps ty-map p1 elf-rel (cdr sr) nil r1)))
                (p2 (fx+ p1 (string-length (at pr 0))))
@@ -296,7 +296,7 @@
     (t
      (let* ((f (car fs))
             (row (xa-dw-line-row f st))
-            (rel1 (if (null st) (cons (list (fx+ pos 3) 1 'text (at f 0)) rel) rel))
+            (rel1 (if (null st) (xa-cl4 (fx+ pos 3) 1 'text (at f 0) rel) rel))
             (pos1 (fx+ pos (string-length row)))
             (st1 (list (at f 0) (at f 4) (at f 5) (at f 1)))
             (sr (if (null ss)
@@ -318,11 +318,11 @@
 ;; One `.debug_aranges` set at offset `base` for the CU at `.debug_info` offset `cu-off`: `(bytes . relocs)`.
 (def xa-dwo-aranges (runs cu-off base)
   (cons (xa-dw-aranges runs cu-off)
-        (cons (list (fx+ base 6) 10 'info cu-off) (xa-dwo-aranges-rel runs (fx+ base 16) nil))))
+        (xa-cl4 (fx+ base 6) 10 'info cu-off (xa-dwo-aranges-rel runs (fx+ base 16) nil))))
 
 ;; `.text` relocations of the aranges tuple addresses from offset `pos`.
 (def- xa-dwo-aranges-rel (runs pos acc)
-  (if (null runs) acc (xa-dwo-aranges-rel (cdr runs) (fx+ pos 16) (cons (list pos 1 'text (car (car runs))) acc))))
+  (if (null runs) acc (xa-dwo-aranges-rel (cdr runs) (fx+ pos 16) (xa-cl4 pos 1 'text (car (car runs)) acc))))
 
 ;; Relocations of `.debug_frame` from the builder's `(field-offset . code-offset)` list: each FDE's CIE pointer
 ;; (into `.debug_frame`) and initial location (into `.text`).
@@ -330,7 +330,7 @@
   (if (null locs)
     acc
     (let ((l (car locs)))
-      (xa-dwo-frame-rel (cdr locs) (cons (list (fx- (car l) 4) 10 'frame 0) (cons (list (car l) 1 'text (cdr l)) acc))))))
+      (xa-dwo-frame-rel (cdr locs) (xa-cl4 (fx- (car l) 4) 10 'frame 0 (xa-cl4 (car l) 1 'text (cdr l) acc))))))
 
 ;; The DWARF sections of the program CU (`ufs`, `usrcs`, `comp-dir`) and the runtime CU (`rfs`, `rsrcs`,
 ;; `rt-comp-dir`) with their relocations: `#(info info-rel line line-rel ranges aranges aranges-rel)`.
@@ -880,7 +880,7 @@
            (rn (get rmap i))
            (nm (if (null rn) (at s 0) rn)))
       (xa-dwo-m-syms-to-list (cdr syms) (fx+ i 1) rmap
-        (cons (list nm (at s 1) (at s 2) (at s 3) (at s 4)) acc)))))
+        (xa-cl5 nm (at s 1) (at s 2) (at s 3) (at s 4) acc)))))
 
 ;; Sort and serialize a Mach-O relocation list `(r_address . r_word1)` into `(count . flat-bytes)`.
 (def- xa-dwo-m-enc-rel (rels)
@@ -1179,7 +1179,7 @@
     (reverse acc)
     (let* ((off (car ks))
            (nxt (if (null (cdr ks)) text-len (cadr ks))))
-      (xa-dwo-eh-only-funcs (cdr ks) text-len (cons (list off (fx- nxt off) 0) acc)))))
+      (xa-dwo-eh-only-funcs (cdr ks) text-len (xa-cl3 off (fx- nxt off) 0 acc)))))
 
 ;; Encode `.rela.eh_frame` entries against original `.symtab` symbol 1 (`.text` when target is `'text`) or an explicit symbol index.
 (def- xa-dwo-eh-only-rela (rels acc a64)

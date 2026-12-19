@@ -2813,7 +2813,7 @@
                                   (list
                                     (xa-air-mk-inst (list (list cn1 (car (xa-air-fn-rets fn)))) "h.const"
                                       (xa-air-inst-args c-ins) nil (xa-air-inst-src c-ins) nil))
-                                  (xa-air-mk-term "ret" (list (xa-air-vop cn1)) nil nil) nil))))
+                                  (xa-air-mkt1 "ret" (xa-air-vop cn1) nil nil) nil))))
                           (lh-ent
                             (xa-air-mk-blkl lh-nm lh-ps nil
                               (xa-air-mk-jmp (xa-air-bref (cat gh-nm lh-sfx) (xa-air-rgp-sub-ops init-args pmap nil))) nil)))

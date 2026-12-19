@@ -2424,9 +2424,8 @@
         (let* ((orig-nm (xa-air-v-param-name p))
                (f1 (xa-air-ipa-fresh "rmv_p" vt taken)) (f2 (xa-air-ipa-fresh "rmv_ps" vt (cdr f1)))
                (np (list (car f1) "i64" (list (list "range" -1152921504606846976 1152921504606846975))))
-               (sh-i (xa-air-mk-inst (list (list (car f2) "i64")) "l.shl" (list (list 'var (car f1)) (list 'imm-i 3)) nil nil nil))
-               (fx-i (xa-air-mk-inst (list (list orig-nm "val")) "l.fix.word"
-                       (list (list 'var (car f2))) (list "fix") nil (list (list "tag0" t)))))
+               (sh-i (xa-air-mki2 (list (list (car f2) "i64")) "l.shl" (list 'var (car f1)) (list 'imm-i 3) nil nil nil))
+               (fx-i (xa-air-mki1 (list (list orig-nm "val")) "l.fix.word" (list 'var (car f2)) (list "fix") nil (list (list "tag0" t)))))
           (xa-air-rmv-rw-entry-ps (cdr params) (fx+ pi 1) pmask vt (cdr f2) (cons np nps) (cons fx-i (cons sh-i pre-rev))))))))
 
 ;; Unbox call/tailcall argument list `args` at indices set in `pmask`, returning `(nargs insts-rev taken)`.

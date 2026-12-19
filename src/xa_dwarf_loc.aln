@@ -785,7 +785,7 @@
            (na (cond
                  ((and (not (null nh)) (equal nh ch) (fx= ce rel) (not tgt-p)) (vec ch cs nxt rs))
                  (t
-                  (let ((rs1 (if (and (not (null ch)) (fx< cs ce)) (cons (list cs ce ch) rs) rs)))
+                  (let ((rs1 (if (and (not (null ch)) (fx< cs ce)) (xa-cl3 cs ce ch rs) rs)))
                     (if (null nh) (vec nil 0 0 rs1) (vec nh rel nxt rs1)))))))
       (xa-dwl-emit-step (cdr accs) (if (null ps) nil (cdr ps)) rel nxt tgt-p a64 (cons na out)))))
 
@@ -799,7 +799,7 @@
     (reverse out)
     (let* ((a (car accs))
            (rs (if (and (not (null (at a 0))) (fx< (at a 1) (at a 2)))
-                 (cons (list (at a 1) (at a 2) (at a 0)) (at a 3))
+                 (xa-cl3 (at a 1) (at a 2) (at a 0) (at a 3))
                  (at a 3))))
       (xa-dwl-emit-finish (cdr accs) (cons (reverse rs) out)))))
 
@@ -1578,12 +1578,12 @@
           (pt1 (if (pairp ptys) (cdr ptys) nil)))
       (if (null rs)
         (xa-dwl-fn-params-rel (cdr names) pt1 (if (pairp ranges) (cdr ranges) nil) base pos loc rels
-          (cons (list (car names) nil tk) acc) a64 rel1)
+          (xa-cl3 (car names) nil tk acc) a64 rel1)
         (let* ((ptr-p (xa-dwl-ptr-type-p tk))
                (ll (xa-dwl-loclist rs base nil a64 ptr-p))
                (pr (xa-dwl-param-loc-rels rs pos rel1 a64 ptr-p rels)))
           (xa-dwl-fn-params-rel (cdr names) pt1 (cdr ranges) base (fx+ pos (string-length ll)) (cons ll loc) pr
-            (cons (list (car names) pos tk) acc) a64 rel1))))))
+            (xa-cl3 (car names) pos tk acc) a64 rel1))))))
 
 ;; Compute both formal parameters and local variables for all user records `fs`:
 ;; returns `#(param-map var-map debug-loc-bytes loc-rels)`.

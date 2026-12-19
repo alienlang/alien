@@ -181,13 +181,13 @@
          ;; Initialize 64-bucket Darwin futex parking table
          (a2 (->> a1
                (xa-rev-prepend '((bl "rt_pal_futex_table_init") (cmp-i 0 0)))
-               (cons (list 'bcond "lt" fail-lbl))))
+               (xa-cl3 'bcond "lt" fail-lbl)))
          ;; Allocate 128 KiB TC via _mmap(0, 131072, PROT_RW=3, MAP_PRIVATE|MAP_ANON=0x1002, -1, 0)
          (a3 (->> a2
                (cons '(movz 0 0 0))
                (xa-be-a64-emit-imm64-onto 1 131072)
                (xa-rev-prepend '((movz 2 3 0) (movz 3 4098 0) (movn 4 0 0) (movz 5 0 0) (bl "mmap") (cmn-i 0 1)))
-               (cons (list 'bcond "eq" fail-lbl))
+               (xa-cl3 'bcond "eq" fail-lbl)
                (xa-rev-prepend '((mov-rr 28 0) (str-x 28 28 0)))))
          ;; Compute thread stack limit via _pthread_get_stackaddr_np / _pthread_get_stacksize_np + 64 KiB
          (a4 (->> a3
@@ -208,17 +208,17 @@
                ;; Ignore SIGPIPE like the Linux _start (sys-exec stdin writes to an exited child return EPIPE)
                (xa-rev-prepend '((bl "rt_sigaction_ign_pipe") (bl "xa_init_program") (bl "rt_freeze_const_globals")))))
          (a5b (if (and (stringp entry-fn-lbl) (fx> (len entry-fn-lbl) 0))
-                (cons (list 'bl entry-fn-lbl) a5)
+                (xa-cl2 'bl entry-fn-lbl a5)
                 (cons '(movz 0 0 0) a5)))
          (a5c (->> a5b
                ;; Unbox fixnum exit code if tag==0, else 0
                (xa-rev-prepend '((tst-bm 0 0 2) (sbfm 16 0 3 63) (movz 17 0 0) (csel 0 16 17 "eq")))
-               (cons (list 'b done-lbl))))
+               (xa-cl2 'b done-lbl)))
          ;; Failure exit returns 1 in w0; common epilogue restores x19..x30 and returns
          (a6 (->> a5c
-               (cons (list 'lbl fail-lbl))
+               (xa-cl2 'lbl fail-lbl)
                (cons '(movz 0 1 0))
-               (cons (list 'lbl done-lbl))
+               (xa-cl2 'lbl done-lbl)
                (xa-be-a64-tramp-load-regs 'x saved-regs)
                (xa-be-a64-emit-add-off-onto 31 31 frame-sz 17)
                (cons '(ret)))))
@@ -240,7 +240,7 @@
                (xa-rev-prepend '((mov-rr 19 0) (mov-rr 20 1) (mov-rr 0 2) (bl "a64_detect_cpu_features")))
                (xa-be-a64-emit-imm64-onto 0 131072)
                (xa-rev-prepend '((bl "rt_pal_mmap_anon_raw") (cmp-i 0 0)))
-               (cons (list 'bcond "le" fail-lbl))
+               (xa-cl3 'bcond "le" fail-lbl)
                (xa-rev-prepend '((mov-rr 28 0) (str-x 28 28 0) (bl "rt_pal_stack_limit_raw")))
                (xa-be-a64-emit-store-off-onto 'x 0 28 504 17)
                (xa-rev-prepend '((mov-rr 0 19) (mov-rr 1 20)))
@@ -253,14 +253,14 @@
                (xa-be-a64-emit-add-off-onto 29 31 16 17)
                (xa-rev-prepend '((str-x 31 29 0) (stur-x 31 29 -8) (bl "xa_init_program") (bl "rt_freeze_const_globals")))))
          (a2 (if (and (stringp entry-fn-lbl) (fx> (len entry-fn-lbl) 0))
-               (cons (list 'bl entry-fn-lbl) a1)
+               (xa-cl2 'bl entry-fn-lbl a1)
                (cons '(movz 0 0 0) a1)))
          (a3 (->> a2
                (xa-rev-prepend '((tst-bm 0 0 2) (sbfm 16 0 3 63) (movz 17 0 0) (csel 0 16 17 "eq")))
-               (cons (list 'b done-lbl))
-               (cons (list 'lbl fail-lbl))
+               (xa-cl2 'b done-lbl)
+               (xa-cl2 'lbl fail-lbl)
                (cons '(movz 0 1 0))
-               (cons (list 'lbl done-lbl))
+               (xa-cl2 'lbl done-lbl)
                (xa-be-a64-tramp-load-regs 'x saved-regs)
                (xa-be-a64-emit-add-off-onto 31 31 frame-sz 17)
                (cons '(ret)))))
@@ -293,7 +293,7 @@
 ;; `xa-be-a64-compile-fns-packed-loop-sv` threading no-heap-regs facts `nhr` (see `xa-be-a64-nhr-resolve`).
 (def- xa-be-a64-compile-fns-packed-loop-nhr (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sst sv-m nhr)
   (if (null funcs)
-    (xa-air-ok (list (xa-be-a64-stream-finish-chunk sst) cmod))
+    (xa-air-ok2 (xa-be-a64-stream-finish-chunk sst) cmod)
     (let ((res (xa-be-a64-compile-fn-with-tgt-sv-nhr (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr)))
       (if (xa-air-err-p res)
         res
@@ -313,7 +313,7 @@
 ;; Compile `funcs` to IRs under `-Os` (collecting ISR labels), outline repeated epilogues, and stream into `sst`.
 (def- xa-be-a64-compile-fns-os-ir-loop (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr irs-acc isr-m)
   (if (null funcs)
-    (xa-air-ok (list (reverse irs-acc) cmod isr-m))
+    (xa-air-ok3 (reverse irs-acc) cmod isr-m)
     (let* ((fn (car funcs))
            (res (xa-be-a64-compile-fn-with-tgt-sv-nhr fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr)))
       (if (xa-air-err-p res)
@@ -348,15 +348,13 @@
                  (ep (xa-be-a64-outline-epilogues-pair (nth 0 pl) nil (nth 2 pl) pfx))
                  (sst1 (xa-be-a64-stream-irs-loop (nth 0 ep) (xa-be-a64-stream-new 0 nil)))
                  (sst2 (if (null (nth 2 ep)) sst1 (xa-be-a64-stream-add-fn-ir (nth 2 ep) 0 sst1))))
-            (xa-air-ok (list (xa-be-a64-stream-finish-chunk sst2) (nth 1 pl))))))
+            (xa-air-ok2 (xa-be-a64-stream-finish-chunk sst2) (nth 1 pl)))))
       (xa-be-a64-compile-fns-packed-loop-nhr chunk-funcs fn-lbl-map data-map m0 fast-ra-p check-p
         (xa-air-ra-target-a64) (xa-be-a64-stream-new 0 nil) sv-m nhr))))
 ;; Merge parallel-assembled packed code chunks and intern tables in deterministic worker order.
 (def xa-be-a64-par-merge-packed-res (res-vec idx nchunks cmod new-id chunks-rev syms symord strs strord bigs bigord quos data)
   (if (fx>= idx nchunks)
-    (xa-air-ok
-      (list (reverse chunks-rev)
-            (xa-be-a64-cmod-merge-final cmod new-id syms symord strs strord bigs bigord quos data)))
+    (xa-air-ok2 (reverse chunks-rev) (xa-be-a64-cmod-merge-final cmod new-id syms symord strs strord bigs bigord quos data))
     (let ((cr (at res-vec idx)))
       (if (xa-air-err-p cr)
         cr
@@ -396,12 +394,12 @@
                             (ep (xa-be-a64-outline-epilogues-pair (nth 0 pl) nil (nth 2 pl) pfx))
                             (sst1 (xa-be-a64-stream-irs-loop (nth 0 ep) (xa-be-a64-stream-new 0 nil)))
                             (sst2 (if (null (nth 2 ep)) sst1 (xa-be-a64-stream-add-fn-ir (nth 2 ep) 0 sst1))))
-                       (xa-air-ok (list (xa-be-a64-stream-finish-chunk sst2) (nth 1 pl))))))
+                       (xa-air-ok2 (xa-be-a64-stream-finish-chunk sst2) (nth 1 pl)))))
                  (xa-be-a64-compile-fns-packed-loop-nhr funcs fn-lbl-map data-map cmod fast-ra-p check-p
                    (xa-air-ra-target-a64) (xa-be-a64-stream-new 0 nil) sv-m nhr))))
         (if (xa-air-err-p r)
           r
-          (xa-air-ok (list (list (nth 0 (cdr r))) (nth 1 (cdr r))))))
+          (xa-air-ok2 (list (nth 0 (cdr r))) (nth 1 (cdr r)))))
       (let* ((nworkers 8)
              (q (/ nfuncs nworkers))
              (r (mod nfuncs nworkers))
@@ -491,7 +489,7 @@
                      (ep (xa-be-a64-outline-epilogues-pair (nth 0 pl) nil (nth 2 pl) pfx))
                      (sst1 (xa-be-a64-stream-irs-loop (nth 0 ep) (xa-be-a64-stream-new 0 nil)))
                      (sst2 (if (null (nth 2 ep)) sst1 (xa-be-a64-stream-add-fn-ir (nth 2 ep) 0 sst1))))
-                (xa-air-ok (list (xa-be-a64-stream-finish-chunk sst2) (nth 1 pl))))))
+                (xa-air-ok2 (xa-be-a64-stream-finish-chunk sst2) (nth 1 pl)))))
           (xa-be-a64-compile-fns-packed-loop-sv fns rt-lbls (nth 4 task) cm (nth 5 task) nil
             (xa-air-ra-target-a64) (xa-be-a64-stream-new 0 nil) sv-m)))
       nil)))
@@ -995,7 +993,7 @@
                 (hit (xa-be-a64-epi-match-longest units (fx+ keep-len 1) chosen-m nil)))
            (if (null hit)
              (xa-be-a64-epi-rw-ir r1 nil 0 chosen-m (cons ins (xa-be-a64-epi-flush-rev (reverse keep-rev) acc0)))
-             (xa-be-a64-epi-rw-ir r1 nil 0 chosen-m (cons (list 'b (cdr hit)) (xa-append-fast (car hit) acc0))))))
+             (xa-be-a64-epi-rw-ir r1 nil 0 chosen-m (xa-cl2 'b (cdr hit) (xa-append-fast (car hit) acc0))))))
         ((and (pairp r1) (xa-be-a64-epi-pair-ok-p ins (car r1)))
          (xa-be-a64-epi-rw-ir (cdr r1) (cons (cons 2 (list ins (car r1))) urev) (fx+ ilen 2) chosen-m acc))
         ((xa-be-a64-epi-ins1-ok-p ins)
@@ -1017,7 +1015,7 @@
   (if (null hs)
     (reverse acc)
     (let ((h (car hs)))
-      (xa-be-a64-epi-emit-helpers (cdr hs) (xa-rev-prepend (cdr h) (cons (list 'lbl (car h)) acc))))))
+      (xa-be-a64-epi-emit-helpers (cdr hs) (xa-rev-prepend (cdr h) (xa-cl2 'lbl (car h) acc))))))
 ;; Outline repeated AArch64 `-Os` return-epilogue sequences (`len >= 3`, `count >= 3`) AND repeated `-Os` function
 ;; prologues (exact `len >= 5` + parameterized `(N, C)`/`(N)`) across `(irs-a, irs-b)`, skipping `skip-m`.
 ;; Epilogue helpers come first (`__xa_a64_epi_0...`), followed by prologue helpers (`__xa_a64_pro_...`).
@@ -1116,7 +1114,7 @@
            (cpos (nth 0 ch))
            (mr (xa-be-a64-obj-merge-sdefs (nth 3 ch) pos lbls seen tdefs-acc)))
       (xa-be-a64-obj-place-chunks (cdr chunks) (fx+ pos cpos) (nth 0 mr) (nth 1 mr) (nth 2 mr)
-        (cons (list (nth 1 ch) (nth 2 ch) pos) rev-placed)))))
+        (xa-cl3 (nth 1 ch) (nth 2 ch) pos rev-placed)))))
 ;; Register a synthetic local `.Lxa_blk_c<off>` symbol for chunk-internal `-off` adrp targets, returning `(sym syn-m syn-defs)`.
 (def- xa-be-a64-obj-syn-sym ((abs-off i64) syn-m syn-defs)
   (let ((sym (cat ".Lxa_blk_c" (str abs-off))))
@@ -1558,11 +1556,10 @@
            (nir (cond
                   ((null p) ir)
                   ((and (not (null (nth 0 p))) (has chosen1 (nth 0 p)))
-                   (cons (car ir) (cons '(mov-rr 15 30) (cons (list 'bl (get chosen1 (nth 0 p))) (nth 1 p)))))
+                   (cons (car ir) (cons '(mov-rr 15 30) (xa-cl2 'bl (get chosen1 (nth 0 p)) (nth 1 p)))))
                   ((and (not (null (nth 2 p))) (has chosen2 (cons (nth 2 p) (nth 3 p))))
                    (let* ((kind (nth 2 p)) (lbl (get chosen2 (cons kind (nth 3 p)))) (tail (nth 6 p)))
-                     (cons (car ir) (cons '(mov-rr 15 30) (cons (list 'movz 12 (nth 4 p) 0)
-                       (if (eq kind 'nc) (cons (list 'movz 13 (nth 5 p) 0) (cons (list 'bl lbl) tail)) (cons (list 'bl lbl) tail)))))))
+                     (cons (car ir) (cons '(mov-rr 15 30) (xa-cl4 'movz 12 (nth 4 p) 0 (if (eq kind 'nc) (xa-cl4 'movz 13 (nth 5 p) 0 (xa-cl2 'bl lbl tail)) (xa-cl2 'bl lbl tail)))))))
                   (t ir))))
       (xa-be-a64-pro-rw-irs (cdr irs) (cdr parsed) chosen1 chosen2 (cons nir acc)))))
 ;; Outline repeated `-Os` function prologues across `(irs-a, irs-b)` into shared `__xa_a64_pro_*` helpers.
@@ -1588,9 +1585,9 @@
         ((and (equal i0 '(stp-pre 29 30 31 -2)) (pairp r1) (equal (car r1) '(mov-rr 29 31))
               (pairp (cdr r1)) (eq (car (cadr r1)) 'bl) (stringp (cadr (cadr r1))) (xa-set-has (cadr (cadr r1)) al)
               (pairp (cddr r1)) (equal (car (cddr r1)) '(brk 0)))
-         (xa-be-a64-fold-lib-os-traps-fn (cdr (cddr r1)) (cons (list 'b (cadr (cadr r1))) acc)))
+         (xa-be-a64-fold-lib-os-traps-fn (cdr (cddr r1)) (xa-cl2 'b (cadr (cadr r1)) acc)))
         ((and (eq (car i0) 'bl) (stringp (cadr i0)) (xa-set-has (cadr i0) al) (pairp r1) (equal (car r1) '(brk 0)))
-         (xa-be-a64-fold-lib-os-traps-fn (cdr r1) (cons (list 'b (cadr i0)) acc)))
+         (xa-be-a64-fold-lib-os-traps-fn (cdr r1) (xa-cl2 'b (cadr i0) acc)))
         (t (xa-be-a64-fold-lib-os-traps-fn r1 (cons i0 acc)))))))
 ;; Fold `rt_err_*` cold trap stubs across `--lib -Os` IR lists.
 (def xa-be-a64-fold-lib-os-traps (irs acc)

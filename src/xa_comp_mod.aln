@@ -1519,10 +1519,6 @@
                      (xa-emit-exports-term-onto d11))))
          (reverse (xa-emit-user-data-globals mod2 (if (xa-sb-has-p "xa_prof_table" live-m) (xa-emit-data-prof-table mod2 d12) d12))))))))
 
-;; Build function-shaken user `.data` keeping `BTBL2` backtrace metadata enabled.
-(def- xa-build-user-data-shaken-fns (mod live-m kept-fns kept-flbls)
-  (xa-build-user-data-shaken-fns-opts mod live-m kept-fns kept-flbls t))
-
 ;; Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced.
 (def xa-build-user-data-shaken (mod live-m)
   (if (or (null live-m) (xa-sb-has-p "xa_exports_table" live-m))
@@ -2567,14 +2563,14 @@
              (gblk (xa-air-mk-blk -1 gnm (nth 0 cp) (nth 0 ci) gtm nil))
              (hd (xa-air-pcall-build-hoisted hs inv-hp nil (map)))
              (hblk-new (xa-air-mk-blk -1 hnm nil (car hd)
-                         (xa-air-mk-term "jump" (list (list 'blk-ref (xa-air-blk-name hblk) inits)) nil nil) nil))
+                         (xa-air-mkt1 "jump" (list 'blk-ref (xa-air-blk-name hblk) inits) nil nil) nil))
              (eblk-new (if (not e-uses-hp) nil
                          (let ((ce (xa-air-pcall-clone-insts eiv 0 (vec-len eiv) vt (nth 2 ci) gsub nil)))
                            (xa-air-mk-blk -1 enm nil (nth 0 ce) (xa-air-opt-subst-term etm (nth 1 ce)) nil))))
              (pblk0 (vec-ref blocks pre))
              (pblk1 (xa-air-mk-blk (xa-air-blk-id pblk0) (xa-air-blk-name pblk0) (xa-air-blk-params pblk0)
                       (xa-air-blk-insts pblk0)
-                      (xa-air-mk-term "jump" (list (list 'blk-ref gnm inits)) (xa-air-term-src (xa-air-blk-term pblk0)) nil)
+                      (xa-air-mkt1 "jump" (list 'blk-ref gnm inits) (xa-air-term-src (xa-air-blk-term pblk0)) nil)
                       (xa-air-blk-attrs pblk0)))
              (bblk0 (vec-ref blocks bid))
              (bblk1 (xa-air-mk-blk (xa-air-blk-id bblk0) (xa-air-blk-name bblk0) (xa-air-blk-params bblk0)

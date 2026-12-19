@@ -2885,8 +2885,6 @@
   (let* ((r1 (xa-air-m4b-opt-l-fn-pre-on fn0 on-p))
          (r2 (xa-air-m4b-opt-l-fn-post-ro-lp-on (xa-on-v r1 on-p) nil lpres on-p)))
     (xa-on-ret (xa-on-v r2 on-p) (xa-on-cat (xa-on-e r1 on-p) (xa-on-e r2 on-p)) on-p)))
-;; Prescanned bit-identical M4b twin of `xa-air-opt-l-fn`.
-(def- xa-air-m4b-opt-l-fn (fn0) (xa-air-m4b-opt-l-fn-lp-on fn0 nil nil))
 ;;; ============================================================================
 ;;; Demanded-Lo32 `trunc32(sar3(...))` Shift Elimination & Proven-i32 Range Elision
 ;;; ============================================================================
