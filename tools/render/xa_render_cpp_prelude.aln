@@ -927,9 +927,9 @@
       (let* ((prev-ok (or (fx= hit 0) (not (xar-is-alnum-or-under (at body (fx- hit 1))))))
              (end (xar-cpp-scan-ident-end body (fx+ hit 3) n))
              (next-ok (and (fx< end n) (let ((c (at body end))) (or (fx= c 40) (fx= c 60)))))
-             (acc2 (if (and prev-ok next-ok)
+             (acc2 (if prev-ok
                      (let ((tok (sub body hit end)))
-                       (if (has hset tok) (put acc tok t) acc))
+                       (if (and (has hset tok) (or next-ok (xar-fpx-helper-name-p tok))) (put acc tok t) acc))
                      acc)))
         (xar-cpp-scan-al-loop body end n hset acc2)))))
 
@@ -953,6 +953,7 @@
     ("al_f64_floor" "inline double al_f64_floor(double x) { return std::floor(x); }\n")
     ("al_f64_ceil" "inline double al_f64_ceil(double x) { return std::ceil(x); }\n")
     ("al_f64_trunc" "inline double al_f64_trunc(double x) { return std::trunc(x); }\n")
+    ("al_f32_round" "inline double al_f32_round(double x) { return static_cast<double>(static_cast<float>(x)); }\n")
     ("al_f32_fma"
       "inline double al_f32_fma(double a, double b, double c) {\n"
       "  return std::fma(static_cast<float>(a), static_cast<float>(b), static_cast<float>(c));\n}\n")

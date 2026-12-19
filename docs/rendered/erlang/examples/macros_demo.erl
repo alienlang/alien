@@ -518,6 +518,9 @@ al_len(B) when is_binary(B) -> byte_size(B).
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].
 
+al_str({'$al_nf', pos_inf}) -> "inf";
+al_str({'$al_nf', neg_inf}) -> "-inf";
+al_str({'$al_nf', nan}) -> "nan";
 al_str(X) when is_integer(X) -> integer_to_list(X);
 al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);

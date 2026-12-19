@@ -1744,7 +1744,7 @@
   (and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
        (let ((rtn (str (xa-air-v-op-arg1 (car args)))))
          (or (equal rtn "rt_b_f64_add") (equal rtn "rt_b_f64_sub") (equal rtn "rt_b_f64_mul")
-             (equal rtn "rt_b_f64_div") (equal rtn "rt_b_f64_sqrt") (equal rtn "rt_b_f64_floor") (equal rtn "rt_b_f64_ceil") (equal rtn "rt_b_f64_trunc")
+             (equal rtn "rt_b_f64_div") (equal rtn "rt_b_f64_sqrt") (equal rtn "rt_b_f64_floor") (equal rtn "rt_b_f64_ceil") (equal rtn "rt_b_f64_trunc") (equal rtn "rt_b_f32_round")
              (equal rtn "rt_b_f64_vec_ref") (equal rtn "rt_b_f32_vec_ref")))))
 
 ;; True when `call.rt` callee `rtn` is guaranteed to return a boxed `f64` value (may alias its input, e.g. `rt_b_f64`).
@@ -1761,7 +1761,7 @@
            (let ((rtn (str (xa-air-v-op-arg1 (car args)))))
              (and (fx>= (len rtn) 11) (string-eq-at rtn 0 "rt_b_f")
                   (xa-set-has rtn
-                    " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_to_int rt_b_f64_vec_set rt_b_f32_vec_set "))))))
+                    " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f32_round rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_to_int rt_b_f64_vec_set rt_b_f32_vec_set "))))))
 
 ;; Record every variable referenced in operand list `ops` (including inside `blk-ref` and `sw-arm`) into `esc`.
 (def- xa-air-m4b-mark-ops (ops esc)
@@ -2261,7 +2261,7 @@
                    (and (equal dop "call.rt")
                         (let ((a0 (xa-air-m4b-o1-def-a0 ve blocks)))
                           (and (eq (xa-air-v-op-tag a0) 'imm-sym)
-                               (xa-set-has (str (xa-air-v-op-arg1 a0)) " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc "))))))))))
+                               (xa-set-has (str (xa-air-v-op-arg1 a0)) " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f32_round "))))))))))
 
 ;; True when every operand in `args` is proven `i64`/`fix` (or `f64`/`imm-f` when `allow-f64`) via `vt` and `blocks`.
 (def- xa-air-m4b-o1-args-num-p (args vt blocks allow-f64)
@@ -2287,7 +2287,7 @@
                  ((and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
                   (let ((cn (str (xa-air-v-op-arg1 (car args)))))
                     (or (equal cn "rt_b_null") (equal cn "rt_b_eq")
-                        (and (xa-set-has cn " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq ")
+                        (and (xa-set-has cn " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f32_round rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq ")
                              (xa-air-m4b-o1-args-num-p (cdr args) vt blocks t)))))
                  (t nil))))
       (if ok (xa-air-m4b-o1-trapfree-insts-p insts (fx+ i 1) n vt blocks) nil))))

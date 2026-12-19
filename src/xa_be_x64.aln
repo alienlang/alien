@@ -174,7 +174,7 @@
 ;; `rt_b_*` arity-lookup helper for the low char buckets 'a'..'i' (handles 'a','b','c','e','f','g','h','i').
 (def- xa-be-x64-rt-fixed-arity-b-lo (rt-name c5)
   (if (and (stringp rt-name) (fx> (len rt-name) 5) (fx= (char-code-at rt-name 5) c5))
-    (xa-kv-uint rt-name " rt_b_at:2 rt_b_assoc:2 rt_b_append_file:2 rt_b_bytes_byte:1 rt_b_bytes_u32:1 rt_b_bytes_u64:1 rt_b_bytes_concat:1 rt_b_bytes_u32_at:2 rt_b_bytes_u64_at:2 rt_b_bytes_i64_at:2 rt_b_bytes_skip_ws:2 rt_b_bytes_find_non_ascii:2 rt_b_bytes_find_html_special:2 rt_b_bytes_scan_atom:2 rt_b_bytes_patch_u32:3 rt_b_bytes_write_file:3 rt_b_bytes_find_byte:3 rt_b_cons:2 rt_b_car:1 rt_b_cdr:1 rt_b_cadr:1 rt_b_cddr:1 rt_b_caar:1 rt_b_cdar:1 rt_b_char_code:1 rt_b_char_code_at:2 rt_b_cli_args:0 rt_b_eq:2 rt_b_equal:2 rt_b_elt:2 rt_b_error_str:1 rt_b_fx_add:2 rt_b_fx_sub:2 rt_b_fx_mul:2 rt_b_fx_div:2 rt_b_fx_mod:2 rt_b_fx_lt:2 rt_b_fx_gt:2 rt_b_fx_le:2 rt_b_fx_ge:2 rt_b_fx_eq:2 rt_b_fxand:2 rt_b_fxor:2 rt_b_fxxor:2 rt_b_fxshl:2 rt_b_fxshr:2 rt_b_f64_add:2 rt_b_f64_sub:2 rt_b_f64_mul:2 rt_b_f64_div:2 rt_b_f64_lt:2 rt_b_f64_gt:2 rt_b_f64_eq:2 rt_b_f64_vec_ref:2 rt_b_f64_vec_dot:2 rt_b_f64_vec_dot_u:2 rt_b_f64_vec_add:2 rt_b_f64_vec_mul:2 rt_b_f64_vec_scale:2 rt_b_f32_vec_make:2 rt_b_f32_vec_ref:2 rt_b_f32_vec_dot:2 rt_b_f32_vec_add:2 rt_b_f32_vec_scale:2 rt_b_functionp:1 rt_b_futurep:1 rt_b_f64p:1 rt_b_f64_vecp:1 rt_b_f32_vecp:1 rt_b_f64:1 rt_b_f64_i64:1 rt_b_f64_to_int:1 rt_b_f64_to_str:1 rt_b_f64_sqrt:1 rt_b_f64_floor:1 rt_b_f64_ceil:1 rt_b_f64_trunc:1 rt_b_format_sexp:1 rt_b_format_program:1 rt_b_force:1 rt_b_future:1 rt_b_f64_vec_from_list:1 rt_b_f64_vec_len:1 rt_b_f64_vec_sum:1 rt_b_f64_vec_sum_u:1 rt_b_f64_vec_scale_u:1 rt_b_f32_vec_from_list:1 rt_b_f32_vec_len:1 rt_b_f32_vec_sum:1 rt_b_f64_vec_axpy_u:2 rt_b_f64_vec_axpy:3 rt_b_f64_vec_set:3 rt_b_f32_vec_set:3 rt_b_gt:2 rt_b_ge:2 rt_b_hmac_sha256:2 rt_b_int:1 rt_b_i64_vecp:1 rt_b_i32_vecp:1 rt_b_i64_vec_from_list:1 rt_b_i64_vec_len:1 rt_b_i64_vec_sum:1 rt_b_i32_vec_from_list:1 rt_b_i32_vec_len:1 rt_b_i32_vec_sum:1 rt_b_i64_vec_make:2 rt_b_i64_vec_ref:2 rt_b_i32_vec_make:2 rt_b_i32_vec_ref:2 rt_b_i32_vec_add:2 rt_b_i32_vec_dot:2 rt_b_i64_vec_set:3 rt_b_i32_vec_set:3 ")
+    (xa-kv-uint rt-name " rt_b_at:2 rt_b_assoc:2 rt_b_append_file:2 rt_b_bytes_byte:1 rt_b_bytes_u32:1 rt_b_bytes_u64:1 rt_b_bytes_concat:1 rt_b_bytes_u32_at:2 rt_b_bytes_u64_at:2 rt_b_bytes_i64_at:2 rt_b_bytes_skip_ws:2 rt_b_bytes_find_non_ascii:2 rt_b_bytes_find_html_special:2 rt_b_bytes_scan_atom:2 rt_b_bytes_patch_u32:3 rt_b_bytes_write_file:3 rt_b_bytes_find_byte:3 rt_b_cons:2 rt_b_car:1 rt_b_cdr:1 rt_b_cadr:1 rt_b_cddr:1 rt_b_caar:1 rt_b_cdar:1 rt_b_char_code:1 rt_b_char_code_at:2 rt_b_cli_args:0 rt_b_eq:2 rt_b_equal:2 rt_b_elt:2 rt_b_error_str:1 rt_b_fx_add:2 rt_b_fx_sub:2 rt_b_fx_mul:2 rt_b_fx_div:2 rt_b_fx_mod:2 rt_b_fx_lt:2 rt_b_fx_gt:2 rt_b_fx_le:2 rt_b_fx_ge:2 rt_b_fx_eq:2 rt_b_fxand:2 rt_b_fxor:2 rt_b_fxxor:2 rt_b_fxshl:2 rt_b_fxshr:2 rt_b_f64_add:2 rt_b_f64_sub:2 rt_b_f64_mul:2 rt_b_f64_div:2 rt_b_f64_lt:2 rt_b_f64_gt:2 rt_b_f64_eq:2 rt_b_f64_vec_ref:2 rt_b_f64_vec_dot:2 rt_b_f64_vec_dot_u:2 rt_b_f64_vec_add:2 rt_b_f64_vec_mul:2 rt_b_f64_vec_scale:2 rt_b_f32_vec_make:2 rt_b_f32_vec_ref:2 rt_b_f32_vec_dot:2 rt_b_f32_vec_add:2 rt_b_f32_vec_scale:2 rt_b_functionp:1 rt_b_futurep:1 rt_b_f64p:1 rt_b_f64_vecp:1 rt_b_f32_vecp:1 rt_b_f64:1 rt_b_f64_i64:1 rt_b_f64_to_int:1 rt_b_f64_to_str:1 rt_b_f64_sqrt:1 rt_b_f64_floor:1 rt_b_f64_ceil:1 rt_b_f64_trunc:1 rt_b_f32_round:1 rt_b_format_sexp:1 rt_b_format_program:1 rt_b_force:1 rt_b_future:1 rt_b_f64_vec_from_list:1 rt_b_f64_vec_len:1 rt_b_f64_vec_sum:1 rt_b_f64_vec_sum_u:1 rt_b_f64_vec_scale_u:1 rt_b_f32_vec_from_list:1 rt_b_f32_vec_len:1 rt_b_f32_vec_sum:1 rt_b_f64_vec_axpy_u:2 rt_b_f64_vec_axpy:3 rt_b_f64_vec_set:3 rt_b_f32_vec_set:3 rt_b_gt:2 rt_b_ge:2 rt_b_hmac_sha256:2 rt_b_int:1 rt_b_i64_vecp:1 rt_b_i32_vecp:1 rt_b_i64_vec_from_list:1 rt_b_i64_vec_len:1 rt_b_i64_vec_sum:1 rt_b_i32_vec_from_list:1 rt_b_i32_vec_len:1 rt_b_i32_vec_sum:1 rt_b_i64_vec_make:2 rt_b_i64_vec_ref:2 rt_b_i32_vec_make:2 rt_b_i32_vec_ref:2 rt_b_i32_vec_add:2 rt_b_i32_vec_dot:2 rt_b_i64_vec_set:3 rt_b_i32_vec_set:3 ")
     -1))
 ;; `rt_b_*` arity-lookup helper for the high char buckets 'l'..'x' (handles 'l','m','n','p','r','s','u','v','w','x').
 (def- xa-be-x64-rt-fixed-arity-b-hi (rt-name c5)
@@ -361,8 +361,8 @@
           (if (and (fx>= n 4) (> span 0) (<= span 512) (or (<= span (+ (fx* 2 n) 8)) (and (fx>= n 40) (<= span (fx* 8 n)))))
             (list op-scrut scrut-val-p mn span arms def-bref)
             nil))))))
-;; Survey raw spill slots, SIMD reps, and high XMM/YMM (`>= 8`) usage together in one O(V) pass (`fxor` is bitwise OR,
-;; setting bit `xid + 8` in 16..23 to match `xa-be-x64-xmm-hi-unused-p`). Caches locations in reverse vreg order.
+;; Survey raw spill slots, SIMD reps, and XMM/YMM/ZMM (`0..15`) usage together in one O(V) pass (`fxor` is bitwise OR:
+;; bits 16..23 hold `8..15` via `1 << (xid + 8)` for `xa-be-x64-xmm-hi-unused-p`, bits 25..32 hold `0..7` via `1 << (xid + 25)`).
 (def- xa-be-x64-scan-raw-slots (vregs i n loc-map loc-vec simd-m max-idx has-simd xmask locs)
   (if (fx>= i n)
     (vec simd-m max-idx locs has-simd xmask)
@@ -370,19 +370,34 @@
            (simd-p (equal (xa-air-ra-vreg-rep vr) "simd"))
            (loc (if loc-vec (vec-ref loc-vec i) (get loc-map (xa-air-ra-vreg-id vr))))
            (xid (if (stringp loc) (let ((x (xa-be-x64-xmm-id loc))) (if (fx>= x 0) x (let ((y (xa-be-x64-ymm-id loc))) (if (fx>= y 0) y (xa-be-x64-zmm-id loc))))) -1))
-           (xm1 (if (fx>= xid 8) (fxor xmask (fxshl 1 (fx+ xid 8))) xmask)))
+           (xm1 (cond ((fx>= xid 8) (fxor xmask (fxshl 1 (fx+ xid 8))))
+                      ((fx>= xid 0) (fxor xmask (fxshl 1 (fx+ xid 25))))
+                      (t xmask))))
       (if (xa-air-ra-raw-slot-p loc)
         (let* ((sidx (nth 1 loc))
                (nmax (if (fx> sidx max-idx) sidx max-idx))
                (nsm (if simd-p (put simd-m sidx t) simd-m)))
           (xa-be-x64-scan-raw-slots vregs (fx+ i 1) n loc-map loc-vec nsm nmax (or has-simd simd-p) xm1 (cons loc locs)))
         (xa-be-x64-scan-raw-slots vregs (fx+ i 1) n loc-map loc-vec simd-m max-idx (or has-simd simd-p) xm1 (cons loc locs))))))
-;; Partition raw spill slot indices 0..max into 16-byte SIMD slots and 8-byte scalar slots.
-(def- xa-be-x64-split-raw-slots ((i i64) (max-idx i64) simd-m (s16-acc xa-be-x64-i64-list) (s8-acc xa-be-x64-i64-list)) -> (pair xa-be-x64-i64-list xa-be-x64-i64-list)
+;; Count cold-safepoint save-plan occurrences per `(raw-slot idx)` in `pairs` into `m`.
+(def- xa-be-x64-csp-raw-pairs (pairs m)
+  (if (null pairs) m
+    (let ((sl (nth 1 (car pairs))))
+      (xa-be-x64-csp-raw-pairs (cdr pairs)
+        (if (xa-air-ra-raw-slot-p sl)
+          (let* ((idx (nth 1 sl)) (c (get m idx))) (put m idx (if (null c) 1 (fx+ c 1))))
+          m)))))
+;; Count cold-safepoint save-plan occurrences per raw slot across `plan`.
+(def- xa-be-x64-csp-raw-cnts (plan m)
+  (if (null plan) m (xa-be-x64-csp-raw-cnts (cdr plan) (xa-be-x64-csp-raw-pairs (cdr (car plan)) m))))
+;; Partition raw spill slot indices 0..max into 16B SIMD and 8B scalar slots, placing multi-site CSP save slots first in compact `disp8`.
+(def- xa-be-x64-split-raw-slots ((i i64) (max-idx i64) simd-m csp-m (s16-acc xa-be-x64-i64-list) (s8-hot xa-be-x64-i64-list) (s8-acc xa-be-x64-i64-list)) -> (pair xa-be-x64-i64-list xa-be-x64-i64-list)
   (cond
-    ((fx> i max-idx) (cons (reverse s16-acc) (reverse s8-acc)))
-    ((has simd-m i) (xa-be-x64-split-raw-slots (fx+ i 1) max-idx simd-m (cons i s16-acc) s8-acc))
-    (t (xa-be-x64-split-raw-slots (fx+ i 1) max-idx simd-m s16-acc (cons i s8-acc)))))
+    ((fx> i max-idx) (cons (reverse s16-acc) (xa-append-fast (reverse s8-hot) (reverse s8-acc))))
+    ((has simd-m i) (xa-be-x64-split-raw-slots (fx+ i 1) max-idx simd-m csp-m (cons i s16-acc) s8-hot s8-acc))
+    ((and (not (null csp-m)) (let ((c (get csp-m i))) (and (numberp c) (fx>= c 2))))
+     (xa-be-x64-split-raw-slots (fx+ i 1) max-idx simd-m csp-m s16-acc (cons i s8-hot) s8-acc))
+    (t (xa-be-x64-split-raw-slots (fx+ i 1) max-idx simd-m csp-m s16-acc s8-hot (cons i s8-acc)))))
 ;; Assign 16-byte-aligned negative rbp offsets to each SIMD raw spill slot.
 (def- xa-be-x64-map-16b-slots ((slots xa-be-x64-i64-list) (base-pos i64) (m xa-be-x64-slot-map)) -> xa-be-x64-slot-map
   (if (null slots)
@@ -703,7 +718,8 @@
          (rscan (xa-be-x64-scan-raw-slots vregs 0 nv loc-map (xa-air-ra-res-loc-vec ra-res) (map) -1 nil 0 nil))
          (has-simd (vec-ref rscan 3))
          (simd-m (vec-ref rscan 0))
-         (max-raw-idx (xa-be-x64-plan-max-raw (xa-air-ra-res-save-plan ra-res) (vec-ref rscan 1)))
+         (splan (xa-air-ra-res-save-plan ra-res))
+         (max-raw-idx (xa-be-x64-plan-max-raw splan (vec-ref rscan 1)))
          (has-raw (fx>= max-raw-idx 0))
          (prof-h (xa-air-v-get-attr (xa-air-fn-attrs air-fn) "prof-fid"))
          (prof-fid (if (and (not (null prof-h)) (numberp (cdr prof-h))) (cdr prof-h) nil))
@@ -727,7 +743,8 @@
                      (let ((pk (xa-be-x64-count-params-kinds (xa-air-fn-params air-fn) 0 0)))
                        (and (fx<= (car pk) 6) (fx< (cdr pk) 2)))
                      (not (xa-be-x64-fn-uses-tmp-p blks 0 nb valtbl (xa-be-leaf-nojt-p air-fn)))))))
-         (rsplit (if has-raw (xa-be-x64-split-raw-slots 0 max-raw-idx simd-m nil nil) (cons nil nil)))
+         (csp-m (if (and has-raw (pairp splan)) (xa-be-x64-csp-raw-cnts splan (map)) nil))
+         (rsplit (if has-raw (xa-be-x64-split-raw-slots 0 max-raw-idx simd-m csp-m nil nil nil) (cons nil nil)))
          (s16 (car rsplit))
          (s8 (cdr rsplit))
          (n16 (xa-list-len s16))
@@ -1208,8 +1225,7 @@
        (cond
          ((fx= val xreg) st)
          ((xa-be-x64-fr-has-simd fr)
-          (let ((tmp3 (xa-be-x64-fr-tmp3 fr)))
-            (->> st (xa-be-x64-emit (list 98 5 tmp3 xreg)) (xa-be-x64-emit (list 97 val 5 tmp3)))))
+          (xa-be-x64-emit (list 152 val xreg) st))
          (t (xa-be-x64-emit (list 94 val xreg) st))))
       ((eq tag 'mem) (xa-be-x64-emit (list 96 5 val xreg) st))
       ((or (eq tag 'mem-simd) (eq tag 'mem-16tmp)) (xa-be-x64-emit (list 98 5 val xreg) st))

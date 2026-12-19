@@ -2122,7 +2122,7 @@
 ;; True when `rtn` is a runtime builtin that always returns a freshly boxed `f64` value (never aliases an input `val`).
 (def- xa-air-cwclo-fresh-f64-rt-p (rtn)
   (and (stringp rtn)
-       (xa-set-has rtn " rt_b_f64_vec_ref rt_b_f32_vec_ref rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_fma rt_b_f32_fma rt_b_f64_vec_sum rt_b_f64_vec_dot rt_b_f32_vec_sum rt_b_f32_vec_dot rt_b_bytes_f64_at rt_b_bytes_f32_at rt_b_bytes_f64be_at ")))
+       (xa-set-has rtn " rt_b_f64_vec_ref rt_b_f32_vec_ref rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f32_round rt_b_f64_fma rt_b_f32_fma rt_b_f64_vec_sum rt_b_f64_vec_dot rt_b_f32_vec_sum rt_b_f32_vec_dot rt_b_bytes_f64_at rt_b_bytes_f32_at rt_b_bytes_f64be_at ")))
 
 ;; Push every incoming edge argument at parameter index `pos` onto worklist `acc`, or return `'bad` on missing arg.
 (def- xa-air-cwclo-push-edge-ops (edges (pos i64) acc)

@@ -604,6 +604,11 @@
 (def xaire-round-f32 ((x f64)) -> f64
   (xaire-bits32-to-f64 (xaire-f64-to-bits32 x)))
 
+;; Rounds an f64 to single-precision binary32 semantics for `f32-round`, quieting signaling NaN payloads.
+(def xaire-round-f32-quiet ((x f64)) -> f64
+  (let ((b (xaire-f64-to-bits32 x)))
+    (xaire-bits32-to-f64 (if (xaire-f64-nan-p x) (fxor b 4194304) b))))
+
 ;; Implements AIR-L l.cvt.i64.f64 truncating toward zero and returning INT64_MIN on NaN, inf, or |x| >= 2^63.
 (def xaire-cvt-f64-to-i64 ((x f64))
   (let* ((u (xaire-f64-to-bits x))
