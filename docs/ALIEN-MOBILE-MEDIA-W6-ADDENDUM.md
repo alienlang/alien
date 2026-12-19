@@ -40,7 +40,7 @@ Per [Design Section 6.3](ALIEN-MOBILE-MEDIA-DESIGN.md#63-request-r4-generic-byte
 Every R4 builtin enforces this exact check order **before** any allocation, copy, or write:
 
 1. **O(1) receiver and buffer tag checks:** validate destination vector tag (`u8-vec` header `tag & 7 == 5`, `hdr & 248 == 248`, failing via `rt_w1d_err_not_u8v_val`; or `i32-vec` for `u8-vec-resample-h`, failing via `rt_err_type_val`) and all source/descriptor vector tags.
-2. **O(1) fixnum tag checks:** verify every integer argument (`op`, offsets, strides, counts, `perm`, `ch`) is a fixnum (`(w & 7) == 0`), failing via `rt_prim_oob_val` (for offsets/counts) or `rt_w1d_err_not_num_val` (for scalar parameters), matching [`rt_w1f_u8_copy`](../src/xa_air_rt_w1_fd.aln#L564) and [`rt_w1f_u8_fill`](../src/xa_air_rt_w1_fd.aln#L614).
+2. **O(1) fixnum tag checks:** verify every integer argument (`op`, offsets, strides, counts, `perm`, `ch`) is a fixnum (`(w & 7) == 0`), failing via `rt_prim_oob_val` (for offsets/counts) or `rt_w1d_err_not_num_val` (for scalar parameters), matching [`rt_w1f_u8_copy`](../src/xa_air_rt_w1_fd.aln#L564) and [`rt_w1f_u8_fill`](../src/xa_air_rt_w1_fd.aln#L615).
 3. **O(1) scalar parameter and span bounds checks:** validate `op`/`ch`/`perm`/fixed descriptor lengths and unsigned span bounds (`0 <= off <= len` and `0 <= span <= len - off`, using overflow-free subtraction and unsigned `u>`/`u<=`/`udiv` checks) for every fixed-size source and destination span. Out-of-range parameters or spans fail via `rt_prim_oob_val`.
 4. **Metered variable-length descriptor validation (resamplers `#7` and `#8`):**
    - **Before scanning `taps-off`:** charge `rt_w1d_sb_charge` with `1 + ((out_rows + 1) >> 6)` (where `out_rows = out-count` for `#7`, `dst-h` for `#8`).
