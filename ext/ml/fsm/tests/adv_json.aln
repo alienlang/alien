@@ -1,0 +1,396 @@
+;;; ext/ml/fsm/tests/adv_json.aln -- Pure-Alien adversarial JSON Schema tests.
+;;; Covers $defs vs definitions container isolation, uninhabited recursive schemas,
+;;; JSON string pattern dead-end & branch trimming, JSON Pointer escapes (%2F/~0/~1),
+;;; schema-valued additionalProperties, asserted formats, discriminators, and numeric bounds.
+
+(module adv_json
+  (import adv_abi :as A)
+  (export run-json-adversarial)
+
+  ;; Reject every `(schema . flags)` pair with ERR_SYNTAX (-4).
+  (def- check-reject-pairs ((vp int) (xs (list (pair str i64)))) -> i64 (!io !ffi)
+    (if (null xs) 0
+      (let ((p (car xs)))
+        (A/assert-reject-syntax vp 0 (car p) (cdr p) (cat "json-reject: " (car p)))
+        (check-reject-pairs vp (cdr xs)))))
+
+  ;; Build an object schema with `n` null properties (n > 64 triggers ERR_LIMIT -6).
+  (def- build-n-null-props ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-str! sb "}}"))
+      (let ((sep (if (fx> i 0) "," "")))
+        (build-n-null-props (fx+ i 1) n
+          (strbuf-push-str! sb (cat sep "\"p" (str i) "\":{\"type\":\"null\"}"))))))
+
+  ;; Build a JSON object schema with `n` `$defs` entries.
+  (def- build-many-defs ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-str! sb "},\"$ref\":\"#/$defs/d0\"}"))
+      (let ((sep (if (fx> i 0) "," "")))
+        (build-many-defs (fx+ i 1) n
+          (strbuf-push-str! sb (cat sep "\"d" (str i) "\":{\"type\":\"null\"}"))))))
+
+  ;; Build 32-pattern object schema (compact compilation check).
+  (def- build-32-pat-props ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((sep (if (fx> i 0) "," "")))
+        (build-32-pat-props (fx+ i 1) n
+          (strbuf-push-str! sb (cat sep "\"p" (str i) "\":{\"type\":\"string\",\"pattern\":\"^[a-z]{1,3}" (str i) "$\"}"))))))
+
+  (def- build-32-pat-reqs ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((sep (if (fx> i 0) "," "")))
+        (build-32-pat-reqs (fx+ i 1) n
+          (strbuf-push-str! sb (cat sep "\"p" (str i) "\""))))))
+
+  ;; Test schema syntax, numeric bounds, negative lengths, and container-type rejections.
+  (def- test-json-rejects-a ((vp int)) -> i64 (!io !ffi)
+    (check-reject-pairs vp
+      (list
+        (cons "{\"allOf\":[{\"type\":\"integer\",\"minimum\":10}]}" 0)
+        (cons "{\"type\":\"string\",\"allOf\":[{\"minLength\":5}]}" 0)
+        (cons "{\"minimum\":10}" 0) (cons "{\"maximum\":10}" 0)
+        (cons "{\"exclusiveMinimum\":0}" 0) (cons "{\"exclusiveMaximum\":5}" 0)
+        (cons "{\"minLength\":5}" 0) (cons "{\"maxLength\":5}" 0)
+        (cons "{\"pattern\":\"^[0-9]+$\"}" 0) (cons "{\"required\":[\"a\"]}" 0)
+        (cons "{\"properties\":{\"a\":{\"type\":\"integer\"}}}" 0)
+        (cons "{\"additionalProperties\":false}" 0)
+        (cons "{\"minItems\":2}" 0) (cons "{\"maxItems\":2}" 0)
+        (cons "{\"items\":{\"type\":\"integer\"}}" 0) (cons "{\"prefixItems\":[{\"type\":\"integer\"}]}" 0)
+        (cons "{\"format\":\"uuid\"}" 1)
+        (cons "{\"type\":\"string\",\"minLength\":5,\"const\":\"a\"}" 0)
+        (cons "{\"type\":\"string\",\"maxLength\":1,\"const\":\"abc\"}" 0)
+        (cons "{\"type\":\"string\",\"pattern\":\"^[0-9]+$\",\"enum\":[\"abc\"]}" 0)
+        (cons "{\"type\":\"string\",\"format\":\"uuid\",\"const\":\"not-a-uuid\"}" 1)
+        (cons "{\"type\":\"string\",\"format\":\"uuid\",\"enum\":[\"not-a-uuid\"]}" 1)
+        (cons "{\"enum\":123}" 0) (cons "{\"type\":\"array\",\"minItems\":2,\"const\":[]}" 0)
+        ;; Non-integer, float, scientific, and out-of-range integer bounds
+        (cons "{\"type\":\"integer\",\"minimum\":5.5}" 0)
+        (cons "{\"type\":\"integer\",\"minimum\":5.0}" 0)
+        (cons "{\"type\":\"integer\",\"minimum\":1e3}" 0)
+        (cons "{\"type\":\"integer\",\"minimum\":0,\"maximum\":1e2}" 0)
+        (cons "{\"type\":\"integer\",\"exclusiveMaximum\":0.5}" 0)
+        (cons "{\"type\":\"integer\",\"minimum\":100000000000000000}" 0)
+        (cons "{\"type\":\"integer\",\"minimum\":-9007199254740993}" 0)
+        (cons "{\"type\":\"integer\",\"maximum\":9007199254740993}" 0)
+        (cons "{\"type\":\"integer\",\"minimum\":\"5\"}" 0)
+        (cons "{\"type\":\"integer\",\"maximum\":true}" 0)
+        (cons "{\"type\":\"integer\",\"minimum\":null}" 0)
+        (cons "{\"type\":\"integer\",\"exclusiveMinimum\":9007199254740992}" 0)
+        (cons "{\"type\":\"integer\",\"exclusiveMaximum\":-9007199254740992}" 0)
+        (cons "{\"type\":\"number\",\"minimum\":0}" 0)
+        (cons "{\"const\":1.5,\"maximum\":1}" 0)
+        (cons "{\"enum\":[1.5,2.5,0.5],\"maximum\":1}" 0)
+        (cons "{\"const\":1e2,\"maximum\":10}" 0)
+        (cons "{\"type\":\"number\",\"const\":12345678901234567890,\"maximum\":1}" 0)
+        (cons "{\"const\":\"abc\",\"minimum\":1}" 0)
+        ;; Negative minLength / maxLength / minItems / maxItems and incompatible format bounds
+        (cons "{\"type\":\"string\",\"maxLength\":-1}" 0)
+        (cons "{\"type\":\"string\",\"minLength\":-1}" 0)
+        (cons "{\"type\":\"array\",\"maxItems\":-1}" 0)
+        (cons "{\"type\":\"array\",\"minItems\":-1}" 0)
+        (cons "{\"type\":\"string\",\"format\":\"date\",\"maxLength\":5}" 1)
+        (cons "{\"type\":\"string\",\"format\":\"date\",\"minLength\":20}" 1)
+        ;; Malformed object and $defs/definitions container types + per-container error propagation
+        (cons "{\"type\":\"object\",\"properties\":123}" 0)
+        (cons "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":\"a\"}" 0)
+        (cons "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[123]}" 0)
+        (cons "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"additionalProperties\":123}" 0)
+        (cons "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\",\"missing\"],\"additionalProperties\":false}" 0)
+        (cons "{\"$defs\":123,\"type\":\"integer\"}" 0)
+        (cons "{\"definitions\":[1,2],\"type\":\"integer\"}" 0)
+        (cons "{\"$defs\":{\"x\":{\"type\":\"string\"}},\"definitions\":123,\"type\":\"integer\"}" 0)
+        ;; Failing def followed by valid def/root must still propagate ERR_SYNTAX (-4)
+        (cons "{\"$defs\":{\"bad\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"bogus\"}}},\"good\":{\"type\":\"integer\"}},\"type\":\"integer\"}" 0)
+        (cons "{\"definitions\":{\"bad\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"bogus\"}}},\"good\":{\"type\":\"integer\"}},\"type\":\"integer\"}" 0)
+        (cons "{\"$defs\":{\"ok\":{\"type\":\"integer\"}},\"definitions\":{\"bad\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"bogus\"}}}},\"type\":\"integer\"}" 0))))
+
+  ;; Test discriminator rejects, uninhabited cycles, JSON pointer rejects, dead patterns, and syntax/UTF-8 rejects.
+  (def- test-json-rejects-b ((vp int)) -> i64 (!io !ffi)
+    (check-reject-pairs vp
+      (list
+        ;; Discriminator branch & property subschema checks
+        (cons "{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"a\"}},\"required\":[\"k\"],\"not\":{\"required\":[\"k\"]}},{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"b\"}},\"required\":[\"k\"]}]}" 0)
+        (cons "{\"oneOf\":[{\"type\":\"string\",\"properties\":{\"k\":{\"const\":\"a\"}},\"required\":[\"k\"]},{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"b\"}},\"required\":[\"k\"]}]}" 0)
+        (cons "{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"a\"}},\"required\":[\"k\",\"missing\"]},{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"b\"}},\"required\":[\"k\"]}]}" 0)
+        (cons "{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"a\"}},\"required\":[\"k\"],\"additionalProperties\":99},{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"b\"}},\"required\":[\"k\"]}]}" 0)
+        (cons "{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"a\",\"minLength\":5}},\"required\":[\"k\"]},{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"b\"}},\"required\":[\"k\"]}]}" 0)
+        (cons "{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"a\",\"allOf\":[{\"maxLength\":0}]}},\"required\":[\"k\"]},{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"b\"}},\"required\":[\"k\"]}]}" 0)
+        (cons "{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"a\",\"type\":\"integer\"}},\"required\":[\"k\"]},{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"b\"}},\"required\":[\"k\"]}]}" 0)
+        (cons "{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"a\"}},\"required\":[\"k\"]},{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"b\",\"not\":{\"const\":\"b\"}}},\"required\":[\"k\"]}]}" 0)
+        (cons "{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"a\",\"type\":123}},\"required\":[\"k\"]},{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"b\"}},\"required\":[\"k\"]}]}" 0)
+        (cons "{\"oneOf\":[{\"type\":\"object\",\"$id\":\"bad\",\"properties\":{\"k\":{\"const\":\"a\"}},\"required\":[\"k\"]},{\"type\":\"object\",\"properties\":{\"k\":{\"const\":\"b\"}},\"required\":[\"k\"]}]}" 0)
+        ;; Empty-FIRST cycles and non-productive recursive schemas with non-empty FIRST
+        (cons "{\"$ref\":\"#\"}" 0)
+        (cons "{\"$defs\":{\"a\":{\"$ref\":\"#/$defs/a\"}},\"$ref\":\"#/$defs/a\"}" 0)
+        (cons "{\"$defs\":{\"a\":{\"$ref\":\"#/$defs/b\"},\"b\":{\"$ref\":\"#/$defs/a\"}},\"$ref\":\"#/$defs/a\"}" 0)
+        (cons "{\"type\":\"object\",\"properties\":{\"a\":{\"$ref\":\"#\"}},\"required\":[\"a\"],\"additionalProperties\":false}" 0)
+        (cons "{\"type\":\"array\",\"items\":{\"$ref\":\"#\"},\"minItems\":1}" 0)
+        ;; JSON Pointer escapes, raw/percent-encoded slashes, and empty def names
+        (cons "{\"$defs\":{\"a/b\":{\"const\":1}},\"$ref\":\"#/$defs/a%2Fb\"}" 0)
+        (cons "{\"$defs\":{\"a~1b\":{\"const\":1}},\"$ref\":\"#/$defs/a~1b\"}" 0)
+        (cons "{\"$defs\":{\"a\":{\"const\":1}},\"$ref\":\"#/$defs/a~2\"}" 0)
+        (cons "{\"$defs\":{\"a\":{\"const\":1}},\"$ref\":\"#/$defs/a~\"}" 0)
+        (cons "{\"$defs\":{\"a\":{\"const\":1}},\"$ref\":\"#/$defs/a%ZZ\"}" 0)
+        (cons "{\"$defs\":{\"a\":{\"const\":1}},\"$ref\":\"#/$defs/a%0Z\"}" 0)
+        (cons "{\"$defs\":{\"a\":{\"const\":1}},\"$ref\":\"#/$defs/a%2\"}" 0)
+        (cons "{\"$defs\":{\"a\":{\"const\":1}},\"$ref\":\"#/$defs/a/b\"}" 0)
+        (cons "{\"$defs\":{\"a\":{\"const\":1}},\"$ref\":\"nohash\"}" 0)
+        (cons "{\"$defs\":{\"a\":{\"const\":1}},\"$ref\":\"\"}" 0)
+        (cons "{\"$defs\":{\"a\":{\"const\":1}},\"$ref\":\"#/$defs/\"}" 0)
+        (cons "{\"$defs\":{\"\":{\"const\":1}},\"$ref\":\"#/$defs/\"}" 0)
+        (cons "{\"definitions\":{\"a\":{\"const\":1}},\"$ref\":\"#/definitions/\"}" 0)
+        (cons "{\"definitions\":{\"\":{\"const\":1}},\"$ref\":\"#/definitions/\"}" 0)
+        ;; JSON string patterns requiring raw quote, backslash, or control bytes
+        (cons "{\"type\":\"string\",\"pattern\":\"^a\\\"b$\"}" 0)
+        (cons "{\"type\":\"string\",\"pattern\":\"^a\\\\\\\\b$\"}" 0)
+        (cons "{\"type\":\"string\",\"pattern\":\"^a\\\\nb$\"}" 0)
+        (cons "{\"type\":\"string\",\"pattern\":\"^\\\\x22$\"}" 0)
+        ;; Raw JSON syntax, duplicate keys, lone surrogates, and invalid UTF-8
+        (cons "   \t\r\n  " 0)
+        (cons "{\"const\":1..2}" 0) (cons "{\"const\":1e}" 0) (cons "{\"const\":1.}" 0)
+        (cons "{\"const\":-}" 0) (cons "{\"const\":00}" 0)
+        (cons "{\"const\":\"\\uZZZZ\"}" 0) (cons "{\"const\":\"\\uD800\"}" 0)
+        (cons "{\"const\":\"\\uDC00\"}" 0) (cons "{\"const\":\"\\uD83D\\u0041\"}" 0)
+        (cons "{\"const\":\"\\uD83Dx\"}" 0) (cons "{\"const\":\"\\uDC00\\uD800\"}" 0)
+        (cons "{\"const\":\"\\x41\"}" 0)
+        (cons "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"},\"a\":{\"type\":\"string\"}}}" 0)
+        (cons "{\"type\":\"integer\",\"maximum\":100,\"maximum\":5}" 0)
+        (cons "{\"$defs\":{\"a\":{\"type\":\"string\"},\"a\":{\"type\":\"integer\"}},\"$ref\":\"#/$defs/a\"}" 0)
+        (cons (cat "{\"const\":\"" (A/str-from-bytes (list 255)) "\"}") 0)
+        (cons (cat "{\"const\":\"" (A/str-from-bytes (list 192 175)) "\"}") 0)
+        (cons (cat "{\"const\":\"" (A/str-from-bytes (list 224 159 191)) "\"}") 0)
+        (cons (cat "{\"const\":\"" (A/str-from-bytes (list 237 160 128)) "\"}") 0)
+        (cons (cat "{\"const\":\"" (A/str-from-bytes (list 240 143 191 191)) "\"}") 0)
+        (cons (cat "{\"const\":\"" (A/str-from-bytes (list 244 144 128 128)) "\"}") 0))))
+
+  ;; Test JSON string pattern dead-branch trimming and reverse-CSR integrity.
+  (def- test-json-pattern-trim ((vp int)) -> i64 (!io !ffi)
+    (progn
+      ;; Branch trimming: ^(a\nb|d\ne|c)$ must disallow 'a' and 'd' after opening quote, allow only 'c'
+      (let ((r (A/fsm-compile-json vp "{\"type\":\"string\",\"pattern\":\"^(a\\\\nb|d\\\\ne|c)$\"}" 0)))
+        (A/assert-true (fx> (car r) 0) "pat-trim-compile")
+        (let ((gp (car (cdr (cdr r)))) (gsz (car r)))
+          (A/assert-true (A/accepts-bytes? vp gp gsz "\"c\"") "pat-trim accepts c")
+          (A/assert-true (not (A/accepts-bytes? vp gp gsz "\"\"")) "pat-trim rejects empty")
+          (A/assert-true (not (A/accepts-bytes? vp gp gsz "\"a\"")) "pat-trim rejects a")
+          (A/assert-true (not (A/accepts-prefix-allowed-byte? vp gp gsz "\"" 97)) "pat-trim dead 'a'")
+          (A/assert-true (not (A/accepts-prefix-allowed-byte? vp gp gsz "\"" 100)) "pat-trim dead 'd'")
+          (A/assert-true (A/accepts-prefix-allowed-byte? vp gp gsz "\"" 99) "pat-trim live 'c'")
+          (A/fsm-free-aligned (cdr r))))
+      ;; Duplicate-target consecutive bytes followed by adjacent live byte: ^([ab]\n|cy)$
+      (let ((r2 (A/fsm-compile-json vp "{\"type\":\"string\",\"pattern\":\"^([ab]\\\\n|cy)$\"}" 0)))
+        (A/assert-true (fx> (car r2) 0) "pat-dup-adj-compile")
+        (let ((gp (car (cdr (cdr r2)))) (gsz (car r2)))
+          (A/assert-true (A/accepts-bytes? vp gp gsz "\"cy\"") "pat-dup-adj accepts cy")
+          (A/assert-true (not (A/accepts-prefix-allowed-byte? vp gp gsz "\"" 97)) "pat-dup-adj dead 'a'")
+          (A/assert-true (not (A/accepts-prefix-allowed-byte? vp gp gsz "\"" 98)) "pat-dup-adj dead 'b'")
+          (A/assert-true (A/accepts-prefix-allowed-byte? vp gp gsz "\"" 99) "pat-dup-adj live 'c'")
+          (A/fsm-free-aligned (cdr r2))))
+      ;; Long live chain + dead branches (exercises BFS queue bounds vs seen buffer)
+      (let ((r3 (A/fsm-compile-json vp "{\"type\":\"string\",\"pattern\":\"^(abcdef|x\\\"y|z\\\\\\\\w)$\"}" 0)))
+        (A/assert-true (fx> (car r3) 0) "pat-long-dead-compile")
+        (let ((gp (car (cdr (cdr r3)))) (gsz (car r3)))
+          (A/assert-true (A/accepts-bytes? vp gp gsz "\"abcdef\"") "pat-long-dead accepts abcdef")
+          (A/assert-true (not (A/accepts-prefix-allowed-byte? vp gp gsz "\"" 120)) "pat-long-dead dead 'x'")
+          (A/assert-true (not (A/accepts-prefix-allowed-byte? vp gp gsz "\"" 122)) "pat-long-dead dead 'z'")
+          (A/assert-true (A/accepts-prefix-allowed-byte? vp gp gsz "\"" 97) "pat-long-dead live 'a'")
+          (A/fsm-free-aligned (cdr r3))))
+      ;; Multi-predecessor DFA states with filtered quote/backslash branches
+      (let ((r4 (A/fsm-compile-json vp
+                  "{\"type\":\"string\",\"pattern\":\"((\\\")+|a|(\\\\\\\\|\\\\x22))((b|[ab])|(a)*|b)\"}" 0)))
+        (A/assert-true (fx> (car r4) 0) "pat-multi-pred-compile")
+        (let ((gp (car (cdr (cdr r4)))) (gsz (car r4)))
+          (A/assert-true (A/accepts-bytes? vp gp gsz "\"ab\"") "pat-multi-pred accepts ab")
+          (A/assert-true (A/accepts-bytes? vp gp gsz "\"aaa\"") "pat-multi-pred accepts aaa")
+          (A/assert-true (not (A/accepts-prefix-allowed-byte? vp gp gsz "\"" 34)) "pat-multi-pred dead quote")
+          (A/assert-true (not (A/accepts-prefix-allowed-byte? vp gp gsz "\"" 92)) "pat-multi-pred dead bslash")
+          (A/fsm-free-aligned (cdr r4))))
+      ;; Empty-only pattern ^$ (start state 0 is the sole accepting state)
+      (A/assert-compiles-accepts-rejects vp 0 "{\"type\":\"string\",\"pattern\":\"^$\"}" 0
+        (list "\"\"") (list "\"a\"" "\" \"") "pat-empty-only")
+      ;; Dead branch with wildcard prefix + multi-predecessor live states (pins CSR slice end and relax stride)
+      (let ((r5 (A/fsm-compile-json vp "{\"type\":\"string\",\"pattern\":\"^(.?c\\\"|\\\\d.b[a-c]?)$\"}" 0)))
+        (A/assert-true (fx> (car r5) 0) "pat-wild-dead-compile")
+        (let ((gp (car (cdr (cdr r5)))) (gsz (car r5)))
+          (A/assert-true (A/accepts-bytes? vp gp gsz "\"1ab\"") "pat-wild-dead accepts 1ab")
+          (A/assert-true (not (A/accepts-prefix-allowed-byte? vp gp gsz "\"" 97)) "pat-wild-dead trims 'a'")
+          (A/assert-true (not (A/accepts-prefix-allowed-byte? vp gp gsz "\"" 99)) "pat-wild-dead trims 'c'")
+          (A/assert-true (A/accepts-prefix-allowed-byte? vp gp gsz "\"" 48) "pat-wild-dead allows '0'")
+          (A/fsm-free-aligned (cdr r5))))
+      (let ((r6 (A/fsm-compile-json vp
+                  "{\"type\":\"string\",\"pattern\":\"^(ca{1,2}[a-c]\\\\d|[ab]{1,2}\\\\n{1,2}\\\\d|c*\\\\t{1,2}\\\\n*)$\"}" 0)))
+        (A/assert-true (fx> (car r6) 0) "pat-dead-alt-compile")
+        (let ((gp (car (cdr (cdr r6)))) (gsz (car r6)))
+          (A/assert-true (A/accepts-bytes? vp gp gsz "\"caa1\"") "pat-dead-alt accepts caa1")
+          (A/assert-true (not (A/accepts-prefix-allowed-byte? vp gp gsz "\"" 97)) "pat-dead-alt trims 'a'")
+          (A/assert-true (not (A/accepts-prefix-allowed-byte? vp gp gsz "\"" 98)) "pat-dead-alt trims 'b'")
+          (A/assert-true (A/accepts-prefix-allowed-byte? vp gp gsz "\"" 99) "pat-dead-alt allows 'c'")
+          (A/fsm-free-aligned (cdr r6))))
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"type\":\"string\",\"pattern\":\"^(\\\\n[a-c]*.+|b|c{1,2}b+c)$\"}" 0
+        (list "\"b\"" "\"cbc\"" "\"ccbc\"") (list "\"\"" "\"c\"" "\"cb\"") "pat-relax-stride")
+      ;; 17-edge (64B slab boundary) pattern followed by 3-way 64B slab reuse inside libalien_fsm
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"type\":\"string\",\"pattern\":\"^0123456789abcdefg$\"}" 0
+        (list "\"0123456789abcdefg\"") (list "\"0123456789abcdef\"") "pat-17-edges-a")
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"type\":\"string\",\"pattern\":\"^a$\"}" 0
+        (list "\"a\"") (list "\"b\"") "pat-17-edges-b")
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"type\":\"string\",\"pattern\":\"^b$\"}" 0
+        (list "\"b\"") (list "\"a\"") "pat-17-edges-c")
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"type\":\"string\",\"pattern\":\"^((a\\\"|b)(c\\\\\\\\|d))+$\"}" 0
+        (list "\"bd\"" "\"bdbd\"") (list "\"\"" "\"a\"" "\"bc\"") "pat-nested-trim")
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"type\":\"string\",\"pattern\":\"^(a{2}\\\"|b){1,3}$\"}" 0
+        (list "\"b\"" "\"bb\"" "\"bbb\"") (list "\"\"" "\"a\"" "\"bbbb\"") "pat-rep-trim")
+      ;; Complex dead-quote Unicode alternation: 0 dead-end prefixes in bounded mask-tree DFS
+      (let* ((e-acute (strbuf-to-str (A/push-utf8-cp! (strbuf-new 4) 233)))
+             (pat-sch (cat "{\"type\":\"string\",\"pattern\":\"^(\\\\w(a[^a][ab]|\\\\d[a-c]*[a-c])?|("
+                           e-acute "b?)\\\"{1,3})$\"}")))
+        (A/assert-no-dead-ends vp 0 pat-sch 0 5 500 "pat-unicode-dead-quote-nodead")
+        (A/assert-compiles-accepts-rejects vp 0 pat-sch 0
+          (list "\"a\"" "\"0\"" "\"x9abc\"" "\"Zaba\"")
+          (list "\"\"" (cat "\"" e-acute "\"") "\"a9\"") "pat-unicode-dead-quote"))
+      0))
+
+  ;; Test $defs/definitions error-code propagation (-4 vs -6) and productivity checker schemas.
+  (def- test-json-def-errors-and-prod ((vp int)) -> i64 (!io !ffi)
+    (let ((obj65 (build-n-null-props 0 65 (strbuf-push-str! (strbuf-new 1536) "{\"type\":\"object\",\"properties\":{"))))
+      ;; Failing def (-4) before limit-exceeding sibling/definitions/root (-6) must return -4
+      (A/assert-reject-syntax vp 0
+        (cat "{\"$defs\":{\"bad\":{\"type\":\"bogus\"},\"lim\":" obj65 "},\"type\":\"integer\"}")
+        0 "defs-bad-before-lim")
+      (A/assert-reject-syntax vp 0
+        (cat "{\"$defs\":{\"bad\":{\"type\":\"bogus\"}},\"definitions\":{\"lim\":" obj65 "},\"type\":\"integer\"}")
+        0 "defs-bad-before-definitions-lim")
+      (A/assert-reject-syntax vp 0
+        (cat "{\"definitions\":{\"bad\":{\"type\":\"bogus\"}},\"type\":\"object\",\"properties\":"
+             (sub obj65 31 (fx- (len obj65) 1)) "}")
+        0 "definitions-bad-before-root-lim")
+      ;; Limit-exceeding def (-6) before valid sibling/definitions/root must return -6
+      (A/assert-reject-limit vp 0
+        (cat "{\"$defs\":{\"lim\":" obj65 ",\"ok\":{\"type\":\"integer\"}},\"type\":\"integer\"}")
+        0 "defs-lim-before-ok")
+      (A/assert-reject-limit vp 0
+        (cat "{\"$defs\":{\"lim\":" obj65 "},\"definitions\":{\"ok\":{\"type\":\"integer\"}},\"type\":\"integer\"}")
+        0 "defs-lim-before-definitions-ok")
+      (A/assert-reject-limit vp 0
+        (cat "{\"definitions\":{\"lim\":" obj65 "},\"type\":\"integer\"}")
+        0 "definitions-lim-before-root-ok")
+      ;; Nullable optional escaped-dot + whitespace pattern (exercises multi-target shift dedup in productivity)
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"type\":\"string\",\"pattern\":\"^((\\\\\\\\?.[\\\\s]|\\\\s)?)$\"}" 0
+        (list "\"\"" "\" \"" "\"a \"" "\"9 \"") (list "\"a\"" "\"ab \"") "json-pat-opt-ws-prod")
+      ;; Object schema with anyOf(null, integer, boolean) (shared-return call CSR in productivity)
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"type\":\"object\",\"properties\":{\"v\":{\"anyOf\":[{\"type\":\"null\"},{\"type\":\"integer\"},{\"type\":\"boolean\"}]},\"w\":{\"anyOf\":[{\"type\":\"null\"},{\"type\":\"boolean\"},{\"type\":\"integer\"}]}},\"required\":[\"v\",\"w\"],\"additionalProperties\":false}"
+        0 (list "{\"v\":null,\"w\":true}" "{\"v\":42,\"w\":null}" "{\"v\":false,\"w\":-7}")
+        (list "{\"v\":\"no\",\"w\":true}" "{\"v\":1}") "json-obj-anyof-nib-prod")
+      0))
+
+  ;; Test $defs/definitions isolation, root $id, additionalProperties, formats, escapes, pointers, & limits.
+  (def- test-json-positives-and-pins ((vp int)) -> i64 (!io !ffi)
+    (progn
+      ;; Root $id allowed on root schema (rejected on non-root subschemas)
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"$id\":\"https://example.com/root.json\",\"type\":\"integer\"}" 0
+        (list "42" "-7" "0") (list "\"hello\"" "true") "json-root-id")
+      ;; $defs vs definitions container isolation when both define colliding name `x`
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"$defs\":{\"x\":{\"type\":\"string\"}},\"definitions\":{\"x\":{\"type\":\"integer\"}},\"$ref\":\"#/definitions/x\"}"
+        0 (list "42" " 42" "42 " "-7" "0") (list "\"hello\"" "\"42\"" "true") "ref-definitions-iso")
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"definitions\":{\"x\":{\"type\":\"integer\"}},\"$defs\":{\"x\":{\"type\":\"string\"}},\"$ref\":\"#/definitions/x\"}"
+        0 (list "42" "0") (list "\"hello\"") "ref-definitions-rev")
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"$defs\":{\"x\":{\"type\":\"string\"}},\"definitions\":{\"x\":{\"type\":\"integer\"}},\"$ref\":\"#/$defs/x\"}"
+        0 (list "\"hello\"" "\"\"") (list "42" "0" "true") "ref-defs-iso")
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"$defs\":{\"x\":{\"type\":\"string\"}},\"definitions\":{\"x\":{\"type\":\"integer\"}},\"type\":\"object\",\"properties\":{\"a\":{\"$ref\":\"#/$defs/x\"},\"b\":{\"$ref\":\"#/definitions/x\"}},\"required\":[\"a\",\"b\"],\"additionalProperties\":false}"
+        0 (list "{\"a\":\"hi\",\"b\":7}") (list "{\"a\":7,\"b\":\"hi\"}" "{\"a\":\"hi\",\"b\":\"no\"}") "ref-both-containers")
+      ;; Cross-container misses fail closed (-4)
+      (A/assert-reject-syntax vp 0
+        "{\"$defs\":{\"x\":{\"type\":\"string\"}},\"$ref\":\"#/definitions/x\"}" 0 "ref-miss-definitions")
+      (A/assert-reject-syntax vp 0
+        "{\"definitions\":{\"x\":{\"type\":\"integer\"}},\"$ref\":\"#/$defs/x\"}" 0 "ref-miss-defs")
+      ;; Productive recursive array with minItems:0
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"type\":\"array\",\"items\":{\"$ref\":\"#\"},\"minItems\":0}" 0
+        (list "[]" "[[]]" "[[],[]]") (list "[1]") "productive-rec-arr")
+      ;; Exclusive integer bounds
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"type\":\"integer\",\"exclusiveMinimum\":-3,\"exclusiveMaximum\":3}" 0
+        (list "-2" "0" "2") (list "-3" "3" "-4" "4") "json-excl-bounds")
+      ;; Single declared property + schema-valued additionalProperties
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"additionalProperties\":{\"type\":\"string\"}}"
+        0 (list "{}" "{\"a\":1}" "{\"a\":-9}") (list "{\"a\":\"bad\"}") "one-prop-addl-schema")
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"type\":\"object\",\"additionalProperties\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":9}}"
+        0 (list "{}" "{\"a\":1,\"b\":9}") (list "{\"a\":\"str\"}" "{\"a\":0}") "empty-props-addl-schema")
+      ;; Asserted string formats
+      (A/assert-compiles-accepts-rejects vp 0 "{\"type\":\"string\",\"format\":\"date\"}" 1
+        (list "\"2026-12-18\"") (list "\"2026-13-01\"" "\"not-a-date\"") "fmt-date")
+      (A/assert-compiles-accepts-rejects vp 0 "{\"type\":\"string\",\"format\":\"date-time\"}" 1
+        (list "\"2026-12-18T05:30:00Z\"" "\"2026-12-18t05:30:00+02:00\"") (list "\"2026-12-18\"") "fmt-datetime")
+      (A/assert-compiles-accepts-rejects vp 0 "{\"type\":\"string\",\"format\":\"uuid\"}" 1
+        (list "\"550e8400-e29b-41d4-a716-446655440000\"") (list "\"not-a-uuid\"") "fmt-uuid")
+      (A/assert-compiles-accepts-rejects vp 0 "{\"type\":\"string\",\"format\":\"ipv4\"}" 1
+        (list "\"192.168.1.1\"" "\"255.0.0.1\"") (list "\"256.0.0.1\"") "fmt-ipv4")
+      (A/assert-compiles-accepts-rejects vp 0 "{\"type\":\"string\",\"format\":\"email\"}" 1
+        (list "\"a+b@example.com\"") (list "\"no-at\"") "fmt-email")
+      (A/assert-compiles-accepts-rejects vp 0 "{\"type\":\"string\",\"format\":\"uri\"}" 1
+        (list "\"https://example.com/a-b\"") (list "\"not a uri\"") "fmt-uri")
+      ;; Escapes, surrogates, JSON Pointer ~0/~1/%20/%23, bounds, nullable patterns, unions
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"const\":\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0001\\u001a\\u001f\"}" 0
+        (list "\"\\\"\\\\/\\b\\f\\n\\r\\t\\u0001\\u001a\\u001f\"") (list "\"bad\"") "json-escapes")
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"const\":\"\\uD83D\\uDE00\"}" 0
+        (list (cat "\"" (strbuf-to-str (A/push-utf8-cp! (strbuf-new 4) 128512)) "\"")) (list "\"x\"") "json-surrogate-pair")
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"type\":\"integer\",\"minimum\":-9007199254740992,\"maximum\":9007199254740992}" 0
+        (list "9007199254740992" "-9007199254740992" "0") (list "9007199254740993") "json-safe-int-bounds")
+      (A/assert-compiles-accepts-rejects vp 0 "{\"type\":\"string\",\"maxLength\":0}" 0
+        (list "\"\"") (list "\"a\"") "json-maxlen-0")
+      (A/assert-compiles-accepts-rejects vp 0 "{\"type\":\"array\",\"maxItems\":0}" 0
+        (list "[]") (list "[1]") "json-maxitems-0")
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"$defs\":{\"a/b\":{\"const\":1},\"c~d\":{\"const\":2},\"e~1f\":{\"const\":3},\"x y\":{\"const\":4},\"#\":{\"const\":5}},\"type\":\"object\",\"properties\":{\"p1\":{\"$ref\":\"#/$defs/a~1b\"},\"p2\":{\"$ref\":\"#/$defs/c~0d\"},\"p3\":{\"$ref\":\"#/$defs/e~01f\"},\"p4\":{\"$ref\":\"#/$defs/x%20y\"},\"p5\":{\"$ref\":\"#/$defs/%23\"}},\"required\":[\"p1\",\"p2\",\"p3\",\"p4\",\"p5\"],\"additionalProperties\":false}"
+        0 (list "{\"p1\":1,\"p2\":2,\"p3\":3,\"p4\":4,\"p5\":5}") (list "{\"p1\":2,\"p2\":2,\"p3\":3,\"p4\":4,\"p5\":5}") "json-ptr-escapes")
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"oneOf\":[{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"const\":\"ping\",\"description\":\"tag\"}},\"required\":[\"kind\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"add\"},\"x\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9},\"note\":{\"type\":\"string\"}},\"required\":[\"kind\",\"x\"],\"additionalProperties\":false}]}"
+        0 (list "{\"kind\":\"ping\"}" "{\"kind\":\"add\",\"x\":7}" "{\"kind\":\"add\",\"x\":7,\"note\":\"ok\"}")
+        (list "{\"kind\":\"add\"}" "{\"kind\":\"other\"}") "json-disc-union")
+      (A/assert-compiles-accepts-rejects vp 0 "{\"title\":\"any\",\"format\":\"uuid\"}" 0
+        (list "null" "true" "false" "0" "-3.14e+2" "\"hello\"" "[1,true,null]" "{\"a\":[1,\"x\"]}")
+        (list "undefined") "json-any")
+      (A/assert-compiles-accepts-rejects vp 0 "{\"type\":\"string\",\"pattern\":\"^a*$\"}" 0
+        (list "\"\"" "\"a\"" "\"aaa\"") (list "\"b\"" "\"ab\"") "json-nullable-pat")
+      ;; 32-pattern object schema
+      (let* ((p32 (build-32-pat-props 0 32 (strbuf-new 2048)))
+             (r32 (build-32-pat-reqs 0 32 (strbuf-new 512)))
+             (sch32 (cat "{\"type\":\"object\",\"properties\":{" p32 "},\"required\":[" r32 "],\"additionalProperties\":false}"))
+             (res32 (A/fsm-compile-json vp sch32 0)))
+        (A/assert-true (fx> (car res32) 0) "32-pat-compile")
+        (A/fsm-free-aligned (cdr res32)))
+      ;; > 254 $defs returns ERR_LIMIT (-6)
+      (let ((d260 (cat "{\"$defs\":{" (build-many-defs 0 260 (strbuf-new 8192)))))
+        (A/assert-reject-limit vp 0 d260 0 "260-defs-limit"))
+      0))
+
+  ;; Run the full adversarial JSON Schema suite.
+  (def run-json-adversarial ((vp int)) -> i64 (!io !ffi)
+    (progn
+      (test-json-rejects-a vp)
+      (test-json-rejects-b vp)
+      (test-json-pattern-trim vp)
+      (test-json-def-errors-and-prod vp)
+      (test-json-positives-and-pins vp)
+      (print "[PASS] test_json_schema_fail_closed")
+      0)))

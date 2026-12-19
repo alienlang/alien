@@ -72,17 +72,19 @@
   ;; Decodes JPEG/WebP and resizes to exact (target-w x target-h) packed RGB u8-vec.
   (def decode-image-rgb-resized ((data str) (target-w i64) (target-h i64) (fast-scaled bool))
     -> (res/Result DecodedRgb str)
-    (match (decode-image-rgb data fast-scaled target-w target-h)
-      ((res/Err e) (res/Err e))
-      ((res/Ok im)
-       (let ((w (img/image-width im))
-             (h (img/image-height im)))
-         (if (and (fx= w target-w) (fx= h target-h))
-           (res/Ok (make-decodedrgb target-w target-h (img/image-bytes im)))
-           (let ((res-tup (iops/resize-bilinear-pixels
-                            w h 3 8 (img/image-bytes im) (img/image-chunks im)
-                            (img/image-chunk-rows im) target-w target-h)))
-             (res/Ok (make-decodedrgb target-w target-h (at res-tup 0)))))))))
+    (if (or (fx<= target-w 0) (fx<= target-h 0) (fx> target-w 4096) (fx> target-h 4096))
+      (res/Err "embed_img: invalid target dimensions (must be in [1, 4096])")
+      (match (decode-image-rgb data fast-scaled target-w target-h)
+        ((res/Err e) (res/Err e))
+        ((res/Ok im)
+         (let ((w (img/image-width im))
+               (h (img/image-height im)))
+           (if (and (fx= w target-w) (fx= h target-h))
+             (res/Ok (make-decodedrgb target-w target-h (img/image-bytes im)))
+             (let ((res-tup (iops/resize-bilinear-pixels
+                              w h 3 8 (img/image-bytes im) (img/image-chunks im)
+                              (img/image-chunk-rows im) target-w target-h)))
+               (res/Ok (make-decodedrgb target-w target-h (at res-tup 0))))))))))
 
   ;; Parallel multi-core batch JPEG/WebP decode + resize across ACR workers!
   (def decode-image-batch-resized ((blobs (vec str)) (target-w i64) (target-h i64) (fast-scaled bool))

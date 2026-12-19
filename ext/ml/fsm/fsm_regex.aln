@@ -5,7 +5,7 @@
 (module fsm_regex
   (import fsm_layout :as L)
   (import fsm_dpda :as D)
-  (export compile-regex-into-rule compile-regex-grammar)
+  (export compile-regex-into-rule compile-quoted-regex-into-existing-rule compile-regex-grammar)
 
   ;; NFA limits (Section 4.2)
   (def- MAX_NFA () -> i64 2048)
@@ -198,6 +198,119 @@
                 (frag-alt ctx (frag-alt ctx f3rest f3e2)
                           (frag-alt ctx f4f0 (frag-alt ctx f4mid f4f4))))))
 
+  ;; Build NFA fragment matching one byte bitmap excluding a single byte `excl` within `[lo..hi]`.
+  (def- frag-byte-range-excl ((ctx int) (lo i64) (hi i64) (excl i64)) -> i64 !ffi
+    (let* ((nd (nfa-new-node ctx 2 -1 -1))
+           (en (if (fx< nd 0) -1 (nfa-new-node ctx 0 -1 -1))))
+      (if (fx< en 0) -1
+        (progn
+          (if (fx< lo excl) (nfa-bm-set-range! ctx nd lo (fx- excl 1)) 0)
+          (if (fx< excl hi) (nfa-bm-set-range! ctx nd (fx+ excl 1) hi) 0)
+          (patch-end! ctx nd en)
+          (pack-frag nd en)))))
+
+  ;; Build NFA fragment matching the exact 19 ECMA-262 non-ASCII whitespace & line-terminator scalars:
+  ;; U+00A0 (C2 A0), U+1680 (E1 9A 80), U+2000..U+200A (E2 80 80..8A), U+2028/U+2029 (E2 80 A8..A9),
+  ;; U+202F (E2 80 AF), U+205F (E2 81 9F), U+3000 (E3 80 80), U+FEFF (EF BB BF).
+  (def- frag-utf8-ecma-ws ((ctx int)) -> i64 !ffi
+    (let* ((f-nbsp (frag-concat ctx (frag-byte-range ctx 194 194) (frag-byte-range ctx 160 160)))
+           (f-ogham (frag-concat ctx (frag-byte-range ctx 225 225)
+                                 (frag-concat ctx (frag-byte-range ctx 154 154) (frag-byte-range ctx 128 128))))
+           (e2-80-ws (let* ((nd (nfa-new-node ctx 2 -1 -1))
+                            (en (if (fx< nd 0) -1 (nfa-new-node ctx 0 -1 -1))))
+                       (if (fx< en 0) -1
+                         (progn
+                           (nfa-bm-set-range! ctx nd 128 138)
+                           (nfa-bm-set! ctx nd 168)
+                           (nfa-bm-set! ctx nd 169)
+                           (nfa-bm-set! ctx nd 175)
+                           (patch-end! ctx nd en)
+                           (pack-frag nd en)))))
+           (f-e2 (frag-concat ctx (frag-byte-range ctx 226 226)
+                              (frag-alt ctx
+                                (frag-concat ctx (frag-byte-range ctx 128 128) e2-80-ws)
+                                (frag-concat ctx (frag-byte-range ctx 129 129) (frag-byte-range ctx 159 159)))))
+           (f-e3 (frag-concat ctx (frag-byte-range ctx 227 227)
+                              (frag-concat ctx (frag-byte-range ctx 128 128) (frag-byte-range ctx 128 128))))
+           (f-ef (frag-concat ctx (frag-byte-range ctx 239 239)
+                              (frag-concat ctx (frag-byte-range ctx 187 187) (frag-byte-range ctx 191 191)))))
+      (frag-alt ctx (frag-alt ctx f-nbsp f-ogham) (frag-alt ctx f-e2 (frag-alt ctx f-e3 f-ef)))))
+
+  ;; Build NFA fragment matching all valid RFC 3629 non-ASCII scalars EXCEPT the 19 ECMA-262 whitespace scalars.
+  (def- frag-utf8-nonascii-nonws ((ctx int)) -> i64 !ffi
+    (let* (;; 2-byte: C2 ([80-9F,A1-BF]) | [C3-DF][80-BF]
+           (f2 (frag-alt ctx
+                 (frag-concat ctx (frag-byte-range ctx 194 194) (frag-byte-range-excl ctx 128 191 160))
+                 (frag-concat ctx (frag-byte-range ctx 195 223) (frag-byte-range ctx 128 191))))
+           ;; 3-byte E0 & ED & E4-EC & EE
+           (f3e0 (frag-concat ctx (frag-byte-range ctx 224 224)
+                              (frag-concat ctx (frag-byte-range ctx 160 191) (frag-byte-range ctx 128 191))))
+           (f3ed (frag-concat ctx (frag-byte-range ctx 237 237)
+                              (frag-concat ctx (frag-byte-range ctx 128 159) (frag-byte-range ctx 128 191))))
+           (f3mid (frag-concat ctx
+                    (let* ((nd (nfa-new-node ctx 2 -1 -1)) (en (if (fx< nd 0) -1 (nfa-new-node ctx 0 -1 -1))))
+                      (if (fx< en 0) -1
+                        (progn
+                          (nfa-bm-set-range! ctx nd 228 236)
+                          (nfa-bm-set! ctx nd 238)
+                          (patch-end! ctx nd en)
+                          (pack-frag nd en))))
+                    (frag-concat ctx (frag-byte-range ctx 128 191) (frag-byte-range ctx 128 191))))
+           ;; E1: exclude E1 9A 80
+           (f3e1 (frag-concat ctx (frag-byte-range ctx 225 225)
+                              (frag-alt ctx
+                                (frag-concat ctx (frag-byte-range-excl ctx 128 191 154) (frag-byte-range ctx 128 191))
+                                (frag-concat ctx (frag-byte-range ctx 154 154) (frag-byte-range ctx 129 191)))))
+           ;; E2: exclude E2 80 [80..8A,A8,A9,AF] and E2 81 9F
+           (e2-80-nonws (let* ((nd (nfa-new-node ctx 2 -1 -1))
+                               (en (if (fx< nd 0) -1 (nfa-new-node ctx 0 -1 -1))))
+                          (if (fx< en 0) -1
+                            (progn
+                              (nfa-bm-set-range! ctx nd 139 167)
+                              (nfa-bm-set-range! ctx nd 170 174)
+                              (nfa-bm-set-range! ctx nd 176 191)
+                              (patch-end! ctx nd en)
+                              (pack-frag nd en)))))
+           (f3e2 (frag-concat ctx (frag-byte-range ctx 226 226)
+                              (frag-alt ctx
+                                (frag-concat ctx (frag-byte-range ctx 130 191) (frag-byte-range ctx 128 191))
+                                (frag-alt ctx
+                                  (frag-concat ctx (frag-byte-range ctx 128 128) e2-80-nonws)
+                                  (frag-concat ctx (frag-byte-range ctx 129 129)
+                                               (frag-byte-range-excl ctx 128 191 159))))))
+           ;; E3: exclude E3 80 80
+           (f3e3 (frag-concat ctx (frag-byte-range ctx 227 227)
+                              (frag-alt ctx
+                                (frag-concat ctx (frag-byte-range ctx 129 191) (frag-byte-range ctx 128 191))
+                                (frag-concat ctx (frag-byte-range ctx 128 128) (frag-byte-range ctx 129 191)))))
+           ;; EF: exclude EF BB BF
+           (f3ef (frag-concat ctx (frag-byte-range ctx 239 239)
+                              (frag-alt ctx
+                                (frag-concat ctx (frag-byte-range-excl ctx 128 191 187) (frag-byte-range ctx 128 191))
+                                (frag-concat ctx (frag-byte-range ctx 187 187) (frag-byte-range ctx 128 190)))))
+           ;; 4-byte F0, F1-F3, F4
+           (f4f0 (frag-concat ctx (frag-byte-range ctx 240 240)
+                              (frag-concat ctx (frag-byte-range ctx 144 191)
+                                           (frag-concat ctx (frag-byte-range ctx 128 191) (frag-byte-range ctx 128 191)))))
+           (f4mid (frag-concat ctx (frag-byte-range ctx 241 243)
+                               (frag-concat ctx (frag-byte-range ctx 128 191)
+                                            (frag-concat ctx (frag-byte-range ctx 128 191) (frag-byte-range ctx 128 191)))))
+           (f4f4 (frag-concat ctx (frag-byte-range ctx 244 244)
+                              (frag-concat ctx (frag-byte-range ctx 128 143)
+                                           (frag-concat ctx (frag-byte-range ctx 128 191) (frag-byte-range ctx 128 191))))))
+      (frag-alt ctx
+        (frag-alt ctx (frag-alt ctx f2 f3e0) (frag-alt ctx f3ed f3mid))
+        (frag-alt ctx (frag-alt ctx f3e1 f3e2)
+                  (frag-alt ctx (frag-alt ctx f3e3 f3ef)
+                            (frag-alt ctx f4f0 (frag-alt ctx f4mid f4f4)))))))
+
+  ;; Return non-ASCII NFA fragment for 2-bit class mask (bit 0 = non-ws, bit 1 = ECMA ws).
+  (def- frag-for-nonascii-mask ((ctx int) (mask i64)) -> i64 !ffi
+    (cond
+      ((fx= mask 1) (frag-utf8-nonascii-nonws ctx))
+      ((fx= mask 2) (frag-utf8-ecma-ws ctx))
+      (t (frag-utf8-nonascii ctx 0))))
+
   ;; Intersect a single-byte NFA node bitmap with legal JSON string raw ASCII bytes when json-str-mode == 1
   (def- filter-json-ascii! ((ctx int) (sid i64)) -> i64 !ffi
     (if (fx= (ffi-read-i64-fx ctx 40) 0)
@@ -259,7 +372,7 @@
       ((and (fx>= b 97) (fx<= b 102)) (fx+ (fx- b 97) 10))
       (t -1)))
 
-  ;; Add shorthand class into bitmap node `sid`, returning 1 if non-ASCII UTF-8 should also be unioned (negated), -1 on error
+  ;; Add shorthand class into bitmap node `sid`, returning 2-bit non-ASCII mask (bit 0 = non-ws, bit 1 = ECMA ws), or -1 on error.
   (def- add-shorthand-to-bm! ((ctx int) (sid i64) (ch i64)) -> i64 !ffi
     (let ((jmode (ffi-read-i64-fx ctx 40)))
       (cond
@@ -270,25 +383,22 @@
          (nfa-bm-set-range! ctx sid 97 122)
          (nfa-bm-set! ctx sid 95)
          0)
-        ((fx= ch 115) ;; \s
+        ((fx= ch 115) ;; \s (ASCII ws + 19 ECMA-262 non-ASCII whitespace scalars)
          (nfa-bm-set! ctx sid 32) (nfa-bm-set! ctx sid 9) (nfa-bm-set! ctx sid 10)
          (nfa-bm-set! ctx sid 13) (nfa-bm-set! ctx sid 12) (nfa-bm-set! ctx sid 11)
-         0)
+         2)
         ((or (fx= ch 68) (fx= ch 87) (fx= ch 83)) ;; \D, \W, \S -> reject in JSON pattern mode!
-         (if (fx= jmode 1)
-           (nfa-set-err ctx (L/ERR_SYNTAX))
-           (progn
-             (cond
-               ((fx= ch 68)
-                (progn (nfa-bm-set-range! ctx sid 0 47) (nfa-bm-set-range! ctx sid 58 127)))
-               ((fx= ch 87)
-                (progn (nfa-bm-set-range! ctx sid 0 47) (nfa-bm-set-range! ctx sid 58 64)
-                       (nfa-bm-set-range! ctx sid 91 94) (nfa-bm-set! ctx sid 96)
-                       (nfa-bm-set-range! ctx sid 123 127)))
-               (t
-                (progn (nfa-bm-set-range! ctx sid 0 8) (nfa-bm-set-range! ctx sid 14 31)
-                       (nfa-bm-set-range! ctx sid 33 127))))
-             1)))
+         (cond
+           ((fx= jmode 1) (nfa-set-err ctx (L/ERR_SYNTAX)))
+           ((fx= ch 68)
+            (progn (nfa-bm-set-range! ctx sid 0 47) (nfa-bm-set-range! ctx sid 58 127) 3))
+           ((fx= ch 87)
+            (progn (nfa-bm-set-range! ctx sid 0 47) (nfa-bm-set-range! ctx sid 58 64)
+                   (nfa-bm-set-range! ctx sid 91 94) (nfa-bm-set! ctx sid 96)
+                   (nfa-bm-set-range! ctx sid 123 127) 3))
+           (t
+            (progn (nfa-bm-set-range! ctx sid 0 8) (nfa-bm-set-range! ctx sid 14 31)
+                   (nfa-bm-set-range! ctx sid 33 127) 1))))
         (t (nfa-set-err ctx (L/ERR_SYNTAX))))))
 
   ;; Parse escape sequence after '\'; returns byte (0..127), or -2 if shorthand handled, or -1 on error
@@ -328,11 +438,12 @@
         (ffi-write-u8 bm i (fxand (fxxor (ffi-read-u8 bm i) 255) 255))
         (invert-ascii-bm! ctx sid (fx+ i 1)))))
 
-  (def- parse-char-class-loop ((ctx int) (sid i64) (first i64)) -> i64 !ffi
+  ;; Parse items inside a bracketed character class `[...]`, accumulating the 2-bit non-ASCII mask.
+  (def- parse-char-class-loop ((ctx int) (sid i64) (first i64) (nonascii i64)) -> i64 !ffi
     (let ((b (peek-byte ctx)))
       (cond
         ((fx< b 0) (nfa-set-err ctx (L/ERR_SYNTAX)))
-        ((and (fx= b 93) (fx= first 0)) (next-byte ctx) 0) ;; ']'
+        ((and (fx= b 93) (fx= first 0)) (next-byte ctx) nonascii) ;; ']'
         ((fx= b 92) ;; '\'
          (next-byte ctx)
          (let ((ch (peek-byte ctx)))
@@ -340,17 +451,20 @@
              (progn
                (next-byte ctx)
                (let ((rc (add-shorthand-to-bm! ctx sid ch)))
-                 (if (fx< rc 0) -1 (parse-char-class-loop ctx sid 0))))
+                 (if (fx< rc 0)
+                   -1
+                   (parse-char-class-loop ctx sid 0 (fxor nonascii rc)))))
              (let ((eb (parse-escape-byte ctx)))
                (if (fx< eb 0)
                  -1
-                 (parse-class-range-tail ctx sid eb))))))
+                 (parse-class-range-tail ctx sid eb nonascii))))))
         ((fx> b 127) (nfa-set-err ctx (L/ERR_SYNTAX))) ;; non-ASCII inside [...] rejected fail-closed
         (t
          (next-byte ctx)
-         (parse-class-range-tail ctx sid b)))))
+         (parse-class-range-tail ctx sid b nonascii)))))
 
-  (def- parse-class-range-tail ((ctx int) (sid i64) (lo i64)) -> i64 !ffi
+  ;; Finish either a single class character or an `a-z` character range inside `[...]`.
+  (def- parse-class-range-tail ((ctx int) (sid i64) (lo i64) (nonascii i64)) -> i64 !ffi
     (if (and (fx= (peek-byte ctx) 45) ;; '-'
              (let ((p2 (fx+ (ffi-read-i64-fx ctx 16) 1)))
                (and (fx< p2 (ffi-read-i64-fx ctx 24))
@@ -363,10 +477,10 @@
             (nfa-set-err ctx (L/ERR_SYNTAX))
             (progn
               (nfa-bm-set-range! ctx sid lo hi)
-              (parse-char-class-loop ctx sid 0)))))
+              (parse-char-class-loop ctx sid 0 nonascii)))))
       (progn
         (nfa-bm-set! ctx sid lo)
-        (parse-char-class-loop ctx sid 0))))
+        (parse-char-class-loop ctx sid 0 nonascii))))
 
   (def- parse-char-class ((ctx int)) -> i64 !ffi
     (let* ((neg (if (fx= (peek-byte ctx) 94) (progn (next-byte ctx) 1) 0))
@@ -374,15 +488,15 @@
            (e (if (fx< s 0) -1 (nfa-new-node ctx 0 -1 -1))))
       (if (fx< e 0)
         -1
-        (let ((rc (parse-char-class-loop ctx s 1)))
+        (let ((rc (parse-char-class-loop ctx s 1 0)))
           (if (fx< rc 0)
             -1
-            (progn
+            (let ((want-mask (if (fx= neg 1) (fxxor rc 3) rc)))
               (if (fx= neg 1) (invert-ascii-bm! ctx s 0) 0)
               (filter-json-ascii! ctx s)
               (patch-end! ctx s e)
-              (if (fx= neg 1)
-                (frag-alt ctx (pack-frag s e) (frag-utf8-nonascii ctx 0))
+              (if (fx> want-mask 0)
+                (frag-alt ctx (pack-frag s e) (frag-for-nonascii-mask ctx want-mask))
                 (pack-frag s e))))))))
 
   ;; Parse decimal non-negative integer inside {m,n}
@@ -397,6 +511,41 @@
              (parse-uint ctx (fx+ (fx* acc 10) (fx- b 48)) (fx+ digits 1)))))
         ((fx= digits 0) -1)
         (t acc))))
+
+  ;; Parse a single validated RFC 3629 multi-byte UTF-8 scalar literal (lead byte b0 > 127) as ONE atom
+  (def- parse-utf8-literal ((ctx int) (b0 i64)) -> i64 !ffi
+    (cond
+      ((and (fx>= b0 194) (fx<= b0 223))
+       (let ((b1 (next-byte ctx)))
+         (if (or (fx< b1 128) (fx> b1 191))
+           (nfa-set-err ctx (L/ERR_SYNTAX))
+           (frag-concat ctx (frag-byte-range ctx b0 b0) (frag-byte-range ctx b1 b1)))))
+      ((and (fx>= b0 224) (fx<= b0 239))
+       (let* ((b1 (next-byte ctx))
+              (b2 (next-byte ctx))
+              (b1-ok (cond
+                       ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191)))
+                       ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159)))
+                       (t (and (fx>= b1 128) (fx<= b1 191))))))
+         (if (or (not b1-ok) (fx< b2 128) (fx> b2 191))
+           (nfa-set-err ctx (L/ERR_SYNTAX))
+           (frag-concat ctx (frag-byte-range ctx b0 b0)
+                        (frag-concat ctx (frag-byte-range ctx b1 b1) (frag-byte-range ctx b2 b2))))))
+      ((and (fx>= b0 240) (fx<= b0 244))
+       (let* ((b1 (next-byte ctx))
+              (b2 (next-byte ctx))
+              (b3 (next-byte ctx))
+              (b1-ok (cond
+                       ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191)))
+                       ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
+                       (t (and (fx>= b1 128) (fx<= b1 191))))))
+         (if (or (not b1-ok) (fx< b2 128) (fx> b2 191) (fx< b3 128) (fx> b3 191))
+           (nfa-set-err ctx (L/ERR_SYNTAX))
+           (frag-concat ctx (frag-byte-range ctx b0 b0)
+                        (frag-concat ctx (frag-byte-range ctx b1 b1)
+                                     (frag-concat ctx (frag-byte-range ctx b2 b2)
+                                                  (frag-byte-range ctx b3 b3)))))))
+      (t (nfa-set-err ctx (L/ERR_SYNTAX)))))
 
   ;; Parse a single regex atom (without quantifiers)
   (def- parse-atom ((ctx int)) -> i64 !ffi
@@ -443,8 +592,8 @@
                        (progn
                          (filter-json-ascii! ctx s)
                          (patch-end! ctx s e)
-                         (if (fx= rc 1)
-                           (frag-alt ctx (pack-frag s e) (frag-utf8-nonascii ctx 0))
+                         (if (fx> rc 0)
+                           (frag-alt ctx (pack-frag s e) (frag-for-nonascii-mask ctx rc))
                            (pack-frag s e))))))))
              (let ((eb (parse-escape-byte ctx)))
                (if (fx< eb 0)
@@ -459,9 +608,9 @@
                        (patch-end! ctx s e)
                        (pack-frag s e)))))))))
         ((fx> b 127)
-         ;; Literal multi-byte UTF-8 sequence in pattern: match exact raw UTF-8 bytes
+         ;; Literal multi-byte UTF-8 scalar in pattern: validate RFC 3629 sequence as ONE atom
          (next-byte ctx)
-         (frag-byte-range ctx b b))
+         (parse-utf8-literal ctx b))
         (t
          (next-byte ctx)
          (let* ((s (nfa-new-node ctx 2 -1 -1))
@@ -727,26 +876,205 @@
       0
       (progn (ffi-write-i32 p (fxshl i 2) -1) (init-htab p (fx+ i 1) n))))
 
-  ;; Emit compiled DFA states [0..nd-1] into DpdaBuilder rule `r` starting at local state offset `ls-base`
-  (def- emit-dfa-trans-row ((b int) (r i64) (d i64) (ls-base i64) (bv i64) (dfa-trans int)) -> i64 !ffi
+  ;; Count unique (d -> nx) DFA transitions per target nx for row d across bv=0..255.
+  (def- dfa-rev-count-row ((dfa-trans int) (d i64) (bv i64) (seen int) (rev-deg int) (acc i64)) -> i64 !ffi
+    (if (fx>= bv 256) acc
+      (let ((nx (ffi-read-i32 dfa-trans (fxshl (fx+ (fxshl d 8) bv) 2))))
+        (if (fx>= nx 0)
+          (let ((stamp (fx+ d 1)))
+            (if (not (fx= (ffi-read-i32 seen (fxshl nx 2)) stamp))
+              (progn
+                (ffi-write-i32 seen (fxshl nx 2) stamp)
+                (let ((p (fxshl (fx+ nx 1) 2)))
+                  (ffi-write-i32 rev-deg p (fx+ (ffi-read-i32 rev-deg p) 1)))
+                (dfa-rev-count-row dfa-trans d (fx+ bv 1) seen rev-deg (fx+ acc 1)))
+              (dfa-rev-count-row dfa-trans d (fx+ bv 1) seen rev-deg acc)))
+          (dfa-rev-count-row dfa-trans d (fx+ bv 1) seen rev-deg acc)))))
+
+  ;; Count total unique DFA transitions across states 0..nd-1.
+  (def- dfa-rev-count-all ((dfa-trans int) (d i64) (nd i64) (seen int) (rev-deg int) (acc i64)) -> i64 !ffi
+    (if (fx>= d nd) acc
+      (dfa-rev-count-all dfa-trans (fx+ d 1) nd seen rev-deg
+                         (dfa-rev-count-row dfa-trans d 0 seen rev-deg acc))))
+
+  ;; Compute in-place CSR prefix sums on `deg[0..n]` and copy offsets into `cur[0..n-1]`.
+  (def- dfa-prefix-sum ((deg int) (cur int) (i i64) (n i64) (run i64)) -> i64 !ffi
+    (if (fx> i n) run
+      (let ((next (fx+ run (ffi-read-i32 deg (fxshl i 2)))))
+        (ffi-write-i32 deg (fxshl i 2) next)
+        (if (fx< i n) (ffi-write-i32 cur (fxshl i 2) next) 0)
+        (dfa-prefix-sum deg cur (fx+ i 1) n next))))
+
+  ;; Fill reverse-transition CSR for DFA state d across bv=0..255.
+  (def- dfa-rev-fill-row ((dfa-trans int) (d i64) (bv i64) (seen int) (rev-cur int) (rev-src int)) -> i64 !ffi
+    (if (fx>= bv 256) 0
+      (let ((nx (ffi-read-i32 dfa-trans (fxshl (fx+ (fxshl d 8) bv) 2))))
+        (if (fx>= nx 0)
+          (let ((stamp (fx+ d 1))
+                (p (fxshl nx 2)))
+            (if (not (fx= (ffi-read-i32 seen p) stamp))
+              (let ((pos (ffi-read-i32 rev-cur p)))
+                (ffi-write-i32 seen p stamp)
+                (ffi-write-i32 rev-src (fxshl pos 2) d)
+                (ffi-write-i32 rev-cur p (fx+ pos 1))
+                (dfa-rev-fill-row dfa-trans d (fx+ bv 1) seen rev-cur rev-src))
+              (dfa-rev-fill-row dfa-trans d (fx+ bv 1) seen rev-cur rev-src)))
+          (dfa-rev-fill-row dfa-trans d (fx+ bv 1) seen rev-cur rev-src)))))
+
+  ;; Fill reverse-transition CSR across all DFA states 0..nd-1.
+  (def- dfa-rev-fill-all ((dfa-trans int) (d i64) (nd i64) (seen int) (rev-cur int) (rev-src int)) -> i64 !ffi
+    (if (fx>= d nd) 0
+      (progn
+        (dfa-rev-fill-row dfa-trans d 0 seen rev-cur rev-src)
+        (dfa-rev-fill-all dfa-trans (fx+ d 1) nd seen rev-cur rev-src))))
+
+  ;; Seed reverse-BFS queue with all accepting DFA states.
+  (def- dfa-seed-accept ((d i64) (nd i64) (match-sid i64) (row-bytes i64)
+                         (dfa-sets int) (live int) (q int) (qt i64)) -> i64 !ffi
+    (cond
+      ((fx>= d nd) qt)
+      ((fx= (L/test-bit-u32 (ffi-ptr-add dfa-sets (fx* d row-bytes)) match-sid) 1)
+       (progn
+         (ffi-write-u8 live d 1)
+         (ffi-write-i32 q (fxshl qt 2) d)
+         (dfa-seed-accept (fx+ d 1) nd match-sid row-bytes dfa-sets live q (fx+ qt 1))))
+      (t
+       (dfa-seed-accept (fx+ d 1) nd match-sid row-bytes dfa-sets live q qt))))
+
+  ;; Relax reverse DFA predecessors in `rev-src[i..end)`.
+  (def- dfa-relax-rev ((rev-src int) (i i64) (end i64) (live int) (q int) (qt i64)) -> i64 !ffi
+    (if (fx>= i end) qt
+      (let ((v (ffi-read-i32 rev-src (fxshl i 2))))
+        (if (fx= (ffi-read-u8 live v) 0)
+          (progn
+            (ffi-write-u8 live v 1)
+            (ffi-write-i32 q (fxshl qt 2) v)
+            (dfa-relax-rev rev-src (fx+ i 1) end live q (fx+ qt 1)))
+          (dfa-relax-rev rev-src (fx+ i 1) end live q qt)))))
+
+  ;; Reverse BFS marking all co-reachable DFA states in `live[0..nd)`.
+  (def- dfa-coreach-bfs ((rev-deg int) (rev-src int) (live int) (q int) (qh i64) (qt i64)) -> i64 !ffi
+    (if (fx>= qh qt) 0
+      (let* ((u (ffi-read-i32 q (fxshl qh 2)))
+             (s0 (ffi-read-i32 rev-deg (fxshl u 2)))
+             (s1 (ffi-read-i32 rev-deg (fxshl (fx+ u 1) 2)))
+             (qt1 (dfa-relax-rev rev-src s0 s1 live q qt)))
+        (dfa-coreach-bfs rev-deg rev-src live q (fx+ qh 1) qt1))))
+
+  ;; Assign contiguous IDs `0..live-nd-1` to co-reachable DFA states (`-1` for dead states).
+  (def- dfa-build-remap ((d i64) (nd i64) (live int) (remap int) (next-id i64)) -> i64 !ffi
+    (cond
+      ((fx>= d nd) next-id)
+      ((fx= (ffi-read-u8 live d) 1)
+       (progn
+         (ffi-write-i32 remap (fxshl d 2) next-id)
+         (dfa-build-remap (fx+ d 1) nd live remap (fx+ next-id 1))))
+      (t
+       (progn
+         (ffi-write-i32 remap (fxshl d 2) -1)
+         (dfa-build-remap (fx+ d 1) nd live remap next-id)))))
+
+  ;; Emit compiled DFA transitions for live state `d` (remapped to `rd`) skipping dead targets.
+  (def- emit-dfa-trans-row ((b int) (r i64) (d i64) (rd i64) (ls-base i64) (bv i64)
+                            (dfa-trans int) (remap int)) -> i64 !ffi
     (if (fx>= bv 256)
       0
       (let ((nx (ffi-read-i32 dfa-trans (fxshl (fx+ (fxshl d 8) bv) 2))))
-        (if (fx>= nx 0) (D/dpda-set-trans b r (fx+ ls-base d) bv (L/pack-act-shift (fx+ ls-base nx))) 0)
-        (emit-dfa-trans-row b r d ls-base (fx+ bv 1) dfa-trans))))
+        (if (fx>= nx 0)
+          (let ((rnx (ffi-read-i32 remap (fxshl nx 2))))
+            (if (fx>= rnx 0)
+              (D/dpda-set-trans b r (fx+ ls-base rd) bv (L/pack-act-shift (fx+ ls-base rnx)))
+              0))
+          0)
+        (emit-dfa-trans-row b r d rd ls-base (fx+ bv 1) dfa-trans remap))))
 
+  ;; Emit live DFA states into standalone rule `r` starting at `ls-base`.
   (def- emit-dfa-states ((b int) (r i64) (d i64) (nd i64) (ls-base i64) (match-sid i64)
-                         (row-bytes i64) (dfa-sets int) (dfa-trans int)) -> i64 !ffi
+                         (row-bytes i64) (dfa-sets int) (dfa-trans int) (remap int)) -> i64 !ffi
     (if (fx>= d nd)
       0
-      (let ((is-acc (L/test-bit-u32 (ffi-ptr-add dfa-sets (fx* d row-bytes)) match-sid)))
-        (if (fx= is-acc 1) (D/dpda-set-accept b r (fx+ ls-base d) 1) 0)
-        (emit-dfa-trans-row b r d ls-base 0 dfa-trans)
-        (emit-dfa-states b r (fx+ d 1) nd ls-base match-sid row-bytes dfa-sets dfa-trans))))
+      (let ((rd (ffi-read-i32 remap (fxshl d 2))))
+        (if (fx>= rd 0)
+          (let ((is-acc (L/test-bit-u32 (ffi-ptr-add dfa-sets (fx* d row-bytes)) match-sid)))
+            (if (fx= is-acc 1) (D/dpda-set-accept b r (fx+ ls-base rd) 1) 0)
+            (emit-dfa-trans-row b r d rd ls-base 0 dfa-trans remap))
+          0)
+        (emit-dfa-states b r (fx+ d 1) nd ls-base match-sid row-bytes dfa-sets dfa-trans remap))))
 
-  ;; Compile regex bytes [pat .. pat+pat-len) into a new rule inside DpdaBuilder `b`.
-  ;; Returns rule_id (>= 0) or negative error code (-4 syntax, -6 limit).
-  (def compile-regex-into-rule ((b int) (pat int) (pat-len i64) (json-str-mode i64)) -> i64 !ffi
+  ;; Allocate `rem` states inside existing rule `r`, returning the first global state ID or negative error.
+  (def- alloc-rule-states ((b int) (r i64) (rem i64) (idx i64) (first i64)) -> i64 !ffi
+    (if (fx<= rem 0) first
+      (let ((s (D/dpda-add-state b r)))
+        (if (fx< s 0) s (alloc-rule-states b r (fx- rem 1) (fx+ idx 1) (if (fx= idx 0) s first))))))
+
+  ;; Emit live quoted JSON-string DFA states directly into rule `r` (closing `"` -> `s-end`).
+  (def- emit-quoted-dfa-states ((b int) (r i64) (d i64) (nd i64) (s-base i64) (s-end i64) (match-sid i64)
+                                (row-bytes i64) (dfa-sets int) (dfa-trans int) (remap int)) -> i64 !ffi
+    (if (fx>= d nd)
+      0
+      (let ((rd (ffi-read-i32 remap (fxshl d 2))))
+        (if (fx>= rd 0)
+          (let ((is-acc (L/test-bit-u32 (ffi-ptr-add dfa-sets (fx* d row-bytes)) match-sid)))
+            (emit-dfa-trans-row b r d rd s-base 0 dfa-trans remap)
+            (if (fx= is-acc 1) (D/dpda-set-trans b r (fx+ s-base rd) 34 (L/pack-act-shift s-end)) 0))
+          0)
+        (emit-quoted-dfa-states b r (fx+ d 1) nd s-base s-end match-sid row-bytes dfa-sets dfa-trans remap))))
+
+  ;; Trim dead (non-co-reachable) DFA states and emit live states into `b` (rejecting empty languages with -4).
+  (def- finish-regex-emit ((b int) (target-r i64) (nd i64) (match-sid i64) (row-bytes i64)
+                           (dfa-sets int) (dfa-trans int) (quoted bool)) -> i64 !ffi
+    (let* ((o-live 0)
+           (o-q (L/align8 (fx+ o-live nd)))
+           (o-seen (L/align8 (fx+ o-q (fxshl nd 2))))
+           (o-rdeg (L/align8 (fx+ o-seen (fxshl nd 2))))
+           (o-rcur (L/align8 (fx+ o-rdeg (fxshl (fx+ nd 1) 2))))
+           (o-remap (L/align8 (fx+ o-rcur (fxshl nd 2))))
+           (tscr-sz (L/align64 (fx+ o-remap (fxshl nd 2))))
+           (tscr (ffi-alloc-buf tscr-sz)))
+      (if (ffi-ptr-null? tscr)
+        (L/ERR_LIMIT)
+        (let* ((_zt (ffi-zeroize! tscr tscr-sz))
+               (live (ffi-ptr-add tscr o-live))
+               (q (ffi-ptr-add tscr o-q))
+               (seen (ffi-ptr-add tscr o-seen))
+               (rev-deg (ffi-ptr-add tscr o-rdeg))
+               (rev-cur (ffi-ptr-add tscr o-rcur))
+               (remap (ffi-ptr-add tscr o-remap))
+               (tot-e (dfa-rev-count-all dfa-trans 0 nd seen rev-deg 0))
+               (e-sz (L/align64 (fxshl (if (fx> tot-e 0) tot-e 1) 2)))
+               (rev-src (ffi-alloc-buf e-sz)))
+          (if (ffi-ptr-null? rev-src)
+            (progn (ffi-free-buf tscr tscr-sz) (L/ERR_LIMIT))
+            (progn
+              (dfa-prefix-sum rev-deg rev-cur 0 nd 0)
+              (ffi-zeroize! seen (fxshl nd 2))
+              (dfa-rev-fill-all dfa-trans 0 nd seen rev-cur rev-src)
+              (let* ((qt0 (dfa-seed-accept 0 nd match-sid row-bytes dfa-sets live q 0))
+                     (_bfs (dfa-coreach-bfs rev-deg rev-src live q 0 qt0))
+                     (res (if (fx= (ffi-read-u8 live 0) 0)
+                            (L/ERR_SYNTAX)
+                            (let ((live-nd (dfa-build-remap 0 nd live remap 0)))
+                              (if (not quoted)
+                                (let ((r (D/dpda-add-rule b live-nd)))
+                                  (if (fx< r 0) r
+                                    (let ((g0 (D/dpda-rule-start b r)))
+                                      (emit-dfa-states b r 0 nd g0 match-sid row-bytes dfa-sets dfa-trans remap)
+                                      r)))
+                                (let ((s-end (D/dpda-add-state b target-r)))
+                                  (if (fx< s-end 0) s-end
+                                    (let ((s-base (alloc-rule-states b target-r live-nd 0 -1)))
+                                      (if (fx< s-base 0) s-base
+                                        (progn
+                                          (D/dpda-set-trans b target-r (D/dpda-rule-start b target-r) 34 (L/pack-act-shift s-base))
+                                          (D/dpda-set-accept b target-r s-end 1)
+                                          (emit-quoted-dfa-states b target-r 0 nd s-base s-end match-sid row-bytes dfa-sets dfa-trans remap)
+                                          0))))))))))
+                (ffi-free-buf rev-src e-sz)
+                (ffi-free-buf tscr tscr-sz)
+                res)))))))
+
+  ;; Shared NFA -> Subset DFA -> DPDA emission core (NULL-checks scratch allocation).
+  (def- compile-regex-core ((b int) (target-r i64) (pat int) (pat-len i64) (json-str-mode i64) (quoted bool)) -> i64 !ffi
     (if (or (fx< pat-len 0) (and (fx> pat-len 0) (ffi-ptr-null? pat)))
       (L/ERR_INVALID)
       (let* ((nw (NFA_WORDS))
@@ -760,53 +1088,60 @@
              (s6 (L/align64 (fx+ s5 (fx* (L/MAX_DFA_STATES) row-bytes))))  ;; dfa-sets
              (s7 (L/align64 (fx+ s6 (fxshl (fx* (L/MAX_DFA_STATES) 256) 2)))) ;; dfa-trans
              (scr-sz (L/align64 (fx+ s7 64)))                              ;; n-dfa-ptr
-             (scr (ffi-alloc-buf scr-sz))
-             (ctx (ffi-ptr-add scr s0))
-             (nodes (ffi-ptr-add scr s1))
-             (cand (ffi-ptr-add scr s2))
-             (stk (ffi-ptr-add scr s3))
-             (htab (ffi-ptr-add scr s4))
-             (dfa-sets (ffi-ptr-add scr s5))
-             (dfa-trans (ffi-ptr-add scr s6))
-             (n-dfa-ptr (ffi-ptr-add scr s7)))
-        (ffi-zeroize! ctx 64)
-        (ffi-write-i64 ctx 24 pat-len)
-        (ffi-write-i64 ctx 40 json-str-mode)
-        (ffi-write-i64 ctx 48 pat)
-        (ffi-write-i64 ctx 56 nodes)
-        (let* ((frag (if (fx= json-str-mode 1)
-                       (let ((b0 (parse-pattern-branch ctx)))
-                         (if (fx< b0 0) -1 (parse-pattern-alt-loop ctx b0)))
-                       (parse-alt ctx)))
-               (end-pos (ffi-read-i64-fx ctx 16))
-               (err (nfa-err ctx)))
-          (if (or (fx< frag 0) (not (fx= err 0)) (not (fx= end-pos pat-len)))
-            (let ((ret (if (not (fx= err 0)) err (L/ERR_SYNTAX))))
-              (ffi-free-buf scr scr-sz)
-              ret)
-            (let ((match-sid (nfa-new-node ctx 3 -1 -1)))
-              (if (fx< match-sid 0)
-                (progn (ffi-free-buf scr scr-sz) (L/ERR_LIMIT))
-                (progn
-                  (patch-end! ctx (frag-end frag) match-sid)
-                  (init-htab htab 0 8192)
-                  (ffi-write-i32 n-dfa-ptr 0 0)
-                  (ffi-zeroize! cand row-bytes)
-                  (let ((sp0 (nfa-set-add! cand stk 0 (frag-start frag))))
-                    (eps-closure-loop nodes cand stk sp0)
-                    (let ((d0 (dfa-find-or-add cand nw row-bytes dfa-sets htab n-dfa-ptr)))
-                      (if (fx< d0 0)
-                        (progn (ffi-free-buf scr scr-sz) d0)
-                        (let ((nd (expand-dfa-loop 0 nodes nw row-bytes cand stk dfa-sets htab n-dfa-ptr dfa-trans)))
-                          (if (fx< nd 0)
-                            (progn (ffi-free-buf scr scr-sz) nd)
-                            (let ((r (D/dpda-add-rule b nd)))
-                              (if (fx< r 0)
-                                (progn (ffi-free-buf scr scr-sz) r)
-                                (let ((g0 (D/dpda-rule-start b r)))
-                                  (emit-dfa-states b r 0 nd g0 match-sid row-bytes dfa-sets dfa-trans)
+             (scr (ffi-alloc-buf scr-sz)))
+        (if (ffi-ptr-null? scr)
+          (L/ERR_LIMIT)
+          (let* ((ctx (ffi-ptr-add scr s0))
+                 (nodes (ffi-ptr-add scr s1))
+                 (cand (ffi-ptr-add scr s2))
+                 (stk (ffi-ptr-add scr s3))
+                 (htab (ffi-ptr-add scr s4))
+                 (dfa-sets (ffi-ptr-add scr s5))
+                 (dfa-trans (ffi-ptr-add scr s6))
+                 (n-dfa-ptr (ffi-ptr-add scr s7)))
+            (ffi-zeroize! ctx 64)
+            (ffi-write-i64 ctx 24 pat-len)
+            (ffi-write-i64 ctx 40 json-str-mode)
+            (ffi-write-i64 ctx 48 pat)
+            (ffi-write-i64 ctx 56 nodes)
+            (let* ((frag (if (fx= json-str-mode 1)
+                           (let ((b0 (parse-pattern-branch ctx)))
+                             (if (fx< b0 0) -1 (parse-pattern-alt-loop ctx b0)))
+                           (parse-alt ctx)))
+                   (end-pos (ffi-read-i64-fx ctx 16))
+                   (err (nfa-err ctx)))
+              (if (or (fx< frag 0) (not (fx= err 0)) (not (fx= end-pos pat-len)))
+                (let ((ret (if (not (fx= err 0)) err (L/ERR_SYNTAX))))
+                  (ffi-free-buf scr scr-sz)
+                  ret)
+                (let ((match-sid (nfa-new-node ctx 3 -1 -1)))
+                  (if (fx< match-sid 0)
+                    (progn (ffi-free-buf scr scr-sz) (L/ERR_LIMIT))
+                    (progn
+                      (patch-end! ctx (frag-end frag) match-sid)
+                      (init-htab htab 0 8192)
+                      (ffi-write-i32 n-dfa-ptr 0 0)
+                      (ffi-zeroize! cand row-bytes)
+                      (let ((sp0 (nfa-set-add! cand stk 0 (frag-start frag))))
+                        (eps-closure-loop nodes cand stk sp0)
+                        (let ((d0 (dfa-find-or-add cand nw row-bytes dfa-sets htab n-dfa-ptr)))
+                          (if (fx< d0 0)
+                            (progn (ffi-free-buf scr scr-sz) d0)
+                            (let ((nd (expand-dfa-loop 0 nodes nw row-bytes cand stk dfa-sets htab n-dfa-ptr dfa-trans)))
+                              (if (fx< nd 0)
+                                (progn (ffi-free-buf scr scr-sz) nd)
+                                (let ((res (finish-regex-emit b target-r nd match-sid row-bytes dfa-sets dfa-trans quoted)))
                                   (ffi-free-buf scr scr-sz)
-                                  r))))))))))))))))
+                                  res))))))))))))))))
+
+  ;; Compile regex bytes [pat .. pat+pat-len) into a new rule inside DpdaBuilder `b`.
+  ;; Returns rule_id (>= 0) or negative error code (-4 syntax, -6 limit).
+  (def compile-regex-into-rule ((b int) (pat int) (pat-len i64) (json-str-mode i64)) -> i64 !ffi
+    (compile-regex-core b -1 pat pat-len json-str-mode nil))
+
+  ;; Compile a JSON Schema string pattern directly into existing rule `r` wrapped in quotes (zero scratch DpdaBuilder).
+  (def compile-quoted-regex-into-existing-rule ((b int) (r i64) (pat int) (pat-len i64)) -> i64 !ffi
+    (compile-regex-core b r pat pat-len 1 t))
 
   ;; Public `alien_fsm_compile_regex` entry point
   (def compile-regex-grammar ((vmem int) (pat int) (pat-len i64) (flags i64) (gmem int) (gcap i64)) -> i64 !ffi
@@ -814,10 +1149,12 @@
       ((not (fx= (fxand flags -4) 0)) (L/ERR_INVALID))
       ((and (not (ffi-ptr-null? gmem)) (fx> pat-len 0) (L/ranges-overlap? gmem gcap pat pat-len)) (L/ERR_INVALID))
       (t
-       (let* ((b (D/dpda-new 4 (L/MAX_DFA_STATES)))
-              (r (compile-regex-into-rule b pat pat-len 0)))
-         (if (fx< r 0)
-           (progn (D/dpda-free b) r)
-           (let ((rc (D/dpda-finalize-and-emit b vmem gmem gcap)))
-             (D/dpda-free b)
-             rc)))))))
+       (let ((b (D/dpda-new 4 (L/MAX_DFA_STATES))))
+         (if (ffi-ptr-null? b)
+           (L/ERR_LIMIT)
+           (let ((r (compile-regex-into-rule b pat pat-len 0)))
+             (if (fx< r 0)
+               (progn (D/dpda-free b) r)
+               (let ((rc (D/dpda-finalize-and-emit b vmem gmem gcap)))
+                 (D/dpda-free b)
+                 rc)))))))))

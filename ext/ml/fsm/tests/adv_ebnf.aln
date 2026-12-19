@@ -1,0 +1,597 @@
+;;; ext/ml/fsm/tests/adv_ebnf.aln -- Pure-Alien adversarial EBNF soundness, UTF-8, productivity,
+;;; literal-alternation capacity (1000-branch trie & nested NFA), DFA hash-collision, and
+;;; multi-pass FIRST fixpoint tests.
+
+(module adv_ebnf
+  (import adv_abi :as A)
+  (export run-ebnf-adversarial)
+
+  ;; Reject every invalid / unsound / non-productive EBNF grammar fail-closed with -4.
+  (def- check-reject-list ((vp int) (xs (list str))) -> i64 (!io !ffi)
+    (if (null xs) 0
+      (progn
+        (A/assert-reject-syntax vp 2 (car xs) 0 (cat "ebnf-reject: " (car xs)))
+        (check-reject-list vp (cdr xs)))))
+
+  ;; Build a flat alternation of `n` 4-char literals: "xa00" | "xa01" | ... | "xj99".
+  (def- build-n-alt4 ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-byte! sb 10))
+      (let ((d0 (fx+ 97 (fx/ i 100)))
+            (d1 (fx+ 48 (fx/ (fxmod i 100) 10)))
+            (d2 (fx+ 48 (fxmod i 10))))
+        (build-n-alt4 (fx+ i 1) n
+          (strbuf-push-byte!
+            (strbuf-push-byte!
+              (strbuf-push-byte!
+                (strbuf-push-byte!
+                  (strbuf-push-byte!
+                    (strbuf-push-byte!
+                      (strbuf-push-str! sb (if (fx> i 0) " | " "")) 34) 120) d0) d1) d2) 34)))))
+
+  ;; Build a flat alternation of `n` 8-char literals: "city0000" | ... | "city0999".
+  (def- build-n-alt8 ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-byte! sb 10))
+      (let ((d0 (fx+ 48 (fx/ i 1000)))
+            (d1 (fx+ 48 (fx/ (fxmod i 1000) 100)))
+            (d2 (fx+ 48 (fx/ (fxmod i 100) 10)))
+            (d3 (fx+ 48 (fxmod i 10))))
+        (build-n-alt8 (fx+ i 1) n
+          (strbuf-push-byte!
+            (strbuf-push-byte!
+              (strbuf-push-byte!
+                (strbuf-push-byte!
+                  (strbuf-push-byte!
+                    (strbuf-push-str! sb (if (fx> i 0) " | \"city" "\"city"))
+                    d0) d1) d2) d3) 34)))))
+
+  ;; Build `n` distinct-prefix 12-char literals to exceed MAX_DFA_STATES (4096) in the literal trie.
+  (def- build-wide-trie ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-byte! sb 10))
+      (let ((a (fx+ 97 (fxmod i 26)))
+            (b (fx+ 97 (fxmod (fx/ i 26) 26)))
+            (c (fx+ 48 (fxmod i 10)))
+            (sep (if (fx> i 0) " | \"" "\"")))
+        (build-wide-trie (fx+ i 1) n
+          (strbuf-push-str!
+            (strbuf-push-byte!
+              (strbuf-push-byte!
+                (strbuf-push-byte!
+                  (strbuf-push-str! sb sep) a) b) c) "012345678\"")))))
+
+  ;; Map index `k` in 0..63 to a safe unescaped printable ASCII byte (`0-9`, `A-Z`, `a-z`, `_`, `-`).
+  (def- safe64-byte ((k i64)) -> i64
+    (cond
+      ((fx< k 10) (fx+ 48 k))
+      ((fx< k 36) (fx+ 55 k))
+      ((fx< k 62) (fx+ 61 k))
+      ((fx= k 62) 95)
+      (t 45)))
+
+  ;; Build `n` distinct 3-char literals `"<c0><c1>x"` (`ceil(n/64) + n` unique proper prefixes).
+  (def- build-trie3 ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-byte! sb 10))
+      (let ((c0 (safe64-byte (fx/ i 64)))
+            (c1 (safe64-byte (fxmod i 64)))
+            (sep (if (fx> i 0) " | \"" "\"")))
+        (build-trie3 (fx+ i 1) n
+          (strbuf-push-str!
+            (strbuf-push-byte!
+              (strbuf-push-byte!
+                (strbuf-push-str! sb sep) c0) c1) "x\"")))))
+
+  ;; Build `n` (<= 260) distinct 2-char-prefixed calls `"<a..z><0..9>" x` for CSR scratch sizing checks.
+  (def- build-call-fanout ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-str! sb "\nx ::= \"z\"\n"))
+      (let ((c0 (fx+ 97 (fx/ i 10)))
+            (c1 (fx+ 48 (fxmod i 10)))
+            (sep (if (fx> i 0) " | \"" "\"")))
+        (build-call-fanout (fx+ i 1) n
+          (strbuf-push-str!
+            (strbuf-push-byte!
+              (strbuf-push-byte!
+                (strbuf-push-str! sb sep) c0) c1) "\" x")))))
+
+  ;; Build `n` (<= 4096) distinct 2-char-prefixed calls over safe64 alphabet for large CSR page boundaries.
+  (def- build-call-fanout64 ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-str! sb "\nx ::= \"z\"\n"))
+      (let ((c0 (safe64-byte (fx/ i 64)))
+            (c1 (safe64-byte (fxmod i 64)))
+            (sep (if (fx> i 0) " | \"" "\"")))
+        (build-call-fanout64 (fx+ i 1) n
+          (strbuf-push-str!
+            (strbuf-push-byte!
+              (strbuf-push-byte!
+                (strbuf-push-str! sb sep) c0) c1) "\" x")))))
+
+  ;; Build `n` diverse-prefix 4-char literals (`~2n` DFA states, `~5n` NFA nodes when nested).
+  (def- build-diverse-alt4 ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-byte! sb 10))
+      (let ((c0 (safe64-byte (fxmod (fx* i 17) 64)))
+            (c1 (safe64-byte (fxmod (fx+ (fx* i 29) (fx/ i 64)) 64)))
+            (c2 (safe64-byte (fxmod (fx+ (fx* i 43) (fx/ i 32)) 64)))
+            (c3 (safe64-byte (fxmod (fx* i 7) 64)))
+            (sep (if (fx> i 0) " | \"" "\"")))
+        (build-diverse-alt4 (fx+ i 1) n
+          (strbuf-push-byte!
+            (strbuf-push-byte!
+              (strbuf-push-byte!
+                (strbuf-push-byte!
+                  (strbuf-push-byte!
+                    (strbuf-push-str! sb sep) c0) c1) c2) c3) 34)))))
+
+  ;; Build `n4` four-char and `n5` five-char branches (`5*n4 + 6*n5 + 2` NFA nodes in `root ::= (...) ")"`).
+  (def- build-exact-nfa-alt ((i i64) (n4 i64) (tot i64) (sb !strbuf)) -> str
+    (if (fx>= i tot)
+      (strbuf-to-str (strbuf-push-str! sb ") \")\"\n"))
+      (let* ((sep (if (fx> i 0) " | \"" "\""))
+             (tail (if (fx< i n4) "00\"" "000\"")))
+        (if (fx= i 0)
+          (build-exact-nfa-alt (fx+ i 1) n4 tot (strbuf-push-str! sb "\"~000\""))
+          (let ((c0 (safe64-byte (fx/ i 64)))
+                (c1 (safe64-byte (fxmod i 64))))
+            (build-exact-nfa-alt (fx+ i 1) n4 tot
+              (strbuf-push-str!
+                (strbuf-push-byte!
+                  (strbuf-push-byte!
+                    (strbuf-push-str! sb sep) c0) c1) tail)))))))
+
+  ;; Return t iff string `s` appears in list `xs`.
+  (def- str-in-list? ((xs (list str)) (s str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) s) t)
+      (t (str-in-list? (cdr xs) s))))
+
+  ;; Prepend `prefix + alpha[i]` for `i..n-1` onto `acc`.
+  (def- push-alpha-ext ((prefix str) (alpha str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      acc
+      (push-alpha-ext prefix alpha (fx+ i 1) n
+                      (cons (cat prefix (sub alpha i (fx+ i 1))) acc))))
+
+  ;; Exhaustively verify exact language membership over all strings in `alpha*` up to `max-len`.
+  (def- check-exact-lang-loop ((vp int) (gp int) (gsz i64) (alpha str) (max-len i64)
+                               (expected (list str)) (wl (list str)) (label str)) -> i64 (!io !ffi)
+    (if (null wl)
+      0
+      (let* ((s (car wl))
+             (want (str-in-list? expected s))
+             (got (A/accepts-bytes? vp gp gsz s))
+             (wl1 (if (fx< (len s) max-len)
+                    (push-alpha-ext s alpha 0 (len alpha) (cdr wl))
+                    (cdr wl))))
+        (A/assert-true (eq got want)
+          (cat label (if want " rejected expected: " " accepted unexpected: ") s))
+        (check-exact-lang-loop vp gp gsz alpha max-len expected wl1 label))))
+
+  ;; Compile EBNF grammar, validate it, and assert exact language equality up to `max-len`.
+  (def- assert-exact-lang ((vp int) (gram str) (alpha str) (max-len i64)
+                           (expected (list str)) (label str)) -> i64 (!io !ffi)
+    (let ((r (A/fsm-compile-ebnf vp gram 0)))
+      (A/assert-true (fx> (car r) 0) (cat label " failed to compile, rc=" (str (car r))))
+      (let ((gsz (car r))
+            (gp (car (cdr (cdr r)))))
+        (A/assert-eq-i64 (cat label " validate") (A/fsm-validate vp gp gsz) 0)
+        (check-exact-lang-loop vp gp gsz alpha max-len expected (list "") label)
+        (A/fsm-free-aligned (cdr r))
+        0)))
+
+  ;; Test exact language membership for optional and cross-rule call combinations (catching worklist widening).
+  (def- test-ebnf-opt-call-exact-lang ((vp int)) -> i64 (!io !ffi)
+    (progn
+      (assert-exact-lang vp "root ::= ((y)? | y) \".\"\ny ::= \"q\"\n"
+        ".q" 4 (list "." "q.") "ebnf-exact-opt-call-alt-paren")
+      (assert-exact-lang vp "root ::= (y? | y) \".\"\ny ::= \"q\"\n"
+        ".q" 4 (list "." "q.") "ebnf-exact-opt-call-alt")
+      (assert-exact-lang vp "root ::= (y? | \"a\") \".\"\ny ::= \"q\"\n"
+        ".aq" 3 (list "." "a." "q.") "ebnf-exact-opt-call-or-lit")
+      (assert-exact-lang vp "root ::= (y | \"a\")? \".\"\ny ::= \"q\"\n"
+        ".aq" 3 (list "." "a." "q.") "ebnf-exact-opt-group-call")
+      (assert-exact-lang vp "root ::= (y? w?) \".\"\ny ::= \"q\"\nw ::= \"m\"\n"
+        ".qm" 4 (list "." "q." "m." "qm.") "ebnf-exact-two-opt-calls")
+      (assert-exact-lang vp "root ::= ((y)? \"a\" | y) \".\"\ny ::= \"q\"\n"
+        ".aq" 4 (list "a." "q." "qa.") "ebnf-exact-opt-call-merge-ret")
+      (assert-exact-lang vp "root ::= (y* \".\" | \"a\")\ny ::= \"q\"\n"
+        ".aq" 4 (list "a" "." "q." "qq." "qqq.") "ebnf-exact-star-call-alt")
+      (assert-exact-lang vp "root ::= (y+ | \"a\")? \".\"\ny ::= \"q\"\n"
+        ".aq" 4 (list "." "a." "q." "qq." "qqq.") "ebnf-exact-plus-call-opt")
+      0))
+
+  ;; Assert that EBNF literal `"A" + seq + "Z"` compiles and matches exact bytes `"A" + seq + "Z"`.
+  (def- check-utf8-lit-ok ((vp int) (seq str) (label str)) -> i64 (!io !ffi)
+    (let* ((word (cat "A" (cat seq "Z")))
+           (gram (cat "root ::= \"" word "\"\n")))
+      (A/assert-compiles-accepts-rejects vp 2 gram 0
+        (list word) (list (cat "A" seq) (cat seq "Z") "AZ") label)))
+
+  ;; Assert that EBNF literal `"A" + seq + "Z"` is rejected with ERR_SYNTAX (-4).
+  (def- check-utf8-lit-bad ((vp int) (seq str) (label str)) -> i64 (!io !ffi)
+    (A/assert-reject-syntax vp 2 (cat "root ::= \"A" (cat seq "Z\"\n")) 0 label))
+
+  ;; Sweep every RFC 3629 UTF-8 lead byte 194..244 across exact valid/invalid continuation boundaries.
+  (def- sweep-utf8-leads ((vp int) (b0 i64)) -> i64 (!io !ffi)
+    (cond
+      ((fx> b0 244) 0)
+      ((fx<= b0 223)
+       (progn
+         (check-utf8-lit-ok vp (A/str-from-bytes (list b0 128)) "utf8-2b-lo")
+         (check-utf8-lit-ok vp (A/str-from-bytes (list b0 191)) "utf8-2b-hi")
+         (check-utf8-lit-bad vp (A/str-from-bytes (list b0 127)) "utf8-2b-lo-bad")
+         (check-utf8-lit-bad vp (A/str-from-bytes (list b0 192)) "utf8-2b-hi-bad")
+         (sweep-utf8-leads vp (fx+ b0 1))))
+      ((fx<= b0 239)
+       (let ((lo1 (if (fx= b0 224) 160 128))
+             (hi1 (if (fx= b0 237) 159 191)))
+         (check-utf8-lit-ok vp (A/str-from-bytes (list b0 lo1 128)) "utf8-3b-lo")
+         (check-utf8-lit-ok vp (A/str-from-bytes (list b0 hi1 191)) "utf8-3b-hi")
+         (check-utf8-lit-bad vp (A/str-from-bytes (list b0 (fx- lo1 1) 128)) "utf8-3b-b1-lo-bad")
+         (check-utf8-lit-bad vp (A/str-from-bytes (list b0 (fx+ hi1 1) 191)) "utf8-3b-b1-hi-bad")
+         (check-utf8-lit-bad vp (A/str-from-bytes (list b0 lo1 127)) "utf8-3b-b2-lo-bad")
+         (check-utf8-lit-bad vp (A/str-from-bytes (list b0 hi1 192)) "utf8-3b-b2-hi-bad")
+         (sweep-utf8-leads vp (fx+ b0 1))))
+      (t
+       (let ((lo1 (if (fx= b0 240) 144 128))
+             (hi1 (if (fx= b0 244) 143 191)))
+         (check-utf8-lit-ok vp (A/str-from-bytes (list b0 lo1 128 128)) "utf8-4b-lo")
+         (check-utf8-lit-ok vp (A/str-from-bytes (list b0 hi1 191 191)) "utf8-4b-hi")
+         (check-utf8-lit-bad vp (A/str-from-bytes (list b0 (fx- lo1 1) 128 128)) "utf8-4b-b1-lo-bad")
+         (check-utf8-lit-bad vp (A/str-from-bytes (list b0 (fx+ hi1 1) 191 191)) "utf8-4b-b1-hi-bad")
+         (check-utf8-lit-bad vp (A/str-from-bytes (list b0 lo1 127 128)) "utf8-4b-b2-lo-bad")
+         (check-utf8-lit-bad vp (A/str-from-bytes (list b0 lo1 192 128)) "utf8-4b-b2-hi-bad")
+         (check-utf8-lit-bad vp (A/str-from-bytes (list b0 lo1 128 127)) "utf8-4b-b3-lo-bad")
+         (check-utf8-lit-bad vp (A/str-from-bytes (list b0 lo1 128 192)) "utf8-4b-b3-hi-bad")
+         (sweep-utf8-leads vp (fx+ b0 1))))))
+
+  ;; Test exhaustive UTF-8 literal validation (lead/continuation boundaries, overlongs, surrogates, EOF truncation).
+  (def- test-ebnf-utf8-bounds ((vp int)) -> i64 (!io !ffi)
+    (progn
+      (sweep-utf8-leads vp 194)
+      (check-utf8-lit-bad vp (A/str-from-bytes (list 128)) "utf8-lone-80")
+      (check-utf8-lit-bad vp (A/str-from-bytes (list 191)) "utf8-lone-bf")
+      (check-utf8-lit-bad vp (A/str-from-bytes (list 192 128)) "utf8-c0-80")
+      (check-utf8-lit-bad vp (A/str-from-bytes (list 193 191)) "utf8-c1-bf")
+      (check-utf8-lit-bad vp (A/str-from-bytes (list 195 40)) "utf8-c3-28")
+      (check-utf8-lit-bad vp (A/str-from-bytes (list 195 255)) "utf8-c3-ff")
+      (check-utf8-lit-bad vp (A/str-from-bytes (list 224 128 128)) "utf8-e0-80-80")
+      (check-utf8-lit-bad vp (A/str-from-bytes (list 224 159 191)) "utf8-e0-9f-bf")
+      (check-utf8-lit-bad vp (A/str-from-bytes (list 237 160 128)) "utf8-ed-a0-80")
+      (check-utf8-lit-bad vp (A/str-from-bytes (list 237 191 191)) "utf8-ed-bf-bf")
+      (check-utf8-lit-bad vp (A/str-from-bytes (list 240 128 128 128)) "utf8-f0-80-80-80")
+      (check-utf8-lit-bad vp (A/str-from-bytes (list 241 0 128 128)) "utf8-f1-00-80-80")
+      (check-utf8-lit-bad vp (A/str-from-bytes (list 241 192 128 128)) "utf8-f1-c0-80-80")
+      (check-utf8-lit-bad vp (A/str-from-bytes (list 244 144 128 128)) "utf8-f4-90-80-80")
+      (check-utf8-lit-bad vp (A/str-from-bytes (list 245 128 128 128)) "utf8-f5-80-80-80")
+      (check-utf8-lit-bad vp (A/str-from-bytes (list 255 128 128 128)) "utf8-ff-80-80-80")
+      ;; Truncated UTF-8 at exact end-of-buffer (no closing quote or newline)
+      (A/assert-reject-syntax vp 2 (cat "root ::= \"" (A/str-from-bytes (list 194))) 0 "utf8-eof-2b")
+      (A/assert-reject-syntax vp 2 (cat "root ::= \"" (A/str-from-bytes (list 224))) 0 "utf8-eof-3b-1")
+      (A/assert-reject-syntax vp 2 (cat "root ::= \"" (A/str-from-bytes (list 224 160))) 0 "utf8-eof-3b-2")
+      (A/assert-reject-syntax vp 2 (cat "root ::= \"" (A/str-from-bytes (list 240))) 0 "utf8-eof-4b-1")
+      (A/assert-reject-syntax vp 2 (cat "root ::= \"" (A/str-from-bytes (list 240 144))) 0 "utf8-eof-4b-2")
+      (A/assert-reject-syntax vp 2 (cat "root ::= \"" (A/str-from-bytes (list 240 144 128))) 0 "utf8-eof-4b-3")
+      0))
+
+  ;; Test all EBNF fail-closed rejections (syntax, cycles, non-productive rules, non-ASCII classes).
+  (def- test-ebnf-rejects ((vp int)) -> i64 (!io !ffi)
+    (let ((e-acute (strbuf-to-str (A/push-utf8-cp! (strbuf-new 4) 233)))
+          (cyr-a (strbuf-to-str (A/push-utf8-cp! (strbuf-new 4) 1072)))
+          (cyr-z (strbuf-to-str (A/push-utf8-cp! (strbuf-new 4) 1103))))
+      (check-reject-list vp
+        (list
+          "   \n# comment only\n  "
+          "root ::= \"\"\n"
+          "root ::= \"a\" | \"\" | \"b\"\n"
+          "root ::= a\na ::= \"x\"\na ::= \"y\"\n"
+          "root ::= [z-a]\n"
+          "root ::= [a\\"
+          "root ::= [a-\\"
+          "root ::= [a-"
+          "root ::= [a-\\t]\n"
+          "root ::= \"bad\\x\"\n"
+          "root ::= \"x\"?\n"
+          "root ::= \"a\"*\n"
+          "root ::= missing\n"
+          "root ::= a\na ::= a\n"
+          "root ::= root \"a\" | \"b\"\n"
+          "root ::= \"a\" | a\na ::= \"ab\"\n"
+          "root ::= a \"b\"\na ::= \"x\" | \"xb\"\n"
+          ;; Non-productive recursion (reachable, unreachable, mutual cycles, adjacent to byte-0 shift)
+          "root ::= \"x\" root\n"
+          "root ::= \"a\" x | \"b\"\nx ::= \"c\" x\n"
+          "root ::= a\na ::= \"x\" b\nb ::= \"y\" a\n"
+          "root ::= \"ok\"\nunused ::= \"z\" unused\n"
+          "root ::= \"ok\"\nu1 ::= \"a\" u2\nu2 ::= \"b\" u1\n"
+          (cat "dead ::= \"a\" dead\nroot ::= \"" (A/str-from-bytes (list 0)) "\"\n")
+          ;; Non-ASCII class members, escaped high bytes in classes, and empty negated class
+          (cat "root ::= \"x\" [" e-acute "] | \"y\"\n")
+          (cat "root ::= [" cyr-a "-" cyr-z "]\n")
+          (cat "root ::= [a-" e-acute "]\n")
+          (cat "root ::= [\\" (A/str-from-bytes (list 128)) "]\n")
+          (cat "root ::= [a-\\" (A/str-from-bytes (list 128)) "]\n")
+          (cat "root ::= [^" (A/str-from-bytes (list 0)) "-" (A/str-from-bytes (list 127)) "]\n")))))
+
+  ;; Build a multi-rule DAG with many shared-callee and shared-return call edges for productivity CSR coverage.
+  (def- build-prod-dag ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-str! sb (cat "r" (str n) " ::= \"z\"\n")))
+      (let* ((nx1 (str (fx+ i 1)))
+             (nx2 (str (if (fx< (fx+ i 2) n) (fx+ i 2) n)))
+             (line (cat "r" (str i) " ::= \"a\" r" nx1 " \"1\" | \"b\" r" nx2
+                        " \"1\" | \"c\" r" nx1 " \"2\" | \"d\" r" nx2 " \"2\"\n")))
+        (build-prod-dag (fx+ i 1) n (strbuf-push-str! sb line)))))
+
+  ;; Test EBNF soundness, character-class edge cases, productivity CSR edge cases, and DFA/FIRST stress.
+  (def- test-ebnf-sound-and-pins ((vp int)) -> i64 (!io !ffi)
+    (let ((cafe (cat "caf" (strbuf-to-str (A/push-utf8-cp! (strbuf-new 4) 233))))
+          (emoji (strbuf-to-str (A/push-utf8-cp! (strbuf-new 4) 128512))))
+      ;; Consecutive stars, optionals, and prefix-sharing alternation soundness
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= \"a\" \"b\"* \"c\"* \"d\"\n" 0
+        (list "ad" "abd" "acd" "abbbccd") (list "acbd" "acb" "abdc" "a" "d") "ebnf-stars")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= \" \"* [a-z]+ \" \"*\n" 0
+        (list "a" " abc " "  z") (list "a a" " " "" "a b") "ebnf-trim")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= [a-c]* [x-z]* \"!\"\n" 0
+        (list "!" "a!" "x!" "abxy!") (list "xa!" "axb!") "ebnf-cls-stars")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= \"(\" [0-9]* [a-z]* \")\"\n" 0
+        (list "()" "(1)" "(a)" "(12ab)") (list "(a1)" "(1a2)") "ebnf-paren-stars")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= \"x\" \"a\"* \"b\"*\n" 0
+        (list "x" "xa" "xb" "xaabbb") (list "xba" "xaba") "ebnf-xab")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= (\"a\" | \"b\") \"c\" | \"ad\"\n" 0
+        (list "ac" "bc" "ad") (list "bd" "ab" "cd") "ebnf-prefix-alt")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= [a-z] \"x\" | \"ab\"\n" 0
+        (list "ax" "zx" "ab") (list "bb" "cb" "a") "ebnf-cls-lit")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= \"x\" \"a\"* \"y\" | \"xab\"\n" 0
+        (list "xy" "xay" "xaaay" "xab") (list "xb" "xaab" "xaby") "ebnf-star-alt")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= \"q\" [0-9]+ \"z\" | \"q1y\"\n" 0
+        (list "q0z" "q123z" "q1y") (list "q0y" "q12y" "qy") "ebnf-plus-alt")
+      ;; Byte-0 and byte-127 class and byte-0 literal productivity checks
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= [^a] \"x\" | \"bq\"\n" 0
+        (list (A/str-from-bytes (list 0 120)) (A/str-from-bytes (list 127 120)) "bx" "zx" "bq")
+        (list "ax" (A/str-from-bytes (list 0 113)) "aq") "ebnf-byte0-127-negcls")
+      (A/assert-compiles-accepts-rejects vp 2
+        (cat "root ::= \"" (A/str-from-bytes (list 0)) "\"\n") 0
+        (list (A/str-from-bytes (list 0))) (list "" "a") "ebnf-byte0-lit")
+      (A/assert-compiles-accepts-rejects vp 2
+        (cat "root ::= \"" (A/str-from-bytes (list 0)) "\" \"a\"\n") 0
+        (list (A/str-from-bytes (list 0 97))) (list "a" (A/str-from-bytes (list 0))) "ebnf-byte0-seq")
+      ;; Class range lookahead with trailing/leading '-'
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= [a-]\n" 0
+        (list "a" "-") (list "b" "") "ebnf-cls-trail-dash")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= [-a]\n" 0
+        (list "-" "a") (list "b" "") "ebnf-cls-lead-dash")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= [a-c-]\n" 0
+        (list "a" "b" "c" "-") (list "d" "") "ebnf-cls-range-trail-dash")
+      ;; Duplicate SHIFT target followed by adjacent live byte (productivity CSR stride check)
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= [ab] \"z\" | \"c\"\n" 0
+        (list "az" "bz" "c") (list "a" "b" "cz") "ebnf-dup-shift-adj")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= (\"ab\" | \"a\")* \"b\"\n" 0
+        (list "b" "ab" "aab" "abab") (list "" "a" "aba") "ebnf-nfa-star")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= \"a\"+ \"a\"\n" 0
+        (list "aa" "aaa" "aaaa") (list "" "a") "ebnf-a+-a")
+      ;; Literal & class escapes (pinning exact \t, \n, \r, and literal escaped range endpoints)
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= \"\\\"\\\\\\n\\r\\t\" [\\t-\\r]+ [a-b]+\n" 0
+        (list "\"\\\n\r\t\t\na" "\"\\\n\r\t\rab")
+        (list "\"\\\n\r\ta" (cat "\"\\\n\r\t" (A/str-from-bytes (list 14)) "a") "\"\\\n\r\tra")
+        "ebnf-escapes")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= [\\t-\\r]\n" 0
+        (list "\t" "\n" "\r")
+        (list (A/str-from-bytes (list 8)) (A/str-from-bytes (list 14)) "r" "\\")
+        "ebnf-cls-esc-tr")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= [\\t-\\n]\n" 0
+        (list "\t" "\n")
+        (list (A/str-from-bytes (list 11)) "n" "\\")
+        "ebnf-cls-esc-tn")
+      (A/assert-compiles-accepts-rejects vp 2 (cat "root ::= [" (A/str-from-bytes (list 1)) "-\\t]\n") 0
+        (list (A/str-from-bytes (list 1)) "\t")
+        (list "\n" "t" "\\")
+        "ebnf-cls-esc-1t")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= [a-\\z]\n" 0
+        (list "a" "m" "z")
+        (list "`" "{" "\\")
+        "ebnf-cls-esc-lit-end")
+      ;; Productive self-loop call where callee becomes productive before caller's start fls==rls pops
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= \"x\"\na ::= \"c\"\nc ::= a* \"b\" c | \"y\"\n" 0
+        (list "x") (list "" "y" "c") "ebnf-prod-self-loop-call")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= \"a\" (\"(\" root \")\")*\n" 0
+        (list "a" "a(a)" "a(a)(a(a))") (list "" "()" "(a)" "a(") "ebnf-prod-nested-loop-call")
+      (A/assert-compiles-accepts-rejects vp 2 (cat "root ::= \"" cafe "\" | \"" emoji "\"\n") 0
+        (list cafe emoji) (list "cafe" "caf") "ebnf-valid-utf8-lit")
+      ;; DFA hash-collision stress (512 & 2048 DFA states)
+      (A/assert-compiles-accepts-rejects vp 2
+        "root ::= (\"a\" | \"b\")* \"a\" (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\")\n"
+        0 (list "abbbbbbbb" "bababababa" "aaaaaaaaa" "bbabbbbbbbb")
+        (list "bbbbbbbbb" "aaaaaaaa" "abbbbbbb" "bbbbbbbbba") "ebnf-dfa-512-hash-probe")
+      (A/assert-compiles-accepts-rejects vp 2
+        "root ::= (\"a\" | \"b\")* \"a\" (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\")\n"
+        0 (list "abbbbbbbbbb" "babababababa")
+        (list "bbbbbbbbbbb" "abbbbbbbbb") "ebnf-dfa-2048-csr")
+      ;; Multi-pass FIRST fixpoint, shared-callee/shared-return productivity CSR, & 48-call DAG
+      (A/assert-compiles-accepts-rejects vp 2
+        "e ::= t (\"+\" t)*\nt ::= f (\"*\" f)*\nf ::= \"x\" | \"(\" e \")\"\n" 0
+        (list "x" "x+x*x" "(x+x)*x" "((x))") (list "" "+x" "x+" "(x") "ebnf-multipass-expr")
+      (A/assert-compiles-accepts-rejects vp 2
+        "root ::= a\na ::= b \"x\"\nb ::= c \"y\"\nc ::= \"z\"\n" 0
+        (list "zyx") (list "z" "zy" "zyxx") "ebnf-4hop-first")
+      (A/assert-compiles-accepts-rejects vp 2
+        "root ::= a \"1\" | b \"1\" | c \"2\" | d \"2\" | \"p\" a \"3\" | \"q\" a \"3\" | \"r\" b \"4\" | \"s\" c \"4\"\na ::= \"a\" d | \"A\"\nb ::= \"b\" d | \"B\" c | \"x\" a\nc ::= \"c\" d | \"C\"\nd ::= \"d\"\n"
+        0 (list "ad1" "A1" "bd1" "BC1" "xA1" "cd2" "C2" "d2" "pA3" "qad3" "rbd4" "sC4")
+        (list "ad2" "d1" "pA4") "ebnf-shared-call-csr")
+      (let ((dag (build-prod-dag 0 12 (strbuf-new 2048))))
+        (A/assert-compiles-accepts-rejects vp 2 (cat "root ::= r0\n" dag) 0
+          (list "bbbbbbz111111" "acbbbbbz1111121") (list "z" "bbbbbbz11111") "ebnf-48call-prod-dag")
+        ;; Same DAG with non-productive terminal rule must fail closed (-4)
+        (A/assert-reject-syntax vp 2
+          (cat "root ::= r0\n" (build-prod-dag 0 6 (strbuf-new 1024)) "dead ::= \"k\" dead\n")
+          0 "ebnf-dag-with-dead-rule"))
+      ;; SQL CFG
+      (A/assert-compiles-accepts-rejects vp 2
+        "root ::= \"SELECT \" cols \" FROM \" ident (\" WHERE \" cond)? (\" LIMIT \" num)?\ncols ::= ident (\", \" ident)*\ncond ::= ident \" = \" num\nident ::= [a-z][a-z0-9_]*\nnum ::= [0-9]+\n"
+        0 (list "SELECT a, b FROM t WHERE a = 1 LIMIT 9" "SELECT a FROM t")
+        (list "SELECT a FROM t WHERE") "ebnf-sql")
+      0))
+
+  ;; Test literal-alternation trie soundness (prefix overlap, duplicates, UTF-8) and 1000-branch capacity.
+  (def- test-ebnf-lit-trie-and-cap ((vp int)) -> i64 (!io !ffi)
+    (progn
+      ;; Prefix overlap in both orders & 3-level prefix chain & duplicates & single-byte literals
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= \"a\" | \"ab\"\n" 0
+        (list "a" "ab") (list "" "b" "aa" "abb") "trie-prefix-fwd")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= \"ab\" | \"a\"\n" 0
+        (list "a" "ab") (list "" "b" "aa" "abb") "trie-prefix-rev")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= \"a\" | \"ab\" | \"abc\"\n" 0
+        (list "a" "ab" "abc") (list "" "ac" "abcd") "trie-3level-fwd")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= \"abc\" | \"ab\" | \"a\"\n" 0
+        (list "a" "ab" "abc") (list "" "ac" "abcd") "trie-3level-rev")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= \"foo\" | \"bar\" | \"foo\"\n" 0
+        (list "foo" "bar") (list "fo" "fooo" "baz") "trie-duplicates")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= \"a\" | \"b\" | \"c\"\n" 0
+        (list "a" "b" "c") (list "" "ab" "d") "trie-1byte")
+      ;; 33-node NFA boundary (32-char literal + match node -> exact nw = 2 bitset word boundary)
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= \"01234567890123456789012345678901\"\n" 0
+        (list "01234567890123456789012345678901")
+        (list "0123456789012345678901234567890" "012345678901234567890123456789012") "nfa-33-node-nw")
+      ;; 1,000 four-char literal alternation compiles cleanly via exact prefix trie
+      (let ((alt1000 (cat "root ::= " (build-n-alt4 0 1000 (strbuf-new 10000)))))
+        (A/assert-compiles-accepts-rejects vp 2 alt1000 0
+          (list "xa00" "xe50" "xj99") (list "xa999" "xk00" "xa0") "ebnf-1000-4char-alt"))
+      ;; 1,000 eight-char literal alternation compiles cleanly via exact prefix trie
+      (let ((alt8k (cat "root ::= " (build-n-alt8 0 1000 (strbuf-new 14000)))))
+        (A/assert-compiles-accepts-rejects vp 2 alt8k 0
+          (list "city0000" "city0500" "city0999") (list "city1000" "city000" "city09999") "ebnf-1000-8char-alt"))
+      ;; Nested 500 four-char literal alternation inside sequence compiles cleanly via 8192-node NFA
+      (let ((nest500 (cat "root ::= \"(\" (" (build-n-alt4 0 500 (strbuf-new 5000)) ") \")\"\n")))
+        (A/assert-compiles-accepts-rejects vp 2 nest500 0
+          (list "(xa00)" "(xe99)") (list "(xf00)" "xa00") "ebnf-nested-500-alt"))
+      ;; Literal trie exceeding MAX_DFA_STATES (4096) fails closed with ERR_LIMIT (-6)
+      (let ((wide (cat "root ::= " (build-wide-trie 0 600 (strbuf-new 12000)))))
+        (A/assert-reject-limit vp 2 wide 0 "trie-state-limit"))
+      ;; Exact flat trie state cap: 4,092 proper prefixes (4,029 3-char literals) compiles; 4,093 gives -6
+      (let ((t4092 (cat "root ::= " (build-trie3 0 4029 (strbuf-new 36000))))
+            (t4093 (cat "root ::= " (build-trie3 0 4030 (strbuf-new 36000)))))
+        (A/assert-compiles-accepts-rejects vp 2 t4092 0
+          (list "00x" "VUx" "_yx") (list "_zx" "00" "00xx") "trie-exact-4092-ok")
+        (A/assert-reject-limit vp 2 t4093 0 "trie-exact-4093-limit"))
+      ;; Upper half of 8,192-node NFA cap: nested 1,500 diverse 4-char alternation (~7,503 NFA, ~3,068 DFA)
+      (let ((nest1500 (cat "root ::= \"(\" (" (build-diverse-alt4 0 1500 (strbuf-new 16000)) ") \")\"\n")))
+        (A/assert-compiles-accepts-rejects vp 2 nest1500 0
+          (list "(0000)" "(E1H2)" "(Bctz)") (list "(0001)" "0000" "(000)") "ebnf-nested-1500-alt"))
+      ;; Exact 8,192-node NFA cap accepted; 8,193-node NFA rejected with ERR_LIMIT (-6)
+      (let ((nfa8192 (build-exact-nfa-alt 0 1632 1637 (strbuf-push-str! (strbuf-new 18000) "root ::= (")))
+            (nfa8193 (build-exact-nfa-alt 0 1631 1637 (strbuf-push-str! (strbuf-new 18000) "root ::= ("))))
+        (A/assert-compiles-accepts-rejects vp 2 nfa8192 0
+          (list "~000)" "0100)" "PV00)" "PW000)" "Pa000)")
+          (list "~000" "~000))" "01000)" "PW00)" "Pb000)" "") "ebnf-nfa-exact-8192-ok")
+        (A/assert-reject-limit vp 2 nfa8193 0 "ebnf-nfa-exact-8193-limit"))
+      ;; Over-cap NFA (> 8,192 nodes) fails closed with ERR_LIMIT (-6)
+      (let ((nest2000 (cat "root ::= \"(\" (" (build-n-alt4 0 2000 (strbuf-new 22000)) ") \")\"\n")))
+        (A/assert-reject-limit vp 2 nest2000 0 "ebnf-nested-2000-nfa-limit"))
+      ;; NFA-path DFA-state cap (> 4,096 DFA states) fails closed with ERR_LIMIT (-6)
+      (A/assert-reject-limit vp 2
+        "root ::= \"x\" (\"a\" | \"b\")* \"a\" (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") (\"a\" | \"b\") \"y\"\n"
+        0 "ebnf-nfa-dfa-state-limit")
+      0))
+
+  ;; Test class-start escapes, quote/non-ASCII UTF-8 boundaries, and productivity CSR/BFS edge cases.
+  (def- test-ebnf-escapes-utf8-and-prod ((vp int)) -> i64 (!io !ffi)
+    (let ((e-acute (strbuf-to-str (A/push-utf8-cp! (strbuf-new 4) 233)))
+          (cjk1 (strbuf-to-str (A/push-utf8-cp! (strbuf-new 4) 20013)))
+          (cjk2 (strbuf-to-str (A/push-utf8-cp! (strbuf-new 4) 25991)))
+          (euro (strbuf-to-str (A/push-utf8-cp! (strbuf-new 4) 8364)))
+          (em1 (strbuf-to-str (A/push-utf8-cp! (strbuf-new 4) 128512)))
+          (em2 (strbuf-to-str (A/push-utf8-cp! (strbuf-new 4) 128513))))
+      ;; Class-start escapes (\n, \r, \t, literal escapes) and reversed escaped range
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= [^\\n]+\n" 0
+        (list "abc" "m" "\t" "\r") (list "\n" "a\nb" "") "ebnf-cls-not-nl")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= \"#\" [^\\n]* \"\\n\"\n" 0
+        (list "# ok\n" "#\n") (list "# a\nb\n" "# ok") "ebnf-cls-line-comment")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= [\\n]\n" 0
+        (list "\n") (list "\t" (A/str-from-bytes (list 11)) "n" "m" "o") "ebnf-cls-start-nl")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= [\\r]\n" 0
+        (list "\r") (list (A/str-from-bytes (list 12)) (A/str-from-bytes (list 14)) "r" "q" "s") "ebnf-cls-start-cr")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= [\\t]\n" 0
+        (list "\t") (list (A/str-from-bytes (list 8)) "\n" "t" "s" "u") "ebnf-cls-start-tab")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= [\\n-\\r]\n" 0
+        (list "\n" (A/str-from-bytes (list 11)) (A/str-from-bytes (list 12)) "\r")
+        (list "\t" (A/str-from-bytes (list 14))) "ebnf-cls-range-nl-cr")
+      (A/assert-reject-syntax vp 2 "root ::= [\\r-\\n]\n" 0 "ebnf-cls-range-cr-nl-bad")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= [\\a]\n" 0
+        (list "a") (list "\n" "\r" "\\" "b") "ebnf-cls-esc-a")
+      (A/assert-compiles-accepts-rejects vp 2 "root ::= [\\o]\n" 0
+        (list "o") (list "\r" "\\" "n") "ebnf-cls-esc-o")
+      ;; 2-byte, 3-byte, and 4-byte UTF-8 scalars directly before closing quote and before another scalar
+      (A/assert-compiles-accepts-rejects vp 2 (cat "root ::= \"" e-acute "\"\n") 0
+        (list e-acute) (list "" "e") "ebnf-utf8-2b-quote")
+      (A/assert-compiles-accepts-rejects vp 2 (cat "root ::= \"" e-acute e-acute "\"\n") 0
+        (list (cat e-acute e-acute)) (list e-acute) "ebnf-utf8-2b-pair")
+      (A/assert-compiles-accepts-rejects vp 2 (cat "root ::= \"" cjk1 "\"\n") 0
+        (list cjk1) (list "" "a") "ebnf-utf8-3b-quote")
+      (A/assert-compiles-accepts-rejects vp 2 (cat "root ::= \"" cjk1 cjk2 "\"\n") 0
+        (list (cat cjk1 cjk2)) (list cjk1 cjk2) "ebnf-utf8-3b-pair")
+      (A/assert-compiles-accepts-rejects vp 2 (cat "root ::= \"price: 5" euro "\"\n") 0
+        (list (cat "price: 5" euro)) (list "price: 5" euro) "ebnf-utf8-3b-euro")
+      (A/assert-compiles-accepts-rejects vp 2 (cat "root ::= \"" em1 "\"\n") 0
+        (list em1) (list "" "a") "ebnf-utf8-4b-quote")
+      (A/assert-compiles-accepts-rejects vp 2 (cat "root ::= \"" em1 em2 "\"\n") 0
+        (list (cat em1 em2)) (list em1 em2) "ebnf-utf8-4b-pair")
+      ;; NFA-path multi-byte UTF-8 coverage (exercises high bitmap words 4..7 in live-byte pre-pass)
+      (A/assert-compiles-accepts-rejects vp 2
+        (cat "root ::= \"(\" (\"" e-acute "\" | \"" cjk1 "\" | \"" em1 "\") \")\"\n") 0
+        (list (cat "(" e-acute ")") (cat "(" cjk1 ")") (cat "(" em1 ")"))
+        (list "()" "(a)" em1) "ebnf-nfa-utf8-live-bm")
+      (A/assert-compiles-accepts-rejects vp 2 (cat "root ::= \"" em1 "\"+\n") 0
+        (list em1 (cat em1 em1)) (list "" "a") "ebnf-nfa-4b-plus")
+      ;; Chained nonterminal calls where callee `y` resolves before `x` (BFS co-reach flag value)
+      (A/assert-compiles-accepts-rejects vp 2
+        "root ::= x y\nx ::= \"abcd\" | \"efgh\"\ny ::= \"z\"\n" 0
+        (list "abcdz" "efghz") (list "abcd" "z" "efgh") "ebnf-prod-xy-order")
+      ;; Multi-rule grammar where callee finishes before odd return state `u` becomes co-reachable
+      (A/assert-compiles-accepts-rejects vp 2
+        "root ::= \"p\" x \"123456\" | \"q\" y \"123456\"\nx ::= \"a\"\ny ::= \"b\"\n" 0
+        (list "pa123456" "qb123456") (list "pa12345" "qa123456") "ebnf-prod-rls-deg-odd")
+      (A/assert-compiles-accepts-rejects vp 2
+        "root ::= a \"12345\" | b \"67890\"\na ::= \"a\" c\nb ::= \"b\" c\nc ::= \"c\"\n" 0
+        (list "ac12345" "bc67890") (list "ac67890" "bc12345") "ebnf-prod-4rule-rls")
+      (A/assert-reject-syntax vp 2
+        "dead ::= x dead\nroot ::= x \"123456\"\nx ::= \"a\"\n" 0 "ebnf-prod-dead-before-live")
+      ;; Complex 4-rule EBNF grammar with nested alternation, recursion, and chained rules
+      (A/assert-reject-syntax vp 2
+        (cat "root ::= ((\"b-a\" \"\\nac\" | \"a\"?)* | \"b\"+ root \"cb" e-acute
+             "\") ([a-c]*)* [0-9]\nr1 ::= \"q\"\nr2 ::= \"xx-\" r3\nr3 ::= \"b\"\n")
+        0 "ebnf-prod-4rule-complex-reject")
+      ;; Shared return state `rls` where productive call `x` precedes recursive self-call `root`
+      (A/assert-compiles-accepts-rejects vp 2
+        "root ::= (x | \"q\" root) \"123456\"\nx ::= \"a\"\n" 0
+        (list "a123456" "qa123456123456" "qqa123456123456123456")
+        (list "q123456" "a12345" "qa123456") "ebnf-prod-shared-rls-selfrec")
+      ;; Unused rules + non-productive cycle + page-crossing CSR scratch sizing (4 KiB, 8 KiB, 32 KiB)
+      (A/assert-reject-syntax vp 2
+        "root ::= \"bb\"\nr1 ::= \"a\"\nr2 ::= \"c\"\ndead ::= \"q\" dead\n"
+        0 "ebnf-prod-unused-dead-cycle")
+      (let ((fan110 (cat "root ::= " (build-call-fanout 0 110 (strbuf-new 2048))))
+            (fan240 (cat "root ::= " (build-call-fanout 0 240 (strbuf-new 4096))))
+            (fan900 (cat "root ::= " (build-call-fanout64 0 900 (strbuf-new 12000)))))
+        (A/assert-compiles-accepts-rejects vp 2 fan110 0
+          (list "a0z" "f5z" "k9z") (list "a0" "l0z" "z") "ebnf-prod-csr-4k-page")
+        (A/assert-compiles-accepts-rejects vp 2 fan240 0
+          (list "a0z" "m5z" "x9z") (list "a0" "y0z" "z") "ebnf-prod-csr-8k-page")
+        (A/assert-compiles-accepts-rejects vp 2 fan900 0
+          (list "00z" "72z" "E3z") (list "00" "E4z" "z") "ebnf-prod-csr-32k-page"))
+      0))
+
+  ;; Run the full adversarial EBNF suite.
+  (def run-ebnf-adversarial ((vp int)) -> i64 (!io !ffi)
+    (progn
+      (test-ebnf-utf8-bounds vp)
+      (test-ebnf-rejects vp)
+      (test-ebnf-sound-and-pins vp)
+      (test-ebnf-opt-call-exact-lang vp)
+      (test-ebnf-lit-trie-and-cap vp)
+      (test-ebnf-escapes-utf8-and-prod vp)
+      (print "[PASS] test_ebnf_soundness")
+      0)))
