@@ -886,17 +886,27 @@
            (patch-dword-neg irv wd elf dump-s items drefs data-off dv (fx+ xclo1-va 8) nv12-mid
              "forgery 2D: mid-routine entry into rt_r4_nv12_hw EVEX" "rt_r4_nv12_hw@"))))))
 
-;; Locate the byte offset of the `BTBL2` sentinel (`1112817987`) inside `xa_exports_table` starting at `pos`.
+;; Patch 4-byte LE word at `dva` to `new-val` (keeping `(drefs ...)` intact) and assert `--image` rejects with `want`.
+(def- patch-u32-neg ((irv str) (wd str) (elf str) (dump str) (data-off i64) (dv i64) (dva i64)
+                     (new-val i64) (label str) (want str)) -> i64 (!fs !io !exec)
+  (let* ((foff (fx+ data-off (fx- dva dv)))
+         (elf2 (patch elf foff (bytes-u32 (fxand new-val 4294967295))))
+         (ep (cat wd "/forg32.elf")) (dp (cat wd "/forg32.dump")))
+    (write-file ep elf2)
+    (write-file dp dump)
+    (rejects irv (list "--air-file" dp "--image" ep) label want)))
+
+;; Locate the byte offset of the `BTBL2` (`1112817987`) or `BTBL3` (`1112817988`) sentinel inside `xa_exports_table`.
 (def- find-btbl2-off ((elf str) (foff i64) (pos i64) (sz i64)) -> i64
   (cond
     ((fx> (fx+ pos 24) sz) -1)
     ((and (fx= (bytes-u64-at elf (fx+ foff pos)) 0)
-          (fx= (bytes-u64-at elf (fx+ foff (fx+ pos 8))) 1112817987)
+          (let ((mg (bytes-u64-at elf (fx+ foff (fx+ pos 8))))) (or (fx= mg 1112817987) (fx= mg 1112817988)))
           (fx= (bytes-u64-at elf (fx+ foff (fx+ pos 16))) 0))
      (fx+ pos 24))
     (t (find-btbl2-off elf foff (fx+ pos 24) sz))))
 
-;; Run jump-table (`xjtbl_*`), `xa_exports_table` (Phase 1 + `BTBL2`), and unaccounted user-data code-pointer forgeries.
+;; Run jump-table (`xjtbl_*`), `xa_exports_table` (Phase 1 + `BTBL2`/`BTBL3`), and unaccounted user-data code-pointer forgeries.
 (def- neg-matrix-forgery-jtbl-exp ((irv str) (wd str) (exe str) (elf str) (dump str) (rtv list) (data-off i64) (dv i64)) -> i64 (!fs !io !exec)
   (let* ((items (rtv-clause rtv 'items)) (dobjs (rtv-clause rtv 'data-objs)) (drefs (rtv-clause rtv 'drefs))
          (jtbl (find-dobj-pfx dobjs "xjtbl_")) (jnm (nth 0 jtbl)) (jva (nth 1 jtbl)) (jsz (nth 2 jtbl))
@@ -904,7 +914,8 @@
          (efoff (fx+ data-off (fx- eva dv)))
          (bt-off (find-btbl2-off elf efoff 0 esz))
          (bt-va (fx+ eva bt-off))
-         (bt-end-va (fx+ eva (fx- esz 16)))
+         (bt3-p (and (fx>= bt-off 24) (fx= (bytes-u64-at elf (fx+ efoff (fx- bt-off 16))) 1112817988)))
+         (bt-end-va (fx+ eva (fx- esz (if bt3-p 8 16))))
          (prof (find-dobj dobjs "xa_prof_table")) (pva (nth 1 prof))
          (xclolam (find-dobj-pfx dobjs "xclo_lam_")) (xclolam-va (nth 1 xclolam))
          (xfn1 (find-item items "xfn_1")) (top-it (find-item items "xfn___air_top_init"))
@@ -914,10 +925,17 @@
          (e-pat (cat "(\"xa_exports_table\" " (str eva) " " (str esz) ")"))
          (p-pat (cat "(\"xa_prof_table\" " (str pva) " " (str (nth 2 prof)) ")"))
          (m-etrail (patch-dwords-loop elf drefs items data-off dv (list (cons eva 0) (cons (fx+ eva 8) 0) (cons (fx+ eva 16) 0))))
-         (m-btrail (patch-dwords-loop elf drefs items data-off dv (list (cons bt-va 0) (cons (fx+ bt-va 8) 0))))
-         (m-btrunc (patch-dwords-loop elf drefs items data-off dv
-                     (list (cons bt-end-va (bytes-u64-at elf (fx+ efoff bt-off)))
-                           (cons (fx+ bt-end-va 8) (nth 3 xfn1)))))
+         (m-btrail (if bt3-p
+                     (cons (patch elf (fx+ data-off (fx- bt-va dv)) (bytes-u64 0)) drefs)
+                     (patch-dwords-loop elf drefs items data-off dv (list (cons bt-va 0) (cons (fx+ bt-va 8) 0)))))
+         (m-btrunc (if bt3-p
+                     (let* ((nm0 (fx+ bt-va (read-i32 elf (fx+ efoff bt-off))))
+                            (w0 (fxand (fx- nm0 bt-end-va) 4294967295))
+                            (w1 (fxand (fx- (nth 3 xfn1) (fx+ bt-end-va 4)) 4294967295)))
+                       (cons (patch elf (fx+ data-off (fx- bt-end-va dv)) (cat (bytes-u32 w0) (bytes-u32 w1))) drefs))
+                     (patch-dwords-loop elf drefs items data-off dv
+                       (list (cons bt-end-va (bytes-u64-at elf (fx+ efoff bt-off)))
+                             (cons (fx+ bt-end-va 8) (nth 3 xfn1))))))
          (ep1 (cat wd "/forg_etrail.elf")) (dp1 (cat wd "/forg_etrail.dump"))
          (ep2 (cat wd "/forg_btrail.elf")) (dp2 (cat wd "/forg_btrail.dump"))
          (ep3 (cat wd "/forg_btrunc.elf")) (dp3 (cat wd "/forg_btrunc.dump")))
@@ -927,12 +945,12 @@
     (write-file dp2 (replace-drefs dump (fmt-drefs (cdr m-btrail) nil)))
     (write-file ep3 (car m-btrunc))
     (write-file dp3 (replace-drefs dump (fmt-drefs (cdr m-btrunc) nil)))
-    (+ (check (fx> bt-off 0) "locate BTBL2 offset in xa_exports_table" (str bt-off))
-       (patch-dword-neg irv wd elf dump items drefs data-off dv jva gc-va
+    (+ (check (fx> bt-off 0) "locate BTBL2/3 offset in xa_exports_table" (str bt-off))
+       (patch-u32-neg irv wd elf dump data-off dv jva gc-va
          "forgery 3A: jump table slot redirected to rt_gc_run" "targets outside verified boundaries")
-       (patch-dword-neg irv wd elf dump items drefs data-off dv jva (nth 3 top-it)
+       (patch-u32-neg irv wd elf dump data-off dv jva (nth 3 top-it)
          "forgery 3B: jump table slot redirected to later user fn" "targets outside verified boundaries")
-       (patch-dump-neg irv wd exe (replace-first dump j-pat (cat "(\"" jnm "\" " (str jva) " " (str (fx- jsz 8)) ")"))
+       (patch-dump-neg irv wd exe (replace-first dump j-pat (cat "(\"" jnm "\" " (str jva) " " (str (fx- jsz 4)) ")"))
          "forgery 3C: jump table resized in data-objs" "missing or has invalid size/bounds")
        (patch-dump-neg irv wd exe (replace-first dump p-pat (cat p-pat " (\"xjtbl_forged\" " (str (fx+ pva (nth 2 prof))) " 0)"))
          "forgery 3D: undeclared xjtbl_forged in data-objs" "undeclared jump table in data-objs")
@@ -950,16 +968,33 @@
          "forgery 3J: xa_exports_table resized below 24B" "xa_exports_table has invalid size, alignment, or bounds")
        (patch-dump-neg irv wd exe (replace-first dump e-pat (cat "(\"xa_exports_table\" " (str eva) " " (str (fx- bt-off 24)) ")"))
          "forgery 3K: xa_exports_table truncated before terminator" "xa_exports_table truncated before terminator")
-       (patch-dword-neg irv wd elf dump items drefs data-off dv bt-va 1
-         "forgery 3L: BTBL2 name pointer smuggled as 1" "BTBL2 name pointer outside user file-backed data")
-       (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ bt-va 8) gc-va
-         "forgery 3M: BTBL2 code pointer redirected to rt_gc_run" "BTBL2 code pointer does not target a user function entry")
-       (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ bt-va 8) xfn1-mid
-         "forgery 3N: BTBL2 code pointer redirected to mid-function" "BTBL2 code pointer does not target a user function entry")
+       (if bt3-p
+         (let ((ep-nm1 (cat wd "/forg_bt3_no1.elf")))
+           (write-file ep-nm1 (patch elf (fx+ data-off (fx- bt-va dv)) (bytes-u32 1)))
+           (+ (accepts irv (list "--air-file" (cat wd "/img_forg.dump") "--image" ep-nm1)
+                "positive 3L0: BTBL3 nameless-entry sentinel no == 1 with valid user fn passes --image")
+              (patch-u32-neg irv wd elf dump data-off dv bt-va 2
+                "forgery 3L: BTBL3 name offset smuggled as 2" "BTBL3 name pointer outside user file-backed data")
+              (patch-u32-neg irv wd elf dump data-off dv bt-va 0
+                "forgery 3Lb: BTBL3 name offset smuggled as 0 with nonzero fn" "BTBL3 name pointer outside user file-backed data")))
+         (patch-dword-neg irv wd elf dump items drefs data-off dv bt-va 1
+           "forgery 3L: BTBL2 name pointer smuggled as 1" "BTBL2 name pointer outside user file-backed data"))
+       (if bt3-p
+         (patch-u32-neg irv wd elf dump data-off dv (fx+ bt-va 4) (fx- gc-va (fx+ bt-va 4))
+           "forgery 3M: BTBL3 code offset redirected to rt_gc_run" "BTBL3 code pointer does not target a user function entry")
+         (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ bt-va 8) gc-va
+           "forgery 3M: BTBL2 code pointer redirected to rt_gc_run" "BTBL2 code pointer does not target a user function entry"))
+       (if bt3-p
+         (patch-u32-neg irv wd elf dump data-off dv (fx+ bt-va 4) (fx- xfn1-mid (fx+ bt-va 4))
+           "forgery 3N: BTBL3 code offset redirected to mid-function" "BTBL3 code pointer does not target a user function entry")
+         (patch-dword-neg irv wd elf dump items drefs data-off dv (fx+ bt-va 8) xfn1-mid
+           "forgery 3N: BTBL2 code pointer redirected to mid-function" "BTBL2 code pointer does not target a user function entry"))
        (rejects irv (list "--air-file" dp2 "--image" ep2)
-         "forgery 3O: BTBL2 trailing bytes after terminator" "trailing bytes after BTBL2 terminator")
+         "forgery 3O: BTBL2/3 trailing bytes after terminator"
+         (if bt3-p "trailing bytes after BTBL3 terminator" "trailing bytes after BTBL2 terminator"))
        (rejects irv (list "--air-file" dp3 "--image" ep3)
-         "forgery 3P: BTBL2 truncated before terminator" "BTBL2 truncated before terminator")
+         "forgery 3P: BTBL2/3 truncated before terminator"
+         (if bt3-p "BTBL3 truncated before terminator" "BTBL2 truncated before terminator"))
        (patch-dword-neg irv wd elf dump items drefs data-off dv pva gc-va
          "forgery 3Q: unaccounted user data pointer to rt_gc_run" "unaccounted user data code pointer")
        (patch-dword-neg irv wd elf dump items drefs data-off dv pva (nth 3 xfn1)
@@ -1056,11 +1091,11 @@
        "      (8 (fx+ h 98)) (9 (fx+ h 19)) (t h))))\n"
        "(print (framed-sw 3 '(1 2 3)))\n"))
 
-;; Minimal `xa-cli-main` fixture with a single jump table for BSS-overlap and unaligned-table checks.
+;; Minimal `xa-cli-main` fixture with an odd 9-arm jump table for odd-pad, BSS-overlap, and unaligned-table checks.
 (def- fixture-cli-jtbl () -> str
   (cat "(def xa-cli-main () -> i64 !io\n"
        "  (let ((n (len (cli-args))))\n"
-       "    (case n (0 0) (1 1) (2 2) (3 3) (4 4) (5 5) (6 6) (7 7) (8 8) (9 9) (t 0))))\n"))
+       "    (case n (0 0) (1 1) (2 2) (3 3) (4 4) (5 5) (6 6) (7 7) (8 8) (t 0))))\n"))
 
 ;; Fixture exercising private non-boxed-ABI helpers (`(rets f64)`, `(params f64)`, `raw-mv`).
 (def- fixture-abi-pins () -> str
@@ -1102,7 +1137,7 @@
              (xfn1 (find-item its1 "xfn_1")) (jt1 (find-dobj-pfx dos1 "xjtbl_")) (jva1 (nth 1 jt1))
              (lv-va (find-insn-va elf1 xfn1 (mk-bytes '(201 195) nil)))
              (ret-va (if (fx> lv-va 0) (fx+ lv-va 1) -1))
-             (arm1-va (bytes-u64-at elf1 (fx+ doff1 (fx+ (fx- jva1 dv1) 8))))
+             (arm1-va (bytes-u32-at elf1 (fx+ doff1 (fx+ (fx- jva1 dv1) 4))))
              (elf2 (read-file e2)) (dump2 (read-file d2)) (rtv2 (cdr (nth 5 (car (parse-lisp dump2)))))
              (its2 (rtv-clause rtv2 'items)) (dos2 (rtv-clause rtv2 'data-objs)) (drs2 (rtv-clause rtv2 'drefs))
              (doff2 (bytes-u32-at elf2 128)) (dv2 (fx+ 4194304 doff2))
@@ -1125,16 +1160,20 @@
            (check (fx> ret-va 0) "locate leave+ret instruction boundary in framed-sw" (str ret-va))
            (accepts irv (list "--air-file" d1 "--image" e1) "framed jtbl valid baseline passes --image")
            (accepts irv (list "--air-file" d2 "--image" e2) "cli jtbl valid baseline passes --image")
-           (patch-dword-neg irv wd elf1 dump1 its1 drs1 doff1 dv1 (fx+ jva1 24) ret-va
+           (patch-u32-neg irv wd elf1 dump1 doff1 dv1 (fx+ jva1 12) ret-va
              "forgery 4A: framed jump-table slot redirected to ret skipping leave"
              "jump table slot targets disagree with declared USER-MIR arm labels")
-           (patch-dword-neg irv wd elf1 dump1 its1 drs1 doff1 dv1 jva1 arm1-va
+           (patch-u32-neg irv wd elf1 dump1 doff1 dv1 jva1 arm1-va
              "forgery 4B: jump-table slot 0 swapped to slot 1 arm VA"
              "jump table slot targets disagree with declared USER-MIR arm labels")
            (trunc-elf-neg irv wd elf2 dump2-noclo drs2 doff2 dv2 (fx+ jva2 (fx- jsz2 8))
              "forgery 4C: jump table extending past fb-end into BSS" "missing or has invalid size/bounds in data-objs")
            (rejects irv (list "--air-file" du "--image" eu)
-             "forgery 4D: unaligned jump table in data-objs" "missing or has invalid size/bounds in data-objs"))))))
+             "forgery 4D: unaligned jump table in data-objs" "missing or has invalid size/bounds in data-objs")
+           (patch-dword-neg irv wd elf2 dump2 its2 drs2 doff2 dv2 (fx+ jva2 32)
+             (fxor (bytes-u32-at elf2 (fx+ jfoff2 32)) (fxshl 1 32))
+             "forgery 4E: odd 9-arm jump-table trailing 4B alignment pad tampered non-zero"
+             "has non-zero odd alignment padding"))))))
 
 ;; Verify non-boxed-ABI closures (`(rets f64)`, `(params f64)`, `raw-mv`) cannot enter `xa_exports_table`.
 (def- neg-matrix-abi-exports ((comp str) (irv str) (wd str)) -> i64 (!io !exec !fs)
@@ -1249,8 +1288,10 @@
          (ep-top (cat wd "/forg_top.elf")) (dp-top (cat wd "/forg_top.dump"))
          (elf-nonul (patch elf (fx+ data-off (fx+ (fx- (nth 1 xen1) dv) 4)) (bytes-byte 97)))
          (ep-nonul (cat wd "/forg_nonul.elf"))
+         (bt3-p (and (fx>= bt-off 24) (fx= (bytes-u64-at elf (fx+ efoff (fx- bt-off 16))) 1112817988)))
          (elf-btnonul (patch (patch elf (fx+ data-off (fx- (fx- fb-end 8) dv)) "AAAAAAAA")
-                        (fx+ data-off (fx- bt-va dv)) (bytes-u64 (fx- fb-end 8))))
+                        (fx+ data-off (fx- bt-va dv))
+                        (if bt3-p (bytes-u32 (fxand (fx- (fx- fb-end 8) bt-va) 4294967295)) (bytes-u64 (fx- fb-end 8)))))
          (ep-btnonul (cat wd "/forg_btnonul.elf"))
          (sh-exp (shift-all-rel32 items (patch elf (fx+ efoff 1) (sub elf efoff (fx+ efoff esz))) dump eva 1))
          (d-eunal (replace-drefs
@@ -1285,8 +1326,11 @@
        (trunc-elf-neg irv wd elf dump drefs data-off dv (fx+ eva (fx- esz 8))
          "forgery 5J: xa_exports_table extending past fb-end into BSS"
          "xa_exports_table has invalid size, alignment, or bounds")
-       (patch-dword-neg irv wd elf dump items drefs data-off dv bt-va fb-end
-         "forgery 5K: BTBL2 name pointer >= fb-end" "BTBL2 name pointer outside user file-backed data")
+       (if bt3-p
+         (patch-u32-neg irv wd elf dump data-off dv bt-va (fx- fb-end bt-va)
+           "forgery 5K: BTBL3 name pointer >= fb-end" "BTBL3 name pointer outside user file-backed data")
+         (patch-dword-neg irv wd elf dump items drefs data-off dv bt-va fb-end
+           "forgery 5K: BTBL2 name pointer >= fb-end" "BTBL2 name pointer outside user file-backed data"))
        (rejects irv (list "--air-file" (cat wd "/img_forg.dump") "--image" ep-btnonul)
          "forgery 5Q: BTBL2 non-NUL-terminated name pointer near fb-end"
          "missing NUL terminator")

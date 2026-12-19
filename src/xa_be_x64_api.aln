@@ -1460,7 +1460,8 @@
          (leaf-cabi-p (not (null (xa-be-leaf-ctx-of data-map))))
          (mv-ret-p (fx>= (xa-be-x64-ret-gpr-count (xa-air-fn-rets air-l-fn) 0) 2))
          (no-stk11-p (and (mapp data-map) (has data-map 'xa-leaf-no-stk11-fwd)))
-         (ir-peep (if isr-p ir-raw (xa-be-x64-peephole-sv-ex2 ir-raw fr has-sw has-fp-get cmod1 (nth 2 st3) cold-first call-ar-m sv-m mv-ret-p no-stk11-p)))
+         (ir-sv0 (if isr-p ir-raw (xa-be-x64-strip-sv-nomv ir-raw air-l-fn)))
+         (ir-peep (if isr-p ir-sv0 (xa-be-x64-peephole-sv-ex2 ir-sv0 fr has-sw has-fp-get cmod1 (nth 2 st3) cold-first call-ar-m sv-m mv-ret-p no-stk11-p)))
          (ir-rcs (if (or isr-p leaf-cabi-p) ir-peep (xa-be-x64-remap-callee-saved-ex ir-peep fr clo-self-vids has-fp-get call-ar-m mv-ret-p)))
          (dt-unsafe (if (null fscan-fl)
                       (xa-air-dt-unsafe-p blks 0 (xa-air-v-nblks blks))
@@ -2927,3 +2928,34 @@
                        (list 7 bs-l) (list 0 bs-l))
                  (xa-append-fast zgc (list (list 7 hdr))))))))
     (xa-append-fast seed-seq (xa-append-fast (list '(51) (list 0 lp-l)) (xa-append-fast lane0 (xa-append-fast lane1 tail-seq))))))
+
+;; Fast O(N) pre-check: returns 2 if `ir` has `(145 32 ...)`, 1 if only a non-rsp/rbp `(1 d s)`, else 0.
+(def xa-be-x64-pp-es32-cand-k (xs (acc i64)) -> i64
+  (if (null xs) acc
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (fx= op 145) (fx= (nth 1 ins) 32)) 2)
+        ((and (fx= op 1) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5)))
+         (xa-be-x64-pp-es32-cand-k (cdr xs) 1))
+        (t (xa-be-x64-pp-es32-cand-k (cdr xs) acc))))))
+;; Advance `s32` (bitmask of GPRs proven equal to `sext32(r)`) across one instruction `ins` (fail-closed -> 0).
+(def xa-be-x64-pp-es32-step (ins (s32 i64)) -> i64
+  (let ((op (car ins)))
+    (cond
+      ((or (fx= op 120) (fx= op 261) (fx= op 38) (fx= op 40) (fx= op 69) (fx= op 141) (fx= op 143) (fx= op 245) (fx= op 246)
+           (and (fx= op 31) (let ((imm (nth 2 ins))) (and (xa-air-s3-fixnum-p imm) (fx>= imm 0) (fx<= imm 2147483647))))
+           (and (fx= op 35) (let ((k (nth 2 ins))) (and (xa-air-s3-fixnum-p k) (fx>= k 33)))))
+       (fxor s32 (fxshl 1 (nth 1 ins))))
+      ((fx= op 145) (fxor s32 (fxshl 1 (nth 2 ins))))
+      ((fx= op 76) (let ((db (fxshl 1 (nth 2 ins))) (sb (fxshl 1 (nth 3 ins))))
+                     (if (and (not (fx= (fxand s32 db) 0)) (not (fx= (fxand s32 sb) 0))) s32 (fxand s32 (fxxor 65535 db)))))
+      ((fx= op 1) (let ((db (fxshl 1 (nth 1 ins))))
+                    (if (not (fx= (fxand s32 (fxshl 1 (nth 2 ins))) 0)) (fxor s32 db) (fxand s32 (fxxor 65535 db)))))
+      ((fx= op 4) (let ((db (fxshl 1 (nth 1 ins))) (imm (nth 2 ins)))
+                    (if (and (xa-air-s3-fixnum-p imm) (fx>= imm -2147483648) (fx<= imm 2147483647)) (fxor s32 db) (fxand s32 (fxxor 65535 db)))))
+      ((and (or (fx= op 27) (fx= op 163)) (fx= (nth 1 ins) (nth 2 ins))) (fxor s32 (fxshl 1 (nth 1 ins))))
+      ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 51) (fx= op 75) (fx= op 191) (fx= op 267) (fx= op 71) (fx= op 150)) s32)
+      ((fx= op 70) (fxand s32 (fxxor 65535 (fxshl 1 (nth 1 ins)))))
+      ((or (fx= op 18) (fx= op 20)) (fxand s32 (fxxor 65535 16)))
+      (t (let ((rwd (xa-be-x64-lc-rw-def ins)))
+           (if (null rwd) 0 (fxand s32 (fxxor 65535 (cdr rwd)))))))))

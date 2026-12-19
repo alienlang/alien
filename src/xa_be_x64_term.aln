@@ -511,13 +511,18 @@
               (xa-be-x64-jtbl-prep-arms src-bid (cdr arms) (put kmap key tlbl)
                 (cons (list tlbl bref dst-lbl) tramps) air-fn ctx (cdr lp)))))))))
 
-;; Emit contiguous 8-byte label relocation entries in .data for a dense switch jump table.
-(def xa-be-x64-emit-jtbl-data (cur lim kmap def-target cm)
+;; Emit contiguous 8-byte (or 4-byte `'u32` for static ELF) label entries in .data for a dense switch jump table.
+(def xa-be-x64-emit-jtbl-data-opts (cur lim kmap def-target u32-p cm)
   (if (>= cur lim)
     cm
-    (let ((hit (get kmap cur)))
-      (xa-be-x64-emit-jtbl-data (+ cur 1) lim kmap def-target
-        (xa-cmod-emit-data (list 47 (if (null hit) def-target hit)) cm)))))
+    (let* ((hit (get kmap cur))
+           (tgt (if (null hit) def-target hit)))
+      (xa-be-x64-emit-jtbl-data-opts (+ cur 1) lim kmap def-target u32-p
+        (xa-cmod-emit-data (if u32-p (list 47 tgt 'u32) (list 47 tgt)) cm)))))
+
+;; Emit contiguous 8-byte label relocation entries in .data for a dense switch jump table.
+(def xa-be-x64-emit-jtbl-data (cur lim kmap def-target cm)
+  (xa-be-x64-emit-jtbl-data-opts cur lim kmap def-target nil cm))
 
 ;; Emit per-arm jump-table landing pads that execute SSA edge copies before jumping to the target block.
 (def- xa-be-x64-emit-jtbl-tramps (src-bid tramps air-fn ctx st)
@@ -574,10 +579,13 @@
          (jlp (xa-be-x64-new-data-lbl "xjtbl_" (cdr dt-r)))
          (jtbl-lbl (car jlp))
          (st2 (cdr jlp))
-         (cm1 (->> (nth 2 st2)
-                (xa-cmod-emit-data (list 50))
-                (xa-cmod-emit-data (list 0 jtbl-lbl))
-                (xa-be-x64-emit-jtbl-data mn (+ mn span) kmap def-target)))
+         (jtbl-u32-p (let ((flm (at ctx 0))) (and (not (null flm)) (has flm 'xa-jtbl-u32-p))))
+         (ld-op (if jtbl-u32-p 42 44))
+         (cm1a (->> (nth 2 st2)
+                 (xa-cmod-emit-data (list 50))
+                 (xa-cmod-emit-data (list 0 jtbl-lbl))
+                 (xa-be-x64-emit-jtbl-data-opts mn (+ mn span) kmap def-target jtbl-u32-p)))
+         (cm1 (if (and jtbl-u32-p (fx= (fxand span 1) 1)) (xa-cmod-emit-data (list 46 0 'u32) cm1a) cm1a))
          (st3 (list (nth 0 st2) (nth 1 st2) cm1)))
     (if direct-reg-p
       ;; Raw index already in a register: index the table with it directly (no temp save/restore) and drop the
@@ -585,7 +593,7 @@
       (let* ((st4 (if (xa-be-x64-switch-masked-p air-fn src-bid (xa-air-v-op-arg1 op-scrut) span) st3
                     (xa-be-x64-emit-seq (list (list 10 sg span) (list 5 "ae" (if direct-def-p def-lbl def-target))) st3)))
              (st5 (xa-be-x64-emit-jtbl-tramps src-bid tramps air-fn ctx
-                    (xa-be-x64-emit-seq (list (list 15 11 jtbl-lbl) (list 44 11 11 sg) '(60 11)) st4))))
+                    (xa-be-x64-emit-seq (list (list 15 11 jtbl-lbl) (list ld-op 11 11 sg) '(60 11)) st4))))
         (if direct-def-p st5
           (xa-be-x64-emit-jump-to-bref src-bid def-bref next-bid air-fn ctx (xa-be-x64-emit (list 0 def-target) st5))))
       (xa-be-x64-emit-switch-jtbl-tmp src-bid op-scrut scrut-val-p mn span def-bref def-entry def-target def-lbl
@@ -596,6 +604,7 @@
 (def xa-be-x64-emit-switch-jtbl-tmp (src-bid op-scrut scrut-val-p mn span def-bref def-entry def-target def-lbl
                                      direct-def-p jtbl-lbl tramps next-bid air-fn ctx st3)
   (let* ((fr (at ctx 4))
+         (ld-op (if (let ((flm (at ctx 0))) (and (not (null flm)) (has flm 'xa-jtbl-u32-p))) 42 44))
          (tp (xa-be-x64-switch-jtbl-pick-temp src-bid air-fn ctx))
          (t0 (car tp))
          (save-p (cdr tp))
@@ -610,7 +619,7 @@
                 ((fx= mn 0) st5)
                 ((xa-be-x64-i32-fits mn) (xa-be-x64-emit (list 12 t0 mn) st5))
                 (t (->> st5 (xa-be-x64-emit (list 4 11 mn)) (xa-be-x64-emit (list 24 t0 11))))))
-         (st7a (xa-be-x64-emit-seq (list (list 10 t0 span) (list 5 "ae" def-jmp) (list 15 11 jtbl-lbl) (list 44 11 11 t0)) st6))
+         (st7a (xa-be-x64-emit-seq (list (list 10 t0 span) (list 5 "ae" def-jmp) (list 15 11 jtbl-lbl) (list ld-op 11 11 t0)) st6))
          (st7b (xa-be-x64-emit '(60 11) (if save-p (xa-be-x64-emit (list 2 t0 5 tmp0) st7a) st7a)))
          (st7 (xa-be-x64-emit-jtbl-tramps src-bid tramps air-fn ctx st7b)))
     (if (and (not save-p) direct-def-p)
@@ -1867,12 +1876,23 @@
                         (equal (str (nth 1 (car d1))) "i64") (equal (str (nth 1 (car d2))) "i64")
                         (fx= (xa-list-len a2) 3) (equal (car a2) (list 'var (car (car d0)))) (equal (cadr a2) (list 'var (car (car d1))))
                         (equal (nth 2 a2) '(imm-i 0)) (fx= (xa-be-x64-use-cnt (at ctx 8) (car (car d0))) 1))) nil
-            (let* ((c2 (at ctx 2)) (c3 (at ctx 3)) (c4 (at ctx 4)) (dg (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (car (car d2)) c2 c3 c4)))
+            (let* ((c2 (at ctx 2)) (c3 (at ctx 3)) (c4 (at ctx 4))
+                   (d2-xl (xa-be-x64-vreg-loc (car (car d2)) c2 c3 c4)) (dg (xa-be-x64-op-gpr-id d2-xl))
                    (d1-xl (if (fx= (xa-be-x64-use-cnt (at ctx 8) (car (car d1))) 1) nil (xa-be-x64-vreg-loc (car (car d1)) c2 c3 c4))))
-              (if (or (fx< dg 0) (fx= dg 11)) nil
-                (let* ((st1 (->> st (xa-be-x64-load-op-gpr (car a0) dg c2 c3 c4 nil (at ctx 1)) (xa-be-x64-emit (list 4 11 0)) (xa-be-x64-emit (list 12 dg k))))
-                       (st2 (if (null d1-xl) st1 (xa-be-x64-store-gpr d1-xl dg st1))))
-                  (xa-be-x64-emit (list 76 "b" dg 11) st2))))))))))
+              (cond
+                ((and (fx>= dg 0) (not (fx= dg 11)))
+                 (let* ((st1 (->> st (xa-be-x64-load-op-gpr (car a0) dg c2 c3 c4 nil (at ctx 1)) (xa-be-x64-emit (list 4 11 0)) (xa-be-x64-emit (list 12 dg k))))
+                        (st2 (if (null d1-xl) st1 (xa-be-x64-store-gpr d1-xl dg st1))))
+                   (xa-be-x64-emit (list 76 "b" dg 11) st2)))
+                ((fx< dg 0)
+                 (let* ((g0 (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (car (car d0)) c2 c3 c4)))
+                        (sg (if (eq (xa-air-v-op-tag (car a0)) 'var) (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 (car a0)) c2 c3 c4)) -1))
+                        (d1g (if (null d1-xl) -1 (xa-be-x64-op-gpr-id d1-xl))))
+                   (if (or (fx< g0 0) (fx= g0 4) (fx= g0 5) (fx= g0 11) (fx= g0 sg) (fx= g0 d1g)) nil
+                     (let* ((st1 (->> st (xa-be-x64-load-op-gpr (car a0) 11 c2 c3 c4 nil (at ctx 1)) (xa-be-x64-emit (list 4 g0 0)) (xa-be-x64-emit (list 12 11 k))))
+                            (st2 (if (null d1-xl) st1 (xa-be-x64-store-gpr d1-xl 11 st1))))
+                       (->> st2 (xa-be-x64-emit (list 76 "b" 11 g0)) (xa-be-x64-store-gpr d2-xl 11))))))
+                (t nil)))))))))
 
 ;; Sequentially lower a block's non-fused instructions, threading RA instruction positions for arena scrubbing.
 ;; Fast-paths multi-instruction fusion checks by opcode prefix byte so ordinary instructions pay O(1) dispatch.

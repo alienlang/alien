@@ -936,7 +936,9 @@
                     (xa-air-m4b-build-hfn-mv-excl-map (if (null (nth 1 ptw)) (nth 0 ptw) (xa-append-fast (nth 0 ptw) (nth 1 ptw))))
                     nil))
          (fn-lbl-map2 (xa-be-x64-fpx-label-map fn-lbl-map1))
-         (fn-lbl-map (if (null mv-excl) fn-lbl-map2 (put fn-lbl-map2 'xa-mv-excl-map mv-excl)))
+         (fn-lbl-map3 (if (null mv-excl) fn-lbl-map2 (put fn-lbl-map2 'xa-mv-excl-map mv-excl)))
+         (fn-lbl-map (if (and (not (xa-cmod-out-obj-p cmod0)) (not (xa-cmod-lib-mode-p cmod0)))
+                       (put fn-lbl-map3 'xa-jtbl-u32-p t) fn-lbl-map3))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
          (cmodp (xa-air-preintern-data-loop mod-data cmod0b))
          (f-sp (xa-air-split-top-fn (nth 0 ptw) top-fn (xa-cmod-xcmfuns cmodp) nil nil))
@@ -1457,7 +1459,9 @@
                   (d-sp (xa-air-split-top-defs (nth 1 (cdr sr)) top-fn nil nil))
                   (defs (car d-sp))
                   (top-defs (cdr d-sp))
-                  (fn-lbl-map0 (put fn-lbl-map0 'xa-mv-excl-map (xa-air-m4b-build-mv-excl-map defs top-defs)))
+                  (fn-lbl-map0a (put fn-lbl-map0 'xa-mv-excl-map (xa-air-m4b-build-mv-excl-map defs top-defs)))
+                  (fn-lbl-map0 (if (and (not (xa-cmod-out-obj-p cmod0)) (not (xa-cmod-lib-mode-p cmod0)))
+                                 (put fn-lbl-map0a 'xa-jtbl-u32-p t) fn-lbl-map0a))
                   (pre-jit-p (xa-air-m4b-pre-jit-p cmod0))
                   (cmodp (xa-par-preintern-loop (xa-cmod-xcmtops cmod0) (xa-par-preintern-defuns (xa-cmod-xcmfunord cmod0) cmod0)))
                   ;; Workers need `funs` only to tag profiler fids; the parent retains the full module.
@@ -1624,7 +1628,10 @@
          (mv-excl (if (and (null (xa-cmod-sandbox-p cmod0d)) (not (xa-cmod-out-obj-p cmod0d)) (not (xa-cmod-lib-mode-p cmod0d)))
                     (xa-air-m4b-build-hfn-mv-excl-map (xa-air-mod-funcs lmod)) nil))
          (fn-lbl-map-s3a (if (null mv-excl) fn-lbl-map (put fn-lbl-map 'xa-mv-excl-map mv-excl)))
-         (fn-lbl-map-s3 (if on-p (put fn-lbl-map-s3a '__on-p t) fn-lbl-map-s3a))
+         (fn-lbl-map-s3b (if on-p (put fn-lbl-map-s3a '__on-p t) fn-lbl-map-s3a))
+         (fn-lbl-map-s3 (if (and (not (xa-cmod-out-obj-p cmod0d)) (not (xa-cmod-lib-mode-p cmod0d)))
+                          (put fn-lbl-map-s3b 'xa-jtbl-u32-p t)
+                          fn-lbl-map-s3b))
          (ipr (if verify-ir
                 (xa-air-m4b-stage3-verified (xa-air-mod-funcs lmod) fn-lbl-map-s3 data-map cmod0d top-fn sst2)
                 (xa-air-m4b-stage3-compile (xa-air-mod-funcs lmod) fn-lbl-map-s3 data-map cmod0d top-fn sst2)))
@@ -1779,7 +1786,7 @@
                       (xa-air-m4b-merge-bclos bclo-refs0 (xa-air-rt-bclo-refs-from-lists (nth 2 rpr) (car (nth 5 raw))))
                       (xa-air-m4b-merge-bclos bclo-refs0
                         (xa-air-rt-bclo-refs-from-fn-lists (nth 2 rpr) (nth 0 raw) nil bclo-tbl))))
-         (ipr3 (xa-air-m4b-stage3-verified-irs lfuncs fn-lbl-map data-map (nth 0 rpr) top-fn sst2))
+         (ipr3 (xa-air-m4b-stage3-verified-irs lfuncs (put fn-lbl-map 'xa-jtbl-u32-p t) data-map (nth 0 rpr) top-fn sst2))
          (modf (nth 0 ipr3))
          (sstf (nth 1 ipr3))
          (user-irs (nth 2 ipr3))
@@ -2882,3 +2889,73 @@
          (lfns (xa-air-l-fix-effects-opts f5 priv-p))
          (out-m (xa-air-mk-mod (xa-air-mod-name hmod1) mod-data lfns (xa-air-mod-attrs hmod1))))
     (if on-p (list out-m bclo-tbl ev6) (cons out-m bclo-tbl))))
+
+;; Count `car` symbol-source (`tag == 2`) occurrences in forward packed `(car<<24)|cdr` cells into `!i64-vec` `freq`.
+(def- xa-qs-freq-count (cells (freq !i64-vec))
+  (if (null cells)
+    freq
+    (let ((cw (fxshr (car cells) 24)))
+      (xa-qs-freq-count (cdr cells)
+        (if (fx= (fxand cw 7) 2)
+          (let ((si (fxshr cw 3))) (i64-vec-set freq si (fx+ (i64-vec-ref freq si) 1)))
+          freq)))))
+
+;; Build singleton merge-sort runs `(((0 . f0)) ...)` from `freq` for `0..n-1`.
+(def- xa-qs-freq-runs (freq (i i64) acc)
+  (if (fx< i 0) acc (xa-qs-freq-runs freq (fx- i 1) (cons (list (cons i (i64-vec-ref freq i))) acc))))
+
+;; True when `(idx . freq)` entry `a` sorts ahead of `b` (descending freq, tie-break ascending old index).
+(def- xa-qs-freq-before-p (a b)
+  (let ((fa (cdr a)) (fb (cdr b))) (or (fx> fa fb) (and (fx= fa fb) (fx< (car a) (car b))))))
+
+;; Tail-recursively merge two sorted `(idx . freq)` runs into descending-frequency order.
+(def- xa-qs-merge2 (a b acc)
+  (cond
+    ((null a) (xa-rev-prepend acc b))
+    ((null b) (xa-rev-prepend acc a))
+    ((xa-qs-freq-before-p (car a) (car b)) (xa-qs-merge2 (cdr a) b (cons (car a) acc)))
+    (t (xa-qs-merge2 a (cdr b) (cons (car b) acc)))))
+
+;; Merge adjacent pairs of sorted runs in one tail-recursive pass.
+(def- xa-qs-merge-pass (runs acc)
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (xa-qs-merge-pass (cdr (cdr runs)) (cons (xa-qs-merge2 (car runs) (cadr runs) nil) acc)))))
+
+;; Bottom-up tail-recursive O(n log n) merge sort of singleton `(idx . freq)` runs.
+(def- xa-qs-msort-runs (runs)
+  (if (or (null runs) (null (cdr runs))) (if (null runs) nil (car runs))
+    (xa-qs-msort-runs (xa-qs-merge-pass runs nil))))
+
+;; Build `(new-src-rev . remap)` by assigning indices `0..nsrcs-1` in sorted frequency order `ord`.
+(def- xa-qs-apply-order (ord old-v (remap !i64-vec) (ni i64) src-rev)
+  (if (null ord)
+    (cons src-rev remap)
+    (let ((oi (car (car ord))))
+      (xa-qs-apply-order (cdr ord) old-v (i64-vec-set remap oi ni) (fx+ ni 1) (cons (at old-v oi) src-rev)))))
+
+;; Remap source-table index in a 24-bit DAG field word when its tag is `2` (slot) or `4` (string).
+(def- xa-qs-remap-w ((w i64) remap)
+  (let ((tg (fxand w 7)))
+    (if (or (fx= tg 2) (fx= tg 4)) (fxor (fxshl (i64-vec-ref remap (fxshr w 3)) 3) tg) w)))
+
+;; Encode forward packed `(car<<24)|cdr` cells via `xa-qs-push-cell-v2`, remapping source indices when `remap` is non-nil.
+(def- xa-qs-emit-cells (cells remap (idx i64) acc)
+  (if (null cells)
+    acc
+    (let* ((p (car cells)) (cw0 (fxshr p 24)) (dw0 (fxand p 16777215))
+           (cw (if (null remap) cw0 (xa-qs-remap-w cw0 remap)))
+           (dw (if (null remap) dw0 (xa-qs-remap-w dw0 remap))))
+      (xa-qs-emit-cells (cdr cells) remap (fx+ idx 1) (xa-qs-push-cell-v2 cw dw idx acc)))))
+
+;; Frequency-order `xa_qs_src` so the hottest symbols take 0-byte/1-byte `xqp_all` codes, returning `(new-src-rev . bytes-rev)`.
+(def xa-qs-pack-v2b (cells-rev src-rev (nsrcs i64))
+  (let ((cells-fwd (reverse cells-rev)))
+    (if (fx<= nsrcs 1)
+      (cons src-rev (xa-qs-emit-cells cells-fwd nil 0 nil))
+      (let* ((freq (xa-qs-freq-count cells-fwd (i64-vec-make nsrcs 0)))
+             (ord (xa-qs-msort-runs (xa-qs-freq-runs freq (fx- nsrcs 1) nil)))
+             (old-v (xa-air-list-to-vec (reverse src-rev)))
+             (ap (xa-qs-apply-order ord old-v (i64-vec-make nsrcs 0) 0 nil)))
+        (cons (car ap) (xa-qs-emit-cells cells-fwd (cdr ap) 0 nil))))))

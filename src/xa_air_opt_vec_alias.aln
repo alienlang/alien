@@ -630,3 +630,248 @@
       (let ((r (xa-air-opt-cp-try-hdrs (xa-air-opt-licm-headers (vec-ref fx 4) (vec-ref fx 6) nil) fn fx done)))
         (if (null r) (list fn done cnt (cons fn fx))
           (xa-air-opt-cp-phase (nth 0 r) (nth 1 r) (if (nth 2 r) (fx+ cnt 1) cnt) (fx- left 1) nil))))))
+
+;;; ============================================================================
+;;; Inline `rt_b_strbuf_len` on Proven `(kind strbuf)` Values
+;;; ============================================================================
+
+;; True when instruction `ins` is `(= (dst val) (call.rt (sym rt_b_strbuf_len) sb))` with proven `(kind strbuf)`.
+(def- xa-air-sbl-match-p (ins valtbl) -> bool
+  (and (equal (str (xa-air-inst-op ins)) "call.rt")
+       (let ((args (xa-air-inst-args ins)) (dsts (xa-air-inst-dsts ins)))
+         (and (pairp dsts) (null (cdr dsts)) (equal (str (nth 1 (car dsts))) "val")
+              (pairp args) (pairp (cdr args)) (null (cddr args))
+              (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+              (equal (str (xa-air-v-op-arg1 (car args))) "rt_b_strbuf_len")
+              (eq (xa-air-v-op-tag (cadr args)) 'var)
+              (xa-air-sbb-has-kind-p (xa-air-v-val-facts (xa-air-v-op-arg1 (cadr args)) valtbl) "strbuf")))))
+
+;; Fast O(insts) pre-check: true when any instruction of `insts[i..n)` holds a proven `(kind strbuf)` `rt_b_strbuf_len`.
+(def- xa-air-sbl-blk-has-p ((insts vec) (i i64) (n i64) valtbl) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((xa-air-sbl-match-p (vec-ref insts i) valtbl) t)
+    (t (xa-air-sbl-blk-has-p insts (fx+ i 1) n valtbl))))
+
+;; Scan blocks `b..nb-1` for any matching `rt_b_strbuf_len` site.
+(def- xa-air-sbl-fn-has-p ((blks vec) (b i64) (nb i64) valtbl) -> bool
+  (if (fx>= b nb) nil
+    (let ((insts (xa-air-blk-insts (vec-ref blks b))))
+      (if (xa-air-sbl-blk-has-p insts 0 (vec-len insts) valtbl) t
+        (xa-air-sbl-fn-has-p blks (fx+ b 1) nb valtbl)))))
+
+;; Allocate a fresh SSA variable name `<pfx><seq>` absent from `valtbl`, returning `(name . next-seq)`.
+(def- xa-air-sbl-fresh ((pfx str) (seq i64) valtbl)
+  (let ((nm (cat pfx (str seq))))
+    (if (has valtbl nm) (xa-air-sbl-fresh pfx (fx+ seq 1) valtbl) (cons nm (fx+ seq 1)))))
+
+;; Rewrite `rt_b_strbuf_len` calls on proven `(kind strbuf)` values in `insts[i..n)` into inline `[sb+3] << 3`.
+(def- xa-air-sbl-rw-insts ((insts vec) (i i64) (n i64) valtbl (seq i64) acc (chg bool))
+  (if (fx>= i n) (list (if chg (xa-air-list-to-vec (reverse acc)) insts) seq chg)
+    (let ((ins (vec-ref insts i)))
+      (if (not (xa-air-sbl-match-p ins valtbl))
+        (xa-air-sbl-rw-insts insts (fx+ i 1) n valtbl seq (cons ins acc) chg)
+        (let* ((sb-op (cadr (xa-air-inst-args ins)))
+               (src (xa-air-inst-src ins))
+               (f0 (xa-air-inst-facts ins))
+               (r1 (xa-air-sbl-fresh "_sbl_r" seq valtbl))
+               (r2 (xa-air-sbl-fresh "_sbl_s" (cdr r1) valtbl))
+               (ld (xa-air-mk-inst (list (list (car r1) "i64")) "l.load" (list '(imm-type "i64") sb-op '(imm-i 3)) nil src nil))
+               (sh (xa-air-mk-inst (list (list (car r2) "i64")) "l.shl" (list (xa-air-vop (car r1)) '(imm-i 3)) nil src nil))
+               (fw (xa-air-mk-inst (xa-air-inst-dsts ins) "l.fix.word" (list (xa-air-vop (car r2)))
+                     (if (null f0) '("fix") f0) src (list (list "tag0" t)))))
+          (xa-air-sbl-rw-insts insts (fx+ i 1) n valtbl (cdr r2) (cons fw (cons sh (cons ld acc))) t))))))
+
+;; Rewrite all blocks `b..nb-1` for `xa-air-opt-l-inline-strbuf-len-fn`.
+(def- xa-air-sbl-rw-blks ((blks vec) (b i64) (nb i64) valtbl (seq i64) acc (chg bool))
+  (if (fx>= b nb) (cons (if chg (xa-air-list-to-vec (reverse acc)) blks) chg)
+    (let* ((blk (vec-ref blks b)) (insts (xa-air-blk-insts blk))
+           (r (xa-air-sbl-rw-insts insts 0 (vec-len insts) valtbl seq nil nil))
+           (nblk (if (nth 2 r)
+                   (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                     (nth 0 r) (xa-air-blk-term blk) (xa-air-blk-attrs blk))
+                   blk)))
+      (xa-air-sbl-rw-blks blks (fx+ b 1) nb valtbl (nth 1 r) (cons nblk acc) (or chg (nth 2 r))))))
+
+;; Inline `rt_b_strbuf_len` into a 3-op `(l.load sb 3) + (l.shl 3) + (l.fix.word)` sequence on proven `(kind strbuf)` values.
+(def xa-air-opt-l-inline-strbuf-len-fn (fn)
+  (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)) (vt (xa-air-fn-valtbl fn)))
+    (if (or (fx= nb 0) (not (xa-air-sbl-fn-has-p blks 0 nb vt))) fn
+      (let ((r (xa-air-sbl-rw-blks blks 0 nb vt 0 nil nil)))
+        (if (not (cdr r)) fn (xa-air-opt-rebuild-fn-bi fn (car r) (xa-air-fn-blkidx fn)))))))
+
+;;; ============================================================================
+;;; Intra-Block Single-Use Pure Scalar Sinking (Register-Pressure Reduction)
+;;; ============================================================================
+
+;; Strict allowlist of pure non-trapping scalar AIR-L opcodes safe to sink within a basic block.
+(def- xa-air-sink-pure-op-p ((op str)) -> bool
+  (xa-set-has op " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.zext l.sext l.trunc "))
+
+;; True when `ty` is a non-GC scalar integer/bool type (never `val` or `ptr`).
+(def- xa-air-sink-scalar-ty-p ((ty str)) -> bool
+  (xa-set-has ty " i64 i32 i16 i8 b1 "))
+
+;; True when `op` is a call, allocation, safepoint, select, atomic, or vector-state barrier that sinking must not cross.
+(def- xa-air-sink-barrier-op-p ((op str)) -> bool
+  (or (string-eq-at op 0 "call") (string-eq-at op 0 "l.alloc") (string-eq-at op 0 "l.arena.")
+      (string-eq-at op 0 "l.atomic.") (string-eq-at op 0 "h.catch.") (string-eq-at op 0 "h.arena.")
+      (equal op "h.clo.new") (equal op "l.f64.box") (equal op "l.store.wb") (equal op "l.select")
+      (equal op "l.gc.poll") (equal op "l.sys") (equal op "l.fence") (equal op "v.zeroupper")))
+
+;; True when instruction `ins` is an unattributed single-result pure scalar candidate for intra-block sinking.
+(def- xa-air-sink-cand-p (ins) -> bool
+  (and (null (xa-air-inst-attrs ins))
+       (let ((dsts (xa-air-inst-dsts ins)))
+         (and (pairp dsts) (null (cdr dsts))
+              (xa-air-sink-scalar-ty-p (str (nth 1 (car dsts))))
+              (xa-air-sink-pure-op-p (str (xa-air-inst-op ins)))))))
+
+;; Tail-recursively count `'var` occurrences inside operand worklist `stk` into map `m`.
+(def- xa-air-sink-count-ops (stk m)
+  (if (null stk) m
+    (let ((o (car stk)))
+      (cond
+        ((not (pairp o)) (xa-air-sink-count-ops (cdr stk) m))
+        ((and (eq (car o) 'var) (pairp (cdr o)))
+         (let* ((vn (nth 1 o)) (old (get m vn)))
+           (xa-air-sink-count-ops (cdr stk) (put m vn (if (null old) 1 (fx+ old 1))))))
+        ((or (eq (car o) 'blk-ref) (eq (car o) 'sw-arm))
+         (xa-air-sink-count-ops (xa-append-fast (cdr o) (cdr stk)) m))
+        ((pairp (car o)) (xa-air-sink-count-ops (xa-append-fast o (cdr stk)) m))
+        (t (xa-air-sink-count-ops (cdr stk) m))))))
+
+;; Count `'var` uses across `insts[i..n)` into map `m`.
+(def- xa-air-sink-count-insts ((insts vec) (i i64) (n i64) m)
+  (if (fx>= i n) m
+    (xa-air-sink-count-insts insts (fx+ i 1) n (xa-air-sink-count-ops (xa-air-inst-args (vec-ref insts i)) m))))
+
+;; Count function-wide `'var` uses across all blocks `b..nb-1` (instructions and terminators).
+(def- xa-air-sink-fn-uses ((blks vec) (b i64) (nb i64) m)
+  (if (fx>= b nb) m
+    (let* ((blk (vec-ref blks b)) (insts (xa-air-blk-insts blk))
+           (m1 (xa-air-sink-count-insts insts 0 (vec-len insts) m))
+           (tm (xa-air-blk-term blk))
+           (m2 (if (null tm) m1 (xa-air-sink-count-ops (xa-air-term-args tm) m1))))
+      (xa-air-sink-fn-uses blks (fx+ b 1) nb m2))))
+
+;; Fast O(B) pre-gate: true when any block of `blks[b..nb)` has at least 6 instructions.
+(def- xa-air-sink-has-big-blk-p ((blks vec) (b i64) (nb i64)) -> bool
+  (cond
+    ((fx>= b nb) nil)
+    ((fx>= (vec-len (xa-air-blk-insts (vec-ref blks b))) 6) t)
+    (t (xa-air-sink-has-big-blk-p blks (fx+ b 1) nb))))
+
+;; Record operand uses of instruction `i` into `(list bcnt-m lu-m sole-u)`.
+(def- xa-air-sink-rec-ops (args (i i64) def-m bcnt-m lu-m sole-u)
+  (if (null args) (list bcnt-m lu-m sole-u)
+    (let ((o (car args)))
+      (if (and (pairp o) (eq (car o) 'var) (pairp (cdr o)))
+        (let* ((vn (nth 1 o)) (old (get bcnt-m vn))
+               (bm1 (put bcnt-m vn (if (null old) 1 (fx+ old 1))))
+               (lu1 (put lu-m vn i))
+               (su1 (if (has def-m vn) (put sole-u vn i) sole-u)))
+          (xa-air-sink-rec-ops (cdr args) i def-m bm1 lu1 su1))
+        (xa-air-sink-rec-ops (cdr args) i def-m bcnt-m lu-m sole-u)))))
+
+;; Forward O(N) scan of block `insts[i..n)` building `(vec def-m ep-m bcnt-m lu-m sole-u)`.
+(def- xa-air-sink-blk-scan ((insts vec) (i i64) (n i64) (ep i64) u-all def-m ep-m bcnt-m lu-m sole-u)
+  (if (fx>= i n) (vec def-m ep-m bcnt-m lu-m sole-u)
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins)))
+           (ep1 (if (xa-air-sink-barrier-op-p op) (fx+ ep 1) ep))
+           (r (xa-air-sink-rec-ops (xa-air-inst-args ins) i def-m bcnt-m lu-m sole-u))
+           (dm1 (if (xa-air-sink-cand-p ins)
+                  (let ((dn (car (car (xa-air-inst-dsts ins)))))
+                    (if (equal (get u-all dn) 1) (put def-m dn i) def-m))
+                  def-m)))
+      (xa-air-sink-blk-scan insts (fx+ i 1) n ep1 u-all dm1 (put ep-m i ep1) (nth 0 r) (nth 1 r) (nth 2 r)))))
+
+;; Count distinct `'var` operands of `args` whose block-local last use is strictly before `tgt-u` (extended by sinking).
+(def- xa-air-sink-ext-cnt (args (tgt-u i64) u-all bcnt-m lu-m seen (cnt i64)) -> i64
+  (if (null args) cnt
+    (let ((o (car args)))
+      (if (and (pairp o) (eq (car o) 'var) (pairp (cdr o)))
+        (let ((vn (nth 1 o)))
+          (if (has seen vn)
+            (xa-air-sink-ext-cnt (cdr args) tgt-u u-all bcnt-m lu-m seen cnt)
+            (let* ((all-c (get u-all vn)) (blk-c (get bcnt-m vn)) (lu (get lu-m vn))
+                   (ext-p (and (numberp all-c) (numberp blk-c) (fx= all-c blk-c) (numberp lu) (fx< lu tgt-u))))
+              (xa-air-sink-ext-cnt (cdr args) tgt-u u-all bcnt-m lu-m (put seen vn t) (if ext-p (fx+ cnt 1) cnt)))))
+        (xa-air-sink-ext-cnt (cdr args) tgt-u u-all bcnt-m lu-m seen cnt)))))
+
+;; Backward O(N) sinking planner: marks pressure-non-increasing single-use candidates into `(list sunk-m att-m chg)`.
+(def- xa-air-sink-blk-plan ((insts vec) (i i64) def-m ep-m u-all bcnt-m lu-m sole-u sunk-m att-m tgt-m (chg bool))
+  (if (fx< i 0) (list sunk-m att-m chg)
+    (let* ((ins (vec-ref insts i))
+           (dsts (xa-air-inst-dsts ins))
+           (dn (if (and (pairp dsts) (null (cdr dsts))) (car (car dsts)) nil))
+           (u (if (and (not (null dn)) (has def-m dn)) (get sole-u dn) nil)))
+      (if (or (null u) (not (or (fx> u (fx+ i 1)) (has sunk-m u)))
+              (not (fx= (get ep-m i) (get ep-m u))))
+        (xa-air-sink-blk-plan insts (fx- i 1) def-m ep-m u-all bcnt-m lu-m sole-u sunk-m att-m tgt-m chg)
+        (let ((tu (if (has tgt-m u) (get tgt-m u) u)))
+          (if (fx> (xa-air-sink-ext-cnt (xa-air-inst-args ins) tu u-all bcnt-m lu-m (map) 0) 1)
+            (xa-air-sink-blk-plan insts (fx- i 1) def-m ep-m u-all bcnt-m lu-m sole-u sunk-m att-m tgt-m chg)
+            (let ((prev (get att-m u)))
+              (xa-air-sink-blk-plan insts (fx- i 1) def-m ep-m u-all bcnt-m lu-m sole-u
+                (put sunk-m i t) (put att-m u (cons i (if (null prev) nil prev))) (put tgt-m i tu) t))))))))
+
+;; Tail-recursively prepend `(pre . k)` entries for reversed list `rks` onto `tail`.
+(def- xa-air-sink-push-pre-rev (rks tail)
+  (if (null rks) tail (xa-air-sink-push-pre-rev (cdr rks) (cons (cons 'pre (car rks)) tail))))
+
+;; Tail-recursively emit sunk instruction DAG using explicit worklist `wl` in exact SSA topological order.
+(def- xa-air-sink-emit-wl (wl (insts vec) att-m acc)
+  (if (null wl) acc
+    (let* ((it (car wl)) (tag (car it)) (k (cdr it)))
+      (if (eq tag 'emit)
+        (xa-air-sink-emit-wl (cdr wl) insts att-m (cons (vec-ref insts k) acc))
+        (let ((kids (get att-m k)))
+          (if (null kids)
+            (xa-air-sink-emit-wl (cdr wl) insts att-m (cons (vec-ref insts k) acc))
+            (xa-air-sink-emit-wl (xa-air-sink-push-pre-rev (reverse kids) (cons (cons 'emit k) (cdr wl))) insts att-m acc)))))))
+
+;; Rebuild block instruction vector by emitting all non-sunk instructions `i..n-1` with their attached chains.
+(def- xa-air-sink-rebuild-insts ((insts vec) (i i64) (n i64) sunk-m att-m acc)
+  (cond
+    ((fx>= i n) (xa-air-list-to-vec (reverse acc)))
+    ((has sunk-m i)
+     (xa-air-sink-rebuild-insts insts (fx+ i 1) n sunk-m att-m acc))
+    (t
+     (xa-air-sink-rebuild-insts insts (fx+ i 1) n sunk-m att-m
+       (xa-air-sink-emit-wl (list (cons 'pre i)) insts att-m acc)))))
+
+;; Sink single-use pure scalar ops in blocks `b..nb-1`, returning `(new-blks . changed)`.
+(def- xa-air-sink-rw-blks ((blks vec) (b i64) (nb i64) u-all acc (chg bool))
+  (if (fx>= b nb) (cons (if chg (xa-air-list-to-vec (reverse acc)) blks) chg)
+    (let* ((blk (vec-ref blks b)) (insts (xa-air-blk-insts blk)) (n (vec-len insts)))
+      (if (fx< n 6)
+        (xa-air-sink-rw-blks blks (fx+ b 1) nb u-all (cons blk acc) chg)
+        (let* ((sc (xa-air-sink-blk-scan insts 0 n 0 u-all (map) (map) (map) (map) (map)))
+               (pl (if (fx= (map-len (vec-ref sc 0)) 0)
+                     (list (map) (map) nil)
+                     (xa-air-sink-blk-plan insts (fx- n 1) (vec-ref sc 0) (vec-ref sc 1) u-all
+                       (vec-ref sc 2) (vec-ref sc 3) (vec-ref sc 4) (map) (map) (map) nil))))
+          (if (not (nth 2 pl))
+            (xa-air-sink-rw-blks blks (fx+ b 1) nb u-all (cons blk acc) chg)
+            (let ((nblk (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                          (xa-air-sink-rebuild-insts insts 0 n (nth 0 pl) (nth 1 pl) nil)
+                          (xa-air-blk-term blk) (xa-air-blk-attrs blk))))
+              (xa-air-sink-rw-blks blks (fx+ b 1) nb u-all (cons nblk acc) t))))))))
+
+;; Intra-block single-use pure scalar sinking pass on one AIR-L function.
+(def xa-air-opt-l-sink-single-use-fn (fn)
+  (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
+    (if (or (fx= nb 0) (not (xa-air-sink-has-big-blk-p blks 0 nb))) fn
+      (let* ((u-all (xa-air-sink-fn-uses blks 0 nb (map)))
+             (r (xa-air-sink-rw-blks blks 0 nb u-all nil nil)))
+        (if (not (cdr r)) fn (xa-air-opt-rebuild-fn-bi fn (car r) (xa-air-fn-blkidx fn)))))))
+
+;; Apply `xa-air-opt-l-sink-single-use-fn` across a module's AIR-L functions.
+(def- xa-air-opt-l-sink-single-use-loop (fns acc)
+  (if (null fns) (reverse acc)
+    (xa-air-opt-l-sink-single-use-loop (cdr fns) (cons (xa-air-opt-l-sink-single-use-fn (car fns)) acc))))
+
+;; Module pass: sink intra-block single-use pure scalar ops to their sole use to eliminate loop register spills.
+(def xa-air-opt-l-sink-single-use-fns (fns)
+  (xa-air-opt-l-sink-single-use-loop fns nil))

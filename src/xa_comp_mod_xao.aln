@@ -100,8 +100,12 @@
            (op (car ins)))
       (cond
         ((equal op 0) (xa-xao-data-lbl (nth 1 ins) pos rem chs defs rels))
+        ((and (equal op 46) (pairp (cdr (cdr ins))))
+         (error "xa-xao-data-loop: compact 4-byte data directive (46) unsupported in relocatable XAO"))
         ((equal op 47)
-         (xa-xao-data-loop rem (+ pos 8) (cons -8 chs) defs (cons (cons pos (nth 1 ins)) rels)))
+         (if (pairp (cdr (cdr ins)))
+           (error "xa-xao-data-loop: compact 4-byte label directive (47) unsupported in relocatable XAO")
+           (xa-xao-data-loop rem (+ pos 8) (cons -8 chs) defs (cons (cons pos (nth 1 ins)) rels))))
         (t
          (let* ((sz (xa-inst-size ins pos))
                 (nchs (xa-enc-inst-raw ins pos nil chs)))

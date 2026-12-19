@@ -1435,3 +1435,58 @@
             (if (null clones)
               nil
               (xa-ffi-cstr-emit-tramp c-sym flbl params ret-ty tc-r15-p (xa-ffi-exp-on-error d) (get cl-map flbl) clones (xa-air-rt-target-otel-p td)))))))))
+
+;; Prepend the source table entries (labels in index order) onto `acc`.
+(def xa-qs-src-items (lbls acc)
+  (if (null lbls)
+    acc
+    (xa-qs-src-items (cdr lbls) (cons (list 47 (car lbls)) acc))))
+
+;; Prepend compact 4-byte base-relative `xa_qs_src` entries onto `acc`.
+(def- xa-qs-src-items-rel32 (lbls acc)
+  (if (null lbls)
+    acc
+    (xa-qs-src-items-rel32 (cdr lbls) (cons (list 47 (car lbls) "xa_qs_src") acc))))
+
+;; Prepend compact 8-byte `(u32 cell_off_tag1, rel32 xq_slot)` `xa_qs_roots` entries onto `acc`.
+(def- xa-qs-root-items-rel32 (roots mod acc)
+  (if (null roots)
+    acc
+    (let* ((ent (car roots))
+           (qid (car ent))
+           (cid (cdr ent))
+           (qlbl (xa-obj-sym "xq_" qid mod)))
+      (xa-qs-root-items-rel32 (cdr roots) mod
+        (cons (list 47 qlbl "xa_qs_roots") (cons (list 46 (fx+ (fx* cid 24) 1) 'u32) acc))))))
+
+;; Dispatch `xa_qs_src` emission between 4B base-relative (`compact-p`) and 8B absolute entries.
+(def- xa-qs-src-items-mode (compact-p srcs acc)
+  (if compact-p (xa-qs-src-items-rel32 srcs acc) (xa-qs-src-items srcs acc)))
+
+;; Dispatch `xa_qs_roots` emission between 8B compact `(u32, rel32)` (`compact-p`) and 16B entries.
+(def- xa-qs-root-items-mode (compact-p roots mod acc)
+  (if compact-p (xa-qs-root-items-rel32 roots mod acc) (xa-be-wasm-qs-root-items roots mod acc)))
+
+;; User-data records for the compact global DAG (`xa_qs_state`, wide fixnums, `xa_qs_src`, `xa_qs_roots`, `xqp_all`)
+;; followed by the 16-aligned `.bss` target buffer `xa_qs_cells`; `compact-p` emits 4B `xa_qs_src` and 8B `xa_qs_roots`.
+(def xa-qs-data-opts (roots wide-rev srcs packed-bytes ncells mod compact-p)
+  (let ((bss-bytes (fxand (fx+ (fx* ncells 24) 15) -16)))
+    (reverse
+      (->> (list (list 46 bss-bytes) (list 46 (xa-list-len roots)) (list 46 ncells)
+                 (list 46 0) (list 46 0) (list 46 0) (list 0 "xa_qs_state") (list 50))
+        (xa-be-wasm-qs-wide-items (reverse wide-rev))
+        (cons (list 0 "xa_qs_src"))
+        (xa-qs-src-items-mode compact-p srcs)
+        (cons (list 50))
+        (cons (list 0 "xa_qs_roots"))
+        (xa-qs-root-items-mode compact-p roots mod)
+        (cons (list 0 "xqp_all"))
+        (cons (list 48 (bytes-concat (list packed-bytes (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))))
+        (cons (list 50))
+        (cons (list 51))
+        (cons (list 0 "xa_qs_cells"))
+        (cons (list 49 bss-bytes))))))
+
+;; Standard relocatable-safe global DAG user-data records (8B `xa_qs_src`, 16B `xa_qs_roots`; used by COFF/AArch64 `.o`).
+(def xa-qs-data (roots wide-rev srcs packed-bytes ncells mod)
+  (xa-qs-data-opts roots wide-rev srcs packed-bytes ncells mod nil))
