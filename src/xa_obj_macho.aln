@@ -590,7 +590,7 @@
                (pk (xa-macho-pos-key ord 0))
                (os1 (if (and need-b26 (fx= ord 1)) (put off-sym 0 idx) off-sym)))
           (xa-macho-add-anchors (fx+ ord 1) (fx+ idx 1) sec-addrs sec-szs has-sym has-zero need-b26
-            (put prim-used pk t) os1 (cons (list mname 14 ord 0 val) syms-acc)))
+            (put prim-used pk t) os1 (xa-cl5 mname 14 ord 0 val syms-acc)))
         (xa-macho-add-anchors (fx+ ord 1) idx sec-addrs sec-szs has-sym has-zero need-b26
           prim-used off-sym syms-acc)))))
 
@@ -628,7 +628,7 @@
         (t
          (xa-macho-build-locals (cdr locals) (fx+ idx 1) has-ro sec-addrs sec-szs roots-vec need-b26 gpos pu1 os1
            (put loc-map nm (list idx ord off))
-           (cons (list mname 14 ord ndesc val) syms-acc)))))))
+           (xa-cl5 mname 14 ord ndesc val syms-acc)))))))
 
 ;; Build external defined N_SECT|N_EXT symbol entries (with leading '_') and reject duplicate global symbols,
 ;; marking non-root or duplicate-offset global symbols with N_ALT_ENTRY (0x0200).
@@ -658,7 +658,7 @@
          (let ((nty (if (and (pairp (cdr (cddr (cddr d)))) (eq (nth 5 d) 'hidden)) 31 15)))
            (xa-macho-build-globals (cdr globals) (fx+ idx 1) has-ro sec-addrs sec-szs roots-vec need-b26 pu1 os1
              (put glob-seen nm idx)
-             (cons (list mname nty ord ndesc val) syms-acc))))))))
+             (xa-cl5 mname nty ord ndesc val syms-acc))))))))
 
 ;; Build undefined external N_UNDF|N_EXT symbol entries (with leading '_') and name -> sym-idx map.
 (def- xa-macho-build-exts (exts idx glob-seen ext-map syms-acc)
@@ -670,7 +670,7 @@
         (error (cat "xa-obj-macho-emit: external symbol collides with defined global: " (str nm)))
         (xa-macho-build-exts (cdr exts) (fx+ idx 1) glob-seen
           (put ext-map nm idx)
-          (cons (list mname 1 0 0 0) syms-acc))))))
+          (xa-cl5 mname 1 0 0 0 syms-acc))))))
 
 ;; Pack the second 32-bit word of a Mach-O relocation_info entry, failing closed on 24-bit symbol/addend overflow.
 (def xa-macho-reloc-word1 (symnum pcrel rlen ext rtype)
@@ -799,7 +799,7 @@
            (slen (fx+ (len nm) 1))
            (str-acc1 (cons (bytes-byte 0) (cons nm str-acc))))
       (xa-macho-build-strtab (cdr syms) (fx+ cur-off slen) str-acc1
-        (cons (list cur-off nty nsec ndesc nval) nlist-acc)))))
+        (xa-cl5 cur-off nty nsec ndesc nval nlist-acc)))))
 
 ;; Push an 80-byte Mach-O section_64 header onto the reversed byte accumulator.
 (def xa-macho-push-sect64 (sectname segname addr sz off align reloff nreloc flags acc)

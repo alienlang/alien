@@ -744,18 +744,18 @@
                (vr (car (xa-be-wasm-gd-fresh "__wm2r_" vt uc nid)))
                (vc (car (xa-be-wasm-gd-fresh "__wm2c_" vt uc nid)))
                (p0 (xa-be-wasm-gd-prefix-rev is 0 (fx- ni 2) nil))
-               (p1 (cons (xa-air-mk-inst (list (list vc "b1")) "l.ne" (list (list 'var vr) (list 'imm-i 0)) nil tsrc nil)
+               (p1 (cons (xa-air-mki2 (list (list vc "b1")) "l.ne" (list 'var vr) (list 'imm-i 0) nil tsrc nil)
                      (cons (xa-air-mk-inst (list (list vr "i64")) "call.rt"
                              (list (list 'imm-sym "rt_wasm_match_adt2") (nth 0 m2) (nth 1 m2)
                                    (list 'imm-i (nth 2 m2)) (list 'imm-i (nth 3 m2)) (list 'var vma) (list 'var vmf))
                              nil tsrc nil)
-                       (cons (xa-air-mk-inst (list (list vmf "val")) "h.const" (list (list 'imm-data (nth 5 m2))) nil tsrc nil)
-                         (cons (xa-air-mk-inst (list (list vma "val")) "h.const" (list (list 'imm-data (nth 4 m2))) nil tsrc nil) p0)))))
+                       (cons (xa-air-mki1 (list (list vmf "val")) "h.const" (list 'imm-data (nth 5 m2)) nil tsrc nil)
+                         (cons (xa-air-mki1 (list (list vma "val")) "h.const" (list 'imm-data (nth 4 m2)) nil tsrc nil) p0)))))
                (vt1 (put (put (put (put vt vma (list vma "val" nil)) vmf (list vmf "val" nil))
                            vr (list vr "i64" nil)) vc (list vc "b1" nil))))
           (xa-be-wasm-gd-match2-blks blks (fx+ bi 1) nb entry bmap uc in-cnt vt1 (fx+ nid 1)
             (cons (xa-air-mk-blk (xa-air-blk-id b) (xa-air-blk-name b) (xa-air-blk-params b) (xa-air-list-to-vec (reverse p1))
-                    (xa-air-mk-term "br" (list (list 'var vc) (list 'blk-ref (nth 6 m2) nil) (list 'blk-ref (nth 7 m2) nil)) tsrc nil)
+                    (xa-air-mkt3 "br" (list 'var vc) (list 'blk-ref (nth 6 m2) nil) (list 'blk-ref (nth 7 m2) nil) tsrc nil)
                     (xa-air-blk-attrs b))
                   acc)))))))
 
@@ -1209,9 +1209,9 @@
 
 ;; Construct rewritten block ending with `(= (rv val) (call.rt (sym rnm) args...))` and `(jump (blk-ref j (rv . extra)))`.
 (def- xa-be-wasm-dm-mk-blk (b p0 rv rnm args j ex tsrc)
-  (let ((p1 (cons (xa-air-mk-inst (list (list rv "val")) "call.rt" (cons (list 'imm-sym rnm) args) nil tsrc nil) p0)))
+  (let ((p1 (cons (xa-air-mk-inst (list (list rv "val")) "call.rt" (xa-cl2 'imm-sym rnm args) nil tsrc nil) p0)))
     (xa-air-mk-blk (xa-air-blk-id b) (xa-air-blk-name b) (xa-air-blk-params b) (xa-air-list-to-vec (reverse p1))
-      (xa-air-mk-term "jump" (list (list 'blk-ref j (cons (list 'var rv) ex))) tsrc nil) (xa-air-blk-attrs b))))
+      (xa-air-mkt1 "jump" (list 'blk-ref j (xa-cl2 'var rv ex)) tsrc nil) (xa-air-blk-attrs b))))
 
 ;; Pass 1 of diamond outlining: collapse fast `vref`/`vref0`, full `vec-ref`/`vec-len`, and `strbuf-push-*` diamonds.
 (def- xa-be-wasm-dm-pass1 (blks bi nb bmap uc icm s104m vbitsm usarm fixm vt nid acc)
@@ -1318,9 +1318,7 @@
                      (xa-be-wasm-dm-const1-p (nth 2 a) icm))))
       (xa-be-wasm-dm-vref1-insts insts (fx+ i 1) n icm
         (cons (if hit
-                (xa-air-mk-inst (xa-air-inst-dsts ins) "call.rt"
-                  (list (list 'imm-sym "rt_wasm_vref1") (nth 1 a))
-                  (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+                (xa-air-mki2 (xa-air-inst-dsts ins) "call.rt" (list 'imm-sym "rt_wasm_vref1") (nth 1 a) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
                 ins)
               acc)
         (or chg hit)))))
@@ -1340,8 +1338,7 @@
                       (equal (str (xa-air-v-op-arg1 (car ta))) "rt_b_vec_ref")
                       (xa-be-wasm-dm-const1-p (nth 2 ta) icm)))
            (ntm (if thit
-                  (xa-air-mk-term "tailcall.rt" (list (list 'imm-sym "rt_wasm_vref1") (nth 1 ta))
-                    (xa-air-term-src tm) (xa-air-term-attrs tm))
+                  (xa-air-mkt2 "tailcall.rt" (list 'imm-sym "rt_wasm_vref1") (nth 1 ta) (xa-air-term-src tm) (xa-air-term-attrs tm))
                   tm)))
       (xa-be-wasm-dm-fold-vref1-blks blks (fx+ bi 1) nb icm
         (cons (if (or (not (null nis)) thit)
@@ -1658,9 +1655,9 @@
                ((and (fx= op 32) (not (pairp y)) (numberp y) (fx= y 26))
                 (xa-be-wasm-pcp-pass yr (xa-obj-wasm-bs (reverse dr) acc) t))
                ((and (fx= op 33) (pairp y) (eq (car y) 'loc) (fx= (nth 1 y) 32) (fx= (nth 2 y) v))
-                (xa-be-wasm-pcp-pass yr (cons (list 'loc 34 v) (xa-obj-wasm-bs (reverse dr) acc)) t))
+                (xa-be-wasm-pcp-pass yr (xa-cl3 'loc 34 v (xa-obj-wasm-bs (reverse dr) acc)) t))
                ((and (fx= op 34) (not (pairp y)) (numberp y) (fx= y 26))
-                (xa-be-wasm-pcp-pass yr (xa-obj-wasm-bs (reverse dr) (cons (list 'loc 33 v) acc)) t))
+                (xa-be-wasm-pcp-pass yr (xa-obj-wasm-bs (reverse dr) (xa-cl3 'loc 33 v acc)) t))
                (t (xa-be-wasm-pcp-pass (cdr xs) (cons x acc) changed))))
            (xa-be-wasm-pcp-pass (cdr xs) (cons x acc) changed)))
         ((fx= x 4)

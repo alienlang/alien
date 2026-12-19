@@ -1819,8 +1819,7 @@
             (let* ((ent (get cm (car sh)))
                    (fr (xa-air-opt-fresh-var "_zst_" fid vt))
                    (ti
-                     (xa-air-mk-inst (list (list (car fr) (cdr ent))) "l.trunc"
-                       (list (xa-air-top (cdr ent)) (xa-air-vop (car ent))) nil (xa-air-inst-src ins) nil))
+                     (xa-air-mki2 (list (list (car fr) (cdr ent))) "l.trunc" (xa-air-top (cdr ent)) (xa-air-vop (car ent)) nil (xa-air-inst-src ins) nil))
                    (ni
                      (xa-air-mk-inst (xa-air-inst-dsts ins) op (reverse (cons (xa-air-vop (car fr)) (cdr sh)))
                        (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
@@ -2000,16 +1999,13 @@
                  (lm1
                    (if (and (numberp uv) (fx>= uv 0) (<= uv 18014398509481984)) (put lm d (list 'leaf (car fr))) lm))
                  (ni
-                   (xa-air-mk-inst (list (list (car fr) "i64")) (nth 1 nd)
-                     (list (xa-air-r23u-em (nth 2 nd) em-m lm) (xa-air-r23u-em (nth 3 nd) em-m lm)) nil
-                     (xa-air-inst-src ins) nil)))
+                   (xa-air-mki2 (list (list (car fr) "i64")) (nth 1 nd) (xa-air-r23u-em (nth 2 nd) em-m lm) (xa-air-r23u-em (nth 3 nd) em-m lm) nil (xa-air-inst-src ins) nil)))
             (xa-air-r23u-p3 iv (fx+ i 1) lm1 bm tm need ub vt (cdr fr) (put em-m d (car fr)) sub-m
               (cons ins (cons ni acc)))))
         ((and (pairp tr) (eq (car tr) 'cmp0))
           (xa-air-r23u-p3 iv (fx+ i 1) lm bm tm need ub vt fid em-m sub-m
             (cons
-              (xa-air-mk-inst (xa-air-inst-dsts ins) (nth 1 tr) (list (xa-air-vop (get em-m (nth 2 tr))) '(imm-i 0))
-                nil (xa-air-inst-src ins) nil)
+              (xa-air-mki2 (xa-air-inst-dsts ins) (nth 1 tr) (xa-air-vop (get em-m (nth 2 tr))) '(imm-i 0) nil (xa-air-inst-src ins) nil)
               acc)))
         ((and (pairp tr) (eq (car tr) 'sar3))
           (xa-air-r23u-p3 iv (fx+ i 1) lm bm tm need ub vt fid em-m
@@ -2157,17 +2153,14 @@
             (if (fx= w1 0)
               (xa-air-r23d-fold-iv iv (fx+ i 1) vt def-m ulo sub-m fid
                 (cons
-                  (xa-air-mk-inst (xa-air-inst-dsts ins) "l.ult"
-                    (list (xa-air-vop (nth 0 og)) (xa-air-vop (nth 1 og))) nil src nil)
+                  (xa-air-mki2 (xa-air-inst-dsts ins) "l.ult" (xa-air-vop (nth 0 og)) (xa-air-vop (nth 1 og)) nil src nil)
                   acc)
                 t)
               (let* ((fr (xa-air-opt-fresh-var "_r23l_" fid vt))
                      (i1
-                       (xa-air-mk-inst (list (list (car fr) "i64")) "l.sub"
-                         (list (xa-air-vop (nth 1 og)) (xa-air-iop w1)) nil src nil))
+                       (xa-air-mki2 (list (list (car fr) "i64")) "l.sub" (xa-air-vop (nth 1 og)) (xa-air-iop w1) nil src nil))
                      (i2
-                       (xa-air-mk-inst (xa-air-inst-dsts ins) "l.ult"
-                         (list (xa-air-vop (nth 0 og)) (xa-air-vop (car fr))) nil src nil)))
+                       (xa-air-mki2 (xa-air-inst-dsts ins) "l.ult" (xa-air-vop (nth 0 og)) (xa-air-vop (car fr)) nil src nil)))
                 (xa-air-r23d-fold-iv iv (fx+ i 1) vt def-m ulo sub-m (cdr fr) (cons i2 (cons i1 acc)) t)))))
         ((and is-b1 (xa-air-r23d-cmp-ok ins ulo))
           (xa-air-r23d-fold-iv iv (fx+ i 1) vt def-m ulo sub-m fid
@@ -2215,7 +2208,7 @@
            (tas (if (and has-u (equal (xa-r23-top tm) "br")) (xa-air-term-args tm) nil))
            (cv (if (and (pairp tas) (pairp (cdr tas)) (pairp (cdr (cdr tas)))) (xa-r23-v (car tas)) nil))
            (fold-br (and (stringp cv) (xa-air-r23d-cmp-ok (get def-m cv) ulo)))
-           (ntm (if fold-br (xa-air-mk-term "jump" (list (nth 1 tas)) (xa-air-term-src tm) nil) tm)))
+           (ntm (if fold-br (xa-air-mkt1 "jump" (nth 1 tas) (xa-air-term-src tm) nil) tm)))
       (xa-air-r23d-rpo (cdr rpo) blks bi preds-m idom vt def-m (nth 3 r) (put out-ulo b ulo) (nth 1 r)
         (if (or (nth 2 r) fold-br)
           (put edits b
@@ -2568,8 +2561,8 @@
            (tblk
              (xa-air-mk-blk -1 tnm nil
                (xa-air-list-to-vec
-                 (list (xa-air-mk-inst (list (list vnm "val")) "h.const" (list (xa-air-iop k)) '("fix") nil nil)))
-               (xa-air-mk-term "jump" (list (xa-air-bref (xa-r23-b br) nas)) src nil) '("cold"))))
+                 (list (xa-air-mki1 (list (list vnm "val")) "h.const" (xa-air-iop k) '("fix") nil nil)))
+               (xa-air-mkt1 "jump" (xa-air-bref (xa-r23-b br) nas) src nil) '("cold"))))
       (cons (xa-air-bref0 tnm) tblk))))
 ;; Rewrite terminator exit targets referencing `knm` through constant-state materialization trampolines.
 (def- xa-air-r24-mat-ops (ops (k i64) (knm str) (rpfx str) (j i64) (b i64) (tidx i64) src oacc tacc)
@@ -2612,11 +2605,8 @@
            (rtm
              (if (fx= b d)
                (let ((lvs (let ((l (get (vec-ref cx 7) arm))) (if (null l) nil l))))
-                 (xa-air-mk-term "jump"
-                   (list
-                     (xa-air-bref (str (xa-air-blk-name (vec-ref blks arm)))
-                       (xa-air-opt-bw-ren-ops (xa-air-r24-vops lvs nil nil) vren bren nil)))
-                   (xa-air-term-src tm) nil))
+                 (xa-air-mkt1 "jump" (xa-air-bref (str (xa-air-blk-name (vec-ref blks arm)))
+                       (xa-air-opt-bw-ren-ops (xa-air-r24-vops lvs nil nil) vren bren nil)) (xa-air-term-src tm) nil))
                (xa-air-opt-bw-ren-term tm vren bren "" nil)))
            (mo
              (if (null rtm)
@@ -2657,15 +2647,11 @@
            (rest (cdr ks))
            (cv (cat rpfx "pc" (str idx)))
            (ic
-             (xa-air-mk-inst (list (list cv "b1")) "l.eq"
-               (list (xa-air-vop (cat rpfx "psb")) (xa-air-iop (fxshl k 3))) nil nil nil))
+             (xa-air-mki2 (list (list cv "b1")) "l.eq" (xa-air-vop (cat rpfx "psb")) (xa-air-iop (fxshl k 3)) nil nil nil))
            (blk
              (xa-air-mk-blk -1 (cat rpfx "pd" (str idx)) (if (fx= idx 1) nps nil)
                (xa-air-list-to-vec (if (fx= idx 1) (list i0 ic) (list ic)))
-               (xa-air-mk-term "br"
-                 (list (xa-air-vop cv) (xa-air-bref (get km k) ea1)
-                   (if (null rest) fb (xa-air-bref0 (cat rpfx "pd" (str (fx+ idx 1))))))
-                 nil nil)
+               (xa-air-mkt3 "br" (xa-air-vop cv) (xa-air-bref (get km k) ea1) (if (null rest) fb (xa-air-bref0 (cat rpfx "pd" (str (fx+ idx 1))))) nil nil)
                nil)))
       (xa-air-r24-pre-chain rest (fx+ idx 1) rpfx nil nil ea1 km fb (cons blk acc)))))
 ;; Redirect a `br` target edge carrying constant state `k` directly to its specialized state header.
@@ -2694,14 +2680,11 @@
                  (ntm
                    (cond
                      ((and (pairp ak) (eq (car ak) 'const) (has km (nth 1 ak)))
-                       (xa-air-mk-term "jump" (list (xa-air-bref (get km (nth 1 ak)) ea1)) (xa-air-term-src tm) nil))
+                       (xa-air-mkt1 "jump" (xa-air-bref (get km (nth 1 ak)) ea1) (xa-air-term-src tm) nil))
                      ((and (pairp ak) (eq (car ak) 'sel) (not (has sp-defs (nth 1 ak))) (has km (nth 2 ak))
                            (has km (nth 3 ak)))
-                       (xa-air-mk-term "br"
-                         (list (xa-air-vop (nth 1 ak)) (xa-air-bref (get km (nth 2 ak)) ea1)
-                           (xa-air-bref (get km (nth 3 ak)) ea1))
-                         (xa-air-term-src tm) nil))
-                     (t (xa-air-mk-term "jump" (list (xa-air-bref pd1 ea)) (xa-air-term-src tm) nil)))))
+                       (xa-air-mkt3 "br" (xa-air-vop (nth 1 ak)) (xa-air-bref (get km (nth 2 ak)) ea1) (xa-air-bref (get km (nth 3 ak)) ea1) (xa-air-term-src tm) nil))
+                     (t (xa-air-mkt1 "jump" (xa-air-bref pd1 ea) (xa-air-term-src tm) nil)))))
             (xa-air-r24-redir-blks blks (fx+ b 1) hnm pd1 kidx def-m sp-defs km
               (cons
                 (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk) ntm
@@ -2717,7 +2700,7 @@
                 (if (and (eq nb1 b1) (eq nb2 b2))
                   blk
                   (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk)
-                    (xa-air-mk-term "br" (list (car tas) nb1 nb2) (xa-air-term-src tm) (xa-air-term-attrs tm))
+                    (xa-air-mkt3 "br" (car tas) nb1 nb2 (xa-air-term-src tm) (xa-air-term-attrs tm))
                     (xa-air-blk-attrs blk)))
                 acc))))
         (t (xa-air-r24-redir-blks blks (fx+ b 1) hnm pd1 kidx def-m sp-defs km (cons blk acc)))))))
@@ -2861,8 +2844,7 @@
              (ex-ks (cond ((not ex-p) ks) (has-d2 (list k1 k2)) (t (list k1))))
              (ex-fb (if ex-p (xa-air-bref (get km oth-k) ea1) (xa-air-bref hnm (xa-air-r24-vops nps t nil))))
              (i0
-               (xa-air-mk-inst (list (list (cat rpfx "psb") "i64")) "l.val.bits"
-                 (list (xa-air-vop (car (nth kidx nps)))) nil nil nil))
+               (xa-air-mki1 (list (list (cat rpfx "psb") "i64")) "l.val.bits" (xa-air-vop (car (nth kidx nps))) nil nil nil))
              (pst (xa-air-r24-pre-chain ex-ks 1 rpfx nps i0 ea1 km ex-fb nil))
              (b2 (xa-air-r24-redir-blks b1 0 hnm (cat rpfx "pd1") kidx def-m (cdr si) km nil)))
         (xa-air-opt-l-cfg-dce

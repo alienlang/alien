@@ -730,8 +730,7 @@
       (xa-be-leaf-rw-truthy-rewrite (xa-be-leaf-rw-del-def r1 w 'R7) (cdr ws)))))
 (def- xa-be-leaf-rw-truthy-sites (ref ss q)
   (if (null ss) ref (let* ((i (nth 2 (car ss)))
-           (ni (xa-air-mk-inst (xa-air-inst-dsts i) (xa-air-inst-op i) (list (xa-air-vop q) (xa-air-iop 0))
-                 (xa-air-inst-facts i) (xa-air-inst-src i) (xa-air-inst-attrs i))))
+           (ni (xa-air-mki2 (xa-air-inst-dsts i) (xa-air-inst-op i) (xa-air-vop q) (xa-air-iop 0) (xa-air-inst-facts i) (xa-air-inst-src i) (xa-air-inst-attrs i))))
       (xa-be-leaf-rw-truthy-sites (xa-be-leaf-rw-repl-inst ref (nth 0 (car ss)) i ni) (cdr ss) q))))
 
 ;; (R11) `raw-bool` carrier transaction for C `bool` parameter pn: the closure is exactly the R7 consumers
@@ -827,16 +826,14 @@
                    (a2 (xa-be-leaf-rw-arg ci 2)) (r0 (xa-be-leaf-rw-bool-sel-sib-rw ref pset a1 q w 3))
                    (r0b (xa-be-leaf-rw-bool-sel-sib-rw r0 pset a2 q w 3))
                    (na1 (xa-be-leaf-rw-bool-op-rw r0b pset a1 q w)) (na2 (xa-be-leaf-rw-bool-op-rw r0b pset a2 q w))
-                   (ni (xa-air-mk-inst (xa-air-inst-dsts ci) (xa-air-inst-op ci) (list a0 na1 na2)
-                         (xa-air-inst-facts ci) (xa-air-inst-src ci) (xa-air-inst-attrs ci)))
+                   (ni (xa-air-mki3 (xa-air-inst-dsts ci) (xa-air-inst-op ci) a0 na1 na2 (xa-air-inst-facts ci) (xa-air-inst-src ci) (xa-air-inst-attrs ci)))
                    (r1 (xa-be-leaf-rw-repl-inst r0b bn ci ni)))
               (xa-be-leaf-rw-bool-word-sites-wl r1 pset (cons (list (xa-be-leaf-rw-sites r1 d) d d (fx- depth 1)) tail)))
             (let* ((d (xa-be-leaf-rw-d0 i)) (ci (xa-be-leaf-rw-dinst ref d))) (if (null ci)
                 (xa-be-leaf-rw-bool-word-sites-wl ref pset tail)
                 (let* ((a0 (xa-be-leaf-rw-arg ci 0)) (a1 (xa-be-leaf-rw-arg ci 1))
                        (na0 (xa-be-leaf-rw-bool-op-rw ref pset a0 q w)) (na1 (xa-be-leaf-rw-bool-op-rw ref pset a1 q w))
-                       (ni (xa-air-mk-inst (xa-air-inst-dsts ci) (xa-air-inst-op ci) (list na0 na1)
-                             (xa-air-inst-facts ci) (xa-air-inst-src ci) (xa-air-inst-attrs ci))))
+                       (ni (xa-air-mki2 (xa-air-inst-dsts ci) (xa-air-inst-op ci) na0 na1 (xa-air-inst-facts ci) (xa-air-inst-src ci) (xa-air-inst-attrs ci))))
                   (xa-be-leaf-rw-bool-word-sites-wl (xa-be-leaf-rw-repl-inst ref bn ci ni) pset tail))))))))))
 ;; Rewrite any single-use sibling `i64` `l.select` tree feeding an R7b select from tagged `{7, 15}` to `{0, 1}` (tail-recursive worklist).
 (def- xa-be-leaf-rw-bool-sel-sib-rw (ref pset o q w depth)
@@ -850,8 +847,7 @@
         (xa-be-leaf-rw-bool-sel-sib-wl ref pset q w rest seen) (let* ((sbn (car (xa-be-leaf-rw-def ref sn)))
                (a0 (xa-be-leaf-rw-arg si 0)) (a1 (xa-be-leaf-rw-arg si 1)) (a2 (xa-be-leaf-rw-arg si 2))
                (na1 (xa-be-leaf-rw-bool-op-rw ref pset a1 q w)) (na2 (xa-be-leaf-rw-bool-op-rw ref pset a2 q w))
-               (ni (xa-air-mk-inst (xa-air-inst-dsts si) (xa-air-inst-op si) (list a0 na1 na2)
-                     (xa-air-inst-facts si) (xa-air-inst-src si) (xa-air-inst-attrs si)))
+               (ni (xa-air-mki3 (xa-air-inst-dsts si) (xa-air-inst-op si) a0 na1 na2 (xa-air-inst-facts si) (xa-air-inst-src si) (xa-air-inst-attrs si)))
                (r1 (xa-be-leaf-rw-repl-inst ref sbn si ni)) (d1 (fx- depth 1)))
           (xa-be-leaf-rw-bool-sel-sib-wl r1 pset q w (cons (cons a1 d1) (cons (cons a2 d1) rest)) (put seen sn t)))))))
 (def- xa-be-leaf-rw-bool-op-rw (ref pset o q w)
@@ -1309,8 +1305,7 @@
 ;; Replace compare `i` in block `bn` with constant `(l.eq (i kv) (i 1))` (shared by R5s sym-eq & tag folding).
 (def- xa-be-leaf-rw-r5s-eq-k (ref bn i kv)
   (xa-be-leaf-rw-repl-inst ref bn i
-    (xa-air-mk-inst (xa-air-inst-dsts i) "l.eq" (list (xa-air-iop kv) (xa-air-iop 1))
-      (xa-air-inst-facts i) (xa-air-inst-src i) (xa-air-inst-attrs i))))
+    (xa-air-mki2 (xa-air-inst-dsts i) "l.eq" (xa-air-iop kv) (xa-air-iop 1) (xa-air-inst-facts i) (xa-air-inst-src i) (xa-air-inst-attrs i))))
 (def- xa-be-leaf-rw-r5s-fsy-c (ref ss)
   (if (null ss)
     ref
@@ -1916,12 +1911,12 @@
   (if (null ks) ref (let ((d (get am (car ks)))) (if (null d) (xa-be-leaf-rw-r5u64a-apply-ar ref cm am (cdr ks))
         (xa-be-leaf-rw-r5u64a-apply-ar (xa-be-leaf-rw-r5u64a-one-ar ref cm d) cm am (cdr ks))))))
 ;; Build a 1-arg `jump` terminator to `jn(dn)` for R5u64a.
-(def- xa-be-leaf-rw-r5u64a-j1 (jn dn) (xa-air-mk-term "jump" (list (xa-air-bref jn (list (xa-air-vop dn)))) nil nil))
+(def- xa-be-leaf-rw-r5u64a-j1 (jn dn) (xa-air-mkt1 "jump" (xa-air-bref jn (list (xa-air-vop dn))) nil nil))
 ;; Append instructions `is` and set terminator `tm` on block `hn` (`hb`) in `ref`.
 (def- xa-be-leaf-rw-r5u64a-put (ref hn hb is tm)
   (xa-be-leaf-rw-put-blk ref (xa-be-leaf-rb-mk hn (xa-be-leaf-rb-params hb) (xa-append-fast (xa-be-leaf-rb-insts hb) is) tm (xa-be-leaf-rb-attrs hb))))
 ;; Build a 0-arg `br` terminator branching on `c` to blocks `t1` and `t2`.
-(def- xa-be-leaf-rw-r5u64a-br2 (c t1 t2) (xa-air-mk-term "br" (list (xa-air-vop c) (xa-air-bref t1 nil) (xa-air-bref t2 nil)) nil nil))
+(def- xa-be-leaf-rw-r5u64a-br2 (c t1 t2) (xa-air-mkt3 "br" (xa-air-vop c) (xa-air-bref t1 nil) (xa-air-bref t2 nil) nil nil))
 ;; Append continuation block `okb` (`okn`) and fresh cold bail block `bln` after `prev` in `ref`, logging both.
 (def- xa-be-leaf-rw-r5u64a-add-ob (ref prev okn okb bln)
   (xa-be-leaf-rw-log (xa-be-leaf-rw-add-blk (xa-be-leaf-rw-log (xa-be-leaf-rw-add-blk ref prev okb) (list 'R6ok okn))
@@ -1974,7 +1969,7 @@
       ((eq kind 'ssub1)
        (let* ((fr (xa-be-leaf-rw-freshes ref (list (cat hn "_sd") (cat hn "_so") (cat hn "_sok") (cat hn "_sbl")) nil))
               (sd (nth 0 (car fr))) (so (nth 1 (car fr))) (okn (nth 2 (car fr))) (bln (nth 3 (car fr)))
-              (oi (xa-air-mk-inst (list (list sd "i64") (list so "b1")) "l.sub.ovf" (list (xa-air-vop a) (xa-air-iop 1)) nil nil nil))
+              (oi (xa-air-mki2 (list (list sd "i64") (list so "b1")) "l.sub.ovf" (xa-air-vop a) (xa-air-iop 1) nil nil nil))
               (r1 (xa-be-leaf-rw-r5u64a-put (cdr fr) hn hb (list oi) (xa-be-leaf-rw-r5u64a-br2 so bln okn)))
               (okb (xa-be-leaf-rb-mk okn nil nil (xa-be-leaf-rw-r5u64a-j1 jn sd) nil)))
          (xa-be-leaf-rw-rm-blks (xa-be-leaf-rw-r5u64a-add-ob r1 hn okn okb bln) dead))) (t ref))))
@@ -2160,7 +2155,7 @@
     (let* ((bn (car (car ws)))
            (ins (cdr (car ws)))
            (d0 (xa-be-leaf-rw-d0 ins))
-           (ni (xa-air-mk-inst (xa-air-inst-dsts ins) "l.shl" (list (xa-be-leaf-rw-arg ins 0) (xa-air-iop 3)) nil (xa-air-inst-src ins) nil))
+           (ni (xa-air-mki2 (xa-air-inst-dsts ins) "l.shl" (xa-be-leaf-rw-arg ins 0) (xa-air-iop 3) nil (xa-air-inst-src ins) nil))
            (rm (if (has bm bn) (get bm bn) (map))))
       (xa-be-leaf-rw-ptr-words-grp (cdr ws) (put bm bn (put rm d0 (cons ins ni)))))))
 ;; Rewrite every word `(= (w i64) (l.val.bits q))` of ws to the bit-identical `(= (w i64) (l.shl q (i 3)))` in O(B + I).
@@ -2328,7 +2323,7 @@
 ;; Replace nm's defining instruction ins (in bn) by `(= (nm i64) (op (var x) (i k)))`, or by x itself when k is 0.
 (def- xa-be-leaf-rw-r12-set (ref bn ins nm op x k)
   (xa-be-leaf-rw-keep-an (if (fx= k 0) (xa-be-leaf-rw-del-def (xa-be-leaf-rw-subst ref nm (xa-air-vop x)) nm 'R12)
-      (xa-be-leaf-rw-log (xa-be-leaf-rw-repl-inst ref bn ins (xa-air-mk-inst (xa-air-inst-dsts ins) op (list (xa-air-vop x) (xa-air-iop k)) nil (xa-air-inst-src ins) nil))
+      (xa-be-leaf-rw-log (xa-be-leaf-rw-repl-inst ref bn ins (xa-air-mki2 (xa-air-inst-dsts ins) op (xa-air-vop x) (xa-air-iop k) nil (xa-air-inst-src ins) nil))
         (list 'R12 bn nm)))))
 
 ;; Shift-distribution operand of o at shift a for R12: `(var x)` for a single-use word `(l.shl x (i a))` (or under R12g
@@ -2392,7 +2387,7 @@
   (let* ((fr (xa-be-leaf-rw-fresh ref (cat nm "_r12t"))) (tn (car fr)) (r1 (xa-be-leaf-rw-log
                (xa-be-leaf-rw-repl-inst-many (cdr fr) bn ins (xa-append-fast pre
                    (list (xa-be-leaf-rw-mk tn "i64" op (list p q))
-                         (xa-air-mk-inst (list (car (xa-air-inst-dsts ins))) "l.shl" (list (xa-air-vop tn) (xa-air-iop a)) nil (xa-air-inst-src ins) nil))))
+                         (xa-air-mki2 (list (car (xa-air-inst-dsts ins))) "l.shl" (xa-air-vop tn) (xa-air-iop a) nil (xa-air-inst-src ins) nil))))
                (list 'R12 bn nm)))) (if g (xa-be-leaf-rw-keep-an r1) (xa-be-leaf-rw-dirty r1))))
 ;; Mask arm: `y' = (op x k)` (the folded right shift), then `t = (l.and y' m)` in the original operand order.
 (def- xa-be-leaf-rw-r12-dist-mask (ref bn ins nm a side fold m)
@@ -2452,8 +2447,7 @@
               (q (xa-be-leaf-rw-r12-opnd ref1 an bn a1 a lo ucmp (xa-be-leaf-rw-r12-round op t))))
          (if (and p q (or (eq (car p) 'src) (eq (car q) 'src))) (xa-be-leaf-rw-keep-an (xa-be-leaf-rw-log
                (xa-be-leaf-rw-repl-inst ref1 bn ins
-                 (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins) (list (cdr p) (cdr q)) (xa-air-inst-facts ins) (xa-air-inst-src ins)
-                   (xa-air-inst-attrs ins))) (list 'R12 bn nm))) 'fail))) (t 'fail))))
+                 (xa-air-mki2 (xa-air-inst-dsts ins) (xa-air-inst-op ins) (cdr p) (cdr q) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))) (list 'R12 bn nm))) 'fail))) (t 'fail))))
 
 ;;; ============================================================================
 ;;; 7. R13 Scaled Induction-Variable Descale (`i64` offsets carried as multiples of 8)

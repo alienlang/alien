@@ -154,8 +154,8 @@
 ;; hold every capability the replaced stub call needed.
 (def- xa-acr-p-hook-attrs (attrs hk)
   (if (pairp (nth 1 hk))
-    (cons (list "caps" (xa-acr-p-hook-cap-mask (nth 1 hk))) attrs)
-    (cons (list "cap" (nth 1 hk)) attrs)))
+    (xa-cl2 "caps" (xa-acr-p-hook-cap-mask (nth 1 hk)) attrs)
+    (xa-cl2 "cap" (nth 1 hk) attrs)))
 
 ;; Strip the internal __xa_b_ builtin-alias prefix when present.
 (def- xa-acr-p-strip-b-pfx (nm)
@@ -370,7 +370,7 @@
              (if (null rw)
                (cons ins 0)
                (cons (xa-air-mk-inst (xa-air-inst-dsts ins) op
-                       (cons (list 'imm-sym rw) (cdr args))
+                       (xa-cl2 'imm-sym rw (cdr args))
                        (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
                      1))))))
       ((or (equal opstr "call") (equal opstr "call.u"))
@@ -382,7 +382,7 @@
              (let ((_ok (xa-acr-p-check-hook-site hk tgt (if (pairp args) (cdr args) nil)
                           (xa-acr-p-val-dsts-p (xa-air-inst-dsts ins)) valtbl fn-name opstr)))
                (cons (xa-air-mk-inst (xa-air-inst-dsts ins) "call.rt"
-                       (cons (list 'imm-sym (nth 0 hk)) (cdr args))
+                       (xa-cl2 'imm-sym (nth 0 hk) (cdr args))
                        (xa-air-inst-facts ins) (xa-air-inst-src ins)
                        (xa-acr-p-hook-attrs (xa-air-inst-attrs ins) hk))
                      1))))))
@@ -402,7 +402,7 @@
               (if (null rw)
                 (cons ins 0)
                 (cons (xa-air-mk-inst (xa-air-inst-dsts ins) op
-                        (cons (list 'imm-sym rw) (cdr args))
+                        (xa-cl2 'imm-sym rw (cdr args))
                         (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
                       1)))))))
       ((or (equal opstr "l.sym.addr") (equal opstr "l.sym-addr"))
@@ -436,7 +436,7 @@
                (xa-acr-p-audit-ops-stk (if (pairp args) (cdr args) nil) fn-name opstr)
                (if (null rw)
                  (cons term 0)
-                 (cons (xa-air-mk-term op (cons (list 'imm-sym rw) (cdr args))
+                 (cons (xa-air-mk-term op (xa-cl2 'imm-sym rw (cdr args))
                          (xa-air-term-src term) (xa-air-term-attrs term))
                        1))))))
         ((or (equal opstr "tailcall") (equal opstr "tailcall.u"))
@@ -447,7 +447,7 @@
                (cons term 0)
                (let ((_ok (xa-acr-p-check-hook-site hk tgt (if (pairp args) (cdr args) nil)
                             (xa-acr-p-val-rets-p rets) valtbl fn-name opstr)))
-                 (cons (xa-air-mk-term "tailcall.rt" (cons (list 'imm-sym (nth 0 hk)) (cdr args))
+                 (cons (xa-air-mk-term "tailcall.rt" (xa-cl2 'imm-sym (nth 0 hk) (cdr args))
                          (xa-air-term-src term) (xa-acr-p-hook-attrs (xa-air-term-attrs term) hk))
                        1))))))
         (t
@@ -566,7 +566,7 @@
 
 ;; Construct the canonical AIR-L rt_acr_poll call instruction (0 dsts, GC safepoint).
 (def- xa-acr-p-mk-poll-inst ()
-  (xa-air-mk-inst nil "call.rt" (list (list 'imm-sym "rt_acr_poll")) nil nil nil))
+  (xa-air-mki1 nil "call.rt" (list 'imm-sym "rt_acr_poll") nil nil nil))
 
 ;; Insert poll-inst immediately after any leading l.clo.self instructions in entry block 0.
 (def- xa-acr-p-insert-after-clo-self (insts poll-inst acc)
@@ -904,7 +904,7 @@
         (error (cdr lr))
         (let ((chunk-data (cdr (cdr lr))))
           (xa-acr-fr-lower-chunks tasks (fx+ i 1) n
-            (cons (list (car (cdr lr)) chunk-data (xa-air-h2l-build-data-kinds chunk-data (map))) acc)))))))
+            (xa-cl3 (car (cdr lr)) chunk-data (xa-air-h2l-build-data-kinds chunk-data (map)) acc)))))))
 
 ;; Concatenate every chunk's lowered functions in chunk order.
 (def- xa-acr-fr-all-hfns (chunks acc-rev)
@@ -1184,8 +1184,8 @@
         (let* ((sfx (cat tag (cat "_" (str idx))))
                (cold-lbl (cat ".Lacr_p_" sfx))
                (res-lbl (cat ".Lacr_pr_" sfx))
-               (acc1 (cons (list 0 res-lbl) (cons (list 5 "le" cold-lbl) (cons (list 48 dec-b) acc))))
-               (st1 (cons (list 7 res-lbl) (cons (list 9 "rt_acr_poll_slow") (cons (list 0 cold-lbl) stubs)))))
+               (acc1 (xa-cl2 0 res-lbl (xa-cl3 5 "le" cold-lbl (xa-cl2 48 dec-b acc))))
+               (st1 (xa-cl2 7 res-lbl (xa-cl2 9 "rt_acr_poll_slow" (xa-cl2 0 cold-lbl stubs)))))
           (xa-acr-inline-poll-x64-loop (cdr xs) tag dec-b (fx+ idx 1) acc1 st1 orig))
         (xa-acr-inline-poll-x64-loop (cdr xs) tag dec-b idx (cons ins acc) stubs orig)))))
 
@@ -1204,13 +1204,8 @@
         (let* ((sfx (cat tag (cat "_" (str idx))))
                (cold-lbl (cat ".Lacr_p_" sfx))
                (res-lbl (cat ".Lacr_pr_" sfx))
-               (acc1 (cons (list 'lbl res-lbl)
-                       (cons (list 'bcond "le" cold-lbl)
-                         (cons (list 'str-x 17 16 0)
-                           (cons (list 'subs-i 17 17 1)
-                             (cons (list 'ldr-x 17 16 0)
-                               (cons (list 'add-i12 16 28 30) acc)))))))
-               (st1 (cons (list 'b res-lbl) (cons (list 'bl "rt_acr_poll_slow") (cons (list 'lbl cold-lbl) stubs)))))
+               (acc1 (xa-cl2 'lbl res-lbl (xa-cl3 'bcond "le" cold-lbl (xa-cl4 'str-x 17 16 0 (xa-cl4 'subs-i 17 17 1 (xa-cl4 'ldr-x 17 16 0 (xa-cl4 'add-i12 16 28 30 acc)))))))
+               (st1 (xa-cl2 'b res-lbl (xa-cl2 'bl "rt_acr_poll_slow" (xa-cl2 'lbl cold-lbl stubs)))))
           (xa-acr-inline-poll-a64-loop (cdr xs) tag (fx+ idx 1) acc1 st1 orig))
         (xa-acr-inline-poll-a64-loop (cdr xs) tag idx (cons ins acc) stubs orig)))))
 

@@ -43,195 +43,195 @@
 ;; Emit node backoff, peer locking, deadline transfers and the client handshake.
 (def- xa-acr-reactor-node-hs-routines ()
   (xa-std-parse-lisp
-    "(routine\"rt_acr_node_backoff\"((wake_ns i64))->()(attrs noguard)($x8(tc(tc-load base)act($x6(+ tc
-  122888)0))(if(== act 0)(let((ts ptr(alloca 16)))($x3 ts 0 0 8 50000)(sys-void nanosleep(ptr->i64 ts)0)(ret
-  )))($x8(w($x6(+ tc 122896)0)sched_rsp($x6 w 40)sched_tc($x6 w 48))($x45(+ tc 122928)0 2)($x45(+ tc 122936)
-  0 wake_ns)(call-void\"rt_acr_ctx_switch\"(+ act 24)sched_rsp sched_tc)(call-void\"rt_acr_finish_handoff\")
-  )))(routine\"rt_acr_node_lock_peer\"(($x7 peer dl_ns))i64($x9(lk(+ peer 16))(while(== 1 1)($x13(load-acq
-  i64(i64->ptr lk)0)(let-mv((old i64)(ok b1))(cas i64(i64->ptr lk)0 0 1)($x14 ok 0)))(let((now i64(call
-  \"rt_acr_now_ns\")))($x14(or(< now 0)(>= now dl_ns))-1)(call-void\"rt_acr_node_backoff\"(+ now 50000))))(
-  ret -1)))(routine\"rt_acr_node_wait_dl\"(($x7 fd events dl_ns))i64(let((now i64(call\"rt_acr_now_ns\")))(
-  $x14(or(< now 0)(>= now dl_ns))0)($x9(wms(sdiv(+(- dl_ns now)999999)1000000))(tailcall
-  \"rt_acr_reactor_wait_fd\"fd events(if(< wms 1)1 wms)))))(routine\"rt_acr_node_xfer\"(($x7 fd buf n
-  is_write dl_ns))->(i64 i64)(attrs noguard)($x9(off 0 rc 0)(while(< off n)(if(!= is_write 0)($x10 rc(sys
-  sendto fd(+ buf off)(- n off)16448 0 0)rc(sys recvfrom fd(+ buf off)(- n off)64 0 0)))(if(> rc 0)($x23 off
-  rc)($x11(!= rc -4)(if(== rc 0)(ret off 0))(if(!= rc -11)(ret off rc))($x9(wr(call\"rt_acr_node_wait_dl\"fd
-  (if(!= is_write 0)4 1)dl_ns))($x13 wr(ret off -11))(if(< wr 0)(ret off wr))))))(ret off 1)))(routine
-  \"rt_acr_node_client_hs\"((fd i64))i64(let-mv((ck_p i64)(ck_l i64))(call\"rt_w2p_cookie_get\")($x14(==
-  ck_p 0)0))($x8(sbuf(ptr->i64(alloca 40))ns_p(+ sbuf 8)cbuf(ptr->i64(alloca 64))cmac_p(+ cbuf 32)smac_rx(
-  ptr->i64(alloca 32))smac_exp(ptr->i64(alloca 32))now1(call\"rt_acr_now_ns\"))($x14(< now1 0)5)(let-mv((g1
-  i64)(s1 i64))(call\"rt_acr_node_xfer\"fd sbuf 40 0(+ now1 5000000000))($x11(!= s1 1)($x14(> g1 0)4)($x13
-  s1(ret 2))($x14(== s1 -11)3)(ret 5)))($x14(!=($x6 sbuf 0)($x6(val->i64(data\"acr_d_node_magic\"))0))0)(
-  $x14(!=(sys getrandom cbuf 32 0)32)0)($x13(call\"rt_w2p_mac\"(val->i64(data\"acr_d_node_lbl_c\"))ns_p cbuf
-  cmac_p)(ret 0))(let((now2 i64(call\"rt_acr_now_ns\")))($x14(< now2 0)5)(let-mv((g2 i64)(s2 i64))(call
-  \"rt_acr_node_xfer\"fd cbuf 64 1(+ now2 5000000000))($x14(!= s2 1)5)))($x9(now3(call\"rt_acr_now_ns\"))(
-  $x14(< now3 0)5)(let-mv((g3 i64)(s3 i64))(call\"rt_acr_node_xfer\"fd smac_rx 32 0(+ now3 5000000000))($x14
-  (!= s3 1)(if(> g3 0)2 0))))($x13(call\"rt_w2p_mac\"(val->i64(data\"acr_d_node_lbl_s\"))cbuf ns_p smac_exp)
-  (ret 0))($x14(==(call\"rt_w2p_ct_eq\"smac_exp smac_rx 32)0)0)(ret 1)))"))
+"(routine\"rt_acr_node_backoff\"((wake_ns i64))->()(attrs noguard)($x8(tc(tc-load base)act($x6(+ tc
+122888)0))(if(== act 0)(let((ts ptr(alloca 16)))($x3 ts 0 0 8 50000)(sys-void nanosleep(ptr->i64 ts)0)(ret
+)))($x8(w($x6(+ tc 122896)0)sched_rsp($x6 w 40)sched_tc($x6 w 48))($x45(+ tc 122928)0 2)($x45(+ tc 122936)
+0 wake_ns)(call-void\"rt_acr_ctx_switch\"(+ act 24)sched_rsp sched_tc)(call-void\"rt_acr_finish_handoff\")
+)))(routine\"rt_acr_node_lock_peer\"(($x7 peer dl_ns))i64($x9(lk(+ peer 16))(while(== 1 1)($x13(load-acq
+i64(i64->ptr lk)0)(let-mv((old i64)(ok b1))(cas i64(i64->ptr lk)0 0 1)($x14 ok 0)))(let((now i64(call
+\"rt_acr_now_ns\")))($x14(or(< now 0)(>= now dl_ns))-1)(call-void\"rt_acr_node_backoff\"(+ now 50000))))(
+ret -1)))(routine\"rt_acr_node_wait_dl\"(($x7 fd events dl_ns))i64(let((now i64(call\"rt_acr_now_ns\")))(
+$x14(or(< now 0)(>= now dl_ns))0)($x9(wms(sdiv(+(- dl_ns now)999999)1000000))(tailcall
+\"rt_acr_reactor_wait_fd\"fd events(if(< wms 1)1 wms)))))(routine\"rt_acr_node_xfer\"(($x7 fd buf n
+is_write dl_ns))->(i64 i64)(attrs noguard)($x9(off 0 rc 0)(while(< off n)(if(!= is_write 0)($x10 rc(sys
+sendto fd(+ buf off)(- n off)16448 0 0)rc(sys recvfrom fd(+ buf off)(- n off)64 0 0)))(if(> rc 0)($x23 off
+rc)($x11(!= rc -4)(if(== rc 0)(ret off 0))(if(!= rc -11)(ret off rc))($x9(wr(call\"rt_acr_node_wait_dl\"fd
+(if(!= is_write 0)4 1)dl_ns))($x13 wr(ret off -11))(if(< wr 0)(ret off wr))))))(ret off 1)))(routine
+\"rt_acr_node_client_hs\"((fd i64))i64(let-mv((ck_p i64)(ck_l i64))(call\"rt_w2p_cookie_get\")($x14(==
+ck_p 0)0))($x8(sbuf(ptr->i64(alloca 40))ns_p(+ sbuf 8)cbuf(ptr->i64(alloca 64))cmac_p(+ cbuf 32)smac_rx(
+ptr->i64(alloca 32))smac_exp(ptr->i64(alloca 32))now1(call\"rt_acr_now_ns\"))($x14(< now1 0)5)(let-mv((g1
+i64)(s1 i64))(call\"rt_acr_node_xfer\"fd sbuf 40 0(+ now1 5000000000))($x11(!= s1 1)($x14(> g1 0)4)($x13
+s1(ret 2))($x14(== s1 -11)3)(ret 5)))($x14(!=($x6 sbuf 0)($x6(val->i64(data\"acr_d_node_magic\"))0))0)(
+$x14(!=(sys getrandom cbuf 32 0)32)0)($x13(call\"rt_w2p_mac\"(val->i64(data\"acr_d_node_lbl_c\"))ns_p cbuf
+cmac_p)(ret 0))(let((now2 i64(call\"rt_acr_now_ns\")))($x14(< now2 0)5)(let-mv((g2 i64)(s2 i64))(call
+\"rt_acr_node_xfer\"fd cbuf 64 1(+ now2 5000000000))($x14(!= s2 1)5)))($x9(now3(call\"rt_acr_now_ns\"))(
+$x14(< now3 0)5)(let-mv((g3 i64)(s3 i64))(call\"rt_acr_node_xfer\"fd smac_rx 32 0(+ now3 5000000000))($x14
+(!= s3 1)(if(> g3 0)2 0))))($x13(call\"rt_w2p_mac\"(val->i64(data\"acr_d_node_lbl_s\"))cbuf ns_p smac_exp)
+(ret 0))($x14(==(call\"rt_w2p_ct_eq\"smac_exp smac_rx 32)0)0)(ret 1)))"))
 
 ;; Emit node dialing, peer lookup and fd drop.
 (def- xa-acr-reactor-node-dial-routines ()
   (xa-std-parse-lisp
-    "(routine\"rt_acr_node_dial\"(($x7 fd ip pi))i64(let((one ptr(alloca 8))(sa ptr(alloca 16)))(store i32
-  one 0(trunc i32 1))(sys-void setsockopt fd 6 1(ptr->i64 one)4)(memset sa(trunc i8 0)16)(store i16 sa 0(
-  trunc i16 2))($x4 sa 2(shr pi 8))($x4 sa 3 pi)(store i32 sa 4(trunc i32 ip))($x9(rc(sys connect fd(
-  ptr->i64 sa)16))($x12 rc(progn($x14(and(!= rc -115)(!= rc -114)(!= rc -4))6)(let((now i64(call
-  \"rt_acr_now_ns\")))($x14(< now 0)6)($x13(call\"rt_acr_connect_wait\"fd 10000(+ now 10000000000))(ret 6)))
-  )))(tailcall\"rt_acr_node_client_hs\"fd)))(routine\"rt_acr_node_peer_get\"((ni i64))i64($x8(plk(sym-addr
-  \"rt_peer_lock\")bkt(and ni 255)bkts_i(sym-addr\"rt_peer_buckets\")peer 0)(call-void\"rt_spin_lock\"plk)(
-  call-void\"rt_w2p_tc_lock_set\"64)(let((cur i64(loadx i64(i64->ptr bkts_i)bkt 8 0)))(while(!= cur 0)(if(==
-  ($x6 cur 0)ni)(break))(set! cur($x6 cur 24)))($x12 cur(set! peer cur)($x9(new_p(call\"rt_perm_alloc_try\"
-  48))($x12 new_p(let((np ptr(i64->ptr new_p)))(store i64 np 0 ni)(store-rel i64 np 8 -1)($x3 np 16 0 24(
-  loadx i64(i64->ptr bkts_i)bkt 8 0))(store-rel i64 np 32 0)(store i64 np 40 0)(storex i64(i64->ptr bkts_i)
-  bkt 8 0 new_p)(set! peer new_p))))))(call-void\"rt_w2p_tc_lock_clr\"64)(call-void\"rt_spin_unlock\"plk)(
-  ret peer)))(routine\"rt_acr_node_drop_fd_locked\"(($x7 peer fd))->()(attrs noguard)(call-void
-  \"rt_acr_reactor_del_fd\"fd 0)(sys-void shutdown fd 2)($x48 peer 8 -1))"))
+"(routine\"rt_acr_node_dial\"(($x7 fd ip pi))i64(let((one ptr(alloca 8))(sa ptr(alloca 16)))(store i32
+one 0(trunc i32 1))(sys-void setsockopt fd 6 1(ptr->i64 one)4)(memset sa(trunc i8 0)16)(store i16 sa 0(
+trunc i16 2))($x4 sa 2(shr pi 8))($x4 sa 3 pi)(store i32 sa 4(trunc i32 ip))($x9(rc(sys connect fd(
+ptr->i64 sa)16))($x12 rc(progn($x14(and(!= rc -115)(!= rc -114)(!= rc -4))6)(let((now i64(call
+\"rt_acr_now_ns\")))($x14(< now 0)6)($x13(call\"rt_acr_connect_wait\"fd 10000(+ now 10000000000))(ret 6)))
+)))(tailcall\"rt_acr_node_client_hs\"fd)))(routine\"rt_acr_node_peer_get\"((ni i64))i64($x8(plk(sym-addr
+\"rt_peer_lock\")bkt(and ni 255)bkts_i(sym-addr\"rt_peer_buckets\")peer 0)(call-void\"rt_spin_lock\"plk)(
+call-void\"rt_w2p_tc_lock_set\"64)(let((cur i64(loadx i64(i64->ptr bkts_i)bkt 8 0)))(while(!= cur 0)(if(==
+($x6 cur 0)ni)(break))(set! cur($x6 cur 24)))($x12 cur(set! peer cur)($x9(new_p(call\"rt_perm_alloc_try\"
+48))($x12 new_p(let((np ptr(i64->ptr new_p)))(store i64 np 0 ni)(store-rel i64 np 8 -1)($x3 np 16 0 24(
+loadx i64(i64->ptr bkts_i)bkt 8 0))(store-rel i64 np 32 0)(store i64 np 40 0)(storex i64(i64->ptr bkts_i)
+bkt 8 0 new_p)(set! peer new_p))))))(call-void\"rt_w2p_tc_lock_clr\"64)(call-void\"rt_spin_unlock\"plk)(
+ret peer)))(routine\"rt_acr_node_drop_fd_locked\"(($x7 peer fd))->()(attrs noguard)(call-void
+\"rt_acr_reactor_del_fd\"fd 0)(sys-void shutdown fd 2)($x48 peer 8 -1))"))
 
 ;; Emit frame writes and remote sends.
 (def- xa-acr-reactor-node-send-routines ()
   (xa-std-parse-lisp
-    "(routine\"rt_acr_node_write_frame\"(($x7 peer hdr enc plen))i64($x9(mh(ptr->i64(alloca 56))iov(ptr->i64
-  (alloca 32))lk(+ peer 16)total(+ plen 12)dl 0 off 0 got 0 fd -1)(memset(i64->ptr mh)(trunc i8 0)56)($x45
-  mh 16 iov)(while(== got 0)($x13(load-acq i64(i64->ptr lk)0)(let-mv((old i64)(ok b1))(cas i64(i64->ptr lk)0
-  0 1)($x15 ok got 1)))($x13 got(let((now i64(call\"rt_acr_now_ns\")))($x14(< now 0)1)($x15(== dl 0)dl(+ now
-  999999999))($x14(>= now dl)1)(call-void\"rt_acr_node_backoff\"(+ now 50000)))))(set! fd(load-acq i64(
-  i64->ptr peer)8))($x11(< fd 0)(call-void\"rt_spin_unlock\"lk)(ret 1))(while(== 1 1)(if(< off 12)(progn($x3
-  (i64->ptr iov)0(+ hdr off)8(- 12 off)16(+ enc 24)24 plen)($x45 mh 24(if(> plen 0)2 1)))(progn($x3(i64->ptr
-  iov)0($x40 enc 12 off)8(- total off))($x45 mh 24 1)))($x9(rc(call\"rt_acr_sys_sendmsg\"fd mh 16448))(if(>
-  rc 0)(progn($x23 off rc)($x11(>= off total)(call-void\"rt_spin_unlock\"lk)(ret 0)))($x11(!= rc -4)($x11(==
-  rc -11)($x13 dl($x9(now0(call\"rt_acr_now_ns\"))(set! dl(if(< now0 0)1(+ now0 999999999)))))(if(>(call
-  \"rt_acr_node_wait_dl\"fd 4 dl)0)(continue)))($x9(pnid($x6 peer 0)cgen(load-acq i64(i64->ptr peer)32))(
-  call-void\"rt_acr_node_drop_fd_locked\"peer fd)(call-void\"rt_spin_unlock\"lk)(call-void
-  \"rt_acr_rmon_flush_node_gen\"pnid cgen)(ret 1))))))(ret 1)))(routine\"rt_acr_node_send_remote\"(($x7
-  raw_pid dst_node)(msg val))->(val)(let((peer i64(call\"rt_w2p_peer_lookup\"dst_node)))($x11(== peer 0)(
-  call-void\"rt_fatal_str\"(data\"acr_d_node_msg_no_peer\"))(ret(nil)))(call-void\"rt_acr_reactor_ensure\")(
-  $x8(enc(call\"rt_wire_encode\"msg 1)plen(and($x6 enc 16)4294967295)hdr(ptr->i64(alloca 16)))($x51 hdr 0(
-  trunc i32 plen))($x45 hdr 4 raw_pid)($x9(st(call\"rt_acr_node_write_frame\"peer hdr enc plen))(call-void
-  \"rt_w2p_msg_free\"enc)($x11(!= st 0)(call-void\"rt_fatal_str\"(data\"acr_d_node_msg_send_err\"))(ret(nil)
-  ))(ret msg)))))"))
+"(routine\"rt_acr_node_write_frame\"(($x7 peer hdr enc plen))i64($x9(mh(ptr->i64(alloca 56))iov(ptr->i64
+(alloca 32))lk(+ peer 16)total(+ plen 12)dl 0 off 0 got 0 fd -1)(memset(i64->ptr mh)(trunc i8 0)56)($x45
+mh 16 iov)(while(== got 0)($x13(load-acq i64(i64->ptr lk)0)(let-mv((old i64)(ok b1))(cas i64(i64->ptr lk)0
+0 1)($x15 ok got 1)))($x13 got(let((now i64(call\"rt_acr_now_ns\")))($x14(< now 0)1)($x15(== dl 0)dl(+ now
+999999999))($x14(>= now dl)1)(call-void\"rt_acr_node_backoff\"(+ now 50000)))))(set! fd(load-acq i64(
+i64->ptr peer)8))($x11(< fd 0)(call-void\"rt_spin_unlock\"lk)(ret 1))(while(== 1 1)(if(< off 12)(progn($x3
+(i64->ptr iov)0(+ hdr off)8(- 12 off)16(+ enc 24)24 plen)($x45 mh 24(if(> plen 0)2 1)))(progn($x3(i64->ptr
+iov)0($x40 enc 12 off)8(- total off))($x45 mh 24 1)))($x9(rc(call\"rt_acr_sys_sendmsg\"fd mh 16448))(if(>
+rc 0)(progn($x23 off rc)($x11(>= off total)(call-void\"rt_spin_unlock\"lk)(ret 0)))($x11(!= rc -4)($x11(==
+rc -11)($x13 dl($x9(now0(call\"rt_acr_now_ns\"))(set! dl(if(< now0 0)1(+ now0 999999999)))))(if(>(call
+\"rt_acr_node_wait_dl\"fd 4 dl)0)(continue)))($x9(pnid($x6 peer 0)cgen(load-acq i64(i64->ptr peer)32))(
+call-void\"rt_acr_node_drop_fd_locked\"peer fd)(call-void\"rt_spin_unlock\"lk)(call-void
+\"rt_acr_rmon_flush_node_gen\"pnid cgen)(ret 1))))))(ret 1)))(routine\"rt_acr_node_send_remote\"(($x7
+raw_pid dst_node)(msg val))->(val)(let((peer i64(call\"rt_w2p_peer_lookup\"dst_node)))($x11(== peer 0)(
+call-void\"rt_fatal_str\"(data\"acr_d_node_msg_no_peer\"))(ret(nil)))(call-void\"rt_acr_reactor_ensure\")(
+$x8(enc(call\"rt_wire_encode\"msg 1)plen(and($x6 enc 16)4294967295)hdr(ptr->i64(alloca 16)))($x51 hdr 0(
+trunc i32 plen))($x45 hdr 4 raw_pid)($x9(st(call\"rt_acr_node_write_frame\"peer hdr enc plen))(call-void
+\"rt_w2p_msg_free\"enc)($x11(!= st 0)(call-void\"rt_fatal_str\"(data\"acr_d_node_msg_send_err\"))(ret(nil)
+))(ret msg)))))"))
 
 ;; Emit monitor requests, deadline reads, control writes and control job allocation.
 (def- xa-acr-reactor-node-ctrl-io-routines ()
   (xa-std-parse-lisp
-    "(routine\"rt_acr_node_send_mon_req\"(($x7 raw_pid dst_node peer my_node my_lid ref))i64($x9(now0(call
-  \"rt_acr_now_ns\"))($x14(< now0 0)0)($x9(dl(+ now0 999999999)lk(+ peer 16))($x12(call
-  \"rt_acr_node_lock_peer\"peer dl)(ret 0))($x9(fd(load-acq i64(i64->ptr peer)8)cgen(load-acq i64(i64->ptr
-  peer)32))($x11(or(< fd 0)(<= cgen 0))(call-void\"rt_spin_unlock\"lk)(ret 0))($x13(call\"rt_acr_rmon_add\"
-  ref my_node my_lid raw_pid dst_node cgen)(progn(call-void\"rt_spin_unlock\"lk)(ret -1)))($x9(cbuf(ptr->i64
-  (alloca 48))mh(ptr->i64(alloca 56))iov(ptr->i64(alloca 16))off 0)($x51 cbuf 0(trunc i32 2147483649))($x3(
-  i64->ptr cbuf)4 raw_pid 12 my_node 20 my_lid 28 ref 36 0)(memset(i64->ptr mh)(trunc i8 0)56)($x3(i64->ptr
-  mh)16 iov 24 1)(while(< off 44)($x3(i64->ptr iov)0(+ cbuf off)8(- 44 off))($x9(rc(call
-  \"rt_acr_sys_sendmsg\"fd mh 16448))(if(> rc 0)($x23 off rc)($x11(!= rc -4)(if(== rc -11)(if(>(call
-  \"rt_acr_node_wait_dl\"fd 4 dl)0)(continue)))(call-void\"rt_acr_node_drop_fd_locked\"peer fd)(call-void
-  \"rt_spin_unlock\"lk)(call-void\"rt_acr_rmon_flush_node_gen\"dst_node cgen)(ret 2)))))(call-void
-  \"rt_spin_unlock\"lk)(ret 1))))))(routine\"rt_acr_node_read_exact_dl\"(($x7 fd buf n timeout_ns))i64($x9(
-  now0(call\"rt_acr_now_ns\"))($x14(< now0 0)0)($x9(dl(+ now0 timeout_ns)off 0 pfd_i(ptr->i64(alloca 8))ts_i
-  (ptr->i64(alloca 16)))(while(< off n)($x9(rc(sys recvfrom fd(+ buf off)(- n off)64 0 0))(if(> rc 0)($x23
-  off rc)($x11(!= rc -4)($x14(or(== rc 0)(!= rc -11))0)(let((now i64(call\"rt_acr_now_ns\")))($x14(or(< now
-  0)(>= now dl))0)($x9(rem(- dl now))($x3(i64->ptr ts_i)0(udiv rem 1000000000)8(urem rem 1000000000))($x51
-  pfd_i 0(trunc i32 fd))(store i16(i64->ptr pfd_i)4(trunc i16 1))(store i16(i64->ptr pfd_i)6(trunc i16 0))(
-  $x9(prc(sys ppoll pfd_i 1 ts_i 0 8))(if(== prc -4)(continue))($x14(<= prc 0)0))))))))(ret 1))))(routine
-  \"rt_acr_ctrl_write_exact\"(($x7 fd buf n dl_ns))i64($x9(off 0 pfd_i(ptr->i64(alloca 8))ts_i(ptr->i64(
-  alloca 16)))(while(< off n)($x9(rc(sys sendto fd(+ buf off)(- n off)16448 0 0))(if(> rc 0)($x23 off rc)(
-  $x11(!= rc -4)($x14(!= rc -11)-1)(let((now i64(call\"rt_acr_now_ns\")))($x14(or(< now 0)(>= now dl_ns))(if
-  (> off 0)-1 0))(let((rem i64(- dl_ns now)))($x3(i64->ptr ts_i)0(udiv rem 1000000000)8(urem rem 1000000000)
-  )($x51 pfd_i 0(trunc i32 fd))(store i16(i64->ptr pfd_i)4(trunc i16 4))(store i16(i64->ptr pfd_i)6(trunc
-  i16 0))($x9(prc(sys ppoll pfd_i 1 ts_i 0 8))(if(== prc -4)(continue))($x14(== prc 0)(if(> off 0)-1 0))(
-  $x14(< prc 0)-1)($x9(rev(and(zext i64(load i16(i64->ptr pfd_i)6))65535))($x14(!=(and rev 56)0)-1)))))))))(
-  ret 1)))(routine\"rt_acr_ctrl_alloc\"()i64($x9(lk(sym-addr\"acr_ctrl_fl_lock\")fl(sym-addr
-  \"acr_ctrl_fl_head\")n 0)(call-void\"rt_spin_lock\"lk)(set! n($x6 fl 0))(if(!= n 0)($x45 fl 0($x6 n 0)))(
-  call-void\"rt_spin_unlock\"lk)($x15(== n 0)n(call\"rt_perm_alloc_try\"64))(ret n)))"))
+"(routine\"rt_acr_node_send_mon_req\"(($x7 raw_pid dst_node peer my_node my_lid ref))i64($x9(now0(call
+\"rt_acr_now_ns\"))($x14(< now0 0)0)($x9(dl(+ now0 999999999)lk(+ peer 16))($x12(call
+\"rt_acr_node_lock_peer\"peer dl)(ret 0))($x9(fd(load-acq i64(i64->ptr peer)8)cgen(load-acq i64(i64->ptr
+peer)32))($x11(or(< fd 0)(<= cgen 0))(call-void\"rt_spin_unlock\"lk)(ret 0))($x13(call\"rt_acr_rmon_add\"
+ref my_node my_lid raw_pid dst_node cgen)(progn(call-void\"rt_spin_unlock\"lk)(ret -1)))($x9(cbuf(ptr->i64
+(alloca 48))mh(ptr->i64(alloca 56))iov(ptr->i64(alloca 16))off 0)($x51 cbuf 0(trunc i32 2147483649))($x3(
+i64->ptr cbuf)4 raw_pid 12 my_node 20 my_lid 28 ref 36 0)(memset(i64->ptr mh)(trunc i8 0)56)($x3(i64->ptr
+mh)16 iov 24 1)(while(< off 44)($x3(i64->ptr iov)0(+ cbuf off)8(- 44 off))($x9(rc(call
+\"rt_acr_sys_sendmsg\"fd mh 16448))(if(> rc 0)($x23 off rc)($x11(!= rc -4)(if(== rc -11)(if(>(call
+\"rt_acr_node_wait_dl\"fd 4 dl)0)(continue)))(call-void\"rt_acr_node_drop_fd_locked\"peer fd)(call-void
+\"rt_spin_unlock\"lk)(call-void\"rt_acr_rmon_flush_node_gen\"dst_node cgen)(ret 2)))))(call-void
+\"rt_spin_unlock\"lk)(ret 1))))))(routine\"rt_acr_node_read_exact_dl\"(($x7 fd buf n timeout_ns))i64($x9(
+now0(call\"rt_acr_now_ns\"))($x14(< now0 0)0)($x9(dl(+ now0 timeout_ns)off 0 pfd_i(ptr->i64(alloca 8))ts_i
+(ptr->i64(alloca 16)))(while(< off n)($x9(rc(sys recvfrom fd(+ buf off)(- n off)64 0 0))(if(> rc 0)($x23
+off rc)($x11(!= rc -4)($x14(or(== rc 0)(!= rc -11))0)(let((now i64(call\"rt_acr_now_ns\")))($x14(or(< now
+0)(>= now dl))0)($x9(rem(- dl now))($x3(i64->ptr ts_i)0(udiv rem 1000000000)8(urem rem 1000000000))($x51
+pfd_i 0(trunc i32 fd))(store i16(i64->ptr pfd_i)4(trunc i16 1))(store i16(i64->ptr pfd_i)6(trunc i16 0))(
+$x9(prc(sys ppoll pfd_i 1 ts_i 0 8))(if(== prc -4)(continue))($x14(<= prc 0)0))))))))(ret 1))))(routine
+\"rt_acr_ctrl_write_exact\"(($x7 fd buf n dl_ns))i64($x9(off 0 pfd_i(ptr->i64(alloca 8))ts_i(ptr->i64(
+alloca 16)))(while(< off n)($x9(rc(sys sendto fd(+ buf off)(- n off)16448 0 0))(if(> rc 0)($x23 off rc)(
+$x11(!= rc -4)($x14(!= rc -11)-1)(let((now i64(call\"rt_acr_now_ns\")))($x14(or(< now 0)(>= now dl_ns))(if
+(> off 0)-1 0))(let((rem i64(- dl_ns now)))($x3(i64->ptr ts_i)0(udiv rem 1000000000)8(urem rem 1000000000)
+)($x51 pfd_i 0(trunc i32 fd))(store i16(i64->ptr pfd_i)4(trunc i16 4))(store i16(i64->ptr pfd_i)6(trunc
+i16 0))($x9(prc(sys ppoll pfd_i 1 ts_i 0 8))(if(== prc -4)(continue))($x14(== prc 0)(if(> off 0)-1 0))(
+$x14(< prc 0)-1)($x9(rev(and(zext i64(load i16(i64->ptr pfd_i)6))65535))($x14(!=(and rev 56)0)-1)))))))))(
+ret 1)))(routine\"rt_acr_ctrl_alloc\"()i64($x9(lk(sym-addr\"acr_ctrl_fl_lock\")fl(sym-addr
+\"acr_ctrl_fl_head\")n 0)(call-void\"rt_spin_lock\"lk)(set! n($x6 fl 0))(if(!= n 0)($x45 fl 0($x6 n 0)))(
+call-void\"rt_spin_unlock\"lk)($x15(== n 0)n(call\"rt_perm_alloc_try\"64))(ret n)))"))
 
 ;; Emit control job release and the control worker thread.
 (def- xa-acr-reactor-node-ctrl-worker-routines ()
   (xa-std-parse-lisp
-    "(routine\"rt_acr_ctrl_free\"((job i64))->()(attrs noguard)($x13 job(ret))($x9(lk(sym-addr
-  \"acr_ctrl_fl_lock\")fl(sym-addr\"acr_ctrl_fl_head\"))(call-void\"rt_spin_lock\"lk)($x45 job 0($x6 fl 0))(
-  $x45 fl 0 job)(call-void\"rt_spin_unlock\"lk)))(routine\"rt_acr_ctrl_worker_entry\"((unused i64))->()(
-  attrs noguard)($x9(qlk(sym-addr\"acr_ctrl_q_lock\")qhd(sym-addr\"acr_ctrl_q_head\")qtl(sym-addr
-  \"acr_ctrl_q_tail\")qft(sym-addr\"acr_ctrl_q_futex\")qln(sym-addr\"acr_ctrl_q_len\")fbuf(ptr->i64(alloca
-  48)))(while(== 1 1)($x9(job 0 seq 0)(call-void\"rt_spin_lock\"qlk)(set! job($x6 qhd 0))($x12 job($x9(nxt(
-  $x6 job 0))($x45 job 0 0)($x45 qhd 0 nxt)(if(== nxt 0)($x45 qtl 0 0))(xadd i64(i64->ptr qln)0 -1))(set!
-  seq($x6 qft 0)))(call-void\"rt_spin_unlock\"qlk)($x13 job(progn(impl(acr-lib(if(!=(load-acq i64(i64->ptr(
-  sym-addr\"acr_lib_stopping\"))0)0)(break))))(sys-void futex qft 128 seq 0 0 0)(continue)))(let*((jp ptr(
-  i64->ptr job))($x2 kind(load i64 jp 8)a0(load i64 jp 16)a1(load i64 jp 24)a2(load i64 jp 32)a3(load i64 jp
-  40)a4(load i64 jp 48)a5(load i64 jp 56)))(call-void\"rt_acr_ctrl_free\"job)(if(== kind 1)(let((now i64(
-  call\"rt_acr_now_ns\")))(if(and(!= a0 0)(>= now 0))($x9(dl(+ now 250000000))($x51 fbuf 0(trunc i32
-  2147483650))($x3(i64->ptr fbuf)4 a1 12 a2 20 a3 28 a4 36 0)(call-void\"rt_spin_lock\"a0)($x9(cfd(load-acq
-  i64(i64->ptr a0)8))(if(>= cfd 0)(if(<=(call\"rt_acr_ctrl_write_exact\"cfd fbuf 44 dl)0)(sys-void shutdown
-  cfd 2))))(call-void\"rt_spin_unlock\"a0)))($x12 a0(call-void\"rt_acr_conn_release\"a0))))(if(== kind 2)(
-  $x9(peer(call\"rt_w2p_peer_lookup\"a0)now(call\"rt_acr_now_ns\"))(if(and(!= peer 0)(>= now 0)(==(load-acq
-  i64(i64->ptr peer)32)a5)(>=(load-acq i64(i64->ptr peer)8)0))($x9(dl(+ now 250000000))($x51 fbuf 0(trunc
-  i32 2147483651))($x3(i64->ptr fbuf)4 a1 12 a4 20 a2 28 a3 36 0)($x13(call\"rt_acr_node_lock_peer\"peer dl)
-  ($x9(pfd(load-acq i64(i64->ptr peer)8)pgen(load-acq i64(i64->ptr peer)32)dropped 0)(if(and(>= pfd 0)(==
-  pgen a5))($x11(<(call\"rt_acr_ctrl_write_exact\"pfd fbuf 44 dl)0)(call-void\"rt_acr_node_drop_fd_locked\"
-  peer pfd)(set! dropped 1)))(call-void\"rt_spin_unlock\"(+ peer 16))($x12 dropped(call-void
-  \"rt_acr_rmon_flush_node_gen\"a0 a5)))))))))))))"))
+"(routine\"rt_acr_ctrl_free\"((job i64))->()(attrs noguard)($x13 job(ret))($x9(lk(sym-addr
+\"acr_ctrl_fl_lock\")fl(sym-addr\"acr_ctrl_fl_head\"))(call-void\"rt_spin_lock\"lk)($x45 job 0($x6 fl 0))(
+$x45 fl 0 job)(call-void\"rt_spin_unlock\"lk)))(routine\"rt_acr_ctrl_worker_entry\"((unused i64))->()(
+attrs noguard)($x9(qlk(sym-addr\"acr_ctrl_q_lock\")qhd(sym-addr\"acr_ctrl_q_head\")qtl(sym-addr
+\"acr_ctrl_q_tail\")qft(sym-addr\"acr_ctrl_q_futex\")qln(sym-addr\"acr_ctrl_q_len\")fbuf(ptr->i64(alloca
+48)))(while(== 1 1)($x9(job 0 seq 0)(call-void\"rt_spin_lock\"qlk)(set! job($x6 qhd 0))($x12 job($x9(nxt(
+$x6 job 0))($x45 job 0 0)($x45 qhd 0 nxt)(if(== nxt 0)($x45 qtl 0 0))(xadd i64(i64->ptr qln)0 -1))(set!
+seq($x6 qft 0)))(call-void\"rt_spin_unlock\"qlk)($x13 job(progn(impl(acr-lib(if(!=(load-acq i64(i64->ptr(
+sym-addr\"acr_lib_stopping\"))0)0)(break))))(sys-void futex qft 128 seq 0 0 0)(continue)))(let*((jp ptr(
+i64->ptr job))($x2 kind(load i64 jp 8)a0(load i64 jp 16)a1(load i64 jp 24)a2(load i64 jp 32)a3(load i64 jp
+40)a4(load i64 jp 48)a5(load i64 jp 56)))(call-void\"rt_acr_ctrl_free\"job)(if(== kind 1)(let((now i64(
+call\"rt_acr_now_ns\")))(if(and(!= a0 0)(>= now 0))($x9(dl(+ now 250000000))($x51 fbuf 0(trunc i32
+2147483650))($x3(i64->ptr fbuf)4 a1 12 a2 20 a3 28 a4 36 0)(call-void\"rt_spin_lock\"a0)($x9(cfd(load-acq
+i64(i64->ptr a0)8))(if(>= cfd 0)(if(<=(call\"rt_acr_ctrl_write_exact\"cfd fbuf 44 dl)0)(sys-void shutdown
+cfd 2))))(call-void\"rt_spin_unlock\"a0)))($x12 a0(call-void\"rt_acr_conn_release\"a0))))(if(== kind 2)(
+$x9(peer(call\"rt_w2p_peer_lookup\"a0)now(call\"rt_acr_now_ns\"))(if(and(!= peer 0)(>= now 0)(==(load-acq
+i64(i64->ptr peer)32)a5)(>=(load-acq i64(i64->ptr peer)8)0))($x9(dl(+ now 250000000))($x51 fbuf 0(trunc
+i32 2147483651))($x3(i64->ptr fbuf)4 a1 12 a4 20 a2 28 a3 36 0)($x13(call\"rt_acr_node_lock_peer\"peer dl)
+($x9(pfd(load-acq i64(i64->ptr peer)8)pgen(load-acq i64(i64->ptr peer)32)dropped 0)(if(and(>= pfd 0)(==
+pgen a5))($x11(<(call\"rt_acr_ctrl_write_exact\"pfd fbuf 44 dl)0)(call-void\"rt_acr_node_drop_fd_locked\"
+peer pfd)(set! dropped 1)))(call-void\"rt_spin_unlock\"(+ peer 16))($x12 dropped(call-void
+\"rt_acr_rmon_flush_node_gen\"a0 a5)))))))))))))"))
 
 ;; Emit control worker startup, job submission and async down/demonitor sends.
 (def- xa-acr-reactor-node-ctrl-submit-routines ()
   (xa-std-parse-lisp
-    "(routine\"rt_acr_ctrl_ensure\"()->()(attrs noguard)(if(!=(load-acq i64(i64->ptr(sym-addr
-  \"acr_ctrl_inited\"))0)0)(ret))($x9(lk(sym-addr\"acr_ctrl_init_lock\"))(call-void\"rt_spin_lock\"lk)(if(!=
-  (load-acq i64(i64->ptr(sym-addr\"acr_ctrl_inited\"))0)0)(progn(call-void\"rt_spin_unlock\"lk)(ret)))(impl(
-  apple($x9(tc(call\"rt_w2p_alloc_thread_tc\"0 3 0 0 0 0 0)tid_out(ptr->i64(alloca 8)))(if(== tc 0)(progn(
-  call-void\"rt_spin_unlock\"lk)(ret)))($x11(<(call\"rt_pal_thread_spawn_tc\"(sym-addr
-  \"rt_acr_ctrl_worker_entry\")0 tc tid_out)0)(sys-void munmap tc 131072)(call-void\"rt_spin_unlock\"lk)(ret
-  ))))(android($x9(tc(call\"rt_w2p_alloc_thread_tc\"0 3 0 0 0 0 0)tid_out(ptr->i64(alloca 8)))(if(== tc 0)(
-  progn(call-void\"rt_spin_unlock\"lk)(ret)))($x11(<(call\"rt_pal_thread_spawn_tc\"(sym-addr
-  \"rt_acr_ctrl_worker_entry\")0 tc tid_out)0)(sys-void munmap tc 131072)(call-void\"rt_spin_unlock\"lk)(ret
-  ))))(portable(let((stk i64(sys mmap 0 524288 3 34 -1 0)))(if(or(<= stk 0)(u> stk -4096))(progn(call-void
-  \"rt_spin_unlock\"lk)(ret)))(sys-void mprotect stk 4096 0)(let((tc i64(call\"rt_w2p_alloc_thread_tc\"0 3 0
-  (+ stk 65536)0 0 0)))($x11(== tc 0)(sys-void munmap stk 524288)(call-void\"rt_spin_unlock\"lk)(ret))($x9(
-  tid(call\"rt_clone_thread\"(sym-addr\"rt_acr_ctrl_worker_entry\")0(+ stk 524272)tc))($x11(< tid 0)(
-  sys-void munmap tc 131072)(sys-void munmap stk 524288)(call-void\"rt_spin_unlock\"lk)(ret)))))))($x48(
-  sym-addr\"acr_ctrl_inited\")0 1)(call-void\"rt_spin_unlock\"lk)))(routine\"rt_acr_ctrl_submit\"((job i64))
-  i64($x13 job(ret 0))(call-void\"rt_acr_ctrl_ensure\")($x13(load-acq i64(i64->ptr(sym-addr
-  \"acr_ctrl_inited\"))0)(ret 0))($x9(qlk(sym-addr\"acr_ctrl_q_lock\")qhd(sym-addr\"acr_ctrl_q_head\")qtl(
-  sym-addr\"acr_ctrl_q_tail\")qft(sym-addr\"acr_ctrl_q_futex\")qln(sym-addr\"acr_ctrl_q_len\"))($x45 job 0 0
-  )(call-void\"rt_spin_lock\"qlk)($x11(>=($x6 qln 0)16384)(call-void\"rt_spin_unlock\"qlk)(ret 0))($x9(tl(
-  $x6 qtl 0))(if(== tl 0)(progn($x45 qhd 0 job)($x45 qtl 0 job))(progn($x45 tl 0 job)($x45 qtl 0 job))))(
-  xadd i64(i64->ptr qln)0 1)(xadd i64(i64->ptr qft)0 1)(call-void\"rt_spin_unlock\"qlk)(sys-void futex qft
-  129 1 0 0 0)(ret 1)))(routine\"rt_acr_node_send_down_async\"(($x7 conn remote_pid watcher_lid ref
-  reason_code))->()(attrs noguard)($x9(job(call\"rt_acr_ctrl_alloc\"))($x13 job(progn($x12 conn(call-void
-  \"rt_acr_conn_release\"conn))(ret)))(let((jp ptr(i64->ptr job)))($x3 jp 8 1 16 conn 24 remote_pid 32
-  watcher_lid 40 ref 48 reason_code 56 0)($x13(call\"rt_acr_ctrl_submit\"job)(progn(call-void
-  \"rt_acr_ctrl_free\"job)($x12 conn(call-void\"rt_acr_conn_release\"conn)))))))(routine
-  \"rt_acr_node_send_demon_async\"(($x7 raw_pid dst_node watcher_node watcher_lid ref conn_gen))->()(attrs
-  noguard)($x9(job(call\"rt_acr_ctrl_alloc\"))($x13 job(ret))(let((jp ptr(i64->ptr job)))($x3 jp 8 2 16
-  dst_node 24 raw_pid 32 watcher_lid 40 ref 48 watcher_node 56 conn_gen)($x13(call\"rt_acr_ctrl_submit\"job)
-  (call-void\"rt_acr_ctrl_free\"job)))))"))
+"(routine\"rt_acr_ctrl_ensure\"()->()(attrs noguard)(if(!=(load-acq i64(i64->ptr(sym-addr
+\"acr_ctrl_inited\"))0)0)(ret))($x9(lk(sym-addr\"acr_ctrl_init_lock\"))(call-void\"rt_spin_lock\"lk)(if(!=
+(load-acq i64(i64->ptr(sym-addr\"acr_ctrl_inited\"))0)0)(progn(call-void\"rt_spin_unlock\"lk)(ret)))(impl(
+apple($x9(tc(call\"rt_w2p_alloc_thread_tc\"0 3 0 0 0 0 0)tid_out(ptr->i64(alloca 8)))(if(== tc 0)(progn(
+call-void\"rt_spin_unlock\"lk)(ret)))($x11(<(call\"rt_pal_thread_spawn_tc\"(sym-addr
+\"rt_acr_ctrl_worker_entry\")0 tc tid_out)0)(sys-void munmap tc 131072)(call-void\"rt_spin_unlock\"lk)(ret
+))))(android($x9(tc(call\"rt_w2p_alloc_thread_tc\"0 3 0 0 0 0 0)tid_out(ptr->i64(alloca 8)))(if(== tc 0)(
+progn(call-void\"rt_spin_unlock\"lk)(ret)))($x11(<(call\"rt_pal_thread_spawn_tc\"(sym-addr
+\"rt_acr_ctrl_worker_entry\")0 tc tid_out)0)(sys-void munmap tc 131072)(call-void\"rt_spin_unlock\"lk)(ret
+))))(portable(let((stk i64(sys mmap 0 524288 3 34 -1 0)))(if(or(<= stk 0)(u> stk -4096))(progn(call-void
+\"rt_spin_unlock\"lk)(ret)))(sys-void mprotect stk 4096 0)(let((tc i64(call\"rt_w2p_alloc_thread_tc\"0 3 0
+(+ stk 65536)0 0 0)))($x11(== tc 0)(sys-void munmap stk 524288)(call-void\"rt_spin_unlock\"lk)(ret))($x9(
+tid(call\"rt_clone_thread\"(sym-addr\"rt_acr_ctrl_worker_entry\")0(+ stk 524272)tc))($x11(< tid 0)(
+sys-void munmap tc 131072)(sys-void munmap stk 524288)(call-void\"rt_spin_unlock\"lk)(ret)))))))($x48(
+sym-addr\"acr_ctrl_inited\")0 1)(call-void\"rt_spin_unlock\"lk)))(routine\"rt_acr_ctrl_submit\"((job i64))
+i64($x13 job(ret 0))(call-void\"rt_acr_ctrl_ensure\")($x13(load-acq i64(i64->ptr(sym-addr
+\"acr_ctrl_inited\"))0)(ret 0))($x9(qlk(sym-addr\"acr_ctrl_q_lock\")qhd(sym-addr\"acr_ctrl_q_head\")qtl(
+sym-addr\"acr_ctrl_q_tail\")qft(sym-addr\"acr_ctrl_q_futex\")qln(sym-addr\"acr_ctrl_q_len\"))($x45 job 0 0
+)(call-void\"rt_spin_lock\"qlk)($x11(>=($x6 qln 0)16384)(call-void\"rt_spin_unlock\"qlk)(ret 0))($x9(tl(
+$x6 qtl 0))(if(== tl 0)(progn($x45 qhd 0 job)($x45 qtl 0 job))(progn($x45 tl 0 job)($x45 qtl 0 job))))(
+xadd i64(i64->ptr qln)0 1)(xadd i64(i64->ptr qft)0 1)(call-void\"rt_spin_unlock\"qlk)(sys-void futex qft
+129 1 0 0 0)(ret 1)))(routine\"rt_acr_node_send_down_async\"(($x7 conn remote_pid watcher_lid ref
+reason_code))->()(attrs noguard)($x9(job(call\"rt_acr_ctrl_alloc\"))($x13 job(progn($x12 conn(call-void
+\"rt_acr_conn_release\"conn))(ret)))(let((jp ptr(i64->ptr job)))($x3 jp 8 1 16 conn 24 remote_pid 32
+watcher_lid 40 ref 48 reason_code 56 0)($x13(call\"rt_acr_ctrl_submit\"job)(progn(call-void
+\"rt_acr_ctrl_free\"job)($x12 conn(call-void\"rt_acr_conn_release\"conn)))))))(routine
+\"rt_acr_node_send_demon_async\"(($x7 raw_pid dst_node watcher_node watcher_lid ref conn_gen))->()(attrs
+noguard)($x9(job(call\"rt_acr_ctrl_alloc\"))($x13 job(ret))(let((jp ptr(i64->ptr job)))($x3 jp 8 2 16
+dst_node 24 raw_pid 32 watcher_lid 40 ref 48 watcher_node 56 conn_gen)($x13(call\"rt_acr_ctrl_submit\"job)
+(call-void\"rt_acr_ctrl_free\"job)))))"))
 
 ;; Emit the peer watch loop and frame header reads.
 (def- xa-acr-reactor-node-watch-routines ()
   (xa-std-parse-lisp
-    "(routine\"rt_acr_peer_watch_read_hdr\"(($x7 fd buf peer my_gen))i64($x9(off 0 dl 0 pfd_i(ptr->i64(
-  alloca 8))ts_i(ptr->i64(alloca 16)))(while(< off 12)($x9(rc(sys recvfrom fd(+ buf off)(- 12 off)64 0 0))(
-  if(> rc 0)(progn($x13 off($x9(now0(call\"rt_acr_now_ns\"))($x14(< now0 0)0)(set! dl(+ now0 5000000000))))(
-  $x23 off rc))($x11(!= rc -4)($x14(or(== rc 0)(!= rc -11))0)($x13 off(progn($x3(i64->ptr ts_i)0 5 8 0))(let
-  ((now i64(call\"rt_acr_now_ns\")))($x14(or(< now 0)(>= now dl))0)($x9(rem(- dl now))($x3(i64->ptr ts_i)0(
-  udiv rem 1000000000)8(urem rem 1000000000)))))($x51 pfd_i 0(trunc i32 fd))(store i16(i64->ptr pfd_i)4(
-  trunc i16 1))(store i16(i64->ptr pfd_i)6(trunc i16 0))($x9(prc(sys ppoll pfd_i 1 ts_i 0 8))(if(== prc -4)(
-  continue))($x14(< prc 0)0)(if(== prc 0)(if(!= off 0)(ret 0)($x14(or(!=(load-acq i64(i64->ptr peer)8)fd)(!=
-  (load-acq i64(i64->ptr peer)32)my_gen))0))))))))(ret 1)))(routine\"rt_acr_peer_watch_loop\"((ctx i64))->()
-  (attrs noguard)(impl(acr-lib(call-void\"rt_acr_lib_thr_forget\")))($x8(my_fd($x6 ctx 0)peer($x6 ctx 8)
-  peer_nid($x6 ctx 24)my_gen($x6 ctx 32)hdr_i(ptr->i64(alloca 16))body_i(ptr->i64(alloca 32)))(call-void
-  \"rt_acr_conn_release\"ctx)(while(== 1 1)($x13(call\"rt_acr_peer_watch_read_hdr\"my_fd hdr_i peer my_gen)(
-  break))(let*((hp ptr(i64->ptr hdr_i))($x2 tag($x29 hp 0)rpid(load i64 hp 4)))(if(== tag 2147483650)(progn(
-  $x13(call\"rt_acr_node_read_exact_dl\"my_fd body_i 32 5000000000)(break))(let*((bp ptr(i64->ptr body_i))(
-  $x2 ref(load i64 bp 8)reason(load i64 bp 16)))(call-void\"rt_acr_rmon_handle_down\"peer_nid my_gen ref
-  rpid reason)))(break))))(if(and(==(load-acq i64(i64->ptr peer)8)my_fd)(==(load-acq i64(i64->ptr peer)32)
-  my_gen))($x9(locked 0)(while(== locked 0)(let((now i64(call\"rt_acr_now_ns\")))($x13(call
-  \"rt_acr_node_lock_peer\"peer(if(< now 0)1(+ now 1000000000)))(set! locked 1)(if(or(!=(load-acq i64(
-  i64->ptr peer)8)my_fd)(!=(load-acq i64(i64->ptr peer)32)my_gen))(break)))))($x12 locked(progn($x11(and(==(
-  load-acq i64(i64->ptr peer)8)my_fd)(==(load-acq i64(i64->ptr peer)32)my_gen))(call-void
-  \"rt_acr_reactor_del_fd\"my_fd 0)($x48 peer 8 -1))(call-void\"rt_spin_unlock\"(+ peer 16))))))(sys-void
-  close my_fd)(call-void\"rt_acr_rmon_flush_node_gen\"peer_nid my_gen)($x8(tc(tc-load base)sb($x6 tc 584)ssz
-  ($x6 tc 592)tid(sys gettid))(impl(apple(if(> tid 0)(call-void\"rt_w2p_dead_push\"sb ssz tc tid)))(android(
-  if(> tid 0)(call-void\"rt_w2p_dead_push\"sb ssz tc tid)))(portable(if(and(!= sb 0)(> tid 0))(call-void
-  \"rt_w2p_dead_push\"sb ssz tc tid)))))))(routine\"rt_acr_node_read_hdr\"(($x7 fd buf))i64($x9(off 0 rc 0)(
-  while(< off 12)(set! rc(sys read fd(+ buf off)(- 12 off)))(if(> rc 0)($x23 off rc)($x14(and(!= rc -4)(or(
-  != rc -11)(!= off 0)))0)))(ret 1)))"))
+"(routine\"rt_acr_peer_watch_read_hdr\"(($x7 fd buf peer my_gen))i64($x9(off 0 dl 0 pfd_i(ptr->i64(
+alloca 8))ts_i(ptr->i64(alloca 16)))(while(< off 12)($x9(rc(sys recvfrom fd(+ buf off)(- 12 off)64 0 0))(
+if(> rc 0)(progn($x13 off($x9(now0(call\"rt_acr_now_ns\"))($x14(< now0 0)0)(set! dl(+ now0 5000000000))))(
+$x23 off rc))($x11(!= rc -4)($x14(or(== rc 0)(!= rc -11))0)($x13 off(progn($x3(i64->ptr ts_i)0 5 8 0))(let
+((now i64(call\"rt_acr_now_ns\")))($x14(or(< now 0)(>= now dl))0)($x9(rem(- dl now))($x3(i64->ptr ts_i)0(
+udiv rem 1000000000)8(urem rem 1000000000)))))($x51 pfd_i 0(trunc i32 fd))(store i16(i64->ptr pfd_i)4(
+trunc i16 1))(store i16(i64->ptr pfd_i)6(trunc i16 0))($x9(prc(sys ppoll pfd_i 1 ts_i 0 8))(if(== prc -4)(
+continue))($x14(< prc 0)0)(if(== prc 0)(if(!= off 0)(ret 0)($x14(or(!=(load-acq i64(i64->ptr peer)8)fd)(!=
+(load-acq i64(i64->ptr peer)32)my_gen))0))))))))(ret 1)))(routine\"rt_acr_peer_watch_loop\"((ctx i64))->()
+(attrs noguard)(impl(acr-lib(call-void\"rt_acr_lib_thr_forget\")))($x8(my_fd($x6 ctx 0)peer($x6 ctx 8)
+peer_nid($x6 ctx 24)my_gen($x6 ctx 32)hdr_i(ptr->i64(alloca 16))body_i(ptr->i64(alloca 32)))(call-void
+\"rt_acr_conn_release\"ctx)(while(== 1 1)($x13(call\"rt_acr_peer_watch_read_hdr\"my_fd hdr_i peer my_gen)(
+break))(let*((hp ptr(i64->ptr hdr_i))($x2 tag($x29 hp 0)rpid(load i64 hp 4)))(if(== tag 2147483650)(progn(
+$x13(call\"rt_acr_node_read_exact_dl\"my_fd body_i 32 5000000000)(break))(let*((bp ptr(i64->ptr body_i))(
+$x2 ref(load i64 bp 8)reason(load i64 bp 16)))(call-void\"rt_acr_rmon_handle_down\"peer_nid my_gen ref
+rpid reason)))(break))))(if(and(==(load-acq i64(i64->ptr peer)8)my_fd)(==(load-acq i64(i64->ptr peer)32)
+my_gen))($x9(locked 0)(while(== locked 0)(let((now i64(call\"rt_acr_now_ns\")))($x13(call
+\"rt_acr_node_lock_peer\"peer(if(< now 0)1(+ now 1000000000)))(set! locked 1)(if(or(!=(load-acq i64(
+i64->ptr peer)8)my_fd)(!=(load-acq i64(i64->ptr peer)32)my_gen))(break)))))($x12 locked(progn($x11(and(==(
+load-acq i64(i64->ptr peer)8)my_fd)(==(load-acq i64(i64->ptr peer)32)my_gen))(call-void
+\"rt_acr_reactor_del_fd\"my_fd 0)($x48 peer 8 -1))(call-void\"rt_spin_unlock\"(+ peer 16))))))(sys-void
+close my_fd)(call-void\"rt_acr_rmon_flush_node_gen\"peer_nid my_gen)($x8(tc(tc-load base)sb($x6 tc 584)ssz
+($x6 tc 592)tid(sys gettid))(impl(apple(if(> tid 0)(call-void\"rt_w2p_dead_push\"sb ssz tc tid)))(android(
+if(> tid 0)(call-void\"rt_w2p_dead_push\"sb ssz tc tid)))(portable(if(and(!= sb 0)(> tid 0))(call-void
+\"rt_w2p_dead_push\"sb ssz tc tid)))))))(routine\"rt_acr_node_read_hdr\"(($x7 fd buf))i64($x9(off 0 rc 0)(
+while(< off 12)(set! rc(sys read fd(+ buf off)(- 12 off)))(if(> rc 0)($x23 off rc)($x14(and(!= rc -4)(or(
+!= rc -11)(!= off 0)))0)))(ret 1)))"))
 
 ;; Emit the inbound monitor and demonitor control frame handlers, spliced into the frame loop's header scope.
 (def- xa-acr-reactor-node-conn-ctrl-forms ()
@@ -405,26 +405,26 @@
 ;; Emit the inbound accept loop.
 (def- xa-acr-reactor-node-accept-routines ()
   (xa-std-parse-lisp
-    "(routine\"rt_acr_node_accept_loop\"((lfd i64))->()(attrs noguard)(impl(acr-lib(call-void
-  \"rt_acr_lib_thr_forget\")))($x9(one_i(ptr->i64(alloca 4))ts_i(ptr->i64(alloca 16)))($x51 one_i 0(trunc
-  i32 1))($x3(i64->ptr ts_i)0 0 8 50000000)(while(== 1 1)(call-void\"rt_w2p_reap_dead_threads\")(let((cfd
-  i64(sys accept4 lfd 0 0 524288)))(if(== cfd -4)(continue))(if(< cfd 0)(progn(if(or(== cfd -9)(== cfd -22)(
-  == cfd -88))(break))(sys-void nanosleep ts_i 0)(continue)))(if(==(call\"rt_w2p_hs_reg\"cfd)0)(progn(
-  sys-void close cfd)(continue)))(sys-void setsockopt cfd 6 1 one_i 4)(impl(apple($x9(tc(call
-  \"rt_w2p_alloc_thread_tc\"0 3 0 0 0 0 0)tid_out(ptr->i64(alloca 8)))(if(== tc 0)(progn(call
-  \"rt_w2p_hs_rel\"cfd)(sys-void close cfd)(continue)))($x3(i64->ptr tc)584 0 592 0)(if(<(call
-  \"rt_pal_thread_spawn_tc\"(sym-addr\"rt_acr_node_conn_loop\")cfd tc tid_out)0)(progn(sys-void munmap tc
-  131072)(call\"rt_w2p_hs_rel\"cfd)(sys-void close cfd)))))(android($x9(tc(call\"rt_w2p_alloc_thread_tc\"0 3
-  0 0 0 0 0)tid_out(ptr->i64(alloca 8)))(if(== tc 0)(progn(call\"rt_w2p_hs_rel\"cfd)(sys-void close cfd)(
-  continue)))($x3(i64->ptr tc)584 0 592 0)(if(<(call\"rt_pal_thread_spawn_tc\"(sym-addr
-  \"rt_acr_node_conn_loop\")cfd tc tid_out)0)(progn(sys-void munmap tc 131072)(call\"rt_w2p_hs_rel\"cfd)(
-  sys-void close cfd)))))(portable(let((stk i64(sys mmap 0 2097152 3 34 -1 0)))(if(or(<= stk 0)(u> stk -4096
-  ))(progn(call\"rt_w2p_hs_rel\"cfd)(sys-void close cfd)(continue)))(sys-void mprotect stk 4096 0)(let((tc
-  i64(call\"rt_w2p_alloc_thread_tc\"0 3 0(+ stk 131072)0 0 0)))(if(== tc 0)(progn(sys-void munmap stk
-  2097152)(call\"rt_w2p_hs_rel\"cfd)(sys-void close cfd)(continue)))($x3(i64->ptr tc)584 stk 592 2097152)(
-  $x9(tid(call\"rt_clone_thread\"(sym-addr\"rt_acr_node_conn_loop\")cfd(+ stk 2097136)tc))(if(< tid 0)(progn
-  (sys-void munmap tc 131072)(sys-void munmap stk 2097152)(call\"rt_w2p_hs_rel\"cfd)(sys-void close cfd)))))
-  )))))))"))
+"(routine\"rt_acr_node_accept_loop\"((lfd i64))->()(attrs noguard)(impl(acr-lib(call-void
+\"rt_acr_lib_thr_forget\")))($x9(one_i(ptr->i64(alloca 4))ts_i(ptr->i64(alloca 16)))($x51 one_i 0(trunc
+i32 1))($x3(i64->ptr ts_i)0 0 8 50000000)(while(== 1 1)(call-void\"rt_w2p_reap_dead_threads\")(let((cfd
+i64(sys accept4 lfd 0 0 524288)))(if(== cfd -4)(continue))(if(< cfd 0)(progn(if(or(== cfd -9)(== cfd -22)(
+== cfd -88))(break))(sys-void nanosleep ts_i 0)(continue)))(if(==(call\"rt_w2p_hs_reg\"cfd)0)(progn(
+sys-void close cfd)(continue)))(sys-void setsockopt cfd 6 1 one_i 4)(impl(apple($x9(tc(call
+\"rt_w2p_alloc_thread_tc\"0 3 0 0 0 0 0)tid_out(ptr->i64(alloca 8)))(if(== tc 0)(progn(call
+\"rt_w2p_hs_rel\"cfd)(sys-void close cfd)(continue)))($x3(i64->ptr tc)584 0 592 0)(if(<(call
+\"rt_pal_thread_spawn_tc\"(sym-addr\"rt_acr_node_conn_loop\")cfd tc tid_out)0)(progn(sys-void munmap tc
+131072)(call\"rt_w2p_hs_rel\"cfd)(sys-void close cfd)))))(android($x9(tc(call\"rt_w2p_alloc_thread_tc\"0 3
+0 0 0 0 0)tid_out(ptr->i64(alloca 8)))(if(== tc 0)(progn(call\"rt_w2p_hs_rel\"cfd)(sys-void close cfd)(
+continue)))($x3(i64->ptr tc)584 0 592 0)(if(<(call\"rt_pal_thread_spawn_tc\"(sym-addr
+\"rt_acr_node_conn_loop\")cfd tc tid_out)0)(progn(sys-void munmap tc 131072)(call\"rt_w2p_hs_rel\"cfd)(
+sys-void close cfd)))))(portable(let((stk i64(sys mmap 0 2097152 3 34 -1 0)))(if(or(<= stk 0)(u> stk -4096
+))(progn(call\"rt_w2p_hs_rel\"cfd)(sys-void close cfd)(continue)))(sys-void mprotect stk 4096 0)(let((tc
+i64(call\"rt_w2p_alloc_thread_tc\"0 3 0(+ stk 131072)0 0 0)))(if(== tc 0)(progn(sys-void munmap stk
+2097152)(call\"rt_w2p_hs_rel\"cfd)(sys-void close cfd)(continue)))($x3(i64->ptr tc)584 stk 592 2097152)(
+$x9(tid(call\"rt_clone_thread\"(sym-addr\"rt_acr_node_conn_loop\")cfd(+ stk 2097136)tc))(if(< tid 0)(progn
+(sys-void munmap tc 131072)(sys-void munmap stk 2097152)(call\"rt_w2p_hs_rel\"cfd)(sys-void close cfd)))))
+)))))))"))
 
 ;; Emit node-listen's Apple and Android impl arms, which start the accept loop on a libSystem or Bionic pthread.
 (def- xa-acr-reactor-node-listen-pthread-forms ()

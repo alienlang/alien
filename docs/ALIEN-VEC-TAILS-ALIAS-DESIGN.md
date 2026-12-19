@@ -202,7 +202,7 @@ arm at width W (W in {W128, W256, W512}; precondition: 0 <= b0 <= lim_W = ml - W
   - **AArch64 `f32` sNaN Quieting (`xa-be-a64-fq-pre-id`):** Update [`xa-be-a64-fq-pre-id`](../src/xa_be_a64_api_a.aln#L2745) so after computing the candidate returned hoist target `pid` (walking at most 2 hops), if block `pid` itself carries `"loop-header"` (such as `vhdr_W` reached via `vtail_body_W <- vtail_chk_W <- vhdr_W`), return **`b` (the current block ID, never `-1`)**! This keeps `(vec-ref blocks pid)` at [`src/xa_be_a64_api_a.aln`](../src/xa_be_a64_api_a.aln#L2809) 100% valid, preserves existing `vbody_W -> vhdr_W -> pre_W` hoisting (since `pre_W` is NOT a `"loop-header"`), and keeps tail-only `-0.0f` quieting strictly inside cold `vtail_body_W` (verified by Gate 7).
 - **`wasm32` SIMD128 ([`xa-be-wasm-w256-fn`](../src/xa_be_wasm_vec_b.aln#L569)):**
   - Delegates to `xa-be-a64-neon-w256-fn` for ops accepted by [`src/xa_be_wasm_vec_b.aln`](../src/xa_be_wasm_vec_b.aln#L535) (`v.add`/`v.sub`/`v.mul`/`v.min`/`v.max`/`v.and`/`v.or`/`v.xor` per lane type; `v.div`/`v.sqrt` floating-lane only; `--wasm-no-simd` skips vectorization completely). As specified in Section 3.2, overlapping-lap on `"tgt-wasm"` activates strictly on deterministic integer maps (`i64`, `i32`, `u8`) and pure bit-preserving `f64` copy/fill.
-  - **VLH Hoisted Bounds-Check Preservation:** `vhdr_W -> vbody_W -> vhdr_W` preserves `le == lh + 1` and `vbody_W` ending in `jump vhdr_W`, so [`xa-be-wasm-vlh-one-loop`](../src/xa_be_wasm_media_leaf.aln#L2230) continues to hoist linear-memory bounds checks out of the hot steady-state loop unchanged.
+  - **VLH Hoisted Bounds-Check Preservation:** `vhdr_W -> vbody_W -> vhdr_W` preserves `le == lh + 1` and `vbody_W` ending in `jump vhdr_W`, so [`xa-be-wasm-vlh-one-loop`](../src/xa_be_wasm_media_leaf.aln#L2227) continues to hoist linear-memory bounds checks out of the hot steady-state loop unchanged.
   - **Structured CFG Reducibility:** Within any function accepted by [`src/xa_be_wasm_cfg.aln`](../src/xa_be_wasm_cfg.aln), the transformed loop region has single-entry natural loop header `vhdr_W`, introducing zero irreducible cycles (and zero `br_table` fallback when structured lowering is selected).
 
 ---
@@ -211,7 +211,7 @@ arm at width W (W in {W128, W256, W512}; precondition: 0 <= b0 <= lim_W = ml - W
 
 ### 4.1 Motivation & Scope
 
-In loops operating on multiple packed typed vectors of the same kind (for example `acc[0] = acc[0] + v` alongside `out[i] = v * 2.0`, or `out[i] = coeff[0] * x[i] + coeff[1]`), LICM's disjoint-subtag write mask ([`xa-air-licm-wmask-blks`](../src/xa_comp_vecn.aln#L2682)) cannot prove `&acc != &out` or `&coeff != &out`. Consequently, `coeff[0]`/`coeff[1]` are reloaded every iteration (AND block downstream SIMD auto-vectorization), while `acc[0]` suffers per-iteration load-hit-store stalls.
+In loops operating on multiple packed typed vectors of the same kind (for example `acc[0] = acc[0] + v` alongside `out[i] = v * 2.0`, or `out[i] = coeff[0] * x[i] + coeff[1]`), LICM's disjoint-subtag write mask ([`xa-air-licm-wmask-blks`](../src/xa_comp_vecn.aln#L2681)) cannot prove `&acc != &out` or `&coeff != &out`. Consequently, `coeff[0]`/`coeff[1]` are reloaded every iteration (AND block downstream SIMD auto-vectorization), while `acc[0]` suffers per-iteration load-hit-store stalls.
 
 **Wave-2 Scope (Fail-Closed & Verifier-Clean):**
 

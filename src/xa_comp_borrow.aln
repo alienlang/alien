@@ -804,7 +804,7 @@
          (b2b (xa-air-mk-blkl b-ng2 nil (list
                   (xa-air-mk-i2 v-i2 "i64" "l.add" (xa-air-vop v-i) (xa-air-vop v-n))
                   (xa-air-mk-i2 v-u2 "b1" "l.ult" (xa-air-vop v-i2) (xa-air-vop v-n))) (xa-air-mk-br v-u2 (xa-air-bref b-ok (list (xa-air-vop v-i2))) (xa-air-bref0 b-oob)) (list "cold")))
-         (b-ob (xa-air-mk-blkl b-oob nil nil (xa-air-mk-term "trap" (list (list 'imm-sym "bounds")) nil nil) (list "cold"))))
+         (b-ob (xa-air-mk-blkl b-oob nil nil (xa-air-mkt1 "trap" (list 'imm-sym "bounds") nil nil) (list "cold"))))
     (list b0 b1 b2 b2b b-ob)))
 ;; Build zero-alloc `nogc` blocks for an `i32`/`u8`/`i64` cold FBIP match `m`, jumping to `(blk-ref jbn jargs)`.
 (def- xa-air-ptw-exp-int-blks (m enm bid pfx fs jbn jargs)
@@ -830,7 +830,7 @@
                    (t (list
                         (xa-air-mk-i2 v-tr "i8" "l.trunc" (xa-air-top "i8") (xa-air-vop v-iv))
                         (xa-air-mk-i0 "l.storex" (list (xa-air-top "i8") v-op (xa-air-vop v-bi) (xa-air-iop 1) (xa-air-iop 11) (xa-air-vop v-tr)))))) (xa-air-mk-jmp (xa-air-bref jbn jargs)) (list "cold")))
-         (b8 (xa-air-mk-blkl b-ti nil nil (xa-air-mk-term "trap" (list (list 'imm-sym "int")) nil nil) (list "cold"))))
+         (b8 (xa-air-mk-blkl b-ti nil nil (xa-air-mkt1 "trap" (list 'imm-sym "int") nil nil) (list "cold"))))
     (if is-i64
       (cons (car ib) (xa-append-fast (cdr ib) (list b3 b6 b8)))
       (let ((b4 (xa-air-mk-blkl b-nv nil (list (xa-air-mk-i2 v-big "b1" "l.eq" (xa-air-vop v-vtg) (xa-air-iop 6))) (xa-air-mk-br v-big (xa-air-bref0 b-rng) (xa-air-bref0 b-ti)) (list "cold")))
@@ -882,8 +882,8 @@
                      (xa-air-mk-i2 v-vok "b1" "l.eq" (xa-air-vop v-vtg) (xa-air-iop 0))) (xa-air-mk-br v-vok (xa-air-bref0 b-st) (xa-air-bref0 b-ti)) (list "cold")))
              (b4 (xa-air-mk-blkl b-st nil (cons (xa-air-mk-i2 v-iv "i64" "l.sar" (xa-air-vop v-wv) (xa-air-iop 3))
                                              (xa-air-ptw-u8w-st-p w v-op v-i v-iv pfx fs)) (xa-air-mk-jmp (xa-air-bref jbn jargs)) (list "cold")))
-             (b5 (xa-air-mk-blkl b-oob nil nil (xa-air-mk-term "trap" (list (list 'imm-sym "bounds")) nil nil) (list "cold")))
-             (b6 (xa-air-mk-blkl b-ti nil nil (xa-air-mk-term "trap" (list (list 'imm-sym "int")) nil nil) (list "cold"))))
+             (b5 (xa-air-mk-blkl b-oob nil nil (xa-air-mkt1 "trap" (list 'imm-sym "bounds") nil nil) (list "cold")))
+             (b6 (xa-air-mk-blkl b-ti nil nil (xa-air-mkt1 "trap" (list 'imm-sym "int") nil nil) (list "cold"))))
         (cons b0 (list b1 b2 b3 b4 b5 b6))))))
 ;; Dispatch cold expansion block construction for any match `m` from `xa-air-ptw-match-cold-at`.
 (def- xa-air-ptw-build-exp-blks (m enm bid pfx fs jbn jargs)
@@ -1219,7 +1219,7 @@
                   (let* ((cb3 (xa-air-opt-loop-mark-fh cb2 fh))
                          (dps (xa-air-sroa-param-vars (vec-ref dk 1) nil))
                          (d1 (xa-air-mk-blk -1 (vec-ref dk 0) (vec-ref dk 1) (xa-air-list-to-vec (reverse (vec-ref ms 0)))
-                               (xa-air-mk-term "br" (list (car ok) (xa-air-bref fh dps) (xa-air-bref hn dps)) nil nil)
+                               (xa-air-mkt3 "br" (car ok) (xa-air-bref fh dps) (xa-air-bref hn dps) nil nil)
                                (list "lv-wdisp"))))
                     (cons (xa-air-opt-loop-assemble fn fx lp (car lc) (cons d1 cb3) (vec-ref dk 0)) (list hn fh))))))))))))
 ;; ---- Root / Exit-Allocating PTW Twins (never added to `twins`, never treated as `nogc` by callers) ----

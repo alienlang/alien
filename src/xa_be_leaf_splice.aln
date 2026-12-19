@@ -364,7 +364,7 @@
 (def- xa-be-leaf-sp-ren-term (tm pfx join-blk)
   (let ((op (str (xa-air-term-op tm))) (ta (xa-air-term-args tm)))
     (if (and (stringp join-blk) (equal op "ret"))
-      (xa-air-mk-term "jump" (list (list 'blk-ref join-blk (xa-be-leaf-sp-ren-ops ta pfx nil))) (xa-air-term-src tm) nil)
+      (xa-air-mkt1 "jump" (list 'blk-ref join-blk (xa-be-leaf-sp-ren-ops ta pfx nil)) (xa-air-term-src tm) nil)
       (xa-air-mk-term (xa-air-term-op tm) (xa-be-leaf-sp-ren-ops ta pfx nil) (xa-air-term-src tm) (xa-air-term-attrs tm)))))
 
 ;; Clone every block of callee into block-record list `(rb ...)` prefixed by pfx under continuation join-blk (nil for
@@ -430,7 +430,7 @@
                 (hr (xa-be-leaf-sp-has-ret-p cfn))
                 (jn (if hr (nth 1 pk) nil))
                 (top (xa-be-leaf-rb-mk (xa-be-leaf-rb-name b) (xa-be-leaf-rb-params b) (nth 0 sp)
-                       (xa-air-mk-term "jump" (list (list 'blk-ref (cat pfx e0) (cdr as))) (xa-air-inst-src ci) nil)
+                       (xa-air-mkt1 "jump" (list 'blk-ref (cat pfx e0) (cdr as)) (xa-air-inst-src ci) nil)
                        (xa-be-leaf-rb-attrs b)))
                 (cln (xa-be-leaf-sp-clone-callee cfn pfx jn))
                 (jb (if hr (xa-be-leaf-rb-mk jn (xa-be-leaf-sp-dsts-params ds nil)
@@ -445,7 +445,7 @@
                 (e0 (xa-air-blk-name (xa-air-v-blk-at (xa-air-fn-blocks cfn) 0)))
                 (pk (xa-be-leaf-sp-next-pfx k used)) (pfx (nth 0 pk)) (k1 (nth 2 pk))
                 (top (xa-be-leaf-rb-mk (xa-be-leaf-rb-name b) (xa-be-leaf-rb-params b) (xa-be-leaf-rb-insts b)
-                       (xa-air-mk-term "jump" (list (list 'blk-ref (cat pfx e0) (cdr as))) (xa-air-term-src tm) nil)
+                       (xa-air-mkt1 "jump" (list 'blk-ref (cat pfx e0) (cdr as)) (xa-air-term-src tm) nil)
                        (xa-be-leaf-rb-attrs b)))
                 (cln (xa-be-leaf-sp-clone-callee cfn pfx nil))
                 (rec (list pfx cfn (xa-be-leaf-rb-name b) (cdr as) nil)))

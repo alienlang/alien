@@ -1488,7 +1488,7 @@
                 (r1b (if (null h2) r1a (cdr h2))))
            (if (and (null h1) (null h2))
              (xa-be-a64-peep-fold-dead-fp-init r1 (cons ins acc))
-             (xa-be-a64-peep-fold-dead-fp-init r1b (cons (list 'stp-off rt1n rt2n 29 q) acc)))))
+             (xa-be-a64-peep-fold-dead-fp-init r1b (xa-cl5 'stp-off rt1n rt2n 29 q acc)))))
         (t (xa-be-a64-peep-fold-dead-fp-init r1 (cons ins acc)))))))
 
 ;; True when `ins` is a pure framed-epilogue restore/teardown instruction (callee-saved GPR/FP restores off FP or SP).
@@ -1673,27 +1673,27 @@
               (cond
                 ((eq pk 'clr-only)
                  (if done
-                   (xa-be-a64-peep-epi-rw (cdr xs) plan-m emitted-m (cons (list 'b l0) base-clr) t has-mv)
-                   (let ((acc1 (cons ins (xa-rev-prepend seq (cons '(str-x 31 28 224) (cons (list 'lbl l0) base-clr))))))
+                   (xa-be-a64-peep-epi-rw (cdr xs) plan-m emitted-m (xa-cl2 'b l0 base-clr) t has-mv)
+                   (let ((acc1 (cons ins (xa-rev-prepend seq (cons '(str-x 31 28 224) (xa-cl2 'lbl l0 base-clr))))))
                      (xa-be-a64-peep-epi-rw (cdr xs) plan-m (put emitted-m key t) acc1 t has-mv))))
                 ((eq pk 'core-only)
                  (if done
-                   (xa-be-a64-peep-epi-rw (cdr xs) plan-m emitted-m (cons (list 'b l0) base-core) t has-mv)
-                   (let ((acc1 (cons ins (xa-rev-prepend seq (cons (list 'lbl l0) base-core)))))
+                   (xa-be-a64-peep-epi-rw (cdr xs) plan-m emitted-m (xa-cl2 'b l0 base-core) t has-mv)
+                   (let ((acc1 (cons ins (xa-rev-prepend seq (xa-cl2 'lbl l0 base-core)))))
                      (xa-be-a64-peep-epi-rw (cdr xs) plan-m (put emitted-m key t) acc1 t has-mv))))
                 ((eq pk 'one-clr)
                  (if has-clr
-                   (let ((acc1 (cons ins (xa-rev-prepend seq (cons (list 'lbl l0) base-core)))))
+                   (let ((acc1 (cons ins (xa-rev-prepend seq (xa-cl2 'lbl l0 base-core)))))
                      (xa-be-a64-peep-epi-rw (cdr xs) plan-m emitted-m acc1 t has-mv))
-                   (xa-be-a64-peep-epi-rw (cdr xs) plan-m emitted-m (cons (list 'b l0) base-core) t has-mv)))
+                   (xa-be-a64-peep-epi-rw (cdr xs) plan-m emitted-m (xa-cl2 'b l0 base-core) t has-mv)))
                 (t
                  (let ((l1 (nth 2 plan)))
                    (cond
                      ((not has-clr)
-                      (xa-be-a64-peep-epi-rw (cdr xs) plan-m emitted-m (cons (list 'b l1) base-core) t has-mv))
-                     (done (xa-be-a64-peep-epi-rw (cdr xs) plan-m emitted-m (cons (list 'b l0) base-clr) t has-mv))
+                      (xa-be-a64-peep-epi-rw (cdr xs) plan-m emitted-m (xa-cl2 'b l1 base-core) t has-mv))
+                     (done (xa-be-a64-peep-epi-rw (cdr xs) plan-m emitted-m (xa-cl2 'b l0 base-clr) t has-mv))
                      (t
-                      (let ((acc1 (cons ins (xa-rev-prepend seq (cons (list 'lbl l1) (cons '(str-x 31 28 224) (cons (list 'lbl l0) base-clr)))))))
+                      (let ((acc1 (cons ins (xa-rev-prepend seq (xa-cl2 'lbl l1 (cons '(str-x 31 28 224) (xa-cl2 'lbl l0 base-clr)))))))
                         (xa-be-a64-peep-epi-rw (cdr xs) plan-m (put emitted-m key t) acc1 t has-mv))))))))))
         (xa-be-a64-peep-epi-rw (cdr xs) plan-m emitted-m (cons ins acc) chg has-mv)))))
 
@@ -2238,11 +2238,11 @@
                 ((and (or (equal cc2 "eq") (equal cc2 "e")) (equal l1 l2)
                       (xa-be-a64-peep-flags-dead-both-p tail l1 flag-m)
                       (xa-be-a64-peep-x16-dead-tail-p tail x16-ok-p 12))
-                 (cons orr-ins (cons cmp-ins (cons (list 'bcond "eq" l1) tail))))
+                 (cons orr-ins (cons cmp-ins (xa-cl3 'bcond "eq" l1 tail))))
                 ((and (equal cc2 "ne") (xa-be-a64-peep-leading-lbl-p tail l1)
                       (xa-be-a64-peep-flags-dead-both-p tail l2 flag-m)
                       (xa-be-a64-peep-x16-dead-tail-p tail x16-ok-p 12))
-                 (cons orr-ins (cons cmp-ins (cons (list 'bcond "ne" l2) tail))))
+                 (cons orr-ins (cons cmp-ins (xa-cl3 'bcond "ne" l2 tail))))
                 (t nil)))))))))
 
 ;; True when `ins` is a straight-line non-flag-touching op safe to factor out of an identical-tail branch diamond.
@@ -2303,7 +2303,7 @@
                    (xa-be-a64-peep-leading-lbl-p aft ljoin)))
         (cond
           ((not (null seq-s))
-           (cons (xa-be-a64-peep-invert-br br tgt) (xa-append-fast (reverse t1) (cons (list 'lbl tgt) nxt))))
+           (cons (xa-be-a64-peep-invert-br br tgt) (xa-append-fast (reverse t1) (xa-cl2 'lbl tgt nxt))))
           ((xa-be-x64-peep-local-lbl-p ljoin)
            (cons (xa-be-a64-peep-invert-br br ljoin) (xa-append-fast (reverse t1) aft)))
           (t nil))
@@ -2385,7 +2385,7 @@
             (rev-out (nth 1 run))
             (tail (nth 2 run)))
        (if (and (fx>= cnt 2) (xa-be-a64-post-x16-dead-blk-p tail lout))
-         (xa-be-a64-post-share-idx11-blk tail lout (xa-append-fast rev-out (cons (list 'add-i 16 idx 11) acc)) t)
+         (xa-be-a64-post-share-idx11-blk tail lout (xa-append-fast rev-out (xa-cl4 'add-i 16 idx 11 acc)) t)
          (xa-be-a64-post-share-idx11-blk (cdr fwd) lout (cons (car fwd) acc) chg))))
     (t (xa-be-a64-post-share-idx11-blk (cdr fwd) lout (cons (car fwd) acc) chg))))
 
@@ -2413,13 +2413,13 @@
       (cond
         ((and (eq op 'cset) (equal (nth 1 ins) r) (fx< (xa-be-a64-cc-code (nth 2 ins)) 14))
          (let ((cc (if (eq bop 'cbz) (xa-be-a64-invert-cc (nth 2 ins)) (nth 2 ins))))
-           (cons (list 'bcond cc tgt) (xa-rev-prepend mids-fwd (cdr rev-tail)))))
+           (xa-cl3 'bcond cc tgt (xa-rev-prepend mids-fwd (cdr rev-tail)))))
         ((and (eq op 'and-bm) (equal (nth 1 ins) r) (equal (nth 4 ins) 0) (fx< (nth 2 ins) 31)
               (or (null mids-fwd)
                   (and (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 28)
                        (xa-be-a64-post-mids-no-write-p mids-fwd (xa-be-a64-peep-gbit (nth 2 ins))))))
          (let ((bit (fxand (fx- 64 (nth 3 ins)) 63)))
-           (cons (list (if (eq bop 'cbz) 'tbz 'tbnz) (nth 2 ins) bit tgt) (xa-rev-prepend mids-fwd (cdr rev-tail)))))
+           (xa-cl4 (if (eq bop 'cbz) 'tbz 'tbnz) (nth 2 ins) bit tgt (xa-rev-prepend mids-fwd (cdr rev-tail)))))
         ((and (fx> fuel 0) (xa-be-a64-post-cset-mid-ok-p ins rbit 0))
          (xa-be-a64-post-find-cset-def (cdr rev-tail) bop r rbit tgt (fx- fuel 1) (cons ins mids-fwd)))
         (t nil)))))
@@ -2652,7 +2652,7 @@
                     (let* ((fwd1 (if chg0 (cdr cr) fwd0))
                            (b1m (xa-be-a64-post-b1-mask fwd1 (fx- (xa-list-len fwd1) 3) b1-in)))
                       (not (fx= (fxand b1m (xa-be-a64-peep-gbit other)) 0))))
-             (cons t (cons br (cons (list 'ccmp-i other 0 4 cc) (cdr (cddr rev1)))))
+             (cons t (cons br (xa-cl5 'ccmp-i other 0 4 cc (cdr (cddr rev1)))))
              (cons chg0 rev1))))
         (t (cons chg0 rev1))))))
 

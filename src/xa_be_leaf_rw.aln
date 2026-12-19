@@ -884,7 +884,7 @@
        (equal (xa-air-v-trap-kind-norm (car (xa-air-term-args tm))) "leaf_bail") (null (cdr (xa-air-term-args tm)))))
 
 ;; The canonical bailout terminator.
-(def xa-be-leaf-rw-bail-term () (xa-air-mk-term "trap" (list (list 'imm-str "leaf_bail")) nil nil))
+(def xa-be-leaf-rw-bail-term () (xa-air-mkt1 "trap" (list 'imm-str "leaf_bail") nil nil))
 
 ;;; ============================================================================
 ;;; 4. R0 (Shared Cold-Block Split), R1 (Fold + Prune), R2 (Invariant I1)
@@ -984,7 +984,7 @@
          (d (if (and (null d0) bi (equal (xa-be-leaf-rw-top b) "br") (xa-be-leaf-rw-r1-dom-sum-p ref1 an bi bn b))
               'true d0))) (if (null d) 'fail (let* ((ta (xa-air-term-args (xa-be-leaf-rb-term b)))
              (keep (if (eq d 'true) (nth 1 ta) (nth 2 ta)))
-             (tm (xa-air-mk-term "jump" (list keep) (xa-air-term-src (xa-be-leaf-rb-term b)) (xa-air-term-attrs (xa-be-leaf-rb-term b)))))
+             (tm (xa-air-mkt1 "jump" keep (xa-air-term-src (xa-be-leaf-rb-term b)) (xa-air-term-attrs (xa-be-leaf-rb-term b)))))
         (xa-be-leaf-iv-puts (xa-be-leaf-rw-prune (xa-be-leaf-rw-log (xa-be-leaf-rw-set-term ref1 bn tm) (list 'R1 bn d)))
           (list "tch" nil "wr-tch" nil "tch-stale" nil))))))
 
@@ -1048,7 +1048,7 @@
                                 (f2 (if (or ka kb) nil (xa-be-leaf-rw-fresh (cdr f1) (cat dn "_b"))))
                                 (ref2 (if f2 (cdr f2) (cdr f1)))
                                 (rhs (if f2 (xa-air-vop (car f2)) (xa-air-iop (if sw ka kb))))
-                                (ci (xa-air-mk-inst (xa-air-inst-dsts i2) op2 (list (xa-air-vop w1) rhs) nil nil nil))
+                                (ci (xa-air-mki2 (xa-air-inst-dsts i2) op2 (xa-air-vop w1) rhs nil nil nil))
                                 (news (if f2
                                         (list b1 (xa-air-mk-u1 (car f2) "i64" "l.val.bits" b) ci)
                                         (list b1 ci))))
@@ -1174,8 +1174,7 @@
          (ta (if (and b (equal (xa-be-leaf-rw-top b) "br")) (xa-air-term-args (xa-be-leaf-rb-term b)) nil))
          (cn (if ta (xa-be-leaf-rw-vname (car ta)) nil)) (mc (xa-be-leaf-rw-r2-cmp ref cn)))
     (if (null mc) 'fail
-      (let* ((r1 (xa-be-leaf-rw-set-term ref bn (xa-air-mk-term "jump" (list (if (equal (car mc) "l.eq") (nth 2 ta) (nth 1 ta)))
-                                                  (xa-air-term-src (xa-be-leaf-rb-term b)) nil)))
+      (let* ((r1 (xa-be-leaf-rw-set-term ref bn (xa-air-mkt1 "jump" (if (equal (car mc) "l.eq") (nth 2 ta) (nth 1 ta)) (xa-air-term-src (xa-be-leaf-rb-term b)) nil)))
              (r3 (xa-be-leaf-rw-r2-clean r1 cn (cdr mc))))
         (xa-be-leaf-rw-dirty (xa-be-leaf-rw-prune (xa-be-leaf-rw-log r3 (list 'R2 bn))))))))
 

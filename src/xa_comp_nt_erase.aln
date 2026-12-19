@@ -826,14 +826,13 @@
         (let* ((pre1 (reverse (xa-air-opt-gvn-prefix iv1 0 (fx- n1 1) nil)))
                (ia (xa-air-mk-i2 hn "i64" "l.add" (xa-air-vop (car bk1)) (xa-air-iop (cdr bk2))))
                (ic
-                 (xa-air-mk-inst (xa-air-inst-dsts c1i) "l.ult" (list (xa-air-vop hn) (cadr c1a)) nil
-                   (xa-air-inst-src c1i) nil))
+                 (xa-air-mki2 (xa-air-inst-dsts c1i) "l.ult" (xa-air-vop hn) (cadr c1a) nil (xa-air-inst-src c1i) nil))
                (nb1
                  (xa-air-mk-blk b1 (xa-air-blk-name blk1) (xa-air-blk-params blk1)
                    (xa-air-list-to-vec (xa-append-fast pre1 (list ia ic))) tm1 (xa-air-blk-attrs blk1)))
                (nb2
                  (xa-air-mk-blk b2 (xa-air-blk-name blk2) nil (xa-air-blk-insts blk2)
-                   (xa-air-mk-term "jump" (list (nth 1 tas2)) (xa-air-term-src tm2) nil) (xa-air-blk-attrs blk2))))
+                   (xa-air-mkt1 "jump" (nth 1 tas2) (xa-air-term-src tm2) nil) (xa-air-blk-attrs blk2))))
           (xa-air-r18rf-hau-scan blks (fx+ b1 1) nb bi preds-m def-m vt iref-m out-rm-m
             (put (put edits b1 nb1) b2 nb2) t))))))
 ;; Hoist adjacent bounds checks in `fn` when the stronger check dominates the weaker one.
@@ -2046,24 +2045,18 @@
                    (cond
                      ((has addk-m v)
                        (let ((pr (get addk-m v)))
-                         (xa-air-mk-inst ds "l.add" (list (xa-air-vop (car pr)) (xa-air-iop (cdr pr)))
-                           (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
+                         (xa-air-mki2 ds "l.add" (xa-air-vop (car pr)) (xa-air-iop (cdr pr)) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
                      ((has sar3-m v)
-                       (xa-air-mk-inst ds "l.add" (list (xa-air-vop (get sar3-m v)) (xa-air-iop 0))
-                         (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
+                       (xa-air-mki2 ds "l.add" (xa-air-vop (get sar3-m v)) (xa-air-iop 0) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
                      (t ins))))
                ((and (or (equal op "l.eq") (equal op "l.ne")) (fx= (xa-list-len as) 2))
                  (cond
                    ((and (eq (xa-air-v-op-tag (nth 0 as)) 'var) (has sar3-m (xa-air-v-op-arg1 (nth 0 as)))
                          (equal (nth 1 as) '(imm-i 0)))
-                     (xa-air-mk-inst ds op
-                       (list (xa-air-vop (get sar3-m (xa-air-v-op-arg1 (nth 0 as)))) (xa-air-iop 0))
-                       (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
+                     (xa-air-mki2 ds op (xa-air-vop (get sar3-m (xa-air-v-op-arg1 (nth 0 as)))) (xa-air-iop 0) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
                    ((and (eq (xa-air-v-op-tag (nth 1 as)) 'var) (has sar3-m (xa-air-v-op-arg1 (nth 1 as)))
                          (equal (nth 0 as) '(imm-i 0)))
-                     (xa-air-mk-inst ds op
-                       (list (xa-air-iop 0) (xa-air-vop (get sar3-m (xa-air-v-op-arg1 (nth 1 as)))))
-                       (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
+                     (xa-air-mki2 ds op (xa-air-iop 0) (xa-air-vop (get sar3-m (xa-air-v-op-arg1 (nth 1 as)))) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
                    (t ins)))
                (t ins))))
       (xa-air-fsf-rw-iv iv (fx+ i 1) n sar3-m addk-m (cons nins acc) (or chg (not (eq nins ins)))))))
@@ -2447,14 +2440,11 @@
                    (r2 (xa-air-opt-fresh-var "_r18sc_" (cdr r1) vt))
                    (cv (car r2))
                    (ix
-                     (xa-air-mk-inst (list (list xv "i64")) "l.xor" (list (xa-air-vop ynm) (xa-air-vop vnm)) nil src
-                       nil))
+                     (xa-air-mki2 (list (list xv "i64")) "l.xor" (xa-air-vop ynm) (xa-air-vop vnm) nil src nil))
                    (ic
-                     (xa-air-mk-inst (list (list cv "b1")) (if neg-on-ge "l.ge" "l.lt")
-                       (list (xa-air-vop xv) '(imm-i 0)) nil src nil))
+                     (xa-air-mki2 (list (list cv "b1")) (if neg-on-ge "l.ge" "l.lt") (xa-air-vop xv) '(imm-i 0) nil src nil))
                    (is
-                     (xa-air-mk-inst ds "l.select" (list (xa-air-vop cv) (xa-air-vop negnm) (xa-air-vop vnm)) nil src
-                       nil)))
+                     (xa-air-mki3 ds "l.select" (xa-air-vop cv) (xa-air-vop negnm) (xa-air-vop vnm) nil src nil)))
               (xa-air-r18as-rw-iv iv (fx+ i 1) n def-m vt (cdr r2) (cons is (cons ic (cons ix acc))) t))))))))
 ;; Apply sign-xor `+/-|v|` select folding across all blocks of a function.
 (def- xa-air-r18as-blks ((blks vec) (b i64) (nb i64) def-m vt (fid i64) acc chg)
