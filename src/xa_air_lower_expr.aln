@@ -2269,17 +2269,24 @@
               (is-nontail (or (equal opstr "call") (equal opstr "call.u")))
               (call-trap (fxor (if is-nontail 32 0) rg-trap))
               (rec-div (if (equal cname fn-name) 64 0))
-              (ch (if (null cname) nil (xa-sb-has-p cname fn-map))))
+              (ch (if (null cname) nil (xa-sb-has-p cname fn-map)))
+              (base (if (null ch) (fxor (fxor op-eff attr-eff) rg-trap) (fxor attr-eff rg-trap)))
+              (rtrap (if (not (fx= (fxand base 32) 0)) 512 0)))
          (if (null ch)
-           (cons (fxor (fxor (fxor acc-eff op-eff) attr-eff) call-trap) callees)
-           (cons (fxor (fxor (fxor acc-eff attr-eff) call-trap) rec-div) (cons cname callees)))))
+           (cons (fxor (fxor (fxor (fxor acc-eff op-eff) attr-eff) call-trap) rtrap) callees)
+           (cons (fxor (fxor (fxor (fxor acc-eff attr-eff) call-trap) rec-div) rtrap) (cons cname callees)))))
       ((or (equal opstr "call.rt") (equal opstr "tailcall.rt"))
        (let* ((call-trap (fxor (if (equal opstr "call.rt") 32 0) rg-trap))
-              (use-eff (if (and priv-p (car ae)) attr-eff (fxor op-eff attr-eff))))
-         (cons (fxor (fxor acc-eff use-eff) call-trap) callees)))
+              (use-eff (if (and priv-p (car ae)) attr-eff (fxor op-eff attr-eff)))
+              (tot (fxor use-eff call-trap))
+              (rtrap (if (not (fx= (fxand tot 32) 0)) 512 0)))
+         (cons (fxor (fxor acc-eff tot) rtrap) callees)))
       ((or (equal opstr "call.clo") (equal opstr "h.mv.call"))
-       (cons (fxor (fxor (fxor acc-eff op-eff) attr-eff) 32) callees))
-      (t (cons (fxor (fxor (fxor acc-eff op-eff) attr-eff) rg-trap) callees)))))
+       (cons (fxor (fxor (fxor acc-eff op-eff) attr-eff) 544) callees))
+      (t
+       (let* ((tot (fxor (fxor op-eff attr-eff) rg-trap))
+              (rtrap (if (not (fx= (fxand tot 32) 0)) 512 0)))
+         (cons (fxor (fxor acc-eff tot) rtrap) callees))))))
 
 ;; Scan a block's instruction vector to aggregate local effects and intra-module call targets.
 (def- xa-air-l-scan-insts-eff (insts i n fn-name fn-map priv-p eff callees)
@@ -2515,17 +2522,38 @@
           (xa-air-l-tarjan-outer (cdr infos) leff-m adj-m
             (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st) (nth 5 st)))))))
 
-;; Rebuild each AIR function record with its converged interprocedural effect summary bitmask.
+;; True when attribute entry `a` represents `"crf-notrap"` in any shape recognized by `xa-air-v-has-attr-p`.
+(def- xa-air-l-crf-notrap-attr-p (a) -> bool
+  (cond
+    ((stringp a) (equal a "crf-notrap"))
+    ((symbolp a) (equal (str a) "crf-notrap"))
+    ((pairp a) (let ((h (car a))) (or (and (stringp h) (equal h "crf-notrap")) (and (symbolp h) (equal (str h) "crf-notrap")))))
+    (t nil)))
+
+;; Strip any stale or structured `"crf-notrap"` attribute from `attrs`.
+(def- xa-air-l-strip-crf-notrap (attrs acc)
+  (cond ((null attrs) (reverse acc))
+        ((xa-air-l-crf-notrap-attr-p (car attrs)) (xa-air-l-strip-crf-notrap (cdr attrs) acc))
+        (t (xa-air-l-strip-crf-notrap (cdr attrs) (cons (car attrs) acc)))))
+
+;; Rebuild each AIR function record with its converged interprocedural effect summary bitmask and exact `"crf-notrap"` flag.
 (def- xa-air-l-apply-effs (fns eff-m acc)
   (if (null fns)
     (reverse acc)
     (let* ((fn (car fns))
            (fname (xa-air-fn-name fn))
-           (eff (xa-sb-get-val fname eff-m))
+           (raw (xa-sb-get-val fname eff-m))
+           (eff (fxand raw 511))
+           (attrs0 (xa-air-fn-attrs fn))
+           (has-nt (xa-air-v-has-attr-p attrs0 "crf-notrap"))
+           (want-nt (fx= (fxand raw 988) 0))
+           (attrs1 (cond ((and want-nt (not has-nt)) (cons "crf-notrap" attrs0))
+                         ((and (not want-nt) has-nt) (xa-air-l-strip-crf-notrap attrs0 nil))
+                         (t attrs0)))
            (nfn (xa-air-mk-fn fname (xa-air-fn-params fn) (xa-air-fn-rets fn)
                   eff (xa-air-fn-caps fn) (xa-air-fn-blocks fn)
                   (xa-air-fn-valtbl fn) (xa-air-fn-valord fn)
-                  (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))))
+                  (xa-air-fn-blkidx fn) attrs1)))
       (xa-air-l-apply-effs (cdr fns) eff-m (cons nfn acc)))))
 
 ;; Run the call-graph SCC effect summary fixpoint pass without splitting runtime helpers.

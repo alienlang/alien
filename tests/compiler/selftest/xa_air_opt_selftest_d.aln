@@ -2531,6 +2531,118 @@
          (xa-air-pwf-safe-inst-ro-p ins-ok ro)
          (not (xa-air-pwf-safe-inst-ro-p ins-bad ro)))))
 
+;; Verify Round-4 AWFY Queens compiler passes: 3-load OR3 fusion (fwd+rev exact load order, neg alias/live),
+;; Tarjan SCC `crf-notrap` + zero-save NoGC CRF (pos+neg+reserved-parse+structured-strip), shrink-wrap ext-tail+re-cmp,
+;; and 3-way zero-OR AIR-L fusion.
+(def- xa-air-r4-queens-ok-p () -> bool
+  (let* ((ir-or3-fwd '((0 "xfn_q") (135 0 7 11) (135 1 7 67) (135 2 7 159) (25 1 2) (25 0 1) (5 "e" ".Lt") (4 0 1) (21) (0 ".Lt") (4 0 2) (21)))
+         (ir-or3-rev '((0 "xfn_q") (135 0 7 11) (135 1 7 67) (135 2 7 159) (25 1 2) (25 1 0) (5 "e" ".Lt") (4 0 1) (21) (0 ".Lt") (4 0 2) (21)))
+         (ir-or3-dep '((0 "xfn_q") (135 0 7 11) (135 1 0 67) (135 2 7 159) (25 1 2) (25 0 1) (5 "e" ".Lt") (4 0 1) (21) (0 ".Lt") (4 0 2) (21)))
+         (ir-or3-lv  '((0 "xfn_q") (135 0 7 11) (135 1 7 67) (135 2 7 159) (25 1 2) (25 0 1) (5 "e" ".Lt") (1 0 1) (21) (0 ".Lt") (4 0 2) (21)))
+         (r-fwd (xa-be-x64-pp-mem32-fuse ir-or3-fwd 'sr1 nil nil))
+         (r-rev (xa-be-x64-pp-mem32-fuse ir-or3-rev 'sr1 nil nil))
+         (r-dep (xa-be-x64-pp-mem32-fuse ir-or3-dep 'sr1 nil nil))
+         (r-lv  (xa-be-x64-pp-mem32-fuse ir-or3-lv 'sr1 nil nil))
+         ;; Exact load order A(11) -> B(67) -> C(159) preserved in BOTH fwd and rev.
+         (fwd-ord (equal (list (nth 1 r-fwd) (nth 2 r-fwd) (nth 3 r-fwd)) '((135 0 7 11) (391 0 7 67) (391 0 7 159))))
+         (rev-ord (equal (list (nth 1 r-rev) (nth 2 r-rev) (nth 3 r-rev)) '((135 1 7 11) (391 1 7 67) (391 1 7 159))))
+         ;; Forged `crf-notrap` (bare or structured) rejected by unprivileged AIR parser.
+         (p-bare (xa-air-parse-str "(air-module p (func f ((x i64)) -> (i64) (attrs (effects) loop-opt crf-notrap) (block b ((x i64)) (ret x))))"))
+         (p-list (xa-air-parse-str "(air-module p (func f ((x i64)) -> (i64) (attrs (effects) loop-opt (crf-notrap bogus)) (block b ((x i64)) (ret x))))"))
+         ;; Tarjan SCC `crf-notrap`: `f_t` calling pure `lf` gets it; `f_tr` calling `dv` (with `l.sdiv`) does not & strips forged structured attr.
+         (cm0 (cdr (xa-air-parse-str "(air-module r4q (func lf ((x i64)) -> (i64) (attrs (effects) (caps) loop-opt) (block b ((x i64)) (ret x))) (func dv ((x i64)) -> (i64) (attrs (effects trap) (caps) loop-opt) (block b ((x i64)) (= (q i64) (l.sdiv (i 5) x)) (ret q))) (func f_t ((x i64)) -> (i64) (attrs (effects trap) (caps) loop-opt) (block b ((x i64)) (= (y i64) (call (sym lf) x)) (ret y))) (func f_tr ((x i64)) -> (i64) (attrs (effects trap) (caps) loop-opt) (block b ((x i64)) (= (y i64) (call (sym dv) x)) (ret y))) (func f_a ((x i64)) -> (i64) (attrs (effects alloc) (caps) loop-opt) (block b ((x i64)) (ret x))))")))
+         (fs0 (xa-air-mod-funcs cm0))
+         (ftr-f (let ((f (nth 3 fs0))) (xa-air-mk-fn (xa-air-fn-name f) (xa-air-fn-params f) (xa-air-fn-rets f) (xa-air-fn-effects f) (xa-air-fn-caps f) (xa-air-fn-blocks f) (xa-air-fn-valtbl f) (xa-air-fn-valord f) (xa-air-fn-blkidx f) (cons (list 'crf-notrap 'bogus) (xa-air-fn-attrs f)))))
+         (fs1 (xa-air-l-fix-effects-nosplit (list (nth 0 fs0) (nth 1 fs0) (nth 2 fs0) ftr-f (nth 4 fs0)) nil))
+         (f-t (nth 2 fs1))
+         (f-tr (nth 3 fs1))
+         (f-a (nth 4 fs0))
+         ;; Print -> parse -> verify roundtrip on a module whose function carries `crf-notrap` (must skip `crf-notrap` when printing).
+         (rt-s (xa-air-print-mod (xa-air-mk-mod "r4rt" nil fs1 nil)))
+         (rt-p (xa-air-parse-str rt-s))
+         (rt-ok (and (car rt-p) (car (xa-air-verify-mod (cdr rt-p))) (fx< (string-find rt-s "crf-notrap" 0) 0)))
+         (ir-ns '((0 "xfn_f") (18 5) (1 5 4) (20 0) (12 4 8) (9 "xfn_cal") (1 4 5) (19 5) (21)))
+         (sw-sp (cons 'direct (cons nil '(7 "xfn_gk3"))))
+         (sw-nr (cons 'direct (cons nil '(7 "rt_sb_stack_err"))))
+         (za-s "(air-module r4z (func f ((b val ((len-is 48) (kind i32-vec)))) -> (i64) (attrs (effects read) loop-opt) (block e ((b val ((len-is 48) (kind i32-vec)))) (= (a0 i32) (l.load (type i32) b (i 11))) (= (a1 i64) (l.sext (type i64) a0)) (= (c0 b1) (l.eq a1 (i 0))) (br c0 (b1) (no))) (block b1 () (= (x0 i32) (l.load (type i32) b (i 67))) (= (x1 i64) (l.sext (type i64) x0)) (= (c1 b1) (l.eq x1 (i 0))) (br c1 (b2) (no))) (block b2 () (= (y0 i32) (l.load (type i32) b (i 159))) (= (y1 i64) (l.sext (type i64) y0)) (= (c2 b1) (l.eq y1 (i 0))) (br c2 (yes) (no))) (block yes () (ret (i 1))) (block no () (ret (i 0)))))")
+         (za-f (xa-air-opt-r22-fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str za-s))))))
+         (za-v (xa-air-verify-mod (xa-air-mk-mod "r4z" nil (list za-f) nil)))
+         (xs (list fwd-ord rev-ord
+                   (not (xa-be-x64-ir-has-op-p r-dep 391))
+                   (not (xa-be-x64-ir-has-op-p r-lv 391))
+                   (not (car p-bare)) (not (car p-list))
+                   (xa-air-v-has-attr-p (xa-air-fn-attrs f-t) "crf-notrap")
+                   (not (xa-air-v-has-attr-p (xa-air-fn-attrs f-tr) "crf-notrap"))
+                   (xa-be-x64-crf-self-nogc-ok-ex-p ir-ns f-t nil 0 nil)
+                   (not (xa-be-x64-crf-self-nogc-ok-ex-p ir-ns f-tr nil 0 nil))
+                   (not (xa-be-x64-crf-self-nogc-ok-ex-p ir-ns f-a nil 0 nil))
+                   (not (xa-be-x64-crf-self-nogc-ok-ex-p ir-ns f-t (list (cons -16 3)) 8 nil))
+                   (equal (xa-be-x64-sw-build-stub sw-sp (map) 61496 nil 'ext-tail) (list 'ext-tail nil '(7 "xfn_gk3")))
+                   (null (xa-be-x64-sw-build-stub sw-nr (map) 61496 nil 'ext-tail))
+                   (null (xa-be-x64-sw-build-stub sw-sp (map) 61496 nil nil))
+                   (xa-be-x64-sw-re-cmp-p '(10 6 4))
+                   (not (xa-be-x64-sw-re-cmp-p '(10 4 4)))
+                   (not (xa-be-x64-sw-re-cmp-p '(sw-br "e" 1 nil)))
+                   (car za-v) (fx= (vec-len (xa-air-fn-blocks za-f)) 3) rt-ok)))
+    (and (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs) (nth 6 xs) (nth 7 xs) (nth 8 xs) (nth 9 xs)
+         (nth 10 xs) (nth 11 xs) (nth 12 xs) (nth 13 xs) (nth 14 xs) (nth 15 xs) (nth 16 xs) (nth 17 xs) (nth 18 xs) (nth 19 xs)
+         (nth 20 xs))))
+
+;; Verify Round-4 Havlak adversarial-audit fixes: `split-inner` (1-block `b==iid`, shared-exit reject, inv-first `n<i`
+;; termination, positive split) + `r3if` (`"s3:base"` SSA collision reject + handler-in-chain reject).
+(def- xa-air-r4-havlak-ok-p () -> bool
+  (let* (
+         ;; 1) 1-block inner arm `b == iid` must preserve params & pass AIR verifier.
+         (s1b "(air-module t1 (func f ((w0 i64) (ei0 i64) (ee0 i64) (acc0 i64)) -> (i64) (attrs (effects div) loop-opt) (block entry ((w0 i64) (ei0 i64) (ee0 i64) (acc0 i64)) (jump hdr w0 ei0 ee0 acc0)) (block hdr ((w i64) (ei i64) (ee i64) (acc i64)) (attrs loop-header) (= (c b1) (l.ge ei ee)) (br c outer inner)) (block outer () (= (nw i64) (l.add w (i 1))) (= (d b1) (l.ge nw (i 10))) (br d done cont)) (block done () (ret acc)) (block cont () (jump hdr nw (i 0) nw acc)) (block inner () (= (nei i64) (l.add ei (i 1))) (= (nacc i64) (l.add acc ei)) (jump hdr w nei ee nacc))))")
+         (f1b (xa-air-opt-r2h-split-inner-fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str s1b))))))
+         (v1b (car (xa-air-verify-mod (xa-air-mk-mod "t1" nil (list f1b) nil))))
+         ;; 2) Shared exit block using `var` param `acc` from both arms must be rejected & pass verifier.
+         (ssh "(air-module t2 (func f ((w0 i64) (ei0 i64) (ee0 i64) (acc0 i64)) -> (i64) (attrs (effects div) loop-opt) (block entry ((w0 i64) (ei0 i64) (ee0 i64) (acc0 i64)) (jump hdr w0 ei0 ee0 acc0)) (block hdr ((w i64) (ei i64) (ee i64) (acc i64)) (attrs loop-header) (= (c b1) (l.ge ei ee)) (br c outer inner)) (block outer () (= (nw i64) (l.add w (i 1))) (= (d b1) (l.ge nw (i 10))) (br d exit cont)) (block cont () (jump hdr nw (i 0) nw acc)) (block inner () (= (k b1) (l.eq ei (i 5))) (br k exit inner2)) (block inner2 () (= (nei i64) (l.add ei (i 1))) (= (nacc i64) (l.add acc ei)) (jump hdr w nei ee nacc)) (block exit () (ret acc))))")
+         (fsh0 (car (xa-air-mod-funcs (cdr (xa-air-parse-str ssh)))))
+         (fsh1 (xa-air-opt-r2h-split-inner-fn fsh0))
+         (vsh (car (xa-air-verify-mod (xa-air-mk-mod "t2" nil (list fsh1) nil))))
+         ;; 3) Invariant-first header compare `(l.lt n i)` must terminate cleanly (no infinite recursion) & pass verifier.
+         (sinv "(air-module t3 (func f ((i0 i64) (n0 i64)) -> (i64) (attrs (effects div) loop-opt) (block entry ((i0 i64) (n0 i64)) (jump hdr i0 n0)) (block hdr ((i i64) (n i64)) (attrs loop-header) (= (c b1) (l.lt n i)) (br c inner outer)) (block inner () (= (j i64) (l.add i (i 1))) (jump hdr j n)) (block outer () (= (m i64) (l.sub n (i 1))) (= (d b1) (l.le m (i 0))) (br d done cont)) (block cont () (jump hdr (i 0) m)) (block done () (ret n))))")
+         (finv (xa-air-opt-r2h-split-inner-fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str sinv))))))
+         (vinv (car (xa-air-verify-mod (xa-air-mk-mod "t3" nil (list finv) nil))))
+         ;; 4) `r3if` SSA key collision: dominating `ult(sar(base,3), n)` must NOT fold `ult(|s3:base|, n)`.
+         (scol "(air-module t4 (func f ((v val ((kind i32-vec))) (base i64) (|s3:base| i64)) -> (i64) (attrs (effects read div) loop-opt) (block e ((v val ((kind i32-vec))) (base i64) (|s3:base| i64)) (= (n i64) (l.load (type i64) v (i 3))) (= (s i64) (l.sar base (i 3))) (= (lo i64) (l.and base (i 1))) (= (hi i64) (l.and |s3:base| (i 255))) (= (u0 b1) (l.ult s n)) (br u0 ok bad)) (block ok () (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (c0 b1) (l.le lo |s3:base|)) (br c0 b1 done)) (block b1 () (= (c1 b1) (l.le |s3:base| hi)) (br c1 b2 done)) (block b2 () (= (c2 b1) (l.eq |s3:base| lo)) (br c2 done rb)) (block rb () (= (u1 b1) (l.ult |s3:base| n)) (br u1 hit bad)) (block hit () (= (i1 i64) (l.add i (i 1))) (= (lp b1) (l.lt i1 (i 2))) (br lp (hdr i1) done)) (block done () (ret (i 1))) (block bad () (ret (i 0)))))")
+         (fcol (xa-air-opt-r3-interval-fuse-fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str scol))))))
+         (pcol (xa-air-print-fn fcol))
+         ;; 5) `r3if` positive `ult-add + ge0` fold (`(l.ult x n)` folded to `(l.eq (i 0) (i 0))`).
+         (spos "(air-module t5p (func f ((v val ((kind i32-vec))) (x i64)) -> (i64) (attrs (effects read div) loop-opt) (block e ((v val ((kind i32-vec))) (x i64)) (= (n i64) (l.load (type i64) v (i 3))) (= (lo i64) (l.and n (i 1))) (= (hi i64) (l.and n (i 255))) (= (x4 i64) (l.add x (i 4))) (= (u0 b1) (l.ult x4 n)) (br u0 ok bad)) (block ok () (jump hdr (i 0))) (block hdr ((i i64)) (attrs loop-header) (= (c0 b1) (l.le lo x)) (br c0 b1 done)) (block b1 () (= (c1 b1) (l.le x hi)) (br c1 b2 done)) (block b2 () (= (c2 b1) (l.eq x lo)) (br c2 done rb)) (block rb () (= (u1 b1) (l.ult x n)) (br u1 hit bad)) (block hit () (= (i1 i64) (l.add i (i 1))) (= (lp b1) (l.lt i1 (i 2))) (br lp (hdr i1) done)) (block done () (ret (i 1))) (block bad () (ret (i 0)))))")
+         (fpos (xa-air-opt-r3-interval-fuse-fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str spos))))))
+         (ppos (xa-air-print-fn fpos))
+         ;; 6) `r9lf` multi-pred `l.loadx` displacement fold (3 preds -> folded disp `27 = 11 + 4*4`).
+         (sr9 "(air-module t6 (func f ((p val) (a i64) (b i64) (k i64)) -> (i64) (attrs (effects read) loop-opt) (block e ((p val) (a i64) (b i64) (k i64)) (= (c0 b1) (l.eq k (i 0))) (br c0 p1 p2)) (block p1 () (= (x1 i64) (l.add a (i 4))) (jump j x1)) (block p2 () (= (c1 b1) (l.eq k (i 1))) (br c1 p2a p2b)) (block p2a () (= (x2 i64) (l.add b (i 4))) (jump j x2)) (block p2b () (jump j b)) (block j ((x i64)) (= (v i32) (l.loadx (type i32) p x (i 4) (i 11))) (= (r i64) (l.sext (type i64) v)) (ret r))))")
+         (fr9 (xa-air-opt-r9-loadx-fast-fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str sr9))))))
+         (pr9 (xa-air-print-fn fr9))
+         ;; 7) Variant `(unique)` header param must be rejected by `split-inner` (prevents `br` edge-arg `uses-m = 2`).
+         (suniq "(air-module tu (func f ((w0 i64) (ei0 i64) (ee0 i64)) -> (i64) (attrs (effects alloc move hp trap div) loop-opt) (block entry ((w0 i64) (ei0 i64) (ee0 i64)) (= (a0 val) (h.vec.new) (facts unique)) (jump hdr a0 w0 ei0 ee0)) (block hdr ((a val (unique)) (w i64) (ei i64) (ee i64)) (attrs loop-header) (= (c b1) (l.ge ei ee)) (br c outer inner)) (block outer () (= (nw i64) (l.add w (i 1))) (= (d b1) (l.ge nw (i 10))) (br d done cont)) (block done () (ret w)) (block cont () (= (a2 val) (h.vec.new) (facts unique)) (jump hdr a2 nw (i 0) nw)) (block inner () (= (nei i64) (l.add ei (i 1))) (= (a1 val) (h.vec.new) (facts unique)) (jump hdr a1 w nei ee))))")
+         (fu0 (car (xa-air-mod-funcs (cdr (xa-air-parse-str suniq)))))
+         (fu1 (xa-air-opt-r2h-split-inner-fn fu0))
+         ;; 8) Simultaneous backedge update `(ei, j) <- (j, j + 1)` must compare `j` against `ee`, NOT transitive `j1`.
+         (sswp "(air-module tsw (func f ((w0 i64) (ei0 i64) (j0 i64) (ee0 i64)) -> (i64) (attrs (effects div) loop-opt) (block entry ((w0 i64) (ei0 i64) (j0 i64) (ee0 i64)) (jump hdr w0 ei0 j0 ee0)) (block hdr ((w i64) (ei i64) (j i64) (ee i64)) (attrs loop-header) (= (c b1) (l.ge ei ee)) (br c outer inner)) (block outer () (= (nw i64) (l.add w (i 1))) (= (d b1) (l.ge nw (i 10))) (br d done cont)) (block done () (ret w)) (block cont () (jump hdr nw (i 0) (i 1) nw)) (block inner () (= (j1 i64) (l.add j (i 1))) (jump hdr w j j1 ee))))")
+         (fsw (xa-air-opt-r2h-split-inner-fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str sswp))))))
+         (psw (xa-air-print-fn fsw))
+         (ok1 (and v1b (not (fx< (string-find (xa-air-print-fn f1b) "r2h-si-done" 0) 0))))
+         (ok2 (and vsh (eq fsh1 fsh0)))
+         (ok3 vinv)
+         (ok4 (and (car (xa-air-verify-mod (xa-air-mk-mod "t4" nil (list fcol) nil)))
+                   (not (fx< (string-find pcol "_ifck" 0) 0))
+                   (not (fx< (string-find pcol "(l.ult s3:base n)" 0) 0))))
+         (ok5 (and (car (xa-air-verify-mod (xa-air-mk-mod "t5p" nil (list fpos) nil)))
+                   (not (fx< (string-find ppos "_ifck" 0) 0))
+                   (fx< (string-find ppos "(l.ult x n)" 0) 0)))
+         (ok6 (and (car (xa-air-verify-mod (xa-air-mk-mod "t6" nil (list fr9) nil)))
+                   (not (fx< (string-find pr9 "(i 27)" 0) 0))))
+         (ok7 (and (eq fu1 fu0) (car (xa-air-verify-mod (xa-air-mk-mod "tu" nil (list fu1) nil)))))
+         (ok8 (and (car (xa-air-verify-mod (xa-air-mk-mod "tsw" nil (list fsw) nil)))
+                   (not (fx< (string-find psw "r2h-si-done" 0) 0))
+                   (not (fx< (string-find psw "(l.ge j ee)" 0) 0))
+                   (fx< (string-find psw "(l.ge j1 ee)" 0) 0))))
+    (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8)))
+
 ;; Public Round-3 adversarial-audit self-test covering all sealed C/H/M soundness fixes + positive controls.
 (def xa-air-r3-audit-selftest ()
   (let ((rs (list (cons "zext-sib" (xa-air-r3a-zext-sib-ok-p))
@@ -2540,9 +2652,11 @@
                   (cons "ilc" (xa-air-r3a-ilc-ok-p))
                   (cons "gels" (xa-air-r3a-gels-ok-p))
                   (cons "crf" (xa-be-x64-vpack-r24-r18rf-selftest))
-                  (cons "pwf-ro-callu" (xa-air-r3a-pwf-ro-callu-ok-p)))))
-    (if (and (cdr (nth 0 rs)) (cdr (nth 1 rs)) (cdr (nth 2 rs)) (cdr (nth 3 rs))
-             (cdr (nth 4 rs)) (cdr (nth 5 rs)) (cdr (nth 6 rs)) (cdr (nth 7 rs)))
+                  (cons "pwf-ro-callu" (xa-air-r3a-pwf-ro-callu-ok-p))
+                  (cons "r4q" (xa-air-r4-queens-ok-p))
+                  (cons "r4h" (xa-air-r4-havlak-ok-p)))))
+    (if (and (eq (cdr (nth 0 rs)) t) (eq (cdr (nth 1 rs)) t) (eq (cdr (nth 2 rs)) t) (eq (cdr (nth 3 rs)) t)
+             (eq (cdr (nth 4 rs)) t) (eq (cdr (nth 5 rs)) t) (eq (cdr (nth 6 rs)) t) (eq (cdr (nth 7 rs)) t)
+             (eq (cdr (nth 8 rs)) t) (eq (cdr (nth 9 rs)) t))
       t rs)))
-
 
