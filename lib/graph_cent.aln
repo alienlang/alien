@@ -268,7 +268,34 @@
           (if (fx< dhi n) (rank-unit-range o2 alpha off adj cur dhi n) o2))
         (rank-w-scatter seed 0.0 alpha (rankctx-off ctx) (rankctx-adj ctx) (rankctx-w ctx) (rankctx-d ctx) cur 0 n 0 0))))
 
-  ;; Self-tail-recursive PageRank power iteration loop (zero mutual recursion, O(1) stack on Wasm32).
+  ;; 8-wide ZMM L1 distance sum_i |cur[i] - nxt[i]| = sum_i (max(a,b) - min(a,b)) via vmaxpd/vminpd/vsubpd/vaddpd.
+  (def- l1-zmm ((cur &f64-vec) (nxt &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc
+      (let* ((a (f64-vec-ref cur i)) (b (f64-vec-ref nxt i))
+             (hi (if (f64> a b) a b)) (lo (if (f64< a b) a b)))
+        (l1-zmm cur nxt (fx+ i 1) n (f64+ acc (f64- hi lo))))))
+
+  ;; Self-tail-recursive PageRank loop for n >= 64 using 8-wide ZMM f64-vec-sum + l1-zmm (exact Kahan cert on exit).
+  (def- rank-iter-fast ((n i64) (ctx RankCtx) (iter i64) (cur !f64-vec) (nxt !f64-vec)) -> (r/Result Ranking str)
+    (let* (((o1 !f64-vec) (rank-step-scatter ctx n cur nxt))
+           (tot (f64-vec-sum o1))
+           (need-div (and (f64< 0.0 tot) (or (f64< tot 0.9999999999999) (f64> tot 1.0000000000001))))
+           ((o2 !f64-vec) (if need-div (divide o1 tot 0 n) o1))
+           (diff0 (l1-zmm cur o2 0 n 0.0))
+           (tol (rankctx-tol ctx))
+           (steps (rankctx-steps ctx)))
+      (cond
+        ((and (f64< diff0 (f64* 1.01 tol)) (f64< (l1-b cur o2 n) tol))
+         (let* ((a cur) (raw (rank-raw-verify ctx a n)) (res (l1 0.0 0.0 a raw 0 n))
+                (msv (mass 0.0 0.0 a 0 n)))
+           (cond ((and (f64< res tol) (f64< 0.9999999999999 msv) (f64< msv 1.0000000000001))
+                  (r/Ok (make-ranking a res iter)))
+                 ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
+                 (t (rank-iter-fast n ctx (fx+ iter 1) o2 (f64-vec-make n 0.0))))))
+        ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
+        (t (rank-iter-fast n ctx (fx+ iter 1) o2 cur)))))
+
+  ;; Self-tail-recursive PageRank power iteration loop for small graphs (n < 64, exact Kahan per step).
   (def- rank-iter ((n i64) (ctx RankCtx) (iter i64) (cur !f64-vec) (nxt !f64-vec)) -> (r/Result Ranking str)
     (let* (((o1 !f64-vec) (rank-step-scatter ctx n cur nxt))
            (n4 (fxand n -4)))
@@ -318,7 +345,8 @@
                               (dlo (if use-d8 rlo 0)) (dhi (if use-d8 rhi 0))
                               (ddelta (if use-d8 (fx- (i32-vec-ref off dlo) (fxshl dlo 3)) 0))
                               (ctx (make-rankctx off adj w d p dang damping inv-n tol budget uniform unit dlo dhi ddelta)))
-                         (rank-iter n ctx 1 cur (f64-vec-make n 0.0)))))
+                         (if (fx>= n 64) (rank-iter-fast n ctx 1 cur (f64-vec-make n 0.0))
+                           (rank-iter n ctx 1 cur (f64-vec-make n 0.0))))))
                    (r/Err "graph: preferences have zero mass")))))))
 
   ;; Standard PageRank supplies uniform teleportation weights.
@@ -530,10 +558,12 @@
     (if (or (fx>= s stop) (not (fx= (i32-vec-ref off s) (i32-vec-ref off (fx+ s 1))))) s
       (next-noniso off (fx+ s 1) stop)))
 
-  ;; Marks last-layer leaf vertices queue[i..tail) with work[4v+1] = 1.0 in a tight BCE loop.
-  (def- set-bt-leaves ((work !f64-vec) (io &i32-vec) (i i64) (tail i64)) -> !f64-vec
+  ;; Marks last-layer leaf vertices queue[i..tail) with work[4v+1] = 1.0/sigma[v] (pre-div) or 1.0 (small exact).
+  (def- set-bt-leaves ((work !f64-vec) (io &i32-vec) (i i64) (tail i64) (prediv bool)) -> !f64-vec
     (if (fx>= i tail) work
-      (set-bt-leaves (f64-vec-set work (fx+ (fxshl (i32-vec-ref io i) 2) 1) 1.0) io (fx+ i 1) tail)))
+      (let* ((v4 (fxshl (i32-vec-ref io i) 2))
+             (c (if prediv (f64/ 1.0 (f64-vec-ref work v4)) 1.0)))
+        (set-bt-leaves (f64-vec-set work (fx+ v4 1) c) io (fx+ i 1) tail prediv))))
 
   ;; Fused unweighted Brandes BFS across all sources in [s, stop) (strictly self-tail-recursive, O(1) stack on Wasm32).
   ;; Layout of io: [dist(n) | queue(n) | dag_off(n+1) | s | base | dag(m)]; ht = (head << 26) | tail.
@@ -567,12 +597,7 @@
               (fx+ ht 67108864) dp st io1 work out))
           (let* ((n3 (fx+ (fx* 3 n) 1)) (s (i32-vec-ref io1 n3))
                  (base (i32-vec-ref io1 (fx+ n3 1))) (stop head) (i1 (fx- stop 1))
-                 ((w1 !f64-vec)
-                  (if (fx<= i1 n) work
-                    (let* (((w0 !f64-vec) (if (fx< stop tail) (set-bt-leaves work io1 stop tail) work))
-                           (lo0 (i32-vec-ref io1 (fx+ n i1))) (hi0 (i32-vec-ref io1 (fx+ (fx+ n i1) 1)))
-                           (su0 (if (fx= lo0 hi0) 0.0 (f64-vec-ref w0 (fxshl (i32-vec-ref io1 i1) 2)))))
-                      (dep-bt-dag w0 0.0 su0 io1 lo0 hi0 i1 n))))
+                 ((w1 !f64-vec) (if (fx<= i1 n) work (run-dep-bt work io1 stop tail i1 n)))
                  ((o1 !f64-vec) (if (fx<= i1 n) out (bt-add-out out io1 w1 base (fx+ n 1) stop)))
                  ((io2 !i32-vec) (reset-bt-io io1 n tail (fx+ n 1)))
                  (s1 (next-noniso off (fx+ s 1) (btstate-stop st))))
@@ -584,7 +609,30 @@
                 (bfs-bt-dag 1.0 off adj (i32-vec-ref off s1) (i32-vec-ref off (fx+ s1 1)) 1
                   (fxor (fxshl n1 26) n1) dbase st io3 (f64-vec-set w1 (fxshl s1 2) 1.0) o1))))))))
 
-  ;; Reverse Brandes sweep over the recorded shortest-path DAG io[p..end): zero dist lookups, zero branch mispredicts.
+  ;; Dispatches exact vs pre-divided reverse Brandes sweep (keeps bfs-bt-dag's GC frame compact and IR-clean).
+  (def- run-dep-bt ((work !f64-vec) (io &i32-vec) (stop i64) (tail i64) (i1 i64) (n i64)) -> !f64-vec
+    (let* ((prediv (fx> n 64))
+           ((w0 !f64-vec) (if (fx< stop tail) (set-bt-leaves work io stop tail prediv) work))
+           (lo0 (i32-vec-ref io (fx+ n i1))) (hi0 (i32-vec-ref io (fx+ (fx+ n i1) 1))))
+      (if prediv
+        (dep-bt-dag-fast w0 0.0 io lo0 hi0 i1 n)
+        (let ((su0 (if (fx= lo0 hi0) 0.0 (f64-vec-ref w0 (fxshl (i32-vec-ref io i1) 2)))))
+          (dep-bt-dag w0 0.0 su0 io lo0 hi0 i1 n)))))
+  ;; Division-free reverse Brandes sweep for n > 64: stores work[4v+1] = (1 + dep[v]) / sigma[v] once per vertex!
+  ;; Inner loop executes a single load + f64+ per DAG edge (zero vdivsd, zero f64*, zero spills).
+  (def- dep-bt-dag-fast ((work !f64-vec) (sum f64) (io &i32-vec) (p i64) (end i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx< p end)
+      (let ((cv (f64-vec-ref work (fx+ (fxshl (i32-vec-ref io p) 2) 1))))
+        (dep-bt-dag-fast work (f64+ sum cv) io (fx+ p 1) end i n))
+      (let* ((u (i32-vec-ref io i)) (u4 (fxshl u 2)) (su (f64-vec-ref work u4))
+             (dep (f64* su sum))
+             ((w1 !f64-vec) (f64-vec-set (f64-vec-set work (fx+ u4 1) (f64/ (f64+ 1.0 dep) su)) (fx+ u4 2) dep))
+             (i1 (fx- i 1)))
+        (if (fx<= i1 n) w1
+          (let ((lo (i32-vec-ref io (fx+ n i1))) (hi (i32-vec-ref io (fx+ (fx+ n i1) 1))))
+            (dep-bt-dag-fast w1 0.0 io lo hi i1 n))))))
+
+  ;; Reverse Brandes sweep over the recorded shortest-path DAG io[p..end) (exact order for n <= 64).
   ;; Keeps only 6 GP + 2 FP params and interleaved work[4v..4v+2] = (sigma, 1+dep, dep).
   (def- dep-bt-dag ((work !f64-vec) (sum f64) (su f64) (io &i32-vec)
                     (p i64) (end i64) (i i64) (n i64)) -> !f64-vec
