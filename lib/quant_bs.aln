@@ -731,10 +731,9 @@
                          next (f64- 0.0 next))
                        0.0 0.0)))
             ((and (fin-v next) (not (f64> adiff (f64* 1e-15 next))))
-             (let ((tol (if near (f64+ (f64* 1e-10 target) (f64* 1e-14 a)) (f64* 1e-11 target))))
-               (values (if (and (f64> next 0.0)
-                                (not (f64> (fabs-v f) tol))
-                                (not (f64> (fabs-v (f64* vega diff)) tol)))
+             (let ((tol (if near (f64+ (f64* 1e-10 target) (f64* 1e-14 a)) (f64* 1e-11 target)))
+                   (vd (f64* vega diff)))
+               (values (if (and (f64> next 0.0) (fin-v vd) (not (f64> (fabs-v f) tol)) (not (f64> (fabs-v vd) tol)))
                          next (f64- 0.0 next))
                        0.0 0.0)))
             ((or (not (fin-v next)) (and unbr (fx>= n 4)))
@@ -750,12 +749,12 @@
       ((fin-v sol) (check-iv call a b lnfk rt target (f64- 0.0 sol)))
       ((f64> hi 1e100)
        (let ((g0 (if (f64> lo 0.0) lo 1e-300)))
-         (expand-and-solve call a b lnfk rt target g0 (residual-raw call a b lnfk rt target g0) g0 (f64* 2.0 g0))))
+         (expand-and-solve call a b lnfk rt target g0 g0 (f64* 2.0 g0))))
       (t (check-iv call a b lnfk rt target (brent-from-raw call a b lnfk rt target lo hi)))))
 
   ;; Doubles hi until residual(hi) > 0 (or 2^14 cap), then enters halley-raw on the verified bracket.
   (def- expand-and-solve ((call bool) (a f64) (b f64) (lnfk f64) (rt f64) (target f64)
-                          (g f64) (fg f64) (lo f64) (hi f64)) -> (res/Result f64 str)
+                          (g f64) (lo f64) (hi f64)) -> (res/Result f64 str)
     (let ((fhi (residual-raw call a b lnfk rt target hi)))
       (cond
         ((f64> fhi 0.0)
@@ -763,7 +762,7 @@
            (bind (sol bl bh) (halley-raw call 0 a b lnfk rt target start lo hi)
              (finish-halley call a b lnfk rt target sol bl bh))))
         ((f64> hi 16384.0) (res/Err "bs-implied-vol: volatility above 16384"))
-        (t (expand-and-solve call a b lnfk rt target g fg hi (f64* 2.0 hi))))))
+        (t (expand-and-solve call a b lnfk rt target g hi (f64* 2.0 hi))))))
 
   ;; Verifies finiteness, positivity and repricing of a converged implied volatility.
   (def- check-iv ((call bool) (a f64) (b f64) (lnfk f64) (rt f64) (target f64) (sigma f64)) -> (res/Result f64 str)
@@ -774,20 +773,17 @@
       (t
        (res/Err "bs-implied-vol: the solution does not reprice the target accurately"))))
 
-  ;; Solves an in-band price via Corrado-Miller initial guess + unified safeguarded Halley loop (zero duplicated step-0 code).
+  ;; Solves an in-band price via Corrado-Miller initial guess + safeguarded Householder-3/Halley loop (scale-safe on [1e-308, 1e308]).
   (def- solve-iv ((call bool) (a f64) (b f64) (lnfk f64) (rt f64) (target f64) (tau f64)) -> (res/Result f64 str)
-    (let* ((d (f64- a b))
-           (cpx (if call target (f64+ target d)))
-           (y (f64- cpx (f64* 0.5 d)))
+    (let* ((d (f64- a b)) (y (f64- (if call target (f64+ target d)) (f64* 0.5 d)))
            (disc (f64- (f64* y y) (f64* (f64* d d) 0.3183098861837907)))
-           (tv (f64- target (let ((df (if call (f64- a b) (f64- b a)))) (fmax-v df 0.0))))
-           (x (fabs-v lnfk))
+           (tv (f64- target (let ((df (if call d (f64- b a)))) (fmax-v df 0.0)))) (x (fabs-v lnfk))
            (g0
              (cond
-               ((and (f64> tv (f64* 1e-3 (f64+ a b))) (f64> y 0.0) (not (f64< disc 0.0)) (f64< x 1.0))
+               ((and (f64> tv (f64* 1e-3 (f64+ a b))) (f64> y 1e-150) (fin-v disc) (not (f64< disc 0.0)) (f64< x 1.0))
                 (f64/ (f64* (f64/ 2.5066282746310002 (f64+ a b)) (f64+ y (f64sqrt disc))) rt))
                ((f64> x 1e-12) (f64sqrt (f64/ (f64* 2.0 x) tau)))
-               (t (f64/ target (f64* (f64* 0.3989422804014327 a) rt)))))
+               (t (f64/ (f64/ target (f64* 0.3989422804014327 a)) rt))))
            (g (clamp-v g0 1e-300 10.0)))
       (bind (sol bl bh) (halley-raw call 0 a b lnfk rt target g 0.0 1e200)
         (finish-halley call a b lnfk rt target sol bl bh))))
