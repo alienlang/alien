@@ -1,0 +1,135 @@
+;;; lib/touch_kit/icons.aln -- Cross-platform 27-icon catalog emitting icon:<name> on AM_PROP_ASSET_ID.
+;;; 100% pure (--strict-types --caps none), imports touch.proto_ids and touch.ui only.
+
+(module touch_kit.icons
+  (import touch.proto_ids :as p)
+  (import touch.ui :as ui)
+  (export IconId
+          IconAlbums IconBookmark IconCamera IconExpand IconFeed IconHeart IconHeartFill
+          IconMoon IconPin IconRefresh IconShare IconSparkles IconStudio IconSun IconVerified IconWorlds
+          IconAdd IconAlbumsFill IconBell IconBookmarkFill IconComment IconHome IconHomeFill
+          IconMore IconSearch IconSend IconWorldsFill
+          icon-name icon-asset-id icon-tier icon-name-valid?
+          icon-tier-a-names icon-tier-b-names icon-all-names
+          kit-icon kit-icon-by-name)
+
+  ;; Closed catalog of the 27 cross-platform AlienTouch vector icons (16 Tier A + 11 Tier B).
+  (data IconId
+    (IconAlbums)
+    (IconBookmark)
+    (IconCamera)
+    (IconExpand)
+    (IconFeed)
+    (IconHeart)
+    (IconHeartFill)
+    (IconMoon)
+    (IconPin)
+    (IconRefresh)
+    (IconShare)
+    (IconSparkles)
+    (IconStudio)
+    (IconSun)
+    (IconVerified)
+    (IconWorlds)
+    (IconAdd)
+    (IconAlbumsFill)
+    (IconBell)
+    (IconBookmarkFill)
+    (IconComment)
+    (IconHome)
+    (IconHomeFill)
+    (IconMore)
+    (IconSearch)
+    (IconSend)
+    (IconWorldsFill))
+
+  ;; Return the canonical icon token name without the "icon:" prefix.
+  (def icon-name ((id IconId)) -> str
+    (match id
+      ((IconAlbums) "albums")
+      ((IconBookmark) "bookmark")
+      ((IconCamera) "camera")
+      ((IconExpand) "expand")
+      ((IconFeed) "feed")
+      ((IconHeart) "heart")
+      ((IconHeartFill) "heart.fill")
+      ((IconMoon) "moon")
+      ((IconPin) "pin")
+      ((IconRefresh) "refresh")
+      ((IconShare) "share")
+      ((IconSparkles) "sparkles")
+      ((IconStudio) "studio")
+      ((IconSun) "sun")
+      ((IconVerified) "verified")
+      ((IconWorlds) "worlds")
+      ((IconAdd) "add")
+      ((IconAlbumsFill) "albums.fill")
+      ((IconBell) "bell")
+      ((IconBookmarkFill) "bookmark.fill")
+      ((IconComment) "comment")
+      ((IconHome) "home")
+      ((IconHomeFill) "home.fill")
+      ((IconMore) "more")
+      ((IconSearch) "search")
+      ((IconSend) "send")
+      ((IconWorldsFill) "worlds.fill")))
+
+  ;; Return the wire AM_PROP_ASSET_ID value ("icon:<name>") for id.
+  (def icon-asset-id ((id IconId)) -> str
+    (cat "icon:" (icon-name id)))
+
+  ;; Return 1 for Tier A icons (shipped on both iOS and Android SDK) or 2 for Tier B icons.
+  (def icon-tier ((id IconId)) -> i64
+    (match id
+      ((IconAdd) 2)
+      ((IconAlbumsFill) 2)
+      ((IconBell) 2)
+      ((IconBookmarkFill) 2)
+      ((IconComment) 2)
+      ((IconHome) 2)
+      ((IconHomeFill) 2)
+      ((IconMore) 2)
+      ((IconSearch) 2)
+      ((IconSend) 2)
+      ((IconWorldsFill) 2)
+      (_ 1)))
+
+  ;; Return the 16 Tier A icon names supported natively by both iOS and Android stock hosts.
+  (def icon-tier-a-names () -> (list str)
+    (list "albums" "bookmark" "camera" "expand" "feed" "heart" "heart.fill" "moon"
+          "pin" "refresh" "share" "sparkles" "studio" "sun" "verified" "worlds"))
+
+  ;; Return the 11 Tier B icon names backed by iOS stock and ext/touch_kit/{android,web}.
+  (def icon-tier-b-names () -> (list str)
+    (list "add" "albums.fill" "bell" "bookmark.fill" "comment" "home" "home.fill"
+          "more" "search" "send" "worlds.fill"))
+
+  ;; Return all 27 canonical icon names in Tier A then Tier B order.
+  (def icon-all-names () -> (list str)
+    (append (icon-tier-a-names) (icon-tier-b-names)))
+
+  ;; Return true iff raw name matches one of the 27 cataloged icon tokens.
+  (def- in-str-list? ((s str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal s (car xs)) t)
+      (t (in-str-list? s (cdr xs)))))
+
+  ;; Return true iff name is one of the exact 27 supported AlienTouch Kit icons.
+  (def icon-name-valid? ((name str)) -> bool
+    (or (in-str-list? name (icon-tier-a-names))
+        (in-str-list? name (icon-tier-b-names))))
+
+  ;; Build an AM_VIEW_IMAGE icon node carrying "icon:<name>" on AM_PROP_ASSET_ID.
+  (def kit-icon-by-name ((key i64) (name str) (size-q4 i64) (tint-rgba i64) (a11y-label str)) -> ui/VNode
+    (let* ((safe-sz (p/am-clamp-i64 size-q4 16 (p/AM-Q4-COORD-MAX)))
+           (st (ui/style-with-size (ui/default-style) safe-sz safe-sz))
+           (asset (cat "icon:" (if (icon-name-valid? name) name "sparkles")))
+           (n0 (ui/vnode-set-i32 (ui/v-image key st asset) (p/AM-PROP-FG-RGBA) tint-rgba)))
+      (if (fx> (len a11y-label) 0)
+        (ui/vnode-set-str n0 (p/AM-PROP-A11Y-LABEL) a11y-label)
+        n0)))
+
+  ;; Build a typed AM_VIEW_IMAGE icon node from IconId id.
+  (def kit-icon ((key i64) (id IconId) (size-q4 i64) (tint-rgba i64) (a11y-label str)) -> ui/VNode
+    (kit-icon-by-name key (icon-name id) size-q4 tint-rgba a11y-label)))

@@ -1,0 +1,124 @@
+;;; lib/touch_kit/mob/tk_media.aln -- Self-contained MIR-Mob async image, avatar, media card, and zoomable image.
+
+;; Compositor zoom/pan transform state for pinch-zoomable images.
+(struct TkZoomState (scale-q8 i64) (tx-q4 i64) (ty-q4 i64) (min-scale-q8 i64) (max-scale-q8 i64))
+
+;; Zero-allocation 10-way constant-literal str-eq matcher for image URI character classification.
+(def- tk-md-eq10? ((c str) (a str) (b str) (d str) (e str) (f str) (g str) (h str) (i str) (j str) (k str)) -> bool
+  (cond ((str-eq c a) t) ((str-eq c b) t) ((str-eq c d) t) ((str-eq c e) t) ((str-eq c f) t)
+        ((str-eq c g) t) ((str-eq c h) t) ((str-eq c i) t) ((str-eq c j) t) (t (str-eq c k))))
+;; Zero-allocation image URI byte classifier: 1=[2-7], 2=0189, 3=[a-f], 4=[g-z], 5='_', 6=[A-F], 7=[G-Z]+path-punct, 0=other.
+(def- tk-md-cls ((c str)) -> i64
+  (cond
+    ((let ((f "f")) (tk-md-eq10? c "e" "a" "c" "d" "b" f f f f f)) 3)
+    ((tk-md-eq10? c "t" "i" "o" "n" "s" "r" "l" "u" "h" "m") 4)
+    ((tk-md-eq10? c "p" "g" "w" "y" "v" "k" "x" "j" "q" "z") 4)
+    ((let ((d "7")) (tk-md-eq10? c "2" "3" "4" "5" "6" d d d d d)) 1)
+    ((let ((d "9")) (tk-md-eq10? c "0" "1" "8" d d d d d d d)) 2)
+    ((str-eq c "_") 5)
+    ((let ((f "F")) (tk-md-eq10? c "A" "E" "C" "D" "B" f f f f f)) 6)
+    ((tk-md-eq10? c "/" "." "-" ":" "=" "&" "+" "," ";" "@") 7)
+    ((tk-md-eq10? c "I" "O" "U" "T" "S" "R" "N" "L" "M" "P") 7)
+    ((tk-md-eq10? c "G" "H" "W" "Y" "V" "K" "X" "J" "Q" "Z") 7)
+    ((let ((t0 "~")) (tk-md-eq10? c t0 "!" "$" "'" "(" ")" "*" t0 t0 t0)) 7)
+    (t 0)))
+
+;; Shared byte-slice wrapper keeping inline Wasm32 str-slice-bytes lowering to one site.
+(def- tk-md-sl ((s str) (a i64) (b i64)) -> str (str-slice-bytes s a b))
+;; Return true iff 1-byte string c is an ASCII hexadecimal digit [0-9A-Fa-f].
+(def- tk-md-hex? ((c str)) -> bool (let ((k (tk-md-cls c))) (or (and (>= k 1) (<= k 3)) (= k 6))))
+
+;; Validate bundle:// identifier matching [a-z0-9_]{1,64} in O(1) call stack.
+(def- tk-md-bnd? ((s str) (i i64) (n i64)) -> bool
+  (if (>= i n) t
+    (let* ((i1 (+ i 1)) (k (tk-md-cls (tk-md-sl s i i1))))
+      (if (and (>= k 1) (<= k 5)) (tk-md-bnd? s i1 n) false))))
+
+;; Validate https:// image path tail (forbids query/fragment, dot-segments, and non-printable/traversal %HH escapes).
+(def- tk-md-tail? ((s str) (i i64) (n i64) (prev-sl bool)) -> bool
+  (if (>= i n) t
+    (let* ((i1 (+ i 1)) (c (tk-md-sl s i i1)) (k (tk-md-cls c)))
+      (cond
+        ((str-eq c "%")
+         (let ((i2 (+ i 2)) (i3 (+ i 3)))
+           (if (and (< i2 n) (= (tk-md-cls (tk-md-sl s i1 i2)) 1) (tk-md-hex? (tk-md-sl s i2 i3))
+                    (not (let ((df "7F")) (tk-md-eq10? (tk-md-sl s i1 i3) "2e" "2E" "2f" "2F" "5c" "5C" "7f" df df df))))
+             (tk-md-tail? s i3 n false) false)))
+        ((str-eq c ".")
+         (let ((nxt (if (< i1 n) (tk-md-sl s i1 (+ i 2)) "")))
+           (if (or (str-eq nxt ".") (and prev-sl (or (str-eq nxt "") (str-eq nxt "/")))) false
+             (tk-md-tail? s i1 n false))))
+        ((> k 0) (tk-md-tail? s i1 n (str-eq c "/")))
+        (t false)))))
+
+;; Validate strict lowercase https:// LDH host (>=2 labels, TLD [a-z], no xn-- A-labels, <= 253 B) and hand off path tail.
+(def- tk-md-host? ((s str) (i i64) (n i64) (dots i64) (lbl i64) (tld bool) (hy bool)) -> bool
+  (let ((done (and (> lbl 0) (> dots 0) tld (not hy) (<= (- i 8) 253))))
+    (if (>= i n) done
+      (let* ((i1 (+ i 1)) (c (tk-md-sl s i i1)) (k (tk-md-cls c)))
+        (cond ((and (= lbl 0) (<= (+ i 4) n) (str-eq (tk-md-sl s i (+ i 4)) "xn--")) false)
+              ((str-eq c "/") (and done (tk-md-tail? s i1 n t)))
+              ((str-eq c ".") (and (> lbl 0) (not hy) (tk-md-host? s i1 n (+ dots 1) 0 false false)))
+              ((and (>= k 1) (<= k 4)) (and (< lbl 63) (tk-md-host? s i1 n dots (+ lbl 1) (if (= lbl 0) (>= k 3) tld) false)))
+              ((and (> lbl 0) (< lbl 63) (str-eq c "-")) (tk-md-host? s i1 n dots (+ lbl 1) tld t))
+              (t false))))))
+
+;; Length-first ASCII check for bundle://[a-z0-9_]{1,64} or strict https:// image URIs (parity with kernel.aln).
+(def tk-image-uri-ok? ((uri str)) -> bool
+  (let ((n (str-byte-len uri)))
+    (cond
+      ((or (< n 10) (> n 512) (not (= n (str-codepoints uri)))) false)
+      ((and (<= n 73) (str-eq (tk-md-sl uri 0 9) "bundle://")) (tk-md-bnd? uri 9 n))
+      ((and (>= n 11) (str-eq (tk-md-sl uri 0 8) "https://")) (tk-md-host? uri 8 n 0 0 false false))
+      (t false))))
+
+;; Compact style helper shared by tk-async-image, tk-avatar, tk-media-card, and tk-zoomable-image.
+(def- tk-md-st ((w i64) (h i64) (p i64) (g i64) (al i64) (ju i64)) -> Style
+  (make-style w h 0 536870911 0 536870911 p p p p g 0 1 -1 al ju 255))
+
+;; Return non-empty placeholder icon asset ID or default "icon:sparkles".
+(def- tk-md-ph ((placeholder str)) -> str (if (> (str-byte-len placeholder) 0) placeholder "icon:sparkles"))
+;; Build AM_PROP_IMAGE_URI (106) when valid or fallback AM_PROP_ASSET_ID (102) placeholder prop.
+(def- tk-md-src ((uri str) (ph str)) -> (pair i64 str) (if (tk-image-uri-ok? uri) (make-prop 106 uri) (make-prop 102 ph)))
+
+;; Build a safe AM_VIEW_IMAGE emitting AM_PROP_IMAGE_URI (106) without clobbering it with icon:* in prop 102.
+(def tk-async-image ((key i64) (w-q4 i64) (h-q4 i64) (uri str) (placeholder str) (fit i64)) -> VNode
+  (let ((ph (tk-md-ph placeholder)))
+    (v-node 7 key (vec (make-prop 12 1) (make-prop 18 (mob-clamp fit 0 2)) (tk-md-src uri ph) (make-prop 107 ph))
+            nil nil (tk-md-st w-q4 h-q4 0 0 0 0) nil)))
+
+;; Build a circular avatar as plain AM_VIEW_IMAGE (prop 106 without icon:* prop 102) or AM_VIEW_BOX.
+(def tk-avatar ((key i64) (uri str) (initials str) (size-q4 i64) (bg i64) (fg i64)) -> VNode
+  (let* ((sz (mob-clamp size-q4 256 536870911)) (rad (/ sz 2)) (st (tk-md-st sz sz 0 0 1 1)))
+    (if (tk-image-uri-ok? uri)
+      (v-node 7 key (vec (make-prop 5 rad) (make-prop 12 1) (make-prop 18 1)
+                         (make-prop 106 uri) (make-prop 107 "icon:sparkles"))
+              nil nil st nil)
+      (v-node 0 key (vec (make-prop 1 bg) (make-prop 5 rad) (make-prop 12 1)) nil
+              (vec (v-node 4 (+ key 1)
+                           (vec (make-prop 2 fg) (make-prop 4 700) (make-prop 100 initials))
+                           nil nil (default-style) nil))
+              st nil))))
+
+;; Build a themed media card carrying chrome:card and optional AM_EV_TAP binding.
+(def tk-media-card ((key i64) (card-bg i64) (bdr i64) (fg i64) (img VNode) (title str) (tap-hid i64)) -> VNode
+  (v-node 1 key (vec (make-prop 1 card-bg) (make-prop 5 192) (make-prop 6 16)
+                     (make-prop 7 bdr) (make-prop 104 "chrome:card"))
+          (if (= tap-hid 0) nil (vec (make-bind 2 tap-hid)))
+          (vec img (v-node 4 (+ key 1)
+                           (vec (make-prop 2 fg) (make-prop 3 288) (make-prop 4 700) (make-prop 100 title))
+                           nil nil (default-style) nil))
+          (tk-md-st -1 -1 256 128 3 0) nil))
+
+;; Build a pinch-zoomable async image applying TkZoomState transforms without clobbering prop 106 with prop 102.
+(def tk-zoomable-image ((key i64) (w-q4 i64) (h-q4 i64) (uri str) (placeholder str)
+                        (zs TkZoomState) (pinch-hid i64) (dtap-hid i64)) -> VNode
+  (let* ((ph (tk-md-ph placeholder))
+         (sc (mob-clamp (TkZoomState-scale-q8 zs) (TkZoomState-min-scale-q8 zs) (TkZoomState-max-scale-q8 zs)))
+         (props (vec (make-prop 12 1) (make-prop 23 sc)
+                     (make-prop 24 (TkZoomState-tx-q4 zs)) (make-prop 25 (TkZoomState-ty-q4 zs))
+                     (tk-md-src uri ph) (make-prop 107 ph)))
+         (p0 (not (= pinch-hid 0))) (d0 (not (= dtap-hid 0)))
+         (binds (cond ((and p0 d0) (vec (make-bind 15 pinch-hid) (make-bind 17 dtap-hid)))
+                      (p0 (vec (make-bind 15 pinch-hid))) (d0 (vec (make-bind 17 dtap-hid))) (t nil))))
+    (v-node 7 key props binds nil (tk-md-st w-q4 h-q4 0 0 0 0) nil)))

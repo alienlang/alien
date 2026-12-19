@@ -1,0 +1,95 @@
+;;; lib/touch_kit/mob/tk_theme.aln -- Self-contained MIR-Mob theme tokens and verified chrome builders.
+
+;; Packed semantic theme tokens for MIR-Mob apps (RGBA u32 colors and Q4 spacing/radii).
+(struct TkTheme
+  (is-dark bool) (high-contrast bool)
+  (bg i64) (surface i64) (card i64) (chip i64) (fg i64) (fg-muted i64)
+  (accent i64) (accent-fg i64) (danger i64) (danger-fg i64) (border i64))
+
+;; Pack 8-bit RGBA channels into u32 0xRRGGBBAA.
+(def tk-rgba ((r i64) (g i64) (b i64) (a i64)) -> i64
+  (bit-or (mob-shl (bit-and r 255) 24)
+    (bit-or (mob-shl (bit-and g 255) 16) (bit-or (mob-shl (bit-and b 255) 8) (bit-and a 255)))))
+
+;; Shared TkTheme constructor keeping 13-field struct slot emission in one function.
+(def- tk-mk-th ((d bool) (hc bool) (bg i64) (sf i64) (cd i64) (ch i64) (fg i64)
+                (fm i64) (ac i64) (af i64) (dg i64) (df i64) (bd i64)) -> TkTheme
+  (make-TkTheme d hc bg sf cd ch fg fm ac af dg df bd))
+
+;; Light WCAG AA theme tokens matching touch_kit.theme/theme-light.
+(def tk-theme-light () -> TkTheme
+  (tk-mk-th false false
+    4177198335 4294967295 4294967295 3806916863 253176575 1196780031
+    491706623 4294967295 3105627391 4294967295 3419791871))
+
+;; Dark WCAG AA theme tokens matching touch_kit.theme/theme-dark.
+(def tk-theme-dark () -> TkTheme
+  (tk-mk-th t false
+    185671935 286795775 506018815 859919871 4177198335 3419791871
+    1621490431 185671935 4168184319 185671935 1196780031))
+
+;; High-contrast light WCAG AAA theme tokens matching touch_kit.theme/theme-high-contrast-light.
+(def tk-theme-hc-light () -> TkTheme
+  (tk-mk-th false t
+    4294967295 4294967295 4294967295 4059429375 255 506018815
+    3381759 4294967295 2566914303 4294967295 253176575))
+
+;; High-contrast dark WCAG AAA theme tokens matching touch_kit.theme/theme-high-contrast-dark.
+(def tk-theme-hc-dark () -> TkTheme
+  (tk-mk-th t t
+    255 255 168762111 506018815 4294967295 3806916863
+    2479226367 255 4238714367 255 3806916863))
+
+;; Verify role is one of the exact 11 verified chrome:* roles.
+(def- tk-th-mem? ((s str) (tbl str) (i i64) (n i64) (st i64)) -> bool
+  (cond
+    ((>= i n) false)
+    ((str-eq (str-slice-bytes tbl i (+ i 1)) "|")
+     (if (and (< st i) (str-eq s (str-slice-bytes tbl st i))) t (tk-th-mem? s tbl (+ i 1) n (+ i 1))))
+    (t (tk-th-mem? s tbl (+ i 1) n st))))
+;; Return true iff role matches one of the 11 verified AlienTouch chrome:* roles.
+(def tk-chrome-valid? ((role str)) -> bool
+  (let ((n (str-byte-len role)))
+    (and (> n 0) (<= n 24) (= n (str-codepoints role))
+      (tk-th-mem? role "|chrome:root|chrome:nav|chrome:tabbar|chrome:tab_active|chrome:card|chrome:chip|chrome:chip_active|chrome:action_btn|chrome:fab|chrome:glass_pill|chrome:heart_burst|" 1 165 1))))
+
+;; Compact style helper shared across themed containers.
+(def- tk-th-st ((h i64) (pv i64) (ph i64) (g i64) (gr i64) (al i64) (ju i64)) -> Style
+  (make-style -1 h 0 536870911 0 536870911 pv ph pv ph g gr 1 -1 al ju 255))
+
+;; Build the root VSTACK carrying chrome:root and canvas background.
+(def tk-root-box ((key i64) (th TkTheme) (children (vec VNode))) -> VNode
+  (v-node 1 key (vec (make-prop 1 (TkTheme-bg th)) (make-prop 12 1) (make-prop 104 "chrome:root"))
+          nil children (tk-th-st -1 0 0 0 1 3 0) nil))
+
+;; Build an elevated themed card carrying chrome:card.
+(def tk-card ((key i64) (th TkTheme) (children (vec VNode))) -> VNode
+  (v-node 1 key (vec (make-prop 1 (TkTheme-card th)) (make-prop 5 192) (make-prop 6 16)
+                     (make-prop 7 (TkTheme-border th)) (make-prop 104 "chrome:card"))
+          nil children (tk-th-st -1 256 256 128 0 3 0) nil))
+
+;; Build a 1 pt hairline divider as a plain AM_VIEW_BOX with zero chrome:* role.
+(def tk-divider ((key i64) (th TkTheme)) -> VNode
+  (v-node 0 key (vec (make-prop 1 (TkTheme-border th))) nil nil (tk-th-st 16 0 0 0 0 3 0) nil))
+
+;; Build a status badge as a plain AM_VIEW_BOX with zero chrome:* role.
+(def tk-badge ((key i64) (th TkTheme) (label str) (danger bool)) -> VNode
+  (let ((bg (if danger (TkTheme-danger th) (TkTheme-accent th)))
+        (fg (if danger (TkTheme-danger-fg th) (TkTheme-accent-fg th))))
+    (v-node 0 key (vec (make-prop 1 bg) (make-prop 5 320)) nil
+            (vec (tk-text-styled (+ key 1) fg 192 700 label))
+            (tk-th-st -1 32 112 0 0 1 1) nil)))
+
+;; Shared themed text helper for title, body, caption, and custom styled text.
+(def tk-text-styled ((key i64) (fg i64) (sz i64) (wt i64) (txt str)) -> VNode
+  (v-node 4 key (vec (make-prop 2 fg) (make-prop 3 sz) (make-prop 4 wt) (make-prop 100 txt))
+          nil nil (default-style) nil))
+
+;; Build a themed title text node.
+(def tk-text-title ((key i64) (th TkTheme) (txt str)) -> VNode (tk-text-styled key (TkTheme-fg th) 320 700 txt))
+
+;; Build a themed body text node.
+(def tk-text-body ((key i64) (th TkTheme) (txt str)) -> VNode (tk-text-styled key (TkTheme-fg th) 240 400 txt))
+
+;; Build a themed muted caption text node.
+(def tk-text-caption ((key i64) (th TkTheme) (txt str)) -> VNode (tk-text-styled key (TkTheme-fg-muted th) 192 500 txt))

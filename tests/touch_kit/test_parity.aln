@@ -1,0 +1,568 @@
+#!/usr/bin/env alien-run
+;;; tests/touch_kit/test_parity.aln -- Full pure-substrate parity between standard lib/touch_kit/*.aln
+;;; and MIR-Mob lib/touch_kit/mob/tk_*.aln (scalar kernels including I_MOB_MIN/2^40, VNode shapes,
+;;; and AM_EFF_NATIVE wire bytes) PLUS Swift 6 / Kotlin Compose codegen smoke & reducer fixture checks.
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch.inc_compile :as inc)
+(import touch.aot_native_common :as nc)
+(import touch.aot_swift :as sw)
+(import touch.aot_kotlin :as kt)
+(import touch_kit.kernel :as k)
+(import touch_kit.theme :as th)
+(import touch_kit.icons :as ic)
+(import touch_kit.nav :as nav)
+(import touch_kit.sheet :as sheet)
+(import touch_kit.forms :as fm)
+(import touch_kit.list :as lst)
+(import touch_kit.device :as dev)
+(import touch_kit.bundle :as bun)
+
+;; Assert condition ok holds, printing a diagnostic failure line on mismatch.
+(def- chk ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] test_parity: " msg)) 1)))
+
+;; Load all 8 MIR-Mob kit fragments as (name . source) pairs.
+(def- load-mob-frags () -> (list (pair str str)) !fs-ro
+  (list (cons "tk_theme.aln" (read-file "lib/touch_kit/mob/tk_theme.aln"))
+        (cons "tk_icons.aln" (read-file "lib/touch_kit/mob/tk_icons.aln"))
+        (cons "tk_nav.aln" (read-file "lib/touch_kit/mob/tk_nav.aln"))
+        (cons "tk_sheet.aln" (read-file "lib/touch_kit/mob/tk_sheet.aln"))
+        (cons "tk_forms.aln" (read-file "lib/touch_kit/mob/tk_forms.aln"))
+        (cons "tk_list.aln" (read-file "lib/touch_kit/mob/tk_list.aln"))
+        (cons "tk_media.aln" (read-file "lib/touch_kit/mob/tk_media.aln"))
+        (cons "tk_device.aln" (read-file "lib/touch_kit/mob/tk_device.aln"))))
+
+;; Extract DeviceOk payload string or "" on error.
+(def- dev-pay ((r dev/DeviceResult)) -> str
+  (match r ((dev/DeviceOk ef) (ui/effect-payload ef)) ((dev/DeviceErr _ _ _) "")))
+
+;; Format collapse-step output fields as "consumer,h,f,def,disc,ho,fs".
+(def- fmt-std-step ((r k/CollapseStep)) -> str
+  (let ((ns (k/collapsestep-state r)))
+    (cat (str (k/collapsestep-consumer r)) "," (str (k/collapsestep-header-delta-q4 r)) ","
+         (str (k/collapsestep-feed-delta-q4 r)) "," (str (k/collapsestep-deferred-remainder-q4 r)) ","
+         (str (k/collapsestep-discarded-q4 r)) "," (str (k/collapsestate-header-offset-q4 ns)) ","
+         (str (k/collapsestate-feed-scroll-q4 ns)))))
+
+;; Format boolean as "1" or "0" for compact parity bitstrings.
+(def- b01 ((v bool)) -> str (if v "1" "0"))
+
+;; Return true iff standard nav/match-deep-link matches path against single pattern pat.
+(def- std-route-ok? ((path str) (pat str)) -> bool
+  (match (nav/match-deep-link path (list (nav/make-routepattern pat "t")))
+    ((res/Ok _) t)
+    ((res/Err _) nil)))
+
+;; Canonical 24-URI unified image-URI corpus shared across kernel.aln, tk_media.aln, and touch_kit_web.mjs.
+(def- unified-img-uris () -> (list str)
+  (list "bundle://card_0"
+        "https://cdn.example.org/img/a.png"
+        "https://good.example:x@evil.example/a.png"
+        "https://localhost/a"
+        "https://127.0.0.1/a"
+        "https://example.com:9999/a"
+        "https://example.com/./a"
+        "https://example.com/."
+        "bundle://Upper-Case"
+        "bundle:///etc/passwd"
+        "https:///photo"
+        "https://cdn.example.com/%2f.png"
+        "https://cdn.example.com/%2F.png"
+        "https://cdn.example.com/%5c.png"
+        "https://cdn.example.com/a%2eb.png"
+        "https://cdn.example.com/a%20b.png"
+        "https://cdn.example.com/../x.png"
+        "https://cdn.example.com/a%00b.png"
+        "https://cdn.example.com/a%1fb.png"
+        "https://cdn.example.com/a%7fb.png"
+        "https://cdn.example.com/a%80b.png"
+        "https://xn--a.example/a%20b.png"
+        "https://sub.xn--a.example/a.png"
+        "https://a--b.example/a%20b.png"))
+
+;; Compute 24-bit image-URI parity bitstring over unified-img-uris using kernel/kit-image-uri-valid?.
+(def- expected-img-uri-bits-loop ((xs (list str)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb)
+    (expected-img-uri-bits-loop (cdr xs)
+      (strbuf-push-str! sb (b01 (k/kit-image-uri-valid? (car xs)))))))
+
+;; Compute 24-bit image-URI parity bitstring using kernel/kit-image-uri-valid?.
+(def- expected-img-uri-bits () -> str
+  (expected-img-uri-bits-loop (unified-img-uris) (strbuf-new 28)))
+
+;; Format standard DeepLinkRouter match result as "tag:id:slug" or "NO".
+(def- fmt-std-rt ((path str) (pats (list nav/RoutePattern))) -> str
+  (match (nav/match-deep-link path pats)
+    ((res/Ok m) (cat (nav/routematch-route-tag m) ":" (str (nav/routematch-param-id m)) ":" (nav/routematch-param-slug m)))
+    ((res/Err _) "NO")))
+
+;; Format match result from a precompiled DeepLinkRouter result as "tag:id:slug" or "NO".
+(def- fmt-std-pre ((rr (res/Result nav/DeepLinkRouter nav/DeepLinkErr)) (path str)) -> str
+  (match rr
+    ((res/Err _) "NO")
+    ((res/Ok r)
+     (match (nav/deep-link-router-match r path)
+       ((res/Ok m) (cat (nav/routematch-route-tag m) ":" (str (nav/routematch-param-id m)) ":" (nav/routematch-param-slug m)))
+       ((res/Err _) "NO")))))
+
+;; Compute precompiled DeepLinkRouter parity summary (valid/invalid compilation + matched tags/params).
+(def- expected-precompiled-router-bits () -> str
+  (let* ((ra (nav/deep-link-router-build
+               (list (nav/make-routepattern "/" "root")
+                     (nav/make-routepattern "/:slug/:slug" "ss")
+                     (nav/make-routepattern "/item/:slug" "ls")
+                     (nav/make-routepattern "/item/:id" "li")
+                     (nav/make-routepattern "/item/42" "ll"))))
+         (ro (nav/deep-link-router-build
+               (list (nav/make-routepattern "/item/:id" "a")
+                     (nav/make-routepattern "/item/:id" "b"))))
+         (rb (nav/deep-link-router-build
+               (list (nav/make-routepattern "/item/:bad" "x"))))
+         (va (match ra ((res/Ok _) "1") ((res/Err _) "0")))
+         (vo (match ro ((res/Ok _) "1") ((res/Err _) "0")))
+         (vb (match rb ((res/Ok _) "1") ((res/Err _) "0"))))
+    (cat va vo vb ":" (fmt-std-pre ra "/") ";" (fmt-std-pre ra "/item/42") ";"
+         (fmt-std-pre ra "/item/99") ";" (fmt-std-pre ra "/item/hello") ";"
+         (fmt-std-pre ra "/other/hello") ";" (fmt-std-pre ra "/missing/a/b") ";"
+         (fmt-std-pre ro "/item/42") ";" (fmt-std-pre rb "/item/42"))))
+
+;; Compute route-table selection parity summary (literal > :id > :slug independent of order, plus overlap rejection).
+(def- expected-route-table-bits () -> str
+  (let* ((ord-a (list (nav/make-routepattern "/:slug/:slug" "ss")
+                      (nav/make-routepattern "/item/:slug" "ls")
+                      (nav/make-routepattern "/item/:id" "li")
+                      (nav/make-routepattern "/item/42" "ll")))
+         (ord-b (list (nav/make-routepattern "/item/42" "ll")
+                      (nav/make-routepattern "/item/:id" "li")
+                      (nav/make-routepattern "/item/:slug" "ls")
+                      (nav/make-routepattern "/:slug/:slug" "ss")))
+         (ovlp (list (nav/make-routepattern "/item/:id" "a")
+                     (nav/make-routepattern "/item/:id" "b"))))
+    (cat (fmt-std-rt "/item/42" ord-a) ";" (fmt-std-rt "/item/99" ord-a) ";"
+         (fmt-std-rt "/item/hello" ord-a) ";" (fmt-std-rt "/other/hello" ord-a) ";"
+         (fmt-std-rt "/item/42" ord-b) ";" (fmt-std-rt "/item/99" ord-b) ";"
+         (fmt-std-rt "/item/hello" ord-b) ";" (fmt-std-rt "/other/hello" ord-b) ";"
+         (fmt-std-rt "/item/42" ovlp))))
+
+;; Compute 9-bit deep-link route parity bitstring using nav/match-deep-link.
+(def- expected-route-bits () -> str
+  (cat (b01 (std-route-ok? "/item/42" "/item/:id"))
+       (b01 (std-route-ok? "/u/alice_1-ok" "/u/:slug"))
+       (b01 (std-route-ok? "/u/a?x=1#y" "/u/:slug"))
+       (b01 (std-route-ok? "/item/42/" "/item/:id"))
+       (b01 (std-route-ok? "/u/a.b" "/u/:slug"))
+       (b01 (std-route-ok? "/u/.." "/u/:slug"))
+       (b01 (std-route-ok? "/a/../b" "/a/:slug"))
+       (b01 (std-route-ok? "/a//b" "/a/:slug"))
+       (b01 (std-route-ok? "no-slash" "/u/:slug"))))
+
+;; Compute the expected canonical scalar summary string from standard lib/touch_kit/*.aln.
+(def- expected-scalar-summary () -> str
+  (let* ((st-mid (k/make-collapsestate 1920 896 1024 5000 1099511627776 0 0))
+         (st-top (k/make-collapsestate 1920 896 1024 1099511627264 1099511627776 0 0))
+         (st-col (k/make-collapsestate 1920 896 1024 0 1099511627776 0 0))
+         (r-imin (k/collapse-step st-mid (p/AM-I-MOB-MIN)))
+         (r-2p40 (k/collapse-step st-top 1000))
+         (r-up0 (k/collapse-step st-col -2000))
+         (sl1 (k/slider-snap-q4 14 0 17 10))
+         (sl2 (k/slider-snap-q4 8 0 10 6))
+         (sl3 (k/slider-snap-q4 9 0 10 7))
+         (dl1 (k/deep-link-parse-pos-id "288230376151711743"))
+         (dl2 (k/deep-link-parse-pos-id "288230376151711744"))
+         (p-ok (if (k/present-can-push? 1 2 1 nil) 1 0))
+         (p-nav (if (k/present-can-push? 1 1 2 nil) 1 0))
+         (p-pop (k/present-pop-depth 5 3))
+         (gr (k/grid-row-count 1000 2))
+         (lw (k/list-window-clamp 500 256))
+         (tt1 (sheet/toast-ticks-needed 1500))
+         (tt2 (sheet/toast-ticks-needed 1750))
+         (lt (th/theme-light))
+         (dk (th/theme-dark)))
+    (cat (fmt-std-step r-imin) "|" (fmt-std-step r-2p40) "|" (fmt-std-step r-up0) "|"
+         (str sl1) "," (str sl2) "," (str sl3) "|" (str dl1) "," (str dl2) "|"
+         (str p-ok) "," (str p-nav) "," (str p-pop) "|" (str gr) "," (str lw) "|"
+         (str tt1) "," (str tt2) "|" (str (th/themetokens-bg lt)) "," (str (th/themetokens-accent dk)) "|"
+         (ic/icon-asset-id (ic/IconHeartFill)) "," (ic/icon-asset-id (ic/IconBell)) "|"
+         (expected-img-uri-bits) "|" (expected-route-bits) "|" (expected-route-table-bits) "|"
+         (expected-precompiled-router-bits))))
+
+;; Build MIR-Mob parity app exercising all 8 tk_*.aln scalar kernels, VNodes, and AM_EFF_NATIVE wire payloads.
+(def- parity-app-src () -> str
+  (cat "(caps native haptic timer)\n"
+       "(struct State (tick i64) (summary str))\n"
+       "(def- fmt-step ((r TkCollapseStep)) -> str\n"
+       "  (let ((ns (TkCollapseStep-state r)))\n"
+       "    (str-cat (int->str (TkCollapseStep-consumer r)) \",\"\n"
+       "      (str-cat (int->str (TkCollapseStep-header-delta-q4 r)) \",\"\n"
+       "        (str-cat (int->str (TkCollapseStep-feed-delta-q4 r)) \",\"\n"
+       "          (str-cat (int->str (TkCollapseStep-deferred-q4 r)) \",\"\n"
+       "            (str-cat (int->str (TkCollapseStep-discarded-q4 r)) \",\"\n"
+       "              (str-cat (int->str (TkCollapseState-header-offset-q4 ns)) \",\"\n"
+       "                (int->str (TkCollapseState-feed-scroll-q4 ns))))))))))\n"
+       "(def- b01 ((v bool)) -> str (if v \"1\" \"0\"))\n"
+       "(def- img-uri-bits () -> str\n"
+       "  (str-cat (b01 (tk-image-uri-ok? \"bundle://card_0\"))\n"
+       "    (str-cat (b01 (tk-image-uri-ok? \"https://cdn.example.org/img/a.png\"))\n"
+       "      (str-cat (b01 (tk-image-uri-ok? \"https://good.example:x@evil.example/a.png\"))\n"
+       "        (str-cat (b01 (tk-image-uri-ok? \"https://localhost/a\"))\n"
+       "          (str-cat (b01 (tk-image-uri-ok? \"https://127.0.0.1/a\"))\n"
+       "            (str-cat (b01 (tk-image-uri-ok? \"https://example.com:9999/a\"))\n"
+       "              (str-cat (b01 (tk-image-uri-ok? \"https://example.com/./a\"))\n"
+       "                (str-cat (b01 (tk-image-uri-ok? \"https://example.com/.\"))\n"
+       "                  (str-cat (b01 (tk-image-uri-ok? \"bundle://Upper-Case\"))\n"
+       "                    (str-cat (b01 (tk-image-uri-ok? \"bundle:///etc/passwd\"))\n"
+       "                      (str-cat (b01 (tk-image-uri-ok? \"https:///photo\"))\n"
+       "                        (str-cat (b01 (tk-image-uri-ok? \"https://cdn.example.com/%2f.png\"))\n"
+       "                          (str-cat (b01 (tk-image-uri-ok? \"https://cdn.example.com/%2F.png\"))\n"
+       "                            (str-cat (b01 (tk-image-uri-ok? \"https://cdn.example.com/%5c.png\"))\n"
+       "                              (str-cat (b01 (tk-image-uri-ok? \"https://cdn.example.com/a%2eb.png\"))\n"
+       "                                (str-cat (b01 (tk-image-uri-ok? \"https://cdn.example.com/a%20b.png\"))\n"
+       "                                  (str-cat (b01 (tk-image-uri-ok? \"https://cdn.example.com/../x.png\"))\n"
+       "                                    (str-cat (b01 (tk-image-uri-ok? \"https://cdn.example.com/a%00b.png\"))\n"
+       "                                      (str-cat (b01 (tk-image-uri-ok? \"https://cdn.example.com/a%1fb.png\"))\n"
+       "                                        (str-cat (b01 (tk-image-uri-ok? \"https://cdn.example.com/a%7fb.png\"))\n"
+       "                                          (str-cat (b01 (tk-image-uri-ok? \"https://cdn.example.com/a%80b.png\"))\n"
+       "                                            (str-cat (b01 (tk-image-uri-ok? \"https://xn--a.example/a%20b.png\"))\n"
+       "                                              (str-cat (b01 (tk-image-uri-ok? \"https://sub.xn--a.example/a.png\"))\n"
+       "                                                (b01 (tk-image-uri-ok? \"https://a--b.example/a%20b.png\"))))))))))))))))))))))))))\n"
+       "(def- fmt-rt ((m TkRouteMatch)) -> str\n"
+       "  (if (TkRouteMatch-matched m)\n"
+       "    (str-cat (TkRouteMatch-route-tag m) \":\" (int->str (TkRouteMatch-param-id m)) \":\" (TkRouteMatch-param-slug m))\n"
+       "    \"NO\"))\n"
+       "(def- route-table-bits () -> str\n"
+       "  (let* ((pa (vec \"/:slug/:slug\" \"/item/:slug\" \"/item/:id\" \"/item/42\"))\n"
+       "         (ta (vec \"ss\" \"ls\" \"li\" \"ll\"))\n"
+       "         (pb (vec \"/item/42\" \"/item/:id\" \"/item/:slug\" \"/:slug/:slug\"))\n"
+       "         (tb (vec \"ll\" \"li\" \"ls\" \"ss\"))\n"
+       "         (po (vec \"/item/:id\" \"/item/:id\"))\n"
+       "         (to (vec \"a\" \"b\")))\n"
+       "    (str-cat (fmt-rt (tk-match-routes \"/item/42\" pa ta)) \";\"\n"
+       "      (str-cat (fmt-rt (tk-match-routes \"/item/99\" pa ta)) \";\"\n"
+       "        (str-cat (fmt-rt (tk-match-routes \"/item/hello\" pa ta)) \";\"\n"
+       "          (str-cat (fmt-rt (tk-match-routes \"/other/hello\" pa ta)) \";\"\n"
+       "            (str-cat (fmt-rt (tk-match-routes \"/item/42\" pb tb)) \";\"\n"
+       "              (str-cat (fmt-rt (tk-match-routes \"/item/99\" pb tb)) \";\"\n"
+       "                (str-cat (fmt-rt (tk-match-routes \"/item/hello\" pb tb)) \";\"\n"
+       "                  (str-cat (fmt-rt (tk-match-routes \"/other/hello\" pb tb)) \";\"\n"
+       "                    (fmt-rt (tk-match-routes \"/item/42\" po to))))))))))))\n"
+       "(def- precompiled-router-bits () -> str\n"
+       "  (let* ((ta (tk-compile-routes (vec \"/\" \"/:slug/:slug\" \"/item/:slug\" \"/item/:id\" \"/item/42\")\n"
+       "                                (vec \"root\" \"ss\" \"ls\" \"li\" \"ll\")))\n"
+       "         (to (tk-compile-routes (vec \"/item/:id\" \"/item/:id\") (vec \"a\" \"b\")))\n"
+       "         (tb (tk-compile-routes (vec \"/item/:bad\") (vec \"x\"))))\n"
+       "    (str-cat (b01 (TkRouteTable-valid ta)) (b01 (TkRouteTable-valid to)) (b01 (TkRouteTable-valid tb)) \":\"\n"
+       "      (str-cat (fmt-rt (tk-route-table-match ta \"/\")) \";\"\n"
+       "        (str-cat (fmt-rt (tk-route-table-match ta \"/item/42\")) \";\"\n"
+       "          (str-cat (fmt-rt (tk-route-table-match ta \"/item/99\")) \";\"\n"
+       "            (str-cat (fmt-rt (tk-route-table-match ta \"/item/hello\")) \";\"\n"
+       "              (str-cat (fmt-rt (tk-route-table-match ta \"/other/hello\")) \";\"\n"
+       "                (str-cat (fmt-rt (tk-route-table-match ta \"/missing/a/b\")) \";\"\n"
+       "                  (str-cat (fmt-rt (tk-route-table-match to \"/item/42\")) \";\"\n"
+       "                    (fmt-rt (tk-route-table-match tb \"/item/42\"))))))))))))\n"
+       "(def- route-bits () -> str\n"
+       "  (str-cat (b01 (TkRouteMatch-matched (tk-match-route \"/item/42\" \"/item/:id\" \"t\")))\n"
+       "    (str-cat (b01 (TkRouteMatch-matched (tk-match-route \"/u/alice_1-ok\" \"/u/:slug\" \"t\")))\n"
+       "      (str-cat (b01 (TkRouteMatch-matched (tk-match-route \"/u/a?x=1#y\" \"/u/:slug\" \"t\")))\n"
+       "        (str-cat (b01 (TkRouteMatch-matched (tk-match-route \"/item/42/\" \"/item/:id\" \"t\")))\n"
+       "          (str-cat (b01 (TkRouteMatch-matched (tk-match-route \"/u/a.b\" \"/u/:slug\" \"t\")))\n"
+       "            (str-cat (b01 (TkRouteMatch-matched (tk-match-route \"/u/..\" \"/u/:slug\" \"t\")))\n"
+       "              (str-cat (b01 (TkRouteMatch-matched (tk-match-route \"/a/../b\" \"/a/:slug\" \"t\")))\n"
+       "                (str-cat (b01 (TkRouteMatch-matched (tk-match-route \"/a//b\" \"/a/:slug\" \"t\")))\n"
+       "                  (b01 (TkRouteMatch-matched (tk-match-route \"no-slash\" \"/u/:slug\" \"t\"))))))))))))\n"
+       "(def- run-scalars () -> str\n"
+       "  (let* ((st-mid (make-TkCollapseState 1920 896 1024 5000 1099511627776 0 0))\n"
+       "         (st-top (make-TkCollapseState 1920 896 1024 1099511627264 1099511627776 0 0))\n"
+       "         (st-col (make-TkCollapseState 1920 896 1024 0 1099511627776 0 0))\n"
+       "         (r-imin (tk-collapse-step st-mid -288230376151711744))\n"
+       "         (r-2p40 (tk-collapse-step st-top 1000))\n"
+       "         (r-up0 (tk-collapse-step st-col -2000))\n"
+       "         (sl1 (tk-slider-snap-q4 14 0 17 10))\n"
+       "         (sl2 (tk-slider-snap-q4 8 0 10 6))\n"
+       "         (sl3 (tk-slider-snap-q4 9 0 10 7))\n"
+       "         (dl1 (tk-dl-parse-pos-id \"288230376151711743\"))\n"
+       "         (dl2 (tk-dl-parse-pos-id \"288230376151711744\"))\n"
+       "         (p-ok (if (tk-present-can-push? 1 2 1 false) 1 0))\n"
+       "         (p-nav (if (tk-present-can-push? 1 1 2 false) 1 0))\n"
+       "         (p-pop (tk-present-pop-depth 5 3))\n"
+       "         (gr (tk-grid-row-count 1000 2))\n"
+       "         (lw (tk-list-window-clamp 500 256))\n"
+       "         (tt1 (tk-toast-ticks-needed 1500))\n"
+       "         (tt2 (tk-toast-ticks-needed 1750))\n"
+       "         (lt (tk-theme-light))\n"
+       "         (dk (tk-theme-dark)))\n"
+       "    (str-cat (fmt-step r-imin) \"|\"\n"
+       "      (str-cat (fmt-step r-2p40) \"|\"\n"
+       "        (str-cat (fmt-step r-up0) \"|\"\n"
+       "          (str-cat (int->str sl1) \",\" (int->str sl2) \",\" (int->str sl3) \"|\"\n"
+       "            (str-cat (int->str dl1) \",\" (int->str dl2) \"|\"\n"
+       "              (str-cat (int->str p-ok) \",\" (int->str p-nav) \",\" (int->str p-pop) \"|\"\n"
+       "                (str-cat (int->str gr) \",\" (int->str lw) \"|\"\n"
+       "                  (str-cat (int->str tt1) \",\" (int->str tt2) \"|\"\n"
+       "                    (str-cat (int->str (TkTheme-bg lt)) \",\" (int->str (TkTheme-accent dk)) \"|\"\n"
+       "                      (str-cat (tk-icon-asset \"heart.fill\") \",\" (tk-icon-asset \"bell\") \"|\"\n"
+       "                        (str-cat (img-uri-bits) \"|\" (str-cat (route-bits) \"|\" (str-cat (route-table-bits) \"|\" (precompiled-router-bits))))))))))))))))\n"
+       "(def init () -> State (make-State 0 (run-scalars)))\n"
+       "(def update ((st State) (ev Event)) -> (pair State (list Effect))\n"
+       "  (let* ((caps (make-TkCapSet 36 255))\n"
+       "         (e1 (tk-dev-effects (tk-device-share caps \"Hello\" \"Body\\nLine2\" \"\")))\n"
+       "         (e2 (tk-dev-effects (tk-device-clipboard-write caps \"Clip\\tText\")))\n"
+       "         (e3 (tk-dev-effects (tk-device-open-url caps \"https://alienlang.org/kit\")))\n"
+       "         (e4 (tk-dev-effects (tk-device-notify caps \"Alert\" \"Done\" 60)))\n"
+       "         (e5 (tk-dev-effects (tk-device-secure-set caps \"tok.1\" \"v1\")))\n"
+       "         (e6 (tk-dev-effects (tk-device-secure-exists caps \"tok.1\")))\n"
+       "         (e7 (tk-dev-effects (tk-device-secure-delete caps \"tok.1\")))\n"
+       "         (e8 (tk-dev-effects (tk-device-haptic caps \"medium\")))\n"
+       "         (all (cons (car e1) (cons (car e2) (cons (car e3) (cons (car e4)\n"
+       "                (cons (car e5) (cons (car e6) (cons (car e7) (cons (car e8) nil))))))))))\n"
+       "    (cons (make-State (+ (State-tick st) 1) (State-summary st)) all)))\n"
+       "(def render-row ((st State) (list-id i64) (row-idx i64)) -> VNode\n"
+       "  (let ((th (tk-theme-light)))\n"
+       "    (tk-text-body (+ 5000 row-idx) th (int->str row-idx))))\n"
+       "(def view ((st State)) -> VNode\n"
+       "  (let* ((th (tk-theme-light))\n"
+       "         (ff (make-TkFormField 7 \"alice@alien.dev\" \"Email\" 1 0))\n"
+       "         (tf (tk-text-field 100 ff (TkTheme-surface th) (TkTheme-fg th) (TkTheme-border th) 20))\n"
+       "         (ic (tk-icon 110 \"heart.fill\" 320 (TkTheme-accent th) \"like\"))\n"
+       "         (ch (tk-chip 120 \"All\" (TkTheme-accent th) (TkTheme-accent-fg th) t 21))\n"
+       "         (pr (tk-caps-probe 130 22))\n"
+       "         (sl (tk-slider 140 1 14 0 17 10 3 (TkTheme-chip th) (TkTheme-fg th) 23 24 25))\n"
+       "         (pk (tk-picker 145 2 1 (vec \"One\" \"Two\") 4 (TkTheme-chip th) (TkTheme-fg th) 27 28))\n"
+       "         (gr (tk-virtual-grid 150 1 1000 2 1024 0 0 26))\n"
+       "         (btn (tk-button 160 \"Emit\" (TkTheme-accent th) (TkTheme-accent-fg th) t 10))\n"
+       "         (sum (tk-text-body 170 th (State-summary st))))\n"
+       "    (tk-root-box 90 th (vec sum tf ic ch pr sl pk gr btn))))\n"))
+
+;; C11 parity inspector extracting committed scalar summary, VNode properties, and raw AMEF payloads.
+(def- c11-parity-src () -> str
+  (cat "#define _POSIX_C_SOURCE 200809L\n"
+       "#include \"am_runtime.h\"\n"
+       "#include <stdio.h>\n"
+       "#include <stdlib.h>\n"
+       "#include <string.h>\n\n"
+       "static void need(int ok, const char *m) { if (!ok) { fprintf(stderr, \"PARITY C11 FAIL: %s\\n\", m); exit(1); } }\n"
+       "static uint8_t *slurp(const char *p, size_t *out_n) {\n"
+       "  FILE *f = fopen(p, \"rb\"); need(f != NULL, p);\n"
+       "  fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);\n"
+       "  uint8_t *b = (uint8_t *)malloc((size_t)sz); need(b != NULL, \"oom\");\n"
+       "  need(fread(b, 1, (size_t)sz, f) == (size_t)sz, \"fread\"); fclose(f); *out_n = (size_t)sz; return b;\n"
+       "}\n"
+       "static void step_one(AmApp *app, const AmEvRec *rec, uint32_t ve, uint32_t fs) {\n"
+       "  uint8_t amev[512]; int h = am_amev_write_header(amev, sizeof(amev), 0, ve, fs, 1U);\n"
+       "  int r = am_amev_write_record(amev + h, sizeof(amev) - (size_t)h, rec);\n"
+       "  AmPatchEnvelope pe; AmMeasureEnvelope me; memset(&pe, 0, sizeof(pe)); memset(&me, 0, sizeof(me));\n"
+       "  int rc = am_app_step(app, amev, (size_t)(h + r), &pe, &me);\n"
+       "  while (rc == AM_STATUS_MEASURE_PENDING) {\n"
+       "    uint32_t cnt = 0; memcpy(&cnt, me.ammq_bytes + 20, 4);\n"
+       "    uint8_t ammr[8192]; int mh = am_ammr_write_header(ammr, sizeof(ammr), (uint16_t)me.round, me.pending_token, me.measure_env_gen, cnt);\n"
+       "    size_t pos = AM_AMMQ_HDR_SIZE, out = (size_t)mh;\n"
+       "    for (uint32_t i = 0; i < cnt; ++i) {\n"
+       "      uint32_t rid = 0; uint16_t tl = 0; memcpy(&rid, me.ammq_bytes + pos, 4); memcpy(&tl, me.ammq_bytes + pos + 18, 2); pos += 20U + tl;\n"
+       "      int32_t w = 1600, ht = 320; memcpy(ammr + out, &rid, 4); memcpy(ammr + out + 4, &w, 4); memcpy(ammr + out + 8, &ht, 4); out += 12;\n"
+       "    }\n"
+       "    uint64_t tok = me.pending_token; memset(&pe, 0, sizeof(pe)); memset(&me, 0, sizeof(me));\n"
+       "    rc = am_app_provide_measures(app, tok, ammr, out, &pe, &me);\n"
+       "  }\n"
+       "  if (rc != AM_STATUS_PATCH_PENDING) { fprintf(stderr, \"PARITY C11 FAIL: rc=%d\\n\", rc); exit(1); }\n"
+       "  need(am_app_commit(app, pe.pending_token) >= 0, \"commit\");\n"
+       "}\n"
+       "static const char *node_prop_str(const uint8_t *tb, const AmTNode *nd, uint16_t pid, uint32_t *olen) {\n"
+       "  const AmTProp *ps = (const AmTProp *)(tb + nd->extra_off);\n"
+       "  for (uint16_t i = 0; i < nd->prop_count; ++i) {\n"
+       "    if (ps[i].prop_id == pid && ps[i].is_str) { *olen = ps[i].str_len; return (const char *)(tb + ps[i].str_off); }\n"
+       "  }\n"
+       "  *olen = 0; return \"\";\n"
+       "}\n"
+       "int main(int argc, char **argv) {\n"
+       "  need(argc == 3, \"usage\");\n"
+       "  size_t bcn = 0; uint8_t *bc = slurp(argv[1], &bcn);\n"
+       "  AmApp *app = am_app_create_with_config_profile(AM_PROFILE_UI_V1, AM_CAP_NATIVE | AM_CAP_HAPTIC | AM_CAP_TIMER, &AM_SLAB_FEED);\n"
+       "  need(app != NULL && am_app_load_bytecode(app, bc, bcn) == AM_OK, \"load parity ambc\");\n"
+       "  AmEvRec vp; memset(&vp, 0, sizeof(vp)); vp.kind = AM_EV_VIEWPORT; vp.arg0 = 32; vp.arg1 = 6240; vp.arg2 = 13504; vp.arg1_u = 6240U; vp.aux_seq = 1;\n"
+       "  step_one(app, &vp, 0, 0);\n"
+       "  const uint8_t *tb = app->tree_buf[app->tree_active];\n"
+       "  const AmTreeHdr *th = (const AmTreeHdr *)tb;\n"
+       "  const AmTNode *ns = (const AmTNode *)(tb + sizeof(AmTreeHdr));\n"
+       "  uint32_t btn_id = 0;\n"
+       "  int saw_root = 0, saw_tf = 0, saw_ic = 0, saw_ch = 0, saw_pr = 0, saw_sl = 0, saw_gr = 0, saw_sum = 0;\n"
+       "  for (uint32_t i = 0; i < th->node_count; ++i) {\n"
+       "    uint32_t l = 0; const char *s = NULL;\n"
+       "    if (ns[i].flags & AM_TN_ROW) continue;\n"
+       "    if (ns[i].key == 90) { s = node_prop_str(tb, &ns[i], AM_PROP_A11Y_ROLE, &l); saw_root = (ns[i].kind == AM_VIEW_VSTACK && l == 11 && memcmp(s, \"chrome:root\", 11) == 0); }\n"
+       "    if (ns[i].key == 100) {\n"
+       "      uint32_t pl = 0; const char *ph = node_prop_str(tb, &ns[i], AM_PROP_PLACEHOLDER, &pl);\n"
+       "      s = node_prop_str(tb, &ns[i], AM_PROP_TEXT, &l);\n"
+       "      saw_tf = (ns[i].kind == AM_VIEW_TEXT_FIELD && ns[i].field_id == 7 && l == 15 && memcmp(s, \"alice@alien.dev\", 15) == 0 && pl == 5 && memcmp(ph, \"Email\", 5) == 0);\n"
+       "    }\n"
+       "    if (ns[i].key == 110) { s = node_prop_str(tb, &ns[i], AM_PROP_ASSET_ID, &l); saw_ic = (ns[i].kind == AM_VIEW_IMAGE && l == 15 && memcmp(s, \"icon:heart.fill\", 15) == 0); }\n"
+       "    if (ns[i].key == 120) { s = node_prop_str(tb, &ns[i], AM_PROP_A11Y_ROLE, &l); saw_ch = (ns[i].kind == AM_VIEW_BOX && l == 18 && memcmp(s, \"chrome:chip_active\", 18) == 0); }\n"
+       "    if (ns[i].key == 130) { s = node_prop_str(tb, &ns[i], AM_PROP_NATIVE_KIND, &l); saw_pr = (ns[i].kind == AM_VIEW_NATIVE && l == 14 && memcmp(s, \"touch_kit.caps\", 14) == 0); }\n"
+       "    if (ns[i].key == 140) { s = node_prop_str(tb, &ns[i], AM_PROP_NATIVE_KIND, &l); saw_sl = (ns[i].kind == AM_VIEW_NATIVE && l == 16 && memcmp(s, \"touch_kit.slider\", 16) == 0); }\n"
+       "    if (ns[i].key == 150) { saw_gr = (ns[i].kind == AM_VIEW_LAZY_LIST && ns[i].total_items == 500); }\n"
+       "    if (ns[i].key == 160) { btn_id = ns[i].node_id; }\n"
+       "    if (ns[i].key == 170) { s = node_prop_str(tb, &ns[i], AM_PROP_TEXT, &l); saw_sum = (l == strlen(argv[2]) && memcmp(s, argv[2], l) == 0); if (!saw_sum) fprintf(stderr, \"SCALAR DIFF:\\n  mob=%.*s\\n  std=%s\\n\", (int)l, s, argv[2]); }\n"
+       "  }\n"
+       "  if (!(saw_root && saw_tf && saw_ic && saw_ch && saw_pr && saw_sl && saw_gr && saw_sum && btn_id != 0)) {\n"
+       "    for (uint32_t i = 0; i < th->node_count; ++i) {\n"
+       "      if (ns[i].key <= 20) fprintf(stderr, \"N[%u] key=%lld kind=%u fid=%u props=%u\\n\", i, (long long)ns[i].key, ns[i].kind, ns[i].field_id, ns[i].prop_count);\n"
+       "    }\n"
+       "    fprintf(stderr, \"FLAGS root=%d tf=%d ic=%d ch=%d pr=%d sl=%d gr=%d sum=%d btn=%u\\n\", saw_root, saw_tf, saw_ic, saw_ch, saw_pr, saw_sl, saw_gr, saw_sum, btn_id); exit(1);\n"
+       "  }\n"
+       "  uint32_t ve = am_app_committed_view_epoch(app);\n"
+       "  AmEvRec tap; memset(&tap, 0, sizeof(tap)); tap.kind = AM_EV_TAP; tap.target_node_id = btn_id; tap.handler_id = 10; tap.arg3 = (int32_t)ve; tap.arg3_u = ve;\n"
+       "  step_one(app, &tap, ve, am_app_committed_frame_seq(app));\n"
+       "  const uint8_t *ef = NULL; uint32_t efl = 0;\n"
+       "  need(am_app_read_effects(app, &ef, &efl) == AM_OK && efl > AM_AMEF_HDR_SIZE, \"amef read\");\n"
+       "  uint32_t ecount = 0; memcpy(&ecount, ef + 12, 4); need(ecount == 8, \"8 effects emitted\");\n"
+       "  size_t pos = AM_AMEF_HDR_SIZE;\n"
+       "  for (uint32_t i = 0; i < ecount; ++i) {\n"
+       "    uint8_t kind = ef[pos + 4]; uint16_t plen = 0; memcpy(&plen, ef + pos + 6, 2);\n"
+       "    printf(\"EFF[%u]=%u:%.*s\\n\", i, (unsigned)kind, (int)plen, (const char *)(ef + pos + 8));\n"
+       "    pos += 8U + (size_t)plen;\n"
+       "  }\n"
+       "  am_app_destroy(app); free(bc); return 0;\n"
+       "}\n"))
+
+;; Verify MIR-Mob runtime scalar, VNode, and AM_EFF_NATIVE wire-byte parity against standard lib/touch_kit/*.aln.
+(def- test-std-vs-mob-parity () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((clang (sh/sys-which "clang")))
+    (if (null clang)
+      (progn (print "[SKIP] C11 std vs MIR-Mob runtime parity: clang not found") 0)
+      (sh/with-temp-dir "tk-parity"
+        (lambda ((dir str)) -> i64
+          (let* ((frags (load-mob-frags))
+                 (comp (bun/kit-compile-mob-bundle (parity-app-src) frags)))
+            (match comp
+              ((inc/IncErr c m)
+               (progn (print-err (cat "[FAIL] parity app compile err " (str c) ": " m)) 1))
+              ((inc/IncOk _ bc _ _)
+               (let* ((bc-p (cat dir "/parity.ambc"))
+                      (c-p (cat dir "/parity.c"))
+                      (bin (cat dir "/parity"))
+                      (_1 (write-file bc-p bc))
+                      (_2 (write-file c-p (c11-parity-src)))
+                      (cc (sh/exec-cmd
+                            (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" c-p
+                                  "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
+                                  "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c"
+                                  "ext/touch/core/am_primitives.c" "ext/touch/core/am_reconcile.c"
+                                  "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
+                                  "ext/touch/core/am_vm.c" "-o" bin) ""))
+                      (want-sum (expected-scalar-summary))
+                      (run (if (fx= (at cc 0) 0)
+                             (sh/exec-cmd (list bin bc-p want-sum) "")
+                             (vec 1 "" (cat "clang compile failed:\n" (at cc 2)))))
+                      (out (at run 1))
+                      (caps (dev/kit-cap-set (fxor (p/AM-CAP-NATIVE) (p/AM-CAP-HAPTIC)) 255))
+                      (w0 (cat "EFF[0]=6:" (dev-pay (dev/device-share caps "Hello" "Body\nLine2" ""))))
+                      (w1 (cat "EFF[1]=6:" (dev-pay (dev/device-clipboard-write caps "Clip\tText"))))
+                      (w2 (cat "EFF[2]=6:" (dev-pay (dev/device-open-url caps "https://alienlang.org/kit"))))
+                      (w3 (cat "EFF[3]=6:" (dev-pay (dev/device-notify caps "Alert" "Done" 60))))
+                      (w4 (cat "EFF[4]=6:" (dev-pay (dev/device-secure-set caps "tok.1" "v1"))))
+                      (w5 (cat "EFF[5]=6:" (dev-pay (dev/device-secure-exists caps "tok.1"))))
+                      (w6 (cat "EFF[6]=6:" (dev-pay (dev/device-secure-delete caps "tok.1"))))
+                      (w7 (cat "EFF[7]=3:" (dev-pay (dev/device-haptic caps "medium"))))
+                      (_3 (if (fx> (len (at run 2)) 0) (print-err (s/trim (at run 2))) nil)))
+                 (fx+ (chk (fx= (at run 0) 0) "std vs MIR-Mob scalar + VNode + URI + route parity in C11 am_vm")
+                      (chk (and (s/contains out w0) (s/contains out w1) (s/contains out w2) (s/contains out w3)
+                                (s/contains out w4) (s/contains out w5) (s/contains out w6) (s/contains out w7))
+                           "std vs MIR-Mob exact byte-for-byte AM_EFF_NATIVE/HAPTIC wire parity")))))))))))
+
+;; Verify Swift 6 + Kotlin Compose codegen smoke on the full 8-fragment touch_kit reducer fixture.
+(def- test-swift-kotlin-codegen () -> i64 (!io !fs-ro)
+  (let* ((frags (load-mob-frags))
+         (mods-r (bun/kit-compose-mob-modules (parity-app-src) frags)))
+    (match mods-r
+      ((res/Err e) (chk nil (cat "compose failed: " (bun/bundleerr-msg e))))
+      ((res/Ok mods)
+       (let* ((joined (inc/inc-join-modules mods))
+              (cap-mask (fxor (p/AM-CAP-NATIVE) (fxor (p/AM-CAP-HAPTIC) (p/AM-CAP-TIMER))))
+              (sw-r (sw/aot-compile-swift-src joined (nc/default-swift-opts "TouchKitParity" cap-mask)))
+              (kt-r (kt/aot-compile-kotlin-src joined (nc/default-kotlin-opts "TouchKitParity" "com.alien.touchkit" cap-mask)))
+              (sw-src (sw/swift-ok-src sw-r))
+              (kt-files (kt/kotlin-ok-files kt-r))
+              (f1 (chk (and (sw/swift-ok? sw-r)
+                            (fx> (len sw-src) 1000)
+                            (s/contains sw-src "TouchKitParityRuntime")
+                            (s/contains sw-src "TouchKitParityModels")
+                            (s/contains sw-src "TouchKitParityKernel")
+                            (s/contains sw-src "Tkcollapsestate"))
+                       (cat "Swift 6 codegen smoke failed: " (sw/swift-err-msg sw-r))))
+              (f2 (chk (and (kt/kotlin-ok? kt-r)
+                            (fx>= (len kt-files) 4)
+                            (has-kt-file? kt-files "TouchKitParityRuntime.kt")
+                            (has-kt-file? kt-files "TouchKitParityModels.kt")
+                            (has-kt-file? kt-files "TouchKitParityKernel.kt"))
+                       (cat "Kotlin Compose codegen smoke failed: " (kt/kotlin-err-msg kt-r)))))
+         (fx+ f1 f2))))))
+
+;; Return true iff KotlinFile list contains a file whose path ends with suffix.
+(def- has-kt-file? ((fs (list kt/KotlinFile)) (suffix str)) -> bool
+  (cond
+    ((null fs) nil)
+    ((s/ends-with (kt/kotlinfile-path (car fs)) suffix) t)
+    (t (has-kt-file? (cdr fs) suffix))))
+
+;; Node ESM harness testing all 21 unified-img-uris against ext/touch_kit/web/touch_kit_web.mjs.
+(def- node-img-uri-parity-src ((repo-root str)) -> str
+  (cat "import assert from 'node:assert/strict';\n"
+       "import { isSafeImageHttpsUrl, installTouchKitWebAdapter } from '" repo-root "/ext/touch_kit/web/touch_kit_web.mjs';\n"
+       "import { AlienWebNativeRegistry } from '" repo-root "/ext/touch/web/am_web_native.mjs';\n"
+       "const [wantBits, ...uris] = process.argv.slice(2);\n"
+       "class El {\n"
+       "  constructor(tag) { this.tagName = tag.toUpperCase(); this.dataset = {}; this.attrs = new Map(); this.children = []; this.style = {}; this.isConnected = true; }\n"
+       "  setAttribute(k, v) { this.attrs.set(k, String(v)); }\n"
+       "  getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }\n"
+       "  removeAttribute(k) { this.attrs.delete(k); }\n"
+       "  appendChild(c) { this.children.push(c); return c; }\n"
+       "  replaceChildren(...ks) { this.children = [...ks]; }\n"
+       "  addEventListener() {}\n"
+       "}\n"
+       "const doc = { createElement: (t) => new El(t), createElementNS: (_ns, t) => new El(t) };\n"
+       "const win = { document: doc, addEventListener() {}, URL };\n"
+       "const mount = new El('div');\n"
+       "const host = { doc, win, mount, registry: new AlienWebNativeRegistry(), hasTree: true, busy: false, queue: [], cancelQ: [], fifo: [], effects: {}, ready: () => true, epoch: () => 1, call: () => 1 };\n"
+       "installTouchKitWebAdapter(host, { bundleBaseUrl: './assets/', allowedImageHosts: ['cdn.example.org', 'cdn.example.com'], fetch: async () => ({ ok: false }) });\n"
+       "let got = '';\n"
+       "for (const u of uris) {\n"
+       "  let ok = false;\n"
+       "  if (u.startsWith('https://')) {\n"
+       "    ok = isSafeImageHttpsUrl(u, null);\n"
+       "  } else {\n"
+       "    const r = { el: new El('img') };\n"
+       "    const out = mount.amHook({ id: 77, kind: 7, s: { 106: u, 107: 'icon:sparkles' }, p: {} }, r);\n"
+       "    ok = out.tagName === 'IMG' && typeof out.src === 'string' && out.src.startsWith('./assets/');\n"
+       "  }\n"
+       "  got += ok ? '1' : '0';\n"
+       "}\n"
+       "assert.equal(got, wantBits, `Web image-URI parity mismatch: got=${got} want=${wantBits}`);\n"))
+
+;; Verify Web touch_kit_web.mjs image-URI admission matches kernel.aln & tk_media.aln on all 24 corpus URIs.
+(def- test-web-image-uri-parity () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((node (sh/sys-which "node")))
+    (if (null node)
+      (progn (print "[SKIP] Web touch_kit_web.mjs unified image-URI parity: node not found") 0)
+      (sh/with-temp-dir "tk-uri-parity"
+        (lambda ((dir str)) -> i64
+          (let* ((root (or (sh/realpath ".") "."))
+                 (mjs-p (cat dir "/check_uri.mjs"))
+                 (want (expected-img-uri-bits))
+                 (_w (write-file mjs-p (node-img-uri-parity-src root)))
+                 (argv (cons node (cons mjs-p (cons want (unified-img-uris)))))
+                 (r (sh/exec-cmd argv "")))
+            (fx+ (chk (equal want "110000000000000100000001")
+                      (cat "unexpected unified 24-URI bitstring: " want))
+                 (chk (fx= (at r 0) 0)
+                      (cat "Web touch_kit_web.mjs unified image-URI parity failed: " (at r 2))))))))))
+
+;; Entrypoint executing std vs MIR-Mob parity, unified 3-validator image-URI corpus, and Swift/Kotlin codegen smoke checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((fails (fx+ (test-std-vs-mob-parity)
+                    (fx+ (test-web-image-uri-parity) (test-swift-kotlin-codegen)))))
+    (if (fx= fails 0)
+      (progn (print "[PASS] test_parity (std vs MIR-Mob scalars/VNodes/URIs/route-tables/AM_EFF_NATIVE + Web URI + Swift/Kotlin)") 0)
+      (progn (print-err (cat "[FAIL] test_parity: " (str fails) " failures")) 1))))

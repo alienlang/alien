@@ -1,0 +1,108 @@
+;;; lib/touch_kit/mob/tk_sheet.aln -- Self-contained MIR-Mob sheets, dialogs, and clock-free ToastQueue.
+
+;; Clock-free toast queue supporting Mode A (sole timer) and Mode B (500 ms tk-ticker).
+(struct TkToastQueue
+  (messages (list str)) (durations (list i64)) (mode i64) (fixed-duration-ms i64)
+  (timer-armed bool) (stale-pending i64) (head-expire-tick i64) (last-caps-epoch i64))
+
+;; Single-in-flight 500 ms shared ticker state.
+(struct TkTickerState (tick-count i64) (armed bool) (subscribers i64))
+
+;; Shared compact TkToastQueue constructor preserving mode, fixed-duration-ms, and last-caps-epoch.
+(def- tk-tq-upd ((q TkToastQueue) (ms (list str)) (ds (list i64)) (arm bool) (stale i64) (exp i64)) -> TkToastQueue
+  (make-TkToastQueue ms ds (TkToastQueue-mode q) (TkToastQueue-fixed-duration-ms q)
+    arm stale exp (TkToastQueue-last-caps-epoch q)))
+
+;; Clamp toast duration into [1500, 10000] ms.
+(def tk-toast-clamp-ms ((ms i64)) -> i64 (mob-clamp ms 1500 10000))
+
+;; Compute Mode B tick requirement ((D + 499) / 500) + 1.
+(def tk-toast-ticks-needed ((ms i64)) -> i64 (+ (/ (+ (tk-toast-clamp-ms ms) 499) 500) 1))
+
+;; Initialize empty TkToastQueue (mode 0 = sole timer, mode 1 = shared 500 ms ticker).
+(def tk-toast-init ((mode i64) (fixed-ms i64)) -> TkToastQueue
+  (make-TkToastQueue nil nil (if (= mode 1) 1 0) (tk-toast-clamp-ms fixed-ms) false 0 0 0))
+
+;; Bounded FIFO toast helpers strictly capped at n <= 4 visible toasts (O(1) constant work, <= 3 cons cells).
+(def- tk-msg-full? ((xs (list str)) (acc i64)) -> bool
+  (cond ((>= acc 4) t) ((nilp xs) false) (t (tk-msg-full? (cdr xs) (+ acc 1)))))
+
+;; Append item to end of a bounded list (strictly <= 3 existing elements; zero copy when empty).
+(def- tk-append-str ((xs (list str)) (v str)) -> (list str)
+  (if (nilp xs) (cons v nil) (cons (car xs) (tk-append-str (cdr xs) v))))
+
+;; Append duration to end of a bounded list (strictly <= 3 existing elements; zero copy when empty).
+(def- tk-append-i64 ((xs (list i64)) (v i64)) -> (list i64)
+  (if (nilp xs) (cons v nil) (cons (car xs) (tk-append-i64 (cdr xs) v))))
+
+;; Enqueue one toast message (strictly capped at cap = 4 queued items, zero copy when empty or full).
+(def tk-toast-enqueue ((q TkToastQueue) (msg str) (dur-ms i64) (cur-tick i64)) -> (pair TkToastQueue (list Effect))
+  (let ((ms (TkToastQueue-messages q)))
+    (if (tk-msg-full? ms 0) (cons q nil)
+      (let* ((ds (TkToastQueue-durations q)) (mode (TkToastQueue-mode q)) (fd (TkToastQueue-fixed-duration-ms q))
+             (d (if (= mode 0) fd (tk-toast-clamp-ms dur-ms))) (empty (nilp ms))
+             (arm-a (and empty (= mode 0) (not (TkToastQueue-timer-armed q))))
+             (exp1 (if (and empty (= mode 1)) (+ cur-tick (tk-toast-ticks-needed d)) (TkToastQueue-head-expire-tick q)))
+             (q1 (tk-tq-upd q (if empty (cons msg nil) (tk-append-str ms msg))
+                   (if empty (cons d nil) (tk-append-i64 ds d))
+                   (or (TkToastQueue-timer-armed q) arm-a) (TkToastQueue-stale-pending q) exp1)))
+        (cons q1 (if arm-a (cons (make-effect 1 (int->str d)) nil) nil))))))
+
+;; Handle one Mode A AM_EV_TIMER: drain stale timers first, else pop head and arm next.
+(def tk-toast-handle-timer ((q TkToastQueue)) -> (pair TkToastQueue (list Effect))
+  (let ((stale (TkToastQueue-stale-pending q)) (ms (TkToastQueue-messages q))
+        (ds (TkToastQueue-durations q)) (fd (TkToastQueue-fixed-duration-ms q)))
+    (cond
+      ((not (= (TkToastQueue-mode q) 0)) (cons q nil))
+      ((> stale 0) (cons (tk-tq-upd q ms ds (TkToastQueue-timer-armed q) (- stale 1) 0) nil))
+      ((nilp ms) (cons (tk-tq-upd q nil nil false 0 0) nil))
+      (t (let* ((m1 (cdr ms)) (arm (not (nilp m1))))
+           (cons (tk-tq-upd q m1 (cdr ds) arm 0 0)
+                 (if arm (cons (make-effect 1 (int->str fd)) nil) nil)))))))
+
+;; Advance Mode B toast queue on a tk-ticker tick.
+(def tk-toast-handle-tick ((q TkToastQueue) (cur-tick i64)) -> TkToastQueue
+  (let ((ms (TkToastQueue-messages q)) (ds (TkToastQueue-durations q)))
+    (if (or (not (= (TkToastQueue-mode q) 1)) (nilp ms) (< cur-tick (TkToastQueue-head-expire-tick q))) q
+      (let* ((m1 (cdr ms)) (d1 (cdr ds))
+             (exp1 (if (nilp m1) 0 (+ cur-tick (tk-toast-ticks-needed (car d1))))))
+        (tk-tq-upd q m1 d1 false 0 exp1)))))
+
+;; Epoch-keyed reload recovery: records boot epoch, re-arms exactly one timer on epoch advance.
+(def tk-toast-recover ((q TkToastQueue) (ev-epoch i64) (cur-tick i64)) -> (pair TkToastQueue (list Effect))
+  (let ((lep (TkToastQueue-last-caps-epoch q)) (ms (TkToastQueue-messages q))
+        (ds (TkToastQueue-durations q)) (mode (TkToastQueue-mode q)) (fd (TkToastQueue-fixed-duration-ms q)))
+    (cond
+      ((<= ev-epoch 0) (cons q nil))
+      ((or (= lep 0) (> ev-epoch lep))
+       (let* ((adv (> lep 0)) (has-hd (not (nilp ms))) (arm-a (and adv (= mode 0) has-hd))
+              (arm (if adv arm-a (TkToastQueue-timer-armed q)))
+              (stale (if adv 0 (TkToastQueue-stale-pending q)))
+              (exp1 (cond ((not adv) (TkToastQueue-head-expire-tick q))
+                          ((and (= mode 1) has-hd) (+ cur-tick (tk-toast-ticks-needed (car ds))) ) (t 0))))
+         (cons (make-TkToastQueue ms ds mode fd arm stale exp1 ev-epoch)
+               (if arm-a (cons (make-effect 1 (int->str fd)) nil) nil))))
+      (t (cons q nil)))))
+
+;; Step shared 500 ms single-in-flight ticker on AM_EV_TIMER, returning (next-ticker . effects).
+(def tk-ticker-on-timer ((tk TkTickerState)) -> (pair TkTickerState (list Effect))
+  (let* ((subs (TkTickerState-subscribers tk)) (arm (> subs 0)))
+    (cons (make-TkTickerState (+ (TkTickerState-tick-count tk) 1) arm subs)
+          (if arm (cons (make-effect 1 "500") nil) nil))))
+
+;; Shared modal presentation builder for sheet (kind = 2) and alert dialog (kind = 3).
+(def- tk-sh-pres ((sid i64) (kind i64) (title str) (rad i64) (gap i64) (detent i64) (bg-rgba i64) (body (vec VNode)))
+  (let* ((st (make-style -1 -1 0 536870911 0 536870911 256 256 256 256 gap 0 1 -1 3 0 255))
+         (props (if (= kind 2)
+                  (vec (make-prop 1 bg-rgba) (make-prop 5 rad) (make-prop 29 (mob-clamp detent 0 2)))
+                  (vec (make-prop 1 bg-rgba) (make-prop 5 rad))))
+         (root (v-node 1 (+ sid (if (= kind 2) 900 1900)) props nil body st nil)))
+    (make-present (mob-clamp sid 1 4294967295) kind title root)))
+
+;; Build a modal sheet presentation entry (AM_PRES_SHEET = 2, clamped detent {0,1,2}, zero swipe bind).
+(def tk-sheet-entry ((sid i64) (title str) (detent i64) (bg-rgba i64) (body (vec VNode)))
+  (tk-sh-pres sid 2 title 320 160 detent bg-rgba body))
+
+;; Build an alert dialog presentation entry (AM_PRES_ALERT = 3).
+(def tk-dialog-entry ((sid i64) (title str) (bg-rgba i64) (body (vec VNode)))
+  (tk-sh-pres sid 3 title 192 128 0 bg-rgba body))
