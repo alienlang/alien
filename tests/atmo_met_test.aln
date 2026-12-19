@@ -166,11 +166,70 @@
          (pass (check (f64< err 1e-14) (cat "Schwarzschild heating: " (str err)))))
     err))
 
+;; Verifies p > es(T) boundary parity across [123 K, 332 K] for atmo-lcl and atmo-theta-e.
+(def- boundary-es-sweep ((i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((t0 (f64+ 123.0 (f64* (f64 i) (f64/ 209.0 (f64 (fx- n 1))))))
+           (es (a/atmo-liquid-pressure t0))
+           (es-up (bits->f64 (u64+ (f64->bits es) 1)))
+           (ok1 (and (r/err-p (a/atmo-lcl t0 es 1.0)) (r/ok-p (a/atmo-lcl t0 es-up 1.0))))
+           (ok2 (and (r/err-p (a/atmo-theta-e t0 es 0.0))
+                     (if (f64> t0 150.0)
+                       (and (r/err-p (a/atmo-theta-e t0 es 0.5)) (r/ok-p (a/atmo-theta-e t0 es-up 0.5)))
+                       t))))
+      (and (check (and ok1 ok2) (cat "p>es boundary parity at " (str t0)))
+           (boundary-es-sweep (fx+ i 1) n)))))
+
+;; Verifies unsaturated rh = 1 - k*ulp at 123 K fails closed in atmo-lcl and atmo-theta-e.
+(def- boundary-123-rh ((k i64)) -> bool
+  (if (fx> k 64) t
+    (let* ((rh (bits->f64 (u64- (f64->bits 1.0) (u64 k))))
+           (ok1 (equal (a/atmo-lcl 123.0 101325.0 rh) (r/Err "atmo: root outside the fit domain")))
+           (ok2 (equal (a/atmo-theta-e 123.0 101325.0 rh) (r/Err "atmo: root outside the fit domain"))))
+      (and (check (and ok1 ok2) (cat "123 K unsaturated boundary at ulp " (str k)))
+           (boundary-123-rh (fx+ k 1))))))
+
+;; Verifies remote 123 K LCL and dewpoint domain boundaries for T > 123 K and parcel cascade.
+(def- boundary-remote-123 ((i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((t0 (f64+ 130.0 (f64* (f64 i) (f64/ 190.0 (f64 n)))))
+           (e123 (a/atmo-liquid-pressure 123.0))
+           (es (a/atmo-liquid-pressure t0))
+           (pw (m/pow (f64/ 123.0 t0) 3.497648493293851))
+           (rh-l (f64/ e123 (f64* es pw)))
+           (rh-ldn (bits->f64 (u64- (f64->bits rh-l) 2)))
+           (rh-lup (bits->f64 (u64+ (f64->bits rh-l) 2)))
+           (ok-l (and (or (not (f64< (f64* (f64* rh-ldn es) pw) e123)) (r/err-p (a/atmo-lcl t0 101325.0 rh-ldn)))
+                      (or (not (f64> (f64* (f64* rh-lup es) pw) e123)) (r/ok-p (a/atmo-lcl t0 101325.0 rh-lup)))))
+           (rh-d (f64/ e123 es))
+           (rh-ddn (bits->f64 (u64- (f64->bits rh-d) 2)))
+           (rh-dup (bits->f64 (u64+ (f64->bits rh-d) 2)))
+           (ok-d (and (or (not (f64< (f64* rh-ddn es) e123)) (r/err-p (a/atmo-theta-e t0 101325.0 rh-ddn)))
+                      (or (not (f64> (f64* rh-dup es) e123)) (r/ok-p (a/atmo-theta-e t0 101325.0 rh-dup))))))
+      (and (check (and ok-l ok-d) (cat "remote 123 K boundary at " (str t0)))
+           (boundary-remote-123 (fx+ i 1) n)))))
+
+;; Runs all saturation-pressure and 123 K domain-boundary regressions for atmo-lcl and atmo-theta-e.
+(def- psychro-boundaries () -> (list f64)
+  (let* ((rh1 (bits->f64 (u64- (f64->bits 1.0) 1)))
+         (tp-up (bits->f64 (u64+ (f64->bits 611.657) 1)))
+         (lim (a/atmo-default-limits))
+         (ps (fv 100000.0 90000.0)) (ts (fv 123.0 123.0)) (hs (fv rh1 0.5))
+         (ok-b (and (boundary-es-sweep 0 200) (boundary-123-rh 1) (boundary-remote-123 0 40)
+                    (check (and (r/err-p (a/atmo-lcl 273.16 611.657 1.0)) (r/ok-p (a/atmo-lcl 273.16 tp-up 1.0))
+                                (r/err-p (a/atmo-theta-e 273.16 611.657 0.0)) (r/ok-p (a/atmo-theta-e 273.16 tp-up 0.5)))
+                      "triple-point p>es boundary")
+                    (check (equal (sk/atmo-parcel-profile ps ts hs lim) (r/Err "atmo: root outside the fit domain"))
+                      "parcel profile 123 K LCL boundary")
+                    (check (equal (sk/atmo-parcel-cape ps ts hs lim) (r/Err "atmo: root outside the fit domain"))
+                      "parcel cape 123 K LCL boundary"))))
+    (list (if ok-b 1.0 0.0))))
+
 ;; Prints exact IEEE payloads through the runner's normal return-value transcript.
 (def- words ((xs (list f64))) -> (list int)
   (if (null xs) nil (cons (f64->bits (car xs)) (words (cdr xs)))))
 
 ;; All numerical assertions must pass before the transcript marker can be emitted.
 (def main () -> (pair str (list (list int)))
-  (cons "ATMO_ORACLES_OK ALL_TESTS_PASSED" (list (words (psychro-fit)) (words (psychro-state)) (words (sounding))
-    (words (single-rad)) (words (column-rad)) (words (list (longwave-layer))))))
+  (cons "ATMO_ORACLES_OK ALL_TESTS_PASSED" (list (words (psychro-fit)) (words (psychro-state)) (words (psychro-boundaries))
+    (words (sounding)) (words (single-rad)) (words (column-rad)) (words (list (longwave-layer))))))
