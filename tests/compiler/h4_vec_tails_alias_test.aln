@@ -113,6 +113,9 @@
     "               ((o1 !f64-vec) (f64-vec-set out i v)))\n"
     "          (cell-early-go a1 o1 x (fx+ i 1) n))))\n"
     "    acc))\n"
+    ";; --- Early f64 unboxing-only fixture (neither cell-prom nor SIMD fires; unboxed f64 header retained) ---\n"
+    "(def unbox-only-f64-go ((x f64-vec) (i i64) (n i64) (acc f64)) -> f64\n"
+    "  (if (fx< i n) (unbox-only-f64-go x (fx+ i 1) n (f64+ (f64* acc 0.5) (f64-vec-ref x i))) acc))\n"
     ";; --- Helpers for deterministic test vectors & bit-exact hashing ---\n"
     "(def hash-f64 ((v f64-vec) (i i64) (n i64) (h i64)) -> i64\n"
     "  (if (fx>= i n) h\n"
@@ -225,11 +228,19 @@
     "         (r0 (ro-coeff-alias v1 x1 v1 0 33))\n"
     "         (r1 (cell-accum-alias x1 x1 x1 0 33))\n"
     "         (r2 (vec-add-f64-go (f64-vec-make 33 0.0) v1 v1 0 33))\n"
+    "         ;; Non-zero start offsets (i = 1, 3, 7) for Pillar 1 maps/SLP and Pillar 2 RO/RMW\n"
+    "         (nz1 (vec-add-f64-go (f64-vec-make 33 0.0) v1 x1 1 33))\n"
+    "         (nz2 (vec-copy-f64-go (f64-vec-make 33 0.0) v1 3 33))\n"
+    "         (nz3 (ro-coeff-go (f64-vec-make 33 0.0) x1 v1 7 33))\n"
+    "         (nz4 (cell-accum-go (f64-vec-make 4 2.0) (f64-vec-make 33 0.0) x1 3 33))\n"
+    "         (ubx (unbox-only-f64-go x1 0 33 1.0))\n"
     "         ;; Conditional never-taken sentinel must remain untouched (7.5 exact)\n"
     "         (r3 (cell-cond-go (f64-vec-make 4 7.5) (f64-vec-make 33 0.0) x1 999999.0 0 33)))\n"
     "    (if (not (= (f64-vec-ref r3 0) 7.5))\n"
     "      (error \"dirty flag wrote back on never-taken conditional store\")\n"
-    "      (hash-f64 r2 0 33 (hash-f64 r1 0 33 (hash-f64 r0 0 33 h))))))\n"
+    "      (hash-f64 (f64-vec-set (f64-vec-make 1 0.0) 0 ubx) 0 1\n"
+    "        (hash-f64 nz4 0 4 (hash-f64 nz3 0 33 (hash-f64 nz2 0 33 (hash-f64 nz1 0 33\n"
+    "          (hash-f64 r2 0 33 (hash-f64 r1 0 33 (hash-f64 r0 0 33 h)))))))))))\n"
     "(def main () -> i64 !io\n"
     "  (let* ((h0 (sweep-n 0 2166136261))\n"
     "         (h-det (test-aliased h0))\n"
@@ -248,12 +259,65 @@
     (if ok (progn (print (cat "[PASS] Gate 6a positive ACR revocation: " (s/trim out))) 0)
       (error (cat "[FAIL] Gate 6a ACR revocation output: " out)))))
 
-;; Main Gate 3-7 verification runner.
-(def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let* ((alien (env-or "ALIEN" "build/alien"))
-         (irv (env-or "IRV" "build/alien-ir-verify"))
-         (dir (s/trim (must-exec (list "mktemp" "-d" "/tmp/h4-gate-XXXXXX") "mktemp")))
-         (src-f (cat dir "/corpus.aln"))
+;; Pure-Alien AArch64 ELF `.o` word scanner counting NEON `fadd.2d` instructions (`(w & 0xffe0fc00) == 0x4e60d400`).
+(def- count-a64-fadd2d ((bs str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx> (fx+ i 4) n) acc
+    (let* ((w (fxor (byte bs i)
+                    (fxor (fxshl (byte bs (fx+ i 1)) 8)
+                          (fxor (fxshl (byte bs (fx+ i 2)) 16)
+                                (fxshl (byte bs (fx+ i 3)) 24)))))
+           (hit (fx= (fxand w 4292934656) 1314968576)))
+      (count-a64-fadd2d bs (fx+ i 4) n (if hit (fx+ acc 1) acc)))))
+
+;; Pure-Alien byte-pattern counter over binary buffer `bs` for 2-byte (`b2 < 0`) or 3-byte (`b2 >= 0`) wasm SIMD opcodes.
+(def- count-pat ((bs str) (i i64) (n i64) (b0 i64) (b1 i64) (b2 i64) (acc i64)) -> i64
+  (let ((w (if (fx< b2 0) 2 3)))
+    (if (fx> (fx+ i w) n) acc
+      (let ((hit (and (fx= (byte bs i) b0) (fx= (byte bs (fx+ i 1)) b1)
+                      (or (fx< b2 0) (fx= (byte bs (fx+ i 2)) b2)))))
+        (count-pat bs (fx+ i 1) n b0 b1 b2 (if hit (fx+ acc 1) acc))))))
+
+;; Gate 7 multi-target checks: AArch64 2x128-bit NEON legalization on broadcast-free overlap (`fadd.2d >= 12`),
+;; and Wasm32 SIMD128 FP-arithmetic overlap exclusion (`f64x2.add <= 8`) vs integer overlap inclusion (`v128.xor >= 10`).
+(def- run-multitarget-gate7 ((alien str) (dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((f64-s (cat "(def vec-add-f64-go ((d !f64-vec) (a f64-vec) (b f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+                     "  (if (fx< i n) (vec-add-f64-go (f64-vec-set d i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) a b (fx+ i 1) n) d))\n"
+                     "(let* (((d0 !f64-vec) (f64-vec-make 64 0.0)) (a (f64-vec-make 64 1.5)) (b (f64-vec-make 64 2.5))\n"
+                     "       (r (vec-add-f64-go d0 a b 0 63))) (print (str (f64-vec-ref r 62))))\n"))
+         (u8-s (cat "(def vec-xor-u8-go ((d !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+                    "  (if (fx< i n) (vec-xor-u8-go (u8-vec-set d i (fxxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n) d))\n"
+                    "(let* (((d0 !u8-vec) (u8-vec-make 128 0)) (a (u8-vec-make 128 17)) (b (u8-vec-make 128 42))\n"
+                    "       (r (vec-xor-u8-go d0 a b 0 127))) (print (str (u8-vec-ref r 126))))\n"))
+         (f64-f (cat dir "/g7_f64.aln"))
+         (u8-f (cat dir "/g7_u8.aln"))
+         (a64-o (cat dir "/g7_f64.a64.o"))
+         (w-f64 (cat dir "/g7_f64.wasm"))
+         (w-u8 (cat dir "/g7_u8.wasm"))
+         (_ (sh/write-atomic f64-f f64-s 420))
+         (_ (sh/write-atomic u8-f u8-s 420))
+         (_ (must-exec (list alien "-O2" "--target" "aarch64-linux" "--out-obj" a64-o "--file" f64-f) "Gate 7 a64 .o"))
+         (_ (must-exec (list alien "-O2" "--target" "wasm32-wasi" "--out-obj" w-f64 "--file" f64-f) "Gate 7 wasm f64"))
+         (_ (must-exec (list alien "-O2" "--target" "wasm32-wasi" "--out-obj" w-u8 "--file" u8-f) "Gate 7 wasm u8"))
+         (a64-bs (sh/read-file-or a64-o ""))
+         (wf-bs (sh/read-file-or w-f64 ""))
+         (wu-bs (sh/read-file-or w-u8 ""))
+         (n-fadd (count-a64-fadd2d a64-bs 0 (len a64-bs) 0))
+         (n-wf64 (count-pat wf-bs 0 (len wf-bs) 253 240 1 0))
+         (n-wu8 (count-pat wu-bs 0 (len wu-bs) 253 81 -1 0)))
+    (if (fx>= n-fadd 12)
+      (print (cat "[PASS] Gate 7 AArch64 broadcast-free 2x128-bit NEON overlap preserved (fadd.2d=" (str n-fadd) " >= 12)"))
+      (error (cat "[FAIL] Gate 7 AArch64 2x128-bit NEON stripped on broadcast-free overlap (fadd.2d=" (str n-fadd) ")")))
+    (if (and (fx>= n-wf64 4) (fx<= n-wf64 8))
+      (print (cat "[PASS] Gate 7 Wasm32 SIMD128 excludes FP arithmetic overlap (f64x2.add=" (str n-wf64) " in 4..8)"))
+      (error (cat "[FAIL] Gate 7 Wasm32 FP arithmetic overlap unexpected (f64x2.add=" (str n-wf64) ")")))
+    (if (fx>= n-wu8 10)
+      (print (cat "[PASS] Gate 7 Wasm32 SIMD128 integer overlap + 2x128-bit active (v128.xor=" (str n-wu8) " >= 10)"))
+      (error (cat "[FAIL] Gate 7 Wasm32 integer overlap missing (v128.xor=" (str n-wu8) ")")))
+    0))
+
+;; Inner body of Gate 3-7 runner (wrapped by `xa-cli-main` to guarantee scratch cleanup on failure).
+(def- run-gates ((alien str) (irv str) (dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((src-f (cat dir "/corpus.aln"))
          (air-f (cat dir "/corpus.airl"))
          (o1-bin (cat dir "/corpus_o1"))
          (o2-bin (cat dir "/corpus_o2"))
@@ -283,7 +347,11 @@
       (assert-has (fn-section ir "cell-accum-go__pwf") "_cpw" t "P2 Mode RMW emits exit write-back")
       (assert-has (fn-section ir "__air_lam_cell-cond-go_f64__pwf") "_cpd" t "P2 Mode RMW conditional store emits dirty guard")
       (assert-has (fn-section ir "cell-early-go__pwf") "_cpd" t "P2 Mode RMW early-exit emits dirty-guarded write-back")
-      (assert-has (fn-section ir "cell-accum2-go__pwf") "lv-cp-fh" t "P2 Mode RMW promotes 2 same-base cells"))
+      (assert-has (fn-section ir "cell-accum2-go__pwf") "lv-cp-fh" t "P2 Mode RMW promotes 2 same-base cells")
+      (assert-has (fn-section ir "__air_lam_unbox-only-f64-go_f64") " f64)" t "P2 early f64 unboxing retained without cell-prom/SIMD")
+      (assert-has (fn-section ir "__air_lam_unbox-only-f64-go_f64") "lv-cp-fh" nil "P2 unbox-only negative: cell-prom did not fire")
+      (assert-has (fn-section ir "__air_lam_unbox-only-f64-go_f64") "(v." nil "P2 unbox-only negative: SIMD did not fire"))
+    (run-multitarget-gate7 alien dir)
     ;; Gate 3 & Gate 4: --verify-ir + alien-ir-verify 100%
     (must-exec (list alien "-O1" "--verify-ir" "--file" src-f "--bin" o1-bin) "x64 -O1 --verify-ir")
     (must-exec (list alien "-O2" "--verify-ir" "--file" src-f "--bin" o2-bin) "x64 -O2 --verify-ir")
@@ -304,29 +372,44 @@
            (_ (if (equal out-o1 out-acr) (print "[PASS] x86-64 --acr --no-actor-fastpath -O2 == -O1")
                 (error (cat "[FAIL] ACR parity: O1=" out-o1 " ACR=" out-acr))))
            (_ (must-exec (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--file" src-f "--bin" a64-bin) "build aarch64 -O2"))
-           (out-a64 (s/trim (must-exec (list "/usr/bin/env" "qemu-aarch64" a64-bin) "run qemu-aarch64 -O2")))
-           (_ (if (equal out-o1 out-a64) (print "[PASS] AArch64 (qemu-aarch64) -O2 == x86-64 -O1")
-                (error (cat "[FAIL] AArch64 parity: x64=" out-o1 " a64=" out-a64))))
+           (qemu-bin (sh/which "qemu-aarch64"))
+           (_ (if (stringp qemu-bin)
+                (let ((out-a64 (s/trim (must-exec (list qemu-bin a64-bin) "run qemu-aarch64 -O2"))))
+                  (if (equal out-o1 out-a64) (print "[PASS] AArch64 (qemu-aarch64) -O2 == x86-64 -O1")
+                    (error (cat "[FAIL] AArch64 parity: x64=" out-o1 " a64=" out-a64))))
+                (print "[SKIP] qemu-aarch64 not installed (AArch64 --verify-ir compile verified)")))
            (_ (must-exec (list alien "-O1" "--target" "wasm32-wasi" "--verify-ir" "--file" src-f "--out-obj" wasm-o1) "build wasm32 -O1"))
            (_ (must-exec (list alien "-O2" "--target" "wasm32-wasi" "--verify-ir" "--file" src-f "--out-obj" wasm-f) "build wasm32 SIMD128"))
            (_ (must-exec (list alien "-O2" "--target" "wasm32-wasi" "--wasm-no-simd" "--verify-ir" "--file" src-f "--out-obj" wasm-ns) "build wasm32 --wasm-no-simd"))
-           (wasi-js (cat dir "/run_wasi.mjs"))
-           (_ (sh/write-atomic wasi-js
-                "import fs from 'node:fs'; import { WASI } from 'node:wasi';\nconst wasi = new WASI({ version: 'preview1', args: ['p'] });\nconst mod = await WebAssembly.compile(fs.readFileSync(process.argv[2]));\nconst inst = await WebAssembly.instantiate(mod, wasi.getImportObject());\nwasi.start(inst);\n" 420))
-           (out-w0 (car (s/split-lines (s/trim (must-exec (list "node" wasi-js wasm-o1) "run node wasm32 -O1")))))
-           (out-w1 (car (s/split-lines (s/trim (must-exec (list "node" wasi-js wasm-f) "run node wasm32 SIMD128")))))
-           (out-w2 (car (s/split-lines (s/trim (must-exec (list "node" wasi-js wasm-ns) "run node wasm32 --wasm-no-simd")))))
-           (det-x64 (car (s/split-str out-o1 ":")))
-           (det-w1 (car (s/split-str out-w1 ":"))))
-      (if (and (equal det-x64 det-w1) (equal out-w0 out-w1) (equal out-w0 out-w2))
-        (print (cat "[PASS] wasm32-wasi (Node -O1 == -O2 SIMD128 == --wasm-no-simd, det=" det-w1 " == x64)"))
-        (error (cat "[FAIL] wasm32 parity: x64=" out-o1 " w-o1=" out-w0 " simd=" out-w1 " nosimd=" out-w2))))
+           (node-bin (sh/which "node")))
+      (if (stringp node-bin)
+        (let* ((wasi-js (cat dir "/run_wasi.mjs"))
+               (_ (sh/write-atomic wasi-js
+                    "import fs from 'node:fs'; import { WASI } from 'node:wasi';\nconst wasi = new WASI({ version: 'preview1', args: ['p'] });\nconst mod = await WebAssembly.compile(fs.readFileSync(process.argv[2]));\nconst inst = await WebAssembly.instantiate(mod, wasi.getImportObject());\nwasi.start(inst);\n" 420))
+               (out-w0 (car (s/split-lines (s/trim (must-exec (list node-bin wasi-js wasm-o1) "run node wasm32 -O1")))))
+               (out-w1 (car (s/split-lines (s/trim (must-exec (list node-bin wasi-js wasm-f) "run node wasm32 SIMD128")))))
+               (out-w2 (car (s/split-lines (s/trim (must-exec (list node-bin wasi-js wasm-ns) "run node wasm32 --wasm-no-simd")))))
+               (det-x64 (car (s/split-str out-o1 ":")))
+               (det-w1 (car (s/split-str out-w1 ":"))))
+          (if (and (equal det-x64 det-w1) (equal out-w0 out-w1) (equal out-w0 out-w2))
+            (print (cat "[PASS] wasm32-wasi (Node -O1 == -O2 SIMD128 == --wasm-no-simd, det=" det-w1 " == x64)"))
+            (error (cat "[FAIL] wasm32 parity: x64=" out-o1 " w-o1=" out-w0 " simd=" out-w1 " nosimd=" out-w2))))
+        (print "[SKIP] node not installed (wasm32 --verify-ir compile verified)")))
     ;; Gate 6a positive ACR revocation unit test
     (run-acr-revoke-unit air-f)
     ;; Gate 6b starter_api.aln --acr build check
     (let ((sapi (cat dir "/starter_api_acr")))
       (must-exec (list alien "-O2" "--acr" "--lib-dir" "lib" "--file" "examples/web/starter_api.aln" "--bin" sapi) "Gate 6b starter_api.aln --acr")
       (print "[PASS] Gate 6b: examples/web/starter_api.aln --acr"))
-    (sh/rm-rf dir)
-    (print "h4_vec_tails_alias_test: PASS")
     0))
+
+;; Main Gate 3-7 verification runner (always cleans up temporary scratch directory).
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (env-or "ALIEN" "build/alien"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (dir (s/trim (must-exec (list "mktemp" "-d" "/tmp/h4-gate-XXXXXX") "mktemp")))
+         (res (xa-try (lambda () (run-gates alien irv dir)))))
+    (sh/rm-rf dir)
+    (if (and (vecp res) (eq (at res 0) 'ok))
+      (progn (print "h4_vec_tails_alias_test: PASS") 0)
+      (error (str (if (vecp res) (at res 1) res))))))

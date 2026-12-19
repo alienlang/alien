@@ -22,12 +22,13 @@
      `lz4WireDecode (codec_emit_checked_emit_lz4_u8_typed src plan n_toks) = some src`.
   6. `extracted_lz4_write_ext_255_nonzero`: proves `[42, 42] -> [255, 0]` on nonzero buffer.
   7. `aval_check_lit_span_no_wrap`: proves 61-bit `AVal` model rejects `pos = 10, lit_len = 2^60 - 1`.
-  8. `extracted_zstd_atomic_step_rfc8878` & `extracted_zstd_resolve_dist_nonpos_zero`:
-     RFC 8878 Section 3.1.1.5 repeat-offset transition, `blk-cap = min(win, 131072)`,
-     trailing-literal reservation invariant `0 <= rem_lits' <= rem_blk' <= blk_cap`,
-     and atomic unchanged history `(ZstdSeqStep -1 r1 r2 r3)` on every rejection.
+  8. `extracted_zstd_resolve_dist_rfc8878`, `extracted_zstd_resolve_dist_nonpos_zero`, &
+     `extracted_zstd_atomic_step_rfc8878`: independent RFC 8878 Section 3.1.1.5 distance &
+     repeat-offset transition, `blk-cap = min(win, 131072)`, trailing-literal reservation
+     invariant `0 <= rem_lits' <= rem_blk' <= blk_cap`, and atomic unchanged history
+     `(ZstdSeqStep -1 r1 r2 r3)` on every rejection.
   9. `extracted_bad_tokens_rejected`: concrete rejection witnesses covering every bad-token class
-     and semantic mutation witness (`M1..M14`).
+     and semantic mutation witness (`M1..M15`).
 -/
 
 import AlienPrelude
@@ -1089,6 +1090,28 @@ private theorem lz4_seq_size_ge1 (ll ml : Nat) (hml : ml = 0 ∨ ml ≥ 4) :
       · simp only [h, ↓reduceDIte]; omega
     omega
 
+private theorem lz4_seq_size_linear_bound (ll ml : Int) (hll : 0 ≤ ll) (hml : ml = 0 ∨ 4 ≤ ml) :
+    255 * codec_emit_lz4_seq_size_typed ll ml ≤ 256 * (ll + ml) + (if ml = 0 then 510 else 0) := by
+  unfold codec_emit_lz4_seq_size_typed codec_emit_lz4_ext_bytes_typed
+  dsimp only
+  rcases hml with rfl | hml4
+  · simp only [↓reduceDIte, ↓reduceIte]
+    by_cases h15 : ll ≥ 15
+    · have hnn : ¬ (ll - 15 < 0) := by omega
+      simp only [h15, hnn, ↓reduceDIte, Int.fdiv_eq_ediv]; omega
+    · simp only [h15, ↓reduceDIte]; omega
+  · have hne : ¬ (ml = 0) := by omega
+    simp only [hne, ↓reduceDIte, ↓reduceIte]
+    by_cases h15 : ll ≥ 15 <;> by_cases hm15 : ml - 4 ≥ 15
+    · have h1 : ¬ (ll - 15 < 0) := by omega
+      have h2 : ¬ (ml - 4 - 15 < 0) := by omega
+      simp only [h15, hm15, h1, h2, ↓reduceDIte, Int.fdiv_eq_ediv]; omega
+    · have h1 : ¬ (ll - 15 < 0) := by omega
+      simp only [h15, hm15, h1, ↓reduceDIte, Int.fdiv_eq_ediv]; omega
+    · have h2 : ¬ (ml - 4 - 15 < 0) := by omega
+      simp only [h15, hm15, h2, ↓reduceDIte, Int.fdiv_eq_ediv]; omega
+    · simp only [h15, hm15, ↓reduceDIte]; omega
+
 private theorem lz4_plan_write_and_decode (src plan : List Int) (hb : BytesInRange src) (n_toks : Nat)
     (hplen : (n_toks : Int) * 3 = (plan.length : Int)) :
     ∀ (rem idx pos : Nat) (_hsum : idx + rem = n_toks) (_hpos : pos ≤ src.length),
@@ -1096,6 +1119,10 @@ private theorem lz4_plan_write_and_decode (src plan : List Int) (hb : BytesInRan
         (n_toks : Int) (pos : Int) 65535 4 66844990 true (by omega) = (src.length : Int) →
       (rem > 0 →
         1 ≤ codec_emit_lz4_plan_size_loop_typed plan (idx : Int) (n_toks : Int) 0 (by omega) ∧
+        255 * codec_emit_lz4_plan_size_loop_typed plan (idx : Int) (n_toks : Int) 0 (by omega) ≤
+          256 * ((src.length - pos : Nat) : Int) + 510 ∧
+        codec_emit_lz4_plan_size_loop_typed plan (idx : Int) (n_toks : Int) 0 (by omega) =
+          ((lz4PlanBytes src plan idx n_toks pos).length : Int) ∧
         (∀ (pre mid suf : List Int),
           mid.length = (codec_emit_lz4_plan_size_loop_typed plan (idx : Int) (n_toks : Int) 0 (by omega)).toNat →
           codec_emit_lz4_write_plan_loop_typed (pre ++ mid ++ suf) (pre.length : Int) src plan
@@ -1201,7 +1228,11 @@ private theorem lz4_plan_write_and_decode (src plan : List Int) (hb : BytesInRan
             simp only [ht, ↓reduceIte, List.append_nil]
             show lz4SeqBytes src pos ll dist ml = _
             rw [hd_n0, hml_n0]
-          refine ⟨by rw [hsz_eq]; exact hsz1, ?_, ?_⟩
+          have hlin0 := lz4_seq_size_linear_bound (ll : Int) 0 (by omega) (Or.inl rfl)
+          simp only [↓reduceIte, Int.add_zero] at hlin0
+          have hpb_len0 : ((lz4PlanBytes src plan idx n_toks pos).length : Int) = codec_emit_lz4_seq_size_typed (ll : Int) 0 := by
+            rw [hplan_eq, lz4SeqBytes_len src pos ll 0 0 (by omega) (Or.inl rfl), Int.natCast_zero]; omega
+          refine ⟨by rw [hsz_eq]; exact hsz1, by rw [hsz_eq]; omega, by rw [hsz_eq, hpb_len0], ?_, ?_⟩
           · intro pre mid suf hmid
             rw [hsz_eq] at hmid
             unfold codec_emit_lz4_write_plan_loop_typed
@@ -1247,7 +1278,7 @@ private theorem lz4_plan_write_and_decode (src plan : List Int) (hb : BytesInRan
           have ⟨hd1, hdp, hdw, hml4, _, hcopy⟩ := hml_pos (by omega)
           have hd_e : (dist : Int) = dist_i := by omega
           have hrec := ih (idx + 1) (pos + ll + ml) (by omega) (by omega) hval (by omega)
-          obtain ⟨hrec_sz1, hrec_wr, hrec_dec⟩ := hrec
+          obtain ⟨hrec_sz1, hrec_lin, hrec_len, hrec_wr, hrec_dec⟩ := hrec
           have hseq_sz1 : 1 ≤ codec_emit_lz4_seq_size_typed (ll : Int) (ml : Int) :=
             lz4_seq_size_ge1 ll ml (Or.inr (by omega))
           have hsz_step : codec_emit_lz4_plan_size_loop_typed plan (idx : Int) (n_toks : Int) 0 (by omega) =
@@ -1278,7 +1309,16 @@ private theorem lz4_plan_write_and_decode (src plan : List Int) (hb : BytesInRan
             rw [lz4PlanBytes]
             have hn : ¬ (idx ≥ n_toks) := by omega
             simp only [hn, ↓reduceIte, ek0, ek1, ek2]; rfl
-          refine ⟨by rw [hsz_step]; omega, ?_, ?_⟩
+          have hlin1 := lz4_seq_size_linear_bound (ll : Int) (ml : Int) (by omega) (Or.inr (by omega))
+          have hne_ml : ¬ ((ml : Int) = 0) := by omega
+          simp only [hne_ml, ↓reduceIte, Int.add_zero] at hlin1
+          have hpb_len1 : ((lz4PlanBytes src plan idx n_toks pos).length : Int) =
+                          codec_emit_lz4_seq_size_typed (ll : Int) (ml : Int) +
+                          codec_emit_lz4_plan_size_loop_typed plan ((idx + 1 : Nat) : Int) (n_toks : Int) 0 (by omega) := by
+            rw [hplan_step, List.length_append, Int.natCast_add, hrec_len,
+                lz4SeqBytes_len src pos ll dist ml (by omega) (Or.inr (by omega))]
+            omega
+          refine ⟨by rw [hsz_step]; omega, by rw [hsz_step]; omega, by rw [hsz_step, hpb_len1], ?_, ?_⟩
           · intro pre mid suf hmid
             rw [hsz_step] at hmid
             let s1 := codec_emit_lz4_seq_size_typed (ll : Int) (ml : Int)
@@ -1511,7 +1551,7 @@ theorem lz4_wire_roundtrip_exact (src plan : List Int) (n_toks : Int)
                 · simp only [hlll5, ↓reduceDIte] at hok_c; cases hok_c
             have hmain := lz4_plan_write_and_decode src plan hb n_toks.toNat hplen
               n_toks.toNat 0 0 (by omega) (by omega) hval (by omega)
-            obtain ⟨_, hwr, hdec⟩ := hmain
+            obtain ⟨_, _, _, hwr, hdec⟩ := hmain
             let sz := codec_emit_lz4_plan_size_loop_typed plan 0 n_toks 0
             have hsz_nn : 1 ≤ sz := by
               simp only [Bool.and_eq_true, decide_eq_true_eq] at hsz_ok; exact hsz_ok.1
@@ -1557,6 +1597,123 @@ theorem extracted_lz4_write_ext_255_nonzero :
   unfold codec_emit_lz4_write_ext_typed
   simp [aU8VecLenTyped, aU8VecSetTyped, aU8Wrap]
 
+/-- Proves directly on `codec_emit_lz4_plan_size_loop_typed` that for EVERY valid multi-token
+    LZ4 plan (`lz4-plan-valid? = true`) over `src` (`src.length <= 66,844,990`), the exact
+    preallocated buffer size `sz` equals `(lz4PlanBytes src plan 0 n_toks 0).length` and satisfies
+    `1 <= sz <= src.length + src.length / 255 + 2 <= 67,107,129 < 67,108,864`. -/
+theorem extracted_lz4_size_exact_and_bounded (src plan : List Int) (n_toks : Int)
+    (hb : BytesInRange src) (hnt1 : n_toks ≥ 1)
+    (hvalid : codec_emit_lz4_plan_valid_p_typed src plan n_toks = true) :
+    let sz := codec_emit_lz4_plan_size_loop_typed plan 0 n_toks 0 (by omega)
+    1 ≤ sz ∧
+    sz = ((lz4PlanBytes src plan 0 n_toks.toNat 0).length : Int) ∧
+    sz ≤ (src.length : Int) + (src.length : Int) / 255 + 2 ∧
+    sz ≤ 67107129 ∧
+    sz < 67108864 := by
+  unfold codec_emit_lz4_plan_valid_p_typed at hvalid
+  dsimp only [aU8VecLenTyped, aI32VecLenTyped] at hvalid
+  have hok_c : (if _h : (!((((decide ((src.length : Int) ≤ 66844990)) && (decide (n_toks ≥ 1))) &&
+                            (decide (n_toks ≤ Int.fdiv (plan.length : Int) 3))) &&
+                           (decide (n_toks * 3 = (plan.length : Int))))) = true then false
+                else
+                  if _h : (!((((((decide ((n_toks - 1) * 3 ≥ 0)) && (decide ((n_toks - 1) * 3 < (plan.length : Int)))) &&
+                                 (decide ((n_toks - 1) * 3 + 1 ≥ 0))) && (decide ((n_toks - 1) * 3 + 1 < (plan.length : Int)))) &&
+                                (decide ((n_toks - 1) * 3 + 2 ≥ 0))) && (decide ((n_toks - 1) * 3 + 2 < (plan.length : Int))))) = true then false
+                  else
+                    if _h : (!((decide (aI32VecRefTyped plan ((n_toks - 1) * 3 + 1) = 0)) &&
+                               (decide (aI32VecRefTyped plan ((n_toks - 1) * 3 + 2) = 0)))) = true then false
+                    else
+                      if _h : n_toks = 1 then
+                        if _h : aI32VecRefTyped plan ((n_toks - 1) * 3) = (src.length : Int) then
+                          decide (codec_emit_validate_plan_loop_typed src (src.length : Int) plan 0 n_toks 0 65535 4 66844990 true (by omega) = (src.length : Int))
+                        else false
+                      else
+                        if _h : (!((decide ((n_toks - 2) * 3 + 2 ≥ 0)) && (decide ((n_toks - 2) * 3 + 2 < (plan.length : Int))))) = true then false
+                        else
+                          if _h : aI32VecRefTyped plan ((n_toks - 1) * 3) ≥ 5 then
+                            if _h : aI32VecRefTyped plan ((n_toks - 2) * 3 + 2) ≥ 4 then
+                              if _h : aI32VecRefTyped plan ((n_toks - 2) * 3 + 2) ≤ (src.length : Int) - aI32VecRefTyped plan ((n_toks - 1) * 3) then
+                                if _h : aI32VecRefTyped plan ((n_toks - 1) * 3) + aI32VecRefTyped plan ((n_toks - 2) * 3 + 2) ≥ 12 then
+                                  decide (codec_emit_validate_plan_loop_typed src (src.length : Int) plan 0 n_toks 0 65535 4 66844990 true (by omega) = (src.length : Int))
+                                else false
+                              else false
+                            else false
+                          else false) = true := hvalid
+  by_cases hbase : ((((decide ((src.length : Int) ≤ 66844990)) && (decide (n_toks ≥ 1))) &&
+                     (decide (n_toks ≤ Int.fdiv (plan.length : Int) 3))) &&
+                    (decide (n_toks * 3 = (plan.length : Int)))) = true
+  · have hbt : (!((((decide ((src.length : Int) ≤ 66844990)) && (decide (n_toks ≥ 1))) &&
+                    (decide (n_toks ≤ Int.fdiv (plan.length : Int) 3))) &&
+                   (decide (n_toks * 3 = (plan.length : Int))))) = false := by rw [hbase]; rfl
+    simp only [hbt, Bool.false_eq_true, ↓reduceDIte] at hok_c
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hbase
+    obtain ⟨⟨⟨hn, _⟩, _⟩, hplen⟩ := hbase
+    have hnt_n : (n_toks.toNat : Int) = n_toks := by omega
+    have hplen' : (n_toks.toNat : Int) * 3 = (plan.length : Int) := by rw [hnt_n]; exact hplen
+    have hk_ok : ((((((decide ((n_toks - 1) * 3 ≥ 0)) && (decide ((n_toks - 1) * 3 < (plan.length : Int)))) &&
+                     (decide ((n_toks - 1) * 3 + 1 ≥ 0))) && (decide ((n_toks - 1) * 3 + 1 < (plan.length : Int)))) &&
+                    (decide ((n_toks - 1) * 3 + 2 ≥ 0))) && (decide ((n_toks - 1) * 3 + 2 < (plan.length : Int)))) = true := by
+      simp only [Bool.and_eq_true, decide_eq_true_eq]; exact ⟨⟨⟨⟨⟨by omega, by omega⟩, by omega⟩, by omega⟩, by omega⟩, by omega⟩
+    have hk_f : (!((((((decide ((n_toks - 1) * 3 ≥ 0)) && (decide ((n_toks - 1) * 3 < (plan.length : Int)))) &&
+                      (decide ((n_toks - 1) * 3 + 1 ≥ 0))) && (decide ((n_toks - 1) * 3 + 1 < (plan.length : Int)))) &&
+                     (decide ((n_toks - 1) * 3 + 2 ≥ 0))) && (decide ((n_toks - 1) * 3 + 2 < (plan.length : Int))))) = false := by
+      rw [hk_ok]; rfl
+    simp only [hk_f, Bool.false_eq_true, ↓reduceDIte] at hok_c
+    by_cases hlast : (decide (aI32VecRefTyped plan ((n_toks - 1) * 3 + 1) = 0) &&
+                      decide (aI32VecRefTyped plan ((n_toks - 1) * 3 + 2) = 0)) = true
+    · have hlf : (!(decide (aI32VecRefTyped plan ((n_toks - 1) * 3 + 1) = 0) &&
+                    decide (aI32VecRefTyped plan ((n_toks - 1) * 3 + 2) = 0))) = false := by rw [hlast]; rfl
+      simp only [hlf, Bool.false_eq_true, ↓reduceDIte] at hok_c
+      have hval : codec_emit_validate_plan_loop_typed src (src.length : Int) plan 0 (n_toks.toNat : Int) 0
+                    65535 4 66844990 true (by omega) = (src.length : Int) := by
+        by_cases h1 : n_toks = 1
+        · simp only [h1, ↓reduceDIte] at hok_c
+          by_cases hll : aI32VecRefTyped plan ((1 - 1) * 3) = (src.length : Int)
+          · simp only [hll, ↓reduceDIte, decide_eq_true_eq] at hok_c
+            have h1n : (n_toks.toNat : Int) = 1 := by omega
+            simpa only [h1n] using hok_c
+          · simp only [hll, ↓reduceDIte] at hok_c; cases hok_c
+        · simp only [h1, ↓reduceDIte] at hok_c
+          have hpk : (decide ((n_toks - 2) * 3 + 2 ≥ 0) && decide ((n_toks - 2) * 3 + 2 < (plan.length : Int))) = true := by
+            simp only [Bool.and_eq_true, decide_eq_true_eq]; exact ⟨by omega, by omega⟩
+          have hpkf : (!(decide ((n_toks - 2) * 3 + 2 ≥ 0) && decide ((n_toks - 2) * 3 + 2 < (plan.length : Int)))) = false := by
+            rw [hpk]; rfl
+          simp only [hpkf, Bool.false_eq_true, ↓reduceDIte] at hok_c
+          by_cases c1 : aI32VecRefTyped plan ((n_toks - 1) * 3) ≥ 5
+          · simp only [c1, ↓reduceDIte] at hok_c
+            by_cases c2 : aI32VecRefTyped plan ((n_toks - 2) * 3 + 2) ≥ 4
+            · simp only [c2, ↓reduceDIte] at hok_c
+              by_cases c3 : aI32VecRefTyped plan ((n_toks - 2) * 3 + 2) ≤ (src.length : Int) - aI32VecRefTyped plan ((n_toks - 1) * 3)
+              · simp only [c3, ↓reduceDIte] at hok_c
+                by_cases c4 : aI32VecRefTyped plan ((n_toks - 1) * 3) + aI32VecRefTyped plan ((n_toks - 2) * 3 + 2) ≥ 12
+                · simp only [c4, ↓reduceDIte, decide_eq_true_eq] at hok_c
+                  simpa only [hnt_n] using hok_c
+                · simp only [c4, ↓reduceDIte] at hok_c; cases hok_c
+              · simp only [c3, ↓reduceDIte] at hok_c; cases hok_c
+            · simp only [c2, ↓reduceDIte] at hok_c; cases hok_c
+          · simp only [c1, ↓reduceDIte] at hok_c; cases hok_c
+      have hmain := lz4_plan_write_and_decode src plan hb n_toks.toNat hplen'
+        n_toks.toNat 0 0 (by omega) (by omega) hval (by omega)
+      obtain ⟨hsz1, hlin, hlen, _, _⟩ := hmain
+      have hsz_eq : codec_emit_lz4_plan_size_loop_typed plan 0 n_toks 0 (by omega) =
+                    codec_emit_lz4_plan_size_loop_typed plan 0 (n_toks.toNat : Int) 0 (by omega) := by
+        simp only [hnt_n]
+      dsimp only
+      rw [hsz_eq]
+      simp only [Nat.sub_zero] at hlin
+      simp only [Int.natCast_zero] at hsz1 hlin hlen
+      rw [hlen] at hsz1 hlin ⊢
+      refine ⟨hsz1, rfl, by omega, by omega, by omega⟩
+    · have hlt : (!(decide (aI32VecRefTyped plan ((n_toks - 1) * 3 + 1) = 0) &&
+                    decide (aI32VecRefTyped plan ((n_toks - 1) * 3 + 2) = 0))) = true := by
+        rw [Bool.eq_false_iff.mpr hlast]; rfl
+      simp only [hlt, ↓reduceDIte] at hok_c; cases hok_c
+  · have hbt : (!((((decide ((src.length : Int) ≤ 66844990)) && (decide (n_toks ≥ 1))) &&
+                    (decide (n_toks ≤ Int.fdiv (plan.length : Int) 3))) &&
+                   (decide (n_toks * 3 = (plan.length : Int))))) = true := by
+      rw [Bool.eq_false_iff.mpr hbase]; rfl
+    simp only [hbt, ↓reduceDIte] at hok_c; cases hok_c
+
 /-! ## Section 5: 61-bit `AVal` Wraparound Rejection Bridge (Kills Mutant `M4`) -/
 
 private theorem wrap_eq_self (x : Int) (hlo : -(2 ^ 60 : Int) ≤ x) (hhi : x < 2 ^ 60) :
@@ -1577,15 +1734,44 @@ theorem aval_check_lit_span_no_wrap [AValModel] :
 
 /-! ## Section 6: Zstd RFC 8878 Atomic Repeat-Offset & Block-Budget Theorems -/
 
+/-- Independent RFC 8878 Section 3.1.1.5 match distance specification (never references extracted code). -/
+def rfc8878Dist (ll off_val r1 r2 r3 : Int) : Int :=
+  if off_val ≤ 0 then 0
+  else if off_val > 3 then off_val - 3
+  else if ll = 0 then
+    if off_val = 1 then r2
+    else if off_val = 2 then r3
+    else r1 - 1
+  else
+    if off_val = 1 then r1
+    else if off_val = 2 then r2
+    else r3
+
+/-- Non-circular bridge proving extracted `zstd-resolve-dist` matches independent RFC 8878 §3.1.1.5 spec for all inputs. -/
+theorem extracted_zstd_resolve_dist_rfc8878 (ll off_val r1 r2 r3 : Int) :
+    codec_emit_zstd_resolve_dist_typed ll off_val r1 r2 r3 = rfc8878Dist ll off_val r1 r2 r3 := by
+  unfold codec_emit_zstd_resolve_dist_typed rfc8878Dist
+  by_cases h0 : off_val ≤ 0
+  · simp [h0]
+  · simp only [h0, ↓reduceDIte, ↓reduceIte]
+    by_cases h3 : off_val > 3
+    · simp [h3]
+    · simp only [h3, ↓reduceDIte, ↓reduceIte]
+      by_cases hl : ll = 0
+      · simp only [hl, ↓reduceDIte, ↓reduceIte]
+        by_cases h1 : off_val = 1 <;> by_cases h2 : off_val = 2 <;> simp [h1, h2]
+      · simp only [hl, ↓reduceDIte, ↓reduceIte]
+        by_cases h1 : off_val = 1 <;> by_cases h2 : off_val = 2 <;> simp [h1, h2]
+
 theorem extracted_zstd_resolve_dist_nonpos_zero (ll off_val r1 r2 r3 : Int) (h : off_val ≤ 0) :
     codec_emit_zstd_resolve_dist_typed ll off_val r1 r2 r3 = 0 := by
   simp [codec_emit_zstd_resolve_dist_typed, h]
 
 /-- Master Zstd RFC 8878 atomic transition theorem directly on `codec_emit_zstd_check_and_step_repeat_typed`:
-    1. On acceptance (`res.pos >= 0`): enforces `blk_cap = min(win, 131072)`, exact RFC 8878
-       Section 3.1.1.5 distance & `(r1', r2', r3')` updates across all `ll > 0` and `ll == 0`
-       cases, strictly positive repeat offsets `r1', r2', r3' >= 1`, exact block-budget
-       invariant `0 <= rem_lits - ll <= rem_blk - ll - ml <= blk_cap`, and bit-exact
+    1. On acceptance (`res.pos >= 0`): enforces `blk_cap = min(win, 131072)`, exact independent
+       RFC 8878 Section 3.1.1.5 distance (`rfc8878Dist`) & `(r1', r2', r3')` updates across all
+       `ll > 0` and `ll == 0` cases, strictly positive repeat offsets `r1', r2', r3' >= 1`, exact
+       block-budget invariant `0 <= rem_lits - ll <= rem_blk - ll - ml <= blk_cap`, and bit-exact
        `copyMatchBytewise` prefix reproduction.
     2. On any rejection (`res.pos < 0`): atomically returns `(ZstdSeqStep -1 r1 r2 r3)` with
        repeat-offset history strictly unchanged! -/
@@ -1605,7 +1791,7 @@ theorem extracted_zstd_atomic_step_rfc8878 (src : List Int) (hb : BytesInRange s
         0 ≤ rem_lits - ll ∧ rem_lits - ll ≤ rem_blk - ll - ml ∧ rem_blk - ll - ml ≤ blk_cap ∧
         1 ≤ nr1 ∧ 1 ≤ nr2 ∧ 1 ≤ nr3 ∧
         npos = pos + ll + ml ∧
-        nr1 = codec_emit_zstd_resolve_dist_typed ll off_val r1 r2 r3 ∧
+        nr1 = rfc8878Dist ll off_val r1 r2 r3 ∧
         nr2 = (if off_val = 1 ∧ ll > 0 then r2 else r1) ∧
         nr3 = (if (off_val = 1 ∧ ll > 0) ∨ (off_val = 2 ∧ ll > 0) ∨ (off_val = 1 ∧ ll = 0) then r3 else r2) ∧
         copyMatchBytewise (src.take (pos + ll).toNat) nr1.toNat ml.toNat =
@@ -1628,7 +1814,7 @@ theorem extracted_zstd_atomic_step_rfc8878 (src : List Int) (hb : BytesInRange s
           0 ≤ rem_lits - ll ∧ rem_lits - ll ≤ rem_blk - ll - ml ∧ rem_blk - ll - ml ≤ blk_cap ∧
           1 ≤ nr1 ∧ 1 ≤ nr2 ∧ 1 ≤ nr3 ∧
           npos = pos + ll + ml ∧
-          nr1 = codec_emit_zstd_resolve_dist_typed ll off_val r1 r2 r3 ∧
+          nr1 = rfc8878Dist ll off_val r1 r2 r3 ∧
           nr2 = (if off_val = 1 ∧ ll > 0 then r2 else r1) ∧
           nr3 = (if (off_val = 1 ∧ ll > 0) ∨ (off_val = 2 ∧ ll > 0) ∨ (off_val = 1 ∧ ll = 0) then r3 else r2) ∧
           copyMatchBytewise (src.take (pos + ll).toNat) nr1.toNat ml.toNat =
@@ -1678,6 +1864,9 @@ theorem extracted_zstd_atomic_step_rfc8878 (src : List Int) (hb : BytesInRange s
       refine ⟨fun h => absurd h (by omega), fun _ => ?_⟩
       have hnr1 : codec_emit_zstd_next_r1_typed ll off_val r1 r2 r3 =
                   codec_emit_zstd_resolve_dist_typed ll off_val r1 r2 r3 := rfl
+      have hnr1_spec : codec_emit_zstd_next_r1_typed ll off_val r1 r2 r3 =
+                       rfc8878Dist ll off_val r1 r2 r3 := by
+        rw [hnr1]; exact extracted_zstd_resolve_dist_rfc8878 ll off_val r1 r2 r3
       have hnr2 : codec_emit_zstd_next_r2_typed ll off_val r1 r2 =
                   (if off_val = 1 ∧ ll > 0 then r2 else r1) := by
         unfold codec_emit_zstd_next_r2_typed
@@ -1704,7 +1893,7 @@ theorem extracted_zstd_atomic_step_rfc8878 (src : List Int) (hb : BytesInRange s
       refine ⟨hwin1, hwinhi, hrb1, hrbcap, hrl0, hrlrb, hll0, hll_rl, hml3, hml_res,
               by omega, by omega, by omega, by rw [hnr1]; exact hd1,
               by rw [hnr2]; split <;> omega, by rw [hnr3]; split <;> omega,
-              rfl, hnr1, hnr2, hnr3, ?_⟩
+              rfl, hnr1_spec, hnr2, hnr3, ?_⟩
       simpa [hnr1] using hcopy
     · apply hrej
       unfold codec_emit_zstd_check_and_step_repeat_typed aU8VecLenTyped
@@ -1826,10 +2015,12 @@ theorem extracted_bad_tokens_rejected :
     -- M14: Zstd trailing-literal reservation rejects ml = 1024 when rem_blk = 1024, rem_lits = 1
     codec_emit_zstd_check_and_step_repeat_typed (List.replicate 1025 65) 0 1 4 1024 1 4 8 1024 1024 1
       = CodecEmitZstdseqstep.codec_emit_zstdseqstep (-1) 1 4 8 ∧
+    -- M15: RFC 8878 ll == 0, off_val == 1 resolves to r2 (not r1)
+    codec_emit_zstd_resolve_dist_typed 0 1 1 4 8 = 4 ∧
     -- RFC 8878 ll == 0, off_val == 3, r1 == 1 yields dist = 0 -> rejected atomically
     codec_emit_zstd_check_and_step_repeat_typed [65, 65, 65, 65] 1 0 3 3 1 4 8 1024 1024 0
       = CodecEmitZstdseqstep.codec_emit_zstdseqstep (-1) 1 4 8 := by
-  refine ⟨by rfl, by rfl, by rfl, by rfl, by rfl, ?_, ?_, by rfl, by rfl, ?_, ?_, ?_, by rfl, ?_, ?_⟩
+  refine ⟨by rfl, by rfl, by rfl, by rfl, by rfl, ?_, ?_, by rfl, by rfl, ?_, ?_, ?_, by rfl, ?_, by rfl, ?_⟩
   · -- M6: killed directly via `bytes_match_at_implies_eq` (src[3] = 66 != src[2] = 65)
     cases h : codec_emit_bytes_match_at_p_typed [65, 65, 65, 66] 1 1 3
     · rfl
@@ -1868,8 +2059,10 @@ theorem extracted_bad_tokens_rejected :
 #print axioms extracted_bytes_match_periodic_exact
 #print axioms extracted_check_seq_token_preserves_prefix
 #print axioms lz4_wire_roundtrip_exact
+#print axioms extracted_lz4_size_exact_and_bounded
 #print axioms extracted_lz4_write_ext_255_nonzero
 #print axioms aval_check_lit_span_no_wrap
+#print axioms extracted_zstd_resolve_dist_rfc8878
 #print axioms extracted_zstd_resolve_dist_nonpos_zero
 #print axioms extracted_zstd_atomic_step_rfc8878
 #print axioms extracted_bad_tokens_rejected
