@@ -1235,13 +1235,13 @@
         (xa-air-dsb-parse-uint s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
         (cons acc i)))))
 
-;; Build map `container-var -> (list len-var ...)` from `len-m` keys using `l.load` defs in `def-m`.
-(def- xa-air-dsb-len-by-base (ks def-m acc)
+;; Build map `container-var -> canonical-len-key` from `len-m` using `l.load` defs in `def-m`.
+(def- xa-air-dsb-len-by-base (ks def-m len-m acc)
   (if (null ks) acc
     (let* ((lv (car ks)) (d (get def-m lv))
            (bv (if (and (pairp d) (equal (car d) "l.load") (fx>= (xa-list-len (cdr d)) 2) (eq (xa-air-v-op-tag (nth 2 d)) 'var))
                  (xa-air-v-op-arg1 (nth 2 d)) nil)))
-      (xa-air-dsb-len-by-base (cdr ks) def-m (if (null bv) acc (put acc bv (cons lv (get acc bv))))))))
+      (xa-air-dsb-len-by-base (cdr ks) def-m len-m (if (or (null bv) (has acc bv)) acc (put acc bv (get len-m lv)))))))
 
 ;; Build map `val-var -> (list raw-i64-var ...)` from `l.val.bits` defs in `def-m`.
 (def- xa-air-dsb-vbs-by-val (ks def-m acc)
@@ -1274,16 +1274,15 @@
 (def- xa-air-dsb-unbox-list (vbs s3-m acc)
   (if (null vbs) acc (xa-air-dsb-unbox-list (cdr vbs) s3-m (xa-append-fast (get s3-m (car vbs)) acc))))
 
-;; Apply one `(pi pj K sh)` entry from `ipa-ub` across all length loads of `p_j`, `val.bits` of `p_i`, and unboxed `sar3` defs.
-(def- xa-air-dsb-seed-one-ub (lvs vs uvs (k i64) (sh i64) span-m)
-  (if (null lvs) span-m
-    (let* ((lv (car lvs)) (pfx (if (fx= sh 3) "ub3|" "ubt|"))
-           (s1 (xa-air-dsb-put-all vs pfx (cons lv k) span-m))
-           (s2 (cond
-                 ((and (fx= sh 3) (pairp uvs)) (xa-air-dsb-put-all uvs "ub3u|" (cons lv k) s1))
-                 ((and (fx= sh 0) (pairp uvs)) (xa-air-dsb-put-all uvs "ub|" (cons lv k) s1))
-                 (t s1))))
-      (xa-air-dsb-seed-one-ub (cdr lvs) vs uvs k sh s2))))
+;; Apply one `(pi pj K sh)` entry from `ipa-ub` using canonical length key `lk` across `val.bits` of `p_i` and unboxed `sar3` defs.
+(def- xa-air-dsb-seed-one-ub (lk vs uvs (k i64) (sh i64) span-m)
+  (if (null lk) span-m
+    (let* ((pfx (if (fx= sh 3) "ub3|" "ubt|"))
+           (s1 (xa-air-dsb-put-all vs pfx (cons lk k) span-m)))
+      (cond
+        ((and (fx= sh 3) (pairp uvs)) (xa-air-dsb-put-all uvs "ub3u|" (cons lk k) s1))
+        ((and (fx= sh 0) (pairp uvs)) (xa-air-dsb-put-all uvs "ub|" (cons lk k) s1))
+        (t s1)))))
 
 ;; Parse serialized `"pi:pj:K:sh;..."` `ipa-ub` attr and seed `ubt|`/`ub3|`/`ub3u|`/`ub|` facts into block-0 `span-m`.
 (def- xa-air-dsb-parse-ipa-ub ((s str) (i i64) (n i64) b0-ps len-by-base vb-by-val s3-m span-m)
@@ -1296,9 +1295,9 @@
            (ok (and (fx>= pi 0) (fx< pi np) (fx>= pj 0) (fx< pj np) (fx>= k 0) (or (fx= sh 0) (fx= sh 3))))
            (s1 (if (not ok) span-m
                  (let* ((pni (xa-air-v-param-name (nth pi b0-ps))) (pnj (xa-air-v-param-name (nth pj b0-ps)))
-                        (lvs (get len-by-base pnj)) (vbs (get vb-by-val pni))
+                        (lk (get len-by-base pnj)) (vbs (get vb-by-val pni))
                         (uvs (xa-air-dsb-unbox-list vbs s3-m nil)))
-                   (xa-air-dsb-seed-one-ub lvs (cons pni vbs) uvs k sh span-m)))))
+                   (xa-air-dsb-seed-one-ub lk (cons pni vbs) uvs k sh span-m)))))
       (xa-air-dsb-parse-ipa-ub s nxt n b0-ps len-by-base vb-by-val s3-m s1))))
 
 ;; Seed `@ge0` and `f57|` from entry block-0 param `(range lo hi)` facts into `span-m` (including unboxed `sar3` copies).
@@ -1329,7 +1328,7 @@
       (let* ((vb-by-val (xa-air-dsb-vbs-by-val (map-keys def-m) def-m (map)))
              (s3m (if has-ub (xa-air-dsb-sar3-by-src (map-keys def-m) def-m (map)) (map)))
              (s0 (xa-air-dsb-seed-b0-rng b0-ps vb-by-val s3m (map)))
-             (lbb (if has-ub (xa-air-dsb-len-by-base (map-keys len-m) def-m (map)) (map)))
+             (lbb (if has-ub (xa-air-dsb-len-by-base (map-keys len-m) def-m len-m (map)) (map)))
              (s1 (if has-ub (xa-air-dsb-parse-ipa-ub ub-s 0 (len ub-s) b0-ps lbb vb-by-val s3m s0) s0)))
         (cons s1 vb-by-val)))))
 
@@ -1339,13 +1338,13 @@
     (let* ((st (xa-air-opt-licm-site v valtbl blocks)) (ins (if (pairp st) (nth 1 st) nil)))
       (if (null ins) nil (cons (xa-air-opt-licm-opstr (xa-air-inst-op ins)) (xa-air-inst-args ins))))))
 
-;; True when `v` is directly defined by `(l.and _ imm)` with `0 <= imm <= 1048575`.
+;; True when `v` is directly defined by `(l.and _ imm)` with `0 <= imm <= 4194303`.
 (def- xa-air-snn-imm-mask-p (v def-m blocks valtbl) -> bool
   (let ((di (xa-air-snn-lookup v def-m blocks valtbl)))
     (and (pairp di) (equal (car di) "l.and") (fx= (xa-list-len (cdr di)) 2) (eq (xa-air-v-op-tag (nth 2 di)) 'imm-i)
-         (let ((m (xa-air-v-op-arg1 (nth 2 di)))) (and (numberp m) (not (f64p m)) (>= m 0) (<= m 1048575))))))
+         (let ((m (xa-air-v-op-arg1 (nth 2 di)))) (and (numberp m) (not (f64p m)) (>= m 0) (<= m 4194303))))))
 
-;; Shared tail-recursive worklist verifying every item in `wl` is provably in `[0, 2^28)` (`l.and <=1048575`, `l.shl 0..3`, `l.add`).
+;; Shared tail-recursive worklist verifying every item in `wl` is provably in `[0, 2^(22+3*d))` (`l.and <=4194303`, `l.shl 0..3`, `l.add`, << 2^50 for d<=4).
 (def- xa-air-snn-wl (wl def-m blocks valtbl (fuel i64)) -> bool
   (cond
     ((null wl) t)
@@ -1355,7 +1354,7 @@
            (let ((op (car di)) (as (cdr di)))
              (cond
                ((and (equal op "l.and") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (cadr as)) 'imm-i)
-                     (let ((m (xa-air-v-op-arg1 (cadr as)))) (and (xa-air-s3-fixnum-p m) (>= m 0) (<= m 1048575))))
+                     (let ((m (xa-air-v-op-arg1 (cadr as)))) (and (xa-air-s3-fixnum-p m) (>= m 0) (<= m 4194303))))
                 (xa-air-snn-wl (cdr wl) def-m blocks valtbl (fx- fuel 1)))
                ((and (equal op "l.and") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var)
                      (eq (xa-air-v-op-tag (cadr as)) 'var)
@@ -1374,7 +1373,7 @@
                   def-m blocks valtbl (fx- fuel 1)))
                (t nil))))))))
 
-;; True when `v` is provably in `[0, 2^29)` (masked small non-negative int `<= 1048575`, shifted <= 3, or bounded add tree).
+;; True when `v` is provably in `[0, 2^(22+3*d))` (masked small non-negative int `<= 4194303`, shifted <= 3, or bounded add tree, << 2^50 for d<=4).
 (def- xa-air-dsb-small-nonneg-p (v def-m (d i64)) -> bool
   (xa-air-snn-wl (list (cons v d)) def-m nil nil 32))
 
@@ -1585,9 +1584,9 @@
     (if (and (pairp di) (equal (car di) "l.and") (fx= (xa-list-len (cdr di)) 2) (eq (xa-air-v-op-tag (nth 2 di)) 'imm-i))
       (let ((m (xa-air-v-op-arg1 (nth 2 di)))) (if (and (xa-air-s3-fixnum-p m) (fx>= m 0) (fx<= m 4096)) m -1)) -1)))
 
-;; Bounded-depth (`d <= 4`) tail-recursive chained `l.add` upper-bound propagation for untagged `ub|` (summing masks/imms <= 4096).
+;; Bounded-depth (`d <= 5`) tail-recursive chained `l.add` upper-bound propagation for untagged `ub|` (summing masks/imms <= 4096).
 (def- xa-air-dsb-ub-add-rec (v def-m span-m (acc i64) (d i64))
-  (let ((u0 (if (fx= d 4) nil (get span-m (cat "ub|" v)))))
+  (let ((u0 (if (fx= d 5) nil (get span-m (cat "ub|" v)))))
     (cond
       ((pairp u0)
        (if (and (fx>= (cdr u0) acc) (xa-air-dsb-lo50-p v def-m span-m)) (cons (car u0) (fx- (cdr u0) acc)) nil))
@@ -1637,7 +1636,7 @@
       ((not (pairp di)) nil)
       ((equal (car di) "l.sub") (xa-air-dsb-sub-ub-wl v def-m span-m 4 nil))
       ((and (equal (car di) "l.add") (fx= (xa-list-len (cdr di)) 2))
-       (xa-air-dsb-ub-add-rec v def-m span-m 0 4))
+       (xa-air-dsb-ub-add-rec v def-m span-m 0 5))
       ((and (equal (car di) "l.sar") (fx= (xa-list-len (cdr di)) 2)
             (eq (xa-air-v-op-tag (nth 1 di)) 'var) (eq (xa-air-v-op-tag (nth 2 di)) 'imm-i))
        (let ((x (xa-air-v-op-arg1 (nth 1 di)))
@@ -1692,7 +1691,7 @@
                         (cond
                           ((and (pairp ub) (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 32768) (fx= (fxand c 7) 0))
                            (cons (car ub) (fx+ (cdr ub) (fxshr c 3))))
-                          ((and (pairp uu) (xa-air-s3-fixnum-p c) (fx>= c 1) (fx<= c 32768))
+                          ((and (pairp uu) (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 32768))
                            (cons (car uu) (fx+ (cdr uu) (fxshr (fx+ c 7) 3))))
                           (t nil))))
                      (t nil)))))))
@@ -1720,16 +1719,16 @@
                  (and (xa-air-dsb-nn-lo57-p b def-m span-m t) (fx>= (xa-air-dsb-small-mask a def-m) 0)))))
           (t nil))))))
 
-;; True when untagged `(l.add a b)` is provably in `[0, 2^60 - 1]` (via bounded 4-step chained `nn-lo57 + small_nonneg/imm`).
+;; True when untagged `(l.add a b)` is provably in `[0, 2^60 - 1]` (via bounded 5-step chained `nn-lo57 + small_nonneg/imm`).
 (def xa-air-dsb-add-ge0-p (a bop def-m span-m) -> bool
   (cond
     ((eq (xa-air-v-op-tag bop) 'imm-i)
      (let ((c (xa-air-v-op-arg1 bop)))
-       (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 4096) (xa-air-dsb-nn-add-rec a def-m span-m 3))))
+       (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 4096) (xa-air-dsb-nn-add-rec a def-m span-m 4))))
     ((eq (xa-air-v-op-tag bop) 'var)
      (let ((b (xa-air-v-op-arg1 bop)))
-       (or (and (xa-air-dsb-small-nonneg-p b def-m 4) (xa-air-dsb-nn-add-rec a def-m span-m 3))
-           (and (xa-air-dsb-small-nonneg-p a def-m 4) (xa-air-dsb-nn-add-rec b def-m span-m 3)))))
+       (or (and (xa-air-dsb-small-nonneg-p b def-m 4) (xa-air-dsb-nn-add-rec a def-m span-m 4))
+           (and (xa-air-dsb-small-nonneg-p a def-m 4) (xa-air-dsb-nn-add-rec b def-m span-m 4)))))
     (t nil)))
 
 ;; True when `hdr` dominates `b` along `idom`.
@@ -2043,7 +2042,7 @@
   (let ((rg (xa-air-opt-kb-param-rng (xa-air-v-val-facts v valtbl))))
     (and (pairp rg) (>= (car rg) 0) (<= (cdr rg) 144115188075855871))))
 
-;; True when `d` is defined by a bounded small non-negative tree (`l.and <= 1048575`, `l.shl 0..3`, `l.add`).
+;; True when `d` is defined by a bounded small non-negative tree (`l.and <= 4194303`, `l.shl 0..3`, `l.add`).
 (def- xa-air-uiv2-snn-wl (wl blocks valtbl (fuel i64)) -> bool
   (xa-air-snn-wl wl nil blocks valtbl fuel))
 

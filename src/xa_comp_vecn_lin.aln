@@ -1186,6 +1186,25 @@
          (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car ok) nil src))
          (xa-air-h2l-open-blk (car ok) nil nil))))))
 
+;; Emit the in-place fast copy + cold `rt_w1d_u8_move` overlap fallback of `u8-vec-copy` (`dv` already proven writable
+;; and spans in bounds), jumping both paths straight to `jblk` with `dv` so PWF eliminates `rt_fbip_u8_vec_copy`.
+(def xa-air-h2l-u8copy-fast (dv sv do-op so-op cnt-op jblk src st)
+  (let* ((ov (xa-air-h2l-fresh-blk st))
+         (db (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list dv) (cdr ov)))
+         (sb (if (equal dv sv) db (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list sv) (cdr db))))
+         (dp0 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car db)) (xa-air-iop 11)) (cdr sb)))
+         (dp (if (null do-op) dp0 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car dp0)) do-op) (cdr dp0))))
+         (sp0 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car sb)) (xa-air-iop 11)) (cdr dp)))
+         (sp (if (null so-op) sp0 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car sp0)) so-op) (cdr sp0))))
+         (s0 (xa-air-h2l-u8copy-disj-guard (equal dv sv) (car db) (car sb) do-op so-op cnt-op (car ov) src (cdr sp)))
+         (s1 (xa-air-h2l-emit-inst (xa-air-mk-inst nil "call.rt"
+               (list (list 'imm-sym "rt_w1f_u8_copy_fast") (list 'var (car dp)) (list 'var (car sp)) cnt-op) nil src nil) s0))
+         (s2 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (xa-air-v-op-arg1 dv)) src) s1))
+         (s3 (xa-air-h2l-emit-inst (xa-air-mk-inst nil "call.rt"
+               (list (list 'imm-sym "rt_w1d_u8_move") (list 'var (car dp)) (list 'var (car sp)) cnt-op) nil src nil)
+               (xa-air-h2l-open-blk (car ov) nil (list "cold") s2))))
+    (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (xa-air-v-op-arg1 dv)) src) s3)))
+
 ;; Seed candidate map `sr -> x` for `(l.sar x 3)` defs with `x` in `sh3-m` and `sr` absent from `frefs`.
 (def- xa-air-t32-seed-cands (ks sar3-m sh3-m frefs acc)
   (if (null ks) acc
@@ -1473,7 +1492,7 @@
                                      (equal op "l.ge") (equal op "l.le") (equal op "l.gt") (equal op "l.lt") (equal op "l.ult") (equal op "l.uge")
                                      (equal op "l.sar") (equal op "l.shr") (equal op "l.shl") (equal op "l.zext") (equal op "l.sext") (equal op "l.select") (equal op "l.val.bits"))))
                   (put def-m dn (cons op as)) def-m))
-           (lm1 (if is-len (put len-m dn t) len-m))
+           (lm1 (if is-len (put len-m dn (cat (xa-air-v-op-arg1 (nth 1 as)) (cat ":" (str (xa-air-v-op-arg1 (nth 2 as)))))) len-m))
            (fm1 (if (and one (equal op "l.sar") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (cadr as)) 'imm-i)
                          (let ((k (xa-air-v-op-arg1 (cadr as)))) (and (xa-air-s3-fixnum-p k) (fx>= k 3) (fx<= k 63))))
                   (put fit-m dn t) fit-m))
@@ -1499,16 +1518,16 @@
         (if (and (equal (str (xa-air-v-param-type p)) "i64") (fx>= (len nm) 5) (equal (substring nm 0 5) "uiv2_"))
           (put fm nm t) fm)))))
 
-;; Match `hi = (l.sub len (i W))` with `len` in `len-m` and `0 <= W <= 256`; returns `(cons len W)` or nil.
+;; Match `hi = (l.sub len (i W))` with `len` in `len-m` and `0 <= W <= 256`; returns `(cons canonical-len-key W)` or nil.
 (def xa-air-dsb-hi-len (hi def-m len-m)
   (let ((d (get def-m hi)))
     (cond
-      ((has len-m hi) (cons hi 0))
+      ((has len-m hi) (cons (get len-m hi) 0))
       ((and (pairp d) (equal (car d) "l.sub") (fx= (xa-list-len (cdr d)) 2)
             (eq (xa-air-v-op-tag (nth 1 d)) 'var) (has len-m (xa-air-v-op-arg1 (nth 1 d)))
             (eq (xa-air-v-op-tag (nth 2 d)) 'imm-i))
        (let ((w (xa-air-v-op-arg1 (nth 2 d))))
-         (if (and (xa-air-s3-fixnum-p w) (fx>= w 0) (fx<= w 256)) (cons (xa-air-v-op-arg1 (nth 1 d)) w) nil)))
+         (if (and (xa-air-s3-fixnum-p w) (fx>= w 0) (fx<= w 256)) (cons (get len-m (xa-air-v-op-arg1 (nth 1 d))) w) nil)))
       (t nil))))
 
 ;; Match single-span mask `m = (l.or idx (l.sub hi idx))` (either arg order); returns `(cons idx hi)` or nil.
@@ -1633,7 +1652,7 @@
                                (ub (if (pairp bl) (xa-air-dsb-ub-get ix def-m len-m span-m) nil)))
                           (and (pairp bl) (pairp ub) (equal (car ub) (car bl)) (fx>= (cdr ub) (fx+ (cdr bl) 1))))))
            (ult-hit (and ult-ub (xa-air-dsb-idx-ge0-p (xa-air-v-op-arg1 (car as)) def-m len-m fit-m span-m)))
-           (le-hit (and (null srw) (not ult-ub) (equal op "l.le") (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins))
+           (le-hit (and (null srw) (not ult-ub) (or (equal op "l.le") (equal op "l.ule")) (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins))
                         (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'var)
                         (xa-air-dsb-proved-p (xa-air-v-op-arg1 (car as)) (xa-air-v-op-arg1 (cadr as)) def-m len-m fit-m span-m)))
            (hit (and (null srw) (not ult-ub) (not le-hit) (equal op "l.ge") (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins))
