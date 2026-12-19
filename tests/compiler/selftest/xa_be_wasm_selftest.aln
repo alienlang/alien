@@ -2715,8 +2715,9 @@
          (ok-med (xa-be-wasm-st-wc-hot-med-checks))
          (ok-vr1 (xa-be-wasm-st-vref1-nogc-checks))
          (ok-vp (xa-be-wasm-st-vpack-i64-checks))
+         (ok-lc (xa-be-wasm-st-leaf-clone-checks))
          (ok (and ok-ov ok-mh ok-pa ok-sh ok-bnd ok-lo ok-hi ok-sc
-                  ok-cfa ok-cfb ok-cfc ok-cfd ok-cfm1 ok-cfm2 ok-cfw ok-su ok-li ok-wc ok-hof ok-vsn ok-emi ok-med ok-vr1 ok-vp)))
+                  ok-cfa ok-cfb ok-cfc ok-cfd ok-cfm1 ok-cfm2 ok-cfw ok-su ok-li ok-wc ok-hof ok-vsn ok-emi ok-med ok-vr1 ok-vp ok-lc)))
     (if ok
       (progn
         (print (cat "[PASS] xa-be-wasm-linear-alloc-cf-selftest-cli (slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms) ")"))
@@ -2729,7 +2730,7 @@
                     " cfm1=" (str ok-cfm1) " cfm2=" (str ok-cfm2) " cfw=" (str ok-cfw)
                     " su=" (str ok-su) " li=" (str ok-li) " wc=" (str ok-wc)
                     " hof=" (str ok-hof) " vsn=" (str ok-vsn) " emi=" (str ok-emi) " med=" (str ok-med)
-                    " vr1=" (str ok-vr1) " vp=" (str ok-vp) " slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms)))
+                    " vr1=" (str ok-vr1) " vp=" (str ok-vp) " lc=" (str ok-lc) " slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms)))
         1))))
 
 ;; True when Wasm bytecode list `bs` contains the 3-byte SIMD lane opcode `(253 subop lane)`.
@@ -2747,3 +2748,38 @@
          (body (reverse (car (xa-be-wasm-emit-body fn fx mc)))))
     (and (xa-be-wasm-st-has-simd3 body 30 1)
          (not (xa-be-wasm-st-has-simd3 body 32 1)))))
+
+;; Verify leaf-clone collision-free naming, `'direct` inline exclusion, and `blk-ref` `rt-free` recursion.
+(def- xa-be-wasm-st-leaf-clone-checks () -> bool
+  (let* ((ok-air "(air-module m (func f_ok () -> (val) (block b0 () (jump (b1 (i 0)))) (block b1 ((x i64)) (= (v val) (l.fix.word x)) (ret v))))")
+         (t-air "(air-module m (func f_t () -> (val) (block b0 () (jump (b1 t))) (block b1 ((v val)) (ret v))))")
+         (sym-air "(air-module m (func f_sym () -> (val) (block b0 () (jump (b1 (sym foo)))) (block b1 ((v val)) (ret v))))")
+         (d1-air "(air-module m (func leaf () -> (val) (block b0 () (= (v val) (h.const (i 42))) (ret v))) (func bad_d1 () -> (val) (block b0 () (= (r val) (call (sym leaf))) (jump (b1 t))) (block b1 ((v val)) (ret v))))")
+         (alias-air "(air-module m (func u0 () -> (val) (attrs (entry xa__wlt_foo)) (block b0 () (= (v val) (h.const (i 1))) (ret v))) (func xa__wlu_foo () -> (val) (block b0 () (= (v val) (h.const (i 2))) (ret v))) (func xa__wlu_foo__0 () -> (val) (block b0 () (= (v val) (h.const (i 3))) (ret v))))")
+         (f-ok (car (xa-air-mod-funcs (cdr (xa-air-parse-str ok-air)))))
+         (f-t (car (xa-air-mod-funcs (cdr (xa-air-parse-str t-air)))))
+         (f-sym (car (xa-air-mod-funcs (cdr (xa-air-parse-str sym-air)))))
+         (d1-fns (xa-air-mod-funcs (cdr (xa-air-parse-str d1-air))))
+         (rtf (xa-be-wasm-rtf-leaf-set d1-fns (map)))
+         (f-d1 (cadr d1-fns))
+         (used (xa-be-wasm-ufn-used-names (xa-air-mod-funcs (cdr (xa-air-parse-str alias-air))) (map)))
+         (dmc (->> (map)
+                (xa-be-wasm-mput "fns" (put (map) "xa__wlt_d0" (list 7 nil '("val") nil nil)))
+                (xa-be-wasm-mput "caps" (map))
+                (xa-be-wasm-mput "wleaf-recs" (put (map) "xa__wlt_d0" (list "xa__wlt_d0" nil '(126) nil (list 66 0))))))
+         (drec (xa-be-wasm-gen-export-leaf "d0" nil 126 nil (list 'direct "xa__wlt_d0" nil nil t) "i64" dmc))
+         (dfwd (reverse (nth 4 drec))))
+    (and (xa-be-wasm-fn-rt-free-p (xa-air-fn-blocks f-ok) 0 (vec-len (xa-air-fn-blocks f-ok)))
+         (not (xa-be-wasm-fn-rt-free-p (xa-air-fn-blocks f-t) 0 (vec-len (xa-air-fn-blocks f-t))))
+         (not (xa-be-wasm-fn-rt-free-p (xa-air-fn-blocks f-sym) 0 (vec-len (xa-air-fn-blocks f-sym))))
+         (not (xa-be-wasm-fn-rt-free-d1-p (xa-air-fn-blocks f-d1) 0 (vec-len (xa-air-fn-blocks f-d1)) rtf))
+         (equal (xa-be-wasm-fresh-leaf-name "xa__wlu_bar" used -1) "xa__wlu_bar")
+         (equal (xa-be-wasm-fresh-leaf-name "xa__wlu_foo" used -1) "xa__wlu_foo__1")
+         (equal (xa-be-wasm-fresh-leaf-name "xa__wlt_foo" used -1) "xa__wlt_foo__0")
+         (xa-be-wasm-st-has-call dfwd 7))))
+
+;; True when Wasm bytecode list `bs` contains direct `call fi` (`16 fi`).
+(def- xa-be-wasm-st-has-call (bs (fi i64)) -> bool
+  (and (pairp bs) (pairp (cdr bs))
+       (or (and (equal (car bs) 16) (equal (cadr bs) fi))
+           (xa-be-wasm-st-has-call (cdr bs) fi))))

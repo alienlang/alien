@@ -2825,3 +2825,17 @@
     (if (xa-be-wasm-has-imp-p mc)
       (xa-be-wasm-asm a3 (gget (xa-be-wasm-g-imp-rec)) (lset (fx+ sv 5)))
       a3)))
+;; Insert every string in `xs` into set map `m`.
+(def- xa-be-wasm-put-strs (xs m)
+  (if (null xs) m (xa-be-wasm-put-strs (cdr xs) (put m (str (car xs)) t))))
+;; Collect all AIR function names and `(entry ...)` aliases across `fns` into set map `m`.
+(def xa-be-wasm-ufn-used-names (fns m)
+  (if (null fns)
+    m
+    (let* ((f (car fns)) (m1 (put m (str (xa-air-fn-name f)) t)))
+      (xa-be-wasm-ufn-used-names (cdr fns)
+        (xa-be-wasm-put-strs (xa-be-x64-fn-entry-aliases (xa-air-fn-attrs f) nil) m1)))))
+;; Pick a leaf-clone AIR name starting from `base` guaranteed disjoint from `used`.
+(def xa-be-wasm-fresh-leaf-name (base used idx)
+  (let ((cand (if (fx< idx 0) base (cat base (cat "__" (str idx))))))
+    (if (has used cand) (xa-be-wasm-fresh-leaf-name base used (fx+ idx 1)) cand)))
