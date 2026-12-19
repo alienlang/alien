@@ -2468,10 +2468,10 @@
                (and (xa-air-rgp-iv-no-dm-p iv 0 (vec-len iv) gdefs) (xa-air-rgp-ops-no-dm-p tas gdefs)
                     (or (fx= b 0) (xa-air-rgp-targs-disjoint-p (if (null tm) nil (xa-air-r2eq-targs tas bi nil)) gset rec-id))))
              (xa-air-rgp-closed-p blocks (fx+ b 1) nb bi gset rec-id base-nm rec-nm gdefs)))))
-;; True when call attributes carry only ABI metadata safe for RGP call peeling.
+;; True when call attributes carry only legacy-ABI metadata safe for RGP call peeling.
 (def- xa-air-rgp-call-attrs-ok (attrs) -> bool
   (or (null attrs)
-      (and (pairp (car attrs)) (or (equal (str (car (car attrs))) "abi") (equal (str (car (car attrs))) "mv-exact"))
+      (and (pairp (car attrs)) (equal (str (car (car attrs))) "mv-exact")
            (xa-air-rgp-call-attrs-ok (cdr attrs)))))
 ;; Count eligible direct self-calls in `iv` matching arity `np` and return type `rty`.
 (def- xa-air-rgp-count-iv ((iv vec) (i i64) (n i64) fname (np i64) rty (cnt i64)) -> i64
@@ -2527,6 +2527,12 @@
                 (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact")
                 (xa-air-v-has-attr-p at "wproof-body") (xa-air-v-has-attr-p at "noinline") (xa-air-v-has-attr-p at "entry")
                 (xa-air-v-has-attr-p at "ffi-export") (xa-air-v-has-attr-p at "var-results") (xa-air-v-has-attr-p at "ptw-wrap")
+                (xa-air-v-has-attr-p at "raw-f64-v2") (xa-air-v-has-attr-p at "raw-mv")
+                (xa-air-v-has-attr-p at "no-tc") (xa-air-v-has-attr-p at "isr")
+                (xa-air-v-has-attr-p at "noguard") (xa-air-v-has-attr-p at "abi-entry")
+                (xa-air-v-has-attr-p at "prof") (xa-air-v-has-attr-p at "prof-id")
+                (xa-air-v-has-attr-p at "prof-fid") (xa-air-v-has-attr-p at "trace")
+                (xa-air-wproof-worker-sym-p fname)
                 (not (xa-air-rgp-has2-u blocks 1 nb nil 0 0 fname 0)) (not (xa-air-r4-no-reg-p blocks 0 nb))
                 (not (xa-air-rgp-clean-fn-p blocks 0 nb 0)))
           nil
