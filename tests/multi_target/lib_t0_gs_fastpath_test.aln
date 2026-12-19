@@ -17,31 +17,26 @@
     (progn (print (cat "  [FAIL] " msg " :: " (s/trunc detail 280 "..."))) (fx+ fail 1))))
 
 ;; Return the Alien library fixture exercising all Tier-0 trampoline paths.
+;; Each scalar export performs an unconditional cons allocation (`t0-pin`) so PRE/RO-PRE bailout splicing cannot
+;; leaf-promote it out of the Tier-0 `%gs` trampoline under test.
 (def- lib-src () -> str
   (cat
     "(extern-c host-cb \"host_cb\" ((mode i64) (tag i64)) -> i64)\n"
-    "(def- rec-add ((a int) (b int) (d i64)) -> int\n"
-    "  (if (fx> d 0) (+ 1 (rec-add a b (fx- d 1))) (+ a b)))\n"
-    "(def t0-add ((a int) (b int)) -> int (rec-add a b 0))\n"
-    "(def- rec-u64 ((x int) (d i64)) -> int\n"
-    "  (if (fx> d 0) (rec-u64 x (fx- d 1)) x))\n"
-    "(def t0-u64-id ((x int)) -> int (rec-u64 x 0))\n"
-    "(def- rec-mix ((a int) (b int) (flag bool) (c int) (d i64)) -> int\n"
-    "  (if (fx> d 0) (rec-mix a b flag c (fx- d 1))\n"
-    "    (if flag (+ (+ a b) c) (- (+ a b) c))))\n"
-    "(def t0-mix-i32 ((a int) (b int) (flag bool) (c int)) -> int (rec-mix a b flag c 0))\n"
-    "(def t0-mix-u32 ((a int) (b int) (flag bool) (c int)) -> int (rec-mix a b flag c 0))\n"
+    "(def- t0-pin ((x int)) -> int (if (fx= (len (cons x nil)) 1) x 0))\n"
+    "(def t0-add ((a int) (b int)) -> int (t0-pin (+ a b)))\n"
+    "(def t0-u64-id ((x int)) -> int (t0-pin x))\n"
+    "(def t0-mix-i32 ((a int) (b int) (flag bool) (c int)) -> int\n"
+    "  (t0-pin (if flag (+ (+ a b) c) (- (+ a b) c))))\n"
+    "(def t0-mix-u32 ((a int) (b int) (flag bool) (c int)) -> int\n"
+    "  (t0-pin (if flag (+ (+ a b) c) (- (+ a b) c))))\n"
     "(def t0-is-pos ((a int) (b int) (flag bool)) -> bool\n"
-    "  (let ((s (rec-add a b 0))) (if flag (> s 0) (< s 0))))\n"
+    "  (let ((s (t0-pin (+ a b)))) (if flag (> s 0) (< s 0))))\n"
     "(def t0-cbytes ((b str)) -> i64\n"
     "  (let ((n (len b))) (if (fx> n 0) (fx+ n (at b 0)) 0)))\n"
-    "(def- rec-seven ((a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int) (a6 int) (d i64)) -> int\n"
-    "  (if (fx> d 0) (rec-seven a0 a1 a2 a3 a4 a5 a6 (fx- d 1))\n"
-    "    (+ (+ (+ a0 a1) (+ a2 a3)) (+ (+ a4 a5) a6))))\n"
     "(def t0-seven ((a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int) (a6 int)) -> int\n"
-    "  (rec-seven a0 a1 a2 a3 a4 a5 a6 0))\n"
+    "  (t0-pin (+ (+ (+ a0 a1) (+ a2 a3)) (+ (+ a4 a5) a6))))\n"
     "(def t0-boom ((x int)) -> int\n"
-    "  (if (= x 0) (error \"t0_boom_err\") (rec-add x 1 0)))\n"
+    "  (if (= x 0) (error \"t0_boom_err\") (t0-pin (+ x 1))))\n"
     "(def t0-call-cb ((mode i64) (tag i64)) -> i64 !ffi (host-cb mode tag))\n"
     "(def t0-burst ((n i64)) -> i64\n"
     "  (let* ((v1 (u8-vec-make n 33)) (v2 (u8-vec-make n 44)))\n"
@@ -244,9 +239,10 @@
                (chk (and (fx> (len d-exit) 0) (s/contains d-exit "wrgsbase"))
                  "__xa_x64_tramp_sysv_exit fuses wrgsbase %gs restore" d-exit)
                (chk (and (fx> (len d-add) 0)
+                         (not (s/contains dis "<xa_lf_fast_t0_"))
                          (fx= (count-sub d-add "<__xa_x64_tramp_gs_rest>" 0 0) 1)
                          (or (s/contains d-add "$0x7,%al") (s/contains d-add "$0x7, %al")))
-                 "t0_add omits normal-exit __xa_x64_tramp_gs_rest call (1 catch-only) and tests $0x7,%al in reg" d-add)))))
+                 "t0_* exports stay Tier-0, t0_add omits normal-exit __xa_x64_tramp_gs_rest call (1 catch-only), and tests $0x7,%al in reg" d-add)))))
          (fail
           (if (and (stringp cc) (fx= (at c-gs 0) 0) (fx= (at c-r15 0) 0))
             (let* ((l-gs (sh/exec-cmd (list cc "-O2" host-c gs-o "-lpthread" "-o" bin-gs) ""))

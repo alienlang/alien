@@ -29,6 +29,7 @@ static void say(const char *s, u64 n) { (void)fwrite(s, 1, n, stdout); }
 #endif
 
 int alien_lib_init(void); const char *alien_last_error(void);
+#define D1(R, n, A) R n(A); R xa_lf_slow_##n(A);
 #define D2(R, n, A, B) R n(A, B); R xa_lf_slow_##n(A, B);
 #define D3(R, n, A, B, C) R n(A, B, C); R xa_lf_slow_##n(A, B, C);
 #define D4(R, n, A, B, C, D) R n(A, B, C, D); R xa_lf_slow_##n(A, B, C, D);
@@ -50,7 +51,8 @@ D2(_Bool, b0_ret_bool_and, i64, i64)
 D2(i64, b0_bool_params_eq, u8, u8)
 D2(i64, b0_rw_u64be, void *, void *)
 D3(i64, b0_wr_i64_signed, u64, u64, void *)
-i64 b1_neg_rec(i32); i64 b1_neg_alloc(i64); i64 b1_neg_post_store(void *, void *); i64 b0_neg_unbounded_wr(void *, u64, void *);
+D1(i64, b1_neg_rec, i32)
+i64 b1_neg_alloc(i64); i64 b1_neg_post_store(void *, void *); i64 b0_neg_unbounded_wr(void *, u64, void *);
 
 static u64 d2u(double d) { union { double d; u64 u; } x; x.d = d; return x.u; }
 #define CHECK(e) do { if (!(e)) return __LINE__; } while (0)
@@ -155,8 +157,14 @@ int main(void) {
     CHECK(a == 0 && b == 0 && wo1 == (0xf000000000000001ULL ^ 0x0123456789abcdefULL) && wo1 == wo2);
   }
 
+  /* RO-PRE bailout spliced recursion (Tier 2): pure fast-path cases hit zero TC lookups; recursive branch bails out. */
+  PAR_FAST(i64, b1_neg_rec, -1);
+  PAR_FAST(i64, b1_neg_rec, 0);
+  PAR_FAST(i64, b1_neg_rec, 1);
+  PAR_FAST(i64, b1_neg_rec, 13);
+  CHECK(b1_neg_rec(5) == 120 && xa_lf_slow_b1_neg_rec(5) == 120 && alien_last_error() == 0);
+
   /* Strict negative controls (Tier 0 declined) still execute with exact semantics! */
-  CHECK(b1_neg_rec(5) == 120);
   CHECK(b1_neg_alloc(9) == 1);
   {
     i32 st = 0;
