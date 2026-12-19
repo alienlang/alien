@@ -1800,6 +1800,38 @@ static void rt_wpq8_task(void *ctx, int tid, int nt) {
     free(tile);
 }
 
+/* True when |x| == 0 or |x| in [2^-60, 2^60], so FP32 (as * sc) cannot overflow or underflow. */
+static inline bool rt_wpq4_scale_f32_safe(float x) {
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    u &= 0x7FFFFFFFu;
+    return u == 0u || (u >= 0x21800000u && u <= 0x5D800000u);
+}
+
+/* True when every lane of sc is 0 or in [2^-60, 2^60] (pure AVX-512F integer/mask ops, zero FPE). */
+static inline bool rt_wpq4_scale_vec_safe(__m512 sc) {
+    const __m512i u = _mm512_and_si512(_mm512_castps_si512(sc), _mm512_set1_epi32(0x7FFFFFFF));
+    const __mmask16 nz = _mm512_test_epi32_mask(u, u);
+    return _mm512_mask_cmpgt_epu32_mask(nz, _mm512_sub_epi32(u, _mm512_set1_epi32(0x21800000)),
+                                        _mm512_set1_epi32(0x5D800000 - 0x21800000)) == 0;
+}
+
+/* Exact FP64 fallback for extreme-scale q4_g32 lanes: FLT_MAX^2 << DBL_MAX and FLT_TRUE_MIN^2 >> DBL_MIN,
+ * so finite (as * sc) never overflows (0 * Inf -> NaN) or underflows subnormals to 0. */
+static inline __m512 rt_wpq4_scale_fmadd_f64(__m512i dot_i32, __m512 as_v, __m512 sc_v, __m512 acc) {
+    __m512d d_lo = _mm512_cvtepi32_pd(_mm512_castsi512_si256(dot_i32));
+    __m512d d_hi = _mm512_cvtepi32_pd(_mm512_extracti64x4_epi64(dot_i32, 1));
+    __m512d a_lo = _mm512_cvtps_pd(_mm512_castps512_ps256(as_v));
+    __m512d a_hi = _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(as_v), 1)));
+    __m512d s_lo = _mm512_cvtps_pd(_mm512_castps512_ps256(sc_v));
+    __m512d s_hi = _mm512_cvtps_pd(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(sc_v), 1)));
+    __m256 p_lo = _mm512_cvtpd_ps(_mm512_mul_pd(d_lo, _mm512_mul_pd(a_lo, s_lo)));
+    __m256 p_hi = _mm512_cvtpd_ps(_mm512_mul_pd(d_hi, _mm512_mul_pd(a_hi, s_hi)));
+    __m512 prod = _mm512_castpd_ps(_mm512_insertf64x4(_mm512_castpd256_pd512(_mm256_castps_pd(p_lo)),
+                                                      _mm256_castps_pd(p_hi), 1));
+    return _mm512_add_ps(acc, prod);
+}
+
 /* q4 MR x 32 block over all K/32 groups of one 32-column panel (two 16-column groups). */
 #define RT_WPQ4_UKR(MR)                                                                          \
     static void rt_wpq4_ukr_##MR(const RtWpqGemm *g, int64_t r0, int64_t cg, int nv) {         \
@@ -1812,10 +1844,13 @@ static void rt_wpq8_task(void *ctx, int tid, int nt) {
         const float *s1 = nv > 1 ? s0 + ngrp * 16 : s0;                                        \
         const __m512i m4 = _mm512_set1_epi8(0x0F);                                             \
         __m512 f0[MR], f1[MR], as[MR];                                                         \
+        bool as_ok = true;                                                                     \
         _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) {                                 \
+            float asr = g->azero[r0 + r] ? 0.0f : g->ascale[r0 + r];                           \
             f0[r] = _mm512_setzero_ps();                                                       \
             f1[r] = _mm512_setzero_ps();                                                       \
-            as[r] = _mm512_set1_ps(g->azero[r0 + r] ? 0.0f : g->ascale[r0 + r]);               \
+            as[r] = _mm512_set1_ps(asr);                                                       \
+            as_ok = as_ok && rt_wpq4_scale_f32_safe(asr);                                      \
         }                                                                                      \
         for (int64_t gi = 0; gi < ngrp; ++gi) {                                                \
             if (gi + 2 < ngrp) {                                                               \
@@ -1846,9 +1881,16 @@ static void rt_wpq8_task(void *ctx, int tid, int nt) {
                 }                                                                              \
             }                                                                                  \
             __m512 sc0 = _mm512_loadu_ps(s0 + gi * 16), sc1 = _mm512_loadu_ps(s1 + gi * 16);   \
-            _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) {                             \
-                f0[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i0[r]), _mm512_mul_ps(as[r], sc0), f0[r]); \
-                f1[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i1[r]), _mm512_mul_ps(as[r], sc1), f1[r]); \
+            if (__builtin_expect(as_ok && rt_wpq4_scale_vec_safe(sc0) && rt_wpq4_scale_vec_safe(sc1), 1)) { \
+                _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) {                         \
+                    f0[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i0[r]), _mm512_mul_ps(as[r], sc0), f0[r]); \
+                    f1[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i1[r]), _mm512_mul_ps(as[r], sc1), f1[r]); \
+                }                                                                              \
+            } else {                                                                           \
+                _Pragma("GCC unroll 8") for (int r = 0; r < MR; ++r) {                         \
+                    f0[r] = rt_wpq4_scale_fmadd_f64(i0[r], as[r], sc0, f0[r]);                 \
+                    f1[r] = rt_wpq4_scale_fmadd_f64(i1[r], as[r], sc1, f1[r]);                 \
+                }                                                                              \
             }                                                                                  \
         }                                                                                      \
         int64_t c0 = cg * 16;                                                                  \
@@ -4054,8 +4096,9 @@ static inline void rt_ls_q4g32_split_a(const float *a, float *as, int64_t k) {
 }
 
 /* Fast q4_g32 M=1 over [c0, c1) using pre-split activation `as`. Uses vpsubd + vcvtdq2ps instead of
- * port-5-bottlenecked vpermps(lut) on Zen 4, keeping exact (float)(nib - 8) values. */
-static inline void rt_ls_q4g32_presplit(const float *as, const uint8_t *qw, const float *sw,
+ * port-5-bottlenecked vpermps(lut) on Zen 4, keeping exact (float)(nib - 8) values, canonical
+ * rt_q4_fma2_avx512 / rt_q4_fold_avx512 reduction order, and rt_q4_finish_f32 non-finite parity. */
+static inline void rt_ls_q4g32_presplit(const float *a, const float *as, const uint8_t *qw, const float *sw,
                                         float *out, int64_t k, int64_t c0, int64_t c1) {
 #if defined(__AVX512F__)
     const int64_t ng = k / 32, hk = k / 2;
@@ -4072,20 +4115,27 @@ static inline void rt_ls_q4g32_presplit(const float *as, const uint8_t *qw, cons
             __m512i b1 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w1 + g * 16)));
             __m512i b2 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w2 + g * 16)));
             __m512i b3 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w3 + g * 16)));
-            __m512 d0 = _mm512_fmadd_ps(ae, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b0, m4), v8)),
-                                        _mm512_mul_ps(ao, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b0, 4), v8))));
-            __m512 d1 = _mm512_fmadd_ps(ae, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b1, m4), v8)),
-                                        _mm512_mul_ps(ao, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b1, 4), v8))));
-            __m512 d2 = _mm512_fmadd_ps(ae, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b2, m4), v8)),
-                                        _mm512_mul_ps(ao, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b2, 4), v8))));
-            __m512 d3 = _mm512_fmadd_ps(ae, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b3, m4), v8)),
-                                        _mm512_mul_ps(ao, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b3, 4), v8))));
-            acc0 = _mm512_fmadd_ps(_mm512_set1_ps(s0[g]), d0, acc0);
-            acc1 = _mm512_fmadd_ps(_mm512_set1_ps(s1[g]), d1, acc1);
-            acc2 = _mm512_fmadd_ps(_mm512_set1_ps(s2[g]), d2, acc2);
-            acc3 = _mm512_fmadd_ps(_mm512_set1_ps(s3[g]), d3, acc3);
+            __m512 d0 = rt_q4_fma2_avx512(vz, ae, ao,
+                                          _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b0, m4), v8)),
+                                          _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b0, 4), v8)));
+            __m512 d1 = rt_q4_fma2_avx512(vz, ae, ao,
+                                          _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b1, m4), v8)),
+                                          _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b1, 4), v8)));
+            __m512 d2 = rt_q4_fma2_avx512(vz, ae, ao,
+                                          _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b2, m4), v8)),
+                                          _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b2, 4), v8)));
+            __m512 d3 = rt_q4_fma2_avx512(vz, ae, ao,
+                                          _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b3, m4), v8)),
+                                          _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b3, 4), v8)));
+            acc0 = rt_q4_fold_avx512(acc0, d0, s0[g]);
+            acc1 = rt_q4_fold_avx512(acc1, d1, s1[g]);
+            acc2 = rt_q4_fold_avx512(acc2, d2, s2[g]);
+            acc3 = rt_q4_fold_avx512(acc3, d3, s3[g]);
         }
-        rt_avx512_hsum4_store_ps(acc0, acc1, acc2, acc3, out + n);
+        float h[4];
+        rt_avx512_hsum4_store_ps(acc0, acc1, acc2, acc3, h);
+        for (int c = 0; c < 4; ++c)
+            out[n + c] = rt_q4_finish_f32(h[c], a, w0 + c * hk, s0 + c * ng, ng, 32);
     }
     for (; n < c1; ++n) {
         const uint8_t *w0 = qw + n * hk;
@@ -4094,14 +4144,15 @@ static inline void rt_ls_q4g32_presplit(const float *as, const uint8_t *qw, cons
         for (int64_t g = 0; g < ng; ++g) {
             __m512 ae = _mm512_loadu_ps(as + g * 32), ao = _mm512_loadu_ps(as + g * 32 + 16);
             __m512i b0 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(w0 + g * 16)));
-            __m512 d0 = _mm512_fmadd_ps(ae, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b0, m4), v8)),
-                                        _mm512_mul_ps(ao, _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b0, 4), v8))));
-            acc0 = _mm512_fmadd_ps(_mm512_set1_ps(s0[g]), d0, acc0);
+            __m512 d0 = rt_q4_fma2_avx512(vz, ae, ao,
+                                          _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_and_si512(b0, m4), v8)),
+                                          _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_srli_epi32(b0, 4), v8)));
+            acc0 = rt_q4_fold_avx512(acc0, d0, s0[g]);
         }
-        out[n] = rt_avx512_hsum_ps(acc0);
+        out[n] = rt_q4_finish_f32(rt_avx512_hsum_ps(acc0), a, w0, s0, ng, 32);
     }
 #else
-    (void)as; (void)qw; (void)sw; (void)out; (void)k; (void)c0; (void)c1;
+    (void)a; (void)as; (void)qw; (void)sw; (void)out; (void)k; (void)c0; (void)c1;
 #endif
 }
 
@@ -4125,7 +4176,7 @@ static inline void rt_ls_q4g32_range(const float *a, const uint8_t *qw, const vo
     if (k <= 512) {
         _Alignas(64) float as[512];
         rt_ls_q4g32_split_a(a, as, k);
-        rt_ls_q4g32_presplit(as, qw, (const float *)sc, out, k, c0, c1);
+        rt_ls_q4g32_presplit(a, as, qw, (const float *)sc, out, k, c0, c1);
         return;
     }
     RtQgemmTask qt;
@@ -4199,11 +4250,14 @@ static inline void rt_ls_wpq4_panel_compact(const uint8_t *wp, const int8_t *as8
     for (int64_t ri = 0; ri < mr; ri += 4) {
         int64_t rc = mr - ri < 4 ? mr - ri : 4;
         __m512 f0[4], f1[4], as[4];
+        bool as_ok = true;
         for (int64_t r = 0; r < rc; ++r) {
             int64_t rr = r_start + ri + r;
+            float asr = azero[rr] ? 0.0f : ascale[rr];
             f0[r] = _mm512_setzero_ps();
             f1[r] = _mm512_setzero_ps();
-            as[r] = _mm512_set1_ps(azero[rr] ? 0.0f : ascale[rr]);
+            as[r] = _mm512_set1_ps(asr);
+            as_ok = as_ok && rt_wpq4_scale_f32_safe(asr);
         }
         for (int64_t gi = 0; gi < ngrp; ++gi) {
             if (gi + 2 < ngrp) {
@@ -4231,9 +4285,16 @@ static inline void rt_ls_wpq4_panel_compact(const uint8_t *wp, const int8_t *as8
                 }
             }
             __m512 sc0 = _mm512_loadu_ps(s0 + gi * 16), sc1 = _mm512_loadu_ps(s1 + gi * 16);
-            for (int64_t r = 0; r < rc; ++r) {
-                f0[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i0[r]), _mm512_mul_ps(as[r], sc0), f0[r]);
-                f1[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i1[r]), _mm512_mul_ps(as[r], sc1), f1[r]);
+            if (__builtin_expect(as_ok && rt_wpq4_scale_vec_safe(sc0) && rt_wpq4_scale_vec_safe(sc1), 1)) {
+                for (int64_t r = 0; r < rc; ++r) {
+                    f0[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i0[r]), _mm512_mul_ps(as[r], sc0), f0[r]);
+                    f1[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(i1[r]), _mm512_mul_ps(as[r], sc1), f1[r]);
+                }
+            } else {
+                for (int64_t r = 0; r < rc; ++r) {
+                    f0[r] = rt_wpq4_scale_fmadd_f64(i0[r], as[r], sc0, f0[r]);
+                    f1[r] = rt_wpq4_scale_fmadd_f64(i1[r], as[r], sc1, f1[r]);
+                }
             }
         }
         for (int64_t r = 0; r < rc; ++r) {
@@ -4394,9 +4455,9 @@ static void rt_ls_draft_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, Rt
             if (d <= 512) {
                 _Alignas(64) float as[512];
                 rt_ls_q4g32_split_a(c->h, as, d);
-                rt_ls_q4g32_presplit(as, L->qw_q, (const float *)L->sc_q, c->q, d, d * tid / nt, d * (tid + 1) / nt);
-                rt_ls_q4g32_presplit(as, L->qw_k, (const float *)L->sc_k, c->k, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
-                rt_ls_q4g32_presplit(as, L->qw_v, (const float *)L->sc_v, c->v, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
+                rt_ls_q4g32_presplit(c->h, as, L->qw_q, (const float *)L->sc_q, c->q, d, d * tid / nt, d * (tid + 1) / nt);
+                rt_ls_q4g32_presplit(c->h, as, L->qw_k, (const float *)L->sc_k, c->k, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
+                rt_ls_q4g32_presplit(c->h, as, L->qw_v, (const float *)L->sc_v, c->v, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
             } else {
                 rt_ls_q4g32_range(c->h, L->qw_q, L->sc_q, c->q, d, d, d * tid / nt, d * (tid + 1) / nt);
                 rt_ls_q4g32_range(c->h, L->qw_k, L->sc_k, c->k, ds->kw, d, ds->kw * tid / nt, ds->kw * (tid + 1) / nt);
@@ -4638,8 +4699,8 @@ static void rt_ls_draft_body(RtLsDraftCtx *c, int tid, int nt, uint32_t *gen, Rt
                     } else
 #endif
                     if (d <= 512) {
-                        rt_ls_q4g32_presplit(as, L->qw_g + b0 * (d / 2), (const float *)L->sc_g + b0 * (d / 32), g_loc, d, 0, nb_l);
-                        rt_ls_q4g32_presplit(as, L->qw_u + b0 * (d / 2), (const float *)L->sc_u + b0 * (d / 32), u_loc, d, 0, nb_l);
+                        rt_ls_q4g32_presplit(c->h, as, L->qw_g + b0 * (d / 2), (const float *)L->sc_g + b0 * (d / 32), g_loc, d, 0, nb_l);
+                        rt_ls_q4g32_presplit(c->h, as, L->qw_u + b0 * (d / 2), (const float *)L->sc_u + b0 * (d / 32), u_loc, d, 0, nb_l);
                     } else {
                         rt_ls_q4g32_range(c->h, L->qw_g + b0 * (d / 2), (const float *)L->sc_g + b0 * (d / 32), g_loc, nb_l, d, 0, nb_l);
                         rt_ls_q4g32_range(c->h, L->qw_u + b0 * (d / 2), (const float *)L->sc_u + b0 * (d / 32), u_loc, nb_l, d, 0, nb_l);
@@ -5201,7 +5262,7 @@ static inline void rt_ls_q4g32_f32_row(const float *a_row, const uint8_t *qw_c0,
     if (K <= 512) {
         _Alignas(64) float as[512];
         rt_ls_q4g32_split_a(a_row, as, K);
-        rt_ls_q4g32_presplit(as, qw_c0, sc_c0, out32, K, 0, nc);
+        rt_ls_q4g32_presplit(a_row, as, qw_c0, sc_c0, out32, K, 0, nc);
         return;
     }
     RtQgemmTask qt;
