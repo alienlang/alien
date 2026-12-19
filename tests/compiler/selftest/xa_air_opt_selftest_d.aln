@@ -1939,3 +1939,37 @@
         (if (null (car vr)) (error (cat "cwclo verify failed: " (str (cdr vr))))
           (xa-air-print-mod m1))))))
 
+;; Partition functions into `(ptw-fns . ext-h-fns)` splitting out any function named `"ext_h"`.
+(def- xa-air-ptw-ipa-split-ext (fns pacc eacc)
+  (if (null fns) (cons (reverse pacc) (reverse eacc))
+    (let ((fn (car fns)))
+      (if (equal (str (xa-air-fn-name fn)) "ext_h")
+        (xa-air-ptw-ipa-split-ext (cdr fns) pacc (cons fn eacc))
+        (xa-air-ptw-ipa-split-ext (cdr fns) (cons fn pacc) eacc)))))
+
+;; Direct AIR-L text harness for `xa-air-pwf-ext-refs-hfns` + `xa-air-ipa-len-range-l-ptw-par`.
+(def xa-air-ptw-ipa-par-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m0 (cdr pr))
+             (sp (xa-air-ptw-ipa-split-ext (xa-air-cwclo-tag-nonmain (xa-air-mod-funcs m0) nil) nil nil))
+             (ext-esc (xa-air-pwf-ext-refs-hfns (cdr sp) (map)))
+             (r (xa-air-ipa-len-range-l-ptw-par (car sp) (xa-air-mod-data m0) ext-esc)))
+        (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) r (xa-air-mod-attrs m0)))))))
+
+;; Direct AIR-L text harness for `xa-air-opt-l-shl-factor-fn`.
+(def xa-air-shl-factor-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m0 (cdr pr))
+             (f1 (xa-air-opt-l-shl-factor-fn (car (xa-air-mod-funcs m0)))))
+        (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (list f1) (xa-air-mod-attrs m0)))))))
+
+;; Direct AIR-L text harness for `xa-air-opt-dom-span-bce-fn`.
+(def xa-air-dom-span-bce-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m0 (cdr pr))
+             (f1 (xa-air-opt-dom-span-bce-fn (car (xa-air-mod-funcs m0)))))
+        (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (list f1) (xa-air-mod-attrs m0)))))))
+

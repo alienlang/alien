@@ -2748,10 +2748,14 @@
                   (cons (car ub) (fx- (cdr ub) c)) nil)))
              (t (xa-air-dsb-ub-extra v def-m span-m))))))))
 
-;; Store proven upper bound `v <= lv - k` (`k >= 0`) into `span-m`.
+;; Store proven signed upper bound `v <= lv - k` (`k >= 0`) into `span-m` (does NOT prove `v >= 0`).
 (def- xa-air-dsb-put-ub (v lv (k i64) span-m)
-  (let* ((uk (cat "ub|" v)) (ou (get span-m uk))
-         (s1 (if (and (pairp ou) (equal (car ou) lv) (fx>= (cdr ou) k)) span-m (put span-m uk (cons lv k))))
+  (let* ((uk (cat "ub|" v)) (ou (get span-m uk)))
+    (if (and (pairp ou) (equal (car ou) lv) (fx>= (cdr ou) k)) span-m (put span-m uk (cons lv k)))))
+
+;; Store proven full non-negative span `0 <= v <= lv - k` (`k >= 0`) into `span-m` (`ub|` + `@` span witness).
+(def- xa-air-dsb-put-span (v lv (k i64) span-m)
+  (let* ((s1 (xa-air-dsb-put-ub v lv k span-m))
          (ak (cat v (cat "@" lv))) (oa (get s1 ak)))
     (if (and (numberp oa) (fx>= oa k)) s1 (put s1 ak k))))
 
