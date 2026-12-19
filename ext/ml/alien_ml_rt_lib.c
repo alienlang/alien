@@ -14640,10 +14640,10 @@ static void st_bf16_prepack_parity(void) {
     /* A prepack panel allocation failure (OOM) must fall back to the per-worker tile path with the same
      * bits, not fail the GEMM: cap the workspace above the tile scratch but below the prepack panels. */
     {
-        const int64_t M = 2048, N = 1024, K = 2048; /* multi-K, prepack-eligible, panels > tile scratch */
+        const int64_t M = 2048, N = 2048, K = 2048; /* multi-K, prepack-eligible, packed B > tile scratch */
         const size_t tile_bytes = (size_t)rt_bf16_pool_workers(&rst->pool, RT_POOL_MAX_THREADS) *
                                   sizeof(RtBf16GemmScratch);
-        const size_t pack_bytes = (size_t)(M + N) * (size_t)K * 2u;
+        const size_t pack_bytes = (size_t)N * (size_t)K * 2u;
         uint16_t *A = (uint16_t *)malloc((size_t)(M * K) * 2u), *B = (uint16_t *)malloc((size_t)(K * N) * 2u);
         uint16_t *ref = (uint16_t *)malloc((size_t)(M * N) * 2u), *out = (uint16_t *)malloc((size_t)(M * N) * 2u);
         RtBf16GemmScratch *scr = (RtBf16GemmScratch *)aligned_alloc(64, sizeof(RtBf16GemmScratch));
