@@ -1076,18 +1076,18 @@
       (let ((e32 (i32-vec-make 0 0)) (e64 (f64-vec-make 0 0.0)))
         (make-spop (make-csrmatrix 0 0 (i32-vec-make 1 0) e32 e64) e32 e32 e64 e32 0))))
 
-  ;; Five-diagonal run rows [i, e): affine elementwise map that auto-vectorizes to 256-bit AVX2 bit-exactly.
-  (def- dia5-rows ((d f64-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64) (o4 i64) (x &f64-vec)
-                   (c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64) (y !f64-vec) (i i64) (e i64)) -> !f64-vec
+  ;; Five-diagonal run rows [i, e) with dst y at param #0 (__pwf fast path, 512-bit AVX-512 %zmm bit-exact).
+  (def- dia5-rows ((y !f64-vec) (d f64-vec) (x &f64-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64) (o4 i64)
+                   (c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64) (i i64) (e i64)) -> !f64-vec
     (if (fx>= i e)
       y
-      (dia5-rows d o0 o1 o2 o3 o4 x c0 c1 c2 c3 c4
+      (dia5-rows
         (f64-vec-set y i (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64-vec-ref d (fx+ o0 i)) (f64-vec-ref x (fx+ i c0))))
                                                   (f64* (f64-vec-ref d (fx+ o1 i)) (f64-vec-ref x (fx+ i c1))))
                                             (f64* (f64-vec-ref d (fx+ o2 i)) (f64-vec-ref x (fx+ i c2))))
                                       (f64* (f64-vec-ref d (fx+ o3 i)) (f64-vec-ref x (fx+ i c3))))
                                 (f64* (f64-vec-ref d (fx+ o4 i)) (f64-vec-ref x (fx+ i c4)))))
-        (fx+ i 1) e)))
+        d x o0 o1 o2 o3 o4 c0 c1 c2 c3 c4 (fx+ i 1) e)))
 
   ;; First diagonal pass over run rows [i, e): y[i] = 0.0 + d[o + i] * x[i + c].
   (def- dia-first ((d f64-vec) (o i64) (x &f64-vec) (c i64) (y !f64-vec) (i i64) (e i64)) -> !f64-vec
@@ -1117,10 +1117,10 @@
                      (s1 i64) (e1 i64) (off i64) (w i64) (ob i64) (db i64)) -> !f64-vec
     (if (fx= w 5)
       (let ((len (fx- e s)) (b0 (fx+ (fx- db s) off)))
-        (dia5-rows dia b0 (fx+ b0 len) (fx+ b0 (fx* 2 len)) (fx+ b0 (fx* 3 len)) (fx+ b0 (fx* 4 len)) x
+        (dia5-rows y dia x b0 (fx+ b0 len) (fx+ b0 (fx* 2 len)) (fx+ b0 (fx* 3 len)) (fx+ b0 (fx* 4 len))
                    (fx+ (i32-vec-ref of ob) off) (fx+ (i32-vec-ref of (fx+ ob 1)) off)
                    (fx+ (i32-vec-ref of (fx+ ob 2)) off) (fx+ (i32-vec-ref of (fx+ ob 3)) off)
-                   (fx+ (i32-vec-ref of (fx+ ob 4)) off) y (fx- s1 off) (fx- e1 off)))
+                   (fx+ (i32-vec-ref of (fx+ ob 4)) off) (fx- s1 off) (fx- e1 off)))
       (dia-passes-off dia of x y s e s1 e1 off w ob db 0)))
 
   ;; Applies plan runs [r, r-end) restricted to rows [r0, r1) into y shifted by off (= r0).
@@ -1141,26 +1141,20 @@
               (dia-run-off dia of x y s e s1 e1 off w (i32-vec-ref rt (fx+ b 3)) (i32-vec-ref rt (fx+ b 4))))
             (fx+ r 1) r-end r0 r1 off)))))
 
-  ;; Non-acyclic 2-lane scatter writer for SELL-12 slice completion (unboxed f64, compact COW path).
-  (def- sell12-store2! ((y !f64-vec) (ord i32-vec) (r i64) (a0 f64) (a1 f64) (tag str)) -> !f64-vec
-    (if (fx< (len tag) 0)
-      (sell12-store2! y ord r a0 a1 tag)
-      (f64-vec-set (f64-vec-set y (i32-vec-ref ord r) a0) (i32-vec-ref ord (fx+ r 1)) a1)))
-
-  ;; Zero-spill 12-accumulator BCE'd SELL-12 slice dot kernel (bit-exact left-to-right sum per row).
+  ;; 12-accumulator BCE'd SELL-12 slice dot kernel with direct 12-store exit (zero sell12-store2! call hops, bit-exact).
   (def- sell12-slice-dot ((si i32-vec) (sd f64-vec) (x &f64-vec) (ord i32-vec) (y !f64-vec) (r i64) (k i64) (end i64)
                           (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64)
                           (a6 f64) (a7 f64) (a8 f64) (a9 f64) (a10 f64) (a11 f64)) -> !f64-vec
     (if (fx>= k end)
-      (sell12-store2!
-        (sell12-store2!
-          (sell12-store2!
-            (sell12-store2!
-              (sell12-store2! (sell12-store2! y ord r a0 a1 "") ord (fx+ r 2) a2 a3 "")
-              ord (fx+ r 4) a4 a5 "")
-            ord (fx+ r 6) a6 a7 "")
-          ord (fx+ r 8) a8 a9 "")
-        ord (fx+ r 10) a10 a11 "")
+      (let* (((y1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set y
+                              (i32-vec-ref ord r) a0) (i32-vec-ref ord (fx+ r 1)) a1)
+                              (i32-vec-ref ord (fx+ r 2)) a2) (i32-vec-ref ord (fx+ r 3)) a3))
+             ((y2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set y1
+                              (i32-vec-ref ord (fx+ r 4)) a4) (i32-vec-ref ord (fx+ r 5)) a5)
+                              (i32-vec-ref ord (fx+ r 6)) a6) (i32-vec-ref ord (fx+ r 7)) a7)))
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set y2
+          (i32-vec-ref ord (fx+ r 8)) a8) (i32-vec-ref ord (fx+ r 9)) a9)
+          (i32-vec-ref ord (fx+ r 10)) a10) (i32-vec-ref ord (fx+ r 11)) a11))
       (sell12-slice-dot si sd x ord y r (fx+ k 12) end
         (f64+ a0  (f64* (f64-vec-ref sd k)          (f64-vec-ref x (i32-vec-ref si k))))
         (f64+ a1  (f64* (f64-vec-ref sd (fx+ k 1))  (f64-vec-ref x (i32-vec-ref si (fx+ k 1)))))
@@ -1175,7 +1169,7 @@
         (f64+ a10 (f64* (f64-vec-ref sd (fx+ k 10)) (f64-vec-ref x (i32-vec-ref si (fx+ k 10)))))
         (f64+ a11 (f64* (f64-vec-ref sd (fx+ k 11)) (f64-vec-ref x (i32-vec-ref si (fx+ k 11))))))))
 
-  ;; Zero-TLS-spill 6-GPR SELL-12 slice loop (passes SpOp directly -> 0 TLS spills vs 7!).
+  ;; Zero-TLS-spill 6-GPR SELL-12 slice loop.
   (def- sell12-apply-slices ((op SpOp) (x &f64-vec) (y !f64-vec) (s i64) (ns i64) (k0 i64)) -> !f64-vec
     (if (fx>= s ns) y
       (let ((k1 (i32-vec-ref (spop-runs op) (fx+ s 1))))
