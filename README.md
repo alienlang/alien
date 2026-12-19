@@ -31,7 +31,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#1-language">1. Language</a></strong> (<a href="docs/language-intro.md">Intro</a> · <a href="docs/language-guide.md">Guide</a> · <a href="docs/WHY-ALIEN-IS-FAST.md">Why It's Fast</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A pure, zero-libc native language for fast, formally verified code across 10 targets.<br>
-      • <strong>65.0 ms</strong> <code>-O1</code> / <strong>196.9 ms</strong> <code>-O2</code> compiles (<strong>16.5x</strong> C <code>-O2</code>, <strong>39.4x</strong> Rust; warm-cache Go <code>53.3 ms</code>, WIP), <strong>1.41x-1.46x</strong> Clang / <strong>1.21x-1.32x</strong> GCC on 11/14 AWFY, <strong>1.51x-2.65x</strong> stdlib vs C/Rust/OpenSSL/Go, <strong>0</strong> static hazards (<strong>5.1x</strong> less Lean LOC).
+      • <strong>65.0 ms</strong> <code>-O1</code> / <strong>196.9 ms</strong> <code>-O2</code> compiles (<strong>16.5x</strong> C <code>-O2</code>, <strong>39.4x</strong> Rust; warm-cache Go <code>53.3 ms</code>, WIP), <strong>1.61x</strong> Clang / <strong>1.51x</strong> GCC on 14/14 AWFY, <strong>1.51x-2.65x</strong> stdlib vs C/Rust/OpenSSL/Go, <strong>0</strong> static hazards (<strong>5.1x</strong> less Lean LOC).
     </td>
   </tr>
   <tr>
@@ -139,15 +139,10 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
     - Steady-state runtime: **1.15x-1.57x** C `-O2`, **2.06x-3.05x** Rust `-O`, and **1.04x-1.68x** Go
     - Managed/dynamic runtimes: **1.85x-9.05x** Node.js, **6.87x-16.6x** Erlang, and **21.0x-64.2x** CPython 3.9
     - `live-codegen` JIT: **44.4 ms** (**1.18x** Node V8)
-  - **[Are We Fast Yet](bench/awfy/README.md) (`11/14` promoted + [14/14 fairness harness](bench/awfy/run_fairness.aln) & [`fairness_results.json`](bench/awfy/fairness_results.json)):**
-    - Checked-in 8-runtime matrix: **1.46x** C (`clang 23.1 -O3`), **1.53x** C++, **1.86x** Rust, **2.21x** Go, **2.54x** OCaml 5.5, **3.11x** V8, and **3.39x** Bun
+  - **[Are We Fast Yet](bench/awfy/README.md) ([14/14 fairness harness](bench/awfy/run_fairness.aln) · [`fairness_results.json`](bench/awfy/fairness_results.json)):**
+    - Genoa 14/14 C-compiler matrix: **1.61x** `clang 23.1 -O3` (**12/14 `#1`**) and **1.51x** `gcc 15.2 -O3` (**12/14 `#1`**); trailing kernels (`Richards`, `Havlak`) marked `Active WIP (optimization in progress)` until `soc`
+    - Checked-in 8-runtime 11/14 matrix: **1.46x** C, **1.53x** C++, **1.86x** Rust, **2.21x** Go, **2.54x** OCaml 5.5, **3.11x** V8, and **3.39x** Bun; allocator & micro audits (`Storage` `12.8 ms` `with-arena` beats both C `malloc` `82.5 ms` and C bump-arena `14.7 ms`; `arr_xform` `3.54 ms` beats native-vectorized Clang `5.69 ms`)
   - **Head-to-head vs. [Rattle](https://github.com/anthropics/rattle) ([Scoreboard](bench/rattle/README.md) · [Raw JSON](bench/rattle/results.json)):** **1.23x** faster AWFY 14/14 geomean, **3/3** mesh raytrace, **5.5x-6.9x** smaller stripped binaries, and **2.98x** faster self-compile (`16.1 s` 1T vs `48.0 s` 24T); `23` `#1`, `2` tie, and `38` trailing rows marked `Active WIP (optimization in progress)` until `soc` ([full breakdown](docs/benchmarks.md#31-alien-vs-rattle-anthropicsrattle-head-to-head-scorecard))
-    - Fresh Genoa C-compiler matrix: **1.39x-1.41x** `clang 23 -O3` (`9/11`), **1.21x** `gcc 11 -O3` (`7/11`), and **1.29x-1.32x** `gcc 15 -O3` across 10 kernels excluding standalone GCC 15 IPA-CP compile-time folding of `Permute(6)` to `0.039 ms` (`0.77x` including folded `Permute`)
-    - Remaining 3 kernels (`CD`, `Havlak`, `Json`): checked into both [`bench/awfy/aln/`](bench/awfy/aln/) and [`bench/awfy/c/awfy.c`](bench/awfy/c/awfy.c), trailing matched flat-arena C by **1.6x-1.8x**, **3.3x-3.7x**, and **2.0x-2.2x** (`Active WIP (optimization in progress)`)
-  - **Allocator transparency & where hand-tuned C still leads ([Honest Ceilings](docs/WHY-ALIEN-IS-FAST.md#6-honest-ceilings-and-where-rivals-still-lead)):**
-    - **AWFY `Storage`:** **2.90x-3.00x** faster than upstream `malloc`/`calloc`/`free` C (`27.75` vs `83.25 ms`); against a custom C bump-arena (`14.90-18.46 ms`), arena C leads by **1.50x-1.86x** (`Active WIP (optimization in progress)`)
-    - **Checked arithmetic:** Default arbitrary-precision `+`/`*` loops run **1.35x-1.50x** slower than unchecked C (**1.04x-1.16x** with explicit `fx+`/`fx*`)
-    - **Unvectorized scalar `i32` loops:** Simple array loops where Clang auto-vectorizes and Alien stays scalar run **4.8x-14.5x** slower than vectorized C (`Active WIP (optimization in progress)`)
 - **Zero Syntax Overhead & Compact Token Cost:**
   - **1.4x-1.7x fewer LLM tokens** (**13.0k** vs 18.3k-22.5k) than Go, Rust, and C (within **1.05x** of Python's `12.3k`)
   - **2.0x-2.5x fewer LOC** than Go, Rust, and C
