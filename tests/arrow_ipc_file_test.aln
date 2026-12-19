@@ -1,0 +1,622 @@
+;;; arrow_ipc_file_test: end-to-end tests for lib/arrow_ipc_file.aln covering zero-copy fd-mmap-ro,
+;;; OSFile fd-pread wave streaming, ReadLimits charging, null_count == 0 validity skipping, Wave 2+ absolute
+;;; block alignment, sparse multi-batch reads (no 64 MiB over-read amplification), valid > 64 MiB fixed-width
+;;; columns, post-close safety (including TNull / 0-row tables), NUL-in-path, writer-less FIFO non-blocking
+;;; rejection, hostile/malformed files, and a 300-iteration (>256 slots) leak-free mmap loop.
+;;; Usage: build/alien -O2 --strict-types --caps io,fs-ro,fs,exec,try --lib-dir lib --file tests/arrow_ipc_file_test.aln --run main
+(import arrow_ipc :as a)
+(import arrow_ipc_file :as af)
+(import arrow_ipc_meta :as m)
+(import arrow_ipc_write :as w)
+(import arrow_ipc_dump :as d)
+(import flatbuffers :as fb)
+(import result :as r)
+
+;; Unwraps an Ok Result or raises.
+(def- ok-arr ((res (r/Result m/Array str))) -> m/Array
+  (match res ((r/Ok x) x) ((r/Err e) (error e))))
+
+;; Unwraps an Ok str Result or raises.
+(def- ok-str ((res (r/Result str str))) -> str
+  (match res ((r/Ok x) x) ((r/Err e) (error e))))
+
+;; Materializes all MmapBatches of an MmapTable into a list of m/Batches.
+(def- mat-all ((bs (list af/MmapBatch)) (acc (list m/Batch))) -> (r/Result (list m/Batch) str) !fs-ro
+  (if (null bs) (r/Ok (reverse acc))
+    (match (af/mmap-materialize-batch (car bs))
+      ((r/Err e) (r/Err e))
+      ((r/Ok mb) (mat-all (cdr bs) (cons mb acc))))))
+
+;; Encapsulates a FlatBuffers Message with continuation marker and 8-byte padding.
+(def- encap-msg ((fb-bytes str)) -> str
+  (let* ((n (len fb-bytes)) (pad (fxand (fx- 8 (fxand n 7)) 7)) (ml (fx+ n pad)))
+    (pad-zeros pad (strbuf-push-slice! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new (fx+ 8 ml)) 4294967295) ml) fb-bytes 0 n))))
+
+;; Appends k zero bytes to sb and freezes it.
+(def- pad-zeros ((k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (pad-zeros (fx- k 1) (strbuf-push-byte! sb 0))))
+
+;; Builds the 8-byte file header ("ARROW1\0\0").
+(def- file-magic-hdr () -> str
+  (pad-zeros 2 (strbuf-push-slice! (strbuf-new 8) "ARROW1" 0 6)))
+
+;; Builds the 8-byte EOS marker (0xFFFFFFFF, 0).
+(def- file-eos () -> str
+  (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 8) 4294967295) 0)))
+
+;; Writes a crafted sparse IPC file with schema sc and explicit list of (offset meta-str body-str body-len) blocks.
+(def- write-crafted-ipc ((path str) (sc m/Schema) (blocks (list (tuple i64 str str i64)))) -> bool !fs
+  (let ((fd (fd-open path 21 384)))
+    (if (fx< fd 0) nil
+      (let* ((sch-m (encap-msg (ok-str (fb/finish (m/message-fb 1 (m/schema-fb sc) 0 nil)))))
+             (_w0 (fd-pwrite fd (cat (file-magic-hdr) sch-m) 0))
+             (bend (write-blocks-fd fd blocks (fx+ 8 (len sch-m)) nil))
+             (ft-bytes (ok-str (fb/finish (m/footer-fb sc nil (reverse (cdr bend)) nil))))
+             (eos-pos (car bend))
+             (tail (cat (file-eos) ft-bytes (bytes-u32 (len ft-bytes)) "ARROW1"))
+             (_wt (fd-pwrite fd tail eos-pos))
+             (_c (fd-close fd)))
+        t))))
+
+;; Writes crafted (offset meta-str body-str body-len) blocks into fd, returning (max-end . rev-Block-list).
+(def- write-blocks-fd ((fd i64) (bs (list (tuple i64 str str i64))) (max-end i64) (acc (list m/Block)))
+  -> (pair i64 (list m/Block)) !fs
+  (if (null bs) (cons max-end acc)
+    (let* ((it (car bs)) (off (at it 0)) (mh (at it 1)) (body (at it 2)) (blen (at it 3))
+           (ml (len mh)) (end (fx+ (fx+ off ml) blen))
+           (_wm (fd-pwrite fd mh off))
+           (_wb (if (fx> (len body) 0) (fd-pwrite fd body (fx+ off ml)) 0))
+           (_wt (if (fx> blen (len body)) (fd-ftruncate fd end) 0))
+           (me2 (if (fx> end max-end) end max-end)))
+      (write-blocks-fd fd (cdr bs) me2 (cons (m/make-block off ml blen) acc)))))
+
+;; Verifies one fixture file across read-file-mmap, read-file-os, and read-file-os-structural vs read-ipc.
+(def- check-one-fixture ((path str)) -> bool (!fs-ro !fs !try)
+  (let* ((raw (mmap-file path))
+         (ref (match (a/read-ipc raw) ((r/Ok tb) (d/dump-table tb)) (_ "")))
+         (mm-ok (match (af/read-file-mmap path)
+                  ((r/Ok mt)
+                   (let* ((v-ok (r/ok-p (af/mmap-validate-table mt)))
+                          (mat-ok (match (mat-all (af/mmaptable-batches mt) nil)
+                                    ((r/Ok mbs) (equal (d/dump-table (a/make-table (af/mmaptable-schema mt) mbs (af/mmaptable-meta mt))) ref))
+                                    (_ nil)))
+                          (_cl (af/mmap-table-close mt)))
+                     (and v-ok mat-ok)))
+                  (_ nil)))
+         (os-ok (match (af/read-file-os path) ((r/Ok tb) (equal (d/dump-table tb) ref)) (_ nil)))
+         (st-ok (match (af/read-file-os-structural path)
+                  ((r/Ok tb) (and (r/ok-p (a/validate-table tb)) (equal (d/dump-table tb) ref)))
+                  (_ nil))))
+    (and (fx> (len ref) 0) mm-ok os-ok st-ok)))
+
+;; Verifies all committed File-format .arrow fixture files under tests/data/arrow/.
+(def- check-all-fixtures ((names (list str))) -> bool (!fs-ro !fs !try)
+  (if (null names) t
+    (and (check-one-fixture (cat "tests/data/arrow/" (car names) ".arrow"))
+         (check-all-fixtures (cdr names)))))
+
+;; Runs n open/validate/close iterations to verify zero mmap table slot or fd leaks (> 256 slots).
+(def- mmap-leak-loop ((path str) (n i64)) -> bool (!fs-ro !fs !try)
+  (if (fx<= n 0) t
+    (match (af/read-file-mmap path)
+      ((r/Ok mt) (progn (af/mmap-table-close mt) (mmap-leak-loop path (fx- n 1))))
+      (_ nil))))
+
+;; Verifies direct zero-copy mmap accessors, typed bulk columns, and post-close safety (including TNull table!).
+(def- check-accessors-and-close ((p1 str) (p-null str)) -> bool (!fs-ro !fs !try)
+  (let* ((sc (w/schema (list (w/field "i64" (m/TInt 64 t) nil nil)
+                             (w/field "f64" (m/TFloat 2) nil nil)
+                             (w/field "i32" (m/TInt 32 t) nil nil)
+                             (w/field "f32" (m/TFloat 1) nil nil)
+                             (w/field "s" (m/TUtf8) nil nil)) nil))
+         (b (w/batch 3 (list (ok-arr (w/int-array (m/TInt 64 t) (list 10 -20 30) nil))
+                             (ok-arr (w/float-array 2 (list 1.5 -2.25 3.0) nil))
+                             (ok-arr (w/int-array (m/TInt 32 t) (list 7 8 9) nil))
+                             (ok-arr (w/float-array 1 (list 0.5 1.5 2.5) nil))
+                             (ok-arr (w/binary-array (m/TUtf8) (list "hi" "" "alien") nil)))))
+         (_w1 (write-file p1 (ok-str (w/write-file sc (list b) (w/default-options)))))
+         (sc-n (w/schema (list (w/field "z" (m/TNull) t nil)) nil))
+         (_wn (write-file p-null (ok-str (w/write-file sc-n (list (w/batch 4 (list (ok-arr (w/null-array 4))))) (w/default-options)))))
+         (ok1 (match (af/read-file-mmap p1)
+                ((r/Ok mt)
+                 (let* ((mb (car (af/mmaptable-batches mt))) (cs (af/mmapbatch-columns mb))
+                        (c0 (at cs 0)) (c1 (at cs 1)) (c2 (at cs 2)) (c3 (at cs 3)) (c4 (at cs 4))
+                        (open-ok (and (fx> (af/mmaptable-handle mt) 0)
+                                      (= (af/mmap-int-at c0 0) 10) (= (af/mmap-int-at c0 1) -20) (= (af/mmap-int-at c0 2) 30)
+                                      (f64= (af/mmap-float-at c1 0) 1.5) (f64= (af/mmap-float-at c1 1) -2.25)
+                                      (equal (af/mmap-bytes-at c4 0) "hi") (equal (af/mmap-bytes-at c4 1) "")
+                                      (equal (af/mmap-bytes-at c4 2) "alien")
+                                      (fx= (i64-vec-len (af/mmap-i64-column c0)) 3)
+                                      (fx= (i64-vec-ref (af/mmap-i64-column c0) 2) 30)
+                                      (fx= (f64-vec-len (af/mmap-f64-column c1)) 3)
+                                      (fx= (i32-vec-len (af/mmap-i32-column c2)) 3)
+                                      (fx= (f32-vec-len (af/mmap-f32-column c3)) 3)
+                                      (r/ok-p (af/mmap-validate-table mt))))
+                        (_cl (af/mmap-table-close mt))
+                        (closed-ok (and (r/err-p (af/mmap-validate-table mt))
+                                        (= (af/mmap-int-at c0 0) 0)
+                                        (f64= (af/mmap-float-at c1 0) 0.0)
+                                        (equal (af/mmap-bytes-at c4 0) "")
+                                        (fx= (i64-vec-len (af/mmap-i64-column c0)) 0))))
+                   (and open-ok closed-ok)))
+                (_ nil)))
+         ;; Item 6: closed TNull MmapTable MUST fail mmap-validate-table immediately.
+         (ok-null (match (af/read-file-mmap p-null)
+                    ((r/Ok mt)
+                     (let* ((open-ok (and (fx> (af/mmaptable-handle mt) 0) (r/ok-p (af/mmap-validate-table mt))))
+                            (_cl (af/mmap-table-close mt))
+                            (closed-err (r/err-p (af/mmap-validate-table mt))))
+                       (and open-ok closed-err)))
+                    (_ nil)))
+         (leak-ok (mmap-leak-loop p1 300))
+         (_u1 (sys-unlink p1)) (_u2 (sys-unlink p-null)))
+    (and ok1 ok-null leak-ok)))
+
+;; Verifies Item 2 (unaligned Wave 2+ block), Item 3 (ReadLimits & oversized aliased/null_count=0),
+;; Item 5 (sparse multi-batch gap without 64 MiB over-read), and Item 6 (valid > 64 MiB fixed-width column).
+(def- check-crafted-and-large ((dir str)) -> bool (!fs-ro !fs !try)
+  (let* ((sc (w/schema (list (w/field "x" (m/TInt 64 t) t nil)) nil))
+         (b1-mh (encap-msg (ok-str (fb/finish (m/message-fb 3 (m/record-batch-fb 1 (list (cons 1 0)) (list (cons 0 0) (cons 0 8)) -1) 8 nil)))))
+         (b1-body (bytes-u64 42))
+         (sch-m (encap-msg (ok-str (fb/finish (m/message-fb 1 (m/schema-fb sc) 0 nil)))))
+         (b0-off (fx+ 8 (len sch-m)))
+         ;; Item 2: Wave 2+ unaligned block at offset 67,108,868 (64 MiB + 4, unaligned!) with valid metadata.
+         (p-unalign (cat dir "/unalign_w2.arrow"))
+         (_wu (write-crafted-ipc p-unalign sc (list (vec b0-off b1-mh b1-body 8) (vec 67108868 b1-mh b1-body 8))))
+         (w2-ok (and (r/err-p (af/read-file-os p-unalign))
+                     (r/err-p (af/read-file-os-structural p-unalign))
+                     (r/err-p (af/read-file-mmap p-unalign))))
+         (_du (sys-unlink p-unalign))
+         ;; Item 5: Sparse aligned 2-batch file (gap > 64 MiB) succeeds under tight 16 KiB limits-bytes (no 64 MiB over-read!).
+         (p-sparse (cat dir "/sparse_gap.arrow"))
+         (_ws (write-crafted-ipc p-sparse sc (list (vec b0-off b1-mh b1-body 8) (vec 68000000 b1-mh b1-body 8))))
+         (tight-16k (m/make-limits 1000 100 64 100000 16384 65536))
+         (zero-lim (m/make-limits 1000 100 64 100000 0 65536))
+         (sparse-ok (and (match (af/read-file-os-limited p-sparse tight-16k)
+                           ((r/Ok tb) (fx= (len (a/table-batches tb)) 2))
+                           (_ nil))
+                         (match (af/read-file-os-structural-limited p-sparse tight-16k)
+                           ((r/Ok tb) (fx= (len (a/table-batches tb)) 2))
+                           (_ nil))
+                         ;; Item 3: limits-bytes = 0 rejects non-empty file BEFORE pread!
+                         (r/err-p (af/read-file-os-limited p-sparse zero-lim))
+                         (r/err-p (af/read-file-os-structural-limited p-sparse zero-lim))))
+         (_ds (sys-unlink p-sparse))
+         ;; Item 3: Oversized batch (> 64 MiB body) with mismatched schema-totals & aliased DoS buffers & null_count=0 validity skip.
+         (p-badtot (cat dir "/big_badtot.arrow"))
+         (bt-mh (encap-msg (ok-str (fb/finish (m/message-fb 3 (m/record-batch-fb 1 (list (cons 1 0) (cons 1 0))
+                                                                                 (list (cons 0 67108864) (cons 0 67108864)) -1) 67108872 nil)))))
+         (_wbt (write-crafted-ipc p-badtot sc (list (vec b0-off bt-mh "" 67108872))))
+         (badtot-ok (r/err-p (af/read-file-os-limited p-badtot (m/make-limits 100 100 64 100000 1024 65536))))
+         (_dbt (sys-unlink p-badtot))
+         ;; Oversized batch with null_count == 0 and a non-empty validity buffer (offset 0, len 16) + 8-byte data buffer at 67108864:
+         ;; must skip reading validity buffer cleanly when null_count == 0!
+         (p-nc0 (cat dir "/big_nc0.arrow"))
+         (nc0-mh (encap-msg (ok-str (fb/finish (m/message-fb 3 (m/record-batch-fb 1 (list (cons 1 0))
+                                                                                  (list (cons 0 16) (cons 67108864 8)) -1) 67108872 nil)))))
+         (_wnc (write-crafted-ipc p-nc0 sc (list (vec b0-off nc0-mh "" 67108872))))
+         (nc0-ok (match (af/read-file-os-limited p-nc0 tight-16k)
+                   ((r/Ok tb) (and (fx= (len (a/table-batches tb)) 1)
+                                   (= (a/int-at (at (m/batch-columns (car (a/table-batches tb))) 0) 0) 0)))
+                   (_ nil)))
+         (_dnc (sys-unlink p-nc0))
+         ;; Item 6: Valid > 64 MiB single fixed-width int64 column (8,912,896 rows = 71,303,168 B = 68 MiB):
+         ;; read-file-mmap + mmap-validate-table passes in O(1) heap AND read-file-os succeeds under default limits
+         ;; while failing cleanly when limits-bytes < 68 MiB!
+         (p-big (cat dir "/valid_68m.arrow"))
+         (big-rows 8912896) (big-bytes 71303168)
+         (big-mh (encap-msg (ok-str (fb/finish (m/message-fb 3 (m/record-batch-fb big-rows (list (cons big-rows 0))
+                                                                                  (list (cons 0 0) (cons 0 big-bytes)) -1) big-bytes nil)))))
+         (_wbig (write-crafted-ipc p-big sc (list (vec b0-off big-mh "" big-bytes))))
+         (big-mm-ok (match (af/read-file-mmap p-big)
+                      ((r/Ok mt)
+                       (let* ((v-ok (r/ok-p (af/mmap-validate-table mt)))
+                              (c0 (at (af/mmapbatch-columns (car (af/mmaptable-batches mt))) 0))
+                              (r-ok (and (= (af/mmap-int-at c0 0) 0) (= (af/mmap-int-at c0 (fx- big-rows 1)) 0)))
+                              (_cl (af/mmap-table-close mt)))
+                         (and v-ok r-ok)))
+                      (_ nil)))
+         (big-os-ok (and (match (af/read-file-os-structural p-big)
+                           ((r/Ok tb) (fx= (m/batch-length (car (a/table-batches tb))) big-rows))
+                           (_ nil))
+                         (r/err-p (af/read-file-os-limited p-big (m/make-limits 100 100 64 10000000 67108864 65536)))))
+         (_dbig (sys-unlink p-big)))
+    (and w2-ok sparse-ok badtot-ok nc0-ok big-mm-ok big-os-ok)))
+
+;; Verifies Item 4: NUL-in-path returns Err without raising, writer-less FIFO returns Err immediately without hanging,
+;; and missing/dir/truncated/corrupt files return clean Errs.
+(def- check-fault-safety ((dir str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let* ((nul-path (strbuf-to-str (strbuf-push-byte! (strbuf-push-slice! (strbuf-new 16) "/tmp/bad" 0 8) 0)))
+         (nul-ok (and (r/err-p (af/read-file-mmap nul-path))
+                      (r/err-p (af/read-file-os nul-path))))
+         (p-bad (cat dir "/bad_trunc.arrow"))
+         (_wb (write-file p-bad "ARROW1truncated"))
+         (bad-ok (and (r/err-p (af/read-file-mmap "/tmp/definitely_missing_arrow_ipc_file_999.arrow"))
+                      (r/err-p (af/read-file-os "/tmp/definitely_missing_arrow_ipc_file_999.arrow"))
+                      (r/err-p (af/read-file-mmap "/tmp"))
+                      (r/err-p (af/read-file-os "/tmp"))
+                      (r/err-p (af/read-file-mmap p-bad))
+                      (r/err-p (af/read-file-os p-bad))))
+         (_db (sys-unlink p-bad))
+         ;; Bounded writer-less FIFO test: must return Err immediately (< 500 ms) via O_NONBLOCK | REGONLY!
+         (p-fifo (cat dir "/writerless.fifo"))
+         (_uf0 (sys-unlink p-fifo))
+         (mk (sys-exec (list "/usr/bin/mkfifo" p-fifo) ""))
+         (fifo-ok (if (fx= (at mk 0) 0)
+                    (let* ((t0 (sys-time-ns))
+                           (e1 (r/err-p (af/read-file-mmap p-fifo)))
+                           (e2 (r/err-p (af/read-file-os p-fifo)))
+                           (dt (fx- (sys-time-ns) t0))
+                           (_uf1 (sys-unlink p-fifo)))
+                      (and e1 e2 (fx< dt 500000000)))
+                    t)))
+    (and nul-ok bad-ok fifo-ok)))
+
+;; Builds k identical TInt 64 fields for multi-column compressed wave limit tests.
+(def- rep-i64-fields ((k i64) (acc (list m/Field))) -> (list m/Field)
+  (if (fx<= k 0) acc (rep-i64-fields (fx- k 1) (cons (w/field (cat "c" (str k)) (m/TInt 64 t) t nil) acc))))
+
+;; Builds k (0 . 0) FieldNodes for empty-row columns.
+(def- rep-zero-nodes ((k i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx<= k 0) acc (rep-zero-nodes (fx- k 1) (cons (cons 0 0) acc))))
+
+;; Builds 2*k buffer descriptors (validity empty, data = 32 KiB compressed buffer with pfx == 0 at off = i * 32768).
+(def- rep-lz4-zero-bufs ((i i64) (k i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= i k) (reverse acc)
+    (rep-lz4-zero-bufs (fx+ i 1) k (cons (cons (fx* i 32768) 32768) (cons (cons 0 0) acc)))))
+
+;; Verifies Round-2 file-reader audit items: compressed-mmap limits-bytes bomb (128 cols x 32 KiB pfx=0 under 1 MiB),
+;; independent 8-byte alignment (odd off=65537, ml=65), dense 4 x 33 MiB OSFile under 180 MiB (no 64 MiB padding),
+;; full oversized-batch preflight before reading 68 MiB, and mmap-validate-table dict-count cache poisoning + schema check.
+(def- check-round2-file-audit ((dir str)) -> bool (!fs-ro !fs !try)
+  (let* ((sc1 (w/schema (list (w/field "x" (m/TInt 64 t) t nil)) nil))
+         (sch1 (encap-msg (ok-str (fb/finish (m/message-fb 1 (m/schema-fb sc1) 0 nil)))))
+         (b0-off (fx+ 8 (len sch1)))
+         ;; 1. Compressed-mmap limits-bytes OOM bomb: 128 cols x 32 KiB compressed (4 MiB total, pfx = 0) under 1 MiB limit.
+         (sc128 (w/schema (rep-i64-fields 128 nil) nil))
+         (sch128 (encap-msg (ok-str (fb/finish (m/message-fb 1 (m/schema-fb sc128) 0 nil)))))
+         (c128-mh (encap-msg (ok-str (fb/finish (m/message-fb 3 (m/record-batch-fb 0 (rep-zero-nodes 128 nil)
+                                                                                   (rep-lz4-zero-bufs 0 128 nil) 0) 4194304 nil)))))
+         (p-bomb (cat dir "/cm_bomb.arrow"))
+         (_wb (write-crafted-ipc p-bomb sc128 (list (vec (fx+ 8 (len sch128)) c128-mh "" 4194304))))
+         (bomb-ok (r/err-p (af/read-file-mmap-limited p-bomb (m/make-limits 100 256 64 100000 1048576 65536))))
+         (_db (sys-unlink p-bomb))
+         ;; 2. Independent 8-byte alignment: two odd fields (offset=65537, meta=65, body=0; XOR low 3 bits == 0).
+         (odd-mh (cat (encap-msg (ok-str (fb/finish (m/message-fb 3 (m/record-batch-fb 0 (list (cons 0 0))
+                                                                                       (list (cons 0 0) (cons 0 0)) -1) 0 nil)))) "x"))
+         (p-odd (cat dir "/odd_align.arrow"))
+         (_wo (write-crafted-ipc p-odd sc1 (list (vec 65537 odd-mh "" 0))))
+         (odd-ok (and (r/err-p (af/read-file-os p-odd))
+                      (r/err-p (af/read-file-os-structural p-odd))
+                      (r/err-p (af/read-file-mmap p-odd))))
+         (_do (sys-unlink p-odd))
+         ;; 3. Dense 4 x 33 MiB back-to-back plain file succeeds under limits-bytes = 180 MiB (zero 64 MiB padding!).
+         (rows33 4325376) (bytes33 34603008)
+         (mh33 (encap-msg (ok-str (fb/finish (m/message-fb 3 (m/record-batch-fb rows33 (list (cons rows33 0))
+                                                                                (list (cons 0 0) (cons 0 bytes33)) -1) bytes33 nil)))))
+         (step33 (fx+ (len mh33) bytes33))
+         (p-dense (cat dir "/dense_4x33m.arrow"))
+         (_wd (write-crafted-ipc p-dense sc1
+                                 (list (vec b0-off mh33 "" bytes33)
+                                       (vec (fx+ b0-off step33) mh33 "" bytes33)
+                                       (vec (fx+ b0-off (fx* step33 2)) mh33 "" bytes33)
+                                       (vec (fx+ b0-off (fx* step33 3)) mh33 "" bytes33))))
+         (dense-ok (match (af/read-file-os-structural-limited p-dense (m/make-limits 100 100 64 10000000 188743680 65536))
+                     ((r/Ok tb) (fx= (len (a/table-batches tb)) 4))
+                     (_ nil)))
+         (_dd (sys-unlink p-dense))
+         ;; 4. Complete oversized-batch preflight: Col 0 is valid 68 MiB int64, Col 1 has invalid FieldNode (nulls > n).
+         ;; Must fail during preflight BEFORE reading the 68 MiB buffer!
+         (sc2 (w/schema (list (w/field "x" (m/TInt 64 t) t nil) (w/field "y" (m/TInt 64 t) t nil)) nil))
+         (sch2 (encap-msg (ok-str (fb/finish (m/message-fb 1 (m/schema-fb sc2) 0 nil)))))
+         (big-rows 8912896) (big-bytes 71303168)
+         (pre-mh (encap-msg (ok-str (fb/finish (m/message-fb 3 (m/record-batch-fb big-rows
+                                                                                  (list (cons big-rows 0) (cons big-rows (fx+ big-rows 1)))
+                                                                                  (list (cons 0 0) (cons 0 big-bytes) (cons 0 0) (cons 0 big-bytes)) -1)
+                                                             big-bytes nil)))))
+         (p-pre (cat dir "/big_preflight.arrow"))
+         (_wp (write-crafted-ipc p-pre sc2 (list (vec (fx+ 8 (len sch2)) pre-mh "" big-bytes))))
+         (pre-ok (r/err-p (af/read-file-os p-pre)))
+         (_dp (sys-unlink p-pre))
+         ;; 5. mmap-validate-table rejects dict-count cache poisoning (same chunk vec, forged count) & invalid schema.
+         (u-chunk (match (w/binary-array (m/TUtf8) (list "a" "b") nil) ((r/Ok x) x) (_ (error "bad"))))
+         (v-cs (vec u-chunk))
+         (d-sc (w/schema (list (w/dict-field "d" (m/TUtf8) (m/TInt 32 t) 9 nil nil)) nil))
+         (ix-ok (cat (bytes-u32 0) (bytes-u32 1)))
+         (ix-bad (cat (bytes-u32 0) (bytes-u32 50)))
+         (mb-e (af/make-mmapbuf 0 0 0 ""))
+         (ma-ok (af/make-mmaparray (m/TUtf8) 2 0 mb-e (af/make-mmapbuf 0 0 8 ix-ok) mb-e (vec)
+                                   (m/make-dict 9 (m/TInt 32 t) v-cs 2)))
+         (ma-bad (af/make-mmaparray (m/TUtf8) 2 0 mb-e (af/make-mmapbuf 0 0 8 ix-bad) mb-e (vec)
+                                    (m/make-dict 9 (m/TInt 32 t) v-cs 99)))
+         (mt-poison (af/make-mmaptable d-sc (list (af/make-mmapbatch 2 (vec ma-ok) (vec 0))
+                                                  (af/make-mmapbatch 2 (vec ma-bad) (vec 0))) nil 0))
+         (bad-sc (m/make-schema (vec (m/make-field "bad7" nil (m/TInt 7 t) nil (vec) nil)) nil))
+         (mt-badsc (af/make-mmaptable bad-sc nil nil 0))
+         (mm-dict-ok (and (r/err-p (af/mmap-validate-table mt-poison))
+                          (r/err-p (af/mmap-validate-table mt-badsc))))
+         ;; 6. Contiguous > 64 MiB plain file with <= 16 MiB batches crossing the 64 MiB seam (exercises read-contig-64
+         ;; AND verifies exact data value on the straddling batch + fallback under tight limits-bytes).
+         (rows10 1310720) (bytes10 10485760)
+         (mh10 (encap-msg (ok-str (fb/finish (m/message-fb 3 (m/record-batch-fb rows10 (list (cons rows10 0))
+                                                                                (list (cons 0 0) (cons 0 bytes10)) -1) bytes10 nil)))))
+         (step10 (fx+ (len mh10) bytes10))
+         (p-seam (cat dir "/contig_7x10m.arrow"))
+         (_wsm (write-crafted-ipc p-seam sc1
+                                  (list (vec b0-off mh10 "" bytes10)
+                                        (vec (fx+ b0-off step10) mh10 "" bytes10)
+                                        (vec (fx+ b0-off (fx* step10 2)) mh10 "" bytes10)
+                                        (vec (fx+ b0-off (fx* step10 3)) mh10 "" bytes10)
+                                        (vec (fx+ b0-off (fx* step10 4)) mh10 "" bytes10)
+                                        (vec (fx+ b0-off (fx* step10 5)) mh10 "" bytes10)
+                                        (vec (fx+ b0-off (fx* step10 6)) mh10 (bytes-u64 777) bytes10))))
+         (seam-ok (and (match (af/read-file-os-structural p-seam)
+                         ((r/Ok tb)
+                          (and (fx= (len (a/table-batches tb)) 7)
+                               (= (a/int-at (at (m/batch-columns (nth 6 (a/table-batches tb))) 0) 0) 777)))
+                         (_ nil))
+                       ;; Tight limit = 75 MiB (fits exact 70 MiB total but not 70 + 10 MiB seam): must fall back and pass!
+                       (match (af/read-file-os-structural-limited p-seam (m/make-limits 100 100 64 10000000 78643200 65536))
+                         ((r/Ok tb) (fx= (len (a/table-batches tb)) 7))
+                         (_ nil))))
+         (_dsm (sys-unlink p-seam)))
+    (and bomb-ok odd-ok dense-ok pre-ok mm-dict-ok seam-ok)))
+
+;; Verifies Round-3 file audit fixes: mmap-materialize-batch structural validation on forged MmapArray/MmapBatch,
+;; raw (-1) retained buffer ReadLimits charging across waves, valid > 256 MiB (264 MiB) column via read-file-os
+;; without 256 MiB cap regression, and oversized-batch minimum buffer length preflight before I/O.
+(def- check-round3-file-audit ((dir str)) -> bool (!io !fs-ro !fs !try)
+  (let* ((mb-e (af/make-mmapbuf 0 0 0 ""))
+         ;; 1. mmap-materialize-batch rejects forged MmapArray (TInt64 len 1000 over 8-byte buffer) and length mismatch.
+         (forged-a (af/make-mmaparray (m/TInt 64 t) 1000 0 mb-e (af/make-mmapbuf 0 0 8 (bytes-u64 1)) mb-e (vec) nil))
+         (forged-b1 (af/make-mmapbatch 1000 (vec forged-a) (vec 0)))
+         (good-a1 (af/make-mmaparray (m/TInt 64 t) 1 0 mb-e (af/make-mmapbuf 0 0 8 (bytes-u64 1)) mb-e (vec) nil))
+         (forged-b2 (af/make-mmapbatch 5 (vec good-a1) (vec 0)))
+         (mat-ok (and (r/err-p (af/mmap-materialize-batch forged-b1))
+                      (r/err-p (af/mmap-materialize-batch forged-b2))
+                      (r/ok-p (af/mmap-materialize-batch (af/make-mmapbatch 1 (vec good-a1) (vec 0))))))
+         ;; 2. Retained raw (-1) buffers in compressed-wave reader charge full backing wave chunk against limits-bytes:
+         ;; 2 waves of 4 MiB raw (-1) buffers (8 MiB live) MUST fail under a 6 MiB ReadLimits budget.
+         (sc1 (w/schema (list (w/field "x" (m/TInt 64 t) nil nil)) nil))
+         (sch1 (encap-msg (ok-str (fb/finish (m/message-fb 1 (m/schema-fb sc1) 0 nil)))))
+         (b0-off (fx+ 8 (len sch1)))
+         (raw4m-rows 524288) (raw4m-len (fx+ 8 (fx* raw4m-rows 8)))
+         (raw-pfx (cat (bytes-u32 4294967295) (bytes-u32 4294967295)))
+         (mh-raw4 (encap-msg (ok-str (fb/finish (m/message-fb 3 (m/record-batch-fb raw4m-rows (list (cons raw4m-rows 0))
+                                                                                  (list (cons 0 0) (cons 0 raw4m-len)) 0)
+                                                              raw4m-len nil)))))
+         ;; Put a 64 MiB gap so the two 4 MiB blocks land in separate waves; each wave's chunk is ~4 MiB retained via raw (-1).
+         (p-raw (cat dir "/raw_neg1_2waves.arrow"))
+         (_wr (write-crafted-ipc p-raw sc1
+                                 (list (vec b0-off mh-raw4 raw-pfx raw4m-len)
+                                       (vec (fx+ b0-off 67108864) mh-raw4 raw-pfx raw4m-len))))
+         (lim6m (m/make-limits 100 100 64 10000000 6291456 65536))
+         (raw-chg-ok (and (r/err-p (af/read-file-os-limited p-raw lim6m))
+                          (r/ok-p (af/read-file-os-limited p-raw (m/make-limits 100 100 64 10000000 16777216 65536)))))
+         (_dr (sys-unlink p-raw))
+         ;; 3. Valid 264 MiB (> 256 MiB) single Int64 column succeeds via read-file-os-structural and read-file-mmap.
+         (rows264 34603008) (bytes264 276824064)
+         (mh264 (encap-msg (ok-str (fb/finish (m/message-fb 3 (m/record-batch-fb rows264 (list (cons rows264 0))
+                                                                                 (list (cons 0 0) (cons 0 bytes264)) -1)
+                                                            bytes264 nil)))))
+         (p-264 (cat dir "/col_264m.arrow"))
+         (_w264 (write-crafted-ipc p-264 sc1 (list (vec b0-off mh264 (bytes-u64 4242) bytes264))))
+         (big264-ok (and (match (af/read-file-os-structural p-264)
+                           ((r/Ok tb) (= (a/int-at (at (m/batch-columns (car (a/table-batches tb))) 0) 0) 4242))
+                           (_ nil))
+                         (match (af/read-file-mmap p-264)
+                           ((r/Ok mt)
+                            (let ((ok (= (af/mmap-int-at (at (af/mmapbatch-columns (car (af/mmaptable-batches mt))) 0) 0) 4242)))
+                              (af/mmap-table-close mt) ok))
+                           (_ nil))))
+         (_d264 (sys-unlink p-264))
+         ;; 4. Oversized-batch preflight rejects short later fixed-width column BEFORE reading Col 0 (68 MiB).
+         (sc2 (w/schema (list (w/field "a" (m/TInt 64 t) nil nil) (w/field "b" (m/TInt 64 t) nil nil)) nil))
+         (sch2 (encap-msg (ok-str (fb/finish (m/message-fb 1 (m/schema-fb sc2) 0 nil)))))
+         (big-rows 8912896) (big-bytes 71303168)
+         (mh-short (encap-msg (ok-str (fb/finish (m/message-fb 3 (m/record-batch-fb big-rows
+                                                                                    (list (cons big-rows 0) (cons big-rows 0))
+                                                                                    (list (cons 0 0) (cons 0 big-bytes) (cons 0 0) (cons 0 8)) -1)
+                                                               big-bytes nil)))))
+         (p-short (cat dir "/big_short_col1.arrow"))
+         (_ws (write-crafted-ipc p-short sc2 (list (vec (fx+ 8 (len sch2)) mh-short "" big-bytes))))
+         (short-ok (match (af/read-file-os-limited p-short (m/make-limits 100 100 64 10000000 104857600 65536))
+                     ((r/Err e) (fx>= (string-find e "too short" 0) 0))
+                     (_ nil)))
+         (_ds (sys-unlink p-short)))
+    (and mat-ok raw-chg-ok big264-ok short-ok)))
+
+;; Verifies Round-4 file audit fixes: mmap-materialize-batch (empty/bad field-idxs, leaf with child, bad UTF-8 dict
+;; chunk offsets, mismatched dict chunk type), retained raw (-1) charging on oversized compressed batches, FixedSizeBinary(0)
+;; in oversized batch, compressed oversized-batch 8-byte prefix preflight before bulk I/O, and > 512 MiB multi-batch files.
+(def- check-round4-file-audit ((dir str)) -> bool (!io !fs-ro !fs !try)
+  (let* ((mb-e (af/make-mmapbuf 0 0 0 ""))
+         ;; 1. mmap-materialize-batch rejects all 4 forged batch/column/dict shapes + mmap-validate-table rejects bad fields.
+         (good-i64 (af/make-mmaparray (m/TInt 64 t) 1 0 mb-e (af/make-mmapbuf 0 0 8 (bytes-u64 7)) mb-e (vec) nil))
+         (bad-flds-empty (af/make-mmapbatch 1 (vec good-i64) (vec)))
+         (bad-flds-dup (af/make-mmapbatch 1 (vec good-i64 good-i64) (vec 0 0)))
+         (i64-with-child (af/make-mmaparray (m/TInt 64 t) 1 0 mb-e (af/make-mmapbuf 0 0 8 (bytes-u64 7)) mb-e (vec good-i64) nil))
+         (bad-child-b (af/make-mmapbatch 1 (vec i64-with-child) (vec 0)))
+         ;; Dictionary chunk with decreasing UTF-8 offsets [0, 5, 2] over "abcde".
+         (bad-u-offs (cat (bytes-u32 0) (bytes-u32 5) (bytes-u32 2)))
+         (bad-u-chunk (m/make-array (m/TUtf8) 2 0 (m/empty-buf) (m/make-buf bad-u-offs 0 12) (m/make-buf "abcde" 0 5) (vec) nil))
+         (ix1 (bytes-u32 0))
+         (da-bad-u (af/make-mmaparray (m/TUtf8) 1 0 mb-e (af/make-mmapbuf 0 0 4 ix1) mb-e (vec)
+                                      (m/make-dict 1 (m/TInt 32 t) (vec bad-u-chunk) 2)))
+         (bad-dchunk-offs-b (af/make-mmapbatch 1 (vec da-bad-u) (vec 0)))
+         ;; Dictionary chunk with mismatched type TInt 64 inside TUtf8 dictionary array.
+         (int-chunk (m/make-array (m/TInt 64 t) 1 0 (m/empty-buf) (m/make-buf (bytes-u64 1) 0 8) (m/empty-buf) (vec) nil))
+         (da-bad-ty (af/make-mmaparray (m/TUtf8) 1 0 mb-e (af/make-mmapbuf 0 0 4 ix1) mb-e (vec)
+                                       (m/make-dict 1 (m/TInt 32 t) (vec int-chunk) 1)))
+         (bad-dchunk-ty-b (af/make-mmapbatch 1 (vec da-bad-ty) (vec 0)))
+         (sc1 (w/schema (list (w/field "x" (m/TInt 64 t) nil nil)) nil))
+         (mt-bad-flds (af/make-mmaptable sc1 (list bad-flds-empty) nil 0))
+         (mat4-ok (and (r/err-p (af/mmap-materialize-batch bad-flds-empty))
+                       (r/err-p (af/mmap-materialize-batch bad-flds-dup))
+                       (r/err-p (af/mmap-materialize-batch bad-child-b))
+                       (r/err-p (af/mmap-materialize-batch bad-dchunk-offs-b))
+                       (r/err-p (af/mmap-materialize-batch bad-dchunk-ty-b))
+                       (r/err-p (af/mmap-validate-table mt-bad-flds))))
+         ;; 2. Oversized compressed batches stored as raw (-1) buffers: 2 x 68 MiB MUST fail under 100 MiB and pass under 200 MiB.
+         (sch1 (encap-msg (ok-str (fb/finish (m/message-fb 1 (m/schema-fb sc1) 0 nil)))))
+         (b0-off (fx+ 8 (len sch1)))
+         (raw-pfx (cat (bytes-u32 4294967295) (bytes-u32 4294967295)))
+         (big-rows 8912896) (big-raw-len (fx+ 8 (fx* big-rows 8)))
+         (mh-bigraw (encap-msg (ok-str (fb/finish (m/message-fb 3 (m/record-batch-fb big-rows (list (cons big-rows 0))
+                                                                                    (list (cons 0 0) (cons 0 big-raw-len)) 0)
+                                                                big-raw-len nil)))))
+         (step-bigraw (fx+ (len mh-bigraw) big-raw-len))
+         (p-2x68 (cat dir "/raw_neg1_2x68m.arrow"))
+         (_w268 (write-crafted-ipc p-2x68 sc1
+                                   (list (vec b0-off mh-bigraw raw-pfx big-raw-len)
+                                         (vec (fx+ b0-off step-bigraw) mh-bigraw raw-pfx big-raw-len))))
+         (lim100m (m/make-limits 100 100 64 20000000 104857600 65536))
+         (lim200m (m/make-limits 100 100 64 20000000 209715200 65536))
+         (raw-big-ok (and (r/err-p (af/read-file-os-structural-limited p-2x68 lim100m))
+                          (match (af/read-file-os-structural-limited p-2x68 lim200m)
+                            ((r/Ok tb) (fx= (len (a/table-batches tb)) 2))
+                            (_ nil))))
+         (_d268 (sys-unlink p-2x68))
+         ;; 3. FixedSizeBinary(0) in > 64 MiB batch succeeds cleanly.
+         (sc-fsb0 (w/schema (list (w/field "x" (m/TInt 64 t) nil nil) (w/field "z" (m/TFixedBinary 0) nil nil)) nil))
+         (sch-fsb0 (encap-msg (ok-str (fb/finish (m/message-fb 1 (m/schema-fb sc-fsb0) 0 nil)))))
+         (big-bytes 71303168)
+         (mh-fsb0 (encap-msg (ok-str (fb/finish (m/message-fb 3 (m/record-batch-fb big-rows
+                                                                                   (list (cons big-rows 0) (cons big-rows 0))
+                                                                                   (list (cons 0 0) (cons 0 big-bytes) (cons 0 0) (cons 0 0)) -1)
+                                                              big-bytes nil)))))
+         (p-fsb0 (cat dir "/big_fsb0.arrow"))
+         (_wf0 (write-crafted-ipc p-fsb0 sc-fsb0 (list (vec (fx+ 8 (len sch-fsb0)) mh-fsb0 "" big-bytes))))
+         (fsb0-ok (r/ok-p (af/read-file-os-structural p-fsb0)))
+         (_df0 (sys-unlink p-fsb0))
+         ;; 4. Compressed oversized-batch 8-byte prefix preflight rejects short declared uncompressed_len & short raw (-1)
+         ;; on Col 1 BEFORE reading Col 0's 68 MiB bulk payload.
+         (sc2 (w/schema (list (w/field "a" (m/TInt 64 t) nil nil) (w/field "b" (m/TInt 64 t) nil nil)) nil))
+         (sch2 (encap-msg (ok-str (fb/finish (m/message-fb 1 (m/schema-fb sc2) 0 nil)))))
+         (b2-off (fx+ 8 (len sch2)))
+         (short-decl (cat (bytes-u32 8) (bytes-u32 0)))
+         (c1-off big-raw-len)
+         (c-bsz (fx+ c1-off 16))
+         (mh-cshort1 (encap-msg (ok-str (fb/finish (m/message-fb 3 (m/record-batch-fb big-rows
+                                                                                     (list (cons big-rows 0) (cons big-rows 0))
+                                                                                     (list (cons 0 0) (cons 0 big-raw-len) (cons 0 0) (cons c1-off 16)) 0)
+                                                                 c-bsz nil)))))
+         (p-cs1 (cat dir "/big_comp_short_decl.arrow"))
+         (_wcs1 (write-crafted-ipc p-cs1 sc2 (list (vec b2-off mh-cshort1 raw-pfx c-bsz))))
+         (_p1 (let ((f1 (fd-open p-cs1 2 0)))
+                (if (fx>= f1 0) (progn (fd-pwrite f1 short-decl (fx+ (fx+ b2-off (len mh-cshort1)) c1-off)) (fd-close f1)) 0)))
+         (p-cs2 (cat dir "/big_comp_short_raw.arrow"))
+         (_wcs2 (write-crafted-ipc p-cs2 sc2 (list (vec b2-off mh-cshort1 raw-pfx c-bsz))))
+         (_p2 (let ((f2 (fd-open p-cs2 2 0)))
+                (if (fx>= f2 0) (progn (fd-pwrite f2 raw-pfx (fx+ (fx+ b2-off (len mh-cshort1)) c1-off)) (fd-close f2)) 0)))
+         (comp-pre-ok (and (match (af/read-file-os-structural-limited p-cs1 lim100m)
+                             ((r/Err e) (fx>= (string-find e "too short" 0) 0))
+                             (_ nil))
+                           (match (af/read-file-os-structural-limited p-cs2 lim100m)
+                             ((r/Err e) (fx>= (string-find e "too short" 0) 0))
+                             (_ nil))))
+         (_dcs1 (sys-unlink p-cs1))
+         (_dcs2 (sys-unlink p-cs2))
+         ;; 5. > 512 MiB multi-batch files: 2 x 264 MiB (528 MiB) succeeds via read-file-mmap (and returns clean Err on
+         ;; read-file-os without trapping); 3 x 200 MiB (600 MiB, buffers <= 256 MiB) succeeds via read-file-os under 1 GiB.
+         (rows264 34603008) (bytes264 276824064)
+         (mh264 (encap-msg (ok-str (fb/finish (m/message-fb 3 (m/record-batch-fb rows264 (list (cons rows264 0))
+                                                                                 (list (cons 0 0) (cons 0 bytes264)) -1)
+                                                            bytes264 nil)))))
+         (step264 (fx+ (len mh264) bytes264))
+         (p-2x264 (cat dir "/two_264m.arrow"))
+         (_w2x264 (write-crafted-ipc p-2x264 sc1
+                                     (list (vec b0-off mh264 (bytes-u64 111) bytes264)
+                                           (vec (fx+ b0-off step264) mh264 (bytes-u64 222) bytes264))))
+         (lim1g (m/make-limits 100 100 64 100000000 1073741824 65536))
+         (multi264-ok (and (match (af/read-file-mmap-limited p-2x264 lim1g)
+                             ((r/Ok mt)
+                              (let* ((bs (af/mmaptable-batches mt))
+                                     (ok (and (fx= (len bs) 2)
+                                              (= (af/mmap-int-at (at (af/mmapbatch-columns (car bs)) 0) 0) 111)
+                                              (= (af/mmap-int-at (at (af/mmapbatch-columns (cadr bs)) 0) 0) 222))))
+                                (af/mmap-table-close mt) ok))
+                             (_ nil))
+                           (r/err-p (af/read-file-os-structural-limited p-2x264 lim1g))))
+         (_d2x264 (sys-unlink p-2x264)))
+    (and mat4-ok raw-big-ok fsb0-ok comp-pre-ok multi264-ok)))
+
+;; Verifies Round-5 file audit fixes: peak (used + sz + batch_bytes) charging before whole-file slice on multi-batch
+;; > 256 MiB files, schema-fields[flds[i]] matching in mmap-validate-table + [0, nc) field-index bounds in
+;; mmap-materialize-batch, and read-file-mmap hint on > 512 MiB uncompressed buffers.
+(def- check-round5-file-audit ((dir str)) -> bool (!io !fs-ro !fs !try)
+  (let* ((mb-e (af/make-mmapbuf 0 0 0 ""))
+         (a-i64 (af/make-mmaparray (m/TInt 64 t) 1 0 mb-e (af/make-mmapbuf 0 0 8 (bytes-u64 42)) mb-e (vec) nil))
+         (a-bool (af/make-mmaparray (m/TBool) 1 0 mb-e (af/make-mmapbuf 0 0 1 "a") mb-e (vec) nil))
+         (sc-ib (w/schema (list (w/field "x" (m/TInt 64 t) nil nil) (w/field "b" (m/TBool) nil nil)) nil))
+         ;; 1. Permuted field-idxs [1, 0]: columns [Int64, Bool] MUST fail against [Int64, Bool]; [Bool, Int64] MUST pass.
+         (b-perm-bad (af/make-mmapbatch 1 (vec a-i64 a-bool) (vec 1 0)))
+         (b-perm-ok (af/make-mmapbatch 1 (vec a-bool a-i64) (vec 1 0)))
+         (b-oob-fld (af/make-mmapbatch 1 (vec a-i64) (vec 99)))
+         (perm-ok (and (r/err-p (af/mmap-validate-table (af/make-mmaptable sc-ib (list b-perm-bad) nil 0)))
+                       (r/ok-p (af/mmap-validate-table (af/make-mmaptable sc-ib (list b-perm-ok) nil 0)))
+                       (r/err-p (af/mmap-materialize-batch b-oob-fld))))
+         ;; 2. 266 MiB file (264 MiB batch + 2 MiB batch): slice peak is 530 MiB -> MUST fail under 270 MiB, pass under 600 MiB.
+         (sc1 (w/schema (list (w/field "x" (m/TInt 64 t) nil nil)) nil))
+         (sch1 (encap-msg (ok-str (fb/finish (m/message-fb 1 (m/schema-fb sc1) 0 nil)))))
+         (b0-off (fx+ 8 (len sch1)))
+         (rows264 34603008) (bytes264 276824064)
+         (rows2 262144) (bytes2 2097152)
+         (mh264 (encap-msg (ok-str (fb/finish (m/message-fb 3 (m/record-batch-fb rows264 (list (cons rows264 0))
+                                                                                 (list (cons 0 0) (cons 0 bytes264)) -1)
+                                                            bytes264 nil)))))
+         (mh2 (encap-msg (ok-str (fb/finish (m/message-fb 3 (m/record-batch-fb rows2 (list (cons rows2 0))
+                                                                               (list (cons 0 0) (cons 0 bytes2)) -1)
+                                                          bytes2 nil)))))
+         (p-266m (cat dir "/slice_266m.arrow"))
+         (_w266 (write-crafted-ipc p-266m sc1
+                                   (list (vec b0-off mh264 (bytes-u64 77) bytes264)
+                                         (vec (fx+ b0-off (fx+ (len mh264) bytes264)) mh2 (bytes-u64 88) bytes2))))
+         (lim270m (m/make-limits 100 100 64 100000000 283115520 65536))
+         (lim600m (m/make-limits 100 100 64 100000000 629145600 65536))
+         (peak-ok (and (r/err-p (af/read-file-os-structural-limited p-266m lim270m))
+                       (match (af/read-file-os-structural-limited p-266m lim600m)
+                         ((r/Ok tb) (fx= (len (a/table-batches tb)) 2))
+                         (_ nil))))
+         (_d266 (sys-unlink p-266m))
+         ;; 3. > 512 MiB uncompressed buffer error mentions read-file-mmap.
+         (rows520 68157440) (bytes520 545259520)
+         (mh520 (encap-msg (ok-str (fb/finish (m/message-fb 3 (m/record-batch-fb rows520 (list (cons rows520 0))
+                                                                                 (list (cons 0 0) (cons 0 bytes520)) -1)
+                                                            bytes520 nil)))))
+         (p-520m (cat dir "/over_512m_buf.arrow"))
+         (_w520 (write-crafted-ipc p-520m sc1 (list (vec b0-off mh520 (bytes-u64 1) bytes520))))
+         (lim1g (m/make-limits 100 100 64 100000000 1073741824 65536))
+         (hint-ok (match (af/read-file-os-structural-limited p-520m lim1g)
+                    ((r/Err e) (fx>= (string-find e "use read-file-mmap" 0) 0))
+                    (_ nil)))
+         (_d520 (sys-unlink p-520m)))
+    (and perm-ok peak-ok hint-ok)))
+
+;; Entry point: runs every arrow_ipc_file check and prints ALL_TESTS_PASSED on success.
+(def main () -> str (!io !fs-ro !fs !exec !try)
+  (let* ((dir (cat "/tmp/arrow_file_test_" (str (fxmod (sys-time-ns) 1000000000))))
+         (_md (sys-mkdir dir))
+         (fixtures (list "big" "big_lz4" "bools" "decimals" "deep"
+                         "delta_file_lz4" "delta_file_plain" "dicts" "dicts_lz4"
+                         "empty" "floats" "ints" "ints_lz4" "lists" "lists_lz4"
+                         "maps" "meta" "multi" "nulls" "strings" "strings_lz4"
+                         "structs" "temporal" "v4"))
+         (f-ok (check-all-fixtures fixtures))
+         (a-ok (check-accessors-and-close (cat dir "/acc.arrow") (cat dir "/null.arrow")))
+         (c-ok (check-crafted-and-large dir))
+         (s-ok (check-fault-safety dir))
+         (r2-ok (check-round2-file-audit dir))
+         (r3-ok (check-round3-file-audit dir))
+         (r4-ok (check-round4-file-audit dir))
+         (r5-ok (check-round5-file-audit dir)))
+    (if (not f-ok) (print "FAIL: fixtures") nil)
+    (if (not a-ok) (print "FAIL: accessors/close/leak") nil)
+    (if (not c-ok) (print "FAIL: crafted/wave2/ReadLimits/68MiB") nil)
+    (if (not s-ok) (print "FAIL: fault safety (NUL/FIFO/bad)") nil)
+    (if (not r2-ok) (print "FAIL: Round-2 file audit checks") nil)
+    (if (not r3-ok) (print "FAIL: Round-3 file audit checks") nil)
+    (if (not r4-ok) (print "FAIL: Round-4 file audit checks") nil)
+    (if (not r5-ok) (print "FAIL: Round-5 file audit checks") nil)
+    (sys-exec (list "/usr/bin/rmdir" dir) "")
+    (if (and f-ok a-ok c-ok s-ok r2-ok r3-ok r4-ok r5-ok) (progn (print "ALL_TESTS_PASSED") "ALL_TESTS_PASSED") "FAIL: arrow_ipc_file_test")))

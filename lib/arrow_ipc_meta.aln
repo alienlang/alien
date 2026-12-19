@@ -21,7 +21,7 @@
           DbHeader dbheader-id dbheader-data dbheader-delta
           Footer footer-version footer-schema footer-dicts footer-batches footer-meta
           Block make-block block-offset block-meta block-body
-          u60-at parse-schema parse-message parse-record-batch parse-dictionary-batch parse-footer block-at block-count
+          u60-at parse-schema validate-schema parse-message parse-record-batch parse-dictionary-batch parse-footer block-at block-count
           check-blocks max-precision type-ok?
           node-at buffer-at count-nodes count-buffers fixed-width type-name
           schema-fb message-fb record-batch-fb dictionary-batch-fb footer-fb)
@@ -317,6 +317,39 @@
             (if (fx= (len cs) 0)
               (dict-ids fs i1 s1 stk)
               (dict-ids cs 0 s1 (if (fx< i1 (len fs)) (cons (cons fs i1) stk) stk))))))))
+
+  ;; True when a dictionary encoding has a signed 64-bit id and a valid integer index type.
+  (def- dictenc-valid? ((d DictEnc)) -> bool
+    (let ((id (dictenc-id d)) (ix (dictenc-index d)))
+      (and (>= id -9223372036854775808)
+           (<= id 9223372036854775807)
+           (match ix ((TInt _b _s) (type-ok? ix)) (_ nil)))))
+
+  ;; Iteratively checks every field's type parameters, child shape, dictionary encoding, and depth <= 64 in O(1) stack.
+  (def- schema-fields-valid? ((fs (vec Field)) (i i64) (depth i64)
+                              (stk (list (tuple (vec Field) i64 i64)))) -> (r/Result bool str)
+    (cond
+      ((fx> depth 64) (r/Err "arrow: schema nesting exceeds the depth limit"))
+      ((fx>= i (len fs))
+       (if (null stk)
+         (r/Ok t)
+         (let ((up (car stk))) (schema-fields-valid? (at up 0) (at up 1) (at up 2) (cdr stk)))))
+      (t (let* ((f (at fs i)) (ty (field-type f)) (d (field-dict f)) (cs (field-children f)) (i1 (fx+ i 1)))
+           (cond
+             ((not (type-ok? ty)) (r/Err (cat "arrow: invalid type parameters for field " (field-name f))))
+             ((not (children-ok? ty cs)) (r/Err (cat "arrow: invalid children for " (type-name ty))))
+             ((and (not (null d)) (not (dictenc-valid? d)))
+              (r/Err (cat "arrow: invalid dictionary encoding for field " (field-name f))))
+             ((fx= (len cs) 0) (schema-fields-valid? fs i1 depth stk))
+             (t (schema-fields-valid? cs 0 (fx+ depth 1)
+                                      (if (fx< i1 (len fs)) (cons (vec fs i1 depth) stk) stk))))))))
+
+  ;; Validates a constructed Schema's field types, child shapes, dictionary encodings, depth, and duplicate dict ids.
+  (def validate-schema ((sc Schema)) -> (r/Result bool str)
+    (let ((fs (schema-fields sc)))
+      (ok-let ((_f (schema-fields-valid? fs 0 1 nil))
+               (_d (dict-ids fs 0 (map) nil)))
+        (r/Ok t))))
 
   ;; Decodes a Schema table: little-endian only, fields under the field and depth limits, copied strings under
   ;; the metadata byte limit, custom metadata.
