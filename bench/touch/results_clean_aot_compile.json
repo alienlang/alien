@@ -43,8 +43,8 @@
   },
   "source_line_counts": {
     "method": "Physical lines including comments and blank lines. Includes generated runtime and entry point sources; excludes build manifests and assets. Counts generated source volume, not code a developer has to write.",
-    "alienpic": {"alien": 737, "swiftui": 10062, "compose": 10593, "swiftui_plus_compose": 20655},
-    "pulse_feed": {"alien": 16, "swiftui": 52, "compose": 3974, "swiftui_plus_compose": 4026}
+    "alienpic": {"alien": 737, "swiftui": 10078, "compose": 10594, "swiftui_plus_compose": 20672},
+    "pulse_feed": {"alien": 16, "swiftui": 52, "compose": 3964, "swiftui_plus_compose": 4016}
   },
   "linux_x86_64": {
     "platform": "linux-x86_64",
@@ -2130,35 +2130,35 @@
         "assemble_debug_wall_us": {
           "runs": 5,
           "warmup": 1,
-          "median_us": 24853092,
-          "p95_us": 25546487,
-          "min_us": 24295316,
-          "iqr_us": 1095898
+          "median_us": 24498235,
+          "p95_us": 24761280,
+          "min_us": 23919426,
+          "iqr_us": 558562
         },
         "assemble_debug_perf_instructions_u": {
           "runs": 5,
-          "insns_u_median": 809613143585,
-          "insns_u_min": 791086388480,
-          "insns_u_max": 821802472179
+          "insns_u_median": 812318320203,
+          "insns_u_min": 787248322855,
+          "insns_u_max": 826947525209
         },
         "assemble_release_r8_wall_us": {
           "runs": 5,
           "warmup": 1,
-          "median_us": 47559959,
-          "p95_us": 48285463,
-          "min_us": 46740767,
-          "iqr_us": 1433102
+          "median_us": 46182160,
+          "p95_us": 47136403,
+          "min_us": 45302993,
+          "iqr_us": 64968
         },
         "assemble_release_r8_perf_instructions_u": {
           "runs": 5,
-          "insns_u_median": 2071556669160,
-          "insns_u_min": 2006885717102,
-          "insns_u_max": 2083809224225
+          "insns_u_median": 2064354252010,
+          "insns_u_min": 2021445610655,
+          "insns_u_max": 2083241013663
         },
         "release_sizes_no_demo_assets": {
           "apk_bytes": 772299,
-          "classes_dex_bytes": 1265496,
-          "classes_dex_gzip9_bytes": 613237
+          "classes_dex_bytes": 1255764,
+          "classes_dex_gzip9_bytes": 608131
         }
       },
       {
@@ -2206,35 +2206,35 @@
         "assemble_debug_wall_us": {
           "runs": 5,
           "warmup": 1,
-          "median_us": 32859558,
-          "p95_us": 33553220,
-          "min_us": 32579059,
-          "iqr_us": 287479
+          "median_us": 30682926,
+          "p95_us": 31558732,
+          "min_us": 29003168,
+          "iqr_us": 476875
         },
         "assemble_debug_perf_instructions_u": {
           "runs": 5,
-          "insns_u_median": 1138722905848,
-          "insns_u_min": 1129264332102,
-          "insns_u_max": 1151361433653
+          "insns_u_median": 1127947653673,
+          "insns_u_min": 1126729035070,
+          "insns_u_max": 1144260144220
         },
         "assemble_release_r8_wall_us": {
           "runs": 5,
           "warmup": 1,
-          "median_us": 67485340,
-          "p95_us": 74468367,
-          "min_us": 63097444,
-          "iqr_us": 4408997
+          "median_us": 58930323,
+          "p95_us": 59849555,
+          "min_us": 58382328,
+          "iqr_us": 1080626
         },
         "assemble_release_r8_perf_instructions_u": {
           "runs": 5,
-          "insns_u_median": 2799089269489,
-          "insns_u_min": 2789484731332,
-          "insns_u_max": 2834932908461
+          "insns_u_median": 2830110023734,
+          "insns_u_min": 2799033822209,
+          "insns_u_max": 2834254271525
         },
         "release_sizes_no_demo_assets": {
           "apk_bytes": 1248127,
-          "classes_dex_bytes": 2118416,
-          "classes_dex_gzip9_bytes": 1030836
+          "classes_dex_bytes": 2118024,
+          "classes_dex_gzip9_bytes": 1030481
         }
       },
       {
