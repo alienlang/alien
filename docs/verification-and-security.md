@@ -495,7 +495,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **261** Lean 4 proof files prove **11,210 public / 14,721 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **263** Lean 4 proof files prove **11,266 public / 14,777 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable & TV x86-64:** `make verify-acr`, `make verify-tv`, `make verify-ml`, `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`, `make verify-f32-math`, `make verify-swiss-map`, `make verify-tv-x86`
@@ -793,11 +793,17 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 18
   - **Total Theorems:** 66
   - **Make Target / Notes:** `make verify-swiss-map` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 26 production roots from [`lib/swiss_map.aln`](../lib/swiss_map.aln) via [`check-swiss-extraction.aln`](../bench/verify/swiss_map/check-swiss-extraction.aln), Init-only Lean 4.36.0 proofs covering 61-bit SplitMix61 hash bijectivity (`swiss_hash_bijective`), borrow-free 4-byte SWAR tag/empty/avail bitmask exactness (`swar_match_exact`, `pack16_lane16_exact`, `pack_cm16_exact`), triangular probe bijection (`triangular_probe_bijection`), load-factor/MAX-CAP rehash growth invariants (`load_factor_leaves_empty`, `rehash_cap_leaves_growth`), group bounds (`ctrl_group_in_bounds`), and 32-bit key/val packing (`i64_u32_roundtrip`), 100% `#print axioms`-audited, plus 18/18 real-production macro/function semantic mutant kills via [`test-swiss-mutants.aln`](../bench/verify/swiss_map/test-swiss-mutants.aln); clean-room architecture inspired by `anthropics/rattle` and Abseil SwissTable)
+- **AlienServe-Scale Multi-GPU Tensor Parallelism (Sharding, Staging Slab & Collective Protocol Models):**
+  - **Directory / Files:** [`bench/verify/serve_scale/`](../bench/verify/serve_scale/) (`TpShardArenaProofs`, `TpCollectiveProtocolProofs`)
+  - **Files:** 2
+  - **Public Theorems:** 56
+  - **Total Theorems:** 56
+  - **Make Target / Notes:** `make verify-ml` (verified via `tests/ml/m13_lean_ml_proofs_test.aln` alongside `bench/verify/ml/`, `0 sorry`, `0` custom axioms, 56/56 `#print axioms` audited) covering `tp_col_partition_bijection`, `tp_row_matmul_sum_exact`, 16-aligned non-uniform `tp_vocab_slice_partition`, arbitrary-TP `tp_vocab_argmax_equiv`, 256-byte-aligned UInt64-safe `tp_staging_arena_disjoint_u64`, 2-slot double-buffer overwrite freedom (`tp_double_buf_no_overwrite`, `flagSlot_skew_le_two`), full `|obs - target| < 2^31` wraparound (`tp_u32_wrap_order_sound`), multi-rank `mb=2` event-DAG RAW/WAR/WAW hazard freedom (`tp_mb2_dag_hazard_free`), and 2-slot fail-closed poison safety (`tp_poison_monotone_fail_closed`); see [AlienServe-Scale Design](ALIEN-SERVE-SCALE-DESIGN.md)
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **261**
-  - **Public Theorems:** **11,210**
-  - **Total Theorems:** **14,721**
+  - **Files:** **263**
+  - **Public Theorems:** **11,266**
+  - **Total Theorems:** **14,777**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

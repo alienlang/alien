@@ -2412,20 +2412,30 @@ sync-doc-links: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tools/scripts/sync-doc-links.aln
 
 # Verify the Alien-ML Lean 4 proofs bench/verify/ml/*.lean (arena/plan memory safety, lossless speculative decoding,
-# Q8_0/Q4 quantization bounds, TP4 serving safety) through the m13 driver: one parallel batch (VERIFY_JOBS workers) compiles and audits
-# each file exactly once with `run_verify.aln --verify-acr-file` (the verify-acr gate: static scan, then
-# `lean -DwarningAsError=true` with a synthetic `#print axioms` per public theorem, standard axioms only, and the gate's
-# audited count must equal the driver's own theorem count), alongside the gate's `--scan-lean-file` on each file and
-# the Neon R32 bypass regression (each fixture must fail that gate while plain lean compiles it silently).
-# FAILS, exit 1, if lean is missing, like verify-acr: the proofs are the point of this target.
+# Q8_0/Q4 quantization bounds, TP4 serving safety, RecSys) and bench/verify/serve_scale/*.lean (AlienServe-Scale TP
+# sharding, staging slab, and collective protocol safety) through the m13 driver: one parallel batch (VERIFY_JOBS
+# workers) compiles and audits each file exactly once with `run_verify.aln --verify-acr-file` (the verify-acr gate:
+# static scan, then `lean -DwarningAsError=true` with a synthetic `#print axioms` per public theorem, standard axioms
+# only, and the gate's audited count must equal the driver's own theorem count), alongside the gate's
+# `--scan-lean-file` on each file and the Neon R32 bypass regression (each fixture must fail that gate while plain lean
+# compiles it silently). FAILS, exit 1, if lean is missing, like verify-acr: the proofs are the point of this target.
 verify-ml: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	if [ -n "$(LEAN)" ]; then \
+		[ -x "$(LEAN)" ] || { echo "ERROR: LEAN=$(LEAN) is not executable" >&2; exit 1; }; \
+		set -- --lean "$(LEAN)"; \
+	else \
+		command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+		set --; \
+	fi; \
 	for req in ArenaPlanProofs QuantBoundProofs SpecDecodeProofs ServingSafetyProofs RecSysProofs; do \
 		[ -f "bench/verify/ml/$$req.lean" ] || { echo "ERROR: missing bench/verify/ml/$$req.lean" >&2; exit 1; }; \
 	done; \
+	for req in bench/verify/serve_scale/TpShardArenaProofs.lean bench/verify/serve_scale/TpCollectiveProtocolProofs.lean; do \
+		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
+	done; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
-	build/alien-run --lib-dir lib tests/ml/m13_lean_ml_proofs_test.aln --require-lean --jobs "$(VERIFY_JOBS)"
+	build/alien-run --lib-dir lib tests/ml/m13_lean_ml_proofs_test.aln --require-lean --jobs "$(VERIFY_JOBS)" "$$@"
 
 # Run Lean 4 formal verifiability benchmark (FAILS, exit 1, if lean is missing: the proof stages are the point of this target; pure Alien harness, zero python3)
 # Note: verify-crypto already runs all 24 crypto Lean files + drift checks, so verify-crypto-lean is not repeated here,
