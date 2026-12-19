@@ -28,10 +28,14 @@
   (struct DCtx
     (app str) (m fe/MirMod) (state-tidx i64) (state-tys (list DTy))
     (kt-strs (map str i64)) (fn-map (map i64 fe/MirFn)) (flat-init bool))
-  ;; Mutable-style lowering state tracking local IDs, state reads, list IDs, nodes, work, and RTL flag.
+  ;; Mutable-style lowering state tracking local IDs, state reads, list IDs, nodes, work, arena, and whole-state use.
   (struct DSt
     (next-var i64) (used-st-fields (map i64 bool)) (list-ids (map i64 bool))
-    (nodes i64) (work-est i64) (used-st-whole bool) (need-sys-dir bool))
+    (nodes i64) (work-est i64) (arena-est i64) (used-st-whole bool))
+  ;; Flattened boolean-chain result distinguishing empty valid (and) from fail-closed empty (or).
+  (data BoolFlat (BFOk (xs (list fe/MirExpr))) (BFFail))
+  ;; Pre-flattening str-cat tree lowering result carrying updated state, byte upper bound, and flat Kotlin/Swift chunks.
+  (data CatRes (CatOk (st DSt) (sb i64) (k-acc (list str)) (s-acc (list str))) (CatFail))
   ;; Lowering outcome carrying updated state and typed DVal (or failure).
   (data DRes (DOk (st DSt) (v DVal)) (DFail))
   ;; VNode lowering outcome carrying updated state, Kotlin code, and Swift code (or failure).
@@ -120,35 +124,30 @@
   (def- fresh-var ((st DSt)) -> (pair DSt str)
     (let ((k (dst-next-var st)))
       (cons (make-dst (fx+ k 1) (dst-used-st-fields st) (dst-list-ids st) (dst-nodes st)
-                      (dst-work-est st) (dst-used-st-whole st) (dst-need-sys-dir st))
+                      (dst-work-est st) (dst-arena-est st) (dst-used-st-whole st))
             (cat "_v" (str k)))))
   ;; Record a State field index read from `_st` so flat-init emits only referenced local vals.
   (def- record-st-field ((st DSt) (fidx i64)) -> DSt
     (if (has (dst-used-st-fields st) fidx) st
       (make-dst (dst-next-var st) (put (dst-used-st-fields st) fidx t) (dst-list-ids st) (dst-nodes st)
-                (dst-work-est st) (dst-used-st-whole st) (dst-need-sys-dir st))))
+                (dst-work-est st) (dst-arena-est st) (dst-used-st-whole st))))
   ;; Mark that whole `_st` or `<App>DirectState` is referenced as a value (requires DirectState class).
   (def- mark-st-whole ((st DSt)) -> DSt
     (if (dst-used-st-whole st) st
       (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) (dst-nodes st)
-                (dst-work-est st) t (dst-need-sys-dir st))))
-  ;; Mark that SwiftUI asymmetric padding needs `@Environment(\.layoutDirection) private var _sysDir`.
-  (def- mark-sys-dir ((st DSt)) -> DSt
-    (if (dst-need-sys-dir st) st
-      (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) (dst-nodes st)
-                (dst-work-est st) (dst-used-st-whole st) t)))
-  ;; Charge conservative canonical per-turn work units (fails closed above 400,000 of 1,000,000 budget).
-  (def- charge-work ((st DSt) (u i64)) -> (? DSt)
-    (let ((w (fx+ (dst-work-est st) u)))
-      (if (fx> w 400000) nil
+                (dst-work-est st) (dst-arena-est st) t)))
+  ;; Charge conservative canonical per-turn work (<= 400k of 1M) and C frame-arena bytes (<= 1 MiB of 4 MiB).
+  (def- charge-res ((st DSt) (u i64) (ab i64)) -> (? DSt)
+    (let ((w (fx+ (dst-work-est st) u)) (a (fx+ (dst-arena-est st) ab)))
+      (if (or (fx> w 400000) (fx> a 1048576)) nil
         (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) (dst-nodes st)
-                  w (dst-used-st-whole st) (dst-need-sys-dir st)))))
-  ;; Increment visited AST node counter and charge per-node canonical work (fails closed at > 2048 nodes).
+                  w a (dst-used-st-whole st)))))
+  ;; Increment visited AST node counter and charge per-node canonical work/arena (fails closed at > 2048 nodes).
   (def- bump-nodes ((st DSt)) -> (? DSt)
-    (let ((n (fx+ (dst-nodes st) 1)) (w (fx+ (dst-work-est st) 64)))
-      (if (or (fx> n 2048) (fx> w 400000)) nil
+    (let ((n (fx+ (dst-nodes st) 1)) (w (fx+ (dst-work-est st) 32)) (a (fx+ (dst-arena-est st) 96)))
+      (if (or (fx> n 2048) (fx> w 400000) (fx> a 1048576)) nil
         (make-dst (dst-next-var st) (dst-used-st-fields st) (dst-list-ids st) n
-                  w (dst-used-st-whole st) (dst-need-sys-dir st)))))
+                  w a (dst-used-st-whole st)))))
   ;; Fetch nth DVal from a list (nil if out of bounds).
   (def- nth-dval ((xs (list DVal)) (i i64)) -> (? DVal)
     (cond ((null xs) nil) ((fx= i 0) (car xs)) (t (nth-dval (cdr xs) (fx- i 1)))))
@@ -269,70 +268,83 @@
          (let* ((kop (if (equal op "=") "==" op))
                 (sw-eq (cat "(" (dval-sw a) ").utf8.elementsEqual((" (dval-sw b) ").utf8)"))
                 (sw-ex (if (equal op "=") (cat "(" sw-eq ")") (cat "(!(" sw-eq "))")))
-                (st1 (charge-work st (fx+ 1 (min64 (dval-max-sb a) (dval-max-sb b))))))
+                (st1 (charge-res st (fx+ 1 (fx/ (max64 (dval-max-sb a) (dval-max-sb b)) 8)) 0)))
            (if (null st1) (DFail)
              (DOk st1 (make-dval (DTBool) (cat "(" (dval-kt a) " " kop " " (dval-kt b) ")")
                                  sw-ex nil 0 0 0 nil nil 0 nil)))))
         (t (DFail)))))
-  ;; Flatten nested MEStrOp "cat" trees into a flat left-to-right expression list in O(N).
-  (def- flatten-str-cat ((xs (list fe/MirExpr)) (acc (list fe/MirExpr))) -> (list fe/MirExpr)
-    (if (null xs) (reverse acc)
-      (match (car xs)
-        ((fe/MEStrOp op sub)
-         (if (equal op "cat")
-           (flatten-str-cat (cdr xs) (flatten-str-cat-rev sub acc))
-           (flatten-str-cat (cdr xs) (cons (car xs) acc))))
-        (_ (flatten-str-cat (cdr xs) (cons (car xs) acc))))))
-  ;; Push flattened str-cat sub-expressions in reverse onto acc in O(N).
-  (def- flatten-str-cat-rev ((xs (list fe/MirExpr)) (acc (list fe/MirExpr))) -> (list fe/MirExpr)
-    (if (null xs) acc
-      (match (car xs)
-        ((fe/MEStrOp op sub)
-         (if (equal op "cat")
-           (flatten-str-cat-rev (cdr xs) (flatten-str-cat-rev sub acc))
-           (flatten-str-cat-rev (cdr xs) (cons (car xs) acc))))
-        (_ (flatten-str-cat-rev (cdr xs) (cons (car xs) acc))))))
-  ;; Fold lowered string arguments in O(N) with cumulative canonical work accounting and concrete Swift.String typing.
-  (def- fold-str-cat ((vs (list DVal)) (st DSt) (k-acc (list str)) (s-acc (list str)) (sb i64)) -> DRes
-    (cond
-      ((fx> sb (nc/AM-STR-MAX-BYTES)) (DFail))
-      ((null vs)
-       (if (null k-acc)
-         (DOk st (make-dval (DTStr) "\"\"" "Swift.String(\"\")" nil 0 0 0 nil nil 0 nil))
-         (DOk st (make-dval (DTStr) (cat "(" (bytes-concat (reverse k-acc)) ")")
-                            (cat "Swift.String(\"" (bytes-concat (reverse s-acc)) "\")") nil 0 0 0 nil nil sb nil))))
-      (t
-       (let ((v (car vs)))
-         (if (not (dty-eq? (dval-ty v) (DTStr))) (DFail)
-           (let* ((sb1 (fx+ sb (dval-max-sb v)))
-                  (st1 (if (null k-acc) st (charge-work st (fx+ 1 sb1)))))
-             (if (null st1) (DFail)
-               (let ((k1 (if (null k-acc) (cons (dval-kt v) k-acc) (cons (dval-kt v) (cons " + " k-acc))))
-                     (s1 (cons (cat "\\(" (dval-sw v) ")") s-acc)))
-                 (fold-str-cat (cdr vs) st1 k1 s1 sb1)))))))))
-  ;; Lower MEStrOp ("cat", "from-int", "byte-len").
+  ;; Lower one expression inside a str-cat tree, preserving pre-flattening MIR work & arena costs while emitting flat O(N) chunks.
+  (def- lower-str-cat-node ((e fe/MirExpr) (ctx DCtx) (env (map str DBind)) (st DSt)
+                            (depth i64) (k-acc (list str)) (s-acc (list str))) -> CatRes
+    (match e
+      ((fe/MEStrOp op sub)
+       (if (equal op "cat")
+         (let ((st0 (bump-nodes st)))
+           (if (null st0) (CatFail)
+             (lower-str-cat-args sub ctx env st0 depth nil 0 k-acc s-acc)))
+         (match (lower-expr e ctx env st depth)
+           ((DFail) (CatFail))
+           ((DOk st1 v)
+            (if (not (dty-eq? (dval-ty v) (DTStr))) (CatFail)
+              (CatOk st1 (dval-max-sb v)
+                     (if (null k-acc) (cons (dval-kt v) k-acc) (cons (dval-kt v) (cons " + " k-acc)))
+                     (cons (cat "\\(" (dval-sw v) ")") s-acc)))))))
+      (_
+       (match (lower-expr e ctx env st depth)
+         ((DFail) (CatFail))
+         ((DOk st1 v)
+          (if (not (dty-eq? (dval-ty v) (DTStr))) (CatFail)
+            (CatOk st1 (dval-max-sb v)
+                   (if (null k-acc) (cons (dval-kt v) k-acc) (cons (dval-kt v) (cons " + " k-acc)))
+                   (cons (cat "\\(" (dval-sw v) ")") s-acc))))))))
+  ;; Fold args of one unflattened MEStrOp "cat", charging canonical intermediate work & frame-arena allocations at each step.
+  (def- lower-str-cat-args ((xs (list fe/MirExpr)) (ctx DCtx) (env (map str DBind)) (st DSt)
+                            (depth i64) (started bool) (cur-sb i64) (k-acc (list str)) (s-acc (list str))) -> CatRes
+    (if (null xs) (CatOk st cur-sb k-acc s-acc)
+      (match (lower-str-cat-node (car xs) ctx env st depth k-acc s-acc)
+        ((CatFail) (CatFail))
+        ((CatOk st1 sb1 k1 s1)
+         (let ((nxt-sb (if started (fx+ cur-sb sb1) sb1)))
+           (if (fx> nxt-sb (nc/AM-STR-MAX-BYTES)) (CatFail)
+             (let ((st2 (if started (charge-res st1 (fx+ 1 (fx/ nxt-sb 8)) (fx+ 16 nxt-sb)) st1)))
+               (if (null st2) (CatFail)
+                 (lower-str-cat-args (cdr xs) ctx env st2 depth t nxt-sb k1 s1)))))))))
+  ;; Lower MEStrOp ("cat", "from-int", "byte-len") with pre-flattening canonical work and arena accounting.
   (def- lower-strop ((op str) (args (list fe/MirExpr)) (ctx DCtx) (env (map str DBind))
                      (st DSt) (depth i64)) -> DRes
-    (let* ((flat-args (if (equal op "cat") (flatten-str-cat args nil) args))
-           (lr (lower-expr-list flat-args ctx env st depth nil)))
-      (if (null lr) (DFail)
-        (let ((st1 (car lr)) (vs (cdr lr)))
-          (cond
-            ((equal op "cat")
+    (cond
+      ((equal op "cat")
+       (cond
+         ((null args) (DOk st (make-dval (DTStr) "\"\"" "Swift.String(\"\")" nil 0 0 0 nil nil 0 nil)))
+         ((null (cdr args))
+          (match (lower-expr (car args) ctx env st depth)
+            ((DFail) (DFail))
+            ((DOk st1 v) (if (dty-eq? (dval-ty v) (DTStr)) (DOk st1 v) (DFail)))))
+         (t
+          (match (lower-str-cat-args args ctx env st depth nil 0 nil nil)
+            ((CatFail) (DFail))
+            ((CatOk st1 sb k-acc s-acc)
+             (if (null k-acc)
+               (DOk st1 (make-dval (DTStr) "\"\"" "Swift.String(\"\")" nil 0 0 0 nil nil 0 nil))
+               (DOk st1 (make-dval (DTStr) (cat "(" (bytes-concat (reverse k-acc)) ")")
+                                   (cat "Swift.String(\"" (bytes-concat (reverse s-acc)) "\")")
+                                   nil 0 0 0 nil nil sb nil))))))))
+      (t
+       (let ((lr (lower-expr-list args ctx env st depth nil)))
+         (if (null lr) (DFail)
+           (let ((st1 (car lr)) (vs (cdr lr)))
              (cond
-               ((null vs) (DOk st1 (make-dval (DTStr) "\"\"" "Swift.String(\"\")" nil 0 0 0 nil nil 0 nil)))
-               ((and (null (cdr vs)) (dty-eq? (dval-ty (car vs)) (DTStr))) (DOk st1 (car vs)))
-               (t (fold-str-cat vs st1 nil nil 0))))
-            ((and (equal op "from-int") (fx= (len vs) 1) (dty-eq? (dval-ty (car vs)) (DTInt)))
-             (let ((a (car vs)))
-               (DOk st1 (make-dval (DTStr) (cat "(" (dval-kt a) ").toString()")
-                                   (cat "Swift.String(" (dval-sw a) ")") nil 0 0 0 nil nil 20 nil))))
-            ((and (equal op "byte-len") (fx= (len vs) 1) (dty-eq? (dval-ty (car vs)) (DTStr)))
-             (let ((a (car vs)))
-               (DOk st1 (make-dval (DTInt) (cat "(" (dval-kt a) ").toByteArray(Charsets.UTF_8).size.toLong()")
-                                   (cat "Swift.Int64((" (dval-sw a) ").utf8.count)")
-                                   nil 0 0 (dval-max-sb a) nil nil 0 nil))))
-            (t (DFail)))))))
+               ((and (equal op "from-int") (fx= (len vs) 1) (dty-eq? (dval-ty (car vs)) (DTInt)))
+                (let ((a (car vs)) (st2 (charge-res st1 2 32)))
+                  (if (null st2) (DFail)
+                    (DOk st2 (make-dval (DTStr) (cat "(" (dval-kt a) ").toString()")
+                                        (cat "Swift.String(" (dval-sw a) ")") nil 0 0 0 nil nil 20 nil)))))
+               ((and (equal op "byte-len") (fx= (len vs) 1) (dty-eq? (dval-ty (car vs)) (DTStr)))
+                (let ((a (car vs)))
+                  (DOk st1 (make-dval (DTInt) (cat "(" (dval-kt a) ").toByteArray(Charsets.UTF_8).size.toLong()")
+                                      (cat "Swift.Int64((" (dval-sw a) ").utf8.count)")
+                                      nil 0 0 (dval-max-sb a) nil nil 0 nil))))
+               (t (DFail)))))))))
   ;; Verify each constructor argument matches the State struct's field types.
   (def- check-state-args ((vs (list DVal)) (tys (list DTy))) -> bool
     (cond
@@ -394,21 +406,23 @@
                   (kl (cat "val " loc " = " (dval-kt v) "; "))
                   (sl (cat "let " loc " = " (dval-sw v) "; ")))
              (lower-let-expr (cdr bs) body ctx env1 st2 depth (cons kl k-acc) (cons sl s-acc))))))))
-  ;; Flatten nested same-operator MEAnd / non-empty MEOr chains in O(N), preserving short-circuit order & empty-(or) rejection.
-  (def- flatten-bool-rev ((xs (list fe/MirExpr)) (is-and bool) (acc (list fe/MirExpr))) -> (? (list fe/MirExpr))
-    (if (null xs) acc
+  ;; Flatten nested same-operator MEAnd / non-empty MEOr chains in O(N), keeping empty (and) valid and empty (or) rejected.
+  (def- flatten-bool-rev ((xs (list fe/MirExpr)) (is-and bool) (acc (list fe/MirExpr))) -> BoolFlat
+    (if (null xs) (BFOk acc)
       (match (car xs)
         ((fe/MEAnd sub)
          (if is-and
-           (let ((r1 (flatten-bool-rev sub t acc)))
-             (if (null r1) nil (flatten-bool-rev (cdr xs) t r1)))
+           (match (flatten-bool-rev sub t acc)
+             ((BFFail) (BFFail))
+             ((BFOk r1) (flatten-bool-rev (cdr xs) t r1)))
            (flatten-bool-rev (cdr xs) nil (cons (car xs) acc))))
         ((fe/MEOr sub)
          (cond
-           ((null sub) nil)
+           ((null sub) (BFFail))
            ((not is-and)
-            (let ((r1 (flatten-bool-rev sub nil acc)))
-              (if (null r1) nil (flatten-bool-rev (cdr xs) nil r1))))
+            (match (flatten-bool-rev sub nil acc)
+              ((BFFail) (BFFail))
+              ((BFOk r1) (flatten-bool-rev (cdr xs) nil r1))))
            (t (flatten-bool-rev (cdr xs) t (cons (car xs) acc)))))
         (_ (flatten-bool-rev (cdr xs) is-and (cons (car xs) acc))))))
   ;; Lower MEAnd / MEOr boolean short-circuit chains in O(N); fail closed on empty (or) (NilVal in runtime).
@@ -475,12 +489,14 @@
                                               (max64 (dval-max-i tv) (dval-max-i ev))
                                               nil nil (max64 (dval-max-sb tv) (dval-max-sb ev)) nil))))))))))))
           ((fe/MEAnd xs)
-           (let ((fl (flatten-bool-rev xs t nil)))
-             (if (null fl) (DFail) (lower-bool-chain (reverse fl) t ctx env st0 depth nil nil))))
+           (match (flatten-bool-rev xs t nil)
+             ((BFFail) (DFail))
+             ((BFOk fl) (lower-bool-chain (reverse fl) t ctx env st0 depth nil nil))))
           ((fe/MEOr xs)
            (if (null xs) (DFail)
-             (let ((fl (flatten-bool-rev xs nil nil)))
-               (if (null fl) (DFail) (lower-bool-chain (reverse fl) nil ctx env st0 depth nil nil)))))
+             (match (flatten-bool-rev xs nil nil)
+               ((BFFail) (DFail))
+               ((BFOk fl) (lower-bool-chain (reverse fl) nil ctx env st0 depth nil nil)))))
           ((fe/MENot a)
            (match (lower-expr a ctx env st0 depth)
              ((DFail) (DFail))
@@ -500,8 +516,9 @@
            (if (not (and (fx= tidx (dctx-state-tidx ctx)) (fx= cid 0))) (DFail)
              (let ((lr (lower-expr-list args ctx env st0 depth nil)))
                (if (null lr) (DFail)
-                 (let ((st1 (mark-st-whole (car lr))) (vs (cdr lr)))
-                   (if (not (check-state-args vs (dctx-state-tys ctx))) (DFail)
+                 (let* ((vs (cdr lr))
+                        (st1 (charge-res (mark-st-whole (car lr)) 2 (fx+ 16 (fx* 8 (len vs))))))
+                   (if (or (null st1) (not (check-state-args vs (dctx-state-tys ctx)))) (DFail)
                      (DOk st1 (make-dval (DTState)
                                          (cat (dctx-app ctx) "DirectState(" (join-kt-vals vs nil) ")")
                                          (cat (dctx-app ctx) "DirectState(" (join-sw-fields vs 0 nil) ")")
@@ -731,8 +748,8 @@
            (_ nil))
          nil))
       (_ nil)))
-  ;; Format Kotlin Modifier chain matching canonical BuildModifier (size -> clip -> background -> inner padding).
-  (def- kt-mod ((base str) (ds DStyle) (pr DProps) (stretch-w bool) (stretch-h bool)) -> str
+  ;; Format Kotlin size -> clip -> background Modifier chain (without inner padding).
+  (def- kt-mod-core ((base str) (ds DStyle) (pr DProps) (stretch-w bool) (stretch-h bool)) -> str
     (let* ((w (dstyle-w ds)) (h (dstyle-h ds))
            (m2 (cond
                  ((and (fx< w 0) (fx< h 0) stretch-w stretch-h (equal base "Modifier"))
@@ -751,34 +768,32 @@
            (m3 (cond
                  (has-r (cat m2 ".clip(" r-shape ")"))
                  ((dprops-clip pr) (cat m2 ".clip(androidx.compose.ui.graphics.RectangleShape)"))
-                 (t m2)))
-           (m4 (cond
-                 ((and (dprops-has-bg pr) has-r) (cat m3 ".background(" (kt-rgba (dprops-bg pr)) ", " r-shape ")"))
-                 ((dprops-has-bg pr) (cat m3 ".background(" (kt-rgba (dprops-bg pr)) ")"))
-                 (t m3)))
-           (pl (dstyle-pad-l ds)) (pt (dstyle-pad-t ds)) (prr (dstyle-pad-r ds)) (pb (dstyle-pad-b ds)))
+                 (t m2))))
+      (cond
+        ((and (dprops-has-bg pr) has-r) (cat m3 ".background(" (kt-rgba (dprops-bg pr)) ", " r-shape ")"))
+        ((dprops-has-bg pr) (cat m3 ".background(" (kt-rgba (dprops-bg pr)) ")"))
+        (t m3))))
+  ;; Format Kotlin inner absolutePadding modifier suffix (empty when all padding slots are 0).
+  (def- kt-pad-suffix ((ds DStyle)) -> str
+    (let ((pl (dstyle-pad-l ds)) (pt (dstyle-pad-t ds)) (prr (dstyle-pad-r ds)) (pb (dstyle-pad-b ds)))
       (if (or (not (fx= pl 0)) (not (fx= pt 0)) (not (fx= prr 0)) (not (fx= pb 0)))
-        (cat m4 ".absolutePadding(left = " (kt-q4 pl "dp") ", top = " (kt-q4 pt "dp")
+        (cat ".absolutePadding(left = " (kt-q4 pl "dp") ", top = " (kt-q4 pt "dp")
              ", right = " (kt-q4 prr "dp") ", bottom = " (kt-q4 pb "dp") ")")
-        m4)))
-  ;; Format SwiftUI modifier suffix matching canonical aot_swift_views (RTL-safe padding -> exact frame overload -> bg -> clip).
-  (def- sw-mod ((st DSt) (ds DStyle) (pr DProps) (stretch-w bool) (stretch-h bool) (falign str)) -> (pair DSt str)
+        "")))
+  ;; Format Kotlin Modifier chain matching canonical BuildModifier (size -> clip -> background -> inner padding).
+  (def- kt-mod ((base str) (ds DStyle) (pr DProps) (stretch-w bool) (stretch-h bool)) -> str
+    (cat (kt-mod-core base ds pr stretch-w stretch-h) (kt-pad-suffix ds)))
+  ;; Format SwiftUI modifier suffix matching canonical aot_swift_views (padding -> exact frame overload -> bg -> clip).
+  ;; Root view enforces .environment(\.layoutDirection, .leftToRight), so leading/trailing are always physical left/right.
+  (def- sw-mod ((ds DStyle) (pr DProps) (stretch-w bool) (stretch-h bool) (falign str)) -> str
     (let* ((pl (dstyle-pad-l ds))
            (pt (dstyle-pad-t ds))
            (prr (dstyle-pad-r ds))
            (pb (dstyle-pad-b ds))
-           (asym (not (fx= pl prr)))
-           (st1 (if asym (mark-sys-dir st) st))
-           (m1 (cond
-                 (asym
-                  (cat ".padding(EdgeInsets(top: " (sw-q4 pt)
-                       ", leading: _sysDir == .rightToLeft ? " (sw-q4 prr) " : " (sw-q4 pl)
-                       ", bottom: " (sw-q4 pb)
-                       ", trailing: _sysDir == .rightToLeft ? " (sw-q4 pl) " : " (sw-q4 prr) "))"))
-                 ((or (not (fx= pl 0)) (not (fx= pt 0)) (not (fx= pb 0)))
-                  (cat ".padding(EdgeInsets(top: " (sw-q4 pt) ", leading: " (sw-q4 pl)
-                       ", bottom: " (sw-q4 pb) ", trailing: " (sw-q4 prr) "))"))
-                 (t "")))
+           (m1 (if (or (not (fx= pl 0)) (not (fx= pt 0)) (not (fx= prr 0)) (not (fx= pb 0)))
+                 (cat ".padding(EdgeInsets(top: " (sw-q4 pt) ", leading: " (sw-q4 pl)
+                      ", bottom: " (sw-q4 pb) ", trailing: " (sw-q4 prr) "))")
+                 ""))
            (w (dstyle-w ds))
            (h (dstyle-h ds))
            (sw-flex (or (and stretch-w (fx< w 0)) (and stretch-h (fx< h 0))))
@@ -798,12 +813,11 @@
                ((fx>= h 0) (cat m1 ".frame(height: " (sw-q4 h) ", alignment: " falign ")"))
                (t m1)))
            (m3 (if (dprops-has-bg pr) (cat m2 ".background(" (sw-rgba (dprops-bg pr)) ")") m2))
-           (has-r (and (dprops-has-rad pr) (fx> (dprops-rad pr) 0)))
-           (m4 (cond
-                 (has-r (cat m3 ".clipShape(RoundedRectangle(cornerRadius: " (sw-q4 (dprops-rad pr)) "))"))
-                 ((dprops-clip pr) (cat m3 ".clipped()"))
-                 (t m3))))
-      (cons st1 m4)))
+           (has-r (and (dprops-has-rad pr) (fx> (dprops-rad pr) 0))))
+      (cond
+        (has-r (cat m3 ".clipShape(RoundedRectangle(cornerRadius: " (sw-q4 (dprops-rad pr)) "))"))
+        ((dprops-clip pr) (cat m3 ".clipped()"))
+        (t m3))))
   ;; Lower v-text (kind 4) to idiomatic Compose Text and verbatim SwiftUI Text with canonical defaults.
   (def- lower-text-vnode ((st DSt) (ds DStyle) (pr DProps) (ind-n i64) (stretch-w bool) (stretch-h bool)) -> DVRes
     (let* ((p (ind ind-n nil))
@@ -834,9 +848,39 @@
            (falign (cond ((and (dprops-has-ta pr) (fx= (dprops-ta pr) 1)) ".top")
                          ((and (dprops-has-ta pr) (fx= (dprops-ta pr) 2)) ".topTrailing")
                          (t ".topLeading")))
-           (sm (sw-mod st ds pr stretch-w stretch-h falign))
-           (sw (cat p "Text(verbatim: " (dprops-txt-sw pr) ")" s-fs s-fg s-ml s-ta (cdr sm) "\n")))
-      (DVOk (car sm) kt sw)))
+           (sm (sw-mod ds pr stretch-w stretch-h falign))
+           (sw (cat p "Text(verbatim: " (dprops-txt-sw pr) ")" s-fs s-fg s-ml s-ta sm "\n")))
+      (DVOk st kt sw)))
+  ;; Extract static fixed main-axis Q4 size of a child VNode (-1 if auto, -2 if invalid/dynamic).
+  (def- child-main-q4 ((e fe/MirExpr) (is-v bool)) -> i64
+    (match e
+      ((fe/MEMkVNode _ _ _ _ _ style _)
+        (let ((ds (parse-style style)))
+          (cond
+            ((null ds) -2)
+            (is-v (dstyle-h ds))
+            (t (dstyle-w ds)))))
+      ((fe/MEIf _ t1 e1)
+       (let ((a (child-main-q4 t1 is-v)) (b (child-main-q4 e1 is-v)))
+         (cond ((or (fx= a -2) (fx= b -2)) -2) ((or (fx< a 0) (fx< b 0)) -1) (t (max64 a b)))))
+      (_ -2)))
+  ;; Sum explicit fixed main-axis sizes of children; returns -1 if any child is auto or unparseable.
+  (def- sum-fixed-main ((xs (list fe/MirExpr)) (is-v bool) (acc i64)) -> i64
+    (if (null xs) acc
+      (let ((sz (child-main-q4 (car xs) is-v)))
+        (if (fx< sz 0) -1 (sum-fixed-main (cdr xs) is-v (fx+ acc sz))))))
+  ;; True iff a VStack/HStack cannot overflow its main axis and diverge from C am_flex_resolve shrink=1.
+  (def- flex-main-fits? ((klist (list fe/MirExpr)) (is-v bool) (parent-inner i64) (gap i64)) -> bool
+    (cond
+      ((null klist) t)
+      ((null (cdr klist))
+       (let ((sz (child-main-q4 (car klist) is-v)))
+         (cond ((fx= sz -2) nil) ((fx< sz 0) t) (t (and (fx>= parent-inner 0) (fx<= sz parent-inner))))))
+      (t
+       (if (fx< parent-inner 0) nil
+         (let ((tot (sum-fixed-main klist is-v 0)))
+           (if (fx< tot 0) nil
+             (fx<= (fx+ tot (fx* gap (fx- (len klist) 1))) parent-inner)))))))
   ;; Check whether all children inside a static container have distinct literal keys.
   (def- check-sibling-keys ((xs (list fe/MirExpr)) (seen (map i64 bool))) -> bool
     (if (null xs) t
@@ -845,46 +889,47 @@
          (let ((kv (lit-int k)))
            (if (or (null kv) (has seen kv)) nil (check-sibling-keys (cdr xs) (put seen kv t)))))
         (_ nil))))
-  ;; Lower all children of a static container, forwarding cross-axis stretch and bounded-axis flags.
+  ;; Lower all children of a static container, forwarding stretch, bounded-axis, and known Q4 sizes.
   (def- lower-children ((xs (list fe/MirExpr)) (ctx DCtx) (env (map str DBind)) (st DSt)
                         (depth i64) (ind-n i64) (in-row bool)
                         (stretch-w bool) (stretch-h bool) (bw bool) (bh bool) (h-stretch bool)
-                        (k-acc (list str)) (s-acc (list str))) -> DVRes
+                        (kw i64) (kh i64) (k-acc (list str)) (s-acc (list str))) -> DVRes
     (if (null xs) (DVOk st (bytes-concat (reverse k-acc)) (bytes-concat (reverse s-acc)))
-      (match (lower-vnode (car xs) ctx env st depth ind-n in-row nil stretch-w stretch-h bw bh h-stretch)
+      (match (lower-vnode (car xs) ctx env st depth ind-n in-row nil stretch-w stretch-h bw bh h-stretch kw kh)
         ((DVFail) (DVFail))
         ((DVOk st1 kt sw)
-         (lower-children (cdr xs) ctx env st1 depth ind-n in-row stretch-w stretch-h bw bh h-stretch
+         (lower-children (cdr xs) ctx env st1 depth ind-n in-row stretch-w stretch-h bw bh h-stretch kw kh
                          (cons kt k-acc) (cons sw s-acc))))))
-  ;; Lower v-lazy-list (kind 9) with exact static or runtime AM_MAX_VIEWPORT_ROWS (256) enforcement & work budget.
+  ;; Lower v-lazy-list (kind 9) with exact static/runtime AM_MAX_VIEWPORT_ROWS (256), Compose px rounding, and work/arena bounds.
   (def- lower-lazy-list ((extra fe/MirExpr) (ds DStyle) (pr DProps) (ctx DCtx) (env (map str DBind))
                          (st DSt) (depth i64) (ind-n i64) (is-root bool)
-                         (stretch-w bool) (stretch-h bool)) -> DVRes
+                         (stretch-w bool) (stretch-h bool) (bh bool)) -> DVRes
     (match extra
       ((fe/MEPrim op xs)
        (if (not (and (equal op "vec") (fx= (len xs) 7))) (DVFail)
          (let ((lid (lit-int (nth 0 xs))) (ihq4 (lit-int (nth 2 xs)))
                (ob (lit-int (nth 3 xs))) (oa (lit-int (nth 4 xs)))
                (iidx (lit-int (nth 5 xs))) (ioff (lit-int (nth 6 xs)))
-               (rfn-idx (fe/mirmod-entry-render-row (dctx-m ctx))))
+               (rfn-idx (fe/mirmod-entry-render-row (dctx-m ctx)))
+               (h (dstyle-h ds)))
            (if (or (null lid) (fx< lid 1) (fx> lid 4294967295) (has (dst-list-ids st) lid)
                    (null ihq4) (fx< ihq4 16) (fx> ihq4 16384)
                    (null ob) (fx< ob 0) (null oa) (fx< oa 0) (fx> (fx+ ob oa) 64)
                    (null iidx) (not (fx= iidx 0)) (null ioff) (not (fx= ioff 0))
-                   (fx= rfn-idx 65535) (not (has (dctx-fn-map ctx) rfn-idx)))
+                   (fx= rfn-idx 65535) (not (has (dctx-fn-map ctx) rfn-idx))
+                   (and (not is-root) (fx< h 0) (not (and stretch-h bh))))
              (DVFail)
              (match (lower-expr (nth 1 xs) ctx env st depth)
                ((DFail) (DVFail))
                ((DOk st1 tv)
-                (let* ((h (dstyle-h ds))
-                       (fixed-bad (and (fx>= h 0)
-                                       (fx> (min64 (fx+ (fx/ (fx- (max64 1 h) 1) ihq4) 2) (dval-max-i tv)) 256))))
+                (let ((fixed-bad (and (fx>= h 0)
+                                      (fx> (min64 (fx+ (fx/ (fx- (max64 1 h) 1) ihq4) 2) (dval-max-i tv)) 256))))
                   (if (or (not (dty-eq? (dval-ty tv) (DTInt)))
                           (fx< (dval-min-i tv) 0) (fx> (dval-max-i tv) 1000000) fixed-bad)
                     (DVFail)
                     (let* ((st2 (make-dst (dst-next-var st1) (dst-used-st-fields st1)
                                           (put (dst-list-ids st1) lid t) (dst-nodes st1)
-                                          (dst-work-est st1) (dst-used-st-whole st1) (dst-need-sys-dir st1)))
+                                          (dst-work-est st1) (dst-arena-est st1) (dst-used-st-whole st1)))
                            (rfn (get (dctx-fn-map ctx) rfn-idx))
                            (rps (fe/mirfn-params rfn)))
                       (if (or (not (fx= (len rps) 3)) (not (has env "_root_state"))) (DVFail)
@@ -900,14 +945,19 @@
                                (e0 (if (equal p0 "_") (map) (put (map) p0 (make-dbind p0 "_st" (dbind-val st-b)))))
                                (e1 (if (equal p1 "_") e0 (put e0 p1 (make-dbind p1 (cat (str lid) "L") lid-dv))))
                                (renv (if (equal p2 "_") e1 (put e1 p2 (make-dbind p2 vidx idx-dv))))
-                               (w-before (dst-work-est st3))
-                               (need-vp-guard (and (fx< h 0) (fx> (dval-max-i tv) 256)))
-                               (sw-ind (if need-vp-guard (fx+ ind-n 2) ind-n)))
-                          (match (lower-vnode (fe/mirfn-body rfn) ctx renv st3 (fx+ depth 1) (fx+ sw-ind 3) t nil t t t t nil)
+                               (w-before (dst-work-est st3)) (a-before (dst-arena-est st3))
+                               (need-kt-guard (fx> (dval-max-i tv) 256))
+                               (need-sw-guard (and (fx< h 0) (fx> (dval-max-i tv) 256)))
+                               (sw-ind (if need-sw-guard (fx+ ind-n 2) ind-n)))
+                          (match (lower-vnode (fe/mirfn-body rfn) ctx renv st3 (fx+ depth 1) (fx+ sw-ind 3)
+                                              t nil t t t t nil -1 ihq4)
                             ((DVFail) (DVFail))
                             ((DVOk st4 rkt rsw)
                              (let* ((row-w (max64 1 (fx- (dst-work-est st4) w-before)))
-                                    (st5 (charge-work st4 (fx* row-w (max64 0 (fx- (min64 (dval-max-i tv) 256) 1))))))
+                                    (row-a (max64 64 (fx- (dst-arena-est st4) a-before)))
+                                    (max-rows (min64 (dval-max-i tv) (fx+ 256 (fx+ ob oa))))
+                                    (extra-rows (max64 0 (fx- max-rows 1)))
+                                    (st5 (charge-res st4 (fx* row-w extra-rows) (fx* row-a extra-rows))))
                                (if (null st5) (DVFail)
                                  (let* ((p (ind ind-n nil)) (p1i (ind (fx+ ind-n 1) nil)) (p2i (ind (fx+ ind-n 2) nil))
                                         (sp (ind sw-ind nil)) (sp1 (ind (fx+ sw-ind 1) nil)) (sp2 (ind (fx+ sw-ind 2) nil))
@@ -915,37 +965,46 @@
                                         (base-m (if root-fill "Modifier.fillMaxSize()" "Modifier"))
                                         (k-sw (if root-fill nil (or is-root stretch-w)))
                                         (k-sh (if root-fill nil (or is-root stretch-h)))
-                                        (k-mod0 (kt-mod base-m ds pr k-sw k-sh))
+                                        (k-core (kt-mod-core base-m ds pr k-sw k-sh))
+                                        (k-pad (kt-pad-suffix ds))
                                         (pad-v (fx+ (dstyle-pad-t ds) (dstyle-pad-b ds)))
-                                        (max-in-q4 (fx- (fx* 255 ihq4) pad-v))
-                                        (k-mod (if need-vp-guard
-                                                 (cat k-mod0 ".layout { _m, _c -> val _vh = if (_c.hasBoundedHeight) kotlin.math.floor((_c.maxHeight.toDouble() / density.toDouble()) * 16.0 + 0.5).toLong() else Long.MAX_VALUE; if (_vh > "
-                                                      (str max-in-q4) "L) layout(0, 0) {} else { val _p = _m.measure(_c); layout(_p.width, _p.height) { _p.placeRelative(0, 0) } } }")
-                                                 k-mod0))
+                                        (max-out-q4 (fx* 255 ihq4))
+                                        (max-in-q4 (fx- max-out-q4 pad-v))
                                         (ih-kt (kt-q4 ihq4 "dp")) (ih-sw (sw-q4 ihq4))
+                                        (pad-sub (if (fx= pad-v 0) ""
+                                                   (cat " - " (kt-q4 (dstyle-pad-t ds) "dp") ".roundToPx() - "
+                                                        (kt-q4 (dstyle-pad-b ds) "dp") ".roundToPx()")))
+                                        (k-guard (if need-kt-guard
+                                                   (cat ".layout { _m, _c -> val _vh = if (_c.hasBoundedHeight) kotlin.math.floor((_c.maxHeight.toDouble() / density.toDouble()) * 16.0 + 0.5).toLong() else Long.MAX_VALUE; val _rp = "
+                                                        ih-kt ".roundToPx(); val _ih = (_c.maxHeight" pad-sub ").coerceAtLeast(0); if (_vh > "
+                                                        (str max-out-q4)
+                                                        "L || _rp <= 0 || _ih.toLong() > 255L * _rp.toLong()) layout(0, 0) {} else { val _p = _m.measure(_c); layout(_p.width, _p.height) { _p.place(0, 0) } } }")
+                                                   ""))
+                                        (k-mod (cat k-core k-guard k-pad))
                                         (kt (cat p "LazyColumn(modifier = " k-mod ") {\n"
                                                  p1i "items(count = (" (dval-kt tv) ").toInt(), key = { _i -> _i }) { _i ->\n"
                                                  p2i "val " vidx " = _i.toLong()\n"
                                                  p2i "Box(modifier = Modifier.fillMaxWidth().height(" ih-kt "), propagateMinConstraints = true) {\n"
                                                  rkt p2i "}\n" p1i "}\n" p "}\n"))
-                                        (sm (sw-mod st5 ds pr stretch-w stretch-h ".topLeading"))
+                                        (sm (sw-mod ds pr stretch-w stretch-h ".topLeading"))
                                         (sw-core (cat sp "ScrollView {\n"
                                                       sp1 "LazyVStack(spacing: 0) {\n"
                                                       sp2 "ForEach(0..<Swift.Int(" (dval-sw tv) "), id: \\.self) { _i in\n"
                                                       sp2 "  let " vidx " = Swift.Int64(_i)\n"
                                                       sp2 "  Group {\n" rsw sp2 "  }.frame(maxWidth: .infinity, minHeight: " ih-sw ", maxHeight: " ih-sw ", alignment: .topLeading)\n"
                                                       sp2 "}\n" sp1 "}\n" sp "}"))
-                                        (sw (if need-vp-guard
+                                        (sw (if need-sw-guard
                                               (cat p "GeometryReader { _g in\n"
                                                    p1i "if _g.size.height.isFinite && (_g.size.height * 16.0 + 0.5).rounded(.down) <= Swift.Double(" (str max-in-q4) ") {\n"
-                                                   sw-core "\n" p1i "}\n" p "}" (cdr sm) "\n")
-                                              (cat sw-core (cdr sm) "\n"))))
-                                   (DVOk (car sm) kt sw)))))))))))))))))
+                                                   sw-core "\n" p1i "}\n" p "}" sm "\n")
+                                              (cat sw-core sm "\n"))))
+                                   (DVOk st5 kt sw)))))))))))))))))
       (_ (DVFail))))
   ;; Lower one declarative VNode (or MEIf around VNodes) to Kotlin Compose and SwiftUI.
   (def- lower-vnode ((e fe/MirExpr) (ctx DCtx) (env (map str DBind)) (st DSt)
                      (depth i64) (ind-n i64) (in-row bool) (is-root bool)
-                     (stretch-w bool) (stretch-h bool) (bw bool) (bh bool) (h-stretch bool)) -> DVRes
+                     (stretch-w bool) (stretch-h bool) (bw bool) (bh bool) (h-stretch bool)
+                     (kw i64) (kh i64)) -> DVRes
     (let ((st0 (if (fx> depth 16) nil (bump-nodes st))))
       (if (null st0)
         (DVFail)
@@ -955,20 +1014,24 @@
              ((DFail) (DVFail))
              ((DOk st1 cv)
               (if (not (dty-eq? (dval-ty cv) (DTBool))) (DVFail)
-                (match (lower-vnode t1 ctx env st1 (fx+ depth 1) (fx+ ind-n 1) in-row is-root stretch-w stretch-h bw bh h-stretch)
+                (match (lower-vnode t1 ctx env st1 (fx+ depth 1) (fx+ ind-n 1) in-row is-root
+                                    stretch-w stretch-h bw bh h-stretch kw kh)
                   ((DVFail) (DVFail))
                   ((DVOk st2 tkt tsw)
-                   (match (lower-vnode e1 ctx env st2 (fx+ depth 1) (fx+ ind-n 1) in-row is-root stretch-w stretch-h bw bh h-stretch)
+                   (match (lower-vnode e1 ctx env st2 (fx+ depth 1) (fx+ ind-n 1) in-row is-root
+                                       stretch-w stretch-h bw bh h-stretch kw kh)
                      ((DVFail) (DVFail))
                      ((DVOk st3 ekt esw)
                       (let ((p (ind ind-n nil)))
                         (DVOk st3 (cat p "if (" (dval-kt cv) ") {\n" tkt p "} else {\n" ekt p "}\n")
                               (cat p "if (" (dval-sw cv) ") {\n" tsw p "} else {\n" esw p "}\n")))))))))))
           ((fe/MEMkVNode kind key props binds kids style extra)
-            (let ((ds (parse-style style)))
-              (if (or (null ds) (not (binds-ok? kind binds)))
+            (let ((ds (parse-style style))
+                  (st-v (charge-res st0 4 256)))
+              (if (or (null ds) (null st-v) (not (binds-ok? kind binds))
+                      (and is-root (or (fx>= (dstyle-w ds) 0) (fx>= (dstyle-h ds) 0))))
                 (DVFail)
-                (match (lower-expr key ctx env st0 depth)
+                (match (lower-expr key ctx env st-v depth)
                   ((DFail) (DVFail))
                   ((DOk st-k kv)
                     (if (not (dty-eq? (dval-ty kv) (DTInt)))
@@ -976,9 +1039,22 @@
                       (let ((pr-r (parse-props kind props ctx env st-k depth)))
                         (if (null pr-r)
                           (DVFail)
-                          (let* ((st1 (car pr-r)) (pr (cdr pr-r))
+                          (let* ((st1 (car pr-r))
+                                 (pr (cdr pr-r))
                                  (eff-bw (or is-root (fx>= (dstyle-w ds) 0) (and bw stretch-w)))
-                                 (eff-bh (or is-root (fx>= (dstyle-h ds) 0) (and bh stretch-h))))
+                                 (eff-bh (or is-root (fx>= (dstyle-h ds) 0) (and bh stretch-h)))
+                                 (eff-kw
+                                   (cond
+                                     ((fx>= (dstyle-w ds) 0) (dstyle-w ds))
+                                     ((and stretch-w (fx>= kw 0)) kw)
+                                     (t -1)))
+                                 (eff-kh
+                                   (cond
+                                     ((fx>= (dstyle-h ds) 0) (dstyle-h ds))
+                                     ((and stretch-h (fx>= kh 0)) kh)
+                                     (t -1)))
+                                 (in-w (if (fx>= eff-kw 0) (max64 0 (fx- eff-kw (fx+ (dstyle-pad-l ds) (dstyle-pad-r ds)))) -1))
+                                 (in-h (if (fx>= eff-kh 0) (max64 0 (fx- eff-kh (fx+ (dstyle-pad-t ds) (dstyle-pad-b ds)))) -1)))
                             (cond
                               ((and h-stretch (fx< (dstyle-h ds) 0)
                                     (or (dprops-has-bg pr) (and (dprops-has-rad pr) (fx> (dprops-rad pr) 0))
@@ -986,22 +1062,19 @@
                                         (fx= kind (p/AM-VIEW-HSTACK)) (fx= kind (p/AM-VIEW-ZSTACK))))
                                (DVFail))
                               ((fx= kind (p/AM-VIEW-TEXT))
-                               (if (not (and (match kids ((fe/MENil) t) (_ nil))
-                                             (match extra ((fe/MENil) t) (_ nil))))
+                               (if (not (and (match kids ((fe/MENil) t) (_ nil)) (match extra ((fe/MENil) t) (_ nil))))
                                  (DVFail)
                                  (lower-text-vnode st1 ds pr ind-n stretch-w stretch-h)))
                               ((fx= kind (p/AM-VIEW-SPACER))
-                               (if (not (and (match kids ((fe/MENil) t) (_ nil))
-                                             (match extra ((fe/MENil) t) (_ nil))))
+                               (if (not (and (match kids ((fe/MENil) t) (_ nil)) (match extra ((fe/MENil) t) (_ nil))))
                                  (DVFail)
-                                 (let ((p (ind ind-n nil))
-                                       (sm (sw-mod st1 ds pr stretch-w stretch-h ".topLeading")))
-                                   (DVOk (car sm)
+                                 (let ((p (ind ind-n nil)))
+                                   (DVOk st1
                                          (cat p "androidx.compose.foundation.layout.Spacer(modifier = " (kt-mod "Modifier" ds pr stretch-w stretch-h) ")\n")
-                                         (cat p "Spacer()" (cdr sm) "\n")))))
+                                         (cat p "Spacer()" (sw-mod ds pr stretch-w stretch-h ".topLeading") "\n")))))
                               ((fx= kind (p/AM-VIEW-LAZY-LIST))
                                (if (or in-row (not (match kids ((fe/MENil) t) (_ nil)))) (DVFail)
-                                 (lower-lazy-list extra ds pr ctx env st1 depth ind-n is-root stretch-w stretch-h)))
+                                 (lower-lazy-list extra ds pr ctx env st1 depth ind-n is-root stretch-w stretch-h bh)))
                               ((or (fx= kind (p/AM-VIEW-VSTACK)) (fx= kind (p/AM-VIEW-HSTACK))
                                    (fx= kind (p/AM-VIEW-BOX)) (fx= kind (p/AM-VIEW-ZSTACK)))
                                (if (not (match extra ((fe/MENil) t) (_ nil))) (DVFail)
@@ -1009,25 +1082,26 @@
                                                  ((fe/MEPrim op kxs) (if (equal op "vec") kxs (list (fe/METrap -1))))
                                                  (_ (list (fe/METrap -1)))))
                                         (al (dstyle-align ds)) (has-k (not (null klist)))
-                                        (is-v (fx= kind (p/AM-VIEW-VSTACK)))
-                                        (is-h (fx= kind (p/AM-VIEW-HSTACK)))
+                                        (is-v (fx= kind (p/AM-VIEW-VSTACK))) (is-h (fx= kind (p/AM-VIEW-HSTACK)))
                                         (is-bz (or (fx= kind (p/AM-VIEW-BOX)) (fx= kind (p/AM-VIEW-ZSTACK))))
                                         (bad-str (and has-k (fx= al 3)
                                                       (or (and is-v (not eff-bw))
-                                                          (and is-bz (or (not eff-bw) (not eff-bh)))))))
-                                   (if (or bad-str (not (check-sibling-keys klist (map)))) (DVFail)
+                                                          (and is-bz (or (not eff-bw) (not eff-bh))))))
+                                        (bad-flex (and (or is-v is-h)
+                                                       (not (flex-main-fits? klist is-v (if is-v in-h in-w) (dstyle-gap ds))))))
+                                   (if (or bad-str bad-flex (not (check-sibling-keys klist (map)))) (DVFail)
                                      (let ((c-sw (and (fx= al 3) (or is-v is-bz)))
                                            (c-sh (and (fx= al 3) (or is-bz (and is-h eff-bh))))
                                            (c-bw (and (fx= al 3) (or is-v is-bz) eff-bw))
                                            (c-bh (and (fx= al 3) (or is-bz (and is-h eff-bh)) eff-bh))
                                            (c-hs (and is-h (fx= al 3) (not eff-bh))))
                                        (match (lower-children klist ctx env st1 (fx+ depth 1) (fx+ ind-n 1) in-row
-                                                              c-sw c-sh c-bw c-bh c-hs nil nil)
+                                                              c-sw c-sh c-bw c-bh c-hs
+                                                              (if c-sw in-w -1) (if c-sh in-h -1) nil nil)
                                          ((DVFail) (DVFail))
                                          ((DVOk st2 ckt csw)
                                           (let* ((p (ind ind-n nil))
-                                                 (bm (if (and is-root (fx< (dstyle-w ds) 0) (fx< (dstyle-h ds) 0))
-                                                       "Modifier.fillMaxSize()" "Modifier"))
+                                                 (bm (if is-root "Modifier.fillMaxSize()" "Modifier"))
                                                  (km (kt-mod bm ds pr stretch-w stretch-h)) (gp (dstyle-gap ds))
                                                  (k-hd (cond
                                                          (is-v (cat "androidx.compose.foundation.layout.Column(modifier = " km
@@ -1039,10 +1113,9 @@
                                                  (s-hd (cond
                                                          (is-v (cat "VStack(alignment: .leading, spacing: " (sw-q4 gp) ")"))
                                                          (is-h (cat "HStack(alignment: .top, spacing: " (sw-q4 gp) ")"))
-                                                         (t "ZStack(alignment: .topLeading)")))
-                                                 (sm (sw-mod st2 ds pr stretch-w stretch-h ".topLeading")))
-                                            (DVOk (car sm) (cat p k-hd " {\n" ckt p "}\n")
-                                                  (cat p s-hd " {\n" s-body p "}" (cdr sm) "\n"))))))))))
+                                                         (t "ZStack(alignment: .topLeading)"))))
+                                            (DVOk st2 (cat p k-hd " {\n" ckt p "}\n")
+                                                  (cat p s-hd " {\n" s-body p "}" (sw-mod ds pr stretch-w stretch-h ".topLeading") "\n"))))))))))
                               (t (DVFail))))))))))))
           (_ (DVFail))))))
   ;; ---------------------------------------------------------------------------
@@ -1129,17 +1202,18 @@
                       (cat "  val _st = remember { " (dval-kt init-v) " }\n"
                            (emit-kt-st-aliases (dval-state-fields init-v) (dst-used-st-fields st-end) 0 nil)))
                      (t (cat "  val _st = remember { " (dval-kt init-v) " }\n"))))
-           (k-body (if root-box (cat "  Box(modifier = Modifier.fillMaxSize()) {\n" vkt "  }\n") vkt))
+           (k-body0 (if root-box (cat "    Box(modifier = Modifier.fillMaxSize()) {\n" vkt "    }\n") vkt))
+           (k-body (cat "  CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {\n"
+                        k-body0 "  }\n"))
            (kt-body (cat k-state "\n@Composable\npublic fun " app "DirectView() {\n"
                          k-init k-body "}\n"))
            (s-state (emit-sw-state-struct app st-tys))
-           (s-env (if (dst-need-sys-dir st-end) "  @Environment(\\.layoutDirection) private var _sysDir\n" ""))
            (sw-body (cat "\n" s-state "\n@MainActor\npublic struct " app "DirectView: View {\n"
-                         s-env "  private let _st: " app "DirectState\n"
+                         "  private let _st: " app "DirectState\n"
                          "  public init() { self._st = " (dval-sw init-v) " }\n"
                          "  public var body: some View {\n"
                          "    Group {\n" vsw
-                         "    }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)\n"
+                         "    }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).environment(\\.layoutDirection, .leftToRight)\n"
                          "  }\n}\n"))
            (sw-stand (cat "// alien-touch-direct-native: standalone\n"
                           "// Generated by AlienTouch Backend #5 (Swift 6 + SwiftUI Direct Native)\n"
@@ -1167,7 +1241,7 @@
                      (let* ((ifn (get fmap i-idx)) (vfn (get fmap v-idx))
                             (flat-init (match (fe/mirfn-body ifn) ((fe/MEMkStruct _ _ _) t) (_ nil)))
                             (ctx (make-dctx app-name m st-tidx st-tys kt-strs fmap flat-init))
-                            (st0 (make-dst 0 (map) (map) 0 0 nil nil)))
+                            (st0 (make-dst 0 (map) (map) 0 0 0 nil)))
                        (if (or (not (null (fe/mirfn-params ifn))) (not (fx= (len (fe/mirfn-params vfn)) 1))) nil
                          (match (lower-init-body (fe/mirfn-body ifn) ctx st0)
                            ((DFail) nil)
@@ -1178,8 +1252,8 @@
                                      (e0 (put (map) "_root_state" (make-dbind "_root_state" "_st" stv)))
                                      (venv (if (equal vp "_") e0 (put e0 vp (make-dbind vp "_st" stv))))
                                      (rbox (kt-root-needs-box? (fe/mirfn-body vfn)))
-                                     (ind0 (if rbox 2 1)))
-                                (match (lower-vnode (fe/mirfn-body vfn) ctx venv st1 0 ind0 nil t nil nil t t nil)
+                                     (ind0 (if rbox 3 2)))
+                                (match (lower-vnode (fe/mirfn-body vfn) ctx venv st1 0 ind0 nil t nil nil t t nil -1 -1)
                                   ((DVFail) nil)
                                   ((DVOk st2 vkt vsw)
                                    (assemble-direct-plan app-name st-tys flat-init rbox init-v vkt vsw st2))))))))))))))))
