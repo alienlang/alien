@@ -447,6 +447,7 @@
         nil
         (let* ((m (length ratios))
                (wins (count-ratios-loop ratios (lambda (r) (f64-ge r 1.05)) 0))
+               (leads (count-ratios-loop ratios (lambda (r) (f64> r 1.0)) 0))
                (losses (count-ratios-loop ratios (lambda (r) (f64-le (f64* r 1.05) 1.0)) 0)))
           (cond
             ((fx= wins m)
@@ -462,6 +463,9 @@
              (vec 'mix (cat "wins **" (str wins) "/" (str m) "** workloads vs " label
                             " (up to **" (fmt1 (list-max-f64 ratios)) "x**; trails on "
                             (str losses) ")")))
+            ((fx= leads m)
+             (vec 'mix (cat "leads " label " on all **" (str m) "/" (str m) "** workloads ("
+                            (fmt-ratio-span-1 ratios) "; **" (str wins) "/" (str m) "** >= 1.05x)")))
             (t
              (vec 'mix (cat "wins **" (str wins) "/" (str m) "** workloads vs " label
                             " (up to **" (fmt1 (list-max-f64 ratios)) "x**)"))))))))
