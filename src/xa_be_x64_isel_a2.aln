@@ -36,6 +36,7 @@
                    ((and sib-ok (fx= sc-val 1) (xa-be-x64-w64-p mty)) 188)
                    ((and sib-ok (fx= sc-val 4) (equal mty "i32")) 43)
                    ((and sib-ok (fx= sc-val 1) (equal mty "i32")) 248)
+                   ((and sib-ok (fx= sc-val 1) (equal mty "i16")) 389)
                    ((and sib-ok (fx= sc-val 1) (equal mty "i8")) 41)
                    (t 0))))
     (cond

@@ -162,6 +162,12 @@
     (let ((ob (fxshl 1 ow)) (nw-mask (fx- (fxshl 1 width) 1)))
       (fxor ow (fxor (fxshl width 5) (fxor (fxshl base 9) (fxor (fxshl ob 18) (fxshl nw-mask 50)))))))
 
+  ;; Packs one 58-bit offset transition for the packed 1280 table with pre-summed tot_of = ow + nw:
+  ;; (ow+nw)(6) | nw(4)<<6 | base(8)<<10 | (1<<ow)(32)<<18 | ((1<<nw)-1)(8)<<50.
+  (def- pack-off-1280 ((ow i64) (width i64) (base i64)) -> i64
+    (let ((ob (fxshl 1 ow)) (nw-mask (fx- (fxshl 1 width) 1)))
+      (fxor (fx+ ow width) (fxor (fxshl width 6) (fxor (fxshl base 10) (fxor (fxshl ob 18) (fxshl nw-mask 50)))))))
+
   ;; Converts a plain entry (sym|width<<8|base<<12) into a packed 60-bit/58-bit sequence entry for kind 0, 1, or 2.
   ;; Bounds-checks sym and masks width/base so forged Fse tables fail closed instead of trapping OOB.
   (def decorate-entry ((entry i64) (sym i64) (kind i64)) -> i64
@@ -215,14 +221,25 @@
            (rare-1280 counts clen (fx+ i 1) (fx- top 1) off (i64-vec-set tab (fx+ off top) i)))
           (t (rare-1280 counts clen (fx+ i 1) top off tab))))
 
-  ;; Spreads all positive frequency counts into fixed 1280 packed table tab[off..off+size): 100% zero-call leaf.
+  ;; Spreads all positive frequency counts into fixed 1280 packed table tab[off..off+size): 4x-unrolled PWF-hoisted leaf.
   (def- spread-1280 ((counts i32-vec) (clen i64) (i i64) (n i64) (pos i64) (step i64) (mask i64) (top i64)
                      (off i64) (tab (!i64-vec 1280))) -> (!i64-vec 1280)
     (if (fx> n 0)
-      (if (fx> pos top)
-        (spread-1280 counts clen i n (fxand (fx+ pos step) mask) step mask top off tab)
-        (spread-1280 counts clen i (fx- n 1) (fxand (fx+ pos step) mask) step mask top off
-                     (i64-vec-set tab (fx+ off pos) i)))
+      (cond
+        ((fx> pos top)
+         (spread-1280 counts clen i n (fxand (fx+ pos step) mask) step mask top off tab))
+        ((and (fx>= n 4) (fx= top mask))
+         (let* ((p1 (fxand (fx+ pos step) mask))
+                (p2 (fxand (fx+ p1 step) mask))
+                (p3 (fxand (fx+ p2 step) mask))
+                (p4 (fxand (fx+ p3 step) mask))
+                ((t1 (!i64-vec 1280)) (i64-vec-set tab (fx+ off pos) i))
+                ((t2 (!i64-vec 1280)) (i64-vec-set t1 (fx+ off p1) i))
+                ((t3 (!i64-vec 1280)) (i64-vec-set t2 (fx+ off p2) i)))
+           (spread-1280 counts clen i (fx- n 4) p4 step mask top off (i64-vec-set t3 (fx+ off p3) i))))
+        (t
+         (spread-1280 counts clen i (fx- n 1) (fxand (fx+ pos step) mask) step mask top off
+                      (i64-vec-set tab (fx+ off pos) i))))
       (let ((j (fx+ i 1)))
         (if (fx>= j clen) tab
           (spread-1280 counts clen j (i32-vec-ref counts j) pos step mask top off tab)))))
@@ -235,7 +252,12 @@
              (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
              (val (if (fx< sym 16)
                     (fxor width (fxor (fxshl base 4) (fxor (fxshl sym 18) (fxshl (fx- (fxshl 1 width) 1) 51))))
-                    (pack-len-entry width base (literal-code sym)))))
+                    (let* ((code (case sym (16 513) (17 577) (18 641) (19 705) (20 770) (21 898) (22 1027) (23 1283)
+                                           (24 1540) (25 2054) (26 4103) (27 8200) (28 16393) (29 32778) (30 65547)
+                                           (31 131084) (32 262157) (33 524302) (34 1048591) (t 2097168)))
+                           (ew (fxand code 31)) (bl (fxshr code 5)))
+                      (fxor width (fxor (fxshl base 4) (fxor (fxshl ew 13)
+                        (fxor (fxshl bl 18) (fxor (fxshl (fx- (fxshl 1 ew) 1) 35) (fxshl (fx- (fxshl 1 width) 1) 51))))))))))
         (transitions-ll-1280 (i64-vec-set tab idx val) off (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
 
   ;; Zero-alloc PWF-hoisted leaf transition builder for match-length FSE (kind=2) into packed 1280 table.
@@ -246,7 +268,12 @@
              (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
              (val (if (fx< sym 32)
                     (fxor width (fxor (fxshl base 4) (fxor (fxshl (fx+ sym 3) 18) (fxshl (fx- (fxshl 1 width) 1) 51))))
-                    (pack-len-entry width base (match-code sym)))))
+                    (let* ((code (case sym (32 1121) (33 1185) (34 1249) (35 1313) (36 1378) (37 1506) (38 1635) (39 1891)
+                                           (40 2148) (41 2660) (42 3173) (43 4199) (44 8296) (45 16489) (46 32874) (47 65643)
+                                           (48 131180) (49 262253) (50 524398) (51 1048687) (t 2097264)))
+                           (ew (fxand code 31)) (bl (fxshr code 5)))
+                      (fxor width (fxor (fxshl base 4) (fxor (fxshl ew 13)
+                        (fxor (fxshl bl 18) (fxor (fxshl (fx- (fxshl 1 ew) 1) 35) (fxshl (fx- (fxshl 1 width) 1) 51))))))))))
         (transitions-ml-1280 (i64-vec-set tab idx val) off (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
 
   ;; Zero-call PWF-hoisted leaf transition builder for offset FSE (kind=1) into packed 1280 table.
@@ -254,7 +281,7 @@
     (if (fx= pos size) tab
       (let* ((idx (fx+ off pos)) (sym0 (u64-and (u64 (i64-vec-ref tab idx)) 63)) (sym (if (fixnump sym0) sym0 0)) (n (i32-vec-ref next sym))
              (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
-             (val (pack-off-entry sym width base)))
+             (val (pack-off-1280 sym width base)))
         (transitions-off-1280 (i64-vec-set tab idx val) off (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
 
   ;; Builds a sequence FSE table directly into caller-owned packed (!i64-vec 1280) dst[off..off+2^lg).
@@ -263,7 +290,8 @@
            (clen (i32-vec-len counts))
            (top (reserved-top counts 0 mask))
            ((tab (!i64-vec 1280)) (rare-1280 counts clen 0 mask off dst))
-           ((slots (!i64-vec 1280)) (spread-1280 counts clen 0 (i32-vec-ref counts 0) 0 stride mask top off tab))
+           ((slots (!i64-vec 1280)) (if (or (fx< off 0) (fx< mask 0) (fx> (fx+ off mask) 1279) (fx< clen 1) (fx> clen (i32-vec-len counts))) tab
+                                      (spread-1280 counts clen 0 (i32-vec-ref counts 0) 0 stride mask top off tab)))
            ((cur !i32-vec) (start-cursors counts 0 (i32-vec-make clen 0)))
            (lg63 (fx- lg 63)))
       (cond ((fx= kind 0) (transitions-ll-1280 slots off 0 size lg63 cur))
@@ -379,7 +407,7 @@
     (if (fx>= i n) dst
       (let* ((e (at src i)) (sym (fxand e 255)) (w (fxand (fxshr e 8) 15)) (b (fxand (fxshr e 12) 511))
              (v (cond ((fx= kind 0) (pack-len-entry w b (literal-code sym)))
-                      ((fx= kind 1) (pack-off-entry sym w b))
+                      ((fx= kind 1) (pack-off-1280 sym w b))
                       (t (pack-len-entry w b (match-code sym))))))
         (decorate-raw-1280 (i64-vec-set dst (fx+ off i) v) off src kind (fx+ i 1) n))))
 

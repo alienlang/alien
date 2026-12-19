@@ -67,11 +67,11 @@
          nil))
       ((39 136 144 96 115 98 151 107 122 128 292 307 327 340)
        (if (and (fx= (nth 1 ins) 5) (xa-be-x64-sh-overlap-p (nth 2 ins) (if (or (fx= (car ins) 292) (fx= (car ins) 307) (fx= (car ins) 327) (fx= (car ins) 340)) 64 32) off)) 'use nil))
-      ((2 38 135 143 245 261 95 114 81 97 111 126 134 171 106 121 127 291 294 306 309 326 339 342 344 373)
+      ((2 38 135 143 245 261 95 114 81 97 111 126 134 171 106 121 127 291 294 306 309 326 339 342 344 373 388)
        (if (and (fx= (nth 2 ins) 5) (xa-be-x64-sh-overlap-p (nth 3 ins) (if (or (fx= (car ins) 291) (fx= (car ins) 306) (fx= (car ins) 326) (fx= (car ins) 339)) 64 32) off)) 'use nil))
       (14 (if (fx= (nth 2 ins) 5) 'use nil))
       ((148 40 42 44 187 196 197 210 120 246 247) (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)) 'use nil))
-      ((41 43 45 188 190 211 248) (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)) 'use nil))
+      ((41 43 45 188 190 211 248 389) (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)) 'use nil))
       ((72 73 74) (if (fx= (nth 1 ins) 5) 'use nil))
       (9 (let ((tgt (nth 1 ins))) (if (or groot (not (stringp tgt)) (fx>= (string-find tgt "arena" 0) 0)) 'use nil)))
       ((54 55 59 243 244) 'use)
@@ -635,6 +635,7 @@
              (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew1 tw1 am1 bad-r))
            (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew tw am bad-r)))
         (2 (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew tw am bad-r))
+        (388 (if (and (fx= (nth 2 ins) 5) (not (fx= (fxand (nth 3 ins) 7) 0))) 'bail (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew tw am bad-r)))
         ((142 39 136 144 96 115)
          (if (and (fx= (nth 1 ins) 5) (fx< (nth 2 ins) 0))
            (let ((boff (fxand (nth 2 ins) -8)))
@@ -647,11 +648,11 @@
            (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew tw am bad-r)))
         ((81 97 111 126 134 171 294 309 342 344 373 106 121 127 291 306 326 339 14 288 40 42 44 187 196 197 120 246 247)
          (if (fx= (nth 2 ins) 5) 'bail (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew tw am bad-r)))
-        ((98 151 107 122 128 292 307 327 340 41 43 45 188 190 248 72 73 74)
+        ((98 151 107 122 128 292 307 327 340 72 73 74)
          (if (fx= (nth 1 ins) 5) 'bail (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew tw am bad-r)))
         ((148 210 287)
          (if (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)) 'bail (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew tw am bad-r)))
-        (211
+        ((41 43 45 188 190 248 389 211)
          (if (or (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 5)) 'bail (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew tw am bad-r)))
         (else (xa-be-x64-isa-scan (cdr xs) ins in1 seen1 gc-floor ew tw am bad-r))))))
 
@@ -670,8 +671,8 @@
     (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((and (fx= op 3) (fx= (nth 1 ins) 5) (has vm (nth 2 ins))) (xa-be-x64-isa-rw (cdr xs) vm acc))
-        ((and (fx= op 2) (fx= (nth 2 ins) 5) (has vm (nth 3 ins)))
-         (xa-be-x64-isa-rw (cdr xs) vm (cons (list 2 (nth 1 ins) 5 (get vm (nth 3 ins))) acc)))
+        ((and (or (fx= op 2) (fx= op 388)) (fx= (nth 2 ins) 5) (has vm (nth 3 ins)))
+         (xa-be-x64-isa-rw (cdr xs) vm (cons (list op (nth 1 ins) 5 (get vm (nth 3 ins))) acc)))
         (t (xa-be-x64-isa-rw (cdr xs) vm (cons ins acc)))))))
 
 ;; Run entry-invariant spill-alias forwarding over a counted non-escaping function's IR.
@@ -757,7 +758,7 @@
     ((14 288) (fx= (nth 2 ins) 5))
     ((148 287) (or (fx= (nth 2 ins) 5) (fx= (nth 3 ins) 5)))
     (1 (and (fx= (nth 2 ins) 5) (not (fx= (nth 1 ins) 4))))
-    ((3 39 41 43 45 188 190 248 72 73 74 76 136 144 145) (fx= (nth 3 ins) 5))
+    ((3 39 41 43 45 188 190 248 389 72 73 74 76 136 144 145) (fx= (nth 3 ins) 5))
     ((17 56 71 79 259 343 372) (fx= (nth 2 ins) 5))
     (else nil)))
 

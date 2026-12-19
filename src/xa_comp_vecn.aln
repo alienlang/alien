@@ -1587,20 +1587,58 @@
       (let ((m (xa-air-v-op-arg1 (nth 2 di)))) (if (and (xa-air-s3-fixnum-p m) (fx>= m 0) (fx<= m 4096)) m -1)) -1)))
 
 ;; Resolve `ub` for untagged `x - nonneg`, `x + masked`, and `(l.sar x 3/6/23)` tagged/shifted/bounded-add bounds.
+;; Bounded-depth (`d <= 4`) tail-recursive chained `l.add` upper-bound propagation for untagged `ub|` (summing masks/imms <= 4096).
+(def- xa-air-dsb-ub-add-rec (v def-m span-m (acc i64) (d i64))
+  (let ((u0 (if (fx= d 4) nil (get span-m (cat "ub|" v)))))
+    (cond
+      ((pairp u0)
+       (if (and (fx>= (cdr u0) acc) (xa-air-dsb-lo50-p v def-m span-m)) (cons (car u0) (fx- (cdr u0) acc)) nil))
+      ((fx<= d 0) nil)
+      (t (let ((di (get def-m v)))
+           (cond
+             ((not (and (pairp di) (equal (car di) "l.add") (fx= (xa-list-len (cdr di)) 2) (eq (xa-air-v-op-tag (nth 1 di)) 'var))) nil)
+             ((eq (xa-air-v-op-tag (nth 2 di)) 'imm-i)
+              (let ((c (xa-air-v-op-arg1 (nth 2 di))))
+                (if (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 4096) (fx<= (fx+ acc c) 4096))
+                  (xa-air-dsb-ub-add-rec (xa-air-v-op-arg1 (nth 1 di)) def-m span-m (fx+ acc c) (fx- d 1)) nil)))
+             ((eq (xa-air-v-op-tag (nth 2 di)) 'var)
+              (let* ((a (xa-air-v-op-arg1 (nth 1 di))) (b (xa-air-v-op-arg1 (nth 2 di)))
+                     (ma (xa-air-dsb-small-mask b def-m)) (mb (xa-air-dsb-small-mask a def-m)))
+                (cond
+                  ((and (fx>= ma 0) (fx<= (fx+ acc ma) 4096) (or (has span-m (cat "ub|" a)) (fx< mb 0)))
+                   (xa-air-dsb-ub-add-rec a def-m span-m (fx+ acc ma) (fx- d 1)))
+                  ((and (fx>= mb 0) (fx<= (fx+ acc mb) 4096))
+                   (xa-air-dsb-ub-add-rec b def-m span-m (fx+ acc mb) (fx- d 1)))
+                  (t nil))))
+             (t nil)))))))
+
+;; Bounded-depth (`d <= 4`) tail-recursive chained `l.add` non-negativity + `< 2^58` witness (nn-lo57 base + small-nonneg/imm steps).
+(def- xa-air-dsb-nn-add-rec (v def-m span-m (d i64)) -> bool
+  (cond
+    ((or (has span-m (cat "sr0|" v)) (xa-air-dsb-nn-lo57-p v def-m span-m nil)) t)
+    ((fx<= d 0) nil)
+    (t (let ((di (get def-m v)))
+         (cond
+           ((not (and (pairp di) (equal (car di) "l.add") (fx= (xa-list-len (cdr di)) 2) (eq (xa-air-v-op-tag (nth 1 di)) 'var))) nil)
+           ((eq (xa-air-v-op-tag (nth 2 di)) 'imm-i)
+            (let ((c (xa-air-v-op-arg1 (nth 2 di))))
+              (if (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 4096))
+                (xa-air-dsb-nn-add-rec (xa-air-v-op-arg1 (nth 1 di)) def-m span-m (fx- d 1)) nil)))
+           ((eq (xa-air-v-op-tag (nth 2 di)) 'var)
+            (let ((a (xa-air-v-op-arg1 (nth 1 di))) (b (xa-air-v-op-arg1 (nth 2 di))))
+              (cond
+                ((xa-air-dsb-small-nonneg-p b def-m 4) (xa-air-dsb-nn-add-rec a def-m span-m (fx- d 1)))
+                ((xa-air-dsb-small-nonneg-p a def-m 4) (xa-air-dsb-nn-add-rec b def-m span-m (fx- d 1)))
+                (t nil))))
+           (t nil))))))
+
 (def- xa-air-dsb-ub-extra (v def-m span-m)
   (let ((di (get def-m v)))
     (cond
       ((not (pairp di)) nil)
       ((equal (car di) "l.sub") (xa-air-dsb-sub-ub-wl v def-m span-m 4 nil))
-      ((and (equal (car di) "l.add") (fx= (xa-list-len (cdr di)) 2)
-            (eq (xa-air-v-op-tag (nth 1 di)) 'var) (eq (xa-air-v-op-tag (nth 2 di)) 'var))
-       (let* ((a (xa-air-v-op-arg1 (nth 1 di))) (b (xa-air-v-op-arg1 (nth 2 di)))
-              (ua (get span-m (cat "ub|" a))) (ub (get span-m (cat "ub|" b)))
-              (ma (xa-air-dsb-small-mask b def-m)) (mb (xa-air-dsb-small-mask a def-m)))
-         (cond
-           ((and (pairp ua) (fx>= ma 0) (fx>= (cdr ua) ma) (xa-air-dsb-lo50-p a def-m span-m)) (cons (car ua) (fx- (cdr ua) ma)))
-           ((and (pairp ub) (fx>= mb 0) (fx>= (cdr ub) mb) (xa-air-dsb-lo50-p b def-m span-m)) (cons (car ub) (fx- (cdr ub) mb)))
-           (t nil))))
+      ((and (equal (car di) "l.add") (fx= (xa-list-len (cdr di)) 2))
+       (xa-air-dsb-ub-add-rec v def-m span-m 0 4))
       ((and (equal (car di) "l.sar") (fx= (xa-list-len (cdr di)) 2)
             (eq (xa-air-v-op-tag (nth 1 di)) 'var) (eq (xa-air-v-op-tag (nth 2 di)) 'imm-i))
        (let ((x (xa-air-v-op-arg1 (nth 1 di)))
@@ -1683,23 +1721,16 @@
                  (and (xa-air-dsb-nn-lo57-p b def-m span-m t) (fx>= (xa-air-dsb-small-mask a def-m) 0)))))
           (t nil))))))
 
-;; True when untagged `(l.add a b)` is provably in `[0, 2^60 - 1]` (via `nn-f57 + small_nonneg`, `nn-f57 + 0..4096`, or 1-step nested).
+;; True when untagged `(l.add a b)` is provably in `[0, 2^60 - 1]` (via bounded 4-step chained `nn-lo57 + small_nonneg/imm`).
 (def- xa-air-dsb-add-ge0-p (a bop def-m span-m) -> bool
   (cond
     ((eq (xa-air-v-op-tag bop) 'imm-i)
      (let ((c (xa-air-v-op-arg1 bop)))
-       (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 4096)
-            (or (has span-m (cat "sr0|" a)) (xa-air-dsb-nn-lo57-p a def-m span-m nil)
-                (let ((da (get def-m a)))
-                  (and (pairp da) (equal (car da) "l.add") (fx= (xa-list-len (cdr da)) 2)
-                       (eq (xa-air-v-op-tag (nth 1 da)) 'var) (eq (xa-air-v-op-tag (nth 2 da)) 'var)
-                       (let ((x0 (xa-air-v-op-arg1 (nth 1 da))) (x1 (xa-air-v-op-arg1 (nth 2 da))))
-                         (or (and (xa-air-dsb-nn-lo57-p x0 def-m span-m nil) (xa-air-dsb-small-nonneg-p x1 def-m 4))
-                             (and (xa-air-dsb-nn-lo57-p x1 def-m span-m nil) (xa-air-dsb-small-nonneg-p x0 def-m 4))))))))))
+       (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 4096) (xa-air-dsb-nn-add-rec a def-m span-m 3))))
     ((eq (xa-air-v-op-tag bop) 'var)
      (let ((b (xa-air-v-op-arg1 bop)))
-       (or (and (xa-air-dsb-nn-lo57-p a def-m span-m nil) (xa-air-dsb-small-nonneg-p b def-m 4))
-           (and (xa-air-dsb-nn-lo57-p b def-m span-m nil) (xa-air-dsb-small-nonneg-p a def-m 4)))))
+       (or (and (xa-air-dsb-small-nonneg-p b def-m 4) (xa-air-dsb-nn-add-rec a def-m span-m 3))
+           (and (xa-air-dsb-small-nonneg-p a def-m 4) (xa-air-dsb-nn-add-rec b def-m span-m 3)))))
     (t nil)))
 
 ;; True when `hdr` dominates `b` along `idom`.

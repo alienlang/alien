@@ -163,7 +163,7 @@
 (def xa-be-a64-switch-jtbl-info-fn (air-fn args valtbl)
   (xa-be-leaf-nojt-jinfo (xa-be-leaf-nojt-p air-fn) (xa-be-a64-switch-jtbl-info args valtbl)))
 
-;; Check if a switch qualifies for dense jump-table dispatch (>=4 integer arms, span <= 256, dense)
+;; Check if a switch qualifies for dense jump-table dispatch (>=4 integer arms, span <= 512, dense)
 ;; and return its jump-table metadata.
 (def xa-be-a64-switch-jtbl-info (args valtbl)
   (if (not (pairp args))
@@ -181,7 +181,7 @@
                (mn (nth 1 sc))
                (mx (nth 2 sc))
                (span (+ (- mx mn) 1)))
-          (if (and (fx>= n 4) (> span 0) (<= span 256) (<= span (+ (fx* 2 n) 8)))
+          (if (and (fx>= n 4) (> span 0) (<= span 512) (or (<= span (+ (fx* 2 n) 8)) (and (fx>= n 40) (<= span (fx* 8 n)))))
             (list op-scrut scrut-val-p mn span arms def-bref)
             nil))))))
 
