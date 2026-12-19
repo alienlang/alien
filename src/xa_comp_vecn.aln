@@ -1123,18 +1123,18 @@
     (let* ((fn (car fns)) (hit (get rm (str (xa-air-fn-name fn)))))
       (xa-air-ipa-merge-sub (cdr fns) rm (cons (if (null hit) fn hit) acc)))))
 
-;; Soundly record every direct callee of non-selected functions `fns \ sel-m` into `ext-esc` so subset IPA stays fail-closed.
+;; Soundly record every symbol reference (calls, closures, and `wproof` partners) of `fns \ sel-m` into `ext-esc`.
 (def- xa-air-ipa-ext-out (fns sel-m ext-esc)
   (if (null fns) ext-esc
     (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn))))
       (if (has sel-m nm)
         (xa-air-ipa-ext-out (cdr fns) sel-m ext-esc)
         (let ((blks (xa-air-fn-blocks fn)))
-          (xa-air-ipa-ext-out (cdr fns) sel-m (xa-air-ipa-blks-callees blks 0 (vec-len blks) ext-esc)))))))
+          (xa-air-ipa-ext-out (cdr fns) sel-m (xa-air-pwf-ext-refs-blks blks 0 (vec-len blks) ext-esc)))))))
 
 ;; Fast parallel-PTW IPA: run lightweight `ipa-ub` first; only when >= 1 candidate proves a branch-guarded
 ;; container upper bound, run `wproof-l-check` + `xa-air-ipa-len-range-l-sub` strictly on the bounded 2-hop
-;; caller/callee closure around `hits` (fail-closed via `ext-out` for any callers outside the subgraph).
+;; caller/callee closure around `hits` (fail-closed via `ext-out` for any callers/escapes outside the subgraph).
 (def xa-air-ipa-len-range-l-ptw-par (fns mod-data ext-esc)
   (if (null fns) fns
     (let* ((sc (xa-air-ipa2-scan-fns fns (xa-air-ipa2-scan-data mod-data ext-esc) (map)))
@@ -1980,7 +1980,7 @@
                  ((and g0 (pairp u3) (xa-air-dsb-lh-bes-ok-p bes j 'dec vbs hdr blks preds-m idom pc def-m len-m nil span-m))
                   (xa-air-dsb-put-all vbs "ub3|" u3 (xa-air-dsb-put-ge0-all vbs t span-m)))
                  ((and g0 (pairp uu) (xa-air-dsb-lh-bes-ok-p bes j 'inc-ub-u vbs hdr blks preds-m idom pc def-m len-m uu span-m))
-                  (xa-air-dsb-put-ub pn (car uu) (cdr uu) (xa-air-dsb-put-ge0-all vbs t span-m)))
+                  (xa-air-dsb-put-span pn (car uu) (cdr uu) (xa-air-dsb-put-ge0-all vbs t span-m)))
                  ((and g0 (pairp ut) (xa-air-dsb-lh-bes-ok-p bes j 'inc-ub vbs hdr blks preds-m idom pc def-m len-m ut span-m))
                   (xa-air-dsb-put-all vbs "ubt|" ut (xa-air-dsb-put-ge0-all vbs t span-m)))
                  ((and g0 (xa-air-dsb-lh-bes-ok-p bes j 'inc vbs hdr blks preds-m idom pc def-m len-m nil span-m))
