@@ -595,7 +595,11 @@
     ((not (pairp (car insts))) 0)
     (t
      (let ((ins (car insts)))
-       (case (car ins) ((0 50 51) acc) ((46 47) (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc 8)))
+       (case (car ins) ((0 50 51) acc)
+         ((46 47)
+          (if (pairp (cdr (cdr ins)))
+            (if (null (cdr (cdr (cdr ins)))) (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc 4)) 0)
+            (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc 8))))
          (48 (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc (len (nth 1 ins)))))
          (49 (let ((n (nth 1 ins))) (if (and (numberp n) (not (f64p n)) (fx>= n 0)) (xa-obj-x64-data-payload-sz (cdr insts) (fx+ acc n)) 0))) (else 0))))))
 ;; Emit `(nm 'data off sz 'obj)` for alias group `grp` (dot labels keep size 0).
