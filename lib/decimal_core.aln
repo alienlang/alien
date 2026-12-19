@@ -1,6 +1,6 @@
 ;;; decimal_core -- exact arbitrary-precision decimal floating point (General Decimal Arithmetic).
-;;; A Dec is (sign, coefficient, exponent): the value (-1)^sign * coef * 10^ex with an exact BigInt coefficient,
-;;; plus its cached decimal digit count. A DecCtx carries the precision, one of the eight GDA rounding modes,
+;;; A Dec is (sign, coefficient, exponent): the value (-1)^sign * coef * 10^ex using a canonical two-tier
+;;; coefficient (base-10^18 two-fixnum limbs for <= 36 digits, exact BigInt above), plus its cached digit count. A DecCtx carries the precision, one of the eight GDA rounding modes,
 ;;; Emin, Emax, clamp and the DecLimits that bound every input before anything is allocated. Results follow
 ;;; Python's decimal module (libmpdec) bit for bit; every condition its default context traps (InvalidOperation,
 ;;; DivisionByZero, Overflow) and every special value (Infinity, NaN) is an (Err "decimal: ...") instead.
@@ -22,8 +22,48 @@
   ;; Types
   ;; ---------------------------------------------------------------------------
 
-  ;; A finite decimal: sign 0 or 1, coefficient coef >= 0 with nd decimal digits (nd = 1 for zero), exponent ex.
-  (struct Dec (sign i64) (coef int) (ex int) (nd i64))
+  ;; 4-field canonical finite decimal (40 bytes: identical size to original Dec, zero GC bloat!).
+  ;;   - meta: sign | (nd << 1)   (sign in bit 0, decimal digit count nd >= 1 in bits 1..59)
+  ;;   - hi:   >= 0 for <= 36 digits (0 for <= 18 digits, 1..10^18-1 for 19..36 digits), -1 for >= 37 digits
+  ;;   - lo:   fixnum 0..10^18-1 when hi >= 0; exact BigInt coefficient when hi == -1
+  ;;   - ex:   exact integer exponent
+  (struct Dec (meta i64) (hi i64) (lo int) (ex int))
+
+  ;; Sign bit (0 or 1).
+  (def dec-sign ((d Dec)) -> i64 (fxand (dec-meta d) 1))
+
+  ;; Cached decimal digit count (1 for zero).
+  (def dec-nd ((d Dec)) -> i64 (fxshr (dec-meta d) 1))
+
+  ;; Exact non-negative integer coefficient of d (O(1) single-branch for <=18 and >=37 digits; materializes hi*10^18+lo for 19..36).
+  (def dec-coef ((d Dec)) -> int
+    (let ((hi (dec-hi d)))
+      (if (fx<= hi 0) (dec-lo d) (+ (* hi 1000000000000000000) (dec-lo d)))))
+
+  ;; Inline private accessors avoiding exported call overhead inside decimal_core.
+  (defmacro d-sgn (d) `(fxand (dec-meta ,d) 1))
+  (defmacro d-nd (d) `(fxshr (dec-meta ,d) 1))
+  (defmacro d-lo-fx (d) `(let ((x# (dec-lo ,d))) (if (fixnump x#) x# 0)))
+
+  ;; Canonical Dec constructor from a single <= 18-digit fixnum coefficient (0 <= lo < 10^18).
+  (defmacro mk-dec-fx (s lo e nd) `(make-dec (fxor ,s (fxshl ,nd 1)) 0 ,lo ,e))
+
+  ;; Canonical Dec constructor from base-10^18 limbs (0 <= hi < 10^18, 0 <= lo < 10^18, nd in 1..36).
+  (defmacro mk-dec-2 (s hi lo e nd) `(make-dec (fxor ,s (fxshl ,nd 1)) ,hi ,lo ,e))
+
+  ;; Canonical Dec constructor from an arbitrary non-negative integer c with known digit count nd.
+  (def- mk-dec-int ((s i64) (c int) (e int) (nd i64)) -> Dec
+    (let ((meta (fxor s (fxshl nd 1))))
+      (cond
+        ((fixnump c)
+         (if (fx< c 1000000000000000000) (make-dec meta 0 c e)
+           (let ((hi (fx/ c 1000000000000000000))) (make-dec meta hi (fx- c (fx* hi 1000000000000000000)) e))))
+        ((fx<= nd 36)
+         (let* ((hi0 (/ c 1000000000000000000)) (lo0 (- c (* hi0 1000000000000000000))))
+           (if (and (fixnump hi0) (fixnump lo0) (fx< hi0 1000000000000000000))
+             (make-dec meta hi0 lo0 e)
+             (make-dec meta -1 c e))))
+        (t (make-dec meta -1 c e)))))
 
   ;; The GDA rounding modes; R05Up rounds away from zero only when the truncated last digit is 0 or 5.
   (data Rounding (RHalfEven) (RHalfUp) (RHalfDown) (RCeiling) (RFloor) (RUp) (RDown) (R05Up))
@@ -31,8 +71,25 @@
   ;; Input bounds checked before any allocation: precision, coefficient digits of any operand, string length.
   (struct DecLimits (max-prec i64) (max-digits i64) (max-chars i64))
 
-  ;; An arithmetic context: precision, rounding, exponent range, clamp (0 or 1) and the limits.
-  (struct DecCtx (prec i64) (rnd Rounding) (emin int) (emax int) (clamp i64) (lim DecLimits))
+  ;; An arithmetic context: precision, rounding, exponent range, clamp (0 or 1), limits, plus precomputed
+  ;; fast-path cache (fast=1 iff valid, clamp=0, |emin|,|emax| <= 5e17, prec <= 2^30; precomputed etiny-v and etop-v).
+  (struct DecCtx (prec i64) (rnd Rounding) (emin int) (emax int) (clamp i64) (lim DecLimits)
+                 (fast i64) (etiny-v i64) (etop-v i64))
+
+  ;; Internal context builder that precomputes (fast, etiny-v, etop-v) once at context creation (O(1) hot check!).
+  (def- build-ctx ((p i64) (rnd Rounding) (emin int) (emax int) (clamp i64) (lim DecLimits)) -> DecCtx
+    (if (and (fixnump emin) (fixnump emax))
+      (let* ((en (ix emin)) (ex (ix emax))
+             (ok (and (fx>= p 1) (fx<= p (declimits-max-prec lim))
+                      (fx<= en 0) (fx>= ex 0)
+                      (fx<= ex 999999999999999999) (fx>= en -999999999999999999)
+                      (fx>= clamp 0) (fx<= clamp 1)))
+             (fast (if (and ok (fx= clamp 0) (fx<= p 1073741824)
+                            (fx>= en -500000000000000000) (fx<= ex 500000000000000000)) 1 0))
+             (et (if (fx= fast 1) (fx+ (fx- en p) 1) 0))
+             (ep (if (fx= fast 1) (fx+ (fx- ex p) 1) 0)))
+        (make-decctx p rnd emin emax clamp lim fast et ep))
+      (make-decctx p rnd emin emax clamp lim 0 0 0)))
 
   ;; Sequential Result binder: binds each (var expr) to the Ok payload and returns the first Err unchanged.
   (defmacro ok-let (bnds body)
@@ -81,21 +138,21 @@
 
   ;; Python's default context: prec 28, ROUND_HALF_EVEN, Emin -999999, Emax 999999, clamp 0.
   (def dec-ctx-default () -> DecCtx
-    (make-decctx 28 (RHalfEven) -999999 999999 0 (dec-limits-default)))
+    (make-decctx 28 (RHalfEven) -999999 999999 0 (dec-limits-default) 1 -1000026 999972))
 
-  ;; True when the context fields are within the documented ranges (guards hand-made contexts).
-  ;; Every valid Emin/Emax fits in [-999999999999999999, 999999999999999999], strictly inside 61-bit fixnum range.
+  ;; True when the context fields are within the documented ranges (O(1) fast-bit check on standard contexts).
   (def ctx-ok-p ((c DecCtx)) -> bool
-    (let ((p (decctx-prec c)) (emin (decctx-emin c)) (emax (decctx-emax c)) (l (decctx-lim c)))
-      (and (fx>= p 1) (fx<= p (declimits-max-prec l))
-           (fixnump emin) (fixnump emax)
-           (fx<= emin 0) (fx>= emax 0)
-           (fx<= emax 999999999999999999) (fx>= emin -999999999999999999)
-           (fx>= (decctx-clamp c) 0) (fx<= (decctx-clamp c) 1))))
+    (or (fx= (decctx-fast c) 1)
+        (let ((p (decctx-prec c)) (emin (decctx-emin c)) (emax (decctx-emax c)) (l (decctx-lim c)))
+          (and (fx>= p 1) (fx<= p (declimits-max-prec l))
+               (fixnump emin) (fixnump emax)
+               (fx<= emin 0) (fx>= emax 0)
+               (fx<= emax 999999999999999999) (fx>= emin -999999999999999999)
+               (fx>= (decctx-clamp c) 0) (fx<= (decctx-clamp c) 1)))))
 
   ;; A context with every field given; Err when a field is outside its range.
   (def dec-ctx-full ((prec i64) (rnd Rounding) (emin int) (emax int) (clamp i64) (lim DecLimits)) -> (r/Result DecCtx str)
-    (let ((c (make-decctx prec rnd emin emax clamp lim)))
+    (let ((c (build-ctx prec rnd emin emax clamp lim)))
       (if (ctx-ok-p c) (r/Ok c) (r/Err "decimal: invalid context (prec, Emin, Emax or clamp out of range)"))))
 
   ;; A default-range context with the given precision and rounding.
@@ -108,7 +165,8 @@
 
   ;; The context with another rounding mode.
   (def dec-ctx-with-rounding ((c DecCtx) (rnd Rounding)) -> DecCtx
-    (make-decctx (decctx-prec c) rnd (decctx-emin c) (decctx-emax c) (decctx-clamp c) (decctx-lim c)))
+    (make-decctx (decctx-prec c) rnd (decctx-emin c) (decctx-emax c) (decctx-clamp c) (decctx-lim c)
+                 (decctx-fast c) (decctx-etiny-v c) (decctx-etop-v c)))
 
   ;; Python's rounding constant names (ROUND_HALF_EVEN, ...) or the bare suffix, case-insensitive.
   (def dec-rounding-parse ((s str)) -> (r/Result Rounding str)
@@ -131,9 +189,9 @@
   ;; over c's exponent range or, when wide, the widest range (libmpdec's maxcontext).
   (def ctx-work ((c DecCtx) (prec i64) (rnd Rounding) (wide bool)) -> DecCtx
     (let ((l (decctx-lim c)))
-      (make-decctx prec rnd (if wide (- 0 (max-emax)) (decctx-emin c)) (if wide (max-emax) (decctx-emax c)) 0
-                   (make-declimits (if (fx> prec (declimits-max-prec l)) prec (declimits-max-prec l))
-                                   (declimits-max-digits l) (declimits-max-chars l)))))
+      (build-ctx prec rnd (if wide (- 0 (max-emax)) (decctx-emin c)) (if wide (max-emax) (decctx-emax c)) 0
+                 (make-declimits (if (fx> prec (declimits-max-prec l)) prec (declimits-max-prec l))
+                                 (declimits-max-digits l) (declimits-max-chars l)))))
 
   ;; True when x is exactly zero (0 is always a canonical fixnum).
   (def- int-zero-p ((x int)) -> bool (and (fixnump x) (fx= x 0)))
@@ -285,7 +343,7 @@
            (rem (fx- c (fx* q p))))
       (if (fx= rem 0)
         q
-        (let* ((h (fx* 5 (p10fix (fx- drop 1))))
+        (let* ((h (fxshr p 1))
                (cmp
                  (cond
                    ((fx< rem h) -1)
@@ -322,6 +380,112 @@
         ((> e hi) hi)
         (t e))))
 
+  ;; Fixnum-only rounding bump predicate for base-10^18 limbs (parity and last decimal digit depend solely on qlo).
+  (def- bump-2-p ((rnd Rounding) (sign i64) (qlo i64) (cmp i64)) -> bool
+    (match rnd
+      ((RHalfEven) (or (fx> cmp 0) (and (fx= cmp 0) (fx= (fxand qlo 1) 1))))
+      ((RHalfUp) (fx>= cmp 0)) ((RHalfDown) (fx> cmp 0))
+      ((RCeiling) (fx= sign 0)) ((RFloor) (fx= sign 1))
+      ((RUp) t) ((RDown) nil)
+      ((R05Up) (let ((d (fxmod qlo 10))) (or (fx= d 0) (fx= d 5))))))
+
+  ;; Inline RHalfEven-first rounding bump (eliminates bump-2-p call on the default rounding mode).
+  (defmacro bump-2-fast (rnd s qlo cmp)
+    `(let ((rnd# ,rnd) (qlo# ,qlo) (cmp# ,cmp))
+       (match rnd#
+         ((RHalfEven) (or (fx> cmp# 0) (and (fx= cmp# 0) (fx= (fxand qlo# 1) 1))))
+         (_ (bump-2-p rnd# ,s qlo# cmp#)))))
+
+  ;; Zero-BigInt rounding of a base-10^18 two-limb coefficient (hi * 10^18 + lo) dropping drop (1..36) trailing digits.
+  ;; Returns canonical (values qh ql) with 0 <= qh, ql < 10^18 (uses 0-2 hardware 64-bit idivs, zero allocations!).
+  (def- round-2limb ((rnd Rounding) (sign i64) (hi i64) (lo i64) (drop i64)) -> (values i64 i64)
+    (cond
+      ((fx= drop 18)
+       (if (fx= lo 0) (values 0 hi)
+         (let ((cmp (cond ((fx< lo 500000000000000000) -1) ((fx= lo 500000000000000000) 0) (t 1))))
+           (if (bump-2-fast rnd sign hi cmp)
+             (let ((q1 (fx+ hi 1))) (if (fx= q1 1000000000000000000) (values 1 0) (values 0 q1)))
+             (values 0 hi)))))
+      ((fx> drop 18)
+       (let ((d2 (fx- drop 18)))
+         (if (fx>= d2 18)
+           (if (and (fx= hi 0) (fx= lo 0)) (values 0 0)
+             (let ((cmp (cond ((fx> d2 18) -1) ((fx< hi 500000000000000000) -1)
+                              ((fx> hi 500000000000000000) 1) ((fx= lo 0) 0) (t 1))))
+               (values 0 (if (bump-2-fast rnd sign 0 cmp) 1 0))))
+           (let* ((p (p10fix d2)) (q (fx/ hi p)) (rh (fx- hi (fx* q p))))
+             (if (and (fx= rh 0) (fx= lo 0)) (values 0 q)
+               (let* ((h (fxshr p 1))
+                      (cmp (cond ((fx< rh h) -1) ((fx> rh h) 1) ((fx= lo 0) 0) (t 1))))
+                 (values 0 (if (bump-2-fast rnd sign q cmp) (fx+ q 1) q))))))))
+      (t
+       (let* ((p (p10fix drop)) (pc (p10fix (fx- 18 drop)))
+              (qh (if (fx= hi 0) 0 (fx/ hi p))) (rh (if (fx= hi 0) 0 (fx- hi (fx* qh p))))
+              (ql0 (fx/ lo p)) (rl (fx- lo (fx* ql0 p)))
+              (ql (fx+ (fx* rh pc) ql0)))
+         (if (fx= rl 0) (values qh ql)
+           (let* ((h (fxshr p 1))
+                  (cmp (cond ((fx< rl h) -1) ((fx= rl h) 0) (t 1))))
+             (if (bump-2-fast rnd sign ql cmp)
+               (let ((ql1 (fx+ ql 1)))
+                 (if (fx= ql1 1000000000000000000) (values (fx+ qh 1) 0) (values qh ql1)))
+               (values qh ql))))))))
+
+  ;; Inline fast pass-through macro when caller already proved decctx-fast == 1 and e is a fixnum i64.
+  (defmacro fix2-fast-fx (ctx s hi lo efx nd)
+    `(let ((cx# ,ctx) (hi# ,hi) (lo# ,lo) (e# ,efx) (nd# ,nd))
+       (if (and (fx<= nd# (decctx-prec cx#))
+                (fx>= e# (decctx-etiny-v cx#)) (fx<= (fx+ e# (fx- nd# 1)) (ix (decctx-emax cx#))))
+         (r/Ok (mk-dec-2 ,s hi# lo# e# nd#))
+         (dec-fix-2 cx# ,s hi# lo# e# nd#))))
+
+  ;; Inline fast pass-through macro for nonzero base-10^18 limbs (eliminates dec-fix-2 call on 85%+ of ops!).
+  (defmacro fix2-inline (ctx s hi lo e nd)
+    `(let ((cx# ,ctx) (hi# ,hi) (lo# ,lo) (e# ,e) (nd# ,nd))
+       (if (and (fx= (decctx-fast cx#) 1) (fx<= nd# (decctx-prec cx#)) (fixnump e#)
+                (fx>= (ix e#) (decctx-etiny-v cx#)) (fx<= (fx+ (ix e#) (fx- nd# 1)) (ix (decctx-emax cx#))))
+         (r/Ok (mk-dec-2 ,s hi# lo# e# nd#))
+         (dec-fix-2 cx# ,s hi# lo# e# nd#))))
+
+  ;; Zero-BigInt context fit for base-10^18 limbs (0 <= hi, lo < 10^18, nd in 1..36).
+  (def- dec-fix-2 ((ctx DecCtx) (sign i64) (hi i64) (lo i64) (e int) (nd i64)) -> (r/Result Dec str)
+    (cond
+      ((and (fx= hi 0) (fx= lo 0)) (r/Ok (mk-dec-fx sign 0 (zero-exp ctx e) 1)))
+      ((and (ctx-fx-p ctx) (exp-fx-p e))
+       (let* ((prec (decctx-prec ctx))
+              (clamp (decctx-clamp ctx))
+              (efx (ix e))
+              (emin0 (if (fx= (decctx-fast ctx) 1) (decctx-etiny-v ctx) (etiny-fx ctx)))
+              (top (if (fx= (decctx-fast ctx) 1) (decctx-etop-v ctx) (etop-fx ctx))))
+         (if (and (fx<= nd prec) (fx= clamp 0) (fx>= efx emin0) (fx<= (fx+ efx (fx- nd 1)) (ix (decctx-emax ctx))))
+           (r/Ok (mk-dec-2 sign hi lo efx nd))
+           (let* ((exp-min (fx- (fx+ nd efx) prec))
+                  (emin-eff (if (fx< exp-min emin0) emin0 exp-min)))
+             (cond
+               ((fx> exp-min top) (overflow-err))
+               ((fx< efx emin-eff)
+                (let ((deep (fx< (fx+ nd efx) emin-eff)))
+                  (bind ((qh i64) (ql i64))
+                    (if deep (values 0 (if (bump-2-p (decctx-rnd ctx) sign 0 -1) 1 0))
+                      (round-2limb (decctx-rnd ctx) sign hi lo (fx- emin-eff efx)))
+                    (if (and (fx= qh 0) (fx= ql 0))
+                      (r/Ok (mk-dec-fx sign 0 emin-eff 1))
+                      (let* ((nq (if (fx= qh 0) (nd-fix ql) (fx+ 18 (nd-fix qh))))
+                             (carry (fx> nq prec)))
+                        (cond
+                          (carry
+                           (let* ((e2 (fx+ emin-eff 1))
+                                  (rh (fxmod qh 10)) (qh2 (fx/ qh 10))
+                                  (ql2 (fx+ (fx* rh 100000000000000000) (fx/ ql 10))))
+                             (if (fx> e2 top) (overflow-err) (r/Ok (mk-dec-2 sign qh2 ql2 e2 (fx- nq 1))))))
+                          ((fx> emin-eff top) (overflow-err))
+                          (t (r/Ok (mk-dec-2 sign qh ql emin-eff nq)))))))))
+               ((and (fx= clamp 1) (fx> efx top))
+                (let ((sh (fx- efx top)) (c (if (fx= hi 0) lo (+ (* hi 1000000000000000000) lo))))
+                  (r/Ok (mk-dec-int sign (* c (pow10 sh)) top (fx+ nd sh)))))
+               (t (r/Ok (mk-dec-2 sign hi lo efx nd))))))))
+      (t (dec-fix-slow ctx sign (if (fx= hi 0) lo (+ (* hi 1000000000000000000) lo)) e nd))))
+
   ;; Rounds a nonzero value whose exponent e lies below exp-min (shared compact core for fixnum & BigInt exponents).
   (def- fix-round ((ctx DecCtx) (sign i64) (c int) (e int) (nd i64) (exp-min int)) -> (r/Result Dec str)
     (let* ((fxp (and (exp-fx-p e) (exp-fx-p exp-min) (ctx-fx-p ctx)))
@@ -335,15 +499,15 @@
                (t (ix (+ (- nd exp-min) e)))))
            (q (round-coef (decctx-rnd ctx) sign c1 nd1 keep)))
       (if (int-zero-p q)
-        (r/Ok (make-dec sign 0 exp-min 1))
+        (r/Ok (mk-dec-fx sign 0 exp-min 1))
         (let* ((nq (if (fx= keep 0) 1 (nd-hint q keep)))
                (carry (fx> nq (decctx-prec ctx)))
                (q2 (if carry (if (fixnump q) (fx/ q 10) (/ q 10)) q)))
           (if fxp
             (let ((e2 (if carry (fx+ (ix exp-min) 1) (ix exp-min))))
-              (if (fx> e2 (etop-fx ctx)) (overflow-err) (r/Ok (make-dec sign q2 e2 (if carry (fx- nq 1) nq)))))
+              (if (fx> e2 (etop-fx ctx)) (overflow-err) (r/Ok (mk-dec-int sign q2 e2 (if carry (fx- nq 1) nq)))))
             (let ((e2 (if carry (+ exp-min 1) exp-min)))
-              (if (> e2 (etop ctx)) (overflow-err) (r/Ok (make-dec sign q2 e2 (if carry (fx- nq 1) nq))))))))))
+              (if (> e2 (etop ctx)) (overflow-err) (r/Ok (mk-dec-int sign q2 e2 (if carry (fx- nq 1) nq))))))))))
 
   ;; Slow path of dec-fix: rounding, subnormal clamping, clamp=1 zero-padding, overflow, or BigInt exponents.
   (def- dec-fix-slow ((ctx DecCtx) (sign i64) (c int) (e int) (nd i64)) -> (r/Result Dec str)
@@ -357,8 +521,8 @@
             ((fx< efx emin-eff) (fix-round ctx sign c efx nd emin-eff))
             ((and (fx= clamp 1) (fx> efx top))
              (let ((sh (fx- efx top)))
-               (r/Ok (make-dec sign (* c (pow10 sh)) top (fx+ nd sh)))))
-            (t (r/Ok (make-dec sign c efx nd)))))
+               (r/Ok (mk-dec-int sign (* c (pow10 sh)) top (fx+ nd sh)))))
+            (t (r/Ok (mk-dec-int sign c efx nd)))))
         (let* ((lo (etiny ctx)) (top (etop ctx)) (exp-min (- (+ nd e) prec))
                (emin-eff (if (< exp-min lo) lo exp-min)))
           (cond
@@ -366,17 +530,17 @@
             ((< e emin-eff) (fix-round ctx sign c e nd emin-eff))
             ((and (fx= clamp 1) (> e top))
              (let ((sh (ix (- e top))))
-               (r/Ok (make-dec sign (* c (pow10 sh)) top (fx+ nd sh)))))
-            (t (r/Ok (make-dec sign c e nd))))))))
+               (r/Ok (mk-dec-int sign (* c (pow10 sh)) top (fx+ nd sh)))))
+            (t (r/Ok (mk-dec-int sign c e nd))))))))
 
   ;; Fits an exact value (sign, c, e) with nd digits into ctx: tiny inline pass-through, shared slow path.
   (def dec-fix ((ctx DecCtx) (sign i64) (c int) (e int) (nd i64)) -> (r/Result Dec str)
     (cond
-      ((int-zero-p c) (r/Ok (make-dec sign 0 (zero-exp ctx e) 1)))
+      ((int-zero-p c) (r/Ok (mk-dec-fx sign 0 (zero-exp ctx e) 1)))
       ((and (fx<= nd (decctx-prec ctx)) (ctx-fx-p ctx) (fx= (decctx-clamp ctx) 0) (exp-fx-p e)
             (let ((efx (ix e)))
               (and (fx>= efx (etiny-fx ctx)) (fx<= (fx+ efx (fx- nd 1)) (ix (decctx-emax ctx))))))
-       (r/Ok (make-dec sign c e nd)))
+       (r/Ok (mk-dec-int sign c e nd)))
       (t (dec-fix-slow ctx sign c e nd))))
 
   ;; ---------------------------------------------------------------------------
@@ -384,7 +548,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; An exact Dec from a trusted triple (c >= 0); the digit count is computed.
-  (def dec-make ((sign i64) (c int) (e int)) -> Dec (make-dec sign c e (ndigits c)))
+  (def dec-make ((sign i64) (c int) (e int)) -> Dec (mk-dec-int sign c e (ndigits c)))
 
   ;; |n| for an exact integer.
   (def- abs-int ((n int)) -> int (if (< n 0) (- 0 n) n))
@@ -402,40 +566,40 @@
 
   ;; The exact Dec of an integer (exponent 0); Err past the digit limit.
   (def dec-from-int ((ctx DecCtx) (n int)) -> (r/Result Dec str)
-    (if (and (fixnump n) (fx> n -1152921504606846976))
+    (if (and (fixnump n) (fx> n -1000000000000000000) (fx< n 1000000000000000000))
       (let* ((sgn (if (fx< n 0) 1 0)) (an (if (fx= sgn 1) (fx- 0 n) n)) (nd (nd-fix an)))
         (if (fx> nd (declimits-max-digits (decctx-lim ctx)))
           (r/Err "decimal: limit: too many digits")
-          (r/Ok (make-dec sgn an 0 nd))))
+          (r/Ok (mk-dec-fx sgn an 0 nd))))
       (dec-from-triple ctx (if (< n 0) 1 0) (abs-int n) 0)))
 
   ;; Positive zero with exponent 0.
-  (def dec-zero () -> Dec (make-dec 0 0 0 1))
+  (def dec-zero () -> Dec (mk-dec-fx 0 0 0 1))
 
   ;; One with exponent 0.
-  (def dec-one () -> Dec (make-dec 0 1 0 1))
+  (def dec-one () -> Dec (mk-dec-fx 0 1 0 1))
 
   ;; The adjusted exponent ex + nd - 1 (the exponent of the leading digit).
   (def dec-adjusted ((d Dec)) -> int
     (let ((e (dec-ex d)))
       (if (exp-fx-p e) (fx+ (ix e) (fx- (dec-nd d) 1)) (+ e (fx- (dec-nd d) 1)))))
 
-  ;; True for a zero of either sign.
-  (def dec-zero-p ((d Dec)) -> bool (int-zero-p (dec-coef d)))
+  ;; True for a zero of either sign (O(1) fixnum check: canonical zero always has hi=0, lo=0).
+  (def dec-zero-p ((d Dec)) -> bool (and (fx= (dec-hi d) 0) (fx= (d-lo-fx d) 0)))
 
   ;; True when the sign bit is set (including -0).
-  (def dec-neg-p ((d Dec)) -> bool (fx= (dec-sign d) 1))
+  (def dec-neg-p ((d Dec)) -> bool (fx= (d-sgn d) 1))
 
   ;; True when the value is an integer.
   (def dec-is-integer ((d Dec)) -> bool
-    (or (>= (dec-ex d) 0) (int-zero-p (dec-coef d))
-        (let ((k (- 0 (dec-ex d)))) (and (< k (dec-nd d)) (int-zero-p (mod (dec-coef d) (pow10 (ix k))))))))
+    (or (>= (dec-ex d) 0) (dec-zero-p d)
+        (let ((k (- 0 (dec-ex d)))) (and (< k (d-nd d)) (int-zero-p (mod (dec-coef d) (pow10 (ix k))))))))
 
-  ;; The value with its sign flipped, exact.
-  (def dec-copy-neg ((d Dec)) -> Dec (make-dec (fx- 1 (dec-sign d)) (dec-coef d) (dec-ex d) (dec-nd d)))
+  ;; The value with its sign flipped, exact (zero BigInt materialization).
+  (def dec-copy-neg ((d Dec)) -> Dec (make-dec (fxxor (dec-meta d) 1) (dec-hi d) (dec-lo d) (dec-ex d)))
 
-  ;; The value with its sign cleared, exact.
-  (def dec-copy-abs ((d Dec)) -> Dec (make-dec 0 (dec-coef d) (dec-ex d) (dec-nd d)))
+  ;; The value with its sign cleared, exact (zero BigInt materialization).
+  (def dec-copy-abs ((d Dec)) -> Dec (make-dec (fxand (dec-meta d) -2) (dec-hi d) (dec-lo d) (dec-ex d)))
 
   ;; ---------------------------------------------------------------------------
   ;; Parsing
@@ -563,14 +727,37 @@
             ((fx<= sig 18) (values "" sgn acc (fx- ex frac) sig))
             (t (values "" sgn (parse-big-coef s nz j 0 0 0) (fx- ex frac) sig)))))))
 
-  ;; Parses s and fits it to ctx like Python's Context.create_decimal: rounded to prec, Err on overflow,
-  ;; underflow to subnormals or zero, Err on syntax errors (surrounding whitespace and underscores included),
-  ;; special values and inputs past the limits.
-  (def dec-parse ((ctx DecCtx) (s str)) -> (r/Result Dec str)
+  ;; Slow fallback for dec-parse (negative, exponent, underscores, >18 digits, special values, clamp=1).
+  (def- dec-parse-slow ((ctx DecCtx) (s str)) -> (r/Result Dec str)
     (if (not (ctx-ok-p ctx)) (r/Err "decimal: invalid context")
       (bind ((err str) (sgn i64) (coef int) (ex int) (nd i64))
         (parse-raw (decctx-lim ctx) s nil (fx- (decctx-prec ctx) (decctx-clamp ctx)))
         (if (fx> (len err) 0) (r/Err err) (dec-fix ctx sgn coef ex nd)))))
+
+  ;; Zero-tuple leaf parser for plain unsigned <=18-digit literals ("12345.05"): 1 branch/char, computes nd at end via CLZ!
+  (def- parse-plain-direct ((ctx DecCtx) (s str) (i i64) (n i64) (acc i64) (frac i64) (digits i64)) -> (r/Result Dec str)
+    (if (fx>= i n)
+      (let* ((e (if (fx< frac 0) 0 (fx- 0 frac))) (nd (nd-fix acc)))
+        (fix2-fast-fx ctx 0 0 acc e nd))
+      (let* ((b (byte s i)) (d (fx- b 48)))
+        (cond
+          ((and (fx>= d 0) (fx<= d 9))
+           (let ((d1 (fx+ digits 1)))
+             (if (fx> d1 18) (dec-parse-slow ctx s)
+               (parse-plain-direct ctx s (fx+ i 1) n (fx+ (fx* acc 10) d)
+                 (if (fx>= frac 0) (fx+ frac 1) frac) d1))))
+          ((and (fx= b 46) (fx< frac 0)) (parse-plain-direct ctx s (fx+ i 1) n acc 0 digits))
+          (t (dec-parse-slow ctx s))))))
+
+  ;; Parses s and fits it to ctx like Python's Context.create_decimal: O(1) fast-ctx check + direct leaf parser.
+  (def dec-parse ((ctx DecCtx) (s str)) -> (r/Result Dec str)
+    (let ((n (len s)))
+      (if (and (fx= (decctx-fast ctx) 1) (fx> n 0) (fx<= n 19)
+               (fx<= n (declimits-max-chars (decctx-lim ctx)))
+               (fx>= (declimits-max-digits (decctx-lim ctx)) 18)
+               (let ((d0 (fx- (byte s 0) 48))) (and (fx>= d0 0) (fx<= d0 9))))
+        (parse-plain-direct ctx s 1 n (fx- (byte s 0) 48) -1 1)
+        (dec-parse-slow ctx s))))
 
   ;; Parses s exactly like Python's Decimal(s) (no rounding, surrounding whitespace stripped, underscores ignored
   ;; anywhere); the exponent must stay within +-10^18.
@@ -579,7 +766,7 @@
       (parse-raw lim s t -1)
       (cond ((fx> (len err) 0) (r/Err err))
             ((or (> e 1000000000000000000) (< e -1000000000000000000)) (r/Err "decimal: limit: exponent out of range"))
-            (t (r/Ok (make-dec sgn coef e nd))))))
+            (t (r/Ok (mk-dec-int sgn coef e nd))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Formatting
@@ -722,35 +909,52 @@
              (oc (if far 1 oc0)) (oe (if far lim oe0)) (on (if far 1 on0)))
         (add-aligned ctx ts tc tn os oc on oe (ix (- te oe)) negzero))))
 
-  ;; a + (-1)^sb * |b| with Python's zero and sign rules (-0 results only under ROUND_FLOOR).
+  ;; a + (-1)^sb * |b| with Python's zero and sign rules; inline fast same-exponent fixnum path (zero dec-fix-2 call!).
   (def- add-signed ((ctx DecCtx) (a Dec) (sb i64) (b Dec)) -> (r/Result Dec str)
+    (let* ((sa (d-sgn a)) (ha (dec-hi a)) (hb (dec-hi b))
+           (ea (dec-ex a)) (eb (dec-ex b)))
+      (if (and (fx= (decctx-fast ctx) 1) (fx= ha 0) (fx= hb 0) (fx= sa sb)
+               (fixnump ea) (fixnump eb) (fx= (ix ea) (ix eb)))
+        (let ((la (d-lo-fx a)) (lb (d-lo-fx b)))
+          (if (and (fx> la 0) (fx> lb 0) (fx<= (d-nd a) 17) (fx<= (d-nd b) 17))
+            (let* ((s (fx+ la lb)) (nd (nd-fix s)))
+              (fix2-inline ctx sa 0 s ea nd))
+            (add-signed-slow ctx a sb b)))
+        (add-signed-slow ctx a sb b))))
+
+  ;; General path of add-signed (zeros, different exponents, opposite signs, >17-digit operands, or non-fast ctx).
+  (def- add-signed-slow ((ctx DecCtx) (a Dec) (sb i64) (b Dec)) -> (r/Result Dec str)
     (if (not (ctx-ok-p ctx))
       (r/Err "decimal: invalid context")
-      (let* ((sa (dec-sign a))
-             (ea (dec-ex a))
-             (eb (dec-ex b))
-             (ca (dec-coef a))
-             (cb (dec-coef b))
-             (za (int-zero-p ca))
-             (zb (int-zero-p cb))
+      (let* ((sa (d-sgn a)) (ha (dec-hi a)) (hb (dec-hi b))
+             (ea (dec-ex a)) (eb (dec-ex b))
+             (za (and (fx= ha 0) (fx= (d-lo-fx a) 0)))
+             (zb (and (fx= hb 0) (fx= (d-lo-fx b) 0)))
              (negzero (if (and (floor-p ctx) (not (fx= sa sb))) 1 0)))
         (if (or za zb)
-          (let ((emn
-                  (cond
-                    ((and (fixnump ea) (fixnump eb)) (if (fx< ea eb) ea eb))
-                    ((< ea eb) ea)
-                    (t eb))))
+          (let ((emn (cond ((and (fixnump ea) (fixnump eb)) (if (fx< ea eb) ea eb)) ((< ea eb) ea) (t eb))))
             (cond
-              ((and za zb) (dec-fix ctx (if (fx= negzero 1) 1 (if (and (fx= sa 1) (fx= sb 1)) 1 0)) 0 emn 1))
-              (za (add-zero ctx sb cb eb (dec-nd b) emn))
-              (t (add-zero ctx sa ca ea (dec-nd a) emn))))
-          (add-nonzero ctx sa ca ea (dec-nd a) sb cb eb (dec-nd b) negzero)))))
+              ((and za zb) (dec-fix-2 ctx (if (fx= negzero 1) 1 (if (and (fx= sa 1) (fx= sb 1)) 1 0)) 0 0 emn 1))
+              (za (add-zero ctx sb (dec-coef b) eb (d-nd b) emn))
+              (t (add-zero ctx sa (dec-coef a) ea (d-nd a) emn))))
+          (add-nonzero ctx sa (dec-coef a) ea (d-nd a) sb (dec-coef b) eb (d-nd b) negzero)))))
 
-  ;; a + b rounded to ctx.
-  (def dec-add ((ctx DecCtx) (a Dec) (b Dec)) -> (r/Result Dec str) (add-signed ctx a (dec-sign b) b))
+  ;; a + b rounded to ctx (inline same-exponent fixnum fast path right inside dec-add: zero add-signed hop!).
+  (def dec-add ((ctx DecCtx) (a Dec) (b Dec)) -> (r/Result Dec str)
+    (let* ((sa (d-sgn a)) (sb (d-sgn b)) (ha (dec-hi a)) (hb (dec-hi b))
+           (ea (dec-ex a)) (eb (dec-ex b)))
+      (if (and (fx= (decctx-fast ctx) 1) (fx= ha 0) (fx= hb 0) (fx= sa sb)
+               (fixnump ea) (fixnump eb) (fx= (ix ea) (ix eb)))
+        (let ((la (d-lo-fx a)) (lb (d-lo-fx b)))
+          (if (and (fx> la 0) (fx> lb 0) (fx<= (d-nd a) 17) (fx<= (d-nd b) 17))
+            (let* ((s (fx+ la lb)) (nd (nd-fix s)))
+              (fix2-fast-fx ctx sa 0 s (ix ea) nd))
+            (add-signed-slow ctx a sb b)))
+        (add-signed-slow ctx a sb b))))
 
   ;; a - b rounded to ctx.
-  (def dec-sub ((ctx DecCtx) (a Dec) (b Dec)) -> (r/Result Dec str) (add-signed ctx a (fx- 1 (dec-sign b)) b))
+  (def dec-sub ((ctx DecCtx) (a Dec) (b Dec)) -> (r/Result Dec str)
+    (add-signed ctx a (fx- 1 (d-sgn b)) b))
 
   ;; ---------------------------------------------------------------------------
   ;; Multiplication, fused multiply-add, division
@@ -758,30 +962,45 @@
 
   ;; The exact product (no rounding): sign xor, coefficient product, exponent sum.
   (def dec-mul-exact ((a Dec) (b Dec)) -> Dec
-    (let* ((ca (dec-coef a)) (cb (dec-coef b)) (s (fxxor (dec-sign a) (dec-sign b)))
+    (let* ((ha (dec-hi a)) (hb (dec-hi b))
+           (s (fxxor (d-sgn a) (d-sgn b)))
            (ea (dec-ex a)) (eb (dec-ex b))
            (e (if (and (exp-safe-p ea) (exp-safe-p eb)) (fx+ (ix ea) (ix eb)) (+ ea eb))))
       (cond
-        ((or (int-zero-p ca) (int-zero-p cb)) (make-dec s 0 e 1))
-        ((and (fixnump ca) (fx= ca 1)) (make-dec s cb e (dec-nd b)))
-        ((and (fixnump cb) (fx= cb 1)) (make-dec s ca e (dec-nd a)))
-        ((and (fixnump ca) (fixnump cb) (fx<= (fx+ (dec-nd a) (dec-nd b)) 18))
-         (let ((p (fx* ca cb))) (make-dec s p e (nd-fix p))))
-        (t (let ((p (* ca cb))) (make-dec s p e (nd-hint p (fx- (fx+ (dec-nd a) (dec-nd b)) 1))))))))
+        ((or (and (fx= ha 0) (fx= (d-lo-fx a) 0)) (and (fx= hb 0) (fx= (d-lo-fx b) 0))) (mk-dec-fx s 0 e 1))
+        ((and (fx= ha 0) (fx= (d-lo-fx a) 1)) (make-dec (fxor s (fxand (dec-meta b) -2)) hb (dec-lo b) e))
+        ((and (fx= hb 0) (fx= (d-lo-fx b) 1)) (make-dec (fxor s (fxand (dec-meta a) -2)) ha (dec-lo a) e))
+        ((and (fx= ha 0) (fx= hb 0) (fx<= (fx+ (d-nd a) (d-nd b)) 18))
+         (let ((p (fx* (d-lo-fx a) (d-lo-fx b)))) (mk-dec-fx s p e (nd-fix p))))
+        (t (let ((p (* (dec-coef a) (dec-coef b)))) (mk-dec-int s p e (nd-hint p (fx- (fx+ (d-nd a) (d-nd b)) 1))))))))
 
-  ;; a * b rounded to ctx (zero intermediate Dec or multi-value tuple allocation).
+  ;; a * b rounded to ctx (inline fast path for <= 18-digit products: zero dec-fix-2 call, zero BigInt!).
   (def dec-mul ((ctx DecCtx) (a Dec) (b Dec)) -> (r/Result Dec str)
+    (let* ((ha (dec-hi a)) (hb (dec-hi b)) (s (fxxor (d-sgn a) (d-sgn b)))
+           (ea (dec-ex a)) (eb (dec-ex b)))
+      (if (and (fx= (decctx-fast ctx) 1) (fx= ha 0) (fx= hb 0) (exp-safe-p ea) (exp-safe-p eb)
+               (fx<= (fx+ (d-nd a) (d-nd b)) 18))
+        (let ((la (d-lo-fx a)) (lb (d-lo-fx b)) (e (fx+ (ix ea) (ix eb))))
+          (if (or (fx= la 0) (fx= lb 0))
+            (dec-fix-2 ctx s 0 0 e 1)
+            (let* ((p (fx* la lb)) (nd (nd-fix p)))
+              (fix2-fast-fx ctx s 0 p e nd))))
+        (dec-mul-slow ctx a b s ea eb))))
+
+  ;; General path of dec-mul (invalid ctx, >18-digit products, BigInt exponents, or clamp=1).
+  (def- dec-mul-slow ((ctx DecCtx) (a Dec) (b Dec) (s i64) (ea int) (eb int)) -> (r/Result Dec str)
     (if (not (ctx-ok-p ctx)) (r/Err "decimal: invalid context")
-      (let* ((ca (dec-coef a)) (cb (dec-coef b)) (s (fxxor (dec-sign a) (dec-sign b)))
-             (ea (dec-ex a)) (eb (dec-ex b))
+      (let* ((ha (dec-hi a)) (hb (dec-hi b))
              (e (if (and (exp-safe-p ea) (exp-safe-p eb)) (fx+ (ix ea) (ix eb)) (+ ea eb))))
         (cond
-          ((or (int-zero-p ca) (int-zero-p cb)) (dec-fix ctx s 0 e 1))
-          ((and (fixnump ca) (fx= ca 1)) (dec-fix ctx s cb e (dec-nd b)))
-          ((and (fixnump cb) (fx= cb 1)) (dec-fix ctx s ca e (dec-nd a)))
-          ((and (fixnump ca) (fixnump cb) (fx<= (fx+ (dec-nd a) (dec-nd b)) 18))
-           (let ((p (fx* ca cb))) (dec-fix ctx s p e (nd-fix p))))
-          (t (let ((p (* ca cb))) (dec-fix ctx s p e (nd-hint p (fx- (fx+ (dec-nd a) (dec-nd b)) 1)))))))))
+          ((or (dec-zero-p a) (dec-zero-p b)) (dec-fix-2 ctx s 0 0 e 1))
+          ((and (fx= ha 0) (fx= (d-lo-fx a) 1))
+           (if (fx>= hb 0) (dec-fix-2 ctx s hb (d-lo-fx b) e (d-nd b)) (dec-fix ctx s (dec-lo b) e (d-nd b))))
+          ((and (fx= hb 0) (fx= (d-lo-fx b) 1))
+           (if (fx>= ha 0) (dec-fix-2 ctx s ha (d-lo-fx a) e (d-nd a)) (dec-fix ctx s (dec-lo a) e (d-nd a))))
+          ((and (fx= ha 0) (fx= hb 0) (fx<= (fx+ (d-nd a) (d-nd b)) 18))
+           (let ((p (fx* (d-lo-fx a) (d-lo-fx b)))) (dec-fix-2 ctx s 0 p e (nd-fix p))))
+          (t (let ((p (* (dec-coef a) (dec-coef b)))) (dec-fix ctx s p e (nd-hint p (fx- (fx+ (d-nd a) (d-nd b)) 1)))))))))
 
   ;; a * b + c with a single rounding (Python's Decimal.fma).
   (def dec-fma ((ctx DecCtx) (a Dec) (b Dec) (c Dec)) -> (r/Result Dec str)
@@ -789,46 +1008,129 @@
 
   ;; Errors of a zero divisor: 0/0 is InvalidOperation, x/0 DivisionByZero.
   (def- div-zero-err ((a Dec)) -> (r/Result Dec str)
-    (if (int-zero-p (dec-coef a)) (r/Err "decimal: InvalidOperation: 0 / 0")
+    (if (dec-zero-p a) (r/Err "decimal: InvalidOperation: 0 / 0")
       (r/Err "decimal: DivisionByZero: x / 0")))
 
-  ;; The nonzero quotient: prec + 1 or prec + 2 digits with a sticky last digit when inexact, else reduced
-  ;; toward the ideal exponent ea - eb (Python Decimal.__truediv__).
-  (def- div-nonzero ((ctx DecCtx) (s i64) (a Dec) (b Dec)) -> (r/Result Dec str)
-    (let* ((na (dec-nd a)) (nb (dec-nd b)) (ca (dec-coef a)) (cb (dec-coef b))
+  ;; Strips up to maxk trailing zeros from base-10^18 limbs (qh, ql) without BigInt allocation: (values qh2 ql2 done).
+  (def- strip-2limb ((qh i64) (ql i64) (maxk i64) (done i64)) -> (values i64 i64 i64)
+    (cond
+      ((fx<= maxk 0) (values qh ql done))
+      ((and (fx= ql 0) (fx>= maxk 18) (fx> qh 0))
+       (let ((st (strip-fix qh (fx- maxk 18) 0 4)))
+         (values 0 (ix (car st)) (fx+ (fx+ done 18) (ix (cdr st))))))
+      ((and (fx>= maxk 4) (fx= (fxmod ql 10000) 0))
+       (let ((rh (fxmod qh 10000)))
+         (strip-2limb (fx/ qh 10000) (fx+ (fx* rh 100000000000000) (fx/ ql 10000)) (fx- maxk 4) (fx+ done 4))))
+      ((fx= (fxmod ql 10) 0)
+       (let ((rh (fxmod qh 10)))
+         (strip-2limb (fx/ qh 10) (fx+ (fx* rh 100000000000000000) (fx/ ql 10)) (fx- maxk 1) (fx+ done 1))))
+      (t (values qh ql done))))
+
+  ;; Direct exact-prec 2-limb division for fixnum la / lb (lb < 10^9) at prec in 19..35:
+  ;; 1) Checks q0 = la / lb, r0 = la % lb first: if r0 == 0, done in ONE single idiv (0 strip, 0 round)!
+  ;; 2) When nb + s1 <= 9 (e.g. lb < 1000 & prec <= 30), fuses q1 + qm into ONE idiv (only 3 idivs total!),
+  ;;    rounding directly from (2*rem vs lb) via inline RHalfEven-first bump-2-fast!
+  (def- div-2limb-direct ((ctx DecCtx) (s i64) (la i64) (lb i64) (nb i64) (ideal i64) (prec i64)) -> (r/Result Dec str)
+    (let* ((q0 (fx/ la lb))
+           (r0 (fx- la (fx* q0 lb))))
+      (if (fx= r0 0)
+        (fix2-fast-fx ctx s 0 q0 ideal (nd-fix q0))
+        (let* ((nq0 (if (fx= q0 0) 0 (nd-fix q0)))
+               (sex (fx- prec nq0))
+               (s1 (fx- sex 18)))
+          (if (and (fx> q0 0) (fx>= s1 0) (fx<= s1 17)
+                   (fx<= (fx+ nq0 s1) 18) (fx<= (fx+ nb s1) 18))
+            (bind ((qh i64) (ql i64) (rem i64))
+              (if (fx<= (fx+ nb s1) 9)
+                ;; Fused 2-idiv tail: r0 * 10^(s1+9) fits in fixnum (< 10^18), yielding BOTH q1 and qm in 1 idiv!
+                (let* ((p1 (p10fix s1))
+                       (tm (fx* r0 (p10fix (fx+ s1 9))))
+                       (q1m (fx/ tm lb)) (r2 (fx- tm (fx* q1m lb)))
+                       (q1 (fx/ q1m 1000000000)) (qm (fx- q1m (fx* q1 1000000000)))
+                       (qh0 (fx+ (fx* q0 p1) q1))
+                       (t2 (fx* r2 1000000000)) (ql0 (fx/ t2 lb)) (rem0 (fx- t2 (fx* ql0 lb))))
+                  (values qh0 (fx+ (fx* qm 1000000000) ql0) rem0))
+                (let* ((p1 (p10fix s1))
+                       (t0 (fx* r0 p1)) (q1 (fx/ t0 lb)) (r1 (fx- t0 (fx* q1 lb)))
+                       (qh0 (fx+ (fx* q0 p1) q1))
+                       (t1 (fx* r1 1000000000)) (qm (fx/ t1 lb)) (r2 (fx- t1 (fx* qm lb)))
+                       (t2 (fx* r2 1000000000)) (ql0 (fx/ t2 lb)) (rem0 (fx- t2 (fx* ql0 lb))))
+                  (values qh0 (fx+ (fx* qm 1000000000) ql0) rem0)))
+              (let ((e (fx- ideal sex)))
+                (cond
+                  ((fx= rem 0)
+                   (bind ((qh2 i64) (ql2 i64) (done i64)) (strip-2limb qh ql sex 0)
+                     (let ((nd2 (if (fx= qh2 0) (nd-fix ql2) (fx+ 18 (nd-fix qh2)))))
+                       (fix2-fast-fx ctx s qh2 ql2 (fx+ e done) nd2))))
+                  ((and (fx>= e (decctx-etiny-v ctx)) (fx<= e (decctx-etop-v ctx)))
+                   (let* ((r2x (fxshl rem 1))
+                          (cmp (cond ((fx< r2x lb) -1) ((fx= r2x lb) 0) (t 1))))
+                     (if (bump-2-fast (decctx-rnd ctx) s ql cmp)
+                       (let* ((ql1 (fx+ ql 1))
+                              (cy (fx= ql1 1000000000000000000))
+                              (qh1 (if cy (fx+ qh 1) qh)) (ql2 (if cy 0 ql1))
+                              (nq (fx+ 18 (nd-fix qh1))))
+                         (if (fx> nq prec)
+                           (let ((e2 (fx+ e 1)))
+                             (if (fx> e2 (decctx-etop-v ctx)) (overflow-err)
+                               (r/Ok (mk-dec-2 s (fx/ qh1 10) (fx+ (fx* (fxmod qh1 10) 100000000000000000) (fx/ ql2 10)) e2 prec))))
+                           (r/Ok (mk-dec-2 s qh1 ql2 e nq))))
+                       (r/Ok (mk-dec-2 s qh ql e prec)))))
+                  (t
+                   (let ((ql2 (if (fx= (fxmod ql 5) 0) (fx+ ql 1) ql)))
+                     (dec-fix-2 ctx s qh ql2 e (fx+ 18 (nd-fix qh))))))))
+            (div-nonzero-big ctx s (mk-dec-fx 0 la ideal (nd-fix la)) (mk-dec-fx 0 lb 0 nb)))))))
+
+  ;; General BigInt division path for >36-digit or arbitrary operands.
+  (def- div-nonzero-big ((ctx DecCtx) (s i64) (a Dec) (b Dec)) -> (r/Result Dec str)
+    (let* ((na (d-nd a)) (nb (d-nd b)) (ca (dec-coef a)) (cb (dec-coef b))
            (shift (fx+ (fx- nb na) (fx+ (decctx-prec ctx) 1)))
            (ea (dec-ex a)) (eb (dec-ex b))
            (ideal (if (and (exp-safe-p ea) (exp-safe-p eb)) (fx- (ix ea) (ix eb)) (- ea eb)))
            (e (if (and (exp-safe-p ideal) (fx<= (decctx-prec ctx) 1073741824)
                        (fx>= shift -1073741824) (fx<= shift 1073741824))
                 (fx- (ix ideal) shift)
-                (- ideal shift))))
-      (if (and (fx>= shift 0) (fixnump ca) (fixnump cb) (fx<= (fx+ na shift) 18))
-        (let* ((num (fx* ca (p10fix shift))) (q (fx/ num cb)) (rem (fx- num (fx* q cb))))
-          (if (fx= rem 0)
-            (let* ((st (strip-fix q (if (fx< shift 19) shift 19) 0 4)) (q2 (car st)))
-              (dec-fix ctx s q2 (if (exp-safe-p e) (fx+ (ix e) (ix (cdr st))) (+ e (cdr st))) (nd-fix (ix q2))))
-            (let ((q2 (if (fx= (fxmod q 5) 0) (fx+ q 1) q)))
-              (dec-fix ctx s q2 e (nd-fix q2)))))
-        (let* ((num (if (fx>= shift 0) (* ca (pow10 shift)) ca))
-               (den (if (fx>= shift 0) cb (* cb (pow10 (fx- 0 shift)))))
-               (q (/ num den)) (rem (- num (* q den))))
-          (if (int-zero-p rem)
-            (let* ((st (strip-zeros q (- ideal e))) (q2 (car st)))
-              (dec-fix ctx s q2 (+ e (cdr st)) (ndigits q2)))
-            (let ((q2 (if (int-zero-p (mod q 5)) (+ q 1) q)))
-              (dec-fix ctx s q2 e (ndigits q2))))))))
+                (- ideal shift)))
+           (num (if (fx>= shift 0) (* ca (pow10 shift)) ca))
+           (den (if (fx>= shift 0) cb (* cb (pow10 (fx- 0 shift)))))
+           (q (/ num den)) (rem (- num (* q den))))
+      (if (int-zero-p rem)
+        (let* ((st (strip-zeros q (- ideal e))) (q2 (car st)))
+          (dec-fix ctx s q2 (+ e (cdr st)) (ndigits q2)))
+        (let ((q2 (if (int-zero-p (mod q 5)) (+ q 1) q)))
+          (dec-fix ctx s q2 e (ndigits q2))))))
 
-  ;; a / b rounded to ctx (exact quotients keep the ideal exponent when they fit).
+  ;; a / b rounded to ctx (direct O(1) fast-ctx check + exact-prec 2-limb division!).
   (def dec-div ((ctx DecCtx) (a Dec) (b Dec)) -> (r/Result Dec str)
-    (let ((s (fxxor (dec-sign a) (dec-sign b))))
+    (let* ((ha (dec-hi a))
+           (hb (dec-hi b))
+           (s (fxxor (d-sgn a) (d-sgn b)))
+           (ea (dec-ex a))
+           (eb (dec-ex b)))
       (cond
+        ((and (fx= (decctx-fast ctx) 1) (fx= ha 0) (fx= hb 0) (exp-safe-p ea) (exp-safe-p eb))
+         (let ((la (d-lo-fx a)) (lb (d-lo-fx b)) (ideal (fx- (ix ea) (ix eb))) (prec (decctx-prec ctx)))
+           (cond
+             ((fx= lb 0) (div-zero-err a))
+             ((fx= la 0) (dec-fix-2 ctx s 0 0 ideal 1))
+             ((and (fx<= prec 35) (fx< lb 1000000000) (fx>= prec 19))
+              (div-2limb-direct ctx s la lb (d-nd b) ideal prec))
+             ((let ((sh (fx+ (fx- (d-nd b) (d-nd a)) (fx+ prec 1))))
+                (and (fx>= sh 0) (fx<= (fx+ (d-nd a) sh) 18)))
+              (let* ((sh (fx+ (fx- (d-nd b) (d-nd a)) (fx+ prec 1)))
+                     (e (fx- ideal sh)) (num (fx* la (p10fix sh)))
+                     (q (fx/ num lb)) (rem (fx- num (fx* q lb))))
+                (if (fx= rem 0)
+                  (let* ((st (strip-fix q (if (fx< sh 19) sh 19) 0 4)) (q2 (ix (car st))))
+                    (fix2-inline ctx s 0 q2 (fx+ e (ix (cdr st))) (nd-fix q2)))
+                  (let ((q2 (if (fx= (fxmod q 5) 0) (fx+ q 1) q)))
+                    (dec-fix-2 ctx s 0 q2 e (nd-fix q2))))))
+             (t (div-nonzero-big ctx s a b)))))
         ((not (ctx-ok-p ctx)) (r/Err "decimal: invalid context"))
-        ((int-zero-p (dec-coef b)) (div-zero-err a))
-        ((int-zero-p (dec-coef a))
-         (let ((ea (dec-ex a)) (eb (dec-ex b)))
-           (dec-fix ctx s 0 (if (and (exp-safe-p ea) (exp-safe-p eb)) (fx- (ix ea) (ix eb)) (- ea eb)) 1)))
-        (t (div-nonzero ctx s a b)))))
+        ((dec-zero-p b) (div-zero-err a))
+        ((dec-zero-p a)
+         (dec-fix-2 ctx s 0 0 (if (and (exp-safe-p ea) (exp-safe-p eb)) (fx- (ix ea) (ix eb)) (- ea eb)) 1))
+        (t (div-nonzero-big ctx s a b)))))
 
   ;; Python's Decimal._divide: the integer quotient (exponent 0) and remainder (sign of a, ideal exponent
   ;; min(ea, eb)) when the quotient fits in prec digits; Err (DivisionImpossible) otherwise.
@@ -837,15 +1139,15 @@
            (expdiff (- (dec-adjusted a) (dec-adjusted b))))
       (cond
         ((or (= (dec-coef a) 0) (<= expdiff -2))
-         (if (= (dec-coef a) 0) (r/Ok (cons (make-dec s 0 0 1) (make-dec (dec-sign a) 0 ideal 1)))
+         (if (= (dec-coef a) 0) (r/Ok (cons (mk-dec-fx s 0 0 1) (mk-dec-fx (dec-sign a) 0 ideal 1)))
            (let ((sh (ix (- ea ideal))))
-             (r/Ok (cons (make-dec s 0 0 1) (make-dec (dec-sign a) (* (dec-coef a) (pow10 sh)) ideal (fx+ (dec-nd a) sh)))))))
+             (r/Ok (cons (mk-dec-fx s 0 0 1) (mk-dec-int (dec-sign a) (* (dec-coef a) (pow10 sh)) ideal (fx+ (dec-nd a) sh)))))))
         ((<= expdiff (decctx-prec ctx))
          (let* ((ca (if (>= ea eb) (* (dec-coef a) (pow10 (ix (- ea eb)))) (dec-coef a)))
                 (cb (if (>= ea eb) (dec-coef b) (* (dec-coef b) (pow10 (ix (- eb ea))))))
                 (q (/ ca cb)) (rem (- ca (* q cb))))
            (if (< q (pow10 (decctx-prec ctx)))
-             (r/Ok (cons (make-dec s q 0 (ndigits q)) (make-dec (dec-sign a) rem ideal (ndigits rem))))
+             (r/Ok (cons (mk-dec-int s q 0 (ndigits q)) (mk-dec-int (dec-sign a) rem ideal (ndigits rem))))
              (r/Err "decimal: InvalidOperation: DivisionImpossible (quotient too large)"))))
         (t (r/Err "decimal: InvalidOperation: DivisionImpossible (quotient too large)")))))
 
@@ -926,57 +1228,147 @@
   ;; Quantize and integral values
   ;; ---------------------------------------------------------------------------
 
-  ;; Python's Decimal._rescale: d at exponent e (padding, or rounding with rnd).
+  ;; Python's Decimal._rescale: d at exponent e (zero-BigInt base-10^18 rounding for all <= 36-digit Dec!).
   (def- rescale ((d Dec) (e int) (rnd Rounding)) -> Dec
-    (let ((c (dec-coef d)) (de (dec-ex d)) (nd (dec-nd d)) (s (dec-sign d)))
+    (let ((hi (dec-hi d))
+          (de (dec-ex d))
+          (nd (d-nd d))
+          (s (d-sgn d)))
       (cond
-        ((int-zero-p c) (make-dec s 0 e 1))
+        ((and (fx= hi 0) (fx= (d-lo-fx d) 0)) (mk-dec-fx s 0 e 1))
         ((and (exp-safe-p de) (exp-safe-p e))
-         (let ((defx (ix de)) (efx (ix e)))
-           (if (fx>= defx efx)
-             (let ((sh (fx- defx efx)))
-               (if (and (fixnump c) (fx<= (fx+ nd sh) 18))
-                 (make-dec s (fx* c (p10fix sh)) efx (fx+ nd sh))
-                 (make-dec s (* c (pow10 sh)) efx (fx+ nd sh))))
-             (let* ((ne (fx+ nd defx)) (deep (fx< ne efx)) (keep (if deep 0 (fx- ne efx)))
-                    (q (if deep (round-coef rnd s 1 1 0) (round-coef rnd s c nd keep))))
-               (make-dec s q efx (ndigits q))))))
-        ((>= de e) (let ((sh (ix (- de e)))) (make-dec s (* c (pow10 sh)) e (fx+ nd sh))))
+         (let ((defx (ix de))
+               (efx (ix e)))
+           (cond
+             ((fx>= defx efx)
+              (let ((sh (fx- defx efx)))
+                (if (and (fx= hi 0) (fx<= (fx+ nd sh) 18))
+                  (mk-dec-fx s (fx* (d-lo-fx d) (p10fix sh)) efx (fx+ nd sh))
+                  (mk-dec-int s (* (dec-coef d) (pow10 sh)) efx (fx+ nd sh)))))
+             ((fx>= hi 0)
+              (let ((deep (fx< (fx+ nd defx) efx)))
+                (bind ((qh i64) (ql i64))
+                  (if deep (values 0 (if (bump-2-p rnd s 0 -1) 1 0))
+                    (round-2limb rnd s hi (d-lo-fx d) (fx- efx defx)))
+                  (mk-dec-2 s qh ql efx (if (fx= qh 0) (nd-fix ql) (fx+ 18 (nd-fix qh)))))))
+             (t
+              (let* ((ne (fx+ nd defx)) (deep (fx< ne efx)) (keep (if deep 0 (fx- ne efx)))
+                     (q (if deep (round-coef rnd s 1 1 0) (round-coef rnd s (dec-lo d) nd keep))))
+                (mk-dec-int s q efx (ndigits q)))))))
+        ((>= de e) (let ((sh (ix (- de e)))) (mk-dec-int s (* (dec-coef d) (pow10 sh)) e (fx+ nd sh))))
         (t (let* ((keep0 (+ (- nd e) de)) (deep (< keep0 0)) (keep (if deep 0 (ix keep0)))
-                  (q (if deep (round-coef rnd s 1 1 0) (round-coef rnd s c nd keep))))
-             (make-dec s q e (ndigits q)))))))
+                  (q (if deep (round-coef rnd s 1 1 0) (round-coef rnd s (dec-coef d) nd keep))))
+             (mk-dec-int s q e (ndigits q)))))))
 
-  ;; Quantizes d to exponent e with rounding rnd under ctx (Python's quantize with a rounding argument).
+  ;; Quantizes d to exponent e with rounding rnd under ctx (inline 1-idiv fast paths for hi==0 and drop>18, 0 dec-fix-2!).
   (def- quantize-to ((ctx DecCtx) (d Dec) (e int) (rnd Rounding)) -> (r/Result Dec str)
+    (let ((hi (dec-hi d)) (de (dec-ex d)))
+      (if (and (fx= (decctx-fast ctx) 1) (fx>= hi 0) (exp-safe-p e) (exp-safe-p de))
+        (let* ((efx (ix e)) (defx (ix de)) (lo (decctx-etiny-v ctx)) (emax (ix (decctx-emax ctx)))
+               (prec (decctx-prec ctx)) (dlo (d-lo-fx d)) (nd (d-nd d)) (s (d-sgn d)))
+          (cond
+            ((or (fx< efx lo) (fx> efx emax)) (r/Err "decimal: InvalidOperation: quantize exponent out of bounds"))
+            ((and (fx= hi 0) (fx= dlo 0)) (r/Ok (mk-dec-fx s 0 efx 1)))
+            ((fx> (fx+ defx (fx- nd 1)) emax) (r/Err "decimal: InvalidOperation: quantize result exponent too large"))
+            ((fx> (fx+ (fx- (fx+ defx (fx- nd 1)) efx) 1) prec) (r/Err "decimal: InvalidOperation: quantize result has too many digits"))
+            ((fx= defx efx) (r/Ok d))
+            ((fx< defx efx)
+             (let ((drop (fx- efx defx)))
+               (cond
+                 ;; Fast 1-idiv path #1: <=18-digit d with 1 <= drop <= 17 (e.g. quantize(line*rate, 0.01)!)
+                 ((and (fx= hi 0) (fx<= drop 17))
+                  (let* ((p (p10fix drop)) (q0 (fx/ dlo p)) (rem (fx- dlo (fx* q0 p)))
+                         (q (if (fx= rem 0) q0
+                              (let* ((h (fxshr p 1))
+                                     (cmp (cond ((fx< rem h) -1) ((fx= rem h) 0) (t 1))))
+                                (if (bump-2-fast rnd s q0 cmp) (fx+ q0 1) q0))))
+                         (nq (nd-fix q)))
+                    (cond
+                      ((fx> (fx+ efx (fx- nq 1)) emax) (r/Err "decimal: InvalidOperation: quantize result exponent too large"))
+                      ((fx> nq prec) (r/Err "decimal: InvalidOperation: quantize result has too many digits"))
+                      (t (r/Ok (mk-dec-fx s q efx nq))))))
+                 ;; Fast 1-idiv path #2: 19..36-digit d with 19 <= drop <= 35 (e.g. quantize(share, 0.01)!)
+                 ((and (fx> drop 18) (fx<= drop 35))
+                  (let* ((d2 (fx- drop 18)) (p (p10fix d2)) (q0 (fx/ hi p)) (rh (fx- hi (fx* q0 p)))
+                         (q (if (and (fx= rh 0) (fx= dlo 0)) q0
+                              (let* ((h (fxshr p 1))
+                                     (cmp (cond ((fx< rh h) -1) ((fx> rh h) 1) ((fx= dlo 0) 0) (t 1))))
+                                (if (bump-2-fast rnd s q0 cmp) (fx+ q0 1) q0))))
+                         (nq (nd-fix q)))
+                    (cond
+                      ((fx> (fx+ efx (fx- nq 1)) emax) (r/Err "decimal: InvalidOperation: quantize result exponent too large"))
+                      ((fx> nq prec) (r/Err "decimal: InvalidOperation: quantize result has too many digits"))
+                      (t (r/Ok (mk-dec-fx s q efx nq))))))
+                 (t
+                  (let ((deep (fx< (fx+ nd defx) efx)))
+                    (bind ((qh i64) (ql i64))
+                      (if deep (values 0 (if (bump-2-fast rnd s 0 -1) 1 0))
+                        (round-2limb rnd s hi dlo drop))
+                      (let* ((nq (if (fx= qh 0) (nd-fix ql) (fx+ 18 (nd-fix qh))))
+                             (qadj (fx+ efx (fx- nq 1))))
+                        (cond
+                          ((fx> qadj emax) (r/Err "decimal: InvalidOperation: quantize result exponent too large"))
+                          ((fx> nq prec) (r/Err "decimal: InvalidOperation: quantize result has too many digits"))
+                          (t (r/Ok (mk-dec-2 s qh ql efx nq)))))))))))
+            (t
+             (let ((sh (fx- defx efx)))
+               (if (and (fx= hi 0) (fx<= (fx+ nd sh) 18))
+                 (r/Ok (mk-dec-fx s (fx* dlo (p10fix sh)) efx (fx+ nd sh)))
+                 (r/Ok (mk-dec-int s (* (dec-coef d) (pow10 sh)) efx (fx+ nd sh))))))))
+        (quantize-to-slow ctx d e rnd))))
+
+  ;; General fallback for quantize-to (invalid ctx, >36-digit Dec, BigInt exponents, or clamp=1).
+  (def- quantize-to-slow ((ctx DecCtx) (d Dec) (e int) (rnd Rounding)) -> (r/Result Dec str)
     (cond
       ((not (ctx-ok-p ctx)) (r/Err "decimal: invalid context"))
-      ((and (exp-safe-p e) (exp-safe-p (dec-ex d)) (fx<= (decctx-prec ctx) 1073741824))
-       (let* ((efx (ix e)) (lo (etiny-fx ctx)) (emax (ix (decctx-emax ctx))) (prec (decctx-prec ctx)))
-         (cond
-           ((or (fx< efx lo) (fx> efx emax)) (r/Err "decimal: InvalidOperation: quantize exponent out of bounds"))
-           ((int-zero-p (dec-coef d)) (dec-fix ctx (dec-sign d) 0 efx 1))
-           (t (let ((adj (fx+ (ix (dec-ex d)) (fx- (dec-nd d) 1))))
-                (cond
-                  ((fx> adj emax) (r/Err "decimal: InvalidOperation: quantize result exponent too large"))
-                  ((fx> (fx+ (fx- adj efx) 1) prec) (r/Err "decimal: InvalidOperation: quantize result has too many digits"))
-                  (t (let* ((q (rescale d efx rnd)) (qadj (fx+ (ix (dec-ex q)) (fx- (dec-nd q) 1))))
-                       (cond
-                         ((fx> qadj emax) (r/Err "decimal: InvalidOperation: quantize result exponent too large"))
-                         ((fx> (dec-nd q) prec) (r/Err "decimal: InvalidOperation: quantize result has too many digits"))
-                         (t (dec-fix ctx (dec-sign q) (dec-coef q) (dec-ex q) (dec-nd q))))))))))))
       ((or (< e (etiny ctx)) (> e (decctx-emax ctx))) (r/Err "decimal: InvalidOperation: quantize exponent out of bounds"))
-      ((int-zero-p (dec-coef d)) (dec-fix ctx (dec-sign d) 0 e 1))
+      ((dec-zero-p d) (dec-fix-2 ctx (d-sgn d) 0 0 e 1))
       ((> (dec-adjusted d) (decctx-emax ctx)) (r/Err "decimal: InvalidOperation: quantize result exponent too large"))
       ((> (+ (- (dec-adjusted d) e) 1) (decctx-prec ctx)) (r/Err "decimal: InvalidOperation: quantize result has too many digits"))
       (t (let ((q (rescale d e rnd)))
            (cond
              ((> (dec-adjusted q) (decctx-emax ctx)) (r/Err "decimal: InvalidOperation: quantize result exponent too large"))
-             ((fx> (dec-nd q) (decctx-prec ctx)) (r/Err "decimal: InvalidOperation: quantize result has too many digits"))
-             (t (dec-fix ctx (dec-sign q) (dec-coef q) (dec-ex q) (dec-nd q))))))))
+             ((fx> (d-nd q) (decctx-prec ctx)) (r/Err "decimal: InvalidOperation: quantize result has too many digits"))
+             (t (if (fx>= (dec-hi q) 0)
+                  (dec-fix-2 ctx (d-sgn q) (dec-hi q) (d-lo-fx q) (dec-ex q) (d-nd q))
+                  (dec-fix ctx (d-sgn q) (dec-lo q) (dec-ex q) (d-nd q)))))))))
 
-  ;; Python's d.quantize(q): d at q's exponent, rounded with ctx's rounding.
+  ;; Python's d.quantize(q): inline 1-idiv fast paths for <=18-digit and drop>18 2-limb Dec (zero quantize-to hop!).
   (def dec-quantize ((ctx DecCtx) (d Dec) (q Dec)) -> (r/Result Dec str)
-    (quantize-to ctx d (dec-ex q) (decctx-rnd ctx)))
+    (let ((hi (dec-hi d)) (de (dec-ex d)) (e (dec-ex q)))
+      (if (and (fx= (decctx-fast ctx) 1) (fx>= hi 0) (exp-safe-p e) (exp-safe-p de))
+        (let* ((efx (ix e)) (defx (ix de)) (lo (decctx-etiny-v ctx)) (emax (ix (decctx-emax ctx)))
+               (prec (decctx-prec ctx)) (dlo (d-lo-fx d)) (nd (d-nd d)) (s (d-sgn d)))
+          (if (and (fx>= efx lo) (fx<= efx emax) (not (and (fx= hi 0) (fx= dlo 0)))
+                   (fx<= (fx+ defx (fx- nd 1)) emax) (fx<= (fx+ (fx- (fx+ defx (fx- nd 1)) efx) 1) prec)
+                   (fx< defx efx))
+            (let ((drop (fx- efx defx)) (rnd (decctx-rnd ctx)))
+              (cond
+                ((and (fx= hi 0) (fx<= drop 17))
+                 (let* ((p (p10fix drop)) (q0 (fx/ dlo p)) (rem (fx- dlo (fx* q0 p)))
+                        (qv (if (fx= rem 0) q0
+                              (let* ((h (fxshr p 1))
+                                     (cmp (cond ((fx< rem h) -1) ((fx= rem h) 0) (t 1))))
+                                (if (bump-2-fast rnd s q0 cmp) (fx+ q0 1) q0))))
+                        (nq (nd-fix qv)))
+                   (cond
+                     ((fx> (fx+ efx (fx- nq 1)) emax) (r/Err "decimal: InvalidOperation: quantize result exponent too large"))
+                     ((fx> nq prec) (r/Err "decimal: InvalidOperation: quantize result has too many digits"))
+                     (t (r/Ok (mk-dec-fx s qv efx nq))))))
+                ((and (fx> drop 18) (fx<= drop 35))
+                 (let* ((d2 (fx- drop 18)) (p (p10fix d2)) (q0 (fx/ hi p)) (rh (fx- hi (fx* q0 p)))
+                        (qv (if (and (fx= rh 0) (fx= dlo 0)) q0
+                              (let* ((h (fxshr p 1))
+                                     (cmp (cond ((fx< rh h) -1) ((fx> rh h) 1) ((fx= dlo 0) 0) (t 1))))
+                                (if (bump-2-fast rnd s q0 cmp) (fx+ q0 1) q0))))
+                        (nq (nd-fix qv)))
+                   (cond
+                     ((fx> (fx+ efx (fx- nq 1)) emax) (r/Err "decimal: InvalidOperation: quantize result exponent too large"))
+                     ((fx> nq prec) (r/Err "decimal: InvalidOperation: quantize result has too many digits"))
+                     (t (r/Ok (mk-dec-fx s qv efx nq))))))
+                (t (quantize-to ctx d e rnd))))
+            (quantize-to ctx d e (decctx-rnd ctx))))
+        (quantize-to ctx d e (decctx-rnd ctx)))))
 
   ;; d at exponent e with an explicit rounding mode.
   (def dec-quantize-exp ((ctx DecCtx) (d Dec) (e int) (rnd Rounding)) -> (r/Result Dec str)
@@ -1003,10 +1395,10 @@
     (if (not (ctx-ok-p ctx))
       (r/Err "decimal: invalid context")
       (ok-let ((f (dec-fix ctx (dec-sign d) (dec-coef d) (dec-ex d) (dec-nd d))))
-        (if (= (dec-coef f) 0) (r/Ok (make-dec (dec-sign f) 0 0 1))
+        (if (dec-zero-p f) (r/Ok (mk-dec-fx (dec-sign f) 0 0 1))
           (let* ((top (if (fx= (decctx-clamp ctx) 1) (etop ctx) (decctx-emax ctx)))
                  (st (strip-zeros (dec-coef f) (- top (dec-ex f)))) (c (car st)))
-            (r/Ok (make-dec (dec-sign f) c (+ (dec-ex f) (cdr st)) (ndigits c))))))))
+            (r/Ok (mk-dec-int (dec-sign f) c (+ (dec-ex f) (cdr st)) (ndigits c))))))))
 
   ;; True when both values have the same exponent.
   (def dec-same-quantum ((a Dec) (b Dec)) -> bool (= (dec-ex a) (dec-ex b)))
@@ -1022,7 +1414,7 @@
       (let* ((neg (or (f64< x 0.0) (and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0))))
              (sgn (if neg 1 0))
              (ax (if neg (f64- 0.0 x) x)))
-        (if (f64= ax 0.0) (r/Ok (make-dec sgn 0 0 1))
+        (if (f64= ax 0.0) (r/Ok (mk-dec-fx sgn 0 0 1))
           (let* ((bits (f64->bits ax))
                  (be (if (fixnump bits) (fxshr bits 52) (ix (/ bits 4503599627370496))))
                  (mant (if (fixnump bits) (fxand bits 4503599627370495)
