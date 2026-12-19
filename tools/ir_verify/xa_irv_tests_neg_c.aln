@@ -2901,3 +2901,82 @@
       (xav-air-neg-vpack-cases) (xav-air-neg-clo-fpx-cases) (xav-air-neg-rt-preserve-cases) (xav-air-neg-vbump-cases)
       (xav-air-neg-leaf-cases) (xav-air-neg-nilm-cases) (xav-air-neg-str-eq-cases) (xav-air-neg-or-spill-cases)
       (xav-air-neg-rmv-cases) (xav-air-neg-rmv-b-cases) (xav-air-neg-rmv-c-cases) (xav-air-neg-raw-s-cases)) nil))
+
+;; Thirteen strict-only negative pins for global-cell address loads (`xglb_*`/`xpc_*` via `adr-lbl`/`adr-lbl-add` and
+;; helper argument), indirect/closure/tail-guard extra-arg under-supply, callee-saved `x19` TC-pointer handoff,
+;; post-call extra-arg join, `mv-count` `ret`/`blr` escape, and unknown-offset TC pointer propagation/load.
+(def xav-a64-neg-sa-ind-pub-y2 ((s64 str)) -> list
+  (let* ((g0 '((lbl "xfn_g0") (adr-lbl-add 0 "xstr_0" 2) (ret)))
+         (err "forbidden store through static code/data label address x0")
+         (sp-w '((lbl "xfn_sp_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                 (movz 3 7 0) (stp-off 1 3 29 -4) (movz 1 1 0) (sub-i 2 29 32) (bl "rt_call_clo")
+                 (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (d-pre '((lbl "xfn_d") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                  (movz 16 2 0) (stp-off 19 16 29 -2) (movz 16 7 0) (stur-x 16 29 -24)
+                  (adr-lbl 0 "xfn_g0") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                  (stur-x 0 29 -24)))
+         (d-end '((ldur-x 1 29 -24) (bl "xfn_sp_w") (movz 5 7 0) (str-x 5 0 0)
+                  (movz 0 7 0) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (gc-d (put (map) "xfn_d" (cons 2 7)))
+         (h9 '((lbl "xfn_h9") (ldr-x 0 28 512) (ret)))
+         (ea9-h (put (map) "xfn_h9" t))
+         (c9-chk '((mov-rr 9 0) (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" "rt_err_type")
+                   (ldur-x 17 9 12) (cmp-i 17 9) (bcond "ne" "rt_err_type")
+                   (movz 0 7 0) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0)))
+         (alloc-h9 '((adr-lbl 0 "xfn_h9") (movz 1 9 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")))
+         (mk-v2 (lambda ((nm str) (extra list) (mid list)) -> list
+                  (list nm t
+                    (xav-a64-v2-sa-multi-dump-gc s64 gc-d
+                      (append (list (list "xfn_g0" g0) (list "xfn_sp_w" sp-w))
+                        (append extra (list (list "xfn_d" (append d-pre (append mid d-end))))))) err)))
+         (mk-ea9 (lambda ((nm str) (extra list) (mid list)) -> list
+                   (list nm t
+                     (xav-a64-v2-sa-ea9-dump s64 ea9-h gc-d
+                       (append (list (list "xfn_g0" g0) (list "xfn_sp_w" sp-w))
+                         (append extra (list (list "xfn_d" (append d-pre (append mid d-end))))))) err))))
+    (list
+      (funcall mk-v2 "a64-neg-sa-pin-glb-adr-ldr" nil '((adr-lbl 1 "xglb_fwd") (ldr-x 0 1 0)))
+      (funcall mk-v2 "a64-neg-sa-pin-xpc-adr-ldr" nil '((adr-lbl-add 1 "xpc_0" 0) (ldr-x 2 1 0) (ldur-x 0 2 7)))
+      (funcall mk-v2 "a64-neg-sa-pin-glb-adr-arg"
+        (list (list "xfn_ld" '((lbl "xfn_ld") (ldr-x 0 0 0) (ret))))
+        '((adr-lbl 0 "xglb_fwd") (bl "xfn_ld")))
+      (funcall mk-ea9 "a64-neg-sa-pin-tc-ea-dtg-nosupply"
+        (list (list "xfn_h9" h9)
+          (list "xfn_w2" '((lbl "xfn_w2") (adr-lbl 10 "xfn_h9") (movz 11 0 0) (b "rt_tail_guard"))))
+        '((bl "xfn_w2")))
+      (funcall mk-ea9 "a64-neg-sa-pin-tc-ea-blr-nosupply"
+        (list (list "xfn_h9" h9))
+        (append alloc-h9 (append c9-chk '((ldur-x 16 9 4) (blr 16)))))
+      (funcall mk-ea9 "a64-neg-sa-pin-tc-ea-br-nosupply"
+        (list (list "xfn_h9" h9)
+          (list "xfn_w2" (cons '(lbl "xfn_w2") (append c9-chk '((ldur-x 16 9 4) (br 16))))))
+        (append alloc-h9 '((bl "xfn_w2"))))
+      (funcall mk-ea9 "a64-neg-sa-pin-tc-ea-tg-nosupply"
+        (list (list "xfn_h9" h9)
+          (list "xfn_w2" (cons '(lbl "xfn_w2") (append c9-chk '((ldur-x 10 9 4) (movz 11 0 0) (b "rt_tail_guard"))))))
+        '((adr-lbl-add 0 "xclo_h9" 4) (bl "xfn_w2")))
+      (funcall mk-v2 "a64-neg-sa-pin-tc-cs-x19-ea"
+        (list (list "xfn_rd" '((lbl "xfn_rd") (ldr-x 0 19 0) (ret))))
+        '((movz 11 512 0) (add-r 19 28 11) (bl "xfn_rd") (ldur-x 19 29 -16)))
+      (funcall mk-v2 "a64-neg-sa-pin-tc-cs-x19-base"
+        (list (list "xfn_rd" '((lbl "xfn_rd") (ldr-x 0 19 512) (ret))))
+        '((mov-rr 19 28) (bl "xfn_rd") (ldur-x 19 29 -16)))
+      (funcall mk-ea9 "a64-neg-sa-pin-tc-ea-join-postcall"
+        (list (list "xfn_x" '((lbl "xfn_x") (movz 0 7 0) (ret)))
+          (list "xfn_h9"
+            '((lbl "xfn_h9") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 ".Lj") (bl "xfn_x")
+              (lbl ".Lj") (ldr-x 0 28 512) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+        '((movz 16 7 0) (str-x 16 28 512) (bl "xfn_h9")))
+      (funcall mk-v2 "a64-neg-sa-pin-tc-mv-cnt-ret"
+        (list (list "xfn_rd" '((lbl "xfn_rd") (ldr-x 0 28 216) (ret))))
+        '((bl "xfn_rd")))
+      (funcall mk-v2 "a64-neg-sa-pin-tc-mv-cnt-blr"
+        (list (list "xfn_id" '((lbl "xfn_id") (ret))))
+        '((adr-lbl 0 "xfn_id") (movz 1 1 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+          (mov-rr 9 0) (and-bm 17 9 0 2) (cmp-i 17 4) (bcond "ne" "rt_err_type")
+          (ldur-x 17 9 12) (cmp-i 17 1) (bcond "ne" "rt_err_type")
+          (ldr-x 0 28 216) (movz 1 7 0) (movz 2 7 0) (movz 3 7 0) (movz 4 7 0)
+          (movz 5 7 0) (movz 6 7 0) (movz 7 7 0) (ldur-x 16 9 4) (blr 16)))
+      (funcall mk-v2 "a64-neg-sa-pin-tc-unk-ptr"
+        (list (list "xfn_rd" '((lbl "xfn_rd") (movz 11 512 0) (add-r 10 28 11) (ldr-x 0 10 0) (ret))))
+        '((bl "xfn_rd"))))))
