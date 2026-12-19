@@ -300646,6 +300646,20 @@ KJ U2 ^ !KJ0 xA8w
     (if (xa-be-wasm-has-imp-p mc)
       (xa-be-wasm-asm a3 (gget (xa-be-wasm-g-imp-rec)) (lset (fx+ sv 5)))
       a3)))
+;; Insert every string in `xs` into set map `m`.
+(def- xa-be-wasm-put-strs (xs m)
+  (if (null xs) m (xa-be-wasm-put-strs (cdr xs) (put m (str (car xs)) t))))
+;; Collect all AIR function names and `(entry ...)` aliases across `fns` into set map `m`.
+(def xa-be-wasm-ufn-used-names (fns m)
+  (if (null fns)
+    m
+    (let* ((f (car fns)) (m1 (put m (str (xa-air-fn-name f)) t)))
+      (xa-be-wasm-ufn-used-names (cdr fns)
+        (xa-be-wasm-put-strs (xa-be-x64-fn-entry-aliases (xa-air-fn-attrs f) nil) m1)))))
+;; Pick a leaf-clone AIR name starting from `base` guaranteed disjoint from `used`.
+(def xa-be-wasm-fresh-leaf-name (base used idx)
+  (let ((cand (if (fx< idx 0) base (cat base (cat "__" (str idx))))))
+    (if (has used cand) (xa-be-wasm-fresh-leaf-name base used (fx+ idx 1)) cand)))
 
 ;;; wasm32 SIMD128 lowering for mixed-lane numeric operations.
 
@@ -302711,13 +302725,15 @@ KJ U2 ^ !KJ0 xA8w
           xa-air-list-to-vec
           (xa-air-opt-rebuild-fn fn)
           xa-air-opt-dce-fn)))))
-;; True when every operand in `as` is a pure scalar (`var`, `imm-i`, `type`, or `blk-ref`) with zero data/global refs.
+;; True when every operand in `as` is a pure scalar (`var`, `imm-i`, `type`, or `blk-ref` with pure scalar args).
 (def- xa-be-wasm-pure-args-p (as)
-  (cond
-    ((null as) t)
-    ((let ((tg (xa-air-v-op-tag (car as)))) (or (eq tg 'var) (eq tg 'imm-i) (eq tg 'type) (eq tg 'blk-ref)))
-     (xa-be-wasm-pure-args-p (cdr as)))
-    (t nil)))
+  (if (null as)
+    t
+    (let* ((op (car as)) (tg (xa-air-v-op-tag op)))
+      (cond
+        ((or (eq tg 'var) (eq tg 'imm-i) (eq tg 'type)) (xa-be-wasm-pure-args-p (cdr as)))
+        ((eq tg 'blk-ref) (xa-be-wasm-pure-args-p (xa-append-fast (xa-air-v-op-arg2 op) (cdr as))))
+        (t nil)))))
 ;; True when AIR-L op `op` is a pure total scalar ALU/compare/select/copy op reading zero memory, globals, or runtime state.
 (def- xa-be-wasm-pure-op-p (op)
   (xa-set-has op " l.add l.sub l.mul l.and l.or l.xor l.shl l.shr l.sar l.neg l.not l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.zext l.sext l.trunc l.copy l.val.bits l.fix.word h.refine "))
@@ -302784,7 +302800,7 @@ KJ U2 ^ !KJ0 xA8w
         (xa-be-wasm-fn-rt-free-d1-p blks (fx+ b 1) nb rtf)
         nil))))
 ;; Build pure-scalar leaf clones for qualifying `export-c` entries; returns `(cons extra-fns wleaf-map)`.
-(def- xa-be-wasm-collect-leaf-clones (exps fmap rtf extra wlm)
+(def- xa-be-wasm-collect-leaf-clones (exps fmap rtf used extra wlm)
   (if (null exps)
     (cons (reverse extra) wlm)
     (let* ((d (car exps)) (csym (xa-ffi-exp-c-sym d)) (afn-nm (str (xa-ffi-exp-alien-fn d)))
@@ -302792,30 +302808,31 @@ KJ U2 ^ !KJ0 xA8w
            (fn (if (and (or (equal ret-ty "i64") (equal ret-ty "int")) (xa-be-wasm-leaf-ps-ok-p ps))
                  (get fmap afn-nm) nil)))
       (if (null fn)
-        (xa-be-wasm-collect-leaf-clones (cdr exps) fmap rtf extra wlm)
+        (xa-be-wasm-collect-leaf-clones (cdr exps) fmap rtf used extra wlm)
         (let ((ut (xa-be-leaf-untag-air fn ps ret-ty)))
           (if (not (null ut))
             (let* ((nnz (xa-be-leaf-untag-nnz-air ut))
                    (ut0 (if (null nnz) ut nnz))
                    (ut1 (xa-be-wasm-fold-mul2k1-fn ut0))
-                   (cnm (cat "xa__wlu_" csym))
+                   (cnm (xa-be-wasm-fresh-leaf-name (cat "xa__wlu_" csym) used -1))
                    (cfn (xa-be-wasm-dtree-to-switch-fn
                           (xa-air-mk-fn cnm (xa-air-fn-params ut1) (xa-air-fn-rets ut1) (xa-air-fn-effects ut1) (xa-air-fn-caps ut1)
                             (xa-air-fn-blocks ut1) (xa-air-fn-valtbl ut1) (xa-air-fn-valord ut1) (xa-air-fn-blkidx ut1) (list "loop-opt"))))
                    (cblks (xa-air-fn-blocks cfn))
                    (one-blk-p (fx= (vec-len cblks) 1)))
-              (xa-be-wasm-collect-leaf-clones (cdr exps) fmap rtf (cons cfn extra)
+              (xa-be-wasm-collect-leaf-clones (cdr exps) fmap rtf (put used cnm t) (cons cfn extra)
                 (put wlm csym (list 'untagged cnm (not (null nnz)) one-blk-p t))))
-            (let ((tl (xa-be-wasm-peel-tagged-leaf fn (cat "xa__wlt_" csym) ps ret-ty)))
+            (let* ((tcnm (xa-be-wasm-fresh-leaf-name (cat "xa__wlt_" csym) used -1))
+                   (tl (xa-be-wasm-peel-tagged-leaf fn tcnm ps ret-ty)))
               (if (not (null tl))
                 (let* ((cfn (xa-be-wasm-dtree-to-switch-fn tl))
                        (cblks (xa-air-fn-blocks cfn))
                        (rtf-p (xa-be-wasm-fn-rt-free-p cblks 0 (vec-len cblks))))
-                  (xa-be-wasm-collect-leaf-clones (cdr exps) fmap rtf (cons cfn extra)
-                    (put wlm csym (list 'tagged (cat "xa__wlt_" csym) nil nil rtf-p))))
+                  (xa-be-wasm-collect-leaf-clones (cdr exps) fmap rtf (put used tcnm t) (cons cfn extra)
+                    (put wlm csym (list 'tagged tcnm nil nil rtf-p))))
                 (let* ((fblks (xa-air-fn-blocks fn))
                        (d1-p (and (null ps) (xa-be-wasm-fn-rt-free-d1-p fblks 0 (vec-len fblks) rtf))))
-                  (xa-be-wasm-collect-leaf-clones (cdr exps) fmap rtf extra
+                  (xa-be-wasm-collect-leaf-clones (cdr exps) fmap rtf used extra
                     (if d1-p (put wlm csym (list 'direct afn-nm nil nil t)) wlm)))))))))))
 ;; Prepare Wasm32 user module before `spec-f64-mod`: attach pure-leaf export clones + convert decision trees to `switch`.
 ;; Returns `(cons lmod-out wleaf-map)`.
@@ -302824,7 +302841,7 @@ KJ U2 ^ !KJ0 xA8w
          (wo (if (null td) nil (nth 8 td)))
          (cl (if (and (pairp exps) (not (null wo)) (not (null (get wo "no-eh"))))
                (xa-be-wasm-collect-leaf-clones exps (xa-be-wasm-fn-map ufns (map))
-                 (xa-be-wasm-rtf-leaf-set ufns (map)) nil (map))
+                 (xa-be-wasm-rtf-leaf-set ufns (map)) (xa-be-wasm-ufn-used-names ufns (map)) nil (map))
                (cons nil (map))))
          (ufns2 (xa-append-fast (xa-be-wasm-dtree-fns ufns nil) (car cl))))
     (cons (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) ufns2 (xa-air-mod-attrs lmod)) (cdr cl))))
@@ -302962,7 +302979,7 @@ KJ U2 ^ !KJ0 xA8w
          (rtf-p (nth 4 wle))
          (cinfo (xa-be-wasm-fn-info cnm mc))
          (wlr (get mc "wleaf-recs"))
-         (crec (if (not (null wlr)) (get wlr cnm) nil))
+         (crec (if (and (not (eq (car wle) 'direct)) (not (null wlr))) (get wlr cnm) nil))
          (sig-ok (and (not (null crec)) (equal (nth 1 crec) pvts) (equal (nth 2 crec) (if (null rvt) nil (list rvt)))))
          (inl-body (cond
                      ((not sig-ok) nil)

@@ -199,6 +199,33 @@
        "(export-c \"shr_40_23\" shr-40-23 ((x i64)) -> i64)\n"
        "(export-c \"shr_40_24\" shr-40-24 ((x i64)) -> i64)\n"))
 
+;; Fixture for leaf-clone / `'direct` symbol-collision regressions (`xa__wlu_*` & `xa__wlt_*` user fns).
+(def- leaf-clone-col-src () -> str
+  (cat "(def h-loop ((i i64) (acc i64)) -> i64\n"
+       "  (if (fx<= i 0) acc\n"
+       "    (let* ((a (fx+ acc i)) (b (fxxor a (fxshr i 1))) (c (fx+ b (fxand i 7)))\n"
+       "           (d (fx+ c (fx* i 3))) (e (fxxor d (fxshr a 2))) (f (fx+ e (fxand d 15)))\n"
+       "           (g (fx+ f (fx* i 5))) (h (fxxor g (fxshr b 3))) (j (fx+ h (fx* a 7)))\n"
+       "           (k (fxxor j (fxshr c 2))) (l (fx+ k (fxand j 31))) (m (fx+ l (fx* d 11)))\n"
+       "           (n (fxxor m (fxshr e 1))) (o (fx+ n (fxand m 63))) (p (fx+ o (fx* f 13))))\n"
+       "      (h-loop (fx- i 1) p))))\n"
+       "(def xa__wlt_foo () -> i64 (h-loop 10 0))\n"
+       "(def xa__wlt_bar ((x i64)) -> i64 (if (fx<= x 0) 100 (fx+ 1 (xa__wlt_bar (fx- x 1)))))\n"
+       "(def xa__wlt_baz ((x i64) (y i64)) -> i64 (if (fx<= x 0) y (fx+ 1 (xa__wlt_baz (fx- x 1) y))))\n"
+       "(def xa__wlu_qux ((x i64)) -> i64 (if (fx<= x 0) 100 (fx+ 1 (xa__wlu_qux (fx- x 1)))))\n"
+       "(def xa__wlu_qux__0 ((x i64)) -> i64 (if (fx<= x 0) 200 (fx+ 1 (xa__wlu_qux__0 (fx- x 1)))))\n"
+       "(def real-tag ((a i64)) -> i64 (fx+ a 1))\n"
+       "(def real-untag ((a i64)) -> i64 (if (fx< a 0) 0 (if (fx> a 100) 100 a)))\n"
+       "(def caller-all ((x i64)) -> i64\n"
+       "  (fx+ (xa__wlt_bar x) (fx+ (xa__wlt_baz x 300) (fx+ (xa__wlu_qux x) (xa__wlu_qux__0 x)))))\n"
+       "(export-c \"foo\" real-tag ((a i32)) -> i64)\n"
+       "(export-c \"bar\" real-tag ((a i32)) -> i64)\n"
+       "(export-c \"baz\" real-tag ((a i32)) -> i64)\n"
+       "(export-c \"qux\" real-untag ((a i64)) -> i64)\n"
+       "(export-c \"direct_top\" xa__wlt_foo () -> i64)\n"
+       "(export-c \"caller_all\" caller-all ((x i64)) -> i64)\n"
+       "(export-c \"hl\" h-loop ((i i32) (acc i32)) -> i64)\n"))
+
 ;; Comprehensive Node/Bun JS verifier decoding Wasm sections, enforcing size/section invariants, and running live tests.
 (def- verify-js () -> str
   (cat "import fs from 'node:fs';\n"
@@ -537,6 +564,24 @@
        "    assert.equal(e.shr_40_24(x), (x >> 40n) >> 24n);\n"
        "  }\n"
        "}\n"
+       "// 8i. Leaf-clone / direct user-function collision regressions (xa__wlu_* & xa__wlt_*)\n"
+       "for (const tag of ['lcol_emb1', 'lcol_cmp']) {\n"
+       "  const buf = fs.readFileSync(`${dir}/${tag}.wasm`);\n"
+       "  parseSections(buf);\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  assert.equal(e.foo(5), 6n, `${tag} foo`);\n"
+       "  assert.equal(e.bar(5), 6n, `${tag} bar`);\n"
+       "  assert.equal(e.baz(5), 6n, `${tag} baz`);\n"
+       "  assert.equal(e.qux(5n), 5n, `${tag} qux(5)`);\n"
+       "  assert.equal(e.qux(-3n), 0n, `${tag} qux(-3)`);\n"
+       "  assert.equal(e.qux(250n), 100n, `${tag} qux(250)`);\n"
+       "  assert.equal(e.direct_top(), e.hl(10, 0), `${tag} direct_top`);\n"
+       "  assert.equal(e.caller_all(5n), 720n, `${tag} caller_all`);\n"
+       "  assert.throws(() => e.qux(1n << 60n));\n"
+       "  assert.ok(readErr(e).includes('61-bit i64 range'));\n"
+       "  assert.equal(e.direct_top(), e.hl(10, 0), `${tag} post-trap direct_top`);\n"
+       "  assert.equal(e.alien_last_error(), 0, `${tag} post-trap err cleared`);\n"
+       "}\n"
        "console.log('WASM_DIET_SUITE_OK');\n"))
 
 ;; Compile one test case and return updated fail count.
@@ -563,6 +608,7 @@
          (s-retg (sh/path-join dir "retguard_rec.aln"))
          (s-mi32 (sh/path-join dir "mcu_i32.aln"))
          (s-shft (sh/path-join dir "shift_edge.aln"))
+         (s-lcol (sh/path-join dir "leaf_clone_col.aln"))
          (js (sh/path-join dir "verify.mjs"))
          (_w1 (write-file s-leaf (pure-leaf-src)))
          (_w2 (write-file s-mix (mixed-mem-src)))
@@ -579,6 +625,7 @@
          (_w12b (write-file s-retg (retguard-recovery-src)))
          (_w12c (write-file s-mi32 (mcu-i32-src)))
          (_w12d (write-file s-shft (shift-edge-src)))
+         (_w12e (write-file s-lcol (leaf-clone-col-src)))
          (_w13 (write-file js (verify-js)))
          (f0 0)
          (f1 (build-case alien "pure_leaf" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" s-leaf "--out-obj" (sh/path-join dir "pure_leaf.wasm")) f0))
@@ -607,16 +654,18 @@
          (f22b (build-case alien "retg_o2" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" s-retg "--out-obj" (sh/path-join dir "retg_o2.wasm")) f22a))
          (f22c (build-case alien "mcu_i32" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" s-mi32 "--out-obj" (sh/path-join dir "mcu_i32.wasm")) f22b))
          (f22d (build-case alien "shift_edge" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" s-shft "--out-obj" (sh/path-join dir "shift_edge.wasm")) f22c))
+         (f22e (build-case alien "lcol_emb1" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" s-lcol "--out-obj" (sh/path-join dir "lcol_emb1.wasm")) f22d))
+         (f22f (build-case alien "lcol_cmp" (list "--target" "wasm32-unknown-unknown" "--lib" "--wasm-compact" "--wasm-no-eh" "-O2" "--verify-ir" "--file" s-lcol "--out-obj" (sh/path-join dir "lcol_cmp.wasm")) f22e))
          (node (sh/which "node"))
          (bun (sh/which "bun"))
          (f23 (cond
-                ((fx> f22d 0) f22d)
-                ((null node) (progn (print "  [SKIP] node not found") f22d))
+                ((fx> f22f 0) f22f)
+                ((null node) (progn (print "  [SKIP] node not found") f22f))
                 (t (let ((r (sh/exec-cmd (list node js dir) "")))
                      (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "WASM_DIET_SUITE_OK"))
-                       "node live validation & execution across all 8 groups" (cat (at r 1) (at r 2)) f22d)))))
+                       "node live validation & execution across all 8 groups" (cat (at r 1) (at r 2)) f22f)))))
          (f24 (cond
-                ((fx> f22d 0) f23)
+                ((fx> f22f 0) f23)
                 ((null bun) (progn (print "  [SKIP] bun not found") f23))
                 (t (let ((r (sh/exec-cmd (list bun js dir) "")))
                      (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "WASM_DIET_SUITE_OK"))
