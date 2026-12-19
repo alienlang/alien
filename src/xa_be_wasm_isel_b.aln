@@ -582,7 +582,7 @@
 (def- xa-be-wasm-sw-scan (arms valp bi fx km lo hi)
   (if (null arms)
     (if (and (fx>= (map-len km) 4) (not (null lo)) (not (null hi))
-             (<= (- hi lo) 255) (<= (- hi lo) (fx* 3 (map-len km))))
+             (<= (- hi lo) 511) (or (<= (- hi lo) (fx* 3 (map-len km))) (and (fx>= (map-len km) 40) (<= (- hi lo) (fx* 8 (map-len km))))))
       (list km lo hi)
       nil)
     (let* ((arm (car arms))

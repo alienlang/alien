@@ -1611,7 +1611,7 @@
 ;; Store-free, label-free opcodes permitted in the straight-line loop prefix between `(0 H)` and the forwarded load.
 (def- xa-be-x64-lc-no-store-p ((op i64)) -> bool
   (case op
-    ((1 2 4 5 6 10 11 12 13 14 22 23 24 25 26 27 28 31 32 33 34 35 36 37 38 40 42 44 51 56 61 62 76 120 135 140 141 143 145 148 163 187 191 245 246 247 261 263 267 279 280 281 282 283 284 285 286 287 288 384 385 386) t)
+    ((1 2 4 5 6 10 11 12 13 14 22 23 24 25 26 27 28 31 32 33 34 35 36 37 38 40 42 44 51 56 61 62 76 120 135 140 141 143 145 148 163 187 191 245 246 247 261 263 267 279 280 281 282 283 284 285 286 287 288 384 385 386 388) t)
     (else nil)))
 
 ;; Return `(cons read-write-mask def-mask)` for known x86-64 MIR instruction `ins`, or `nil` on unknown/complex ops.
@@ -1624,11 +1624,11 @@
       ((4 15 16) (let ((d (fxshl 1 (nth 1 ins)))) (cons d d)))
       ((10 13) (cons (fxshl 1 (nth 1 ins)) 0))
       ((11 12 31 32 33 34 35 36 61 62 141 266 285 286) (let ((d (fxshl 1 (nth 1 ins)))) (cons d d)))
-      ((22 28 263) (cons (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))) 0))
+      ((22 28 263 388) (cons (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))) 0))
       ((23 24 25 26 27 37 163 279 280 281 282 283) (let ((d (fxshl 1 (nth 1 ins)))) (cons (fxor d (fxshl 1 (nth 2 ins))) d)))
       ((40 42 44 120 148 187 246 247 287 384 385 386)
        (let ((d (fxshl 1 (nth 1 ins)))) (cons (fxor d (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))) d)))
-      ((41 43 45 188 248) (cons (fxor (fxshl 1 (nth 1 ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))) 0))
+      ((41 43 45 188 248 389) (cons (fxor (fxshl 1 (nth 1 ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))) 0))
       ((3 39 136 144) (cons (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 3 ins))) 0))
       ((52) (cons 5 4))
       ((63 64 65 66 238) (cons (fxor 5 (fxshl 1 (nth 1 ins))) 5))
@@ -2148,7 +2148,7 @@
             (t (let ((rwd (xa-be-x64-lc-rw-def ins))
                      (fok1 (or fok (fx= op 10) (fx= op 11) (fx= op 12) (fx= op 13) (fx= op 22) (fx= op 23)
                                (fx= op 24) (fx= op 25) (fx= op 26) (fx= op 27) (fx= op 28) (fx= op 31)
-                               (fx= op 32) (fx= op 33) (fx= op 61) (fx= op 163))))
+                               (fx= op 32) (fx= op 33) (fx= op 61) (fx= op 163) (fx= op 388))))
                  (if (or (null rwd) (not (fx= (fxand (car rwd) keep-m) 0))) nil
                    (xa-be-x64-lcf-scan-pfx2 r1 (fx- rem 1) ref-m a lim shk disp keep-m fok1 (fxor rwm (car rwd)) (fxor dm (cdr rwd)) (cons ins acc)))))))))))
 

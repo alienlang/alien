@@ -1422,9 +1422,9 @@ theorem extracted_bits_at_zero_returns_zero (fuel : Nat) (bs : List UInt8) (endv
   have h2 : aIn61 (AVal.int endv) = true := aIn61_of_bounds endv he.1 he.2
   have h3 : aIn61 (AVal.int bit) = true := aIn61_of_bounds bit hb.1 hb.2
   have h4 : aIn61 (AVal.int 0) = true := by decide
-  have h5 : aTruth (aFxEq (AVal.int 0) (AVal.int 0)) = true := by decide
+  have h5 : aTruth (aFxLe (AVal.int 0) (AVal.int 0)) = true := by decide
   have h6 : aRet61 (AVal.int 0) = AVal.int 0 := by decide
-  rw [h1, h2, h3, h4, h5]
-  simp only [aGuardTy, aGuard, ↓reduceIte, h6]
+  rw [h1, h2, h3, h4]
+  simp only [aGuardTy, aGuard, h5, ↓reduceIte, h6]
 
 end ZstdFseHuffProof
