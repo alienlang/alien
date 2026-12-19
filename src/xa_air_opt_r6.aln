@@ -2829,7 +2829,7 @@
         (if (or (not do-sh3) (fx= (map-len sh3) 0)) rm1
           (xa-air-r2h-merge-cand (map-keys (xa-air-r2h-bp-gfp em nil c0 (vec def-m idom nb rm1 udom edom sh3) blks lm 32)) 'f59 rm1))))))
 (def xa-air-r2h-bp-refine ((blks vec) (nb i64) bi def-m idom rm udom edom sh3 lm)
-  (xa-air-r2h-bp-refine-ex blks nb bi (xa-air-dbp-inst-tgts-blks blks 0 nb (map)) def-m idom rm udom edom sh3 lm t t))
+  (xa-air-r2h-bp-refine-ex blks nb bi (xa-air-dbp-inst-tgts-blks blks 0 nb (map)) def-m (xa-air-v-dom-euler idom nb) rm udom edom sh3 lm t t))
 ;; Return `vec-nm` when `lv` is an immutable packed-vector length `(l.load (type i64) vec (i 3))`, else nil.
 (def- xa-air-r6ni-len-vec (lv def-m vt)
   (let* ((li (get def-m lv)) (as (if (and (not (null li)) (equal (str (xa-air-inst-op li)) "l.load")) (xa-air-inst-args li) nil)))

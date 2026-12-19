@@ -150,6 +150,53 @@
       (i32-vec-ref s2 0)
       (r17sf-neg-seed-join s2 x (fx- n 1) nil))))
 
+;; R3: `zext-only-loads` positive (high-bit u8=255/u32>2^31 loaded, zero-extended AND stored) + negative control (signed i32!).
+(def- r3-zext-and-sext ((buf !u8-vec) (iv !i32-vec) (s str) (idx i64)) -> (list i64)
+  (let* ((hi8 (u8-vec-ref buf 1))
+         ((b0 !u8-vec) (u8-vec-set buf 2 hi8))
+         (b (byte s idx))
+         ((b1 !u8-vec) (u8-vec-set b0 0 b))
+         (u (u8-vec-u32-at b1 4))
+         ((b2 !u8-vec) (u8-vec-set-u32 b1 8 u))
+         (si (i32-vec-ref iv 0)))
+    (list hi8 (u8-vec-ref b2 2) b u (u8-vec-ref b2 0) (u8-vec-u32-at b2 8) si (if (fx< si 0) 1 0))))
+
+;; R3: `imm-len-cse` + saturating-sub CSE over repeated `bytes-u32-at` on short/normal strings + OOB trap check.
+(def- r3-str-u32-scan ((s str) (p i64) (acc i64)) -> i64
+  (if (fx> (fx+ p 4) (len s))
+    acc
+    (let* ((w0 (bytes-u32-at s p))
+           (p1 (fx+ p 4)))
+      (if (fx> (fx+ p1 4) (len s))
+        (fx+ acc w0)
+        (r3-str-u32-scan s (fx+ p1 4) (fx+ acc (fx+ w0 (bytes-u32-at s p1))))))))
+
+;; R3: `store-pair-bce` adjacent `(idx, idx+4)` u32 stores + exact boundary OOB trap parity under `xa-try`.
+(def- r3-store-pair ((m !u8-vec) (idx i64) (a i64) (b i64)) -> !u8-vec
+  (if (fx> (u8-vec-u32-at m 0) 1000)
+    m
+    (let* (((m1 !u8-vec) (u8-vec-set-u32 m idx a))
+           ((m2 !u8-vec) (u8-vec-set-u32 m1 (fx+ idx 4) b)))
+      m2)))
+
+;; R3: Threshold-guarded recursion (`gels` tailcall + `pp-sink-mov-jcc`) across `c = 0..8`.
+(def- r3-thresh-rec ((v !i32-vec) (c i64)) -> !i32-vec
+  (if (fx>= c 7)
+    (i32-vec-set v 7 (fx+ (i32-vec-ref v 7) 1))
+    (let* (((v1 !i32-vec) (i32-vec-set v c (fx+ (i32-vec-ref v c) (fx+ c 1))))
+           ((v2 !i32-vec) (r3-thresh-rec v1 (fx+ c 1))))
+      (if (fx= (fxand c 1) 0)
+        (r3-thresh-rec v2 (fx+ c 1))
+        v2))))
+
+;; R3: 3-way signed interval check `lo <= x && x <= hi && x != lo` inside loop + inverted/equal/extreme i32 bounds.
+(def- r3-interval-count ((v &i32-vec) (lo i64) (hi i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((x (i32-vec-ref v i)))
+      (r3-interval-count v lo hi (fx+ i 1) n
+        (if (and (fx>= x lo) (fx<= x hi) (not (fx= x lo))) (fx+ acc 1) acc)))))
+
 ;; Run all positive and adversarial regression cases and verify exact error messages.
 (def main () -> (list any) !try
   (let* ((t1 (lst-len (tak-list (mk-list 10 (list)) (mk-list 6 (list)) (mk-list 3 (list))) 0))
@@ -180,6 +227,25 @@
          ((w0z !i32-vec) (wo-slot-loop w0 0 0 nil))
          ((w1 !i32-vec) (wo-slot-loop (i32-vec-make 128 0) 0 12 nil))
          ((w2 !i32-vec) (wo-slot-loop (i32-vec-make 128 0) 3 5 t))
-         (r17n (r17sf-neg-seed-join (i32-vec-make 32 0) -8 0 nil)))
+         (r17n (r17sf-neg-seed-join (i32-vec-make 32 0) -8 0 nil))
+         ;; R3 positive & negative controls:
+         ((zb0 !u8-vec) (u8-vec-set (u8-vec-set-u32 (u8-vec-make 16 0) 4 3054198960) 1 255))
+         ((zi0 !i32-vec) (i32-vec-set (i32-vec-make 4 0) 0 -2147483640))
+         (r3z (r3-zext-and-sext zb0 zi0 (cat "A" (bytes-byte 195) "B") 1))
+         (r3s0 (r3-str-u32-scan "ab" 0 0))
+         (r3s1 (r3-str-u32-scan "abcdefghij" 0 0))
+         (r3se (xa-try (lambda () (bytes-u32-at "ab" 0))))
+         ((sp0 !u8-vec) (r3-store-pair (u8-vec-make 128 0) 16 42 99))
+         (spe (xa-try (lambda () (r3-store-pair (u8-vec-make 16 0) 12 777 888))))
+         (spn (xa-try (lambda () (r3-store-pair (u8-vec-make 16 0) -4 1 2))))
+         ((tr0 !i32-vec) (r3-thresh-rec (i32-vec-make 16 0) 0))
+         ((tr8 !i32-vec) (r3-thresh-rec (i32-vec-make 16 0) 8))
+         ((iv0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 5 10) 0 5) 1 6) 2 15) 3 16))
+         (ifn (r3-interval-count iv0 5 15 0 5 0))
+         (ife (r3-interval-count iv0 10 10 0 5 0))
+         (ifi (r3-interval-count iv0 15 5 0 5 0))
+         (ifx (r3-interval-count iv0 -2147483648 2147483647 0 5 0)))
     (list t1 t2 t3 t4 tc c6 a1 a2 a3 a4 (at e1 0) (at e1 1) (at e2 0) (at e2 1) (i32-vec-ref s3 2)
-          (i32-vec-ref s3f 2) (at e3 0) (at e4 0) id1 cm1 (i32-vec-ref w0z 2) (i32-vec-ref w1 2) (i32-vec-ref w2 2) r17n)))
+          (i32-vec-ref s3f 2) (at e3 0) (at e4 0) id1 cm1 (i32-vec-ref w0z 2) (i32-vec-ref w1 2) (i32-vec-ref w2 2) r17n
+          r3z r3s0 r3s1 (at r3se 0) (u8-vec-u32-at sp0 16) (u8-vec-u32-at sp0 20) (at spe 0) (at spn 0)
+          (i32-vec-ref tr0 7) (i32-vec-ref tr0 4) (i32-vec-ref tr8 7) ifn ife ifi ifx)))
