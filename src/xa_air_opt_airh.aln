@@ -2606,28 +2606,9 @@
   (xa-air-opt-h-inline-mv-post-fns-on funcs data-kinds nil))
 
 ;; Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, post-SROA MV inlining,
-;; and W13-B ABI promotion (x86-64 `-O2` M4b path; may clone non-tail direct calls).
+;; and W13-B ABI promotion (relocated single implementation `xa-air-opt-h-inline-m4b-fns-on` lives in `src/xa_opt_notes.aln`).
 (def xa-air-opt-h-inline-m4b-fns (funcs data-kinds)
-  (xa-air-ipa-plist-mod
-    (xa-air-hfx-cse-fns
-      (xa-air-opt-h-mv-stamp-fns-dk
-        (xa-air-m4b-o1-unbox-rmv-fns
-          (xa-air-opt-h-inline-mv-post-fns
-            (xa-air-ipa-ret-sroa
-              (xa-air-opt-h-inline-leaf-loops-fns
-                (xa-air-ipa-spec-fixnum
-                  (xa-air-opt-h-inline-local-fns
-                    (xa-air-pcall-opt-fns
-                      (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds)
-                      data-kinds)
-                    data-kinds))
-                data-kinds)
-              data-kinds)
-            data-kinds)
-          data-kinds)
-        data-kinds)
-      nil)
-    data-kinds))
+  (xa-air-opt-h-inline-m4b-fns-on funcs data-kinds nil))
 
 ;; True when any function in `fns` carries the `wasm-compact` attribute.
 (def- xa-air-opt-h-any-compact-p (fns)
