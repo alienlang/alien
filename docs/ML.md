@@ -41,6 +41,18 @@ M6 adds CUDA execution for supported tensor operations, device selection, a per-
 
 ---
 
+### 1.3 AlienTrain-GPU Dual-Arch BF16 (`sm_80`/`sm_90a`) & Native Hopper FP8 (`E4M3`/`E5M2`)
+
+See **[`docs/ALIEN-TRAIN-GPU-DESIGN.md`](ALIEN-TRAIN-GPU-DESIGN.md)** (`77/77` Lean 4 proofs via `make verify-train`, `114/114` zero-spill PTX kernels) and [`docs/ML-GUIDE.md#alientrain-gpu-dual-arch-h100-sm_90a--a100-sm_80-training-lora--grpo`](ML-GUIDE.md#alientrain-gpu-dual-arch-h100-sm_90a--a100-sm_80-training-lora--grpo):
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-train-h100-fp8-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-train-h100-fp8-light.svg"><img src="assets/bench/ml-train-h100-fp8-light.svg" alt="AlienTrain-GPU H100 FP8 (sm_90a): 5/5 #1 vs PyTorch + torchao Float8" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-train-h100-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-train-h100-light.svg"><img src="assets/bench/ml-train-h100-light.svg" alt="AlienTrain-GPU H100 BF16 (sm_90a): 5/5 #1 vs PyTorch" width="390"></picture>
+</p>
+
+- **H100 Native FP8 ([`results_h100_fp8.json`](../bench/ml/train/results_h100_fp8.json)):** `5/5 #1` vs `PyTorch 2.17 + torchao Float8 + torch.compile` (**1.085x-1.200x**, up to **+37.1%** over H100 BF16 on 8B GRPO, **5/5 lower VRAM**, **18.2x-187.5x** faster cold start).
+- **H100 & A100 BF16 ([`results_h100.json`](../bench/ml/train/results_h100.json), [`results.json`](../bench/ml/train/results.json)):** `5/5 #1` on H100 (**1.006x-1.096x**, up to **-14.44 GiB** VRAM) and **1.009x-1.085x** across 4/5 workloads (`0.997x` on W1-none, up to **-14.91 GiB** NVML VRAM) on A100.
+
 ## 2. Architecture Overview
 
 ```text
