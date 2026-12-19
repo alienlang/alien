@@ -12,7 +12,9 @@ The runner pins every arm to the chosen CPU (`--cpu`), rotates arm order across 
 
 - **`commit100k`:** Append, replicate, CRC32-checksum, serialize, and commit 100,000 Raft log entries through a 3-node state machine.
 
-## Verified Results (`results.json`, CPU 130, 7 Rounds, GCC 15.2.1 `-O3`, Rust 1.100.1, Go 1.27.3, Node v24.19.0, Python 3.14.10, Clang 21.1.0 C ASan+UBSan+LSan Pass, 6/6 Exact Log SHA-256 Parity)
+## Verified Results (`results.json`, CPU 150, 7 Rounds x 3 Reps, GCC 15.2.1 `-O3`, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan Clean, 6/6 Exact Log SHA-256 Parity)
 
-- **`commit100k` (`#1` overall on throughput, kernel latency, and wall time):** Alien `-O2` **`79.98 ms`** (best `79.55 ms`, `1,250,264` entries/s, `242.14 ms` wall, `37 MiB` RSS) beats Go `82.33 ms` (**1.03x** faster, `254.27 ms` wall, `43 MiB` RSS), GCC 15.2.1 C `-O3` `87.43 ms` (**1.09x** faster, `263.33 ms` wall), Rust `-O` `104.10 ms` (**1.30x** faster), Node V8 `517.29 ms` (**6.47x** faster), and Python 3.14.10 `1,340.95 ms` (**16.77x** faster).
-- **Key pure-Alien wins:** Unboxed `bytes-u32-at` `read-u64-raw` (zero `bytes-u64-at` BigInt checks), inline `rfrp-hdr-crc` hot-kind seeds, fused 8-byte `w3+0` `strbuf-push-u64!` trailer in `lib/raft_log.aln`, and linear 3-push `make-cmd` + direct 2-peer RPC unpack in `bench/raft/driver.aln`, building on the columnar chunked log, inline 11-field `RaftNode`, and seeded CRC-32 wire codec (`186.56 ms -> 79.98 ms`, `104.6 -> 37 MiB` RSS). C `-O3` still leads peak RSS (`12 MiB`).
+All 6 arms have kernel `med/min <= 1.032` (Alien `1.006`):
+
+- **`commit100k` (`#1` overall on throughput, kernel latency, and wall time):** Alien `-O2` **`61.84 ms`** (best `61.50 ms`, `1,617,041` entries/s, `189.81 ms` wall, `36 MiB` RSS) beats Go `82.80 ms` (**1.34x** faster, `259.60 ms` wall, `42 MiB` RSS), GCC 15.2.1 C `-O3` `87.79 ms` (**1.42x** faster, `265.56 ms` wall), Rust `-O` `119.99 ms` (**1.94x** faster, `375.70 ms` wall), Node V8 `532.85 ms` (**8.62x** faster), and Python 3.12.15 `1,379.26 ms` (**22.30x** faster).
+- **Key pure-Alien wins:** Compact 6-field 64 B `RaftNode` and `RaftLogImpl` with bit-packed peer deltas and log flags, unboxed `LogEntryImpl.kind-b`, inline `u56+u16` 32-entry chunk packing, verified 28-slice GF(2) + slice-by-16 IEEE CRC-32 table, and generalized single-entry fast paths (`186.56 ms -> 79.98 ms -> 61.84 ms`, `104.6 -> 36 MiB` RSS). C `-O3` still leads peak RSS (`12 MiB`).
