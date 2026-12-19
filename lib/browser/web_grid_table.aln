@@ -748,7 +748,7 @@
 
   ;; True when a block node takes one of `lay-block-special`'s non-flow paths (hr/details/widget/flex-row/grid/table).
   (def special-block? ((tg str) (disp i64) (st ws/Sty)) -> bool
-    (or (equal tg "hr") (equal tg "details") (ws/tag-in? "|img|svg|canvas|select|progress|meter|" tg)
+    (or (equal tg "hr") (equal tg "details") (ws/media-tag? tg)
         (and (fx= disp 3) (fx= (ws/sg st "fdir" 0) 0)) (fx= disp 4) (fx= disp 7)))
 
   ;; True for whitespace-only `#text` items (skipped between horizontal-run members).
@@ -767,24 +767,24 @@
   ;; children, or an `li` / `div` wrapping element children (nav tabs).
   (def- ib-box? ((it (pair lh/LegacyNode ws/Sty))) -> bool
     (let* ((st (cdr it)) (tg (lh/legacynode-tag (car it))) (kids (lh/legacynode-children (car it))))
-      (and (fx= (ws/sty-disp st) 5) (not (ws/tag-in? "|img|svg|canvas|" tg))
+      (and (fx= (ws/sty-disp st) 5) (not (ws/img-svg-cvs? tg))
            (or (not (fx= (ws/sg st "bg" 0) 0)) (fx> (ws/sg st "bw" 0) 0) (fx> (ws/sg st "bl" 0) 0) (fx> (ws/sg st "br" 0) 0)
                (fx> (fx+ (ws/sg st "pl" 0) (ws/sg st "pr" 0)) 0)
                (fx>= (ws/sg st "w" -1) 0) (fx> (ws/sg st "wp" 0) 0) (has-complex-child? kids)
-               (and (ws/tag-in? "|li|div|ul|ol|nav|section|article|" tg) (has-elem-child? kids))))))
+               (and (ws/tg-in3? tg 137438953600 2251801994739712 524288) (has-elem-child? kids))))))
 
   ;; True for an in-flow `inline-block` element eligible to join a horizontal run (never text, widgets or media).
   (def- ib-elem? ((it (pair lh/LegacyNode ws/Sty))) -> bool
-    (let* ((st (cdr it)) (pos (ws/sg st "pos" 0)))
+    (let* ((st (cdr it)) (pos (ws/sg st "pos" 0)) (tg (lh/legacynode-tag (car it))))
       (and (fx= (ws/sty-disp st) 5) (not (fx= pos 2)) (not (fx= pos 3))
-           (not (ws/tag-in? "|#text|br|img|svg|canvas|button|input|textarea|select|progress|meter|" (lh/legacynode-tag (car it)))))))
+           (not (equal tg "#text")) (not (ws/tg-in3? tg 7340032 4504699155775680 16777728)))))
 
   ;; True for items laid out as box-level horizontal runs: in-flow floats and boxed inline-blocks (never text,
   ;; absolute, or fixed boxes).
   (def hitem? ((it (pair lh/LegacyNode ws/Sty))) -> bool
-    (let* ((st (cdr it)) (pos (ws/sg st "pos" 0)))
+    (let* ((st (cdr it)) (pos (ws/sg st "pos" 0)) (tg (lh/legacynode-tag (car it))))
       (and (not (fx= pos 2)) (not (fx= pos 3)) (or (fx> (ws/sg st "flt" 0) 0) (ib-box? it))
-           (not (ws/tag-in? "|#text|button|input|textarea|select|progress|meter|" (lh/legacynode-tag (car it)))))))
+           (not (equal tg "#text")) (not (ws/tg-in3? tg 2097152 4504699155775616 512)))))
 
   ;; Left items in DOM order, then (when both sides exist) a flex-grow spacer, then right floats rightmost-first.
   (def- hrun-join ((ls (list (pair lh/LegacyNode ws/Sty))) (rs (list (pair lh/LegacyNode ws/Sty))) (st ws/Sty))
@@ -868,14 +868,14 @@
     (let* ((n (len tok)) (neg (and (fx> n 1) (fx= (byte tok 0) 45))) (v (digits-go tok (if neg 1 0) n 0)))
       (cond ((fx< v 0) 0) (neg (fx- 0 v)) (t v))))
 
-  ;; Bounded (64-node) DFS for a tag of tab: -2 none, -1 found without a `width` attribute, else its width px.
-  (def- media-scan ((ns (list lh/LegacyNode)) (tab str) (k i64)) -> i64
+  ;; Bounded (64-node) DFS for a tag matching (m0,m1,m2): -2 none, -1 found without a `width` attribute, else its width px.
+  (def- media-scan ((ns (list lh/LegacyNode)) (m0 i64) (m1 i64) (m2 i64) (k i64)) -> i64
     (if (or (null ns) (fx>= k 64))
       -2
       (let* ((nd (car ns)) (tg (lh/legacynode-tag nd)))
-        (if (ws/tag-in? tab tg)
+        (if (ws/tg-in3? tg m0 m1 m2)
           (let ((w (line-int (ws/trim (get-or (lh/legacynode-attrs nd) "width" ""))))) (if (fx> w 0) w -1))
-          (media-scan (append (lh/legacynode-children nd) (cdr ns)) tab (fx+ k 1))))))
+          (media-scan (append (lh/legacynode-children nd) (cdr ns)) m0 m1 m2 (fx+ k 1))))))
 
   ;; Explicit content width of an item: `width`, `width: N%`, flex-basis px/% against cap, else a text-free item's
   ;; image `width` attribute, else -1.
@@ -886,15 +886,15 @@
             ((fx>= w 0) w)
             ((fx> wp 0) (ws/imax 0 (fx- (fx/ (fx* cap wp) 100) padh)))
             ((fx> (len (ws/text-of-cap nd 8)) 0) -1)
-            (t (let ((m (media-scan (list nd) "|img|video|canvas|" 0))) (if (fx>= m 0) (ws/imin m cap) -1))))))
+            (t (let ((m (media-scan (list nd) 4194304 64 2097152 0))) (if (fx>= m 0) (ws/imin m cap) -1))))))
 
   ;; True when an item needs the full available width: a text-free media box without a width, a block-container
   ;; item with long text (> 40 chars) or form widgets, or a plain item with long text.
   (def intr-full? ((nd lh/LegacyNode)) -> bool
     (let* ((kids (lh/legacynode-children nd)) (tx (ws/text-of-cap nd 60)))
-      (cond ((and (fx= (len tx) 0) (fx> (media-scan kids "|img|svg|video|iframe|canvas|" 0) -2)) t)
+      (cond ((and (fx= (len tx) 0) (fx> (media-scan kids 4194304 80 18874368 0) -2)) t)
             ((has-complex-child? kids)
-             (or (fx> (len tx) 40) (fx> (media-scan kids "|img|svg|video|iframe|canvas|input|select|textarea|table|" 0) -2)))
+             (or (fx> (len tx) 40) (fx> (media-scan kids 4194304 4503599627370704 18874912 0) -2)))
             (t (fx> (ws/text-len-cap kids 0 120) 100)))))
 
   ;; Sum of preferred widths of `flex-shrink: 0` items.

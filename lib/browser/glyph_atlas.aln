@@ -603,7 +603,7 @@
   (def- ga-alpha-bounds ((src u8-vec) (gw i64) (rx0 i64) (rx1 i64) (ry1 i64) (i i64) (x i64) (y i64)
                          (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> i64
     (cond
-      ((fx>= y ry1) (if (fx< x1 0) -1 (fxor (fxor x0 (fxshl y0 8)) (fxor (fxshl x1 16) (fxshl y1 24)))))
+      ((fx>= y ry1) (if (fx< x1 0) -1 (fxor (fxor x0 (fxshl y0 10)) (fxor (fxshl x1 20) (fxshl y1 30)))))
       ((fx>= x rx1) (ga-alpha-bounds src gw rx0 rx1 ry1 (fx+ i (fx- (fx+ gw rx0) rx1)) rx0 (fx+ y 1) x0 y0 x1 y1))
       ((fx= (u8-vec-ref src i) 0) (ga-alpha-bounds src gw rx0 rx1 ry1 (fx+ i 1) (fx+ x 1) y x0 y0 x1 y1))
       (t (ga-alpha-bounds src gw rx0 rx1 ry1 (fx+ i 1) (fx+ x 1) y (if (fx< x x0) x x0) (if (fx< y y0) y y0)
@@ -691,9 +691,9 @@
            (bb (ga-alpha-bounds cell gw rx0 rx1 ry1 (fx+ (fx* ry0 gw) rx0) rx0 ry0 gw gh -1 -1)))
       (if (fx< bb 0)
         (blank-glyph gid px asc adv-q4)
-        (let* ((x0 (fxand bb 255)) (y0 (fxand (fxshr bb 8) 255))
-               (cw (fx+ (fx- (fxand (fxshr bb 16) 255) x0) 1))
-               (ch (fx+ (fx- (fxand (fxshr bb 24) 255) y0) 1))
+        (let* ((x0 (fxand bb 1023)) (y0 (fxand (fxshr bb 10) 1023))
+               (cw (fx+ (fx- (fxand (fxshr bb 20) 1023) x0) 1))
+               (ch (fx+ (fx- (fxand (fxshr bb 30) 1023) y0) 1))
                (n (fx* cw ch)))
           (make-atlasglyph gid px cw ch (fx- 2 x0) (fx- asc y0) adv-q4
             (ga-crop-alpha! cell (u8-vec-make n 0) gw cw (fx+ (fx* y0 gw) x0) 0 0 n))))))

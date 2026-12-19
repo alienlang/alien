@@ -13,10 +13,12 @@
           css-selector-matches-elem? css-ws? css-strip-comments css-trim-l css-trim-r css-trim css-side-idx
           css-milli css-opacity-q8 css-str-in-list? css-sort-rules css-split-imp-rev css-flatten-rule-decls
           css-flatten-rules-decls css-rules-vkey
-          css-elem-candidates css-collect-matched-rules)
+          css-elem-candidates css-collect-matched-rules css-prematch-html-rules)
 
   (import result :as res)
   (import common_util :as _cu)
+  (import html5 :as h5)
+  (import html5_dom :as hd)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.web_v16_sel :as w16)
@@ -55,87 +57,21 @@
   (def- trim-r ((s str) (i i64)) -> i64 (css-trim-r s i 0))
   (def- trim ((s str)) -> str (css-trim s))
 
-  ;; True for a newline byte (LF, CR or FF): it ends a CSS string and cannot be escaped outside one.
-  (def- nl-byte? ((b i64)) -> bool (or (fx= b 10) (fx= b 12) (fx= b 13)))
-
   ;; Index just past the CSS string whose opening quote q sits at i - 1 (its closing quote included), so quoted text is
   ;; one atomic token.
   (def- skip-css-string ((s str) (i i64) (n i64) (q i64)) -> i64
     (let ((e (w17/v17-css-string-end s i n q)))
       (if (and (fx< e n) (fx= (byte s e) q)) (fx+ e 1) e)))
 
-  ;; True for an ASCII hex digit.
-  (def- hex-byte? ((b i64)) -> bool
-    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)) (and (fx>= b 65) (fx<= b 70))))
-
-  ;; True when a CSS escape starts at i: a backslash followed by a byte that is not a newline (CSS Syntax 3 4.3.8).
-  (def- escape-at? ((s str) (i i64) (n i64)) -> bool
-    (and (fx< (fx+ i 1) n) (fx= (byte s i) 92) (not (nl-byte? (byte s (fx+ i 1))))))
-
-  ;; End of the hex digits of an escape that start at i (at most up to lim, 6 digits).
-  (def- hex-run-end ((s str) (i i64) (n i64) (lim i64)) -> i64
-    (if (and (fx< i n) (fx< i lim) (hex-byte? (byte s i))) (hex-run-end s (fx+ i 1) n lim) i))
-
-  ;; Index just past the escape at i (`escape-at?`): 1-6 hex digits plus one optional whitespace (CRLF counts as one),
-  ;; or the one escaped byte.
-  (def- escape-end ((s str) (i i64) (n i64)) -> i64
-    (if (hex-byte? (byte s (fx+ i 1)))
-      (let ((h (hex-run-end s (fx+ i 1) n (fx+ i 7))))
-        (cond
-          ((and (fx< (fx+ h 1) n) (fx= (byte s h) 13) (fx= (byte s (fx+ h 1)) 10)) (fx+ h 2))
-          ((and (fx< h n) (ws? (byte s h))) (fx+ h 1))
-          (t h)))
-      (fx+ i 2)))
-
-  ;; Value of the hex digits s[i, e).
-  (def- hex-val ((s str) (i i64) (e i64) (acc i64)) -> i64
-    (if (fx>= i e)
-      acc
-      (let ((b (byte s i)))
-        (hex-val s (fx+ i 1) e (fx+ (fxshl acc 4) (cond ((fx<= b 57) (fx- b 48)) ((fx<= b 70) (fx- b 55)) (t (fx- b 87))))))))
-
-  ;; Appends code point cp (at most U+10FFFF) to sb as UTF-8.
-  (def- push-utf8 ((sb !strbuf) (cp i64)) -> !strbuf
-    (cond
-      ((fx< cp 128) (strbuf-push-byte! sb cp))
-      ((fx< cp 2048)
-       (let (((b1 !strbuf) (strbuf-push-byte! sb (fx+ 192 (fxshr cp 6)))))
-         (strbuf-push-byte! b1 (fx+ 128 (fxand cp 63)))))
-      ((fx< cp 65536)
-       (let* (((b1 !strbuf) (strbuf-push-byte! sb (fx+ 224 (fxshr cp 12))))
-              ((b2 !strbuf) (strbuf-push-byte! b1 (fx+ 128 (fxand (fxshr cp 6) 63)))))
-         (strbuf-push-byte! b2 (fx+ 128 (fxand cp 63)))))
-      (t
-       (let* (((b1 !strbuf) (strbuf-push-byte! sb (fx+ 240 (fxshr cp 18))))
-              ((b2 !strbuf) (strbuf-push-byte! b1 (fx+ 128 (fxand (fxshr cp 12) 63))))
-              ((b3 !strbuf) (strbuf-push-byte! b2 (fx+ 128 (fxand (fxshr cp 6) 63)))))
-         (strbuf-push-byte! b3 (fx+ 128 (fxand cp 63)))))))
-
-  ;; Decoded text of CSS source s[i, n): an escape becomes its code point (a hex value of zero, a surrogate or past
-  ;; U+10FFFF becomes U+FFFD) and a backslash before a newline is a dropped line continuation, so a reported URL is the
-  ;; one a CSS engine would request.
-  (def- css-unescape-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (cond
-      ((fx>= i n) (strbuf-to-str sb))
-      ((not (fx= (byte s i) 92)) (css-unescape-go s (fx+ i 1) n (strbuf-push-byte! sb (byte s i))))
-      ((and (escape-at? s i n) (hex-byte? (byte s (fx+ i 1))))
-       (let ((v (hex-val s (fx+ i 1) (hex-run-end s (fx+ i 1) n (fx+ i 7)) 0)))
-         (css-unescape-go s (escape-end s i n) n
-           (push-utf8 sb (if (or (fx= v 0) (and (fx>= v 55296) (fx<= v 57343)) (fx> v 1114111)) 65533 v)))))
-      ((escape-at? s i n) (css-unescape-go s (fx+ i 2) n (strbuf-push-byte! sb (byte s (fx+ i 1)))))
-      ((fx>= (fx+ i 1) n) (strbuf-to-str (push-utf8 sb 65533)))
-      ((and (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 13) (fx= (byte s (fx+ i 2)) 10)) (css-unescape-go s (fx+ i 3) n sb))
-      (t (css-unescape-go s (fx+ i 2) n sb))))
-
   ;; True when a CSS identifier starts at i (CSS Syntax 3 "would start an ident sequence").
   (def- ident-start? ((s str) (i i64) (n i64)) -> bool
     (let ((b (byte s i)))
       (cond
         ((_cu/name-start? b) t)
-        ((fx= b 92) (escape-at? s i n))
+        ((fx= b 92) (w16/v16-esc-at? s i n))
         ((fx= b 45) (and (fx< (fx+ i 1) n)
                          (let ((c (byte s (fx+ i 1))))
-                           (or (_cu/name-start? c) (fx= c 45) (escape-at? s (fx+ i 1) n)))))
+                           (or (_cu/name-start? c) (fx= c 45) (w16/v16-esc-at? s (fx+ i 1) n)))))
         (t nil))))
 
   ;; Index just past the identifier that starts at i: its identifier bytes and escapes.
@@ -143,7 +79,7 @@
     (cond
       ((fx>= i n) n)
       ((_cu/ident-byte? (byte s i)) (ident-end s (fx+ i 1) n))
-      ((escape-at? s i n) (ident-end s (escape-end s i n) n))
+      ((w16/v16-esc-at? s i n) (ident-end s (w16/v16-esc-end s i n) n))
       (t i)))
 
   ;; True when the identifier s[i, e) reads word (lowercase ASCII) in any ASCII case once escapes are decoded, so
@@ -153,7 +89,7 @@
       (cond
         ((or (fx< k wn) (fx> k (fx* wn 9))) nil)
         ((fx< (find-b s i e 92) 0) (and (fx= k wn) (_cu/ci-match? s i word 0 wn)))
-        (t (equal (bytes-ascii-downcase (css-unescape-go s i e (strbuf-new wn))) word)))))
+        (t (equal (bytes-ascii-downcase (w16/v16-unesc-range s i e)) word)))))
 
   ;; Index of the `)` closing an unquoted url(...) argument from i (a backslash escapes the next byte), or n.
   (def- url-rp ((s str) (i i64) (n i64)) -> i64
@@ -278,7 +214,7 @@
           ((or (fx= ch 34) (fx= ch 39))
            (spec-l4-arm s (fx+ (w17/v17-css-string-end s (fx+ i 1) end ch) 1) end a b c in-where dep))
           ((fx= ch 91)
-           (let ((rb (find-close-br s (fx+ i 1) end)))
+           (let ((rb (w16/v16-find-close-brack s (fx+ i 1) end)))
              (spec-l4-arm s (if (fx< rb 0) end (fx+ rb 1)) end a (if in-where b (fx+ b 1)) c in-where dep)))
           ((fx= ch 35)
            (spec-l4-arm s (ident-end s (fx+ i 1) end) end (if in-where a (fx+ a 1)) b c in-where dep))
@@ -291,7 +227,7 @@
                     (nm (bytes-ascii-downcase (sub s (fx+ i 1) ne))))
                (cond
                  ((and (fx< ne end) (fx= (byte s ne) 40))
-                  (let ((rp (find-close-p s (fx+ ne 1) end 1)))
+                  (let ((rp (w16/v16-find-close-paren s (fx+ ne 1) end 1)))
                     (cond
                       ((equal nm "where") (spec-l4-arm s (if (fx< rp 0) end (fx+ rp 1)) end a b c in-where dep))
                       ((or (equal nm "is") (equal nm "not") (equal nm "has"))
@@ -306,43 +242,19 @@
                   (spec-l4-arm s ne end a b (if in-where c (fx+ c 1)) in-where dep))
                  (t
                   (spec-l4-arm s ne end a (if in-where b (fx+ b 1)) c in-where dep))))))
-          ((escape-at? s i end)
+          ((w16/v16-esc-at? s i end)
            (if (or (fx= i 0) (type-sel-prev? (byte s (fx- i 1))))
              (spec-l4-arm s (ident-end s i end) end a b (if in-where c (fx+ c 1)) in-where dep)
-             (spec-l4-arm s (escape-end s i end) end a b c in-where dep)))
+             (spec-l4-arm s (w16/v16-esc-end s i end) end a b c in-where dep)))
           ((and (or (fx= i 0) (type-sel-prev? (byte s (fx- i 1))))
                 (or (and (fx>= ch 97) (fx<= ch 122)) (and (fx>= ch 65) (fx<= ch 90))))
            (spec-l4-arm s (ident-end s i end) end a b (if in-where c (fx+ c 1)) in-where dep))
           (t (spec-l4-arm s (fx+ i 1) end a b c in-where dep))))))
 
-  (def- find-close-br ((s str) (i i64) (end i64)) -> i64
-    (if (fx>= i end) -1
-      (let ((b (byte s i)))
-        (cond ((or (fx= b 34) (fx= b 39)) (find-close-br s (skip-css-string s (fx+ i 1) end b) end))
-              ((fx= b 93) i)
-              (t (find-close-br s (fx+ i 1) end))))))
-
-  (def- find-close-p ((s str) (i i64) (end i64) (d i64)) -> i64
-    (if (fx>= i end) -1
-      (let ((b (byte s i)))
-        (cond ((or (fx= b 34) (fx= b 39)) (find-close-p s (skip-css-string s (fx+ i 1) end b) end d))
-              ((fx= b 40) (find-close-p s (fx+ i 1) end (fx+ d 1)))
-              ((fx= b 41) (if (fx= d 1) i (find-close-p s (fx+ i 1) end (fx- d 1))))
-              (t (find-close-p s (fx+ i 1) end d))))))
-
-  (def- find-top-cm ((s str) (i i64) (end i64) (d i64)) -> i64
-    (if (fx>= i end) -1
-      (let ((b (byte s i)))
-        (cond ((or (fx= b 34) (fx= b 39)) (find-top-cm s (skip-css-string s (fx+ i 1) end b) end d))
-              ((or (fx= b 40) (fx= b 91)) (find-top-cm s (fx+ i 1) end (fx+ d 1)))
-              ((or (fx= b 41) (fx= b 93)) (find-top-cm s (fx+ i 1) end (if (fx> d 0) (fx- d 1) 0)))
-              ((and (fx= b 44) (fx= d 0)) i)
-              (t (find-top-cm s (fx+ i 1) end d))))))
-
   (def- spec-l4-list ((s str) (i i64) (end i64) (best i64) (dep i64)) -> i64
     (if (or (fx>= i end) (fx> dep 8))
       best
-      (let* ((cm (find-top-cm s i end 0))
+      (let* ((cm (w16/v16-find-top-comma s i end 0))
              (ae (if (fx< cm 0) end cm))
              (sc (spec-l4-arm s i ae 0 0 0 nil dep))
              (b1 (if (fx> sc best) sc best)))
@@ -361,7 +273,7 @@
 
   ;; acc with URL u (escape-decoded) added unless it is empty.
   (def- cons-url ((u str) (acc (list str))) -> (list str)
-    (let ((d (css-unescape-go u 0 (len u) (strbuf-new (len u)))))
+    (let ((d (w16/v16-unesc-range u 0 (len u))))
       (if (fx> (len d) 0) (cons d acc) acc)))
 
   ;; True when the innermost URL-context entry of ctx (`extract-all-urls-loop`) makes string tokens URLs.
@@ -740,8 +652,6 @@
       ((equal x (car xs)) t)
       (t (css-str-in-list? x (cdr xs)))))
 
-  (def- str-in-list? ((x str) (xs (list str))) -> bool (css-str-in-list? x xs))
-
   (def css-selector-matches-elem? ((sel str) (tag str) (id-val str) (classes (list str))) -> bool
     (let* ((s (fast-lo (fast-trim sel)))
            (n (len s))
@@ -750,12 +660,12 @@
         ((fx= n 0) nil)
         ((and (fx= n 1) (fx= (byte s 0) 42)) t)
         ((fx= (byte s 0) 35) (equal (sub s 1 n) id-val))
-        ((fx= (byte s 0) 46) (str-in-list? (sub s 1 n) classes))
+        ((fx= (byte s 0) 46) (css-str-in-list? (sub s 1 n) classes))
         (t
          ;; Support tag.class or tag#id or plain tag.
          (let ((dot (find-b s 0 n 46)) (hash (find-b s 0 n 35)))
            (cond
-             ((fx> dot 0) (and (equal (sub s 0 dot) tl) (str-in-list? (sub s (fx+ dot 1) n) classes)))
+             ((fx> dot 0) (and (equal (sub s 0 dot) tl) (css-str-in-list? (sub s (fx+ dot 1) n) classes)))
              ((fx> hash 0) (and (equal (sub s 0 hash) tl) (equal (sub s (fx+ hash 1) n) id-val)))
              (t (equal s tl))))))))
 
@@ -795,13 +705,11 @@
       (let* ((h (fxshr n 1)) (pr (take-rules xs h nil)))
         (merge-rules (css-sort-rules (car pr) h) (css-sort-rules (cdr pr) (fx- n h)) nil))))
 
-  (def- sort-rules ((xs (list CssRule)) (n i64)) -> (list CssRule) (css-sort-rules xs n))
-
   ;; Rules of rs (in source order) matching the element, sorted by `rule-before?`; acc holds the matches reversed.
   (def- collect-matched-rules ((rs (list CssRule)) (tag str) (id-val str) (classes (list str))
                                 (work i64) (max-work i64) (acc (list CssRule))) -> (res/Result (list CssRule) str)
     (cond
-      ((null rs) (res/Ok (sort-rules (reverse acc) (len acc))))
+      ((null rs) (res/Ok (css-sort-rules (reverse acc) (len acc))))
       ((fx>= work max-work) (res/Err "ERR_LIMIT: CSS selector work budget exceeded"))
       (t
        (let ((r (car rs)))
@@ -826,14 +734,9 @@
       ((cssdecl-important (car ds)) (css-split-imp-rev (cdr ds) nrev (cons (car ds) irev)))
       (t (css-split-imp-rev (cdr ds) (cons (car ds) nrev) irev))))
 
-  (def- flatten-rule-decls ((rs (list CssRule)) (nrev (list CssDecl)) (irev (list CssDecl)))
-      -> (pair (list CssDecl) (list CssDecl)) (css-flatten-rule-decls rs nrev irev))
-  (def- split-imp-rev ((ds (list CssDecl)) (nrev (list CssDecl)) (irev (list CssDecl)))
-      -> (pair (list CssDecl) (list CssDecl)) (css-split-imp-rev ds nrev irev))
-
   ;; Normal and !important declarations of ds, each in source order.
   (def- split-imp ((ds (list CssDecl))) -> (pair (list CssDecl) (list CssDecl))
-    (let ((sp (split-imp-rev ds nil nil)))
+    (let ((sp (css-split-imp-rev ds nil nil)))
       (cons (reverse (car sp)) (reverse (cdr sp)))))
 
   ;; Bucket index of rules keyed by lowercase rightmost-compound bucket (`#id`, `.class`, `t:tag`, `*`).
@@ -1101,9 +1004,6 @@
                        (fxor (fxshl (fx* b 17) 8) 255))))))
       (t -1)))
 
-  (def- hex-ok-range? ((s str) (i i64) (e i64)) -> bool
-    (cond ((fx>= i e) t) ((hex-byte? (byte s i)) (hex-ok-range? s (fx+ i 1) e)) (t nil)))
-
   (def- rgb-pack-go ((as (list str)) (rem i64) (acc i64)) -> i64
     (if (or (fx<= rem 0) (null as)) acc
       (let ((c (color-chan (car as) 1)))
@@ -1149,12 +1049,13 @@
             ((fx= n 0) -1)
             ((fx= (byte s 0) 35)
              (cond
-               ((and (fx= n 5) (hex-ok-range? s 1 5))
-                (let ((v (hex-val s 1 5 0)))
-                  (fxor (fxshl (fx* (fxand (fxshr v 12) 15) 17) 24)
-                        (fxor (fxshl (fx* (fxand (fxshr v 8) 15) 17) 16)
-                              (fxor (fxshl (fx* (fxand (fxshr v 4) 15) 17) 8) (fx* (fxand v 15) 17))))))
-               ((and (fx= n 9) (hex-ok-range? s 1 9)) (hex-val s 1 9 0))
+               ((fx= n 5)
+                (let ((v (hex-u24 s 1 4 0)))
+                  (if (fx< v 0) -1
+                    (fxor (fxshl (fx* (fxand (fxshr v 12) 15) 17) 24)
+                          (fxor (fxshl (fx* (fxand (fxshr v 8) 15) 17) 16)
+                                (fxor (fxshl (fx* (fxand (fxshr v 4) 15) 17) 8) (fx* (fxand v 15) 17)))))))
+               ((fx= n 9) (hex-u24 s 1 8 0))
                (t -1)))
         ((and (fx> n 5) (fx= (byte s (fx- n 1)) 41) (or (equal (sub s 0 4) "rgb(") (equal (sub s 0 5) "rgba(")))
          (css-rgb-rgba s n))
@@ -1169,7 +1070,7 @@
       (let ((b (byte s i)))
         (cond
           ((or (fx= b 34) (fx= b 39)) (last-combinator s (skip-css-string s (fx+ i 1) n b) n depth best))
-          ((escape-at? s i n) (last-combinator s (escape-end s i n) n depth best))
+          ((w16/v16-esc-at? s i n) (last-combinator s (w16/v16-esc-end s i n) n depth best))
           ((or (fx= b 40) (fx= b 91)) (last-combinator s (fx+ i 1) n (fx+ depth 1) best))
           ((or (fx= b 41) (fx= b 93)) (last-combinator s (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) best))
           ((and (fx= depth 0) (or (ws? b) (fx= b 62) (fx= b 43) (fx= b 126))) (last-combinator s (fx+ i 1) n depth i))
@@ -1177,7 +1078,7 @@
 
   ;; Unescape CSS identifier slice s[a, e) (zero-alloc when no backslash is present).
   (def- unesc-slice ((s str) (a i64) (e i64)) -> str
-    (if (fx< (find-b s a e 92) 0) (sub s a e) (css-unescape-go s a e (strbuf-new (fx- e a)))))
+    (if (fx< (find-b s a e 92) 0) (sub s a e) (w16/v16-unesc-range s a e)))
 
   ;; Scan rightmost compound s[i, n) up to first unescaped `[` or `:` for the first unescaped `#id` or `.class` index.
   (def- bucket-scan ((s str) (i i64) (n i64) (hs i64) (ds i64)) -> (pair i64 i64)
@@ -1185,7 +1086,7 @@
       (let ((b (byte s i)))
         (cond
           ((or (fx= b 91) (fx= b 58)) (cons hs ds))
-          ((escape-at? s i n) (bucket-scan s (escape-end s i n) n hs ds))
+          ((w16/v16-esc-at? s i n) (bucket-scan s (w16/v16-esc-end s i n) n hs ds))
           ((fx= b 35) (bucket-scan s (ident-end s (fx+ i 1) n) n (if (fx< hs 0) i hs) ds))
           ((fx= b 46) (bucket-scan s (ident-end s (fx+ i 1) n) n hs (if (fx< ds 0) i ds)))
           (t (bucket-scan s (fx+ i 1) n hs ds))))))
@@ -1198,7 +1099,7 @@
       (cond
         ((fx>= hs1 0) (cat "#" (unesc-slice s (fx+ hs1 1) (ident-end s (fx+ hs1 1) n))))
         ((fx>= ds1 0) (cat "." (unesc-slice s (fx+ ds1 1) (ident-end s (fx+ ds1 1) n))))
-        ((and (fx< c0 n) (or (_cu/name-start? (byte s c0)) (escape-at? s c0 n)))
+        ((and (fx< c0 n) (or (_cu/name-start? (byte s c0)) (w16/v16-esc-at? s c0 n)))
          (cat "t:" (bytes-ascii-downcase (unesc-slice s c0 (ident-end s c0 n)))))
         (t "*"))))
 
@@ -1215,4 +1116,218 @@
     (elem-candidates sheet tag id-val classes))
   (def css-collect-matched-rules ((rs (list CssRule)) (tag str) (id-val str) (classes (list str))
                                   (work i64) (max-work i64)) -> (res/Result (list CssRule) str)
-    (collect-matched-rules rs tag id-val classes work max-work nil)))
+    (collect-matched-rules rs tag id-val classes work max-work nil))
+
+  ;; Pre-compiled complex rule: O(1) HTML5 ancestor bloom + required ancestor tokens + stack-cache tag.
+  (struct CpxRule (rule CssRule) (sel w16/CompiledSel) (amask i64) (stid i64) (rtoks (list str)) (rtag i64))
+  (type CpxFrame (pair (pair i64 (map str bool)) (map i64 i64)))
+
+  (def- cpx-fnv ((s str) (i i64) (b i64) (h i64)) -> i64
+    (if (fx>= i b) (fxor (fxshl 1 (fxmod h 60)) (fxshl 1 (fxmod (fxshr h 8) 60)))
+      (cpx-fnv s (fx+ i 1) b (fxand (fx* (fxxor h (byte s i)) 16777619) 4294967295))))
+
+  (def- cpx-tok-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((b (byte s i))) (if (or (fx= b 46) (fx= b 35) (fx= b 91) (fx= b 58) (fx= b 40)) i (cpx-tok-end s (fx+ i 1) n)))))
+  (def- cpx-pf-go ((hdoc h5/HtmlDoc) (quirks bool) (ps (list (pair i64 str))) (prev-comb i64) (anc? bool)
+                   (s str) (i i64) (n i64) (am i64) (st i64) (rts (list str)) (want (map str bool)) (fl i64))
+      -> (values i64 i64 (list str) (map str bool) i64)
+    (cond
+      ((fx= st -2) (values 0 -2 nil want fl))
+      ((fx>= i n)
+       (if (null ps) (values am st rts want fl)
+         (let* ((p (car ps)) (cb (fxand (car p) 7)) (s1 (cdr p))
+                (ok (and (fx<= prev-comb 2) (fx< (bytes-find-byte s1 0 92) 0) (fx< (bytes-find-byte s1 0 124) 0))))
+           (cpx-pf-go hdoc quirks (cdr ps) cb (not (fx= prev-comb 0)) (if ok s1 "") 0 (if ok (len s1) 0) am st rts want fl))))
+      (t
+       (let ((b (byte s i)))
+         (cond
+           ((or (fx= b 91) (fx= b 58) (fx= b 42))
+            (let ((ni (cond ((fx= b 42) (fx+ i 1))
+                            ((fx= b 91) (let ((rb (w16/v16-find-close-brack s (fx+ i 1) n))) (if (fx< rb 0) n (fx+ rb 1))))
+                            (t (let ((e (cpx-tok-end s (fx+ i 1) n)))
+                                 (if (and (fx< e n) (fx= (byte s e) 40))
+                                   (let ((rp (w16/v16-find-close-paren s (fx+ e 1) n 1))) (if (fx< rp 0) n (fx+ rp 1))) e))))))
+              (cpx-pf-go hdoc quirks ps prev-comb anc? s ni n am st rts want fl)))
+           ((or (fx= b 46) (fx= b 35))
+            (let ((e (cpx-tok-end s (fx+ i 1) n)))
+              (if (or (not anc?) (fx<= e (fx+ i 1))) (cpx-pf-go hdoc quirks ps prev-comb anc? s e n am st rts want fl)
+                (let* ((tok (sub s (fx+ i 1) e))
+                       (bits (if quirks 0 (cpx-fnv tok 0 (len tok) (if (fx= b 46) 2166136261 84696351))))
+                       (rk (cat (if (fx= b 46) "." "#") (if quirks (bytes-ascii-downcase tok) tok))))
+                  (cpx-pf-go hdoc quirks ps prev-comb anc? s e n (fxor am bits) st (cons rk rts) (put want rk t) (fxor fl (if (fx= b 46) 8 16)))))))
+           (t (let ((e (cpx-tok-end s i n)))
+                (if (or (fx<= e i) (fx> i 0)) (cpx-pf-go hdoc quirks ps prev-comb anc? s (if (fx> e i) e (fx+ i 1)) n am st rts want fl)
+                  (let* ((lc (bytes-ascii-downcase (sub s i e))) (tid (h5/html-tag-id-of hdoc lc)))
+                    (cond
+                      ((fx< tid 0) (values 0 -2 nil want fl))
+                      (anc? (let ((rk (cat "t:" lc)))
+                              (cpx-pf-go hdoc quirks ps prev-comb anc? s e n (fxor am (h5/html-tag-bit tid)) st (cons rk rts) (put want rk t) (fxor fl 32))))
+                      (t (cpx-pf-go hdoc quirks ps prev-comb anc? s e n am (if (fx< tid 1048575) tid st) rts want fl))))))))))))
+  (def- cpx-prep ((rs (list CssRule)) (hdoc h5/HtmlDoc) (quirks bool) (idx (map str (list CpxRule))) (sc w16/SibCache)
+                  (want (map str bool)) (fl i64) (rid i64)) -> (values (map str (list CpxRule)) w16/SibCache (map str bool) i64)
+    (if (null rs) (values idx sc want fl)
+      (let* ((r (car rs)) (sel (cssrule-selector r)) (cs0 (w16/v16-compile-selector sel)))
+        (if (null cs0) (cpx-prep (cdr rs) hdoc quirks idx sc want fl rid)
+          (bind (am st rts want1 fl0)
+                (if (null (cdr cs0)) (cpx-pf-go hdoc quirks (car cs0) 0 nil "" 0 0 0 -1 nil want fl) (values 0 -1 nil want fl))
+            (let* ((dead? (fx= st -2))
+                   (ip (if dead? (cons cs0 sc) (w16/h5-intern-sel cs0 sc)))
+                   (k (if (fx>= (bytes-find-byte sel 0 92) 0) "*" (css-rule-bucket-key (bytes-ascii-downcase sel))))
+                   (b0 (if (fx> (len k) 0) (byte k 0) 0))
+                   (c0 (if (and (not dead?) (null (cdr cs0)) (not (null (cdr (car cs0))))) (fxand (car (car (car cs0))) 7) 0))
+                   (rtag (fxor (fxshl rid 2) (cond ((fx= c0 1) 3) ((fx= c0 2) 1) (t 0))))
+                   (fl1 (fxor (if dead? fl fl0)
+                              (fxor (if (and (not dead?) (w16/h5-sel-needs-tix? sel)) 1 0)
+                                    (fxor (if (fx= b0 35) 2 0) (if (fx= b0 46) 4 0)))))
+                   (ent (make-cpxrule r (car ip) am st rts rtag)))
+              (cpx-prep (cdr rs) hdoc quirks (put idx k (cons ent (get-or idx k nil))) (cdr ip) (if dead? want want1) fl1 (fx+ rid 1))))))))
+  (def- add-bkt ((idx (map str (list CpxRule))) (k str) (acc (list CpxRule))) -> (list CpxRule)
+    (let ((b (get-or idx k nil))) (cond ((null b) acc) ((null acc) b) (t (append b acc)))))
+  (def- ws-end-cpx ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (ws? (byte s i)))) (ws-end-cpx s (fx+ i 1) n) i))
+  (def- cpx-cls-cands ((idx (map str (list CpxRule))) (s str) (i0 i64) (n i64) (seen (map str bool)) (acc (list CpxRule))) -> (list CpxRule)
+    (let ((i (css-trim-l s i0 n)))
+      (if (fx>= i n) acc
+        (let* ((e (ws-end-cpx s i n)) (c (bytes-ascii-downcase (if (and (fx= i 0) (fx= e n)) s (sub s i e)))))
+          (if (has seen c) (cpx-cls-cands idx s e n seen acc)
+            (cpx-cls-cands idx s e n (put seen c t) (add-bkt idx (cat "." c) acc)))))))
+  (def- cpx-anc-scan ((rs (list str)) (acls (map str bool)) (u i64) (cap i64)) -> i64
+    (cond ((null rs) (fx+ (fx* u 4) 2))
+          ((fx>= u cap) (fx+ (fx* u 4) 3))
+          ((not (has acls (car rs))) (fx* (fx+ u 1) 4))
+          (t (cpx-anc-scan (cdr rs) acls (fx+ u 1) cap))))
+  (def- cpx-pop-anc ((stk (list CpxFrame)) (par i64)) -> (list CpxFrame)
+    (cond ((null stk) nil) ((fx= (fxshr (car (car (car stk))) 20) par) stk) (t (cpx-pop-anc (cdr stk) par))))
+  (def- cpx-attr ((hdoc h5/HtmlDoc) (nid i64) (k str)) -> (? str)
+    (match (h5/html-attr hdoc nid k) ((res/Some v) v) ((res/None) nil)))
+  (def- cpx-add-cls-anc ((s str) (i0 i64) (n i64) (quirks bool) (want (map str bool)) (acls (map str bool))) -> (map str bool)
+    (let ((i (css-trim-l s i0 n)))
+      (if (fx>= i n) acls
+        (let* ((e (ws-end-cpx s i n)) (raw (if (and (fx= i 0) (fx= e n)) s (sub s i e)))
+               (k (cat "." (if quirks (bytes-ascii-downcase raw) raw))))
+          (cpx-add-cls-anc s e n quirks want (if (has want k) (put acls k t) acls))))))
+  (def- cpx-push-anc ((fl i64) (want (map str bool)) (tg-lo str) (idv (? str)) (cls (? str)) (acls (map str bool))) -> (map str bool)
+    (let* ((quirks (not (fx= (fxand fl 64) 0)))
+           (a1 (if (fx= (fxand fl 32) 0) acls (let ((k (cat "t:" tg-lo))) (if (has want k) (put acls k t) acls))))
+           (a2 (if (or (fx= (fxand fl 16) 0) (null idv) (fx= (len idv) 0)) a1
+                 (let ((k (cat "#" (if quirks (bytes-ascii-downcase idv) idv)))) (if (has want k) (put a1 k t) a1)))))
+      (if (or (fx= (fxand fl 8) 0) (null cls) (fx= (len cls) 0)) a2 (cpx-add-cls-anc cls 0 (len cls) quirks want a2))))
+  (def- cpx-put-pc ((stk (list CpxFrame)) (rid i64) (v i64)) -> (list CpxFrame)
+    (if (null stk) stk
+      (let* ((f (car stk)) (hd0 (car f)) (pc (cdr f)))
+        (if (and (fx< (fxand (car hd0) 1048575) 128) (fx< (len pc) 2048))
+          (cons (cons hd0 (put pc rid v)) (cdr stk)) stk))))
+  (def- cpx-memo ((hdoc h5/HtmlDoc) (tix i64-vec) (stk (list CpxFrame)) (rev (list CpxFrame))
+                  (cur i64) (rid i64) (arm (list (pair i64 str))) (cap i64) (sc w16/SibCache)) -> (values i64 i64 w16/SibCache (list CpxFrame))
+    (cond
+      ((fx= cur -2)
+       (cond ((null stk) (cpx-memo hdoc tix nil rev 0 rid arm cap sc))
+             ((fx<= cap 0) (cpx-memo hdoc tix stk rev -1 rid arm 0 sc))
+             (t (let* ((f (car stk)) (cv (get-or (cdr f) rid -1)))
+                  (if (fx>= cv 0) (cpx-memo hdoc tix stk rev cv rid arm (fx- cap 1) sc)
+                    (cpx-memo hdoc tix (cdr stk) (cons f rev) -2 rid arm (fx- cap 1) sc))))))
+      ((null rev) (values cur cap sc stk))
+      (t
+       (let* ((f (car rev)) (hd0 (car f)) (meta (car hd0)) (pc (cdr f))
+              (save? (and (fx< (fxand meta 1048575) 128) (fx< (len pc) 2048))))
+         (cond
+           ((fx= cur 1)
+            (cpx-memo hdoc tix (cons (if save? (cons hd0 (put pc rid 1)) f) stk) (cdr rev) 1 rid arm cap sc))
+           ((or (fx< cur 0) (fx<= cap 0))
+            (cpx-memo hdoc tix (cons f stk) (cdr rev) -1 rid arm 0 sc))
+           (t (let* ((ma (w16/h5-match-part-ctx? hdoc tix (fxshr meta 20) arm t cap sc))
+                     (ok (w16/mres-ok ma)) (rem2 (w16/mres-rem ma)) (sc2 (w16/mres-sc ma)))
+                (if (and (not ok) (fx<= rem2 0))
+                  (cpx-memo hdoc tix (cons f stk) (cdr rev) -1 rid arm 0 sc2)
+                  (let ((v (if ok 1 0)))
+                    (cpx-memo hdoc tix (cons (if save? (cons hd0 (put pc rid v)) f) stk) (cdr rev) v rid arm rem2 sc2))))))))))
+  (def- cpx-match-node ((xs (list CpxRule)) (hdoc h5/HtmlDoc) (tix i64-vec) (nid i64) (e-tid i64) (e-anc i64)
+                        (astk (list CpxFrame)) (work i64) (mw i64) (rem i64) (hrem i64) (sc w16/SibCache) (acc (list CssRule))) -> (values (list CssRule) i64 i64 i64 w16/SibCache (list CpxFrame))
+    (cond
+      ((null xs) (values acc work rem hrem sc astk))
+      ((fx<= rem 0) (values acc work 0 hrem sc astk))
+      ((fx>= work mw) (values nil work rem hrem sc astk))
+      (t
+       (let* ((it (car xs))
+              (st (cpxrule-stid it))
+              (am (cpxrule-amask it)))
+         (if (or (fx= st -2) (and (fx>= st 0) (not (fx= e-tid st))) (not (fx= (fxand e-anc am) am)))
+           (cpx-match-node (cdr xs) hdoc tix nid e-tid e-anc astk (fx+ work 1) mw rem hrem sc acc)
+           (let* ((rt (cpxrule-rtoks it))
+                  (rtag (cpxrule-rtag it))
+                  (rid (fxshr rtag 2))
+                  (pc-ok (not (fx= (fxand rtag 1) 0)))
+                  (desc? (not (fx= (fxand rtag 2) 0)))
+                  (cap (let ((hc (fx+ hrem 16))) (if (fx< rem hc) rem hc)))
+                  (acls (if (null astk) (map) (cdr (car (car astk)))))
+                  (pcv
+                    (cond
+                      ((not pc-ok) -1)
+                      ((null astk) 0)
+                      (t (get-or (cdr (car astk)) rid -1))))
+                  (sr (cond ((fx>= pcv 0) (fx+ (if (null astk) 0 4) pcv)) ((null rt) 2)
+                            ((fx= (len acls) 0) 0) (t (cpx-anc-scan rt acls 0 cap))))
+                  (st0 (fxand sr 3))
+                  (au (fxshr sr 2))
+                  (cap2 (fx- cap au)))
+             (bind (ok mu sc1 astk1)
+                   (cond
+                     ((or (fx= st0 0) (fx= st0 3))
+                      (values nil 0 sc (if (and (fx= st0 0) pc-ok (fx< pcv 0) (fx> au 0)) (cpx-put-pc astk rid 0) astk)))
+                     (pc-ok
+                      (let* ((arm (car (cpxrule-sel it)))
+                             (ms (w16/h5-match-part-ctx? hdoc tix nid arm nil cap2 sc)))
+                        (if (or (fx= st0 1) (not (w16/mres-ok ms)))
+                          (values (w16/mres-ok ms) (fx- cap2 (w16/mres-rem ms)) (w16/mres-sc ms) astk)
+                          (bind (ares rem2 sc2 astk2)
+                                (if desc? (cpx-memo hdoc tix astk nil -2 rid arm (w16/mres-rem ms) (w16/mres-sc ms))
+                                  (cpx-memo hdoc tix (cdr astk) (list (car astk)) 0 rid arm (w16/mres-rem ms) (w16/mres-sc ms)))
+                            (values (fx= ares 1) (fx- cap2 rem2) sc2 astk2)))))
+                     (t (let ((mr (w16/h5-matches-compiled-ctx? hdoc tix nid (cpxrule-sel it) cap2 sc)))
+                          (values (w16/mres-ok mr) (fx- cap2 (w16/mres-rem mr)) (w16/mres-sc mr) astk))))
+               (let* ((used (fx+ au mu))
+                      (rem1 (if (fx> rem used) (fx- rem used) 0))
+                      (hrem1 (if (fx> used 16) (let ((ex (fx- used 16))) (if (fx> hrem ex) (fx- hrem ex) 0)) hrem)))
+                 (cpx-match-node (cdr xs) hdoc tix nid e-tid e-anc astk1 (fx+ work 1) mw rem1 hrem1 sc1
+                                 (if ok (cons (cpxrule-rule it) acc) acc))))))))))
+  (def- cpx-walk ((idx (map str (list CpxRule))) (want (map str bool)) (fl i64) (hdoc h5/HtmlDoc) (m i64-vec)
+                  (tix i64-vec) (ord i64-vec) (k i64) (olen i64) (mw i64) (rem i64) (hrem i64) (sc w16/SibCache)
+                  (astk (list CpxFrame)) (cm (map i64 (pair (list CssRule) i64))))
+      -> (map i64 (pair (list CssRule) i64))
+    (if (fx>= k olen) cm
+      (let* ((w0 (at ord k)) (nid (fxshr w0 20)) (e-tid (fxand w0 1048575)) (e-anc (at ord (fx+ k 2)))
+             (par (hd/nd-get m nid parent))
+             (has-kids (fx> (hd/nd-get m nid nelem) 0)) (has-anc (and has-kids (not (fx= (fxand fl 56) 0))))
+             (stk0 (cpx-pop-anc astk par))
+             (acls (if (null stk0) (map) (cdr (car (car stk0)))))
+             (dep (if (null stk0) 0 (fx+ (fxand (car (car (car stk0))) 1048575) 1)))
+             (tg-lo (bytes-ascii-downcase (h5/html-tag-name hdoc nid)))
+             (idv (if (or (not (fx= (fxand fl 2) 0)) (and has-anc (not (fx= (fxand fl 16) 0)))) (cpx-attr hdoc nid "id") nil))
+             (cls (if (or (not (fx= (fxand fl 4) 0)) (and has-anc (not (fx= (fxand fl 8) 0)))) (cpx-attr hdoc nid "class") nil))
+             (acls1 (if has-anc (cpx-push-anc fl want tg-lo idv cls acls) acls))
+             (c1 (add-bkt idx (cat "t:" tg-lo) (get-or idx "*" nil)))
+             (c2 (if (or (fx= (fxand fl 2) 0) (null idv) (fx= (len idv) 0)) c1 (add-bkt idx (cat "#" (bytes-ascii-downcase idv)) c1)))
+             (cands (if (or (fx= (fxand fl 4) 0) (null cls) (fx= (len cls) 0)) c2 (cpx-cls-cands idx cls 0 (len cls) (map) c2))))
+        (bind (ms wk rem1 hrem1 sc1 stk1) (cpx-match-node cands hdoc tix nid e-tid e-anc stk0 0 mw rem hrem sc nil)
+          (let ((cm1 (if (and (null ms) (fx< wk mw)) cm (put cm nid (cons ms wk)))))
+            (if (fx<= rem1 0) cm1
+              (cpx-walk idx want fl hdoc m tix ord (fx+ k 3) olen mw rem1 hrem1 sc1
+                        (if has-kids (cons (cons (cons (fxor (fxshl nid 20) dep) acls1) (map)) stk1) stk1) cm1)))))))
+  ;; Pre-match complex CSS rules once across hdoc with O(1) HTML5 ancestor bloom, charged ancestor-token prefilter,
+  ;; and stack-scoped inductive ancestor memoization under a two-tier per-document budget with per-element degradation.
+  (def css-prematch-html-rules ((cpx (list CssRule)) (hdoc h5/HtmlDoc) (lims lim/BrowserLimits))
+      -> (map i64 (pair (list CssRule) i64))
+    (if (null cpx) (map)
+      (let* ((mw (lim/browserlimits-max-selector-work (lim/browser-clamp-limits lims)))
+             (quirks (fx= (h5/htmldoc-quirks hdoc) 1)) (m (h5/html-doc-mem hdoc)) (root (h5/html-document hdoc)))
+        (bind (idx sc want fl0) (cpx-prep cpx hdoc quirks (map) (w16/empty-sibcache) (map) 0 0)
+          (let* ((fl (if quirks (fxor fl0 64) fl0))
+                 (astk0 (if (fx= (hd/nd-kind m root) 1)
+                          (list (cons (cons (fxshl root 20)
+                                  (if (fx= (fxand fl 56) 0) (map)
+                                    (cpx-push-anc fl want (bytes-ascii-downcase (h5/html-tag-name hdoc root))
+                                      (cpx-attr hdoc root "id") (cpx-attr hdoc root "class") (map))))
+                                  (map))) nil)))
+            (cpx-walk idx want fl hdoc m (w16/h5-make-tix hdoc (not (fx= (fxand fl 1) 0)))
+                      (h5/html-doc-order-raw hdoc) 0 (h5/html-doc-order-len hdoc) mw (fx* mw 100) (fx* mw 10) sc astk0 (map))))))))

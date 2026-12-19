@@ -348,7 +348,7 @@
   (def- widget-atom ((env Env) (nd lh/LegacyNode) (st ws/Sty) (avail i64)) -> (? Atom)
     (let ((tg (lh/legacynode-tag nd)))
       (cond
-        ((or (equal tg "img") (equal tg "svg") (equal tg "canvas")) (media-atom env nd st avail))
+        ((ws/img-svg-cvs? tg) (media-atom env nd st avail))
         ((or (equal tg "progress") (equal tg "meter"))
          (let* ((attrs (lh/legacynode-attrs nd)) (is-m (equal tg "meter"))
                 (mi (if is-m
@@ -442,7 +442,7 @@
              (if (null (linestate-runs ls))
                (make-linestate nil 0 0 nil (fx+ (linestate-y ls) (ws/line-h st)) (linestate-acc ls))
                (stream-flush ls x w align op)))
-            ((ws/tag-in? "|img|svg|canvas|button|input|textarea|select|progress|meter|" tg)
+            ((ws/widget-tag? tg)
              (let ((wa (widget-atom env nd st w))) (if (null wa) ls (stream-push-atom ls wa x w align op))))
             (t (stream-elem env nd st x w align op ls)))))))
   ;; Prepend/append synthetic `#text` nodes for matching `::before` / `::after` pseudo-element rules.
@@ -578,7 +578,7 @@
            (bind (cst0 vc1) (elem-style-vc env nd st key (not (null (cdr cs))) vc)
              (let* ((cst (if (equal tg "li") (ws/sp cst0 "liidx" li2) cst0)) (d (ws/sty-disp cst)))
                (cond ((fx= d 2) (child-items-go env (cdr cs) st vc1 stk dep acc li2))
-                     ((and (fx= d 8) (fx< dep 16) (not (ws/tag-in? "|img|svg|canvas|button|input|textarea|select|progress|meter|hr|br|" tg)))
+                     ((and (fx= d 8) (fx< dep 16) (not (ws/tg-in3? tg 7340032 4504699155775682 16777728)))
                       (child-items-go env (wrap-pseudo-kids env nd) cst (map) (cons (vec (cdr cs) st vc1) stk) (fx+ dep 1) acc li2))
                      (t (child-items-go env (cdr cs) st vc1 stk dep (cons (cons nd cst) acc) li2)))))))))
   (def- child-items ((env Env) (cs (list lh/LegacyNode)) (st ws/Sty) (acc (list (pair lh/LegacyNode ws/Sty))) (li i64)) -> (list (pair lh/LegacyNode ws/Sty))
@@ -587,7 +587,7 @@
   (def- inline-item? ((it (pair lh/LegacyNode ws/Sty))) -> bool
     (let ((tg (lh/legacynode-tag (car it))) (st (cdr it)) (p (ws/sg (cdr it) "pos" 0)))
       (or (equal tg "#text")
-          (and (not (and (or (fx= p 2) (fx= p 3)) (ws/tag-in? "|img|svg|canvas|a|" tg)))
+          (and (not (and (or (fx= p 2) (fx= p 3)) (or (ws/img-svg-cvs? tg) (equal tg "a"))))
                (not (wgt/hitem? it)) (or (fx= (ws/sty-disp st) 1) (fx= (ws/sty-disp st) 5))))))
   ;; True when an inline run has visible content (not only collapsible whitespace; zero allocation).
   (def- run-visible? ((run (list (pair lh/LegacyNode ws/Sty)))) -> bool
@@ -708,7 +708,7 @@
            (tg (lh/legacynode-tag nd)) (hb (ws/sty-has-box st)) (disp (ws/sty-disp st)) (pos (ws/sg st "pos" 0))
            (avail1 (if (and (fx= pos 2) (not (fx= (ws/sg st "left" -9999) -9999)) (not (fx= (ws/sg st "right" -9999) -9999)))
                      (ws/imax 0 (fx- (fx- (env-vw env) (ws/sg st "left" 0)) (ws/sg st "right" 0))) avail))
-           (abs-stf? (and (fx= pos 3) (fx< (ws/sg st "w" -1) 0) (fx= (ws/sg st "wp" 0) 0) (not (ws/tag-in? "|img|svg|canvas|" tg)) (not (and (not (fx= (ws/sg st "left" -9999) -9999)) (not (fx= (ws/sg st "right" -9999) -9999))))))
+           (abs-stf? (and (fx= pos 3) (fx< (ws/sg st "w" -1) 0) (fx= (ws/sg st "wp" 0) 0) (not (ws/img-svg-cvs? tg)) (not (and (not (fx= (ws/sg st "left" -9999) -9999)) (not (fx= (ws/sg st "right" -9999) -9999))))))
            (cw (cond (abs-stf? (ws/clampi (fx+ (wp/measure (env-fonts env) (ws/slot-of st) (ws/sty-fs st) (ws/trim (ws/text-of nd))) 8) 24 (ws/imax 24 avail1)))
                      (hb (wgt/content-w st avail1)) (t (ws/imax 0 avail1))))
            (bw (if hb (ws/sg st "bw" 0) 0)) (pl (if hb (ws/sg st "pl" 0) 0))
@@ -763,7 +763,7 @@
       (cond
         ((equal tg "hr") (cons acc iy))
         ((equal tg "details") (lay-details env2 nd st ix iy cw acc))
-        ((ws/tag-in? "|img|svg|canvas|select|progress|meter|" tg)
+        ((ws/media-tag? tg)
          (let ((wa (widget-atom env1 nd st cw)))
            (if (null wa) (cons acc iy) (cons (emit-widget wa ix iy (ws/sty-op st) acc) (fx+ iy (atom-h wa))))))
         ((and (fx= disp 3) (fx= (ws/sg st "fdir" 0) 0)) (lay-flex env2 nd st ix iy cw acc))
@@ -776,7 +776,7 @@
         (if (null g) (cons acc y)
           (let* ((n0 (acc-n acc)) (my0 (acc-maxy acc)) (st (blockgeom-st g)) (env1 (blockgeom-env1 g)) (tg (blockgeom-tg g))
                  (cr (if (and (wgt/special-block? tg (blockgeom-disp g) st)
-                              (or (fx< (env-ldepth env) 36) (equal tg "hr") (ws/tag-in? "|img|svg|canvas|select|progress|meter|" tg)))
+                              (or (fx< (env-ldepth env) 36) (equal tg "hr") (ws/media-tag? tg)))
                        (lay-block-special g nd acc)
                        (lay-flow env1 (child-items env1 (wrap-pseudo-kids env1 nd) st nil 0) st (blockgeom-ix g) (blockgeom-iy g) (blockgeom-cw g) acc nil 0))))
             (lay-block-finish env g cr n0 my0 y))))))
@@ -845,7 +845,7 @@
       (ws/imin cap (fx+ (fx+ mh padh) (cond ((fx>= w 0) w)
                                     ((wgt/intr-full? nd) cap)
                                     (t (let ((tx (ws/text-of-cap nd 120)))
-                                         (if (fx= (len tx) 0) 0 (fx+ (cond ((ws/tag-in? "|ul|ol|" (lh/legacynode-tag nd)) (fx* (ws/imin (len kids) 32) 28)) ((wgt/has-complex-child? kids) 24) (t 4)) (wp/measure (env-fonts env) (ws/slot-of st) (ws/sty-fs st) tx))))))))))
+                                         (if (fx= (len tx) 0) 0 (fx+ (cond ((let ((lt (lh/legacynode-tag nd))) (or (equal lt "ul") (equal lt "ol"))) (fx* (ws/imin (len kids) 32) 28)) ((wgt/has-complex-child? kids) 24) (t 4)) (wp/measure (env-fonts env) (ws/slot-of st) (ws/sty-fs st) tx))))))))))
   ;; Height of an item laid out in width w (scratch layout, boxes discarded), margins included.
   (def- item-h ((env Env) (it (pair lh/LegacyNode ws/Sty)) (w i64)) -> i64
     (let ((st (cdr it)))
@@ -1043,7 +1043,7 @@
            (css-all (if (fx= (len css-raw) 0) "" (w12/css-eval-media-sheets css-raw vw vh dark)))
            (sheet (if (fx= (len css-all) 0) (css/make-csssheet nil nil (map)) (css/css-parse-stylesheet-forgiving css-all vw dark lims)))
            (has-rs (not (null (css/csssheet-rules sheet))))
-           (buckets (if has-rs (ws/bucketize-rules (css/csssheet-rules sheet)) (ws/empty-rulebuckets)))
+           (buckets (if has-rs (ws/bucketize-rules-doc (css/csssheet-rules sheet) hdoc lims) (ws/empty-rulebuckets)))
            (pol (u/make-urlpolicy t nil nil 524288))
            (base (match (u/sec-url-parse (ws/trim base-url) pol) ((res/Ok su) su) ((res/Err _) nil)))
            (base-canon (if (null base) "" (u/safeurl-canonical base)))
