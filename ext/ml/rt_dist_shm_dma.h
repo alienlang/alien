@@ -38,7 +38,9 @@
  * Included from alien_ml_rt.c after rt_cuda_fsdp_overlap.h. */
 
 #include <sys/mman.h>
+#if defined(__linux__)
 #include <sys/syscall.h>
+#endif
 #include <fcntl.h>
 #include <sched.h>
 #if defined(__x86_64__) && (defined(__AVX512F__) || defined(__AVX2__))
@@ -902,7 +904,7 @@ static bool rt_dma_shm_create_sized(const char *name, size_t bytes, size_t preal
     struct stat sb;
     bool ok = (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode) && sb.st_uid == geteuid() &&
                (sb.st_mode & 0077) == 0 && ftruncate(fd, (off_t)bytes) == 0);
-    if (ok && prealloc_head > 0) ok = (posix_fallocate(fd, 0, (off_t)prealloc_head) == 0);
+    if (ok && prealloc_head > 0) ok = (rt_posix_fallocate(fd, 0, (off_t)prealloc_head) == 0);
     close(fd);
     if (!ok) {
         shm_unlink(name);
@@ -996,11 +998,11 @@ static bool rt_dma_setup(RtState *st, RtDistGroup *pg, RtDmaChan *c,
                 size_t ar_olen = (c->rank + 1 == c->W) ? (RT_DMA_RS_CHUNK - ar_ooff) : ar_sh;
                 rt_hr_numa_place(NULL, 0, c->node);
                 rt_hr_numa_mempolicy(c->node);
-                bool aok = posix_fallocate(fd, (off_t)ag_off, (off_t)ag_len) == 0 &&
-                           posix_fallocate(fd, (off_t)rs_in_off, (off_t)rs_in_len) == 0 &&
-                           posix_fallocate(fd, (off_t)rs_out_off, (off_t)rs_out_len) == 0;
+                bool aok = rt_posix_fallocate(fd, (off_t)ag_off, (off_t)ag_len) == 0 &&
+                           rt_posix_fallocate(fd, (off_t)rs_in_off, (off_t)rs_in_len) == 0 &&
+                           rt_posix_fallocate(fd, (off_t)rs_out_off, (off_t)rs_out_len) == 0;
                 for (unsigned j = 0; aok && j < RT_DMA_RS_DEPTH; ++j) {
-                    aok = posix_fallocate(fd, (off_t)(rt_dma_ar_out_off(c, j) + ar_ooff), (off_t)ar_olen) == 0;
+                    aok = rt_posix_fallocate(fd, (off_t)(rt_dma_ar_out_off(c, j) + ar_ooff), (off_t)ar_olen) == 0;
                 }
                 rt_hr_numa_mempolicy(-1);
                 if (aok) {
@@ -1692,9 +1694,9 @@ static bool rt_dma_cp_prepare(RtState *st, int pg_id, size_t kv_bytes, size_t dk
                 size_t dkv_acc_off = rt_dma_cp_dkv_acc_off(c, c->rank);
                 rt_hr_numa_place(NULL, 0, c->node);
                 rt_hr_numa_mempolicy(c->node);
-                bool aok = posix_fallocate(fd, (off_t)kv_off, (off_t)(2u * kv_st)) == 0 &&
-                           posix_fallocate(fd, (off_t)dkv_in_off, (off_t)(2u * dkv_st)) == 0 &&
-                           posix_fallocate(fd, (off_t)dkv_acc_off, (off_t)dkv_st) == 0;
+                bool aok = rt_posix_fallocate(fd, (off_t)kv_off, (off_t)(2u * kv_st)) == 0 &&
+                           rt_posix_fallocate(fd, (off_t)dkv_in_off, (off_t)(2u * dkv_st)) == 0 &&
+                           rt_posix_fallocate(fd, (off_t)dkv_acc_off, (off_t)dkv_st) == 0;
                 rt_hr_numa_mempolicy(-1);
                 if (aok) {
                     void *m = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -4934,8 +4936,8 @@ static bool rt_dma_cap_setup(RtState *st, RtDistGroup *pg, RtDmaCap *c,
             size_t zc_len = 2u * (size_t)RT_DMA_ZC_MAX;
             rt_hr_numa_place(NULL, 0, c->node);
             rt_hr_numa_mempolicy(c->node);
-            bool aok = (posix_fallocate(fd, (off_t)my_off, (off_t)my_len) == 0 &&
-                        posix_fallocate(fd, (off_t)zc_off, (off_t)zc_len) == 0);
+            bool aok = (rt_posix_fallocate(fd, (off_t)my_off, (off_t)my_len) == 0 &&
+                        rt_posix_fallocate(fd, (off_t)zc_off, (off_t)zc_len) == 0);
             rt_hr_numa_mempolicy(-1);
             if (aok) {
                 void *m = mmap(NULL, c->bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);

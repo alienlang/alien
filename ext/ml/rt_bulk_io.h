@@ -328,9 +328,10 @@ static void rt_bulk_arena_prealloc(const RtState *st, int fd, size_t *prealloc, 
 #endif
 }
 
+#if defined(__linux__) && defined(MFD_ALLOW_SEALING) && defined(F_ADD_SEALS)
 /* Best-effort THP hugepage hint for hosts with shmem_enabled=advise. */
 static void rt_bulk_arena_advise(const RtState *st, void *base) {
-#if defined(__linux__) && defined(MADV_HUGEPAGE)
+#if defined(MADV_HUGEPAGE)
     if (!st->is_cuda || !base) return;
     RtBulkStage *p = &rt_bulk_stage;
     if (!p->arena_prealloc) {
@@ -343,6 +344,7 @@ static void rt_bulk_arena_advise(const RtState *st, void *base) {
     (void)base;
 #endif
 }
+#endif
 
 /* A sealed memfd acts like tmpfs but cannot be resized through the peer's descriptor. On CUDA
  * daemons, pre-allocate 2 MiB tmpfs THP pages before sealing so DMA runs at PCIe line rate. */

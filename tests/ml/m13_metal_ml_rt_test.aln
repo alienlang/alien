@@ -144,7 +144,10 @@
                            "#define __APPLE__ 1\n#define __MACH__ 1\n#include <stddef.h>\n"
                            "void *memmem(const void *, size_t, const void *, size_t);\n"
                            "typedef struct { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; } Dl_info;\n"
-                           "int dladdr(const void *, Dl_info *);\n"))))
+                           "int dladdr(const void *, Dl_info *);\n"
+                           "#ifndef RTLD_DEFAULT\n#define RTLD_DEFAULT ((void *)-2)\n#endif\n"
+                           "#include <fcntl.h>\n#include <sched.h>\n#include <sys/mman.h>\n"
+                           "#pragma GCC poison posix_fallocate sched_getaffinity sched_setaffinity memfd_create\n"))))
 
 ;; Writes the overlay files under root.
 (def- write-sim-files! ((root str) (fs (list (pair str str)))) -> bool !fs
