@@ -2159,11 +2159,39 @@
                       (not (xa-air-r2bs-dom-o1-p 0 4 tt)))))
     (and ok-ci ok-eb0 ok-fm ok-dom)))
 
-;; Regressions for `r3-sink-br-pure`, `r3-coal-i32-store`, and `r2bs` entry-block/pinned-op/fold-m/O(1)-dom guards.
+;; Verify `xa-air-opt-dom-span-bce-fn` never promotes `(idx | (hi - idx)) >= 0` to `0 <= idx <= hi` without `len - W` + bounded `idx`.
+(def- xa-air-opt-dsb-span-underflow-ok-p () -> bool
+  (let* ((mk-fn (lambda ((sar bool) (body str))
+                  (cat "(air-module m (func f ((v val ((kind u8-vec))) " (if sar "(raw i64)" "(idx i64)") " (hi i64)) -> (b1) (attrs loop-opt)"
+                       " (block e ((v val ((kind u8-vec))) " (if sar "(raw i64)" "(idx i64)") " (hi i64))"
+                       " (= (ln i64) (l.load (type i64) v (i 3)))"
+                       (if sar " (= (idx i64) (l.sar raw (i 3)))" "")
+                       " (= (h1 i64) (l.sub ln (i 16))) (= (d1 i64) (l.sub h1 idx)) (= (m1 i64) (l.or idx d1))"
+                       " (= (g1 b1) (l.ge m1 (i 0))) (br g1 ok no))"
+                       " (block ok () " body " (ret chk))"
+                       " (block no () (= (z b1) (l.eq (i 0) (i 1))) (ret z))))")))
+         (mk-nl (lambda ((body str))
+                  (cat "(air-module m (func f ((v val ((kind u8-vec))) (raw i64) (hi i64)) -> (b1) (attrs loop-opt)"
+                       " (block e ((v val ((kind u8-vec))) (raw i64) (hi i64))"
+                       " (= (ln i64) (l.load (type i64) v (i 3))) (= (idx i64) (l.sar raw (i 3)))"
+                       " (= (d1 i64) (l.sub hi idx)) (= (m1 i64) (l.or idx d1)) (= (g1 b1) (l.ge m1 (i 0))) (br g1 ok no))"
+                       " (block ok () " body " (ret chk))"
+                       " (block no () (= (z b1) (l.eq (i 0) (i 1))) (ret z))))")))
+         (folded (lambda ((txt str)) (fx>= (string-find (xa-air-dom-span-bce-text txt) "(l.eq (i 0) (i 0))" 0) 0)))
+         (o1 (not (funcall folded (funcall mk-fn nil "(= (chk b1) (l.ule idx ln))"))))
+         (o2 (funcall folded (funcall mk-fn t "(= (chk b1) (l.ule idx ln))")))
+         (o3 (not (funcall folded (funcall mk-fn nil "(= (h2 i64) (l.sub ln (i 8))) (= (d2 i64) (l.sub h2 idx)) (= (m2 i64) (l.or idx d2)) (= (chk b1) (l.ge m2 (i 0)))"))))
+         (o4 (funcall folded (funcall mk-fn t "(= (h2 i64) (l.sub ln (i 8))) (= (d2 i64) (l.sub h2 idx)) (= (m2 i64) (l.or idx d2)) (= (chk b1) (l.ge m2 (i 0)))")))
+         (o5 (not (funcall folded (funcall mk-nl "(= (chk b1) (l.le idx hi))"))))
+         (o6 (funcall folded (funcall mk-nl "(= (d2 i64) (l.sub hi idx)) (= (m2 i64) (l.or idx d2)) (= (chk b1) (l.ge m2 (i 0)))"))))
+    (and o1 o2 o3 o4 o5 o6)))
+
+;; Regressions for `r3-sink-br-pure`, `r3-coal-i32-store`, `r2bs`, and `dom-span-bce` signed-underflow guards.
 (def xa-air-opt-core-guards-selftest ()
   (xa-air-opt-licm-st-fails
     (list (xa-air-opt-licm-st-check (xa-air-opt-cg-sink-ok-p) "r3sb-entry0-arena-pinned-guards")
-          (xa-air-opt-licm-st-check (xa-air-opt-cg-ci32-r2bs-ok-p) "r3ci-loc-r2bs-eb0-foldm-o1dom-guards"))
+          (xa-air-opt-licm-st-check (xa-air-opt-cg-ci32-r2bs-ok-p) "r3ci-loc-r2bs-eb0-foldm-o1dom-guards")
+          (xa-air-opt-licm-st-check (xa-air-opt-dsb-span-underflow-ok-p) "dsb-span-underflow-guards"))
     nil))
 
 ;; Direct AIR-L text harness for `xa-air-opt-dom-stride-bce-fn`.

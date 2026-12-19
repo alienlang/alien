@@ -64,7 +64,19 @@
     "        (if (fx<= j lim)\n"
     "          (let (((v1 !u8-vec) (u8-vec-copy v (fx+ j 3) v 0 4)))\n"
     "            (dsb-neg-oob-off (if (fx= n 9999) (u8-vec-make 64 0) v1) w (fx- n 1) (fx+ acc sink)))\n"
-    "          -1))))\n"))
+    "          -1))))\n"
+    "  ;; Regression: signed i64 underflow in `(idx | (hi - idx)) >= 0` (`idx = max_fixnum`, `hi = -2`) must not fold `l.le`.\n"
+    "  (def- dsb-underflow-lp ((v !u8-vec) (p i64) (idx i64) (hi i64) (k i64) (acc i64)) -> i64\n"
+    "    (if (fx<= k 0) acc\n"
+    "      (let* ((n (u8-vec-len v)) (m (fxor idx (fx- hi idx))))\n"
+    "        (if (fx>= m 0)\n"
+    "          (let* (((v1 !u8-vec) (u8-vec-set v 0 (fxand p 255)))\n"
+    "                 (r (if (fx> k 1) (if (fx<= idx hi) (fx+ n 100) (fx+ n 200)) (fx+ n 300))))\n"
+    "            (dsb-underflow-lp v1 p idx hi (fx- k 1) (fx+ acc r)))\n"
+    "          (dsb-underflow-lp v p idx hi (fx- k 1) (fx+ acc (fx+ n 400)))))))\n"
+    "  (def run-dsb-underflow ((vlen i64) (p i64) (idx i64) (hi i64) (k i64)) -> i64\n"
+    "    (let (((v !u8-vec) (u8-vec-make vlen 0)))\n"
+    "      (if (fx<= p (u8-vec-len v)) (dsb-underflow-lp v p idx hi k 0) -1)))\n"))
 
 ;; Builds the adversarial IPA-UB, DSB, shift-factoring, R4 dead-param, and diamond-merge soundness cases.
 (def- guest-soundness-src () -> str
@@ -196,7 +208,8 @@
     "           (t-no1 (trapped-p (xa-try (lambda () (dsb-neg-oob-off (u8-vec-make sz64 42) (i32-vec-make 4 -4) n1 0)))))\n"
     "           (t-no2 (trapped-p (xa-try (lambda () (dsb-neg-oob-off (u8-vec-make sz64 42) (i32-vec-make 4 -10000000) n1 0)))))\n"
     "           (t-nop (fx= (dsb-neg-oob-off (u8-vec-make sz64 42) (i32-vec-make 4 4) n1 0) 11868309606246996))\n"
-    "           (t-neg (and t-nd1 (and t-nd2 (and t-ndp (and t-no1 (and t-no2 t-nop))))))\n"
+    "           (t-uf (fx= (run-dsb-underflow 16 0 1152921504606846975 -2 3) 748))\n"
+    "           (t-neg (and t-nd1 (and t-nd2 (and t-ndp (and t-no1 (and t-no2 (and t-nop t-uf)))))))\n"
     "           (err (fx+ (if t-gd 0 1) (fx+ (if t-er 0 2) (fx+ (if t-ew 0 4) (fx+ (if t-cl 0 8)\n"
     "                 (fx+ (if t-su 0 16) (fx+ (if t-mo 0 32) (fx+ (if t-sw 0 64) (fx+ (if t-r4 0 128)\n"
     "                 (fx+ (if t-dm 0 256) (fx+ (if t-wr 0 512) (fx+ (if t-u3 0 1024)\n"
@@ -488,13 +501,92 @@
       ((not (fx= (run-airl-probe st p (cat dir "/sf_gtok.airl") (sf-imm-fixture "(l.gt (i 100) xv)" t) nd nil "shl-factor positive control l.gt 100 failed to cancel") 0)) 1)
       (t 0))))
 
+;; Builds a dom-span BCE AIR-L fixture checking `l.ule idx ln` or `l.le idx h1` after `(idx | ((ln - 16) - idx)) >= 0`.
+(def- dsb-add-span-cmp-fixture ((sar-p bool) (cmp-inst str)) -> str
+  (cat
+    (dsb-idx-prologue sar-p)
+    "      (= (h1 i64) (l.sub ln (i 16)))\n"
+    "      (= (d1 i64) (l.sub h1 idx))\n"
+    "      (= (m1 i64) (l.or idx d1))\n"
+    "      (= (g1 b1) (l.ge m1 (i 0)))\n"
+    "      (br g1 b_ok b_no))\n"
+    "    (block b_ok ()\n"
+    "      " cmp-inst "\n"
+    "      (ret chk))\n"
+    "    (block b_no () (= (z b1) (l.eq (i 0) (i 1))) (ret z))))\n"))
+
+;; Builds a dom-span BCE AIR-L fixture checking non-len `hi` span mask `(idx | (hi - idx)) >= 0` with body `body-inst`.
+(def- dsb-nonlen-span-fixture ((sar-p bool) (body-inst str)) -> str
+  (let ((par (if sar-p "(raw i64) (hi i64)" "(idx i64) (hi i64)"))
+        (sar (if sar-p "      (= (idx i64) (l.sar raw (i 3)))\n" "")))
+    (cat
+      "(air-module m_dsb\n"
+      "  (func f ((v val ((kind u8-vec))) " par ") -> (b1)\n"
+      "    (attrs loop-opt)\n"
+      "    (block entry ((v val ((kind u8-vec))) " par ")\n"
+      "      (= (ln i64) (l.load (type i64) v (i 3)))\n"
+      sar
+      "      (= (d1 i64) (l.sub hi idx))\n"
+      "      (= (m1 i64) (l.or idx d1))\n"
+      "      (= (g1 b1) (l.ge m1 (i 0)))\n"
+      "      (br g1 b_ok b_no))\n"
+      "    (block b_ok ()\n"
+      body-inst
+      "      (ret chk))\n"
+      "    (block b_no () (= (z b1) (l.eq (i 0) (i 1))) (ret z))))\n")))
+
+;; Builds a double-mask `(m1 | m2) >= 0` dom-span BCE fixture for `sp1`/`sp2` edge propagation and rewrite checks.
+(def- dsb-dbl-span-fixture ((sar-p bool) (body-inst str)) -> str
+  (let ((par (if sar-p "(r1 i64) (r2 i64) (hi i64)" "(i1 i64) (i2 i64) (hi i64)"))
+        (sar (if sar-p "      (= (i1 i64) (l.sar r1 (i 3)))\n      (= (i2 i64) (l.sar r2 (i 3)))\n" "")))
+    (cat
+      "(air-module m_dsb\n"
+      "  (func f ((v val ((kind u8-vec))) " par ") -> (b1)\n"
+      "    (attrs loop-opt)\n"
+      "    (block entry ((v val ((kind u8-vec))) " par ")\n"
+      "      (= (ln i64) (l.load (type i64) v (i 3)))\n"
+      sar
+      "      (= (h1 i64) (l.sub ln (i 16)))\n"
+      "      (= (d1 i64) (l.sub h1 i1))\n"
+      "      (= (m1 i64) (l.or i1 d1))\n"
+      "      (= (d2 i64) (l.sub h1 i2))\n"
+      "      (= (m2 i64) (l.or i2 d2))\n"
+      "      (= (mb i64) (l.or m1 m2))\n"
+      "      (= (g1 b1) (l.ge mb (i 0)))\n"
+      "      (br g1 b_ok b_no))\n"
+      "    (block b_ok ()\n"
+      body-inst
+      "      (ret chk))\n"
+      "    (block b_no () (= (z b1) (l.eq (i 0) (i 1))) (ret z))))\n")))
+
 ;; Verifies dom-span BCE `"@"` and `ub|` positive precision removal and exact boundary soundness across all span/ub sites.
 (def- check-dsb-probes ((st str) (dir str)) -> i64 (!fs !exec !io)
-  (let ((p "xa-air-dom-span-bce-text") (nd "(l.eq (i 0) (i 0))"))
+  (let ((p "xa-air-dom-span-bce-text") (nd "(l.eq (i 0) (i 0))")
+        (nl-same "      (= (d2 i64) (l.sub hi idx))\n      (= (m2 i64) (l.or idx d2))\n      (= (chk b1) (l.ge m2 (i 0)))\n")
+        (nl-dbl1 (cat "      (= (d2 i64) (l.sub hi idx))\n      (= (m2 i64) (l.or idx d2))\n"
+                      "      (= (d3 i64) (l.sub ln idx))\n      (= (m3 i64) (l.or idx d3))\n"
+                      "      (= (mb i64) (l.or m2 m3))\n      (= (chk b1) (l.ge mb (i 0)))\n"))
+        (nl-dbl2 (cat "      (= (d3 i64) (l.sub ln idx))\n      (= (m3 i64) (l.or idx d3))\n"
+                      "      (= (d2 i64) (l.sub hi idx))\n      (= (m2 i64) (l.or idx d2))\n"
+                      "      (= (mb i64) (l.or m3 m2))\n      (= (chk b1) (l.ge mb (i 0)))\n")))
     (cond
       ((not (fx= (run-airl-probe st p (cat dir "/dsb_as_pos.airl") (dsb-add-span-fixture nil "16") nd t "dom-span add-span lost positive BCE on valid >=0 index") 0)) 1)
       ((not (fx= (run-airl-probe st p (cat dir "/dsb_as_bnd.airl") (dsb-add-span-fixture nil "17") nd nil "dom-span add-span over-folded off-by-one width 17") 0)) 1)
       ((not (fx= (run-airl-probe st p (cat dir "/dsb_as_ub_bnd.airl") (dsb-add-span-fixture t "17") nd nil "dom-span add-span ub| over-folded off-by-one width 17") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_as_wk_neg.airl") (dsb-add-span-fixture nil "8") nd nil "dom-span add-span folded weaker len-8 mask on unbounded i64 idx") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_as_wk_pos.airl") (dsb-add-span-fixture t "8") nd t "dom-span add-span lost weaker len-8 mask on fit-m sar3 idx") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_ule_raw_neg.airl") (dsb-add-span-cmp-fixture nil "(= (chk b1) (l.ule idx ln))") nd nil "dom-span add-span folded l.ule idx ln on unbounded i64 idx") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_ule_sar_pos.airl") (dsb-add-span-cmp-fixture t "(= (chk b1) (l.ule idx ln))") nd t "dom-span add-span lost l.ule idx ln on fit-m sar3 idx") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_le_raw_neg.airl") (dsb-add-span-cmp-fixture nil "(= (chk b1) (l.le idx h1))") nd nil "dom-span add-span folded l.le idx h1 on unbounded i64 idx") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_le_sar_pos.airl") (dsb-add-span-cmp-fixture t "(= (chk b1) (l.le idx h1))") nd t "dom-span add-span lost l.le idx h1 on fit-m sar3 idx") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_nl_le_neg.airl") (dsb-nonlen-span-fixture t "      (= (chk b1) (l.le idx hi))\n") nd nil "dom-span add-span folded l.le on non-len hi") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_nl_mk_pos.airl") (dsb-nonlen-span-fixture nil nl-same) nd t "dom-span mask-proved lost identical non-len mask CSE") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_nl_d1_pos.airl") (dsb-nonlen-span-fixture nil nl-dbl1) "(l.ge m3 (i 0))" t "dom-span mask-proved lost double-mask p1 non-len simplification") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_nl_d2_pos.airl") (dsb-nonlen-span-fixture nil nl-dbl2) "(l.ge m3 (i 0))" t "dom-span mask-proved lost double-mask p2 non-len simplification") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_dbl_s1_pos.airl") (dsb-dbl-span-fixture t "      (= (chk b1) (l.ule i1 ln))\n") nd t "dom-span double-mask edge lost sp1 fit-m l.ule") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_dbl_s2_pos.airl") (dsb-dbl-span-fixture t "      (= (chk b1) (l.ule i2 ln))\n") nd t "dom-span double-mask edge lost sp2 fit-m l.ule") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_dbl_r1_neg.airl") (dsb-dbl-span-fixture nil "      (= (chk b1) (l.ule i1 ln))\n") nd nil "dom-span double-mask edge folded sp1 unbounded l.ule") 0)) 1)
+      ((not (fx= (run-airl-probe st p (cat dir "/dsb_dbl_r2_neg.airl") (dsb-dbl-span-fixture nil "      (= (chk b1) (l.ule i2 ln))\n") nd nil "dom-span double-mask edge folded sp2 unbounded l.ule") 0)) 1)
       ((not (fx= (run-airl-probe st p (cat dir "/dsb_ult_pos.airl") (dsb-ult-fixture nil "9") nd t "dom-span l.ult lost positive BCE on valid >=0 index") 0)) 1)
       ((not (fx= (run-airl-probe st p (cat dir "/dsb_ult_bnd.airl") (dsb-ult-fixture nil "10") nd nil "dom-span l.ult over-folded off-by-one width 10") 0)) 1)
       ((not (fx= (run-airl-probe st p (cat dir "/dsb_ult_ub_bnd.airl") (dsb-ult-fixture t "10") nd nil "dom-span l.ult ub| over-folded off-by-one width 10") 0)) 1)
