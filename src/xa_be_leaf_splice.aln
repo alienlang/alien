@@ -646,9 +646,10 @@
 (def- xa-be-leaf-sp-verify-caller (caller f bm rmap cseen nf)
   (let* ((cblks (xa-air-fn-blocks caller))
          (obm (xa-be-leaf-ub-blk-index cblks 0 (map)))
+         (sig (cons (xa-be-leaf-sp-val-tys caller) (xa-be-leaf-sp-ty-list (xa-air-fn-rets caller) nil)))
          (e0 (xa-air-blk-name (xa-air-v-blk-at cblks 0))))
-    (xa-be-leaf-sp-verify-cwalk (list e0) (put (map) e0 t) obm bm rmap cseen cseen (map) nf)))
-(def- xa-be-leaf-sp-verify-cwalk (wl vis obm bm rmap cseen exp urecs nf)
+    (xa-be-leaf-sp-verify-cwalk (list e0) (put (map) e0 t) obm bm rmap cseen cseen (map) nf sig)))
+(def- xa-be-leaf-sp-verify-cwalk (wl vis obm bm rmap cseen exp urecs nf sig)
   (if (null wl)
     (and (fx= (map-len urecs) (map-len rmap)) (fx= (map-len exp) nf))
     (let* ((bn (car wl)) (rest (cdr wl)))
@@ -658,12 +659,12 @@
           (if (not (equal (xa-air-blk-params sb) (xa-air-blk-params ob)))
             nil
             (let ((r (xa-be-leaf-sp-verify-blk-chain bn sb (xa-be-leaf-rw-insts-list ois 0 (xa-air-v-ninsts ois) nil)
-                       (xa-air-blk-term ob) bm rmap (put exp bn t) urecs)))
+                       (xa-air-blk-term ob) bm rmap (put exp bn t) urecs sig)))
               (if (eq r 'fail)
                 nil
                 (let ((enq (xa-be-leaf-sp-enq-names (nth 2 r) rest vis)))
-                  (xa-be-leaf-sp-verify-cwalk (car enq) (cdr enq) obm bm rmap cseen (nth 0 r) (nth 1 r) nf))))))))))
-(def- xa-be-leaf-sp-verify-blk-chain (cn cb ois otm bm rmap exp urecs)
+                  (xa-be-leaf-sp-verify-cwalk (car enq) (cdr enq) obm bm rmap cseen (nth 0 r) (nth 1 r) nf sig))))))))))
+(def- xa-be-leaf-sp-verify-blk-chain (cn cb ois otm bm rmap exp urecs sig)
   (let ((sp (xa-be-leaf-sp-split-call ois nil)))
     (if (not (null sp))
       (let* ((pre (nth 0 sp))
@@ -684,6 +685,7 @@
                (not (xa-air-w13b-dsts-match-p ds (xa-air-fn-rets (nth 1 rec))))
                (not (equal (xa-be-leaf-sp-callee-name as) (str (xa-air-fn-name (nth 1 rec)))))
                (not (equal (cdr as) (nth 3 rec)))
+               (not (xa-be-leaf-sp-args-match-p (cdr as) (xa-air-fn-params (nth 1 rec)) (car sig)))
                (null (nth 4 rec)))
            'fail)
           (t
@@ -695,7 +697,7 @@
                 (let ((jb (get bm cont)))
                   (if (not (equal (xa-air-blk-params jb) (xa-be-leaf-sp-dsts-params ds nil)))
                     'fail
-                    (xa-be-leaf-sp-verify-blk-chain cont jb post otm bm rmap (put exp cont t) urecs1)))))))))
+                    (xa-be-leaf-sp-verify-blk-chain cont jb post otm bm rmap (put exp cont t) urecs1 sig)))))))))
       (let ((oop (str (xa-air-term-op otm))))
         (cond
           ((not (xa-be-leaf-sp-insts-eq-p (xa-air-blk-insts cb) ois)) 'fail)
@@ -708,7 +710,10 @@
                 (if (equal (xa-be-leaf-sp-callee-name as) (nth 3 rec))
                   (list exp (put urecs cn t) nil) 'fail))
                ((and (null (nth 4 rec))
+                     (null (xa-air-v-get-attr (xa-air-term-attrs otm) "ret-guard"))
                      (equal (xa-be-leaf-sp-callee-name as) (str (xa-air-fn-name (nth 1 rec))))
+                     (equal (xa-be-leaf-sp-ty-list (xa-air-fn-rets (nth 1 rec)) nil) (cdr sig))
+                     (xa-be-leaf-sp-args-match-p (cdr as) (xa-air-fn-params (nth 1 rec)) (car sig))
                      (equal (cdr as) (nth 3 rec)))
                 (list exp (put urecs cn t) nil))
                (t 'fail))))
@@ -840,48 +845,48 @@
             (t (list 'cut i (cons (list 'call cn -1 bn cord) ss) (fx+ nb (get bm cn)) (fx+ ni (get im cn)) nil
                  (or hw (not (get rpm cn)))))))))))
 
-;; Collect all RO-PRE-clean call/tailcall sites of `fn` (`(key . weight)` list) and force-bail any `'bad` or
-;; bail-bearing-after-write site; returns `'fail` if a non-RO-PRE site calls a `'bad` callee.
-(def- xa-be-leaf-sp-bclose-sites (fn bidx rblks rtch rpm badm hbm bm im)
+;; Collect all RO-PRE-clean call/tailcall sites of `fn` (`(key . weight)` list) and force-bail any ineligible, `'bad`, or
+;; bail-bearing-after-write site; returns `'fail` if a non-RO-PRE site calls an ineligible/`'bad` callee.
+(def- xa-be-leaf-sp-bclose-sites (fn bidx rblks rtch rpm badm hbm bm im ctx)
   (xa-be-leaf-sp-bclose-blks (xa-air-fn-blocks fn) 0 (xa-air-v-nblks (xa-air-fn-blocks fn))
-    rblks rtch rpm badm hbm bm im (map) nil))
+    rblks rtch rpm badm hbm bm im ctx (map) nil))
 ;; Walk reachable blocks `blks[b..nb)` to force-bail ineligible RO-PRE sites and gather shrink candidates.
-(def- xa-be-leaf-sp-bclose-blks (blks b nb rblks rtch rpm badm hbm bm im bails cands)
+(def- xa-be-leaf-sp-bclose-blks (blks b nb rblks rtch rpm badm hbm bm im ctx bails cands)
   (cond
     ((fx>= b nb) (cons bails cands))
-    ((not (has rblks b)) (xa-be-leaf-sp-bclose-blks blks (fx+ b 1) nb rblks rtch rpm badm hbm bm im bails cands))
+    ((not (has rblks b)) (xa-be-leaf-sp-bclose-blks blks (fx+ b 1) nb rblks rtch rpm badm hbm bm im ctx bails cands))
     (t
      (let* ((blk (xa-air-v-blk-at blks b)) (bn (xa-air-blk-name blk)) (is (xa-air-blk-insts blk))
             (st (get rblks b)) (lim (if (eq st 'full) (xa-air-v-ninsts is) (fx+ (cdr st) 1)))
             (ro0 (not (has rtch b))) (cold-p (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold"))
-            (ir (xa-be-leaf-sp-bclose-is bn is 0 lim 0 ro0 cold-p rpm badm hbm bm im bails cands)))
+            (ir (xa-be-leaf-sp-bclose-is bn is 0 lim 0 ro0 cold-p rpm badm hbm bm im ctx bails cands)))
        (cond
          ((eq ir 'fail) 'fail)
          ((or (eq (nth 0 ir) 'cut) (not (eq st 'full)))
-          (xa-be-leaf-sp-bclose-blks blks (fx+ b 1) nb rblks rtch rpm badm hbm bm im (nth 1 ir) (nth 2 ir)))
+          (xa-be-leaf-sp-bclose-blks blks (fx+ b 1) nb rblks rtch rpm badm hbm bm im ctx (nth 1 ir) (nth 2 ir)))
          (t
           (let* ((ro1 (nth 0 ir)) (b1 (nth 1 ir)) (c1 (nth 2 ir))
                  (tm (xa-air-blk-term blk)) (op (str (xa-air-term-op tm))))
             (if (not (xa-be-leaf-sp-tcall-op-p op))
-              (xa-be-leaf-sp-bclose-blks blks (fx+ b 1) nb rblks rtch rpm badm hbm bm im b1 c1)
-              (let* ((cn (xa-be-leaf-sp-callee-name (xa-air-term-args tm)))
+              (xa-be-leaf-sp-bclose-blks blks (fx+ b 1) nb rblks rtch rpm badm hbm bm im ctx b1 c1)
+              (let* ((cn (xa-be-leaf-sp-tcall-callee tm (nth 0 ctx) (nth 1 ctx) (nth 2 ctx) (nth 3 ctx) (nth 4 ctx)))
                      (bad-p (or (null cn) (has badm cn) (not (has bm cn)) (and (not ro1) (get hbm cn)))))
                 (cond
                   ((and bad-p (not ro1)) 'fail)
-                  (bad-p (xa-be-leaf-sp-bclose-blks blks (fx+ b 1) nb rblks rtch rpm badm hbm bm im
+                  (bad-p (xa-be-leaf-sp-bclose-blks blks (fx+ b 1) nb rblks rtch rpm badm hbm bm im ctx
                            (put b1 (cons bn -1) t) c1))
                   (t
                    (let* ((w (fx+ (fx* (get bm cn) 8) (get im cn)))
                           (c2 (if (and ro1 (not (fx= b 0))) (cons (list (cons bn -1) (if cold-p (fx+ w 65536) w)) c1) c1)))
-                     (xa-be-leaf-sp-bclose-blks blks (fx+ b 1) nb rblks rtch rpm badm hbm bm im b1 c2)))))))))))))
-;; Scan instructions `is[i..lim)` tracking read-only prefix state `ro`, cutting bad RO-PRE calls or failing.
-(def- xa-be-leaf-sp-bclose-is (bn is i lim cord ro cold-p rpm badm hbm bm im bails cands)
+                     (xa-be-leaf-sp-bclose-blks blks (fx+ b 1) nb rblks rtch rpm badm hbm bm im ctx b1 c2)))))))))))))
+;; Scan instructions `is[i..lim)` tracking read-only prefix state `ro`, cutting bad/ineligible RO-PRE calls or failing.
+(def- xa-be-leaf-sp-bclose-is (bn is i lim cord ro cold-p rpm badm hbm bm im ctx bails cands)
   (if (fx>= i lim) (list ro bails cands)
     (let* ((ins (xa-air-v-inst-at is i)) (op (str (xa-air-inst-op ins))))
       (if (not (xa-be-leaf-sp-call-op-p op))
         (xa-be-leaf-sp-bclose-is bn is (fx+ i 1) lim cord (and ro (xa-be-leaf-sp-ro-pre-inst-p ins rpm))
-          cold-p rpm badm hbm bm im bails cands)
-        (let* ((cn (xa-be-leaf-sp-callee-name (xa-air-inst-args ins)))
+          cold-p rpm badm hbm bm im ctx bails cands)
+        (let* ((cn (xa-be-leaf-sp-call-callee ins (nth 0 ctx) (nth 1 ctx) (nth 3 ctx) (nth 4 ctx)))
                (bad-p (or (null cn) (has badm cn) (not (has bm cn)) (and (not ro) (get hbm cn)))))
           (cond
             ((and bad-p (not ro)) 'fail)
@@ -890,7 +895,7 @@
              (let* ((w (fx+ (fx* (get bm cn) 8) (get im cn)))
                     (c1 (if ro (cons (list (cons bn cord) (if cold-p (fx+ w 65536) w)) cands) cands)))
                (xa-be-leaf-sp-bclose-is bn is (fx+ i 1) lim (fx+ cord 1) (and ro (get rpm cn))
-                 cold-p rpm badm hbm bm im bails c1)))))))))
+                 cold-p rpm badm hbm bm im ctx bails c1)))))))))
 
 ;; Pick the highest-weight unused RO-PRE bailout candidate from `cands` not in `bails` or `skip`.
 (def- xa-be-leaf-sp-pick-cand (cands bails skip best bw)
@@ -929,7 +934,7 @@
             (st (get rblks b)) (lim (if (eq st 'full) (xa-air-v-ninsts is) (cdr st)))
             (tm (xa-air-blk-term blk)) (op (str (xa-air-term-op tm))))
        (if (and (xa-be-leaf-sp-is-ro-pre-p is 0 lim rpm)
-                (or (not (xa-be-leaf-sp-tcall-op-p op)) (has bails (cons bn -1))
+                (or (not (eq st 'full)) (not (xa-be-leaf-sp-tcall-op-p op)) (has bails (cons bn -1))
                     (get rpm (xa-be-leaf-sp-callee-name (xa-air-term-args tm)))))
          (xa-be-leaf-sp-fn-ro-pure-blks blks (fx+ b 1) nb rblks bails rpm)
          nil)))))
@@ -938,10 +943,11 @@
   (cond ((null ss) nil) ((get hbm (nth 1 (car ss))) t) (t (xa-be-leaf-sp-sites-have-bail-p (cdr ss) hbm))))
 
 ;; Close finished bail-aware DFS frame `fr`: classify forced/oversize RO-PRE bails under `(max-b, max-i)`.
-(def- xa-be-leaf-sp-bclose (fr badm bm im rm rpm hbm bails-m rblks-m topo max-b max-i)
+(def- xa-be-leaf-sp-bclose (fr fm rc re badm bm im rm rpm hbm bails-m rblks-m topo max-b max-i)
   (let* ((nm (vec-ref fr 0)) (fn (vec-ref fr 1)) (bidx (vec-ref fr 3)) (rblks0 (vec-ref fr 8))
+         (ctx (list fm (vec-ref fr 4) (vec-ref fr 5) rc re))
          (rtch (xa-be-leaf-sp-fn-ro-tch fn rpm rblks0))
-         (cs (xa-be-leaf-sp-bclose-sites fn bidx rblks0 rtch rpm badm hbm bm im)))
+         (cs (xa-be-leaf-sp-bclose-sites fn bidx rblks0 rtch rpm badm hbm bm im ctx)))
     (if (eq cs 'fail)
       (list (put badm nm t) bm im rm rpm hbm bails-m rblks-m topo)
       (let* ((b0 (car cs)) (cands (cdr cs))
@@ -976,7 +982,7 @@
       (cond
         ((null cb)
          (if (null work)
-           (let ((cl (xa-be-leaf-sp-bclose fr badm bm im rm rpm hbm bails-m rblks-m topo max-b max-i)))
+           (let ((cl (xa-be-leaf-sp-bclose fr fm rc re badm bm im rm rpm hbm bails-m rblks-m topo max-b max-i)))
              (xa-be-leaf-sp-bdfs rest fm rc re (del grey nm) (put done nm t)
                (nth 0 cl) (nth 1 cl) (nth 2 cl) (nth 3 cl) (nth 4 cl) (nth 5 cl) (nth 6 cl) (nth 7 cl) (nth 8 cl) max-b max-i))
            (xa-be-leaf-sp-bdfs (cons (xa-be-leaf-sp-fr-set fr (cdr work) seen rblks sites mr (car work) 0) rest)
@@ -2228,7 +2234,9 @@
                       (eq (xa-air-v-op-tag (nth 0 hta)) 'var) (equal (xa-air-v-op-arg1 (nth 0 hta)) cdst)))
           nil
           (let* ((bref (if le-p (nth 1 hta) (nth 2 hta))) (bn (nth 1 bref))
-                 (bbi (if (and (null (nth 2 bref)) (not (equal bn hn)) (has pcnt bn) (fx= (get pcnt bn) 1) (has bidx bn))
+                 (eref (if le-p (nth 2 hta) (nth 1 hta))) (en (nth 1 eref))
+                 (bbi (if (and (null (nth 2 bref)) (not (equal bn hn)) (not (equal en hn))
+                               (has pcnt hn) (fx>= (get pcnt hn) 2) (has pcnt bn) (fx= (get pcnt bn) 1) (has bidx bn))
                         (get bidx bn) -1))
                  (bblk (if (fx>= bbi 0) (vec-ref bs bbi) nil))
                  (bis (if bblk (xa-air-blk-insts bblk) nil)) (nbi (if bis (vec-len bis) 0))
@@ -2357,11 +2365,21 @@
             (xa-air-mk-i0 "v.store" (list (xa-air-top vty) (xa-air-vop dp) (xa-air-vop qb) (xa-air-vop vb)))
             (xa-air-mk-i0 "v.store" (list (xa-air-top vty) (xa-air-vop dp) (xa-air-vop qc) (xa-air-vop vb)))))))
 
-;; Pick a fresh prefix `_lvm<k>` disjoint from existing block and SSA names.
-(def- xa-be-leaf-vm-fresh (bidx valtbl k)
-  (let ((pfx (cat "_lvm" (str k))))
-    (if (or (has bidx (cat pfx "_ck")) (has valtbl (cat pfx "_i0")))
-      (xa-be-leaf-vm-fresh bidx valtbl (fx+ k 1)) pfx)))
+;; Collect occupied `_lvm<k>_` prefix heads from `ks` into map `acc` in O(|ks|).
+(def- xa-be-leaf-vm-used-ks (ks acc)
+  (if (null ks) acc
+    (let ((nm (car ks)))
+      (if (and (stringp nm) (fx>= (len nm) 6) (string-eq-at nm 0 "_lvm"))
+        (let ((u (string-find nm "_" 4)))
+          (xa-be-leaf-vm-used-ks (cdr ks) (if (fx> u 4) (put acc (sub nm 0 (fx+ u 1)) t) acc)))
+        (xa-be-leaf-vm-used-ks (cdr ks) acc)))))
+;; Build the O(1) lookup set of occupied `_lvm<k>_` prefixes across `bidx` and `valtbl`.
+(def- xa-be-leaf-vm-used (bidx valtbl)
+  (xa-be-leaf-vm-used-ks (map-keys bidx) (xa-be-leaf-vm-used-ks (map-keys valtbl) (map))))
+;; Pick the first unused `_lvm<k>_` prefix starting at `k` against `used`, returning `(pfx . next-k)`.
+(def- xa-be-leaf-vm-fresh (used k)
+  (let ((pfx (cat "_lvm" (str k) "_")))
+    (if (has used pfx) (xa-be-leaf-vm-fresh used (fx+ k 1)) (cons pfx (fx+ k 1)))))
 
 ;; Build compact 1x-width fallback vector tier (`w=32` AVX2) to keep leaf MIR well under the 2048-inst cap.
 (def- xa-be-leaf-vm-tier1 (pfx tag vty w dp sp val-op qend hn)
@@ -2389,13 +2407,12 @@
     (list b-pre b-lp1 b-tl b-ov b-ex)))
 
 ;; Rewrite one matched 8-byte fill/copy loop `m` in `lfn` to dispatch AVX-512 (256B/iter) -> AVX2 (32B/iter) -> scalar.
-(def- xa-be-leaf-vm-apply (lfn bs bidx p2i m k)
+(def- xa-be-leaf-vm-apply (lfn bs p2i m pfx)
   (let* ((hn (nth 0 m)) (bn (nth 1 m)) (lt-p (nth 2 m)) (lim-op (nth 3 m)) (dp (nth 4 m)) (sp (nth 5 m)) (val-op (nth 6 m))
-         (pfx (xa-be-leaf-vm-fresh bidx (xa-air-fn-valtbl lfn) k))
-         (vchk (cat pfx "_ck")) (vchk1 (cat pfx "_c1")) (vchk2 (cat pfx "_c2")) (vchk3 (cat pfx "_c3"))
-         (v5chk (cat pfx "_h5")) (v5sz (cat pfx "_s5")) (v2chk (cat pfx "_h2"))
-         (p0 (cat pfx "_i0")) (ci0 (cat pfx "_z0")) (d24 (cat pfx "_d2")) (c24 (cat pfx "_u2"))
-         (lp8 (cat pfx "_lp")) (qend (cat pfx "_qe")) (h5 (cat pfx "_f5")) (c64 (cat pfx "_g6")) (h2 (cat pfx "_f2"))
+         (vchk (cat pfx "ck")) (vchk1 (cat pfx "c1")) (vchk2 (cat pfx "c2")) (vchk3 (cat pfx "c3"))
+         (v5chk (cat pfx "h5")) (v5sz (cat pfx "s5")) (v2chk (cat pfx "h2"))
+         (p0 (cat pfx "i0")) (ci0 (cat pfx "z0")) (d24 (cat pfx "d2")) (c24 (cat pfx "u2"))
+         (lp8 (cat pfx "lp")) (qend (cat pfx "qe")) (h5 (cat pfx "f5")) (c64 (cat pfx "g6")) (h2 (cat pfx "f2"))
          (min-lim (if lt-p 25 24)) (add-k (if lt-p 7 8))
          (sc-ref (xa-air-bref hn (list (xa-air-vop p0))))
          (b-chk (xa-air-mk-blkl vchk (list (list p0 "i64"))
@@ -2407,7 +2424,7 @@
                    (xa-air-mk-br c24 (xa-air-bref0 vchk2) sc-ref) nil))
          (b-chk2-l
            (if sp
-             (let ((df1 (cat pfx "_df1")) (dj1 (cat pfx "_dj1")) (df2 (cat pfx "_df2")) (dj2 (cat pfx "_dj2"))
+             (let ((df1 (cat pfx "df1")) (dj1 (cat pfx "dj1")) (df2 (cat pfx "df2")) (dj2 (cat pfx "dj2"))
                    (dpi (xa-air-vop (get p2i dp))) (spi (xa-air-vop (get p2i sp))))
                (list (xa-air-mk-blkl vchk2 nil
                        (list (xa-air-mk-i2 lp8 "i64" "l.add" lim-op (xa-air-iop add-k))
@@ -2445,9 +2462,9 @@
   (if (or (xa-air-v-has-attr-p (xa-air-fn-attrs lfn) "no-loop-vec")
           (not (xa-be-leaf-fn-has-op-p lfn '("l.storex"))))
     lfn
-    (xa-be-leaf-vm-loop lfn (map) 0)))
+    (xa-be-leaf-vm-loop lfn (map) 0 0 nil)))
 ;; Iteratively discover and vectorize up to 16 scalar byte/u64 memory fill or copy loops in `lfn`.
-(def- xa-be-leaf-vm-loop (lfn done k)
+(def- xa-be-leaf-vm-loop (lfn done k nk used)
   (if (fx>= k 16) lfn
     (let* ((f0 (if (and (mapp (xa-air-fn-blkidx lfn)) (mapp (xa-air-fn-valtbl lfn))) lfn
                  (xa-air-opt-rebuild-fn lfn (xa-air-fn-blocks lfn))))
@@ -2458,7 +2475,11 @@
                (ucnt (xa-be-leaf-vm-ucnt bs 0 nb (map)))
                (m (xa-be-leaf-vm-find f0 bs bidx pcnt ucnt p2i done 1 nb)))
           (if (null m) lfn
-            (xa-be-leaf-vm-loop (xa-be-leaf-vm-apply f0 bs bidx p2i m k) (put done (nth 0 m) t) (fx+ k 1))))))))
+            (let* ((u0 (if (mapp used) used (xa-be-leaf-vm-used bidx (xa-air-fn-valtbl f0))))
+                   (fr (xa-be-leaf-vm-fresh u0 nk))
+                   (pfx (car fr)) (nk1 (cdr fr)))
+              (xa-be-leaf-vm-loop (xa-be-leaf-vm-apply f0 bs p2i m pfx)
+                (put done (nth 0 m) t) (fx+ k 1) nk1 (put u0 pfx t)))))))))
 ;; Find the first unvisited block in `bs[b..nb)` matching a vectorizable fill or copy loop pattern.
 (def- xa-be-leaf-vm-find (lfn bs bidx pcnt ucnt p2i done b nb)
   (if (fx>= b nb) nil
