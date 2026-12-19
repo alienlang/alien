@@ -399,31 +399,39 @@
     ((xa-typ-is-struct-p tm) (xa-mty-nom-may-p (sub tm 7 (len tm)) m cls cx))
     (t (equal cls (cat "K:" tm)))))
 
+;; Builds an O(1) key -> field-entry lookup map from field/summary list `fs` in O(N).
+(def- xa-mty-fmap (fs acc)
+  (if (null fs) acc (xa-mty-fmap (cdr fs) (put acc (car (car fs)) (car fs)))))
+
 ;; True when a record type member `tm` and a record member `m` are provably disjoint: a closed side lacks a key the
 ;; other requires, or a shared key carries two different singleton symbol types.
 (def- xa-mty-recs-disjoint-p (tm m cx)
   (let* ((a (xa-gtrec-flat tm (nth 0 cx)))
-         (b (xa-gtrec-flat m (nth 0 cx))))
-    (or (xa-mty-lacks-req-p (xa-gtrec-f-fields a) b) (xa-mty-lacks-req-p (xa-gtrec-f-fields b) a)
-        (xa-mty-sing-clash-p (xa-gtrec-f-fields a) (xa-gtrec-f-fields b) (nth 0 cx)))))
+         (b (xa-gtrec-flat m (nth 0 cx)))
+         (af (xa-gtrec-f-fields a))
+         (bf (xa-gtrec-f-fields b))
+         (am (xa-mty-fmap af (map)))
+         (bm (xa-mty-fmap bf (map))))
+    (or (and (null (xa-gtrec-f-open b)) (xa-mty-lacks-keys-p af bm t))
+        (and (null (xa-gtrec-f-open a)) (xa-mty-lacks-keys-p bf am t))
+        (xa-mty-sing-clash-m af bm (nth 0 cx)))))
 
-;; True when closed record view `fv` lacks a key that field list `fs` requires.
-(def- xa-mty-lacks-req-p (fs fv)
+;; True when field map `fm` lacks any key of `fs` (when `req-p` is true, checks required fields only).
+(def- xa-mty-lacks-keys-p (fs fm req-p)
   (cond
-    ((xa-gtrec-f-open fv) nil)
     ((null fs) nil)
-    ((and (nth 1 (car fs)) (null (xa-air-opt-bw-head-group (xa-gtrec-f-fields fv) (car (car fs))))) t)
-    (t (xa-mty-lacks-req-p (cdr fs) fv))))
+    ((and (or (not req-p) (nth 1 (car fs))) (null (has fm (car (car fs))))) t)
+    (t (xa-mty-lacks-keys-p (cdr fs) fm req-p))))
 
-;; True when some key of `as` and `bs` has two different singleton symbol types.
-(def- xa-mty-sing-clash-p (as bs subst)
+;; True when some key of `as` and field map `bm` has two different singleton symbol types.
+(def- xa-mty-sing-clash-m (as bm subst)
   (if (null as)
     nil
     (let* ((f (car as))
-           (g (xa-air-opt-bw-head-group bs (car f)))
+           (g (get bm (car f)))
            (x (xa-gtyp-deref (nth 2 f) subst))
            (y (if (null g) nil (xa-gtyp-deref (nth 2 g) subst))))
-      (if (and (xa-sym-lit-p x) (xa-sym-lit-p y) (not (equal x y))) t (xa-mty-sing-clash-p (cdr as) bs subst)))))
+      (if (and (xa-sym-lit-p x) (xa-sym-lit-p y) (not (equal x y))) t (xa-mty-sing-clash-m (cdr as) bm subst)))))
 
 ;; Predicate inclusion for one member `tm` of a pattern type against atom `(m . cls)`.
 (def- xa-mty-tm-may-p (tm m cls cx)
@@ -485,30 +493,24 @@
 
 ;; True when a record pattern summary (fields `fs`, closed flag) can never match record member `m`.
 (def- xa-mty-pat-rec-disjoint-p (closed fs m cx)
-  (let ((fv (xa-gtrec-flat m (nth 0 cx))))
-    (or (and closed (xa-mty-omits-req-p (xa-gtrec-f-fields fv) fs))
-        (xa-mty-pat-key-clash-p fs fv cx))))
-
-;; True when a closed pattern's field summaries `fs` omit a required key of record fields `rfs`.
-(def- xa-mty-omits-req-p (rfs fs)
-  (cond
-    ((null rfs) nil)
-    ((and (nth 1 (car rfs)) (null (assoc (car (car rfs)) fs))) t)
-    (t (xa-mty-omits-req-p (cdr rfs) fs))))
+  (let* ((fv (xa-gtrec-flat m (nth 0 cx)))
+         (rfs (xa-gtrec-f-fields fv)))
+    (or (and closed (xa-mty-lacks-keys-p rfs (xa-mty-fmap fs (map)) t))
+        (xa-mty-pat-key-clash-m fs (xa-mty-fmap rfs (map)) (xa-gtrec-f-open fv) cx))))
 
 ;; True when a required pattern key is missing from a closed record, or a singleton literal sub-pattern meets a
 ;; different singleton field type.
-(def- xa-mty-pat-key-clash-p (fs fv cx)
+(def- xa-mty-pat-key-clash-m (fs fm open-p cx)
   (if (null fs)
     nil
     (let* ((pf (car fs))
-           (rf (xa-air-opt-bw-head-group (xa-gtrec-f-fields fv) (car pf)))
+           (rf (get fm (car pf)))
            (sub (nth 2 pf))
            (ft (if (null rf) nil (xa-gtyp-deref (nth 2 rf) (nth 0 cx)))))
       (cond
-        ((and (null rf) (null (xa-gtrec-f-open fv)) (equal (nth 1 pf) "req")) t)
+        ((and (null rf) (null open-p) (equal (nth 1 pf) "req")) t)
         ((and (equal (car sub) "sym") (xa-sym-lit-p ft) (not (equal ft (cat "sym:" (nth 1 sub))))) t)
-        (t (xa-mty-pat-key-clash-p (cdr fs) fv cx))))))
+        (t (xa-mty-pat-key-clash-m (cdr fs) fm open-p cx))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Section 3: arm analysis
@@ -617,30 +619,23 @@
     ((xa-mty-tms-covers-p tms (nth (car (car atoms)) ms) (cdr (car atoms)) ex cx) (xa-mty-covers-atoms-p (cdr atoms) ms tms ex cx))
     (t nil)))
 
-;; True when every pattern field summary matches every value of record view `fv`.
-(def- xa-mty-rec-fields-ok-p (fs fv cx)
+;; True when every pattern field summary matches every value of record field map `fm` / `open-p`.
+(def- xa-mty-rec-fields-ok-m (fs fm open-p cx)
   (if (null fs)
     t
     (let* ((pf (car fs))
            (mode (nth 1 pf))
-           (rf (xa-air-opt-bw-head-group (xa-gtrec-f-fields fv) (car pf)))
+           (rf (get fm (car pf)))
            (ok (cond
                  ((null rf)
                   (or (equal mode "dflt")
                       (and (equal mode "opt")
-                           (or (equal (car (nth 2 pf)) "w") (and (equal (car (nth 2 pf)) "nil") (null (xa-gtrec-f-open fv)))))))
+                           (or (equal (car (nth 2 pf)) "w") (and (equal (car (nth 2 pf)) "nil") (null open-p))))))
                  ((nth 1 rf) (xa-mty-sub-ok-p (nth 2 pf) (nth 2 rf) cx))
                  ((equal mode "req") nil)
                  ((equal mode "dflt") t)
                  (t (and (equal (car (nth 2 pf)) "w") t)))))
-      (and ok (xa-mty-rec-fields-ok-p (cdr fs) fv cx)))))
-
-;; True when every key of record fields `rfs` is listed in pattern fields `fs`.
-(def- xa-mty-all-listed-p (rfs fs)
-  (cond
-    ((null rfs) t)
-    ((null (assoc (car (car rfs)) fs)) nil)
-    (t (xa-mty-all-listed-p (cdr rfs) fs))))
+      (and ok (xa-mty-rec-fields-ok-m (cdr fs) fm open-p cx)))))
 
 ;; Record pattern coverage: a closed pattern listing every key of a closed record, or an open pattern listing only
 ;; keys the record declares, with irrefutable (or the field's singleton) sub-patterns; `(record &open)` covers maps.
@@ -648,9 +643,11 @@
   (cond
     ((equal cls "MAP") (and (not closed) (null fs)))
     ((equal cls "R")
-     (let ((fv (xa-gtrec-flat m (nth 0 cx))))
-       (and (or (not closed) (and (null (xa-gtrec-f-open fv)) (xa-mty-all-listed-p (xa-gtrec-f-fields fv) fs)))
-            (xa-mty-rec-fields-ok-p fs fv cx))))
+     (let* ((fv (xa-gtrec-flat m (nth 0 cx)))
+            (rfs (xa-gtrec-f-fields fv))
+            (open-p (xa-gtrec-f-open fv)))
+       (and (or (not closed) (and (null open-p) (null (xa-mty-lacks-keys-p rfs (xa-mty-fmap fs (map)) nil))))
+            (xa-mty-rec-fields-ok-m fs (xa-mty-fmap rfs (map)) open-p cx))))
     (t nil)))
 
 ;; Atoms of `atoms` not covered by any summary of `sums`.
@@ -739,16 +736,23 @@
 ;; (`xa-mty-key-type`), so `(: r (record (:d DO)))` cannot read a forging `(tuple i64 UserId)`, a type parameter or a
 ;; newtype over `DO` under `:d` as a `DO`, exactly as `(record (:d (: d DO)))` cannot.
 (def- xa-mty-rec-fld-bad-p (tm m cx)
-  (xa-mty-rec-fld-loop (xa-gtrec-f-fields (xa-gtrec-flat tm (nth 0 cx))) m cx))
+  (let ((rmap (if (and (pairp m) (equal (car m) "g") (xa-gtrec-name-p (nth 1 m)))
+                (let ((fv (xa-gtrec-flat m (nth 0 cx))))
+                  (cons (xa-gtrec-f-open fv) (xa-mty-fmap (xa-gtrec-f-fields fv) (map))))
+                nil)))
+    (xa-mty-rec-fld-loop (xa-gtrec-f-fields (xa-gtrec-flat tm (nth 0 cx))) m rmap cx)))
 
-;; Worker of `xa-mty-rec-fld-bad-p` over the pattern's fields `(key required type)`.
-(def- xa-mty-rec-fld-loop (fs m cx)
+;; Worker of `xa-mty-rec-fld-bad-p` over the pattern's fields `(key required type)` using O(1) `rmap` when `m` is a record.
+(def- xa-mty-rec-fld-loop (fs m rmap cx)
   (cond
     ((null fs) nil)
-    ((let ((kt (xa-mty-key-type m (car (car fs)) cx)))
+    ((let ((kt (if (not (null rmap))
+                 (let ((rf (get (cdr rmap) (car (car fs)))))
+                   (cond ((not (null rf)) (nth 2 rf)) ((car rmap) (list "tp" "__xa_open_key")) (t 'none)))
+                 (xa-mty-key-type m (car (car fs)) cx))))
        (and (not (eq kt 'none)) (xa-mty-type-adm-bad-p (nth 2 (car fs)) kt cx)))
      t)
-    (t (xa-mty-rec-fld-loop (cdr fs) m cx))))
+    (t (xa-mty-rec-fld-loop (cdr fs) m rmap cx))))
 
 ;; Value type member `m` gives key `k` under a record test: a record's declared field type (`'none` when a closed one
 ;; lacks the key or `m` is a length-indexed vector, never a map), a typed map's value type, a rigid member itself, and
@@ -991,39 +995,28 @@
     ((and (pairp (car ms)) (equal (car (car ms)) "g") (xa-gtrec-name-p (nth 1 (car ms)))) (xa-mty-rec-members (cdr ms) (cons (car ms) acc)))
     (t (xa-mty-rec-members (cdr ms) acc))))
 
-;; Record pattern rules (rule 5) against a scrutinee with exactly one record member `r`: unknown keys and
-;; `:opt` on a required key.
-(def- xa-mty-chk-rec-single (fs r cx)
+;; Checks rule 5 over record pattern fields `fs` against prebuilt `fm`/`open-p`; checks unknown keys when `chk-unk`.
+(def- xa-mty-chk-rec-fields (fs fm open-p chk-unk r cx)
   (if (null fs)
     t
     (let* ((pf (car fs))
-           (fv (xa-gtrec-flat r (nth 0 cx)))
-           (rf (xa-air-opt-bw-head-group (xa-gtrec-f-fields fv) (car pf))))
+           (rf (get fm (car pf))))
       (cond
-        ((and (null rf) (null (xa-gtrec-f-open fv)))
+        ((and chk-unk (null rf) (null open-p))
          (xa-mty-err cx (cat "record pattern key " (cat (car pf) (cat " is not a key of " (xa-mty-fmt r cx))))))
         ((and (not (null rf)) (nth 1 rf) (not (equal (nth 1 pf) "req")))
          (xa-mty-err cx (cat "key " (cat (car pf) (cat " is required in " (cat (xa-mty-fmt r cx) "; drop :opt"))))))
-        (t (xa-mty-chk-rec-single (cdr fs) r cx))))))
+        (t (xa-mty-chk-rec-fields (cdr fs) fm open-p chk-unk r cx))))))
 
 ;; Rule 5 for a top-level record arm `i`.
 (def- xa-mty-chk-rec-arm (s pat i atoms ms st cx)
   (let ((rms (xa-mty-rec-members ms nil)))
-    (cond
-      ((and (pairp rms) (null (cdr rms)) (null (xa-mty-has-any-p atoms)) (equal (xa-list-len ms) 1))
-       (xa-mty-chk-rec-single (nth 2 s) (car rms) cx))
-      ((and (pairp rms) (null (cdr rms))) (xa-mty-chk-rec-opt-only (nth 2 s) (car rms) cx))
-      (t t))))
-
-;; `:opt` on a key the single record member requires.
-(def- xa-mty-chk-rec-opt-only (fs r cx)
-  (if (null fs)
-    t
-    (let* ((pf (car fs))
-           (rf (xa-air-opt-bw-head-group (xa-gtrec-f-fields (xa-gtrec-flat r (nth 0 cx))) (car pf))))
-      (if (and (not (null rf)) (nth 1 rf) (not (equal (nth 1 pf) "req")))
-        (xa-mty-err cx (cat "key " (cat (car pf) (cat " is required in " (cat (xa-mty-fmt r cx) "; drop :opt")))))
-        (xa-mty-chk-rec-opt-only (cdr fs) r cx)))))
+    (if (and (pairp rms) (null (cdr rms)))
+      (let* ((r (car rms))
+             (fv (xa-gtrec-flat r (nth 0 cx)))
+             (chk-unk (and (null (xa-mty-has-any-p atoms)) (equal (xa-list-len ms) 1))))
+        (xa-mty-chk-rec-fields (nth 2 s) (xa-mty-fmap (xa-gtrec-f-fields fv) (map)) (xa-gtrec-f-open fv) chk-unk r cx))
+      t)))
 
 ;; Reachability (rule 8) and the never-matching arm diagnostic (rule 5).
 (def- xa-mty-chk-reach (s pat i res atoms ms st cx)
@@ -1450,17 +1443,11 @@
 ;; the read (a closed record lacking the key under `req`/`dflt`, a member never a map); under `opt` such a record adds
 ;; `nil`, and an open record lacking the key is refused (`xa-mty-open-field`). A typed or inferred map gives its value
 ;; type; a member a map may hide in without one is `any` or refused.
+;; Field type of key `k` contributed by non-record member `m` (record members are dispatched via `xa-mty-member-field-m`).
 (def- xa-mty-member-field (m k mode cx)
   (cond
     ((null m) nil)
     ((equal m "__unk__") (if (equal mode "opt") (xa-gtyp-mk-opt "__unk__") "__unk__"))
-    ((and (pairp m) (equal (car m) "g") (xa-gtrec-name-p (nth 1 m)))
-     (let* ((fv (xa-gtrec-flat m (nth 0 cx)))
-            (rf (xa-air-opt-bw-head-group (xa-gtrec-f-fields fv) k)))
-       (cond
-         ((null rf) (cond ((xa-gtrec-f-open fv) (xa-mty-open-field m k cx)) ((equal mode "opt") "nil") (t 'none)))
-         ((and (equal mode "opt") (null (nth 1 rf))) (xa-gtyp-mk-opt (nth 2 rf)))
-         (t (nth 2 rf)))))
     ((and (pairp m) (xa-str-in (car m) "g" "m") (equal (nth 1 m) "map") (pairp (cdr (nth 2 m))))
      (let ((v (nth 1 (nth 2 m))))
        (cond
@@ -1521,15 +1508,35 @@
         " (a newtype is erased to its base representation; unwrap it with its accessor first)")))
     'none))
 
-;; Field types of the residual members (distinct indices) of a record position.
-(def- xa-mty-field-cands (atoms ms k mode cx seen acc)
+;; Single O(K) pass over `atoms` collecting distinct member indices (in order) and prebuilt `(open-p . field-map)` maps.
+(def- xa-mty-build-mfmaps (atoms ms subst seen idxs mfmaps)
   (if (null atoms)
-    (reverse acc)
+    (cons (reverse idxs) mfmaps)
     (let ((i (car (car atoms))))
-      (if (xa-air-dual-str-mem-p i seen)
-        (xa-mty-field-cands (cdr atoms) ms k mode cx seen acc)
-        (let ((ft (xa-mty-member-field (nth i ms) k mode cx)))
-          (xa-mty-field-cands (cdr atoms) ms k mode cx (cons i seen) (if (eq ft 'none) acc (cons ft acc))))))))
+      (if (has seen i)
+        (xa-mty-build-mfmaps (cdr atoms) ms subst seen idxs mfmaps)
+        (let ((m (nth i ms)))
+          (xa-mty-build-mfmaps (cdr atoms) ms subst (put seen i t) (cons i idxs)
+            (if (and (pairp m) (equal (car m) "g") (xa-gtrec-name-p (nth 1 m)))
+              (let ((fv (xa-gtrec-flat m subst)))
+                (put mfmaps i (cons (xa-gtrec-f-open fv) (xa-mty-fmap (xa-gtrec-f-fields fv) (map)))))
+              mfmaps)))))))
+
+;; Field types of the residual members (distinct indices `idxs`) using prebuilt `mfmaps` in O(1) per record member.
+(def- xa-mty-field-cands-m (idxs ms mfmaps k mode cx acc)
+  (if (null idxs)
+    (reverse acc)
+    (let* ((i (car idxs))
+           (m (nth i ms))
+           (rmap (get mfmaps i))
+           (ft (if (not (null rmap))
+                 (let ((rf (get (cdr rmap) k)))
+                   (cond
+                     ((null rf) (cond ((car rmap) (xa-mty-open-field m k cx)) ((equal mode "opt") "nil") (t 'none)))
+                     ((and (equal mode "opt") (null (nth 1 rf))) (xa-gtyp-mk-opt (nth 2 rf)))
+                     (t (nth 2 rf))))
+                 (xa-mty-member-field m k mode cx))))
+      (xa-mty-field-cands-m (cdr idxs) ms mfmaps k mode cx (if (eq ft 'none) acc (cons ft acc))))))
 
 ;; Residual atoms of `atoms` that may match the enclosing record pattern summary `rsum`.
 (def- xa-mty-filter-rec (atoms ms rsum cx acc)
@@ -1540,10 +1547,25 @@
         (if (xa-mty-sum-may-p rsum (nth (car a) ms) (cdr a) cx) (cons a acc) acc)))))
 
 ;; Rule 4 field type over every matching record, map and `any` member the position may hold; returns `(type . dyn)`.
+;; Caches `(idxs ms mfmaps)` in `subst` under `" "` for UV-free scrutinees so N-field matches stay O(N).
 (def- xa-mty-field-type (st k mode pri rsum cx)
-  (let* ((rs (xa-mty-residual st pri cx))
-         (atoms (if (null rsum) (car rs) (xa-mty-filter-rec (car rs) (cdr rs) rsum cx nil))))
-    (xa-mty-join-all (xa-mty-field-cands atoms (cdr rs) (str k) (string-downcase (str mode)) cx nil nil) nil (nth 3 cx))))
+  (let* ((subst (nth 0 cx))
+         (ce (xa-sb-get-val " " subst))
+         (ks (str k))
+         (ms0 (string-downcase (str mode))))
+    (if (and (not (null ce)) (eq (nth 0 ce) st) (eq (nth 1 ce) pri) (eq (nth 2 ce) rsum))
+      (xa-mty-join-all (xa-mty-field-cands-m (nth 3 ce) (nth 4 ce) (nth 5 ce) ks ms0 cx nil) nil (nth 3 cx))
+      (let* ((rs (xa-mty-residual st pri cx))
+             (atoms (if (null rsum) (car rs) (xa-mty-filter-rec (car rs) (cdr rs) rsum cx nil)))
+             (im (xa-mty-build-mfmaps atoms (cdr rs) subst (map) nil (map)))
+             (idxs (car im))
+             (mfmaps (cdr im))
+             (res (xa-mty-join-all (xa-mty-field-cands-m idxs (cdr rs) mfmaps ks ms0 cx nil) nil (nth 3 cx)))
+             (s1 (car (cdr res))))
+        (if (null (xa-gtyp-has-uv-ge-p (list st) 0 s1))
+          (cons (car res)
+            (cons (xa-avl-put " " (list st pri rsum idxs (cdr rs) mfmaps) s1) (cdr (cdr res))))
+          res)))))
 
 ;; Non-`nil` part of a type (for `__xa_nn`).
 (def- xa-mty-nonnil (t0 subst)
@@ -1691,3 +1713,18 @@
        (let* ((r (xa-mty-sync (nth 1 spec) env state dyn))
               (_a (xa-mty-analyze (car r) (nth 2 spec) (nth 3 spec) (xa-mty-cx state (cdr r)))))
          (xa-gtyp-eval e env kstk state (cdr r)))))))
+
+;; O(N + M) sorted-list merge of `fields` and `extra`, rejecting any duplicate row label.
+(def xa-gtrec-merge-sorted (as bs row acc)
+  (cond
+    ((null as) (xa-rev-prepend acc bs))
+    ((null bs) (xa-rev-prepend acc as))
+    ((equal (car (car as)) (car (car bs)))
+     (error (cat "Type error: row " (cat (xa-gtrec-row-name row) (cat " already lacks key " (car (car as)))))))
+    ((xa-rec-str-lt (car (car as)) (car (car bs)))
+     (xa-gtrec-merge-sorted (cdr as) bs row (cons (car as) acc)))
+    (t (xa-gtrec-merge-sorted as (cdr bs) row (cons (car bs) acc)))))
+
+;; Gathers fields from `seen` map in sorted key order `ks`.
+(def xa-rec-gather-fields (ks seen acc)
+  (if (null ks) (reverse acc) (xa-rec-gather-fields (cdr ks) seen (cons (get seen (car ks)) acc))))

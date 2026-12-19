@@ -161,7 +161,7 @@
                (args (cdr expr)))
           (cond
             ((null (symbolp hd)) (xa-mac-has-match-loop (xa-ffi-push-any expr rem)))
-            ((xa-str-in (str hd) "if-some" "when-some" "if-match" "when-match") t)
+            ((xa-str-in (str hd) "if-some" "when-some" "if-match" "when-match" "__xa_ref_nom_p") t)
             (t (case hd
               ((match bind recv-match par-let future ->> quasiquote unquote unquote-splicing) t)
               (quote (xa-mac-has-match-loop rem))

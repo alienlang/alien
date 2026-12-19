@@ -178,7 +178,8 @@
     (t (list "tp" (nth 1 d1)))))
 
 ;; Fallback join arm: try to unify each side into the other and keep the winner's bottom slots filled, or a closed
-;; union under `--strict-types` when a typed pid or rigid type parameter would otherwise erase to `any`.
+;; union under `--strict-types` when a typed pid, newtype, function type, or rigid type parameter would otherwise
+;; erase to `any`.
 (def- xa-gtyp-join-eval-fallback (d1 d2 subst dyn strict-p)
   (if (xa-gtyp-ja-wash-p d1 d2 subst)
     (cons nil dyn)
@@ -193,7 +194,10 @@
                            (or (xa-gtyp-type-has-typed-pid-p d1 subst) (xa-gtyp-type-has-typed-pid-p d2 subst)))
                       (xa-gtyp-strict-nt-split-p d1 d2 subst)
                       (and (xa-gtyp-subst-strict-p subst)
-                           (or (xa-gtyp-tp-closed-join-p d1) (xa-gtyp-tp-closed-join-p d2)
+                           (or (xa-gtyp-type-has-fn-p d1 subst)
+                               (xa-gtyp-type-has-fn-p d2 subst)
+                               (xa-gtyp-tp-closed-join-p d1)
+                               (xa-gtyp-tp-closed-join-p d2)
                                (and (xa-gtyp-type-has-tp-p d1 subst) (xa-gtyp-type-has-bare-pid-p d2 subst))
                                (and (xa-gtyp-type-has-tp-p d2 subst) (xa-gtyp-type-has-bare-pid-p d1 subst)))))
                 (xa-gtyp-mk-or-in (list (xa-gtyp-strip-vec-tp d1) (xa-gtyp-strip-vec-tp d2)) subst)

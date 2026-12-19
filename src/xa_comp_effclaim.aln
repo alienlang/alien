@@ -394,10 +394,14 @@
             (t (list "ja" rs))))))))
 
 ;; Joins two dereferenced branch/slot types when at least one is join-synthesized `("ja" ...)` and neither is explicit
-;; `any` (`("ea")`) or inferred `nil`: materializes the honest closed union when the other side owes a negative effect
-;; obligation, otherwise extends the join-synthesized provenance.
+;; `any` (`("ea")`) or inferred `nil`: materializes the honest closed union under `--strict-types` when either side
+;; carries a strict-kept type or when either side owes a negative effect obligation, otherwise extends `"ja"`.
 (def xa-gtyp-join-ja (d1 d2 subst)
   (cond
+    ((and (xa-gtyp-subst-strict-p subst)
+          (or (xa-gtyp-strict-any-keep-p (if (and (xa-gtyp-ja-p d1) (pairp (nth 1 d1))) (nth 1 d1) (list d1)) subst)
+              (xa-gtyp-strict-any-keep-p (if (and (xa-gtyp-ja-p d2) (pairp (nth 1 d2))) (nth 1 d2) (list d2)) subst)))
+     (xa-gtyp-mk-or-in (list d1 d2) subst))
     ((and (xa-gtyp-ja-p d1) (xa-gtyp-ja-p d2)) (xa-gtyp-mk-ja (list d1 d2)))
     ((or (xa-gtyp-eff-claim-neg-p d1 subst) (xa-gtyp-eff-claim-neg-p d2 subst))
      (xa-gtyp-mk-or-in (list d1 d2) subst))

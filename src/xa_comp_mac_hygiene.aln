@@ -798,7 +798,8 @@
 ;; True for a container annotation whose key and element types may carry refinement specs (`xa-ref-ctr-parts`): a
 ;; `list`, `vec`, `pvec` or `map` form, unique or length-indexed, whose head names no type the module sees.
 (def xa-mod-ctr-type-p (texpr env)
-  (and (not (null (xa-ref-ctr-parts texpr nil))) (null (xa-mod-type-arity (car texpr) env))))
+  (and (or (not (null (xa-ref-ctr-parts texpr nil))) (not (null (xa-ref-comp-kind texpr nil))))
+       (null (xa-mod-type-arity (car texpr) env))))
 
 ;; True for a container annotation (`xa-mod-ctr-type-p`) whose key or element types reach an inline refinement spec
 ;; (`xa-mod-rspec-kind` 2) through `(? T)` wrappers, inline record fields and nested containers, the leaves the element

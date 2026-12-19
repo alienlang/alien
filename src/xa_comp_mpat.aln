@@ -669,36 +669,34 @@
          (t (xa-mpat-nom-in-stbl-p hn stbl)))))
     (t nil)))
 
-;; Safe non-throwing parser of a `(record ...)` parameter raw type into `((kstr req rawT) ...)` for static field
-;; non-nil and presence proofs, returning `nil` on any non-record or malformed shape.
+;; Safe non-throwing parser of a `(record ...)` parameter raw type into an O(1) `kstr -> (kstr req rawT)` map for
+;; static field non-nil and presence proofs, returning `'bad` on any non-record or malformed shape.
 (def- xa-mpat-srt-fields-loop (items acc)
   (cond
-    ((null items) (reverse acc))
-    ((not (pairp items)) nil)
+    ((null items) acc)
+    ((not (pairp items)) 'bad)
     ((xa-rec-sym-is-p (car items) "&open")
      (if (or (null (cdr items)) (and (null (cdr (cdr items))) (symbolp (nth 1 items))))
-       (reverse acc)
-       nil))
+       acc
+       'bad))
     (t
      (let ((it (car items)))
        (if (and (pairp it) (xa-asm-proper-list-p it))
          (let ((kstr (xa-rec-kw-name (car it)))
                (n (xa-list-len it)))
            (cond
-             ((null kstr) nil)
-             ((equal n 2) (xa-mpat-srt-fields-loop (cdr items) (cons (list kstr t (nth 1 it)) acc)))
+             ((null kstr) 'bad)
+             ((equal n 2) (xa-mpat-srt-fields-loop (cdr items) (put acc kstr (list kstr t (nth 1 it)))))
              ((and (equal n 3) (xa-rec-sym-is-p (nth 1 it) ":opt"))
-              (xa-mpat-srt-fields-loop (cdr items) (cons (list kstr nil (nth 2 it)) acc)))
-             (t nil)))
-         nil)))))
+              (xa-mpat-srt-fields-loop (cdr items) (put acc kstr (list kstr nil (nth 2 it)))))
+             (t 'bad)))
+         'bad)))))
 
-;; Parses `srt` when it is a `(record ...)` / `(!record ...)` / `(&record ...)` type into `(ok . fields)`, else nil.
+;; Parses `srt` when it is a `(record ...)` / `(!record ...)` / `(&record ...)` type into `(ok . field-map)`, else nil.
 (def- xa-mpat-srt-rec (srt)
   (if (and (xa-rec-type-p srt) (xa-asm-proper-list-p srt))
-    (let ((fs (xa-mpat-srt-fields-loop (cdr srt) nil)))
-      (if (or (not (null fs)) (null (cdr srt)) (xa-rec-sym-is-p (car (cdr srt)) "&open"))
-        (cons t fs)
-        nil))
+    (let ((fm (xa-mpat-srt-fields-loop (cdr srt) (map))))
+      (if (eq fm 'bad) nil (cons t fm)))
     nil))
 
 ;; Decides presence-check kind for one record field: `'always` (statically present), `'skip` (sub-pattern rejects nil),
@@ -707,7 +705,7 @@
   (let* ((kstr (car f))
          (mode (nth 1 f))
          (rinfo (if top (nth 4 ctx) nil))
-         (rf (if (and (pairp rinfo) (not (null (cdr rinfo)))) (xa-air-opt-bw-head-group (cdr rinfo) kstr) nil))
+         (rf (if (and (pairp rinfo) (not (null (cdr rinfo)))) (get (cdr rinfo) kstr) nil))
          (fnn (and (not (null rf)) (xa-mpat-rawt-nonnil-p (nth 2 rf) (nth 3 ctx))))
          (freq (and fnn (nth 1 rf))))
     (cond
