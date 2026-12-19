@@ -2511,7 +2511,9 @@
            (nogc-rt (and (equal op "call.rt")
                          (or (xa-air-opt-l-dp-nogc-call-p op (xa-air-inst-attrs ins))
                              (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
-                                  (equal (str (xa-air-v-op-arg1 (car as))) "rt_w1d_vec_writable"))))))
+                                  (let ((rn (str (xa-air-v-op-arg1 (car as)))))
+                                    (or (equal rn "rt_w1d_vec_writable") (equal rn "rt_w1f_u8_copy_fast")
+                                        (equal rn "rt_x64_u8_copy_fast") (equal rn "rt_w1d_u8_move"))))))))
       (if (and is-call (not nogc-rt)) t (xa-air-uiv2-iv-gc-p iv (fx+ i 1) n)))))
 ;; Iterates `xa-air-uiv2-pick-params` to a fixpoint so partner-slot chains (p0 -> p1 -> p2) close cleanly.
 (def- xa-air-uiv2-pick-fix (bps (h i64) bn body-set all-ks blocks (nb i64) idom valtbl fn frefs cm (only-pos i64) inc-m)
