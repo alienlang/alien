@@ -2863,9 +2863,10 @@
 
 ;; True when individual export-c `d` qualifies for zero-frame pure-leaf lowering (heap-free, init-free `--wasm-no-eh`).
 (def xa-be-wasm-pure-leaf-exp-p (d mc)
-  (let* ((wlm (get mc "wleaf-map")) (wle (if (null wlm) nil (get wlm (xa-ffi-exp-c-sym d))))
+  (let* ((wlm (get mc "wleaf-map")) (csym (xa-ffi-exp-c-sym d)) (wle (if (null wlm) nil (get wlm csym)))
          (imps (get mc "imports")) (caps (get mc "caps")))
     (and (not (null wle)) (nth 4 wle) (xa-be-wasm-o mc "no-eh")
+         (or (not (eq (car wle) 'direct)) (not (null (get (get mc "fixret") csym))))
          (or (null imps) (fx= (map-len imps) 0)) (not (get mc "has-init"))
          (not (null caps)) (null (get caps "uses-heap")) (null (get caps "has-big"))
          (xa-be-wasm-exp-nogc-int-p d))))
