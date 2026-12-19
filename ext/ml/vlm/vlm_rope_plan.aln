@@ -60,10 +60,11 @@
           (check-bij-loop llm-h llm-w m (fx+ i 1))))))
 
   ;; Verify that for any bounded (grid_t, llm_h, llm_w), <= 4x4 NaViT window partitioning forms an exact bijection on [0, M).
+  ;; Bounds <= 4096 per axis guarantee grid_t * llm_h * llm_w <= 4096^3 << 2^62 (zero fixnum wrap) while admitting max 4096-slice video.
   (def verify-window-bijection ((grid-t i64) (llm-h i64) (llm-w i64)) -> i64
-    (if (or (fx<= grid-t 0) (fx> grid-t 64) (fx<= llm-h 0) (fx> llm-h 512) (fx<= llm-w 0) (fx> llm-w 512)) -1
+    (if (or (fx<= grid-t 0) (fx> grid-t 4096) (fx<= llm-h 0) (fx> llm-h 4096) (fx<= llm-w 0) (fx> llm-w 4096)) -1
       (let ((m (fx* grid-t (fx* llm-h llm-w))))
-        (if (fx= (check-bij-loop llm-h llm-w m 0) 1) m -1))))
+        (if (or (fx> m 4096) (not (fx= (check-bij-loop llm-h llm-w m 0) 1))) -1 m))))
 
   ;; Exact hardware IEEE-754 binary32 rounding via f32-vec (works for all normal/subnormal f64).
   (def- round-f64-to-f32 ((x f64)) -> f64
