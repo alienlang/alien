@@ -67,7 +67,7 @@ def main() -> None:
             require(raw_got.size == ref_np.size, f"SigLIP B={B} count mismatch: {raw_got.size} vs {ref_np.size}")
             cos, rel = metrics(ref_np, raw_got.reshape(ref_np.shape))
             print(f"[Gate N] SigLIP B={B:2d}: cos={cos:.6f} rel_l2={rel:.6f}")
-            require(cos >= 0.999, f"SigLIP B={B} cos={cos:.6f} < 0.999")
+            require(cos >= 0.9995 and rel <= 0.015, f"SigLIP B={B} parity fail: cos={cos:.6f} rel={rel:.6f}")
         del sm
         torch.cuda.empty_cache()
 
@@ -183,8 +183,9 @@ def main() -> None:
             f"[Gate N] Qwen2.5-VL-7B greedy decode:  len={len(got_toks)}/{len(ref_toks)} "
             f"common_prefix={prefix_len} teacher_forced={tf_match}/{len(got_toks)} ({tf_rate*100:.1f}%)"
         )
-        require(v_cos >= 0.995 and a_cos >= 0.998, f"ViT parity fail: 448={v_cos:.6f} 224={a_cos:.6f}")
-        require(l_cos >= 0.999 and l_kl <= 1e-2, f"Logit parity fail: cos={l_cos:.6f} KL={l_kl:.6e}")
+        require(v_cos >= 0.997 and v_rel <= 0.07 and a_cos >= 0.999 and a_rel <= 0.03,
+                f"ViT parity fail: 448={v_cos:.6f}/{v_rel:.6f} 224={a_cos:.6f}/{a_rel:.6f}")
+        require(l_cos >= 0.9995 and l_kl <= 1e-3, f"Logit parity fail: cos={l_cos:.6f} KL={l_kl:.6e}")
         # Require non-trivial decode replay (>= 16 tokens) and valid EOS termination if < 64
         require(len(ref_toks) >= 16, f"Reference fixture stopped too early ({len(ref_toks)} tokens) to test decode replay")
         require(len(got_toks) >= 16, f"AlienVLM decode stopped prematurely ({len(got_toks)} tokens vs ref {len(ref_toks)})")
