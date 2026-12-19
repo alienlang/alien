@@ -43,7 +43,9 @@
  * and fails with ERR_DIST_TIMEOUT. */
 
 #include <sys/mman.h>
+#if defined(__linux__)
 #include <sys/syscall.h>
+#endif
 #include <fcntl.h>
 #include <sched.h>
 #if defined(__x86_64__) && (defined(__AVX512F__) || defined(__AVX2__))
@@ -223,7 +225,7 @@ static int rt_hr_numa_node(RtState *st) {
 /* Sets/clears thread NUMA allocation policy so per-rank posix_fallocate allocates tmpfs backing pages on this GPU's
  * local NUMA node (MPOL_BIND=2, MPOL_DEFAULT=0). Best effort: failures change only page placement. */
 static void rt_hr_numa_mempolicy(int node) {
-#if defined(SYS_set_mempolicy)
+#if defined(__linux__) && defined(SYS_set_mempolicy)
     if (node >= 0 && node < 64) {
         unsigned long mask = 1ul << node;
         (void)syscall(SYS_set_mempolicy, 2 /* MPOL_BIND */, &mask, (unsigned long)(sizeof(mask) * 8));
@@ -256,7 +258,7 @@ static long rt_hr_capture_avail_cpus(void) {
 static void rt_hr_numa_place(void *p, size_t len, int node) {
     (void)rt_hr_capture_avail_cpus();
     if (node < 0 || node >= 64) return;
-#if defined(SYS_mbind)
+#if defined(__linux__) && defined(SYS_mbind)
     if (p && len > 0) {
         unsigned long mask = 1ul << node;
         (void)syscall(SYS_mbind, p, len, 2 /* MPOL_BIND */, &mask, (unsigned long)(sizeof(mask) * 8), 0u);
@@ -265,6 +267,7 @@ static void rt_hr_numa_place(void *p, size_t len, int node) {
     (void)p;
     (void)len;
 #endif
+#if defined(__linux__)
     char path[96], buf[512] = {0};
     snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/cpulist", node);
     FILE *f = fopen(path, "r");
@@ -299,6 +302,7 @@ static void rt_hr_numa_place(void *p, size_t len, int node) {
             (void)sched_setaffinity(0, sizeof(set), &set);
         }
     }
+#endif
 }
 
 /* One bounded NCCL all-gather of a 256 B record; the gathered records land in stage + RT_HR_REC * (W + 1). */
@@ -372,7 +376,7 @@ static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode
         if (fd >= 0) {
             c->linked = true;
             /* Size segment and pre-allocate the 4 KiB control page; each rank backs its own NUMA-local ranges below. */
-            if (ftruncate(fd, (off_t)c->bytes) == 0 && posix_fallocate(fd, 0, (off_t)RT_HR_CTL) == 0) {
+            if (ftruncate(fd, (off_t)c->bytes) == 0 && rt_posix_fallocate(fd, 0, (off_t)RT_HR_CTL) == 0) {
                 ok0 = true;
             }
             close(fd);
@@ -417,13 +421,13 @@ static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode
                  * AND any small /dev/shm returns ENOSPC cleanly before mmap/memset (zero SIGBUS). */
                 rt_hr_numa_place(NULL, 0, node);
                 rt_hr_numa_mempolicy(node);
-                bool aok = posix_fallocate(fd, (off_t)rt_hr_slot_off(c, c->rank, 0),
-                                           (off_t)((size_t)RT_HR_DEPTH * RT_HR_MAX_CHUNK)) == 0;
+                bool aok = rt_posix_fallocate(fd, (off_t)rt_hr_slot_off(c, c->rank, 0),
+                                              (off_t)((size_t)RT_HR_DEPTH * RT_HR_MAX_CHUNK)) == 0;
                 size_t osh = (RT_HR_MAX_CHUNK / (size_t)c->W) & ~(size_t)4095u;
                 size_t ooff = (size_t)c->rank * osh;
                 size_t olen = (c->rank + 1 == c->W) ? (RT_HR_MAX_CHUNK - ooff) : osh;
                 for (unsigned j = 0; aok && j < RT_HR_DEPTH; ++j) {
-                    aok = posix_fallocate(fd, (off_t)(rt_hr_out_off(c, j) + ooff), (off_t)olen) == 0;
+                    aok = rt_posix_fallocate(fd, (off_t)(rt_hr_out_off(c, j) + ooff), (off_t)olen) == 0;
                 }
                 rt_hr_numa_mempolicy(-1);
                 if (aok) {
