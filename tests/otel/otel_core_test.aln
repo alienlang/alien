@@ -205,7 +205,15 @@
                     (not (is-ok (ctx/otel-bundle-format (ctx/make-otelpropbundle c "" "k=1\r\nb=2"))))
                     (not (is-ok (ctx/otel-bundle-format (ctx/make-otelpropbundle c "a=1,a=2" ""))))
                     (not (is-ok (ctx/otel-bundle-format (ctx/make-otelpropbundle c "a=" ""))))
-                    (not (is-ok (ctx/otel-bundle-format (ctx/make-otelpropbundle c "A=1" ""))))))
+                    (not (is-ok (ctx/otel-bundle-format (ctx/make-otelpropbundle c "A=1" ""))))
+                    ;; W3C Baggage permits duplicate keys uniformly across 2/3/4+ members and >1023 B lengths
+                    (is-ok (ctx/otel-bundle-format (ctx/make-otelpropbundle c "" "x=1,x=2")))
+                    (is-ok (ctx/otel-bundle-format (ctx/make-otelpropbundle c "" "x=1,y=2,x=3")))
+                    (is-ok (ctx/otel-bundle-format (ctx/make-otelpropbundle c "" "a=1,b=2,c=3,a=4")))
+                    (is-ok (ctx/otel-bundle-format (ctx/make-otelpropbundle c "" (cat "a=" (rep-str "x" 1020 (strbuf-new 1020)) ",a=2"))))
+                    ;; Future-version traceparent with trailing '-' delimiter (W3C Trace Context Level 1 sec 3.2.4)
+                    (is-ok (ctx/otel-parse-traceparent "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-"))
+                    (is-ok (ctx/otel-traceparent-to-ctx "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-" t))))
               (_ nil))))))))
 
 ;; ---------------------------------------------------------------------------
@@ -990,6 +998,17 @@
                        (cat (pw/otel-pb-encode-span-field (at b1 2))
                          (cat (pw/otel-pb-encode-span-field (at b1 3))
                               (pw/otel-pb-encode-span-field (at b1 4))))))))
+         ;; Forced-slow oracle via dropped_attrs=1 sentinel ensures PbBatchCache matches pb-encode-trace-request-slow byte-for-byte.
+         (sp-slow-tail (pw/make-otelrawspan tid16 sid8 pid0 1 nil nil 1 0 "" "" "tail" u1 u2 1 0 0 (vec) (vec) (vec)))
+         (w1-slow-both (pw/otel-pb-encode-trace-request res0 sc0
+                         (vec (at b1 0) (at b1 1) (at b1 2) (at b1 3) (at b1 4) sp-slow-tail) schema))
+         (tail-field (pw/otel-pb-encode-span-field sp-slow-tail))
+         (w1-fast-plus-tail (pw/otel-pb-trace-env-wrap env
+                              (cat (pw/otel-pb-encode-span-field (at b1 0))
+                                (cat (pw/otel-pb-encode-span-field (at b1 1))
+                                  (cat (pw/otel-pb-encode-span-field (at b1 2))
+                                    (cat (pw/otel-pb-encode-span-field (at b1 3))
+                                      (cat (pw/otel-pb-encode-span-field (at b1 4)) tail-field)))))))
          ;; Batch 2: all-4-static OVStr match (-2 path) + type change to OVInt64 on same key k3.
          (b2 (vec (mk4 pid1 "congo=t61rcWkgMzE" "GET /api/v1/orders" 2 1 1 (pw/OVStr "static"))
                   (mk4 pid1 "congo=t61rcWkgMzE" "GET /api/v1/orders" 2 1 1 (pw/OVStr "static"))
@@ -999,13 +1018,21 @@
                    (cat (pw/otel-pb-encode-span-field (at b2 0))
                      (cat (pw/otel-pb-encode-span-field (at b2 1))
                           (pw/otel-pb-encode-span-field (at b2 2))))))
+         (w2-slow-both (pw/otel-pb-encode-trace-request res0 sc0
+                         (vec (at b2 0) (at b2 1) (at b2 2) sp-slow-tail) schema))
+         (w2-fast-plus-tail (pw/otel-pb-trace-env-wrap env
+                              (cat (pw/otel-pb-encode-span-field (at b2 0))
+                                (cat (pw/otel-pb-encode-span-field (at b2 1))
+                                  (cat (pw/otel-pb-encode-span-field (at b2 2)) tail-field)))))
          ;; Unmasked OtelU64 timestamp limb (bit 32 set on hi32) must match slow encoder's 32-bit mask.
          (sp-unmask (pw/make-otelrawspan tid16 sid8 pid1 1 t t 2 1 "" "congo=t61rcWkgMzE" "GET /api/v1/orders"
                       (pw/make-otelu64 4294967297 908722176) (pw/make-otelu64 4294967298 908972176) 0 0 0
                       (vec) (vec) (vec))))
     (and
       (chk "batch-cache-mixed-4attr-byte-parity" (equal w1-fast w1-ref))
+      (chk "batch-cache-mixed-4attr-forced-slow-oracle" (equal w1-slow-both w1-fast-plus-tail))
       (chk "batch-cache-all4-static-and-type-switch-parity" (equal w2-fast w2-ref))
+      (chk "batch-cache-all4-static-forced-slow-oracle" (equal w2-slow-both w2-fast-plus-tail))
       (chk "batch-cache-unmasked-ts-hi32-parity" (fast-matches-slow-span-p sp-unmask)))))
 
 ;; Entrypoint executing all Wave 1 Lane A pure lib/otel unit tests.
