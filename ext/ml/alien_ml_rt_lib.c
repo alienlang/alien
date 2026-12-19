@@ -14638,9 +14638,10 @@ static void st_bf16_prepack_parity(void) {
         free(scr2);
     }
     /* A prepack panel allocation failure (OOM) must fall back to the per-worker tile path with the same
-     * bits, not fail the GEMM: cap the workspace above the tile scratch but below the prepack panels. */
+     * bits, not fail the GEMM: cap the workspace above the tile scratch (<= 12.25 MiB at 16 threads)
+     * but below the packed B panel (16 MiB for N=4096, K=2048), and also cover the classic K=2049 path. */
     {
-        const int64_t M = 2048, N = 2048, K = 2048; /* multi-K, prepack-eligible, packed B > tile scratch */
+        const int64_t M = 512, N = 4096, K = 2048; /* direct-A eligible, packed B (16 MiB) > 16T tile scratch */
         const size_t tile_bytes = (size_t)rt_bf16_pool_workers(&rst->pool, RT_POOL_MAX_THREADS) *
                                   sizeof(RtBf16GemmScratch);
         const size_t pack_bytes = (size_t)N * (size_t)K * 2u;
@@ -14675,6 +14676,37 @@ static void st_bf16_prepack_parity(void) {
             st_check(rt_gemm_run(rst, DT_BF16, A, B, out, M, N, K, false, false) &&
                          memcmp(out, ref, (size_t)(M * N) * 2u) == 0,
                      "bf16 prepack OOM: prepacked path recovers once memory is available");
+        }
+        free(A); free(B); free(ref); free(out); free(scr);
+    }
+    /* Also cover OOM fallback on the classic prepack path (odd K=2049 -> pA + pB + accC). */
+    {
+        const int64_t M = 512, N = 2048, K = 2049;
+        const size_t tile_bytes = (size_t)rt_bf16_pool_workers(&rst->pool, RT_POOL_MAX_THREADS) *
+                                  sizeof(RtBf16GemmScratch);
+        uint16_t *A = (uint16_t *)malloc((size_t)(M * K) * 2u), *B = (uint16_t *)malloc((size_t)(K * N) * 2u);
+        uint16_t *ref = (uint16_t *)malloc((size_t)(M * N) * 2u), *out = (uint16_t *)malloc((size_t)(M * N) * 2u);
+        RtBf16GemmScratch *scr = (RtBf16GemmScratch *)aligned_alloc(64, sizeof(RtBf16GemmScratch));
+        st_check(A && B && ref && out && scr, "bf16 classic prepack OOM: alloc");
+        if (A && B && ref && out && scr) {
+            for (int64_t i = 0; i < M * K; ++i) {
+                seed = seed * 1664525u + 1013904223u;
+                A[i] = rt_f32_to_bf16(((float)((seed >> 9) & 4095u) - 2048.0f) / 512.0f);
+            }
+            for (int64_t i = 0; i < K * N; ++i) {
+                seed = seed * 1664525u + 1013904223u;
+                B[i] = rt_f32_to_bf16(((float)((seed >> 9) & 4095u) - 2048.0f) / 1024.0f);
+            }
+            rt_cpu_bf16_gemm_tile(A, B, ref, M, N, K, false, false, 0, M, 0, N, scr);
+            atomic_store(&g_rt_bf16_ws_fail_above, tile_bytes);
+            memset(out, 0xA5, (size_t)(M * N) * 2u);
+            st_check(rt_cpu_bf16_gemm_prepacked(rst, A, B, out, M, N, K, false, false, false, 8) == 0 &&
+                         atomic_load(&rst->bf16_ws_busy) == 0,
+                     "bf16 classic prepack OOM: reports not-taken and leaves workspace free");
+            st_check(rt_gemm_run(rst, DT_BF16, A, B, out, M, N, K, false, false) &&
+                         memcmp(out, ref, (size_t)(M * N) * 2u) == 0 && atomic_load(&rst->bf16_ws_busy) == 0,
+                     "bf16 classic prepack OOM: rt_gemm_run falls back to tile path bit-exactly");
+            atomic_store(&g_rt_bf16_ws_fail_above, (size_t)0);
         }
         free(A); free(B); free(ref); free(out); free(scr);
     }
@@ -14719,6 +14751,78 @@ static void st_bf16_ws_lifecycle(void) {
     free(wst);
 }
 
+static void st_lv_gemv_and_q4_vnni_parity(void) {
+    /* Verify rt_lv_gemv_rows_f32 matches M x rt_gemv_f32_nrange bit-for-bit across M=2..6,
+     * odd/non-multiple-of-32 K, N tails, and cancellation witnesses. */
+    const int64_t ks[] = {32, 37, 64, 99};
+    const int64_t ns[] = {4, 7, 34, 35};
+    uint32_t seed = 0x51A7F321u;
+    for (int64_t M = 2; M <= 6; ++M) {
+        for (size_t ki = 0; ki < sizeof(ks) / sizeof(ks[0]); ++ki) {
+            const int64_t K = ks[ki];
+            for (size_t ni = 0; ni < sizeof(ns) / sizeof(ns[0]); ++ni) {
+                const int64_t N = ns[ni];
+                float *A = (float *)malloc((size_t)(M * K) * sizeof(float));
+                float *B = (float *)malloc((size_t)(N * K) * sizeof(float));
+                float *ref = (float *)malloc((size_t)(M * N) * sizeof(float));
+                float *got = (float *)malloc((size_t)(M * N) * sizeof(float));
+                st_check(A && B && ref && got, "lv_gemv_rows alloc");
+                if (A && B && ref && got) {
+                    for (int64_t i = 0; i < M * K; ++i) {
+                        seed = seed * 1664525u + 1013904223u;
+                        A[i] = ((float)((seed >> 8) & 8191u) - 4096.0f) / 1024.0f;
+                    }
+                    for (int64_t i = 0; i < N * K; ++i) {
+                        seed = seed * 1664525u + 1013904223u;
+                        B[i] = ((float)((seed >> 8) & 8191u) - 4096.0f) / 1024.0f;
+                    }
+                    /* Inject cancellation witnesses on col 1 (horizontal) and tail col N-2 (n4 split). */
+                    for (int64_t r = 0; r < M; ++r) {
+                        A[r * K + 0] = 1.0f; A[r * K + 1] = 1.0f; A[r * K + 2] = 1.0f;
+                        if (K >= 33) { A[r * K + 16] = 1.0f; A[r * K + 32] = 1.0f; }
+                    }
+                    B[1 * K + 0] = 33554432.0f; B[1 * K + 1] = -33554432.0f; B[1 * K + 2] = 1.0f;
+                    if (N >= 34 && K >= 64) {
+                        B[32 * K + 0] = 33554432.0f; B[32 * K + 16] = 1.0f; B[32 * K + 32] = -33554432.0f;
+                    }
+                    for (int64_t r = 0; r < M; ++r)
+                        rt_gemv_f32_nrange(A + r * K, B, ref + r * N, N, K, true, 0, N);
+                    memset(got, 0xA5, (size_t)(M * N) * sizeof(float));
+                    rt_lv_gemv_rows_f32(A, B, got, M, N, K, 0, N);
+                    st_check(memcmp(ref, got, (size_t)(M * N) * sizeof(float)) == 0,
+                             "lv_gemv_rows_f32 bit-exact vs M x rt_gemv_f32_nrange");
+                }
+                free(A); free(B); free(ref); free(got);
+            }
+        }
+    }
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
+    /* Verify rt_ls_q4g32_quant_a_vnni rejects NaN (even paired with finite lane 16) and subnormal overflow. */
+    {
+        float a[128];
+        int8_t qe[64], qo[64];
+        float da[4];
+        int32_t gsum8[4];
+        memset(a, 0, sizeof(a));
+        a[0] = NAN; a[16] = 1.0f;
+        st_check(!rt_ls_q4g32_quant_a_vnni(a, 128, qe, qo, da, gsum8),
+                 "q4g32_quant_a_vnni rejects NaN in first 16 lanes paired with finite second 16");
+        memset(a, 0, sizeof(a));
+        a[16] = NAN; a[0] = 1.0f;
+        st_check(!rt_ls_q4g32_quant_a_vnni(a, 128, qe, qo, da, gsum8),
+                 "q4g32_quant_a_vnni rejects NaN in second 16 lanes");
+        memset(a, 0, sizeof(a));
+        a[0] = 1e-40f;
+        st_check(!rt_ls_q4g32_quant_a_vnni(a, 128, qe, qo, da, gsum8),
+                 "q4g32_quant_a_vnni rejects subnormal amax whose 127/amax overflows to +Inf");
+        memset(a, 0, sizeof(a));
+        a[0] = 1.0f; a[1] = -0.5f;
+        st_check(rt_ls_q4g32_quant_a_vnni(a, 128, qe, qo, da, gsum8),
+                 "q4g32_quant_a_vnni accepts normal finite activations");
+    }
+#endif
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--dlopen") == 0) return st_dlopen_host(argv[2]);
     st_check(alien_ml_ffi_abi_version() == RT_FFI_ABI_VERSION, "ABI version");
@@ -14729,6 +14833,7 @@ int main(int argc, char **argv) {
     st_large_batch();
     st_bmm_ex();
     st_bf16_prepack_parity();
+    st_lv_gemv_and_q4_vnni_parity();
     st_bf16_ws_lifecycle();
     st_check(rt_ffi_shampoo_selftest() == 0, "optimizer FFI selftest");
     const int64_t sizes[2] = {1024, 2 * 1024 * 1024}; /* a pooled 4 KiB class and an 8 MiB direct allocation */
