@@ -2716,8 +2716,9 @@
          (ok-vr1 (xa-be-wasm-st-vref1-nogc-checks))
          (ok-vp (xa-be-wasm-st-vpack-i64-checks))
          (ok-lc (xa-be-wasm-st-leaf-clone-checks))
+         (ok-sws (xa-be-wasm-st-sw-soundness-checks))
          (ok (and ok-ov ok-mh ok-pa ok-sh ok-bnd ok-lo ok-hi ok-sc
-                  ok-cfa ok-cfb ok-cfc ok-cfd ok-cfm1 ok-cfm2 ok-cfw ok-su ok-li ok-wc ok-hof ok-vsn ok-emi ok-med ok-vr1 ok-vp ok-lc)))
+                  ok-cfa ok-cfb ok-cfc ok-cfd ok-cfm1 ok-cfm2 ok-cfw ok-su ok-li ok-wc ok-hof ok-vsn ok-emi ok-med ok-vr1 ok-vp ok-lc ok-sws)))
     (if ok
       (progn
         (print (cat "[PASS] xa-be-wasm-linear-alloc-cf-selftest-cli (slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms) ")"))
@@ -2730,7 +2731,8 @@
                     " cfm1=" (str ok-cfm1) " cfm2=" (str ok-cfm2) " cfw=" (str ok-cfw)
                     " su=" (str ok-su) " li=" (str ok-li) " wc=" (str ok-wc)
                     " hof=" (str ok-hof) " vsn=" (str ok-vsn) " emi=" (str ok-emi) " med=" (str ok-med)
-                    " vr1=" (str ok-vr1) " vp=" (str ok-vp) " lc=" (str ok-lc) " slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms)))
+                    " vr1=" (str ok-vr1) " vp=" (str ok-vp) " lc=" (str ok-lc) " sws=" (str ok-sws)
+                    " slot-ms=" (str dt-sc-ms) " cf-ms=" (str dt-cf-ms)))
         1))))
 
 ;; True when Wasm bytecode list `bs` contains the 3-byte SIMD lane opcode `(253 subop lane)`.
@@ -2783,3 +2785,198 @@
   (and (pairp bs) (pairp (cdr bs))
        (or (and (equal (car bs) 16) (equal (cadr bs) fi))
            (xa-be-wasm-st-has-call (cdr bs) fi))))
+
+;; Map AIR-L module functions through `xa-be-wasm-opt-switch-leaf-fn-v` with `o2-p = t` and `vctx`.
+(def- xa-be-wasm-airl-opt-fns (fs vctx acc)
+  (if (null fs) (reverse acc)
+    (xa-be-wasm-airl-opt-fns (cdr fs) vctx
+      (cons (xa-be-wasm-opt-switch-leaf-fn-v (car fs) t vctx) acc))))
+
+;; Compile one AIR-L opt-fixture function with `mc` (3 imports: trap=0, div0=1, gc=2) and type index `ti`.
+(def- xa-be-wasm-airl-opt-fx-fn (fn ti mc)
+  (let* ((fx (xa-be-wasm-mk-fx fn nil nil nil mc))
+         (r (xa-be-wasm-emit-body fn fx mc))
+         (pv (xa-be-wasm-param-vts (xa-air-fn-params fn) nil))
+         (rv (xa-be-wasm-res-vts (xa-air-fn-rets fn)))
+         (pp (xa-obj-wasm-pp-body (reverse (car r)) (xa-list-len pv) (reverse (get fx "ltypes")) rv 0))
+         (rm (put (put (put (map) 0 0) 1 1) 2 2)))
+    (list ti (nth 2 pp) (xa-obj-wasm-pp-fix (nth 0 pp) rm (nth 3 pp) nil))))
+
+;; Compile all AIR-L opt-fixture functions `fs` starting at type `ti` / func `fi`.
+(def- xa-be-wasm-airl-opt-fx-loop (fs ti fi mc tys fns exps nms)
+  (if (null fs) (list (reverse tys) (reverse fns) (reverse exps) (reverse nms))
+    (let* ((fn (car fs)) (nm (str (xa-air-fn-name fn)))
+           (pv (xa-be-wasm-param-vts (xa-air-fn-params fn) nil))
+           (rv (xa-be-wasm-res-vts (xa-air-fn-rets fn))))
+      (xa-be-wasm-airl-opt-fx-loop (cdr fs) (fx+ ti 1) (fx+ fi 1) mc
+        (cons (list pv rv) tys) (cons (xa-be-wasm-airl-opt-fx-fn fn ti mc) fns)
+        (cons (list nm 0 fi) exps) (cons nm nms)))))
+
+;; CLI entry (`--call xa-be-wasm-airl-opt-fixture-cli -- IN.air OUT.wasm`) running switch/leaf opts + AIR verify -> `.wasm`.
+(def xa-be-wasm-airl-opt-fixture-cli () (!io !fs)
+  (let* ((av (xa-obj-cli-after-dd (sys-argv)))
+         (pr (xa-air-parse-str (read-file (nth 0 av))))
+         (m (if (xa-air-err-p pr) (error (cdr pr)) (cdr pr)))
+         (chk0 (xa-air-verify-mod-opts m t))
+         (_ (if (car chk0) t (error (xa-air-drv-join-errs (nth 1 chk0) ""))))
+         (vctx (xa-be-wasm-sw-vctx m))
+         (fs2 (xa-be-wasm-airl-opt-fns (xa-air-mod-funcs m) vctx nil))
+         (m2 (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m) fs2 (xa-air-mod-attrs m)))
+         (chk2 (xa-air-verify-mod-opts m2 t))
+         (_ (if (car chk2) t (error (xa-air-drv-join-errs (nth 1 chk2) ""))))
+         (infos (put (put (put (put (map) "rt_wasm_oob_trap" '(0)) "rt_wasm_stack_trap" '(0))
+                       "rt_div_zero" '(1)) "rt_gc_entry" '(2)))
+         (mc (put (put (put (map) "nogc" (map)) "fns" infos) "wo" (put (map) "o2" t)))
+         (r (xa-be-wasm-airl-opt-fx-loop fs2 1 3 mc (list (list nil nil)) nil
+              (list (list "g_ssp" 3 3) (list "g_fp" 3 2) (list "memory" 2 0))
+              (list "host:gc" "host:div0" "host:trap")))
+         (bytes (xa-obj-wasm-emit
+                  (list (cons 'types (nth 0 r))
+                        (cons 'imports (list (list "host" "trap" 0) (list "host" "div0" 0) (list "host" "gc" 0)))
+                        (cons 'funcs (nth 1 r))
+                        (cons 'memory (list 19 19))
+                        (cons 'globals (xa-be-wasm-globals 1245184 0 0 (map)))
+                        (cons 'exports (nth 2 r))
+                        (cons 'names (nth 3 r))))))
+    (xa-obj-write-file (nth 1 av) bytes)
+    0))
+
+;; Count instructions with opcode `op` across `insts[i..n-1]`.
+(def- xa-be-wasm-st-cnt-op (insts i n op acc)
+  (if (fx>= i n) acc
+    (xa-be-wasm-st-cnt-op insts (fx+ i 1) n op
+      (if (equal (str (xa-air-inst-op (vec-ref insts i))) op) (fx+ acc 1) acc))))
+
+;; True when any `l.fix.word` in `insts[i..n-1]` carries truthy `tag0` attr.
+(def- xa-be-wasm-st-has-tag0 (insts i n)
+  (cond
+    ((fx>= i n) nil)
+    ((and (equal (str (xa-air-inst-op (vec-ref insts i))) "l.fix.word")
+          (xa-be-a64-attr-flag-p (xa-air-inst-attrs (vec-ref insts i)) "tag0")) t)
+    (t (xa-be-wasm-st-has-tag0 insts (fx+ i 1) n))))
+
+;; Replace block 0's terminator in `fn` with `tm` (helper for negative verifier tests).
+(def- xa-be-wasm-st-with-term0 (fn tm)
+  (let* ((blks (xa-air-fn-blocks fn)) (b0 (vec-ref blks 0))
+         (nb0 (xa-air-mk-blk (xa-air-blk-id b0) (xa-air-blk-name b0) (xa-air-blk-params b0)
+                (xa-air-blk-insts b0) tm (xa-air-blk-attrs b0)))
+         (nblks (xa-air-opt-h-merge-blks blks 0 (vec-len blks) (put (map) 0 nb0) nil)))
+    (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
+      (xa-air-fn-effects fn) (xa-air-fn-caps fn) nblks (xa-air-fn-valtbl fn)
+      (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))))
+
+;; Verify terminator-shape fail-closed rejection, pre-dtree rollback on failure, standalone Rule-P1 safepoint
+;; sinking barrier, and monotonic fresh-SSA cursor advancement.
+(def- xa-be-wasm-st-sw-guard-checks () -> bool
+  (let* ((s0 "(air-module m (func g0 ((x i64)) -> (i64) (block b0 ((x i64)) (ret x))))")
+         (m0 (cdr (xa-air-parse-str s0)))
+         (f0 (car (xa-air-mod-funcs m0)))
+         (v0 (xa-be-wasm-sw-vctx m0))
+         (bad-br (xa-be-wasm-st-with-term0 f0 (xa-air-mk-term "br" nil nil nil)))
+         (bad-jmp (xa-be-wasm-st-with-term0 f0 (xa-air-mk-term "jump" nil nil nil)))
+         (bad-ret (xa-be-wasm-st-with-term0 f0 (xa-air-mk-term "ret" nil nil nil)))
+         (bad-sw (xa-be-wasm-st-with-term0 f0 (xa-air-mk-term "switch" (list (list 'var "x")) nil nil)))
+         ;; Negative terminator shape checks (0-operand `(br)`, `(jump)`, wrong-arity `(ret)`, default-less `(switch)`).
+         (ok-term (and (xa-be-wasm-sw-verify-ssa-fn f0)
+                       (not (xa-be-wasm-sw-verify-ssa-fn bad-br))
+                       (not (xa-be-wasm-sw-verify-ssa-fn bad-jmp))
+                       (not (xa-be-wasm-sw-verify-ssa-fn bad-ret))
+                       (not (xa-be-wasm-sw-verify-ssa-fn bad-sw))))
+         ;; Pre-dtree rollback when `chg0 = t` and candidate fails verification (both standalone and `vctx` paths).
+         (rb1 (xa-be-wasm-opt-switch-leaf-fn-vr bad-br f0 t t nil))
+         (rb2 (xa-be-wasm-opt-switch-leaf-fn-vr bad-br f0 t t v0))
+         (ok-rb (and (eq rb1 f0) (eq rb2 f0)))
+         ;; Standalone (`vctx = nil`) Rule-P1 safepoint barrier in `xa-be-wasm-sink-blk-insts` for `ptr`-typed ops.
+         (sp (cat "(air-module m (attrs privileged) (func sink_ptr ((obj val) (c b1)) -> (i64) "
+                  "(attrs (effects read write alloc move hp trap div)) (block b0 ((obj val) (c b1)) "
+                  "(= (p ptr) (l.addr obj)) (= (eqp b1) (l.eq p p)) "
+                  "(call.rt (sym rt_gc_entry)) (br c bt bf)) "
+                  "(block bt () (= (r1 i64) (l.select eqp (i 1) (i 0))) (ret r1)) "
+                  "(block bf () (ret (i 0)))))"))
+         (mp (cdr (xa-air-parse-str sp)))
+         (fp (xa-be-wasm-opt-switch-leaf-fn (car (xa-air-mod-funcs mp)) nil))
+         (bp0 (xa-air-blk-insts (vec-ref (xa-air-fn-blocks fp) 0)))
+         (ok-ptr (and (fx= (xa-be-wasm-st-cnt-op bp0 0 (vec-len bp0) "l.eq" 0) 1)
+                      (car (xa-air-verify-mod-opts (xa-air-mk-mod "mp" nil (list fp) '("privileged")) t))))
+         ;; Monotonic cursor advancement in `xa-be-wasm-sw-fresh-var`.
+         (u0 (put (put (map) "_icr_0" t) "_icr_1" t))
+         (fr1 (xa-be-wasm-sw-fresh-var "_icr_" 0 "" u0 nil))
+         (fr2 (xa-be-wasm-sw-fresh-var "_icr_" (nth 2 fr1) "" (nth 1 fr1) nil))
+         (ok-cur (and (equal (nth 0 fr1) "_icr_2") (fx= (nth 2 fr1) 3)
+                      (equal (nth 0 fr2) "_icr_3") (fx= (nth 2 fr2) 4))))
+    (and ok-term ok-rb ok-ptr ok-cur)))
+
+;; Verify switch/select/GC soundness invariants directly at the AIR-L optimizer, verifier, and bytecode levels.
+(def- xa-be-wasm-st-sw-soundness-checks () -> bool
+  (let* (;; 1. `l.val.bits` must NOT be CSE'd across GC calls in `xa-be-wasm-sw-blk-cse`.
+         (s1 (cat "(air-module m (attrs privileged) (func f_gc_cse ((p val) (q val) (c b1)) -> (i64) "
+                  "(attrs (effects read write alloc move hp trap div)) (block b0 ((p val) (q val) (c b1)) "
+                  "(= (bp0 i64) (l.val.bits p)) (call.rt (sym rt_gc_entry)) (= (bp1 i64) (l.val.bits p)) "
+                  "(= (bq1 i64) (l.val.bits q)) (= (eq1 b1) (l.eq bp1 bq1)) (br c bt bf)) "
+                  "(block bt () (= (r1 i64) (l.select eq1 (i 1) (i 0))) (ret r1)) "
+                  "(block bf () (= (rf i64) (l.add bp0 (i 0))) (ret rf))))"))
+         (m1 (cdr (xa-air-parse-str s1)))
+         (f1 (xa-be-wasm-opt-switch-leaf-fn-v (car (xa-air-mod-funcs m1)) t (xa-be-wasm-sw-vctx m1)))
+         (ok1 (and (fx= (xa-be-wasm-st-cnt-op (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f1) 0)) 0
+                          (vec-len (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f1) 0))) "l.val.bits" 0) 3)
+                   (car (xa-air-verify-mod-opts (xa-air-mk-mod "m1" nil (list f1) '("privileged")) t))))
+         ;; 2. `f_tag0`: asymmetric `tag0` must NOT attach `tag0` on merged `l.fix.word`, and CSE keys attrs.
+         (s2 (cat "(air-module m (func f_tag0 ((c b1) (x i64)) -> (val) (block b0 ((c b1) (x i64)) (br c bt bf)) "
+                  "(block bt () (= (t0 i64) (l.and x (i -8))) (= (vt val) (l.fix.word t0) (attr tag0 t)) (ret vt)) "
+                  "(block bf () (= (vf val) (l.fix.word x)) (ret vf))))"))
+         (m2 (cdr (xa-air-parse-str s2)))
+         (f2 (xa-be-wasm-opt-switch-leaf-fn-v (car (xa-air-mod-funcs m2)) t (xa-be-wasm-sw-vctx m2)))
+         (b20 (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f2) 0)))
+         (ok2 (and (not (xa-be-wasm-st-has-tag0 b20 0 (vec-len b20)))
+                   (car (xa-air-verify-mod-opts (xa-air-mk-mod "m2" nil (list f2) nil) nil))))
+         ;; 3. `sink_eq_gc`: `l.val.bits` before `rt_gc_entry` must NOT be sunk into successor block.
+         (s3 (cat "(air-module m (attrs privileged) (func sink_eq ((p val) (q val) (c b1)) -> (i64) "
+                  "(attrs (effects read write alloc move hp trap div)) (block b0 ((p val) (q val) (c b1)) "
+                  "(= (bp i64) (l.val.bits p)) (= (bq i64) (l.val.bits q)) (= (t0 i64) (l.and bq (i 7))) "
+                  "(call.rt (sym rt_gc_entry)) (br c bt bf)) "
+                  "(block bt () (= (eq1 b1) (l.eq bp bq)) (= (r1 i64) (l.select eq1 (i 1) (i 0))) (ret r1)) "
+                  "(block bf () (ret t0))))"))
+         (m3 (cdr (xa-air-parse-str s3)))
+         (f3 (xa-be-wasm-opt-switch-leaf-fn-v (car (xa-air-mod-funcs m3)) t (xa-be-wasm-sw-vctx m3)))
+         (b30 (xa-air-blk-insts (vec-ref (xa-air-fn-blocks f3) 0)))
+         (ok3 (and (fx= (xa-be-wasm-st-cnt-op b30 0 (vec-len b30) "l.val.bits" 0) 2)
+                   (car (xa-air-verify-mod-opts (xa-air-mk-mod "m3" nil (list f3) '("privileged")) t))))
+         ;; 4. `sw_val_nil`: untyped `val` switch without `(facts fix)` must NOT unfold key 0.
+         (s4 (cat "(air-module m (func sw_nil ((x val)) -> (i64) (block b0 ((x val)) (= (xb i64) (l.val.bits x)) "
+                  "(switch x ((i 1) b1) ((i 2) b2) ((i 3) b3) ((i 4) b4) (default bd))) "
+                  "(block b1 () (ret (i 11))) (block b2 () (ret (i 12))) (block b3 () (ret (i 13))) "
+                  "(block b4 () (ret (i 14))) (block bd () (= (c0 b1) (l.eq xb (i 0))) "
+                  "(= (r0 i64) (l.select c0 (i 17) (i 99))) (ret r0))))"))
+         (m4 (cdr (xa-air-parse-str s4)))
+         (f4 (xa-be-wasm-opt-switch-leaf-fn-v (car (xa-air-mod-funcs m4)) t (xa-be-wasm-sw-vctx m4)))
+         (ok4 (and (fx= (vec-len (xa-air-fn-blocks f4)) 6)
+                   (car (xa-air-verify-mod-opts (xa-air-mk-mod "m4" nil (list f4) nil) nil))))
+         ;; 5. `sel10_param` emits `i32.const 0; i32.ne; i64.extend_i32_u` (`65 0 71 173`), `sel10_cmp` skips `i32.ne`.
+         (s5 (cat "(air-module m (func sel10_p ((c b1)) -> (i64) (block b0 ((c b1)) "
+                  "(= (r i64) (l.select c (i 1) (i 0))) (ret r))) "
+                  "(func sel10_c ((a i64) (b i64)) -> (i64) (block b0 ((a i64) (b i64)) "
+                  "(= (c b1) (l.eq a b)) (= (r i64) (l.select c (i 1) (i 0))) (ret r))))"))
+         (fs5 (xa-air-mod-funcs (cdr (xa-air-parse-str s5))))
+         (mc5 (put (map) "nogc" (map)))
+         (bp5 (reverse (car (xa-be-wasm-emit-body (nth 0 fs5) (xa-be-wasm-mk-fx (nth 0 fs5) nil nil nil mc5) mc5))))
+         (bc5 (reverse (car (xa-be-wasm-emit-body (nth 1 fs5) (xa-be-wasm-mk-fx (nth 1 fs5) nil nil nil mc5) mc5))))
+         (ok5 (and (xa-be-wasm-bytes-has4-p bp5 65 0 71 173)
+                   (not (xa-be-wasm-bytes-has4-p bc5 65 0 71 173))))
+         ;; 6. String/symbol `sw-arm` keys must bail cleanly + pre-existing `_icr_0`/`_icr_1` params must not collide.
+         (s6 (cat "(air-module m (func sw_sym ((x val)) -> (i64) (block b0 ((x val)) (= (xb i64) (l.val.bits x)) "
+                  "(switch x ((sym alpha) b1) (\"beta\" b2) (default bd))) "
+                  "(block b1 () (ret (i 1))) (block b2 () (ret (i 2))) "
+                  "(block bd () (= (c0 b1) (l.eq xb (i 0))) (= (r0 i64) (l.select c0 (i 17) (i 99))) (ret r0))) "
+                  "(func icr_col ((_icr_0 i64) (_icr_1 i64) (_icf_0 i64) (c b1)) -> (val) "
+                  "(block b0 ((_icr_0 i64) (_icr_1 i64) (_icf_0 i64) (c b1)) (jump b1)) "
+                  "(block b1 () (br c bt bf)) "
+                  "(block bt () (= (t0 i64) (l.add _icr_0 _icr_1)) (= (vt val) (l.fix.word t0)) (ret vt)) "
+                  "(block bf () (= (t1 i64) (l.sub _icf_0 _icr_0)) (= (vf val) (l.fix.word t1)) (ret vf))))"))
+         (m6 (cdr (xa-air-parse-str s6)))
+         (v6 (xa-be-wasm-sw-vctx m6))
+         (fs6 (xa-be-wasm-airl-opt-fns (xa-air-mod-funcs m6) v6 nil))
+         (m6b (xa-air-mk-mod "m6" nil fs6 nil))
+         (ok6 (and (car (xa-air-verify-mod-opts m6b nil))
+                   (xa-be-wasm-sw-verify-ssa-fn (nth 1 fs6))))
+         (ok7 (xa-be-wasm-st-sw-guard-checks)))
+    (and ok1 ok2 ok3 ok4 ok5 ok6 ok7)))
