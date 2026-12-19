@@ -2385,3 +2385,233 @@
              (eq (xa-be-leaf-x64-stk-at sp342-v 3 nil -64 0 nil (map)) 'bad)
              (eq (xa-be-leaf-x64-stk-at sp342-v 4 nil -64 0 nil (map)) 'bad)
              (eq (xa-be-leaf-x64-stk-at sp342-v 5 nil -64 0 nil (map)) 'bad)) t))))
+
+;; Regressions for RO-PRE bailout splicer site validation and post-splice verifier.
+(def xa-be-leaf-stc-splice-hardening-cases ()
+  (let* ((s-rg-wr (cat "(air-module m"
+                       " (func h ((p val)) -> (val) (attrs (effects read write trap noreturn) (caps ffi))"
+                       "  (block e ((p val)) (= (v val) (h.const (i 7))) (ret v)))"
+                       " (func w ((p val) (fl val)) -> (val) (attrs (effects read write trap noreturn) (caps ffi))"
+                       "  (block e ((p val) (fl val)) (= (pb i64) (l.val.bits p)) (= (pr i64) (l.shr pb (i 3)))"
+                       "   (= (pp ptr) (l.i64.to.ptr pr) (cap ffi)) (= (fb i64) (l.val.bits fl)) (= (c b1) (l.eq fb (i 0))) (br c g b))"
+                       "  (block g () (= (r val) (call (sym h) p)) (ret r))"
+                       "  (block b () (l.store (type i32) pp (i 0) (i 99)) (tailcall (sym h) p (attr ret-guard \"i64\")))))"))
+         (fm-rg-wr (xa-be-leaf-stc-fm (xa-air-mod-funcs (cdr (xa-air-parse-str s-rg-wr))) (map)))
+         (sp-rg-wr (xa-be-leaf-splice-helpers (get fm-rg-wr "w") fm-rg-wr))
+         (s-rg-ro (cat "(air-module m"
+                       " (func h ((x val)) -> (val) (attrs (effects trap noreturn))"
+                       "  (block e ((x val)) (= (v val) (h.const (i 7))) (ret v)))"
+                       " (func w ((x val) (fl val)) -> (val) (attrs (effects trap noreturn))"
+                       "  (block e ((x val) (fl val)) (= (fb i64) (l.val.bits fl)) (= (c b1) (l.eq fb (i 0))) (br c g b))"
+                       "  (block g () (= (r val) (call (sym h) x)) (ret r))"
+                       "  (block b () (tailcall (sym h) x (attr ret-guard \"i64\")))))"))
+         (fm-rg-ro (xa-be-leaf-stc-fm (xa-air-mod-funcs (cdr (xa-air-parse-str s-rg-ro))) (map)))
+         (sp-rg-ro (xa-be-leaf-splice-helpers (get fm-rg-ro "w") fm-rg-ro))
+         (un-rg-ro (xa-be-leaf-unify-mod-data (get fm-rg-ro "w") fm-rg-ro '(("x" . "i32") ("fl" . "i32")) "i32" nil))
+         (s-rg-fg (cat "(air-module m"
+                       " (func w ((x val) (fl val)) -> (val) (attrs (effects trap noreturn))"
+                       "  (block e ((x val) (fl val)) (= (fb i64) (l.val.bits fl)) (= (c b1) (l.eq fb (i 0))) (br c g b))"
+                       "  (block g () (jump _li0_e x))"
+                       "  (block _li0_e ((_li0_x val)) (= (_li0_v val) (h.const (i 7))) (jump _lj0_join _li0_v))"
+                       "  (block _lj0_join ((r val)) (ret r))"
+                       "  (block b () (jump _li1_e x))"
+                       "  (block _li1_e ((_li1_x val)) (= (_li1_v val) (h.const (i 7))) (ret _li1_v))))"))
+         (fg-rg-f (xa-be-leaf-st-fn s-rg-fg "w"))
+         (fg-rg-recs (list (list "_li0_" (get fm-rg-ro "h") "g" (list (xa-air-vop "x")) "_lj0_join")
+                           (list "_li1_" (get fm-rg-ro "h") "b" (list (xa-air-vop "x")) nil)))
+         (s-mis (cat "(air-module m"
+                     " (func u ((a i64)) -> (i64) (attrs (effects trap noreturn)) (block e ((a i64)) (ret a)))"
+                     " (func h ((x i32)) -> (i32) (attrs (effects trap noreturn)) (block e ((x i32)) (ret x)))"
+                     " (func w ((x i32) (fl i64)) -> (i64) (attrs (effects trap noreturn))"
+                     "  (block e ((x i32) (fl i64)) (= (c b1) (l.eq fl (i 0))) (br c g b))"
+                     "  (block g () (= (r1 i32) (call (sym h) x)) (= (z1 i64) (l.sext (type i64) r1)) (ret z1))"
+                     "  (block b () (= (r2 i32) (call (sym h) (i 0))) (jump c))"
+                     "  (block c () (= (r3 i64) (call (sym u) fl)) (ret r3))))"))
+         (fm-mis (xa-be-leaf-stc-fm (xa-air-mod-funcs (cdr (xa-air-parse-str s-mis))) (map)))
+         (sp-mis (xa-be-leaf-splice-helpers (get fm-mis "w") fm-mis))
+         (s-mis-fg (cat "(air-module m"
+                        " (func w ((x i32) (fl i64)) -> (i64) (attrs (effects trap noreturn))"
+                        "  (block e ((x i32) (fl i64)) (= (c b1) (l.eq fl (i 0))) (br c g b))"
+                        "  (block g () (jump _li0_e x))"
+                        "  (block _li0_e ((_li0_x i32)) (jump _lj0_join _li0_x))"
+                        "  (block _lj0_join ((r1 i32)) (= (z1 i64) (l.sext (type i64) r1)) (ret z1))"
+                        "  (block b () (jump _li1_e (i 0)))"
+                        "  (block _li1_e ((_li1_x i32)) (jump _lj1_join _li1_x))"
+                        "  (block _lj1_join ((r2 i32)) (jump c))"
+                        "  (block c () (jump _li2_e fl))"
+                        "  (block _li2_e ((_li2_a i64)) (jump _lj2_join _li2_a))"
+                        "  (block _lj2_join ((r3 i64)) (ret r3))))"))
+         (fg-mis-f (xa-be-leaf-st-fn s-mis-fg "w"))
+         (fg-mis-recs (list (list "_li0_" (get fm-mis "h") "g" (list (xa-air-vop "x")) "_lj0_join")
+                            (list "_li1_" (get fm-mis "h") "b" (list (xa-air-iop 0)) "_lj1_join")
+                            (list "_li2_" (get fm-mis "u") "c" (list (xa-air-vop "fl")) "_lj2_join")))
+         (s-tc-bad (cat "(air-module m"
+                        " (func h32 ((x i32)) -> (i32) (block e ((x i32)) (ret x)))"
+                        " (func w ((x i32)) -> (i64) (block e ((x i32)) (tailcall (sym h32) x)))"
+                        " (func w2 ((x i32)) -> (i32) (block e ((x i32)) (tailcall (sym h32) (i 0)))))"))
+         (fm-tc-bad (xa-be-leaf-stc-fm (xa-air-mod-funcs (cdr (xa-air-parse-str s-tc-bad))) (map)))
+         (fg-tc-ret (xa-be-leaf-st-fn
+                      "(air-module m (func w ((x i32)) -> (i64) (block e ((x i32)) (jump _li0_e x)) (block _li0_e ((_li0_x i32)) (ret _li0_x))))" "w"))
+         (fg-tc-arg (xa-be-leaf-st-fn
+                      "(air-module m (func w2 ((x i32)) -> (i32) (block e ((x i32)) (jump _li0_e (i 0))) (block _li0_e ((_li0_x i32)) (ret _li0_x))))" "w2"))
+         (fg-tc-r1 (list (list "_li0_" (get fm-tc-bad "h32") "e" (list (xa-air-vop "x")) nil)))
+         (fg-tc-r2 (list (list "_li0_" (get fm-tc-bad "h32") "e" (list (xa-air-iop 0)) nil)))
+         (s-cut-ro (cat "(air-module m"
+                        " (func bad ((p val)) -> (val) (attrs (effects read write trap div noreturn) (caps ffi)) (block e ((p val)) (tailcall (sym bad) p)))"
+                        " (func wr ((p val)) -> (val) (attrs (effects read write trap div noreturn) (caps ffi))"
+                        "  (block e ((p val)) (= (pb i64) (l.val.bits p)) (= (pr i64) (l.shr pb (i 3))) (= (pp ptr) (l.i64.to.ptr pr) (cap ffi))"
+                        "   (l.store (type i32) pp (i 0) (i 1)) (= (v val) (h.const (i 1))) (ret v)))"
+                        " (func h ((p val) (fl val)) -> (val) (attrs (effects read write trap div noreturn) (caps ffi))"
+                        "  (block e ((p val) (fl val)) (= (fb i64) (l.val.bits fl)) (= (c b1) (l.eq fb (i 0))) (br c ok cut))"
+                        "  (block ok () (= (v val) (h.const (i 3))) (ret v))"
+                        "  (block cut () (= (z val) (call (sym bad) p)) (tailcall (sym wr) p)))"
+                        " (func w ((p val) (fl val)) -> (val) (attrs (effects read write trap div noreturn) (caps ffi))"
+                        "  (block e ((p val) (fl val)) (= (a val) (call (sym h) p fl)) (= (fb i64) (l.val.bits fl)) (= (c b1) (l.eq fb (i 0))) (br c r b))"
+                        "  (block r () (ret a))"
+                        "  (block b () (tailcall (sym bad) p))))"))
+         (fm-cut-ro (xa-be-leaf-stc-fm (xa-air-mod-funcs (cdr (xa-air-parse-str s-cut-ro))) (map)))
+         (sp-cut-ro (xa-be-leaf-splice-helpers (get fm-cut-ro "w") fm-cut-ro)))
+    (list
+      (list "pre-bail-splice-ret-guard-post-write-rejects" (null sp-rg-wr) t)
+      (list "pre-bail-splice-ret-guard-ro-pre-bails"
+        (and (not (null sp-rg-ro)) (xa-be-leaf-ub-verify-air-p sp-rg-ro nil)
+             (pairp un-rg-ro) (xa-be-leaf-fn-has-bail-p (nth 0 un-rg-ro))) t)
+      (list "pre-bail-splice-verify-rejects-forged-ret-guard-inline"
+        (xa-be-leaf-sp-verify (get fm-rg-ro "w") fg-rg-f fg-rg-recs) nil)
+      (list "pre-bail-splice-mismatched-call-cuts-no-crash"
+        (and (not (null sp-mis)) (xa-be-leaf-ub-verify-air-p sp-mis nil)) t)
+      (list "pre-bail-splice-verify-rejects-forged-mismatched-call"
+        (xa-be-leaf-sp-verify (get fm-mis "w") fg-mis-f fg-mis-recs) nil)
+      (list "pre-bail-splice-verify-rejects-forged-tcall-ret-mismatch"
+        (xa-be-leaf-sp-verify (get fm-tc-bad "w") fg-tc-ret fg-tc-r1) nil)
+      (list "pre-bail-splice-verify-rejects-forged-tcall-arg-mismatch"
+        (xa-be-leaf-sp-verify (get fm-tc-bad "w2") fg-tc-arg fg-tc-r2) nil)
+      (list "pre-bail-splice-ro-pure-ignores-dead-cut-tailcall"
+        (and (not (null sp-cut-ro)) (xa-be-leaf-ub-verify-air-p sp-cut-ro nil)) t))))
+
+;; Regressions for RO-PRE tailcall ret-type bail, live tailcall RO-purity, and verifier bset RO safety backstop.
+(def xa-be-leaf-stc-splice-guard-cases ()
+  (let* ((s-tc-ro (cat "(air-module m"
+                       " (func h32 ((x i32)) -> (i32) (attrs (effects trap noreturn)) (block e ((x i32)) (ret x)))"
+                       " (func w ((x i32) (fl i64)) -> (i64) (attrs (effects trap noreturn))"
+                       "  (block e ((x i32) (fl i64)) (= (c b1) (l.eq fl (i 0))) (br c g b))"
+                       "  (block g () (= (r1 i32) (call (sym h32) x)) (= (z1 i64) (l.sext (type i64) r1)) (ret z1))"
+                       "  (block b () (tailcall (sym h32) x))))"))
+         (fm-tc-ro (xa-be-leaf-stc-fm (xa-air-mod-funcs (cdr (xa-air-parse-str s-tc-ro))) (map)))
+         (sp-tc-ro (xa-be-leaf-splice-helpers (get fm-tc-ro "w") fm-tc-ro))
+         (s-tc-wr (cat "(air-module m"
+                       " (func bad ((p val)) -> (val) (attrs (effects read write trap div noreturn) (caps ffi)) (block e ((p val)) (tailcall (sym bad) p)))"
+                       " (func wr ((p val)) -> (val) (attrs (effects read write trap div noreturn) (caps ffi))"
+                       "  (block e ((p val)) (= (pb i64) (l.val.bits p)) (= (pr i64) (l.shr pb (i 3))) (= (pp ptr) (l.i64.to.ptr pr) (cap ffi))"
+                       "   (l.store (type i32) pp (i 0) (i 1)) (= (v val) (h.const (i 1))) (ret v)))"
+                       " (func h ((p val)) -> (val) (attrs (effects read write trap div noreturn) (caps ffi)) (block e ((p val)) (tailcall (sym wr) p)))"
+                       " (func a ((p val) (fl val)) -> (val) (attrs (effects read write trap div noreturn) (caps ffi))"
+                       "  (block e ((p val) (fl val)) (= (z val) (call (sym h) p)) (= (fb i64) (l.val.bits fl)) (= (c b1) (l.eq fb (i 0))) (br c ok b))"
+                       "  (block ok () (ret z))"
+                       "  (block b () (tailcall (sym bad) p)))"
+                       " (func w ((p val) (fl val)) -> (val) (attrs (effects read write trap div noreturn) (caps ffi))"
+                       "  (block e ((p val) (fl val)) (= (fb i64) (l.val.bits fl)) (= (c b1) (l.eq fb (i 0))) (br c ok b))"
+                       "  (block ok () (= (v val) (h.const (i 5))) (ret v))"
+                       "  (block b () (tailcall (sym a) p fl))))"))
+         (fm-tc-wr (xa-be-leaf-stc-fm (xa-air-mod-funcs (cdr (xa-air-parse-str s-tc-wr))) (map)))
+         (sp-tc-wr (xa-be-leaf-splice-helpers (get fm-tc-wr "w") fm-tc-wr))
+         (e-pre " (block e ((p val) (fl val)) (= (pb i64) (l.val.bits p)) (= (pr i64) (l.shr pb (i 3))) (= (pp ptr) (l.i64.to.ptr pr) (cap ffi)) (= (fb i64) (l.val.bits fl)) (= (c b1) (l.eq fb (i 0))) (br c ok b))")
+         (st-ins "(l.store (type i32) pp (i 0) (i 99))")
+         (w-bw (xa-be-leaf-st-fn (cat "(air-module m (func w ((p val) (fl val)) -> (val) (attrs (effects read write trap noreturn) (caps ffi))"
+                                      e-pre " (block ok () (= (v val) (h.const (i 7))) (ret v)) (block b () " st-ins " (tailcall (sym bad) p))))") "w"))
+         (fg-bw (xa-be-leaf-st-fn (cat "(air-module m (func w ((p val) (fl val)) -> (val) (attrs (effects read write trap noreturn) (caps ffi))"
+                                       e-pre " (block ok () (= (v val) (h.const (i 7))) (ret v)) (block b () " st-ins " (jump _lb0_bail))"
+                                       " (block _lb0_bail () (attrs cold) (trap (str \"bounds\")))))") "w"))
+         (w-ok (xa-be-leaf-st-fn (cat "(air-module m (func w ((p val) (fl val)) -> (val) (attrs (effects read write trap noreturn) (caps ffi))"
+                                      e-pre " (block ok () " st-ins " (= (v val) (h.const (i 7))) (ret v)) (block b () (tailcall (sym bad) p))))") "w"))
+         (fg-ok (xa-be-leaf-st-fn (cat "(air-module m (func w ((p val) (fl val)) -> (val) (attrs (effects read write trap noreturn) (caps ffi))"
+                                       e-pre " (block ok () " st-ins " (= (v val) (h.const (i 7))) (ret v)) (block b () (jump _lb0_bail))"
+                                       " (block _lb0_bail () (attrs cold) (trap (str \"bounds\")))))") "w"))
+         (bset-recs (list (list 'bail "_lb0_bail" "b" "bad"))))
+    (list
+      (list "pre-bail-splice-tcall-ret-mismatch-ro-pre-bails"
+        (and (not (null sp-tc-ro)) (xa-be-leaf-ub-verify-air-p sp-tc-ro nil)) t)
+      (list "pre-bail-splice-ro-pure-tracks-live-tailcall-writer"
+        (and (not (null sp-tc-wr)) (xa-be-leaf-ub-verify-air-p sp-tc-wr nil)) t)
+      (list "pre-bail-splice-verify-rejects-forged-after-write-bail"
+        (and (not (xa-be-leaf-sp-verify w-bw fg-bw bset-recs))
+             (xa-be-leaf-sp-verify w-ok fg-ok bset-recs)) t))))
+
+;; Build `n` sequential 8-byte fill loop blocks (`sh0..sh<n-1>`) for vec-mem multi-loop prefix-collision tests.
+(def- xa-be-leaf-stc-vm16-blks (i n)
+  (if (fx>= i n) " (block dn () (ret n))"
+    (let ((sh (cat "sh" (str i))) (sb (cat "sb" (str i)))
+          (iv (cat "i" (str i))) (cv (cat "c" (str i))) (in (cat "n" (str i)))
+          (nx (if (fx= (fx+ i 1) n) "dn" (cat "(sh" (str (fx+ i 1)) " (i 0))"))))
+      (cat " (block " sh " ((" iv " i64)) (attrs loop-header) (= (" cv " b1) (l.le " iv " l8)) (br " cv " " sb " " nx "))"
+           " (block " sb " () (l.storex (type i64) dp " iv " (i 1) (i 0) v) (= (" in " i64) (l.add " iv " (i 8))) (jump " sh " " in "))"
+           (xa-be-leaf-stc-vm16-blks (fx+ i 1) n)))))
+
+;; Regressions for leaf vec-mem fresh-prefix collision avoidance and degenerate header rejection.
+(def xa-be-leaf-stc-vec-hardening-cases ()
+  (let* ((f-col-b (xa-be-leaf-st-fn
+                    (cat "(air-module m"
+                         " (func f ((p i64) (n i64) (v i64)) -> (i64) (attrs (effects read write div) (caps ffi))"
+                         "  (block entry ((p i64) (n i64) (v i64)) (= (dp ptr) (l.i64.to.ptr p) (cap ffi)) (= (l8 i64) (l.sub n (i 8))) (jump _lvm0_c1))"
+                         "  (block _lvm0_c1 () (jump sh (i 0)))"
+                         "  (block sh ((i i64)) (attrs loop-header) (= (c b1) (l.le i l8)) (br c sb dn))"
+                         "  (block sb () (l.storex (type i64) dp i (i 1) (i 0) v) (= (i8 i64) (l.add i (i 8))) (jump sh i8))"
+                         "  (block dn () (ret n))))") "f"))
+         (fv-col-b (xa-be-leaf-vec-mem-fn f-col-b))
+         (f-col-v (xa-be-leaf-st-fn
+                    (cat "(air-module m"
+                         " (func f ((p i64) (n i64) (v i64)) -> (i64) (attrs (effects read write div) (caps ffi))"
+                         "  (block entry ((p i64) (n i64) (v i64)) (= (dp ptr) (l.i64.to.ptr p) (cap ffi)) (= (_lvm0_qe i64) (l.sub n (i 8))) (jump sh (i 0)))"
+                         "  (block sh ((i i64)) (attrs loop-header) (= (c b1) (l.le i _lvm0_qe)) (br c sb dn))"
+                         "  (block sb () (l.storex (type i64) dp i (i 1) (i 0) v) (= (i8 i64) (l.add i (i 8))) (jump sh i8))"
+                         "  (block dn () (ret n))))") "f"))
+         (fv-col-v (xa-be-leaf-vec-mem-fn f-col-v))
+         (f-col-p (xa-be-leaf-st-fn
+                    (cat "(air-module m"
+                         " (func f ((p i64) (_lvm0_qe i64) (v i64)) -> (i64) (attrs (effects read write div) (caps ffi))"
+                         "  (block entry ((p i64) (_lvm0_qe i64) (v i64)) (= (dp ptr) (l.i64.to.ptr p) (cap ffi)) (= (l8 i64) (l.sub _lvm0_qe (i 8))) (jump sh (i 0)))"
+                         "  (block sh ((i i64)) (attrs loop-header) (= (c b1) (l.le i l8)) (br c sb dn))"
+                         "  (block sb () (l.storex (type i64) dp i (i 1) (i 0) v) (= (i8 i64) (l.add i (i 8))) (jump sh i8))"
+                         "  (block dn () (ret _lvm0_qe))))") "f"))
+         (fv-col-p (xa-be-leaf-vec-mem-fn f-col-p))
+         (f-vm16 (xa-be-leaf-st-fn
+                   (cat "(air-module m"
+                        " (func f ((p i64) (n i64) (v i64)) -> (i64) (attrs (effects read write div) (caps ffi))"
+                        "  (block entry ((p i64) (n i64) (v i64)) (= (dp ptr) (l.i64.to.ptr p) (cap ffi)) (= (l8 i64) (l.sub n (i 8))) (jump sh0 (i 0)))"
+                        (xa-be-leaf-stc-vm16-blks 0 16) "))") "f"))
+         (fv-vm16 (xa-be-leaf-vec-mem-fn f-vm16))
+         (f-self (xa-be-leaf-st-fn
+                   (cat "(air-module m"
+                        " (func f ((p i64) (n i64) (v i64)) -> (i64) (attrs (effects read write div) (caps ffi))"
+                        "  (block entry ((p i64) (n i64) (v i64)) (= (dp ptr) (l.i64.to.ptr p) (cap ffi)) (= (l8 i64) (l.sub n (i 8))) (jump sh (i 0)))"
+                        "  (block sh ((i i64)) (attrs loop-header) (= (c b1) (l.le i l8)) (br c sb (sh (i 0))))"
+                        "  (block sb () (l.storex (type i64) dp i (i 1) (i 0) v) (= (i8 i64) (l.add i (i 8))) (jump sh i8))))") "f"))
+         (f-self-gt (xa-be-leaf-st-fn
+                      (cat "(air-module m"
+                           " (func f ((p i64) (n i64) (v i64)) -> (i64) (attrs (effects read write div) (caps ffi))"
+                           "  (block entry ((p i64) (n i64) (v i64)) (= (dp ptr) (l.i64.to.ptr p) (cap ffi)) (= (l8 i64) (l.sub n (i 8))) (jump sh (i 0)))"
+                           "  (block sh ((i i64)) (attrs loop-header) (= (c b1) (l.gt i l8)) (br c (sh (i 0)) sb))"
+                           "  (block sb () (l.storex (type i64) dp i (i 1) (i 0) v) (= (i8 i64) (l.add i (i 8))) (jump sh i8))))") "f"))
+         (f-unr (xa-be-leaf-st-fn
+                  (cat "(air-module m"
+                       " (func f ((p i64) (n i64) (v i64)) -> (i64) (attrs (effects read write div) (caps ffi))"
+                       "  (block entry ((p i64) (n i64) (v i64)) (= (dp ptr) (l.i64.to.ptr p) (cap ffi)) (= (l8 i64) (l.sub n (i 8))) (ret n))"
+                       "  (block sh ((i i64)) (attrs loop-header) (= (c b1) (l.le i l8)) (br c sb dn))"
+                       "  (block sb () (l.storex (type i64) dp i (i 1) (i 0) v) (= (i8 i64) (l.add i (i 8))) (jump sh i8))"
+                       "  (block dn () (ret n))))") "f")))
+    (list
+      (list "leaf-vec-mem-fresh-avoids-block-collision"
+        (and (not (eq fv-col-b f-col-b))
+             (car (xa-air-v-verify-fn-opts2 fv-col-b nil (put (map) "f" fv-col-b) (map) nil t))) t)
+      (list "leaf-vec-mem-fresh-avoids-ssa-collision"
+        (and (not (eq fv-col-v f-col-v))
+             (car (xa-air-v-verify-fn-opts2 fv-col-v nil (put (map) "f" fv-col-v) (map) nil t))) t)
+      (list "leaf-vec-mem-fresh-avoids-param-collision"
+        (and (not (eq fv-col-p f-col-p))
+             (car (xa-air-v-verify-fn-opts2 fv-col-p nil (put (map) "f" fv-col-p) (map) nil t))) t)
+      (list "leaf-vec-mem-16-loops-no-collision"
+        (and (not (eq fv-vm16 f-vm16))
+             (car (xa-air-v-verify-fn-opts2 fv-vm16 nil (put (map) "f" fv-vm16) (map) nil t))) t)
+      (list "leaf-vec-mem-rejects-self-exit-header" (eq (xa-be-leaf-vec-mem-fn f-self) f-self) t)
+      (list "leaf-vec-mem-rejects-self-exit-gt-header" (eq (xa-be-leaf-vec-mem-fn f-self-gt) f-self-gt) t)
+      (list "leaf-vec-mem-rejects-unreachable-header" (eq (xa-be-leaf-vec-mem-fn f-unr) f-unr) t))))
