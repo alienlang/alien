@@ -368,13 +368,15 @@
   (xa-compile-xao-air-x64-core-fmt forms0 objid extalist forcehooks ifitems t nil))
 ;; Compile the full (unshaken) portable runtime with the M4b trampolines, JIT compat bridges, and JIT symtab into
 ;; a linkable x86-64 `_runtime` `XAO1`/`XAO7` object (plus an `xa_init__rt_` routine if it interns literals).
-(def- xa-compile-rt-xao-air-x64-fmt (xao7-p)
-  (let* ((rt-pr (xa-air-rt-full-mod-and-lbl-map "x86-64"))
+(def- xa-compile-rt-xao-air-x64-fmt (xao7-p) (!io !try)
+  (let* ((otel-p (xa-cli-otel-p))
+         (rt-tgt (xa-air-rt-target-with-otel "x86-64" otel-p))
+         (rt-pr (xa-air-rt-full-mod-and-lbl-map rt-tgt))
          (rt-mod (car rt-pr))
          (rt-fn-lbl-map (cdr rt-pr))
          (fpre (xa-be-x64-fpx-preconds rt-mod))
          (proof-labels (put rt-fn-lbl-map 'xa-fpx-runtime-preconditions fpre))
-         (cmod0 (xa-cmod-upd (xa-cmod-new) :objpfx "_rt_"))
+         (cmod0 (xa-cmod-with-otel (xa-cmod-upd (xa-cmod-new) :objpfx "_rt_") otel-p))
          (rt-dm (xa-be-x64-build-data-map-loop (xa-air-mod-data rt-mod) (map)))
          (rt-res (xa-air-xao-x64-compile-par (xa-air-mod-funcs rt-mod) (xa-air-mod-data rt-mod) proof-labels rt-dm cmod0 nil))
          (rt-pl (if (xa-air-err-p rt-res) (error (cdr rt-res)) (cdr rt-res)))
@@ -385,10 +387,10 @@
          (ipr (if need-init (xa-air-xao-x64-init-ir-as "xa_init__rt_" nil cmod1 "" (map)) (cons cmod1 nil)))
          (cmod2 (car ipr))
          (init-ir (cdr ipr))
-         (tramp-code (xa-append-fast (xa-air-m4b-trampoline-ir) (xa-air-m4b-jit-compat-ir)))
+         (tramp-code (xa-append-fast (xa-air-m4b-trampoline-ir-mask (if otel-p 261118 195582)) (xa-air-m4b-jit-compat-ir)))
          (rt-code0 (xa-air-xao-x64-flatten-irs rt-irs cmod2 (xa-rev-prepend tramp-code nil)))
          (rt-code (reverse (if need-init (xa-rev-prepend init-ir rt-code0) rt-code0)))
-         (bclo-refs (xa-air-rt-bclo-keys-for (xa-air-rt-bclo-table) nil))
+         (bclo-refs (xa-air-rt-bclo-keys-for (xa-air-rt-bclo-table) otel-p))
          (g2 (xa-emit-data-bigslots (reverse (xa-cmod-xcmbigord cmod2)) cmod2 nil))
          (g3 (xa-emit-data-quoslots (reverse (xa-cmod-xcmquos cmod2)) cmod2 g2))
          (g4 (xa-emit-data-symslots (reverse (xa-cmod-xcmsymord cmod2)) cmod2 g3))
@@ -396,11 +398,11 @@
          (ec2 (xa-emit-data-bigstrs (reverse (xa-cmod-xcmbigord cmod2)) cmod2 ec1))
          (ec3 (xa-emit-data-strs (reverse (xa-cmod-xcmstrord cmod2)) cmod2 ec2))
          (extra-c (reverse (xa-rev-prepend (reverse (xa-cmod-xcmdata cmod2)) ec3)))
-         (rt-data0 (xa-append-fast (xa-air-m4b-rt-data-opts bclo-refs nil) extra-c))
+         (rt-data0 (xa-append-fast (xa-air-m4b-rt-data-opts-otel bclo-refs nil otel-p) extra-c))
          (def-lbls (xa-air-m4b-collect-data-lbls rt-code
                      (xa-air-m4b-collect-data-lbls rt-data0 (xa-lbl-put "xa_bss_base" t nil))))
          (jit-syms (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-x64 rt-fn-lbl-map fpre) def-lbls nil))
-         (rt-data (xa-append-fast (xa-air-m4b-rt-data-opts bclo-refs jit-syms) extra-c))
+         (rt-data (xa-append-fast (xa-air-m4b-rt-data-opts-otel bclo-refs jit-syms otel-p) extra-c))
          (tres (if xao7-p (xa-xao-enc-text-bin rt-code) (xa-xao-enc-text rt-code)))
          (gres
            (cond
@@ -413,9 +415,9 @@
       (xa-xao7-format "_runtime" (if need-init "xa_init__rt_" nil) t tres gres mres cres nil (xa-cmod-new) nil 0)
       (xa-xao-format "_runtime" (if need-init "xa_init__rt_" "NONE") tres gres mres cres nil (xa-cmod-new) 0))))
 ;; Compile the x86-64 portable runtime into a `_runtime` `XAO1` text object.
-(def xa-compile-rt-xao-air-x64 () (xa-compile-rt-xao-air-x64-fmt nil))
+(def xa-compile-rt-xao-air-x64 () (!io !try) (xa-compile-rt-xao-air-x64-fmt nil))
 ;; Compile the x86-64 portable runtime into a `_runtime` `XAO7` binary object.
-(def xa-compile-rt-xao7-air-x64 () (xa-compile-rt-xao-air-x64-fmt t))
+(def xa-compile-rt-xao7-air-x64 () (!io !try) (xa-compile-rt-xao-air-x64-fmt t))
 ;; Build the bundled Linux x86-64 ACR optional runtime manifest (core scheduler, dirty I/O, epoll/uring reactor, par).
 (def- xa-xao-acr-rt-manifest ()
   (let* ((all-forms (xa-append-fast (xa-acr-rt-forms)
@@ -454,7 +456,7 @@
        (error "acr-xao: acr_max_frame is not followed by a quad")))
     (t (xa-xao-acr-patch-max-frame (cdr xs) mf (cons (car xs) acc)))))
 ;; Validate, lower, and verify the unshaken optional ACR runtime routines for `_runtime_acr` XAO compilation.
-(def- xa-xao-acr-lower-rt ()
+(def- xa-xao-acr-lower-rt (otel-p)
   (let* ((man (xa-xao-acr-rt-manifest))
          (manifest (xa-acr-prepare-manifest man))
          (stock-raw (cdr manifest))
@@ -468,9 +470,11 @@
              (opt-lbls (nth 3 vv))
              (asm-norm (nth 4 vv))
              (data-norm (xa-xao-acr-patch-max-frame (nth 5 vv) 4096 nil))
-             (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
-             (merged-lbls (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
-             (opt-fns0 (xa-air-rt-lower-routines opt-rforms "x86-64" merged-sigs))
+             (merged-sigs0 (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
+             (merged-sigs (if otel-p (xa-air-rt-scan-mod-sigs (xa-air-rt-w1-otel-forms) merged-sigs0) merged-sigs0))
+             (merged-lbls0 (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
+             (merged-lbls (if otel-p (xa-air-rt-hdr-lbl-loop (xa-air-rt-w1-otel-forms) merged-lbls0) merged-lbls0))
+             (opt-fns0 (xa-air-rt-lower-routines opt-rforms (xa-air-rt-target-with-otel "x86-64" otel-p) merged-sigs))
              (opt-fns (xa-air-l-fix-effects-opts opt-fns0 t))
              (_asm-ok (xa-acr-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
              (opt-lmod (xa-air-mk-mod (xa-acr-man-name man) opt-data opt-fns (list "privileged")))
@@ -480,19 +484,21 @@
           (list opt-fns opt-data merged-lbls asm-norm data-norm))))))
 ;; Compile the full portable runtime plus the full ACR green-actor runtime (scheduler, dirty I/O, reactor, par,
 ;; handwritten switch/poll ASM, `rt_acr_gc_run` gate, and ACR `.data`) into a linkable x86-64 `_runtime` `XAO1`/`XAO7`.
-(def- xa-compile-rt-acr-xao-air-x64-fmt (xao7-p)
-  (let* ((rt-pr (xa-air-rt-full-mod-and-lbl-map "x86-64"))
+(def- xa-compile-rt-acr-xao-air-x64-fmt (xao7-p) (!io !try)
+  (let* ((otel-p (xa-cli-otel-p))
+         (rt-tgt (xa-air-rt-target-with-otel "x86-64" otel-p))
+         (rt-pr (xa-air-rt-full-mod-and-lbl-map rt-tgt))
          (rt-mod (car rt-pr))
          (rt-fn-lbl-map (cdr rt-pr))
          (fpre (xa-be-x64-fpx-preconds rt-mod))
          (proof-labels (put rt-fn-lbl-map 'xa-fpx-runtime-preconditions fpre))
-         (acr-rt (xa-xao-acr-lower-rt))
+         (acr-rt (xa-xao-acr-lower-rt otel-p))
          (opt-fns (nth 0 acr-rt))
          (opt-data (nth 1 acr-rt))
          (merged-lbls (nth 2 acr-rt))
          (asm-norm (nth 3 acr-rt))
          (acr-data (cons (list (xa-op-id "align8")) (nth 4 acr-rt)))
-         (cmod0 (xa-cmod-upd (xa-cmod-new) :objpfx "_rt_"))
+         (cmod0 (xa-cmod-with-otel (xa-cmod-upd (xa-cmod-new) :objpfx "_rt_") otel-p))
          (rt-dm (xa-be-x64-build-data-map-loop (xa-air-mod-data rt-mod) (map)))
          (rt-res (xa-air-xao-x64-compile-par (xa-air-mod-funcs rt-mod) (xa-air-mod-data rt-mod) proof-labels rt-dm cmod0 nil))
          (rt-pl (if (xa-air-err-p rt-res) (error (cdr rt-res)) (cdr rt-res)))
@@ -508,12 +514,12 @@
          (ipr (if need-init (xa-air-xao-x64-init-ir-as "xa_init__rt_" nil cmod1 "" (map)) (cons cmod1 nil)))
          (cmod2 (car ipr))
          (init-ir (cdr ipr))
-         (tramp-code (xa-append-fast (xa-xao-acr-gc-gate (xa-air-m4b-trampoline-ir) nil nil) (xa-air-m4b-jit-compat-ir)))
+         (tramp-code (xa-append-fast (xa-xao-acr-gc-gate (xa-air-m4b-trampoline-ir-mask (if otel-p 261118 195582)) nil nil) (xa-air-m4b-jit-compat-ir)))
          (rt-code0 (xa-air-xao-x64-flatten-irs opt-irs cmod2
                      (xa-air-xao-x64-flatten-irs rt-irs cmod2
                        (xa-rev-prepend asm-norm (xa-rev-prepend tramp-code nil)))))
          (rt-code (reverse (if need-init (xa-rev-prepend init-ir rt-code0) rt-code0)))
-         (bclo-refs (xa-air-rt-bclo-keys-for (xa-air-rt-bclo-table) nil))
+         (bclo-refs (xa-air-rt-bclo-keys-for (xa-air-rt-bclo-table) otel-p))
          (g2 (xa-emit-data-bigslots (reverse (xa-cmod-xcmbigord cmod2)) cmod2 nil))
          (g3 (xa-emit-data-quoslots (reverse (xa-cmod-xcmquos cmod2)) cmod2 g2))
          (g4 (xa-emit-data-symslots (reverse (xa-cmod-xcmsymord cmod2)) cmod2 g3))
@@ -521,11 +527,11 @@
          (ec2 (xa-emit-data-bigstrs (reverse (xa-cmod-xcmbigord cmod2)) cmod2 ec1))
          (ec3 (xa-emit-data-strs (reverse (xa-cmod-xcmstrord cmod2)) cmod2 ec2))
          (extra-c (xa-append-fast (reverse (xa-rev-prepend (reverse (xa-cmod-xcmdata cmod2)) ec3)) acr-data))
-         (rt-data0 (xa-append-fast (xa-air-m4b-rt-data-opts bclo-refs nil) extra-c))
+         (rt-data0 (xa-append-fast (xa-air-m4b-rt-data-opts-otel bclo-refs nil otel-p) extra-c))
          (def-lbls (xa-air-m4b-collect-data-lbls rt-code
                      (xa-air-m4b-collect-data-lbls rt-data0 (xa-lbl-put "xa_bss_base" t nil))))
          (jit-syms (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-x64 rt-fn-lbl-map fpre) def-lbls nil))
-         (rt-data (xa-append-fast (xa-air-m4b-rt-data-opts bclo-refs jit-syms) extra-c))
+         (rt-data (xa-append-fast (xa-air-m4b-rt-data-opts-otel bclo-refs jit-syms otel-p) extra-c))
          (tres (if xao7-p (xa-xao-enc-text-bin rt-code) (xa-xao-enc-text rt-code)))
          (gres
            (cond
@@ -538,9 +544,9 @@
       (xa-xao7-format "_runtime" (if need-init "xa_init__rt_" nil) t tres gres mres cres nil (xa-cmod-new) nil 0)
       (xa-xao-format "_runtime" (if need-init "xa_init__rt_" "NONE") tres gres mres cres nil (xa-cmod-new) 0))))
 ;; Compile the x86-64 ACR runtime into a `_runtime` `XAO1` text object.
-(def xa-compile-rt-acr-xao-air-x64 () (xa-compile-rt-acr-xao-air-x64-fmt nil))
+(def xa-compile-rt-acr-xao-air-x64 () (!io !try) (xa-compile-rt-acr-xao-air-x64-fmt nil))
 ;; Compile the x86-64 ACR runtime into a `_runtime` `XAO7` binary object.
-(def xa-compile-rt-acr-xao7-air-x64 () (xa-compile-rt-acr-xao-air-x64-fmt t))
+(def xa-compile-rt-acr-xao7-air-x64 () (!io !try) (xa-compile-rt-acr-xao-air-x64-fmt t))
 ;; Compile the embedded standard library into an x86-64 AIR `std_` `XAO1` object with stdlib hooks enabled.
 (def xa-compile-stdlib-xao-air-x64 () (!jit !io !try)
   (xa-compile-xao-air-x64-core (xa-std-embedded-forms) "std_" nil t nil))

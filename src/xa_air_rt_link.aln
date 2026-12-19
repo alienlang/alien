@@ -176,7 +176,8 @@
 
 ;; Lowers the full runtime without effect fixup and pairs it with its complete function-label map.
 (def xa-air-rt-full-mod-and-lbl-map (target)
-  (let* ((rt-mod (xa-air-rt-lower-mod-opts "xa_rt_full" (xa-air-rt-full-merged-forms-for target) target nil))
+  (let* ((forms (xa-air-rt-with-otel-forms (xa-air-rt-full-merged-forms-for target) (xa-air-rt-target-otel-p target)))
+         (rt-mod (xa-air-rt-lower-mod-opts "xa_rt_full" forms target nil))
          (lbl-map (xa-air-rt-add-tramp-lbls
                     (xa-air-rt-build-fn-lbl-loop (xa-air-mod-funcs rt-mod) (map)))))
     (cons rt-mod lbl-map)))
