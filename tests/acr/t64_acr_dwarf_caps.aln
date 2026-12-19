@@ -536,11 +536,57 @@
       (write-file (wp ctx (cat "caps_" (car names) ".aln")) (caps-src (car names)))
       (write-fixture-list ctx (cdr names)))))
 
-;; x86-64 sections: -g at -O1/-O2, variants, caps and contracts at -O1/-O2, fail-closed flags.
+;; Verify `xa-dw-rt-entries` maps escaped compacted `routine\"` / `routine \"` forms in embedded code and skips outer/embedded comments, strings, and `|...|` symbols.
+(def- rt-scanner-check ((tly Tally) (ctx Ctx)) -> Tally (!io !fs !exec)
+  (let* ((hdr (cat ";; Example: (routine\\\"rt_example\\\" () ()) and (routine\\\"rt_comment_only\\\" () ())\n"
+                   ";; stray routine\\\"bad name\\\" and eol routine\\\"\n"
+                   "(quote |\"|)\n"
+                   "(quote |\" \\| routine\\\"rt_fake\\\"|)\n"))
+         (body (cat "(xa-std-parse-lisp \"(routine\\\"rt_example\\\" () ())\")\n"
+                    "(xa-std-parse-lisp \"(; routine\\\"rt_example\\\" is defined above\n"
+                    "  routine\\\"rt_wrap\\\"nil -> (i64) (ret 0))\")\n"
+                    "(xa-std-parse-lisp \"(\\\"foo\\\\\\\";bar\\\" (routine \\\"rt_sp\\\" () ()))\")\n"
+                    "(def- rt-helper () \"(\\n  routine  \\\"rt_helper\\\" () ())\")\n"
+                    "( ; head comment\n"
+                    "  xa-std-parse-lisp \"; runtime prelude\n(routine\\\"rt_probe\\\" ; no params\n () -> (i64) (ret 0))\")\n"
+                    "(xa-std-parse-lisp \"(routine  \\\"rt_esc_cmt\\\" ; escaped nl\\n () -> (i64) (ret 0))\")\n"
+                    "(list 'routine \"rt_lit\" nil)\n"
+                    "(routine \"rt_lit2\" () ())\n"
+                    "(list 'not-a-routine \"rt_probe\" nil)\n"
+                    "(list 'unrelated 'routine \"rt_probe\" nil)\n"
+                    "(xa-std-parse-lisp \"(\\routine\\\"rt_probe\\\" () ())\")\n"
+                    "(xa-std-parse-lisp \"(routine\\\"rt_probe\\\" nil-extra -> (i64) (ret 0))\")\n"
+                    ";; Example: (routine \"rt_probe\" () -> (i64) (ret 0))\n"
+                    "(def xa-dw-example-note () \"See routine\\\"rt_example\\\" for details.\")\n"
+                    "(def xa-dw-example-doc () \"For example, (routine \\\"rt_example\\\" () -> (i64) (ret 0)).\")\n"
+                    "(def xa-dw-example-doc2 () \"(For example, (routine \\\"rt_example\\\" () -> (i64) (ret 0)).)\")\n"))
+         (probe (cat hdr body))
+         (o1 (string-find probe "routine\\\"rt_example\\\"" (len hdr)))
+         (o2 (string-find probe "routine\\\"rt_wrap\\\"" (len hdr)))
+         (o3 (string-find probe "routine \\\"rt_sp\\\"" (len hdr)))
+         (o4 (string-find probe "routine  \\\"rt_helper\\\"" (len hdr)))
+         (o5 (string-find probe "routine\\\"rt_probe\\\"" (len hdr)))
+         (o6 (string-find probe "routine  \\\"rt_esc_cmt\\\"" (len hdr)))
+         (o7 (string-find probe "routine \"rt_lit\"" (len hdr)))
+         (o8 (string-find probe "routine \"rt_lit2\"" (len hdr)))
+         (want (cat "((\"rt_example\" . " (str o1) ") (\"rt_wrap\" . " (str o2)
+                    ") (\"rt_sp\" . " (str o3) ") (\"rt_helper\" . " (str o4)
+                    ") (\"rt_probe\" . " (str o5) ") (\"rt_esc_cmt\" . " (str o6)
+                    ") (\"rt_lit\" . " (str o7) ") (\"rt_lit2\" . " (str o8) "))"))
+         (r (sh/exec-timeout 60 nil (list (at ctx 1) "--call" "xa-dw-rt-entries"
+                                          "--arg" probe "--args" (cat "(0 " (str (len probe)) " nil nil)")) ""))
+         (out (s/trim (at r 1))))
+    (chk tly "xa-dw-rt-entries handles escaped routine\\\" + skips outer/embedded comments, strings & |...| symbols"
+      (and (fx= (at r 0) 0) (equal out want))
+      (cat (both r) " want=" want))))
+
+;; x86-64 sections: -g at -O1/-O2, variants, caps and contracts at -O1/-O2, fail-closed flags, RT scanner.
 (def- x64-sections ((tly Tally) (ctx Ctx)) -> Tally (!io !fs !exec)
-  (fail-closed
-    (contracts-tier (contracts-tier (caps-tier (caps-tier (debug-variants (debug-tier (debug-tier tly ctx "O1") ctx "O2") ctx)
-                                                          ctx "O1") ctx "O2") ctx "O1") ctx "O2")
+  (rt-scanner-check
+    (fail-closed
+      (contracts-tier (contracts-tier (caps-tier (caps-tier (debug-variants (debug-tier (debug-tier tly ctx "O1") ctx "O2") ctx)
+                                                            ctx "O1") ctx "O2") ctx "O1") ctx "O2")
+      ctx)
     ctx))
 
 ;; AArch64 sections under qemu-aarch64 (skipped without it).
