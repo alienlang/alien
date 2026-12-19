@@ -257,14 +257,6 @@
            (a1 (cons (nth 1 mi) acc)))
       (xa-be-x64-sh-locs (cdr moves) (if (null (nth 2 mi)) a1 (cons (nth 2 mi) a1))))))
 
-;; Map each local label to its instruction index.
-(def- xa-be-x64-sh-lbl-pos (iv i n (m !map)) -> map
-  (if (fx>= i n)
-    m
-    (let ((ins (vec-ref iv i)))
-      (xa-be-x64-sh-lbl-pos iv (fx+ i 1) n
-        (if (and (fx= (car ins) 0) (xa-be-x64-peep-local-lbl-p (nth 1 ins))) (put m (nth 1 ins) i) m)))))
-
 ;; Map every label defined in `iv` from index `i` onward (both local labels and non-local intra-function labels such as
 ;; switch `xjta_*` / `xjtd_*` blocks) so CFG walks never mistake an internal target for an external exit.
 (def- xa-be-x64-sh-body-lbl-pos (iv i n (m !map)) -> map
@@ -468,9 +460,22 @@
            (if (and (fx= (car p) 3) (fx= (nth 1 p) 5) (fx= (nth 2 p) off)) (nth 3 p) nil)))
         (t nil)))))
 
-;; Collect, per local label, the list of predecessor facts for jumps (`(cons op r)` or 'bad), and mark labels whose
-;; address escapes (RIP-relative use or data reference) as 'bad.
-(def- xa-be-x64-jrf-preds ((iv vec) i n lbl-pos (m !map)) -> map
+;; Map every label definition (only local labels are consulted) to the frame offset `off` of the first non-label
+;; instruction after its label run when that instruction is `(2 _ 5 off)` (or `'no` otherwise), in a single O(N)
+;; backward pass (last definition wins).
+(def- xa-be-x64-jrf-lbl-offs ((iv vec) i next-off (m !map)) -> map
+  (if (fx< i 0)
+    m
+    (let* ((ins (vec-ref iv i)) (op (car ins)))
+      (if (fx= op 0)
+        (let ((l (nth 1 ins)))
+          (xa-be-x64-jrf-lbl-offs iv (fx- i 1) next-off (if (has m l) m (put m l (if (null next-off) 'no next-off)))))
+        (let ((off (if (and (fx= op 2) (fx= (nth 2 ins) 5)) (nth 3 ins) nil)))
+          (xa-be-x64-jrf-lbl-offs iv (fx- i 1) off m))))))
+
+;; Collect, per local label, the list of predecessor facts for jumps (`(list r adj i)` or 'bad), and mark labels
+;; whose address escapes (RIP-relative use or data reference) as 'bad, in a single O(N) pass using `lbl-off`.
+(def- xa-be-x64-jrf-preds ((iv vec) i n lbl-off (m !map)) -> map
   (if (fx>= i n)
     m
     (let* ((ins (vec-ref iv i))
@@ -478,15 +483,12 @@
            (l (cond
                 ((or (fx= op 5) (fx= op 6) (fx= op 15) (fx= op 16)) (nth 2 ins))
                 ((or (fx= op 7) (fx= op 8) (fx= op 17) (fx= op 47)) (nth 1 ins))
-                (t nil))))
-      (if (or (null l) (not (has lbl-pos l)))
-        (xa-be-x64-jrf-preds iv (fx+ i 1) n lbl-pos m)
-        (let* ((tgt (get lbl-pos l))
-               (first (xa-be-x64-gs-skip-lbls iv tgt n))
-               (ld (if (fx< first n) (vec-ref iv first) nil))
-               (off (if (and (pairp ld) (fx= (car ld) 2) (fx= (nth 2 ld) 5)) (nth 3 ld) nil))
-               (f (cond
-                    ((null off) 'bad)
+                (t nil)))
+           (off (if (null l) nil (get lbl-off l))))
+      (if (null off)
+        (xa-be-x64-jrf-preds iv (fx+ i 1) n lbl-off m)
+        (let* ((f (cond
+                    ((eq off 'no) 'bad)
                     ((or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8))
                      (let ((r (xa-be-x64-jrf-fact iv (fx- i 1) off)))
                        (if (null r) 'bad
@@ -495,7 +497,7 @@
                            (list r adj i)))))
                     (t 'bad)))
                (old (get m l)))
-          (xa-be-x64-jrf-preds iv (fx+ i 1) n lbl-pos (put m l (cons f (if (null old) nil old)))))))))
+          (xa-be-x64-jrf-preds iv (fx+ i 1) n lbl-off (put m l (cons f (if (null old) nil old)))))))))
 
 ;; True when every element of `fs` equals `r`.
 (def xa-be-x64-jrf-all-p (fs r) (cond ((null fs) t) ((equal (car fs) r) (xa-be-x64-jrf-all-p (cdr fs) r)) (t nil)))
@@ -548,14 +550,14 @@
   (cond ((null fs) t) ((has ins-m (nth 2 (car fs))) nil) (t (xa-be-x64-jrf-none-in-p (cdr fs) ins-m))))
 
 ;; Rewrite pass: apply uniform-reg forwarding and planned multi-reg `%r11` join-reload forwarding.
-(def- xa-be-x64-jrf-rw ((iv vec) i n pm drop-m ins-m acc)
+(def- xa-be-x64-jrf-rw ((iv vec) i n pm drop-m ins-m has-drop has-ins acc)
   (if (fx>= i n)
     (reverse acc)
     (let* ((ins (vec-ref iv i))
-           (acc0 (if (has ins-m i) (cons (get ins-m i) acc) acc)))
+           (acc0 (if (and has-ins (has ins-m i)) (cons (get ins-m i) acc) acc)))
       (cond
-        ((has drop-m i)
-         (xa-be-x64-jrf-rw iv (fx+ i 1) n pm drop-m ins-m acc0))
+        ((and has-drop (has drop-m i))
+         (xa-be-x64-jrf-rw iv (fx+ i 1) n pm drop-m ins-m has-drop has-ins acc0))
         ((and (fx= (car ins) 2) (fx= (nth 2 ins) 5) (fx> i 0) (fx= (car (vec-ref iv (fx- i 1))) 0))
          (let* ((ls (xa-be-x64-jrf-run-lbls iv (fx- i 1) nil))
                 (lstart (fx- i (xa-list-len ls)))
@@ -566,9 +568,9 @@
                 (r (cond ((eq jf 'bad) nil) (falls ff) ((pairp jf) (car (car jf))) (t nil))))
            (if (and (not (null r)) (not (eq jf 'bad)) (xa-be-x64-jrf-all-reg-p jf r)
                     (not (fx= r 4)) (not (fx= r 5)) (not (fx= r 11)))
-             (xa-be-x64-jrf-rw iv (fx+ i 1) n pm drop-m ins-m (if (fx= r (nth 1 ins)) acc0 (cons (list 1 (nth 1 ins) r) acc0)))
-             (xa-be-x64-jrf-rw iv (fx+ i 1) n pm drop-m ins-m (cons ins acc0)))))
-        (t (xa-be-x64-jrf-rw iv (fx+ i 1) n pm drop-m ins-m (cons ins acc0)))))))
+             (xa-be-x64-jrf-rw iv (fx+ i 1) n pm drop-m ins-m has-drop has-ins (if (fx= r (nth 1 ins)) acc0 (cons (list 1 (nth 1 ins) r) acc0)))
+             (xa-be-x64-jrf-rw iv (fx+ i 1) n pm drop-m ins-m has-drop has-ins (cons ins acc0)))))
+        (t (xa-be-x64-jrf-rw iv (fx+ i 1) n pm drop-m ins-m has-drop has-ins (cons ins acc0)))))))
 
 ;; Labels of the run of consecutive label instructions ending at index `j` (scanning backwards).
 (def- xa-be-x64-jrf-run-lbls ((iv vec) j acc)
@@ -596,14 +598,28 @@
     ((eq (car fs) 'bad) t)
     (t (xa-be-x64-jrf-any-bad-p (cdr fs)))))
 
-;; Join-reload forwarding over a function's IR.
+;; Scan `xs` for join-reload forwarding candidates: returns bitmask (1 = any `(0 _); (2 _ 5 _)`, 2 = `(0 _); (2 11 5 _)`).
+(def- xa-be-x64-jrf-cand-mask (xs prev-lbl mask)
+  (if (or (null xs) (fx= mask 3)) mask
+    (let* ((ins (car xs)) (op (car ins)))
+      (if (and prev-lbl (fx= op 2) (fx= (nth 2 ins) 5))
+        (xa-be-x64-jrf-cand-mask (cdr xs) nil (fxor mask (if (fx= (nth 1 ins) 11) 3 1)))
+        (xa-be-x64-jrf-cand-mask (cdr xs) (fx= op 0) mask)))))
+
+;; Join-reload forwarding over a function's IR: fast-exits when no `(0 _); (2 _ 5 _)` candidate exists and runs in
+;; strictly O(N) on valid MIR with unique labels.
 (def xa-be-x64-join-reload-fwd (ir)
-  (let* ((iv (xa-air-list-to-vec ir))
-         (n (vec-len iv))
-         (lbl-pos (xa-be-x64-sh-lbl-pos iv 0 n (map)))
-         (pm (xa-be-x64-jrf-preds iv 0 n lbl-pos (map)))
-         (plan (xa-be-x64-jrf-plan-r11 iv 0 n pm (map) (map))))
-    (xa-be-x64-jrf-rw iv 0 n pm (car plan) (cdr plan) nil)))
+  (let ((cm (xa-be-x64-jrf-cand-mask ir nil 0)))
+    (if (fx= cm 0)
+      ir
+      (let* ((iv (xa-air-list-to-vec ir))
+             (n (vec-len iv))
+             (lbl-off (xa-be-x64-jrf-lbl-offs iv (fx- n 1) nil (map)))
+             (pm (xa-be-x64-jrf-preds iv 0 n lbl-off (map)))
+             (plan (if (fx= (fxand cm 2) 0) (cons (map) (map)) (xa-be-x64-jrf-plan-r11 iv 0 n pm (map) (map))))
+             (dm (car plan))
+             (im (cdr plan)))
+        (xa-be-x64-jrf-rw iv 0 n pm dm im (fx> (map-len dm) 0) (fx> (map-len im) 0) nil)))))
 
 ;; Entry-invariant spill-alias forwarding: when a raw non-GC frame slot `dst` (`< gc-floor`) is only ever written
 ;; by `(2 r 5 src); (3 5 dst r)` from a slot `src` written once in the entry block and never overwritten, rewrite all

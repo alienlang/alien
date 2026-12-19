@@ -172,11 +172,28 @@
          ((equal n 3) (list 'xa-op3 id (nth 0 args) (nth 1 args) (nth 2 args)))
          (t (error (cat "xa-asm: invalid operand count for " mn))))))
     (t (error "xa-asm: invalid instruction form"))))
-;; Tail-recursively expand every step in an xa-asm body into a list of ->> pipeline forms.
-(def- xa-asm-steps-loop (ops acc)
-  (if (null ops) (reverse acc) (xa-asm-steps-loop (cdr ops) (cons (xa-asm-step (car ops)) acc))))
+;; Prepend a forward-ordered list of constant IR instruction tuples onto reverse accumulator `acc`.
+(def xa-asm-prepend (xs acc) (if (null xs) acc (xa-asm-prepend (cdr xs) (cons (car xs) acc))))
+;; Return t when every argument in `args` is a self-evaluating numeric or string literal (safe to quote in `xa-asm`).
+(def- xa-asm-const-args-p (args)
+  (cond ((null args) t) ((or (numberp (car args)) (stringp (car args))) (xa-asm-const-args-p (cdr args))) (t nil)))
+;; Expand a short (<8) constant-literal raw step list `raw` onto reversed `->>` step list `acc`.
+(def- xa-asm-flush-raw (raw acc) (if (null raw) acc (xa-asm-flush-raw (cdr raw) (cons (xa-asm-step (car raw)) acc))))
+;; Flush an accumulated constant-literal run (`run-rev`/`raw-rev`) as a single `xa-asm-prepend` (>=8) or raw steps (<8).
+(def- xa-asm-flush-run (run-rev raw-rev rlen acc)
+  (cond ((= rlen 0) acc) ((>= rlen 8) (cons (list 'xa-asm-prepend (list 'quote (reverse run-rev))) acc))
+    (t (xa-asm-flush-raw (reverse raw-rev) acc))))
+;; Tail-recursively expand every step in an xa-asm body, coalescing >=8 constant-literal runs into `xa-asm-prepend`.
+(def- xa-asm-steps-loop (ops run-rev raw-rev rlen acc)
+  (if (null ops) (reverse (xa-asm-flush-run run-rev raw-rev rlen acc))
+    (let ((op (car ops)))
+      (if (and (pairp op) (symbolp (car op)) (not (xa-asm-is-xa-sym-p (car op)))
+               (xa-asm-proper-list-p (cdr op)) (<= (xa-list-len (cdr op)) 3) (xa-asm-const-args-p (cdr op)))
+        (xa-asm-steps-loop (cdr ops) (cons (cons (xa-op-id (string-downcase (str (car op)))) (cdr op)) run-rev)
+          (cons op raw-rev) (+ rlen 1) acc)
+        (xa-asm-steps-loop (cdr ops) nil nil 0 (cons (xa-asm-step op) (xa-asm-flush-run run-rev raw-rev rlen acc)))))))
 ;; Compile-time macro threading x86-64 IR instructions onto a reverse accumulator via ->>.
-(defmacro xa-asm (acc &rest ops) (cons '->> (cons acc (xa-asm-steps-loop ops nil))))
+(defmacro xa-asm (acc &rest ops) (cons '->> (cons acc (xa-asm-steps-loop ops nil nil 0 nil))))
 ;; Lower one xa-emit step into an xa-cmod-emit call or pass through a valid xa-* module helper.
 (def- xa-emit-step (op)
   (cond
@@ -1185,7 +1202,6 @@
 (def xa-peephole-o2 (insts)
   (if (xa-dws-ir-marked-p insts) (xa-dws-peep insts t)
     (let ((p1 (xa-peep-o2-pass-chg insts))) (if (cdr p1) (xa-peep-o2-pass (car p1)) (car p1)))))
-
 ;;; ============================================================================
 ;;; GC-slot liveness pass (gcd): running frame slot counts instead of prologue nil-fill
 ;;; ============================================================================
@@ -1207,7 +1223,6 @@
 ;;; understand (indexed, partial or SIMD rbp-slot stores, header accesses, rbp copies, slot addresses that do not feed
 ;;; the next call, code after the epilogue that is not an exit) makes it return nil: the caller then keeps the full
 ;;; nil-filling prologue.
-
 ;; Bitmask with bits 0..k-1 set: the GC slots a running count of k scans.
 (def xa-gcd-lowmask (k) (if (fx<= k 0) 0 (fx- (fxshl 1 k) 1)))
 ;; Count of slots needed to cover a slot mask: one plus the index of its highest set bit (0 when empty).
@@ -1333,7 +1348,6 @@
 ;; count store goes before (the window's first slot lea when it reads staged slots, else IDX), as (vec 6 idx esc sp ins);
 ;; (vec 7 idx k)
 ;; external jcc (k 0) / jmp (k 1) in a function with landing pads (it may reach them after a GC).
-
 ;; Forward-pass state vector (rebuilt only at epilogues, block exits, lea-rip, escapes and chunk switches):
 ;; 0 ids (label -> id), 1 hmode, 2 ns, 3 nogc, 4 fdead (after mov rsp, rbp), 5 pregs (registers holding a staged
 ;; slot pointer), 6 pesc (slots those pointers expose), 7 tbl (label of the latest lea-rip), 8 the instruction list
@@ -1346,7 +1360,6 @@
 ;; count store goes before (the window's first slot lea when it reads staged slots, else IDX), as (vec 6 idx esc sp ins);
 ;; (vec 7 idx k)
 ;; external jcc (k 0) / jmp (k 1) in a function with landing pads (it may reach them after a GC).
-
 ;; Flush the pending GC slot effects as an event.
 (def- xa-gcd-flush (gen kill evs) (if (and (fx= gen 0) (fx= kill 0)) evs (cons (vec 0 gen kill) evs)))
 ;; Effect of an rbp-based memory operand (base disp width kind) or 'bail: (gen kill st).
@@ -2432,7 +2445,6 @@
     (and (numberp d) (fx>= d 0) (fx< d 8) (not (fx= d 4)) (not (fx= d 5))
          (numberp imm) (not (f64p imm)) (>= imm 0) (<= imm 2147483647)
          (or (fx>= imm 128) (xa-stream-user-mode-p mode)))))
-
 ;; Return bit position `k` in `31..63` when `n == 2^k`, else `-1`.
 (def- xa-stream-pow2-bit-loop (n k)
   (cond
@@ -2616,7 +2628,6 @@
       (if (and (fx> opc 0)
                (xa-stream-r11-dead-after-p (cdr (xa-stream-skip-xdbg rest)) (at r11-env 0) (at r11-env 1) (at r11-env 2) 64))
         opc 0))))
-
 ;; Straight-line fail-closed check that RFLAGS are overwritten before any reader (accepts `(0 L)` and local `(7/8 L)` when `no-lf` holds).
 (def xa-stream-cmpmi-flags-dead-p (xs fuel rk no-lf lbl-m)
   (if (or (null xs) (fx<= fuel 0))
@@ -2634,7 +2645,6 @@
              ((fx= fe 1) t)
              ((fx= fe 0) (xa-stream-cmpmi-flags-dead-p (cdr xs) (fx- fuel 1) rk no-lf lbl-m))
              (t nil))))))))
-
 ;; Single zero-alloc O(I) precheck over `xs` computing `#(rk-ok r11-cand cmp-cand entry-jumped avx-cand)` (or `nil` on
 ;; non-numeric ops), fusing return-kill safety and streaming fusion candidate discovery in one pass.
 (def- xa-stream-fenv-scan (xs elbl user-p rk-ok has59 hasll r11-c cmp-c ej avx-c)
@@ -2700,19 +2710,16 @@
            (xa-stream-fenv-scan rest elbl user-p rk-ok has59 hasll r11-c cmp-c
              (or ej (and (not (null elbl)) (equal (nth 1 ins) elbl))) avx-c))
           (else (xa-stream-fenv-scan rest elbl user-p rk-ok has59 hasll r11-c cmp-c ej avx-c)))))))
-
 ;; True when external target `tgt` is a zero-argument noreturn runtime trap that reads no GPRs.
 (def xa-stream-zero-arg-trap-p (tgt)
   (and (stringp tgt) (fx>= (len tgt) 9) (string-eq-at tgt 0 "rt_")
        (xa-set-has tgt " rt_err_type rt_err_pair rt_err_not_num rt_err_not_str rt_err_not_vec rt_err_notfn rt_prim_oob rt_prim_oob_val rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_err_i32_rng rt_err_u8_rng rt_err_catch_depth rt_sb_cap_err rt_sb_stack_err rt_err_match_arity rt_err_match_fail rt_sandbox_fuel_err rt_gc_oom ")))
-
 ;; True when external direct call `tgt` follows standard Alien/SysV ABI (`rax` & `r11` unread on entry, clobbered).
 (def- xa-stream-call-kills-rax-r11-p (tgt lbl-m)
   (and (stringp tgt) (not (has lbl-m tgt))
        (or (and (fx>= (len tgt) 4) (string-eq-at tgt 0 "xfn_"))
            (equal tgt "rt_alloc") (equal tgt "rt_b_cons")
            (equal tgt "rt_b_equal") (equal tgt "rt_b_str_eq"))))
-
 ;; Zero-alloc packed fixnum `(rd | (wr << 16) | (fe << 32))` for one MIR op (`fe`: `0=none`, `1=kill`, `2=read`).
 ;; Fail-closed `8590000127` (`rd=65535, wr=0, fe=2`) on any unknown op.
 (def xa-stream-reg-rw-pk (ins lbl-m rk)
@@ -2758,13 +2765,11 @@
            (fxor fb rw)))
       (59 (if rk 4295032831 8590000127))
       (else 8590000127))))
-
 ;; Record straight-line per-label `kl-mask` into `km` for every label in `lbls`.
 (def- xa-stream-cmpmi-put-lbls (lbls kl km)
   (if (or (null lbls) (fx= kl 0))
     km
     (xa-stream-cmpmi-put-lbls (cdr lbls) kl (put km (car lbls) kl))))
-
 ;; Advance `xa-stream-cmpmi-scan` by one packed `(rd|wr<<16|fe<<32)` non-fused instruction.
 (def- xa-stream-cmpmi-step-pk (rest pk lbl-m rk ret-rd live-any killed cur-lbls blk-rd blk-kl km f-kl no-lf)
   (let* ((rd (fxand pk 65535))
