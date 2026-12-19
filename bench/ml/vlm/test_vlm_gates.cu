@@ -47,6 +47,10 @@ int main(int argc, char **argv) {
         CHECK(vlm_engine_create(0, &bad, nullptr, &e, &err) == VLM_ERR_INVALID_ARG && !e, "max_media_items=65 rejected");
         bad = vlm_preset_qwen25_vl_7b(VLM_PREC_BF16); bad.max_batch = 9u;
         CHECK(vlm_engine_create(0, &bad, nullptr, &e, &err) == VLM_ERR_INVALID_ARG && !e, "max_batch=9 rejected");
+        bad = vlm_preset_qwen25_vl_7b(VLM_PREC_BF16); bad.tie_word_emb = 2u;
+        CHECK(vlm_engine_create(0, &bad, nullptr, &e, &err) == VLM_ERR_INVALID_ARG && !e, "tie_word_emb=2 rejected");
+        bad = vlm_preset_qwen25_vl_7b(VLM_PREC_BF16); bad.min_pixels = 0u;
+        CHECK(vlm_engine_create(0, &bad, nullptr, &e, &err) == VLM_ERR_INVALID_ARG && !e, "min_pixels=0 rejected");
     }
 
     /* 3. SigLIP engine: native CUDA pool, VMM read-only input, denied 4B interior subspan, writable VMM rejection,
@@ -66,6 +70,8 @@ int main(int argc, char **argv) {
         VlmMediaDesc zmd_w{ VLM_MEDIA_IMAGE, 384, 0, 384, 384, 1, 1.0f, 0 };
         VlmEncodeRequest zreq_w{ 1, 0, &zmd_w, &si, &so };
         CHECK(vlm_engine_encode_images(seng, &zreq_w, nullptr, &err) == VLM_ERR_INVALID_ARG, "siglip W_in=0 rejected");
+        uint64_t req_b = 0ULL;
+        CHECK(vlm_engine_required_encode_bytes(seng, 1, &zmd, &req_b, &err) == VLM_ERR_INVALID_ARG, "siglip required_encode_bytes rejects H_in=0");
 
         /* 16 x 4096x4096 rejection */
         std::vector<VlmMediaDesc> big16(16, VlmMediaDesc{ VLM_MEDIA_IMAGE, 4096, 4096, 384, 384, 1, 1.0f, 0 });

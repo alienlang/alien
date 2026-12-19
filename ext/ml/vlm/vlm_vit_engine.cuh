@@ -95,7 +95,7 @@ static inline int vlm_run_encode_qwen(VlmEngine *eng, const VlmEncodeRequest *re
     uint64_t total_rgb = 0ULL, total_patches = 0ULL;
     for (uint32_t m = 0; m < req->num_media; ++m) {
         const VlmMediaDesc &md = req->media[m];
-        if (!md.h_in || !md.w_in || !md.t_frames || md.media_kind > VLM_MEDIA_VIDEO) {
+        if (!md.h_in || !md.w_in || !md.t_frames || md.media_kind > VLM_MEDIA_VIDEO || md.reserved != 0u) {
             vlm_set_err(err, VLM_ERR_INVALID_ARG, VLM_DMA_DRAINED, "invalid media dim/kind at %u", m);
             return VLM_ERR_INVALID_ARG;
         }
@@ -118,9 +118,10 @@ static inline int vlm_run_encode_qwen(VlmEngine *eng, const VlmEncodeRequest *re
                 return VLM_ERR_BOUNDS;
             }
         }
-        uint64_t gt = (md.media_kind == VLM_MEDIA_IMAGE) ? 1ULL : (uint64_t)((md.t_frames + (md.t_frames & 1u)) / 2u);
-        total_patches += gt * gh * gw;
-        if (total_patches > eng->cfg.max_patches) return VLM_ERR_BOUNDS;
+        uint64_t gt = (md.media_kind == VLM_MEDIA_IMAGE) ? 1ULL : (((uint64_t)md.t_frames + 1ULL) / 2ULL);
+        uint64_t pm = 0ULL;
+        if (!vlm_mul3_u64(gt, gh, gw, &pm) || !vlm_add_u64(total_patches, pm, &total_patches) ||
+            total_patches > eng->cfg.max_patches) return VLM_ERR_BOUNDS;
     }
     int rc = vlm_validate_span(eng, req->rgb_in, total_rgb, 0, err);
     if (rc != VLM_OK) return rc;
