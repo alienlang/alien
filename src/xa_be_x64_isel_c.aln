@@ -5,88 +5,59 @@
 
 ;; Whether any operand is a 256-bit vector: an `imm-type` payload, or a variable whose declared type is one.
 (def xa-be-x64-wide-ops-p (ops valtbl)
-  (cond
-    ((not (pairp ops)) nil)
-    ((let ((op (car ops)))
-       (and (pairp op)
-            (or (and (eq (xa-air-v-op-tag op) 'imm-type) (xa-be-x64-wide-ty-p (xa-air-v-op-arg1 op)))
-                (and (eq (xa-air-v-op-tag op) 'var) (xa-be-x64-wide-ty-p (xa-air-v-op-type op valtbl))))))
-     t)
-    (t (xa-be-x64-wide-ops-p (cdr ops) valtbl))))
-
+  (cond ((not (pairp ops)) nil)
+        ((let ((op (car ops)))
+           (and (pairp op)
+                (or (and (eq (xa-air-v-op-tag op) 'imm-type) (xa-be-x64-wide-ty-p (xa-air-v-op-arg1 op)))
+                    (and (eq (xa-air-v-op-tag op) 'var) (xa-be-x64-wide-ty-p (xa-air-v-op-type op valtbl)))))) t)
+        (t (xa-be-x64-wide-ops-p (cdr ops) valtbl))))
 ;; Whether any parameter entry has a 256-bit vector type.
 (def- xa-be-x64-wide-params-p (ps)
-  (cond
-    ((not (pairp ps)) nil)
-    ((xa-be-x64-wide-ty-p (xa-air-v-param-type (car ps))) t)
-    (t (xa-be-x64-wide-params-p (cdr ps)))))
-
+  (cond ((not (pairp ps)) nil) ((xa-be-x64-wide-ty-p (xa-air-v-param-type (car ps))) t) (t (xa-be-x64-wide-params-p (cdr ps)))))
 ;; Whether any type of a list is a 256-bit vector.
 (def- xa-be-x64-wide-tys-p (ts)
   (cond ((not (pairp ts)) nil) ((xa-be-x64-wide-ty-p (car ts)) t) (t (xa-be-x64-wide-tys-p (cdr ts)))))
-
 ;; Whether an AIR-L instruction op transfers values through the call ABI (arguments in registers or gs:[512..]).
 (def- xa-be-x64-call-op-p (opstr)
   (or (equal opstr "call") (equal opstr "call.u") (equal opstr "call.rt") (equal opstr "call.clo")
       (equal opstr "call.ext") (equal opstr "call.ext.raw") (equal opstr "h.mv.call")))
-
-;; Names the first place where air-fn would pass a 256-bit vector across a function boundary (a parameter, a return
-;; type, a call argument or result, a tail-call or return operand), or returns nil. The SysV parameter, return and
-;; overflow-slot lowering moves at most 128 bits per SIMD value, so such code fails closed (256-bit values are
-;; leaf-local: register-resident inside one function, crossing only block edges).
+;; Names the first place where air-fn would pass a 256-bit vector across a function boundary, or returns nil.
 (def xa-be-x64-wide-abi-site (air-fn)
   (let ((valtbl (xa-air-fn-valtbl air-fn)) (blks (xa-air-fn-blocks air-fn)))
-    (cond
-      ((xa-be-x64-wide-params-p (xa-air-fn-params air-fn)) "a parameter")
-      ((xa-be-x64-wide-tys-p (xa-air-fn-rets air-fn)) "a return value")
-      (t (xa-be-x64-wide-abi-blks blks 0 (xa-air-v-nblks blks) valtbl)))))
-
+    (cond ((xa-be-x64-wide-params-p (xa-air-fn-params air-fn)) "a parameter")
+          ((xa-be-x64-wide-tys-p (xa-air-fn-rets air-fn)) "a return value")
+          (t (xa-be-x64-wide-abi-blks blks 0 (xa-air-v-nblks blks) valtbl)))))
 ;; Scans blocks b..nb-1 for a call, tail-call or return that would carry a 256-bit vector; returns its description.
 (def- xa-be-x64-wide-abi-blks (blks b nb valtbl)
-  (if (fx>= b nb)
-    nil
-    (let* ((blk (if (vecp blks) (vec-ref blks b) (xa-air-v-blk-at blks b)))
-           (bvp (vecp blk))
+  (if (fx>= b nb) nil
+    (let* ((blk (if (vecp blks) (vec-ref blks b) (xa-air-v-blk-at blks b))) (bvp (vecp blk))
            (insts (if bvp (vec-ref blk 4) (xa-air-blk-insts blk)))
            (hit (xa-be-x64-wide-abi-insts insts 0 (if (vecp insts) (vec-len insts) (xa-air-v-ninsts insts)) valtbl))
            (tm (if bvp (vec-ref blk 5) (xa-air-blk-term blk)))
            (top0 (cond ((null tm) nil) ((vecp tm) (vec-ref tm 1)) (t (xa-air-term-op tm))))
            (top (cond ((null top0) "") ((stringp top0) top0) (t (str top0))))
            (c0 (if (fx>= (len top) 3) (char-code-at top 0) 0)))
-      (cond
-        ((not (null hit)) hit)
-        ((and (or (fx= c0 114) (fx= c0 116))
-              (or (equal top "ret") (xa-air-v-tailcall-op-p top))
-              (xa-be-x64-wide-ops-p (if (vecp tm) (vec-ref tm 2) (xa-air-term-args tm)) valtbl))
-         (cat "a " (cat top " operand")))
-        (t (xa-be-x64-wide-abi-blks blks (fx+ b 1) nb valtbl))))))
-
+      (cond ((not (null hit)) hit)
+            ((and (or (fx= c0 114) (fx= c0 116)) (or (equal top "ret") (xa-air-v-tailcall-op-p top))
+                  (xa-be-x64-wide-ops-p (if (vecp tm) (vec-ref tm 2) (xa-air-term-args tm)) valtbl))
+             (cat "a " (cat top " operand")))
+            (t (xa-be-x64-wide-abi-blks blks (fx+ b 1) nb valtbl))))))
 ;; Scans instructions i..n-1 for a call whose argument or result is a 256-bit vector; returns its description.
 (def- xa-be-x64-wide-abi-insts (insts i n valtbl)
-  (if (fx>= i n)
-    nil
-    (let* ((ins (if (vecp insts) (vec-ref insts i) (xa-air-v-inst-at insts i)))
-           (ivp (vecp ins))
-           (op0 (if ivp (vec-ref ins 2) (xa-air-inst-op ins)))
-           (opstr (if (stringp op0) op0 (str op0)))
+  (if (fx>= i n) nil
+    (let* ((ins (if (vecp insts) (vec-ref insts i) (xa-air-v-inst-at insts i))) (ivp (vecp ins))
+           (op0 (if ivp (vec-ref ins 2) (xa-air-inst-op ins))) (opstr (if (stringp op0) op0 (str op0)))
            (c0 (if (fx>= (len opstr) 4) (char-code-at opstr 0) 0)))
-      (if (and (or (fx= c0 99) (and (fx= c0 104) (equal opstr "h.mv.call")))
-               (xa-be-x64-call-op-p opstr)
+      (if (and (or (fx= c0 99) (and (fx= c0 104) (equal opstr "h.mv.call"))) (xa-be-x64-call-op-p opstr)
                (or (xa-be-x64-wide-params-p (if ivp (vec-ref ins 1) (xa-air-inst-dsts ins)))
                    (xa-be-x64-wide-ops-p (if ivp (vec-ref ins 3) (xa-air-inst-args ins)) valtbl)))
         (cat "a " (cat opstr " argument or result"))
         (xa-be-x64-wide-abi-insts insts (fx+ i 1) n valtbl)))))
-
 ;; Check whether an `l.cas` AIR-L instruction operates on a full 64-bit word (not sub-64-bit).
 (def xa-be-x64-cas64-p (ins)
-  (let* ((args (xa-air-inst-args ins))
-         (dsts (xa-air-inst-dsts ins))
-         (has-ty (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
-         (mty
-           (cond
-             (has-ty (str (xa-air-v-op-arg1 (car args))))
-             ((pairp dsts) (str (xa-air-v-param-type (car dsts))))
-             (t "i64"))))
+  (let* ((args (xa-air-inst-args ins)) (dsts (xa-air-inst-dsts ins))
+         (mty (cond ((and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)) (str (xa-air-v-op-arg1 (car args))))
+                    ((pairp dsts) (str (xa-air-v-param-type (car dsts)))) (t "i64"))))
     (not (or (equal mty "b1") (equal mty "i8") (equal mty "i16") (equal mty "i32") (equal mty "f32")))))
 
 ;; Emit a 64-bit `lock cmpxchg` and store the previous value to `d0-xloc`, leaving ZF=1 on success.
@@ -2744,65 +2715,71 @@
        (or (equal op "call") (equal op "call.u") (equal op "call.rt") (equal op "call.clo"))) t)
     (t (xa-be-x64-scd-has-call-p iv (fx+ i 1) n))))
 
-;; True when block `bid` is a cold/unreachable/trap sink block.
+;; True when block `bid` is a cold/unreachable/trap or tiny early-return sink block.
 (def- xa-be-x64-scd-cold-sink-p ((bid i64) (blks vec)) -> bool
-  (let* ((blk (vec-ref blks bid)) (tm (xa-air-blk-term blk))
-         (top (if (null tm) "" (str (xa-air-term-op tm)))))
-    (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold")
-        (equal top "trap") (equal top "unreachable"))))
-
-;; Match a 1..3-block single-pred guarded call chain `rest = [b1 .. b_k b_join ...]` branched from `b0` (`t0`/`f0`):
-;; returns `(sunk-rev . tail-at-join)` or nil when `b0` is not a guarded call branch onto `b_join`.
+  (let* ((blk (vec-ref blks bid)) (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm)))))
+    (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold") (equal top "trap") (equal top "unreachable")
+        (and (equal top "ret") (fx<= (vec-len (xa-air-blk-insts blk)) 2)))))
+;; When `jid` is a short unconditional jump trampoline `(jump X)` (`<= 2` insts), return block id `X`, else `-1`.
+(def- xa-be-x64-scd-join-next ((jid i64) (blks vec) bmap) -> i64
+  (let* ((jb (vec-ref blks jid)) (jtm (xa-air-blk-term jb)))
+    (if (and (not (null jtm)) (equal (str (xa-air-term-op jtm)) "jump") (fx<= (vec-len (xa-air-blk-insts jb)) 2))
+      (let ((t2 (get bmap (nth 1 (car (xa-air-term-args jtm)))))) (if (and (numberp t2) (not (fx= t2 jid))) t2 -1)) -1)))
+;; Match a 1..4-block single-pred guarded call chain `rest = [b1 .. b_k b_join ...]` branched from `b0` (`t0`/`f0`).
 (def- xa-be-x64-scd-chain (rest (t0 i64) (f0 i64) (blks vec) bmap pc align-m (step i64) sunk-rev)
-  (if (or (fx> step 3) (null rest) (null (cdr rest)))
-    nil
+  (if (or (fx> step 4) (null rest) (null (cdr rest))) nil
     (let* ((bk (car rest)) (blk (vec-ref blks bk)) (at (xa-air-blk-attrs blk))
            (tm (xa-air-blk-term blk)) (top (if (null tm) "" (str (xa-air-term-op tm))))
            (iv (xa-air-blk-insts blk)) (ni (vec-len iv))
-           (join-id (cond ((equal (car (if (null sunk-rev) rest (reverse sunk-rev))) t0) f0)
-                          ((equal (car (if (null sunk-rev) rest (reverse sunk-rev))) f0) t0)
-                          (t -1))))
+           (hd (car (if (null sunk-rev) rest (reverse sunk-rev))))
+           (join-id (cond ((equal hd t0) f0) ((equal hd f0) t0) (t -1))))
       (if (or (fx< join-id 0) (fx<= bk 0) (and (not (null align-m)) (has align-m bk))
               (xa-air-v-has-attr-p at "cold") (xa-air-v-has-attr-p at "handler")
-              (xa-air-v-has-attr-p at "loop-header") (fx<= ni 0) (fx> ni 6)
+              (xa-air-v-has-attr-p at "loop-header") (fx> ni 16) (and (fx= step 1) (fx<= ni 0))
               (if (fx= step 1)
                 (or (not (equal (get pc bk) 1)) (not (xa-be-x64-scd-has-call-p iv 0 ni)))
-                (let ((c (get pc bk))) (or (null c) (fx> c 2)))))
-        nil
-        (let ((nx (cadr rest)) (s1 (cons bk sunk-rev)))
+                (let ((c (get pc bk))) (or (null c) (fx> c 2))))) nil
+        (let* ((nx (cadr rest)) (s1 (cons bk sunk-rev))
+               (join2 (xa-be-x64-scd-join-next join-id blks bmap))
+               (at-join (or (equal nx join-id) (and (fx>= join2 0) (equal nx join2)))))
           (cond
-            ((and (equal top "jump") (equal (get bmap (nth 1 (car (xa-air-term-args tm)))) join-id) (equal nx join-id))
-             (cons s1 (cdr rest)))
-            ((and (equal top "br") (equal nx join-id)
+            ((and (equal top "jump") at-join
+                  (let ((jt (get bmap (nth 1 (car (xa-air-term-args tm))))))
+                    (or (equal jt join-id) (and (fx>= join2 0) (equal jt join2))))) (cons s1 (cdr rest)))
+            ((and (equal top "ret") (fx> step 1) (fx< step 4) (not at-join) (equal (get pc nx) 1))
+             (xa-be-x64-scd-chain (cdr rest) t0 f0 blks bmap pc align-m (fx+ step 1) s1))
+            ((and (equal top "br") at-join
                   (let* ((a1 (xa-air-term-args tm))
                          (x0 (get bmap (nth 1 (nth 1 a1)))) (x1 (get bmap (nth 1 (nth 2 a1)))))
-                    (and (not (equal x0 join-id)) (not (equal x1 join-id)))))
-             (cons s1 (cdr rest)))
-            ((and (equal top "br") (fx< step 3)
-                  (let* ((a1 (xa-air-term-args tm))
+                    (and (not (equal x0 join-id)) (not (equal x1 join-id))))) (cons s1 (cdr rest)))
+            ((and (equal top "br") (fx< step 4)
+                  (let* ((a1 (xa-air-term-args tm)) (nx2 (if (pairp (cddr rest)) (car (cddr rest)) -1))
                          (x0 (get bmap (nth 1 (nth 1 a1)))) (x1 (get bmap (nth 1 (nth 2 a1)))))
                     (or (and (equal x0 nx) (xa-be-x64-scd-cold-sink-p x1 blks))
-                        (and (equal x1 nx) (xa-be-x64-scd-cold-sink-p x0 blks)))))
+                        (and (equal x1 nx) (xa-be-x64-scd-cold-sink-p x0 blks))
+                        (and (equal x0 nx) (xa-be-x64-scd-cold-sink-p x0 blks) (equal x1 nx2))
+                        (and (equal x1 nx) (xa-be-x64-scd-cold-sink-p x1 blks) (equal x0 nx2)))))
              (xa-be-x64-scd-chain (cdr rest) t0 f0 blks bmap pc align-m (fx+ step 1) s1))
             (t nil)))))))
-
-;; Sink single-predecessor guarded call-diamond arms (1..3 blocks) to the tail of `ord` so the call-free
-;; fast path `b0 -> join` falls straight through with zero taken jumps.
+;; Sink single-predecessor guarded call-diamond arms (1..4 blocks) to the tail of `ord`.
 (def- xa-be-x64-scd-walk (ord (blks vec) bmap pc align-m hot-rev cold-rev)
-  (if (null ord)
-    (xa-rev-prepend hot-rev (reverse cold-rev))
+  (if (null ord) (xa-rev-prepend hot-rev (reverse cold-rev))
     (let* ((b0 (car ord)) (tm0 (xa-air-blk-term (vec-ref blks b0)))
-           (ch (if (and (pairp (cdr ord)) (pairp (cddr ord)) (not (null tm0)) (equal (str (xa-air-term-op tm0)) "br"))
-                 (let* ((a0 (xa-air-term-args tm0))
-                        (t0 (get bmap (nth 1 (nth 1 a0)))) (f0 (get bmap (nth 1 (nth 2 a0)))))
-                   (if (and (numberp t0) (numberp f0) (or (equal (cadr ord) t0) (equal (cadr ord) f0)))
-                     (xa-be-x64-scd-chain (cdr ord) t0 f0 blks bmap pc align-m 1 nil)
-                     nil))
-                 nil)))
-      (if (null ch)
-        (xa-be-x64-scd-walk (cdr ord) blks bmap pc align-m (cons b0 hot-rev) cold-rev)
-        (xa-be-x64-scd-walk (cdr ch) blks bmap pc align-m (cons b0 hot-rev)
-          (xa-rev-prepend (reverse (car ch)) cold-rev))))))
+           (br0 (and (pairp (cdr ord)) (pairp (cddr ord)) (not (null tm0)) (equal (str (xa-air-term-op tm0)) "br")))
+           (a0 (if br0 (xa-air-term-args tm0) nil))
+           (t0 (if br0 (get bmap (nth 1 (nth 1 a0))) nil)) (f0 (if br0 (get bmap (nth 1 (nth 2 a0))) nil))
+           (ch1 (if (and (numberp t0) (numberp f0) (or (equal (cadr ord) t0) (equal (cadr ord) f0)))
+                  (xa-be-x64-scd-chain (cdr ord) t0 f0 blks bmap pc align-m 1 nil) nil))
+           (b1 (if (and (null ch1) (numberp t0) (numberp f0) (pairp (cddr ord)) (pairp (cdr (cddr ord)))
+                        (or (and (equal (cadr ord) f0) (equal (car (cddr ord)) t0))
+                            (and (equal (cadr ord) t0) (equal (car (cddr ord)) f0)))
+                        (fx>= (xa-be-x64-scd-join-next (cadr ord) blks bmap) 0)) (cadr ord) -1))
+           (ch2 (if (fx>= b1 0) (xa-be-x64-scd-chain (cddr ord) t0 f0 blks bmap pc align-m 1 nil) nil)))
+      (cond ((not (null ch1))
+             (xa-be-x64-scd-walk (cdr ch1) blks bmap pc align-m (cons b0 hot-rev) (xa-rev-prepend (reverse (car ch1)) cold-rev)))
+            ((not (null ch2))
+             (xa-be-x64-scd-walk (cdr ch2) blks bmap pc align-m (cons b1 (cons b0 hot-rev)) (xa-rev-prepend (reverse (car ch2)) cold-rev)))
+            (t (xa-be-x64-scd-walk (cdr ord) blks bmap pc align-m (cons b0 hot-rev) cold-rev))))))
 
 ;; Reorder `ord` by sinking 1..3-block single-predecessor guarded call-diamond arms after the hot fall-through.
 (def xa-be-x64-sink-call-diamonds (ord (blks vec) bmap align-m)

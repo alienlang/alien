@@ -65,29 +65,15 @@
 
 ;; Decode MV block dependencies once rather than interpreting the whole IR on every sweep.
 (def- xa-be-x64-mv-deps-vec (blks i nb lbl-to-bid sv-m acc)
-  (if (fx< i 0)
-    (xa-air-list-to-vec acc)
-    (let* ((blk (vec-ref blks i))
-           (next (fx+ i 1))
-           (ft (if (and (vec-ref blk 3) (fx< next nb)) (list next) nil))
-           (deps (xa-be-x64-mv-blk-deps (vec-ref blk 2) ft lbl-to-bid sv-m)))
-      (xa-be-x64-mv-deps-vec blks (fx- i 1) nb lbl-to-bid sv-m (cons deps acc)))))
-
+  (if (fx< i 0) (xa-air-list-to-vec acc)
+    (let* ((blk (vec-ref blks i)) (next (fx+ i 1)) (ft (if (and (vec-ref blk 3) (fx< next nb)) (list next) nil)))
+      (xa-be-x64-mv-deps-vec blks (fx- i 1) nb lbl-to-bid sv-m (cons (xa-be-x64-mv-blk-deps (vec-ref blk 2) ft lbl-to-bid sv-m) acc)))))
 ;; Evaluate the summary on the current sweep's live-in values.
 (def- xa-be-x64-mv-deps-live-p (deps live-in-m)
-  (cond
-    ((eq deps t) t)
-    ((null deps) nil)
-    ((get live-in-m (car deps)) t)
-    (t (xa-be-x64-mv-deps-live-p (cdr deps) live-in-m))))
-
+  (cond ((eq deps t) t) ((null deps) nil) ((get live-in-m (car deps)) t) (t (xa-be-x64-mv-deps-live-p (cdr deps) live-in-m))))
 ;; Iterate MV-marker liveness backwards with the original 24-sweep fail-closed cap.
 (def- xa-be-x64-mv-solve (dep-vec i last live-in-m iter chg)
-  (if (fx< i 0)
-    (cond
-      ((not chg) live-in-m)
-      ((fx>= iter 23) nil)
-      (t (xa-be-x64-mv-solve dep-vec last last live-in-m (fx+ iter 1) nil)))
+  (if (fx< i 0) (cond ((not chg) live-in-m) ((fx>= iter 23) nil) (t (xa-be-x64-mv-solve dep-vec last last live-in-m (fx+ iter 1) nil)))
     (let* ((old-in (not (null (get live-in-m i))))
            (new-in (xa-be-x64-mv-deps-live-p (vec-ref dep-vec i) live-in-m)))
       (if (eq new-in old-in)
@@ -1003,12 +989,13 @@
     ;; callee-saved or prologue-spilled regs) and returns directly without falling through to `sunk-movs` (just like `'direct`!).
     ((eq (car spec) 'leaf-cfg) spec)
     ((eq (car spec) 'direct)
-    (let* ((eb (cdr spec))
-           (term (cdr eb))
-           (sb (xa-be-x64-sw-subst-body (car eb) cs-copy-m 0 61496 t nil)))
-      (if (and (nth 0 sb) (or allow-empty-tail-p (not (fx= (car term) 7)) (pairp (nth 1 sb))))
-        (list 'direct (nth 1 sb) term)
-        nil)))
+     (let* ((eb (cdr spec)) (term (cdr eb)) (sb (xa-be-x64-sw-subst-body (car eb) cs-copy-m 0 61496 t nil)))
+       (cond ((not (nth 0 sb)) nil)
+             ((and (fx= (car term) 7) (null (nth 1 sb)))
+              (cond ((eq allow-empty-tail-p t) (list 'direct nil term))
+                    ((and (eq allow-empty-tail-p 'ext-tail) (not (xa-be-x64-noreturn-rt-p (nth 1 term)))) (list 'ext-tail nil term))
+                    (t nil)))
+             (t (list 'direct (nth 1 sb) term)))))
     (t
     (let* ((chk-body (nth 1 spec))
            (cc2 (nth 2 spec))
@@ -1019,7 +1006,8 @@
       (if (not (nth 0 sb1))
         nil
         (let ((sb2 (xa-be-x64-sw-subst-body (car eb) cs-copy-m (nth 2 sb1) 61496 t nil)))
-          (if (and (nth 0 sb2) (or allow-empty-tail-p (not (fx= (car term) 7)) (pairp (nth 1 sb2))))
+          (if (and (nth 0 sb2)
+                   (or (eq allow-empty-tail-p t) (not (fx= (car term) 7)) (pairp (nth 1 sb2))))
             (list 'split (nth 1 sb1) cc2 lfrm (nth 1 sb2) term (reverse sunk-movs) cs-copy-m)
             nil)))))))
 
@@ -1042,7 +1030,11 @@
                 (if (null built)
                   best
                   (let* ((pfx1 (xa-cl4 'sw-br (nth 1 ins) lex built pfx-acc))
-                         (nbest (if (xa-be-x64-peep-flags-dead-next-p r1 nil 16) (list pfx1 r1 (reverse sunk-movs)) best)))
+                         (nbest (cond
+                                  ((xa-be-x64-peep-flags-dead-next-p r1 nil 16) (list pfx1 r1 (reverse sunk-movs)))
+                                  ((and (pairp pfx-acc) (xa-be-x64-sw-re-cmp-p (car pfx-acc)))
+                                   (list pfx1 (cons (car pfx-acc) r1) (reverse sunk-movs)))
+                                  (t best))))
                     (xa-be-x64-sw-scan-prefix r1 clean-exits cs-copy-m sunk-movs forbid-wm written allow-et pfx1 nbest))))))))
         ((and (fx= op 1) (xa-be-x64-sw-cs-reg-p (nth 1 ins)) (xa-be-x64-lv-caller-gpr-p (nth 2 ins))
               (not (has cs-copy-m (nth 1 ins))) (fx= (fxand written (fxshl 1 (nth 2 ins))) 0))
@@ -1270,6 +1262,10 @@
                   (let ((er (xa-be-x64-sw-emit-leaf-cfg built slbl cmod1 stubs-acc)))
                     (xa-be-x64-sw-rewrite-pfx (cdr xs) pro rem air-l-fn fr spill-m sv-m use-cnt-m stub-lbl-m inj-m (cdr er)
                       (xa-cl3 5 cc slbl pfx-acc) (car er))))
+                 ((eq (car built) 'ext-tail)
+                  (let ((inv (xa-be-x64-invert-cc cc)))
+                    (xa-be-x64-sw-rewrite-pfx (cdr xs) pro rem air-l-fn fr spill-m sv-m use-cnt-m stub-lbl-m inj-m cmod1
+                      (xa-cl2 0 slbl (cons (nth 2 built) (xa-cl3 5 inv slbl pfx-acc))) stubs-acc)))
                  ((eq (car built) 'direct)
                   (let ((st1 (cons (nth 2 built) (xa-rev-prepend (nth 1 built) (xa-cl2 0 slbl stubs-acc)))))
                     (xa-be-x64-sw-rewrite-pfx (cdr xs) pro rem air-l-fn fr spill-m sv-m use-cnt-m (put stub-lbl-m lex (cons slbl built)) inj-m cmod1
@@ -1527,10 +1523,10 @@
                                     (fx= (char-code-at fn-lbl 1) 116)
                                     (fx= (char-code-at fn-lbl 2) 95)))
                      (allow-split (fx<= (xa-list-len pro) 16))
-                     (clean-exits (xa-be-x64-sw-collect-exits rest rest cand-m allow-et allow-split forbid-wm nil nil (map))))
+                     (clean-exits (xa-be-x64-sw-collect-exits rest rest cand-m t allow-split forbid-wm nil nil (map))))
                 (if (fx= (map-len clean-exits) 0)
                   (xa-be-x64-sw-fallback ir pre-pro pro rest fr spill-m cmod swhr-ok-p)
-                  (let ((cut (xa-be-x64-sw-scan-prefix rest clean-exits (map) nil forbid-wm 0 allow-et nil nil)))
+                  (let ((cut (xa-be-x64-sw-scan-prefix rest clean-exits (map) nil forbid-wm 0 (if allow-et t 'ext-tail) nil nil)))
                     (if (null cut)
                       (xa-be-x64-sw-fallback ir pre-pro pro rest fr spill-m cmod swhr-ok-p)
                       (let* ((rem (nth 1 cut))

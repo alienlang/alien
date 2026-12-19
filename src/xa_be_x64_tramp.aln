@@ -2364,7 +2364,6 @@
                       (xa-be-x64-lc-rw-fn ir (nth 0 hit) (nth 1 hit) (nth 2 hit) (nth 3 hit) (nth 4 hit)
                         (nth 5 hit) (nth 6 hit) (nth 7 hit) lp nil nil -1 0 lt-m no-mv-ret-p ctx nhr-p nil nil))))))))))))
 
-
 ;; Cold-region prologue shrink-wrapping (`xa-be-x64-sw-hot-region`).
 (def- xa-be-x64-swhr-dbg-lbl-p (l)
   (and (stringp l) (fx>= (len l) 5) (string-eq-at l 0 "xdbg_")))
@@ -2603,42 +2602,39 @@
     ((null xs) (if (null wl) t (xa-be-x64-crf-exits-wl (car wl) (cdr wl) seen tails saves want-epi (fx- fuel 1))))
     (t
      (let* ((ins (car xs))
-            (op (car ins)))
+            (op (car ins))
+            (f1 (fx- fuel 1)))
        (cond
-         ((equal ins '(18 5))
+         ((or (equal ins '(18 5)) (fx= op 21))
           (cond
             (want-epi nil)
             ((null wl) t)
-            (t (xa-be-x64-crf-exits-wl (car wl) (cdr wl) seen tails saves want-epi (fx- fuel 1)))))
+            (t
+             (xa-be-x64-crf-exits-wl (car wl) (cdr wl) seen tails saves want-epi f1))))
          ((and (not want-epi) (fx= op 9)) nil)
-         ((let ((em (xa-be-x64-crf-match-epi xs saves))) (not (null em)))
+         ((not (null (xa-be-x64-crf-match-epi xs saves)))
           (cond
             ((not want-epi) nil)
             ((null wl) t)
-            (t (xa-be-x64-crf-exits-wl (car wl) (cdr wl) seen tails saves want-epi (fx- fuel 1)))))
-         ((fx= op 21)
-          (cond
-            (want-epi nil)
-            ((null wl) t)
-            (t (xa-be-x64-crf-exits-wl (car wl) (cdr wl) seen tails saves want-epi (fx- fuel 1)))))
+            (t
+             (xa-be-x64-crf-exits-wl (car wl) (cdr wl) seen tails saves want-epi f1))))
          ((and (or (fx= op 7) (fx= op 8)) (has tails (nth 1 ins)))
           (let ((lbl (nth 1 ins)))
             (if (has seen lbl)
-              (if (null wl) t (xa-be-x64-crf-exits-wl (car wl) (cdr wl) seen tails saves want-epi (fx- fuel 1)))
-              (xa-be-x64-crf-exits-wl (get tails lbl) wl (put seen lbl t) tails saves want-epi (fx- fuel 1)))))
+              (if (null wl) t (xa-be-x64-crf-exits-wl (car wl) (cdr wl) seen tails saves want-epi f1))
+              (xa-be-x64-crf-exits-wl (get tails lbl) wl (put seen lbl t) tails saves want-epi f1))))
          ((or (fx= op 7) (fx= op 8) (fx= op 75))
-          (if (null wl) t (xa-be-x64-crf-exits-wl (car wl) (cdr wl) seen tails saves want-epi (fx- fuel 1))))
+          (if (null wl) t (xa-be-x64-crf-exits-wl (car wl) (cdr wl) seen tails saves want-epi f1)))
          ((and (or (fx= op 5) (fx= op 6)) (has tails (nth 2 ins)))
           (let ((lbl (nth 2 ins)))
-            (if (has seen lbl)
-              (xa-be-x64-crf-exits-wl (cdr xs) wl seen tails saves want-epi (fx- fuel 1))
-              (xa-be-x64-crf-exits-wl (cdr xs) (cons (get tails lbl) wl) (put seen lbl t) tails saves want-epi (fx- fuel 1)))))
+            (if (has seen lbl) (xa-be-x64-crf-exits-wl (cdr xs) wl seen tails saves want-epi f1)
+              (xa-be-x64-crf-exits-wl (cdr xs) (cons (get tails lbl) wl) (put seen lbl t) tails saves want-epi f1))))
          ((fx= op 0)
           (let ((lbl (nth 1 ins)))
             (if (has seen lbl)
-              (if (null wl) t (xa-be-x64-crf-exits-wl (car wl) (cdr wl) seen tails saves want-epi (fx- fuel 1)))
-              (xa-be-x64-crf-exits-wl (cdr xs) wl (put seen lbl t) tails saves want-epi (fx- fuel 1)))))
-         (t (xa-be-x64-crf-exits-wl (cdr xs) wl seen tails saves want-epi (fx- fuel 1))))))))
+              (if (null wl) t (xa-be-x64-crf-exits-wl (car wl) (cdr wl) seen tails saves want-epi f1))
+              (xa-be-x64-crf-exits-wl (cdr xs) wl (put seen lbl t) tails saves want-epi f1))))
+         (t (xa-be-x64-crf-exits-wl (cdr xs) wl seen tails saves want-epi f1)))))))
 
 ;; Find the instruction tail immediately after the matched prologue `(18 5) ...`, or nil.
 (def- xa-be-x64-crf-after-pro (xs)
@@ -2646,19 +2642,33 @@
         ((equal (car xs) '(18 5)) (let ((pm (xa-be-x64-crf-match-pro xs))) (if (null pm) nil (cdr pm))))
         (t (xa-be-x64-crf-after-pro (cdr xs)))))
 
-;; True when `air-fn` is `-O2` (`loop-opt`) with computed zero alloc/move/hp/trap/div/sync/noreturn effects and zero caps.
-(def xa-be-x64-crf-nogc-fn-p (air-fn) -> bool
+;; Shared `-O2` (`loop-opt`), handler-free, cap-free effect-mask predicate for CRF compaction.
+(def- xa-be-x64-crf-eff-ok-p (air-fn (mask i64)) -> bool
   (if (null air-fn) nil
     (let ((effs (xa-air-fn-effects air-fn)) (caps (xa-air-fn-caps air-fn)) (at (xa-air-fn-attrs air-fn)))
-      (and (numberp effs) (fx= (fxand effs 508) 0) (numberp caps) (fx= caps 0)
-           (xa-air-v-has-attr-p at "loop-opt")
-           (not (xa-air-v-has-attr-p at "unfixed-eff"))
+      (and (numberp effs) (fx= (fxand effs mask) 0) (numberp caps) (fx= caps 0)
+           (xa-air-v-has-attr-p at "loop-opt") (not (xa-air-v-has-attr-p at "unfixed-eff"))
            (not (xa-air-v-has-attr-p at "ffi-export"))
            (not (xa-air-ra-blocks-have-handler-p (xa-air-fn-blocks air-fn) 0 (xa-air-v-nblks (xa-air-fn-blocks air-fn))))))))
 
+;; True when `air-fn` is `-O2` (`loop-opt`) with computed zero alloc/move/hp/trap/div/sync/noreturn effects and zero caps.
+(def xa-be-x64-crf-nogc-fn-p (air-fn) -> bool
+  (xa-be-x64-crf-eff-ok-p air-fn 508))
+
+;; True when `ins` is a pure flag-setting compare (`cmp`/`test`) safe to re-emit after a shrink-wrapped prologue.
+(def xa-be-x64-sw-re-cmp-p (ins) -> bool
+  (and (pairp ins) (numberp (car ins))
+       (let ((op (car ins)))
+         (or (and (fx= op 10) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5)))
+             (and (or (fx= op 22) (fx= op 28)) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5))
+                  (not (fx= (nth 2 ins) 4)) (not (fx= (nth 2 ins) 5)))))))
+
 ;; True when `ir` is eligible for SysV zero-alloc push/pop compaction (self-calls or interprocedurally-proven `nogc` user calls).
 (def xa-be-x64-crf-self-nogc-ok-ex-p (ir air-fn saves (used-cs i64) has-trap-jmp) -> bool
-  (let ((any-user-p (xa-be-x64-crf-nogc-fn-p air-fn)))
+  (let ((any-user-p (or (xa-be-x64-crf-nogc-fn-p air-fn)
+                        (and (null saves) (not (null air-fn))
+                             (xa-be-x64-crf-eff-ok-p air-fn 476)
+                             (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "crf-notrap")))))
     (and (not has-trap-jmp) (fx= (fxand used-cs 12288) 0) (not (xa-be-x64-crf-has-heap-p saves))
          (pairp ir) (fx= (car (car ir)) 0) (stringp (nth 1 (car ir)))
          (xa-be-x64-crf-self-nogc-scan ir (nth 1 (car ir)) any-user-p nil nil)
@@ -2717,11 +2727,57 @@
           (xa-be-x64-pp-m32-dead-wl r (cdr xs) wl seen lt-m sr call-ar-m win64-p (fx- fuel 1)))
          (t nil))))))
 
+;; Try fusing 3-load + 2-OR + `je/jne` into `(135 d b0 d0) (391 d b1 d1) (391 d b2 d2) jcc`, returning `(cons rest emitted-rev)` or nil.
+(def- xa-be-x64-pp-m32-or3 (i0 r1 lt-m sr call-ar-m win64-p)
+  (if (not (and (pairp r1) (pairp (cdr r1)) (pairp (cddr r1)) (pairp (cdr (cddr r1))) (pairp (cddr (cddr r1)))))
+    nil
+    (let* ((i1 (car r1))
+           (i2 (cadr r1))
+           (i3 (car (cddr r1)))
+           (i4 (cadr (cddr r1)))
+           (i5 (car (cddr (cddr r1))))
+           (tail (cdr (cddr (cddr r1)))))
+      (if (not (and (fx= (car i1) 135) (fx= (car i2) 135)
+                    (or (fx= (car i3) 25) (fx= (car i3) 281)) (or (fx= (car i4) 25) (fx= (car i4) 281))
+                    (fx= (car i5) 5) (or (equal (nth 1 i5) "e") (equal (nth 1 i5) "ne")) (has lt-m (nth 2 i5))))
+        nil
+        (let* ((r0 (nth 1 i0))
+               (ra (nth 1 i1))
+               (rb (nth 1 i2))
+               (o1d (nth 1 i3))
+               (o1s (nth 2 i3))
+               (o2d (nth 1 i4))
+               (o2s (nth 2 i4))
+               (o1-ok (or (and (fx= o1d ra) (fx= o1s rb)) (and (fx= o1d rb) (fx= o1s ra))))
+               (fwd (and o1-ok (fx= o2d r0) (fx= o2s o1d)))
+               (rev (and o1-ok (fx= o2d o1d) (fx= o2s r0)))
+               ;; Always preserve exact original load order `i0 -> i1 -> i2` (sound even for `l.load.sc`/`l.load.vol`).
+               (acc-r o2d)
+               (d1 (if fwd ra r0))
+               (d2 (cond (fwd rb) ((fx= o2d ra) rb) (t ra)))
+               (b0 (nth 2 i0)) (b1 (nth 2 i1)) (b2 (nth 2 i2))
+               (tgt (get lt-m (nth 2 i5))))
+          (if (and (or fwd rev) (not (fx= acc-r d1)) (not (fx= acc-r d2)) (not (fx= d1 d2))
+                   (not (fx= acc-r 4)) (not (fx= acc-r 5)) (not (fx= d1 4)) (not (fx= d1 5)) (not (fx= d2 4)) (not (fx= d2 5))
+                   (not (fx= r0 b1)) (not (fx= r0 b2)) (not (fx= ra b2))
+                   (or fwd (not (fx= acc-r b0)))
+                   (not (fx= acc-r b1)) (not (fx= acc-r b2))
+                   (xa-be-x64-i32-fits (nth 3 i0)) (xa-be-x64-i32-fits (nth 3 i1)) (xa-be-x64-i32-fits (nth 3 i2))
+                   (xa-be-x64-pp-r2-flags-dead-lt-p tail lt-m 16) (xa-be-x64-pp-r2-flags-dead-lt-p tgt lt-m 16)
+                   (xa-be-x64-pp-m32-dead-wl d1 tail nil (map) lt-m sr call-ar-m win64-p 64)
+                   (xa-be-x64-pp-m32-dead-wl d1 tgt nil (map) lt-m sr call-ar-m win64-p 64)
+                   (xa-be-x64-pp-m32-dead-wl d2 tail nil (map) lt-m sr call-ar-m win64-p 64)
+                   (xa-be-x64-pp-m32-dead-wl d2 tgt nil (map) lt-m sr call-ar-m win64-p 64))
+            (cons tail (list i5 (list 391 acc-r b2 (nth 3 i2)) (list 391 acc-r b1 (nth 3 i1)) (list 135 acc-r b0 (nth 3 i0)))) nil))))))
+
 ;; Fuse `mov r, [mem]; cmp r, imm32` -> `cmp dword [mem], imm32` and `mov r, [mem]; or dst, r` -> `or dst, [mem]`.
 (def- xa-be-x64-pp-m32-walk (xs lt-m sr call-ar-m win64-p acc)
   (if (null xs) (reverse acc)
-    (let* ((i0 (car xs)) (r1 (cdr xs)) (op0 (car i0)))
+    (let* ((i0 (car xs)) (r1 (cdr xs)) (op0 (car i0))
+           (m3 (if (fx= op0 135) (xa-be-x64-pp-m32-or3 i0 r1 lt-m sr call-ar-m win64-p) nil)))
       (cond
+        ((not (null m3))
+         (xa-be-x64-pp-m32-walk (car m3) lt-m sr call-ar-m win64-p (append (cdr m3) acc)))
         ((and (fx= op0 135) (pairp r1) (pairp (cdr r1))
               (let ((i1 (car r1)) (i2 (cadr r1)))
                 (and (fx= (car i2) 5) (or (equal (nth 1 i2) "e") (equal (nth 1 i2) "ne")) (has lt-m (nth 2 i2))
@@ -2758,6 +2814,7 @@
         ((and (fx= (car (car xs)) 135)
               (let ((op1 (car (cadr xs))) (op2 (car (car (cddr xs)))))
                 (or (and (or (fx= op1 28) (fx= op1 10)) (fx= op2 5))
+                    (and (fx= op1 135) (fx= op2 135))
                     (and (fx= op1 135) (or (fx= op2 25) (fx= op2 281)) (pairp (cdr (cddr xs))) (fx= (car (cadr (cddr xs))) 5))))) t)
         (t (xa-be-x64-pp-has-m32-p (cdr xs)))))
 

@@ -282,7 +282,8 @@
              ((or (symbolp x) (stringp x)) (xa-air-ident-str x))
              (t nil))))
     (or (equal k "h-final") (equal k "wproof-body") (equal k "wproof-calls") (equal k "fpre") (equal k "mod-local")
-        (equal k "raw-mv") (equal k "raw-f64-v2") (equal k "closed-world") (equal k "leaf-nojt") (equal k "ipa-ub"))))
+        (equal k "raw-mv") (equal k "raw-f64-v2") (equal k "closed-world") (equal k "leaf-nojt") (equal k "ipa-ub")
+        (equal k "crf-notrap"))))
 
 ;; Rejects (attr k v) keys that have dedicated first-class clause syntax.
 (def- xa-air-reserved-attr-key-p (k)
@@ -1405,7 +1406,7 @@
   (if (null xs)
     (reverse acc)
     (let ((x (car xs)))
-      (if (equal x "mod-local")
+      (if (or (equal x "mod-local") (equal x "crf-notrap"))
         (xa-air-fmt-fn-extra-attrs (cdr xs) acc)
         (xa-air-fmt-fn-extra-attrs (cdr xs)
           (cons (cond
