@@ -1233,9 +1233,10 @@ static bool rt_os_prepare(RtState *st, RtDistGroup *pg, RtOsChan *c, uint32_t t,
         c->nonce_off = region;
         c->shm_bytes = (region + 64u + 4095u) & ~(size_t)4095u; /* + the nonce word after the flags */
         if (pg->rank != 0) return true;
-        static uint32_t ctr;
+        static _Atomic uint32_t ctr = 0;
+        uint32_t id = atomic_fetch_add_explicit(&ctr, 1u, memory_order_relaxed) + 1u;
         snprintf(c->shm_name, sizeof(c->shm_name), "/alien-os-%d-%d-%" PRIu64 "-%u", (int)getpid(), pg->pg_id,
-                 g_dist_close_gen[pg->pg_id], ++ctr);
+                 g_dist_close_gen[pg->pg_id], id);
         int fd = shm_open(c->shm_name, O_RDWR | O_CREAT | O_EXCL, 0600);
         if (fd < 0) return false;
         c->shm_linked = true;
@@ -1463,10 +1464,11 @@ static bool rt_os_mm_prepare(RtState *st, RtDistGroup *pg, RtOsChan *c, RtOsRec 
                 (void)g_osg.cuMemRelease(mh);
                 continue;
             }
-            static uint32_t mm_ctr;
+            static _Atomic uint32_t mm_ctr = 0;
+            uint32_t mm_id = atomic_fetch_add_explicit(&mm_ctr, 1u, memory_order_relaxed) + 1u;
             char sname[64];
             snprintf(sname, sizeof(sname), "alien-mm-%d-%d-%" PRIu64 "-%u",
-                     (int)getpid(), pg->pg_id, g_dist_close_gen[pg->pg_id], ++mm_ctr);
+                     (int)getpid(), pg->pg_id, g_dist_close_gen[pg->pg_id], mm_id);
             struct sockaddr_un sa;
             memset(&sa, 0, sizeof(sa));
             sa.sun_family = AF_UNIX;
@@ -1995,12 +1997,14 @@ static bool rt_os_progress(const RtDistGroup *pg, uint64_t *entered, uint64_t *d
  * A/B measurement); by default they carry none and the replay wait clocks them from the host progress words. Local
  * (it changes no kernel and no record). */
 static bool rt_os_marks_env(void) {
-    static int v = -1;
-    if (v < 0) {
+    static _Atomic int v = -1;
+    int cur = atomic_load_explicit(&v, memory_order_relaxed);
+    if (cur < 0) {
         const char *e = getenv("ALIEN_ML_DIST_ONESHOT_MARKS");
-        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        cur = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        atomic_store_explicit(&v, cur, memory_order_relaxed);
     }
-    return v == 1;
+    return cur == 1;
 }
 
 static const char *rt_os_errname(uint32_t e) {

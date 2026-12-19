@@ -1670,7 +1670,7 @@ error:
     pq_error(fd, req, s, r->arrow, false);
 }
 
-static bool pq_dispatch(RtState *st, int fd, uint64_t req, const char *verb, char *rest) {
+RT_NOINLINE static bool pq_dispatch(RtState *st, int fd, uint64_t req, const char *verb, char *rest) {
     bool arrow = !strncmp(verb, "ARROW_", 6);
     if (!arrow && strncmp(verb, "PARQUET_", 8)) return false;
     const char *op = verb + (arrow ? 6 : 8);

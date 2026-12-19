@@ -142,7 +142,7 @@ static int g_saw_exact = 0;
 static const void *g_last_img = NULL;
 
 /* Fake driver loader: records whether it received exactly the expected NUL-terminated PTX. */
-static int fake_load(void *mod, const void *img, unsigned int n, void *opts, void **vals) {
+static int fake_load(struct CUmod_st **mod, const void *img, unsigned int n, int *opts, void **vals) {
     (void)mod;
     (void)n;
     (void)opts;
@@ -154,7 +154,7 @@ static int fake_load(void *mod, const void *img, unsigned int n, void *opts, voi
 }
 
 /* Fake loader that never reads the image (for pass-through checks of buffers that are not NUL-terminated). */
-static int fake_load_opaque(void *mod, const void *img, unsigned int n, void *opts, void **vals) {
+static int fake_load_opaque(struct CUmod_st **mod, const void *img, unsigned int n, int *opts, void **vals) {
     (void)mod;
     (void)n;
     (void)opts;
@@ -165,14 +165,14 @@ static int fake_load_opaque(void *mod, const void *img, unsigned int n, void *op
 }
 
 /* Exported under the driver symbol name so dlsym(RTLD_DEFAULT, "cuModuleLoadDataEx") finds it (-rdynamic). */
-int cuModuleLoadDataEx(void *mod, const void *img, unsigned int n, void *opts, void **vals);
-int cuModuleLoadDataEx(void *mod, const void *img, unsigned int n, void *opts, void **vals) {
+int cuModuleLoadDataEx(struct CUmod_st **mod, const void *img, unsigned int n, int *opts, void **vals);
+int cuModuleLoadDataEx(struct CUmod_st **mod, const void *img, unsigned int n, int *opts, void **vals) {
     return fake_load(mod, img, n, opts, vals) + 7;
 }
 
 /* Regression: a caller-owned, exact-sized heap buffer holding a truncated packed blob is never decoded or read. */
 static void unregistered_suite(const unsigned char *blob, size_t n) {
-    void *mod = NULL;
+    struct CUmod_st *mod = NULL;
     size_t cut = n < 300u ? n : 300u;
     unsigned char *buf = (unsigned char *)malloc(cut);
     if (!buf) return;
@@ -188,7 +188,7 @@ static void unregistered_suite(const unsigned char *blob, size_t n) {
 }
 
 static void shim_suite(const unsigned char *blob, size_t n, const unsigned char *ptx, size_t plen) {
-    void *mod = NULL;
+    struct CUmod_st *mod = NULL;
     rt_ptxz_test_register(blob, n);
     g_expect = ptx;
     g_expect_len = plen;

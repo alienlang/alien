@@ -128,18 +128,10 @@ static void rt_fp8_lt_prepare(struct RtCublasLt *lt, RtLtEntry *e, RtLtKey key) 
 
 static inline bool rt_fp8_driver_is_capturing(const RtState *st) {
     if (!st) return false;
-    if (st->cu.is_capturing) return true;
-    typedef CUresult (*FnCap)(CUstream, int *);
-    static FnCap cached_fn = NULL;
-    static void *cached_dl = NULL;
-    void *dl = st->cu.dl_handle ? st->cu.dl_handle : RTLD_DEFAULT;
-    if (dl != cached_dl) {
-        cached_fn = (FnCap)dlsym(dl, "cuStreamIsCapturing");
-        cached_dl = dl;
-    }
-    if (!cached_fn) return false;
+    if (st->cu.is_capturing || st->cu.capture_stuck) return true;
+    if (!st->cu.cuStreamIsCapturing) return false;
     int cap = 0;
-    CUresult cr = cached_fn(st->cu.stream, &cap);
+    CUresult cr = st->cu.cuStreamIsCapturing(st->cu.stream, &cap);
     /* Fail closed on any active/invalidated capture (cap != 0) or driver query error (incl. 906). */
     return cr != CUDA_SUCCESS || cap != 0;
 }
