@@ -108,7 +108,7 @@ Rather than trying to formally verify the entire optimizing compiler (`src/xa_*.
   - Rejects closure creation/calls (`h.clo.new`, `call.clo`, `apply`, `funcall`), exception handling (`xa-try`), `with-arena` regions, Wasm/AArch64 static `xq_*` quoted aggregates, and user mutable globals (`xa_mut_globals`).
 - **Trusted Computing Base (TCB):**
   - Lean 4.36.0 kernel, the 7 Init-only proof modules in [`bench/verify/tv/`](../bench/verify/tv/), the exact 25-file pinned driver import closure (`build/alien-tv --check-tcb-closure --strict`, `0` `src/` imports), the frontend parser/typechecker producing `tv_hmod_src.sexp`, GNU binutils (`as`, `ld`, `objdump`) for x86-64 native binding, and unverified runtime library implementations.
-  - For the complementary clean-room Lean 4.36.0 x86-64 Tier-1 machine-code codec and packed ELF64 model (`bench/verify/tv/x86/`), see [Alien TV x86-64 & Validators Design](ALIEN-TV-X86-VALIDATORS-DESIGN.md).
+  - For the complementary clean-room Lean 4.36.0 x86-64 Tier-1 machine-code codec and packed ELF64 model ([`bench/verify/tv/x86/`](../bench/verify/tv/x86/)), see [Alien TV x86-64 & Validators Design](ALIEN-TV-X86-VALIDATORS-DESIGN.md).
 
 ---
 
@@ -119,7 +119,7 @@ Rather than trying to formally verify the entire optimizing compiler (`src/xa_*.
   - [`tests/tv/tv_suite_test.aln`](../tests/tv/tv_suite_test.aln): 66 CLI, security, `-O1`/`-O2` parity, `umask`, timeout/process-group reaping, `k=32` sequential-branch scaling, 70-function parallel `pmap`, and live Stage 1/2/3 miscompile-rejection checks across x86-64, AArch64, and Wasm32.
   - [`tests/tv/tv_diff_fidelity_test.aln`](../tests/tv/tv_diff_fidelity_test.aln): 58 exact per-vector cross-target observations checking bit-for-bit parity across `TvSemantics`, `TvStage2` (x86-64/AArch64), `TvStage3Wasm`, native x86-64 ELF, `qemu-aarch64`, and Node.js Wasm32.
   - [`tests/tv/run_tv_negatives.aln`](../tests/tv/run_tv_negatives.aln): Gate A (`51/51` frozen catalog mutants + live binary/GAS/ELF/certificate/TCB exploits killed at `100%`) and Gate B (positive 200-cycle Wasm32 EH recovery + `4/4` type-preserving runtime-premise mutations).
-  - [`tests/tv/run_tv_pilots.aln`](../tests/tv/run_tv_pilots.aln): Pilot Groups 1 to 4 (`lib/crypto_mlkem_ntt.aln` all 5 roots, `lib/crypto_aes_ct.aln` on all 3 targets, `lib/zstd_fse.aln`, `K1..K4` incl. `--wasm-compact` and `export-c`, and 70-function scaling) verifying exact byte parity and runtime output equality across x86-64, AArch64, and Wasm32.
+  - [`tests/tv/run_tv_pilots.aln`](../tests/tv/run_tv_pilots.aln): Pilot Groups 1 to 4 ([`lib/crypto_mlkem_ntt.aln`](../lib/crypto_mlkem_ntt.aln) all 5 roots, [`lib/crypto_aes_ct.aln`](../lib/crypto_aes_ct.aln) on all 3 targets, [`lib/zstd_fse.aln`](../lib/zstd_fse.aln), `K1..K4` incl. `--wasm-compact` and `export-c`, and 70-function scaling) verifying exact byte parity and runtime output equality across x86-64, AArch64, and Wasm32.
 
 ---
 
