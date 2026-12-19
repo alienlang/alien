@@ -149,6 +149,49 @@
        ";; Print the library and pure parallel workload.\n"
        "(def xa-cli-main () -> i64 (!io !actors) (print (dpt-answer)) 0)\n"))
 
+;; Exercise positional fd I/O (including 64-bit sparse offset > 4 GiB), O_NOFOLLOW symlink rejection, O_DIRECTORY
+;; enforcement, truncation, locking, sync, and negative-errno sign extension on Darwin.
+(def- dpt-fd-io-src ((work str)) -> str
+  (cat ";; Verify Darwin fd-* PAL bridges end to end inside the supplied scratch directory.\n"
+       "(def xa-cli-main () -> i64 (!io !fs)\n"
+       "  (let* ((dir " (format-sexp work) ")\n"
+       "         (p (cat dir \"/dpt_fd_io.bin\"))\n"
+       "         (sym (cat dir \"/dpt_fd_io.sym\"))\n"
+       "         ;; O_RDWR(2) | O_CREAT(4) | O_TRUNC(16) | O_NOFOLLOW(64) = 86\n"
+       "         (fd (fd-open p 86 420))\n"
+       "         (w1 (fd-pwrite fd \"hello world\" 0))\n"
+       "         (w2 (fd-pwrite fd \"ALIEN\" 6))\n"
+       "         (sz1 (fd-size fd))\n"
+       "         (r1 (fd-pread fd 11 0))\n"
+       "         (r2 (fd-pread fd 5 6))\n"
+       "         (l1 (fd-flock fd 2))\n"
+       "         (l2 (fd-flock fd 8))\n"
+       "         (ds (fd-fdatasync fd))\n"
+       "         (tr (fd-ftruncate fd 5))\n"
+       "         (sz2 (fd-size fd))\n"
+       "         (r3 (fd-pread fd 16 0))\n"
+       "         ;; 64-bit off_t > 4 GiB sparse write + read (catches 32-bit offset truncation)\n"
+       "         (hi-off 4294967296)\n"
+       "         (wh (fd-pwrite fd \"HI\" hi-off))\n"
+       "         (rh (fd-pread fd 2 hi-off))\n"
+       "         (tr2 (fd-ftruncate fd 5))\n"
+       "         (cl (fd-close fd))\n"
+       "         (sd (fd-fsync-dir dir))\n"
+       "         ;; O_NOFOLLOW(64) must reject symlink with -ELOOP(-40); plain O_RDONLY(0) must follow it.\n"
+       "         (nof (fd-open sym 64 0))\n"
+       "         (sfd (fd-open sym 0 0))\n"
+       "         (sr (if (fx>= sfd 0) (fd-pread sfd 5 0) \"\"))\n"
+       "         (scl (if (fx>= sfd 0) (fd-close sfd) -1))\n"
+       "         ;; Calling ftruncate/flock on the closed valid-range fd exercises the live PAL bridge error path + sxtw (-9 = -EBADF);\n"
+       "         ;; fd-fsync-dir on regular file p proves O_DIRECTORY (-20 = -ENOTDIR).\n"
+       "         (e-tr (fd-ftruncate fd 0))\n"
+       "         (e-fl (fd-flock fd 2))\n"
+       "         (e-dir (fd-fsync-dir p))\n"
+       "         (_u (sys-unlink p)))\n"
+       "    (print (list (fx>= fd 0) w1 w2 sz1 r1 r2 l1 l2 ds tr sz2 r3 wh rh tr2 cl sd\n"
+       "                 nof (fx>= sfd 0) sr scl e-tr e-fl e-dir))\n"
+       "    0))\n"))
+
 ;; Check nested generic matching and module-private helpers in native object builds.
 (def- dpt-generics-src () -> str
   (dpt-main
@@ -256,7 +299,15 @@
                  "" "DARWIN_PORTABLE_ERROR" nil)))
        (fx+ v e)))
     ((equal phase "9") (dpt-parity cli compiler work "typed" (dpt-typed-src) "(7 7)" "" nil))
-    ((equal phase "17") (dpt-parity cli compiler work "stdlib" (dpt-stdlib-src) "(42 9 42 113)" "" nil))
+    ((equal phase "17")
+     (let* ((p0 (dpt-parity cli compiler work "stdlib" (dpt-stdlib-src) "(42 9 42 113)" "" nil))
+            (sym (cat work "/dpt_fd_io.sym"))
+            (_ln (dpt-run (list "ln" "-sf" (cat work "/dpt_fd_io.bin") sym)))
+            (p1 (dpt-parity cli compiler work "fd-io" (dpt-fd-io-src work)
+                  "(t 11 5 11 \"hello ALIEN\" \"ALIEN\" 0 0 0 0 5 \"hello\" 2 \"HI\" 0 0 0 -40 t \"hello\" 0 -9 -9 -20)"
+                  "" nil))
+            (_rm (sys-unlink sym)))
+       (fx+ p0 p1)))
     ((equal phase "18") (dpt-parity cli compiler work "generics" (dpt-generics-src) "(0 42 -1)" "" nil))
     ((equal phase "19") (dpt-parity cli compiler work "numeric" (dpt-numeric-src) "((t t nil) 22)" "" nil))
     ((equal phase "21") (dpt-parity cli compiler work "macros" (dpt-macro-src)
