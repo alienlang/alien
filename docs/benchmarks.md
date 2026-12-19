@@ -95,7 +95,7 @@ Steady-state runtime across all 7 languages on the Mini-Alien workloads. The tab
 </p>
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-- **Compiled rivals (4.68M-node corpus):** Alien `-O2` beats `rustc -O` by **2.1x–3.1x** (**51.9 ms** vs 158.6 ms on `parallel-batch`) and `gcc -O2` by **1.1x–1.6x**; wins **2/3** workloads vs Go (up to **1.7x**).
+- **Compiled rivals (4.68M-node corpus):** Alien `-O2` beats `rustc -O` by **2.1x–3.1x** (**51.9 ms** vs 158.6 ms on `parallel-batch`) and `gcc -O2` by **1.1x–1.6x**; leads Go on all **3/3** workloads (1.0x–1.7x; **2/3** >= 1.05x).
 - **Managed & dynamic rivals:** Beats Node.js by **1.9x–9.0x**, Erlang/BEAM by **6.9x–16.6x**, and Python by **21.0x–64.2x** across steady-state workloads.
 - **Cold compile speed:** Compiles **5.4x–39.4x faster** than C `-O2` / Rust `-O` and **4.8x–14.5x faster** than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
