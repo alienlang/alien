@@ -5105,6 +5105,9 @@
             "--bin" (sh/path-join tmp-dir "trees_core")) nil nil)
     (run-modes repo-dir alien "trees --strict-types --caps none" "tests/trees_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-marker-check repo-dir "trees large bounds (>2^20 k-NN, >2^23 GBDT rows, dim=4096 depth=16) -O2"
+      (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/trees_test.aln"
+            "--run" "test-large-bounds") nil "TREES_LARGE_BOUNDS_OK")
     (run-pure-a64 repo-dir alien tmp-dir "trees" "tests/trees_test.aln")
     (run-modes repo-dir alien "swiss_map --strict-types --caps none" "tests/swiss_map_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED swiss_map" (all-modes))

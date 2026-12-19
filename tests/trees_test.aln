@@ -341,6 +341,168 @@
          (fx= (i32-vec-len (thist/builttree-splits bt6)) 3)
          (fx>= (i32-vec-ref (thist/builttree-splits bt6) 0) 0))))
 
+(def- fill-hdim-x ((v !f64-vec) (i i64) (tot i64)) -> f64-vec
+  (if (fx>= i tot) v
+    (fill-hdim-x (f64-vec-set v i (f64 (fxmod (fx* i 17) 101))) (fx+ i 1) tot)))
+
+(def- fill-hdim-y ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v (fill-hdim-y (f64-vec-set v i (f64 (fxmod i 7))) (fx+ i 1) n)))
+
+;; Verifies build-tree-reg stays within the 33,554,432-lane vector ceiling at max valid dim=4096 and depth=16.
+(def- high-dim-deep-gbdt? () -> bool
+  (let* ((rows 16) (dim 4096)
+         (x (fill-hdim-x (f64-vec-make (fx* rows dim) 0.0) 0 (fx* rows dim)))
+         (y (fill-hdim-y (f64-vec-make rows 0.0) 0 rows))
+         (opts (thist/make-gbdtoptions 1 16 32 1 0.1 1.0 0.0)))
+    (match (tml/gbdt-fit-reg x y rows dim opts)
+      ((res/Err _) nil)
+      ((res/Ok m) (fx= (tml/gbdt-tree-count m) 1)))))
+
+;; Verifies direct build-tree and build-tree-reg calls with dim=0 return a single-leaf tree instead of dividing by zero.
+(def- dim0-build-tree? () -> bool
+  (let* ((bins0 (tbins/bin-matrix (f64-vec-make 0 0.0) 4 0))
+         (gh0 (f64-vec-from-list (list 2.0 1.0 2.0 1.0 2.0 1.0 2.0 1.0)))
+         (g0 (f64-vec-from-list (list 2.0 2.0 2.0 2.0)))
+         (rids0 (iota-i32 (i32-vec-make 4 0) 0 4))
+         (opts (thist/make-gbdtoptions 1 4 8 1 0.1 1.0 0.0))
+         (tr0 (thist/build-tree bins0 gh0 4 0 opts nil))
+         (bt0 (car (thist/build-tree-reg bins0 g0 rids0 4 0 opts (f64-vec-make 4 0.0)))))
+    (and (fx= (f64-vec-len tr0) 4)
+         (f64= (f64-vec-ref tr0 0) -1.0)
+         (f64< (n/abs (f64- (f64-vec-ref tr0 1) -1.6)) 1.0e-12)
+         (fx= (i32-vec-len (thist/builttree-splits bt0)) 1)
+         (fx= (i32-vec-ref (thist/builttree-splits bt0) 0) -1))))
+
+;; Fills a 2-feature dataset where feature 1 dominates y so the root split selects feature 1.
+(def- fill-feat1-xy ((x !f64-vec) (y !f64-vec) (i i64) (n i64)) -> (pair f64-vec f64-vec)
+  (if (fx>= i n) (cons x y)
+    (let* ((f0 (f64 (fxmod (fx* i 17) 29)))
+           (f1 (f64 (fxmod (fx* i 31) 16)))
+           (o (fxshl i 1))
+           ((x1 !f64-vec) (f64-vec-set (f64-vec-set x o f0) (fx+ o 1) f1))
+           ((y1 !f64-vec) (f64-vec-set y i (f64* f1 10.0))))
+      (fill-feat1-xy x1 y1 (fx+ i 1) n))))
+
+;; Pins root base packing shift on feature >= 1 and leaf-capped histogram pool sizing (leaves < depth).
+(def- gbdt-root-and-leafcap? () -> bool
+  (let* ((n1 4000)
+         (pr1 (fill-feat1-xy (f64-vec-make (fxshl n1 1) 0.0) (f64-vec-make n1 0.0) 0 n1))
+         (m1 (unwrap (tml/gbdt-fit-reg (car pr1) (cdr pr1) n1 2 (thist/make-gbdtoptions 1 4 16 1 1.0 0.0 0.0))))
+         (tl1 (tml/gbdt-train-loss m1))
+         (n2 2800)
+         (pr2 (fill-feat1-xy (f64-vec-make (fxshl n2 1) 0.0) (f64-vec-make n2 0.0) 0 n2))
+         (m2 (unwrap (tml/gbdt-fit-reg (car pr2) (cdr pr2) n2 2 (thist/make-gbdtoptions 1 6 5 1 0.1 1.0 0.0)))))
+    (and (f64< (f64-vec-ref tl1 (fx- (f64-vec-len tl1) 1)) 1.0e-6)
+         (fx= (tml/gbdt-tree-count m2) 1))))
+
+;; Generates an 8-D matrix with high spread across all 8 axes so local-SoA k=1 queries prune on every axis.
+(def- fill-kd8-prune ((v !f64-vec) (i i64) (rows i64) (s i64)) -> f64-vec
+  (if (fx>= i rows) v
+    (let* ((s0 (step s)) (s1 (step s0)) (s2 (step s1)) (s3 (step s2))
+           (s4 (step s3)) (s5 (step s4)) (s6 (step s5)) (s7 (step s6))
+           (o (fxshl i 3))
+           ((w0 !f64-vec)
+            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v o (f64 (fxmod s0 10000)))
+                                                   (fx+ o 1) (f64 (fxmod s1 10000)))
+                                      (fx+ o 2) (f64 (fxmod s2 10000)))
+                         (fx+ o 3) (f64 (fxmod s3 10000))))
+           ((w1 !f64-vec)
+            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w0 (fx+ o 4) (f64 (fxmod s4 10000)))
+                                                   (fx+ o 5) (f64 (fxmod s5 10000)))
+                                      (fx+ o 6) (f64 (fxmod s6 10000)))
+                         (fx+ o 7) (f64 (fxmod s7 10000)))))
+      (fill-kd8-prune w1 (fx+ i 1) rows s7))))
+
+;; Brute-force nearest neighbor (k=1) for 8-D exact verification.
+(def- brute-nn1 ((x f64-vec) (q f64-vec) (i i64) (rows i64) (best-d f64) (best-id i64)) -> (pair f64 i64)
+  (if (fx>= i rows) (cons best-d best-id)
+    (let ((d (brute-ds x q (fxshl i 3) 0 8 0.0)))
+      (if (or (f64< d best-d) (and (f64= d best-d) (fx< i best-id)))
+        (brute-nn1 x q (fx+ i 1) rows d i)
+        (brute-nn1 x q (fx+ i 1) rows best-d best-id)))))
+
+;; Checks 8-D local-SoA k=1 queries against brute force so axis-shift/mask decoding in knn-visit-8 is exercised.
+(def- check-kd8-prune ((tr tml/KDTree) (x f64-vec) (rows i64) (i i64) (n i64) (s i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((s0 (step s)) (s1 (step s0)) (s2 (step s1)) (s3 (step s2))
+           (s4 (step s3)) (s5 (step s4)) (s6 (step s5)) (s7 (step s6))
+           (q (f64-vec-from-list
+                (list (f64 (fxmod s0 10000)) (f64 (fxmod s1 10000)) (f64 (fxmod s2 10000)) (f64 (fxmod s3 10000))
+                      (f64 (fxmod s4 10000)) (f64 (fxmod s5 10000)) (f64 (fxmod s6 10000)) (f64 (fxmod s7 10000)))))
+           (nb (unwrap (tml/kdtree-knn tr q 1)))
+           (ref (brute-nn1 x q 0 rows 1.0e100 -1)))
+      (if (and (fx= (i32-vec-ref (tml/neighbors-indices nb) 0) (cdr ref))
+               (f64= (f64-vec-ref (tml/neighbors-distance2 nb) 0) (car ref)))
+        (check-kd8-prune tr x rows (fx+ i 1) n s7)
+        nil))))
+
+(def- kd-soa-prune-8d? () -> bool
+  (let* ((rows 6000)
+         (x (fill-kd8-prune (f64-vec-make (fxshl rows 3) 0.0) 0 rows 12345))
+         (tr (unwrap (tml/kdtree-build x rows 8))))
+    (check-kd8-prune tr x rows 0 60 98765)))
+
+(def- fill-large-xy ((x !f64-vec) (y !f64-vec) (i i64) (n i64)) -> (pair f64-vec f64-vec)
+  (if (fx>= i n) (cons x y)
+    (let* ((v (f64 (if (fx= i (fx- n 1)) 7 (fxand i 7))))
+           ((x1 !f64-vec) (f64-vec-set x i v))
+           ((y1 !f64-vec) (f64-vec-set y i (f64* v 10.0))))
+      (fill-large-xy x1 y1 (fx+ i 1) n))))
+
+;; Populates 3 active columns in a 4096-dim padded matrix with non-monotone y so depth-16 paired splits chain > 8 slots.
+(def- fill-pad4096 ((x !f64-vec) (y !f64-vec) (i i64) (rows i64)) -> (pair f64-vec f64-vec)
+  (if (fx>= i rows) (cons x y)
+    (let* ((o (fxshl i 12))
+           (f0 (f64 i))
+           (f1 (f64 (fxmod (fx* i 37) 251)))
+           (f2 (f64 (fxmod (fx* i 97) 257)))
+           ((x1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set x o f0) (fx+ o 1) f1) (fx+ o 2) f2))
+           ((y1 !f64-vec) (f64-vec-set y i (f64 (fxmod (fx* i 13) 17)))))
+      (fill-pad4096 x1 y1 (fx+ i 1) rows))))
+
+(def- fill-kd8-1m ((v !f64-vec) (i i64) (rows i64)) -> f64-vec
+  (if (fx>= i rows) v
+    (let* ((o (fxshl i 3))
+           ((w0 !f64-vec)
+            (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set v o (f64 (fxmod i 1000)))
+                                                   (fx+ o 1) (f64 (fxmod (fx* i 7) 1000)))
+                                      (fx+ o 2) (f64 (fxmod (fx* i 13) 1000)))
+                         (fx+ o 3) (f64 (fxmod (fx* i 29) 1000)))))
+      (fill-kd8-1m
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w0 (fx+ o 4) (f64 (fxmod (fx* i 41) 1000)))
+                                               (fx+ o 5) (f64 (fxmod (fx* i 53) 1000)))
+                                  (fx+ o 6) (f64 (fxmod (fx* i 67) 1000)))
+                     (fx+ o 7) (f64 (fxmod (fx* i 83) 1000)))
+        (fx+ i 1) rows))))
+
+;; Exercises >2^20 k-NN on 8-D local-SoA trees, 26-bit ping-pong GBDT banks (>2^23 rows with odd right tail), and deep dim=4096 pools.
+(def test-large-bounds () -> str
+  (let* ((rows 8388641)
+         (pr (fill-large-xy (f64-vec-make rows 0.0) (f64-vec-make rows 0.0) 0 rows))
+         (m1 (unwrap (tml/gbdt-fit-reg (car pr) (cdr pr) rows 1 (thist/make-gbdtoptions 1 4 16 1 1.0 0.0 0.0))))
+         (q4 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 1 5.0) 2 6.0) 3 7.0))
+         (p4 (unwrap (tml/gbdt-predict m1 q4 4)))
+         (tl (tml/gbdt-train-loss m1))
+         (hist-ok (and (f64< (f64-vec-ref tl (fx- (f64-vec-len tl) 1)) 1.0e-18)
+                       (f64< (n/abs (f64- (f64-vec-ref p4 3) 70.0)) 1.0e-8)
+                       (f64< (n/abs (f64- (f64-vec-ref p4 2) 60.0)) 1.0e-8)))
+         (r3906 3906) (d4096 4096)
+         (prp (fill-pad4096 (f64-vec-make (fx* r3906 d4096) 0.0) (f64-vec-make r3906 0.0) 0 r3906))
+         (pool-ok (match (tml/gbdt-fit-reg (car prp) (cdr prp) r3906 d4096 (thist/make-gbdtoptions 1 16 65536 1 0.1 1.0 0.0))
+                    ((res/Err _) nil) ((res/Ok mm) (fx= (tml/gbdt-tree-count mm) 1))))
+         (kd-n 1048576)
+         (tr (unwrap (tml/kdtree-build (fill-kd8-1m (f64-vec-make (fx* kd-n 8) 0.0) 0 kd-n) kd-n 8)))
+         (nb (unwrap (tml/kdtree-knn tr (f64-vec-make 8 0.0) kd-n)))
+         (ids (tml/neighbors-indices nb)) (ds (tml/neighbors-distance2 nb))
+         (kd-ok (and (fx= (i32-vec-len ids) kd-n) (fx= (i32-vec-ref ids 0) 0)
+                     (f64= (f64-vec-ref ds 0) 0.0) (fx= (i32-vec-ref ids 1) 1000)
+                     (f64= (f64-vec-ref ds 1) 0.0))))
+    (cond
+      ((not hist-ok) (error "GBDT 26-bit bank partition"))
+      ((not pool-ok) (error "GBDT dim=4096 depth=16 paired pool"))
+      ((not kd-ok) (error "KD-tree 8-D SoA k > 2^20"))
+      (t "TREES_LARGE_BOUNDS_OK"))))
+
 ;; Runs exact search, clustering, regression, classification, and validation checks.
 (def main () -> str
   (cond ((not (and (kd-case 3) (kd-case 8) (kd-case 12) (kd-case 16) (kd-case 17) (kd-edges))) (error "KD tree"))
@@ -353,4 +515,8 @@
     ((not (gradient-overflow?)) (error "gradient finiteness fallback"))
     ((not (bins-and-hist-edge?)) (error "bins sort-merge and hist tie-break"))
     ((not (subnormal-fast-scan?)) (error "subnormal algebraic scan pruning"))
+    ((not (high-dim-deep-gbdt?)) (error "high-dim deep GBDT pool cap"))
+    ((not (dim0-build-tree?)) (error "dim=0 build-tree single leaf"))
+    ((not (gbdt-root-and-leafcap?)) (error "GBDT root feature packing and leaf-cap pool"))
+    ((not (kd-soa-prune-8d?)) (error "KD-tree 8-D SoA axis pruning"))
     (t "ALL_TESTS_PASSED")))
