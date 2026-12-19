@@ -2928,15 +2928,63 @@
       (xav-fxp-clob-case "f9" "rt_b_fx_add" fp 9) (xav-fxp-clob-case "f10" "rt_b_fx_add" fp 10)
       (xav-fxp-clob-case "f11" "rt_b_fx_add" fp 11))))
 
-;; Combined negative controls for `fxpar`, `efx`, and `gc-lo` spill preservation.
+;; Negative policy controls for Layer A OTel MIR (`--strict-unpriv`, internal helpers, arities, forged labels/brackets).
+(def- xav-pol-neg-otel-cases () -> list
+  (append
+    (list
+      (list "otel-neg-strict-clo-after-fork" t
+        (xav-pol-dump "xfn_on1" 0 '((0 "xfn_on1") (15 0 "rt_clo_otel_after_fork") (11 0 4) (21)))
+        "forbidden lea-rip of effectful builtin closure under --strict-unpriv: rt_clo_otel_after_fork")
+      (list "otel-neg-strict-clo-activate" t
+        (xav-pol-dump "xfn_on2" 0 '((0 "xfn_on2") (15 0 "rt_clo_otel_provider_activate") (11 0 4) (21)))
+        "forbidden lea-rip of effectful builtin closure under --strict-unpriv: rt_clo_otel_provider_activate")
+      (list "otel-neg-strict-span-enter" t
+        (xav-pol-dump "xfn_on3" 0
+          '((0 "xfn_on3") (18 5) (1 5 4) (20 0) (12 4 8) (9 "rt_otel_span_enter") (1 4 5) (19 5) (21)))
+        "forbidden effectful runtime routine under --strict-unpriv: rt_otel_span_enter")
+      (list "otel-neg-internal-catch-unwind" nil
+        (xav-pol-dump "xfn_on4" 0
+          '((0 "xfn_on4") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 0) (4 6 0) (9 "rt_otel_catch_unwind") (1 4 5) (19 5) (21)))
+        "non-user-callable runtime routine: rt_otel_catch_unwind")
+      (list "otel-neg-internal-unwind-to-depth" nil
+        (xav-pol-dump "xfn_on5" 0
+          '((0 "xfn_on5") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 0) (4 6 0) (4 2 0) (4 1 0) (4 8 0)
+            (9 "rt_otel_unwind_to_depth") (1 4 5) (19 5) (21)))
+        "non-user-callable runtime routine: rt_otel_unwind_to_depth")
+      (list "otel-neg-raw-rcx-span-commit" nil
+        (xav-pol-dump "xfn_on6" 0
+          '((0 "xfn_on6") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 0) (4 6 8) (4 2 7) (4 1 42)
+            (9 "rt_otel_span_commit") (1 4 5) (19 5) (21)))
+        "raw/unboxed value passed in rcx to rt_otel_span_commit")
+      (list "otel-neg-raw-rdi-span-end" nil
+        (xav-pol-dump "xfn_on7" 0
+          '((0 "xfn_on7") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 42) (9 "rt_otel_span_end") (1 4 5) (19 5) (21)))
+        "raw/unboxed value passed in rdi to rt_otel_span_end")
+      (list "otel-neg-raw-rsi-trace-event" nil
+        (xav-pol-dump "xfn_on8" 0
+          '((0 "xfn_on8") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 8) (4 6 42) (9 "rt_otel_trace_event") (1 4 5) (19 5) (21)))
+        "raw/unboxed value passed in rsi to rt_otel_trace_event")
+      (list "otel-neg-raw-rdx-ctx-enter" nil
+        (xav-pol-dump "xfn_on9" 0
+          '((0 "xfn_on9") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 8) (4 6 8) (4 2 42) (9 "rt_otel_ctx_enter") (1 4 5) (19 5) (21)))
+        "raw/unboxed value passed in rdx to rt_otel_ctx_enter")
+      (list "otel-neg-forged-multi-entry-label" nil
+        (xav-pol-dump "xfn_on10" 0
+          '((0 "xfn_on10") (18 5) (1 5 4) (20 0) (12 4 8) (4 7 8) (4 6 8) (4 2 7) (4 1 7)
+            (9 "rt_otel_span_enter:0 rt_otel_span_commit") (1 4 5) (19 5) (21)))
+        "non-user-callable runtime routine: rt_otel_span_enter:0 rt_otel_span_commit"))
+    (xav-pol-neg-otel-catch-cases)))
+
+;; Combined negative controls for `fxpar`, `efx`, `gc-lo`, and OTel MIR policy.
 (def xav-pol-neg-fxpar-cases () -> list
-  (append (xav-pol-neg-fxpar-caller-cases)
-    (append (xav-pol-neg-fxpar-callee-cases)
-      (append (xav-pol-neg-fxpar-extra-cases)
-        (append (xav-pol-neg-fxpar-lattice-cases)
-          (append (xav-pol-neg-fxpar-cfg-cases)
-            (append (xav-pol-neg-fxpar-air-cases)
-              (append (xav-pol-neg-fxpar-flow-cases)
-                (append (xav-pol-neg-fxpar-flow2-cases)
-                  (append (xav-pol-neg-fxpar-flow3-cases)
-                    (append (xav-pol-neg-fxpar-flow4-cases) (xav-pol-neg-fxpar-flow5-cases))))))))))))
+  (append (xav-pol-neg-otel-cases)
+    (append (xav-pol-neg-fxpar-caller-cases)
+      (append (xav-pol-neg-fxpar-callee-cases)
+        (append (xav-pol-neg-fxpar-extra-cases)
+          (append (xav-pol-neg-fxpar-lattice-cases)
+            (append (xav-pol-neg-fxpar-cfg-cases)
+              (append (xav-pol-neg-fxpar-air-cases)
+                (append (xav-pol-neg-fxpar-flow-cases)
+                  (append (xav-pol-neg-fxpar-flow2-cases)
+                    (append (xav-pol-neg-fxpar-flow3-cases)
+                      (append (xav-pol-neg-fxpar-flow4-cases) (xav-pol-neg-fxpar-flow5-cases)))))))))))))

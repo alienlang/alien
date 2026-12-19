@@ -453,6 +453,7 @@
      (and (not (string-eq-at lbl 8 "pal_")) (not (string-eq-at lbl 8 "lib_"))))
     ((string-eq-at lbl 0 "rt_ffi_") (xav-amir-rt-ffi-allow-p lbl))
     ((string-eq-at lbl 0 "rt_acr_") (xav-amir-rt-acr-allow-p lbl))
+    ((string-eq-at lbl 0 "rt_otel_") (fx>= (xav-amir-rt-arity-otel lbl) 0))
     (t (xav-amir-rt-core-allow-p lbl))))
 
 ;; Tier A (default): true when `lbl` is an audited user-callable `rt_*` runtime entrypoint.
@@ -485,6 +486,7 @@
       (109 (or (string-eq-at suf 0 "mmap_") (string-eq-at suf 0 "monitor")
                (string-eq-at suf 0 "monotonic_") (string-eq-at suf 0 "make_pid")))
       (110 (string-eq-at suf 0 "node_"))
+      (111 (string-eq-at suf 0 "otel_"))
       (112 (or (string-eq-at suf 0 "proc_") (string-eq-at suf 0 "print") (string-eq-at suf 0 "pid_alive")
                (string-eq-at suf 0 "par_run") (string-eq-at suf 0 "pmap") (string-eq-at suf 0 "pfold")
                (string-eq-at suf 0 "pal_")))
@@ -507,6 +509,7 @@
     ((string-eq-at lbl 0 "rt_ffi_") nil)
     ((string-eq-at lbl 0 "rt_fbip_ffi_") nil)
     ((string-eq-at lbl 0 "rt_acr_") nil)
+    ((string-eq-at lbl 0 "rt_otel_") nil)
     (t t)))
 
 ;; Tier B (`--strict-unpriv`): true when `lbl` is permitted in capability-free pure unprivileged MIR.
@@ -998,67 +1001,7 @@
              (t -1)))
       (else -1))))
 
-;; Public ACR entrypoints emitted by the ACR pass and their exact SysV GPR arities (`0..6`).
-;; Return -1 for everything else, including raw reactor, dirty worker, and UDP buffer helpers.
-(def- xav-amir-rt-arity-acr ((nm str)) -> i64
-  (cond
-    ((fx< (len nm) 9) -1)
-    ((string-eq-at nm 7 "io_")
-     (cond
-       ((or (equal nm "rt_acr_io_read_line") (equal nm "rt_acr_io_sys_getcwd")) 0)
-       ((or (equal nm "rt_acr_io_proc_read_line") (equal nm "rt_acr_io_proc_spawn")
-            (equal nm "rt_acr_io_proc_wait") (equal nm "rt_acr_io_read_file")
-            (equal nm "rt_acr_io_sys_lstat") (equal nm "rt_acr_io_sys_mkdir")
-            (equal nm "rt_acr_io_sys_readdir") (equal nm "rt_acr_io_sys_readlink")
-            (equal nm "rt_acr_io_sys_stat") (equal nm "rt_acr_io_sys_unlink")
-            (equal nm "rt_acr_io_fd_fdatasync") (equal nm "rt_acr_io_fd_fsync_dir")) 1)
-       ((or (equal nm "rt_acr_io_append_file") (equal nm "rt_acr_io_proc_write")
-            (equal nm "rt_acr_io_sys_exec") (equal nm "rt_acr_io_sys_rename")
-            (equal nm "rt_acr_io_write_file") (equal nm "rt_acr_io_fd_flock")) 2)
-       ((or (equal nm "rt_acr_io_bytes_write_file") (equal nm "rt_acr_io_shm_ring_call")) 3)
-       (t -1)))
-    ((string-eq-at nm 7 "tcp")
-     (cond
-       ((or (equal nm "rt_acr_tcp_close") (equal nm "rt_acr_tcp_listen")
-            (equal nm "rt_acr_tcp_listen_reuseport") (equal nm "rt_acr_tcp6_listen")
-            (equal nm "rt_acr_tcp6_listen_reuseport")) 1)
-       ((equal nm "rt_acr_tcp_accept") 2)
-       ((or (equal nm "rt_acr_tcp_connect") (equal nm "rt_acr_tcp6_connect")
-            (equal nm "rt_acr_tcp_read") (equal nm "rt_acr_tcp_sendfile")
-            (equal nm "rt_acr_tcp_write")) 3)
-       ((equal nm "rt_acr_tcp_owner_cas") 4)
-       (t -1)))
-    ((string-eq-at nm 7 "udp_")
-     (cond
-       ((equal nm "rt_acr_udp_close") 1)
-       ((or (equal nm "rt_acr_udp_bind") (equal nm "rt_acr_udp_set_gro")) 2)
-       ((or (equal nm "rt_acr_udp_recv_from") (equal nm "rt_acr_udp_recv_gro")) 3)
-       ((equal nm "rt_acr_udp_recv_batch") 4)
-       ((or (equal nm "rt_acr_udp_send_batch") (equal nm "rt_acr_udp_send_to")) 5)
-       ((equal nm "rt_acr_udp_send_gso") 6)
-       (t -1)))
-    ((string-eq-at nm 7 "unix_")
-     (cond
-       ((or (equal nm "rt_acr_unix_accept") (equal nm "rt_acr_unix_close")
-            (equal nm "rt_acr_unix_connect") (equal nm "rt_acr_unix_listen")
-            (equal nm "rt_acr_unix_read_line")) 1)
-       ((equal nm "rt_acr_unix_write") 2)
-       ((or (equal nm "rt_acr_unix_read_line_bounded") (equal nm "rt_acr_unix_write_bounded")) 3)
-       (t -1)))
-    ((or (equal nm "rt_acr_make_ref") (equal nm "rt_acr_poll") (equal nm "rt_acr_recv")
-         (equal nm "rt_acr_self") (equal nm "rt_acr_sys_time_ns") (equal nm "rt_acr_sys_wall_seconds")) 0)
-    ((or (equal nm "rt_acr_demonitor") (equal nm "rt_acr_force") (equal nm "rt_acr_future")
-         (equal nm "rt_acr_recv_deadline")
-         (equal nm "rt_acr_link") (equal nm "rt_acr_monitor") (equal nm "rt_acr_monotonic_ns")
-         (equal nm "rt_acr_par_run") (equal nm "rt_acr_pid_alive") (equal nm "rt_acr_recv_f64_vec")
-         (equal nm "rt_acr_recv_i64_vec") (equal nm "rt_acr_recv_mbox_raw")
-         (equal nm "rt_acr_recv_timeout") (equal nm "rt_acr_trap_exit") (equal nm "rt_acr_unlink")) 1)
-    ((or (equal nm "rt_acr_exit_signal") (equal nm "rt_acr_node_listen") (equal nm "rt_acr_pmap")
-         (equal nm "rt_acr_pmap_vec") (equal nm "rt_acr_send") (equal nm "rt_acr_send_move")
-         (equal nm "rt_acr_spawn")) 2)
-    ((equal nm "rt_acr_node_connect") 3)
-    ((equal nm "rt_acr_pfold") 4)
-    (t -1)))
+;; (`xav-amir-rt-arity-acr` and `xav-amir-rt-arity-otel` live in `xa_irv_encoder.aln`.)
 
 ;; Return the fixed SysV argument count (`0..6`) for an `rt_*` target (using exact arity tables to avoid
 ;; false positives on dead scratch registers left by `h.catch.enter` or prior operations).
@@ -1074,6 +1017,9 @@
        (if (fx>= ar 0) ar 6)))
     ((and (fx>= (len tgt) 9) (string-eq-at tgt 0 "rt_acr_"))
      (let ((ar (xav-amir-rt-arity-acr tgt)))
+       (if (fx>= ar 0) ar 6)))
+    ((and (fx>= (len tgt) 10) (string-eq-at tgt 0 "rt_otel_"))
+     (let ((ar (xav-amir-rt-arity-otel tgt)))
        (if (fx>= ar 0) ar 6)))
     ((and (fx>= (len tgt) 14) (string-eq-at tgt 0 "rt_ext_bytes_"))
      (let ((ar (xav-amir-rt-arity-ext-bytes tgt)))
@@ -1261,6 +1207,7 @@
          (equal tgt "rt_mod2") (equal tgt "rt_cmp") (equal tgt "rt_cmp_i") (equal tgt "rt_equal_bool"))
      2)
     ((or (equal tgt "rt_fbip_vec_set") (equal tgt "rt_fbip_map_put")) 3)
+    ((and (fx>= (len tgt) 10) (string-eq-at tgt 0 "rt_otel_")) (let ((ar (xav-amir-rt-arity-otel tgt))) (if (fx> ar 0) ar 0)))
     ((not (and (fx>= (len tgt) 6) (string-eq-at tgt 0 "rt_b_"))) 0)
     (t
      (case (at tgt 5)
@@ -1330,6 +1277,7 @@
       ((fx= (xav-vk-get vk 7) 2) (cat fn-name "@" (str idx) ": raw/unboxed value passed in rdi to " tgt))
       ((and (fx>= n 2) (fx= (xav-vk-get vk 6) 2)) (cat fn-name "@" (str idx) ": raw/unboxed value passed in rsi to " tgt))
       ((and (fx>= n 3) (fx= (xav-vk-get vk 2) 2)) (cat fn-name "@" (str idx) ": raw/unboxed value passed in rdx to " tgt))
+      ((and (fx>= n 4) (fx= (xav-vk-get vk 1) 2)) (cat fn-name "@" (str idx) ": raw/unboxed value passed in rcx to " tgt))
       (t ""))))
 
 ;; Compute non-fpm R2-03 address-provenance bitmask of `st`: fresh allocation pointers (`amask`), untagged heap
@@ -1380,6 +1328,8 @@
        ;; Legitimate compiler calls live inside the structurally verified `xav-amir-catch-arena-unwind-p` block
        ;; which bypasses `xav-amir-step-call`; any standalone call to `rt_arena_unwind_to` is rejected.
        (cat fn-name "@" (str idx) ": forbidden standalone call to rt_arena_unwind_to outside verified catch-arena-unwind block"))
+      ((equal tgt "rt_otel_catch_unwind")
+       (cat fn-name "@" (str idx) ": forbidden standalone call to rt_otel_catch_unwind outside verified catch-handler unwind block"))
       ((equal tgt "rt_call_clo")
        (let ((we (xav-amir-staged-window-err st 6 2 tgt fn-name idx)))
          (cond

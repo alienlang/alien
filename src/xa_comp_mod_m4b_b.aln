@@ -160,15 +160,12 @@
          (rt-fn-lbl-map (nth 3 raw))
          (rt-kept (if uses-jit-p nil (nth 4 raw)))
          (cli-main-p (and (not uses-jit-p) (xa-air-m4b-main-export-p cmod0b)))
-         (tramp-ir (cond
-                     ((and compact-p (not uses-jit-p))
-                      (xa-air-m4b-trampoline-ir-mask
-                        (fxor (xa-air-m4b-tramp-mask-from-kept cli-main-p rt-kept u-refs bclo-refs0)
-                              (if (xa-cmod-o2-p cmod0b) 8192 0))))
-                     (uses-jit-p (xa-air-m4b-trampoline-ir-opts cli-main-p))
-                     (t (xa-air-m4b-trampoline-ir-mask
-                          (fxor (if cli-main-p 146431 146430)
-                                (fxand (xa-air-m4b-tramp-mask-from-kept cli-main-p rt-kept u-refs bclo-refs0) 49152))))))
+         (tramp-ir (if uses-jit-p
+                     (xa-air-m4b-trampoline-ir-mask
+                       (fxor (if cli-main-p 195583 195582) (if (xa-cmod-otel-p cmod0b) 65536 0)))
+                     (xa-air-m4b-trampoline-ir-mask
+                       (fxor (xa-air-m4b-tramp-mask-from-kept cli-main-p rt-kept u-refs bclo-refs0)
+                             (if (xa-cmod-o2-p cmod0b) 8192 0)))))
          (sst1a (xa-stream-add-ir tramp-ir 4194304
                   (xa-stream-new (if jit-note-p (xa-elf-air-jit-code-off) (xa-elf-code-off)) nil)))
          (sst1 (if uses-jit-p
@@ -593,8 +590,7 @@
          (mfd (xa-cmod-xcmdata mf))
          (mfq (xa-cmod-xcmquos mf))
          (b2 (if (or jit0 (null mfd)) (cons bseen0 bacc0) (xa-air-m4b-scan-sexp-bclos mfd bclo-tbl bseen0 bacc0)))
-         (b3 (if (or jit0 (null mfq)) b2 (xa-air-m4b-scan-sexp-bclos mfq bclo-tbl (car b2) (cdr b2))))
-         (bclos (if jit0 nil (reverse (cdr b3))))
+         (bclos (if jit0 nil (reverse (cdr b2))))
          (jit-f (or jit0 (xa-air-m4b-any-full-runtime-ref-p bclos)))
          (cpos0 (car csst))
          (cpad (if (xa-cmod-o2-p mf) (xa-align64-pad cpos0) 0))
@@ -893,7 +889,7 @@
                   (if (null chk) rv (xa-air-vec-from-loop rv 1 (vec-len rv) nil)))))
          (jit-note-p (xa-air-m4b-jit-note-p t cmodp))
          (sst0 (xa-stream-new (if jit-note-p (xa-elf-air-jit-code-off) (xa-elf-code-off)) nil))
-         (sst1a (xa-stream-add-ir (xa-air-m4b-trampoline-ir) 4194304 sst0))
+         (sst1a (xa-stream-add-ir (xa-air-m4b-trampoline-ir-mask (if (xa-cmod-otel-p cmodp) 261118 195582)) 4194304 sst0))
          (sst1 (xa-stream-add-ir (xa-air-m4b-jit-compat-ir) 4194304 sst1a))
          (rpr (xa-air-m4b-merge-wave rv0 rt-idx (fx+ rt-idx 1) cmodp sst1 (xa-align32-pad (car sst1))))
          (cmod0d (car rpr)) (sst2 (cdr rpr))
@@ -924,9 +920,7 @@
          (o2-p (xa-cmod-o2-p cmod0))
          (hjit (xa-air-m4b-hfuncs-jit-p hfuncs0))
          (cmod-d-sc (if hjit (cons (map) nil) (xa-air-m4b-scan-sexp-bclos (xa-cmod-xcmdata cmod0) 'raw (map) nil)))
-         (cmod-q-sc (if hjit cmod-d-sc (xa-air-m4b-scan-sexp-bclos (xa-cmod-xcmquos cmod0) 'raw (car cmod-d-sc) (cdr cmod-d-sc))))
-         (md-raw-sc (if (or hjit (null mod-data)) cmod-q-sc (xa-air-m4b-scan-sexp-bclos mod-data 'raw (car cmod-q-sc) (cdr cmod-q-sc))))
-         (pre-jit-p (or hjit (xa-air-m4b-any-full-runtime-ref-p (cdr md-raw-sc))))
+         (pre-jit-p (or hjit (xa-air-m4b-any-full-runtime-ref-p (cdr cmod-d-sc))))
          (spec-hrel-p nil)
          (kd-ctx (cond
                    (spec-hrel-p (xa-air-m4b-kd-scan-only (car wcr) mod-data))
