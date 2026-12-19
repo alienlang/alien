@@ -1,0 +1,533 @@
+;;; lib/ml/cuda_ptx_util.aln -- Shared pure PTX emission, launch-guard, validation, and CUDA-Graph plan helpers.
+;;; 100% pure (--caps none, zero macros, zero dynamic effects).
+
+(module ml.cuda_ptx_util
+  (import common_util :as _cu)
+  (export ins map-ins il ls sblk iblk cat-lines for-n rg rg4
+          xchk nds ps
+          ceil-div pow2 index-ok-p f32-bits-finite-p hex8
+          dt-ok-p dt-vec-w dt-esz dt-amask arch2-ok-p arch4-ok-p
+          check-dt! check-arch! check-arch4!
+          ptx-hdr-ver ptx-mod-for
+          decl-params load-params nonnull-params head-full
+          ovf-lines factor-lines product-lines cmp-lines need-lines extra-lines
+          align-chk align-chks guard-core guard-cta-std guard-bx-zy
+          guard-ntid-1d guard-grid-1d guard-nonnull guard-f32-pos
+          split-range-u64 addr ld-elem st-elem unpack2 pack2
+          shfl-op shfl-sum8 shfl-sum32 shfl-max32
+          block-red256 emit-sigmoid
+          Pe make-pe pe-p pe-rev pe-n
+          pe-emit pe-last-reg pe-rref pe-alloc pe-bmm pe-gemm pe-klaunch
+          pe-ref-of pe-need-kid pe-first-missing
+          mlp-keys mlp-grad-keys dims-ok-p weights-ok-p
+          load-kspecs!)
+
+  ;; Formats one indented semicolon-terminated PTX instruction line.
+  (def ins ((s str)) -> str (cat "  " s ";"))
+
+  ;; Formats one pipe-delimited token: labels (ending in ':') and bare '}' stay raw; ops get indent + ';'.
+  (def- fmt-il-tok ((tok str)) -> str
+    (let ((n (len tok)))
+      (cond ((fx= n 0) "")
+            ((or (fx= (byte tok (fx- n 1)) 58) (equal tok "}")) tok)
+            (t (cat "  " tok ";")))))
+
+  ;; Tail-recursive O(N) single-byte delimiter splitter with optional il formatting.
+  (def- split-ch-go ((s str) (ch i64) (i i64) (st i64) (n i64) (fmt bool) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (let ((tok (sub s st n))) (reverse (cons (if fmt (fmt-il-tok tok) tok) acc))))
+      ((fx= (byte s i) ch)
+       (let ((tok (sub s st i)))
+         (split-ch-go s ch (fx+ i 1) (fx+ i 1) n fmt (cons (if fmt (fmt-il-tok tok) tok) acc))))
+      (t (split-ch-go s ch (fx+ i 1) st n fmt acc))))
+
+  ;; Maps ins over a list of raw PTX instruction strings in O(N) tail-recursive order.
+  (def- map-ins-go ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (map-ins-go (cdr xs) (cons (ins (car xs)) acc))))
+
+  ;; Maps ins over a list of raw PTX instruction strings.
+  (def map-ins ((xs (list str))) -> (list str) (map-ins-go xs nil))
+
+  ;; Splits a pipe-delimited string into indented PTX instruction lines (labels and '}' stay unindented).
+  (def il ((s str)) -> (list str) (if (fx= (len s) 0) nil (split-ch-go s 124 0 0 (len s) t nil)))
+
+  ;; Splits a pipe-delimited string into raw PTX lines without adding indentation or semicolons.
+  (def ls ((s str)) -> (list str) (if (fx= (len s) 0) nil (split-ch-go s 124 0 0 (len s) nil nil)))
+
+  ;; Maps a string-to-any parser over a list of strings in O(N) tail-recursive order.
+  (def- map-any-go ((xs (list str)) (f (fn (str) any)) (acc (list any))) -> (list any)
+    (if (null xs) (reverse acc) (map-any-go (cdr xs) f (cons (funcall f (car xs)) acc))))
+
+  ;; Parses pipe-separated extra guard checks (';'-separated instructions per check) into (list (list str)).
+  (def xchk ((s str)) -> (list (list str))
+    (if (fx= (len s) 0) nil
+      (map-any-go (ls s) (lambda ((item str)) -> any (split-ch-go item 59 0 0 (len item) nil nil)) nil)))
+
+  ;; Parses one "lenreg:f1,f2,..." need spec into (cons lenreg (list f1 f2 ...)).
+  (def- parse-nd ((item str)) -> any
+    (let ((c (_cu/find-char item 0 (len item) 58)))
+      (if (fx< c 0) (error (cat "cuda_ptx_util: malformed need spec: " item))
+        (cons (sub item 0 c) (split-ch-go item 44 (fx+ c 1) (fx+ c 1) (len item) nil nil)))))
+
+  ;; Parses pipe-separated "lenreg:f1,f2" slice-length need specs into (list (pair str (list str))).
+  (def nds ((s str)) -> (list any)
+    (if (fx= (len s) 0) nil (map-any-go (ls s) parse-nd nil)))
+
+  ;; Parses one "kind:name" param spec into (cons (sym kind) name).
+  (def- parse-p ((item str)) -> any
+    (let ((c (_cu/find-char item 0 (len item) 58)))
+      (if (fx< c 0) (error (cat "cuda_ptx_util: malformed param spec: " item))
+        (cons (sym (sub item 0 c)) (sub item (fx+ c 1) (len item))))))
+
+  ;; Parses pipe-separated "kind:name" PTX parameter declarations into (list (pair sym str)).
+  (def ps ((s str)) -> (list any)
+    (if (fx= (len s) 0) nil (map-any-go (ls s) parse-p nil)))
+
+  ;; Replaces '|' with '\n' into a !strbuf in one O(N) pass.
+  (def- sblk-go! ((sb !strbuf) (s str) (i i64) (st i64) (n i64)) -> !strbuf
+    (cond
+      ((fx>= i n) (if (fx< st n) (strbuf-push-str! sb (sub s st n)) sb))
+      ((fx= (byte s i) 124)
+       (let* (((s1 !strbuf) (if (fx< st i) (strbuf-push-str! sb (sub s st i)) sb))
+              ((s2 !strbuf) (strbuf-push-byte! s1 10)))
+         (sblk-go! s2 s (fx+ i 1) (fx+ i 1) n)))
+      (t (sblk-go! sb s (fx+ i 1) st n))))
+
+  ;; Expands a pipe-delimited raw PTX template string by replacing '|' with '\n' in O(N).
+  (def sblk ((s str)) -> str (strbuf-to-str (sblk-go! (strbuf-new (fx+ (len s) 16)) s 0 0 (len s))))
+
+  ;; Pushes one formatted il token + trailing '\n' into !strbuf.
+  (def- push-il-tok! ((sb !strbuf) (tok str)) -> !strbuf
+    (let ((n (len tok)))
+      (cond
+        ((fx= n 0) (strbuf-push-byte! sb 10))
+        ((or (fx= (byte tok (fx- n 1)) 58) (equal tok "}"))
+         (let (((s1 !strbuf) (strbuf-push-str! sb tok))) (strbuf-push-byte! s1 10)))
+        (t (let* (((s1 !strbuf) (strbuf-push-str! sb "  "))
+                  ((s2 !strbuf) (strbuf-push-str! s1 tok))
+                  ((s3 !strbuf) (strbuf-push-byte! s2 59)))
+             (strbuf-push-byte! s3 10))))))
+
+  ;; Tail-recursive O(N) emitter for iblk into !strbuf.
+  (def- iblk-go! ((sb !strbuf) (s str) (i i64) (st i64) (n i64)) -> !strbuf
+    (cond
+      ((fx>= i n) (push-il-tok! sb (sub s st n)))
+      ((fx= (byte s i) 124) (iblk-go! (push-il-tok! sb (sub s st i)) s (fx+ i 1) (fx+ i 1) n))
+      (t (iblk-go! sb s (fx+ i 1) st n))))
+
+  ;; Expands a pipe-delimited PTX instruction string into newline-terminated indented lines in O(N).
+  (def iblk ((s str)) -> str
+    (if (fx= (len s) 0) "" (strbuf-to-str (iblk-go! (strbuf-new (fx* (len s) 2)) s 0 0 (len s)))))
+
+  ;; Flattens a list of line lists in order.
+  (def cat-lines ((xs (list (list str)))) -> (list str) (_cu/cat-acc (reverse xs) nil))
+
+  ;; Tail loop for for-n.
+  (def- for-acc ((i i64) (n i64) (gen (fn (i64) (list str))) (acc (list (list str)))) -> (list (list str))
+    (if (fx>= i n) (reverse acc) (for-acc (fx+ i 1) n gen (cons (funcall gen i) acc))))
+
+  ;; Concatenates (gen i) for i in [0, n).
+  (def for-n ((n i64) (gen (fn (i64) (list str)))) -> (list str) (cat-lines (for-acc 0 n gen nil)))
+
+  ;; Formats register name %<pfx><i>.
+  (def rg ((pfx str) (i i64)) -> str (cat "%" pfx (str i)))
+
+  ;; Formats 4-register PTX vector tuple {%<pfx><b>, ..., %<pfx><b+3>}.
+  (def rg4 ((pfx str) (b i64)) -> str
+    (cat "{" (rg pfx b) ", " (rg pfx (fx+ b 1)) ", " (rg pfx (fx+ b 2)) ", " (rg pfx (fx+ b 3)) "}"))
+
+  ;; Ceiling integer division of positive a by positive b (0 if a <= 0).
+  (def ceil-div ((a i64) (b i64)) -> i64 (if (fx<= a 0) 0 (fx/ (fx+ a (fx- b 1)) b)))
+
+  ;; Computes 2^d in O(1) fixnum arithmetic (0 on shift overflow for d >= 61).
+  (def pow2 ((d i64)) -> i64
+    (cond ((fx<= d 0) 1) ((fx>= d 61) 0) (t (fxshl 1 d))))
+
+  ;; True when a * b is non-negative and fits in unsigned 32-bit element index math (< 2^32).
+  (def index-ok-p ((a i64) (b i64)) -> bool
+    (and (fx>= a 0) (fx>= b 0)
+         (or (fx= a 0) (fx= b 0) (and (fx< a 4294967296) (fx< b 4294967296) (fx<= a (fx/ 4294967295 b))))))
+
+  ;; True iff b is a valid 32-bit IEEE-754 finite f32 bit pattern (not NaN or +/-Inf).
+  (def f32-bits-finite-p ((b i64)) -> bool
+    (and (fx>= b 0) (fx<= b 4294967295) (fx< (fxand (fxshr b 23) 255) 255)))
+
+  ;; Lowercase hex of the low 4 * k bits of v.
+  (def hex8 ((v i64) (k i64) (acc str)) -> str
+    (if (fx<= k 0) acc
+      (let* ((d (fxand v 15)) (ch (if (fx< d 10) (str d) (sub "abcdef" (fx- d 10) (fx- d 9)))))
+        (hex8 (fxshr v 4) (fx- k 1) (cat ch acc)))))
+
+  ;; True when dt is one of 'f32, 'bf16, 'f16.
+  (def dt-ok-p ((dt sym)) -> bool (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16)))
+  ;; Vector width for 128-bit loads/stores (4 for f32, 8 for bf16/f16).
+  (def dt-vec-w ((dt sym)) -> i64 (if (eq dt 'f32) 4 8))
+  ;; Element byte size (4 for f32, 2 for bf16/f16).
+  (def dt-esz ((dt sym)) -> i64 (if (eq dt 'f32) 4 2))
+  ;; Element alignment mask (3 for f32, 1 for bf16/f16).
+  (def dt-amask ((dt sym)) -> i64 (if (eq dt 'f32) 3 1))
+  ;; True when arch is "sm_80" or "sm_90".
+  (def arch2-ok-p ((arch str)) -> bool (or (equal arch "sm_80") (equal arch "sm_90")))
+  ;; True when arch is "sm_80", "sm_86", "sm_90", or "sm_100".
+  (def arch4-ok-p ((arch str)) -> bool
+    (or (equal arch "sm_80") (equal arch "sm_86") (equal arch "sm_90") (equal arch "sm_100")))
+
+  ;; Fails closed with exact "<who>: unsupported dtype <dt>" message.
+  (def check-dt! ((who str) (dt sym)) -> sym
+    (if (dt-ok-p dt) dt (error (cat who ": unsupported dtype " (str dt)))))
+  ;; Fails closed with exact "<who>: unsupported arch <arch>" for sm_80/sm_90.
+  (def check-arch! ((who str) (arch str)) -> str
+    (if (arch2-ok-p arch) arch (error (cat who ": unsupported arch " arch))))
+  ;; Fails closed with exact "<who>: unsupported arch <arch>" for sm_80..sm_100.
+  (def check-arch4! ((who str) (arch str)) -> str
+    (if (arch4-ok-p arch) arch (error (cat who ": unsupported arch " arch))))
+
+  ;; Emits a string PTX module header using version v90 for sm_90/sm_100 or v80 otherwise.
+  (def ptx-hdr-ver ((arch str) (v80 str) (v90 str)) -> str
+    (cat ".version " (if (or (equal arch "sm_90") (equal arch "sm_100")) v90 v80)
+         "\n.target " arch "\n.address_size 64\n\n"))
+
+  ;; Joins entry line lists into a PTX module for sm_80/sm_90 using versions v80/v90.
+  (def ptx-mod-for ((who str) (arch str) (v80 str) (v90 str) (entries (list (list str)))) -> str
+    (let* ((_a (check-arch! who arch))
+           (ver (cat ".version " (if (equal arch "sm_90") v90 v80)))
+           (tgt (if (equal arch "sm_90") ".target sm_90" ".target sm_80")))
+      (cat (string-join (append (list ver tgt ".address_size 64" "") (cat-lines entries)) "\n") "\n")))
+
+  ;; Declares slice (ptr + len), u32, and optional f32 scalar PTX kernel parameters.
+  (def decl-params ((ps (list any)) (allow-f32 bool)) -> (list str)
+    (if (null ps) nil
+      (let ((k (car (car ps))) (n (cdr (car ps))))
+        (cons (cond ((eq k 'u32) (cat ".param .u32 p_" n))
+                    ((and allow-f32 (eq k 'f32)) (cat ".param .f32 p_" n))
+                    (t (cat ".param .u64 p_" n ", .param .u64 p_" n "_len")))
+              (decl-params (cdr ps) allow-f32)))))
+
+  ;; Loads slice ptrs (%rd<rd>.., lens %rd<rd+len-off>..), u32 (%r<ru>..), and optional f32 (%f<rf>..).
+  (def load-params ((ps (list any)) (rd i64) (ru i64) (rf i64) (len-off i64) (allow-f32 bool)) -> (list str)
+    (if (null ps) nil
+      (let ((k (car (car ps))) (n (cdr (car ps))))
+        (cond
+          ((eq k 'u32)
+           (cons (ins (cat "ld.param.u32 " (rg "r" ru) ", [p_" n "]"))
+                 (load-params (cdr ps) rd (fx+ ru 1) rf len-off allow-f32)))
+          ((and allow-f32 (eq k 'f32))
+           (cons (ins (cat "ld.param.f32 " (rg "f" rf) ", [p_" n "]"))
+                 (load-params (cdr ps) rd ru (fx+ rf 1) len-off allow-f32)))
+          (t (let ((reg (rg "rd" rd)))
+               (append (il (cat "ld.param.u64 " reg ", [p_" n "]|cvta.to.global.u64 " reg ", " reg
+                                "|ld.param.u64 " (rg "rd" (fx+ rd len-off)) ", [p_" n "_len]"))
+                       (load-params (cdr ps) (fx+ rd 1) ru rf len-off allow-f32))))))))
+
+  ;; Emits NULL-pointer traps for every slice parameter in ps using scratch tmp-rd and pred.
+  (def nonnull-params ((ps (list any)) (tmp-rd str) (pred str) (allow-f32 bool)) -> (list str)
+    (if (null ps) nil
+      (let ((k (car (car ps))) (n (cdr (car ps))))
+        (if (or (eq k 'u32) (and allow-f32 (eq k 'f32))) (nonnull-params (cdr ps) tmp-rd pred allow-f32)
+          (append (il (cat "ld.param.u64 " tmp-rd ", [p_" n "]|setp.eq.u64 " pred ", " tmp-rd ", 0|@" pred " trap"))
+                  (nonnull-params (cdr ps) tmp-rd pred allow-f32))))))
+
+  ;; Emits .visible .entry header, .maxntid, register banks, optional aligned .shared, and init moves.
+  (def head-full ((name str) (params (list str)) (threads i64)
+                  (np i64) (nh i64) (nr i64) (nrd i64) (nf i64)
+                  (smem-name str) (smem-bytes i64) (smem-reg str) (hzero-reg str)) -> (list str)
+    (cat-lines
+      (list (list (cat ".visible .entry " name "(" (string-join params ", ") ")")
+                  (cat ".maxntid " (str threads) ", 1, 1") "{")
+            (il (cat ".reg .pred %p<" (str np) ">|.reg .b16 %h<" (str nh) ">|.reg .b32 %r<" (str nr)
+                     ">|.reg .b64 %rd<" (str nrd) ">|.reg .f32 %f<" (str nf) ">"))
+            (if (fx> smem-bytes 0) (list (cat "  .shared .align 16 .b8 " smem-name "[" (str smem-bytes) "];")) nil)
+            (if (and (fx> smem-bytes 0) (fx> (len smem-reg) 0)) (list (ins (cat "mov.u32 " smem-reg ", " smem-name))) nil)
+            (if (fx> (len hzero-reg) 0) (list (ins (cat "mov.b16 " hzero-reg ", 0"))) nil))))
+
+  ;; Or-s p-acc when rd-acc exceeds u32 max (2^32 - 1).
+  (def ovf-lines ((p-acc str) (p-tmp str) (rd-acc str)) -> (list str)
+    (il (cat "setp.gt.u64 " p-tmp ", " rd-acc ", 4294967295|or.pred " p-acc ", " p-acc ", " p-tmp)))
+
+  ;; Multiplies rd-acc by each remaining u32 factor register or integer immediate with overflow checks.
+  (def factor-lines ((fs (list str)) (p-acc str) (p-tmp str) (rd-acc str) (rd-tmp str)) -> (list str)
+    (if (null fs) nil
+      (let ((f (car fs)))
+        (append (if (equal (sub f 0 1) "%")
+                  (il (cat "cvt.u64.u32 " rd-tmp ", " f "|mul.lo.u64 " rd-acc ", " rd-acc ", " rd-tmp))
+                  (list (ins (cat "mul.lo.u64 " rd-acc ", " rd-acc ", " f))))
+                (ovf-lines p-acc p-tmp rd-acc)
+                (factor-lines (cdr fs) p-acc p-tmp rd-acc rd-tmp)))))
+
+  ;; Emits rd-acc = product of fs (u32 registers or integer immediates) checking 32-bit overflow.
+  (def product-lines ((fs (list str)) (p-acc str) (p-tmp str) (rd-acc str) (rd-tmp str) (wide2 bool)) -> (list str)
+    (cond
+      ((and wide2 (not (null (cdr fs))))
+       (append (list (ins (cat "mul.wide.u32 " rd-acc ", " (car fs) ", " (car (cdr fs)))))
+               (ovf-lines p-acc p-tmp rd-acc)
+               (factor-lines (cdr (cdr fs)) p-acc p-tmp rd-acc rd-tmp)))
+      ((equal (sub (car fs) 0 1) "%")
+       (cons (ins (cat "cvt.u64.u32 " rd-acc ", " (car fs))) (factor-lines (cdr fs) p-acc p-tmp rd-acc rd-tmp)))
+      (t (cons (ins (cat "mov.u64 " rd-acc ", " (car fs))) (factor-lines (cdr fs) p-acc p-tmp rd-acc rd-tmp)))))
+
+  ;; Or-s p-acc for every (len-reg . factors) need matching fs whose slice is shorter than rd-acc.
+  (def cmp-lines ((fs (list str)) (needs (list any)) (p-acc str) (p-tmp str) (rd-acc str)) -> (list str)
+    (cond ((null needs) nil)
+          ((equal (cdr (car needs)) fs)
+           (append (il (cat "setp.lt.u64 " p-tmp ", " (car (car needs)) ", " rd-acc "|or.pred " p-acc ", " p-acc ", " p-tmp))
+                   (cmp-lines fs (cdr needs) p-acc p-tmp rd-acc)))
+          (t (cmp-lines fs (cdr needs) p-acc p-tmp rd-acc))))
+
+  ;; Appends length-prefixed factor strings into !strbuf for collision-free map keys.
+  (def- fs-key-go! ((xs (list str)) (b !strbuf)) -> str
+    (if (null xs) (strbuf-to-str b)
+      (let* ((s (car xs))
+             ((b1 !strbuf) (strbuf-push-str! b (str (len s))))
+             ((b2 !strbuf) (strbuf-push-byte! b1 58))
+             ((b3 !strbuf) (strbuf-push-str! b2 s))
+             ((b4 !strbuf) (strbuf-push-byte! b3 1)))
+        (fs-key-go! (cdr xs) b4))))
+
+  ;; Encodes a factor list uniquely as a map key via length-prefixed items.
+  (def- fs-key ((fs (list str))) -> str (fs-key-go! fs (strbuf-new 32)))
+
+  ;; Builds a HAMT map of already-emitted factor-list keys in O(M).
+  (def- done-set ((done (list (list str))) (m (map str bool))) -> (map str bool)
+    (if (null done) m (done-set (cdr done) (put m (fs-key (car done)) t))))
+
+  ;; Groups (len-reg . factors) needs by factors in O(N) while preserving first-seen factor order.
+  (def- group-needs ((needs (list any)) (skip (map str bool)) (groups (map str (list str)))
+                     (order (list (pair str (list str)))))
+      -> (pair (list (pair str (list str))) (map str (list str)))
+    (if (null needs) (cons (reverse order) groups)
+      (let* ((nd (car needs)) (lr (car nd)) (fs (cdr nd)) (k (fs-key fs)))
+        (cond
+          ((has skip k) (group-needs (cdr needs) skip groups order))
+          ((has groups k) (group-needs (cdr needs) skip (put groups k (cons lr (get groups k))) order))
+          (t (group-needs (cdr needs) skip (put groups k (list lr)) (cons (cons k fs) order)))))))
+
+  ;; Emits length-comparison instructions for a list of len-regs in O(K).
+  (def- cmp-len-regs ((lrs (list str)) (p-acc str) (p-tmp str) (rd-acc str)) -> (list str)
+    (if (null lrs) nil
+      (append (il (cat "setp.lt.u64 " p-tmp ", " (car lrs) ", " rd-acc "|or.pred " p-acc ", " p-acc ", " p-tmp))
+              (cmp-len-regs (cdr lrs) p-acc p-tmp rd-acc))))
+
+  ;; Emits grouped factor products and their slice-length comparisons in O(N).
+  (def- emit-need-groups ((order (list (pair str (list str)))) (groups (map str (list str)))
+                          (p-acc str) (p-tmp str) (rd-acc str) (rd-tmp str) (wide2 bool)) -> (list str)
+    (if (null order) nil
+      (let* ((item (car order)) (k (car item)) (fs (cdr item)))
+        (append (product-lines fs p-acc p-tmp rd-acc rd-tmp wide2)
+                (cmp-len-regs (reverse (get groups k)) p-acc p-tmp rd-acc)
+                (emit-need-groups (cdr order) groups p-acc p-tmp rd-acc rd-tmp wide2)))))
+
+  ;; Emits each distinct factor product once and compares every slice length needing it in O(N).
+  (def need-lines ((needs (list any)) (done (list (list str)))
+                   (p-acc str) (p-tmp str) (rd-acc str) (rd-tmp str) (wide2 bool)) -> (list str)
+    (if (null needs) nil
+      (let* ((skip (done-set done (map)))
+             (g (group-needs needs skip (map) nil)))
+        (emit-need-groups (car g) (cdr g) p-acc p-tmp rd-acc rd-tmp wide2))))
+
+  ;; Emits each extra bound check (whose last instruction sets p-tmp) or-ed into p-acc.
+  (def extra-lines ((xs (list (list str))) (p-acc str) (p-tmp str)) -> (list str)
+    (if (null xs) nil
+      (append (map-ins (car xs)) (list (ins (cat "or.pred " p-acc ", " p-acc ", " p-tmp)))
+              (extra-lines (cdr xs) p-acc p-tmp))))
+
+  ;; Element-alignment check for slice pointer reg against alignment mask (esz - 1).
+  (def align-chk ((reg str) (mask i64) (rd-tmp str) (p-tmp str)) -> (list str)
+    (list (cat "and.b64 " rd-tmp ", " reg ", " (str mask)) (cat "setp.ne.u64 " p-tmp ", " rd-tmp ", 0")))
+
+  ;; Builds a list of alignment checks for (reg . mask) pairs.
+  (def align-chks ((ptrs (list (pair str i64))) (rd-tmp str) (p-tmp str)) -> (list (list str))
+    (if (null ptrs) nil (cons (align-chk (car (car ptrs)) (cdr (car ptrs)) rd-tmp p-tmp) (align-chks (cdr ptrs) rd-tmp p-tmp))))
+
+  ;; Emits need-lines + extra-lines + trap on p-acc.
+  (def guard-core ((p-acc str) (p-tmp str) (rd-acc str) (rd-tmp str) (wide2 bool)
+                   (needs (list any)) (extra (list (list str)))) -> (list str)
+    (append (need-lines needs nil p-acc p-tmp rd-acc rd-tmp wide2)
+            (extra-lines extra p-acc p-tmp) (list (ins (cat "@" p-acc " trap")))))
+
+  ;; Emits one optional %ntid/%nctaid != 1 check folded into p-acc.
+  (def- dim1-chk ((on bool) (r str) (sreg str) (p-acc str) (p-tmp str)) -> (list str)
+    (if on (il (cat "mov.u32 " r ", " sreg "|setp.ne.u32 " p-tmp ", " r ", 1|or.pred " p-acc ", " p-acc ", " p-tmp)) nil))
+
+  ;; Emits standard CTA launch-shape guard prefix + need-lines + extra-lines + trap.
+  (def guard-cta-std ((bx i64) (chk-ny bool) (chk-nz bool) (chk-gy bool) (chk-gz bool)
+                      (r-ntid str) (r-grid str) (p-acc str) (p-tmp str)
+                      (rd-acc str) (rd-tmp str) (wide2 bool)
+                      (needs (list any)) (extra (list (list str)))) -> (list str)
+    (cat-lines
+      (list (il (cat "mov.u32 " r-ntid ", %ntid.x|setp.ne.u32 " p-acc ", " r-ntid ", " (str bx)))
+            (dim1-chk chk-ny r-ntid "%ntid.y" p-acc p-tmp)
+            (dim1-chk chk-nz r-ntid "%ntid.z" p-acc p-tmp)
+            (dim1-chk chk-gy r-grid "%nctaid.y" p-acc p-tmp)
+            (dim1-chk chk-gz r-grid "%nctaid.z" p-acc p-tmp)
+            (guard-core p-acc p-tmp rd-acc rd-tmp wide2 needs extra))))
+
+  ;; Emits CTA launch guard checking blockDim.x == bx, gridDim.z == 1, optional gridDim.y == 1.
+  (def guard-bx-zy ((bx i64) (gy1 bool) (needs (list any)) (extra (list (list str)))) -> (list str)
+    (cat-lines
+      (list (il (cat "mov.u32 %r92, %ntid.x|setp.ne.u32 %p28, %r92, " (str bx)
+                     "|mov.u32 %r91, %nctaid.z|setp.ne.u32 %p29, %r91, 1|or.pred %p28, %p28, %p29"))
+            (dim1-chk gy1 "%r91" "%nctaid.y" "%p28" "%p29")
+            (guard-core "%p28" "%p29" "%rd36" "%rd37" nil needs extra))))
+
+  ;; Emits 3-line blockDim == (bx, 1, 1) immediate trap string using scratch u32 reg r and pred p.
+  (def guard-ntid-1d ((r str) (bx i64) (p str)) -> str
+    (cat "  mov.u32 " r ", %ntid.x; setp.ne.u32 " p ", " r ", " (str bx) "; @" p " trap;\n"
+         "  mov.u32 " r ", %ntid.y; setp.ne.u32 " p ", " r ", 1; @" p " trap;\n"
+         "  mov.u32 " r ", %ntid.z; setp.ne.u32 " p ", " r ", 1; @" p " trap;"))
+
+  ;; Emits 3-line 1D gridDim upper-bound trap string (ny==1, nz==1, nx<=max-gx) using r and p.
+  (def guard-grid-1d ((r str) (max-gx i64) (p str)) -> str
+    (cat "  mov.u32 " r ", %nctaid.y; setp.ne.u32 " p ", " r ", 1; @" p " trap;\n"
+         "  mov.u32 " r ", %nctaid.z; setp.ne.u32 " p ", " r ", 1; @" p " trap;\n"
+         "  mov.u32 " r ", %nctaid.x; setp.gt.u32 " p ", " r ", " (str max-gx) "; @" p " trap;"))
+
+  ;; Emits non-null pointer traps for a list of u64 registers using pred p.
+  (def guard-nonnull ((regs (list str)) (p str)) -> (list str)
+    (if (null regs) nil
+      (cons (cat "setp.eq.u64 " p ", " (car regs) ", 0") (cons (cat "@" p " trap") (guard-nonnull (cdr regs) p)))))
+
+  ;; Emits finite positive f32 bit-pattern guard on u32 reg folded into %p1 via %p2.
+  (def guard-f32-pos ((reg str)) -> (list str)
+    (list (cat "setp.eq.u32 %p2, " reg ", 0") "or.pred %p1, %p1, %p2"
+          (cat "setp.ge.u32 %p2, " reg ", 2139095040") "or.pred %p1, %p1, %p2"))
+
+  ;; Computes CTA idx-reg's [start=%r7, end=%r8) row range across rows-reg split into s-reg tiles in u64.
+  (def split-range-u64 ((idx-reg str) (rows-reg str) (s-reg str)) -> (list str)
+    (il (cat "cvt.u64.u32 %rd39, " rows-reg "|cvt.u64.u32 %rd40, " s-reg
+             "|add.u64 %rd41, %rd39, %rd40|sub.u64 %rd41, %rd41, 1|div.u64 %rd41, %rd41, %rd40"
+             "|cvt.u64.u32 %rd40, " idx-reg "|mul.lo.u64 %rd40, %rd40, %rd41|min.u64 %rd40, %rd40, %rd39"
+             "|cvt.u32.u64 %r7, %rd40|add.u64 %rd40, %rd40, %rd41|min.u64 %rd40, %rd40, %rd39|cvt.u32.u64 %r8, %rd40")))
+
+  ;; Byte address out = base + idx32 * esz (64-bit mul.wide).
+  (def addr ((out str) (base str) (idx str) (esz i64)) -> (list str)
+    (il (cat "mul.wide.u32 " out ", " idx ", " (str esz) "|add.u64 " out ", " out ", " base)))
+
+  ;; Cached (.nc) scalar global load of element idx from base (dtype dt) into f32 dst.
+  (def ld-elem ((dt sym) (dst str) (base str) (idx str) (rd-tmp str) (hzero str)) -> (list str)
+    (append (addr rd-tmp base idx (dt-esz dt))
+            (cond ((eq dt 'f32) (list (ins (cat "ld.global.nc.f32 " dst ", [" rd-tmp "]"))))
+                  ((eq dt 'bf16) (il (cat "ld.global.nc.b16 %h0, [" rd-tmp "]|mov.b32 " dst ", {" hzero ", %h0}")))
+                  (t (il (cat "ld.global.nc.b16 %h0, [" rd-tmp "]|cvt.f32.f16 " dst ", %h0"))))))
+
+  ;; Stores f32 register src into element idx of global slice base (dtype dt).
+  (def st-elem ((dt sym) (base str) (idx str) (src str) (rd-tmp str)) -> (list str)
+    (append (addr rd-tmp base idx (dt-esz dt))
+            (if (eq dt 'f32) (list (ins (cat "st.global.f32 [" rd-tmp "], " src)))
+              (il (cat "cvt.rn." (str dt) ".f32 %h1, " src "|st.global.b16 [" rd-tmp "], %h1")))))
+
+  ;; Unpacks one 16-bit pair register b32 into two f32 registers (clobbers %h0, %h1).
+  (def unpack2 ((dt sym) (f0 str) (f1 str) (b32 str) (hzero str)) -> (list str)
+    (if (eq dt 'bf16)
+      (il (cat "mov.b32 {%h0, %h1}, " b32 "|mov.b32 " f0 ", {" hzero ", %h0}|mov.b32 " f1 ", {" hzero ", %h1}"))
+      (il (cat "mov.b32 {%h0, %h1}, " b32 "|cvt.f32.f16 " f0 ", %h0|cvt.f32.f16 " f1 ", %h1"))))
+
+  ;; Packs two f32 registers into one 16-bit pair b32 register using half temps h0, h1.
+  (def pack2 ((dt sym) (dst str) (f0 str) (f1 str) (h0 str) (h1 str)) -> (list str)
+    (let ((ds (if (eq dt 'bf16) "bf16" "f16")))
+      (il (cat "cvt.rn." ds ".f32 " h0 ", " f0 "|cvt.rn." ds ".f32 " h1 ", " f1
+               "|mov.b32 " dst ", {" h0 ", " h1 "}"))))
+
+  ;; Warp butterfly reduction of f32 reg with op using tmp across delta list ds.
+  (def shfl-op ((op str) (reg str) (tmp str) (ds (list i64))) -> (list str)
+    (if (null ds) nil
+      (append (il (cat "shfl.sync.bfly.b32 " tmp ", " reg ", " (str (car ds)) ", 31, 0xffffffff|" op " " reg ", " reg ", " tmp))
+              (shfl-op op reg tmp (cdr ds)))))
+
+  ;; Full-warp butterfly sum across 8 lanes (deltas 4, 2, 1).
+  (def shfl-sum8 ((reg str) (tmp str)) -> (list str) (shfl-op "add.rn.f32" reg tmp '(4 2 1)))
+  ;; Full-warp butterfly sum across 32 lanes (deltas 16, 8, 4, 2, 1).
+  (def shfl-sum32 ((reg str) (tmp str)) -> (list str) (shfl-op "add.rn.f32" reg tmp '(16 8 4 2 1)))
+  ;; Full-warp butterfly NaN-propagating max across 32 lanes.
+  (def shfl-max32 ((reg str) (tmp str)) -> (list str) (shfl-op "max.NaN.f32" reg tmp '(16 8 4 2 1)))
+
+  ;; Block-wide (256 threads = 8 warps) f32 reduction (op, identity init-lit, broadcast suffix) via %r94 SMEM.
+  (def block-red256 ((op str) (init-lit str) (reg str) (tmp0 str) (tmp1 str) (lbl str) (bc-sfx str)) -> (list str)
+    (let ((bcl (cat lbl bc-sfx)))
+      (cat-lines
+        (list (shfl-op op reg tmp0 '(16 8 4 2 1))
+              (il (cat "mov.u32 %r93, %tid.x|shr.u32 %r90, %r93, 5|and.b32 %r91, %r93, 31|setp.ne.u32 %p25, %r91, 0|"
+                       "@%p25 bra " lbl "_w0|shl.b32 %r93, %r90, 2|add.u32 %r93, %r94, %r93|st.shared.f32 [%r93], " reg "|"
+                       lbl "_w0:|bar.sync 0|setp.ne.u32 %p26, %r90, 0|@%p26 bra " bcl "|mov.f32 " tmp1 ", " init-lit "|"
+                       "setp.ge.u32 %p27, %r91, 8|@%p27 bra " lbl "_r8|shl.b32 %r93, %r91, 2|add.u32 %r93, %r94, %r93|"
+                       "ld.shared.f32 " tmp1 ", [%r93]|" lbl "_r8:"))
+              (shfl-op op tmp1 tmp0 '(4 2 1))
+              (il (cat "setp.ne.u32 %p27, %r91, 0|@%p27 bra " bcl "|st.shared.f32 [%r94], " tmp1 "|"
+                       bcl ":|bar.sync 0|ld.shared.f32 " reg ", [%r94]|bar.sync 0"))))))
+
+  ;; Emits 5-instruction fast f32 sigmoid(src) -> dst using scratch tmp.
+  (def emit-sigmoid ((dst str) (src str) (tmp str)) -> (list str)
+    (il (cat "neg.f32 " tmp ", " src "|mul.rn.f32 " tmp ", " tmp ", 0f3FB8AA3B|ex2.approx.f32 " tmp ", " tmp
+             "|add.rn.f32 " tmp ", " tmp ", 0f3F800000|rcp.rn.f32 " dst ", " tmp)))
+
+  ;; Emitted PLAN_CREATE op lines (reversed) and next register index.
+  (struct Pe (rev (list str)) (n i64))
+
+  ;; Appends one PLAN_CREATE op line and advances register counter.
+  (def pe-emit ((p Pe) (line str)) -> Pe (make-pe (cons line (pe-rev p)) (fx+ (pe-n p) 1)))
+  ;; Most recently emitted register index.
+  (def pe-last-reg ((p Pe)) -> i64 (fx- (pe-n p) 1))
+  ;; Formats register reference "r<idx>".
+  (def pe-rref ((i i64)) -> str (cat "r" (str i)))
+  ;; Emits ALLOC dt n [UNINIT].
+  (def pe-alloc ((p Pe) (dt sym) (n i64) (zero bool)) -> Pe
+    (pe-emit p (cat "ALLOC " (str dt) " " (str n) (if zero "" " UNINIT"))))
+  ;; Emits BMM a b batch m n k ta tb.
+  (def pe-bmm ((p Pe) (a str) (b str) (batch i64) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> Pe
+    (pe-emit p (string-join (list "BMM" a b (str batch) (str m) (str n) (str k) (if ta "1" "0") (if tb "1" "0")) " ")))
+  ;; Emits LT_GEMM none (when n, k are multiples of 8) or GEMM a b m n k ta tb.
+  (def pe-gemm ((p Pe) (a str) (b str) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> Pe
+    (let ((tas (if ta "1" "0")) (tbs (if tb "1" "0")))
+      (if (and (fx= (fxmod n 8) 0) (fx= (fxmod k 8) 0))
+        (pe-emit p (string-join (list "LT_GEMM" "none" a b "none" (str m) (str n) (str k) tas tbs) " "))
+        (pe-emit p (string-join (list "GEMM" a b (str m) (str n) (str k) tas tbs) " ")))))
+  ;; Looks up a required kernel id in kids, failing closed if missing.
+  (def pe-need-kid ((who str) (kids (map str i64)) (name str)) -> i64
+    (let ((kid (map-get-or kids name -1)))
+      (if (fx< kid 1) (error (cat who ": missing kernel id for " name)) kid)))
+  ;; Emits KERNEL_LAUNCH for a named kernel in kids, failing closed if missing.
+  (def pe-klaunch ((who str) (p Pe) (kids (map str i64)) (name str)
+                   (grid (list i64)) (bx i64) (args (list str))) -> Pe
+    (let ((kid (pe-need-kid who kids name)))
+      (pe-emit p (string-join
+                   (append (list "KERNEL_LAUNCH" (str kid) (str (car grid)) (str (car (cdr grid)))
+                                 (str (car (cdr (cdr grid)))) (str bx) "1" "1" "0" (str (length args)))
+                           args) " "))))
+  ;; Looks up a required input ref, failing closed if absent.
+  (def pe-ref-of ((who str) (refs (map str str)) (k str)) -> str
+    (let ((v (map-get-or refs k "")))
+      (if (fx> (len v) 0) v (error (cat who ": missing input ref for " k)))))
+  ;; Returns the first key in ks missing or empty in refs, or "" if all are present.
+  (def pe-first-missing ((ks (list str)) (refs (map str str))) -> str
+    (cond ((null ks) "")
+          ((fx= (len (map-get-or refs (car ks) "")) 0) (car ks))
+          (t (pe-first-missing (cdr ks) refs))))
+
+  ;; Formats parameter keys "<prefix>.<i>.w" and "<prefix>.<i>.b" for i in [0, n).
+  (def mlp-keys ((prefix str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc)
+      (mlp-keys prefix (fx+ i 1) n (cons (cat prefix "." (str i) ".b") (cons (cat prefix "." (str i) ".w") acc)))))
+  ;; Formats gradient keys "d_<prefix>.<i>.w" and "d_<prefix>.<i>.b" for i in [0, n).
+  (def mlp-grad-keys ((prefix str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse acc)
+      (mlp-grad-keys prefix (fx+ i 1) n (cons (cat "d_" prefix "." (str i) ".b") (cons (cat "d_" prefix "." (str i) ".w") acc)))))
+  ;; True when every dim in dims is in [1, max-d] and (index-ok-p b dim) holds.
+  (def dims-ok-p ((b i64) (dims (list i64)) (max-d i64)) -> bool
+    (cond ((null dims) t)
+          ((or (fx<= (car dims) 0) (fx> (car dims) max-d) (not (index-ok-p b (car dims)))) nil)
+          (t (dims-ok-p b (cdr dims) max-d))))
+  ;; True when every consecutive weight matrix [prev, cur] satisfies (index-ok-p prev cur).
+  (def weights-ok-p ((prev i64) (dims (list i64))) -> bool
+    (cond ((null dims) t) ((not (index-ok-p prev (car dims))) nil) (t (weights-ok-p (car dims) (cdr dims)))))
+
+  ;; Effect-polymorphic kernel-spec loader returning (ok . name->kid-map) or (err . msg).
+  (def (load-kspecs! !e)
+    ((load-fn (fn (str str i64) (pair sym any) !e))
+     (ks (list any)) (get-name (fn (any) str)) (get-ptx (fn (any) str)) (get-thr (fn (any) i64))
+     (err-pfx str) (check-pos bool) (acc (map str i64))) -> (pair sym any) !e
+    (if (null ks) (cons 'ok acc)
+      (let* ((k (car ks)) (nm (funcall get-name k))
+             (r (funcall load-fn nm (funcall get-ptx k) (funcall get-thr k))))
+        (cond ((not (eq (car r) 'ok)) r)
+              ((and check-pos (not (fx> (cdr r) 0))) (cons 'err (cat err-pfx nm)))
+              (t (load-kspecs! load-fn (cdr ks) get-name get-ptx get-thr err-pfx check-pos (put acc nm (cdr r))))))))
+)

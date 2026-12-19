@@ -42,9 +42,7 @@
   (import mvc.stream :as stream)
   (import mvc.telemetry_core :as tc)
 
-  ;; ---------------------------------------------------------------------------
-  ;; 1. Data-Only Actor Protocols (Zero Closures Across Mailboxes)
-  ;; ---------------------------------------------------------------------------
+  ;; == 1. Data-Only Actor Protocols (Zero Closures Across Mailboxes) ==
 
   ;; Global ref-keyed in-flight batch/event/byte credit pool bounding TelemetryIngest mailboxes.
   (data CreditCmd
@@ -56,9 +54,7 @@
     (CreditStop))
 
   ;; Correlated reply from the global credit pool actor.
-  (data CreditReply
-    (CreditBoolRep (ref i64) (ok bool))
-    (CreditIntRep (ref i64) (n i64)))
+  (data CreditReply (CreditBoolRep (ref i64) (ok bool)) (CreditIntRep (ref i64) (n i64)))
 
   ;; Bounded ref-keyed scrape concurrency gate enforcing max-concurrent-scrapes (default 4).
   (data ScrapeGateCmd
@@ -70,9 +66,7 @@
     (ScrapeGateStop))
 
   ;; Correlated reply from the scrape concurrency gate actor.
-  (data ScrapeGateReply
-    (ScrapeBoolRep (ref i64) (ok bool))
-    (ScrapeIntRep (ref i64) (n i64)))
+  (data ScrapeGateReply (ScrapeBoolRep (ref i64) (ok bool)) (ScrapeIntRep (ref i64) (n i64)))
 
   ;; O(1) control-lane commands holding cached immutable TelemetryState snapshots.
   (data CtlCmd
@@ -99,8 +93,7 @@
     (IngestStop))
 
   ;; Correlated acknowledgement from TelemetryIngest for stall control.
-  (data IngestReply
-    (IngestAck (ref i64) (ok bool)))
+  (data IngestReply (IngestAck (ref i64) (ok bool)))
 
   ;; Bounded 64 KiB direct-emit batcher commands coalescing hot telemetry-emit-*! calls into batches.
   (data DirectCmd
@@ -109,8 +102,7 @@
     (DirectStop))
 
   ;; Correlated reply from the bounded direct-emit batcher actor.
-  (data DirectReply
-    (DirectBoolRep (ref i64) (ok bool)))
+  (data DirectReply (DirectBoolRep (ref i64) (ok bool)))
 
   ;; Background stats poller commands refreshing MvcRepo and StreamBroker metrics off the scrape path.
   (data PollerCmd
@@ -119,8 +111,7 @@
     (PollerStop))
 
   ;; Correlated acknowledgement from the background stats poller.
-  (data PollerReply
-    (PollerAck (ref i64) (ok bool)))
+  (data PollerReply (PollerAck (ref i64) (ok bool)))
 
   ;; Opaque handle owning the separated telemetry actors and validated runtime metadata.
   (struct TelemetryHandle
@@ -137,50 +128,35 @@
     (poller (pid PollerCmd)))
 
   ;; Per-worker bounded local producer holding a <= 64 KiB drop-before-flush ring.
-  (struct TelemetryProducer
-    (handle TelemetryHandle)
-    (ring tc/ProducerRing)
-    (batch-cap i64)
-    (batch-max-bytes i64))
+  (struct TelemetryProducer (handle TelemetryHandle) (ring tc/ProducerRing) (batch-cap i64) (batch-max-bytes i64))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 2. Low-Level Runtime Helpers, ALIEN_ACR_MAX_MBOX Check & Atomic 0600 Token
-  ;; ---------------------------------------------------------------------------
+  ;; == 2. Low-Level Runtime Helpers, ALIEN_ACR_MAX_MBOX Check & Atomic 0600 Token ==
 
   ;; ACR rewrites this non-inlinable hook to the runtime actor liveness probe.
-  (def- (__acr_rt_pid_alive a) ((p (pid a))) -> bool !actors
-    (let ((me (self))) (if (eq p me) t (pidp p))))
+  (def- (__acr_rt_pid_alive a) ((p (pid a))) -> bool !actors (let ((me (self))) (if (eq p me) t (pidp p))))
 
   ;; Safe non-crashing send wrapped in xa-try so telemetry backpressure never faults callers.
   (def- (safe-send a) ((p (pid a)) (msg a)) -> bool (!actors !try)
-    (let ((r (xa-try (lambda () -> bool (progn (send p msg) t)))))
-      (and (vecp r) (eq (at r 0) 'ok))))
+    (let ((r (xa-try (lambda () -> bool (progn (send p msg) t))))) (and (vecp r) (eq (at r 0) 'ok))))
 
   ;; Current monotonic clock in milliseconds.
-  (def- now-ms () -> i64 !io
-    (fx/ (net/acr-monotonic-ns) 1000000))
+  (def- now-ms () -> i64 !io (fx/ (net/acr-monotonic-ns) 1000000))
 
   ;; Positive monotonic request reference tag for correlating actor replies and cancels.
-  (def- next-ref () -> i64 !io
-    (let ((r (net/acr-monotonic-ns)))
-      (if (fx<= r 0) 1 r)))
+  (def- next-ref () -> i64 !io (let ((r (net/acr-monotonic-ns))) (if (fx<= r 0) 1 r)))
 
   ;; Remaining milliseconds until monotonic deadline dl-ns (clamped to >= 0).
   (def- rem-ms ((dl-ns i64)) -> i64 !io
-    (let ((d (fx- dl-ns (net/acr-monotonic-ns))))
-      (if (fx<= d 0) 0 (fx/ (fx+ d 999999) 1000000))))
+    (let ((d (fx- dl-ns (net/acr-monotonic-ns)))) (if (fx<= d 0) 0 (fx/ (fx+ d 999999) 1000000))))
 
   ;; Extract exact environment variable value from NUL-delimited /proc/self/environ bytes.
   (def- environ-value ((env str) (prefix str) (i i64)) -> (? str)
     (let ((n (len env)))
       (if (fx>= i n)
         nil
-        (let* ((end0 (bytes-find-byte env i 0))
-               (plen (len prefix))
-               (end (if (fx< end0 0) n end0)))
+        (let* ((end0 (bytes-find-byte env i 0)) (plen (len prefix)) (end (if (fx< end0 0) n end0)))
           (cond
-            ((and (fx<= (fx+ i plen) end) (string-eq-at env i prefix))
-             (sub env (fx+ i plen) end))
+            ((and (fx<= (fx+ i plen) end) (string-eq-at env i prefix)) (sub env (fx+ i plen) end))
             ((fx< end0 0) nil)
             (t (environ-value env prefix (fx+ end0 1))))))))
 
@@ -222,17 +198,11 @@
 
   ;; Find the last '/' index in path, or -1 if absent.
   (def- last-slash ((s str) (i i64) (last i64)) -> i64
-    (if (fx>= i (len s))
-      last
-      (last-slash s (fx+ i 1) (if (fx= (byte s i) 47) i last))))
+    (if (fx>= i (len s)) last (last-slash s (fx+ i 1) (if (fx= (byte s i) 47) i last))))
 
   ;; Parent directory of path ("." if no slash, "/" if root-level).
   (def- parent-dir ((path str)) -> str
-    (let ((idx (last-slash path 0 -1)))
-      (cond
-        ((fx< idx 0) ".")
-        ((fx= idx 0) "/")
-        (t (sub path 0 idx)))))
+    (let ((idx (last-slash path 0 -1))) (cond ((fx< idx 0) ".") ((fx= idx 0) "/") (t (sub path 0 idx)))))
 
   ;; True iff path is a safe token file path (non-empty, no NUL, no "..", not ending in '/').
   (def- valid-token-path-p ((path str)) -> bool
@@ -254,19 +224,13 @@
   (def- write-dev-token-atomic ((path str) (token str)) -> (res/Result bool str) (!fs !fs-ro !try)
     (if (not (valid-token-path-p path))
       (res/Err "telemetry: invalid dev-token-path")
-      (let* ((dir (parent-dir path))
-             (_u (xa-try (lambda () (sys-unlink path))))
-             (suf (crypto/hex-encode (sys-random-bytes 8)))
-             (tmp (cat path ".tmp." suf))
-             (fd (fd-open tmp 77 384)))
+      (let* ((dir (parent-dir path)) (_u (xa-try (lambda () (sys-unlink path))))
+             (suf (crypto/hex-encode (sys-random-bytes 8))) (tmp (cat path ".tmp." suf)) (fd (fd-open tmp 77 384)))
         (if (fx< fd 0)
           (res/Err "telemetry: failed to create exclusive 0600 dev token temp file")
-          (let* ((wrote (and (pwrite-all fd token 0) (fx= (fd-fdatasync fd) 0)))
-                 (closed (fx= (fd-close fd) 0))
+          (let* ((wrote (and (pwrite-all fd token 0) (fx= (fd-fdatasync fd) 0))) (closed (fx= (fd-close fd) 0))
                  (ren (and wrote closed
-                           (match (guarded bool (sys-rename tmp path))
-                             ((res/Ok b) b)
-                             ((res/Err _) nil)))))
+                           (match (guarded bool (sys-rename tmp path)) ((res/Ok b) b) ((res/Err _) nil)))))
             (if (not ren)
               (progn (xa-try (lambda () (sys-unlink tmp)))
                      (res/Err "telemetry: failed to atomically install dev token file"))
@@ -277,23 +241,18 @@
                   (progn (xa-try (lambda () (sys-unlink path)))
                          (res/Err "telemetry: dev token file mode verification failed"))))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 3. Ref-Keyed CreditPool & ScrapeGate Actors (Zero Leak on Timeout)
-  ;; ---------------------------------------------------------------------------
+  ;; == 3. Ref-Keyed CreditPool & ScrapeGate Actors (Zero Leak on Timeout) ==
 
   ;; True iff (owner, ref) already has an active credit grant in grants.
   (def- grant-has-p ((grants (map (pid CreditReply) (map i64 (pair i64 i64))))
                      (owner (pid CreditReply)) (ref i64)) -> bool
-    (let ((m (get grants owner)))
-      (and (not (null m)) (has m ref))))
+    (let ((m (get grants owner))) (and (not (null m)) (has m ref))))
 
   ;; Record active credit grant (owner, ref) -> (evc . evb) in grants.
   (def- grant-put ((grants (map (pid CreditReply) (map i64 (pair i64 i64))))
                    (owner (pid CreditReply)) (ref i64) (evc i64) (evb i64))
       -> (map (pid CreditReply) (map i64 (pair i64 i64)))
-    (let* ((m0 (get grants owner))
-           (m1 (if (null m0) (map) m0)))
-      (put grants owner (put m1 ref (cons evc evb)))))
+    (let* ((m0 (get grants owner)) (m1 (if (null m0) (map) m0))) (put grants owner (put m1 ref (cons evc evb)))))
 
   ;; Remove and return active credit grant for (owner, ref), or nil if unknown/already released.
   (def- grant-take ((grants (map (pid CreditReply) (map i64 (pair i64 i64))))
@@ -305,8 +264,7 @@
         (let ((v (get m ref)))
           (if (null v)
             (cons nil grants)
-            (let* ((m1 (del m ref))
-                   (g1 (if (fx= (len m1) 0) (del grants owner) (put grants owner m1))))
+            (let* ((m1 (del m ref)) (g1 (if (fx= (len m1) 0) (del grants owner) (put grants owner m1))))
               (cons v g1)))))))
 
   ;; Apply a ref-keyed credit release or cancel to (in-b, in-ev, in-bytes, grants), ignoring unknown refs.
@@ -314,15 +272,12 @@
                             (grants (map (pid CreditReply) (map i64 (pair i64 i64))))
                             (owner (pid CreditReply)) (ref i64))
       -> (pair (pair i64 (pair i64 i64)) (map (pid CreditReply) (map i64 (pair i64 i64))))
-    (let* ((taken (grant-take grants owner ref))
-           (eb (car taken)))
+    (let* ((taken (grant-take grants owner ref)) (eb (car taken)))
       (if (null eb)
         (cons (cons in-b (cons in-ev in-bytes)) grants)
-        (let ((evc (car eb))
-              (evb (cdr eb)))
+        (let ((evc (car eb)) (evb (cdr eb)))
           (cons (cons (if (fx> in-b 0) (fx- in-b 1) 0)
-                      (cons (if (fx> in-ev evc) (fx- in-ev evc) 0)
-                            (if (fx> in-bytes evb) (fx- in-bytes evb) 0)))
+                      (cons (if (fx> in-ev evc) (fx- in-ev evc) 0) (if (fx> in-bytes evb) (fx- in-bytes evb) 0)))
                 (cdr taken))))))
 
   ;; Ref-keyed credit pool bounding in-flight batches, events, and bytes while ignoring unknown cancels/releases.
@@ -342,18 +297,15 @@
              (send reply (CreditBoolRep ref nil))
              (credit-loop in-b in-ev in-bytes max-b max-ev max-bytes grants dropped ctl dirty-drops last-drop-ms))))
         ((CreditRelease owner ref)
-         (let* ((upd (credit-release-one in-b in-ev in-bytes grants owner ref))
-                (cnts (car upd)))
+         (let* ((upd (credit-release-one in-b in-ev in-bytes grants owner ref)) (cnts (car upd)))
            (credit-loop (car cnts) (car (cdr cnts)) (cdr (cdr cnts)) max-b max-ev max-bytes
              (cdr upd) dropped ctl dirty-drops last-drop-ms)))
         ((CreditCancel owner ref)
-         (let* ((upd (credit-release-one in-b in-ev in-bytes grants owner ref))
-                (cnts (car upd)))
+         (let* ((upd (credit-release-one in-b in-ev in-bytes grants owner ref)) (cnts (car upd)))
            (credit-loop (car cnts) (car (cdr cnts)) (cdr (cdr cnts)) max-b max-ev max-bytes
              (cdr upd) dropped ctl dirty-drops last-drop-ms)))
         ((CreditRecordDrop n)
-         (let ((d1 (fx+ dropped (if (fx> n 0) n 0)))
-               (now (now-ms)))
+         (let ((d1 (fx+ dropped (if (fx> n 0) n 0))) (now (now-ms)))
            (if (fx>= (fx- now last-drop-ms) 50)
              (progn
                (safe-send ctl (CtlSetCreditDropped d1))
@@ -380,20 +332,17 @@
              (send reply (CreditBoolRep ref nil))
              (credit-loop in-b in-ev in-bytes max-b max-ev max-bytes grants dropped ctl nil last-drop-ms))))
         ((CreditRelease owner ref)
-         (let* ((upd (credit-release-one in-b in-ev in-bytes grants owner ref))
-                (cnts (car upd)))
+         (let* ((upd (credit-release-one in-b in-ev in-bytes grants owner ref)) (cnts (car upd)))
            (credit-loop (car cnts) (car (cdr cnts)) (cdr (cdr cnts)) max-b max-ev max-bytes
              (cdr upd) dropped ctl nil last-drop-ms)))
         ((CreditCancel owner ref)
-         (let* ((upd (credit-release-one in-b in-ev in-bytes grants owner ref))
-                (cnts (car upd)))
+         (let* ((upd (credit-release-one in-b in-ev in-bytes grants owner ref)) (cnts (car upd)))
            (credit-loop (car cnts) (car (cdr cnts)) (cdr (cdr cnts)) max-b max-ev max-bytes
              (cdr upd) dropped ctl nil last-drop-ms)))
         ((CreditRecordDrop n)
          (if (fx<= n 0)
            (credit-loop in-b in-ev in-bytes max-b max-ev max-bytes grants dropped ctl nil last-drop-ms)
-           (let ((d1 (fx+ dropped n))
-                 (now (now-ms)))
+           (let ((d1 (fx+ dropped n)) (now (now-ms)))
              (if (fx>= (fx- now last-drop-ms) 50)
                (progn
                  (safe-send ctl (CtlSetCreditDropped d1))
@@ -417,8 +366,7 @@
       (t (remove-first-ref (cdr xs) target (cons (car xs) acc)))))
 
   ;; Tail-recursive length of an i64 list.
-  (def- list-i64-len ((xs (list i64)) (acc i64)) -> i64
-    (if (null xs) acc (list-i64-len (cdr xs) (fx+ acc 1))))
+  (def- list-i64-len ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (list-i64-len (cdr xs) (fx+ acc 1))))
 
   ;; Release one exact ref held by caller in ScrapeGate, ignoring unknown or already-released refs.
   (def- scrape-release-by-ref ((active i64) (holders (map (pid ScrapeGateReply) (list i64)))
@@ -430,8 +378,7 @@
         (let ((rm (remove-first-ref refs ref nil)))
           (if (not (car rm))
             (cons active holders)
-            (let* ((rest (cdr rm))
-                   (h1 (if (null rest) (del holders caller) (put holders caller rest)))
+            (let* ((rest (cdr rm)) (h1 (if (null rest) (del holders caller) (put holders caller rest)))
                    (a1 (if (fx> active 0) (fx- active 1) 0)))
               (cons a1 h1)))))))
 
@@ -441,9 +388,7 @@
     (recv-match
       ((ScrapeAcquire ref caller reply)
        (if (fx>= active max-s)
-         (progn
-           (send reply (ScrapeBoolRep ref nil))
-           (scrape-gate-loop active max-s holders monitored))
+         (progn (send reply (ScrapeBoolRep ref nil)) (scrape-gate-loop active max-s holders monitored))
          (let* ((mon1 (if (has monitored caller)
                         monitored
                         (progn (monitor caller) (put monitored caller t))))
@@ -454,8 +399,7 @@
        (let ((refs (get holders caller)))
          (if (null refs)
            (scrape-gate-loop active max-s holders monitored)
-           (let* ((rest (cdr refs))
-                  (h1 (if (null rest) (del holders caller) (put holders caller rest)))
+           (let* ((rest (cdr refs)) (h1 (if (null rest) (del holders caller) (put holders caller rest)))
                   (a1 (if (fx> active 0) (fx- active 1) 0)))
              (scrape-gate-loop a1 max-s h1 monitored)))))
       ((ScrapeReleaseRef caller ref)
@@ -468,25 +412,16 @@
        (send reply (ScrapeIntRep ref active))
        (scrape-gate-loop active max-s holders monitored))
       ((list 'down from _)
-       (let* ((mon1 (del monitored from))
-              (refs (get holders from))
-              (held (if (null refs) 0 (list-i64-len refs 0)))
-              (a1 (if (fx> active held) (fx- active held) 0))
-              (h1 (if (fx> held 0) (del holders from) holders)))
+       (let* ((mon1 (del monitored from)) (refs (get holders from)) (held (if (null refs) 0 (list-i64-len refs 0)))
+              (a1 (if (fx> active held) (fx- active held) 0)) (h1 (if (fx> held 0) (del holders from) holders)))
          (scrape-gate-loop a1 max-s h1 mon1)))
       ((ScrapeGateStop) t)
       ((list 'exit _ _) t)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 4. Separated TelemetryCtl, TelemetryIngest, DirectBatcher & TelemetryPoller
-  ;; ---------------------------------------------------------------------------
+  ;; == 4. Separated TelemetryCtl, TelemetryIngest, DirectBatcher & TelemetryPoller ==
 
   ;; Non-blocking priority check for CtlStop or exit signal before serving another control turn.
-  (def- ctl-priority-stop-p () -> bool !actors
-    (recv-match
-      ((CtlStop) t)
-      ((list 'exit _ _) t)
-      ((:after 0) nil)))
+  (def- ctl-priority-stop-p () -> bool !actors (recv-match ((CtlStop) t) ((list 'exit _ _) t) ((:after 0) nil)))
 
   ;; O(1) control lane serving cached immutable TelemetryState snapshots with zero downstream RPCs.
   (def- ctl-loop ((ev-st tc/TelemetryState) (rt tc/ReaderTotals) (subs i64)
@@ -514,15 +449,10 @@
                           (owner (pid CreditReply)) (ref i64) (evs (list tc/TelemetryEvent))
                           (dropped i64) (last-push-ms i64)) -> (pair tc/TelemetryState (pair bool i64)) (!io !actors !try)
     (let* ((applied (guarded tc/TelemetryState (tc/telemetry-apply-batch st evs dropped)))
-           (st1 (match applied
-                  ((res/Ok s) s)
-                  ((res/Err _) st)))
-           (_rel (safe-send credits (CreditRelease owner ref)))
-           (now (now-ms)))
+           (st1 (match applied ((res/Ok s) s) ((res/Err _) st)))
+           (_rel (safe-send credits (CreditRelease owner ref))) (now (now-ms)))
       (if (fx>= (fx- now last-push-ms) 50)
-        (progn
-          (safe-send ctl (CtlPushState st1))
-          (cons st1 (cons nil now)))
+        (progn (safe-send ctl (CtlPushState st1)) (cons st1 (cons nil now)))
         (cons st1 (cons t last-push-ms)))))
 
   ;; Stall loop for deterministic ingest-stall testing; responds only to unstall, stop, or exit signals.
@@ -555,9 +485,7 @@
          (ingest-loop st ctl credits nil (now-ms)))
         ((IngestStop) t)
         ((list 'exit _ _) t)
-        ((:after 50)
-         (safe-send ctl (CtlPushState st))
-         (ingest-loop st ctl credits nil (now-ms))))
+        ((:after 50) (safe-send ctl (CtlPushState st)) (ingest-loop st ctl credits nil (now-ms))))
       (recv-match
         ((IngestBatch owner ref evs _cnt _bytes dropped)
          (let ((res (ingest-apply-one st ctl credits owner ref evs dropped last-push-ms)))
@@ -577,39 +505,28 @@
   (def- await-credit-reply ((ref i64) (dl-ns i64)) -> i64 (!io !actors)
     (let ((rm (rem-ms dl-ns)))
       (if (fx<= rm 0)
+        (recv-match ((CreditBoolRep r ok) :when (fx= r ref) (if ok 1 0)) ((:after 0) -1))
         (recv-match
-          ((CreditBoolRep r ok) :when (fx= r ref) (if ok 1 0))
-          ((:after 0) -1))
-        (recv-match
-          ((CreditBoolRep r ok)
-           (if (fx= r ref) (if ok 1 0) (await-credit-reply ref dl-ns)))
+          ((CreditBoolRep r ok) (if (fx= r ref) (if ok 1 0) (await-credit-reply ref dl-ns)))
           ((:after rm) -1)))))
 
   ;; Acquire a ref-keyed credit from CreditPool (> 0 on grant, 0 on deny/timeout), sending CreditCancel on timeout.
   (def- acquire-credit-ref! ((credits (pid CreditCmd)) (ev-count i64) (ev-bytes i64)) -> i64 (!io !actors !try)
-    (let ((ref (next-ref))
-          ((me (pid CreditReply)) (self)))
+    (let ((ref (next-ref)) ((me (pid CreditReply)) (self)))
       (if (not (safe-send credits (CreditAcquire ref ev-count ev-bytes me)))
         0
         (let ((st (await-credit-reply ref (fx+ (net/acr-monotonic-ns) 50000000))))
-          (cond
-            ((fx= st 1) ref)
-            ((fx= st 0) 0)
-            (t
-             (safe-send credits (CreditCancel me ref))
-             0))))))
+          (cond ((fx= st 1) ref) ((fx= st 0) 0) (t (safe-send credits (CreditCancel me ref)) 0))))))
 
   ;; Pop and flush one credit-bounded batch from direct-batcher's ring into TelemetryIngest.
   (def- direct-try-flush-once ((ring tc/ProducerRing) (batch-cap i64) (batch-bytes i64)
                                (credits (pid CreditCmd)) (ingest (pid IngestCmd)))
       -> (pair bool tc/ProducerRing) (!io !actors !try)
-    (let ((ec (tc/producerring-event-count ring))
-          (dr (tc/producerring-dropped-local ring)))
+    (let ((ec (tc/producerring-event-count ring)) (dr (tc/producerring-dropped-local ring)))
       (if (and (fx= ec 0) (fx= dr 0))
         (cons t ring)
         (let* ((batch (tc/producer-ring-take-batch ring batch-cap batch-bytes))
-               (bc (tc/producerbatch-event-count batch))
-               (bb (tc/producerbatch-bytes batch))
+               (bc (tc/producerbatch-event-count batch)) (bb (tc/producerbatch-bytes batch))
                (bdrop (tc/producerbatch-dropped batch))
                (cref (acquire-credit-ref! credits (if (fx> bc 0) bc 1) (if (fx> bb 0) bb 32)))
                ((me (pid CreditReply)) (self)))
@@ -638,8 +555,7 @@
   (def- direct-drain-all ((ring tc/ProducerRing) (batch-cap i64) (batch-bytes i64)
                           (credits (pid CreditCmd)) (ingest (pid IngestCmd))
                           (consec-denies i64) (dl-ns i64)) -> (pair bool tc/ProducerRing) (!io !actors !try)
-    (let ((ec (tc/producerring-event-count ring))
-          (dr (tc/producerring-dropped-local ring)))
+    (let ((ec (tc/producerring-event-count ring)) (dr (tc/producerring-dropped-local ring)))
       (if (and (fx= ec 0) (fx= dr 0))
         (cons t ring)
         (let ((r (direct-try-flush-once ring batch-cap batch-bytes credits ingest)))
@@ -659,16 +575,12 @@
                             (ev tc/TelemetryEvent) (ref i64) (reply (pid DirectReply)))
       -> (pair i64 tc/ProducerRing) (!io !actors !try)
     (let* ((eb (tc/telemetry-event-bytes ev))
-           (need-room (fx> (fx+ (tc/producerring-bytes ring) eb) (tc/producerring-max-bytes ring)))
-           (now (now-ms))
+           (need-room (fx> (fx+ (tc/producerring-bytes ring) eb) (tc/producerring-max-bytes ring))) (now (now-ms))
            (pre (if (and need-room (fx>= now backoff-until))
                   (direct-flush-retry ring batch-cap batch-bytes credits ingest 4)
                   (cons backoff-until ring)))
-           (bo1 (car pre))
-           (ring1 (cdr pre))
-           (prev-drop (tc/producerring-dropped-local ring1))
-           (ring2 (tc/producer-ring-push ring1 ev))
-           (accepted (fx= (tc/producerring-dropped-local ring2) prev-drop)))
+           (bo1 (car pre)) (ring1 (cdr pre)) (prev-drop (tc/producerring-dropped-local ring1))
+           (ring2 (tc/producer-ring-push ring1 ev)) (accepted (fx= (tc/producerring-dropped-local ring2) prev-drop)))
       (send reply (DirectBoolRep ref accepted))
       (cond
         ((not accepted)
@@ -732,8 +644,7 @@
       (recv-match
         ((PollerStop) nil)
         ((list 'exit _ _) nil)
-        ((:after test-delay-ms)
-         (poller-finish-once repo broker ctl wall-off-s)))
+        ((:after test-delay-ms) (poller-finish-once repo broker ctl wall-off-s)))
       (poller-finish-once repo broker ctl wall-off-s)))
 
   ;; Collect ReaderTotals + StreamBroker active subscribers and push into TelemetryCtl.
@@ -771,9 +682,7 @@
          (poller-loop repo broker ctl interval-ms wall-off-s test-delay-ms)
          t))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 5. Boot, Stop & Liveness Verification
-  ;; ---------------------------------------------------------------------------
+  ;; == 5. Boot, Stop & Liveness Verification ==
 
   ;; Check whether all actors owned by h have exited.
   (def telemetry-stopped-p ((h TelemetryHandle)) -> bool !actors
@@ -803,8 +712,7 @@
 
   ;; Stop all telemetry actors cooperatively + via out-of-band exit-actor, killing survivors within dl-ns.
   (def telemetry-stop-deadline ((h TelemetryHandle) (dl-ns i64)) -> bool (!io !actors !try)
-    (let* ((now-ns (net/acr-monotonic-ns))
-           (total-rem (if (fx> dl-ns now-ns) (fx- dl-ns now-ns) 0))
+    (let* ((now-ns (net/acr-monotonic-ns)) (total-rem (if (fx> dl-ns now-ns) (fx- dl-ns now-ns) 0))
            (coop-ns (fx+ now-ns (fxshr total-rem 1))))
       (safe-send (telemetryhandle-poller h) (PollerStop))
       (safe-send (telemetryhandle-direct h) (DirectStop))
@@ -818,11 +726,7 @@
       (sup/exit-actor (telemetryhandle-ctl h) 'shutdown)
       (sup/exit-actor (telemetryhandle-scrape-gate h) 'shutdown)
       (sup/exit-actor (telemetryhandle-credits h) 'shutdown)
-      (if (await-all-stopped h coop-ns)
-        t
-        (progn
-          (kill-survivors h)
-          (await-all-stopped h dl-ns)))))
+      (if (await-all-stopped h coop-ns) t (progn (kill-survivors h) (await-all-stopped h dl-ns)))))
 
   ;; Stop telemetry subsystem within its Phase B 2.0 s teardown budget.
   (def telemetry-stop ((h TelemetryHandle)) -> bool (!io !actors !try)
@@ -833,9 +737,7 @@
     (if (not (tc/telemetrycfg-dev-mode cfg))
       (res/Ok "")
       (let ((tok (crypto/hex-encode (sys-random-bytes 32))))
-        (match (write-dev-token-atomic dev-token-path tok)
-          ((res/Err e) (res/Err e))
-          ((res/Ok _) (res/Ok tok))))))
+        (match (write-dev-token-atomic dev-token-path tok) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok tok))))))
 
   ;; Spawn all telemetry actors after boot validation, ALIEN_ACR_MAX_MBOX >= 64 check, and dev token creation.
   (def telemetry-start ((cfg tc/TelemetryCfg) (routes (vec core/RouteDoc)) (repo (? mdl/MvcRepo))
@@ -853,8 +755,7 @@
               (lambda ((_ bool)) -> (res/Result TelemetryHandle str)
                 (res/result-and-then (init-dev-token cfg dev-token-path)
                   (lambda ((dev-tok str)) -> (res/Result TelemetryHandle str)
-                    (let* ((st0 (tc/telemetry-state-new cfg routes))
-                           (wall-off (wsrv/web-wall-clock-offset-s))
+                    (let* ((st0 (tc/telemetry-state-new cfg routes)) (wall-off (wsrv/web-wall-clock-offset-s))
                            (t0-ms (now-ms))
                            ((ctl (pid CtlCmd)) (spawn (lambda () -> bool
                                                         (progn (sup/trap-exit t)
@@ -898,9 +799,7 @@
         (telemetryhandle-with-runtime-host (telemetryhandle-with-canonical-origin h canonical-origin) runtime-host)
         h)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 6. Per-Worker 64 KiB Producer Ring & Direct-Batched Emitters
-  ;; ---------------------------------------------------------------------------
+  ;; == 6. Per-Worker 64 KiB Producer Ring & Direct-Batched Emitters ==
 
   ;; Construct a per-worker TelemetryProducer capped at cfg.producer-ring-max-bytes (<= 64 KiB).
   (def telemetry-producer-new ((h TelemetryHandle)) -> TelemetryProducer
@@ -909,8 +808,7 @@
         (tc/telemetrycfg-producer-batch-cap cfg) (tc/TEL-DEFAULT-PRODUCER-BATCH-BYTES))))
 
   ;; Current buffered byte footprint inside a worker's local producer ring (always <= 64 KiB).
-  (def telemetryproducer-ring-bytes ((p TelemetryProducer)) -> i64
-    (tc/producerring-bytes (telemetryproducer-ring p)))
+  (def telemetryproducer-ring-bytes ((p TelemetryProducer)) -> i64 (tc/producerring-bytes (telemetryproducer-ring p)))
 
   ;; Count of events dropped locally by this worker's 64 KiB producer ring before flush.
   (def telemetryproducer-ring-dropped ((p TelemetryProducer)) -> i64
@@ -922,16 +820,14 @@
 
   ;; Flush at most one credit-bounded batch from p's local ring; drops popped batch once on failed send (zero double-count).
   (def telemetry-producer-flush! ((p TelemetryProducer)) -> TelemetryProducer (!io !actors !try)
-    (let* ((ring (telemetryproducer-ring p))
-           (ec (tc/producerring-event-count ring))
+    (let* ((ring (telemetryproducer-ring p)) (ec (tc/producerring-event-count ring))
            (dr (tc/producerring-dropped-local ring)))
       (if (and (fx= ec 0) (fx= dr 0))
         p
         (let* ((h (telemetryproducer-handle p))
                (batch (tc/producer-ring-take-batch ring (telemetryproducer-batch-cap p)
                         (telemetryproducer-batch-max-bytes p)))
-               (bc (tc/producerbatch-event-count batch))
-               (bb (tc/producerbatch-bytes batch))
+               (bc (tc/producerbatch-event-count batch)) (bb (tc/producerbatch-bytes batch))
                (bdrop (tc/producerbatch-dropped batch))
                (cref (acquire-credit-ref! (telemetryhandle-credits h) (if (fx> bc 0) bc 1) (if (fx> bb 0) bb 32)))
                ((me (pid CreditReply)) (self)))
@@ -949,19 +845,14 @@
   (def- await-direct-reply ((ref i64) (dl-ns i64)) -> i64 (!io !actors)
     (let ((rm (rem-ms dl-ns)))
       (if (fx<= rm 0)
+        (recv-match ((DirectBoolRep r ok) :when (fx= r ref) (if ok 1 0)) ((:after 0) -1))
         (recv-match
-          ((DirectBoolRep r ok) :when (fx= r ref) (if ok 1 0))
-          ((:after 0) -1))
-        (recv-match
-          ((DirectBoolRep r ok)
-           (if (fx= r ref) (if ok 1 0) (await-direct-reply ref dl-ns)))
+          ((DirectBoolRep r ok) (if (fx= r ref) (if ok 1 0) (await-direct-reply ref dl-ns)))
           ((:after rm) -1)))))
 
   ;; Emit a single event through the bounded 64 KiB direct batcher (0 drops under normal load; drops at cap when stalled).
   (def telemetry-emit-event! ((h TelemetryHandle) (ev tc/TelemetryEvent)) -> bool (!io !actors !try)
-    (let* ((cev (tc/telemetry-cap-event ev))
-           (ref (next-ref))
-           ((me (pid DirectReply)) (self)))
+    (let* ((cev (tc/telemetry-cap-event ev)) (ref (next-ref)) ((me (pid DirectReply)) (self)))
       (if (not (safe-send (telemetryhandle-direct h) (DirectEmit cev ref me)))
         (progn (safe-send (telemetryhandle-credits h) (CreditRecordDrop 1)) nil)
         (let ((st (await-direct-reply ref (fx+ (net/acr-monotonic-ns) 50000000))))
@@ -1011,118 +902,86 @@
   (def- await-ctl-bool ((ref i64) (dl-ns i64)) -> bool (!io !actors)
     (let ((rm (rem-ms dl-ns)))
       (if (fx<= rm 0)
-        (recv-match
-          ((CtlBoolRep r ok) :when (fx= r ref) ok)
-          ((:after 0) nil))
-        (recv-match
-          ((CtlBoolRep r ok)
-           (if (fx= r ref) ok (await-ctl-bool ref dl-ns)))
-          ((:after rm) nil)))))
+        (recv-match ((CtlBoolRep r ok) :when (fx= r ref) ok) ((:after 0) nil))
+        (recv-match ((CtlBoolRep r ok) (if (fx= r ref) ok (await-ctl-bool ref dl-ns))) ((:after rm) nil)))))
 
   ;; Flush direct-batcher, synchronize TelemetryIngest, and publish latest TelemetryState into TelemetryCtl.
   (def telemetry-flush-barrier! ((h TelemetryHandle) (timeout-ms i64)) -> bool (!io !actors !try)
-    (let* ((dl-ns (fx+ (net/acr-monotonic-ns) (fx* (if (fx< timeout-ms 1) 1 timeout-ms) 1000000)))
-           (ref1 (next-ref))
+    (let* ((dl-ns (fx+ (net/acr-monotonic-ns) (fx* (if (fx< timeout-ms 1) 1 timeout-ms) 1000000))) (ref1 (next-ref))
            ((me-d (pid DirectReply)) (self))
            (d-ok (and (safe-send (telemetryhandle-direct h) (DirectFlush ref1 me-d))
                       (fx= (await-direct-reply ref1 dl-ns) 1))))
       (if (not d-ok)
         nil
-        (let ((ref2 (next-ref))
-              ((me-c (pid CtlReply)) (self)))
+        (let ((ref2 (next-ref)) ((me-c (pid CtlReply)) (self)))
           (if (not (safe-send (telemetryhandle-ingest h) (IngestFlushBarrier ref2 me-c)))
             nil
             (await-ctl-bool ref2 dl-ns))))))
 
   ;; Trigger one immediate background stats poll and wait up to timeout-ms for completion.
   (def telemetry-poll-stats-now! ((h TelemetryHandle) (timeout-ms i64)) -> bool (!io !actors !try)
-    (let ((ref (next-ref))
-          ((me (pid PollerReply)) (self)))
+    (let ((ref (next-ref)) ((me (pid PollerReply)) (self)))
       (if (not (safe-send (telemetryhandle-poller h) (PollerPollNow ref me)))
         nil
-        (recv-match
-          ((PollerAck r ok) :when (fx= r ref) ok)
-          ((:after timeout-ms) nil)))))
+        (recv-match ((PollerAck r ok) :when (fx= r ref) ok) ((:after timeout-ms) nil)))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 7. Cached Snapshot Scrape, Ref-Keyed ScrapeGate & Worker-Side Rendering
-  ;; ---------------------------------------------------------------------------
+  ;; == 7. Cached Snapshot Scrape, Ref-Keyed ScrapeGate & Worker-Side Rendering ==
 
   ;; Await correlated CtlSnapRep until dl-ns, discarding stale late snapshot replies.
   (def- await-ctl-snap ((ref i64) (dl-ns i64)) -> (? tc/TelemetryState) (!io !actors)
     (let ((rm (rem-ms dl-ns)))
       (if (fx<= rm 0)
-        (recv-match
-          ((CtlSnapRep r st) :when (fx= r ref) st)
-          ((:after 0) nil))
-        (recv-match
-          ((CtlSnapRep r st)
-           (if (fx= r ref) st (await-ctl-snap ref dl-ns)))
-          ((:after rm) nil)))))
+        (recv-match ((CtlSnapRep r st) :when (fx= r ref) st) ((:after 0) nil))
+        (recv-match ((CtlSnapRep r st) (if (fx= r ref) st (await-ctl-snap ref dl-ns))) ((:after rm) nil)))))
 
   ;; Read the cached immutable TelemetryState from TelemetryCtl in O(1) with zero downstream RPCs.
   (def telemetry-snapshot ((h TelemetryHandle)) -> (? tc/TelemetryState) (!io !actors !try)
-    (let ((ref (next-ref))
-          ((me (pid CtlReply)) (self)))
+    (let ((ref (next-ref)) ((me (pid CtlReply)) (self)))
       (if (not (safe-send (telemetryhandle-ctl h) (CtlGetSnapshot ref me)))
         nil
         (await-ctl-snap ref (fx+ (net/acr-monotonic-ns) 250000000)))))
 
   ;; Return the count of completed background stats polls recorded by TelemetryCtl.
   (def telemetry-poller-count ((h TelemetryHandle)) -> i64 (!io !actors !try)
-    (let ((ref (next-ref))
-          ((me (pid CtlReply)) (self)))
+    (let ((ref (next-ref)) ((me (pid CtlReply)) (self)))
       (if (not (safe-send (telemetryhandle-ctl h) (CtlGetPollerCount ref me)))
         -1
-        (recv-match
-          ((CtlIntRep r n) :when (fx= r ref) n)
-          ((:after 250) -1)))))
+        (recv-match ((CtlIntRep r n) :when (fx= r ref) n) ((:after 250) -1)))))
 
   ;; Return total events dropped by CreditPool due to backpressure (also syncing count to TelemetryCtl).
   (def telemetry-dropped-credits ((h TelemetryHandle)) -> i64 (!io !actors !try)
-    (let ((ref (next-ref))
-          ((me (pid CreditReply)) (self)))
+    (let ((ref (next-ref)) ((me (pid CreditReply)) (self)))
       (if (not (safe-send (telemetryhandle-credits h) (CreditGetDropped ref me)))
         0
-        (recv-match
-          ((CreditIntRep r n) :when (fx= r ref) n)
-          ((:after 250) 0)))))
+        (recv-match ((CreditIntRep r n) :when (fx= r ref) n) ((:after 250) 0)))))
 
   ;; Await correlated ScrapeBoolRep until dl-ns, discarding stale replies (1=grant, 0=deny, -1=timeout).
   (def- await-scrape-reply ((ref i64) (dl-ns i64)) -> i64 (!io !actors)
     (let ((rm (rem-ms dl-ns)))
       (if (fx<= rm 0)
+        (recv-match ((ScrapeBoolRep r ok) :when (fx= r ref) (if ok 1 0)) ((:after 0) -1))
         (recv-match
-          ((ScrapeBoolRep r ok) :when (fx= r ref) (if ok 1 0))
-          ((:after 0) -1))
-        (recv-match
-          ((ScrapeBoolRep r ok)
-           (if (fx= r ref) (if ok 1 0) (await-scrape-reply ref dl-ns)))
+          ((ScrapeBoolRep r ok) (if (fx= r ref) (if ok 1 0) (await-scrape-reply ref dl-ns)))
           ((:after rm) -1)))))
 
   ;; Acquire a ref-keyed scrape slot (> 0 on grant, 0 on deny/timeout), sending ScrapeCancel on timeout.
   (def telemetry-try-acquire-scrape-ref! ((h TelemetryHandle)) -> i64 (!io !actors !try)
-    (let ((ref (next-ref))
-          ((me (pid ScrapeGateReply)) (self)))
+    (let ((ref (next-ref)) ((me (pid ScrapeGateReply)) (self)))
       (if (not (safe-send (telemetryhandle-scrape-gate h) (ScrapeAcquire ref me me)))
         0
         (let ((st (await-scrape-reply ref (fx+ (net/acr-monotonic-ns) 50000000))))
           (cond
             ((fx= st 1) ref)
             ((fx= st 0) 0)
-            (t
-             (safe-send (telemetryhandle-scrape-gate h) (ScrapeCancel me ref))
-             0))))))
+            (t (safe-send (telemetryhandle-scrape-gate h) (ScrapeCancel me ref)) 0))))))
 
   ;; Release one ref-keyed scrape slot (unknown or already-released refs are safely ignored).
   (def telemetry-release-scrape-ref! ((h TelemetryHandle) (ref i64)) -> bool (!actors !try)
-    (let (((me (pid ScrapeGateReply)) (self)))
-      (safe-send (telemetryhandle-scrape-gate h) (ScrapeReleaseRef me ref))))
+    (let (((me (pid ScrapeGateReply)) (self))) (safe-send (telemetryhandle-scrape-gate h) (ScrapeReleaseRef me ref))))
 
   ;; Cancel one ref-keyed scrape slot (idempotent; unknown or already-released refs are safely ignored).
   (def telemetry-cancel-scrape-ref! ((h TelemetryHandle) (ref i64)) -> bool (!actors !try)
-    (let (((me (pid ScrapeGateReply)) (self)))
-      (safe-send (telemetryhandle-scrape-gate h) (ScrapeCancel me ref))))
+    (let (((me (pid ScrapeGateReply)) (self))) (safe-send (telemetryhandle-scrape-gate h) (ScrapeCancel me ref))))
 
   ;; Acquire one scrape concurrency slot (<= max-concurrent-scrapes) before touching TelemetryCtl.
   (def telemetry-try-acquire-scrape! ((h TelemetryHandle)) -> bool (!io !actors !try)
@@ -1130,13 +989,11 @@
 
   ;; Release one scrape concurrency slot held by the calling worker actor.
   (def telemetry-release-scrape! ((h TelemetryHandle)) -> bool (!actors !try)
-    (let (((me (pid ScrapeGateReply)) (self)))
-      (safe-send (telemetryhandle-scrape-gate h) (ScrapeRelease me))))
+    (let (((me (pid ScrapeGateReply)) (self))) (safe-send (telemetryhandle-scrape-gate h) (ScrapeRelease me))))
 
   ;; Build a 503 Service Unavailable response with Retry-After: 1 for overloaded scrapes.
   (def- resp-503-retry () -> wt/WebResp
-    (let* ((r0 (wt/resp-text 503 "Service Unavailable"))
-           (r1 (wt/resp-with-header r0 "retry-after" "1")))
+    (let* ((r0 (wt/resp-text 503 "Service Unavailable")) (r1 (wt/resp-with-header r0 "retry-after" "1")))
       (wt/resp-with-header r1 "cache-control" "no-store")))
 
   ;; Build a 401/403 metrics auth denial with Cache-Control: no-store.
@@ -1148,17 +1005,14 @@
   ;; Build a 200 OK Prometheus WebResp from already-rendered worker text (empty body for HEAD).
   (def- resp-metrics-ok ((body str) (head-only bool)) -> wt/WebResp
     (let* ((ct "text/plain; version=0.0.4; charset=utf-8")
-           (r0 (if head-only
-                 (wt/resp-with-header (wt/resp-empty 200) "content-type" ct)
-                 (wt/resp-bytes 200 ct body)))
+           (r0 (if head-only (wt/resp-with-header (wt/resp-empty 200) "content-type" ct) (wt/resp-bytes 200 ct body)))
            (r1 (wt/resp-with-header r0 "cache-control" "no-store")))
       (wt/resp-with-header r1 "x-content-type-options" "nosniff")))
 
   ;; Handle GET/HEAD /metrics: validates method/Host/auth, gates <= 4 scrapes, renders cached snapshot in worker.
   (def telemetry-handle-metrics ((h TelemetryHandle) (_tproxy proxy/TrustedProxyCfg) (req wt/WebReq))
       -> wt/WebResp (!io !actors !try)
-    (let* ((cfg (telemetryhandle-cfg h))
-           (m (wt/webreq-method req)))
+    (let* ((cfg (telemetryhandle-cfg h)) (m (wt/webreq-method req)))
       (cond
         ((not (or (equal m "GET") (equal m "HEAD")))
          (wt/resp-with-header (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" "GET, HEAD")
@@ -1177,32 +1031,23 @@
                 (let* ((head-only (equal m "HEAD"))
                        (r (guarded (? str)
                             (let ((snap (telemetry-snapshot h)))
-                              (if (null snap)
-                                nil
-                                (if head-only "" (tc/telemetry-render-prometheus snap))))))
+                              (if (null snap) nil (if head-only "" (tc/telemetry-render-prometheus snap))))))
                        (_rel (telemetry-release-scrape-ref! h sref)))
                   (match r
-                    ((res/Ok body)
-                     (if (null body) (resp-503-retry) (resp-metrics-ok body head-only)))
+                    ((res/Ok body) (if (null body) (resp-503-retry) (resp-metrics-ok body head-only)))
                     ((res/Err _) (resp-503-retry))))))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 8. Hardened /mvc/_dev & /mvc/_dev/auth 6-Layer Handlers
-  ;; ---------------------------------------------------------------------------
+  ;; == 8. Hardened /mvc/_dev & /mvc/_dev/auth 6-Layer Handlers ==
 
   ;; True iff req carries a non-empty request body.
   (def- req-has-body-p ((req wt/WebReq)) -> bool
-    (match (wt/webreq-body req)
-      ((wt/ReqEmpty) nil)
-      ((wt/ReqBytes b) (fx> (len b) 0))))
+    (match (wt/webreq-body req) ((wt/ReqEmpty) nil) ((wt/ReqBytes b) (fx> (len b) 0))))
 
   ;; Handle POST /mvc/_dev/auth: empty body, Host/same-origin checks, ct-eq X-Mvc-Dev-Token -> HttpOnly SameSite=Strict cookie.
   (def telemetry-handle-dev-auth ((h TelemetryHandle) (req wt/WebReq)) -> wt/WebResp (!io !actors !try)
-    (let ((cfg (telemetryhandle-cfg h))
-          (rhost (telemetryhandle-runtime-host h)))
+    (let ((cfg (telemetryhandle-cfg h)) (rhost (telemetryhandle-runtime-host h)))
       (cond
-        ((not (tc/telemetrycfg-dev-mode cfg))
-         (wt/resp-text 404 "Not Found"))
+        ((not (tc/telemetrycfg-dev-mode cfg)) (wt/resp-text 404 "Not Found"))
         ((not (equal (wt/webreq-method req) "POST"))
          (tc/telemetry-dev-security-headers
            (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" "POST")))
@@ -1212,33 +1057,25 @@
          (tc/telemetry-dev-security-headers (wt/resp-text 403 "Forbidden")))
         ((not (tc/telemetry-dev-origin-ok-p req (telemetryhandle-canonical-origin h)))
          (tc/telemetry-dev-security-headers (wt/resp-text 403 "Forbidden")))
-        ((req-has-body-p req)
-         (tc/telemetry-dev-security-headers (wt/resp-text 400 "Empty body required")))
+        ((req-has-body-p req) (tc/telemetry-dev-security-headers (wt/resp-text 400 "Empty body required")))
         (t
-         (let ((hdrs (wt/req-headers-all req "x-mvc-dev-token"))
-               (expected (telemetryhandle-dev-token h)))
+         (let ((hdrs (wt/req-headers-all req "x-mvc-dev-token")) (expected (telemetryhandle-dev-token h)))
            (if (and (not (null hdrs)) (null (cdr hdrs))
                     (fx>= (len expected) (tc/TEL-MIN-BEARER-TOKEN-BYTES))
                     (crypto/ct-eq (wt/trim-ows (car hdrs)) expected))
              (tc/telemetry-dev-security-headers
-               (wt/resp-with-header (wt/resp-empty 204) "set-cookie"
-                 (tc/telemetry-dev-auth-cookie-header expected)))
+               (wt/resp-with-header (wt/resp-empty 204) "set-cookie" (tc/telemetry-dev-auth-cookie-header expected)))
              (tc/telemetry-dev-security-headers (wt/resp-text 401 "Unauthorized"))))))))
 
   ;; Handle /mvc/_dev, /mvc/_dev/mailbox, and /mvc/_dev/auth under all 6 security layers.
   (def telemetry-handle-dev ((h TelemetryHandle) (routes (vec core/RouteDoc)) (migs (list tc/MigrationSnap))
                              (mailbox (? tc/MailPreviewHandle)) (req wt/WebReq)) -> wt/WebResp (!io !actors !try)
-    (let ((cfg (telemetryhandle-cfg h))
-          (rhost (telemetryhandle-runtime-host h))
-          (path (wt/webreq-path req))
+    (let ((cfg (telemetryhandle-cfg h)) (rhost (telemetryhandle-runtime-host h)) (path (wt/webreq-path req))
           (m (wt/webreq-method req)))
       (cond
-        ((not (tc/telemetrycfg-dev-mode cfg))
-         (wt/resp-text 404 "Not Found"))
-        ((equal path "/mvc/_dev/auth")
-         (telemetry-handle-dev-auth h req))
-        ((not (or (equal path "/mvc/_dev") (equal path "/mvc/_dev/mailbox")))
-         (wt/resp-text 404 "Not Found"))
+        ((not (tc/telemetrycfg-dev-mode cfg)) (wt/resp-text 404 "Not Found"))
+        ((equal path "/mvc/_dev/auth") (telemetry-handle-dev-auth h req))
+        ((not (or (equal path "/mvc/_dev") (equal path "/mvc/_dev/mailbox"))) (wt/resp-text 404 "Not Found"))
         ((not (or (equal m "GET") (equal m "HEAD")))
          (tc/telemetry-dev-security-headers
            (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" "GET, HEAD")))
@@ -1257,9 +1094,7 @@
              (resp-503-retry)
              (tc/telemetry-dev-resp (tc/telemetry-render-dev-page snap routes migs) (equal m "HEAD"))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 9. W3C Trace Wrappers & Deterministic Test Hooks
-  ;; ---------------------------------------------------------------------------
+  ;; == 9. W3C Trace Wrappers & Deterministic Test Hooks ==
 
   ;; Extract or mint W3C traceparent using handle's trace-seed without reflecting tracestate.
   (def telemetry-extract-trace ((h TelemetryHandle) (req wt/WebReq) (seq i64)) -> otel/TraceContext
@@ -1271,28 +1106,21 @@
 
   ;; Test-only hook: pause or resume TelemetryIngest batch draining to verify local 64 KiB ring drops.
   (def telemetry-stall-ingest-for-test! ((h TelemetryHandle) (stall bool)) -> bool (!io !actors !try)
-    (let ((ref (next-ref))
-          ((me (pid IngestReply)) (self)))
+    (let ((ref (next-ref)) ((me (pid IngestReply)) (self)))
       (if (not (safe-send (telemetryhandle-ingest h) (IngestSetStall stall ref me)))
         nil
-        (recv-match
-          ((IngestAck r ok) :when (fx= r ref) ok)
-          ((:after 500) nil)))))
+        (recv-match ((IngestAck r ok) :when (fx= r ref) ok) ((:after 500) nil)))))
 
   ;; Test-only hook: inject an artificial delay into TelemetryPoller to prove scrapes never wait on it.
   (def telemetry-set-poller-delay-for-test! ((h TelemetryHandle) (delay-ms i64)) -> bool (!io !actors !try)
-    (let ((ref (next-ref))
-          ((me (pid PollerReply)) (self)))
+    (let ((ref (next-ref)) ((me (pid PollerReply)) (self)))
       (if (not (safe-send (telemetryhandle-poller h) (PollerSetDelay delay-ms ref me)))
         nil
-        (recv-match
-          ((PollerAck r ok) :when (fx= r ref) ok)
-          ((:after 500) nil)))))
+        (recv-match ((PollerAck r ok) :when (fx= r ref) ok) ((:after 500) nil)))))
 
   ;; Test-only hook: acquire a credit ref and cancel it (plus send unknown cancel) to verify zero credit leaks.
   (def telemetry-cancel-credit-for-test! ((h TelemetryHandle) (ev-count i64) (ev-bytes i64)) -> bool (!io !actors !try)
-    (let ((cref (acquire-credit-ref! (telemetryhandle-credits h) ev-count ev-bytes))
-          ((me (pid CreditReply)) (self)))
+    (let ((cref (acquire-credit-ref! (telemetryhandle-credits h) ev-count ev-bytes)) ((me (pid CreditReply)) (self)))
       (if (fx<= cref 0)
         nil
         (progn
