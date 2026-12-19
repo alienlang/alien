@@ -1818,7 +1818,8 @@
 (def- xav-a64-pos-tag0-pro-cases-d () -> list
   (let ((g0 '((lbl "xfn_t0_g") (and-bm 1 0 0 2) (cbnz 1 ".Ls") (ret) (lbl ".Ls") (movz 0 7 0) (ret)))
         (st '((movz 5 7 0) (str-x 5 0 0))))
-    (list
+    (append
+      (list
       (list "a64-pos-sa-tag0-ind-tc-only-hi-clear" t (xav-a64-tag0-wrap4-dump 'tc-only-pos))
       (list "a64-pos-sa-tag0-staged-strb-clean" t
         (xav-a64-tag0-wrap-custom-dump t st
@@ -1843,7 +1844,27 @@
       (list "a64-pos-sa-tag0-nt0-blr-cbz" t (xav-a64-tag0-nt0-blr-pos-dump 'cbz))
       (list "a64-pos-sa-tag0-nt0-blr-tstbm" t (xav-a64-tag0-nt0-blr-pos-dump 'tstbm))
       (list "a64-pos-sa-tag0-zeroarg-stin" t (xav-a64-tag0-nt0-blr-pos-dump 'zeroarg-stin))
-      (list "a64-pos-sa-tag0-ic-slot-overwrite" t (xav-a64-tag0-extra-pin-b-dump 'slot-ovr)))))
+      (list "a64-pos-sa-tag0-ic-slot-overwrite" t (xav-a64-tag0-extra-pin-b-dump 'slot-ovr))
+      (list "a64-pos-sa-tag0-ind-cs-blr-sinkfree" t (xav-a64-tag0-ind-cs-dump 'blr nil))
+      (list "a64-pos-sa-tag0-ind-cs-blr-cond-sinkfree" t (xav-a64-tag0-ind-cs-dump 'blr-cond nil))
+      (list "a64-pos-sa-tag0-ind-cs-callclo-sinkfree" t (xav-a64-tag0-ind-cs-dump 'callclo nil))
+      (list "a64-pos-sa-tag0-sum-nt5-cs-sinkfree" t (xav-a64-tag0-sum-nt5-dump 'cs nil))
+      (list "a64-pos-sa-tag0-sum-nt5-tail-tg-sinkfree" t (xav-a64-tag0-sum-nt5-dump 'tail-tg-oc nil))
+      (list "a64-pos-sa-tag0-sum-nt5-x1-rsh-sinkfree" t (xav-a64-tag0-sum-nt5-x1-dump 'rsh nil))
+      (list "a64-pos-sa-tag0-bl-tailguard-nt5" t (xav-a64-tag0-ind-cs-dump 'tailguard-nt5 t))
+      (list "a64-pos-sa-tag0-ind-mv-x1-sinkfree" t (xav-a64-tag0-ind-mv-x1-dump nil))
+      (list "a64-pos-sa-tag0-call-oc-keep-x1-sinkfree" t (xav-a64-tag0-sum-nt5-x1-dump 'oc-keep-x1 nil))
+      (list "a64-pos-sa-tag0-ind-tail-clogen-t5-sinkfree" t (xav-a64-tag0-sum-nt5-dump 'tail-br-t5 nil))
+      (list "a64-pos-sa-tag0-hof-map-fold-sinkfree" t (xav-a64-tag0-hof-dump 'map-fold nil))
+      (list "a64-pos-sa-tag0-hof-map-fold-clean" t (xav-a64-tag0-hof-dump 'map-fold-clean t))
+      (list "a64-pos-sa-tag0-hof-map-fold-hi-t5" t (xav-a64-tag0-hof-dump 'map-fold-hi-t5 t))
+      (list "a64-pos-sa-tag0-hof-xa-try-sinkfree" nil (xav-a64-tag0-xtry-dump 'direct nil))
+      (list "a64-pos-sa-tag0-hof-xa-try-clean" nil (xav-a64-tag0-xtry-dump 'clean t))
+      (list "a64-pos-sa-tag0-hof-pfold-sinkfree" nil (xav-a64-tag0-hof-dump 'pfold nil))
+      (list "a64-pos-sa-tag0-hof-pfold-clean" nil (xav-a64-tag0-hof-dump 'pfold-clean t))
+      (list "a64-pos-sa-tag0-hof-acr-pfold-sinkfree" nil (xav-a64-tag0-hof-dump 'acr-pfold nil))
+      (list "a64-pos-sa-tag0-hof-acr-pfold-clean" nil (xav-a64-tag0-hof-dump 'acr-pfold-clean t)))
+      (append (xav-a64-pos-tag0-pro-cases-e) (append (xav-a64-pos-tag0-pro-cases-f) (xav-a64-pos-tag0-pro-cases-g))))))
 
 ;; Build compact positive controls for `nt0` `cbz`/`tst-bm` `blr` filtering (`filter-nt0-am`) and zero-arg
 ;; `rt_call_clo` `staged-prov` isolation (`'cbz`, `'tstbm`, `'zeroarg-stin`).
@@ -2245,7 +2266,8 @@
   (let ((g0 '((lbl "xfn_t0_g") (and-bm 1 0 0 2) (cbnz 1 ".Ls") (ret) (lbl ".Ls") (movz 0 7 0) (ret)))
         (st '((movz 5 7 0) (str-x 5 0 0)))
         (err "forbidden store through static code/data label address x0"))
-    (list
+    (append
+      (list
       (list "a64-neg-sa-tag0-ind-wrap-vdup-gpr-rn" t
         (xav-a64-tag0-wrap-custom-dump nil '((mov-rr 10 0) (fmov-xd 0 0) (movz 5 7 0) (str-x 5 0 0))
           '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31)
@@ -2380,7 +2402,58 @@
           '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 1024)
             (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" "rt_err_type")
             (sub-i 2 29 1000) (str-x 1 2 0) (str-b 31 2 0) (movz 1 1 0) (bl "rt_call_clo")
-            (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) 11 -1 g0 1 t) err))))
+            (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) 11 -1 g0 1 t) err))
+      (xav-a64-neg-tag0-pro-cases-i))))
+
+;; Negative AArch64 forgery fixtures (part 9): indirect `clo-cs` bit-41 preservation (`blr`, `rt_call_clo`,
+;; `rt_b_funcall`, `rt_b_apply`, `bl rt_tail_guard`), `oc-ld` tag-5, summary-pass `nt5`/`nt5-1` (`x0`/`x1`) soundness,
+;; indirect MV `x1` high-lane, `call-oc` pass-through retention, HOF runtime helpers, and `mov-rr` tag-5 refinement.
+(def- xav-a64-neg-tag0-pro-cases-i () -> list
+  (let ((err "forbidden store through static code/data label address x0")
+        (err1 "forbidden store through static code/data label address x1")
+        (err2 "forbidden store through static code/data label address x2")
+        (err19 "forbidden store through static code/data label address x19"))
+    (append
+      (list
+      (list "a64-neg-sa-tag0-ind-cs-blr" t (xav-a64-tag0-ind-cs-dump 'blr t) err)
+      (list "a64-neg-sa-tag0-ind-cs-blr-cond" t (xav-a64-tag0-ind-cs-dump 'blr-cond t) err)
+      (list "a64-neg-sa-tag0-ind-cs-callclo" t (xav-a64-tag0-ind-cs-dump 'callclo t) err)
+      (list "a64-neg-sa-tag0-ind-cs-funcall" t (xav-a64-tag0-ind-cs-dump 'funcall t) err)
+      (list "a64-neg-sa-tag0-ind-cs-apply" t (xav-a64-tag0-ind-cs-dump 'apply t) err)
+      (list "a64-neg-sa-tag0-bl-tailguard-cs" t (xav-a64-tag0-ind-cs-dump 'tailguard t) err)
+      (list "a64-neg-sa-tag0-oc-ld-tag5" t (xav-a64-tag0-ind-cs-dump 'oc-ld-tag5 t) err)
+      (list "a64-neg-sa-tag0-sum-nt5-cs" t (xav-a64-tag0-sum-nt5-dump 'cs t) err)
+      (list "a64-neg-sa-tag0-sum-nt5-oc" t (xav-a64-tag0-sum-nt5-dump 'oc t) err)
+      (list "a64-neg-sa-tag0-sum-nt5-rsh" t (xav-a64-tag0-sum-nt5-dump 'rsh t) err)
+      (list "a64-neg-sa-tag0-sum-nt5-blr-oc" t (xav-a64-tag0-sum-nt5-dump 'blr-oc t) err)
+      (list "a64-neg-sa-tag0-sum-nt5-tail-rsh" t (xav-a64-tag0-sum-nt5-dump 'tail-rsh t) err)
+      (list "a64-neg-sa-tag0-sum-nt5-tail-oc" t (xav-a64-tag0-sum-nt5-dump 'tail-oc t) err)
+      (list "a64-neg-sa-tag0-sum-nt5-tail-br-oc" t (xav-a64-tag0-sum-nt5-dump 'tail-br-oc t) err)
+      (list "a64-neg-sa-tag0-sum-nt5-tail-tg-oc" t (xav-a64-tag0-sum-nt5-dump 'tail-tg-oc t) err)
+      (list "a64-neg-sa-tag0-sum-nt5-x1-cs" t (xav-a64-tag0-sum-nt5-x1-dump 'cs t) err1)
+      (list "a64-neg-sa-tag0-sum-nt5-x1-oc" t (xav-a64-tag0-sum-nt5-x1-dump 'oc t) err1)
+      (list "a64-neg-sa-tag0-sum-nt5-x1-rsh" t (xav-a64-tag0-sum-nt5-x1-dump 'rsh t) err1)
+      (list "a64-neg-sa-tag0-sum-nt5-x1-tail-rsh" t (xav-a64-tag0-sum-nt5-x1-dump 'tail-rsh t) err1)
+      (list "a64-neg-sa-tag0-sum-nt5-x1-tail-oc" t (xav-a64-tag0-sum-nt5-x1-dump 'tail-oc t) err1)
+      (list "a64-neg-sa-tag0-ind-mv-x1-hi-lane" t (xav-a64-tag0-ind-mv-x1-dump t) err1)
+      (list "a64-neg-sa-tag0-call-oc-keep-x1" t (xav-a64-tag0-sum-nt5-x1-dump 'oc-keep-x1 t) err1)
+      (list "a64-neg-sa-tag0-ind-tail-clogen-t5" t (xav-a64-tag0-sum-nt5-dump 'tail-br-t5 t) err)
+      (list "a64-neg-sa-tag0-hof-map-fold" t (xav-a64-tag0-hof-dump 'map-fold t) err)
+      (list "a64-neg-sa-tag0-hof-map-fold-oc" t (xav-a64-tag0-hof-dump 'map-fold-oc t) err)
+      (list "a64-neg-sa-tag0-hof-map-fold-cs" t (xav-a64-tag0-hof-dump 'map-fold-cs t) err)
+      (list "a64-neg-sa-tag0-hof-xa-try" nil (xav-a64-tag0-xtry-dump 'direct t) err2)
+      (list "a64-neg-sa-tag0-hof-pfold" nil (xav-a64-tag0-hof-dump 'pfold t) err)
+      (list "a64-neg-sa-tag0-hof-pfold-oc" nil (xav-a64-tag0-hof-dump 'pfold-oc t) err)
+      (list "a64-neg-sa-tag0-hof-acr-pfold" nil (xav-a64-tag0-hof-dump 'acr-pfold t) err)
+      (list "a64-neg-sa-tag0-hof-wrap" t (xav-a64-tag0-hof-wrap-dump 'wrap t) err)
+      (list "a64-neg-sa-tag0-hof-wrap-tg" t (xav-a64-tag0-hof-wrap-dump 'wrap-tg t) err)
+      (list "a64-neg-sa-tag0-hof-wrap-cs" t (xav-a64-tag0-hof-wrap-dump 'wrap-cs t) err)
+      (list "a64-neg-sa-tag0-hof-wrap-oc" t (xav-a64-tag0-hof-wrap-dump 'wrap-oc t) err)
+      (list "a64-neg-sa-tag0-hof-wrap-oc-sh" t (xav-a64-tag0-hof-wrap-dump 'wrap-oc-sh t) err)
+      (list "a64-neg-sa-tag0-movrr-tag5-src" t (xav-a64-tag0-hof-wrap-dump 'movrr-src t) err19)
+      (list "a64-neg-sa-tag0-movrr-tag5-clob" t (xav-a64-tag0-hof-wrap-dump 'movrr-clob t) err19)
+      (list "a64-neg-sa-tag0-movrr-tag5-andbm" t (xav-a64-tag0-hof-wrap-dump 'movrr-andbm t) err19))
+      (append (xav-a64-neg-tag0-pro-cases-j) (append (xav-a64-neg-tag0-pro-cases-k) (xav-a64-neg-tag0-pro-cases-l))))))
 
 ;; Targeted `-v2` negative fixtures (part 1): `'tc-sh-epi`, `'oc-ld-ataken`, `'oc-ld-str`, `'fp-lane7`, `'oc-rsh`.
 (def- xav-a64-tag0-extra-pin-dump ((kind sym)) -> list
