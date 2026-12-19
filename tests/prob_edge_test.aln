@@ -1774,6 +1774,77 @@
               (r/err-p (hl/viterbi h-oom))
               (r/ok-p (hl/forward good))))))))
 
+;; Casts an arbitrary value to the expected type for untyped-callback boundary regression tests.
+(def- (cast-any a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
+
+;; True when every lane of v[i..n) equals 0.0.
+(def- all-zero-lanes? ((v f64-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((f64= (f64-vec-ref v i) 0.0) (all-zero-lanes? v (fx+ i 1) n)) (t nil)))
+
+;; True when every lane of v[i..n) is finite.
+(def- all-fin-lanes? ((v f64-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((let ((x (f64-vec-ref v i))) (f64= (f64- x x) 0.0)) (all-fin-lanes? v (fx+ i 1) n))
+        (t nil)))
+
+;; Verifies mcmc_sampler HMC (initial, 10D warmup, 10D sample, general-D, nonfinite drift) and MH fail closed on wrong-type callback returns.
+(def- untyped-mcmc-callback-ok? () -> bool
+  (let* ((l (p/prob-limits))
+         (x10 (f64-vec-make 10 0.0))
+         (x2 (f64-vec-make 2 0.0))
+         (opt0 (mc/mcmc-hmc-options 0 4 0.1 2 nil))
+         (optw (mc/mcmc-hmc-options 2 4 0.1 2 nil))
+         (opt-huge (mc/mcmc-hmc-options 0 64 1.0e308 1 nil))
+         (mho (mc/mcmc-mh-options 0 4 0.1))
+         (cb-init-np (cast-any (lambda ((_q f64-vec)) -> i64 42)))
+         (cb-init-car (cast-any (lambda ((q f64-vec)) -> (pair str f64-vec) (cons "bad" q))))
+         (cb-init-cdr (cast-any (lambda ((_q f64-vec)) -> (pair f64 str) (cons 0.0 "bad"))))
+         (cb-mid-np (cast-any (lambda ((q f64-vec))
+                                (if (f64= (f64-vec-ref q 0) 0.0) (cons 0.0 (f64-vec-make (f64-vec-len q) 0.0)) 42))))
+         (cb-mid-car (cast-any (lambda ((q f64-vec))
+                                 (if (f64= (f64-vec-ref q 0) 0.0) (cons 0.0 (f64-vec-make (f64-vec-len q) 0.0))
+                                   (cons "bad" (f64-vec-make (f64-vec-len q) 0.0))))))
+         (cb-mid-cdr (cast-any (lambda ((q f64-vec))
+                                 (if (f64= (f64-vec-ref q 0) 0.0) (cons 0.0 (f64-vec-make (f64-vec-len q) 0.0))
+                                   (cons 0.0 "bad")))))
+         (zero-grad10 (lambda ((_q f64-vec)) -> (pair f64 f64-vec) (cons 0.0 (f64-vec-make 10 0.0))))
+         (cb-mh-init (cast-any (lambda ((_q f64-vec)) -> str "bad")))
+         (cb-mh-mid (cast-any (lambda ((q f64-vec)) (if (f64= (f64-vec-ref q 0) 0.0) 0.0 "bad"))))
+         (div4-zero? (lambda ((res (r/Result mc/McmcChain str))) -> bool
+                       (match res
+                         ((r/Err _) nil)
+                         ((r/Ok ch)
+                          (let ((dr (mc/mcmcchain-draws ch)))
+                            (and (fx= (mc/mcmcchain-accepted ch) 0)
+                                 (fx= (mc/mcmcchain-divergent ch) 4)
+                                 (all-zero-lanes? dr 0 (f64-vec-len dr))))))))
+         (drift-ovf-ok? (match (mc/mcmc-hmc zero-grad10 x10 opt-huge 1 0 l)
+                          ((r/Err _) nil)
+                          ((r/Ok ch)
+                           (let ((dr (mc/mcmcchain-draws ch)))
+                             (and (fx= (f64-vec-len dr) 640)
+                                  (fx> (mc/mcmcchain-divergent ch) 0)
+                                  (all-fin-lanes? dr 0 640)))))))
+    (and (r/err-p (mc/mcmc-hmc cb-init-np x10 opt0 1 0 l))
+         (r/err-p (mc/mcmc-hmc cb-init-car x10 opt0 1 0 l))
+         (r/err-p (mc/mcmc-hmc cb-init-cdr x10 opt0 1 0 l))
+         (funcall div4-zero? (mc/mcmc-hmc cb-mid-np x10 opt0 1 0 l))
+         (funcall div4-zero? (mc/mcmc-hmc cb-mid-np x10 optw 1 0 l))
+         (funcall div4-zero? (mc/mcmc-hmc cb-mid-car x10 opt0 1 0 l))
+         (funcall div4-zero? (mc/mcmc-hmc cb-mid-cdr x10 opt0 1 0 l))
+         (funcall div4-zero? (mc/mcmc-hmc cb-mid-car x10 optw 1 0 l))
+         (funcall div4-zero? (mc/mcmc-hmc cb-mid-cdr x10 optw 1 0 l))
+         (funcall div4-zero? (mc/mcmc-hmc cb-mid-np x2 opt0 1 0 l))
+         (funcall div4-zero? (mc/mcmc-hmc cb-mid-np x2 optw 1 0 l))
+         (funcall div4-zero? (mc/mcmc-hmc cb-mid-car x2 opt0 1 0 l))
+         (funcall div4-zero? (mc/mcmc-hmc cb-mid-cdr x2 opt0 1 0 l))
+         (funcall div4-zero? (mc/mcmc-hmc cb-mid-car x2 optw 1 0 l))
+         (funcall div4-zero? (mc/mcmc-hmc cb-mid-cdr x2 optw 1 0 l))
+         drift-ovf-ok?
+         (r/err-p (mc/mcmc-mh cb-mh-init x10 mho 1 l))
+         (funcall div4-zero? (mc/mcmc-mh cb-mh-mid x10 mho 1 l))
+         (r/ok-p (mc/mcmc-hmc wide-target x10 opt0 1 0 l)))))
+
 ;; Runs every invalid trial under a pure compilation; any raise fails the enclosing process.
 (def main () -> str
   (let ((review (main-review)))
@@ -1796,6 +1867,7 @@
       ((not (forged-bn-graph-ok?)) "forged BnGraph regression")
       ((not (forged-prob-limits-ok?)) "forged ProbLimits regression")
       ((not (forged-hmm-lattice-ok?)) "forged HmmInput regression")
+      ((not (untyped-mcmc-callback-ok?)) "untyped mcmc callback validation regression")
       ((or (fx< (len review) 14) (not (equal (sub review 0 14) "PROB_REVIEW_OK"))) review)
       (t (let ((done (fuzz 0 60000 (rng/rng-from-seed 9037021))))
            (if (fx= done 60000) "PROB_EDGE_OK 60000 invalid trials; 0 raises"

@@ -5870,8 +5870,11 @@
       "tests/smt_euf_proof_cap_test.aln" (list "--strict-types" "--caps" "none") "SMT_EUF_PROOF_CAP_OK cases=4 conflicts=4"
       (all-modes))
     (transcript-parity repo-dir alien tmp-dir "smt_euf_proof_cap" "tests/smt_euf_proof_cap_test.aln")
+    (run-modes repo-dir alien "smt edge regressions and corpus"
+      "tests/smt_edge_test.aln" (list "--strict-types" "--caps" "none") "SMT_EDGE_OK trials=50000"
+      (all-modes))
     (run-peak-live-cases-rt repo-dir alien tmp-dir "smt 50000 malformed/edge inputs"
-      "tests/smt_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main") "SMT_EDGE_OK trials=50000"
+      "tests/smt_edge_test.aln" (list "--strict-types" "--caps" "none") (list "fuzz-main") "SMT_EDGE_OK trials=50000"
       (vec 524288 536870912 0 30) (list 'o2 'o2gc))))
 
 ;; Compiles each named lib module with --caps none --strict-types -O2.
