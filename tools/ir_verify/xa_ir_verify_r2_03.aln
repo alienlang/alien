@@ -284,7 +284,7 @@
       ((and (null be) (not (xav-cd-k59-p cd)))
        (if (fx= (fxand cd clr) 0) cd (fxand cd (fxxor clr -1))))
       ((null be)
-       (let ((w (case op (38 1) ((143 245) 2) ((135 261) 4) (else 8))))
+       (let ((w (case op (38 1) ((143 245) 2) ((135 261 391) 4) (else 8))))
          (cond
            ((and (not (xav-fpm-bare-p fpm)) (xav-amir-tcb-any-word-p (xav-i2 ins) (xav-i3 ins) w fpm))
             (fxor (fxand cd (fxxor clr -1)) (fxshl (fxand wmask 65487) 21)))
@@ -299,7 +299,7 @@
            ((and (fx>= roff -8) (fx< roff 16))
             (fxor (fxand cd (fxxor clr -1)) (fxshl db 21)))
            ((not (fx= (fxand roff 7) 0))
-            (let ((w (case op (38 1) ((143 245) 2) ((135 261) 4) (else 8))))
+            (let ((w (case op (38 1) ((143 245) 2) ((135 261 391) 4) (else 8))))
               (cond
                 ((xav-amir-adr-span-bad-p (xav-align-down-8 roff) (fx+ roff w) rslots)
                  (fxor (fxand cd (fxxor clr -1)) (fxshl db 21)))
@@ -506,6 +506,13 @@
                   (set-p (if (fx= (fxand (xav-cd-ptr60 cd) sb) 0) 0 (fxshl db 37))))
              (fxor (if (fx= (fxand cd clr) 0) cd (fxand cd (fxxor clr -1))) (fxor set-a set-p))))))
       ((2 38 135 143 245 261) (xav-amir-adr-cd-load ins op st cd (fxshr rw 16)))
+      (391
+       (let* ((d (xav-i1 ins))
+              (cd1 (xav-amir-adr-cd-load ins op st cd (fxshr rw 16))))
+         (if (and (not (fx= d 4)) (not (fx= d 5))
+                  (xav-amir-adr-reg-p d (at st 3) (at st 8) (at st 10) cd))
+           (fxor cd1 (fxshl (xav-bitm d) 21))
+           cd1)))
       ((72 73 74) (xav-amir-adr-cd-rmw ins op st cd (fxshr rw 16)))
       (19 (xav-amir-adr-cd-pop ins st cd))
       ((11 12 14 32 33 34 35 36) (xav-amir-adr-cd-add-lea ins prev-ins op st cd code-lbls))

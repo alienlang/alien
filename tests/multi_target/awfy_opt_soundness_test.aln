@@ -432,6 +432,24 @@
     (aos-check "spilled-dest sat-sub MIR emits (76 \"b\" 11 g0) + (3 5 off 11) and passes backend check"
       (and (= (at r 0) 0) (equal (aos-line1 (at r 1)) "\"OK\"")))))
 
+;; Verify RGP skips non-legacy `raw-f64-v2` clones under `--verify-ir` on x86-64 and AArch64 at `-O1` and `-O2`.
+(def- aos-check-rgp-raw-f64-v2 ((tmp str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((src "tests/regress/air_rgp_raw_f64_v2_abi.aln")
+         (want (aos-line1 (sh/read-file-or "tests/regress/air_rgp_raw_f64_v2_abi.expected" "")))
+         (x1 (cat tmp "/rgp_x64_o1"))
+         (x2 (cat tmp "/rgp_x64_o2"))
+         (a1 (cat tmp "/rgp_a64_o1"))
+         (a2 (cat tmp "/rgp_a64_o2"))
+         (cx1 (sh/exec-cmd (list "./build/alien" "-O1" "--verify-ir" "--file" src "--bin" x1) ""))
+         (cx2 (sh/exec-cmd (list "./build/alien" "-O2" "--verify-ir" "--file" src "--bin" x2) ""))
+         (ca1 (sh/exec-cmd (list "./build/alien" "-O1" "--target" "aarch64-linux" "--verify-ir" "--file" src "--bin" a1) ""))
+         (ca2 (sh/exec-cmd (list "./build/alien" "-O2" "--target" "aarch64-linux" "--verify-ir" "--file" src "--bin" a2) "")))
+    (aos-check "RGP raw-f64-v2 ABI passes --verify-ir on x86-64 & AArch64 (-O1/-O2) and matches expected"
+      (and (= (at cx1 0) 0) (= (at cx2 0) 0) (= (at ca1 0) 0) (= (at ca2 0) 0)
+           (aos-run-eq (list x1 "--call" "main") want)
+           (aos-run-eq (list x2 "--call" "main") want)
+           (aos-run-eq (list x2 "--gc-size" "65536" "--call" "main") want)))))
+
 ;; Run all parity, IR-verify, image-verify, codegen, and runtime-table lanes inside temp dir `tmp`.
 (def- aos-run-lanes ((tmp str)) -> bool (!io !fs !exec !try)
   (let* ((src "tests/regress/awfy_opt_soundness.aln")
@@ -494,8 +512,9 @@
          (ok-wbt (aos-check-wasm-compact-byte-tab tmp nd))
          (ok-w132 (aos-check-w132a-passes tmp (sh/which "objdump")))
          (ok-qv2b (aos-check-qsv2b-abs tmp q))
-         (ok-ss (aos-check-satsub-spilled-mir)))
-    (and ok-o1 ok-o2 ok-gc ok-noavx ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx ok-p3 ok-rt ok-wbt ok-w132 ok-qv2b ok-ss)))
+         (ok-ss (aos-check-satsub-spilled-mir))
+         (ok-rgp (aos-check-rgp-raw-f64-v2 tmp)))
+    (and ok-o1 ok-o2 ok-gc ok-noavx ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx ok-p3 ok-rt ok-wbt ok-w132 ok-qv2b ok-ss ok-rgp)))
 
 ;; Entry point running all soundness lanes in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)

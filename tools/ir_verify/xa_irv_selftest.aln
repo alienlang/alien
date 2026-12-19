@@ -421,6 +421,7 @@
     (xav-air-pos-vshl16-fixture)
     (xav-air-pos-vshufb-fixture)
     (xav-amir-pos-cmp-rm-pflags-fixture)
+    (xav-amir-pos-or32-rm-r203-fixture)
     (xav-amir-pos-fpx-addsd-fixture)
     (xav-amir-pos-fpx-many-slots-fixture)
     ;; R61 MED-1 positive controls: non-address proven fixnum index through lea-sib scale 3 and shl 3 stays valid.
@@ -2304,7 +2305,7 @@
 ;; Number of positive MIR fixtures in xav-air-mir-positive-tests: raise it with every new positive. A fixture group
 ;; defined twice under one name silently runs only its later definition, which this count (and the expected-reason
 ;; check of xav-st-suite-integrity-err) turns into a self-test failure.
-(def- xav-air-mir-pos-count () -> i64 146)
+(def- xav-air-mir-pos-count () -> i64 147)
 
 ;; First string of `xs` already in `seen` (a repeated fixture name), or nil.
 (def- xav-st-first-dup ((xs list) (seen xai-str-set)) -> (? str)

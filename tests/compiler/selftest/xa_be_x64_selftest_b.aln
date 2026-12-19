@@ -1967,6 +1967,91 @@
          (not (xa-be-x64-crf-self-nogc-ok-ex-p ir-call-trap f-o2 saves 8 nil))
          (not (xa-be-x64-crf-self-nogc-ok-ex-p ir-trap-call f-o2 saves 8 nil)))))
 
+;; Verify freestanding x86-64 MIR audit negative and ISR guards (red-zone on 390/391, ISR GPR clobber on 391, non-def 390).
+(def xa-be-x64-fs-mem32-neg-selftest () -> bool (!try)
+  (let* ((lf-ok (list (list "f_ok" nil nil nil nil)))
+         (lf-isr (list (list "f_isr" nil nil nil t)))
+         (ir-rz390 '((0 "f_ok") (390 4 -4 0) (4 0 0) (21)))
+         (ir-rz391 '((0 "f_ok") (135 0 7 0) (391 0 4 -4) (21)))
+         (ir-isr391 '((0 "f_isr") (18 5) (1 5 4) (20 0) (12 4 16) (391 6 7 4) (1 4 5) (19 5) (21)))
+         (ir-isr391-bsav '((0 "f_isr") (18 5) (1 5 4) (20 0) (12 4 16) (3 5 -16 7) (391 6 7 4) (2 7 5 -16) (1 4 5) (19 5) (21)))
+         (ir-isr390-ok '((0 "f_isr") (18 5) (1 5 4) (20 0) (12 4 16) (390 7 0 0) (1 4 5) (19 5) (21)))
+         (e1 (xa-try (lambda () (xa-fs-audit-mir (list ir-rz390) lf-ok "x86-64" (map) nil nil nil))))
+         (e2 (xa-try (lambda () (xa-fs-audit-mir (list ir-rz391) lf-ok "x86-64" (map) nil nil nil))))
+         (e3 (xa-try (lambda () (xa-fs-audit-mir (list ir-isr391) lf-isr "x86-64" (map) nil nil nil))))
+         (e4 (xa-try (lambda () (xa-fs-audit-mir (list ir-isr391-bsav) lf-isr "x86-64" (map) nil nil nil))))
+         (e5 (xa-try (lambda () (xa-fs-audit-mir (list ir-isr390-ok) lf-isr "x86-64" (map) nil nil nil)))))
+    (and (eq (at e1 0) 'err) (eq (at e2 0) 'err) (eq (at e3 0) 'err) (eq (at e4 0) 'err) (eq (at e5 0) 'ok))))
+
+;; Verify freestanding x86-64 MIR audit + AVX-128 op table for `cmp-mi32` (390) / `or32-rm` (391) and RGP non-legacy ABI guard.
+(def- xa-be-x64-st-fs-mem32-rgp-ok () -> bool
+  (let* ((lf-ok (list (list "f_ok" nil nil nil nil)))
+         (ir-390 '((0 "f_ok") (390 7 0 0) (5 "e" ".L1") (4 0 1) (21) (0 ".L1") (4 0 0) (21)))
+         (ir-391 '((0 "f_ok") (135 0 7 0) (391 0 7 4) (5 "e" ".L1") (21) (0 ".L1") (4 0 9) (21)))
+         (avx-ir '((0 "xfn_a") (16 11 "rt_has_avx2_fma") (28 11 11) (5 "e" ".Lsc")
+                   (0 ".Lavx") (390 7 0 0) (391 6 7 4) (86 0 1) (21) (0 ".Lsc") (86 0 1) (21)))
+         (avx-lm (put (put (put (map) "xfn_a" t) ".Lavx" t) ".Lsc" t))
+         (avx-env (xa-stream-build-avx-env avx-ir avx-lm))
+         (leg-fn (car (xa-air-mod-funcs
+                        (cdr (xa-air-parse-str
+                               (cat "(air-module m (func rf ((x i64) (y i64)) -> (i64) (attrs loop-opt) "
+                                    "(block b0 ((x i64) (y i64)) (jump (g x))) "
+                                    "(block g ((gx i64)) (= (c b1) (l.eq gx (i 0))) (br c base rec)) "
+                                    "(block base () (ret y)) "
+                                    "(block rec () (= (x1 i64) (l.sub x (i 1))) "
+                                    "(= (r1 i64) (call (sym rf) x1 y)) (= (r2 i64) (call (sym rf) x1 r1)) (ret r2))))"))))))
+         (with-fa
+           (lambda (nm extra)
+             (xa-air-mk-fn nm (xa-air-fn-params leg-fn) (xa-air-fn-rets leg-fn) (xa-air-fn-effects leg-fn)
+               (xa-air-fn-caps leg-fn) (xa-air-fn-blocks leg-fn) (xa-air-fn-valtbl leg-fn) (xa-air-fn-valord leg-fn)
+               (xa-air-fn-blkidx leg-fn) (append extra (xa-air-fn-attrs leg-fn)))))
+         (ca-fn
+           (let* ((bs (xa-air-fn-blocks leg-fn)) (rb (vec-ref bs 3)) (riv (xa-air-blk-insts rb))
+                  (c1 (vec-ref riv 1)) (c2 (vec-ref riv 2))
+                  (abi-a (list (list "abi" '((raw-f64-v2) (params "i64" "i64") (rets "i64")))))
+                  (nc1 (xa-air-mk-inst (xa-air-inst-dsts c1) (xa-air-inst-op c1) (xa-air-inst-args c1) nil nil abi-a))
+                  (nc2 (xa-air-mk-inst (xa-air-inst-dsts c2) (xa-air-inst-op c2) (xa-air-inst-args c2) nil nil abi-a))
+                  (nrb (xa-air-mk-blk 3 (xa-air-blk-name rb) nil (vec (vec-ref riv 0) nc1 nc2) (xa-air-blk-term rb) nil)))
+             (xa-air-opt-rebuild-fn leg-fn (vec (vec-ref bs 0) (vec-ref bs 1) (vec-ref bs 2) nrb))))
+         (wp-fn (car (xa-air-mod-funcs
+                       (cdr (xa-air-parse-str
+                              (cat "(air-module m (func __air_u_rf ((x i64) (y i64)) -> (i64) (attrs loop-opt) "
+                                   "(block b0 ((x i64) (y i64)) (jump (g x))) "
+                                   "(block g ((gx i64)) (= (c b1) (l.eq gx (i 0))) (br c base rec)) "
+                                   "(block base () (ret y)) "
+                                   "(block rec () (= (x1 i64) (l.sub x (i 1))) "
+                                   "(= (r1 i64) (call (sym __air_u_rf) x1 y)) (= (r2 i64) (call (sym __air_u_rf) x1 r1)) (ret r2))))"))))))
+         (leg-out (xa-air-opt-rec-guard-peel-fns (list leg-fn)))
+         (v2-out (xa-air-opt-rec-guard-peel-fns (list (with-fa "rf" (list "raw-f64-v2")))))
+         (rmv-out (xa-air-opt-rec-guard-peel-fns (list (with-fa "rf" (list "raw-mv")))))
+         (ntc-out (xa-air-opt-rec-guard-peel-fns (list (with-fa "rf" (list "no-tc")))))
+         (isr-out (xa-air-opt-rec-guard-peel-fns (list (with-fa "rf" (list "isr")))))
+         (ng-out (xa-air-opt-rec-guard-peel-fns (list (with-fa "rf" (list "noguard")))))
+         (ae-out (xa-air-opt-rec-guard-peel-fns (list (with-fa "rf" (list "abi-entry")))))
+         (pr-out (xa-air-opt-rec-guard-peel-fns (list (with-fa "rf" (list "prof")))))
+         (pi-out (xa-air-opt-rec-guard-peel-fns (list (with-fa "rf" (list (list "prof-id" 1))))))
+         (pf-out (xa-air-opt-rec-guard-peel-fns (list (with-fa "rf" (list (list "prof-fid" 1))))))
+         (tr-out (xa-air-opt-rec-guard-peel-fns (list (with-fa "rf" (list "trace")))))
+         (wp-out (xa-air-opt-rec-guard-peel-fns (list wp-fn)))
+         (ca-out (xa-air-opt-rec-guard-peel-fns (list ca-fn))))
+    (and (xa-fs-audit-mir (list ir-390) lf-ok "x86-64" (map) nil nil nil)
+         (xa-fs-audit-mir (list ir-391) lf-ok "x86-64" (map) nil nil nil)
+         (not (null avx-env))
+         (has (at avx-env 0) ".Lavx")
+         (fx= (xa-list-len leg-out) 2)
+         (fx= (xa-list-len v2-out) 1)
+         (fx= (xa-list-len rmv-out) 1)
+         (fx= (xa-list-len ntc-out) 1)
+         (fx= (xa-list-len isr-out) 1)
+         (fx= (xa-list-len ng-out) 1)
+         (fx= (xa-list-len ae-out) 1)
+         (fx= (xa-list-len pr-out) 1)
+         (fx= (xa-list-len pi-out) 1)
+         (fx= (xa-list-len pf-out) 1)
+         (fx= (xa-list-len tr-out) 1)
+         (fx= (xa-list-len wp-out) 1)
+         (fx= (xa-list-len ca-out) 1))))
+
 ;; Verify x86-64 v.pack, R24 switch exits (short and deep) & backedges, R18RF joins, LCF bounds, CRF -O1 gate, and tail sharing.
 (def xa-be-x64-vpack-r24-r18rf-selftest () -> bool
   (let* ((sw-txt "(air-module m (func sw_eidx ((x i64)) -> (i64) (attrs loop-opt) (block b0 ((x i64)) (switch x (0 a1) (default (m (i 30))))) (block a1 () (jump (m (i 10)))) (block m ((v i64)) (= (c b1) (l.ge v (i 0))) (= (r i64) (l.select c v (i 99))) (ret r))))")
@@ -1986,6 +2071,7 @@
          (xa-be-x64-st-r24-backedge-ok)
          (xa-be-x64-st-lcf-bounded-ok)
          (xa-be-x64-st-crf-o1-ok)
+         (xa-be-x64-st-fs-mem32-rgp-ok)
          (not (has (cdr sw-eidx) 0))
          (fx< (string-find sw-opt "l.ge" 0) 0)
          (fx< (string-find dag-opt "l.ge" 0) 0)
