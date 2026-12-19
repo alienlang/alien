@@ -495,12 +495,12 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **242** Lean 4 proof files prove **10,863 public / 14,112 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **245** Lean 4 proof files prove **10,917 public / 14,167 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto, MVC, Zstd, Checked Codec Emitter & TV x86-64:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`, `make verify-tv-x86`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
-- **OS, Typed Alien-S, interlock, audio, games, mobile ML, OpenTelemetry & AlienTrain-GPU:** `make verify-os`, `make verify-os-extract`, `make verify-os-unified-extract`, `make verify-alien-s-extract`, `make verify-os-capstone`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`, `make verify-game`, `make verify-ml-mobile`, `make verify-os-whole-access`, `make verify-alienvault`, `make verify-otel`, `make verify-train`
+- **OS, Typed Alien-S, interlock, audio, games, mobile ML, OpenTelemetry, AlienTrain-GPU & AlienVLM:** `make verify-os`, `make verify-os-extract`, `make verify-os-unified-extract`, `make verify-alien-s-extract`, `make verify-os-capstone`, `make verify-alienfs`, `make verify-aliennet`, `make verify-alienboot`, `make verify-alienhal`, `make verify-interlock`, `make verify-os-ui`, `make verify-audio-rt`, `make verify-game`, `make verify-ml-mobile`, `make verify-os-whole-access`, `make verify-alienvault`, `make verify-otel`, `make verify-train`, `make verify-vlm`
 - **AlienOS `unified_x64` Extracted-Code Refinement Proofs:**
   - **Directory / Files:** [`bench/verify/os/extract/`](../bench/verify/os/extract/) (`ExtractedUnified`, `UnifiedRefinementProofs`)
   - **Files:** 2
@@ -757,11 +757,17 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 67
   - **Total Theorems:** 245
   - **Make Target / Notes:** `make verify-tv-x86` (also run by `make verify` and `make check`; Init-only Lean 4.36.0 clean-room x86-64 Tier-1 107-opcode codec with bidirectional canonical round-trip proofs `decode_encode_roundtrip` and `encode_decode_canonical`, `ByteTree` step bound `decodeInst_step_bound`, concrete `hw`-parameterized `LA48` operational semantics with `tzcnt_profile_invariant`, heap-parameterized `formatRouteB_respects_rel`, all 9 streaming fusion/width-narrowing/TC-compaction/NOP equivalence theorems, closed packed ELF64 `parseElf64Packed_rx_rw_disjoint` and `launcherCoverage_realizable_argv`, lazy `SafePrefixTree` invariants, unified plain-overwrite TC-interval `checkTcStoreTransfer_preserves_jit_zero`, and `flattenFdBytes` prefix-monotonicity proofs; `0 sorry`, `0 native_decide`, 67/67 `#print axioms` audited; clean-room design inspired by `anthropics/rattle`; see [Alien TV x86-64 & Validators Design](ALIEN-TV-X86-VALIDATORS-DESIGN.md))
+- **AlienVLM Static Arena, NaViT/M-RoPE Geometry & 3-Way Planner Parity (`bench/verify/vlm/`):**
+  - **Directory / Files:** [`bench/verify/vlm/`](../bench/verify/vlm/) (`VlmArenaProofs`, `VlmGeometryProofs`, `diff_planner_check`)
+  - **Files:** 3
+  - **Public Theorems:** 54
+  - **Total Theorems:** 55
+  - **Make Target / Notes:** `make verify-vlm` (also run by `make verify`; calls `run_verify.aln --verify-acr-file` on all 3 Init-only Lean 4 files plus `bench/verify/vlm/check_vlm_conformance.aln`, `ext/ml/vlm/alien_vlm.aln`, `bench/verify/vlm/check_c11_plan.c`, and `ext/ml/vlm/vlm_ffi.aln` ELF `.o` check. Lean 4 proves 256-byte static slab alignment, non-overlapping region disjointness, admission-bound soundness, macro-patch bijection lift from an assumed permutation + window-index bounds, M-RoPE coordinate bounds, production SigLIP alias capacity `<= 120,422,400 B` for `B=1..16`, and `rfl` arena-plan parity across Qwen2.5-VL-7B BF16/FP8-primary/FP8-dual and SigLIP-SO400M-384; Pure-Alien conformance verifies 40/40 executable arena-plan, closed-form NaViT bijection, and video M-RoPE fixtures; live C11 verifies 41/41 shared `vlm_arena_manifest.h` / `VlmSiglipWorkLayout` checks; `0 sorry`, `0 native_decide`, `#print axioms` audited; see [AlienVLM](ALIEN-VLM.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **242**
-  - **Public Theorems:** **10,863**
-  - **Total Theorems:** **14,112**
+  - **Files:** **245**
+  - **Public Theorems:** **10,917**
+  - **Total Theorems:** **14,167**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
