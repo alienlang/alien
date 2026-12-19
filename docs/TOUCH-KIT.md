@@ -14,7 +14,7 @@ Every screenshot below renders the exact same single-source pure-Alien [`example
   <img src="assets/touch-kit-gallery-ios-light.png" alt="AlienTouch Kit Controls Gallery on iPhone 17 Pro iOS 26.2 UIKit Light Mode" width="250" />
   &nbsp;&nbsp;&nbsp;
   <img src="assets/touch-kit-gallery-android-light.png" alt="AlienTouch Kit Controls Gallery on Android 15 Material 3 Light Mode" width="250" /><br>
-  <em>Left: iPhone 17 Pro (iOS 26.2 UIKit: <code>UISwitch</code>, <code>UISlider</code>, <code>UITextField</code>, SF Symbols, and floating pill tab bar). Right: Android 15 (Material 3: native <code>Switch</code>, <code>SeekBar</code>, <code>Spinner</code>, outlined chips, and Material bottom navigation bar).</em>
+  <em>Left: iPhone 17 Pro (iOS 26.2 UIKit: <code>UISwitch</code>, <code>UISlider</code>, <code>UIPickerView</code>, <code>UITextField</code>, SF Symbols, and floating pill tab bar). Right: Android 15 (Material 3: native <code>Switch</code>, <code>SeekBar</code>, <code>Spinner</code>, outlined chips, and Material bottom navigation bar).</em>
 </p>
 
 ### Controls Gallery (Dark Mode): WCAG AA Theme Tokens
