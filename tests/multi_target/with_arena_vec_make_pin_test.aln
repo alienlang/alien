@@ -61,6 +61,143 @@
             ((cdr pr) (cons 0 cand))
             (t (find-objdump-for (cdr cands) bfd-fmt))))))))
 
+;; True when byte `c` is ASCII space (32) or tab (9).
+(def- ws-byte-p ((c i64)) -> bool (or (fx= c 32) (fx= c 9)))
+
+;; Index of first non-whitespace byte in `s[i..end)` (O(N), zero intermediate slicing).
+(def- skip-ws-fwd ((s str) (i i64) (end i64)) -> i64
+  (if (and (fx< i end) (ws-byte-p (at s i))) (skip-ws-fwd s (fx+ i 1) end) i))
+
+;; Index just past last non-whitespace byte in `s[lo..i)` (O(N), zero intermediate slicing).
+(def- skip-ws-bwd ((s str) (lo i64) (i i64)) -> i64
+  (if (and (fx> i lo) (ws-byte-p (at s (fx- i 1)))) (skip-ws-bwd s lo (fx- i 1)) i))
+
+;; Index of first whitespace byte in `s[i..end)` (O(N)).
+(def- find-ws-fwd ((s str) (i i64) (end i64)) -> i64
+  (if (and (fx< i end) (not (ws-byte-p (at s i)))) (find-ws-fwd s (fx+ i 1) end) i))
+
+;; True when byte `c` is a lowercase ASCII hex digit `[0-9a-f]`.
+(def- hex-byte-p ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))))
+
+;; True when `s[i..end)` is non-empty and consists strictly of lowercase hex digits.
+(def- all-hex-p ((s str) (i i64) (end i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((hex-byte-p (at s i)) (all-hex-p s (fx+ i 1) end))
+    (t nil)))
+
+;; True when `s[i..end)` is a non-empty sequence of space-separated 2-hex-digit byte tokens (objdump raw-bytes column).
+(def- hex-bytes-col-p ((s str) (i i64) (end i64) (seen bool)) -> bool
+  (let ((j (skip-ws-fwd s i end)))
+    (cond
+      ((fx>= j end) seen)
+      ((and (fx<= (fx+ j 2) end) (hex-byte-p (at s j)) (hex-byte-p (at s (fx+ j 1)))
+            (or (fx= (fx+ j 2) end) (fx= (at s (fx+ j 2)) 32)))
+       (hex-bytes-col-p s (fx+ j 2) end t))
+      (t nil))))
+
+;; Parse a real x86-64 objdump instruction line (`<hex>:\t<hex-bytes>\t<insn> [# comment]`) into
+;; `(cons mnemonic operands)` in O(len ln), rejecting relocation rows, symbol headers, and comments.
+(def- parse-x64-insn ((ln str))
+  (let ((t1 (string-find ln "\t" 0)))
+    (if (fx< t1 2)
+      nil
+      (let* ((a0 (skip-ws-fwd ln 0 t1))
+             (a1 (skip-ws-bwd ln a0 t1)))
+        (if (not (and (fx> a1 (fx+ a0 1)) (fx= (at ln (fx- a1 1)) 58) (all-hex-p ln a0 (fx- a1 1))))
+          nil
+          (let ((t2 (string-find ln "\t" (fx+ t1 1))))
+            (if (or (fx< t2 0) (not (hex-bytes-col-p ln (fx+ t1 1) t2 nil)))
+              nil
+              (let* ((s0 (fx+ t2 1))
+                     (hc (string-find ln "#" s0))
+                     (raw-e (if (fx>= hc 0) hc (len ln)))
+                     (ms (skip-ws-fwd ln s0 raw-e))
+                     (ie (skip-ws-bwd ln ms raw-e)))
+                (if (fx>= ms ie)
+                  nil
+                  (let* ((me (find-ws-fwd ln ms ie))
+                         (os (skip-ws-fwd ln me ie)))
+                    (cons (sub ln ms me) (if (fx< os ie) (sub ln os ie) ""))))))))))))
+
+;; True when `s[i..end)` is a complete non-empty x86-64 register token (`%` followed strictly by `[a-z0-9]+`).
+(def- x64-reg-alnum-p ((s str) (i i64) (end i64)) -> bool
+  (if (fx>= i end)
+    t
+    (let ((c (at s i)))
+      (if (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)))
+        (x64-reg-alnum-p s (fx+ i 1) end)
+        nil))))
+
+(def- x64-reg-tok-p ((s str) (lo i64) (hi i64)) -> bool
+  (and (fx> (fx- hi lo) 1) (fx= (at s lo) 37) (x64-reg-alnum-p s (fx+ lo 1) hi)))
+
+;; Split two-operand string `ops` at its single comma with O(N) whitespace trimming; returns `(cons lhs rhs)` or nil.
+(def- split-two-ops ((ops str))
+  (let ((c (string-find ops "," 0)))
+    (if (or (fx< c 0) (fx>= (string-find ops "," (fx+ c 1)) 0))
+      nil
+      (let* ((n (len ops))
+             (l0 (skip-ws-fwd ops 0 c))
+             (l1 (skip-ws-bwd ops l0 c))
+             (r0 (skip-ws-fwd ops (fx+ c 1) n))
+             (r1 (skip-ws-bwd ops r0 n)))
+        (cons (sub ops l0 l1) (sub ops r0 r1))))))
+
+;; True when `ln` executes `or $0x68, %<reg>` (complete register token; whitespace-normalized; rejects memory/comments).
+(def- line-or-tag68-p ((ln str)) -> bool
+  (let ((p (parse-x64-insn ln)))
+    (if (not (and (pairp p) (equal (car p) "or")))
+      nil
+      (let ((ab (split-two-ops (cdr p))))
+        (and (pairp ab) (equal (car ab) "$0x68")
+             (x64-reg-tok-p (cdr ab) 0 (len (cdr ab))))))))
+
+;; True when `ln` executes `movdqu <want-src>, <want-dst>` (whitespace-normalized around mnemonic and comma).
+(def- line-movdqu-ops-p ((ln str) (want-src str) (want-dst str)) -> bool
+  (let ((p (parse-x64-insn ln)))
+    (if (not (and (pairp p) (equal (car p) "movdqu")))
+      nil
+      (let ((ab (split-two-ops (cdr p))))
+        (and (pairp ab) (equal (car ab) want-src) (equal (cdr ab) want-dst))))))
+
+;; True when `ln` is a parsed `call`/`callq` instruction targeting `<rt_b_vec_make>` (ignores comments & reloc rows).
+(def- line-call-vec-make-p ((ln str)) -> bool
+  (let ((p (parse-x64-insn ln)))
+    (and (pairp p)
+         (or (equal (car p) "call") (equal (car p) "callq"))
+         (fx>= (string-find (cdr p) "<rt_b_vec_make>" 0) 0))))
+
+;; Count parsed x86-64 instructions in `dis` (proves disassembly was actually parsed so absence checks cannot pass vacuously).
+(def- count-x64-insns ((dis str) (i i64) (acc i64)) -> i64
+  (let ((n (len dis)))
+    (if (fx>= i n)
+      acc
+      (let* ((nl (string-find dis "\n" i))
+             (e (if (fx< nl 0) n nl))
+             (inc (if (pairp (parse-x64-insn (sub dis i e))) 1 0)))
+        (if (fx< nl 0) (fx+ acc inc) (count-x64-insns dis (fx+ nl 1) (fx+ acc inc)))))))
+
+;; True when any line in `dis` (from offset `i`) matches `line-or-tag68-p` (`kind = 0`), `movdqu %xmm0, 0x10(%r10)`
+;; (`kind = 1`), `movdqu %xmm0, -0x10(%r11)` (`kind = 2`), or `call[q] ... <rt_b_vec_make>` (`kind = 3`).
+(def- has-x64-insn-p ((dis str) (i i64) (kind i64)) -> bool
+  (let ((n (len dis)))
+    (if (fx>= i n)
+      nil
+      (let* ((nl (string-find dis "\n" i))
+             (e (if (fx< nl 0) n nl))
+             (ln (sub dis i e))
+             (hit (cond
+                    ((fx= kind 0) (line-or-tag68-p ln))
+                    ((fx= kind 1) (line-movdqu-ops-p ln "%xmm0" "0x10(%r10)"))
+                    ((fx= kind 2) (line-movdqu-ops-p ln "%xmm0" "-0x10(%r11)"))
+                    (t (line-call-vec-make-p ln)))))
+        (cond
+          (hit t)
+          ((fx< nl 0) nil)
+          (t (has-x64-insn-p dis (fx+ nl 1) kind)))))))
+
 ;; Pin x86-64 disassembly: frameless rt_b_vec_make, gated %gs:0xffd8, -O2 inline bump + fact elision, -Os/--acr call-only.
 (def- pin-x64-disasm ((obj str) (obj-os str) (obj-acr str)) -> i64 (!exec !io)
   (let ((fd (find-objdump-for (list "/usr/local/bin/objdump" "/usr/bin/objdump") "elf64-x86-64")))
@@ -80,19 +217,43 @@
               (has-rt (fx> (len rt-d) 0))
               (frameless (fx< (string-find rt-d "push   %rbp" 0) 0))
               (no-arena-bail (fx< (string-find rt-d "%gs:0xffd8" 0) 0))
-              (bt-has-bump (fx>= (string-find bt-d "$0x68," 0) 0))
-              (bt-has-slow (fx>= (string-find bt-d "<rt_b_vec_make>" 0) 0))
+              (tag-st (and (line-or-tag68-p "   f30:\t48 83 c9 68\tor     $0x68,%rcx")
+                           (line-or-tag68-p "   f30:\t48 83 c9 68\tor\t$0x68, %rcx")
+                           (not (line-or-tag68-p "   f30:\t48 83 4a 10 68\tor     $0x68,0x10(%r10)"))
+                           (not (line-or-tag68-p "   f30:\t48 83 c9 68\tor     $0x68,%rcx+1"))
+                           (not (line-or-tag68-p "   f30:\t48 83 c9 68\tor     $0x68,%"))
+                           (not (line-or-tag68-p "   f30:\t90\tnop    # or     $0x68,%rcx"))
+                           (not (line-or-tag68-p "  26e12:\t48 83 ec 68\tsub    $0x68,%rsp"))
+                           (not (line-or-tag68-p "  26e12:\t48 89 75 98\tmov    %r14,-0x68(%rbp)"))
+                           (line-movdqu-ops-p "   f4d:\tf3 41 0f 7f 42 10\tmovdqu %xmm0,0x10(%r10)" "%xmm0" "0x10(%r10)")
+                           (line-movdqu-ops-p "   f4d:\tf3 41 0f 7f 42 10\tmovdqu\t%xmm0, 0x10(%r10)" "%xmm0" "0x10(%r10)")
+                           (not (line-movdqu-ops-p "   f4d:\t90\tnop # movdqu %xmm0,0x10(%r10)" "%xmm0" "0x10(%r10)"))
+                           (line-movdqu-ops-p "   f53:\tf3 41 0f 7f 43 f0\tmovdqu %xmm0,-0x10(%r11)" "%xmm0" "-0x10(%r11)")
+                           (line-movdqu-ops-p "   f53:\tf3 41 0f 7f 43 f0\tmovdqu\t%xmm0, -0x10(%r11)" "%xmm0" "-0x10(%r11)")
+                           (not (line-movdqu-ops-p "   f53:\t90\tnop # movdqu %xmm0,-0x10(%r11)" "%xmm0" "-0x10(%r11)"))
+                           (null (parse-x64-insn "\t\tf30: R_X86_64_PLT32 rt_b_vec_make-0x4"))
+                           (null (parse-x64-insn "   f30:\ta\tcall   c330 <rt_b_vec_make>"))
+                           (null (parse-x64-insn "   f30:\tabc\tcall   c330 <rt_b_vec_make>"))
+                           (line-call-vec-make-p "  26f4c:\te8 df 53 fe ff\tcall   c330 <rt_b_vec_make>")
+                           (not (line-call-vec-make-p "  26f4c:\t90\tnop # <rt_b_vec_make>"))))
+              (bt-has-bump (and tag-st (fx> (count-x64-insns bt-d 0 0) 0) (has-x64-insn-p bt-d 0 0)))
+              (bt-has-slow (has-x64-insn-p bt-d 0 3))
               (bt-hdr-16 (or (fx>= (string-find bt-d "lea    0x10(%rdi),%rcx" 0) 0)
                              (fx>= (string-find bt-d "lea    0x10(%rax),%rcx" 0) 0)))
-              (bt-sse-fill (and (fx>= (string-find bt-d "movdqu %xmm0,0x10(%r10)" 0) 0)
-                                (fx>= (string-find bt-d "movdqu %xmm0,-0x10(%r11)" 0) 0)))
+              (bt-sse-fill (and (has-x64-insn-p bt-d 0 1) (has-x64-insn-p bt-d 0 2)))
               (bt-elided (and (fx< (string-find bt-d "test   $0x7,%dil" 0) 0)
                               (fx< (string-find bt-d "cmp    $0xc0," 0) 0)
                               (fx< (string-find bt-d "cmp    $0x6,%rcx" 0) 0)))
-              (os-call-only (and (fx< (string-find bt-os "$0x68," 0) 0)
-                                 (fx>= (string-find bt-os "<rt_b_vec_make>" 0) 0)))
-              (acr-call-only (and (fx< (string-find bt-acr "$0x68," 0) 0)
-                                  (fx>= (string-find bt-acr "<rt_b_vec_make>" 0) 0))))
+              (os-call-only (and (fx> (count-x64-insns bt-os 0 0) 0)
+                                 (not (has-x64-insn-p bt-os 0 0))
+                                 (not (has-x64-insn-p bt-os 0 1))
+                                 (not (has-x64-insn-p bt-os 0 2))
+                                 (has-x64-insn-p bt-os 0 3)))
+              (acr-call-only (and (fx> (count-x64-insns bt-acr 0 0) 0)
+                                  (not (has-x64-insn-p bt-acr 0 0))
+                                  (not (has-x64-insn-p bt-acr 0 1))
+                                  (not (has-x64-insn-p bt-acr 0 2))
+                                  (has-x64-insn-p bt-acr 0 3))))
          (fx+ (assert-ok (fx= (car od-raw) 0) "x86-64 objdump -O2 failed")
            (fx+ (assert-ok (fx= (car od-os-raw) 0) "x86-64 objdump -Os failed")
              (fx+ (assert-ok (fx= (car od-acr-raw) 0) "x86-64 objdump --acr failed")
