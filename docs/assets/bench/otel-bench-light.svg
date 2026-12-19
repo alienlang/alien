@@ -32,45 +32,45 @@
   <text x="322" y="142" text-anchor="middle" class="p" fill="#116329">0 B heap, #1</text>
   <text x="16" y="162" class="l" fill="#1f2328">Alien</text>
   <rect x="64" y="152" width="184" height="12" rx="3" fill="#eaeef2"/>
-  <rect x="64" y="152" width="172" height="12" rx="3" fill="#1a7f37"/>
-  <text x="374" y="162" text-anchor="end" class="v" fill="#1a7f37">7.27 ns/span</text>
+  <rect x="64" y="152" width="161" height="12" rx="3" fill="#1a7f37"/>
+  <text x="374" y="162" text-anchor="end" class="v" fill="#1a7f37">6.84 ns/span</text>
   <text x="16" y="178" class="l" fill="#59636e">C++</text>
   <rect x="64" y="168" width="184" height="12" rx="3" fill="#eaeef2"/>
   <rect x="64" y="168" width="175" height="12" rx="3" fill="#0969da"/>
-  <text x="374" y="178" text-anchor="end" class="v" fill="#59636e">7.40 ns/span</text>
+  <text x="374" y="178" text-anchor="end" class="v" fill="#59636e">7.43 ns/span</text>
   <text x="16" y="194" class="l" fill="#59636e">Go</text>
   <rect x="64" y="184" width="184" height="12" rx="3" fill="#eaeef2"/>
   <rect x="64" y="184" width="184" height="12" rx="3" fill="#9a6700"/>
-  <text x="374" y="194" text-anchor="end" class="v" fill="#59636e">7.79 ns/span</text>
+  <text x="374" y="194" text-anchor="end" class="v" fill="#59636e">7.81 ns/span</text>
   <text x="16" y="216" class="s" fill="#1f2328">W3b: Saturated Ring (lower = better)</text>
   <rect x="270" y="205" width="104" height="16" rx="8" fill="#dafbe1"/>
-  <text x="322" y="216" text-anchor="middle" class="p" fill="#116329">1.17x C++, #1</text>
+  <text x="322" y="216" text-anchor="middle" class="p" fill="#116329">1.15x C++, #1</text>
   <text x="16" y="236" class="l" fill="#1f2328">Alien</text>
   <rect x="64" y="226" width="184" height="12" rx="3" fill="#eaeef2"/>
-  <rect x="64" y="226" width="82" height="12" rx="3" fill="#1a7f37"/>
-  <text x="374" y="236" text-anchor="end" class="v" fill="#1a7f37">76.8 ns/span</text>
+  <rect x="64" y="226" width="86" height="12" rx="3" fill="#1a7f37"/>
+  <text x="374" y="236" text-anchor="end" class="v" fill="#1a7f37">76.5 ns/span</text>
   <text x="16" y="252" class="l" fill="#59636e">C++</text>
   <rect x="64" y="242" width="184" height="12" rx="3" fill="#eaeef2"/>
-  <rect x="64" y="242" width="96" height="12" rx="3" fill="#0969da"/>
-  <text x="374" y="252" text-anchor="end" class="v" fill="#59636e">89.9 ns/span</text>
+  <rect x="64" y="242" width="99" height="12" rx="3" fill="#0969da"/>
+  <text x="374" y="252" text-anchor="end" class="v" fill="#59636e">87.6 ns/span</text>
   <text x="16" y="268" class="l" fill="#59636e">Go</text>
   <rect x="64" y="258" width="184" height="12" rx="3" fill="#eaeef2"/>
   <rect x="64" y="258" width="184" height="12" rx="3" fill="#9a6700"/>
-  <text x="374" y="268" text-anchor="end" class="v" fill="#59636e">171.8 ns/span</text>
+  <text x="374" y="268" text-anchor="end" class="v" fill="#59636e">162.9 ns/span</text>
   <text x="16" y="290" class="s" fill="#1f2328">W6: 100% Traced HTTP (higher = better)</text>
   <rect x="270" y="279" width="104" height="16" rx="8" fill="#dafbe1"/>
-  <text x="322" y="290" text-anchor="middle" class="p" fill="#116329">1.20x C++, #1</text>
+  <text x="322" y="290" text-anchor="middle" class="p" fill="#116329">1.29x C++, #1</text>
   <text x="16" y="310" class="l" fill="#1f2328">Alien</text>
   <rect x="64" y="300" width="184" height="12" rx="3" fill="#eaeef2"/>
   <rect x="64" y="300" width="184" height="12" rx="3" fill="#1a7f37"/>
-  <text x="374" y="310" text-anchor="end" class="v" fill="#1a7f37">407.2k req/s</text>
+  <text x="374" y="310" text-anchor="end" class="v" fill="#1a7f37">401.3k req/s</text>
   <text x="16" y="326" class="l" fill="#59636e">C++</text>
   <rect x="64" y="316" width="184" height="12" rx="3" fill="#eaeef2"/>
-  <rect x="64" y="316" width="153" height="12" rx="3" fill="#0969da"/>
-  <text x="374" y="326" text-anchor="end" class="v" fill="#59636e">339.1k req/s</text>
+  <rect x="64" y="316" width="143" height="12" rx="3" fill="#0969da"/>
+  <text x="374" y="326" text-anchor="end" class="v" fill="#59636e">311.6k req/s</text>
   <text x="16" y="342" class="l" fill="#59636e">Go</text>
   <rect x="64" y="332" width="184" height="12" rx="3" fill="#eaeef2"/>
-  <rect x="64" y="332" width="93" height="12" rx="3" fill="#9a6700"/>
-  <text x="374" y="342" text-anchor="end" class="v" fill="#59636e">206.2k req/s</text>
+  <rect x="64" y="332" width="95" height="12" rx="3" fill="#9a6700"/>
+  <text x="374" y="342" text-anchor="end" class="v" fill="#59636e">206.5k req/s</text>
   <text x="16" y="362" class="n" fill="#59636e">Source: bench/otel/results.json | --no-otel erases to 0 instructions &amp; 0 B binary delta</text>
 </svg>
