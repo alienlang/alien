@@ -166,10 +166,10 @@
 ;;; 2. Alias-Guarded Cell Register Promotion (Mode RO & Mode RMW)
 ;;; ============================================================================
 
-;; Fast O(insts) pre-filter: true only when `fn` has read+write effects and a non-`val` packed-vector payload store.
+;; Fast O(insts) pre-filter: true only when `fn` has read+write effects, <= 600 blocks, and a non-`val` packed-vector payload store.
 (def xa-air-opt-cp-has-pvec-mem-p (fn)
   (let* ((eff (xa-air-fn-effects fn)) (blocks (xa-air-fn-blocks fn)))
-    (if (and (numberp eff) (fx= (fxand eff 3) 3) (vecp blocks))
+    (if (and (numberp eff) (fx= (fxand eff 3) 3) (vecp blocks) (fx<= (vec-len blocks) 600))
       (xa-air-opt-cp-blk-pvec-p blocks 0 (vec-len blocks) nil 0 0 (xa-air-fn-valtbl fn))
       nil)))
 
@@ -178,7 +178,8 @@
   (cond
     ((fx< i n)
      (let* ((ins (vec-ref insts i)) (op (xa-air-inst-op ins)))
-       (if (and (stringp op) (or (equal op "l.store") (equal op "l.storex"))
+       (if (and (stringp op) (fx>= (len op) 7) (fx= (char-code-at op 2) 115) (fx= (char-code-at op 3) 116)
+                (or (equal op "l.store") (equal op "l.storex"))
                 (let* ((args (xa-air-inst-args ins))
                        (t0 (if (and (pairp args) (pairp (car args))) (nth 1 (car args)) nil))
                        (k (if (equal op "l.store")
@@ -560,10 +561,10 @@
                 (list nfn (put (put done key t) (cat "cp:" fh-nm) t) t)
                 (xa-air-opt-cp-try-hdrs (cdr hs) fn fx (put done key t))))))))))
 
-;; Alias-guarded cell register promotion phase driver (reuses cached `fx` + O(insts) fast pre-filter): `(list fn done cnt cache)`.
+;; Alias-guarded cell register promotion phase driver (reuses cached `fx`; caller pre-filtered via `xa-air-opt-cp-has-pvec-mem-p`).
 (def xa-air-opt-cp-phase (fn done (cnt i64) (left i64) cache)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0))
-         (fx (if (or (fx<= left 0) (fx> nb 600) (not (xa-air-opt-cp-has-pvec-mem-p fn))) nil (xa-air-opt-loop-fcx-c fn cache))))
+         (fx (if (or (fx<= left 0) (fx> nb 600)) nil (xa-air-opt-loop-fcx-c fn cache))))
     (if (null fx) (list fn done cnt (if (and (pairp cache) (eq (car cache) fn)) cache nil))
       (let ((r (xa-air-opt-cp-try-hdrs (xa-air-opt-licm-headers (vec-ref fx 4) (vec-ref fx 6) nil) fn fx done)))
         (if (null r) (list fn done cnt (cons fn fx))
