@@ -33,12 +33,12 @@
                (t (xa-on-cli-scan-flag (cdr tl) flag (xa-on-check-val flag (car tl))))))
         ((and (xa-ffi-cli-obj-val-flag-p a) (pairp tl)) (xa-on-cli-scan-flag (cdr tl) flag found)) (t (xa-on-cli-scan-flag tl flag found))))))
 ;; Validate all three post-`--` opt-notes internal flags unconditionally and return `--opt-notes-raw` path or `nil`.
-(def xa-on-cli-raw-path () (!io !try) (let* ((av (xa-cli-sys-argv-after-dd)) (raw (xa-on-cli-scan-flag av "--opt-notes-raw" nil))
+(def xa-on-cli-raw-path () (!io !try) (let* ((av (xa-cli-argv-after-dd)) (raw (xa-on-cli-scan-flag av "--opt-notes-raw" nil))
          (_o (xa-on-cli-scan-flag av "--opt-notes-origins" nil)) (_d (xa-on-cli-scan-flag av "--opt-notes-debug-map" nil))) raw))
 ;; Return validated post-`--` `--opt-notes-origins` path or `nil`.
-(def xa-on-cli-origins-path () (!io !try) (xa-on-cli-scan-flag (xa-cli-sys-argv-after-dd) "--opt-notes-origins" nil))
+(def xa-on-cli-origins-path () (!io !try) (xa-on-cli-scan-flag (xa-cli-argv-after-dd) "--opt-notes-origins" nil))
 ;; Return validated post-`--` `--opt-notes-ords` path or `nil` (used by Tier-2 macro cache ordinal export).
-(def xa-on-cli-ords-path () (!io !try) (xa-on-cli-scan-flag (xa-cli-sys-argv-after-dd) "--opt-notes-ords" nil))
+(def xa-on-cli-ords-path () (!io !try) (xa-on-cli-scan-flag (xa-cli-argv-after-dd) "--opt-notes-ords" nil))
 ;; Split `s` on byte `sep` from index `i` into a list of substrings.
 (def- xa-on-split-loop (s (sep i64) (i i64) (n i64) (st i64) acc) (cond ((fx>= i n) (reverse (cons (substring s st n) acc)))
         ((fx= (char-code-at s i) sep) (xa-on-split-loop s sep (fx+ i 1) n (fx+ i 1) (cons (substring s st i) acc))) (t (xa-on-split-loop s sep (fx+ i 1) n st acc))))
@@ -288,7 +288,7 @@
 ;; Outermost host `-g` DWARF ELF boundary for inline-captured `(vec 'xa-on-elf cap lfuncs ev)` results.
 (def xa-on-finish-dbg-cap (on-p forms orig-path res dbg a64-p opt-str tgt-str route-str) (!io !jit !fs !try)
   (let* ((has-on (and (not (null on-p)) (vecp res) (eq (at res 0) 'xa-on-elf))) (cap (if has-on (at res 1) res))
-         (dm-p (if has-on (xa-on-cli-scan-flag (xa-cli-sys-argv-after-dd) "--opt-notes-debug-map" nil) nil)) (dm (if (stringp dm-p) (xa-on-read-dbg-map dm-p) nil))
+         (dm-p (if has-on (xa-on-cli-scan-flag (xa-cli-argv-after-dd) "--opt-notes-debug-map" nil) nil)) (dm (if (stringp dm-p) (xa-on-read-dbg-map dm-p) nil))
          (dbg1 (if (null dm) dbg (list (nth 0 dbg) (nth 1 dbg) (if (pairp (cdr dm)) (cdr dm) (nth 2 dbg)) (xa-append-fast (car dm) (nth 3 dbg)) (nth 4 dbg))))
          (elf (if (and (vecp cap) (eq (at cap 0) 'xa-dwarf-capture)) (xa-dwarf-elf-from-capture cap dbg1 a64-p)
                 (error "-g: internal error: the pipeline dropped the debug-info request")))) (if (not has-on) elf
