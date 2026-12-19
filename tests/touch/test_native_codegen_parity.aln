@@ -4243,43 +4243,63 @@
 (def- mk-rep-cat ((n i64) (atom str) (acc str)) -> str
   (if (fx<= n 0) acc (mk-rep-cat (fx- n 1) atom (if (equal acc "") atom (cat "(str-cat " acc " " atom ")")))))
 
-;; Verify Wave-3 Round-2 audit seals: flat-init whole-State helper, fillMaxWidth/Height imports,
-;; exact two-overload SwiftUI frame(), ZStack stretch, explicit-width LazyColumn, runtime viewport guard,
-;; RTL asymmetric padding, 120-deep nested (and ...), and 6-level binary-tree if-inside-str-cat on Swift 6.
+;; Repeat string s n times (build large string literal without runtime str-cat).
+(def- rep-str ((n i64) (s str) (acc (list str))) -> str
+  (if (<= n 0) (bytes-concat acc) (rep-str (- n 1) s (cons s acc))))
+
+;; Build n right-nested (= s "") conjunction terms to probe str-eq left-operand fuel exhaustion (Sol H2a).
+(def- mk-streq-chain ((n i64) (acc str)) -> str
+  (if (<= n 0) (if (= (len acc) 0) "t" acc)
+    (mk-streq-chain (- n 1) (if (= (len acc) 0) "(= (State-s s) \"\")" (cat "(and (= (State-s s) \"\") " acc ")")))))
+
+;; Build k right-nested str-cat copies of atom to probe pre-flattening C frame-arena exhaustion (Sol H2b).
+(def- mk-right-cat ((k i64) (atom str)) -> str
+  (if (<= k 1) atom (cat "(str-cat " atom " " (mk-right-cat (- k 1) atom) ")")))
+
+;; Verify Wave-3 Round-2 & Round-3 audit seals: flat-init whole-State helper, fillMaxWidth/Height/LTR imports,
+;; exact two-overload SwiftUI frame(), ZStack stretch, explicit-width LazyColumn, Compose pixel+Q4 viewport guard,
+;; root physical LTR enforcement, empty (and) + 120-deep nested (and), and 5-deep binary if-inside-str-cat on Swift 6.
 (def- check-w3-r2-audit-seals ((dd str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* (;; 1. Flat-init whole-State helper + direct field read (Neon H1 / Opus H2 / Sol H1)
+  (let* (;; 1. Flat-init whole-State helper + direct field read + ZStack stretch + non-overflowing fixed VStack
          (fb-src (cat "(struct State (cnt i64) (label str))\n"
                       "(def- fmt ((st State)) -> str (str-cat (State-label st) (int->str (State-cnt st))))\n"
                       "(def init () -> State (make-State 10 \"Count=\"))\n"
                       "(def update ((s State) (ev Event)) (cons s nil))\n"
                       "(def view ((s State))\n"
-                      "  (v-vstack 1 (default-style) (vec\n"
-                      "    (v-text 2 (default-style) (str-cat (fmt s) \":\" (int->str (State-cnt s))))\n"
-                      "    (v-spacer 3 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0))\n"
-                      "    (v-node 3 4 nil nil (vec (v-node 4 5 (vec (make-prop 100 \"fill\") (make-prop 1 4278190335)) nil nil (default-style) nil))\n"
-                      "      (make-style 3200 1600 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) nil))))\n"))
+                      "  (v-box 1 (default-style) (vec\n"
+                      "    (v-vstack 10 (make-style 3200 3200 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (vec\n"
+                      "      (v-text 2 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (str-cat (fmt s) \":\" (int->str (State-cnt s))))\n"
+                      "      (v-spacer 3 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0))\n"
+                      "      (v-node 3 4 nil nil (vec (v-node 4 5 (vec (make-prop 100 \"fill\") (make-prop 1 4278190335)) nil nil (default-style) nil))\n"
+                      "        (make-style 3200 1600 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) nil))))))\n"))
          (fb-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src fb-src (nc/make-kotlinemitopts "FlatBug" "com.w3.fb" t nil 2 63))))
          (fb-ui (find-kt-content fb-kt "FlatBugUi.kt"))
          (fb-sw0 (dn/aot-compile-swift-direct-eject fb-src (nc/make-swiftemitopts "FlatBug" t nil 2 63)))
          (fb-sw (if (null fb-sw0) "" fb-sw0))
          (_ (need (and (str-contains? fb-ui "import androidx.compose.foundation.layout.fillMaxWidth")
                        (str-contains? fb-ui "import androidx.compose.foundation.layout.fillMaxHeight")
+                       (str-contains? fb-ui "import androidx.compose.runtime.CompositionLocalProvider")
+                       (str-contains? fb-ui "import androidx.compose.ui.unit.LayoutDirection")
+                       (str-contains? fb-ui "CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr)")
                        (str-contains? fb-ui "private data class FlatBugDirectState")
                        (str-contains? fb-ui "val _st = remember { FlatBugDirectState(")
                        (str-contains? fb-ui "val _st_f0 = _st.f0")
                        (str-contains? fb-ui "Modifier.fillMaxSize().background("))
-                  "wave3 r2 seal: flat-init whole-State materializes DirectState + imports fillMaxWidth/Height + ZStack stretch"))
+                  "wave3 r2/r3 seal: flat-init whole-State + fillMaxWidth/Height + root LTR + ZStack stretch"))
          (_ (need (and (not (null fb-sw0))
                        (str-contains? fb-sw "Spacer().frame(maxWidth: .infinity, minHeight: 20, maxHeight: 20, alignment: .topLeading)")
                        (not (str-contains? fb-sw "maxWidth: .infinity, height:"))
-                       (str-contains? fb-sw ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background("))
-                  "wave3 r2 seal: SwiftUI exact flexible frame overload + ZStack stretch"))
-         ;; Compile & run FlatBug on JVM 21 and Swift 6 (exact two-overload SwiftUI frame mock!)
+                       (str-contains? fb-sw ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background(")
+                       (str-contains? fb-sw ".environment(\\.layoutDirection, .leftToRight)"))
+                  "wave3 r2/r3 seal: SwiftUI exact flexible frame + ZStack stretch + root LTR"))
          (fbi (str-find-idx fb-ui "private data class FlatBugDirectState" 0))
          (_ (run-ok (list "mkdir" "-p" (cat dd "/fb_kt")) "mkdir fb_kt"))
          (fb-non-ui (write-kt-except (cat dd "/fb_kt") fb-kt "FlatBugUi.kt"))
          (_ (write-file (cat dd "/fb_kt/FbHarness.kt")
                         (cat "package com.w3.fb\nannotation class Composable\nfun <T> remember(c: () -> T): T = c()\n"
+                             "enum class LayoutDirection { Ltr, Rtl }\n"
+                             "object LocalLayoutDirection { infix fun provides(d: LayoutDirection) = d }\n"
+                             "fun CompositionLocalProvider(v: Any, content: () -> Unit) { content() }\n"
                              "val Int.dp: Float get() = this.toFloat()\nval Int.sp: Float get() = this.toFloat()\n"
                              "object Modifier { fun fillMaxSize() = this; fun fillMaxWidth() = this; fun fillMaxHeight() = this; fun width(v: Float) = this; fun height(v: Float) = this; fun background(c: Any) = this }\n"
                              "val out = mutableListOf<String>()\n"
@@ -4292,36 +4312,49 @@
                                   (cat dd "/src/ComposeStubs.kt") (cat dd "/src/ColorStubs.kt"))
                             fb-non-ui) "kotlinc wave3 r2 FlatBug"))
          (_ (run-ok (list java-bin "-jar" fbjar) "run wave3 r2 FlatBug on JVM 21"))
-         ;; 2. Explicit-width LazyColumn (Neon M1 / Sol M3)
+         ;; 2. Explicit-width LazyColumn inside root v-box (C honors child w=200, h=400) + 17-Q4 pixel guard (Sol H1a)
          (lw-src (cat "(struct State (n i64))\n(def init () -> State (make-State 5))\n(def update ((s State) (e Event)) (cons s nil))\n"
-                      "(def view ((s State)) (v-vstack 1 (default-style) (vec (v-lazy-list 2 (make-style 3200 6400 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) 9 (State-n s) 640 2 2 0 0 0))))\n"
+                      "(def view ((s State)) (v-box 1 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) (vec (v-lazy-list 2 (make-style 3200 6400 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) 9 (State-n s) 640 2 2 0 0 0))))\n"
                       "(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"r\"))\n"))
          (lw-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src lw-src (nc/make-kotlinemitopts "LazyW" "com.w3.lw" t nil 2 63))))
          (lw-ui (find-kt-content lw-kt "LazyWUi.kt"))
          (_ (need (and (str-contains? lw-ui "LazyColumn(modifier = Modifier.width(200.dp).height(400.dp))")
                        (not (str-contains? lw-ui "fillMaxWidth().width(")))
-                  "wave3 r2 seal: explicit-width LazyColumn omits fillMaxWidth()"))
-         ;; 3. Swift 6 exact two-overload frame() + 6-deep binary-tree if-inside-str-cat (Opus H3/M2) + 120-deep nested (and) (Sol M5)
+                  "wave3 r2/r3 seal: explicit-width LazyColumn omits fillMaxWidth()"))
+         (px17-src (cat "(struct State (n i64))\n(def init () -> State (make-State 1000))\n(def update ((s State) (e Event)) (cons s nil))\n"
+                        "(def view ((s State)) (v-lazy-list 1 (default-style) 1 (State-n s) 17 0 0 0 0 0))\n"
+                        "(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"))
+         (px17-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src px17-src (nc/make-kotlinemitopts "Pix17" "com.w3.px17" t nil 2 63))))
+         (px17-ui (find-kt-content px17-kt "Pix17Ui.kt"))
+         (_ (need (and (str-contains? px17-ui "val _rp = (17f / 16f).dp.roundToPx()")
+                       (str-contains? px17-ui "_vh > 4335L || _rp <= 0 || _ih.toLong() > 255L * _rp.toLong()"))
+                  "wave3 r3 seal: Compose viewport guard enforces both outer Q4 and measured pixel row height"))
+         ;; 3. Swift 6 exact two-overload frame() + 5-deep binary if-in-str-cat + 120-deep nested (and) + empty (and) (Sol L1)
          (nt-src (cat "(struct State (flag bool))\n(def init () -> State (make-State t))\n(def update ((s State) (e Event)) (cons s nil))\n"
                       "(def view ((s State))\n"
-                      "  (v-vstack 1 (default-style) (vec\n"
-                      "    (v-text 2 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) " (mk-nested-if-cat 5) ")\n"
-                      "    (v-text 3 (default-style) (if " (mk-nested-and 120 "(State-flag s)") " \"AND_OK\" \"BAD\")))))\n"))
+                      "  (v-box 1 (default-style) (vec\n"
+                      "    (v-vstack 10 (make-style 3200 1600 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (vec\n"
+                      "      (v-text 2 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) " (mk-nested-if-cat 5) ")\n"
+                      "      (v-text 3 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (if " (mk-nested-and 120 "(State-flag s)") " \"AND_OK\" \"BAD\"))\n"
+                      "      (v-text 4 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (if (and (and) (and) (State-flag s)) \"EAND_OK\" \"BAD\")))))))\n"))
          (nt-sw0 (dn/aot-compile-swift-direct-eject nt-src (nc/make-swiftemitopts "NestT" t nil 2 63)))
          (nt-sw (if (null nt-sw0) "" nt-sw0))
          (_ (need (and (not (null nt-sw0)) (str-contains? nt-sw "as Swift.String"))
-                  "wave3 r2 seal: 5-deep binary if-inside-str-cat + 120-deep nested and eligible"))
+                  "wave3 r2/r3 seal: 5-deep binary if-inside-str-cat + 120-deep nested and + empty (and) eligible"))
          (ns0 (str-find-idx nt-sw "public struct NestTDirectState" 0))
          (ns1 (str-find-idx nt-sw "#endif" ns0))
          (_ (write-file (cat dd "/nest_sw.swift")
                         (cat "nonisolated(unsafe) var swOut: [String] = []\n"
                              "public protocol View { associatedtype Body: View; @MainActor var body: Self.Body { get } }\n"
                              "public enum Align { case leading, top, topLeading, topTrailing }\n"
+                             "public enum LayoutDir { case leftToRight, rightToLeft }\n"
+                             "public struct EnvVals { public var layoutDirection: LayoutDir = .leftToRight }\n"
                              "public struct NeverView: View { public var body: NeverView { self } }\n"
                              "extension View {\n"
                              "  // EXACT two SwiftUI frame overloads (rejects mixing maxWidth: with height:)\n"
                              "  public func frame(width: Double? = nil, height: Double? = nil, alignment: Align = .topLeading) -> NeverView { NeverView() }\n"
                              "  public func frame(minWidth: Double? = nil, idealWidth: Double? = nil, maxWidth: Double? = nil, minHeight: Double? = nil, idealHeight: Double? = nil, maxHeight: Double? = nil, alignment: Align = .topLeading) -> NeverView { NeverView() }\n"
+                             "  public func environment<V>(_ kp: WritableKeyPath<EnvVals, V>, _ v: V) -> NeverView { NeverView() }\n"
                              "}\n"
                              "@resultBuilder public struct VB { public static func buildBlock(_ xs: any View...) -> NeverView { NeverView() } }\n"
                              "public enum FontWeight { case ultraLight, thin, light, regular, medium, semibold, bold, heavy, black }\n"
@@ -4330,12 +4363,13 @@
                              "public struct Color { public init(_ cs: ColorSpace, red: Double, green: Double, blue: Double, opacity: Double) {} }\n"
                              "public struct Text: View { public init(verbatim s: String) { swOut.append(s) }; public func font(_ f: FontStyle) -> Text { self }; public func foregroundStyle(_ c: Color) -> Text { self }; public var body: NeverView { NeverView() } }\n"
                              "public struct VStack: View { public init(alignment: Align = .leading, spacing: Double = 0, @VB content: () -> NeverView) { _ = content() }; public var body: NeverView { NeverView() } }\n"
+                             "public struct ZStack: View { public init(alignment: Align = .topLeading, @VB content: () -> NeverView) { _ = content() }; public var body: NeverView { NeverView() } }\n"
                              "public struct Group: View { public init(@VB content: () -> NeverView) { _ = content() }; public var body: NeverView { NeverView() } }\n"
                              (sub nt-sw ns0 ns1) "\n"
-                             "@main struct NestSwMain { @MainActor static func main() { _ = NestTDirectView().body; precondition(swOut == [\"L5:L4:L3:L2:L1:leaf\", \"AND_OK\"], \"got: \\(swOut)\") } }\n")))
+                             "@main struct NestSwMain { @MainActor static func main() { _ = NestTDirectView().body; precondition(swOut == [\"L5:L4:L3:L2:L1:leaf\", \"AND_OK\", \"EAND_OK\"], \"got: \\(swOut)\") } }\n")))
          (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" "-Osize"
-                          (cat dd "/nest_sw.swift") "-o" (cat dd "/nest_sw_bin")) "swiftc wave3 r2 NestT (exact frame + if-cat + and120)"))
-         (_ (run-ok (list (cat dd "/nest_sw_bin")) "run wave3 r2 NestT on Linux")))
+                          (cat dd "/nest_sw.swift") "-o" (cat dd "/nest_sw_bin")) "swiftc wave3 r2/r3 NestT"))
+         (_ (run-ok (list (cat dd "/nest_sw_bin")) "run wave3 r2/r3 NestT on Linux")))
     0))
 
 ;; Verify Wave-3 Round-1 audit seals: canonical style slots, modifier order, 9-weight SwiftUI,
@@ -4362,40 +4396,42 @@
          (bad-act (find-proj-suffix bad-proj "/MainActivity.kt"))
          (_ (need (and (str-contains? bad-act "BadAppEntry()") (not (str-contains? bad-act "BadDirectView()")))
                   "wave3 seal: Bad string literal must not spoof Kotlin MainActivity"))
-         ;; B. Canonical style slot order (pT/pR/pB/pL/gap), RTL asymmetric padding, border-box modifier order,
-         ;; 9-bucket font weights, container alignments, default black color, and bounded small-row lazy list (total=50).
+         ;; B. Canonical style slot order (pT/pR/pB/pL/gap), root physical LTR, border-box modifier order,
+         ;; 9-bucket font weights, container alignments, default black color, and bounded fixed-height lazy list (total=50).
          (sty-src (cat "(struct State (n i64))\n"
                        "(def init () -> State (make-State 50))\n"
                        "(def update ((s State) (ev Event)) (cons s nil))\n"
                        "(def view ((s State))\n"
-                       "  (v-vstack 1 (make-style -1 -1 0 536870911 0 536870911 16 32 48 64 80 0 1 -1 0 0 255 0) (vec\n"
-                       "    (v-node 0 2 (vec (make-prop 1 16711935) (make-prop 5 64)) nil (vec\n"
-                       "      (v-node 4 3 (vec (make-prop 100 \"*bold*\") (make-prop 4 900)) nil nil (default-style) nil))\n"
-                       "      (make-style 800 800 0 536870911 0 536870911 16 16 16 16 0 0 1 -1 3 0 255) nil)\n"
-                       "    (v-hstack 4 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 32 0 1 -1 0 0 255 0) (vec\n"
-                       "      (v-node 4 5 (vec (make-prop 100 \"light\") (make-prop 4 300)) nil nil (default-style) nil)))\n"
-                       "    (v-lazy-list 6 (default-style) 12 (State-n s) 160 2 2 0 0 0))))\n"
+                       "  (v-box 1 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) (vec\n"
+                       "    (v-vstack 10 (make-style 3200 3200 0 536870911 0 536870911 16 32 48 64 80 0 1 -1 0 0 255 0) (vec\n"
+                       "      (v-node 0 2 (vec (make-prop 1 16711935) (make-prop 5 64)) nil (vec\n"
+                       "        (v-node 4 3 (vec (make-prop 100 \"*bold*\") (make-prop 4 900)) nil nil (default-style) nil))\n"
+                       "        (make-style 800 800 0 536870911 0 536870911 16 16 16 16 0 0 1 -1 3 0 255) nil)\n"
+                       "      (v-hstack 4 (make-style -1 480 0 536870911 0 536870911 0 0 0 0 32 0 1 -1 0 0 255 0) (vec\n"
+                       "        (v-node 4 5 (vec (make-prop 100 \"light\") (make-prop 4 300)) nil nil (default-style) nil)))\n"
+                       "      (v-lazy-list 6 (make-style -1 1600 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) 12 (State-n s) 160 2 2 0 0 0))))))\n"
                        "(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"r\"))\n"))
          (sty-sw0 (dn/aot-compile-swift-direct-eject sty-src (nc/make-swiftemitopts "Sty" t nil 2 63)))
          (sty-sw (if (null sty-sw0) "" sty-sw0))
          (sty-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src sty-src (nc/make-kotlinemitopts "Sty" "com.w3.sty" t nil 2 63))))
          (sty-ui (find-kt-content sty-kt "StyUi.kt"))
          (_ (need (and (not (null sty-sw0))
-                       (str-contains? sty-sw "@Environment(\\.layoutDirection) private var _sysDir")
+                       (str-contains? sty-sw ".environment(\\.layoutDirection, .leftToRight)")
                        (str-contains? sty-sw "VStack(alignment: .leading, spacing: 5)")
                        (str-contains? sty-sw "HStack(alignment: .top, spacing: 2)")
                        (str-contains? sty-sw "ZStack(alignment: .topLeading)")
-                       (str-contains? sty-sw ".padding(EdgeInsets(top: 1, leading: _sysDir == .rightToLeft ? 2 : 4, bottom: 3, trailing: _sysDir == .rightToLeft ? 4 : 2))")
+                       (str-contains? sty-sw ".padding(EdgeInsets(top: 1, leading: 4, bottom: 3, trailing: 2))")
                        (str-contains? sty-sw ".padding(EdgeInsets(top: 1, leading: 1, bottom: 1, trailing: 1)).frame(width: 50, height: 50, alignment: .topLeading).background(Color(.sRGB, red: 0.0 / 255.0, green: 255.0 / 255.0, blue: 0.0 / 255.0, opacity: 255.0 / 255.0)).clipShape(RoundedRectangle(cornerRadius: 4))")
                        (str-contains? sty-sw "Text(verbatim: \"*bold*\").font(.system(size: 14, weight: .black))")
                        (str-contains? sty-sw "Text(verbatim: \"light\").font(.system(size: 14, weight: .light))")
                        (str-contains? sty-sw ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)"))
-                  "wave3 seal: Swift canonical style/RTL-padding/border-box/alignment/9-weight/verbatim parity"))
+                  "wave3 seal: Swift canonical style/root-LTR/border-box/alignment/9-weight/verbatim parity"))
          (_ (need (and (str-contains? sty-ui ".width(50.dp).height(50.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(4.dp)).background(androidx.compose.ui.graphics.Color(0, 255, 0, 255), androidx.compose.foundation.shape.RoundedCornerShape(4.dp)).absolutePadding(left = 1.dp, top = 1.dp, right = 1.dp, bottom = 1.dp)")
                        (str-contains? sty-ui "spacedBy(5.dp)")
                        (str-contains? sty-ui ".absolutePadding(left = 4.dp, top = 1.dp, right = 2.dp, bottom = 3.dp)")
+                       (str-contains? sty-ui "CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr)")
                        (str-contains? sty-ui "propagateMinConstraints = true"))
-                  "wave3 seal: Kotlin canonical style/bg-before-padding/gap/propagateMinConstraints parity"))
+                  "wave3 seal: Kotlin canonical style/root-LTR/bg-before-padding/gap/propagateMinConstraints parity"))
          ;; C. Live Swift 6 + JVM 21 execution of UTF-8 byte equality (NFC vs NFD), str-byte-len,
          ;; Text(verbatim:) overload (rejecting LocalizedStringKey), and 40-part nested str-cat!
          (e-nfc (cat (bytes-byte 195) (bytes-byte 169)))
@@ -4405,7 +4441,7 @@
                      "(def init () -> State (make-State \"" e-nfc "\" \"" e-nfd "\"))\n"
                      "(def update ((s State) (ev Event)) (cons s nil))\n"
                      "(def view ((s State))\n"
-                     "  (v-vstack 1 (default-style) (vec\n"
+                     "  (v-box 1 (default-style) (vec\n"
                      "    (v-text 2 (default-style) (if (= (State-a s) (State-b s)) \"EQ_BUG\" \"NEQ_OK\"))\n"
                      "    (v-text 3 (default-style) (int->str (str-byte-len (State-a s))))\n"
                      "    (v-text 4 (default-style) " cat40 "))))\n"))
@@ -4418,7 +4454,9 @@
          (_ (write-file (cat dd "/utf_sw.swift")
                         (cat "nonisolated(unsafe) var swOut: [String] = []\n"
                              "public protocol View { associatedtype Body: View; @MainActor var body: Self.Body { get } }\n"
-                             "public struct NeverView: View { public var body: NeverView { self }; public func frame(maxWidth: Double = 0, maxHeight: Double = 0, alignment: Align = .topLeading) -> NeverView { self } }\n"
+                             "public enum LayoutDir { case leftToRight, rightToLeft }\n"
+                             "public struct EnvVals { public var layoutDirection: LayoutDir = .leftToRight }\n"
+                             "public struct NeverView: View { public var body: NeverView { self }; public func frame(maxWidth: Double = 0, maxHeight: Double = 0, alignment: Align = .topLeading) -> NeverView { self }; public func environment<V>(_ kp: WritableKeyPath<EnvVals, V>, _ v: V) -> NeverView { self } }\n"
                              "@resultBuilder public struct VB { public static func buildBlock(_ xs: any View...) -> NeverView { NeverView() } }\n"
                              "public enum FontWeight { case ultraLight, thin, light, regular, medium, semibold, bold, heavy, black }\n"
                              "public enum FontStyle { case system(size: Double, weight: FontWeight = .regular) }\n"
@@ -4431,10 +4469,10 @@
                              "  public init(verbatim s: String) { swOut.append(s) }\n"
                              "  public func font(_ f: FontStyle) -> Text { self }\n"
                              "  public func foregroundStyle(_ c: Color) -> Text { self }\n"
-                             "  public func frame(maxWidth: Double = 0, alignment: Align = .topLeading) -> NeverView { NeverView() }\n"
+                             "  public func frame(maxWidth: Double = 0, maxHeight: Double = 0, alignment: Align = .topLeading) -> NeverView { NeverView() }\n"
                              "  public var body: NeverView { NeverView() }\n"
                              "}\n"
-                             "public struct VStack: View { public init(alignment: Align = .leading, spacing: Double = 0, @VB content: () -> NeverView) { _ = content() }; public var body: NeverView { NeverView() } }\n"
+                             "public struct ZStack: View { public init(alignment: Align = .topLeading, @VB content: () -> NeverView) { _ = content() }; public var body: NeverView { NeverView() } }\n"
                              "public struct Group: View { public init(@VB content: () -> NeverView) { _ = content() }; public func frame(maxWidth: Double = 0, maxHeight: Double = 0, alignment: Align = .topLeading) -> NeverView { NeverView() }; public var body: NeverView { NeverView() } }\n"
                              (sub u-sw us0 us1) "\n"
                              "@main struct UtfSwMain {\n"
@@ -4453,9 +4491,13 @@
          (u-non-ui (write-kt-except (cat dd "/utf_kt") u-kt "UtfUi.kt"))
          (_ (write-file (cat dd "/utf_kt/UtfHarness.kt")
                         (cat "package com.w3.utf\nannotation class Composable\n"
+                             "enum class LayoutDirection { Ltr, Rtl }\n"
+                             "object LocalLayoutDirection { infix fun provides(d: LayoutDirection) = d }\n"
+                             "fun CompositionLocalProvider(v: Any, content: () -> Unit) { content() }\n"
                              "object Modifier { fun fillMaxSize() = this; fun fillMaxWidth() = this }\n"
                              "val Int.sp: Float get() = this.toFloat()\n"
                              "val out = mutableListOf<String>()\n"
+                             "fun Box(modifier: Modifier = Modifier, content: () -> Unit) { content() }\n"
                              "fun Text(text: String, modifier: Modifier = Modifier, color: Any = Unit, fontSize: Float = 14f) { out.add(text) }\n"
                              (sub u-ui ui0 (len u-ui)) "\n"
                              "fun main() {\n"
@@ -4496,13 +4538,15 @@
          (pf-kern (find-kt-content pf-kt "PulseFeedKernel.kt"))
          (_ (need (and (str-contains? pf-ui "// alien-touch-direct-native: kotlin-ui")
                        (str-contains? pf-ui "public fun PulseFeedDirectView()")
+                       (str-contains? pf-ui "CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr)")
                        (str-contains? pf-ui "PulseFeedKernel.directStr(0)")
-                       (str-contains? pf-ui "> 163200L) layout(0, 0)")
+                       (str-contains? pf-ui "val _rp = 40.dp.roundToPx()")
+                       (str-contains? pf-ui "_vh > 163200L || _rp <= 0 || _ih.toLong() > 255L * _rp.toLong()")
                        (str-contains? pf-ui "propagateMinConstraints = true")
                        (not (str-contains? pf-ui "PulseFeedDirectState"))
                        (str-contains? pf-kern "internal fun directStr(i: Int): String = when (i)")
                        (str-contains? pf-kern "@Volatile private var _strPool:"))
-                  "wave3: PulseFeed Kotlin DirectView, runtime viewport guard & lazy Kernel"))
+                  "wave3: PulseFeed Kotlin DirectView, pixel+Q4 viewport guard, root LTR & lazy Kernel"))
          (pf-pfiles (kt-to-pfiles pf-kt nil))
          (pf-kt-proj (np/proj-ok-files (np/emit-kotlin-project "PulseFeed" "com.w3.pf" pf-pfiles t nil t)))
          (pf-act-kt (find-proj-suffix pf-kt-proj "/MainActivity.kt"))
@@ -4515,14 +4559,12 @@
                         "(def init () -> State (let ((n (+ 1 2))) (make-State n t \"Dash\")))\n"
                         "(def update ((s State) (ev Event)) (cons s nil))\n"
                         "(def view ((s State))\n"
-                        "  (v-vstack 1 (default-style) (vec\n"
-                        "    (v-hstack 2 (default-style) (vec\n"
-                        "      (v-text 10 (default-style) (State-title s))\n"
-                        "      (v-spacer 11 (default-style))))\n"
-                        "    (v-lazy-list 3 (default-style) 7 (State-cnt s) 640 2 2 0 0 5))))\n"
+                        "  (v-lazy-list 3 (default-style) 7 (State-cnt s) 960 2 2 0 0 5))\n"
                         "(def render-row ((s State) (lid i64) (idx i64))\n"
                         "  (if (State-show s)\n"
-                        "    (v-text idx (default-style) (fmt-row \"Item \" idx))\n"
+                        "    (v-vstack 1 (default-style) (vec\n"
+                        "      (v-text 10 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (State-title s))\n"
+                        "      (v-text 11 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (fmt-row \"Item \" idx))))\n"
                         "    (v-text idx (default-style) \"Off\")))\n"))
          (dash-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src dash-src (nc/make-kotlinemitopts "Dash" "com.w3.dash" t nil 2 63))))
          (dash-ui (find-kt-content dash-kt "DashUi.kt"))
@@ -4535,6 +4577,9 @@
                         (cat "package com.w3.dash\n"
                              "annotation class Composable\n"
                              "fun <T> remember(c: () -> T): T = c()\n"
+                             "enum class LayoutDirection { Ltr, Rtl }\n"
+                             "object LocalLayoutDirection { infix fun provides(d: LayoutDirection) = d }\n"
+                             "fun CompositionLocalProvider(v: Any, content: () -> Unit) { content() }\n"
                              "val Int.dp: Float get() = this.toFloat()\n"
                              "val Int.sp: Float get() = this.toFloat()\n"
                              "object Modifier { fun fillMaxSize() = this; fun fillMaxWidth() = this; fun height(v: Float) = this; fun width(v: Float) = this }\n"
@@ -4548,7 +4593,7 @@
                              "  check(DashKernel.DEFAULT_UPDATE === DashKernel.DEFAULT_UPDATE)\n"
                              "  check(DashKernel.directStr(0) == DashKernel.STR_POOL[0].toUtf8String())\n"
                              "  DashDirectView()\n"
-                             "  check(rendered == listOf(\"Dash\", \"Item 1\", \"Item 2\", \"Item 3\")) { \"got=$rendered\" }\n"
+                             "  check(rendered == listOf(\"Dash\", \"Item 1\", \"Dash\", \"Item 2\", \"Dash\", \"Item 3\")) { \"got=$rendered\" }\n"
                              "}\n")))
          (_ (write-file (cat dd "/src/ComposeStubs.kt")
                         (cat "package androidx.compose.foundation.layout\n"
@@ -4571,7 +4616,9 @@
          (_ (write-file (cat dd "/dash_sw.swift")
                         (cat "nonisolated(unsafe) var swOut: [String] = []\n"
                              "public protocol View { associatedtype Body: View; @MainActor var body: Self.Body { get } }\n"
-                             "public struct NeverView: View { public var body: NeverView { self }; public func frame(maxWidth: Double = 0, maxHeight: Double = 0, alignment: Align = .topLeading) -> NeverView { self } }\n"
+                             "public enum LayoutDir { case leftToRight, rightToLeft }\n"
+                             "public struct EnvVals { public var layoutDirection: LayoutDir = .leftToRight }\n"
+                             "public struct NeverView: View { public var body: NeverView { self }; public func frame(maxWidth: Double = 0, minHeight: Double = 0, maxHeight: Double = 0, alignment: Align = .topLeading) -> NeverView { self }; public func environment<V>(_ kp: WritableKeyPath<EnvVals, V>, _ v: V) -> NeverView { self } }\n"
                              "@resultBuilder public struct VB { public static func buildBlock(_ xs: any View...) -> NeverView { NeverView() }; public static func buildEither(first: any View) -> NeverView { NeverView() }; public static func buildEither(second: any View) -> NeverView { NeverView() } }\n"
                              "public enum FontWeight { case ultraLight, thin, light, regular, medium, semibold, bold, heavy, black }\n"
                              "public enum FontStyle { case system(size: Double, weight: FontWeight = .regular) }\n"
@@ -4582,30 +4629,33 @@
                              "public struct Text: View { public init(_ k: LocalizedStringKey) { swOut.append(\"LOCALIZED_BUG\") }; public init(verbatim s: String) { swOut.append(s) }; public func font(_ f: FontStyle) -> Text { self }; public func foregroundStyle(_ c: Color) -> NeverView { NeverView() }; public var body: NeverView { NeverView() } }\n"
                              "public struct Spacer: View { public init() {}; public var body: NeverView { NeverView() } }\n"
                              "public struct EmptyView: View { public init() {}; public var body: NeverView { NeverView() } }\n"
-                             "public struct VStack: View { public init(alignment: Align = .leading, spacing: Double = 0, @VB content: () -> NeverView) { _ = content() }; public var body: NeverView { NeverView() } }\n"
-                             "public struct HStack: View { public init(alignment: Align = .top, spacing: Double = 0, @VB content: () -> NeverView) { _ = content() }; public func frame(maxWidth: Double = 0, alignment: Align = .topLeading) -> NeverView { NeverView() }; public var body: NeverView { NeverView() } }\n"
-                             "public struct ScrollView: View { public init(@VB content: () -> NeverView) { _ = content() }; public func frame(maxWidth: Double = 0, alignment: Align = .topLeading) -> NeverView { NeverView() }; public var body: NeverView { NeverView() } }\n"
+                             "public struct VStack: View { public init(alignment: Align = .leading, spacing: Double = 0, @VB content: () -> NeverView) { _ = content() }; public func frame(maxWidth: Double = 0, maxHeight: Double = 0, alignment: Align = .topLeading) -> NeverView { NeverView() }; public var body: NeverView { NeverView() } }\n"
+                             "public struct ScrollView: View { public init(@VB content: () -> NeverView) { _ = content() }; public var body: NeverView { NeverView() } }\n"
                              "public struct LazyVStack: View { public init(spacing: Double = 0, @VB content: () -> NeverView) { _ = content() }; public var body: NeverView { NeverView() } }\n"
                              "public struct ForEach: View { public init(_ r: Range<Int>, id: KeyPath<Int, Int>, @VB content: (Int) -> NeverView) { for i in r { _ = content(i) } }; public var body: NeverView { NeverView() } }\n"
                              "public struct Group: View { public init(@VB content: () -> NeverView) { _ = content() }; public func frame(maxWidth: Double = 0, minHeight: Double = 0, maxHeight: Double = 0, alignment: Align = .topLeading) -> NeverView { NeverView() }; public var body: NeverView { NeverView() } }\n"
                              (sub dash-sw s-start s-end) "\n"
-                             "@main struct DashSwMain { @MainActor static func main() { _ = DashDirectView().body; precondition(swOut == [\"Dash\", \"Item 1\", \"Item 2\", \"Item 3\"], \"got: \\(swOut)\") } }\n")))
+                             "@main struct DashSwMain { @MainActor static func main() { _ = DashDirectView().body; precondition(swOut == [\"Dash\", \"Item 1\", \"Dash\", \"Item 2\", \"Dash\", \"Item 3\"], \"got: \\(swOut)\") } }\n")))
          (_ (run-ok (list swiftc "-parse-as-library" "-swift-version" "6" "-strict-concurrency=complete" (cat dd "/dash_sw.swift") "-o" (cat dd "/dash_sw_bin")) "swiftc wave3 Dash DirectView"))
          (_ (run-ok (list (cat dd "/dash_sw_bin")) "run wave3 Dash DirectView on Linux"))
-         ;; 3. Wave-3 Round-1 & Round-2 audit seals
+         ;; 3. Wave-3 Round-1 & Round-2/Round-3 audit seals
          (_ (check-w3-r1-audit-seals dd swiftc kotlinc java-bin))
          (_ (check-w3-r2-audit-seals dd swiftc kotlinc java-bin))
-         ;; 4. Fail-closed negative direct-native eligibility tests (15 cases must ALL fall back cleanly!)
+         ;; 4. Fail-closed negative direct-native eligibility tests (21 cases must ALL fall back cleanly!)
          (_ (need (null (dn/aot-compile-swift-direct-eject ap-src (nc/make-swiftemitopts "AlienPic" t nil 2 63)))
                   "wave3 neg: AlienPic interactive must fail closed"))
          (s500 (mk-rep-cat 20 "\"0123456789012345678901234\"" ""))
          (cat64 (mk-rep-cat 64 "(State-s s)" ""))
+         (s1024 (rep-str 32 "0123456789abcdef0123456789abcdef" nil))
+         (s65520 (rep-str 2047 "0123456789abcdef0123456789abcdef" (list "0123456789abcdef")))
+         (streq250 (mk-streq-chain 250 ""))
+         (rcat60 (mk-right-cat 60 "(State-k s)"))
          (neg-cases
            (list
              ;; 0: listId == 0
              "(struct State (n i64))\n(def init () -> State (make-State 5))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-lazy-list 1 (default-style) 0 (State-n s) 640 2 2 0 0 0))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"
-             ;; 1: explicit fixed height 3000 pt (48000 Q4) with 10-pt (160 Q4) rows -> 301 > 256 -> ERR_VIEWPORT_ROWS
-             "(struct State (n i64))\n(def init () -> State (make-State 1000))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-lazy-list 1 (make-style -1 48000 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) 1 (State-n s) 160 2 2 0 0 0))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"
+             ;; 1: non-root explicit fixed height 3000 pt (48000 Q4) with 10-pt (160 Q4) rows -> 301 > 256 -> ERR_VIEWPORT_ROWS
+             "(struct State (n i64))\n(def init () -> State (make-State 1000))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-box 1 (default-style) (vec (v-lazy-list 2 (make-style -1 48000 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) 1 (State-n s) 160 2 2 0 0 0))))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"
              ;; 2: overscan 40 + 40 = 80 > 64
              "(struct State (n i64))\n(def init () -> State (make-State 5))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-lazy-list 1 (default-style) 1 (State-n s) 640 40 40 0 0 0))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"
              ;; 3: negative total
@@ -4615,7 +4665,7 @@
              ;; 5: potential i59 overflow
              "(struct State (n i64))\n(def init () -> State (make-State 288230376151711743))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) (int->str (+ (State-n s) 1))))\n"
              ;; 6: duplicate sibling keys
-             "(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-vstack 1 (default-style) (vec (v-text 9 (default-style) \"a\") (v-text 9 (default-style) \"b\"))))\n"
+             "(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-box 1 (default-style) (vec (v-text 9 (default-style) \"a\") (v-text 9 (default-style) \"b\"))))\n"
              ;; 7: recursive helper
              "(struct State (n i64))\n(def- rec ((x i64)) -> i64 (if (= x 0) 0 (rec (- x 1))))\n(def init () -> State (make-State (rec 3)))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) (int->str (State-n s))))\n"
              ;; 8: canonical non-default alignItems=1 (CENTER at slot 14)
@@ -4628,8 +4678,20 @@
              "(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-hstack 1 (default-style) (vec (v-vstack 2 (default-style) (vec (v-text 3 (default-style) \"a\") (v-text 4 (default-style) \"bbbb\"))) (v-text 5 (default-style) \"R\"))))\n"
              ;; 12: auto-sized ZStack(al=3) with children inside VStack (cross-stretch requires 2-pass layout)
              "(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-vstack 1 (default-style) (vec (v-zstack 2 (default-style) (vec (v-text 3 (default-style) \"a\"))))))\n"
-             ;; 13: canonical per-turn work budget exhaustion (> 400k cumulative str-cat bytes -> AlienTrap(-5))
-             (cat "(struct State (s str))\n(def init () -> State (make-State " s500 "))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-vstack 1 (default-style) (vec (v-text 2 (default-style) " cat64 ") (v-text 3 (default-style) " cat64 ") (v-text 4 (default-style) " cat64 ") (v-text 5 (default-style) " cat64 "))))\n")))
+             ;; 13: canonical per-turn work/arena budget exhaustion via repeated str-cat
+             (cat "(struct State (s str))\n(def init () -> State (make-State " s500 "))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-box 1 (default-style) (vec (v-text 2 (default-style) " cat64 ") (v-text 3 (default-style) " cat64 ") (v-text 4 (default-style) " cat64 ") (v-text 5 (default-style) " cat64 "))))\n")
+             ;; 14 (Opus M1 / Sol H1b): fixed-height root v-lazy-list (C ignores root explicit w/h -> ERR_VIEWPORT_ROWS)
+             "(struct State (n i64))\n(def init () -> State (make-State 1000))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-lazy-list 1 (make-style -1 4080 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) 1 (State-n s) 16 0 0 0 0 0))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"
+             ;; 15 (Opus M2 / Sol M3): non-root auto-height v-lazy-list inside v-vstack (C commits height 0 and 0 rows)
+             "(struct State (n i64))\n(def init () -> State (make-State 5))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-vstack 1 (default-style) (vec (v-lazy-list 2 (default-style) 1 (State-n s) 640 0 0 0 0 0))))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"
+             ;; 16 (Opus M3): multi-child v-hstack with auto-width children (C flex-shrink=1 diverges from Compose Row)
+             "(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-hstack 1 (default-style) (vec (v-text 2 (default-style) \"long title\") (v-text 3 (default-style) \"R\"))))\n"
+             ;; 17 (Opus M3): multi-child v-vstack with auto-height children (C flex-shrink=1 diverges from Compose Column)
+             "(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-vstack 1 (default-style) (vec (v-text 2 (default-style) \"top\") (v-text 3 (default-style) \"bot\"))))\n"
+             ;; 18 (Sol H2a): 250 str-eq comparisons of 65,520-byte literal against "" -> AM_ERR_FUEL via left-operand work (0 arena alloc)
+             (cat "(struct State (s str))\n(def init () -> State (make-State \"" s65520 "\"))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) (if " streq250 " \"bad\" \"ok\")))\n")
+             ;; 19 (Sol H2b): 3-row right-nested str-cat exhausting C frame arena before flattening
+             (cat "(struct State (k str))\n(def init () -> State (make-State \"" s1024 "\"))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-lazy-list 1 (default-style) 1 3 640 0 0 0 0 0))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) " rcat60 "))\n")))
          (_ (check-w3-neg-cases neg-cases 0)))
     0))
 
