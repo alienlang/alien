@@ -561,34 +561,58 @@
 ;; Earliest of two `string-find` results (-1 = absent).
 (def- xa-dw-min-pos (a b)
   (cond ((fx< a 0) b) ((fx< b 0) a) ((fx< a b) a) (t b)))
-;; Record every runtime definition site of runtime source `s` from byte `i` as `(name . offset)` entries: Alien-S
-;; v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), target-matching ASM labels
-;; (`(label "NAME"` on x86-64; indented `(list 'lbl "NAME"` and `(cons '(lbl "NAME"` on AArch64), Typed Alien-S
-;; definitions (`(def rt_NAME`) and embedded standard library functions (`(defun NAME` / `(defun-local NAME`).
-(def- xa-dw-rt-entries (s i n a64 acc)
-  (let* ((r (string-find s "routine \"" i))
-         (l (if a64 -1 (string-find s "(label \"" i)))
-         (a (if a64 (string-find s "\n    (list 'lbl \"" i) -1))
-         (c (if a64 (string-find s "(cons '(lbl \"" i) -1))
-         (d (string-find s "(def rt_" i))
-         (u (string-find s "(defun " i))
-         (k (string-find s "(defun-local " i))
-         (j (xa-dw-min-pos (xa-dw-min-pos (xa-dw-min-pos r l) (xa-dw-min-pos a c))
-                           (xa-dw-min-pos d (xa-dw-min-pos u k)))))
+;; Refresh a cached `string-find` offset only when `0 <= pos < i` (`-1` stays absent; `pos >= i` stays valid),
+;; keeping runtime source scanning strictly O(N) instead of O(entries * N).
+(def- xa-dw-next-pos (pos s pat i)
+  (if (or (fx< pos 0) (fx>= pos i)) pos (string-find s pat i)))
+;; Cached-cursor loop for `xa-dw-rt-entries`: advances only needles whose cached position fell behind `i`.
+(def- xa-dw-rt-entries-c (s i n a64 r l a c p d u k acc)
+  (let* ((r1 (xa-dw-next-pos r s "routine \"" i))
+         (l1 (if a64 -1 (xa-dw-next-pos l s "(label \"" i)))
+         (a1 (if a64 (xa-dw-next-pos a s "\n    (list 'lbl \"" i) -1))
+         (c1 (if a64 (xa-dw-next-pos c s "(cons '(lbl \"" i) -1))
+         (p1 (if a64 (xa-dw-next-pos p s "(lbl \\\"" i) -1))
+         (d1 (xa-dw-next-pos d s "(def rt_" i))
+         (u1 (xa-dw-next-pos u s "(defun " i))
+         (k1 (xa-dw-next-pos k s "(defun-local " i))
+         (j (xa-dw-min-pos (xa-dw-min-pos (xa-dw-min-pos r1 l1) (xa-dw-min-pos (xa-dw-min-pos a1 c1) p1))
+                           (xa-dw-min-pos d1 (xa-dw-min-pos u1 k1)))))
     (cond
       ((fx< j 0) (reverse acc))
-      ((or (fx= j d) (fx= j u) (fx= j k))
-       (let* ((b (fx+ j (cond ((fx= j d) 5) ((fx= j u) 7) (t 13))))
+      ((or (fx= j d1) (fx= j u1) (fx= j k1))
+       (let* ((b (fx+ j (cond ((fx= j d1) 5) ((fx= j u1) 7) (t 13))))
               (e (if (fx< b n) (xa-std-scan-atom s (fx+ b 1) n) b)))
-         (xa-dw-rt-entries s e n a64
+         (xa-dw-rt-entries-c s e n a64 r1 l1 a1 c1 p1 d1 u1 k1
            (if (or (fx>= b n) (xa-std-is-delim (char-code-at s b))) acc (cons (cons (substring s b e) j) acc)))))
+      ((fx= j p1)
+       (let* ((q (fx+ j 7))
+              (e (string-find s "\\\"" q)))
+         (if (fx< e 0)
+           (reverse acc)
+           (xa-dw-rt-entries-c s (fx+ e 2) n a64 r1 l1 a1 c1 p1 d1 u1 k1 (cons (cons (substring s q e) j) acc)))))
       (t
        (let* ((q (fx+ (string-find s "\"" j) 1))
               (e (string-find s "\"" q))
-              (off (if (fx= j a) (fx+ j 1) j)))
+              (off (if (fx= j a1) (fx+ j 1) j)))
          (if (fx< e 0)
            (reverse acc)
-           (xa-dw-rt-entries s (fx+ e 1) n a64 (cons (cons (substring s q e) off) acc))))))))
+           (xa-dw-rt-entries-c s (fx+ e 1) n a64 r1 l1 a1 c1 p1 d1 u1 k1
+             (cons (cons (substring s q e) off) acc))))))))
+;; Record every runtime definition site of runtime source `s` from byte `i` as `(name . offset)` entries: Alien-S
+;; v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), target-matching ASM labels
+;; (`(label "NAME"` on x86-64; indented `(list 'lbl "NAME"`, `(cons '(lbl "NAME"`, and `(xa-std-parse-lisp "(lbl \"NAME\"..."`)`
+;; on AArch64), Typed Alien-S definitions (`(def rt_NAME`) and embedded standard library functions (`(defun NAME` / `(defun-local NAME`).
+(def- xa-dw-rt-entries (s i n a64 acc)
+  (xa-dw-rt-entries-c s i n a64
+    (string-find s "routine \"" i)
+    (if a64 -1 (string-find s "(label \"" i))
+    (if a64 (string-find s "\n    (list 'lbl \"" i) -1)
+    (if a64 (string-find s "(cons '(lbl \"" i) -1)
+    (if a64 (string-find s "(lbl \\\"" i) -1)
+    (string-find s "(def rt_" i)
+    (string-find s "(defun " i)
+    (string-find s "(defun-local " i)
+    acc))
 ;; Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` for target `a64`
 ;; (a later definition of a name replaces an earlier one, as `xa-dw-lines-map` adds them).
 (def- xa-dw-scan-rt-source (s file m a64)
