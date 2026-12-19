@@ -908,113 +908,6 @@
                (if (not (fx= (fxand ma 64) 0)) 2 0))))
       (_ 0)))
 
-  ;; Budgeted O(1) structural equality for `IExpr` (`rem` counts remaining node visits; returns new `rem >= 0` on match, `-1` on mismatch/exhaustion).
-  (def- iexpr-budget-eq ((rem i64) (a ir/IExpr) (b ir/IExpr)) -> i64
-    (if (fx<= rem 0) -1
-      (let ((r1 (fx- rem 1)))
-        (match a
-          ((ir/IConst c1) (match b ((ir/IConst c2) (if (fx= c1 c2) r1 -1)) (_ -1)))
-          ((ir/IVar v1) (match b ((ir/IVar v2) (if (equal v1 v2) r1 -1)) (_ -1)))
-          ((ir/IAdd x1 y1)
-           (match b
-             ((ir/IAdd x2 y2)
-              (let ((r2 (iexpr-budget-eq r1 x1 x2))) (if (fx< r2 0) -1 (iexpr-budget-eq r2 y1 y2))))
-             (_ -1)))
-          ((ir/IMulc k1 x1)
-           (match b ((ir/IMulc k2 x2) (if (fx= k1 k2) (iexpr-budget-eq r1 x1 x2) -1)) (_ -1)))
-          ((ir/IMask m1 x1)
-           (match b ((ir/IMask m2 x2) (if (fx= m1 m2) (iexpr-budget-eq r1 x1 x2) -1)) (_ -1)))
-          (_ -1)))))
-
-  ;; Budgeted O(1) bit-exact equality for `Expr` (`rem` caps total node visits across the entire comparison, strictly O(1)).
-  (def- expr-budget-bit-eq ((rem i64) (a ir/Expr) (b ir/Expr)) -> i64
-    (if (fx<= rem 0) -1
-      (let ((r1 (fx- rem 1)))
-        (match a
-          ((ir/XVar s1) (match b ((ir/XVar s2) (if (equal s1 s2) r1 -1)) (_ -1)))
-          ((ir/XF32 u1)
-           (match b ((ir/XF32 u2) (if (fx= (fxand u1 4294967295) (fxand u2 4294967295)) r1 -1)) (_ -1)))
-          ((ir/XF64 v1) (match b ((ir/XF64 v2) (if (= (f64->bits v1) (f64->bits v2)) r1 -1)) (_ -1)))
-          ((ir/XInt t1 v1) (match b ((ir/XInt t2 v2) (if (and (equal t1 t2) (= v1 v2)) r1 -1)) (_ -1)))
-          ((ir/XIn p1) (match b ((ir/XIn p2) (if (fx= p1 p2) r1 -1)) (_ -1)))
-          ((ir/XIdx i1) (match b ((ir/XIdx i2) (iexpr-budget-eq r1 i1 i2)) (_ -1)))
-          ((ir/XBlockIn p1 j1) (match b ((ir/XBlockIn p2 j2) (if (fx= p1 p2) (iexpr-budget-eq r1 j1 j2) -1)) (_ -1)))
-          ((ir/XLoad t1 rn1 i1)
-           (match b ((ir/XLoad t2 rn2 i2) (if (and (equal t1 t2) (equal rn1 rn2)) (iexpr-budget-eq r1 i1 i2) -1)) (_ -1)))
-          ((ir/XDelayRead l1 i1)
-           (match b ((ir/XDelayRead l2 i2) (if (equal l1 l2) (expr-budget-bit-eq r1 i1 i2) -1)) (_ -1)))
-          ((ir/XSplat t1 x1)
-           (match b ((ir/XSplat t2 x2) (if (equal t1 t2) (expr-budget-bit-eq r1 x1 x2) -1)) (_ -1)))
-          ((ir/XExtract t1 l1 x1)
-           (match b ((ir/XExtract t2 l2 x2) (if (and (equal t1 t2) (fx= l1 l2)) (expr-budget-bit-eq r1 x1 x2) -1)) (_ -1)))
-          ((ir/XInsert t1 l1 x1 v1)
-           (match b
-             ((ir/XInsert t2 l2 x2 v2)
-              (if (not (and (equal t1 t2) (fx= l1 l2))) -1
-                (let ((r2 (expr-budget-bit-eq r1 x1 x2))) (if (fx< r2 0) -1 (expr-budget-bit-eq r2 v1 v2)))))
-             (_ -1)))
-          ((ir/XHadd t1 x1)
-           (match b ((ir/XHadd t2 x2) (if (equal t1 t2) (expr-budget-bit-eq r1 x1 x2) -1)) (_ -1)))
-          ((ir/XGuard t1 x1 y1)
-           (match b
-             ((ir/XGuard t2 x2 y2)
-              (if (not (equal t1 t2)) -1
-                (let ((r2 (expr-budget-bit-eq r1 x1 x2))) (if (fx< r2 0) -1 (expr-budget-bit-eq r2 y1 y2)))))
-             (_ -1)))
-          ((ir/XCvt o1 f1 t1 x1)
-           (match b
-             ((ir/XCvt o2 f2 t2 x2) (if (and (equal o1 o2) (equal f1 f2) (equal t1 t2)) (expr-budget-bit-eq r1 x1 x2) -1))
-             (_ -1)))
-          ((ir/XFUn o1 t1 x1)
-           (match b ((ir/XFUn o2 t2 x2) (if (and (equal o1 o2) (equal t1 t2)) (expr-budget-bit-eq r1 x1 x2) -1)) (_ -1)))
-          ((ir/XIUn o1 t1 x1)
-           (match b ((ir/XIUn o2 t2 x2) (if (and (equal o1 o2) (equal t1 t2)) (expr-budget-bit-eq r1 x1 x2) -1)) (_ -1)))
-          ((ir/XFBin o1 t1 x1 y1)
-           (match b
-             ((ir/XFBin o2 t2 x2 y2)
-              (if (not (and (equal o1 o2) (equal t1 t2))) -1
-                (let ((r2 (expr-budget-bit-eq r1 x1 x2))) (if (fx< r2 0) -1 (expr-budget-bit-eq r2 y1 y2)))))
-             (_ -1)))
-          ((ir/XIBin o1 t1 x1 y1)
-           (match b
-             ((ir/XIBin o2 t2 x2 y2)
-              (if (not (and (equal o1 o2) (equal t1 t2))) -1
-                (let ((r2 (expr-budget-bit-eq r1 x1 x2))) (if (fx< r2 0) -1 (expr-budget-bit-eq r2 y1 y2)))))
-             (_ -1)))
-          ((ir/XFCmp o1 t1 x1 y1)
-           (match b
-             ((ir/XFCmp o2 t2 x2 y2)
-              (if (not (and (equal o1 o2) (equal t1 t2))) -1
-                (let ((r2 (expr-budget-bit-eq r1 x1 x2))) (if (fx< r2 0) -1 (expr-budget-bit-eq r2 y1 y2)))))
-             (_ -1)))
-          ((ir/XICmp o1 t1 x1 y1)
-           (match b
-             ((ir/XICmp o2 t2 x2 y2)
-              (if (not (and (equal o1 o2) (equal t1 t2))) -1
-                (let ((r2 (expr-budget-bit-eq r1 x1 x2))) (if (fx< r2 0) -1 (expr-budget-bit-eq r2 y1 y2)))))
-             (_ -1)))
-          ((ir/XSelect t1 m1 x1 y1)
-           (match b
-             ((ir/XSelect t2 m2 x2 y2)
-              (if (not (equal t1 t2)) -1
-                (let ((r2 (expr-budget-bit-eq r1 m1 m2)))
-                  (if (fx< r2 0) -1
-                    (let ((r3 (expr-budget-bit-eq r2 x1 x2))) (if (fx< r3 0) -1 (expr-budget-bit-eq r3 y1 y2)))))))
-             (_ -1)))
-          ((ir/XFma t1 x1 y1 z1)
-           (match b
-             ((ir/XFma t2 x2 y2 z2)
-              (if (not (equal t1 t2)) -1
-                (let ((r2 (expr-budget-bit-eq r1 x1 x2)))
-                  (if (fx< r2 0) -1
-                    (let ((r3 (expr-budget-bit-eq r2 y1 y2))) (if (fx< r3 0) -1 (expr-budget-bit-eq r3 z1 z2)))))))
-             (_ -1)))
-          (_ -1)))))
-
-  ;; O(1) bounded-work bit-exact equality wrapper (at most 64 total AST nodes visited, keeping `expr-facts-mask` strictly O(|e|)).
-  (def- expr-o1-bit-eq-p ((a ir/Expr) (b ir/Expr)) -> bool
-    (fx>= (expr-budget-bit-eq 64 a b) 0))
-
   ;; Single-pass bitmask for `i32` exponent-range facts (`1` = trunc `[-125,125]`, `2` = trunc `[-125,0]`,
   ;; `4` = floor-or-trunc `[-126,125]`, `8` = floor-or-trunc `[-126,0]`). Visits any child `CvtFI32` at most once.
   (def- i32-e125-mask ((nn (map str bool)) (e ir/Expr)) -> i64
@@ -1041,7 +934,7 @@
        (let ((tm (i32-e125-trunc-mask nn e)))
          (fxor tm (fxshl tm 2))))
       ((ir/XSelect (ir/TI32) _ (ir/XIBin (ir/ISubW) (ir/TI32) a (ir/XInt (ir/TI32) 1)) b)
-       (if (expr-o1-bit-eq-p a b) (fxshl (i32-e125-trunc-mask nn a) 2) 0))
+       (if (ec/expr-o1-bit-eq-p a b) (fxshl (i32-e125-trunc-mask nn a) 2) 0))
       (_ 0)))
 
   ;; Single-pass bitmask for `((kf + 127) << 23)` exponent shifts: returns `i32-e125-mask` of `kf` (or `0`).
@@ -1157,7 +1050,7 @@
                                 (match b
                                   ((ir/XFBin (ir/FPmax) bty x y)
                                    (and (equal bty ty) (not (fx= (fxand mb 1) 0))
-                                        (or (expr-o1-bit-eq-p x a) (expr-o1-bit-eq-p y a))))
+                                        (or (ec/expr-o1-bit-eq-p x a) (ec/expr-o1-bit-eq-p y a))))
                                   (_ nil)))))
                 (s12-div (and (not (fx= (fxand ma 16) 0)) ge1-b)))
            (facts-close (fxor (if u-div 128 0) (if s12-div 16 0)))))
@@ -1241,7 +1134,7 @@
               (is-dn (and (ir/ty-float-p ty)
                           (match m
                             ((ir/XFCmp (ir/FEq) mty x1 x2)
-                             (and (equal mty ty) (expr-o1-bit-eq-p x1 x2) (expr-o1-bit-eq-p x1 a)))
+                             (and (equal mty ty) (ec/expr-o1-bit-eq-p x1 x2) (ec/expr-o1-bit-eq-p x1 a)))
                             (_ nil)))))
          (if is-dn
            (fxand mb 1)
@@ -1252,7 +1145,7 @@
                             (and (equal cty ty) (or (equal cmp (ir/FLt)) (equal cmp (ir/FLe)))
                                  (match a
                                    ((ir/XFBin (ir/FDiv) dty d1 d2)
-                                    (and (equal dty ty) (expr-o1-bit-eq-p c1 d1) (expr-o1-bit-eq-p c2 d2)))
+                                    (and (equal dty ty) (ec/expr-o1-bit-eq-p c1 d1) (ec/expr-o1-bit-eq-p c2 d2)))
                                    (_ nil))))
                            (_ nil)))))
              (if div-hit
