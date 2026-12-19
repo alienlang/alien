@@ -75,6 +75,18 @@
 (def xcl-shim-ops-map () -> map
   (xav-list-fold (lambda ((m map) row) -> map (put m (car row) row)) (map) (xcl-shim-ops)))
 
+;; Build single-source-of-truth HAMT map `rt-zc-sym -> op-row` directly from `xcl-shim-ops` (38 allowlisted kernels).
+(def xcl-shim-rt-map () -> map
+  (xav-list-fold (lambda ((m map) row) -> map (put m (cadr row) row)) (map) (xcl-shim-ops)))
+
+;; True when shim policy row `row` describes a dynamically discovered guarded/reordered zero-copy crypto fast shim.
+(def xcl-shim-row-guarded-p (row) -> bool
+  (and (pairp row) (fx>= (xav-list-len row) 6) (eq (nth 5 row) 'guarded)))
+
+;; True when shim policy `pol` is a guarded/reordered zero-copy crypto fast shim (`pk == 5` with `'guarded` row).
+(def xcl-shim-guarded-p (pol) -> bool
+  (and (vecp pol) (fx= (at pol 0) 5) (fx> (len pol) 2) (xcl-shim-row-guarded-p (at pol 2))))
+
 ;; Linear fallback lookup for an entry in `xcl-shim-ops` by base C symbol name.
 (def- xcl-shim-op-find-in (rows (base str))
   (cond ((null rows) nil) ((equal (caar rows) base) (car rows)) (t (xcl-shim-op-find-in (cdr rows) base))))
@@ -464,7 +476,7 @@
        (if (null row) nil (vec 5 0 row))))
     ((and (fx> (len name) 11) (equal (sub name 0 11) "xa_lf_slow_"))
      (let ((row (xcl-shim-op-lookup (sub name 11 (len name)) smap)))
-       (if (null row) nil (vec 6 0 row))))
+       (if (or (null row) (xcl-shim-row-guarded-p row)) nil (vec 6 0 row))))
     (t
      (let ((row (xcl-shim-op-lookup name smap)))
        (if (null row) nil (vec 4 0 row))))))
@@ -499,6 +511,1082 @@
 ;; Tag `GLOBAL` with catch-handler instruction index `ci` (`ci >= 0`).
 (def xcl-global-with-ci ((ci i64)) -> i64 (fx+ 27 (fx* 64 (fx+ ci 1))))
 
+;; True when `ks` is the singleton register list `(list r)`.
+(def- xcl-sl-r1-p (ks (r i64)) -> bool (and (pairp ks) (null (cdr ks)) (fx= (car ks) r)))
+
+;; True when `ks` is `(list r)` or `(list r 80)` (register plus x86-64 flags destination).
+(def- xcl-sl-rf-p (ks (r i64)) -> bool
+  (and (pairp ks) (fx= (car ks) r)
+       (or (null (cdr ks)) (and (pairp (cdr ks)) (null (cddr ks)) (fx= (cadr ks) 80)))))
+
+;; True when decoded instruction `ins` has exact memory operand `(vec base -1 disp w dir *)`.
+(def- xcl-sl-mem-p (ins (base i64) (disp i64) (w i64) (dir i64)) -> bool
+  (let ((m (at ins 4)))
+    (and (not (null m)) (fx= (at m 0) base) (fx= (at m 1) -1)
+         (fx= (at m 2) disp) (fx= (at m 3) w) (fx= (at m 4) dir))))
+
+;; True when decoded `ins` is a direct `call`/`bl` (`op == 18`) whose resolved symbol equals `want`.
+(def- xcl-sl-call-p (ins asym (want str)) -> bool
+  (and (fx= (at ins 1) 18) (not (null asym))
+       (let ((nm (get asym (at ins 5)))) (and (stringp nm) (equal nm want)))))
+
+;; True when symbol name `nm` is an internal runtime/trampoline/boxing helper (never a valid slow-shim terminal callee).
+(def- xcl-sl-helper-nm-p ((nm str)) -> bool
+  (let ((n (len nm)))
+    (or (and (fx>= n 7) (equal (sub nm 0 7) "rt_lib_"))
+        (and (fx>= n 7) (equal (sub nm 0 7) "rt_ffi_"))
+        (and (fx>= n 6) (equal (sub nm 0 6) "rt_zc_"))
+        (and (fx>= n 5) (equal (sub nm 0 5) "__xa_"))
+        (and (fx>= n 6) (equal (sub nm 0 6) "xa_lf_")))))
+
+;; True when decoded `ins` is a direct `call`/`bl` (`op == 18`) to a defined non-helper `STT_FUNC` symbol in `syms`.
+(def- xcl-sl-user-call-p (ins asym syms) -> bool
+  (and (fx= (at ins 1) 18) (not (null asym))
+       (let ((nm (get asym (at ins 5))))
+         (and (stringp nm) (not (xcl-sl-helper-nm-p nm)) (vecp (get syms nm))))))
+
+;; True when decoded `ins` is an x86-64 TCB 8-byte load (`%gs:disp` or `disp(%r15)`) into register `dst`.
+(def- xcl-sl-x64-tcb-ld-p (ins (is-r15 bool) (disp i64) (dst i64)) -> bool
+  (if is-r15
+    (and (fx= (at ins 1) 1) (xcl-sl-r1-p (at ins 2) dst) (xcl-sl-mem-p ins 15 disp 8 1))
+    (and (fx= (at ins 1) 20) (xcl-sl-r1-p (at ins 2) dst) (xcl-sl-mem-p ins -1 disp 8 1))))
+
+;; True when decoded `ins` is an x86-64 TCB 8-byte store (`%gs:disp` or `disp(%r15)`) from `src` (`>= 0`) or imm `iv`.
+(def- xcl-sl-x64-tcb-st-p (ins (is-r15 bool) (disp i64) (src i64) (iv i64)) -> bool
+  (if is-r15
+    (if (fx>= src 0)
+      (and (fx= (at ins 1) 1) (xcl-sl-r1-p (at ins 3) src) (xcl-sl-mem-p ins 15 disp 8 2))
+      (and (fx= (at ins 1) 2) (null (at ins 3)) (fx= (at ins 9) iv) (xcl-sl-mem-p ins 15 disp 8 2)))
+    (and (fx= (at ins 1) 20) (xcl-sl-mem-p ins -1 disp 8 2)
+         (if (fx>= src 0) (xcl-sl-r1-p (at ins 3) src) (and (null (at ins 3)) (fx= (at ins 9) iv))))))
+
+;; SysV x86-64 C-ABI integer argument register key for slot `i` (`0..5`: `rdi, rsi, rdx, rcx, r8, r9`).
+(def- xcl-sl-x64-argreg ((i i64)) -> i64
+  (case i (0 7) (1 6) (2 2) (3 1) (4 8) (t 9)))
+
+;; Verify `k` consecutive decoded x86-64 argument-register saves `mov argreg[k], (8*k)(%rsp)` from `im[idx..]`.
+(def- xcl-sl-x64-saves (im (idx i64) (ni i64) (k i64))
+  (if (or (fx>= k 6) (fx>= idx ni))
+    (cons k idx)
+    (let ((ins (get im idx)))
+      (if (and (fx= (at ins 1) 1) (xcl-sl-r1-p (at ins 3) (xcl-sl-x64-argreg k))
+               (xcl-sl-mem-p ins 4 (fx* k 8) 8 2))
+        (xcl-sl-x64-saves im (fx+ idx 1) ni (fx+ k 1))
+        (cons k idx)))))
+
+;; Verify exact `n` consecutive decoded x86-64 GC-slot nil inits `movq $0x7, -(8*(j+2))(%rbp)` from `im[idx..]`.
+(def- xcl-sl-x64-nils (im (idx i64) (ni i64) (j i64) (n i64)) -> i64
+  (cond
+    ((fx>= j n)
+     (if (and (fx< idx ni)
+              (let ((ins (get im idx)))
+                (and (fx= (at ins 1) 2) (fx= (at ins 9) 7)
+                     (xcl-sl-mem-p ins 5 (fx- -16 (fx* n 8)) 8 2))))
+       -1 idx))
+    ((fx>= idx ni) -1)
+    (t
+     (let ((ins (get im idx)))
+       (if (and (fx= (at ins 1) 2) (fx= (at ins 9) 7)
+                (xcl-sl-mem-p ins 5 (fx- -16 (fx* j 8)) 8 2))
+         (xcl-sl-x64-nils im (fx+ idx 1) ni (fx+ j 1) n)
+         -1)))))
+
+;; Verify decoded x86-64 `gs` (12 insns) or `r15` (5 insns) post-`rt_lib_enter` setup at `im[idx..]`, returning
+;; `(cons is-r15 next-idx)` or `(cons nil -1)`.
+(def- xcl-sl-x64-tc-setup (im (idx i64) (ni i64) (addr i64))
+  (cond
+    ((and (fx<= (fx+ idx 5) ni)
+          (let ((i0 (get im idx)) (i1 (get im (fx+ idx 1))) (i2 (get im (fx+ idx 2)))
+                (i3 (get im (fx+ idx 3))) (i4 (get im (fx+ idx 4))))
+            (and (fx= (at i0 1) 1) (xcl-sl-r1-p (at i0 2) 15) (xcl-sl-r1-p (at i0 3) 0) (null (at i0 4))
+                 (fx= (at i1 1) 1) (xcl-sl-r1-p (at i1 2) 12) (xcl-sl-mem-p i1 15 70016 8 1)
+                 (fx= (at i2 1) 1) (xcl-sl-r1-p (at i2 2) 13) (xcl-sl-mem-p i2 15 70024 8 1)
+                 (fx= (at i3 1) 2) (xcl-sl-r1-p (at i3 2) 3) (fx= (at i3 9) 7)
+                 (fx= (at i4 1) 2) (xcl-sl-r1-p (at i4 2) 14) (fx= (at i4 9) 7))))
+     (cons t (fx+ idx 5)))
+    ((and (fx<= (fx+ idx 12) ni)
+          (let ((i0 (get im idx)) (i1 (get im (fx+ idx 1))) (i2 (get im (fx+ idx 2)))
+                (i3 (get im (fx+ idx 3))) (i4 (get im (fx+ idx 4))) (i5 (get im (fx+ idx 5)))
+                (i6 (get im (fx+ idx 6))) (i7 (get im (fx+ idx 7))) (i8 (get im (fx+ idx 8)))
+                (i9 (get im (fx+ idx 9))) (i10 (get im (fx+ idx 10))) (i11 (get im (fx+ idx 11))))
+            (and (fx= (at i0 1) 1) (xcl-sl-r1-p (at i0 3) 2) (xcl-sl-mem-p i0 4 112 8 2)
+                 (fx= (at i1 1) 1) (xcl-sl-r1-p (at i1 3) 0) (xcl-sl-mem-p i1 4 120 8 2)
+                 (fx= (at i2 1) 1) (xcl-sl-r1-p (at i2 2) 11) (xcl-sl-mem-p i2 0 70032 8 1)
+                 (fx= (at i3 1) 1) (xcl-sl-r1-p (at i3 3) 11) (xcl-sl-mem-p i3 4 128 8 2)
+                 (fx= (at i4 1) 0) (equal (at i4 6) "cmp")
+                 (fx= (at i5 1) 3) (fx= (at i5 9) 5) (fx= (at i5 5) (fx+ addr (at i7 11)))
+                 (fx= (at i6 1) 1) (xcl-sl-r1-p (at i6 3) 2) (xcl-sl-mem-p i6 0 70032 8 2)
+                 (fx= (at i7 1) 1) (xcl-sl-r1-p (at i7 2) 12) (xcl-sl-mem-p i7 0 70016 8 1)
+                 (fx= (at i8 1) 1) (xcl-sl-r1-p (at i8 2) 13) (xcl-sl-mem-p i8 0 70024 8 1)
+                 (fx= (at i9 1) 2) (xcl-sl-r1-p (at i9 2) 3) (fx= (at i9 9) 7)
+                 (fx= (at i10 1) 2) (xcl-sl-r1-p (at i10 2) 14) (fx= (at i10 9) 7)
+                 (fx= (at i11 1) 2) (xcl-sl-r1-p (at i11 2) 15) (fx= (at i11 9) 7))))
+     (cons nil (fx+ idx 12)))
+    (t (cons nil -1))))
+
+;; True when register key `r` occurs in register list `rs`.
+(def- xcl-sl-has-reg-p (rs (r i64)) -> bool
+  (cond ((null rs) nil) ((fx= (car rs) r) t) (t (xcl-sl-has-reg-p (cdr rs) r))))
+
+;; True when `d` is one of the exact 9 non-catch-head TCB offsets written by `xa-be-x64-tramp-sysv-entry-onto-opt`
+;; (`TCB[208]` catch-head writes are validated separately and restricted strictly to proven in-bounds `%rdx`).
+(def- xcl-sl-x64-tcb-woff-p ((d i64)) -> bool
+  (or (fx= d 200) (fx= d 224) (fx= d 320) (fx= d 344) (fx= d 352)
+      (fx= d 360) (fx= d 63392) (fx= d 70040) (fx= d 70048)))
+
+;; True when `STT_OBJECT` record `obj` (`(vec shndx val)`) matches `(sh, val)` on `ET_REL` or `val` on linked ELF.
+(def- xcl-sl-gate-obj-match-p (obj (et-rel bool) (sh i64) (val i64)) -> bool
+  (and (vecp obj) (if et-rel (and (fx= (at obj 0) sh) (fx= (at obj 1) val)) (fx= (at obj 1) val))))
+
+;; True when decoded x86-64 `ins` at index `i` is a full 64-bit RIP-relative `lea` targeting `rt_lib_err_active`
+;; or `rt_lib_leaf_gate` (exact `.rela.text` `(shndx, off)` on `ET_REL`, or exact virtual address on linked ELF).
+(def- xcl-sl-x64-gate-lea-p (ins (i i64) (addr i64) (et-rel bool) cm gobjs) -> bool
+  (let ((mem (at ins 4)))
+    (and (fx= (at ins 1) 12) (not (null mem)) (fx= (at mem 0) -2) (fx= (at mem 1) -1)
+         (fx= (at mem 3) 8) (not (null gobjs))
+         (let ((ea (get gobjs "rt_lib_err_active")) (lg (get gobjs "rt_lib_leaf_gate")))
+           (if et-rel
+             (let ((tag (get cm i)))
+               (and (pairp tag) (eq (car tag) 'data-pc32) (pairp (cdr tag))
+                    (let ((sh (car (cdr tag))) (off (cdr (cdr tag))))
+                      (or (xcl-sl-gate-obj-match-p ea t sh off)
+                          (xcl-sl-gate-obj-match-p lg t sh off)))))
+             (let ((va (fx+ (fx+ addr (fx+ (at ins 11) (at ins 0))) (at mem 2))))
+               (or (xcl-sl-gate-obj-match-p ea nil 0 va)
+                   (xcl-sl-gate-obj-match-p lg nil 0 va))))))))
+
+;; True when non-branch store `ins` inside the inline x86-64 TCB entry diamond is a plain 8-byte write (`dir == 2`,
+;; `ix == -1`) strictly inside an allowed TCB, frame, `outer-sp+136`, or proven in-bounds catch-record slot.
+(def- xcl-sl-x64-blk-st-ok-p (ins (is-r15 bool) (fbot i64) (ooff i64) (boff i64) (r10 i64) (rdx i64)) -> bool
+  (let* ((op (at ins 1)) (mem (at ins 4)) (b (at mem 0)) (ix (at mem 1))
+         (d (at mem 2)) (w (at mem 3)) (dir (at mem 4)))
+    (and (fx= dir 2) (fx= ix -1) (fx= w 8)
+         (if (fx= op 20)
+           (and (not is-r15) (fx= b -1)
+                (or (xcl-sl-x64-tcb-woff-p d)
+                    (and (fx= d 208) (or (fx= rdx 2) (fx= rdx 4)) (xcl-sl-r1-p (at ins 3) 2))))
+           (or (and is-r15 (fx= b 15)
+                    (or (xcl-sl-x64-tcb-woff-p d)
+                        (and (fx= d 208) (or (fx= rdx 2) (fx= rdx 4)) (fx= op 1) (xcl-sl-r1-p (at ins 3) 2))))
+               (and (fx= b 5) (fx<= d boff) (fx>= d fbot)
+                    (or (fx>= d (fx+ ooff 8)) (fx<= d (fx- ooff 8))))
+               (and (fx= b 10) (fx= d 136) (fx= r10 1))
+               (and (fx= b 2) (or (fx= rdx 2) (fx= rdx 4))
+                    (or (fx= d 0) (fx= d 8) (fx= d 16) (fx= d 24)
+                        (and (fx= rdx 4) (or (fx= d -32) (fx= d -24))))))))))
+
+;; Meet two 6-slot forward-DAG provenance vectors `(vec r10-ok rdx-st rcx-st r11-ok rax-st cmp-tag)` (`nil` = unreachable).
+(def- xcl-sl-dag-join (a b)
+  (cond
+    ((null a) b)
+    ((null b) a)
+    (t (vec (if (fx= (at a 0) (at b 0)) (at a 0) 0)
+            (if (fx= (at a 1) (at b 1)) (at a 1) 0)
+            (if (fx= (at a 2) (at b 2)) (at a 2) 0)
+            (if (fx= (at a 3) (at b 3)) (at a 3) 0)
+            (if (fx= (at a 4) (at b 4)) (at a 4) 0)
+            (if (fx= (at a 5) (at b 5)) (at a 5) 0)))))
+
+;; Verify one non-branch instruction inside the inline x86-64 TCB entry diamond preserves `%rsp`/`%rbp` (and `%r15`
+;; under `is-r15`) plus all saved-arg and `[rbp + ooff]` frame slots, proving exact bounds on every `%gs:`, `%r15`,
+;; `%rbp`, `%r10`, `%rdx`, `TCB[208]`, and `lock xadd` write (with stale `cmp-tag` cleared on any operand/flag write).
+(def- xcl-sl-x64-blk-step (ins (i i64) (addr i64) (et-rel bool) cm gobjs (is-r15 bool) (fbot i64) (ooff i64) (boff i64) st)
+  (let* ((op (at ins 1)) (dsts (at ins 2)) (mem (at ins 4)) (x10 (at ins 10))
+         (r10 (at st 0)) (rdx (at st 1)) (rcx (at st 2))
+         (r11 (at st 3)) (rax (at st 4)) (ct (at st 5)))
+    (cond
+      ((or (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9) (fx= op 10) (fx= op 18) (fx= op 19)) nil)
+      ((and (fx= op 21) (not (and (equal (at ins 6) "lock xadd") (fx= r11 1) (xcl-sl-mem-p ins 11 0 8 0)))) nil)
+      ((or (xcl-sl-has-reg-p dsts 4) (xcl-sl-has-reg-p dsts 5) (and is-r15 (xcl-sl-has-reg-p dsts 15))) nil)
+      ((and (not (null mem)) (not (fx= op 21)) (fx>= (at mem 4) 2)
+            (not (xcl-sl-x64-blk-st-ok-p ins is-r15 fbot ooff boff r10 rdx)))
+       nil)
+      (t
+       (let* ((r10-n (if (xcl-sl-has-reg-p dsts 10) 0 r10))
+              (rdx-n
+                (if (xcl-sl-has-reg-p dsts 2)
+                  (cond
+                    ((xcl-sl-x64-tcb-ld-p ins is-r15 0 2) 1)
+                    ((and is-r15 (fx= op 12) (not (null mem)) (fx= (at mem 0) 15) (fx= (at mem 1) -1)
+                          (fx= (at mem 3) 8) (fx= (at mem 2) 8704))
+                     2)
+                    ((and (fx= rdx 1) (fx= op 11) (xcl-sl-r1-p (at ins 3) 2)
+                          (or (fx= (at ins 9) 8704) (fx= (at ins 9) 66624)))
+                     2)
+                    ((and (fx= rdx 1) (fx= op 11) (xcl-sl-r1-p (at ins 3) 2)
+                          (or (fx= (at ins 9) 8736) (fx= (at ins 9) 66656)))
+                     4)
+                    ((and (fx= rcx 2) (fx= op 12) (not (null mem)) (fx= (at mem 0) 1) (fx= (at mem 1) -1)
+                          (fx= (at mem 3) 8) (fx= (at mem 2) 32))
+                     3)
+                    ((and (fx= rcx 2) (fx= op 12) (not (null mem)) (fx= (at mem 0) 1) (fx= (at mem 1) -1)
+                          (fx= (at mem 3) 8) (fx= (at mem 2) 64))
+                     5)
+                    (t 0))
+                  rdx))
+              (rcx-n (if (xcl-sl-has-reg-p dsts 1) (if (xcl-sl-x64-tcb-ld-p ins is-r15 208 1) 1 0) rcx))
+              (r11-n (if (xcl-sl-has-reg-p dsts 11)
+                       (if (xcl-sl-x64-gate-lea-p ins i addr et-rel cm gobjs) 1 0)
+                       r11))
+              (rax-n (if (xcl-sl-has-reg-p dsts 0)
+                       (cond
+                         ((xcl-sl-x64-tcb-ld-p ins is-r15 0 0) 1)
+                         ((and (fx= rax 1) (fx= op 11) (xcl-sl-r1-p (at ins 3) 0) (fx= (at ins 9) 63392)) 2)
+                         ((and (fx= rax 1) (fx= op 11) (xcl-sl-r1-p (at ins 3) 0) (fx= (at ins 9) 69632)) 3)
+                         (t 0))
+                       rax))
+              (ct-n (if (or (xcl-sl-has-reg-p dsts 80) (xcl-sl-has-reg-p dsts 0)
+                            (xcl-sl-has-reg-p dsts 1) (xcl-sl-has-reg-p dsts 2))
+                      (cond
+                        ((and (fx= op 0) (equal (at ins 6) "cmp") (null mem) (vecp x10)
+                              (fx= (at x10 0) 1) (fx= (at x10 1) -1) (fx= (at x10 2) 0) (fx= rcx 1))
+                         1)
+                        ((and (fx= op 0) (equal (at ins 6) "cmp") (null mem) (vecp x10)
+                              (fx= (at x10 0) 2) (fx= (at x10 1) 0) (fx= (at x10 2) 0)
+                              (or (fx= rdx 3) (fx= rdx 5)) (fx= rax 2))
+                         2)
+                        ((and (fx= op 0) (equal (at ins 6) "cmp") (null mem) (vecp x10)
+                              (fx= (at x10 0) 2) (fx= (at x10 1) 0) (fx= (at x10 2) 0)
+                              (or (fx= rdx 6) (fx= rdx 7)) (fx= rax 3))
+                         3)
+                        ((and (fx= op 0) (equal (at ins 6) "cmp") (null mem) (vecp x10)
+                              (fx= (at x10 0) 1) (fx= (at x10 1) 0) (fx= (at x10 2) 0)
+                              (fx= rcx 2) (fx= rdx 5) (fx= rax 2))
+                         4)
+                        (t 0))
+                      ct)))
+         (vec r10-n rdx-n rcx-n r11-n rax-n ct-n))))))
+
+;; Verify decoded instruction range `im[i..stop)` in the inline x86-64 TCB entry diamond: forward-DAG dataflow proves
+;; every reachable path preserves `%rsp`/`%rbp`/`%r15` and all saved-arg / `[rbp + ooff]` frame slots, enforces exact
+;; region bounds on `%gs:`/`%r15`/`%rbp`/`%r10`/`%rdx`/`TCB[208]`/`lock xadd` stores (closing the `[63392..66624)` gap
+;; and binding `lock xadd` to `rt_lib_err_active`/`rt_lib_leaf_gate`), and targets only strictly-forward `om` indices.
+(def- xcl-sl-x64-blk-ok-p (im om (i i64) (stop i64) (hi-idx i64) (addr i64) (end i64) (et-rel bool) cm gobjs (is-r15 bool) (fbot i64) (ooff i64) (boff i64) asym st jmap) -> bool
+  (if (fx>= i stop)
+    t
+    (let ((cur (xcl-sl-dag-join st (get jmap i))))
+      (if (null cur)
+        nil
+        (let* ((ins (get im i)) (op (at ins 1)))
+          (if (or (fx= op 3) (fx= op 4) (fx= op 5))
+            (let* ((tgt (at ins 5)) (cls (at ins 9)) (ct (at cur 5)) (rdx (at cur 1))
+                   (ti (get om (fx- tgt addr)))
+                   (in-dag (and (fixnump ti) (fx> ti i) (fx<= ti hi-idx)))
+                   (trap-ok (and (fx= op 3) (or (fx< tgt addr) (fx>= tgt end)) (not (null asym))
+                                 (let ((nm (get asym tgt))) (and (stringp nm) (equal nm "rt_err_catch_depth")))))
+                   (base-st (vec-set cur 5 0))
+                   (t-st (cond
+                           ((and (fx= op 3) (fx= ct 2) (fx= cls 1) (or (fx= rdx 3) (fx= rdx 5)))
+                            (vec-set base-st 1 (if (fx= rdx 3) 2 4)))
+                           ((and (fx= op 3) (fx= ct 2) (fx= cls 6) (fx= rdx 3))
+                            (vec-set base-st 1 6))
+                           ((and (fx= op 3) (fx= ct 4) (fx= cls 2) (fx= rdx 5))
+                            (vec-set base-st 1 7))
+                           (t base-st)))
+                   (f-st (cond
+                           ((fx= op 5) nil)
+                           ((and (fx= op 3) (fx= ct 1) (fx= cls 5) (fx= (at cur 2) 1)) (vec-set base-st 2 2))
+                           ((and (fx= op 3) (fx= ct 3) (fx= cls 2) trap-ok (or (fx= rdx 6) (fx= rdx 7)))
+                            (vec-set base-st 1 (if (fx= rdx 6) 2 4)))
+                           (t base-st)))
+                   (jm2 (if in-dag (put jmap ti (xcl-sl-dag-join (get jmap ti) t-st)) jmap)))
+              (if (or in-dag trap-ok)
+                (xcl-sl-x64-blk-ok-p im om (fx+ i 1) stop hi-idx addr end et-rel cm gobjs is-r15 fbot ooff boff asym f-st jm2)
+                nil))
+            (let ((st2 (xcl-sl-x64-blk-step ins i addr et-rel cm gobjs is-r15 fbot ooff boff cur)))
+              (if (null st2)
+                nil
+                (xcl-sl-x64-blk-ok-p im om (fx+ i 1) stop hi-idx addr end et-rel cm gobjs is-r15 fbot ooff boff asym st2 jmap)))))))))
+
+;; True when decoded x86-64 `ins` is exact 64-bit register-only `or src, %r11` (no memory operand; `(at ins 7)`
+;; is set by `xcl-x86-alu` strictly for 64-bit `r3` register-to-register `or` between distinct registers).
+(def- xcl-sl-x64-or-r11-p (ins (src i64)) -> bool
+  (and (fx= (at ins 1) 0) (equal (at ins 6) "or") (null (at ins 4)) (at ins 7)
+       (xcl-sl-rf-p (at ins 2) 11) (xcl-sl-has-reg-p (at ins 3) src) (xcl-sl-has-reg-p (at ins 3) 11)))
+
+;; Verify decoded x86-64 TCB entry block (either outlined 4-insn `call __xa_x64_tramp_sysv_entry` or inline fast+reent
+;; diamond converging at exact `save_chain_head` merge), returning instruction index of arg-0 marshalling or -1.
+(def- xcl-sl-x64-entry-end (im om (idx i64) (ni i64) (addr i64) (end i64) (et-rel bool) cm gobjs (is-r15 bool) (fbot i64) (ooff i64) (boff i64) asym) -> i64
+  (cond
+    ((and (fx<= (fx+ idx 4) ni)
+          (let ((i0 (get im idx)) (i1 (get im (fx+ idx 1))) (i2 (get im (fx+ idx 2))) (i3 (get im (fx+ idx 3))))
+            (and (fx= (at i0 1) 12) (xcl-sl-r1-p (at i0 2) 7) (xcl-sl-mem-p i0 5 boff 8 0)
+                 (fx= (at i1 1) 12) (xcl-sl-r1-p (at i1 2) 6)
+                 (fx= (at i2 1) 12) (xcl-sl-r1-p (at i2 2) 2)
+                 (xcl-sl-call-p i3 asym "__xa_x64_tramp_sysv_entry"))))
+     (fx+ idx 4))
+    ((and (fx<= (fx+ idx 6) ni)
+          (xcl-sl-x64-tcb-ld-p (get im idx) is-r15 70040 0)
+          (xcl-sl-x64-tcb-ld-p (get im (fx+ idx 1)) is-r15 70072 11)
+          (xcl-sl-x64-or-r11-p (get im (fx+ idx 2)) 0)
+          (xcl-sl-x64-tcb-ld-p (get im (fx+ idx 3)) is-r15 70064 1)
+          (xcl-sl-x64-or-r11-p (get im (fx+ idx 4)) 1)
+          (fx= (at (get im (fx+ idx 5)) 1) 3)
+          (fx= (at (get im (fx+ idx 5)) 9) 6))
+     (let* ((ri (get om (fx- (at (get im (fx+ idx 5)) 5) addr))))
+       (if (or (null ri) (not (fixnump ri)) (fx<= ri (fx+ idx 6)) (fx>= ri ni))
+         -1
+         (let* ((ji (fx- ri 1)) (jins (get im ji)))
+           (if (not (fx= (at jins 1) 5))
+             -1
+             (let ((mi (get om (fx- (at jins 5) addr))))
+               (if (or (null mi) (not (fixnump mi)) (fx<= mi ri) (fx> (fx+ mi 5) ni)
+                       (not (xcl-sl-x64-blk-ok-p im om (fx+ idx 6) ji ji addr end et-rel cm gobjs is-r15 fbot ooff boff asym (vec 1 0 0 0 0 0) (map)))
+                       (not (xcl-sl-x64-blk-ok-p im om ri mi mi addr end et-rel cm gobjs is-r15 fbot ooff boff asym (vec 1 0 0 0 0 0) (map))))
+                 -1
+                 (let ((m0 (get im mi)) (m1 (get im (fx+ mi 1))) (m2 (get im (fx+ mi 2)))
+                       (m3 (get im (fx+ mi 3))) (m4 (get im (fx+ mi 4))))
+                   (if (and (fx= (at m0 1) 1) (xcl-sl-r1-p (at m0 2) 10) (xcl-sl-mem-p m0 5 ooff 8 1)
+                            (xcl-sl-x64-tcb-ld-p m1 is-r15 73904 11)
+                            (fx= (at m2 1) 1) (xcl-sl-r1-p (at m2 3) 11) (xcl-sl-mem-p m2 10 144 8 2)
+                            (fx= (at m3 1) 12) (xcl-sl-r1-p (at m3 2) 11) (xcl-sl-mem-p m3 5 boff 8 0)
+                            (xcl-sl-x64-tcb-st-p m4 is-r15 73904 11 0))
+                     (fx+ mi 5) -1)))))))))
+    (t -1)))
+
+;; Verify decoded x86-64 `sc-fast-p` (`1 <= k <= 6`, zero stack args): `mov ooff(%rbp), %r10` + `k` reg loads `[r10 + 8*i]`.
+(def- xcl-sl-x64-scfast-p (im (idx i64) (ni i64) (i i64) (k i64)) -> bool
+  (cond
+    ((fx>= i k) t)
+    ((fx>= idx ni) nil)
+    (t (let ((ins (get im idx)))
+         (and (fx= (at ins 1) 1) (xcl-sl-r1-p (at ins 2) (xcl-sl-x64-argreg i))
+              (xcl-sl-mem-p ins 10 (fx* i 8) 8 1)
+              (xcl-sl-x64-scfast-p im (fx+ idx 1) ni (fx+ i 1) k))))))
+
+;; Verify decoded x86-64 destination write of one marshaled arg: `mov %src, dst-reg` (last reg arg) or `[rbp + slot-off]`.
+(def- xcl-sl-x64-argdst-p (ins (src i64) (last-reg bool) (dst-reg i64) (slot-off i64)) -> bool
+  (if last-reg
+    (and (fx= (at ins 1) 1) (xcl-sl-r1-p (at ins 2) dst-reg) (xcl-sl-r1-p (at ins 3) src) (null (at ins 4)))
+    (and (fx= (at ins 1) 1) (xcl-sl-r1-p (at ins 3) src) (xcl-sl-mem-p ins 5 slot-off 8 2))))
+
+;; Verify exact zero-gap decoded x86-64 marshalling of arg `j` (`0 <= j < m`) starting at `im[idx]`, proving dataflow
+;; from `[r10 + src-off]` (`8*j` for `j < 6`, `208 + 8*(j-6)` for `j >= 6`) -> `[rbp - 8*(j+2)]` (or `dst-reg`).
+;; Returns `(cons next-idx next-r10-live)` or `(cons -1 nil)`.
+(def- xcl-sl-x64-marshal1 (im (idx i64) (ni i64) (addr i64) (j i64) (m i64) (ooff i64) (r10-live bool) asym)
+  (let* ((p0
+           (cond
+             (r10-live idx)
+             ((and (fx< idx ni)
+                   (let ((rld (get im idx)))
+                     (and (fx= (at rld 1) 1) (xcl-sl-r1-p (at rld 2) 10) (xcl-sl-mem-p rld 5 ooff 8 1))))
+              (fx+ idx 1))
+             (t -1)))
+         (soff (if (fx< j 6) (fx* j 8) (fx+ 208 (fx* (fx- j 6) 8))))
+         (slot-off (fx- -16 (fx* j 8)))
+         (more-p (fx< (fx+ j 1) m))
+         (last-reg (and (not more-p) (fx<= m 6)))
+         (dst-reg (if last-reg (xcl-sl-x64-argreg j) -1))
+         (st-off (if more-p 9 8)))
+    (cond
+      ((or (fx< p0 0) (fx>= p0 ni)) (cons -1 nil))
+      ;; i64 / int: load rdi -> mov rax,rdi -> shl 3 -> mov r11,rax -> sar 3 -> cmp -> je dst -> call rt_ffi_i64_to_val -> [rld r10] -> dst
+      ((and (fx<= (fx+ p0 (fx+ st-off 1)) ni)
+            (let ((i0 (get im p0)) (i1 (get im (fx+ p0 1))) (i2 (get im (fx+ p0 2)))
+                  (i3 (get im (fx+ p0 3))) (i4 (get im (fx+ p0 4))) (i5 (get im (fx+ p0 5)))
+                  (i6 (get im (fx+ p0 6))) (i7 (get im (fx+ p0 7))) (ist (get im (fx+ p0 st-off))))
+              (and (fx= (at i0 1) 1) (xcl-sl-r1-p (at i0 2) 7) (xcl-sl-mem-p i0 10 soff 8 1)
+                   (fx= (at i1 1) 1) (xcl-sl-r1-p (at i1 2) 0) (xcl-sl-r1-p (at i1 3) 7) (null (at i1 4))
+                   (fx= (at i2 1) 0) (equal (at i2 6) "shift") (xcl-sl-r1-p (at i2 3) 0)
+                   (fx= (at i3 1) 1) (xcl-sl-r1-p (at i3 2) 11) (xcl-sl-r1-p (at i3 3) 0) (null (at i3 4))
+                   (fx= (at i4 1) 0) (equal (at i4 6) "shift") (xcl-sl-r1-p (at i4 3) 11)
+                   (fx= (at i5 1) 0) (equal (at i5 6) "cmp")
+                   (fx= (at i6 1) 3) (fx= (at i6 9) 5) (fx= (at i6 5) (fx+ addr (at ist 11)))
+                   (xcl-sl-call-p i7 asym "rt_ffi_i64_to_val")
+                   (or (not more-p)
+                       (let ((rld (get im (fx+ p0 8))))
+                         (and (fx= (at rld 1) 1) (xcl-sl-r1-p (at rld 2) 10) (xcl-sl-mem-p rld 5 ooff 8 1))))
+                   (xcl-sl-x64-argdst-p ist 0 last-reg dst-reg slot-off))))
+       (cons (fx+ p0 (fx+ st-off 1)) t))
+      ;; u64 / c-ptr: load rdi -> mov r11,rdi -> shr 60 -> mov rax,rdi -> shl 3 -> test r11 -> je dst -> call rt_ffi_u64_to_val -> [rld r10] -> dst
+      ((and (fx<= (fx+ p0 (fx+ st-off 1)) ni)
+            (let ((i0 (get im p0)) (i1 (get im (fx+ p0 1))) (i2 (get im (fx+ p0 2)))
+                  (i3 (get im (fx+ p0 3))) (i4 (get im (fx+ p0 4))) (i5 (get im (fx+ p0 5)))
+                  (i6 (get im (fx+ p0 6))) (i7 (get im (fx+ p0 7))) (ist (get im (fx+ p0 st-off))))
+              (and (fx= (at i0 1) 1) (xcl-sl-r1-p (at i0 2) 7) (xcl-sl-mem-p i0 10 soff 8 1)
+                   (fx= (at i1 1) 1) (xcl-sl-r1-p (at i1 2) 11) (xcl-sl-r1-p (at i1 3) 7) (null (at i1 4))
+                   (fx= (at i2 1) 0) (equal (at i2 6) "shift") (xcl-sl-r1-p (at i2 3) 11)
+                   (fx= (at i3 1) 1) (xcl-sl-r1-p (at i3 2) 0) (xcl-sl-r1-p (at i3 3) 7) (null (at i3 4))
+                   (fx= (at i4 1) 0) (equal (at i4 6) "shift") (xcl-sl-r1-p (at i4 3) 0)
+                   (fx= (at i5 1) 0) (equal (at i5 6) "test")
+                   (fx= (at i6 1) 3) (fx= (at i6 9) 5) (fx= (at i6 5) (fx+ addr (at ist 11)))
+                   (xcl-sl-call-p i7 asym "rt_ffi_u64_to_val")
+                   (or (not more-p)
+                       (let ((rld (get im (fx+ p0 8))))
+                         (and (fx= (at rld 1) 1) (xcl-sl-r1-p (at rld 2) 10) (xcl-sl-mem-p rld 5 ooff 8 1))))
+                   (xcl-sl-x64-argdst-p ist 0 last-reg dst-reg slot-off))))
+       (cons (fx+ p0 (fx+ st-off 1)) t))
+      ;; i32 / u32: load r -> movsxd/movl r -> shl 3 r -> [store slot]
+      ((let ((r (if last-reg dst-reg 0)) (need (if last-reg 3 4)))
+         (and (fx<= (fx+ p0 need) ni)
+              (let ((i0 (get im p0)) (i1 (get im (fx+ p0 1))) (i2 (get im (fx+ p0 2))))
+                (and (fx= (at i0 1) 1) (xcl-sl-r1-p (at i0 2) r) (xcl-sl-mem-p i0 10 soff 8 1)
+                     (fx= (at i1 1) 0) (xcl-sl-r1-p (at i1 2) r) (xcl-sl-r1-p (at i1 3) r)
+                     (fx= (at i2 1) 0) (equal (at i2 6) "shift") (xcl-sl-r1-p (at i2 3) r)
+                     (or last-reg
+                         (let ((i3 (get im (fx+ p0 3))))
+                           (and (fx= (at i3 1) 1) (xcl-sl-r1-p (at i3 3) 0) (xcl-sl-mem-p i3 5 slot-off 8 2))))))))
+       (cons (fx+ p0 (if last-reg 3 4)) t))
+      ;; bool: movzbl soff(%r10),%eax -> test -> mov $7,r -> mov rt_val_t(%rip),%rax -> cmovne -> [store slot]
+      ((let ((r (if last-reg dst-reg 11)) (need (if last-reg 5 6)))
+         (and (fx<= (fx+ p0 need) ni)
+              (let ((i0 (get im p0)) (i1 (get im (fx+ p0 1))) (i2 (get im (fx+ p0 2)))
+                    (i3 (get im (fx+ p0 3))) (i4 (get im (fx+ p0 4))))
+                (and (fx= (at i0 1) 0) (equal (at i0 6) "movzx") (xcl-sl-r1-p (at i0 2) 0)
+                     (xcl-sl-mem-p i0 10 soff 1 1)
+                     (fx= (at i1 1) 0) (equal (at i1 6) "test")
+                     (fx= (at i2 1) 2) (xcl-sl-r1-p (at i2 2) r) (fx= (at i2 9) 7)
+                     (fx= (at i3 1) 1) (xcl-sl-r1-p (at i3 2) 0)
+                     (not (null (at i3 4))) (fx= (at (at i3 4) 0) -2)
+                     (fx= (at i4 1) 0) (equal (at i4 6) "cmov") (xcl-sl-r1-p (at i4 2) r)
+                     (or last-reg
+                         (let ((i5 (get im (fx+ p0 5))))
+                           (and (fx= (at i5 1) 1) (xcl-sl-r1-p (at i5 3) 11) (xcl-sl-mem-p i5 5 slot-off 8 2))))))))
+       (cons (fx+ p0 (if last-reg 5 6)) t))
+      ;; c-str: load rdi -> call rt_ffi_cstr_to_val -> dst
+      ((and (fx<= (fx+ p0 3) ni)
+            (let ((i0 (get im p0)) (i1 (get im (fx+ p0 1))) (i2 (get im (fx+ p0 2))))
+              (and (fx= (at i0 1) 1) (xcl-sl-r1-p (at i0 2) 7) (xcl-sl-mem-p i0 10 soff 8 1)
+                   (xcl-sl-call-p i1 asym "rt_ffi_cstr_to_val")
+                   (xcl-sl-x64-argdst-p i2 0 last-reg dst-reg slot-off))))
+       (cons (fx+ p0 3) nil))
+      (t (cons -1 nil)))))
+
+;; Verify all `m` contiguous zero-gap decoded x86-64 arg marshallings (`j = 0..m-1`), returning next `idx` or -1.
+(def- xcl-sl-x64-marshal (im (idx i64) (ni i64) (addr i64) (j i64) (m i64) (ooff i64) (r10-live bool) asym) -> i64
+  (if (fx>= j m)
+    idx
+    (let ((r (xcl-sl-x64-marshal1 im idx ni addr j m ooff r10-live asym)))
+      (if (fx< (car r) 0) -1 (xcl-sl-x64-marshal im (car r) ni addr (fx+ j 1) m ooff (cdr r) asym)))))
+
+;; Verify exact zero-gap decoded x86-64 `load-alien-args` (`0..nload-1` + overflow `6..m-1` + `TCB[200]`) + terminal `call`.
+(def- xcl-sl-x64-laa-p (im (idx i64) (ni i64) (j i64) (m i64) (nload i64) (is-r15 bool) asym syms) -> bool
+  (cond
+    ((fx< j nload)
+     (if (fx< j 6)
+       (and (fx< idx ni)
+            (let ((ins (get im idx)))
+              (and (fx= (at ins 1) 1) (xcl-sl-r1-p (at ins 2) (xcl-sl-x64-argreg j))
+                   (xcl-sl-mem-p ins 5 (fx- -16 (fx* j 8)) 8 1)))
+            (xcl-sl-x64-laa-p im (fx+ idx 1) ni (fx+ j 1) m nload is-r15 asym syms))
+       (and (fx<= (fx+ idx 2) ni)
+            (let ((i0 (get im idx)) (i1 (get im (fx+ idx 1))))
+              (and (fx= (at i0 1) 1) (xcl-sl-r1-p (at i0 2) 11) (xcl-sl-mem-p i0 5 (fx- -16 (fx* j 8)) 8 1)
+                   (xcl-sl-x64-tcb-st-p i1 is-r15 (fx+ 512 (fx* (fx- j 6) 8)) 11 0)))
+            (xcl-sl-x64-laa-p im (fx+ idx 2) ni (fx+ j 1) m nload is-r15 asym syms))))
+    ((fx> m 6)
+     (and (fx<= (fx+ idx 2) ni)
+          (xcl-sl-x64-tcb-st-p (get im idx) is-r15 200 -1 (fx- m 6))
+          (xcl-sl-user-call-p (get im (fx+ idx 1)) asym syms)))
+    (t (and (fx< idx ni) (xcl-sl-user-call-p (get im idx) asym syms)))))
+
+;; Verify decoded x86-64 `rt_lib_enter == 0` error exit (`l-fail`): pure sentinel load into `rax` (and optional `xmm0`),
+;; immediately followed by `jmp l-ep` to the exact 8-insn C-ABI epilogue (`add $152, %rsp; pop r15..rbx; ret`).
+(def- xcl-sl-x64-fail-ok-p (im om (ni i64) (addr i64) (tgt i64)) -> bool
+  (let ((fi (get om (fx- tgt addr))))
+    (if (or (null fi) (not (fixnump fi)) (fx< fi 0) (fx>= fi ni))
+      nil
+      (let* ((f0 (get im fi))
+             (ok0 (and (fx= (at f0 1) 2) (null (at f0 4)) (xcl-sl-rf-p (at f0 2) 0)))
+             (ji (if (and ok0 (fx< (fx+ fi 1) ni)
+                          (let ((f1 (get im (fx+ fi 1))))
+                            (and (fx= (at f1 1) 2) (null (at f1 4)) (xcl-sl-r1-p (at f1 2) 16))))
+                   (fx+ fi 2) (fx+ fi 1))))
+        (if (or (not ok0) (fx>= ji ni) (not (fx= (at (get im ji) 1) 5)))
+          nil
+          (let ((ei (get om (fx- (at (get im ji) 5) addr))))
+            (and (fixnump ei) (fx>= ei 0) (fx<= (fx+ ei 8) ni)
+                 (let ((e0 (get im ei)) (e1 (get im (fx+ ei 1))) (e2 (get im (fx+ ei 2))) (e3 (get im (fx+ ei 3)))
+                       (e4 (get im (fx+ ei 4))) (e5 (get im (fx+ ei 5))) (e6 (get im (fx+ ei 6))) (e7 (get im (fx+ ei 7))))
+                   (and (fx= (at e0 1) 11) (xcl-sl-rf-p (at e0 2) 4) (xcl-sl-r1-p (at e0 3) 4) (fx= (at e0 9) 152)
+                        (fx= (at e1 1) 9) (xcl-sl-r1-p (at e1 2) 15)
+                        (fx= (at e2 1) 9) (xcl-sl-r1-p (at e2 2) 14)
+                        (fx= (at e3 1) 9) (xcl-sl-r1-p (at e3 2) 13)
+                        (fx= (at e4 1) 9) (xcl-sl-r1-p (at e4 2) 12)
+                        (fx= (at e5 1) 9) (xcl-sl-r1-p (at e5 2) 5)
+                        (fx= (at e6 1) 9) (xcl-sl-r1-p (at e6 2) 3)
+                        (fx= (at e7 1) 6))))))))))
+
+;; Verify zero-gap decoded x86-64 `sc-fast-p` optional per-arg range checks (`fast-chk-args`, `i = 0..k-1`), pinning
+;; every overflow `jnz` to one exact `om` instruction boundary `msl-idx`. Returns `(cons next-idx msl-idx)`.
+(def- xcl-sl-x64-fchk (im om (idx i64) (ni i64) (addr i64) (i i64) (k i64) (msl i64))
+  (if (fx>= i k)
+    (cons idx msl)
+    (let ((r (xcl-sl-x64-argreg i)))
+      (cond
+        ((and (fx<= (fx+ idx 4) ni)
+              (let ((i0 (get im idx)) (i1 (get im (fx+ idx 1))) (i2 (get im (fx+ idx 2))) (i3 (get im (fx+ idx 3))))
+                (and (fx= (at i0 1) 1) (xcl-sl-r1-p (at i0 2) 11) (xcl-sl-r1-p (at i0 3) r) (null (at i0 4))
+                     (fx= (at i1 1) 0) (equal (at i1 6) "shift") (xcl-sl-r1-p (at i1 3) 11)
+                     (fx= (at i2 1) 0) (equal (at i2 6) "test")
+                     (fx= (at i3 1) 3) (fx= (at i3 9) 6))))
+         (let ((ti (get om (fx- (at (get im (fx+ idx 3)) 5) addr))))
+           (if (and (fixnump ti) (fx>= ti 0) (fx< ti ni) (or (fx< msl 0) (fx= ti msl)))
+             (xcl-sl-x64-fchk im om (fx+ idx 4) ni addr (fx+ i 1) k ti)
+             (cons -1 -1))))
+        ((and (fx<= (fx+ idx 5) ni)
+              (let ((i0 (get im idx)) (i1 (get im (fx+ idx 1))) (i2 (get im (fx+ idx 2)))
+                    (i3 (get im (fx+ idx 3))) (i4 (get im (fx+ idx 4))))
+                (and (fx= (at i0 1) 1) (xcl-sl-r1-p (at i0 2) 11) (xcl-sl-r1-p (at i0 3) r) (null (at i0 4))
+                     (fx= (at i1 1) 0) (equal (at i1 6) "shift") (xcl-sl-r1-p (at i1 3) 11)
+                     (fx= (at i2 1) 0) (equal (at i2 6) "shift") (xcl-sl-r1-p (at i2 3) 11)
+                     (fx= (at i3 1) 0) (equal (at i3 6) "cmp")
+                     (fx= (at i4 1) 3) (fx= (at i4 9) 6))))
+         (let ((ti (get om (fx- (at (get im (fx+ idx 4)) 5) addr))))
+           (if (and (fixnump ti) (fx>= ti 0) (fx< ti ni) (or (fx< msl 0) (fx= ti msl)))
+             (xcl-sl-x64-fchk im om (fx+ idx 5) ni addr (fx+ i 1) k ti)
+             (cons -1 -1))))
+        (t (xcl-sl-x64-fchk im om idx ni addr (fx+ i 1) k msl))))))
+
+;; Verify zero-gap decoded x86-64 `sc-fast-p` in-place scalar tagging (`fast-tag-args`, `i = 0..k-1`), returning
+;; next instruction index or -1.
+(def- xcl-sl-x64-ftag (im (idx i64) (ni i64) (i i64) (k i64)) -> i64
+  (if (fx>= i k)
+    idx
+    (let ((r (xcl-sl-x64-argreg i)))
+      (cond
+        ((and (fx< idx ni)
+              (let ((i0 (get im idx)))
+                (and (fx= (at i0 1) 0) (equal (at i0 6) "shift") (xcl-sl-r1-p (at i0 3) r))))
+         (xcl-sl-x64-ftag im (fx+ idx 1) ni (fx+ i 1) k))
+        ((and (fx<= (fx+ idx 2) ni)
+              (let ((i0 (get im idx)) (i1 (get im (fx+ idx 1))))
+                (and (fx= (at i0 1) 0) (xcl-sl-r1-p (at i0 2) r) (xcl-sl-r1-p (at i0 3) r)
+                     (fx= (at i1 1) 0) (equal (at i1 6) "shift") (xcl-sl-r1-p (at i1 3) r))))
+         (xcl-sl-x64-ftag im (fx+ idx 2) ni (fx+ i 1) k))
+        ((and (fx<= (fx+ idx 6) ni)
+              (let ((i0 (get im idx)) (i1 (get im (fx+ idx 1))) (i2 (get im (fx+ idx 2)))
+                    (i3 (get im (fx+ idx 3))) (i4 (get im (fx+ idx 4))) (i5 (get im (fx+ idx 5))))
+                (and (fx= (at i0 1) 0) (equal (at i0 6) "and") (null (at i0 4))
+                     (xcl-sl-rf-p (at i0 2) r) (xcl-sl-r1-p (at i0 3) r)
+                     (fx= (at i1 1) 0) (equal (at i1 6) "test")
+                     (fx= (at i2 1) 2) (xcl-sl-r1-p (at i2 2) 11) (fx= (at i2 9) 7)
+                     (fx= (at i3 1) 1) (xcl-sl-r1-p (at i3 2) 10)
+                     (not (null (at i3 4))) (fx= (at (at i3 4) 0) -2)
+                     (fx= (at i4 1) 0) (equal (at i4 6) "cmov") (xcl-sl-r1-p (at i4 2) 11)
+                     (fx= (at i5 1) 1) (xcl-sl-r1-p (at i5 2) r) (xcl-sl-r1-p (at i5 3) 11) (null (at i5 4)))))
+         (xcl-sl-x64-ftag im (fx+ idx 6) ni (fx+ i 1) k))
+        (t -1)))))
+
+;; Verify zero-gap decoded x86-64 `load-alien-args` (`0..nload-1`) followed by exact `jmp call-addr` (cold `l-msl` join).
+(def- xcl-sl-x64-laa-jmp-p (im (idx i64) (ni i64) (j i64) (nload i64) (call-addr i64)) -> bool
+  (cond
+    ((fx< j nload)
+     (and (fx< idx ni)
+          (let ((ins (get im idx)))
+            (and (fx= (at ins 1) 1) (xcl-sl-r1-p (at ins 2) (xcl-sl-x64-argreg j))
+                 (xcl-sl-mem-p ins 5 (fx- -16 (fx* j 8)) 8 1)))
+          (xcl-sl-x64-laa-jmp-p im (fx+ idx 1) ni (fx+ j 1) nload call-addr)))
+    (t (and (fx< idx ni) (fx= (at (get im idx) 1) 5) (fx= (at (get im idx) 5) call-addr)))))
+
+;; Verify cold `sc-fast-p` BigInt-overflow slow path (`l-msl`): `movq $cand, -8(%rbp)` -> `nils(cand)` -> `marshal(cand)`
+;; -> `load-alien-args(cand - 1)` -> `jmp call-addr` (exact join to the same terminal user call `t1`).
+(def- xcl-sl-x64-msl-ok-p (im (msl i64) (ni i64) (addr i64) (cand i64) (ooff i64) (call-addr i64) asym) -> bool
+  (if (or (fx< msl 0) (fx>= msl ni)
+          (let ((m0 (get im msl)))
+            (not (and (fx= (at m0 1) 2) (fx= (at m0 9) cand) (xcl-sl-mem-p m0 5 -8 8 2)))))
+    nil
+    (let ((p-nil (xcl-sl-x64-nils im (fx+ msl 1) ni 0 cand)))
+      (if (fx< p-nil 0)
+        nil
+        (let ((after-m (xcl-sl-x64-marshal im p-nil ni addr 0 cand ooff nil asym)))
+          (and (fx>= after-m 0) (xcl-sl-x64-laa-jmp-p im after-m ni 0 (fx- cand 1) call-addr)))))))
+
+;; Extract exact C-ABI parameter count (`1..16`) from a decoded, relocation-checked x86-64 `xa_lf_slow_<base>` trampoline
+;; by verifying exact prologue, `rt_lib_enter` + error exit `l-fail`, `gs`/`r15` setup, frame layout, TCB entry CFG DAG,
+;; zero-gap arg marshalling (and `sc-fast-p` overflow `l-msl` join), `load-alien-args`, `TCB[200]`, and terminal callee.
+(def- xcl-shim-slow-nargs-x64 (im om (ni i64) (addr i64) (end i64) (et-rel bool) cm gobjs asym syms) -> i64
+  (if (or (fx< ni 20)
+          (not (and (fx= (at (get im 0) 1) 8) (xcl-sl-r1-p (at (get im 0) 3) 3)
+                    (fx= (at (get im 1) 1) 8) (xcl-sl-r1-p (at (get im 1) 3) 5)
+                    (fx= (at (get im 2) 1) 8) (xcl-sl-r1-p (at (get im 2) 3) 12)
+                    (fx= (at (get im 3) 1) 8) (xcl-sl-r1-p (at (get im 3) 3) 13)
+                    (fx= (at (get im 4) 1) 8) (xcl-sl-r1-p (at (get im 4) 3) 14)
+                    (fx= (at (get im 5) 1) 8) (xcl-sl-r1-p (at (get im 5) 3) 15)
+                    (fx= (at (get im 6) 1) 11) (xcl-sl-rf-p (at (get im 6) 2) 4)
+                    (xcl-sl-r1-p (at (get im 6) 3) 4) (fx= (at (get im 6) 9) -152))))
+    0
+    (let* ((sv (xcl-sl-x64-saves im 7 ni 0)) (k (car sv)) (p (cdr sv)))
+      (if (or (fx< k 1) (fx> (fx+ p 3) ni)
+              (not (xcl-sl-call-p (get im p) asym "rt_lib_enter"))
+              (not (let ((p1 (get im (fx+ p 1))) (p2 (get im (fx+ p 2))))
+                     (and (fx= (at p1 1) 0) (equal (at p1 6) "test")
+                          (vecp (at p1 10)) (fx= (at (at p1 10) 0) 0)
+                          (fx= (at (at p1 10) 1) -1) (fx= (at (at p1 10) 2) -2)
+                          (fx= (at p2 1) 3) (fx= (at p2 9) 5)
+                          (xcl-sl-x64-fail-ok-p im om ni addr (at p2 5))))))
+        0
+        (let* ((tc (xcl-sl-x64-tc-setup im (fx+ p 3) ni addr))
+               (is-r15 (car tc)) (h (cdr tc)))
+          (if (or (fx< h 0) (fx> (fx+ h 6) ni)
+                  (let ((h0 (get im h)) (h1 (get im (fx+ h 1))) (h2 (get im (fx+ h 2)))
+                        (h3 (get im (fx+ h 3))) (h4 (get im (fx+ h 4))) (h5 (get im (fx+ h 5))))
+                    (not (and (fx= (at h0 1) 1) (xcl-sl-r1-p (at h0 2) 10) (xcl-sl-r1-p (at h0 3) 4) (null (at h0 4))
+                              (fx= (at h1 1) 19) (fx= (at h1 9) 0)
+                              (fx= (at h2 1) 1) (xcl-sl-r1-p (at h2 2) 5) (xcl-sl-r1-p (at h2 3) 4) (null (at h2 4))
+                              (fx= (at h3 1) 19)
+                              (fx= (at h4 1) 11) (xcl-sl-rf-p (at h4 2) 4) (xcl-sl-r1-p (at h4 3) 4)
+                              (fx= (at h5 1) 1) (xcl-sl-r1-p (at h5 3) 10)
+                              (not (null (at h5 4))) (fx= (at (at h5 4) 0) 5) (fx= (at (at h5 4) 4) 2)))))
+            0
+            (let* ((m (at (get im (fx+ h 3)) 9))
+                   (cand (cond ((and (fx= m 0) (fx>= k 1) (fx<= k 6)) k)
+                               ((and (fx>= m 1) (fx<= m 16) (fx= k (if (fx< m 6) m 6))) m)
+                               (t 0)))
+                   (fsz (fx- 0 (at (get im (fx+ h 4)) 9)))
+                   (ooff (at (at (get im (fx+ h 5)) 4) 2))
+                   (r0 (fx+ (fx* cand 8) 128))
+                   (f0 (if (fx= (fxand r0 15) 0) r0 (fx+ r0 8)))
+                   (fbot (fx- -8 fsz))
+                   (boff (fx- -16 (fx* cand 8))))
+              (cond
+                ((or (fx<= cand 0) (not (or (fx= fsz f0) (fx= fsz (fx+ f0 16))))
+                     (not (fx= ooff (fx- 0 (fx+ 136 (fx* cand 8))))))
+                 0)
+                ((fx= m 0)
+                 (let ((me (xcl-sl-x64-entry-end im om (fx+ h 6) ni addr end et-rel cm gobjs is-r15 fbot ooff boff asym)))
+                   (if (and (fx>= me 0) (fx< me ni)
+                            (fx= (at (get im me) 1) 1) (xcl-sl-r1-p (at (get im me) 2) 10)
+                            (xcl-sl-mem-p (get im me) 5 ooff 8 1)
+                            (xcl-sl-x64-scfast-p im (fx+ me 1) ni 0 cand))
+                     (let* ((fc (xcl-sl-x64-fchk im om (fx+ (fx+ me 1) cand) ni addr 0 cand -1))
+                            (c1 (car fc)) (msl (cdr fc))
+                            (t1 (if (fx>= c1 0) (xcl-sl-x64-ftag im c1 ni 0 cand) -1)))
+                       (if (and (fx>= t1 0) (fx< t1 ni) (xcl-sl-user-call-p (get im t1) asym syms)
+                                (or (fx< msl 0)
+                                    (xcl-sl-x64-msl-ok-p im msl ni addr cand ooff (fx+ addr (at (get im t1) 11)) asym)))
+                         cand 0))
+                     0)))
+                (t
+                 (let ((p-nil (xcl-sl-x64-nils im (fx+ h 6) ni 0 cand)))
+                   (if (fx< p-nil 0)
+                     0
+                     (let ((me (xcl-sl-x64-entry-end im om p-nil ni addr end et-rel cm gobjs is-r15 fbot ooff boff asym)))
+                       (if (fx< me 0)
+                         0
+                         (let ((after-m (xcl-sl-x64-marshal im me ni addr 0 cand ooff nil asym))
+                               (nload (if (fx<= cand 6) (fx- cand 1) cand)))
+                           (if (and (fx>= after-m 0)
+                                    (xcl-sl-x64-laa-p im after-m ni 0 cand nload is-r15 asym syms))
+                             cand 0)))))))))))))))
+
+;; True when decoded AArch64 `ins` is `stp r1, r2, [sp, #off]`.
+(def- xcl-sl-a64-stp-p (ins (r1 i64) (r2 i64) (off i64)) -> bool
+  (and (fx= (at ins 1) 0) (equal (at ins 6) "ldp/stp")
+       (xcl-sl-mem-p ins 31 off 16 2) (vecp (at ins 10))
+       (fx= (at (at ins 10) 0) r1) (fx= (at (at ins 10) 1) r2)))
+
+;; Verify decoded AArch64 callee-saved `stp` prologue saves (`x19..x28`, `d8..d15`) at `im[idx..idx+9)`.
+(def- xcl-sl-a64-cs-p (im (idx i64) (base i64) (i i64)) -> bool
+  (cond
+    ((fx>= i 9) t)
+    ((fx< i 5)
+     (let ((r0 (fx+ 19 (fx* i 2))))
+       (and (xcl-sl-a64-stp-p (get im (fx+ idx i)) r0 (fx+ r0 1) (fx+ base (fx+ 16 (fx* i 16))))
+            (xcl-sl-a64-cs-p im idx base (fx+ i 1)))))
+    (t
+     (let* ((j (fx- i 5)) (r0 (fx+ 40 (fx* j 2))))
+       (and (xcl-sl-a64-stp-p (get im (fx+ idx i)) r0 (fx+ r0 1) (fx+ base (fx+ 96 (fx* j 16))))
+            (xcl-sl-a64-cs-p im idx base (fx+ i 1)))))))
+
+;; Count consecutive decoded AArch64 arg-register saves (`x0..x7` at `[sp, #(sbase + 8*k)]`) from `im[idx..]`.
+(def- xcl-sl-a64-saves (im (idx i64) (ni i64) (k i64) (sbase i64))
+  (if (or (fx>= k 8) (fx>= idx ni))
+    (cons k idx)
+    (let ((ins (get im idx)) (off (fx+ sbase (fx* k 8))))
+      (cond
+        ((and (fx= (fxand k 1) 0) (xcl-sl-a64-stp-p ins k (fx+ k 1) off))
+         (xcl-sl-a64-saves im (fx+ idx 1) ni (fx+ k 2) sbase))
+        ((and (fx= (at ins 1) 1) (xcl-sl-r1-p (at ins 3) k) (xcl-sl-mem-p ins 31 off 8 2))
+         (cons (fx+ k 1) (fx+ idx 1)))
+        (t (cons k idx))))))
+
+;; Verify exact `n` consecutive decoded AArch64 GC-slot nil stores `stur x16, [x29, #-8*(j+2)]` at `im[idx..]`.
+(def- xcl-sl-a64-nils-p (im (idx i64) (ni i64) (j i64) (n i64)) -> bool
+  (cond
+    ((fx>= j n) t)
+    ((fx>= idx ni) nil)
+    (t (let ((ins (get im idx)))
+         (and (fx= (at ins 1) 1) (xcl-sl-r1-p (at ins 3) 16)
+              (xcl-sl-mem-p ins 29 (fx- -16 (fx* j 8)) 8 2)
+              (xcl-sl-a64-nils-p im (fx+ idx 1) ni (fx+ j 1) n))))))
+
+;; Verify zero-gap decoded AArch64 marshalling of arg `j` (`0 <= j < n`) from `[sp, #src-off]` -> `[x29, #-8*(j+2)]`,
+;; returning next `idx` or -1.
+(def- xcl-sl-a64-marshal1 (im (idx i64) (ni i64) (j i64) (base i64) (fsz i64) asym) -> i64
+  (let ((soff (if (fx< j 8) (fx+ base (fx+ 160 (fx* j 8))) (fx+ fsz (fx* (fx- j 8) 8))))
+        (slot-off (fx- -16 (fx* j 8))))
+    (cond
+      ((fx>= idx ni) -1)
+      ;; i64 / u64 / c-ptr / c-str: ldr/ldur x0, [sp, #soff] -> bl rt_ffi_*_to_val -> stur x0, [x29, #slot-off]
+      ((and (fx<= (fx+ idx 3) ni)
+            (let ((i0 (get im idx)) (i1 (get im (fx+ idx 1))) (i2 (get im (fx+ idx 2))))
+              (and (fx= (at i0 1) 1) (xcl-sl-r1-p (at i0 2) 0) (xcl-sl-mem-p i0 31 soff 8 1)
+                   (or (xcl-sl-call-p i1 asym "rt_ffi_i64_to_val")
+                       (xcl-sl-call-p i1 asym "rt_ffi_u64_to_val")
+                       (xcl-sl-call-p i1 asym "rt_ffi_cstr_to_val"))
+                   (fx= (at i2 1) 1) (xcl-sl-r1-p (at i2 3) 0) (xcl-sl-mem-p i2 29 slot-off 8 2))))
+       (fx+ idx 3))
+      ;; i32 / u32: ldr/ldrsw w0/x0, [sp, #soff] -> ubfm/lsl x0, x0, #3 -> stur x0, [x29, #slot-off]
+      ((and (fx<= (fx+ idx 3) ni)
+            (let ((i0 (get im idx)) (i1 (get im (fx+ idx 1))) (i2 (get im (fx+ idx 2))))
+              (and (or (fx= (at i0 1) 0) (fx= (at i0 1) 1)) (xcl-sl-r1-p (at i0 2) 0)
+                   (xcl-sl-mem-p i0 31 soff 4 1)
+                   (fx= (at i1 1) 0) (xcl-sl-r1-p (at i1 2) 0) (xcl-sl-r1-p (at i1 3) 0)
+                   (fx= (at i2 1) 1) (xcl-sl-r1-p (at i2 3) 0) (xcl-sl-mem-p i2 29 slot-off 8 2))))
+       (fx+ idx 3))
+      ;; bool: ldrb w0, [sp, #soff] -> adrp/add/ldr x16 -> movz x17,#7 -> cmp x0,#0 -> csel x0,x16,x17,ne -> stur x0
+      ((and (fx<= (fx+ idx 8) ni)
+            (let ((i0 (get im idx)) (i1 (get im (fx+ idx 1))) (i2 (get im (fx+ idx 2)))
+                  (i3 (get im (fx+ idx 3))) (i4 (get im (fx+ idx 4))) (i5 (get im (fx+ idx 5)))
+                  (i6 (get im (fx+ idx 6))) (i7 (get im (fx+ idx 7))))
+              (and (fx= (at i0 1) 1) (xcl-sl-r1-p (at i0 2) 0) (xcl-sl-mem-p i0 31 soff 1 1)
+                   (fx= (at i1 1) 12) (xcl-sl-r1-p (at i1 2) 16)
+                   (fx= (at i2 1) 11) (xcl-sl-r1-p (at i2 2) 16) (xcl-sl-r1-p (at i2 3) 16)
+                   (fx= (at i3 1) 1) (xcl-sl-r1-p (at i3 2) 16) (xcl-sl-mem-p i3 16 0 8 1)
+                   (fx= (at i4 1) 2) (xcl-sl-r1-p (at i4 2) 17) (fx= (at i4 9) 7)
+                   (fx= (at i5 1) 0) (xcl-sl-r1-p (at i5 3) 0)
+                   (fx= (at i6 1) 0) (xcl-sl-r1-p (at i6 2) 0)
+                   (fx= (at i7 1) 1) (xcl-sl-r1-p (at i7 3) 0) (xcl-sl-mem-p i7 29 slot-off 8 2))))
+       (fx+ idx 8))
+      (t -1))))
+
+;; Verify all `n` contiguous zero-gap decoded AArch64 arg marshallings (`j = 0..n-1`), returning next `idx` or -1.
+(def- xcl-sl-a64-marshal (im (idx i64) (ni i64) (j i64) (n i64) (base i64) (fsz i64) asym) -> i64
+  (if (fx>= j n)
+    idx
+    (let ((nxt (xcl-sl-a64-marshal1 im idx ni j base fsz asym)))
+      (if (fx< nxt 0) -1 (xcl-sl-a64-marshal im nxt ni (fx+ j 1) n base fsz asym)))))
+
+;; Verify zero-gap decoded AArch64 `load-alien-args` (`0..n-1` + `TCB[200] = n - 8`) + terminal `bl <callee>`.
+(def- xcl-sl-a64-laa-p (im (idx i64) (ni i64) (j i64) (n i64) asym syms) -> bool
+  (cond
+    ((fx< j n)
+     (if (fx< j 8)
+       (and (fx< idx ni)
+            (let ((ins (get im idx)))
+              (and (fx= (at ins 1) 1) (xcl-sl-r1-p (at ins 2) j) (xcl-sl-mem-p ins 29 (fx- -16 (fx* j 8)) 8 1)))
+            (xcl-sl-a64-laa-p im (fx+ idx 1) ni (fx+ j 1) n asym syms))
+       (and (fx<= (fx+ idx 2) ni)
+            (let ((i0 (get im idx)) (i1 (get im (fx+ idx 1))))
+              (and (fx= (at i0 1) 1) (xcl-sl-r1-p (at i0 2) 16) (xcl-sl-mem-p i0 29 (fx- -16 (fx* j 8)) 8 1)
+                   (fx= (at i1 1) 1) (xcl-sl-r1-p (at i1 3) 16) (xcl-sl-mem-p i1 28 (fx+ 512 (fx* (fx- j 8) 8)) 8 2)))
+            (xcl-sl-a64-laa-p im (fx+ idx 2) ni (fx+ j 1) n asym syms))))
+    ((fx> n 8)
+     (and (fx<= (fx+ idx 3) ni)
+          (let ((i0 (get im idx)) (i1 (get im (fx+ idx 1))) (i2 (get im (fx+ idx 2))))
+            (and (fx= (at i0 1) 2) (xcl-sl-r1-p (at i0 2) 16) (fx= (at i0 9) (fx- n 8))
+                 (fx= (at i1 1) 1) (xcl-sl-r1-p (at i1 3) 16) (xcl-sl-mem-p i1 28 200 8 2)
+                 (xcl-sl-user-call-p i2 asym syms)))))
+    (t (and (fx< idx ni) (xcl-sl-user-call-p (get im idx) asym syms)))))
+
+;; True when decoded AArch64 `ins` is `ldp r1, r2, [sp, #off]`.
+(def- xcl-sl-a64-ldp-p (ins (r1 i64) (r2 i64) (off i64)) -> bool
+  (and (fx= (at ins 1) 0) (equal (at ins 6) "ldp/stp")
+       (xcl-sl-mem-p ins 31 off 16 1) (vecp (at ins 10))
+       (fx= (at (at ins 10) 0) r1) (fx= (at (at ins 10) 1) r2)))
+
+;; Skip 0..4 pure AArch64 error-sentinel loads into `x0` (`movz`/`movn`/`movk`), returning epilogue index.
+(def- xcl-sl-a64-err-skip (im (idx i64) (ni i64) (left i64)) -> i64
+  (if (or (fx<= left 0) (fx>= idx ni))
+    idx
+    (let ((ins (get im idx)))
+      (if (and (null (at ins 4)) (xcl-sl-r1-p (at ins 2) 0)
+               (or (fx= (at ins 1) 2)
+                   (and (fx= (at ins 1) 0) (equal (at ins 6) "movk"))))
+        (xcl-sl-a64-err-skip im (fx+ idx 1) ni (fx- left 1))
+        idx))))
+
+;; Verify decoded AArch64 `rt_lib_attach_tc == 0` error exit (`fail-lbl`): pure error sentinel load into `x0`
+;; immediately falling into the exact 12-insn C-ABI epilogue (`ldp d8..d15`, `ldp x29,x30`, `ldp x19..x28`, `add sp`, `ret`).
+(def- xcl-sl-a64-fail-ok-p (im om (ni i64) (addr i64) (base i64) (fsz i64) (tgt i64)) -> bool
+  (let ((fi (get om (fx- tgt addr))))
+    (if (or (null fi) (not (fixnump fi)) (fx< fi 0) (fx>= fi ni))
+      nil
+      (let ((ei (xcl-sl-a64-err-skip im fi ni 4)))
+        (and (fx<= (fx+ ei 12) ni)
+             (xcl-sl-a64-ldp-p (get im ei) 40 41 (fx+ base 96))
+             (xcl-sl-a64-ldp-p (get im (fx+ ei 1)) 42 43 (fx+ base 112))
+             (xcl-sl-a64-ldp-p (get im (fx+ ei 2)) 44 45 (fx+ base 128))
+             (xcl-sl-a64-ldp-p (get im (fx+ ei 3)) 46 47 (fx+ base 144))
+             (xcl-sl-a64-ldp-p (get im (fx+ ei 4)) 29 30 base)
+             (xcl-sl-a64-ldp-p (get im (fx+ ei 5)) 19 20 (fx+ base 16))
+             (xcl-sl-a64-ldp-p (get im (fx+ ei 6)) 21 22 (fx+ base 32))
+             (xcl-sl-a64-ldp-p (get im (fx+ ei 7)) 23 24 (fx+ base 48))
+             (xcl-sl-a64-ldp-p (get im (fx+ ei 8)) 25 26 (fx+ base 64))
+             (xcl-sl-a64-ldp-p (get im (fx+ ei 9)) 27 28 (fx+ base 80))
+             (let ((e10 (get im (fx+ ei 10))) (e11 (get im (fx+ ei 11))))
+               (and (fx= (at e10 1) 11) (xcl-sl-r1-p (at e10 2) 31) (xcl-sl-r1-p (at e10 3) 31) (fx= (at e10 9) fsz)
+                    (fx= (at e11 1) 6))))))))
+
+;; Extract exact C-ABI parameter count (`1..16`) from a decoded, relocation-checked AArch64 `xa_lf_slow_<base>` trampoline
+;; by verifying exact prologue, `rt_lib_attach_tc` + `fail-lbl` exit, frame layout, `__xa_a64_tramp_entry` /
+;; `__xa_a64_tramp_enter_os`, zero-gap arg marshalling (including `[sp, #(fsz + 8*(j-8))]` caller stack args),
+;; `load-alien-args`, `TCB[200]`, and terminal callee.
+(def- xcl-shim-slow-nargs-a64 (im om (ni i64) (addr i64) asym syms) -> i64
+  (if (or (fx< ni 25)
+          (let ((i0 (get im 0)) (i1 (get im 1)))
+            (not (and (fx= (at i0 1) 11) (xcl-sl-r1-p (at i0 2) 31) (xcl-sl-r1-p (at i0 3) 31)
+                      (fx< (at i0 9) 0)
+                      (fx= (at i1 1) 0) (equal (at i1 6) "ldp/stp")
+                      (not (null (at i1 4))) (fx= (at (at i1 4) 0) 31) (fx= (at (at i1 4) 4) 2)
+                      (vecp (at i1 10)) (fx= (at (at i1 10) 0) 29) (fx= (at (at i1 10) 1) 30)))))
+    0
+    (let* ((fsz (fx- 0 (at (get im 0) 9)))
+           (base (at (at (get im 1) 4) 2))
+           (fdiff (fx- fsz base)))
+      (if (or (not (or (fx= fdiff 448) (fx= fdiff 464))) (not (xcl-sl-a64-cs-p im 2 base 0)))
+        0
+        (let* ((sv (xcl-sl-a64-saves im 11 ni 0 (fx+ base 160)))
+               (k (car sv)) (p (cdr sv)))
+          (if (or (fx< k 1) (fx> (fx+ p 12) ni)
+                  (let ((p0 (get im p)) (p1 (get im (fx+ p 1))) (p2 (get im (fx+ p 2)))
+                        (p3 (get im (fx+ p 3))) (p4 (get im (fx+ p 4))) (p5 (get im (fx+ p 5)))
+                        (p6 (get im (fx+ p 6))) (p7 (get im (fx+ p 7))) (p8 (get im (fx+ p 8)))
+                        (p9 (get im (fx+ p 9))) (p10 (get im (fx+ p 10))) (p11 (get im (fx+ p 11))))
+                    (not (and (xcl-sl-call-p p0 asym "rt_lib_attach_tc")
+                              (fx= (at p1 1) 4) (xcl-sl-r1-p (at p1 3) 0) (fx= (at p1 9) 10)
+                              (xcl-sl-a64-fail-ok-p im om ni addr base fsz (at p1 5))
+                              (fx= (at p2 1) 1) (xcl-sl-r1-p (at p2 2) 28) (xcl-sl-r1-p (at p2 3) 0)
+                              (fx= (at p3 1) 11) (xcl-sl-r1-p (at p3 2) 27) (xcl-sl-r1-p (at p3 3) 28) (fx= (at p3 9) 69632)
+                              (fx= (at p4 1) 1) (xcl-sl-r1-p (at p4 2) 27) (xcl-sl-mem-p p4 27 384 8 1)
+                              (fx= (at p5 1) 11) (xcl-sl-r1-p (at p5 2) 26) (xcl-sl-r1-p (at p5 3) 28) (fx= (at p5 9) 69632)
+                              (fx= (at p6 1) 1) (xcl-sl-r1-p (at p6 2) 26) (xcl-sl-mem-p p6 26 392 8 1)
+                              (fx= (at p7 1) 11) (xcl-sl-r1-p (at p7 2) 29) (xcl-sl-r1-p (at p7 3) 31) (fx= (at p7 9) (fx- base 16))
+                              (fx= (at p8 1) 2) (fx= (at p8 9) 0) (xcl-sl-mem-p p8 29 0 8 2)
+                              (fx= (at p9 1) 2) (xcl-sl-r1-p (at p9 2) 16)
+                              (fx= (at p10 1) 1) (xcl-sl-r1-p (at p10 3) 16) (xcl-sl-mem-p p10 29 -8 8 2)
+                              (fx= (at p11 1) 2) (xcl-sl-r1-p (at p11 2) 16) (fx= (at p11 9) 7)))))
+            0
+            (let* ((n (at (get im (fx+ p 9)) 9))
+                   (raw-b (fx* (fx+ n 3) 8))
+                   (want-base (if (fx= (fxand raw-b 15) 0) raw-b (fx+ raw-b 8)))
+                   (q (fx+ (fx+ p 12) n)))
+              (if (or (fx< n 1) (fx> n 16) (not (fx= k (if (fx< n 8) n 8))) (not (fx= base want-base))
+                      (fx> (fx+ q 8) ni)
+                      (not (xcl-sl-a64-nils-p im (fx+ p 12) ni 0 n))
+                      (let ((q0 (get im q)) (q1 (get im (fx+ q 1))) (q2 (get im (fx+ q 2)))
+                            (q3 (get im (fx+ q 3))) (q4 (get im (fx+ q 4))) (q5 (get im (fx+ q 5)))
+                            (q6 (get im (fx+ q 6))))
+                        (not (and (fx= (at q0 1) 2) (xcl-sl-r1-p (at q0 2) 19) (fx= (at q0 9) 7)
+                                  (fx= (at q1 1) 2) (xcl-sl-r1-p (at q1 2) 20) (fx= (at q1 9) 7)
+                                  (fx= (at q2 1) 2) (xcl-sl-r1-p (at q2 2) 21) (fx= (at q2 9) 7)
+                                  (fx= (at q3 1) 2) (xcl-sl-r1-p (at q3 2) 22) (fx= (at q3 9) 7)
+                                  (fx= (at q4 1) 11) (xcl-sl-r1-p (at q4 2) 9) (xcl-sl-r1-p (at q4 3) 31)
+                                  (fx= (at q4 9) (fx+ base 288))
+                                  (fx= (at q5 1) 12) (xcl-sl-r1-p (at q5 2) 11)
+                                  (fx= (at q6 1) 11) (xcl-sl-r1-p (at q6 2) 11) (xcl-sl-r1-p (at q6 3) 11)))))
+                0
+                (let ((mstart
+                        (cond
+                          ((and (fx<= (fx+ q 10) ni)
+                                (let ((q7 (get im (fx+ q 7))) (q8 (get im (fx+ q 8))) (q9 (get im (fx+ q 9))))
+                                  (and (fx= (at q7 1) 12) (xcl-sl-r1-p (at q7 2) 12)
+                                       (fx= (at q8 1) 11) (xcl-sl-r1-p (at q8 2) 12) (xcl-sl-r1-p (at q8 3) 12)
+                                       (xcl-sl-call-p q9 asym "__xa_a64_tramp_entry"))))
+                           (fx+ q 10))
+                          ((xcl-sl-call-p (get im (fx+ q 7)) asym "__xa_a64_tramp_enter_os")
+                           (fx+ q 8))
+                          (t -1))))
+                  (if (fx< mstart 0)
+                    0
+                    (let ((after-m (xcl-sl-a64-marshal im mstart ni 0 n base fsz asym)))
+                      (if (and (fx>= after-m 0) (xcl-sl-a64-laa-p im after-m ni 0 n asym syms)) n 0))))))))))))
+
+;; Decode and relocation-check paired `xa_lf_slow_<base>` ELF symbol entry `e` (`pk == 6` relocations, zero gaps) and
+;; extract its verified C-ABI parameter count (`1..16`), or `0` fail-closed.
+(def xcl-shim-slow-nargs ((s str) (arch str) e (et-rel bool) rel-info syms sec-asym asym-all) -> i64
+  (if (or (null e) (not (vecp e)))
+    0
+    (let* ((off (at e 0)) (addr (at e 1)) (sz (at e 2))
+           (shndx (if (fx> (len e) 3) (at e 3) -1)))
+      (if (or (fx<= sz 0) (fx> sz 16384))
+        0
+        (let* ((asym (if et-rel (get-or sec-asym shndx (map)) asym-all))
+               (d (xcl-dec-loop s off (fx+ off sz) off addr arch 0 (map) (map) nil))
+               (im (at d 0)) (om (at d 1)) (ni (at d 2))
+               (dec-err (or (not (null (at d 3)))
+                            (if (fx= ni 0) t (let ((last (get im (fx- ni 1)))) (fx< (fx+ (at last 11) (at last 0)) sz)))))
+               (rr (if et-rel (xcl-shim-check-relas rel-info shndx im om ni addr sz arch 6 asym) (vec (map) nil nil)))
+               (rel-err (not (null (at rr 2))))
+               (gobjs (if (and (vecp rel-info) (fx> (len rel-info) 2)) (at rel-info 2) nil)))
+          (cond
+            ((or dec-err rel-err) 0)
+            ((equal arch "aarch64") (xcl-shim-slow-nargs-a64 im om ni addr asym syms))
+            (t (xcl-shim-slow-nargs-x64 im om ni addr (fx+ addr sz) et-rel (at rr 0) gobjs asym syms))))))))
+
+;; Prepend `acc` in reverse onto `tail` in `O(|acc|)`.
+(def- xcl-rev-prepend (acc tail)
+  (if (null acc) tail (xcl-rev-prepend (cdr acc) (cons (car acc) tail))))
+
+;; Split list `xs` after `m` elements into `(cons prefix rest)`.
+(def- xcl-rela-split (xs (m i64) acc)
+  (if (or (fx<= m 0) (null xs)) (cons (reverse acc) xs) (xcl-rela-split (cdr xs) (fx- m 1) (cons (car xs) acc))))
+
+;; Merge two ascending `SHT_RELA` record lists by `r_offset` (`(at r 0)`) in linear time.
+(def- xcl-rela-merge (a b acc)
+  (cond
+    ((null a) (xcl-rev-prepend acc b))
+    ((null b) (xcl-rev-prepend acc a))
+    ((fx<= (at (car a) 0) (at (car b) 0)) (xcl-rela-merge (cdr a) b (cons (car a) acc)))
+    (t (xcl-rela-merge a (cdr b) (cons (car b) acc)))))
+
+;; Merge-sort `SHT_RELA` records ascending by `r_offset` in `O(R log R)`.
+(def- xcl-rela-sort (xs (n i64))
+  (if (fx<= n 1)
+    xs
+    (let* ((m (fxshr n 1)) (sp (xcl-rela-split xs m nil)))
+      (xcl-rela-merge (xcl-rela-sort (car sp) m) (xcl-rela-sort (cdr sp) (fx- n m)) nil))))
+
+;; Count `SHT_RELA` records in `rs` and check for any malformed negative `r_offset` in one `O(R)` pass.
+(def- xcl-rela-count-chk (rs (cnt i64)) -> i64
+  (cond
+    ((null rs) cnt)
+    ((fx< (at (car rs) 0) 0) -1)
+    (t (xcl-rela-count-chk (cdr rs) (fx+ cnt 1)))))
+
+;; Convert one section's raw relocation list into an ascending `r_offset` vector via single-pass `rt_b_list_to_vec`
+;; (`(apply vec ...)` in `O(R log R)` total, zero `rt_b_put` copying), or `'malformed`/`'bad`/`'rel-bad`.
+(def- xcl-rela-finalize-sec (rs)
+  (cond
+    ((or (null rs) (eq rs 'bad) (eq rs 'rel-bad)) rs)
+    (t (let ((cnt (xcl-rela-count-chk rs 0)))
+         (cond
+           ((fx< cnt 0) 'malformed)
+           ((fx= cnt 0) nil)
+           (t (apply vec (xcl-rela-sort rs cnt))))))))
+
+;; Binary-search sorted `SHT_RELA` vector `rvec[lo..hi)` for the smallest index with `r_offset >= target` in `O(log R)`.
+(def- xcl-rela-lower-bound (rvec (lo i64) (hi i64) (target i64)) -> i64
+  (if (fx>= lo hi)
+    lo
+    (let ((mid (fxshr (fx+ lo hi) 1)))
+      (if (fx< (at (at rvec mid) 0) target)
+        (xcl-rela-lower-bound rvec (fx+ mid 1) hi target)
+        (xcl-rela-lower-bound rvec lo mid target)))))
+
+;; True when `op == 7` text `txt` is strictly a non-control-flow scalar-math/FP/CRC32 instruction (never an indirect
+;; transfer, syscall, trap, or unknown opcode), allowing non-crypto FP/div/crc32 unified leaves to stay excluded.
+(def- xcl-shim-nonctrl-bad-p ((arch str) (txt str)) -> bool
+  (if (equal arch "aarch64")
+    (or (equal txt "udiv (variable-latency divide)")
+        (equal txt "sdiv (variable-latency divide)")
+        (equal txt "fdiv (variable-latency divide)")
+        (equal txt "fsqrt (variable latency)")
+        (and (fx>= (len txt) 22) (equal (sub txt 0 22) "unmodeled SIMD/FP word")))
+    (or (equal txt "div (variable-latency divide)")
+        (equal txt "idiv (variable-latency divide)")
+        (equal txt "cqo/cdq (unmodeled)")
+        (equal txt "scalar FP (unmodeled)")
+        (equal txt "crc32 (unmodeled)"))))
+
+;; Scan decoded instructions `im[i..n)` of a non-stock `xa_lf_fast_<base>` for ANY non-bailout external transfer
+;; or privileged/TC/syscall op (`call`/`bl`, `op in {19,20,21,23}`, TC-register access, external `jmp`/`b`/`jcc`/`cbr`
+;; not targeting `slow-nm`, or non-exempt `op == 7`), returning `(cons rt-row-or-nil has-ext-xfer-p)`.
+(def- xcl-shim-scan-fast ((arch str) im (i i64) (n i64) (addr i64) (end i64) asym rt-map (slow-nm str) rt-row (has-xfer bool))
+  (if (fx>= i n)
+    (cons rt-row has-xfer)
+    (let* ((ins (get im i)) (op (at ins 1)) (tgt (at ins 5)) (txt (at ins 6))
+           (is-call (fx= op 18))
+           (is-priv (or (fx= op 19) (fx= op 20) (fx= op 21) (fx= op 23)))
+           (is-tc (not (null (xcl-shim-tc-reg-err arch 5 ins))))
+           (is-ext-br (and (or (fx= op 3) (fx= op 4) (fx= op 5)) (or (fx< tgt addr) (fx>= tgt end))))
+           (tnm (if (and (or is-call is-ext-br) (not (null asym))) (get asym tgt) nil))
+           (is-bail (and (fx= op 5) is-ext-br (stringp tnm) (equal tnm slow-nm)))
+           (is-ctrl-bad (and (fx= op 7) (not (xcl-shim-nonctrl-bad-p arch txt))))
+           (xfer (or is-call is-priv is-tc (and is-ext-br (not is-bail)) is-ctrl-bad))
+           (rt1 (if (and (or is-call (and (fx= op 5) is-ext-br (not is-bail)))
+                         (null rt-row) (stringp tnm) (has rt-map tnm))
+                  (get rt-map tnm) rt-row)))
+      (xcl-shim-scan-fast arch im (fx+ i 1) n addr end asym rt-map slow-nm rt1 (or has-xfer xfer)))))
+
+;; Discover all non-stock zero-copy crypto shims (`xa_lf_fast_<base>`) in `O(S + B_fast + K_fast log R)` using the
+;; prebuilt single-pass `sec-asym` / `asym-all` map and sorted `rel-info` index. Any `xa_lf_fast_<base>` carrying an
+;; unresolved/relocated external transfer (validated per-instruction via `xcl-shim-check-relas`, rejecting `R_X86_64_PC32`
+;; on branches/calls/unmodeled ops), decode error, indirect transfer/syscall, or `'dup`/`'bad` symbol metadata is
+;; retained with a fail-closed guarded policy so `--ct-leaf` never silently skips it. Returns `(vec smap-ext dyn-names)`.
+(def xcl-shim-discover-dyn ((s str) (arch str) syms (et-rel bool) rel-info smap sec-asym asym-all)
+  (let* ((rt-map (xcl-shim-rt-map))
+         (st (map-fold
+               (lambda (acc (nm str) e)
+                 (if (not (and (fx> (len nm) 11) (equal (sub nm 0 11) "xa_lf_fast_")))
+                   acc
+                   (let ((base (sub nm 11 (len nm))))
+                     (cond
+                       ((has (car acc) base) acc)
+                       ((not (vecp e))
+                        (let* ((ns0 (cons nm (cdr acc)))
+                               (ns1 (if (not (null (get syms base))) (cons base ns0) ns0)))
+                          (cons (car acc) ns1)))
+                       (t
+                        (let* ((shndx (if (fx> (len e) 3) (at e 3) -1))
+                               (asym (if et-rel (get-or sec-asym shndx (map)) asym-all))
+                               (off (at e 0)) (addr (at e 1)) (sz (at e 2)) (end (fx+ addr sz))
+                               (d (xcl-dec-loop s off (fx+ off sz) off addr arch 0 (map) (map) nil))
+                               (im (at d 0)) (om (at d 1)) (ni (at d 2))
+                               (dec-err (if (fx= ni 0) (fx> sz 0)
+                                          (let ((last (get im (fx- ni 1)))) (fx< (fx+ (at last 11) (at last 0)) sz))))
+                               (slow-nm (cat "xa_lf_slow_" base))
+                               (sc (xcl-shim-scan-fast arch im 0 ni addr end asym rt-map slow-nm nil nil))
+                               (rt-row (car sc))
+                               (rel-err (and et-rel (not (null (at (xcl-shim-check-relas rel-info shndx im om ni addr sz arch 5 asym) 2)))))
+                               (has-xfer (or (cdr sc) dec-err rel-err)))
+                          (cond
+                            ((and (not (null rt-row)) (not dec-err) (not rel-err))
+                             (let* ((c-na (xcl-shim-slow-nargs s arch (get syms slow-nm) et-rel rel-info syms sec-asym asym-all))
+                                    (grow (list base (nth 1 rt-row) (nth 2 rt-row) c-na (nth 3 rt-row) 'guarded))
+                                    (ns0 (cons nm (cdr acc)))
+                                    (ns1 (if (not (null (get syms base))) (cons base ns0) ns0)))
+                               (cons (put (car acc) base grow) ns1)))
+                            ((or (not (null rt-row)) has-xfer)
+                             (let* ((grow (list base "" "" 0 0 'guarded))
+                                    (ns0 (cons nm (cdr acc)))
+                                    (ns1 (if (not (null (get syms base))) (cons base ns0) ns0)))
+                               (cons (put (car acc) base grow) ns1)))
+                            (t acc))))))))
+               (cons smap nil) syms)))
+    (vec (car st) (reverse (cdr st)))))
+
+;; For `pk == 5` fast shims, build initial `UNDEF (15)` register bindings for every volatile register beyond the
+;; validated incoming C-ABI arity `c-nargs`, all scratch volatile GPRs, all caller-saved SIMD registers (`xmm/ymm0..15`
+;; on x86-64; `v0..v7` and `v16..v31` on AArch64), and flags so undeclared inputs fail closed on all boundaries.
+(def xcl-shim-undef-init ((arch str) pol)
+  (if (not (fx= (at pol 0) 5))
+    nil
+    (let* ((a64 (equal arch "aarch64"))
+           (na (xcl-shim-nargs pol))
+           (aregs (if a64 '(0 1 2 3 4 5 6 7) '(7 6 2 1 8 9)))
+           (extra (if a64
+                    (xav-append-fast '(8 9 10 11 12 13 14 15 16 17 80)
+                      (xav-append-fast (xcl-range 32 40 nil) (xcl-range 48 64 nil)))
+                    (xav-append-fast '(0 10 11 80) (xcl-range 16 80 nil)))))
+      (xcl-shim-undef-rest aregs na 0 (xcl-shim-undef-all extra nil)))))
+
+;; Prepend `(k . 15)` (`UNDEF`) entry bindings for every register key in `ks`.
+(def- xcl-shim-undef-all (ks acc)
+  (if (null ks) acc (xcl-shim-undef-all (cdr ks) (cons (cons (car ks) 15) acc))))
+
+;; Prepend `(k . 15)` (`UNDEF`) entry bindings for every argument register `i >= na` in `aregs`.
+(def- xcl-shim-undef-rest (aregs (na i64) (i i64) acc)
+  (if (null aregs)
+    acc
+    (xcl-shim-undef-rest (cdr aregs) na (fx+ i 1)
+      (if (fx< i na) acc (cons (cons (car aregs) 15) acc)))))
+
+;; Build a section-keyed reverse map `(shndx -> (addr -> sym-name | 'dup))` across ALL executable symbols in a
+;; single `O(S)` pass over `syms` (used on `ET_REL` objects including `--function-sections` builds).
+(def xcl-addr-sym-map-by-sec (syms)
+  (map-fold
+    (lambda (acc nm e)
+      (if (and (vecp e) (fx> (len e) 3))
+        (let* ((sh (at e 3)) (a (at e 1))
+               (sm (get-or acc sh (map)))
+               (prev (get sm a))
+               (nv (cond ((null prev) nm) ((equal prev nm) nm) (t 'dup))))
+          (put acc sh (put sm a nv)))
+        acc))
+    (map) syms))
+
 ;; Build a section-scoped reverse map `(addr -> sym-name | 'dup)` over executable symbols in section `want-shndx`
 ;; (or all executable sections when `want-shndx < 0` on linked ELFs). Collisions record `'dup` fail-closed.
 (def xcl-addr-sym-map-sec (syms (want-shndx i64))
@@ -514,31 +1602,135 @@
 ;; Backwards-compatible wrapper over `xcl-addr-sym-map-sec` without section filtering.
 (def xcl-addr-sym-map (syms) (xcl-addr-sym-map-sec syms -1))
 
-;; Find section index matching `name` in ELF section header string table with strict bounds checking, or -1.
-(def- xcl-find-sec-named ((s str) (shoff i64) (shnum i64) (shstr-off i64) (i i64) (name str)) -> i64
-  (if (fx>= i shnum)
-    -1
-    (let* ((noff (bytes-u32-at s (fx+ shoff (fx* i 64))))
-           (p (fx+ shstr-off noff)))
-      (if (and (fx>= noff 0) (fx< p (len s)) (equal (xcl-cstr s p) name))
-        i
-        (xcl-find-sec-named s shoff shnum shstr-off (fx+ i 1) name)))))
+;; True when `[va, va + 8)` lies completely inside a writable, non-executable `PT_LOAD` segment (`PF_W`, `!PF_X`)
+;; and its 4 KiB loader page span overlaps no non-writable or executable `PT_LOAD` segment.
+(def- xcl-ptload-rw-ok ((s str) (phoff i64) (phent i64) (phnum i64) (i i64) (va i64) (hits i64)) -> bool
+  (if (fx>= i phnum)
+    (fx> hits 0)
+    (let ((p (fx+ phoff (fx* i phent))))
+      (if (not (fx= (bytes-u32-at s p) 1))
+        (xcl-ptload-rw-ok s phoff phent phnum (fx+ i 1) va hits)
+        (let* ((pf (bytes-u32-at s (fx+ p 4)))
+               (pv (bytes-u64-at s (fx+ p 16)))
+               (pmsz (bytes-u64-at s (fx+ p 40))))
+          (if (not (and (fixnump pv) (fixnump pmsz) (fx>= pv 0) (fx>= pmsz 0)))
+            nil
+            (let* ((end (fx+ va 8))
+                   (pve (fx+ pv pmsz))
+                   (va-pg (fxand va -4096))
+                   (end-pg (fxand (fx+ end 4095) -4096))
+                   (pv-pg (fxand pv -4096))
+                   (pve-pg (fxand (fx+ pve 4095) -4096)))
+              (cond
+                ((or (fx< pve pv) (fx< va 0) (fx<= end va) (fx< end-pg va-pg) (fx< pve-pg pv-pg)) nil)
+                ((or (fx<= end-pg pv-pg) (fx>= va-pg pve-pg))
+                 (xcl-ptload-rw-ok s phoff phent phnum (fx+ i 1) va hits))
+                ((and (not (fx= (fxand pf 2) 0)) (fx= (fxand pf 1) 0)
+                      (fx>= va pv) (fx<= end pve))
+                 (xcl-ptload-rw-ok s phoff phent phnum (fx+ i 1) va (fx+ hits 1)))
+                (t nil)))))))))
 
-;; Collect ALL `SHT_RELA` (and fail-closed `SHT_REL`) sections by their `sh_info` target section index, resolving
-;; each `SHT_RELA` section via its own validated `sh_link` `SHT_SYMTAB` and validating all `sh_entsize == 24` fields.
-;; Returns `(vec etype sec-map)` where `sec-map[shndx]` is the relocation list, `'bad`, or `'rel-bad`.
+;; True when `s` at `p` matches exact NUL-terminated ASCII name `want` strictly inside `[stro, str-end)` in `O(|want|)`.
+(def- xcl-strtab-eq-p ((s str) (p i64) (str-end i64) (want str)) -> bool
+  (let ((wl (len want)))
+    (and (fx<= (fx+ p (fx+ wl 1)) str-end)
+         (fx= (at s (fx+ p wl)) 0)
+         (equal (sub s p (fx+ p wl)) want))))
+
+;; Collect section-validated `STT_OBJECT` definitions for exact runtime gate counters `rt_lib_err_active` and
+;; `rt_lib_leaf_gate` in strict worst-case `O(S)` time (fixed-length NUL-terminated match strictly inside `.strtab`;
+;; zero unbounded rescans and zero per-symbol `PT_LOAD` scans). Validates `fixnump` numeric domains, writable
+;; non-executable `PROGBITS`/`NOBITS` sections, full 8-byte section bounds, and `SHT_PROGBITS` file extents.
+(def- xcl-elf-gate-objs ((s str) (shoff i64) (shnum i64) (so i64) (stro i64) (str-end i64) (i i64) (n i64) acc)
+  (if (fx>= i n)
+    acc
+    (let* ((e (fx+ so (fx* i 24)))
+           (nm-off (bytes-u32-at s e))
+           (p (fx+ stro nm-off))
+           (nm (if (and (fx>= nm-off 0) (fx>= p stro) (fx< p str-end))
+                 (cond
+                   ((xcl-strtab-eq-p s p str-end "rt_lib_err_active") "rt_lib_err_active")
+                   ((xcl-strtab-eq-p s p str-end "rt_lib_leaf_gate") "rt_lib_leaf_gate")
+                   (t ""))
+                 "")))
+      (if (fx= (len nm) 0)
+        (xcl-elf-gate-objs s shoff shnum so stro str-end (fx+ i 1) n acc)
+        (let* ((st-ty (fxand (at s (fx+ e 4)) 15))
+               (shndx (bytes-u16-at s (fx+ e 6)))
+               (val (bytes-u64-at s (fx+ e 8)))
+               (sz (bytes-u64-at s (fx+ e 16)))
+               (sec-ok
+                 (and (fx= st-ty 1) (fx> shndx 0) (fx< shndx shnum)
+                      (fixnump val) (fixnump sz) (fx>= sz 8)
+                      (fx>= val 0) (fx> (fx+ val 8) val)
+                      (let* ((tsh (xcl-shdr s shoff shndx)) (tsty (at tsh 0))
+                             (tflg (at tsh 1)) (tva (at tsh 2)) (toff (at tsh 3)) (tsz (at tsh 4)))
+                        (and (fixnump tflg) (fixnump tva) (fixnump toff) (fixnump tsz)
+                             (or (fx= tsty 1) (fx= tsty 8))
+                             (fx= (fxand tflg 7) 3)
+                             (fx>= tva 0) (fx>= tsz 8) (fx>= (fx+ tva tsz) tva)
+                             (fx>= val tva) (fx<= (fx+ val 8) (fx+ tva tsz))
+                             (or (fx= tsty 8)
+                                 (and (fx>= toff 0) (fx<= toff (len s))
+                                      (fx<= tsz (fx- (len s) toff))))))))
+               (rec (if sec-ok (vec shndx val) 'bad))
+               (prev (get acc nm))
+               (nv (cond
+                     ((not sec-ok) 'bad)
+                     ((eq prev 'bad) 'bad)
+                     ((or (null prev) (equal prev rec)) rec)
+                     (t 'dup))))
+          (xcl-elf-gate-objs s shoff shnum so stro str-end (fx+ i 1) n (put acc nm nv)))))))
+
+;; Validate one surviving gate counter entry (`"rt_lib_err_active"` or `"rt_lib_leaf_gate"`) against linked-ELF
+;; page-granularity `PT_LOAD` permissions in `O(P)`, yielding strict `O(S + P)` total gate validation.
+(def- xcl-elf-gate-ptload-chk ((s str) (etype i64) phoff (phent i64) (phnum i64) gobjs (nm str))
+  (let ((rec (get gobjs nm)))
+    (if (or (fx= etype 1) (not (vecp rec)))
+      gobjs
+      (let ((ok (and (fixnump phoff) (fx> phnum 0) (fx>= phent 56) (fx>= phoff 0) (fx<= phoff (len s))
+                     (fx<= (fx* phnum phent) (fx- (len s) phoff))
+                     (xcl-ptload-rw-ok s phoff phent phnum 0 (at rec 1) 0))))
+        (if ok gobjs (put gobjs nm 'bad))))))
+
+;; Collect ALL `SHT_RELA` (and fail-closed `SHT_REL`) sections by their `sh_info` target section index in `O(R)`
+;; without prefix copying, then sort each target section's records ONCE into an ascending `r_offset` vector (`O(R log R)`),
+;; plus validate runtime gate counters in strict `O(S + P)`. Returns `(vec etype sec-map gate-objs)`.
 (def xcl-elf-text-relas ((s str) (shoff i64) (shnum i64) (etype i64))
   (let ((sym-idx (xcl-find-symtab s shoff 0 shnum)))
     (if (fx< sym-idx 0)
-      (vec etype (map))
+      (vec etype (map) (map))
       (let* ((ssh (xcl-shdr s shoff sym-idx))
-             (soff (at ssh 3)) (ssz (at ssh 4)) (sent (at ssh 7)))
-        (if (or (fx< soff 0) (fx< ssz 0) (not (fx= sent 24)) (not (fx= (fxmod ssz 24) 0)) (fx> (fx+ soff ssz) (len s)))
-          (vec etype 'bad)
-          (vec etype (xcl-elf-sec-relas-loop s shoff shnum sym-idx 0 (map))))))))
+             (soff (at ssh 3))
+             (ssz (at ssh 4))
+             (slk (at ssh 5))
+             (sent (at ssh 7)))
+        (if (or (not (fixnump soff)) (not (fixnump ssz)) (not (fixnump sent))
+                (fx< soff 0) (fx< ssz 0) (fx> soff (len s)) (fx> ssz (fx- (len s) soff))
+                (not (fx= sent 24)) (not (fx= (fxmod ssz 24) 0)) (fx< slk 0) (fx>= slk shnum))
+          (vec etype 'bad (map))
+          (let* ((lsh (xcl-shdr s shoff slk))
+                 (lsty (at lsh 0)) (stro (at lsh 3)) (strsz (at lsh 4))
+                 (str-ok (and (fx= lsty 3) (fixnump stro) (fixnump strsz)
+                              (fx>= stro 0) (fx> strsz 0) (fx<= stro (len s))
+                              (fx<= strsz (fx- (len s) stro))
+                              (fx= (at s stro) 0) (fx= (at s (fx- (fx+ stro strsz) 1)) 0)))
+                 (phoff (if (fx>= (len s) 64) (bytes-u64-at s 32) 0))
+                 (phent (if (fx>= (len s) 64) (bytes-u16-at s 54) 0))
+                 (phnum (if (fx>= (len s) 64) (bytes-u16-at s 56) 0))
+                 (g0 (if str-ok
+                       (xcl-elf-gate-objs s shoff shnum soff stro (fx+ stro strsz) 0 (fx/ ssz 24) (map))
+                       (map)))
+                 (g1 (xcl-elf-gate-ptload-chk s etype phoff phent phnum g0 "rt_lib_err_active"))
+                 (gobjs (xcl-elf-gate-ptload-chk s etype phoff phent phnum g1 "rt_lib_leaf_gate"))
+                 (smap (map-fold
+                         (lambda (acc (sh i64) rs) (put acc sh (xcl-rela-finalize-sec rs)))
+                         (map)
+                         (xcl-elf-sec-relas-loop s shoff shnum sym-idx 0 (map)))))
+            (vec etype smap gobjs)))))))
 
-;; Walk all section headers 0..shnum-1, indexing every `SHT_RELA (4)` / `SHT_REL (9)` section by `sh_info` and
-;; validating each `SHT_RELA`'s own `sh_link` symbol table and `sh_entsize == 24`.
+;; Walk all section headers 0..shnum-1, indexing every `SHT_RELA (4)` / `SHT_REL (9)` section by `sh_info` in `O(R)`
+;; (prepending directly onto any existing target list with zero copies) and validating each `sh_link` and `sh_entsize`.
 (def- xcl-elf-sec-relas-loop ((s str) (shoff i64) (shnum i64) (sym-idx i64) (i i64) acc)
   (if (fx>= i shnum)
     acc
@@ -551,22 +1743,25 @@
          (let* ((prev (get acc info))
                 (lk-ok (and (fx>= lk 0) (fx< lk shnum) (fx= lk sym-idx)))
                 (lsh (if lk-ok (xcl-shdr s shoff lk) nil))
-                (l-ok (and lk-ok (fx= (at lsh 0) 2) (fx= (at lsh 7) 24)
-                           (fx>= (at lsh 3) 0) (fx>= (at lsh 4) 0) (fx= (fxmod (at lsh 4) 24) 0)
-                           (fx<= (fx+ (at lsh 3) (at lsh 4)) (len s))))
-                (r-ok (and (fx= rent 24) (fx>= roff 0) (fx>= rsz 0) (fx= (fxmod rsz 24) 0)
-                           (fx<= (fx+ roff rsz) (len s)))))
+                (l-ok (and lk-ok (fx= (at lsh 0) 2)
+                           (fixnump (at lsh 3)) (fixnump (at lsh 4)) (fixnump (at lsh 7))
+                           (fx= (at lsh 7) 24) (fx>= (at lsh 3) 0) (fx>= (at lsh 4) 0)
+                           (fx= (fxmod (at lsh 4) 24) 0) (fx<= (at lsh 3) (len s))
+                           (fx<= (at lsh 4) (fx- (len s) (at lsh 3)))))
+                (r-ok (and (fixnump roff) (fixnump rsz) (fixnump rent)
+                           (fx= rent 24) (fx>= roff 0) (fx>= rsz 0) (fx= (fxmod rsz 24) 0)
+                           (fx<= roff (len s)) (fx<= rsz (fx- (len s) roff)))))
            (if (or (eq prev 'bad) (eq prev 'rel-bad) (not l-ok) (not r-ok))
              (xcl-elf-sec-relas-loop s shoff shnum sym-idx (fx+ i 1) (put acc info 'bad))
-             (let ((rs (xcl-elf-rela-loop s roff (fx/ rsz 24) (at lsh 3) (fx/ (at lsh 4) 24) 0 nil)))
-               (xcl-elf-sec-relas-loop s shoff shnum sym-idx (fx+ i 1)
-                 (put acc info (if (null prev) rs (xav-append-fast prev rs))))))))
+             (let ((rs (xcl-elf-rela-loop s roff (fx/ rsz 24) (at lsh 3) (fx/ (at lsh 4) 24) 0 prev)))
+               (xcl-elf-sec-relas-loop s shoff shnum sym-idx (fx+ i 1) (put acc info rs))))))
         (t (xcl-elf-sec-relas-loop s shoff shnum sym-idx (fx+ i 1) acc))))))
 
-;; Scan every `.rela.text` entry safely using `bytes-u32-at` (`r_type`, `r_sym`) and signed `bytes-i64-at` (`r_addend`).
+;; Scan every `SHT_RELA` entry safely using `bytes-u32-at` (`r_type`, `r_sym`) and signed `bytes-i64-at` (`r_addend`),
+;; prepending directly onto `acc` in `O(R)` (sorted later in `xcl-rela-finalize-sec`).
 (def- xcl-elf-rela-loop ((s str) (roff i64) (rn i64) (soff i64) (sn i64) (i i64) acc)
   (if (fx>= i rn)
-    (reverse acc)
+    acc
     (let* ((e (fx+ roff (fx* i 24)))
            (off (bytes-u64-at s e))
            (rt (bytes-u32-at s (fx+ e 8)))
@@ -583,27 +1778,28 @@
             (xcl-elf-rela-loop s roff rn soff sn (fx+ i 1)
               (cons (vec off rt st-type st-shndx st-val addend) acc))))))))
 
-;; Binary search `im[lo..hi]` (strictly sorted by byte offset `ins[11]`) for instruction containing `rel-off`, or -1.
-(def- xcl-find-ins-bsearch (im (lo i64) (hi i64) (rel-off i64)) -> i64
-  (if (fx> lo hi)
-    -1
-    (let* ((mid (fxshr (fx+ lo hi) 1))
-           (ins (get im mid))
-           (ioff (at ins 11))
-           (ilen (at ins 0)))
-      (cond
-        ((fx< rel-off ioff) (xcl-find-ins-bsearch im lo (fx- mid 1) rel-off))
-        ((fx>= rel-off (fx+ ioff ilen)) (xcl-find-ins-bsearch im (fx+ mid 1) hi rel-off))
-        (t mid)))))
+;; Probe `om` backward by `d = 0..14` bytes (x86-64 architectural max instruction length = 15, AArch64 = 4) to locate
+;; the unique decoded instruction containing `rel-off` at or after monotonic cursor `cur` in strict `O(1)` time.
+(def- xcl-om-probe (im om (cur i64) (n i64) (rel-off i64) (d i64)) -> i64
+  (let ((p (fx- rel-off d)))
+    (if (or (fx> d 14) (fx< p 0))
+      n
+      (let ((hit (get om p)))
+        (if (fixnump hit)
+          (if (and (fx>= hit cur) (fx< hit n)
+                   (let ((ins (get im hit))) (fx< rel-off (fx+ (at ins 11) (at ins 0)))))
+            hit n)
+          (xcl-om-probe im om cur n rel-off (fx+ d 1)))))))
 
-;; Find the instruction index containing byte offset `rel-off` (`0 <= rel-off < size`) in O(1) exact / O(log N) interior, or -1.
-(def- xcl-find-ins-at-off (im om (n i64) (rel-off i64)) -> i64
-  (let ((exact (get om rel-off)))
-    (if (fixnump exact) exact (xcl-find-ins-bsearch im 0 (fx- n 1) rel-off))))
+;; Locate the unique decoded instruction containing `rel-off` at or after monotonic cursor `cur` in strict `O(1)` time
+;; (`<= 15` bounded `om` probes on x86-64, `<= 4` on AArch64).
+(def xcl-adv-ins (im om (cur i64) (n i64) (rel-off i64)) -> i64
+  (if (or (fx>= cur n) (fx< rel-off 0)) n (xcl-om-probe im om cur n rel-off 0)))
 
 ;; Validate EVERY `SHT_RELA` relocation targeting `sym-shndx` overlapping `[addr, addr + size)` in an `ET_REL` object
-;; (fail closed on any branch/call relocation, `SHT_REL`, symbol-targeted relocation, or unexpected type) and extract
-;; intra-function catch leaders for slow shims (`pk == 6`). Returns `(vec catch-map catch-leaders errs)`.
+;; in `O(log R)` when clean or `O(log R + R_sym)` via lower-bound search + `O(1)` bounded `om` backward probe
+;; over the pre-sorted per-section vector (failing closed on any branch/call relocation, `SHT_REL`, malformed entry,
+;; symbol-targeted relocation, or unexpected type). Returns `(vec catch-map catch-leaders errs)`.
 (def xcl-shim-check-relas (rel-info (sym-shndx i64) im om (n i64) (addr i64) (size i64) (arch str) (pk i64) asym)
   (if (or (null rel-info) (not (vecp rel-info)))
     (vec (map) nil nil)
@@ -615,9 +1811,18 @@
         (t
          (let ((relas (get sec-map sym-shndx)))
            (cond
+             ((null relas) (vec (map) nil nil))
              ((eq relas 'bad) (vec (map) nil (list ": corrupt SHT_RELA section in ET_REL object")))
              ((eq relas 'rel-bad) (vec (map) nil (list ": unsupported SHT_REL section targeting shim section (fail closed)")))
-             (t (xcl-shim-rela-loop relas sym-shndx im om n addr (fx+ addr size) arch pk asym (map) (map) nil nil)))))))))
+             ((eq relas 'malformed) (vec (map) nil (list ": malformed SHT_RELA entry (out-of-range offset/sym/addend)")))
+             ((vecp relas)
+              (let* ((rn (len relas))
+                     (end (fx+ addr size))
+                     (i0 (xcl-rela-lower-bound relas 0 rn (fx- addr 7))))
+                (if (or (fx>= i0 rn) (fx>= (at (at relas i0) 0) end))
+                  (vec (map) nil nil)
+                  (xcl-shim-rela-loop relas i0 rn 0 sym-shndx im om n addr end arch pk asym (map) (map) nil nil))))
+             (t (vec (map) nil (list ": corrupt SHT_RELA index in ET_REL object"))))))))))
 
 ;; Conservative byte width patched by ELF64 relocation type `rt` on `arch` (used for boundary-overlap detection).
 (def- xcl-rela-patch-width ((arch str) (rt i64)) -> i64
@@ -648,37 +1853,36 @@
                   (or (not (fx= op 12)) (fx= (at mem 3) 8))
                   (or (not (fx= st-sh text-idx)) (fx= op 12))))))))
 
-;; Fold `SHT_RELA` records whose patch span `[roff, roff+pwid)` overlaps `[addr, end)`, validating each relocation.
-(def- xcl-shim-rela-loop (relas (text-idx i64) im om (n i64) (addr i64) (end i64) (arch str) (pk i64) asym cm lset leaders errs)
-  (if (null relas)
+;; Fold sorted `SHT_RELA` vector `rvec[i..rn)` strictly over entries with `r_offset < end` using `O(1)` bounded `om`
+;; backward probe (`O(R_sym)` total), validating each relocation against its exact decoded instruction.
+(def- xcl-shim-rela-loop (rvec (i i64) (rn i64) (cur i64) (text-idx i64) im om (n i64) (addr i64) (end i64) (arch str) (pk i64) asym cm lset leaders errs)
+  (if (fx>= i rn)
     (vec cm leaders (reverse errs))
-    (let* ((r (car relas)) (roff (at r 0)) (rt (at r 1)) (st-ty (at r 2))
+    (let* ((r (at rvec i)) (roff (at r 0)) (rt (at r 1)) (st-ty (at r 2))
            (st-sh (at r 3)) (st-val (at r 4)) (addend (at r 5))
            (pwid (xcl-rela-patch-width arch rt))
-           (rend (if (fx< roff 0) -1 (fx+ roff pwid))))
+           (rend (fx+ roff pwid)))
       (cond
-        ((fx< roff 0)
-         (xcl-shim-rela-loop (cdr relas) text-idx im om n addr end arch pk asym cm lset leaders
-           (cons ": malformed SHT_RELA entry (out-of-range offset/sym/addend)" errs)))
-        ((or (fx<= pwid 0) (fx>= roff end) (fx<= rend addr))
-         (xcl-shim-rela-loop (cdr relas) text-idx im om n addr end arch pk asym cm lset leaders errs))
+        ((fx>= roff end) (vec cm leaders (reverse errs)))
+        ((or (fx<= pwid 0) (fx<= rend addr))
+         (xcl-shim-rela-loop rvec (fx+ i 1) rn cur text-idx im om n addr end arch pk asym cm lset leaders errs))
         ((or (fx< roff addr) (fx> rend end))
-         (xcl-shim-rela-loop (cdr relas) text-idx im om n addr end arch pk asym cm lset leaders
+         (xcl-shim-rela-loop rvec (fx+ i 1) rn cur text-idx im om n addr end arch pk asym cm lset leaders
            (cons (cat ": SHT_RELA patch span [0x" (xcl-hex roff) "..0x" (xcl-hex rend) ") partially overlaps audited symbol boundary") errs)))
         (t
          (let* ((rel-off (fx- roff addr))
-                (ii (xcl-find-ins-at-off im om n rel-off))
-                (ins (if (fx>= ii 0) (get im ii) nil))
+                (ii (xcl-adv-ins im om cur n rel-off))
+                (ins (if (and (fx< ii n) (fx>= rel-off (at (get im ii) 11))) (get im ii) nil))
                 (op (if (null ins) -1 (at ins 1)))
                 (a64 (equal arch "aarch64"))
                 (kind-ok (xcl-shim-rela-field-ok-p a64 rt st-ty st-sh text-idx rel-off pwid ins)))
            (cond
              ((not kind-ok)
-              (xcl-shim-rela-loop (cdr relas) text-idx im om n addr end arch pk asym cm lset leaders
+              (xcl-shim-rela-loop rvec (fx+ i 1) rn ii text-idx im om n addr end arch pk asym cm lset leaders
                 (cons (cat "+0x" (xcl-hex rel-off) ": forbidden or unmodeled SHT_RELA relocation (type "
                            (str rt) ", sym-type " (str st-ty) ") on op " (str op)) errs)))
              ((has cm ii)
-              (xcl-shim-rela-loop (cdr relas) text-idx im om n addr end arch pk asym cm lset leaders
+              (xcl-shim-rela-loop rvec (fx+ i 1) rn ii text-idx im om n addr end arch pk asym cm lset leaders
                 (cons (cat "+0x" (xcl-hex rel-off) ": duplicate SHT_RELA relocation on same instruction") errs)))
              ((fx= st-sh text-idx)
               (let* ((tgt (if a64 (fx+ st-val addend) (fx+ (fx+ st-val addend) 4)))
@@ -687,34 +1891,45 @@
                      (ti (if in-fn (get om (fx- tgt addr)) nil)))
                 (cond
                   ((not (or (fx= pk 6) (fx= pk 8)))
-                   (xcl-shim-rela-loop (cdr relas) text-idx im om n addr end arch pk asym cm lset leaders
+                   (xcl-shim-rela-loop rvec (fx+ i 1) rn ii text-idx im om n addr end arch pk asym cm lset leaders
                      (cons (cat "+0x" (xcl-hex rel-off) ": .text relocation forbidden outside slow shim") errs)))
                   ((and in-fn (not (null ti)))
                    (let ((seen-p (has lset ti))
                          (tag (cond ((not a64) (cons 'pc32 ti))
                                     ((fx= rt 275) (cons 'adrp ti))
                                     (t (cons 'lo12 ti)))))
-                     (xcl-shim-rela-loop (cdr relas) text-idx im om n addr end arch pk asym
+                     (xcl-shim-rela-loop rvec (fx+ i 1) rn ii text-idx im om n addr end arch pk asym
                        (put cm ii tag) (if seen-p lset (put lset ti t)) (if seen-p leaders (cons ti leaders)) errs)))
                   ((equal tnm "rt_bad_ret")
                    (let ((tag (cond ((not a64) (cons 'badret 0))
                                     ((fx= rt 275) (cons 'adrp-br 0))
                                     (t (cons 'lo12-br 0)))))
-                     (xcl-shim-rela-loop (cdr relas) text-idx im om n addr end arch pk asym
+                     (xcl-shim-rela-loop rvec (fx+ i 1) rn ii text-idx im om n addr end arch pk asym
                        (put cm ii tag) lset leaders errs)))
                   (t
-                   (xcl-shim-rela-loop (cdr relas) text-idx im om n addr end arch pk asym cm lset leaders
+                   (xcl-shim-rela-loop rvec (fx+ i 1) rn ii text-idx im om n addr end arch pk asym cm lset leaders
                      (cons (cat "+0x" (xcl-hex rel-off) ": unallowlisted .text relocation target 0x" (xcl-hex tgt)) errs))))))
              (t
-              (xcl-shim-rela-loop (cdr relas) text-idx im om n addr end arch pk asym
-                (put cm ii (cons 'other 0)) lset leaders errs)))))))))
+              (let ((tag (if (and (not a64) (fx= rt 2) (fx= op 12))
+                           (cons 'data-pc32 (cons st-sh (fx+ (fx+ st-val addend) 4)))
+                           (cons 'other 0))))
+                (xcl-shim-rela-loop rvec (fx+ i 1) rn ii text-idx im om n addr end arch pk asym
+                  (put cm ii tag) lset leaders errs))))))))))
 
-;; Arity (`nargs` in {1, 3, 4, 5, 6, 7, 8, 9, 11, 12}) of a fast or slow C-ABI crypto shim policy `pol`, or 0.
+;; C-ABI incoming arity (`c-nargs`) of a fast or slow C-ABI crypto shim policy `pol`, or 0.
 (def xcl-shim-nargs (pol) -> i64
   (let ((pk (at pol 0)))
     (if (and (or (fx= pk 5) (fx= pk 6)) (fx> (len pol) 2) (not (null (at pol 2))))
       (nth 3 (at pol 2))
       0)))
+
+;; Callee `rt_zc_*` kernel arity (`rt-nargs`) of a fast or slow C-ABI crypto shim policy `pol`, or 0.
+(def xcl-shim-rt-nargs (pol) -> i64
+  (let ((pk (at pol 0)) (row (if (fx> (len pol) 2) (at pol 2) nil)))
+    (cond
+      ((not (and (or (fx= pk 5) (fx= pk 6)) (pairp row))) 0)
+      ((fx>= (xav-list-len row) 5) (nth 4 row))
+      (t (nth 3 row)))))
 
 ;; True when an incoming stack-arg read over `[lo, end)` is inside the exact caller stack-arg window for `pol`.
 (def xcl-shim-stack-arg-ok-p ((arch str) pol (lo i64) (end i64)) -> bool
@@ -736,7 +1951,7 @@
       ((and (fx= pk 4) (or (fx= op 3) (fx= op 4)) (not (null row))
             (equal tnm (cat "xa_lf_slow_" (nth 0 row))))
        -2)
-      ((and (fx= pk 5) (fx= op 5) (not (null row)) (fx<= (nth 3 row) 6)
+      ((and (fx= pk 5) (fx= op 5) (not (null row)) (fx<= (xcl-shim-rt-nargs pol) 6)
             (equal tnm (nth 1 row)))
        -2)
       ((and (or (fx= pk 6) (fx= pk 8)) (equal tnm "rt_err_catch_depth"))
@@ -744,12 +1959,17 @@
       (t -1))))
 
 ;; Check whether a direct `call`/`bl` to symbol `tnm` is exact-allowlisted for `pol`, returning its summary tag or nil.
-;; Distinguishes AEAD `*_open` exports (`'export-open`), integer unboxing (`'ffi-unbox`), and AArch64 outlined helpers.
+;; Distinguishes AEAD `*_open` exports (`'export-open`), register-arg `<= 6` guarded ZC calls (`'rt-zc-reg`),
+;; packed-ctx `> 6` ZC calls (`'rt-zc`), integer unboxing (`'ffi-unbox`), and AArch64 outlined helpers.
 (def xcl-shim-call-kind ((arch str) pol tnm)
   (let ((pk (at pol 0)) (row (if (fx> (len pol) 2) (at pol 2) nil)))
     (cond
       ((or (null tnm) (not (stringp tnm))) nil)
-      ((and (fx= pk 5) (not (null row)) (fx> (nth 3 row) 6) (equal tnm (nth 1 row))) 'rt-zc)
+      ((and (fx= pk 5) (not (null row)) (equal tnm (nth 1 row)))
+       (cond
+         ((fx> (xcl-shim-rt-nargs pol) 6) 'rt-zc)
+         ((xcl-shim-guarded-p pol) 'rt-zc-reg)
+         (t nil)))
       ((and (fx= pk 8) (equal arch "aarch64"))
        (let ((sub (if (fx> (len pol) 2) (at pol 2) nil)))
          (cond
@@ -851,13 +2071,13 @@
     st
     (xcl-shim-clobber (xcl-set st (car ks) 15) (cdr ks))))
 
-;; Check that none of `ks` hold a secret (`2`), clobbered (`15`), internal/TCB/stack pointer (`xcl-abi-bad-p`),
-;; or (unless `allow-vd`) verdict (`22`/`30`) before a call.
+;; Check that none of `ks` hold a secret (`2`), clobbered/undefined (`15`), opaque callee-saved register identity
+;; (`xcl-cs-p`), internal/TCB/stack pointer (`xcl-abi-bad-p`), or (unless `allow-vd`) verdict (`22`/`30`) at an ABI boundary.
 (def- xcl-shim-arg-bad-p (st ks (allow-vd bool)) -> bool
   (cond
     ((null ks) nil)
     ((let ((v (xcl-rv st (car ks))))
-       (or (fx= v 2) (fx= v 15) (xcl-abi-bad-p v) (and (not allow-vd) (xcl-verdict-p v)))) t)
+       (or (fx= v 2) (fx= v 15) (xcl-cs-p v) (xcl-abi-bad-p v) (and (not allow-vd) (xcl-verdict-p v)))) t)
     (t (xcl-shim-arg-bad-p st (cdr ks) allow-vd))))
 
 ;; All caller-saved GPRs + vector registers + flags for SysV x86-64 or AAPCS64.
@@ -883,17 +2103,21 @@
                   cm cm))))
     (vec (at st 0) cm1)))
 
-;; Exact argument register keys read by a C-ABI export (`nargs` in {1, 3, 4, 5, 6, 7, 8, 9, 11, 12}).
+;; Exact C-ABI argument register keys for arity `na` (`1..8+`).
+(def- xcl-shim-reg-args ((a64 bool) (na i64))
+  (cond
+    ((fx= na 1) (if a64 '(0) '(7)))
+    ((fx= na 2) (if a64 '(0 1) '(7 6)))
+    ((fx= na 3) (if a64 '(0 1 2) '(7 6 2)))
+    ((fx= na 4) (if a64 '(0 1 2 3) '(7 6 2 1)))
+    ((fx= na 5) (if a64 '(0 1 2 3 4) '(7 6 2 1 8)))
+    ((fx= na 6) (if a64 '(0 1 2 3 4 5) '(7 6 2 1 8 9)))
+    ((fx= na 7) (if a64 '(0 1 2 3 4 5 6) '(7 6 2 1 8 9)))
+    (t (if a64 '(0 1 2 3 4 5 6 7) '(7 6 2 1 8 9)))))
+
+;; Exact argument register keys read by a C-ABI export (`nargs` in {1..12}).
 (def- xcl-shim-export-arg-regs ((a64 bool) pol)
-  (let ((na (xcl-shim-nargs pol)))
-    (cond
-      ((fx= na 1) (if a64 '(0) '(7)))
-      ((fx= na 3) (if a64 '(0 1 2) '(7 6 2)))
-      ((fx= na 4) (if a64 '(0 1 2 3) '(7 6 2 1)))
-      ((fx= na 5) (if a64 '(0 1 2 3 4) '(7 6 2 1 8)))
-      ((fx= na 6) (if a64 '(0 1 2 3 4 5) '(7 6 2 1 8 9)))
-      ((fx= na 7) (if a64 '(0 1 2 3 4 5 6) '(7 6 2 1 8 9)))
-      (t (if a64 '(0 1 2 3 4 5 6 7) '(7 6 2 1 8 9))))))
+  (xcl-shim-reg-args a64 (xcl-shim-nargs pol)))
 
 ;; Delete all frame cells in `[c, ce]` from cell map `cm` (so pre-written non-fast slots cannot survive `'tramp-entry`).
 (def- xcl-shim-del-cells (cm (c i64) (ce i64))
@@ -924,7 +2148,7 @@
     (lambda ((off i64)) -> bool
       (let* ((a (fx+ lo off))
              (v (xcl-load-ex st (vec 0 a a) 8 nil 7))
-             (pub-sc (or (fx= (xcl-k v) 1) (fx= v 6) (fx= v 14) (fx= v 38) (xcl-cs-p v))))
+             (pub-sc (or (fx= (xcl-k v) 1) (fx= v 6) (fx= v 14) (fx= v 38))))
         (xcl-buf-slot-val-ok-p off 8 v pub-sc)))
     '(0 8 16 24 32 40 48 56 64 72 80 88 96 104 112)))
 
@@ -986,13 +2210,23 @@
        (let* ((argk (if a64 0 7))
               (av (xcl-rv st argk))
               (lo (if (fx= (xcl-k av) 5) (xcl-splo av) 1))
-              (csz (fx* 8 (xcl-shim-nargs pol)))
+              (csz (fx* 8 (xcl-shim-rt-nargs pol)))
               ;; Every byte of the packed ctx `[lo, lo+csz)` must be a pure public scalar (`k == 1`), strictly rejecting
               ;; stack/frame pointers (`k == 4/5`, `7`), TCB/global pointers (`0/3`), secrets (`2`), undef (`15`), and verdicts.
               (ctx-ok (and (fx> csz 0) (fx= (xcl-k av) 5) (fx= (xcl-splo av) (xcl-sphi av))
                            sp-ok (fx>= lo sp-off) (fx<= (fx+ lo csz) 0) (fx= (fxand lo 3) 0)
                            (fx= (xcl-k (xcl-cjoin-range st-k (xcl-ckey lo) (xcl-ckey (fx+ lo (fx- csz 1))) 1)) 1)))
               (e1 (if ctx-ok e0 (cons (cat "untracked, out-of-frame, frame-aliasing, or uninitialized/secret " (str csz) "B ctx passed to rt_zc_*") e0)))
+              (rv (if (and (fx> (len pol) 2) (not (null (at pol 2)))
+                           (or (xav-str-ends-with-p (nth 2 (at pol 2)) "-open")
+                               (xav-str-ends-with-p (nth 2 (at pol 2)) "-open-noclobb"))) 22 1))
+              (st1 (xcl-set (xcl-set (xcl-shim-clobber st-k clob) 0 rv) 87 1)))
+         (cons (xcl-set st1 81 -1) e1)))
+      ((eq ck 'rt-zc-reg)
+       (let* ((rna (xcl-shim-rt-nargs pol))
+              (aks (xcl-shim-reg-args a64 rna))
+              (e1 (if (or (fx<= rna 0) (fx> rna 6) (xcl-shim-arg-bad-p st aks nil))
+                    (cons "secret, clobbered, verdict, or internal pointer arg passed to rt_zc_*" e0) e0))
               (rv (if (and (fx> (len pol) 2) (not (null (at pol 2)))
                            (or (xav-str-ends-with-p (nth 2 (at pol 2)) "-open")
                                (xav-str-ends-with-p (nth 2 (at pol 2)) "-open-noclobb"))) 22 1))
@@ -1060,8 +2294,9 @@
       ((eq ck 'ffi-unbox)
        (let* ((argk (if a64 0 7))
               (av (xcl-rv st argk))
-              (e1 (if (or (fx= av 15) (xcl-abi-bad-p av)) (cons "call-clobbered or internal/TCB-ptr value passed to rt_ffi_val_to_i64" e0) e0))
-              (rv (if (or (xcl-verdict-p av) (fx= av 2)) 22 1)))
+              (bad-v (or (fx= av 15) (xcl-cs-p av) (xcl-abi-bad-p av)))
+              (e1 (if bad-v (cons "call-clobbered, opaque callee-saved, or internal/TCB-ptr value passed to rt_ffi_val_to_i64" e0) e0))
+              (rv (cond ((or (xcl-verdict-p av) (fx= av 2)) 22) (bad-v 15) (t 1))))
          (cons (xcl-set (xcl-set (xcl-shim-clobber st-k clob) 0 rv) 81 -1) e1)))
       ((or (eq ck 'export-open) (eq ck 'export))
        (let* ((e1 (if (xcl-shim-arg-bad-p st (xcl-shim-export-arg-regs a64 pol) nil)

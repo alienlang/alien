@@ -74,15 +74,16 @@
 (def xcl-abi-bad-p ((v i64)) -> bool
   (or (fx= (xcl-k v) 3) (xcl-stk-p v) (fx= v 0) (fx= v 7)))
 
-;; Least upper bound of two abstract values (`2` secret > `22/30` verdict x {`15`, internal-ptr} -> `2` > `15` undef >
-;; TCB/catch > stack > globals/context > scalars). Associative, commutative, and idempotent across the full domain.
+;; Least upper bound of two abstract values (`2` secret > `22/30` verdict x {`15`, internal-ptr, cs-id} -> `2` >
+;; `15` undef > opaque `cs-id` > TCB/catch > stack > globals/context > scalars). Associative, commutative, idempotent.
 (def xcl-join ((a i64) (b i64)) -> i64
   (cond
     ((fx= a b) a)
     ((or (fx= a 2) (fx= b 2)) 2)
     ((or (xcl-verdict-p a) (xcl-verdict-p b))
-     (if (or (fx= a 15) (fx= b 15) (xcl-abi-bad-p a) (xcl-abi-bad-p b)) 2 22))
-    ((or (fx= a 15) (fx= b 15)) 15)
+     (if (or (fx= a 15) (fx= b 15) (fx= a 62) (fx= b 62) (xcl-abi-bad-p a) (xcl-abi-bad-p b) (xcl-cs-p a) (xcl-cs-p b)) 2 22))
+    ((or (fx= a 15) (fx= b 15) (fx= a 62) (fx= b 62)) 15)
+    ((or (xcl-cs-p a) (xcl-cs-p b)) 15)
     ((and (xcl-tcb-hi-p a) (xcl-tcb-hi-p b)) 51)
     ((and (or (fx= a 19) (fx= a 123) (fx= a 9))
           (or (fx= b 19) (fx= b 123) (fx= b 9))
@@ -107,11 +108,11 @@
   (let ((j (xcl-join old new)))
     (cond ((fx= j old) old) ((fx= (xcl-k j) 5) 4) ((fx= (xcl-k j) 1) 1) (t j))))
 
-;; Result of an arithmetic instruction over value v: secret (2), clobbered (15), and verdict (22/30 -> 22) propagate;
-;; stack pointers and upper sentinel (7) become X (4); TCB/catch pointers stay fail-closed TCB_DERIVED_BAD (131);
-;; other context/global (`k == 3` or `M = 0`) becomes M (0); cs-id -> 1.
+;; Result of an arithmetic instruction over value v: secret (2), clobbered/opaque cs-id (15), and verdict (22/30 -> 22)
+;; propagate; stack pointers and upper sentinel (7) become X (4); TCB/catch pointers stay fail-closed TCB_DERIVED_BAD
+;; (131); other context/global (`k == 3` or `M = 0`) becomes M (0).
 (def xcl-norm ((v i64)) -> i64
-  (cond ((fx= v 2) 2) ((fx= v 15) 15) ((xcl-verdict-p v) 22)
+  (cond ((fx= v 2) 2) ((or (fx= v 15) (fx= v 62) (xcl-cs-p v)) 15) ((xcl-verdict-p v) 22)
         ((or (xcl-stk-p v) (fx= v 7)) 4)
         ((xcl-tcb-ptr-p v) 131)
         ((or (fx= v 0) (fx= (xcl-k v) 3)) 0)
@@ -240,7 +241,7 @@
          (xv (if (fx>= x 0) (xcl-rv st x) (xcl-pv 0))))
     (cond
       ((or (fx= bv 2) (fx= xv 2) (xcl-verdict-p bv) (xcl-verdict-p xv)) (vec 5 0 0))
-      ((or (fx= bv 15) (fx= xv 15)) (vec 7 0 0))
+      ((or (fx= bv 15) (fx= xv 15) (xcl-cs-p bv) (xcl-cs-p xv)) (vec 7 0 0))
       ((or (fx= b -2) (and (fx= b -1) (fx= x -1))) (vec 4 0 0))
       ((or (and (xcl-tcb-ptr-p bv) (fx>= x 0)) (xcl-tcb-ptr-p xv)) (vec 2 0 131))
       ((xcl-stk-p xv) (vec 1 0 0))
@@ -279,7 +280,7 @@
     131
     (case off
       (0 11)
-      (200 1) (216 1) (320 1) (65496 1) (70040 1) (70048 1) (70072 1)
+      (200 1) (216 1) (320 1) (65496 1) (70040 1) (70048 1) (70072 1) (73936 1)
       (208 123)
       (224 267)
       (344 (get-or (at st 1) -1 139))
@@ -353,9 +354,10 @@
               (c0 (xcl-ckey lo)) (ce (xcl-ckey (fx+ (at ea 2) (fx- w 1))))
               (v0 (xcl-cget st c0)))
          (if (and exact al (fx= w 8)
-                  (not (fx= v0 195)) (not (fx= v0 54)) (not (fx= v0 7))
+                  (not (fx= v0 195)) (not (fx= v0 54)) (not (fx= v0 62)) (not (fx= v0 7))
                   (or (fx= (xcl-k v0) 3) (fx= (xcl-k v0) 5) (fx= (xcl-k v0) 6) (xcl-cs-p v0))
-                  (fx= (xcl-cget st (fx+ c0 1)) (cond ((xcl-tcb-ptr-p v0) 195) ((xcl-verdict-p v0) 54) (t 7))))
+                  (fx= (xcl-cget st (fx+ c0 1))
+                    (cond ((xcl-tcb-ptr-p v0) 195) ((xcl-verdict-p v0) 54) ((xcl-cs-p v0) 62) (t 7))))
            v0
            (let ((v (xcl-cjoin-range st (fx+ c0 1) ce v0)))
              (cond
@@ -404,7 +406,11 @@
 (def xcl-cell-v ((v i64) (o i64) (lo i64) (w i64)) -> i64
   (let ((k (xcl-k v)))
     (cond
-      ((or (fx= k 6) (xcl-cs-p v))
+      ((xcl-cs-p v)
+       (if (and (fx= w 8) (fx= (fxand lo 3) 0))
+         (if (fx= o lo) v 62)
+         15))
+      ((fx= k 6)
        (cond
          ((and (fx= w 8) (fx= (fxand lo 3) 0)) (cond ((fx= o lo) v) ((xcl-verdict-p v) 54) (t 7)))
          ((xcl-verdict-p v) 22)
@@ -548,6 +554,9 @@
        (70064
         (if (or (fx= v 459) (fx= v (xcl-pv 0)))
           (cons st nil) (cons st "invalid value stored to TCB ffi_cleanup_top [TCB+70064]")))
+       (73936
+        (if (fx= v (xcl-pv 0))
+          (cons st nil) (cons st "invalid value stored to TCB wr_los_mask [TCB+73936]")))
        (else
         (if (and (fx= pk 6) (fx>= d 512) (fx< d 640) (fx= (fxand d 7) 0))
           (if pub-sc (cons st nil) (cons st "pointer/SP value stored to scalar TCB slot"))
@@ -578,25 +587,29 @@
          (cond ((fx>= pk 4) "stack store at unbounded or unproved offset")
                ((not (null cc)) "unbounded stack store in ChaCha20 HW leaf")
                ((fx= v 2) "secret stored to the stack at an unbounded offset")
-               ((or (fx= v 15) (xcl-verdict-p v)) "clobbered/verdict stored to unbounded stack offset")
+               ((or (fx= v 15) (xcl-cs-p v) (xcl-verdict-p v)) "clobbered/verdict stored to unbounded stack offset")
                ((xcl-tcb-ptr-p v) "TCB/catch pointer stored to unbounded stack offset")
                (t nil))))
       ((and (fx= k 2) (not (fx= (at ea 2) 3)))
        (let ((d (at ea 1))
              (sub (at ea 2))
-             (pub-sc (or (fx= vk 1) (fx= v 6) (fx= v 14) (fx= v 38) (xcl-cs-p v))))
+             (pub-sc (or (fx= vk 1) (fx= v 6) (fx= v 14) (fx= v 38))))
          (cond
            ((fx= sub 83)
             (cond
               ((fx< d 0) (cons st "negative offset store through ChaCha20 outp forbidden"))
               ((xcl-stk-p v) (cons st "stack pointer stored outside the frame"))
               ((or (fx= vk 3) (fx= v 0)) (cons st "context/global pointer stored into output buffer"))
-              ((fx= v 15) (cons st "clobbered/undefined value stored into output buffer"))
+              ((or (fx= v 15) (xcl-cs-p v)) (cons st "clobbered/undefined value stored into output buffer"))
               ((xcl-verdict-p v) (cons st "verdict value stored into output buffer"))
               (t (cons st nil))))
            ((or (fx= sub 67) (fx= sub 75)) (cons st "store into read-only ChaCha20 ctx forbidden"))
            ((or (fx= v 2) (xcl-verdict-p v)) (cons st "secret or verdict stored into TCB/context memory"))
-           ((fx= v 15) (cons st "clobbered/undefined value stored into TCB/context memory"))
+           ((or (fx= v 15)
+                (and (xcl-cs-p v)
+                     (not (and (fx= pk 8) (or (fx= sub 11) (xcl-tcb-hi-p sub))
+                               (or (fx= v (xcl-cs-id 26)) (fx= v (xcl-cs-id 27)))))))
+            (cons st "clobbered/undefined value stored into TCB/context memory"))
            ((fx= sub 11) (xcl-store-tcb st d w v vk pub-sc pk sub-p))
            ((xcl-tcb-hi-p sub)
             (let* ((bo (xcl-tcb-hi-off sub))
@@ -637,15 +650,26 @@
        (cons st "pc-relative global store forbidden in C-ABI shim/trampoline"))
       ((and (fx>= pk 7) (fx= k 3))
        (cons st "untyped/global store forbidden in outlined trampoline helper"))
+      ((and (fx= pk 5) (fx= k 3))
+       (cond
+         ((not (xcl-shim-guarded-p pol))
+          (cons st "caller-pointer store forbidden in unguarded fast shim"))
+         ((not (fx= (xcl-rv st 87) 1))
+          (cons st "caller-pointer store forbidden before paired rt_zc_* call in guarded fast shim"))
+         ((not (fx= w 8))
+          (cons st "caller-pointer writeback in guarded fast shim must be 8 bytes"))
+         ((not (or (fx= vk 1) (fx= v 6) (fx= v 14) (fx= v 38)))
+          (cons st "non-public/secret/verdict/pointer value stored through caller pointer in guarded fast shim"))
+         (t (cons st nil))))
       ((not (null cc)) (cons st "ChaCha20 HW leaf store outside declared outp buffer"))
       ((xcl-stk-p v) (cons st "stack pointer stored outside the frame"))
       ((xcl-tcb-ptr-p v) (cons st "TCB/catch pointer stored outside TCB/stack frame"))
       ((and (fx>= pk 4) (xcl-abi-bad-p v)) (cons st "internal/TCB pointer stored outside TCB/stack frame"))
-      ((and (or (fx= v 2) (fx= v 15) (xcl-verdict-p v)) (fx= k 2))
+      ((and (or (fx= v 2) (fx= v 15) (xcl-cs-p v) (xcl-verdict-p v)) (fx= k 2))
        (cons st "secret/clobbered/verdict stored into the public context struct"))
-      ((and (or (fx= v 2) (fx= v 15) (xcl-verdict-p v)) (fx= k 4))
+      ((and (or (fx= v 2) (fx= v 15) (xcl-cs-p v) (xcl-verdict-p v)) (fx= k 4))
        (cons st "secret/clobbered/verdict stored to pc-relative global memory"))
-      ((and (or (fx= v 2) (fx= v 15) (xcl-verdict-p v)) (fx= k 6))
+      ((and (or (fx= v 2) (fx= v 15) (xcl-cs-p v) (xcl-verdict-p v)) (fx= k 6))
        (cons st "secret/clobbered/verdict stored through a pointer that may alias context or global memory"))
       ((and (or (fx= vk 3) (fx= v 0)) (or (fx= k 2) (fx= k 4) (fx= k 6)))
        (cons st "context/global pointer stored into public-read memory"))
@@ -663,7 +687,7 @@
 (def xcl-wkeys (st ks (v i64) (fk i64))
   (if (null ks) st
     (let* ((k (car ks))
-           (fv (cond ((fx= v 2) 2) ((fx= v 15) 15) ((xcl-verdict-p v) 22) (t 1)))
+           (fv (cond ((fx= v 2) 2) ((or (fx= v 15) (xcl-cs-p v)) 15) ((xcl-verdict-p v) 22) (t 1)))
            (st1 (xcl-set st k (if (fx= k fk) fv v)))
            (a (xcl-rv st1 81)))
       (xcl-wkeys (if (and (fx>= a 0) (not (fx= k fk)) (or (fx= k a) (fx= k (xcl-rv st1 82)))) (xcl-set st1 81 -1) st1)
@@ -768,7 +792,7 @@
   (cond
     ((fx= (xcl-k v) 5) (xcl-spv (fx+ (xcl-splo v) imm) (fx+ (xcl-sphi v) imm)))
     ((fx= v 2) 2)
-    ((fx= v 15) 15)
+    ((or (fx= v 15) (xcl-cs-p v)) 15)
     ((xcl-verdict-p v) 22)
     ((xcl-stk-p v) 4)
     ((and (fx>= pk 6) (fx= v 11))
@@ -798,8 +822,8 @@
   (cond
     ((or (fx= a 2) (fx= b 2)) 2)
     ((or (xcl-verdict-p a) (xcl-verdict-p b))
-     (if (or (fx= a 15) (fx= b 15) (xcl-abi-bad-p a) (xcl-abi-bad-p b)) 2 22))
-    ((or (fx= a 15) (fx= b 15)) 15)
+     (if (or (fx= a 15) (fx= b 15) (xcl-abi-bad-p a) (xcl-abi-bad-p b) (xcl-cs-p a) (xcl-cs-p b)) 2 22))
+    ((or (fx= a 15) (fx= b 15) (xcl-cs-p a) (xcl-cs-p b)) 15)
     ((and (fx= (xcl-k a) 5) (fx>= (xcl-ub b) 0)) (xcl-spv (xcl-splo a) (fx+ (xcl-sphi a) (xcl-ub b))))
     ((and (fx= (xcl-k b) 5) (fx>= (xcl-ub a) 0)) (xcl-spv (xcl-splo b) (fx+ (xcl-sphi b) (xcl-ub a))))
     ((and (fx>= (xcl-ub a) 0) (fx>= (xcl-ub b) 0)) (xcl-pv (fx+ (xcl-ub a) (xcl-ub b))))
@@ -819,8 +843,8 @@
     (cond
       ((or (fx= bv 2) (fx= xv 2)) 2)
       ((or (xcl-verdict-p bv) (xcl-verdict-p xv))
-       (if (or (fx= bv 15) (fx= xv 15) (xcl-abi-bad-p bv) (xcl-abi-bad-p xv)) 2 22))
-      ((or (fx= bv 15) (fx= xv 15)) 15)
+       (if (or (fx= bv 15) (fx= xv 15) (xcl-abi-bad-p bv) (xcl-abi-bad-p xv) (xcl-cs-p bv) (xcl-cs-p xv)) 2 22))
+      ((or (fx= bv 15) (fx= xv 15) (xcl-cs-p bv) (xcl-cs-p xv)) 15)
       ((and (fx>= pk 4) (fx= b -2) (fx= (at mem 3) 8)) 27)
       ((fx= b -2) 0)
       ((and (fx= pk 6) (fx= bv 11) (fx< x 0))
@@ -856,7 +880,7 @@
        (let ((dv (xcl-rv st 7))
              (cv (xcl-rv st 1)))
          (cond
-           ((or (fx= dv 2) (fx= cv 2) (fx= dv 15) (fx= cv 15) (xcl-verdict-p dv) (xcl-verdict-p cv))
+           ((or (fx= dv 2) (fx= cv 2) (fx= dv 15) (fx= cv 15) (xcl-cs-p dv) (xcl-cs-p cv) (xcl-verdict-p dv) (xcl-verdict-p cv))
             (cons st (list "secret or clobbered memory access in stos")))
            ((or (fx>= pk 4) (xcl-tcb-ptr-p dv) (fx= (xcl-k dv) 3) (fx= dv 0))
             (cons st (list "rep stos forbidden on shim/context/TCB pointer")))
@@ -980,7 +1004,7 @@
              ((fx= op 13)
               (xcl-finish st ins (xcl-norm gv) av
                 (cond ((fx= gv 2) (cons "bit scan of a secret operand" e0))
-                      ((or (fx= gv 15) (xcl-verdict-p gv)) (cons "bit scan of a clobbered/verdict operand" e0))
+                      ((or (fx= gv 15) (xcl-cs-p gv) (xcl-verdict-p gv)) (cons "bit scan of a clobbered/verdict operand" e0))
                       (t e0))))
              ((fx= op 16)
               (xcl-finish st ins (if (fx= (xcl-k gv) 1) (xcl-pv (at ins 9)) (xcl-norm gv)) av e0))
@@ -988,7 +1012,7 @@
               (let ((sc (xcl-rv st (at ins 9))))
                 (xcl-finish st ins (xcl-norm gv) av
                   (cond ((fx= sc 2) (cons "secret variable shift count" e0))
-                        ((or (fx= sc 15) (xcl-verdict-p sc)) (cons "clobbered/verdict variable shift count" e0))
+                        ((or (fx= sc 15) (xcl-cs-p sc) (xcl-verdict-p sc)) (cons "clobbered/verdict variable shift count" e0))
                         (t e0)))))
              (t (xcl-finish st ins (xcl-add2-v (xcl-rv st (car (at ins 3))) (xcl-rv st (nth 1 (at ins 3)))) av e0))))
           ((fx= op 2) (xcl-finish st ins (if (and (or (fx= pk 6) (fx= pk 8) (not (null (xcl-cc-leaf-tag pol)))) (fx= (at ins 9) 1)) 14 (xcl-pv (at ins 9))) av e0))
@@ -1083,7 +1107,7 @@
   (let* ((fk (at (get cx "av") 1)) (key (if (fx= (at ins 1) 3) fk (car (at ins 3))))
          (kv (xcl-rv st key)))
     (cond
-      ((fx= kv 15) (cons (xcl-err cx i "conditional branch on call-clobbered/undefined register or flags") nil))
+      ((or (fx= kv 15) (xcl-cs-p kv)) (cons (xcl-err cx i "conditional branch on call-clobbered/undefined register or flags") nil))
       ((xcl-verdict-p kv) (cons (xcl-err cx i "conditional branch on secret verdict") nil))
       ((not (fx= kv 2)) (cons cx nil))
       ((and (not (null prev)) (at prev 7) (xcl-int-in-p key (at prev 2)) (fx> (at (get cx "pol") 1) 0)
@@ -1198,13 +1222,24 @@
     (if (null cs) cx2 (xcl-err-k cx2 i "trap-stk" "secret left on stack at trap"))))
 
 ;; External transfer check (tail-jump `tgt == -2` or `alien_<op>` fallthrough): enforces `xcl-ret-base`, exact
-;; callee-saved/x30 identity preservation, and zero secrets/clobbered values in ALL GPRs and flags.
+;; callee-saved/x30 identity preservation, zero secrets in ALL GPRs/flags, and for `pk == 5` tail-jumps to `rt_zc_*`
+;; enforces the exact same outgoing register-argument provenance contract (`xcl-shim-arg-bad-p`) as `'rt-zc-reg` calls.
 (def xcl-ret-ext (cx (i i64) st)
   (let* ((cx1 (xcl-ret-base cx i st))
-         (lim (if (equal (get cx "arch") "aarch64") 31 16))
-         (ks (xcl-sec-keys st (xcl-range 0 lim (list 80)) nil)))
-    (if (null ks) cx1
-      (xcl-err-k cx1 i "ext-gpr" "secret left in GPR or flags across external shim transfer"))))
+         (a64 (equal (get cx "arch") "aarch64"))
+         (pol (get cx "pol"))
+         (pk (at pol 0))
+         (lim (if a64 31 16))
+         (ks (xcl-sec-keys st (xcl-range 0 lim (list 80)) nil))
+         (cx2 (if (null ks) cx1
+                (xcl-err-k cx1 i "ext-gpr" "secret left in GPR or flags across external shim transfer"))))
+    (if (fx= pk 5)
+      (let* ((rna (xcl-shim-rt-nargs pol))
+             (aks (xcl-shim-reg-args a64 rna)))
+        (if (or (fx<= rna 0) (fx> rna 6) (xcl-shim-arg-bad-p st aks nil))
+          (xcl-err cx2 i "secret, clobbered/undefined, verdict, or internal pointer arg passed to rt_zc_* via tail-jump")
+          cx2))
+      cx2)))
 
 ;; Core exit checks shared by `ret` and external shim transfers: stack balance, callee-saved/x30 identity, and wipe.
 (def xcl-ret-base (cx (i i64) st)
@@ -1241,8 +1276,8 @@
                          (or (xav-str-ends-with-p enm "-open") (xav-str-ends-with-p enm "-open-noclobb")))))
          (cx0 (xcl-ret-base (xcl-mark-exit cx 1) i st))
          (cx1 (cond
-                ((and (or (and (fx>= pk 4) (fx<= pk 6)) (not (null cc))) (fx= rv 15))
-                 (xcl-err cx0 i "call-clobbered/undefined value returned in rax/x0"))
+                ((and (or (and (fx>= pk 4) (fx<= pk 6)) (not (null cc))) (or (fx= rv 15) (xcl-cs-p rv)))
+                 (xcl-err cx0 i "call-clobbered, undefined, or opaque callee-saved value returned in rax/x0"))
                 ((and (or (fx>= pk 4) (not (null cc))) (fx= rv 2))
                  (xcl-err cx0 i "secret value returned in rax/x0"))
                 ((and (fx>= pk 4) (xcl-verdict-p rv) (not (and open-ok (fx= rv 22))))
@@ -1256,9 +1291,9 @@
                 (t cx0))))
     (cond
       ((fx= pk 4) (xcl-err cx1 i "entry shim must dispatch to slow/fast paths, not ret"))
-      ((and (fx= pk 5) (fx<= (xcl-shim-nargs pol) 6))
+      ((and (fx= pk 5) (not (xcl-shim-guarded-p pol)) (fx<= (xcl-shim-nargs pol) 6))
        (xcl-err cx1 i "fast hash shim must tail-jump to paired rt_zc_* kernel, not ret"))
-      ((and (fx= pk 5) (not (fx= (xcl-rv st 87) 1)))
+      ((and (fx= pk 5) (not (xcl-shim-guarded-p pol)) (not (fx= (xcl-rv st 87) 1)))
        (xcl-err cx1 i "fast AEAD shim returned without calling paired rt_zc_* kernel"))
       ((and (fx= pk 6) (not (fx= (xcl-rv st 87) 1)))
        (xcl-err cx1 i "slow shim returned without calling rt_lib_enter/rt_lib_attach_tc"))
@@ -1312,7 +1347,9 @@
                        ((fx= pk 8) (xcl-shim-p8-track st (car r) ins (at pol 2)))
                        (t (car r))))
                 (st-nxt (xcl-shim-apply-reloc st st0 ins cm i pk))
-                (cx1 (xcl-errs cx i (cdr r)))
+                (cx0b (if (and (fx= op 18) (or (eq (at ins 10) 'rt-zc) (eq (at ins 10) 'rt-zc-reg)))
+                        (xcl-mark-exit cx 8) cx))
+                (cx1 (xcl-errs cx0b i (cdr r)))
                 (cx2 (if (fx= op 18) (xcl-shim-prop-catch cx1 i ins st-nxt) cx1))
                 (j (fx+ i 1)))
            (if (has (get cx2 "lead") j) (xcl-prop cx2 j st-nxt) (xcl-walk cx2 j st-nxt ins))))))))
@@ -1541,7 +1578,7 @@
          (lead (xcl-add-leaders (at r 1) (at rc 1)))
          (av (xcl-av-pol arch pol))
          (ctxk (if (equal arch "aarch64") 0 7))
-         (cs-init (xcl-shim-cs-init arch pol))
+         (cs-init (xav-append-fast (xcl-shim-undef-init arch pol) (xcl-shim-cs-init arch pol)))
          (init-regs (xav-append-fast cs-init
                       (cond
                         ((fx= pk 1)
@@ -1582,6 +1619,13 @@
               (if (and (not (fx= (fxand exm 4) 0)) (or (null asym) (not (fx= (fxand exm 2) 0))))
                 nil
                 (cat sym ": entry shim has no reachable slow/fast dispatch exit")))
+             ((and (fx= pk 5) (xcl-shim-guarded-p pol))
+              (cond
+                ((fx= (fxand exm 10) 0)
+                 (cat sym ": guarded fast shim has no reachable call or tail-jump to paired rt_zc_* kernel"))
+                ((fx= (fxand exm 3) 0)
+                 (cat sym ": guarded fast shim has no reachable valid return or tail-jump exit"))
+                (t nil)))
              ((and (fx= pk 5) (fx<= (xcl-shim-nargs pol) 6))
               (if (not (fx= (fxand exm 2) 0))
                 nil
@@ -1593,9 +1637,12 @@
          (nv (map-len (get cx "vd")))
          (errs0 (xcl-mapl (lambda (e) (cat sym e)) (xav-append-fast (reverse r-errs) (xcl-mapl (lambda (k) (get (get cx "eset") k)) (reverse (get cx "errs"))))))
          (errs (if (null exit-err) errs0 (cons exit-err errs0)))
-         (errs2 (cond ((fx= n 0) (cons (cat sym ": empty leaf") errs))
-                      ((fx> nv (at pol 1)) (cons (cat sym ": " (str nv) " verdict branches exceed the declared " (str (at pol 1))) errs))
-                      (t errs)))
+         (errs1 (if (and (xcl-shim-guarded-p pol) (fx<= (xcl-shim-nargs pol) 0))
+                  (cons (cat sym ": guarded C-ABI shim arity could not be verified from paired xa_lf_slow_* trampoline") errs)
+                  errs))
+         (errs2 (cond ((fx= n 0) (cons (cat sym ": empty leaf") errs1))
+                      ((fx> nv (at pol 1)) (cons (cat sym ": " (str nv) " verdict branches exceed the declared " (str (at pol 1))) errs1))
+                      (t errs1)))
          (need-h (if (and (or (fx= pk 6) (fx= pk 8)) (equal arch "aarch64"))
                    (xav-append-fast (if (xcl-shim-has-call-kind-p (at r 0) 0 n 'tc-save) '("__xa_a64_tramp_tc_save") nil)
                      (xav-append-fast (if (xcl-shim-has-call-kind-p (at r 0) 0 n 'tc-rest) '("__xa_a64_tramp_tc_rest") nil)
@@ -1676,8 +1723,14 @@
         ((fx= b 102) (xcl-x86-pfx code p0 (fx+ q 1) end addr (fxor pf 1) 0))
         ((fx= b 242) (xcl-x86-pfx code p0 (fx+ q 1) end addr (fxor pf 2) 0))
         ((fx= b 243) (xcl-x86-pfx code p0 (fx+ q 1) end addr (fxor pf 4) 0))
-        ((fx= b 101) (xcl-x86-pfx code p0 (fx+ q 1) end addr (fxor pf 8) 0))
-        ((fx= b 240) (xcl-x86-pfx code p0 (fx+ q 1) end addr (fxor pf 16) 0))
+        ((fx= b 101)
+         (if (not (fx= (fxand pf 8) 0))
+           (xcl-bad (fx+ (fx- q p0) 1) "duplicate %gs: prefix")
+           (xcl-x86-pfx code p0 (fx+ q 1) end addr (fxor pf 8) 0)))
+        ((fx= b 240)
+         (if (not (fx= (fxand pf 16) 0))
+           (xcl-bad (fx+ (fx- q p0) 1) "duplicate lock prefix")
+           (xcl-x86-pfx code p0 (fx+ q 1) end addr (fxor pf 16) 0)))
         ((and (fx>= b 64) (fx<= b 79)) (xcl-x86-pfx code p0 (fx+ q 1) end addr pf (fxor 256 b)))
         ((not (fx= (fxand pf 8) 0)) (xcl-x86-gs-dec code p0 q end pf rex b))
         ((not (fx= (fxand pf 16) 0)) (xcl-x86-lock-dec code p0 q end pf rex))
@@ -1686,8 +1739,10 @@
         ((fx= b 15) (xcl-x86-0f code p0 (fx+ q 1) end addr pf rex))
         (t (xcl-x86-1b code p0 q end addr pf rex b))))))
 
-;; Decode one x86-64 instruction at p (virtual address addr).
-(def xcl-x86-dec ((code str) (p i64) (end i64) (addr i64)) (xcl-x86-pfx code p p end addr 0 0))
+;; Decode one x86-64 instruction at p (virtual address addr), enforcing the architectural 15-byte maximum length.
+(def xcl-x86-dec ((code str) (p i64) (end i64) (addr i64))
+  (let ((ins (xcl-x86-pfx code p p end addr 0 0)))
+    (if (fx> (at ins 0) 15) (xcl-bad 1 "x86-64 instruction exceeds 15-byte architectural cap") ins)))
 
 ;; Integer ALU source keys: adc / sbb (k = 2, 3) also read the flags.
 (def xcl-alu-ss ((k i64) ss) (if (or (fx= k 2) (fx= k 3)) (cons 80 ss) ss))
@@ -1930,6 +1985,7 @@
            (xcl-ins n 5 nil nil nil (fx+ (fx+ addr n) (if (fx= b 233) (xcl-s32 code (fx+ q 1)) (xcl-s8 code (fx+ q 1)))) "jmp"))))
       ((or (fx= b 246) (fx= b 247)) (xcl-x86-grp3 code p0 q end pf rex b))
       ((or (fx= b 254) (fx= b 255)) (xcl-x86-grp5 code p0 q end pf rex b))
+      ((fx= b 153) (xcl-bad n1 "cqo/cdq (unmodeled)"))
       ((fx= b 232)
        (let ((n (fx+ n1 4)))
          (if (fx> (fx+ p0 n) end) (xcl-bad 0 "truncated")
@@ -2027,6 +2083,11 @@
       ((and (fx= pf 1) (fx= b 214)) (xcl-xop code p0 q end rex 2 8 0 "movq" nil nil nil))
       ((and (fx= pf 0) (or (fx= b 16) (fx= b 40))) (xcl-xop code p0 q end rex 1 16 0 "movups" nil nil nil))
       ((and (fx= pf 0) (or (fx= b 17) (fx= b 41))) (xcl-xop code p0 q end rex 2 16 0 "movups" nil nil nil))
+      ((and (or (fx= pf 1) (fx= pf 2) (fx= pf 4))
+            (case b ((16 17 42 44 45 46 47 81 84 85 86 87 88 89 90 91 92 93 94 95) t) (else nil)))
+       (let ((mr (xcl-modrm code (fx+ q 1) end rex)))
+         (if (null mr) (xcl-bad 0 "truncated")
+           (xcl-bad (fx+ (fx+ (fx- q p0) 1) (at mr 0)) "scalar FP (unmodeled)"))))
       (t (xcl-bad (fx+ (fx- q p0) 1) (cat "unknown opcode 0x0f 0x" (xcl-hex b)))))))
 
 ;; ADX preserves every flag except its own carry bit. The shared flags key joins all flags, so it is both read
@@ -2051,6 +2112,10 @@
         ((and (fx= pf 0) (or (fx= b 200) (fx= b 201) (fx= b 202))) (xcl-xop code p0 q end rex 0 16 0 "sha1" nil nil nil))
         ((and (fx= pf 0) (fx= b 203)) (xcl-xop code p0 q end rex 0 16 0 "sha256rnds2" nil nil (list 16)))
         ((and (fx= pf 0) (or (fx= b 204) (fx= b 205))) (xcl-xop code p0 q end rex 0 16 0 "sha256msg" nil nil nil))
+        ((and (fx= pf 2) (or (fx= b 240) (fx= b 241)))
+         (let ((mr (xcl-modrm code (fx+ q 1) end rex)))
+           (if (null mr) (xcl-bad 0 "truncated")
+             (xcl-bad (fx+ (fx+ (fx- q p0) 1) (at mr 0)) "crc32 (unmodeled)"))))
         (t (xcl-bad (fx+ (fx- q p0) 1) (cat "unknown opcode 0x0f 0x38 0x" (xcl-hex b))))))))
 
 ;; Three-byte map 0F 3A (palignr, pclmulqdq, aeskeygenassist, pblendw, sha1rnds4).
@@ -2215,9 +2280,12 @@
      (xcl-unhex s (fx+ i 2) (cons (bytes-byte (fx+ (fx* 16 (xav-hex-val (at s i))) (xav-hex-val (at s (fx+ i 1))))) acc)))
     (t nil)))
 
-;; NUL-terminated string at offset o.
-(def xcl-cstr ((s str) (o i64)) -> str
-  (let ((e (string-find s (bytes-byte 0) o))) (if (fx< e 0) "" (sub s o e))))
+;; NUL-terminated string at offset `o` strictly inside `[o, end)`, returning `""` if no NUL precedes `end`.
+(def xcl-cstr-end ((s str) (o i64) (end i64)) -> str
+  (if (or (fx< o 0) (fx>= o end))
+    ""
+    (let ((e (string-find s (bytes-byte 0) o)))
+      (if (or (fx< e 0) (fx>= e end)) "" (sub s o e)))))
 
 ;; Section header field reader: (vec type flags addr off size link info entsize) of section i.
 (def xcl-shdr ((s str) (shoff i64) (i i64))
@@ -2242,47 +2310,60 @@
                (po (bytes-u64-at s (fx+ p 8)))
                (pv (bytes-u64-at s (fx+ p 16)))
                (pfsz (bytes-u64-at s (fx+ p 32)))
-               (pmsz (bytes-u64-at s (fx+ p 40)))
-               (end (fx+ va sz))
-               (pve (fx+ pv pmsz))
-               (pfe (fx+ po pfsz))
-               (va-pg (fxand va -4096))
-               (end-pg (fxand (fx+ end 4095) -4096))
-               (pv-pg (fxand pv -4096))
-               (pve-pg (fxand (fx+ pve 4095) -4096)))
-          (cond
-            ((or (fx< po 0) (fx< pv 0) (fx< pfsz 0) (fx< pmsz 0) (fx> pfsz pmsz) (fx< pve pv) (fx< pfe po) (fx> pfe (len s))
-                 (fx< va 0) (fx< end va) (fx< end-pg va-pg) (fx< pve-pg pv-pg))
-             nil)
-            ((or (fx<= end-pg pv-pg) (fx>= va-pg pve-pg))
-             (xcl-ptload-ok s phoff phent phnum (fx+ i 1) va sz foff hits))
-            ((and (not (fx= (fxand pf 1) 0)) (fx>= va 0) (fx>= end va)
-                  (fx>= va pv) (fx<= end (fx+ pv pfsz)) (fx= (fx+ po (fx- va pv)) foff))
-             (xcl-ptload-ok s phoff phent phnum (fx+ i 1) va sz foff (fx+ hits 1)))
-            (t nil)))))))
+               (pmsz (bytes-u64-at s (fx+ p 40))))
+          (if (not (and (fixnump po) (fixnump pv) (fixnump pfsz) (fixnump pmsz)
+                        (fx>= po 0) (fx>= pv 0) (fx>= pfsz 0) (fx>= pmsz 0)
+                        (fx<= pfsz pmsz) (fx<= pfsz (fx- (len s) po))))
+            nil
+            (let* ((end (fx+ va sz))
+                   (pve (fx+ pv pmsz))
+                   (va-pg (fxand va -4096))
+                   (end-pg (fxand (fx+ end 4095) -4096))
+                   (pv-pg (fxand pv -4096))
+                   (pve-pg (fxand (fx+ pve 4095) -4096)))
+              (cond
+                ((or (fx< pve pv) (fx< va 0) (fx< end va) (fx< end-pg va-pg) (fx< pve-pg pv-pg))
+                 nil)
+                ((or (fx<= end-pg pv-pg) (fx>= va-pg pve-pg))
+                 (xcl-ptload-ok s phoff phent phnum (fx+ i 1) va sz foff hits))
+                ((and (not (fx= (fxand pf 1) 0)) (fx>= va pv) (fx<= end (fx+ pv pfsz))
+                      (fx= (fx+ po (fx- va pv)) foff))
+                 (xcl-ptload-ok s phoff phent phnum (fx+ i 1) va sz foff (fx+ hits 1)))
+                (t nil)))))))))
 
-;; Collect executable STT_FUNC symbols: map name -> (vec file-offset address size), or 'dup if distinct ranges share a name.
-(def xcl-syms ((s str) (shoff i64) (shnum i64) (so i64) (stro i64) (phoff i64) (phent i64) (phnum i64) (i i64) (n i64) acc)
+;; Collect executable STT_FUNC symbols: map name -> (vec file-offset address size shndx), or 'bad/'dup fail-closed.
+;; Rejects any symbol whose `st_name` falls outside `.strtab` `[stro, str-end)` before leaf discovery.
+(def xcl-syms ((s str) (shoff i64) (shnum i64) (so i64) (stro i64) (str-end i64) (phoff i64) (phent i64) (phnum i64) (i i64) (n i64) acc)
   (if (fx>= i n) acc
-    (let* ((e (fx+ so (fx* i 24))) (shndx (bytes-u16-at s (fx+ e 6))) (val (bytes-u64-at s (fx+ e 8))) (sz (bytes-u64-at s (fx+ e 16)))
-           (ok (and (fx= (fxand (at s (fx+ e 4)) 15) 2) (fx> shndx 0) (fx< shndx shnum)))
-           (sh (if ok (xcl-shdr s shoff shndx) nil))
-           (foff (if ok (fx+ (at sh 3) (fx- val (at sh 2))) 0))
-           (good (and ok (not (fx= (fxand (at sh 1) 4) 0)) (fx> sz 0) (fx>= val (at sh 2)) (fx<= (fx+ val sz) (fx+ (at sh 2) (at sh 4)))
-                      (fx<= (fx+ foff sz) (len s))
-                      (or (fx= phnum 0) (xcl-ptload-ok s phoff phent phnum 0 val sz foff 0))))
-           (nm (if ok (xcl-cstr s (fx+ stro (bytes-u32-at s e))) ""))
-           (rec (if good (vec foff val sz shndx) 'bad))
-           (prev (if ok (get acc nm) nil))
-           (next-v (cond
-                     ((not good) 'bad)
-                     ((eq prev 'bad) 'bad)
-                     ((or (null prev) (equal prev rec)) rec)
-                     (t 'dup))))
-      (xcl-syms s shoff shnum so stro phoff phent phnum (fx+ i 1) n
-        (if (and ok (fx> (len nm) 0)) (put acc nm next-v) acc)))))
+    (let* ((e (fx+ so (fx* i 24))) (shndx (bytes-u16-at s (fx+ e 6)))
+           (val (bytes-u64-at s (fx+ e 8))) (sz (bytes-u64-at s (fx+ e 16)))
+           (nm-off (bytes-u32-at s e)) (nm-p (fx+ stro nm-off)))
+      (if (or (fx< nm-off 0) (fx< nm-p stro) (fx>= nm-p str-end))
+        "corrupt .symtab: symbol name offset outside .strtab"
+        (let* ((ok (and (fx= (fxand (at s (fx+ e 4)) 15) 2) (fx> shndx 0) (fx< shndx shnum)))
+               (sh (if ok (xcl-shdr s shoff shndx) nil))
+               (dom-ok (and ok (fixnump val) (fixnump sz) (fx>= val 0) (fx> sz 0) (fx>= (fx+ val sz) val)
+                            (fixnump (at sh 1)) (fixnump (at sh 2)) (fixnump (at sh 3)) (fixnump (at sh 4))
+                            (fx>= (at sh 2) 0) (fx>= (at sh 3) 0) (fx>= (at sh 4) 0)
+                            (fx>= (fx+ (at sh 2) (at sh 4)) (at sh 2))))
+               (foff (if dom-ok (fx+ (at sh 3) (fx- val (at sh 2))) -1))
+               (good (and dom-ok (not (fx= (fxand (at sh 1) 4) 0))
+                          (fx>= val (at sh 2)) (fx<= (fx+ val sz) (fx+ (at sh 2) (at sh 4)))
+                          (fx>= foff 0) (fx<= sz (fx- (len s) foff))
+                          (or (fx= phnum 0) (xcl-ptload-ok s phoff phent phnum 0 val sz foff 0))))
+               (nm (if ok (xcl-cstr-end s nm-p str-end) ""))
+               (rec (if good (vec foff val sz shndx) 'bad))
+               (prev (if ok (get acc nm) nil))
+               (next-v (cond
+                         ((not good) 'bad)
+                         ((eq prev 'bad) 'bad)
+                         ((or (null prev) (equal prev rec)) rec)
+                         (t 'dup))))
+          (xcl-syms s shoff shnum so stro str-end phoff phent phnum (fx+ i 1) n
+            (if (and ok (fx> (len nm) 0)) (put acc nm next-v) acc)))))))
 
-;; Parse an ELF64 little-endian image: (vec arch syms) or an error string.
+;; Parse an ELF64 little-endian image: (vec arch syms relas) or an error string.
+;; Validates `fixnump` numeric domains, wraparound-free extents, and NUL-terminated `.strtab` bounds at first use.
 (def xcl-elf ((s str))
   (if (or (fx< (len s) 64) (not (equal (sub s 0 4) (cat (bytes-byte 127) "ELF"))) (not (fx= (at s 4) 2)) (not (fx= (at s 5) 1)))
     "not an ELF64 little-endian file"
@@ -2293,18 +2374,31 @@
       (cond
         ((null arch) "unsupported ELF machine (expected x86-64 or AArch64)")
         ((and (not (fx= etype 1))
-              (or (fx= phnum 0) (fx< phent 56) (fx< phoff 0) (fx> (fx* phnum phent) (fx- (len s) phoff))))
+              (or (not (fixnump phoff)) (fx= phnum 0) (fx< phent 56) (fx< phoff 0)
+                  (fx> phoff (len s)) (fx> (fx* phnum phent) (fx- (len s) phoff))))
          "missing or truncated ELF program headers")
         ((fx= shnum 0) "no section headers and no .symtab (build the binary with -g)")
-        ((fx> (fx+ shoff (fx* shnum 64)) (len s)) "truncated section headers")
+        ((or (not (fixnump shoff)) (fx< shoff 0) (fx> shoff (len s))
+             (fx> (fx* shnum 64) (fx- (len s) shoff)))
+         "truncated section headers")
         (t (let ((si (xcl-find-symtab s shoff 0 shnum)))
              (if (fx< si 0) "no .symtab (build the binary with -g)"
-               (let* ((sh (xcl-shdr s shoff si)) (lk (at sh 5)))
-                 (if (or (fx>= lk shnum) (not (fx= (at sh 7) 24)) (not (fx= (fxmod (at sh 4) 24) 0))
-                         (fx> (fx+ (at sh 3) (at sh 4)) (len s))) "corrupt .symtab"
-                   (vec arch (xcl-syms s shoff shnum (at sh 3) (at (xcl-shdr s shoff lk) 3)
-                               phoff phent (if (fx= etype 1) 0 phnum) 0 (fx/ (at sh 4) 24) (map))
-                     (xcl-elf-text-relas s shoff shnum etype)))))))))))
+               (let* ((sh (xcl-shdr s shoff si))
+                      (soff (at sh 3)) (ssz (at sh 4)) (lk (at sh 5)) (sent (at sh 7)))
+                 (if (or (not (fixnump soff)) (not (fixnump ssz)) (not (fixnump sent))
+                         (fx< soff 0) (fx< ssz 0) (fx> soff (len s)) (fx> ssz (fx- (len s) soff))
+                         (fx< lk 0) (fx>= lk shnum) (not (fx= sent 24)) (not (fx= (fxmod ssz 24) 0)))
+                   "corrupt .symtab"
+                   (let* ((lsh (xcl-shdr s shoff lk))
+                          (lsty (at lsh 0)) (stro (at lsh 3)) (strsz (at lsh 4)))
+                     (if (or (not (fx= lsty 3)) (not (fixnump stro)) (not (fixnump strsz))
+                             (fx< stro 0) (fx<= strsz 0) (fx> stro (len s)) (fx> strsz (fx- (len s) stro))
+                             (not (fx= (at s stro) 0)) (not (fx= (at s (fx- (fx+ stro strsz) 1)) 0)))
+                       "corrupt .strtab"
+                       (let ((syms (xcl-syms s shoff shnum soff stro (fx+ stro strsz)
+                                     (if (fx= etype 1) 0 phoff) phent (if (fx= etype 1) 0 phnum) 0 (fx/ ssz 24) (map))))
+                         (if (stringp syms) syms
+                           (vec arch syms (xcl-elf-text-relas s shoff shnum etype)))))))))))))))
 
 ;; Print one leaf verdict line (and its errors); returns ok-p.
 (def xcl-report ((arch str) (sym str) r (size i64)) -> bool !io
@@ -2317,7 +2411,7 @@
     (at r 0)))
 
 ;; Verify every required AArch64 TC/outlined trampoline helper in `hs` against its policy (`pk 7` or `pk 8`,
-;; transitively) before trusting its summary. Reuses `asym-all` on non-`ET_REL` ELFs.
+;; transitively) before trusting its summary. On `ET_REL`, `asym-all` is the prebuilt `shndx -> asym` map (`O(1)` lookup).
 (def- xcl-check-tc-helpers ((s str) (arch str) syms relas (et-rel bool) (sym str) hs acc emap smap asym-all)
   (if (null hs)
     (reverse acc)
@@ -2328,7 +2422,7 @@
            (cons (cat sym ": required helper " hnm " missing or invalid in ELF (cannot trust summary)") acc) emap smap asym-all))
         (t
          (let* ((hsh (if (fx> (len he) 3) (at he 3) -1))
-                (hasym (if et-rel (xcl-addr-sym-map-sec syms hsh) asym-all))
+                (hasym (if et-rel (get-or asym-all hsh (map)) asym-all))
                 (hr (xcl-audit-ex s (at he 0) (at he 2) (at he 1) arch hnm hpol hasym relas hsh))
                 (sub (if (and (at hr 0) (fx> (len hr) 4) (pairp (at hr 4)))
                        (xcl-check-tc-helpers s arch syms relas et-rel hnm (at hr 4) nil emap smap asym-all)
@@ -2339,6 +2433,7 @@
            (xcl-check-tc-helpers s arch syms relas et-rel sym (cdr hs) acc1 emap smap asym-all)))))))
 
 ;; Audit each name of names found in syms; missing names fail when required.
+;; On `ET_REL`, `asym-all` is the single-pass prebuilt `shndx -> (addr -> nm | 'dup)` map (`O(1)` lookup per symbol).
 (def xcl-run-syms ((s str) (arch str) syms relas (et-rel bool) names (req bool) (ok bool) (cnt i64) emap smap asym-all) -> (pair bool i64) !io
   (if (null names) (cons ok cnt)
     (let* ((nm (car names)) (e (get syms (car names))))
@@ -2351,7 +2446,7 @@
                        (xcl-run-syms s arch syms relas et-rel (cdr names) req nil (fx+ cnt 1) emap smap asym-all)))
         (t (let* ((pol (let ((p (xcl-policy-with arch nm emap smap))) (if (null p) (vec 2 0) p)))
                   (shndx (if (fx> (len e) 3) (at e 3) -1))
-                  (asym (if et-rel (xcl-addr-sym-map-sec syms shndx) asym-all))
+                  (asym (if et-rel (get-or asym-all shndx (map)) asym-all))
                   (r0 (xcl-audit-ex s (at e 0) (at e 2) (at e 1) arch nm pol asym relas shndx))
                   (herrs (if (and (fx> (len r0) 4) (pairp (at r0 4)))
                            (xcl-check-tc-helpers s arch syms relas et-rel nm (at r0 4) nil emap smap asym-all)
@@ -2359,7 +2454,8 @@
                   (r (if (null herrs) r0 (vec nil (xav-append-fast (at r0 1) herrs) (at r0 2) (at r0 3)))))
              (xcl-run-syms s arch syms relas et-rel (cdr names) req (and (xcl-report arch nm r (at e 2)) ok) (fx+ cnt 1) emap smap asym-all)))))))
 
-;; --ct-leaf <elf>: audit every known leaf present (and every --leaf name, which must be present). True on success.
+;; --ct-leaf <elf>: audit every known leaf and discovered guarded ZC crypto shim present (and every --leaf name,
+;; which must be present). True on success.
 (def xcl-run-elf ((path str) want) -> bool (!io !fs-ro !try)
   (let ((rf (xa-try (lambda () -> str (read-file path)))))
     (if (not (and (vecp rf) (eq (at rf 0) 'ok)))
@@ -2369,10 +2465,17 @@
           (let* ((arch (at pe 0)) (syms (at pe 1)) (relas (at pe 2))
                  (et-rel (and (vecp relas) (fx= (at relas 0) 1)))
                  (emap (xcl-x64-ecc-map))
-                 (smap (xcl-shim-ops-map))
+                 (smap0 (xcl-shim-ops-map))
+                 (sec-asym (if et-rel (xcl-addr-sym-map-by-sec syms) nil))
                  (asym-all (if et-rel nil (xcl-addr-sym-map-sec syms -1)))
-                 (r (if (null want) (xcl-run-syms s arch syms relas et-rel (xcl-known-leaves arch) nil t 0 emap smap asym-all)
-                      (xcl-run-syms s arch syms relas et-rel want t t 0 emap smap asym-all))))
+                 (dyn (xcl-shim-discover-dyn s arch syms et-rel relas smap0 sec-asym asym-all))
+                 (smap (at dyn 0))
+                 (dyn-names (at dyn 1))
+                 (asym-arg (if et-rel sec-asym asym-all))
+                 (r (if (null want)
+                      (xcl-run-syms s arch syms relas et-rel
+                        (xav-append-fast (xcl-known-leaves arch) dyn-names) nil t 0 emap smap asym-arg)
+                      (xcl-run-syms s arch syms relas et-rel want t t 0 emap smap asym-arg))))
             (print (cat "CT-LEAF SUMMARY " arch " " path ": " (str (cdr r)) " leaves audited, " (if (car r) "all pass" "FAIL")))
             (and (car r) (fx> (cdr r) 0))))))))
 

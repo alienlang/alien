@@ -312,7 +312,7 @@
       ()
       (attrs noguard no-tc)
       ($x9 (base (ptr->i64 p) i 0) (while (< i n) (store-rel i64 (i64->ptr (+ base i)) 0 0) (set! i (+ i 8))))
-      (fence))))
+      (fence rel))))
 
 ;; Portable AES-128/256-GCM fallback (`rt_w1d_aes_gcm_sw`), supporting 12-byte and SP 800-38D §7.1 arbitrary-length IVs.
 (def- xa-air-rt-w1d-aead-gcm-sw ()
