@@ -43,7 +43,7 @@
   (list "al_truthy" "al_assert" "al_div" "al_mod" "al_wrap" "al_equal" "al_eq"
         "al_vec" "al_at" "al_map_get_or" "al_map_fold" "al_vec_get_or" "al_list_head_or" "al_try_parse_lisp"
         "al_put" "al_len" "al_sub" "al_nth" "al_cons" "al_car" "al_cdr"
-        "al_str" "al_int" "al_f64" "al_f64_trunc" "al_sym" "al_vec_sum" "al_apply" "al_future"
+        "al_str" "al_int" "al_f64" "al_f64_trunc" "al_f32_round" "al_is_f64" "al_sym" "al_vec_sum" "al_apply" "al_future"
         "al_force" "al_try" "al_while" "al_pairp" "al_null" "al_vecp" "al_futurep"
         "al_toplevel"))
 
@@ -422,13 +422,13 @@
        (cat (sub s 0 (fx+ dot 1)) "0" (sub s epos n)))
       (t s))))
 
-;; Render an f64 literal for Erlang, mapping NaN and +/-Inf to atoms (`al_nan`, `al_inf`, `al_neg_inf`) since BEAM rejects non-finite floats.
+;; Render an f64 literal for Erlang, mapping NaN and +/-Inf to tagged `{'$al_nf', ...}` tuples since BEAM rejects non-finite floats.
 (def xar-erl-f64-lit (x)
   (let ((t0 (str x)))
     (cond
-      ((not (f64= x x)) "al_nan")
-      ((equal t0 "inf") "al_inf")
-      ((equal t0 "-inf") "al_neg_inf")
+      ((not (f64= x x)) "{'$al_nf', nan}")
+      ((equal t0 "inf") "{'$al_nf', pos_inf}")
+      ((equal t0 "-inf") "{'$al_nf', neg_inf}")
       (t (xar-erl-fix-float-str t0)))))
 
 ;; Render a compacted single-line `% Alien: (...)` source annotation comment for `--annotate` mode.
@@ -663,6 +663,28 @@
 
 ;; ---- Prescan functions, exports, defvars ----
 
+;; Return the declared parameter count of a `(fn (T1 ... Tk) R)` or `(function ...)` type, or -1 otherwise.
+(def- xar-erl-fn-type-arity (ty) -> i64
+  (let ((t0 (xar-t21-bor-erase ty)))
+    (if (and (pairp t0) (symbolp (car t0))
+             (xar-str-eq2 (string-downcase (str (car t0))) "fn" "function")
+             (pairp (cdr t0))
+             (or (null (cadr t0)) (xar-proper-list-p (cadr t0))))
+      (xar-erl-count-params-loop (cadr t0) nil 0)
+      -1)))
+
+;; Collect a map of `param-index -> fn-arity` for function-typed parameters in `ps` (skipping `&rest`).
+(def- xar-erl-param-fn-arities (ps (idx i64) acc)
+  (cond
+    ((not (pairp ps)) acc)
+    ((and (symbolp (car ps)) (equal (string-downcase (str (car ps))) "&rest"))
+     (xar-erl-param-fn-arities (cdr ps) idx acc))
+    (t
+     (bind (_sym has-ty ty _hp _pr) (xar-split-typed-param (car ps))
+       (let ((ar (if has-ty (xar-erl-fn-type-arity ty) -1)))
+         (xar-erl-param-fn-arities (cdr ps) (fx+ idx 1)
+           (if (fx>= ar 0) (put (if (null acc) (map) acc) idx ar) acc)))))))
+
 ;; Prescan all top-level and module declarations to build function arity tables, `defvar` thunk tables, and the deduplicated `-export([...])` list.
 (def xar-erl-collect-funs-loop (forms curmod mod-ctx kw stbl funs vars exps exp-seen)
   (if (null forms)
@@ -718,9 +740,11 @@
                       (ea-key (cat ename "/" (str arity)))
                       (funs0 (put (put funs key (cons ename arity)) (cat "__def_" ea-key) t))
                       (funs1 (if (fx>= fix-k 0) (put funs0 (cat "__var_macro_" key) fix-k) funs0))
+                      (pfar (xar-erl-param-fn-arities plist 0 nil))
+                      (funs2 (if (null pfar) funs1 (put funs1 (cat "__fn_par_" key) pfar)))
                       (is-pub (xar-str-eq2 hn "def" "defun"))
                       (add-exp (and is-pub (not (has exp-seen ea-key)))))
-                 (xar-erl-collect-funs-loop rem curmod mod-ctx kw stbl funs1 vars
+                 (xar-erl-collect-funs-loop rem curmod mod-ctx kw stbl funs2 vars
                    (if add-exp (cons ea-key exps) exps)
                    (if add-exp (put exp-seen ea-key t) exp-seen)))))
             ((and (equal hn "defvar") (fx>= flen 2) (symbolp (cadr f)))
@@ -763,8 +787,11 @@
                     (has (xar-erl-env-funs env) (cat cm "/" low))))
            (xar-erl-flat-fn-name raw cm kw stbl))
           ((let ((uq (xar-erl-env-unqual env)))
-             (and (not (null uq)) (not (null (get uq low))) (xar-inline-mod-p (get uq low) stbl)))
-           (xar-erl-flat-fn-name raw (get (xar-erl-env-unqual env) low) kw stbl))
+             (and (not (null uq)) (not (null (get uq low)))))
+           (let ((tm (get (xar-erl-env-unqual env) low)))
+             (if (xar-inline-mod-p tm stbl)
+               (xar-erl-flat-fn-name raw tm kw stbl)
+               (cat (xar-erl-mod-atom tm kw) ":" (xar-erl-atom-ident raw kw)))))
           (t (xar-erl-atom-ident raw kw)))))))
 
 ;; Look up a function's prescanned `(erlang-name . arity)` pair so bare function-value references emit `fun name/arity`.
@@ -784,16 +811,18 @@
       (let* ((low (string-downcase raw))
              (cm (xar-erl-env-curmod env))
              (hit-cm (if (null cm) nil (get funs (cat cm "/" low)))))
-        (if (not (null hit-cm))
-          hit-cm
-          (let* ((uq (xar-erl-env-unqual env))
-                 (tm (if (null uq) nil (get uq low)))
-                 (hit-uq (if (null tm) nil (get funs (cat tm "/" low)))))
-            (if (not (null hit-uq)) hit-uq (get funs low))))))))
+        (cond
+          ((not (null hit-cm)) hit-cm)
+          ((and (not (null cm)) (xar-mod-has-def-p cm low stbl)) nil)
+          (t
+           (let* ((uq (xar-erl-env-unqual env))
+                  (tm (if (null uq) nil (get uq low))))
+             (if (not (null tm))
+               (get funs (cat tm "/" low))
+               (get funs low)))))))))
 
-;; Look up the fixed leading parameter count of a variadic function or `defmacro` (`&rest` or dotted
-;; tail) in scope, returning nil for fixed-arity callees.
-(def xar-erl-lookup-var-macro (raw env stbl)
+;; Look up a prescanned metadata entry (`pfx` + module-qualified or bare key) in `env`'s `funs` table.
+(def- xar-erl-lookup-fun-meta ((pfx str) (raw str) env stbl)
   (let* ((funs (xar-erl-env-funs env))
          (kw (xar-erl-env-kw env))
          (n (len raw))
@@ -801,20 +830,29 @@
                -1
                (xar-last-slash-loop raw 0 n -1))))
     (if (and (fx> sl 0) (fx< (fx+ sl 1) n) (xar-qual-prefix-ok raw (sub raw 0 sl) kw))
-      (let* ((pfx (string-downcase (sub raw 0 sl)))
+      (let* ((mpfx (string-downcase (sub raw 0 sl)))
              (meml (string-downcase (sub raw (fx+ sl 1) n)))
              (al (xar-erl-env-aliases env))
-             (tm (if (null al) pfx (get-or al pfx pfx))))
-        (get funs (cat "__var_macro_" tm "/" meml)))
+             (tm (if (null al) mpfx (get-or al mpfx mpfx))))
+        (get funs (cat pfx tm "/" meml)))
       (let* ((low (string-downcase raw))
-             (cm (xar-erl-env-curmod env))
-             (hit-cm (if (null cm) nil (get funs (cat "__var_macro_" cm "/" low)))))
-        (if (not (null hit-cm))
-          hit-cm
-          (let* ((uq (xar-erl-env-unqual env))
-                 (tm (if (null uq) nil (get uq low)))
-                 (hit-uq (if (null tm) nil (get funs (cat "__var_macro_" tm "/" low)))))
-            (if (not (null hit-uq)) hit-uq (get funs (cat "__var_macro_" low)))))))))
+             (cm (xar-erl-env-curmod env)))
+        (cond
+          ((and (not (null cm))
+                (or (xar-mod-has-def-p cm low stbl)
+                    (has funs (cat cm "/" low))))
+           (get funs (cat pfx cm "/" low)))
+          (t
+           (let* ((uq (xar-erl-env-unqual env))
+                  (tm (if (null uq) nil (get uq low))))
+             (if (not (null tm))
+               (get funs (cat pfx tm "/" low))
+               (get funs (cat pfx low))))))))))
+
+;; Look up the fixed leading parameter count of a variadic function or `defmacro` (`&rest` or dotted
+;; tail) in scope, returning nil for fixed-arity callees.
+(def xar-erl-lookup-var-macro (raw env stbl)
+  (xar-erl-lookup-fun-meta "__var_macro_" raw env stbl))
 
 ;; Split rendered call arguments into `k` fixed leading arguments (padding with `nil` if short) plus
 ;; one Erlang list packing all remaining variadic arguments for a `&rest` macro call.
@@ -840,7 +878,15 @@
          (low (string-downcase raw))
          (cm (xar-erl-env-curmod env))
          (hit-cm (if (null cm) nil (get vars (cat cm "/" low)))))
-    (if (not (null hit-cm)) hit-cm (get vars low))))
+    (cond
+      ((not (null hit-cm)) hit-cm)
+      ((and (not (null cm)) (has (xar-erl-env-funs env) (cat cm "/" low))) nil)
+      (t
+       (let* ((uq (xar-erl-env-unqual env))
+              (tm (if (null uq) nil (get uq low))))
+         (if (not (null tm))
+           (get vars (cat tm "/" low))
+           (get vars low)))))))
 
 ;; Resolve ADT variant tag atom (clean idiomatic lowercase atom: None -> none, WorkResult -> work_result)
 (def xar-erl-adt-tag (vmem kw)
@@ -1036,7 +1082,7 @@
 
 ;; Zero-allocation check whether a unary predicate head maps directly to a 1-arg Erlang guard BIF.
 (def- xar-erl-guard-unary-pred-p ((hn str)) -> bool
-  (or (equal hn "numberp") (equal hn "f64p") (equal hn "symbolp")
+  (or (equal hn "numberp") (equal hn "symbolp")
       (equal hn "mapp") (equal hn "pidp") (equal hn "stringp")))
 
 ;; Recursively verify that every argument to a candidate Erlang guard operation is itself guard-safe
@@ -1066,7 +1112,7 @@
          ((xar-str-eq2 hn "and" "or")
           (and bool-ctx (xar-proper-list-p args)
                (xar-erl-guard-args-safe-in-p args env t)))
-         ((or (equal hn "null") (equal hn "pairp") (equal hn "vecp"))
+         ((or (equal hn "null") (equal hn "pairp") (equal hn "vecp") (equal hn "f64p"))
           (and (fx= (xar-proper-list-len args) 1)
                (xar-atom-expr-p (car args))
                (xar-erl-guard-safe-in-p (car args) env nil)))
@@ -1898,6 +1944,51 @@
 
 ;; ---- Main Erlang expression renderer (returns (values str new-used)) ----
 
+;; True when `raw` is shadowed in Erlang `env`/`stbl` by a local, def, defvar, or unqualified import.
+(def- xar-erl-fpx-shadowed-p ((raw str) env stbl) -> bool
+  (or (xar-fpx-shadowed-p raw env stbl)
+      (not (null (xar-erl-lookup-var-def raw env)))
+      (not (null (xar-erl-lookup-fun-entry raw env stbl)))))
+
+;; Return Erlang `mod:fn` when `raw` is an unqualified external import not shadowed by a local or module-local def.
+(def- xar-erl-ext-unqual-target ((raw str) env stbl)
+  (let* ((low (string-downcase raw))
+         (cm (xar-erl-env-curmod env))
+         (funs (xar-erl-env-funs env))
+         (vars (xar-erl-env-vars env)))
+    (if (or (equal raw "nil") (equal raw "t")
+            (not (null (get (xar-erl-env-rmap env) raw)))
+            (and (not (null cm))
+                 (or (xar-mod-has-def-p cm low stbl)
+                     (has funs (cat cm "/" low))
+                     (has vars (cat cm "/" low)))))
+      nil
+      (let* ((uq (xar-erl-env-unqual env))
+             (tm (if (null uq) nil (get uq low))))
+        (if (and (not (null tm)) (not (xar-inline-mod-p tm stbl)))
+          (let ((kw (xar-erl-env-kw env)))
+            (cat (xar-erl-mod-atom tm kw) ":" (xar-erl-atom-ident raw kw)))
+          nil)))))
+
+;; Render call arguments while honoring declared `(fn (...) R)` parameter arities for external `:only` import symbols.
+(def- xar-erl-call-arg-list (xs (idx i64) pfar env stbl acc)
+  (cond
+    ((null pfar) (xar-erl-expr-list xs env stbl acc))
+    ((null xs) (values (reverse acc) (xar-erl-env-used env)))
+    ((pairp xs)
+     (let* ((arg (car xs))
+            (ar (get pfar idx))
+            (ext (if (and (not (null ar)) (symbolp arg) (not (xar-adt-zero-field-in-p arg env stbl)))
+                   (xar-erl-ext-unqual-target (str arg) env stbl)
+                   nil)))
+       (if (not (null ext))
+         (xar-erl-call-arg-list (cdr xs) (fx+ idx 1) pfar env stbl (cons (cat "fun " ext "/" (str ar)) acc))
+         (bind (s u1) (xar-erl-expr arg env stbl nil 0)
+           (xar-erl-call-arg-list (cdr xs) (fx+ idx 1) pfar (xar-erl-env-with-used env u1) stbl (cons s acc))))))
+    (t
+     (bind (s u1) (xar-erl-expr xs env stbl nil 0)
+       (values (reverse (cons s acc)) u1)))))
+
 ;; Render any Alien expression to Erlang syntax (atoms, vars, zero-field ADTs, `defvar` thunks, `fun f/n` refs, higher-order calls) threading used vars.
 (def xar-erl-expr (expr env stbl in-seq lvl)
   (let ((kw (xar-erl-env-kw env))
@@ -1924,6 +2015,12 @@
            ((not (null (xar-erl-lookup-fun-entry raw env stbl)))
             (let ((fe (xar-erl-lookup-fun-entry raw env stbl)))
               (values (cat "fun " (car fe) "/" (str (cdr fe))) u)))
+           ((not (null (xar-erl-ext-unqual-target raw env stbl)))
+            (values (cat "fun " (xar-erl-ext-unqual-target raw env stbl) "/1") u))
+           ((and (equal (string-downcase raw) "f32-round") (not (xar-erl-fpx-shadowed-p raw env stbl))) (values "fun al_f32_round/1" u))
+           ((and (equal (string-downcase raw) "f64-trunc") (not (xar-erl-fpx-shadowed-p raw env stbl))) (values "fun al_f64_trunc/1" u))
+           ((and (equal (string-downcase raw) "f64-floor") (not (xar-erl-fpx-shadowed-p raw env stbl))) (values "fun math:floor/1" u))
+           ((and (equal (string-downcase raw) "f64-ceil") (not (xar-erl-fpx-shadowed-p raw env stbl))) (values "fun math:ceil/1" u))
            (t (values (xar-erl-atom-lit raw kw) u)))))
       ((not (pairp expr))
        (values (xar-erl-escape-str (format-sexp expr)) u))
@@ -1970,13 +2067,17 @@
            (bind (bstr u1) (xar-erl-render-body body env1 stbl t (fx+ lvl 1))
              (values (cat "fun(" (string-join pnames ", ") ") -> " bstr " end") u1))))))
     ((and (equal hn "funcall") (fx>= n 1))
-     (bind (fs u1) (xar-erl-expr (car args) env stbl nil 0)
-       (bind (avals0 u2) (xar-erl-expr-list (cdr args) (xar-erl-env-with-used env u1) stbl nil)
-         (let ((fcall (if (and (symbolp (car args)) (not (null (get (xar-erl-env-rmap env) (str (car args))))))
-                        fs
-                        (cat "(" fs ")")))
-               (avals (xar-erl-pack-rest-args avals0 (xar-lamvar-call-k (car args) stbl))))
-           (values (cat fcall "(" (string-join avals ", ") ")") u2)))))
+     (let ((ext-tgt (if (symbolp (car args)) (xar-erl-ext-unqual-target (str (car args)) env stbl) nil)))
+       (if (not (null ext-tgt))
+         (bind (avals u1) (xar-erl-expr-list (cdr args) env stbl nil)
+           (values (cat ext-tgt "(" (string-join avals ", ") ")") u1))
+         (bind (fs u1) (xar-erl-expr (car args) env stbl nil 0)
+           (bind (avals0 u2) (xar-erl-expr-list (cdr args) (xar-erl-env-with-used env u1) stbl nil)
+             (let ((fcall (if (and (symbolp (car args)) (not (null (get (xar-erl-env-rmap env) (str (car args))))))
+                            fs
+                            (cat "(" fs ")")))
+                   (avals (xar-erl-pack-rest-args avals0 (xar-lamvar-call-k (car args) stbl))))
+               (values (cat fcall "(" (string-join avals ", ") ")") u2)))))))
     ("al_apply" 2 "apply")
     ((equal hn "values")
      (bind (avals u1) (xar-erl-expr-list args env stbl nil)
@@ -2087,7 +2188,11 @@
          (values (cat "(is_list(" a0 ") andalso " a0 " =/= [])") u1)
          (values (cat "al_pairp(" a0 ")") u1))))
     ("is_number" 1 "numberp")
-    ("is_float" 1 "f64p")
+    ((and (equal hn "f64p") (fx= n 1))
+     (bind (a0 u1) (xar-erl-expr (car args) env stbl nil 0)
+       (if (xar-atom-expr-p (car args))
+         (values (cat "(is_float(" a0 ") orelse (is_tuple(" a0 ") andalso tuple_size(" a0 ") =:= 2 andalso element(1, " a0 ") =:= '$al_nf' andalso (element(2, " a0 ") =:= pos_inf orelse element(2, " a0 ") =:= neg_inf orelse element(2, " a0 ") =:= nan)))") u1)
+         (values (cat "al_is_f64(" a0 ")") u1))))
     ("is_atom" 1 "symbolp")
     ("is_list" 1 "stringp")
     ("is_map" 1 "mapp")
@@ -2188,9 +2293,10 @@
          (bind (a0 u1) (xar-erl-expr a0-ast env stbl nil 0)
            (values (cat "al_f64(" a0 ")") u1)))))
     ("trunc" 1 "f64->int")
-    ("math:floor" 1 "f64-floor")
-    ("math:ceil" 1 "f64-ceil")
-    ("al_f64_trunc" 1 "f64-trunc")
+    ((and (equal hn "f64-floor") (fx= n 1) (not (xar-erl-fpx-shadowed-p hn env stbl))) (xar-erl-m-call "math:floor(" ")" args env stbl))
+    ((and (equal hn "f64-ceil") (fx= n 1) (not (xar-erl-fpx-shadowed-p hn env stbl))) (xar-erl-m-call "math:ceil(" ")" args env stbl))
+    ((and (equal hn "f64-trunc") (fx= n 1) (not (xar-erl-fpx-shadowed-p hn env stbl))) (xar-erl-m-call "al_f64_trunc(" ")" args env stbl))
+    ((and (equal hn "f32-round") (fx= n 1) (not (xar-erl-fpx-shadowed-p hn env stbl))) (xar-erl-m-call "al_f32_round(" ")" args env stbl))
     ("al_str" 1 "f64->str")
     ("al_sym" 1 "string-to-symbol" "sym")
     ("string:lowercase" 1 "string-downcase")
@@ -2213,8 +2319,9 @@
     ;; General function call
     (t
      (let ((target (xar-erl-resolve-call-target hn env stbl))
-           (vk (xar-erl-lookup-var-macro hn env stbl)))
-       (bind (avals u1) (xar-erl-expr-list args env stbl nil)
+           (vk (xar-erl-lookup-var-macro hn env stbl))
+           (pfar (xar-erl-lookup-fun-meta "__fn_par_" hn env stbl)))
+       (bind (avals u1) (xar-erl-call-arg-list args 0 pfar env stbl nil)
          (let ((fvals (if (null vk) avals (xar-erl-pack-var-args avals vk nil))))
            (values (xar-erl-fmt-delim (cat target "(") ")" fvals lvl 100) u1)))))))
 

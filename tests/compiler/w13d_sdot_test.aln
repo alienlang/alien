@@ -370,11 +370,47 @@
         (if (and hot (cpu-feature "avx2") (cpu-feature "fma")) "1" "0") ")") t)
     (progn (print "[SKIP] x86-64 FP16: AVX/F16C unavailable or no grep for feature preflight") 0)))
 
+;; Extra regression helpers covering near-2^60 IV wraparound, shared-branch u64-div safety, AVX FMA loop IR validity,
+;; partial-inlining parameter/var collision (`fr`/`fb`/`post`), and multi-block BCE compaction in one function.
+(def- u8-autovec-extra-src () -> str
+  (cat
+    "(def- dot-wrap-k ((w u8-vec) (wo i64) (a u8-vec) (ao i64) (j i64) (acc i64)) -> i64\n"
+    "  (if (fx>= j 144115188075855872) acc\n"
+    "    (dot-wrap-k w wo a ao (fx+ j 1) (fx+ acc (fx* (s8 (u8-vec-ref w (fx+ wo j))) (s8 (u8-vec-ref a (fx+ ao j))))))))\n"
+    "(def dot-wrap ((w u8-vec) (a u8-vec)) -> i64\n"
+    "  (dot-wrap-k w -144115188075855840 a -144115188075855840 144115188075855840 0))\n"
+    "(def- dot-k32-fr ((fr u8-vec) (wo i64) (fb u8-vec) (ao i64) (j i64) (post i64)) -> i64\n"
+    "  (if (fx>= j 32) post\n"
+    "    (dot-k32-fr fr wo fb ao (fx+ j 1) (fx+ post (fx* (s8 (u8-vec-ref fr (fx+ wo j))) (s8 (u8-vec-ref fb (fx+ ao j))))))))\n"
+    "(def outer-dot-32-fr ((w u8-vec) (a u8-vec) (b i64) (nb i64) (acc i64)) -> i64\n"
+    "  (if (fx>= b nb) acc\n"
+    "    (outer-dot-32-fr w a (fx+ b 1) nb (fx+ acc (dot-k32-fr w (fx* b 32) a (fx* b 32) 0 0)))))\n"
+    "(def- dot-off-loc ((a u8-vec) (ao i64) (b u8-vec) (bo i64) (j i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= j n) acc\n"
+    "    (dot-off-loc a ao b bo (fx+ j 1) n (fx+ acc (fx* (s8 (u8-vec-ref a (fx+ ao j))) (s8 (u8-vec-ref b (fx+ bo j))))))))\n"
+    "(def dot-two-bce ((w u8-vec) (a u8-vec) (o1 i64) (o2 i64)) -> i64\n"
+    "  (fx+ (dot-off-loc w o1 a o1 0 32 0) (dot-off-loc w o2 a o2 0 32 0)))\n"
+    "(def- try-k32 ((p u8-vec) (wo i64) (ao i64)) -> bool !try\n"
+    "  (eq (at (xa-try (lambda () (dot-k32 p wo p ao 0 0))) 0) 'err))\n"
+    "(def test-sab-sigfpe ((a i64) (b i64) (d i64) (x i64)) -> int\n"
+    "  (let* ((c1 (if (fx> d 0) 1 0))\n"
+    "         (c2 (if (fx< a b) 1 0))\n"
+    "         (m (fxand c1 c2)))\n"
+    "    (if (not (fx= m 0))\n"
+    "      (+ m (+ c2 (u64->i64 (u64-div (u64 x) (u64 d)))))\n"
+    "      (+ m (+ c2 100)))))\n"
+    "(def fp-avx-fma-loop ((xs f64-vec) (ys f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) out\n"
+    "    (let* ((a (f64-vec-ref xs i)) (b (f64-vec-ref ys i)) (d (f64- a b))\n"
+    "           (s (f64+ (f64* d (f64+ a 0.25)) (f64-fma a b d))))\n"
+    "      (fp-avx-fma-loop xs ys (f64-vec-set out i s) (fx+ i 1) n))))\n"))
+
 ;; Return an Alien source exercising Family-4b u8-vec v.sdot boundaries, masks, offsets, OOB, and generic scalar ops.
 (def- u8-autovec-src () -> str
   (cat
     "(def- s8 ((b i64)) -> i64 (fx- (fxxor b 128) 128))\n"
     "(def- s8-ref ((b i64)) -> i64 (if (fx>= b 128) (fx- b 256) b))\n"
+    (u8-autovec-extra-src)
     "(def dot-off ((a u8-vec) (ao i64) (b u8-vec) (bo i64) (j i64) (n i64) (acc i64)) -> i64\n"
     "  (if (fx>= j n) acc\n"
     "    (dot-off a ao b bo (fx+ j 1) n (fx+ acc (fx* (s8 (u8-vec-ref a (fx+ ao j))) (s8 (u8-vec-ref b (fx+ bo j))))))))\n"
@@ -385,6 +421,19 @@
     "  (if (fx>= j n) acc (dot-uns a b (fx+ j 1) n (fx+ acc (fx* (u8-vec-ref a j) (u8-vec-ref b j))))))\n"
     "(def dot-gen ((a u8-vec) (b u8-vec) (j i64) (n i64) (acc int)) -> int\n"
     "  (if (fx>= j n) acc (dot-gen a b (fx+ j 1) n (+ acc (* (s8 (u8-vec-ref a j)) (s8 (u8-vec-ref b j)))))))\n"
+    "(def- dot-k16 ((w u8-vec) (wo i64) (a u8-vec) (ao i64) (j i64) (acc i64)) -> i64\n"
+    "  (if (fx>= j 16) acc (dot-k16 w wo a ao (fx+ j 1) (fx+ acc (fx* (s8 (u8-vec-ref w (fx+ wo j))) (s8 (u8-vec-ref a (fx+ ao j))))))))\n"
+    "(def- dot-k32 ((w u8-vec) (wo i64) (a u8-vec) (ao i64) (j i64) (acc i64)) -> i64\n"
+    "  (if (fx>= j 32) acc (dot-k32 w wo a ao (fx+ j 1) (fx+ acc (fx* (s8 (u8-vec-ref w (fx+ wo j))) (s8 (u8-vec-ref a (fx+ ao j))))))))\n"
+    "(def- dot-k48 ((w u8-vec) (wo i64) (a u8-vec) (ao i64) (j i64) (acc i64)) -> i64\n"
+    "  (if (fx>= j 48) acc (dot-k48 w wo a ao (fx+ j 1) (fx+ acc (fx* (s8 (u8-vec-ref w (fx+ wo j))) (s8 (u8-vec-ref a (fx+ ao j))))))))\n"
+    "(def- dot-k64 ((w u8-vec) (wo i64) (a u8-vec) (ao i64) (j i64) (acc i64)) -> i64\n"
+    "  (if (fx>= j 64) acc (dot-k64 w wo a ao (fx+ j 1) (fx+ acc (fx* (s8 (u8-vec-ref w (fx+ wo j))) (s8 (u8-vec-ref a (fx+ ao j))))))))\n"
+    "(def- dot-k20 ((w u8-vec) (wo i64) (a u8-vec) (ao i64) (j i64) (acc i64)) -> i64\n"
+    "  (if (fx>= j 20) acc (dot-k20 w wo a ao (fx+ j 1) (fx+ acc (fx* (s8 (u8-vec-ref w (fx+ wo j))) (s8 (u8-vec-ref a (fx+ ao j))))))))\n"
+    "(def outer-dot-32 ((w u8-vec) (a u8-vec) (b i64) (nb i64) (acc i64)) -> i64\n"
+    "  (if (fx>= b nb) acc\n"
+    "    (outer-dot-32 w a (fx+ b 1) nb (fx+ acc (dot-k32 w (fx* b 32) a (fx* b 32) 0 0)))))\n"
     "(def- ref-off ((a u8-vec) (ao i64) (b u8-vec) (bo i64) (j i64) (n i64) (acc i64)) -> i64\n"
     "  (if (fx>= j n) acc\n"
     "    (ref-off a ao b bo (fx+ j 1) n (fx+ acc (fx* (s8-ref (u8-vec-ref a (fx+ ao j))) (s8-ref (u8-vec-ref b (fx+ bo j))))))))\n"
@@ -408,12 +457,37 @@
     "         (c7 (fx= (dot-uns aff aff 0 64 0) (fx* 64 (fx* 255 255))))\n"
     "         (c8 (= (dot-gen a80 a80 0 100 1152921504606846900) (+ 1152921504606846900 1638400)))\n"
     "         (c9 (fx= (dot-off p -1 p 0 0 32 0) (ref-off p -1 p 0 0 32 0)))\n"
+    "         (f16 (fx= (dot-k16 p 5 p 9 0 0) (ref-off p 5 p 9 0 16 0)))\n"
+    "         (f32 (fx= (dot-k32 p 3 p 7 0 0) (ref-off p 3 p 7 0 32 0)))\n"
+    "         (f48 (fx= (dot-k48 p 1 p 11 0 0) (ref-off p 1 p 11 0 48 0)))\n"
+    "         (f64 (fx= (dot-k64 p 0 p 64 0 0) (ref-off p 0 p 64 0 64 0)))\n"
+    "         (f20 (fx= (dot-k20 p 2 p 4 0 0) (ref-off p 2 p 4 0 20 0)))\n"
+    "         (f-ali (fx= (dot-k32 p 16 p 16 0 0) (ref-off p 16 p 16 0 32 0)))\n"
+    "         (f-bnd (fx= (dot-k32 p 96 p 96 0 0) (ref-off p 96 p 96 0 32 0)))\n"
+    "         (f-neg (fx= (dot-k32 p -1 p 0 0 0) (ref-off p -1 p 0 0 32 0)))\n"
+    "         (f-out (fx= (outer-dot-32 p p 0 4 0) (ref-off p 0 p 0 0 128 0)))\n"
+    "         (f-fr1 (fx= (dot-k32-fr p 3 p 7 0 0) (ref-off p 3 p 7 0 32 0)))\n"
+    "         (f-fr2 (fx= (dot-k32-fr p -1 p 0 0 0) (ref-off p -1 p 0 0 32 0)))\n"
+    "         (f-fr3 (fx= (outer-dot-32-fr p p 0 4 0) (ref-off p 0 p 0 0 128 0)))\n"
+    "         (f-bce2 (fx= (dot-two-bce p p 0 32) (fx+ (ref-off p 0 p 0 0 32 0) (ref-off p 32 p 32 0 32 0))))\n"
+    "         (w32 (u8-vec-make 32 1))\n"
+    "         (f-wrap (fx= (dot-wrap w32 w32) 32))\n"
+    "         (f-sab (and (= (test-sab-sigfpe 1 5 0 42) 101)\n"
+    "                     (= (test-sab-sigfpe 1 5 6 42) 9)\n"
+    "                     (= (test-sab-sigfpe 5 1 6 42) 100)))\n"
+    "         (fxv (f64-vec-make 32 1.5)) (fyv (f64-vec-make 32 0.5))\n"
+    "         (fao (fp-avx-fma-loop fxv fyv (f64-vec-make 32 0.0) 0 32))\n"
+    "         (f-fma (f64= (f64-vec-ref fao 31) 3.5))\n"
     "         (e1 (eq (at (xa-try (lambda () (dot-off p 0 p 0 0 130 0))) 0) 'err))\n"
     "         (e2 (eq (at (xa-try (lambda () (dot-off p big p 0 0 32 0))) 0) 'err))\n"
-    "         (e3 (eq (at (xa-try (lambda () (dot-off p -200 p 0 0 32 0))) 0) 'err)))\n"
-    "    (if (and c1 c2 c3 c4 c5 c6 c7 c8 c9 e1 e2 e3)\n"
+    "         (e3 (eq (at (xa-try (lambda () (dot-off p -200 p 0 0 32 0))) 0) 'err))\n"
+    "         (e4 (try-k32 p 97 0))\n"
+    "         (e5 (try-k32 p 0 97))\n"
+    "         (e6 (try-k32 p -129 0))\n"
+    "         (e7 (eq (at (xa-try (lambda () (outer-dot-32 p p 0 5 0))) 0) 'err)))\n"
+    "    (if (and c1 c2 c3 c4 c5 c6 c7 c8 c9 f16 f32 f48 f64 f20 f-ali f-bnd f-neg f-out f-fr1 f-fr2 f-fr3 f-bce2 f-wrap f-sab f-fma e1 e2 e3 e4 e5 e6 e7)\n"
     "      (progn (print \"U8_AUTOVEC_OK\") 0)\n"
-    "      (progn (print (list 'FAIL c1 c2 c3 c4 c5 c6 c7 c8 c9 e1 e2 e3)) 1))))\n"))
+    "      (progn (print (list 'FAIL c1 c2 c3 c4 c5 c6 c7 c8 c9 f16 f32 f48 f64 f20 f-ali f-bnd f-neg f-out f-fr1 f-fr2 f-fr3 f-bce2 f-wrap f-sab f-fma e1 e2 e3 e4 e5 e6 e7)) 1))))\n"))
 
 ;; Check that AIR-L dump contains `v.sdot` inside function `fname` (between `(func <fname>` and next `(func `).
 (def- air-fn-has-vsdot ((air str) (fname str)) -> bool
@@ -423,6 +497,47 @@
       (let* ((j (string-find air "(func " (fx+ i (len key))))
              (blk (if (fx< j 0) (sub air i (len air)) (sub air i j))))
         (s/contains blk "v.sdot")))))
+
+;; Extract disassembly lines for all symbols whose name contains `needle` from `objdump -d` output.
+(def- objdump-fn-body ((txt str) (needle str) (pos i64) (acc str)) -> str
+  (let ((i (string-find txt needle pos)))
+    (if (fx< i 0)
+      acc
+      (let* ((nl (string-find txt "\n" i))
+             (hdr-ok (and (fx>= nl 0) (fx>= i 1) (s/contains (sub txt i nl) ">:")))
+             (nxt (if hdr-ok (string-find txt "\n\n" nl) -1))
+             (chunk
+               (cond
+                 ((not hdr-ok) "")
+                 ((fx< nxt 0) (sub txt i (len txt)))
+                 (t (sub txt i nxt)))))
+        (objdump-fn-body txt needle (if (fx< nl 0) (len txt) (fx+ nl 1)) (cat acc chunk))))))
+
+;; Pin x86-64 `-O2 --out-elf` codegen shape for `dot-k32` and `dot-k32-fr`: sum-only SSE2 `pmaddwd`, zero `shufps`.
+(def- check-elf-dot-k32-shape ((alien str) (src str) (wd str)) -> i64 (!io !exec !fs)
+  (let* ((elf (cat wd "/u8_av_o2_elf"))
+         (elf-g (cat wd "/u8_av_o2_elf_g"))
+         (b (sh/exec-cmd (list alien "-O2" "--file" src "--out-elf" elf) ""))
+         (r (if (fx= (at b 0) 0) (sh/exec-cmd (list elf) "") b))
+         (f-run (report "Family-4b x86-64 default -O2 --out-elf run parity"
+                  (vec (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "U8_AUTOVEC_OK")) 0 1)
+                       (at r 1) (cat (at b 2) (at r 2))) 0))
+         (od (sh/which "objdump")))
+    (cond
+      ((not (fx= f-run 0)) f-run)
+      ((null od) (progn (print "[SKIP] x86-64 -O2 --out-elf dot-k32 code-shape check: objdump not found") 0))
+      (t
+       (let* ((bg (sh/exec-cmd (list alien "-O2" "-g" "--file" src "--out-elf" elf-g) ""))
+              (dg (if (fx= (at bg 0) 0) (sh/exec-cmd (list od "-d" elf-g) "") bg))
+              (raw (sh/exec-cmd (list od "-D" "-b" "binary" "-m" "i386:x86-64" elf) ""))
+              (b-k32 (if (fx= (at dg 0) 0) (objdump-fn-body (at dg 1) "<dot-k32>:" 0 "") ""))
+              (b-fr (if (fx= (at dg 0) 0) (objdump-fn-body (at dg 1) "<dot-k32-fr>:" 0 "") ""))
+              (ok (and (fx= (at bg 0) 0) (fx= (at dg 0) 0) (fx= (at raw 0) 0)
+                       (s/contains (at raw 1) "pmaddwd")
+                       (s/contains b-k32 "pmaddwd") (not (s/contains b-k32 "shufps"))
+                       (s/contains b-fr "pmaddwd") (not (s/contains b-fr "shufps")))))
+         (report "x86-64 -O2 --out-elf dot-k32/dot-k32-fr use sum-only pmaddwd (no shufps)"
+           (vec (if ok 0 1) (cat b-k32 "\n" b-fr) (cat (at bg 2) (at dg 2))) 0))))))
 
 ;; Verify Family-4b AIR emission, -O1 == -O2 parity, OOB/overflow traps, and AArch64 baseline + dotprod runs.
 (def- check-u8-autovec ((alien str) (wd str)) -> i64 (!io !exec !fs)
@@ -434,19 +549,38 @@
          (air-ok (and (fx= (at air 0) 0)
                       (air-fn-has-vsdot (at air 1) "dot-off")
                       (air-fn-has-vsdot (at air 1) "dot-masked")
+                      (air-fn-has-vsdot (at air 1) "dot-k32")
+                      (air-fn-has-vsdot (at air 1) "outer-dot-32")
+                      (air-fn-has-vsdot (at air 1) "dot-k32-fr")
+                      (air-fn-has-vsdot (at air 1) "outer-dot-32-fr")
                       (not (air-fn-has-vsdot (at air 1) "dot-gen"))))
          (b1 (sh/exec-cmd (list alien "-O1" "--file" src "--out-elf" o1) ""))
          (b2 (sh/exec-cmd (list alien "-O2" "--verify-ir" "--file" src "--out-elf" o2) ""))
          (r1 (if (fx= (at b1 0) 0) (sh/exec-cmd (list o1) "") b1))
          (r2 (if (fx= (at b2 0) 0) (sh/exec-cmd (list o2) "") b2))
-         (par-ok (and air-ok (fx= (at r1 0) 0) (fx= (at r2 0) 0)
+         (r2g (if (fx= (at b2 0) 0) (sh/exec-cmd (list o2 "--gc-size" "65536") "") b2))
+         (par-ok (and air-ok (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r2g 0) 0)
                       (equal (s/trim (at r1 1)) "U8_AUTOVEC_OK")
-                      (equal (at r1 1) (at r2 1))))
-         (f0 (report "Family-4b u8-vec v.sdot AIR + -O1/-O2 edge/OOB/generic parity"
-               (vec (if par-ok 0 1) (at r2 1) (cat (at air 2) (at b2 2) (at r2 2))) 0))
+                      (equal (at r1 1) (at r2 1)) (equal (at r1 1) (at r2g 1))))
+         (f0 (+ (report "Family-4b u8-vec v.sdot AIR + -O1/-O2/GC64K fixed-trip/inline/OOB parity"
+                  (vec (if par-ok 0 1) (at r2 1) (cat (at air 2) (at b2 2) (at r2 2))) 0)
+                (check-elf-dot-k32-shape alien src wd)))
+         (nd (sh/which "node"))
+         (fw (if (null nd)
+               (progn (print "[SKIP] Family-4b Wasm32 Node fixed-trip v.sdot parity: node not found") 0)
+               (let* ((wm (cat wd "/u8_av.wasm")) (js (cat wd "/u8_av.cjs"))
+                      (bw (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--wasm-compact" "--wasm-no-eh"
+                                         "--wasm-no-tail-call" "--file" src "--out-obj" wm) ""))
+                      (_ (write-file js (cat "const fs=require('fs');\n"
+                           "const {exports:e}=new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])),{});\n"
+                           "if(Number(e.main())!==0) throw Error('wasm main failed');\n"
+                           "fs.writeSync(1,new Uint8Array(e.memory.buffer,e.alien_out_ptr(),e.alien_out_len()));\n")))
+                      (rw (if (fx= (at bw 0) 0) (sh/exec-cmd (list nd js wm) "") bw))
+                      (wok (and (fx= (at rw 0) 0) (equal (s/trim (at rw 1)) "U8_AUTOVEC_OK"))))
+                 (report "Family-4b Wasm32 Node fixed-trip/inline v.sdot parity" (vec (if wok 0 1) (at rw 1) (at rw 2)) 0))))
          (q (sh/find-qemu-aarch64)))
     (if (null q)
-      (progn (print "[SKIP] Family-4b AArch64 baseline/dotprod run: qemu-aarch64 not found") f0)
+      (progn (print "[SKIP] Family-4b AArch64 baseline/dotprod run: qemu-aarch64 not found") (fx+ f0 fw))
       (let* ((ea (cat wd "/u8_av_a64"))
              (ed (cat wd "/u8_av_a64_dp"))
              (ba (sh/exec-cmd (list alien "-O2" "--verify-ir" "--target" "aarch64-linux" "--file" src "--out-elf" ea) ""))
@@ -457,7 +591,7 @@
              (sd (if (fx= (at bd 0) 0) (let ((bs (read-file ed))) (count-a64-sdot-words bs 0 (len bs) 0)) -1))
              (ok-a (and (fx= (at ra 0) 0) (fx= sa 0) (equal (s/trim (at ra 1)) "U8_AUTOVEC_OK")))
              (ok-d (and (fx= (at rd 0) 0) (fx>= sd 2) (equal (s/trim (at rd 1)) "U8_AUTOVEC_OK"))))
-        (+ f0
+        (+ f0 fw
            (report (cat "Family-4b AArch64 baseline (Cortex-A53, sdot=" (str sa) ") parity") (vec (if ok-a 0 1) (at ra 1) (at ra 2)) 0)
            (report (cat "Family-4b AArch64 --a64-dotprod (max, sdot=" (str sd) ") parity") (vec (if ok-d 0 1) (at rd 1) (at rd 2)) 0))))))
 
@@ -536,6 +670,398 @@
        (report "x86-64 --link-exe backtrace preserves symbolized frames after user-data shaking"
          (vec (if bt-ok 0 1) bt-out (at bbt 2)) 0))))
 
+;; Build `depth` layers of a 3-wide shared `fxor` DAG (`u_k/v_k/w_k`) that resists GVN and tests O(N) DAG walking.
+(def- fxor-dag-layers ((k i64) (depth i64) (acc str)) -> str
+  (if (fx> k depth) acc
+    (let ((p (str (fx- k 1))) (c (str k)))
+      (fxor-dag-layers (fx+ k 1) depth
+        (cat acc " (u" c " (fxor u" p " v" p ")) (v" c " (fxor v" p " w" p ")) (w" c " (fxor w" p " u" p "))\n")))))
+
+;; Verify a 3-wide depth-26 `fxor` DAG with a `v.sdot` loop compiles in linear time (no 2^N hang) and runs cleanly.
+(def- check-vsdot-dag-compile ((alien str) (wd str)) -> i64 (!io !exec !fs)
+  (let* ((src (cat wd "/vsdot_dag26.aln"))
+         (out (cat wd "/vsdot_dag26"))
+         (_ (write-file src
+              (cat "(def- s8 ((b i64)) -> i64 (fx- (fxxor b 128) 128))\n"
+                   "(def- dot-loop ((a u8-vec) (b u8-vec) (j i64) (n i64) (acc i64)) -> i64\n"
+                   "  (if (fx>= j n) acc\n"
+                   "    (dot-loop a b (fx+ j 1) n (fx+ acc (fx* (s8 (u8-vec-ref a j)) (s8 (u8-vec-ref b j)))))))\n"
+                   "(def dag-and-dot ((a u8-vec) (b u8-vec) (u0 i64) (v0 i64) (w0 i64)) -> i64\n"
+                   "  (let* (\n"
+                   (fxor-dag-layers 1 26 "")
+                   "         (all (fxor u26 (fxor v26 w26)))\n"
+                   "         (d (dot-loop a b 0 32 0)))\n"
+                   "    (if (fx= all 0) d (fx+ d all))))\n"
+                   "(def xa-cli-main () -> i64 !io\n"
+                   "  (let ((v (u8-vec-make 32 1)))\n"
+                   "    (if (and (fx= (dag-and-dot v v 0 0 0) 32) (fx= (dag-and-dot v v 1 2 4) 39))\n"
+                   "      (progn (print \"DAG26_OK\") 0) 1)))\n")))
+         (t0 (sys-time-ns))
+         (b (sh/exec-cmd (list alien "-O2" "--verify-ir" "--file" src "--out-elf" out) ""))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (r (if (fx= (at b 0) 0) (sh/exec-cmd (list out) "") b))
+         (ok (and (fx= (at b 0) 0) (fx= (at r 0) 0) (equal (s/trim (at r 1)) "DAG26_OK") (fx< ms 5000))))
+    (report (cat "3-wide depth-26 fxor DAG + v.sdot linear compile (" (str ms) " ms)")
+      (vec (if ok 0 1) (at r 1) (cat (at b 2) (at r 2))) 0)))
+
+;; Emit `n` chained rejected 2-block constant-trip `v.sdot` loops (`k = 0..n-1`) where each next block references `p_k` in a `len-of` fact.
+(def- rejected-vsdot-chain ((k i64) (n i64) (acc list)) -> str
+  (if (fx>= k n) (bytes-concat (reverse acc))
+    (let* ((ks (str k)) (nxt (if (fx= (fx+ k 1) n) "lex" (cat "pre_" (str (fx+ k 1)))))
+           (blk (cat "  (block pre_" ks " ()"
+                     (if (fx> k 0) (cat " (= (rf_" ks " i64) (l.add (i 16) (i 0)) (facts (len-of p_" (str (fx- k 1)) ")))") "")
+                     " (jump (lh_" ks " (i 0) a z0)))\n"
+                     "  (block lh_" ks " ((i_" ks " i64) (p_" ks " val ((kind u8-vec))) (acc_" ks " (vec i32 4))) (attrs loop-header)\n"
+                     "    (= (c_" ks " b1) (l.le i_" ks " (i 1))) (br c_" ks " (lb_" ks ") (" nxt ")))\n"
+                     "  (block lb_" ks " () (= (va_" ks " (vec i8 16)) (v.load (type (vec i8 16)) p_" ks " (i 11)))\n"
+                     "    (= (vb_" ks " (vec i8 16)) (v.load (type (vec i8 16)) b (i 11)))\n"
+                     "    (= (na_" ks " (vec i32 4)) (v.sdot acc_" ks " va_" ks " vb_" ks "))\n"
+                     "    (= (ni_" ks " i64) (l.add i_" ks " (i 1))) (jump (lh_" ks " ni_" ks " p_" ks " na_" ks ")))\n")))
+      (rejected-vsdot-chain (fx+ k 1) n (cons blk acc)))))
+
+;; Emit `n` distinct `sub_sat(ln_mf, 16 + k)` expressions accumulating into `s_{n-1}` inside block `b1`.
+(def- subsat-hoist-body ((k i64) (n i64) (acc list)) -> str
+  (if (fx>= k n) (bytes-concat (reverse acc))
+    (let* ((ks (str k)) (kk (str (fx+ 16 k))) (prev (if (fx= k 0) "r0" (cat "sm_" (str (fx- k 1)))))
+           (chunk (cat "    (= (g_" ks " b1) (l.uge ln_mf (i " kk ")))\n"
+                       "    (= (sb_" ks " i64) (l.sub ln_mf (i " kk ")))\n"
+                       "    (= (m_" ks " i64) (l.select g_" ks " sb_" ks " (i 0)))\n"
+                       "    (= (sm_" ks " i64) (l.add " prev " m_" ks "))\n")))
+      (subsat-hoist-body (fx+ k 1) n (cons chunk acc)))))
+
+;; Verify `h.refine` `imm-fact` peer-fact guard under `--check-facts`, O(B+I) chained rejected unroll, and O(N) multi-fact `sub_sat` hoist.
+(def- check-vsdot-opt-hardening ((eval str) (wd str)) -> i64 (!io !exec !fs)
+  (let* ((st (tk/resolve-selftest-compiler))
+         (f-hr (cat wd "/vsu_hrefine.air")) (o-hr (cat wd "/vsu_hr_out.air"))
+         (_ (write-file f-hr
+              (cat "(air-module vsu_hr (attrs privileged)\n"
+                   " (func f ((a val ((kind u8-vec))) (b val ((kind u8-vec)))) -> (i64) (attrs (effects read div) loop-opt)\n"
+                   "  (block e0 ((a val ((kind u8-vec))) (b val ((kind u8-vec))))\n"
+                   "   (= (k16 i64) (l.add (i 8) (i 8)))\n"
+                   "   (= (z0 (vec i32 4)) (v.broadcast (type (vec i32 4)) (i 0))) (jump (lh (i 0) a z0)))\n"
+                   "  (block lh ((i i64) (p val ((kind u8-vec))) (acc (vec i32 4))) (attrs loop-header)\n"
+                   "   (= (c b1) (l.le i (i 1))) (br c (lb) (lex)))\n"
+                   "  (block lb () (= (va (vec i8 16)) (v.load (type (vec i8 16)) p (i 11)))\n"
+                   "   (= (vb (vec i8 16)) (v.load (type (vec i8 16)) b (i 11)))\n"
+                   "   (= (na (vec i32 4)) (v.sdot acc va vb)) (= (ni i64) (l.add i (i 1))) (jump (lh ni p na)))\n"
+                   "  (block lex () (= (rf i64) (h.refine k16 (fact (len-of p)))) (ret rf)))\n"
+                   " (func main () -> (i64) (attrs (effects read write alloc move hp trap div))\n"
+                   "  (block e0 () (= (n val) (h.const (i 16)) (facts fix)) (= (z val) (h.const (i 1)) (facts fix))\n"
+                   "   (= (u val) (call.rt (sym rt_b_u8_vec_make) n z) (facts (kind u8-vec)))\n"
+                   "   (= (r i64) (call (sym f) u u)) (ret r))))\n")))
+         (r-hr (sh/exec-cmd (list st "--call" "xa-air-vsdot-fast-file" "--arg" f-hr) ""))
+         (hr-air (if (fx= (at r-hr 0) 0) (car (parse-lisp (at r-hr 1))) ""))
+         (_ (if (fx= (at r-hr 0) 0) (write-file o-hr hr-air) nil))
+         (ev-hr (if (fx= (at r-hr 0) 0) (sh/exec-cmd (list eval "--check-facts" "--file" o-hr "--call" "main") "") r-hr))
+         (ok-hr (and (fx= (at r-hr 0) 0) (s/contains hr-air "loop-header")
+                     (fx= (at ev-hr 0) 0) (s/contains (at ev-hr 1) "16")))
+         (f-ch (cat wd "/vsu_chain1024.air"))
+         (_ (write-file f-ch
+              (cat "(air-module vsu_ch (attrs privileged)\n"
+                   " (func chain1024 ((a val ((kind u8-vec))) (b val ((kind u8-vec)))) -> (i64) (attrs (effects read div) loop-opt)\n"
+                   "  (block e0 ((a val ((kind u8-vec))) (b val ((kind u8-vec))))\n"
+                   "   (= (z0 (vec i32 4)) (v.broadcast (type (vec i32 4)) (i 0))) (jump (pre_0)))\n"
+                   (rejected-vsdot-chain 0 1024 nil)
+                   "  (block lex () (= (rf_end i64) (l.add (i 16) (i 0)) (facts (len-of p_1023))) (ret rf_end))))\n")))
+         (t2 (sys-time-ns))
+         (r-ch (sh/exec-cmd (list st "--call" "xa-air-vsdot-fast-file" "--arg" f-ch) ""))
+         (ms2 (fx/ (fx- (sys-time-ns) t2) 1000000))
+         (ok-ch (and (fx= (at r-ch 0) 0) (s/contains (at r-ch 1) "lh_1023") (fx< ms2 5000)))
+         (f-hs (cat wd "/vsu_hoist1024.air"))
+         (_ (write-file f-hs
+              (cat "(air-module vsu_hs (attrs privileged)\n"
+                   " (func dot_fp ((a val ((kind u8-vec))) (b val ((kind u8-vec)))) -> (i64) (attrs (effects read) loop-opt)\n"
+                   "  (block e0 ((a val ((kind u8-vec))) (b val ((kind u8-vec))))\n"
+                   "   (= (ln i64) (l.load (type i64) a (i 3)) (facts (len-of a)))\n"
+                   "   (= (c b1) (l.uge ln (i 16))) (br c (fast) (slow)))\n"
+                   "  (block fast () (= (z (vec i32 4)) (v.broadcast (type (vec i32 4)) (i 0)))\n"
+                   "   (= (va (vec i8 16)) (v.load (type (vec i8 16)) a (i 11)))\n"
+                   "   (= (vb (vec i8 16)) (v.load (type (vec i8 16)) b (i 11)))\n"
+                   "   (= (d (vec i32 4)) (v.sdot z va vb)) (= (s i32) (v.reduce (sym add) (type (vec i32 4)) d))\n"
+                   "   (= (r i64) (l.sext (type i64) s)) (ret r))\n"
+                   "  (block slow () (ret (i 0))))\n"
+                   " (func caller ((a val ((kind u8-vec))) (b val ((kind u8-vec))) (k i64)) -> (i64) (attrs (effects read trap) loop-opt)\n"
+                   "  (block e0 ((a val ((kind u8-vec))) (b val ((kind u8-vec))) (k i64))\n"
+                   "   (= (c0 b1) (l.gt k (i 0))) (br c0 (b1) (b2)))\n"
+                   "  (block b1 () (= (r0 i64) (call (sym dot_fp) a b))\n"
+                   "   (= (ln_mf i64) (l.load (type i64) a (i 3)) (facts (len-of a) (range 0 4096)))\n"
+                   (subsat-hoist-body 0 1024 nil)
+                   "   (= (out i64) (l.add sm_1023 ln_mf)) (ret out))\n"
+                   "  (block b2 () (ret (i 0)))))\n")))
+         (t3 (sys-time-ns))
+         (r-hs (sh/exec-cmd (list st "--call" "xa-air-vsdot-fast-file" "--arg" f-hs) ""))
+         (ms3 (fx/ (fx- (sys-time-ns) t3) 1000000))
+         (s3 (at r-hs 1))
+         (ok-hs (and (fx= (at r-hs 0) 0) (fx< ms3 5000)
+                     (s/contains s3 "hl_0 i64) (l.load (type i64) a (i 3)) (facts (len-of a))")
+                     (s/contains s3 "(facts (len-of a) (range 0 4096))")
+                     (s/contains s3 "hm_1023"))))
+    (+ (report "v.sdot unroll rejects h.refine imm-fact len-of peer + --check-facts passes"
+         (vec (if ok-hr 0 1) (at ev-hr 1) (cat (at r-hr 2) (at ev-hr 2))) 0)
+       (report (cat "1024 chained rejected v.sdot loops O(B+I) peer index (" (str ms2) " ms)")
+         (vec (if ok-ch 0 1) "" (at r-ch 2)) 0)
+       (report (cat "1024 hoisted sub_sat O(N) + multi-fact (len-of a)/(range 0 4096) (" (str ms3) " ms)")
+         (vec (if ok-hs 0 1) "" (at r-hs 2)) 0))))
+
+;; Emit `n` `(range 0 (4096 + k))` facts for stress-testing O(N+M) memoized `xa-air-fp-lenof-info`.
+(def- repeat-range-facts ((k i64) (n i64) (acc list)) -> str
+  (if (fx>= k n) (bytes-concat (reverse acc))
+    (repeat-range-facts (fx+ k 1) n (cons (cat " (range 0 " (str (fx+ 4096 k)) ")") acc))))
+
+;; Emit `n` switch arms + `n` rejected 2-block `v.sdot` loops routed from one `n`-arm `switch` in `e0`.
+(def- switch-rejected-vsdot-src ((n i64)) -> str
+  (let* ((arms (switch-vsdot-arms 0 n nil))
+         (loops (switch-vsdot-loops 0 n nil)))
+    (cat "(air-module vsu_sw (attrs privileged)\n"
+         " (func sw_fn ((sel i64) (a val ((kind u8-vec))) (b val ((kind u8-vec)))) -> (i64) (attrs (effects read div) loop-opt)\n"
+         "  (block e0 ((sel i64) (a val ((kind u8-vec))) (b val ((kind u8-vec))))\n"
+         "   (= (z0 (vec i32 4)) (v.broadcast (type (vec i32 4)) (i 0)))\n"
+         "   (switch sel (" arms ") (default (lex))))\n"
+         loops
+         "  (block lex () (ret (i 0)))))\n")))
+
+;; Emit `(k (lh_k (i 0) a z0))` switch arms for `k = 0..n-1`.
+(def- switch-vsdot-arms ((k i64) (n i64) (acc list)) -> str
+  (if (fx>= k n) (bytes-concat (reverse acc))
+    (let ((ks (str k)))
+      (switch-vsdot-arms (fx+ k 1) n (cons (cat " ((i " ks ") (lh_" ks " (i 0) a z0))") acc)))))
+
+;; Emit `n` rejected `v.sdot` loops (`c_lim = 5` -> trip count 6 > 4, rejected after `pargs` lookup).
+(def- switch-vsdot-loops ((k i64) (n i64) (acc list)) -> str
+  (if (fx>= k n) (bytes-concat (reverse acc))
+    (let ((ks (str k)))
+      (switch-vsdot-loops (fx+ k 1) n
+        (cons (cat "  (block lh_" ks " ((i_" ks " i64) (p_" ks " val ((kind u8-vec))) (acc_" ks " (vec i32 4))) (attrs loop-header)\n"
+                   "    (= (c_" ks " b1) (l.le i_" ks " (i 5))) (br c_" ks " (lb_" ks ") (lex)))\n"
+                   "  (block lb_" ks " () (= (va_" ks " (vec i8 16)) (v.load (type (vec i8 16)) p_" ks " (i 11)))\n"
+                   "    (= (vb_" ks " (vec i8 16)) (v.load (type (vec i8 16)) b (i 11)))\n"
+                   "    (= (na_" ks " (vec i32 4)) (v.sdot acc_" ks " va_" ks " vb_" ks "))\n"
+                   "    (= (ni_" ks " i64) (l.add i_" ks " (i 1))) (jump (lh_" ks " ni_" ks " p_" ks " na_" ks ")))\n") acc)))))
+
+;; Verify post-unroll & partial-inline `h.refine (fact (len-of q))` preservation under AIR verify + `--check-facts`,
+;; memoized `len-of` fact scanning on N-fact length loads, and linear O(E) `switch` incoming-edge indexing (1024 vs 2048).
+(def- check-vsdot-opt-scaling ((eval str) (wd str)) -> i64 (!io !exec !fs)
+  (let* ((st (tk/resolve-selftest-compiler))
+         (f-pu (cat wd "/vsu_1p_hrefine.air")) (o-pu (cat wd "/vsu_1p_hr_out.air"))
+         (_ (write-file f-pu
+              (cat "(air-module vsu_1p_hr (attrs privileged)\n"
+                   " (func f ((a val ((kind u8-vec))) (b val ((kind u8-vec)))) -> (i64) (attrs (effects read div) loop-opt)\n"
+                   "  (block e0 ((a val ((kind u8-vec))) (b val ((kind u8-vec))))\n"
+                   "   (= (k16 i64) (l.add (i 8) (i 8)))\n"
+                   "   (= (z0 (vec i32 4)) (v.broadcast (type (vec i32 4)) (i 0))) (jump (lh (i 0) z0)))\n"
+                   "  (block lh ((i i64) (acc (vec i32 4))) (attrs loop-header)\n"
+                   "   (= (c b1) (l.le i (i 1))) (br c (lb) (lex a acc)))\n"
+                   "  (block lb () (= (va (vec i8 16)) (v.load (type (vec i8 16)) a (i 11)))\n"
+                   "   (= (vb (vec i8 16)) (v.load (type (vec i8 16)) b (i 11)))\n"
+                   "   (= (na (vec i32 4)) (v.sdot acc va vb)) (= (ni i64) (l.add i (i 1))) (jump (lh ni na)))\n"
+                   "  (block lex ((q val ((kind u8-vec))) (res (vec i32 4)))\n"
+                   "   (= (rf i64) (h.refine k16 (fact (len-of q))))\n"
+                   "   (= (s i32) (v.reduce (sym add) (type (vec i32 4)) res))\n"
+                   "   (= (s64 i64) (l.sext (type i64) s)) (= (out i64) (l.add rf s64)) (ret out)))\n"
+                   " (func main () -> (i64) (attrs (effects read write alloc move hp trap div))\n"
+                   "  (block e0 () (= (n val) (h.const (i 16)) (facts fix)) (= (z val) (h.const (i 1)) (facts fix))\n"
+                   "   (= (u val) (call.rt (sym rt_b_u8_vec_make) n z) (facts (kind u8-vec)))\n"
+                   "   (= (r i64) (call (sym f) u u)) (ret r))))\n")))
+         (r-pu (sh/exec-cmd (list st "--call" "xa-air-vsdot-fast-file" "--arg" f-pu) ""))
+         (pu-air (if (fx= (at r-pu 0) 0) (car (parse-lisp (at r-pu 1))) ""))
+         (_ (if (fx= (at r-pu 0) 0) (write-file o-pu pu-air) nil))
+         (e-pu (if (fx= (at r-pu 0) 0) (sh/exec-cmd (list eval "--check-facts" "--file" o-pu "--call" "main") "") r-pu))
+         (ok-pu (and (fx= (at r-pu 0) 0) (not (s/contains pu-air "loop-header"))
+                     (s/contains pu-air "(fact (len-of a))") (not (s/contains pu-air "(fact (len-of q))"))
+                     (fx= (at e-pu 0) 0) (equal (s/trim (at e-pu 1)) "48")))
+         (f-pi (cat wd "/vsu_pi_hrefine.air")) (o-pi (cat wd "/vsu_pi_hr_out.air"))
+         (_ (write-file f-pi
+              (cat "(air-module vsu_pi_hr (attrs privileged)\n"
+                   " (func dot_fp ((a val ((kind u8-vec))) (b val ((kind u8-vec)))) -> (i64) (attrs (effects read) loop-opt)\n"
+                   "  (block e0 ((a val ((kind u8-vec))) (b val ((kind u8-vec))))\n"
+                   "   (= (k16 i64) (l.add (i 8) (i 8)))\n"
+                   "   (= (ln i64) (l.load (type i64) a (i 3)) (facts (len-of a)))\n"
+                   "   (= (c b1) (l.uge ln (i 16))) (br c (fast) (slow)))\n"
+                   "  (block fast () (= (rf i64) (h.refine k16 (fact (len-of a))))\n"
+                   "   (= (z (vec i32 4)) (v.broadcast (type (vec i32 4)) (i 0)))\n"
+                   "   (= (va (vec i8 16)) (v.load (type (vec i8 16)) a (i 11)))\n"
+                   "   (= (vb (vec i8 16)) (v.load (type (vec i8 16)) b (i 11)))\n"
+                   "   (= (d (vec i32 4)) (v.sdot z va vb)) (= (s i32) (v.reduce (sym add) (type (vec i32 4)) d))\n"
+                   "   (= (s64 i64) (l.sext (type i64) s)) (= (r i64) (l.add rf s64)) (ret r))\n"
+                   "  (block slow () (ret (i 0))))\n"
+                   " (func caller ((u val ((kind u8-vec))) (v val ((kind u8-vec)))) -> (i64) (attrs (effects read trap) loop-opt)\n"
+                   "  (block e0 ((u val ((kind u8-vec))) (v val ((kind u8-vec))))\n"
+                   "   (= (k16 i64) (l.add (i 8) (i 8)))\n"
+                   "   (= (r0 i64) (call (sym dot_fp) u v)) (jump (join u r0)))\n"
+                   "  (block join ((q val ((kind u8-vec))) (x i64))\n"
+                   "   (= (rf2 i64) (h.refine k16 (fact (len-of q))))\n"
+                   "   (= (out i64) (l.add x rf2)) (ret out)))\n"
+                   " (func main () -> (i64) (attrs (effects read write alloc move hp trap div))\n"
+                   "  (block e0 () (= (n val) (h.const (i 16)) (facts fix)) (= (z val) (h.const (i 1)) (facts fix))\n"
+                   "   (= (u val) (call.rt (sym rt_b_u8_vec_make) n z) (facts (kind u8-vec)))\n"
+                   "   (= (r i64) (call (sym caller) u u)) (ret r))))\n")))
+         (r-pi (sh/exec-cmd (list st "--call" "xa-air-vsdot-fast-file" "--arg" f-pi) ""))
+         (pi-air (if (fx= (at r-pi 0) 0) (car (parse-lisp (at r-pi 1))) ""))
+         (_ (if (fx= (at r-pi 0) 0) (write-file o-pi pi-air) nil))
+         (e-pi (if (fx= (at r-pi 0) 0) (sh/exec-cmd (list eval "--check-facts" "--file" o-pi "--call" "main") "") r-pi))
+         (ok-pi (and (fx= (at r-pi 0) 0) (s/contains pi-air "(fact (len-of u))") (not (s/contains pi-air "(fact (len-of q))"))
+                     (fx= (at e-pi 0) 0) (equal (s/trim (at e-pi 1)) "48")))
+         (f-mf (cat wd "/vsu_hoist_nf.air"))
+         (_ (write-file f-mf
+              (cat "(air-module vsu_nf (attrs privileged)\n"
+                   " (func dot_fp ((a val ((kind u8-vec))) (b val ((kind u8-vec)))) -> (i64) (attrs (effects read) loop-opt)\n"
+                   "  (block e0 ((a val ((kind u8-vec))) (b val ((kind u8-vec))))\n"
+                   "   (= (ln i64) (l.load (type i64) a (i 3)) (facts (len-of a)))\n"
+                   "   (= (c b1) (l.uge ln (i 16))) (br c (fast) (slow)))\n"
+                   "  (block fast () (= (z (vec i32 4)) (v.broadcast (type (vec i32 4)) (i 0)))\n"
+                   "   (= (va (vec i8 16)) (v.load (type (vec i8 16)) a (i 11)))\n"
+                   "   (= (vb (vec i8 16)) (v.load (type (vec i8 16)) b (i 11)))\n"
+                   "   (= (d (vec i32 4)) (v.sdot z va vb)) (= (s i32) (v.reduce (sym add) (type (vec i32 4)) d))\n"
+                   "   (= (r i64) (l.sext (type i64) s)) (ret r))\n"
+                   "  (block slow () (ret (i 0))))\n"
+                   " (func caller ((a val ((kind u8-vec))) (b val ((kind u8-vec))) (k i64)) -> (i64) (attrs (effects read trap) loop-opt)\n"
+                   "  (block e0 ((a val ((kind u8-vec))) (b val ((kind u8-vec))) (k i64))\n"
+                   "   (= (c0 b1) (l.gt k (i 0))) (br c0 (b1) (b2)))\n"
+                   "  (block b1 () (= (r0 i64) (call (sym dot_fp) a b))\n"
+                   "   (= (ln_mf i64) (l.load (type i64) a (i 3)) (facts (len-of a)" (repeat-range-facts 0 512 nil) "))\n"
+                   (subsat-hoist-body 0 512 nil)
+                   "   (= (out i64) (l.add sm_511 ln_mf)) (ret out))\n"
+                   "  (block b2 () (ret (i 0)))))\n")))
+         (tmf (sys-time-ns))
+         (r-mf (sh/exec-cmd (list st "--call" "xa-air-vsdot-fast-file" "--arg" f-mf) ""))
+         (ms-mf (fx/ (fx- (sys-time-ns) tmf) 1000000))
+         (ok-mf (and (fx= (at r-mf 0) 0) (s/contains (at r-mf 1) "hm_511") (fx< ms-mf 5000)))
+         (f-sw1 (cat wd "/vsu_sw1024.air")) (f-sw2 (cat wd "/vsu_sw2048.air"))
+         (_ (write-file f-sw1 (switch-rejected-vsdot-src 1024)))
+         (_ (write-file f-sw2 (switch-rejected-vsdot-src 2048)))
+         (ts1 (sys-time-ns))
+         (r-sw1 (sh/exec-cmd (list st "--call" "xa-air-vsdot-fast-file" "--arg" f-sw1) ""))
+         (ms-s1 (fx/ (fx- (sys-time-ns) ts1) 1000000))
+         (ts2 (sys-time-ns))
+         (r-sw2 (sh/exec-cmd (list st "--call" "xa-air-vsdot-fast-file" "--arg" f-sw2) ""))
+         (ms-s2 (fx/ (fx- (sys-time-ns) ts2) 1000000))
+         (ok-sw (and (fx= (at r-sw1 0) 0) (fx= (at r-sw2 0) 0) (s/contains (at r-sw2 1) "lh_2047")
+                     (fx< ms-s1 5000) (fx< ms-s2 10000) (fx<= ms-s2 (fx+ (fx* ms-s1 3) 400)))))
+    (+ (report "post-unroll single-pred cleanup rewrites h.refine (fact (len-of q)) + verify/--check-facts"
+         (vec (if ok-pu 0 1) (at e-pu 1) (cat (at r-pu 2) (at e-pu 2))) 0)
+       (report "partial-inline single-pred cleanup rewrites h.refine (fact (len-of q)) + verify/--check-facts"
+         (vec (if ok-pi 0 1) (at e-pi 1) (cat (at r-pi 2) (at e-pi 2))) 0)
+       (report (cat "512 sub_sat x 512 range facts memoized lenof-info (" (str ms-mf) " ms)")
+         (vec (if ok-mf 0 1) "" (at r-mf 2)) 0)
+       (report (cat "1024 vs 2048 switch-routed v.sdot loops O(E) in-edges (" (str ms-s1) " ms vs " (str ms-s2) " ms)")
+         (vec (if ok-sw 0 1) "" (cat (at r-sw1 2) (at r-sw2 2))) 0))))
+
+;; Verify DCE preserves a computed `l.select` peer `p` referenced only by `h.refine (fact (len-of p))` after both
+;; constant-trip `v.sdot` unrolling and partial inlining, passing AIR verify and `--check-facts` cleanly with 48.
+(def- check-vsdot-dce-imm-fact ((eval str) (wd str)) -> i64 (!io !exec !fs)
+  (let* ((st (tk/resolve-selftest-compiler))
+         (f-pu (cat wd "/vsu_dce_pu.air")) (o-pu (cat wd "/vsu_dce_pu_out.air"))
+         (_ (write-file f-pu
+              (cat "(air-module vsu_dce_pu (attrs privileged)\n"
+                   " (func f ((flag b1) (a val ((kind u8-vec))) (b val ((kind u8-vec)))) -> (i64) (attrs (effects read div) loop-opt)\n"
+                   "  (block e0 ((flag b1) (a val ((kind u8-vec))) (b val ((kind u8-vec))))\n"
+                   "   (= (k16 i64) (l.add (i 8) (i 8)))\n"
+                   "   (= (p val) (l.select flag a b) (facts (kind u8-vec)))\n"
+                   "   (= (z0 (vec i32 4)) (v.broadcast (type (vec i32 4)) (i 0))) (jump (lh (i 0) z0)))\n"
+                   "  (block lh ((i i64) (acc (vec i32 4))) (attrs loop-header)\n"
+                   "   (= (c b1) (l.le i (i 1))) (br c (lb) (lex p acc)))\n"
+                   "  (block lb () (= (va (vec i8 16)) (v.load (type (vec i8 16)) a (i 11)))\n"
+                   "   (= (vb (vec i8 16)) (v.load (type (vec i8 16)) b (i 11)))\n"
+                   "   (= (na (vec i32 4)) (v.sdot acc va vb)) (= (ni i64) (l.add i (i 1))) (jump (lh ni na)))\n"
+                   "  (block lex ((q val ((kind u8-vec))) (res (vec i32 4)))\n"
+                   "   (= (rf i64) (h.refine k16 (fact (len-of q))))\n"
+                   "   (= (s i32) (v.reduce (sym add) (type (vec i32 4)) res))\n"
+                   "   (= (s64 i64) (l.sext (type i64) s)) (= (out i64) (l.add rf s64)) (ret out)))\n"
+                   " (func main () -> (i64) (attrs (effects read write alloc move hp trap div))\n"
+                   "  (block e0 () (= (n val) (h.const (i 16)) (facts fix)) (= (z val) (h.const (i 1)) (facts fix))\n"
+                   "   (= (u val) (call.rt (sym rt_b_u8_vec_make) n z) (facts (kind u8-vec)))\n"
+                   "   (= (fl b1) (l.eq (i 1) (i 1))) (= (r i64) (call (sym f) fl u u)) (ret r))))\n")))
+         (r-pu (sh/exec-cmd (list st "--call" "xa-air-vsdot-fast-file" "--arg" f-pu) ""))
+         (pu-air (if (fx= (at r-pu 0) 0) (car (parse-lisp (at r-pu 1))) ""))
+         (_ (if (fx= (at r-pu 0) 0) (write-file o-pu pu-air) nil))
+         (e-pu (if (fx= (at r-pu 0) 0) (sh/exec-cmd (list eval "--check-facts" "--file" o-pu "--call" "main") "") r-pu))
+         (ok-pu (and (fx= (at r-pu 0) 0) (not (s/contains pu-air "loop-header"))
+                     (s/contains pu-air "(l.select ") (s/contains pu-air "(fact (len-of p))")
+                     (fx= (at e-pu 0) 0) (equal (s/trim (at e-pu 1)) "48")))
+         (f-pi (cat wd "/vsu_dce_pi.air")) (o-pi (cat wd "/vsu_dce_pi_out.air"))
+         (_ (write-file f-pi
+              (cat "(air-module vsu_dce_pi (attrs privileged)\n"
+                   " (func dot_fp ((a val ((kind u8-vec))) (b val ((kind u8-vec)))) -> (i64) (attrs (effects read) loop-opt)\n"
+                   "  (block e0 ((a val ((kind u8-vec))) (b val ((kind u8-vec))))\n"
+                   "   (= (k16 i64) (l.add (i 8) (i 8)))\n"
+                   "   (= (ln i64) (l.load (type i64) a (i 3)) (facts (len-of a)))\n"
+                   "   (= (c b1) (l.uge ln (i 16))) (br c (fast) (slow)))\n"
+                   "  (block fast () (= (rf i64) (h.refine k16 (fact (len-of a))))\n"
+                   "   (= (z (vec i32 4)) (v.broadcast (type (vec i32 4)) (i 0)))\n"
+                   "   (= (va (vec i8 16)) (v.load (type (vec i8 16)) a (i 11)))\n"
+                   "   (= (vb (vec i8 16)) (v.load (type (vec i8 16)) b (i 11)))\n"
+                   "   (= (d (vec i32 4)) (v.sdot z va vb)) (= (s i32) (v.reduce (sym add) (type (vec i32 4)) d))\n"
+                   "   (= (s64 i64) (l.sext (type i64) s)) (= (r i64) (l.add rf s64)) (ret r))\n"
+                   "  (block slow () (ret (i 0))))\n"
+                   " (func caller ((flag b1) (u val ((kind u8-vec))) (v val ((kind u8-vec)))) -> (i64) (attrs (effects read trap) loop-opt)\n"
+                   "  (block e0 ((flag b1) (u val ((kind u8-vec))) (v val ((kind u8-vec))))\n"
+                   "   (= (k16 i64) (l.add (i 8) (i 8)))\n"
+                   "   (= (p val) (l.select flag u v) (facts (kind u8-vec)))\n"
+                   "   (= (r0 i64) (call (sym dot_fp) u v)) (jump (join p r0)))\n"
+                   "  (block join ((q val ((kind u8-vec))) (x i64))\n"
+                   "   (= (rf2 i64) (h.refine k16 (fact (len-of q))))\n"
+                   "   (= (out i64) (l.add x rf2)) (ret out)))\n"
+                   " (func main () -> (i64) (attrs (effects read write alloc move hp trap div))\n"
+                   "  (block e0 () (= (n val) (h.const (i 16)) (facts fix)) (= (z val) (h.const (i 1)) (facts fix))\n"
+                   "   (= (u val) (call.rt (sym rt_b_u8_vec_make) n z) (facts (kind u8-vec)))\n"
+                   "   (= (fl b1) (l.eq (i 1) (i 1))) (= (r i64) (call (sym caller) fl u u)) (ret r))))\n")))
+         (r-pi (sh/exec-cmd (list st "--call" "xa-air-vsdot-fast-file" "--arg" f-pi) ""))
+         (pi-air (if (fx= (at r-pi 0) 0) (car (parse-lisp (at r-pi 1))) ""))
+         (_ (if (fx= (at r-pi 0) 0) (write-file o-pi pi-air) nil))
+         (e-pi (if (fx= (at r-pi 0) 0) (sh/exec-cmd (list eval "--check-facts" "--file" o-pi "--call" "main") "") r-pi))
+         (ok-pi (and (fx= (at r-pi 0) 0) (s/contains pi-air "(l.select ") (s/contains pi-air "(fact (len-of p))")
+                     (fx= (at e-pi 0) 0) (equal (s/trim (at e-pi 1)) "48"))))
+    (+ (report "post-unroll DCE keeps l.select peer p for h.refine (fact (len-of p)) + verify/--check-facts"
+         (vec (if ok-pu 0 1) (at e-pu 1) (cat (at r-pu 2) (at e-pu 2))) 0)
+       (report "partial-inline DCE keeps l.select peer p for h.refine (fact (len-of p)) + verify/--check-facts"
+         (vec (if ok-pi 0 1) (at e-pi 1) (cat (at r-pi 2) (at e-pi 2))) 0))))
+
+;; Verify use-count DCE (forced by `h.case`) counts live `h.refine (fact (len-of p_live))` peers and cascades
+;; deletion of dead `h.refine (fact (len-of p_dead))` -> `p_dead` under AIR verify and `--check-facts`.
+(def- check-vsdot-dce-hcase ((eval str) (wd str)) -> i64 (!io !exec !fs)
+  (let* ((st (tk/resolve-selftest-compiler))
+         (f-hc (cat wd "/vsu_dce_hc.air")) (o-hc (cat wd "/vsu_dce_hc_out.air"))
+         (_ (write-file f-hc
+              (cat "(air-module vsu_dce_hc (attrs privileged)\n"
+                   " (func dot_fp ((a val ((kind u8-vec))) (b val ((kind u8-vec)))) -> (i64) (attrs (effects read) loop-opt)\n"
+                   "  (block e0 ((a val ((kind u8-vec))) (b val ((kind u8-vec))))\n"
+                   "   (= (k16 i64) (l.add (i 8) (i 8)))\n"
+                   "   (= (ln i64) (l.load (type i64) a (i 3)) (facts (len-of a)))\n"
+                   "   (= (c b1) (l.uge ln (i 16))) (br c (fast) (slow)))\n"
+                   "  (block fast () (= (rf i64) (h.refine k16 (fact (len-of a))))\n"
+                   "   (= (z (vec i32 4)) (v.broadcast (type (vec i32 4)) (i 0)))\n"
+                   "   (= (va (vec i8 16)) (v.load (type (vec i8 16)) a (i 11)))\n"
+                   "   (= (vb (vec i8 16)) (v.load (type (vec i8 16)) b (i 11)))\n"
+                   "   (= (d (vec i32 4)) (v.sdot z va vb)) (= (s i32) (v.reduce (sym add) (type (vec i32 4)) d))\n"
+                   "   (= (s64 i64) (l.sext (type i64) s)) (= (r i64) (l.add rf s64)) (ret r))\n"
+                   "  (block slow () (ret (i 0))))\n"
+                   " (func caller ((flag b1) (u val ((kind u8-vec))) (v val ((kind u8-vec)))) -> (i64) (attrs (effects read trap) loop-opt)\n"
+                   "  (block e0 ((flag b1) (u val ((kind u8-vec))) (v val ((kind u8-vec))))\n"
+                   "   (= (k16 i64) (l.add (i 8) (i 8)))\n"
+                   "   (= (p_live val) (l.select flag u v) (facts (kind u8-vec)))\n"
+                   "   (= (p_dead val) (l.select flag v u) (facts (kind u8-vec)))\n"
+                   "   (= (rf_dead i64) (h.refine k16 (fact (len-of p_dead))))\n"
+                   "   (= (r0 i64) (call (sym dot_fp) u v))\n"
+                   "   (h.case u (((i 1) (join r0))) (default (join r0)))\n"
+                   "   (jump (join r0)))\n"
+                   "  (block join ((x i64))\n"
+                   "   (= (rf2 i64) (h.refine k16 (fact (len-of p_live))))\n"
+                   "   (= (out i64) (l.add x rf2)) (ret out)))\n"
+                   " (func main () -> (i64) (attrs (effects read write alloc move hp trap div))\n"
+                   "  (block e0 () (= (n val) (h.const (i 16)) (facts fix)) (= (z val) (h.const (i 1)) (facts fix))\n"
+                   "   (= (u val) (call.rt (sym rt_b_u8_vec_make) n z) (facts (kind u8-vec)))\n"
+                   "   (= (fl b1) (l.eq (i 1) (i 1))) (= (r i64) (call (sym caller) fl u u)) (ret r))))\n")))
+         (r-hc (sh/exec-cmd (list st "--call" "xa-air-vsdot-fast-file" "--arg" f-hc) ""))
+         (hc-air (if (fx= (at r-hc 0) 0) (car (parse-lisp (at r-hc 1))) ""))
+         (_ (if (fx= (at r-hc 0) 0) (write-file o-hc hc-air) nil))
+         (e-hc (if (fx= (at r-hc 0) 0) (sh/exec-cmd (list eval "--check-facts" "--file" o-hc "--call" "main") "") r-hc))
+         (ok-hc (and (fx= (at r-hc 0) 0) (s/contains hc-air "(h.case ")
+                     (s/contains hc-air "p_live") (s/contains hc-air "(fact (len-of p_live))")
+                     (not (s/contains hc-air "rf_dead")) (not (s/contains hc-air "p_dead"))
+                     (fx= (at e-hc 0) 0) (equal (s/trim (at e-hc 1)) "48"))))
+    (report "h.case use-count DCE keeps live p_live and drops dead rf_dead/p_dead + verify/--check-facts"
+      (vec (if ok-hc 0 1) (at e-hc 1) (cat (at r-hc 2) (at e-hc 2))) 0)))
+
 ;; Build and verify in an isolated temporary directory.
 (def- run ((wd str) (comp str) (irv str) (eval str) (ch str) (alien str)) -> i64 (!io !exec !fs)
   (let* ((src (fixture)) (air (cat wd "/dot.air")) (half (cat wd "/half-eval.air")) (hs (half-fixture)))
@@ -554,6 +1080,11 @@
        (aarch64 comp ch wd (s/replace-all hs "half_check" "dot_check") "AArch64 FP16 and vector FMA")
        (wasm comp wd air) (wasm-half comp wd hs)
        (check-u8-autovec alien wd)
+       (check-vsdot-dag-compile alien wd)
+       (check-vsdot-opt-hardening eval wd)
+       (check-vsdot-opt-scaling eval wd)
+       (check-vsdot-dce-imm-fact eval wd)
+       (check-vsdot-dce-hcase eval wd)
        (check-a64-dp-policy alien wd)
        (check-lib-diet alien wd))))
 

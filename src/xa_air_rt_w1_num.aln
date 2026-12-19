@@ -982,6 +982,7 @@
         (if (== (and (load i64 (i64->ptr (- w 5)) 0) 248) 216) (ret (true)) (ret (nil)))))
     (routine "rt_b_f64_sqrt" 2 fsqrt) (routine "rt_b_f64_floor" 2 ffloor) (routine "rt_b_f64_ceil" 2 fceil)
     (routine "rt_b_f64_trunc" 2 ftrunc)
+    (routine "rt_b_f32_round" ((a val)) val ($x27 (f32->f64 (f64->f32 (call "rt_f64_unbox" a)))))
     (routine "rt_b_f64_to_int" ((x val)) -> (val)
       (let* ((f f64 (call "rt_f64_unbox" x)) ($x2 bits (f64->bits f) abs_bits (and bits 9223372036854775807)))
         ($x11 (u>= abs_bits 4890909195324358656)

@@ -1540,6 +1540,7 @@
         ((eq tg 'var) (xa-air-dbp-mark-ops (cdr ops) (put used-m (xa-air-v-op-arg1 op) t)))
         ((eq tg 'blk-ref) (xa-air-dbp-mark-ops (xa-append-fast (nth 2 op) (cdr ops)) used-m))
         ((eq tg 'sw-arm) (xa-air-dbp-mark-ops (cons (nth 2 op) (cdr ops)) used-m))
+        ((eq tg 'imm-fact) (xa-air-dbp-mark-ops (cdr ops) (xa-air-dbp-mark-facts (list (xa-air-v-op-arg1 op)) used-m)))
         (t (xa-air-dbp-mark-ops (cdr ops) used-m))))))
 ;; Collect any block target referenced inside an instruction operand (e.g. `h.catch.enter`) into `inst-tgt-m`.
 (def- xa-air-dbp-inst-tgts-ops (ops m)

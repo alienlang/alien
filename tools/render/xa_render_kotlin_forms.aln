@@ -49,7 +49,11 @@
                  (is-u (and has-ty (xar-ty-is-unique-p ty)))
                  (is-str (and (not (equal nm "_"))
                               (if (stringp ty-s) (xar-kt-is-string-ty-p ty-s) (xar-kt-str-expr-p rhs outer-env stbl))))
-                 (stbl2 (xar-t15-sk-bind-var-ty (if is-str (xar-kt-put-in stbl "__kt_lstrs" nm t) stbl) sym has-ty ty rhs)))
+                 (is-num (and (not (equal nm "_"))
+                              (if (stringp ty-s) (xar-kt-is-num-ty-p ty-s) (xar-kt-num-expr-p rhs outer-env stbl))))
+                 (stbl1 (if is-str (xar-kt-put-in stbl "__kt_lstrs" nm t) stbl))
+                 (stbl1n (if is-num (xar-kt-put-in stbl1 "__kt_lnums" nm t) stbl1))
+                 (stbl2 (xar-t15-sk-bind-var-ty stbl1n sym has-ty ty rhs)))
             (xar-kt-let-prep-loop (cdr bnds) body outer-env env2 stbl2
               (cons (vec nm rstr ty-s is-mut is-u) acc))))))))
 
@@ -76,7 +80,11 @@
           (bind (nm env2) (xar-kt-env-alloc-wild sym env)
             (let* ((is-str (and (not (equal nm "_"))
                                 (if (stringp ty-s) (xar-kt-is-string-ty-p ty-s) (xar-kt-str-expr-p rhs env stbl))))
-                   (stbl2 (xar-t15-sk-bind-var-ty (if is-str (xar-kt-put-in stbl "__kt_lstrs" nm t) stbl) sym has-ty ty rhs))
+                   (is-num (and (not (equal nm "_"))
+                                (if (stringp ty-s) (xar-kt-is-num-ty-p ty-s) (xar-kt-num-expr-p rhs env stbl))))
+                   (stbl1 (if is-str (xar-kt-put-in stbl "__kt_lstrs" nm t) stbl))
+                   (stbl1n (if is-num (xar-kt-put-in stbl1 "__kt_lnums" nm t) stbl1))
+                   (stbl2 (xar-t15-sk-bind-var-ty stbl1n sym has-ty ty rhs))
                    (line (xar-kt-emit-let-line nm rstr ty-s is-mut is-u (xar-kt-indent lvl))))
               (xar-kt-letstar-emit-loop (cdr bnds) body lvl env2 stbl2 (cons line acc)))))))))
 
@@ -826,15 +834,16 @@
                    pad "}\n"))))
         (cat res-bind (xar-kt-render-contracts ens "check" "ensures" lvl env-ens stbl nil) pad "return " res-nm "\n")))))
 
-;; Record `Boolean` and `String`-typed Kotlin parameters in `stbl` so conditions and `len` lower natively.
+;; Record `Boolean`, `String`, and numeric Kotlin parameters in `stbl`, clearing any shadowed outer entries.
 (def xar-kt-record-param-types (pnames ptypes stbl)
   (if (or (null pnames) (null ptypes))
     stbl
     (let* ((nm (car pnames))
            (ty (car ptypes))
-           (s1 (if (equal ty "Boolean") (xar-kt-put-in stbl "__kt_lbools" nm t) stbl))
-           (s2 (if (xar-kt-is-string-ty-p ty) (xar-kt-put-in s1 "__kt_lstrs" nm t) s1)))
-      (xar-kt-record-param-types (cdr pnames) (cdr ptypes) s2))))
+           (s1 (if (equal ty "Boolean") (xar-kt-put-in stbl "__kt_lbools" nm t) (xar-kt-del-in stbl "__kt_lbools" nm)))
+           (s2 (if (xar-kt-is-string-ty-p ty) (xar-kt-put-in s1 "__kt_lstrs" nm t) (xar-kt-del-in s1 "__kt_lstrs" nm)))
+           (s3 (if (xar-kt-is-num-ty-p ty) (xar-kt-put-in s2 "__kt_lnums" nm t) (xar-kt-del-in s2 "__kt_lnums" nm))))
+      (xar-kt-record-param-types (cdr pnames) (cdr ptypes) s3))))
 
 ;; Render a `def`/`def-`/`defun`/`defmacro` form as an idiomatic Kotlin `fun` or `private fun`.
 (def- xar-kt-render-defun-env (form (kind-tag str) (lvl i64) env0 stbl) -> str
@@ -864,7 +873,8 @@
                     (bind (pnames ptypes has-rest param-reqs uniq-ps env1)
                       (xar-kt-bind-params params (equal kind-tag "macro") env0 stbl-w)
                       (let* ((tdecl (if (null tvars-all) "" (cat "<" (string-join tvars-all ", ") "> ")))
-                             (stbl-m (put (put (put stbl-w "__kt_lbools" (map)) "__kt_lstrs" (map))
+                             (stbl-m (put (put (put (put stbl-w "__kt_lbools" (map)) "__kt_lstrs" (map))
+                                               "__kt_lnums" (map))
                                           "__kt_muts" (xar-sk-collect-muts body (map))))
                              (stbl-fn0 (xar-stbl-with-param-tys (xar-kt-record-param-types pnames ptypes stbl-m) params))
                              (reqs (xar-append-fast param-reqs reqs0))
@@ -1323,6 +1333,13 @@
   (let ((m0 (get stbl tbl)))
     (put stbl tbl (put (if (null m0) (map) m0) key val))))
 
+;; Remove `key` from nested prescan table `stbl[tbl]` when present.
+(def- xar-kt-del-in (stbl (tbl str) (key str))
+  (let ((m0 (get stbl tbl)))
+    (if (and (not (null m0)) (has m0 key))
+      (put stbl tbl (del m0 key))
+      stbl)))
+
 ;; Collect rendered Kotlin property names from a struct or ADT variant field list.
 (def xar-kt-collect-field-names (fields kw acc)
   (if (not (pairp fields))
@@ -1415,11 +1432,18 @@
                (bind (has-ret raw-ret _hc _cs _rq _en _dc _bd) (xar-split-defun-parts-ev (cdr (cddr f)) nil)
                  (let* ((is-b (and has-ret (symbolp raw-ret) (xar-str-eq2 (string-downcase (str raw-ret)) "bool" "boolean")))
                         (is-s (and has-ret (xar-kt-alien-str-ty-p raw-ret)))
+                        (is-fn (let ((ps (car (cddr f)))) (or (null ps) (pairp ps) (symbolp ps))))
                         (fkey (if (null mod-pfx) (string-downcase fraw) (cat mod-pfx "/" (string-downcase fraw))))
                         (s1 (if is-b (xar-kt-put-in stbl "__kt_bfns" fkey t) stbl))
                         (s2 (if is-s (xar-kt-put-in s1 "__kt_sfns" fkey t) s1))
-                        (s3 (if has-ret (put s2 (cat "__t15_ret_" fkey) raw-ret) s2)))
-                   (xar-kt-prescan-extras rem mod-pfx kw s3)))))
+                        (s3 (if (and is-fn (not (null mod-pfx)))
+                              (let* ((fnm (xar-kt-sanitize-ident fraw kw))
+                                     (s2a (xar-kt-put-in s2 "__kt_fns" (cat mod-pfx "/" fraw) fnm))
+                                     (mfn (get s2a "__kt_fns")))
+                                (if (has mfn fkey) s2a (xar-kt-put-in s2a "__kt_fns" fkey fnm)))
+                              s2))
+                        (s4 (if has-ret (put s3 (cat "__t15_ret_" fkey) raw-ret) s3)))
+                   (xar-kt-prescan-extras rem mod-pfx kw s4)))))
             ((and (xar-str-eq2 hn "struct" "defstruct") (fx>= flen 2)
                   (or (symbolp (cadr f)) (and (pairp (cadr f)) (symbolp (car (cadr f))))))
              (bind (_ssym sraw _tps) (xar-split-type-hdr (cadr f))

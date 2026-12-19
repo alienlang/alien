@@ -315,7 +315,19 @@
       (if (eq args nargs) opnd (list 'blk-ref (nth 1 opnd) nargs)))
     opnd))
 
-;; Rewrites a single operand ('var, 'blk-ref, or 'sw-arm) through a value-substitution map.
+;; Rewrites `len-of`/`len-lin` peer var references inside an `imm-fact` operand through `subst` when peers resolve to `'var`.
+(def- xa-air-opt-subst-imm-fact (opnd subst)
+  (let ((f (nth 1 opnd)))
+    (cond
+      ((and (pairp f) (equal (car f) "len-of") (pairp (cdr f)) (has subst (nth 1 f)))
+       (let ((rep (xa-air-opt-subst-resolve (list 'var (nth 1 f)) subst 0)))
+         (if (and (pairp rep) (eq (car rep) 'var)) (list 'imm-fact (list "len-of" (cadr rep))) opnd)))
+      ((and (pairp f) (equal (car f) "len-lin") (pairp (cdr f)) (xa-air-opt-subst-ll-need-p (cdr (cdr f)) subst))
+       (let ((nts (xa-air-opt-subst-ll-terms (cdr (cdr f)) subst nil)))
+         (if (eq nts 'drop) opnd (list 'imm-fact (cons "len-lin" (cons (nth 1 f) nts))))))
+      (t opnd))))
+
+;; Rewrites a single operand ('var, 'blk-ref, 'sw-arm, or 'imm-fact) through a value-substitution map.
 (def xa-air-opt-subst-op (opnd subst)
   (if (not (pairp opnd))
     opnd
@@ -326,6 +338,7 @@
         ((eq tag 'sw-arm)
          (let ((r0 (xa-air-opt-subst-blkref (nth 2 opnd) subst)))
            (if (eq r0 (nth 2 opnd)) opnd (list 'sw-arm (nth 1 opnd) r0))))
+        ((eq tag 'imm-fact) (xa-air-opt-subst-imm-fact opnd subst))
         (t opnd)))))
 
 ;; Reuses unchanged operands, copying the prefix only at the first replacement (inlines common `'var` miss fast-path).
@@ -338,7 +351,7 @@
          (let ((rep (get subst (cadr op))))
            (if (null rep) (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst)
              (xa-air-opt-subst-ops (cdr ops) subst (cons (xa-air-opt-subst-resolve rep subst 1) (xa-x64-compact-tc-prefix orig ops nil))))))
-        ((or (eq (car op) 'blk-ref) (eq (car op) 'sw-arm))
+        ((or (eq (car op) 'blk-ref) (eq (car op) 'sw-arm) (eq (car op) 'imm-fact))
          (let ((next (xa-air-opt-subst-op op subst)))
            (if (eq op next) (xa-air-opt-subst-ops-if-changed (cdr ops) orig subst)
              (xa-air-opt-subst-ops (cdr ops) subst (cons next (xa-x64-compact-tc-prefix orig ops nil))))))
@@ -1114,6 +1127,8 @@
                  (let ((args (nth 2 bref)))
                    (xa-air-opt-dec-uses-ops (if (null rem) args (xa-rev-prepend args rem)) uses-m))
                  (xa-air-opt-dec-uses-ops rem uses-m))))
+            ((eq tag 'imm-fact)
+             (xa-air-opt-dec-uses-ops (xa-air-opt-fact-peers-wl (cadr op) rem) uses-m))
             (t (xa-air-opt-dec-uses-ops rem uses-m))))))))
 
 ;; Sweeps a block's instructions backwards, deleting dead effect-safe ops and updating use counts.

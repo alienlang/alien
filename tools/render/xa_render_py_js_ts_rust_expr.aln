@@ -311,16 +311,18 @@
 (def xar-helper-names ()
   (list "al_truthy" "al_bool" "al_num_eq" "al_or" "al_eq" "al_equal" "al_at" "al_vec_ref"
         "al_map_get_or" "al_map_fold" "al_vec_get_or" "al_list_head_or"
-        "al_f64_fma" "al_f32_fma" "al_f64_floor" "al_f64_ceil" "al_f64_trunc" "al_f16_widen" "al_f16_narrow" "al_soft_fma" "al_round_f32"
+        "al_f64_fma" "al_f32_fma" "al_f64_floor" "al_f64_ceil" "al_f64_trunc" "al_f32_round" "al_f16_widen" "al_f16_narrow" "al_soft_fma" "al_round_f32"
         "al_div" "al_mod" "al_wrap" "al_len" "al_sub" "al_bytes" "al_int" "al_idx" "al_str" "sym" "raise_err"))
 
-;; Scan rendered output for `<helper>(` occurrences to emit only the prelude helpers actually
-;; referenced.
+;; Scan rendered output for `<helper>(` (or standalone float helper identifiers) to emit only referenced prelude helpers.
 (def xar-helpers-used-loop (hs body acc)
   (if (null hs)
     (reverse acc)
-    (xar-helpers-used-loop (cdr hs) body
-      (if (xar-str-contains-p body (cat (car hs) "(")) (cons (car hs) acc) acc))))
+    (let* ((h (car hs))
+           (hit (if (xar-fpx-helper-name-p h)
+                  (xar-str-has-ident-p body h 0 (len body))
+                  (xar-str-contains-p body (cat h "(")))))
+      (xar-helpers-used-loop (cdr hs) body (if hit (cons h acc) acc)))))
 
 ;; Emit Python implementations of the referenced `al_*` and `sym` helpers preserving Alien truthiness,
 ;; byte strings, and 61-bit wrap.
@@ -1513,7 +1515,8 @@
                       vals1))
               (fn (xar-env-lookup-in-opt hn env stbl lang nil)))
          (cat fn "(" (string-join vals ", ") ")")))
-      ((xar-fpx-builtin-p hn) (xar-pjtr-m-call-list (xar-fpx-helper hn n lang) args env stbl lang))
+      ((and (xar-fpx-builtin-p hn) (not (xar-fpx-shadowed-p hn env stbl)))
+       (xar-pjtr-m-call-list (xar-fpx-helper hn n lang) args env stbl lang))
       ((equal hn "quote")
        (if (pairp args) (xar-render-quote (car args) lang) (xar-lit-nil lang)))
       ((equal hn "quasiquote")
@@ -1742,17 +1745,20 @@
     ((f64p expr) (xar-f64-lit expr lang))
     ((stringp expr) (xar-escape-str expr))
     ((symbolp expr)
-     (if (and (null (get (xar-env-rmap env) (str expr)))
-              (xar-adt-zero-field-in-p expr env stbl))
-       (bind (ak _bk _m tmod) (xar-resolve-adt-var (str expr) env stbl)
-         (let* ((kw (xar-env-kw env))
-                (vname (xar-lookup-pascal-in (str expr) env stbl kw lang)))
-           (if (equal lang "rust")
-             (let* ((enum-raw (get stbl ak))
-                    (enum-key (if (null tmod) enum-raw (cat tmod "/" enum-raw))))
-               (cat (xar-lookup-pascal-in enum-key env stbl kw lang) "::" vname))
-             (cat vname "()"))))
-       (xar-env-lookup-in (str expr) env stbl lang)))
+     (let ((raw (str expr)))
+       (cond
+         ((and (null (get (xar-env-rmap env) raw)) (xar-adt-zero-field-in-p expr env stbl))
+          (bind (ak _bk _m tmod) (xar-resolve-adt-var raw env stbl)
+            (let* ((kw (xar-env-kw env))
+                   (vname (xar-lookup-pascal-in raw env stbl kw lang)))
+              (if (equal lang "rust")
+                (let* ((enum-raw (get stbl ak))
+                       (enum-key (if (null tmod) enum-raw (cat tmod "/" enum-raw))))
+                  (cat (xar-lookup-pascal-in enum-key env stbl kw lang) "::" vname))
+                (cat vname "()")))))
+         ((and (not (xar-fpx-shadowed-p raw env stbl)) (xar-fpx-builtin-p (string-downcase raw)))
+          (xar-fpx-val-name raw lang))
+         (t (xar-env-lookup-in raw env stbl lang)))))
     ((vecp expr)
      (bind (cnt inner) (xar-peel-singleton-vec expr 0)
        (if (fx>= cnt 2)
