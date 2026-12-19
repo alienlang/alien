@@ -44,7 +44,7 @@
   (== node stop_node))(break))(if(!=($x6(+ node 33554352)0)1)(break))($x45(+ tc 280)0($x6(+ node 33554360)0)
   )($x45(+ tc 288)0($x6(+ node 33554368)0))($x45(+ tc 296)0($x6(+ node 33554376)0))($x45(+ tc 304)0($x6(+
   node 33554384)0))($x45(+ tc 480)0($x6(+ node 33554392)0))($x45(+ tc 488)0($x6(+ node 33554400)0))($x9(nxt(
-  $x6(+ node 33554424)0))($x45(+ tc 400)0 nxt)(sys-void munmap node 33554432))))))($x9(maddr($x6(+ tc 88)0)
+  $x6(+ node 33554424)0))($x45(+ tc 400)0 nxt)(sys-void munmap node 33554432)(impl(wasm32(progn))(portable($x45(+ tc 77384)0(+($x6(+ tc 77384)0)1)))))))))($x9(maddr($x6(+ tc 88)0)
   msz($x6(+ tc 312)0))($x12 maddr(progn($x45(+ tc 88)0 0)($x45(+ tc 312)0 0)(sys-void munmap maddr msz))))(
   $x9(ebuf($x6(+ tc 65504)0)esz($x6(+ tc 65512)0))($x45(+ tc 65504)0 0)($x45(+ tc 65512)0 0)($x12 ebuf(
   sys-void munmap ebuf esz)))($x9(fdp1($x6(+ tc 65520)0))($x12 fdp1(progn($x45(+ tc 65520)0 0)(sys-void
@@ -76,7 +76,7 @@
   val->i64 msg)7)4)msg(data\"rt_d_w2s_msg_clo_jit\"))(set! msg(call\"rt_jit_evacuate_val\"msg node(+ node
   33554432)))($x9(sw(val->i64 stash0))(if(!= sw 7)($x13(and sw 7)(tc-store root-stash stash0)(if(!=(and sw 7
   )4)(tc-store root-stash(call\"rt_jit_evacuate_val\"stash0 node(+ node 33554432))))))))($x45(+ tc 88)0 0)(
-  $x45(+ tc 312)0 0)(sys-void munmap node 33554432)))(ret msg)))")
+  $x45(+ tc 312)0 0)(sys-void munmap node 33554432)(impl(wasm32(progn))(portable($x45(+ tc 77384)0(+($x6(+ tc 77384)0)1))))))(ret msg)))")
     (parse-s "rt_fatal_str" ((msg val)) nil (attrs noguard noreturn)
       "(routine\"rt_fatal_str\"((msg val))-> nil(attrs noguard noreturn)(call-void\"rt_restore_heap_regs\")(
   let((sb i64(tc-load sandbox)))($x12 sb(let((tc ptr(i64->ptr(tc-load base))))(tc-store stack-limit 0)($x11(
@@ -513,8 +513,8 @@
   ($x11(and(!= node 0)(==($x6(+ node 33554352)0)2))($x45(+ tc 280)0($x6(+ node 33554360)0))($x45(+ tc 288)0(
   $x6(+ node 33554368)0))($x45(+ tc 296)0($x6(+ node 33554376)0))($x45(+ tc 304)0($x6(+ node 33554384)0))(
   $x45(+ tc 480)0($x6(+ node 33554392)0))($x45(+ tc 488)0($x6(+ node 33554400)0))($x9(nxt($x6(+ node
-  33554424)0))($x45(+ tc 400)0 nxt)(if(==(load-acq i64(i64->ptr(sym-addr\"rt_multicore_active\"))0)0)(
-  sys-void munmap node 33554432))))))")))
+  33554424)0))($x45(+ tc 400)0 nxt)(if(==(load-acq i64(i64->ptr(sym-addr\"rt_multicore_active\"))0)0)(progn(
+  sys-void munmap node 33554432)(impl(wasm32(progn))(portable($x45(+ tc 77384)0(+($x6(+ tc 77384)0)1))))))))))")))
 
 ;; Compact Wave 2 sandbox core routines (part 4).
 (def- xa-air-rt-w2s-sb-g-4 ()
