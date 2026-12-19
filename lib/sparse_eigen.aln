@@ -97,12 +97,21 @@
   (def- copysignf ((mag f64) (sgn f64)) -> f64
     (let ((am (absf mag))) (if (f64< sgn 0.0) (f64- 0.0 am) am)))
 
-  ;; Scans v[i..n) for max |v[i]|.
+  ;; 4x-unrolled scan of v[i..n) for max |v[i]|, propagating NaN immediately.
   (def- vec-max-abs ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
-    (if (fx>= i n)
-      best
-      (let ((a (absf (f64-vec-ref v i))))
-        (if (f64= a a) (vec-max-abs v (fx+ i 1) n (if (f64> a best) a best)) a))))
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((a0 (absf (f64-vec-ref v i))) (a1 (absf (f64-vec-ref v (fx+ i 1))))
+              (a2 (absf (f64-vec-ref v (fx+ i 2)))) (a3 (absf (f64-vec-ref v (fx+ i 3)))))
+         (if (not (and (f64= a0 a0) (f64= a1 a1) (f64= a2 a2) (f64= a3 a3)))
+           (cond ((not (f64= a0 a0)) a0) ((not (f64= a1 a1)) a1) ((not (f64= a2 a2)) a2) (t a3))
+           (let* ((m01 (if (f64> a0 a1) a0 a1))
+                  (m23 (if (f64> a2 a3) a2 a3))
+                  (m4 (if (f64> m01 m23) m01 m23)))
+             (vec-max-abs v (fx+ i 4) n (if (f64> m4 best) m4 best))))))
+      ((fx>= i n) best)
+      (t (let ((a (absf (f64-vec-ref v i))))
+           (if (f64= a a) (vec-max-abs v (fx+ i 1) n (if (f64> a best) a best)) a)))))
 
   ;; Scaled sum of squares (v[i] / mx)^2 for extreme-magnitude norm fallback.
   (def- scaled-sq ((v f64-vec) (mx f64) (i i64) (n i64) (acc f64)) -> f64
@@ -121,11 +130,12 @@
             mx
             (f64* mx (f64sqrt (scaled-sq v mx 0 (f64-vec-len v) 0.0))))))))
 
-  ;; Overflow-safe Euclidean norm for unique !f64-vec via borrowing builtins.
+  ;; Overflow-safe Euclidean norm for unique !f64-vec via 8-wide %zmm dot (n >= 64) or AVX2 f64-vec-dot.
   (defmacro norm2-uniq (v)
-    `(let ((nrm-ss (f64-vec-dot ,v ,v)))
-       (if (and (amd/sparse-finite-p nrm-ss) (f64> nrm-ss 1.0e-280))
-         (f64sqrt nrm-ss)
+    `(let* ((nrm-nv# (f64-vec-len ,v))
+            (nrm-ss# (if (fx>= nrm-nv# 64) (fast-dot-zmm-range ,v ,v 0 nrm-nv#) (f64-vec-dot ,v ,v))))
+       (if (and (amd/sparse-finite-p nrm-ss#) (f64> nrm-ss# 1.0e-280))
+         (f64sqrt nrm-ss#)
          (norm2 (f64-vec-scale ,v 1.0)))))
 
   ;; Allocates an m-element (vec f64-vec) filled with z.
@@ -180,75 +190,78 @@
   ;; Reorthogonalization (MGS + DGKS) & Deterministic Deflation Vectors
   ;; ---------------------------------------------------------------------------
 
-  ;; Zero-TLS-spill 6-GPR 4-way fused 512-bit AVX-512 %zmm update w[i] += c0*q0[i] + c1*q1[i] + c2*q2[i] + c3*q3[i].
-  (def- axpy4-loop ((w !f64-vec) (q0 &f64-vec) (q1 &f64-vec) (q2 &f64-vec) (q3 &f64-vec)
-                    (c0 f64) (c1 f64) (c2 f64) (c3 f64) (i i64)) -> !f64-vec
-    (if (fx>= i (f64-vec-len w)) w
+  ;; Zero-TLS-spill 4-way fused 512-bit AVX-512 %zmm range update w[i..end) += c0*q0 + c1*q1 + c2*q2 + c3*q3.
+  (def- axpy4-range! ((w !f64-vec) (q0 &f64-vec) (q1 &f64-vec) (q2 &f64-vec) (q3 &f64-vec)
+                      (c0 f64) (c1 f64) (c2 f64) (c3 f64) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) w
       (let* ((v0 (f64+ (f64-vec-ref w i) (f64* c0 (f64-vec-ref q0 i))))
              (v1 (f64+ v0 (f64* c1 (f64-vec-ref q1 i))))
              (v2 (f64+ v1 (f64* c2 (f64-vec-ref q2 i))))
              (v3 (f64+ v2 (f64* c3 (f64-vec-ref q3 i)))))
-        (axpy4-loop (f64-vec-set w i v3) q0 q1 q2 q3 c0 c1 c2 c3 (fx+ i 1)))))
+        (axpy4-range! (f64-vec-set w i v3) q0 q1 q2 q3 c0 c1 c2 c3 (fx+ i 1) end))))
 
-  ;; 2-way fused 512-bit AVX-512 %zmm update w[i] += c0*q0[i] + c1*q1[i].
-  (def- axpy2-loop ((w !f64-vec) (q0 &f64-vec) (q1 &f64-vec) (c0 f64) (c1 f64) (i i64)) -> !f64-vec
-    (if (fx>= i (f64-vec-len w)) w
+  ;; 2-way fused 512-bit AVX-512 %zmm range update w[i..end) += c0*q0 + c1*q1.
+  (def- axpy2-range! ((w !f64-vec) (q0 &f64-vec) (q1 &f64-vec) (c0 f64) (c1 f64) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) w
       (let* ((v0 (f64+ (f64-vec-ref w i) (f64* c0 (f64-vec-ref q0 i))))
              (v1 (f64+ v0 (f64* c1 (f64-vec-ref q1 i)))))
-        (axpy2-loop (f64-vec-set w i v1) q0 q1 c0 c1 (fx+ i 1)))))
+        (axpy2-range! (f64-vec-set w i v1) q0 q1 c0 c1 (fx+ i 1) end))))
 
-  ;; 2-store fused 512-bit AVX-512 %zmm dot tile (7 GPRs <= 11, 5 XMMs <= 14): reads w[base+k] ONCE for q0 and q1!
-  (def- dot2-tile! ((acc !f64-vec) (w &f64-vec) (q0 &f64-vec) (q1 &f64-vec)
-                    (base i64) (k i64) (len i64)) -> !f64-vec
-    (if (fx>= k len) acc
-      (let* ((idx (fx+ base k)) (wv (f64-vec-ref w idx)) (k1 (fx+ k 256))
-             (s0 (f64+ (f64-vec-ref acc k) (f64* wv (f64-vec-ref q0 idx))))
-             (s1 (f64+ (f64-vec-ref acc k1) (f64* wv (f64-vec-ref q1 idx)))))
-        (dot2-tile! (f64-vec-set (f64-vec-set acc k s0) k1 s1) w q0 q1 base (fx+ k 1) len))))
+  ;; 1-way 512-bit AVX-512 %zmm range update w[i..end) += c0*q0 (exact -0.0 and Inf/NaN semantics without 0.0*x padding).
+  (def- axpy1-range! ((w !f64-vec) (q0 &f64-vec) (c0 f64) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) w
+      (axpy1-range! (f64-vec-set w i (f64+ (f64-vec-ref w i) (f64* c0 (f64-vec-ref q0 i)))) q0 c0 (fx+ i 1) end)))
 
-  ;; Zeroes L1-resident 512-lane dot2 accumulator via 8-wide %zmm fill.
-  (def- dot2-zero! ((acc !f64-vec) (k i64)) -> !f64-vec
-    (if (fx>= k 512) acc (dot2-zero! (f64-vec-set acc k 0.0) (fx+ k 1))))
+  ;; Scalar tail for 8-accumulator %zmm dot product.
+  (def- dot1-tail ((a &f64-vec) (b &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc
+      (dot1-tail a b (fx+ i 1) n (f64+ acc (f64* (f64-vec-ref a i) (f64-vec-ref b i))))))
 
-  ;; Tiles dot2-tile! across base = 0, 256, ... < n into acc[0..512).
-  (def- dot2-tiles! ((acc !f64-vec) (w &f64-vec) (q0 &f64-vec) (q1 &f64-vec) (base i64) (n i64)) -> !f64-vec
-    (if (fx>= base n) acc
-      (let* ((rem (fx- n base)) (len (if (fx> rem 256) 256 rem)))
-        (dot2-tiles! (dot2-tile! acc w q0 q1 base 0 len) w q0 q1 (fx+ base 256) n))))
+  ;; 8-accumulator %zmm dot product over slice [i..end) (try-f64-red-wide 8 -> 16 lanes/iter %zmm, zero memory stores!).
+  (def- dot1-zmm ((a &f64-vec) (b &f64-vec) (i i64) (end8 i64) (end i64)
+                   (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> f64
+    (if (fx>= i end8)
+      (dot1-tail a b i end (f64+ (f64+ (f64+ s0 s1) (f64+ s2 s3)) (f64+ (f64+ s4 s5) (f64+ s6 s7))))
+      (dot1-zmm a b (fx+ i 8) end8 end
+        (f64+ s0 (f64* (f64-vec-ref a i)         (f64-vec-ref b i)))
+        (f64+ s1 (f64* (f64-vec-ref a (fx+ i 1)) (f64-vec-ref b (fx+ i 1))))
+        (f64+ s2 (f64* (f64-vec-ref a (fx+ i 2)) (f64-vec-ref b (fx+ i 2))))
+        (f64+ s3 (f64* (f64-vec-ref a (fx+ i 3)) (f64-vec-ref b (fx+ i 3))))
+        (f64+ s4 (f64* (f64-vec-ref a (fx+ i 4)) (f64-vec-ref b (fx+ i 4))))
+        (f64+ s5 (f64* (f64-vec-ref a (fx+ i 5)) (f64-vec-ref b (fx+ i 5))))
+        (f64+ s6 (f64* (f64-vec-ref a (fx+ i 6)) (f64-vec-ref b (fx+ i 6))))
+        (f64+ s7 (f64* (f64-vec-ref a (fx+ i 7)) (f64-vec-ref b (fx+ i 7)))))))
 
-  ;; Sums a 256-lane slice acc[off..off+256) with 4-way unrolled accumulators.
-  (def- slice-sum256 ((acc &f64-vec) (off i64) (k i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
-    (if (fx>= k 256) (f64+ (f64+ s0 s1) (f64+ s2 s3))
-      (let ((p (fx+ off k)))
-        (slice-sum256 acc off (fx+ k 4)
-          (f64+ s0 (f64-vec-ref acc p)) (f64+ s1 (f64-vec-ref acc (fx+ p 1)))
-          (f64+ s2 (f64-vec-ref acc (fx+ p 2))) (f64+ s3 (f64-vec-ref acc (fx+ p 3)))))))
+  ;; Fast 512-bit %zmm dot product over borrowed vectors on slice [lo..hi).
+  (def- fast-dot-zmm-range ((a &f64-vec) (b &f64-vec) (lo i64) (hi i64)) -> f64
+    (dot1-zmm a b lo (fx+ lo (fxand (fx- hi lo) -8)) hi 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
 
-  ;; Computes CGS projections hs[i..cnt) = dot(Q[i], w) in 2-way fused 512-bit %zmm tiles (2x less w traffic, 2x wider SIMD!).
-  (def- cgs-dots-go ((q (vec f64-vec)) (w &f64-vec) (hs !f64-vec) (acc !f64-vec) (i i64) (cnt i64) (n i64)) -> !f64-vec
-    (cond
-      ((and (fx<= (fx+ i 2) cnt) (fx>= n 512))
-       (let* (((a0 !f64-vec) (dot2-zero! acc 0))
-              ((a1 !f64-vec) (dot2-tiles! a0 w (vec-ref q i) (vec-ref q (fx+ i 1)) 0 n))
-              (h0 (slice-sum256 a1 0 0 0.0 0.0 0.0 0.0))
-              (h1 (slice-sum256 a1 256 0 0.0 0.0 0.0 0.0)))
-         (cgs-dots-go q w (f64-vec-set (f64-vec-set hs i h0) (fx+ i 1) h1) a1 (fx+ i 2) cnt n)))
-      ((fx< i cnt)
-       (cgs-dots-go q w (f64-vec-set hs i (f64-vec-dot (vec-ref q i) w)) acc (fx+ i 1) cnt n))
-      (t hs)))
+  ;; Accumulates partial dot products into hs[i] over one L1d-resident w[lo..hi) tile (overwrites on lo == 0 for DGKS pass 2!).
+  (def- cgs-dots-tile ((q (vec f64-vec)) (w &f64-vec) (hs !f64-vec) (i i64) (cnt i64) (lo i64) (hi i64)) -> !f64-vec
+    (if (fx>= i cnt) hs
+      (let ((d (fast-dot-zmm-range (vec-ref q i) w lo hi)))
+        (cgs-dots-tile q w (f64-vec-set hs i (if (fx= lo 0) d (f64+ (f64-vec-ref hs i) d))) (fx+ i 1) cnt lo hi))))
 
-  ;; Computes CGS projections hs[i] = dot(Q[i], w) for i in [0, cnt): 2-way fused 512-bit %zmm tiles for L1/L2 vectors (n < 4096), AVX2 f64-vec-dot for large n.
+  ;; L1d-tiled CGS projection loop keeping w[lo..hi) (8 KB) pinned in L1d across all cnt basis vectors!
+  (def- cgs-dots-tiled ((q (vec f64-vec)) (w &f64-vec) (hs !f64-vec) (cnt i64) (lo i64) (n i64)) -> !f64-vec
+    (if (fx>= lo n) hs
+      (let ((hi (if (fx< (fx+ lo 1024) n) (fx+ lo 1024) n)))
+        (cgs-dots-tiled q w (cgs-dots-tile q w hs 0 cnt lo hi) cnt hi n))))
+
+  ;; Computes CGS projections hs[i] = dot(Q[i], w) for i in [0, cnt): L1d-tiled 8-wide %zmm for large n, direct %zmm for n>=64.
   (def- cgs-dots ((q (vec f64-vec)) (w &f64-vec) (hs !f64-vec) (i i64) (cnt i64)) -> !f64-vec
     (let ((n (f64-vec-len w)))
       (cond
-        ((and (fx>= (fx- cnt i) 2) (fx>= n 512) (fx< n 4096))
-         (cgs-dots-go q w hs (f64-vec-make 512 0.0) i cnt n))
+        ((and (fx= i 0) (fx> n 2048) (fx>= cnt 4))
+         (cgs-dots-tiled q w hs cnt 0 n))
+        ((fx>= n 64)
+         (cgs-dots-tile q w hs i cnt 0 n))
         ((fx>= i cnt) hs)
         (t
          (cgs-dots q w (f64-vec-set hs i (f64-vec-dot (vec-ref q i) w)) (fx+ i 1) cnt)))))
 
-  ;; Subtracts sum_{i=0}^{cnt-1} hs[i] * Q[i] from w in 4-way fused 512-bit %zmm passes (0 TLS spills!).
-  (def- cgs-sub ((q (vec f64-vec)) (hs &f64-vec) (w !f64-vec) (i i64) (cnt i64) (n i64) (thr f64)) -> !f64-vec
+  ;; Applies one L1d-resident w[lo..hi) tile of CGS subtraction across basis vectors i..cnt (bit-identical IEEE-754 order!).
+  (def- cgs-sub-tile ((q (vec f64-vec)) (hs &f64-vec) (w !f64-vec) (i i64) (cnt i64) (lo i64) (hi i64) (thr f64)) -> !f64-vec
     (cond
       ((fx<= (fx+ i 4) cnt)
        (let* ((h0 (f64-vec-ref hs i)) (h1 (f64-vec-ref hs (fx+ i 1)))
@@ -258,21 +271,37 @@
               (c2 (if (f64> (absf h2) thr) (f64- 0.0 h2) 0.0))
               (c3 (if (f64> (absf h3) thr) (f64- 0.0 h3) 0.0)))
          (if (and (f64= c0 0.0) (f64= c1 0.0) (f64= c2 0.0) (f64= c3 0.0))
-           (cgs-sub q hs w (fx+ i 4) cnt n thr)
-           (cgs-sub q hs (axpy4-loop w (vec-ref q i) (vec-ref q (fx+ i 1))
-                           (vec-ref q (fx+ i 2)) (vec-ref q (fx+ i 3)) c0 c1 c2 c3 0)
-             (fx+ i 4) cnt n thr))))
+           (cgs-sub-tile q hs w (fx+ i 4) cnt lo hi thr)
+           (cgs-sub-tile q hs (axpy4-range! w (vec-ref q i) (vec-ref q (fx+ i 1))
+                                (vec-ref q (fx+ i 2)) (vec-ref q (fx+ i 3)) c0 c1 c2 c3 lo hi)
+             (fx+ i 4) cnt lo hi thr))))
       ((fx<= (fx+ i 2) cnt)
        (let* ((h0 (f64-vec-ref hs i)) (h1 (f64-vec-ref hs (fx+ i 1)))
               (c0 (if (f64> (absf h0) thr) (f64- 0.0 h0) 0.0))
               (c1 (if (f64> (absf h1) thr) (f64- 0.0 h1) 0.0)))
          (if (and (f64= c0 0.0) (f64= c1 0.0))
-           (cgs-sub q hs w (fx+ i 2) cnt n thr)
-           (cgs-sub q hs (axpy2-loop w (vec-ref q i) (vec-ref q (fx+ i 1)) c0 c1 0) (fx+ i 2) cnt n thr))))
+           (cgs-sub-tile q hs w (fx+ i 2) cnt lo hi thr)
+           (cgs-sub-tile q hs (axpy2-range! w (vec-ref q i) (vec-ref q (fx+ i 1)) c0 c1 lo hi) (fx+ i 2) cnt lo hi thr))))
       ((fx< i cnt)
        (let ((h0 (f64-vec-ref hs i)))
-         (if (f64> (absf h0) thr) (f64-vec-axpy (f64- 0.0 h0) (vec-ref q i) w) w)))
+         (if (f64> (absf h0) thr)
+           (if (and (fx= lo 0) (fx= hi (f64-vec-len w)))
+             (f64-vec-axpy (f64- 0.0 h0) (vec-ref q i) w)
+             (axpy1-range! w (vec-ref q i) (f64- 0.0 h0) lo hi))
+           w)))
       (t w)))
+
+  ;; Outer tile loop keeping w[lo..hi) (8 KB) pinned in L1d across all cnt CGS subtraction vectors.
+  (def- cgs-sub-tiled ((q (vec f64-vec)) (hs &f64-vec) (w !f64-vec) (i0 i64) (cnt i64) (lo i64) (n i64) (thr f64)) -> !f64-vec
+    (if (fx>= lo n) w
+      (let ((hi (if (fx< (fx+ lo 1024) n) (fx+ lo 1024) n)))
+        (cgs-sub-tiled q hs (cgs-sub-tile q hs w i0 cnt lo hi thr) i0 cnt hi n thr))))
+
+  ;; Subtracts sum_{i=0}^{cnt-1} hs[i] * Q[i] from w via L1d-tiled (n > 2048) or direct 4-way fused 512-bit %zmm passes.
+  (def- cgs-sub ((q (vec f64-vec)) (hs &f64-vec) (w !f64-vec) (i i64) (cnt i64) (n i64) (thr f64)) -> !f64-vec
+    (if (and (fx> n 2048) (fx>= (fx- cnt i) 8))
+      (cgs-sub-tiled q hs w i cnt 0 n thr)
+      (cgs-sub-tile q hs w i cnt 0 n thr)))
 
   ;; One pass of Modified Gram-Schmidt subtracting Q[i..cnt) components from unique w in place via AVX2.
   (def- mgs-pass ((q (vec f64-vec)) (w !f64-vec) (i i64) (cnt i64)) -> !f64-vec
@@ -298,15 +327,16 @@
               (cgs-sub q hs2 w1 0 cnt n (f64* 1.0e-16 nrm1)))
             w1)))))
 
-  ;; Full CGS with Daniel-Gragg-Kaufman-Stewart selective second pass (CGS2: ||Q^T w|| = O(eps), 4x less traffic on w).
-  ;; Uses Pythagorean norm drop ||h||^2 > 0.5 * ||w0||^2 on normal norms and scaled DGKS when ||w0||^2 overflows/underflows.
-  (def- mgs-dgks ((q (vec f64-vec)) (w !f64-vec) (cnt i64)) -> !f64-vec
+  ;; Full CGS with DGKS selective second pass reusing precomputed ||w|| when nrm0 >= 0 (skips redundant ||w||^2 dot!).
+  (def- mgs-dgks-known ((q (vec f64-vec)) (w !f64-vec) (cnt i64) (nrm0-in f64)) -> !f64-vec
     (if (fx<= cnt 0)
       w
       (let* ((n (f64-vec-len w))
-             (nrm02 (f64-vec-dot w w)))
+             (nrm02 (if (f64< nrm0-in 0.0)
+                      (if (fx>= n 64) (fast-dot-zmm-range w w 0 n) (f64-vec-dot w w))
+                      (f64* nrm0-in nrm0-in))))
         (if (and (f64> nrm02 1.0e-280) (f64< nrm02 1.0e280))
-          (let* ((nrm0 (f64sqrt nrm02))
+          (let* ((nrm0 (if (f64< nrm0-in 0.0) (f64sqrt nrm02) nrm0-in))
                  (thr (f64* 1.0e-16 nrm0))
                  ((hs !f64-vec) (cgs-dots q w (f64-vec-make cnt 0.0) 0 cnt))
                  ((w1 !f64-vec) (cgs-sub q hs w 0 cnt n thr))
@@ -317,6 +347,10 @@
                 (cgs-sub q hs2 w1 0 cnt n (f64* 1.0e-16 nrm1)))
               w1))
           (mgs-dgks-scaled q w cnt n)))))
+
+  ;; Full CGS with Daniel-Gragg-Kaufman-Stewart selective second pass (CGS2: ||Q^T w|| = O(eps), 4x less traffic on w).
+  (def- mgs-dgks ((q (vec f64-vec)) (w !f64-vec) (cnt i64)) -> !f64-vec
+    (mgs-dgks-known q w cnt -1.0))
 
   ;; Deterministic 32-bit LCG step for portable bit-exact starting and deflation vectors across targets.
   (def- lcg-step ((s i64)) -> i64
@@ -364,13 +398,13 @@
                (c2 (f64-vec-ref y (fx+ j 2))) (c3 (f64-vec-ref y (fx+ j 3))))
            (if (and (f64= c0 0.0) (f64= c1 0.0) (f64= c2 0.0) (f64= c3 0.0))
              (lin-comb q y acc (fx+ j 4) m)
-             (lin-comb q y (axpy4-loop acc (vec-ref q j) (vec-ref q (fx+ j 1))
-                             (vec-ref q (fx+ j 2)) (vec-ref q (fx+ j 3)) c0 c1 c2 c3 0) (fx+ j 4) m))))
+             (lin-comb q y (axpy4-range! acc (vec-ref q j) (vec-ref q (fx+ j 1))
+                             (vec-ref q (fx+ j 2)) (vec-ref q (fx+ j 3)) c0 c1 c2 c3 0 n) (fx+ j 4) m))))
         ((fx<= (fx+ j 2) m)
          (let ((c0 (f64-vec-ref y j)) (c1 (f64-vec-ref y (fx+ j 1))))
            (if (and (f64= c0 0.0) (f64= c1 0.0))
              (lin-comb q y acc (fx+ j 2) m)
-             (lin-comb q y (axpy2-loop acc (vec-ref q j) (vec-ref q (fx+ j 1)) c0 c1 0) (fx+ j 2) m))))
+             (lin-comb q y (axpy2-range! acc (vec-ref q j) (vec-ref q (fx+ j 1)) c0 c1 0 n) (fx+ j 2) m))))
         ((fx< j m)
          (let ((yj (f64-vec-ref y j)))
            (if (f64= yj 0.0) acc (f64-vec-axpy yj (vec-ref q j) acc))))
@@ -870,8 +904,8 @@
               (c3 (if (f64> (absf h3) 0.0) (f64- 0.0 h3) 0.0)))
          (if (and (f64= c0 0.0) (f64= c1 0.0) (f64= c2 0.0) (f64= c3 0.0))
            (cgs-sub-off q hs hoff w (fx+ i 4) cnt n)
-           (cgs-sub-off q hs hoff (axpy4-loop w (vec-ref q i) (vec-ref q (fx+ i 1))
-                                    (vec-ref q (fx+ i 2)) (vec-ref q (fx+ i 3)) c0 c1 c2 c3 0)
+           (cgs-sub-off q hs hoff (axpy4-range! w (vec-ref q i) (vec-ref q (fx+ i 1))
+                                    (vec-ref q (fx+ i 2)) (vec-ref q (fx+ i 3)) c0 c1 c2 c3 0 n)
                         (fx+ i 4) cnt n))))
       ((fx<= (fx+ i 2) cnt)
        (let* ((h0 (f64-vec-ref hs (fx+ hoff i))) (h1 (f64-vec-ref hs (fx+ hoff (fx+ i 1))))
@@ -879,7 +913,7 @@
               (c1 (if (f64> (absf h1) 0.0) (f64- 0.0 h1) 0.0)))
          (if (and (f64= c0 0.0) (f64= c1 0.0))
            (cgs-sub-off q hs hoff w (fx+ i 2) cnt n)
-           (cgs-sub-off q hs hoff (axpy2-loop w (vec-ref q i) (vec-ref q (fx+ i 1)) c0 c1 0) (fx+ i 2) cnt n))))
+           (cgs-sub-off q hs hoff (axpy2-range! w (vec-ref q i) (vec-ref q (fx+ i 1)) c0 c1 0 n) (fx+ i 2) cnt n))))
       ((fx< i cnt)
        (let ((h0 (f64-vec-ref hs (fx+ hoff i))))
          (if (f64> (absf h0) 0.0) (f64-vec-axpy (f64- 0.0 h0) (vec-ref q i) w) w)))
@@ -890,14 +924,21 @@
     (if (fx<= j i) w (let ((n (f64-vec-len w))) (cgs-sub q tr w i j n 0.0))))
 
   ;; Completes one Lanczos step inline inside lanczos-extend over fresh unique w0 = op(q_j) and flat !f64-vec tmat.
-  (defmacro lanczos-step-m (a lu-opt q tmat j m n seed mv qj w0)
+  ;; When j > start, row j has only the single subdiagonal T[j, j-1], so fuse w0 - alpha*q_j - beta_{j-1}*q_{j-1} into 1 pass!
+  (defmacro lanczos-step-m (a lu-opt q tmat start j m n seed mv qj w0)
     `(let ((w-nrm0# (norm2-uniq ,w0)))
        (if (not (amd/sparse-finite-p w-nrm0#))
          (res/Err "sparse_eigen: operator produced non-finite value")
-         (let* ((alpha# (f64-vec-dot ,qj ,w0))
+         (let* ((alpha# (if (fx>= ,n 64) (fast-dot-zmm-range ,qj ,w0 0 ,n) (f64-vec-dot ,qj ,w0)))
                 (joff# (fx* ,j ,m))
-                ((w-a# !f64-vec) (f64-vec-axpy (f64- 0.0 alpha#) ,qj ,w0))
-                ((w-b# !f64-vec) (if (fx<= ,j 0) w-a# (cgs-sub-off ,q ,tmat joff# w-a# 0 ,j ,n)))
+                ((w-b# !f64-vec)
+                 (if (and (fx> ,j ,start) (fx> ,j 0))
+                   (let ((bp# (f64-vec-ref ,tmat (fx+ joff# (fx- ,j 1)))))
+                     (if (f64> (absf bp#) 0.0)
+                       (axpy2-range! ,w0 ,qj (vec-ref ,q (fx- ,j 1)) (f64- 0.0 alpha#) (f64- 0.0 bp#) 0 ,n)
+                       (f64-vec-axpy (f64- 0.0 alpha#) ,qj ,w0)))
+                   (let (((w-a# !f64-vec) (f64-vec-axpy (f64- 0.0 alpha#) ,qj ,w0)))
+                     (if (fx<= ,j 0) w-a# (cgs-sub-off ,q ,tmat joff# w-a# 0 ,j ,n)))))
                 ((w1# !f64-vec) (mgs-dgks ,q w-b# (fx+ ,j 1)))
                 (beta0# (norm2-uniq w1#))
                 ((t1# !f64-vec) (f64-vec-set ,tmat (fx+ joff# ,j) alpha#))
@@ -910,23 +951,23 @@
                     (qnext# (if deflate# (rand-unit-ortho ,q (fx+ ,j 1) ,n ,seed 8) (vec-normalize-inplace w1# beta# ,n)))
                     (j1# (fx+ ,j 1))
                     ((t2# !f64-vec) (f64-vec-set (f64-vec-set t1# (fx+ joff# j1#) beta#) (fx+ (fx* j1# ,m) ,j) beta#)))
-               (lanczos-extend ,a ,lu-opt (vec-set ,q j1# qnext#) t2# j1# ,m ,n (lcg-step ,seed) (fx+ ,mv 1))))))))
+               (lanczos-extend ,a ,lu-opt (vec-set ,q j1# qnext#) t2# ,start j1# ,m ,n (lcg-step ,seed) (fx+ ,mv 1))))))))
 
   ;; Runs Lanczos extension steps j = start .. m-1 (pure self-tail, O(1) Wasm32 stack), returning #(Q T-flat beta qm mv seed).
   (def- lanczos-extend ((a SpOp) (lu-opt (res/Option sd/SparseLuFactor))
-                        (q (vec f64-vec)) (tmat !f64-vec) (j i64) (m i64) (n i64) (seed i64) (mv i64))
+                        (q (vec f64-vec)) (tmat !f64-vec) (start i64) (j i64) (m i64) (n i64) (seed i64) (mv i64))
       -> (res/Result (tuple (vec f64-vec) f64-vec f64 f64-vec i64 i64) str)
     (let ((qj (vec-ref q j)))
       (match lu-opt
         ((res/None)
          (let (((w0 !f64-vec) (fast-spmv a qj)))
-           (lanczos-step-m a lu-opt q tmat j m n seed mv qj w0)))
+           (lanczos-step-m a lu-opt q tmat start j m n seed mv qj w0)))
         ((res/Some fac)
          (match (sd/sparse-lu-solve fac qj)
            ((res/Err e) (res/Err e))
            ((res/Ok w-raw)
             (let (((w0 !f64-vec) (f64-vec-scale w-raw 1.0)))
-              (lanczos-step-m a lu-opt q tmat j m n seed mv qj w0))))))))
+              (lanczos-step-m a lu-opt q tmat start j m n seed mv qj w0))))))))
 
   ;; Counts how many of the top k sorted Ritz pairs satisfy the scale-aware residual bound.
   (def- count-ritz-conv ((vals f64-vec) (ycols (vec f64-vec)) (beta f64) (i i64) (k i64)
@@ -978,21 +1019,21 @@
   (defmacro axpy-nz (y qj acc)
     `(let ((yv# ,y)) (if (f64= yv# 0.0) ,acc (f64-vec-axpy yv# ,qj ,acc))))
 
-  ;; Builds thick-restart Ritz vectors i..p-1, four at a time using 4x4 cache-blocked AVX2 axpy4-loop (pure self-tail, O(1) stack).
-  (def- restart-go ((cx RestartCtx) (qnew (vec f64-vec)) (tnew !f64-vec) (i i64) (j i64)
-                    (a !f64-vec) (b !f64-vec) (c !f64-vec) (d !f64-vec)) -> (pair (vec f64-vec) f64-vec)
+  ;; Self-tail L1d-tiled 4x4 thick-restart basis rotation loop (lo advances by 512 so 4x4 tiles stay 32 KB L1d-resident!).
+  (def- restart-go-tiled ((cx RestartCtx) (qnew (vec f64-vec)) (tnew !f64-vec) (i i64) (j i64) (lo i64)
+                          (a !f64-vec) (b !f64-vec) (c !f64-vec) (d !f64-vec)) -> (pair (vec f64-vec) f64-vec)
     (let ((p (restartctx-p cx)) (m (restartctx-m cx)) (n (restartctx-n cx)))
       (cond
         ((fx< j 0)
          (cond
            ((fx>= i p) (cons qnew tnew))
            ((fx<= (fx+ i 4) p)
-            (restart-go cx qnew tnew i 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
+            (restart-go-tiled cx qnew tnew i 0 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
            (t (let* ((q1 (restart-finish-q (lin-comb (restartctx-q cx) (vec-ref (restartctx-ycols cx) i) (f64-vec-make n 0.0) 0 m)
                                            cx qnew i))
                      ((t1 !f64-vec) (restart-fill-t cx tnew i)))
-                (restart-go cx q1 t1 (fx+ i 1) -1 a b c d)))))
-        ((fx>= j m)
+                (restart-go-tiled cx q1 t1 (fx+ i 1) -1 0 a b c d)))))
+        ((fx>= lo n)
          (let* ((q1 (restart-finish-q a cx qnew i))
                 (q2 (restart-finish-q b cx q1 (fx+ i 1)))
                 (q3 (restart-finish-q c cx q2 (fx+ i 2)))
@@ -1001,24 +1042,35 @@
                 ((t2 !f64-vec) (restart-fill-t cx t1 (fx+ i 1)))
                 ((t3 !f64-vec) (restart-fill-t cx t2 (fx+ i 2)))
                 ((t4 !f64-vec) (restart-fill-t cx t3 (fx+ i 3))))
-           (restart-go cx q4 t4 (fx+ i 4) -1
-                       (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))))
+           (restart-go-tiled cx q4 t4 (fx+ i 4) -1 0
+                             (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))))
+        ((fx>= j m)
+         (restart-go-tiled cx qnew tnew i 0 (fx+ lo 1024) a b c d))
         ((fx<= (fx+ j 4) m)
-         (let* ((q (restartctx-q cx)) (ys (restartctx-ycols cx))
+         (let* ((hi (if (fx< (fx+ lo 1024) n) (fx+ lo 1024) n))
+                (q (restartctx-q cx)) (ys (restartctx-ycols cx))
                 (q0 (vec-ref q j)) (q1 (vec-ref q (fx+ j 1))) (q2 (vec-ref q (fx+ j 2))) (q3 (vec-ref q (fx+ j 3)))
                 (y0 (vec-ref ys i)) (y1 (vec-ref ys (fx+ i 1))) (y2 (vec-ref ys (fx+ i 2))) (y3 (vec-ref ys (fx+ i 3)))
-                ((a1 !f64-vec) (axpy4-loop a q0 q1 q2 q3 (f64-vec-ref y0 j) (f64-vec-ref y0 (fx+ j 1)) (f64-vec-ref y0 (fx+ j 2)) (f64-vec-ref y0 (fx+ j 3)) 0))
-                ((b1 !f64-vec) (axpy4-loop b q0 q1 q2 q3 (f64-vec-ref y1 j) (f64-vec-ref y1 (fx+ j 1)) (f64-vec-ref y1 (fx+ j 2)) (f64-vec-ref y1 (fx+ j 3)) 0))
-                ((c1 !f64-vec) (axpy4-loop c q0 q1 q2 q3 (f64-vec-ref y2 j) (f64-vec-ref y2 (fx+ j 1)) (f64-vec-ref y2 (fx+ j 2)) (f64-vec-ref y2 (fx+ j 3)) 0))
-                ((d1 !f64-vec) (axpy4-loop d q0 q1 q2 q3 (f64-vec-ref y3 j) (f64-vec-ref y3 (fx+ j 1)) (f64-vec-ref y3 (fx+ j 2)) (f64-vec-ref y3 (fx+ j 3)) 0)))
-           (restart-go cx qnew tnew i (fx+ j 4) a1 b1 c1 d1)))
+                ((a1 !f64-vec) (axpy4-range! a q0 q1 q2 q3 (f64-vec-ref y0 j) (f64-vec-ref y0 (fx+ j 1)) (f64-vec-ref y0 (fx+ j 2)) (f64-vec-ref y0 (fx+ j 3)) lo hi))
+                ((b1 !f64-vec) (axpy4-range! b q0 q1 q2 q3 (f64-vec-ref y1 j) (f64-vec-ref y1 (fx+ j 1)) (f64-vec-ref y1 (fx+ j 2)) (f64-vec-ref y1 (fx+ j 3)) lo hi))
+                ((c1 !f64-vec) (axpy4-range! c q0 q1 q2 q3 (f64-vec-ref y2 j) (f64-vec-ref y2 (fx+ j 1)) (f64-vec-ref y2 (fx+ j 2)) (f64-vec-ref y2 (fx+ j 3)) lo hi))
+                ((d1 !f64-vec) (axpy4-range! d q0 q1 q2 q3 (f64-vec-ref y3 j) (f64-vec-ref y3 (fx+ j 1)) (f64-vec-ref y3 (fx+ j 2)) (f64-vec-ref y3 (fx+ j 3)) lo hi)))
+           (restart-go-tiled cx qnew tnew i (fx+ j 4) lo a1 b1 c1 d1)))
         (t
-         (let* ((ys (restartctx-ycols cx)) (qj (vec-ref (restartctx-q cx) j))
-                ((a1 !f64-vec) (axpy-nz (f64-vec-ref (vec-ref ys i) j) qj a))
-                ((b1 !f64-vec) (axpy-nz (f64-vec-ref (vec-ref ys (fx+ i 1)) j) qj b))
-                ((c1 !f64-vec) (axpy-nz (f64-vec-ref (vec-ref ys (fx+ i 2)) j) qj c))
-                ((d1 !f64-vec) (axpy-nz (f64-vec-ref (vec-ref ys (fx+ i 3)) j) qj d)))
-           (restart-go cx qnew tnew i (fx+ j 1) a1 b1 c1 d1))))))
+         (let* ((hi (if (fx< (fx+ lo 1024) n) (fx+ lo 1024) n))
+                (ys (restartctx-ycols cx)) (qj (vec-ref (restartctx-q cx) j))
+                (c0 (f64-vec-ref (vec-ref ys i) j)) (c1 (f64-vec-ref (vec-ref ys (fx+ i 1)) j))
+                (c2 (f64-vec-ref (vec-ref ys (fx+ i 2)) j)) (c3 (f64-vec-ref (vec-ref ys (fx+ i 3)) j))
+                ((a1 !f64-vec) (if (f64= c0 0.0) a (axpy1-range! a qj c0 lo hi)))
+                ((b1 !f64-vec) (if (f64= c1 0.0) b (axpy1-range! b qj c1 lo hi)))
+                ((c1v !f64-vec) (if (f64= c2 0.0) c (axpy1-range! c qj c2 lo hi)))
+                ((d1 !f64-vec) (if (f64= c3 0.0) d (axpy1-range! d qj c3 lo hi))))
+           (restart-go-tiled cx qnew tnew i (fx+ j 1) lo a1 b1 c1v d1))))))
+
+  ;; Entry wrapper invoking the L1d-tiled 4x4 thick-restart basis rotation loop.
+  (def- restart-go ((cx RestartCtx) (qnew (vec f64-vec)) (tnew !f64-vec) (i i64) (j i64)
+                    (a !f64-vec) (b !f64-vec) (c !f64-vec) (d !f64-vec)) -> (pair (vec f64-vec) f64-vec)
+    (restart-go-tiled cx qnew tnew i j 0 a b c d))
 
   ;; Builds thick-restart Ritz vectors i..p-1.
   (def- restart-loop ((cx RestartCtx) (qnew (vec f64-vec)) (tnew !f64-vec) (i i64)) -> (pair (vec f64-vec) f64-vec)
@@ -1206,7 +1258,7 @@
         ((fx> work1 maxw) (res/Err "sparse_eigen: work budget exceeded"))
         ((fx>= cyc maxcyc) (res/Err "sparse_eigen: eigsh did not converge within maxiter"))
         (t
-         (match (lanczos-extend a lu-opt q tmat start m n seed mv)
+         (match (lanczos-extend a lu-opt q tmat start start m n seed mv)
            ((res/Err e) (res/Err e))
            ((res/Ok ext)
             (let ((q1 (at ext 0)) (t1 (at ext 1)) (beta (at ext 2)) (qm (at ext 3)) (mv1 (at ext 4)) (seed1 (at ext 5)))
@@ -1378,7 +1430,7 @@
       (if (not (amd/sparse-finite-p av-nrm))
         (res/Err "sparse_eigen: non-finite SpMV in svds")
         (let* ((need-u-orth (fx> j 0))
-               ((w1 !f64-vec) (if need-u-orth (mgs-dgks u w0 j) w0))
+               ((w1 !f64-vec) (if need-u-orth (mgs-dgks-known u w0 j a0-pre) w0))
                (a0 (if need-u-orth (norm2-uniq w1) a0-pre))
                (defl-u (deflated-p a0 av-nrm))
                (alpha (if defl-u 0.0 a0))
@@ -1391,7 +1443,7 @@
                (atu-nrm (hypotf r0-nrm alpha)))
           (if (not (amd/sparse-finite-p atu-nrm))
             (res/Err "sparse_eigen: non-finite transpose SpMV in svds")
-            (let* (((r1 !f64-vec) (mgs-dgks v r0 (fx+ j 1)))
+            (let* (((r1 !f64-vec) (mgs-dgks-known v r0 (fx+ j 1) r0-nrm))
                    (b0 (norm2-uniq r1))
                    (defl-v (deflated-p b0 atu-nrm))
                    (beta (if defl-v 0.0 b0))
@@ -1456,10 +1508,10 @@
          (let* ((q (svdrotctx-q cx)) (ys (svdrotctx-ys cx))
                 (q0 (vec-ref q j)) (q1 (vec-ref q (fx+ j 1))) (q2 (vec-ref q (fx+ j 2))) (q3 (vec-ref q (fx+ j 3)))
                 (y0 (vec-ref ys i)) (y1 (vec-ref ys (fx+ i 1))) (y2 (vec-ref ys (fx+ i 2))) (y3 (vec-ref ys (fx+ i 3)))
-                ((a1 !f64-vec) (axpy4-loop a q0 q1 q2 q3 (f64-vec-ref y0 j) (f64-vec-ref y0 (fx+ j 1)) (f64-vec-ref y0 (fx+ j 2)) (f64-vec-ref y0 (fx+ j 3)) 0))
-                ((b1 !f64-vec) (axpy4-loop b q0 q1 q2 q3 (f64-vec-ref y1 j) (f64-vec-ref y1 (fx+ j 1)) (f64-vec-ref y1 (fx+ j 2)) (f64-vec-ref y1 (fx+ j 3)) 0))
-                ((c1 !f64-vec) (axpy4-loop c q0 q1 q2 q3 (f64-vec-ref y2 j) (f64-vec-ref y2 (fx+ j 1)) (f64-vec-ref y2 (fx+ j 2)) (f64-vec-ref y2 (fx+ j 3)) 0))
-                ((d1 !f64-vec) (axpy4-loop d q0 q1 q2 q3 (f64-vec-ref y3 j) (f64-vec-ref y3 (fx+ j 1)) (f64-vec-ref y3 (fx+ j 2)) (f64-vec-ref y3 (fx+ j 3)) 0)))
+                ((a1 !f64-vec) (axpy4-range! a q0 q1 q2 q3 (f64-vec-ref y0 j) (f64-vec-ref y0 (fx+ j 1)) (f64-vec-ref y0 (fx+ j 2)) (f64-vec-ref y0 (fx+ j 3)) 0 dim))
+                ((b1 !f64-vec) (axpy4-range! b q0 q1 q2 q3 (f64-vec-ref y1 j) (f64-vec-ref y1 (fx+ j 1)) (f64-vec-ref y1 (fx+ j 2)) (f64-vec-ref y1 (fx+ j 3)) 0 dim))
+                ((c1 !f64-vec) (axpy4-range! c q0 q1 q2 q3 (f64-vec-ref y2 j) (f64-vec-ref y2 (fx+ j 1)) (f64-vec-ref y2 (fx+ j 2)) (f64-vec-ref y2 (fx+ j 3)) 0 dim))
+                ((d1 !f64-vec) (axpy4-range! d q0 q1 q2 q3 (f64-vec-ref y3 j) (f64-vec-ref y3 (fx+ j 1)) (f64-vec-ref y3 (fx+ j 2)) (f64-vec-ref y3 (fx+ j 3)) 0 dim)))
            (gkl-rot-go cx qnew i (fx+ j 4) a1 b1 c1 d1)))
         (t
          (let* ((ys (svdrotctx-ys cx)) (qj (vec-ref (svdrotctx-q cx) j))
