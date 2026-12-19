@@ -1,28 +1,28 @@
 {
   "language_baselines": {
     "best_native": {
-      "suite_geomean": 1.833,
+      "suite_geomean": 1.834,
       "suite_median": 1.713,
       "suites": 143,
       "suites_faster": 136,
-      "workload_geomean": 1.783,
+      "workload_geomean": 1.786,
       "workload_median": 1.548,
       "workload_p25": 1.162,
       "workload_p75": 2.478,
       "workloads": 498,
-      "workloads_faster": 443
+      "workloads_faster": 444
     },
     "c": {
-      "suite_geomean": 1.954,
+      "suite_geomean": 1.955,
       "suite_median": 1.825,
       "suites": 143,
       "suites_faster": 138,
-      "workload_geomean": 1.894,
+      "workload_geomean": 1.897,
       "workload_median": 1.638,
       "workload_p25": 1.238,
       "workload_p75": 2.576,
       "workloads": 485,
-      "workloads_faster": 444
+      "workloads_faster": 445
     },
     "go": {
       "suite_geomean": 3.205,
@@ -1373,8 +1373,8 @@
       "workloads": 2
     },
     "zstd": {
-      "best_native": 0.652,
-      "c": 0.652,
+      "best_native": 0.719,
+      "c": 0.719,
       "workloads": 9
     }
   },
