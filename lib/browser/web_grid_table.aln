@@ -748,7 +748,7 @@
 
   ;; True when a block node takes one of `lay-block-special`'s non-flow paths (hr/details/widget/flex-row/grid/table).
   (def special-block? ((tg str) (disp i64) (st ws/Sty)) -> bool
-    (or (equal tg "hr") (equal tg "details") (ws/tag-in? "|img|svg|canvas|select|progress|meter|" tg)
+    (or (equal tg "hr") (equal tg "details") (ws/tg-in3? tg 4194304 4504699155775552 16777216)
         (and (fx= disp 3) (fx= (ws/sg st "fdir" 0) 0)) (fx= disp 4) (fx= disp 7)))
 
   ;; True for whitespace-only `#text` items (skipped between horizontal-run members).
@@ -767,24 +767,24 @@
   ;; children, or an `li` / `div` wrapping element children (nav tabs).
   (def- ib-box? ((it (pair lh/LegacyNode ws/Sty))) -> bool
     (let* ((st (cdr it)) (tg (lh/legacynode-tag (car it))) (kids (lh/legacynode-children (car it))))
-      (and (fx= (ws/sty-disp st) 5) (not (ws/tag-in? "|img|svg|canvas|" tg))
+      (and (fx= (ws/sty-disp st) 5) (not (or (equal tg "img") (equal tg "svg") (equal tg "canvas")))
            (or (not (fx= (ws/sg st "bg" 0) 0)) (fx> (ws/sg st "bw" 0) 0) (fx> (ws/sg st "bl" 0) 0) (fx> (ws/sg st "br" 0) 0)
                (fx> (fx+ (ws/sg st "pl" 0) (ws/sg st "pr" 0)) 0)
                (fx>= (ws/sg st "w" -1) 0) (fx> (ws/sg st "wp" 0) 0) (has-complex-child? kids)
-               (and (ws/tag-in? "|li|div|ul|ol|nav|section|article|" tg) (has-elem-child? kids))))))
+               (and (ws/tg-in3? tg 137438953600 2251801994739712 524288) (has-elem-child? kids))))))
 
   ;; True for an in-flow `inline-block` element eligible to join a horizontal run (never text, widgets or media).
   (def- ib-elem? ((it (pair lh/LegacyNode ws/Sty))) -> bool
-    (let* ((st (cdr it)) (pos (ws/sg st "pos" 0)))
+    (let* ((st (cdr it)) (pos (ws/sg st "pos" 0)) (tg (lh/legacynode-tag (car it))))
       (and (fx= (ws/sty-disp st) 5) (not (fx= pos 2)) (not (fx= pos 3))
-           (not (ws/tag-in? "|#text|br|img|svg|canvas|button|input|textarea|select|progress|meter|" (lh/legacynode-tag (car it)))))))
+           (not (equal tg "#text")) (not (ws/tg-in3? tg 7340032 4504699155775680 16777728)))))
 
   ;; True for items laid out as box-level horizontal runs: in-flow floats and boxed inline-blocks (never text,
   ;; absolute, or fixed boxes).
   (def hitem? ((it (pair lh/LegacyNode ws/Sty))) -> bool
-    (let* ((st (cdr it)) (pos (ws/sg st "pos" 0)))
+    (let* ((st (cdr it)) (pos (ws/sg st "pos" 0)) (tg (lh/legacynode-tag (car it))))
       (and (not (fx= pos 2)) (not (fx= pos 3)) (or (fx> (ws/sg st "flt" 0) 0) (ib-box? it))
-           (not (ws/tag-in? "|#text|button|input|textarea|select|progress|meter|" (lh/legacynode-tag (car it)))))))
+           (not (equal tg "#text")) (not (ws/tg-in3? tg 2097152 4504699155775616 512)))))
 
   ;; Left items in DOM order, then (when both sides exist) a flex-grow spacer, then right floats rightmost-first.
   (def- hrun-join ((ls (list (pair lh/LegacyNode ws/Sty))) (rs (list (pair lh/LegacyNode ws/Sty))) (st ws/Sty))
