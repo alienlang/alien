@@ -27,20 +27,20 @@ Pass `--cpu N` for an idle logical CPU and an odd `--rounds` between 3 and 11 (d
 
 All five arms load identical binary fixtures (`grid.bin`, `road.bin`, `ch.bin`) outside the timed region and reuse generation-stamped search buffers across batch queries. Input I/O and offline CH preprocessing (`pathfind/ch-build`) run outside the query timing window.
 
-## Reference Results (5 Interleaved Rounds, Pinned Core)
+## Reference Results (7 Interleaved Rounds, Pinned Core)
 
-Medians of 5 interleaved rounds pinned to one core on an x86-64 host (pass `--out-json <path>` or set `ALIEN_OUT_JSON`; CPU 132, GCC 15.2.1 `-O3 -march=native`, Go 1.27.3, Node v24.19.0, Python 3.14.10, Clang 21.1.0 ASan+UBSan+LSan clean; see [`results.json`](results.json)). Single-core `taskset` pinning serializes V8's background JIT/GC threads onto the same core as JS execution, so relative Node.js timings shift on quiet or multi-core runs:
+Medians of 7 interleaved rounds pinned to one core on an x86-64 host (pass `--out-json <path>` or set `ALIEN_OUT_JSON`; CPU 66, GCC 15.2.1 `-O3 -march=native`, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 ASan+UBSan+LSan clean; all 20 arms `med/min <= 1.135`, max Alien `1.045`, `3.66x` equal-suite geomean vs best native; see [`results.json`](results.json)). Single-core `taskset` pinning serializes V8's background JIT/GC threads onto the same core as JS execution, so relative Node.js timings shift on quiet or multi-core runs:
 
-- **`grid_astar` (512x512, 200 queries, #1 overall):**
-  - **Alien `-O2`:** 78.02 ms (**1.43x** faster than C `111.87 ms`, **2.21x** Go `172.20 ms`, **4.02x** Node `313.75 ms`, **50.1x** Python `3,909.4 ms`)
-- **`grid_jps` (512x512, 200 queries, #1 overall):**
-  - **Alien `-O2`:** 7.94 ms (**2.02x** faster than C `16.07 ms`, **2.47x** Go `19.65 ms`, **11.50x** Node `91.31 ms`, **139.0x** Python `1,104.5 ms`)
-- **`road_bidir` (50k nodes, 200 queries, #1 overall):**
-  - **Alien `-O2`:** 234.64 ms (**1.06x** faster than C `247.84 ms`, **1.76x** Go `413.49 ms`, **2.62x** Node `614.86 ms`, **20.3x** Python `4,774.5 ms`)
-- **`road_ch` (50k nodes, 2,000 queries, #1 overall):**
-  - **Alien `-O2`:** 135.92 ms (**1.07x** faster than C `145.14 ms`, **1.37x** Go `186.67 ms`, **2.51x** Node `340.69 ms`, **17.0x** Python `2,316.6 ms`)
+- **`grid_astar` (512x512, 200 queries, `#1` overall):**
+  - **Alien `-O2`:** 23.55 ms (**4.55x** faster than C `107.03 ms`, **7.01x** Go `165.16 ms`, **12.26x** Node `288.72 ms`, **167.10x** Python `3,934.36 ms`)
+- **`grid_jps` (512x512, 200 queries, `#1` overall):**
+  - **Alien `-O2`:** 5.09 ms (**3.11x** faster than C `15.81 ms`, **3.79x** Go `19.26 ms`, **17.10x** Node `86.97 ms`, **260.64x** Python `1,325.60 ms`)
+- **`road_bidir` (50k nodes, 200 queries, `#1` overall):**
+  - **Alien `-O2`:** 59.13 ms (**3.54x** faster than C `209.32 ms`, **6.64x** Go `392.79 ms`, **9.78x** Node `578.21 ms`, **86.23x** Python `5,098.88 ms`)
+- **`road_ch` (50k nodes, 2,000 queries, `#1` overall):**
+  - **Alien `-O2`:** 40.94 ms (**3.57x** faster than C `146.11 ms`, **4.54x** Go `185.73 ms`, **7.89x** Node `322.99 ms`, **70.50x** Python `2,886.37 ms`)
 
-In pure Alien `-O2`, JPS runs **9.8x** faster than A* on the 512x512 map with identical optimal path costs, and Contraction Hierarchies runs **17.3x** faster per query than Bidirectional Dijkstra on the 50,000-node road network with identical shortest-path distances and unpacked paths.
+In pure Alien `-O2`, JPS runs **4.6x** faster than A* on the 512x512 map with identical optimal path costs, and Contraction Hierarchies runs **14.4x** faster per query than Bidirectional Dijkstra on the 50,000-node road network with identical shortest-path distances and unpacked paths.
 
 ## Pure-Stdlib Optimizations Driving the 4/4 #1 Sweep
 
