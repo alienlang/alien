@@ -1113,7 +1113,7 @@
             (cons (car r) mvs) (cons (car cl) (cons (car cd) conds))))))))
 
 ;; Emits FBIP writability checks (`sandbox != 2` and `rt_w1d_vec_writable`) when `didx >= 0`: returns `(conds . state)`.
-(def- xa-air-opt-lv-map-wr-chks ((didx i64) mdst ms fx conds)
+(def xa-air-opt-lv-map-wr-chks ((didx i64) mdst ms fx conds)
   (if (fx< didx 0) (cons conds ms)
     (let* ((sb (xa-air-opt-loop-emit ms "lv_sb" "i64" "l.tc.load"
                  (list (list 'imm-type "i64") (list 'imm-sym "sandbox")) fx))
