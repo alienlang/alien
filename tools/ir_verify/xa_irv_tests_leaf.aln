@@ -44,7 +44,34 @@
              (= (c b1) (l.eq w (i 7)))
              (br c bail ok))
            (block ok () (ret x))
-           (block bail () (attrs cold) (trap "leaf_bail")))))))
+           (block bail () (attrs cold) (trap "leaf_bail")))))
+    ;; Pin `or32-rm` (`391`) R2-03, frame-pointer, TCB-handler, and TC-pointer rawness guards.
+    (xav-amir-neg "air-mir-neg-or32-rm-adr-slot-391" "xfn_or32_n1" 1 t
+      (list 0 "xfn_or32_n1") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 16) (list 142 5 -16 7)
+      (list 3 5 -24 12) (list 4 0 0) (list 391 0 5 -24) (list 34 0 3) (list 3 5 -16 0)
+      (list 4 7 8) (list 4 6 8) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg "air-mir-neg-or32-rm-adr-dst-391" "xfn_or32_n2" 1 t
+      (list 0 "xfn_or32_n2") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 16) (list 142 5 -16 7)
+      (list 142 5 -24 0) (list 1 0 12) (list 391 0 5 -24) (list 34 0 3) (list 3 5 -16 0)
+      (list 4 7 8) (list 4 6 8) (list 9 "rt_b_cons") (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg "air-mir-neg-or32-rm-fpm-dst-391" "xfn_or32_n3" 0 t
+      (list 0 "xfn_or32_n3") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+      (list 142 5 -16 0) (list 1 0 5) (list 391 0 5 -16) (list 34 0 3) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg "air-mir-neg-or32-rm-llbl-tcb-391" "xfn_or32_n4" 0 t
+      (list 0 "xfn_or32_n4") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 0) (list 4 11 0)
+      (list 391 11 1 360) (list 59 11) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg "air-mir-neg-or32-rm-tc-esc-391" "xfn_or32_n5" 0 t
+      (list 0 "xfn_or32_n5") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+      (list 142 5 -16 0) (list 70 0 0) (list 391 0 5 -16) (list 3 7 0 0)
+      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
+
+;; Positive x86-64 MIR fixture pinning that `or32-rm` (`391`) reading a clean `[rbp-16]` slot does not taint `rax`
+;; with frame-pointer or R2-03 address provenance.
+(def xav-amir-pos-or32-rm-r203-fixture () -> pair
+  (xav-amir-pos "air-mir-pos-or32-rm-clean-slot-391" "xfn_or32_p1" 0 t
+    (list 0 "xfn_or32_p1") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+    (list 142 5 -16 42) (list 4 0 5) (list 391 0 5 -16) (list 34 0 3) (list 3 5 -16 0)
+    (list 1 4 5) (list 19 5) (list 21)))
 
 ;; Expected rejection reasons for `xav-air-neg-leaf-cases`.
 (def xav-air-neg-expected-leaf () -> xai-str-pair-list
@@ -56,7 +83,16 @@
     (cons "air-neg-leaf-bail-imm-sym" "trap kind leaf_bail is reserved for compiler leaf clones")
     (cons "air-neg-leaf-bail-imm-kind" "trap kind leaf_bail is reserved for compiler leaf clones")
     (cons "air-neg-leaf-bail-imm-str" "trap kind leaf_bail is reserved for compiler leaf clones")
-    (cons "air-neg-leaf-bail-cold-branch" "trap kind leaf_bail is reserved for compiler leaf clones")))
+    (cons "air-neg-leaf-bail-cold-branch" "trap kind leaf_bail is reserved for compiler leaf clones")
+    (cons "air-mir-neg-or32-rm-adr-slot-391"
+      "xfn_or32_n1@13: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    (cons "air-mir-neg-or32-rm-adr-dst-391"
+      "xfn_or32_n2@13: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
+    (cons "air-mir-neg-or32-rm-fpm-dst-391"
+      "xfn_or32_n3@11: frame pointer passed in rax to <return>")
+    (cons "air-mir-neg-or32-rm-llbl-tcb-391"
+      "xfn_or32_n4@7: forbidden indirect call-r to local code label")
+    (cons "air-mir-neg-or32-rm-tc-esc-391" "xfn_or32_n5@8: thread-context address escapes through a memory store")))
 
 ;; Build a minimal v2 AArch64 MIR dump with one `call.rt` instruction for A-CSP `rt_b_vec_make` negative tests.
 (def- xav-a64-vmk-mk-csp ((fnm str) (rt str) (hot list) (cold list) (defs list) (calls list)) -> list
