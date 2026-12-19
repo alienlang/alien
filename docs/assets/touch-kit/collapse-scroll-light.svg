@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 420" width="390" height="420" role="img" aria-label="Single-Consumer Collapsing Header State Machine">
+  <title>Single-Consumer Collapsing Header State Machine</title>
+  <desc>Four-stage diagram of collapse-step proving mutual exclusion and exact pixel conservation across header and feed.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2" y="2" width="382" height="416" rx="12" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="16" y="30" font-size="16.5" font-weight="700" fill="#1f2328">Single-Consumer Collapsing Header</text>
+  <text x="16" y="50" font-size="13.0" fill="#57606a">collapse-step (TK-SCROLL-1..8 proved)</text>
+  <rect x="16" y="64" width="171" height="136" rx="10" fill="#ffffff" stroke="#0f766e" stroke-width="1.2"/>
+  <text x="26" y="86" font-size="14.0" font-weight="700" fill="#0f766e">1. Down, h &gt; 0</text>
+  <rect x="26" y="96" width="54" height="92" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1.2"/>
+  <rect x="29" y="99" width="48" height="32" rx="4" fill="#1d4ed8"/>
+  <rect x="34" y="109" width="26" height="5" rx="2" fill="#ffffff"/>
+  <rect x="34" y="118" width="18" height="4" rx="2" fill="#ffffff" opacity="0.75"/>
+  <rect x="31" y="134" width="44" height="16" rx="3" fill="#e2e8f0"/>
+  <rect x="31" y="156" width="44" height="16" rx="3" fill="#e2e8f0"/>
+  <text x="88" y="122" font-size="13.5" font-weight="700" fill="#1f2328">Header 1:1</text>
+  <text x="88" y="142" font-size="13.0" fill="#57606a">Feed FROZEN</text>
+  <rect x="88" y="156" width="66" height="24" rx="12" fill="#eef2f6" stroke="#d0d7de" stroke-width="1"/>
+  <text x="121" y="173" text-anchor="middle" font-size="13.0" font-weight="700" fill="#0f766e">dy &gt; 0</text>
+  <rect x="199" y="64" width="171" height="136" rx="10" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.2"/>
+  <text x="209" y="86" font-size="14.0" font-weight="700" fill="#1d4ed8">2. Down, h = 0</text>
+  <rect x="209" y="96" width="54" height="92" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1.2"/>
+  <rect x="212" y="99" width="48" height="10" rx="4" fill="#1d4ed8"/>
+  <rect x="214" y="112" width="44" height="16" rx="3" fill="#e2e8f0"/>
+  <rect x="214" y="134" width="44" height="16" rx="3" fill="#e2e8f0"/>
+  <text x="271" y="122" font-size="13.5" font-weight="700" fill="#1f2328">Header = 0</text>
+  <text x="271" y="142" font-size="13.0" fill="#57606a">Feed scrolls</text>
+  <rect x="271" y="156" width="66" height="24" rx="12" fill="#eef2f6" stroke="#d0d7de" stroke-width="1"/>
+  <text x="304" y="173" text-anchor="middle" font-size="13.0" font-weight="700" fill="#1d4ed8">dy &gt; 0</text>
+  <rect x="16" y="212" width="171" height="136" rx="10" fill="#ffffff" stroke="#b45309" stroke-width="1.2"/>
+  <text x="26" y="234" font-size="14.0" font-weight="700" fill="#b45309">3. Up, y &gt; 0</text>
+  <rect x="26" y="244" width="54" height="92" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1.2"/>
+  <rect x="29" y="247" width="48" height="10" rx="4" fill="#1d4ed8"/>
+  <rect x="31" y="260" width="44" height="16" rx="3" fill="#e2e8f0"/>
+  <rect x="31" y="282" width="44" height="16" rx="3" fill="#e2e8f0"/>
+  <text x="88" y="270" font-size="13.5" font-weight="700" fill="#1f2328">Stays hidden</text>
+  <text x="88" y="290" font-size="13.0" fill="#57606a">Feed scrolls</text>
+  <rect x="88" y="304" width="66" height="24" rx="12" fill="#eef2f6" stroke="#d0d7de" stroke-width="1"/>
+  <text x="121" y="321" text-anchor="middle" font-size="13.0" font-weight="700" fill="#b45309">dy &lt; 0</text>
+  <rect x="199" y="212" width="171" height="136" rx="10" fill="#ffffff" stroke="#6d28d9" stroke-width="1.2"/>
+  <text x="209" y="234" font-size="14.0" font-weight="700" fill="#6d28d9">4. Pull, y = 0</text>
+  <rect x="209" y="244" width="54" height="92" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1.2"/>
+  <rect x="212" y="247" width="48" height="32" rx="4" fill="#1d4ed8"/>
+  <rect x="217" y="257" width="26" height="5" rx="2" fill="#ffffff"/>
+  <rect x="217" y="266" width="18" height="4" rx="2" fill="#ffffff" opacity="0.75"/>
+  <rect x="214" y="282" width="44" height="16" rx="3" fill="#e2e8f0"/>
+  <rect x="214" y="304" width="44" height="16" rx="3" fill="#e2e8f0"/>
+  <text x="271" y="270" font-size="13.5" font-weight="700" fill="#1f2328">Header 1:1</text>
+  <text x="271" y="290" font-size="13.0" fill="#57606a">Feed FROZEN</text>
+  <rect x="271" y="304" width="66" height="24" rx="12" fill="#eef2f6" stroke="#d0d7de" stroke-width="1"/>
+  <text x="304" y="321" text-anchor="middle" font-size="13.0" font-weight="700" fill="#6d28d9">dy &lt; 0</text>
+  <rect x="16" y="360" width="354" height="46" rx="9" fill="#ccfbf1" stroke="#0f766e" stroke-width="1"/>
+  <text x="193" y="380" text-anchor="middle" font-size="13.5" font-weight="700" fill="#1f2328">Proved: delta_h + delta_y = dy (exact)</text>
+  <text x="193" y="398" text-anchor="middle" font-size="13.0" fill="#1f2328">Never move header + feed in same frame</text>
+</svg>

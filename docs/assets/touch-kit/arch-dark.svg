@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 394" width="390" height="394" role="img" aria-label="AlienTouch Kit Dual-Pipeline Zero-Core-Bloat Architecture">
+  <title>AlienTouch Kit Dual-Pipeline Zero-Core-Bloat Architecture</title>
+  <desc>Layered architecture showing standard and MIR-Mob Touch Kit modules over verified kernel.aln and 0 B edits to core AlienTouch.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2" y="2" width="382" height="390" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="16" y="30" font-size="16.5" font-weight="700" fill="#f0f6fc">Dual-Pipeline Zero-Bloat Architecture</text>
+  <text x="16" y="50" font-size="13.0" fill="#94a3b8">Strictly opt-in layer above untouched core</text>
+  <rect x="16" y="64" width="354" height="46" rx="9" fill="#1e3a8a" stroke="#60a5fa" stroke-width="1.2"/>
+  <text x="193" y="85" text-anchor="middle" font-size="14.5" font-weight="700" fill="#f0f6fc">Your App (app.aln)</text>
+  <text x="193" y="103" text-anchor="middle" font-size="13.0" fill="#94a3b8">Imports only the Kit modules it needs</text>
+  <line x1="102" y1="110" x2="102" y2="128" stroke="#60a5fa" stroke-width="2"/>
+  <polygon points="97,124 107,124 102,131" fill="#60a5fa"/>
+  <line x1="284" y1="110" x2="284" y2="128" stroke="#c084fc" stroke-width="2"/>
+  <polygon points="279,124 289,124 284,131" fill="#c084fc"/>
+  <rect x="16" y="132" width="171" height="66" rx="9" fill="#0d1117" stroke="#60a5fa" stroke-width="1.2"/>
+  <text x="101" y="153" text-anchor="middle" font-size="14.2" font-weight="700" fill="#60a5fa">Standard (11)</text>
+  <text x="101" y="172" text-anchor="middle" font-size="13.0" fill="#f0f6fc">lib/touch_kit/*.aln</text>
+  <text x="101" y="190" text-anchor="middle" font-size="13.0" fill="#94a3b8">--caps none</text>
+  <rect x="199" y="132" width="171" height="66" rx="9" fill="#0d1117" stroke="#c084fc" stroke-width="1.2"/>
+  <text x="284" y="153" text-anchor="middle" font-size="14.2" font-weight="700" fill="#c084fc">MIR-Mob (8)</text>
+  <text x="284" y="172" text-anchor="middle" font-size="13.0" fill="#f0f6fc">lib/touch_kit/mob/</text>
+  <text x="284" y="190" text-anchor="middle" font-size="13.0" fill="#94a3b8">AMBC + Wasm32</text>
+  <line x1="102" y1="198" x2="102" y2="214" stroke="#2dd4bf" stroke-width="2"/>
+  <line x1="284" y1="198" x2="284" y2="214" stroke="#2dd4bf" stroke-width="2"/>
+  <rect x="16" y="216" width="354" height="52" rx="9" fill="#115e59" stroke="#2dd4bf" stroke-width="1.2"/>
+  <text x="193" y="238" text-anchor="middle" font-size="14.5" font-weight="700" fill="#f0f6fc">Verified Leaf Kernel (kernel.aln)</text>
+  <text x="193" y="257" text-anchor="middle" font-size="13.0" fill="#f0f6fc">18 roots -&gt; alien-lean -&gt; 22 Lean proofs</text>
+  <line x1="16" y1="286" x2="370" y2="286" stroke="#fb7185" stroke-width="1.8" stroke-dasharray="6,4"/>
+  <rect x="88" y="273" width="210" height="24" rx="12" fill="#881337" stroke="#fb7185" stroke-width="1"/>
+  <text x="193" y="290" text-anchor="middle" font-size="13.0" font-weight="700" fill="#fb7185">0 B Core Edits Boundary</text>
+  <rect x="16" y="308" width="171" height="72" rx="9" fill="#21262d" stroke="#30363d" stroke-width="1"/>
+  <text x="101" y="329" text-anchor="middle" font-size="14.2" font-weight="700" fill="#f0f6fc">Unmodified Core</text>
+  <text x="101" y="348" text-anchor="middle" font-size="13.0" fill="#94a3b8">src/ + lib/touch/</text>
+  <text x="101" y="367" text-anchor="middle" font-size="13.0" fill="#94a3b8">ext/touch/ (0 B)</text>
+  <rect x="199" y="308" width="171" height="72" rx="9" fill="#0d1117" stroke="#fbbf24" stroke-width="1.2"/>
+  <text x="284" y="329" text-anchor="middle" font-size="14.2" font-weight="700" fill="#fbbf24">Opt-In Adapters</text>
+  <text x="284" y="348" text-anchor="middle" font-size="13.0" fill="#f0f6fc">Web ESM + Mode 2</text>
+  <text x="284" y="367" text-anchor="middle" font-size="13.0" fill="#f0f6fc">iOS + Android</text>
+</svg>
