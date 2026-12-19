@@ -683,6 +683,9 @@
     (run-modes repo-dir alien "script_pure --caps none" "tests/script_pure_test.aln" (list "--caps" "none") "wave1-cli-ok)" (all-modes))
     (run-modes repo-dir alien "script_pure --caps none --check-contracts" "tests/script_pure_test.aln"
       (list "--caps" "none" "--check-contracts") "wave1-cli-ok)" (list 'o1))
+    (run-modes repo-dir alien "r8_json_scan_strict --strict-types --caps none" "tests/r8_json_scan_strict_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "r8_json_scan_strict" "tests/r8_json_scan_strict_test.aln")
     (run-modes repo-dir alien "xlang compact JSON, crypto, DEFLATE and CSV parity" "tests/xlang_lib_regression_test.aln"
       (list "--caps" "none") "EXP_XLANG_LIB_REGRESSION_OK" (all-modes))
     (run-modes repo-dir alien "xlang 64 MiB output limits and error parity" "tests/xlang_limits_test.aln"

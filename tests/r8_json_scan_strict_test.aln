@@ -16,6 +16,49 @@
 (def- rep-u8 ((unit str) (n i64) (sb !strbuf)) -> str
   (if (fx<= n 0) (strbuf-to-str sb) (rep-u8 unit (fx- n 1) (strbuf-push-str! sb unit))))
 
+;; Verifies scan-utf8, valid-utf8-p, and scan-plain on SIMD ASCII runs, strict sub-slices, consecutive CJK/Arabic,
+;; and invalid/overlong/surrogate boundaries.
+(def- check-simd-utf8 () -> bool
+  (let* ((a80 (rep-u8 "0123456789abcdef" 5 (strbuf-new 80)))
+         (bad-tail (cat a80 (bytes-byte 255)))
+         (bad-mid (cat (sub a80 0 20) (bytes-byte 224) (bytes-byte 128) (bytes-byte 128) (sub a80 20 40)))
+         (bad-sur (cat "abcdefgh" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "xyz"))
+         (bad-f4 (cat "0123456789abcdef" (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)))
+         (cjk (rep-u8 "東京大阪" 16 (strbuf-new 256)))
+         (mixed "Tōkyō 東京 Cairo القاهرة Zoë 😀!")
+         (s16q "abcdefghijklmnop\"z")
+         (s21q "0123456789abcdefghijk\"z")
+         (s15u "0123456789abcde雪!")
+         (s12b "0123456789ab\\z"))
+    (and (fx= (scan/scan-utf8 a80 0 80) 80)
+         (scan/valid-utf8-p a80)
+         (fx= (scan/scan-utf8 bad-tail 0 80) 80)
+         (fx= (scan/scan-utf8 bad-tail 5 77) 77)
+         (fx= (scan/scan-utf8 bad-tail 0 81) 80)
+         (not (scan/valid-utf8-p bad-tail))
+         (fx= (scan/scan-utf8 bad-mid 0 (len bad-mid)) 20)
+         (fx= (scan/scan-utf8 bad-mid 2 35) 20)
+         (fx= (scan/scan-utf8 bad-sur 0 (len bad-sur)) 8)
+         (fx= (scan/scan-utf8 bad-f4 0 (len bad-f4)) 16)
+         (scan/valid-utf8-p cjk)
+         (fx= (scan/scan-utf8 cjk 0 (len cjk)) (len cjk))
+         (fx= (scan/scan-plain (cat cjk "\"end") 0 (fx+ (len cjk) 4)) (len cjk))
+         (scan/valid-utf8-p mixed)
+         (fx= (scan/scan-plain (cat mixed "\\n") 0 (fx+ (len mixed) 2)) (len mixed))
+         ;; Strict sub-slice scan-plain bounds: never stop on or overread byte >= hi, preserve straddling UTF-8 boundaries.
+         (fx= (scan/scan-plain s16q 0 16) 16)
+         (fx= (scan/scan-plain s16q 1 16) 16)
+         (fx= (scan/scan-plain s16q 0 15) 15)
+         (fx= (scan/scan-plain s16q 0 17) 16)
+         (fx= (scan/scan-plain s21q 0 21) 21)
+         (fx= (scan/scan-plain s21q 1 21) 21)
+         (fx= (scan/scan-plain s21q 0 22) 21)
+         (fx= (scan/scan-plain (cat a80 "\"z") 1 65) 65)
+         (fx= (scan/scan-plain s15u 0 18) 18)
+         (fx= (scan/scan-plain s15u 0 17) 15)
+         (fx= (scan/scan-plain s12b 0 12) 12)
+         (fx= (scan/scan-plain s12b 0 13) 12))))
+
 ;; Pins the scan at complete/truncated UTF-8 slice boundaries, 10,000-byte UTF-8 stack safety,
 ;; and fail-closed bounds checks on reversed, negative, OOB, and 61-bit-wrapped spans.
 (def main () -> str
@@ -23,6 +66,7 @@
         (mx 1152921504606846975)
         (mn -1152921504606846976))
     (if (and (check-bytes 0 0)
+             (check-simd-utf8)
              (fx= (scan/scan-plain "a雪😀!" 1 8) 8)
              (fx= (scan/scan-plain "a雪😀!" 1 7) 4)
              (fx= (scan/scan-utf8 long-utf8 0 (len long-utf8)) (len long-utf8))
