@@ -2632,3 +2632,56 @@
       (list 'fast-ae fast-ae-ok fast-ae-chk-x64 fast-ae-chk-a64) (list 'catch-arena-snap ce-ar-ok)
       (list 'remat remat-ok) (list 'remat-f64 remat-f64-ok) (list 'loop-coalesce loop-co-ok) (list 'csp-a64 csp-a64-ok)
       (list 'neg-caught (null (nth 0 neg-chk))) (list 'stress-x64 b-stress-x64) (list 'stress-a64 b-stress-a64))))
+
+;; Build a minimal synthetic single-block MIR function using `vid0` (plus overlapping `vid1` when non-nil) to test
+;; `xa-air-ra-max-vid` bounds validation against negative-index `i64-vec-set` wraparound and OOB allocation.
+(def- xa-air-ra-vid-bounds-case (vid0 vid1 tgt) !try
+  (xa-try
+    (lambda ()
+      (let* ((vregs (if (null vid1) (list (vec vid0 "i64" "v0"))
+                      (list (vec vid0 "i64" "v0") (vec vid1 "i64" "v1") (vec 1 "i64" "v2"))))
+             (ms (if (null vid1)
+                   (list (xa-air-ra-mk-minst "h.const" nil (list (xa-air-ra-mk-def vid0 'any)) nil 0)
+                         (xa-air-ra-mk-minst "ret" (list (xa-air-ra-mk-use vid0 'any)) nil nil 0))
+                   (list (xa-air-ra-mk-minst "h.const" nil (list (xa-air-ra-mk-def vid0 'any)) nil 0)
+                         (xa-air-ra-mk-minst "h.const" nil (list (xa-air-ra-mk-def vid1 'any)) nil 0)
+                         (xa-air-ra-mk-minst "l.add"
+                           (list (xa-air-ra-mk-use vid0 'any) (xa-air-ra-mk-use vid1 'any))
+                           (list (xa-air-ra-mk-def 1 'any)) nil 0)
+                         (xa-air-ra-mk-minst "ret" (list (xa-air-ra-mk-use 1 'any)) nil nil 0))))
+             (b0 (xa-air-ra-mk-mblk-hc 0 "b0" nil nil nil ms nil nil nil))
+             (mfn (xa-air-ra-mk-mfn "vid_bounds" vregs (list b0) nil nil nil)))
+        (xa-air-ra-allocate mfn tgt)))))
+
+;; Verify a target's linear-scan allocator accepts `vid=0` and fails closed on negative (`-1`, overlapping `-2`) and
+;; out-of-range (`16777216`) vreg IDs (plus non-fixnum IDs rejected by MIR interval building).
+(def- xa-air-ra-vid-bounds-tgt-ok-p (tgt) !try
+  (let* ((want "AIR RA: invalid vreg id in linear-scan")
+         (ok0 (xa-air-ra-vid-bounds-case 0 nil tgt))
+         (e-neg1 (xa-air-ra-vid-bounds-case -1 nil tgt))
+         (e-neg2 (xa-air-ra-vid-bounds-case 0 -2 tgt))
+         (e-str (xa-air-ra-vid-bounds-case "bad" nil tgt))
+         (e-flt (xa-air-ra-vid-bounds-case 1.5 nil tgt))
+         (e-oob (xa-air-ra-vid-bounds-case 16777216 nil tgt)))
+    (and (eq (at ok0 0) 'ok) (stringp (get (xa-air-ra-res-loc-map (at ok0 1)) 0))
+         (eq (at e-neg1 0) 'err) (equal (at e-neg1 1) want)
+         (eq (at e-neg2 0) 'err) (equal (at e-neg2 1) want)
+         (eq (at e-str 0) 'err)
+         (eq (at e-flt 0) 'err)
+         (eq (at e-oob 0) 'err) (equal (at e-oob 1) want))))
+
+;; Direct boundary check on `xa-air-ra-max-vid`: pins max-valid vid 16777215, max-vs-last tracking ([16777215, 3]),
+;; and exact OOB rejection on [3, 16777216] without allocating a 128 MiB `loc-v`.
+(def- xa-air-ra-max-vid-direct-ok-p () !try
+  (let* ((want "AIR RA: invalid vreg id in linear-scan")
+         (ok-max (xa-try (lambda () (xa-air-ra-max-vid (list (vec 16777215) (vec 3)) -1))))
+         (err-oob (xa-try (lambda () (xa-air-ra-max-vid (list (vec 3) (vec 16777216)) -1)))))
+    (and (eq (at ok-max 0) 'ok) (fx= (at ok-max 1) 16777215)
+         (eq (at err-oob 0) 'err) (equal (at err-oob 1) want))))
+
+;; Selftest entry verifying linear-scan dense `loc-v` rejects invalid/negative/huge vreg IDs on both x86-64 & AArch64.
+(def xa-air-ra-vid-bounds-selftest () !try
+  (let ((x64-ok (xa-air-ra-vid-bounds-tgt-ok-p (xa-air-ra-target-x64)))
+        (a64-ok (xa-air-ra-vid-bounds-tgt-ok-p (xa-air-ra-target-a64)))
+        (max-ok (xa-air-ra-max-vid-direct-ok-p)))
+    (list (and x64-ok a64-ok max-ok) "xa-air-ra-vid-bounds-selftest" x64-ok a64-ok max-ok)))
