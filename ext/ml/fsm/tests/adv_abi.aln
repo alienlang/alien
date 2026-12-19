@@ -1,0 +1,329 @@
+;;; ext/ml/fsm/tests/adv_abi.aln -- Pure-Alien C99 ABI bindings & test helpers for libalien_fsm.so.
+
+(module adv_abi
+  (export
+    fsm-init! fsm-make-byte-vocab fsm-free-aligned
+    fsm-compile-json fsm-compile-regex fsm-compile-ebnf
+    fsm-validate fsm-matcher-size fsm-matcher-init fsm-matcher-reset
+    fsm-fill-mask64 fsm-fill-mask32 fsm-accept-tok fsm-rollback fsm-is-term
+    fsm-verify-tree fsm-commit-path
+    alloc-aligned64 accepts-bytes? accepts-prefix-allowed-byte?
+    assert-true assert-eq-i64 assert-reject-syntax assert-reject-limit
+    assert-compiles-accepts-rejects assert-no-dead-ends str-from-bytes push-utf8-cp!)
+
+  (extern-c c-vocab-sz "alien_fsm_vocab_size_bytes" ((v i32) (tb i32)) -> i64)
+  (extern-c c-vocab-init "alien_fsm_vocab_init"
+            ((vmem int) (vcap i64) (v i32) (tb int) (tbl i32) (toff int) (eos int) (neos i32) (sp int)) -> i32)
+  (extern-c c-matcher-sz "alien_fsm_matcher_size_bytes" ((md i32)) -> i64)
+  (extern-c c-comp-json "alien_fsm_compile_json_schema"
+            ((vm int) (sp int) (sl i32) (fl i32) (gm int) (gc i64)) -> i64)
+  (extern-c c-comp-regex "alien_fsm_compile_regex"
+            ((vm int) (sp int) (sl i32) (fl i32) (gm int) (gc i64)) -> i64)
+  (extern-c c-comp-ebnf "alien_fsm_compile_ebnf"
+            ((vm int) (sp int) (sl i32) (fl i32) (gm int) (gc i64)) -> i64)
+  (extern-c c-validate "alien_fsm_validate_grammar" ((vm int) (gm int) (gc i64)) -> i32)
+  (extern-c c-m-init "alien_fsm_matcher_init" ((m int) (mc i64) (vm int) (gm int) (gc i64) (md i32)) -> i32)
+  (extern-c c-m-reset "alien_fsm_matcher_reset" ((m int)) -> i32)
+  (extern-c c-m-mask64 "alien_fsm_fill_bitmask" ((m int) (out int) (w i32)) -> i32)
+  (extern-c c-m-mask32 "alien_fsm_fill_bitmask_u32" ((m int) (out int) (w i32)) -> i32)
+  (extern-c c-m-acc "alien_fsm_accept_token" ((m int) (tid i32)) -> i32)
+  (extern-c c-m-roll "alien_fsm_rollback" ((m int) (n i32)) -> i32)
+  (extern-c c-m-term "alien_fsm_is_terminated" ((m int)) -> i32)
+  (extern-c c-m-vtree "alien_fsm_verify_draft_tree"
+            ((m int) (nn i32) (par int) (dr int) (em i32) (ol int) (om int) (omw i64)) -> i32)
+  (extern-c c-m-commit "alien_fsm_commit_tree_path" ((m int) (pt int) (pl i32)) -> i32)
+
+  ;; Abort with diagnostic message if `ok` is nil.
+  (def assert-true ((ok bool) (msg str)) -> i64 !io
+    (if ok 0 (error (cat "FSM ADV FAIL: " msg))))
+
+  ;; Abort if `got != want`.
+  (def assert-eq-i64 ((label str) (got i64) (want i64)) -> i64 !io
+    (if (fx= got want)
+      0
+      (error (cat "FSM ADV FAIL [" label "]: got=" (str got) " want=" (str want)))))
+
+  ;; No-op initializer: libalien_fsm.so auto-initializes via ELF .init_array on load.
+  (def fsm-init! () -> i64 0)
+
+  ;; Allocate a 64-byte aligned buffer, returning (raw-ptr . (aligned-ptr . raw-sz)).
+  (def alloc-aligned64 ((nbytes i64)) -> (pair int (pair int i64)) !ffi
+    (let* ((rsz (fx+ nbytes 64))
+           (raw (ffi-alloc-buf rsz))
+           (rem (fxand raw 63))
+           (pad (if (fx= rem 0) 0 (fx- 64 rem)))
+           (ap (ffi-ptr-add raw pad)))
+      (ffi-zeroize! ap nbytes)
+      (cons raw (cons ap rsz))))
+
+  ;; Free an aligned buffer triple returned by `alloc-aligned64`.
+  (def fsm-free-aligned ((buf (pair int (pair int i64)))) -> i64 !ffi
+    (progn (ffi-free-buf (car buf) (cdr (cdr buf))) 0))
+
+  ;; Populate 256 single-byte tokens + token 256 "<eos>".
+  (def- fill-byte-toks ((tb int) (toff int) (i i64)) -> i64 !ffi
+    (if (fx>= i 256)
+      (progn
+        (ffi-write-bytes (ffi-ptr-add tb 256) 5 "<eos>")
+        (ffi-write-i32 toff (fxshl 256 2) 256)
+        (ffi-write-i32 toff (fxshl 257 2) 261)
+        0)
+      (progn
+        (ffi-write-u8 tb i i)
+        (ffi-write-i32 toff (fxshl i 2) i)
+        (fill-byte-toks tb toff (fx+ i 1)))))
+
+  ;; Build a 257-token byte vocabulary (tokens 0..255 = single bytes, token 256 = EOS).
+  (def fsm-make-byte-vocab () -> (pair int (pair int i64)) (!io !ffi)
+    (let* ((vsz (c-vocab-sz 257 261))
+           (vbuf (alloc-aligned64 vsz))
+           (vp (car (cdr vbuf)))
+           (tb (ffi-alloc-buf 320))
+           (toff (ffi-alloc-buf (fxshl 258 2)))
+           (eos (ffi-alloc-buf 16))
+           (sp (ffi-alloc-buf 320)))
+      (ffi-zeroize! sp 320)
+      (fill-byte-toks tb toff 0)
+      (ffi-write-i32 eos 0 256)
+      (let ((rc (c-vocab-init vp vsz 257 tb 261 toff eos 1 sp)))
+        (ffi-free-buf tb 320)
+        (ffi-free-buf toff (fxshl 258 2))
+        (ffi-free-buf eos 16)
+        (ffi-free-buf sp 320)
+        (assert-eq-i64 "vocab_init" rc 0)
+        ;; Pin VH_TOTAL_BYTES <= vsz, exact tight section offsets, and trie root subtree span == nnorm!
+        (let* ((tot-used (ffi-read-i64-fx vp 16))
+               (nn (ffi-read-i64-fx vp 48))
+               (ne (ffi-read-i64-fx vp 56))
+               (nnorm (ffi-read-i64-fx vp 64))
+               (off-neoff (ffi-read-i64-fx vp 120))
+               (off-necnt (ffi-read-i64-fx vp 128))
+               (off-eb (ffi-read-i64-fx vp 136))
+               (off-ec (ffi-read-i64-fx vp 144))
+               (off-subb (ffi-read-i64-fx vp 152))
+               (off-sube (ffi-read-i64-fx vp 160))
+               (off-cmask (ffi-read-i64-fx vp 168))
+               (root-end (ffi-read-i32 vp off-sube)))
+          (assert-true (fx<= tot-used vsz) "vocab tot-used exceeds vcap")
+          (assert-eq-i64 "vocab off-necnt" (fx- off-necnt off-neoff) (fxand (fx+ (fxshl nn 2) 7) -8))
+          (assert-eq-i64 "vocab off-eb" (fx- off-eb off-necnt) (fxand (fx+ (fxshl nn 2) 7) -8))
+          (assert-eq-i64 "vocab off-subb" (fx- off-subb off-ec) (fxand (fx+ (fxshl ne 2) 7) -8))
+          (assert-eq-i64 "vocab off-sube" (fx- off-sube off-subb) (fxand (fx+ (fxshl nn 2) 7) -8))
+          (assert-eq-i64 "vocab off-cmask" (fx- off-cmask off-sube) (fxand (fx+ (fxshl nn 2) 7) -8))
+          (assert-eq-i64 "vocab root-sube" root-end nnorm))
+        vbuf)))
+
+  ;; Compile grammar of kind (0=json, 1=regex, 2=ebnf); returns (rc . aligned-gbuf).
+  (def- compile-kind ((vp int) (kind i64) (src str) (flags i64)) -> (pair i64 (pair int (pair int i64))) !ffi
+    (let* ((slen (len src))
+           (bsz (if (fx> slen 0) slen 1))
+           (sbuf (ffi-alloc-buf bsz))
+           (_w (if (fx> slen 0) (ffi-write-bytes sbuf slen src) 0))
+           (req (cond
+                  ((fx= kind 0) (c-comp-json vp sbuf slen flags 0 0))
+                  ((fx= kind 1) (c-comp-regex vp sbuf slen flags 0 0))
+                  (t (c-comp-ebnf vp sbuf slen flags 0 0)))))
+      (if (fx< req 0)
+        (progn (ffi-free-buf sbuf bsz) (cons req (cons 0 (cons 0 0))))
+        (let* ((gbuf (alloc-aligned64 req))
+               (gp (car (cdr gbuf)))
+               (rc (cond
+                     ((fx= kind 0) (c-comp-json vp sbuf slen flags gp req))
+                     ((fx= kind 1) (c-comp-regex vp sbuf slen flags gp req))
+                     (t (c-comp-ebnf vp sbuf slen flags gp req)))))
+          (ffi-free-buf sbuf bsz)
+          (if (fx< rc 0)
+            (progn (fsm-free-aligned gbuf) (cons rc (cons 0 (cons 0 0))))
+            (cons rc gbuf))))))
+
+  ;; Compile JSON Schema grammar; returns (rc . aligned-gbuf).
+  (def fsm-compile-json ((vp int) (src str) (flags i64)) -> (pair i64 (pair int (pair int i64))) !ffi
+    (compile-kind vp 0 src flags))
+
+  ;; Compile standalone regex grammar; returns (rc . aligned-gbuf).
+  (def fsm-compile-regex ((vp int) (src str) (flags i64)) -> (pair i64 (pair int (pair int i64))) !ffi
+    (compile-kind vp 1 src flags))
+
+  ;; Compile EBNF grammar; returns (rc . aligned-gbuf).
+  (def fsm-compile-ebnf ((vp int) (src str) (flags i64)) -> (pair i64 (pair int (pair int i64))) !ffi
+    (compile-kind vp 2 src flags))
+
+  ;; Thin wrappers for matcher & validator C ABI.
+  (def fsm-validate ((vp int) (gp int) (gsz i64)) -> i64 !ffi (c-validate vp gp gsz))
+  (def fsm-matcher-size ((md i64)) -> i64 !ffi (c-matcher-sz md))
+  (def fsm-matcher-init ((m int) (mc i64) (vp int) (gp int) (gsz i64) (md i64)) -> i64 !ffi
+    (c-m-init m mc vp gp gsz md))
+  (def fsm-matcher-reset ((m int)) -> i64 !ffi (c-m-reset m))
+  (def fsm-fill-mask64 ((m int) (out int) (w i64)) -> i64 !ffi (c-m-mask64 m out w))
+  (def fsm-fill-mask32 ((m int) (out int) (w i64)) -> i64 !ffi (c-m-mask32 m out w))
+  (def fsm-accept-tok ((m int) (tid i64)) -> i64 !ffi (c-m-acc m tid))
+  (def fsm-rollback ((m int) (n i64)) -> i64 !ffi (c-m-roll m n))
+  (def fsm-is-term ((m int)) -> i64 !ffi (c-m-term m))
+  (def fsm-verify-tree ((m int) (nn i64) (par int) (dr int) (em i64) (ol int) (om int) (omw i64)) -> i64 !ffi
+    (c-m-vtree m nn par dr em ol om omw))
+  (def fsm-commit-path ((m int) (pt int) (pl i64)) -> i64 !ffi (c-m-commit m pt pl))
+
+  ;; Feed bytes `bs[i..n)` into matcher `m`, verifying bitmask & accept parity at every step.
+  (def- feed-bytes-loop ((m int) (mask int) (bs str) (i i64) (n i64)) -> bool !ffi
+    (if (fx>= i n)
+      t
+      (let* ((bv (byte bs i))
+             (mrc (c-m-mask64 m mask 5)))
+        (if (not (fx= mrc 0))
+          nil
+          (let* ((bval (ffi-read-u8 mask (fxshr bv 3)))
+                 (bit (fxand (fxshr bval (fxand bv 7)) 1)))
+            (cond
+              ((not (fx= bit 1)) nil)
+              ((fx= (c-m-acc m bv) 0) (feed-bytes-loop m mask bs (fx+ i 1) n))
+              (t nil)))))))
+
+  ;; True iff compiled grammar `(gp, gsz)` accepts exact byte string `bs` followed by EOS (256).
+  (def accepts-bytes? ((vp int) (gp int) (gsz i64) (bs str)) -> bool !ffi
+    (let* ((msz (c-matcher-sz 64))
+           (mbuf (alloc-aligned64 msz))
+           (mp (car (cdr mbuf)))
+           (mask (ffi-alloc-buf 64))
+           (irc (c-m-init mp msz vp gp gsz 64)))
+      (if (not (fx= irc 0))
+        (progn (ffi-free-buf mask 64) (fsm-free-aligned mbuf) nil)
+        (let ((ok (if (feed-bytes-loop mp mask bs 0 (len bs))
+                    (and (fx= (c-m-mask64 mp mask 5) 0)
+                         (fx= (fxand (ffi-read-u8 mask 32) 1) 1)
+                         (fx= (c-m-acc mp 256) 0)
+                         (fx= (c-m-term mp) 1))
+                    nil)))
+          (ffi-free-buf mask 64)
+          (fsm-free-aligned mbuf)
+          ok))))
+
+  ;; True iff after feeding `prefix`, byte `next-b` is allowed in the bitmask.
+  (def accepts-prefix-allowed-byte? ((vp int) (gp int) (gsz i64) (prefix str) (next-b i64)) -> bool !ffi
+    (let* ((msz (c-matcher-sz 64))
+           (mbuf (alloc-aligned64 msz))
+           (mp (car (cdr mbuf)))
+           (mask (ffi-alloc-buf 64))
+           (irc (c-m-init mp msz vp gp gsz 64)))
+      (if (not (fx= irc 0))
+        (progn (ffi-free-buf mask 64) (fsm-free-aligned mbuf) nil)
+        (let ((ok (if (and (feed-bytes-loop mp mask prefix 0 (len prefix))
+                           (fx= (c-m-mask64 mp mask 5) 0))
+                    (let ((bval (ffi-read-u8 mask (fxshr next-b 3))))
+                      (fx= (fxand (fxshr bval (fxand next-b 7)) 1) 1))
+                    nil)))
+          (ffi-free-buf mask 64)
+          (fsm-free-aligned mbuf)
+          ok))))
+
+  ;; Assert grammar fails to compile with ERR_SYNTAX (-4).
+  (def assert-reject-syntax ((vp int) (kind i64) (src str) (flags i64) (label str)) -> i64 (!io !ffi)
+    (let ((r (compile-kind vp kind src flags)))
+      (if (fx> (car r) 0) (fsm-free-aligned (cdr r)) 0)
+      (assert-eq-i64 label (car r) -4)))
+
+  ;; Assert grammar fails to compile with ERR_LIMIT (-6).
+  (def assert-reject-limit ((vp int) (kind i64) (src str) (flags i64) (label str)) -> i64 (!io !ffi)
+    (let ((r (compile-kind vp kind src flags)))
+      (if (fx> (car r) 0) (fsm-free-aligned (cdr r)) 0)
+      (assert-eq-i64 label (car r) -6)))
+
+  ;; Check every string in `xs` is accepted (if `want` is t) or rejected (if `want` is nil).
+  (def- check-str-list ((vp int) (gp int) (gsz i64) (xs (list str)) (want bool) (label str)) -> i64 (!io !ffi)
+    (if (null xs)
+      0
+      (let* ((s (car xs))
+             (got (accepts-bytes? vp gp gsz s)))
+        (assert-true (eq got want)
+                     (cat label (if want " rejected valid: " " accepted invalid: ") s))
+        (check-str-list vp gp gsz (cdr xs) want label))))
+
+  ;; Compile grammar, verify `good` are all accepted and `bad` are all rejected, and free grammar buffer.
+  (def assert-compiles-accepts-rejects ((vp int) (kind i64) (src str) (flags i64)
+                                        (good (list str)) (bad (list str)) (label str)) -> i64 (!io !ffi)
+    (let ((r (compile-kind vp kind src flags)))
+      (assert-true (fx> (car r) 0) (cat label " failed to compile, rc=" (str (car r))))
+      (let ((gp (car (cdr (cdr r))))
+            (gsz (car r)))
+        (check-str-list vp gp gsz good t label)
+        (check-str-list vp gp gsz bad nil label)
+        (fsm-free-aligned (cdr r))
+        0)))
+
+  ;; Test whether byte `bv` (0..255) is allowed in 64-byte bitmask `mask`.
+  (def- mask-byte-allowed? ((mask int) (bv i64)) -> bool !ffi
+    (fx= (fxand (fxshr (ffi-read-u8 mask (fxshr bv 3)) (fxand bv 7)) 1) 1))
+
+  ;; Bounded DFS over run-boundary allowed bytes asserting 0 empty bitmasks (dead ends).
+  (def- walk-mask-bytes ((mp int) (masks int) (mask int) (bv i64) (depth i64) (rem i64) (label str)) -> i64 (!io !ffi)
+    (cond
+      ((or (fx>= bv 256) (fx<= rem 0)) rem)
+      ((mask-byte-allowed? mask bv)
+       (let* ((run-start (or (fx= bv 0) (not (mask-byte-allowed? mask (fx- bv 1)))))
+              (run-end (or (fx= bv 255) (not (mask-byte-allowed? mask (fx+ bv 1))))))
+         (if (or run-start run-end)
+           (progn
+             (assert-eq-i64 (cat label " accept-allowed") (c-m-acc mp bv) 0)
+             (let ((rem1 (walk-mask-node mp masks (fx- depth 1) (fx- rem 1) label)))
+               (assert-eq-i64 (cat label " rollback") (c-m-roll mp 1) 0)
+               (walk-mask-bytes mp masks mask (fx+ bv 1) depth rem1 label)))
+           (walk-mask-bytes mp masks mask (fx+ bv 1) depth rem label))))
+      (t (walk-mask-bytes mp masks mask (fx+ bv 1) depth rem label))))
+
+  ;; Assert current matcher state has a non-empty bitmask (rc == 0) and recurse while `depth > 0`.
+  (def- walk-mask-node ((mp int) (masks int) (depth i64) (rem i64) (label str)) -> i64 (!io !ffi)
+    (let* ((mask (ffi-ptr-add masks (fxshl depth 6)))
+           (mrc (c-m-mask64 mp mask 5)))
+      (assert-eq-i64 (cat label " non-empty-mask") mrc 0)
+      (if (fx> depth 0)
+        (walk-mask-bytes mp masks mask 0 depth rem label)
+        rem)))
+
+  ;; Compile grammar, assert it validates, and verify 0 empty masks within bounded DFS.
+  (def assert-no-dead-ends ((vp int) (kind i64) (src str) (flags i64)
+                            (max-depth i64) (max-nodes i64) (label str)) -> i64 (!io !ffi)
+    (let ((r (compile-kind vp kind src flags)))
+      (assert-true (fx> (car r) 0) (cat label " failed to compile, rc=" (str (car r))))
+      (let* ((gsz (car r))
+             (gp (car (cdr (cdr r))))
+             (msz (c-matcher-sz 64))
+             (mbuf (alloc-aligned64 msz))
+             (mp (car (cdr mbuf)))
+             (masks-sz (fxshl (fx+ max-depth 1) 6))
+             (masks-buf (alloc-aligned64 masks-sz))
+             (masks (car (cdr masks-buf))))
+        (assert-eq-i64 (cat label " validate") (c-validate vp gp gsz) 0)
+        (assert-eq-i64 (cat label " matcher-init") (c-m-init mp msz vp gp gsz 64) 0)
+        (walk-mask-node mp masks max-depth max-nodes label)
+        (fsm-free-aligned masks-buf)
+        (fsm-free-aligned mbuf)
+        (fsm-free-aligned (cdr r))
+        0)))
+
+  ;; Build a raw byte string from a list of byte values `0..255`.
+  (def- push-bytes-loop ((bs (list i64)) (sb !strbuf)) -> str
+    (if (null bs)
+      (strbuf-to-str sb)
+      (push-bytes-loop (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+  (def str-from-bytes ((bs (list i64))) -> str
+    (push-bytes-loop bs (strbuf-new 16)))
+
+  ;; Append RFC 3629 UTF-8 encoding of Unicode scalar `cp` to `sb`.
+  (def push-utf8-cp! ((sb !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((fx< cp 128) (strbuf-push-byte! sb cp))
+      ((fx< cp 2048)
+       (strbuf-push-byte! (strbuf-push-byte! sb (fxor 192 (fxshr cp 6)))
+                          (fxor 128 (fxand cp 63))))
+      ((fx< cp 65536)
+       (strbuf-push-byte!
+         (strbuf-push-byte! (strbuf-push-byte! sb (fxor 224 (fxshr cp 12)))
+                            (fxor 128 (fxand (fxshr cp 6) 63)))
+         (fxor 128 (fxand cp 63))))
+      (t
+       (strbuf-push-byte!
+         (strbuf-push-byte!
+           (strbuf-push-byte! (strbuf-push-byte! sb (fxor 240 (fxshr cp 18)))
+                              (fxor 128 (fxand (fxshr cp 12) 63)))
+           (fxor 128 (fxand (fxshr cp 6) 63)))
+         (fxor 128 (fxand cp 63)))))))

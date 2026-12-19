@@ -1,17 +1,32 @@
-;;; src/fsm_ebnf.aln -- 100% Pure-Alien GBNF / EBNF -> DPDA Compiler
+;;; src/fsm_ebnf.aln -- 100% Pure-Alien GBNF / EBNF -> Thompson NFA -> Subset DFA -> DPDA Compiler
 ;;; Supports unambiguous LL(1)/DPDA EBNF grammars (SQL SELECT/WHERE/JOIN/ORDER BY/LIMIT,
 ;;; GraphQL, recursive arithmetic/JSON expressions):
 ;;;   rule ::= alt1 | alt2
 ;;;   items: "literal", [a-z0-9_], nonterminal, (group), item*, item+, item?
-;;; Automatically wraps the entry rule under synthetic non-callable `rule 0`, computes FIRST(r)
-;;; via fixed point, rejects SHIFT/PUSH/POP conflicts and left recursion with -4.
+;;; Compiles every rule body via Thompson NFA + Rabin-Scott subset construction over
+;;; bytes (0..255) and CALL(target_rule) edges so consecutive stars, optionals, character
+;;; classes, and shared literal prefixes are determinized 100% soundly. Automatically wraps
+;;; the entry rule under synthetic non-callable `rule 0`, computes FIRST(r) via fixed point,
+;;; and rejects nullable callable rules, empty-language rules, SHIFT/PUSH/POP conflicts,
+;;; and left recursion fail-closed with -4.
 
 (module fsm_ebnf
   (import fsm_layout :as L)
   (import fsm_dpda :as D)
   (export compile-ebnf-grammar)
 
+  ;; Maximum number of cross-rule CALL edges per grammar.
   (def- MAX_CALLS () -> i64 4096)
+  ;; Maximum Thompson NFA nodes per rule.
+  (def- MAX_ENFA () -> i64 8192)
+  ;; Number of 32-bit words in an NFA state bitset (256 * 32 = 8192 bits).
+  (def- ENFA_WORDS () -> i64 256)
+  ;; Byte size of one flat NFA node record (kind, out1, out2, 32-byte bitmap).
+  (def- ENFA_NODE_SZ () -> i64 48)
+  ;; Open-addressed DFA state hash table size (power of 2, >= 2 * MAX_DFA_STATES).
+  (def- EHTAB_CAP () -> i64 8192)
+  ;; Maximum distinct CALL targets emitted from a single DFA state.
+  (def- MAX_STATE_CALLS () -> i64 256)
 
   ;; AST for EBNF expressions
   (data EExpr
@@ -31,21 +46,26 @@
   ;; ---------------------------------------------------------------------------
   ;; EBNF Lexer / Parser (GBNF style `name ::= expr`, `#` comments)
   ;; ---------------------------------------------------------------------------
+
+  ;; True if ASCII byte `c` is a valid EBNF identifier character.
   (def- is-ident-ch? ((c i64)) -> bool
     (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
         (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 45)))
 
+  ;; Advance past horizontal whitespace (space, tab, CR).
   (def- skip-hws ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) i
       (let ((c (byte s i)))
         (if (or (fx= c 32) (fx= c 9) (fx= c 13)) (skip-hws s (fx+ i 1) n) i))))
 
+  ;; Advance past `#` comment through the next newline.
   (def- skip-to-eol ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) i)
       ((fx= (byte s i) 10) (fx+ i 1))
       (t (skip-to-eol s (fx+ i 1) n))))
 
+  ;; Advance past whitespace and `#` line comments.
   (def- skip-all-ws ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) i
       (let ((c (byte s i)))
@@ -54,63 +74,112 @@
           ((fx= c 35) (skip-all-ws s (skip-to-eol s i n) n))
           (t i)))))
 
+  ;; Scan maximal identifier token starting at `i`.
   (def- scan-ident ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) i)
       ((is-ident-ch? (byte s i)) (scan-ident s (fx+ i 1) n))
       (t i)))
 
-  (def- parse-lit-loop ((s str) (i i64) (n i64) (acc str)) -> ERes
+  ;; Validate one RFC 3629 multi-byte UTF-8 sequence starting at `i` (lead >= 128); returns byte length (2..4) or -1.
+  (def- valid-utf8-len ((s str) (i i64) (n i64)) -> i64
+    (let ((b0 (byte s i)))
+      (cond
+        ((and (fx>= b0 194) (fx<= b0 223))
+         (if (fx>= (fx+ i 1) n) -1
+           (let ((b1 (byte s (fx+ i 1))))
+             (if (and (fx>= b1 128) (fx<= b1 191)) 2 -1))))
+        ((and (fx>= b0 224) (fx<= b0 239))
+         (if (fx>= (fx+ i 2) n) -1
+           (let* ((b1 (byte s (fx+ i 1)))
+                  (b2 (byte s (fx+ i 2)))
+                  (b1-ok (cond
+                           ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191)))
+                           ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159)))
+                           (t (and (fx>= b1 128) (fx<= b1 191))))))
+             (if (and b1-ok (fx>= b2 128) (fx<= b2 191)) 3 -1))))
+        ((and (fx>= b0 240) (fx<= b0 244))
+         (if (fx>= (fx+ i 3) n) -1
+           (let* ((b1 (byte s (fx+ i 1)))
+                  (b2 (byte s (fx+ i 2)))
+                  (b3 (byte s (fx+ i 3)))
+                  (b1-ok (cond
+                           ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191)))
+                           ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
+                           (t (and (fx>= b1 128) (fx<= b1 191))))))
+             (if (and b1-ok (fx>= b2 128) (fx<= b2 191) (fx>= b3 128) (fx<= b3 191)) 4 -1))))
+        (t -1))))
+
+  ;; Parse double-quoted EBNF string literal into an O(n) strbuf (validates RFC 3629 UTF-8 fail-closed).
+  (def- parse-lit-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> ERes
     (if (fx>= i n) (make-eres (EErr) i)
       (let ((c (byte s i)))
         (cond
-          ((fx= c 34) (make-eres (ELit acc) (fx+ i 1)))
+          ((fx= c 34) (make-eres (ELit (strbuf-to-str sb)) (fx+ i 1)))
           ((fx= c 92)
            (if (fx>= (fx+ i 1) n) (make-eres (EErr) i)
              (let ((e (byte s (fx+ i 1))))
                (cond
-                 ((fx= e 34) (parse-lit-loop s (fx+ i 2) n (cat acc "\"")))
-                 ((fx= e 92) (parse-lit-loop s (fx+ i 2) n (cat acc "\\")))
-                 ((fx= e 110) (parse-lit-loop s (fx+ i 2) n (cat acc "\n")))
-                 ((fx= e 114) (parse-lit-loop s (fx+ i 2) n (cat acc "\r")))
-                 ((fx= e 116) (parse-lit-loop s (fx+ i 2) n (cat acc "\t")))
+                 ((fx= e 34) (parse-lit-loop s (fx+ i 2) n (strbuf-push-byte! sb 34)))
+                 ((fx= e 92) (parse-lit-loop s (fx+ i 2) n (strbuf-push-byte! sb 92)))
+                 ((fx= e 110) (parse-lit-loop s (fx+ i 2) n (strbuf-push-byte! sb 10)))
+                 ((fx= e 114) (parse-lit-loop s (fx+ i 2) n (strbuf-push-byte! sb 13)))
+                 ((fx= e 116) (parse-lit-loop s (fx+ i 2) n (strbuf-push-byte! sb 9)))
                  (t (make-eres (EErr) i))))))
-          (t (parse-lit-loop s (fx+ i 1) n (cat acc (sub s i (fx+ i 1)))))))))
+          ((fx>= c 128)
+           (let ((ulen (valid-utf8-len s i n)))
+             (if (fx< ulen 0)
+               (make-eres (EErr) i)
+               (parse-lit-loop s (fx+ i ulen) n (strbuf-push-str! sb (sub s i (fx+ i ulen)))))))
+          (t (parse-lit-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))))))
 
+  ;; Parse bracketed ASCII EBNF character class `[...]` (rejects non-ASCII bytes and reversed ranges fail-closed).
   (def- parse-cls-loop ((s str) (i i64) (n i64) (neg bool) (los (list i64)) (his (list i64)) (first bool)) -> ERes
-    (if (fx>= i n) (make-eres (EErr) i)
+    (if (fx>= i n)
+      (make-eres (EErr) i)
       (let ((c (byte s i)))
-        (if (and (fx= c 93) (not first))
-          (make-eres (ECls neg (apply vec (reverse los)) (apply vec (reverse his))) (fx+ i 1))
-          (let* ((p0 (if (and (fx= c 92) (fx< (fx+ i 1) n))
-                       (let ((e (byte s (fx+ i 1))))
-                         (cond ((fx= e 110) 10) ((fx= e 114) 13) ((fx= e 116) 9) (t e)))
-                       c))
-                 (i1 (if (fx= c 92) (fx+ i 2) (fx+ i 1))))
-            (if (and (fx< (fx+ i1 1) n) (fx= (byte s i1) 45) (not (fx= (byte s (fx+ i1 1)) 93)))
-              (let* ((c2 (byte s (fx+ i1 1)))
-                     (p1 (if (and (fx= c2 92) (fx< (fx+ i1 2) n))
-                           (let ((e2 (byte s (fx+ i1 2))))
-                             (cond ((fx= e2 110) 10) ((fx= e2 114) 13) ((fx= e2 116) 9) (t e2)))
-                           c2))
-                     (i2 (if (fx= c2 92) (fx+ i1 3) (fx+ i1 2))))
-                (parse-cls-loop s i2 n neg (cons p0 los) (cons p1 his) nil))
-              (parse-cls-loop s i1 n neg (cons p0 los) (cons p0 his) nil)))))))
+        (cond
+          ((and (fx= c 93) (not first))
+           (make-eres (ECls neg (apply vec (reverse los)) (apply vec (reverse his))) (fx+ i 1)))
+          ((and (fx= c 92) (fx>= (fx+ i 1) n)) (make-eres (EErr) i))
+          ((fx>= c 128) (make-eres (EErr) i))
+          (t
+           (let* ((p0 (if (fx= c 92)
+                        (let ((e (byte s (fx+ i 1))))
+                          (cond ((fx= e 110) 10) ((fx= e 114) 13) ((fx= e 116) 9) (t e)))
+                        c))
+                  (i1 (if (fx= c 92) (fx+ i 2) (fx+ i 1))))
+             (cond
+               ((fx>= p0 128) (make-eres (EErr) i))
+               ((and (fx< (fx+ i1 1) n) (fx= (byte s i1) 45) (not (fx= (byte s (fx+ i1 1)) 93)))
+                (let ((c2 (byte s (fx+ i1 1))))
+                  (if (or (fx>= c2 128) (and (fx= c2 92) (fx>= (fx+ i1 2) n)))
+                    (make-eres (EErr) i1)
+                    (let* ((p1 (if (fx= c2 92)
+                                 (let ((e2 (byte s (fx+ i1 2))))
+                                   (cond ((fx= e2 110) 10) ((fx= e2 114) 13) ((fx= e2 116) 9) (t e2)))
+                                 c2))
+                           (i2 (if (fx= c2 92) (fx+ i1 3) (fx+ i1 2))))
+                      (if (or (fx>= p1 128) (fx< p1 p0))
+                        (make-eres (EErr) i2)
+                        (parse-cls-loop s i2 n neg (cons p0 los) (cons p1 his) nil))))))
+               (t (parse-cls-loop s i1 n neg (cons p0 los) (cons p0 his) nil)))))))))
 
-  ;; Check if identifier at `pos` is followed by `::=` (meaning start of next rule!)
+  ;; Check if identifier at `pos` is followed by `::=` (meaning start of next rule).
   (def- starts-new-rule? ((s str) (i i64) (n i64)) -> bool
     (let* ((j (skip-all-ws s i n))
            (k (scan-ident s j n))
            (m (skip-hws s k n)))
-      (and (fx> k j) (fx<= (fx+ m 3) n)  (equal (sub s m (fx+ m 3)) "::="))))
+      (and (fx> k j) (fx<= (fx+ m 3) n) (equal (sub s m (fx+ m 3)) "::="))))
 
+  ;; Parse one EBNF atom: literal, character class, parenthesized group, or nonterminal ref.
   (def- parse-eatom ((s str) (i i64) (n i64) (depth i64)) -> ERes
     (let ((j (skip-hws s i n)))
       (if (or (fx>= j n) (fx> depth 48))
         (make-eres (EErr) j)
         (let ((c (byte s j)))
           (cond
-            ((fx= c 34) (parse-lit-loop s (fx+ j 1) n ""))
+            ((fx= c 34) (parse-lit-loop s (fx+ j 1) n (strbuf-new 32)))
             ((fx= c 91)
              (if (and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 94))
                (parse-cls-loop s (fx+ j 2) n t nil nil t)
@@ -128,6 +197,7 @@
                (make-eres (ERef (sub s j k)) k)))
             (t (make-eres (EErr) j)))))))
 
+  ;; Parse one atom plus optional postfix quantifier (`*`, `+`, `?`).
   (def- parse-epiece ((s str) (i i64) (n i64) (depth i64)) -> ERes
     (let* ((r0 (parse-eatom s i n depth))
            (ex (eres-expr r0))
@@ -142,6 +212,7 @@
                  ((fx= q 63) (make-eres (EOpt ex) (fx+ p 1)))
                  (t r0))))))))
 
+  ;; Parse a concatenation sequence of EBNF pieces.
   (def- parse-eseq-loop ((s str) (i i64) (n i64) (depth i64) (acc (list EExpr))) -> ERes
     (let ((j (skip-hws s i n)))
       (if (or (fx>= j n) (fx= (byte s j) 10) (fx= (byte s j) 35) (fx= (byte s j) 124) (fx= (byte s j) 41))
@@ -154,6 +225,7 @@
             ((EErr) p)
             (ex (parse-eseq-loop s (eres-pos p) n depth (cons ex acc))))))))
 
+  ;; Parse remaining `| alt` branches in an alternation expression.
   (def- parse-ealt-loop ((s str) (i i64) (n i64) (depth i64) (acc (list EExpr))) -> ERes
     (let* ((j (skip-hws s i n))
            (j2 (if (and (fx< j n) (fx= (byte s j) 10) (not (starts-new-rule? s (fx+ j 1) n)))
@@ -168,19 +240,21 @@
         ((null (cdr acc)) (make-eres (car acc) j))
         (t (make-eres (EAlt (apply vec (reverse acc))) j)))))
 
+  ;; Parse an alternation expression `seq1 | seq2 | ...`.
   (def- parse-ealt ((s str) (i i64) (n i64) (depth i64)) -> ERes
     (let ((r0 (parse-eseq-loop s (skip-all-ws s i n) n depth nil)))
       (match (eres-expr r0)
         ((EErr) r0)
         (ex (parse-ealt-loop s (eres-pos r0) n depth (list ex))))))
 
+  ;; Parse all top-level `name ::= expr` rules in source order.
   (def- parse-rules-loop ((s str) (i i64) (n i64) (acc (list ERule))) -> (pair bool (vec ERule))
     (let ((j (skip-all-ws s i n)))
       (if (fx>= j n)
         (cons (not (null acc)) (apply vec (reverse acc)))
         (let* ((k (scan-ident s j n))
                (m (skip-hws s k n)))
-          (if (or (fx<= k j) (fx> (fx+ m 3) n) (not  (equal (sub s m (fx+ m 3)) "::=")))
+          (if (or (fx<= k j) (fx> (fx+ m 3) n) (not (equal (sub s m (fx+ m 3)) "::=")))
             (cons nil (vec))
             (let* ((rname (sub s j k))
                    (body-r (parse-ealt s (fx+ m 3) n 0)))
@@ -189,14 +263,197 @@
                 (ex (parse-rules-loop s (eres-pos body-r) n (cons (make-erule rname ex) acc))))))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Compile EBNF Rules -> DPDA (Deterministic Byte-Level Sub-Rule DFAs + ACT_PUSH)
+  ;; Per-Rule Thompson NFA Construction over Bytes (0..255) + CALL(target_rule)
   ;; ---------------------------------------------------------------------------
-  (struct ECtx (b int) (calls int) (mdata int) (rmap (map str i64)))
+  ;; NFA scratch header (64B at `nctx`):
+  ;; +0: i64 n_states
+  ;; +8: i64 err
+  ;; +16: int nodes_ptr
 
+  ;; Record first error code in NFA context and return -1 sentinel.
+  (def- enfa-set-err ((nctx int) (e i64)) -> i64 !ffi
+    (if (fx= (ffi-read-i64-fx nctx 8) 0) (ffi-write-i64 nctx 8 e) 0)
+    -1)
+
+  ;; Allocate and zero-initialize one Thompson NFA node.
+  (def- enfa-new-node ((nctx int) (kind i64) (o1 i64) (o2 i64)) -> i64 !ffi
+    (let ((n (ffi-read-i64-fx nctx 0)))
+      (if (fx>= n (MAX_ENFA))
+        (enfa-set-err nctx (L/ERR_LIMIT))
+        (let* ((nodes (ffi-read-i64 nctx 16))
+               (off (fx* n (ENFA_NODE_SZ))))
+          (ffi-zeroize! (ffi-ptr-add nodes off) (ENFA_NODE_SZ))
+          (ffi-write-i32 nodes off kind)
+          (ffi-write-i32 nodes (fx+ off 4) o1)
+          (ffi-write-i32 nodes (fx+ off 8) o2)
+          (ffi-write-i64 nctx 0 (fx+ n 1))
+          n))))
+
+  ;; Set bit `bv` in a BYTE_CLASS NFA node's 256-bit acceptance bitmap.
+  (def- enfa-bm-set! ((nctx int) (sid i64) (bv i64)) -> i64 !ffi
+    (let* ((nodes (ffi-read-i64 nctx 16))
+           (bm (ffi-ptr-add nodes (fx+ (fx* sid (ENFA_NODE_SZ)) 12)))
+           (byte-idx (fxshr bv 3))
+           (bit (fxand bv 7))
+           (old (ffi-read-u8 bm byte-idx)))
+      (ffi-write-u8 bm byte-idx (fxor old (fxshl 1 bit)))
+      0))
+
+  ;; Test bit `bv` in a BYTE_CLASS NFA node's 256-bit acceptance bitmap.
+  (def- enfa-bm-test ((nodes int) (sid i64) (bv i64)) -> i64 !ffi
+    (let* ((bm (ffi-ptr-add nodes (fx+ (fx* sid (ENFA_NODE_SZ)) 12)))
+           (byte-idx (fxshr bv 3))
+           (bit (fxand bv 7)))
+      (fxand (fxshr (ffi-read-u8 bm byte-idx) bit) 1)))
+
+  ;; Pack `(start << 16) | end` NFA fragment handle.
+  (def- epack-frag ((st i64) (en i64)) -> i64 (fxor (fxshl st 16) (fxand en 65535)))
+  ;; Unpack NFA fragment start state.
+  (def- efrag-start ((f i64)) -> i64 (fxshr f 16))
+  ;; Unpack NFA fragment end state.
+  (def- efrag-end ((f i64)) -> i64 (fxand f 65535))
+
+  ;; Patch `out1` of NFA node `en` to point to `target`.
+  (def- epatch-end! ((nctx int) (en i64) (target i64)) -> i64 !ffi
+    (let* ((nodes (ffi-read-i64 nctx 16))
+           (off (fx* en (ENFA_NODE_SZ))))
+      (ffi-write-i32 nodes (fx+ off 4) target)
+      0))
+
+  ;; Concatenate two NFA fragments `f1` then `f2`.
+  (def- efrag-concat ((nctx int) (f1 i64) (f2 i64)) -> i64 !ffi
+    (if (or (fx< f1 0) (fx< f2 0)) -1
+      (progn
+        (epatch-end! nctx (efrag-end f1) (efrag-start f2))
+        (epack-frag (efrag-start f1) (efrag-end f2)))))
+
+  ;; Build optional NFA fragment `f?`.
+  (def- efrag-opt ((nctx int) (f i64)) -> i64 !ffi
+    (if (fx< f 0) -1
+      (let* ((e (enfa-new-node nctx 0 -1 -1))
+             (s (if (fx< e 0) -1 (enfa-new-node nctx 1 (efrag-start f) e))))
+        (if (fx< s 0) -1
+          (progn (epatch-end! nctx (efrag-end f) e) (epack-frag s e))))))
+
+  ;; Build Kleene star NFA fragment `f*`.
+  (def- efrag-star ((nctx int) (f i64)) -> i64 !ffi
+    (if (fx< f 0) -1
+      (let* ((e (enfa-new-node nctx 0 -1 -1))
+             (s (if (fx< e 0) -1 (enfa-new-node nctx 1 (efrag-start f) e))))
+        (if (fx< s 0) -1
+          (progn (epatch-end! nctx (efrag-end f) s) (epack-frag s e))))))
+
+  ;; Build one-or-more NFA fragment `f+`.
+  (def- efrag-plus ((nctx int) (f i64)) -> i64 !ffi
+    (if (fx< f 0) -1
+      (let* ((e (enfa-new-node nctx 0 -1 -1))
+             (loop-nd (if (fx< e 0) -1 (enfa-new-node nctx 1 (efrag-start f) e))))
+        (if (fx< loop-nd 0) -1
+          (progn (epatch-end! nctx (efrag-end f) loop-nd) (epack-frag (efrag-start f) e))))))
+
+  ;; Build compact 1-node NFA fragment matching one exact byte `bv` (out1 patched by parent).
+  (def- efrag-byte ((nctx int) (bv i64)) -> i64 !ffi
+    (let ((s (enfa-new-node nctx 2 -1 -1)))
+      (if (fx< s 0) -1
+        (progn
+          (enfa-bm-set! nctx s bv)
+          (epack-frag s s)))))
+
+  ;; Build NFA fragment matching non-empty string literal `s[i..n)`.
+  (def- efrag-lit-loop ((nctx int) (s str) (i i64) (n i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i n) acc
+      (let ((f (efrag-byte nctx (byte s i))))
+        (if (fx< f 0) -1 (efrag-lit-loop nctx s (fx+ i 1) n (efrag-concat nctx acc f))))))
+
+  ;; True if byte `bv` falls inside any `[los[i]..his[i]]` range.
+  (def- byte-in-ranges? ((bv i64) (los (vec i64)) (his (vec i64)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((and (fx>= bv (vec-ref los i)) (fx<= bv (vec-ref his i))) t)
+      (t (byte-in-ranges? bv los his (fx+ i 1) n))))
+
+  ;; Populate ASCII bytes 0..127 of an ECls NFA node bitmap, returning count of set bytes.
+  (def- fill-ecls-bm ((nctx int) (sid i64) (neg bool) (los (vec i64)) (his (vec i64)) (bv i64) (cnt i64)) -> i64 !ffi
+    (if (fx>= bv 128) cnt
+      (let* ((in? (byte-in-ranges? bv los his 0 (len los)))
+             (ok? (if neg (not in?) in?)))
+        (if ok?
+          (progn (enfa-bm-set! nctx sid bv) (fill-ecls-bm nctx sid neg los his (fx+ bv 1) (fx+ cnt 1)))
+          (fill-ecls-bm nctx sid neg los his (fx+ bv 1) cnt)))))
+
+  ;; Build Thompson NFA fragment for a sequence vector `xs[i..n)`.
+  (def- build-enfa-seq ((nctx int) (rmap (map str i64)) (xs (vec EExpr)) (i i64) (n i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i n) acc
+      (let ((f (build-enfa-expr nctx rmap (vec-ref xs i))))
+        (if (fx< f 0) -1 (build-enfa-seq nctx rmap xs (fx+ i 1) n (efrag-concat nctx acc f))))))
+
+  ;; Build compact N-way alternation NFA sharing one merge node `merge-e` across all branches `xs[i..n)`.
+  (def- build-enfa-alt ((nctx int) (rmap (map str i64)) (xs (vec EExpr)) (i i64) (n i64)
+                        (cur-start i64) (merge-e i64)) -> i64 !ffi
+    (if (fx>= i n) (epack-frag cur-start merge-e)
+      (let ((f (build-enfa-expr nctx rmap (vec-ref xs i))))
+        (if (fx< f 0) -1
+          (let ((s (enfa-new-node nctx 1 cur-start (efrag-start f))))
+            (if (fx< s 0) -1
+              (progn
+                (epatch-end! nctx (efrag-end f) merge-e)
+                (build-enfa-alt nctx rmap xs (fx+ i 1) n s merge-e))))))))
+
+  ;; Build Thompson NFA fragment for any EBNF AST expression `ex`.
+  (def- build-enfa-expr ((nctx int) (rmap (map str i64)) (ex EExpr)) -> i64 !ffi
+    (match ex
+      ((ELit s)
+       (let ((n (len s)))
+         (if (fx= n 0)
+           (enfa-set-err nctx (L/ERR_SYNTAX))
+           (let ((f0 (efrag-byte nctx (byte s 0))))
+             (if (fx< f0 0) -1 (efrag-lit-loop nctx s 1 n f0))))))
+      ((ECls neg los his)
+       (let ((s (enfa-new-node nctx 2 -1 -1)))
+         (if (fx< s 0) -1
+           (let ((cnt (fill-ecls-bm nctx s neg los his 0 0)))
+             (if (fx= cnt 0)
+               (enfa-set-err nctx (L/ERR_SYNTAX))
+               (epack-frag s s))))))
+      ((ERef name)
+       (if (not (map-has rmap name))
+         (enfa-set-err nctx (L/ERR_SYNTAX))
+         (let* ((tr (map-get rmap name))
+                (s (enfa-new-node nctx 4 -1 tr)))
+           (if (fx< s 0) -1 (epack-frag s s)))))
+      ((ESeq xs)
+       (if (fx= (len xs) 0)
+         (enfa-set-err nctx (L/ERR_SYNTAX))
+         (let ((f0 (build-enfa-expr nctx rmap (vec-ref xs 0))))
+           (if (fx< f0 0) -1 (build-enfa-seq nctx rmap xs 1 (len xs) f0)))))
+      ((EAlt xs)
+       (if (fx= (len xs) 0)
+         (enfa-set-err nctx (L/ERR_SYNTAX))
+         (let* ((merge-e (enfa-new-node nctx 0 -1 -1))
+                (f0 (if (fx< merge-e 0) -1 (build-enfa-expr nctx rmap (vec-ref xs 0)))))
+           (if (fx< f0 0) -1
+             (progn
+               (epatch-end! nctx (efrag-end f0) merge-e)
+               (build-enfa-alt nctx rmap xs 1 (len xs) (efrag-start f0) merge-e))))))
+      ((EStar inner) (efrag-star nctx (build-enfa-expr nctx rmap inner)))
+      ((EPlus inner) (efrag-plus nctx (build-enfa-expr nctx rmap inner)))
+      ((EOpt inner) (efrag-opt nctx (build-enfa-expr nctx rmap inner)))
+      ((EErr) (enfa-set-err nctx (L/ERR_SYNTAX)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Rabin-Scott Subset Construction Directly into DpdaBuilder Rule `r`
+  ;; ---------------------------------------------------------------------------
+  (struct ECtx
+    (b int) (calls int) (mdata int) (rmap (map str i64))
+    (nctx int) (nodes int) (cand int) (stk int) (htab int)
+    (dfa-sets int) (dfa-gids int) (call-tgts int) (n-dfa-ptr int))
+
+  ;; Record first compiler error code in `mdata+8`.
   (def- ectx-fail ((c ECtx) (e i64)) -> i64 !ffi
     (if (fx= (ffi-read-i64-fx (ectx-mdata c) 8) 0) (ffi-write-i64 (ectx-mdata c) 8 e) 0)
     e)
 
+  ;; Append a cross-rule CALL edge `(cr, fls) -> (tr, rls)` to the call table.
   (def- eadd-call ((c ECtx) (cr i64) (fls i64) (tr i64) (rls i64)) -> i64 !ffi
     (let ((nc (ffi-read-i64-fx (ectx-mdata c) 0)))
       (if (fx>= nc (MAX_CALLS)) (ectx-fail c (L/ERR_LIMIT))
@@ -208,132 +465,388 @@
           (ffi-write-i64 (ectx-mdata c) 0 (fx+ nc 1))
           0))))
 
-  ;; Wire literal string from `cur` to `dst` (allocating intermediate states; merges shared prefixes!)
-  (def- wire-elit ((b int) (r i64) (cur i64) (s str) (i i64) (n i64) (dst i64)) -> i64 !ffi
-    (if (fx>= i n)
-      cur
-      (let* ((bv (byte s i))
-             (last? (fx= (fx+ i 1) n))
-             (ex (D/dpda-get-trans b r cur bv)))
-        (cond
-          (last?
-           (cond
-             ((fx= (L/act-op ex) (L/ACT_DEAD))
-              (D/dpda-set-trans b r cur bv (L/pack-act-shift dst)) dst)
-             ((and (fx= (L/act-op ex) (L/ACT_SHIFT)) (fx= (L/act-state ex) dst)) dst)
-             (t (L/ERR_SYNTAX))))
-          ((fx= (L/act-op ex) (L/ACT_SHIFT))
-           (wire-elit b r (L/act-state ex) s (fx+ i 1) n dst))
-          (t
-           (let ((nx (D/dpda-add-state b r)))
-             (if (fx< nx 0) nx
-               (progn
-                 (D/dpda-set-trans b r cur bv (L/pack-act-shift nx))
-                 (wire-elit b r nx s (fx+ i 1) n dst)))))))))
-
-  ;; Byte in ECls check
-  (def- byte-in-ranges? ((bv i64) (los (vec i64)) (his (vec i64)) (i i64) (n i64)) -> bool
+  ;; Insert NFA state `sid` into bitset `bs` and worklist `stk`.
+  (def- enfa-set-add! ((bs int) (stk int) (sp i64) (sid i64)) -> i64 !ffi
     (cond
-      ((fx>= i n) nil)
-      ((and (fx>= bv (vec-ref los i)) (fx<= bv (vec-ref his i))) t)
-      (t (byte-in-ranges? bv los his (fx+ i 1) n))))
+      ((fx< sid 0) sp)
+      ((fx= (L/test-bit-u32 bs sid) 1) sp)
+      (t
+       (progn
+         (L/set-bit-u32! bs sid)
+         (ffi-write-i32 stk (fxshl sp 2) sid)
+         (fx+ sp 1)))))
 
-  (def- wire-ecls-bytes ((b int) (r i64) (from i64) (dst i64) (neg bool)
-                         (los (vec i64)) (his (vec i64)) (bv i64)) -> i64 !ffi
-    (if (fx>= bv 128) 0
-      (let* ((in? (byte-in-ranges? bv los his 0 (len los)))
-             (ok? (if neg (not in?) in?)))
-        (if ok?
-          (let ((ex (D/dpda-get-trans b r from bv)))
-            (if (or (fx= (L/act-op ex) (L/ACT_DEAD))
-                    (and (fx= (L/act-op ex) (L/ACT_SHIFT)) (fx= (L/act-state ex) dst)))
-              (progn (D/dpda-set-trans b r from bv (L/pack-act-shift dst))
-                     (wire-ecls-bytes b r from dst neg los his (fx+ bv 1)))
-              (L/ERR_SYNTAX)))
-          (wire-ecls-bytes b r from dst neg los his (fx+ bv 1))))))
+  ;; Compute epsilon closure of NFA states on worklist `stk` into bitset `bs`.
+  (def- eeps-closure ((nodes int) (bs int) (stk int) (sp i64)) -> i64 !ffi
+    (if (fx<= sp 0) 0
+      (let* ((sp1 (fx- sp 1))
+             (u (ffi-read-i32 stk (fxshl sp1 2)))
+             (off (fx* u (ENFA_NODE_SZ)))
+             (kind (ffi-read-i32 nodes off)))
+        (cond
+          ((fx= kind 0)
+           (eeps-closure nodes bs stk (enfa-set-add! bs stk sp1 (ffi-read-i32 nodes (fx+ off 4)))))
+          ((fx= kind 1)
+           (let* ((sp2 (enfa-set-add! bs stk sp1 (ffi-read-i32 nodes (fx+ off 4))))
+                  (sp3 (enfa-set-add! bs stk sp2 (ffi-read-i32 nodes (fx+ off 8)))))
+             (eeps-closure nodes bs stk sp3)))
+          (t (eeps-closure nodes bs stk sp1))))))
 
-  ;; Compile EExpr inside rule `r` from `s-in` to `s-out` (both existing local states in `r`).
-  ;; Returns 0 on success, negative error code on conflict/unsupported construct.
-  (def- compile-eexpr ((c ECtx) (r i64) (ex EExpr) (s-in i64) (s-out i64)) -> i64 !ffi
-    (let ((b (ectx-b c)))
-      (match ex
-        ((ELit s)
-         (if (fx= (len s) 0) (ectx-fail c (L/ERR_SYNTAX))
-           (let ((rc (wire-elit b r s-in s 0 (len s) s-out)))
-             (if (fx< rc 0) (ectx-fail c rc) 0))))
-        ((ECls neg los his)
-         (let ((rc (wire-ecls-bytes b r s-in s-out neg los his 0)))
-           (if (fx< rc 0) (ectx-fail c rc) 0)))
-        ((ERef name)
-         (if (not (map-has (ectx-rmap c) name))
-           (ectx-fail c (L/ERR_SYNTAX))
-           (eadd-call c r s-in (map-get (ectx-rmap c) name) s-out)))
-        ((ESeq xs)
-         (compile-eseq c r xs 0 (len xs) s-in s-out))
-        ((EAlt xs)
-         (compile-ealt-vec c r xs 0 (len xs) s-in s-out))
-        ((EPlus inner)
-         ;; s-in -> inner -> s-out, AND s-out -> inner -> s-out!
-         (let ((rc1 (compile-eexpr c r inner s-in s-out)))
-           (if (fx< rc1 0) rc1 (compile-eexpr c r inner s-out s-out))))
-        ((EStar inner)
-         ;; Only valid when s-in == s-out (handled directly inside ESeq for A B* C)!
-         (if (fx= s-in s-out)
-           (compile-eexpr c r inner s-in s-in)
-           (ectx-fail c (L/ERR_SYNTAX))))
-        ((EOpt inner)
-         ;; Handled directly inside ESeq when followed by next element!
-         (ectx-fail c (L/ERR_SYNTAX)))
-        ((EErr) (ectx-fail c (L/ERR_SYNTAX))))))
+  ;; Hash NFA bitset words for open-addressed DFA table lookup.
+  (def- ebs-hash ((bs int) (i i64) (nw i64) (h i64)) -> i64 !ffi
+    (if (fx>= i nw) h
+      (ebs-hash bs (fx+ i 1) nw (L/mix56 h (ffi-read-u32 bs (fxshl i 2))))))
 
-  (def- compile-ealt-vec ((c ECtx) (r i64) (xs (vec EExpr)) (i i64) (n i64) (s-in i64) (s-out i64)) -> i64 !ffi
+  ;; Exact equality test between two NFA state bitsets.
+  (def- ebs-eq? ((a int) (b int) (i i64) (nw i64)) -> bool !ffi
+    (cond
+      ((fx>= i nw) t)
+      ((fx= (ffi-read-u32 a (fxshl i 2)) (ffi-read-u32 b (fxshl i 2)))
+       (ebs-eq? a b (fx+ i 1) nw))
+      (t nil)))
+
+  ;; Probe DFA bitset hash table; returns existing DFA id or inserts a new state id.
+  (def- edfa-probe ((c ECtx) (r i64) (nw i64) (row-bytes i64) (slot i64) (step i64)) -> i64 !ffi
+    (if (fx>= step (EHTAB_CAP)) (L/ERR_LIMIT)
+      (let* ((htab (ectx-htab c))
+             (dfa-sets (ectx-dfa-sets c))
+             (cand (ectx-cand c))
+             (idx (fxand (fx+ slot step) (fx- (EHTAB_CAP) 1)))
+             (did (ffi-read-i32 htab (fxshl idx 2))))
+        (cond
+          ((fx< did 0)
+           (let ((cur (ffi-read-i32 (ectx-n-dfa-ptr c) 0)))
+             (if (fx>= cur (L/MAX_DFA_STATES))
+               (L/ERR_LIMIT)
+               (let ((gid (if (fx= cur 0)
+                            (D/dpda-rule-start (ectx-b c) r)
+                            (D/dpda-add-state (ectx-b c) r))))
+                 (if (fx< gid 0)
+                   gid
+                   (progn
+                     (ffi-copy-at dfa-sets (fx* cur row-bytes) cand 0 row-bytes)
+                     (ffi-write-i32 (ectx-dfa-gids c) (fxshl cur 2) gid)
+                     (ffi-write-i32 htab (fxshl idx 2) cur)
+                     (ffi-write-i32 (ectx-n-dfa-ptr c) 0 (fx+ cur 1))
+                     cur))))))
+          ((ebs-eq? (ffi-ptr-add dfa-sets (fx* did row-bytes)) cand 0 nw) did)
+          (t (edfa-probe c r nw row-bytes slot (fx+ step 1)))))))
+
+  ;; Find or insert `cand` DFA subset state into `htab` and `DpdaBuilder`.
+  (def- edfa-find-or-add ((c ECtx) (r i64) (nw i64) (row-bytes i64)) -> i64 !ffi
+    (let* ((h (ebs-hash (ectx-cand c) 0 nw 2166136261))
+           (slot (fxand h (fx- (EHTAB_CAP) 1))))
+      (edfa-probe c r nw row-bytes slot 0)))
+
+  ;; Initialize hash table entries to -1.
+  (def- einit-htab ((p int) (i i64) (n i64)) -> i64 !ffi
     (if (fx>= i n) 0
-      (let ((rc (compile-eexpr c r (vec-ref xs i) s-in s-out)))
-        (if (fx< rc 0) rc (compile-ealt-vec c r xs (fx+ i 1) n s-in s-out)))))
+      (progn (ffi-write-i32 p (fxshl i 2) -1) (einit-htab p (fx+ i 1) n))))
 
-  ;; Sequence compiler with native support for inline `EStar` (self-loop on cur) and `EOpt` (bypass edge to tail)!
-  (def- compile-eseq ((c ECtx) (r i64) (xs (vec EExpr)) (i i64) (n i64) (cur i64) (s-out i64)) -> i64 !ffi
+  ;; Step one 32-bit bitset word of NFA states on byte `bv`.
+  (def- estep-byte-word ((nodes int) (w i64) (base-sid i64) (bv i64) (dst-bs int) (stk int) (sp i64)) -> i64 !ffi
+    (if (fx= w 0) sp
+      (let ((sp1 (if (fx= (fxand w 1) 1)
+                   (let* ((off (fx* base-sid (ENFA_NODE_SZ)))
+                          (kind (ffi-read-i32 nodes off)))
+                     (if (and (fx= kind 2) (fx= (enfa-bm-test nodes base-sid bv) 1))
+                       (enfa-set-add! dst-bs stk sp (ffi-read-i32 nodes (fx+ off 4)))
+                       sp))
+                   sp)))
+        (estep-byte-word nodes (fxshr w 1) (fx+ base-sid 1) bv dst-bs stk sp1))))
+
+  ;; Collect NFA states reachable on byte `bv` from bitset `src-bs`.
+  (def- estep-on-byte ((nodes int) (src-bs int) (wi i64) (nw i64) (bv i64) (dst-bs int) (stk int) (sp i64)) -> i64 !ffi
+    (if (fx>= wi nw) sp
+      (let ((w (ffi-read-u32 src-bs (fxshl wi 2))))
+        (if (fx= w 0)
+          (estep-on-byte nodes src-bs (fx+ wi 1) nw bv dst-bs stk sp)
+          (let ((sp1 (estep-byte-word nodes w (fxshl wi 5) bv dst-bs stk sp)))
+            (estep-on-byte nodes src-bs (fx+ wi 1) nw bv dst-bs stk sp1))))))
+
+  ;; True if `target` already appears in `arr[0..cnt)`.
+  (def- i32-arr-has? ((arr int) (i i64) (cnt i64) (target i64)) -> bool !ffi
+    (cond
+      ((fx>= i cnt) nil)
+      ((fx= (ffi-read-i32 arr (fxshl i 2)) target) t)
+      (t (i32-arr-has? arr (fx+ i 1) cnt target))))
+
+  ;; Collect distinct CALL target rule IDs from one 32-bit word of NFA bitset.
+  (def- ecollect-calls-word ((nodes int) (w i64) (base-sid i64) (tgts int) (cnt i64)) -> i64 !ffi
+    (cond
+      ((fx< cnt 0) cnt)
+      ((fx= w 0) cnt)
+      (t
+       (let ((cnt1
+               (if (fx= (fxand w 1) 1)
+                 (let* ((off (fx* base-sid (ENFA_NODE_SZ)))
+                        (kind (ffi-read-i32 nodes off)))
+                   (if (fx= kind 4)
+                     (let ((tr (ffi-read-i32 nodes (fx+ off 8))))
+                       (cond
+                         ((i32-arr-has? tgts 0 cnt tr) cnt)
+                         ((fx>= cnt (MAX_STATE_CALLS)) (L/ERR_LIMIT))
+                         (t
+                          (progn (ffi-write-i32 tgts (fxshl cnt 2) tr) (fx+ cnt 1)))))
+                     cnt))
+                 cnt)))
+         (ecollect-calls-word nodes (fxshr w 1) (fx+ base-sid 1) tgts cnt1)))))
+
+  ;; Collect all distinct CALL target rule IDs active in NFA bitset `src-bs`.
+  (def- ecollect-calls ((nodes int) (src-bs int) (wi i64) (nw i64) (tgts int) (cnt i64)) -> i64 !ffi
+    (cond
+      ((fx< cnt 0) cnt)
+      ((fx>= wi nw) cnt)
+      (t
+       (let ((w (ffi-read-u32 src-bs (fxshl wi 2))))
+         (if (fx= w 0)
+           (ecollect-calls nodes src-bs (fx+ wi 1) nw tgts cnt)
+           (let ((cnt1 (ecollect-calls-word nodes w (fxshl wi 5) tgts cnt)))
+             (ecollect-calls nodes src-bs (fx+ wi 1) nw tgts cnt1)))))))
+
+  ;; Step one 32-bit bitset word of NFA states on `CALL(tr)`.
+  (def- estep-call-word ((nodes int) (w i64) (base-sid i64) (tr i64) (dst-bs int) (stk int) (sp i64)) -> i64 !ffi
+    (if (fx= w 0) sp
+      (let ((sp1 (if (fx= (fxand w 1) 1)
+                   (let* ((off (fx* base-sid (ENFA_NODE_SZ)))
+                          (kind (ffi-read-i32 nodes off)))
+                     (if (and (fx= kind 4) (fx= (ffi-read-i32 nodes (fx+ off 8)) tr))
+                       (enfa-set-add! dst-bs stk sp (ffi-read-i32 nodes (fx+ off 4)))
+                       sp))
+                   sp)))
+        (estep-call-word nodes (fxshr w 1) (fx+ base-sid 1) tr dst-bs stk sp1))))
+
+  ;; Collect NFA states reachable on `CALL(tr)` from bitset `src-bs`.
+  (def- estep-on-call ((nodes int) (src-bs int) (wi i64) (nw i64) (tr i64) (dst-bs int) (stk int) (sp i64)) -> i64 !ffi
+    (if (fx>= wi nw) sp
+      (let ((w (ffi-read-u32 src-bs (fxshl wi 2))))
+        (if (fx= w 0)
+          (estep-on-call nodes src-bs (fx+ wi 1) nw tr dst-bs stk sp)
+          (let ((sp1 (estep-call-word nodes w (fxshl wi 5) tr dst-bs stk sp)))
+            (estep-on-call nodes src-bs (fx+ wi 1) nw tr dst-bs stk sp1))))))
+
+  ;; Bitwise-OR one 32-byte NFA byte-class bitmap (8 x u32) into `live-bm`.
+  (def- eor-bm32 ((src int) (dst int) (i i64)) -> i64 !ffi
+    (if (fx>= i 8)
+      0
+      (let* ((off (fxshl i 2))
+             (v (fxor (ffi-read-u32 dst off) (ffi-read-u32 src off))))
+        (ffi-write-i32 dst off v)
+        (eor-bm32 src dst (fx+ i 1)))))
+
+  ;; OR byte bitmaps of all active BYTE_CLASS NFA nodes in one 32-bit word into `live-bm`.
+  (def- ecollect-live-word ((nodes int) (w i64) (base-sid i64) (live-bm int)) -> i64 !ffi
+    (if (fx= w 0)
+      0
+      (progn
+        (if (fx= (fxand w 1) 1)
+          (let ((off (fx* base-sid (ENFA_NODE_SZ))))
+            (if (fx= (ffi-read-i32 nodes off) 2)
+              (eor-bm32 (ffi-ptr-add nodes (fx+ off 12)) live-bm 0)
+              0))
+          0)
+        (ecollect-live-word nodes (fxshr w 1) (fx+ base-sid 1) live-bm))))
+
+  ;; Build 256-bit union mask of all bytes accepted by active BYTE_CLASS nodes in `src-bs`.
+  (def- ecollect-live-bytes ((nodes int) (src-bs int) (wi i64) (nw i64) (live-bm int)) -> i64 !ffi
+    (if (fx>= wi nw)
+      0
+      (let ((w (ffi-read-u32 src-bs (fxshl wi 2))))
+        (if (fx= w 0)
+          (ecollect-live-bytes nodes src-bs (fx+ wi 1) nw live-bm)
+          (progn
+            (ecollect-live-word nodes w (fxshl wi 5) live-bm)
+            (ecollect-live-bytes nodes src-bs (fx+ wi 1) nw live-bm))))))
+
+  ;; Expand byte transitions 0..255 out of DFA state `d` directly into `DpdaBuilder`, skipping dead bytes.
+  (def- eexpand-dfa-bytes ((c ECtx) (r i64) (g-from i64) (src-bs int) (live-bm int) (bv i64)
+                           (nw i64) (row-bytes i64)) -> i64 !ffi
+    (cond
+      ((fx>= bv 256) 0)
+      ((fx= (L/test-bit-u32 live-bm bv) 0)
+       (eexpand-dfa-bytes c r g-from src-bs live-bm (fx+ bv 1) nw row-bytes))
+      (t
+       (let ((cand (ectx-cand c))
+             (stk (ectx-stk c))
+             (nodes (ectx-nodes c)))
+         (ffi-zeroize! cand row-bytes)
+         (let ((sp (estep-on-byte nodes src-bs 0 nw bv cand stk 0)))
+           (if (fx= sp 0)
+             (eexpand-dfa-bytes c r g-from src-bs live-bm (fx+ bv 1) nw row-bytes)
+             (progn
+               (eeps-closure nodes cand stk sp)
+               (let ((nid (edfa-find-or-add c r nw row-bytes)))
+                 (if (fx< nid 0)
+                   nid
+                   (let ((g-to (ffi-read-i32 (ectx-dfa-gids c) (fxshl nid 2))))
+                     (D/dpda-set-trans (ectx-b c) r g-from bv (L/pack-act-shift g-to))
+                     (eexpand-dfa-bytes c r g-from src-bs live-bm (fx+ bv 1) nw row-bytes)))))))))))
+
+  ;; Expand CALL transitions out of DFA state `d` into the rule call edge table.
+  (def- eexpand-dfa-calls ((c ECtx) (r i64) (g-from i64) (src-bs int) (ci i64) (nc i64)
+                           (nw i64) (row-bytes i64)) -> i64 !ffi
+    (if (fx>= ci nc) 0
+      (let ((tr (ffi-read-i32 (ectx-call-tgts c) (fxshl ci 2)))
+            (cand (ectx-cand c))
+            (stk (ectx-stk c))
+            (nodes (ectx-nodes c)))
+        (ffi-zeroize! cand row-bytes)
+        (let ((sp (estep-on-call nodes src-bs 0 nw tr cand stk 0)))
+          (eeps-closure nodes cand stk sp)
+          (let ((nid (edfa-find-or-add c r nw row-bytes)))
+            (if (fx< nid 0)
+              nid
+              (let* ((g-ret (ffi-read-i32 (ectx-dfa-gids c) (fxshl nid 2)))
+                     (rc (eadd-call c r g-from tr g-ret)))
+                (if (fx< rc 0)
+                  rc
+                  (eexpand-dfa-calls c r g-from src-bs (fx+ ci 1) nc nw row-bytes)))))))))
+
+  ;; BFS subset-construction loop over all discovered DFA states of rule `r`.
+  (def- eexpand-dfa-loop ((c ECtx) (r i64) (d i64) (match-sid i64) (nw i64) (row-bytes i64)) -> i64 !ffi
+    (let ((nd (ffi-read-i32 (ectx-n-dfa-ptr c) 0)))
+      (if (fx>= d nd) 0
+        (let* ((src-bs (ffi-ptr-add (ectx-dfa-sets c) (fx* d row-bytes)))
+               (g-from (ffi-read-i32 (ectx-dfa-gids c) (fxshl d 2)))
+               (_acc (if (fx= (L/test-bit-u32 src-bs match-sid) 1)
+                       (D/dpda-set-accept (ectx-b c) r g-from 1) 0))
+               (live-bm (ectx-call-tgts c))
+               (_zl (ffi-zeroize! live-bm 32))
+               (_lb (ecollect-live-bytes (ectx-nodes c) src-bs 0 nw live-bm))
+               (rc1 (eexpand-dfa-bytes c r g-from src-bs live-bm 0 nw row-bytes)))
+          (if (fx< rc1 0)
+            rc1
+            (let ((nc (ecollect-calls (ectx-nodes c) src-bs 0 nw (ectx-call-tgts c) 0)))
+              (if (fx< nc 0)
+                nc
+                (let ((rc2 (eexpand-dfa-calls c r g-from src-bs 0 nc nw row-bytes)))
+                  (if (fx< rc2 0)
+                    rc2
+                    (eexpand-dfa-loop c r (fx+ d 1) match-sid nw row-bytes))))))))))
+
+  ;; True if every branch in `xs[i..n)` is a plain `ELit` literal.
+  (def- all-elits? ((xs (vec EExpr)) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (match (vec-ref xs i)
+        ((ELit _) (all-elits? xs (fx+ i 1) n))
+        (_ nil))))
+
+  ;; Pass 1 of flat literal-alternation trie: allocate dedicated states for proper prefixes `s[0..end)`.
+  (def- trie-wire-prefix ((b int) (r i64) (cur i64) (s str) (i i64) (end i64)) -> i64 !ffi
+    (if (fx>= i end)
+      0
+      (let* ((bv (byte s i))
+             (ex (D/dpda-get-trans b r cur bv)))
+        (if (fx= (L/act-op ex) (L/ACT_SHIFT))
+          (trie-wire-prefix b r (L/act-state ex) s (fx+ i 1) end)
+          (let ((nx (D/dpda-add-state b r)))
+            (if (fx< nx 0)
+              nx
+              (progn
+                (D/dpda-set-trans b r cur bv (L/pack-act-shift nx))
+                (trie-wire-prefix b r nx s (fx+ i 1) end))))))))
+
+  ;; Run Pass 1 across all literal branches in `xs[i..n)`, rejecting empty literals fail-closed (-4).
+  (def- trie-pass1 ((b int) (r i64) (s0 i64) (xs (vec EExpr)) (i i64) (n i64)) -> i64 !ffi
     (if (fx>= i n)
       0
-      (let* ((b (ectx-b c))
-             (el (vec-ref xs i))
-             (last? (fx= (fx+ i 1) n)))
-        (match el
-          ((EStar inner)
-            ;; Wire self-loop on `cur`, then continue remaining sequence from `cur`!
-            (let ((rc1 (compile-eexpr c r inner cur cur)))
-              (cond
-                ((fx< rc1 0) rc1)
-                (last?
-                 (if (fx= cur s-out) 0 (progn (D/dpda-set-accept b r cur 1) 0)))
-                (t (compile-eseq c r xs (fx+ i 1) n cur s-out)))))
-          ((EOpt inner)
-           ;; Branch 1: execute `inner` -> mid -> rest; Branch 2: skip `inner` directly from `cur` -> rest!
-           (if last?
-             (progn
-               (if (not (fx= cur 0)) (D/dpda-set-accept b r cur 1) 0)
-               (compile-eexpr c r inner cur s-out))
-             (let ((mid (D/dpda-add-state b r)))
-               (if (fx< mid 0) (ectx-fail c mid)
-                 (let* ((rc1 (compile-eexpr c r inner cur mid))
-                        (rc2 (if (fx< rc1 0) rc1 (compile-eseq c r xs (fx+ i 1) n mid s-out)))
-                        (rc3 (if (fx< rc2 0) rc2 (compile-eseq c r xs (fx+ i 1) n cur s-out))))
-                   rc3)))))
-          (_
-           (if last?
-             (compile-eexpr c r el cur s-out)
-             ;; Lookahead: if next item is trailing EStar, let `el` land directly on `s-out` when `i+2 == n`!
-             (let* ((nx-el (vec-ref xs (fx+ i 1)))
-                    (nx-is-tail-star (and (fx= (fx+ i 2) n) (match nx-el ((EStar _) t) (_ nil)))))
-               (if nx-is-tail-star
-                 (let ((rc1 (compile-eexpr c r el cur s-out)))
-                   (if (fx< rc1 0) rc1 (compile-eseq c r xs (fx+ i 1) n s-out s-out)))
-                 (let ((mid (D/dpda-add-state b r)))
-                   (if (fx< mid 0) (ectx-fail c mid)
-                     (let ((rc1 (compile-eexpr c r el cur mid)))
-                       (if (fx< rc1 0) rc1 (compile-eseq c r xs (fx+ i 1) n mid s-out)))))))))))))
+      (match (vec-ref xs i)
+        ((ELit s)
+         (let ((sn (len s)))
+           (if (fx= sn 0)
+             (L/ERR_SYNTAX)
+             (let ((rc (trie-wire-prefix b r s0 s 0 (fx- sn 1))))
+               (if (fx< rc 0) rc (trie-pass1 b r s0 xs (fx+ i 1) n))))))
+        (_ (L/ERR_SYNTAX)))))
 
-  ;; FIRST(r) fixed point & ACT_PUSH emission (identical algorithm to fsm_json_schema)
+  ;; Walk an existing proper prefix `s[0..end)` from `cur` inside the literal trie.
+  (def- trie-walk-prefix ((b int) (r i64) (cur i64) (s str) (i i64) (end i64)) -> i64 !ffi
+    (if (fx>= i end)
+      cur
+      (let ((ex (D/dpda-get-trans b r cur (byte s i))))
+        (trie-walk-prefix b r (L/act-state ex) s (fx+ i 1) end))))
+
+  ;; Pass 2 of literal trie: mark existing internal prefix states accepting or wire leaves to shared `s-leaf`.
+  (def- trie-pass2 ((b int) (r i64) (s0 i64) (s-leaf i64) (xs (vec EExpr)) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (match (vec-ref xs i)
+        ((ELit s)
+         (let* ((sn (len s))
+                (parent (trie-walk-prefix b r s0 s 0 (fx- sn 1)))
+                (last-bv (byte s (fx- sn 1)))
+                (ex (D/dpda-get-trans b r parent last-bv)))
+           (if (fx= (L/act-op ex) (L/ACT_SHIFT))
+             (D/dpda-set-accept b r (L/act-state ex) 1)
+             (D/dpda-set-trans b r parent last-bv (L/pack-act-shift s-leaf)))
+           (trie-pass2 b r s0 s-leaf xs (fx+ i 1) n)))
+        (_ (L/ERR_SYNTAX)))))
+
+  ;; Compile a flat alternation of plain literals directly into an exact O(total_bytes) prefix-trie DFA.
+  (def- compile-ebnf-lit-trie ((c ECtx) (xs (vec EExpr))) -> i64 !ffi
+    (let* ((b (ectx-b c))
+           (n (len xs))
+           (r (D/dpda-add-rule b 2)))
+      (if (fx< r 0)
+        (ectx-fail c r)
+        (let* ((s0 (D/dpda-rule-start b r))
+               (s-leaf (fx+ s0 1))
+               (_acc (D/dpda-set-accept b r s-leaf 1))
+               (rc1 (trie-pass1 b r s0 xs 0 n)))
+          (if (fx< rc1 0)
+            (ectx-fail c rc1)
+            (trie-pass2 b r s0 s-leaf xs 0 n))))))
+
+  ;; Compile one general EBNF rule body via per-rule Thompson NFA + subset construction.
+  (def- compile-ebnf-rule-nfa ((c ECtx) (body EExpr)) -> i64 !ffi
+    (let* ((b (ectx-b c))
+           (nctx (ectx-nctx c)))
+      (ffi-write-i64 nctx 0 0)
+      (ffi-write-i64 nctx 8 0)
+      (let* ((frag (build-enfa-expr nctx (ectx-rmap c) body))
+             (err (ffi-read-i64-fx nctx 8)))
+        (if (or (fx< frag 0) (not (fx= err 0)))
+          (ectx-fail c (if (not (fx= err 0)) err (L/ERR_SYNTAX)))
+          (let ((match-sid (enfa-new-node nctx 3 -1 -1)))
+            (if (fx< match-sid 0)
+              (ectx-fail c (L/ERR_LIMIT))
+              (let* ((n-nfa (ffi-read-i64-fx nctx 0))
+                     (nw (fxshr (fx+ n-nfa 31) 5))
+                     (row-bytes (fxshl nw 2)))
+                (epatch-end! nctx (efrag-end frag) match-sid)
+                (einit-htab (ectx-htab c) 0 (EHTAB_CAP))
+                (ffi-write-i32 (ectx-n-dfa-ptr c) 0 0)
+                (ffi-zeroize! (ectx-cand c) row-bytes)
+                (let ((sp0 (enfa-set-add! (ectx-cand c) (ectx-stk c) 0 (efrag-start frag))))
+                  (eeps-closure (ectx-nodes c) (ectx-cand c) (ectx-stk c) sp0)
+                  (if (fx= (L/test-bit-u32 (ectx-cand c) match-sid) 1)
+                    ;; Callable rules cannot be nullable in a byte-driven DPDA!
+                    (ectx-fail c (L/ERR_SYNTAX))
+                    (let ((r (D/dpda-add-rule b 1)))
+                      (if (fx< r 0)
+                        (ectx-fail c r)
+                        (let ((d0 (edfa-find-or-add c r nw row-bytes)))
+                          (if (fx< d0 0)
+                            (ectx-fail c d0)
+                            (let ((rc (eexpand-dfa-loop c r 0 match-sid nw row-bytes)))
+                              (if (fx< rc 0) (ectx-fail c rc) 0)))))))))))))))
+
+  ;; Compile one parsed EBNF rule into a deterministic DPDA rule via literal-trie or NFA subset construction.
+  (def- compile-ebnf-one-rule ((c ECtx) (er ERule)) -> i64 !ffi
+    (let ((body (erule-body er)))
+      (match body
+        ((EAlt xs)
+         (if (and (fx> (len xs) 0) (all-elits? xs 0 (len xs)))
+           (compile-ebnf-lit-trie c xs)
+           (compile-ebnf-rule-nfa c body)))
+        (_ (compile-ebnf-rule-nfa c body)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; FIRST(r) Fixed Point, Empty-FIRST Rejection, & ACT_PUSH Emission
+  ;; ---------------------------------------------------------------------------
+
+  ;; Seed FIRST(r) from direct SHIFT edges out of rule `r`'s start state.
   (def- einit-first-row ((b int) (r i64) (st i64) (first int) (bv i64)) -> i64 !ffi
     (if (fx>= bv 256) 0
       (let ((op (L/act-op (D/dpda-get-trans b r st bv))))
@@ -341,10 +854,12 @@
           (ffi-write-u8 first (fx+ (fxshl r 8) bv) 1) 0)
         (einit-first-row b r st first (fx+ bv 1)))))
 
+  ;; Seed FIRST rows for all rules 0..nr-1.
   (def- einit-first-all ((b int) (r i64) (nr i64) (first int)) -> i64 !ffi
     (if (fx>= r nr) 0
       (progn (einit-first-row b r (D/dpda-rule-start b r) first 0) (einit-first-all b (fx+ r 1) nr first))))
 
+  ;; Union `FIRST(src-r)` into `FIRST(dst-r)`, returning 1 if any new byte was added.
   (def- eprop-first-one ((first int) (dst-r i64) (src-r i64) (bv i64) (ch i64)) -> i64 !ffi
     (cond
       ((fx>= bv 256) ch)
@@ -353,6 +868,7 @@
        (progn (ffi-write-u8 first (fx+ (fxshl dst-r 8) bv) 1) (eprop-first-one first dst-r src-r (fx+ bv 1) 1)))
       (t (eprop-first-one first dst-r src-r (fx+ bv 1) ch))))
 
+  ;; Propagate FIRST across all start-state call edges in one fixpoint pass.
   (def- eprop-first-calls ((b int) (calls int) (i i64) (nc i64) (first int) (ch i64)) -> i64 !ffi
     (if (fx>= i nc) ch
       (let* ((off (fxshl i 4))
@@ -363,11 +879,28 @@
           (eprop-first-calls b calls (fx+ i 1) nc first (eprop-first-one first cr tr 0 ch))
           (eprop-first-calls b calls (fx+ i 1) nc first ch)))))
 
-  (def- efirst-fixpoint ((b int) (calls int) (nc i64) (first int) (iter i64)) -> i64 !ffi
-    (if (fx>= iter 128) 0
+  ;; Iterate FIRST propagation until convergence (bounded by `nr + 1` passes).
+  (def- efirst-fixpoint ((b int) (calls int) (nc i64) (first int) (nr i64) (iter i64)) -> i64 !ffi
+    (if (fx> iter nr)
+      (L/ERR_LIMIT)
       (let ((ch (eprop-first-calls b calls 0 nc first 0)))
-        (if (fx= ch 0) 0 (efirst-fixpoint b calls nc first (fx+ iter 1))))))
+        (if (fx= ch 0) 0 (efirst-fixpoint b calls nc first nr (fx+ iter 1))))))
 
+  ;; True if rule `r` has at least one byte in `FIRST(r)`.
+  (def- erule-has-first? ((first int) (r i64) (bv i64)) -> bool !ffi
+    (cond
+      ((fx>= bv 256) nil)
+      ((fx= (ffi-read-u8 first (fx+ (fxshl r 8) bv)) 1) t)
+      (t (erule-has-first? first r (fx+ bv 1)))))
+
+  ;; Reject empty-language / ungrounded rules with empty FIRST set (`1 <= r < nr`).
+  (def- echeck-all-nonempty-first ((first int) (r i64) (nr i64)) -> i64 !ffi
+    (cond
+      ((fx>= r nr) 0)
+      ((erule-has-first? first r 0) (echeck-all-nonempty-first first (fx+ r 1) nr))
+      (t (L/ERR_SYNTAX))))
+
+  ;; Emit `ACT_PUSH(tr, rls)` for every byte in `FIRST(tr)`, failing closed on conflicts.
   (def- eemit-push-one ((b int) (cr i64) (fls i64) (tr i64) (rls i64) (first int) (bv i64)) -> i64 !ffi
     (cond
       ((fx>= bv 256) 0)
@@ -380,6 +913,7 @@
              (eemit-push-one b cr fls tr rls first (fx+ bv 1))))))
       (t (eemit-push-one b cr fls tr rls first (fx+ bv 1)))))
 
+  ;; Emit ACT_PUSH transitions for all recorded call edges.
   (def- eemit-all-pushes ((b int) (calls int) (i i64) (nc i64) (first int)) -> i64 !ffi
     (if (fx>= i nc) 0
       (let* ((off (fxshl i 4))
@@ -390,24 +924,40 @@
              (rc (eemit-push-one b cr fls tr rls first 0)))
         (if (fx< rc 0) rc (eemit-all-pushes b calls (fx+ i 1) nc first)))))
 
-  ;; Note: each EBNF rule gets allocated its own rule ID r >= 1, compiled sequentially so dpda-add-state appends to r!
-  (def- prealloc-ebnf-map ((rules (vec ERule)) (i i64) (n i64) (acc (map str i64))) -> (map str i64)
-    (if (fx>= i n) acc
-      (prealloc-ebnf-map rules (fx+ i 1) n (map-put acc (erule-name (vec-ref rules i)) (fx+ i 1)))))
+  ;; Assign each EBNF rule a unique rule ID `r >= 1`; reject duplicate rule names fail-closed.
+  (def- prealloc-ebnf-map ((rules (vec ERule)) (i i64) (n i64) (acc (map str i64))) -> (pair bool (map str i64))
+    (if (fx>= i n) (cons t acc)
+      (let ((name (erule-name (vec-ref rules i))))
+        (if (map-has acc name)
+          (cons nil acc)
+          (prealloc-ebnf-map rules (fx+ i 1) n (map-put acc name (fx+ i 1)))))))
 
+  ;; Compile all EBNF rules sequentially using the shared NFA/DFA scratch arena.
   (def- compile-ebnf-rules-seq ((c ECtx) (rules (vec ERule)) (i i64) (n i64)) -> i64 !ffi
     (if (fx>= i n) 0
-      (let* ((b (ectx-b c))
-             (er (vec-ref rules i))
-             (r (D/dpda-add-rule b 2)))
-        (if (fx< r 0) (ectx-fail c r)
-          (let ((s0 (D/dpda-rule-start b r))
-                (s1 (fx+ (D/dpda-rule-start b r) 1)))
-            (D/dpda-set-accept b r s1 1)
-            (let ((rc (compile-eexpr c r (erule-body er) s0 s1)))
-              (if (fx< rc 0) rc (compile-ebnf-rules-seq c rules (fx+ i 1) n))))))))
+      (let ((rc (compile-ebnf-one-rule c (vec-ref rules i))))
+        (if (fx< rc 0) rc (compile-ebnf-rules-seq c rules (fx+ i 1) n)))))
 
-  ;; Public `alien_fsm_compile_ebnf` entry point
+  ;; Finalize FIRST/PUSH tables and emit the binary DPDA grammar buffer.
+  (def- finalize-ebnf-dpda ((b int) (calls int) (mdata int) (vmem int) (gmem int) (gcap i64)) -> i64 !ffi
+    (let* ((nr (D/dpda-num-rules b))
+           (nc (ffi-read-i64-fx mdata 0))
+           (first-sz (fxshl nr 8))
+           (first (ffi-alloc-buf first-sz)))
+      (if (ffi-ptr-null? first)
+        (L/ERR_LIMIT)
+        (let* ((_zf (ffi-zeroize! first first-sz))
+               (_f1 (einit-first-all b 0 nr first))
+               (f2-rc (efirst-fixpoint b calls nc first nr 0))
+               (ne-rc (if (fx< f2-rc 0) f2-rc (echeck-all-nonempty-first first 1 nr)))
+               (pr-rc (if (fx< ne-rc 0) ne-rc (D/dpda-check-all-productive b calls nc)))
+               (rc2 (if (fx< pr-rc 0) pr-rc (eemit-all-pushes b calls 0 nc first)))
+               (_ff (ffi-free-buf first first-sz)))
+          (if (fx< rc2 0)
+            rc2
+            (D/dpda-finalize-and-emit b vmem gmem gcap))))))
+
+  ;; Public `alien_fsm_compile_ebnf` entry point.
   (def compile-ebnf-grammar ((vmem int) (src int) (slen i64) (flags i64) (gmem int) (gcap i64)) -> i64 !ffi
     (cond
       ((not (fx= (fxand flags -4) 0)) (L/ERR_INVALID))
@@ -420,33 +970,51 @@
            (L/ERR_SYNTAX)
            (let* ((rules (cdr pr))
                   (n-rules (len rules))
-                  (b (D/dpda-new (fx+ n-rules 4) (L/MAX_DFA_STATES)))
-                  (calls (ffi-alloc-buf (fxshl (MAX_CALLS) 4)))
-                  (mdata (ffi-alloc-buf 64))
-                  (_z (ffi-zeroize! mdata 64))
-                  ;; Rule 0 = non-callable synthetic root pushing entry rule ("root" if defined, else rule 1)
-                  (r0 (D/dpda-add-rule b 2))
-                  (rmap (prealloc-ebnf-map rules 0 n-rules (map)))
-                  (entry-r (if (map-has rmap "root") (map-get rmap "root") 1))
-                  (ctx (make-ectx b calls mdata rmap)))
-             (D/dpda-set-accept b r0 1 1)
-             (eadd-call ctx r0 0 entry-r 1)
-             (let ((rc1 (compile-ebnf-rules-seq ctx rules 0 n-rules)))
-               (if (fx< rc1 0)
-                 (progn (ffi-free-buf calls (fxshl (MAX_CALLS) 4)) (ffi-free-buf mdata 64) (D/dpda-free b) rc1)
-                 (let* ((nr (D/dpda-num-rules b))
-                        (nc (ffi-read-i64-fx mdata 0))
-                        (first-sz (fxshl nr 8))
-                        (first (ffi-alloc-buf first-sz))
-                        (_zf (ffi-zeroize! first first-sz))
-                        (_f1 (einit-first-all b 0 nr first))
-                        (_f2 (efirst-fixpoint b calls nc first 0))
-                        (rc2 (eemit-all-pushes b calls 0 nc first))
-                        (_ff (ffi-free-buf first first-sz))
-                        (_fc (ffi-free-buf calls (fxshl (MAX_CALLS) 4)))
-                        (_fm (ffi-free-buf mdata 64)))
-                   (if (fx< rc2 0)
-                     (progn (D/dpda-free b) rc2)
-                     (let ((res (D/dpda-finalize-and-emit b vmem gmem gcap)))
+                  (rmap-pr (prealloc-ebnf-map rules 0 n-rules (map))))
+             (if (not (car rmap-pr))
+               (L/ERR_SYNTAX)
+               (let* ((nw (ENFA_WORDS))
+                      (row-bytes (fxshl nw 2))
+                      (s0 0)
+                      (s1 (L/align64 (fx+ s0 64)))
+                      (s2 (L/align64 (fx+ s1 (fx* (MAX_ENFA) (ENFA_NODE_SZ)))))
+                      (s3 (L/align64 (fx+ s2 row-bytes)))
+                      (s4 (L/align64 (fx+ s3 (fxshl (MAX_ENFA) 2))))
+                      (s5 (L/align64 (fx+ s4 (fxshl (EHTAB_CAP) 2))))
+                      (s6 (L/align64 (fx+ s5 (fx* (L/MAX_DFA_STATES) row-bytes))))
+                      (s7 (L/align64 (fx+ s6 (fxshl (L/MAX_DFA_STATES) 2))))
+                      (s8 (L/align64 (fx+ s7 (fxshl (MAX_STATE_CALLS) 2))))
+                      (nscr-sz (L/align64 (fx+ s8 64)))
+                      (b (D/dpda-new (fx+ n-rules 4) (L/MAX_DFA_STATES)))
+                      (calls-sz (fxshl (MAX_CALLS) 4))
+                      (calls (ffi-alloc-buf calls-sz))
+                      (mdata (ffi-alloc-buf 64))
+                      (nscr (ffi-alloc-buf nscr-sz)))
+                 (if (or (ffi-ptr-null? b) (ffi-ptr-null? calls) (ffi-ptr-null? mdata) (ffi-ptr-null? nscr))
+                   (progn
+                     (if (ffi-ptr-null? nscr) 0 (ffi-free-buf nscr nscr-sz))
+                     (if (ffi-ptr-null? mdata) 0 (ffi-free-buf mdata 64))
+                     (if (ffi-ptr-null? calls) 0 (ffi-free-buf calls calls-sz))
+                     (D/dpda-free b)
+                     (L/ERR_LIMIT))
+                   (let* ((_z (ffi-zeroize! mdata 64))
+                          (nctx (ffi-ptr-add nscr s0))
+                          (nodes (ffi-ptr-add nscr s1))
+                          (_np (ffi-write-i64 nctx 16 nodes))
+                          (r0 (D/dpda-add-rule b 2))
+                          (rmap (cdr rmap-pr))
+                          (entry-r (if (map-has rmap "root") (map-get rmap "root") 1))
+                          (ctx (make-ectx b calls mdata rmap nctx nodes
+                                          (ffi-ptr-add nscr s2) (ffi-ptr-add nscr s3)
+                                          (ffi-ptr-add nscr s4) (ffi-ptr-add nscr s5)
+                                          (ffi-ptr-add nscr s6) (ffi-ptr-add nscr s7)
+                                          (ffi-ptr-add nscr s8))))
+                     (D/dpda-set-accept b r0 1 1)
+                     (eadd-call ctx r0 0 entry-r 1)
+                     (let* ((rc1 (compile-ebnf-rules-seq ctx rules 0 n-rules))
+                            (res (if (fx< rc1 0) rc1 (finalize-ebnf-dpda b calls mdata vmem gmem gcap))))
+                       (ffi-free-buf nscr nscr-sz)
+                       (ffi-free-buf calls calls-sz)
+                       (ffi-free-buf mdata 64)
                        (D/dpda-free b)
                        res))))))))))))

@@ -1,0 +1,323 @@
+;;; ext/ml/embed/test_host_e2e.aln
+;;; Pure-Alien host end-to-end regression suite for alien-embed-vision-host and
+;;; alien-embed-serve-host against libalien_embed_cuda_stub.so.
+;;; Covers exit-code/preset parity, error slot release, single-request mixed nonfinite,
+;;; zero-norm warning items (status 2), coalesced multi-request mixed batching,
+;;; ephemeral free-port probing with server identity checks, and guaranteed cleanup on failure.
+
+(module main
+  (import str :as s)
+  (import result :as res)
+  (import base64 :as b64)
+  (import acr_net :as net)
+  (import acr_http :as http)
+  (import embed_ffi :as ffi)
+
+  (extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+  (extern-c c-getpid "getpid" () -> i32)
+  (extern-c c-system "system" ((cmd c-str)) -> i32)
+  (extern-c c-access "access" ((p c-str) (mode i32)) -> i32)
+
+  ;; True if `needle` appears anywhere inside `haystack`.
+  (def- str-has? ((haystack str) (needle str)) -> bool
+    (fx>= (s/index-of haystack needle) 0))
+
+  ;; Assert condition or abort with diagnostic message.
+  (def- check ((ok bool) (msg str)) -> i64 !io
+    (if ok 0 (error (cat "E2E FAIL: " msg))))
+
+  ;; Build a minimal valid 256-byte tiktoken vocabulary file.
+  (def- build-mini-tik ((b i64) (sb !strbuf)) -> str
+    (if (fx>= b 256)
+      (strbuf-to-str sb)
+      (let* ((s1 (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+             (line (cat (b64/base64-encode s1) " " (str b) "\n")))
+        (build-mini-tik (fx+ b 1) (strbuf-push-str! sb line)))))
+
+  ;; Sleep for `ms` milliseconds using actor receive timeout.
+  (def- sleep-ms ((ms i64)) -> i64 !actors
+    (recv-match ((:after ms) 0)))
+
+  ;; Bind an ephemeral TCP port 0 on 127.0.0.1 to acquire a genuinely free port, then close probe fd.
+  (def- pick-free-port () -> i64 !io
+    (let ((fp (net/acr-tcp-listen-opt 0)))
+      (if (null fp)
+        (error "E2E FAIL: unable to probe free ephemeral TCP port")
+        (let ((lfd (car fp))
+              (port (cdr fp)))
+          (net/acr-tcp-close lfd)
+          port))))
+
+  ;; Run a shell command via libc system() capturing combined stdout/stderr into `out-path`; returns (exit-code . output).
+  (def- run-sh-out ((cmd str) (out-path str)) -> (pair i64 str) (!fs-ro !ffi)
+    (let* ((st (c-system (cat cmd " >\"" out-path "\" 2>&1")))
+           (rc (fxand (fxshr st 8) 255)))
+      (cons rc (read-file out-path))))
+
+  ;; Wait up to `tries * 25ms` until process `spid` is no longer alive.
+  (def- wait-pid-gone ((spid i64) (tries i64)) -> bool (!ffi !actors)
+    (cond
+      ((not (fx= (c-kill spid 0) 0)) t)
+      ((fx<= tries 0) nil)
+      (t (progn (sleep-ms 25) (wait-pid-gone spid (fx- tries 1))))))
+
+  ;; Stop background server process cleanly (SIGTERM, then SIGKILL fallback if still alive).
+  (def- stop-server ((spid i64)) -> i64 (!ffi !actors)
+    (if (fx> spid 0)
+      (progn
+        (c-kill spid 15)
+        (if (wait-pid-gone spid 20)
+          0
+          (progn (c-kill spid 9) (wait-pid-gone spid 20) 0)))
+      0))
+
+  ;; Poll GET /health and GET /metrics until HTTP 200 matches our server's unique tag, aborting early if `spid` died.
+  (def- wait-health ((spid i64) (port i64) (tag-sub str) (tries i64)) -> bool (!io !actors !ffi)
+    (cond
+      ((fx<= tries 0) nil)
+      ((not (fx= (c-kill spid 0) 0)) nil)
+      (t
+       (let ((hresp (http/acr-http-get "127.0.0.1" port "/health")))
+         (if (and (not (null hresp)) (fx= (get hresp ':status) 200))
+           (let ((mresp (http/acr-http-get "127.0.0.1" port "/metrics")))
+             (if (and (not (null mresp))
+                      (fx= (get mresp ':status) 200)
+                      (str-has? (get mresp ':body) tag-sub))
+               t
+               (progn (sleep-ms 40) (wait-health spid port tag-sub (fx- tries 1)))))
+           (progn (sleep-ms 40) (wait-health spid port tag-sub (fx- tries 1))))))))
+
+  ;; Send one POST /v1/embeddings request and return (status . body).
+  (def- post-emb ((port i64) (body str)) -> (pair i64 str) !io
+    (let* ((hdrs (map "content-type" "application/json"))
+           (resp (http/acr-http-post "127.0.0.1" port "/v1/embeddings" hdrs body)))
+      (if (null resp)
+        (cons -1 "")
+        (cons (get resp ':status) (get resp ':body)))))
+
+  ;; Start alien-embed-serve-host in background on a freshly probed free port, returning (pid . port).
+  ;; Stops the spawned process before raising if readiness or identity verification fails.
+  (def- start-server ((tdir str) (extra-env str)) -> (pair i64 i64) (!io !fs-ro !actors !ffi)
+    (let* ((port (pick-free-port))
+           (tag (fx+ 1000000 (fxand (sys-time-ns) 1073741823)))
+           (tag-sub (cat "\"hbm_bytes\":" (str tag) ","))
+           (pidfile (cat tdir "/srv_" (str port) "_" (str tag) ".pid"))
+           (logfile (cat tdir "/srv_" (str port) "_" (str tag) ".log"))
+           (tik (cat tdir "/mini.tiktoken"))
+           (cmd (cat "env LD_LIBRARY_PATH=\"build:${LD_LIBRARY_PATH:-}\" "
+                     "AE_MODE=serve AE_PORT=" (str port) " AE_ACCEPTORS=1 "
+                     "AE_STUB_HBM_TAG=" (str tag) " "
+                     "AE_TOK_FILE=\"" tik "\" " extra-env
+                     " ./build/alien-embed-serve-host >\"" logfile "\" 2>&1 & "
+                     "printf '%d' \"$!\" >\"" pidfile "\""))
+           (_r (c-system cmd))
+           (pid-s (s/trim (read-file pidfile)))
+           (pid (s/parse-int-strict pid-s)))
+      (check (and (not (null pid)) (fx> pid 0)) (cat "invalid server pid: " pid-s))
+      (if (wait-health pid port tag-sub 100)
+        (cons pid port)
+        (let ((log-txt (read-file logfile)))
+          (stop-server pid)
+          (error (cat "E2E FAIL: server did not become ready with tag " (str tag)
+                      " on port " (str port) ": " log-txt))))))
+
+  ;; Run sequential request assertions on a single server instance.
+  (def- run-seq-reqs ((port i64) (n i64) (body str) (want-st i64) (want-sub1 str)
+                     (want-sub2 str) (label str)) -> i64 !io
+    (if (fx<= n 0)
+      0
+      (let ((pr (post-emb port body)))
+        (check (fx= (car pr) want-st)
+               (cat label ": expected HTTP " (str want-st) " got " (str (car pr)) " body=" (cdr pr)))
+        (check (str-has? (cdr pr) want-sub1)
+               (cat label ": expected '" want-sub1 "' in body=" (cdr pr)))
+        (if (fx> (len want-sub2) 0)
+          (check (str-has? (cdr pr) want-sub2)
+                 (cat label ": expected '" want-sub2 "' in body=" (cdr pr)))
+          0)
+        (run-seq-reqs port (fx- n 1) body want-st want-sub1 want-sub2 label))))
+
+  ;; Run one sequential server scenario with guaranteed server teardown on both pass and failure.
+  (def- test-serve-seq ((tdir str) (extra-env str) (nreqs i64) (body str)
+                        (want-st i64) (want-sub1 str) (want-sub2 str) (label str))
+    -> i64 (!io !fs-ro !actors !ffi !try)
+    (let* ((sp (start-server tdir extra-env))
+           (spid (car sp))
+           (port (cdr sp))
+           (res (xa-try (lambda () -> i64
+                          (run-seq-reqs port nreqs body want-st want-sub1 want-sub2 label)))))
+      (stop-server spid)
+      (if (and (vecp res) (eq (at res 0) 'ok))
+        (progn (print (cat "[PASS] embed_serve " label)) 0)
+        (error (str (at res 1))))))
+
+  ;; Collect 3 tagged actor replies (tag -> (status . body)) into a map.
+  (def- collect-3 ((rem i64) (acc (map str (pair i64 str)))) -> (map str (pair i64 str)) !actors
+    (if (fx<= rem 0)
+      acc
+      (recv-match
+        ((list tag st body) (collect-3 (fx- rem 1) (put acc tag (cons st body)))))))
+
+  ;; Poll until sentinel file `path` exists (deterministic barrier proving batch 0 entered submit_slot).
+  (def- wait-marker ((path str) (tries i64)) -> bool (!actors !ffi)
+    (cond
+      ((fx<= tries 0) nil)
+      ((fx= (c-access path 0) 0) t)
+      (t (progn (sleep-ms 10) (wait-marker path (fx- tries 1))))))
+
+  ;; Build a string repeating ASCII byte `ch` `n` times.
+  (def- repeat-ch ((ch i64) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb)
+      (repeat-ch ch (fx- n 1) (strbuf-push-byte! sb ch))))
+
+  ;; Run coalesced 2-request mixed-status batch scenario on embed_serve with guaranteed server teardown.
+  ;; Batch 0 writes a marker and holds submit_slot for 250ms while req1 (2 toks -> bin 0 -> packed idx 0) and
+  ;; req2 (141 toks -> bin 1 -> packed idx 1, 281 toks -> bin 2 -> packed idx 2) coalesce into batch 1 (>= 3 seqs).
+  (def- test-serve-coalesced ((tdir str) (pat str)
+                              (r1-st i64) (r1-sub str)
+                              (r2-st i64) (r2-sub1 str) (r2-sub2 str)
+                              (label str)) -> i64 (!io !fs-ro !actors !ffi !try)
+    (let* ((marker (cat tdir "/b0_" (str (sys-time-ns)) ".mark"))
+           (extra (cat "AE_STUB_SUBMIT_DELAY_MS=250 AE_STUB_BATCH0_MARKER=\"" marker
+                       "\" AE_STUB_EXPECT_BATCH1_MIN_SEQS=3 AE_STUB_ITEM_STATUS_PAT=" pat))
+           (sp (start-server tdir extra))
+           (spid (car sp))
+           (port (cdr sp))
+           (res (xa-try
+                  (lambda () -> i64
+                    (let* ((s-b1 (repeat-ch 98 140 (strbuf-new 140)))
+                           (s-b2 (repeat-ch 99 280 (strbuf-new 280)))
+                           (r2-body (cat "{\"input\":[\"" s-b1 "\",\"" s-b2 "\"]}"))
+                           (me (self)))
+                      (spawn (lambda ()
+                               (let ((r (post-emb port "{\"input\":[\"warmup\"]}")))
+                                 (send me (list "r0" (car r) (cdr r))))) nil)
+                      (check (wait-marker marker 200) (cat label " batch 0 marker never appeared"))
+                      (spawn (lambda ()
+                               (let ((r (post-emb port "{\"input\":[\"a\"]}")))
+                                 (send me (list "r1" (car r) (cdr r))))) nil)
+                      (spawn (lambda ()
+                               (let ((r (post-emb port r2-body)))
+                                 (send me (list "r2" (car r) (cdr r))))) nil)
+                      (let* ((m (collect-3 3 (map)))
+                             (p0 (get m "r0"))
+                             (p1 (get m "r1"))
+                             (p2 (get m "r2")))
+                        (check (fx= (car p0) 200) (cat label " r0 expected 200 got " (str (car p0))))
+                        (check (fx= (car p1) r1-st) (cat label " r1 expected " (str r1-st) " got " (str (car p1)) " body=" (cdr p1)))
+                        (check (str-has? (cdr p1) r1-sub) (cat label " r1 missing '" r1-sub "' in " (cdr p1)))
+                        (check (fx= (car p2) r2-st) (cat label " r2 expected " (str r2-st) " got " (str (car p2)) " body=" (cdr p2)))
+                        (check (str-has? (cdr p2) r2-sub1) (cat label " r2 missing '" r2-sub1 "' in " (cdr p2)))
+                        (check (str-has? (cdr p2) r2-sub2) (cat label " r2 missing '" r2-sub2 "' in " (cdr p2)))
+                        0))))))
+      (stop-server spid)
+      (if (and (vecp res) (eq (at res 0) 'ok))
+        (progn (print (cat "[PASS] embed_serve " label)) 0)
+        (error (str (at res 1))))))
+
+  ;; Test alien-embed-vision-host corpus-length parity, exact exit codes, and preset arguments.
+  (def- test-vision-host ((tdir str)) -> i64 (!io !fs-ro !ffi)
+    (let* ((tik (cat tdir "/mini.tiktoken"))
+           (m2 (cat tdir "/manifest_2.txt"))
+           (m1 (cat tdir "/manifest_1.txt"))
+           (t1 (cat tdir "/text_1.txt"))
+           (r1 (run-sh-out (cat "LD_LIBRARY_PATH=\"build:${LD_LIBRARY_PATH:-}\" AE_MODE=bench-vl "
+                                "AE_TOK_FILE=\"" tik "\" AE_IMG_MANIFEST=\"" m2 "\" AE_CORPUS=\"" t1 "\" "
+                                "./build/alien-embed-vision-host") (cat tdir "/v1.out")))
+           (r2 (run-sh-out (cat "LD_LIBRARY_PATH=\"build:${LD_LIBRARY_PATH:-}\" AE_MODE=bench-vl "
+                                "AE_TOK_FILE=\"" tik "\" AE_IMG_MANIFEST=\"" m1 "\" AE_CORPUS=\"" t1 "\" "
+                                "AE_STUB_CHECK_PRESET=\"4,0,12288,64,16,0\" AE_STUB_CREATE_ERR=-7 "
+                                "./build/alien-embed-vision-host") (cat tdir "/v2.out")))
+           (r3 (run-sh-out (cat "LD_LIBRARY_PATH=\"build:${LD_LIBRARY_PATH:-}\" AE_MODE=bench-vit "
+                                "AE_IMG_MANIFEST=\"" m1 "\" "
+                                "AE_STUB_CHECK_PRESET=\"3,0,0,32,32,0\" AE_STUB_CREATE_ERR=-7 "
+                                "./build/alien-embed-vision-host") (cat tdir "/v3.out")))
+           (r4 (run-sh-out (cat "LD_LIBRARY_PATH=\"build:${LD_LIBRARY_PATH:-}\" AE_MODE=bogus "
+                                "./build/alien-embed-vision-host") (cat tdir "/v4.out")))
+           (r5 (run-sh-out (cat "LD_LIBRARY_PATH=\"build:${LD_LIBRARY_PATH:-}\" AE_MODE=bench-vl "
+                                "AE_TOK_FILE=\"" tik "\" AE_IMG_MANIFEST=\"" m1 "\" AE_CORPUS=\"" t1 "\" "
+                                "AE_STUB_WARMUP_ERR=-8 ./build/alien-embed-vision-host") (cat tdir "/v5.out")))
+           (r6 (run-sh-out (cat "LD_LIBRARY_PATH=\"build:${LD_LIBRARY_PATH:-}\" AE_MODE=bench-vl "
+                                "AE_TOK_FILE=\"" tik "\" AE_IMG_MANIFEST=\"" m1 "\" AE_CORPUS=\"" t1 "\" "
+                                "AE_ITERS=2 AE_STUB_HBM_TAG=4242 ./build/alien-embed-vision-host") (cat tdir "/v6.out"))))
+      (check (fx= (car r1) 1) (cat "vision mismatch rc expected 1 got " (str (car r1))))
+      (check (str-has? (cdr r1) "CORPUS_LEN_MISMATCH: imgs=2 texts=1") (cat "vision mismatch out=" (cdr r1)))
+      (check (fx= (car r2) 1) (cat "vision vl preset rc expected 1 got " (str (car r2))))
+      (check (str-has? (cdr r2) "CREATE_ERR: -7") (cat "vision vl preset out=" (cdr r2)))
+      (check (fx= (car r3) 1) (cat "vision vit preset rc expected 1 got " (str (car r3))))
+      (check (str-has? (cdr r3) "CREATE_ERR: -7") (cat "vision vit preset out=" (cdr r3)))
+      (check (fx= (car r4) 1) (cat "vision bogus mode rc expected 1 got " (str (car r4))))
+      (check (fx= (car r5) 1) (cat "vision warmup err rc expected 1 got " (str (car r5))))
+      (check (str-has? (cdr r5) "INIT_ERR: -8") (cat "vision warmup err out=" (cdr r5)))
+      (check (fx= (car r6) 0) (cat "vision vl ok rc expected 0 got " (str (car r6)) " out=" (cdr r6)))
+      (check (str-has? (cdr r6) "\"items\":2") (cat "vision vl ok items out=" (cdr r6)))
+      (check (str-has? (cdr r6) "\"hbm_bytes\":4242,\"kv_cache_bytes\":0") (cat "vision vl ok hbm out=" (cdr r6)))
+      ;; Sanity-check e2e_ns is a small positive duration (< 1e12 ns), not t1 + t0 (> 1e18 ns)
+      (let* ((o6 (cdr r6))
+             (p0 (s/index-of o6 "\"e2e_ns\":"))
+             (p1 (if (fx>= p0 0) (s/index-of (sub o6 (fx+ p0 9) (len o6)) ",") -1))
+             (ns-s (if (and (fx>= p0 0) (fx> p1 0)) (sub o6 (fx+ p0 9) (fx+ (fx+ p0 9) p1)) ""))
+             (ns-v (s/parse-int-strict ns-s)))
+        (check (and (not (null ns-v)) (fx>= ns-v 0) (fx< ns-v 1000000000000))
+               (cat "vision vl e2e_ns out of range: " ns-s)))
+      (print "[PASS] embed_vision length-parity, exit-code, preset, and bench-vl checks")
+      0))
+
+  ;; Minimal valid 1x1 RGB JPEG encoded as base64 for vision-host smoke runs.
+  (def- mini-jpg-b64 () -> str
+    (cat "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQ"
+         "ERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU"
+         "FBQUFBQUFBQUFBQUFBT/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAA"
+         "AAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAAAv/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AJeAYP/Z"))
+
+  ;; Run all host E2E scenarios inside temp dir `tdir`.
+  (def- run-all-e2e ((tdir str)) -> i64 (!io !fs-ro !fs-rw !actors !ffi !try)
+    (let ((jpg (match (b64/base64-decode (mini-jpg-b64))
+                 ((res/Ok b) b)
+                 ((res/Err e) (error (cat "E2E FAIL: mini jpeg decode " e))))))
+      (write-file (cat tdir "/mini.tiktoken") (build-mini-tik 0 (strbuf-new 4096)))
+      (write-file (cat tdir "/img1.jpg") jpg)
+      (write-file (cat tdir "/img2.jpg") jpg)
+      (write-file (cat tdir "/manifest_2.txt") (cat tdir "/img1.jpg\n" tdir "/img2.jpg\n"))
+      (write-file (cat tdir "/manifest_1.txt") (cat tdir "/img1.jpg\n"))
+      (write-file (cat tdir "/text_1.txt") "hello\n")
+      (test-vision-host tdir)
+      (test-serve-seq tdir "AE_STUB_ITEM_STATUS=0" 2
+                      "{\"input\":[\"hi\",\"there\"]}" 200 "\"embedding\":[1" "" "normal HTTP 200")
+      (test-serve-seq tdir "AE_STUB_ITEM_STATUS=2" 1
+                      "{\"input\":[\"hi\",\"there\"]}" 200 "\"embedding\":[1" "\"embedding\":[2"
+                      "zero-norm warning status 2 -> HTTP 200")
+      (test-serve-seq tdir "AE_STUB_ITEM_STATUS_PAT=02" 1
+                      "{\"input\":[\"hi\",\"a much longer text\"]}" 200 "\"embedding\":[1" "\"embedding\":[2"
+                      "single-req mixed 02 (ok + zero-norm warning) -> HTTP 200")
+      (test-serve-seq tdir "AE_STUB_ITEM_STATUS=1" 2
+                      "{\"input\":[\"hi\",\"there\"]}" 500 "\"code\":-24" "" "all-nonfinite -> -24")
+      (test-serve-seq tdir "AE_STUB_QUERY_ERR=-9" 5
+                      "{\"input\":[\"hi\",\"there\"]}" 500 "\"code\":-9" "" "query error -> slot-freed")
+      (test-serve-seq tdir "AE_STUB_ITEM_STATUS_PAT=01" 1
+                      "{\"input\":[\"hi\",\"a much longer text\"]}" 500 "\"code\":-24" ""
+                      "single-req mixed 01 -> -24")
+      (test-serve-coalesced tdir "100"
+                            500 "\"code\":-24" 200 "\"embedding\":[2" "\"embedding\":[3"
+                            "coalesced 2-req mixed 100 (req1=-24, req2=200 [2,3])")
+      (test-serve-coalesced tdir "120"
+                            500 "\"code\":-24" 200 "\"embedding\":[2" "\"embedding\":[3"
+                            "coalesced 2-req mixed 120 (req1=-24, req2=200 with warn status 2)")
+      (test-serve-coalesced tdir "001"
+                            200 "\"embedding\":[1" 500 "\"code\":-24" "\"code\":-24"
+                            "coalesced 2-req mixed 001 (req1=200 [1], req2=-24)")
+      0))
+
+  ;; Entry point: create temp fixture dir, run all host e2e tests, and always remove temp dir.
+  (def main-entry () -> i64 (!io !fs-ro !fs-rw !actors !ffi !try)
+    (let* ((tmpbase (ffi/ae-getenv "TMPDIR" "/tmp"))
+           (pid (c-getpid))
+           (tdir (cat tmpbase "/ae_e2e_" (str pid) "_" (str (sys-time-ns))))
+           (_mk (c-system (cat "mkdir -p \"" tdir "\"")))
+           (res (xa-try (lambda () -> i64 (run-all-e2e tdir)))))
+      (c-system (cat "rm -rf \"" tdir "\""))
+      (if (and (vecp res) (eq (at res 0) 'ok))
+        (progn (print "ALL EMBED HOST E2E TESTS PASSED!") 0)
+        (error (str (at res 1))))))
+
+  (main-entry))

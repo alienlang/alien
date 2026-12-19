@@ -1,0 +1,283 @@
+;;; ext/ml/fsm/tests/adv_regex.aln -- Pure-Alien adversarial regex, UTF-8, & ECMA-262 whitespace tests.
+;;; Covers top-level shorthands (\d/\w/\D/\W), negated classes ([^\W]), single-literal class tails,
+;;; reverse-CSR DFA trimming, and ECMA-262 \s/\S across all 25 whitespace scalars and invalid UTF-8.
+
+(module adv_regex
+  (import adv_abi :as A)
+  (export run-regex-adversarial)
+
+  ;; Encode one Unicode scalar `cp` as a UTF-8 byte string.
+  (def- cp-str ((cp i64)) -> str
+    (strbuf-to-str (A/push-utf8-cp! (strbuf-new 4) cp)))
+
+  ;; True iff `cp` is one of the 25 ECMA-262 whitespace / line-terminator scalars.
+  (def- is-ecma-ws? ((cp i64)) -> bool
+    (or (and (fx>= cp 9) (fx<= cp 13))
+        (fx= cp 32) (fx= cp 160) (fx= cp 5760)
+        (and (fx>= cp 8192) (fx<= cp 8202))
+        (fx= cp 8232) (fx= cp 8233) (fx= cp 8239)
+        (fx= cp 8287) (fx= cp 12288) (fx= cp 65279)))
+
+  ;; Check membership of a list of raw byte strings against compiled regex `(gp, gsz)`.
+  (def- check-raw-list ((vp int) (gp int) (gsz i64) (xs (list str)) (want bool) (label str)) -> i64 (!io !ffi)
+    (if (null xs) 0
+      (let ((got (A/accepts-bytes? vp gp gsz (car xs))))
+        (A/assert-true (eq got want) (cat label " mismatch on raw bytes"))
+        (check-raw-list vp gp gsz (cdr xs) want label))))
+
+  ;; Check membership of a list of Unicode scalars against compiled regex `(gp, gsz)`.
+  (def- check-cp-list ((vp int) (gp int) (gsz i64) (cps (list i64)) (want-ws bool) (label str)) -> i64 (!io !ffi)
+    (if (null cps) 0
+      (let* ((cp (car cps))
+             (want (if want-ws (is-ecma-ws? cp) (not (is-ecma-ws? cp))))
+             (got (A/accepts-bytes? vp gp gsz (cp-str cp))))
+        (A/assert-true (eq got want) (cat label " mismatch on U+" (str cp)))
+        (check-cp-list vp gp gsz (cdr cps) want-ws label))))
+
+  ;; All 25 ECMA-262 whitespace scalars + tight boundary neighbors around every UTF-8 range fragment.
+  (def- ecma-ws-probe-cps () -> (list i64)
+    (list
+      ;; ASCII boundaries
+      0 8 9 10 11 12 13 14 31 32 33 47 48 57 58 65 95 127
+      ;; 2-byte C2 (NBSP U+00A0), C3..DF boundaries
+      128 159 160 161 191 192 224 233 1635 2047
+      ;; 3-byte E0 (U+0800..U+0FFF), E1 (Ogham U+1680), E2 (U+2000..200A, 2028, 2029, 202F, 205F)
+      2048 4095 4096 5759 5760 5761 5791 5824 8191
+      8192 8193 8197 8201 8202 8203
+      8231 8232 8233 8234 8238 8239 8240 8255 8256
+      8286 8287 8288 8319 8320 12287
+      ;; 3-byte E3 (U+3000), E4..EC, ED (surrogate boundary), EE, EF (U+FEFF)
+      12288 12289 12351 12352 16384 20013 55295 57344 61440 65278 65279 65280 65535
+      ;; 4-byte F0, F1..F3, F4
+      65536 128512 262144 1048576 1114111))
+
+  ;; Strictly invalid / truncated / overlong / surrogate UTF-8 byte sequences (rejected by both \s and \S).
+  (def- invalid-utf8-bytes () -> (list str)
+    (list
+      (A/str-from-bytes (list 193 128))
+      (A/str-from-bytes (list 193 160))
+      (A/str-from-bytes (list 194 127))
+      (A/str-from-bytes (list 194 192))
+      (A/str-from-bytes (list 195 127))
+      (A/str-from-bytes (list 195 192))
+      (A/str-from-bytes (list 224 128))
+      (A/str-from-bytes (list 224 154 128))
+      (A/str-from-bytes (list 224 159 191))
+      (A/str-from-bytes (list 224 160 127))
+      (A/str-from-bytes (list 225 154 127))
+      (A/str-from-bytes (list 226 128 127))
+      (A/str-from-bytes (list 226 128 192))
+      (A/str-from-bytes (list 226 129 127))
+      (A/str-from-bytes (list 226 129 192))
+      (A/str-from-bytes (list 227 128 127))
+      (A/str-from-bytes (list 237 160 128))
+      (A/str-from-bytes (list 237 191 191))
+      (A/str-from-bytes (list 239 187 127))
+      (A/str-from-bytes (list 239 187 192))
+      ;; Truncated 4-byte leads with 3 bytes (e.g. F0 BB BF and F0 80 80)
+      (A/str-from-bytes (list 240 128 128))
+      (A/str-from-bytes (list 240 187 191))
+      (A/str-from-bytes (list 240 143 191 191))
+      (A/str-from-bytes (list 240 144 128 127))
+      (A/str-from-bytes (list 240 192 128 128))
+      (A/str-from-bytes (list 241 127 128 128))
+      (A/str-from-bytes (list 241 192 128 128))
+      (A/str-from-bytes (list 241 128 128 127))
+      (A/str-from-bytes (list 244 127 128 128))
+      (A/str-from-bytes (list 244 144 128 128))
+      (A/str-from-bytes (list 245 128 128 128))))
+
+  ;; Valid non-whitespace UTF-8 sequences adjacent to every ECMA-262 whitespace & range fragment
+  ;; (rejected by \s, accepted by \S).
+  (def- adj-valid-nonws-bytes () -> (list str)
+    (list
+      (A/str-from-bytes (list 195 160))
+      (A/str-from-bytes (list 225 153 128))
+      (A/str-from-bytes (list 225 155 128))
+      (A/str-from-bytes (list 225 154 129))
+      (A/str-from-bytes (list 226 154 128))
+      (A/str-from-bytes (list 226 128 139))
+      (A/str-from-bytes (list 226 128 167))
+      (A/str-from-bytes (list 226 128 170))
+      (A/str-from-bytes (list 226 128 174))
+      (A/str-from-bytes (list 226 128 176))
+      (A/str-from-bytes (list 226 129 158))
+      (A/str-from-bytes (list 226 129 160))
+      (A/str-from-bytes (list 226 130 128))
+      (A/str-from-bytes (list 227 128 129))
+      (A/str-from-bytes (list 227 129 128))
+      (A/str-from-bytes (list 227 191 128))
+      (A/str-from-bytes (list 227 129 191))
+      (A/str-from-bytes (list 228 191 128))
+      (A/str-from-bytes (list 236 128 128))
+      (A/str-from-bytes (list 237 128 128))
+      (A/str-from-bytes (list 238 187 191))
+      (A/str-from-bytes (list 239 186 191))
+      (A/str-from-bytes (list 239 188 191))
+      (A/str-from-bytes (list 239 187 190))
+      (A/str-from-bytes (list 240 191 128 128))
+      (A/str-from-bytes (list 240 144 191 128))
+      (A/str-from-bytes (list 240 144 128 191))
+      (A/str-from-bytes (list 241 191 128 128))
+      (A/str-from-bytes (list 241 128 191 128))
+      (A/str-from-bytes (list 241 128 128 191))
+      (A/str-from-bytes (list 243 128 128 128))))
+
+  ;; Check invalid UTF-8 sequences must never be accepted, and adjacent valid non-ws must match (not want-ws).
+  (def- check-ws-pattern ((vp int) (pat str) (want-ws bool)) -> i64 (!io !ffi)
+    (let ((r (A/fsm-compile-regex vp pat 0)))
+      (A/assert-true (fx> (car r) 0) (cat "compile failed for " pat))
+      (let ((gp (car (cdr (cdr r))))
+            (gsz (car r)))
+        (check-cp-list vp gp gsz (ecma-ws-probe-cps) want-ws pat)
+        (check-raw-list vp gp gsz (invalid-utf8-bytes) nil (cat pat " invalid-utf8"))
+        (check-raw-list vp gp gsz (adj-valid-nonws-bytes) (not want-ws) (cat pat " adj-nonws"))
+        (A/fsm-free-aligned (cdr r))
+        0)))
+
+  ;; Test top-level shorthands, bracket classes ending in single literals, reverse-CSR trimming, & UTF-8 atoms.
+  (def- test-shorthands-and-classes ((vp int)) -> i64 (!io !ffi)
+    (let ((e-acute (cp-str 233))
+          (ar-3 (cp-str 1635))
+          (nbsp (cp-str 160))
+          (ls (cp-str 8232))
+          (ps (cp-str 8233))
+          (cjk (cp-str 20013))
+          (emoji (cp-str 128512)))
+      ;; Top-level \d and \w+ must reject non-ASCII scalars
+      (A/assert-compiles-accepts-rejects vp 1 "\\d" 0
+        (list "0" "5" "9") (list "a" e-acute ar-3 nbsp emoji) "top-\\d")
+      (A/assert-compiles-accepts-rejects vp 1 "\\w+" 0
+        (list "a" "Z_09" "_") (list "" "-" e-acute ar-3 nbsp emoji) "top-\\w+")
+      ;; [^\W], \W, [\W], \D, [\D], [^\D] with exact ASCII range boundaries (0, 47, 58, 64, 91, 94, 96, 123, 127)
+      (let ((b-nul (A/str-from-bytes (list 0)))
+            (b-del (A/str-from-bytes (list 127))))
+        (A/assert-compiles-accepts-rejects vp 1 "[^\\W]" 0
+          (list "0" "9" "A" "Z" "_" "a" "z")
+          (list b-nul "/" ":" "@" "[" "^" "`" "{" b-del "-" " " e-acute ar-3 nbsp emoji) "neg-\\W")
+        (A/assert-compiles-accepts-rejects vp 1 "\\W" 0
+          (list b-nul "/" ":" "@" "[" "^" "`" "{" b-del "-" " " e-acute ar-3 nbsp emoji)
+          (list "0" "9" "A" "Z" "_" "a" "z") "top-\\W")
+        (A/assert-compiles-accepts-rejects vp 1 "[\\W]" 0
+          (list b-nul "/" ":" "@" "[" "^" "`" "{" b-del "-" " " e-acute nbsp emoji)
+          (list "0" "9" "A" "Z" "_" "a" "z") "cls-\\W")
+        (A/assert-compiles-accepts-rejects vp 1 "\\D" 0
+          (list b-nul "/" ":" b-del "a" e-acute ls ps emoji) (list "0" "9") "top-\\D")
+        (A/assert-compiles-accepts-rejects vp 1 "[\\D]" 0
+          (list b-nul "/" ":" b-del "a" e-acute ls ps emoji) (list "0" "9") "cls-\\D")
+        (A/assert-compiles-accepts-rejects vp 1 "[^\\D]" 0
+          (list "0" "9") (list b-nul "/" ":" b-del "a" e-acute emoji) "neg-\\D"))
+      ;; Large 512-state & 2049-edge page-boundary DFA regexes + multi-predecessor CSR trimming regression
+      (A/assert-compiles-accepts-rejects vp 1
+        "(a|b)*a(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)" 0
+        (list "abbbbbbbb" "bbabbbbbbbb") (list "bbbbbbbbb" "abbbbbbb") "regex-dfa-512")
+      (A/assert-compiles-accepts-rejects vp 1
+        "x(a|b)*a(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)(a|b)" 0
+        (list "xabbbbbbbbbb" "xbbabbbbbbbbbb") (list "xbbbbbbbbbb" "abbbbbbbbbb") "regex-dfa-4097-edges")
+      (A/assert-compiles-accepts-rejects vp 1 "0123456789abcdefg" 0
+        (list "0123456789abcdefg") (list "0123456789abcdef" "0123456789abcdefgh") "regex-17-edges")
+      (A/assert-compiles-accepts-rejects vp 1
+        "((\")+|a|(\\\\|\\x22))((b|[ab])|(a)*|b)" 0
+        (list "ab" "aa" "\"\"b" "\\b" "\"a") (list "" "b" "c") "regex-multi-pred-csr")
+      (A/assert-compiles-accepts-rejects vp 1 "([ab]x|cy)" 0
+        (list "ax" "bx" "cy") (list "ay" "cx" "a") "regex-dup-target-adj")
+      ;; Non-word repetition before ASCII letter (reverse-CSR fill stride & non-empty root mask)
+      (A/assert-no-dead-ends vp 1 "\\W+a" 0 4 300 "regex-W-plus-a-nodead")
+      (A/assert-compiles-accepts-rejects vp 1 "\\W+a" 0
+        (list "!a" "--a" " a") (list "" "a" "!" "aa") "regex-W-plus-a")
+      (A/assert-compiles-accepts-rejects vp 1 "[\\d]" 0
+        (list "0" "5") (list "a" e-acute ar-3) "cls-\\d")
+      (A/assert-compiles-accepts-rejects vp 1 "[^\\d]" 0
+        (list "a" e-acute emoji) (list "0" "5") "neg-\\d")
+      (A/assert-compiles-accepts-rejects vp 1 "[^\\d\\s]" 0
+        (list "a" e-acute cjk emoji) (list "0" "9" " " "\t" nbsp ls ps) "neg-\\d\\s")
+      (A/assert-compiles-accepts-rejects vp 1 "[\\s\\S]" 0
+        (list "a" "0" " " "\n" nbsp ls ps cjk emoji) (list "" (A/str-from-bytes (list 240 187 191))) "cls-\\s\\S")
+      (A/assert-compiles-accepts-rejects vp 1 "." 0
+        (list "a" "0" " " nbsp cjk emoji) (list "\n" "\r" ls ps (A/str-from-bytes (list 237 160 128))) "dot")
+      ;; Bracket classes ending in a single literal
+      (A/assert-compiles-accepts-rejects vp 1 "[abc]" 0 (list "a" "b" "c") (list "d" "") "cls-abc")
+      (A/assert-compiles-accepts-rejects vp 1 "[+-]x" 0 (list "+x" "-x") (list "x" "*x") "cls-pm")
+      (A/assert-compiles-accepts-rejects vp 1 "[a-cz]" 0 (list "a" "b" "c" "z") (list "d" "y") "cls-a-cz")
+      (A/assert-compiles-accepts-rejects vp 1 "[]a]" 0 (list "]" "a") (list "b") "cls-first-rbracket")
+      ;; Byte-0 transition
+      (A/assert-compiles-accepts-rejects vp 1 "\\x00a" 0
+        (list (A/str-from-bytes (list 0 97))) (list (A/str-from-bytes (list 1 97)) "a") "byte0")
+      ;; Multi-byte UTF-8 scalar atoms under quantifiers & boundary scalars
+      (A/assert-compiles-accepts-rejects vp 1 (cat e-acute "+") 0
+        (list e-acute (cat e-acute e-acute))
+        (list "" (A/str-from-bytes (list 195 169 169)) (A/str-from-bytes (list 195))) "utf8-2b+")
+      (A/assert-compiles-accepts-rejects vp 1 (cat e-acute "?") 0
+        (list "" e-acute) (list (cat e-acute e-acute) (A/str-from-bytes (list 195))) "utf8-2b?")
+      (A/assert-compiles-accepts-rejects vp 1 (cat cjk "{2}") 0
+        (list (cat cjk cjk)) (list cjk (A/str-from-bytes (list 228 184 173 173))) "utf8-3b{2}")
+      (A/assert-compiles-accepts-rejects vp 1 (cat emoji "+") 0
+        (list emoji (cat emoji emoji)) (list (A/str-from-bytes (list 240 159 152 128 128))) "utf8-4b+")
+      (A/assert-compiles-accepts-rejects vp 1 (cat (cp-str 2048) "+") 0
+        (list (cp-str 2048) (cat (cp-str 2048) (cp-str 2048))) (list (A/str-from-bytes (list 224 160 128 128))) "utf8-e0+")
+      (A/assert-compiles-accepts-rejects vp 1 (cat (cp-str 55295) "+") 0
+        (list (cp-str 55295)) (list (A/str-from-bytes (list 237 160 128))) "utf8-ed+")
+      (A/assert-compiles-accepts-rejects vp 1 (cat (cp-str 65536) "+") 0
+        (list (cp-str 65536)) (list (A/str-from-bytes (list 240 128 128 128))) "utf8-f0+")
+      (A/assert-compiles-accepts-rejects vp 1 (cat (cp-str 1114111) "+") 0
+        (list (cp-str 1114111)) (list (A/str-from-bytes (list 244 144 128 128))) "utf8-f4+")
+      0))
+
+  ;; Verify invalid UTF-8 regex patterns all fail closed with -4.
+  (def- check-bad-utf8-loop ((vp int) (pats (list str))) -> i64 (!io !ffi)
+    (if (null pats) 0
+      (progn
+        (A/assert-reject-syntax vp 1 (car pats) 0 "bad-utf8-regex")
+        (check-bad-utf8-loop vp (cdr pats)))))
+
+  ;; Run the full adversarial regex suite.
+  (def run-regex-adversarial ((vp int)) -> i64 (!io !ffi)
+    (progn
+      (test-shorthands-and-classes vp)
+      ;; Exhaustive ECMA-262 whitespace & non-whitespace parity on all 6 forms
+      (check-ws-pattern vp "\\s" t)
+      (check-ws-pattern vp "[\\s]" t)
+      (check-ws-pattern vp "[^\\S]" t)
+      ;; Exercise slab reuse right after [^\S] reverse-CSR allocation (pins tot-e accumulator init)
+      (A/assert-compiles-accepts-rejects vp 0
+        "{\"type\":\"string\",\"pattern\":\"^([a-c]\\\"{1,2}|\\\\d{1,2}|\\\\\\\\{1,2}\\\\x22b*)$\"}" 0
+        (list "\"0\"" "\"42\"") (list "\"\"" "\"a\"") "regex-post-ws-slab-reuse")
+      (check-ws-pattern vp "\\S" nil)
+      (check-ws-pattern vp "[\\S]" nil)
+      (check-ws-pattern vp "[^\\s]" nil)
+      ;; Invalid UTF-8 sequences in regex patterns must fail closed (-4)
+      (check-bad-utf8-loop vp
+        (list
+          (A/str-from-bytes (list 128))
+          (A/str-from-bytes (list 192 175))
+          (A/str-from-bytes (list 193 191))
+          (A/str-from-bytes (list 195))
+          (A/str-from-bytes (list 195 127))
+          (A/str-from-bytes (list 195 192))
+          (A/str-from-bytes (list 224 128 128))
+          (A/str-from-bytes (list 224 159 191))
+          (A/str-from-bytes (list 224 192 128))
+          (A/str-from-bytes (list 225 127 128))
+          (A/str-from-bytes (list 225 192 128))
+          (A/str-from-bytes (list 225 128 127))
+          (A/str-from-bytes (list 225 128 192))
+          (A/str-from-bytes (list 237 127 128))
+          (A/str-from-bytes (list 237 160 128))
+          (A/str-from-bytes (list 237 191 191))
+          (A/str-from-bytes (list 228 184))
+          (A/str-from-bytes (list 228 184 65))
+          (A/str-from-bytes (list 240 128 128 128))
+          (A/str-from-bytes (list 240 143 191 191))
+          (A/str-from-bytes (list 240 192 128 128))
+          (A/str-from-bytes (list 241 127 128 128))
+          (A/str-from-bytes (list 241 192 128 128))
+          (A/str-from-bytes (list 241 128 127 128))
+          (A/str-from-bytes (list 241 128 128 127))
+          (A/str-from-bytes (list 244 127 128 128))
+          (A/str-from-bytes (list 244 144 128 128))
+          (A/str-from-bytes (list 245 128 128 128))
+          (A/str-from-bytes (list 240 159 152))
+          (A/str-from-bytes (list 240 159 152 65))
+          (A/str-from-bytes (list 255))))
+      (print "[PASS] test_regex_utf8_and_classes")
+      0)))

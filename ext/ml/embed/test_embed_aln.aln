@@ -1,0 +1,480 @@
+;;; ./ext/ml/embed/test_embed_aln.aln
+;;; Self-contained Pure-.aln regression tests for embed_packer, embed_tok, and embed_img.
+;;; Writes its own temporary mini.tiktoken fixture and cleans up after running.
+
+(module main
+  (import result :as res)
+  (import base64 :as b64)
+  (import jpeg_enc :as jenc)
+  (import embed_ffi :as ffi)
+  (import embed_packer :as pk)
+  (import embed_tok :as etok)
+  (import embed_img :as eimg)
+
+  (extern-c c-unlink "unlink" ((p c-str)) -> i32)
+
+  ;; Fail closed if got != want.
+  (def- assert-eq ((label str) (got i64) (want i64)) -> i64 !io
+    (if (fx= got want)
+      0
+      (error (cat "ASSERT FAIL [" label "]: got=" (str got) " want=" (str want)))))
+
+  ;; Build a 2-element sequence vector for packer tests.
+  (def- make-seq-pair ((v0 i32-vec) (v1 i32-vec)) -> (vec i32-vec)
+    (vec v0 v1))
+
+  ;; Generate a self-contained mini.tiktoken vocabulary file:
+  ;; ranks 0..255 = single bytes, 256 = [0x82, 0xB2], 257 = [0x82, 0xB2, '!'],
+  ;; 258 = [0xE0, 0x82, 0xB2, '!'] (overlong 3-byte UTF-8), 259 = [0xED, 0xA0, 0x80, '!'] (surrogate).
+  (def- build-single-byte-lines ((b i64) (sb !strbuf)) -> str
+    (if (fx>= b 256)
+      (strbuf-to-str sb)
+      (let* ((s1 (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+             (line (cat (b64/base64-encode s1) " " (str b) "\n")))
+        (build-single-byte-lines (fx+ b 1) (strbuf-push-str! sb line)))))
+
+  ;; Build and write the temporary mini.tiktoken fixture file.
+  (def- write-mini-tiktoken ((path str)) -> i64 (!io !fs-rw)
+    (let* ((base (build-single-byte-lines 0 (strbuf-new 4096)))
+           (t256 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 130) 178)))
+           (t257 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3) 130) 178) 33)))
+           (t258 (strbuf-to-str
+                   (strbuf-push-byte!
+                     (strbuf-push-byte!
+                       (strbuf-push-byte!
+                         (strbuf-push-byte! (strbuf-new 4) 224) 130) 178) 33)))
+           (t259 (strbuf-to-str
+                   (strbuf-push-byte!
+                     (strbuf-push-byte!
+                       (strbuf-push-byte!
+                         (strbuf-push-byte! (strbuf-new 4) 194) 178) 194) 178)))
+           (t260 (strbuf-to-str
+                   (strbuf-push-byte!
+                     (strbuf-push-byte!
+                       (strbuf-push-byte!
+                         (strbuf-push-byte!
+                           (strbuf-push-byte!
+                             (strbuf-push-byte! (strbuf-new 6) 224) 165) 166) 224) 165) 166)))
+           (t261 (strbuf-to-str
+                   (strbuf-push-byte!
+                     (strbuf-push-byte!
+                       (strbuf-push-byte!
+                         (strbuf-push-byte!
+                           (strbuf-push-byte!
+                             (strbuf-push-byte! (strbuf-new 6) 239) 188) 144) 239) 188) 144)))
+           (t262 (strbuf-to-str
+                   (strbuf-push-byte!
+                     (strbuf-push-byte!
+                       (strbuf-push-byte!
+                         (strbuf-push-byte! (strbuf-new 4) 217) 160) 217) 160)))
+           (t263 (strbuf-to-str
+                   (strbuf-push-byte!
+                     (strbuf-push-byte!
+                       (strbuf-push-byte! (strbuf-new 3) 194) 192) 33)))
+           (t264 (strbuf-to-str
+                   (strbuf-push-byte!
+                     (strbuf-push-byte!
+                       (strbuf-push-byte!
+                         (strbuf-push-byte! (strbuf-new 4) 239) 192) 144) 33)))
+           (t265 (strbuf-to-str
+                   (strbuf-push-byte!
+                     (strbuf-push-byte!
+                       (strbuf-push-byte!
+                         (strbuf-push-byte! (strbuf-new 4) 239) 188) 192) 33)))
+           (t266 (strbuf-to-str
+                   (strbuf-push-byte!
+                     (strbuf-push-byte!
+                       (strbuf-push-byte!
+                         (strbuf-push-byte! (strbuf-new 4) 224) 192) 166) 33)))
+           (t267 (strbuf-to-str
+                   (strbuf-push-byte!
+                     (strbuf-push-byte!
+                       (strbuf-push-byte!
+                         (strbuf-push-byte! (strbuf-new 4) 217) 161) 217) 161)))
+           (extra (cat (b64/base64-encode t256) " 256\n"
+                       (b64/base64-encode t257) " 257\n"
+                       (b64/base64-encode t258) " 258\n"
+                       (b64/base64-encode t259) " 259\n"
+                       (b64/base64-encode t260) " 260\n"
+                       (b64/base64-encode t261) " 261\n"
+                       (b64/base64-encode t262) " 262\n"
+                       (b64/base64-encode t263) " 263\n"
+                       (b64/base64-encode t264) " 264\n"
+                       (b64/base64-encode t265) " 265\n"
+                       (b64/base64-encode t266) " 266\n"
+                       (b64/base64-encode t267) " 267\n")))
+      (write-file path (cat base extra))
+      0))
+
+  ;; Test 1: embed_packer handles >8192 token sequences, unaligned trailing bytes, and undersized ramps.
+  (def- test-packer-long () -> i64 !io
+    (let* ((vs (make-seq-pair (i32-vec-make 8200 7) (i32-vec-make 100 9)))
+           (pb (pk/pack-text-batch-sorted vs 1024))
+           (pos-b (pk/packedbatch-pos-bytes pb)))
+      (assert-eq "total-toks" (pk/packedbatch-total-toks pb) 8300)
+      (assert-eq "pos-bytes-len" (len pos-b) 33200)
+      (assert-eq "sorted-pos-99" (bytes-u32-at pos-b (fxshl 99 2)) 99)
+      (assert-eq "sorted-pos-100-reset" (bytes-u32-at pos-b (fxshl 100 2)) 0)
+      (assert-eq "sorted-pos-8299" (bytes-u32-at pos-b (fxshl 8299 2)) 8199)
+      (let* ((pb-ns (pk/pack-text-batch-nosort vs 1024))
+             (pos-ns (pk/packedbatch-pos-bytes pb-ns)))
+        (assert-eq "nosort-pos-8199" (bytes-u32-at pos-ns (fxshl 8199 2)) 8199)
+        (assert-eq "nosort-pos-8200-reset" (bytes-u32-at pos-ns (fxshl 8200 2)) 0)
+        (assert-eq "nosort-pos-8299" (bytes-u32-at pos-ns (fxshl 8299 2)) 99))
+      ;; Undersized caller ramp (1 token) with multi-seq batch where max is NOT first element
+      (let* ((s-short (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) 11)))
+             (s-long (strbuf-to-str
+                       (strbuf-push-u32!
+                         (strbuf-push-u32!
+                           (strbuf-push-u32! (strbuf-new 12) 21) 22) 23)))
+             (s-unaligned (cat s-long "X")) ;; 13 bytes -> must align down to 12 bytes (3 toks)!
+             (short-ramp (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) 0)))
+             (mid-ramp (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 8) 0) 1)))
+             (pb2 (pk/pack-packed-str-batch-sorted (vec s-short s-unaligned) 1024 short-ramp))
+             (pb2-first (pk/pack-packed-str-batch-sorted (vec s-unaligned s-short) 1024 mid-ramp))
+             (tok2 (pk/packedbatch-tok-bytes pb2))
+             (pos2 (pk/packedbatch-pos-bytes pb2)))
+        (assert-eq "aligned-tok-len" (len tok2) 16)
+        (assert-eq "aligned-pos-len" (len pos2) 16)
+        (assert-eq "aligned-tok-0" (bytes-u32-at tok2 0) 11)
+        (assert-eq "aligned-tok-1" (bytes-u32-at tok2 4) 21)
+        (assert-eq "aligned-tok-3" (bytes-u32-at tok2 12) 23)
+        (assert-eq "aligned-pos-0" (bytes-u32-at pos2 0) 0)
+        (assert-eq "aligned-pos-1" (bytes-u32-at pos2 4) 0)
+        (assert-eq "aligned-pos-3" (bytes-u32-at pos2 12) 2)
+        (assert-eq "first-max-pos-len" (len (pk/packedbatch-pos-bytes pb2-first)) 16)
+        (assert-eq "first-max-pos-2" (bytes-u32-at (pk/packedbatch-pos-bytes pb2-first) 8) 2)
+        ;; Exact-fit ramp boundary (len(ramp) == max-t * 4) + oversized ramp with unaligned input (pins -4 alignment!)
+        (let* ((exact-ramp (strbuf-to-str
+                             (strbuf-push-u32!
+                               (strbuf-push-u32!
+                                 (strbuf-push-u32! (strbuf-new 12) 0) 1) 2)))
+               (big-ramp (strbuf-to-str
+                           (strbuf-push-u32!
+                             (strbuf-push-u32!
+                               (strbuf-push-u32!
+                                 (strbuf-push-u32!
+                                   (strbuf-push-u32! (strbuf-new 20) 0) 1) 2) 3) 4)))
+               (pb3 (pk/pack-packed-str-batch-sorted (vec s-long s-short) 1024 exact-ramp))
+               (pb4 (pk/pack-packed-str-batch-sorted (vec s-unaligned) 1024 big-ramp)))
+          (assert-eq "exact-ramp-pos-len" (len (pk/packedbatch-pos-bytes pb3)) 16)
+          (assert-eq "exact-ramp-pos-2" (bytes-u32-at (pk/packedbatch-pos-bytes pb3) 8) 2)
+          (assert-eq "exact-ramp-pos-3" (bytes-u32-at (pk/packedbatch-pos-bytes pb3) 12) 0)
+          (assert-eq "big-ramp-unaligned-pos-len" (len (pk/packedbatch-pos-bytes pb4)) 12)
+          (assert-eq "big-ramp-unaligned-tok-len" (len (pk/packedbatch-tok-bytes pb4)) 12))
+        0)))
+
+  ;; Test 2: embed_tok handles max-len <= 0 / 1 / >= 2, valid 2/3-byte Unicode digits,
+  ;; and rejects invalid UTF-8 leads, overlong 3-byte E0 82 B2, and surrogates ED A0 80!
+  (def- test-tok-edges ((tik-path str)) -> i64 (!io !fs-ro)
+    (match (etok/qwen-tok-load tik-path 999)
+      ((res/Err e) (error (cat "tok load failed: " e)))
+      ((res/Ok tok)
+       (progn
+         ;; max-len <= 0 (both 0 and negative -1) -> empty
+         (match (etok/qwen-tok-encode-with-eos tok "abc" 0)
+           ((res/Err e) (error e))
+           ((res/Ok ids) (assert-eq "max-len-0" (i32-vec-len ids) 0)))
+         (match (etok/qwen-tok-encode-with-eos tok "abc" -5)
+           ((res/Err e) (error e))
+           ((res/Ok ids) (assert-eq "max-len-neg" (i32-vec-len ids) 0)))
+         ;; max-len == 1 -> [eos]
+         (match (etok/qwen-tok-encode-with-eos tok "abc" 1)
+           ((res/Err e) (error e))
+           ((res/Ok ids)
+            (progn
+              (assert-eq "max-len-1-len" (i32-vec-len ids) 1)
+              (assert-eq "max-len-1-eos" (i32-vec-ref ids 0) 999))))
+         ;; max-len == 2 -> [a, eos] (tests truncation path)
+         (match (etok/qwen-tok-encode-with-eos tok "abc" 2)
+           ((res/Err e) (error e))
+           ((res/Ok ids)
+            (progn
+              (assert-eq "max-len-2-len" (i32-vec-len ids) 2)
+              (assert-eq "max-len-2-tok0" (i32-vec-ref ids 0) 97)
+              (assert-eq "max-len-2-eos" (i32-vec-ref ids 1) 999))))
+         ;; max-len == 10 -> [a, b, c, eos] (tests non-truncation path)
+         (match (etok/qwen-tok-encode-with-eos tok "abc" 10)
+           ((res/Err e) (error e))
+           ((res/Ok ids)
+            (progn
+              (assert-eq "max-len-10-len" (i32-vec-len ids) 4)
+              (assert-eq "max-len-10-eos" (i32-vec-ref ids 3) 999))))
+         ;; Packed batch encoding with max-len 0 and 2
+         (let ((pk0 (etok/qwen-tok-encode-batch-packed tok (vec "abc") 0))
+               (pk2 (etok/qwen-tok-encode-batch-packed tok (vec "abc") 2)))
+           (assert-eq "batch-packed-max0" (len (at pk0 0)) 0)
+           (assert-eq "batch-packed-max2" (len (at pk2 0)) 8))
+         ;; 1) Invalid lead 0x82 0xB2 + '!' stays ONE piece (id 257); valid C2 B2 (U+00B2) + '!' splits (len 3)!
+         (let* ((bad-s (strbuf-to-str
+                         (strbuf-push-byte!
+                           (strbuf-push-byte!
+                             (strbuf-push-byte! (strbuf-new 3) 130) 178) 33)))
+                ;; Two consecutive 2-byte digits U+00B2 U+00B2: Qwen splits 1-digit-per-piece (len 4, NOT merged tok 259!)
+                (good-s (strbuf-to-str
+                          (strbuf-push-byte!
+                            (strbuf-push-byte!
+                              (strbuf-push-byte!
+                                (strbuf-push-byte! (strbuf-new 4) 194) 178) 194) 178)))
+                ;; Bad continuation on 2-byte lead: C2 C0 '!' -> NOT U+00B2, stays ONE piece (id 263)
+                (bad-c2 (strbuf-to-str
+                          (strbuf-push-byte!
+                            (strbuf-push-byte!
+                              (strbuf-push-byte! (strbuf-new 3) 194) 192) 33)))
+                ;; Overlong 3-byte UTF-8 E0 82 B2 + '!' must NOT decode as U+00B2 -> stays ONE piece (id 258)!
+                (overlong3 (strbuf-to-str
+                             (strbuf-push-byte!
+                               (strbuf-push-byte!
+                                 (strbuf-push-byte!
+                                   (strbuf-push-byte! (strbuf-new 4) 224) 130) 178) 33)))
+                ;; Two consecutive 2-byte Arabic-Indic digits U+0660 U+0660 -> splits 1-per-piece (len 4, NOT tok 262!)
+                (ar0 (strbuf-to-str
+                       (strbuf-push-byte!
+                         (strbuf-push-byte!
+                           (strbuf-push-byte!
+                             (strbuf-push-byte! (strbuf-new 4) 217) 160) 217) 160)))
+                ;; Bad continuation on 3-byte lead: EF C0 90 '!' (id 264), EF BC C0 '!' (id 265), E0 C0 A6 '!' (id 266)
+                (bad-e3b1 (strbuf-to-str
+                            (strbuf-push-byte!
+                              (strbuf-push-byte!
+                                (strbuf-push-byte!
+                                  (strbuf-push-byte! (strbuf-new 4) 239) 192) 144) 33)))
+                (bad-e3b2 (strbuf-to-str
+                            (strbuf-push-byte!
+                              (strbuf-push-byte!
+                                (strbuf-push-byte!
+                                  (strbuf-push-byte! (strbuf-new 4) 239) 188) 192) 33)))
+                (bad-e0hi (strbuf-to-str
+                            (strbuf-push-byte!
+                              (strbuf-push-byte!
+                                (strbuf-push-byte!
+                                  (strbuf-push-byte! (strbuf-new 4) 224) 192) 166) 33)))
+                ;; Two consecutive 3-byte fullwidth digits U+FF10 U+FF10 -> splits (len 6, NOT tok 261!)
+                (fw0 (strbuf-to-str
+                       (strbuf-push-byte!
+                         (strbuf-push-byte!
+                           (strbuf-push-byte!
+                             (strbuf-push-byte!
+                               (strbuf-push-byte!
+                                 (strbuf-push-byte! (strbuf-new 6) 239) 188) 144) 239) 188) 144)))
+                ;; Two consecutive 3-byte Devanagari digits U+0966 U+0966 -> splits (len 6, NOT tok 260!)
+                (dev0 (strbuf-to-str
+                        (strbuf-push-byte!
+                          (strbuf-push-byte!
+                            (strbuf-push-byte!
+                              (strbuf-push-byte!
+                                (strbuf-push-byte!
+                                  (strbuf-push-byte! (strbuf-new 6) 224) 165) 166) 224) 165) 166))))
+           (match (etok/qwen-tok-encode tok bad-s)
+             ((res/Err e) (error e))
+             ((res/Ok ids)
+              (progn
+                (assert-eq "bad-utf8-one-piece" (i32-vec-len ids) 1)
+                (assert-eq "bad-utf8-tok-257" (i32-vec-ref ids 0) 257))))
+           (match (etok/qwen-tok-encode tok good-s)
+             ((res/Err e) (error e))
+             ((res/Ok ids) (assert-eq "valid-sup2-splits" (i32-vec-len ids) 4)))
+           (match (etok/qwen-tok-encode tok ar0)
+             ((res/Err e) (error e))
+             ((res/Ok ids) (assert-eq "valid-ar0-splits" (i32-vec-len ids) 4)))
+           (match (etok/qwen-tok-encode tok bad-c2)
+             ((res/Err e) (error e))
+             ((res/Ok ids) (assert-eq "bad-c2-one-piece" (i32-vec-len ids) 1)))
+           (match (etok/qwen-tok-encode tok overlong3)
+             ((res/Err e) (error e))
+             ((res/Ok ids)
+              (progn
+                (assert-eq "overlong3-one-piece" (i32-vec-len ids) 1)
+                (assert-eq "overlong3-tok-258" (i32-vec-ref ids 0) 258))))
+           (match (etok/qwen-tok-encode tok bad-e3b1)
+             ((res/Err e) (error e))
+             ((res/Ok ids) (assert-eq "bad-e3b1-one-piece" (i32-vec-len ids) 1)))
+           (match (etok/qwen-tok-encode tok bad-e3b2)
+             ((res/Err e) (error e))
+             ((res/Ok ids) (assert-eq "bad-e3b2-one-piece" (i32-vec-len ids) 1)))
+           (match (etok/qwen-tok-encode tok bad-e0hi)
+             ((res/Err e) (error e))
+             ((res/Ok ids) (assert-eq "bad-e0hi-one-piece" (i32-vec-len ids) 1)))
+           (match (etok/qwen-tok-encode tok fw0)
+             ((res/Err e) (error e))
+             ((res/Ok ids) (assert-eq "fw0-splits" (i32-vec-len ids) 6)))
+           (match (etok/qwen-tok-encode tok dev0)
+             ((res/Err e) (error e))
+             ((res/Ok ids) (assert-eq "dev0-splits" (i32-vec-len ids) 6))))
+         ;; Truncated 1-byte C2 and 2-byte E0 A5 at end-of-string (pins decode-cp-at bounds checks)
+         (let* ((trunc-c2 (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 194)))
+                (trunc-e0 (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 224) 165))))
+           (match (etok/qwen-tok-encode tok trunc-c2)
+             ((res/Err e) (error e))
+             ((res/Ok ids) (assert-eq "trunc-c2-len" (i32-vec-len ids) 1)))
+           (match (etok/qwen-tok-encode tok trunc-e0)
+             ((res/Err e) (error e))
+             ((res/Ok ids) (assert-eq "trunc-e0-len" (i32-vec-len ids) 2))))
+         0))))
+
+  ;; Build a 2-byte or 3-byte raw byte string helper.
+  (def- bytes2 ((b0 i64) (b1 i64)) -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) b0) b1)))
+
+  (def- bytes3 ((b0 i64) (b1 i64) (b2 i64)) -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3) b0) b1) b2)))
+
+  (def- bytes4 ((b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> str
+    (strbuf-to-str
+      (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 4) b0) b1) b2) b3)))
+
+  ;; Test 2b: direct boundary pins on embed_tok/decode-cp-at (overlong 2/3-byte, surrogates, odd cont bytes, exact lengths).
+  (def- test-decode-cp-bounds ((tik-path str)) -> i64 (!io !fs-ro)
+    (progn
+      ;; ASCII & lone continuation / invalid lead boundaries
+      (assert-eq "cp-ascii-0" (etok/decode-cp-at (bytes2 0 65) 0 2) 0)
+      (assert-eq "cp-ascii-127" (etok/decode-cp-at (bytes2 127 65) 0 2) 127)
+      (assert-eq "cp-lone-80" (etok/decode-cp-at (bytes2 128 128) 0 2) 0)
+      (assert-eq "cp-lone-80-ascii" (etok/decode-cp-at (bytes2 128 65) 0 2) 0)
+      (assert-eq "cp-lone-bf" (etok/decode-cp-at (bytes2 191 128) 0 2) 0)
+      (assert-eq "cp-c0-80" (etok/decode-cp-at (bytes2 192 128) 0 2) 0)
+      ;; 2-byte bounds: C1 BF (overlong -> 0), C2 80 (U+0080=128), D9 A1 (U+0661=1633, odd cont!), DF BF (U+07FF=2047)
+      (assert-eq "cp-c1-bf" (etok/decode-cp-at (bytes2 193 191) 0 2) 0)
+      (assert-eq "cp-c2-80" (etok/decode-cp-at (bytes2 194 128) 0 2) 128)
+      (assert-eq "cp-c2-7f" (etok/decode-cp-at (bytes2 194 127) 0 2) 0)
+      (assert-eq "cp-c2-c0" (etok/decode-cp-at (bytes2 194 192) 0 2) 0)
+      (assert-eq "cp-d9-a1" (etok/decode-cp-at (bytes2 217 161) 0 2) 1633)
+      (assert-eq "cp-d9-a1-off1" (etok/decode-cp-at (bytes3 120 217 161) 1 3) 1633)
+      (assert-eq "cp-df-bf" (etok/decode-cp-at (bytes2 223 191) 0 2) 2047)
+      (assert-eq "cp-c2-trunc" (etok/decode-cp-at (bytes2 194 128) 0 1) 0)
+      ;; 3-byte E0 overlong boundary: E0 9F BF -> 0, E0 A0 80 -> 2048 (exact 3-byte len!), E0 BF BF -> 4095, E0 C0 81 -> 0
+      (assert-eq "cp-e0-9f-bf" (etok/decode-cp-at (bytes3 224 159 191) 0 3) 0)
+      (assert-eq "cp-e0-a0-80" (etok/decode-cp-at (bytes3 224 160 128) 0 3) 2048)
+      (assert-eq "cp-e0-bf-bf" (etok/decode-cp-at (bytes3 224 191 191) 0 3) 4095)
+      (assert-eq "cp-e0-c0-81" (etok/decode-cp-at (bytes3 224 192 129) 0 3) 0)
+      (assert-eq "cp-e0-a0-7f" (etok/decode-cp-at (bytes3 224 160 127) 0 3) 0)
+      (assert-eq "cp-e0-a0-c0" (etok/decode-cp-at (bytes3 224 160 192) 0 3) 0)
+      (assert-eq "cp-e0-trunc" (etok/decode-cp-at (bytes3 224 160 128) 0 2) 0)
+      ;; 3-byte ED surrogate boundary: ED 80 80 -> 53248, ED 9F BF -> 55295, ED A0 80 -> 0, ED 7F 80 -> 0
+      (assert-eq "cp-ed-80-80" (etok/decode-cp-at (bytes3 237 128 128) 0 3) 53248)
+      (assert-eq "cp-ed-9f-bf" (etok/decode-cp-at (bytes3 237 159 191) 0 3) 55295)
+      (assert-eq "cp-ed-a0-80" (etok/decode-cp-at (bytes3 237 160 128) 0 3) 0)
+      (assert-eq "cp-ed-7f-80" (etok/decode-cp-at (bytes3 237 127 128) 0 3) 0)
+      ;; 3-byte E1..EC / EE..EF & 4-byte return 0: covers A0..BF continuations on E1..EC and EE
+      (assert-eq "cp-e1-80-80" (etok/decode-cp-at (bytes3 225 128 128) 0 3) 4096)
+      (assert-eq "cp-e1-a0-80" (etok/decode-cp-at (bytes3 225 160 128) 0 3) 6144)
+      (assert-eq "cp-e1-bf-bf" (etok/decode-cp-at (bytes3 225 191 191) 0 3) 8191)
+      (assert-eq "cp-e1-7f-80" (etok/decode-cp-at (bytes3 225 127 128) 0 3) 0)
+      (assert-eq "cp-e1-c0-80" (etok/decode-cp-at (bytes3 225 192 128) 0 3) 0)
+      (assert-eq "cp-ec-a0-80" (etok/decode-cp-at (bytes3 236 160 128) 0 3) 51200)
+      (assert-eq "cp-ec-bf-bf" (etok/decode-cp-at (bytes3 236 191 191) 0 3) 53247)
+      (assert-eq "cp-ee-80-80" (etok/decode-cp-at (bytes3 238 128 128) 0 3) 57344)
+      (assert-eq "cp-ee-a0-80" (etok/decode-cp-at (bytes3 238 160 128) 0 3) 59392)
+      (assert-eq "cp-ef-bf-bf" (etok/decode-cp-at (bytes3 239 191 191) 0 3) 65535)
+      (assert-eq "cp-ef-7f-80" (etok/decode-cp-at (bytes3 239 127 128) 0 3) 0)
+      (assert-eq "cp-ef-c0-80" (etok/decode-cp-at (bytes3 239 192 128) 0 3) 0)
+      (assert-eq "cp-f0-4byte" (etok/decode-cp-at (bytes4 240 144 128 128) 0 4) 0)
+      ;; Non-zero offset test for 3-byte sequences
+      (assert-eq "cp-off-1" (etok/decode-cp-at (bytes4 65 224 160 129) 1 4) 2049)
+      (assert-eq "cp-e1-off-1" (etok/decode-cp-at (bytes4 65 225 160 129) 1 4) 6145)
+      ;; Odd continuation byte 2-byte digit U+0661 (D9 A1) both at offset 0 and after ASCII 'x'
+      (match (etok/qwen-tok-load tik-path 999)
+        ((res/Err e) (error (cat "tok load failed: " e)))
+        ((res/Ok tok)
+         (let ((ar1 (cat (bytes2 217 161) (bytes2 217 161)))
+               (x-ar1 (cat "x" (cat (bytes2 217 161) (bytes2 217 161)))))
+           (match (etok/qwen-tok-encode tok ar1)
+             ((res/Err e) (error e))
+             ((res/Ok ids) (assert-eq "valid-ar1-splits" (i32-vec-len ids) 4)))
+           (match (etok/qwen-tok-encode tok x-ar1)
+             ((res/Err e) (error e))
+             ((res/Ok ids) (assert-eq "ascii-then-ar1-splits" (i32-vec-len ids) 5)))
+           (match (etok/qwen-tok-encode-with-eos tok "abc" 5)
+             ((res/Err e) (error e))
+             ((res/Ok ids) (assert-eq "max-len-5-len" (i32-vec-len ids) 4))))))
+      0))
+
+  ;; Assert that decode-image-rgb-resized failed with the expected dimension-bounds error.
+  (def- assert-dim-err ((label str) (r (res/Result eimg/DecodedRgb str))) -> i64 !io
+    (match r
+      ((res/Err e)
+       (if (equal e "embed_img: invalid target dimensions (must be in [1, 4096])")
+         0
+         (error (cat "ASSERT FAIL [" label "]: unexpected err=" e))))
+      ((res/Ok _) (error (cat "ASSERT FAIL [" label "]: expected dim err")))))
+
+  ;; Assert that decode-image-rgb-resized passed dimension validation and reached image format decode.
+  (def- assert-not-dim-err ((label str) (r (res/Result eimg/DecodedRgb str))) -> i64 !io
+    (match r
+      ((res/Err e)
+       (if (equal e "embed_img: invalid target dimensions (must be in [1, 4096])")
+         (error (cat "ASSERT FAIL [" label "]: unexpectedly hit dim err"))
+         0))
+      ((res/Ok _) 0)))
+
+  ;; Test 3: embed_img rejects target-w / target-h <= 0 or > 4096 BEFORE format decode,
+  ;; and admits exact boundary dimensions 1 and 4096!
+  (def- test-img-dims () -> i64 !io
+    (progn
+      (assert-dim-err "w=0" (eimg/decode-image-rgb-resized "" 0 384 t))
+      (assert-dim-err "h=0" (eimg/decode-image-rgb-resized "" 384 0 t))
+      (assert-dim-err "w=-1" (eimg/decode-image-rgb-resized "" -1 384 nil))
+      (assert-dim-err "h=-1" (eimg/decode-image-rgb-resized "" 384 -1 t))
+      (assert-dim-err "w=4097" (eimg/decode-image-rgb-resized "" 4097 384 nil))
+      (assert-dim-err "h=4097" (eimg/decode-image-rgb-resized "" 384 4097 nil))
+      (assert-not-dim-err "w=1,h=1" (eimg/decode-image-rgb-resized "" 1 1 t))
+      (assert-not-dim-err "w=4096,h=4096" (eimg/decode-image-rgb-resized "" 4096 4096 nil))
+      ;; Real 2x2 JPEG resized to 1x2, 2x1, 1x1 (downscale) and 2x1 -> 2x2 (upscale)
+      (match (jenc/jpeg-encode-raw "abcdefghijkl" 2 2 3 90)
+        ((res/Err e) (error (cat "jpeg 2x2 encode failed: " e)))
+        ((res/Ok jpg2)
+         (progn
+           (match (eimg/decode-image-rgb-resized jpg2 1 2 nil)
+             ((res/Err e) (error (cat "jpeg 1x2 resize failed: " e)))
+             ((res/Ok dec)
+              (progn
+                (assert-eq "img-down-w-w" (eimg/decodedrgb-w dec) 1)
+                (assert-eq "img-down-w-h" (eimg/decodedrgb-h dec) 2)
+                (assert-eq "img-down-w-bytes" (u8-vec-len (eimg/decodedrgb-rgb dec)) 6))))
+           (match (eimg/decode-image-rgb-resized jpg2 2 1 nil)
+             ((res/Err e) (error (cat "jpeg 2x1 resize failed: " e)))
+             ((res/Ok dec)
+              (progn
+                (assert-eq "img-down-h-w" (eimg/decodedrgb-w dec) 2)
+                (assert-eq "img-down-h-h" (eimg/decodedrgb-h dec) 1)
+                (assert-eq "img-down-h-bytes" (u8-vec-len (eimg/decodedrgb-rgb dec)) 6)))))))
+      (match (jenc/jpeg-encode-raw "abcdef" 1 2 3 90)
+        ((res/Err e) (error (cat "jpeg 1x2 encode failed: " e)))
+        ((res/Ok jpg12)
+         (match (eimg/decode-image-rgb-resized jpg12 2 2 nil)
+           ((res/Err e) (error (cat "jpeg 1x2->2x2 resize failed: " e)))
+           ((res/Ok dec)
+            (progn
+              (assert-eq "img-up-w-w" (eimg/decodedrgb-w dec) 2)
+              (assert-eq "img-up-w-h" (eimg/decodedrgb-h dec) 2)
+              (assert-eq "img-up-w-bytes" (u8-vec-len (eimg/decodedrgb-rgb dec)) 12))))))
+      (match (jenc/jpeg-encode-raw "abcdef" 2 1 3 90)
+        ((res/Err e) (error (cat "jpeg encode failed: " e)))
+        ((res/Ok jpg)
+         (match (eimg/decode-image-rgb-resized jpg 2 2 nil)
+           ((res/Err e) (error (cat "jpeg resize failed: " e)))
+           ((res/Ok dec)
+            (progn
+              (assert-eq "img-resize-w" (eimg/decodedrgb-w dec) 2)
+              (assert-eq "img-resize-h" (eimg/decodedrgb-h dec) 2)
+              (assert-eq "img-resize-bytes" (u8-vec-len (eimg/decodedrgb-rgb dec)) 12))))))
+      0))
+
+  ;; Entry point: generate fixture into TMPDIR, run all tests, and always remove fixture.
+  (def main-entry () -> i64 (!io !fs-ro !fs-rw !ffi !try)
+    (let* ((tdir (ffi/ae-getenv "TMPDIR" "/tmp"))
+           (tik-path (cat tdir "/ae_test_mini_" (str (sys-time-ns)) ".tiktoken"))
+           (_w (write-mini-tiktoken tik-path))
+           (res (xa-try (lambda () -> i64
+                          (progn
+                            (test-packer-long)
+                            (test-tok-edges tik-path)
+                            (test-decode-cp-bounds tik-path)
+                            (test-img-dims)
+                            0)))))
+      (c-unlink tik-path)
+      (if (and (vecp res) (eq (at res 0) 'ok))
+        (progn (print "ALL EMBED_ALN REGRESSION TESTS PASSED!") 0)
+        (error (str (at res 1))))))
+
+  (main-entry))

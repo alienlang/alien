@@ -253,16 +253,28 @@
         (gather-req-bytes raw inv start (fx+ i 1) cnt row-bytes
                           (strbuf-push-str! sb (sub raw off (fx+ off row-bytes)))))))
 
-  (def- dispatch-replies ((reqs (list any)) (raw str) (inv i64-vec) (off i64) (row-bytes i64)) -> bool !actors
+  ;; True if any item belonging to this request had AE_ITEM_ERR_NONFINITE (1) in `st-bytes`.
+  (def- req-has-nonfinite? ((st-bytes str) (inv i64-vec) (start i64) (i i64) (cnt i64)) -> bool
+    (if (fx>= i cnt) nil
+      (let ((packed-idx (i64-vec-ref inv (fx+ start i))))
+        (if (fx= (byte st-bytes packed-idx) 1)
+          t
+          (req-has-nonfinite? st-bytes inv start (fx+ i 1) cnt)))))
+
+  ;; Send per-request embedding slices or `-24` nonfinite errors back to waiting HTTP actors.
+  (def- (dispatch-replies u) ((reqs (list (pair pid (pair i64 (pair (vec str) u)))))
+                              (raw str) (st-bytes str) (inv i64-vec) (off i64) (row-bytes i64)) -> bool !actors
     (if (null reqs) t
       (let* ((req (car reqs))
              (rpid (car req))
              (rid (car (cdr req)))
              (sv (car (cdr (cdr req))))
-             (cnt (len sv))
-             (slice (gather-req-bytes raw inv off 0 cnt row-bytes (strbuf-new (fx* cnt row-bytes)))))
-        (send rpid (list 'emb-ok rid slice))
-        (dispatch-replies (cdr reqs) raw inv (fx+ off cnt) row-bytes))))
+             (cnt (len sv)))
+        (if (req-has-nonfinite? st-bytes inv off 0 cnt)
+          (send rpid (list 'emb-err rid -24))
+          (let ((slice (gather-req-bytes raw inv off 0 cnt row-bytes (strbuf-new (fx* cnt row-bytes)))))
+            (send rpid (list 'emb-ok rid slice))))
+        (dispatch-replies (cdr reqs) raw st-bytes inv (fx+ off cnt) row-bytes))))
 
   (def- dispatch-errors ((reqs (list any)) (rc i64)) -> bool !actors
     (if (null reqs) t
@@ -286,11 +298,13 @@
        (let ((wrc (wait-slot-nonblock eng sl)))
          (if (fx= wrc 0)
            (let* ((raw (ffi/ae-read-bytes (ffi/aeslot-out-ptr sl) 0 (fx* cnt (fx* dim 4))))
+                  (st-bytes (ffi/ae-read-bytes (ffi/aeslot-st-ptr sl) 0 cnt))
                   (rrc (ffi/ae-release-slot eng sl)))
              (if (fx= rrc 0) (send sub-pid (list 'slot-freed 1)) nil)
-             (dispatch-replies reqs raw inv 0 (fx* dim 4))
+             (dispatch-replies reqs raw st-bytes inv 0 (fx* dim 4))
              (gpu-completer-loop eng dim))
            (progn
+             (send sub-pid (list 'slot-freed 1))
              (dispatch-errors reqs wrc)
              (gpu-completer-loop eng dim)))))
       ((list k ack-pid) :when (eq k 'shutdown)
