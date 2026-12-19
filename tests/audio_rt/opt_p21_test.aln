@@ -894,6 +894,56 @@
                    "W6/fm4/wt x86-64 ELF sizes must stay within optimized SoC budgets")))
     0))
 
+;; Build depth-`d` nested `FPmin(FPmax(base, 0.0), 1.0)` expression to verify linear O(|e|) fact traversal.
+(def- mk-nested-clamp ((d i64) (base ir/Expr)) -> ir/Expr
+  (if (fx<= d 0) base
+    (let ((f32 (ir/TF32)))
+      (mk-nested-clamp (fx- d 1)
+        (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 base (ir/XF32 0)) (ir/XF32 1065353216))))))
+
+;; Build depth-`d` nested `IMask 8 (...)` chain to verify linear O(|ix|) simplification.
+(def- mk-nested-imask ((d i64) (ix ir/IExpr)) -> ir/IExpr
+  (if (fx<= d 0) ix (mk-nested-imask (fx- d 1) (ir/IMask 8 ix))))
+
+;; Verify SoC x86-64 soundness & complexity regressions: exponent/decrement Inf rejection, O(|e|) clamp & IMask, xf_state exclusion.
+(def- test-x64-soc-audit-regressions () -> i64
+  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+         ;; 1. Unchecked `(u >>> 23) - 127` spans [-127, 384] -> `BitsIF((k + 127) << 23)` can produce +Inf/-Inf -> NOT finite!
+         (exp-raw (ir/XCvt (ir/CvtS) i32 f32
+                    (ir/XIBin (ir/ISubW) i32 (ir/XIBin (ir/IShrU) i32 (ir/XVar "u") (ir/XInt i32 23)) (ir/XInt i32 127))))
+         (k-raw (ir/XCvt (ir/CvtFI32) f32 i32 exp-raw))
+         (inf-raw (ir/XCvt (ir/BitsIF) i32 f32 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 k-raw (ir/XInt i32 127)) (ir/XInt i32 23))))
+         (_1 (need (not (xops/expr-finite-p (map) inf-raw))
+                   "unchecked (u >>> 23) - 127 exp shift must NOT be proven finite (+Inf/-Inf leak)"))
+         ;; 2. Chained `select(_, k - 1, k)` depth > 1 must NOT stay proven finite (can reach -128 -> -Inf), while depth 1 IS finite!
+         (nn0 (xops/nn-update-var (map) "k0" (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XF32 3271163904)))) ; -125.0f
+         (k1-e (ir/XSelect i32 (ir/XInt i32 1) (ir/XIBin (ir/ISubW) i32 (ir/XVar "k0") (ir/XInt i32 1)) (ir/XVar "k0")))
+         (nn1 (xops/nn-update-var nn0 "k1" k1-e))
+         (k2-e (ir/XSelect i32 (ir/XInt i32 1) (ir/XIBin (ir/ISubW) i32 (ir/XVar "k1") (ir/XInt i32 1)) (ir/XVar "k1")))
+         (nn2 (xops/nn-update-var nn1 "k2" k2-e))
+         (p1 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "k1") (ir/XInt i32 127)) (ir/XInt i32 23))))
+         (p2 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "k2") (ir/XInt i32 127)) (ir/XInt i32 23))))
+         (_2 (need (and (xops/expr-finite-p nn1 p1) (not (xops/expr-finite-p nn2 p2)))
+                   "1x floor decrement on [-125,0] is finite, 2x chained decrement must NOT be proven finite"))
+         ;; 3. Deep 32-level nested FPmin/FPmax clamp over unproven var completes in O(|e|) without exponential blowup!
+         (deep-c (mk-nested-clamp 32 (ir/XVar "unproven_x")))
+         (_3 (need (not (xops/expr-finite-p (map) deep-c))
+                   "32-level nested clamp over unproven var must evaluate in O(|e|) and return nil"))
+         ;; 4. Deep 32-level nested IMask chain simplifies in O(|ix|) to bounded inner expression.
+         (ib-i (map-put (map) "i" (cons 0 15)))
+         (deep-m (mk-nested-imask 32 (ir/IAdd (ir/IVar "i") (ir/IConst 256))))
+         (_4 (need (equal (xops/simplify-iexpr ib-i deep-m) (ir/IVar "i"))
+                   "32-level nested IMask over (i + 256) with i in [0,15] must simplify to i"))
+         ;; 5. Crossfade target state (`xf_state`) in W1 biquad8 must be excluded from `prog-finite-regions`.
+         (pw1 (kw1/w1-biquad8 t))
+         (fregs1 (ecom/prog-finite-regions pw1))
+         (bks1 (sc/program-banks pw1))
+         (xf-st (if (and (not (null bks1)) (fx>= (len (sc/bankspec-state-regions (car bks1))) 2))
+                  (nth 1 (sc/bankspec-state-regions (car bks1))) ""))
+         (_5 (need (and (not (equal xf-st "")) (not (or (map-get fregs1 xf-st) nil)))
+                   "crossfade target xf_state must be excluded from prog-finite-regions")))
+    0))
+
 (def main () -> i64
   (let* ((_1 (test-positives))
          (_2 (test-neg-biased-seed))
@@ -913,5 +963,6 @@
          (_16 (test-a64-linear-passes))
          (_17 (test-x64-linear-passes))
          (_18 (test-x64-gowners-soundness))
-         (_19 (test-x64-soc-passes)))
+         (_19 (test-x64-soc-passes))
+         (_20 (test-x64-soc-audit-regressions)))
     0))
