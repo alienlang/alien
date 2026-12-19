@@ -50,25 +50,13 @@
   (def WAL-MAX-PENDING-BYTES () -> i64 67108864)
 
   ;; Decoded 64-byte ADBM v1 manifest selecting the active (db_uuid, epoch, ckpt_lsn, ckpt_tx_id).
-  (struct Manifest
-    (db-uuid str)
-    (epoch i64)
-    (ckpt-lsn i64)
-    (ckpt-tx-id i64))
+  (struct Manifest (db-uuid str) (epoch i64) (ckpt-lsn i64) (ckpt-tx-id i64))
 
   ;; Result of replaying a WAL segment over a checkpoint snapshot.
-  (struct WalRecovery
-    (snap st/DbSnap)
-    (last-valid-off i64)
-    (truncated-bytes i64)
-    (needs-rollover bool))
+  (struct WalRecovery (snap st/DbSnap) (last-valid-off i64) (truncated-bytes i64) (needs-rollover bool))
 
   ;; Decoded and validated 32-byte WAL frame header fields.
-  (struct FrameHdr
-    (op i64)
-    (lsn i64)
-    (txid i64)
-    (plen i64))
+  (struct FrameHdr (op i64) (lsn i64) (txid i64) (plen i64))
 
   ;; Internal mutable-style accumulator threaded tail-recursively through WAL frame replay.
   (struct ReplayState
@@ -87,16 +75,11 @@
   (def- (w-corrupt-wal a) ((off i64) (msg str)) -> (res/Result a dbt/DbErr)
     (if (fx< (len msg) 0) (w-corrupt-wal off msg) (dbt/db-err (dbt/DbErrCorruptWal off msg) msg)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 1. ADBM v1 Manifest Codec (Fixed 64 Bytes)
-  ;; ---------------------------------------------------------------------------
+  ;; == 1. ADBM v1 Manifest Codec (Fixed 64 Bytes) ==
 
   ;; True when bytes s[start..end) are all zero.
   (def- all-zero-range-p ((s str) (i i64) (end i64)) -> bool
-    (cond
-      ((fx>= i end) t)
-      ((fx= (at s i) 0) (all-zero-range-p s (fx+ i 1) end))
-      (t nil)))
+    (cond ((fx>= i end) t) ((fx= (at s i) 0) (all-zero-range-p s (fx+ i 1) end)) (t nil)))
 
   ;; Encode shared 48-byte magic + ver(1) + flags(0) + 16B uuid + three u60 fields for ADBM/ADBC headers.
   (def- w-enc-hdr-prefix ((magic str) (uuid str) (ep i64) (lsn i64) (tx i64)) -> (res/Result str dbt/DbErr)
@@ -116,8 +99,7 @@
         (match (w-enc-hdr-prefix "ADBM" uuid (manifest-epoch m) (manifest-ckpt-lsn m) (manifest-ckpt-tx-id m))
           ((res/Err e) (dbt/db-err e ""))
           ((res/Ok pfx)
-           (let* ((z12 (cat (dbt/enc-u32 0) (dbt/enc-u32 0) (dbt/enc-u32 0)))
-                  (body (cat pfx z12)))
+           (let* ((z12 (cat (dbt/enc-u32 0) (dbt/enc-u32 0) (dbt/enc-u32 0))) (body (cat pfx z12)))
              (res/Ok (cat body (dbt/enc-u32 (dbt/crc32c body))))))))))
 
   ;; Decode and validate a 64-byte ADBM v1 manifest failing closed on any bad magic, reserved bits, or CRC.
@@ -125,13 +107,10 @@
     (cond
       ((not (fx= (len s) 64)) (dbt/db-err-corrupt-ckpt "manifest must be 64 bytes"))
       ((not (string-eq-at s 0 "ADBM")) (dbt/db-err-corrupt-ckpt "manifest bad magic"))
-      ((not (fx= (bytes-u32-at s 60) (dbt/crc32c (sub s 0 60))))
-       (dbt/db-err-corrupt-ckpt "manifest crc32c mismatch"))
-      ((not (all-zero-range-p s 48 60))
-       (dbt/db-err-corrupt-ckpt "manifest nonzero reserved bytes"))
+      ((not (fx= (bytes-u32-at s 60) (dbt/crc32c (sub s 0 60)))) (dbt/db-err-corrupt-ckpt "manifest crc32c mismatch"))
+      ((not (all-zero-range-p s 48 60)) (dbt/db-err-corrupt-ckpt "manifest nonzero reserved bytes"))
       (t
-       (let ((ver (fxor (at s 4) (fxshl (at s 5) 8)))
-             (flg (fxor (at s 6) (fxshl (at s 7) 8))))
+       (let ((ver (fxor (at s 4) (fxshl (at s 5) 8))) (flg (fxor (at s 6) (fxshl (at s 7) 8))))
          (cond
            ((not (fx= ver 1)) (dbt/db-err-corrupt-ckpt "manifest unsupported version"))
            ((not (fx= flg 0)) (dbt/db-err-corrupt-ckpt "manifest nonzero flags"))
@@ -144,12 +123,9 @@
                  ((res/Ok lsn)
                   (match (dbt/dec-u60 s 40)
                     ((res/Err e) (dbt/db-err e ""))
-                    ((res/Ok txid)
-                     (res/Ok (make-manifest (sub s 8 24) ep lsn txid))))))))))))))
+                    ((res/Ok txid) (res/Ok (make-manifest (sub s 8 24) ep lsn txid))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 2. Schema Serialization Helpers (Shared by WAL SCHEMA_REG & Checkpoints)
-  ;; ---------------------------------------------------------------------------
+  ;; == 2. Schema Serialization Helpers (Shared by WAL SCHEMA_REG & Checkpoints) ==
 
   ;; Encode a list of strings via dbt/enc-str, returning encoded chunks in input order.
   (def- w-enc-strs ((ss (list str)) (acc (list str))) -> (res/Result (list str) dbt/DbErr)
@@ -184,8 +160,7 @@
                   (match (dbt/dec-str s (fx+ bpos 1))
                     ((res/Err e) (dbt/db-err e ""))
                     ((res/Ok p3)
-                     (res/Ok (cons (dbt/make-coldef (car p1) (sym (car p2)) (fx= nb 1) (car p3))
-                                   (cdr p3))))))))))))))
+                     (res/Ok (cons (dbt/make-coldef (car p1) (sym (car p2)) (fx= nb 1) (car p3)) (cdr p3))))))))))))))
 
   ;; Encode a list of ColDef records.
   (def- enc-cols-loop ((cs (list dbt/ColDef)) (acc (list str))) -> (res/Result (list str) dbt/DbErr)
@@ -245,14 +220,11 @@
         ((res/Ok pr) (dec-idxs-loop s (cdr pr) (fx- rem 1) (cons (car pr) acc))))))
 
   ;; True when n lies inside [0, 2^32 - 1] (unsigned 32-bit WAL table/schema metadata).
-  (def- w-u32-valid-p ((n i64)) -> bool
-    (and (fx>= n 0) (fx<= n 4294967295)))
+  (def- w-u32-valid-p ((n i64)) -> bool (and (fx>= n 0) (fx<= n 4294967295)))
 
   ;; Encode a TableSchema into canonical binary bytes with uniform u32 schema_version (shared with Tier 2.5 ADLT).
   (def enc-schema ((sc dbt/TableSchema)) -> (res/Result str dbt/DbErr)
-    (let ((tid (dbt/tableschema-id sc))
-          (sver (dbt/tableschema-version sc))
-          (ncols (len (dbt/tableschema-cols sc)))
+    (let ((tid (dbt/tableschema-id sc)) (sver (dbt/tableschema-version sc)) (ncols (len (dbt/tableschema-cols sc)))
           (nidxs (len (dbt/tableschema-indexes sc))))
       (cond
         ((not (w-u32-valid-p tid)) (dbt/db-err-range "table id outside u32 range"))
@@ -312,9 +284,7 @@
                                                                    (car pcols) (car pidxs) (sym (car psm)))
                                              (cdr pidxs))))))))))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 3. ADBW v1 WAL File Header (36 Bytes) & Frame Encoding (32B Header + Payload + 4B CRC)
-  ;; ---------------------------------------------------------------------------
+  ;; == 3. ADBW v1 WAL File Header (36 Bytes) & Frame Encoding (32B Header + Payload + 4B CRC) ==
 
   ;; Encode a 36-byte ADBW v1 WAL file header with embedded header CRC32C.
   (def wal-header-encode ((db-uuid str) (epoch i64)) -> (res/Result str dbt/DbErr)
@@ -330,8 +300,7 @@
     (cond
       ((fx< (len s) 36) (w-corrupt-wal 0 "wal header truncated (<36B)"))
       ((not (string-eq-at s 0 "ADBW")) (w-corrupt-wal 0 "wal header bad magic"))
-      ((not (fx= (bytes-u32-at s 32) (dbt/crc32c (sub s 0 32))))
-       (w-corrupt-wal 0 "wal header crc32c mismatch"))
+      ((not (fx= (bytes-u32-at s 32) (dbt/crc32c (sub s 0 32)))) (w-corrupt-wal 0 "wal header crc32c mismatch"))
       (t
        (match (dbt/dec-u16 s 4)
          ((res/Err e) (dbt/db-err e ""))
@@ -345,10 +314,8 @@
                 (cond
                   ((not (fx= ver 1)) (w-corrupt-wal 0 "wal unsupported version"))
                   ((not (fx= flg 0)) (w-corrupt-wal 0 "wal nonzero flags"))
-                  ((not (equal (sub s 8 24) exp-uuid))
-                   (w-corrupt-wal 0 "wal db_uuid mismatch"))
-                  ((not (fx= ep exp-epoch))
-                   (w-corrupt-wal 0 "wal epoch mismatch"))
+                  ((not (equal (sub s 8 24) exp-uuid)) (w-corrupt-wal 0 "wal db_uuid mismatch"))
+                  ((not (fx= ep exp-epoch)) (w-corrupt-wal 0 "wal epoch mismatch"))
                   (t (res/Ok t))))))))))))
 
   ;; Encode one 32B-header-CRC + payload + 4B-payload-CRC ADBF WAL frame (non-acyclic: 1 copy).
@@ -356,20 +323,17 @@
     (let ((plen (len payload)))
       (cond
         ((fx< (len payload) 0) (enc-frame tbl op lsn tx-id payload))
-        ((fx> plen (WAL-MAX-FRAME-BYTES))
-         (dbt/db-err-range "WAL frame payload exceeds 16 MiB"))
+        ((fx> plen (WAL-MAX-FRAME-BYTES)) (dbt/db-err-range "WAL frame payload exceeds 16 MiB"))
         ((and (dbt/db-u60-valid-p lsn) (dbt/db-u60-valid-p tx-id))
          (let* ((hdr28 (bytes-concat (list "ADBF" (bytes-u32 op) (bytes-u64 lsn)
                                            (bytes-u64 tx-id) (bytes-u32 plen))))
-                (hcrc (dbt/crc32c-with-table tbl hdr28 0 28))
-                (hcrc-bs (bytes-u32 hcrc))
+                (hcrc (dbt/crc32c-with-table tbl hdr28 0 28)) (hcrc-bs (bytes-u32 hcrc))
                 (pcrc1 (dbt/crc32c-update tbl hcrc hcrc-bs 0 4))
                 (pcrc (if (fx= plen 0) pcrc1 (dbt/crc32c-update tbl pcrc1 payload 0 plen))))
            (if (fx= plen 0)
              (res/Ok (bytes-concat (list hdr28 hcrc-bs (bytes-u32 pcrc))))
              (res/Ok (bytes-concat (list hdr28 hcrc-bs payload (bytes-u32 pcrc)))))))
-        (t
-         (dbt/db-err-range "WAL frame lsn or tx_id out of u60 range")))))
+        (t (dbt/db-err-range "WAL frame lsn or tx_id out of u60 range")))))
 
   ;; Encode shared 16-byte u32(tid) + u32(8) + i61(pk) prefix for WAL PUT and DEL payloads.
   (def- w-enc-tid-pk ((tid i64) (pk i64)) -> (res/Result str dbt/DbErr)
@@ -391,8 +355,7 @@
           (match (w-enc-tid-pk tid pk)
             ((res/Err e) (dbt/db-err e ""))
             ((res/Ok hdr)
-             (let* ((sv0 (get smap tid))
-                    (sver (if (not (null sv0)) sv0 (table-sver snap tid))))
+             (let* ((sv0 (get smap tid)) (sver (if (not (null sv0)) sv0 (table-sver snap tid))))
                (match (dbt/enc-dbrow sver row)
                  ((res/Err e) (dbt/db-err e ""))
                  ((res/Ok row-bs)
@@ -425,38 +388,30 @@
       (match (enc-txnop-payload snap smap (car ops))
         ((res/Err e) (dbt/db-err e ""))
         ((res/Ok tup)
-         (let* ((op-code (fx+ (vec-ref tup 0) 0))
-                (pay (vec-ref tup 1))
-                (smap2 (vec-ref tup 2))
+         (let* ((op-code (fx+ (vec-ref tup 0) 0)) (pay (vec-ref tup 1)) (smap2 (vec-ref tup 2))
                 (nb (fx+ pending-b (fx+ (WAL-FRAME-OVERHEAD) (len pay)))))
            (if (fx> nb (WAL-MAX-PENDING-BYTES))
              (dbt/db-err-range "transaction exceeds 64 MiB WAL pending budget")
              (match (enc-frame tbl op-code lsn tx-id pay)
                ((res/Err e) (dbt/db-err e ""))
-               ((res/Ok fbs)
-                (enc-txn-ops-loop tbl snap smap2 (cdr ops) (fx+ lsn 1) tx-id nb (cons fbs acc))))))))))
+               ((res/Ok fbs) (enc-txn-ops-loop tbl snap smap2 (cdr ops) (fx+ lsn 1) tx-id nb (cons fbs acc))))))))))
 
   ;; In-place FBIP 16-bit LE write into !u8-vec v at off.
-  (def- w-u8-put-u16 ((v !u8-vec) (off i64) (n i64)) -> !u8-vec
-    (u8-vec-set-u16 v off (fxand n 65535)))
+  (def- w-u8-put-u16 ((v !u8-vec) (off i64) (n i64)) -> !u8-vec (u8-vec-set-u16 v off (fxand n 65535)))
 
   ;; In-place FBIP 32-bit LE write into !u8-vec v at off.
-  (def- w-u8-put-u32 ((v !u8-vec) (off i64) (n i64)) -> !u8-vec
-    (u8-vec-set-u32 v off (fxand n 4294967295)))
+  (def- w-u8-put-u32 ((v !u8-vec) (off i64) (n i64)) -> !u8-vec (u8-vec-set-u32 v off (fxand n 4294967295)))
 
   ;; In-place FBIP 64-bit LE i61/u60 write into !u8-vec v at off using two 32-bit stores.
   (def- w-u8-put-i61 ((v !u8-vec) (off i64) (n i64)) -> !u8-vec
-    (let* ((hi0 (fxand (fxshr n 32) 4294967295))
-           (hi (if (fx< n 0) (fxor hi0 4026531840) hi0)))
+    (let* ((hi0 (fxand (fxshr n 32) 4294967295)) (hi (if (fx< n 0) (fxor hi0 4026531840) hi0)))
       (u8-vec-set-u32 (u8-vec-set-u32 v off (fxand n 4294967295)) (fx+ off 4) hi)))
 
   ;; In-place FBIP single-byte write helper so callers chaining user calls stay zero-copy.
-  (def- w-u8-set1 ((v !u8-vec) (off i64) (b i64)) -> !u8-vec
-    (u8-vec-set v off b))
+  (def- w-u8-set1 ((v !u8-vec) (off i64) (b i64)) -> !u8-vec (u8-vec-set v off b))
 
   ;; In-place FBIP string copy helper so callers chaining user calls stay zero-copy.
-  (def- w-u8-copy-str ((v !u8-vec) (off i64) (s str)) -> !u8-vec
-    (u8-vec-copy-str v off s))
+  (def- w-u8-copy-str ((v !u8-vec) (off i64) (s str)) -> !u8-vec (u8-vec-copy-str v off s))
 
   ;; Fast private byte-size accumulator for validated DbVal vector (returns -1 to delegate error diagnostics).
   (def- w-vals-size-loop ((vs (vec dbt/DbVal)) (i i64) (n i64) (acc i64)) -> i64
@@ -480,13 +435,9 @@
               -1)))
          ((dbt/DbBytes bs)
           (let ((bl (len bs)))
-            (if (fx<= bl (dbt/DB-MAX-STR-BYTES))
-              (w-vals-size-loop vs (fx+ i 1) n (fx+ acc (fx+ 5 bl)))
-              -1)))
+            (if (fx<= bl (dbt/DB-MAX-STR-BYTES)) (w-vals-size-loop vs (fx+ i 1) n (fx+ acc (fx+ 5 bl))) -1)))
          ((dbt/DbReal r)
-          (if (dbt/db-f64-finite-p r)
-            (w-vals-size-loop vs (fx+ i 1) n (fx+ acc (fx+ 5 (len (f64->str r)))))
-            -1))))))
+          (if (dbt/db-f64-finite-p r) (w-vals-size-loop vs (fx+ i 1) n (fx+ acc (fx+ 5 (len (f64->str r))))) -1))))))
 
   ;; Look up live table schema version for tid in snap, defaulting to 1.
   (def- table-sver ((snap st/DbSnap) (tid i64)) -> i64
@@ -512,8 +463,7 @@
            ((not (fx= (dbt/dbrow-pk row) pk)) (dbt/db-err-constraint "PUT row pk mismatch"))
            ((not (and (fx>= pk (dbt/DB-I61-MIN)) (fx<= pk (dbt/DB-I61-MAX)))) (dbt/db-err-range "i61 out of range"))
            (t
-            (let* ((sver (table-sver snap tid))
-                   (total (if (w-u32-valid-p sver) (wal-put-frame-size pk row) -1)))
+            (let* ((sver (table-sver snap tid)) (total (if (w-u32-valid-p sver) (wal-put-frame-size pk row) -1)))
               (if (fx> total 0)
                 (res/Ok total)
                 (match (dbt/dbrow-encoded-size sver row)
@@ -538,10 +488,8 @@
   (def- wal-single-hcrc ((tbl i64-vec) (lsn i64) (tx-id i64) (plen i64) (tag str)) -> i64
     (if (fx< (len tag) 0)
       (wal-single-hcrc tbl lsn tx-id plen tag)
-      (let* ((hc0 (w-crc-u32 tbl 4294967295 1178747969 tag))
-             (hc1 (w-crc-u32 tbl hc0 (WAL-F-SINGLE-OP) tag))
-             (hc2 (w-crc-i61 tbl hc1 lsn tag))
-             (hc3 (w-crc-i61 tbl hc2 tx-id tag)))
+      (let* ((hc0 (w-crc-u32 tbl 4294967295 1178747969 tag)) (hc1 (w-crc-u32 tbl hc0 (WAL-F-SINGLE-OP) tag))
+             (hc2 (w-crc-i61 tbl hc1 lsn tag)) (hc3 (w-crc-i61 tbl hc2 tx-id tag)))
         (fxxor (w-crc-u32 tbl hc3 plen tag) 4294967295))))
 
   ;; Compute the finalized payload CRC32C for a WAL-F-SINGLE-OP PUT frame (seeded after header + hcrc = 3080238136).
@@ -549,14 +497,9 @@
                       (tag str)) -> i64
     (if (fx< (len tag) 0)
       (wal-put-pcrc tbl tid pk rlen sver vs ncols tag)
-      (let* ((p1 (dbt/crc32c-fold-u8 tbl 3080238136 (WAL-OP-PUT)))
-             (p2 (w-crc-u32 tbl p1 tid tag))
-             (p3 (w-crc-u32 tbl p2 8 tag))
-             (p4 (w-crc-i61 tbl p3 pk tag))
-             (p5 (w-crc-u32 tbl p4 rlen tag))
-             (p6 (w-crc-u32 tbl p5 sver tag))
-             (p7 (w-crc-i61 tbl p6 pk tag))
-             (p8 (dbt/crc32c-fold-u16 tbl p7 ncols)))
+      (let* ((p1 (dbt/crc32c-fold-u8 tbl 3080238136 (WAL-OP-PUT))) (p2 (w-crc-u32 tbl p1 tid tag))
+             (p3 (w-crc-u32 tbl p2 8 tag)) (p4 (w-crc-i61 tbl p3 pk tag)) (p5 (w-crc-u32 tbl p4 rlen tag))
+             (p6 (w-crc-u32 tbl p5 sver tag)) (p7 (w-crc-i61 tbl p6 pk tag)) (p8 (dbt/crc32c-fold-u16 tbl p7 ncols)))
         (fxxor (dbt/crc32c-fold-dbvals tbl p8 vs 0 ncols) 4294967295))))
 
   ;; Write the 28-byte ADBF header + 4-byte header CRC32C into !u8-vec v at off, returning !u8-vec.
@@ -564,11 +507,7 @@
     (w-u8-put-u32
       (w-u8-put-u32
         (w-u8-put-i61
-          (w-u8-put-i61
-            (w-u8-put-u32
-              (w-u8-put-u32 v off 1178747969)
-              (fx+ off 4) op)
-            (fx+ off 8) lsn)
+          (w-u8-put-i61 (w-u8-put-u32 (w-u8-put-u32 v off 1178747969) (fx+ off 4) op) (fx+ off 8) lsn)
           (fx+ off 16) tx-id)
         (fx+ off 24) plen)
       (fx+ off 28) hcrc))
@@ -576,8 +515,7 @@
   ;; Closed-world worker writing a pre-validated WAL-F-SINGLE-OP frame directly into !u8-vec v at off.
   (def- wal-write-single-into-impl ((tbl i64-vec) (v !u8-vec) (off i64) (snap st/DbSnap)
                                     (lsn i64) (tx-id i64) (op st/TxnOp) (total i64)) -> !u8-vec
-    (let ((plen (fx- total 36))
-          (tag (st/dbsnap-db-uuid snap)))
+    (let ((plen (fx- total 36)) (tag (st/dbsnap-db-uuid snap)))
       (cond
         ((fx< plen 0) (error "wal-write-single-into: invalid total frame length"))
         ((fx> plen (WAL-MAX-FRAME-BYTES)) (error "wal-write-single-into: WAL frame payload exceeds 16 MiB"))
@@ -587,10 +525,7 @@
              ((st/TxnPut tid pk row)
               (if (not (fx= (dbt/dbrow-pk row) pk))
                 (error "wal-write-single-into: PUT row pk mismatch")
-                (let* ((sver (table-sver snap tid))
-                       (vs (dbt/dbrow-vals row))
-                       (ncols (len vs))
-                       (rlen (fx- plen 21))
+                (let* ((sver (table-sver snap tid)) (vs (dbt/dbrow-vals row)) (ncols (len vs)) (rlen (fx- plen 21))
                        (pcrc (wal-put-pcrc tbl (fx+ tid 0) (fx+ pk 0) rlen (fx+ sver 0) vs ncols tag)))
                   (w-u8-put-u32
                     (dbt/u8-write-dbvals
@@ -614,10 +549,8 @@
                       (fx+ off 67) vs 0 ncols)
                     (fx+ off (fx+ 32 plen)) pcrc))))
              ((st/TxnDel tid pk)
-              (let* ((p1 (dbt/crc32c-fold-u8 tbl 3080238136 (WAL-OP-DEL)))
-                     (p2 (w-crc-u32 tbl p1 tid tag))
-                     (p3 (w-crc-u32 tbl p2 8 tag))
-                     (pcrc (fxxor (w-crc-i61 tbl p3 pk tag) 4294967295)))
+              (let* ((p1 (dbt/crc32c-fold-u8 tbl 3080238136 (WAL-OP-DEL))) (p2 (w-crc-u32 tbl p1 tid tag))
+                     (p3 (w-crc-u32 tbl p2 8 tag)) (pcrc (fxxor (w-crc-i61 tbl p3 pk tag) 4294967295)))
                 (w-u8-put-u32
                   (w-u8-put-i61
                     (w-u8-put-u32
@@ -660,8 +593,7 @@
   ;; the row needs the validating wal-single-op-size path (row/envelope pk mismatch, out-of-range pk or value, invalid
   ;; text, oversize row).
   (def wal-put-frame-size ((pk i64) (row dbt/DbRow)) -> i64
-    (let* ((vs (dbt/dbrow-vals row))
-           (ncols (len vs)))
+    (let* ((vs (dbt/dbrow-vals row)) (ncols (len vs)))
       (if (and (fx= (dbt/dbrow-pk row) pk) (fx>= pk -1152921504606846976) (fx<= pk 1152921504606846975)
                (fx<= ncols 65535))
         (let ((rlen (w-vals-size-loop vs 0 ncols 14)))
@@ -719,12 +651,8 @@
     (let ((tag (st/dbsnap-db-uuid snap)))
       (if (fx< (len tag) 0)
         (wal-encode-put-frame-impl tbl snap lsn tx-id tid pk row total)
-        (let* ((plen (fx- total 36))
-               (rlen (fx- plen 21))
-               (sver (table-sver snap tid))
-               (vs (dbt/dbrow-vals row))
-               (ncols (len vs))
-               (hcrc (wal-single-hcrc tbl lsn tx-id plen tag))
+        (let* ((plen (fx- total 36)) (rlen (fx- plen 21)) (sver (table-sver snap tid)) (vs (dbt/dbrow-vals row))
+               (ncols (len vs)) (hcrc (wal-single-hcrc tbl lsn tx-id plen tag))
                (pcrc (wal-put-pcrc tbl tid pk rlen (fx+ sver 0) vs ncols tag)))
           (strbuf-to-str
             (strbuf-push-u32!
@@ -747,8 +675,7 @@
   ;; Closed-world non-acyclic worker encoding a transaction into a flat u8-vec.
   (def- wal-encode-txn-u8-impl ((tbl i64-vec) (snap st/DbSnap) (first-lsn i64) (tx-id i64) (ops (list st/TxnOp))) -> (res/Result u8-vec dbt/DbErr)
     (cond
-      ((fx< (len (st/dbsnap-db-uuid snap)) 0)
-       (wal-encode-txn-u8-impl tbl snap first-lsn tx-id ops))
+      ((fx< (len (st/dbsnap-db-uuid snap)) 0) (wal-encode-txn-u8-impl tbl snap first-lsn tx-id ops))
       ((and (not (null ops)) (null (cdr ops)))
        (if (not (and (dbt/db-u60-valid-p first-lsn) (dbt/db-u60-valid-p tx-id)))
          (dbt/db-err-range "WAL frame lsn or tx_id out of u60 range")
@@ -780,8 +707,7 @@
         ((res/Err e) (dbt/db-err e ""))
         ((res/Ok total)
          (match op
-           ((st/TxnPut tid pk row)
-            (res/Ok (wal-encode-put-frame-impl tbl snap lsn tx-id tid pk row total)))
+           ((st/TxnPut tid pk row) (res/Ok (wal-encode-put-frame-impl tbl snap lsn tx-id tid pk row total)))
            (_
             (match (enc-txnop-payload snap (map) op)
               ((res/Err e) (dbt/db-err e ""))
@@ -795,10 +721,8 @@
   (def- wal-encode-txn-with-table-impl ((tbl i64-vec) (snap st/DbSnap) (first-lsn i64) (tx-id i64) (ops (list st/TxnOp)))
       -> (res/Result str dbt/DbErr)
     (cond
-      ((fx< (len (st/dbsnap-db-uuid snap)) 0)
-       (wal-encode-txn-with-table-impl tbl snap first-lsn tx-id ops))
-      ((and (not (null ops)) (null (cdr ops)))
-       (enc-single-fast-str tbl snap first-lsn tx-id (car ops)))
+      ((fx< (len (st/dbsnap-db-uuid snap)) 0) (wal-encode-txn-with-table-impl tbl snap first-lsn tx-id ops))
+      ((and (not (null ops)) (null (cdr ops))) (enc-single-fast-str tbl snap first-lsn tx-id (car ops)))
       (t
        (let ((op-cnt (len ops)))
          (match (enc-frame tbl (WAL-OP-BEGIN) first-lsn tx-id "")
@@ -823,9 +747,7 @@
       -> (res/Result str dbt/DbErr)
     (wal-encode-txn-with-table (dbt/crc32c-make-table) snap first-lsn tx-id ops))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 4. Strict Header-CRC WAL Replay State Machine & Offline Salvage
-  ;; ---------------------------------------------------------------------------
+  ;; == 4. Strict Header-CRC WAL Replay State Machine & Offline Salvage ==
 
   ;; Enforce exact/minimum opcode payload lengths before checking remaining EOF bytes.
   (def- valid-opcode-plen-p ((op i64) (plen i64)) -> bool
@@ -842,13 +764,11 @@
   (def- validate-frame-header ((s str) (off i64) (rs ReplayState))
       -> (res/Result FrameHdr dbt/DbErr)
     (cond
-      ((not (string-eq-at s off "ADBF"))
-       (w-corrupt-wal off "frame bad magic"))
+      ((not (string-eq-at s off "ADBF")) (w-corrupt-wal off "frame bad magic"))
       ((not (and (fx= (at s (fx+ off 5)) 0) (fx= (at s (fx+ off 6)) 0) (fx= (at s (fx+ off 7)) 0)))
        (w-corrupt-wal off "frame nonzero reserved bytes"))
       (t
-       (let ((op (at s (fx+ off 4)))
-             (plen (bytes-u32-at s (fx+ off 24))))
+       (let ((op (at s (fx+ off 4))) (plen (bytes-u32-at s (fx+ off 24))))
          (match (dbt/dec-u60 s (fx+ off 8))
            ((res/Err _) (w-corrupt-wal off "frame invalid u60 lsn"))
            ((res/Ok lsn)
@@ -857,10 +777,8 @@
               ((res/Ok txid)
                (let ((in-tx (replaystate-in-txn rs)))
                  (cond
-                   ((not (valid-opcode-plen-p op plen))
-                    (w-corrupt-wal off "frame illegal opcode or payload length"))
-                   ((fx> plen (WAL-MAX-FRAME-BYTES))
-                    (w-corrupt-wal off "frame payload exceeds 16 MiB"))
+                   ((not (valid-opcode-plen-p op plen)) (w-corrupt-wal off "frame illegal opcode or payload length"))
+                   ((fx> plen (WAL-MAX-FRAME-BYTES)) (w-corrupt-wal off "frame payload exceeds 16 MiB"))
                    ((or (fx>= (replaystate-prev-lsn rs) 1152921504606846975)
                         (not (fx= lsn (fx+ (replaystate-prev-lsn rs) 1))))
                     (w-corrupt-wal off "frame non-consecutive lsn"))
@@ -870,8 +788,7 @@
                          (or (fx>= (replaystate-last-tx rs) 1152921504606846975)
                              (not (fx= txid (fx+ (replaystate-last-tx rs) 1)))))
                     (w-corrupt-wal off "non-monotonic tx_id at transaction start"))
-                   ((and in-tx (fx= op (WAL-OP-BEGIN)))
-                    (w-corrupt-wal off "nested TXN_BEGIN forbidden"))
+                   ((and in-tx (fx= op (WAL-OP-BEGIN))) (w-corrupt-wal off "nested TXN_BEGIN forbidden"))
                    ((and in-tx (fx= op (WAL-F-SINGLE-OP)))
                     (w-corrupt-wal off "WAL-F-SINGLE-OP forbidden inside transaction"))
                    ((and in-tx (not (fx= txid (replaystate-cur-tx rs))))
@@ -882,8 +799,7 @@
 
   ;; Decode a PUT payload enforcing exact 12 + key_len + val_len == payload_len bounds.
   (def- decode-put-payload ((s str) (pstart i64) (plen i64) (off i64)) -> (res/Result st/TxnOp dbt/DbErr)
-    (let* ((tid (bytes-u32-at s pstart))
-           (klen (bytes-u32-at s (fx+ pstart 4))))
+    (let* ((tid (bytes-u32-at s pstart)) (klen (bytes-u32-at s (fx+ pstart 4))))
       (if (or (not (fx= klen 8)) (fx> (fx+ 12 klen) plen))
         (w-corrupt-wal off "PUT invalid key length")
         (let ((vlen (bytes-u32-at s (fx+ pstart 16))))
@@ -901,8 +817,7 @@
 
   ;; Decode a DEL payload enforcing exact 8 + key_len == payload_len bounds.
   (def- decode-del-payload ((s str) (pstart i64) (plen i64) (off i64)) -> (res/Result st/TxnOp dbt/DbErr)
-    (let ((tid (bytes-u32-at s pstart))
-          (klen (bytes-u32-at s (fx+ pstart 4))))
+    (let ((tid (bytes-u32-at s pstart)) (klen (bytes-u32-at s (fx+ pstart 4))))
       (if (or (not (fx= klen 8)) (not (fx= (fx+ 8 klen) plen)))
         (w-corrupt-wal off "DEL payload length mismatch")
         (match (dbt/dec-i61 s (fx+ pstart 8))
@@ -953,6 +868,12 @@
                 (res/Ok (st/TxnSchemaReg (car pr)))))))))
       (t (w-corrupt-wal off "SINGLE_OP unknown inner opcode"))))
 
+  ;; Append one pending recovered TxnOp to rs, incrementing op count and pending byte tally.
+  (def- rs-push-op ((rs ReplayState) (lsn i64) (txid i64) (plen i64) (top st/TxnOp)) -> ReplayState
+    (make-replaystate (replaystate-snap rs) lsn (replaystate-last-tx rs) (replaystate-last-valid-off rs)
+                      t txid (replaystate-cur-first-lsn rs) (fx+ (replaystate-cur-op-count rs) 1)
+                      (fx+ (replaystate-cur-pending-bytes rs) plen) (cons top (replaystate-cur-ops rs))))
+
   ;; Advance the replay FSM by one fully CRC-verified frame at offset off.
   (def- step-frame ((s str) (off i64) (op i64) (lsn i64) (txid i64) (plen i64)
                     (frame-end i64) (rs ReplayState)) -> (res/Result ReplayState dbt/DbErr)
@@ -964,21 +885,11 @@
         ((fx= op (WAL-OP-PUT))
          (match (decode-put-payload s pstart plen off)
            ((res/Err e) (dbt/db-err e ""))
-           ((res/Ok top)
-            (res/Ok (make-replaystate (replaystate-snap rs) lsn (replaystate-last-tx rs)
-                                      (replaystate-last-valid-off rs) t txid (replaystate-cur-first-lsn rs)
-                                      (fx+ (replaystate-cur-op-count rs) 1)
-                                      (fx+ (replaystate-cur-pending-bytes rs) plen)
-                                      (cons top (replaystate-cur-ops rs)))))))
+           ((res/Ok top) (res/Ok (rs-push-op rs lsn txid plen top)))))
         ((fx= op (WAL-OP-DEL))
          (match (decode-del-payload s pstart plen off)
            ((res/Err e) (dbt/db-err e ""))
-           ((res/Ok top)
-            (res/Ok (make-replaystate (replaystate-snap rs) lsn (replaystate-last-tx rs)
-                                      (replaystate-last-valid-off rs) t txid (replaystate-cur-first-lsn rs)
-                                      (fx+ (replaystate-cur-op-count rs) 1)
-                                      (fx+ (replaystate-cur-pending-bytes rs) plen)
-                                      (cons top (replaystate-cur-ops rs)))))))
+           ((res/Ok top) (res/Ok (rs-push-op rs lsn txid plen top)))))
         ((fx= op (WAL-OP-SCHEMA-REG))
          (let ((pslice (sub s pstart (fx+ pstart plen))))
            (match (dec-schema pslice 0)
@@ -986,11 +897,7 @@
              ((res/Ok pr)
               (if (not (fx= (cdr pr) plen))
                 (w-corrupt-wal off "SCHEMA_REG trailing bytes")
-                (res/Ok (make-replaystate (replaystate-snap rs) lsn (replaystate-last-tx rs)
-                                          (replaystate-last-valid-off rs) t txid (replaystate-cur-first-lsn rs)
-                                          (fx+ (replaystate-cur-op-count rs) 1)
-                                          (fx+ (replaystate-cur-pending-bytes rs) plen)
-                                          (cons (st/TxnSchemaReg (car pr)) (replaystate-cur-ops rs)))))))))
+                (res/Ok (rs-push-op rs lsn txid plen (st/TxnSchemaReg (car pr)))))))))
         ((fx= op (WAL-OP-COMMIT))
          (match (dbt/dec-u60 s pstart)
            ((res/Err _) (w-corrupt-wal off "TXN_COMMIT invalid first_lsn"))
@@ -1003,16 +910,14 @@
                 (w-corrupt-wal off "TXN_COMMIT range/op_count mismatch")
                 (match (apply-recovered-ops (replaystate-snap rs) (reverse (replaystate-cur-ops rs)) txid lsn)
                   ((res/Err e) (dbt/db-err e ""))
-                  ((res/Ok snap2)
-                   (res/Ok (make-replaystate snap2 lsn txid frame-end nil 0 0 0 0 nil)))))))))
+                  ((res/Ok snap2) (res/Ok (make-replaystate snap2 lsn txid frame-end nil 0 0 0 0 nil)))))))))
         ((fx= op (WAL-F-SINGLE-OP))
          (match (decode-single-inner-op s (at s pstart) (fx+ pstart 1) (fx- plen 1) off)
            ((res/Err e) (dbt/db-err e ""))
            ((res/Ok top)
             (match (apply-recovered-ops (replaystate-snap rs) (list top) txid lsn)
               ((res/Err e) (dbt/db-err e ""))
-              ((res/Ok snap2)
-               (res/Ok (make-replaystate snap2 lsn txid frame-end nil 0 0 0 0 nil)))))))
+              ((res/Ok snap2) (res/Ok (make-replaystate snap2 lsn txid frame-end nil 0 0 0 0 nil)))))))
         (t (w-corrupt-wal off "unknown opcode")))))
 
   ;; Start of the trailing run of zero bytes in s[0..i) (i itself when the last byte is nonzero), scanned backwards 4
@@ -1025,8 +930,7 @@
 
   ;; Recovery that stops at the last committed frame boundary; it needs a rollover whenever bytes past it were dropped.
   (def- torn-recovery ((rs ReplayState) (slen i64)) -> (res/Result WalRecovery dbt/DbErr)
-    (let* ((lvo (replaystate-last-valid-off rs))
-           (trunc (fx- slen lvo)))
+    (let* ((lvo (replaystate-last-valid-off rs)) (trunc (fx- slen lvo)))
       (res/Ok (make-walrecovery (replaystate-snap rs) lvo trunc t))))
 
   ;; Classify trouble at frame offset off as a torn tail (stop at the last committed frame and roll over, so the next
@@ -1046,8 +950,7 @@
     (let ((rem (fx- slen off)))
       (cond
         ((fx= rem 0)
-         (let* ((lvo (replaystate-last-valid-off rs))
-                (trunc (fx- slen lvo)))
+         (let* ((lvo (replaystate-last-valid-off rs)) (trunc (fx- slen lvo)))
            (res/Ok (make-walrecovery (replaystate-snap rs) lvo trunc (fx> trunc 0)))))
         ((fx< rem 32) (tail-or-corrupt s off slen t rs slen "short frame"))
         ((not (fx= (bytes-u32-at s (fx+ off 28)) (dbt/crc32c-with-table tbl s off (fx+ off 28))))
@@ -1056,12 +959,10 @@
          (match (validate-frame-header s off rs)
            ((res/Err e) (if salvage (torn-recovery rs slen) (dbt/db-err e "")))
            ((res/Ok hdr)
-            (let* ((plen (framehdr-plen hdr))
-                   (total (fx+ 36 plen)))
+            (let* ((plen (framehdr-plen hdr)) (total (fx+ 36 plen)))
               (if (fx< rem total)
                 (torn-recovery rs slen)
-                (let* ((fend (fx+ off total))
-                       (pcrc-off (fx- fend 4)))
+                (let* ((fend (fx+ off total)) (pcrc-off (fx- fend 4)))
                   (if (not (fx= (bytes-u32-at s pcrc-off) (dbt/crc32c-with-table tbl s off pcrc-off)))
                     (tail-or-corrupt s off slen salvage rs pcrc-off "frame payload_crc32c mismatch")
                     (match (step-frame s off (framehdr-op hdr) (framehdr-lsn hdr) (framehdr-txid hdr) plen fend rs)
@@ -1083,8 +984,7 @@
       (let* ((chunk (if (fx< (fx- end floor) 65536) (fx- end floor) 65536))
              (lo (fx- end chunk)) (s (wal-pread-exact fd chunk lo)))
         (if (null s) nil
-          (let ((z (zero-run-start s chunk)))
-            (if (fx= z 0) (file-zero-run-start fd floor lo) (fx+ lo z)))))))
+          (let ((z (zero-run-start s chunk))) (if (fx= z 0) (file-zero-run-start fd floor lo) (fx+ lo z)))))))
 
   ;; Classify a CRC mismatch at file offset off as a torn zero-padded tail or mid-log corruption using bounded preads.
   (def- file-tail-or-corrupt ((fd i64) (off i64) (fsize i64) (rs ReplayState) (data-end i64) (msg str))
@@ -1139,8 +1039,7 @@
       -> (res/Result WalRecovery dbt/DbErr) (!fs !fs-ro !try)
     (let ((fd (fd-open path 0 0)))
       (if (fx< fd 0) (dbt/db-err-io (cat "open WAL failed: " path))
-        (let* ((fsize (fd-size fd))
-               (hdr (if (fx>= fsize 36) (wal-pread-exact fd 36 0) nil))
+        (let* ((fsize (fd-size fd)) (hdr (if (fx>= fsize 36) (wal-pread-exact fd 36 0) nil))
                (out (cond
                       ((fx< fsize 0) (dbt/db-err-io (cat "stat WAL failed: " path)))
                       ((fx< fsize 36) (w-corrupt-wal 0 "WAL header truncated"))
@@ -1177,9 +1076,7 @@
   (def wal-salvage ((base-snap st/DbSnap) (exp-epoch i64) (wal-bytes str)) -> (res/Result WalRecovery dbt/DbErr)
     (wal-replay-bytes base-snap exp-epoch wal-bytes t))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 5. ADBC v1 Checkpoint Snapshot Codec (CRC32C Footer)
-  ;; ---------------------------------------------------------------------------
+  ;; == 5. ADBC v1 Checkpoint Snapshot Codec (CRC32C Footer) ==
 
   ;; Encode all rows of one table with u32 row-length prefixes.
   (def- enc-table-rows-loop ((sver i64) (rows (list dbt/DbRow)) (acc (list str))) -> (res/Result (list str) dbt/DbErr)
@@ -1187,16 +1084,13 @@
       (res/Ok (reverse acc))
       (match (dbt/enc-dbrow sver (car rows))
         ((res/Err e) (dbt/db-err e ""))
-        ((res/Ok rbs)
-         (enc-table-rows-loop sver (cdr rows) (cons (cat (dbt/enc-u32 (len rbs)) rbs) acc))))))
+        ((res/Ok rbs) (enc-table-rows-loop sver (cdr rows) (cons (cat (dbt/enc-u32 (len rbs)) rbs) acc))))))
 
   ;; Encode all tables in snap into reversed checkpoint chunks.
   (def- enc-tables-loop ((snap st/DbSnap) (tids (list i64)) (acc (list str))) -> (res/Result (list str) dbt/DbErr)
     (if (null tids)
       (res/Ok (reverse acc))
-      (let* ((tid (car tids))
-             (td (get (st/dbsnap-tables snap) tid))
-             (sc (st/tabledata-schema td))
+      (let* ((tid (car tids)) (td (get (st/dbsnap-tables snap) tid)) (sc (st/tabledata-schema td))
              (rows (st/db-snap-all-rows snap tid)))
         (match (enc-schema sc)
           ((res/Err e) (dbt/db-err e ""))
@@ -1226,11 +1120,9 @@
   (def- dec-table-rows-loop ((s str) (off i64) (end i64) (tid i64) (rem i64) (snap st/DbSnap)) -> (res/Result (pair st/DbSnap i64) dbt/DbErr)
     (cond
       ((fx<= rem 0) (res/Ok (cons snap off)))
-      ((fx> 4 (fx- end off))
-       (dbt/db-err-corrupt-ckpt "ckpt row length truncated"))
+      ((fx> 4 (fx- end off)) (dbt/db-err-corrupt-ckpt "ckpt row length truncated"))
       (t
-       (let ((rlen (bytes-u32-at s off))
-             (rstart (fx+ off 4)))
+       (let ((rlen (bytes-u32-at s off)) (rstart (fx+ off 4)))
          (if (or (fx> rlen (dbt/DB-MAX-ROW-BYTES)) (fx> rlen (fx- end rstart)))
            (dbt/db-err-corrupt-ckpt "ckpt row payload out of bounds")
            (match (dbt/dec-dbrow (sub s rstart (fx+ rstart rlen)))
@@ -1248,8 +1140,7 @@
       (match (dec-schema s off)
         ((res/Err e) (dbt/db-err e ""))
         ((res/Ok spr)
-         (let ((sc (car spr))
-               (p (cdr spr)))
+         (let ((sc (car spr)) (p (cdr spr)))
            (if (fx> 4 (fx- end p))
              (dbt/db-err-corrupt-ckpt "ckpt row count truncated")
              (let ((nrows (bytes-u32-at s p)))
@@ -1290,15 +1181,11 @@
                             ((not (fx= flg 0)) (dbt/db-err-corrupt-ckpt "ckpt nonzero flags"))
                             ((not (equal (sub s 8 24) (manifest-db-uuid m)))
                              (dbt/db-err-corrupt-ckpt "ckpt db_uuid mismatch"))
-                            ((not (fx= ep (manifest-epoch m)))
-                             (dbt/db-err-corrupt-ckpt "ckpt epoch mismatch"))
-                            ((not (fx= lsn (manifest-ckpt-lsn m)))
-                             (dbt/db-err-corrupt-ckpt "ckpt lsn mismatch"))
-                            ((not (fx= txid (manifest-ckpt-tx-id m)))
-                             (dbt/db-err-corrupt-ckpt "ckpt tx_id mismatch"))
+                            ((not (fx= ep (manifest-epoch m))) (dbt/db-err-corrupt-ckpt "ckpt epoch mismatch"))
+                            ((not (fx= lsn (manifest-ckpt-lsn m))) (dbt/db-err-corrupt-ckpt "ckpt lsn mismatch"))
+                            ((not (fx= txid (manifest-ckpt-tx-id m))) (dbt/db-err-corrupt-ckpt "ckpt tx_id mismatch"))
                             (t
-                             (let ((ntbls (bytes-u32-at s 48))
-                                   (body-s (sub s 0 body-end))
+                             (let ((ntbls (bytes-u32-at s 48)) (body-s (sub s 0 body-end))
                                    (snap0 (st/make-dbsnap (manifest-db-uuid m) txid lsn (map) (map))))
                                (match (dec-tables-loop body-s 52 body-end ntbls snap0)
                                  ((res/Err e) (dbt/db-err e ""))
@@ -1307,9 +1194,7 @@
                                     (dbt/db-err-corrupt-ckpt "ckpt trailing garbage")
                                     (res/Ok (car pr)))))))))))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 6. WAL Writer & WalDb (Unbuffered SIGKILL-safe, Opt-In 32 KiB Buffered, Always-Sync)
-  ;; ---------------------------------------------------------------------------
+  ;; == 6. WAL Writer & WalDb (Unbuffered SIGKILL-safe, Opt-In 32 KiB Buffered, Always-Sync) ==
 
   ;; Default userspace WAL write buffer capacity for opt-in WalSyncBuffered mode (32 KiB).
   (def WAL-BUF-CAP () -> i64 32768)
@@ -1323,10 +1208,7 @@
   ;; - WalSyncUnbuffered: 1 positional pwrite per commit (survives SIGKILL; matches LevelDB 1.23 sync=false).
   ;; - WalSyncBuffered: opt-in 32 KiB userspace buffer (flushed on 32 KiB / sync override / flush / checkpoint / close).
   ;; - WalSyncAlways: pwrite + fdatasync per commit (power-loss durable; matches LevelDB 1.23 sync=true).
-  (data WalSyncMode
-    (WalSyncUnbuffered)
-    (WalSyncBuffered)
-    (WalSyncAlways))
+  (data WalSyncMode (WalSyncUnbuffered) (WalSyncBuffered) (WalSyncAlways))
 
   ;; Positional WAL writer tracking on-disk offset, optional pending chunks, sync policy, and shared lifecycle token.
   (struct WalWriter
@@ -1342,35 +1224,22 @@
     (tok i64))
 
   ;; Outcome of a WalWriter I/O operation, always returning a fenced WalWriter on error.
-  (data WalWriteOut
-    (WalWriteOk (writer WalWriter))
-    (WalWriteErr (writer WalWriter) (err dbt/DbErr)))
+  (data WalWriteOut (WalWriteOk (writer WalWriter)) (WalWriteErr (writer WalWriter) (err dbt/DbErr)))
 
   ;; Disk-backed database handle pairing pure DbEngine with exclusive LOCK fd/token and positional WalWriter.
-  (struct WalDb
-    (dir str)
-    (epoch i64)
-    (lock-fd i64)
-    (lock-tok i64)
-    (engine st/DbEngine)
-    (writer WalWriter))
+  (struct WalDb (dir str) (epoch i64) (lock-fd i64) (lock-tok i64) (engine st/DbEngine) (writer WalWriter))
 
   ;; Outcome of a WalDb I/O operation, always returning a fenced WalDb on error.
-  (data WalDbOut
-    (WalDbOk (db WalDb))
-    (WalDbErr (db WalDb) (err dbt/DbErr)))
+  (data WalDbOut (WalDbOk (db WalDb)) (WalDbErr (db WalDb) (err dbt/DbErr)))
 
   ;; Return the current committed DbSnap from a WalDb handle.
-  (def waldb-snap ((db WalDb)) -> st/DbSnap
-    (st/dbengine-snap (waldb-engine db)))
+  (def waldb-snap ((db WalDb)) -> st/DbSnap (st/dbengine-snap (waldb-engine db)))
 
   ;; True when mode requires immediate pwrite + fdatasync on every commit.
-  (def- wal-sync-always-p ((mode WalSyncMode)) -> bool
-    (match mode (WalSyncAlways t) (_ nil)))
+  (def- wal-sync-always-p ((mode WalSyncMode)) -> bool (match mode (WalSyncAlways t) (_ nil)))
 
   ;; True when mode enables opt-in 32 KiB userspace buffering.
-  (def- wal-sync-buffered-p ((mode WalSyncMode)) -> bool
-    (match mode (WalSyncBuffered t) (_ nil)))
+  (def- wal-sync-buffered-p ((mode WalSyncMode)) -> bool (match mode (WalSyncBuffered t) (_ nil)))
 
   ;; Open a WalWriter over an already-opened positional WAL fd (O_RDWR, no O_APPEND) with a shared lifecycle token.
   (def wal-writer-open ((fd i64) (file-off i64) (sync-mode WalSyncMode) (buf-cap i64)) -> WalWriter (!fs-ro)
@@ -1382,28 +1251,22 @@
         (make-walwriter fd file-off nil 0 cap sync-mode nil (dbt/crc32c-make-table) 0 tok))))
 
   ;; Return the number of uncommitted-to-OS bytes currently buffered in userspace RAM.
-  (def wal-writer-buffered-bytes ((w WalWriter)) -> i64
-    (walwriter-buf-len w))
+  (def wal-writer-buffered-bytes ((w WalWriter)) -> i64 (walwriter-buf-len w))
 
   ;; Return the exact byte offset already written to the OS WAL file descriptor.
-  (def wal-writer-disk-offset ((w WalWriter)) -> i64
-    (walwriter-file-off w))
+  (def wal-writer-disk-offset ((w WalWriter)) -> i64 (walwriter-file-off w))
 
   ;; Return t iff w is still open (not locally fenced, valid fd, and shared lifecycle token still live).
   (def- wal-writer-alive-p ((w WalWriter)) -> bool (!fs-ro)
     (and (not (walwriter-fenced w)) (fx>= (walwriter-fd w) 0) (fx> (fd-mmap-len (walwriter-tok w)) 0)))
 
   ;; Return t iff the writer has been fenced or invalidated across any copy of the handle.
-  (def wal-writer-fenced-p ((w WalWriter)) -> bool (!fs-ro)
-    (not (wal-writer-alive-p w)))
+  (def wal-writer-fenced-p ((w WalWriter)) -> bool (!fs-ro) (not (wal-writer-alive-p w)))
 
   ;; Atomically claim w's shared lifecycle token via fd-munmap and close wfd at most once across all handle copies.
   (def- wal-writer-close-fd-once ((w WalWriter) (skip-close bool)) -> i64 (!fs)
-    (let ((tok (walwriter-tok w))
-          (fd (walwriter-fd w)))
-      (if (and (fx> tok 0) (fx= (fd-munmap tok) 0) (fx>= fd 0) (not skip-close))
-        (fd-close fd)
-        0)))
+    (let ((tok (walwriter-tok w)) (fd (walwriter-fd w)))
+      (if (and (fx> tok 0) (fx= (fd-munmap tok) 0) (fx>= fd 0) (not skip-close)) (fd-close fd) 0)))
 
   ;; Fence WalWriter w, clearing pending chunks and invalidating its fd and lifecycle token (-1).
   (def- wal-writer-fence ((w WalWriter)) -> WalWriter
@@ -1442,16 +1305,12 @@
 
   ;; Release lock-fd and its mmap lifecycle token on create/open failure.
   (def- wal-release-lock ((lkfd i64) (ltok i64)) -> i64 (!fs)
-    (let ((_ (if (fx> ltok 0) (fd-munmap ltok) 0)))
-      (if (fx>= lkfd 0) (fd-close lkfd) 0)))
+    (let ((_ (if (fx> ltok 0) (fd-munmap ltok) 0))) (if (fx>= lkfd 0) (fd-close lkfd) 0)))
 
   ;; Atomically claim db's lock lifecycle token and close lock-fd at most once across all handle copies.
   (def- wal-db-close-lock-once ((db WalDb)) -> i64 (!fs)
-    (let ((ltok (waldb-lock-tok db))
-          (lkfd (waldb-lock-fd db)))
-      (if (and (fx> ltok 0) (fx= (fd-munmap ltok) 0) (fx>= lkfd 0))
-        (fd-close lkfd)
-        0)))
+    (let ((ltok (waldb-lock-tok db)) (lkfd (waldb-lock-fd db)))
+      (if (and (fx> ltok 0) (fx= (fd-munmap ltok) 0) (fx>= lkfd 0)) (fd-close lkfd) 0)))
 
   ;; Reserve WAL file extents ahead of end using KEEP_SIZE fallocate so pwrite avoids per-write extent growth.
   (def- wal-writer-prealloc ((fd i64) (end i64) (aend i64) (chunk i64)) -> i64 (!fs)
@@ -1469,8 +1328,7 @@
   (def- wal-writer-finish-pwrite ((w WalWriter) (rc i64) (want i64) (do-sync bool)) -> WalWriteOut (!fs)
     (if (not (fx= rc want))
       (wal-writer-fail w rc (cat "wal pwrite failed: rc=" (str rc) " expected=" (str want)))
-      (let* ((fd (walwriter-fd w))
-             (new-off (fx+ (walwriter-file-off w) want))
+      (let* ((fd (walwriter-fd w)) (new-off (fx+ (walwriter-file-off w) want))
              (aend2 (wal-writer-prealloc fd new-off (walwriter-alloc-end w)
                                          (if do-sync (WAL-BUF-PREALLOC-T2) (WAL-BUF-PREALLOC-T1))))
              (src (if do-sync (fd-fdatasync fd) 0)))
@@ -1503,24 +1361,18 @@
 
   ;; Flush all buffered WAL bytes to OS page cache, optionally issuing fdatasync.
   (def wal-writer-flush ((w WalWriter) (do-sync bool)) -> (res/Result WalWriter dbt/DbErr) (!fs)
-    (match (wal-writer-flush-checked w do-sync)
-      ((WalWriteOk w1) (res/Ok w1))
-      ((WalWriteErr _ e) (dbt/db-err e ""))))
+    (match (wal-writer-flush-checked w do-sync) ((WalWriteOk w1) (res/Ok w1)) ((WalWriteErr _ e) (dbt/db-err e ""))))
 
   ;; Flush all buffered WAL bytes and issue fdatasync for crash durability.
-  (def wal-writer-sync ((w WalWriter)) -> (res/Result WalWriter dbt/DbErr) (!fs)
-    (wal-writer-flush w t))
+  (def wal-writer-sync ((w WalWriter)) -> (res/Result WalWriter dbt/DbErr) (!fs) (wal-writer-flush w t))
 
   ;; Append one encoded WAL frame, returning WalWriteOut (fenced handle on any error).
   ;; Buffers in userspace RAM ONLY when WalSyncBuffered and sync-override is nil.
   (def wal-writer-append-checked ((w WalWriter) (frame str) (sync-override bool)) -> WalWriteOut (!fs)
     (if (not (wal-writer-alive-p w))
       (w-write-err (wal-writer-fence w) (dbt/DbErrUncertainWrite "wal writer fenced") "f")
-      (let* ((mode (walwriter-sync-mode w))
-             (do-sync (or sync-override (wal-sync-always-p mode)))
-             (use-buf (and (not do-sync) (wal-sync-buffered-p mode)))
-             (flen (len frame))
-             (blen (walwriter-buf-len w))
+      (let* ((mode (walwriter-sync-mode w)) (do-sync (or sync-override (wal-sync-always-p mode)))
+             (use-buf (and (not do-sync) (wal-sync-buffered-p mode))) (flen (len frame)) (blen (walwriter-buf-len w))
              (next-len (fx+ blen flen)))
         (cond
           ((fx> (fx+ (walwriter-file-off w) next-len) (WAL-HARD-CEILING))
@@ -1553,8 +1405,7 @@
                                    (walwriter-sync-mode w1) nil (walwriter-crc-tbl w1) -1 -1)))))))
 
   ;; Open an existing WAL file for positional writes WITHOUT O_APPEND (O_RDWR|O_CLOEXEC = 2).
-  (def- wal-open-write-fd ((path str)) -> i64 (!fs)
-    (fd-open path 2 420))
+  (def- wal-open-write-fd ((path str)) -> i64 (!fs) (fd-open path 2 420))
 
   ;; Acquire an exclusive non-blocking flock on <dir>/LOCK with a shared lifecycle token, failing closed on contention.
   (def- wal-open-lock-fd ((dir str)) -> (res/Result (pair i64 i64) dbt/DbErr) (!fs)
@@ -1582,18 +1433,13 @@
         (let ((rc (fd-pwrite fd data 0)))
           (if (not (fx= rc (len data)))
             (let ((_ (fd-close fd))) (dbt/db-err-uncertain (cat "write failed: " path)))
-            (let* ((src (fd-fdatasync fd))
-                   (_ (fd-close fd)))
-              (if (fx< src 0)
-                (dbt/db-err-uncertain (cat "fdatasync failed: " path))
-                (res/Ok t))))))))
+            (let* ((src (fd-fdatasync fd)) (_ (fd-close fd)))
+              (if (fx< src 0) (dbt/db-err-uncertain (cat "fdatasync failed: " path)) (res/Ok t))))))))
 
   ;; Fsync parent directory dir after atomic MANIFEST rename, failing closed on error.
   (def- wal-fsync-dir ((dir str)) -> (res/Result bool dbt/DbErr) (!fs)
     (let ((rc (fd-fsync-dir dir)))
-      (if (fx< rc 0)
-        (dbt/db-err-io (cat "fsync-dir failed: " dir ": errno=" (str (fx* rc -1))))
-        (res/Ok t))))
+      (if (fx< rc 0) (dbt/db-err-io (cat "fsync-dir failed: " dir ": errno=" (str (fx* rc -1)))) (res/Ok t))))
 
   ;; Encode checkpoint for epoch ep inside xa-try, mapping runtime string-cap raises to DbErrRange.
   (def- wal-ckpt-encode-safe ((snap st/DbSnap) (ep i64)) -> (res/Result str dbt/DbErr) (!try)
@@ -1603,10 +1449,8 @@
 
   ;; Stage durable checkpoint, WAL header, MANIFEST.tmp, pre-rename dir fsync, rename MANIFEST, and post-rename fsync.
   (def- wal-stage-epoch ((dir str) (snap st/DbSnap) (uuid str) (ep i64)) -> (res/Result bool dbt/DbErr) (!fs !try)
-    (let ((ck-p (cat dir "/ckpt." (str ep) ".adbc"))
-          (w-p (cat dir "/wal." (str ep) ".adbw"))
-          (mt-p (cat dir "/MANIFEST.tmp"))
-          (m-p (cat dir "/MANIFEST"))
+    (let ((ck-p (cat dir "/ckpt." (str ep) ".adbc")) (w-p (cat dir "/wal." (str ep) ".adbw"))
+          (mt-p (cat dir "/MANIFEST.tmp")) (m-p (cat dir "/MANIFEST"))
           (m (make-manifest uuid ep (st/dbsnap-lsn snap) (st/dbsnap-tx-id snap))))
       (match (wal-ckpt-encode-safe snap ep)
         ((res/Err e) (dbt/db-err e ""))
@@ -1639,14 +1483,11 @@
     (match (wal-open-lock-fd dir)
       ((res/Err e) (dbt/db-err e ""))
       ((res/Ok lk)
-       (let* ((lkfd (car lk))
-              (ltok (cdr lk))
-              (mfd (fd-open (cat dir "/MANIFEST") 0 0)))
+       (let* ((lkfd (car lk)) (ltok (cdr lk)) (mfd (fd-open (cat dir "/MANIFEST") 0 0)))
          (if (fx>= mfd 0)
            (let* ((_c (fd-close mfd)) (_r (wal-release-lock lkfd ltok)))
              (dbt/db-err-conflict "wal-db already exists"))
-           (let* ((eng0 (st/db-empty-engine db-uuid max-rows))
-                  (snap0 (st/dbengine-snap eng0))
+           (let* ((eng0 (st/db-empty-engine db-uuid max-rows)) (snap0 (st/dbengine-snap eng0))
                   (w-p (cat dir "/wal.1.adbw")))
              (match (wal-stage-epoch dir snap0 db-uuid 1)
                ((res/Err e) (let ((_ (wal-release-lock lkfd ltok))) (dbt/db-err e "")))
@@ -1689,12 +1530,8 @@
          (match (wal-recover-full dir)
            ((res/Err e) (let ((_ (wal-release-lock lkfd ltok))) (dbt/db-err e "")))
            ((res/Ok pr)
-            (let* ((ep (car pr))
-                   (rec (cdr pr))
-                   (snap (walrecovery-snap rec))
-                   (off (walrecovery-last-valid-off rec))
-                   (w-p (cat dir "/wal." (str ep) ".adbw"))
-                   (wfd (wal-open-write-fd w-p)))
+            (let* ((ep (car pr)) (rec (cdr pr)) (snap (walrecovery-snap rec)) (off (walrecovery-last-valid-off rec))
+                   (w-p (cat dir "/wal." (str ep) ".adbw")) (wfd (wal-open-write-fd w-p)))
               (if (fx< wfd 0)
                 (let ((_ (wal-release-lock lkfd ltok))) (dbt/db-err-io (cat "wal open failed: " w-p)))
                 (let ((w0 (wal-writer-open wfd off sync-mode (WAL-BUF-CAP))))
@@ -1711,8 +1548,7 @@
 
   ;; Register a table schema in WalDb, appending a SCHEMA_REG WAL frame and fencing shared token on I/O error.
   (def wal-db-create-table ((db WalDb) (schema dbt/TableSchema)) -> (res/Result WalDb dbt/DbErr) (!fs)
-    (let ((eng0 (waldb-engine db))
-          (w0 (waldb-writer db)))
+    (let ((eng0 (waldb-engine db)) (w0 (waldb-writer db)))
       (if (or (st/dbengine-fenced eng0) (not (wal-writer-alive-p w0)))
         (dbt/db-err-uncertain "writer fenced until recovery")
         (match (st/db-exec-txn eng0 (lambda ((tx st/DbTxn))
@@ -1721,18 +1557,14 @@
                                         ((res/Ok tx1) (res/Ok (cons tx1 t))))))
           ((res/Err e) (dbt/db-err e ""))
           ((res/Ok tup)
-           (let* ((eng1 (vec-ref tup 0))
-                  (ops (vec-ref tup 2))
-                  (snap0 (st/dbengine-snap eng0))
-                  (lsn (fx+ (st/dbsnap-lsn snap0) 1))
-                  (txid (fx+ (st/dbsnap-tx-id snap0) 1)))
+           (let* ((eng1 (vec-ref tup 0)) (ops (vec-ref tup 2)) (snap0 (st/dbengine-snap eng0))
+                  (lsn (fx+ (st/dbsnap-lsn snap0) 1)) (txid (fx+ (st/dbsnap-tx-id snap0) 1)))
              (match (wal-encode-txn-with-table (walwriter-crc-tbl w0) snap0 lsn txid ops)
                ((res/Err e) (dbt/db-err e ""))
                ((res/Ok frame)
                 (match (wal-writer-append-checked w0 frame nil)
                   ((WalWriteErr _ e) (dbt/db-err e ""))
-                  ((WalWriteOk w1)
-                   (res/Ok (w-db-upd db (waldb-epoch db) eng1 w1))))))))))))
+                  ((WalWriteOk w1) (res/Ok (w-db-upd db (waldb-epoch db) eng1 w1))))))))))))
 
   ;; Fast unbuffered/sync single-PUT path: enforces WAL hard ceiling, encodes in arena, and issues 1 positional pwrite.
   (def- wal-put-direct-io ((db WalDb) (eng1 st/DbEngine) (w0 WalWriter) (snap0 st/DbSnap)
@@ -1740,15 +1572,12 @@
                            (total i64) (do-sync bool)) -> WalDbOut (!fs)
     (if (fx> (fx+ (walwriter-file-off w0) total) (WAL-HARD-CEILING))
       (w-db-err db (dbt/DbErrRange "WAL size exceeds hard ceiling; checkpoint required") "c")
-      (let* ((fd (walwriter-fd w0))
-             (foff (walwriter-file-off w0))
-             (tbl (walwriter-crc-tbl w0))
+      (let* ((fd (walwriter-fd w0)) (foff (walwriter-file-off w0)) (tbl (walwriter-crc-tbl w0))
              (rc (with-arena (fd-pwrite fd (wal-encode-put-frame tbl snap0 nlsn ntx tid pk row total) foff))))
         (if (not (fx= rc total))
           (w-db-err (wal-db-fence-close-wfd db w0 (fx= rc -9))
                     (dbt/DbErrUncertainWrite (cat "wal pwrite failed: rc=" (str rc) " expected=" (str total))) "p")
-          (let* ((new-off (fx+ foff total))
-                 (aend0 (walwriter-alloc-end w0))
+          (let* ((new-off (fx+ foff total)) (aend0 (walwriter-alloc-end w0))
                  (aend2 (if (or (fx< aend0 0) (fx<= (fx+ new-off 4096) aend0))
                           aend0
                           (wal-writer-prealloc fd new-off aend0
@@ -1762,22 +1591,17 @@
 
   ;; Commit a single-row PUT against WalDb returning WalDbOut (fenced handle on any I/O error).
   (def wal-db-put-row-checked ((db WalDb) (tid i64) (row dbt/DbRow) (sync-override bool)) -> WalDbOut (!fs)
-    (let ((eng0 (waldb-engine db))
-          (w0 (waldb-writer db)))
+    (let ((eng0 (waldb-engine db)) (w0 (waldb-writer db)))
       (if (or (st/dbengine-fenced eng0) (not (wal-writer-alive-p w0)))
         (w-db-err db (dbt/DbErrUncertainWrite "writer fenced until recovery") "f")
-        (let* ((snap0 (st/dbengine-snap eng0))
-               (maxr (st/dbengine-max-mem-rows eng0))
-               (pk (dbt/dbrow-pk row))
+        (let* ((snap0 (st/dbengine-snap eng0)) (maxr (st/dbengine-max-mem-rows eng0)) (pk (dbt/dbrow-pk row))
                (total (wal-put-frame-size pk row)))
           (if (fx<= total 0)
             (w-db-err db (dbt/DbErrConstraint "row failed fast WAL frame validation") "v")
             (match (st/db-snap-put-direct snap0 tid row maxr)
               ((res/Err e) (w-db-err db e "e"))
               ((res/Ok pub)
-                (let* ((ntx (st/dbsnap-tx-id pub))
-                       (nlsn (st/dbsnap-lsn pub))
-                       (leases (st/dbengine-leases eng0))
+                (let* ((ntx (st/dbsnap-tx-id pub)) (nlsn (st/dbsnap-lsn pub)) (leases (st/dbengine-leases eng0))
                        (has-ls (fx> (len leases) 0))
                        (hist1 (if has-ls
                                 (cons (st/make-commithistentry ntx (put (map) (cat (str tid) ":" (str pk)) t))
@@ -1785,8 +1609,7 @@
                                 nil))
                        (min-r (if has-ls (st/dbengine-min-retained-tx eng0) ntx))
                        (eng1 (st/make-dbengine pub hist1 min-r leases (st/dbengine-next-lease-id eng0) nil maxr))
-                       (mode (walwriter-sync-mode w0))
-                       (do-sync (or sync-override (wal-sync-always-p mode)))
+                       (mode (walwriter-sync-mode w0)) (do-sync (or sync-override (wal-sync-always-p mode)))
                        (blen (walwriter-buf-len w0)))
                   (if (and (fx= blen 0) (or do-sync (not (wal-sync-buffered-p mode))))
                     (wal-put-direct-io db eng1 w0 snap0 nlsn ntx tid pk row total do-sync)
@@ -1806,8 +1629,7 @@
                          (match (wal-writer-append-checked w0 frame sync-override)
                            ((WalWriteErr w-f e)
                             (w-db-err (w-db-upd db (waldb-epoch db) (wal-fence-engine eng0) w-f) e "w"))
-                           ((WalWriteOk w1)
-                            (WalDbOk (w-db-upd db (waldb-epoch db) eng1 w1))))))))))))))))
+                           ((WalWriteOk w1) (WalDbOk (w-db-upd db (waldb-epoch db) eng1 w1))))))))))))))))
 
   ;; Commit a single-row PUT against WalDb (sync-override forces immediate flush + fdatasync).
   (def wal-db-put-row ((db WalDb) (tid i64) (row dbt/DbRow) (sync-override bool)) -> (res/Result WalDb dbt/DbErr) (!fs)
@@ -1824,33 +1646,24 @@
     (if (or (st/dbengine-fenced (waldb-engine db)) (not (wal-writer-alive-p (waldb-writer db))))
       (w-db-err db (dbt/DbErrUncertainWrite "writer fenced until recovery") "f")
       (match (wal-writer-flush-checked (waldb-writer db) do-sync)
-        ((WalWriteErr w-f e)
-         (w-db-err (w-db-upd db (waldb-epoch db) (wal-fence-engine (waldb-engine db)) w-f) e "w"))
-        ((WalWriteOk w1)
-         (WalDbOk (w-db-upd db (waldb-epoch db) (waldb-engine db) w1))))))
+        ((WalWriteErr w-f e) (w-db-err (w-db-upd db (waldb-epoch db) (wal-fence-engine (waldb-engine db)) w-f) e "w"))
+        ((WalWriteOk w1) (WalDbOk (w-db-upd db (waldb-epoch db) (waldb-engine db) w1))))))
 
   ;; Flush any userspace-buffered WAL frames to OS page cache, with optional fdatasync.
   (def wal-db-flush ((db WalDb) (do-sync bool)) -> (res/Result WalDb dbt/DbErr) (!fs)
-    (match (wal-db-flush-checked db do-sync)
-      ((WalDbOk db1) (res/Ok db1))
-      ((WalDbErr _ e) (dbt/db-err e ""))))
+    (match (wal-db-flush-checked db do-sync) ((WalDbOk db1) (res/Ok db1)) ((WalDbErr _ e) (dbt/db-err e ""))))
 
   ;; Flush pending WAL bytes and execute a durable checkpoint epoch rollover E -> E+1, fencing on any error.
   (def wal-db-checkpoint-checked ((db WalDb)) -> WalDbOut (!fs !try)
-    (let* ((w0 (waldb-writer db))
-           (do-sync (wal-sync-always-p (walwriter-sync-mode w0))))
+    (let* ((w0 (waldb-writer db)) (do-sync (wal-sync-always-p (walwriter-sync-mode w0))))
       (if (or (st/dbengine-fenced (waldb-engine db)) (not (wal-writer-alive-p w0)))
         (w-db-err db (dbt/DbErrUncertainWrite "writer fenced until recovery") "f")
         (match (wal-writer-flush-checked w0 do-sync)
           ((WalWriteErr w-f e)
            (w-db-err (w-db-upd db (waldb-epoch db) (wal-fence-engine (waldb-engine db)) w-f) e "w"))
           ((WalWriteOk w1)
-           (let* ((dir (waldb-dir db))
-                  (old-ep (waldb-epoch db))
-                  (new-ep (fx+ old-ep 1))
-                  (snap (waldb-snap db))
-                  (uuid (st/dbsnap-db-uuid snap))
-                  (w-p (cat dir "/wal." (str new-ep) ".adbw")))
+           (let* ((dir (waldb-dir db)) (old-ep (waldb-epoch db)) (new-ep (fx+ old-ep 1)) (snap (waldb-snap db))
+                  (uuid (st/dbsnap-db-uuid snap)) (w-p (cat dir "/wal." (str new-ep) ".adbw")))
              (match (wal-stage-epoch dir snap uuid new-ep)
                ((res/Err e) (w-db-err (wal-db-fence-close-wfd db w1 nil) e "e"))
                ((res/Ok _)
@@ -1868,17 +1681,12 @@
 
   ;; Flush pending WAL bytes and execute a durable checkpoint epoch rollover E -> E+1.
   (def wal-db-checkpoint ((db WalDb)) -> (res/Result WalDb dbt/DbErr) (!fs !try)
-    (match (wal-db-checkpoint-checked db)
-      ((WalDbOk db1) (res/Ok db1))
-      ((WalDbErr _ e) (dbt/db-err e ""))))
+    (match (wal-db-checkpoint-checked db) ((WalDbOk db1) (res/Ok db1)) ((WalDbErr _ e) (dbt/db-err e ""))))
 
   ;; Flush any buffered WAL bytes (unless fenced/closed), close WAL fd once, and release LOCK fd once.
   (def wal-db-close ((db WalDb)) -> (res/Result bool dbt/DbErr) (!fs)
-    (let* ((r (wal-writer-close (waldb-writer db)))
-           (_ (wal-db-close-lock-once db)))
-      (match r
-        ((res/Err e) (dbt/db-err e ""))
-        ((res/Ok _) (res/Ok t)))))
+    (let* ((r (wal-writer-close (waldb-writer db))) (_ (wal-db-close-lock-once db)))
+      (match r ((res/Err e) (dbt/db-err e "")) ((res/Ok _) (res/Ok t)))))
 
   ;; Recover a WalDb directory from disk by decoding MANIFEST, ckpt.<E>, and streaming wal.<E> with strict CRC32C.
   (def wal-db-recover ((dir str)) -> (res/Result st/DbSnap dbt/DbErr) (!fs !fs-ro !try)

@@ -35,10 +35,7 @@
     (assets (map str wt/VerifiedAsset)))
 
   ;; Handle to a running supervised multi-acceptor AlienWeb server.
-  (struct WebServer
-    (port i64)
-    (stop-pids (list (pid sym)))
-    (lfds (list i64)))
+  (struct WebServer (port i64) (stop-pids (list (pid sym))) (lfds (list i64)))
 
   ;; Parsed HTTP/1.1 request head before body extraction.
   (struct H1Head
@@ -68,37 +65,28 @@
 
   ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_tcp_read) fd max-bytes timeout-ms).
   (def- __acr_rt_tcp_read ((fd i64) (max-bytes i64) (timeout-ms i64)) -> (? str) !io
-    (let ((_t (sys-time-ns)))
-      (if (or (fx= _t 0) (fx< fd 0) (fx< max-bytes 0) (fx< timeout-ms -1)) nil "")))
+    (let ((_t (sys-time-ns))) (if (or (fx= _t 0) (fx< fd 0) (fx< max-bytes 0) (fx< timeout-ms -1)) nil "")))
 
   ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_tcp_write) fd data timeout-ms).
   (def- __acr_rt_tcp_write ((fd i64) (data str) (timeout-ms i64)) -> (? i64) !io
-    (let ((_t (sys-time-ns)))
-      (if (or (fx= _t 0) (fx< fd 0) (not (stringp data)) (fx< timeout-ms -1)) nil 0)))
+    (let ((_t (sys-time-ns))) (if (or (fx= _t 0) (fx< fd 0) (not (stringp data)) (fx< timeout-ms -1)) nil 0)))
 
   ;; Non-inlinable clock hook rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_monotonic_ns) unused).
-  (def- __acr_rt_monotonic_ns ((unused i64)) -> i64 !io
-    (fx+ (sys-time-ns) unused))
+  (def- __acr_rt_monotonic_ns ((unused i64)) -> i64 !io (fx+ (sys-time-ns) unused))
 
   ;; Write all bytes of data to fd within timeout-ms, looping on partial writes.
   (def- write-all-loop ((fd i64) (data str) (off i64) (n i64) (timeout-ms i64)) -> bool !io
     (if (fx>= off n)
       t
-      (let* ((chunk (if (fx= off 0) data (sub data off n)))
-             (w (__acr_rt_tcp_write fd chunk timeout-ms)))
-        (if (or (null w) (fx<= w 0))
-          nil
-          (write-all-loop fd data (fx+ off w) n timeout-ms)))))
+      (let* ((chunk (if (fx= off 0) data (sub data off n))) (w (__acr_rt_tcp_write fd chunk timeout-ms)))
+        (if (or (null w) (fx<= w 0)) nil (write-all-loop fd data (fx+ off w) n timeout-ms)))))
 
   ;; Zero-allocation case-insensitive ASCII comparison between s[lo..hi) and lowercase literal lit.
   (def- slice-eq-ci-loop ((s str) (lo i64) (lit str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
-      (let* ((b (byte s (fx+ lo i)))
-             (lc (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
-        (if (fx= lc (byte lit i))
-          (slice-eq-ci-loop s lo lit (fx+ i 1) n)
-          nil))))
+      (let* ((b (byte s (fx+ lo i))) (lc (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+        (if (fx= lc (byte lit i)) (slice-eq-ci-loop s lo lit (fx+ i 1) n) nil))))
 
   ;; Shared non-acyclic, ret-sroa-opaque HTTP status error Result constructor (keeps 1 copy, 0 __ipa_ret clones).
   (def- (h1-err a) ((code i64) (s str)) -> (res/Result a i64)
@@ -112,19 +100,14 @@
   (def- slice-eq-ci-p ((s str) (lo i64) (hi i64) (lit str)) -> bool
     (if (fx< (len lit) 0)
       (slice-eq-ci-p s lo hi lit)
-      (let ((n (len lit)))
-        (if (not (fx= (fx- hi lo) n))
-          nil
-          (slice-eq-ci-loop s lo lit 0 n)))))
+      (let ((n (len lit))) (if (not (fx= (fx- hi lo) n)) nil (slice-eq-ci-loop s lo lit 0 n)))))
 
   ;; True iff comma-separated OWS-trimmed Connection header value buf[pos..end) contains token tok (lowercase).
   (def- conn-has-token-ci-p ((buf str) (pos i64) (end i64) (tok str)) -> bool
     (if (fx>= pos end)
       nil
-      (let* ((comma (bytes-find-byte-in buf pos end 44))
-             (seg-end (if (fx< comma 0) end comma))
-             (ts (trim-slice-left buf pos seg-end))
-             (te (trim-slice-right buf ts seg-end)))
+      (let* ((comma (bytes-find-byte-in buf pos end 44)) (seg-end (if (fx< comma 0) end comma))
+             (ts (trim-slice-left buf pos seg-end)) (te (trim-slice-right buf ts seg-end)))
         (cond
           ((slice-eq-ci-p buf ts te tok) t)
           ((fx< comma 0) nil)
@@ -132,19 +115,14 @@
 
   ;; Zero-allocation RFC 9110 tchar token check over s[i..end).
   (def- slice-tchar-loop ((s str) (i i64) (end i64)) -> bool
-    (cond
-      ((fx>= i end) t)
-      ((not (wt/ascii-tchar-p (byte s i))) nil)
-      (t (slice-tchar-loop s (fx+ i 1) end))))
+    (cond ((fx>= i end) t) ((not (wt/ascii-tchar-p (byte s i))) nil) (t (slice-tchar-loop s (fx+ i 1) end))))
 
   ;; Zero-allocation header value safety check over s[i..end) (rejects CR, LF, NUL, C0/DEL CTL).
   (def- slice-hval-loop ((s str) (i i64) (end i64)) -> bool
     (if (fx>= i end)
       t
       (let ((b (byte s i)))
-        (if (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)) (fx>= b 128))
-          (slice-hval-loop s (fx+ i 1) end)
-          nil))))
+        (if (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)) (fx>= b 128)) (slice-hval-loop s (fx+ i 1) end) nil))))
 
   ;; Wave 12B 7-byte SWAR visible ASCII word test (all 7 bytes in [32, 126]).
   (def- visible-ascii-word-p ((w i64)) -> bool
@@ -161,14 +139,12 @@
        (if (visible-ascii-word-p (bytes-u56-at s i))
          (slice-hval-fast s (fx+ i 7) end)
          (let ((b (byte s i)))
-           (and (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)) (fx>= b 128))
-                (slice-hval-fast s (fx+ i 1) end)))))
+           (and (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)) (fx>= b 128)) (slice-hval-fast s (fx+ i 1) end)))))
       (t (slice-hval-loop s i end))))
 
   ;; True iff byte b is an ASCII hex digit [0-9A-Fa-f].
   (def- host-hex-p ((b i64)) -> bool
-    (let ((lc (fxor b 32)))
-      (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= lc 97) (fx<= lc 102)))))
+    (let ((lc (fxor b 32))) (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= lc 97) (fx<= lc 102)))))
 
   ;; True iff s[lo..hi) is a strict RFC 9110 port (1..65535, 1..5 decimal digits, no leading zero).
   (def- valid-host-port-p ((s str) (lo i64) (hi i64) (acc i64)) -> bool
@@ -176,14 +152,11 @@
       ((fx>= lo hi) (and (fx>= acc 1) (fx<= acc 65535)))
       (t
        (let ((b (byte s lo)))
-         (if (and (fx>= b 48) (fx<= b 57))
-           (valid-host-port-p s (fx+ lo 1) hi (fx+ (fx* acc 10) (fx- b 48)))
-           nil)))))
+         (if (and (fx>= b 48) (fx<= b 57)) (valid-host-port-p s (fx+ lo 1) hi (fx+ (fx* acc 10) (fx- b 48))) nil)))))
 
   ;; Check port suffix s[lo..hi) (rejecting empty, >5 digits, leading zero, or >65535).
   (def- host-port-ok-p ((s str) (lo i64) (hi i64)) -> bool
-    (let ((n (fx- hi lo)))
-      (and (fx>= n 1) (fx<= n 5) (not (fx= (byte s lo) 48)) (valid-host-port-p s lo hi 0))))
+    (let ((n (fx- hi lo))) (and (fx>= n 1) (fx<= n 5) (not (fx= (byte s lo) 48)) (valid-host-port-p s lo hi 0))))
 
   ;; Validate reg-name host slice s[i..end) (alnum, '.', '-', '_', or %HH; rejects stray '%', ':', '[', ']').
   (def- valid-reg-host-p ((s str) (i i64) (end i64)) -> bool
@@ -211,8 +184,7 @@
        (let ((rb (bytes-find-byte-in s (fx+ i 1) end 93)))
          (and (fx> rb (fx+ i 1))
               (wt/valid-ipv6-lit-p s (fx+ i 1) rb)
-              (or (fx= (fx+ rb 1) end)
-                  (and (fx= (byte s (fx+ rb 1)) 58) (host-port-ok-p s (fx+ rb 2) end))))))
+              (or (fx= (fx+ rb 1) end) (and (fx= (byte s (fx+ rb 1)) 58) (host-port-ok-p s (fx+ rb 2) end))))))
       (t
        (let ((col (bytes-find-byte-in s i end 58)))
          (if (fx< col 0)
@@ -250,16 +222,12 @@
           (let ((chunk (__acr_rt_tcp_read fd 4096 rem-ms)))
             (if (or (not (stringp chunk)) (fx= (len chunk) 0))
               (h1-err 0 tail)
-              (let* ((probe (if (fx= (len tail) 0) chunk (cat tail chunk)))
-                     (phit (string-find probe "\r\n\r\n" 0))
-                     (chunks1 (cons chunk chunks))
-                     (tot1 (fx+ tot (len chunk))))
+              (let* ((probe (if (fx= (len tail) 0) chunk (cat tail chunk))) (phit (string-find probe "\r\n\r\n" 0))
+                     (chunks1 (cons chunk chunks)) (tot1 (fx+ tot (len chunk))))
                 (if (fx>= phit 0)
-                  (let* ((full (bytes-concat (reverse chunks1)))
-                         (hend (fx+ (fx- tot (len tail)) phit)))
+                  (let* ((full (bytes-concat (reverse chunks1))) (hend (fx+ (fx- tot (len tail)) phit)))
                     (if (fx> hend max-bytes) (h1-err 431 tail) (res/Ok (cons full hend))))
-                  (let* ((plen (len probe))
-                         (ntail (if (fx>= plen 3) (sub probe (fx- plen 3) plen) probe)))
+                  (let* ((plen (len probe)) (ntail (if (fx>= plen 3) (sub probe (fx- plen 3) plen) probe)))
                     (read-head-chunks fd chunks1 ntail tot1 max-bytes dl-ns))))))))))
 
   ;; Fast-path header read: 1-read zero-copy when whole head arrives in 1 packet, O(N) chunked under hdr-tmo otherwise (non-acyclic).
@@ -278,8 +246,7 @@
                      (hit1 (string-find next-buf "\r\n\r\n" 0)))
                 (if (fx>= hit1 0)
                   (if (fx> hit1 max-bytes) (h1-err 431 buf) (res/Ok (cons next-buf hit1)))
-                  (let* ((nlen (len next-buf))
-                         (tail (if (fx>= nlen 3) (sub next-buf (fx- nlen 3) nlen) next-buf))
+                  (let* ((nlen (len next-buf)) (tail (if (fx>= nlen 3) (sub next-buf (fx- nlen 3) nlen) next-buf))
                          (dl-ns (if idle-p (fx+ (__acr_rt_monotonic_ns 0) (fx* hdr-tmo 1000000)) pre-dl)))
                     (read-head-chunks fd (list next-buf) tail nlen max-bytes dl-ns))))))))))
 
@@ -288,9 +255,7 @@
     (if (fx>= i n)
       acc
       (let ((b (byte s i)))
-        (if (and (fx>= b 48) (fx<= b 57))
-          (parse-dec-at s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
-          acc))))
+        (if (and (fx>= b 48) (fx<= b 57)) (parse-dec-at s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48))) acc))))
 
   ;; Compute startup Unix-epoch offset (btime + uptime - mono_sec) once so per-request wall-clock Unix time is O(1).
   (def web-wall-clock-offset-s () -> i64 (!io !fs-ro)
@@ -300,8 +265,7 @@
            (bt-pos (string-find st "btime " 0)))
       (if (or (fx< bt-pos 0) (fx= (len up) 0))
         0
-        (let* ((btime (parse-dec-at st (fx+ bt-pos 6) (len st) 0))
-               (up-s (parse-dec-at up 0 (len up) 0)))
+        (let* ((btime (parse-dec-at st (fx+ bt-pos 6) (len st) 0)) (up-s (parse-dec-at up 0 (len up) 0)))
           (fx- (fx+ btime up-s) mono-s)))))
 
   ;; Value of the entry key=digits (key includes the '=') in a NUL-separated environment block searched from i,
@@ -327,8 +291,7 @@
 
   ;; Fast 7-byte SWAR predicate: true iff all 7 bytes in w are visible ASCII [33..126] and none is '%' (37).
   (def- target-word-ok-p ((w i64)) -> bool
-    (let ((high 36170086419038336)
-          (one 282578800148737))
+    (let ((high 36170086419038336) (one 282578800148737))
       (and (fx= (fxand w high) 0)
            (fx= (fxand (fx- (fxor w high) 9325100404908321) high) high)
            (fx= (fxand (fx+ w one) high) 0)
@@ -336,8 +299,7 @@
 
   ;; Fast 7-byte SWAR predicate: true iff all 7 bytes in w are visible ASCII [33..126] and none is '%' (37) or '?' (63).
   (def- target-word-noq-p ((w i64)) -> bool
-    (let ((high 36170086419038336)
-          (one 282578800148737))
+    (let ((high 36170086419038336) (one 282578800148737))
       (and (fx= (fxand w high) 0)
            (fx= (fxand (fx- (fxor w high) 9325100404908321) high) high)
            (fx= (fxand (fx+ w one) high) 0)
@@ -389,8 +351,7 @@
          (cond
            ((target-word-noq-p w) (valid-target-split s start (fx+ i 7) end))
            ((target-word-ok-p w)
-            (let ((q (bytes-find-byte-in s i (fx+ i 7) 63))
-                  (nxt (fx+ i 7)))
+            (let ((q (bytes-find-byte-in s i (fx+ i 7) 63)) (nxt (fx+ i 7)))
               (cond
                 ((fx< q i) -2)
                 ((fx>= nxt end) q)
@@ -414,12 +375,10 @@
     -> (res/Result str i64) !io
     (if (fx>= tot target-len)
       (res/Ok (if (null (cdr chunks)) (car chunks) (bytes-concat (reverse chunks))))
-      (let* ((now (__acr_rt_monotonic_ns 0))
-             (rem-ms (fx/ (fx- deadline-ns now) 1000000)))
+      (let* ((now (__acr_rt_monotonic_ns 0)) (rem-ms (fx/ (fx- deadline-ns now) 1000000)))
         (if (fx<= rem-ms 0)
           (h1-err 408 (car chunks))
-          (let* ((want (fx- target-len tot))
-                 (rd-cap (if (fx> want 4096) 4096 want))
+          (let* ((want (fx- target-len tot)) (rd-cap (if (fx> want 4096) 4096 want))
                  (chunk (__acr_rt_tcp_read fd rd-cap rem-ms)))
             (if (or (not (stringp chunk)) (fx= (len chunk) 0))
               (h1-err 400 (car chunks))
@@ -432,9 +391,7 @@
 
   ;; Trim leading and trailing ASCII spaces/tabs from slice s[a..b).
   (def- trim-slice-left ((s str) (i i64) (end i64)) -> i64
-    (if (and (fx< i end) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
-      (trim-slice-left s (fx+ i 1) end)
-      i))
+    (if (and (fx< i end) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (trim-slice-left s (fx+ i 1) end) i))
 
   ;; Find trimmed right boundary of slice s[a..b).
   (def- trim-slice-right ((s str) (start i64) (j i64)) -> i64
@@ -446,11 +403,8 @@
   (def- parse-host-value ((buf str) (lo i64) (eol i64)) -> (? str)
     (if (fx< (len buf) 0)
       (parse-host-value buf lo eol)
-      (let* ((vs (trim-slice-left buf lo eol))
-             (ve (trim-slice-right buf vs eol)))
-        (if (and (fx< vs ve) (fx<= (fx- ve vs) 256) (valid-host-slice-loop buf vs ve))
-          (sub buf vs ve)
-          nil))))
+      (let* ((vs (trim-slice-left buf lo eol)) (ve (trim-slice-right buf vs eol)))
+        (if (and (fx< vs ve) (fx<= (fx- ve vs) 256) (valid-host-slice-loop buf vs ve)) (sub buf vs ve) nil))))
 
   ;; Parse HTTP/1.1 header lines strictly in wire order, validating Host syntax, duplicate Authorization, and Expect.
   (def- parse-h1-hdrs-loop ((buf str) (pos i64) (hdr-end i64) (ver str) (cnt i64)
@@ -466,8 +420,7 @@
          (t (res/Ok (vec (reverse acc) has-cl cl chunked host has-host conn-close conn-ka exp-100)))))
       ((fx>= cnt (wt/WEB-MAX-HEADERS)) (h1-err 431 buf))
       (t
-       (let* ((eol0 (string-find buf "\r\n" pos))
-              (eol (if (or (fx< eol0 0) (fx> eol0 hdr-end)) hdr-end eol0)))
+       (let* ((eol0 (string-find buf "\r\n" pos)) (eol (if (or (fx< eol0 0) (fx> eol0 hdr-end)) hdr-end eol0)))
          (cond
            ((and (fx= (fx- eol pos) 22) (string-eq-at buf pos "Connection: keep-alive"))
             (parse-h1-hdrs-loop buf (fx+ eol 2) hdr-end ver (fx+ cnt 1)
@@ -487,8 +440,7 @@
                 ((or (fx<= colon pos) (fx>= colon eol) (fx> (fx- colon pos) 256)) (h1-err 400 buf))
                 ((not (slice-tchar-loop buf pos colon)) (h1-err 400 buf))
                 (t
-                 (let* ((vs (trim-slice-left buf (fx+ colon 1) eol))
-                        (ve (trim-slice-right buf vs eol)))
+                 (let* ((vs (trim-slice-left buf (fx+ colon 1) eol)) (ve (trim-slice-right buf vs eol)))
                    (cond
                      ((or (fx> (fx- ve vs) 8192) (not (slice-hval-fast buf vs ve))) (h1-err 400 buf))
                      ((slice-eq-ci-p buf pos colon "host")
@@ -524,8 +476,7 @@
                            (parse-h1-hdrs-loop buf (fx+ eol 2) hdr-end ver (fx+ cnt 1)
                              (cons (cons "connection" v) acc) has-cl cl chunked host has-host cc ck has-auth exp-100)))))
                      ((slice-eq-ci-p buf pos colon "content-length")
-                      (let* ((v (if (fx>= vs ve) "" (sub buf vs ve)))
-                             (pv (wt/parse-nonneg-i64-strict v)))
+                      (let* ((v (if (fx>= vs ve) "" (sub buf vs ve))) (pv (wt/parse-nonneg-i64-strict v)))
                         (if (or has-cl (null pv))
                           (h1-err 400 buf)
                           (parse-h1-hdrs-loop buf (fx+ eol 2) hdr-end ver (fx+ cnt 1)
@@ -566,8 +517,7 @@
           (t "")))))
 
   ;; Shared immutable header-list tail for the canonical keep-alive field. The minimal-head path conses only Host.
-  (def- keep-alive-hdr-tail () -> (list (pair str str))
-    '(("connection" . "keep-alive")))
+  (def- keep-alive-hdr-tail () -> (list (pair str str)) '(("connection" . "keep-alive")))
 
   ;; Cached parse result of one validated HTTP/1.1 header block raw[pos..hdr-end) (non-chunked, non-expect-100),
   ;; plus pre-joined wire suffix (" HTTP/1.1\r\n" + raw + "\r\n\r\n") for single-compare keep-alive matching.
@@ -582,10 +532,7 @@
 
   ;; Match buf[pos..hdr-end) byte-for-byte against a cached validated HTTP/1.1 header block.
   (def- match-hdr-memo ((m (? HdrBlockMemo)) (buf str) (pos i64) (blen i64)) -> (? HdrBlockMemo)
-    (if (null m)
-      nil
-      (let ((r (hdrblockmemo-raw m)))
-        (if (and (fx= blen (len r)) (string-eq-at buf pos r)) m nil))))
+    (if (null m) nil (let ((r (hdrblockmemo-raw m))) (if (and (fx= blen (len r)) (string-eq-at buf pos r)) m nil))))
 
   ;; Recognize precisely the complete Host-only or Host + keep-alive header block on the first request of a connection (non-acyclic).
   (def- minimal-h1-head ((buf str) (pos i64) (end i64) (method str) (path str) (query str)) -> (? H1Head)
@@ -593,9 +540,7 @@
       ((fx< (len buf) 0) (minimal-h1-head buf pos end method path query))
       ((and (fx> (fx- end pos) 6) (fx= (bytes-u32-at buf pos) 1953722184)
             (fx= (byte buf (fx+ pos 4)) 58) (fx= (byte buf (fx+ pos 5)) 32))
-       (let* ((eol (find-crlf buf (fx+ pos 6)))
-              (c (fx+ eol 2))
-              (host-only (fx= eol end))
+       (let* ((eol (find-crlf buf (fx+ pos 6))) (c (fx+ eol 2)) (host-only (fx= eol end))
               (with-conn (and (fx>= eol pos) (fx= (fx- end eol) 24)
                               (fx= (bytes-u32-at buf c) 1852731203) (fx= (bytes-u32-at buf (fx+ c 4)) 1769235301)
                               (fx= (bytes-u32-at buf (fx+ c 8)) 540700271) (fx= (bytes-u32-at buf (fx+ c 12)) 1885693291)
@@ -628,8 +573,7 @@
                 (sp2
                   (cond
                     (fast-get11 (fx- line-end 9))
-                    ((and (fx>= sp1 0) (fx< sp1 line-end))
-                     (bytes-find-byte buf (fx+ sp1 1) 32))
+                    ((and (fx>= sp1 0) (fx< sp1 line-end)) (bytes-find-byte buf (fx+ sp1 1) 32))
                     (t -1))))
            (if (and (not fast-get11) (or (fx<= sp1 off) (fx<= sp2 (fx+ sp1 1)) (fx>= sp2 line-end)))
              (h1-err 400 buf)
@@ -645,8 +589,7 @@
                                  (fx= (bytes-u32-at buf (fx+ sp2 5)) 808333615))
                             "HTTP/1.0")
                            (t "")))
-                    (method (if fast-get11 "GET" (intern-method buf off sp1)))
-                    (tstart (fx+ sp1 1)))
+                    (method (if fast-get11 "GET" (intern-method buf off sp1))) (tstart (fx+ sp1 1)))
                (cond
                  ((and (not fast-get11)
                        (or (fx= (len ver) 0) (fx= (len method) 0) (and (fx= (len method) 5) (equal method "TRACE"))))
@@ -657,18 +600,11 @@
                  ((or (not (fx= (byte buf tstart) 47)) (not (valid-target-loop buf tstart tstart sp2 0)))
                   (if (and fast-get11 (fx> (bytes-find-byte-in buf tstart sp2 32) tstart)) (h1-err 505 buf) (h1-err 400 buf)))
                  (t
-                  (let* ((qpos0 (bytes-find-byte-in buf tstart sp2 63))
-                         (has-q (fx>= qpos0 tstart))
+                  (let* ((qpos0 (bytes-find-byte-in buf tstart sp2 63)) (has-q (fx>= qpos0 tstart))
                          (path (sub buf tstart (if has-q qpos0 sp2)))
-                         (raw-q (if has-q (sub buf (fx+ qpos0 1) sp2) ""))
-                         (pos (fx+ line-end 2))
-                         (blen (fx- hdr-end pos))
-                         (mhit0 (if h11 (match-hdr-memo hm0 buf pos blen) nil))
-                         (mhit
-                           (cond
-                             ((not (null mhit0)) mhit0)
-                             (h11 (match-hdr-memo hm1 buf pos blen))
-                             (t nil))))
+                         (raw-q (if has-q (sub buf (fx+ qpos0 1) sp2) "")) (pos (fx+ line-end 2))
+                         (blen (fx- hdr-end pos)) (mhit0 (if h11 (match-hdr-memo hm0 buf pos blen) nil))
+                         (mhit (cond ((not (null mhit0)) mhit0) (h11 (match-hdr-memo hm1 buf pos blen)) (t nil))))
                     (if (not (null mhit))
                       (res/Ok (make-h1head method path raw-q "HTTP/1.1" (hdrblockmemo-authority mhit)
                                 (hdrblockmemo-hdrs mhit) (hdrblockmemo-cl mhit) (hdrblockmemo-has-cl mhit)
@@ -679,20 +615,13 @@
                           (match (parse-h1-hdrs-loop buf pos hdr-end ver 0 nil nil 0 nil "" nil nil nil nil nil)
                             ((res/Err st) (h1-err st buf))
                             ((res/Ok hinfo)
-                             (let* ((hdrs (at hinfo 0))
-                                    (has-cl (at hinfo 1))
-                                    (cl (at hinfo 2))
-                                    (ch (at hinfo 3))
-                                    (host (at hinfo 4))
-                                    (cc (at hinfo 6))
-                                    (ck (at hinfo 7))
-                                    (exp100 (at hinfo 8))
+                             (let* ((hdrs (at hinfo 0)) (has-cl (at hinfo 1)) (cl (at hinfo 2)) (ch (at hinfo 3))
+                                    (host (at hinfo 4)) (cc (at hinfo 6)) (ck (at hinfo 7)) (exp100 (at hinfo 8))
                                     (ka (and (not cc) (or h11 ck))))
                                (res/Ok (make-h1head method path raw-q ver host hdrs cl has-cl ch ka exp100 (fx+ hdr-end 4)))))))))))))))))))
 
   ;; Parse a standalone HTTP/1.x request head at offset zero.
-  (def web-parse-h1-request ((buf str) (hdr-end i64)) -> (res/Result H1Head i64)
-    (parse-h1-at buf 0 hdr-end nil nil))
+  (def web-parse-h1-request ((buf str) (hdr-end i64)) -> (res/Result H1Head i64) (parse-h1-at buf 0 hdr-end nil nil))
 
   ;; Parse an HTTP/1.x request head at offset zero, reusing prev-head when buf[0..hdr-end) is byte-identical to prev-raw.
   (def web-parse-h1-request-reuse ((buf str) (hdr-end i64) (prev-raw str) (prev-head (? H1Head))) -> (res/Result H1Head i64)
@@ -715,15 +644,11 @@
   (def- emit-resp-hdrs! ((hs (list (pair str str))) (sb !strbuf)) -> !strbuf
     (if (null hs)
       sb
-      (let* ((kv (car hs))
-             (k (car kv))
-             (v (cdr kv)))
+      (let* ((kv (car hs)) (k (car kv)) (v (cdr kv)))
         (if (reserved-resp-header-p k)
           (emit-resp-hdrs! (cdr hs) sb)
-          (let* (((sb1 !strbuf) (strbuf-push-str! sb k))
-                 ((sb2 !strbuf) (strbuf-push-str! sb1 ": "))
-                 ((sb3 !strbuf) (strbuf-push-str! sb2 v))
-                 ((sb4 !strbuf) (strbuf-push-str! sb3 "\r\n")))
+          (let* (((sb1 !strbuf) (strbuf-push-str! sb k)) ((sb2 !strbuf) (strbuf-push-str! sb1 ": "))
+                 ((sb3 !strbuf) (strbuf-push-str! sb2 v)) ((sb4 !strbuf) (strbuf-push-str! sb3 "\r\n")))
             (emit-resp-hdrs! (cdr hs) sb4))))))
 
   ;; Only exact, bounded pairs can skip validation; a familiar name alone never licenses a value (non-acyclic).
@@ -745,10 +670,7 @@
         ((fx> ct-cnt 1) "duplicate Content-Type header")
         ((and need-ct (fx= ct-cnt 0)) "non-empty RespBytes requires explicit Content-Type header")
         (t nil))
-      (let* ((kv (car hs))
-             (k (car kv))
-             (v (cdr kv))
-             (kn (len k))
+      (let* ((kv (car hs)) (k (car kv)) (v (cdr kv)) (kn (len k))
              (is-ct (and (fx= kn 12) (or (equal k "content-type") (slice-eq-ci-p k 0 kn "content-type"))))
              (plain-ct (and is-ct (or (equal v "application/json; charset=utf-8")
                                      (equal v "text/plain; charset=utf-8")))))
@@ -804,10 +726,7 @@
 
   ;; Extract the representation bytes without copying; manifest assets use the separate sendfile path.
   (def- response-bytes ((resp wt/WebResp)) -> str
-    (match (wt/webresp-body resp)
-      ((wt/RespBytes b) b)
-      ((wt/RespHtml doc) (html/safehtml-bytes doc))
-      (_ "")))
+    (match (wt/webresp-body resp) ((wt/RespBytes b) b) ((wt/RespHtml doc) (html/safehtml-bytes doc)) (_ "")))
 
   ;; Serialize the response head up to framing values into !strbuf (status line, validated headers, nosniff, and
   ;; optional "content-length: " label when bodyless is nil).
@@ -825,16 +744,10 @@
   ;; Content-Type check flags of a body variant, exactly as check-response derives them: active HTML media types are
   ;; allowed except for plain RespBytes / manifest assets, and only a non-empty RespBytes needs an explicit type.
   (def- body-allows-html-p ((body wt/RespBody) (raw-html bool)) -> bool
-    (match body
-      ((wt/RespBytes _) raw-html)
-      ((wt/RespAssetId _) nil)
-      (_ t)))
+    (match body ((wt/RespBytes _) raw-html) ((wt/RespAssetId _) nil) (_ t)))
 
   ;; Second check flag: true only for a non-empty RespBytes body.
-  (def- body-needs-ct-p ((body wt/RespBody)) -> bool
-    (match body
-      ((wt/RespBytes b) (fx> (len b) 0))
-      (_ nil)))
+  (def- body-needs-ct-p ((body wt/RespBody)) -> bool (match body ((wt/RespBytes b) (fx> (len b) 0)) (_ nil)))
 
   ;; Per-connection cache of the last validated response head prefix, keyed by status and header list identity,
   ;; with the check flags it passed under, plus a 2-slot validated HTTP/1.1 header-block cache (hm0, hm1),
@@ -868,8 +781,7 @@
     (cond
       ((fx< (len prefix) 0)
        (at (vec (make-hdrcache hs st prefix jmax a n bl hm0 hm1 memo misses peer hints kh ep ph1 re)) 0))
-      ((fx< (len prefix) -1)
-       (mk-hdrcache hs st prefix jmax a n bl hm0 hm1 memo misses peer hints kh ep ph1 re))
+      ((fx< (len prefix) -1) (mk-hdrcache hs st prefix jmax a n bl hm0 hm1 memo misses peer hints kh ep ph1 re))
       (t (make-hdrcache hs st prefix jmax a n bl hm0 hm1 memo misses peer hints kh ep ph1 re))))
 
   ;; Return the validated head prefix for resp as a (possibly reused) cache entry. check-resp-hdrs is monotone in its
@@ -888,8 +800,7 @@
              (if (and (pairp hs) (eq hs chs) (fx= st cst)
                       (or (not c-html) (body-allows-html-p body raw-html)) (or c-ct (not (body-needs-ct-p body))))
                hc
-               (let ((a (body-allows-html-p body raw-html))
-                     (n (body-needs-ct-p body)))
+               (let ((a (body-allows-html-p body raw-html)) (n (body-needs-ct-p body)))
                  (cond
                    ((not (wt/resp-status-final-p st)) nil)
                    ((not (null (check-resp-hdrs hs a n 0 0))) nil)
@@ -898,9 +809,7 @@
 
   ;; Keep-alive Content-Length framing tail for small bodies (1..127 bytes; cached per length in kh after first miss).
   (def- ka-cl-tail ((cl i64)) -> str
-    (if (and (fx>= cl 1) (fx<= cl 127))
-      (cat (str cl) "\r\nconnection: keep-alive\r\n\r\n")
-      ""))
+    (if (and (fx>= cl 1) (fx<= cl 127)) (cat (str cl) "\r\nconnection: keep-alive\r\n\r\n") ""))
 
   ;; Append framing values (optional Content-Length plus Connection header) onto !strbuf after its head prefix.
   (def- append-framing-tail! ((bodyless bool) (cl i64) (ka bool) (sb0 !strbuf)) -> !strbuf
@@ -919,8 +828,7 @@
   (def web-serialize-h1-response ((resp wt/WebResp) (is-head bool) (keep-alive bool)) -> (res/Result str str)
     (let ((err (check-response-for resp is-head)))
       (if (null err)
-        (let* ((body (response-bytes resp))
-               (st (wt/webresp-status resp))
+        (let* ((body (response-bytes resp)) (st (wt/webresp-status resp))
                (hl (wt/resp-head-len (wt/webresp-body resp)))
                (bodyless (or (wt/resp-status-bodyless-p st) (fx= hl -1)))
                ((sb !strbuf) (build-h1-head st (wt/webresp-headers resp) bodyless (if (fx>= hl 0) hl (len body))
@@ -932,14 +840,21 @@
   (def- build-h1-head ((st i64) (hs (list (pair str str))) (bodyless bool) (cl i64) (keep-alive bool) (cap i64)) -> !strbuf
     (append-framing-tail! bodyless cl keep-alive (push-head-prefix! st hs bodyless (strbuf-new cap))))
 
+  ;; Pack HTTP/1.1 head and optional body string into (head-or-full . tail-body) joining bodies <= 24 KiB.
+  (def- pack-h1-body ((st i64) (hs (list (pair str str))) (bodyless bool) (is-head bool) (keep-alive bool) (body str))
+    -> (res/Result (pair str str) str)
+    (let* ((blen (len body)) (omit (or is-head bodyless (fx= blen 0))) (join (and (not omit) (fx<= blen 24576)))
+           ((sb !strbuf) (build-h1-head st hs bodyless blen keep-alive (if join (fx+ 512 blen) 512))))
+      (if join
+        (res/Ok (cons (strbuf-to-str (strbuf-push-str! sb body)) ""))
+        (res/Ok (cons (strbuf-to-str sb) (if omit "" body))))))
+
   ;; Serialize a validated HTTP/1.1 response as (head-or-full . optional-large-body) avoiding intermediate copies.
   (def web-serialize-h1-parts ((resp wt/WebResp) (is-head bool) (keep-alive bool)) -> (res/Result (pair str str) str)
     (let ((err (check-response-for resp is-head)))
       (if (not (null err))
         (srv-err err)
-        (let* ((st (wt/webresp-status resp))
-               (hs (wt/webresp-headers resp))
-               (bodyless (wt/resp-status-bodyless-p st)))
+        (let* ((st (wt/webresp-status resp)) (hs (wt/webresp-headers resp)) (bodyless (wt/resp-status-bodyless-p st)))
           (match (wt/webresp-body resp)
             ((wt/RespHtml doc)
              (let ((blen (html/safehtml-byte-len doc)))
@@ -951,23 +866,10 @@
                      (omit (res/Ok (cons head "")))
                      ((fx<= blen 24576) (res/Ok (cons (bytes-concat (cons head chunks)) "")))
                      (t (res/Ok (cons head (bytes-concat chunks))))))
-                 (let* ((body (html/safehtml-bytes doc))
-                        (omit (or is-head bodyless (fx= (len body) 0)))
-                        (join (and (not omit) (fx<= (len body) 24576)))
-                        ((sb !strbuf) (build-h1-head st hs bodyless (len body) keep-alive (if join (fx+ 512 (len body)) 512))))
-                   (if join
-                     (res/Ok (cons (strbuf-to-str (strbuf-push-str! sb body)) ""))
-                     (res/Ok (cons (strbuf-to-str sb) (if omit "" body))))))))
+                 (pack-h1-body st hs bodyless is-head keep-alive (html/safehtml-bytes doc)))))
             ((wt/RespHeadLen hl)
              (res/Ok (cons (strbuf-to-str (build-h1-head st hs (or bodyless (fx< hl 0)) hl keep-alive 512)) "")))
-            (_
-             (let* ((body (response-bytes resp))
-                    (omit (or is-head bodyless (fx= (len body) 0)))
-                    (join (and (not omit) (fx<= (len body) 24576)))
-                    ((sb !strbuf) (build-h1-head st hs bodyless (len body) keep-alive (if join (fx+ 512 (len body)) 512))))
-               (if join
-                 (res/Ok (cons (strbuf-to-str (strbuf-push-str! sb body)) ""))
-                 (res/Ok (cons (strbuf-to-str sb) (if omit "" body)))))))))))
+            (_ (pack-h1-body st hs bodyless is-head keep-alive (response-bytes resp))))))))
 
   ;; Emit a minimal fail-closed error response and close the connection (non-acyclic cold path).
   (def- write-err-close ((fd i64) (st i64) (msg str)) -> bool !io
@@ -991,8 +893,7 @@
       (match (wt/validate-asset-resp-headers r-asset asset)
         ((res/Err _) (write-err-close fd 500 "Internal Server Error") nil)
         ((res/Ok _)
-         (let* ((st (wt/webresp-status r-asset))
-                (bodyless (wt/resp-status-bodyless-p st))
+         (let* ((st (wt/webresp-status r-asset)) (bodyless (wt/resp-status-bodyless-p st))
                 (sz (wt/verifiedasset-size asset))
                 ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 256) (if h11 (web-serialize-h1-early-hints r-asset) "")))
                 (head (strbuf-to-str (append-framing-tail! bodyless sz ka
@@ -1009,16 +910,11 @@
       (if (fx= n 0)
         t
         (let ((w (__acr_rt_tcp_write fd wire tmo)))
-          (cond
-            ((null w) nil)
-            ((fx= w n) t)
-            ((fx<= w 0) nil)
-            (t (write-all-loop fd wire w n tmo)))))))
+          (cond ((null w) nil) ((fx= w n) t) ((fx<= w 0) nil) (t (write-all-loop fd wire w n tmo)))))))
 
   ;; Keep small batches reusable, but don't pin a large response header buffer during idle reads.
   (def- reset-http! ((sb !strbuf)) -> !strbuf
-    (let ((n (strbuf-len sb)))
-      (cond ((fx= n 0) sb) ((fx>= n 8192) (strbuf-new 512)) (t (strbuf-clear! sb)))))
+    (let ((n (strbuf-len sb))) (cond ((fx= n 0) sb) ((fx>= n 8192) (strbuf-new 512)) (t (strbuf-clear! sb)))))
 
   ;; Preserve prior responses when a request or handler fails, then close after the error.
   (def- fail-http ((fd i64) (sb !strbuf) (tmo i64) (st i64)) -> bool !io
@@ -1044,12 +940,9 @@
   (def- hc-update-req-memo ((hc HdrCache) (raw str) (off i64) (hd H1Head) (req wt/WebReq)) -> HdrCache
     (if (fx< (len raw) 0)
       (hc-update-req-memo hc raw off hd req)
-      (let ((memo (hdrcache-req-memo hc))
-            (misses (hdrcache-memo-misses hc)))
+      (let ((memo (hdrcache-req-memo hc)) (misses (hdrcache-memo-misses hc)))
         (if (null memo)
-          (if (and (fx< misses 2) (reusable-head-p hd off (len raw)))
-            (hdrcache-with-req-memo hc (cons raw req))
-            hc)
+          (if (and (fx< misses 2) (reusable-head-p hd off (len raw))) (hdrcache-with-req-memo hc (cons raw req)) hc)
           (let ((m1 (fx+ misses 1)))
             (match hc
               ((HdrCache hs st prefix jmax a n bl hm0 hm1 _ _ peer eh kh ep ph1 re)
@@ -1082,8 +975,7 @@
     -> bool (!io !fs-ro !e)
     (let* ((ka (and keep-alive (fx< (fx+ handled 1) (webserveropts-max-ka-reqs opts))))
            (mono-ms (fx/ (__acr_rt_monotonic_ns 0) 1000000))
-           (now-u (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0))
-           (rm (wt/webreq-method req))
+           (now-u (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0)) (rm (wt/webreq-method req))
            (head (if (eq rm "GET") nil (equal rm "HEAD")))
            (resp (funcall handler req (wt/make-reqenv now-u mono-ms "" nil "" ""))))
       (match resp
@@ -1116,8 +1008,7 @@
                                (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf) (rb !strbuf) (hc HdrCache)
                                (mono-ms i64))
     -> bool (!io !fs-ro !e)
-    (let ((tmo (webserveropts-body-timeout-ms opts))
-          (h1 (fx+ handled 1)))
+    (let ((tmo (webserveropts-body-timeout-ms opts)) (h1 (fx+ handled 1)))
       (match (web-serialize-h1-response resp head ka)
         ((res/Err _) (fail-http fd sb tmo 500))
         ((res/Ok wire)
@@ -1134,10 +1025,8 @@
                         (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf) (rb !strbuf) (hc HdrCache)
                             (mono-ms i64))
     -> bool (!io !fs-ro !e)
-    (let ((hc1 (resp-hdr-cache resp hc))
-          (tmo (match opts ((WebServerOpts _ _ _ _ bt _ _ _) bt) (_ 0)))
-          (h1 (fx+ handled 1))
-          (sdoc (stream-doc resp)))
+    (let ((hc1 (resp-hdr-cache resp hc)) (tmo (match opts ((WebServerOpts _ _ _ _ bt _ _ _) bt) (_ 0)))
+          (h1 (fx+ handled 1)) (sdoc (stream-doc resp)))
       (cond
         ((null hc1) (fail-http fd sb tmo 500))
         ;; sb is empty here (earlier replies are flushed before any handler runs), so the hints go out first.
@@ -1149,9 +1038,7 @@
         (t
          (match hc1
            ((HdrCache _ _ prefix jmax _ _ bodyless _ _ _ _ _ _ kh _ _ _)
-            (let* ((bv (response-bytes resp))
-                   (blen (len bv))
-                   (omit (or head bodyless))
+            (let* ((bv (response-bytes resp)) (blen (len bv)) (omit (or head bodyless))
                    (done-buf (fx>= next (len raw))))
               (if (and (fx= (strbuf-len sb) 0) done-buf ka (not bodyless) (not omit) (fx> blen 0) (fx< blen 128))
                 (if (fx> (len prefix) 512)
@@ -1161,8 +1048,7 @@
                     (if (not (null h))
                       (and (flush-http fd (cat h bv) tmo)
                            (enter-hm0-or-loop fd h1 wall-off-s opts handler sb rb hc1 mono-ms))
-                      (let* ((nh (cat prefix (ka-cl-tail blen)))
-                             (kh0 (if (null kh) (vec-make 128 nil) kh))
+                      (let* ((nh (cat prefix (ka-cl-tail blen))) (kh0 (if (null kh) (vec-make 128 nil) kh))
                              (hc2 (hdrcache-with-ka-heads hc1 (vec-set kh0 blen nh))))
                         (and (flush-http fd (cat nh bv) tmo)
                              (enter-hm0-or-loop fd h1 wall-off-s opts handler sb rb hc2 mono-ms))))))
@@ -1184,14 +1070,11 @@
   ;; effect claim (its page holds pure cell functions), so the declared result keeps callers' bindings typed even in
   ;; non-strict builds, where an untyped binding could not be passed back as SafeHtml.
   (def- stream-doc ((resp wt/WebResp)) -> (? html/SafeHtml)
-    (match (wt/webresp-body resp)
-      ((wt/RespHtml d) (if (fx> (html/safehtml-part-count d) 1) d nil))
-      (_ nil)))
+    (match (wt/webresp-body resp) ((wt/RespHtml d) (if (fx> (html/safehtml-part-count d) 1) d nil)) (_ nil)))
 
   ;; Byte count at which a streamed body buffer is cut: 768 bytes below join-max, so a full buffer plus the response
   ;; head, or plus one more typical part, still joins into one young write.
-  (def- stream-cut ((join-max i64)) -> i64
-    (if (fx> join-max 3072) (fx- join-max 768) 2304))
+  (def- stream-cut ((join-max i64)) -> i64 (if (fx> join-max 3072) (fx- join-max 768) 2304))
 
   ;; Connection state carried across a streamed HTML response back into conn-loop. omit is set for HEAD requests
   ;; and bodyless statuses, whose parts are only measured for the Content-Length value.
@@ -1219,8 +1102,7 @@
       ((fx< (strbuf-len sb) cut)
        (stream-html doc (fx+ k 1) n cut chunks tot (html/safehtml-push-part! sb doc k) rb sc handler))
       (t
-       (let* (((rb1 !strbuf) (html/safehtml-push-part! rb doc k))
-              (bl (strbuf-len rb1)))
+       (let* (((rb1 !strbuf) (html/safehtml-push-part! rb doc k)) (bl (strbuf-len rb1)))
          (cond
            ((or (fx< bl cut) (fx= (fx+ k 1) n)) (stream-html doc (fx+ k 1) n cut chunks tot sb rb1 sc handler))
            ((streamctx-omit sc) (stream-html doc (fx+ k 1) n cut chunks (fx+ tot bl) sb (strbuf-clear! rb1) sc handler))
@@ -1236,11 +1118,8 @@
     -> bool (!io !fs-ro !e)
     (match sc
       ((StreamCtx fd raw next h1 wall-off-s opts hc mono-ms omit ka)
-       (let* ((al (strbuf-len sb))
-              (bl (strbuf-len rb))
-              (jmax (hdrcache-join-max hc))
-              (tmo (webserveropts-body-timeout-ms opts))
-              (a (if (or omit (fx= al 0)) "" (strbuf-to-str sb)))
+       (let* ((al (strbuf-len sb)) (bl (strbuf-len rb)) (jmax (hdrcache-join-max hc))
+              (tmo (webserveropts-body-timeout-ms opts)) (a (if (or omit (fx= al 0)) "" (strbuf-to-str sb)))
               ((hsb !strbuf) (append-response-head! (hdrcache-bodyless hc) (hdrcache-prefix hc) (fx+ (fx+ tot al) bl) ka
                                (strbuf-clear! sb)))
               ((w1 !strbuf) (strbuf-push-str! hsb a))
@@ -1275,9 +1154,7 @@
                hc)
               ((or (not ka) chunked exp100 (not (equal ver "HTTP/1.1"))) hc)
               (t
-               (let* ((le (find-crlf raw off))
-                      (pos (fx+ le 2))
-                      (blen (fx- hend pos)))
+               (let* ((le (find-crlf raw off)) (pos (fx+ le 2)) (blen (fx- hend pos)))
                  (if (or (fx< le off) (fx< blen 0) (fx> blen 512))
                    hc
                    (let ((hraw (sub raw pos hend)))
@@ -1307,9 +1184,7 @@
                        (fx= (len eh) 0) (fx<= (len cprefix) 512)))
              (conn-loop fd "" 0 handled wall-off-s opts handler sb rb hc mono-ms))
             ((and (not (null memo)) (equal (wt/webreq-method (cdr memo)) "GET"))
-             (let* ((mraw (car memo))
-                    (mreq (cdr memo))
-                    (kh0 (if (null kh) (vec-make 128 nil) kh))
+             (let* ((mraw (car memo)) (mreq (cdr memo)) (kh0 (if (null kh) (vec-make 128 nil) kh))
                     (now-u (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0))
                     (env0 (wt/make-reqenv now-u mono-ms "" nil "" "")))
                (conn-loop-exact fd handled max-ka idle-tmo wr-tmo wall-off-s opts handler sb rb hc
@@ -1355,10 +1230,8 @@
                   (let ((blen (len bv)))
                     (cond
                       ((and (eq hs chs) (fx= st cst) (or (not c-html) raw-html) (fx> blen 0) (fx< blen 128))
-                       (let* ((h0 (at kh blen))
-                              (h (if (null h0) (cat cprefix (ka-cl-tail blen)) h0))
-                              (kh1 (if (null h0) (vec-set kh blen h) kh))
-                              (wire (cat h bv))
+                       (let* ((h0 (at kh blen)) (h (if (null h0) (cat cprefix (ka-cl-tail blen)) h0))
+                              (kh1 (if (null h0) (vec-set kh blen h) kh)) (wire (cat h bv))
                               (nw (__acr_rt_tcp_write fd wire wr-tmo)))
                          (cond
                            ((and (fixnump nw) (fx= nw (len wire)))
@@ -1373,8 +1246,7 @@
                            (t nil))))
                       ((and (eq hs chs) (fx= st cst) (or (not c-html) raw-html) (fx>= blen 128) (fx< blen 4096))
                        (let* (((out !strbuf) (strbuf-push-str! (append-response-head! nil cprefix blen t sb) bv))
-                              (wire (strbuf-to-str out))
-                              (nw (__acr_rt_tcp_write fd wire wr-tmo)))
+                              (wire (strbuf-to-str out)) (nw (__acr_rt_tcp_write fd wire wr-tmo)))
                          (cond
                            ((and (fixnump nw) (fx= nw (len wire)))
                             (let ((h1 (fx+ handled 1)))
@@ -1410,8 +1282,7 @@
     (let ((chunk (__acr_rt_tcp_read fd 4096 idle-tmo)))
       (if (not (stringp chunk))
         nil
-        (let* ((cn (len chunk))
-               (sp2 (fx- cn tlen)))
+        (let* ((cn (len chunk)) (sp2 (fx- cn tlen)))
           (cond
             ((fx= cn 0) nil)
             ((and (fx> sp2 4)
@@ -1439,10 +1310,8 @@
                      ((wt/WebResp st hs _ (wt/RespBytes bv) _)
                       (let ((blen (len bv)))
                         (if (and (eq hs chs) (fx= st cst) (fx> blen 0) (fx< blen 128))
-                          (let* ((h0 (at kh blen))
-                                 (h (if (null h0) (cat cprefix (ka-cl-tail blen)) h0))
-                                 (kh1 (if (null h0) (vec-set kh blen h) kh))
-                                 (wire (cat h bv))
+                          (let* ((h0 (at kh blen)) (h (if (null h0) (cat cprefix (ka-cl-tail blen)) h0))
+                                 (kh1 (if (null h0) (vec-set kh blen h) kh)) (wire (cat h bv))
                                  (nw (__acr_rt_tcp_write fd wire wr-tmo)))
                             (cond
                               ((and (fixnump nw) (fx= nw (len wire)))
@@ -1471,20 +1340,16 @@
                                (opts WebServerOpts) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))
                                (sb !strbuf) (rb !strbuf) (hc HdrCache) (hm0 HdrBlockMemo))
     -> bool (!io !fs-ro !e)
-    (let* ((line-end (find-crlf raw off))
-           (llen (fx- line-end off)))
+    (let* ((line-end (find-crlf raw off)) (llen (fx- line-end off)))
       (if (and (fx>= line-end off) (fx<= line-end hend) (fx>= llen 14) (fx<= llen (wt/WEB-MAX-REQ-LINE))
                (fx= (bytes-u32-at raw off) 542393671)
                (fx= (byte raw (fx- line-end 9)) 32)
                (fx= (bytes-u32-at raw (fx- line-end 8)) 1347703880)
                (fx= (bytes-u32-at raw (fx- line-end 4)) 825110831)
                (fx= (byte raw (fx+ off 4)) 47))
-        (let* ((pos (fx+ line-end 2))
-               (blen (fx- hend pos)))
+        (let* ((pos (fx+ line-end 2)) (blen (fx- hend pos)))
           (if (not (null (match-hdr-memo hm0 raw pos blen)))
-            (let* ((tstart (fx+ off 4))
-                   (sp2 (fx- line-end 9))
-                   (qpos (valid-target-split raw tstart tstart sp2)))
+            (let* ((tstart (fx+ off 4)) (sp2 (fx- line-end 9)) (qpos (valid-target-split raw tstart tstart sp2)))
               (if (fx>= qpos -1)
                 (let* ((path (if (fx< qpos 0) (sub raw tstart sp2) (sub raw tstart qpos)))
                        (raw-q (if (fx< qpos 0) "" (sub raw (fx+ qpos 1) sp2)))
@@ -1527,8 +1392,7 @@
         ((res/Ok hd)
          (match hd
            ((H1Head _ _ _ _ _ _ cl _ chunked _ exp100 body-start)
-            (let ((next (fx+ body-start cl))
-                  (hc (hc-note-hdr-block hc raw off hend hd)))
+            (let ((next (fx+ body-start cl)) (hc (hc-note-hdr-block hc raw off hend hd)))
               (cond
                 (chunked (fail-http fd sb tmo 411))
                 ((fx> cl max-body) (fail-http fd sb tmo 413))
@@ -1545,8 +1409,7 @@
   (def- (conn-loop !e) ((fd i64) (buf str) (off i64) (handled i64) (wall-off-s i64) (opts WebServerOpts)
                         (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)) (sb !strbuf)
                         (rb !strbuf) (hc HdrCache) (since-ms i64)) -> bool (!io !fs-ro !e)
-    (let* ((n (len buf))
-           (hit (if (fx< off n) (string-find buf "\r\n\r\n" off) -1))
+    (let* ((n (len buf)) (hit (if (fx< off n) (string-find buf "\r\n\r\n" off) -1))
            (max-head (wt/WEB-MAX-HEADER-BYTES)))
       (match opts
         ((WebServerOpts _ _ hdr-tmo idle-tmo tmo _ _ _)
@@ -1557,8 +1420,7 @@
               (handle-http-head fd buf off (fx+ hit 0) handled wall-off-s opts handler sb rb hc)))
            ((and (fx> (strbuf-len sb) 0) (not (flush-http fd (strbuf-to-str sb) tmo))) nil)
            ((and (fx= off n) (fx> since-ms 0))
-            (let* ((rd-tmo (if (fx= handled 0) hdr-tmo idle-tmo))
-                   (chunk (__acr_rt_tcp_read fd 4096 rd-tmo)))
+            (let* ((rd-tmo (if (fx= handled 0) hdr-tmo idle-tmo)) (chunk (__acr_rt_tcp_read fd 4096 rd-tmo)))
               (if (or (not (stringp chunk)) (fx= (len chunk) 0))
                 nil
                 (let ((hit1 (string-find chunk "\r\n\r\n" 0)))
@@ -1566,24 +1428,21 @@
                     (if (fx> hit1 max-head)
                       (progn (write-err-close fd 431 (wt/http-status-reason 431)) nil)
                       (handle-http-head fd chunk 0 (fx+ hit1 0) handled wall-off-s opts handler (reset-http! sb) rb hc))
-                    (let* ((clen (len chunk))
-                           (tail (if (fx>= clen 3) (sub chunk (fx- clen 3) clen) chunk))
+                    (let* ((clen (len chunk)) (tail (if (fx>= clen 3) (sub chunk (fx- clen 3) clen) chunk))
                            (dl-ns (fx+ (__acr_rt_monotonic_ns 0) (fx* hdr-tmo 1000000))))
                       (match (read-head-chunks fd (list chunk) tail clen max-head dl-ns)
                         ((res/Err st) (if (fx> st 0) (write-err-close fd st (wt/http-status-reason st)) nil) nil)
                         ((res/Ok hp) (handle-http-head fd (car hp) 0 (fx+ (cdr hp) 0) handled wall-off-s opts handler (reset-http! sb) rb hc)))))))))
            (t
             (let* ((carry (cond ((fx= off n) "") ((fx= off 0) buf) (t (sub buf off n))))
-                   (idle-p (and (fx> handled 0) (fx= (len carry) 0)))
-                   (rd-tmo (if idle-p idle-tmo hdr-tmo)))
+                   (idle-p (and (fx> handled 0) (fx= (len carry) 0))) (rd-tmo (if idle-p idle-tmo hdr-tmo)))
               (match (read-head-fast fd carry max-head rd-tmo hdr-tmo idle-p)
                 ((res/Err st) (if (fx> st 0) (write-err-close fd st (wt/http-status-reason st)) nil) nil)
                 ((res/Ok hp) (handle-http-head fd (car hp) 0 (fx+ (cdr hp) 0) handled wall-off-s opts handler (reset-http! sb) rb hc))))))))))
 
   ;; The acceptor is the single closer of accepted sockets: close cfd once after its worker exits for any reason.
   (def- reap-conn ((am (map (pid sym) i64)) (from (pid sym))) -> (map (pid sym) i64) !io
-    (let ((cfd (get am from)))
-      (if (null cfd) am (progn (net/acr-tcp-close cfd) (del am from)))))
+    (let ((cfd (get am from))) (if (null cfd) am (progn (net/acr-tcp-close cfd) (del am from)))))
 
   ;; Drain pending connection DOWN notices non-blockingly, reclaiming each finished worker's socket and updating count.
   (def- drain-downs-cnt ((am (map (pid sym) i64)) (cnt i64) (host str)) -> (pair (map (pid sym) i64) i64) (!io !actors)
@@ -1597,9 +1456,7 @@
 
   ;; Terminate all active worker actors on shutdown and wait for their DOWN notices so no FDs are orphaned.
   (def- kill-active-workers ((ks (list (pid sym)))) -> bool !actors
-    (if (null ks)
-      t
-      (progn (sup/exit-actor (car ks) 'kill) (kill-active-workers (cdr ks)))))
+    (if (null ks) t (progn (sup/exit-actor (car ks) 'kill) (kill-active-workers (cdr ks)))))
 
   ;; Close any remaining FDs if shutdown drain times out.
   (def- close-remaining-fds ((ks (list (pid sym))) (am (map (pid sym) i64))) -> bool !io
@@ -1621,19 +1478,14 @@
             ((:after rem-ms) (close-remaining-fds (map-keys am) am)))))))
 
   ;; Check non-blockingly whether a stop signal arrived at this acceptor actor.
-  (def- stop-requested-p () -> bool !actors
-    (recv-match
-      ('stop t)
-      ((:after 0) nil)))
+  (def- stop-requested-p () -> bool !actors (recv-match ('stop t) ((:after 0) nil)))
 
   ;; Acceptor loop enforcing per-acceptor SocketBudget slice (tracked in O(1) active-cnt), crash-safe FD close,
   ;; and clean worker drain on stop.
   (def- (acceptor-loop !e) ((lfd i64) (active-map (map (pid sym) i64)) (active-cnt i64) (cap i64) (wall-off-s i64)
                             (join-max i64) (opts WebServerOpts) (tag str)
                             (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))) -> bool (!io !fs-ro !actors !e)
-    (let* ((d1 (drain-downs-cnt active-map active-cnt tag))
-           (am1 (car d1))
-           (c1 (cdr d1)))
+    (let* ((d1 (drain-downs-cnt active-map active-cnt tag)) (am1 (car d1)) (c1 (cdr d1)))
       (if (stop-requested-p)
         (progn
           (net/acr-tcp-close lfd)
@@ -1642,13 +1494,9 @@
         (let ((cfd (net/acr-tcp-accept-opt lfd 250)))
           (if (null cfd)
             (acceptor-loop lfd am1 c1 cap wall-off-s join-max opts tag handler)
-            (let* ((d2 (if (fx>= c1 cap) (drain-downs-cnt am1 c1 tag) d1))
-                   (am2 (car d2))
-                   (c2 (cdr d2)))
+            (let* ((d2 (if (fx>= c1 cap) (drain-downs-cnt am1 c1 tag) d1)) (am2 (car d2)) (c2 (cdr d2)))
               (if (fx>= c2 cap)
-                (progn
-                  (net/acr-tcp-close cfd)
-                  (acceptor-loop lfd am2 c2 cap wall-off-s join-max opts tag handler))
+                (progn (net/acr-tcp-close cfd) (acceptor-loop lfd am2 c2 cap wall-off-s join-max opts tag handler))
                 (let (((p (pid sym))
                        (spawn (lambda ()
                                 (let ((peer (or (net/acr-tcp-peer-addr cfd) "")))
@@ -1691,12 +1539,9 @@
     (match (wt/validate-socket-budget (webserveropts-budget opts))
       ((res/Err e) (srv-err e))
       ((res/Ok b)
-       (let* ((max-fds (wt/socketbudget-web-max-fds b))
-              (max-acc (if (fx> max-fds 1) (fx- max-fds 1) 1))
-              (n0 (webserveropts-acceptors opts))
-              (n1 (cond ((fx< n0 1) 1) ((fx> n0 16) 16) (t n0)))
-              (n (if (fx> n1 max-acc) max-acc n1))
-              (per-cap (fx/ (fx- max-fds n) n))
+       (let* ((max-fds (wt/socketbudget-web-max-fds b)) (max-acc (if (fx> max-fds 1) (fx- max-fds 1) 1))
+              (n0 (webserveropts-acceptors opts)) (n1 (cond ((fx< n0 1) 1) ((fx> n0 16) 16) (t n0)))
+              (n (if (fx> n1 max-acc) max-acc n1)) (per-cap (fx/ (fx- max-fds n) n))
               (raw-mb (webserveropts-max-body-bytes opts))
               (clamped-mb (cond ((fx< raw-mb 0) 0) ((fx> raw-mb (wt/WEB-HARD-BODY-BYTES)) (wt/WEB-HARD-BODY-BYTES)) (t raw-mb)))
               (opts1 (make-webserveropts n (webserveropts-max-ka-reqs opts)
@@ -1707,9 +1552,7 @@
            (match (bind-all-lfds port 0 n nil port)
              ((res/Err e) (srv-err e))
              ((res/Ok bp-lfds)
-              (let* ((bp (car bp-lfds))
-                     (lfds (cdr bp-lfds))
-                     (wall-off-s (web-wall-clock-offset-s))
+              (let* ((bp (car bp-lfds)) (lfds (cdr bp-lfds)) (wall-off-s (web-wall-clock-offset-s))
                      (pids (spawn-bound-acceptors lfds per-cap wall-off-s (web-join-max) opts1 (str bp) handler nil)))
                 (res/Ok (make-webserver bp pids lfds))))))))))
 
@@ -1719,15 +1562,11 @@
     (web-server-start-opts port handler (default-web-opts)))
 
   ;; Return the TCP port bound by srv.
-  (def web-server-port ((srv WebServer)) -> i64
-    (webserver-port srv))
+  (def web-server-port ((srv WebServer)) -> i64 (webserver-port srv))
 
   ;; Signal all acceptor actors to stop cleanly and close listeners.
   (def- stop-pids-loop ((ps (list (pid sym)))) -> bool !actors
-    (if (null ps)
-      t
-      (progn (send (car ps) 'stop) (stop-pids-loop (cdr ps)))))
+    (if (null ps) t (progn (send (car ps) 'stop) (stop-pids-loop (cdr ps)))))
 
   ;; Signal abortive stop: acceptors kill and drain workers, discarding unsent response batches.
-  (def web-server-stop ((srv WebServer)) -> bool !actors
-    (stop-pids-loop (webserver-stop-pids srv))))
+  (def web-server-stop ((srv WebServer)) -> bool !actors (stop-pids-loop (webserver-stop-pids srv))))
