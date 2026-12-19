@@ -1,0 +1,103 @@
+;;; train_lora_grpo.aln -- Pure LoRA Routing, Cosine LR Schedule & GRPO Group Advantages
+;;; Pure (--caps none) deterministic math mirroring bench/verify/train/TrainLoraGrpoProofs.lean.
+
+(module train_lora_grpo
+  (export lora-slot-id lora-param-count
+          cosine-lr-schedule
+          grpo-group-advantages grpo-is-clipped-mask
+          validate-grpo-params)
+  (import ml.math_pure :as m)
+
+  (def- fx!= ((a i64) (b i64)) -> bool (not (fx= a b)))
+  (def- f64<= ((a f64) (b f64)) -> bool (not (f64> a b)))
+
+  ;; Canonical slot ID for (layer, proj in 0..6, is-b in 0..1) -> [0, 14*L).
+  (def lora-slot-id ((layer i64) (proj i64) (is-b i64)) -> i64
+    (fx+ (fx+ (fx* layer 14) (fx* proj 2)) (if (fx= is-b 0) 0 1)))
+
+  ;; Total trainable logical LoRA parameters across L layers (7 projections: Q,K,V,O,Gate,Up,Down).
+  (def lora-param-count ((l i64) (h i64) (iw i64) (nh i64) (nkv i64) (dh i64) (r i64)) -> i64
+    (let* ((q-dim (fx* nh dh))
+           (kv-dim (fx* nkv dh))
+           ;; A: A_qkv [3r, H], A_o [r, q_dim], A_gu [2r, H], A_down [r, I]
+           (a-elems (fx+ (fx+ (fx* (fx* 5 r) h) (fx* r q-dim)) (fx* r iw)))
+           ;; B: B_q [q_dim, r], B_k/v [kv_dim, r], B_o [H, r], B_g/u [I, r], B_d [H, r]
+           (b-elems (fx* r (fx+ (fx+ (fx+ q-dim (fx* 2 kv-dim)) (fx* 2 h)) (fx* 2 iw)))))
+      (fx* l (fx+ a-elems b-elems))))
+
+  ;; Linear warmup + cosine decay learning rate schedule.
+  (def cosine-lr-schedule
+    ((step i64) (warmup i64) (total i64) (max-lr f64) (min-lr f64)) -> f64
+    (cond
+      ((fx<= total 0) max-lr)
+      ((and (fx> warmup 0) (fx< step warmup))
+       (f64* max-lr (f64/ (f64 (fx+ step 1)) (f64 warmup))))
+      ((fx>= step total) min-lr)
+      (t
+       (let* ((denom (fx- total warmup))
+              (prog (if (fx<= denom 0) 1.0 (f64/ (f64 (fx- step warmup)) (f64 denom))))
+              (cos-val (m/cos (f64* 3.141592653589793 prog)))
+              (coeff (f64* 0.5 (f64+ 1.0 cos-val))))
+         (f64+ min-lr (f64* (f64- max-lr min-lr) coeff))))))
+
+  ;; Exact PPO clipping mask matching k_chunked_grpo_fwd_bwd & TrainLoraGrpoProofs.lean.
+  (def grpo-is-clipped-mask ((ratio f64) (adv f64) (clip-eps f64)) -> i64
+    (if (or (and (f64> adv 0.0) (f64> ratio (f64+ 1.0 clip-eps)))
+            (and (f64< adv 0.0) (f64< ratio (f64- 1.0 clip-eps))))
+      1
+      0))
+
+  ;; Validate GRPO hyperparameters fail-closed (requires G >= 2).
+  (def validate-grpo-params ((n-prompts i64) (grp-sz i64) (seq-len i64) (clip-eps f64) (beta-kl f64) (eps-adv f64)) -> i64
+    (if (and (fx> n-prompts 0) (fx>= grp-sz 2) (fx> seq-len 0)
+             (f64<= 0.0 clip-eps) (f64< clip-eps 1.0)
+             (f64<= 0.0 beta-kl) (f64> eps-adv 0.0))
+      1
+      0))
+
+  (def- all-eq-range ((xs (vec f64)) (start i64) (end i64) (v0 f64)) -> bool
+    (cond
+      ((fx>= start end) t)
+      ((f64= (at xs start) v0) (all-eq-range xs (fx+ start 1) end v0))
+      (t nil)))
+
+  (def- push-zeros ((cnt i64) (acc (list f64))) -> (list f64)
+    (if (fx<= cnt 0) acc
+      (push-zeros (fx- cnt 1) (cons 0.0 acc))))
+
+  (def- sum-shifted ((xs (vec f64)) (start i64) (end i64) (r0 f64) (acc f64)) -> f64
+    (if (fx>= start end) acc
+      (sum-shifted xs (fx+ start 1) end r0 (f64+ acc (f64- (at xs start) r0)))))
+
+  ;; Keep variance and centering strictly in shifted coordinates (r - r0 - mu_shift)
+  ;; so large common offsets like [2^53, 2^53 + 2] retain exact zero-sum centering.
+  (def- var-shifted ((xs (vec f64)) (start i64) (end i64) (r0 f64) (mu-shift f64) (acc f64)) -> f64
+    (if (fx>= start end) acc
+      (let ((d (f64- (f64- (at xs start) r0) mu-shift)))
+        (var-shifted xs (fx+ start 1) end r0 mu-shift (f64+ acc (f64* d d))))))
+
+  (def- norm-group-shifted
+    ((xs (vec f64)) (start i64) (end i64) (r0 f64) (mu-shift f64) (inv-std f64) (acc (list f64))) -> (list f64)
+    (if (fx>= start end) acc
+      (let ((a (f64* (f64- (f64- (at xs start) r0) mu-shift) inv-std)))
+        (norm-group-shifted xs (fx+ start 1) end r0 mu-shift inv-std (cons a acc)))))
+
+  (def- norm-all-groups ((xs (vec f64)) (p-idx i64) (n-prompts i64) (grp-sz i64) (eps-adv f64) (acc (list f64))) -> (list f64)
+    (if (fx>= p-idx n-prompts) (reverse acc)
+      (let* ((start (fx* p-idx grp-sz))
+             (end (fx+ start grp-sz))
+             (r0 (at xs start)))
+        (if (all-eq-range xs (fx+ start 1) end r0)
+          (norm-all-groups xs (fx+ p-idx 1) n-prompts grp-sz eps-adv (push-zeros grp-sz acc))
+          (let* ((gf (f64 grp-sz))
+                 (mu-shift (f64/ (sum-shifted xs start end r0 0.0) gf))
+                 (var (f64/ (var-shifted xs start end r0 mu-shift 0.0) gf))
+                 (inv-std (m/rsqrt (f64+ var eps-adv)))
+                 (acc2 (norm-group-shifted xs start end r0 mu-shift inv-std acc)))
+            (norm-all-groups xs (fx+ p-idx 1) n-prompts grp-sz eps-adv acc2))))))
+
+  ;; Canonical FP64 population-variance group advantages with exact constant-group shortcut.
+  (def grpo-group-advantages ((rewards (vec f64)) (n-prompts i64) (grp-sz i64) (eps-adv f64)) -> (vec f64)
+    (if (or (fx<= n-prompts 0) (fx< grp-sz 2) (fx!= (len rewards) (fx* n-prompts grp-sz)))
+      (vec)
+      (apply vec (norm-all-groups rewards 0 n-prompts grp-sz eps-adv (list))))))

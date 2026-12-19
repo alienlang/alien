@@ -1,0 +1,884 @@
+{
+  "benchmark": "alien-train-gpu",
+  "hardware": {
+    "gpu_name": "NVIDIA PG509-210",
+    "driver": "580.126.09",
+    "power_limit_w": 330.0,
+    "power_draw_w": 54.44,
+    "temp_c": 32.0,
+    "sm_mhz": 210.0,
+    "mem_mhz": 1512.0,
+    "sm_arch": "sm_80",
+    "compute_cap": "8.0",
+    "total_vram_gib": 80.0,
+    "peak_bf16_tflops": 312.0
+  },
+  "protocol": {
+    "blocks": 2,
+    "warmup_steps": 5,
+    "timed_steps": 10,
+    "pt_compile_mode": "default"
+  },
+  "workloads": {
+    "W1_1B_none": {
+      "alien": {
+        "tok_per_s": {
+          "median": 23133.759,
+          "iqr": 87.349,
+          "ci95": [
+            23079.347,
+            23179.878
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 354.115,
+          "iqr": 1.337,
+          "ci95": [
+            353.41,
+            354.949
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 57.96,
+          "iqr": 0.218,
+          "ci95": [
+            57.83,
+            58.08
+          ],
+          "n": 4
+        },
+        "cold_start_s": {
+          "median": 1.379,
+          "iqr": 0.033,
+          "ci95": [
+            1.345,
+            1.387
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 227.768,
+          "iqr": 16.208,
+          "ci95": [
+            219.144,
+            239.807
+          ],
+          "n": 4
+        },
+        "slab_gib": 28.348,
+        "driver_delta_gib": 28.396,
+        "warmup_retries": 0
+      },
+      "pytorch_chunked_compiled": {
+        "tok_per_s": {
+          "median": 23193.4,
+          "iqr": 38.775,
+          "ci95": [
+            23171.2,
+            23215.9
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 353.204,
+          "iqr": 0.59,
+          "ci95": [
+            352.862,
+            353.542
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 58.115,
+          "iqr": 0.095,
+          "ci95": [
+            58.06,
+            58.17
+          ],
+          "n": 4
+        },
+        "compile_scope": "whole_model",
+        "grpo_head_logit_dtype": "bf16",
+        "cold_start_clean_s": 81.768,
+        "cold_start_warm_s": {
+          "median": 41.637,
+          "iqr": 1.505,
+          "ci95": [
+            41.031,
+            42.804
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 301799.925,
+          "iqr": 544.878,
+          "ci95": [
+            301528.48,
+            302087.26
+          ],
+          "n": 4
+        },
+        "alloc_gib": 29.784,
+        "reserved_gib": 35.09,
+        "nvml_peak_gib": 35.596,
+        "warmup_retries": 0,
+        "nvml_source": "nvidia_smi"
+      },
+      "precision_note": "BF16 forward/activations, FP32 master weights & AdamW moments",
+      "pytorch_standard_ce_compiled": {
+        "engine": "pytorch",
+        "workload": "W1_1B_none",
+        "compile_mode": "default",
+        "compile_scope": "whole_model",
+        "chunked": false,
+        "pure_bf16": false,
+        "grpo_head_logit_dtype": "bf16",
+        "warmup_admitted": true,
+        "cold_start_s": 70.5789,
+        "step_ms": 347.7464,
+        "gpu_step_ms": 347.7344,
+        "tok_per_s": 23557.4,
+        "mfu_pct": 59.02,
+        "host_submit_us": 294969.02,
+        "alloc_gib": 28.522,
+        "reserved_gib": 29.361,
+        "nvml_peak_gib": 29.867,
+        "loss": 150.61694,
+        "grad_norm": 182.063,
+        "param_dtypes": [
+          "torch.float32"
+        ],
+        "grad_dtypes": [
+          "torch.float32"
+        ],
+        "torch_version": "2.16.0+cu132",
+        "cuda_version": "13.2",
+        "warmup_retries": 0
+      },
+      "speedup_vs_pt_chunked": 0.9973,
+      "speedup_pooled_median": 0.9974,
+      "speedup_block_ci95": [
+        0.996,
+        0.999
+      ],
+      "blocks": [
+        {
+          "block": 0,
+          "order": "ABBA",
+          "gpu": {
+            "gpu_name": "NVIDIA PG509-210",
+            "driver": "580.126.09",
+            "power_limit_w": 330.0,
+            "power_draw_w": 74.65,
+            "temp_c": 33.0,
+            "sm_mhz": 1140.0,
+            "mem_mhz": 1512.0
+          }
+        },
+        {
+          "block": 1,
+          "order": "BAAB",
+          "gpu": {
+            "gpu_name": "NVIDIA PG509-210",
+            "driver": "580.126.09",
+            "power_limit_w": 330.0,
+            "power_draw_w": 111.89,
+            "temp_c": 41.0,
+            "sm_mhz": 1410.0,
+            "mem_mhz": 1512.0
+          }
+        }
+      ]
+    },
+    "W1_1B_full": {
+      "alien": {
+        "tok_per_s": {
+          "median": 19601.979,
+          "iqr": 65.657,
+          "ci95": [
+            19575.201,
+            19656.441
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 417.917,
+          "iqr": 1.398,
+          "ci95": [
+            416.759,
+            418.489
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 49.115,
+          "iqr": 0.163,
+          "ci95": [
+            49.05,
+            49.25
+          ],
+          "n": 4
+        },
+        "cold_start_s": {
+          "median": 1.481,
+          "iqr": 0.025,
+          "ci95": [
+            1.475,
+            1.506
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 246.328,
+          "iqr": 15.439,
+          "ci95": [
+            233.413,
+            251.976
+          ],
+          "n": 4
+        },
+        "slab_gib": 22.565,
+        "driver_delta_gib": 22.613,
+        "warmup_retries": 0
+      },
+      "pytorch_chunked_compiled": {
+        "tok_per_s": {
+          "median": 19435.0,
+          "iqr": 39.525,
+          "ci95": [
+            19408.7,
+            19453.6
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 421.508,
+          "iqr": 0.858,
+          "ci95": [
+            421.105,
+            422.08
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 48.695,
+          "iqr": 0.095,
+          "ci95": [
+            48.63,
+            48.74
+          ],
+          "n": 4
+        },
+        "compile_scope": "whole_model",
+        "grpo_head_logit_dtype": "bf16",
+        "cold_start_clean_s": 92.8891,
+        "cold_start_warm_s": {
+          "median": 29.372,
+          "iqr": 0.469,
+          "ci95": [
+            29.156,
+            29.78
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 372441.37,
+          "iqr": 714.355,
+          "ci95": [
+            372085.39,
+            372853.97
+          ],
+          "n": 4
+        },
+        "alloc_gib": 23.315,
+        "reserved_gib": 26.08,
+        "nvml_peak_gib": 26.586,
+        "warmup_retries": 0,
+        "nvml_source": "nvidia_smi"
+      },
+      "precision_note": "BF16 forward/activations, FP32 master weights & AdamW moments",
+      "pytorch_standard_ce_compiled": {
+        "engine": "pytorch",
+        "workload": "W1_1B_full",
+        "compile_mode": "default",
+        "compile_scope": "whole_model",
+        "chunked": false,
+        "pure_bf16": false,
+        "grpo_head_logit_dtype": "bf16",
+        "warmup_admitted": true,
+        "cold_start_s": 84.1977,
+        "step_ms": 414.9319,
+        "gpu_step_ms": 414.9204,
+        "tok_per_s": 19743.0,
+        "mfu_pct": 49.47,
+        "host_submit_us": 364931.71,
+        "alloc_gib": 19.884,
+        "reserved_gib": 21.557,
+        "nvml_peak_gib": 22.062,
+        "loss": 150.51294,
+        "grad_norm": 262.04092,
+        "param_dtypes": [
+          "torch.float32"
+        ],
+        "grad_dtypes": [
+          "torch.float32"
+        ],
+        "torch_version": "2.16.0+cu132",
+        "cuda_version": "13.2",
+        "warmup_retries": 0
+      },
+      "speedup_vs_pt_chunked": 1.009,
+      "speedup_pooled_median": 1.0086,
+      "speedup_block_ci95": [
+        1.009,
+        1.009
+      ],
+      "blocks": [
+        {
+          "block": 0,
+          "order": "ABBA",
+          "gpu": {
+            "gpu_name": "NVIDIA PG509-210",
+            "driver": "580.126.09",
+            "power_limit_w": 330.0,
+            "power_draw_w": 107.85,
+            "temp_c": 34.0,
+            "sm_mhz": 1410.0,
+            "mem_mhz": 1512.0
+          }
+        },
+        {
+          "block": 1,
+          "order": "BAAB",
+          "gpu": {
+            "gpu_name": "NVIDIA PG509-210",
+            "driver": "580.126.09",
+            "power_limit_w": 330.0,
+            "power_draw_w": 109.41,
+            "temp_c": 44.0,
+            "sm_mhz": 1410.0,
+            "mem_mhz": 1512.0
+          }
+        }
+      ]
+    },
+    "W2_3B_full": {
+      "alien": {
+        "tok_per_s": {
+          "median": 6992.24,
+          "iqr": 27.967,
+          "ci95": [
+            6963.834,
+            6999.834
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 585.792,
+          "iqr": 2.35,
+          "ci95": [
+            585.157,
+            588.182
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 45.57,
+          "iqr": 0.185,
+          "ci95": [
+            45.38,
+            45.62
+          ],
+          "n": 4
+        },
+        "cold_start_s": {
+          "median": 2.863,
+          "iqr": 0.211,
+          "ci95": [
+            2.715,
+            2.951
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 108.329,
+          "iqr": 26.105,
+          "ci95": [
+            105.924,
+            140.542
+          ],
+          "n": 4
+        },
+        "slab_gib": 55.354,
+        "driver_delta_gib": 55.41,
+        "warmup_retries": 0
+      },
+      "pytorch_chunked_compiled": {
+        "tok_per_s": {
+          "median": 6741.45,
+          "iqr": 15.15,
+          "ci95": [
+            6725.5,
+            6744.2
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 607.583,
+          "iqr": 1.37,
+          "ci95": [
+            607.339,
+            609.029
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 43.935,
+          "iqr": 0.097,
+          "ci95": [
+            43.83,
+            43.95
+          ],
+          "n": 4
+        },
+        "compile_scope": "whole_model",
+        "grpo_head_logit_dtype": "bf16",
+        "cold_start_clean_s": 151.3879,
+        "cold_start_warm_s": {
+          "median": 51.444,
+          "iqr": 1.79,
+          "ci95": [
+            50.592,
+            52.739
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 564660.67,
+          "iqr": 1392.065,
+          "ci95": [
+            564366.04,
+            566049.44
+          ],
+          "n": 4
+        },
+        "alloc_gib": 52.285,
+        "reserved_gib": 54.131,
+        "nvml_peak_gib": 54.637,
+        "warmup_retries": 0,
+        "nvml_source": "nvidia_smi"
+      },
+      "precision_note": "BF16 forward/activations, FP32 master weights & AdamW moments",
+      "pytorch_standard_ce_compiled": {
+        "engine": "pytorch",
+        "workload": "W2_3B_full",
+        "compile_mode": "default",
+        "compile_scope": "whole_model",
+        "chunked": false,
+        "pure_bf16": false,
+        "grpo_head_logit_dtype": "bf16",
+        "warmup_admitted": true,
+        "cold_start_s": 142.2015,
+        "step_ms": 604.2239,
+        "gpu_step_ms": 604.2178,
+        "tok_per_s": 6778.9,
+        "mfu_pct": 44.18,
+        "host_submit_us": 561354.97,
+        "alloc_gib": 50.081,
+        "reserved_gib": 53.037,
+        "nvml_peak_gib": 53.543,
+        "loss": 185.27435,
+        "grad_norm": 210.78369,
+        "param_dtypes": [
+          "torch.float32"
+        ],
+        "grad_dtypes": [
+          "torch.float32"
+        ],
+        "torch_version": "2.16.0+cu132",
+        "cuda_version": "13.2",
+        "warmup_retries": 0
+      },
+      "speedup_vs_pt_chunked": 1.0369,
+      "speedup_pooled_median": 1.0372,
+      "speedup_block_ci95": [
+        1.037,
+        1.037
+      ],
+      "blocks": [
+        {
+          "block": 0,
+          "order": "ABBA",
+          "gpu": {
+            "gpu_name": "NVIDIA PG509-210",
+            "driver": "580.126.09",
+            "power_limit_w": 330.0,
+            "power_draw_w": 89.46,
+            "temp_c": 34.0,
+            "sm_mhz": 1410.0,
+            "mem_mhz": 1512.0
+          }
+        },
+        {
+          "block": 1,
+          "order": "BAAB",
+          "gpu": {
+            "gpu_name": "NVIDIA PG509-210",
+            "driver": "580.126.09",
+            "power_limit_w": 330.0,
+            "power_draw_w": 113.83,
+            "temp_c": 44.0,
+            "sm_mhz": 1410.0,
+            "mem_mhz": 1512.0
+          }
+        }
+      ]
+    },
+    "W3_8B_lora": {
+      "alien": {
+        "tok_per_s": {
+          "median": 4485.012,
+          "iqr": 47.099,
+          "ci95": [
+            4455.17,
+            4514.572
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 1826.531,
+          "iqr": 19.183,
+          "ci95": [
+            1814.569,
+            1838.763
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 45.83,
+          "iqr": 0.475,
+          "ci95": [
+            45.53,
+            46.13
+          ],
+          "n": 4
+        },
+        "cold_start_s": {
+          "median": 4.114,
+          "iqr": 0.038,
+          "ci95": [
+            4.086,
+            4.132
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 340.517,
+          "iqr": 91.556,
+          "ci95": [
+            295.013,
+            392.044
+          ],
+          "n": 4
+        },
+        "slab_gib": 20.169,
+        "driver_delta_gib": 20.246,
+        "warmup_retries": 0
+      },
+      "pytorch_chunked_compiled": {
+        "tok_per_s": {
+          "median": 4137.65,
+          "iqr": 22.575,
+          "ci95": [
+            4115.7,
+            4142.7
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 1979.87,
+          "iqr": 10.835,
+          "ci95": [
+            1977.469,
+            1990.448
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 42.28,
+          "iqr": 0.227,
+          "ci95": [
+            42.06,
+            42.33
+          ],
+          "n": 4
+        },
+        "compile_scope": "per_layer",
+        "grpo_head_logit_dtype": "bf16",
+        "cold_start_clean_s": 105.9172,
+        "cold_start_warm_s": {
+          "median": 97.803,
+          "iqr": 4.777,
+          "ci95": [
+            93.648,
+            99.691
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 1939138.48,
+          "iqr": 10668.047,
+          "ci95": [
+            1936662.92,
+            1949441.21
+          ],
+          "n": 4
+        },
+        "alloc_gib": 22.45,
+        "reserved_gib": 33.986,
+        "nvml_peak_gib": 34.492,
+        "warmup_retries": 0,
+        "nvml_source": "nvidia_smi"
+      },
+      "precision_note": "BF16 forward/activations, FP32 master weights & AdamW moments",
+      "pytorch_standard_ce_compiled": {
+        "engine": "pytorch",
+        "workload": "W3_8B_lora",
+        "compile_mode": "default",
+        "compile_scope": "per_layer",
+        "chunked": false,
+        "pure_bf16": false,
+        "grpo_head_logit_dtype": "bf16",
+        "warmup_admitted": true,
+        "cold_start_s": 96.0242,
+        "step_ms": 1983.772,
+        "gpu_step_ms": 1983.7715,
+        "tok_per_s": 4129.5,
+        "mfu_pct": 42.2,
+        "host_submit_us": 1942759.61,
+        "alloc_gib": 29.295,
+        "reserved_gib": 43.277,
+        "nvml_peak_gib": 43.783,
+        "loss": 11.37211,
+        "grad_norm": 0.15672,
+        "param_dtypes": [
+          "torch.float32"
+        ],
+        "grad_dtypes": [
+          "torch.float32"
+        ],
+        "torch_version": "2.16.0+cu132",
+        "cuda_version": "13.2",
+        "warmup_retries": 0
+      },
+      "speedup_vs_pt_chunked": 1.085,
+      "speedup_pooled_median": 1.084,
+      "speedup_block_ci95": [
+        1.083,
+        1.087
+      ],
+      "blocks": [
+        {
+          "block": 0,
+          "order": "ABBA",
+          "gpu": {
+            "gpu_name": "NVIDIA PG509-210",
+            "driver": "580.126.09",
+            "power_limit_w": 330.0,
+            "power_draw_w": 75.5,
+            "temp_c": 38.0,
+            "sm_mhz": 1140.0,
+            "mem_mhz": 1512.0
+          }
+        },
+        {
+          "block": 1,
+          "order": "BAAB",
+          "gpu": {
+            "gpu_name": "NVIDIA PG509-210",
+            "driver": "580.126.09",
+            "power_limit_w": 330.0,
+            "power_draw_w": 123.72,
+            "temp_c": 54.0,
+            "sm_mhz": 1410.0,
+            "mem_mhz": 1512.0
+          }
+        }
+      ]
+    },
+    "W4_8B_grpo": {
+      "alien": {
+        "tok_per_s": {
+          "median": 3576.271,
+          "iqr": 17.023,
+          "ci95": [
+            3572.786,
+            3593.466
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 4581.311,
+          "iqr": 21.731,
+          "ci95": [
+            4559.386,
+            4585.777
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 52.515,
+          "iqr": 0.248,
+          "ci95": [
+            52.47,
+            52.77
+          ],
+          "n": 4
+        },
+        "cold_start_s": {
+          "median": 9.143,
+          "iqr": 0.025,
+          "ci95": [
+            9.126,
+            9.156
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 712.617,
+          "iqr": 39.686,
+          "ci95": [
+            668.893,
+            719.199
+          ],
+          "n": 4
+        },
+        "slab_gib": 24.675,
+        "driver_delta_gib": 24.758,
+        "warmup_retries": 0
+      },
+      "pytorch_chunked_compiled": {
+        "tok_per_s": {
+          "median": 3301.2,
+          "iqr": 5.725,
+          "ci95": [
+            3298.2,
+            3304.5
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 4962.992,
+          "iqr": 8.662,
+          "ci95": [
+            4958.041,
+            4967.594
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 48.48,
+          "iqr": 0.09,
+          "ci95": [
+            48.43,
+            48.53
+          ],
+          "n": 4
+        },
+        "compile_scope": "per_layer",
+        "grpo_head_logit_dtype": "bf16_output_cast_to_fp32",
+        "cold_start_clean_s": 115.0806,
+        "cold_start_warm_s": {
+          "median": 102.259,
+          "iqr": 2.556,
+          "ci95": [
+            101.272,
+            104.35
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 4885371.455,
+          "iqr": 8226.353,
+          "ci95": [
+            4880393.58,
+            4889393.36
+          ],
+          "n": 4
+        },
+        "alloc_gib": 28.123,
+        "reserved_gib": 39.166,
+        "nvml_peak_gib": 39.672,
+        "warmup_retries": 0,
+        "nvml_source": "nvidia_smi"
+      },
+      "precision_note": "W4 Alien computes direct FP32 GRPO head logits; PyTorch autocast computes BF16 head logits then widens to FP32",
+      "pytorch_standard_ce_compiled": {
+        "engine": "pytorch",
+        "workload": "W4_8B_grpo",
+        "compile_mode": "default",
+        "compile_scope": "per_layer",
+        "chunked": false,
+        "pure_bf16": false,
+        "grpo_head_logit_dtype": "bf16_output_cast_to_fp32",
+        "warmup_admitted": true,
+        "cold_start_s": 104.951,
+        "step_ms": 4951.4645,
+        "gpu_step_ms": 4951.4645,
+        "tok_per_s": 3308.9,
+        "mfu_pct": 48.59,
+        "host_submit_us": 4874151.62,
+        "alloc_gib": 43.162,
+        "reserved_gib": 58.936,
+        "nvml_peak_gib": 59.441,
+        "loss": -0.03636,
+        "grad_norm": 0.02262,
+        "param_dtypes": [
+          "torch.float32"
+        ],
+        "grad_dtypes": [
+          "torch.float32"
+        ],
+        "torch_version": "2.16.0+cu132",
+        "cuda_version": "13.2",
+        "warmup_retries": 0
+      },
+      "speedup_vs_pt_chunked": 1.0843,
+      "speedup_pooled_median": 1.0833,
+      "speedup_block_ci95": [
+        1.083,
+        1.086
+      ],
+      "blocks": [
+        {
+          "block": 0,
+          "order": "ABBA",
+          "gpu": {
+            "gpu_name": "NVIDIA PG509-210",
+            "driver": "580.126.09",
+            "power_limit_w": 330.0,
+            "power_draw_w": 81.19,
+            "temp_c": 47.0,
+            "sm_mhz": 1140.0,
+            "mem_mhz": 1512.0
+          }
+        },
+        {
+          "block": 1,
+          "order": "BAAB",
+          "gpu": {
+            "gpu_name": "NVIDIA PG509-210",
+            "driver": "580.126.09",
+            "power_limit_w": 330.0,
+            "power_draw_w": 133.09,
+            "temp_c": 61.0,
+            "sm_mhz": 1410.0,
+            "mem_mhz": 1512.0
+          }
+        }
+      ]
+    }
+  }
+}

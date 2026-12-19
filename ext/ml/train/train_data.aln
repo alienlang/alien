@@ -1,0 +1,47 @@
+;;; train_data.aln -- Pure-Alien Packed Token Stream Generator & Target Validator
+;;; Produces deterministic packed little-endian uint32 token/target byte buffers for bulk FFI.
+
+(module train_data
+  (export xorshift64-next
+          check-input-token check-target-token
+          gen-packed-tokens-le32 gen-packed-grpo-targets-le32)
+
+  ;; Overflow-safe 60-bit deterministic PRNG for reproducible synthetic & dataset sampling.
+  (def xorshift64-next ((state i64)) -> i64
+    (let* ((x (fxand state 1152921504606846975))
+           (y (fxxor x (fxshr x 12)))
+           (z (fxxor y (fxand (fxshl y 25) 1152921504606846975)))
+           (w (fxxor z (fxshr z 27))))
+      (fxand (fx+ (fx* w 2685821657) 1013904223) 1152921504606846975)))
+
+  (def check-input-token ((tok i64) (vocab-size i64)) -> i64
+    (if (and (fx>= tok 0) (fx< tok vocab-size)) 1 0))
+
+  (def check-target-token ((tok i64) (vocab-size i64) (ignore-idx i64)) -> i64
+    (if (or (fx= tok ignore-idx) (and (fx>= tok 0) (fx< tok vocab-size))) 1 0))
+
+  (def- gen-tok-loop ((idx i64) (n i64) (vocab i64) (seed i64) (sb !strbuf)) -> str
+    (if (fx>= idx n) (strbuf-to-str sb)
+      (let* ((s2 (xorshift64-next seed))
+             (tok (fxmod (fxand s2 2147483647) vocab)))
+        (gen-tok-loop (fx+ idx 1) n vocab s2 (strbuf-push-u32! sb tok)))))
+
+  ;; Generate deterministic packed LE int32 token byte string of length n in [0, vocab).
+  (def gen-packed-tokens-le32 ((n i64) (vocab i64) (seed i64)) -> str
+    (if (or (fx<= n 0) (fx<= vocab 0)) ""
+      (gen-tok-loop 0 n vocab (if (fx= seed 0) 1 seed) (strbuf-new (fx* n 4)))))
+
+  (def- gen-grpo-tgt-loop ((idx i64) (n i64) (seq-len i64) (prompt-len i64) (vocab i64) (seed i64) (sb !strbuf)) -> str
+    (if (fx>= idx n) (strbuf-to-str sb)
+      (let* ((pos (fxmod idx seq-len))
+             (s2 (xorshift64-next seed))
+             ;; Last prompt position (prompt-len - 1) predicts the first completion token.
+             (tok (if (fx< pos (fx- prompt-len 1))
+                    4294967196 ;; -100 as u32 two's complement
+                    (fxmod (fxand s2 2147483647) vocab))))
+        (gen-grpo-tgt-loop (fx+ idx 1) n seq-len prompt-len vocab s2 (strbuf-push-u32! sb tok)))))
+
+  ;; Generate GRPO targets with prompt masking (last prompt pos predicts first completion token).
+  (def gen-packed-grpo-targets-le32 ((n i64) (seq-len i64) (prompt-len i64) (vocab i64) (seed i64)) -> str
+    (if (or (fx<= n 0) (fx<= seq-len 0) (fx<= vocab 0)) ""
+      (gen-grpo-tgt-loop 0 n seq-len prompt-len vocab (if (fx= seed 0) 1 seed) (strbuf-new (fx* n 4))))))

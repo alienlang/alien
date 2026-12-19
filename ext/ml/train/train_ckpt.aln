@@ -1,0 +1,50 @@
+;;; train_ckpt.aln -- Fail-Closed HuggingFace Config Schema & Safetensors Frame Validator
+;;; Validates source config.json acceptance invariants and .safetensors framing before GPU upload.
+
+(module train_ckpt
+  (export validate-hf-config-schema
+          validate-safetensors-frame
+          validate-bf16-range)
+
+  (def- fx!= ((a i64) (b i64)) -> bool (not (fx= a b)))
+
+  ;; Validate HF config.json acceptance schema (returns 1 if accepted, 0 fail-closed).
+  ;; model-type: 1=llama, 2=qwen3; hidden-act: 1=silu; rope-type: 0=neox, 1=llama3;
+  ;; layer-types-ok: 1 iff layer_types absent or every entry == "full_attention".
+  (def validate-hf-config-schema
+    ((model-type i64) (hidden-act i64) (attn-bias i64) (mlp-bias i64)
+     (has-sliding-win i64) (layer-types-ok i64) (has-moe i64)
+     (head-dim i64) (rope-type i64) (seq-len i64) (max-pos i64)) -> i64
+    (if (and (or (fx= model-type 1) (fx= model-type 2))
+             (fx= hidden-act 1)
+             (fx= attn-bias 0)
+             (fx= mlp-bias 0)
+             (fx= has-sliding-win 0)
+             (fx= layer-types-ok 1)
+             (fx= has-moe 0)
+             (or (fx= head-dim 64) (fx= head-dim 128))
+             (or (fx= rope-type 0) (fx= rope-type 1))
+             (fx> seq-len 0)
+             (fx<= seq-len max-pos))
+      1
+      0))
+
+  ;; Validate .safetensors framing: header <= 64 MiB, payload origin = 8 + header-len,
+  ;; tensor [beg, end) inside payload and non-empty.
+  (def validate-safetensors-frame ((file-bytes i64) (header-len i64) (max-end i64)) -> i64
+    (let ((payload-bytes (fx- file-bytes (fx+ 8 header-len))))
+      (if (and (fx> header-len 0)
+               (fx<= header-len 67108864)
+               (fx>= payload-bytes 0)
+               (fx>= max-end 0)
+               (fx<= max-end payload-bytes))
+        1
+        0)))
+
+  ;; Check finite float64 fits BF16 destination range (|x| <= 3.38953139e38, matching C AT_BF16_MAX).
+  (def validate-bf16-range ((x f64)) -> i64
+    (if (and (f64= x x)
+             (not (f64< x -3.38953139e38))
+             (not (f64> x 3.38953139e38)))
+      1
+      0)))

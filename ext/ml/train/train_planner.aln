@@ -1,0 +1,298 @@
+;;; train_planner.aln -- Pure Static Zero-Fragmentation VRAM Arena Planner
+;;; Pure (--caps none) deterministic 128-element / 256-byte aligned planner matching
+;;; ext/ml/train/at_arena_manifest.h and bench/verify/train/diff_planner_check.lean.
+
+(module train_planner
+  (export align-up-256 align-up-128 align-up-64
+          ModelDims make-modeldims
+          modeldims-l modeldims-h modeldims-i modeldims-nh modeldims-nkv
+          modeldims-dh modeldims-v modeldims-qk-norm modeldims-tie-emb
+          TrainPlan make-trainplan
+          trainplan-valid trainplan-err
+          trainplan-n-decay trainplan-n-nodecay trainplan-n-train trainplan-n-base
+          trainplan-off-w-base trainplan-sz-w-base
+          trainplan-off-w-bf16 trainplan-sz-w-bf16
+          trainplan-off-w-master trainplan-sz-w-master
+          trainplan-off-grad trainplan-sz-grad
+          trainplan-off-adam-m trainplan-sz-adam-m
+          trainplan-off-adam-v trainplan-sz-adam-v
+          trainplan-off-ckpt trainplan-sz-ckpt
+          trainplan-off-persist trainplan-sz-persist
+          trainplan-off-in0 trainplan-sz-in0
+          trainplan-off-in1 trainplan-sz-in1
+          trainplan-off-out0 trainplan-sz-out0
+          trainplan-off-out1 trainplan-sz-out1
+          trainplan-off-work trainplan-sz-work
+          trainplan-layer-work-bytes trainplan-head-work-bytes
+          trainplan-total-bytes trainplan-admission-bytes
+          plan-training-arena preset-1b preset-3b preset-8b)
+
+  (def- fx!= ((a i64) (b i64)) -> bool (not (fx= a b)))
+  (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Round byte count up to the next multiple of 64 bytes (AtInputScalars alignment).
+  (def align-up-64 ((n i64)) -> i64
+    (if (fx<= n 0) 0
+      (fx* (fx/ (fx+ n 63) 64) 64)))
+
+  ;; Round byte count up to the next multiple of 256 bytes (cuBLASLt / TensorCore alignment).
+  (def align-up-256 ((n i64)) -> i64
+    (if (fx<= n 0) 0
+      (fx* (fx/ (fx+ n 255) 256) 256)))
+
+  ;; Round element count up to the next multiple of 128 elements (256B BF16 / 512B FP32).
+  (def align-up-128 ((n i64)) -> i64
+    (if (fx<= n 0) 0
+      (fx* (fx/ (fx+ n 127) 128) 128)))
+
+  (struct ModelDims
+    (l i64)
+    (h i64)
+    (i i64)
+    (nh i64)
+    (nkv i64)
+    (dh i64)
+    (v i64)
+    (qk-norm i64)
+    (tie-emb i64))
+
+  ;; Canonical presets: Llama-3.2-1B (tied), Llama-3.2-3B (tied), Llama-3.1-8B (untied).
+  (def preset-1b () -> ModelDims
+    (make-modeldims 16 2048 8192 32 8 64 128256 0 1))
+
+  (def preset-3b () -> ModelDims
+    (make-modeldims 28 3072 8192 24 8 128 128256 0 1))
+
+  (def preset-8b () -> ModelDims
+    (make-modeldims 32 4096 14336 32 8 128 128256 0 0))
+
+  (struct TrainPlan
+    (valid i64)
+    (err str)
+    (n-decay i64)
+    (n-nodecay i64)
+    (n-train i64)
+    (n-base i64)
+    (off-w-base i64) (sz-w-base i64)
+    (off-w-bf16 i64) (sz-w-bf16 i64)
+    (off-w-master i64) (sz-w-master i64)
+    (off-grad i64) (sz-grad i64)
+    (off-adam-m i64) (sz-adam-m i64)
+    (off-adam-v i64) (sz-adam-v i64)
+    (off-ckpt i64) (sz-ckpt i64)
+    (off-persist i64) (sz-persist i64)
+    (off-in0 i64) (sz-in0 i64)
+    (off-in1 i64) (sz-in1 i64)
+    (off-out0 i64) (sz-out0 i64)
+    (off-out1 i64) (sz-out1 i64)
+    (off-work i64) (sz-work i64)
+    (layer-work-bytes i64)
+    (head-work-bytes i64)
+    (total-bytes i64)
+    (admission-bytes i64))
+
+  (def- err-plan ((msg str)) -> TrainPlan
+    (make-trainplan 0 msg 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+
+  ;; Per-layer 2D weight element count (128-element padded per tensor).
+  (def- layer-base-2d-padded ((d ModelDims)) -> i64
+    (let* ((h (modeldims-h d))
+           (iw (modeldims-i d))
+           (dh (modeldims-dh d))
+           (q-dim (fx* (modeldims-nh d) dh))
+           (kv-dim (fx* (modeldims-nkv d) dh))
+           (qkv-dim (fx+ q-dim (fx* 2 kv-dim))))
+      (fx+ (fx+ (align-up-128 (fx* qkv-dim h)) (align-up-128 (fx* h q-dim)))
+           (fx+ (align-up-128 (fx* (fx* 2 iw) h)) (align-up-128 (fx* h iw))))))
+
+  ;; Per-layer 1D RMSNorm element count (128-element padded per tensor).
+  (def- layer-base-1d-padded ((d ModelDims)) -> i64
+    (let ((base (fx* 2 (align-up-128 (modeldims-h d)))))
+      (if (fx= (modeldims-qk-norm d) 1)
+        (fx+ base (fx* 2 (align-up-128 (modeldims-dh d))))
+        base)))
+
+  ;; Per-layer 7-projection LoRA element count (128-element padded per tensor).
+  (def- layer-lora-padded ((d ModelDims) (r i64)) -> i64
+    (let* ((h (modeldims-h d))
+           (iw (modeldims-i d))
+           (dh (modeldims-dh d))
+           (q-dim (fx* (modeldims-nh d) dh))
+           (kv-dim (fx* (modeldims-nkv d) dh)))
+      (fx+
+        (fx+ (fx+ (align-up-128 (fx* (fx* 3 r) h)) (align-up-128 (fx* q-dim r)))
+             (fx+ (fx* 2 (align-up-128 (fx* kv-dim r))) (align-up-128 (fx* r q-dim))))
+        (fx+ (fx+ (align-up-128 (fx* h r)) (align-up-128 (fx* (fx* 2 r) h)))
+             (fx+ (fx* 2 (align-up-128 (fx* iw r)))
+                  (fx+ (align-up-128 (fx* r iw)) (align-up-128 (fx* h r))))))))
+
+  ;; Exact sequential sum of all 32 layer_work buffers (mirrors at_arena_manifest.h).
+  (def- calc-layer-work-bytes ((d ModelDims) (m i64) (r i64)) -> i64
+    (let* ((h (modeldims-h d))
+           (iw (modeldims-i d))
+           (nh (modeldims-nh d))
+           (nkv (modeldims-nkv d))
+           (dh (modeldims-dh d))
+           (q-dim (fx* nh dh))
+           (kv-dim (fx* nkv dh))
+           (qkv-dim (fx+ q-dim (fx* 2 kv-dim)))
+           (b-mh2 (align-up-256 (fx* (fx* m h) 2)))
+           (b-m4 (align-up-256 (fx* m 4)))
+           (b-qkv2 (align-up-256 (fx* (fx* m qkv-dim) 2)))
+           (b-q2 (align-up-256 (fx* (fx* m q-dim) 2)))
+           (b-mnh4 (align-up-256 (fx* (fx* m nh) 4)))
+           (b-q4 (align-up-256 (fx* (fx* m q-dim) 4)))
+           (b-kv4 (align-up-256 (fx* (fx* m kv-dim) 4)))
+           (b-2i2 (align-up-256 (fx* (fx* m (fx* 2 iw)) 2)))
+           (b-i2 (align-up-256 (fx* (fx* m iw) 2)))
+           ;; RMS/QK-Norm shared partial buffer sized to max(H, Dh) for H < Dh safety
+           (rms-w (max-i64 h dh))
+           (b-rms (align-up-256 (fx* (fx* 108 rms-w) 4)))
+           (base-23
+             (fx+ (fx+ (fx* 6 b-mh2) (fx* 2 b-m4))
+                  (fx+ (fx+ (fx* 2 b-qkv2) (fx* 2 b-q2))
+                       (fx+ (fx+ (fx* 3 b-mnh4) b-q4)
+                            (fx+ (fx+ (fx* 2 b-kv4) (fx* 2 b-2i2))
+                                 (fx+ (fx* 2 b-i2) b-rms))))))
+           (lora-5
+             (if (fx> r 0)
+               (fx+ (fx* 2 (align-up-256 (fx* (fx* m (fx* 3 r)) 2)))
+                    (fx+ (fx* 2 (align-up-256 (fx* (fx* m r) 2)))
+                         (align-up-256 (fx* (fx* m (fx* 2 r)) 2))))
+               0))
+           (qk-4
+             (if (fx= (modeldims-qk-norm d) 1)
+               (fx+ (fx+ b-q2 (align-up-256 (fx* (fx* m kv-dim) 2)))
+                    (fx+ b-mnh4 (align-up-256 (fx* (fx* m nkv) 4))))
+               0)))
+      (fx+ base-23 (fx+ lora-5 qk-4))))
+
+  ;; Compute canonical static arena plan with pre-multiplication overflow bounds.
+  (def plan-training-arena
+    ((d ModelDims) (mode i64) (batch i64) (seq-len i64) (chunk-rows i64)
+     (lora-r i64) (ckpt-mode i64) (vram-budget i64)) -> TrainPlan
+    (let* ((l (modeldims-l d))
+           (h (modeldims-h d))
+           (iw (modeldims-i d))
+           (nh (modeldims-nh d))
+           (nkv (modeldims-nkv d))
+           (dh (modeldims-dh d))
+           (v (modeldims-v d)))
+      (cond
+        ((or (fx<= l 0) (fx> l 256) (fx< h 64) (fx> h 8192)
+             (fx<= iw 0) (fx> iw 65536) (fx<= v 0) (fx> v 1048576))
+         (err-plan "invalid model dims"))
+        ((or (fx!= (fxmod h 8) 0) (fx!= (fxmod iw 8) 0))
+         (err-plan "H and I must be multiples of 8"))
+        ((and (fx!= dh 64) (fx!= dh 128))
+         (err-plan "Dh must be 64 or 128"))
+        ((or (fx<= nh 0) (fx> nh 256) (fx<= nkv 0) (fx> nkv nh) (fx!= (fxmod nh nkv) 0))
+         (err-plan "invalid head counts"))
+        ((or (fx< mode 0) (fx> mode 2))
+         (err-plan "invalid mode"))
+        ;; Explicit pre-multiplication domain guards prevent 61-bit fixnum wraparound
+        ((or (fx<= batch 0) (fx> batch 65535) (fx<= seq-len 0) (fx> seq-len 131072)
+             (fx< chunk-rows 0) (fx> chunk-rows 4096))
+         (err-plan "invalid batch, seq_len, or chunk_rows"))
+        ((fx> (fx* batch seq-len) 1048576)
+         (err-plan "B * T exceeds maximum supported token window"))
+        ((and (fx!= mode 0) (not (or (fx= lora-r 8) (fx= lora-r 16) (fx= lora-r 32) (fx= lora-r 64))))
+         (err-plan "LoRA/GRPO requires lora_r in {8, 16, 32, 64}"))
+        ((and (fx= mode 0) (fx!= lora-r 0))
+         (err-plan "Pretrain requires lora_r == 0"))
+        (t
+         (let* ((m (fx* batch seq-len))
+                (def-c (if (fx= mode 2) 512 1024))
+                (chunk-rows (if (fx= chunk-rows 0) (if (fx< m def-c) m def-c) chunk-rows))
+                (q-dim (fx* nh dh))
+                (kv-dim (fx* nkv dh))
+                (qkv-dim (fx+ q-dim (fx* 2 kv-dim)))
+                (v-pad (align-up-128 v))
+                (emb-p (align-up-128 (fx* v h)))
+                (lm-p (if (fx= (modeldims-tie-emb d) 1) 0 (align-up-128 (fx* v h))))
+                (body-2d (fx* l (layer-base-2d-padded d)))
+                (body-1d (fx+ (fx* l (layer-base-1d-padded d)) (align-up-128 h)))
+                (total-base (fx+ (fx+ emb-p lm-p) (fx+ body-2d body-1d)))
+                (n-decay (if (fx= mode 0) (fx+ (fx+ emb-p lm-p) body-2d)
+                           (fx* l (layer-lora-padded d lora-r))))
+                (n-nodecay (if (fx= mode 0) body-1d 0))
+                (n-train (fx+ n-decay n-nodecay))
+                (n-base (if (fx= mode 0) 0 total-base))
+                (sz-w-base (align-up-256 (fx* n-base 2)))
+                (sz-w-bf16 (align-up-256 (fx* n-train 2)))
+                (sz-w-master (align-up-256 (fx* n-train 4)))
+                (sz-grad (align-up-256 (fx* n-train 4)))
+                (sz-adam-m (align-up-256 (fx* n-train 4)))
+                (sz-adam-v (align-up-256 (fx* n-train 4)))
+                ;; A_ckpt (exact per-buffer align256 carving matching at_arena_manifest.h)
+                (b-mh2 (align-up-256 (fx* (fx* m h) 2)))
+                (b-q2 (align-up-256 (fx* (fx* m q-dim) 2)))
+                (b-mnh4 (align-up-256 (fx* (fx* m nh) 4)))
+                (ckpt-qk-extra
+                  (if (fx= (modeldims-qk-norm d) 1)
+                    (fx+ (fx+ b-q2 (align-up-256 (fx* (fx* m kv-dim) 2)))
+                         (fx+ b-mnh4 (align-up-256 (fx* (fx* m nkv) 4))))
+                    0))
+                (ckpt-lora-extra
+                  (if (fx> lora-r 0)
+                    (fx+ (align-up-256 (fx* (fx* m (fx* 3 lora-r)) 2))
+                         (fx+ (fx* 2 (align-up-256 (fx* (fx* m lora-r) 2)))
+                              (align-up-256 (fx* (fx* m (fx* 2 lora-r)) 2))))
+                    0))
+                (per-layer-none
+                  (fx+ (fx+ (fx* 2 b-mh2) (fx* 2 (align-up-256 (fx* m 4))))
+                       (fx+ (fx+ (align-up-256 (fx* (fx* m qkv-dim) 2)) b-q2)
+                            (fx+ (fx* 2 b-mnh4)
+                                 (fx+ (align-up-256 (fx* (fx* m (fx* 2 iw)) 2))
+                                      (fx+ ckpt-qk-extra ckpt-lora-extra))))))
+                (sz-ckpt (if (fx= ckpt-mode 1) (fx* l b-mh2) (fx* l per-layer-none)))
+                ;; A_persist: cos_tbl and sin_tbl carved separately as 2 x align256(T * (Dh/2) * 4)
+                (sz-rope-one (align-up-256 (fx* (fx* seq-len (fx/ dh 2)) 4)))
+                (sz-persist
+                  (fx+ (fx+ (fx* 5 b-mh2) (align-up-256 (fx* m 4)))
+                       (fx+ (if (fx= mode 2) (align-up-256 (fx* m 4)) 0)
+                            (fx+ (align-up-256 (fx* m 16))
+                                 (fx+ 256
+                                      (fx+ (fx* 2 sz-rope-one)
+                                           (fx+ 512 4096)))))))
+                ;; InputSlot[0..1]: align64 before AtInputScalars(256B), then align256
+                (in-pre-scalars
+                  (align-up-64
+                    (fx+ (fx* m 8)
+                         (fx+ (if (fx= mode 2) (fx* m 8) 0)
+                              (fx* (fx+ (fx* 3 m) 2) 4)))))
+                (sz-in (align-up-256 (fx+ in-pre-scalars 256)))
+                (sz-out 256)
+                ;; A_work = max(layer_work, head_work)
+                (layer-w (calc-layer-work-bytes d m lora-r))
+                (c-eff (if (fx< m chunk-rows) m chunk-rows))
+                (head-w
+                  (if (fx= mode 2)
+                    (fx+ (align-up-256 (fx* (fx* c-eff v-pad) 4))
+                         (align-up-256 (fx* (fx* c-eff v-pad) 2)))
+                    (align-up-256 (fx* (fx* c-eff v-pad) 2))))
+                (sz-work (if (fx> layer-w head-w) layer-w head-w))
+                ;; Monotonic region carving
+                (o0 0)
+                (o1 (fx+ o0 sz-w-base))
+                (o2 (fx+ o1 sz-w-bf16))
+                (o3 (fx+ o2 sz-w-master))
+                (o4 (fx+ o3 sz-grad))
+                (o5 (fx+ o4 sz-adam-m))
+                (o6 (fx+ o5 sz-adam-v))
+                (o7 (fx+ o6 sz-ckpt))
+                (o8 (fx+ o7 sz-persist))
+                (o9 (fx+ o8 sz-in))
+                (o10 (fx+ o9 sz-in))
+                (o11 (fx+ o10 sz-out))
+                (o12 (fx+ o11 sz-out))
+                (total (fx+ o12 sz-work))
+                (admit (fx+ total 33554432)))
+           (if (and (fx> vram-budget 0) (fx> admit vram-budget))
+             (err-plan "planned admission bytes exceed vram_budget_bytes")
+             (make-trainplan
+               1 "" n-decay n-nodecay n-train n-base
+               o0 sz-w-base o1 sz-w-bf16 o2 sz-w-master o3 sz-grad
+               o4 sz-adam-m o5 sz-adam-v o6 sz-ckpt o7 sz-persist
+               o8 sz-in o9 sz-in o10 sz-out o11 sz-out o12 sz-work
+               layer-w head-w total admit))))))))
