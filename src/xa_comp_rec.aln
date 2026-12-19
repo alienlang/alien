@@ -2427,7 +2427,7 @@
                                 f6 (xa-air-opt-l-hoist-imm64-fn f6))))
                         (f7b (xa-air-opt-remat-exit-tag-fn (xa-air-hgh-sink-lh-shl-fn (xa-air-opt-licm-hoist-hdr-guard-fn f7))))
                         (f7c (if (eq f7b f7) f7b (xa-air-opt-r1-sink-br-fn f7b))))
-                   (xa-air-wproof-l-check (xa-air-opt-r1-sink-cold-fn f7c))))))
+                   (xa-air-wproof-l-check (xa-air-opt-l-sink-single-use-fn (xa-air-opt-r1-sink-cold-fn f7c)))))))
          (fa8 (xa-air-fn-attrs f8))
          (out (if (or (xa-air-v-has-attr-p fa8 "opt-size") (xa-air-v-has-attr-p fa8 "tgt-wasm"))
                 (xa-air-opt-dedup-traps-fn f8) f8)))

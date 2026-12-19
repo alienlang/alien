@@ -2248,35 +2248,72 @@
                 (cons (list pnm (xav-fp-jtbl-probe-insts (nth 4 fe) jts)) ufns)
                 (cons (list flbl pnm jts) probes)))))))))
 
-;; Add one function's declared jump tables `jts` into `m` (`jtbl-name -> (flbl . arms)`), rejecting duplicates.
-(def- xav-fp-jtbl-owner-add ((flbl str) jts (m map)) -> vec
+;; Record jump-table load slot width (`4` for `op 42`, `8` for `op 44`, `-1` on mismatch) for every `xjtbl_*` in `insts`.
+(def- xav-fp-jtbl-widths ((insts list) lrip (wm map)) -> map
+  (if (not (pairp insts))
+    wm
+    (let* ((ins (car insts)) (op (if (pairp ins) (car ins) -1)))
+      (cond
+        ((and (fx= op 15) (pairp (cdr (cdr ins))) (stringp (nth 2 ins)) (xav-amir-user-ns-p (nth 2 ins) "xjtbl_"))
+         (xav-fp-jtbl-widths (cdr insts) (cons (nth 1 ins) (nth 2 ins)) wm))
+        ((and (or (fx= op 44) (fx= op 42)) (pairp lrip) (fx= (nth 2 ins) (car lrip)))
+         (let* ((jnm (cdr lrip)) (w (if (fx= op 42) 4 8)) (old (get wm jnm))
+                (nw (if (or (null old) (fx= old w)) w -1)))
+           (xav-fp-jtbl-widths (cdr insts) nil (put wm jnm nw))))
+        ((or (null lrip) (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9)
+             (fx= op 21) (fx= op 59) (fx= op 60)
+             (and (pairp (cdr ins)) (fixnump (nth 1 ins)) (fx= (nth 1 ins) (car lrip))))
+         (xav-fp-jtbl-widths (cdr insts) nil wm))
+        (t (xav-fp-jtbl-widths (cdr insts) lrip wm))))))
+
+;; Add one function's declared jump tables `jts` into `m` (`jtbl-name -> (flbl width arms)`), rejecting duplicates or mixed widths.
+(def- xav-fp-jtbl-owner-add ((flbl str) jts (wm map) (m map)) -> vec
   (if (not (pairp jts))
     (vec "" m)
-    (let* ((jt (car jts)) (jnm (car jt)))
-      (if (has m jnm)
-        (vec (cat "duplicate jump table declaration: " jnm) m)
-        (xav-fp-jtbl-owner-add flbl (cdr jts) (put m jnm (cons flbl (cdr jt))))))))
+    (let* ((jt (car jts)) (jnm (car jt)) (w0 (get wm jnm)) (w (if (null w0) 0 w0)))
+      (cond
+        ((has m jnm) (vec (cat "duplicate jump table declaration: " jnm) m))
+        ((fx= w -1) (vec (cat "conflicting jump table load width for " jnm) m))
+        (t (xav-fp-jtbl-owner-add flbl (cdr jts) wm (put m jnm (list flbl w (cdr jt)))))))))
 
-;; Map every USER-MIR declared jump table name to `(owning-flbl . arm-labels)`.
+;; Map every USER-MIR declared jump table name to `(owning-flbl slot-width arm-labels)`.
 (def- xav-fp-jtbl-owner-map (umir (m map)) -> vec
   (if (not (pairp umir))
     (vec "" m)
     (let* ((fe (car umir))
            (jts (if (and (pairp fe) (fx>= (xav-list-len fe) 6)) (nth 5 fe) nil))
-           (r (xav-fp-jtbl-owner-add (nth 0 fe) jts m)))
+           (wm (if (pairp jts) (xav-fp-jtbl-widths (nth 4 fe) nil (map)) (map)))
+           (r (xav-fp-jtbl-owner-add (nth 0 fe) jts wm m)))
       (if (not (equal (at r 0) "")) r (xav-fp-jtbl-owner-map (cdr umir) (at r 1))))))
 
-;; Verify every 8-byte slot of jump table `jnm` targets inside `[fst, code-end)` of `flbl`, collecting observed VAs.
+;; Verify every `width`-byte (`4` or `8`) slot of jump table `jnm` targets inside `[fst, code-end)` of `flbl`,
+;; and verify the trailing 4-byte zero pad on odd-arm 4-byte tables.
 (def- xav-fp-check-jtbl-slots ((jnm str) (flbl str) (elf str) (data-off i64) (dv i64) (base i64)
-                               (k i64) (narms i64) (fst i64) (code-end i64) (acct map) (obs list)) -> vec
+                               (k i64) (narms i64) (width i64) (fst i64) (code-end i64) (acct map) (obs list)) -> vec
   (if (fx>= k narms)
-    (vec "" acct (reverse obs))
-    (let* ((slot-va (fx+ base (fx* k 8)))
-           (tva (xav-fp-u64 elf (fx+ data-off (fx- slot-va dv)))))
+    (if (and (fx= width 4) (fx= (fxand narms 1) 1))
+      (let* ((pad-va (fx+ base (fx* narms 4)))
+             (pfoff (fx+ data-off (fx- pad-va dv))))
+        (if (and (fx<= (fx+ pfoff 4) (len elf)) (fx= (bytes-u32-at elf pfoff) 0))
+          (vec "" acct (reverse obs))
+          (vec (cat "jump table " jnm " has non-zero odd alignment padding") acct nil)))
+      (vec "" acct (reverse obs)))
+    (let* ((slot-va (fx+ base (fx* k width)))
+           (foff (fx+ data-off (fx- slot-va dv)))
+           (tva (if (fx= width 4) (bytes-u32-at elf foff) (xav-fp-u64 elf foff)))
+           (acct1 (cond
+                    ((fx= width 8) (put acct slot-va t))
+                    ((and (fx= (fxand slot-va 7) 0) (fx= k (fx- narms 1))
+                          (fx<= (fx+ foff 8) (len elf)) (equal (xav-fp-u64 elf foff) tva))
+                     (put acct slot-va t))
+                    (t acct))))
       (if (and (fixnump tva) (fx>= tva fst) (fx< tva code-end))
-        (xav-fp-check-jtbl-slots jnm flbl elf data-off dv base (fx+ k 1) narms fst code-end
-          (put acct slot-va t) (cons tva obs))
+        (xav-fp-check-jtbl-slots jnm flbl elf data-off dv base (fx+ k 1) narms width fst code-end acct1 (cons tva obs))
         (vec (cat "jump table " jnm " slot " (str k) " targets outside verified boundaries of " flbl) acct nil)))))
+
+;; Expected 8-byte-aligned byte span of a jump table with `narms` entries of `width` bytes (`4` or `8`).
+(def- xav-fp-jtbl-exp-sz ((narms i64) (width i64)) -> i64
+  (if (and (fx= width 4) (fx= (fxand narms 1) 1)) (fx+ (fx* narms 4) 4) (fx* narms width)))
 
 ;; Verify every USER-MIR declared jump table in `jtbl-m` against `dobjs` and its owning `'user` item.
 (def- xav-fp-check-jtbls ((ks list) (jtbl-m map) (dm map) (elf str) (data-off i64) (dv i64)
@@ -2284,18 +2321,24 @@
   (if (null ks)
     (vec "" acct obs-m)
     (let* ((jnm (car ks))
-           (ent (get jtbl-m jnm)) (flbl (car ent)) (narms (xav-list-len (cdr ent)))
-           (obj (get dm jnm)) (oit (get u-nm flbl)))
+           (ent (get jtbl-m jnm)) (flbl (nth 0 ent)) (w-obs (nth 1 ent)) (narms (xav-list-len (nth 2 ent)))
+           (obj (get dm jnm)) (oit (get u-nm flbl))
+           (width (cond
+                    ((or (fx= w-obs 4) (fx= w-obs 8)) w-obs)
+                    ((and (not (null obj)) (fx= (cdr obj) (xav-fp-jtbl-exp-sz narms 4))) 4)
+                    ((and (not (null obj)) (fx= (cdr obj) (fx* narms 8))) 8)
+                    (t 8)))
+           (exp-sz (xav-fp-jtbl-exp-sz narms width)))
       (cond
         ((or (null obj) (not (fx= (fxand (car obj) 7) 0)) (fx< (car obj) udata-lo)
-             (not (fx= (cdr obj) (fx* narms 8))) (fx> (fx+ (car obj) (cdr obj)) fb-end))
+             (not (fx= (cdr obj) exp-sz)) (fx> (fx+ (car obj) (cdr obj)) fb-end))
          (vec (cat "jump table " jnm " missing or has invalid size/bounds in data-objs") acct obs-m))
         ((null oit)
          (vec (cat "jump table " jnm " owner is not a verified user item: " flbl) acct obs-m))
         (t
          (let* ((re (get reenc-m flbl))
                 (code-end (if (pairp re) (fx+ (at oit 2) (nth 1 re)) (at oit 3)))
-                (sr (xav-fp-check-jtbl-slots jnm flbl elf data-off dv (car obj) 0 narms
+                (sr (xav-fp-check-jtbl-slots jnm flbl elf data-off dv (car obj) 0 narms width
                       (at oit 2) code-end acct nil)))
            (if (not (equal (at sr 0) ""))
              (vec (at sr 0) acct obs-m)
@@ -2368,7 +2411,33 @@
         (t (xav-fp-check-btbl2 elf data-off dv base (fx+ pos 16) sz udata-lo last-nul u-va
              (put acct (fx+ base (fx+ pos 8)) t)))))))
 
-;; Verify Phase 1 `(name-va, clo-va, arity)` triples in `xa_exports_table` and optional `BTBL2` suffix.
+;; Decode a signed 32-bit little-endian integer at byte offset `off` in `s`.
+(def- xav-fp-s32 ((s str) (off i64)) -> i64
+  (let ((u (bytes-u32-at s off))) (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+;; Verify Phase 2 (`BTBL3`) 8-byte self-rel32 `(s32 name-off, s32 fn-off)` pairs through the `(0, 0)` terminator.
+;; `no == 1` is the exact nameless-entry sentinel (`xa_bt_top_bar_mark`); all other `no >= 0` are rejected.
+(def- xav-fp-check-btbl3 ((elf str) (data-off i64) (dv i64) (base i64) (pos i64) (sz i64)
+                          (udata-lo i64) (last-nul i64) (u-va map) (acct map)) -> vec
+  (if (fx> (fx+ pos 8) sz)
+    (vec "xa_exports_table BTBL3 truncated before terminator" acct)
+    (let* ((cur-va (fx+ base pos))
+           (foff (fx+ data-off (fx- cur-va dv)))
+           (no (xav-fp-s32 elf foff))
+           (fo (xav-fp-s32 elf (fx+ foff 4))))
+      (cond
+        ((and (fx= no 0) (fx= fo 0))
+         (if (fx= (fx+ pos 8) sz)
+           (vec "" acct)
+           (vec "xa_exports_table has trailing bytes after BTBL3 terminator" acct)))
+        ((and (not (fx= no 1))
+              (let ((nm-va (fx+ cur-va no))) (or (fx>= no 0) (fx< nm-va udata-lo) (fx> nm-va last-nul))))
+         (vec "xa_exports_table BTBL3 name pointer outside user file-backed data or missing NUL terminator" acct))
+        ((let ((fn-va (fx+ (fx+ cur-va 4) fo))) (or (fx>= fo 0) (not (has u-va fn-va))))
+         (vec "xa_exports_table BTBL3 code pointer does not target a user function entry" acct))
+        (t (xav-fp-check-btbl3 elf data-off dv base (fx+ pos 8) sz udata-lo last-nul u-va acct))))))
+
+;; Verify Phase 1 `(name-va, clo-va, arity)` triples in `xa_exports_table` and optional `BTBL2`/`BTBL3` suffix.
 (def- xav-fp-check-exports-loop ((elf str) (data-off i64) (dv i64) (base i64) (pos i64) (sz i64)
                                  (udata-lo i64) (fb-end i64) (exp-m map) (u-va map) (acct map)) -> vec
   (if (fx> (fx+ pos 24) sz)
@@ -2384,6 +2453,9 @@
            (vec "xa_exports_table has trailing bytes after terminator" acct)))
         ((and (equal w0 0) (equal w2 0) (equal w1 1112817987))
          (xav-fp-check-btbl2 elf data-off dv base (fx+ pos 24) sz udata-lo
+           (xav-fp-last-nul-va elf data-off dv udata-lo (fx- fb-end 1)) u-va acct))
+        ((and (equal w0 0) (equal w2 0) (equal w1 1112817988))
+         (xav-fp-check-btbl3 elf data-off dv base (fx+ pos 24) sz udata-lo
            (xav-fp-last-nul-va elf data-off dv udata-lo (fx- fb-end 1)) u-va acct))
         ((not (and (fixnump w1) (has exp-m w1)))
          (vec "xa_exports_table entry does not target a verified top-level static closure" acct))

@@ -1139,8 +1139,8 @@
      (let ((r (nth 1 ins))
            (lbl (nth 2 ins)))
        (if (and (stringp lbl) (xa-acr-p-starts-with-p lbl tpfx)) (list 'lea r lbl) nil)))
-    ;; (44 dst base idx): mov-rx64 loading target address from [base + idx*8].
-    ((fx= op 44)
+    ;; (44/42 dst base idx): mov-rx64/mov-rx32 loading target address from [base + idx*(8|4)].
+    ((or (fx= op 44) (fx= op 42))
      (let ((dst (nth 1 ins))
            (base (nth 2 ins)))
        (if (and (pairp jst) (eq (car jst) 'lea) (fx= (nth 1 jst) dst) (fx= (nth 1 jst) base))
