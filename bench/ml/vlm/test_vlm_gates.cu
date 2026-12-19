@@ -63,6 +63,9 @@ int main(int argc, char **argv) {
         VlmBufSpan si{ dummy_h, sizeof(dummy_h), VLM_MEM_HOST, 0 }, so{ dummy_o, sizeof(dummy_o), VLM_MEM_HOST, 0 };
         VlmEncodeRequest zreq{ 1, 0, &zmd, &si, &so };
         CHECK(vlm_engine_encode_images(seng, &zreq, nullptr, &err) == VLM_ERR_INVALID_ARG, "siglip H_in=0 rejected");
+        VlmMediaDesc zmd_w{ VLM_MEDIA_IMAGE, 384, 0, 384, 384, 1, 1.0f, 0 };
+        VlmEncodeRequest zreq_w{ 1, 0, &zmd_w, &si, &so };
+        CHECK(vlm_engine_encode_images(seng, &zreq_w, nullptr, &err) == VLM_ERR_INVALID_ARG, "siglip W_in=0 rejected");
 
         /* 16 x 4096x4096 rejection */
         std::vector<VlmMediaDesc> big16(16, VlmMediaDesc{ VLM_MEDIA_IMAGE, 4096, 4096, 384, 384, 1, 1.0f, 0 });
