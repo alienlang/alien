@@ -58,9 +58,7 @@
   (import mvc.auth_oidc :as ao)
   (import mvc.auth_session :as as)
 
-  ;; ---------------------------------------------------------------------------
-  ;; 1. Configuration, service handle and per-request runtime
-  ;; ---------------------------------------------------------------------------
+  ;; == 1. Configuration, service handle and per-request runtime ==
 
   ;; Revocation hook re-exported from mvc.auth_session: the pid of an actor speaking AuthRevokeMsg.
   (type AuthRevokeHook as/AuthRevokeHook)
@@ -181,9 +179,7 @@
   (def- pol ((a AuthRt)) -> ac/AuthPolicy
     (ac/make-authpolicy (authcfg-passkey-uv-is-mfa (authrt-cfg a)) (authcfg-require-mfa (authrt-cfg a))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 2. Tables (defauth-tables) and boot
-  ;; ---------------------------------------------------------------------------
+  ;; == 2. Tables (defauth-tables) and boot ==
 
   ;; Create every auth table inside one migration transaction.
   (def auth-create-tables ((tx dbs/DbTxn) (schemas (list dbt/TableSchema))) -> (res/Result dbs/DbTxn dbt/DbErr)
@@ -310,8 +306,7 @@
     (let ((ce (cfg-error cfg)))
       (if (not (null ce)) (res/Err ce)
         (let ((te (tables-error repo (authcfg-base-table-id cfg) (table-names))))
-          (if (not (null te)) (res/Err te)
-            (start-actors cfg keys repo root))))))
+          (if (not (null te)) (res/Err te) (start-actors cfg keys repo root))))))
 
   ;; Second half of start: the actors.
   (def- start-actors ((cfg AuthCfg) (keys ac/AuthKeys) (repo mdl/MvcRepo) (root (pid sym))) -> (res/Result AuthSvc str)
@@ -353,14 +348,9 @@
 
   ;; Access-log redaction: the path of an /auth request with code, state and secret query parameters dropped.
   (def auth-log-redact ((path str) (query str)) -> str
-    (cond
-      ((string-eq-at path 0 "/auth") path)
-      ((equal query "") path)
-      (t (cat path "?" query))))
+    (cond ((string-eq-at path 0 "/auth") path) ((equal query "") path) (t (cat path "?" query))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 3. Responses and request helpers
-  ;; ---------------------------------------------------------------------------
+  ;; == 3. Responses and request helpers ==
 
   ;; Secret-bearing JSON response (private, no-store), optionally carrying the rotated session.
   (def- jout ((status i64) (body str) (sd (? mvc/SessionData))) -> mvc/MvcResp
@@ -384,8 +374,7 @@
     (mvc/make-mvcresp (sess/session-cache-private (wt/resp-with-header (wt/resp-text 303 "") "Location" loc)) s2 (mvc/FlashNone)))
 
   ;; Raw request body bytes.
-  (def- body-of ((ctx mvc/MvcCtx)) -> str
-    (match (wt/webreq-body (mvc/mvcctx-req ctx)) ((wt/ReqBytes b) b) (_ "")))
+  (def- body-of ((ctx mvc/MvcCtx)) -> str (match (wt/webreq-body (mvc/mvcctx-req ctx)) ((wt/ReqBytes b) b) (_ "")))
 
   ;; Body parameter k ("" when absent or ambiguous).
   (def- param ((ctx mvc/MvcCtx) (k str)) -> str
@@ -459,9 +448,7 @@
     (if (null rs) (reverse acc)
       (cred-ids (cdr rs) susp (if (or (not susp) (mf/dv-bool (car rs) (mf/CC-SUSP))) (cons (mf/dv-str (car rs) (mf/CC-ID)) acc) acc))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 4. Recovery codes, lockout and TOTP evaluation (section 5.5)
-  ;; ---------------------------------------------------------------------------
+  ;; == 4. Recovery codes, lockout and TOTP evaluation (section 5.5) ==
 
   ;; Ten fresh recovery codes for uid at gen: (display codes . plan inserting their rows); nil on a CSPRNG failure.
   (def- gen-codes ((a AuthRt) (uid i64) (gen i64) (i i64) (codes (list str)) (p mf/Plan)) -> (? (pair (list str) mf/Plan)) (!fs-ro !try)
@@ -575,9 +562,7 @@
                               (if (fx= (mf/userrow-tgen n) (mf/userrow-tgen u)) nil (mf/userrow-totp n)) (mf/userrow-tgen n))))))
                (rc-eval a u (cdr cu) code (lockout-now ctx)))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 5. The state machine glue: login, completion, step-up and the privilege-change protocol (section 5.7)
-  ;; ---------------------------------------------------------------------------
+  ;; == 5. The state machine glue: login, completion, step-up and the privilege-change protocol (section 5.7) ==
 
   ;; Rotate the request's session to (uid, epoch): pin the epoch, consume pending, write the S2 rows and extra (whose
   ;; lockout success write lk describes).
@@ -775,9 +760,7 @@
           ((res/Ok pr) (res/Ok (car pr)))
           ((res/Err e) (res/Err e))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 6. Passkey ceremonies (section 5.4)
-  ;; ---------------------------------------------------------------------------
+  ;; == 6. Passkey ceremonies (section 5.4) ==
 
   ;; The sealed flow parameters of a ceremony.
   (def- flow ((a AuthRt) (purpose str) (uid i64) (epoch i64)) -> ac/WaFlow
@@ -1002,9 +985,7 @@
 
   ;; POST /auth/passkey/login/finish: complete this SID's pending login or use a discoverable first factor.
   (def auth-act-passkey-login-finish ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
-    (match (auth-passkey-login-prepare a ctx)
-      ((res/Err e) (serr e))
-      ((res/Ok p) (auth-passkey-login-use a ctx p))))
+    (match (auth-passkey-login-prepare a ctx) ((res/Err e) (serr e)) ((res/Ok p) (auth-passkey-login-use a ctx p))))
 
   ;; Use the checked credential and epoch in either the original pending completion or a discoverable login.
   (def- passkey-login ((a AuthRt) (ctx mvc/MvcCtx) (v VerifiedPasskey) (pend (? mf/ChalObs)) (uh (? str)))
@@ -1076,9 +1057,7 @@
                      (priv-resp (privileged a ctx uid (mf/userrow-dirty n) (mf/plan-merge (mf/plan-merge pins (user-cas a u n)) (credw-plan w))
                                   t))))))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 7. TOTP enrollment, MFA verification, recovery regeneration, factor removal and step-up (sections 5.5, 5.7)
-  ;; ---------------------------------------------------------------------------
+  ;; == 7. TOTP enrollment, MFA verification, recovery regeneration, factor removal and step-up (sections 5.5, 5.7) ==
 
   ;; POST /auth/totp/enroll/begin: a 20-byte secret sealed (enrollment AAD) into the totp-enroll row; the response
   ;; carries the base32 secret and the otpauth:// URI (algorithm=SHA256).
@@ -1172,9 +1151,7 @@
   ;; under totp-gen + 1, factor and recovery inventory, ten fresh codes) and the privilege-change protocol; step 0
   ;; runs before the charge. The codes are shown once, and on a failure or supersession only when Batch A committed them.
   (def auth-act-totp-enroll-confirm ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
-    (match (auth-totp-enroll-commit a ctx)
-      ((res/Err resp) resp)
-      ((res/Ok ba) (auth-totp-enroll-finish a ctx ba))))
+    (match (auth-totp-enroll-commit a ctx) ((res/Err resp) resp) ((res/Ok ba) (auth-totp-enroll-finish a ctx ba))))
 
   ;; POST /auth/mfa/verify: complete a Pending login with a TOTP or recovery code (charged first; a mistyped code
   ;; keeps pending; a lockout denial deletes it and answers 429).
@@ -1182,8 +1159,7 @@
     (let ((pend (as/st-marker-ok (st a) "pending" (sid-of ctx))))
       (if (or (null pend) (fx> (now-of ctx) (mf/chalobs-exp pend))) (serr 400)
         (match (second-attempt a ctx (mf/chalobs-uid pend))
-          ((res/Err e)
-           (if (fx= e 429) (progn (drop-pending a ctx pend) (serr 429)) (serr e)))
+          ((res/Err e) (if (fx= e 429) (progn (drop-pending a ctx pend) (serr 429)) (serr e)))
           ((res/Ok at)
            (match (complete a ctx pend (attempt-f at) (attempt-plan at) (attempt-lk at))
              ((res/Err e) (serr e))
@@ -1247,8 +1223,7 @@
              (priv-resp (privileged a ctx uid fg p2 t))))))))
 
   ;; Decimal pk of a form value (0 when malformed).
-  (def- str->int-or ((s str)) -> i64
-    (if (or (fx= (len s) 0) (fx> (len s) 18)) 0 (digits-loop s 0 0)))
+  (def- str->int-or ((s str)) -> i64 (if (or (fx= (len s) 0) (fx> (len s) 18)) 0 (digits-loop s 0 0)))
 
   ;; Decimal digits of s from i (0 on a non-digit).
   (def- digits-loop ((s str) (i i64) (acc i64)) -> i64
@@ -1284,9 +1259,7 @@
             ((res/Err e) (serr e))
             ((res/Ok at) (match (stepup-done a ctx (attempt-f at) (attempt-plan at) (attempt-lk at)) ((res/Err e) (serr e)) ((res/Ok resp) resp))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 8. OIDC Authorization Code + PKCE login and linking (section 5.6)
-  ;; ---------------------------------------------------------------------------
+  ;; == 8. OIDC Authorization Code + PKCE login and linking (section 5.6) ==
 
   ;; Assurance an identity link needs: 2 when the account has a second factor, else 1.
   (def- need-of ((a AuthRt) (uid i64)) -> i64 (!io !actors)
@@ -1459,8 +1432,7 @@
         ((res/Ok h)
          (let* ((hit (match (as/st-index (st a) (mdl/SubIndexEq (tid a (mf/T-IDENT)) "auth_identity_id-hash" (dbt/DbText h) 1))
                        ((res/Ok rs) (if (null rs) nil (mf/dv-int (car rs) (mf/IC-UID)))) ((res/Err _) -1)))
-                (em (ao/oidc-email-claims cl)) (email (car em))
-                (host (wt/webreq-authority (mvc/mvcctx-req ctx)))
+                (em (ao/oidc-email-claims cl)) (email (car em)) (host (wt/webreq-authority (mvc/mvcctx-req ctx)))
                 (allowed (ao/oidc-host-tenant (authcfg-tenant-hosts (authrt-cfg a)) host))
                 (tenant (if (null allowed) nil (login-tenant-of (authrt-cfg a) ctx)))
                 (tenant-ok (and (not (null tenant)) (not (null allowed)) (equal tenant allowed)))
@@ -1472,8 +1444,7 @@
                ((ao/LnLogin uid)
                 (if (eq (ao/oidcflow-intent fl) 'link) (see-other rt nil) (oidc-login a ctx uid 0 rt fence)))
                ((ao/LnLinkSession uid) (oidc-link-session a ctx fl uid h iss rt fence))
-               ((ao/LnTryEmail)
-                (oidc-anon-account a ctx (or tenant "") iss (or email "") h rt t fence))
+               ((ao/LnTryEmail) (oidc-anon-account a ctx (or tenant "") iss (or email "") h rt t fence))
                ;; Only a verified email of an authoritative issuer reaches AppCreateAccount; any other claim is "".
                ((ao/LnCreate) (oidc-anon-account a ctx (or tenant "") iss (if (and auth (cdr em)) (or email "") "") h rt nil fence))
                ((ao/LnRefuse st) (serr st)))))))))
@@ -1525,9 +1496,7 @@
              ((PrivPost e) (serr e))
              ((PrivSuperseded) (serr 401))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 9. Session routes, logout and the exported helpers
-  ;; ---------------------------------------------------------------------------
+  ;; == 9. Session routes, logout and the exported helpers ==
 
   ;; GET /auth/session: the CSRF token of the current cookie (read after every rotation) and the uid.
   (def auth-act-session ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
@@ -1592,8 +1561,7 @@
              ((res/Ok tu0)
               (let ((tu (u-handle tu0)))
                 (if (or (null tu) (not (mf/user-row-bump tu))) (res/Err "auth: unavailable")
-                  (let* ((g (fx+ (mf/userrow-fgen tu) 1))
-                         (self-p (fx= target me))
+                  (let* ((g (fx+ (mf/userrow-fgen tu) 1)) (self-p (fx= target me))
                          (pins (mf/plan-add-pre (car pf) (mf/make-ppre (mig/MVC-TBL-USER-EPOCHS) me -1 2 (dbt/DbText (str (mvc/authuser-role u0))))))
                          (plan (mf/plan-add-op (mf/plan-merge pins (user-cas a tu (u-plus-factor tu 0))) (mf/PSetRole target role))))
                     (match (privileged a ctx target g plan self-p)
@@ -1658,9 +1626,7 @@
     (if (null xs) (reverse acc)
       (plan-ops (cdr xs) (match (car xs) ((mf/PAssert t0 pk c) (cons (mdl/OpAssertNotExpired t0 pk c) acc)) (_ acc)))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 10. defauth and the browser asset
-  ;; ---------------------------------------------------------------------------
+  ;; == 10. defauth and the browser asset ==
 
   ;; Actions generated by defauth (each calls auth-act-<action>).
   (def- auth-action-names ()

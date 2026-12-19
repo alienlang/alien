@@ -1,5 +1,5 @@
 ;;; lib/touch/fe.aln -- Checked Touch Pure Profile Frontend (MIR-Mob).
-;;; Parses source via builtin parse-lisp (One-Reader), validates §2.1 fail-closed,
+;;; Parses source via builtin parse-lisp (One-Reader), validates sec 2.1 fail-closed,
 ;;; builds canonical AMSD v1 State schema + SHA-256 hash, and emits MIR-Mob.
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
 
@@ -157,34 +157,16 @@
     (FeErr (code i64) (msg str)))
 
   ;; Return true iff r is a successful FeOk result.
-  (def fe-ok? ((r FeResult)) -> bool
-    (match r
-      ((FeOk _) t)
-      ((FeErr _ _) nil)))
-
+  (def fe-ok? ((r FeResult)) -> bool (match r ((FeOk _) t) ((FeErr _ _) nil)))
   ;; Return true iff r is a failed FeErr result.
-  (def fe-err? ((r FeResult)) -> bool
-    (match r
-      ((FeOk _) nil)
-      ((FeErr _ _) t)))
-
+  (def fe-err? ((r FeResult)) -> bool (match r ((FeOk _) nil) ((FeErr _ _) t)))
   ;; Extract MirMod from FeOk (returns empty placeholder on FeErr).
   (def fe-ok-mir ((r FeResult)) -> MirMod
-    (match r
-      ((FeOk m) m)
-      ((FeErr _ _) (make-mirmod 0 nil (MTNil) "" "" nil 0 0 0 65535 65535))))
-
+    (match r ((FeOk m) m) ((FeErr _ _) (make-mirmod 0 nil (MTNil) "" "" nil 0 0 0 65535 65535))))
   ;; Extract numeric error code from FeErr (returns 0 on FeOk).
-  (def fe-err-code ((r FeResult)) -> i64
-    (match r
-      ((FeOk _) 0)
-      ((FeErr code _) code)))
-
+  (def fe-err-code ((r FeResult)) -> i64 (match r ((FeOk _) 0) ((FeErr code _) code)))
   ;; Extract diagnostic message from FeErr (returns empty string on FeOk).
-  (def fe-err-msg ((r FeResult)) -> str
-    (match r
-      ((FeOk _) "")
-      ((FeErr _ msg) msg)))
+  (def fe-err-msg ((r FeResult)) -> str (match r ((FeOk _) "") ((FeErr _ msg) msg)))
 
   ;; ---------------------------------------------------------------------------
   ;; Environment tables built during pass 1 (types, ctors, accessors, functions)
@@ -1285,140 +1267,103 @@
                                 (make-mirbind rn (nth 2 args)))
                           (fe-pack-layout-flags-body wn acn rn))))))))
 
+  ;; Build a `(cons k v)` MIR pair for UI props and event bindings.
+  (def- mk-kv ((k i64) (v MirExpr)) -> MirExpr (MEPrim "cons" (list (MEInt k) v)))
+
+  ;; Build a 1-entry prop/bind vector `(vec (cons k v))`.
+  (def- mk-kv-vec1 ((k i64) (v MirExpr)) -> MirExpr (MEPrim "vec" (list (mk-kv k v))))
+
+  ;; Build an arity error ExprRes with canonical `<hd> expects <want> args` text.
+  (def- ex-arity ((hd str) (want str)) -> ExprRes
+    (ExErr (p/AM-ERR-INVALID) (cat hd " expects " want " args")))
+
+  ;; Lower a 3-arg container VNode constructor (v-box, v-vstack, v-hstack, v-zstack).
+  (def- lower-ui-box ((hd str) (kind i64) (args (list MirExpr)) (n i64)) -> ExprRes
+    (if (fx= n 3)
+      (ExOk (MEMkVNode kind (nth 0 args) (MENil) (MENil) (nth 2 args) (nth 1 args) (MENil)))
+      (ex-arity hd "3")))
+
   ;; Lower UI VNode constructor call into MEMkVNode matching am_val.h convention.
   (def- lower-ui-ctor ((hd str) (args (list MirExpr)) (locals (list str))) -> ExprRes
     (let ((n (len args)))
       (cond
-        ((equal hd "default-style")
-         (if (fx= n 0) (ExOk (MENil)) (ExErr (p/AM-ERR-INVALID) "default-style expects 0 args")))
+        ((equal hd "default-style") (if (fx= n 0) (ExOk (MENil)) (ex-arity hd "0")))
         ((equal hd "make-style")
-         (if (or (fx= n 17) (fx= n 18))
-           (ExOk (MEPrim "vec" args))
-           (ExErr (p/AM-ERR-INVALID) "make-style expects 17 or 18 args")))
-        ((equal hd "pack-layout-flags")
-         (lower-pack-layout-flags args locals))
-        ((equal hd "make-bind")
-         (if (fx= n 2)
-           (ExOk (MEPrim "cons" args))
-           (ExErr (p/AM-ERR-INVALID) "make-bind expects 2 args")))
-        ((equal hd "make-prop")
-         (if (fx= n 2)
-           (ExOk (MEPrim "cons" args))
-           (ExErr (p/AM-ERR-INVALID) "make-prop expects 2 args")))
+         (if (or (fx= n 17) (fx= n 18)) (ExOk (MEPrim "vec" args)) (ex-arity hd "17 or 18")))
+        ((equal hd "pack-layout-flags") (lower-pack-layout-flags args locals))
+        ((or (equal hd "make-bind") (equal hd "make-prop"))
+         (if (fx= n 2) (ExOk (MEPrim "cons" args)) (ex-arity hd "2")))
         ((equal hd "make-effect")
          (cond
            ((fx= n 2) (ExOk (MEPrim "make-effect" args)))
            ((fx= n 3) (ExOk (MEProgn (list (car args) (MEPrim "make-effect" (cdr args))))))
-           (t (ExErr (p/AM-ERR-INVALID) "make-effect expects 2 or 3 args"))))
-        ((equal hd "make-present")
-         (if (fx= n 4)
-           (ExOk (MEPrim "vec" args))
-           (ExErr (p/AM-ERR-INVALID) "make-present expects 4 args")))
+           (t (ex-arity hd "2 or 3"))))
+        ((equal hd "make-present") (if (fx= n 4) (ExOk (MEPrim "vec" args)) (ex-arity hd "4")))
         ((equal hd "view-tree")
-         (cond
-           ((fx= n 1) (ExOk (car args)))
-           ((fx>= n 2) (ExOk (MEPrim "vec" args)))
-           (t (ExErr (p/AM-ERR-INVALID) "view-tree expects >=1 args"))))
+         (cond ((fx= n 1) (ExOk (car args))) ((fx>= n 2) (ExOk (MEPrim "vec" args))) (t (ex-arity hd ">=1"))))
         ((equal hd "v-node")
-         (if (fx= n 7)
+         (if (not (fx= n 7))
+           (ex-arity hd "7")
            (match (car args)
              ((MEInt k)
               (if (and (fx>= k 0) (fx<= k 12))
-                (ExOk (MEMkVNode k (nth 1 args) (nth 2 args) (nth 3 args)
-                                 (nth 4 args) (nth 5 args) (nth 6 args)))
-                ;; Every engine rejects kinds outside 0..12 at construction
-                ;; time (am_vm.c MAKE_VNODE), so the checked frontend fails
-                ;; closed on the constant instead (R15 M-3).
+                (ExOk (MEMkVNode k (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args) (nth 5 args) (nth 6 args)))
                 (ExErr (p/AM-ERR-INVALID) "v-node kind must be integer constant 0..12")))
-             (_ (ExErr (p/AM-ERR-INVALID) "v-node kind must be integer constant 0..12")))
-           (ExErr (p/AM-ERR-INVALID) "v-node expects 7 args")))
-        ((equal hd "v-box")
-         (if (fx= n 3)
-           (ExOk (MEMkVNode (p/AM-VIEW-BOX) (nth 0 args) (MENil) (MENil)
-                            (nth 2 args) (nth 1 args) (MENil)))
-           (ExErr (p/AM-ERR-INVALID) "v-box expects 3 args")))
-        ((equal hd "v-vstack")
-         (if (fx= n 3)
-           (ExOk (MEMkVNode (p/AM-VIEW-VSTACK) (nth 0 args) (MENil) (MENil)
-                            (nth 2 args) (nth 1 args) (MENil)))
-           (ExErr (p/AM-ERR-INVALID) "v-vstack expects 3 args")))
-        ((equal hd "v-hstack")
-         (if (fx= n 3)
-           (ExOk (MEMkVNode (p/AM-VIEW-HSTACK) (nth 0 args) (MENil) (MENil)
-                            (nth 2 args) (nth 1 args) (MENil)))
-           (ExErr (p/AM-ERR-INVALID) "v-hstack expects 3 args")))
-        ((equal hd "v-zstack")
-         (if (fx= n 3)
-           (ExOk (MEMkVNode (p/AM-VIEW-ZSTACK) (nth 0 args) (MENil) (MENil)
-                            (nth 2 args) (nth 1 args) (MENil)))
-           (ExErr (p/AM-ERR-INVALID) "v-zstack expects 3 args")))
+             (_ (ExErr (p/AM-ERR-INVALID) "v-node kind must be integer constant 0..12")))))
+        ((equal hd "v-box") (lower-ui-box hd (p/AM-VIEW-BOX) args n))
+        ((equal hd "v-vstack") (lower-ui-box hd (p/AM-VIEW-VSTACK) args n))
+        ((equal hd "v-hstack") (lower-ui-box hd (p/AM-VIEW-HSTACK) args n))
+        ((equal hd "v-zstack") (lower-ui-box hd (p/AM-VIEW-ZSTACK) args n))
         ((equal hd "v-text")
          (if (fx= n 3)
-           (ExOk (MEMkVNode (p/AM-VIEW-TEXT) (nth 0 args)
-                            (MEPrim "vec" (list (MEPrim "cons" (list (MEInt (p/AM-PROP-TEXT)) (nth 2 args)))))
+           (ExOk (MEMkVNode (p/AM-VIEW-TEXT) (nth 0 args) (mk-kv-vec1 (p/AM-PROP-TEXT) (nth 2 args))
                             (MENil) (MENil) (nth 1 args) (MENil)))
-           (ExErr (p/AM-ERR-INVALID) "v-text expects 3 args")))
+           (ex-arity hd "3")))
         ((equal hd "v-button")
          (if (fx= n 4)
-           (ExOk (MEMkVNode (p/AM-VIEW-BUTTON) (nth 0 args)
-                            (MEPrim "vec" (list (MEPrim "cons" (list (MEInt (p/AM-PROP-TEXT)) (nth 2 args)))))
-                            (MEPrim "vec" (list (MEPrim "cons" (list (MEInt (p/AM-EV-TAP)) (nth 3 args)))))
-                            (MENil) (nth 1 args) (MENil)))
-           (ExErr (p/AM-ERR-INVALID) "v-button expects 4 args")))
+           (ExOk (MEMkVNode (p/AM-VIEW-BUTTON) (nth 0 args) (mk-kv-vec1 (p/AM-PROP-TEXT) (nth 2 args))
+                            (mk-kv-vec1 (p/AM-EV-TAP) (nth 3 args)) (MENil) (nth 1 args) (MENil)))
+           (ex-arity hd "4")))
         ((equal hd "v-text-field")
          (if (fx= n 5)
            (ExOk (MEMkVNode (p/AM-VIEW-TEXT-FIELD) (nth 0 args)
-                            (MEPrim "vec"
-                                    (list (MEPrim "cons" (list (MEInt (p/AM-PROP-FIELD-ID)) (nth 2 args)))
-                                          (MEPrim "cons" (list (MEInt (p/AM-PROP-TEXT)) (nth 3 args)))))
-                            (MEPrim "vec" (list (MEPrim "cons" (list (MEInt (p/AM-EV-TEXT-CHANGE)) (nth 4 args)))))
-                            (MENil) (nth 1 args) (MENil)))
-           (ExErr (p/AM-ERR-INVALID) "v-text-field expects 5 args")))
+                            (MEPrim "vec" (list (mk-kv (p/AM-PROP-FIELD-ID) (nth 2 args))
+                                                (mk-kv (p/AM-PROP-TEXT) (nth 3 args))))
+                            (mk-kv-vec1 (p/AM-EV-TEXT-CHANGE) (nth 4 args)) (MENil) (nth 1 args) (MENil)))
+           (ex-arity hd "5")))
         ((equal hd "v-image")
          (if (fx= n 3)
-           (ExOk (MEMkVNode (p/AM-VIEW-IMAGE) (nth 0 args)
-                            (MEPrim "vec" (list (MEPrim "cons" (list (MEInt (p/AM-PROP-ASSET-ID)) (nth 2 args)))))
+           (ExOk (MEMkVNode (p/AM-VIEW-IMAGE) (nth 0 args) (mk-kv-vec1 (p/AM-PROP-ASSET-ID) (nth 2 args))
                             (MENil) (MENil) (nth 1 args) (MENil)))
-           (ExErr (p/AM-ERR-INVALID) "v-image expects 3 args")))
+           (ex-arity hd "3")))
         ((equal hd "v-scroll-view")
          (cond
-           ((fx= n 3)
-            (ExOk (MEMkVNode (p/AM-VIEW-SCROLL-VIEW) (nth 0 args) (MENil) (MENil)
-                             (nth 2 args) (nth 1 args) (MENil))))
-           ((fx= n 5)
-            (ExOk (MEMkVNode (p/AM-VIEW-SCROLL-VIEW) (nth 0 args) (MENil) (MENil)
-                             (nth 2 args) (nth 1 args)
-                             (MEPrim "vec" (list (nth 3 args) (nth 4 args))))))
-           (t (ExErr (p/AM-ERR-INVALID) "v-scroll-view expects 3 or 5 args"))))
+           ((fx= n 3) (ExOk (MEMkVNode (p/AM-VIEW-SCROLL-VIEW) (nth 0 args) (MENil) (MENil) (nth 2 args) (nth 1 args) (MENil))))
+           ((fx= n 5) (ExOk (MEMkVNode (p/AM-VIEW-SCROLL-VIEW) (nth 0 args) (MENil) (MENil)
+                                       (nth 2 args) (nth 1 args) (MEPrim "vec" (list (nth 3 args) (nth 4 args))))))
+           (t (ex-arity hd "3 or 5"))))
         ((equal hd "v-lazy-list")
          (if (fx= n 10)
-           (ExOk (MEMkVNode (p/AM-VIEW-LAZY-LIST) (nth 0 args) (MENil)
-                            (MEPrim "vec" (list (MEPrim "cons" (list (MEInt (p/AM-EV-SCROLL)) (nth 9 args)))))
+           (ExOk (MEMkVNode (p/AM-VIEW-LAZY-LIST) (nth 0 args) (MENil) (mk-kv-vec1 (p/AM-EV-SCROLL) (nth 9 args))
                             (MENil) (nth 1 args)
-                            (MEPrim "vec" (list (nth 2 args) (nth 3 args) (nth 4 args)
-                                                (nth 5 args) (nth 6 args) (nth 7 args)
-                                                (nth 8 args)))))
-           (ExErr (p/AM-ERR-INVALID) "v-lazy-list expects 10 args")))
+                            (MEPrim "vec" (list (nth 2 args) (nth 3 args) (nth 4 args) (nth 5 args)
+                                                (nth 6 args) (nth 7 args) (nth 8 args)))))
+           (ex-arity hd "10")))
         ((equal hd "v-toggle")
          (if (fx= n 4)
-           (ExOk (MEMkVNode (p/AM-VIEW-TOGGLE) (nth 0 args)
-                            (MEPrim "vec" (list (MEPrim "cons" (list (MEInt (p/AM-PROP-CHECKED)) (nth 2 args)))))
-                            (MEPrim "vec" (list (MEPrim "cons" (list (MEInt (p/AM-EV-TOGGLE)) (nth 3 args)))))
-                            (MENil) (nth 1 args) (MENil)))
-           (ExErr (p/AM-ERR-INVALID) "v-toggle expects 4 args")))
+           (ExOk (MEMkVNode (p/AM-VIEW-TOGGLE) (nth 0 args) (mk-kv-vec1 (p/AM-PROP-CHECKED) (nth 2 args))
+                            (mk-kv-vec1 (p/AM-EV-TOGGLE) (nth 3 args)) (MENil) (nth 1 args) (MENil)))
+           (ex-arity hd "4")))
         ((equal hd "v-spacer")
-         (if (fx= n 2)
-           (ExOk (MEMkVNode (p/AM-VIEW-SPACER) (nth 0 args) (MENil) (MENil)
-                            (MENil) (nth 1 args) (MENil)))
-           (ExErr (p/AM-ERR-INVALID) "v-spacer expects 2 args")))
+         (if (fx= n 2) (ExOk (MEMkVNode (p/AM-VIEW-SPACER) (nth 0 args) (MENil) (MENil) (MENil) (nth 1 args) (MENil)))
+           (ex-arity hd "2")))
         ((equal hd "v-native")
          (if (fx= n 4)
            (ExOk (MEMkVNode (p/AM-VIEW-NATIVE) (nth 0 args)
-                            (MEPrim "vec"
-                                    (list (MEPrim "cons" (list (MEInt (p/AM-PROP-NATIVE-KIND)) (nth 2 args)))
-                                          (MEPrim "cons" (list (MEInt (p/AM-PROP-NATIVE-CONFIG)) (nth 3 args)))))
+                            (MEPrim "vec" (list (mk-kv (p/AM-PROP-NATIVE-KIND) (nth 2 args))
+                                                (mk-kv (p/AM-PROP-NATIVE-CONFIG) (nth 3 args))))
                             (MENil) (MENil) (nth 1 args) (MENil)))
-           (ExErr (p/AM-ERR-INVALID) "v-native expects 4 args")))
+           (ex-arity hd "4")))
         (t (ExErr (p/AM-ERR-INVALID) (cat "unknown ui constructor: " hd))))))
 
   ;; Lower a call to a constructor, accessor, predicate, or user function in env.

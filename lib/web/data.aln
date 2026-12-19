@@ -50,8 +50,7 @@
   ;; Resolve a trusted immutable snapshot's primary-key map once for a batch of point reads.
   ;; Missing tables return nil. This does not authorize or acquire a snapshot.
   (def data-snapshot-rows ((snap db/DbSnap) (tid i64)) -> (? (map i64 dt/DbRow))
-    (let ((table (get (db/dbsnap-tables snap) tid)))
-      (if (null table) nil (db/tabledata-rows table))))
+    (let ((table (get (db/dbsnap-tables snap) tid))) (if (null table) nil (db/tabledata-rows table))))
 
   ;; Commit existing-row replacements to a volatile, single-writer engine; no WAL is written by this API.
   ;; Durable callers must stage with db-txn-overwrite-batch inside their normal storage transaction.
@@ -67,20 +66,10 @@
         ((res/Ok committed) (res/Ok (at committed 0))))))
 
   ;; Minted tenant-scoped read handle carrying unforgeable 60-bit authority tag (make-dbreadcap unexported).
-  (struct DbReadCap
-    (lease-id i64)
-    (tenant str)
-    (principal str)
-    (snap-tx i64)
-    (deadline-ms i64)
-    (auth-tag i64))
+  (struct DbReadCap (lease-id i64) (tenant str) (principal str) (snap-tx i64) (deadline-ms i64) (auth-tag i64))
 
   ;; Minted tenant-scoped write handle (make-dbwritecap unexported).
-  (struct DbWriteCap
-    (tenant str)
-    (principal str)
-    (table str)
-    (auth-tag i64))
+  (struct DbWriteCap (tenant str) (principal str) (table str) (auth-tag i64))
 
   ;; Internal per-lease MVCC state tracking owner PID, auth tag, and all registered reader PIDs.
   (struct LeaseEntry
@@ -94,10 +83,7 @@
     (pinned bool))
 
   ;; Authority loop state threaded out of a handler that may mint a lease (table, next lease id, tag seed).
-  (struct LeaseState
-    (leases (map i64 LeaseEntry))
-    (next-id i64)
-    (tag-seed i64))
+  (struct LeaseState (leases (map i64 LeaseEntry)) (next-id i64) (tag-seed i64))
 
   ;; Tagged reply ADT carrying unique request ID ref so a late timed-out reply can NEVER satisfy a later call!
   (data LeaseReply
@@ -130,18 +116,11 @@
 
   ;; True iff p is in ps.
   (def- pid-member ((ps (list (pid sym))) (p (pid sym))) -> bool
-    (cond
-      ((null ps) nil)
-      ((equal (car ps) p) t)
-      (t (pid-member (cdr ps) p))))
+    (cond ((null ps) nil) ((equal (car ps) p) t) (t (pid-member (cdr ps) p))))
 
   ;; Send untrappable exit-actor 'kill to every active reader PID in ps.
   (def- kill-readers ((ps (list (pid sym)))) -> bool !actors
-    (if (null ps)
-      t
-      (progn
-        (sup/exit-actor (car ps) 'kill)
-        (kill-readers (cdr ps)))))
+    (if (null ps) t (progn (sup/exit-actor (car ps) 'kill) (kill-readers (cdr ps)))))
 
   ;; Delete lease id if revoked and all readers exited; otherwise keep pinned.
   (def- maybe-release-pin ((leases (map i64 LeaseEntry)) (e LeaseEntry)) -> (map i64 LeaseEntry)
@@ -149,39 +128,35 @@
       (del leases (leaseentry-id e))
       (put leases (leaseentry-id e) e)))
 
+  ;; Replace revoked and readers fields on an active LeaseEntry.
+  (def- le-set ((e LeaseEntry) (rev bool) (rs (list (pid sym)))) -> LeaseEntry
+    (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
+      (leaseentry-snap-tx e) (leaseentry-deadline-ms e) rev rs t))
+
   ;; Handle DOWN of any monitored owner or reader PID across all active leases.
   (def- on-pid-down-loop ((ks (list i64)) (down-pid (pid sym)) (leases (map i64 LeaseEntry)))
     -> (map i64 LeaseEntry) !actors
     (if (null ks)
       leases
-      (let* ((k (car ks))
-             (e (get leases k)))
+      (let* ((k (car ks)) (e (get leases k)))
         (if (null e)
           (on-pid-down-loop (cdr ks) down-pid leases)
           (let* ((rs1 (pid-remove (leaseentry-readers e) down-pid nil))
-                 (owner-died (equal (leaseentry-owner e) down-pid))
-                 (rev1 (or (leaseentry-revoked e) owner-died)))
+                 (owner-died (equal (leaseentry-owner e) down-pid)) (rev1 (or (leaseentry-revoked e) owner-died)))
             (if owner-died (kill-readers rs1) nil)
-            (let* ((e1 (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
-                         (leaseentry-snap-tx e) (leaseentry-deadline-ms e) rev1 rs1 t))
-                   (leases1 (maybe-release-pin leases e1)))
-              (on-pid-down-loop (cdr ks) down-pid leases1)))))))
+            (on-pid-down-loop (cdr ks) down-pid (maybe-release-pin leases (le-set e rev1 rs1))))))))
 
   ;; Sweep all leases whose deadline < now-ms, revoking and fencing every active reader.
   (def- expire-ttl-loop ((ks (list i64)) (now-ms i64) (leases (map i64 LeaseEntry)))
     -> (map i64 LeaseEntry) !actors
     (if (null ks)
       leases
-      (let* ((k (car ks))
-             (e (get leases k)))
+      (let* ((k (car ks)) (e (get leases k)))
         (if (or (null e) (fx<= now-ms (leaseentry-deadline-ms e)))
           (expire-ttl-loop (cdr ks) now-ms leases)
           (let ((rs (leaseentry-readers e)))
             (kill-readers rs)
-            (let* ((e1 (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
-                         (leaseentry-snap-tx e) (leaseentry-deadline-ms e) t rs t))
-                   (leases1 (maybe-release-pin leases e1)))
-              (expire-ttl-loop (cdr ks) now-ms leases1)))))))
+            (expire-ttl-loop (cdr ks) now-ms (maybe-release-pin leases (le-set e t rs))))))))
 
   ;; Inline schedule check: run expire-ttl-loop whenever monotonic now-ms >= next-sweep-ms (skips syscall when empty).
   (def- maybe-inline-sweep ((leases (map i64 LeaseEntry)) (next-sweep-ms i64))
@@ -213,10 +188,8 @@
     (if (fx= (len leases) 0)
       t
       (recv-match
-        ((list 'down from _)
-         (drain-stop-downs (on-pid-down-loop (map-keys leases) from leases)))
-        ((:after 100)
-         (drain-stop-downs (kill-all-leases-readers (map-keys leases) leases (map)))))))
+        ((list 'down from _) (drain-stop-downs (on-pid-down-loop (map-keys leases) from leases)))
+        ((:after 100) (drain-stop-downs (kill-all-leases-readers (map-keys leases) leases (map)))))))
 
   ;; Verify cap matches authority-minted entry and 60-bit auth tag (snap-tx may advance monotonically).
   (def- cap-valid-p ((e (? LeaseEntry)) (cap DbReadCap)) -> bool
@@ -226,19 +199,14 @@
 
   ;; Verify cap identity (id + 60-bit auth tag) allowing monotonic snap-tx advancement.
   (def- cap-tag-valid-p ((e (? LeaseEntry)) (cap DbReadCap)) -> bool
-    (and (not (null e))
-         (fx= (leaseentry-tag e) (dbreadcap-auth-tag cap))))
+    (and (not (null e)) (fx= (leaseentry-tag e) (dbreadcap-auth-tag cap))))
 
   ;; True iff any reader PID other than owner is currently registered on the lease.
   (def- has-helper-readers-p ((rs (list (pid sym))) (owner (pid sym))) -> bool
-    (cond
-      ((null rs) nil)
-      ((not (equal (car rs) owner)) t)
-      (t (has-helper-readers-p (cdr rs) owner))))
+    (cond ((null rs) nil) ((not (equal (car rs) owner)) t) (t (has-helper-readers-p (cdr rs) owner))))
 
   ;; True iff ttl-ms is an admissible lease TTL (1 ms .. one day).
-  (def- ttl-ok-p ((ttl-ms i64)) -> bool
-    (and (fx> ttl-ms 0) (fx<= ttl-ms 86400000)))
+  (def- ttl-ok-p ((ttl-ms i64)) -> bool (and (fx> ttl-ms 0) (fx<= ttl-ms 86400000)))
 
   ;; Move live lease e to snap-tx stx with deadline now-ms + ttl-ms (readers kept) and reply Ok with its new cap.
   (def- advance-in-place ((leases (map i64 LeaseEntry)) (e LeaseEntry) (ref i64) (cap DbReadCap) (stx i64)
@@ -255,8 +223,7 @@
   (def- handle-lease-update ((leases (map i64 LeaseEntry)) (ref i64) (cap DbReadCap) (caller (pid sym))
                              (new-snap-tx i64) (ttl-ms i64) (advance-p bool) (reply (pid LeaseReply)))
     -> (map i64 LeaseEntry) (!io !actors)
-    (let ((e (get leases (dbreadcap-lease-id cap)))
-          (now-ms (fx/ (net/acr-monotonic-ns) 1000000)))
+    (let ((e (get leases (dbreadcap-lease-id cap))) (now-ms (fx/ (net/acr-monotonic-ns) 1000000)))
       (cond
         ((not (ttl-ok-p ttl-ms))
          (send reply (LRepCap ref (res/Err "lease: invalid ttl-ms (must be 1..86400000)")))
@@ -294,8 +261,7 @@
 
   ;; Advance 60-bit-safe deterministic tag seed (zero overflow beyond 61-bit signed fixnums).
   (def- next-tag-seed ((s i64)) -> i64
-    (let* ((lo (fxand s 1073741823))
-           (hi (fxand (fxshr s 30) 1073741823))
+    (let* ((lo (fxand s 1073741823)) (hi (fxand (fxshr s 30) 1073741823))
            (m1 (fxand (fx+ (fx* lo 1103515245) 12345) 1073741823))
            (m2 (fxand (fx+ (fx* hi 16777619) (fxxor m1 2147483647)) 1073741823)))
       (fxor (fxshl m2 30) m1)))
@@ -303,8 +269,7 @@
   ;; Mint a fresh lease for owner (monitored and its first registered reader) plus the capability naming it.
   (def- mint-lease ((st LeaseState) (tenant str) (princ str) (snap-tx i64) (ttl-ms i64) (owner (pid sym))
                     (now-ms i64)) -> (pair LeaseState DbReadCap) !actors
-    (let* ((id (leasestate-next-id st))
-           (dl-ms (fx+ now-ms ttl-ms))
+    (let* ((id (leasestate-next-id st)) (dl-ms (fx+ now-ms ttl-ms))
            (tag (next-tag-seed (fxxor (leasestate-tag-seed st) (fx+ id now-ms))))
            (e (make-leaseentry id owner tag snap-tx dl-ms nil (list owner) t)))
       (monitor owner)
@@ -316,8 +281,7 @@
   ;; in place, else the caller leaves the revoked old lease (still fencing its helpers) and a fresh lease replaces it.
   (def- handle-lease-refresh ((st LeaseState) (ref i64) (cap DbReadCap) (caller (pid sym)) (new-snap-tx i64)
                               (ttl-ms i64) (deadline-ms i64) (reply (pid LeaseReply))) -> LeaseState (!io !actors)
-    (let* ((leases (leasestate-leases st))
-           (e (get leases (dbreadcap-lease-id cap)))
+    (let* ((leases (leasestate-leases st)) (e (get leases (dbreadcap-lease-id cap)))
            (now-ms (fx/ (net/acr-monotonic-ns) 1000000))
            (why (cond
                   ((not (ttl-ok-p ttl-ms)) "lease: invalid ttl-ms (must be 1..86400000)")
@@ -327,9 +291,7 @@
                   (t ""))))
       (cond
         ((fx> (fx+ now-ms 1000) deadline-ms) st)
-        ((fx> (len why) 0)
-         (send reply (LRepCap ref (res/Err why)))
-         st)
+        ((fx> (len why) 0) (send reply (LRepCap ref (res/Err why))) st)
         ((or (leaseentry-revoked e) (fx> now-ms (leaseentry-deadline-ms e))
              (has-helper-readers-p (leaseentry-readers e) (leaseentry-owner e)))
          (let* ((old (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
@@ -345,9 +307,7 @@
   ;; Main LeaseAuthority event loop with inline monotonic TTL sweep under load and complete shutdown fencing.
   (def- lease-authority-loop ((leases0 (map i64 LeaseEntry)) (next-id i64) (tag-seed i64) (next-sweep-ms i64))
     -> bool (!io !actors)
-    (let* ((sw (maybe-inline-sweep leases0 next-sweep-ms))
-           (leases (car sw))
-           (nsw (cdr sw)))
+    (let* ((sw (maybe-inline-sweep leases0 next-sweep-ms)) (leases (car sw)) (nsw (cdr sw)))
       (recv-match
         ((LeaseAcquire ref tenant princ snap-tx ttl-ms owner reply)
          (if (not (ttl-ok-p ttl-ms))
@@ -360,8 +320,7 @@
              (send reply (LRepCap ref (res/Ok (cdr m))))
              (lease-authority-loop (leasestate-leases st) (leasestate-next-id st) (leasestate-tag-seed st) nsw))))
         ((LeaseAddReader ref cap caller rpid reply)
-         (let ((e (get leases (dbreadcap-lease-id cap)))
-               (now-ms (fx/ (net/acr-monotonic-ns) 1000000)))
+         (let ((e (get leases (dbreadcap-lease-id cap))) (now-ms (fx/ (net/acr-monotonic-ns) 1000000)))
            (cond
              ((not (cap-valid-p e cap))
               (send reply (LRepRes ref (res/Err "lease: invalid or forged capability")))
@@ -374,23 +333,18 @@
               (lease-authority-loop leases next-id tag-seed nsw))
              (t
               (let* ((rs (leaseentry-readers e))
-                     (rs1 (if (pid-member rs rpid) rs (progn (monitor rpid) (cons rpid rs))))
-                     (e1 (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
-                           (leaseentry-snap-tx e) (leaseentry-deadline-ms e) nil rs1 t)))
+                     (rs1 (if (pid-member rs rpid) rs (progn (monitor rpid) (cons rpid rs)))))
                 (send reply (LRepRes ref (res/Ok t)))
-                (lease-authority-loop (put leases (leaseentry-id e) e1) next-id tag-seed nsw))))))
+                (lease-authority-loop (put leases (leaseentry-id e) (le-set e nil rs1)) next-id tag-seed nsw))))))
         ((LeaseDoneReader lid rpid)
          (let ((e (get leases lid)))
            (if (null e)
              (lease-authority-loop leases next-id tag-seed nsw)
-             (let* ((rs1 (pid-remove (leaseentry-readers e) rpid nil))
-                    (e1 (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
-                          (leaseentry-snap-tx e) (leaseentry-deadline-ms e) (leaseentry-revoked e) rs1 t)))
+             (let ((e1 (le-set e (leaseentry-revoked e) (pid-remove (leaseentry-readers e) rpid nil))))
                (lease-authority-loop (maybe-release-pin leases e1) next-id tag-seed nsw)))))
         ((LeaseCheckRead ref cap caller reply)
          ;; Only a REGISTERED reader on this valid, unrevoked, unexpired lease may read (authority can fence caller!).
-         (let* ((e (get leases (dbreadcap-lease-id cap)))
-                (now-ms (fx/ (net/acr-monotonic-ns) 1000000))
+         (let* ((e (get leases (dbreadcap-lease-id cap))) (now-ms (fx/ (net/acr-monotonic-ns) 1000000))
                 (ok (and (cap-valid-p e cap)
                          (not (leaseentry-revoked e))
                          (fx<= now-ms (leaseentry-deadline-ms e))
@@ -419,11 +373,8 @@
              ;; Remove caller (owner) from reader list FIRST so force-kill=t kills ONLY remaining helper readers!
              (let ((others (pid-remove (leaseentry-readers e) caller nil)))
                (if force-kill (kill-readers others) nil)
-               (let* ((e1 (make-leaseentry (leaseentry-id e) (leaseentry-owner e) (leaseentry-tag e)
-                            (leaseentry-snap-tx e) (leaseentry-deadline-ms e) t others t))
-                      (leases1 (maybe-release-pin leases e1)))
-                 (send reply (LRepRes ref (res/Ok t)))
-                 (lease-authority-loop leases1 next-id tag-seed nsw))))))
+               (send reply (LRepRes ref (res/Ok t)))
+               (lease-authority-loop (maybe-release-pin leases (le-set e t others)) next-id tag-seed nsw)))))
         ((LeaseExpireTtl ref reply)
          (let* ((now-ms (fx/ (net/acr-monotonic-ns) 1000000))
                 (leases1 (expire-ttl-loop (map-keys leases) now-ms leases)))
@@ -434,90 +385,72 @@
          (lease-authority-loop leases next-id tag-seed nsw))
         ((list 'down from _)
          (lease-authority-loop (on-pid-down-loop (map-keys leases) from leases) next-id tag-seed nsw))
-        ((LeaseStop)
-         (let ((rem (kill-all-leases-readers (map-keys leases) leases (map))))
-           (drain-stop-downs rem)))
-        ((:after 50)
-         (lease-authority-loop leases next-id tag-seed nsw)))))
+        ((LeaseStop) (let ((rem (kill-all-leases-readers (map-keys leases) leases (map)))) (drain-stop-downs rem)))
+        ((:after 50) (lease-authority-loop leases next-id tag-seed nsw)))))
 
   ;; Start the LeaseAuthority actor with monotonic-seeded tag generator and inline 50 ms TTL sweeping.
   (def lease-authority-start () -> (pid LeaseCmd) (!io !actors)
-    (let* ((ns (net/acr-monotonic-ns))
-           (seed (fxand (fxxor ns 305419896) 1152921504606846975))
+    (let* ((ns (net/acr-monotonic-ns)) (seed (fxand (fxxor ns 305419896) 1152921504606846975))
            (next-sw (fx+ (fx/ ns 1000000) 50)))
       (spawn (lambda () (lease-authority-loop (map) 1 seed next-sw)) nil)))
+
+  ;; Send one request-ID correlated command expecting an LRepCap reply within 5 s.
+  (def- lease-rpc-cap ((auth (pid LeaseCmd)) (mk (fn (i64 (pid sym) (pid LeaseReply)) LeaseCmd !pure)))
+    -> (res/Result DbReadCap str) (!io !actors)
+    (let ((ref (net/acr-monotonic-ns)) ((me (pid sym)) (self)) ((rep (pid LeaseReply)) (self)))
+      (send auth (funcall mk ref me rep))
+      (recv-match ((LRepCap r v) :when (fx= r ref) v) ((:after 5000) (res/Err "lease: authority timeout")))))
+
+  ;; Send one request-ID correlated command expecting an LRepRes reply within 5 s.
+  (def- lease-rpc-res ((auth (pid LeaseCmd)) (mk (fn (i64 (pid sym) (pid LeaseReply)) LeaseCmd !pure)))
+    -> (res/Result bool str) (!io !actors)
+    (let ((ref (net/acr-monotonic-ns)) ((me (pid sym)) (self)) ((rep (pid LeaseReply)) (self)))
+      (send auth (funcall mk ref me rep))
+      (recv-match ((LRepRes r v) :when (fx= r ref) v) ((:after 5000) (res/Err "lease: authority timeout")))))
+
+  ;; Send one request-ID correlated command expecting an LRepBool reply within 5 s.
+  (def- lease-rpc-bool ((auth (pid LeaseCmd)) (mk (fn (i64 (pid sym) (pid LeaseReply)) LeaseCmd !pure)))
+    -> bool (!io !actors)
+    (let ((ref (net/acr-monotonic-ns)) ((me (pid sym)) (self)) ((rep (pid LeaseReply)) (self)))
+      (send auth (funcall mk ref me rep))
+      (recv-match ((LRepBool r v) :when (fx= r ref) v) ((:after 5000) nil))))
 
   ;; Acquire a tenant-scoped DbReadCap with authority-derived monotonic deadline (request-ID correlated reply).
   (def lease-acquire ((auth (pid LeaseCmd)) (tenant str) (principal str) (snap-tx i64) (ttl-ms i64))
     -> (res/Result DbReadCap str) (!io !actors)
-    (let ((ref (net/acr-monotonic-ns))
-          ((me (pid sym)) (self))
-          ((rep (pid LeaseReply)) (self)))
-      (send auth (LeaseAcquire ref tenant principal snap-tx ttl-ms me rep))
-      (recv-match
-        ((LRepCap r v) :when (fx= r ref) v)
-        ((:after 5000) (res/Err "lease: authority timeout")))))
+    (lease-rpc-cap auth (lambda ((ref i64) (me (pid sym)) (rep (pid LeaseReply))) -> LeaseCmd
+                          (LeaseAcquire ref tenant principal snap-tx ttl-ms me rep))))
 
   ;; Register an additional helper reader PID (authorized: only lease owner holding valid cap may call).
   (def lease-add-reader ((auth (pid LeaseCmd)) (cap DbReadCap) (rpid (pid sym))) -> (res/Result bool str) (!io !actors)
-    (let ((ref (net/acr-monotonic-ns))
-          ((me (pid sym)) (self))
-          ((rep (pid LeaseReply)) (self)))
-      (send auth (LeaseAddReader ref cap me rpid rep))
-      (recv-match
-        ((LRepRes r v) :when (fx= r ref) v)
-        ((:after 5000) (res/Err "lease: authority timeout")))))
+    (lease-rpc-res auth (lambda ((ref i64) (me (pid sym)) (rep (pid LeaseReply))) -> LeaseCmd
+                          (LeaseAddReader ref cap me rpid rep))))
 
   ;; Mark the calling reader actor (self) finished with lid (allows pin release once revoked and all readers done).
   (def lease-done-reader ((auth (pid LeaseCmd)) (lid i64)) -> bool !actors
-    (let (((me (pid sym)) (self)))
-      (send auth (LeaseDoneReader lid me))
-      t))
+    (let (((me (pid sym)) (self))) (send auth (LeaseDoneReader lid me)) t))
 
   ;; Check whether calling actor (self) is a registered reader on a valid, unrevoked, unexpired lease (req-ID matched!).
   (def lease-check-read ((auth (pid LeaseCmd)) (cap DbReadCap)) -> bool (!io !actors)
-    (let ((ref (net/acr-monotonic-ns))
-          ((me (pid sym)) (self))
-          ((rep (pid LeaseReply)) (self)))
-      (send auth (LeaseCheckRead ref cap me rep))
-      (recv-match
-        ((LRepBool r v) :when (fx= r ref) v)
-        ((:after 5000) nil))))
+    (lease-rpc-bool auth (lambda ((ref i64) (me (pid sym)) (rep (pid LeaseReply))) -> LeaseCmd
+                           (LeaseCheckRead ref cap me rep))))
 
   ;; Extend the TTL of an active unrevoked lease without dropping the MVCC pin or re-monitoring readers.
-  (def lease-renew ((auth (pid LeaseCmd)) (cap DbReadCap) (ttl-ms i64))
-    -> (res/Result DbReadCap str) (!io !actors)
-    (let ((ref (net/acr-monotonic-ns))
-          ((me (pid sym)) (self))
-          ((rep (pid LeaseReply)) (self)))
-      (send auth (LeaseRenew ref cap me ttl-ms rep))
-      (recv-match
-        ((LRepCap r v) :when (fx= r ref) v)
-        ((:after 5000) (res/Err "lease: authority timeout")))))
+  (def lease-renew ((auth (pid LeaseCmd)) (cap DbReadCap) (ttl-ms i64)) -> (res/Result DbReadCap str) (!io !actors)
+    (lease-rpc-cap auth (lambda ((ref i64) (me (pid sym)) (rep (pid LeaseReply))) -> LeaseCmd
+                          (LeaseRenew ref cap me ttl-ms rep))))
 
   ;; Advance an active lease's pinned snap-tx monotonically and refresh its TTL in one round-trip.
   (def lease-advance ((auth (pid LeaseCmd)) (cap DbReadCap) (new-snap-tx i64) (ttl-ms i64))
     -> (res/Result DbReadCap str) (!io !actors)
-    (let ((ref (net/acr-monotonic-ns))
-          ((me (pid sym)) (self))
-          ((rep (pid LeaseReply)) (self)))
-      (send auth (LeaseAdvance ref cap me new-snap-tx ttl-ms rep))
-      (recv-match
-        ((LRepCap r v) :when (fx= r ref) v)
-        ((:after 5000) (res/Err "lease: authority timeout")))))
+    (lease-rpc-cap auth (lambda ((ref i64) (me (pid sym)) (rep (pid LeaseReply))) -> LeaseCmd
+                          (LeaseAdvance ref cap me new-snap-tx ttl-ms rep))))
 
-  ;; Owner-side fence refresh in ONE authority turn (single 5 s round trip): advance the lease to snap-tx in place,
-  ;; or replace a revoked, expired or helper-pinned lease with a fresh one after dropping the caller from its
-  ;; readers (so its TTL fence never kills the caller). An Err leaves cap exactly as it was.
+  ;; Owner-side fence refresh in ONE authority turn: advance in place or replace a revoked/expired/helper-pinned lease.
   (def lease-refresh ((auth (pid LeaseCmd)) (cap DbReadCap) (snap-tx i64) (ttl-ms i64))
     -> (res/Result DbReadCap str) (!io !actors)
-    (let ((ref (net/acr-monotonic-ns))
-          ((me (pid sym)) (self))
-          ((rep (pid LeaseReply)) (self)))
-      (send auth (LeaseRefresh ref cap me snap-tx ttl-ms (fx+ (fx/ ref 1000000) 5000) rep))
-      (recv-match
-        ((LRepCap r v) :when (fx= r ref) v)
-        ((:after 5000) (res/Err "lease: authority timeout")))))
+    (lease-rpc-cap auth (lambda ((ref i64) (me (pid sym)) (rep (pid LeaseReply))) -> LeaseCmd
+                          (LeaseRefresh ref cap me snap-tx ttl-ms (fx+ (fx/ ref 1000000) 5000) rep))))
 
   ;; Fire-and-forget monotonic snap-tx watermark advance; returns updated DbReadCap (old watermark <= new-snap-tx stays pinned).
   (def lease-advance-async ((auth (pid LeaseCmd)) (cap DbReadCap) (new-snap-tx i64)) -> DbReadCap !actors
@@ -528,8 +461,7 @@
         (make-dbreadcap (dbreadcap-lease-id cap) (dbreadcap-tenant cap) (dbreadcap-principal cap)
           new-snap-tx (dbreadcap-deadline-ms cap) (dbreadcap-auth-tag cap)))))
 
-  ;; Local zero-hop fence check: valid ONLY inside the monitored lease owner's actor loop with a fresh
-  ;; monotonic now-ms sample (true iff snap-tx >= cap.snap-tx and now-ms + margin-ms <= deadline-ms, overflow-safe).
+  ;; Local zero-hop fence check: valid ONLY inside the monitored lease owner's actor loop with a fresh monotonic now-ms.
   (def lease-cap-valid-local-p ((cap DbReadCap) (snap-tx i64) (now-ms i64) (margin-ms i64)) -> bool
     (let ((dl (dbreadcap-deadline-ms cap)))
       (and (fx>= snap-tx (dbreadcap-snap-tx cap))
@@ -541,59 +473,37 @@
 
   ;; Revoke a lease (authorized: owner + valid cap); removes caller first, force-kill=t kills remaining helper readers.
   (def lease-release ((auth (pid LeaseCmd)) (cap DbReadCap) (force-kill bool)) -> (res/Result bool str) (!io !actors)
-    (let ((ref (net/acr-monotonic-ns))
-          ((me (pid sym)) (self))
-          ((rep (pid LeaseReply)) (self)))
-      (send auth (LeaseRelease ref cap me force-kill rep))
-      (recv-match
-        ((LRepRes r v) :when (fx= r ref) v)
-        ((:after 5000) (res/Err "lease: authority timeout")))))
+    (lease-rpc-res auth (lambda ((ref i64) (me (pid sym)) (rep (pid LeaseReply))) -> LeaseCmd
+                          (LeaseRelease ref cap me force-kill rep))))
 
   ;; Trigger an immediate TTL expiry sweep using the authority's own monotonic clock.
   (def lease-expire-ttl ((auth (pid LeaseCmd))) -> bool (!io !actors)
-    (let ((ref (net/acr-monotonic-ns))
-          ((rep (pid LeaseReply)) (self)))
-      (send auth (LeaseExpireTtl ref rep))
-      (recv-match
-        ((LRepBool r v) :when (fx= r ref) v)
-        ((:after 5000) nil))))
+    (lease-rpc-bool auth (lambda ((ref i64) (_me (pid sym)) (rep (pid LeaseReply))) -> LeaseCmd
+                           (LeaseExpireTtl ref rep))))
 
   ;; Query number of MVCC snapshots currently pinned by active/fencing leases.
   (def lease-pinned-count ((auth (pid LeaseCmd))) -> i64 (!io !actors)
-    (let ((ref (net/acr-monotonic-ns))
-          ((rep (pid LeaseReply)) (self)))
+    (let ((ref (net/acr-monotonic-ns)) ((rep (pid LeaseReply)) (self)))
       (send auth (LeasePinned ref rep))
-      (recv-match
-        ((LRepInt r v) :when (fx= r ref) v)
-        ((:after 5000) -1))))
+      (recv-match ((LRepInt r v) :when (fx= r ref) v) ((:after 5000) -1))))
 
   ;; Stop the LeaseAuthority cleanly, killing and waiting for ALL active readers before exiting.
-  (def lease-stop ((auth (pid LeaseCmd))) -> bool !actors
-    (send auth (LeaseStop))
-    t)
+  (def lease-stop ((auth (pid LeaseCmd))) -> bool !actors (send auth (LeaseStop)) t)
 
-  ;; ---------------------------------------------------------------------------
-  ;; 2. Pure In-Process Multi-Version Snapshot KV Store (for DST & W8a)
-  ;; ---------------------------------------------------------------------------
+  ;; == 2. Pure In-Process Multi-Version Snapshot KV Store (for DST & W8a) ==
 
   ;; Immutable multi-version key-value store tracking monotonic commit tx IDs in ascending pvecs.
-  (struct MvccStore
-    (tx i64)
-    (versions (map str (pvec (pair i64 str)))))
+  (struct MvccStore (tx i64) (versions (map str (pvec (pair i64 str)))))
 
   ;; Construct an empty MvccStore at tx 0.
-  (def mvcc-new () -> MvccStore
-    (make-mvccstore 0 (map)))
+  (def mvcc-new () -> MvccStore (make-mvccstore 0 (map)))
 
   ;; Return the latest committed tx ID.
-  (def mvcc-current-tx ((st MvccStore)) -> i64
-    (mvccstore-tx st))
+  (def mvcc-current-tx ((st MvccStore)) -> i64 (mvccstore-tx st))
 
   ;; Commit a new key->value version at tx+1, returning (new-tx . updated-store).
   (def mvcc-put ((st MvccStore) (key str) (val str)) -> (pair i64 MvccStore)
-    (let* ((ntx (fx+ (mvccstore-tx st) 1))
-           (vm (mvccstore-versions st))
-           (hist0 (get vm key))
+    (let* ((ntx (fx+ (mvccstore-tx st) 1)) (vm (mvccstore-versions st)) (hist0 (get vm key))
            (hist1 (pvec-push (if (null hist0) (pvec-empty) hist0) (cons ntx val))))
       (cons ntx (make-mvccstore ntx (put vm key hist1)))))
 
@@ -623,9 +533,7 @@
   (def mvcc-get-at ((st MvccStore) (key str) (snap-tx i64)) -> (? str)
     (find-ver-at (get (mvccstore-versions st) key) snap-tx))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 3. Reusable Local Amortized MVCC Read Lease (for Reader Actors & W6)
-  ;; ---------------------------------------------------------------------------
+  ;; == 3. Reusable Local Amortized MVCC Read Lease (for Reader Actors & W6) ==
 
   ;; Per-actor amortized MVCC read-lease cache holding the owner's active DbReadCap.
   ;; SECURITY & LIVENESS INVARIANTS:
@@ -667,10 +575,7 @@
                   ((fx> ttl-ms 86400000) 86400000)
                   (t ttl-ms)))
            (max-m (fx- ttl 1))
-           (margin (cond
-                     ((fx< refresh-margin-ms 0) 0)
-                     ((fx> refresh-margin-ms max-m) max-m)
-                     (t refresh-margin-ms))))
+           (margin (cond ((fx< refresh-margin-ms 0) 0) ((fx> refresh-margin-ms max-m) max-m) (t refresh-margin-ms))))
       (make-amortizedlease auth tenant principal ttl margin nil 0 0 nil)))
 
   ;; Ensure the calling owner actor holds a valid DbReadCap at snap-tx using the authoritative monotonic clock.
@@ -688,26 +593,18 @@
   ;;     a subsequent same-tx ensure on al1 cannot hit any stale local fast path.
   (def amortized-lease-ensure ((al AmortizedLease) (snap-tx i64))
     -> (res/Result (pair AmortizedLease DbReadCap) (pair AmortizedLease str)) (!io !actors)
-    (let* ((auth (amortizedlease-auth al))
-           (tenant (amortizedlease-tenant al))
-           (princ (amortizedlease-principal al))
-           (ttl (amortizedlease-ttl-ms al))
-           (margin (amortizedlease-refresh-margin-ms al))
-           (cap (amortizedlease-cap al))
-           (refs (amortizedlease-refreshes al))
-           (hits (amortizedlease-local-hits al))
-           (owner (amortizedlease-owner al))
-           ((me (pid sym)) (self)))
+    (let* ((auth (amortizedlease-auth al)) (tenant (amortizedlease-tenant al)) (princ (amortizedlease-principal al))
+           (ttl (amortizedlease-ttl-ms al)) (margin (amortizedlease-refresh-margin-ms al))
+           (cap (amortizedlease-cap al)) (refs (amortizedlease-refreshes al)) (hits (amortizedlease-local-hits al))
+           (owner (amortizedlease-owner al)) ((me (pid sym)) (self)))
       (cond
         ((null cap)
          (match (lease-acquire auth tenant princ snap-tx ttl)
            ((res/Err e) (res/Err (cons (al-clear al) e)))
            ((res/Ok new-cap)
             (res/Ok (cons (make-amortizedlease auth tenant princ ttl margin new-cap (fx+ refs 1) hits me) new-cap)))))
-        ((or (null owner) (not (equal owner me)))
-         (res/Err (cons (al-clear al) "lease: unauthorized update")))
-        ((fx< snap-tx (dbreadcap-snap-tx cap))
-         (res/Err (cons al "lease: snap-tx must advance monotonically")))
+        ((or (null owner) (not (equal owner me))) (res/Err (cons (al-clear al) "lease: unauthorized update")))
+        ((fx< snap-tx (dbreadcap-snap-tx cap)) (res/Err (cons al "lease: snap-tx must advance monotonically")))
         ((and (fx= (dbreadcap-snap-tx cap) snap-tx)
               (let ((now-ms (fx/ (net/acr-monotonic-ns) 1000000)))
                 (and (fx>= now-ms (fx- (dbreadcap-deadline-ms cap) ttl))
@@ -724,34 +621,26 @@
   ;; Callers MUST inspect release-result (Err means the authority may still hold the lease/reader registration)
   ;; and discard earlier copies of al. Non-owner callers never touch the authority and receive Err.
   (def amortized-lease-release ((al AmortizedLease)) -> (pair AmortizedLease (res/Result bool str)) (!io !actors)
-    (let* ((auth (amortizedlease-auth al))
-           (cap (amortizedlease-cap al))
-           (owner (amortizedlease-owner al))
-           ((me (pid sym)) (self))
-           (cleared (al-clear al))
+    (let* ((auth (amortizedlease-auth al)) (cap (amortizedlease-cap al)) (owner (amortizedlease-owner al))
+           ((me (pid sym)) (self)) (cleared (al-clear al))
            (rel-res
             (cond
               ((null cap) (res/Ok t))
-              ((and (not (null owner)) (equal owner me))
-               (lease-release auth cap nil))
+              ((and (not (null owner)) (equal owner me)) (lease-release auth cap nil))
               (t (res/Err "lease: unauthorized release")))))
       (cons cleared rel-res)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 4. Replicated MVCC DataPool (Chunked RowPack + ReadCache + Group Commit)
-  ;; ---------------------------------------------------------------------------
+  ;; == 4. Replicated MVCC DataPool (Chunked RowPack + ReadCache + Group Commit) ==
 
   ;; ACR replaces this hook with a liveness check, including for already-reaped PIDs.
-  (def- (__acr_rt_pid_alive a) ((p (pid a))) -> bool !actors
-    (if (eq p (self)) t (pidp p)))
+  (def- (__acr_rt_pid_alive a) ((p (pid a))) -> bool !actors (if (eq p (self)) t (pidp p)))
 
   ;; Send msg to p inside xa-try, returning t when enqueued and nil when mailbox capacity is exceeded or dead.
   (def- (pool-try-send a) ((p (pid a)) (msg a)) -> bool (!actors !try)
     (let ((r (xa-try (lambda () -> bool (progn (send p msg) t))))) (and (vecp r) (eq (at r 0) 'ok))))
 
   ;; Allocate a process-unique positive reference via ACR, falling back to monotonic-ns on stock builds.
-  (def- pool-fresh-ref () -> i64 (!io !actors)
-    (let ((r (aref/acr-make-ref))) (if (null r) (net/acr-monotonic-ns) r)))
+  (def- pool-fresh-ref () -> i64 (!io !actors) (let ((r (aref/acr-make-ref))) (if (null r) (net/acr-monotonic-ns) r)))
 
   ;; Max bytes per actor reply chunk (<= 3840 B keeps normal rows/groups inside ACR 4 KiB pooled message nodes).
   (def- POOL-CHUNK-BYTES () -> i64 3840)
@@ -769,22 +658,13 @@
   (def- POOL-DLOG-HALF-OPS () -> i64 16384)
 
   ;; Handle to a running single-writer, multi-reader delta-replicated AlienDB MVCC pool (constructor unexported).
-  (struct DataPool
-    (writer (pid PoolWriterCmd))
-    (readers (vec (pid PoolReaderCmd)))
-    (nreaders i64))
+  (struct DataPool (writer (pid PoolWriterCmd)) (readers (vec (pid PoolReaderCmd))) (nreaders i64))
 
   ;; Correlated startup acknowledgement carrying the spawned Reader PID vector.
-  (struct PoolStartAck
-    (ref i64)
-    (readers (vec (pid PoolReaderCmd))))
+  (struct PoolStartAck (ref i64) (readers (vec (pid PoolReaderCmd))))
 
   ;; One retained delta in the Writer's O(1) double-buffered delta log for fast incremental Reader catch-up.
-  (struct PoolDelta
-    (txid i64)
-    (lsn i64)
-    (ops (list db/TxnOp))
-    (nops i64))
+  (struct PoolDelta (txid i64) (lsn i64) (ops (list db/TxnOp)) (nops i64))
 
   ;; Paused outbound chunk stream held on a Reader when a client's bounded mailbox is temporarily full.
   (struct PoolStream
@@ -815,11 +695,7 @@
     (OpGetRow (tid i64) (pk i64)))
 
   ;; Queued read request awaiting delta/snapshot catch-up on a Reader actor.
-  (struct PoolWaiter
-    (ref i64)
-    (op PoolReadOp)
-    (reply (pid PoolReply))
-    (deadline-ns i64))
+  (struct PoolWaiter (ref i64) (op PoolReadOp) (reply (pid PoolReply)) (deadline-ns i64))
 
   ;; Commands accepted by each delta-replicated Reader actor (unexported).
   ;; PRDeltaRange carries more=t for proactive background rotation drains (keeps behind=t) and more=nil for final catch-up.
@@ -843,11 +719,7 @@
     (PWStop (ref i64) (reply (pid PoolReply))))
 
   ;; Queued auto-PK insert captured during FIFO group-commit draining.
-  (struct PoolQIns
-    (ref i64)
-    (tid i64)
-    (row dt/DbRow)
-    (reply (pid PoolReply)))
+  (struct PoolQIns (ref i64) (tid i64) (row dt/DbRow) (reply (pid PoolReply)))
 
   ;; Per-group staging outcome for one queued auto-PK insert.
   (data PoolGrpOut
@@ -884,8 +756,7 @@
   ;; Count chunks and sum byte lengths in cs against remaining chunk/byte budgets; returns (cnt . bytes) or (-1 . 0).
   (def- pool-chunks-preflight ((cs (list str)) (cnt i64) (bytes i64) (max-c i64) (max-b i64)) -> (pair i64 i64)
     (if (null cs) (cons cnt bytes)
-      (let* ((c1 (fx+ cnt 1))
-             (clen (len (car cs))))
+      (let* ((c1 (fx+ cnt 1)) (clen (len (car cs))))
         (if (or (fx> c1 max-c) (fx> clen (fx- max-b bytes)))
           (cons -1 0)
           (pool-chunks-preflight (cdr cs) c1 (fx+ bytes clen) max-c max-b)))))
@@ -895,9 +766,7 @@
   (def- pool-push-stream ((rto (pid PoolReply)) (ref i64) (sid i64) (cs (list str)) (idx i64) (tot i64)
                           (nsid i64) (ncs (list str)) (dl-ns i64) (backpressured bool)) -> (? PoolStream) (!actors !try)
     (cond
-      ((null cs)
-       (if (null ncs) nil
-         (pool-push-stream rto ref nsid ncs 0 (len ncs) -1 nil dl-ns backpressured)))
+      ((null cs) (if (null ncs) nil (pool-push-stream rto ref nsid ncs 0 (len ncs) -1 nil dl-ns backpressured)))
       ((pool-try-send rto (PRepChunk ref sid idx tot (car cs) backpressured))
        (pool-push-stream rto ref sid (cdr cs) (fx+ idx 1) tot nsid ncs dl-ns backpressured))
       (t (make-poolstream ref sid idx tot cs nsid ncs rto dl-ns))))
@@ -905,9 +774,7 @@
   ;; Preflight and send stream(s) cs (and optional follow-up ncs) under ONE shared chunk/byte budget with backpressure.
   (def- reader-emit-streams ((rs PoolReaderState) (rto (pid PoolReply)) (ref i64) (cs (list str))
                              (ncs (list str)) (dl-ns i64)) -> PoolReaderState (!actors !try)
-    (let* ((p0 (pool-chunks-preflight cs 0 0 (POOL-MAX-CHUNKS) (POOL-MAX-REPLY-BYTES)))
-           (tot0 (car p0))
-           (b0 (cdr p0))
+    (let* ((p0 (pool-chunks-preflight cs 0 0 (POOL-MAX-CHUNKS) (POOL-MAX-REPLY-BYTES))) (tot0 (car p0)) (b0 (cdr p0))
            (p1 (cond
                  ((fx< tot0 0) (cons -1 0))
                  ((null ncs) (cons 0 0))
@@ -915,8 +782,7 @@
       (if (or (fx< tot0 0) (fx< (car p1) 0))
         (progn (pool-try-send rto (PRepErr ref "data-pool: reply exceeds chunk or byte limit")) rs)
         (let ((paused (pool-push-stream rto ref 0 cs 0 tot0 (if (null ncs) -1 1) ncs dl-ns nil)))
-          (if (null paused) rs
-            (poolreaderstate-with-streams rs (cons paused (poolreaderstate-streams rs))))))))
+          (if (null paused) rs (poolreaderstate-with-streams rs (cons paused (poolreaderstate-streams rs))))))))
 
   ;; Resume paused outbound streams with need-ack=t once client mailbox slots open; drop expired or dead-caller streams.
   (def- reader-flush-streams ((ss (list PoolStream)) (now-ns i64) (keep (list PoolStream))) -> (list PoolStream) (!actors !try)
@@ -946,25 +812,20 @@
   (def- reader-get-pk-chunks ((snap db/DbSnap) (rc rp/ReadCache) (tid i64) (lo i64) (hi i64) (lim i64)
                               (max-c i64) (max-b i64))
       -> (res/Result (tuple (list str) rp/ReadCache (? (list dt/DbRow))) str)
-    (let* ((tx (db/dbsnap-tx-id snap))
-           (key (pool-pk-scan-key tid lo hi lim))
-           (hit (rp/read-cache-get rc tx key)))
+    (let* ((tx (db/dbsnap-tx-id snap)) (key (pool-pk-scan-key tid lo hi lim)) (hit (rp/read-cache-get rc tx key)))
       (if (not (null hit))
         (res/Ok (vec hit rc nil))
         (let ((rows (db/db-pk-range snap tid lo hi lim)))
           (match (rp/rowpack-pack-rows-chunks-bounded rows (POOL-CHUNK-BYTES) max-c max-b)
             ((res/Err e) (res/Err e))
             ((res/Ok pr)
-             (let* ((cs (car pr))
-                    (rc1 (rp/read-cache-put rc tx key cs (cdr pr))))
-               (res/Ok (vec cs rc1 rows)))))))))
+             (let* ((cs (car pr)) (rc1 (rp/read-cache-put rc tx key cs (cdr pr)))) (res/Ok (vec cs rc1 rows)))))))))
 
   ;; Serve or populate cached kind-4 RowPack chunks for FK preload of pks on ctid enforcing max-c/max-b during packing.
   (def- reader-get-fk-chunks ((snap db/DbSnap) (rc rp/ReadCache) (ctid i64) (fk-spec str) (pks (list i64)) (lim i64)
                               (max-c i64) (max-b i64))
       -> (res/Result (pair (list str) rp/ReadCache) str)
-    (let* ((tx (db/dbsnap-tx-id snap))
-           (key (rp/read-cache-key-preload-fk ctid fk-spec pks lim))
+    (let* ((tx (db/dbsnap-tx-id snap)) (key (rp/read-cache-key-preload-fk ctid fk-spec pks lim))
            (hit (rp/read-cache-get rc tx key)))
       (if (not (null hit))
         (res/Ok (cons hit rc))
@@ -975,9 +836,7 @@
               (match (rp/rowpack-pack-groups-chunks-bounded gm (POOL-CHUNK-BYTES) max-c max-b)
                 ((res/Err e) (res/Err e))
                 ((res/Ok pr)
-                 (let* ((cs (car pr))
-                        (rc1 (rp/read-cache-put rc tx key cs (cdr pr))))
-                   (res/Ok (cons cs rc1)))))))))))
+                 (let* ((cs (car pr)) (rc1 (rp/read-cache-put rc tx key cs (cdr pr)))) (res/Ok (cons cs rc1)))))))))))
 
   ;; Build cache key for a compound PK scan + FK preload on one consistent snapshot.
   (def- pool-scan-fk-key ((tid i64) (lo i64) (hi i64) (lim i64) (ctid i64) (fk-spec str) (fk-lim i64)) -> str
@@ -992,53 +851,40 @@
   ;; Serve one PoolReadOp against rs's current consistent DbSnap and exact-tx-id ReadCache with early budget checks.
   (def- reader-serve-op ((rs PoolReaderState) (ref i64) (op PoolReadOp) (rto (pid PoolReply)) (dl-ns i64))
       -> PoolReaderState (!actors !try)
-    (let ((snap (poolreaderstate-snap rs))
-          (rc0 (poolreaderstate-rc rs)))
+    (let ((snap (poolreaderstate-snap rs)) (rc0 (poolreaderstate-rc rs)))
       (match op
         ((OpPkScan tid lo hi lim)
          (match (reader-get-pk-chunks snap rc0 tid lo hi lim (POOL-MAX-CHUNKS) (POOL-MAX-REPLY-BYTES))
            ((res/Err e) (pool-try-send rto (PRepErr ref e)) rs)
-           ((res/Ok tup)
-            (reader-emit-streams (poolreaderstate-with-rc rs (at tup 1)) rto ref (at tup 0) nil dl-ns))))
+           ((res/Ok tup) (reader-emit-streams (poolreaderstate-with-rc rs (at tup 1)) rto ref (at tup 0) nil dl-ns))))
         ((OpPreloadFk ctid fk-spec pks lim)
          (match (reader-get-fk-chunks snap rc0 ctid fk-spec pks lim (POOL-MAX-CHUNKS) (POOL-MAX-REPLY-BYTES))
            ((res/Err e) (pool-try-send rto (PRepErr ref e)) rs)
-           ((res/Ok pr)
-            (reader-emit-streams (poolreaderstate-with-rc rs (cdr pr)) rto ref (car pr) nil dl-ns))))
+           ((res/Ok pr) (reader-emit-streams (poolreaderstate-with-rc rs (cdr pr)) rto ref (car pr) nil dl-ns))))
         ((OpPkScanFk tid lo hi lim ctid fk-spec fk-lim)
          (match (reader-get-pk-chunks snap rc0 tid lo hi lim (POOL-MAX-CHUNKS) (POOL-MAX-REPLY-BYTES))
            ((res/Err e) (pool-try-send rto (PRepErr ref e)) rs)
            ((res/Ok ptup)
-            (let* ((tx (db/dbsnap-tx-id snap))
-                   (pcs (at ptup 0))
-                   (rc1 (at ptup 1))
+            (let* ((tx (db/dbsnap-tx-id snap)) (pcs (at ptup 0)) (rc1 (at ptup 1))
                    (p0 (pool-chunks-preflight pcs 0 0 (POOL-MAX-CHUNKS) (POOL-MAX-REPLY-BYTES)))
-                   (rem-c (fx- (POOL-MAX-CHUNKS) (car p0)))
-                   (rem-b (fx- (POOL-MAX-REPLY-BYTES) (cdr p0)))
-                   (jkey (pool-scan-fk-key tid lo hi lim ctid fk-spec fk-lim))
-                   (fhit (rp/read-cache-get rc1 tx jkey)))
+                   (rem-c (fx- (POOL-MAX-CHUNKS) (car p0))) (rem-b (fx- (POOL-MAX-REPLY-BYTES) (cdr p0)))
+                   (jkey (pool-scan-fk-key tid lo hi lim ctid fk-spec fk-lim)) (fhit (rp/read-cache-get rc1 tx jkey)))
               (cond
                 ((fx< (car p0) 0)
                  (pool-try-send rto (PRepErr ref "data-pool: reply exceeds chunk or byte limit"))
                  (poolreaderstate-with-rc rs rc1))
-                ((not (null fhit))
-                 (reader-emit-streams (poolreaderstate-with-rc rs rc1) rto ref pcs fhit dl-ns))
+                ((not (null fhit)) (reader-emit-streams (poolreaderstate-with-rc rs rc1) rto ref pcs fhit dl-ns))
                 (t
-                 (let* ((rows0 (at ptup 2))
-                        (rows (if (null rows0) (db/db-pk-range snap tid lo hi lim) rows0))
-                        (pks (pool-rows-pks rows nil))
-                        (ix (db/db-snap-resolve-fk-idx snap ctid fk-spec)))
+                 (let* ((rows0 (at ptup 2)) (rows (if (null rows0) (db/db-pk-range snap tid lo hi lim) rows0))
+                        (pks (pool-rows-pks rows nil)) (ix (db/db-snap-resolve-fk-idx snap ctid fk-spec)))
                    (if (null ix)
                      (progn (pool-try-send rto (PRepErr ref (cat "data-pool: missing ordered FK index for " fk-spec)))
                             (poolreaderstate-with-rc rs rc1))
                      (let ((gm (db/db-snap-preload-fk snap ctid ix pks fk-lim)))
                        (match (rp/rowpack-pack-groups-chunks-bounded gm (POOL-CHUNK-BYTES) rem-c rem-b)
-                         ((res/Err e)
-                          (pool-try-send rto (PRepErr ref e))
-                          (poolreaderstate-with-rc rs rc1))
+                         ((res/Err e) (pool-try-send rto (PRepErr ref e)) (poolreaderstate-with-rc rs rc1))
                          ((res/Ok pr)
-                          (let* ((fcs (car pr))
-                                 (rc-next (rp/read-cache-put rc1 tx jkey fcs (cdr pr))))
+                          (let* ((fcs (car pr)) (rc-next (rp/read-cache-put rc1 tx jkey fcs (cdr pr))))
                             (reader-emit-streams (poolreaderstate-with-rc rs rc-next) rto ref pcs fcs dl-ns)))))))))))))
         ((OpGetRow tid pk)
          (match (db/db-snap-get snap tid pk)
@@ -1080,8 +926,7 @@
       (let ((w (poolreaderstate-writer rs)))
         (if (not (__acr_rt_pid_alive w))
           (progn (pool-try-send rto (PRepErr ref "data-pool: writer stopped")) rs)
-          (let* (((me (pid PoolReaderCmd)) (self))
-                 (have-tx (db/dbsnap-tx-id (poolreaderstate-snap rs)))
+          (let* (((me (pid PoolReaderCmd)) (self)) (have-tx (db/dbsnap-tx-id (poolreaderstate-snap rs)))
                  (sp (if (poolreaderstate-sync-pending rs) t
                        (pool-try-send w (PWSyncReader (poolreaderstate-idx rs) have-tx me)))))
             (poolreaderstate-with-sync-pending
@@ -1090,8 +935,7 @@
   ;; Apply one committed delta to rs's snapshot; on defensive replay failure always request force-full snapshot.
   (def- reader-on-delta ((rs PoolReaderState) (txid i64) (lsn i64) (ops (list db/TxnOp)) (more bool))
       -> PoolReaderState (!actors !try)
-    (let* ((snap (poolreaderstate-snap rs))
-           (cur (db/dbsnap-tx-id snap)))
+    (let* ((snap (poolreaderstate-snap rs)) (cur (db/dbsnap-tx-id snap)))
       (cond
         ((fx<= txid cur)
          (if more rs
@@ -1128,9 +972,7 @@
   ;; Handle one coalesced PRDeltaRange message: when more=t (proactive rotation drain), advances snap while keeping
   ;; behind=t without triggering spurious full snapshots; when more=nil (final catch-up), clears behind and drains waiters.
   (def- reader-on-delta-range ((rs PoolReaderState) (ds (list PoolDelta)) (more bool)) -> PoolReaderState (!actors !try)
-    (let* ((snap (poolreaderstate-snap rs))
-           (cur (db/dbsnap-tx-id snap))
-           (ns (reader-apply-delta-list snap ds)))
+    (let* ((snap (poolreaderstate-snap rs)) (cur (db/dbsnap-tx-id snap)) (ns (reader-apply-delta-list snap ds)))
       (cond
         ((null ns)
          (if more
@@ -1153,8 +995,7 @@
     (let* ((now-ns (net/acr-monotonic-ns))
            (ss1 (if (null (poolreaderstate-streams rs)) nil
                   (reader-flush-streams (poolreaderstate-streams rs) now-ns nil)))
-           (rs0 (poolreaderstate-with-streams rs ss1))
-           (ws0 (poolreaderstate-waiters rs0))
+           (rs0 (poolreaderstate-with-streams rs ss1)) (ws0 (poolreaderstate-waiters rs0))
            (w (poolreaderstate-writer rs0)))
       (cond
         ((not (null ws0))
@@ -1162,12 +1003,10 @@
            (progn
              (reader-fail-waiters (reverse ws0) "data-pool: writer stopped")
              (poolreaderstate-with-sync-pending (poolreaderstate-with-waiters rs0 nil) nil))
-           (let* ((ws1 (reader-expire-waiters ws0 now-ns nil))
-                  (rs1 (poolreaderstate-with-waiters rs0 ws1)))
+           (let* ((ws1 (reader-expire-waiters ws0 now-ns nil)) (rs1 (poolreaderstate-with-waiters rs0 ws1)))
              (if (null ws1)
                (poolreaderstate-with-sync-pending rs1 nil)
-               (let* (((me (pid PoolReaderCmd)) (self))
-                      (have-tx (db/dbsnap-tx-id (poolreaderstate-snap rs1)))
+               (let* (((me (pid PoolReaderCmd)) (self)) (have-tx (db/dbsnap-tx-id (poolreaderstate-snap rs1)))
                       (sp (pool-try-send w (PWSyncReader (poolreaderstate-idx rs1) have-tx me))))
                  (poolreaderstate-with-sync-pending rs1 sp))))))
         ((and (not (poolreaderstate-behind rs0)) (null ss1) (__acr_rt_pid_alive w))
@@ -1181,8 +1020,7 @@
     (let ((tick-ms (if (null (poolreaderstate-streams rs)) 200 2)))
       (recv-match
         ((PRRead ref op rto dl-ns)
-         (let* ((rs1 (reader-on-read rs ref op rto dl-ns))
-                (ss0 (poolreaderstate-streams rs1))
+         (let* ((rs1 (reader-on-read rs ref op rto dl-ns)) (ss0 (poolreaderstate-streams rs1))
                 (rs2 (if (null ss0) rs1
                        (poolreaderstate-with-streams rs1 (reader-flush-streams ss0 (net/acr-monotonic-ns) nil)))))
            (pool-reader-loop rs2)))
@@ -1195,8 +1033,7 @@
         ((PRDeltaRange ds more) (pool-reader-loop (reader-on-delta-range rs ds more)))
         ((PRMarkBehind)
          (if (and (pairp (poolreaderstate-waiters rs)) (not (poolreaderstate-sync-pending rs)))
-           (let* (((me (pid PoolReaderCmd)) (self))
-                  (have-tx (db/dbsnap-tx-id (poolreaderstate-snap rs)))
+           (let* (((me (pid PoolReaderCmd)) (self)) (have-tx (db/dbsnap-tx-id (poolreaderstate-snap rs)))
                   (sp (pool-try-send (poolreaderstate-writer rs) (PWSyncReader (poolreaderstate-idx rs) have-tx me))))
              (pool-reader-loop (poolreaderstate-with-sync-pending (poolreaderstate-with-behind rs t) sp)))
            (pool-reader-loop (poolreaderstate-with-behind rs t))))
@@ -1248,44 +1085,37 @@
       (let ((q (car qs)))
         (push-bulk-pks (cdr qs) (fx- cnt 1) (fx+ pk 1) (cons (PGrpOk (poolqins-ref q) (poolqins-reply q) pk) acc)))))
 
+  ;; Construct a single-row staging error result tuple preserving tx, seqs, and ok-cnt.
+  (def- stage-err ((tx db/DbTxn) (seqs (map i64 i64)) (ok-cnt i64) (q PoolQIns) (msg str) (acc (list PoolGrpOut)))
+      -> (tuple db/DbTxn (map i64 i64) i64 (list PoolGrpOut))
+    (vec tx seqs ok-cnt (cons (PGrpErr (poolqins-ref q) (poolqins-reply q) msg) acc)))
+
   ;; Stage one single auto-PK insert validating the declared i64 PK column slot, arity, overflow, and PK collision.
   (def- writer-stage-one ((tx db/DbTxn) (q PoolQIns) (tid i64) (cur i64) (seqs (map i64 i64))
                           (ok-cnt i64) (acc (list PoolGrpOut)))
       -> (tuple db/DbTxn (map i64 i64) i64 (list PoolGrpOut))
     (if (fx>= cur (dt/DB-I61-MAX))
-      (vec tx seqs ok-cnt (cons (PGrpErr (poolqins-ref q) (poolqins-reply q) "data-pool: auto-pk sequence exhausted") acc))
+      (stage-err tx seqs ok-cnt q "data-pool: auto-pk sequence exhausted" acc)
       (let* ((pk (fx+ cur 1)) (snap (db/dbtxn-staging-snap tx)))
         (match (db/db-table-by-id snap tid)
-          ((res/Err e)
-           (vec tx seqs ok-cnt (cons (PGrpErr (poolqins-ref q) (poolqins-reply q) (dt/db-err-msg e)) acc)))
+          ((res/Err e) (stage-err tx seqs ok-cnt q (dt/db-err-msg e) acc))
           ((res/Ok td)
-           (let* ((sc (db/tabledata-schema td))
-                  (ncols (len (dt/tableschema-cols sc)))
-                  (pk-idx (db/db-schema-pk-col-idx sc))
-                  (vs (dt/dbrow-vals (poolqins-row q))))
+           (let* ((sc (db/tabledata-schema td)) (ncols (len (dt/tableschema-cols sc)))
+                  (pk-idx (db/db-schema-pk-col-idx sc)) (vs (dt/dbrow-vals (poolqins-row q))))
              (cond
                ((or (fx< pk-idx 0) (fx>= pk-idx ncols))
-                (vec tx seqs ok-cnt
-                  (cons (PGrpErr (poolqins-ref q) (poolqins-reply q)
-                          "data-pool: auto-pk requires declared i64 primary key column") acc)))
+                (stage-err tx seqs ok-cnt q "data-pool: auto-pk requires declared i64 primary key column" acc))
                ((not (fx= (len vs) ncols))
-                (vec tx seqs ok-cnt
-                  (cons (PGrpErr (poolqins-ref q) (poolqins-reply q)
-                          (cat "data-pool: row arity mismatch expected " (str ncols) " got " (str (len vs)))) acc)))
+                (stage-err tx seqs ok-cnt q (cat "data-pool: row arity mismatch expected " (str ncols) " got " (str (len vs))) acc))
                (t
                 (match (db/db-snap-get snap tid pk)
-                  ((res/Ok _)
-                   (vec tx seqs ok-cnt
-                     (cons (PGrpErr (poolqins-ref q) (poolqins-reply q)
-                             (cat "data-pool: auto-pk collision pk=" (str pk))) acc)))
+                  ((res/Ok _) (stage-err tx seqs ok-cnt q (cat "data-pool: auto-pk collision pk=" (str pk)) acc))
                   ((res/Err _)
-                   (let ((stamped (dt/make-dbrow pk (put vs pk-idx (dt/DbInt pk)))))
-                     (match (db/db-txn-put tx tid stamped)
-                       ((res/Err e)
-                        (vec tx seqs ok-cnt (cons (PGrpErr (poolqins-ref q) (poolqins-reply q) (dt/db-err-msg e)) acc)))
-                       ((res/Ok tx1)
-                        (vec tx1 (put seqs tid pk) (fx+ ok-cnt 1)
-                          (cons (PGrpOk (poolqins-ref q) (poolqins-reply q) pk) acc)))))))))))))))
+                   (match (db/db-txn-put tx tid (dt/make-dbrow pk (put vs pk-idx (dt/DbInt pk))))
+                     ((res/Err e) (stage-err tx seqs ok-cnt q (dt/db-err-msg e) acc))
+                     ((res/Ok tx1)
+                      (vec tx1 (put seqs tid pk) (fx+ ok-cnt 1)
+                        (cons (PGrpOk (poolqins-ref q) (poolqins-reply q) pk) acc))))))))))))))
 
   ;; Stage queued auto-PK inserts in FIFO order, preserving complete replay ops, declared PK slots, overflow, and collision checks.
   (def- writer-stage-group ((tx db/DbTxn) (qs (list PoolQIns)) (seqs (map i64 i64))
@@ -1300,8 +1130,7 @@
            (writer-stage-group tx (cdr qs) seqs ok-cnt
              (cons (PGrpErr (poolqins-ref q) (poolqins-reply q) "data-pool: auto-pk sequence exhausted") acc)))
           ((and (fx= (db/dbtxn-lease-id tx) 0) (db/db-unindexed-table-p snap tid))
-           (let* ((run (take-same-tid qs tid nil 0))
-                  (rows-b (at run 0)) (cnt-b (at run 1)) (rest (at run 2)))
+           (let* ((run (take-same-tid qs tid nil 0)) (rows-b (at run 0)) (cnt-b (at run 1)) (rest (at run 2)))
              (match (db/db-txn-stage-unindexed-auto-puts tx tid cur rows-b)
                ((res/Ok tup)
                 (writer-stage-group (at tup 0) rest (put seqs tid (at tup 1))
@@ -1320,10 +1149,7 @@
   (def- dlog-push ((cur (list PoolDelta)) (cur-tx i64) (cur-ops i64) (prev (list PoolDelta))
                    (txid i64) (lsn i64) (ops (list db/TxnOp)))
       -> (tuple (list PoolDelta) i64 i64 (list PoolDelta) bool)
-    (let* ((nops (len ops))
-           (d (make-pooldelta txid lsn ops nops))
-           (ntx (fx+ cur-tx 1))
-           (nops1 (fx+ cur-ops nops)))
+    (let* ((nops (len ops)) (d (make-pooldelta txid lsn ops nops)) (ntx (fx+ cur-tx 1)) (nops1 (fx+ cur-ops nops)))
       (if (and (fx>= cur-tx 1) (or (fx> ntx (POOL-DLOG-HALF-TX)) (fx> nops1 (POOL-DLOG-HALF-OPS))))
         (vec (list d) 1 nops cur t)
         (vec (cons d cur) ntx nops1 prev nil))))
@@ -1336,9 +1162,7 @@
       (let ((bit (fxshl 1 i)))
         (if (fx= (fxand bm bit) 0)
           (writer-push-rotation rs (fx+ i 1) n bm nm asc)
-          (let* ((r (at rs i))
-                 (alive (__acr_rt_pid_alive r))
-                 (ok (and alive (pool-try-send r (PRDeltaRange asc t))))
+          (let* ((r (at rs i)) (alive (__acr_rt_pid_alive r)) (ok (and alive (pool-try-send r (PRDeltaRange asc t))))
                  (nm1 (if (and alive (not ok)) (fxor nm bit) nm)))
             (writer-push-rotation rs (fx+ i 1) n bm nm1 asc))))))
 
@@ -1347,8 +1171,7 @@
                           (acc (list PoolDelta))) -> (? (list PoolDelta))
     (cond
       ((fx= want-tx have-tx) acc)
-      ((null seg)
-       (if (null next-seg) nil (dlog-collect-seg next-seg nil have-tx want-tx acc)))
+      ((null seg) (if (null next-seg) nil (dlog-collect-seg next-seg nil have-tx want-tx acc)))
       ((fx= (pooldelta-txid (car seg)) want-tx)
        (dlog-collect-seg (cdr seg) next-seg have-tx (fx- want-tx 1) (cons (car seg) acc)))
       (t nil)))
@@ -1356,8 +1179,7 @@
   ;; Catch up Reader idx from have-tx via a single coalesced PRDeltaRange message when covered, falling back to PRFullSnap.
   (def- writer-sync-reader ((ws PoolWriterState) (idx i64) (have-tx i64) (rpid (pid PoolReaderCmd))
                             (force-full bool) (reset-burst bool)) -> PoolWriterState (!actors !try)
-    (let* ((snap (db/dbengine-snap (poolwriterstate-eng ws)))
-           (cur-tx (db/dbsnap-tx-id snap))
+    (let* ((snap (db/dbengine-snap (poolwriterstate-eng ws))) (cur-tx (db/dbsnap-tx-id snap))
            (deltas (if (or force-full (fx>= have-tx cur-tx)) nil
                      (dlog-collect-seg (poolwriterstate-dlog-cur ws) (poolwriterstate-dlog-prev ws) have-tx cur-tx nil)))
            (ok (cond
@@ -1365,14 +1187,12 @@
                  ((fx>= have-tx cur-tx) (pool-try-send rpid (PRDelta cur-tx (db/dbsnap-lsn snap) nil nil)))
                  ((not (null deltas)) (pool-try-send rpid (PRDeltaRange deltas nil)))
                  (t (pool-try-send rpid (PRFullSnap snap)))))
-           (bit (fxshl 1 idx))
-           (clear (fxxor -1 bit))
+           (bit (fxshl 1 idx)) (clear (fxxor -1 bit))
            (bm1 (if ok (fxand (poolwriterstate-behind-mask ws) clear) (fxor (poolwriterstate-behind-mask ws) bit)))
            (nm1
              (cond
                (ok (fxand (poolwriterstate-notify-mask ws) clear))
-               ((__acr_rt_pid_alive rpid)
-                (fxor (poolwriterstate-notify-mask ws) bit))
+               ((__acr_rt_pid_alive rpid) (fxor (poolwriterstate-notify-mask ws) bit))
                (t (fxand (poolwriterstate-notify-mask ws) clear))))
            (ws1 (poolwriterstate-with-notify-mask
                   (poolwriterstate-with-behind-mask
@@ -1385,8 +1205,7 @@
       (let ((bit (fxshl 1 i)))
         (if (fx= (fxand nm bit) 0)
           (writer-retry-notify rs (fx+ i 1) n nm)
-          (let* ((r (at rs i))
-                 (done (or (not (__acr_rt_pid_alive r)) (pool-try-send r (PRMarkBehind)))))
+          (let* ((r (at rs i)) (done (or (not (__acr_rt_pid_alive r)) (pool-try-send r (PRMarkBehind)))))
             (writer-retry-notify rs (fx+ i 1) n (if done (fxand nm (fxxor -1 bit)) nm)))))))
 
   ;; Deliver PRMarkBehind to every currently caught-up Reader; records any failed live enqueue in notify-mask for retry.
@@ -1394,9 +1213,7 @@
     (if (fx>= i n) (cons bm nm)
       (let ((bit (fxshl 1 i)))
         (if (fx= (fxand bm bit) 0)
-          (let* ((r (at rs i))
-                 (alive (__acr_rt_pid_alive r))
-                 (ok (and alive (pool-try-send r (PRMarkBehind))))
+          (let* ((r (at rs i)) (alive (__acr_rt_pid_alive r)) (ok (and alive (pool-try-send r (PRMarkBehind))))
                  (nm1 (if (and alive (not ok)) (fxor nm bit) (fxand nm (fxxor -1 bit)))))
             (writer-mark-behind rs (fx+ i 1) n (fxor bm bit) nm1))
           (writer-mark-behind rs (fx+ i 1) n bm nm)))))
@@ -1407,10 +1224,8 @@
     (if (fx>= i n) (cons bm nm)
       (let ((bit (fxshl 1 i)))
         (if (fx= (fxand bm bit) 0)
-          (let* ((r (at rs i))
-                 (alive (__acr_rt_pid_alive r))
-                 (ok (and alive (pool-try-send r (PRDelta txid lsn ops nil))))
-                 (bm1 (if ok bm (fxor bm bit)))
+          (let* ((r (at rs i)) (alive (__acr_rt_pid_alive r))
+                 (ok (and alive (pool-try-send r (PRDelta txid lsn ops nil)))) (bm1 (if ok bm (fxor bm bit)))
                  (nm1 (if (and alive (not ok)) (fxor nm bit) nm)))
             (writer-push-deltas rs (fx+ i 1) n bm1 nm1 txid lsn ops))
           (writer-push-deltas rs (fx+ i 1) n bm nm txid lsn ops)))))
@@ -1419,31 +1234,23 @@
   ;; recording the delta in O(1) and retrying any previously failed Reader invalidation immediately.
   (def- writer-publish ((ws PoolWriterState) (eng1 db/DbEngine) (seqs1 (map i64 i64)) (ops (list db/TxnOp)))
       -> PoolWriterState (!io !actors !try)
-    (let* ((now-ms (fx/ (net/acr-monotonic-ns) 1000000))
-           (last (poolwriterstate-last-write-ms ws))
+    (let* ((now-ms (fx/ (net/acr-monotonic-ns) 1000000)) (last (poolwriterstate-last-write-ms ws))
            (hot (and (fx> last 0) (fx<= (fx- now-ms last) 50)))
-           (bc (if hot (fx+ (poolwriterstate-burst-count ws) 1) 1))
-           (nr (poolwriterstate-nreaders ws))
-           (rs (poolwriterstate-readers ws))
-           (bm0 (poolwriterstate-behind-mask ws))
-           (nm0 (writer-retry-notify rs 0 nr (poolwriterstate-notify-mask ws)))
-           (sn (db/dbengine-snap eng1))
-           (txid (db/dbsnap-tx-id sn))
-           (lsn (db/dbsnap-lsn sn))
+           (bc (if hot (fx+ (poolwriterstate-burst-count ws) 1) 1)) (nr (poolwriterstate-nreaders ws))
+           (rs (poolwriterstate-readers ws)) (bm0 (poolwriterstate-behind-mask ws))
+           (nm0 (writer-retry-notify rs 0 nr (poolwriterstate-notify-mask ws))) (sn (db/dbengine-snap eng1))
+           (txid (db/dbsnap-tx-id sn)) (lsn (db/dbsnap-lsn sn))
            (dl (dlog-push (poolwriterstate-dlog-cur ws) (poolwriterstate-dlog-cur-tx ws)
                  (poolwriterstate-dlog-cur-ops ws) (poolwriterstate-dlog-prev ws) txid lsn ops))
            (masks (if (and hot (fx>= bc 16) (fx<= nr 60))
                     (writer-mark-behind rs 0 nr bm0 nm0)
                     (writer-push-deltas rs 0 nr bm0 nm0 txid lsn ops)))
-           (bm1 (car masks))
-           (am0 (poolwriterstate-active-mask ws))
-           (push-mask (if (at dl 4) (fxand bm1 am0) 0))
+           (bm1 (car masks)) (am0 (poolwriterstate-active-mask ws)) (push-mask (if (at dl 4) (fxand bm1 am0) 0))
            (nm1 (if (not (fx= push-mask 0))
                   (writer-push-rotation rs 0 nr push-mask (cdr masks) (reverse (at dl 3)))
                   (cdr masks)))
            (am1 (if (at dl 4) (fxand am0 (fxxor -1 push-mask)) am0)))
-      (make-poolwriterstate eng1 seqs1 rs nr bc now-ms bm1 nm1 am1
-        (at dl 0) (at dl 1) (at dl 2) (at dl 3))))
+      (make-poolwriterstate eng1 seqs1 rs nr bc now-ms bm1 nm1 am1 (at dl 0) (at dl 1) (at dl 2) (at dl 3))))
 
   ;; Send per-request replies for a committed group of auto-PK inserts via non-raising pool-try-send.
   (def- send-pool-grp-outs ((outs (list PoolGrpOut))) -> bool (!actors !try)
@@ -1470,17 +1277,13 @@
                    (res/Err (dt/DbErrConflict "group-noop"))
                    (res/Ok (cons tx1 (vec seqs1 outs (reverse (db/dbtxn-ops tx1)))))))))
       ((res/Ok res-pair)
-       (let* ((eng1 (at res-pair 0))
-              (meta (at res-pair 1))
-              (ws1 (writer-publish ws eng1 (at meta 0) (at meta 2))))
+       (let* ((eng1 (at res-pair 0)) (meta (at res-pair 1)) (ws1 (writer-publish ws eng1 (at meta 0) (at meta 2))))
          (send-pool-grp-outs (at meta 1))
          ws1))
       ((res/Err e)
        (let* ((tx0 (db/db-txn-begin (db/dbengine-snap (poolwriterstate-eng ws)) 0 0))
               (st (writer-stage-group tx0 qs (poolwriterstate-seqs ws) 0 nil)))
-         (if (fx= (at st 2) 0)
-           (send-pool-grp-outs (at st 3))
-           (send-pool-grp-err qs (dt/db-err-msg e))))
+         (if (fx= (at st 2) 0) (send-pool-grp-outs (at st 3)) (send-pool-grp-err qs (dt/db-err-msg e))))
        ws)))
 
   ;; Build initial list of Reader PIDs from vector rs[i..n).
@@ -1509,16 +1312,12 @@
     (if (and (not (__acr_rt_pid_alive w)) (all-readers-dead-p rs 0 nr))
       t
       (let ((left (fx- dl-ms (fx/ (net/acr-monotonic-ns) 1000000))))
-        (if (fx<= left 0)
-          nil
-          (recv-match ((:after 1) (wait-pool-dead-loop w rs nr dl-ms)))))))
+        (if (fx<= left 0) nil (recv-match ((:after 1) (wait-pool-dead-loop w rs nr dl-ms)))))))
 
   ;; Reliably stop all live Readers by retrying PRStop while rejecting any client commands arriving during teardown.
   (def- writer-stop-all-loop ((rs (vec (pid PoolReaderCmd))) (nr i64) (pend (list (pid PoolReaderCmd)))
                               (await i64) (ref i64) (me (pid PoolReply)) (dl-ms i64)) -> bool (!io !actors !try)
-    (let* ((step (writer-try-stop-list pend ref me nil 0))
-           (pend1 (car step))
-           (await1 (fx+ await (cdr step))))
+    (let* ((step (writer-try-stop-list pend ref me nil 0)) (pend1 (car step)) (await1 (fx+ await (cdr step))))
       (cond
         ((and (null pend1) (fx<= await1 0)) t)
         ((all-readers-dead-p rs 0 nr) t)
@@ -1545,8 +1344,7 @@
                  ((PWSyncReader _ _ _) (writer-stop-all-loop rs nr pend1 await1 ref me dl-ms))
                  ((PWCheckTx _ _ _) (writer-stop-all-loop rs nr pend1 await1 ref me dl-ms))
                  ((PWNeedFullSnap _ _ _ _) (writer-stop-all-loop rs nr pend1 await1 ref me dl-ms))
-                 ((:after wait-ms)
-                  (writer-stop-all-loop rs nr pend1 await1 ref me dl-ms))))))))))
+                 ((:after wait-ms) (writer-stop-all-loop rs nr pend1 await1 ref me dl-ms))))))))))
 
   ;; Non-blockingly drain all queued requests sitting behind PWStop until empty (bounded by dl-ms) so callers fail fast.
   (def- writer-reject-queued ((dl-ms i64) (n i64)) -> bool (!io !actors !try)
@@ -1567,8 +1365,7 @@
     (match cmd
       ((PWInsertAuto ref tid row rto)
        (let* ((dr (writer-drain-inserts 127 (list (make-poolqins ref tid row rto))))
-              (ws1 (writer-exec-group ws (car dr)))
-              (nxt (cdr dr)))
+              (ws1 (writer-exec-group ws (car dr))) (nxt (cdr dr)))
          (if (null nxt) ws1 (pool-writer-step ws1 nxt))))
       ((PWPutRow ref tid row rto)
        (match (db/db-exec-txn (poolwriterstate-eng ws)
@@ -1589,19 +1386,14 @@
          ((res/Ok r) (pool-try-send rto (PRepRow ref r)))
          ((res/Err _) (pool-try-send rto (PRepRow ref nil))))
        ws)
-      ((PWSyncReader idx have-tx rpid)
-       (writer-sync-reader ws idx have-tx rpid nil t))
+      ((PWSyncReader idx have-tx rpid) (writer-sync-reader ws idx have-tx rpid nil t))
       ((PWCheckTx idx have-tx rpid)
        (let ((cur-tx (db/dbsnap-tx-id (db/dbengine-snap (poolwriterstate-eng ws)))))
          (if (fx< have-tx cur-tx) (writer-sync-reader ws idx have-tx rpid nil nil) ws)))
-      ((PWNeedFullSnap idx have-tx rpid force-full)
-       (writer-sync-reader ws idx have-tx rpid force-full nil))
+      ((PWNeedFullSnap idx have-tx rpid force-full) (writer-sync-reader ws idx have-tx rpid force-full nil))
       ((PWStop ref rto)
-       (let* ((stop-dl (fx+ (fx/ (net/acr-monotonic-ns) 1000000) 4000))
-              (_ (writer-reject-queued stop-dl 0))
-              (sref (pool-fresh-ref))
-              ((me (pid PoolReply)) (self))
-              (rs (poolwriterstate-readers ws))
+       (let* ((stop-dl (fx+ (fx/ (net/acr-monotonic-ns) 1000000) 4000)) (_ (writer-reject-queued stop-dl 0))
+              (sref (pool-fresh-ref)) ((me (pid PoolReply)) (self)) (rs (poolwriterstate-readers ws))
               (nr (poolwriterstate-nreaders ws))
               (ok (writer-stop-all-loop rs nr (reader-vec->list rs 0 nr nil) 0 sref me stop-dl)))
          (writer-reject-queued stop-dl 0)
@@ -1611,14 +1403,9 @@
   ;; Writer actor event loop: zero idle wakeups when notify-mask == 0; retries failed invalidations every 10 ms otherwise.
   (def- pool-writer-loop ((ws PoolWriterState)) -> bool (!io !actors !try)
     (if (fx= (poolwriterstate-notify-mask ws) 0)
+      (recv-match (cmd (let ((ws1 (pool-writer-step ws cmd))) (if (null ws1) t (pool-writer-loop ws1)))))
       (recv-match
-        (cmd
-         (let ((ws1 (pool-writer-step ws cmd)))
-           (if (null ws1) t (pool-writer-loop ws1)))))
-      (recv-match
-        (cmd
-         (let ((ws1 (pool-writer-step ws cmd)))
-           (if (null ws1) t (pool-writer-loop ws1))))
+        (cmd (let ((ws1 (pool-writer-step ws cmd))) (if (null ws1) t (pool-writer-loop ws1))))
         ((:after 10)
          (let ((nm1 (writer-retry-notify (poolwriterstate-readers ws) 0 (poolwriterstate-nreaders ws)
                       (poolwriterstate-notify-mask ws))))
@@ -1637,14 +1424,11 @@
   ;; Start a replicated MVCC DataPool with 1 serialized Writer and clamped n-readers (1..16) cached Readers.
   ;; Uses a correlated bounded startup handshake and tears down spawned actors if acknowledgement or startup fails.
   (def data-pool-start ((eng db/DbEngine) (n-readers i64)) -> DataPool (!io !actors !try)
-    (let* ((nr (cond ((fx< n-readers 1) 1) ((fx> n-readers 16) 16) (t n-readers)))
-           (snap (db/dbengine-snap eng))
-           (sref (pool-fresh-ref))
-           ((me (pid PoolStartAck)) (self))
+    (let* ((nr (cond ((fx< n-readers 1) 1) ((fx> n-readers 16) 16) (t n-readers))) (snap (db/dbengine-snap eng))
+           (sref (pool-fresh-ref)) ((me (pid PoolStartAck)) (self))
            ((wpid (pid PoolWriterCmd))
             (spawn (lambda () -> bool
-                     (let* (((wself (pid PoolWriterCmd)) (self))
-                            (rs (pool-spawn-readers 0 nr wself snap nil)))
+                     (let* (((wself (pid PoolWriterCmd)) (self)) (rs (pool-spawn-readers 0 nr wself snap nil)))
                        (if (pool-try-send me (make-poolstartack sref rs))
                          (pool-writer-loop (make-poolwriterstate eng (map) rs nr 0 0 0 0 0 nil 0 0 nil))
                          (let (((wrep (pid PoolReply)) (self)))
@@ -1678,15 +1462,11 @@
 
   ;; Cleanly stop the Writer and all live Reader actors in pool; returns t ONLY once Writer and every Reader have exited.
   (def data-pool-stop ((pool DataPool)) -> bool (!io !actors !try)
-    (let ((w (datapool-writer pool))
-          (rs (datapool-readers pool))
-          (nr (datapool-nreaders pool))
+    (let ((w (datapool-writer pool)) (rs (datapool-readers pool)) (nr (datapool-nreaders pool))
           (dl-ms (fx+ (fx/ (net/acr-monotonic-ns) 1000000) 5000)))
       (if (not (__acr_rt_pid_alive w))
         (wait-pool-dead-loop w rs nr dl-ms)
-        (let ((ref (pool-fresh-ref))
-              ((me (pid PoolReply)) (self)))
-          (pool-stop-send-loop w rs nr ref me dl-ms)))))
+        (let ((ref (pool-fresh-ref)) ((me (pid PoolReply)) (self))) (pool-stop-send-loop w rs nr ref me dl-ms)))))
 
   ;; Circularly enqueue msg onto the first live Reader with available mailbox capacity; returns the Reader PID or nil.
   (def- pool-send-live-reader-loop ((rs (vec (pid PoolReaderCmd))) (start i64) (i i64) (n i64) (msg PoolReaderCmd))
@@ -1699,9 +1479,7 @@
 
   ;; Enqueue one PoolReaderCmd evenly across live Readers, failing over past exited or mailbox-full Readers.
   (def- pool-send-reader ((pool DataPool) (msg PoolReaderCmd)) -> (? (pid PoolReaderCmd)) (!io !actors !try)
-    (let* ((t0 (net/acr-monotonic-ns))
-           (h (fxxor (fxshr t0 10) (fxxor (fxshr t0 6) t0)))
-           (n (datapool-nreaders pool)))
+    (let* ((t0 (net/acr-monotonic-ns)) (h (fxxor (fxshr t0 10) (fxxor (fxshr t0 6) t0))) (n (datapool-nreaders pool)))
       (pool-send-live-reader-loop (datapool-readers pool) (fxmod (fxand h 1048575) n) 0 n msg)))
 
   ;; Collect one correlated stream of PRepChunk messages in index order; replies with PRStreamAck only when need-ack=t.
@@ -1719,47 +1497,36 @@
                      (and (fx>= total 0) (not (fx= tot total))))
                (res/Err "data-pool: malformed chunk sequence")
                (let ((nxt (fx+ expect-idx 1)))
-                 (if (and need-ack (or (fx< nxt tot) more-streams))
-                   (pool-try-send rpid (PRStreamAck ref))
-                   nil)
+                 (if (and need-ack (or (fx< nxt tot) more-streams)) (pool-try-send rpid (PRStreamAck ref)) nil)
                  (pool-recv-stream rpid ref sid nxt tot (cons data acc) dl-ms more-streams))))
             ((PRepErr r msg) :when (fx= r ref) (res/Err msg))
             ((:after left) (res/Err "data-pool: read timeout")))))))
 
-  ;; Execute a cached PK range scan returning whole-row kind-2 RowPack chunks with event-driven backpressure.
-  (def data-pool-pk-scan-chunks ((pool DataPool) (tid i64) (lo-pk i64) (hi-pk i64) (limit i64))
-      -> (res/Result (list str) str) (!io !actors !try)
-    (let* ((ref (pool-fresh-ref))
-           ((me (pid PoolReply)) (self))
-           (now-ns (net/acr-monotonic-ns))
-           (dl-ns (fx+ now-ns 5000000000))
-           (rpid (pool-send-reader pool (PRRead ref (OpPkScan tid lo-pk hi-pk limit) me dl-ns))))
+  ;; Execute a single-stream read op on a live Reader with 5 s timeout and event-driven backpressure.
+  (def- pool-read-stream ((pool DataPool) (op PoolReadOp)) -> (res/Result (list str) str) (!io !actors !try)
+    (let* ((ref (pool-fresh-ref)) ((me (pid PoolReply)) (self)) (now-ns (net/acr-monotonic-ns))
+           (rpid (pool-send-reader pool (PRRead ref op me (fx+ now-ns 5000000000)))))
       (if (null rpid)
         (res/Err "data-pool: readers busy or stopped")
         (pool-recv-stream rpid ref 0 0 -1 nil (fx+ (fx/ now-ns 1000000) 5000) nil))))
 
+  ;; Execute a cached PK range scan returning whole-row kind-2 RowPack chunks with event-driven backpressure.
+  (def data-pool-pk-scan-chunks ((pool DataPool) (tid i64) (lo-pk i64) (hi-pk i64) (limit i64))
+      -> (res/Result (list str) str) (!io !actors !try)
+    (pool-read-stream pool (OpPkScan tid lo-pk hi-pk limit)))
+
   ;; Execute a cached single-scan dense FK preload returning whole-group kind-4 RowPack chunks.
   (def data-pool-preload-fk-chunks ((pool DataPool) (ctid i64) (fk-spec str) (pks (list i64)) (limit i64))
       -> (res/Result (list str) str) (!io !actors !try)
-    (let* ((ref (pool-fresh-ref))
-           ((me (pid PoolReply)) (self))
-           (now-ns (net/acr-monotonic-ns))
-           (dl-ns (fx+ now-ns 5000000000))
-           (rpid (pool-send-reader pool (PRRead ref (OpPreloadFk ctid fk-spec pks limit) me dl-ns))))
-      (if (null rpid)
-        (res/Err "data-pool: readers busy or stopped")
-        (pool-recv-stream rpid ref 0 0 -1 nil (fx+ (fx/ now-ns 1000000) 5000) nil))))
+    (pool-read-stream pool (OpPreloadFk ctid fk-spec pks limit)))
 
   ;; Execute a cached PK range scan + dense FK preload in ONE actor roundtrip on ONE consistent MVCC snapshot.
   (def data-pool-pk-scan-with-fk-chunks ((pool DataPool) (tid i64) (lo-pk i64) (hi-pk i64) (limit i64)
                                          (ctid i64) (fk-spec str) (fk-limit i64))
       -> (res/Result (pair (list str) (list str)) str) (!io !actors !try)
-    (let* ((ref (pool-fresh-ref))
-           ((me (pid PoolReply)) (self))
-           (now-ns (net/acr-monotonic-ns))
-           (dl-ns (fx+ now-ns 5000000000))
-           (dl-ms (fx+ (fx/ now-ns 1000000) 5000))
-           (rpid (pool-send-reader pool (PRRead ref (OpPkScanFk tid lo-pk hi-pk limit ctid fk-spec fk-limit) me dl-ns))))
+    (let* ((ref (pool-fresh-ref)) ((me (pid PoolReply)) (self))
+           (now-ns (net/acr-monotonic-ns)) (dl-ms (fx+ (fx/ now-ns 1000000) 5000))
+           (rpid (pool-send-reader pool (PRRead ref (OpPkScanFk tid lo-pk hi-pk limit ctid fk-spec fk-limit) me (fx+ now-ns 5000000000)))))
       (if (null rpid)
         (res/Err "data-pool: readers busy or stopped")
         (match (pool-recv-stream rpid ref 0 0 -1 nil dl-ms t)
@@ -1771,41 +1538,39 @@
 
   ;; Point-read one row by primary key (authoritative=t reads directly from Writer for read-your-writes).
   (def data-pool-get-row ((pool DataPool) (tid i64) (pk i64) (authoritative bool)) -> (res/Result (? dt/DbRow) str) (!io !actors !try)
-    (let* ((ref (pool-fresh-ref))
-           ((me (pid PoolReply)) (self)))
-      (cond
-        (authoritative
-         (let ((w (datapool-writer pool)))
-           (if (not (and (__acr_rt_pid_alive w) (pool-try-send w (PWGetRow ref tid pk me))))
-             (res/Err "data-pool: writer busy or stopped")
-             (recv-match
-               ((PRepRow r row) :when (fx= r ref) (res/Ok row))
-               ((PRepErr r msg) :when (fx= r ref) (res/Err msg))
-               ((:after 5000) (res/Err "data-pool: get timeout"))))))
-        ((null (pool-send-reader pool (PRRead ref (OpGetRow tid pk) me (fx+ (net/acr-monotonic-ns) 5000000000))))
-         (res/Err "data-pool: readers busy or stopped"))
-        (t
-         (recv-match
-           ((PRepRow r row) :when (fx= r ref) (res/Ok row))
-           ((PRepErr r msg) :when (fx= r ref) (res/Err msg))
-           ((:after 5000) (res/Err "data-pool: get timeout")))))))
+    (let* ((ref (pool-fresh-ref)) ((me (pid PoolReply)) (self))
+           (err
+             (cond
+               (authoritative
+                (let ((w (datapool-writer pool)))
+                  (if (and (__acr_rt_pid_alive w) (pool-try-send w (PWGetRow ref tid pk me))) nil "data-pool: writer busy or stopped")))
+               ((null (pool-send-reader pool (PRRead ref (OpGetRow tid pk) me (fx+ (net/acr-monotonic-ns) 5000000000))))
+                "data-pool: readers busy or stopped")
+               (t nil))))
+      (if (not (null err))
+        (res/Err err)
+        (recv-match
+          ((PRepRow r row) :when (fx= r ref) (res/Ok row))
+          ((PRepErr r msg) :when (fx= r ref) (res/Err msg))
+          ((:after 5000) (res/Err "data-pool: get timeout"))))))
+
+  ;; Send one serialized Writer command expecting a PRepInt PK reply within 5 s.
+  (def- pool-writer-int-rpc ((pool DataPool) (mk (fn (i64 (pid PoolReply)) PoolWriterCmd !pure)) (tmo-err str))
+      -> (res/Result i64 str) (!io !actors !try)
+    (let ((w (datapool-writer pool)) (ref (pool-fresh-ref)) ((me (pid PoolReply)) (self)))
+      (if (not (and (__acr_rt_pid_alive w) (pool-try-send w (funcall mk ref me))))
+        (res/Err "data-pool: writer busy or stopped")
+        (recv-match
+          ((PRepInt r pk) :when (fx= r ref) (res/Ok pk))
+          ((PRepErr r msg) :when (fx= r ref) (res/Err msg))
+          ((:after 5000) (res/Err tmo-err))))))
 
   ;; Insert one row with an auto-allocated monotonic PK via FIFO group commit and O(1) double-buffered delta-log sync.
   (def data-pool-insert-auto ((pool DataPool) (tid i64) (row dt/DbRow)) -> (res/Result i64 str) (!io !actors !try)
-    (let ((w (datapool-writer pool)) (ref (pool-fresh-ref)) ((me (pid PoolReply)) (self)))
-      (if (not (and (__acr_rt_pid_alive w) (pool-try-send w (PWInsertAuto ref tid row me))))
-        (res/Err "data-pool: writer busy or stopped")
-        (recv-match
-          ((PRepInt r pk) :when (fx= r ref) (res/Ok pk))
-          ((PRepErr r msg) :when (fx= r ref) (res/Err msg))
-          ((:after 5000) (res/Err "data-pool: insert timeout"))))))
+    (pool-writer-int-rpc pool (lambda ((ref i64) (me (pid PoolReply))) -> PoolWriterCmd (PWInsertAuto ref tid row me))
+      "data-pool: insert timeout"))
 
   ;; Put one row with an explicit PK through the serialized Writer actor.
   (def data-pool-put-row ((pool DataPool) (tid i64) (row dt/DbRow)) -> (res/Result i64 str) (!io !actors !try)
-    (let ((w (datapool-writer pool)) (ref (pool-fresh-ref)) ((me (pid PoolReply)) (self)))
-      (if (not (and (__acr_rt_pid_alive w) (pool-try-send w (PWPutRow ref tid row me))))
-        (res/Err "data-pool: writer busy or stopped")
-        (recv-match
-          ((PRepInt r pk) :when (fx= r ref) (res/Ok pk))
-          ((PRepErr r msg) :when (fx= r ref) (res/Err msg))
-          ((:after 5000) (res/Err "data-pool: put timeout")))))))
+    (pool-writer-int-rpc pool (lambda ((ref i64) (me (pid PoolReply))) -> PoolWriterCmd (PWPutRow ref tid row me))
+      "data-pool: put timeout")))
