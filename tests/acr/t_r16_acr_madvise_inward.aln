@@ -156,11 +156,85 @@
        (if (and (pairp q) (eq (car q) 'quote) (pairp (cdr q))) (car (cdr q)) nil)))
     (t (load-stmpl-list (cdr forms)))))
 
-;; Populate a symbol -> (keys body) map from `stmpl` entries.
+;; Populate a symbol -> (keys body) map from `stmpl` entries plus the 10 ACR `@*` shorthands from `xa-acr-rt-core-rewrite`.
 (def- stmpl-to-map ((xs (list any)) (m (map any any))) -> (map any any)
-  (if (null xs) m
+  (if (null xs)
+    m
     (let ((e (car xs)))
       (stmpl-to-map (cdr xs) (if (pairp e) (put m (car e) (cdr e)) m)))))
+
+;; Count `(def- xa-acr-rt-core-rewrite ...)` top-level definitions in `forms`.
+(def- count-rewrite-defs ((forms (list any)) (acc i64)) -> i64
+  (cond
+    ((null forms) acc)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'def-) (pairp (cdr (car forms)))
+          (eq (car (cdr (car forms))) 'xa-acr-rt-core-rewrite))
+     (count-rewrite-defs (cdr forms) (fx+ acc 1)))
+    (t (count-rewrite-defs (cdr forms) acc))))
+
+;; True when `x` is the exact quoted `@*` table literal `'((@l 2 . ...) ...)` inside `xa-acr-rt-core-rewrite`.
+(def- rewrite-table-quote-p ((x any)) -> bool
+  (and (pairp x) (eq (car x) 'quote) (pairp (cdr x)) (pairp (car (cdr x)))
+       (pairp (car (car (cdr x)))) (eq (car (car (car (cdr x)))) '@l)))
+
+;; Count quoted `'((@l ...) ...)` literals inside `x` (recursing into children even on a match so nested matches are counted).
+(def- count-rewrite-quotes ((x any) (acc i64)) -> i64
+  (if (not (pairp x))
+    acc
+    (let ((acc1 (if (rewrite-table-quote-p x) (fx+ acc 1) acc)))
+      (count-rewrite-quotes (cdr x) (count-rewrite-quotes (car x) acc1)))))
+
+;; Extract the quoted `'((@l 2 . ...) ...)` shorthand table directly from `(def- xa-acr-rt-core-rewrite ...)` in `x`.
+(def- find-rewrite-table ((x any)) -> (list any)
+  (cond
+    ((not (pairp x)) nil)
+    ((rewrite-table-quote-p x) (car (cdr x)))
+    (t (let ((hd (find-rewrite-table (car x)))) (if (null hd) (find-rewrite-table (cdr x)) hd)))))
+
+;; Locate the `(def- xa-acr-rt-core-rewrite ...)` top-level form in `forms`, or nil.
+(def- find-rewrite-def ((forms (list any))) -> any
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'def-) (pairp (cdr (car forms)))
+          (eq (car (cdr (car forms))) 'xa-acr-rt-core-rewrite))
+     (car forms))
+    (t (find-rewrite-def (cdr forms)))))
+
+;; First `n` elements of `xs` (used to slice `'(_A_ _B_ _C_)` to an `@*` entry's declared arity).
+(def- take-keys ((xs (list any)) (n i64) (acc (list any))) -> (list any)
+  (cond
+    ((fx<= n 0) (reverse acc))
+    ((null xs) (error "t_r16_acr_madvise_inward FAIL: @* arity exceeds 3"))
+    (t (take-keys (cdr xs) (fx- n 1) (cons (car xs) acc)))))
+
+;; Add unique `(op arity . tmpl)` entries from `xa-acr-rt-core-rewrite` into `m` as `op -> (keys tmpl)`.
+(def- add-rewrite-table ((xs (list any)) (m (map any any))) -> (map any any)
+  (if (null xs)
+    m
+    (let* ((e (car xs))
+           (op (car e))
+           (arity (car (cdr e)))
+           (tmpl (cdr (cdr e))))
+      (if (or (not (and (symbolp op) (numberp arity) (fx>= arity 1) (fx<= arity 3))) (has m op))
+        (error "t_r16_acr_madvise_inward FAIL: malformed or duplicate @* rewrite entry")
+        (add-rewrite-table (cdr xs) (put m op (list (take-keys '(_A_ _B_ _C_) arity nil) tmpl)))))))
+
+;; Replace only the quoted `'((@l 2 . ...) ...)` table inside `x` with `nil`, preserving the rest of
+;; `xa-acr-rt-core-rewrite` so any routines, strings, or calls inside it remain fully expanded and audited.
+(def- strip-rewrite-table ((x any)) -> any
+  (cond
+    ((not (pairp x)) x)
+    ((rewrite-table-quote-p x) nil)
+    (t (cons (strip-rewrite-table (car x)) (strip-rewrite-table (cdr x))))))
+
+;; Strip only the quoted `@*` table from the single `xa-acr-rt-core-rewrite` form in `xs`.
+(def- sanitize-rewrite-def ((xs (list any)) (acc (list any))) -> (list any)
+  (cond
+    ((null xs) (reverse acc))
+    ((and (pairp (car xs)) (eq (car (car xs)) 'def-) (pairp (cdr (car xs)))
+          (eq (car (cdr (car xs))) 'xa-acr-rt-core-rewrite))
+     (sanitize-rewrite-def (cdr xs) (cons (strip-rewrite-table (car xs)) acc)))
+    (t (sanitize-rewrite-def (cdr xs) (cons (car xs) acc)))))
 
 ;; Zip parameter symbols and argument forms into an alist, failing closed on arity mismatch.
 (def- x-zip ((ks (list any)) (vs (list any)) (acc (list any))) -> (list any)
@@ -202,18 +276,24 @@
     ((null (cdr xs)) (error "t_r16_acr_madvise_inward FAIL: odd $x10 set! count"))
     (t (x-exp-sets (cdr (cdr xs)) (cons (list 'set! (car xs) (car (cdr xs))) acc) tail))))
 
-;; True when any list inside `x` still begins with an unexpanded `$x*` shorthand symbol.
-(def- has-unexpanded-x-p ((x any)) -> bool
+;; True when any list inside `x` still begins with an unexpanded `$x*`, `@*` (including bare `@`), or `smap` shorthand.
+(def- has-unexpanded-x-p ((x any) (smap (map any any))) -> bool
   (cond
     ((not (pairp x)) nil)
-    ((and (symbolp (car x)) (let ((s (str (car x)))) (and (fx>= (len s) 2) (fx= (byte s 0) 36) (fx= (byte s 1) 120)))) t)
-    (t (or (has-unexpanded-x-p (car x)) (has-unexpanded-x-p (cdr x))))))
+    ((and (symbolp (car x))
+          (or (let ((s (str (car x))))
+                (or (and (fx>= (len s) 2) (fx= (byte s 0) 36) (fx= (byte s 1) 120))
+                    (and (fx>= (len s) 1) (fx= (byte s 0) 64))))
+              (has smap (car x))))
+     t)
+    (t (or (has-unexpanded-x-p (car x) smap) (has-unexpanded-x-p (cdr x) smap)))))
 
 ;; Reverse `xs` onto dotted/proper `tail` (preserves improper pairs like `("acr_slice_budget" . 2000)`).
 (def- rev-dotted ((xs (list any)) (tail any)) -> any
   (if (null xs) tail (rev-dotted (cdr xs) (cons (car xs) tail))))
 
-;; Expand Alien-S `$x*` shorthands (matching `xa-air-rt-w1n-walk`) so Phase 1 checks canonical expanded IR.
+;; Expand `(xa-std-parse-lisp "<str>")` routine strings plus Alien-S `$x*` and ACR `@*` shorthands (matching
+;; `xa-air-rt-w1n-walk` + `xa-acr-rt-core-expand`) so Phase 1 checks canonical expanded IR.
 (def- expand-x-list ((pend any) (done (list any)) (stk (list any)) (smap (map any any))) -> any
   (if (not (pairp pend))
     (let ((res (rev-dotted done pend)))
@@ -224,6 +304,8 @@
       (if (pairp el)
         (let ((hd (car el)) (args (cdr el)))
           (cond
+            ((and (eq hd 'xa-std-parse-lisp) (pairp args) (null (cdr args)) (stringp (car args)))
+             (expand-x-list (parse-lisp (car args)) nil (cons (cons rest done) stk) smap))
             ((eq hd '$x2) (expand-x-list (x-exp-i64-binds args nil rest) done stk smap))
             ((eq hd '$x3) (expand-x-list (x-exp-stores (car args) (cdr args) nil rest) done stk smap))
             ((eq hd '$x7) (expand-x-list (x-exp-params args nil rest) done stk smap))
@@ -246,12 +328,25 @@
 (def- phase1-source () -> bool (!io !fs-ro)
   (let* ((stmpl (load-stmpl-list (parse-lisp (read-file "src/xa_air_rt_w1_num.aln"))))
          (_ok-st (assert-ok "loaded xa-air-rt-w1n-stmpl-1 from src/xa_air_rt_w1_num.aln" (not (null stmpl))))
-         (smap (stmpl-to-map stmpl (map)))
-         (_ok-dot (assert-ok "expand-x-list preserves dotted/improper pairs while expanding $x*"
-                    (equal (expand-x-list (list (cons "k" 2000) (cons "a" (cons "b" 1)) (list '$x7 'z)) nil nil smap)
-                           (list (cons "k" 2000) (cons "a" (cons "b" 1)) (list 'z 'i64)))))
-         (whole (expand-x-list (runtime-forms (runtime-files) nil) nil nil smap))
-         (_ok-ex (assert-ok "all $x* shorthands expanded in ACR runtime sources" (not (has-unexpanded-x-p whole))))
+         (raw-forms (runtime-forms (runtime-files) nil))
+         (rw-cnt (count-rewrite-defs raw-forms 0))
+         (rw-def (find-rewrite-def raw-forms))
+         (rw-qcnt (if (null rw-def) 0 (count-rewrite-quotes rw-def 0)))
+         (rw-tbl (if (null rw-def) nil (find-rewrite-table rw-def)))
+         (_ok-rw (assert-ok "loaded unique @* rewrite table from single xa-acr-rt-core-rewrite definition (1 matching quote)"
+                   (and (fx= rw-cnt 1) (fx= rw-qcnt 1) (fx>= (len rw-tbl) 10))))
+         (smap (add-rewrite-table rw-tbl (stmpl-to-map stmpl (map))))
+         (_ok-dot (assert-ok "expand-x-list preserves dotted/improper pairs, expands $x*/@*/parse-lisp, and rejects unknown/bare @"
+                    (and (equal (expand-x-list
+                                  (list (cons "k" 2000) (cons "a" (cons "b" 1)) (list '$x7 'z)
+                                        (list 'xa-std-parse-lisp "(@gl \"x\")")) nil nil smap)
+                                (list (cons "k" 2000) (cons "a" (cons "b" 1)) (list 'z 'i64)
+                                      (list '(load i64 (i64->ptr (sym-addr "x")) 0))))
+                         (has-unexpanded-x-p '(@typo 1) smap)
+                         (has-unexpanded-x-p '(@ 1) smap)
+                         (fx= (count-rewrite-quotes '(quote ((@l 2 . (quote ((@l 2 . 1)))))) 0) 2))))
+         (whole (expand-x-list (sanitize-rewrite-def raw-forms nil) nil nil smap))
+         (_ok-ex (assert-ok "all $x* and @* shorthands expanded in ACR runtime sources" (not (has-unexpanded-x-p whole smap))))
          (rs (reverse (routines-in whole nil)))
          (pages (body-of rs "rt_acr_madvise_pages"))
          (inward (body-of rs "rt_acr_madvise_inward"))
