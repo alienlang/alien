@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/check_perf_guard.aln -- Alien Perf-Guard v3.0 CLI entrypoint and orchestrator.
 ;;;
-;;; Modularized across tools/scripts/perf_guard/{catalog,formats,measure,verdict,report,selftest}.aln.
+;;; Modularized across tools/scripts/perf_guard/{catalog,formats,bloat,measure,verdict,report,selftest}.aln.
 ;;; Usage:
 ;;;   ./build/alien-run --lib-dir lib tools/scripts/check_perf_guard.aln [--quick | --full [--heavy]]
 ;;;     [--stage2-solo] [--ratchet] [--budgets <path>] [--json-out <path>] [--baseline <report.json>]
@@ -17,6 +17,7 @@
 (import sjson :as js)
 (import perf_guard.catalog :as pgc)
 (import perf_guard.formats :as pgf)
+(import perf_guard.bloat :as pgb)
 (import perf_guard.measure :as pgm)
 (import perf_guard.verdict :as pgv)
 (import perf_guard.report :as pgr)
@@ -901,6 +902,13 @@
      (sel-codec-pairs cfg cids (cdr ts) (cons (vec (at (car ts) 1) (out1 cfg (at (car ts) 0))) acc)))
     (t (sel-codec-pairs cfg cids (cdr ts) acc))))
 
+;; Adds each metric id -> int sample present in map bm into samples map sm.
+(def- add-bloat-samples ((ks (list str)) (bm any) (sm any)) -> any
+  (if (null ks)
+    sm
+    (let ((v (get bm (car ks))))
+      (add-bloat-samples (cdr ks) bm (if (fixnump v) (pgm/add-sample sm (car ks) v) sm)))))
+
 ;; Absorbs all size, format breakdown, and zero-tolerance invariant metrics.
 (def- absorb-sizes-and-invariants ((cfg any) (st any)) -> any (!io !fs-ro !exec !try)
   (let* ((cids (pgc/compile-ids (get cfg "compiles")))
@@ -908,12 +916,17 @@
          (src-loc (at fc 0))
          (lib-loc (at fc 3))
          (fc-errs (at fc 7))
+         (tools-loc (at fc 8))
+         (lib-recs (at fc 9))
+         (rb (pgb/collect-repo-bloat (get cfg "root") tools-loc lib-recs))
          (rt-tb (pgf/rt-templates-bytes (get cfg "root")))
          (sm00 (pgm/add-sample (get st "samples") "size.compiler.bytes" (sh/file-size (get cfg "compiler"))))
          (sm0a (if (fx> src-loc 0) (pgm/add-sample sm00 "size.src.loc" src-loc) sm00))
          (sm0b (if (fx> lib-loc 0) (pgm/add-sample sm0a "size.lib.loc" lib-loc) sm0a))
-         (sm0 (if (fx> rt-tb 0) (pgm/add-sample sm0b "size.rt_templates.bytes" rt-tb) sm0b))
-         (st00 (add-errs (put st "samples" sm0) fc-errs))
+         (sm0c (if (fx> rt-tb 0) (pgm/add-sample sm0b "size.rt_templates.bytes" rt-tb) sm0b))
+         (sm0 (add-bloat-samples (append (pgc/repo-bloat-size-ids) (list "info.ext_ml.loc" "info.ext_ml.bytes"))
+                                 (at rb 0) sm0c))
+         (st00 (add-errs (put st "samples" sm0) (append fc-errs (at rb 1))))
          (st0a (if (or (fx> src-loc 0) (fx< src-loc 0)) st00 (pgm/add-err st00 "size.src.loc: no src/*.aln files found")))
          (st0b (if (or (fx> lib-loc 0) (fx< lib-loc 0)) st0a (pgm/add-err st0a "size.lib.loc: no lib/*.aln files found")))
          (st0 (if (fx> rt-tb 0)
