@@ -1,0 +1,111 @@
+;;; vlm_ffi.aln -- Native Pure-Alien Scalar c-ptr FFI Bindings to libalien_vlm_cuda.so
+;;; Crosses all opaque engine handles, VlmSeqHandle*, and const VlmBufSpan* strictly by scalar c-ptr.
+
+(module vlm_ffi
+  (export ffi-alloc-buf
+          ffi-free-buf
+          ffi-smart-resize-h
+          ffi-smart-resize-w
+          ffi-query-caps
+          ffi-engine-create
+          ffi-engine-destroy
+          ffi-load-model-dir
+          ffi-seq-alloc
+          ffi-seq-free
+          ffi-encode-images
+          ffi-prefill
+          ffi-decode)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-vlm-smart-resize "vlm_smart_resize"
+    ((h-in u32) (w-in u32) (min-px u32) (max-px u32) (h-out c-ptr) (w-out c-ptr)) -> i32)
+  (extern-c c-vlm-query-caps "vlm_query_device_caps"
+    ((dev-id i32) (out-caps c-ptr) (err c-ptr)) -> i32)
+  (extern-c c-vlm-engine-create "vlm_engine_create"
+    ((dev-id i32) (cfg c-ptr) (expected-plan c-ptr) (out-eng c-ptr) (err c-ptr)) -> i32)
+  (extern-c c-vlm-engine-destroy "vlm_engine_destroy"
+    ((eng c-ptr)) -> void)
+  (extern-c c-vlm-load-model-dir "vlm_engine_load_model_dir"
+    ((eng c-ptr) (model-dir c-str) (err c-ptr)) -> i32)
+  (extern-c c-vlm-seq-alloc "vlm_seq_alloc"
+    ((eng c-ptr) (max-slots u32) (rng-seed u64) (out-handle c-ptr) (err c-ptr)) -> i32)
+  (extern-c c-vlm-seq-free "vlm_seq_free"
+    ((eng c-ptr) (handle c-ptr) (err c-ptr)) -> i32)
+  (extern-c c-vlm-encode-images "vlm_engine_encode_images"
+    ((eng c-ptr) (req c-ptr) (out-manifest c-ptr) (err c-ptr)) -> i32)
+  (extern-c c-vlm-prefill "vlm_engine_prefill"
+    ((eng c-ptr) (req c-ptr) (err c-ptr)) -> i32)
+  (extern-c c-vlm-decode "vlm_engine_decode"
+    ((eng c-ptr) (req c-ptr) (err c-ptr)) -> i32)
+
+  ;; Read unsigned 32-bit little-endian integer from a native c-ptr.
+  (def- read-u32-ptr ((p i64)) -> i64 !ffi
+    (fxor (ffi-read-u8 p 0)
+          (fxor (fxshl (ffi-read-u8 p 1) 8)
+                (fxor (fxshl (ffi-read-u8 p 2) 16)
+                      (fxshl (ffi-read-u8 p 3) 24)))))
+
+  ;; Allocate a native C heap buffer for FFI structs.
+  (def ffi-alloc-buf ((n i64)) -> i64 !ffi
+    (c-malloc n))
+
+  ;; Free a native C heap buffer.
+  (def ffi-free-buf ((p i64)) -> i64 !ffi
+    (progn (if (fx= p 0) nil (c-free p)) 0))
+
+  ;; Compute resized height via libalien_vlm_cuda.so vlm_smart_resize.
+  (def ffi-smart-resize-h ((h i64) (w i64) (min-px i64) (max-px i64)) -> i64 !ffi
+    (let* ((bh (c-malloc 8))
+           (bw (c-malloc 8))
+           (rc (c-vlm-smart-resize h w min-px max-px bh bw))
+           (val (if (fx= rc 0) (read-u32-ptr bh) -1)))
+      (c-free bh)
+      (c-free bw)
+      val))
+
+  ;; Compute resized width via libalien_vlm_cuda.so vlm_smart_resize.
+  (def ffi-smart-resize-w ((h i64) (w i64) (min-px i64) (max-px i64)) -> i64 !ffi
+    (let* ((bh (c-malloc 8))
+           (bw (c-malloc 8))
+           (rc (c-vlm-smart-resize h w min-px max-px bh bw))
+           (val (if (fx= rc 0) (read-u32-ptr bw) -1)))
+      (c-free bh)
+      (c-free bw)
+      val))
+
+  ;; Query CUDA device capabilities by scalar c-ptr.
+  (def ffi-query-caps ((dev-id i64) (out-caps i64) (err i64)) -> i64 !ffi
+    (c-vlm-query-caps dev-id out-caps err))
+
+  ;; Create an AlienVLM engine instance by scalar c-ptr.
+  (def ffi-engine-create ((dev-id i64) (cfg i64) (expected-plan i64) (out-eng i64) (err i64)) -> i64 !ffi
+    (c-vlm-engine-create dev-id cfg expected-plan out-eng err))
+
+  ;; Destroy an AlienVLM engine instance.
+  (def ffi-engine-destroy ((eng i64)) -> i64 !ffi
+    (progn (c-vlm-engine-destroy eng) 0))
+
+  ;; Load a Safetensors model directory into the engine.
+  (def ffi-load-model-dir ((eng i64) (model-dir str) (err i64)) -> i64 !ffi
+    (c-vlm-load-model-dir eng model-dir err))
+
+  ;; Allocate an eager KV sequence handle.
+  (def ffi-seq-alloc ((eng i64) (max-slots i64) (rng-seed i64) (out-handle i64) (err i64)) -> i64 !ffi
+    (c-vlm-seq-alloc eng max-slots rng-seed out-handle err))
+
+  ;; Free an eager KV sequence handle.
+  (def ffi-seq-free ((eng i64) (handle i64) (err i64)) -> i64 !ffi
+    (c-vlm-seq-free eng handle err))
+
+  ;; Encode visual inputs (Qwen2.5-VL NaViT or SigLIP-SO400M).
+  (def ffi-encode-images ((eng i64) (req i64) (out-manifest i64) (err i64)) -> i64 !ffi
+    (c-vlm-encode-images eng req out-manifest err))
+
+  ;; Execute multimodal LLM prefill.
+  (def ffi-prefill ((eng i64) (req i64) (err i64)) -> i64 !ffi
+    (c-vlm-prefill eng req err))
+
+  ;; Execute CUDA-Graph paged KV-cache decode.
+  (def ffi-decode ((eng i64) (req i64) (err i64)) -> i64 !ffi
+    (c-vlm-decode eng req err)))

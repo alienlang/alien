@@ -1,0 +1,110 @@
+;;; vlm_rope_plan.aln -- Pure NaViT Window Bijection & Exact Binary32 Video M-RoPE Planner
+;;; Pure (--caps none) deterministic geometry planner matching `VlmGeometryProofs.lean` and C11.
+
+(module vlm_rope_plan
+  (export verify-window-bijection
+          video-pos-t-f32
+          check-manifest-span
+          check-decode-bounds)
+
+  ;; O(1) closed-form forward map: window_index[pos] -> raster index in [0, grid_t * llm_h * llm_w).
+  (def- navit-win-at ((llm-h i64) (llm-w i64) (pos i64)) -> i64
+    (let* ((frame-sz (fx* llm-h llm-w))
+           (tf (fx/ pos frame-sz))
+           (rem (fx- pos (fx* tf frame-sz)))
+           (band-sz (fx* 4 llm-w))
+           (tr (fx/ rem band-sz))
+           (rem-b (fx- rem (fx* tr band-sz)))
+           (h-left (fx- llm-h (fx* tr 4)))
+           (th (if (fx< 4 h-left) 4 h-left))
+           (tile-sz (fx* th 4))
+           (tc (fx/ rem-b tile-sz))
+           (rem-t (fx- rem-b (fx* tc tile-sz)))
+           (w-left (fx- llm-w (fx* tc 4)))
+           (tw (if (fx< 4 w-left) 4 w-left))
+           (lr (fx/ rem-t tw))
+           (lc (fx- rem-t (fx* lr tw)))
+           (r (fx+ (fx* tr 4) lr))
+           (c (fx+ (fx* tc 4) lc)))
+      (fx+ (fx* tf frame-sz) (fx+ (fx* r llm-w) c))))
+
+  ;; O(1) closed-form inverse map: reverse_index[raster] -> window position in [0, grid_t * llm_h * llm_w).
+  (def- navit-rev-at ((llm-h i64) (llm-w i64) (raster i64)) -> i64
+    (let* ((frame-sz (fx* llm-h llm-w))
+           (tf (fx/ raster frame-sz))
+           (rem (fx- raster (fx* tf frame-sz)))
+           (r (fx/ rem llm-w))
+           (c (fx- rem (fx* r llm-w)))
+           (tr (fx/ r 4))
+           (tc (fx/ c 4))
+           (lr (fx- r (fx* tr 4)))
+           (lc (fx- c (fx* tc 4)))
+           (h-left (fx- llm-h (fx* tr 4)))
+           (th (if (fx< 4 h-left) 4 h-left))
+           (w-left (fx- llm-w (fx* tc 4)))
+           (tw (if (fx< 4 w-left) 4 w-left)))
+      (fx+ (fx* tf frame-sz)
+           (fx+ (fx* (fx* tr 4) llm-w)
+                (fx+ (fx* th (fx* tc 4))
+                     (fx+ (fx* lr tw) lc))))))
+
+  ;; Verify both round-trips rev(win(i)) == i and win(rev(i)) == i in O(M) time and O(1) space.
+  (def- check-bij-loop ((llm-h i64) (llm-w i64) (m i64) (i i64)) -> i64
+    (if (fx>= i m) 1
+      (let* ((w (navit-win-at llm-h llm-w i))
+             (r (navit-rev-at llm-h llm-w i)))
+        (if (or (fx< w 0) (fx>= w m) (fx< r 0) (fx>= r m)
+                (not (fx= (navit-rev-at llm-h llm-w w) i))
+                (not (fx= (navit-win-at llm-h llm-w r) i)))
+          0
+          (check-bij-loop llm-h llm-w m (fx+ i 1))))))
+
+  ;; Verify that for any (grid_t, llm_h, llm_w), <= 4x4 NaViT window partitioning forms an exact bijection on [0, M).
+  (def verify-window-bijection ((grid-t i64) (llm-h i64) (llm-w i64)) -> i64
+    (if (or (fx<= grid-t 0) (fx<= llm-h 0) (fx<= llm-w 0)) -1
+      (let ((m (fx* grid-t (fx* llm-h llm-w))))
+        (if (fx= (check-bij-loop llm-h llm-w m 0) 1) m -1))))
+
+  ;; Exact hardware IEEE-754 binary32 rounding via f32-vec (works for all normal/subnormal f64).
+  (def- round-f64-to-f32 ((x f64)) -> f64
+    (let ((v (f32-vec-make 1 x)))
+      (f32-vec-ref v 0)))
+
+  ;; Truncate non-negative finite f64 to i64.
+  (def- f64-trunc-pos ((x f64)) -> i64
+    (let ((v (f64->int x)))
+      (if (fixnump v) (fx+ v 0) 0)))
+
+  ;; Exact binary32 video temporal M-RoPE index matching C11/CUDA `vlm_plan_row_mrope`.
+  (def video-pos-t-f32 ((cur-axis i64) (t i64) (tps i64) (spgt f64) (max-rope i64)) -> i64
+    (if (or (fx< cur-axis 0) (fx>= cur-axis max-rope) (fx< t 0) (f64< spgt 0.0) (f64= spgt 0.0))
+      -1
+      (let* ((rem (fx- (fx- max-rope 1) cur-axis))
+             (spgt32 (round-f64-to-f32 spgt))
+             (ti32 (round-f64-to-f32 (f64* (f64 tps) spgt32)))
+             (prod32 (round-f64-to-f32 (f64* (f64 t) ti32)))
+             (limit-d (f64 (fx+ rem 1))))
+        (if (or (not (f64< 0.0 spgt32)) (f64< prod32 0.0) (not (f64< prod32 limit-d)))
+          -1
+          (fx+ cur-axis (f64-trunc-pos prod32))))))
+
+  ;; Subtraction-form visual manifest range and overflow-free byte-extent check.
+  (def check-manifest-span ((num-media i64) (max-media i64) (m-start i64) (m-count i64)
+                            (total-vis i64) (backing-bytes i64) (row-bytes i64)) -> i64
+    (if (or (fx< num-media 0) (fx> num-media max-media)
+            (fx< m-start 0) (fx> m-start num-media)
+            (fx< m-count 0) (fx> m-count (fx- num-media m-start))
+            (fx< total-vis 0) (fx<= row-bytes 0)
+            (fx> total-vis (fx/ backing-bytes row-bytes)))
+      0 1))
+
+  ;; Check decode batch, step, KV-slot & RoPE horizon bounds (exact match to Lean 4).
+  (def check-decode-bounds ((b i64) (max-b i64) (steps i64) (max-gen i64)
+                            (seq-len i64) (max-slots i64) (rope-pos i64) (max-rope i64)) -> i64
+    (if (or (fx<= b 0) (fx> b max-b)
+            (fx<= steps 0) (fx> steps max-gen)
+            (fx< seq-len 0) (fx> seq-len max-slots)
+            (fx< rope-pos 0) (fx>= rope-pos max-rope)
+            (fx> steps (fx- max-slots seq-len))
+            (fx> steps (fx- max-rope rope-pos)))
+      0 1)))
