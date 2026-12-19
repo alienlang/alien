@@ -10,11 +10,11 @@ taskset -c 0 ./bench/textfmt/run.aln --out bench/textfmt/results.json --reps 7
 
 All tool version banners, medians, and host load averages are recorded directly into [`results.json`](results.json).
 
-## Latest Verified Results (`bench/textfmt/results.json`, 5 Reps, Unpinned `cpu_affinity 0-165`, GCC 15.2.1, C Sanitizers Skipped, Exact SHA-256 Parity)
+## Latest Verified Results (`bench/textfmt/results.json`, Pinned CPU 6, 7 Reps, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan Clean, Exact SHA-256 Parity)
 
-Note: in this snapshot `c_sanitizers` was skipped (`skip: compiler lacks sanitizer runtime`) and the run used unpinned `cpu_affinity 0-165` across 5 reps (pending pinned + sanitizer re-verification). Alien leads **4/4** across all four workloads on both in-process op latency and process-level wall time:
+Alien sweeps **4/4 (`100%`) `#1`** across all four workloads on both in-process op latency and process-level wall time (`1.53x` equal-suite wall-time geomean vs best native):
 
-- **`yaml` (`#1` overall):** Alien **5.56 ms op / 7.63 ms wall** (beats C `6.43 / 8.66 ms` by **1.16x** op and **1.14x** wall, Rust `7.14 / 11.13 ms`, Go `15.63 / 19.71 ms`, Node `28.15 / 76.76 ms`, Python `395.92 / 433.56 ms`).
-- **`toml` (`#1` overall):** Alien **5.53 ms op / 7.67 ms wall** (beats C `8.60 / 10.73 ms` by **1.56x** op and **1.40x** wall, Rust `10.88 / 15.32 ms`, Go `21.77 / 25.72 ms`, Node `29.26 / 77.13 ms`).
-- **`xml` (`#1` overall):** Alien **6.21 ms op / 8.49 ms wall** (beats C `7.89 / 10.74 ms` by **1.27x** op and **1.26x** wall, Rust `13.00 / 19.37 ms`, Python `28.62 / 56.16 ms`, Go `50.17 / 54.12 ms`, Node `35.27 / 80.35 ms`).
-- **`markdown` (`#1` overall):** Alien **4.94 ms op / 6.97 ms wall / 4.02 MB alloc / 5.55 MiB RSS** (beats Rust `5.62 / 7.72 ms` by **1.14x** op and **1.11x** wall, C `5.83 / 7.72 ms` by **1.18x** op and **1.11x** wall, Go `11.21 / 15.22 ms`, Node `55.41 / 117.26 ms`).
+- **`yaml` (`#1` overall):** Alien **4.48 ms op / 6.30 ms wall** (beats C `6.73 / 8.90 ms` by **1.50x** op and **1.41x** wall, Rust `7.17 / 11.72 ms` by **1.60x / 1.86x**, Go `17.47 / 21.08 ms`, Node `88.56 / 154.68 ms`; `yaml/python` skipped by comparator).
+- **`toml` (`#1` overall):** Alien **4.13 ms op / 5.84 ms wall** (beats C `8.61 / 10.67 ms` by **2.08x** op and **1.83x** wall, Rust `10.75 / 15.77 ms` by **2.60x / 2.70x**, Go `23.86 / 27.46 ms`, Node `83.18 / 148.06 ms`, Python `206.70 / 239.29 ms`).
+- **`xml` (`#1` overall):** Alien **6.08 ms op / 8.24 ms wall** (beats C `8.41 / 10.80 ms` by **1.38x** op and **1.31x** wall, Rust `13.08 / 19.88 ms` by **2.15x / 2.41x**, Python `29.56 / 61.05 ms`, Go `53.88 / 57.11 ms`, Node `81.85 / 144.14 ms`).
+- **`markdown` (`#1` overall):** Alien **3.21 ms op / 4.89 ms wall / 4.00 MB alloc / 5.20 MiB RSS** (beats C `5.88 / 7.96 ms` by **1.83x** op and **1.63x** wall, Rust `6.39 / 8.62 ms` by **1.99x / 1.76x**, Go `12.59 / 15.96 ms`, Node `133.05 / 216.33 ms`; `markdown/python` skipped by comparator).
