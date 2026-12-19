@@ -2759,3 +2759,63 @@
       (if (or (equal ty "c-bytes") (equal ty "c-bytes-view") (equal ty "c-mut-bytes"))
         (xa-be-wasm-ffi-pvts (cdr ps) (cons 127 (cons 127 acc)))
         (xa-be-wasm-ffi-pvts (cdr ps) (cons (xa-be-wasm-ffi-vt ty) acc))))))
+;; True when FFI param list `ps` includes any 64-bit integer param (`i64`/`int`/`u64`).
+(def- xa-be-wasm-ps-has-64-p (ps)
+  (if (null ps) nil
+    (let ((s (str (cdr (car ps)))))
+      (if (or (equal s "i64") (equal s "int") (equal s "u64")) t (xa-be-wasm-ps-has-64-p (cdr ps))))))
+;; True when any `export-c` descriptor in `exps` takes a 64-bit integer param (`i64`/`int`/`u64`) needing range checks.
+(def xa-be-wasm-exps-has-64-p (exps)
+  (if (null exps) nil
+    (if (xa-be-wasm-ps-has-64-p (xa-ffi-exp-params (car exps))) t (xa-be-wasm-exps-has-64-p (cdr exps)))))
+;; True when an `mcu-nogc` `--lib` module has zero init code and zero linear-memory ops across all reachable exports.
+(def xa-be-wasm-mcu-pure-p (mc)
+  (and (not (null (get mc "mcu-nogc"))) (not (get mc "has-init")) (eq (get mc "mem-used") 'no)))
+;; Full ABI-v1 15-export helper set for pure-scalar zero-memory `mcu-nogc` `--lib` modules.
+;; Preserves all 15 ABI-v1 exports while shaking `__wasm_rt_init`, `rt_wasm_reset_state`, and 8 dead globals.
+(def xa-be-wasm-gen-helpers-mcu-pure (mc pfx)
+  (let* ((h64 (not (null (get mc "exp-has-64"))))
+         (rst (if h64 (xa-be-wasm-asm nil (i64 0) (gset (xa-be-wasm-g-leaf-err))) nil))
+         (ini (if h64 (xa-be-wasm-asm nil (i64 0) (gset (xa-be-wasm-g-leaf-err)) (i32 0)) (xa-obj-wasm-i32-const 0 nil)))
+         (le (if h64
+               (xa-be-wasm-asm nil (i32 0) (xa-be-wasm-addr32 "rt_wasm_msg_i64ovf" 0)
+                 (gget (xa-be-wasm-g-leaf-err)) (op 80) (op 27))
+               (xa-obj-wasm-i32-const 0 nil)))
+         (z32 (xa-obj-wasm-i32-const 0 nil)) (z64 (xa-be-wasm-asm nil (i64 0))))
+    (list
+      (list "alien_wasm_alloc" (list 127) (list 127) nil z32)
+      (list "alien_wasm_free" (list 127 127) nil nil nil)
+      (list "alien_wasm_reset" nil nil nil rst)
+      (list (cat pfx "alien_abi_version") nil (list 127) nil (xa-obj-wasm-i32-const 1 nil))
+      (list (cat pfx "alien_last_error") nil (list 127) nil le)
+      (list "alien_wasm_gc_stress" (list 127) nil nil nil)
+      (list "alien_wasm_gc_stress_count" nil (list 126) nil z64)
+      (list "alien_out_ptr" nil (list 127) nil z32)
+      (list "alien_out_len" nil (list 127) nil z32)
+      (list "alien_out_reset" nil nil nil nil)
+      (list "alien_exit_code" nil (list 127) nil z32)
+      (list (cat pfx "alien_lib_init") nil (list 127) nil ini)
+      (list (cat pfx "alien_lib_thread_detach") nil (list 127) nil z32)
+      (list (cat pfx "alien_lib_thread_trim") nil (list 126) nil z64)
+      (list (cat pfx "alien_lib_shutdown") nil (list 127) nil z32))))
+;; Initialize the host FFI free-list extent header (omitted when `ffi-size == 0` under MCU or lazy `--wasm-embedded`).
+(def xa-be-wasm-init-ffi-arena (mc acc)
+  (if (fx<= (xa-be-wasm-ffi-size mc) 0) acc
+    (xa-be-wasm-asm acc
+      (xa-be-wasm-addr32 "rt_wasm_ffi_extent" 0) (xa-be-wasm-addr64 "rt_wasm_ffi_base" 0) (mem 55 3 0)
+      (xa-be-wasm-addr32 "rt_wasm_ffi_base" 0) (xa-be-wasm-addr64 "rt_wasm_ffi_limit" 0) (mem 55 3 8)
+      (xa-be-wasm-addr32 "rt_wasm_ffi_free_head" 0) (xa-be-wasm-addr64 "rt_wasm_ffi_base" 16) (mem 55 3 0)
+      (xa-be-wasm-addr32 "rt_wasm_ffi_base" 16) (i64 (- (xa-be-wasm-ffi-size mc) 16)) (mem 55 3 8))))
+;; Save live activation state into i64 locals from sv (relies on Wasm zero-initialized locals for unused slots).
+(def xa-be-wasm-save-state (sv mc acc)
+  (let* ((cm (xa-be-wasm-compact-mem-p mc))
+         (caps (get mc "caps"))
+         (ad-p (and (not cm) (or (null caps) (not (null (get caps "uses-arena"))))))
+         (fc-p (and (not cm) (or (null caps) (not (null (get caps "uses-ffi-cleanup"))))))
+         (a0 (xa-be-wasm-asm acc (gget (xa-be-wasm-g-ssp)) (lset sv) (gget (xa-be-wasm-g-fp)) (lset (fx+ sv 1))))
+         (a1 (if ad-p (xa-be-wasm-asm a0 (i32 (xa-be-wasm-tc-arena-depth)) (mem 41 3 0) (lset (fx+ sv 2))) a0))
+         (a2 (if fc-p (xa-be-wasm-asm a1 (i32 (xa-be-wasm-tc-ffi-top)) (mem 41 3 0) (lset (fx+ sv 3))) a1))
+         (a3 (if cm a2 (xa-be-wasm-asm a2 (i32 (xa-be-wasm-tc-cstr-top)) (mem 41 3 0) (lset (fx+ sv 4))))))
+    (if (xa-be-wasm-has-imp-p mc)
+      (xa-be-wasm-asm a3 (gget (xa-be-wasm-g-imp-rec)) (lset (fx+ sv 5)))
+      a3)))
