@@ -890,6 +890,94 @@
          (check "a64-jit-otel-nonfused-and-fused-defined-syms" syms-ok
            (cat "nf-nm=" (nth 3 rn) " fu-nm=" (nth 3 rf) " syms=" (str syms-ok)) f2))))))
 
+;; Build N exported trivial functions so parallel M4b (>= 64 fns) triggers independently of imported libraries.
+(def- gen-par-pad-fns ((i i64) (n i64) (exps str) (defs str)) -> any
+  (if (fx>= i n) (cons exps defs)
+    (let* ((nm (cat "par-pad-" (str i))))
+      (gen-par-pad-fns (fx+ i 1) n (cat exps " " nm)
+        (cat defs "(def " nm " ((x i64)) -> i64 (fx+ x " (str (fx+ i 1)) "))\n")))))
+
+;; Split a string on newline into an ordered list of lines using builtin string-find.
+(def- split-lines ((s str) (pos i64) (acc (list str))) -> (list str)
+  (let* ((nl (string-find s "\n" pos)))
+    (if (fx< nl 0) (reverse (cons (sub s pos (len s)) acc))
+      (split-lines s (fx+ nl 1) (cons (sub s pos nl) acc)))))
+
+;; Return true if any line in lines contains both substrings a and b.
+(def- has-line-both-p ((lines (list str)) (a str) (b str)) -> bool
+  (cond
+    ((null lines) nil)
+    ((and (has-sub-p (car lines) a) (has-sub-p (car lines) b)) t)
+    (t (has-line-both-p (cdr lines) a b))))
+
+;; Return true if a conditional jump (je/jne) appears within 8 lines before a call matching callee.
+(def- has-guarded-call-p ((lines (list str)) (callee str) (jcc-rem i64)) -> bool
+  (if (null lines)
+    nil
+    (let* ((ln (car lines))
+           (is-call (and (has-sub-p ln "call") (has-sub-p ln callee))))
+      (if (and is-call (fx> jcc-rem 0))
+        t
+        (let* ((is-jcc (or (has-sub-p ln "\tje ") (has-sub-p ln "\tjne ")
+                           (has-sub-p ln " je ") (has-sub-p ln " jne ")))
+               (next-rem
+                 (cond
+                   (is-jcc 8)
+                   ((fx> jcc-rem 0) (fx- jcc-rem 1))
+                   (t 0))))
+          (has-guarded-call-p (cdr lines) callee next-rem))))))
+
+;; Verify parallel M4b (>= 64 functions) preserves cflags otel-p at both -O1 and -O2: catch-return unwinds inner spans
+;; before outer exit, catch stride is 64 B, and inline x86-64 span_enter/span_end fast-path guards wrap each call.
+(def- test-w4-par-m4b-otel ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((pad (gen-par-pad-fns 0 68 "" ""))
+         (src
+           (cat
+             "(export xa-cli-main do-cr inner-ret" (car pad) ")\n"
+             (cdr pad)
+             "(def inner-ret ((d i64)) -> i64 !trace\n"
+             "  (if (fx<= d 0) (with-span \"in.ret\" nil (return-val 42))\n"
+             "    (with-span \"nest.ret\" nil (fx+ 1 (inner-ret (fx- d 1))))))\n"
+             "(def do-cr ((cap any) (x i64)) -> i64 (!trace !io)\n"
+             "  (with-span \"out.keep\" nil\n"
+             "    (let* ((_a (catch-return (with-span \"mid.ret\" nil (inner-ret (if (fx> x 0) 2 1)))))\n"
+             "           (d-mid (cdr (otel-ring-drain cap 64))))\n"
+             "      (len d-mid))))\n"
+             "(def xa-cli-main () -> i64 (!trace !io)\n"
+             "  (let* ((k (fx+ 1 (len (cli-args))))\n"
+             "         (cap (cdr (otel-claim-drain-cap))) (inc (cdr (otel-provider-activate cap 4096 4194304)))\n"
+             "         (_s (otel-set-sampler-cfg cap 1 0)) (mid-n (do-cr cap k))\n"
+             "         (d (cdr (otel-ring-drain cap 64))) (_bs (otel-provider-begin-shutdown cap))\n"
+             "         (fs (otel-provider-finish-shutdown cap t inc)) (_rl (otel-release-drain-cap cap)))\n"
+             "    (if (and (fx= mid-n 4) (fx= (len d) 1) (car fs)) (progn (print \"PAR-OTEL-OK\") 0) 1)))\n"))
+         (sp (cat dir "/par_m4b_otel.aln"))
+         (ep1 (cat dir "/par_m4b_otel_o1")) (ep2 (cat dir "/par_m4b_otel_o2"))
+         (_w (write-file sp src))
+         (cr1 (run-cmd (list "build/alien" "-O1" "--otel" "-g" "--file" sp "--out-elf" ep1)))
+         (rr1 (if (fx= (nth 0 cr1) 0) (run-cmd (list ep1)) '(-1 "" "" "")))
+         (cr2 (run-cmd (list "build/alien" "-O2" "--otel" "-g" "--file" sp "--out-elf" ep2)))
+         (rr2 (if (fx= (nth 0 cr2) 0) (run-cmd (list ep2)) '(-1 "" "" "")))
+         (have-od (which-p "objdump"))
+         (_sk (if have-od nil
+                (print "[SKIP] wave4-par-m4b-worker-cmod-otel-unwind-and-fastpath disasm: objdump not found")))
+         (ok-dis (if (or (not (fx= (nth 0 cr2) 0)) (not have-od))
+                   t
+                   (let* ((dis (run-cmd (list "objdump" "-d" "--disassemble=do-cr" ep2)))
+                          (txt (nth 1 dis))
+                          (lns (split-lines txt 0 nil)))
+                     (and (fx= (nth 0 dis) 0)
+                          (has-sub-p txt "0x40(%r10)")
+                          (has-sub-p txt "rt_otel_catch_unwind")
+                          (has-sub-p txt "%gs:0x140")
+                          (has-line-both-p lns "test" "$0x18")
+                          (has-guarded-call-p lns "<rt_otel_span_enter>" 0)
+                          (has-guarded-call-p lns "<rt_otel_span_end>" 0)))))
+         (ok-o1 (and (fx= (nth 0 cr1) 0) (fx= (nth 0 rr1) 0) (has-sub-p (nth 1 rr1) "PAR-OTEL-OK")))
+         (ok-o2 (and (fx= (nth 0 cr2) 0) (fx= (nth 0 rr2) 0) (has-sub-p (nth 1 rr2) "PAR-OTEL-OK"))))
+    (check "wave4-par-m4b-worker-cmod-otel-unwind-and-fastpath"
+      (and ok-o1 ok-o2 ok-dis)
+      (cat "o1=" (str ok-o1) " o2=" (str ok-o2) " dis=" (str ok-dis) " " (nth 3 cr1) " " (nth 3 cr2)) fails)))
+
 ;; Entry point running all Wave 2 OTel runtime end-to-end tests.
 (def xa-cli-main () (!io !fs !exec)
   (let* ((dir (cat "/tmp/alien-otel-w2-" (str (sys-time-ns))))
@@ -903,7 +991,8 @@
          (f7 (test-w4-audit-regress dir f6))
          (f8 (test-w4-r2-drain-shutdown dir f7))
          (f9 (test-obj-lit-and-jit-otel dir f8))
+         (f10 (test-w4-par-m4b-otel dir f9))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
-    (if (fx= f9 0)
+    (if (fx= f10 0)
       (progn (print "=== ALL WAVE 2 OTEL RUNTIME TESTS PASSED ===") 0)
-      (progn (print (cat "=== WAVE 2 OTEL RUNTIME TESTS FAILED: " (str f9) " ===")) (error "otel_wave2_runtime_test failed")))))
+      (progn (print (cat "=== WAVE 2 OTEL RUNTIME TESTS FAILED: " (str f10) " ===")) (error "otel_wave2_runtime_test failed")))))
