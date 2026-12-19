@@ -1,20 +1,17 @@
-/* Comprehensive Wave 1 Gate C, Gate Z, & Gate N Native CUDA Verification Suite (GPU 0 only).
+/* Gate C & Edge-Case Native CUDA Verification Suite (GPU 0 only).
  * Covers:
- *  - Gate C: C11 pedantic ABI layout, create-time vlm_validate_config one-over-cap rejection (65, 9),
- *    dual span containment, cudaMalloc pointer mis-tagged VLM_MEM_HOST, foreign CUDA context,
- *    second-thread foreign-context push/pop restoration, live cudaMallocAsync pool
- *    (+ H2D/D2H transfer), live read-only VMM input (+ 2-mapping crossing + denied-access 4B subspan
- *    at seg_base+16), writable VMM rejection (VLM_ERR_UNSUPPORTED), two-engine same-model_gen
- *    sequence ownership isolation, eager vlm_seq_alloc page exhaustion leaving state
- *    untouched, missing generation_config.json fail-closed rejection, zero-H/W rejection,
- *    overlapping spans, and zero-replay / all-prior-EOS early returns on both HOST & DEVICE domains.
- *  - Gate N edge cases: smart_resize (19x19->84x84, 1x100->28x560), token-ID -1/V rejection on both
- *    HOST & DEVICE, bare-adjacent [151655, 151655] rejection vs separator-split acceptance,
- *    equal-token-count 28x56 vs 56x28 swap rejection, prefill {s0,s1}->decode {s1,s0}/{s1}/back-to-back,
- *    dirty B=3 tail after intervening encode/prefill, exact-capacity 8B [B=2, R=1] output span,
- *    replay_steps=max_gen+1 & UINT32_MAX rejection, Q18.110 uint128 radix top-p on Sol's exact
- *    absorption witness [0.0] + [0xc215b845..0xc215b854], [-0.0f/+0.0f], 4-equal-logit top_p=0.3,
- *    and forced EOS (151645 & 151643) under ignore_eos in {0, 1}.
+ *  - SigLIP native CUDA suite: smart_resize (19x19->84x84, 1x100->28x560), create-time
+ *    one-over-cap rejection (max_media_items=65, max_batch=9), zero-H/W & 16x4096x4096 rejection,
+ *    cudaMalloc pointer mis-tagged VLM_MEM_HOST rejection, live cudaMalloc & cudaMallocAsync pool
+ *    H2D/D2H encode, 2-mapping read-only VMM input, writable VMM rejection (VLM_ERR_UNSUPPORTED),
+ *    denied second VMM mapping & denied 4B/full interior VMM subspan at seg_base+16, second-thread
+ *    foreign CUDA context push/pop restoration, and B=1..16 perturbation invariance (max_diff=0.0).
+ *  - Qwen2.5-VL-7B edge suite: missing generation_config.json fail-closed rejection, eager
+ *    vlm_seq_alloc KV page exhaustion, foreign-engine sequence handle rejection, token-ID -1/V
+ *    rejection on HOST & DEVICE, prefill {s0,s1} -> reordered {s1,s0} exact-8B [B=2,R=1] decode,
+ *    stochastic Q18.110 uint128 radix top-p valid vocab IDs & deterministic seed repeatability,
+ *    zero-replay early return on BOTH HOST & DEVICE metadata spans (verifying out_len==0 and
+ *    row_status==VLM_ROW_OK), and replay_steps=max_gen+1 & UINT32_MAX rejection.
  */
 #include <cstdio>
 #include <cstdlib>
@@ -200,6 +197,24 @@ int main(int argc, char **argv) {
         CHECK(vlm_engine_prefill(qeng, &preq, &err) == VLM_ERR_INVALID_ARG, "device token V rejected");
         cudaFree(d_bi);
 
+        /* Exact 4-byte denied interior VMM subspan at seg_base + 16 (need_bytes == 4 for 1-token input_ids!) */
+        {
+            CUmemAllocationProp qprop{}; qprop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+            qprop.location.type = CU_MEM_LOCATION_TYPE_DEVICE; qprop.location.id = 0;
+            size_t qgran = 0; CUmemGenericAllocationHandle qh = 0; CUdeviceptr qva = 0;
+            CHECK(cuMemGetAllocationGranularity(&qgran, &qprop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS, "q vmm gran");
+            CHECK(cuMemCreate(&qh, qgran, &qprop, 0) == CUDA_SUCCESS &&
+                  cuMemAddressReserve(&qva, qgran, qgran, 0, 0) == CUDA_SUCCESS &&
+                  cuMemMap(qva, qgran, 0, qh, 0) == CUDA_SUCCESS, "q vmm map");
+            CUmemAccessDesc qad{}; qad.location = qprop.location; qad.flags = CU_MEM_ACCESS_FLAGS_PROT_NONE;
+            CHECK(cuMemSetAccess(qva, qgran, &qad, 1) == CUDA_SUCCESS, "q vmm deny");
+            VlmPrefillRow pr1{ &s0, 1, 0, 0, 0, nullptr };
+            VlmBufSpan sp_4b{ (void *)(qva + 16), 4, VLM_MEM_DEVICE, 0 };
+            VlmPrefillRequest preq4{ 1, 1, 1, 0, 0.0f, 1.0f, 0, nullptr, nullptr, &pr1, &sp_4b, nullptr, nullptr, &sp_rs };
+            CHECK(vlm_engine_prefill(qeng, &preq4, &err) == VLM_ERR_INVALID_ARG, "VMM denied 4B interior subspan rejected");
+            cuMemUnmap(qva, qgran); cuMemAddressFree(qva, qgran); cuMemRelease(qh);
+        }
+
         /* Prefill {s0, s1} -> Decode {s1, s0} reordered + exact 8B span [B=2, R=1] + back-to-back decode + stochastic top-p! */
         CHECK(vlm_seq_alloc(qeng, 512, 22ULL, &s1, &err) == VLM_OK, "alloc s1");
         int32_t ok_ids[6] = { 100, 101, 102, 200, 201, 202 };
@@ -217,20 +232,51 @@ int main(int argc, char **argv) {
         VlmDecodeRequest d_r1{ 2, 1, 1, 0, 0.0f, 1.0f, reord, &sp_dt2, &sp_ol2, &sp_rs2 };
         CHECK(vlm_engine_decode(qeng, &d_r1, &err) == VLM_OK && ol2[0] == 1 && ol2[1] == 1, "reordered decode 8B span");
 
-        /* Back-to-back stochastic top-p decode on {s1, s0} exercising Q18.110 uint128 radix sampler! */
+        /* Back-to-back stochastic top-p decode: verify valid vocab IDs & deterministic seed repeatability */
         VlmDecodeRequest d_topp{ 2, 4, 1, 0, 0.8f, 0.9f, reord, nullptr, &sp_ol2, &sp_rs2 };
         int32_t dt8[8] = {0}; VlmBufSpan sp_dt8{ dt8, sizeof(dt8), VLM_MEM_HOST, 0 };
         d_topp.out_tokens = &sp_dt8;
-        CHECK(vlm_engine_decode(qeng, &d_topp, &err) == VLM_OK && ol2[0] == 4 && ol2[1] == 4, "back-to-back radix top-p");
+        CHECK(vlm_engine_decode(qeng, &d_topp, &err) == VLM_OK && ol2[0] == 4 && ol2[1] == 4 &&
+              rs2[0] == VLM_ROW_OK && rs2[1] == VLM_ROW_OK, "back-to-back radix top-p");
+        for (int k = 0; k < 8; ++k) CHECK(dt8[k] >= 0 && dt8[k] < (int32_t)qcfg.vocab_size, "top-p valid vocab id");
 
-        /* Zero-replay early return on DEVICE metadata spans */
+        /* Deterministic RNG-seed repeatability witness (two fresh seqs with identical seed & prompt -> identical top-p tokens) */
+        VlmSeqHandle sa{}, sb{};
+        CHECK(vlm_seq_alloc(qeng, 64, 777ULL, &sa, &err) == VLM_OK &&
+              vlm_seq_alloc(qeng, 64, 777ULL, &sb, &err) == VLM_OK, "alloc sa/sb");
+        int32_t p3[6] = { 100, 101, 102, 100, 101, 102 };
+        int32_t ft_ab[2] = {0, 0}; uint32_t rs_ab[2] = {99, 99};
+        VlmPrefillRow rows_ab[2] = { { &sa, 3, 0, 0, 0, nullptr }, { &sb, 3, 0, 0, 0, nullptr } };
+        VlmBufSpan sp_p3{ p3, sizeof(p3), VLM_MEM_HOST, 0 }, sp_ftab{ ft_ab, sizeof(ft_ab), VLM_MEM_HOST, 0 };
+        VlmBufSpan sp_rsab{ rs_ab, sizeof(rs_ab), VLM_MEM_HOST, 0 };
+        VlmPrefillRequest p_ab{ 2, 1, 1, 0, 0.0f, 1.0f, 0, nullptr, nullptr, rows_ab, &sp_p3, &sp_ftab, nullptr, &sp_rsab };
+        CHECK(vlm_engine_prefill(qeng, &p_ab, &err) == VLM_OK && ft_ab[0] == ft_ab[1], "identical prefill sa/sb");
+        const VlmSeqHandle *pair_ab[2] = { &sa, &sb };
+        int32_t dt_ab[8] = {0}; uint32_t ol_ab[2] = {99, 99};
+        VlmBufSpan sp_dtab{ dt_ab, sizeof(dt_ab), VLM_MEM_HOST, 0 }, sp_olab{ ol_ab, sizeof(ol_ab), VLM_MEM_HOST, 0 };
+        VlmDecodeRequest d_rep{ 2, 4, 1, 0, 0.8f, 0.9f, pair_ab, &sp_dtab, &sp_olab, &sp_rsab };
+        CHECK(vlm_engine_decode(qeng, &d_rep, &err) == VLM_OK && ol_ab[0] == 4 && ol_ab[1] == 4, "seed-repeat top-p");
+        for (int k = 0; k < 4; ++k) CHECK(dt_ab[k] == dt_ab[4 + k], "identical RNG seed -> identical top-p tokens");
+        vlm_seq_free(qeng, &sa, &err); vlm_seq_free(qeng, &sb, &err);
+
+        /* Zero-replay early return on BOTH HOST and DEVICE metadata spans (verifying out_len == 0 AND row_status == VLM_ROW_OK) */
+        ol2[0] = 99; ol2[1] = 99; rs2[0] = 99; rs2[1] = 99;
+        VlmDecodeRequest d_zhost{ 2, 0, 1, 0, 0.0f, 1.0f, reord, &sp_dt2, &sp_ol2, &sp_rs2 };
+        CHECK(vlm_engine_decode(qeng, &d_zhost, &err) == VLM_OK &&
+              ol2[0] == 0 && ol2[1] == 0 && rs2[0] == VLM_ROW_OK && rs2[1] == VLM_ROW_OK,
+              "zero-replay early return on HOST spans");
         void *d_ol = nullptr, *d_rs = nullptr;
         CHECK(cudaMalloc(&d_ol, 8) == cudaSuccess && cudaMalloc(&d_rs, 8) == cudaSuccess, "malloc meta");
+        CHECK(cudaMemset(d_ol, 0x55, 8) == cudaSuccess && cudaMemset(d_rs, 0x55, 8) == cudaSuccess &&
+              cudaDeviceSynchronize() == cudaSuccess, "init device meta");
         VlmBufSpan sp_dol{ d_ol, 8, VLM_MEM_DEVICE, 0 }, sp_drs{ d_rs, 8, VLM_MEM_DEVICE, 0 };
         VlmDecodeRequest d_zero{ 2, 0, 1, 0, 0.0f, 1.0f, reord, &sp_dt2, &sp_dol, &sp_drs };
         CHECK(vlm_engine_decode(qeng, &d_zero, &err) == VLM_OK, "zero-replay early return on DEVICE spans");
-        uint32_t h_ol[2] = {99, 99}; cudaMemcpy(h_ol, d_ol, 8, cudaMemcpyDeviceToHost);
-        CHECK(h_ol[0] == 0 && h_ol[1] == 0, "zero-replay wrote 0 lens on DEVICE");
+        uint32_t h_ol[2] = {99, 99}, h_rs[2] = {99, 99};
+        CHECK(cudaMemcpy(h_ol, d_ol, 8, cudaMemcpyDeviceToHost) == cudaSuccess &&
+              cudaMemcpy(h_rs, d_rs, 8, cudaMemcpyDeviceToHost) == cudaSuccess, "readback device meta");
+        CHECK(h_ol[0] == 0 && h_ol[1] == 0 && h_rs[0] == VLM_ROW_OK && h_rs[1] == VLM_ROW_OK,
+              "zero-replay wrote 0 lens & VLM_ROW_OK status on DEVICE");
         cudaFree(d_ol); cudaFree(d_rs);
 
         /* replay_steps = max_gen + 1 and UINT32_MAX rejected! */
