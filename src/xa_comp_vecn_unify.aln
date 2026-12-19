@@ -14,13 +14,11 @@
 
 ;; Expands a length slot under `subst` into a bounded work form `(list c0 terms)`
 ;; for solving and canonicalization; returns `nil` on budget overflow or unknown `nil`.
-(def xa-vlu-subst-work (slot subst)
-  (xa-vlu-subst-work-n slot subst 16))
+(def xa-vlu-subst-work (slot subst) (xa-vlu-subst-work-n slot subst 16))
 
 ;; True when two length slots expand to equal non-nil work forms under `subst` (independent of the `2^20` slot cap).
 (def xa-vlu-len-eq-p (l1 l2 subst)
-  (let ((w1 (xa-vlu-subst-work l1 subst))
-        (w2 (xa-vlu-subst-work l2 subst)))
+  (let ((w1 (xa-vlu-subst-work l1 subst)) (w2 (xa-vlu-subst-work l2 subst)))
     (and (not (null w1)) (not (null w2)) (equal w1 w2))))
 
 ;; Depth-bounded worker of `xa-vlu-subst-work` following flexible variable chains safely.
@@ -98,8 +96,7 @@
 
 ;; Tests whether a length slot contains any unbound flexible variable with `uid >= min_gid`.
 (def xa-vlu-len-has-uv-ge-p (l min-gid subst)
-  (let ((w (xa-vlu-subst-work l subst)))
-    (if (null w) nil (xa-vlu-terms-uv-p (nth 1 w) min-gid nil))))
+  (let ((w (xa-vlu-subst-work l subst))) (if (null w) nil (xa-vlu-terms-uv-p (nth 1 w) min-gid nil))))
 
 ;; Tests whether a length slot mentions any flexible variable whose id string is in `uvset`.
 (def xa-vlu-len-has-uv-in-p (l uvset)
@@ -147,8 +144,7 @@
     (t (str slot))))
 
 ;; Formats a length slot after dereferencing under `subst`, keeping `_` for unbound flexible vars.
-(def xa-vlu-fmt-len (l subst)
-  (xa-vlu-fmt-slot (xa-vlu-deref-len l subst) nil))
+(def xa-vlu-fmt-len (l subst) (xa-vlu-fmt-slot (xa-vlu-deref-len l subst) nil))
 
 ;; Bounded explicit-stack walker over compound type constructors for `"vn"` detection (`find-p` t) or absorption (`find-p` nil).
 (def- xa-vlu-vn-walk (stk subst find-p acc n)
@@ -163,8 +159,7 @@
         (t (xa-vlu-vn-walk (xa-gtyp-push-sub-kids t0 rem) subst find-p acc n1))))))
 
 ;; Tests whether a generic type term contains any `"vn"` length-indexed vector (bounded explicit stack).
-(def xa-vlu-type-has-vn-p (tp subst)
-  (xa-vlu-vn-walk (list tp) subst t nil 0))
+(def xa-vlu-type-has-vn-p (tp subst) (xa-vlu-vn-walk (list tp) subst t nil 0))
 
 ;; Widens any `"vn"` in a call result `r0` whose length still mentions an unbound UV from `terms`.
 (def xa-vlu-widen-call-ret (r0 terms)
@@ -177,20 +172,17 @@
 ;;; ----------------------------------------------------------------------------
 
 ;; Returns the list of non-negativity length facts established by the enclosing function's entry guards.
-(def xa-vlu-facts (subst)
-  (if (null subst) nil (get subst " ?vlfacts")))
+(def xa-vlu-facts (subst) (if (null subst) nil (get subst " ?vlfacts")))
 
 ;; Adds `l` to `acc` only when it is a compound length whose non-negativity is not already syntactic.
-(def- xa-vlu-add-fact (l acc)
-  (if (and (xa-vlin-p l) (null (xa-vlin-nonneg-syn-p l))) (cons l acc) acc))
+(def- xa-vlu-add-fact (l acc) (if (and (xa-vlin-p l) (null (xa-vlin-nonneg-syn-p l))) (cons l acc) acc))
 
 ;; Collects guaranteed non-negativity facts from top-level non-nullable `"vn"` parameter types.
 (def- xa-vlu-param-facts (pts acc)
   (if (null pts)
     acc
     (let ((p (car pts)))
-      (xa-vlu-param-facts (cdr pts)
-        (if (xa-gtyp-vn-p p) (xa-vlu-add-fact (nth 3 p) acc) acc)))))
+      (xa-vlu-param-facts (cdr pts) (if (xa-gtyp-vn-p p) (xa-vlu-add-fact (nth 3 p) acc) acc)))))
 
 ;; Collects guaranteed non-negativity facts from a function's return type (guarded at entry).
 (def- xa-vlu-ret-facts (ret acc)
@@ -215,13 +207,11 @@
 
 ;; Opens a new call-level length transaction on `dyn`, saving any outer transaction for restoration.
 (def xa-vlu-tx-open (dyn)
-  (let* ((s0 (car dyn))
-         (outer (if (null s0) nil (get s0 " ?vltx"))))
+  (let* ((s0 (car dyn)) (outer (if (null s0) nil (get s0 " ?vltx"))))
     (cons (xa-avl-put " ?vltx" (list nil nil outer nil) s0) (cdr dyn))))
 
 ;; Restores the outer transaction slot after a transaction finishes or rolls back.
-(def- xa-vlu-tx-restore (subst outer)
-  (xa-avl-put " ?vltx" outer subst))
+(def- xa-vlu-tx-restore (subst outer) (xa-avl-put " ?vltx" outer subst))
 
 ;; Records one length equation `(actual expected)` into the active transaction in `subst`.
 (def xa-vlu-tx-add (l1 l2 subst)
@@ -238,8 +228,7 @@
 
 ;; Marks every unbound flexible variable inside length slot `l` under `subst` as absorbed via work arithmetic.
 (def- xa-vlu-tx-absorb-slot-work (l subst abs)
-  (let ((w (xa-vlu-subst-work l subst)))
-    (if (null w) abs (xa-vlu-tx-absorb-terms (nth 1 w) abs))))
+  (let ((w (xa-vlu-subst-work l subst))) (if (null w) abs (xa-vlu-tx-absorb-terms (nth 1 w) abs))))
 
 ;; Marks flexible length variables inside a single length slot `l` as absorbed when a tx is active.
 (def xa-vlu-tx-absorb-slot (l subst)
@@ -258,8 +247,7 @@
         subst))))
 
 ;; Exact integer division of signed `x` by positive `d > 0`, returning `nil` when `d` does not divide `x`.
-(def- xa-vlu-div-exact (x d)
-  (if (fx= (fxmod x d) 0) (fx/ x d) nil))
+(def- xa-vlu-div-exact (x d) (if (fx= (fxmod x d) 0) (fx/ x d) nil))
 
 ;; Divides every coefficient in `ts` by positive `d > 0`, returning `(t . quotients)` or `nil`.
 (def- xa-vlu-div-terms (ts d acc)
@@ -330,8 +318,7 @@
                (e1 (if (null (nth 1 ed)) (nth 0 eq0) (nth 1 ed)))
                (e2 (if (null (nth 2 ed)) (nth 1 eq0) (nth 2 ed))))
           (cond
-            ((null ts)
-             (if (= c0 0) (xa-vlu-prep-rows (cdr eqs) subst seen acc) (list 'mismatch e1 e2)))
+            ((null ts) (if (= c0 0) (xa-vlu-prep-rows (cdr eqs) subst seen acc) (list 'mismatch e1 e2)))
             (t
              (let* ((sc (xa-vlu-row-scan c0 ts 0 t t)) (g (car sc)))
                (if (cdr sc) (list 'mismatch e1 e2)
@@ -454,8 +441,7 @@
     ((pairp ts)
      (let ((v (cdr (car ts)))) (xa-vlu-h2-ok-p i m rmap dead (cdr ts) (+ r2 (* v v)) p b1 lim)))
     ((> r2 0)
-     (let ((p1 (* p r2)))
-       (if (> p1 lim) nil (xa-vlu-h2-ok-p (fx+ i 1) m rmap dead nil 0 p1 b1 lim))))
+     (let ((p1 (* p r2))) (if (> p1 lim) nil (xa-vlu-h2-ok-p (fx+ i 1) m rmap dead nil 0 p1 b1 lim))))
     ((fx>= i m) (let ((be (if (= b1 0) 1 b1))) (<= (* p (* be be)) lim)))
     ((xa-sb-has-p i dead) (xa-vlu-h2-ok-p (fx+ i 1) m rmap dead nil 0 p b1 lim))
     (t
@@ -639,8 +625,7 @@
   (cond
     ((and (pairp ts0) (fx< (car (car ts0)) n))
      (xa-vlu-strip-tab tab n (cdr ts0) b0 rhs0 (cons (car ts0) tacc) acc))
-    ((fx>= b0 0)
-     (xa-vlu-strip-tab tab n nil -1 0 nil (cons (cons b0 (cons rhs0 (reverse tacc))) acc)))
+    ((fx>= b0 0) (xa-vlu-strip-tab tab n nil -1 0 nil (cons (cons b0 (cons rhs0 (reverse tacc))) acc)))
     ((null tab) (reverse acc))
     (t (let ((ent (car tab)))
          (if (fx>= (car ent) n)
@@ -673,8 +658,7 @@
   (cond
     ((fx< j n)
      (xa-vlu-z0-prep (fx+ j 1) n pos (if (xa-sb-has-p j pos) ots (cons (cons j 1) ots)) tab obj d0))
-    ((null obj)
-     (if (null ots) 'done (xa-vlu-z0-prep n n pos nil tab (cons 0 (reverse ots)) 1)))
+    ((null obj) (if (null ots) 'done (xa-vlu-z0-prep n n pos nil tab (cons 0 (reverse ots)) 1)))
     ((null tab) (cons obj d0))
     (t (let* ((ent (car tab)) (cb (xa-vlu-sp-comb obj (cdr ent) (car ent) d0 nil 0 nil nil)))
          (xa-vlu-z0-prep n n pos nil (cdr tab) (car cb) (cdr cb))))))
@@ -767,8 +751,7 @@
 
 ;; Runs Step 2 (Simplex Phase I + Minimal Face `Z_0`) and Step 3 (Bareiss + Modulo-`D` Column HNF) on `olist-rev`.
 (def- xa-vlu-check-poly (olist-rev m n e1 e2)
-  (let* ((bd (xa-vlu-spx-build olist-rev n nil 0 nil))
-         (p1 (xa-vlu-spx-run (car bd) (cdr bd) 1 n 4096 0)))
+  (let* ((bd (xa-vlu-spx-build olist-rev n nil 0 nil)) (p1 (xa-vlu-spx-run (car bd) (cdr bd) 1 n 4096 0)))
     (cond
       ((eq (car p1) 'budget) '(ok))
       ((and (eq (car p1) 'opt) (> (car (nth 2 p1)) 0)) (list 'mismatch e1 e2))
@@ -776,8 +759,7 @@
        (let* ((tab1 (xa-vlu-clean-art (nth 1 p1) (nth 1 p1) n))
               (pos (xa-vlu-spx-z0 tab1 (xa-vlu-mark-pos tab1 nil -1) n 4096)))
          (if (null pos) '(ok)
-           (let* ((br (xa-vlu-bar-loop olist-rev 1 nil 0 0 nil nil pos))
-                  (d (car br)) (basis (cdr br)))
+           (let* ((br (xa-vlu-bar-loop olist-rev 1 nil 0 0 nil nil pos)) (d (car br)) (basis (cdr br)))
              (if (or (null basis) (= d 1)) '(ok)
                (let* ((r (xa-list-len basis))
                       (tr (xa-vlu-hnf-build basis (fx- r 1) nil d nil nil nil nil)))
@@ -809,8 +791,7 @@
 ;; Verifies consistency of every independent connected component in `comps`.
 (def- xa-vlu-check-comps (comps)
   (if (null comps) '(ok)
-    (let ((r (xa-vlu-check-comp (car comps))))
-      (if (eq (car r) 'ok) (xa-vlu-check-comps (cdr comps)) r))))
+    (let ((r (xa-vlu-check-comp (car comps)))) (if (eq (car r) 'ok) (xa-vlu-check-comps (cdr comps)) r))))
 
 ;; Runs one pass of 1-variable elimination over pending equations, binding every solved flexible variable.
 (def- xa-vlu-solve-pass (eqs subst facts rem prog)
@@ -881,10 +862,7 @@
 
 ;; Merges all keys from absorbed-UV map `src` into `dst`.
 (def- xa-vlu-abs-merge (src dst)
-  (cond
-    ((null src) dst)
-    ((null dst) src)
-    (t (xa-str-list-to-avl (map-keys src) dst))))
+  (cond ((null src) dst) ((null dst) src) (t (xa-str-list-to-avl (map-keys src) dst))))
 
 ;; Strips probe substitutions from collected union branches, leaving `(eqs abs disjs t1 m)`.
 (def- xa-vlu-strip-branches (bs acc)
@@ -940,8 +918,7 @@
 (def- xa-vlu-filter-branches (bs subst rem facts acc last-err)
   (if (null bs)
     (cons (reverse acc) last-err)
-    (let* ((b (car bs))
-           (res (xa-vlu-solve-fix (xa-append-fast rem (nth 0 b)) subst facts)))
+    (let* ((b (car bs)) (res (xa-vlu-solve-fix (xa-append-fast rem (nth 0 b)) subst facts)))
       (if (eq (car res) 'ok)
         (xa-vlu-filter-branches (cdr bs) subst rem facts (cons b acc) last-err)
         (xa-vlu-filter-branches (cdr bs) subst rem facts acc res)))))
@@ -1018,26 +995,19 @@
 
 ;; Non-raising commit of the active transaction on `dyn`: returns `(t . dyn')` on success or `(nil . err)`.
 (def xa-vlu-tx-commit (dyn)
-  (let* ((s0 (car dyn))
-         (tx (if (null s0) nil (get s0 " ?vltx"))))
+  (let* ((s0 (car dyn)) (tx (if (null s0) nil (get s0 " ?vltx"))))
     (if (null tx)
       (cons t dyn)
-      (let ((eqs (nth 0 tx))
-            (abs (nth 1 tx))
-            (outer (nth 2 tx))
-            (disjs (nth 3 tx)))
+      (let ((eqs (nth 0 tx)) (abs (nth 1 tx)) (outer (nth 2 tx)) (disjs (nth 3 tx)))
         (cond
-          ((and (null eqs) (null disjs))
-           (cons t (cons (xa-vlu-tx-restore s0 outer) (cdr dyn))))
+          ((and (null eqs) (null disjs)) (cons t (cons (xa-vlu-tx-restore s0 outer) (cdr dyn))))
           ((null disjs)
            (let* ((s1 (xa-vlu-tx-restore s0 outer))
                   (res (xa-vlu-solve-fix (reverse eqs) s1 (xa-vlu-facts s1))))
              (if (not (eq (car res) 'ok))
                (cons nil res)
                (let ((cr (xa-vlu-chk-rem (nth 2 res) (nth 1 res) abs)))
-                 (if (eq (car cr) 'ok)
-                   (cons t (cons (nth 1 res) (cdr dyn)))
-                   (cons nil cr))))))
+                 (if (eq (car cr) 'ok) (cons t (cons (nth 1 res) (cdr dyn))) (cons nil cr))))))
           (t
            (let* ((s1 (xa-avl-put " ?vlrec" nil (xa-vlu-tx-restore s0 nil)))
                   (sr (xa-vlu-search-disjs (list (list s1 (reverse eqs) abs (reverse disjs) nil)) 256 nil)))
@@ -1078,8 +1048,7 @@
 
 ;; Commits the active transaction on `dyn` or raises the exact C4/C5/C6/C7 diagnostic.
 (def xa-vlu-tx-commit-or-raise (dyn)
-  (let ((r (xa-vlu-tx-commit dyn)))
-    (if (car r) (cdr r) (xa-vlu-tx-raise (cdr r) (car dyn)))))
+  (let ((r (xa-vlu-tx-commit dyn))) (if (car r) (cdr r) (xa-vlu-tx-raise (cdr r) (car dyn)))))
 
 ;; Runs `xa-gtyp-chk-arg-pairs` with `tmap` display names installed for length diagnostics.
 (def xa-vlu-chk-arg-pairs-tmap (hn args exps tmap state dyn)
@@ -1112,12 +1081,10 @@
 ;;; ----------------------------------------------------------------------------
 
 ;; Raises a formatted vector-builtin argument type error for enclosing function `fn` and builtin `hn`.
-(def- xa-vlu-arg-err (fn hn msg)
-  (error (xa-cat5 "Type error in " fn ": argument to " hn msg)))
+(def- xa-vlu-arg-err (fn hn msg) (error (xa-cat5 "Type error in " fn ": argument to " hn msg)))
 
 ;; Raises `"Type error in <fn>: argument to <hn> expected <exp>, got <got>"`.
-(def- xa-vlu-exp-err (fn hn exp got)
-  (xa-vlu-arg-err fn hn (xa-cat4 " expected " exp ", got " got)))
+(def- xa-vlu-exp-err (fn hn exp got) (xa-vlu-arg-err fn hn (xa-cat4 " expected " exp ", got " got)))
 
 ;; Closes heterogeneous element list `es` into a union under strict mode or when carrying pids/effects/neg-obligations.
 (def- xa-vlu-close-elems (es subst)

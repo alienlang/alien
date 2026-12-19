@@ -1362,10 +1362,10 @@
 ;; 3b. Shared MIR Identical-Tail-Loop Deduplication & 4/8-Wide i32 Loop Vectorizer Engine (x86-64 + AArch64)
 ;; ---------------------------------------------------------------------------------------------------------------
 
-(def xa-be-lv2 (a b acc) (cons (list a b) acc))
-(def xa-be-lv3 (a b c acc) (cons (list a b c) acc))
-(def xa-be-lv4 (a b c d acc) (cons (list a b c d) acc))
-(def xa-be-lv5 (a b c d e acc) (cons (list a b c d e) acc))
+(def xa-be-lv2 (a b acc) (xa-cl2 a b acc))
+(def xa-be-lv3 (a b c acc) (xa-cl3 a b c acc))
+(def xa-be-lv4 (a b c d acc) (xa-cl4 a b c d acc))
+(def xa-be-lv5 (a b c d e acc) (xa-cl5 a b c d e acc))
 (def- xa-be-leaf-lbl-op (a64-p) (if a64-p 'lbl 0))
 (def- xa-be-leaf-ret-ins (a64-p) (if a64-p '(ret) '(21)))
 (def- xa-be-leaf-drop-align (xs a64-p)
@@ -1617,8 +1617,7 @@
                  (cons (list 210 dst (nth 1 dag) vidx disp vsc 1) acc))))
             ((eq tag 'bswap)
              (xa-be-leaf-vec4-emit-wl
-               (cons (list 'ev (nth 1 dag) dst)
-                 (cons (cons 'emit (if a64-p (list 'v-rev32 dst dst) (list 156 dst xbs))) r))
+               (xa-cl3 'ev (nth 1 dag) dst (cons (cons 'emit (if a64-p (list 'v-rev32 dst dst) (list 156 dst xbs))) r))
                vidx vsc disp xbs cmap a64-p acc))
             (t (let* ((rhs (nth 2 dag)) (im-p (and (pairp rhs) (eq (car rhs) 'imm)))
                       (r2 (if im-p (get cmap (nth 1 rhs)) (fx+ dst 1)))
@@ -1627,7 +1626,7 @@
                                   (if (or (eq tag 'add) (eq tag 'sub)) 's4 'b16) dst dst r2)
                             (list (case tag (and 195) (or 83) (xor 168) (add 154) (else 199)) dst r2)))
                       (w1 (cons (cons 'emit ei) r)))
-                 (xa-be-leaf-vec4-emit-wl (cons (list 'ev (nth 1 dag) dst) (if im-p w1 (cons (list 'ev rhs (fx+ dst 1)) w1)))
+                 (xa-be-leaf-vec4-emit-wl (xa-cl3 'ev (nth 1 dag) dst (if im-p w1 (xa-cl3 'ev rhs (fx+ dst 1) w1)))
                    vidx vsc disp xbs cmap a64-p acc)))))))))
 (def xa-be-leaf-vec4-e4 (dag vreg dst vidx vsc disp cm a64-p acc)
   (let ((a1 (xa-be-leaf-vec4-emit-wl (list (list 'ev dag vreg)) vidx vsc disp 5 cm a64-p acc)))

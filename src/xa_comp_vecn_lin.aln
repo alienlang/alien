@@ -3,8 +3,7 @@
 ;;; ============================================================================
 
 ;; Identifies the compound slot; atomic counts and type parameter terms are unchanged.
-(def xa-vlin-p (x)
-  (and (pairp x) (equal (car x) "lin")))
+(def xa-vlin-p (x) (and (pairp x) (equal (car x) "lin")))
 
 ;; Gives every variable an identity independent of its diagnostic spelling.
 (def xa-vlin-key (v)
@@ -19,13 +18,11 @@
   (cond
     ((xa-vlin-p x) (cdr x))
     ((xa-vecn-int-lit-p x) (list x nil))
-    ((or (stringp x) (xa-vecn-len-var-p x) (xa-vecn-len-rigid-p x))
-     (list 0 (list (cons x 1))))
+    ((or (stringp x) (xa-vecn-len-var-p x) (xa-vecn-len-rigid-p x)) (list 0 (list (cons x 1))))
     (t nil)))
 
 ;; Checks signed bounds without negating an arbitrary input first.
-(def xa-vlin-in-bound-p (x lim)
-  (and (xa-vecn-int-lit-p x) (>= x (- 0 lim)) (<= x lim)))
+(def xa-vlin-in-bound-p (x lim) (and (xa-vecn-int-lit-p x) (>= x (- 0 lim)) (<= x lim)))
 
 ;; Adds signed coefficients by identity and drops zero terms immediately; `vk` is `v`'s identity key, computed once
 ;; per insertion by the caller rather than on every step of the sorted walk.
@@ -51,9 +48,7 @@
     (cons t ts)
     (let* ((v (car (car xs))) (c (cdr (car xs)))
            (r (if (xa-vlin-in-bound-p c 1125899906842624) (xa-vlin-insert v (xa-vlin-key v) c ts nil) nil)))
-      (if (null r)
-        nil
-        (xa-vlin-insert-all (cdr xs) (cdr r))))))
+      (if (null r) nil (xa-vlin-insert-all (cdr xs) (cdr r))))))
 
 ;; Checks the canonical coefficient budget after cancellations have been folded.
 (def- xa-vlin-coeffs-in-bound-p (ts lim)
@@ -73,9 +68,7 @@
 (def- xa-vlin-pack (c terms)
   (if (and (xa-vlin-in-bound-p c 1048576) (<= (xa-list-len terms) 16))
     (let ((r (xa-vlin-insert-all terms nil)))
-      (if (and r (xa-vlin-coeffs-in-bound-p (cdr r) 1048576))
-        (xa-vlin-collapse c (cdr r))
-        nil))
+      (if (and r (xa-vlin-coeffs-in-bound-p (cdr r) 1048576)) (xa-vlin-collapse c (cdr r)) nil))
     nil))
 
 ;; Scales already bounded work terms; no unchecked wide multiplication can reach the compiler.
@@ -91,8 +84,7 @@
 ;; Combines work forms before imposing the final canonical scale limit.
 (def xa-vlin-work-add (a b)
   (if (and a b)
-    (let* ((c (+ (car a) (car b)))
-           (r (xa-vlin-insert-all (nth 1 b) (nth 1 a))))
+    (let* ((c (+ (car a) (car b))) (r (xa-vlin-insert-all (nth 1 b) (nth 1 a))))
       (if (and r (xa-vlin-in-bound-p c 1125899906842624) (<= (xa-list-len (cdr r)) 16))
         (list c (cdr r))
         nil))
@@ -112,8 +104,7 @@
     nil))
 
 ;; Computes a bounded affine sum for length inference.
-(def xa-vlin-add (a b)
-  (xa-vlin-work-slot (xa-vlin-work-add (xa-vlin-parts a) (xa-vlin-parts b))))
+(def xa-vlin-add (a b) (xa-vlin-work-slot (xa-vlin-work-add (xa-vlin-parts a) (xa-vlin-parts b))))
 
 ;; Computes a bounded affine difference for inference and entailment.
 (def xa-vlin-sub (a b)
@@ -124,8 +115,7 @@
   (error (cat "Type error: length " (cat (xa-std-format-sexp expr) " exceeds the length budget"))))
 
 ;; Names a negative literal or folded constant in a C1 diagnostic.
-(def- xa-vlin-negative-error (n)
-  (error (cat "Type error: length " (cat (str n) " is negative"))))
+(def- xa-vlin-negative-error (n) (error (cat "Type error: length " (cat (str n) " is negative"))))
 
 ;; Scans operand nodes and source variable names, even variables that later cancel.
 (def- xa-vlin-scan (pending count names expr signed)
@@ -191,15 +181,11 @@
       (t (list slot names)))))
 
 ;; Normalizes a surface length with the declaration grammar and work budget.
-(def xa-vlin-parse (expr)
-  (car (xa-vlin-parse-data expr nil)))
+(def xa-vlin-parse (expr) (car (xa-vlin-parse-data expr nil)))
 
 ;; Prints the stable name of a term; flexible ids without a source name stay anonymous.
 (def- xa-vlin-name (v)
-  (cond
-    ((stringp v) v)
-    ((and (xa-vecn-len-rigid-p v) (stringp (nth 1 v))) (nth 1 v))
-    (t "_")))
+  (cond ((stringp v) v) ((and (xa-vecn-len-rigid-p v) (stringp (nth 1 v))) (nth 1 v)) (t "_")))
 
 ;; Builds a sum of at most eight operands per node via right-associated chunks of seven.
 (def- xa-vlin-sum-tail (xs n acc)
@@ -233,18 +219,15 @@
     (if (null ns) (xa-vlin-sum-tree ps) (list '- (xa-vlin-sum-tree ps) (xa-vlin-sum-tree ns)))))
 
 ;; Produces parser-valid diagnostic and XIF text without exposing the descriptor format.
-(def xa-vlin-fmt-user (x)
-  (xa-std-format-sexp (xa-vlin-user-tree x)))
+(def xa-vlin-fmt-user (x) (xa-std-format-sexp (xa-vlin-user-tree x)))
 
 ;; Encodes a canonical slot using the uppercase prefix unreachable by lowercase names.
 (def- xa-vlin-desc-suffix (x)
-  (let* ((c (nth 1 x)) (ts (nth 2 x))
-         (xs (xa-vlin-print-terms ts 0 (if (equal c 0) nil (list c)))))
+  (let* ((c (nth 1 x)) (ts (nth 2 x)) (xs (xa-vlin-print-terms ts 0 (if (equal c 0) nil (list c)))))
     (cat "#L:" (xa-std-format-sexp (xa-vlin-sum-tree xs)))))
 
 ;; Detects the compound encoding without confusing it with a bar-quoted length name.
-(def xa-vlin-desc-suffix-p (s)
-  (and (stringp s) (>= (len s) 3) (string-eq-at s 0 "#L:")))
+(def xa-vlin-desc-suffix-p (s) (and (stringp s) (>= (len s) 3) (string-eq-at s 0 "#L:")))
 
 ;; Reads only a compound descriptor's suffix, never source text supplied by a user.
 (def xa-vlin-desc-parse (s)
@@ -253,19 +236,14 @@
     nil))
 
 ;; Recognizes a sum whose constant and every coefficient are non-negative.
-(def- xa-vlin-work-nonneg-p (w)
-  (and w (>= (car w) 0) (xa-vlin-terms-nonneg-p (nth 1 w))))
+(def- xa-vlin-work-nonneg-p (w) (and w (>= (car w) 0) (xa-vlin-terms-nonneg-p (nth 1 w))))
 
 ;; Tests positivity over length variables, all of which denote non-negative integers.
 (def- xa-vlin-terms-nonneg-p (ts)
-  (cond
-    ((null ts) t)
-    ((> (cdr (car ts)) 0) (xa-vlin-terms-nonneg-p (cdr ts)))
-    (t nil)))
+  (cond ((null ts) t) ((> (cdr (car ts)) 0) (xa-vlin-terms-nonneg-p (cdr ts))) (t nil)))
 
 ;; Tests a length for non-negativity without any other signature hypothesis.
-(def xa-vlin-nonneg-syn-p (x)
-  (xa-vlin-work-nonneg-p (xa-vlin-parts x)))
+(def xa-vlin-nonneg-syn-p (x) (xa-vlin-work-nonneg-p (xa-vlin-parts x)))
 
 ;; Uses one signature fact at a time, avoiding optimistic combinations of inequalities.
 (def- xa-vlin-nonneg-facts (w fs)
@@ -276,8 +254,7 @@
 
 ;; Entails non-negativity from the orthant or one already established signature fact.
 (def xa-vlin-nonneg-p (x facts)
-  (let ((w (xa-vlin-parts x)))
-    (or (xa-vlin-work-nonneg-p w) (xa-vlin-nonneg-facts w facts))))
+  (let ((w (xa-vlin-parts x))) (or (xa-vlin-work-nonneg-p w) (xa-vlin-nonneg-facts w facts))))
 
 ;; Rejects a compound length anywhere inside a record field before record metadata is normalized.
 (def xa-vlin-check-record-fields (pending)
@@ -304,10 +281,7 @@
 (def xa-vlin-norm-len (expr typ stbl isstypes tpset allow_alltp)
   (let* ((parsed (xa-vlin-parse-data expr nil)) (x (car parsed))
          (_ (xa-vlin-check-names (nth 1 parsed) typ stbl isstypes tpset allow_alltp)))
-    (cond
-      ((xa-vlin-p x) (xa-vlin-desc-suffix x))
-      ((stringp x) (xa-vecn-sym-suffix x))
-      (t x))))
+    (cond ((xa-vlin-p x) (xa-vlin-desc-suffix x)) ((stringp x) (xa-vecn-sym-suffix x)) (t x))))
 
 ;; Pushes all names of a compound length into the existing type-parameter role scan.
 (def xa-vlin-role-items (names rem)
@@ -340,12 +314,10 @@
 
 ;; Recovers a compound slot from a normalized vector kind, looking through nullability.
 (def xa-vlin-ptype-lin (pt)
-  (xa-vlin-desc-parse
-    (xa-vecn-desc-suffix (if (xa-vecn-ptype-opt-p pt) (sub pt 4 (len pt)) pt))))
+  (xa-vlin-desc-parse (xa-vecn-desc-suffix (if (xa-vecn-ptype-opt-p pt) (sub pt 4 (len pt)) pt))))
 
 ;; Recognizes normalized unions, including nullable unions represented as a pair.
-(def xa-vlin-ptype-union-p (pt)
-  (or (xa-air-l-gk-or-p pt) (xa-air-l-ty-opt-p pt)))
+(def xa-vlin-ptype-union-p (pt) (or (xa-air-l-gk-or-p pt) (xa-air-l-ty-opt-p pt)))
 
 ;; Collects normalized compound members from a type with runtime union dispatch.
 (def- xa-vlin-union-slots (members acc)
@@ -363,8 +335,7 @@
 
 ;; Marks union occurrences as conditional so they cannot anchor an unrelated comparison.
 (def xa-vlin-union-occs (slots p acc)
-  (if (null slots) acc
-    (xa-vlin-union-occs (cdr slots) p (cons (list p (car slots) t 'union) acc))))
+  (if (null slots) acc (xa-vlin-union-occs (cdr slots) p (cons (list p (car slots) t 'union) acc))))
 
 ;; Validates all variables before dead function elimination, with the declared type in diagnostics.
 (def- xa-vlin-chk-anchored (slots tbl raw)
@@ -401,8 +372,7 @@
 
 ;; Distinguishes direct record fields from nested reads that cannot introduce an anchor.
 (def- xa-vlin-direct-p (exp param)
-  (or (equal exp param)
-    (and (pairp exp) (eq (car exp) '__xa_b_map-get) (equal (nth 1 exp) param))))
+  (or (equal exp param) (and (pairp exp) (eq (car exp) '__xa_b_map-get) (equal (nth 1 exp) param))))
 
 ;; Collects the leftmost guaranteed atomic anchor for each name.
 (def- xa-vlin-atomic-anchors (occs p tbl)
@@ -476,8 +446,7 @@
 
 ;; Substitutes the established anchors into a canonical runtime length relation.
 (def- xa-vlin-guard-expr (x tbl)
-  (let ((w (xa-vlin-parts x)))
-    (xa-vlin-guard-sum (xa-vlin-guard-terms (nth 1 w) tbl x nil) (car w))))
+  (let ((w (xa-vlin-parts x))) (xa-vlin-guard-sum (xa-vlin-guard-terms (nth 1 w) tbl x nil) (car w))))
 
 ;; Finds the prerequisite of a self-anchor, if this occurrence introduced one.
 (def- xa-vlin-self-guard (o tbl)
@@ -495,8 +464,7 @@
 ;; Adds return-only non-negativity after validating that all its variables are anchored.
 (def- xa-vlin-return-pre (x tbl)
   (if (null x) nil
-    (let ((e (xa-vlin-guard-expr x tbl)))
-      (if (xa-vlin-nonneg-syn-p x) nil (list '__xa_b_>= e 0)))))
+    (let ((e (xa-vlin-guard-expr x tbl))) (if (xa-vlin-nonneg-syn-p x) nil (list '__xa_b_>= e 0)))))
 
 ;; Accumulates the two phases separately so source parameter order cannot affect anchors.
 (def- xa-vlin-param-guards (os tbl as rs)
@@ -516,23 +484,19 @@
       (list (list 'if g (xa-air-l-cmod-body-expr body) '(__xa_b_error "Runtime type error\n"))))))
 
 ;; Tests whether any normalized parameter type carries a compound length.
-(def- xa-vlin-params-p (pts)
-  (and pts (or (xa-vlin-ptype-slots (car pts)) (xa-vlin-params-p (cdr pts)))))
+(def- xa-vlin-params-p (pts) (and pts (or (xa-vlin-ptype-slots (car pts)) (xa-vlin-params-p (cdr pts)))))
 
 ;; Guards a union alternative's kind before reading a vector length for that alternative.
 (def- xa-vlin-union-guards (p ms tbl captures cmod acc)
   (if (null ms)
     (reverse acc)
-    (let* ((m (car ms))
-           (x (xa-vlin-ptype-lin m))
-           (g (xa-air-l-cmod-member-guard-expr p m cmod)))
+    (let* ((m (car ms)) (x (xa-vlin-ptype-lin m)) (g (xa-air-l-cmod-member-guard-expr p m cmod)))
       (if (null g)
         (list t)
         (let* ((e
                  (cond
                    ((null x) nil)
-                   (captures
-                    (cdr (xa-avl-get (xa-vlin-desc-suffix x) captures)))
+                   (captures (cdr (xa-avl-get (xa-vlin-desc-suffix x) captures)))
                    (t (xa-vlin-guard-expr x tbl))))
                (h (if (null e) g (list 'and g (list '__xa_b_= (list '__xa_b_len p) e)))))
           (xa-vlin-union-guards p (cdr ms) tbl captures cmod (cons h acc)))))))
@@ -642,10 +606,7 @@
 
 ;; Returns the byte stride per lane for a vector family header subtag.
 (def- xa-vlin-sv-subtag-stride (sub)
-  (cond
-    ((or (fx= sub 56) (fx= sub 136) (fx= sub 104)) 8)
-    ((or (fx= sub 88) (fx= sub 184)) 4)
-    (t 1)))
+  (cond ((or (fx= sub 56) (fx= sub 136) (fx= sub 104)) 8) ((or (fx= sub 88) (fx= sub 184)) 4) (t 1)))
 
 ;; Returns the runtime maximum element count enforced by vec-append/vec-sub for subtag `sub`.
 (def- xa-vlin-sv-max-len (sub)
@@ -678,21 +639,17 @@
                                      (equal rtn "rt_b_r4_nv12_row") (equal rtn "rt_fbip_r4_nv12_row"))) 248 nil))))
 
 ;; Returns the lowering state's known-shape map (FBIP slot 2), or nil when absent.
-(def- xa-vlin-sv-km (st)
-  (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 2))
+(def- xa-vlin-sv-km (st) (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 2))
 
 ;; True when lowering runs under `--no-typecheck`, disabling the small-vector fast path completely.
 (def xa-vlin-sv-notc-p (st)
-  (let ((km (xa-vlin-sv-km st)))
-    (and (not (null km)) (xa-sb-has-p " ?notc" km))))
+  (let ((km (xa-vlin-sv-km st))) (and (not (null km)) (xa-sb-has-p " ?notc" km))))
 
 ;; Builds the known-shape map key storing an SSA value's proven `(subtag . len)` pair.
-(def xa-vlin-sv-vs-key (v)
-  (cat v " vs"))
+(def xa-vlin-sv-vs-key (v) (cat v " vs"))
 
 ;; Builds the known-shape map key storing an SSA value's proven constant fixnum value.
-(def- xa-vlin-sv-ci-key (v)
-  (cat v " ci"))
+(def- xa-vlin-sv-ci-key (v) (cat v " ci"))
 
 ;; Stores a key-value entry into the lowering state's known-shape map (FBIP slot 2).
 (def- xa-vlin-sv-put-km (k val st)
@@ -703,8 +660,7 @@
 (def- xa-vlin-sv-find-vs-loop (ps st)
   (if (not (pairp ps))
     (cons nil st)
-    (let* ((p (car ps))
-           (dom (nth 2 p)))
+    (let* ((p (car ps)) (dom (nth 2 p)))
       (if (null dom)
         (cons (cons (nth 0 p) (nth 1 p)) st)
         (let ((dr (xa-air-opt-kb-sp-dom-p nil dom st)))
@@ -716,8 +672,7 @@
 (def- xa-vlin-sv-get-vs (v st)
   (if (or (not (stringp v)) (xa-vlin-sv-notc-p st))
     nil
-    (let* ((km (xa-vlin-sv-km st))
-           (hit (if (null km) nil (xa-sb-get-val (xa-vlin-sv-vs-key v) km))))
+    (let* ((km (xa-vlin-sv-km st)) (hit (if (null km) nil (xa-sb-get-val (xa-vlin-sv-vs-key v) km))))
       (cond
         ((not (pairp hit)) nil)
         ((numberp (car hit)) (if (numberp (cdr hit)) hit nil))
@@ -740,8 +695,7 @@
          (xa-vlin-sv-put-km k (cons ent (xa-air-opt-kb-sp-take old 7 nil)) st))))))
 
 ;; Records a globally proven `(subtag . len)` pair for SSA value `v` when typechecking is active.
-(def xa-vlin-sv-put-vs (v sub n st)
-  (xa-vlin-sv-put-vs-dom v sub n nil st))
+(def xa-vlin-sv-put-vs (v sub n st) (xa-vlin-sv-put-vs-dom v sub n nil st))
 
 ;; Records a constant fixnum value for SSA value `v` when typechecking is active.
 (def xa-vlin-sv-put-ci (v n st)
@@ -753,8 +707,7 @@
 (def- xa-vlin-sv-get-ci (v st)
   (if (or (not (stringp v)) (xa-vlin-sv-notc-p st))
     nil
-    (let* ((km (xa-vlin-sv-km st))
-           (hit (if (null km) nil (xa-sb-get-val (xa-vlin-sv-ci-key v) km))))
+    (let* ((km (xa-vlin-sv-km st)) (hit (if (null km) nil (xa-sb-get-val (xa-vlin-sv-ci-key v) km))))
       (if (and (numberp hit) (not (f64p hit))) hit nil))))
 
 ;; Copies any globally proven `(sub . N)` vector-shape fact from SSA value `v` to its refinement `nv`.
@@ -815,8 +768,7 @@
               (bn (if is-alias (xa-bi-name raw) raw))
               (ks (xa-vlin-sv-subtag-kind sub)))
          (and (or is-alias (xa-air-l-kw-free-p raw env fn-sigs))
-              (or (equal bn "len")
-                  (and (stringp ks) (equal bn (cat ks "-len"))))))))
+              (or (equal bn "len") (and (stringp ks) (equal bn (cat ks "-len"))))))))
 
 ;; Extracts constant non-negative length `N` from `(fx= (len p) N)` or `(= (len p) N)` (either operand order).
 (def- xa-vlin-sv-len-eq-n (e p sub env fn-sigs)
@@ -827,8 +779,7 @@
            (bn (if is-alias (xa-bi-name raw) raw))
            (a1 (nth 1 e))
            (a2 (nth 2 e)))
-      (if (and (or is-alias (xa-air-l-kw-free-p raw env fn-sigs))
-               (or (equal bn "fx=") (equal bn "=")))
+      (if (and (or is-alias (xa-air-l-kw-free-p raw env fn-sigs)) (or (equal bn "fx=") (equal bn "=")))
         (cond
           ((and (xa-vlin-sv-len-call-p a1 p sub env fn-sigs)
                 (numberp a2) (not (f64p a2)) (>= a2 0) (<= a2 (xa-vlin-sv-max-len sub)))
@@ -873,8 +824,7 @@
     ((or (not (stringp v)) (not (pairp rg0)) (xa-vlin-sv-notc-p st)) st)
     ((and (eq (car rg0) 'tvec) (numberp (nth 2 rg0)))
      (xa-vlin-sv-put-vs v (xa-vlin-sv-kind-subtag (nth 1 rg0)) (nth 2 rg0) st))
-    ((and (eq (car rg0) 'tup) (numberp (nth 1 rg0)))
-     (xa-vlin-sv-put-vs v 104 (nth 1 rg0) st))
+    ((and (eq (car rg0) 'tup) (numberp (nth 1 rg0))) (xa-vlin-sv-put-vs v 104 (nth 1 rg0) st))
     (t st)))
 
 ;; Notes proven vector shapes produced by `rt_b_*_vec_make` (constant length) and `rt_{b,fbip}_*_vec_set` (preserved).
@@ -893,9 +843,7 @@
           (let ((ssub (xa-vlin-sv-set-subtag rt-name)))
             (if (numberp ssub)
               (let ((sv (xa-vlin-sv-get-vs (car vnames) st)))
-                (if (and (pairp sv) (fx= (car sv) ssub))
-                  (xa-vlin-sv-put-vs res-v ssub (cdr sv) st)
-                  st))
+                (if (and (pairp sv) (fx= (car sv) ssub)) (xa-vlin-sv-put-vs res-v ssub (cdr sv) st) st))
               st)))))))
 
 ;; Loads boxed `val` elements `[idx, end)` from plain vector SSA `src`, prepending them in reverse onto `acc`.
@@ -910,8 +858,7 @@
   (if (null segs)
     (let ((r (xa-air-l-emit1 "vn" "val" "h.vec.new" (reverse acc) st)))
       (cons (car r) (xa-vlin-sv-put-vs (car r) 104 out (cdr r))))
-    (let* ((seg (car segs))
-           (lr (xa-vlin-sv-load-val-elems (nth 0 seg) (nth 1 seg) (nth 2 seg) acc st)))
+    (let* ((seg (car segs)) (lr (xa-vlin-sv-load-val-elems (nth 0 seg) (nth 1 seg) (nth 2 seg) acc st)))
       (xa-vlin-sv-emit-boxed-segs out (cdr segs) (car lr) (cdr lr)))))
 
 ;; Copies `nbytes` from tagged vector `src` at `src-off` to untagged alloc `p` at `dst-off` using 8/4/1-byte moves.
@@ -965,8 +912,7 @@
 
 ;; Emits a small constant-length slice `[lo, hi)` of proven vector `(v, sub, n)` when within the inline cap, else nil.
 (def- xa-vlin-sv-try-slice (v sub n lo hi st)
-  (let* ((out (if (and (numberp lo) (numberp hi)) (- hi lo) -1))
-         (cap (if (fx= sub 104) 12 16)))
+  (let* ((out (if (and (numberp lo) (numberp hi)) (- hi lo) -1)) (cap (if (fx= sub 104) 12 16)))
     (if (and (numberp lo) (numberp hi) (>= lo 0) (<= lo hi) (<= hi n) (>= out 0) (<= out cap))
       (if (fx= sub 104)
         (xa-vlin-sv-emit-boxed-segs out (list (list v lo hi)) nil st)
@@ -984,8 +930,7 @@
             (vb (nth 1 vnames))
             (sa (xa-vlin-sv-get-vs va st))
             (sb (xa-vlin-sv-get-vs vb st)))
-       (if (and (pairp sa) (pairp sb) (fx= (car sa) (car sb))
-                (fx<= (fx+ (cdr sa) (cdr sb)) 12))
+       (if (and (pairp sa) (pairp sb) (fx= (car sa) (car sb)) (fx<= (fx+ (cdr sa) (cdr sb)) 12))
          (let* ((sub (car sa)) (m (cdr sa)) (n (cdr sb)) (out (fx+ m n)))
            (if (fx= sub 104)
              (xa-vlin-sv-emit-boxed-segs out (list (list va 0 m) (list vb 0 n)) nil st)
@@ -1011,9 +956,7 @@
          nil)))
     ((and (equal rt-name "rt_b_vecx_tail") (fx= (xa-list-len vnames) 1))
      (let ((sv (xa-vlin-sv-get-vs (nth 0 vnames) st)))
-       (if (pairp sv)
-         (xa-vlin-sv-try-slice (nth 0 vnames) (car sv) (cdr sv) 1 (cdr sv) st)
-         nil)))
+       (if (pairp sv) (xa-vlin-sv-try-slice (nth 0 vnames) (car sv) (cdr sv) 1 (cdr sv) st) nil)))
     (t nil)))
 
 ;; Builds a closed-world frame `'vop` for constant-length vector append/slice builtins, or nil for other builtins.
@@ -1036,9 +979,7 @@
   (cond
     ((and (xa-air-l-cw-st-p k) (eq (car k) 'S) (eq (nth 1 k) 'tvec) (numberp (nth 3 k)))
      (cons (nth 2 k) (nth 3 k)))
-    (t
-     (let ((pl (xa-air-l-cw-st-plain-len k)))
-       (if (numberp pl) (cons "vec" pl) nil)))))
+    (t (let ((pl (xa-air-l-cw-st-plain-len k))) (if (numberp pl) (cons "vec" pl) nil)))))
 
 ;; Builds a closed-world fixed-length vector kind `(S tvec k N)` or `(S tup N)` for valid length `n`, else `'none`.
 (def- xa-vlin-sv-cw-mk-kind (k n)
@@ -1070,9 +1011,7 @@
                    (xa-vlin-sv-cw-mk-kind (car s0) (- b a))
                    'none))
                 ((eq op 'take)
-                 (if (and (>= b 0) (<= b (cdr s0)))
-                   (xa-vlin-sv-cw-mk-kind (car s0) b)
-                   'none))
+                 (if (and (>= b 0) (<= b (cdr s0))) (xa-vlin-sv-cw-mk-kind (car s0) b) 'none))
                 ((or (eq op 'drop) (eq op 'tail))
                  (if (and (>= a 0) (<= a (cdr s0)))
                    (xa-vlin-sv-cw-mk-kind (car s0) (- (cdr s0) a))
@@ -1090,9 +1029,7 @@
         (let ((tg (xa-air-v-op-tag o)))
           (cond
             ((eq tg 'imm-sym)
-             (let* ((s (str (xa-air-v-op-arg1 o)))
-                    (pt (xa-air-wproof-partner s))
-                    (a1 (put acc s t)))
+             (let* ((s (str (xa-air-v-op-arg1 o))) (pt (xa-air-wproof-partner s)) (a1 (put acc s t)))
                (xa-air-pwf-ext-refs-ops tl (if (null pt) a1 (put a1 pt t)))))
             ((eq tg 'blk-ref) (xa-air-pwf-ext-refs-ops (xa-append-fast (nth 2 o) tl) acc))
             ((eq tg 'sw-arm) (xa-air-pwf-ext-refs-ops (cons (nth 2 o) tl) acc))
@@ -1739,8 +1676,7 @@
 (def xa-air-opt-dom-span-bce-fn (fn)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (if (vecp blks) (vec-len blks) 0)))
     (if (or (fx< nb 3) (not (xa-air-opt-loop-enabled-p fn))) fn
-      (let* ((vt (xa-air-fn-valtbl fn))
-             (sc (xa-air-dsb-scan-blks blks 0 nb vt (map) (map) (map) (map))))
+      (let* ((vt (xa-air-fn-valtbl fn)) (sc (xa-air-dsb-scan-blks blks 0 nb vt (map) (map) (map) (map))))
         (if (fx= (map-len (nth 1 sc)) 0) fn
           (let* ((bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri-iv blks bi))
                  (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri))
@@ -1768,9 +1704,7 @@
 (def xa-air-opt-h-refine-prefix-ok-p (insts i n cval-m)
   (if (fx>= i n)
     t
-    (let* ((ins (vec-ref insts i))
-           (op (xa-air-inst-op ins))
-           (opstr (if (stringp op) op (str op))))
+    (let* ((ins (vec-ref insts i)) (op (xa-air-inst-op ins)) (opstr (if (stringp op) op (str op))))
       (if (not (equal opstr "h.refine"))
         t
         (let* ((dsts (xa-air-inst-dsts ins))
@@ -2003,8 +1937,7 @@
                                 (not (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blks tbi)) "handler")))
                          (put nn-em tbi (xa-air-dlf-nn-edge (xa-air-v-op-arg1 (car tas)) def-m len-m nn0)) nn-em))
                      nn-em)))
-      (xa-air-dlf-rpo (cdr rpo) blks bi idom pc def-m len-m vt
-        (put nn-st b nn0) nn-em1 ed1 sm1))))
+      (xa-air-dlf-rpo (cdr rpo) blks bi idom pc def-m len-m vt (put nn-st b nn0) nn-em1 ed1 sm1))))
 
 ;; Same-block scalar `l.load`/`l.loadx` GVN + disjoint-offset `l.store`/`l.storex` forwarding with dominated `nn-idx`.
 (def xa-air-opt-dom-load-fwd-fn (fn)

@@ -298,7 +298,7 @@
 (def- xa-be-leaf-save-slots (args top acc)
   (if (null args)
     (reverse acc)
-    (xa-be-leaf-save-slots (cdr args) (fx- top 8) (cons (list (car (car args)) (cdr (car args)) (fx- top 8)) acc))))
+    (xa-be-leaf-save-slots (cdr args) (fx- top 8) (xa-cl3 (car (car args)) (cdr (car args)) (fx- top 8) acc))))
 
 ;; Extract the Wave 4A-3 `"leaf-c-abi"` plan `#(leaf-c-abi cls-list tags td)` from data-map, or nil.
 (def xa-be-leaf-c-abi-plan (data-map)
@@ -425,7 +425,7 @@
 
 ;; `push r` for each register of cs, in order.
 (def- xa-be-x64-leaf-push-list (cs acc)
-  (if (null cs) (reverse acc) (xa-be-x64-leaf-push-list (cdr cs) (cons (list 18 (car cs)) acc))))
+  (if (null cs) (reverse acc) (xa-be-x64-leaf-push-list (cdr cs) (xa-cl2 18 (car cs) acc))))
 
 ;; Framed epilogue ending in `tail`: `[add rsp, n;] pop <cs_k..1>; pop rbp; tail`, with nothing after the last pop.
 (def xa-be-x64-leaf-epilogue (d tail)
@@ -434,7 +434,7 @@
 
 ;; `pop r` for each register of cs, in reverse push order (the last pushed register is popped first).
 (def- xa-be-x64-leaf-pop-rev (cs acc)
-  (if (null cs) acc (xa-be-x64-leaf-pop-rev (cdr cs) (cons (list 19 (car cs)) acc))))
+  (if (null cs) acc (xa-be-x64-leaf-pop-rev (cdr cs) (xa-cl2 19 (car cs) acc))))
 
 ;; Register-to-register save (`store-p`) or restore moves for frameless Tier-2 leaves: `reg-saves` entries are `(kind orig save)`.
 (def- xa-be-x64-leaf-reg-moves (rs store-p acc)
@@ -442,7 +442,7 @@
     (reverse acc)
     (let* ((s (car rs)) (g-p (eq (nth 0 s) 'g)) (orig (nth 1 s)) (bak (nth 2 s))
            (dst (if store-p bak orig)) (src (if store-p orig bak)))
-      (xa-be-x64-leaf-reg-moves (cdr rs) store-p (cons (list (if g-p 1 152) dst src) acc)))))
+      (xa-be-x64-leaf-reg-moves (cdr rs) store-p (xa-cl3 (if g-p 1 152) dst src acc)))))
 
 ;; Collect `(written-gpr-mask . written-xmm-mask)` across x86-64 leaf MIR `xs`, or `'fail` on any unrecognized op.
 (def- xa-be-x64-leaf-written-masks (xs wg wf)
@@ -504,14 +504,12 @@
 
 ;; The Tier-2 bailout stub: restore every raw argument, tear the frame down (if framed), and `jmp xa_lf_slow_<c-sym>`.
 (def xa-be-x64-leaf-bail-stub (d c-sym)
-  (cons (list 0 (xa-be-leaf-bail-lbl c-sym))
-    (xa-append-fast (xa-be-x64-leaf-slot-moves (xa-be-leaf-desc-saves d) nil nil)
+  (xa-cl2 0 (xa-be-leaf-bail-lbl c-sym) (xa-append-fast (xa-be-x64-leaf-slot-moves (xa-be-leaf-desc-saves d) nil nil)
       (xa-be-x64-leaf-epilogue d (list 7 (xa-be-leaf-slow-lbl c-sym))))))
 (def- xa-be-x64-leaf-bail-stub-rs (d c-sym reg-saves)
   (if (xa-be-leaf-desc-framed-p d)
     (xa-be-x64-leaf-bail-stub d c-sym)
-    (cons (list 0 (xa-be-leaf-bail-lbl c-sym))
-      (xa-append-fast (xa-be-x64-leaf-reg-moves reg-saves nil nil) (list (list 7 (xa-be-leaf-slow-lbl c-sym)))))))
+    (xa-cl2 0 (xa-be-leaf-bail-lbl c-sym) (xa-append-fast (xa-be-x64-leaf-reg-moves reg-saves nil nil) (list (list 7 (xa-be-leaf-slow-lbl c-sym)))))))
 
 ;; Replace every `ret` of the swept clone body with the framed epilogue (frameless bodies are returned unchanged).
 (def- xa-be-x64-leaf-frame-rets (body d acc)
@@ -526,8 +524,7 @@
 (def xa-be-x64-leaf-fast-body (c-sym body d tier pack)
   (xa-be-x64-leaf-fast-body-ex c-sym body d tier pack nil))
 (def- xa-be-x64-leaf-fast-body-ex (c-sym body d tier pack reg-saves)
-  (cons (list 0 (xa-be-leaf-fast-lbl c-sym))
-    (xa-append-fast (cond ((xa-be-leaf-desc-framed-p d) (xa-be-x64-leaf-prologue d))
+  (xa-cl2 0 (xa-be-leaf-fast-lbl c-sym) (xa-append-fast (cond ((xa-be-leaf-desc-framed-p d) (xa-be-x64-leaf-prologue d))
                           ((fx= tier 2) (xa-be-x64-leaf-reg-moves reg-saves t nil))
                           (t nil))
       (xa-append-fast pack
@@ -748,10 +745,10 @@
              ((fx< m 0) 'fail)
              ((equal op 21) (xa-be-x64-leaf-u-emit-insts (cdr xs) lm rmask win64-p mem-p t (cons ins acc) (fxor used m)))
              ((or (equal op 7) (equal op 8))
-              (xa-be-x64-leaf-u-emit-insts (cdr xs) lm rmask win64-p mem-p t (cons (list 7 (get lm (nth 1 ins))) acc) used))
+              (xa-be-x64-leaf-u-emit-insts (cdr xs) lm rmask win64-p mem-p t (xa-cl2 7 (get lm (nth 1 ins)) acc) used))
              ((or (equal op 5) (equal op 6))
               (xa-be-x64-leaf-u-emit-insts (cdr xs) lm rmask win64-p mem-p nil
-                (cons (list 5 (nth 1 ins) (get lm (nth 2 ins))) acc) used))
+                (xa-cl3 5 (nth 1 ins) (get lm (nth 2 ins)) acc) used))
              (t (xa-be-x64-leaf-u-emit-insts (cdr xs) lm rmask win64-p mem-p nil (cons ins acc) (fxor used m))))))))))
 
 ;; Emit the swept blocks in layout order under their clone labels: `(rev-acc . used-mask)` or 'fail.
@@ -761,7 +758,7 @@
     ((null (get seen (car (car blks)))) (xa-be-x64-leaf-u-emit-blks (cdr blks) seen lm rmask win64-p mem-p acc used))
     (t
      (let ((r (xa-be-x64-leaf-u-emit-insts (cdr (car blks)) lm rmask win64-p mem-p nil
-                (cons (list 0 (get lm (car (car blks)))) acc) used)))
+                (xa-cl2 0 (get lm (car (car blks))) acc) used)))
        (if (eq r 'fail) 'fail (xa-be-x64-leaf-u-emit-blks (cdr blks) seen lm rmask win64-p mem-p (car r) (cdr r)))))))
 
 ;; Number of branches to the bailout label left in the swept stream (Tier 2 iff positive).
@@ -1053,7 +1050,7 @@
                  (promo (cons 'gpr scratch))
                  (t (cons 'mem (fx+ (cdr h) delta))))))
       (xa-be-leaf-remap-stk-desc-loop (cdr stk-desc) delta body code isa scratch lbls bail (or pused promo)
-        (cons (list disp tg (nth 2 e) h1) acc)))))
+        (xa-cl4 disp tg (nth 2 e) h1 acc)))))
 
 ;; x86-64 MIR clone of a unified leaf body with optional Wave 4A-3 caller-stack descriptor `stk-desc` (or `#(stk-ro homes ro-lbls)`).
 ;; Independent MIR memory-provenance verifier (shared by x86-64 and AArch64; Section 3.3).
@@ -1422,7 +1419,7 @@
               (let* ((l (nth 1 ins)) (prev (if (has seen l) (get seen l) nil)))
                 (if (and (not (null prev)) (fx<= prev ok))
                   (xa-be-x64-leaf-avx2-guard-wl rest tails bail seen)
-                  (xa-be-x64-leaf-avx2-guard-wl (cons (list (cdr xs) ok -1 nil 0) rest) tails bail (put seen l ok)))))
+                  (xa-be-x64-leaf-avx2-guard-wl (xa-cl5 (cdr xs) ok -1 nil 0 rest) tails bail (put seen l ok)))))
              ((or (equal op 7) (equal op 8))
               (let ((tgt (nth 1 ins)))
                 (cond ((xa-be-leaf-bail-any-p tgt bail) (xa-be-x64-leaf-avx2-guard-wl rest tails bail seen))
@@ -1430,7 +1427,7 @@
                        (let ((prev (if (has seen tgt) (get seen tgt) nil)))
                          (if (and (not (null prev)) (fx<= prev ok))
                            (xa-be-x64-leaf-avx2-guard-wl rest tails bail seen)
-                           (xa-be-x64-leaf-avx2-guard-wl (cons (list (get tails tgt) ok -1 nil 0) rest) tails bail (put seen tgt ok)))))
+                           (xa-be-x64-leaf-avx2-guard-wl (xa-cl5 (get tails tgt) ok -1 nil 0 rest) tails bail (put seen tgt ok)))))
                       (t nil))))
              ((or (equal op 5) (equal op 6))
               (let* ((cc (nth 1 ins)) (tgt (nth 2 ins))
@@ -1442,15 +1439,15 @@
                        (let ((prev (if (has seen tgt) (get seen tgt) nil)))
                          (if (and (not (null prev)) (fx<= prev tok))
                            (xa-be-x64-leaf-avx2-guard-wl (cons ft rest) tails bail seen)
-                           (xa-be-x64-leaf-avx2-guard-wl (cons ft (cons (list (get tails tgt) tok -1 nil 0) rest))
+                           (xa-be-x64-leaf-avx2-guard-wl (cons ft (xa-cl5 (get tails tgt) tok -1 nil 0 rest))
                              tails bail (put seen tgt tok)))))
                       (t nil))))
              ((and (equal op 16) (or (equal (nth 2 ins) "rt_has_avx2_fma") (equal (nth 2 ins) "rt_has_avx512vl_dq")))
-              (xa-be-x64-leaf-avx2-guard-wl (cons (list (cdr xs) ok (nth 1 ins) nil (if (equal (nth 2 ins) "rt_has_avx512vl_dq") 2 1)) rest) tails bail seen))
+              (xa-be-x64-leaf-avx2-guard-wl (xa-cl5 (cdr xs) ok (nth 1 ins) nil (if (equal (nth 2 ins) "rt_has_avx512vl_dq") 2 1) rest) tails bail seen))
              ((and (fx>= gr 0)
                    (or (and (equal op 28) (equal (nth 1 ins) gr) (equal (nth 2 ins) gr))
                        (and (equal op 10) (equal (nth 1 ins) gr) (equal (nth 2 ins) 0))))
-              (xa-be-x64-leaf-avx2-guard-wl (cons (list (cdr xs) ok gr t gk) rest) tails bail seen))
+              (xa-be-x64-leaf-avx2-guard-wl (xa-cl5 (cdr xs) ok gr t gk rest) tails bail seen))
              (t
               (let* ((ws (xa-be-leaf-x64-gw ins))
                      (ngr (cond ((and (equal op 1) (equal (nth 2 ins) gr)) (nth 1 ins))
@@ -1458,7 +1455,7 @@
                                 (t gr)))
                      (ngk (if (fx< ngr 0) 0 gk))
                      (nfz (if (and fz (not (xa-be-x64-leaf-flags-may-write-p ins))) t nil)))
-                (xa-be-x64-leaf-avx2-guard-wl (cons (list (cdr xs) ok ngr nfz ngk) rest) tails bail seen))))))))))
+                (xa-be-x64-leaf-avx2-guard-wl (xa-cl5 (cdr xs) ok ngr nfz ngk rest) tails bail seen))))))))))
 ;; True when every entry-to-AVX2/AVX-512 path in `fwd` is guarded by its required runtime CPU feature branch.
 (def- xa-be-x64-leaf-avx2-guard-ok-p (fwd bail)
   (if (not (xa-be-x64-leaf-has-avx2-p fwd)) t
@@ -1564,7 +1561,7 @@
              (if (null loc) reg-pairs (cons (cons loc src) reg-pairs)) stk-loads)))
         ((equal cls "stack")
          (xa-be-x64-leaf-cabi-split (cdr params) (cdr cls-list) (cdr tags) loc-map vmap live-m use-cnt-m win64-p
-           reg-pairs (if (null loc) stk-loads (cons (list slot sz tg loc) stk-loads))))
+           reg-pairs (if (null loc) stk-loads (xa-cl4 slot sz tg loc stk-loads))))
         (t (error (cat "x64 leaf-c-abi: unexpected arg class: " (str cls))))))))
 
 ;; Emit read-only per-tag caller-stack loads `[rbp + 16 + slot]` for Wave 4A-3 `"leaf-c-abi"` (Sections 3.4, 3.5, 3.8).
@@ -1641,7 +1638,7 @@
                        ((eq (car xloc) 'xmm) (cons 'fpr (cdr xloc)))
                        (t 'bad))))
           (xa-be-x64-leaf-param-homes-loop (cdr params) (cdr cls-list) (cdr tags) loc-map vmap live-m fr use-cnt-m
-            (cons (list (fx+ 16 (nth 2 e)) tg (nth 3 e) home) acc)))))))
+            (xa-cl4 (fx+ 16 (nth 2 e)) tg (nth 3 e) home acc)))))))
 
 ;; Raw-argument register list `(kind . reg)` for Tier-2 `arg_save`, driven by `cls-list` (never saves `"stack"` slots).
 (def xa-be-x64-leaf-arg-regs-cls (cls-list win64-p acc)
@@ -1671,7 +1668,7 @@
 ;; reversed `acc`, branching `jne l-slow` immediately on failure while preserving `r11`, `rsp`, and all arg regs.
 (def- xa-be-x64-leaf-chk-cls (cls-list tags win64-p l-slow acc)
   (let* ((use-bias (fx>= (xa-be-leaf-cnt-tag61 tags 0) 2))
-         (a0 (if use-bias (cons (list 4 10 1152921504606846976) acc) acc)))
+         (a0 (if use-bias (xa-cl3 4 10 1152921504606846976 acc) acc)))
     (xa-be-x64-leaf-chk-cls-loop cls-list tags win64-p l-slow use-bias a0)))
 (def- xa-be-x64-leaf-chk-cls-loop (cls-list tags win64-p l-slow use-bias acc)
   (if (or (null cls-list) (null tags))
@@ -1685,22 +1682,22 @@
                   (let ((reg (nth slot regs)))
                     (cond
                       ((and use-bias s61-p)
-                       (->> acc (cons (list 148 0 reg 10 0 0)) (cons (list 35 0 61)) (cons (list 5 "ne" l-slow))))
+                       (->> acc (cons (list 148 0 reg 10 0 0)) (xa-cl3 35 0 61) (xa-cl3 5 "ne" l-slow)))
                       (s61-p
-                       (->> acc (cons (list 1 0 reg)) (cons (list 34 0 3)) (cons (list 36 0 3)) (cons (list 27 0 reg)) (cons (list 5 "ne" l-slow))))
+                       (->> acc (xa-cl3 1 0 reg) (xa-cl3 34 0 3) (xa-cl3 36 0 3) (xa-cl3 27 0 reg) (xa-cl3 5 "ne" l-slow)))
                       ((or u60-p (equal tg "tagged-56-ptr") (equal tg "raw-ptr56"))
-                       (->> acc (cons (list 1 0 reg)) (cons (list 35 0 (if u60-p 60 56))) (cons (list 5 "ne" l-slow))))
+                       (->> acc (xa-cl3 1 0 reg) (xa-cl3 35 0 (if u60-p 60 56)) (xa-cl3 5 "ne" l-slow)))
                       (t acc))))
                  ((equal cls "stack")
                   (let ((disp (fx+ 8 slot)))
                     (cond
                       ((and use-bias s61-p)
-                       (->> acc (cons (list 2 0 4 disp)) (cons (list 148 0 0 10 0 0)) (cons (list 35 0 61)) (cons (list 5 "ne" l-slow))))
+                       (->> acc (xa-cl4 2 0 4 disp) (cons (list 148 0 0 10 0 0)) (xa-cl3 35 0 61) (xa-cl3 5 "ne" l-slow)))
                       (s61-p
-                       (->> acc (cons (list 2 0 4 disp)) (cons (list 1 10 0)) (cons (list 34 10 3)) (cons (list 36 10 3))
-                            (cons (list 27 10 0)) (cons (list 5 "ne" l-slow))))
+                       (->> acc (xa-cl4 2 0 4 disp) (xa-cl3 1 10 0) (xa-cl3 34 10 3) (xa-cl3 36 10 3)
+                            (xa-cl3 27 10 0) (xa-cl3 5 "ne" l-slow)))
                       ((or u60-p (equal tg "tagged-56-ptr") (equal tg "raw-ptr56"))
-                       (->> acc (cons (list 2 0 4 disp)) (cons (list 35 0 (if u60-p 60 56))) (cons (list 5 "ne" l-slow))))
+                       (->> acc (xa-cl4 2 0 4 disp) (xa-cl3 35 0 (if u60-p 60 56)) (xa-cl3 5 "ne" l-slow)))
                       (t acc))))
                  (t acc))))
       (xa-be-x64-leaf-chk-cls-loop (cdr cls-list) (cdr tags) win64-p l-slow use-bias a1))))
@@ -1721,9 +1718,9 @@
                      ((equal tg "raw-i32-u") (xa-be-lv4 145 32 reg reg acc))
                      ((equal tg "raw-u32-u") (xa-be-lv3 56 reg reg acc))
                      ((equal tg "raw-bool")
-                      (->> acc (cons (list 141 reg)) (cons (list 28 reg reg)) (cons (list 140 "ne" reg)) (cons (list 141 reg))))
-                     ((equal tg "raw-i32") (cons (list 34 reg 3) (cons (list 145 32 reg reg) acc)))
-                     ((equal tg "raw-u32") (cons (list 34 reg 3) (cons (list 56 reg reg) acc)))
+                      (->> acc (xa-cl2 141 reg) (xa-cl3 28 reg reg) (xa-cl3 140 "ne" reg) (xa-cl2 141 reg)))
+                     ((equal tg "raw-i32") (xa-cl3 34 reg 3 (xa-cl4 145 32 reg reg acc)))
+                     ((equal tg "raw-u32") (xa-cl3 34 reg 3 (xa-cl3 56 reg reg acc)))
                      (t acc))))))
       (xa-be-x64-leaf-tag-cls (cdr cls-list) (cdr tags) win64-p a1))))
 
@@ -2076,21 +2073,21 @@
                          (or win64-p (fx>= (xa-be-x64-leaf-cnt-gpr eps 0) 6))))
          (g0 (if r11-i64-p
                (->> (list (list 0 c-sym) (list 51))
-                 (cons (list 16 11 "rt_lib_leaf_gate"))
-                 (cons (list 10 11 1))
-                 (cons (list 5 "ne" l-slow)))
+                 (xa-cl3 16 11 "rt_lib_leaf_gate")
+                 (xa-cl3 10 11 1)
+                 (xa-cl3 5 "ne" l-slow))
                (->> (list (list 0 c-sym) (list 51))
-                 (cons (list 16 11 "rt_lib_leaf_gate")))))
+                 (xa-cl3 16 11 "rt_lib_leaf_gate"))))
          (ga (if (not (null stk-cls))
                (xa-be-x64-leaf-chk-cls stk-cls tags win64-p l-slow g0)
                (xa-append-fast (xa-be-x64-leaf-g-early (xa-be-x64-leaf-chk-args-tramp3 eps win64-p r11-i64-p nil) l-slow nil) g0)))
-         (g1 (if r11-i64-p ga (->> ga (cons (list 10 11 1)) (cons (list 5 "ne" l-slow)))))
+         (g1 (if r11-i64-p ga (->> ga (xa-cl3 10 11 1) (xa-cl3 5 "ne" l-slow))))
          (g2 (cond
                (raw-p g1)
                ((not (null stk-cls)) (xa-be-x64-leaf-tag-cls stk-cls tags win64-p g1))
                (t (xa-be-x64-leaf-tag-args-td eps 0 0 0 win64-p g1)))))
     (if (equal (car slow0) (list 0 c-sym))
-      (xa-rev-prepend g2 (xa-append-fast (vec-ref cl 1) (cons (list 51) (cons (list 0 l-slow) (cdr slow0)))))
+      (xa-rev-prepend g2 (xa-append-fast (vec-ref cl 1) (cons (list 51) (xa-cl2 0 l-slow (cdr slow0)))))
       (error (cat "xa-be-x64-leaf-emit-tramp3: general trampoline must start at its C symbol: " c-sym)))))
 
 ;; The reversed entry-check stream rcode with every check's final `or r11, rax` / `or r11, r9` (each check's result is
@@ -2100,7 +2097,7 @@
   (cond
     ((null rcode) (reverse acc))
     ((or (equal (car rcode) (list 25 11 0)) (equal (car rcode) (list 25 11 9)))
-     (xa-be-x64-leaf-g-early (cdr rcode) slow (cons (list 5 "ne" slow) acc)))
+     (xa-be-x64-leaf-g-early (cdr rcode) slow (xa-cl3 5 "ne" slow acc)))
     (t (xa-be-x64-leaf-g-early (cdr rcode) slow (cons (car rcode) acc)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -2123,7 +2120,7 @@
 (def xa-obj-x64-leaf-unw-close (fn ins ops pro rel nk)
   (if (and (xa-obj-x64-leaf-fast-p fn) (equal (car ins) 12) (equal (nth 1 ins) 4) (numberp (nth 2 ins)) (fx> (nth 2 ins) 0)
            (fx= (fxand (nth 2 ins) 7) 0) (not (xa-obj-x64-unw-has-alloc-p ops)))
-    (cons rel (cons (list 'alloc rel (nth 2 ins)) ops))
+    (cons rel (xa-cl3 'alloc rel (nth 2 ins) ops))
     (cons pro (xa-obj-x64-unw-fp-close fn ops pro nk))))
 
 ;; Pushes `(r ...)` of a framed fast body read back from its code (after `push rbp; mov rbp, rsp`, from index i).
@@ -2315,8 +2312,7 @@
                        (t '((2 0 5 16) (2 10 5 24) (3 5 -48 0) (3 5 -40 10)
                             (2 0 5 32) (2 10 5 40) (3 5 -32 0) (3 5 -24 10)
                             (2 0 5 48) (2 10 5 56) (3 5 -16 0) (3 5 -8 10))))))
-      (cons (list 0 (xa-be-leaf-fast-lbl c-sym))
-        (xa-append-fast (xa-be-x64-leaf-prologue d)
+      (xa-cl2 0 (xa-be-leaf-fast-lbl c-sym) (xa-append-fast (xa-be-x64-leaf-prologue d)
           (xa-append-fast pack-regs
             (xa-append-fast pack-stk
               (xa-append-fast (list '(1 7 4) (list 9 rt-zc-sym)) (xa-be-x64-leaf-epilogue d '(21))))))))))
@@ -2332,7 +2328,7 @@
              (g1 (list (list 5 "ne" l-slow) '(10 11 1) '(16 11 "rt_lib_leaf_gate") '(51) (list 0 c-sym)))
              (fast (xa-be-x64-leaf-zc-fast-body c-sym (car m) (cdr m))))
         (if (equal (car slow0) (list 0 c-sym))
-          (xa-rev-prepend g1 (xa-append-fast fast (cons '(51) (cons (list 0 l-slow) (cdr slow0)))))
+          (xa-rev-prepend g1 (xa-append-fast fast (cons '(51) (xa-cl2 0 l-slow (cdr slow0)))))
           (error (cat "xa-be-x64-leaf-zc-tramp-try: general trampoline must start at its C symbol: " c-sym)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------

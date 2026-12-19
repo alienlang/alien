@@ -7,16 +7,13 @@
 ;;; ----------------------------------------------------------------------------
 
 ;; Emit raw x86-64 instruction bytes onto an xa-asm accumulator.
-(def xa-aead-emit-bytes (acc bs)
-  (xa-asm acc (ascii (xa-md-bytes-loop bs nil))))
+(def xa-aead-emit-bytes (acc bs) (xa-asm acc (ascii (xa-md-bytes-loop bs nil))))
 
 ;; Store a list of 32-bit little-endian words to `[rsp + off]` using scratch GPR `tmp`.
 (def xa-aead-store-u32s (acc tmp off ws)
   (if (null ws)
     acc
-    (xa-aead-store-u32s
-      (xa-asm acc (mov-ri tmp (car ws)) (mov-mr32 4 off tmp))
-      tmp (+ off 4) (cdr ws))))
+    (xa-aead-store-u32s (xa-asm acc (mov-ri tmp (car ws)) (mov-mr32 4 off tmp)) tmp (+ off 4) (cdr ws))))
 
 ;; Materialize a 128-bit constant via instructions into `[rsp + off]` and load into `xmm` (clobbers `tmp`).
 (def- xa-aead-load-xmm128 (acc xmm tmp off ws)
@@ -24,31 +21,23 @@
 
 ;; Emit `66 [REX] 0F opc2 ModRM` (e.g., pand=0xDB, por=0xEB).
 (def xa-aead-sse2 (acc opc2 dst src)
-  (let ((rex (xa-md-rex dst src))
-        (m (xa-md-modrm dst src)))
-    (xa-aead-emit-bytes acc
-      (if (= rex 0) (list 102 15 opc2 m) (list 102 rex 15 opc2 m)))))
+  (let ((rex (xa-md-rex dst src)) (m (xa-md-modrm dst src)))
+    (xa-aead-emit-bytes acc (if (= rex 0) (list 102 15 opc2 m) (list 102 rex 15 opc2 m)))))
 
 ;; Emit `66 [REX] 0F 38 opc3 ModRM` (aesenc=0xDC, aesenclast=0xDD).
 (def xa-aead-sse38 (acc opc3 dst src)
-  (let ((rex (xa-md-rex dst src))
-        (m (xa-md-modrm dst src)))
-    (xa-aead-emit-bytes acc
-      (if (= rex 0) (list 102 15 56 opc3 m) (list 102 rex 15 56 opc3 m)))))
+  (let ((rex (xa-md-rex dst src)) (m (xa-md-modrm dst src)))
+    (xa-aead-emit-bytes acc (if (= rex 0) (list 102 15 56 opc3 m) (list 102 rex 15 56 opc3 m)))))
 
 ;; Emit `66 [REX] 0F 3A opc3 ModRM imm8` (aeskeygenassist=0xDF, pclmulqdq=0x44).
 (def- xa-aead-sse3a-imm (acc opc3 dst src imm)
-  (let ((rex (xa-md-rex dst src))
-        (m (xa-md-modrm dst src)))
-    (xa-aead-emit-bytes acc
-      (if (= rex 0) (list 102 15 58 opc3 m imm) (list 102 rex 15 58 opc3 m imm)))))
+  (let ((rex (xa-md-rex dst src)) (m (xa-md-modrm dst src)))
+    (xa-aead-emit-bytes acc (if (= rex 0) (list 102 15 58 opc3 m imm) (list 102 rex 15 58 opc3 m imm)))))
 
 ;; Emit `66 [REX.B] 0F opc /ext dst, imm8` (pslldq/psrldq/psllq/psrlq/psrad).
 (def- xa-aead-sse-shift (acc opc ext dst imm)
-  (let ((rex (xa-md-rex 0 dst))
-        (m (xa-md-modrm ext dst)))
-    (xa-aead-emit-bytes acc
-      (if (= rex 0) (list 102 15 opc m imm) (list 102 rex 15 opc m imm)))))
+  (let ((rex (xa-md-rex 0 dst)) (m (xa-md-modrm ext dst)))
+    (xa-aead-emit-bytes acc (if (= rex 0) (list 102 15 opc m imm) (list 102 rex 15 opc m imm)))))
 
 ;; Emit 3-byte VEX (L=1, pp=66, W=0) instruction with optional trailing imm8 (imm < 0 omits imm8).
 (def- xa-aead-vex256 (acc mmmmm vvvv opc reg rm imm)
@@ -57,8 +46,7 @@
          (b1 (+ r-inv 64 b-inv mmmmm))
          (b2 (+ (* (- 15 vvvv) 8) 5))
          (m (xa-md-modrm reg rm)))
-    (xa-aead-emit-bytes acc
-      (if (< imm 0) (list 196 b1 b2 opc m) (list 196 b1 b2 opc m imm)))))
+    (xa-aead-emit-bytes acc (if (< imm 0) (list 196 b1 b2 opc m) (list 196 b1 b2 opc m imm)))))
 
 ;; Emit `aesenc dst, src`.
 (def xa-aead-aesenc (acc dst src) (xa-aead-sse38 acc 220 dst src))
@@ -144,8 +132,7 @@
 
 ;; As `xa-aead-vx` with a `[base + disp]` memory operand in place of the register `rm`.
 (def xa-aead-vxm (acc l pp mm v opc reg base disp imm)
-  (let ((b1 (+ (if (>= reg 8) 0 128) 64 (if (>= base 8) 0 32) mm))
-        (b2 (+ (* (- 15 v) 8) (* l 4) pp)))
+  (let ((b1 (+ (if (>= reg 8) 0 128) 64 (if (>= base 8) 0 32) mm)) (b2 (+ (* (- 15 v) 8) (* l 4) pp)))
     (xa-aead-emit-bytes acc
       (cons 196 (cons b1 (cons b2 (cons opc (append (xa-aead-memop reg base disp) (if (< imm 0) nil (list imm))))))))))
 
@@ -230,8 +217,7 @@
   (if (= n 0) acc (xa-aead-wipe16 (xa-asm acc (movdqu-mx 4 off 1)) (+ off 16) (- n 1))))
 
 ;; Zero xmm`i`..xmm15 with legacy `pxor` (no AVX requirement).
-(def xa-aead-zero-xmms (acc i)
-  (if (> i 15) acc (xa-aead-zero-xmms (xa-asm acc (pxor-xx i i)) (+ i 1))))
+(def xa-aead-zero-xmms (acc i) (if (> i 15) acc (xa-aead-zero-xmms (xa-asm acc (pxor-xx i i)) (+ i 1))))
 
 ;; Store `n` zero ymm words (ymm0 must be zero) from `[rsp + off]`, wiping a stack frame region.
 (def- xa-aead-wipe-frame (acc off n)
@@ -314,9 +300,7 @@
          (a5 (xa-aead-pslldq a4 2 4))
          (a6 (xa-asm a5 (pxor-xx dst 2)))
          (a7 (xa-aead-pslldq a6 2 4)))
-    (xa-asm a7
-      (pxor-xx dst 2) (pxor-xx dst 1)
-      (movdqu-mx 4 off dst))))
+    (xa-asm a7 (pxor-xx dst 2) (pxor-xx dst 1) (movdqu-mx 4 off dst))))
 
 ;; Expand AES-128 round keys 1..10 from `xmm0` (key) into `[rsp + 16..175]`.
 (def- xa-aead-aes128-expand-loop (acc rcons off)
@@ -362,11 +346,7 @@
 
 ;; Encrypt 1 block in `xmm_blk` with `nr` rounds using round keys at `[rsp + 0..]`.
 (def- xa-aead-enc1 (acc blk nr)
-  (xa-aead-enc1-loop
-    (xa-asm acc (movdqu-xm 15 4 0) (pxor-xx blk 15))
-    blk
-    16
-    (* nr 16)))
+  (xa-aead-enc1-loop (xa-asm acc (movdqu-xm 15 4 0) (pxor-xx blk 15)) blk 16 (* nr 16)))
 
 ;; Apply the remaining AES rounds to 4 independent blocks in `xmm0..xmm3` (4 aesenc chains in flight, clobbers xmm15).
 (def- xa-aead-enc4-loop (acc rk-off last)
@@ -386,9 +366,7 @@
 ;; Encrypt 4 blocks in `xmm0..xmm3` with `nr` rounds using round keys at `[rsp + 0..]`.
 (def- xa-aead-enc4 (acc nr)
   (xa-aead-enc4-loop
-    (xa-asm acc
-      (movdqu-xm 15 4 0)
-      (pxor-xx 0 15) (pxor-xx 1 15) (pxor-xx 2 15) (pxor-xx 3 15))
+    (xa-asm acc (movdqu-xm 15 4 0) (pxor-xx 0 15) (pxor-xx 1 15) (pxor-xx 2 15) (pxor-xx 3 15))
     16
     (* nr 16)))
 
@@ -448,16 +426,12 @@
          (a9 (xa-aead-pclmul a8 14 7 0))
          (a10 (xa-asm a9 (pshufd-xxi 12 12 78) (pxor-xx 12 14) (movdqa-xx 14 12)))
          (a11 (xa-aead-pclmul a10 14 7 0)))
-    (xa-asm a11
-      (pshufd-xxi 12 12 78) (pxor-xx 12 14) (movdqa-xx 10 13)
-      (pxor-xx 10 12))))
+    (xa-asm a11 (pshufd-xxi 12 12 78) (pxor-xx 12 14) (movdqa-xx 10 13) (pxor-xx 10 12))))
 
 ;; Fold the accumulated Karatsuba middle (xmm14, before the lo/hi correction) into [xmm13 : xmm12], then reduce
 ;; into xmm10 (clobbers xmm12..xmm15). Reduction is linear, so 4 accumulated products need only one fold.
 (def- xa-aead-ghash-fold (acc)
-  (let* ((a4 (xa-asm acc
-               (pxor-xx 14 12) (pxor-xx 14 13)
-               (movdqa-xx 15 14)))
+  (let* ((a4 (xa-asm acc (pxor-xx 14 12) (pxor-xx 14 13) (movdqa-xx 15 14)))
          (a5 (xa-aead-pslldq a4 15 8))
          (a6 (xa-aead-sse-shift a5 115 3 14 8)))
     (xa-aead-ghash-reduce (xa-asm a6 (pxor-xx 12 15) (pxor-xx 13 14)))))
@@ -465,9 +439,7 @@
 ;; Emit reflected GF(2^128) multiply-reduce: xmm10 = GHASH_mul(xmm10, xmm8=H1, xmm9=H_mid, xmm7=poly).
 ;; Clobbers xmm12, xmm13, xmm14, xmm15.
 (def- xa-aead-ghash-mul (acc)
-  (let* ((a0 (xa-asm acc
-               (movdqa-xx 12 10) (movdqa-xx 13 10) (pshufd-xxi 14 10 78)
-               (pxor-xx 14 10)))
+  (let* ((a0 (xa-asm acc (movdqa-xx 12 10) (movdqa-xx 13 10) (pshufd-xxi 14 10 78) (pxor-xx 14 10)))
          (a1 (xa-aead-pclmul a0 12 8 0))
          (a2 (xa-aead-pclmul a1 13 8 17))
          (a3 (xa-aead-pclmul a2 14 9 0)))
@@ -489,15 +461,11 @@
          ;; If MSB was 1, XOR with P_r_low = (hi=0xC200000000000000, lo=1), materialized on stack.
          (a7 (xa-aead-load-xmm128 a6 14 0 256 '(1 0 0 3254779904)))
          (a8 (xa-aead-pand a7 12 14)))
-    (xa-asm a8
-      (movdqa-xx 8 13) (pxor-xx 8 12) (pshufd-xxi 9 8 78)
-      (pxor-xx 9 8))))
+    (xa-asm a8 (movdqa-xx 8 13) (pxor-xx 8 12) (pshufd-xxi 9 8 78) (pxor-xx 9 8))))
 
 ;; Store xmm10 as H^k' at `[rsp + hoff]` and its Karatsuba middle at `[rsp + hoff + 64]` (clobbers xmm12).
 (def- xa-aead-store-hpow (acc hoff)
-  (xa-asm acc
-    (movdqu-mx 4 hoff 10) (pshufd-xxi 12 10 78) (pxor-xx 12 10)
-    (movdqu-mx 4 (+ hoff 64) 12)))
+  (xa-asm acc (movdqu-mx 4 hoff 10) (pshufd-xxi 12 10 78) (pxor-xx 12 10) (movdqu-mx 4 (+ hoff 64) 12)))
 
 ;; Precompute H^1'..H^4' (H^(k+1)' = GHASH_mul(H^k', H)) and their Karatsuba middles into `[rsp + 320..447]`.
 (def- xa-aead-gcm-hpowers-onto (acc)
@@ -507,8 +475,7 @@
     (xa-aead-store-hpow (xa-aead-ghash-mul a2) 368)))
 
 ;; Emit GHASH feed of a single 16-byte big-endian block in `xmm_blk` into `xmm10` (clobbers xmm_blk, xmm12..15).
-(def- xa-aead-ghash-block (acc blk)
-  (xa-aead-ghash-mul (xa-asm acc (pshufb-xx blk 6) (pxor-xx 10 blk))))
+(def- xa-aead-ghash-block (acc blk) (xa-aead-ghash-mul (xa-asm acc (pshufb-xx blk 6) (pxor-xx 10 blk))))
 
 ;; Accumulate the Karatsuba partial products of byte-swapped `xmm_blk` times H^k' (`[rsp + hoff]`, middle at
 ;; `[rsp + moff]`) into lo/hi/mid xmm12/xmm13/xmm14; `first` initializes them (clobbers xmm_blk, xmm4, xmm5, xmm15).
@@ -607,8 +574,7 @@
         (xa-asm (xa-aead-yclmul-m a2 c c off 16) (vpxor-yyy 14 14 c))))))
 
 ;; Fold the two 128-bit lanes of ymm `r` into xmm `r` (VEX.128, temporary xmm15).
-(def- xa-aead-yfold-lanes (acc r)
-  (xa-aead-xvpxor (xa-aead-vex256 acc 3 0 57 r 15 1) r r 15))
+(def- xa-aead-yfold-lanes (acc r) (xa-aead-xvpxor (xa-aead-vex256 acc 3 0 57 r 15 1) r r 15))
 
 ;; Emit the aggregated 8-block GHASH of the big-endian block pairs in ymm `c0`..`c3` (memory order) into xmm10:
 ;; X = (X ^ C0) * H^8 ^ C1 * H^7 ^ ... ^ C7 * H. The block products do not depend on X; X * H^8 is added after the
@@ -641,8 +607,7 @@
 (def- xa-aead-yround (acc r nr)
   (if (= r 0)
     (xa-aead-ypxor-m (xa-aead-ypxor-m (xa-aead-ypxor-m (xa-aead-ypxor-m acc 0 0 4 448) 1 1 4 448) 2 2 4 448) 3 3 4 448)
-    (let ((off (+ 448 (* 32 r)))
-          (lst (= r nr)))
+    (let ((off (+ 448 (* 32 r))) (lst (= r nr)))
       (xa-aead-yaes-m (xa-aead-yaes-m (xa-aead-yaes-m (xa-aead-yaes-m acc 0 off lst) 1 off lst) 2 off lst) 3 off lst))))
 
 ;; Emit AES rounds r..nr on ymm0..ymm3 (zmm0..zmm3 when `z`), each followed by the next `k` instructions of the
@@ -656,8 +621,7 @@
 
 ;; Emit 8 AES-CTR blocks with `nr` rounds stitched with the 8-block GHASH of ymm4, ymm5, ymm8, ymm9.
 (def- xa-aead-yenc-ghash (acc nr)
-  (let* ((g (reverse (xa-aead-yghash8 nil 4 5 8 9)))
-         (k (/ (+ (len g) nr) (+ nr 1))))
+  (let* ((g (reverse (xa-aead-yghash8 nil 4 5 8 9))) (k (/ (+ (len g) nr) (+ nr 1))))
     (xa-aead-ystitch acc 0 nr g k nil)))
 
 ;; Emit the 4 next counter-block pairs into ymm0..ymm3 (byte-swapped to big-endian) and advance ymm11 by 8.
@@ -678,8 +642,7 @@
     (xa-aead-yxor-out (xa-aead-yst (xa-aead-vxm acc 1 1 1 i 239 (car ds) 6 (* 32 i) -1) 2 (* 32 i) (car ds)) (cdr ds) (+ i 1))))
 
 ;; Emit `rsi += 128; rdx += 128; rcx -= 128`.
-(def- xa-aead-yadvance (acc)
-  (xa-asm acc (add-ri 6 128) (add-ri 2 128) (sub-ri 1 128)))
+(def- xa-aead-yadvance (acc) (xa-asm acc (add-ri 6 128) (add-ri 2 128) (sub-ri 1 128)))
 
 ;; Duplicate the 128-bit value at `[rsp + src]` into both lanes of the 32-byte slot at `[rsp + dst]` (clobbers xmm15).
 (def- xa-aead-dup-slot (acc src dst)
@@ -770,13 +733,7 @@
 
 ;; Emit AES round group `r` (0 = whitening XOR, `nr` = vaesenclast) on zmm0..zmm3 with round key zmm(16 + r).
 (def- xa-aead-zround (acc r nr)
-  (let ((k (+ 16 r))
-        (o
-          (cond
-            ((= r 0) 239)
-            ((= r nr) 221)
-            (t 220)))
-        (m (if (= r 0) 1 2)))
+  (let ((k (+ 16 r)) (o (cond ((= r 0) 239) ((= r nr) 221) (t 220))) (m (if (= r 0) 1 2)))
     (xa-aead-z3 (xa-aead-z3 (xa-aead-z3 (xa-aead-z3 acc m 0 o 0 0 k -1) m 0 o 1 1 k -1) m 0 o 2 2 k -1) m 0 o 3 3 k -1)))
 
 ;; Emit the next 16 byte-swapped counter blocks into zmm0..zmm3 and advance zmm13 by 16.
@@ -827,8 +784,7 @@
     (xa-aead-zbcast (xa-aead-store-u32s (xa-asm a8 (label (cat p "_z_hd"))) 0 256 '(4 0 0 0)) 15 256)))
 
 ;; Zero zmm`i`..zmm31 (vzeroupper does not reach them).
-(def xa-aead-zwipe-regs (acc i)
-  (if (> i 31) acc (xa-aead-zwipe-regs (xa-aead-zxor acc i i i) (+ i 1))))
+(def xa-aead-zwipe-regs (acc i) (if (> i 31) acc (xa-aead-zwipe-regs (xa-aead-zxor acc i i i) (+ i 1))))
 
 ;; Leave the zmm path: last used counter into xmm11, clear the upper register state, reload the xmm constants
 ;; (mask, reduction constant, H^1' and its middle) and wipe zmm16..zmm31 (frame slots are wiped in xa-aead-gcm-wipe-any).
@@ -889,9 +845,7 @@
                (movdqa-xx 0 4) (movdqa-xx 1 5) (movdqa-xx 2 12) (movdqa-xx 3 13)
                (label (cat p "_bulk4_h"))))
          (a3 (xa-aead-ghash4 a2)))
-    (xa-asm a3
-      (add-ri 6 64) (add-ri 2 64) (sub-ri 1 64)
-      (jmp (cat p "_bulk4")))))
+    (xa-asm a3 (add-ri 6 64) (add-ri 2 64) (sub-ri 1 64) (jmp (cat p "_bulk4")))))
 
 ;; Emit the 1-block + partial-tail AES-CTR + GHASH epilogue with `nr` rounds and label prefix `p` (seal hashes the
 ;; ciphertext it writes, open the ciphertext it reads).
@@ -961,9 +915,7 @@
                (mov-rm 0 8 80) (shl-ri 0 3) (mov-mr 4 256 0) (xor-rr 0 0) (mov-mr 4 264 0) (movdqu-xm 0 4 256)
                (pxor-xx 10 0)))
          (a4 (xa-aead-ghash-mul a3)))
-    (xa-asm a4
-      (movdqa-xx 11 10) (pshufb-xx 11 6)
-      (label (cat p "_j0_done")))))
+    (xa-asm a4 (movdqa-xx 11 10) (pshufb-xx 11 6) (label (cat p "_j0_done")))))
 
 ;; Emit GCM key-schedule + H-power setup with optional pre-expanded cache (ctx[88]=cache_ptr, ctx[96]=0 uncached /
 ;; 1 MISS populate / 2 HIT reuse). Leaves r8 = ctx, xmm6 = bswap, xmm7 = poly, xmm8 = H^1', xmm9 = H^1'_k.
@@ -1100,9 +1052,7 @@
 ;; Emit AES-NI/PCLMULQDQ GCM `name` with `nr` rounds and local label prefix `p`. `isdec` = 0 seal, 1 fused open
 ;; (wipes `out` on mismatch), 2 verify-first open (zero writes to `out` on mismatch). Returns 1 on success, 0 on fail.
 (def- xa-rt-aead-gcm-onto (acc nr name p)
-  (let* ((a0 (xa-asm acc
-               (label name) (sub-ri 4 1600)
-               (mov-mr 4 272 7)))
+  (let* ((a0 (xa-asm acc (label name) (sub-ri 4 1600) (mov-mr 4 272 7)))
          ;; Process plaintext/ciphertext: rsi=in_ptr, rdx=out_ptr, rcx=in_len, r9=is_decrypt (2 -> verify-first GHASH).
          (a11 (xa-asm (xa-aead-gcm-setup-onto a0 nr p)
                 (mov-rm 8 4 272) (mov-rm 6 8 32) (mov-rm 1 8 40) (mov-rm 2 8 48)
@@ -1203,9 +1153,7 @@
 ;; `[rsp + 896]` through the up-counting index rdi < rsi, so every stack store has a provable 16-byte bound);
 ;; label prefix `p` (advances rcx, clobbers rsi, rdi, rax, rdx, r8..r10).
 (def xa-aead-poly-buf (acc p)
-  (let* ((a0 (xa-asm acc
-               (label (cat p "_16")) (cmp-ri 6 16)
-               (jcc "b" (cat p "_rem"))))
+  (let* ((a0 (xa-asm acc (label (cat p "_16")) (cmp-ri 6 16) (jcc "b" (cat p "_rem"))))
          (a1 (xa-asm (xa-aead-poly-blk a0 1 0 nil)
                (add-ri 1 16) (sub-ri 6 16)
                (jmp (cat p "_16")) (label (cat p "_rem")) (cmp-ri 6 0) (jcc "e" (cat p "_done"))
@@ -1257,8 +1205,7 @@
 
 ;; Emit one Poly1305 block at `[rcx + disp]` when `poly` is true (interleaved with the vector rounds; mulx with
 ;; `fast`).
-(def- xa-aead-cc8-maybe-poly (acc poly disp fast)
-  (if poly (xa-aead-poly-blk acc 1 disp fast) acc))
+(def- xa-aead-cc8-maybe-poly (acc poly disp fast) (if poly (xa-aead-poly-blk acc 1 disp fast) acc))
 
 ;; Emit one ChaCha20 double round on all 8 blocks; with `poly`, also hash 3 ciphertext blocks at `[rcx + 0..47]`.
 ;; `fast` selects the AVX-512VL rotates and the BMI2 multiplies.
@@ -1477,8 +1424,7 @@
 (def- xa-aead-interleave (acc r v)
   (if (and (null r) (null v))
     acc
-    (let* ((pr (xa-aead-push-n acc r 2))
-           (pv (xa-aead-push-n (car pr) v 1)))
+    (let* ((pr (xa-aead-push-n acc r 2)) (pv (xa-aead-push-n (car pr) v 1)))
       (xa-aead-interleave (car pv) (cdr pr) (cdr pv)))))
 
 ;; State register names after one round: (h a b c d e f g).
@@ -1502,9 +1448,7 @@
 
 ;; Emit `reg = [r14 + 8 i]` for the state registers `regs` from word i.
 (def- xa-aead-sha512-loadst (acc regs i)
-  (if (null regs)
-    acc
-    (xa-aead-sha512-loadst (xa-aead-ldq acc (car regs) 14 (* 8 i)) (cdr regs) (+ i 1))))
+  (if (null regs) acc (xa-aead-sha512-loadst (xa-aead-ldq acc (car regs) 14 (* 8 i)) (cdr regs) (+ i 1))))
 
 ;; Copy the 640-byte K table at rcx into [rsp + 704..1343] (16 bytes at a time through xmm8), so the interleaved
 ;; schedule addresses it from rsp while every other GPR holds round state.
@@ -1598,8 +1542,7 @@
   (xa-aead-vx (xa-aead-vx (xa-asm acc (mov-ri 0 k)) 0 1 1 0 110 y 0 -1) 1 1 2 0 88 y y -1))
 
 ;; Keccak rho rotation offset of lane i = x + 5y.
-(def xa-pq-kk-rho (i)
-  (nth i '(0 1 62 28 27 36 44 6 55 20 3 10 43 25 39 41 45 15 21 8 18 2 61 56 14)))
+(def xa-pq-kk-rho (i) (nth i '(0 1 62 28 27 36 44 6 55 20 3 10 43 25 39 41 45 15 21 8 18 2 61 56 14)))
 
 ;; Theta column parities C[x] into ymm x (x..4) from the state at base register s.
 (def- xa-pq-kk-cols (acc s x)
@@ -1617,8 +1560,7 @@
 (def- xa-pq-kk-ds (acc x)
   (if (> x 4)
     acc
-    (let ((c1 (mod (+ x 1) 5))
-          (c4 (mod (+ x 4) 5)))
+    (let ((c1 (mod (+ x 1) 5)) (c4 (mod (+ x 4) 5)))
       (xa-pq-kk-ds
         (xa-pq-v3 (xa-pq-v3 (xa-pq-v3 (xa-pq-vsh acc 115 2 10 c1 63) 1 212 11 c1 c1 -1) 1 235 10 10 11 -1)
           1 239 (+ 5 x) 10 c4 -1)
@@ -1716,8 +1658,7 @@
   (xa-asm (xa-pq-sk-rows (xa-pq-sk-ds (xa-pq-sk-cols acc s 0) 0) s d 0) (add-ri 6 8)))
 
 ;; Store rax (zero) over the 25 frame lanes i..24.
-(def- xa-pq-sk-wipe (acc i)
-  (if (> i 24) acc (xa-pq-sk-wipe (xa-aead-stq acc 4 (* 8 i) 0) (+ i 1))))
+(def- xa-pq-sk-wipe (acc i) (if (> i 24) acc (xa-pq-sk-wipe (xa-aead-stq acc 4 (* 8 i) 0) (+ i 1))))
 
 ;; Emit `rt_keccak1x_hw(rdi = 25-lane state, rsi = iota table) -> rax = 1`: scalar Keccak-f[1600] in 12 iterations of
 ;; two rounds (rdi -> 200-byte frame -> rdi); the frame and every scratch register are cleared before return.
@@ -1770,8 +1711,7 @@
        (xa-pq-kmont (xa-pq-v3 (xa-pq-v3 (if (= bf 4) (xa-pq-kbarrett a1 3 2) a1) 1 250 4 1 0 -1) 2 64 4 11 4 -1) 4 5)))))
 
 ;; Advance the twiddle pointer r9 by dz bytes (+4 forward, -4 inverse).
-(def- xa-pq-zstep (acc dz)
-  (if (< dz 0) (xa-asm acc (sub-ri 9 (- 0 dz))) (xa-asm acc (add-ri 9 dz))))
+(def- xa-pq-zstep (acc dz) (if (< dz 0) (xa-asm acc (sub-ri 9 (- 0 dz))) (xa-asm acc (add-ri 9 dz))))
 
 ;; One layer with step s >= 4 coefficients: 128 / s blocks, each broadcasting its twiddle from [r9] (negated from
 ;; ymm10 = 0 when neg) and running s / 4 memory butterflies bf at distance 8 s bytes.
@@ -2013,9 +1953,7 @@
                  (jcc "ne" (cat pfx "env_lp")) (mov-ri 11 1) (jmp (cat pfx "env_done")) (label (cat pfx "env_none"))
                  (xor-rr 11 11) (label (cat pfx "env_done"))
                  (add-ri 4 24))
-               (xa-asm a0
-                 (label (cat pfx "env_none"))
-                 (add-ri 4 24))))
+               (xa-asm a0 (label (cat pfx "env_none")) (add-ri 4 24))))
          (a2 (xa-asm a1
                (label (cat pfx "cpuid"))
                (push 3) (mov-ri 8 fail-val) (mov-ri 0 1) (xor-rr 1 1)
@@ -2042,10 +1980,7 @@
                  (jcc "ne" (cat pfx "done"))
                  (mov-ri 8 zval))
                a2)))
-    (xa-asm a3
-      (label (cat pfx "done"))
-      (pop 3) (mov-rr 0 8)
-      (ret))))
+    (xa-asm a3 (label (cat pfx "done")) (pop 3) (mov-rr 0 8) (ret))))
 
 ;; Emit `rt_pqc_hw_probe(rdi) -> rax`: 1 (portable Keccak and NTT) when `ALIEN_NO_HW_PQC=1`, else bit 2 (scalar
 ;; Keccak leaf) plus bit 1 when AVX2 (EBX bit 5) is usable, plus bit 3 (AVX-512VL Keccak) when AVX512F+AVX512VL
@@ -2461,9 +2396,7 @@
 (def- xa-ecc-addr (acc reg op po qo)
   (if (not (pairp op))
     (xa-asm acc (lea-rm reg 4 op))
-    (let* ((so (if (eq (car op) 'p) po qo))
-           (d (cdr op))
-           (a0 (xa-asm acc (mov-rm reg 4 so))))
+    (let* ((so (if (eq (car op) 'p) po qo)) (d (cdr op)) (a0 (xa-asm acc (mov-rm reg 4 so))))
       (if (= d 0) a0 (xa-asm a0 (add-ri reg d))))))
 
 ;; Conditional subtract P-256 from `(rax : r8..r11)` after an addition (clobbers rax, rcx, rdx, rsi).
@@ -2502,8 +2435,7 @@
       (xa-ecc-store4 (xa-ecc-p256-csub-fast a1) 8))))
 
 ;; Copy `r12..r15` into `r8..r11` (zero-latency mov-elimination on Zen 4).
-(def- xa-ecc-mv12-8 (acc)
-  (xa-asm acc (mov-rr 8 12) (mov-rr 9 13) (mov-rr 10 14) (mov-rr 11 15)))
+(def- xa-ecc-mv12-8 (acc) (xa-asm acc (mov-rr 8 12) (mov-rr 9 13) (mov-rr 10 14) (mov-rr 11 15)))
 
 ;; Subtract `[rdx]` from `r12..r15` modulo P-256 in registers using cmovc (clobbers rax, rcx, rdx, r8..r11).
 (def- xa-ecc-p256-subm-r12 (acc)
@@ -2706,8 +2638,7 @@
     (xa-ecc-lkp-exit (xa-asm (xa-aead-yst a5 7 64 2) (label ".Llkp_dn")))))
 
 ;; True when the field VM is present in the shaken runtime routine set `rt-names`.
-(def xa-rt-ecc-needed-p (rt-names)
-  (not (null (xa-sb-has-p "rt_w1d_ecc_hw_flags" rt-names))))
+(def xa-rt-ecc-needed-p (rt-names) (not (null (xa-sb-has-p "rt_w1d_ecc_hw_flags" rt-names))))
 
 ;; Emit the ECC probe, eight field arithmetic leaves, four fused point-op leaves, the AVX2 lookup leaf, and the P-384 leaves.
 (def xa-rt-ecc-x64-ir ()
@@ -2755,9 +2686,7 @@
 ;; Emit 4 limbs `k0..k0+3` of a multiply-add loop (`[rdi + o] += [rsi + o] * rdx`).
 (def- xa-modexp-limb4 (acc k0)
   (xa-modexp-limb
-    (xa-modexp-limb
-      (xa-modexp-limb (xa-modexp-limb acc k0 0 11 10) (+ k0 1) 9 10 11)
-      (+ k0 2) 0 11 10)
+    (xa-modexp-limb (xa-modexp-limb (xa-modexp-limb acc k0 0 11 10) (+ k0 1) 9 10 11) (+ k0 2) 0 11 10)
     (+ k0 3) 9 10 11))
 
 ;; Emit a 16x+8x+4x-unrolled multiply-add loop (`[rdi] += [rsi] * rdx`) over `rcx` limbs (`r8 == 0`, carry in `r10`).
@@ -2875,8 +2804,7 @@
   (let* ((a0 (xa-asm acc (label "rt_mont_rmodn_hw") (push 3) (push 5) (push 12) (push 13) (push 14) (push 15)
                (mov-rr 12 7) (mov-rr 13 6) (mov-rr 14 2) (mov-rr 15 1) (xor-rr 0 0) (mov-rr 7 12) (mov-rr 1 15)
                (label ".Lmr_z")))
-         (a1 (xa-asm (xa-aead-stq a0 7 0 0) (add-ri 7 8) (sub-ri 1 1) (jcc "ne" ".Lmr_z")
-               (mov-ri 0 1)))
+         (a1 (xa-asm (xa-aead-stq a0 7 0 0) (add-ri 7 8) (sub-ri 1 1) (jcc "ne" ".Lmr_z") (mov-ri 0 1)))
          (a2 (xa-asm (xa-aead-stq a1 12 0 0) (mov-rr 5 15) (shl-ri 5 6) (label ".Lmr_bit")
                (mov-rr 7 12) (mov-rr 6 13) (mov-rr 3 14) (mov-rr 1 15) (xor-rr 8 8) (xor-rr 9 9) (label ".Lmr_p1")))
          (a3 (xa-asm (xa-aead-ldq a2 0 7 0) (mov-rr 10 0) (shl-ri 10 1) (or-rr 10 8) (shr-ri 0 63) (mov-rr 8 0)))
@@ -2893,8 +2821,7 @@
       (mov-ri 0 1) (ret))))
 
 ;; True when `bytes-modexp-ct` is present in the shaken runtime routine set `rt-names`.
-(def xa-rt-modexp-needed-p (rt-names)
-  (not (null (xa-sb-has-p "rt_w1d_modexp_hw_flags" rt-names))))
+(def xa-rt-modexp-needed-p (rt-names) (not (null (xa-sb-has-p "rt_w1d_modexp_hw_flags" rt-names))))
 
 ;; Emit the modexp CPUID probe, BMI2+ADX SOS multiply/squaring leaves, R mod N leaf, and AVX2 constant-time gather leaf.
 (def xa-rt-modexp-x64-ir ()

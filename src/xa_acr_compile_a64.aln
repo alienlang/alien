@@ -8,15 +8,13 @@
 ;;; ============================================================================
 
 ;; Compare AArch64 labels in place, as on x86-64.
-(def- xa-acr-a64-starts-with-p (s pfx)
-  (and (stringp s) (string-eq-at s 0 pfx)))
+(def- xa-acr-a64-starts-with-p (s pfx) (and (stringp s) (string-eq-at s 0 pfx)))
 
 ;; Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
 (def- xa-acr-a64-check-asm-insts (is i n table roots-m)
   (if (fx>= i n)
     t
-    (let* ((ins (xa-air-v-inst-at is i))
-           (op (xa-air-inst-op ins)))
+    (let* ((ins (xa-air-v-inst-at is i)) (op (xa-air-inst-op ins)))
       (if (and (xa-air-v-any-call-op-p op)
                (not (xa-acr-asm-signature-ok (xa-air-inst-args ins)
                       (xa-o2-collect-rhss (xa-air-inst-dsts ins) nil) table roots-m)))
@@ -41,8 +39,7 @@
 (def- xa-acr-a64-check-asm-calls-m (fs roots-m)
   (if (null fs)
     t
-    (let* ((f (car fs))
-           (bs (xa-air-fn-blocks f)))
+    (let* ((f (car fs)) (bs (xa-air-fn-blocks f)))
       (xa-acr-a64-check-asm-blocks bs 0 (xa-air-v-nblks bs) (xa-air-fn-valtbl f) (xa-air-fn-rets f) roots-m)
       (xa-acr-a64-check-asm-calls-m (cdr fs) roots-m))))
 
@@ -59,19 +56,14 @@
 (def- xa-acr-a64-scan-asm-lbls (insts seen acc)
   (if (null insts)
     (xa-acr-ok (reverse acc))
-    (let* ((ins (car insts))
-           (op (if (pairp ins) (car ins) nil)))
+    (let* ((ins (car insts)) (op (if (pairp ins) (car ins) nil)))
       (if (eq op 'lbl)
         (let ((nm (nth 1 ins)))
           (cond
-            ((not (stringp nm))
-             (xa-acr-err "acr-compile-a64: non-string label in AArch64 ASM IR"))
+            ((not (stringp nm)) (xa-acr-err "acr-compile-a64: non-string label in AArch64 ASM IR"))
             ((not (null (xa-sb-get nm seen)))
              (xa-acr-err (cat "acr-compile-a64: duplicate AArch64 ASM label: " nm)))
-            (t
-             (xa-acr-a64-scan-asm-lbls (cdr insts)
-               (xa-sb-put nm t seen)
-               (xa-cl2 0 nm acc)))))
+            (t (xa-acr-a64-scan-asm-lbls (cdr insts) (xa-sb-put nm t seen) (xa-cl2 0 nm acc)))))
         (xa-acr-a64-scan-asm-lbls (cdr insts) seen acc)))))
 
 ;; Rewrite Linux svc 0 traps/stubs in xa-acr-a64-switch-runtime-ir to public libSystem calls for Apple targets (zero svc).
@@ -98,9 +90,7 @@
      (xa-acr-a64-strip-svc-apple (xa-acr-a64-drop-to-ret (cdr ir))
        (cons (list 'ret) (xa-cl4 'movn 0 21 0 (xa-cl2 'lbl "rt_acr_sys_mremap" acc)))))
     ;; Replace Linux SYS_exit_group (94) + svc 0 with public libSystem _exit(x0).
-    ((and (equal (car ir) (list 'movz 8 94 0))
-          (pairp (cdr ir))
-          (equal (car (cdr ir)) (list 'svc 0)))
+    ((and (equal (car ir) (list 'movz 8 94 0)) (pairp (cdr ir)) (equal (car (cdr ir)) (list 'svc 0)))
      (xa-acr-a64-strip-svc-apple (cdr (cdr ir)) (xa-cl2 'bl "_exit" acc)))
     (t (xa-acr-a64-strip-svc-apple (cdr ir) (cons (car ir) acc)))))
 
@@ -124,8 +114,7 @@
     (t (xa-acr-a64-strip-svc-apple (xa-acr-a64-switch-runtime-ir) nil))))
 
 ;; Build the default Linux AArch64 ACR handwritten ASM IR (context switch + Linux epoll svc stubs).
-(def- xa-acr-a64-full-asm-ir ()
-  (xa-acr-a64-full-asm-ir-for nil))
+(def- xa-acr-a64-full-asm-ir () (xa-acr-a64-full-asm-ir-for nil))
 
 ;; Build the validated AArch64 ACR runtime + dirty-I/O + reactor manifest for target descriptor td (nil = Linux).
 (def xa-acr-a64-manifest-for (a64-asm-ir td)
@@ -167,8 +156,7 @@
                   (xa-append-fast (xa-acr-reactor-reloc-targets) (xa-acr-par-reloc-targets)))))))))))
 
 ;; Build the validated AArch64 ACR runtime + dirty-I/O + epoll reactor manifest record for Linux AArch64.
-(def xa-acr-a64-manifest (a64-asm-ir)
-  (xa-acr-a64-manifest-for a64-asm-ir nil))
+(def xa-acr-a64-manifest (a64-asm-ir) (xa-acr-a64-manifest-for a64-asm-ir nil))
 
 ;;; ============================================================================
 ;;; 3. Post-RA AArch64 Preemption CFG Verifier (Zero Poll-Free Cycles)
@@ -195,14 +183,10 @@
 (def- xa-acr-a64-step-jtbl (op ins jst)
   (cond
     ((eq op 'adr-lbl)
-     (let ((rd (nth 1 ins))
-           (lbl (nth 2 ins)))
-       (if (and (stringp lbl) (xa-acr-a64-starts-with-p lbl "xjtbl_"))
-         (list 'base rd lbl)
-         nil)))
+     (let ((rd (nth 1 ins)) (lbl (nth 2 ins)))
+       (if (and (stringp lbl) (xa-acr-a64-starts-with-p lbl "xjtbl_")) (list 'base rd lbl) nil)))
     ((eq op 'ldr-rx)
-     (let ((rd (nth 1 ins))
-           (rn (nth 2 ins)))
+     (let ((rd (nth 1 ins)) (rn (nth 2 ins)))
        (if (and (pairp jst) (eq (nth 0 jst) 'base) (fx= rn (nth 1 jst)))
          (list 'loaded rd (nth 2 jst))
          nil)))
@@ -216,12 +200,9 @@
 ;; Record any address-taken label operand from one non-terminating AArch64 instruction into refs.
 (def- xa-acr-a64-add-addr-ref (op ins refs)
   (cond
-    ((or (eq op 'adr-lbl) (eq op 'adr-lbl-add) (eq op 'adr-ldr-x))
-     (xa-sb-put (nth 2 ins) t refs))
-    ((eq op 'adr-str-x)
-     (xa-sb-put (nth 3 ins) t refs))
-    ((or (eq op 'u64-lbl) (eq op 'addr))
-     (xa-sb-put (nth 1 ins) t refs))
+    ((or (eq op 'adr-lbl) (eq op 'adr-lbl-add) (eq op 'adr-ldr-x)) (xa-sb-put (nth 2 ins) t refs))
+    ((eq op 'adr-str-x) (xa-sb-put (nth 3 ins) t refs))
+    ((or (eq op 'u64-lbl) (eq op 'addr)) (xa-sb-put (nth 1 ins) t refs))
     (t refs)))
 
 ;; Pre-scan AArch64 IR for exact cold poll stubs: (lbl .L...) (bl "rt_acr_poll_slow") (b|b-far resume-lbl).
@@ -229,13 +210,11 @@
 (def- xa-acr-a64-scan-cold-stubs (xs cm)
   (if (null xs)
     cm
-    (let* ((ins (car xs))
-           (rest (cdr xs)))
+    (let* ((ins (car xs)) (rest (cdr xs)))
       (if (and (pairp ins) (eq (car ins) 'lbl) (pairp (cdr ins)))
         (let ((lbl (nth 1 ins)))
           (cond
-            ((xa-sb-has-p lbl cm)
-             (xa-acr-a64-scan-cold-stubs rest (xa-sb-put lbl 'bad cm)))
+            ((xa-sb-has-p lbl cm) (xa-acr-a64-scan-cold-stubs rest (xa-sb-put lbl 'bad cm)))
             ((and (stringp lbl) (xa-acr-a64-starts-with-p lbl ".L")
                   (pairp rest) (pairp (cdr rest))
                   (equal (car rest) (list 'bl "rt_acr_poll_slow"))
@@ -244,40 +223,32 @@
                   (pairp (cdr (car (cdr rest))))
                   (xa-acr-a64-local-lbl-p (nth 1 (car (cdr rest)))))
              (xa-acr-a64-scan-cold-stubs rest (xa-sb-put lbl (cons 'ok (nth 1 (car (cdr rest)))) cm)))
-            (t
-             (xa-acr-a64-scan-cold-stubs rest (xa-sb-put lbl 'bad cm)))))
+            (t (xa-acr-a64-scan-cold-stubs rest (xa-sb-put lbl 'bad cm)))))
         (xa-acr-a64-scan-cold-stubs rest cm)))))
 
 ;; Collect address-taken AArch64 label refs in one pre-pass so cold poll stubs cannot be address-taken.
 (def- xa-acr-a64-scan-addr-refs (xs refs)
   (if (null xs)
     refs
-    (let* ((ins (car xs))
-           (op (if (pairp ins) (car ins) nil)))
+    (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil)))
       (xa-acr-a64-scan-addr-refs (cdr xs)
-        (if (eq op 'bl)
-          (xa-sb-put (nth 1 ins) t refs)
-          (xa-acr-a64-add-addr-ref op ins refs))))))
+        (if (eq op 'bl) (xa-sb-put (nth 1 ins) t refs) (xa-acr-a64-add-addr-ref op ins refs))))))
 
 ;; Match an exact verified AArch64 inline poll sequence starting at ins/rest:
 ;; (add-i12 16 28 30) (ldr-x 17 16 0) (subs-i 17 17 1) (str-x 17 16 0) (bcond|bcond-far "le" cold) (lbl resume)
 ;; where cold is not address-taken and resolves in cold-map to (ok . resume). Returns (cons resume tail) or nil.
 (def- xa-acr-a64-match-inline-poll (ins rest cold-map addr-refs)
-  (if (and (equal ins (list 'add-i12 16 28 30))
-           (pairp rest) (equal (car rest) (list 'ldr-x 17 16 0)))
+  (if (and (equal ins (list 'add-i12 16 28 30)) (pairp rest) (equal (car rest) (list 'ldr-x 17 16 0)))
     (let ((r1 (cdr rest)))
       (if (and (pairp r1) (equal (car r1) (list 'subs-i 17 17 1))
                (pairp (cdr r1)) (equal (car (cdr r1)) (list 'str-x 17 16 0)))
         (let ((r2 (cdr (cdr r1))))
           (if (and (pairp r2) (pairp (cdr r2)))
-            (let ((bi (car r2))
-                  (li (car (cdr r2))))
+            (let ((bi (car r2)) (li (car (cdr r2))))
               (if (and (pairp bi) (or (eq (car bi) 'bcond) (eq (car bi) 'bcond-far))
                        (pairp (cdr bi)) (equal (nth 1 bi) "le") (pairp (cdr (cdr bi)))
                        (pairp li) (eq (car li) 'lbl) (pairp (cdr li)))
-                (let* ((cold-lbl (nth 2 bi))
-                       (res-lbl (nth 1 li))
-                       (st (xa-sb-get-val cold-lbl cold-map)))
+                (let* ((cold-lbl (nth 2 bi)) (res-lbl (nth 1 li)) (st (xa-sb-get-val cold-lbl cold-map)))
                   (if (and (not (xa-sb-has-p cold-lbl addr-refs))
                            (pairp st) (eq (car st) 'ok) (equal (cdr st) res-lbl))
                     (cons res-lbl (cdr (cdr r2)))
@@ -308,14 +279,11 @@
         ((eq op 'lbl)
          (let ((lbl (nth 1 ins)))
            (if (fx> icnt 0)
-             (let ((blk (xa-acr-a64-mk-raw bid icnt nil 'fall nil t lbls-rev))
-                   (nbid (fx+ bid 1)))
+             (let ((blk (xa-acr-a64-mk-raw bid icnt nil 'fall nil t lbls-rev)) (nbid (fx+ bid 1)))
                (xa-acr-a64-cfg-split rest nbid 0 nil (list lbl) (xa-sb-put lbl nbid lbl-map) (cons blk raw-acc) refs cold-map addr-refs))
              (xa-acr-a64-cfg-split rest bid 0 nil (cons lbl lbls-rev) (xa-sb-put lbl bid lbl-map) raw-acc refs cold-map addr-refs))))
         ((eq op 'bl)
-         (let ((tgt (nth 1 ins))
-               (nic (fx+ icnt 1))
-               (refs1 (xa-sb-put (nth 1 ins) t refs)))
+         (let ((tgt (nth 1 ins)) (nic (fx+ icnt 1)) (refs1 (xa-sb-put (nth 1 ins) t refs)))
            (cond
              ((equal tgt "rt_acr_poll")
               (let ((blk (xa-acr-a64-mk-raw bid nic t 'poll nil nil lbls-rev)))
@@ -370,8 +338,7 @@
       (cond
         ((xa-acr-a64-lbls-has-pfx-p lbls "xjta_")
          (xa-acr-a64-scan-local-jtbl raw-vec (fx+ i 1) nb (cons i acc)))
-        ((xa-acr-a64-lbls-has-pfx-p lbls "xjtd_")
-         (reverse (cons i acc)))
+        ((xa-acr-a64-lbls-has-pfx-p lbls "xjtd_") (reverse (cons i acc)))
         (t (reverse acc))))))
 
 ;; Fallback scanner collecting all block IDs carrying any xjta_* or xjtd_* label in the function.
@@ -379,25 +346,21 @@
   (if (fx>= i nb)
     (reverse acc)
     (let ((lbls (nth 6 (at raw-vec i))))
-      (if (or (xa-acr-a64-lbls-has-pfx-p lbls "xjta_")
-              (xa-acr-a64-lbls-has-pfx-p lbls "xjtd_"))
+      (if (or (xa-acr-a64-lbls-has-pfx-p lbls "xjta_") (xa-acr-a64-lbls-has-pfx-p lbls "xjtd_"))
         (xa-acr-a64-all-jtbl-targets raw-vec (fx+ i 1) nb (cons i acc))
         (xa-acr-a64-all-jtbl-targets raw-vec (fx+ i 1) nb acc)))))
 
 ;; Append block ID dst to succs if not already present.
-(def- xa-acr-a64-add-succ (dst succs)
-  (if (xa-air-v-in-list-p dst succs) succs (cons dst succs)))
+(def- xa-acr-a64-add-succ (dst succs) (if (xa-air-v-in-list-p dst succs) succs (cons dst succs)))
 
 ;; Resolve local jump-table targets with one membership lookup per slot, keeping AArch64's edge order.
 (def- xa-acr-a64-resolve-jtbl-lbls (lbls lbl-map fn-name seen acc)
   (if (null lbls)
     acc
-    (let* ((l (car lbls))
-           (bid (xa-sb-get-val l lbl-map)))
+    (let* ((l (car lbls)) (bid (xa-sb-get-val l lbl-map)))
       (cond
         ((null bid) (error (xa-cat4 "acr-cfg-a64: jump table target not local in " fn-name ": " (str l))))
-        ((xa-sb-has-p bid seen)
-         (xa-acr-a64-resolve-jtbl-lbls (cdr lbls) lbl-map fn-name seen acc))
+        ((xa-sb-has-p bid seen) (xa-acr-a64-resolve-jtbl-lbls (cdr lbls) lbl-map fn-name seen acc))
         (t
          (xa-acr-a64-resolve-jtbl-lbls (cdr lbls) lbl-map fn-name
            (xa-sb-put bid t seen) (cons bid acc)))))))
@@ -450,16 +413,14 @@
                        (if (null ts)
                          (error (cat "acr-cfg-a64: unresolved jump table in " fn-name))
                          (cons ts nil)))))))
-               ((eq tkind 'br-ind)
-                (cons nil "indirect:br"))
+               ((eq tkind 'br-ind) (cons nil "indirect:br"))
                (t (error (cat "acr-cfg-a64: unexpected terminator in " fn-name))))))
       (xa-acr-a64-cfg-resolve raw-vec (fx+ i 1) nb lbl-map jtbl-map fn-name
         (cons icnt ic-acc) (cons (car res) sc-acc) (cons (cdr res) ex-acc)))))
 
 ;; True iff an AArch64 label is function-local: a number or a ".L" string (as xa-be-x64-peep-local-lbl-p);
 ;; any other string label is global and can be entered from outside the function.
-(def- xa-acr-a64-local-lbl-p (lbl)
-  (or (numberp lbl) (xa-acr-a64-starts-with-p lbl ".L")))
+(def- xa-acr-a64-local-lbl-p (lbl) (or (numberp lbl) (xa-acr-a64-starts-with-p lbl ".L")))
 
 ;; True iff a block's labels include a global entry label other than a jump-table target (xjta_/xjtd_ trampolines and
 ;; xjtb_ direct targets), which is entered only through a jtbl edge.
@@ -488,8 +449,7 @@
 (def- xa-acr-a64-check-entry-tail (stk seen succs-v ext-v fn-name)
   (if (null stk)
     t
-    (let ((u (car stk))
-          (rest (cdr stk)))
+    (let ((u (car stk)) (rest (cdr stk)))
       (if (xa-sb-has-p u seen)
         (xa-acr-a64-check-entry-tail rest seen succs-v ext-v fn-name)
         (let ((ext (at ext-v u)))
@@ -534,8 +494,7 @@
 ;;; ============================================================================
 
 ;; Returns t when v is an exact integer (not an f64 float, NaN, or non-number).
-(def- xa-acr-a64-int-p (v)
-  (and (numberp v) (not (f64p v))))
+(def- xa-acr-a64-int-p (v) (and (numberp v) (not (f64p v))))
 
 ;; Conservative upper bound on the stack bytes one compiled AArch64 function claims below its entry sp:
 ;; stp-pre to sp, sub-i/sub-i12 from sp. Fails closed on unresolvable SP decrements (sub-ext/sub-r/subs-*)
@@ -578,8 +537,7 @@
 
 ;; Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR.
 (def- xa-acr-a64-max-frame (mf ir-list)
-  (let ((fb (xa-acr-a64-user-frame-bytes ir-list 16)))
-    (if (> fb mf) fb mf)))
+  (let ((fb (xa-acr-a64-user-frame-bytes ir-list 16))) (if (> fb mf) fb mf)))
 
 ;; Rewrite normalized ACR .data so the quad after (label "acr_max_frame") holds mf; fails closed
 ;; when the label or its quad is missing (the runtime would otherwise size the guard for a 0 frame).
@@ -601,19 +559,15 @@
 (def- xa-acr-a64-extract-jtbls (cur stop-tail tgts acc)
   (if (or (null cur) (eq cur stop-tail))
     acc
-    (let* ((it (car cur))
-           (op (if (pairp it) (car it) -1)))
+    (let* ((it (car cur)) (op (if (pairp it) (car it) -1)))
       (cond
-        ((fx= op 47)
-         (xa-acr-a64-extract-jtbls (cdr cur) stop-tail (cons (nth 1 it) tgts) acc))
+        ((fx= op 47) (xa-acr-a64-extract-jtbls (cdr cur) stop-tail (cons (nth 1 it) tgts) acc))
         ((and (fx= op 0) (stringp (nth 1 it)) (xa-acr-a64-starts-with-p (nth 1 it) "xjtbl_"))
          (xa-acr-a64-extract-jtbls (cdr cur) stop-tail nil (xa-sb-put (nth 1 it) tgts acc)))
-        (t
-         (xa-acr-a64-extract-jtbls (cdr cur) stop-tail nil acc))))))
+        (t (xa-acr-a64-extract-jtbls (cdr cur) stop-tail nil acc))))))
 
 ;; True iff `x` is a `-g` zero-size DWARF debug marker label string (`xdbg_*`).
-(def- xa-acr-a64-dbg-lbl-p (x)
-  (and (stringp x) (xa-acr-a64-starts-with-p x "xdbg_")))
+(def- xa-acr-a64-dbg-lbl-p (x) (and (stringp x) (xa-acr-a64-starts-with-p x "xdbg_")))
 
 ;; Push elements `v[i..n)` onto worklist `wl` (tail-recursive helper for `xa-acr-a64-wl-dbg-refs`).
 (def- xa-acr-a64-wl-push-vec (v i n wl)
@@ -710,8 +664,7 @@
 (def- xa-acr-a64-check-sdefs-uniq (sdefs dropped-m seen msg)
   (if (null sdefs)
     seen
-    (let* ((ent (car sdefs))
-           (nm (if (pairp ent) (car ent) nil)))
+    (let* ((ent (car sdefs)) (nm (if (pairp ent) (car ent) nil)))
       (cond
         ((and (stringp nm) (xa-sb-has-p nm dropped-m))
          (if (xa-sb-has-p nm seen)
@@ -833,10 +786,7 @@
     (let ((cr (at res-vec i)))
       (if (xa-air-err-p cr)
         (error (cdr cr))
-        (let* ((pl (cdr cr))
-               (cmf (nth 2 pl))
-               (cd (nth 3 pl))
-               (crfs (nth 4 pl)))
+        (let* ((pl (cdr cr)) (cmf (nth 2 pl)) (cd (nth 3 pl)) (crfs (nth 4 pl)))
           (xa-acr-a64-fold-chunk-meta res-vec (fx+ i 1) n (if (> cmf mf) cmf mf)
             (if (null cd) drops (xa-rev-prepend cd drops))
             (if (null crfs) refs (xa-rev-prepend crfs refs))))))))
@@ -863,8 +813,7 @@
                        (xa-cmod-xcmquos cmod) (xa-cmod-xcmdata cmod))))
           (if (xa-air-err-p mres)
             (error (cdr mres))
-            (let ((pl (cdr mres)))
-              (list (nth 0 pl) (nth 1 pl) (nth 0 meta) (nth 1 meta) (nth 2 meta)))))
+            (let ((pl (cdr mres))) (list (nth 0 pl) (nth 1 pl) (nth 0 meta) (nth 1 meta) (nth 2 meta)))))
         (let ((r (xa-acr-a64-compile-user-loop funcs fn-lbl-map data-map cmod preempt-p target
                    (xa-be-a64-stream-new 0 nil) mf sv-m nil nil)))
           (list (list (nth 0 r)) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r)))))))
@@ -915,8 +864,7 @@
          (stock-raw (cdr manifest))
          (vr (car manifest)))
     (cond
-      ((not (xa-acr-ok-p vr))
-       (error (cdr vr)))
+      ((not (xa-acr-ok-p vr)) (error (cdr vr)))
       ((not (null (xa-acr-man-bridge-map man)))
        (error "acr-compile-a64: unexpected bridge-map in bundled AArch64 ACR runtime manifest"))
       (t
@@ -1019,8 +967,7 @@
                     (cons pfx-chunk
                       (xa-append-fast rt-chunks
                         (xa-append-fast opt-chunks
-                          (cons asm-chunk
-                            (xa-append-fast u-chunks (cons init-chunk top-chunks)))))))
+                          (cons asm-chunk (xa-append-fast u-chunks (cons init-chunk top-chunks)))))))
                   ;; Convert ACR static .data and user .data to AArch64 data forms and link ELF64.
                   ;; Patch acr_max_frame unconditionally (fails closed if runtime .data is missing or malformed).
                   (rt-data (xa-be-a64-rt-data-for-opts-tgt bclo-refs-f nil rt-tgt nil))
@@ -1392,8 +1339,7 @@
                       (list 'ret))))
          ;; Mutant 2: unpolled external tail-jump must fail closed.
          (_m2 (xa-acr-a64-st-expect-cfg-err "unpolled-tail" "f_bad_tail"
-                (list (list 'lbl "f_bad_tail")
-                      (list 'b "other_fn"))))
+                (list (list 'lbl "f_bad_tail") (list 'b "other_fn"))))
          ;; Mutant 3: an address-taken (handler adr) landing pad stays a root when a dead block jumps in.
          (_m3 (xa-acr-a64-st-expect-cfg-err "shield-bypass-dead-edge-into-pad" "f_shield"
                 (list (list 'lbl "f_shield") (list 'adr-lbl 0 90000002) (list 'bl "rt_acr_poll") (list 'ret)

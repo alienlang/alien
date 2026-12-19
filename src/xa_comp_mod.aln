@@ -25,8 +25,7 @@
 (type (xa-comp-pred a) (fn (a) bool))
 
 ;; Escape a string for embedding in a JSON literal (delegating to `xa-std-jx-loop`).
-(def xa-json-esc-str (s)
-  (xa-std-jx-loop s 0 (len s) nil))
+(def xa-json-esc-str (s) (xa-std-jx-loop s 0 (len s) nil))
 
 ;; Generate synthetic `__xa_tr_pN` parameter names so `--trace` instrumentation never collides with user parameter names.
 (def- xa-trace-fresh-params (params idx acc)
@@ -55,14 +54,12 @@
         ((equal a "--") nil)
         ((equal a "--no-typecheck") t)
         ((xa-cli-val-flag-p a)
-         (let ((rest (cdr argv)))
-           (if (pairp rest) (xa-cli-no-typecheck-loop (cdr rest)) nil)))
+         (let ((rest (cdr argv))) (if (pairp rest) (xa-cli-no-typecheck-loop (cdr rest)) nil)))
         (t (xa-cli-no-typecheck-loop (cdr argv)))))))
 
 ;; Check the live compiler process argv (skipping `argv[0]`) for `--no-typecheck` directly (safe inside sandbox compile mode 1).
 (def xa-cli-no-typecheck-direct-p () !io
-  (let ((av (sys-argv)))
-    (if (pairp av) (xa-cli-no-typecheck-loop (cdr av)) nil)))
+  (let ((av (sys-argv))) (if (pairp av) (xa-cli-no-typecheck-loop (cdr av)) nil)))
 
 ;; Check the compiler process argv (skipping `argv[0]`) for `--no-typecheck`, falling back to `nil` under Stage-0 VM where `sys-argv` is absent.
 (def xa-cli-no-typecheck-p () (!io !try)
@@ -80,14 +77,12 @@
         ((equal a "--") nil)
         ((equal a "--strict-types") t)
         ((xa-cli-val-flag-p a)
-         (let ((rest (cdr argv)))
-           (if (pairp rest) (xa-cli-strict-types-loop (cdr rest)) nil)))
+         (let ((rest (cdr argv))) (if (pairp rest) (xa-cli-strict-types-loop (cdr rest)) nil)))
         (t (xa-cli-strict-types-loop (cdr argv)))))))
 
 ;; Check the live compiler process argv (skipping `argv[0]`) for `--strict-types` directly (safe inside sandbox compile mode 1).
 (def xa-cli-strict-types-direct-p () !io
-  (let ((av (sys-argv)))
-    (if (pairp av) (xa-cli-strict-types-loop (cdr av)) nil)))
+  (let ((av (sys-argv))) (if (pairp av) (xa-cli-strict-types-loop (cdr av)) nil)))
 
 ;; Check the compiler process argv (skipping `argv[0]`) for `--strict-types`, falling back to `nil` under Stage-0 VM where `sys-argv` is absent.
 (def xa-cli-strict-types-p () (!io !try)
@@ -98,9 +93,7 @@
 
 ;; Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), slot 10 (`acr-preempt`), and slot 11.
 (def xa-cflags-with-tc (cflags no-tc strict-tc)
-  (let ((pend (xa-nth-safe 7 cflags))
-        (mt (xa-nth-safe 9 cflags))
-        (acr (xa-nth-safe 10 cflags)))
+  (let ((pend (xa-nth-safe 7 cflags)) (mt (xa-nth-safe 9 cflags)) (acr (xa-nth-safe 10 cflags)))
     (if (and (null no-tc) (null strict-tc))
       cflags
       (xa-cflags-keep11 (xa-cflags-tc-core cflags no-tc strict-tc pend mt acr) cflags))))
@@ -180,14 +173,11 @@
     (xa-cflags-put12 (if (pairp cf) (cdr cf) nil) (fx+ i 1) v (cons (if (pairp cf) (car cf) nil) acc))))
 
 ;; Report whether `--otel` compile-time tracing is enabled on `mod` (`cflags` slot 12, default nil).
-(def xa-cmod-otel-p (mod)
-  (not (null (xa-nth-safe 12 (xa-cmod-cflags mod)))))
+(def xa-cmod-otel-p (mod) (not (null (xa-nth-safe 12 (xa-cmod-cflags mod)))))
 
 ;; Return `mod` with `cflags` slot 12 (`otel-p`) set when `otel-p` is non-nil; default nil leaves `mod` unchanged.
 (def xa-cmod-with-otel (mod otel-p)
-  (if (null otel-p)
-    mod
-    (xa-cmod-set-cflags mod (xa-cflags-put12 (xa-cmod-cflags mod) 0 t nil))))
+  (if (null otel-p) mod (xa-cmod-set-cflags mod (xa-cflags-put12 (xa-cmod-cflags mod) 0 t nil))))
 
 ;; Scan delimited driver flags `av` for `--otel` / `--no-otel` (last wins, default nil), skipping value-taking obj flags.
 (def- xa-cli-otel-loop (av v)
@@ -201,8 +191,7 @@
         (t (xa-cli-otel-loop rest v))))))
 
 ;; Effective `--otel` boolean flag from process argv after `--` (default nil).
-(def xa-cli-otel-p () (!io !try)
-  (xa-cli-otel-loop (xa-cli-argv-after-dd) nil))
+(def xa-cli-otel-p () (!io !try) (xa-cli-otel-loop (xa-cli-argv-after-dd) nil))
 
 ;; Fail closed when `--otel` is combined with freestanding or compact-tc / wasm-embedded targets.
 (def xa-otel-check-target-gate (mod)
@@ -211,49 +200,38 @@
     (let* ((td (xa-cmod-target-desc mod))
            (os (if (pairp td) (xa-tgt-os td) ""))
            (wo (if (and (pairp td) (fx> (xa-list-len td) 8)) (nth 8 td) nil)))
-      (if (or (equal os "none")
-              (and (mapp wo) (xa-obj-wasm-embedded-wo-p wo)))
+      (if (or (equal os "none") (and (mapp wo) (xa-obj-wasm-embedded-wo-p wo)))
         (error "Target error: --otel is unsupported on freestanding or compact-tc targets")
         t))))
 
 ;; Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).
-(def xa-cmod-no-typecheck-p (mod)
-  (not (null (xa-nth-safe 6 (xa-cmod-cflags mod)))))
+(def xa-cmod-no-typecheck-p (mod) (not (null (xa-nth-safe 6 (xa-cmod-cflags mod)))))
 
 ;; Report whether strict static type checking is enabled on `mod` (`cflags` slot 8 = `strict-tc`, unless `no-tc` is set).
 (def xa-cmod-strict-types-p (mod)
-  (let ((cf (xa-cmod-cflags mod)))
-    (and (null (xa-nth-safe 6 cf)) (not (null (xa-nth-safe 8 cf))))))
+  (let ((cf (xa-cmod-cflags mod))) (and (null (xa-nth-safe 6 cf)) (not (null (xa-nth-safe 8 cf))))))
 
 ;; Construct a frozen multi-target/object-mode options record stored in `cflags` slot 9.
 (def xa-mt-opts-mk (tgt-desc out-obj-p lib-mode-p lib-prefix minos sdk-ver)
   (list tgt-desc out-obj-p lib-mode-p lib-prefix minos sdk-ver))
 
 ;; Return the optional multi-target options record from `mod` (`cflags` slot 9), or nil for stock static ELF64.
-(def xa-cmod-mt-opts (mod)
-  (xa-nth-safe 9 (xa-cmod-cflags mod)))
+(def xa-cmod-mt-opts (mod) (xa-nth-safe 9 (xa-cmod-cflags mod)))
 
 ;; Return the active target descriptor for `mod` (defaulting to x86-64-linux when unset).
 (def xa-cmod-target-desc (mod)
   (let ((mo (xa-cmod-mt-opts mod)))
-    (if (and (pairp mo) (not (null (nth 0 mo))))
-      (nth 0 mo)
-      (xa-tgt-lookup "x86-64-linux"))))
+    (if (and (pairp mo) (not (null (nth 0 mo)))) (nth 0 mo) (xa-tgt-lookup "x86-64-linux"))))
 
 ;; Return non-nil when `mod` is compiling to a relocatable object file (--out-obj).
-(def xa-cmod-out-obj-p (mod)
-  (let ((mo (xa-cmod-mt-opts mod)))
-    (and (pairp mo) (not (null (nth 1 mo))))))
+(def xa-cmod-out-obj-p (mod) (let ((mo (xa-cmod-mt-opts mod))) (and (pairp mo) (not (null (nth 1 mo))))))
 
 ;; Return non-nil when `mod` is compiling in C-callable library mode (--lib).
-(def xa-cmod-lib-mode-p (mod)
-  (let ((mo (xa-cmod-mt-opts mod)))
-    (and (pairp mo) (not (null (nth 2 mo))))))
+(def xa-cmod-lib-mode-p (mod) (let ((mo (xa-cmod-mt-opts mod))) (and (pairp mo) (not (null (nth 2 mo))))))
 
 ;; Return the --lib-prefix identifier string for `mod` (default "").
 (def xa-cmod-lib-prefix (mod)
-  (let ((mo (xa-cmod-mt-opts mod)))
-    (if (and (pairp mo) (stringp (nth 3 mo))) (nth 3 mo) "")))
+  (let ((mo (xa-cmod-mt-opts mod))) (if (and (pairp mo) (stringp (nth 3 mo))) (nth 3 mo) "")))
 
 ;; Return `mt-opts` with slot 7 (`strict-c-abi`) set when `strict-p` is non-nil, preserving slots 0..6; else `mo` unchanged.
 (def- xa-mt-opts-with-strict-c-abi (mo strict-p)
@@ -278,8 +256,7 @@
 
 ;; Return non-nil when `--strict-c-abi` is active on `mod` (`mt-opts` slot 7).
 (def xa-cmod-strict-c-abi-p (mod)
-  (let ((mo (xa-cmod-mt-opts mod)))
-    (and (pairp mo) (not (null (xa-nth-safe 7 mo))))))
+  (let ((mo (xa-cmod-mt-opts mod))) (and (pairp mo) (not (null (xa-nth-safe 7 mo))))))
 
 ;; Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11.
 (def xa-cflags-with-mt (cflags mt-opts)
@@ -312,8 +289,7 @@
        cflags))))
 
 ;; Report whether ACR preemption is active on `mod` (`cflags` slot 10).
-(def xa-cmod-acr-preempt-p (mod)
-  (not (null (xa-nth-safe 10 (xa-cmod-cflags mod)))))
+(def xa-cmod-acr-preempt-p (mod) (not (null (xa-nth-safe 10 (xa-cmod-cflags mod)))))
 
 ;; Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9 and slot 11.
 (def xa-cmod-with-acr-preempt (mod)
@@ -369,10 +345,7 @@
          (body-expr
            (cond
              ((null pbnds)
-              (cond
-                ((null body) nil)
-                ((null (cdr body)) (car body))
-                (t (cons 'let (cons nil body)))))
+              (cond ((null body) nil) ((null (cdr body)) (car body)) (t (cons 'let (cons nil body)))))
              ((null body) (list 'let pbnds nil))
              (t (cons 'let (cons pbnds body)))))
          (efn (xa-json-esc-str fname))
@@ -397,8 +370,7 @@
 ;; Wrap a function's parameters and body with `--trace` logging if its name matches the active trace filter.
 (def xa-maybe-trace-fn (fname params body mod)
   (if (xa-trace-matches-p (xa-cmod-trace-fn mod) fname)
-    (let ((tparams (xa-trace-fresh-params params 0 nil))
-          (retcnt (xa-trace-retcnt fname params body mod)))
+    (let ((tparams (xa-trace-fresh-params params 0 nil)) (retcnt (xa-trace-retcnt fname params body mod)))
       (cons tparams (xa-wrap-trace-body fname params tparams body retcnt)))
     (cons params body)))
 
@@ -410,9 +382,7 @@
 ;; Build a module-scoped or XAO-prefixed internal symbol label for literals, strings, symbols, or quotes.
 (def xa-obj-sym (pfx id mod)
   (let ((op (xa-cmod-xcmobjpfx mod)))
-    (if (equal (len op) 0)
-      (cat pfx (str id))
-      (xa-cat3 op pfx (str id)))))
+    (if (equal (len op) 0) (cat pfx (str id)) (xa-cat3 op pfx (str id)))))
 
 ;; Check whether a function name is module-private (`defun-local`/`def-`) in the current compilation unit.
 (def- xa-is-local-fn-p (fname mod)
@@ -451,8 +421,7 @@
     (cons s nctx)))
 
 ;; Rewind the active stack-slot cursor after a scoped subexpression while preserving the max-slot watermark.
-(def- xa-ctx-restore-slot (saved ctx)
-  (xa-fnctx-upd ctx :slot saved))
+(def- xa-ctx-restore-slot (saved ctx) (xa-fnctx-upd ctx :slot saved))
 
 ;; Materialize an integer literal into a target register, using a tagged fixnum immediate or an interned bignum load.
 (def- xa-cg-int-into (n reg mod)
@@ -465,8 +434,7 @@
       (xa-emit mod2 (mov-rrip reg lbl)))))
 
 ;; Load a small integer literal as a shifted tagged fixnum (n * 8) directly into a register.
-(def- xa-cg-int-fix-into (n reg mod)
-  (let ((n8 (* n 8))) (xa-emit mod (mov-ri reg n8))))
+(def- xa-cg-int-fix-into (n reg mod) (let ((n8 (* n 8))) (xa-emit mod (mov-ri reg n8))))
 
 ;; Materialize an integer literal into the primary result register rax.
 (def- xa-cg-int (n mod) (xa-cg-int-into n 0 mod))
@@ -562,24 +530,17 @@
 
 ;; Format a quote/literal data label from prefix, numeric id, and optional XAO object prefix.
 (def xa-init-qenv-lbl (pfx id objpfx)
-  (if (fx= (len objpfx) 0)
-    (cat pfx (str id))
-    (xa-cat3 objpfx pfx (str id))))
+  (if (fx= (len objpfx) 0) (cat pfx (str id)) (xa-cat3 objpfx pfx (str id))))
 
 ;; Prepends reversed list `rxs` onto worklist `stk` as `(elem . slot)` entries so elements visit in forward order.
 (def- xa-init-preintern-push-rev (rxs slot stk)
-  (if (null rxs)
-    stk
-    (xa-init-preintern-push-rev (cdr rxs) slot (cons (cons (car rxs) slot) stk))))
+  (if (null rxs) stk (xa-init-preintern-push-rev (cdr rxs) slot (cons (cons (car rxs) slot) stk))))
 
 ;; Explicit-stack pre-interner walking quoted datums in exact emission order without recursing on the compiler stack.
 (def- xa-init-preintern-loop (stk maxs w mod)
   (if (null stk)
     (list maxs w mod)
-    (let* ((it (car stk))
-           (rem (cdr stk))
-           (qv (car it))
-           (slot (cdr it)))
+    (let* ((it (car stk)) (rem (cdr stk)) (qv (car it)) (slot (cdr it)))
       (cond
         ((null qv) (xa-init-preintern-loop rem maxs (fx+ w 1) mod))
         ((numberp qv)
@@ -639,9 +600,7 @@
 
 ;; Test whether a quoted datum can load directly into any GPR without runtime calls, GC, or clobbering rax/rsi.
 (def- xa-init-qval-atom-p (qv)
-  (or (null qv)
-      (and (numberp qv) (not (f64p qv))) (stringp qv)
-      (symbolp qv)))
+  (or (null qv) (and (numberp qv) (not (f64p qv))) (stringp qv) (symbolp qv)))
 
 ;; Emit a pre-interned atom (nil, int, str, sym) directly into GPR `dst` onto a reverse IR accumulator.
 (def- xa-init-emit-qatom-dst (qv dst qenv acc)
@@ -677,9 +636,7 @@
 (def- xa-init-emit-qval-cont (kstk qenv acc)
   (if (null kstk)
     acc
-    (let* ((fr (car kstk))
-           (rem (cdr kstk))
-           (tag (car fr)))
+    (let* ((fr (car kstk)) (rem (cdr kstk)) (tag (car fr)))
       (cond
         ((eq tag 'dst) (xa-init-emit-qval-cont rem qenv (cons (list 1 (nth 1 fr) 0) acc)))
         ((eq tag 'map) (xa-init-emit-qval-cont rem qenv (cons (list 9 "rt_b_map_from_pairs") acc)))
@@ -701,8 +658,7 @@
                 (voff (nth 3 fr))
                 (slot1 (nth 4 fr))
                 (a1 (cons (list 9 "rt_rem_slot")
-                      (cons (list 11 7 (fx+ 11 (fx* 8 i)))
-                        (cons (list 2 7 5 voff) acc)))))
+                      (cons (list 11 7 (fx+ 11 (fx* 8 i))) (cons (list 2 7 5 voff) acc)))))
            (if (null rest)
              (xa-init-emit-qval-cont rem qenv (cons (list 2 0 5 voff) a1))
              (xa-init-emit-qval-eval (car rest) 6 slot1 qenv a1
@@ -720,8 +676,7 @@
 ;; Explicit-stack evaluator emitting pre-normalized numeric IR for any quoted datum into GPR `dst`.
 (def- xa-init-emit-qval-eval (qv dst slot qenv acc kstk)
   (cond
-    ((xa-init-qval-atom-p qv)
-     (xa-init-emit-qval-cont kstk qenv (xa-init-emit-qatom-dst qv dst qenv acc)))
+    ((xa-init-qval-atom-p qv) (xa-init-emit-qval-cont kstk qenv (xa-init-emit-qatom-dst qv dst qenv acc)))
     ((f64p qv)
      (let* ((a1 (cons (list 9 "rt_f64_box")
                   (cons (list 79 0 0) (cons (list 4 0 (xa-be-a64-f64-to-bits qv)) acc))))
@@ -736,8 +691,7 @@
          ((fx= n 0)
           (xa-init-emit-qval-cont k0 qenv (cons (list 9 "rt_b_vec") (cons (list 4 6 0) (cons (list 4 7 0) acc)))))
          ((xa-init-qvec-staged-p slot n)
-          (let* ((slot1 (fx+ slot n))
-                 (topsl (fx- slot1 1)))
+          (let* ((slot1 (fx+ slot n)) (topsl (fx- slot1 1)))
             (xa-init-emit-qval-eval (car elems) 0 slot1 qenv acc
               (cons (list 'vec-s (cdr elems) topsl slot1 n topsl) k0))))
          (t
@@ -761,12 +715,10 @@
          (xa-init-emit-qval-eval tail 0 slot1 qenv acc (cons (list 'list-c el0 (cdr revs) toff slot1) k0)))))))
 
 ;; Emit pre-normalized numeric IR materializing a pre-interned quoted datum into GPR `dst` (0=rax, 6=rsi, 7=rdi).
-(def- xa-init-emit-qval-dst (qv dst slot qenv acc)
-  (xa-init-emit-qval-eval qv dst slot qenv acc nil))
+(def- xa-init-emit-qval-dst (qv dst slot qenv acc) (xa-init-emit-qval-eval qv dst slot qenv acc nil))
 
 ;; Emit IR materializing a pre-interned quoted datum into `rax` directly onto a reverse IR accumulator.
-(def xa-init-emit-qval-buf (qv slot qenv acc)
-  (xa-init-emit-qval-dst qv 0 slot qenv acc))
+(def xa-init-emit-qval-buf (qv slot qenv acc) (xa-init-emit-qval-dst qv 0 slot qenv acc))
 
 ;; Stream-compile a slice of quotes one quote at a time directly from pre-normalized label-free IR into `csst`.
 (def- xa-init-par-quotes-loop (quos slot o2p qenv csst)
@@ -796,15 +748,10 @@
 ;; Partition weighted quotes into up to `remk` contiguous order-preserving chunks balanced by node weight.
 (def- xa-init-split-wquos (wquos remk target cur curw acc)
   (cond
-    ((null wquos)
-     (reverse (if (null cur) acc (cons (reverse cur) acc))))
-    ((fx<= remk 1)
-     (xa-init-split-wquos (cdr wquos) 1 target (cons (cdr (car wquos)) cur) curw acc))
+    ((null wquos) (reverse (if (null cur) acc (cons (reverse cur) acc))))
+    ((fx<= remk 1) (xa-init-split-wquos (cdr wquos) 1 target (cons (cdr (car wquos)) cur) curw acc))
     (t
-     (let* ((it (car wquos))
-            (w (car it))
-            (ent (cdr it))
-            (nw (fx+ curw w)))
+     (let* ((it (car wquos)) (w (car it)) (ent (cdr it)) (nw (fx+ curw w)))
        (if (and (not (null cur)) (fx>= nw target))
          (xa-init-split-wquos (cdr wquos) (fx- remk 1) target (list ent) w (cons (reverse cur) acc))
          (xa-init-split-wquos (cdr wquos) remk target (cons ent cur) nw acc))))))
@@ -855,9 +802,7 @@
 (def- xa-init-build-qval-cont (ctx mod kstk)
   (if (null kstk)
     (cons ctx mod)
-    (let* ((fr (car kstk))
-           (rem (cdr kstk))
-           (tag (car fr)))
+    (let* ((fr (car kstk)) (rem (cdr kstk)) (tag (car fr)))
       (cond
         ((eq tag 'qmap)
          (let ((ctx1 (xa-ctx-restore-slot (nth 1 fr) ctx))
@@ -965,8 +910,7 @@
 
 ;; Emit startup initialization code materializing an arbitrary quoted datum (atoms, f64, vectors, maps, and lists) into rax.
 ;; An f64 is boxed directly from its exact IEEE-754 bits via `rt_f64_box` (avoids pulling the decimal parser/BigInt stack).
-(def xa-init-build-qval (qv ctx mod)
-  (xa-init-build-qval-eval qv ctx mod nil))
+(def xa-init-build-qval (qv ctx mod) (xa-init-build-qval-eval qv ctx mod nil))
 
 ;; Emit startup code populating every `xq_*` quoted-aggregate global slot in the module.
 (def xa-init-quotes-loop (quos ctx mod)
@@ -1007,41 +951,28 @@
 (def xa-emit-data-bigslots (bigord mod acc)
   (if (null bigord)
     acc
-    (let* ((bid (car (car bigord)))
-           (lbl (xa-obj-sym "xbig_" bid mod)))
-      (xa-asm acc
-        (label lbl) (quad-data 0)
-        (xa-emit-data-bigslots (cdr bigord) mod)))))
+    (let* ((bid (car (car bigord))) (lbl (xa-obj-sym "xbig_" bid mod)))
+      (xa-asm acc (label lbl) (quad-data 0) (xa-emit-data-bigslots (cdr bigord) mod)))))
 
 ;; Emit nil-initialized (7) 8-byte data slots (`xq_*`) for startup-built quoted aggregates.
 (def xa-emit-data-quoslots (quos mod acc)
   (if (null quos)
     acc
-    (let* ((qid (car (car quos)))
-           (lbl (xa-obj-sym "xq_" qid mod)))
-      (xa-asm acc
-        (label lbl) (quad-data 7)
-        (xa-emit-data-quoslots (cdr quos) mod)))))
+    (let* ((qid (car (car quos))) (lbl (xa-obj-sym "xq_" qid mod)))
+      (xa-asm acc (label lbl) (quad-data 7) (xa-emit-data-quoslots (cdr quos) mod)))))
 
 ;; Emit nil-initialized (7) 8-byte data slots (`xsym_*`) for interned module symbols.
 (def xa-emit-data-symslots (symord mod acc)
   (if (null symord)
     acc
-    (let* ((ent (car symord))
-           (sid (car ent))
-           (slbl (xa-obj-sym "xsym_" sid mod)))
-      (xa-asm acc
-        (label slbl) (quad-data 7)
-        (xa-emit-data-symslots (cdr symord) mod)))))
+    (let* ((ent (car symord)) (sid (car ent)) (slbl (xa-obj-sym "xsym_" sid mod)))
+      (xa-asm acc (label slbl) (quad-data 7) (xa-emit-data-symslots (cdr symord) mod)))))
 
 ;; Emit packed NUL-terminated C-string name buffers (`xsymn_*`) with optional 1-byte length prefix before each label.
 (def- xa-emit-data-symstrs-loop (symord mod pfx-p acc)
   (if (null symord)
     (xa-asm acc (align8))
-    (let* ((ent (car symord))
-           (sid (car ent))
-           (nm (cdr ent))
-           (nlbl (xa-obj-sym "xsymn_" sid mod)))
+    (let* ((ent (car symord)) (sid (car ent)) (nm (cdr ent)) (nlbl (xa-obj-sym "xsymn_" sid mod)))
       (->> (if pfx-p (xa-asm acc (ascii (bytes-byte (len nm)))) acc)
         (xa-rt-data-packed-cstr nlbl nm)
         (xa-emit-data-symstrs-loop (cdr symord) mod pfx-p)))))
@@ -1114,8 +1045,7 @@
     (xa-emit-data-fnbclos-sel names mod exp-m live-m (xa-emit-data-fnnames-packed names mod acc))))
 
 ;; Emit static top-level function name C-strings (`xen_*`, tightly packed) and static closure objects (`xclo_*`).
-(def xa-emit-data-fnclos (names mod acc)
-  (xa-emit-data-fnclos-sel names mod nil nil acc))
+(def xa-emit-data-fnclos (names mod acc) (xa-emit-data-fnclos-sel names mod nil nil acc))
 
 ;; Filter the module's function order down to names present in the explicit `(export ...)` set.
 (def- xa-filter-export-names (names eset acc)
@@ -1158,9 +1088,7 @@
   (if (null names)
     t
     (let ((uhit (xa-uq-utbl-get (car names) utbl)))
-      (if (and (not (null uhit))
-            (not (null (cdr uhit)))
-            (xa-uq-any-nonnull-p (car (cdr uhit))))
+      (if (and (not (null uhit)) (not (null (cdr uhit))) (xa-uq-any-nonnull-p (car (cdr uhit))))
         (error (cat "Uniqueness error: function callable by name from the host cannot declare unique (!) parameters: " (cat (car names) " (host-provided arguments are shared; use def- for helpers that take unique parameters)")))
         (xa-jit-export-uniq-loop (cdr names) utbl)))))
 
@@ -1187,22 +1115,15 @@
         (xa-emit-data-exports-body (cdr names) mod)))))
 
 ;; Emit the three-qword zero terminator closing an exports or profiling table.
-(def xa-emit-exports-term-onto (acc)
-  (xa-asm acc
-    (quad-data 0) (quad-data 0)
-    (quad-data 0)))
+(def xa-emit-exports-term-onto (acc) (xa-asm acc (quad-data 0) (quad-data 0) (quad-data 0)))
 
 ;; Emit the 24-byte exports terminator carrying the compact 16B `BTBL2` sentinel (`1112817987`) in its second qword.
 (def- xa-emit-exports-btbl2-term-onto (acc)
-  (xa-asm acc
-    (quad-data 0) (quad-data 1112817987)
-    (quad-data 0)))
+  (xa-asm acc (quad-data 0) (quad-data 1112817987) (quad-data 0)))
 
 ;; Emit the 24-byte exports terminator carrying the compact 8B `BTBL3` self-rel32 sentinel (`1112817988`).
 (def- xa-emit-exports-btbl3-term-onto (acc)
-  (xa-asm acc
-    (quad-data 0) (quad-data 1112817988)
-    (quad-data 0)))
+  (xa-asm acc (quad-data 0) (quad-data 1112817988) (quad-data 0)))
 
 ;; Emit compact 16-byte `(name-ptr, fn-start)` `BTBL2` entries for every function in `names` (no `xclo_*` needed).
 (def- xa-emit-data-btbl2-body (names mod acc)
@@ -1213,9 +1134,7 @@
            (fid (car frec))
            (flbl (xa-fn-lbl-of fid fname mod))
            (elbl (xa-obj-sym "xen_" fid mod)))
-      (xa-asm acc
-        (quad-label elbl) (quad-label flbl)
-        (xa-emit-data-btbl2-body (cdr names) mod)))))
+      (xa-asm acc (quad-label elbl) (quad-label flbl) (xa-emit-data-btbl2-body (cdr names) mod)))))
 
 ;; Emit compact 8-byte `(s32 name-rel32, s32 fn-rel32)` `BTBL3` entries for every function in `names`.
 (def- xa-emit-data-btbl3-body (names mod acc)
@@ -1243,8 +1162,7 @@
                        (pairp r1) (pairp (cdr r1))
                        (pairp (car r1)) (equal (car (car r1)) 46) (equal (nth 1 (car r1)) 10272)
                        (pairp (car (cdr r1))) (equal (car (car (cdr r1))) 47) (stringp (nth 1 (car (cdr r1)))))
-                (let ((elbl (xa-obj-sym "xen_" fid mod))
-                      (flbl (nth 1 (car (cdr r1)))))
+                (let ((elbl (xa-obj-sym "xen_" fid mod)) (flbl (nth 1 (car (cdr r1)))))
                   (if (and (not (null xen-set)) (not (xa-sb-has-p elbl xen-set)))
                     (xa-emit-data-lam-btbl3-fwd r1 mod xen-set acc)
                     (xa-emit-data-lam-btbl3-fwd r1 mod xen-set
@@ -1253,8 +1171,7 @@
         (xa-emit-data-lam-btbl3-fwd r1 mod xen-set acc)))))
 
 ;; Emit the 8-byte zero terminator closing a compact `BTBL3` table.
-(def- xa-emit-btbl3-end-onto (acc)
-  (cons (list 46 0 'u32) (cons (list 46 0 'u32) acc)))
+(def- xa-emit-btbl3-end-onto (acc) (cons (list 46 0 'u32) (cons (list 46 0 'u32) acc)))
 
 ;; Emit compact 16-byte `BTBL2` entries for lifted lambdas in forward `xcmdata` (reading `flbl` directly from each
 ;; `(label clbl) (quad-data 10272) (quad-label flbl)` record), optionally filtered by `xen-set`.
@@ -1273,8 +1190,7 @@
                        (pairp r1) (pairp (cdr r1))
                        (pairp (car r1)) (equal (car (car r1)) 46) (equal (nth 1 (car r1)) 10272)
                        (pairp (car (cdr r1))) (equal (car (car (cdr r1))) 47) (stringp (nth 1 (car (cdr r1)))))
-                (let ((elbl (xa-obj-sym "xen_" fid mod))
-                      (flbl (nth 1 (car (cdr r1)))))
+                (let ((elbl (xa-obj-sym "xen_" fid mod)) (flbl (nth 1 (car (cdr r1)))))
                   (if (and (not (null xen-set)) (not (xa-sb-has-p elbl xen-set)))
                     (xa-emit-data-lam-btbl2-fwd r1 mod xen-set acc)
                     (xa-asm acc
@@ -1284,12 +1200,10 @@
         (xa-emit-data-lam-btbl2-fwd r1 mod xen-set acc)))))
 
 ;; Emit the 16-byte zero terminator closing a compact `BTBL2` table.
-(def- xa-emit-btbl2-end-onto (acc)
-  (xa-asm acc (quad-data 0) (quad-data 0)))
+(def- xa-emit-btbl2-end-onto (acc) (xa-asm acc (quad-data 0) (quad-data 0)))
 
 ;; Build string-set map from list of names `xs`.
-(def- xa-str-list-to-sb (xs m)
-  (if (null xs) m (xa-str-list-to-sb (cdr xs) (xa-sb-put (car xs) t m))))
+(def- xa-str-list-to-sb (xs m) (if (null xs) m (xa-str-list-to-sb (cdr xs) (xa-sb-put (car xs) t m))))
 
 ;; Parse an unsigned decimal integer from `s` starting at `i` until delimiter byte `end-ch`, returning `nil` on mismatch.
 (def xa-parse-uint-until (s i n end-ch acc got-p)
@@ -1312,17 +1226,13 @@
 (def- xa-skip-chunk-pfx (lbl pos n)
   (if (and (fx>= (fx- n pos) 4) (string-eq-at lbl pos "_c"))
     (let ((p (xa-skip-digits lbl (fx+ pos 2) n)))
-      (if (and (fx> p (fx+ pos 2)) (fx< p n) (fx= (char-code-at lbl p) 95))
-        (fx+ p 1)
-        pos))
+      (if (and (fx> p (fx+ pos 2)) (fx< p n) (fx= (char-code-at lbl p) 95)) (fx+ p 1) pos))
     pos))
 
 ;; Extract the owning function id encoded in a lifted-lambda closure label (`<objpfx>[_c<k>_]xclo_lam_f<fid>_*`), or `nil`.
 (def xa-parse-lam-btbl-fid (lbl objpfx)
-  (let ((pl (len objpfx))
-        (n (len lbl)))
-    (if (and (fx>= n (fx+ pl 12))
-             (or (fx= pl 0) (string-eq-at lbl 0 objpfx)))
+  (let ((pl (len objpfx)) (n (len lbl)))
+    (if (and (fx>= n (fx+ pl 12)) (or (fx= pl 0) (string-eq-at lbl 0 objpfx)))
       (let ((p (xa-skip-chunk-pfx lbl pl n)))
         (if (and (fx>= (fx- n p) 12) (string-eq-at lbl p "xclo_lam_f"))
           (xa-parse-uint-until lbl (fx+ p 10) n 95 0 nil)
@@ -1345,8 +1255,7 @@
 
 ;; Emit the aligned `xa_prof_table` symbol (empty single-zero word when `--profile` is disabled).
 (def xa-emit-data-prof-table (mod acc)
-  (let* ((b0 (xa-asm acc (align8)))
-         (b1 (xa-asm b0 (label "xa_prof_table"))))
+  (let* ((b0 (xa-asm acc (align8))) (b1 (xa-asm b0 (label "xa_prof_table"))))
     (if (null (xa-cmod-xcmprof mod))
       (xa-asm b1 (quad-data 0))
       (xa-emit-data-prof-loop (xa-cmod-xcmfunord mod) mod b1))))
@@ -1404,15 +1313,12 @@
 (def- xa-air-pool-raw-data-aliases (xs aliases acc)
   (if (null xs)
     acc
-    (let* ((f (car xs))
-           (more (if (eq (car f) 0) (get aliases (cadr f)) nil)))
+    (let* ((f (car xs)) (more (if (eq (car f) 0) (get aliases (cadr f)) nil)))
       (xa-air-pool-raw-data-aliases (cdr xs) aliases (xa-rev-prepend more (cons f acc))))))
 
 ;; Convert reversed data IR to forward order, sharing raw runtime constants without changing code or relocations.
 (def xa-air-pool-raw-data (xs)
-  (let* ((fwd (reverse xs))
-         (r (xa-air-pool-raw-data-loop fwd (map) (map) nil))
-         (aliases (car r)))
+  (let* ((fwd (reverse xs)) (r (xa-air-pool-raw-data-loop fwd (map) (map) nil)) (aliases (car r)))
     (if (fx= (map-len aliases) 0) fwd (xa-air-pool-raw-data-aliases (cdr r) aliases nil))))
 
 ;; Emit immutable constant pools (`symstrs`, `bigstrs`, `strs`, `xcmdata`) for `mod` ahead of mutable user globals.
@@ -1445,8 +1351,7 @@
     (->> d12 (xa-emit-data-prof-table mod) (xa-emit-user-data-globals mod) reverse)))
 
 ;; Build user `.data` with optional constant pooling and `BTBL2`/`BTBL3` backtrace table (retains all closures for JIT/legacy).
-(def- xa-build-user-data-opts (mod pool-p btbl-p)
-  (xa-build-user-data-opts-live mod pool-p btbl-p nil))
+(def- xa-build-user-data-opts (mod pool-p btbl-p) (xa-build-user-data-opts-live mod pool-p btbl-p nil))
 
 ;; Append compact 16-byte `BTBL2` metadata (`1112817987`) symbolizing native return addresses without requiring `xclo_*`.
 (def- xa-emit-data-btbl (mod acc)
@@ -1465,8 +1370,7 @@
     xa-emit-btbl3-end-onto))
 
 ;; Preserve the original data layout for JIT and other emitters not using the portable AOT constant pool.
-(def xa-build-user-data (mod)
-  (xa-build-user-data-opts mod nil t))
+(def xa-build-user-data (mod) (xa-build-user-data-opts mod nil t))
 
 ;; Emit live packed `xen_*` C-strings for labels present in `live-m`.
 (def- xa-emit-data-fnnames-live (names mod live-m acc)
@@ -1497,8 +1401,7 @@
     (xa-emit-data-fnbclos-live names mod live-m (xa-emit-data-fnnames-live names mod live-m acc))))
 
 ;; Select pooling and compact `BTBL3` for standalone native AOT ELF executables.
-(def xa-build-user-data-pooled (mod)
-  (xa-build-user-data-opts mod t 'btbl3))
+(def xa-build-user-data-pooled (mod) (xa-build-user-data-opts mod t 'btbl3))
 
 ;; Filter a list of function names to those present in `kept-fns`, preserving order.
 (def- xa-filter-kept-fnames (names kept-fns acc)
@@ -1584,12 +1487,10 @@
       (reverse (xa-emit-user-data-globals mod d10)))))
 
 ;; Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.
-(def xa-peephole-for-mod (insts mod)
-  (if (xa-cmod-o2-p mod) (xa-peephole-o2 insts) (xa-peephole insts)))
+(def xa-peephole-for-mod (insts mod) (if (xa-cmod-o2-p mod) (xa-peephole-o2 insts) (xa-peephole insts)))
 
 ;; Fast-clear the module's code buffer (`car`) without rebuilding the outer `cmod` tuple during parallel chunk compilation.
-(def xa-par-reset-code (mod)
-  (cons nil (cdr mod)))
+(def xa-par-reset-code (mod) (cons nil (cdr mod)))
 
 ;; Extract string-named label definitions and chunk-relative offsets from a compiled instruction sequence.
 (def xa-par-collect-str-defs (insts tbl acc)
@@ -1627,8 +1528,7 @@
          (fenv (if (xa-stream-no-short-br-p insts) (xa-stream-mk-fenv mode insts) nil))
          (p1 (xa-stream-pass1-align-fn insts pos 0 nil 0 fenv)))
     (if (null p1)
-      (let* ((ninsts (xa-norm-insts insts))
-             (out (xa-stream-add-fn-ir-user-mode ninsts 0 sst mode)))
+      (let* ((ninsts (xa-norm-insts insts)) (out (xa-stream-add-fn-ir-user-mode ninsts 0 sst mode)))
         (cons out (xa-par-collect-str-defs ninsts (nth 1 out) sdefs)))
       (let ((nlbls (nth 3 p1)))
         (if (fx= nlbls 0)
@@ -1649,8 +1549,7 @@
             (cons (list (car lay) g1 a1) (xa-par-add-event-defs evts g1 sdefs))))))))
 
 ;; Stream one numeric worker function and collect named definitions from its layout events, not a third IR walk.
-(def xa-par-stream-fn (insts0 sst sdefs)
-  (xa-par-stream-fn-mode insts0 sst sdefs 'user))
+(def xa-par-stream-fn (insts0 sst sdefs) (xa-par-stream-fn-mode insts0 sst sdefs 'user))
 
 ;; Export only named labels, in reverse definition order matching the worker's original IR walk.
 (def- xa-par-add-event-defs (evts tbl acc)
@@ -1694,8 +1593,7 @@
       (cond
         ((pairp el)
          (xa-par-fill-cacc (cdr cacc) (fx+ rev-idx 1) (fx- dst 1) out (cons (cons rev-idx el) rels-fwd)))
-        ((stringp el)
-         (xa-par-fill-str el (len el) (cdr cacc) rev-idx dst out rels-fwd))
+        ((stringp el) (xa-par-fill-str el (len el) (cdr cacc) rev-idx dst out rels-fwd))
         (t
          (xa-par-fill-cacc (cdr cacc) (fx+ rev-idx 1) (fx- dst 1) (i64-vec-set out dst el) rels-fwd))))))
 
@@ -1771,8 +1669,7 @@
   (if (not (pairp cls))
     stk
     (let ((c (car cls)))
-      (xa-air-m4b-push-cond-exprs (cdr cls)
-        (if (pairp c) (xa-air-m4b-push-all c stk) (cons c stk))))))
+      (xa-air-m4b-push-cond-exprs (cdr cls) (if (pairp c) (xa-air-m4b-push-all c stk) (cons c stk))))))
 
 ;; True when any symbol in `m0` escapes in non-call-head position OR any `(lambda ...)` contains an MV producer.
 ;; Failing closed when an MV producer can escape as a closure guarantees no `funcall`/`apply` can invoke an MV producer.
@@ -1791,8 +1688,7 @@
               (xa-air-m4b-sexp-mv-esc-p
                 (if (pairp tl) (cons (car tl) (xa-air-m4b-push-case-bodies (cdr tl) rem)) rem) m0))
              ((eq hd 'lambda)
-              (let* ((lb (if (pairp tl) (cdr tl) nil))
-                     (lbstk (xa-air-m4b-push-all lb nil)))
+              (let* ((lb (if (pairp tl) (cdr tl) nil)) (lbstk (xa-air-m4b-push-all lb nil)))
                 (if (or (xa-air-m4b-sexp-has-mv-prod-p lbstk) (xa-air-m4b-sexp-calls-mvm-p lbstk m0))
                   t
                   (xa-air-m4b-sexp-mv-esc-p (xa-air-m4b-push-all lb rem) m0))))
@@ -1870,11 +1766,7 @@
 
 ;; Extract a bound variable name string from a parameter/binding entry (`sym`, `(sym T)`, or `((sym T) init)`), else `nil`.
 (def- xa-air-m4b-bvar-name (b)
-  (cond
-    ((stringp b) b)
-    ((symbolp b) (str b))
-    ((pairp b) (xa-air-m4b-bvar-name (car b)))
-    (t nil)))
+  (cond ((stringp b) b) ((symbolp b) (str b)) ((pairp b) (xa-air-m4b-bvar-name (car b))) (t nil)))
 
 ;; Add every variable name in parameter/binding list `xs` into `m`.
 (def- xa-air-m4b-add-bvars (xs m)
@@ -2112,8 +2004,7 @@
         ((symbolp v)
          (let ((low (string-downcase (symbol-to-string v))))
            (xa-m4b-scan-qvals rem (if (equal low "t") qsym (xa-sb-put low t qsym)) qstr qbig)))
-        ((stringp v)
-         (xa-m4b-scan-qvals rem qsym (if (fx> (len v) 0) (xa-sb-put v t qstr) qstr) qbig))
+        ((stringp v) (xa-m4b-scan-qvals rem qsym (if (fx> (len v) 0) (xa-sb-put v t qstr) qstr) qbig))
         ((pairp v) (xa-m4b-scan-qvals (cons (car v) (cons (cdr v) rem)) qsym qstr qbig))
         ((vecp v) (xa-m4b-scan-qvals (xa-m4b-qval-push-vec v 0 (vec-len v) rem) qsym qstr qbig))
         (t 'bail)))))

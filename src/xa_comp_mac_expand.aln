@@ -39,8 +39,7 @@
 (def- xa-qq-vec-eval (elems depth kstk)
   (if (null elems)
     (xa-qq-cont nil kstk)
-    (let ((el (car elems))
-          (rest (cdr elems)))
+    (let ((el (car elems)) (rest (cdr elems)))
       (if (and (equal depth 0) (pairp el) (symbolp (car el))
                (equal (string-downcase (str (car el))) "unquote-splicing"))
         (if (null (xa-qq-one-arg-p (cdr el)))
@@ -56,8 +55,7 @@
      (let ((lit (if (or (null form) (eq form t) (numberp form) (stringp form)) form (list 'quote form))))
        (xa-qq-cont lit kstk)))
     (t
-     (let* ((hd (car form))
-            (tl (cdr form)))
+     (let* ((hd (car form)) (tl (cdr form)))
        (cond
          ((and (symbolp hd) (equal (string-downcase (str hd)) "__xa_vec_lit"))
           (if (null (xa-asm-proper-list-p tl))
@@ -88,9 +86,7 @@
 (def- xa-qq-cont (val kstk)
   (if (null kstk)
     val
-    (let* ((fr (car kstk))
-           (rem (cdr kstk))
-           (kind (car fr)))
+    (let* ((fr (car kstk)) (rem (cdr kstk)) (kind (car fr)))
       (cond
         ((equal kind 0) (xa-qq-eval (nth 1 fr) (nth 2 fr) (cons (list 1 val) rem)))
         ((equal kind 1) (xa-qq-cont (xa-qq-mk-cons (nth 1 fr) val) rem))
@@ -118,8 +114,7 @@
 
 ;; Expands a `quasiquote` form, checks sandbox size limits, and recursively macro-expands the lowered AST.
 (def- xa-mac-rw-qq (args kstk stbl gid)
-  (let* ((form (xa-qq-expand-args args))
-         (_sbx (xa-mac-sbx-chk form stbl)))
+  (let* ((form (xa-qq-expand-args args)) (_sbx (xa-mac-sbx-chk form stbl)))
     (xa-mac-rw-eval form kstk stbl gid)))
 
 ;; True when `x` is the symbol `map` (case-insensitive).
@@ -168,8 +163,7 @@
 (def xa-mac-rw-eval (expr kstk stbl gid)
   (if (null (pairp expr))
     (xa-mac-rw-cont expr kstk stbl gid)
-    (let* ((hd (car expr))
-           (args (cdr expr)))
+    (let* ((hd (car expr)) (args (cdr expr)))
       (if (null (symbolp hd))
         (xa-mac-rw-list expr kstk stbl gid)
         (let* ((hs (str hd))
@@ -234,13 +228,10 @@
 (def xa-mac-rw-cont (val kstk stbl gid)
   (if (null kstk)
     (cons val gid)
-    (let* ((fr (car kstk))
-           (rem (cdr kstk))
-           (kind (car fr)))
+    (let* ((fr (car kstk)) (rem (cdr kstk)) (kind (car fr)))
       (cond
         ((equal kind 0)
-         (let* ((ndone (cons val (nth 1 fr)))
-                (todo (nth 2 fr)))
+         (let* ((ndone (cons val (nth 1 fr))) (todo (nth 2 fr)))
            (if (null todo)
              (xa-mac-rw-cont (reverse ndone) rem stbl gid)
              (xa-mac-rw-eval (car todo) (cons (list 0 ndone (cdr todo)) rem) stbl gid))))
@@ -264,8 +255,7 @@
                  (cons (list 2 hd ndone (cdr btodo) body (xa-mac-bnd-var bn) (xa-mac-rw-bnd-type-in bn (car sc))) (cdr sc))
                  (car sc) gid)))))
         ((equal kind 3)
-         (let* ((ndone (cons val (nth 1 fr)))
-                (todo (nth 2 fr)))
+         (let* ((ndone (cons val (nth 1 fr))) (todo (nth 2 fr)))
            (if (null todo)
              (xa-mac-rw-cont (reverse ndone) rem stbl gid)
              (xa-mac-rw-list (car todo) (cons (list 3 ndone (cdr todo)) rem) stbl gid))))
@@ -287,17 +277,12 @@
            (xa-mac-rw-cont (car mr) rem stbl (cdr mr))))
         ((equal kind 8) (xa-mac-rw-cont (xa-mac-build-map-put val (list '__xa_b_make-map)) rem stbl gid))
         ((equal kind 9)
-         (let ((mr (xa-mac-expand-recv-match val stbl gid)))
-           (xa-mac-rw-cont (car mr) rem stbl (cdr mr))))
+         (let ((mr (xa-mac-expand-recv-match val stbl gid))) (xa-mac-rw-cont (car mr) rem stbl (cdr mr))))
         ((equal kind 10)
-         (let* ((form (list '__xa_future (list 'lambda nil val)))
-                (_chk (xa-mac-sbx-chk form stbl)))
+         (let* ((form (list '__xa_future (list 'lambda nil val))) (_chk (xa-mac-sbx-chk form stbl)))
            (xa-mac-rw-cont form rem stbl gid)))
         ((equal kind 11)
-         (let* ((ndone (cons val (nth 1 fr)))
-                (btodo (nth 2 fr))
-                (lhss (nth 3 fr))
-                (body (nth 4 fr)))
+         (let* ((ndone (cons val (nth 1 fr))) (btodo (nth 2 fr)) (lhss (nth 3 fr)) (body (nth 4 fr)))
            (if (null btodo)
              (let ((sc (xa-mac-with-map-shad (xa-mac-params-bind-map-p lhss) stbl
                          (cons (list 12 (reverse lhss) (reverse ndone)) rem))))
@@ -309,11 +294,9 @@
          (let ((sc (xa-mac-with-map-shad t stbl (cons (list 1 (list (nth 1 fr) (nth 2 fr) val)) rem))))
            (xa-mac-rw-list (nth 3 fr) (cdr sc) (car sc) gid)))
         (t
-         (let* ((lhss (nth 1 fr))
-                (vals (nth 2 fr)))
+         (let* ((lhss (nth 1 fr)) (vals (nth 2 fr)))
            (if (null lhss)
-             (let* ((form (cons 'let (cons nil val)))
-                    (_chk (xa-mac-sbx-chk form stbl)))
+             (let* ((form (cons 'let (cons nil val))) (_chk (xa-mac-sbx-chk form stbl)))
                (xa-mac-rw-cont form rem stbl gid))
              (let* ((gs (xa-mac-gensym-pfx "__pl_" gid))
                     (gsym (car gs))
@@ -353,8 +336,7 @@
 (def- xa-mac-rw-gen-defun (f stbl gid)
   (if (null (and (pairp f) (symbolp (car f)) (equal (str (car f)) "defun") (pairp (cdr f)) (pairp (cdr (cdr f)))))
     (cons f gid)
-    (let* ((sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
-           (hasret (nth 0 sig)))
+    (let* ((sig (xa-split-defun-sig (cdr (cdr (cdr f))))) (hasret (nth 0 sig)))
       (if (and (null (xa-mac-params-need-p (nth 2 f))) (null (xa-mac-ret-needs-p hasret (nth 1 sig))))
         (cons f gid)
         (let* ((hdr (nth 1 f))
@@ -375,8 +357,7 @@
       (cond
         ((null (cdr sp)) (cons rawret gid))
         ((xa-mac-has-match-loop (list (cdr sp)))
-         (let ((rw (xa-mac-rw-eval (cdr sp) nil stbl gid)))
-           (cons (list (car sp) (car rw)) (cdr rw))))
+         (let ((rw (xa-mac-rw-eval (cdr sp) nil stbl gid))) (cons (list (car sp) (car rw)) (cdr rw))))
         (t (cons rawret gid))))))
 
 ;; Adds the names bound by a parameter list (bare symbols and `(name T ...)` entries) to an AVL set.
@@ -394,8 +375,7 @@
 (def- xa-mac-bnd-names-avl (bnds acc)
   (if (null (pairp bnds))
     acc
-    (let* ((b (car bnds))
-           (v (cond ((symbolp b) b) ((pairp b) (xa-mac-bnd-var b)) (t nil))))
+    (let* ((b (car bnds)) (v (cond ((symbolp b) b) ((pairp b) (xa-mac-bnd-var b)) (t nil))))
       (xa-mac-bnd-names-avl (cdr bnds)
         (if (and (symbolp v) (not (null v))) (xa-avl-put (string-downcase (str v)) t acc) acc)))))
 
@@ -425,8 +405,7 @@
 (def- xa-mac-body-binders (stk acc)
   (if (null stk)
     acc
-    (let ((e (car stk))
-          (rem (cdr stk)))
+    (let ((e (car stk)) (rem (cdr stk)))
       (if (null (pairp e))
         (xa-mac-body-binders rem acc)
         (let* ((hd (car e))
@@ -501,8 +480,7 @@
 (def- xa-mac-expand-top-counted (forms stbl gid acc lim cnt)
   (if (null forms)
     (reverse acc)
-    (let* ((f (car forms))
-           (rem (cdr forms)))
+    (let* ((f (car forms)) (rem (cdr forms)))
       (cond
         ((and (pairp f) (symbolp (car f)))
          (let ((hn (str (car f))))
@@ -677,8 +655,7 @@
 (def xa-chk-decl-loop (dstk)
   (if (null dstk)
     t
-    (let* ((d (car dstk))
-           (rem (cdr dstk)))
+    (let* ((d (car dstk)) (rem (cdr dstk)))
       (cond
         ((symbolp d)
          (let ((dn (str d)))
@@ -748,8 +725,7 @@
 (def- xa-chk-pat-loop (pstk)
   (if (null pstk)
     t
-    (let* ((p (car pstk))
-           (rem (cdr pstk)))
+    (let* ((p (car pstk)) (rem (cdr pstk)))
       (cond
         ((symbolp p)
          (let ((pn (str p)))
@@ -838,10 +814,7 @@
 
 ;; Returns the 0-based position of the `&rest` marker in a parameter list (names or specs), or `-1`.
 (def xa-rest-marker-idx (ps i)
-  (cond
-    ((null (pairp ps)) -1)
-    ((xa-rest-marker-p (car ps)) i)
-    (t (xa-rest-marker-idx (cdr ps) (+ i 1)))))
+  (cond ((null (pairp ps)) -1) ((xa-rest-marker-p (car ps)) i) (t (xa-rest-marker-idx (cdr ps) (+ i 1)))))
 
 ;; Tests whether a raw `&rest` annotation denotes a list type (`list` or `(list T)`); a missing annotation
 ;; stays gradual and is accepted.
@@ -928,8 +901,7 @@
 (def xa-chk-dup-let-bnds (bnds seen hn)
   (if (null (pairp bnds))
     t
-    (let* ((b (car bnds))
-           (nm (if (pairp b) (xa-chk-binder-name (car b)) (xa-chk-binder-name b))))
+    (let* ((b (car bnds)) (nm (if (pairp b) (xa-chk-binder-name (car b)) (xa-chk-binder-name b))))
       (if (null nm)
         (xa-chk-dup-let-bnds (cdr bnds) seen hn)
         (let ((key (string-downcase (str nm))))
@@ -997,8 +969,7 @@
     ((null bnds) t)
     ((null (pairp bnds)) (error (cat "Malformed " (cat hn " bindings list"))))
     (t
-     (let* ((b (car bnds))
-            (n (if (pairp b) (xa-chk-plen b 0) -1)))
+     (let* ((b (car bnds)) (n (if (pairp b) (xa-chk-plen b 0) -1)))
        (if (and (equal n 2) (null (null (car b)))
              (or (symbolp (car b)) (and (pairp (car b)) (symbolp (car (car b))))))
          (xa-chk-shape-let-bnds (cdr bnds) hn)
@@ -1027,8 +998,7 @@
          ((and (pairp p) (equal (xa-chk-plen p 0) 2) (symbolp (car p)) (null (null (car p))))
           (if (xa-type-is-unique-p (nth 1 p))
             (error "Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
-            (let ((_b (xa-bor-chk-lambda-param (nth 1 p))))
-              (xa-chk-shape-lam-bind-params (cdr ps)))))
+            (let ((_b (xa-bor-chk-lambda-param (nth 1 p)))) (xa-chk-shape-lam-bind-params (cdr ps)))))
          (t (error "Malformed argument list")))))))
 
 ;; Validates `case` clause syntax, rejecting improper datum lists and duplicate `else`/`t` default arms.
@@ -1077,8 +1047,7 @@
      (cond
        ((and (>= n 3) (symbolp (car args)) (null (null (car args)))) (xa-chk-shape-params (nth 1 args)))
        ((and (>= n 3) (pairp (car args)) (xa-asm-proper-list-p (car args)) (symbolp (car (car args))) (null (null (car (car args)))))
-        (let* ((hi (xa-parse-fn-hdr (car args) "Function error"))
-               (_rl (xa-vecn-chk-sig-roles hi args)))
+        (let* ((hi (xa-parse-fn-hdr (car args) "Function error")) (_rl (xa-vecn-chk-sig-roles hi args)))
           (xa-chk-shape-params (nth 1 args))))
        (t (error "defun requires name, params, and body"))))
     ((equal hn "return-val") (if (> n 1) (error "return-val expects at most 1 arg") t))
@@ -1156,14 +1125,10 @@
 (def xa-chk-push-qq-unq (stk out)
   (if (null stk)
     out
-    (let* ((it (car stk))
-           (rem (cdr stk))
-           (e (car it))
-           (d (cdr it)))
+    (let* ((it (car stk)) (rem (cdr stk)) (e (car it)) (d (cdr it)))
       (if (null (pairp e))
         (xa-chk-push-qq-unq rem out)
-        (let ((hd (car e))
-              (tl (cdr e)))
+        (let ((hd (car e)) (tl (cdr e)))
           (cond
             ((and (symbolp hd) (equal (string-downcase (str hd)) "__xa_vec_lit"))
              (xa-chk-push-qq-unq (xa-ffi-push-env-exprs tl d rem) out))
@@ -1182,14 +1147,10 @@
 (def xa-chk-push-qq-unq-raw (stk out)
   (if (null stk)
     out
-    (let* ((it (car stk))
-           (rem (cdr stk))
-           (e (car it))
-           (d (cdr it)))
+    (let* ((it (car stk)) (rem (cdr stk)) (e (car it)) (d (cdr it)))
       (if (null (pairp e))
         (xa-chk-push-qq-unq-raw rem out)
-        (let ((hd (car e))
-              (tl (cdr e)))
+        (let ((hd (car e)) (tl (cdr e)))
           (cond
             ((and (symbolp hd) (equal (string-downcase (str hd)) "__xa_vec_lit"))
              (xa-chk-push-qq-unq-raw (xa-ffi-push-env-exprs tl d rem) out))
@@ -1310,10 +1271,7 @@
 (def- xa-check-internal-loop (stk allow-stash)
   (if (null stk)
     t
-    (let* ((top (car stk))
-           (rem (cdr stk))
-           (expr (car top))
-           (istop (cdr top)))
+    (let* ((top (car stk)) (rem (cdr stk)) (expr (car top)) (istop (cdr top)))
       (cond
         ((symbolp expr)
          (let ((sn (str expr)))
@@ -1362,8 +1320,7 @@
 (def- xa-chk-int-syms-loop (stk allow-stash)
   (if (null stk)
     t
-    (let ((e (car stk))
-          (rem (cdr stk)))
+    (let ((e (car stk)) (rem (cdr stk)))
       (cond
         ((symbolp e)
          (let ((sn (str e)))
@@ -1373,8 +1330,7 @@
         ((null (pairp e)) (xa-chk-int-syms-loop rem allow-stash))
         ((eq (car e) 0) (xa-chk-int-syms-spine (cdr e) rem allow-stash))
         (t
-         (let ((hd (car e))
-               (tl (cdr e)))
+         (let ((hd (car e)) (tl (cdr e)))
            (cond
              ((or (eq hd 'quote) (eq hd '__xa_vec_lit)) (xa-chk-int-syms-loop rem allow-stash))
              ((eq hd 'quasiquote)
@@ -1382,9 +1338,7 @@
                 (xa-chk-int-syms-loop (xa-chk-push-qq-unq-raw (list (cons (car tl) 0)) rem) allow-stash)
                 (xa-chk-int-syms-loop rem allow-stash)))
              ((symbolp hd)
-              (let* ((raw (str hd))
-                     (n (len raw))
-                     (c0 (if (fx> n 0) (at raw 0) 0)))
+              (let* ((raw (str hd)) (n (len raw)) (c0 (if (fx> n 0) (at raw 0) 0)))
                 (if (or (and (fx>= n 5) (fx= c0 95) (fx= (at raw 1) 95))
                         (and (or (fx= n 5) (fx= n 10)) (or (fx= c0 113) (fx= c0 81)))
                         (and (fx= n 6) (or (fx= c0 115) (fx= c0 83))) (and (fx= n 9) (or (fx= c0 100) (fx= c0 68))))

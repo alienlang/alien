@@ -8,8 +8,7 @@
 (def- xa-air-v-stack-arena-depth (rstk acc)
   (cond
     ((null rstk) acc)
-    ((eq (car rstk) 'arena)
-     (xa-air-v-stack-arena-depth (cdr rstk) (fx+ acc 1)))
+    ((eq (car rstk) 'arena) (xa-air-v-stack-arena-depth (cdr rstk) (fx+ acc 1)))
     (t (xa-air-v-stack-arena-depth (cdr rstk) acc))))
 
 ;; Returns the innermost active (catch hid blk idx) frame on a LIFO region stack, or nil.
@@ -23,20 +22,17 @@
 (def- xa-air-v-stack-catch-arena-depth (rstk)
   (cond
     ((null rstk) 0)
-    ((and (pairp (car rstk)) (eq (car (car rstk)) 'catch))
-     (xa-air-v-stack-arena-depth (cdr rstk) 0))
+    ((and (pairp (car rstk)) (eq (car (car rstk)) 'catch)) (xa-air-v-stack-arena-depth (cdr rstk) 0))
     (t (xa-air-v-stack-catch-arena-depth (cdr rstk)))))
 
 ;; Rejects handler uses of SSA values defined in the same block at or after the h.catch.enter site.
 (def- xa-air-v-check-late-catch-vars (vars ce-blk ce-idx valtbl fn-name blk-name src errs)
   (if (null vars)
     errs
-    (let* ((vn (car vars))
-           (ve (xa-air-v-val-entry vn valtbl)))
+    (let* ((vn (car vars)) (ve (xa-air-v-val-entry vn valtbl)))
       (if (null ve)
         (xa-air-v-check-late-catch-vars (cdr vars) ce-blk ce-idx valtbl fn-name blk-name src errs)
-        (let ((def-blk (nth 3 ve))
-              (def-idx (nth 4 ve)))
+        (let ((def-blk (nth 3 ve)) (def-idx (nth 4 ve)))
           (if (and (fx= def-blk ce-blk) (fx>= def-idx ce-idx))
             (xa-air-v-check-late-catch-vars (cdr vars) ce-blk ce-idx valtbl fn-name blk-name src
               (xa-air-v-push-err errs fn-name blk-name src
@@ -108,8 +104,7 @@
                       ((null hid) errs)
                       ((null succs-m)
                        (xa-air-v-check-late-handler-blk (xa-air-v-blk-at blocks hid) b i valtbl fn-name errs))
-                      (t
-                       (xa-air-v-check-late-handler-reach hid b i blocks succs-m valtbl fn-name errs))))
+                      (t (xa-air-v-check-late-handler-reach hid b i blocks succs-m valtbl fn-name errs))))
                 (nht (if (null hid) handler-targets (cons (list hid rstk) handler-targets)))
                 (nr (cons (list 'catch hid b i) rstk)))
            (xa-air-v-step-region-insts insts (fx+ i 1) n b nr blocks blkidx succs-m valtbl fn-name blk-name e1 nht)))
@@ -134,8 +129,7 @@
 (def- xa-air-v-prop-rstack-targets (targets rstk blocks rstack-m wl in-wl fn-name src errs)
   (if (null targets)
     (list rstack-m wl in-wl errs)
-    (let* ((tb (car targets))
-           (rh (xa-sb-get tb rstack-m)))
+    (let* ((tb (car targets)) (rh (xa-sb-get tb rstack-m)))
       (cond
         ((null rh)
          (let ((wp (xa-air-v-wl-push tb wl in-wl)))
@@ -176,8 +170,7 @@
            (term (xa-air-blk-term blk))
            (e2 (if (null term)
                  e1
-                 (let ((top (str (xa-air-term-op term)))
-                       (tsrc (xa-air-term-src term)))
+                 (let ((top (str (xa-air-term-op term))) (tsrc (xa-air-term-src term)))
                    (cond
                      ((equal top "ret")
                       (if (null orstk)
@@ -201,8 +194,7 @@
 (def- xa-air-v-kill-arena-above (vnames avals killed new-ad)
   (if (null vnames)
     (cons avals killed)
-    (let* ((vn (car vnames))
-           (ad (xa-sb-get-val vn avals)))
+    (let* ((vn (car vnames)) (ad (xa-sb-get-val vn avals)))
       (if (and (not (null ad)) (fx> ad new-ad))
         (xa-air-v-kill-arena-above (cdr vnames) (xa-air-v-set-del vn avals) (xa-sb-put vn t killed) new-ad)
         (xa-air-v-kill-arena-above (cdr vnames) avals killed new-ad)))))
@@ -215,9 +207,7 @@
            (nm (xa-air-v-dst-name d))
            (ty (xa-air-v-param-type d))
            (k2 (xa-air-v-set-del nm killed))
-           (a2 (if (and (fx> ad 0) (xa-air-v-type-is-p ty "val"))
-                 (xa-sb-put nm ad avals)
-                 avals)))
+           (a2 (if (and (fx> ad 0) (xa-air-v-type-is-p ty "val")) (xa-sb-put nm ad avals) avals)))
       (xa-air-v-add-arena-dsts (cdr dsts) ad a2 k2))))
 
 ;; Reports verifier errors whenever an instruction or terminator references an arena val killed by h.arena.exit.
@@ -291,9 +281,7 @@
 (def- xa-air-v-merge-arena-vals-loop (keys m1 m2 acc)
   (if (null keys)
     acc
-    (let* ((k (car keys))
-           (v1 (xa-sb-get-val k m1))
-           (v2 (xa-sb-get-val k m2)))
+    (let* ((k (car keys)) (v1 (xa-sb-get-val k m1)) (v2 (xa-sb-get-val k m2)))
       (cond
         ((and (null v1) (null v2)) (xa-air-v-merge-arena-vals-loop (cdr keys) m1 m2 acc))
         ((null v1) (xa-air-v-merge-arena-vals-loop (cdr keys) m1 m2 (xa-sb-put k v2 acc)))
@@ -306,9 +294,7 @@
 (def- xa-air-v-arena-vals-eq-loop (keys m1 m2)
   (if (null keys)
     t
-    (let* ((k (car keys))
-           (v1 (xa-sb-get-val k m1))
-           (v2 (xa-sb-get-val k m2)))
+    (let* ((k (car keys)) (v1 (xa-sb-get-val k m1)) (v2 (xa-sb-get-val k m2)))
       (cond
         ((and (null v1) (null v2)) (xa-air-v-arena-vals-eq-loop (cdr keys) m1 m2))
         ((or (null v1) (null v2)) nil)
@@ -317,12 +303,8 @@
 
 ;; Tests whether two arena-value depth maps are identical for dataflow fixpoint convergence.
 (def- xa-air-v-arena-vals-eq-p (m1 m2 ordered-vars)
-  (let ((n1 (if (null m1) 0 (map-len m1)))
-        (n2 (if (null m2) 0 (map-len m2))))
-    (cond
-      ((not (fx= n1 n2)) nil)
-      ((fx= n1 0) t)
-      (t (xa-air-v-arena-vals-eq-loop (map-keys m1) m1 m2)))))
+  (let ((n1 (if (null m1) 0 (map-len m1))) (n2 (if (null m2) 0 (map-len m2))))
+    (cond ((not (fx= n1 n2)) nil) ((fx= n1 0) t) (t (xa-air-v-arena-vals-eq-loop (map-keys m1) m1 m2)))))
 
 ;; Transfers arena-depth and killed status from edge arguments to a successor block's parameters.
 (def- xa-air-v-arena-edge-params (arg-ops params tb-ad aout kout aacc kacc)
@@ -454,8 +436,7 @@
             (term (xa-air-blk-term blk))
             (e2 (if (null term)
                   e1
-                  (let ((top (str (xa-air-term-op term)))
-                        (tsrc (xa-air-term-src term)))
+                  (let ((top (str (xa-air-term-op term))) (tsrc (xa-air-term-src term)))
                     (cond
                       ((and (equal top "ret") (not (null orstk)))
                        (xa-air-v-push-err e1 fn-name bname tsrc "ret with non-empty catch/arena region stack"))
@@ -466,12 +447,8 @@
 
 ;; Join two disjoint non-empty Little-Endian Patricia-trie nodes `(p1, t1)` and `(p2, t2)` at their lowest differing bit.
 (def- xa-air-v-pt-join (p1 t1 p2 t2)
-  (let* ((d (fxxor p1 p2))
-         (m (fxand d (fx- 0 d)))
-         (p (fxand p1 (fx- m 1))))
-    (if (fx= (fxand p1 m) 0)
-      (vec p m t1 t2)
-      (vec p m t2 t1))))
+  (let* ((d (fxxor p1 p2)) (m (fxand d (fx- 0 d))) (p (fxand p1 (fx- m 1))))
+    (if (fx= (fxand p1 m) 0) (vec p m t1 t2) (vec p m t2 t1))))
 
 ;; True when non-negative fixnum `k` is a member of Little-Endian Patricia trie `tr`.
 (def- xa-air-v-pt-has (tr k)
@@ -487,23 +464,10 @@
 (def- xa-air-v-pt-rebuild (stk res)
   (if (null stk)
     res
-    (let* ((f (car stk))
-           (nd (cdr f))
-           (p (at nd 0))
-           (m (at nd 1))
-           (l (at nd 2))
-           (r (at nd 3)))
+    (let* ((f (car stk)) (nd (cdr f)) (p (at nd 0)) (m (at nd 1)) (l (at nd 2)) (r (at nd 3)))
       (if (car f)
-        (xa-air-v-pt-rebuild (cdr stk)
-          (cond
-            ((eq res l) nd)
-            ((null res) r)
-            (t (vec p m res r))))
-        (xa-air-v-pt-rebuild (cdr stk)
-          (cond
-            ((eq res r) nd)
-            ((null res) l)
-            (t (vec p m l res))))))))
+        (xa-air-v-pt-rebuild (cdr stk) (cond ((eq res l) nd) ((null res) r) (t (vec p m res r))))
+        (xa-air-v-pt-rebuild (cdr stk) (cond ((eq res r) nd) ((null res) l) (t (vec p m l res))))))))
 
 ;; Insert non-negative fixnum `k` into Little-Endian Patricia trie `tr` (tail-recursive, preserving `eq` when present).
 (def- xa-air-v-pt-put-loop (orig tr k stk)
@@ -511,18 +475,14 @@
     ((null tr) (xa-air-v-pt-rebuild stk k))
     ((numberp tr) (if (fx= tr k) orig (xa-air-v-pt-rebuild stk (xa-air-v-pt-join k k tr tr))))
     (t
-     (let ((p (at tr 0))
-           (m (at tr 1)))
+     (let ((p (at tr 0)) (m (at tr 1)))
        (cond
-         ((not (fx= (fxand k (fx- m 1)) p))
-          (xa-air-v-pt-rebuild stk (xa-air-v-pt-join k k p tr)))
-         ((fx= (fxand k m) 0)
-          (xa-air-v-pt-put-loop orig (at tr 2) k (cons (cons t tr) stk)))
+         ((not (fx= (fxand k (fx- m 1)) p)) (xa-air-v-pt-rebuild stk (xa-air-v-pt-join k k p tr)))
+         ((fx= (fxand k m) 0) (xa-air-v-pt-put-loop orig (at tr 2) k (cons (cons t tr) stk)))
          (t (xa-air-v-pt-put-loop orig (at tr 3) k (cons (cons nil tr) stk))))))))
 
 ;; Insert non-negative fixnum `k` into Little-Endian Patricia trie `tr`.
-(def- xa-air-v-pt-put (tr k)
-  (xa-air-v-pt-put-loop tr tr k nil))
+(def- xa-air-v-pt-put (tr k) (xa-air-v-pt-put-loop tr tr k nil))
 
 ;; Delete non-negative fixnum `k` from Little-Endian Patricia trie `tr` (tail-recursive, preserving `eq` when absent).
 (def- xa-air-v-pt-del-loop (orig tr k stk)
@@ -530,17 +490,14 @@
     ((null tr) orig)
     ((numberp tr) (if (fx= tr k) (xa-air-v-pt-rebuild stk nil) orig))
     (t
-     (let ((p (at tr 0))
-           (m (at tr 1)))
+     (let ((p (at tr 0)) (m (at tr 1)))
        (cond
          ((not (fx= (fxand k (fx- m 1)) p)) orig)
-         ((fx= (fxand k m) 0)
-          (xa-air-v-pt-del-loop orig (at tr 2) k (cons (cons t tr) stk)))
+         ((fx= (fxand k m) 0) (xa-air-v-pt-del-loop orig (at tr 2) k (cons (cons t tr) stk)))
          (t (xa-air-v-pt-del-loop orig (at tr 3) k (cons (cons nil tr) stk))))))))
 
 ;; Delete non-negative fixnum `k` from Little-Endian Patricia trie `tr`.
-(def- xa-air-v-pt-del (tr k)
-  (xa-air-v-pt-del-loop tr tr k nil))
+(def- xa-air-v-pt-del (tr k) (xa-air-v-pt-del-loop tr tr k nil))
 
 ;; Continuation step for CPS intersection of two Little-Endian Patricia tries, returning `(res . bud)` and preserving `s2` (`eq`) whenever `s2 <= s1`.
 (def- xa-air-v-pt-inter-ret (res kstk bud)
@@ -567,13 +524,9 @@
         ((or (null s1) (null s2)) (xa-air-v-pt-inter-ret nil kstk nb))
         ((numberp s1)
          (xa-air-v-pt-inter-ret
-           (cond
-             ((numberp s2) (if (fx= s1 s2) s2 nil))
-             ((xa-air-v-pt-has s2 s1) s1)
-             (t nil))
+           (cond ((numberp s2) (if (fx= s1 s2) s2 nil)) ((xa-air-v-pt-has s2 s1) s1) (t nil))
            kstk nb))
-        ((numberp s2)
-         (xa-air-v-pt-inter-ret (if (xa-air-v-pt-has s1 s2) s2 nil) kstk nb))
+        ((numberp s2) (xa-air-v-pt-inter-ret (if (xa-air-v-pt-has s1 s2) s2 nil) kstk nb))
         (t (let ((p1 (at s1 0)) (m1 (at s1 1)) (p2 (at s2 0)) (m2 (at s2 1)))
              (cond
                ((fx= m1 m2)
@@ -609,9 +562,7 @@
          (d5 (fxor d4 (fxshr d4 16)))
          (m (fx- d5 (fxshr d5 1)))
          (p (fxand p1 (fx- 0 (fx+ m m)))))
-    (if (fx= (fxand p1 m) 0)
-      (vec p m t1 t2)
-      (vec p m t2 t1))))
+    (if (fx= (fxand p1 m) 0) (vec p m t1 t2) (vec p m t2 t1))))
 
 ;; Insert or update `(k . v)` in Big-Endian Patricia map `tr` (tail-recursive, preserving `eq` when value is `eq`).
 (def- xa-air-v-sm-put-loop (orig tr k v stk)
@@ -627,13 +578,11 @@
        (cond
          ((not (fx= (fxand k (fx- 0 (fx+ m m))) p))
           (xa-air-v-pt-rebuild stk (xa-air-v-sm-join k (cons k v) p tr)))
-         ((fx= (fxand k m) 0)
-          (xa-air-v-sm-put-loop orig (at tr 2) k v (cons (cons t tr) stk)))
+         ((fx= (fxand k m) 0) (xa-air-v-sm-put-loop orig (at tr 2) k v (cons (cons t tr) stk)))
          (t (xa-air-v-sm-put-loop orig (at tr 3) k v (cons (cons nil tr) stk))))))))
 
 ;; Insert or update `(k . v)` in Big-Endian Patricia map `tr`.
-(def- xa-air-v-sm-put (tr k v)
-  (xa-air-v-sm-put-loop tr tr k v nil))
+(def- xa-air-v-sm-put (tr k v) (xa-air-v-sm-put-loop tr tr k v nil))
 
 ;; Delete key `k` from Big-Endian Patricia map `tr` (tail-recursive, preserving `eq` when absent).
 (def- xa-air-v-sm-del-loop (orig tr k stk)
@@ -644,8 +593,7 @@
      (let ((p (at tr 0)) (m (at tr 1)))
        (cond
          ((not (fx= (fxand k (fx- 0 (fx+ m m))) p)) orig)
-         ((fx= (fxand k m) 0)
-          (xa-air-v-sm-del-loop orig (at tr 2) k (cons (cons t tr) stk)))
+         ((fx= (fxand k m) 0) (xa-air-v-sm-del-loop orig (at tr 2) k (cons (cons t tr) stk)))
          (t (xa-air-v-sm-del-loop orig (at tr 3) k (cons (cons nil tr) stk))))))))
 
 ;; Append one OTel scope-verification diagnostic unless block emission is muted (`errs` is `'muted`).
@@ -717,12 +665,9 @@
                 (k2 (nth 0 sl2)) (m2 (nth 1 sl2)) (c2 (nth 2 sl2)))
            (if (not (eq k1 k2))
              (list nil s2 "OTel scope-token kind mismatch at merge block" b1)
-             (let* ((ir (xa-air-v-pt-inter-eval m1 m2 nil b1))
-                    (inter (car ir))
-                    (b2 (cdr ir)))
+             (let* ((ir (xa-air-v-pt-inter-eval m1 m2 nil b1)) (inter (car ir)) (b2 (cdr ir)))
                (cond
-                 ((or (eq inter 'budget) (fx<= b2 0))
-                  (list 'budget s2 nil 0))
+                 ((or (eq inter 'budget) (fx<= b2 0)) (list 'budget s2 nil 0))
                  ((null inter)
                   (list nil s2 "OTel scope-token SSA register/block-param identity mismatch at merge block" b2))
                  (t
@@ -835,9 +780,7 @@
             (t errs)))))))
 
 ;; Increment incoming edge count for block id `tb` in persistent map `acc`.
-(def- xa-air-v-otel-inc-in (tb acc)
-  (let ((c (get acc tb)))
-    (put acc tb (if (null c) 1 (fx+ c 1)))))
+(def- xa-air-v-otel-inc-in (tb acc) (let ((c (get acc tb))) (put acc tb (if (null c) 1 (fx+ c 1)))))
 
 ;; Compare the first `n` pre-resolved edge-arg vid entries of `a1` and `a2` in O(n), independent of SSA name length.
 (def- xa-air-v-otel-args-eq (a1 a2 n)
@@ -853,8 +796,7 @@
   (let ((id (get (car vp) nm)))
     (if (not (null id))
       (cons id vp)
-      (let ((nid (cdr vp)))
-        (cons nid (cons (put (car vp) nm nid) (fx+ nid 1)))))))
+      (let ((nid (cdr vp))) (cons nid (cons (put (car vp) nm nid) (fx+ nid 1)))))))
 
 ;; Intern block parameter names from `params` in order, returning `(pvids . updated-vp)`.
 (def- xa-air-v-otel-vid-params (params vp acc)
@@ -887,8 +829,7 @@
 (def- xa-air-v-otel-count-hinsts (insts i n blkidx acc vp evts)
   (if (fx>= i n)
     (vec acc vp (reverse evts))
-    (let* ((inst (xa-air-v-inst-at insts i))
-           (opstr (str (xa-air-inst-op inst))))
+    (let* ((inst (xa-air-v-inst-at insts i)) (opstr (str (xa-air-inst-op inst))))
       (cond
         ((equal opstr "h.catch.enter")
          (let* ((hes (xa-air-v-inst-handler-edges-args (xa-air-inst-args inst) blkidx nil))
@@ -946,8 +887,7 @@
 (def- xa-air-v-pq-unwind (stk acc)
   (if (null stk)
     acc
-    (let ((f (car stk)))
-      (xa-air-v-pq-unwind (cdr stk) (vec (at f 0) (at f 1) acc (at f 2))))))
+    (let ((f (car stk))) (xa-air-v-pq-unwind (cdr stk) (vec (at f 0) (at f 1) acc (at f 2))))))
 
 ;; Tail-recursive merge of two min-skew-heaps `h1` and `h2` ordered by RPO priority.
 (def- xa-air-v-pq-merge (h1 h2 stk)
@@ -956,23 +896,20 @@
     ((null h2) (xa-air-v-pq-unwind stk h1))
     ((fx<= (at h1 0) (at h2 0))
      (xa-air-v-pq-merge (at h1 3) h2 (cons (vec (at h1 0) (at h1 1) (at h1 2)) stk)))
-    (t
-     (xa-air-v-pq-merge h1 (at h2 3) (cons (vec (at h2 0) (at h2 1) (at h2 2)) stk)))))
+    (t (xa-air-v-pq-merge h1 (at h2 3) (cons (vec (at h2 0) (at h2 1) (at h2 2)) stk)))))
 
 ;; Enqueue block `tb` with RPO priority `prio` into min-skew-heap worklist `wl` when absent from `in-wl`.
 (def- xa-air-v-otel-wl-push (tb prio wl in-wl)
   (if (xa-sb-has-p tb in-wl)
     (cons wl in-wl)
     (let ((nd (vec prio tb nil nil)))
-      (cons (if (null wl) nd (xa-air-v-pq-merge wl nd nil))
-            (xa-sb-put tb t in-wl)))))
+      (cons (if (null wl) nd (xa-air-v-pq-merge wl nd nil)) (xa-sb-put tb t in-wl)))))
 
 ;; Build dense per-block metadata vector `binfo[b] = (vec in-cnt rpo-prio redges nparams evts pvids)` in O(V).
 (def- xa-air-v-otel-binfo-loop (b nb in-cnt rpo-num tm pm em acc)
   (if (fx>= b nb)
     (xa-air-list-to-vec (reverse acc))
-    (let* ((ic (get in-cnt b)) (rp (get rpo-num b))
-           (pv (get pm b)) (np (len pv)))
+    (let* ((ic (get in-cnt b)) (rp (get rpo-num b)) (pv (get pm b)) (np (len pv)))
       (xa-air-v-otel-binfo-loop (fx+ b 1) nb in-cnt rpo-num tm pm em
         (cons (vec (if (null ic) 0 ic) (if (null rp) 1073741824 rp) (get tm b) np (get em b) pv) acc)))))
 
@@ -1131,15 +1068,13 @@
   (if (null args)
     nil
     (let ((a (car args)))
-      (if (and (eq (xa-air-v-op-tag a) 'var)
-               (xa-sb-has-p (xa-air-v-op-arg1 a) m))
+      (if (and (eq (xa-air-v-op-tag a) 'var) (xa-sb-has-p (xa-air-v-op-arg1 a) m))
         t
         (xa-air-v-args-any-in-map-p (cdr args) m)))))
 
 ;; Tests whether an instruction introduces or propagates a raw heap ptr (l.addr/l.alloc or tainted ptr input).
 (def- xa-air-v-inst-defines-heap-ptr-p (inst hptrs)
-  (let ((dsts (xa-air-inst-dsts inst))
-        (opstr (str (xa-air-inst-op inst))))
+  (let ((dsts (xa-air-inst-dsts inst)) (opstr (str (xa-air-inst-op inst))))
     (cond
       ((null dsts) nil)
       ((or (equal opstr "l.addr") (equal opstr "l.alloc") (equal opstr "l.alloc.fill")) t)
@@ -1151,8 +1086,7 @@
 (def- xa-air-v-heap-ptr-insts (insts i n m changed)
   (if (fx>= i n)
     (cons m changed)
-    (let* ((inst (xa-air-v-inst-at insts i))
-           (dsts (xa-air-inst-dsts inst)))
+    (let* ((inst (xa-air-v-inst-at insts i)) (dsts (xa-air-inst-dsts inst)))
       (if (and (pairp dsts) (xa-air-v-inst-defines-heap-ptr-p inst m))
         (let ((dnm (xa-air-v-dst-name (car dsts))))
           (if (not (xa-sb-has-p dnm m))
@@ -1164,8 +1098,7 @@
 (def- xa-air-v-heap-ptr-edge-params (arg-ops params hptrs changed)
   (if (or (null arg-ops) (null params))
     (cons hptrs changed)
-    (let* ((aop (car arg-ops))
-           (pname (xa-air-v-param-name (car params))))
+    (let* ((aop (car arg-ops)) (pname (xa-air-v-param-name (car params))))
       (if (and (eq (xa-air-v-op-tag aop) 'var)
                (xa-sb-has-p (xa-air-v-op-arg1 aop) hptrs)
                (not (xa-sb-has-p pname hptrs)))
@@ -1217,9 +1150,7 @@
            (equal opstr "l.store.sc") (equal opstr "l.xchg"))
        (if (and (pairp rem) (pairp (cdr (cdr rem)))) (list (nth 2 rem)) nil))
       ((equal opstr "l.cas")
-       (if (and (pairp rem) (pairp (cdr (cdr (cdr rem)))))
-         (list (nth 2 rem) (nth 3 rem))
-         nil))
+       (if (and (pairp rem) (pairp (cdr (cdr (cdr rem))))) (list (nth 2 rem) (nth 3 rem)) nil))
       ((or (equal opstr "l.storex") (equal opstr "v.store"))
        (if (pairp rem) (list (car (reverse rem))) nil))
       (t nil))))
@@ -1250,8 +1181,7 @@
             errs
             (let* ((bname (xa-air-v-op-arg1 base-op))
                    (bty (xa-air-v-val-type bname valtbl))
-                   (needs-young (or (xa-air-v-type-is-p bty "val")
-                                    (xa-sb-has-p bname hptrs))))
+                   (needs-young (or (xa-air-v-type-is-p bty "val") (xa-sb-has-p bname hptrs))))
               (if (and needs-young (not (xa-sb-has-p bname yset)))
                 (xa-air-v-push-err errs fn-name blk-name (xa-air-inst-src inst)
                   (xa-cat4 "Plain " opstr " of val into non-young base "
@@ -1263,8 +1193,7 @@
   (if (null args)
     nil
     (let ((a (car args)))
-      (if (and (eq (xa-air-v-op-tag a) 'imm-fact)
-               (equal (str (xa-air-v-op-arg1 a)) "young"))
+      (if (and (eq (xa-air-v-op-tag a) 'imm-fact) (equal (str (xa-air-v-op-arg1 a)) "young"))
         t
         (xa-air-v-args-have-young-fact-p (cdr args))))))
 
@@ -1322,10 +1251,8 @@
 (def- xa-air-v-young-edge-params (arg-ops params yout m)
   (if (or (null arg-ops) (null params))
     m
-    (let* ((aop (car arg-ops))
-           (pname (xa-air-v-param-name (car params))))
-      (if (and (eq (xa-air-v-op-tag aop) 'var)
-               (xa-sb-has-p (xa-air-v-op-arg1 aop) yout))
+    (let* ((aop (car arg-ops)) (pname (xa-air-v-param-name (car params))))
+      (if (and (eq (xa-air-v-op-tag aop) 'var) (xa-sb-has-p (xa-air-v-op-arg1 aop) yout))
         (xa-air-v-young-edge-params (cdr arg-ops) (cdr params) yout (xa-sb-put pname t m))
         (xa-air-v-young-edge-params (cdr arg-ops) (cdr params) yout m)))))
 
@@ -1339,8 +1266,7 @@
            (handler-p (nth 2 ed))
            (ph (xa-sb-get pred yout-m)))
       (cond
-        ((null ph)
-         (xa-air-v-young-meet-in (cdr in-edges) bparams yout-m ordered-vars acc has-any))
+        ((null ph) (xa-air-v-young-meet-in (cdr in-edges) bparams yout-m ordered-vars acc has-any))
         (handler-p (map))
         (t
          (let* ((py (cdr ph))
@@ -1363,8 +1289,7 @@
            (new-yin (if (fx= b 0)
                       (map)
                       (let ((ies (xa-sb-get-val b in-edges-m)))
-                        (xa-air-v-young-meet-in ies
-                          bparams yout-m ordered-vars nil nil))))
+                        (xa-air-v-young-meet-in ies bparams yout-m ordered-vars nil nil))))
            (old-yin-h (xa-sb-get b yin-m))
            (old-yout-h (xa-sb-get b yout-m))
            (need-run (or (null old-yout-h)
@@ -1392,8 +1317,7 @@
            (nm (xa-air-v-param-name p))
            (pfacts (xa-air-v-param-facts p))
            (vfacts (xa-air-v-val-facts nm valtbl))
-           (has-y (or (xa-air-v-has-fact-p pfacts "young")
-                      (xa-air-v-has-fact-p vfacts "young"))))
+           (has-y (or (xa-air-v-has-fact-p pfacts "young") (xa-air-v-has-fact-p vfacts "young"))))
       (if (and has-y (not (xa-sb-has-p nm yin)))
         (xa-air-v-check-young-blk-params (cdr params) yin valtbl fn-name blk-name
           (xa-air-v-push-err errs fn-name blk-name nil
@@ -1493,22 +1417,13 @@
                  (if (null ceff) nil (not (fx= (fxand ceff 28) 0)))))))))
       ((equal opstr "tailcall.clo") t)
       ((equal opstr "tailcall.rt")
-       (let* ((ng (xa-air-v-get-attr attrs "nogc"))
-              (aeres (xa-air-v-attr-eff-mask attrs 0 nil)))
-         (if (and priv-p (not (null ng)) (not (null (cdr ng))) (fx= (fxand (cdr aeres) 28) 0))
-           nil
-           t)))
+       (let* ((ng (xa-air-v-get-attr attrs "nogc")) (aeres (xa-air-v-attr-eff-mask attrs 0 nil)))
+         (if (and priv-p (not (null ng)) (not (null (cdr ng))) (fx= (fxand (cdr aeres) 28) 0)) nil t)))
       (t nil))))
 
 ;; Maps a numeric heap header kind byte (8, 16, 24, 32, 48, or default) to its 3-bit runtime pointer tag.
 (def- xa-air-v-hdr-kind-tag (kind)
-  (cond
-    ((= kind 8) 1)
-    ((= kind 16) 2)
-    ((= kind 24) 3)
-    ((= kind 32) 4)
-    ((= kind 48) 6)
-    (t 5)))
+  (cond ((= kind 8) 1) ((= kind 16) 2) ((= kind 24) 3) ((= kind 32) 4) ((= kind 48) 6) (t 5)))
 
 ;; Validates that an allocation header's low kind byte matches a defined heap object kind.
 (def- xa-air-v-hdr-kind-valid-p (kind)
@@ -1560,8 +1475,7 @@
 ;; Extracts the destination base-pointer operand from bulk, indexed, vector, or atomic write ops, or nil.
 (def- xa-air-v-write-base-op (opstr args)
   (cond
-    ((or (equal opstr "l.memset") (equal opstr "l.memcpy"))
-     (if (pairp args) (car args) nil))
+    ((or (equal opstr "l.memset") (equal opstr "l.memcpy")) (if (pairp args) (car args) nil))
     ((or (equal opstr "l.storex") (equal opstr "v.store")
          (equal opstr "l.cas") (equal opstr "l.xadd") (equal opstr "l.xchg"))
      (let ((rem (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)) (cdr args) args)))
@@ -1570,16 +1484,13 @@
 
 ;; Generates an 8-byte-stepped list of field byte offsets up to a size limit for init checking.
 (def- xa-air-v-seq-offs (off lim acc)
-  (if (fx>= off lim)
-    (reverse acc)
-    (xa-air-v-seq-offs (fx+ off 8) lim (cons off acc))))
+  (if (fx>= off lim) (reverse acc) (xa-air-v-seq-offs (fx+ off 8) lim (cons off acc))))
 
 ;; Computes required val field offsets to initialize before l.tag (or fill-only for large variable objects).
 (def- xa-air-v-req-init-offsets (hdr)
   (if (or (null hdr) (not (numberp hdr)) (< hdr 0) (not (= (mod hdr 8) 0)))
     nil
-    (let ((kind (mod hdr 256))
-          (sz (/ (- hdr (mod hdr 256)) 256)))
+    (let ((kind (mod hdr 256)) (sz (/ (- hdr (mod hdr 256)) 256)))
       (cond
         ((= kind 8) (list 8 16))
         ((= kind 24) (list 8))
@@ -1590,15 +1501,9 @@
         ((= kind 176) (list 8))
         ((= kind 200) (list 8))
         ((= kind 32)
-         (cond
-           ((> sz 4096) (list 'fill-only))
-           ((>= sz 40) (xa-air-v-seq-offs 32 sz nil))
-           (t nil)))
+         (cond ((> sz 4096) (list 'fill-only)) ((>= sz 40) (xa-air-v-seq-offs 32 sz nil)) (t nil)))
         ((or (= kind 104) (= kind 232))
-         (cond
-           ((> sz 4096) (list 'fill-only))
-           ((>= sz 24) (xa-air-v-seq-offs 16 sz nil))
-           (t nil)))
+         (cond ((> sz 4096) (list 'fill-only)) ((>= sz 24) (xa-air-v-seq-offs 16 sz nil)) (t nil)))
         (t nil)))))
 
 ;; Verifies that every required val field offset of an l.alloc pointer was initialized before l.tag.
@@ -1625,8 +1530,7 @@
       (if (not (xa-sb-has-p k untagged))
         (xa-air-v-emit-untagged-errs (cdr keys) untagged msg-sfx fn-name blk-name src errs)
         (xa-air-v-emit-untagged-errs (cdr keys) untagged msg-sfx fn-name blk-name src
-          (xa-air-v-push-err errs fn-name blk-name src
-            (xa-cat3 "l.alloc result " (str k) msg-sfx)))))))
+          (xa-air-v-push-err errs fn-name blk-name src (xa-cat3 "l.alloc result " (str k) msg-sfx)))))))
 
 ;; Validates constant l.alloc/l.alloc.fill size alignment, header kind validity, and header/size agreement.
 (def- xa-air-v-check-alloc-imm-args (opstr args valtbl data-map priv-p fn-name blk-name src errs)
@@ -1658,8 +1562,7 @@
                     e1
                     (xa-air-v-push-err e1 fn-name blk-name src
                       (cat opstr (cat " unknown header kind " (str kind))))))
-              (ea2 (if (and (xa-air-v-hdr-kind-valid-p kind)
-                            (not (xa-air-v-hdr-kind-size-ok-p kind hsz)))
+              (ea2 (if (and (xa-air-v-hdr-kind-valid-p kind) (not (xa-air-v-hdr-kind-size-ok-p kind hsz)))
                      (xa-air-v-push-err ea fn-name blk-name src
                        (xa-cat4 opstr " header kind " (str kind) (cat " invalid size " (str hsz))))
                      ea))
@@ -1681,13 +1584,11 @@
                     (t eb))))
          (cond
            ((and is-fill (not fill-val-p)
-                 (or (xa-air-v-hdr-kind-has-val-p kind)
-                     (not (null (xa-air-v-req-init-offsets hdr)))))
+                 (or (xa-air-v-hdr-kind-has-val-p kind) (not (null (xa-air-v-req-init-offsets hdr)))))
             (xa-air-v-push-err ec fn-name blk-name src
               (cat "l.alloc.fill on GC-scanned header kind "
                 (cat (str kind) " requires tagged val fill operand"))))
-           ((and (null priv-p) is-fill fill-val-p
-                 (not (xa-air-v-hdr-kind-has-val-p kind)))
+           ((and (null priv-p) is-fill fill-val-p (not (xa-air-v-hdr-kind-has-val-p kind)))
             (xa-air-v-push-err ec fn-name blk-name src
               (cat "l.alloc.fill with tagged val fill not allowed on raw header kind " (str kind))))
            (t ec)))))))
@@ -1748,10 +1649,8 @@
                             (cat opstr " to untagged vec length at offset 8 must be constant i64 in 0..(sz-16)/8"))
                           errs)))
                 (cons (list hdr (xa-air-v-set-del 'vec-len-ok wmap) pref) e1))))
-           (val-store-ok
-            (cons (list hdr (xa-sb-put off t wmap) pref) errs))
-           (t
-            (cons st errs))))))))
+           (val-store-ok (cons (list hdr (xa-sb-put off t wmap) pref) errs))
+           (t (cons st errs))))))))
 
 ;; Steps through one block tracking untagged `l.alloc` pointers and checking pre-`l.tag` init and safepoint safety.
 (def- xa-air-v-step-alloc-insts (insts i n rstk untagged valtbl data-map fn-map priv-p ordered-vars emit-p fn-name blk-name errs)
@@ -1866,13 +1765,11 @@
 
 ;; Tests equality between two initialized-offset sets for allocation dataflow convergence.
 (def- xa-air-v-alloc-wmap-eq-p (w1 w2)
-  (let ((n1 (map-len w1))
-        (n2 (map-len w2)))
+  (let ((n1 (map-len w1)) (n2 (map-len w2)))
     (cond
       ((not (fx= n1 n2)) nil)
       ((fx= n1 0) t)
-      (t
-       (fx= (map-len (xa-air-v-alloc-merge-wmap-loop (map-keys w1) w1 w2 (map))) n1)))))
+      (t (fx= (map-len (xa-air-v-alloc-merge-wmap-loop (map-keys w1) w1 w2 (map))) n1)))))
 
 ;; Merges two (hdr wmap prefilled) tracking records for the same untagged allocation at a CFG join.
 (def- xa-air-v-alloc-merge-one (st1 st2)
@@ -1887,9 +1784,7 @@
 (def- xa-air-v-alloc-merge-loop (keys u1 u2 acc)
   (if (null keys)
     acc
-    (let* ((k (car keys))
-           (s1 (xa-sb-get-val k u1))
-           (s2 (xa-sb-get-val k u2)))
+    (let* ((k (car keys)) (s1 (xa-sb-get-val k u1)) (s2 (xa-sb-get-val k u2)))
       (cond
         ((and (null s1) (null s2)) (xa-air-v-alloc-merge-loop (cdr keys) u1 u2 acc))
         ((null s1) (xa-air-v-alloc-merge-loop (cdr keys) u1 u2 (xa-sb-put k s2 acc)))
@@ -1901,9 +1796,7 @@
 (def- xa-air-v-alloc-eq-loop (keys u1 u2)
   (if (null keys)
     t
-    (let* ((k (car keys))
-           (s1 (xa-sb-get-val k u1))
-           (s2 (xa-sb-get-val k u2)))
+    (let* ((k (car keys)) (s1 (xa-sb-get-val k u1)) (s2 (xa-sb-get-val k u2)))
       (cond
         ((and (null s1) (null s2)) (xa-air-v-alloc-eq-loop (cdr keys) u1 u2))
         ((or (null s1) (null s2)) nil)
@@ -1916,19 +1809,14 @@
 
 ;; Tests whether two untagged-allocation maps are identical for fixpoint termination.
 (def- xa-air-v-alloc-eq-p (u1 u2 ordered-vars)
-  (let ((n1 (if (null u1) 0 (map-len u1)))
-        (n2 (if (null u2) 0 (map-len u2))))
-    (cond
-      ((not (fx= n1 n2)) nil)
-      ((fx= n1 0) t)
-      (t (xa-air-v-alloc-eq-loop (map-keys u1) u1 u2)))))
+  (let ((n1 (if (null u1) 0 (map-len u1))) (n2 (if (null u2) 0 (map-len u2))))
+    (cond ((not (fx= n1 n2)) nil) ((fx= n1 0) t) (t (xa-air-v-alloc-eq-loop (map-keys u1) u1 u2)))))
 
 ;; Transfers untagged-allocation tracking state from CFG edge arguments into successor block parameters.
 (def- xa-air-v-alloc-edge-params (arg-ops params uout acc)
   (if (or (null arg-ops) (null params))
     acc
-    (let* ((aop (car arg-ops))
-           (pname (xa-air-v-param-name (car params))))
+    (let* ((aop (car arg-ops)) (pname (xa-air-v-param-name (car params))))
       (if (eq (xa-air-v-op-tag aop) 'var)
         (let ((st (xa-sb-get-val (xa-air-v-op-arg1 aop) uout)))
           (if (null st)
@@ -1978,10 +1866,7 @@
 
 ;; Identifies function-exiting terminators (ret, trap, h.catch-ret, tailcalls) where untagged allocs are forbidden.
 (def- xa-air-v-alloc-exit-term-p (top)
-  (or (equal top "ret")
-      (equal top "trap")
-      (equal top "h.catch-ret")
-      (xa-air-v-tailcall-op-p top)))
+  (or (equal top "ret") (equal top "trap") (equal top "h.catch-ret") (xa-air-v-tailcall-op-p top)))
 
 ;; Emits final allocation-initialization and untagged-pointer diagnostics across all blocks.
 (def- xa-air-v-alloc-emit-blks (blocks b nb rpo-num rstack-m uin-m valtbl data-map fn-map priv-p ordered-vars fn-name errs)
@@ -2015,9 +1900,7 @@
          (blkidx (xa-air-fn-blkidx fn))
          (valtbl (xa-air-fn-valtbl fn))
          (fn-name (xa-air-fn-name fn))
-         (e1 (if (null do-p1)
-               errs
-               (xa-air-v-p1-run fn rpo-num rstack-m fn-map priv-p errs))))
+         (e1 (if (null do-p1) errs (xa-air-v-p1-run fn rpo-num rstack-m fn-map priv-p errs))))
     (if (null do-alloc)
       e1
       (let ((uin-m (xa-air-v-alloc-df-loop (list 0) (xa-sb-put 0 t (map)) blocks blkidx rstack-m
@@ -2031,8 +1914,7 @@
 ;; Tests whether an SSA variable or its h.refine root has been consumed by an in-place reuse op.
 (def- xa-air-v-var-consumed-p (vn consumed valtbl blocks)
   (let ((root (xa-air-v-refine-root vn valtbl blocks (map) 0)))
-    (or (xa-sb-has-p vn consumed)
-        (xa-sb-has-p root consumed))))
+    (or (xa-sb-has-p vn consumed) (xa-sb-has-p root consumed))))
 
 ;; Emits diagnostics when an instruction or terminator reads a value already consumed by a reuse op.
 (def- xa-air-v-check-consumed-vars (vars consumed valtbl blocks emit-p fn-name blk-name src errs)
@@ -2148,8 +2030,7 @@
 (def- xa-air-v-consume-edge-params (arg-ops params cout valtbl blocks acc)
   (if (or (null arg-ops) (null params))
     acc
-    (let* ((aop (car arg-ops))
-           (pname (xa-air-v-param-name (car params))))
+    (let* ((aop (car arg-ops)) (pname (xa-air-v-param-name (car params))))
       (if (and (eq (xa-air-v-op-tag aop) 'var)
                (xa-air-v-var-consumed-p (xa-air-v-op-arg1 aop) cout valtbl blocks))
         (xa-air-v-consume-edge-params (cdr arg-ops) (cdr params) cout valtbl blocks (xa-sb-put pname t acc))

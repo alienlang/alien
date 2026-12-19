@@ -15,8 +15,7 @@
 ;;; ---- effect tokens ---------------------------------------------------------
 
 ;; Tests whether a lowercase effect token is the explicit empty effect set, which the effect normal form drops.
-(def- xa-tref-pure-tok-p (e)
-  (equal e "!pure"))
+(def- xa-tref-pure-tok-p (e) (equal e "!pure"))
 
 ;; Lowercase name (without `!`) of a symbol that is a valid effect variable, the def-header classifier's rule:
 ;; not `!pure`, `!unique`, a capability or an FBIP base; nil for anything else.
@@ -45,8 +44,7 @@
     (t nil)))
 
 ;; Indirection keeping `xa-tref-efflist-p` free of non-tail direct self-recursion.
-(def- xa-tref-efflist-p1 (xs)
-  (xa-tref-efflist-p xs))
+(def- xa-tref-efflist-p1 (xs) (xa-tref-efflist-p xs))
 
 ;; Tests whether a datum is an effect argument of an impl head or a constraint: an effect token, or a non-empty
 ;; list of them (`(!io !fs)`). A type target never qualifies (uniqueness-annotated types are not effect tokens).
@@ -57,8 +55,7 @@
     (t nil)))
 
 ;; Splits trailing effect arguments off an application's argument list, returning `(types . effect-args)`.
-(def xa-tref-split-args (xs)
-  (xa-tref-split-args-loop (reverse xs) nil))
+(def xa-tref-split-args (xs) (xa-tref-split-args-loop (reverse xs) nil))
 
 ;; Walk of `xa-tref-split-args` over the reversed list, collecting effect arguments from the end.
 (def- xa-tref-split-args-loop (rxs effs)
@@ -69,8 +66,7 @@
 ;;; ---- effect normal form -------------------------------------------------------
 
 ;; Tests whether string `a` sorts strictly before string `b` by byte value.
-(def xa-tref-str-lt (a b)
-  (xa-tref-str-lt-loop a b 0 (len a) (len b)))
+(def xa-tref-str-lt (a b) (xa-tref-str-lt-loop a b 0 (len a) (len b)))
 
 ;; Byte walk of `xa-tref-str-lt`.
 (def- xa-tref-str-lt-loop (a b i na nb)
@@ -93,21 +89,18 @@
 ;; symbols, strings and nested lists are flattened, each variable in `sigma` replaced by its (already normal) set,
 ;; which is never substituted again, `!pure` dropped, duplicates removed and the result sorted. A variable `sigma`
 ;; does not bind stays as its own `"!e"` atom.
-(def xa-tref-norm (raw sigma)
-  (xa-tref-norm-loop (list raw) sigma nil))
+(def xa-tref-norm (raw sigma) (xa-tref-norm-loop (list raw) sigma nil))
 
 ;; Explicit-stack walk of `xa-tref-norm`.
 (def- xa-tref-norm-loop (stk sigma acc)
   (if (null stk)
     acc
-    (let ((x (car stk))
-          (rem (cdr stk)))
+    (let ((x (car stk)) (rem (cdr stk)))
       (cond
         ((null x) (xa-tref-norm-loop rem sigma acc))
         ((pairp x) (xa-tref-norm-loop (cons (car x) (cons (cdr x) rem)) sigma acc))
         ((or (symbolp x) (stringp x))
-         (let* ((s (string-downcase (str x)))
-                (h (if (null sigma) nil (xa-avl-get s sigma))))
+         (let* ((s (string-downcase (str x))) (h (if (null sigma) nil (xa-avl-get s sigma))))
            (cond
              ((xa-tref-pure-tok-p s) (xa-tref-norm-loop rem sigma acc))
              ((not (null h)) (xa-tref-norm-loop rem sigma (xa-tref-union (cdr h) acc)))
@@ -115,12 +108,10 @@
         (t (xa-tref-norm-loop rem sigma acc))))))
 
 ;; Union of two normal-form sets.
-(def- xa-tref-union (as bs)
-  (if (null as) bs (xa-tref-union (cdr as) (xa-tref-ins (car as) bs nil))))
+(def- xa-tref-union (as bs) (if (null as) bs (xa-tref-union (cdr as) (xa-tref-ins (car as) bs nil))))
 
 ;; Tests whether two normal-form sets are equal.
-(def xa-tref-set-eq-p (as bs)
-  (equal (format-sexp as) (format-sexp bs)))
+(def xa-tref-set-eq-p (as bs) (equal (format-sexp as) (format-sexp bs)))
 
 ;; Display text of a normal-form set for diagnostics: `!pure`, `!fs` or `(!fs !io)`.
 (def xa-tref-show (set)
@@ -139,10 +130,7 @@
 
 ;; Diagnostic word of a variance string.
 (def xa-tref-var-word (var)
-  (cond
-    ((equal var "co") "covariant")
-    ((equal var "contra") "contravariant")
-    (t "invariant")))
+  (cond ((equal var "co") "covariant") ((equal var "contra") "contravariant") (t "invariant")))
 
 ;;; ---- trait declarations (Section 3.2 rules 1 to 5) ------------------------------
 
@@ -156,8 +144,7 @@
        " cannot carry trait constraints"))))))
     ((null (xa-sym-bang-p (car xs))) (xa-tref-hdr-eps (cdr xs) disp seen acc))
     (t
-     (let* ((nm (xa-tref-evar-name (car xs)))
-            (s (string-downcase (str (car xs)))))
+     (let* ((nm (xa-tref-evar-name (car xs))) (s (string-downcase (str (car xs)))))
        (cond
          ((null nm)
           (error (cat "Trait error: invalid effect parameter " (cat (str (car xs)) (cat " in the header of trait " disp)))))
@@ -211,9 +198,7 @@
 (def- xa-tref-occ-loop (stk eps acc)
   (if (null stk)
     acc
-    (let* ((ty (car (car stk)))
-           (pol (cdr (car stk)))
-           (rem (cdr stk)))
+    (let* ((ty (car (car stk))) (pol (cdr (car stk))) (rem (cdr stk)))
       (cond
         ((null ty) (xa-tref-occ-loop rem eps acc))
         ((or (symbolp ty) (stringp ty))
@@ -228,10 +213,7 @@
 
 ;; Tests whether a list holds only strings (a parsed method effect clause).
 (def- xa-tref-strs-p (xs)
-  (cond
-    ((null xs) t)
-    ((and (pairp xs) (stringp (car xs))) (xa-tref-strs-p (cdr xs)))
-    (t nil)))
+  (cond ((null xs) t) ((and (pairp xs) (stringp (car xs))) (xa-tref-strs-p (cdr xs))) (t nil)))
 
 ;; Tests whether a type constructor head is a builtin container whose element types are read only (covariant
 ;; positions). Every other applied type, a user struct or data type or a dyn nominal whose own effect parameters
@@ -243,8 +225,7 @@
 ;; Pushes the parts of a `(fn (A ...) R [E])` type: arguments at the flipped polarity, result and effect slot at
 ;; the current one.
 (def- xa-tref-occ-fn (ty pol rem)
-  (let ((args (nth 1 ty))
-        (tail (cdr (cdr ty))))
+  (let ((args (nth 1 ty)) (tail (cdr (cdr ty))))
     (xa-ffi-push-env-exprs (if (xa-asm-proper-list-p args) args (list args)) (not pol) (xa-ffi-push-env-exprs tail pol rem))))
 
 ;; Seeds the polarity walk with each method: its clause and result positive, its parameters negative.
@@ -259,9 +240,7 @@
 (def- xa-tref-variances (eps occ tdisp acc)
   (if (null eps)
     (reverse acc)
-    (let* ((e (car eps))
-           (p (xa-sb-has-p (cat e "|+") occ))
-           (n (xa-sb-has-p (cat e "|-") occ)))
+    (let* ((e (car eps)) (p (xa-sb-has-p (cat e "|+") occ)) (n (xa-sb-has-p (cat e "|-") occ)))
       (cond
         ((and (null p) (null n))
          (error (cat "Trait error: effect parameter " (cat e (cat " of trait " (cat tdisp " is not used by any method"))))))
@@ -285,16 +264,13 @@
       (xa-tref-chk-recs (cdr recs) eps tdisp))))
 
 ;; Effect slot `(eps variances)` of a trait record, or nil.
-(def- xa-tref-trec-eff (trec)
-  (xa-nth-safe 8 trec))
+(def- xa-tref-trec-eff (trec) (xa-nth-safe 8 trec))
 
 ;; Effect parameters `("!e" ...)` of a trait record.
-(def xa-tref-trec-eps (trec)
-  (let ((s (xa-tref-trec-eff trec))) (if (pairp s) (car s) nil)))
+(def xa-tref-trec-eps (trec) (let ((s (xa-tref-trec-eff trec))) (if (pairp s) (car s) nil)))
 
 ;; Variances of a trait record's effect parameters, in header order.
-(def xa-tref-trec-vars (trec)
-  (let ((s (xa-tref-trec-eff trec))) (if (pairp s) (nth 1 s) nil)))
+(def xa-tref-trec-vars (trec) (let ((s (xa-tref-trec-eff trec))) (if (pairp s) (nth 1 s) nil)))
 
 ;; A Wave-T15 trait record extended with its effect slot (slot 7 keeps the seeded defaulted list or nil).
 (def xa-tref-trec-with-eff (rec eff)
@@ -329,8 +305,7 @@
     (xa-obj-wasm-bs acc xs)))
 
 ;; Tests whether a datum is the `!pure` symbol, which a definition or lambda clause may not spell out.
-(def xa-tref-pure-sym-p (x)
-  (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) "!pure")))
+(def xa-tref-pure-sym-p (x) (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) "!pure")))
 
 ;; Removes a `!pure` clause written right after `-> R` in a lambda form (left there by substituting a pure set).
 (def- xa-tref-drop-pure-clause (xs acc)
@@ -342,8 +317,7 @@
     (t (xa-tref-drop-pure-clause (cdr xs) (cons (car xs) acc)))))
 
 ;; Indirection keeping `xa-tref-subst` free of non-tail direct self-recursion.
-(def- xa-tref-subst1 (x sigma)
-  (xa-tref-subst x sigma))
+(def- xa-tref-subst1 (x sigma) (xa-tref-subst x sigma))
 
 ;; Tests whether a flat or nested effect list names a variable bound by `sigma`.
 (def- xa-tref-mentions-p (x sigma)
@@ -354,8 +328,7 @@
     (t nil)))
 
 ;; Indirection keeping `xa-tref-mentions-p` free of non-tail direct self-recursion.
-(def- xa-tref-mentions-p1 (x sigma)
-  (xa-tref-mentions-p x sigma))
+(def- xa-tref-mentions-p1 (x sigma) (xa-tref-mentions-p x sigma))
 
 ;; Substitutes `sigma` in the declared types of a parsed parameter list `((name . type) ...)`.
 (def- xa-tref-subst-ps (ps sigma acc)
@@ -404,10 +377,7 @@
 
 ;; The trait application of an impl form exactly as written (effect arguments included).
 (def- xa-tref-impl-raw-hdr (f)
-  (cond
-    ((xa-trmp-pimpl-form-p f) (nth 2 f))
-    ((pairp (cdr f)) (nth 1 f))
-    (t nil)))
+  (cond ((xa-trmp-pimpl-form-p f) (nth 2 f)) ((pairp (cdr f)) (nth 1 f)) (t nil)))
 
 ;; Strips trailing effect arguments from a trait application `(Trait T ... E ...)`.
 (def xa-tref-strip-app (h)
@@ -419,8 +389,7 @@
     (if (and (pairp h) (pairp (cdr h))) (cdr (xa-tref-split-args (cdr h))) nil)))
 
 ;; Tests whether a datum is the `:where` keyword.
-(def xa-tref-where-kw-p (x)
-  (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) ":where")))
+(def xa-tref-where-kw-p (x) (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) ":where")))
 
 ;; Splits a parameterized impl's parameter list into `(type-params effect-params where-constraints)`, the effect
 ;; parameters as validated lowercase `"!e"` strings.
@@ -429,8 +398,7 @@
     ((null (pairp xs)) (list (reverse tps) (reverse eps) nil))
     ((xa-tref-where-kw-p (car xs)) (list (reverse tps) (reverse eps) (cdr xs)))
     ((xa-sym-bang-p (car xs))
-     (let ((nm (xa-tref-evar-name (car xs)))
-           (s (string-downcase (str (car xs)))))
+     (let ((nm (xa-tref-evar-name (car xs))) (s (string-downcase (str (car xs)))))
        (cond
          ((or (null nm) (xa-sb-has-p s seen))
           (error (cat "Impl error: invalid effect parameter " (cat (str (car xs)) (cat " of impl of trait " tdisp)))))
@@ -440,8 +408,7 @@
 ;; Normal form of one effect argument, every variable it names checked against the declared effect parameters
 ;; `ieps` (a concrete impl declares none, so any variable fails with the rule 7 message).
 (def- xa-tref-effarg-set (a ieps tdisp tydisp pimpl)
-  (let ((set (xa-tref-norm a nil)))
-    (xa-tref-chk-set-vars set set ieps tdisp tydisp pimpl)))
+  (let ((set (xa-tref-norm a nil))) (xa-tref-chk-set-vars set set ieps tdisp tydisp pimpl)))
 
 ;; Variable check of `xa-tref-effarg-set`, returning the set.
 (def- xa-tref-chk-set-vars (xs set ieps tdisp tydisp pimpl)
@@ -492,8 +459,7 @@
 (def- xa-tref-wc-sets (as ieps c ctxname acc)
   (if (null (pairp as))
     (reverse acc)
-    (let* ((set (xa-tref-norm (car as) nil))
-           (bad (xa-tref-first-undeclared set ieps)))
+    (let* ((set (xa-tref-norm (car as) nil)) (bad (xa-tref-first-undeclared set ieps)))
       (if bad
         (error (cat "Type error: undeclared effect variable " (cat bad (cat " in constraint " (cat (format-sexp c)
           (cat " of " ctxname))))))
@@ -515,10 +481,7 @@
 
 ;; Tests whether a name occurs in any set of a list.
 (def- xa-tref-in-sets-p (e sets)
-  (cond
-    ((null sets) nil)
-    ((xa-str-in-list-p e (car sets)) t)
-    (t (xa-tref-in-sets-p e (cdr sets)))))
+  (cond ((null sets) nil) ((xa-str-in-list-p e (car sets)) t) (t (xa-tref-in-sets-p e (cdr sets)))))
 
 ;; Rule 9: every effect parameter of a parameterized impl is determined by one of its `:where` constraints.
 (def xa-tref-chk-determined (ieps wcons tdisp)
@@ -613,8 +576,7 @@
          (pe (if (null pm) nil (xa-avl-get (cat "pe:" (xa-tr-k2 tlow (xa-trmp-patterns-comp (car (car pm)) nil))) ctx))))
     (if (null pe)
       (xa-tref-pad nil n nil)
-      (let* ((info (cdr pe))
-             (sigma (xa-tref-det-sigma (nth 0 info) (nth 2 info) (cdr pm) ctx d nil)))
+      (let* ((info (cdr pe)) (sigma (xa-tref-det-sigma (nth 0 info) (nth 2 info) (cdr pm) ctx d nil)))
         (xa-tref-pad (xa-tref-norm-sets (nth 1 info) sigma nil) n nil)))))
 
 ;; Normal forms of a list of sets under a substitution.
@@ -640,8 +602,7 @@
       (xa-tref-det-union e (cdr wcons) env ctx d (if hit (xa-tref-union-at e sets inst acc) acc)))))
 
 ;; Indirection keeping `xa-tref-inst-effs` free of direct self-recursion through the determination walk.
-(def- xa-tref-inst-effs1 (tlow tys ctx d)
-  (xa-tref-inst-effs tlow tys ctx d))
+(def- xa-tref-inst-effs1 (tlow tys ctx d) (xa-tref-inst-effs tlow tys ctx d))
 
 ;; Adds to `acc` the instance set of each position whose constraint set names `e`.
 (def- xa-tref-union-at (e sets inst acc)
@@ -733,8 +694,7 @@
     ((and (xa-trdyn-head-p x "pack-dyn") (pairp (cdr x)) (xa-asm-proper-list-p x))
      (cons (car x) (cons (xa-tref-subst (nth 1 x) sigma) (xa-tref-subst-body-elems (cdr (cdr x)) sigma nil))))
     ((and (xa-trdyn-head-p x "lambda") (pairp (cdr x)) (xa-asm-proper-list-p x))
-     (let* ((body (nth 4 (xa-parse-lambda-hdr (cdr x))))
-            (nh (- (xa-list-len x) (xa-list-len body))))
+     (let* ((body (nth 4 (xa-parse-lambda-hdr (cdr x)))) (nh (- (xa-list-len x) (xa-list-len body))))
        (xa-tref-drop-pure-clause
          (xa-append-fast (xa-tref-subst (xa-list-head-n-acc x nh nil) sigma) (xa-tref-subst-body-elems body sigma nil)) nil)))
     ((and (or (xa-trdyn-head-p x "let") (xa-trdyn-head-p x "let*") (xa-trdyn-head-p x "par-let"))
@@ -762,8 +722,7 @@
     (xa-rev-prepend acc xs)))
 
 ;; Indirection keeping `xa-tref-subst-body` free of non-tail direct self-recursion.
-(def- xa-tref-subst-body1 (x sigma)
-  (xa-tref-subst-body x sigma))
+(def- xa-tref-subst-body1 (x sigma) (xa-tref-subst-body x sigma))
 
 ;; Typed `let` binders `((name T) init)` with `T` substituted; every init walked as a body.
 (def- xa-tref-subst-bnds (bs sigma acc)
@@ -859,8 +818,7 @@
 ;; parameters are the template variables the signature mentions, header effect parameters its effect variables,
 ;; and its body never runs (check copies are dead code). Returns `(name . state)`.
 (def- xa-tref-stub-fn (tlow m ptys rty effs tps st)
-  (let* ((key (cat "stb:" (format-sexp (list tlow m ptys rty effs))))
-         (hit (xa-avl-get key (nth 0 st))))
+  (let* ((key (cat "stb:" (format-sexp (list tlow m ptys rty effs)))) (hit (xa-avl-get key (nth 0 st))))
     (if hit
       (cons (cdr hit) st)
       (let* ((old (xa-avl-get " ?dynths" (nth 0 st)))
@@ -904,8 +862,7 @@
 
 ;; Optional 9th element of a trait's `__xa_trait_meta2` record: `(:eff ("!e" ...) ("co" ...))`, nil without effects.
 (def xa-tref-meta2-trait-slot (trec)
-  (let ((s (xa-tref-trec-eff trec)))
-    (if (pairp s) (list (list ':eff (car s) (nth 1 s))) nil)))
+  (let ((s (xa-tref-trec-eff trec))) (if (pairp s) (list (list ':eff (car s) (nth 1 s))) nil)))
 
 ;; Constraint entries `("<trait>" "<tyarg>" ... (set ...) ...)` of a `:where` tail for an impl's meta2 record.
 (def- xa-tref-meta-wcons (cs acc)
@@ -951,15 +908,11 @@
     (t (xa-tref-pimpl-split-raw (cdr xs) (cons (car xs) tps) eps))))
 
 ;; Type-parameter part of a parameterized impl's parameter list (for slot 4 of its meta2 record).
-(def xa-tref-pimpl-tparams (xs)
-  (car (xa-tref-pimpl-split-raw xs nil nil)))
+(def xa-tref-pimpl-tparams (xs) (car (xa-tref-pimpl-split-raw xs nil nil)))
 
 ;; Tests whether interface records need the `(__xa_xif_feat "t18")` marker: a meta2 record carrying an effect slot.
 (def xa-tref-xif-t18-p (ms)
-  (cond
-    ((null (pairp ms)) nil)
-    ((xa-tref-meta-eff-p (car ms)) t)
-    (t (xa-tref-xif-t18-p (cdr ms)))))
+  (cond ((null (pairp ms)) nil) ((xa-tref-meta-eff-p (car ms)) t) (t (xa-tref-xif-t18-p (cdr ms)))))
 
 ;; Tests whether one interface record is a meta2 record with its Wave-T18 effect slot.
 (def- xa-tref-meta-eff-p (m)
@@ -968,12 +921,10 @@
       (and (equal (string-downcase (str (car m))) "__xa_impl_meta2") (equal (xa-list-len m) 7)))))
 
 ;; Tests whether a datum is the `:eff` keyword heading an effect slot.
-(def- xa-tref-eff-kw-p (x)
-  (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) ":eff")))
+(def- xa-tref-eff-kw-p (x) (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) ":eff")))
 
 ;; Tests whether a string is a published effect parameter `"!name"` with a valid effect variable name.
-(def- xa-tref-meta-ep-p (s)
-  (and (stringp s) (not (null (xa-tref-evar-name (sym s))))))
+(def- xa-tref-meta-ep-p (s) (and (stringp s) (not (null (xa-tref-evar-name (sym s))))))
 
 ;; Tests whether every element of a list satisfies `xa-tref-meta-ep-p`, without repeats.
 (def- xa-tref-meta-eps-p (xs seen)
@@ -1051,10 +1002,7 @@
 
 ;; Tests whether every listed effect parameter occurs in the effect position of at least one constraint.
 (def- xa-tref-meta-det-p (eps cs)
-  (cond
-    ((null eps) t)
-    ((xa-tref-meta-named-p (car eps) cs) (xa-tref-meta-det-p (cdr eps) cs))
-    (t nil)))
+  (cond ((null eps) t) ((xa-tref-meta-named-p (car eps) cs) (xa-tref-meta-det-p (cdr eps) cs)) (t nil)))
 
 ;; Tests whether some constraint's effect argument names a parameter.
 (def- xa-tref-meta-named-p (e cs)
@@ -1093,10 +1041,7 @@
 
 ;; Tests whether any string of a list is in another.
 (def- xa-tref-any-in-p (xs ys)
-  (cond
-    ((null xs) nil)
-    ((xa-str-in-list-p (car xs) ys) t)
-    (t (xa-tref-any-in-p (cdr xs) ys))))
+  (cond ((null xs) nil) ((xa-str-in-list-p (car xs) ys) t) (t (xa-tref-any-in-p (cdr xs) ys))))
 
 ;; Tests whether slot 4 of an impl record names no effect parameter and no keyword.
 (def xa-tref-ivars-clean-p (es)
@@ -1108,16 +1053,14 @@
     (t nil)))
 
 ;; Normal-form set of one published effect argument.
-(def- xa-tref-unpub-set (e)
-  (if (stringp e) (list e) (xa-tref-norm e nil)))
+(def- xa-tref-unpub-set (e) (if (stringp e) (list e) (xa-tref-norm e nil)))
 
 ;; Normal-form sets of published effect arguments.
 (def- xa-tref-unpub-sets (es acc)
   (if (null (pairp es)) (reverse acc) (xa-tref-unpub-sets (cdr es) (cons (xa-tref-unpub-set (car es)) acc))))
 
 ;; Internal constraint `(trait (type-sym ...) (set ...))` of a published one.
-(def- xa-tref-unpub-wcon (c)
-  (xa-tref-unpub-wcon-loop (cdr c) (car c) nil nil))
+(def- xa-tref-unpub-wcon (c) (xa-tref-unpub-wcon-loop (cdr c) (car c) nil nil))
 
 ;; Argument walk of `xa-tref-unpub-wcon`.
 (def- xa-tref-unpub-wcon-loop (xs tlow tys sets)
@@ -1134,8 +1077,7 @@
 
 ;; Seeds a sibling impl's effect record from its meta2 slot 6 (absent: every effect parameter pure).
 (def xa-tref-seed-impl (f tlow trec pats tys ctx)
-  (let* ((s (xa-nth-safe 6 f))
-         (n (xa-list-len (xa-tref-trec-eps trec))))
+  (let* ((s (xa-nth-safe 6 f)) (n (xa-list-len (xa-tref-trec-eps trec))))
     (cond
       ((or (null (pairp s)) (equal n 0)) ctx)
       ((pairp (nth 4 f))
@@ -1144,9 +1086,7 @@
       (t (xa-avl-put (cat "ie:" (xa-tr-k2 tlow (xa-trmp-tuple-ident tys))) (xa-tref-pad (xa-tref-unpub-sets (nth 2 s) nil) n nil) ctx)))))
 
 ;; Reads a published compound constraint type argument back into a type datum (nil when it does not parse).
-(def- xa-tref-read-type (s)
-  (let ((fs (xa-std-parse-lisp s)))
-    (if (pairp fs) (car fs) nil)))
+(def- xa-tref-read-type (s) (let ((fs (xa-std-parse-lisp s))) (if (pairp fs) (car fs) nil)))
 
 ;; Interface-wide Wave-T18 marker rule: interface items carrying a 9-element `__xa_trait_meta2` or 7-element
 ;; `__xa_impl_meta2` record must also carry `(__xa_xif_feat "t18")` (a pre-Wave-T18 producer never writes one).
@@ -1220,8 +1160,7 @@
     (t (xa-tref-seffs-mention-p (cdr seffs) nm))))
 
 ;; Tests whether a datum mentions a bang symbol or string spelled `nm`.
-(def- xa-tref-mentions-name-p (x nm)
-  (xa-str-in-list-p nm (xa-tref-evar-syms (list x) nil)))
+(def- xa-tref-mentions-name-p (x nm) (xa-str-in-list-p nm (xa-tref-evar-syms (list x) nil)))
 
 ;; Supertrait effect arguments a trait record carries, `((super-low E ...) ...)`.
 (def- xa-tref-trec-seffs (trec)
