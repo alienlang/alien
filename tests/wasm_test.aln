@@ -1290,18 +1290,150 @@
            (want (if (< fuel 17) "wasm: out of fuel" (cat "i32:0/" (str (- fuel 17))))))
       (perf-fuel-sweep inst (+ fuel 1) (ck (cat "perf tee fuel " (str fuel)) want got tl)))))
 
-;; Checks fuel-vs-trap priority and exact memory bytes after unaligned updates.
+;; Checks fuel-vs-trap priority, exact memory bytes after unaligned updates, and new superinstruction edge cases.
 (def- t-perf ((tl Tally)) -> Tally
   (let* ((code (fmod (list 127) (list 127) nil (list 32 0 40 2 0)))
          (bad (list (w/wasm-i32 -1)))
          (mem (inst-of (perf-word 0) (map)))
          (updated (next-inst (w/wasm-invoke mem "f" (list (w/wasm-i32 17) (w/wasm-i32 -19088744)))))
-         (bytes (match (w/wasm-memory-read updated 16 6) ((r/Ok s) s) ((r/Err e) e))))
+         (bytes (match (w/wasm-memory-read updated 16 6) ((r/Ok s) s) ((r/Err e) e)))
+         ;; op 203: x = (x + (f64)n) * 0.5, preserving NaN payload on NaN input.
+         (f64ch (fmod (list 124 127) (list 124) nil
+                  (list 32 0 32 1 183 160 68 0 0 0 0 0 0 224 63 162 33 0 32 0)))
+         ;; op 204: y = (y + (f32)n) * 1.0, checking exact f32 pre-rounding for n = 16777217 (2^24 + 1).
+         (f32ch (fmod (list 125 127) (list 125) nil
+                  (list 32 0 32 1 178 146 67 0 0 128 63 148 33 0 32 0)))
+         ;; op 205: x = rotl(x + n, 5) ^ n on high-bit u32 values.
+         (arxm (fmod (list 127 127) (list 127) nil
+                 (list 32 0 32 1 106 65 5 119 32 1 115 33 0 32 0)))
+         ;; op 206: if (a <u 2) return b else return a + 10 (tests la != lb + exact 7-fuel base path).
+         (grd (fmod (list 127 127) (list 127) nil
+                (list 32 0 65 2 73 4 127 32 1 5 32 0 65 10 106 11)))
+         ;; op 207: aliased d == e loop (local.tee 0; local.get 0; i32.lt_u; br_if 0) must terminate in 1 trip.
+         (for-al (fmod (list 127) (list 127) nil
+                   (list 3 64 32 0 65 1 106 34 0 32 0 73 13 0 11 32 0)))
+         ;; >2^31 fuel crossing cold exit (memory.size = op 63) preserves full 61-bit fuel.
+         (bigf (fmod nil (list 127) nil (list 63 0))))
     (->> tl
       (ck "perf load lacking fuel" "wasm: out of fuel" (fuel-left code "f" bad 1))
       (ck "perf load traps with sufficient fuel" "wasm: trap: out of bounds memory access" (fuel-left code "f" bad 2))
       (ck "perf unaligned store preserves neighbor bytes" (bstr (list 1 152 186 220 254 255)) bytes)
+      (ck "op 203 f64 chain normal" "f64:0x400c000000000000"
+        (out-str (w/wasm-invoke (inst-of f64ch (map)) "f" (list (w/wasm-f64 3.0) (w/wasm-i32 4)))))
+      (ck "op 203 f64 chain preserves NaN payload" "f64:0x7ff8000100000005"
+        (out-str (w/wasm-invoke (inst-of f64ch (map)) "f" (list (w/wasm-f64-hl 2146959361 5) (w/wasm-i32 1)))))
+      (ck "op 204 f32 chain exact f32 pre-rounding >2^24" "f32:0x4b800001"
+        (out-str (w/wasm-invoke (inst-of f32ch (map)) "f" (list (w/wasm-f32-bits 1073741824) (w/wasm-i32 16777217)))))
+      (ck "op 205 rotl+xor+set high-bit u32" "i32:81"
+        (out-str (w/wasm-invoke (inst-of arxm (map)) "f" (list (w/wasm-i32 -2147483647) (w/wasm-i32 1)))))
+      (ck "op 205 low fuel boundary" "wasm: out of fuel"
+        (fuel-left arxm "f" (list (w/wasm-i32 1) (w/wasm-i32 2)) 7))
+      (ck "op 206 guard base case la!=lb exact fuel 7" "i32:99"
+        (out-str (w/wasm-invoke-fuel (inst-of grd (map)) "f" (list (w/wasm-i32 1) (w/wasm-i32 99)) 7)))
+      (ck "op 206 guard base case fuel 6 traps" "wasm: out of fuel"
+        (out-str (w/wasm-invoke-fuel (inst-of grd (map)) "f" (list (w/wasm-i32 1) (w/wasm-i32 99)) 6)))
+      (ck "op 206 guard else branch" "i32:15"
+        (out-str (w/wasm-invoke-fuel (inst-of grd (map)) "f" (list (w/wasm-i32 5) (w/wasm-i32 99)) 9)))
+      (ck "op 207 aliased d==e terminates" "i32:8"
+        (out-str (w/wasm-invoke (inst-of for-al (map)) "f" (list (w/wasm-i32 7)))))
+      (ck "61-bit fuel >2^31 preserved across cold exit" "4999999998"
+        (fuel-left bigf "f" nil 5000000000))
+      (ck "max positive 61-bit fuel (low-word sign bit set) preserved across cold exit" "1152921504606846973"
+        (fuel-left bigf "f" nil 1152921504606846975))
       (perf-fuel-sweep (inst-of (perf-tee-loop) (map)) 0))))
+
+;; Table-backed module exercising op 201 / 246 / 248 fallbacks:
+;;   tab[0]=f0 (recursive i32->i32, 0 locals), tab[1]=uninit, tab[2]=f_bad (()->i32), tab[3]=f_loc (i32->i32, 1 extra local).
+;;   Exports: rec201 (op 201 to slot idx), rec246 (op 246 direct), ind248 (op 248 to slot idx), call246loc (op 246 to f_loc).
+(def- super-call-mod ((with-mem bool) (slot201 i64) (slot248 i64)) -> str
+  (let* ((f0 (fbody nil (append (list 32 0 65 1 73 4 127 65 0 5 65 1 32 0 65 1 107)
+                          (i32c slot201) (list 17 0 0 106 11))))
+         (fbad (fbody nil (list 65 77)))
+         (floc (fbody (list 127) (list 32 0 33 1 32 1 65 10 106)))
+         (f246 (fbody nil (list 32 0 65 1 73 4 127 65 0 5 65 1 32 0 65 1 107 16 3 106 11)))
+         (f246l (fbody nil (list 32 0 65 1 107 16 2)))
+         (f248 (fbody nil (append (list 32 0) (i32c slot248) (list 17 0 0))))
+         (mems (if with-mem (list (list 0 1)) nil)))
+    (wmod (list (ft (list 127) (list 127)) (ft nil (list 127))) nil (list 0 1 0 0 0 0)
+      (list (list 112 0 4)) mems nil nil
+      (list (ex "rec201" 0 0) (ex "rec246" 0 3) (ex "call246loc" 0 4) (ex "ind248" 0 5))
+      -1 (list (list 0 65 0 11 1 0) (list 0 65 2 11 2 1 2)) -1
+      (list f0 fbad floc f246 f246l f248) nil)))
+
+;; Runs exported function fname under cfg without host imports.
+(def- run-with-fn ((cfg w/WasmConfig) (bytes str) (fname str) (args (list w/WasmVal))) -> str
+  (match (w/wasm-compile-with cfg bytes)
+    ((r/Err e) e)
+    ((r/Ok m) (match (w/wasm-instantiate m (map)) ((r/Err e) e) ((r/Ok i) (out-str (w/wasm-invoke i fname args)))))))
+
+;; Regression checks for op 201/246/248 fallback paths, high max-depth configs, and op 204 hot+cold paths.
+(def- t-super-regress ((tl Tally)) -> Tally
+  (let* ((cfg (w/wasm-default-config))
+         (m-nomem (super-call-mod nil 0 0))
+         (m-mem (super-call-mod t 0 0))
+         (m-oob (super-call-mod t 99 99))
+         (m-neg (super-call-mod t -1 -1))
+         (m-uninit (super-call-mod t 1 1))
+         (m-badty (super-call-mod t 2 2))
+         (m-loc (super-call-mod t 3 3))
+         (f32ch (fmod0 (list 127) (list 125) (list 125)
+                  (append (list 67 0 0 128 63 32 0 178 146 67 0 0 0 64 148 33 1 32 1))))
+         (f32rnd (fmod0 (list 127) (list 125) (list 125)
+                   (append (list 67 0 0 128 75 32 0 178 146 67 0 0 128 75 147 33 1 32 1))))
+         (bigloc-cfg (w/make-wasmconfig nil 256 1024 65536 1000 16777216 1000 1000 100 100 100 100 5000000000 100 100000 100 100))
+         (bigloc-body (let ((b (append (list 2) (uleb 2147483648) (list 127) (uleb 2147483648) (list 127) (i32c 99) (list 11))))
+                        (append (uleb (length b)) b)))
+         (bigloc-mod (wmod (list (ft nil (list 127))) nil (list 0 0 0) (list (list 112 0 1)) nil nil nil
+                       (list (ex "call_dir" 0 0) (ex "call_ind" 0 1)) -1 (list (list 0 65 0 11 1 2)) -1
+                       (list (fbody nil (list 16 2)) (fbody nil (list 65 0 17 0 0)) bigloc-body) nil))
+         (idmod (fmod0 (list 127) (list 127) nil (list 32 0))))
+    (->> tl
+      (ck "op 201 deep stack growth (no-memory, n=20)" "i32:20"
+        (out-str (w/wasm-invoke (inst-of m-nomem (map)) "rec201" (list (w/wasm-i32 20)))))
+      (ck "op 201 deep stack growth (memory-backed, n=20)" "i32:20"
+        (out-str (w/wasm-invoke (inst-of m-mem (map)) "rec201" (list (w/wasm-i32 20)))))
+      (ck "op 201 extra-local callee fallback" "i32:15"
+        (out-str (w/wasm-invoke (inst-of m-loc (map)) "rec201" (list (w/wasm-i32 5)))))
+      (ck "op 201 OOB table index traps undefined element" "wasm: trap: undefined element"
+        (out-str (w/wasm-invoke (inst-of m-oob (map)) "rec201" (list (w/wasm-i32 5)))))
+      (ck "op 201 high-bit table index -1 traps undefined element" "wasm: trap: undefined element"
+        (out-str (w/wasm-invoke (inst-of m-neg (map)) "rec201" (list (w/wasm-i32 5)))))
+      (ck "op 201 uninitialized slot traps uninitialized element" "wasm: trap: uninitialized element"
+        (out-str (w/wasm-invoke (inst-of m-uninit (map)) "rec201" (list (w/wasm-i32 5)))))
+      (ck "op 201 type mismatch traps indirect call type mismatch" "wasm: trap: indirect call type mismatch"
+        (out-str (w/wasm-invoke (inst-of m-badty (map)) "rec201" (list (w/wasm-i32 5)))))
+      (ck "op 201 max-depth exhaustion traps call stack exhausted" "wasm: call stack exhausted"
+        (run-with-fn (w/wasmconfig-with-max-depth cfg 4) m-nomem "rec201" (list (w/wasm-i32 10))))
+      (ck "op 201 fuel boundary before OOB trap runs out of fuel" "wasm: out of fuel"
+        (out-str (w/wasm-invoke-fuel (inst-of m-oob (map)) "rec201" (list (w/wasm-i32 5)) 8)))
+      (ck "op 246 deep stack growth (n=20)" "i32:20"
+        (out-str (w/wasm-invoke (inst-of m-mem (map)) "rec246" (list (w/wasm-i32 20)))))
+      (ck "op 246 extra-local callee fallback" "i32:14"
+        (out-str (w/wasm-invoke (inst-of m-mem (map)) "call246loc" (list (w/wasm-i32 5)))))
+      (ck "op 248 high-bit index -1 traps undefined element" "wasm: trap: undefined element"
+        (out-str (w/wasm-invoke (inst-of m-neg (map)) "ind248" (list (w/wasm-i32 5)))))
+      (ck "op 248 uninitialized slot traps uninitialized element" "wasm: trap: uninitialized element"
+        (out-str (w/wasm-invoke (inst-of m-uninit (map)) "ind248" (list (w/wasm-i32 5)))))
+      (ck "op 248 type mismatch traps indirect call type mismatch" "wasm: trap: indirect call type mismatch"
+        (out-str (w/wasm-invoke (inst-of m-badty (map)) "ind248" (list (w/wasm-i32 5)))))
+      (ck "op 248 extra-local callee fallback" "i32:15"
+        (out-str (w/wasm-invoke (inst-of m-loc (map)) "ind248" (list (w/wasm-i32 5)))))
+      (ck "max-depth >2^31 (3e9) clamps cleanly without crash" "i32:42"
+        (run-with-fn (w/wasmconfig-with-max-depth cfg 3000000000) idmod "f" (list (w/wasm-i32 42))))
+      (ck "max-depth 2^40 clamps cleanly without crash" "i32:42"
+        (run-with-fn (w/wasmconfig-with-max-depth cfg 1099511627776) idmod "f" (list (w/wasm-i32 42))))
+      (ck "max-depth 0 traps call stack exhausted on recursive call" "wasm: call stack exhausted"
+        (run-with-fn (w/wasmconfig-with-max-depth cfg 0) m-nomem "rec201" (list (w/wasm-i32 5))))
+      (ck "op 204 f32 chain hot path (n=100, |n|<=2^24)" "f32:0x434a0000"
+        (out-str (w/wasm-invoke (inst-of f32ch (map)) "f" (list (w/wasm-i32 100)))))
+      (ck "op 204 f32 chain hot path intermediate rounding ((2^24+1)-2^24 == +0.0)" "f32:0x00000000"
+        (out-str (w/wasm-invoke (inst-of f32rnd (map)) "f" (list (w/wasm-i32 1)))))
+      (ck "op 204 f32 chain low-fuel traps cleanly" "wasm: out of fuel"
+        (out-str (w/wasm-invoke-fuel (inst-of f32ch (map)) "f" (list (w/wasm-i32 100)) 4)))
+      (ck "2^32 locals direct call cannot bypass stack/fuel limits via 32-bit frame wrap" "wasm: out of fuel"
+        (run-with-fn bigloc-cfg bigloc-mod "call_dir" nil))
+      (ck "2^32 locals indirect call cannot bypass stack/fuel limits via 32-bit frame wrap" "wasm: out of fuel"
+        (run-with-fn bigloc-cfg bigloc-mod "call_ind" nil)))))
 
 ;; Fuel and value-stack bounds match the interpreter's work and space: a call zeroing its locals, a branch, return or
 ;; catch exit moving its operands, a host call passing its argument and result slots, a throw passing enclosing try
@@ -1509,6 +1641,7 @@
               (t-api)
               (t-review)
               (t-perf)
+              (t-super-regress)
               (t-work-bounds))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
