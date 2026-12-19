@@ -515,7 +515,7 @@
       "    else if (op >= 69 && op <= 196) { if (op === 86) chks++; }"
       "    else if (op === 252) { let [sub, j]=uleb(code,p); if (sub<=7) p=j; else if (sub===8||sub===10) p=uleb(code,j)[1]+1; else if (sub===9) p=uleb(code,j)[1]; else p=j+1; }"
       "  }"
-      "  if (fn === 'rec-grow-sum' || fn === 'sum-two-quads') out[fn] = {stubs, chks, loads};"
+      "  if (fn === 'rec-grow-sum' || fn === 'rec-grow-sum__fx' || fn === 'sum-two-quads') out[fn] = {stubs, chks, loads};"
       "}"
       "console.log(JSON.stringify(out));")
     "\n"))
@@ -563,7 +563,9 @@
                (let* ((au (sh/exec-cmd (list node ajs wcmp) ""))
                       (j (s/trim (vec-ref au 1))))
                  (report (and (fx= (vec-ref au 0) 0)
-                              (s/contains j "\"rec-grow-sum\":{\"stubs\":0,")
+                              (if (s/contains j "\"rec-grow-sum__fx\":")
+                                (s/contains j "\"rec-grow-sum__fx\":{\"stubs\":0,")
+                                (s/contains j "\"rec-grow-sum\":{\"stubs\":0,"))
                               (s/contains j "\"sum-two-quads\":{\"stubs\":0,"))
                          (cat "mchk bytecode audit (0 mem stubs in hot recursive + coalesced quad loads): " j) j)))))
     (fx+ f0 (fx+ f1 (fx+ f2 f3)))))
