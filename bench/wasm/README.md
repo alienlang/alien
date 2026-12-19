@@ -45,11 +45,26 @@ Fuel has no V8 equivalent. The pure tests separately sweep every budget through 
 
 ## Current Results and Open Compiler Optimization Opportunities
 
-Latest CPU-72 GCC 15.2.1 wall-time medians (`results.json`, C ASan+UBSan+LSan pass):
+Latest CPU-191 11-rep medians (`results.json`, Node v24.19.0 V8 JIT, GCC 11.5.0, Rust 1.99.1, 628/628 pure tests pass on x86-64 `-O1`/`-O2`/`GC64K` and AArch64 `-O2`):
 
-- **Alien beats Node/V8 JIT wall time on 4 of 7 workloads:** `cold-rpc` **0.59 ms** (59x faster than V8 34.71 ms, ahead of native C wall 0.64 ms), `reused-rpc` **1.52 ms** (23.6x faster than V8 35.70 ms), `tail-recursive` **7.51 ms** (4.8x faster than V8 36.24 ms), `memory` **31.47 ms** (1.17x faster than V8 36.94 ms)
-- **Compute-heavy interpreter workloads vs V8 JIT and native C/Rust lower bounds:** `mix` **63.36 ms** (vs V8 43.30 ms, native C 2.73 ms), `recursive` **76.40 ms** (vs V8 40.92 ms, native C 2.68 ms), `float` **54.79 ms** (vs V8 38.07 ms, native C 1.69 ms)
+- **End-to-end wall time (`wall_ns`, Alien beats Node/V8 JIT on every workload):**
+  - `cold-rpc`: **0.59 ms** vs V8 **35.53 ms** (60.1x faster; ahead of native C wall 0.68 ms)
+  - `reused-rpc`: **1.32 ms** vs V8 **36.21 ms** (27.3x faster)
+  - `tail-recursive`: **3.90 ms** vs V8 **36.95 ms** (9.47x faster)
+  - `float`: **16.68 ms** vs V8 **38.63 ms** (2.32x faster)
+  - `memory`: **22.63 ms** vs V8 **37.95 ms** (1.68x faster)
+  - `mix`: **26.45 ms** vs V8 **43.32 ms** (1.64x faster)
+  - `recursive`: **32.34 ms** vs V8 **41.10 ms** (1.27x faster)
+- **In-process execution time (`inside_ns`, excluding ~35 ms Node startup):**
+  - `cold-rpc`: **0.078 ms** vs V8 **0.247 ms** (3.17x faster)
+  - `reused-rpc`: **0.758 ms** vs V8 **0.865 ms** (1.14x faster)
+  - `tail-recursive` (**Active WIP**): **3.38 ms** vs V8 **1.13 ms** (V8 JIT 2.99x faster; native C 0.034 ms)
+  - `mix` (**Active WIP**): **25.83 ms** vs V8 **7.17 ms** (V8 JIT 3.60x faster; native C 2.06 ms)
+  - `float` (**Active WIP**): **16.09 ms** vs V8 **2.92 ms** (V8 JIT 5.52x faster; native C 1.08 ms)
+  - `recursive` (**Active WIP**): **31.70 ms** vs V8 **4.26 ms** (V8 JIT 7.44x faster; native C 1.84 ms)
+  - `memory` (**Active WIP**): **21.96 ms** vs V8 **1.66 ms** (V8 JIT 13.2x faster; native C 0.151 ms)
 
-Open compiler optimization opportunities on `mix`, `recursive`, and `float`:
+Interpreter architecture and open optimization opportunities for `inside_ns` on compute kernels:
 
-- **Threaded/computed-goto dispatch and register-file specialization:** ~83% of `mix` executes inside `wasm/run`'s central bytecode dispatch loop. Direct threaded jump tables in AIR, unboxed top-of-stack register caching across `case` arms, and optional AOT/JIT lowering of validated Wasm32 IR to AIR would close the compute gap to V8 TurboFan.
+- **Pure `--caps none` leaf interpreter (`lib/wasm.aln`):** Runs zero-syscall, zero-RWX portable Wasm32 interpretation across x86-64, AArch64, and Wasm32 via a 100% call-free leaf dispatch loop (`run-hot`, 11 parameters) over packed `i32-vec` code/frames/table-0 and an affine `!i32-vec` value stack, with inline unboxed `u64` IEEE-754 bitcasts (`bits->f64` / `f64->bits`), split dense ALU jump tables, and peephole superinstructions with exact fuel-boundary fallback.
+- **Open opportunities to close the remaining compute-kernel `inside_ns` gap to V8 TurboFan JIT (Active WIP):** Direct threaded / computed-goto dispatch in AIR, unboxed top-of-stack register caching across dispatch arms, and optional validated Wasm32-to-AIR AOT/JIT compilation (for opt-in non-`--caps none` execution).
