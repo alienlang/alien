@@ -107,282 +107,241 @@
 (def- xa-air-rt-w2s-ic-g-1 ()
   '(
     (parse-s "rt_w2s_iso_enc_u8" (($x7 cur_ptr b)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_iso_enc_u8\" (($x7 cur_ptr b)) i64 (let* ((cp ptr (i64->ptr cur_ptr)) ($x2 p (load
-        i64 cp 0) e (load i64 cp 8))) (if (u>= p e) (ret -1)) ($x4 (i64->ptr p) 0 b) (store i64 cp 0 (+ p
-        1)) (ret 0)))")
+      "(routine\"rt_w2s_iso_enc_u8\"(($x7 cur_ptr b))i64(let*((cp ptr(i64->ptr cur_ptr))($x2 p(load i64 cp 0
+  )e(load i64 cp 8)))($x14(u>= p e)-1)($x4(i64->ptr p)0 b)(store i64 cp 0(+ p 1))(ret 0)))")
     (parse-s "rt_w2s_iso_enc_u32" (($x7 cur_ptr v)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_iso_enc_u32\" (($x7 cur_ptr v)) i64 (let* ((cp ptr (i64->ptr cur_ptr)) ($x2 p
-        (load i64 cp 0) e (load i64 cp 8))) (if (u> (+ p 4) e) (ret -1)) (store i32 (i64->ptr p) 0 (trunc
-        i32 v)) (store i64 cp 0 (+ p 4)) (ret 0)))")
+      "(routine\"rt_w2s_iso_enc_u32\"(($x7 cur_ptr v))i64(let*((cp ptr(i64->ptr cur_ptr))($x2 p(load i64 cp
+  0)e(load i64 cp 8)))($x14(u>(+ p 4)e)-1)($x51 p 0(trunc i32 v))(store i64 cp 0(+ p 4))(ret 0)))")
     (parse-s "rt_w2s_iso_enc_i64" (($x7 cur_ptr v)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_iso_enc_i64\" (($x7 cur_ptr v)) i64 (let* ((cp ptr (i64->ptr cur_ptr)) ($x2 p
-        (load i64 cp 0) e (load i64 cp 8))) (if (u> (+ p 8) e) (ret -1)) (store i64 (i64->ptr p) 0 v)
-        (store i64 cp 0 (+ p 8)) (ret 0)))")
+      "(routine\"rt_w2s_iso_enc_i64\"(($x7 cur_ptr v))i64(let*((cp ptr(i64->ptr cur_ptr))($x2 p(load i64 cp
+  0)e(load i64 cp 8)))($x14(u>(+ p 8)e)-1)($x45 p 0 v)(store i64 cp 0(+ p 8))(ret 0)))")
     (parse-s "rt_w2s_iso_enc_bytes" (($x7 cur_ptr src n)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_iso_enc_bytes\" (($x7 cur_ptr src n)) i64 (if (< n 0) (ret -1)) (let* ((cp ptr
-        (i64->ptr cur_ptr)) ($x2 p (load i64 cp 0) e (load i64 cp 8))) (if (u> n (- e p)) (ret -1)) (if (>
-        n 0) (memcpy (i64->ptr p) (i64->ptr src) n)) (store i64 cp 0 (+ p n)) (ret 0)))")
+      "(routine\"rt_w2s_iso_enc_bytes\"(($x7 cur_ptr src n))i64($x14(< n 0)-1)(let*((cp ptr(i64->ptr cur_ptr
+  ))($x2 p(load i64 cp 0)e(load i64 cp 8)))($x14(u> n(- e p))-1)(if(> n 0)(memcpy(i64->ptr p)(i64->ptr src)n
+  ))(store i64 cp 0(+ p n))(ret 0)))")
     (parse-s "rt_w2s_iso_count_hnode" ((hn val) (d i64)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_iso_count_hnode\" ((hn val) (d i64)) i64 (if (> d 64) (ret -1)) (let* ((op ptr
-        (i64->ptr (- (val->i64 hn) 5))) ($x2 totb (shr (load i64 op 0) 8) nslots (shr (- totb 16) 3) cnt 0
-        i 0)) (while (< i nslots) (let* ((el val (loadx val op i 8 16)) (ew i64 (val->i64 el))) (if (==
-        (and ew 7) 1) (set! cnt (+ cnt 1)) (if (== (and ew 7) 5) ($x9 (sub (call \"rt_w2s_iso_count_hnode\"
-        el (+ d 1))) (if (< sub 0) (ret -1)) ($x23 cnt sub))))) (set! i (+ i 1))) (ret cnt)))")
+      "(routine\"rt_w2s_iso_count_hnode\"((hn val)(d i64))i64($x14(> d 64)-1)(let*((op ptr(i64->ptr(-(
+  val->i64 hn)5)))($x2 totb(shr(load i64 op 0)8)nslots(shr(- totb 16)3)cnt 0 i 0))(while(< i nslots)(let*((
+  el val(loadx val op i 8 16))(ew i64(val->i64 el)))(if(==(and ew 7)1)($x23 cnt 1)(if(==(and ew 7)5)($x9(sub
+  (call\"rt_w2s_iso_count_hnode\"el(+ d 1)))($x14(< sub 0)-1)($x23 cnt sub)))))($x23 i 1))(ret cnt)))")
     (parse-s "rt_w2s_iso_enc_hnode" ((cur_ptr i64) (hn val) (d i64)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_iso_enc_hnode\" ((cur_ptr i64) (hn val) (d i64)) i64 (if (> d 64) (ret -1)) (let*
-        ((op ptr (i64->ptr (- (val->i64 hn) 5))) ($x2 totb (shr (load i64 op 0) 8) nslots (shr (- totb 16)
-        3) i 0)) (while (< i nslots) (let* ((el val (loadx val op i 8 16)) (ew i64 (val->i64 el))) (if (==
-        (and ew 7) 1) (let* ((pp ptr (i64->ptr (- ew 1))) (k val (load val pp 8)) (v val (load val pp
-        16))) (if (< (call \"rt_w2s_iso_enc_val\" cur_ptr k (+ d 1)) 0) (ret -1)) (if (< (call
-        \"rt_w2s_iso_enc_val\" cur_ptr v (+ d 1)) 0) (ret -1))) (if (== (and ew 7) 5) (if (< (call
-        \"rt_w2s_iso_enc_hnode\" cur_ptr el (+ d 1)) 0) (ret -1))))) (set! i (+ i 1))) (ret 0)))")))
+      "(routine\"rt_w2s_iso_enc_hnode\"((cur_ptr i64)(hn val)(d i64))i64($x14(> d 64)-1)(let*((op ptr(
+  i64->ptr(-(val->i64 hn)5)))($x2 totb(shr(load i64 op 0)8)nslots(shr(- totb 16)3)i 0))(while(< i nslots)(
+  let*((el val(loadx val op i 8 16))(ew i64(val->i64 el)))(if(==(and ew 7)1)(let*((pp ptr(i64->ptr(- ew 1)))
+  (k val(load val pp 8))(v val(load val pp 16)))($x14(<(call\"rt_w2s_iso_enc_val\"cur_ptr k(+ d 1))0)-1)(
+  $x14(<(call\"rt_w2s_iso_enc_val\"cur_ptr v(+ d 1))0)-1))(if(==(and ew 7)5)($x14(<(call
+  \"rt_w2s_iso_enc_hnode\"cur_ptr el(+ d 1))0)-1))))($x23 i 1))(ret 0)))")))
 
 ;; Compact Wave 2 isolate codec routines (part 2).
 (def- xa-air-rt-w2s-ic-g-2 ()
   '(
     (parse-s "rt_w2s_iso_enc_val" ((cur_ptr i64) (v val) (d i64)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_iso_enc_val\" ((cur_ptr i64) (v val) (d i64)) i64 (if (> d 256) (ret -1)) ($x8 (w
-        (val->i64 v) tg (and w 7)) ($x16 (== w 7) \"rt_w2s_iso_enc_u8\" cur_ptr 0) ($x11 (== tg 0) (if (<
-        (call \"rt_w2s_iso_enc_u8\" cur_ptr 1) 0) (ret -1)) (tailcall \"rt_w2s_iso_enc_i64\" cur_ptr (sar w
-        3))) (if (== tg 2) ($x8 (so (- w 2) slen (load i64 (i64->ptr so) 8)) (if (or (< slen 0) (u> slen
-        4194304)) (ret -1)) (if (< (call \"rt_w2s_iso_enc_u8\" cur_ptr 3) 0) (ret -1)) (if (< (call
-        \"rt_w2s_iso_enc_u32\" cur_ptr slen) 0) (ret -1)) (tailcall \"rt_w2s_iso_enc_bytes\" cur_ptr (+ so 16)
-        slen))) (if (== tg 3) (let* ((sv val (load val (i64->ptr (- w 3)) 8)) ($x2 so (- (val->i64 sv) 2)
-        slen (load i64 (i64->ptr so) 8))) (if (or (< slen 0) (u> slen 4096)) (ret -1)) (if (< (call
-        \"rt_w2s_iso_enc_u8\" cur_ptr 4) 0) (ret -1)) (if (< (call \"rt_w2s_iso_enc_u32\" cur_ptr slen) 0)
-        (ret -1)) (tailcall \"rt_w2s_iso_enc_bytes\" cur_ptr (+ so 16) slen))) (if (== tg 6) ($x8 (bo (- w
-        6) sign ($x6 bo 8) nl ($x6 bo 16)) (if (or (<= nl 0) (u> nl 65536)) (ret -1)) (if (< (call
-        \"rt_w2s_iso_enc_u8\" cur_ptr 2) 0) (ret -1)) (if (< (call \"rt_w2s_iso_enc_i64\" cur_ptr sign) 0)
-        (ret -1)) (if (< (call \"rt_w2s_iso_enc_u32\" cur_ptr nl) 0) (ret -1)) (tailcall
-        \"rt_w2s_iso_enc_bytes\" cur_ptr (+ bo 24) (shl nl 2)))) (if (== tg 1) (let ((cur val v) (n_el i64
-        0)) (while (== (and (val->i64 cur) 7) 1) ($x23 n_el 1) (if (> n_el 65536) (ret -1)) (if (< (call
-        \"rt_w2s_iso_enc_u8\" cur_ptr 5) 0) (ret -1)) (let ((hd val (load val (i64->ptr (- (val->i64 cur)
-        1)) 8))) (if (< (call \"rt_w2s_iso_enc_val\" cur_ptr hd (+ d 1)) 0) (ret -1))) (set! cur (load val
-        (i64->ptr (- (val->i64 cur) 1)) 16))) (tailcall \"rt_w2s_iso_enc_val\" cur_ptr cur (+ d 1)))) (if
-        (== tg 5) ($x8 (obj (- w 5) hdr (load i64 (i64->ptr obj) 0) sub (and hdr 248)) ($x11 (== sub 216)
-        (if (< (call \"rt_w2s_iso_enc_u8\" cur_ptr 11) 0) (ret -1)) (tailcall \"rt_w2s_iso_enc_i64\" cur_ptr
-        (load i64 (i64->ptr obj) 8))) (if (or (== sub 120) (== sub 152)) (let* (($x2 totb (shr hdr 8) nf
-        (shr (- totb 16) 3) tcode (if (== sub 120) 13 14)) (tval val (load val (i64->ptr obj) 8))) (if (or
-        (< nf 0) (u> nf 65536)) (ret -1)) (if (< (call \"rt_w2s_iso_enc_u8\" cur_ptr tcode) 0) (ret -1)) (if
-        (< (call \"rt_w2s_iso_enc_u32\" cur_ptr nf) 0) (ret -1)) (if (< (call \"rt_w2s_iso_enc_val\" cur_ptr
-        tval (+ d 1)) 0) (ret -1)) (tailcall \"rt_w2s_iso_enc_bytes\" cur_ptr (+ obj 16) (shl nf 3)))) (if
-        (== sub 104) ($x9 (n (load i64 (i64->ptr obj) 8) i 0) (if (or (< n 0) (u> n 65536)) (ret -1)) (if
-        (< (call \"rt_w2s_iso_enc_u8\" cur_ptr 6) 0) (ret -1)) (if (< (call \"rt_w2s_iso_enc_u32\" cur_ptr n)
-        0) (ret -1)) (while (< i n) (let ((el val (loadx val (i64->ptr obj) i 8 16))) (if (< (call
-        \"rt_w2s_iso_enc_val\" cur_ptr el (+ d 1)) 0) (ret -1))) (set! i (+ i 1))) (ret 0))) (if (== sub
-        168) (let ((root val (load val (i64->ptr obj) 16))) (if (< (call \"rt_w2s_iso_enc_u8\" cur_ptr 7) 0)
-        (ret -1)) ($x16 (== (val->i64 root) 7) \"rt_w2s_iso_enc_u32\" cur_ptr 0) ($x9 (cnt (call
-        \"rt_w2s_iso_count_hnode\" root 0)) (if (< cnt 0) (ret -1)) (if (< (call \"rt_w2s_iso_enc_u32\"
-        cur_ptr cnt) 0) (ret -1)) (tailcall \"rt_w2s_iso_enc_hnode\" cur_ptr root 0)))) (if (or (== sub 136)
-        (== sub 56)) ($x9 (n (load i64 (i64->ptr obj) 8) tcode (if (== sub 136) 12 21)) (if (or (< n 0)
-        (u> n 524288)) (ret -1)) (if (< (call \"rt_w2s_iso_enc_u8\" cur_ptr tcode) 0) (ret -1)) (if (< (call
-        \"rt_w2s_iso_enc_u32\" cur_ptr n) 0) (ret -1)) (tailcall \"rt_w2s_iso_enc_bytes\" cur_ptr (+ obj 16)
-        (shl n 3)))) (if (or (== sub 88) (== sub 184)) ($x9 (n (load i64 (i64->ptr obj) 8) tcode (if (==
-        sub 88) 16 17)) (if (or (< n 0) (u> n 1048576)) (ret -1)) (if (< (call \"rt_w2s_iso_enc_u8\" cur_ptr
-        tcode) 0) (ret -1)) (if (< (call \"rt_w2s_iso_enc_u32\" cur_ptr n) 0) (ret -1)) (tailcall
-        \"rt_w2s_iso_enc_bytes\" cur_ptr (+ obj 16) (shl n 2)))) (if (== sub 248) (let ((n i64 (load i64
-        (i64->ptr obj) 8))) (if (or (< n 0) (u> n 4194304)) (ret -1)) (if (< (call \"rt_w2s_iso_enc_u8\"
-        cur_ptr 18) 0) (ret -1)) (if (< (call \"rt_w2s_iso_enc_u32\" cur_ptr n) 0) (ret -1)) (tailcall
-        \"rt_w2s_iso_enc_bytes\" cur_ptr (+ obj 16) n))) (if (== sub 64) ($x9 (bk (load i64 (i64->ptr obj)
-        8)) (if (== bk 7) (ret -1)) ($x9 (off (load i64 (i64->ptr obj) 16) slen ($x6 obj 24) bko (- bk 2))
-        (if (or (< slen 0) (u> slen 4194304)) (ret -1)) (if (< (call \"rt_w2s_iso_enc_u8\" cur_ptr 22) 0)
-        (ret -1)) (if (< (call \"rt_w2s_iso_enc_u32\" cur_ptr slen) 0) (ret -1)) (tailcall
-        \"rt_w2s_iso_enc_bytes\" cur_ptr (+ bko 16 off) slen)))) (if (== sub 200) (let* ((bk val (load val
-        (i64->ptr obj) 8)) ($x2 off (load i64 (i64->ptr obj) 16) slen ($x6 obj 24) bko (- (val->i64 bk)
-        2))) (if (or (< slen 0) (u> slen 4194304)) (ret -1)) (if (< (call \"rt_w2s_iso_enc_u8\" cur_ptr 3)
-        0) (ret -1)) (if (< (call \"rt_w2s_iso_enc_u32\" cur_ptr slen) 0) (ret -1)) (tailcall
-        \"rt_w2s_iso_enc_bytes\" cur_ptr (+ bko 16 off) slen))))) (ret -1)))")
+      "(routine\"rt_w2s_iso_enc_val\"((cur_ptr i64)(v val)(d i64))i64($x14(> d 256)-1)($x8(w(val->i64 v)tg(
+  and w 7))($x16(== w 7)\"rt_w2s_iso_enc_u8\"cur_ptr 0)($x11(== tg 0)($x14(<(call\"rt_w2s_iso_enc_u8\"
+  cur_ptr 1)0)-1)(tailcall\"rt_w2s_iso_enc_i64\"cur_ptr(sar w 3)))(if(== tg 2)($x8(so(- w 2)slen($x6 so 8))(
+  $x14(or(< slen 0)(u> slen 4194304))-1)($x14(<(call\"rt_w2s_iso_enc_u8\"cur_ptr 3)0)-1)($x14(<(call
+  \"rt_w2s_iso_enc_u32\"cur_ptr slen)0)-1)(tailcall\"rt_w2s_iso_enc_bytes\"cur_ptr(+ so 16)slen)))(if(== tg
+  3)(let*((sv val(load val(i64->ptr(- w 3))8))($x2 so(-(val->i64 sv)2)slen($x6 so 8)))($x14(or(< slen 0)(u>
+  slen 4096))-1)($x14(<(call\"rt_w2s_iso_enc_u8\"cur_ptr 4)0)-1)($x14(<(call\"rt_w2s_iso_enc_u32\"cur_ptr
+  slen)0)-1)(tailcall\"rt_w2s_iso_enc_bytes\"cur_ptr(+ so 16)slen)))(if(== tg 6)($x8(bo(- w 6)sign($x6 bo 8)
+  nl($x6 bo 16))($x14(or(<= nl 0)(u> nl 65536))-1)($x14(<(call\"rt_w2s_iso_enc_u8\"cur_ptr 2)0)-1)($x14(<(
+  call\"rt_w2s_iso_enc_i64\"cur_ptr sign)0)-1)($x14(<(call\"rt_w2s_iso_enc_u32\"cur_ptr nl)0)-1)(tailcall
+  \"rt_w2s_iso_enc_bytes\"cur_ptr(+ bo 24)(shl nl 2))))(if(== tg 1)(let((cur val v)(n_el i64 0))(while(==(
+  and(val->i64 cur)7)1)($x23 n_el 1)($x14(> n_el 65536)-1)($x14(<(call\"rt_w2s_iso_enc_u8\"cur_ptr 5)0)-1)(
+  let((hd val(load val(i64->ptr(-(val->i64 cur)1))8)))($x14(<(call\"rt_w2s_iso_enc_val\"cur_ptr hd(+ d 1))0)
+  -1))(set! cur(load val(i64->ptr(-(val->i64 cur)1))16)))(tailcall\"rt_w2s_iso_enc_val\"cur_ptr cur(+ d 1)))
+  )(if(== tg 5)($x8(obj(- w 5)hdr($x6 obj 0)sub(and hdr 248))($x11(== sub 216)($x14(<(call
+  \"rt_w2s_iso_enc_u8\"cur_ptr 11)0)-1)(tailcall\"rt_w2s_iso_enc_i64\"cur_ptr($x6 obj 8)))(if(or(== sub 120)
+  (== sub 152))(let*(($x2 totb(shr hdr 8)nf(shr(- totb 16)3)tcode(if(== sub 120)13 14))(tval val(load val(
+  i64->ptr obj)8)))($x14(or(< nf 0)(u> nf 65536))-1)($x14(<(call\"rt_w2s_iso_enc_u8\"cur_ptr tcode)0)-1)(
+  $x14(<(call\"rt_w2s_iso_enc_u32\"cur_ptr nf)0)-1)($x14(<(call\"rt_w2s_iso_enc_val\"cur_ptr tval(+ d 1))0)
+  -1)(tailcall\"rt_w2s_iso_enc_bytes\"cur_ptr(+ obj 16)(shl nf 3))))(if(== sub 104)($x9(n($x6 obj 8)i 0)(
+  $x14(or(< n 0)(u> n 65536))-1)($x14(<(call\"rt_w2s_iso_enc_u8\"cur_ptr 6)0)-1)($x14(<(call
+  \"rt_w2s_iso_enc_u32\"cur_ptr n)0)-1)(while(< i n)(let((el val(loadx val(i64->ptr obj)i 8 16)))($x14(<(
+  call\"rt_w2s_iso_enc_val\"cur_ptr el(+ d 1))0)-1))($x23 i 1))(ret 0)))(if(== sub 168)(let((root val(load
+  val(i64->ptr obj)16)))($x14(<(call\"rt_w2s_iso_enc_u8\"cur_ptr 7)0)-1)($x16(==(val->i64 root)7)
+  \"rt_w2s_iso_enc_u32\"cur_ptr 0)($x9(cnt(call\"rt_w2s_iso_count_hnode\"root 0))($x14(< cnt 0)-1)($x14(<(
+  call\"rt_w2s_iso_enc_u32\"cur_ptr cnt)0)-1)(tailcall\"rt_w2s_iso_enc_hnode\"cur_ptr root 0))))(if(or(==
+  sub 136)(== sub 56))($x9(n($x6 obj 8)tcode(if(== sub 136)12 21))($x14(or(< n 0)(u> n 524288))-1)($x14(<(
+  call\"rt_w2s_iso_enc_u8\"cur_ptr tcode)0)-1)($x14(<(call\"rt_w2s_iso_enc_u32\"cur_ptr n)0)-1)(tailcall
+  \"rt_w2s_iso_enc_bytes\"cur_ptr(+ obj 16)(shl n 3))))(if(or(== sub 88)(== sub 184))($x9(n($x6 obj 8)tcode(
+  if(== sub 88)16 17))($x14(or(< n 0)(u> n 1048576))-1)($x14(<(call\"rt_w2s_iso_enc_u8\"cur_ptr tcode)0)-1)(
+  $x14(<(call\"rt_w2s_iso_enc_u32\"cur_ptr n)0)-1)(tailcall\"rt_w2s_iso_enc_bytes\"cur_ptr(+ obj 16)(shl n 2
+  ))))(if(== sub 248)(let((n i64($x6 obj 8)))($x14(or(< n 0)(u> n 4194304))-1)($x14(<(call
+  \"rt_w2s_iso_enc_u8\"cur_ptr 18)0)-1)($x14(<(call\"rt_w2s_iso_enc_u32\"cur_ptr n)0)-1)(tailcall
+  \"rt_w2s_iso_enc_bytes\"cur_ptr(+ obj 16)n)))(if(== sub 64)($x9(bk($x6 obj 8))($x14(== bk 7)-1)($x9(off(
+  $x6 obj 16)slen($x6 obj 24)bko(- bk 2))($x14(or(< slen 0)(u> slen 4194304))-1)($x14(<(call
+  \"rt_w2s_iso_enc_u8\"cur_ptr 22)0)-1)($x14(<(call\"rt_w2s_iso_enc_u32\"cur_ptr slen)0)-1)(tailcall
+  \"rt_w2s_iso_enc_bytes\"cur_ptr(+ bko 16 off)slen))))(if(== sub 200)(let*((bk val(load val(i64->ptr obj)8)
+  )($x2 off($x6 obj 16)slen($x6 obj 24)bko(-(val->i64 bk)2)))($x14(or(< slen 0)(u> slen 4194304))-1)($x14(<(
+  call\"rt_w2s_iso_enc_u8\"cur_ptr 3)0)-1)($x14(<(call\"rt_w2s_iso_enc_u32\"cur_ptr slen)0)-1)(tailcall
+  \"rt_w2s_iso_enc_bytes\"cur_ptr(+ bko 16 off)slen)))))(ret -1)))")
     (parse-s "rt_w2s_iso_encode_into" ((v val) ($x7 buf max_len)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_iso_encode_into\" ((v val) ($x7 buf max_len)) i64 (let ((cp ptr (alloca 16))) ($x3
-        cp 0 buf 8 (+ buf max_len)) (if (< (call \"rt_w2s_iso_enc_val\" (ptr->i64 cp) v 0) 0) (ret -1)) (ret
-        (- (load i64 cp 0) buf))))")
+      "(routine\"rt_w2s_iso_encode_into\"((v val)($x7 buf max_len))i64(let((cp ptr(alloca 16)))($x3 cp 0 buf
+  8(+ buf max_len))($x14(<(call\"rt_w2s_iso_enc_val\"(ptr->i64 cp)v 0)0)-1)(ret(-(load i64 cp 0)buf))))")
     (parse-s "rt_w2s_iso_dec_u8" ((cur_ptr i64)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_iso_dec_u8\" ((cur_ptr i64)) i64 (let* ((cp ptr (i64->ptr cur_ptr)) ($x2 p (load
-        i64 cp 0) e (load i64 cp 8))) ($x11 (u>= p e) (store i64 cp 16 0) (ret 0)) (let ((b i64 (zext i64
-        (load i8 (i64->ptr p) 0)))) (store i64 cp 0 (+ p 1)) (ret b))))")
+      "(routine\"rt_w2s_iso_dec_u8\"((cur_ptr i64))i64(let*((cp ptr(i64->ptr cur_ptr))($x2 p(load i64 cp 0)e
+  (load i64 cp 8)))($x11(u>= p e)(store i64 cp 16 0)(ret 0))(let((b i64($x5(i64->ptr p)0)))(store i64 cp 0(+
+  p 1))(ret b))))")
     (parse-s "rt_w2s_iso_dec_u32" ((cur_ptr i64)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_iso_dec_u32\" ((cur_ptr i64)) i64 (let* ((cp ptr (i64->ptr cur_ptr)) ($x2 p (load
-        i64 cp 0) e (load i64 cp 8))) ($x11 (u> (+ p 4) e) (store i64 cp 16 0) (ret 0)) ($x9 (v (zext i64
-        (load i32 (i64->ptr p) 0))) (store i64 cp 0 (+ p 4)) (ret v))))")))
+      "(routine\"rt_w2s_iso_dec_u32\"((cur_ptr i64))i64(let*((cp ptr(i64->ptr cur_ptr))($x2 p(load i64 cp 0)
+  e(load i64 cp 8)))($x11(u>(+ p 4)e)(store i64 cp 16 0)(ret 0))($x9(v($x29(i64->ptr p)0))(store i64 cp 0(+
+  p 4))(ret v))))")))
 
 ;; Compact Wave 2 isolate codec routines (part 3).
 (def- xa-air-rt-w2s-ic-g-3 ()
   '(
     (parse-s "rt_w2s_iso_dec_i64" ((cur_ptr i64)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_iso_dec_i64\" ((cur_ptr i64)) i64 (let* ((cp ptr (i64->ptr cur_ptr)) ($x2 p (load
-        i64 cp 0) e (load i64 cp 8))) ($x11 (u> (+ p 8) e) (store i64 cp 16 0) (ret 0)) ($x9 (v (load i64
-        (i64->ptr p) 0)) (store i64 cp 0 (+ p 8)) (ret v))))")))
+      "(routine\"rt_w2s_iso_dec_i64\"((cur_ptr i64))i64(let*((cp ptr(i64->ptr cur_ptr))($x2 p(load i64 cp 0)
+  e(load i64 cp 8)))($x11(u>(+ p 8)e)(store i64 cp 16 0)(ret 0))($x9(v($x6 p 0))(store i64 cp 0(+ p 8))(ret
+  v))))")))
 
 ;; Compact Wave 2 isolate codec routines (part 4).
 (def- xa-air-rt-w2s-ic-g-4 ()
   '(
     (parse-s "rt_w2s_iso_dec_val" (($x7 cur_ptr d)) (val) nil
-      "(routine \"rt_w2s_iso_dec_val\" (($x7 cur_ptr d)) -> (val) (let ((cp0 ptr (i64->ptr cur_ptr))) ($x13
-        (load i64 cp0 16) (ret (nil))) ($x11 (> d 256) (store i64 cp0 16 0) (ret (nil))) ($x9 (tag (call
-        \"rt_w2s_iso_dec_u8\" cur_ptr)) ($x13 ($x6 cur_ptr 16) (ret (nil))) (if (== tag 0) (ret (nil))) (if
-        (== tag 1) ($x9 (x (call \"rt_w2s_iso_dec_i64\" cur_ptr)) ($x13 ($x6 cur_ptr 16) (ret (nil))) ($x11
-        (!= (sar (shl x 3) 3) x) (store i64 (i64->ptr cur_ptr) 16 0) (ret (nil))) (ret (i64->val (shl x
-        3))))) (if (== tag 11) ($x9 (bits (call \"rt_w2s_iso_dec_i64\" cur_ptr)) ($x13 ($x6 cur_ptr 16) (ret
-        (nil))) (let* ((p i64 (call \"rt_alloc\" 16)) (pp ptr (i64->ptr p))) ($x3 pp 0 4312 8 bits) (ret
-        (i64->val (or p 5)))))) (if (or (== tag 13) (== tag 14)) ($x8 (nf (call \"rt_w2s_iso_dec_u32\"
-        cur_ptr) sub (if (== tag 13) 120 152)) ($x11 (or (== ($x6 cur_ptr 16) 0) (u> nf 65536)) (store i64
-        (i64->ptr cur_ptr) 16 0) (ret (nil))) (let ((tval val (call \"rt_w2s_iso_dec_val\" cur_ptr (+ d
-        1)))) ($x11 (or (== ($x6 cur_ptr 16) 0) (!= (and (val->i64 tval) 7) 3)) (store i64 (i64->ptr
-        cur_ptr) 16 0) (ret (nil))) (let* ((cp ptr (i64->ptr cur_ptr)) ($x2 p (load i64 cp 0) e (load i64
-        cp 8) dbytes (shl nf 3))) ($x11 (or (u> dbytes (- e p)) (u> dbytes 4194304)) (store i64 cp 16 0)
-        (ret (nil))) (store i64 cp 0 (+ p dbytes)) ($x8 (totb (+ 16 dbytes) vp (call \"rt_alloc\" totb))
-        (store i64 (i64->ptr vp) 0 (or (shl totb 8) sub)) (store val (i64->ptr vp) 8 tval) (if (> dbytes
-        0) (memcpy (i64->ptr (+ vp 16)) (i64->ptr p) dbytes)) (ret (i64->val (or vp 5)))))))) (if (== tag
-        22) (let* ((slen i64 (call \"rt_w2s_iso_dec_u32\" cur_ptr)) (cp ptr (i64->ptr cur_ptr)) ($x2 p (load
-        i64 cp 0) e (load i64 cp 8))) ($x11 (or (== (load i64 cp 16) 0) (u> slen (- e p)) (u> slen
-        4194304)) (store i64 cp 16 0) (ret (nil))) (store i64 cp 0 (+ p slen)) (let ((sv val (call
-        \"rt_w2s_str_from_buf\" p slen))) (ret (call \"rt_ext_bytes_from_str\" sv))))) (if (== tag 3) (let*
-        ((slen i64 (call \"rt_w2s_iso_dec_u32\" cur_ptr)) (cp ptr (i64->ptr cur_ptr)) ($x2 p (load i64 cp 0)
-        e (load i64 cp 8))) ($x11 (or (== (load i64 cp 16) 0) (u> slen (- e p)) (u> slen 4194304)) (store
-        i64 cp 16 0) (ret (nil))) (store i64 cp 0 (+ p slen)) (ret (call \"rt_w2s_str_from_buf\" p slen))))
-        (if (== tag 4) (let* ((slen i64 (call \"rt_w2s_iso_dec_u32\" cur_ptr)) (cp ptr (i64->ptr cur_ptr))
-        ($x2 p (load i64 cp 0) e (load i64 cp 8))) ($x11 (or (== (load i64 cp 16) 0) (u> slen (- e p)) (u>
-        slen 4096)) (store i64 cp 16 0) (ret (nil))) (let ((k i64 0)) (while (< k slen) ($x13 ($x5
-        (i64->ptr p) k) (progn (store i64 cp 16 0) (ret (nil)))) (set! k (+ k 1)))) (store i64 cp 0 (+ p
-        slen)) (ret (call \"rt_intern_buf\" p slen)))) (if (== tag 2) (let* (($x2 sign (call
-        \"rt_w2s_iso_dec_i64\" cur_ptr) nl (call \"rt_w2s_iso_dec_u32\" cur_ptr)) (cp ptr (i64->ptr cur_ptr))
-        ($x2 p (load i64 cp 0) e (load i64 cp 8) nbytes (shl nl 2))) ($x11 (or (== (load i64 cp 16) 0)
-        (and (!= sign 1) (!= sign -1)) (<= nl 0) (u> nl 65536) (u> nbytes (- e p))) (store i64 cp 16 0)
-        (ret (nil))) ($x13 ($x29 (i64->ptr p) (* (- nl 1) 4)) (progn (store i64 cp 16 0) (ret (nil))))
-        (store i64 cp 0 (+ p nbytes)) (let* (($x2 totb (and (+ 24 nbytes 7) -8) bp (call \"rt_alloc\" totb))
-        (bpp ptr (i64->ptr bp))) ($x3 bpp 0 (or (shl totb 8) 48) 8 sign 16 nl (- totb 8) 0) (memcpy
-        (i64->ptr (+ bp 24)) (i64->ptr p) nbytes) (ret (call \"rt_big_norm\" (i64->val (or bp 6))))))) (if
-        (== tag 5) (let ((rev val (nil)) (cnt i64 0)) (while (== 1 1) (set! cnt (+ cnt 1)) ($x11 (> cnt
-        65536) (store i64 (i64->ptr cur_ptr) 16 0) (ret (nil))) (let ((hd val (call \"rt_w2s_iso_dec_val\"
-        cur_ptr (+ d 1)))) ($x13 ($x6 cur_ptr 16) (ret (nil))) (set! rev (call \"rt_b_cons\" hd rev))) (let*
-        ((cp ptr (i64->ptr cur_ptr)) ($x2 p (load i64 cp 0) e (load i64 cp 8))) ($x11 (u>= p e) (store i64
-        cp 16 0) (ret (nil))) (if (!= (zext i64 (load i8 (i64->ptr p) 0)) 5) (break)) (store i64 cp 0 (+ p
-        1)))) (let ((acc val (call \"rt_w2s_iso_dec_val\" cur_ptr (+ d 1)))) ($x13 ($x6 cur_ptr 16) (ret
-        (nil))) (while (== (and (val->i64 rev) 7) 1) (let ((hd val (load val (i64->ptr (- (val->i64 rev)
-        1)) 8)) (tl val (load val (i64->ptr (- (val->i64 rev) 1)) 16))) ($x10 rev tl acc (call \"rt_b_cons\"
-        hd acc)))) (ret acc)))) (if (== tag 6) ($x9 (n (call \"rt_w2s_iso_dec_u32\" cur_ptr)) ($x11 (or (==
-        ($x6 cur_ptr 16) 0) (u> n 65536)) (store i64 (i64->ptr cur_ptr) 16 0) (ret (nil))) (let ((rev val
-        (nil)) (i i64 0)) (while (< i n) (let ((el val (call \"rt_w2s_iso_dec_val\" cur_ptr (+ d 1)))) ($x13
-        ($x6 cur_ptr 16) (ret (nil))) (set! rev (call \"rt_b_cons\" el rev))) (set! i (+ i 1))) (let* (($x2
-        totb (+ 16 (* n 8)) vp (call \"rt_alloc\" totb)) (vpp ptr (i64->ptr vp)) (k i64 (- n 1))) ($x3 vpp 0
-        (or (shl totb 8) 104) 8 n) (while (>= k 0) (let ((hd val (load val (i64->ptr (- (val->i64 rev) 1))
-        8)) (tl val (load val (i64->ptr (- (val->i64 rev) 1)) 16))) (set! rev tl) (storex val vpp k 8 16
-        hd)) (set! k (- k 1))) (ret (i64->val (or vp 5))))))) (if (== tag 7) ($x9 (cnt (call
-        \"rt_w2s_iso_dec_u32\" cur_ptr)) ($x11 (or (== ($x6 cur_ptr 16) 0) (u> cnt 65536)) (store i64
-        (i64->ptr cur_ptr) 16 0) (ret (nil))) (let ((m val (call-rt \"rt_b_make_map\")) (i i64 0)) (while (<
-        i cnt) (let* ((k val (call \"rt_w2s_iso_dec_val\" cur_ptr (+ d 1))) (v val (call
-        \"rt_w2s_iso_dec_val\" cur_ptr (+ d 1)))) ($x13 ($x6 cur_ptr 16) (ret (nil))) (set! m (call-rt
-        \"rt_b_map_put\" m k v))) (set! i (+ i 1))) (ret m)))) (if (or (== tag 12) (== tag 21) (== tag 16)
-        (== tag 17) (== tag 18)) (let* (($x2 n (call \"rt_w2s_iso_dec_u32\" cur_ptr) shift (if (or (== tag
-        12) (== tag 21)) 3 (if (or (== tag 16) (== tag 17)) 2 0)) sub (if (== tag 12) 136 (if (== tag 21)
-        56 (if (== tag 16) 88 (if (== tag 17) 184 248)))) nbytes (shl n shift)) (cp ptr (i64->ptr
-        cur_ptr)) ($x2 p (load i64 cp 0) e (load i64 cp 8))) ($x11 (or (== (load i64 cp 16) 0) (u> nbytes
-        (- e p)) (u> nbytes 4194304)) (store i64 cp 16 0) (ret (nil))) (store i64 cp 0 (+ p nbytes)) (let*
-        (($x2 totb (and (+ 16 nbytes 7) -8) vp (call \"rt_alloc\" totb)) (vpp ptr (i64->ptr vp))) ($x3 vpp 0
-        (or (shl totb 8) sub) 8 n) (if (> totb 16) (store i64 vpp (- totb 8) 0)) (if (> nbytes 0) (memcpy
-        (i64->ptr (+ vp 16)) (i64->ptr p) nbytes)) (ret (i64->val (or vp 5)))))) (store i64 (i64->ptr
-        cur_ptr) 16 0) (ret (nil)))))")))
+      "(routine\"rt_w2s_iso_dec_val\"(($x7 cur_ptr d))->(val)(let((cp0 ptr(i64->ptr cur_ptr)))($x13(load i64
+  cp0 16)(ret(nil)))($x11(> d 256)(store i64 cp0 16 0)(ret(nil)))($x9(tag(call\"rt_w2s_iso_dec_u8\"cur_ptr))
+  ($x13($x6 cur_ptr 16)(ret(nil)))($x14(== tag 0)(nil))(if(== tag 1)($x9(x(call\"rt_w2s_iso_dec_i64\"cur_ptr
+  ))($x13($x6 cur_ptr 16)(ret(nil)))($x11(!=(sar(shl x 3)3)x)($x45 cur_ptr 16 0)(ret(nil)))(ret(i64->val(shl
+  x 3)))))(if(== tag 11)($x9(bits(call\"rt_w2s_iso_dec_i64\"cur_ptr))($x13($x6 cur_ptr 16)(ret(nil)))(let*((
+  p i64(call\"rt_alloc\"16))(pp ptr(i64->ptr p)))($x3 pp 0 4312 8 bits)(ret(i64->val(or p 5))))))(if(or(==
+  tag 13)(== tag 14))($x8(nf(call\"rt_w2s_iso_dec_u32\"cur_ptr)sub(if(== tag 13)120 152))($x11(or(==($x6
+  cur_ptr 16)0)(u> nf 65536))($x45 cur_ptr 16 0)(ret(nil)))(let((tval val(call\"rt_w2s_iso_dec_val\"cur_ptr(
+  + d 1))))($x11(or(==($x6 cur_ptr 16)0)(!=(and(val->i64 tval)7)3))($x45 cur_ptr 16 0)(ret(nil)))(let*((cp
+  ptr(i64->ptr cur_ptr))($x2 p(load i64 cp 0)e(load i64 cp 8)dbytes(shl nf 3)))($x11(or(u> dbytes(- e p))(u>
+  dbytes 4194304))(store i64 cp 16 0)(ret(nil)))(store i64 cp 0(+ p dbytes))($x8(totb(+ 16 dbytes)vp(call
+  \"rt_alloc\"totb))($x45 vp 0(or(shl totb 8)sub))($x50 vp 8 tval)(if(> dbytes 0)(memcpy(i64->ptr(+ vp 16))(
+  i64->ptr p)dbytes))(ret(i64->val(or vp 5))))))))(if(== tag 22)(let*((slen i64(call\"rt_w2s_iso_dec_u32\"
+  cur_ptr))(cp ptr(i64->ptr cur_ptr))($x2 p(load i64 cp 0)e(load i64 cp 8)))($x11(or(==(load i64 cp 16)0)(u>
+  slen(- e p))(u> slen 4194304))(store i64 cp 16 0)(ret(nil)))(store i64 cp 0(+ p slen))(let((sv val(call
+  \"rt_w2s_str_from_buf\"p slen)))(ret(call\"rt_ext_bytes_from_str\"sv)))))(if(== tag 3)(let*((slen i64(call
+  \"rt_w2s_iso_dec_u32\"cur_ptr))(cp ptr(i64->ptr cur_ptr))($x2 p(load i64 cp 0)e(load i64 cp 8)))($x11(or(
+  ==(load i64 cp 16)0)(u> slen(- e p))(u> slen 4194304))(store i64 cp 16 0)(ret(nil)))(store i64 cp 0(+ p
+  slen))(ret(call\"rt_w2s_str_from_buf\"p slen))))(if(== tag 4)(let*((slen i64(call\"rt_w2s_iso_dec_u32\"
+  cur_ptr))(cp ptr(i64->ptr cur_ptr))($x2 p(load i64 cp 0)e(load i64 cp 8)))($x11(or(==(load i64 cp 16)0)(u>
+  slen(- e p))(u> slen 4096))(store i64 cp 16 0)(ret(nil)))(let((k i64 0))(while(< k slen)($x13($x5(i64->ptr
+  p)k)(progn(store i64 cp 16 0)(ret(nil))))($x23 k 1)))(store i64 cp 0(+ p slen))(ret(call\"rt_intern_buf\"p
+  slen))))(if(== tag 2)(let*(($x2 sign(call\"rt_w2s_iso_dec_i64\"cur_ptr)nl(call\"rt_w2s_iso_dec_u32\"
+  cur_ptr))(cp ptr(i64->ptr cur_ptr))($x2 p(load i64 cp 0)e(load i64 cp 8)nbytes(shl nl 2)))($x11(or(==(load
+  i64 cp 16)0)(and(!= sign 1)(!= sign -1))(<= nl 0)(u> nl 65536)(u> nbytes(- e p)))(store i64 cp 16 0)(ret(
+  nil)))($x13($x29(i64->ptr p)(*(- nl 1)4))(progn(store i64 cp 16 0)(ret(nil))))(store i64 cp 0(+ p nbytes))
+  (let*(($x2 totb(and(+ 24 nbytes 7)-8)bp(call\"rt_alloc\"totb))(bpp ptr(i64->ptr bp)))($x3 bpp 0(or(shl
+  totb 8)48)8 sign 16 nl(- totb 8)0)(memcpy(i64->ptr(+ bp 24))(i64->ptr p)nbytes)(ret(call\"rt_big_norm\"(
+  i64->val(or bp 6)))))))(if(== tag 5)(let((rev val(nil))(cnt i64 0))(while(== 1 1)($x23 cnt 1)($x11(> cnt
+  65536)($x45 cur_ptr 16 0)(ret(nil)))(let((hd val(call\"rt_w2s_iso_dec_val\"cur_ptr(+ d 1))))($x13($x6
+  cur_ptr 16)(ret(nil)))(set! rev(call\"rt_b_cons\"hd rev)))(let*((cp ptr(i64->ptr cur_ptr))($x2 p(load i64
+  cp 0)e(load i64 cp 8)))($x11(u>= p e)(store i64 cp 16 0)(ret(nil)))(if(!=($x5(i64->ptr p)0)5)(break))(
+  store i64 cp 0(+ p 1))))(let((acc val(call\"rt_w2s_iso_dec_val\"cur_ptr(+ d 1))))($x13($x6 cur_ptr 16)(ret
+  (nil)))(while(==(and(val->i64 rev)7)1)(let((hd val(load val(i64->ptr(-(val->i64 rev)1))8))(tl val(load val
+  (i64->ptr(-(val->i64 rev)1))16)))($x10 rev tl acc(call\"rt_b_cons\"hd acc))))(ret acc))))(if(== tag 6)($x9
+  (n(call\"rt_w2s_iso_dec_u32\"cur_ptr))($x11(or(==($x6 cur_ptr 16)0)(u> n 65536))($x45 cur_ptr 16 0)(ret(
+  nil)))(let((rev val(nil))(i i64 0))(while(< i n)(let((el val(call\"rt_w2s_iso_dec_val\"cur_ptr(+ d 1))))(
+  $x13($x6 cur_ptr 16)(ret(nil)))(set! rev(call\"rt_b_cons\"el rev)))($x23 i 1))(let*(($x2 totb(+ 16(* n 8))
+  vp(call\"rt_alloc\"totb))(vpp ptr(i64->ptr vp))(k i64(- n 1)))($x3 vpp 0(or(shl totb 8)104)8 n)(while(>= k
+  0)(let((hd val(load val(i64->ptr(-(val->i64 rev)1))8))(tl val(load val(i64->ptr(-(val->i64 rev)1))16)))(
+  set! rev tl)(storex val vpp k 8 16 hd))($x24 k 1))(ret(i64->val(or vp 5)))))))(if(== tag 7)($x9(cnt(call
+  \"rt_w2s_iso_dec_u32\"cur_ptr))($x11(or(==($x6 cur_ptr 16)0)(u> cnt 65536))($x45 cur_ptr 16 0)(ret(nil)))(
+  let((m val(call-rt\"rt_b_make_map\"))(i i64 0))(while(< i cnt)(let*((k val(call\"rt_w2s_iso_dec_val\"
+  cur_ptr(+ d 1)))(v val(call\"rt_w2s_iso_dec_val\"cur_ptr(+ d 1))))($x13($x6 cur_ptr 16)(ret(nil)))(set! m(
+  call-rt\"rt_b_map_put\"m k v)))($x23 i 1))(ret m))))(if(or(== tag 12)(== tag 21)(== tag 16)(== tag 17)(==
+  tag 18))(let*(($x2 n(call\"rt_w2s_iso_dec_u32\"cur_ptr)shift(if(or(== tag 12)(== tag 21))3(if(or(== tag 16
+  )(== tag 17))2 0))sub(if(== tag 12)136(if(== tag 21)56(if(== tag 16)88(if(== tag 17)184 248))))nbytes(shl
+  n shift))(cp ptr(i64->ptr cur_ptr))($x2 p(load i64 cp 0)e(load i64 cp 8)))($x11(or(==(load i64 cp 16)0)(u>
+  nbytes(- e p))(u> nbytes 4194304))(store i64 cp 16 0)(ret(nil)))(store i64 cp 0(+ p nbytes))(let*(($x2
+  totb(and(+ 16 nbytes 7)-8)vp(call\"rt_alloc\"totb))(vpp ptr(i64->ptr vp)))($x3 vpp 0(or(shl totb 8)sub)8 n
+  )(if(> totb 16)(store i64 vpp(- totb 8)0))(if(> nbytes 0)(memcpy(i64->ptr(+ vp 16))(i64->ptr p)nbytes))(
+  ret(i64->val(or vp 5))))))($x45 cur_ptr 16 0)(ret(nil)))))")))
 
 ;; Compact Wave 2 isolate codec routines (part 5).
 (def- xa-air-rt-w2s-ic-g-5 ()
   '(
     (parse-s "rt_w2s_iso_decode_from" (($x7 buf nbytes ok_out)) (val) nil
-      "(routine \"rt_w2s_iso_decode_from\" (($x7 buf nbytes ok_out)) -> (val) (let* ((cp ptr (alloca 24))
-        (cp_i i64 (ptr->i64 cp))) ($x3 cp 0 buf 8 (+ buf nbytes) 16 1) (let* ((v val (call
-        \"rt_w2s_iso_dec_val\" cp_i 0)) ($x2 ok ($x6 cp_i 16) endp ($x6 cp_i 0))) ($x11 (or (== ok 0) (!=
-        endp (+ buf nbytes))) (store i64 (i64->ptr ok_out) 0 0) (ret (nil))) (store i64 (i64->ptr ok_out)
-        0 1) (ret v))))")))
+      "(routine\"rt_w2s_iso_decode_from\"(($x7 buf nbytes ok_out))->(val)(let*((cp ptr(alloca 24))(cp_i i64(
+  ptr->i64 cp)))($x3 cp 0 buf 8(+ buf nbytes)16 1)(let*((v val(call\"rt_w2s_iso_dec_val\"cp_i 0))($x2 ok($x6
+  cp_i 16)endp($x6 cp_i 0)))($x11(or(== ok 0)(!= endp(+ buf nbytes)))($x45 ok_out 0 0)(ret(nil)))($x45
+  ok_out 0 1)(ret v))))")))
 
 ;; Compact Wave 2 isolate lifecycle routines (part 1).
 (def- xa-air-rt-w2s-iso-g-1 ()
   '(
     (parse-s "rt_w2s_emit_bpf_ins" (($x7 buf_i64 idx code jt jf k)) nil (attrs noguard)
-      "(routine \"rt_w2s_emit_bpf_ins\" (($x7 buf_i64 idx code jt jf k)) -> () (attrs noguard) (let
-      ((p ptr (i64->ptr (+ buf_i64 (* idx 8))))) (store i16 p 0 (trunc i16 code)) ($x4 p 2 jt) ($x4 p 3 jf)
-      (store i32 p 4 (trunc i32 k))))")
+      "(routine\"rt_w2s_emit_bpf_ins\"(($x7 buf_i64 idx code jt jf k))->()(attrs noguard)(let((p ptr(
+  i64->ptr(+ buf_i64(* idx 8)))))(store i16 p 0(trunc i16 code))($x4 p 2 jt)($x4 p 3 jf)(store i32 p 4(trunc
+  i32 k))))")
     (parse-s "rt_build_seccomp_bpf" ((buf ptr) (is_a64 i64)) (i64) (attrs noguard)
-      "(routine \"rt_build_seccomp_bpf\" ((buf ptr) (is_a64 i64)) i64 (let* ((bi i64 (ptr->i64 buf)) (a64
-        b1 (!= is_a64 0)) ($x2 arch_c (if a64 3221225655 3221225534) nr_rd (if a64 63 0) nr_wr (if a64 64
-        1) nr_mp (if a64 222 9) nr_pr (if a64 226 10) nr_mu (if a64 215 11) nr_ex (if a64 93 60) nr_eg (if
-        a64 94 231))) (call-void \"rt_w2s_emit_bpf_ins\" bi 0 32 0 0 4) (call-void \"rt_w2s_emit_bpf_ins\" bi
-        1 21 0 32 arch_c) (call-void \"rt_w2s_emit_bpf_ins\" bi 2 32 0 0 0) (call-void \"rt_w2s_emit_bpf_ins\"
-        bi 3 21 6 0 nr_rd) (call-void \"rt_w2s_emit_bpf_ins\" bi 4 21 9 0 nr_wr) (call-void
-        \"rt_w2s_emit_bpf_ins\" bi 5 21 12 0 nr_mp) (call-void \"rt_w2s_emit_bpf_ins\" bi 6 21 21 0 nr_pr)
-        (call-void \"rt_w2s_emit_bpf_ins\" bi 7 21 25 0 nr_mu) (call-void \"rt_w2s_emit_bpf_ins\" bi 8 21 24 0
-        nr_ex) (call-void \"rt_w2s_emit_bpf_ins\" bi 9 21 23 24 nr_eg) (call-void \"rt_w2s_emit_bpf_ins\" bi
-        10 32 0 0 20) (call-void \"rt_w2s_emit_bpf_ins\" bi 11 21 0 22 0) (call-void \"rt_w2s_emit_bpf_ins\"
-        bi 12 32 0 0 16) (call-void \"rt_w2s_emit_bpf_ins\" bi 13 21 19 20 0) (call-void
-        \"rt_w2s_emit_bpf_ins\" bi 14 32 0 0 20) (call-void \"rt_w2s_emit_bpf_ins\" bi 15 21 0 18 0)
-        (call-void \"rt_w2s_emit_bpf_ins\" bi 16 32 0 0 16) (call-void \"rt_w2s_emit_bpf_ins\" bi 17 21 15 16
-        1) (call-void \"rt_w2s_emit_bpf_ins\" bi 18 32 0 0 36) (call-void \"rt_w2s_emit_bpf_ins\" bi 19 21 0
-        14 0) (call-void \"rt_w2s_emit_bpf_ins\" bi 20 32 0 0 32) (call-void \"rt_w2s_emit_bpf_ins\" bi 21 69
-        12 0 4) (call-void \"rt_w2s_emit_bpf_ins\" bi 22 32 0 0 40) (call-void \"rt_w2s_emit_bpf_ins\" bi 23
-        69 0 10 32) (call-void \"rt_w2s_emit_bpf_ins\" bi 24 32 0 0 52) (call-void \"rt_w2s_emit_bpf_ins\" bi
-        25 21 0 8 4294967295) (call-void \"rt_w2s_emit_bpf_ins\" bi 26 32 0 0 48) (call-void
-        \"rt_w2s_emit_bpf_ins\" bi 27 21 5 6 4294967295) (call-void \"rt_w2s_emit_bpf_ins\" bi 28 32 0 0 36)
-        (call-void \"rt_w2s_emit_bpf_ins\" bi 29 21 0 4 0) (call-void \"rt_w2s_emit_bpf_ins\" bi 30 32 0 0 32)
-        (call-void \"rt_w2s_emit_bpf_ins\" bi 31 69 0 1 2) (call-void \"rt_w2s_emit_bpf_ins\" bi 32 69 1 0 4)
-        (call-void \"rt_w2s_emit_bpf_ins\" bi 33 6 0 0 2147418112) (call-void \"rt_w2s_emit_bpf_ins\" bi 34 6
-        0 0 2147483648) (ret 35)))")
+      "(routine\"rt_build_seccomp_bpf\"((buf ptr)(is_a64 i64))i64(let*((bi i64(ptr->i64 buf))(a64 b1(!=
+  is_a64 0))($x2 arch_c(if a64 3221225655 3221225534)nr_rd(if a64 63 0)nr_wr(if a64 64 1)nr_mp(if a64 222 9)
+  nr_pr(if a64 226 10)nr_mu(if a64 215 11)nr_ex(if a64 93 60)nr_eg(if a64 94 231)))(call-void
+  \"rt_w2s_emit_bpf_ins\"bi 0 32 0 0 4)(call-void\"rt_w2s_emit_bpf_ins\"bi 1 21 0 32 arch_c)(call-void
+  \"rt_w2s_emit_bpf_ins\"bi 2 32 0 0 0)(call-void\"rt_w2s_emit_bpf_ins\"bi 3 21 6 0 nr_rd)(call-void
+  \"rt_w2s_emit_bpf_ins\"bi 4 21 9 0 nr_wr)(call-void\"rt_w2s_emit_bpf_ins\"bi 5 21 12 0 nr_mp)(call-void
+  \"rt_w2s_emit_bpf_ins\"bi 6 21 21 0 nr_pr)(call-void\"rt_w2s_emit_bpf_ins\"bi 7 21 25 0 nr_mu)(call-void
+  \"rt_w2s_emit_bpf_ins\"bi 8 21 24 0 nr_ex)(call-void\"rt_w2s_emit_bpf_ins\"bi 9 21 23 24 nr_eg)(call-void
+  \"rt_w2s_emit_bpf_ins\"bi 10 32 0 0 20)(call-void\"rt_w2s_emit_bpf_ins\"bi 11 21 0 22 0)(call-void
+  \"rt_w2s_emit_bpf_ins\"bi 12 32 0 0 16)(call-void\"rt_w2s_emit_bpf_ins\"bi 13 21 19 20 0)(call-void
+  \"rt_w2s_emit_bpf_ins\"bi 14 32 0 0 20)(call-void\"rt_w2s_emit_bpf_ins\"bi 15 21 0 18 0)(call-void
+  \"rt_w2s_emit_bpf_ins\"bi 16 32 0 0 16)(call-void\"rt_w2s_emit_bpf_ins\"bi 17 21 15 16 1)(call-void
+  \"rt_w2s_emit_bpf_ins\"bi 18 32 0 0 36)(call-void\"rt_w2s_emit_bpf_ins\"bi 19 21 0 14 0)(call-void
+  \"rt_w2s_emit_bpf_ins\"bi 20 32 0 0 32)(call-void\"rt_w2s_emit_bpf_ins\"bi 21 69 12 0 4)(call-void
+  \"rt_w2s_emit_bpf_ins\"bi 22 32 0 0 40)(call-void\"rt_w2s_emit_bpf_ins\"bi 23 69 0 10 32)(call-void
+  \"rt_w2s_emit_bpf_ins\"bi 24 32 0 0 52)(call-void\"rt_w2s_emit_bpf_ins\"bi 25 21 0 8 4294967295)(call-void
+  \"rt_w2s_emit_bpf_ins\"bi 26 32 0 0 48)(call-void\"rt_w2s_emit_bpf_ins\"bi 27 21 5 6 4294967295)(call-void
+  \"rt_w2s_emit_bpf_ins\"bi 28 32 0 0 36)(call-void\"rt_w2s_emit_bpf_ins\"bi 29 21 0 4 0)(call-void
+  \"rt_w2s_emit_bpf_ins\"bi 30 32 0 0 32)(call-void\"rt_w2s_emit_bpf_ins\"bi 31 69 0 1 2)(call-void
+  \"rt_w2s_emit_bpf_ins\"bi 32 69 1 0 4)(call-void\"rt_w2s_emit_bpf_ins\"bi 33 6 0 0 2147418112)(call-void
+  \"rt_w2s_emit_bpf_ins\"bi 34 6 0 0 2147483648)(ret 35)))")
     (parse-s "rt_w2s_iso_mk_pair" ((tag val) (payload val)) (val) nil
-      "(routine \"rt_w2s_iso_mk_pair\" ((tag val) (payload val)) -> (val) (let* ((p i64 (call \"rt_alloc\"
-        32)) (pp ptr (i64->ptr p))) ($x3 pp 0 8296 8 2) (store val pp 16 tag) (store val pp 24 payload)
-        (ret (i64->val (or p 5)))))")
+      "(routine\"rt_w2s_iso_mk_pair\"((tag val)(payload val))->(val)(let*((p i64(call\"rt_alloc\"32))(pp ptr
+  (i64->ptr p)))($x3 pp 0 8296 8 2)(store val pp 16 tag)(store val pp 24 payload)(ret(i64->val(or p 5)))))")
     (parse-s "rt_w2s_iso_mk_err" ((msg val)) (val) nil
-      "(routine \"rt_w2s_iso_mk_err\" ((msg val)) -> (val) (let ((esym val (call \"rt_intern_buf\" (+ (-
-        (val->i64 (data \"rt_d_w2s_err\")) 2) 16) 3))) (tailcall \"rt_w2s_iso_mk_pair\" esym msg)))")
+      "(routine\"rt_w2s_iso_mk_err\"((msg val))->(val)(let((esym val(call\"rt_intern_buf\"(+(-(val->i64(data
+  \"rt_d_w2s_err\"))2)16)3)))(tailcall\"rt_w2s_iso_mk_pair\"esym msg)))")
     (routine "rt_w2s_iso_now_ms" nil i64
       (let*
         ((ts ptr (alloca 16)) (rc i64 (sys clock_gettime 1 (ptr->i64 ts))))
         (if (< rc 0) (ret 0))
         (ret ($x22 (load i64 ts 0) 1000 (sdiv (load i64 ts 8) 1000000)))))
     (parse-s "rt_w2s_iso_write_timed" (($x7 fd buf_in n_in deadline_ms)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_iso_write_timed\" (($x7 fd buf_in n_in deadline_ms)) i64 ($x9 (buf buf_in rem n_in
-        pfd (ptr->i64 (alloca 8)) ts (ptr->i64 (alloca 16))) (while (> rem 0) ($x9 (left_ms (- deadline_ms
-        (call \"rt_w2s_iso_now_ms\"))) (if (<= left_ms 0) (ret -2)) (store i32 (i64->ptr pfd) 0 (trunc i32
-        fd)) (store i16 (i64->ptr pfd) 4 (trunc i16 4)) (store i16 (i64->ptr pfd) 6 (trunc i16 0)) ($x3
-        (i64->ptr ts) 0 (sdiv left_ms 1000) 8 (* (srem left_ms 1000) 1000000)) (let ((prc i64 (sys ppoll
-        pfd 1 ts 0 8))) (if (== prc -4) (continue)) (if (== prc 0) (ret -2)) (if (< prc 0) (ret -1)) ($x9
-        (rev (and (zext i64 (load i16 (i64->ptr pfd) 6)) 65535)) (if (!= (and rev 56) 0) (ret -1)) ($x13
-        (and rev 4) (continue))) ($x8 (chunk (if (> rem 4096) 4096 rem) wrc (sys write fd buf chunk)) (if
-        (or (== wrc -4) (== wrc -11)) (continue)) (if (<= wrc 0) (ret -1)) ($x23 buf wrc) ($x24 rem
-        wrc))))) (ret 0)))")
+      "(routine\"rt_w2s_iso_write_timed\"(($x7 fd buf_in n_in deadline_ms))i64($x9(buf buf_in rem n_in pfd(
+  ptr->i64(alloca 8))ts(ptr->i64(alloca 16)))(while(> rem 0)($x9(left_ms(- deadline_ms(call
+  \"rt_w2s_iso_now_ms\")))($x14(<= left_ms 0)-2)($x51 pfd 0(trunc i32 fd))(store i16(i64->ptr pfd)4(trunc
+  i16 4))(store i16(i64->ptr pfd)6(trunc i16 0))($x3(i64->ptr ts)0(sdiv left_ms 1000)8(*(srem left_ms 1000)
+  1000000))(let((prc i64(sys ppoll pfd 1 ts 0 8)))(if(== prc -4)(continue))($x14(== prc 0)-2)($x14(< prc 0)
+  -1)($x9(rev(and(zext i64(load i16(i64->ptr pfd)6))65535))($x14(!=(and rev 56)0)-1)($x13(and rev 4)(
+  continue)))($x8(chunk(if(> rem 4096)4096 rem)wrc(sys write fd buf chunk))(if(or(== wrc -4)(== wrc -11))(
+  continue))($x14(<= wrc 0)-1)($x23 buf wrc)($x24 rem wrc)))))(ret 0)))")
     (parse-s "rt_w2s_iso_read_timed" (($x7 fd buf_in n_in deadline_ms)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_iso_read_timed\" (($x7 fd buf_in n_in deadline_ms)) i64 ($x9 (buf buf_in rem n_in
-        pfd (ptr->i64 (alloca 8)) ts (ptr->i64 (alloca 16))) (while (> rem 0) ($x9 (left_ms (- deadline_ms
-        (call \"rt_w2s_iso_now_ms\"))) (if (<= left_ms 0) (ret -2)) (store i32 (i64->ptr pfd) 0 (trunc i32
-        fd)) (store i16 (i64->ptr pfd) 4 (trunc i16 1)) (store i16 (i64->ptr pfd) 6 (trunc i16 0)) ($x3
-        (i64->ptr ts) 0 (sdiv left_ms 1000) 8 (* (srem left_ms 1000) 1000000)) (let ((prc i64 (sys ppoll
-        pfd 1 ts 0 8))) (if (== prc -4) (continue)) (if (== prc 0) (ret -2)) (if (< prc 0) (ret -1)) ($x9
-        (rev (and (zext i64 (load i16 (i64->ptr pfd) 6)) 65535)) (if (== (and rev 1) 0) (ret -1))) ($x9
-        (rrc (sys read fd buf rem)) (if (or (== rrc -4) (== rrc -11)) (continue)) (if (<= rrc 0) (ret -1))
-        ($x23 buf rrc) ($x24 rem rrc))))) (ret 0)))")))
+      "(routine\"rt_w2s_iso_read_timed\"(($x7 fd buf_in n_in deadline_ms))i64($x9(buf buf_in rem n_in pfd(
+  ptr->i64(alloca 8))ts(ptr->i64(alloca 16)))(while(> rem 0)($x9(left_ms(- deadline_ms(call
+  \"rt_w2s_iso_now_ms\")))($x14(<= left_ms 0)-2)($x51 pfd 0(trunc i32 fd))(store i16(i64->ptr pfd)4(trunc
+  i16 1))(store i16(i64->ptr pfd)6(trunc i16 0))($x3(i64->ptr ts)0(sdiv left_ms 1000)8(*(srem left_ms 1000)
+  1000000))(let((prc i64(sys ppoll pfd 1 ts 0 8)))(if(== prc -4)(continue))($x14(== prc 0)-2)($x14(< prc 0)
+  -1)($x9(rev(and(zext i64(load i16(i64->ptr pfd)6))65535))($x14(==(and rev 1)0)-1))($x9(rrc(sys read fd buf
+  rem))(if(or(== rrc -4)(== rrc -11))(continue))($x14(<= rrc 0)-1)($x23 buf rrc)($x24 rem rrc)))))(ret 0)))")))
 
 ;; Compact Wave 2 isolate lifecycle routines (part 2).
 (def- xa-air-rt-w2s-iso-g-2 ()
   '(
     (parse-s "rt_w2s_iso_read_exact" (($x7 fd buf_in n_in)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_iso_read_exact\" (($x7 fd buf_in n_in)) i64 ($x9 (buf buf_in rem n_in) (while (>
-        rem 0) ($x9 (rc (sys read fd buf rem)) (if (== rc -4) (continue)) (if (<= rc 0) (ret 0)) ($x23 buf
-        rc) (set! rem (- rem rc)))) (ret 1)))")
+      "(routine\"rt_w2s_iso_read_exact\"(($x7 fd buf_in n_in))i64($x9(buf buf_in rem n_in)(while(> rem 0)(
+  $x9(rc(sys read fd buf rem))(if(== rc -4)(continue))($x14(<= rc 0)0)($x23 buf rc)($x24 rem rc)))(ret 1)))")
     (parse-s "rt_w2s_iso_write_all_chk" (($x7 fd buf_in n_in)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_iso_write_all_chk\" (($x7 fd buf_in n_in)) i64 ($x9 (buf buf_in rem n_in) (while
-        (> rem 0) ($x9 (rc (sys write fd buf rem)) (if (== rc -4) (continue)) (if (<= rc 0) (ret -1))
-        ($x23 buf rc) (set! rem (- rem rc)))) (ret 0)))")
+      "(routine\"rt_w2s_iso_write_all_chk\"(($x7 fd buf_in n_in))i64($x9(buf buf_in rem n_in)(while(> rem 0)
+  ($x9(rc(sys write fd buf rem))(if(== rc -4)(continue))($x14(<= rc 0)-1)($x23 buf rc)($x24 rem rc)))(ret 0)
+  ))")
     (parse-s "rt_w2s_iso_wait_reap" ((pid i64)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_iso_wait_reap\" ((pid i64)) i64 (let ((wst i64 (ptr->i64 (alloca 8)))) (store i64
-        (i64->ptr wst) 0 0) (while (== (sys wait4 pid wst 0 0) -4) (set! pid pid)) (ret (zext i64 (load
-        i32 (i64->ptr wst) 0)))))")
+      "(routine\"rt_w2s_iso_wait_reap\"((pid i64))i64(let((wst i64(ptr->i64(alloca 8))))($x45 wst 0 0)(while
+  (==(sys wait4 pid wst 0 0)-4)(set! pid pid))(ret($x29(i64->ptr wst)0))))")
     (parse-s "rt_w2s_iso_reap_err" ((pid i64)) (val) nil
-      "(routine \"rt_w2s_iso_reap_err\" ((pid i64)) -> (val) ($x9 (wst (ptr->i64 (alloca 8)) ts (ptr->i64
-        (alloca 16)) tries 10 status 0 got 0) (while (> tries 0) (store i64 (i64->ptr wst) 0 0) ($x9 (wrc
-        (sys wait4 pid wst 1 0)) (if (== wrc -4) (continue)) ($x11 (> wrc 0) ($x10 status (zext i64 (load
-        i32 (i64->ptr wst) 0)) got 1) (break)) ($x11 (< wrc 0) (set! got 1) (break))) ($x24 tries 1) ($x11
-        (> tries 0) ($x3 (i64->ptr ts) 0 0 8 5000000) (sys-void nanosleep ts 0))) ($x11 (== got 0)
-        (sys-void kill pid 9) (set! status (call \"rt_w2s_iso_wait_reap\" pid))) (let ((sig i64 (and status
-        127))) ($x16 (== sig 31) \"rt_w2s_iso_mk_err\" (data \"rt_d_w2s_iso_seccomp\")) ($x16 (== sig 24)
-        \"rt_w2s_iso_mk_err\" (data \"rt_d_w2s_iso_xcpu\")) ($x16 (== sig 11) \"rt_w2s_iso_mk_err\" (data
-        \"rt_d_w2s_iso_segv\")) (tailcall \"rt_w2s_iso_mk_err\" (data \"rt_d_w2s_iso_term\")))))")
+      "(routine\"rt_w2s_iso_reap_err\"((pid i64))->(val)($x9(wst(ptr->i64(alloca 8))ts(ptr->i64(alloca 16))
+  tries 10 status 0 got 0)(while(> tries 0)($x45 wst 0 0)($x9(wrc(sys wait4 pid wst 1 0))(if(== wrc -4)(
+  continue))($x11(> wrc 0)($x10 status($x29(i64->ptr wst)0)got 1)(break))($x11(< wrc 0)(set! got 1)(break)))
+  ($x24 tries 1)($x11(> tries 0)($x3(i64->ptr ts)0 0 8 5000000)(sys-void nanosleep ts 0)))($x11(== got 0)(
+  sys-void kill pid 9)(set! status(call\"rt_w2s_iso_wait_reap\"pid)))(let((sig i64(and status 127)))($x16(==
+  sig 31)\"rt_w2s_iso_mk_err\"(data\"rt_d_w2s_iso_seccomp\"))($x16(== sig 24)\"rt_w2s_iso_mk_err\"(data
+  \"rt_d_w2s_iso_xcpu\"))($x16(== sig 11)\"rt_w2s_iso_mk_err\"(data\"rt_d_w2s_iso_segv\"))(tailcall
+  \"rt_w2s_iso_mk_err\"(data\"rt_d_w2s_iso_term\")))))")
     (routine "rt_w2s_iso_move_fd_ge2" ((fd_in i64))
       i64
       ($x14 (>= fd_in 2) fd_in)
@@ -617,62 +576,53 @@
 (def- xa-air-rt-w2s-iso-g-4 ()
   '(
     (parse-s "rt_w2s_iso_set_rlimit" (($x7 res lim_in)) nil (attrs noguard)
-      "(routine \"rt_w2s_iso_set_rlimit\" (($x7 res lim_in)) -> () (attrs noguard) (let*
-      ((rl ptr (alloca 16)) ($x2 rl_i (ptr->i64 rl) lim lim_in))
-      ($x13 (sys prlimit64 0 res 0 rl_i) ($x9 (hmax (load i64 rl 8)) ($x15 (u< hmax lim) lim hmax)))
-      ($x3 rl 0 lim 8 lim) (if (< (sys prlimit64 0 res rl_i 0) 0) (sys-void exit_group 125))))")
+      "(routine\"rt_w2s_iso_set_rlimit\"(($x7 res lim_in))->()(attrs noguard)(let*((rl ptr(alloca 16))($x2
+  rl_i(ptr->i64 rl)lim lim_in))($x13(sys prlimit64 0 res 0 rl_i)($x9(hmax(load i64 rl 8))($x15(u< hmax lim)
+  lim hmax)))($x3 rl 0 lim 8 lim)(if(<(sys prlimit64 0 res rl_i 0)0)(sys-void exit_group 125))))")
     (routine "rt_w2s_iso_prctl" (($x7 opt a2))
       ->
       nil
       (attrs noguard)
       (if (< (sys prctl opt a2 0 0 0) 0) (sys-void exit_group 124)))
     (parse-s "rt_sandbox_worker_main" nil nil (attrs noreturn)
-      "(routine \"rt_sandbox_worker_main\" nil -> nil (attrs noreturn) (call-void \"rt_w2s_iso_set_rlimit\" 4
-        0) (call-void \"rt_w2s_iso_set_rlimit\" 1 0) (call-void \"rt_w2s_iso_set_rlimit\" 6 0) (call-void
-        \"rt_w2s_iso_set_rlimit\" 7 4) (call-void \"rt_w2s_iso_set_rlimit\" 0 60) (call-void
-        \"rt_w2s_iso_set_rlimit\" 9 536870912) (call-void \"rt_w2s_iso_prctl\" 1 9) (call-void
-        \"rt_w2s_iso_prctl\" 4 0) (call-void \"rt_w2s_iso_prctl\" 38 1) (let* ((bpf_buf ptr (alloca 512))
-        (n_insns i64 (call \"rt_build_seccomp_bpf\" bpf_buf (arch-id))) (prog ptr (alloca 16))) (store i16
-        prog 0 (trunc i16 n_insns)) (store i64 prog 8 (ptr->i64 bpf_buf)) ($x12 (sys seccomp 1 0 (ptr->i64
-        prog)) (sys-void exit_group 123))) (let ((ipc_buf i64 (sys mmap 0 4198400 3 34 -1 0))) (if (or (<=
-        ipc_buf 0) (u> ipc_buf -4096)) (sys-void exit_group 1)) ($x13 (call \"rt_w2s_iso_read_exact\" 0 (+
-        ipc_buf 20) 4) (sys-void exit_group 1)) ($x9 (req_len ($x29 (i64->ptr (+ ipc_buf 20)) 0)) (if (or
-        (< req_len 1) (u> req_len 4194304)) (sys-void exit_group 1)) ($x13 (call \"rt_w2s_iso_read_exact\" 0
-        (+ ipc_buf 24) req_len) (sys-void exit_group 1)) (let* ((ok_i i64 (ptr->i64 (alloca 8))) (req val
-        (call \"rt_w2s_iso_decode_from\" (+ ipc_buf 24) req_len ok_i))) ($x13 ($x6 ok_i 0) (sys-void
-        exit_group 1)) (let ((rw i64 (val->i64 req))) (if (!= (and rw 7) 5) (sys-void exit_group 1)) (let
-        ((rp ptr (i64->ptr (- rw 5)))) (if (or (!= (and (load i64 rp 0) 248) 104) (!= (load i64 rp 8) 5))
-        (sys-void exit_group 1)) (let* ((forms val (load val rp 16)) (fn_name val (load val rp 24))
-        (fn_args val (load val rp 32)) (mem_v val (load val rp 40)) (mem_v_orig val mem_v) (steps_v val
-        (load val rp 48)) (rep val (nil)) (parse_err i64 0)) (if (== (and (val->i64 forms) 7) 2) (let ((fo
-        ptr (i64->ptr (- (val->i64 forms) 2))) ($x2 mw (val->i64 mem_v) sw (val->i64 steps_v))) (if (or
-        (u> (load i64 fo 8) 1048576) (!= (and mw 7) 0) (!= (and sw 7) 0)) (sys-void exit_group 1)) ($x9
-        (mb (sar mw 3) ms (sar sw 3)) (if (or (< mb 1) (> mb 67108864) (< ms 1) (> ms 1000000000))
-        (sys-void exit_group 1)) (let ((pav ptr (alloca 8)) ($x2 tc (tc-load base) cur_hp (hp-get) cur_hl
-        (hl-get))) (store i64 (i64->ptr (+ tc 408)) 0 cur_hp) (store i64 (i64->ptr (+ tc 368)) 0 cur_hl)
-        (store i64 (i64->ptr (+ tc 416)) 0 0) (store i64 (i64->ptr (+ tc 424)) 0 0) ($x9 (end_mb (+ cur_hp
-        mb)) (if (and (u>= end_mb cur_hp) (u< end_mb cur_hl)) (hl-set end_mb))) (store val pav 0 forms)
-        (let ((pres val (call-rt \"rt_jit_invoke_tramp\" (sym-addr \"rt_parse_lisp\") 1 (ptr->i64 pav) 2 ms mb
-        0)) (orig_hl i64 (load i64 (i64->ptr (+ tc 368)) 0))) (if (!= orig_hl 0) (hl-set orig_hl)) (let*
-        ((prp ptr (i64->ptr (- (val->i64 pres) 5))) (ptag val (load val prp 16)) (pval val (load val prp
-        24)) (ok_sym val (call \"rt_intern_buf\" (+ (- (val->i64 (data \"rt_d_w2s_ok\")) 2) 16) 2))) (if (==
-        (val->i64 ptag) (val->i64 ok_sym)) ($x8 (rem_ms (load i64 (i64->ptr (+ tc 328)) 0) rem_m (load i64
-        (i64->ptr (+ tc 336)) 0) sbhp (load i64 (i64->ptr (+ tc 408)) 0) oom_f ($x6 (+ tc 424) 0) cur_hp2
-        (hp-get) cur_used (if (u> cur_hp2 sbhp) (- cur_hp2 sbhp) 0) rem_mb ($x12 oom_f 0 (- rem_m
-        cur_used))) (if (<= rem_mb 0) (progn ($x10 rep (call \"rt_w2s_iso_mk_err\" (data
-        \"rt_d_w2s_msg_sb_mem\")) parse_err 1)) (if (<= rem_ms 0) (progn ($x10 rep (call \"rt_w2s_iso_mk_err\"
-        (data \"rt_d_w2s_msg_sb_fuel\")) parse_err 1)) (progn ($x10 mem_v (fix-word (shl rem_mb 3)) steps_v
-        (fix-word (shl rem_ms 3)) forms pval))))) (progn ($x10 rep pres parse_err 1))))))))) ($x13
-        parse_err (let ((sba ptr (alloca 48))) (storex val sba 0 8 0 forms) (storex val sba 1 8 0 fn_name)
-        (storex val sba 2 8 0 fn_args) (storex val sba 3 8 0 (data \"rt_d_w2s_iso_none\")) (storex val sba 4
-        8 0 mem_v) (storex val sba 5 8 0 steps_v) (set! rep (call \"rt_w2s_sb_common\" 6 sba 0)))) ($x8
-        (mw_o (val->i64 mem_v_orig) mb_o ($x13 (and mw_o 7) (sar mw_o 3) 4194304) rep_cap (if (< mb_o
-        4096) 4096 (if (> mb_o 4194304) 4194304 mb_o)) rep_len (call \"rt_w2s_iso_encode_into\" rep (+
-        ipc_buf 24) rep_cap)) (if (or (<= rep_len 0) (u> rep_len rep_cap)) (let ((er val (call
-        \"rt_w2s_iso_mk_err\" (data \"rt_d_w2s_iso_rep_big\")))) (set! rep_len (call \"rt_w2s_iso_encode_into\"
-        er (+ ipc_buf 24) 4096)) (if (or (<= rep_len 0) (u> rep_len 4096)) (sys-void exit_group 1))))
-        (store i32 (i64->ptr (+ ipc_buf 20)) 0 (trunc i32 rep_len)) (call-void \"rt_w2s_iso_write_all_chk\"
-        1 (+ ipc_buf 20) (+ rep_len 4)) (sys-void exit_group 0) (ret)))))))))")))
+      "(routine\"rt_sandbox_worker_main\"nil -> nil(attrs noreturn)(call-void\"rt_w2s_iso_set_rlimit\"4 0)(
+  call-void\"rt_w2s_iso_set_rlimit\"1 0)(call-void\"rt_w2s_iso_set_rlimit\"6 0)(call-void
+  \"rt_w2s_iso_set_rlimit\"7 4)(call-void\"rt_w2s_iso_set_rlimit\"0 60)(call-void\"rt_w2s_iso_set_rlimit\"9
+  536870912)(call-void\"rt_w2s_iso_prctl\"1 9)(call-void\"rt_w2s_iso_prctl\"4 0)(call-void
+  \"rt_w2s_iso_prctl\"38 1)(let*((bpf_buf ptr(alloca 512))(n_insns i64(call\"rt_build_seccomp_bpf\"bpf_buf(
+  arch-id)))(prog ptr(alloca 16)))(store i16 prog 0(trunc i16 n_insns))(store i64 prog 8(ptr->i64 bpf_buf))(
+  $x12(sys seccomp 1 0(ptr->i64 prog))(sys-void exit_group 123)))(let((ipc_buf i64(sys mmap 0 4198400 3 34
+  -1 0)))(if(or(<= ipc_buf 0)(u> ipc_buf -4096))(sys-void exit_group 1))($x13(call\"rt_w2s_iso_read_exact\"0
+  (+ ipc_buf 20)4)(sys-void exit_group 1))($x9(req_len($x29(i64->ptr(+ ipc_buf 20))0))(if(or(< req_len 1)(u>
+  req_len 4194304))(sys-void exit_group 1))($x13(call\"rt_w2s_iso_read_exact\"0(+ ipc_buf 24)req_len)(
+  sys-void exit_group 1))(let*((ok_i i64(ptr->i64(alloca 8)))(req val(call\"rt_w2s_iso_decode_from\"(+
+  ipc_buf 24)req_len ok_i)))($x13($x6 ok_i 0)(sys-void exit_group 1))(let((rw i64(val->i64 req)))(if(!=(and
+  rw 7)5)(sys-void exit_group 1))(let((rp ptr(i64->ptr(- rw 5))))(if(or(!=(and(load i64 rp 0)248)104)(!=(
+  load i64 rp 8)5))(sys-void exit_group 1))(let*((forms val(load val rp 16))(fn_name val(load val rp 24))(
+  fn_args val(load val rp 32))(mem_v val(load val rp 40))(mem_v_orig val mem_v)(steps_v val(load val rp 48))
+  (rep val(nil))(parse_err i64 0))(if(==(and(val->i64 forms)7)2)(let((fo ptr(i64->ptr(-(val->i64 forms)2)))(
+  $x2 mw(val->i64 mem_v)sw(val->i64 steps_v)))(if(or(u>(load i64 fo 8)1048576)(!=(and mw 7)0)(!=(and sw 7)0)
+  )(sys-void exit_group 1))($x9(mb(sar mw 3)ms(sar sw 3))(if(or(< mb 1)(> mb 67108864)(< ms 1)(> ms
+  1000000000))(sys-void exit_group 1))(let((pav ptr(alloca 8))($x2 tc(tc-load base)cur_hp(hp-get)cur_hl(
+  hl-get)))($x45(+ tc 408)0 cur_hp)($x45(+ tc 368)0 cur_hl)($x45(+ tc 416)0 0)($x45(+ tc 424)0 0)($x9(end_mb
+  (+ cur_hp mb))(if(and(u>= end_mb cur_hp)(u< end_mb cur_hl))(hl-set end_mb)))(store val pav 0 forms)(let((
+  pres val(call-rt\"rt_jit_invoke_tramp\"(sym-addr\"rt_parse_lisp\")1(ptr->i64 pav)2 ms mb 0))(orig_hl i64(
+  $x6(+ tc 368)0)))(if(!= orig_hl 0)(hl-set orig_hl))(let*((prp ptr(i64->ptr(-(val->i64 pres)5)))(ptag val(
+  load val prp 16))(pval val(load val prp 24))(ok_sym val(call\"rt_intern_buf\"(+(-(val->i64(data
+  \"rt_d_w2s_ok\"))2)16)2)))(if(==(val->i64 ptag)(val->i64 ok_sym))($x8(rem_ms($x6(+ tc 328)0)rem_m($x6(+ tc
+  336)0)sbhp($x6(+ tc 408)0)oom_f($x6(+ tc 424)0)cur_hp2(hp-get)cur_used(if(u> cur_hp2 sbhp)(- cur_hp2 sbhp)
+  0)rem_mb($x12 oom_f 0(- rem_m cur_used)))(if(<= rem_mb 0)(progn($x10 rep(call\"rt_w2s_iso_mk_err\"(data
+  \"rt_d_w2s_msg_sb_mem\"))parse_err 1))(if(<= rem_ms 0)(progn($x10 rep(call\"rt_w2s_iso_mk_err\"(data
+  \"rt_d_w2s_msg_sb_fuel\"))parse_err 1))(progn($x10 mem_v(fix-word(shl rem_mb 3))steps_v(fix-word(shl
+  rem_ms 3))forms pval)))))(progn($x10 rep pres parse_err 1)))))))))($x13 parse_err(let((sba ptr(alloca 48))
+  )(storex val sba 0 8 0 forms)(storex val sba 1 8 0 fn_name)(storex val sba 2 8 0 fn_args)(storex val sba 3
+  8 0(data\"rt_d_w2s_iso_none\"))(storex val sba 4 8 0 mem_v)(storex val sba 5 8 0 steps_v)(set! rep(call
+  \"rt_w2s_sb_common\"6 sba 0))))($x8(mw_o(val->i64 mem_v_orig)mb_o($x13(and mw_o 7)(sar mw_o 3)4194304)
+  rep_cap(if(< mb_o 4096)4096(if(> mb_o 4194304)4194304 mb_o))rep_len(call\"rt_w2s_iso_encode_into\"rep(+
+  ipc_buf 24)rep_cap))(if(or(<= rep_len 0)(u> rep_len rep_cap))(let((er val(call\"rt_w2s_iso_mk_err\"(data
+  \"rt_d_w2s_iso_rep_big\"))))(set! rep_len(call\"rt_w2s_iso_encode_into\"er(+ ipc_buf 24)4096))(if(or(<=
+  rep_len 0)(u> rep_len 4096))(sys-void exit_group 1))))($x51(+ ipc_buf 20)0(trunc i32 rep_len))(call-void
+  \"rt_w2s_iso_write_all_chk\"1(+ ipc_buf 20)(+ rep_len 4))(sys-void exit_group 0)(ret)))))))))")))
 
 ;; Compact Wave 2 sandbox JIT helper routines (part 1).
 (def- xa-air-rt-w2s-jit-g-1 ()
@@ -681,128 +631,111 @@
       i64
       (let ((n i64 0)) (while (!= (zext i64 (load i8 (i64->ptr p) n)) 0) (set! n (+ n 1))) (ret n)))
     (parse-s "rt_w2s_cstr_eq" (($x7 a b)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_cstr_eq\" (($x7 a b)) i64 (let ((i i64 0)) (while (== 1 1) (let ((ca i64 (zext i64
-        (load i8 (i64->ptr a) i))) (cb i64 (zext i64 (load i8 (i64->ptr b) i)))) (if (!= ca cb) (ret 0))
-        (if (== ca 0) (ret 1)) (set! i (+ i 1)))) (ret 0)))")
+      "(routine\"rt_w2s_cstr_eq\"(($x7 a b))i64(let((i i64 0))(while(== 1 1)(let((ca i64($x5(i64->ptr a)i))(
+  cb i64($x5(i64->ptr b)i)))($x14(!= ca cb)0)($x14(== ca 0)1)($x23 i 1)))(ret 0)))")
     (parse-s "rt_w2s_str_has_nul" ((s val)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_str_has_nul\" ((s val)) i64 ($x8 (obj (- (val->i64 s) 2) slen (load i64 (i64->ptr
-        obj) 8) i 0) (while (< i slen) ($x13 ($x5 (i64->ptr (+ obj 16)) i) (ret 1)) (set! i (+ i 1))) (ret
-        0)))")
+      "(routine\"rt_w2s_str_has_nul\"((s val))i64($x8(obj(-(val->i64 s)2)slen($x6 obj 8)i 0)(while(< i slen)
+  ($x13($x5(i64->ptr(+ obj 16))i)(ret 1))($x23 i 1))(ret 0)))")
     (parse-s "rt_w2s_check_no_nul" ((s val)) nil (attrs noguard)
-      "(routine \"rt_w2s_check_no_nul\" ((s val)) -> nil (attrs noguard) (let ((w i64 (val->i64 s))) (if
-        (!= (and w 7) 2) (progn (call-void \"rt_err_not_str\") (ret))) ($x12 (call \"rt_w2s_str_has_nul\" s)
-        (progn (call-void \"rt_w1s_io_err\") (ret)))))")
+      "(routine\"rt_w2s_check_no_nul\"((s val))-> nil(attrs noguard)(let((w i64(val->i64 s)))(if(!=(and w 7)
+  2)(progn(call-void\"rt_err_not_str\")(ret)))($x12(call\"rt_w2s_str_has_nul\"s)(progn(call-void
+  \"rt_w1s_io_err\")(ret)))))")
     (parse-s "rt_w2s_str_from_buf" (($x7 buf n)) (val) nil
-      "(routine \"rt_w2s_str_from_buf\" (($x7 buf n)) -> (val) (if (<= n 0) (ret (data \"rt_d_empty\"))) (let
-        ((out val (call \"rt_str_alloc\" n))) (memcpy (i64->ptr (+ (- (val->i64 out) 2) 16)) (i64->ptr buf)
-        n) (ret out)))")
+      "(routine\"rt_w2s_str_from_buf\"(($x7 buf n))->(val)($x14(<= n 0)(data\"rt_d_empty\"))(let((out val(
+  call\"rt_str_alloc\"n)))(memcpy(i64->ptr(+(-(val->i64 out)2)16))(i64->ptr buf)n)(ret out)))")
     (routine "rt_w2s_str_from_cstr" ((p i64))
       ->
       (val)
       ($x9 (n (call "rt_w2s_cstr_len" p)) (tailcall "rt_w2s_str_from_buf" p n)))
     (parse-s "rt_find_export" (($x7 tbl name_cstr)) (val) (attrs noguard)
-      "(routine \"rt_find_export\" (($x7 tbl name_cstr)) val (let ((cur ptr (i64->ptr tbl)) (name_p ptr
-        (i64->ptr name_cstr))) (if (== tbl 0) (ret (i64->val 0))) ($x13 (load i64 cur 0) (ret (i64->val
-        0))) ($x9 (first ($x5 name_p 0)) (while (== 1 1) ($x9 (nm (load i64 cur 0)) (if (== nm 0) (ret
-        (i64->val 0))) (let ((nm_p ptr (i64->ptr nm))) (if (== first ($x5 nm_p 0)) (let ((i i64 1)) ($x14
-        (== first 0) (i64->val (+ (load i64 cur 8) 4))) (while (== 1 1) ($x9 (ch ($x5 nm_p i)) (if (!= ch
-        ($x5 name_p i)) (break)) ($x14 (== ch 0) (i64->val (+ (load i64 cur 8) 4))) (set! i (+ i 1)))))))
-        (set! cur (i64->ptr (+ (ptr->i64 cur) 24)))))) (ret (i64->val 0))))")
+      "(routine\"rt_find_export\"(($x7 tbl name_cstr))val(let((cur ptr(i64->ptr tbl))(name_p ptr(i64->ptr
+  name_cstr)))($x14(== tbl 0)(i64->val 0))($x13(load i64 cur 0)(ret(i64->val 0)))($x9(first($x5 name_p 0))(
+  while(== 1 1)($x9(nm(load i64 cur 0))($x14(== nm 0)(i64->val 0))(let((nm_p ptr(i64->ptr nm)))(if(== first(
+  $x5 nm_p 0))(let((i i64 1))($x14(== first 0)(i64->val(+(load i64 cur 8)4)))(while(== 1 1)($x9(ch($x5 nm_p
+  i))(if(!= ch($x5 name_p i))(break))($x14(== ch 0)(i64->val(+(load i64 cur 8)4)))($x23 i 1))))))(set! cur(
+  i64->ptr(+(ptr->i64 cur)24))))))(ret(i64->val 0))))")
     (routine "rt_w2s_jit_cache_cells" nil i64 (ret (+ (- (val->i64 (data "rt_d_w2s_jit_cache")) 2) 16)))
     (parse-s "rt_w2s_host_export_cached" (($x7 cell name_cstr)) (val) (attrs noguard)
-      "(routine \"rt_w2s_host_export_cached\" (($x7 cell name_cstr)) val ($x8 (slot (+ (call
-        \"rt_w2s_jit_cache_cells\") cell) c (load-acq i64 (i64->ptr slot) 0)) (if (!= c 0) (ret (i64->val
-        c))) (let ((clo val (call \"rt_find_export\" (sym-addr \"xa_exports_table\") name_cstr))) ($x12
-        (val->i64 clo) (store-rel i64 (i64->ptr slot) 0 (val->i64 clo))) (ret clo))))")
+      "(routine\"rt_w2s_host_export_cached\"(($x7 cell name_cstr))val($x8(slot(+(call
+  \"rt_w2s_jit_cache_cells\")cell)c(load-acq i64(i64->ptr slot)0))($x14(!= c 0)(i64->val c))(let((clo val(
+  call\"rt_find_export\"(sym-addr\"xa_exports_table\")name_cstr)))($x12(val->i64 clo)($x48 slot 0(val->i64
+  clo)))(ret clo))))")
     (parse-s "rt_jit_lookup_sym" (($x7 symtab name_cstr)) (i64) (attrs noguard)
-      "(routine \"rt_jit_lookup_sym\" (($x7 symtab name_cstr)) i64 ($x9 (cur symtab) (while (!= cur 0) ($x9
-        (nm (load i64 (i64->ptr cur) 0)) (if (== nm 0) (ret 0)) ($x12 (call \"rt_w2s_cstr_eq\" nm name_cstr)
-        (ret (load i64 (i64->ptr cur) 8))) (set! cur (+ cur 16)))) (ret 0)))")
+      "(routine\"rt_jit_lookup_sym\"(($x7 symtab name_cstr))i64($x9(cur symtab)(while(!= cur 0)($x9(nm($x6
+  cur 0))($x14(== nm 0)0)($x12(call\"rt_w2s_cstr_eq\"nm name_cstr)(ret($x6 cur 8)))($x23 cur 16)))(ret 0)))")
     (parse-s "rt_build_jit_symalist" nil (val) nil
-      "(routine \"rt_build_jit_symalist\" nil -> (val) (impl (static ($x8 (slot (call
-        \"rt_w2s_jit_cache_cells\") c (load-acq i64 (i64->ptr slot) 0)) (if (!= c 0) (ret (i64->val c)))
-        ($x16 (== (tc-load sandbox) 2) \"rt_w2s_symalist_heap\") ($x9 (p (call \"rt_w2s_symalist_perm\"))
-        ($x16 (== p 0) \"rt_w2s_symalist_heap\") (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr slot) 0 0 p)
-        (if ok (ret (i64->val p))) (ret (i64->val old)))))) (portable (tailcall \"rt_w2s_symalist_heap\"))))")
+      "(routine\"rt_build_jit_symalist\"nil ->(val)(impl(static($x8(slot(call\"rt_w2s_jit_cache_cells\")c(
+  load-acq i64(i64->ptr slot)0))($x14(!= c 0)(i64->val c))($x16(==(tc-load sandbox)2)
+  \"rt_w2s_symalist_heap\")($x9(p(call\"rt_w2s_symalist_perm\"))($x16(== p 0)\"rt_w2s_symalist_heap\")(
+  let-mv((old i64)(ok b1))(cas i64(i64->ptr slot)0 0 p)($x14 ok(i64->val p))(ret(i64->val old))))))(portable
+  (tailcall\"rt_w2s_symalist_heap\"))))")
     (parse-s "rt_w2s_symalist_perm" nil (i64) (attrs noguard)
-      "(routine \"rt_w2s_symalist_perm\" nil i64 ($x9 (cur (sym-addr \"rt_jit_symtab\") total 0) (while (!=
-        (load i64 (i64->ptr cur) 0) 0) ($x9 (n (call \"rt_w2s_cstr_len\" (load i64 (i64->ptr cur) 0))) (if
-        (u> (- n 1) 67108863) (ret 0)) ($x23 total (+ (and (+ n 24) -8) 48))) (set! cur (+ cur 16))) (if
-        (== total 0) (ret 7)) ($x9 (p (call \"rt_perm_alloc_try\" total) acc 7) (if (== p 0) (ret 0)) (set!
-        cur (sym-addr \"rt_jit_symtab\")) (while (!= (load i64 (i64->ptr cur) 0) 0) (let* (($x2 nm (load i64
-        (i64->ptr cur) 0) n (call \"rt_w2s_cstr_len\" nm) sbytes (and (+ n 24) -8)) (sp ptr (i64->ptr p))
-        (pair i64 (+ p sbytes)) (pp ptr (i64->ptr pair))) ($x3 sp 0 ($x28 sbytes 8 16) 8 n (- sbytes 8) 0)
-        (memcpy (i64->ptr (+ p 16)) (i64->ptr nm) n) ($x3 pp 0 6152 8 (or p 2) 16 (shl (load i64 (i64->ptr
-        cur) 8) 3) 24 6152 32 (or pair 1) 40 acc) ($x10 acc (or (+ pair 24) 1) p (+ pair 48))) (set! cur
-        (+ cur 16))) (ret acc))))")))
+      "(routine\"rt_w2s_symalist_perm\"nil i64($x9(cur(sym-addr\"rt_jit_symtab\")total 0)(while(!=($x6 cur 0
+  )0)($x9(n(call\"rt_w2s_cstr_len\"($x6 cur 0)))($x14(u>(- n 1)67108863)0)($x23 total(+(and(+ n 24)-8)48)))(
+  $x23 cur 16))($x14(== total 0)7)($x9(p(call\"rt_perm_alloc_try\"total)acc 7)($x14(== p 0)0)(set! cur(
+  sym-addr\"rt_jit_symtab\"))(while(!=($x6 cur 0)0)(let*(($x2 nm($x6 cur 0)n(call\"rt_w2s_cstr_len\"nm)
+  sbytes(and(+ n 24)-8))(sp ptr(i64->ptr p))(pair i64(+ p sbytes))(pp ptr(i64->ptr pair)))($x3 sp 0($x28
+  sbytes 8 16)8 n(- sbytes 8)0)(memcpy(i64->ptr(+ p 16))(i64->ptr nm)n)($x3 pp 0 6152 8(or p 2)16(shl($x6
+  cur 8)3)24 6152 32(or pair 1)40 acc)($x10 acc(or(+ pair 24)1)p(+ pair 48)))($x23 cur 16))(ret acc))))")))
 
 ;; Compact Wave 2 sandbox JIT helper routines (part 2).
 (def- xa-air-rt-w2s-jit-g-2 ()
   '(
     (parse-s "rt_w2s_symalist_heap" nil (val) nil
-      "(routine \"rt_w2s_symalist_heap\" () -> (val) (let ((acc val (nil)) (cur i64 (sym-addr \"rt_jit_symtab\")))
-      (while (== 1 1) ($x9 (nm (load i64 (i64->ptr cur) 0)) (if (== nm 0) (ret acc)) (let*
-      ((addr val (fix-word (shl (load i64 (i64->ptr cur) 8) 3)))
-      ($x2 n (call \"rt_w2s_cstr_len\" nm) sbytes (and (+ n 24) -8) hp (hp-get) next ($x40 hp sbytes 48))) (if
-      (and (u<= (- n 1) 67108863) (u<= next (hl-get))) (let*
-      ((sp ptr (i64->ptr hp)) (pair i64 (+ hp sbytes)) (pp ptr (i64->ptr pair))) (hp-set next)
-      ($x3 sp 0 ($x28 sbytes 8 16) 8 n (- sbytes 8) 0) (memcpy (i64->ptr (+ hp 16)) (i64->ptr nm) n)
-      (store i64 pp 0 6152) (store val pp 8 (i64->val (or hp 2))) (store val pp 16 addr) (store i64 pp 24 6152)
-      (store val pp 32 (i64->val (or pair 1))) (store val pp 40 acc) (set! acc (i64->val (or (+ pair 24) 1))))
-      (let* ((s val (call \"rt_w2s_str_from_buf\" nm n)) (entry val (call \"rt_b_cons\" s addr)))
-      (set! acc (call \"rt_b_cons\" entry acc))))) (set! cur (+ cur 16)))) (ret acc)))")
+      "(routine\"rt_w2s_symalist_heap\"()->(val)(let((acc val(nil))(cur i64(sym-addr\"rt_jit_symtab\")))(
+  while(== 1 1)($x9(nm($x6 cur 0))($x14(== nm 0)acc)(let*((addr val(fix-word(shl($x6 cur 8)3)))($x2 n(call
+  \"rt_w2s_cstr_len\"nm)sbytes(and(+ n 24)-8)hp(hp-get)next($x40 hp sbytes 48)))(if(and(u<=(- n 1)67108863)(
+  u<= next(hl-get)))(let*((sp ptr(i64->ptr hp))(pair i64(+ hp sbytes))(pp ptr(i64->ptr pair)))(hp-set next)(
+  $x3 sp 0($x28 sbytes 8 16)8 n(- sbytes 8)0)(memcpy(i64->ptr(+ hp 16))(i64->ptr nm)n)(store i64 pp 0 6152)(
+  store val pp 8(i64->val(or hp 2)))(store val pp 16 addr)(store i64 pp 24 6152)(store val pp 32(i64->val(or
+  pair 1)))(store val pp 40 acc)(set! acc(i64->val(or(+ pair 24)1))))(let*((s val(call
+  \"rt_w2s_str_from_buf\"nm n))(entry val(call\"rt_b_cons\"s addr)))(set! acc(call\"rt_b_cons\"entry acc))))
+  )($x23 cur 16)))(ret acc)))")
     (routine "rt_apply_list" ((clo val) (args val))
       ->
       (val)
       (if (!= (and (val->i64 clo) 7) 4) (progn (call-void "rt_err_notfn") (ret (nil))))
       (tailcall "rt_w1s_apply" clo args 0 0 0))
     (parse-s "rt_w2s_unpack_chunks" ((dst_start i64) (chunks val) (dst_end i64)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_unpack_chunks\" ((dst_start i64) (chunks val) (dst_end i64)) i64 ($x9 (p dst_start
-        cur (val->i64 chunks)) (while (== (and cur 7) 1) ($x9 (el (load i64 (i64->ptr (- cur 1)) 8)) (set!
-        cur (load i64 (i64->ptr (- cur 1)) 16)) ($x13 (and el 7) (let ((v i64 (sar el 3))) (if (< v 0)
-        (let ((zc i64 (- 0 v))) (if (u> zc (- dst_end p)) (ret -1)) (set! p (+ p zc))) (let ((cnt i64 (shr
-        v 56))) (if (or (u> cnt 7) (u> cnt (- dst_end p))) (ret -1)) ($x8 (wide (and cnt 4) mid (and cnt
-        2) tail (+ wide mid)) ($x12 wide (store i32 (i64->ptr p) 0 (trunc i32 v))) (if (!= mid 0) (store
-        i16 (i64->ptr (+ p wide)) 0 (trunc i16 (shr v (shl wide 3))))) ($x12 (and cnt 1) ($x4 (i64->ptr (+
-        p tail)) 0 (shr v (shl tail 3)))) (set! p (+ p cnt)))))) (if (== (and el 7) 2) (let* ((sobj i64 (-
-        el 2)) (slen i64 (load i64 (i64->ptr sobj) 8))) (if (u> slen (- dst_end p)) (ret -1)) (if (> slen
-        0) (memcpy (i64->ptr p) (i64->ptr (+ sobj 16)) slen)) (set! p (+ p slen))) (ret -1))))) (if (or
-        (!= cur 7) (!= p dst_end)) (ret -1)) (ret 0)))")
+      "(routine\"rt_w2s_unpack_chunks\"((dst_start i64)(chunks val)(dst_end i64))i64($x9(p dst_start cur(
+  val->i64 chunks))(while(==(and cur 7)1)($x9(el($x6(- cur 1)8))(set! cur($x6(- cur 1)16))($x13(and el 7)(
+  let((v i64(sar el 3)))(if(< v 0)(let((zc i64(- 0 v)))($x14(u> zc(- dst_end p))-1)($x23 p zc))(let((cnt i64
+  (shr v 56)))($x14(or(u> cnt 7)(u> cnt(- dst_end p)))-1)($x8(wide(and cnt 4)mid(and cnt 2)tail(+ wide mid))
+  ($x12 wide($x51 p 0(trunc i32 v)))(if(!= mid 0)(store i16(i64->ptr(+ p wide))0(trunc i16(shr v(shl wide 3)
+  ))))($x12(and cnt 1)($x4(i64->ptr(+ p tail))0(shr v(shl tail 3))))($x23 p cnt)))))(if(==(and el 7)2)(let*(
+  (sobj i64(- el 2))(slen i64($x6 sobj 8)))($x14(u> slen(- dst_end p))-1)(if(> slen 0)(memcpy(i64->ptr p)(
+  i64->ptr(+ sobj 16))slen))($x23 p slen))(ret -1)))))($x14(or(!= cur 7)(!= p dst_end))-1)(ret 0)))")
     (parse-s "rt_w2s_install_jit" ((base i64) (pkg val)) (i64 i64 i64 i64) (attrs noguard)
-      "(routine \"rt_w2s_install_jit\" ((base i64) (pkg val)) -> (i64 i64 i64 i64) (attrs noguard) (let
-        ((cur i64 (val->i64 pkg)) (fields ptr (alloca 48)) (i i64 0)) (while (< i 6) (if (!= (and cur 7)
-        1) (ret 0 0 0 0)) (let* ((cell ptr (i64->ptr (- cur 1))) (w i64 (load i64 cell 8))) (if (!= (and w
-        7) 0) (ret 0 0 0 0)) (storex i64 fields i 8 0 (sar w 3)) (set! cur (load i64 cell 16))) (set! i (+
-        i 1))) (if (or (!= (and cur 7) 1) (!= (load i64 (i64->ptr (- cur 1)) 16) 7)) (ret 0 0 0 0)) ($x8
-        (total (load i64 fields 0) code (load i64 fields 8) entry (load i64 fields 16) exports (load i64
-        fields 24) roots_lo (load i64 fields 32) roots_hi (load i64 fields 40) align_mask (if (==
-        (arch-id) 1) 65535 4095) data_lo (+ base code) end (+ base total)) (if (or (<= code 0) (u> code
-        33488896) (u> total 33554344) (u> code total) (!= (and code align_mask) 0) (u>= (- entry base)
-        code) (and (== (arch-id) 1) (!= (and entry 3) 0)) (and (!= exports 0) (or (u< exports data_lo) (u>
-        exports end) (u< (- end exports) 24) (!= (and exports 7) 0))) (and (or (!= roots_lo 0) (!=
-        roots_hi 0)) (or (u< roots_lo data_lo) (u> roots_lo roots_hi) (u> roots_hi end) (!= (and (or
-        roots_lo roots_hi) 7) 0)))) (ret 0 0 0 0)) (impl (darwin (let ((mj i64 ($x6 base 33554344))
-        (chunks val (load val (i64->ptr (- cur 1)) 8))) (if (and (!= mj 0) (u< code 33488896)) (if (!=
-        (sys mmap (+ base code) (- 33488896 code) 3 50 -1 0) (+ base code)) (ret 0 0 0 0))) (call-void
-        \"rt_pal_jit_write_protect\" 1) ($x9 (urc (call \"rt_w2s_unpack_chunks\" base chunks end)) (call-void
-        \"rt_pal_jit_write_protect\" 0) ($x12 urc (ret 0 0 0 0))) (call-void \"rt_pal_jit_icache_invalidate\"
-        base code) ($x13 mj (if (< (sys mprotect base code 5) 0) (ret 0 0 0 0))))) (portable (store i64
-        (i64->ptr base) 33554344 total) (let ((chunks val (load val (i64->ptr (- cur 1)) 8))) ($x12 (call
-        \"rt_w2s_unpack_chunks\" base chunks end) (ret 0 0 0 0))) (icache-flush base code) (if (< (sys
-        mprotect base code 5) 0) (ret 0 0 0 0)))) ($x3 (i64->ptr base) 33554408 roots_lo 33554416
-        roots_hi) (ret entry exports roots_lo roots_hi))))")))
+      "(routine\"rt_w2s_install_jit\"((base i64)(pkg val))->(i64 i64 i64 i64)(attrs noguard)(let((cur i64(
+  val->i64 pkg))(fields ptr(alloca 48))(i i64 0))(while(< i 6)(if(!=(and cur 7)1)(ret 0 0 0 0))(let*((cell
+  ptr(i64->ptr(- cur 1)))(w i64(load i64 cell 8)))(if(!=(and w 7)0)(ret 0 0 0 0))(storex i64 fields i 8 0(
+  sar w 3))(set! cur(load i64 cell 16)))($x23 i 1))(if(or(!=(and cur 7)1)(!=($x6(- cur 1)16)7))(ret 0 0 0 0)
+  )($x8(total(load i64 fields 0)code(load i64 fields 8)entry(load i64 fields 16)exports(load i64 fields 24)
+  roots_lo(load i64 fields 32)roots_hi(load i64 fields 40)align_mask(if(==(arch-id)1)65535 4095)data_lo(+
+  base code)end(+ base total))(if(or(<= code 0)(u> code 33488896)(u> total 33554344)(u> code total)(!=(and
+  code align_mask)0)(u>=(- entry base)code)(and(==(arch-id)1)(!=(and entry 3)0))(and(!= exports 0)(or(u<
+  exports data_lo)(u> exports end)(u<(- end exports)24)(!=(and exports 7)0)))(and(or(!= roots_lo 0)(!=
+  roots_hi 0))(or(u< roots_lo data_lo)(u> roots_lo roots_hi)(u> roots_hi end)(!=(and(or roots_lo roots_hi)7)
+  0))))(ret 0 0 0 0))(impl(darwin(let((mj i64($x6 base 33554344))(chunks val(load val(i64->ptr(- cur 1))8)))
+  (if(and(!= mj 0)(u< code 33488896))(if(!=(sys mmap(+ base code)(- 33488896 code)3 50 -1 0)(+ base code))(
+  ret 0 0 0 0)))(call-void\"rt_pal_jit_write_protect\"1)($x9(urc(call\"rt_w2s_unpack_chunks\"base chunks end
+  ))(call-void\"rt_pal_jit_write_protect\"0)($x12 urc(ret 0 0 0 0)))(call-void
+  \"rt_pal_jit_icache_invalidate\"base code)($x13 mj(if(<(sys mprotect base code 5)0)(ret 0 0 0 0)))))(
+  portable($x45 base 33554344 total)(let((chunks val(load val(i64->ptr(- cur 1))8)))($x12(call
+  \"rt_w2s_unpack_chunks\"base chunks end)(ret 0 0 0 0)))(icache-flush base code)(if(<(sys mprotect base
+  code 5)0)(ret 0 0 0 0))))($x3(i64->ptr base)33554408 roots_lo 33554416 roots_hi)(ret entry exports
+  roots_lo roots_hi))))")))
 
 ;; Compact Wave 2 sandbox JIT helper routines (part 3).
 (def- xa-air-rt-w2s-jit-g-3 ()
   '(
     (parse-s "rt_w2s_jit_mmap" nil (i64) (attrs noguard)
-      "(routine \"rt_w2s_jit_mmap\" () -> (i64) (attrs noguard) (impl (darwin ($x9
-      (mj (call \"rt_pal_jit_alloc\" 33554432)) ($x11 (and (> mj 0) (u<= mj -4096)) ($x11
-      (== (sys mmap (+ mj 33488896) 65536 3 50 -1 0) (+ mj 33488896)) (store i64 (i64->ptr mj) 33554344 1) (ret mj))
-      (sys-void munmap mj 33554432)))) (portable)) ($x13 (arch-id) ($x9 (m (sys mmap 0 33554432 3 98 -1 0)) (if
-      (and (> m 0) (u<= m -4096))
-      (if (and (u<= m 1515870975) (u> (+ m 33554432) 1515870720)) (sys-void munmap m 33554432) (ret m)))))
-      ($x9 (m2 (sys mmap 0 33554432 3 34 -1 0)) (if (or (<= m2 0) (u> m2 -4096)) (ret -1)) (ret m2)))")
+      "(routine\"rt_w2s_jit_mmap\"()->(i64)(attrs noguard)(impl(darwin($x9(mj(call\"rt_pal_jit_alloc\"
+  33554432))($x11(and(> mj 0)(u<= mj -4096))($x11(==(sys mmap(+ mj 33488896)65536 3 50 -1 0)(+ mj 33488896))
+  ($x45 mj 33554344 1)(ret mj))(sys-void munmap mj 33554432))))(portable))($x13(arch-id)($x9(m(sys mmap 0
+  33554432 3 98 -1 0))(if(and(> m 0)(u<= m -4096))(if(and(u<= m 1515870975)(u>(+ m 33554432)1515870720))(
+  sys-void munmap m 33554432)(ret m)))))($x9(m2(sys mmap 0 33554432 3 34 -1 0))($x14(or(<= m2 0)(u> m2 -4096
+  ))-1)(ret m2)))")
     (routine "rt_w2s_now_ns" nil i64
       (let*
         ((ts ptr (alloca 16)) (rc i64 (sys clock_gettime 1 (ptr->i64 ts))))
@@ -813,80 +746,72 @@
 (def- xa-air-rt-w2s-pool-g-1 ()
   '(
     (parse-s "rt_w2s_jit_acquire" nil (i64) (attrs noguard)
-      "(routine \"rt_w2s_jit_acquire\" nil i64 (impl (static ($x9 (cells (call \"rt_w2s_jit_cache_cells\") i
-        0) (while (< i 2) ($x8 (sp (+ cells (+ 24 (shl i 3))) r (load-acq i64 (i64->ptr sp) 0)) (if (!= r
-        0) (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr sp) 0 r 0) (if ok (ret r))))) (set! i (+ i 1)))
-        (tailcall \"rt_w2s_jit_mmap\"))) (portable (tailcall \"rt_w2s_jit_mmap\"))))")
+      "(routine\"rt_w2s_jit_acquire\"nil i64(impl(static($x9(cells(call\"rt_w2s_jit_cache_cells\")i 0)(while
+  (< i 2)($x8(sp(+ cells(+ 24(shl i 3)))r(load-acq i64(i64->ptr sp)0))(if(!= r 0)(let-mv((old i64)(ok b1))(
+  cas i64(i64->ptr sp)0 r 0)($x14 ok r))))($x23 i 1))(tailcall\"rt_w2s_jit_mmap\")))(portable(tailcall
+  \"rt_w2s_jit_mmap\"))))")
     (parse-s "rt_w2s_jit_release" ((base i64)) nil (attrs noguard)
-      "(routine \"rt_w2s_jit_release\" ((base i64)) -> nil (attrs noguard) (impl (static ($x9 (ext ($x6
-        base 33554344)) ($x11 (or (u> ext 1048576) (and (!= ext 0) (< (sys mprotect base ext 3) 0)))
-        (sys-void munmap base 33554432) (ret)) ($x12 ext (memset (i64->ptr base) 0 ext)) (memset (i64->ptr
-        (+ base 33554344)) 0 88) ($x9 (cells (call \"rt_w2s_jit_cache_cells\") i 0) (while (< i 2) (let-mv
-        ((old i64) (ok b1)) (cas i64 (i64->ptr (+ cells (+ 24 (shl i 3)))) 0 0 base) (if ok (ret))) (set!
-        i (+ i 1)))) (sys-void munmap base 33554432))) (portable (sys-void munmap base 33554432))))")
+      "(routine\"rt_w2s_jit_release\"((base i64))-> nil(attrs noguard)(impl(static($x9(ext($x6 base 33554344
+  ))($x11(or(u> ext 1048576)(and(!= ext 0)(<(sys mprotect base ext 3)0)))(sys-void munmap base 33554432)(ret
+  ))($x12 ext(memset(i64->ptr base)0 ext))(memset(i64->ptr(+ base 33554344))0 88)($x9(cells(call
+  \"rt_w2s_jit_cache_cells\")i 0)(while(< i 2)(let-mv((old i64)(ok b1))(cas i64(i64->ptr(+ cells(+ 24(shl i
+  3))))0 0 base)(if ok(ret)))($x23 i 1)))(sys-void munmap base 33554432)))(portable(sys-void munmap base
+  33554432))))")
     (parse-s "rt_w2s_freeze_chain_roots" nil (i64) (attrs noguard)
-      "(routine \"rt_w2s_freeze_chain_roots\" nil i64 ($x9 (node (load i64 (i64->ptr (+ (tc-load base)
-        400)) 0) changed 0) (while (!= node 0) ($x9 (cur ($x6 (+ node 33554408) 0) hi ($x6 (+ node
-        33554416) 0)) ($x12 cur (while (u< cur hi) ($x8 (v (load i64 (i64->ptr cur) 0) fv (call
-        \"rt_w1s_freeze_val\" v)) ($x11 (!= fv v) (store i64 (i64->ptr cur) 0 fv) (set! changed 1))) (set!
-        cur (+ cur 8))))) (set! node (load i64 (i64->ptr (+ node 33554424)) 0))) (ret changed)))")
+      "(routine\"rt_w2s_freeze_chain_roots\"nil i64($x9(node($x6(+(tc-load base)400)0)changed 0)(while(!=
+  node 0)($x9(cur($x6(+ node 33554408)0)hi($x6(+ node 33554416)0))($x12 cur(while(u< cur hi)($x8(v($x6 cur 0
+  )fv(call\"rt_w1s_freeze_val\"v))($x11(!= fv v)($x45 cur 0 fv)(set! changed 1)))($x23 cur 8))))(set! node(
+  $x6(+ node 33554424)0)))(ret changed)))")
     (parse-s "rt_w2s_freeze_chain_gc" nil (i64) nil
-      "(routine \"rt_w2s_freeze_chain_gc\" nil -> (i64) ($x8 (sb (call \"rt_w2s_freeze_enter\") gc (call
-        \"rt_w2s_freeze_chain_roots\")) ($x12 gc (progn (tc-store is-major 1) (call-void \"rt_gc_entry\")))
-        (call-void \"rt_w2s_freeze_leave\" sb gc) (ret gc)))")
+      "(routine\"rt_w2s_freeze_chain_gc\"nil ->(i64)($x8(sb(call\"rt_w2s_freeze_enter\")gc(call
+  \"rt_w2s_freeze_chain_roots\"))($x12 gc(progn(tc-store is-major 1)(call-void\"rt_gc_entry\")))(call-void
+  \"rt_w2s_freeze_leave\"sb gc)(ret gc)))")
     (parse-s "rt_w2s_cli_freeze" ((late i64)) nil nil
-      "(routine \"rt_w2s_cli_freeze\" ((late i64)) -> nil (if (== (load-acq i64 (i64->ptr (sym-addr
-        \"rt_multicore_active\")) 0) 0) (ret)) (let ((node i64 (load i64 (i64->ptr (+ (tc-load base) 400))
-        0))) (if (== node 0) (ret)) (if (!= (load i64 (i64->ptr (+ node 33554352)) 0) 2) (ret)) ($x8 (sb
-        (call \"rt_w2s_freeze_enter\") moved (call \"rt_w2s_freeze_chain_roots\")) (if (and (!= moved 0) (!=
-        late 0)) (progn (tc-store is-major 1) (call-void \"rt_gc_entry\"))) (if (and (!= moved 0) (== late
-        0)) (call-void \"rt_w1s_fwd_all_roots\")) (tailcall \"rt_w2s_freeze_leave\" sb ($x13 late 0 moved)))))")
+      "(routine\"rt_w2s_cli_freeze\"((late i64))-> nil(if(==(load-acq i64(i64->ptr(sym-addr
+  \"rt_multicore_active\"))0)0)(ret))(let((node i64($x6(+(tc-load base)400)0)))(if(== node 0)(ret))(if(!=(
+  $x6(+ node 33554352)0)2)(ret))($x8(sb(call\"rt_w2s_freeze_enter\")moved(call\"rt_w2s_freeze_chain_roots\")
+  )(if(and(!= moved 0)(!= late 0))(progn(tc-store is-major 1)(call-void\"rt_gc_entry\")))(if(and(!= moved 0)
+  (== late 0))(call-void\"rt_w1s_fwd_all_roots\"))(tailcall\"rt_w2s_freeze_leave\"sb($x13 late 0 moved)))))")
     (routine "rt_w2s_jit_init_freeze" nil -> nil (attrs noguard) (tailcall "rt_w2s_cli_freeze" 0))
     (parse-s "rt_w2s_freeze_enter" nil (i64) (attrs noguard)
-      "(routine \"rt_w2s_freeze_enter\" nil i64 (let ((sb i64 (tc-load sandbox))) (if (== sb 0) (ret 0))
-        (let ((slim i64 (tc-load stack-limit))) (if (and (!= slim 0) (u<= (- (fp-get) 16384) slim))
-        (call-void \"rt_sb_stack_err\"))) (if (== sb 2) (let* ((tc_p ptr (i64->ptr (tc-load base))) ($x2
-        cur_hp (hp-get) sbhp (load i64 tc_p 408) used (if (u> cur_hp sbhp) (- cur_hp sbhp) 0) mlft (load
-        i64 tc_p 336))) ($x3 tc_p 336 (if (u> used mlft) 0 (- mlft used)) 408 cur_hp 416 cur_hp)))
-        (tc-store sandbox 0) (ret sb)))")
+      "(routine\"rt_w2s_freeze_enter\"nil i64(let((sb i64(tc-load sandbox)))($x14(== sb 0)0)(let((slim i64(
+  tc-load stack-limit)))(if(and(!= slim 0)(u<=(-(fp-get)16384)slim))(call-void\"rt_sb_stack_err\")))(if(==
+  sb 2)(let*((tc_p ptr(i64->ptr(tc-load base)))($x2 cur_hp(hp-get)sbhp(load i64 tc_p 408)used(if(u> cur_hp
+  sbhp)(- cur_hp sbhp)0)mlft(load i64 tc_p 336)))($x3 tc_p 336(if(u> used mlft)0(- mlft used))408 cur_hp 416
+  cur_hp)))(tc-store sandbox 0)(ret sb)))")
     (parse-s "rt_w2s_freeze_leave" (($x7 sb gc)) nil (attrs noguard)
-      "(routine \"rt_w2s_freeze_leave\" (($x7 sb gc)) -> () (attrs noguard) (if (== sb 0) (ret)) (if
-      (and (== sb 2) (!= gc 0)) (let*
-      ((tc_p ptr (i64->ptr (tc-load base))) ($x2 cur_hp (hp-get) cur_hl (hl-get) mlft (load i64 tc_p 336)))
-      ($x3 tc_p 368 cur_hl 408 cur_hp 416 cur_hp) (if (u< mlft (- cur_hl cur_hp)) (hl-set (+ cur_hp mlft)))))
-      (tc-store sandbox sb))")))
+      "(routine\"rt_w2s_freeze_leave\"(($x7 sb gc))->()(attrs noguard)(if(== sb 0)(ret))(if(and(== sb 2)(!=
+  gc 0))(let*((tc_p ptr(i64->ptr(tc-load base)))($x2 cur_hp(hp-get)cur_hl(hl-get)mlft(load i64 tc_p 336)))(
+  $x3 tc_p 368 cur_hl 408 cur_hp 416 cur_hp)(if(u< mlft(- cur_hl cur_hp))(hl-set(+ cur_hp mlft)))))(tc-store
+  sandbox sb))")))
 
 ;; Compact Wave 2 nursery THP routines (part 1).
 (def- xa-air-rt-w2s-thp-g-1 ()
   '(
     (parse-s "rt_w2s_nursery_soft_init" (($x7 base nb nsz)) (i64) (attrs noguard)
-      "(routine \"rt_w2s_nursery_soft_init\" (($x7 base nb nsz)) i64 ($x8 (e (+ nb (call
-        \"rt_w1s_nursery_soft0\" nsz)) thp (and (+ base 4194303) -2097152)) (if (or (u<= e thp) (u>= e (+ nb
-        nsz))) (ret e)) ($x14 (u>= thp (+ nb 65536)) thp) (call-void \"rt_w2s_thp_advise\" (and (+ nb
-        2097151) -2097152) (and (+ e 2097151) -2097152) 15) (ret e)))")
+      "(routine\"rt_w2s_nursery_soft_init\"(($x7 base nb nsz))i64($x8(e(+ nb(call\"rt_w1s_nursery_soft0\"nsz
+  ))thp(and(+ base 4194303)-2097152))($x14(or(u<= e thp)(u>= e(+ nb nsz)))e)($x14(u>= thp(+ nb 65536))thp)(
+  call-void\"rt_w2s_thp_advise\"(and(+ nb 2097151)-2097152)(and(+ e 2097151)-2097152)15)(ret e)))")
     (parse-s "rt_w2s_thp_advise" (($x7 lo hi advice)) nil (attrs noguard)
-      "(routine \"rt_w2s_thp_advise\" (($x7 lo hi advice)) -> nil (attrs noguard) (impl (linux-kernel (let
-        ((tcb i64 (tc-load base))) (if (and (u< lo hi) (!= (tc-load sandbox) 2) (== (load i64 (i64->ptr (+
-        tcb 122888)) 0) 0) (== (load i64 (i64->ptr (+ tcb 123000)) 0) 0) (== (load i64 (i64->ptr (sym-addr
-        \"rt_opt_sbworker\")) 0) 0)) (sys-void madvise lo (- hi lo) advice)))) (portable (ret))))")))
+      "(routine\"rt_w2s_thp_advise\"(($x7 lo hi advice))-> nil(attrs noguard)(impl(linux-kernel(let((tcb i64
+  (tc-load base)))(if(and(u< lo hi)(!=(tc-load sandbox)2)(==($x6(+ tcb 122888)0)0)(==($x6(+ tcb 123000)0)0)(
+  ==($x6(sym-addr\"rt_opt_sbworker\")0)0))(sys-void madvise lo(- hi lo)advice))))(portable(ret))))")))
 
 ;; Compact Wave 2 qs prefault routines (part 1).
 (def- xa-air-rt-w2s-qsp-g-1 ()
   '(
     (parse-s "rt_w2s_qs_prefault" (($x7 pf lo hi)) nil (attrs noguard)
-      "(routine \"rt_w2s_qs_prefault\" (($x7 pf lo hi)) -> nil (attrs noguard) (if (or (!= (load i64
-        (i64->ptr (sym-addr \"rt_opt_sbworker\")) 0) 0) (!= (call \"rt_w1s_env_flag1\" (data
-        \"rt_d_w1s_env_noprefault\") 18) 0)) (ret)) (store i64 (i64->ptr (+ (tc-load base) 176)) 0 1) ($x8
-        (rb (load-acq i64 (i64->ptr (sym-addr \"rt_nur_rsv_base\")) 0) re (load-acq i64 (i64->ptr (sym-addr
-        \"rt_nur_rsv_end\")) 0) start (+ rb 524288) e0 ($x40 rb (call \"rt_w1s_nursery_soft0\" (tc-load
-        nursery-size)) 1048576) e1 (if (u< e0 re) e0 re) end (if (u< (+ start 67108864) e1) (+ start
-        67108864) e1)) (if (and (!= rb 0) (u< start end) (== (call \"rt_w1s_init_code_span\") 0)) (call-void
-        \"rt_w1s_helper_spawn\" 1 start end))) (store-rel i64 (i64->ptr pf) 0 1) (if (!= (call
-        \"rt_w1s_compile_run_p\") 0) (call-void \"rt_w2s_qs_pf_kick\" pf lo hi)))")
+      "(routine\"rt_w2s_qs_prefault\"(($x7 pf lo hi))-> nil(attrs noguard)(if(or(!=($x6(sym-addr
+  \"rt_opt_sbworker\")0)0)(!=(call\"rt_w1s_env_flag1\"(data\"rt_d_w1s_env_noprefault\")18)0))(ret))($x45(+(
+  tc-load base)176)0 1)($x8(rb(load-acq i64(i64->ptr(sym-addr\"rt_nur_rsv_base\"))0)re(load-acq i64(i64->ptr
+  (sym-addr\"rt_nur_rsv_end\"))0)start(+ rb 524288)e0($x40 rb(call\"rt_w1s_nursery_soft0\"(tc-load
+  nursery-size))1048576)e1(if(u< e0 re)e0 re)end(if(u<(+ start 67108864)e1)(+ start 67108864)e1))(if(and(!=
+  rb 0)(u< start end)(==(call\"rt_w1s_init_code_span\")0))(call-void\"rt_w1s_helper_spawn\"1 start end)))(
+  $x48 pf 0 1)(if(!=(call\"rt_w1s_compile_run_p\")0)(call-void\"rt_w2s_qs_pf_kick\"pf lo hi)))")
     (parse-s "rt_w2s_qs_pf_kick" (($x7 pf lo hi)) nil (attrs noguard)
-      "(routine \"rt_w2s_qs_pf_kick\" (($x7 pf lo hi)) -> nil (attrs noguard) (if (and (== (load-acq i64
-        (i64->ptr pf) 0) 1) (!= (tc-load sandbox) 2)) (let-mv ((old i64) (ok b1)) (cas i64 (i64->ptr pf) 0
-        1 2) (if (== old 1) (call-void \"rt_w1s_helper_spawn\" 1 lo hi)))) (ret))")))
+      "(routine\"rt_w2s_qs_pf_kick\"(($x7 pf lo hi))-> nil(attrs noguard)(if(and(==(load-acq i64(i64->ptr pf
+  )0)1)(!=(tc-load sandbox)2))(let-mv((old i64)(ok b1))(cas i64(i64->ptr pf)0 1 2)(if(== old 1)(call-void
+  \"rt_w1s_helper_spawn\"1 lo hi))))(ret))")))
 
 ;; Raw compact isolate codec routine group for w2_sb.
 (def- xa-air-rt-w2s-ic-raw ()

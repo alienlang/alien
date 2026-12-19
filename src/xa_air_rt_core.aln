@@ -44,78 +44,68 @@
 (def- xa-air-rt-core-io-err-part-1 ()
   '(
     (parse-s "rt_write_all" (($x7 fd buf n)) () (attrs noguard)
-      "(routine \"rt_write_all\" (($x7 fd buf n)) -> () (attrs noguard) (let ((off i64 0)) (while (< off n)
-        (let ((rc i64 (sys write fd (+ buf off) (- n off)))) (if (== rc -4) (continue) (if (<= rc 0)
-        (break) (set! off (+ off rc))))))))")
+      "(routine\"rt_write_all\"(($x7 fd buf n))->()(attrs noguard)(let((off i64 0))(while(< off n)(let((rc
+  i64(sys write fd(+ buf off)(- n off))))(if(== rc -4)(continue)(if(<= rc 0)(break)($x23 off rc)))))))")
     (parse-s "rt_write_cstr" ((fd i64) (s val)) () (attrs noguard)
-      "(routine \"rt_write_cstr\" ((fd i64) (s val)) -> () (attrs noguard) ($x8 (obj (- (val->i64 s) 2)
-        slen (load i64 (i64->ptr obj) 8) buf (+ obj 16)) (call-void \"rt_write_all\" fd buf slen)))")
+      "(routine\"rt_write_cstr\"((fd i64)(s val))->()(attrs noguard)($x8(obj(-(val->i64 s)2)slen($x6 obj 8)
+  buf(+ obj 16))(call-void\"rt_write_all\"fd buf slen)))")
     (parse-s "rt_write_raw_cstr" (($x7 fd p)) () (attrs noguard)
-      "(routine \"rt_write_raw_cstr\" (($x7 fd p)) -> () (attrs noguard) (let ((n i64 0)) (while (!= (zext
-        i64 (load i8 (i64->ptr p) n)) 0) (set! n (+ n 1))) (call-void \"rt_write_all\" fd p n)))")
+      "(routine\"rt_write_raw_cstr\"(($x7 fd p))->()(attrs noguard)(let((n i64 0))(while(!=($x5(i64->ptr p)n
+  )0)($x23 n 1))(call-void\"rt_write_all\"fd p n)))")
     (parse-s "rt_bt_scan_tbl" (($x7 ret_addr tbl end_addr) (best ptr)) () (attrs noguard)
-      "(routine \"rt_bt_scan_tbl\" (($x7 ret_addr tbl end_addr) (best ptr)) -> () (attrs noguard) (if (or
-        (== tbl 0) (u>= ret_addr end_addr)) (ret)) ($x9 (best_start (load i64 best 0) best_name (load i64
-        best 8) cur tbl) (while (!= (load i64 (i64->ptr cur) 0) 0) ($x9 (name (load i64 (i64->ptr cur) 0)
-        clo (load i64 (i64->ptr cur) 8)) ($x12 clo ($x9 (fn_start ($x6 clo 8)) ($x11 (and (u< fn_start
-        ret_addr) (u> fn_start best_start)) ($x10 best_start fn_start best_name name))) ($x9 (bar_va (load
-        i64 (i64->ptr cur) 16)) ($x11 (and (!= bar_va 0) (u< bar_va ret_addr) (u> bar_va best_start))
-        ($x10 best_start bar_va best_name 0))))) ($x23 cur 24)) ($x3 best 0 best_start 8 best_name)))")
+      "(routine\"rt_bt_scan_tbl\"(($x7 ret_addr tbl end_addr)(best ptr))->()(attrs noguard)(if(or(== tbl 0)(
+  u>= ret_addr end_addr))(ret))($x9(best_start(load i64 best 0)best_name(load i64 best 8)cur tbl)(while(!=(
+  $x6 cur 0)0)($x9(name($x6 cur 0)clo($x6 cur 8))($x12 clo($x9(fn_start($x6 clo 8))($x11(and(u< fn_start
+  ret_addr)(u> fn_start best_start))($x10 best_start fn_start best_name name)))($x9(bar_va($x6 cur 16))($x11
+  (and(!= bar_va 0)(u< bar_va ret_addr)(u> bar_va best_start))($x10 best_start bar_va best_name 0)))))($x23
+  cur 24))($x3 best 0 best_start 8 best_name)))")
     (parse-s "rt_bt_scan_tbl2" (($x7 ret_addr tbl end_addr) (best ptr)) () (attrs noguard)
-      "(routine \"rt_bt_scan_tbl2\" (($x7 ret_addr tbl end_addr) (best ptr)) -> () (attrs noguard) (if (or
-        (== tbl 0) (u>= ret_addr end_addr)) (ret)) ($x9 (best_start (load i64 best 0) best_name (load i64
-        best 8) cur tbl) (while (!= (load i64 (i64->ptr cur) 0) 0) ($x9 (name (load i64 (i64->ptr cur) 0)
-        fn_start (load i64 (i64->ptr cur) 8)) ($x11 (and (!= fn_start 0) (u< fn_start ret_addr) (u>
-        fn_start best_start)) ($x10 best_start fn_start best_name (if (== name 1) 0 name)))) (set! cur (+
-        cur 16))) ($x3 best 0 best_start 8 best_name)))")
+      "(routine\"rt_bt_scan_tbl2\"(($x7 ret_addr tbl end_addr)(best ptr))->()(attrs noguard)(if(or(== tbl 0)
+  (u>= ret_addr end_addr))(ret))($x9(best_start(load i64 best 0)best_name(load i64 best 8)cur tbl)(while(!=(
+  $x6 cur 0)0)($x9(name($x6 cur 0)fn_start($x6 cur 8))($x11(and(!= fn_start 0)(u< fn_start ret_addr)(u>
+  fn_start best_start))($x10 best_start fn_start best_name(if(== name 1)0 name))))($x23 cur 16))($x3 best 0
+  best_start 8 best_name)))")
     (parse-s "rt_bt_scan_any" (($x7 ret_addr tbl end_addr) (best ptr)) () (attrs noguard)
-      "(routine \"rt_bt_scan_any\" (($x7 ret_addr tbl end_addr) (best ptr)) -> () (attrs noguard) (if (or
-        (== tbl 0) (u>= ret_addr end_addr)) (ret)) ($x9 (cur tbl) (while (!= (load i64 (i64->ptr cur) 0)
-        0) ($x23 cur 24)) ($x9 (magic (load i64 (i64->ptr cur) 8)) (if (== magic 1112817987) (tailcall
-        \"rt_bt_scan_tbl2\" ret_addr (+ cur 24) end_addr best) (if (== magic 1112817986) (tailcall
-        \"rt_bt_scan_tbl\" ret_addr (+ cur 24) end_addr best) (tailcall \"rt_bt_scan_tbl\" ret_addr tbl
-        end_addr best))))))")
+      "(routine\"rt_bt_scan_any\"(($x7 ret_addr tbl end_addr)(best ptr))->()(attrs noguard)(if(or(== tbl 0)(
+  u>= ret_addr end_addr))(ret))($x9(cur tbl)(while(!=($x6 cur 0)0)($x23 cur 24))($x9(magic($x6 cur 8))(if(==
+  magic 1112817987)(tailcall\"rt_bt_scan_tbl2\"ret_addr(+ cur 24)end_addr best)(if(== magic 1112817986)(
+  tailcall\"rt_bt_scan_tbl\"ret_addr(+ cur 24)end_addr best)(tailcall\"rt_bt_scan_tbl\"ret_addr tbl end_addr
+  best))))))")
     (parse-s "rt_print_backtrace" () (i64) (attrs noguard)
-      "(routine \"rt_print_backtrace\" () i64 (let (($x2 fp (fp-get) depth 0 printed 0 steps 0 tc (tc-load
-        base) aot_exp (sym-addr \"xa_exports_table\") aot_end (sym-addr \"xa_init_program\")) (best ptr
-        (alloca 16))) (while (and (u>= fp 4096) (== (and fp 7) 0) (< depth 24) (< steps 4096)) ($x9
-        (ret_addr ($x6 fp 8)) ($x3 best 0 0 8 0) (call-void \"rt_bt_scan_any\" ret_addr aot_exp aot_end
-        best) ($x12 tc ($x9 (jit_exp (load i64 (i64->ptr (+ tc 296)) 0) jit_end (load i64 (i64->ptr (+ tc
-        304)) 0)) ($x12 jit_exp (call-void \"rt_bt_scan_any\" ret_addr jit_exp jit_end best)))) ($x9 (name
-        (load i64 best 8)) ($x12 name (progn ($x13 printed (progn (set! printed 1) (call-void
-        \"rt_write_cstr\" 2 (data \"rt_d_bt_hdr\")))) (call-void \"rt_write_cstr\" 2 (data \"rt_d_bt_at\"))
-        (call-void \"rt_write_raw_cstr\" 2 name) (call-void \"rt_write_cstr\" 2 (data \"rt_d_nl\")) (set! depth
-        (+ depth 1))))) ($x9 (prev_fp (load i64 (i64->ptr fp) 0)) (if (or (u<= prev_fp fp) (u> (- prev_fp
-        fp) 16777216) (!= (and prev_fp 7) 0)) (break)) (set! fp prev_fp) (set! steps (+ steps 1))))) (ret
-        printed)))")
+      "(routine\"rt_print_backtrace\"()i64(let(($x2 fp(fp-get)depth 0 printed 0 steps 0 tc(tc-load base)
+  aot_exp(sym-addr\"xa_exports_table\")aot_end(sym-addr\"xa_init_program\"))(best ptr(alloca 16)))(while(and
+  (u>= fp 4096)(==(and fp 7)0)(< depth 24)(< steps 4096))($x9(ret_addr($x6 fp 8))($x3 best 0 0 8 0)(
+  call-void\"rt_bt_scan_any\"ret_addr aot_exp aot_end best)($x12 tc($x9(jit_exp($x6(+ tc 296)0)jit_end($x6(+
+  tc 304)0))($x12 jit_exp(call-void\"rt_bt_scan_any\"ret_addr jit_exp jit_end best))))($x9(name(load i64
+  best 8))($x12 name(progn($x13 printed(progn(set! printed 1)(call-void\"rt_write_cstr\"2(data
+  \"rt_d_bt_hdr\"))))(call-void\"rt_write_cstr\"2(data\"rt_d_bt_at\"))(call-void\"rt_write_raw_cstr\"2 name)
+  (call-void\"rt_write_cstr\"2(data\"rt_d_nl\"))($x23 depth 1))))($x9(prev_fp($x6 fp 0))(if(or(u<= prev_fp
+  fp)(u>(- prev_fp fp)16777216)(!=(and prev_fp 7)0))(break))(set! fp prev_fp)($x23 steps 1))))(ret printed))
+  )")
     (parse-s "rt_fatal_nl" ((msg val)) () (attrs noguard)
-      "(routine \"rt_fatal_nl\" ((msg val)) -> () (attrs noguard) ($x8 (obj (- (val->i64 msg) 2) n (load
-        i64 (i64->ptr obj) 8)) (if (> n 0) (if (== ($x5 (i64->ptr obj) (+ 15 n)) 10) (ret))) (call-void
-        \"rt_write_cstr\" 2 (data \"rt_d_nl\"))))")))
+      "(routine\"rt_fatal_nl\"((msg val))->()(attrs noguard)($x8(obj(-(val->i64 msg)2)n($x6 obj 8))(if(> n 0
+  )(if(==($x5(i64->ptr obj)(+ 15 n))10)(ret)))(call-void\"rt_write_cstr\"2(data\"rt_d_nl\"))))")))
 
 ;; Core I/O and error-trap routines rt_restore_heap_regs and rt_fatal_str (part 1b of xa-air-rt-core-io-err-routines).
 (def- xa-air-rt-core-io-err-part-1b ()
   '(
     (parse-s "rt_restore_heap_regs" () () (attrs noguard)
-      "(routine \"rt_restore_heap_regs\" () -> () (attrs noguard) (impl (aarch64 (ret)) (portable ($x8 (tc
-        (tc-load base) sb_fp (if (and (!= tc 0) (!= (load i64 (i64->ptr (+ tc 320)) 0) 0)) ($x6 (+ tc 344)
-        0) 0) ct ($x12 tc ($x6 (+ tc 208) 0) 0) ct_fp (if (and (u>= ct 4096) (== (and ct 7) 0)) ($x6 ct 8)
-        0) cur_fp (fp-get) child_fp 0 stop0 (if (u> sb_fp cur_fp) sb_fp 0) stop_fp (if (and (u> ct_fp
-        cur_fp) (or (== stop0 0) (u< ct_fp stop0))) ct_fp stop0) steps 0) (while (and (u>= cur_fp 4096)
-        (== (and cur_fp 7) 0) (< steps 65536) (or (== stop_fp 0) (u< cur_fp stop_fp))) ($x9 (hdr (load i64
-        (i64->ptr (- cur_fp 8)) 0)) (if (== (shr hdr 8) 5921370) (let* (($x2 q12 (and (shr hdr 4) 15) q13
-        (and hdr 15)) (q12_ok b1 (or (== q12 0) (and (>= q12 2) (<= q12 6)))) (q13_ok b1 (or (== q13 0)
-        (and (>= q13 2) (<= q13 6)))) (max_q i64 (if (> q12 q13) q12 q13))) ($x11 (and q12_ok q13_ok (or
-        (!= q12 0) (!= q13 0)) (or (== q12 0) (!= q12 q13)) (!= child_fp 0) (u>= (- cur_fp child_fp) (+
-        (shl max_q 3) 8))) (store i64 (i64->ptr (- cur_fp 8)) 0 0) ($x12 q12 (hp-set ($x6 (- cur_fp (shl
-        q12 3)) 0))) ($x12 q13 (hl-set ($x6 (- cur_fp (shl q13 3)) 0))))))) ($x9 (prev_fp (load i64
-        (i64->ptr cur_fp) 0)) (if (or (u<= prev_fp cur_fp) (u> (- prev_fp cur_fp) 16777216) (!= (and
-        prev_fp 7) 0)) (break)) ($x10 child_fp cur_fp cur_fp prev_fp) (set! steps (+ steps 1))))))))")
+      "(routine\"rt_restore_heap_regs\"()->()(attrs noguard)(impl(aarch64(ret))(portable($x8(tc(tc-load base
+  )sb_fp(if(and(!= tc 0)(!=($x6(+ tc 320)0)0))($x6(+ tc 344)0)0)ct($x12 tc($x6(+ tc 208)0)0)ct_fp(if(and(u>=
+  ct 4096)(==(and ct 7)0))($x6 ct 8)0)cur_fp(fp-get)child_fp 0 stop0(if(u> sb_fp cur_fp)sb_fp 0)stop_fp(if(
+  and(u> ct_fp cur_fp)(or(== stop0 0)(u< ct_fp stop0)))ct_fp stop0)steps 0)(while(and(u>= cur_fp 4096)(==(
+  and cur_fp 7)0)(< steps 65536)(or(== stop_fp 0)(u< cur_fp stop_fp)))($x9(hdr($x6(- cur_fp 8)0))(if(==(shr
+  hdr 8)5921370)(let*(($x2 q12(and(shr hdr 4)15)q13(and hdr 15))(q12_ok b1(or(== q12 0)(and(>= q12 2)(<= q12
+  6))))(q13_ok b1(or(== q13 0)(and(>= q13 2)(<= q13 6))))(max_q i64(if(> q12 q13)q12 q13)))($x11(and q12_ok
+  q13_ok(or(!= q12 0)(!= q13 0))(or(== q12 0)(!= q12 q13))(!= child_fp 0)(u>=(- cur_fp child_fp)(+(shl max_q
+  3)8)))($x45(- cur_fp 8)0 0)($x12 q12(hp-set($x6(- cur_fp(shl q12 3))0)))($x12 q13(hl-set($x6(- cur_fp(shl
+  q13 3))0)))))))($x9(prev_fp($x6 cur_fp 0))(if(or(u<= prev_fp cur_fp)(u>(- prev_fp cur_fp)16777216)(!=(and
+  prev_fp 7)0))(break))($x10 child_fp cur_fp cur_fp prev_fp)($x23 steps 1)))))))")
     (parse-s "rt_fatal_str_ex" ((msg val) (force_nl i64)) () (attrs noguard noreturn)
-      "(routine \"rt_fatal_str_ex\" ((msg val) (force_nl i64)) -> () (attrs noguard noreturn) (call-void
-        \"rt_restore_heap_regs\") (call-void \"rt_write_cstr\" 2 (data \"rt_d_err_pfx\")) (call-void
-        \"rt_write_cstr\" 2 msg) (if (!= force_nl 0) (call-void \"rt_write_cstr\" 2 (data \"rt_d_nl\"))
-        (call-void \"rt_fatal_nl\" msg)) (call-void \"rt_print_backtrace\") (sys-void exit_group 1) (ret))")
+      "(routine\"rt_fatal_str_ex\"((msg val)(force_nl i64))->()(attrs noguard noreturn)(call-void
+  \"rt_restore_heap_regs\")(call-void\"rt_write_cstr\"2(data\"rt_d_err_pfx\"))(call-void\"rt_write_cstr\"2
+  msg)(if(!= force_nl 0)(call-void\"rt_write_cstr\"2(data\"rt_d_nl\"))(call-void\"rt_fatal_nl\"msg))(
+  call-void\"rt_print_backtrace\")(sys-void exit_group 1)(ret))")
     (routine "rt_fatal_str" ((msg val))
       ->
       ()
@@ -135,9 +125,8 @@
       ($x11 (!= (val->i64 args) 7) (call-void "rt_err_arity") (ret (nil)))
       (tailcall "rt_call_clo" clo 0 0))
     (parse-s "rt_intern_t_only" (($x7 buf n)) (val) (attrs noguard)
-      "(routine \"rt_intern_t_only\" (($x7 buf n)) val (let ((p ptr (i64->ptr (val->i64 (data
-        \"rt_d_sym_t_obj\"))))) (store i64 p 0 8216) (store val p 8 (data \"rt_d_t\")) ($x3 p 16 0 24 0) (ret
-        (i64->val (or (ptr->i64 p) 3)))))")))
+      "(routine\"rt_intern_t_only\"(($x7 buf n))val(let((p ptr(i64->ptr(val->i64(data\"rt_d_sym_t_obj\")))))
+  (store i64 p 0 8216)(store val p 8(data\"rt_d_t\"))($x3 p 16 0 24 0)(ret(i64->val(or(ptr->i64 p)3)))))")))
 
 ;; Expand trap stub rows in exact order: `(routine "<name>" "<msg>")` -> void fatal trap;
 ;; `(routine "<name>" val "<target>")` -> val-typed wrapper calling `<target>`.
@@ -215,19 +204,17 @@
 (def- xa-air-rt-core-io-err-part-3 ()
   '(
     (parse-s "rt_err_i64_msg" ((w i64)) (val) (attrs noguard)
-      "(routine \"rt_err_i64_msg\" ((w i64)) val (let ((tg i64 (and w 7))) (if (== tg 6) (ret (data
-        \"rt_d_msg_i64ovf\"))) (if (== tg 0) (ret (data \"rt_d_msg_i64ty_int\"))) (if (== tg 1) (ret (data
-        \"rt_d_msg_i64ty_pair\"))) (if (== tg 2) (ret (data \"rt_d_msg_i64ty_str\"))) (if (== tg 3) (ret (data
-        \"rt_d_msg_i64ty_sym\"))) (if (== tg 4) (ret (data \"rt_d_msg_i64ty_fn\"))) (if (== tg 5) (if (u< w
-        4096) (ret (data \"rt_d_msg_i64ty_obj\")) (let ((sub i64 (and (load i64 (i64->ptr (- w 5)) 0) 248)))
-        ($x14 (== sub 104) (data \"rt_d_msg_i64ty_vec\")) ($x14 (== sub 88) (data \"rt_d_msg_i64ty_f32v\"))
-        ($x14 (== sub 136) (data \"rt_d_msg_i64ty_i64v\")) ($x14 (== sub 168) (data \"rt_d_msg_i64ty_map\"))
-        ($x14 (== sub 184) (data \"rt_d_msg_i64ty_i32v\")) ($x14 (== sub 200) (data \"rt_d_msg_i64ty_slice\"))
-        ($x14 (== sub 96) (data \"rt_d_type_mb\")) ($x14 (== sub 216) (data \"rt_d_msg_i64ty_f64\")) ($x14 (==
-        sub 248) (data \"rt_d_msg_i64ty_u8v\")) ($x14 (== sub 56) (data \"rt_d_msg_i64ty_f64v\")) ($x14 (==
-        sub 72) (data \"rt_d_msg_i64ty_pid\")) (if (or (== sub 120) (== sub 152)) (ret (data
-        \"rt_d_msg_i64ty_struct\"))) (ret (data \"rt_d_msg_i64ty_obj\"))))) (ret (data
-        \"rt_d_msg_i64ty_nil\"))))")
+      "(routine\"rt_err_i64_msg\"((w i64))val(let((tg i64(and w 7)))($x14(== tg 6)(data\"rt_d_msg_i64ovf\"))
+  ($x14(== tg 0)(data\"rt_d_msg_i64ty_int\"))($x14(== tg 1)(data\"rt_d_msg_i64ty_pair\"))($x14(== tg 2)(data
+  \"rt_d_msg_i64ty_str\"))($x14(== tg 3)(data\"rt_d_msg_i64ty_sym\"))($x14(== tg 4)(data
+  \"rt_d_msg_i64ty_fn\"))(if(== tg 5)(if(u< w 4096)(ret(data\"rt_d_msg_i64ty_obj\"))(let((sub i64(and($x6(-
+  w 5)0)248)))($x14(== sub 104)(data\"rt_d_msg_i64ty_vec\"))($x14(== sub 88)(data\"rt_d_msg_i64ty_f32v\"))(
+  $x14(== sub 136)(data\"rt_d_msg_i64ty_i64v\"))($x14(== sub 168)(data\"rt_d_msg_i64ty_map\"))($x14(== sub
+  184)(data\"rt_d_msg_i64ty_i32v\"))($x14(== sub 200)(data\"rt_d_msg_i64ty_slice\"))($x14(== sub 96)(data
+  \"rt_d_type_mb\"))($x14(== sub 216)(data\"rt_d_msg_i64ty_f64\"))($x14(== sub 248)(data
+  \"rt_d_msg_i64ty_u8v\"))($x14(== sub 56)(data\"rt_d_msg_i64ty_f64v\"))($x14(== sub 72)(data
+  \"rt_d_msg_i64ty_pid\"))($x14(or(== sub 120)(== sub 152))(data\"rt_d_msg_i64ty_struct\"))(ret(data
+  \"rt_d_msg_i64ty_obj\")))))(ret(data\"rt_d_msg_i64ty_nil\"))))")
     (routine "rt_err_i64_val" ((w i64))
       ->
       ()
@@ -236,10 +223,9 @@
     (routine "rt_sb_cap_err" () -> () (attrs noguard noreturn) (tailcall "rt_fatal_str" (data "rt_d_msg_sb_cap")))
     (routine "rt_sandbox_fuel_err" () -> () (attrs noguard noreturn) (tailcall "rt_fatal_str" (data "rt_d_msg_fuel")))
     (parse-s "rt_sb_charge" ((cost i64)) () (attrs noguard)
-      "(routine \"rt_sb_charge\" ((cost i64)) -> () (attrs noguard) (let ((tc i64 (tc-load base))) (if (==
-        (load i64 (i64->ptr (+ tc 320)) 0) 2) (let ((cur i64 (load i64 (i64->ptr (+ tc 328)) 0))) (if (<
-        cur cost) (progn (store i64 (i64->ptr (+ tc 328)) 0 -1) (call-void \"rt_sandbox_fuel_err\") (ret)))
-        (store i64 (i64->ptr (+ tc 328)) 0 (- cur cost))))))")
+      "(routine\"rt_sb_charge\"((cost i64))->()(attrs noguard)(let((tc i64(tc-load base)))(if(==($x6(+ tc
+  320)0)2)(let((cur i64($x6(+ tc 328)0)))(if(< cur cost)(progn($x45(+ tc 328)0 -1)(call-void
+  \"rt_sandbox_fuel_err\")(ret)))($x45(+ tc 328)0(- cur cost))))))")
     (routine "rt_err_catch_depth" ()
       ->
       ()
@@ -255,48 +241,42 @@
       val
       (let ((s i64 (shl x 3))) ($x11 (!= (sar s 3) x) (call-void "rt_err_i64raw_ovf") (ret (nil))) (ret (i64->val s))))
     (parse-s "rt_err_expects" ((pfx val) (w i64)) () (attrs noreturn)
-      "(routine \"rt_err_expects\" ((pfx val) (w i64)) -> () (attrs noreturn) (call-void
-        \"rt_restore_heap_regs\") ($x9 (pw (val->i64 pfx)) ($x16 (or (!= (and pw 7) 2) (u< pw 4096))
-        \"rt_err_type\") ($x8 (hdr ($x6 (- pw 2) 0) totb (shr hdr 8) slen ($x6 (+ pw 6) 0)) ($x16 (or (!=
-        (and hdr 255) 16) (!= (and totb 7) 0) (u> slen 256) (u< totb (+ slen 16))) \"rt_err_type\") (let*
-        ((ty val (call \"rt_type_name\" (i64->val w))) (m1 val (call \"rt_str_append2\" pfx ty)) (m2 val (call
-        \"rt_str_append2\" m1 (data \"rt_d_nl\")))) (tailcall \"rt_fatal_str\" m2)))))")
+      "(routine\"rt_err_expects\"((pfx val)(w i64))->()(attrs noreturn)(call-void\"rt_restore_heap_regs\")(
+  $x9(pw(val->i64 pfx))($x16(or(!=(and pw 7)2)(u< pw 4096))\"rt_err_type\")($x8(hdr($x6(- pw 2)0)totb(shr
+  hdr 8)slen($x6(+ pw 6)0))($x16(or(!=(and hdr 255)16)(!=(and totb 7)0)(u> slen 256)(u< totb(+ slen 16)))
+  \"rt_err_type\")(let*((ty val(call\"rt_type_name\"(i64->val w)))(m1 val(call\"rt_str_append2\"pfx ty))(m2
+  val(call\"rt_str_append2\"m1(data\"rt_d_nl\"))))(tailcall\"rt_fatal_str\"m2)))))")
     (parse-s "rt_clo_name_in_table" (($x7 w tbl)) (i64) (attrs noguard)
-      "(routine \"rt_clo_name_in_table\" (($x7 w tbl)) i64 ($x9 (cur tbl) (if (== cur 0) (ret 0)) (while
-        (!= (load i64 (i64->ptr cur) 0) 0) ($x14 (== (+ (load i64 (i64->ptr cur) 8) 4) w) (load i64
-        (i64->ptr cur) 0)) ($x23 cur 24)) (ret 0)))")
+      "(routine\"rt_clo_name_in_table\"(($x7 w tbl))i64($x9(cur tbl)($x14(== cur 0)0)(while(!=($x6 cur 0)0)(
+  $x14(==(+($x6 cur 8)4)w)($x6 cur 0))($x23 cur 24))(ret 0)))")
     (parse-s "rt_clo_name" ((clo val)) (val) nil
-      "(routine \"rt_clo_name\" ((clo val)) -> (val) ($x8 (w (val->i64 clo) name (call
-        \"rt_clo_name_in_table\" w (sym-addr \"xa_exports_table\")) tc (tc-load base)) ($x11 (and (== name 0)
-        (!= tc 0)) (set! name (call \"rt_clo_name_in_table\" w (load i64 (i64->ptr (+ tc 296)) 0))) (let
-        ((node i64 (load i64 (i64->ptr (+ tc 400)) 0))) (while (and (== name 0) (!= node 0)) ($x10 name
-        (call \"rt_clo_name_in_table\" w (load i64 (i64->ptr (+ node 33554376)) 0)) node (load i64 (i64->ptr
-        (+ node 33554424)) 0))))) (let ((nm val (data \"rt_d_type_fn\"))) ($x12 name (let ((n i64 0)) (while
-        (!= ($x5 (i64->ptr name) n) 0) (set! n (+ n 1))) ($x11 (> n 0) (set! nm (call \"rt_str_alloc\" n))
-        (memcpy (i64->ptr (+ (- (val->i64 nm) 2) 16)) (i64->ptr name) n)))) (ret nm))))")))
+      "(routine\"rt_clo_name\"((clo val))->(val)($x8(w(val->i64 clo)name(call\"rt_clo_name_in_table\"w(
+  sym-addr\"xa_exports_table\"))tc(tc-load base))($x11(and(== name 0)(!= tc 0))(set! name(call
+  \"rt_clo_name_in_table\"w($x6(+ tc 296)0)))(let((node i64($x6(+ tc 400)0)))(while(and(== name 0)(!= node 0
+  ))($x10 name(call\"rt_clo_name_in_table\"w($x6(+ node 33554376)0))node($x6(+ node 33554424)0)))))(let((nm
+  val(data\"rt_d_type_fn\")))($x12 name(let((n i64 0))(while(!=($x5(i64->ptr name)n)0)($x23 n 1))($x11(> n 0
+  )(set! nm(call\"rt_str_alloc\"n))(memcpy(i64->ptr(+(-(val->i64 nm)2)16))(i64->ptr name)n))))(ret nm))))")))
 
 ;; Core I/O and error-trap routines rt_core_fmt_u64 through rt_err_len_type (part 4 of 4 of xa-air-rt-core-io-err-routines).
 (def- xa-air-rt-core-io-err-part-4 ()
   '(
     (parse-s "rt_core_fmt_u64" ((u i64)) (val) nil
-      "(routine \"rt_core_fmt_u64\" ((u i64)) -> (val) ($x9 (buf_i (ptr->i64 (alloca 24)) i 24 v u) ($x13 v
-        (progn (set! i 23) (store i8 (i64->ptr buf_i) 23 (trunc i8 48))) (while (!= v 0) ($x9 (q (udiv v
-        10) r (urem v 10)) (set! i (- i 1)) ($x4 (i64->ptr buf_i) i (+ 48 r)) (set! v q)))) (let* ((n i64
-        (- 24 i)) (s val (call \"rt_str_alloc\" n))) (memcpy (i64->ptr (+ (- (val->i64 s) 2) 16)) (i64->ptr
-        (+ buf_i i)) n) (ret s))))")
+      "(routine\"rt_core_fmt_u64\"((u i64))->(val)($x9(buf_i(ptr->i64(alloca 24))i 24 v u)($x13 v(progn(set!
+  i 23)($x4(i64->ptr buf_i)23 48))(while(!= v 0)($x9(q(udiv v 10)r(urem v 10))($x24 i 1)($x4(i64->ptr buf_i)
+  i(+ 48 r))(set! v q))))(let*((n i64(- 24 i))(s val(call\"rt_str_alloc\"n)))(memcpy(i64->ptr(+(-(val->i64 s
+  )2)16))(i64->ptr(+ buf_i i))n)(ret s))))")
     (parse-s "rt_err_arity_clo" ((clo val) (got i64)) () (attrs noreturn)
-      "(routine \"rt_err_arity_clo\" ((clo val) (got i64)) -> () (attrs noreturn) (call-void
-        \"rt_restore_heap_regs\") ($x9 (w (val->i64 clo)) ($x16 (or (!= (and w 7) 4) (u< w 4096) (u> got
-        1030)) \"rt_err_arity\") ($x8 (hdr ($x6 (- w 4) 0) totb (shr hdr 8) ar ($x6 (+ w 12) 0) nenv ($x6 (+
-        w 20) 0)) ($x16 (or (!= (and hdr 255) 32) (!= (and totb 7) 0) (u> ar 1030) (not (or (and (== totb
-        32) (== nenv 0)) (and (>= totb 40) (u<= nenv 67108864) (== totb (+ 40 (shl nenv 3)))))))
-        \"rt_err_arity\") (let ((nm val (call \"rt_clo_name\" clo))) (let* ((m1 val (call \"rt_str_append2\"
-        (data \"rt_d_ar_pfx\") nm)) (m2 val (call \"rt_str_append2\" m1 (data \"rt_d_ar_expects\"))) (m3 val
-        (call \"rt_str_append2\" m2 (call \"rt_core_fmt_u64\" ar))) (m4 val (call \"rt_str_append2\" m3 (data
-        \"rt_d_ar_arg\"))) (m5 val (if (== ar 1) m4 (call \"rt_str_append2\" m4 (data \"rt_d_ar_s\")))) (m6 val
-        (call \"rt_str_append2\" m5 (data \"rt_d_ar_got\"))) (m7 val (call \"rt_str_append2\" m6 (call
-        \"rt_core_fmt_u64\" got))) (m8 val (call \"rt_str_append2\" m7 (data \"rt_d_nl\")))) (tailcall
-        \"rt_fatal_str\" m8))))))")
+      "(routine\"rt_err_arity_clo\"((clo val)(got i64))->()(attrs noreturn)(call-void
+  \"rt_restore_heap_regs\")($x9(w(val->i64 clo))($x16(or(!=(and w 7)4)(u< w 4096)(u> got 1030))
+  \"rt_err_arity\")($x8(hdr($x6(- w 4)0)totb(shr hdr 8)ar($x6(+ w 12)0)nenv($x6(+ w 20)0))($x16(or(!=(and
+  hdr 255)32)(!=(and totb 7)0)(u> ar 1030)(not(or(and(== totb 32)(== nenv 0))(and(>= totb 40)(u<= nenv
+  67108864)(== totb(+ 40(shl nenv 3)))))))\"rt_err_arity\")(let((nm val(call\"rt_clo_name\"clo)))(let*((m1
+  val(call\"rt_str_append2\"(data\"rt_d_ar_pfx\")nm))(m2 val(call\"rt_str_append2\"m1(data
+  \"rt_d_ar_expects\")))(m3 val(call\"rt_str_append2\"m2(call\"rt_core_fmt_u64\"ar)))(m4 val(call
+  \"rt_str_append2\"m3(data\"rt_d_ar_arg\")))(m5 val(if(== ar 1)m4(call\"rt_str_append2\"m4(data
+  \"rt_d_ar_s\"))))(m6 val(call\"rt_str_append2\"m5(data\"rt_d_ar_got\")))(m7 val(call\"rt_str_append2\"m6(
+  call\"rt_core_fmt_u64\"got)))(m8 val(call\"rt_str_append2\"m7(data\"rt_d_nl\"))))(tailcall\"rt_fatal_str\"
+  m8))))))")
     (routine "rt_err_len_type" ((x val))
       ->
       ()
@@ -324,30 +304,28 @@
 (def- xa-air-rt-core-gc-part-1 ()
   '(
     (parse-s "rt_alloc" ((nbytes i64)) (i64) (attrs noguard)
-      "(routine \"rt_alloc\" ((nbytes i64)) i64 ($x16 (u> (- nbytes 1) 536870911) \"rt_alloc_slow\" nbytes)
-        ($x8 (sz (and (+ nbytes 7) -8) cur (hp-get) nxt (+ cur sz)) (if (u<= nxt (hl-get)) (progn (hp-set
-        nxt) (ret cur)) (tailcall \"rt_alloc_slow\" sz))))")
+      "(routine\"rt_alloc\"((nbytes i64))i64($x16(u>(- nbytes 1)536870911)\"rt_alloc_slow\"nbytes)($x8(sz(
+  and(+ nbytes 7)-8)cur(hp-get)nxt(+ cur sz))(if(u<= nxt(hl-get))(progn(hp-set nxt)(ret cur))(tailcall
+  \"rt_alloc_slow\"sz))))")
     (parse-s "rt_alloc_slow" ((nbytes i64)) (i64) (attrs noguard)
-      "(routine \"rt_alloc_slow\" ((nbytes i64)) i64 (if (u> nbytes 536870912) (progn (call-void
-        \"rt_prim_oob\") (ret 0))) (impl (apple (if (!= (call \"rt_pal_darwin_reuse_nur\") 0) (progn
-        (call-void \"rt_gc_oom\") (ret 0))))) ($x8 (sz (if (== nbytes 0) 8 (and (+ nbytes 7) -8)) p (hp-get)
-        np (+ p sz)) ($x11 (not (and (u>= np p) (u<= np (hl-get)))) (if (!= (tc-load nursery-start) 0)
-        (progn (call-void \"rt_gc_entry\") ($x10 p (hp-get) np (+ p sz)))) ($x11 (not (and (u>= np p) (u<=
-        np (hl-get)))) (call-void \"rt_gc_grow_for\" sz) ($x10 p (hp-get) np (+ p sz)) (if (not (and (u>= np
-        p) (u<= np (hl-get)))) (progn (call-void \"rt_gc_oom\") (ret 0))))) (hp-set np) (ret p)))")
+      "(routine\"rt_alloc_slow\"((nbytes i64))i64(if(u> nbytes 536870912)(progn(call-void\"rt_prim_oob\")(
+  ret 0)))(impl(apple(if(!=(call\"rt_pal_darwin_reuse_nur\")0)(progn(call-void\"rt_gc_oom\")(ret 0)))))($x8(
+  sz(if(== nbytes 0)8(and(+ nbytes 7)-8))p(hp-get)np(+ p sz))($x11(not(and(u>= np p)(u<= np(hl-get))))(if(!=
+  (tc-load nursery-start)0)(progn(call-void\"rt_gc_entry\")($x10 p(hp-get)np(+ p sz))))($x11(not(and(u>= np
+  p)(u<= np(hl-get))))(call-void\"rt_gc_grow_for\"sz)($x10 p(hp-get)np(+ p sz))(if(not(and(u>= np p)(u<= np(
+  hl-get))))(progn(call-void\"rt_gc_oom\")(ret 0)))))(hp-set np)(ret p)))")
     (parse-s "rt_gc_copy" (($x7 v from_s from_e to_ptr_slot)) (i64) (attrs noguard)
-      "(routine \"rt_gc_copy\" (($x7 v from_s from_e to_ptr_slot)) i64 (let ((tg i64 (and v 7))) (if (or
-        (== tg 0) (== v 7)) (ret v)) ($x9 (obj (and v -8)) (if (or (u< obj from_s) (u>= obj from_e)) (ret
-        v)) (let* ((op ptr (i64->ptr obj)) (hdr i64 (load i64 op 0))) (if (!= (and hdr 1) 0) (ret (or (-
-        hdr 1) tg))) (let* ((totb i64 (shr hdr 8)) (tp ptr (i64->ptr to_ptr_slot)) (dst i64 (load i64 tp
-        0)) (dp ptr (i64->ptr dst))) (store i64 tp 0 (+ dst totb)) (if (== totb 24) (progn ($x3 dp 0 hdr 8
-        (load i64 op 8) 16 (load i64 op 16))) (memcpy dp op totb)) (store i64 op 0 (or dst 1)) (ret (or
-        dst tg)))))))")
+      "(routine\"rt_gc_copy\"(($x7 v from_s from_e to_ptr_slot))i64(let((tg i64(and v 7)))($x14(or(== tg 0)(
+  == v 7))v)($x9(obj(and v -8))($x14(or(u< obj from_s)(u>= obj from_e))v)(let*((op ptr(i64->ptr obj))(hdr
+  i64(load i64 op 0)))($x14(!=(and hdr 1)0)(or(- hdr 1)tg))(let*((totb i64(shr hdr 8))(tp ptr(i64->ptr
+  to_ptr_slot))(dst i64(load i64 tp 0))(dp ptr(i64->ptr dst)))(store i64 tp 0(+ dst totb))(if(== totb 24)(
+  progn($x3 dp 0 hdr 8(load i64 op 8)16(load i64 op 16)))(memcpy dp op totb))(store i64 op 0(or dst 1))(ret(
+  or dst tg)))))))")
     (parse-s "rt_gc_scan_range" (($x7 start_i end_i from_s from_e to_ptr_slot)) () (attrs noguard)
-      "(routine \"rt_gc_scan_range\" (($x7 start_i end_i from_s from_e to_ptr_slot)) -> () (attrs noguard)
-        ($x9 (cur start_i) (while (u< cur end_i) ($x9 (old_v (load i64 (i64->ptr cur) 0)) (if (and (!=
-        (and old_v 7) 0) (!= old_v 7)) ($x9 (new_v (call \"rt_gc_copy\" old_v from_s from_e to_ptr_slot))
-        (if (!= new_v old_v) (store i64 (i64->ptr cur) 0 new_v))))) (set! cur (+ cur 8)))))")
+      "(routine\"rt_gc_scan_range\"(($x7 start_i end_i from_s from_e to_ptr_slot))->()(attrs noguard)($x9(
+  cur start_i)(while(u< cur end_i)($x9(old_v($x6 cur 0))(if(and(!=(and old_v 7)0)(!= old_v 7))($x9(new_v(
+  call\"rt_gc_copy\"old_v from_s from_e to_ptr_slot))(if(!= new_v old_v)($x45 cur 0 new_v)))))($x23 cur 8)))
+  )")
     (routine "rt_gc_scan_obj" (($x7 p from_s from_e to_ptr_slot))
       i64
       (let*
@@ -374,12 +352,11 @@
               (if (== sub 232) (call-void "rt_gc_scan_range" (+ p 16) next from_s from_e to_ptr_slot))))
           (ret next))))
     (parse-s "rt_gc_sweep_syms" (($x7 tc from_s from_e)) () (attrs noguard)
-      "(routine \"rt_gc_sweep_syms\" (($x7 tc from_s from_e)) -> () (attrs noguard) ($x9 (prev_addr (+ tc
-        104) cur (tc-load weak-sym-head)) (while (!= cur 0) (let ((nxt i64 (load i64 (i64->ptr (+ cur 24))
-        0))) (if (and (u>= cur from_s) (u< cur from_e)) (let ((hdr i64 (load i64 (i64->ptr cur) 0))) (if
-        (!= (and hdr 1) 0) (let ((moved i64 (- hdr 1))) (store i64 (i64->ptr prev_addr) 0 moved) (store
-        i64 (i64->ptr (+ moved 24)) 0 nxt) (set! prev_addr (+ moved 24))) (store i64 (i64->ptr prev_addr)
-        0 nxt))) (set! prev_addr (+ cur 24))) (set! cur nxt)))))")))
+      "(routine\"rt_gc_sweep_syms\"(($x7 tc from_s from_e))->()(attrs noguard)($x9(prev_addr(+ tc 104)cur(
+  tc-load weak-sym-head))(while(!= cur 0)(let((nxt i64($x6(+ cur 24)0)))(if(and(u>= cur from_s)(u< cur
+  from_e))(let((hdr i64($x6 cur 0)))(if(!=(and hdr 1)0)(let((moved i64(- hdr 1)))($x45 prev_addr 0 moved)(
+  $x45(+ moved 24)0 nxt)(set! prev_addr(+ moved 24)))($x45 prev_addr 0 nxt)))(set! prev_addr(+ cur 24)))(
+  set! cur nxt)))))")))
 
 ;; Core allocator and copying-GC routines rt_gc_run through rt_gc_grow_for (part 2 of 2 of xa-air-rt-core-gc-routines).
 (def- xa-air-rt-core-gc-part-2 ()
@@ -789,88 +766,75 @@
 (def- xa-air-rt-core-list-part-1 ()
   '(
     (parse-s "rt_cons_slow" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_cons_slow\" ((a val) (b val)) val (let* ((p i64 (call \"rt_alloc\" 24)) (pp ptr
-        (i64->ptr p))) (store i64 pp 0 6152) (store val pp 8 a) (store val pp 16 b) (ret (i64->val (or p
-        1)))))")
+      "(routine\"rt_cons_slow\"((a val)(b val))val(let*((p i64(call\"rt_alloc\"24))(pp ptr(i64->ptr p)))(
+  store i64 pp 0 6152)(store val pp 8 a)(store val pp 16 b)(ret(i64->val(or p 1)))))")
     (parse-s "rt_b_cons" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_b_cons\" ((a val) (b val)) val ($x8 (cur (hp-get) nxt (+ cur 24)) (if (u<= nxt
-        (hl-get)) (progn (hp-set nxt) (let ((pp ptr (i64->ptr cur))) (store i64 pp 0 6152) (store val pp 8
-        a) (store val pp 16 b) (ret (i64->val (or cur 1))))) (tailcall \"rt_cons_slow\" a b))))")
+      "(routine\"rt_b_cons\"((a val)(b val))val($x8(cur(hp-get)nxt(+ cur 24))(if(u<= nxt(hl-get))(progn(
+  hp-set nxt)(let((pp ptr(i64->ptr cur)))(store i64 pp 0 6152)(store val pp 8 a)(store val pp 16 b)(ret(
+  i64->val(or cur 1)))))(tailcall\"rt_cons_slow\"a b))))")
     (parse-s "rt_b_car" ((p val)) (val) (attrs noguard)
-      "(routine \"rt_b_car\" ((p val)) val (let ((w i64 (val->i64 p))) (if (== w 7) (ret (nil))) (if (!=
-        (and w 7) 1) (tailcall \"rt_err_pair_val\")) (ret (load val (i64->ptr (- w 1)) 8))))")
+      "(routine\"rt_b_car\"((p val))val(let((w i64(val->i64 p)))($x14(== w 7)(nil))(if(!=(and w 7)1)(
+  tailcall\"rt_err_pair_val\"))(ret(load val(i64->ptr(- w 1))8))))")
     (parse-s "rt_b_cdr" ((p val)) (val) (attrs noguard)
-      "(routine \"rt_b_cdr\" ((p val)) val (let ((w i64 (val->i64 p))) (if (== w 7) (ret (nil))) (if (!=
-        (and w 7) 1) (tailcall \"rt_err_pair_val\")) (ret (load val (i64->ptr (- w 1)) 16))))")
+      "(routine\"rt_b_cdr\"((p val))val(let((w i64(val->i64 p)))($x14(== w 7)(nil))(if(!=(and w 7)1)(
+  tailcall\"rt_err_pair_val\"))(ret(load val(i64->ptr(- w 1))16))))")
     (parse-s "rt_b_length" ((v val)) (val) (attrs noguard)
-      "(routine \"rt_b_length\" ((v val)) val ($x8 (w (val->i64 v) tg (and w 7)) (if (== tg 2) (ret
-        (fix-word (shl (load i64 (i64->ptr (- w 2)) 8) 3)))) (if (== tg 5) (let* ((hdr i64 (load i64
-        (i64->ptr (- w 5)) 0)) (sub i64 (and hdr 248))) (if (== sub 104) (ret (fix-word (shl (load i64
-        (i64->ptr (- w 5)) 8) 3)))) (if (or (== sub 120) (== sub 152)) (ret (fix-word (- (shr hdr 8)
-        8)))))) ($x16 (== (tc-load sandbox) 2) \"rt_length_slow\" v) ($x9 (cur w cnt 0) (while (== (and cur
-        7) 1) (set! cnt (+ cnt 1)) (set! cur (val->i64 (load val (i64->ptr (- cur 1)) 16)))) (ret
-        (fix-word (shl cnt 3))))))")
+      "(routine\"rt_b_length\"((v val))val($x8(w(val->i64 v)tg(and w 7))($x14(== tg 2)(fix-word(shl($x6(- w
+  2)8)3)))(if(== tg 5)(let*((hdr i64($x6(- w 5)0))(sub i64(and hdr 248)))($x14(== sub 104)(fix-word(shl($x6(
+  - w 5)8)3)))($x14(or(== sub 120)(== sub 152))(fix-word(-(shr hdr 8)8)))))($x16(==(tc-load sandbox)2)
+  \"rt_length_slow\"v)($x9(cur w cnt 0)(while(==(and cur 7)1)($x23 cnt 1)(set! cur(val->i64(load val(
+  i64->ptr(- cur 1))16))))(ret(fix-word(shl cnt 3))))))")
     (parse-s "rt_length_slow" ((v val)) (val) (attrs noguard)
-      "(routine \"rt_length_slow\" ((v val)) val (let ((cur i64 (val->i64 v)) (cnt i64 0)) (while (== (and
-        cur 7) 1) (set! cnt (+ cnt 1)) (if (== (and cnt 63) 0) (call-void \"rt_sb_charge\" 1)) (set! cur
-        (val->i64 (load val (i64->ptr (- cur 1)) 16)))) (ret (fix-word (shl cnt 3)))))")
+      "(routine\"rt_length_slow\"((v val))val(let((cur i64(val->i64 v))(cnt i64 0))(while(==(and cur 7)1)(
+  $x23 cnt 1)(if(==(and cnt 63)0)(call-void\"rt_sb_charge\"1))(set! cur(val->i64(load val(i64->ptr(- cur 1))
+  16))))(ret(fix-word(shl cnt 3)))))")
     (parse-s "rt_b_nth" ((idx val) (lst val)) (val) (attrs noguard)
-      "(routine \"rt_b_nth\" ((idx val) (lst val)) val (let ((wi i64 (val->i64 idx))) ($x16 (or (!= (and wi
-        7) 0) (== (tc-load sandbox) 2)) \"rt_nth_slow\" idx lst) ($x9 (i (sar wi 3) cur (val->i64 lst)) (if
-        (< i 0) (ret (nil))) (while (> i 0) (if (!= (and cur 7) 1) (ret (nil))) (set! cur (val->i64 (load
-        val (i64->ptr (- cur 1)) 16))) (set! i (- i 1))) ($x14 (== (and cur 7) 1) (load val (i64->ptr (-
-        cur 1)) 8)) (ret (nil)))))")
+      "(routine\"rt_b_nth\"((idx val)(lst val))val(let((wi i64(val->i64 idx)))($x16(or(!=(and wi 7)0)(==(
+  tc-load sandbox)2))\"rt_nth_slow\"idx lst)($x9(i(sar wi 3)cur(val->i64 lst))($x14(< i 0)(nil))(while(> i 0
+  )($x14(!=(and cur 7)1)(nil))(set! cur(val->i64(load val(i64->ptr(- cur 1))16)))($x24 i 1))($x14(==(and cur
+  7)1)(load val(i64->ptr(- cur 1))8))(ret(nil)))))")
     (parse-s "rt_nth_slow" ((idx val) (lst val)) (val) (attrs noguard)
-      "(routine \"rt_nth_slow\" ((idx val) (lst val)) val (let ((wi i64 (val->i64 idx))) ($x11 (!= (and wi
-        7) 0) (call-void \"rt_err_not_num\") (ret (nil))) ($x9 (i (sar wi 3) cur (val->i64 lst)) (if (< i 0)
-        (ret (nil))) (if (== (tc-load sandbox) 2) (while (and (> i 0) (== (and cur 7) 1)) ($x13 (and i 63)
-        (call-void \"rt_sb_charge\" 1)) (set! cur (val->i64 (load val (i64->ptr (- cur 1)) 16))) (set! i (-
-        i 1))) (while (and (> i 0) (== (and cur 7) 1)) (set! cur (val->i64 (load val (i64->ptr (- cur 1))
-        16))) (set! i (- i 1)))) (if (== (and cur 7) 1) (ret (load val (i64->ptr (- cur 1)) 8)) (ret
-        (nil))))))")
+      "(routine\"rt_nth_slow\"((idx val)(lst val))val(let((wi i64(val->i64 idx)))($x11(!=(and wi 7)0)(
+  call-void\"rt_err_not_num\")(ret(nil)))($x9(i(sar wi 3)cur(val->i64 lst))($x14(< i 0)(nil))(if(==(tc-load
+  sandbox)2)(while(and(> i 0)(==(and cur 7)1))($x13(and i 63)(call-void\"rt_sb_charge\"1))(set! cur(val->i64
+  (load val(i64->ptr(- cur 1))16)))($x24 i 1))(while(and(> i 0)(==(and cur 7)1))(set! cur(val->i64(load val(
+  i64->ptr(- cur 1))16)))($x24 i 1)))(if(==(and cur 7)1)(ret(load val(i64->ptr(- cur 1))8))(ret(nil))))))")
     (parse-s "rt_b_elt" ((col val) (idx val)) (val) (attrs noguard)
-      "(routine \"rt_b_elt\" ((col val) (idx val)) val ($x12 (and (val->i64 idx) 7) (tailcall
-        \"rt_err_not_num_val\")) ($x8 (w (val->i64 col) tg (and w 7)) ($x16 (== tg 2) \"rt_b_string_ref\" col
-        idx) (if (== tg 5) (let ((hdr i64 (load i64 (i64->ptr (- w 5)) 0))) (if (== (and hdr 248) 104)
-        (tailcall \"rt_b_vec_ref\" col idx)))) (tailcall \"rt_b_nth\" idx col)))")))
+      "(routine\"rt_b_elt\"((col val)(idx val))val($x12(and(val->i64 idx)7)(tailcall\"rt_err_not_num_val\"))
+  ($x8(w(val->i64 col)tg(and w 7))($x16(== tg 2)\"rt_b_string_ref\"col idx)(if(== tg 5)(let((hdr i64($x6(- w
+  5)0)))(if(==(and hdr 248)104)(tailcall\"rt_b_vec_ref\"col idx))))(tailcall\"rt_b_nth\"idx col)))")))
 
 ;; Core pair and list routines rt_reverse_slow through rt_b_append (part 2 of 6 of xa-air-rt-core-list-routines).
 (def- xa-air-rt-core-list-part-2 ()
   '(
     (routine "rt_reverse_slow" ((lst val)) val (tailcall "rt_reverse_onto" lst (nil)))
     (parse-s "rt_reverse_onto" ((lst val) (acc val)) (val) nil
-      "(routine \"rt_reverse_onto\" ((lst val) (acc val)) -> (val) (let ((cur val lst) (out val acc) (sb
-        i64 (tc-load sandbox))) (if (!= sb 2) (progn (while (== (and (val->i64 cur) 7) 1) (let* ((cp ptr
-        (i64->ptr (- (val->i64 cur) 1))) (hd val (load val cp 8)) (tl val (load val cp 16)) ($x2 hp0
-        (hp-get) nxt (+ hp0 24))) (if (u<= nxt (hl-get)) (progn (hp-set nxt) (let ((pp ptr (i64->ptr
-        hp0))) (store i64 pp 0 6152) (store val pp 8 hd) (store val pp 16 out)) (set! out (i64->val (or
-        hp0 1)))) (set! out (call \"rt_b_cons\" hd out))) (set! cur tl))) (ret out))) (call-void
-        \"rt_sandbox_tick\") (while (== (and (val->i64 cur) 7) 1) (call-void \"rt_sandbox_tick\") (let ((hd
-        val (load val (i64->ptr (- (val->i64 cur) 1)) 8)) (tl val (load val (i64->ptr (- (val->i64 cur)
-        1)) 16))) ($x10 out (call \"rt_b_cons\" hd out) cur tl))) (ret out)))")
+      "(routine\"rt_reverse_onto\"((lst val)(acc val))->(val)(let((cur val lst)(out val acc)(sb i64(tc-load
+  sandbox)))(if(!= sb 2)(progn(while(==(and(val->i64 cur)7)1)(let*((cp ptr(i64->ptr(-(val->i64 cur)1)))(hd
+  val(load val cp 8))(tl val(load val cp 16))($x2 hp0(hp-get)nxt(+ hp0 24)))(if(u<= nxt(hl-get))(progn(
+  hp-set nxt)(let((pp ptr(i64->ptr hp0)))(store i64 pp 0 6152)(store val pp 8 hd)(store val pp 16 out))(set!
+  out(i64->val(or hp0 1))))(set! out(call\"rt_b_cons\"hd out)))(set! cur tl)))(ret out)))(call-void
+  \"rt_sandbox_tick\")(while(==(and(val->i64 cur)7)1)(call-void\"rt_sandbox_tick\")(let((hd val(load val(
+  i64->ptr(-(val->i64 cur)1))8))(tl val(load val(i64->ptr(-(val->i64 cur)1))16)))($x10 out(call\"rt_b_cons\"
+  hd out)cur tl)))(ret out)))")
     (parse-s "rt_b_reverse" ((lst val)) (val) (attrs noguard)
-      "(routine \"rt_b_reverse\" ((lst val)) val (if (== (tc-load sandbox) 2) (tailcall \"rt_reverse_onto\"
-        lst (nil))) ($x9 (c (val->i64 lst)) (if (!= (and (- c 1) 7) 0) (ret (nil))) ($x8 (cur0 (hp-get)
-        nxt0 (+ cur0 24)) (if (u> nxt0 (hl-get)) (tailcall \"rt_reverse_onto\" lst (nil))) (hp-set nxt0)
-        (store i64 (i64->ptr cur0) 0 6152) (store val (i64->ptr cur0) 8 (load val (i64->ptr c) 7)) (store
-        i64 (i64->ptr cur0) 16 7)) (set! c (val->i64 (load val (i64->ptr c) 15))) (while (== (and (- c 1)
-        7) 0) ($x8 (cur (hp-get) nxt (+ cur 24)) ($x16 (u> nxt (hl-get)) \"rt_reverse_onto\" (i64->val c)
-        (i64->val (- cur 23))) (hp-set nxt) (store i64 (i64->ptr cur) 0 6152) (store val (i64->ptr cur) 8
-        (load val (i64->ptr c) 7)) (store i64 (i64->ptr cur) 16 (- cur 23)) (set! c (val->i64 (load val
-        (i64->ptr c) 15))))) (ret (i64->val (- (hp-get) 23)))))")
+      "(routine\"rt_b_reverse\"((lst val))val(if(==(tc-load sandbox)2)(tailcall\"rt_reverse_onto\"lst(nil)))
+  ($x9(c(val->i64 lst))($x14(!=(and(- c 1)7)0)(nil))($x8(cur0(hp-get)nxt0(+ cur0 24))(if(u> nxt0(hl-get))(
+  tailcall\"rt_reverse_onto\"lst(nil)))(hp-set nxt0)($x45 cur0 0 6152)($x50 cur0 8(load val(i64->ptr c)7))(
+  $x45 cur0 16 7))(set! c(val->i64(load val(i64->ptr c)15)))(while(==(and(- c 1)7)0)($x8(cur(hp-get)nxt(+
+  cur 24))($x16(u> nxt(hl-get))\"rt_reverse_onto\"(i64->val c)(i64->val(- cur 23)))(hp-set nxt)($x45 cur 0
+  6152)($x50 cur 8(load val(i64->ptr c)7))($x45 cur 16(- cur 23))(set! c(val->i64(load val(i64->ptr c)15))))
+  )(ret(i64->val(-(hp-get)23)))))")
     (parse-s "rt_b_list" ((argc i64) (argv ptr)) (val) (attrs noguard)
-      "(routine \"rt_b_list\" ((argc i64) (argv ptr)) val (if (<= argc 0) (ret (nil))) (if (<= argc
-        33554432) ($x8 (totb (* argc 24) hp0 (hp-get) nxt (+ hp0 totb)) (if (u<= nxt (hl-get)) (progn
-        (hp-set nxt) ($x9 (wp hp0 av (ptr->i64 argv) last (- argc 1) i 0) (while (< i last) (let ((nwp i64
-        (+ wp 24))) (store i64 (i64->ptr wp) 0 6152) (store val (i64->ptr wp) 8 (loadx val (i64->ptr av) i
-        8 0)) (store i64 (i64->ptr wp) 16 (or nwp 1)) (set! wp nwp) (set! i (+ i 1)))) (store i64
-        (i64->ptr wp) 0 6152) (store val (i64->ptr wp) 8 (loadx val (i64->ptr av) last 8 0)) (store i64
-        (i64->ptr wp) 16 7) (ret (i64->val (or hp0 1)))))))) (tailcall \"rt_variadic_list\" (nil) argc
-        (ptr->i64 argv)))")
+      "(routine\"rt_b_list\"((argc i64)(argv ptr))val($x14(<= argc 0)(nil))(if(<= argc 33554432)($x8(totb(*
+  argc 24)hp0(hp-get)nxt(+ hp0 totb))(if(u<= nxt(hl-get))(progn(hp-set nxt)($x9(wp hp0 av(ptr->i64 argv)last
+  (- argc 1)i 0)(while(< i last)(let((nwp i64(+ wp 24)))($x45 wp 0 6152)($x50 wp 8(loadx val(i64->ptr av)i 8
+  0))($x45 wp 16(or nwp 1))(set! wp nwp)($x23 i 1)))($x45 wp 0 6152)($x50 wp 8(loadx val(i64->ptr av)last 8
+  0))($x45 wp 16 7)(ret(i64->val(or hp0 1))))))))(tailcall\"rt_variadic_list\"(nil)argc(ptr->i64 argv)))")
     (parse-s "rt_variadic_list" ((args val) ($x7 argc argv)) (val) nil
-      "(routine \"rt_variadic_list\" ((args val) ($x7 argc argv)) -> (val) (let ((av i64 argv) (acc val
-        (nil)) (i i64 (- argc 1))) (while (>= i 0) (let ((elem val (call \"rt_variadic_arg\" args av i)))
-        (set! acc (call \"rt_b_cons\" elem acc)) (set! i (- i 1)))) (ret acc)))")
+      "(routine\"rt_variadic_list\"((args val)($x7 argc argv))->(val)(let((av i64 argv)(acc val(nil))(i i64(
+  - argc 1)))(while(>= i 0)(let((elem val(call\"rt_variadic_arg\"args av i)))(set! acc(call\"rt_b_cons\"elem
+  acc))($x24 i 1)))(ret acc)))")
     (routine "rt_b_append" ((argc i64) (argv ptr))
       ->
       (val)
@@ -880,39 +844,34 @@
 (def- xa-air-rt-core-list-part-3 ()
   '(
     (parse-s "rt_variadic_append" ((args val) ($x7 argc argv)) (val) nil
-      "(routine \"rt_variadic_append\" ((args val) ($x7 argc argv)) -> (val) (if (<= argc 0) (ret (nil)))
-        ($x14 (== argc 1) (call \"rt_variadic_arg\" args argv 0)) ($x9 (av argv lim (- argc 1)) (if (and (==
-        (val->i64 args) 7) (!= (tc-load sandbox) 2)) ($x9 (n 0 i0 0) (while (and (< i0 lim) (<= n
-        33554432)) ($x9 (c0 (val->i64 (loadx val (i64->ptr av) i0 8 0))) (while (and (== (and c0 7) 1) (<=
-        n 33554432)) (set! n (+ n 1)) (set! c0 (val->i64 (load val (i64->ptr (- c0 1)) 16))))) (set! i0 (+
-        i0 1))) ($x14 (== n 0) (loadx val (i64->ptr av) lim 8 0)) (if (<= n 33554432) ($x8 (totb (* n 24)
-        hp0 (hp-get) hlim (hl-get) nxt (+ hp0 totb)) ($x11 (and (u>= nxt hp0) (u<= nxt hlim)) (hp-set nxt)
-        ($x9 (wp hp0 i1 0) (while (< i1 lim) ($x9 (c1 (val->i64 (loadx val (i64->ptr av) i1 8 0))) (while
-        (== (and c1 7) 1) (let* ((cp ptr (i64->ptr (- c1 1))) (hd val (load val cp 8)) (tl i64 (val->i64
-        (load val cp 16))) (wpp ptr (i64->ptr wp)) (nwp i64 (+ wp 24))) (store i64 wpp 0 6152) (store val
-        wpp 8 hd) (store val wpp 16 (i64->val (or nwp 1))) (set! wp nwp) (set! c1 tl)))) ($x23 i1 1))
-        (store val (i64->ptr (- wp 24)) 16 (loadx val (i64->ptr av) lim 8 0)) (ret (i64->val (or hp0
-        1))))))))) (let ((head val (nil)) (tail val (nil)) (i i64 0)) (if (!= (val->i64 args) 7) ($x9 (j
-        (- lim 1)) (while (>= j 0) (let ((arg val (call \"rt_variadic_arg\" args av j))) ($x11 (and (!=
-        (val->i64 arg) 7) (!= (and (val->i64 arg) 7) 1)) (call-void \"rt_fatal_str\" (call \"rt_str_append2\"
-        (call \"rt_str_append2\" (data \"rt_d_msg_append_arg\") (call \"rt_type_name\" arg)) (data \"rt_d_nl\")))
-        (ret (nil)))) (set! j (- j 1))))) (while (< i lim) (let ((cur val (call \"rt_variadic_arg\" args av
-        i))) (while (== (and (val->i64 cur) 7) 1) (let* ((cp i64 (- (val->i64 cur) 1)) (hd val (load val
-        (i64->ptr cp) 8)) (nxt val (load val (i64->ptr cp) 16)) (node val (call \"rt_b_cons\" hd (nil))))
-        (if (== (val->i64 tail) 7) (progn ($x10 head node tail node)) ($x9 (slot (+ (- (val->i64 tail) 1)
-        16)) (store val (i64->ptr slot) 0 node) (call-void \"rt_rem_slot\" slot (val->i64 node)) (set! tail
-        node))) (set! cur nxt)))) (set! i (+ i 1))) (let ((last val (call \"rt_variadic_arg\" args av lim)))
-        (if (== (val->i64 tail) 7) (ret last) ($x9 (slot (+ (- (val->i64 tail) 1) 16)) (store val
-        (i64->ptr slot) 0 last) (call-void \"rt_rem_slot\" slot (val->i64 last)) (ret head)))))))")
+      "(routine\"rt_variadic_append\"((args val)($x7 argc argv))->(val)($x14(<= argc 0)(nil))($x14(== argc 1
+  )(call\"rt_variadic_arg\"args argv 0))($x9(av argv lim(- argc 1))(if(and(==(val->i64 args)7)(!=(tc-load
+  sandbox)2))($x9(n 0 i0 0)(while(and(< i0 lim)(<= n 33554432))($x9(c0(val->i64(loadx val(i64->ptr av)i0 8 0
+  )))(while(and(==(and c0 7)1)(<= n 33554432))($x23 n 1)(set! c0(val->i64(load val(i64->ptr(- c0 1))16)))))(
+  $x23 i0 1))($x14(== n 0)(loadx val(i64->ptr av)lim 8 0))(if(<= n 33554432)($x8(totb(* n 24)hp0(hp-get)hlim
+  (hl-get)nxt(+ hp0 totb))($x11(and(u>= nxt hp0)(u<= nxt hlim))(hp-set nxt)($x9(wp hp0 i1 0)(while(< i1 lim)
+  ($x9(c1(val->i64(loadx val(i64->ptr av)i1 8 0)))(while(==(and c1 7)1)(let*((cp ptr(i64->ptr(- c1 1)))(hd
+  val(load val cp 8))(tl i64(val->i64(load val cp 16)))(wpp ptr(i64->ptr wp))(nwp i64(+ wp 24)))(store i64
+  wpp 0 6152)(store val wpp 8 hd)(store val wpp 16(i64->val(or nwp 1)))(set! wp nwp)(set! c1 tl))))($x23 i1
+  1))($x50(- wp 24)16(loadx val(i64->ptr av)lim 8 0))(ret(i64->val(or hp0 1)))))))))(let((head val(nil))(
+  tail val(nil))(i i64 0))(if(!=(val->i64 args)7)($x9(j(- lim 1))(while(>= j 0)(let((arg val(call
+  \"rt_variadic_arg\"args av j)))($x11(and(!=(val->i64 arg)7)(!=(and(val->i64 arg)7)1))(call-void
+  \"rt_fatal_str\"(call\"rt_str_append2\"(call\"rt_str_append2\"(data\"rt_d_msg_append_arg\")(call
+  \"rt_type_name\"arg))(data\"rt_d_nl\")))(ret(nil))))($x24 j 1))))(while(< i lim)(let((cur val(call
+  \"rt_variadic_arg\"args av i)))(while(==(and(val->i64 cur)7)1)(let*((cp i64(-(val->i64 cur)1))(hd val(load
+  val(i64->ptr cp)8))(nxt val(load val(i64->ptr cp)16))(node val(call\"rt_b_cons\"hd(nil))))(if(==(val->i64
+  tail)7)(progn($x10 head node tail node))($x9(slot(+(-(val->i64 tail)1)16))($x50 slot 0 node)(call-void
+  \"rt_rem_slot\"slot(val->i64 node))(set! tail node)))(set! cur nxt))))($x23 i 1))(let((last val(call
+  \"rt_variadic_arg\"args av lim)))(if(==(val->i64 tail)7)(ret last)($x9(slot(+(-(val->i64 tail)1)16))($x50
+  slot 0 last)(call-void\"rt_rem_slot\"slot(val->i64 last))(ret head)))))))")
     (parse-s "rt_core_eq_self_kind" ((w i64)) (i64) (attrs noguard)
-      "(routine \"rt_core_eq_self_kind\" ((w i64)) i64 (let ((tg i64 (and w 7))) (if (== tg 1) (ret 2)) (if
-        (!= tg 5) (ret 0)) (let ((sub i64 (and (load i64 (i64->ptr (- w 5)) 0) 248))) (if (or (== sub 216)
-        (== sub 56) (== sub 88) (== sub 120)) (ret 1)) (if (== sub 104) (ret 2)) (ret 0))))")
+      "(routine\"rt_core_eq_self_kind\"((w i64))i64(let((tg i64(and w 7)))($x14(== tg 1)2)($x14(!= tg 5)0)(
+  let((sub i64(and($x6(- w 5)0)248)))($x14(or(== sub 216)(== sub 56)(== sub 88)(== sub 120))1)($x14(== sub
+  104)2)(ret 0))))")
     (parse-s "rt_core_nan_cand" ((w i64)) (i64) (attrs noguard)
-      "(routine \"rt_core_nan_cand\" ((w i64)) i64 (let ((tg i64 (and w 7))) (if (== tg 1) (ret 1)) (if (!=
-        tg 5) (ret 0)) (let* ((op ptr (i64->ptr (- w 5))) (sub i64 (and (load i64 op 0) 248))) (if (== sub
-        216) (let ((fv f64 (load f64 op 8))) (ret (if (f-ord fv fv) 0 2)))) (if (or (== sub 56) (== sub
-        88) (== sub 104) (== sub 120)) (ret 1)) (ret 0))))")))
+      "(routine\"rt_core_nan_cand\"((w i64))i64(let((tg i64(and w 7)))($x14(== tg 1)1)($x14(!= tg 5)0)(let*(
+  (op ptr(i64->ptr(- w 5)))(sub i64(and(load i64 op 0)248)))(if(== sub 216)(let((fv f64(load f64 op 8)))(ret
+  (if(f-ord fv fv)0 2))))($x14(or(== sub 56)(== sub 88)(== sub 104)(== sub 120))1)(ret 0))))")))
 
 ;; Returns the tag-5 (boxed object) step of rt_core_has_nan, spliced into its scan loop: it checks f64 boxes and unboxed
 ;; float payloads directly and pushes NaN candidates from generic vectors onto the explicit stack.
@@ -1078,85 +1037,67 @@
 (def- xa-air-rt-core-list-part-5 ()
   '(
     (parse-s "rt_equal_bool" ((a val) (b val)) (i64) nil
-      "(routine \"rt_equal_bool\" ((a val) (b val)) -> (i64) (let ((ca val a) (cb val b)) (while (== 1 1)
-        ($x9 (wa (val->i64 ca) wb (val->i64 cb)) (if (== wa wb) ($x9 (t0 (and wa 7)) (if (and (!= t0 1)
-        (!= t0 5)) (ret 1)) ($x9 (sk (call \"rt_core_eq_self_kind\" wa)) (if (== sk 0) (ret 1)) ($x14 (== sk
-        2) ($x13 (call \"rt_core_has_nan\" wa) 1 0))))) ($x9 (ta (and wa 7) tb (and wb 7)) (if (!= ta tb)
-        (ret 0)) (if (== ta 2) ($x8 (oa (- wa 2) ob (- wb 2) la (load i64 (i64->ptr oa) 8) lb (load i64
-        (i64->ptr ob) 8)) (if (!= la lb) (ret 0)) ($x9 (pa (+ oa 16) pb (+ ob 16) k 0) ($x11 (>= la 8)
-        (while (<= (+ k 8) la) ($x14 (!= ($x6 (+ pa k) 0) ($x6 (+ pb k) 0)) 0) (set! k (+ k 8))) ($x14 (!=
-        ($x6 (+ pa (- la 8)) 0) ($x6 (+ pb (- la 8)) 0)) 0) (ret 1)) ($x11 (>= la 4) ($x14 (!= ($x29
-        (i64->ptr pa) 0) ($x29 (i64->ptr pb) 0)) 0) ($x14 (!= ($x29 (i64->ptr (+ pa (- la 4))) 0) ($x29
-        (i64->ptr (+ pb (- la 4))) 0)) 0) (ret 1)) (while (< k la) (let ((ba i8 (load i8 (i64->ptr pa) k))
-        (bb i8 (load i8 (i64->ptr pb) k))) (if (!= (zext i64 ba) (zext i64 bb)) (ret 0)) (set! k (+ k
-        1))))) (ret 1))) (if (== ta 3) (let ((sa val (call \"rt_b_symbol_to_string\" ca)) (sb val (call
-        \"rt_b_symbol_to_string\" cb))) (tailcall \"rt_equal_bool\" sa sb))) (if (== ta 1) (let* ((ha val
-        (load val (i64->ptr (- wa 1)) 8)) (hb val (load val (i64->ptr (- wb 1)) 8))) ($x13 (call
-        \"rt_equal_bool\" ha hb) (ret 0)) ($x10 ca (load val (i64->ptr (- (val->i64 ca) 1)) 16) cb (load val
-        (i64->ptr (- (val->i64 cb) 1)) 16)) (continue))) (if (== ta 5) ($x8 (pa_i (- wa 5) pb_i (- wb 5)
-        ha (load i64 (i64->ptr pa_i) 0) hb (load i64 (i64->ptr pb_i) 0) suba (and ha 248) subb (and hb
-        248)) (if (!= suba subb) (ret 0)) (if (== suba 216) (ret (if (f== (load f64 (i64->ptr pa_i) 8)
-        (load f64 (i64->ptr pb_i) 8)) 1 0))) (if (== suba 56) ($x9 (la (load i64 (i64->ptr pa_i) 8) lb
-        (load i64 (i64->ptr pb_i) 8)) (if (!= la lb) (ret 0)) (let ((k i64 0)) (while (< k la) (if (not
-        (f== (loadx f64 (i64->ptr pa_i) k 8 16) (loadx f64 (i64->ptr pb_i) k 8 16))) (ret 0)) (set! k (+ k
-        1))) (ret 1)))) (if (== suba 88) ($x9 (la (load i64 (i64->ptr pa_i) 8) lb (load i64 (i64->ptr
-        pb_i) 8)) (if (!= la lb) (ret 0)) (let ((k i64 0)) (while (< k la) (if (not (f== (f32->f64 (loadx
-        f32 (i64->ptr pa_i) k 4 16)) (f32->f64 (loadx f32 (i64->ptr pb_i) k 4 16)))) (ret 0)) (set! k (+ k
-        1))) (ret 1)))) ($x11 (== suba 120) (if (!= ha hb) (ret 0)) (let ((s0a val (load val (i64->ptr
-        pa_i) 8)) (s0b val (load val (i64->ptr pb_i) 8))) (if (!= (val->i64 s0a) (val->i64 s0b)) ($x13
-        (call \"rt_equal_bool\" s0a s0b) (ret 0)))) ($x9 (n (shr (- (shr ha 8) 16) 3) k 0) (while (< k n)
-        ($x9 (pa_c (- (val->i64 ca) 5) pb_c (- (val->i64 cb) 5)) (if (not (f== (loadx f64 (i64->ptr pa_c)
-        k 8 16) (loadx f64 (i64->ptr pb_c) k 8 16))) (ret 0))) (set! k (+ k 1))) (ret 1))) (if (!= suba
-        104) (ret 0)) ($x9 (la (load i64 (i64->ptr pa_i) 8) lb (load i64 (i64->ptr pb_i) 8)) (if (!= la
-        lb) (ret 0)) (let ((k i64 0)) (while (< k la) (let ((ea val (loadx val (i64->ptr (- (val->i64 ca)
-        5)) k 8 16)) (eb val (loadx val (i64->ptr (- (val->i64 cb) 5)) k 8 16))) ($x13 (call
-        \"rt_equal_bool\" ea eb) (ret 0)) (set! k (+ k 1))))) (ret 1)))) (ret 0)))) (ret 0)))")
+      "(routine\"rt_equal_bool\"((a val)(b val))->(i64)(let((ca val a)(cb val b))(while(== 1 1)($x9(wa(
+  val->i64 ca)wb(val->i64 cb))(if(== wa wb)($x9(t0(and wa 7))($x14(and(!= t0 1)(!= t0 5))1)($x9(sk(call
+  \"rt_core_eq_self_kind\"wa))($x14(== sk 0)1)($x14(== sk 2)($x13(call\"rt_core_has_nan\"wa)1 0)))))($x9(ta(
+  and wa 7)tb(and wb 7))($x14(!= ta tb)0)(if(== ta 2)($x8(oa(- wa 2)ob(- wb 2)la($x6 oa 8)lb($x6 ob 8))($x14
+  (!= la lb)0)($x9(pa(+ oa 16)pb(+ ob 16)k 0)($x11(>= la 8)(while(<=(+ k 8)la)($x14(!=($x6(+ pa k)0)($x6(+
+  pb k)0))0)($x23 k 8))($x14(!=($x6(+ pa(- la 8))0)($x6(+ pb(- la 8))0))0)(ret 1))($x11(>= la 4)($x14(!=(
+  $x29(i64->ptr pa)0)($x29(i64->ptr pb)0))0)($x14(!=($x29(i64->ptr(+ pa(- la 4)))0)($x29(i64->ptr(+ pb(- la
+  4)))0))0)(ret 1))(while(< k la)(let((ba i8(load i8(i64->ptr pa)k))(bb i8(load i8(i64->ptr pb)k)))($x14(!=(
+  zext i64 ba)(zext i64 bb))0)($x23 k 1))))(ret 1)))(if(== ta 3)(let((sa val(call\"rt_b_symbol_to_string\"ca
+  ))(sb val(call\"rt_b_symbol_to_string\"cb)))(tailcall\"rt_equal_bool\"sa sb)))(if(== ta 1)(let*((ha val(
+  load val(i64->ptr(- wa 1))8))(hb val(load val(i64->ptr(- wb 1))8)))($x13(call\"rt_equal_bool\"ha hb)(ret 0
+  ))($x10 ca(load val(i64->ptr(-(val->i64 ca)1))16)cb(load val(i64->ptr(-(val->i64 cb)1))16))(continue)))(if
+  (== ta 5)($x8(pa_i(- wa 5)pb_i(- wb 5)ha($x6 pa_i 0)hb($x6 pb_i 0)suba(and ha 248)subb(and hb 248))($x14(
+  != suba subb)0)($x14(== suba 216)(if(f==(load f64(i64->ptr pa_i)8)(load f64(i64->ptr pb_i)8))1 0))(if(==
+  suba 56)($x9(la($x6 pa_i 8)lb($x6 pb_i 8))($x14(!= la lb)0)(let((k i64 0))(while(< k la)($x14(not(f==(
+  loadx f64(i64->ptr pa_i)k 8 16)(loadx f64(i64->ptr pb_i)k 8 16)))0)($x23 k 1))(ret 1))))(if(== suba 88)(
+  $x9(la($x6 pa_i 8)lb($x6 pb_i 8))($x14(!= la lb)0)(let((k i64 0))(while(< k la)($x14(not(f==(f32->f64(
+  loadx f32(i64->ptr pa_i)k 4 16))(f32->f64(loadx f32(i64->ptr pb_i)k 4 16))))0)($x23 k 1))(ret 1))))($x11(
+  == suba 120)($x14(!= ha hb)0)(let((s0a val(load val(i64->ptr pa_i)8))(s0b val(load val(i64->ptr pb_i)8)))(
+  if(!=(val->i64 s0a)(val->i64 s0b))($x13(call\"rt_equal_bool\"s0a s0b)(ret 0))))($x9(n(shr(-(shr ha 8)16)3)
+  k 0)(while(< k n)($x9(pa_c(-(val->i64 ca)5)pb_c(-(val->i64 cb)5))($x14(not(f==(loadx f64(i64->ptr pa_c)k 8
+  16)(loadx f64(i64->ptr pb_c)k 8 16)))0))($x23 k 1))(ret 1)))($x14(!= suba 104)0)($x9(la($x6 pa_i 8)lb($x6
+  pb_i 8))($x14(!= la lb)0)(let((k i64 0))(while(< k la)(let((ea val(loadx val(i64->ptr(-(val->i64 ca)5))k 8
+  16))(eb val(loadx val(i64->ptr(-(val->i64 cb)5))k 8 16)))($x13(call\"rt_equal_bool\"ea eb)(ret 0))($x23 k
+  1))))(ret 1))))(ret 0))))(ret 0)))")
     (routine "rt_equal_slow" ((a val) (b val)) val (ret ($x12 (call "rt_equal_bool" a b) (true) (nil))))))
 
 ;; Core pair and list routines rt_b_equal (part 6 of 6 of xa-air-rt-core-list-routines).
 (def- xa-air-rt-core-list-part-6 ()
   '(
     (parse-s "rt_b_equal" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_b_equal\" ((a val) (b val)) val ($x9 (wa (val->i64 a) wb (val->i64 b)) ($x11 (== wa
-        wb) (if (!= (and wa 3) 1) (ret (true))) (tailcall \"rt_equal_slow\" a b)) ($x12 (and (xor wa wb) 7)
-        (ret (nil))) (let ((ta i64 (and wa 7))) ($x11 (== ta 2) ($x16 (== (tc-load sandbox) 2)
-        \"rt_equal_slow\" a b) (let ((la i64 (load i64 (i64->ptr wa) 6))) (if (!= la (load i64 (i64->ptr wb)
-        6)) (ret (nil))) (if (== la 0) (ret (true))) (if (u<= la 8) ($x9 (diff (xor (load i64 (i64->ptr
-        wa) 14) (load i64 (i64->ptr wb) 14)) mask (shr -1 (shl (- 8 la) 3))) (ret ($x13 (and diff mask)
-        (true) (nil))))) (if (u<= la 16) ($x9 (d0 (xor (load i64 (i64->ptr wa) 14) (load i64 (i64->ptr wb)
-        14)) d1 (xor (load i64 (i64->ptr (+ wa la)) 6) (load i64 (i64->ptr (+ wb la)) 6))) (ret (if (==
-        (or d0 d1) 0) (true) (nil))))) (impl (x86-64 (let ((pa ptr (i64->ptr (+ wa 14))) (pb ptr (i64->ptr
-        (+ wb 14)))) ($x14 (u<= la 32) (select (== (and (vmask (veq (vload (vec i8 16) pa 0) (vload (vec
-        i8 16) pb 0))) (vmask (veq (vload (vec i8 16) pa (- la 16)) (vload (vec i8 16) pb (- la 16)))))
-        65535) (true) (nil))) ($x11 (and (u>= la 64) (!= (load i64 (i64->ptr (sym-addr \"rt_has_avx2_fma\"))
-        0) 0)) ($x11 (!= (and (vmask (veq (vload (vec i8 32) pa (- la 64)) (vload (vec i8 32) pb (- la
-        64)))) (vmask (veq (vload (vec i8 32) pa (- la 32)) (vload (vec i8 32) pb (- la 32)))))
-        4294967295) (vzeroupper) (ret (nil))) ($x9 (k (shr (- la 1) 6)) (while (> k 0) ($x11 (!= (and
-        (vmask (veq (vload (vec i8 32) pa 0) (vload (vec i8 32) pb 0))) (vmask (veq (vload (vec i8 32) pa
-        32) (vload (vec i8 32) pb 32)))) 4294967295) (vzeroupper) (ret (nil))) ($x10 pa (ptr+ pa 64) pb
-        (ptr+ pb 64)) (set! k (- k 1)))) (vzeroupper) (ret (true))) (if (!= (and (vmask (veq (vload (vec
-        i8 16) pa (- la 32)) (vload (vec i8 16) pb (- la 32)))) (vmask (veq (vload (vec i8 16) pa (- la
-        16)) (vload (vec i8 16) pb (- la 16))))) 65535) (ret (nil))) ($x9 (k (shr (- la 1) 5)) (while (> k
-        0) (if (!= (and (vmask (veq (vload (vec i8 16) pa 0) (vload (vec i8 16) pb 0))) (vmask (veq (vload
-        (vec i8 16) pa 16) (vload (vec i8 16) pb 16)))) 65535) (ret (nil))) ($x10 pa (ptr+ pa 32) pb (ptr+
-        pb 32)) (set! k (- k 1)))) (ret (true)))) (aarch64 (let ((pa ptr (i64->ptr (+ wa 14))) (pb ptr
-        (i64->ptr (+ wb 14)))) ($x14 (u<= la 32) (select (== (vred max (vadd (veq (vload (vec i8 16) pa 0)
-        (vload (vec i8 16) pb 0)) (veq (vload (vec i8 16) pa (- la 16)) (vload (vec i8 16) pb (- la
-        16))))) -2) (true) (nil))) (if (!= (vred max (vadd (veq (vload (vec i8 16) pa (- la 32)) (vload
-        (vec i8 16) pb (- la 32))) (veq (vload (vec i8 16) pa (- la 16)) (vload (vec i8 16) pb (- la
-        16))))) -2) (ret (nil))) ($x9 (k (shr (- la 1) 5)) (while (> k 0) (if (!= (vred max (vadd (veq
-        (vload (vec i8 16) pa 0) (vload (vec i8 16) pb 0)) (veq (vload (vec i8 16) pa 16) (vload (vec i8
-        16) pb 16)))) -2) (ret (nil))) ($x10 pa (ptr+ pa 32) pb (ptr+ pb 32)) (set! k (- k 1)))) (ret
-        (true)))) (portable ($x14 (u<= la 32) (if (and (== (load i64 (i64->ptr wa) 14) (load i64 (i64->ptr
-        wb) 14)) (== ($x6 wa 22) ($x6 wb 22)) (== ($x6 (+ wa la) -2) ($x6 (+ wb la) -2)) (== (load i64
-        (i64->ptr (+ wa la)) 6) (load i64 (i64->ptr (+ wb la)) 6))) (true) (nil))) ($x9 (k 0 lim (- la 8))
-        (while (u< k lim) ($x14 (!= ($x6 (+ wa k) 14) ($x6 (+ wb k) 14)) (nil)) (set! k (+ k 8))) (ret (if
-        (== ($x6 (+ wa lim) 14) ($x6 (+ wb lim) 14)) (true) (nil)))))))) (if (and (== ta 5) (!= (tc-load
-        sandbox) 2)) (let ((sub i64 (and (load i64 (i64->ptr wa) -5) 248))) (if (and (== sub (and (load
-        i64 (i64->ptr wb) -5) 248)) (or (== sub 136) (== sub 184) (== sub 248))) ($x9 (n (load i64
-        (i64->ptr wa) 3)) (if (!= n (load i64 (i64->ptr wb) 3)) (ret (nil))) ($x9 (nb (shl n (select (==
-        sub 136) 3 (select (== sub 184) 2 0)))) (tailcall \"rt_w1d_eq_bytes_val\" (+ wa 11) nb (+ wb 11)
-        nb)))))) ($x13 ($x21 98 ta 1) (ret (nil))) (tailcall \"rt_equal_slow\" a b))))")))
+      "(routine\"rt_b_equal\"((a val)(b val))val($x9(wa(val->i64 a)wb(val->i64 b))($x11(== wa wb)($x14(!=(
+  and wa 3)1)(true))(tailcall\"rt_equal_slow\"a b))($x12(and(xor wa wb)7)(ret(nil)))(let((ta i64(and wa 7)))
+  ($x11(== ta 2)($x16(==(tc-load sandbox)2)\"rt_equal_slow\"a b)(let((la i64($x6 wa 6)))($x14(!= la($x6 wb 6
+  ))(nil))($x14(== la 0)(true))(if(u<= la 8)($x9(diff(xor($x6 wa 14)($x6 wb 14))mask(shr -1(shl(- 8 la)3)))(
+  ret($x13(and diff mask)(true)(nil)))))(if(u<= la 16)($x9(d0(xor($x6 wa 14)($x6 wb 14))d1(xor($x6(+ wa la)6
+  )($x6(+ wb la)6)))(ret(if(==(or d0 d1)0)(true)(nil)))))(impl(x86-64(let((pa ptr(i64->ptr(+ wa 14)))(pb ptr
+  (i64->ptr(+ wb 14))))($x14(u<= la 32)(select(==(and(vmask(veq(vload(vec i8 16)pa 0)(vload(vec i8 16)pb 0))
+  )(vmask(veq(vload(vec i8 16)pa(- la 16))(vload(vec i8 16)pb(- la 16)))))65535)(true)(nil)))($x11(and(u>=
+  la 64)(!=($x6(sym-addr\"rt_has_avx2_fma\")0)0))($x11(!=(and(vmask(veq(vload(vec i8 32)pa(- la 64))(vload(
+  vec i8 32)pb(- la 64))))(vmask(veq(vload(vec i8 32)pa(- la 32))(vload(vec i8 32)pb(- la 32)))))4294967295)
+  (vzeroupper)(ret(nil)))($x9(k(shr(- la 1)6))(while(> k 0)($x11(!=(and(vmask(veq(vload(vec i8 32)pa 0)(
+  vload(vec i8 32)pb 0)))(vmask(veq(vload(vec i8 32)pa 32)(vload(vec i8 32)pb 32))))4294967295)(vzeroupper)(
+  ret(nil)))($x10 pa(ptr+ pa 64)pb(ptr+ pb 64))($x24 k 1)))(vzeroupper)(ret(true)))($x14(!=(and(vmask(veq(
+  vload(vec i8 16)pa(- la 32))(vload(vec i8 16)pb(- la 32))))(vmask(veq(vload(vec i8 16)pa(- la 16))(vload(
+  vec i8 16)pb(- la 16)))))65535)(nil))($x9(k(shr(- la 1)5))(while(> k 0)($x14(!=(and(vmask(veq(vload(vec i8
+  16)pa 0)(vload(vec i8 16)pb 0)))(vmask(veq(vload(vec i8 16)pa 16)(vload(vec i8 16)pb 16))))65535)(nil))(
+  $x10 pa(ptr+ pa 32)pb(ptr+ pb 32))($x24 k 1)))(ret(true))))(aarch64(let((pa ptr(i64->ptr(+ wa 14)))(pb ptr
+  (i64->ptr(+ wb 14))))($x14(u<= la 32)(select(==(vred max(vadd(veq(vload(vec i8 16)pa 0)(vload(vec i8 16)pb
+  0))(veq(vload(vec i8 16)pa(- la 16))(vload(vec i8 16)pb(- la 16)))))-2)(true)(nil)))($x14(!=(vred max(vadd
+  (veq(vload(vec i8 16)pa(- la 32))(vload(vec i8 16)pb(- la 32)))(veq(vload(vec i8 16)pa(- la 16))(vload(vec
+  i8 16)pb(- la 16)))))-2)(nil))($x9(k(shr(- la 1)5))(while(> k 0)($x14(!=(vred max(vadd(veq(vload(vec i8 16
+  )pa 0)(vload(vec i8 16)pb 0))(veq(vload(vec i8 16)pa 16)(vload(vec i8 16)pb 16))))-2)(nil))($x10 pa(ptr+
+  pa 32)pb(ptr+ pb 32))($x24 k 1)))(ret(true))))(portable($x14(u<= la 32)(if(and(==($x6 wa 14)($x6 wb 14))(
+  ==($x6 wa 22)($x6 wb 22))(==($x6(+ wa la)-2)($x6(+ wb la)-2))(==($x6(+ wa la)6)($x6(+ wb la)6)))(true)(nil
+  )))($x9(k 0 lim(- la 8))(while(u< k lim)($x14(!=($x6(+ wa k)14)($x6(+ wb k)14))(nil))($x23 k 8))(ret(if(==
+  ($x6(+ wa lim)14)($x6(+ wb lim)14))(true)(nil))))))))(if(and(== ta 5)(!=(tc-load sandbox)2))(let((sub i64(
+  and($x6 wa -5)248)))(if(and(== sub(and($x6 wb -5)248))(or(== sub 136)(== sub 184)(== sub 248)))($x9(n($x6
+  wa 3))($x14(!= n($x6 wb 3))(nil))($x9(nb(shl n(select(== sub 136)3(select(== sub 184)2 0))))(tailcall
+  \"rt_w1d_eq_bytes_val\"(+ wa 11)nb(+ wb 11)nb))))))($x13($x21 98 ta 1)(ret(nil)))(tailcall
+  \"rt_equal_slow\"a b))))")))
 
 ;; Returns M4a core pair/list routines (cons, car, cdr, length, nth, elt, reverse, list, append, equal).
 ;; Raw compacted core list routines.
@@ -1206,25 +1147,21 @@
     ;; to 32B, 256B/iter disp8-biased 8x vpxor+vpor, 32B loop, tail 32B last) so HW L1/L2 stream prefetchers stay hot.
     ;; Peak <= 5 YMMs (Win64-safe); vzeroupper on every exit.
     (parse-s "rt_w1x_eq_bytes_avx_val" ((a ptr) (b ptr) (n i64)) (val) (attrs noguard x64-hw-leaf)
-      "(routine \"rt_w1x_eq_bytes_avx_val\" ((a ptr) (b ptr) (n i64)) -> (val) (attrs noguard x64-hw-leaf)
-        (impl (x86-64 (let ((ae ptr (ptr+ a (- n 32))) (be ptr (ptr+ b (- n 32))) (z (vec i8 32) (vzero
-        (vec i8 32)))) (if (!= (shl (+ (vmask (veq (vload (vec i8 32) a 0) (vload (vec i8 32) b 0))) 1)
-        32) 0) (progn (vzeroupper) (ret (nil)))) (let* ((adv i64 (- 32 (and (ptr->i64 a) 31))) (rem i64 (-
-        n adv))) (set! a (ptr+ a adv)) (set! b (ptr+ b adv)) (if (>= rem 256) (progn (set! a (ptr+ a 128))
-        (set! b (ptr+ b 128)) (while (>= rem 256) (let* ((m0 (vec i8 32) (vor (vxor (vload (vec i8 32) a
-        -128) (vload (vec i8 32) b -128)) (vxor (vload (vec i8 32) a -96) (vload (vec i8 32) b -96)))) (m1
-        (vec i8 32) (vor (vxor (vload (vec i8 32) a -64) (vload (vec i8 32) b -64)) (vxor (vload (vec i8
-        32) a -32) (vload (vec i8 32) b -32)))) (m01 (vec i8 32) (vor m0 m1)) (m2 (vec i8 32) (vor (vxor
-        (vload (vec i8 32) a 0) (vload (vec i8 32) b 0)) (vxor (vload (vec i8 32) a 32) (vload (vec i8 32)
-        b 32)))) (m3 (vec i8 32) (vor (vxor (vload (vec i8 32) a 64) (vload (vec i8 32) b 64)) (vxor
-        (vload (vec i8 32) a 96) (vload (vec i8 32) b 96))))) (if (!= (shl (+ (vmask (veq (vor m01 (vor m2
-        m3)) z)) 1) 32) 0) (progn (vzeroupper) (ret (nil))))) (set! a (ptr+ a 256)) (set! b (ptr+ b 256))
-        (set! rem (- rem 256))) (set! a (ptr+ a -128)) (set! b (ptr+ b -128)))) (while (>= rem 32) (if (!=
-        (shl (+ (vmask (veq (vload (vec i8 32) a 0) (vload (vec i8 32) b 0))) 1) 32) 0) (progn
-        (vzeroupper) (ret (nil)))) (set! a (ptr+ a 32)) (set! b (ptr+ b 32)) (set! rem (- rem 32))) (if (>
-        rem 0) (if (!= (shl (+ (vmask (veq (vload (vec i8 32) ae 0) (vload (vec i8 32) be 0))) 1) 32) 0)
-        (progn (vzeroupper) (ret (nil)))))) (vzeroupper) (ret (true)))) (portable (tailcall
-        \"rt_w1d_eq_bytes_val\" (ptr->i64 a) n (ptr->i64 b) n))))")
+      "(routine\"rt_w1x_eq_bytes_avx_val\"((a ptr)(b ptr)(n i64))->(val)(attrs noguard x64-hw-leaf)(impl(
+  x86-64(let((ae ptr(ptr+ a(- n 32)))(be ptr(ptr+ b(- n 32)))(z(vec i8 32)(vzero(vec i8 32))))(if(!=(shl(+(
+  vmask(veq(vload(vec i8 32)a 0)(vload(vec i8 32)b 0)))1)32)0)(progn(vzeroupper)(ret(nil))))(let*((adv i64(-
+  32(and(ptr->i64 a)31)))(rem i64(- n adv)))(set! a(ptr+ a adv))(set! b(ptr+ b adv))(if(>= rem 256)(progn(
+  set! a(ptr+ a 128))(set! b(ptr+ b 128))(while(>= rem 256)(let*((m0(vec i8 32)(vor(vxor(vload(vec i8 32)a
+  -128)(vload(vec i8 32)b -128))(vxor(vload(vec i8 32)a -96)(vload(vec i8 32)b -96))))(m1(vec i8 32)(vor(
+  vxor(vload(vec i8 32)a -64)(vload(vec i8 32)b -64))(vxor(vload(vec i8 32)a -32)(vload(vec i8 32)b -32))))(
+  m01(vec i8 32)(vor m0 m1))(m2(vec i8 32)(vor(vxor(vload(vec i8 32)a 0)(vload(vec i8 32)b 0))(vxor(vload(
+  vec i8 32)a 32)(vload(vec i8 32)b 32))))(m3(vec i8 32)(vor(vxor(vload(vec i8 32)a 64)(vload(vec i8 32)b 64
+  ))(vxor(vload(vec i8 32)a 96)(vload(vec i8 32)b 96)))))(if(!=(shl(+(vmask(veq(vor m01(vor m2 m3))z))1)32)0
+  )(progn(vzeroupper)(ret(nil)))))(set! a(ptr+ a 256))(set! b(ptr+ b 256))($x24 rem 256))(set! a(ptr+ a -128
+  ))(set! b(ptr+ b -128))))(while(>= rem 32)(if(!=(shl(+(vmask(veq(vload(vec i8 32)a 0)(vload(vec i8 32)b 0)
+  ))1)32)0)(progn(vzeroupper)(ret(nil))))(set! a(ptr+ a 32))(set! b(ptr+ b 32))($x24 rem 32))(if(> rem 0)(if
+  (!=(shl(+(vmask(veq(vload(vec i8 32)ae 0)(vload(vec i8 32)be 0)))1)32)0)(progn(vzeroupper)(ret(nil))))))(
+  vzeroupper)(ret(true))))(portable(tailcall\"rt_w1d_eq_bytes_val\"(ptr->i64 a)n(ptr->i64 b)n))))")
 
     ;; Tail-callable i64 (1/0) wrapper around `rt_w1x_eq_bytes_avx_val` so `rt_w1x_eq_bytes` stays a 0-prologue leaf.
     (routine "rt_w1x_eq_bytes_avx" ((pa i64) (pb i64) (n i64)) -> (i64)
@@ -1234,21 +1171,19 @@
     ;; SIMD 64-bit word fill over nw words at dp, returning res for frameless tail-call dispatch from *-vec-make.
     ;; Uses 128B/iter AVX2 stores (1 YMM, Win64-safe), 64B/iter SSE2/NEON stores, and 4x8B portable scalar stores.
     (parse-s "rt_w1x_fill64" ((dp ptr) (nw i64) (w64 i64) (res val)) (val) (attrs noguard)
-      "(routine \"rt_w1x_fill64\" ((dp ptr) (nw i64) (w64 i64) (res val)) -> (val) (attrs noguard) (impl
-        (x86-64 (if (and (>= nw 16) (!= (load i64 (i64->ptr (sym-addr \"rt_has_avx2_fma\")) 0) 0)) (let ((v
-        (vec i64 4) (vbcast (vec i64 4) w64)) (k i64 (shr nw 4))) (while (> k 0) (vstore (vec i64 4) dp 0
-        v) (vstore (vec i64 4) dp 32 v) (vstore (vec i64 4) dp 64 v) (vstore (vec i64 4) dp 96 v) (set! dp
-        (ptr+ dp 128)) (set! k (- k 1))) (vzeroupper) (set! nw (and nw 15))) (let ((v (vec i64 2) (vbcast
-        (vec i64 2) w64)) (k i64 (shr nw 3))) (while (> k 0) (vstore (vec i64 2) dp 0 v) (vstore (vec i64
-        2) dp 16 v) (vstore (vec i64 2) dp 32 v) (vstore (vec i64 2) dp 48 v) (set! dp (ptr+ dp 64)) (set!
-        k (- k 1))) (set! nw (and nw 7)))) (while (> nw 0) (store i64 dp 0 w64) (set! dp (ptr+ dp 8))
-        (set! nw (- nw 1))) (ret res)) (aarch64 (let ((v (vec i64 2) (vbcast (vec i64 2) w64)) (k i64 (shr
-        nw 3))) (while (> k 0) (vstore (vec i64 2) dp 0 v) (vstore (vec i64 2) dp 16 v) (vstore (vec i64
-        2) dp 32 v) (vstore (vec i64 2) dp 48 v) (set! dp (ptr+ dp 64)) (set! k (- k 1))) (set! k (and nw
-        7)) (while (> k 0) (store i64 dp 0 w64) (set! dp (ptr+ dp 8)) (set! k (- k 1))) (ret res)))
-        (portable (let ((k i64 (shr nw 2))) (while (> k 0) (store i64 dp 0 w64) (store i64 dp 8 w64)
-        (store i64 dp 16 w64) (store i64 dp 24 w64) (set! dp (ptr+ dp 32)) (set! k (- k 1))) (set! k (and
-        nw 3)) (while (> k 0) (store i64 dp 0 w64) (set! dp (ptr+ dp 8)) (set! k (- k 1))) (ret res)))))")
+      "(routine\"rt_w1x_fill64\"((dp ptr)(nw i64)(w64 i64)(res val))->(val)(attrs noguard)(impl(x86-64(if(
+  and(>= nw 16)(!=($x6(sym-addr\"rt_has_avx2_fma\")0)0))(let((v(vec i64 4)(vbcast(vec i64 4)w64))(k i64(shr
+  nw 4)))(while(> k 0)(vstore(vec i64 4)dp 0 v)(vstore(vec i64 4)dp 32 v)(vstore(vec i64 4)dp 64 v)(vstore(
+  vec i64 4)dp 96 v)(set! dp(ptr+ dp 128))($x24 k 1))(vzeroupper)(set! nw(and nw 15)))(let((v(vec i64 2)(
+  vbcast(vec i64 2)w64))(k i64(shr nw 3)))(while(> k 0)(vstore(vec i64 2)dp 0 v)(vstore(vec i64 2)dp 16 v)(
+  vstore(vec i64 2)dp 32 v)(vstore(vec i64 2)dp 48 v)(set! dp(ptr+ dp 64))($x24 k 1))(set! nw(and nw 7))))(
+  while(> nw 0)(store i64 dp 0 w64)(set! dp(ptr+ dp 8))($x24 nw 1))(ret res))(aarch64(let((v(vec i64 2)(
+  vbcast(vec i64 2)w64))(k i64(shr nw 3)))(while(> k 0)(vstore(vec i64 2)dp 0 v)(vstore(vec i64 2)dp 16 v)(
+  vstore(vec i64 2)dp 32 v)(vstore(vec i64 2)dp 48 v)(set! dp(ptr+ dp 64))($x24 k 1))(set! k(and nw 7))(
+  while(> k 0)(store i64 dp 0 w64)(set! dp(ptr+ dp 8))($x24 k 1))(ret res)))(portable(let((k i64(shr nw 2)))
+  (while(> k 0)(store i64 dp 0 w64)(store i64 dp 8 w64)(store i64 dp 16 w64)(store i64 dp 24 w64)(set! dp(
+  ptr+ dp 32))($x24 k 1))(set! k(and nw 3))(while(> k 0)(store i64 dp 0 w64)(set! dp(ptr+ dp 8))($x24 k 1))(
+  ret res)))))")
    ))
 
 ;; AVX2 + AArch64 NEON exact 128-bit i64-vec sum kernel (`rt_w1x_i64_sum_avx`): sums sign-extended lo32/hi32 lanes and
@@ -1259,44 +1194,36 @@
     ;; x86-64: 16 i64s (128B, one popcnt) per iter using 4 YMM accumulators + 1 temp (5 YMMs total, Win64-safe).
     ;; AArch64: 4 i64s (32B) per iter using SXTL (.2D <- .2S) + CMGT(0, w) into 3 Q accumulators (no spills).
     (parse-s "rt_w1x_i64_sum_avx" ((p i64) (n i64)) (val) (attrs noguard)
-      "(routine \"rt_w1x_i64_sum_avx\" ((p i64) (n i64)) -> (val) (attrs noguard) (impl (x86-64 (let ((s0
-        (vec i64 4) (vzero (vec i64 4))) (s1 (vec i64 4) (vzero (vec i64 4))) (s2 (vec i64 4) (vzero (vec
-        i64 4))) (s3 (vec i64 4) (vzero (vec i64 4))) (c ptr (i64->ptr p)) (k i64 (shr n 4)) (neg_cnt i64
-        0) (buf ptr (alloca 32))) (while (> k 0) (let* ((m0 i64 (or (vmask (vload (vec i32 8) c 0)) (shl
-        (vmask (vload (vec i32 8) c 32)) 8))) (m1 i64 (or (vmask (vload (vec i32 8) c 64)) (shl (vmask
-        (vload (vec i32 8) c 96)) 8)))) (set! neg_cnt (+ neg_cnt (popcnt (and (or m0 (shl m1 16))
-        1431655765))))) (set! s0 (vadd s0 (vwiden (vec i64 4) (vload (vec i32 4) c 0)))) (set! s1 (vadd s1
-        (vwiden (vec i64 4) (vload (vec i32 4) c 16)))) (set! s2 (vadd s2 (vwiden (vec i64 4) (vload (vec
-        i32 4) c 32)))) (set! s3 (vadd s3 (vwiden (vec i64 4) (vload (vec i32 4) c 48)))) (set! s0 (vadd
-        s0 (vwiden (vec i64 4) (vload (vec i32 4) c 64)))) (set! s1 (vadd s1 (vwiden (vec i64 4) (vload
-        (vec i32 4) c 80)))) (set! s2 (vadd s2 (vwiden (vec i64 4) (vload (vec i32 4) c 96)))) (set! s3
-        (vadd s3 (vwiden (vec i64 4) (vload (vec i32 4) c 112)))) (set! c (ptr+ c 128)) (set! k (- k 1)))
-        (if (!= (and n 8) 0) (progn (let ((m0 i64 (or (vmask (vload (vec i32 8) c 0)) (shl (vmask (vload
-        (vec i32 8) c 32)) 8)))) (set! neg_cnt (+ neg_cnt (popcnt (and m0 21845))))) (set! s0 (vadd s0
-        (vwiden (vec i64 4) (vload (vec i32 4) c 0)))) (set! s1 (vadd s1 (vwiden (vec i64 4) (vload (vec
-        i32 4) c 16)))) (set! s2 (vadd s2 (vwiden (vec i64 4) (vload (vec i32 4) c 32)))) (set! s3 (vadd
-        s3 (vwiden (vec i64 4) (vload (vec i32 4) c 48)))) (set! c (ptr+ c 64)))) (if (!= (and n 4) 0)
-        (progn (set! neg_cnt (+ neg_cnt (popcnt (and (vmask (vload (vec i32 8) c 0)) 85)))) (set! s0 (vadd
-        s0 (vwiden (vec i64 4) (vload (vec i32 4) c 0)))) (set! s1 (vadd s1 (vwiden (vec i64 4) (vload
-        (vec i32 4) c 16)))) (set! c (ptr+ c 32)))) (vstore (vec i64 4) buf 0 (vadd (vadd s0 s1) (vadd s2
-        s3))) (vzeroupper) (let ((sl i64 (+ (load i64 buf 0) (load i64 buf 16))) (sh i64 (+ (+ (load i64
-        buf 8) (load i64 buf 24)) neg_cnt)) (r i64 (and n 3))) (while (> r 0) (set! sl (+ sl (zext i64
-        (load i32 c 0)))) (set! sh (+ sh (sext i64 (load i32 c 4)))) (set! c (ptr+ c 8)) (set! r (- r 1)))
-        (let* ((l1 i64 (shl sh 32)) (lo i64 (+ l1 sl)) (hi i64 (+ (+ (sar sh 32) (sar sl 63)) (if (u< lo
-        l1) 1 0)))) (if (== hi (sar lo 63)) (let ((sx i64 (shl lo 3))) (if (== (sar sx 3) lo) (ret
-        (fix-word sx))))) (tailcall \"rt_w1d_i128_to_val\" lo hi))))) (aarch64 (let ((s0 (vec i64 2) (vzero
-        (vec i64 2))) (s1 (vec i64 2) (vzero (vec i64 2))) (nc (vec i64 2) (vzero (vec i64 2))) (z (vec
-        i64 2) (vzero (vec i64 2))) (c ptr (i64->ptr p)) (k i64 (shr n 2))) (while (> k 0) (let ((w0 (vec
-        i64 2) (vwiden (vec i64 2) (vload (vec i32 2) c 0))) (w1 (vec i64 2) (vwiden (vec i64 2) (vload
-        (vec i32 2) c 8))) (w2 (vec i64 2) (vwiden (vec i64 2) (vload (vec i32 2) c 16))) (w3 (vec i64 2)
-        (vwiden (vec i64 2) (vload (vec i32 2) c 24)))) (set! s0 (vadd s0 (vadd w0 w1))) (set! s1 (vadd s1
-        (vadd w2 w3))) (set! nc (vadd nc (vadd (vadd (vgt z w0) (vgt z w1)) (vadd (vgt z w2) (vgt z
-        w3)))))) (set! c (ptr+ c 32)) (set! k (- k 1))) (let* ((s (vec i64 2) (vadd s0 s1)) (sl i64 (vget
-        i64 s 0)) (sh i64 (- (vget i64 s 1) (vget i64 nc 0))) (r i64 (and n 3))) (while (> r 0) (set! sl
-        (+ sl (zext i64 (load i32 c 0)))) (set! sh (+ sh (sext i64 (load i32 c 4)))) (set! c (ptr+ c 8))
-        (set! r (- r 1))) (let* ((l1 i64 (shl sh 32)) (lo i64 (+ l1 sl)) (hi i64 (+ (+ (sar sh 32) (sar sl
-        63)) (if (u< lo l1) 1 0)))) (if (== hi (sar lo 63)) (let ((sx i64 (shl lo 3))) (if (== (sar sx 3)
-        lo) (ret (fix-word sx))))) (tailcall \"rt_w1d_i128_to_val\" lo hi))))) (portable (ret (fix-word
-        0)))))")
+      "(routine\"rt_w1x_i64_sum_avx\"((p i64)(n i64))->(val)(attrs noguard)(impl(x86-64(let((s0(vec i64 4)(
+  vzero(vec i64 4)))(s1(vec i64 4)(vzero(vec i64 4)))(s2(vec i64 4)(vzero(vec i64 4)))(s3(vec i64 4)(vzero(
+  vec i64 4)))(c ptr(i64->ptr p))(k i64(shr n 4))(neg_cnt i64 0)(buf ptr(alloca 32)))(while(> k 0)(let*((m0
+  i64(or(vmask(vload(vec i32 8)c 0))(shl(vmask(vload(vec i32 8)c 32))8)))(m1 i64(or(vmask(vload(vec i32 8)c
+  64))(shl(vmask(vload(vec i32 8)c 96))8))))($x23 neg_cnt(popcnt(and(or m0(shl m1 16))1431655765))))(set! s0
+  (vadd s0(vwiden(vec i64 4)(vload(vec i32 4)c 0))))(set! s1(vadd s1(vwiden(vec i64 4)(vload(vec i32 4)c 16)
+  )))(set! s2(vadd s2(vwiden(vec i64 4)(vload(vec i32 4)c 32))))(set! s3(vadd s3(vwiden(vec i64 4)(vload(vec
+  i32 4)c 48))))(set! s0(vadd s0(vwiden(vec i64 4)(vload(vec i32 4)c 64))))(set! s1(vadd s1(vwiden(vec i64 4
+  )(vload(vec i32 4)c 80))))(set! s2(vadd s2(vwiden(vec i64 4)(vload(vec i32 4)c 96))))(set! s3(vadd s3(
+  vwiden(vec i64 4)(vload(vec i32 4)c 112))))(set! c(ptr+ c 128))($x24 k 1))(if(!=(and n 8)0)(progn(let((m0
+  i64(or(vmask(vload(vec i32 8)c 0))(shl(vmask(vload(vec i32 8)c 32))8))))($x23 neg_cnt(popcnt(and m0 21845)
+  )))(set! s0(vadd s0(vwiden(vec i64 4)(vload(vec i32 4)c 0))))(set! s1(vadd s1(vwiden(vec i64 4)(vload(vec
+  i32 4)c 16))))(set! s2(vadd s2(vwiden(vec i64 4)(vload(vec i32 4)c 32))))(set! s3(vadd s3(vwiden(vec i64 4
+  )(vload(vec i32 4)c 48))))(set! c(ptr+ c 64))))(if(!=(and n 4)0)(progn($x23 neg_cnt(popcnt(and(vmask(vload
+  (vec i32 8)c 0))85)))(set! s0(vadd s0(vwiden(vec i64 4)(vload(vec i32 4)c 0))))(set! s1(vadd s1(vwiden(vec
+  i64 4)(vload(vec i32 4)c 16))))(set! c(ptr+ c 32))))(vstore(vec i64 4)buf 0(vadd(vadd s0 s1)(vadd s2 s3)))
+  (vzeroupper)(let((sl i64(+(load i64 buf 0)(load i64 buf 16)))(sh i64(+(+(load i64 buf 8)(load i64 buf 24))
+  neg_cnt))(r i64(and n 3)))(while(> r 0)($x23 sl($x29 c 0))($x23 sh(sext i64(load i32 c 4)))(set! c(ptr+ c
+  8))($x24 r 1))(let*((l1 i64(shl sh 32))(lo i64(+ l1 sl))(hi i64(+(+(sar sh 32)(sar sl 63))(if(u< lo l1)1 0
+  ))))(if(== hi(sar lo 63))(let((sx i64(shl lo 3)))($x14(==(sar sx 3)lo)(fix-word sx))))(tailcall
+  \"rt_w1d_i128_to_val\"lo hi)))))(aarch64(let((s0(vec i64 2)(vzero(vec i64 2)))(s1(vec i64 2)(vzero(vec i64
+  2)))(nc(vec i64 2)(vzero(vec i64 2)))(z(vec i64 2)(vzero(vec i64 2)))(c ptr(i64->ptr p))(k i64(shr n 2)))(
+  while(> k 0)(let((w0(vec i64 2)(vwiden(vec i64 2)(vload(vec i32 2)c 0)))(w1(vec i64 2)(vwiden(vec i64 2)(
+  vload(vec i32 2)c 8)))(w2(vec i64 2)(vwiden(vec i64 2)(vload(vec i32 2)c 16)))(w3(vec i64 2)(vwiden(vec
+  i64 2)(vload(vec i32 2)c 24))))(set! s0(vadd s0(vadd w0 w1)))(set! s1(vadd s1(vadd w2 w3)))(set! nc(vadd
+  nc(vadd(vadd(vgt z w0)(vgt z w1))(vadd(vgt z w2)(vgt z w3))))))(set! c(ptr+ c 32))($x24 k 1))(let*((s(vec
+  i64 2)(vadd s0 s1))(sl i64(vget i64 s 0))(sh i64(-(vget i64 s 1)(vget i64 nc 0)))(r i64(and n 3)))(while(>
+  r 0)($x23 sl($x29 c 0))($x23 sh(sext i64(load i32 c 4)))(set! c(ptr+ c 8))($x24 r 1))(let*((l1 i64(shl sh
+  32))(lo i64(+ l1 sl))(hi i64(+(+(sar sh 32)(sar sl 63))(if(u< lo l1)1 0))))(if(== hi(sar lo 63))(let((sx
+  i64(shl lo 3)))($x14(==(sar sx 3)lo)(fix-word sx))))(tailcall\"rt_w1d_i128_to_val\"lo hi)))))(portable(ret
+  (fix-word 0)))))")
    ))
 
