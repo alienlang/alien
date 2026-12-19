@@ -255,7 +255,7 @@
   (let ((st (sh/exec-cmd (list (tk/resolve-selftest-compiler) "--call" "xa-air-ra-weight-evict-selftest") ""))
         (sr (sh/exec-cmd (list (tk/resolve-selftest-compiler) "--call" "xa-air-ra-spill-reuse-selftest") "")))
     (fx+ (ck (and (fx= (at st 0) 0) (equal (s/trim (at st 1)) "(t t t t t t t t t)"))
-             "RA-unit: fused-b1 zero, pwf_ order, x64 l.add const decay, and 32x/0.25x eviction bounds hold" (at st 1))
+             "RA-unit: fused-b1 zero, pwf_ order, x64 l.add const decay, and 16x/4x/0.25x eviction bounds hold" (at st 1))
          (ck (and (fx= (at sr 0) 0) (equal (s/trim (at sr 1)) "(t t t t)"))
              "RA-unit: hole-aware spill reuse, nogc csp/arena copy isolation & cold-vs-loop density hold"
              (cat (at sr 1) (at sr 2))))))
