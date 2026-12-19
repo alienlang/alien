@@ -689,7 +689,9 @@
          (with-aead (if (xa-rt-aead-needed-p rt-names) (xa-append-fast with-shani (xa-rt-aead-x64-ir)) with-shani))
          (with-cbc (if (xa-rt-aes256-cbc-needed-p rt-names) (xa-append-fast with-aead (xa-rt-aes256-cbc-x64-ir)) with-aead))
          (with-ecc (if (xa-rt-ecc-needed-p rt-names) (xa-append-fast with-cbc (xa-rt-ecc-x64-ir)) with-cbc))
-         (with-modexp (if (xa-rt-modexp-needed-p rt-names) (xa-append-fast with-ecc (xa-rt-modexp-x64-ir)) with-ecc)))
+         (with-modexp (if (xa-rt-modexp-needed-p rt-names)
+                        (xa-append-fast with-ecc (xa-rt-modexp-x64-ir-for (xa-sb-has-p "rt_w1d_modexp_x2_ifma20" rt-names)))
+                        with-ecc)))
     (if (xa-rt-ffi-bmi2-needed-p rt-names) (xa-append-fast with-modexp (xa-rt-ffi-bmi2-x64-ir)) with-modexp)))
 
 ;; Emit the 16 `rt_err_i64_r0..15` compatibility stubs jumping to `rt_err_not_num` for JIT-emitted code in M4b binaries.
