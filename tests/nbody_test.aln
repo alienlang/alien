@@ -207,7 +207,10 @@
          (sn2 (nb/make-nbodystate (f64-vec-from-list (list 1.0e-170 0.0 0.0))
                 (f64-vec-from-list (list 0.0 1.0e-170 0.0)) (f64-vec-make 1 1.0e50)))
          (ke2 (ok (nb/nbody-kinetic-energy sn2 lim)))
-         (l2 (ok (nb/nbody-angular-momentum sn2 lim))))
+         (l2 (ok (nb/nbody-angular-momentum sn2 lim)))
+         (soa (bh/nbody-direct-soa-into (f64-vec-make 524 0.0)
+                (f64-vec-from-list (list 0.0 1.0)) (f64-vec-make 2 0.0)
+                (f64-vec-make 2 0.0) (f64-vec-make 2 1.0) 2 1.0e-220)))
     (bind ((e4 f64) (u4 f64)) (field-error ref4 got4 0 0.0 0.0)
       (require (and (f64< ea1 1.0e-12) (f64< ep1 1.0e-12)
                     (f64< (absf (f64- (f64/ (f64-vec-ref d2 0) 1.0e-300) 1.0)) 1.0e-12)
@@ -217,13 +220,61 @@
                     (f64< (absf (f64+ (f64/ pe1 1.0e-290) 1.0)) 1.0e-12)
                     (f64< (absf (f64- (f64/ ke2 5.0e-291) 1.0)) 1.0e-12)
                     (f64< (absf (f64- (f64/ (f64-vec-ref l2 2) 1.0e-290) 1.0)) 1.0e-12)
+                    (f64= (f64-vec-ref soa 516) 1.0) (f64= (f64-vec-ref soa 517) 0.0)
+                    (f64= (f64-vec-ref soa 518) 0.0) (f64= (f64-vec-ref soa 519) -1.0)
+                    (f64= (f64-vec-ref soa 520) -1.0) (f64= (f64-vec-ref soa 523) -1.0)
                     (diagnostic-extremes lim))
                "nbody scale extremes regression")
       (cat "Extremes bh-subnormal=" (digest b1) " fmm-tiny=" (digest got4) "\n"))))
 
+;; Exact self-skip direct sum for one target i over ascending sources j in [0..n), matching direct-step-4 op order.
+(def- direct-ref-target ((xyz &f64-vec) (m &f64-vec) (n i64) (i i64) (j i64)
+                         (xi f64) (yi f64) (zi f64) (e2 f64)
+                         (ax f64) (ay f64) (az f64) (pot f64) (out !f64-vec)) -> !f64-vec
+  (cond
+    ((fx>= j n)
+     (let ((o (fx* 4 i)))
+       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out o (f64- ax 0.0))
+                                   (fx+ o 1) (f64- ay 0.0)) (fx+ o 2) (f64- az 0.0))
+                    (fx+ o 3) (f64- pot 0.0))))
+    ((fx= j i)
+     (direct-ref-target xyz m n i (fx+ j 1) xi yi zi e2 ax ay az pot out))
+    (t
+     (let* ((a (fx* 3 j))
+            (dx (f64- (f64-vec-ref xyz a) xi))
+            (dy (f64- (f64-vec-ref xyz (fx+ a 1)) yi))
+            (dz (f64- (f64-vec-ref xyz (fx+ a 2)) zi))
+            (s (f64+ (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz)) e2))
+            (u (f64/ (f64-vec-ref m j) (f64sqrt s)))
+            (k (f64/ u s)))
+       (direct-ref-target xyz m n i (fx+ j 1) xi yi zi e2
+                          (f64+ ax (f64* dx k)) (f64+ ay (f64* dy k))
+                          (f64+ az (f64* dz k)) (f64- pot u) out)))))
+
+;; Fill exact self-skip direct reference forces for targets [i..n).
+(def- direct-ref-all ((xyz &f64-vec) (m &f64-vec) (n i64) (i i64) (e2 f64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((a (fx* 3 i)))
+      (direct-ref-all xyz m n (fx+ i 1) e2
+        (direct-ref-target xyz m n i 0 (f64-vec-ref xyz a) (f64-vec-ref xyz (fx+ a 1))
+                           (f64-vec-ref xyz (fx+ a 2)) e2 0.0 0.0 0.0 0.0 out)))))
+
+;; Verify multi-strip direct forces (n=300: 256+44 tiles and 3 parallel strips) match exact self-skip reference bit-for-bit.
+(def- direct-multi-strip ((lim bh/NbodyLimits)) -> bool
+  (let* ((s (ok (nb/nbody-plummer-sphere 300 7 lim)))
+         (p (nb/nbodystate-positions s))
+         (m (nb/nbodystate-masses s))
+         (eps 0.02)
+         (ref (direct-ref-all p m 300 0 (f64* eps eps) (f64-vec-make 1200 0.0)))
+         (dir (ok (bh/nbody-direct-forces p m eps lim)))
+         (par3 (ok (bh/nbody-bh-forces-par p m eps 0.0 3 lim))))
+    (require (and (fx= (len dir) 1200) (fx= (len par3) 1200)
+                  (same-bits ref dir 0) (same-bits ref par3 0))
+             "direct multi-strip exact self-skip")))
+
 ;; Emit all measured values so SHA-256 pins the result, not just the fact tests ran.
 (def main () -> str
-  (let* ((lim (bh/nbody-default-limits)) (_ (analytic lim)))
+  (let* ((lim (bh/nbody-default-limits)) (_ (analytic lim)) (_ (direct-multi-strip lim)))
     (cat (gravity lim) (charges 512 lim) (charges 2048 lim)
          (conservation (nb/nbody-kepler-2body) 6.283185307179586 lim "Kepler")
          (conservation (nb/nbody-figure8-3body) 6.32591398 lim "Figure-8")
