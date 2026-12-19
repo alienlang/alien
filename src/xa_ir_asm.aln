@@ -1331,7 +1331,7 @@
 ;; jmp-r JINS: lea-rip rA, table; mov rB, [rA + idx*8]; up to two instructions that leave rB alone; jmp-r rB.
 (def- xa-gcd-jt-match-p (tail jins)
   (let ((lea (car tail)) (ld (if (pairp (cdr tail)) (car (cdr tail)) nil)))
-    (and (pairp ld) (eq (car lea) 15) (eq (car ld) 44) (equal (nth 2 ld) (nth 1 lea)) (equal (nth 1 ld) (nth 1 jins))
+    (and (pairp ld) (eq (car lea) 15) (or (eq (car ld) 44) (eq (car ld) 42)) (equal (nth 2 ld) (nth 1 lea)) (equal (nth 1 ld) (nth 1 jins))
          (xa-gcd-jt-gap-ok-p (cdr (cdr tail)) jins (nth 1 jins) 2))))
 ;; Ids of a jump table's targets, or 'all when a target is not a label of this function.
 (def- xa-gcd-table-ids (ls ids acc)

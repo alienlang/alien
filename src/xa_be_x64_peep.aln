@@ -679,7 +679,7 @@
 (def xa-be-x64-peep-rt-sv-p (lbl)
   (and (stringp lbl) (fx>= (len lbl) 6)
        (fx= (at lbl 0) 114) (fx= (at lbl 1) 116) (fx= (at lbl 2) 95)
-       (xa-set-has lbl " rt_add2 rt_add2_fold rt_alloc rt_alloc_slow rt_b_vec_ref rt_b_vec2 rt_b_at rt_b_cons rt_b_equal rt_b_str_eq rt_b_bytes_skip_ws rt_b_bytes_find_html_special rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_map_get rt_b_map_put rt_b_map_get_raw rt_b_map_get_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_b_map_has rt_b_map_has_sym_raw rt_b_map_del rt_b_map_keys rt_b_make_map rt_b_reverse rt_b_substring rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_char_code_at rt_b_char_code rt_b_int rt_b_string_ref rt_b_car rt_b_cdr rt_b_bytes_concat rt_b_string_append rt_b_string_downcase rt_b_format_sexp rt_b_str rt_b_sym rt_b_len rt_b_length rt_b_nth rt_b_elt rt_b_member rt_b_append rt_b_assoc rt_b_put rt_cmp rt_div2 rt_equal_bool rt_fbip_reverse rt_fbip_map_put rt_mul2 rt_mod2 rt_mul2_fold rt_neg rt_sub2 rt_str_append2 rt_sub2_fold rt_str_range_to_sym rt_str_range_to_sym_raw rt_str_range_to_str ")))
+       (xa-set-has lbl " rt_add2 rt_add2_fold rt_alloc rt_alloc_slow rt_b_vec_ref rt_b_vec2 rt_b_at rt_b_cons rt_b_equal rt_b_str_eq rt_b_bytes_skip_ws rt_b_bytes_find_html_special rt_b_bytes_scan_atom rt_b_bytes_find_byte rt_b_map_get rt_b_map_put rt_b_map_get_raw rt_b_map_get_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_b_map_has rt_b_map_has_sym_raw rt_b_map_del rt_b_map_keys rt_b_make_map rt_b_reverse rt_b_substring rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_char_code_at rt_b_char_code rt_b_int rt_b_string_ref rt_b_car rt_b_cdr rt_b_bytes_concat rt_b_string_append rt_b_string_downcase rt_b_format_sexp rt_b_str rt_b_sym rt_b_len rt_b_length rt_b_nth rt_b_elt rt_b_member rt_b_append rt_b_assoc rt_b_put rt_cmp rt_div2 rt_equal_bool rt_fbip_reverse rt_fbip_map_put rt_mul2 rt_mod2 rt_mul2_fold rt_neg rt_sub2 rt_str_append2 rt_sub2_fold rt_str_range_to_sym rt_str_range_to_sym_raw rt_str_range_to_str rt_b_strbuf_new rt_b_strbuf_len rt_b_strbuf_to_str rt_b_strbuf_clear rt_fbip_strbuf_clear rt_b_strbufp rt_b_strbuf_push_byte rt_fbip_strbuf_push_byte rt_b_strbuf_push_str rt_fbip_strbuf_push_str rt_b_strbuf_push_slice rt_fbip_strbuf_push_slice rt_b_strbuf_push_u16 rt_fbip_strbuf_push_u16 rt_b_strbuf_push_u32 rt_fbip_strbuf_push_u32 rt_b_strbuf_push_i64 rt_fbip_strbuf_push_i64 rt_b_bytes_find_json_special rt_b_bytes_skip_json_ws rt_b_bytes_find_byte_in rt_b_bytes_find_non_ascii rt_w1d_map_put_str rt_w1d_map_get_str rt_b_slice rt_b_slice_eq rt_str_range_eq rt_fbip_strbuf_push_u56 rt_b_strbuf_push_u56 rt_fbip_strbuf_push_u64 rt_b_strbuf_push_u64 rt_fbip_strbuf_to_str ")))
 
 ;; Fold `(148 r base idx sc disp)` (`lea-sib`) + following load `(2/38/135 r r disp2)` into one direct SIB load.
 (def- xa-be-x64-peep-fold-leasib-load (ins ins1)
@@ -1173,17 +1173,22 @@
              (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-slot-off d const-m nil))))
         (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 nil back-m edge-cm (cons ins acc))))))
 
+;; `(76 cc d s)` cmovcc arm of `xa-be-x64-peep-run-ex-tail-b`: drop identity `cmovcc r, r`, else invalidate `d`.
+(def- xa-be-x64-peep-arm-76 (ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
+  (if (fx= (nth 2 ins) (nth 3 ins))
+    (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
+    (let* ((d (nth 2 ins))
+           (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
+           (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
+           (sm1 (xa-be-x64-peep-al-xfer-slot-reg d copy-m slot-m))
+           (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-slot-off d const-m nil)))
+           (lf1 (xa-be-x64-peep-flags-on-def last-flags d)))
+      (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc)))))
+
 ;; Continuation of `xa-be-x64-peep-run-ex-tail`: remaining opcode arms.
 (def- xa-be-x64-peep-run-ex-tail-b (ins op r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
   (case op
-    (76
-     (let* ((d (nth 2 ins))
-            (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))
-            (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
-            (sm1 (xa-be-x64-peep-al-xfer-slot-reg d copy-m slot-m))
-            (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-slot-off d const-m nil)))
-            (lf1 (xa-be-x64-peep-flags-on-def last-flags d)))
-       (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc))))
+    (76 (xa-be-x64-peep-arm-76 ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
     (140
      (let* ((d (nth 2 ins))
             (cm1 (if (null copy-m) nil (xa-be-x64-peep-al-del-copy d copy-m nil)))

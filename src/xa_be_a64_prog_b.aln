@@ -558,7 +558,7 @@
   (if (null udata)
     m
     (let ((it (car udata)))
-      (if (and (pairp it) (eq (car it) 'addr) (stringp (nth 1 it)))
+      (if (and (pairp it) (or (eq (car it) 'addr) (eq (car it) 'rel32-lbl)) (stringp (nth 1 it)))
         (xa-be-a64-collect-udata-lbls (cdr udata) (xa-sb-put (nth 1 it) t m))
         (xa-be-a64-collect-udata-lbls (cdr udata) m)))))
 
