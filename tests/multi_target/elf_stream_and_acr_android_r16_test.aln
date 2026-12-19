@@ -216,6 +216,17 @@
                 "(def xa-obj-leaf-elf-note (_m) \"\")\n"
                 "(def xa-be-leaf-elf-note-shdr (_no _off _sz _acc) _acc)\n"
                 "(def xa-obj-x64-leaf-unw-close (_fn _ins ops pro _rel _nk) (cons pro ops))\n"
+                "(def xa-be-leaf-drop-nils (xs acc) (cond ((null xs) (reverse acc)) ((null (car xs)) (xa-be-leaf-drop-nils (cdr xs) acc)) (t (xa-be-leaf-drop-nils (cdr xs) (cons (car xs) acc)))))\n"
+                "(def xa-be-leaf-md-rd (_s _off _n) 0)\n"
+                "(def xa-be-leaf-md-set-nth (xs n v i acc) (cond ((null xs) (reverse acc)) ((fx= i n) (xa-be-leaf-md-set-nth (cdr xs) n v (fx+ i 1) (cons v acc))) (t (xa-be-leaf-md-set-nth (cdr xs) n v (fx+ i 1) (cons (car xs) acc)))))\n"
+                "(def xa-be-a64-fn-root-lbl-p (_nm) nil)\n(def xa-be-x64-gcd-noreturn-lbl-p (_lbl) nil)\n"
+                "(def xa-air-m4b-cmod-set-id (m _id) m)\n(def xa-comp-tmpl-link-fast (_idx _st id m pos acc sd) (list id m pos acc sd nil))\n"
+                "(def xa-dwc-decode (_s _i _e) 0)\n(def xa-dwc-pk-arg (_pk) 0)\n(def xa-dwc-pk-kind (_pk) 0)\n"
+                "(def xa-dwc-pk-len (_pk) 1)\n(def xa-dwc-x64-riprel (_s _p _n) nil)\n"
+                "(def xa-macho-analyze-text-elf (_ts _sz _l _g _tr _pe) (vec nil nil))\n"
+                "(def xa-macho-i64v-floor (_v _x) 0)\n(def xa-macho-sort-ints-asc (xs) xs)\n"
+                "(def xa-macho-sort-spans-asc (xs) xs)\n(def xa-macho-sweep-roots (cs _sp _mh _acc) cs)\n"
+                "(def xa-tgt-gc-sec-p (_td) nil)\n"
                 "(def xa-set-has (k tbl) (and (stringp k) (fx> (len k) 0) (fx< (string-find k \" \" 0) 0) (fx>= (string-find tbl (cat \" \" k \" \") 0) 0)))\n"))
          (base-src (cat dws-stubs (read-file "src/xa_ir_asm.aln") "\n" (read-file "src/xa_ir_asm_enc.aln") "\n"
                         (read-file "src/xa_obj_elf.aln")))

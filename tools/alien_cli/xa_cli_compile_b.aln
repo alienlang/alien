@@ -34,7 +34,7 @@
 ;; Ordered list of all output-affecting option keys hashed into `--mod-cache` Layer-3 keys.
 (def- xac-mc-hashed-opt-keys () -> xac-StrList
   (list "target" "o0" "o2" "opt-size" "o1-set" "shake" "no-shake" "caps" "pure" "strict-types" "no-typecheck"
-        "strict-c-abi" "win64-leaf-tier2" "check-contracts" "lib" "lib-prefix" "lib-tc" "lib-shared-rt" "freestanding" "minos" "sdk-version"
+        "strict-c-abi" "win64-leaf-tier2" "check-contracts" "lib" "lib-prefix" "lib-tc" "lib-shared-rt" "function-sections" "freestanding" "minos" "sdk-version"
         "android-api" "a64-lse" "a64-dotprod" "gc-size" "gc-max-heap" "fp-contract" "otel" "acr" "runtime-set" "acr-coop"
         "acr-rt-qos" "acr-workers" "no-actor-fastpath" "acr-fastpath" "opt" "opt-laws"
         "opt-bin" "trace" "wasm-no-eh" "wasm-no-simd" "wasm-no-tail-call" "wasm-compact"
@@ -656,6 +656,12 @@
        (xac-err-opts opts "cli" "--gc-max-heap is not supported on wasm32 targets (use --wasm-max-pages <N>)" 1 t0))
       ((and (not (null (get opts "gc-max-heap"))) (or (xac-obj-mode-p opts) (not (xac-elf-exe-target-p opts))))
        (xac-err-opts opts "cli" "--gc-max-heap applies to native ELF executables (set ALIEN_MAX_HEAP=<bytes> at runtime for libraries)" 1 t0))
+      ((and (get opts "function-sections") (get opts "freestanding"))
+       (xac-err-opts opts "cli" "--function-sections is not supported with --freestanding" 1 t0))
+      ((and (get opts "function-sections") (get opts "acr"))
+       (xac-err-opts opts "cli" "--function-sections cannot be combined with --acr" 1 t0))
+      ((and (get opts "function-sections") (or (not (get opts "lib")) (null (get opts "out-obj"))))
+       (xac-err-opts opts "cli" "--function-sections/--gc-sections requires --lib and --out-obj <path.o>" 1 t0))
       ((and (get opts "lib-shared-rt") (get opts "emit-lib-rt"))
        (xac-err-opts opts "cli" "--lib-shared-rt and --emit-lib-rt are mutually exclusive" 1 t0))
       ((and (or (get opts "lib-shared-rt") (get opts "emit-lib-rt")) (or (not (xac-effective-lib-p opts)) (null (get opts "out-obj"))))

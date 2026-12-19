@@ -69,14 +69,13 @@
 ;; Function model from the object's symbols
 ;; ---------------------------------------------------------------------------
 
-;; Address -> labels map of the `.text` function symbols (jump-table landing and dot labels excluded).
-(def- xa-dwo-code-labels (syms m)
-  (if (null syms)
-    m
-    (let ((s (car syms)))
-      (xa-dwo-code-labels (cdr syms)
-        (if (and (fx= (fxand (at s 1) 15) 2) (fx= (at s 3) 1) (xa-dw-fn-label-p (at s 0)))
-          (put m (at s 4) (cons (at s 0) (get m (at s 4))))
+;; Address -> labels map of `.text` (or `.text.*` via `sh2v`) function symbols (jump-table landing and dot labels excluded).
+(def- xa-dwo-code-labels (syms sh2v m)
+  (if (null syms) m
+    (let* ((s (car syms)) (sh (at s 3)))
+      (xa-dwo-code-labels (cdr syms) sh2v
+        (if (and (fx= (fxand (at s 1) 15) 2) (has sh2v sh) (xa-dw-fn-label-p (at s 0)))
+          (let ((va (fx+ (get sh2v sh) (at s 4)))) (put m va (cons (at s 0) (get m va))))
           m)))))
 
 ;; fid -> source name map from the `xen_<fid>` name strings in `.data` (shndx 2) or `.rodata` (shndx 4 when present).
@@ -233,11 +232,10 @@
           (xa-dwo-dies (cdr fs) pm vm inlm ty-map abs-map (fx+ pos (string-length die)) mrel1 (at vr 1)
             (cons die parts) (cdr ir)))))))
 
-;; One compile unit at `.debug_info` offset `base`, threading `.debug_str` builder `st`: returns `#(bytes st1 relocs)`,
-;; with relocations for the abbreviation offset, CU strings, CU base address, range list, line program, and optional
-;; params/locals/inlines/structs (`uext`).
-(def xa-dwo-cu-info (fs name comp-dir ranges-off line-off base uext st)
-  (let* ((sp0 (xa-dw-strtab-add (xa-dw-producer) st))
+;; Unified compile unit builder for ELF64 (`rel1 == nil`) and Mach-O64 (`rel1` non-nil).
+(def xa-dwo-cu-info-ex (fs name comp-dir ranges-off line-off base rel1 uext st)
+  (let* ((elf-p (null rel1))
+         (sp0 (xa-dw-strtab-add (xa-dw-producer) st))
          (sp1 (xa-dw-strtab-add name (cdr sp0)))
          (sp2 (xa-dw-strtab-add comp-dir (cdr sp1)))
          (cu-base (fx+ base 11))
@@ -249,71 +247,71 @@
          (inlm (if (vecp uext) (at uext 2) nil))
          (lmap (if (vecp uext) (at uext 3) nil))
          (structs (if (and (vecp uext) (fx> (vec-len uext) 6)) (at uext 6) nil))
-         (off0 (fx+ cu-base (string-length cu)))
+         (off0 (if elf-p (fx+ cu-base (string-length cu)) 0))
          (cu-off0 (fx+ 11 (string-length cu)))
          (need-bt (or (not (null structs)) (and (mapp pm) (fx> (map-len pm) 0)) (and (mapp vm) (fx> (map-len vm) 0))))
-         (bt (if need-bt (xa-dw-base-types-st cu-off0 off0 (cdr sp2) t nil) (vec "" (map) (cdr sp2) nil)))
+         (bt (if need-bt (xa-dw-base-types-st cu-off0 off0 (cdr sp2) elf-p nil) (vec "" (map) (cdr sp2) nil)))
          (bt-len (string-length (at bt 0)))
          (cu-off1 (fx+ cu-off0 bt-len))
-         (off1 (fx+ off0 bt-len))
-         (st-ty (if (null structs)
-                  (vec "" (at bt 1) (at bt 2) (at bt 3))
-                  (xa-dw-struct-types-st structs (at bt 1) cu-off1 off1 8 (at bt 2) t (at bt 3) nil)))
+         (off1 (if elf-p (fx+ off0 bt-len) 0))
+         (st-ty (if (null structs) (vec "" (at bt 1) (at bt 2) (at bt 3))
+                  (xa-dw-struct-types-st structs (at bt 1) cu-off1 off1 8 (at bt 2) elf-p (at bt 3) nil)))
          (st-len (string-length (at st-ty 0)))
          (cu-off2 (fx+ cu-off1 st-len))
-         (off2 (fx+ off1 st-len))
+         (off2 (if elf-p (fx+ off1 st-len) 0))
          (callees (if (and (mapp inlm) (fx> (map-len inlm) 0))
-                    (xa-dw-all-inl-callees (xa-dwc-isort (map-keys inlm)) inlm (map) nil)
-                    nil))
-         (ab (if (null callees)
-               (vec "" (map) (at st-ty 2) (at st-ty 3))
-               (xa-dw-abstract-subs-st callees lmap cu-off2 off2 (at st-ty 2) t (at st-ty 3) nil (map))))
+                    (xa-dw-all-inl-callees (xa-dwc-isort (map-keys inlm)) inlm (map) nil) nil))
+         (ab (if (null callees) (vec "" (map) (at st-ty 2) (at st-ty 3))
+               (xa-dw-abstract-subs-st callees lmap cu-off2 off2 (at st-ty 2) elf-p (at st-ty 3) nil (map))))
          (dies (xa-dwo-dies fs pm vm inlm (at st-ty 1) (at ab 1)
-                 (fx+ off2 (string-length (at ab 0))) nil (at ab 2) nil (at ab 3)))
+                 (fx+ (if elf-p off2 (fx+ base cu-off2)) (string-length (at ab 0))) rel1 (at ab 2) nil (at ab 3)))
          (body (xa-dw-join (cons cu (cons (at bt 0) (cons (at st-ty 0) (cons (at ab 0) (append (at dies 0) (list (xa-dw-u8 0)))))))))
          (hdr (xa-dw-join (list (xa-dw-u16 4) (xa-dw-u32 0) (xa-dw-u8 8))))
-         (head-rels (list (list (fx+ base 6) 10 'abbrev 0)
-                          (list (fx+ cu-base 1) 10 'str (car sp0))
-                          (list (fx+ cu-base 7) 10 'str (car sp1))
-                          (list (fx+ cu-base 11) 10 'str (car sp2))
-                          (list lowpc 1 'text 0)
-                          (list (fx+ lowpc 8) 10 'ranges ranges-off)
-                          (list (fx+ lowpc 12) 10 'line line-off))))
+         (head-rels (if elf-p
+                      (list (list (fx+ base 6) 10 'abbrev 0) (list (fx+ cu-base 1) 10 'str (car sp0))
+                            (list (fx+ cu-base 7) 10 'str (car sp1)) (list (fx+ cu-base 11) 10 'str (car sp2))
+                            (list lowpc 1 'text 0) (list (fx+ lowpc 8) 10 'ranges ranges-off) (list (fx+ lowpc 12) 10 'line line-off))
+                      nil)))
     (vec (xa-dw-join (list (xa-dw-u32 (fx+ (string-length hdr) (string-length body))) hdr body))
-         (at dies 1)
-         (append head-rels (at dies 2)))))
+         (at dies 1) (if elf-p (append head-rels (at dies 2)) (at dies 2)))))
 
-;; Line-program rows with relocations: like `xa-dw-line-rows`, tracking byte position `pos` so every sequence
-;; start's address operand gets a `.text` relocation, and emitting statement rows `ss` when present.
-(def- xa-dwo-line-rows (fs ss st pos acc rel)
+(def xa-dwo-cu-info (fs name comp-dir ranges-off line-off base uext st)
+  (xa-dwo-cu-info-ex fs name comp-dir ranges-off line-off base nil uext st))
+
+;; Unified line-program rows for ELF64 (`rel1 == nil`) and Mach-O64 (`rel1` non-nil).
+(def- xa-dwo-line-rows (fs ss st pos vstarts rel1 acc rel)
   (cond
     ((and (null fs) (null st)) (cons acc rel))
-    ((or (null fs) (fx= (at (car fs) 5) 0) (and (pairp st) (not (fx= (nth 3 st) (at (car fs) 0)))))
+    ((or (null fs) (fx= (at (car fs) 5) 0)
+         (and (pairp st) (or (not (fx= (nth 3 st) (at (car fs) 0)))
+                             (and (not (null vstarts))
+                                  (not (fx= (xa-obj-elf-gc-idx vstarts (nth 0 st)) (xa-obj-elf-gc-idx vstarts (at (car fs) 0))))))))
      (if (null st)
-       (xa-dwo-line-rows (cdr fs) ss nil pos acc rel)
+       (xa-dwo-line-rows (cdr fs) ss nil pos vstarts rel1 acc rel)
        (let ((c (xa-dw-line-close st)))
-         (xa-dwo-line-rows fs ss nil (fx+ pos (string-length c)) (cons c acc) rel))))
+         (xa-dwo-line-rows fs ss nil (fx+ pos (string-length c)) vstarts rel1 (cons c acc) rel))))
     (t
-     (let* ((f (car fs))
-            (row (xa-dw-line-row f st))
-            (rel1 (if (null st) (xa-cl4 (fx+ pos 3) 1 'text (at f 0) rel) rel))
+     (let* ((f (car fs)) (row (xa-dw-line-row f st))
+            (rel2 (if (null st)
+                    (if (null rel1) (xa-cl4 (fx+ pos 3) 1 'text (at f 0) rel) (cons (cons (fx+ pos 3) rel1) rel))
+                    rel))
             (pos1 (fx+ pos (string-length row)))
             (st1 (list (at f 0) (at f 4) (at f 5) (at f 1)))
-            (sr (if (null ss)
-                  (list nil st1 nil)
-                  (xa-dw-stmt-rows (xa-dw-rows-from ss (fx+ (at f 0) 1)) (at f 1) st1 nil)))
+            (sr (if (null ss) (list nil st1 nil) (xa-dw-stmt-rows (xa-dw-rows-from ss (fx+ (at f 0) 1)) (at f 1) st1 nil)))
             (sbytes (if (null (nth 2 sr)) "" (xa-dw-join (reverse (nth 2 sr))))))
-       (xa-dwo-line-rows (cdr fs) (car sr) (cadr sr) (fx+ pos1 (string-length sbytes))
-         (if (fx> (string-length sbytes) 0) (cons sbytes (cons row acc)) (cons row acc)) rel1)))))
+       (xa-dwo-line-rows (cdr fs) (car sr) (cadr sr) (fx+ pos1 (string-length sbytes)) vstarts rel1
+         (if (fx> (string-length sbytes) 0) (cons sbytes (cons row acc)) (cons row acc)) rel2)))))
 
-;; One line program at `.debug_line` offset `base` (the `xa-dw-line` layout): `(bytes . relocs)`.
-(def xa-dwo-line (fs paths ss base)
+;; One line program at `.debug_line` / `__debug_line` offset `base`: `(bytes . relocs)`.
+(def xa-dwo-line-ex (fs paths ss base vstarts rel1)
   (let* ((fixed (xa-dwc-bytes (reverse (list 1 1 1 251 14 13 0 1 1 1 1 0 0 0 1 0 0 1 0))))
          (hrest (string-append fixed (xa-dw-line-files paths nil)))
-         (rows (xa-dwo-line-rows fs ss nil (fx+ (fx+ base 10) (string-length hrest)) nil nil))
+         (rows (xa-dwo-line-rows fs ss nil (fx+ (fx+ base 10) (string-length hrest)) vstarts rel1 nil nil))
          (prog (xa-dw-join (reverse (car rows))))
          (after-len (xa-dw-join (list (xa-dw-u16 4) (xa-dw-u32 (string-length hrest)) hrest prog))))
     (cons (string-append (xa-dw-u32 (string-length after-len)) after-len) (cdr rows))))
+
+(def xa-dwo-line (fs paths ss base) (xa-dwo-line-ex fs paths ss base nil nil))
 
 ;; One `.debug_aranges` set at offset `base` for the CU at `.debug_info` offset `cu-off`: `(bytes . relocs)`.
 (def xa-dwo-aranges (runs cu-off base)
@@ -327,51 +325,48 @@
 ;; Relocations of `.debug_frame` from the builder's `(field-offset . code-offset)` list: each FDE's CIE pointer
 ;; (into `.debug_frame`) and initial location (into `.text`).
 (def xa-dwo-frame-rel (locs acc)
-  (if (null locs)
-    acc
+  (if (null locs) acc
     (let ((l (car locs)))
       (xa-dwo-frame-rel (cdr locs) (xa-cl4 (fx- (car l) 4) 10 'frame 0 (xa-cl4 (car l) 1 'text (cdr l) acc))))))
 
-;; The DWARF sections of the program CU (`ufs`, `usrcs`, `comp-dir`) and the runtime CU (`rfs`, `rsrcs`,
-;; `rt-comp-dir`) with their relocations: `#(info info-rel line line-rel ranges aranges aranges-rel)`.
 ;; Byte-string half of a `(bytes . relocs)` pair, narrowed for XAO1 unit compilation.
-(def xa-dwo-bytes (p)
-  (let ((s (car p))) (if (stringp s) s "")))
+(def xa-dwo-bytes (p) (let ((s (car p))) (if (stringp s) s "")))
 
-(def- xa-dwo-debug-sections (ufs uss uext usrcs rfs rsrcs comp-dir rt-comp-dir)
-  (let* ((l1 (xa-dwo-line ufs usrcs uss 0))
-         (l1b (xa-dwo-bytes l1))
-         (l2 (xa-dwo-line rfs rsrcs nil (string-length l1b)))
-         (u-runs (xa-dwo-rel-runs ufs))
-         (r-runs (xa-dwo-rel-runs rfs))
-         (rg1 (xa-dw-ranges u-runs nil))
+;; Unified DWARF section builder for both single-`.text` (`vstarts == nil`) and multi-`.text.<sym>` (`vstarts` i64-vec).
+;; Returns `#(info info-rel line line-rel ranges ranges-rel aranges aranges-rel loc loc-rel str)`.
+(def- xa-dwo-debug-sections (ufs uss uext usrcs rfs rsrcs comp-dir rt-comp-dir vstarts)
+  (let* ((gc-p (not (null vstarts)))
+         (l1 (xa-dwo-line-ex ufs usrcs uss 0 vstarts nil)) (l1b (xa-dwo-bytes l1))
+         (l2 (xa-dwo-line-ex rfs rsrcs nil (string-length l1b) vstarts nil))
+         (u-runs (if gc-p (xa-dwo-gc-runs ufs vstarts nil nil) (xa-dw-runs ufs 0 nil nil)))
+         (r-runs (if gc-p (xa-dwo-gc-runs rfs vstarts nil nil) (xa-dw-runs rfs 0 nil nil)))
+         (rg1 (if gc-p (xa-dwo-gc-ranges u-runs 0 vstarts nil nil) (cons (xa-dw-ranges u-runs nil) nil)))
+         (rg1b (car rg1))
+         (rg2 (if gc-p (xa-dwo-gc-ranges r-runs (string-length rg1b) vstarts nil nil) (cons (xa-dw-ranges r-runs nil) nil)))
          (i1 (xa-dwo-cu-info ufs (if (null usrcs) "<unknown>" (car usrcs)) comp-dir 0 0 0 uext (xa-dw-strtab-new)))
-         (i1b (at i1 0))
-         (i2 (xa-dwo-cu-info rfs "<alien-runtime>" rt-comp-dir (string-length rg1) (string-length l1b)
-               (string-length i1b) nil (at i1 1)))
-         (irels (append (at i1 2) (at i2 2)))
-         (a1 (xa-dwo-aranges (xa-dw-runs ufs 0 nil nil) 0 0))
-         (a1b (xa-dwo-bytes a1))
-         (a2 (xa-dwo-aranges (xa-dw-runs rfs 0 nil nil) (string-length i1b) (string-length a1b))))
+         (i1b (at i1 0)) (i1r (if gc-p (xa-dwo-drop-cu-lowpc-rel (at i1 2) 26 nil) (at i1 2)))
+         (i2 (xa-dwo-cu-info rfs "<alien-runtime>" rt-comp-dir (string-length rg1b) (string-length l1b) (string-length i1b) nil (at i1 1)))
+         (i2r (if gc-p (xa-dwo-drop-cu-lowpc-rel (at i2 2) (fx+ (string-length i1b) 26) nil) (at i2 2)))
+         (irels (append i1r i2r))
+         (a1 (xa-dwo-aranges u-runs 0 0)) (a1b (xa-dwo-bytes a1))
+         (a2 (xa-dwo-aranges r-runs (string-length i1b) (string-length a1b)))
+         (loc0 (if (vecp uext) (at uext 4) ""))
+         (loc-r (if (and gc-p (vecp uext) (pairp (at uext 5))) (xa-dwo-gc-loc-rels (at uext 5) loc0 vstarts nil) nil))
+         (loc1 (if (null loc-r) loc0 (xa-dwo-zero loc0 loc-r))))
     (vec (xa-dwo-zero (string-append i1b (at i2 0)) irels) irels
          (xa-dwo-zero (string-append l1b (xa-dwo-bytes l2)) (append (cdr l1) (cdr l2))) (append (cdr l1) (cdr l2))
-         (string-append rg1 (xa-dw-ranges r-runs nil))
+         (string-append rg1b (car rg2)) (append (cdr rg1) (cdr rg2))
          (xa-dwo-zero (string-append a1b (xa-dwo-bytes a2)) (append (cdr a1) (cdr a2))) (append (cdr a1) (cdr a2))
-         (if (vecp uext) (at uext 4) "")
-         (xa-dw-strtab-bytes (at i2 1)))))
+         loc1 loc-r (xa-dw-strtab-bytes (at i2 1)))))
 
-;; Bytes of `s` with every relocated field zeroed (8 bytes for R_X86_64_64, 4 for R_X86_64_32): the value lives in
-;; the RELA addend only, as assemblers write it, so linkers that add the field's contents to the addend agree with
-;; those that do not.
+;; Bytes of `s` with every relocated field zeroed (8 bytes for R_X86_64_64, 4 for R_X86_64_32).
 (def- xa-dwo-zero (s rels)
   (let ((m (xa-dwo-field-map rels (map))))
     (xa-dwo-zero-loop s (xa-dwc-isort (map-keys m)) m 0 nil)))
 
-;; Offset -> field size map of relocations.
 (def- xa-dwo-field-map (rels m)
   (if (null rels) m (xa-dwo-field-map (cdr rels) (put m (nth 0 (car rels)) (if (fx= (nth 1 (car rels)) 1) 8 4)))))
 
-;; Copy `s` from `pos`, replacing the field at each ascending offset of `offs` with zeros.
 (def- xa-dwo-zero-loop (s offs m pos acc)
   (if (null offs)
     (xa-dw-join (reverse (cons (substring s pos (string-length s)) acc)))
@@ -379,139 +374,265 @@
       (xa-dwo-zero-loop s (cdr offs) m (fx+ o (get m o)) (cons (xa-dw-zeros (get m o)) (cons (substring s pos o) acc))))))
 
 ;; Range-list runs of the records: absolute `.text` offsets, which are relative to the CU base (`.text` + 0).
-(def xa-dwo-rel-runs (fs)
-  (xa-dw-runs fs 0 nil nil))
-
-;; ---------------------------------------------------------------------------
-;; Rewriting the object
-;; ---------------------------------------------------------------------------
-;; New layout: sections 0..9 as written, then 10 .debug_abbrev, 11 .debug_info, 12 .rela.debug_info, 13 .debug_line,
-;; 14 .rela.debug_line, 15 .debug_ranges, 16 .debug_aranges, 17 .rela.debug_aranges, 18 .debug_frame,
-;; 19 .rela.debug_frame. Symbol 1 becomes an STT_FILE symbol naming the program source (so a linker does not
-;; synthesize one from the temporary object's path), the `.text`/`.data`/`.bss` section symbols move to 2..4,
-;; symbols 5..9 are the section symbols of .debug_abbrev, .debug_info, .debug_line, .debug_ranges and .debug_frame,
-;; and the object's symbols from index 4 on move up by 6.
-
-;; New index of the object's symbol `i` (`ro-d = 1` when `.rodata` is section 4, else `0`).
-(def- xa-dwo-sym-index (i ro-d)
-  (cond ((fx< i 1) i) ((fx< i (fx+ 4 ro-d)) (fx+ i 1)) (t (fx+ i 8))))
-
-;; Symbol index of a relocation target key (`ro-d = 1` when `.rodata` adds a section symbol before debug section syms).
-(def- xa-dwo-target-sym (k ro-d)
-  (cond ((eq k 'text) 2) ((eq k 'abbrev) (fx+ 5 ro-d)) ((eq k 'info) (fx+ 6 ro-d)) ((eq k 'line) (fx+ 7 ro-d))
-        ((eq k 'ranges) (fx+ 8 ro-d)) ((eq k 'frame) (fx+ 9 ro-d)) ((eq k 'loc) (fx+ 10 ro-d)) ((eq k 'str) (fx+ 11 ro-d))
-        (t (xa-dwo-sym-index k ro-d))))
-
-;; `.rela` bytes of relocations `(offset type target addend)`, type 1 (64-bit absolute), 2 (32-bit PC-relative),
-;; or 10 (32-bit absolute), written as R_X86_64_64/PC32/32, or R_AARCH64_ABS64/PREL32/ABS32 (257/261/258) when `a64`.
-(def- xa-dwo-rela (rels acc a64 ro-d)
-  (if (null rels)
-    (xa-dw-join (reverse acc))
-    (let* ((r (car rels))
-           (rt (nth 1 r))
-           (ty (if a64 (cond ((fx= rt 1) 257) ((fx= rt 2) 261) (t 258)) rt)))
-      (xa-dwo-rela (cdr rels)
-        (cons (xa-dw-join (list (xa-dw-u64 (nth 0 r)) (xa-dw-u32 ty) (xa-dw-u32 (xa-dwo-target-sym (nth 2 r) ro-d))
-                                (xa-dw-u64 (nth 3 r))))
-              acc)
-        a64 ro-d))))
-
-;; Existing `.rela` bytes with every symbol index renumbered by `xa-dwo-sym-index`.
-(def- xa-dwo-shift-rela (r off ro-d acc)
-  (if (fx> (fx+ off 24) (string-length r))
-    (xa-dw-join (reverse acc))
-    (let ((sym (xa-dwo-rd r (fx+ off 12) 4)))
-      (xa-dwo-shift-rela r (fx+ off 24) ro-d
-        (cons (xa-dw-join (list (substring r off (fx+ off 12)) (xa-dw-u32 (xa-dwo-sym-index sym ro-d))
-                                (substring r (fx+ off 16) (fx+ off 24))))
-              acc)))))
-
-;; Source name for a local `xfn_*` function symbol (nil to keep the name): the record at its address when that
-;; record is user code.
-(def- xa-dwo-new-name (s recs)
-  (if (and (fx= (fxand (at s 1) 15) 2) (fx= (fxshr (at s 1) 4) 0) (xa-dw-prefix-p (at s 0) "xfn"))
-    (let ((f (get recs (at s 4))))
-      (if (and f (at f 3)) (at f 2) nil))
-    nil))
-
-;; New `.symtab` and `.strtab`: null symbol, STT_FILE symbol named `file`, original section symbols (3, or 4 with
-;; `.rodata`), seven debug section symbols (including `.debug_str`), then renamed local/global symbols.
-(def- xa-dwo-symtab (st strs syms recs file ro-d)
-  (let* ((sec (lambda (shndx) (xa-dw-join (list (xa-dw-u32 0) (xa-dw-u8 3) (xa-dw-u8 0) (xa-dw-u16 shndx) (xa-dw-u64 0) (xa-dw-u64 0)))))
-         (fsym (xa-dw-join (list (xa-dw-u32 (string-length strs)) (xa-dw-u8 4) (xa-dw-u8 0) (xa-dw-u16 65521) (xa-dw-u64 0)
-                                 (xa-dw-u64 0))))
-         (hbytes (fx+ 96 (fx* ro-d 24)))
-         (db0 (fx+ 10 ro-d))
-         (head (xa-dw-join (list (substring st 0 24) fsym (substring st 24 hbytes)
-                                 (funcall sec db0) (funcall sec (fx+ db0 1))
-                                 (funcall sec (fx+ db0 3)) (funcall sec (fx+ db0 5))
-                                 (funcall sec (fx+ db0 8)) (funcall sec (fx+ db0 10)) (funcall sec (fx+ db0 11)))))
-         (spos (fx+ (fx+ (string-length strs) (string-length file)) 1))
-         (rest-syms (if (fx= ro-d 0) (cdr (cdr (cdr (cdr syms)))) (cdr (cdr (cdr (cdr (cdr syms)))))))
-         (rest (xa-dwo-symtab-rest st rest-syms hbytes recs spos nil nil)))
-    (cons (string-append head (car rest)) (xa-dw-join (list strs (xa-dw-cstr file) (cdr rest))))))
-
-;; Copy symbol entries from offset `off`, renaming user functions with names appended at `.strtab` offset `spos`.
-(def- xa-dwo-symtab-rest (st syms off recs spos parts names)
-  (if (null syms)
-    (cons (xa-dw-join (reverse parts)) (xa-dw-join (reverse names)))
-    (let ((nn (xa-dwo-new-name (car syms) recs))
-          (ent (substring st off (fx+ off 24))))
-      (if (null nn)
-        (xa-dwo-symtab-rest st (cdr syms) (fx+ off 24) recs spos (cons ent parts) names)
-        (xa-dwo-symtab-rest st (cdr syms) (fx+ off 24) recs (fx+ (fx+ spos (string-length nn)) 1)
-          (cons (string-append (xa-dw-u32 spos) (substring ent 4 24)) parts) (cons (xa-dw-cstr nn) names))))))
+(def xa-dwo-rel-runs (fs) (xa-dw-runs fs 0 nil nil))
 
 ;; Address -> record map of the function records.
-(def- xa-dwo-rec-map (fs m)
-  (if (null fs) m (xa-dwo-rec-map (cdr fs) (put m (at (car fs) 0) (car fs)))))
+(def- xa-dwo-rec-map (fs m) (if (null fs) m (xa-dwo-rec-map (cdr fs) (put m (at (car fs) 0) (car fs)))))
 
 ;; The original section `h` (named `nm`) as a section record carrying data `d` (nil for SHT_NOBITS).
 (def- xa-dwo-keep (h nm d)
   (xa-dw-sec nm (at h 1) (at h 2) (at h 3) 0 (at h 5) (at h 6) (at h 7) (at h 8) (at h 9) d))
 
-;; Section records of the rewritten object (`.shstrtab` data filled in by `xa-dwo-assemble`).
-(def- xa-dwo-sections (b hs ro-d dw frames frel eh ehrel symtab a64)
-  (let ((h (lambda (i) (nth i hs)))
-        (d (lambda (i) (xa-dwo-sec-data b (nth i hs))))
-        (sh-sym (fx+ 6 ro-d))
-        (sh-str (fx+ 7 ro-d))
-        (db0 (fx+ 10 ro-d)))
-    (xa-be-leaf-drop-nils (list
-      (xa-dw-sec "" 0 0 0 0 0 0 0 0 0 nil)
-      (xa-dwo-keep (funcall h 1) ".text" (funcall d 1))
-      (xa-dwo-keep (funcall h 2) ".data" (funcall d 2))
-      (xa-dwo-keep (funcall h 3) ".bss" nil)
-      (if (fx= ro-d 1) (xa-dwo-keep (funcall h 4) ".rodata" (funcall d 4)) nil)
-      (xa-dwo-keep (funcall h (fx+ 4 ro-d)) ".rela.text" (xa-dwo-shift-rela (funcall d (fx+ 4 ro-d)) 0 ro-d nil))
-      (xa-dwo-keep (funcall h (fx+ 5 ro-d)) ".rela.data" (xa-dwo-shift-rela (funcall d (fx+ 5 ro-d)) 0 ro-d nil))
-      (xa-dw-sec ".symtab" 2 0 0 0 0 sh-str (fx+ (at (funcall h sh-sym) 7) 8) 8 24 (car symtab))
-      (xa-dw-sec ".strtab" 3 0 0 0 0 0 0 1 0 (cdr symtab))
-      (xa-dw-sec ".shstrtab" 3 0 0 0 0 0 0 1 0 "")
-      (xa-dwo-keep (funcall h (fx+ 9 ro-d)) ".note.GNU-stack" "")
-      (xa-dw-sec ".debug_abbrev" 1 0 0 0 0 0 0 1 0 (xa-dw-abbrev))
-      (xa-dw-sec ".debug_info" 1 0 0 0 0 0 0 1 0 (at dw 0))
-      (xa-dw-sec ".rela.debug_info" 4 64 0 0 0 sh-sym (fx+ db0 1) 8 24 (xa-dwo-rela (at dw 1) nil a64 ro-d))
-      (xa-dw-sec ".debug_line" 1 0 0 0 0 0 0 1 0 (at dw 2))
-      (xa-dw-sec ".rela.debug_line" 4 64 0 0 0 sh-sym (fx+ db0 3) 8 24 (xa-dwo-rela (at dw 3) nil a64 ro-d))
-      (xa-dw-sec ".debug_ranges" 1 0 0 0 0 0 0 1 0 (at dw 4))
-      (xa-dw-sec ".debug_aranges" 1 0 0 0 0 0 0 1 0 (at dw 5))
-      (xa-dw-sec ".rela.debug_aranges" 4 64 0 0 0 sh-sym (fx+ db0 6) 8 24 (xa-dwo-rela (at dw 6) nil a64 ro-d))
-      (xa-dw-sec ".debug_frame" 1 0 0 0 0 0 0 8 0 frames)
-      (xa-dw-sec ".rela.debug_frame" 4 64 0 0 0 sh-sym (fx+ db0 8) 8 24 (xa-dwo-rela frel nil a64 ro-d))
-      (xa-dw-sec ".debug_loc" 1 0 0 0 0 0 0 1 0 (at dw 7))
-      (xa-dw-sec ".debug_str" 1 48 0 0 0 0 0 1 1 (at dw 8))
-      (xa-dw-sec ".eh_frame" (if a64 1 1879048193) 2 0 0 0 0 0 8 0 eh)
-      (xa-dw-sec ".rela.eh_frame" 4 64 0 0 0 sh-sym (fx+ db0 12) 8 24 (xa-dwo-rela ehrel nil a64 ro-d))
-      (if (fx= (xa-list-len hs) (fx+ 11 ro-d))
-        (xa-dwo-keep (funcall h db0) ".note.alien.leaf" (funcall d db0))
-        nil)) nil)))
+;; Populate `fid -> source-name` from `extra`'s `cmod` `xcmfuns` map (`fname -> (fid ...)`) for any `fid` missing from `m`.
+(def- xa-dwo-funs-fid-names-loop (ks funs m)
+  (if (null ks) m
+    (let* ((fn (car ks)) (rec (get funs fn))
+           (fid (if (and (pairp rec) (numberp (car rec))) (car rec) nil)))
+      (xa-dwo-funs-fid-names-loop (cdr ks) funs (if (and (numberp fid) (not (has m fid))) (put m fid fn) m)))))
 
-;; Lay the sections out after the original ELF header `ehdr`, put `.bss` right after `.data`, append the section
-;; header table and point the header at it.
-(def- xa-dwo-assemble (ehdr secs0 ro-d)
-  (let* ((sh-shstr (fx+ 8 ro-d))
-         (names (xa-dw-shstrtab secs0 0 nil nil))
+(def- xa-dwo-funs-fid-names (extra m)
+  (if (and (vecp extra) (fx> (vec-len extra) 2) (mapp (at extra 2)))
+    (xa-dwo-funs-fid-names-loop (map-keys (at extra 2)) (at extra 2) m)
+    m))
+
+;; True when `names` is an Alien multi-`.text.<sym>` ELF64 `--lib` object (`"" ".text" ".data" ".bss"` + `.text.*` + `.symtab`)
+;; without pre-existing `.eh_frame` or `.debug_info` sections (so post-passes are idempotent, matching `xa-dwo-layout-ok-p`).
+(def- xa-dwo-gc-layout-p (b hs names)
+  (and (fx>= (string-length b) 64) (string-eq-at b 0 (cat (bytes-byte 127) "ELF"))
+       (fx= (xa-dwo-rd b 16 2) 1) (or (fx= (xa-dwo-rd b 18 2) 62) (fx= (xa-dwo-rd b 18 2) 183))
+       (fx>= (xa-list-len names) 9) (equal (nth 0 names) "") (equal (nth 1 names) ".text")
+       (equal (nth 2 names) ".data") (equal (nth 3 names) ".bss")
+       (fx>= (xa-dwo-find-sec-name names ".symtab" 0) 0) (xa-dwo-has-text-subsec-p names)
+       (fx< (xa-dwo-find-sec-name names ".eh_frame" 0) 0)
+       (fx< (xa-dwo-find-sec-name names ".debug_info" 0) 0)))
+
+(def- xa-dwo-find-sec-name (names want i)
+  (cond ((null names) -1) ((equal (car names) want) i) (t (xa-dwo-find-sec-name (cdr names) want (fx+ i 1)))))
+
+(def- xa-dwo-has-text-subsec-p (names)
+  (cond ((null names) nil)
+        ((and (fx> (string-length (car names)) 6) (equal (substring (car names) 0 6) ".text.")) t)
+        (t (xa-dwo-has-text-subsec-p (cdr names)))))
+
+;; Scan multi-`.text.<sym>` sections: returns `#(vtext vstarts tshs sh2v last-alloc-sh)` where `sh2v` maps `shndx -> vstart`.
+(def- xa-dwo-gc-scan-secs (b hs names i vpos vstarts tshs sh2v chunks last-alloc)
+  (if (null hs)
+    (vec (bytes-concat (reverse chunks)) (i64-vec-from-list (reverse vstarts)) (i64-vec-from-list (reverse tshs)) sh2v last-alloc)
+    (let* ((h (car hs)) (nm (car names)) (ty (at h 1)) (fl (at h 2))
+           (la1 (if (and (fx> i 0) (not (fx= (fxand fl 2) 0))) i last-alloc))
+           (is-tsub (and (fx= ty 1) (not (fx= (fxand fl 4) 0)) (fx> (string-length nm) 6) (equal (substring nm 0 6) ".text."))))
+      (if is-tsub
+        (let ((d (xa-dwo-sec-data b h)))
+          (xa-dwo-gc-scan-secs b (cdr hs) (cdr names) (fx+ i 1) (fx+ vpos (string-length d))
+            (cons vpos vstarts) (cons i tshs) (put sh2v i vpos) (cons d chunks) la1))
+        (xa-dwo-gc-scan-secs b (cdr hs) (cdr names) (fx+ i 1) vpos vstarts tshs sh2v chunks la1)))))
+
+;; Split `(lo . hi)` runs of function records `fs` so no run crosses a `.text.*` section boundary (`vstarts`).
+(def- xa-dwo-gc-runs (fs vstarts cur acc)
+  (if (null fs) (reverse (if (null cur) acc (cons cur acc)))
+    (let* ((f (car fs)) (lo (at f 0)) (hi (at f 1))
+           (same (and (pairp cur) (fx= (cdr cur) lo)
+                      (fx= (xa-obj-elf-gc-idx vstarts (car cur)) (xa-obj-elf-gc-idx vstarts lo)))))
+      (if same
+        (xa-dwo-gc-runs (cdr fs) vstarts (cons (car cur) hi) acc)
+        (xa-dwo-gc-runs (cdr fs) vstarts (cons lo hi) (if (null cur) acc (cons cur acc)))))))
+
+;; Build `.debug_ranges` zeroed bytes and `(pos 1 (sec . k) rel)` relocations for multi-section runs starting at `pos`.
+(def- xa-dwo-gc-ranges (runs pos vstarts acc rels)
+  (if (null runs) (cons (xa-dw-join (reverse (cons (xa-dw-zeros 16) acc))) rels)
+    (let* ((r (car runs)) (lo (car r)) (hi (cdr r))
+           (k (xa-obj-elf-gc-idx vstarts lo)) (vk (i64-vec-ref vstarts k)))
+      (xa-dwo-gc-ranges (cdr runs) (fx+ pos 16) vstarts (cons (xa-dw-zeros 16) acc)
+        (cons (list (fx+ pos 8) 1 (cons 'sec k) (fx- hi vk)) (cons (list pos 1 (cons 'sec k) (fx- lo vk)) rels))))))
+
+;; Convert `.debug_loc` `(hi-ent lo-ent ...)` pairs into ELF64 `(pos 1 (sec . k) rel)` relocations for multi-section `-g`.
+(def- xa-dwo-gc-loc-rels (lrels loc-b vstarts acc)
+  (if (or (null lrels) (null (cdr lrels))) acc
+    (let* ((hp (car (car lrels))) (lp (car (cadr lrels)))
+           (lo (xa-dwo-rd loc-b lp 8)) (hi (xa-dwo-rd loc-b hp 8))
+           (k (xa-obj-elf-gc-idx vstarts lo)) (vk (i64-vec-ref vstarts k)))
+      (xa-dwo-gc-loc-rels (cddr lrels) loc-b vstarts
+        (cons (list hp 1 (cons 'sec k) (fx- hi vk)) (cons (list lp 1 (cons 'sec k) (fx- lo vk)) acc))))))
+
+;; Unified symbol renumbering for `-g`: `0 -> 0`, `1..la -> i+1` (`STT_FILE` at 1), `>la -> i+8` (+7 debug section syms).
+(def- xa-dwo-gc-sym-idx (i la) (cond ((fx< i 1) i) ((fx<= i la) (fx+ i 1)) (t (fx+ i 8))))
+
+(def- xa-dwo-gc-shift-rela (r off la acc)
+  (if (fx> (fx+ off 24) (string-length r)) (xa-dw-join (reverse acc))
+    (let ((sym (xa-dwo-rd r (fx+ off 12) 4)))
+      (xa-dwo-gc-shift-rela r (fx+ off 24) la
+        (cons (xa-dw-join (list (substring r off (fx+ off 12)) (xa-dw-u32 (xa-dwo-gc-sym-idx sym la))
+                                (substring r (fx+ off 16) (fx+ off 24)))) acc)))))
+
+;; Unified `.rela.debug_*` / `.rela.eh_frame` encoder (`vstarts == nil` for single-`.text`, `t-shift = 1` for `-g`, `0` for `eh-only`).
+(def- xa-dwo-gc-rela (rels a64 vstarts tshs db-sym0 la t-shift acc)
+  (if (null rels) (xa-dw-join (reverse acc))
+    (let* ((r (car rels)) (off (nth 0 r)) (rt (nth 1 r)) (tgt (nth 2 r)) (add (nth 3 r))
+           (ty (if a64 (cond ((fx= rt 1) 257) ((fx= rt 2) 261) (t 258)) rt))
+           (sr (cond
+                 ((eq tgt 'text)
+                  (if (null vstarts) (cons (fx+ 1 t-shift) add)
+                    (let ((k (xa-obj-elf-gc-idx vstarts add)))
+                      (cons (fx+ (i64-vec-ref tshs k) t-shift) (fx- add (i64-vec-ref vstarts k))))))
+                 ((and (pairp tgt) (eq (car tgt) 'sec))
+                  (cons (fx+ (i64-vec-ref tshs (cdr tgt)) t-shift) add))
+                 ((eq tgt 'abbrev) (cons db-sym0 add)) ((eq tgt 'info) (cons (fx+ db-sym0 1) add))
+                 ((eq tgt 'line) (cons (fx+ db-sym0 2) add)) ((eq tgt 'ranges) (cons (fx+ db-sym0 3) add))
+                 ((eq tgt 'frame) (cons (fx+ db-sym0 4) add)) ((eq tgt 'loc) (cons (fx+ db-sym0 5) add))
+                 ((eq tgt 'str) (cons (fx+ db-sym0 6) add))
+                 (t (cons (if (fx= t-shift 0) tgt (xa-dwo-gc-sym-idx tgt la)) add)))))
+      (xa-dwo-gc-rela (cdr rels) a64 vstarts tshs db-sym0 la t-shift
+        (cons (xa-dw-join (list (xa-dw-u64 off) (xa-dw-u32 ty) (xa-dw-u32 (car sr)) (xa-dw-u64 (cdr sr)))) acc)))))
+
+;; Copy all original sections for `-g`, renumbering every `.rela.*` and substituting `.symtab`/`.strtab`/`.shstrtab`.
+(def- xa-dwo-gc-copy-secs (b hs names i sh-sym sh-str sh-shstr la symtab first-g acc)
+  (if (null hs) (reverse acc)
+    (let* ((h (car hs)) (nm (car names)) (ty (at h 1))
+           (sec (cond
+                  ((fx= i 0) (xa-dw-sec "" 0 0 0 0 0 0 0 0 0 nil))
+                  ((equal nm ".bss") (xa-dwo-keep h nm nil))
+                  ((fx= i sh-sym) (xa-dw-sec ".symtab" 2 0 0 0 0 sh-str first-g 8 24 (car symtab)))
+                  ((fx= i sh-str) (xa-dw-sec ".strtab" 3 0 0 0 0 0 0 1 0 (cdr symtab)))
+                  ((fx= i sh-shstr) (xa-dw-sec ".shstrtab" 3 0 0 0 0 0 0 1 0 ""))
+                  ((fx= ty 4) (xa-dwo-keep h nm (xa-dwo-gc-shift-rela (xa-dwo-sec-data b h) 0 la nil)))
+                  (t (xa-dwo-keep h nm (xa-dwo-sec-data b h))))))
+      (xa-dwo-gc-copy-secs b (cdr hs) (cdr names) (fx+ i 1) sh-sym sh-str sh-shstr la symtab first-g (cons sec acc)))))
+
+;; Unified `-g` `.symtab` and `.strtab` builder for both classic (`gc-p = nil`) and multi-section (`gc-p = t`) ELF64.
+(def- xa-dwo-gc-symtab (st strs syms recs sh2v file la db0 gc-p)
+  (let* ((sec (lambda (shndx) (xa-dw-join (list (xa-dw-u32 0) (xa-dw-u8 3) (xa-dw-u8 0) (xa-dw-u16 shndx) (xa-dw-u64 0) (xa-dw-u64 0)))))
+         (fsym (xa-dw-join (list (xa-dw-u32 (string-length strs)) (xa-dw-u8 4) (xa-dw-u8 0) (xa-dw-u16 65521) (xa-dw-u64 0) (xa-dw-u64 0))))
+         (hbytes (fx* (fx+ la 1) 24))
+         (head (xa-dw-join (list (substring st 0 24) fsym (substring st 24 hbytes)
+                                 (funcall sec db0) (funcall sec (fx+ db0 1))
+                                 (funcall sec (fx+ db0 3)) (funcall sec (fx+ db0 5))
+                                 (funcall sec (fx+ db0 (if gc-p 9 8))) (funcall sec (fx+ db0 (if gc-p 11 10)))
+                                 (funcall sec (fx+ db0 (if gc-p 13 11))))))
+         (spos (fx+ (fx+ (string-length strs) (string-length file)) 1))
+         (rest (xa-dwo-gc-symtab-rest st (xa-obj-bss-drop syms (fx+ la 1)) hbytes recs sh2v spos nil nil)))
+    (cons (string-append head (car rest)) (xa-dw-join (list strs (xa-dw-cstr file) (cdr rest))))))
+
+(def- xa-dwo-gc-symtab-rest (st syms off recs sh2v spos parts names)
+  (if (null syms) (cons (xa-dw-join (reverse parts)) (xa-dw-join (reverse names)))
+    (let* ((s (car syms)) (sh (at s 3))
+           (nn (if (and (fx= (fxand (at s 1) 15) 2) (fx= (fxshr (at s 1) 4) 0) (has sh2v sh) (xa-dw-prefix-p (at s 0) "xfn"))
+                 (let ((f (get recs (fx+ (get sh2v sh) (at s 4))))) (if (and f (at f 3)) (at f 2) nil))
+                 nil))
+           (ent (substring st off (fx+ off 24))))
+      (if (null nn)
+        (xa-dwo-gc-symtab-rest st (cdr syms) (fx+ off 24) recs sh2v spos (cons ent parts) names)
+        (xa-dwo-gc-symtab-rest st (cdr syms) (fx+ off 24) recs sh2v (fx+ (fx+ spos (string-length nn)) 1)
+          (cons (string-append (xa-dw-u32 spos) (substring ent 4 24)) parts) (cons (xa-dw-cstr nn) names))))))
+
+(def- xa-dwo-drop-cu-lowpc-rel (rels lowpc acc)
+  (if (null rels) (reverse acc)
+    (let ((r (car rels)))
+      (xa-dwo-drop-cu-lowpc-rel (cdr rels) lowpc
+        (if (and (fx= (nth 0 r) lowpc) (eq (nth 2 r) 'text) (fx= (nth 3 r) 0)) acc (cons r acc))))))
+
+;; Shift pre-split `.text` offsets in `xdbg_*` label map `tbl` using `(troots . cum-pad)` in O(|tbl| log K).
+(def- xa-dwo-shift-tbl-loop (ks tbl troots cum-pad out)
+  (if (null ks) out
+    (let* ((k (car ks)) (v (get tbl k)))
+      (xa-dwo-shift-tbl-loop (cdr ks) tbl troots cum-pad
+        (put out k (if (numberp v) (xa-obj-elf-gc-shift-off troots cum-pad v) v))))))
+
+;; Shift `-g` `extra` vector (`#(tbl dctx funs ftypes leaf-unw)`) when ELF64 `--function-sections` inserted NOP prefix pads.
+(def xa-dwo-shift-extra (extra shift-info)
+  (if (or (null shift-info) (not (vecp extra)))
+    extra
+    (let* ((troots (car shift-info)) (cum-pad (cdr shift-info))
+           (tbl0 (at extra 0))
+           (tbl1 (if (mapp tbl0) (xa-dwo-shift-tbl-loop (map-keys tbl0) tbl0 troots cum-pad (map)) tbl0))
+           (unw0 (if (fx> (vec-len extra) 4) (at extra 4) nil))
+           (unw1 (if (stringp unw0) (xa-be-leaf-md-shift-unw unw0 troots cum-pad) unw0)))
+      (vec tbl1 (at extra 1) (at extra 2) (at extra 3) unw1))))
+
+;; Read signed 32-bit addend sign-extended in an ELF64 8-byte `r_addend` field, or `'oob` if outside signed 32-bit.
+(def- xa-dwo-rd-s32-in-s64 (b off)
+  (let ((lo (xa-dwo-rd b off 4)) (hi (xa-dwo-rd b (fx+ off 4) 4)))
+    (cond
+      ((and (fx= hi 0) (fx< lo 2147483648)) lo)
+      ((and (fx= hi 4294967295) (fx>= lo 2147483648)) (fx- lo 4294967296))
+      (t 'oob))))
+
+;; Map virtual `.text` relocation field offsets from every `.rela.text`/`.rela.text.*` section (`sh_info` in `sh2v`)
+;; to their exact resolved same-section virtual `.text` target offset (or `'ext` for external/cross-section targets).
+(def- xa-dwo-text-rel-ents (b off n inf vbase symv a64 i m)
+  (if (fx>= i n) m
+    (let* ((p (fx+ off (fx* i 24)))
+           (roff (xa-dwo-rd b p 8))
+           (rty (xa-dwo-rd b (fx+ p 8) 4))
+           (rsym (xa-dwo-rd b (fx+ p 12) 4))
+           (radd (xa-dwo-rd-s32-in-s64 b (fx+ p 16)))
+           (br-ok (if a64 (or (fx= rty 282) (fx= rty 283) (fx= rty 280) (fx= rty 279)) (or (fx= rty 2) (fx= rty 4))))
+           (val (if (and br-ok (numberp radd) (fx< rsym (vec-len symv)))
+                  (let* ((sym (vec-ref symv rsym)) (ssh (at sym 3)))
+                    (if (fx= ssh inf)
+                      (fx+ vbase (fx+ (at sym 4) (if a64 radd (fx+ radd 4))))
+                      'ext))
+                  'ext)))
+      (xa-dwo-text-rel-ents b off n inf vbase symv a64 (fx+ i 1) (put m (fx+ vbase roff) val)))))
+
+(def- xa-dwo-text-rel-map (b hs sh2v symv a64 m)
+  (if (null hs) m
+    (let* ((h (car hs)) (ty (at h 1)) (inf (at h 7))
+           (m1 (if (and (fx= ty 4) (has sh2v inf))
+                 (xa-dwo-text-rel-ents b (at h 4) (/ (at h 5) 24) inf (get sh2v inf) symv a64 0 m) m)))
+      (xa-dwo-text-rel-map b (cdr hs) sh2v symv a64 m1))))
+
+;; Unified `-g` ELF64 driver for both classic single-`.text` (`gc-p = nil`) and multi-`.text.<sym>` (`gc-p = t`).
+(def- xa-dwo-add-elf (b hs names dbg0 a64 extra gc-p) (!fs-ro !try)
+  (let* ((dbg (xa-dwo-dbg-no-win dbg0)) (ro-d (if (equal (nth 4 names) ".rodata") 1 0))
+         (sc-r (if gc-p (xa-dwo-gc-scan-secs b hs names 0 0 nil nil (map) nil 3)
+                 (vec (xa-dwo-sec-data b (nth 1 hs)) nil nil (put (map) 1 0) (fx+ 3 ro-d))))
+         (text (at sc-r 0)) (vstarts (at sc-r 1)) (tshs (at sc-r 2)) (sh2v (at sc-r 3)) (la (at sc-r 4))
+         (data (xa-dwo-sec-data b (nth 2 hs)))
+         (rodata (if (fx= ro-d 1) (xa-dwo-sec-data b (nth 4 hs)) ""))
+         (sh-sym (xa-dwo-find-sec-name names ".symtab" 0))
+         (sh-str (xa-dwo-find-sec-name names ".strtab" 0))
+         (sh-shstr (xa-dwo-find-sec-name names ".shstrtab" 0))
+         (st (xa-dwo-sec-data b (nth sh-sym hs))) (strs (xa-dwo-sec-data b (nth sh-str hs)))
+         (syms (xa-dwo-syms st strs 0 nil)) (lmap (xa-dwo-code-labels syms sh2v (map)))
+         (usrcs (nth 1 dbg)) (rsrcs (nth 2 dbg)) (sc (xa-dw-scan-sources usrcs))
+         (fidn (xa-dwo-funs-fid-names extra (xa-dwo-fid-names syms data rodata (map))))
+         (ctx (vec lmap fidn (xa-dw-lam-owners (xa-dwo-sym-names syms nil) (map)) (at sc 0)
+                   (at sc 1) (xa-dw-scan-rt-sources rsrcs 1 (map) a64) (fx+ (length rsrcs) 1)))
+         (fs (xa-dw-fill-lines (xa-dw-fn-records (xa-dwc-isort (map-keys lmap)) (if gc-p (cons (string-length text) vstarts) (string-length text)) ctx nil) (at sc 2)))
+         (cf (xa-be-leaf-cfi-funcs (xa-dw-cfi-funcs fs 0 nil) (xa-be-leaf-extra-recs extra) nil))
+         (rel-m (xa-dwo-text-rel-map b hs sh2v (apply vec syms) a64 (map)))
+         (fr (xa-dw-debug-frame-rel text 0 cf a64 rel-m)) (frel (xa-dwo-frame-rel (at fr 3) nil))
+         (eh (xa-dw-eh-frame-pers-rel text cf a64 (xa-dwo-elf-pers-pairs syms sh2v) rel-m))
+         (disp (xa-dw-display dbg)) (ufs (xa-dw-filter-user fs t nil))
+         (ex (xa-dwo-build-extra-rel ufs text sc extra a64 (if gc-p 1 nil) (xa-dw-scan-structs usrcs) rel-m))
+         (dw (xa-dwo-debug-sections ufs (car ex) (cdr ex) (at disp 1) (xa-dw-filter-user fs nil nil)
+               (append (at disp 3) (list "<alien-runtime>")) (at disp 0) (at disp 2) vstarts))
+         (db0 (xa-list-len hs)) (db-sym0 (fx+ la 2))
+         (symtab (xa-dwo-gc-symtab st strs syms (xa-dwo-rec-map fs (map)) sh2v (if (null (at disp 1)) "<unknown>" (car (at disp 1))) la db0 gc-p))
+         (base-secs (xa-dwo-gc-copy-secs b hs names 0 sh-sym sh-str sh-shstr la symtab (fx+ (at (nth sh-sym hs) 7) 8) nil))
+         (mk-r (lambda (rs) (xa-dwo-gc-rela rs a64 vstarts tshs db-sym0 la 1 nil)))
+         (dbg-secs (xa-be-leaf-drop-nils (list
+           (xa-dw-sec ".debug_abbrev" 1 0 0 0 0 0 0 1 0 (xa-dw-abbrev))
+           (xa-dw-sec ".debug_info" 1 0 0 0 0 0 0 1 0 (at dw 0))
+           (xa-dw-sec ".rela.debug_info" 4 64 0 0 0 sh-sym (fx+ db0 1) 8 24 (funcall mk-r (at dw 1)))
+           (xa-dw-sec ".debug_line" 1 0 0 0 0 0 0 1 0 (at dw 2))
+           (xa-dw-sec ".rela.debug_line" 4 64 0 0 0 sh-sym (fx+ db0 3) 8 24 (funcall mk-r (at dw 3)))
+           (xa-dw-sec ".debug_ranges" 1 0 0 0 0 0 0 1 0 (at dw 4))
+           (if gc-p (xa-dw-sec ".rela.debug_ranges" 4 64 0 0 0 sh-sym (fx+ db0 5) 8 24 (funcall mk-r (at dw 5))) nil)
+           (xa-dw-sec ".debug_aranges" 1 0 0 0 0 0 0 1 0 (at dw 6))
+           (xa-dw-sec ".rela.debug_aranges" 4 64 0 0 0 sh-sym (fx+ db0 (if gc-p 7 6)) 8 24 (funcall mk-r (at dw 7)))
+           (xa-dw-sec ".debug_frame" 1 0 0 0 0 0 0 8 0 (xa-dwo-zero (at fr 0) frel))
+           (xa-dw-sec ".rela.debug_frame" 4 64 0 0 0 sh-sym (fx+ db0 (if gc-p 9 8)) 8 24 (funcall mk-r frel))
+           (xa-dw-sec ".debug_loc" 1 0 0 0 0 0 0 1 0 (at dw 8))
+           (if gc-p (xa-dw-sec ".rela.debug_loc" 4 64 0 0 0 sh-sym (fx+ db0 11) 8 24 (funcall mk-r (at dw 9))) nil)
+           (xa-dw-sec ".debug_str" 1 48 0 0 0 0 0 1 1 (at dw 10))
+           (xa-dw-sec ".eh_frame" (if a64 1 1879048193) 2 0 0 0 0 0 8 0 (at eh 0))
+           (xa-dw-sec ".rela.eh_frame" 4 64 0 0 0 sh-sym (fx+ db0 (if gc-p 14 12)) 8 24 (funcall mk-r (at eh 3)))) nil)))
+    (xa-dwo-assemble-at (substring b 0 64) (xa-append-fast base-secs dbg-secs) sh-shstr)))
+
+;; Lay the sections out after the original ELF header `ehdr` with `.shstrtab` at index `sh-shstr`.
+(def xa-dwo-assemble-at (ehdr secs0 sh-shstr)
+  (let* ((names (xa-dw-shstrtab secs0 0 nil nil))
          (secs1 (xa-be-leaf-md-set-nth secs0 sh-shstr (xa-dw-set-data (nth sh-shstr secs0) (car names)) 0 nil))
          (pl (xa-dw-place secs1 64 nil nil))
          (data (nth 2 (cdr pl)))
@@ -523,15 +644,18 @@
          (endpos (fx+ 64 (string-length (car pl))))
          (pad (xa-dw-pad endpos 8))
          (shoff (fx+ endpos (string-length pad))))
-    (xa-dw-join (list (xa-dw-patch-ehdr-n ehdr shoff (length secs2) sh-shstr) (car pl) pad (xa-dw-shdrs secs2 (cdr names) nil)))))
+    (if (fx>= (length secs2) 65280) (error "-g: ELF64 section count with debug sections reaches SHN_LORESERVE (65280)")
+      (xa-dw-join (list (xa-dw-patch-ehdr-n ehdr shoff (length secs2) sh-shstr) (car pl) pad (xa-dw-shdrs secs2 (cdr names) nil))))))
+
+(def- xa-dwo-assemble (ehdr secs0 ro-d) (xa-dwo-assemble-at ehdr secs0 (fx+ 8 ro-d)))
 
 ;; ELF header bytes with e_shoff, e_shnum and e_shstrndx replaced (e_shentsize kept).
 (def- xa-dw-patch-ehdr-n (h shoff shnum shstrndx)
   (xa-dw-join (list (substring h 0 40) (xa-dw-u64 shoff) (substring h 48 60) (xa-dw-u16 shnum) (xa-dw-u16 shstrndx))))
 
 ;; Build `uext` (`#(pm vm inlm lmap loc-bytes loc-rels structs)`) and statement rows `uss` for an object when
-;; `extra` (`#(tbl dctx funs ftypes)`) is provided; returns `(uss . uext)`.
-(def xa-dwo-build-extra (ufs text sc extra a64 rel1 structs)
+;; `extra` (`#(tbl dctx funs ftypes)`) is provided, using optional `rel-m`; returns `(uss . uext)`.
+(def xa-dwo-build-extra-rel (ufs text sc extra a64 rel1 structs rel-m)
   (if (not (vecp extra))
     (if (null structs) (cons nil nil) (cons nil (vec (map) (map) (map) (at sc 0) "" nil structs)))
     (let* ((tbl (at extra 0))
@@ -545,8 +669,11 @@
            (vstarts (if (mapp tbl) (xa-dws-var-starts (map-keys tbl) tbl 0 tsz (map)) (map)))
            (jts (if (mapp tbl) (xa-dwl-jt-addrs (map-keys tbl) tbl 0 tsz nil) nil))
            (inlm (if (mapp tbl) (xa-dws-inline-spans tbl inl-map ufs 0 tsz) (map)))
-           (va (xa-dwl-cu-all ufs funs ftypes text 0 fn-locs vstarts jts a64 rel1 (map) (map) 0 nil nil)))
+           (va (xa-dwl-cu-all-rel ufs funs ftypes text 0 fn-locs vstarts jts a64 rel1 rel-m (map) (map) 0 nil nil)))
       (cons uss (vec (at va 0) (at va 1) inlm (at sc 0) (at va 2) (at va 3) structs)))))
+
+(def xa-dwo-build-extra (ufs text sc extra a64 rel1 structs)
+  (xa-dwo-build-extra-rel ufs text sc extra a64 rel1 structs nil))
 
 ;; Add DWARF debug info, CFI and source-named symbols to the x86-64/AArch64 ELF object or Apple Mach-O 64 object `b`,
 ;; with optional in-memory `extra` (`#(tbl dctx funs ftypes)`) for statement lines, params, locals and inlined frames.
@@ -556,45 +683,14 @@
     (let* ((shoff (xa-dwo-rd b 40 8))
            (hs (xa-dwo-shdrs b shoff 0 (xa-dwo-rd b 60 2) nil))
            (names (xa-dwo-sec-names b hs (at (nth (xa-dwo-rd b 62 2) hs) 4) nil)))
-      (if (not (xa-dwo-layout-ok-p b names))
-        (error "-g: debug info supports the x86-64/AArch64 ELF and Apple Mach-O 64 objects of the Alien object writer only")
-        (xa-dwo-add-checked b hs (if (equal (nth 4 names) ".rodata") 1 0) dbg (fx= (xa-dwo-rd b 18 2) 183) extra)))))
+      (cond
+        ((xa-dwo-layout-ok-p b names) (xa-dwo-add-elf b hs names dbg (fx= (xa-dwo-rd b 18 2) 183) extra nil))
+        ((xa-dwo-gc-layout-p b hs names) (xa-dwo-add-elf b hs names dbg (fx= (xa-dwo-rd b 18 2) 183) extra t))
+        (t (error "-g: debug info supports the x86-64/AArch64 ELF and Apple Mach-O 64 objects of the Alien object writer only"))))))
 
 ;; Add DWARF debug info, CFI and source-named symbols to the x86-64/AArch64 ELF object or Apple Mach-O 64 object `b`.
 (def xa-dwarf-obj-add (b dbg) (!fs-ro !try)
   (xa-dwarf-obj-add-ext b dbg nil))
-
-;; `xa-dwarf-obj-add` once the layout is known (`a64` for an AArch64 object, `ro-d` 1 when `.rodata` is section 4):
-;; function model, CFI, DWARF, symbol table and the rewritten object.
-(def- xa-dwo-add-checked (b hs ro-d dbg a64 extra) (!fs-ro !try)
-  (let* ((text (xa-dwo-sec-data b (nth 1 hs)))
-         (data (xa-dwo-sec-data b (nth 2 hs)))
-         (rodata (if (fx= ro-d 1) (xa-dwo-sec-data b (nth 4 hs)) ""))
-         (st (xa-dwo-sec-data b (nth (fx+ 6 ro-d) hs)))
-         (strs (xa-dwo-sec-data b (nth (fx+ 7 ro-d) hs)))
-         (syms (xa-dwo-syms st strs 0 nil))
-         (lmap (xa-dwo-code-labels syms (map)))
-         (usrcs (nth 1 dbg))
-         (rsrcs (nth 2 dbg))
-         (sc (xa-dw-scan-sources usrcs))
-         (ctx (vec lmap (xa-dwo-fid-names syms data rodata (map)) (xa-dw-lam-owners (xa-dwo-sym-names syms nil) (map)) (at sc 0)
-                   (at sc 1) (xa-dw-scan-rt-sources rsrcs 1 (map) a64) (fx+ (length rsrcs) 1)))
-         (fs (xa-dw-fill-lines (xa-dw-fn-records (xa-dwc-isort (map-keys lmap)) (string-length text) ctx nil) (at sc 2)))
-         (recs (xa-be-leaf-extra-recs extra))
-         (cf (xa-be-leaf-cfi-funcs (xa-dw-cfi-funcs fs 0 nil) recs nil))
-         (fr (xa-dw-debug-frame text 0 cf a64))
-         (frel (xa-dwo-frame-rel (at fr 3) nil))
-         (eh (xa-dw-eh-frame-pers text cf a64 (xa-dwo-elf-pers-pairs syms)))
-         (disp (xa-dw-display dbg))
-         (ufs (xa-dw-filter-user fs t nil))
-         (ex (xa-dwo-build-extra ufs text sc extra a64 nil (xa-dw-scan-structs usrcs)))
-         (dw (xa-dwo-debug-sections ufs (car ex) (cdr ex) (at disp 1) (xa-dw-filter-user fs nil nil)
-               (append (at disp 3) (list "<alien-runtime>")) (at disp 0) (at disp 2))))
-    (xa-dwo-assemble (substring b 0 64)
-      (xa-dwo-sections b hs ro-d dw (xa-dwo-zero (at fr 0) frel) frel (at eh 0) (at eh 3)
-        (xa-dwo-symtab st strs syms (xa-dwo-rec-map fs (map)) (if (null (at disp 1)) "<unknown>" (car (at disp 1))) ro-d)
-        a64)
-      ro-d)))
 
 ;; ---------------------------------------------------------------------------
 ;; Mach-O 64 (`MH_OBJECT` ARM64) DWARF 4 post-pass
@@ -650,7 +746,8 @@
       0)))
 
 ;; 16-byte NUL-padded Mach-O section or segment name field of s.
-(def- xa-dwo-m-name16 (s) (xa-macho-blist-str-loop (reverse (xa-macho-push-fixed-str s 16 nil)) nil 0 nil))
+(def- xa-dwo-m-name16 (s)
+  (let ((n (len s))) (if (fx>= n 16) (substring s 0 16) (string-append s (xa-obj-elf-zeros-str (fx- 16 n))))))
 
 ;; Parse `n` `nlist_64` records starting at `off` in `b`, resolving names through `strtab`, into a list of
 ;; `#(name n_type n_sect n_desc n_value)` records.
@@ -701,7 +798,9 @@
            (put m fid (xa-dwo-cstr-at data (fx- val data-addr))))
           (t m))))))
 
-;; Build fallback `lmap` from Mach-O `LC_SYMTAB` `__text` symbols when called without ObjBundle metadata.
+;; Build fallback `lmap` from Mach-O `LC_SYMTAB` `__text` symbols when called without ObjBundle metadata,
+;; keeping all `N_SECT` non-`N_STAB` function candidates (including `N_ALT_ENTRY` functions sharing an atom);
+;; true intra-function alternate entries are pruned afterward by `xa-dwo-m-drop-intra-alts`.
 (def- xa-dwo-m-symtab-lmap (syms m)
   (if (null syms)
     m
@@ -712,74 +811,922 @@
                  (substring nm0 1 (string-length nm0))
                  nm0)))
       (xa-dwo-m-symtab-lmap (cdr syms)
-        (if (and (fx= (at s 2) 1) (fx= (fxand nty 14) 14) (xa-dw-fn-label-p nm))
+        (if (and (fx= (at s 2) 1) (fx= (fxand nty 238) 14) (xa-dw-fn-label-p nm))
           (put m (at s 4) (cons nm (get m (at s 4))))
           m)))))
 
-;; One Mach-O compile unit at `__debug_info` offset `base`, threading `.debug_str` builder `st`: returns
-;; `#(bytes st1 relocs)`. Cross-section offsets are in-place; CU `DW_AT_low_pc` is unrelocated 0.
-(def- xa-dwo-m-cu-info (fs name comp-dir ranges-off line-off base rel1 uext st)
-  (let* ((sp0 (xa-dw-strtab-add (xa-dw-producer) st))
-         (sp1 (xa-dw-strtab-add name (cdr sp0)))
-         (sp2 (xa-dw-strtab-add comp-dir (cdr sp1)))
-         (cu (xa-dw-join (list (xa-dw-u8 1) (xa-dw-u32 (car sp0)) (xa-dw-u16 (xa-dw-lang)) (xa-dw-u32 (car sp1))
-                               (xa-dw-u32 (car sp2)) (xa-dw-u64 0) (xa-dw-u32 ranges-off) (xa-dw-u32 line-off))))
-         (pm (if (vecp uext) (at uext 0) nil))
-         (vm (if (vecp uext) (at uext 1) nil))
-         (inlm (if (vecp uext) (at uext 2) nil))
-         (lmap (if (vecp uext) (at uext 3) nil))
-         (structs (if (and (vecp uext) (fx> (vec-len uext) 6)) (at uext 6) nil))
-         (cu-off0 (fx+ 11 (string-length cu)))
-         (need-bt (or (not (null structs)) (and (mapp pm) (fx> (map-len pm) 0)) (and (mapp vm) (fx> (map-len vm) 0))))
-         (bt (if need-bt (xa-dw-base-types-st cu-off0 0 (cdr sp2) nil nil) (vec "" (map) (cdr sp2) nil)))
-         (cu-off1 (fx+ cu-off0 (string-length (at bt 0))))
-         (st-ty (if (null structs)
-                  (vec "" (at bt 1) (at bt 2) nil)
-                  (xa-dw-struct-types-st structs (at bt 1) cu-off1 0 8 (at bt 2) nil nil nil)))
-         (cu-off2 (fx+ cu-off1 (string-length (at st-ty 0))))
-         (callees (if (and (mapp inlm) (fx> (map-len inlm) 0))
-                    (xa-dw-all-inl-callees (xa-dwc-isort (map-keys inlm)) inlm (map) nil)
-                    nil))
-         (ab (if (null callees)
-               (vec "" (map) (at st-ty 2) nil)
-               (xa-dw-abstract-subs-st callees lmap cu-off2 0 (at st-ty 2) nil nil nil (map))))
-         (dies (xa-dwo-dies fs pm vm inlm (at st-ty 1) (at ab 1)
-                 (fx+ base (fx+ cu-off2 (string-length (at ab 0)))) rel1 (at ab 2) nil nil))
-         (body (xa-dw-join (cons cu (cons (at bt 0) (cons (at st-ty 0) (cons (at ab 0) (append (at dies 0) (list (xa-dw-u8 0)))))))))
-         (hdr (xa-dw-join (list (xa-dw-u16 4) (xa-dw-u32 0) (xa-dw-u8 8)))))
-    (vec (xa-dw-join (list (xa-dw-u32 (fx+ (string-length hdr) (string-length body))) hdr body))
-         (at dies 1) (at dies 2))))
+;; Collect `(alt-m . prim-m)` over `__text` `N_SECT` non-`N_STAB` Mach-O symbols (`prim-m` holds offsets with any
+;; non-`N_ALT_ENTRY` symbol; `alt-m` holds positive offsets carrying `N_ALT_ENTRY`).
+(def- xa-dwo-m-alt-scan (syms alt-m prim-m)
+  (if (null syms)
+    (cons alt-m prim-m)
+    (let* ((s (car syms)) (nty (at s 1)) (off (at s 4)))
+      (if (and (fx= (at s 2) 1) (fx= (fxand nty 238) 14))
+        (if (fx= (fxand (at s 3) 512) 0)
+          (xa-dwo-m-alt-scan (cdr syms) alt-m (put prim-m off t))
+          (xa-dwo-m-alt-scan (cdr syms) (if (fx> off 0) (put alt-m off t) alt-m) prim-m))
+        (xa-dwo-m-alt-scan (cdr syms) alt-m prim-m)))))
 
-;; Mach-O line-program rows with section-relative `ARM64_RELOC_UNSIGNED` (`rel1`) and optional statement rows `ss`.
-(def- xa-dwo-m-line-rows (fs ss st pos rel1 acc rel)
+;; Mark valid personality target offsets in `prim-m` so dedicated `"zPR"` FDEs are never dropped as intra-function alts.
+(def- xa-dwo-m-prim-pers (pairs prim-m)
+  (if (null pairs) prim-m
+    (let ((p (car pairs)))
+      (xa-dwo-m-prim-pers (cdr pairs)
+        (if (and (fx>= (car p) 0) (fx>= (cdr p) 0)) (put prim-m (cdr p) t) prim-m)))))
+
+;; Mark all AArch64 `bl` targets in `text` (via `mrel` or unrelocated imm26) in `prim-m` in O(text-sz), since a
+;; `bl`-called address is a callable function entry rather than an intra-function alternate entry.
+(def- xa-dwo-m-prim-bl (text pos end mrel prim-m)
+  (if (fx>= (fx+ pos 4) (fx+ end 1)) prim-m
+    (let ((w (xa-dwa-word text pos)))
+      (if (not (fx= (fxand w 4227858432) 2483027968))
+        (xa-dwo-m-prim-bl text (fx+ pos 4) end mrel prim-m)
+        (let* ((tv (if (and (not (null mrel)) (has mrel pos))
+                     (get mrel pos)
+                     (let* ((im (fxand w 67108863)) (sx (if (fx>= im 33554432) (fx- im 67108864) im)))
+                       (fx+ pos (fx* sx 4)))))
+               (p1 (if (and (numberp tv) (fx>= tv 0) (fx< tv end)) (put prim-m tv t) prim-m)))
+          (xa-dwo-m-prim-bl text (fx+ pos 4) end mrel p1))))))
+
+;; True when instruction at `o+4` completes a standalone AArch64 framed function prologue after `stp x29, x30, [sp, #-N]!`
+;; (`mov x29, sp`, `sub sp, sp, #imm`, or non-writeback `[sp, #imm]` store; excludes call brackets `bl` and `b` jumps).
+(def- xa-dwo-m-stp-pro-follow-p (text o end)
+  (if (fx> (fx+ o 8) end) nil
+    (let* ((w1 (xa-dwa-word text (fx+ o 4)))
+           (pk1 (xa-dwa-decode text (fx+ o 4) end)))
+      (or (fx= w1 2432697341)
+          (fx= (xa-dwc-pk-kind pk1) 3)
+          (fx= (fxand w1 4290773984) 2835350496)
+          (fx= (fxand w1 4290773984) 4177527776)
+          (fx= (fxand w1 4292874208) 4160750560)))))
+
+;; True when offset `o` starts with a standalone AArch64 `stp x29, x30, [sp, #-N]!` + frame-setup prologue.
+(def- xa-dwo-m-stp-pro-p (text o end)
+  (if (or (fx< o 0) (fx> (fx+ o 8) end) (not (fx= (fxand o 3) 0))) nil
+    (let* ((pk0 (xa-dwa-decode text o end))
+           (k0 (xa-dwc-pk-kind pk0)) (a0 (xa-dwc-pk-arg pk0)))
+      (and (fx= k0 19) (fx> a0 0) (fx= (fxand a0 7) 0) (xa-dwo-m-stp-pro-follow-p text o end)))))
+
+;; True when offset `o` starts with Alien's AArch64 `[x28, #0x1f8]` stack-guard sequence (always a standalone entry).
+(def- xa-dwo-m-stack-guard-pro-p (text o end)
+  (if (or (fx< o 0) (fx> (fx+ o 8) end) (not (fx= (fxand o 3) 0))) nil
+    (let ((w0 (xa-dwa-word text o))
+          (w1 (xa-dwa-word text (fx+ o 4))))
+      (and (fx= w0 4181786512)
+           (or (fx= (fxand w1 4278190111) 3019898896)
+               (and (fx<= (fx+ o 12) end) (fx= w1 3945817087)
+                    (fx= (fxand (xa-dwa-word text (fx+ o 8)) 4278190111) 1409286153)))))))
+
+;; Partition standalone `N_ALT_ENTRY` function entries in O(|ks|): promote Alien stack-guard entries directly into
+;; `prim-m` and collect framed `stp x29, x30, [sp, #-N]!` prologue candidates into `pro-alt-m` (gated on `sv != 0`
+;; in `xa-dwo-m-scan-atom-wl`, leaving them in `alt-only-m` so frameless pre-prologue `sub sp; b .Lsub` stays intact).
+(def- xa-dwo-m-prim-standalone (ks text end lmap prim-m pro-alt-m)
+  (if (null ks) (cons prim-m pro-alt-m)
+    (let ((o (car ks)))
+      (cond
+        ((or (null (get lmap o)) (has prim-m o))
+         (xa-dwo-m-prim-standalone (cdr ks) text end lmap prim-m pro-alt-m))
+        ((xa-dwo-m-stack-guard-pro-p text o end)
+         (xa-dwo-m-prim-standalone (cdr ks) text end lmap (put prim-m o t) pro-alt-m))
+        ((xa-dwo-m-stp-pro-p text o end)
+         (xa-dwo-m-prim-standalone (cdr ks) text end lmap prim-m (put pro-alt-m o t)))
+        (t
+         (xa-dwo-m-prim-standalone (cdr ks) text end lmap prim-m pro-alt-m))))))
+
+;; Build `alt-only-m` keeping keys of `ks` that are present in `lmap` and absent from `prim-m`.
+(def- xa-dwo-m-alt-only-build (ks prim-m lmap acc)
+  (if (null ks) acc
+    (let ((k (car ks)))
+      (xa-dwo-m-alt-only-build (cdr ks) prim-m lmap
+        (if (and (has lmap k) (not (has prim-m k))) (put acc k t) acc)))))
+
+;; True when AArch64 CFI frame state `st` is the exact function-entry state `(sp = 0, fp = -1, sv = 0)` (strong or weak).
+(def- xa-dwo-m-exact-entry-p (st)
+  (if (fx= st 0) nil
+    (let ((d (xa-dwc-st-strip st)))
+      (and (fx= (xa-dwc-st-sp d) 0) (fx= (xa-dwc-st-fp d) -1) (fx= (xa-dwc-st-sv d) 0)))))
+
+;; True when `st` is a non-zero known-frame non-entry AArch64 state (`sp > 0` or `fp >= 0`; excludes entry state and
+;; imprecise/unknown states where `st == 0` or both `sp < 0` and `fp < 0`).
+(def- xa-dwo-m-known-non-entry-p (st)
+  (if (fx= st 0) nil
+    (let* ((d (xa-dwc-st-strip st)) (sp (xa-dwc-st-sp d)) (fp (xa-dwc-st-fp d)))
+      (or (fx> sp 0) (fx>= fp 0)))))
+
+;; True when 52-bit+flag frame state key `sk` is already present in list `xs` (bounded length <= 6 -> O(1)).
+(def- xa-dwo-m-st-mem-p (sk xs)
+  (cond ((null xs) nil) ((fx= (car xs) sk) t) (t (xa-dwo-m-st-mem-p sk (cdr xs)))))
+
+(def- xa-dwo-m-st-cnt (xs n)
+  (if (null xs) n (xa-dwo-m-st-cnt (cdr xs) (fx+ n 1))))
+
+;; Bounded O(1) owner-root set helpers (`nil`, single fixnum, list of <= 4 fixnums, or `'many`).
+(def- xa-dwo-m-own-has-p (o x)
   (cond
-    ((and (null fs) (null st)) (cons acc rel))
-    ((or (null fs) (fx= (at (car fs) 5) 0) (and (pairp st) (not (fx= (nth 3 st) (at (car fs) 0)))))
-     (if (null st)
-       (xa-dwo-m-line-rows (cdr fs) ss nil pos rel1 acc rel)
-       (let ((c (xa-dw-line-close st)))
-         (xa-dwo-m-line-rows fs ss nil (fx+ pos (string-length c)) rel1 (cons c acc) rel))))
-    (t
-     (let* ((f (car fs))
-            (row (xa-dw-line-row f st))
-            (rel2 (if (null st) (cons (cons (fx+ pos 3) rel1) rel) rel))
-            (pos1 (fx+ pos (string-length row)))
-            (st1 (list (at f 0) (at f 4) (at f 5) (at f 1)))
-            (sr (if (null ss)
-                  (list nil st1 nil)
-                  (xa-dw-stmt-rows (xa-dw-rows-from ss (fx+ (at f 0) 1)) (at f 1) st1 nil)))
-            (sbytes (if (null (nth 2 sr)) "" (xa-dw-join (reverse (nth 2 sr))))))
-       (xa-dwo-m-line-rows (cdr fs) (car sr) (cadr sr) (fx+ pos1 (string-length sbytes)) rel1
-         (if (fx> (string-length sbytes) 0) (cons sbytes (cons row acc)) (cons row acc)) rel2)))))
+    ((null o) nil)
+    ((eq o 'many) t)
+    ((numberp o) (and (numberp x) (fx= o x)))
+    ((pairp o) (if (and (numberp x) (fx= (car o) x)) t (xa-dwo-m-own-has-p (cdr o) x)))
+    (t nil)))
 
-;; One Mach-O line program at `__debug_line` offset `base`: `(bytes . relocs)`.
-(def- xa-dwo-m-line (fs paths ss base rel1)
-  (let* ((fixed (xa-dwc-bytes (reverse (list 1 1 1 251 14 13 0 1 1 1 1 0 0 0 1 0 0 1 0))))
-         (hrest (string-append fixed (xa-dw-line-files paths nil)))
-         (rows (xa-dwo-m-line-rows fs ss nil (fx+ (fx+ base 10) (string-length hrest)) rel1 nil nil))
-         (prog (xa-dw-join (reverse (car rows))))
-         (after-len (xa-dw-join (list (xa-dw-u16 4) (xa-dw-u32 (string-length hrest)) hrest prog))))
-    (cons (string-append (xa-dw-u32 (string-length after-len)) after-len) (cdr rows))))
+(def- xa-dwo-m-own-add (o x)
+  (cond
+    ((null o) x)
+    ((eq o 'many) 'many)
+    ((numberp o) (if (fx= o x) o (list x o)))
+    ((xa-dwo-m-own-has-p o x) o)
+    ((fx>= (xa-dwo-m-st-cnt o 0) 4) 'many)
+    (t (cons x o))))
+
+;; Smallest offset in ascending `i64-vec` `pv` strictly greater than `o`, or `a-hi` in O(log P).
+(def- xa-dwo-m-next-prim-bs (pv o lo hi best)
+  (if (fx> lo hi) best
+    (let* ((mid (fxshr (fx+ lo hi) 1)) (v (i64-vec-ref pv mid)))
+      (if (fx> v o)
+        (xa-dwo-m-next-prim-bs pv o lo (fx- mid 1) v)
+        (xa-dwo-m-next-prim-bs pv o (fx+ mid 1) hi best)))))
+
+(def- xa-dwo-m-next-prim (pv o a-hi)
+  (let ((n (i64-vec-len pv)))
+    (if (fx= n 0) a-hi (xa-dwo-m-next-prim-bs pv o 0 (fx- n 1) a-hi))))
+
+;; Build `prim-m` containing every candidate start in `cands` (`lmap`) not in `alt-only-m` (all non-`N_ALT_ENTRY`
+;; globals/locals, atom starts, personality starts, and `bl` targets).
+(def- xa-dwo-m-prim-map (cands alt-only-m m)
+  (if (null cands) m
+    (let ((o (car cands)))
+      (xa-dwo-m-prim-map (cdr cands) alt-only-m (if (has alt-only-m o) m (put m o t))))))
+
+;; Record an `alt-only` candidate `tv` reached from root `root-s0` with known-frame non-entry state `st`, preserving
+;; the weak bit during `xa-dwc-merge` so strong incoming edges dominate weak post-call fall-through edges.
+(def- xa-dwo-m-record-drop (drop-m tv root-s0 st)
+  (let ((prev (get drop-m tv)))
+    (if (null prev)
+      (put drop-m tv (cons root-s0 st))
+      (let* ((ps0 (car prev)) (pst (cdr prev))
+             (ns0 (if (and (numberp ps0) (fx= ps0 root-s0)) ps0 'multi))
+             (nst (if (fx= pst st) pst (xa-dwc-merge pst st))))
+        (put drop-m tv (cons ns0 nst))))))
+
+;; Record known-frame non-entry ownership `(owners . st)` for instruction word `pos`, preserving weak bit in merge.
+(def- xa-dwo-m-record-own (own-m pos root-s0 st)
+  (let ((prev (get own-m pos)))
+    (if (null prev)
+      (put own-m pos (cons root-s0 st))
+      (let* ((po (car prev)) (pst (cdr prev))
+             (no (xa-dwo-m-own-add po root-s0))
+             (nst (if (fx= pst st) pst (xa-dwc-merge pst st))))
+        (put own-m pos (cons no nst))))))
+
+;; True when bounded owner-root sets `a` and `b` share no element (returns `nil` conservatively if either is `'many`).
+(def- xa-dwo-m-own-disjoint-p (a b)
+  (cond
+    ((or (null a) (null b)) t)
+    ((or (eq a 'many) (eq b 'many)) nil)
+    ((numberp a) (not (xa-dwo-m-own-has-p b a)))
+    ((pairp a) (and (not (xa-dwo-m-own-has-p b (car a))) (xa-dwo-m-own-disjoint-p (cdr a) b)))
+    (t nil)))
+
+;; Precompute map of all direct intra-atom branch/call target word offsets in `[a-lo, a-hi)` -> `(min-src . max-src)`
+;; in strict O(a-hi - a-lo) (scanning ascending `pos`, so first hit fixes `min-src` and every hit updates `max-src`).
+(def- xa-dwo-m-atom-br-tgts (text pos a-lo a-hi mrel m)
+  (if (fx>= (fx+ pos 4) (fx+ a-hi 1)) m
+    (let* ((pk (xa-dwa-decode text pos a-hi))
+           (k (xa-dwc-pk-kind pk)) (a (xa-dwc-pk-arg pk))
+           (br-p (or (fx= k 9) (fx= k 10) (fx= k 18)))
+           (tv (cond
+                 ((not br-p) -1)
+                 ((and (or (fx= k 9) (fx= k 18)) (not (null mrel)) (has mrel pos)) (get mrel pos))
+                 ((and (null mrel) (or (fx= k 9) (fx= k 18)) (fx= a -4)) -1)
+                 (t (fx+ (fx+ pos 4) a))))
+           (ok (and br-p (numberp tv) (fx>= tv a-lo) (fx< tv a-hi) (fx= (fxand tv 3) 0)))
+           (m1 (if ok
+                 (let ((prev (get m tv)))
+                   (put m tv (if (null prev) (cons pos pos) (cons (car prev) pos))))
+                 m)))
+      (xa-dwo-m-atom-br-tgts text (fx+ pos 4) a-lo a-hi mrel m1))))
+
+;; True when `p1` is a `bl`/`blr` calling outside the current function (external, out-of-atom, `blr`, or `prim-m` fn),
+;; matching `xa-dwa-mark-call-brackets` semantics for closed `stp x29, x30, [sp, #-16]!; bl; ldp x29, x30, [sp], #16`.
+(def- xa-dwo-m-cb-call-ok-p (text p1 a-lo a-hi mrel prim-m)
+  (let* ((pk1 (xa-dwa-decode text p1 a-hi))
+         (k1 (xa-dwc-pk-kind pk1)) (a1 (xa-dwc-pk-arg pk1)))
+    (if (not (fx= k1 18)) nil
+      (cond
+        ((fx= a1 (xa-dwc-no-target)) t)
+        ((and (not (null mrel)) (has mrel p1))
+         (let ((tv (get mrel p1)))
+           (or (not (numberp tv)) (fx< tv a-lo) (fx>= tv a-hi) (has prim-m tv))))
+        ((and (null mrel) (fx= a1 -4)) t)
+        (t
+         (let ((tv (fx+ (fx+ p1 4) a1)))
+           (or (fx< tv a-lo) (fx>= tv a-hi) (has prim-m tv))))))))
+
+;; Precompute `cb-ldp-m` (`p+8 -> t`) in strict O(a-hi - a-lo) for every closed 3-word call bracket
+;; `stp x29, x30, [sp, #-16]!; bl/blr; ldp x29, x30, [sp], #16` where neither `p+4` nor `p+8` is in `br-tgts-m`,
+;; `prim-m`, or `alt-only-m`.
+(def- xa-dwo-m-atom-cb-ldps (text pos a-lo a-hi mrel br-tgts-m prim-m alt-only-m m)
+  (if (fx> (fx+ pos 12) a-hi) m
+    (let* ((pk0 (xa-dwa-decode text pos a-hi))
+           (p1 (fx+ pos 4)) (p2 (fx+ pos 8))
+           (ok (and (fx= (xa-dwc-pk-kind pk0) 19) (fx= (xa-dwc-pk-arg pk0) 16)
+                    (not (has br-tgts-m p1)) (not (has prim-m p1)) (not (has alt-only-m p1))
+                    (not (has br-tgts-m p2)) (not (has prim-m p2)) (not (has alt-only-m p2))
+                    (xa-dwo-m-cb-call-ok-p text p1 a-lo a-hi mrel prim-m)
+                    (let ((pk2 (xa-dwa-decode text p2 a-hi)))
+                      (and (fx= (xa-dwc-pk-kind pk2) 20) (fx= (xa-dwc-pk-arg pk2) 16))))))
+      (if ok
+        (xa-dwo-m-atom-cb-ldps text (fx+ pos 12) a-lo a-hi mrel br-tgts-m prim-m alt-only-m (put m p2 t))
+        (xa-dwo-m-atom-cb-ldps text (fx+ pos 4) a-lo a-hi mrel br-tgts-m prim-m alt-only-m m)))))
+
+;; Collect ascending branch target offsets relative to `s0` in `[s0, end)` from atom-wide `br-tgts-m` (O(1) for <=384 B).
+(def- xa-dwo-m-rel-tgts (br-tgts-m s0 p end acc)
+  (if (fx>= p end) (reverse acc)
+    (xa-dwo-m-rel-tgts br-tgts-m s0 (fx+ p 4) end (if (has br-tgts-m p) (cons (fx- p s0) acc) acc))))
+
+;; True when no SP-modifying event (`sub`/`add sp` or SP writeback) precedes the first prologue `stp` in `evs`.
+(def- xa-dwo-m-pre-sp-clean-p (evs)
+  (if (null evs) t
+    (let ((k (xa-dwc-pk-kind (cdr (car evs)))))
+      (cond
+        ((fx= k 19) t)
+        ((or (fx= k 3) (fx= k 4) (fx= k 13) (fx= k 15)) nil)
+        (t (xa-dwo-m-pre-sp-clean-p (cdr evs)))))))
+
+;; First prologue `stp x29, x30, [sp, #-N]!` event in `evs` (skipping closed call brackets marked kind 22), or nil.
+(def- xa-dwo-m-find-stp (evs)
+  (cond
+    ((null evs) nil)
+    ((let ((pk (cdr (car evs))))
+       (and (fx= (xa-dwc-pk-kind pk) 19)
+            (fx> (xa-dwc-pk-arg pk) 0)
+            (fx= (fxand (xa-dwc-pk-arg pk) 7) 0)))
+     (let* ((r1 (cdr evs))
+            (r2 (if (pairp r1) (cdr r1) nil)))
+       (if (and (pairp r2) (fx= (xa-dwc-pk-kind (cdr (car r2))) 22)
+                (fx= (car (car r2)) (fx+ (car (car evs)) 8)))
+         (xa-dwo-m-find-stp (cdr r2))
+         (car evs))))
+    (t (xa-dwo-m-find-stp (cdr evs)))))
+
+;; True when no offset `p` in `(scan-s0, p0-abs]` is targeted by a branch from `< scan-s0` or `>= p0-abs`
+;; (rejects backward-branch prologue entry and foreign branches while preserving forward shrink-wrapped branches).
+(def- xa-dwo-m-pro-br-clean-p (br-tgts-m scan-s0 p p0-abs)
+  (if (fx> p p0-abs) t
+    (let ((r (get br-tgts-m p)))
+      (if (and (pairp r) (or (fx< (car r) scan-s0) (fx>= (cdr r) p0-abs)))
+        nil
+        (xa-dwo-m-pro-br-clean-p br-tgts-m scan-s0 (fx+ p 4) p0-abs)))))
+
+;; Compute exact `(sp-d . fp-d)` immediately before completing save instruction `cs-rel` in `[s0, s0+fnlen)`,
+;; matching `xa-dwa-cs-scan` / `xa-dwa-cs-walk` verbatim (<= 48 words -> strict O(1)).
+(def- xa-dwo-m-cs-sp-loop (text s0 p cs-rel sp-d)
+  (if (fx>= p cs-rel) sp-d
+    (let ((w (xa-dwa-word text (fx+ s0 p))))
+      (cond
+        ((fx= (fxand w 4286579711) 3506439167)
+         (let* ((imm0 (fxand (fxshr w 10) 4095))
+                (imm (if (fx= (fxand w 4194304) 0) imm0 (fxshl imm0 12))))
+           (xa-dwo-m-cs-sp-loop text s0 (fx+ p 4) cs-rel (if (fx< sp-d 0) -1 (fx+ sp-d imm)))))
+        ((fx= (fxand w 4286579711) 2432697343)
+         (let* ((imm0 (fxand (fxshr w 10) 4095))
+                (imm (if (fx= (fxand w 4194304) 0) imm0 (fxshl imm0 12))))
+           (xa-dwo-m-cs-sp-loop text s0 (fx+ p 4) cs-rel (if (fx< sp-d imm) -1 (fx- sp-d imm)))))
+        ((fx= (fxand w 4292871167) 3407873023)
+         (xa-dwo-m-cs-sp-loop text s0 (fx+ p 4) cs-rel -1))
+        (t (xa-dwo-m-cs-sp-loop text s0 (fx+ p 4) cs-rel sp-d))))))
+
+(def- xa-dwo-m-cs-sp-fp (text s0 fnlen stp tgts cs-rel)
+  (let* ((p0 (car stp))
+         (n (xa-dwc-pk-arg (cdr stp)))
+         (p1 (fx+ p0 4))
+         (has-fp (and (fx< p1 fnlen)
+                      (not (xa-dwc-cs-target-in-p tgts p1))
+                      (fx= (xa-dwa-word text (fx+ s0 p1)) 2432697341)))
+         (fp-d (if has-fp n -1))
+         (p-start (if has-fp (fx+ p0 8) p1)))
+    (cons (xa-dwo-m-cs-sp-loop text s0 p-start cs-rel n) fp-d)))
+
+;; Scan bounded AArch64 prologue window `[scan-s0, min(scan-end, scan-s0 + 384))` using `xa-dwa-cs-scan` (strict O(1)).
+;; Rejects backward/foreign branches into `(scan-s0, p0]` and returns `nil` or `(saves . #(abs-cs-p sp-d fp-d))`.
+(def- xa-dwo-m-root-cs-at (text scan-s0 scan-end mrel br-tgts-m)
+  (let* ((end0 (if (fx< (fx+ scan-s0 384) scan-end) (fx+ scan-s0 384) scan-end))
+         (end (fx- end0 (fxand (fx- end0 scan-s0) 3)))
+         (fnlen (fx- end scan-s0)))
+    (if (fx<= fnlen 0) nil
+      (let ((dec (xa-dwc-fn-decode text scan-s0 end scan-s0 nil t)))
+        (if (not (car dec)) nil
+          (let* ((evs0 (xa-dwc-mark-relocs (reverse (cdr dec)) scan-s0 fnlen mrel nil))
+                 (tgts (xa-dwo-m-rel-tgts br-tgts-m scan-s0 scan-s0 end nil))
+                 (evs1 (xa-dwa-mark-call-brackets evs0 fnlen tgts nil))
+                 (stp (if (xa-dwo-m-pre-sp-clean-p evs1) (xa-dwo-m-find-stp evs1) nil))
+                 (p0-abs (if (null stp) -1 (fx+ scan-s0 (car stp))))
+                 (br-ok (and (not (null stp)) (xa-dwo-m-pro-br-clean-p br-tgts-m scan-s0 (fx+ scan-s0 4) p0-abs)))
+                 (csr (if br-ok (xa-dwa-cs-scan text scan-s0 fnlen evs1 tgts) nil)))
+            (if (null csr) nil
+              (let* ((cs-rel (cdr csr))
+                     (sf (xa-dwo-m-cs-sp-fp text scan-s0 fnlen stp tgts cs-rel))
+                     (sp-d (let ((v (car sf))) (if (or (fx< v 0) (fx> v 262142)) -1 v))))
+                (cons (car csr) (vec (fx+ scan-s0 cs-rel) sp-d (cdr sf)))))))))))
+
+;; Scan AArch64 root `s0` clamped at next `prim`/`alt-only` candidate boundary in `cv` (O(log C)). If `s0` begins with
+;; an unconditional direct `b dst` into an unnamed block inside `[a-lo, a-hi)` whose sole entry is `s0`, follow `b dst`.
+(def- xa-dwo-m-root-cs (ctx s0)
+  (let* ((text (at ctx 0)) (a-lo (at ctx 1)) (a-hi (at ctx 2)) (mrel (at ctx 3))
+         (prim-m (at ctx 4)) (alt-only-m (at ctx 5)) (br-tgts-m (at ctx 6)) (cv (at ctx 8))
+         (pk0 (xa-dwa-decode text s0 a-hi))
+         (k0 (xa-dwc-pk-kind pk0)) (a0 (xa-dwc-pk-arg pk0)))
+    (if (fx= k0 9)
+      (let* ((dst (cond
+                    ((and (not (null mrel)) (has mrel s0)) (get mrel s0))
+                    ((and (null mrel) (fx= a0 -4)) -1)
+                    (t (fx+ (fx+ s0 4) a0))))
+             (dst-ok (and (numberp dst) (fx>= dst a-lo) (fx< dst a-hi) (fx= (fxand dst 3) 0)
+                          (not (fx= dst s0)) (not (has prim-m dst)) (not (has alt-only-m dst))
+                          (let ((r (get br-tgts-m dst)))
+                            (and (pairp r) (fx= (car r) s0) (fx= (cdr r) s0)))
+                          (or (fx= dst a-lo)
+                              (xa-dwc-path-end-p (xa-dwc-pk-kind (xa-dwa-decode text (fx- dst 4) a-hi)))))))
+        (if dst-ok
+          (xa-dwo-m-root-cs-at text dst (xa-dwo-m-next-prim cv dst a-hi) mrel br-tgts-m)
+          nil))
+      (xa-dwo-m-root-cs-at text s0 (xa-dwo-m-next-prim cv s0 a-hi) mrel br-tgts-m))))
+
+;; Return the agreed callee-save `(dwarf-reg . slot)` list when every owner root in `owners` maps to the same non-nil
+;; list in `root-cs-m`, else `nil`.
+(def- xa-dwo-m-cs-all-eq (xs root-cs-m want)
+  (cond
+    ((null xs) want)
+    ((equal (get root-cs-m (car xs)) want) (xa-dwo-m-cs-all-eq (cdr xs) root-cs-m want))
+    (t nil)))
+
+(def- xa-dwo-m-cs-for-owners (owners root-cs-m)
+  (cond
+    ((or (null owners) (eq owners 'many) (eq owners 'multi)) nil)
+    ((numberp owners) (get root-cs-m owners))
+    ((pairp owners)
+     (let ((c0 (get root-cs-m (car owners))))
+       (if (null c0) nil (xa-dwo-m-cs-all-eq (cdr owners) root-cs-m c0))))
+    (t nil)))
+
+;; Package stripped frame state `st` and owner-agreed callee-save list `cs` for `init-st-m`:
+;; returns `#(st cs)` when `cs` is non-nil and `st` has non-zero `csm`, else `st` with `csm` cleared to 0.
+(def- xa-dwo-m-pack-ist (st cs)
+  (if (and (not (null cs)) (not (fx= (xa-dwc-st-csm st) 0)))
+    (vec st cs)
+    (xa-dwc-st-with-csm st 0)))
+
+;; Build Phase-1 primary worklist items `#(o ent-st o root-end nil root-cs-rec)` and Phase-1 `root-cs-m` map.
+(def- xa-dwo-m-mk-pwl (ps pv a-hi ent-st ctx acc rcsm)
+  (if (null ps) (cons acc rcsm)
+    (let* ((o (car ps))
+           (re (xa-dwo-m-next-prim pv o a-hi))
+           (rcs (xa-dwo-m-root-cs ctx o))
+           (cs-rec (if (null rcs) nil (cdr rcs)))
+           (rcsm1 (if (null rcs) rcsm (put rcsm o (car rcs)))))
+      (xa-dwo-m-mk-pwl (cdr ps) pv a-hi ent-st ctx
+        (cons (vec o ent-st o re nil cs-rec) acc) rcsm1))))
+
+;; Split ascending `cands` in `[a-lo, a-hi)` into `#(rest-cands p-asc alts-asc acands-asc prim-v cand-v)` in O(C).
+(def- xa-dwo-m-split-atom-cands (cands a-lo a-hi alt-only-m prims alts acands)
+  (if (and (pairp cands) (fx< (car cands) a-hi))
+    (let ((o (car cands)))
+      (if (fx>= o a-lo)
+        (if (fx= (fxand o 3) 0)
+          (if (has alt-only-m o)
+            (xa-dwo-m-split-atom-cands (cdr cands) a-lo a-hi alt-only-m prims (cons o alts) (cons o acands))
+            (xa-dwo-m-split-atom-cands (cdr cands) a-lo a-hi alt-only-m (cons o prims) alts (cons o acands)))
+          (xa-dwo-m-split-atom-cands (cdr cands) a-lo a-hi alt-only-m prims alts (cons o acands)))
+        (xa-dwo-m-split-atom-cands (cdr cands) a-lo a-hi alt-only-m prims alts acands)))
+    (let* ((p-asc (reverse prims))
+           (ac-asc (reverse acands)))
+      (vec cands p-asc (reverse alts) ac-asc (i64-vec-from-list p-asc) (i64-vec-from-list ac-asc)))))
+
+;; True when fixnum frame state `st` is a known non-entry state with `sv == 0` (frameless `sp > 0, fp == -1, sv == 0`).
+(def- xa-dwo-m-sv0-ne-p (st)
+  (and (xa-dwo-m-known-non-entry-p st) (fx= (xa-dwc-st-sv st) 0)))
+
+;; True when any state key in `xs` (up to 6 `vis[pos]` entries) satisfies `xa-dwo-m-sv0-ne-p`.
+(def- xa-dwo-m-vis-has-sv0-p (xs)
+  (cond
+    ((null xs) nil)
+    ((xa-dwo-m-sv0-ne-p (fxand (car xs) 576460752303423487)) t)
+    (t (xa-dwo-m-vis-has-sv0-p (cdr xs)))))
+
+;; Fold `xa-dwc-merge` across up to 6 `vis[pos]` state keys (stripping `hop` bit 59, keeping weak bit 58) with `acc`,
+;; skipping any unknown-CFA (`sp < 0 && fp < 0`) Case-B key.
+(def- xa-dwo-m-vis-join (xs acc)
+  (if (null xs) acc
+    (let ((st (fxand (car xs) 576460752303423487)))
+      (if (and (fx< (xa-dwc-st-sp st) 0) (fx< (xa-dwc-st-fp st) 0))
+        (xa-dwo-m-vis-join (cdr xs) acc)
+        (xa-dwo-m-vis-join (cdr xs) (xa-dwc-merge acc st))))))
+
+;; Monotone common-denominator overflow join at `pos` when `in0` is `'ovf`/`'ovf0`, `v0` is `'overflow` or an overflow
+;; vector `#(prev-jst prev-own seen-dir seen-sv0)`, or `v0` has 6 distinct keys and a 7th state arrives.
+;; Returns `#(vis-val prop-st own1 oent1 changed)`:
+;; - While the joined state remains `known-non-entry-p` and `oent-m[pos]` is empty, keeps `#(jst cur-own seen-dir sv0)`
+;;   in `vis[pos]` and re-propagates `jst` only when `(jst, cur-own, seen-dir, sv0)` strictly changes (O(1) steps/word).
+;; - Otherwise collapses `vis[pos]` to a 2-level order-independent absorbing bottom: `'overflow` (propagates `'ovf`:
+;;   crosses `alt-only-m`, preserves unentered `pro-alt-m` standalone entries) < `'overflow-sv0` (propagates `'ovf0`:
+;;   also penetrates `pro-alt-m` when any `sv0-ne-p` path arrived before or after collapse), poisoning `own-m[pos]`.
+(def- xa-dwo-m-ovf-step (v0 pos in0 root-s0 hop own-m oent-m rcsm)
+  (let* ((ovf-in (or (eq in0 'ovf) (eq in0 'ovf0)))
+         (in0-ne (and (not ovf-in) (xa-dwo-m-known-non-entry-p in0)))
+         (in0-sv0 (and in0-ne (fx= (xa-dwc-st-sv in0) 0)))
+         (in0-ent (and (not ovf-in) (xa-dwo-m-exact-entry-p in0)))
+         (prev-sv0 (cond ((vecp v0) (at v0 3)) ((pairp v0) (xa-dwo-m-vis-has-sv0-p v0)) (t nil)))
+         (oent1 (if in0-ent (put oent-m pos (xa-dwo-m-own-add (get oent-m pos) root-s0)) oent-m))
+         (jst0 (cond
+                 ((or ovf-in (eq v0 'overflow)) 0)
+                 ((vecp v0) (xa-dwc-merge (at v0 0) in0))
+                 (t (xa-dwo-m-vis-join v0 in0)))))
+    (if (or ovf-in (eq v0 'overflow) (not (null (get oent1 pos))) (not (xa-dwo-m-known-non-entry-p jst0)))
+      (let ((has-sv0 (or (eq in0 'ovf0) in0-sv0 prev-sv0)))
+        (vec (if has-sv0 'overflow-sv0 'overflow) (if has-sv0 'ovf0 'ovf)
+             (put own-m pos (cons 'many 0)) oent1 t))
+      (if (not in0-ne)
+        (let* ((oe (get own-m pos))
+               (cur-own (if (null oe) nil (car oe)))
+               (sd (if (vecp v0) (at v0 2) nil)))
+          (vec (if (vecp v0) v0 (vec jst0 cur-own sd prev-sv0)) jst0 own-m oent1 nil))
+        (let* ((own0 (xa-dwo-m-record-own own-m pos root-s0 in0))
+               (own1 (xa-dwo-m-record-own own0 pos root-s0 jst0))
+               (cur-own (car (get own1 pos)))
+               (cs-conf (and (not (fx= (xa-dwc-st-csm jst0) 0))
+                             (null (xa-dwo-m-cs-for-owners cur-own rcsm))))
+               (jst (if cs-conf (xa-dwc-st-with-csm jst0 0) jst0))
+               (own2 (if cs-conf (xa-dwo-m-record-own own1 pos root-s0 jst) own1))
+               (sd (if (vecp v0) (or (at v0 2) (not hop)) (not hop)))
+               (sv0 (or prev-sv0 in0-sv0))
+               (changed (or (not (vecp v0))
+                            (not (fx= jst (at v0 0)))
+                            (not (equal cur-own (at v0 1)))
+                            (not (eq sd (at v0 2)))
+                            (not (eq sv0 (at v0 3))))))
+          (vec (vec jst cur-own sd sv0) jst own2 oent1 changed))))))
+
+;; True when `pos` matches `root-cs-rec`'s completing callee-save store with valid incoming frame state (`fp == fp-d`
+;; suffices for `x29`-based saves with `fp-d >= 0`, allowing `sub sp, sp, Xm, ext`; `sp`-relative saves require exact `sp`).
+(def- xa-dwo-m-cs-match-p (root-cs-rec pos in)
+  (if (or (null root-cs-rec) (not (fx= pos (at root-cs-rec 0))) (fx= in 0)) nil
+    (let ((fp-d (at root-cs-rec 2)))
+      (and (fx= (xa-dwc-st-fp in) fp-d)
+           (or (fx>= fp-d 0) (fx= (xa-dwc-st-sp in) (at root-cs-rec 1)))))))
+
+;; Exact-CFA-state bounded worklist over 4-byte word offsets inside one Mach-O atom `[a-lo, a-hi)`:
+;; - Never crosses into any `prim-m` standalone function entry (branch or fall-through), nor into any `pro-alt-m`
+;;   framed-prologue `N_ALT_ENTRY` candidate when incoming `sv != 0` (live-frame or clobbered `x30` caller).
+;; - Skips non-`'ovf` unknown-CFA Case-B arrivals (`sp < 0 && fp < 0`, e.g. catch-landing reloads, which can never
+;;   recover `sp >= 0` or `fp >= 0` in `xa-dwc-step-frame`), keeping mid-prologue `bl`-clobbered `sp == 0` intact.
+;; - At an `alt-only` candidate `tv`: exact entry state (`Case A`) records `ent-m` and stops (tail-call boundary);
+;;   only exact known-frame non-entry state (`Case C`) records `drop-m` (and `dir-m` when non-hopped) and continues.
+;; - Rewrites closed call-bracket `ldp` via `cb-ldp-m` to kind 22, verifies `xa-dwo-m-cs-match-p` before firing kind 21,
+;;   and joins 7th+ distinct states monotonically via `xa-dwo-m-ovf-step` (`'overflow` < `'overflow-sv0`) in O(atom-sz).
+(def- xa-dwo-m-scan-atom-wl (ctx rcsm wl vis drop-m ent-m dir-m own-m oent-m)
+  (if (null wl) (vec vis drop-m ent-m dir-m own-m oent-m)
+    (let* ((item (car wl)) (wl0 (cdr wl))
+           (pos (at item 0)) (in0 (at item 1)) (root-s0 (at item 2)) (root-end (at item 3))
+           (hop (at item 4)) (root-cs-rec (at item 5))
+           (text (at ctx 0)) (a-lo (at ctx 1)) (a-hi (at ctx 2)) (mrel (at ctx 3))
+           (prim-m (at ctx 4)) (alt-only-m (at ctx 5)) (cb-ldp-m (at ctx 7)) (pro-alt-m (at ctx 9))
+           (v0 (get vis pos))
+           (ovf-in (or (eq in0 'ovf) (eq in0 'ovf0)))
+           (in0-sv0 (and (not ovf-in) (xa-dwo-m-sv0-ne-p in0)))
+           (raw-sk (if ovf-in 0 (xa-dwc-st-strip in0)))
+           (sk (if ovf-in 0
+                 (fxor raw-sk (fxor (if (xa-dwc-st-weak-p in0) 288230376151711744 0)
+                                    (if hop 576460752303423488 0))))))
+      (cond
+        ((or (fx< pos a-lo) (fx>= (fx+ pos 4) (fx+ a-hi 1))
+             (and (not ovf-in) (fx< (xa-dwc-st-sp in0) 0) (fx< (xa-dwc-st-fp in0) 0)))
+         (xa-dwo-m-scan-atom-wl ctx rcsm wl0 vis drop-m ent-m dir-m own-m oent-m))
+        ((eq v0 'overflow-sv0)
+         (let ((oent1 (if (and (not ovf-in) (xa-dwo-m-exact-entry-p in0))
+                        (put oent-m pos (xa-dwo-m-own-add (get oent-m pos) root-s0))
+                        oent-m)))
+           (xa-dwo-m-scan-atom-wl ctx rcsm wl0 vis drop-m ent-m dir-m own-m oent1)))
+        ((and (eq v0 'overflow) (not (eq in0 'ovf0)) (not in0-sv0))
+         (let* ((oent1 (if (and (not ovf-in) (xa-dwo-m-exact-entry-p in0))
+                         (put oent-m pos (xa-dwo-m-own-add (get oent-m pos) root-s0))
+                         oent-m))
+                (fr (if ovf-in nil
+                      (let* ((pk0 (if (has cb-ldp-m pos) (xa-dwc-pk 4 22 16) (xa-dwa-decode text pos a-hi)))
+                             (k (xa-dwc-pk-kind pk0)) (nxt (fx+ pos 4)))
+                        (if (and (not (xa-dwc-path-end-p k)) (fx< nxt a-hi) (not (has prim-m nxt))
+                                 (not (eq (get vis nxt) 'overflow-sv0))
+                                 (xa-dwo-m-sv0-ne-p (xa-dwc-step in0 pk0 t)))
+                          nxt nil)))))
+           (if (null fr)
+             (xa-dwo-m-scan-atom-wl ctx rcsm wl0 vis drop-m ent-m dir-m own-m oent1)
+             (let* ((nx-alt (has alt-only-m fr))
+                    (own1 (if nx-alt (put own-m fr (cons 'many 0)) own-m))
+                    (drop1 (if nx-alt (put drop-m fr (cons 'multi 0)) drop-m))
+                    (nhop-f (or hop (fx< fr root-s0) (fx>= fr root-end))))
+               (xa-dwo-m-scan-atom-wl ctx rcsm (cons (vec fr 'ovf0 root-s0 root-end nhop-f nil) wl0)
+                 vis drop1 ent-m dir-m own1 oent1)))))
+        ((and (not ovf-in) (pairp v0) (xa-dwo-m-st-mem-p sk v0))
+         (let* ((in0-ne (xa-dwo-m-known-non-entry-p in0))
+                (in0-ent (xa-dwo-m-exact-entry-p in0))
+                (own1 (if in0-ne (xa-dwo-m-record-own own-m pos root-s0 in0) own-m))
+                (oent1 (if in0-ent (put oent-m pos (xa-dwo-m-own-add (get oent-m pos) root-s0)) oent-m))
+                (cs-conf (and in0-ne (not (fx= (xa-dwc-st-csm in0) 0))
+                              (null (xa-dwo-m-cs-for-owners (car (get own1 pos)) rcsm))))
+                (wl1 (if cs-conf (cons (vec pos (xa-dwc-st-with-csm in0 0) root-s0 root-end hop nil) wl0) wl0)))
+           (xa-dwo-m-scan-atom-wl ctx rcsm wl1 vis drop-m ent-m dir-m own1 oent1)))
+        (t
+         (let* ((ov-any (or ovf-in (eq v0 'overflow) (vecp v0) (fx>= (xa-dwo-m-st-cnt v0 0) 6)))
+                (ovr (if ov-any (xa-dwo-m-ovf-step v0 pos in0 root-s0 hop own-m oent-m rcsm) nil)))
+           (if (and ov-any (not (at ovr 4)))
+             (xa-dwo-m-scan-atom-wl ctx rcsm wl0 (put vis pos (at ovr 0)) drop-m ent-m dir-m (at ovr 2) (at ovr 3))
+             (let* ((ov-sv0 (and ov-any (eq (at ovr 1) 'ovf0)))
+                    (ov-bot (or ov-sv0 (and ov-any (eq (at ovr 1) 'ovf))))
+                    (ov-tok (if ov-sv0 'ovf0 'ovf))
+                    (vis1 (put vis pos (if ov-any (at ovr 0) (cons sk v0))))
+                    (in-raw (cond (ov-bot 0) (ov-any (at ovr 1)) (t in0)))
+                    (in-ne (and (not ov-bot) (xa-dwo-m-known-non-entry-p in-raw)))
+                    (in-ent (and (not ov-bot) (xa-dwo-m-exact-entry-p in-raw)))
+                    (own0 (cond (ov-any (at ovr 2)) (in-ne (xa-dwo-m-record-own own-m pos root-s0 in-raw)) (t own-m)))
+                    (cs-conf (and (not ov-any) in-ne (not (fx= (xa-dwc-st-csm in-raw) 0))
+                                  (null (xa-dwo-m-cs-for-owners (car (get own0 pos)) rcsm))))
+                    (in (if cs-conf (xa-dwc-st-with-csm in-raw 0) in-raw))
+                    (own1 (if cs-conf (xa-dwo-m-record-own own0 pos root-s0 in) own0))
+                    (oent1 (cond (ov-any (at ovr 3))
+                                 (in-ent (put oent-m pos (xa-dwo-m-own-add (get oent-m pos) root-s0)))
+                                 (t oent-m)))
+                    (cs-rec (cond (ov-bot nil)
+                                  ((and ov-any (let ((oe (get own1 pos))) (not (and (pairp oe) (numberp (car oe)))))) nil)
+                                  (t root-cs-rec)))
+                    (pk0 (if (has cb-ldp-m pos) (xa-dwc-pk 4 22 16) (xa-dwa-decode text pos a-hi)))
+                    (pk (if (and (not ov-bot) (xa-dwo-m-cs-match-p cs-rec pos in)) (xa-dwc-pk 4 21 0) pk0))
+                    (k (xa-dwc-pk-kind pk)) (a (xa-dwc-pk-arg pk))
+                    (br-p (or (fx= k 9) (fx= k 10)))
+                    (tv (if br-p
+                          (if (and (fx= k 9) (not (null mrel)) (has mrel pos)) (get mrel pos) (fx+ (fx+ pos 4) a))
+                          -1))
+                    (ok-t (and br-p (numberp tv) (fx>= tv a-lo) (fx< tv a-hi) (fx= (fxand tv 3) 0)
+                               (not (fx= tv pos)) (not (has prim-m tv))))
+                    (tv-alt (and ok-t (has alt-only-m tv)))
+                    (tv-pro-blk (and tv-alt (not ov-bot) (has pro-alt-m tv) (not (fx= (xa-dwc-st-sv in) 0))))
+                    (tv-ov-go (and tv-alt ov-bot (or (not (has pro-alt-m tv)) (has drop-m tv) ov-sv0)))
+                    (nhop-b (and ok-t (or hop (fx< tv root-s0) (fx>= tv root-end))))
+                    (own2 (if tv-ov-go (put own1 tv (cons 'many 0)) own1))
+                    (drop1 (cond
+                             (tv-ov-go (put drop-m tv (cons 'multi 0)))
+                             ((and tv-alt in-ne (not tv-pro-blk)) (xa-dwo-m-record-drop drop-m tv root-s0 in))
+                             (t drop-m)))
+                    (dir1 (if (and tv-alt in-ne (not tv-pro-blk) (not nhop-b)) (put dir-m tv t) dir-m))
+                    (ent1 (if (and tv-alt in-ent (not tv-pro-blk)) (put ent-m tv (xa-dwo-m-own-add (get ent-m tv) root-s0)) ent-m))
+                    (wl1 (if (and ok-t (not tv-pro-blk) (or (not tv-alt) in-ne tv-ov-go))
+                           (cons (vec tv (if ov-bot ov-tok in) root-s0 root-end nhop-b cs-rec) wl0) wl0))
+                    (nxt (fx+ pos 4))
+                    (fall-p (and (not (xa-dwc-path-end-p k)) (fx< nxt a-hi) (not (has prim-m nxt))))
+                    (out (if (and fall-p (not ov-bot)) (xa-dwc-step in pk t) 0))
+                    (st2 (if (and fall-p (not ov-bot)) (if (fx= k 18) (xa-dwc-st-weak out) out) 0))
+                    (nx-alt (and fall-p (has alt-only-m nxt)))
+                    (nx-pro-blk (and nx-alt (not ov-bot) (has pro-alt-m nxt) (not (fx= (xa-dwc-st-sv st2) 0))))
+                    (nx-st-sv0 (and fall-p ov-bot (not ov-sv0) (not ovf-in)
+                                    (xa-dwo-m-sv0-ne-p (xa-dwc-step in0 pk t))))
+                    (nx-ov-go (and nx-alt ov-bot (or (not (has pro-alt-m nxt)) (has drop-m nxt) ov-sv0 nx-st-sv0)))
+                    (s2-ne (and fall-p (not ov-bot) (xa-dwo-m-known-non-entry-p st2)))
+                    (s2-ent (and fall-p (not ov-bot) (xa-dwo-m-exact-entry-p st2)))
+                    (nhop-f (or hop (fx< nxt root-s0) (fx>= nxt root-end)))
+                    (own3 (if nx-ov-go (put own2 nxt (cons 'many 0)) own2))
+                    (drop2 (cond
+                             (nx-ov-go (put drop1 nxt (cons 'multi 0)))
+                             ((and nx-alt s2-ne (not nx-pro-blk)) (xa-dwo-m-record-drop drop1 nxt root-s0 st2))
+                             (t drop1)))
+                    (dir2 (if (and nx-alt s2-ne (not nx-pro-blk) (not nhop-f)) (put dir1 nxt t) dir1))
+                    (ent2 (if (and nx-alt s2-ent (not nx-pro-blk)) (put ent1 nxt (xa-dwo-m-own-add (get ent1 nxt) root-s0)) ent1))
+                    (wl2 (if (and fall-p (not nx-pro-blk) (or (not nx-alt) s2-ne nx-ov-go))
+                           (cons (vec nxt (if ov-bot (if (or ov-sv0 nx-st-sv0) 'ovf0 'ovf) st2) root-s0 root-end nhop-f cs-rec) wl1) wl1)))
+               (xa-dwo-m-scan-atom-wl ctx rcsm wl2 vis1 drop2 ent2 dir2 own3 oent1)))))))))
+
+;; True when any offset in `xs` is present as a key in map `m` (O(|xs|)).
+(def- xa-dwo-m-any-in-map-p (xs m)
+  (cond ((null xs) nil) ((has m (car xs)) t) (t (xa-dwo-m-any-in-map-p (cdr xs) m))))
+
+;; Phase 2: seed surviving un-dropped `alt-only` candidates in strictly ascending offset order with their own `root-s0`,
+;; `root-end`, and `root-cs-rec`, returning `#(stv rcsm seeded-rev)`. Skips any candidate in `drop-m`, `vis`, or `skip-m`.
+(def- xa-dwo-m-scan-atom-alts (ctx alts pv ent-st stv rcsm skip-m seeded)
+  (if (null alts) (vec stv rcsm seeded)
+    (let ((o (car alts)) (vis (at stv 0)) (drop-m (at stv 1)))
+      (if (or (has drop-m o) (has vis o) (and (not (null skip-m)) (has skip-m o)))
+        (xa-dwo-m-scan-atom-alts ctx (cdr alts) pv ent-st stv rcsm skip-m seeded)
+        (let* ((re (xa-dwo-m-next-prim pv o (at ctx 2)))
+               (rcs (xa-dwo-m-root-cs ctx o))
+               (cs-rec (if (null rcs) nil (cdr rcs)))
+               (rcsm1 (if (null rcs) rcsm (put rcsm o (car rcs))))
+               (r (xa-dwo-m-scan-atom-wl ctx rcsm1 (list (vec o ent-st o re nil cs-rec))
+                    vis drop-m (at stv 2) (at stv 3) (at stv 4) (at stv 5))))
+          (xa-dwo-m-scan-atom-alts ctx (cdr alts) pv ent-st r rcsm1 skip-m (cons o seeded)))))))
+
+;; Two-pass Phase-2 fixpoint: if any speculatively seeded `alt-only` candidate in Pass 1 was later proven to be a
+;; continuation in `drop-m` (cold block placed before its `alt-only` owner), re-run Phase 2 cleanly from the Phase-1
+;; snapshot `(r1, rcsm1)` skipping `cont-m`, followed by a residual sweep for any still-unreached `alt-only` roots.
+(def- xa-dwo-m-run-phase2 (ctx alts pv ent-st r1 rcsm1)
+  (let* ((p1 (xa-dwo-m-scan-atom-alts ctx alts pv ent-st r1 rcsm1 nil nil))
+         (r2 (at p1 0)) (rcsm2 (at p1 1)) (seeded (at p1 2)) (cont-m (at r2 1)))
+    (if (not (xa-dwo-m-any-in-map-p seeded cont-m))
+      (cons r2 rcsm2)
+      (let* ((p2a (xa-dwo-m-scan-atom-alts ctx alts pv ent-st r1 rcsm1 cont-m nil))
+             (p2b (xa-dwo-m-scan-atom-alts ctx alts pv ent-st (at p2a 0) (at p2a 1) nil nil)))
+        (cons (at p2b 0) (at p2b 1))))))
+
+;; Bounded O(hi - lo) DFS strictly inside `[lo, hi)` marking every locally reachable 4-byte word offset in `vis-loc`.
+;; Used by Pass 1 (`inf-cuts`) so a newly discovered unreachable block suppresses spurious sub-cuts inside its reach.
+(def- xa-dwo-m-local-reach (text lo hi mrel wl vis-loc)
+  (if (null wl) vis-loc
+    (let ((pos (car wl)) (wl0 (cdr wl)))
+      (if (or (fx< pos lo) (fx>= (fx+ pos 4) (fx+ hi 1)) (has vis-loc pos))
+        (xa-dwo-m-local-reach text lo hi mrel wl0 vis-loc)
+        (let* ((vis1 (put vis-loc pos t))
+               (pk (xa-dwa-decode text pos hi))
+               (k (xa-dwc-pk-kind pk)) (a (xa-dwc-pk-arg pk))
+               (br-p (or (fx= k 9) (fx= k 10)))
+               (tv (if br-p
+                     (if (and (fx= k 9) (not (null mrel)) (has mrel pos)) (get mrel pos) (fx+ (fx+ pos 4) a))
+                     -1))
+               (ok-t (and br-p (numberp tv) (fx>= tv lo) (fx< tv hi) (fx= (fxand tv 3) 0) (not (has vis1 tv))))
+               (wl1 (if ok-t (cons tv wl0) wl0))
+               (nxt (fx+ pos 4))
+               (ok-f (and (not (xa-dwc-path-end-p k)) (fx< nxt hi) (not (has vis1 nxt))))
+               (wl2 (if ok-f (cons nxt wl1) wl1)))
+          (xa-dwo-m-local-reach text lo hi mrel wl2 vis1))))))
+
+;; True when word `p != lo` inside entry FDE `lo` (owner set `lo-own`) is a foreign precise-frame join (Opus R13 LOW-1:
+;; e.g. catch-landing pad falling into a main-path join block with known non-entry frame & precise `sv >= 0`) OR a
+;; collapsed `('many . 0)` overflow join (Opus R17 LOW-1a: stops neighbor FDEs from overwriting a collapsed tail). O(1).
+(def- xa-dwo-m-foreign-join-p (lo lo-own p own-m oent-m)
+  (if (or (null lo-own) (fx= p lo)) nil
+    (let ((oe (get own-m p)))
+      (and (not (null oe))
+           (or (and (eq (car oe) 'many) (fx= (cdr oe) 0))
+               (and (xa-dwo-m-own-disjoint-p lo-own (car oe))
+                    (xa-dwo-m-own-disjoint-p lo-own (get oent-m p))
+                    (xa-dwo-m-known-non-entry-p (cdr oe))
+                    (fx>= (xa-dwc-st-sv (xa-dwc-st-strip (cdr oe))) 0)))))))
+
+;; Expanding-frontier DFS step at ceiling `lim` inside `[lo, hi4)` (`sctx = #(text lo hi4 mrel lo-own own-m oent-m)`).
+;; Records `m-map[w] = lim` for every newly reached word in `[lo, lim]` and places forward edges `lim < v < hi4` in `wait`,
+;; never crossing into any `xa-dwo-m-foreign-join-p` barrier.
+(def- xa-dwo-m-minimax-dfs (sctx lim wl m-map wait)
+  (if (null wl) (cons m-map wait)
+    (let ((pos (car wl)) (wl0 (cdr wl)) (lo (at sctx 1)))
+      (if (or (fx< pos lo) (fx> pos lim) (has m-map pos))
+        (xa-dwo-m-minimax-dfs sctx lim wl0 m-map wait)
+        (let* ((text (at sctx 0)) (hi4 (at sctx 2)) (mrel (at sctx 3))
+               (lo-own (at sctx 4)) (own-m (at sctx 5)) (oent-m (at sctx 6))
+               (m1 (put m-map pos lim))
+               (pk (xa-dwa-decode text pos hi4))
+               (k (xa-dwc-pk-kind pk)) (a (xa-dwc-pk-arg pk))
+               (br-p (or (fx= k 9) (fx= k 10)))
+               (tv (if br-p
+                     (if (and (fx= k 9) (not (null mrel)) (has mrel pos)) (get mrel pos) (fx+ (fx+ pos 4) a))
+                     -1))
+               (ok-t (and br-p (numberp tv) (fx>= tv lo) (fx< tv hi4) (fx= (fxand tv 3) 0) (not (has m1 tv))
+                          (not (xa-dwo-m-foreign-join-p lo lo-own tv own-m oent-m))))
+               (wl1 (if (and ok-t (fx<= tv lim)) (cons tv wl0) wl0))
+               (w1 (if (and ok-t (fx> tv lim)) (put wait tv t) wait))
+               (nxt (fx+ pos 4))
+               (ok-f (and (not (xa-dwc-path-end-p k)) (fx< nxt hi4) (not (has m1 nxt))
+                          (not (xa-dwo-m-foreign-join-p lo lo-own nxt own-m oent-m))))
+               (wl2 (if (and ok-f (fx<= nxt lim)) (cons nxt wl1) wl1))
+               (w2 (if (and ok-f (fx> nxt lim)) (put w1 nxt t) w1)))
+          (xa-dwo-m-minimax-dfs sctx lim wl2 m1 w2))))))
+
+;; Exact O(hi4 - lo) Minimax Peak map `m-map[w] = min_{pi: lo ~> w} max(pi)` over `[lo, hi4)`.
+(def- xa-dwo-m-minimax-peak (sctx lim m-map wait)
+  (if (fx>= lim (at sctx 2)) m-map
+    (if (or (fx= lim (at sctx 1)) (and (has wait lim) (not (has m-map lim))))
+      (let ((r (xa-dwo-m-minimax-dfs sctx lim (list lim) m-map wait)))
+        (xa-dwo-m-minimax-peak sctx (fx+ lim 4) (car r) (cdr r)))
+      (xa-dwo-m-minimax-peak sctx (fx+ lim 4) m-map wait))))
+
+;; Compute synthetic split seed for locally unreachable word `p` inside a kept FDE interval:
+;; - `nil` when dead/padding or a known-non-entry `own-m`-only state with `sv < 0` (mid-prologue `bl`-clobbered `x30`).
+;; - `(t . 0)` when `own-m` holds a conflicted/overflowed unknown-CFA state (`not (xa-dwo-m-known-non-entry-p st)`).
+;; - `(t . nil)` for entry-state splits (default entry FDE `CFA=WSP: W30=same`).
+;; - `(t . st)` or `(t . #(st cs))` for non-entry (with agreed callee-saves) or entry+frame conflicted splits.
+(def- xa-dwo-m-synth-seed (p ent-st own-m oent-m root-cs-m)
+  (let ((oe (get own-m p)) (ee (get oent-m p)))
+    (cond
+      ((and (not (null oe)) (not (null ee)))
+       (cons t (xa-dwc-st-with-csm (xa-dwc-merge (xa-dwc-st-strip (cdr oe)) ent-st) 0)))
+      ((not (null oe))
+       (let ((st (xa-dwc-st-strip (cdr oe))))
+         (cond
+           ((not (xa-dwo-m-known-non-entry-p st)) (cons t 0))
+           ((fx< (xa-dwc-st-sv st) 0) nil)
+           (t (cons t (xa-dwo-m-pack-ist st (xa-dwo-m-cs-for-owners (car oe) root-cs-m)))))))
+      ((not (null ee))
+       (cons t nil))
+      (t nil))))
+
+;; Pass 1 (`inf-cuts`): scan `p = lo + 4 .. hi4 - 4` with `vis` initialized to `m-map`, recording each unreachable live
+;; start `p -> synth-seed` and marking its local reach inside `[p, hi4)` to prevent over-splitting.
+(def- xa-dwo-m-inf-cuts-scan (sctx p hi4 ent-st root-cs-m vis inf-cuts)
+  (if (fx>= p hi4) inf-cuts
+    (if (has vis p)
+      (xa-dwo-m-inf-cuts-scan sctx (fx+ p 4) hi4 ent-st root-cs-m vis inf-cuts)
+      (let ((sd (xa-dwo-m-synth-seed p ent-st (at sctx 5) (at sctx 6) root-cs-m)))
+        (if (null sd)
+          (xa-dwo-m-inf-cuts-scan sctx (fx+ p 4) hi4 ent-st root-cs-m vis inf-cuts)
+          (let ((vis1 (xa-dwo-m-local-reach (at sctx 0) p hi4 (at sctx 3) (list p) vis)))
+            (xa-dwo-m-inf-cuts-scan sctx (fx+ p 4) hi4 ent-st root-cs-m vis1 (put inf-cuts p sd))))))))
+
+;; Pass 2 (Backward Cascade Sweep): scan `p = hi4 - 4` down to `lo + 4` maintaining `cur-hi`, emitting every `inf-cuts`
+;; word AND every word whose Minimax Peak `M(p) >= cur-hi` (cascading any arbitrary depth in one O(hi - lo) pass).
+(def- xa-dwo-m-bwd-cascade (sctx p lo cur-hi ent-st root-cs-m m-map inf-cuts add-m init-st-m news)
+  (if (fx<= p lo)
+    (vec add-m init-st-m news)
+    (let* ((ic (get inf-cuts p))
+           (sd (cond
+                 ((not (null ic)) ic)
+                 ((and (has m-map p) (fx>= (get m-map p) cur-hi))
+                  (xa-dwo-m-synth-seed p ent-st (at sctx 5) (at sctx 6) root-cs-m))
+                 (t nil))))
+      (if (null sd)
+        (xa-dwo-m-bwd-cascade sctx (fx- p 4) lo cur-hi ent-st root-cs-m m-map inf-cuts add-m init-st-m news)
+        (let ((add1 (put add-m p t))
+              (ist1 (if (not (null (cdr sd))) (put init-st-m p (cdr sd)) init-st-m)))
+          (xa-dwo-m-bwd-cascade sctx (fx- p 4) lo p ent-st root-cs-m m-map inf-cuts add1 ist1 (cons p news)))))))
+
+;; Fail-closed fallback (only reachable at `depth <= 0` on adversarial >=9-layer interleaved weaves): split every live
+;; word `p` in `[p, hi4)` so zero live instructions can ever lose their required CFA row.
+(def- xa-dwo-m-split-all-live (sctx p hi4 ent-st root-cs-m add-m init-st-m)
+  (if (fx>= p hi4) (cons add-m init-st-m)
+    (if (has add-m p)
+      (xa-dwo-m-split-all-live sctx (fx+ p 4) hi4 ent-st root-cs-m add-m init-st-m)
+      (let ((sd (xa-dwo-m-synth-seed p ent-st (at sctx 5) (at sctx 6) root-cs-m)))
+        (if (null sd)
+          (xa-dwo-m-split-all-live sctx (fx+ p 4) hi4 ent-st root-cs-m add-m init-st-m)
+          (let ((add1 (put add-m p t))
+                (ist1 (if (not (null (cdr sd))) (put init-st-m p (cdr sd)) init-st-m)))
+            (xa-dwo-m-split-all-live sctx (fx+ p 4) hi4 ent-st root-cs-m add1 ist1)))))))
+
+(def- xa-dwo-m-split-sub-list (text ss hi mrel ent-st own-m oent-m root-cs-m add-m init-st-m depth)
+  (if (null ss)
+    (cons add-m init-st-m)
+    (let* ((a (car ss))
+           (b (if (null (cdr ss)) hi (cadr ss)))
+           (r (xa-dwo-m-split-sub text a b mrel ent-st own-m oent-m root-cs-m add-m init-st-m depth)))
+      (xa-dwo-m-split-sub-list text (cdr ss) hi mrel ent-st own-m oent-m root-cs-m (car r) (cdr r) depth))))
+
+;; Split locally unreachable live blocks inside `[lo, hi)` using exact expanding-frontier Minimax Peak DFS + Backward
+;; Cascade Sweep in strict O(hi - lo). Because `[lo, c_1)` is already a fixpoint (`M(p) < c_1` for all live `p` in
+;; `(lo, c_1)`), Pass 3 recurses ONLY on right sub-intervals `[c_1, c_2), ..., [c_m, hi)` up to `depth = 8` rounds, and
+;; fails closed by splitting every live word in `[c_1, hi)` if `depth <= 0` is ever reached.
+(def- xa-dwo-m-split-sub (text lo hi mrel ent-st own-m oent-m root-cs-m add-m init-st-m depth)
+  (let ((hi4 (fx- hi (fxand hi 3))))
+    (if (or (fx>= (fx+ lo 4) hi4) (not (fx= (fxand lo 3) 0)))
+      (cons add-m init-st-m)
+      (let* ((lo-own (if (has init-st-m lo) nil
+                       (let ((e (get oent-m lo)))
+                         (if (or (null e) (xa-dwo-m-own-has-p e lo)) lo e))))
+             (sctx (vec text lo hi4 mrel lo-own own-m oent-m))
+             (m-map (xa-dwo-m-minimax-peak sctx lo (map) (map)))
+             (inf-cuts (xa-dwo-m-inf-cuts-scan sctx (fx+ lo 4) hi4 ent-st root-cs-m m-map (map)))
+             (r (xa-dwo-m-bwd-cascade sctx (fx- hi4 4) lo hi4 ent-st root-cs-m m-map inf-cuts add-m init-st-m nil))
+             (add1 (at r 0)) (ist1 (at r 1)) (news (at r 2)))
+        (cond
+          ((null news) (cons add1 ist1))
+          ((fx<= depth 0) (xa-dwo-m-split-all-live sctx (fx+ (car news) 4) hi4 ent-st root-cs-m add1 ist1))
+          (t (xa-dwo-m-split-sub-list text news hi mrel ent-st own-m oent-m root-cs-m add1 ist1 (fx- depth 1))))))))
+
+;; Walk all kept candidate FDE intervals `[k_i, k_{i+1})` inside `[a-lo, a-hi)` in O(atom-sz) to split locally
+;; unreachable blocks with live global incoming states (foreign, multi-block, entry-state, or cascading hops).
+(def- xa-dwo-m-split-unnamed (text kept a-hi mrel ent-st own-m oent-m root-cs-m add-m init-st-m)
+  (if (null kept)
+    (cons add-m init-st-m)
+    (let* ((k-i (car kept))
+           (hi (if (null (cdr kept)) a-hi (cadr kept)))
+           (r (xa-dwo-m-split-sub text k-i hi mrel ent-st own-m oent-m root-cs-m add-m init-st-m 8)))
+      (xa-dwo-m-split-unnamed text (cdr kept) a-hi mrel ent-st own-m oent-m root-cs-m (car r) (cdr r)))))
+
+;; Single O(|acands|) ascending linear pass over one atom's candidates: keep `o` dropped ONLY when its recorded owning
+;; root `s0` equals `prev-kept`, it has a direct (non-hopped) arrival in `dir-m`, and no conflicting root arrived at
+;; entry state in `ent-m`. Un-dropped continuations get their exact stripped state (plus owner-agreed `cs` via `own-m`).
+(def- xa-dwo-m-reconcile-cands (acands drop-m ent-m dir-m own-m root-cs-m ent-st prev-kept final-drop init-st-m kept-rev)
+  (if (null acands)
+    (vec final-drop init-st-m (reverse kept-rev))
+    (let* ((o (car acands)) (rec (get drop-m o)))
+      (if (null rec)
+        (xa-dwo-m-reconcile-cands (cdr acands) drop-m ent-m dir-m own-m root-cs-m ent-st o final-drop init-st-m (cons o kept-rev))
+        (let* ((s0 (car rec)) (st (cdr rec))
+               (oe (get own-m o))
+               (ovf-bad (and (pairp oe) (eq (car oe) 'many) (fx= (cdr oe) 0)))
+               (es0 (get ent-m o))
+               (ent-conf (and (not (null es0)) (not (and (numberp es0) (numberp s0) (fx= es0 s0)))))
+               (can-drop (and (not ovf-bad) (not ent-conf) (numberp s0) (fx= prev-kept s0) (has dir-m o))))
+          (if can-drop
+            (xa-dwo-m-reconcile-cands (cdr acands) drop-m ent-m dir-m own-m root-cs-m ent-st prev-kept (put final-drop o t) init-st-m kept-rev)
+            (let* ((st1 (if ovf-bad 0 (xa-dwc-st-strip st)))
+                   (st2 (if (null es0) st1 (xa-dwc-merge st1 ent-st)))
+                   (st2-ok (xa-dwo-m-known-non-entry-p st2))
+                   (cs (if (and (null es0) st2-ok (pairp oe))
+                         (xa-dwo-m-cs-for-owners (car oe) root-cs-m)
+                         nil))
+                   (ist-v (if st2-ok (xa-dwo-m-pack-ist st2 cs) 0))
+                   (ist1 (put init-st-m o ist-v)))
+              (xa-dwo-m-reconcile-cands (cdr acands) drop-m ent-m dir-m own-m root-cs-m ent-st o final-drop ist1 (cons o kept-rev)))))))))
+
+(def- xa-dwo-m-reconcile-atom (text mrel acands a-hi stv root-cs-m ent-st final-drop init-st-m add-m)
+  (let* ((drop-m (at stv 1)) (ent-m (at stv 2)) (dir-m (at stv 3)) (own-m (at stv 4)) (oent-m (at stv 5))
+         (rc (xa-dwo-m-reconcile-cands acands drop-m ent-m dir-m own-m root-cs-m ent-st -1 final-drop init-st-m nil))
+         (su (xa-dwo-m-split-unnamed text (at rc 2) a-hi mrel ent-st own-m oent-m root-cs-m add-m (at rc 1))))
+    (vec (at rc 0) (cdr su) (car su))))
+
+;; Walk ascending atom boundaries `matoms[i..n-1]` scanning only atoms containing any `N_ALT_ENTRY` offset in `alts`.
+(def- xa-dwo-m-scan-atoms (text text-sz matoms i n alts cands mrel prim-m alt-only-m pro-alt-m final-drop init-st-m add-m)
+  (if (or (fx>= i n) (null alts)) (vec final-drop init-st-m add-m)
+    (let* ((a-lo (i64-vec-ref matoms i))
+           (a-hi (if (fx< (fx+ i 1) n) (i64-vec-ref matoms (fx+ i 1)) text-sz))
+           (alts1 (xa-dwo-m-skip-lt alts a-lo))
+           (cands1 (xa-dwo-m-skip-lt cands a-lo)))
+      (if (and (pairp alts1) (fx< (car alts1) a-hi))
+        (let* ((ent-st (xa-dwc-st 0 -1 0))
+               (br-tgts-m (xa-dwo-m-atom-br-tgts text a-lo a-lo a-hi mrel (map)))
+               (cb-ldp-m (xa-dwo-m-atom-cb-ldps text a-lo a-lo a-hi mrel br-tgts-m prim-m alt-only-m (map)))
+               (sd (xa-dwo-m-split-atom-cands cands1 a-lo a-hi alt-only-m nil nil nil))
+               (ctx (vec text a-lo a-hi mrel prim-m alt-only-m br-tgts-m cb-ldp-m (at sd 5) pro-alt-m))
+               (pr (xa-dwo-m-mk-pwl (at sd 1) (at sd 4) a-hi ent-st ctx nil (map)))
+               (rcsm1 (cdr pr))
+               (r1 (xa-dwo-m-scan-atom-wl ctx rcsm1 (car pr) (map) (map) (map) (map) (map) (map)))
+               (p2 (xa-dwo-m-run-phase2 ctx (at sd 2) (at sd 4) ent-st r1 rcsm1))
+               (rc (xa-dwo-m-reconcile-atom text mrel (at sd 3) a-hi (car p2) (cdr p2) ent-st final-drop init-st-m add-m)))
+          (xa-dwo-m-scan-atoms text text-sz matoms (fx+ i 1) n (xa-dwo-m-skip-lt alts1 a-hi) (at sd 0) mrel prim-m alt-only-m pro-alt-m
+            (at rc 0) (at rc 1) (at rc 2)))
+        (xa-dwo-m-scan-atoms text text-sz matoms (fx+ i 1) n alts1 cands1 mrel prim-m alt-only-m pro-alt-m final-drop init-st-m add-m)))))
+
+(def- xa-dwo-m-skip-lt (xs lim)
+  (if (and (pairp xs) (fx< (car xs) lim)) (xa-dwo-m-skip-lt (cdr xs) lim) xs))
+
+(def- xa-dwo-m-filter-lmap (ks lmap drop-m acc)
+  (if (null ks) acc
+    (let ((k (car ks)))
+      (xa-dwo-m-filter-lmap (cdr ks) lmap drop-m (if (has drop-m k) acc (put acc k (get lmap k)))))))
+
+(def- xa-dwo-m-add-synth-lmap (ks lmap)
+  (if (null ks) lmap (xa-dwo-m-add-synth-lmap (cdr ks) (put lmap (car ks) ""))))
+
+;; Filter true contiguous intra-function `N_ALT_ENTRY` offsets out of `lmap` on BOTH explicit `sym-info` and raw-symtab
+;; paths, returning `#(lmap-cfi init-st-m synth-ks)` where `init-st-m` maps any un-dropped non-contiguous continuation
+;; or synthetic unnamed-block split offset to its exact incoming AArch64 CFI frame state.
+(def- xa-dwo-m-drop-intra-alts (text syms matoms mrel pers-pairs lmap)
+  (let* ((sc (xa-dwo-m-alt-scan syms (map) (map)))
+         (ak0 (map-keys (car sc))))
+    (if (null ak0) (vec lmap (map) nil)
+      (let* ((prim1 (xa-dwo-m-prim-pers pers-pairs (cdr sc)))
+             (prim2 (xa-dwo-m-prim-bl text 0 (string-length text) mrel prim1))
+             (cands (xa-obj-elf-sort-ints (map-keys lmap)))
+             (ps3 (xa-dwo-m-prim-standalone cands text (string-length text) lmap prim2 (map)))
+             (prim3 (car ps3))
+             (pro-alt-m (cdr ps3))
+             (alt-only-m (xa-dwo-m-alt-only-build ak0 prim3 lmap (map)))
+             (all-alts (xa-obj-elf-sort-ints ak0))
+             (prim-m (xa-dwo-m-prim-map cands alt-only-m (map)))
+             (sr (xa-dwo-m-scan-atoms text (string-length text) matoms 0 (i64-vec-len matoms) all-alts cands mrel prim-m alt-only-m pro-alt-m (map) (map) (map)))
+             (drop-m (at sr 0)) (init-st-m (at sr 1)) (add-m (at sr 2))
+             (add-ks (xa-obj-elf-sort-ints (map-keys add-m)))
+             (lm1 (if (null (map-keys drop-m)) lmap (xa-dwo-m-filter-lmap (map-keys lmap) lmap drop-m (map))))
+             (lm2 (if (null add-ks) lm1 (xa-dwo-m-add-synth-lmap add-ks lm1))))
+        (vec lm2 init-st-m add-ks)))))
+
+;; Filter ascending DWARF function records `fs` to retained CFI FDE starts in `lmap-cfi` and merge any synthetic unnamed
+;; split offsets `add-ks` (for `__debug_frame` and `-g` `__eh_frame` without adding unnamed subprogram DIEs).
+(def- xa-dwo-m-filter-fs (fs lmap-cfi acc)
+  (if (null fs) (reverse acc)
+    (let ((f (car fs)))
+      (xa-dwo-m-filter-fs (cdr fs) lmap-cfi (if (has lmap-cfi (at f 0)) (cons f acc) acc)))))
+
+(def- xa-dwo-m-merge-synth-fs (fs add-ks acc)
+  (cond
+    ((null add-ks) (xa-dwo-rev-onto acc fs))
+    ((null fs) (xa-dwo-m-merge-synth-fs nil (cdr add-ks) (cons (vec (car add-ks) 0 0 0 0 0 0) acc)))
+    ((fx< (car add-ks) (at (car fs) 0))
+     (xa-dwo-m-merge-synth-fs fs (cdr add-ks) (cons (vec (car add-ks) 0 0 0 0 0 0) acc)))
+    ((fx= (car add-ks) (at (car fs) 0))
+     (xa-dwo-m-merge-synth-fs (cdr fs) (cdr add-ks) (cons (car fs) acc)))
+    (t (xa-dwo-m-merge-synth-fs (cdr fs) add-ks (cons (car fs) acc)))))
+
+(def- xa-dwo-rev-onto (rev tail)
+  (if (null rev) tail (xa-dwo-rev-onto (cdr rev) (cons (car rev) tail))))
+
+(def- xa-dwo-m-cfi-funcs (fs-cfi text-sz matoms init-st-m acc)
+  (if (null fs-cfi) (reverse acc)
+    (let* ((f (car fs-cfi)) (a (at f 0))
+           (ist (get init-st-m a))
+           (end (xa-dw-bound-end (cons text-sz matoms) a (if (null (cdr fs-cfi)) text-sz (at (cadr fs-cfi) 0)))))
+      (xa-dwo-m-cfi-funcs (cdr fs-cfi) text-sz matoms init-st-m
+        (cons (list a (fx- end a) (cond ((vecp ist) ist) ((numberp ist) (vec ist)) (t (at f 6)))) acc)))))
+
+;; Mach-O compile unit and line program delegating to unified `xa-dwo-cu-info-ex` and `xa-dwo-line-ex`.
+(def- xa-dwo-m-cu-info (fs name comp-dir ranges-off line-off base rel1 uext st)
+  (xa-dwo-cu-info-ex fs name comp-dir ranges-off line-off base rel1 uext st))
+
+(def- xa-dwo-m-line (fs paths ss base vstarts rel1)
+  (xa-dwo-line-ex fs paths ss base vstarts rel1))
 
 ;; One Mach-O `__debug_ranges` list from offset `pos`: `(bytes . relocs)`, with `ARM64_RELOC_UNSIGNED` on every entry.
 (def- xa-dwo-m-ranges (runs pos rel1 acc rel)
@@ -812,12 +1759,12 @@
 
 ;; Build all Mach-O `__DWARF` sections and their `ARM64_RELOC_UNSIGNED` relocation lists:
 ;; `#(info info-rel line line-rel ranges ranges-rel aranges aranges-rel loc loc-rel str)`.
-(def- xa-dwo-m-debug-sections (ufs uss uext usrcs rfs rsrcs comp-dir rt-comp-dir rel1)
-  (let* ((l1 (xa-dwo-m-line ufs usrcs uss 0 rel1))
+(def- xa-dwo-m-debug-sections (ufs uss uext usrcs rfs rsrcs comp-dir rt-comp-dir rel1 vstarts)
+  (let* ((l1 (xa-dwo-m-line ufs usrcs uss 0 vstarts rel1))
          (l1b (xa-dwo-bytes l1))
-         (l2 (xa-dwo-m-line rfs rsrcs nil (string-length l1b) rel1))
-         (u-runs (xa-dw-runs ufs 0 nil nil))
-         (r-runs (xa-dw-runs rfs 0 nil nil))
+         (l2 (xa-dwo-m-line rfs rsrcs nil (string-length l1b) vstarts rel1))
+         (u-runs (if (null vstarts) (xa-dw-runs ufs 0 nil nil) (xa-dwo-gc-runs ufs vstarts nil nil)))
+         (r-runs (if (null vstarts) (xa-dw-runs rfs 0 nil nil) (xa-dwo-gc-runs rfs vstarts nil nil)))
          (rg1 (xa-dwo-m-ranges u-runs 0 rel1 nil nil))
          (rg1b (xa-dwo-bytes rg1))
          (rg2 (xa-dwo-m-ranges r-runs (string-length rg1b) rel1 nil nil))
@@ -887,50 +1834,28 @@
   (let ((sorted (xa-macho-sort-relocs-desc rels)))
     (cons (xa-list-len sorted) (xa-macho-relocs-str-loop sorted nil 0 nil))))
 
-;; Emit the Mach-O 64 header and load commands (`LC_SEGMENT_64` with 11 sections, or 12 with `__ALIEN,__leaf`,
-;; `LC_BUILD_VERSION`, `LC_SYMTAB`, `LC_DYSYMTAB`, 8-byte pad): `hsz` bytes, 1120 or 1200.
-(def- xa-dwo-m-header (mh-flags lc-bver lc-dysym vmsize filesize sects sym-off nsyms str-off str-sz hsz)
-  (let* ((a0 (->> nil
-               (xa-macho-push-u32 4277009103)
-               (xa-macho-push-u32 16777228)
-               (xa-macho-push-u32 0)
-               (xa-macho-push-u32 1)
-               (xa-macho-push-u32 4)
-               (xa-macho-push-u32 (fx- hsz 40))
-               (xa-macho-push-u32 mh-flags)
-               (xa-macho-push-u32 0)))
-         (a1 (->> a0
-               (xa-macho-push-u32 25)
-               (xa-macho-push-u32 (fx- hsz 168))
-               (xa-macho-push-fixed-str "" 16)
-               (xa-macho-push-u64 0)
-               (xa-macho-push-u64 vmsize)
-               (xa-macho-push-u64 hsz)
-               (xa-macho-push-u64 filesize)
-               (xa-macho-push-u32 7)
-               (xa-macho-push-u32 7)
-               (xa-macho-push-u32 (/ (fx- hsz 240) 80))
-               (xa-macho-push-u32 0)))
-         (a2 (xa-dwo-m-push-sects sects a1))
-         (head (xa-macho-blist-str-loop (reverse a2) nil 0 nil))
-         (symcmd (xa-macho-blist-str-loop
-                   (reverse (->> nil
-                              (xa-macho-push-u32 2)
-                              (xa-macho-push-u32 24)
-                              (xa-macho-push-u32 sym-off)
-                              (xa-macho-push-u32 nsyms)
-                              (xa-macho-push-u32 str-off)
-                              (xa-macho-push-u32 str-sz)))
-                   nil 0 nil)))
-    (bytes-concat (list head lc-bver symcmd lc-dysym (xa-dw-zeros 8)))))
+;; Emit the Mach-O 64 header and load commands directly as flat byte strings (`hsz` bytes).
+(def xa-dwo-m-header (mh-flags lc-bver lc-dysym vmsize filesize sects sym-off nsyms str-off str-sz hsz)
+  (let* ((z8 (bytes-u64 0)) (z4 (bytes-u32 0))
+         (head (bytes-concat (list (bytes-u32 4277009103) (bytes-u32 16777228) z4 (bytes-u32 1)
+                 (bytes-u32 4) (bytes-u32 (fx- hsz 40)) (bytes-u32 mh-flags) z4
+                 (bytes-u32 25) (bytes-u32 (fx- hsz 168)) (xa-obj-elf-zeros-str 16)
+                 z8 (bytes-u64 vmsize) (bytes-u64 hsz) (bytes-u64 filesize)
+                 (bytes-u32 7) (bytes-u32 7) (bytes-u32 (/ (fx- hsz 240) 80)) z4)))
+         (sbytes (xa-dwo-m-sects-str sects nil))
+         (symcmd (bytes-concat (list (bytes-u32 2) (bytes-u32 24) (bytes-u32 sym-off)
+                   (bytes-u32 nsyms) (bytes-u32 str-off) (bytes-u32 str-sz)))))
+    (bytes-concat (list head sbytes lc-bver symcmd lc-dysym z8))))
 
-;; Push a list of 11 (or 12) section descriptors `#(sect seg addr sz off align reloff nreloc flags)` onto byte accumulator `acc`.
-(def- xa-dwo-m-push-sects (sects acc)
-  (if (null sects)
-    acc
+;; Encode 80-byte Mach-O `section_64` records as one flat string.
+(def- xa-dwo-m-sects-str (sects acc)
+  (if (null sects) (bytes-concat (reverse acc))
     (let ((s (car sects)))
-      (xa-dwo-m-push-sects (cdr sects)
-        (xa-macho-push-sect64 (at s 0) (at s 1) (at s 2) (at s 3) (at s 4) (at s 5) (at s 6) (at s 7) (at s 8) acc)))))
+      (xa-dwo-m-sects-str (cdr sects)
+        (cons (bytes-concat (list (xa-dwo-m-name16 (at s 0)) (xa-dwo-m-name16 (at s 1))
+                (bytes-u64 (at s 2)) (bytes-u64 (at s 3)) (bytes-u32 (at s 4)) (bytes-u32 (at s 5))
+                (bytes-u32 (at s 6)) (bytes-u32 (at s 7)) (bytes-u32 (at s 8)) (xa-obj-elf-zeros-str 12)))
+              acc)))))
 
 ;; Assemble the rewritten Mach-O 64 object with untouched `__text`/[`__const`]/`__data` bytes, 8 `__DWARF` sections,
 ;; relocations, renamed `LC_SYMTAB` and `strtab`. `orig` carries `#(mh-flags lc-bver lc-dysym text data bss-addr
@@ -1041,15 +1966,57 @@
             tb db (cdr in-r) (cdr ln-r) (cdr rg-r) (cdr ar-r) (cdr fr-r) (cdr lc-r)
             (xa-dw-zeros sym-pad) (xa-macho-nlists-str-loop (nth 2 st-res) nil 0 nil) (nth 1 st-res)))))
 
+;; Map Mach-O64 ARM64 `__TEXT,__text` `ARM64_RELOC_BRANCH26` (`r_type == 2`) relocation offsets to resolved
+;; same-section (`__text`, section 1) target byte offsets (or `'ext` for external / non-`__text` targets).
+(def- xa-dwo-macho-text-rel-map (b off n text symv i m)
+  (if (fx>= i n) m
+    (let* ((p (fx+ off (fx* i 8)))
+           (ra (xa-dwo-rd b p 4))
+           (w1 (xa-dwo-rd b (fx+ p 4) 4))
+           (rty (fxand (fxshr w1 28) 15))
+           (rext (fxand (fxshr w1 27) 1))
+           (snum (fxand w1 16777215)))
+      (if (or (not (fx= rty 2)) (fx>= ra (string-length text)))
+        (xa-dwo-macho-text-rel-map b off n text symv (fx+ i 1) m)
+        (let ((val
+                (cond
+                  ((fx= rext 1)
+                   (if (fx< snum (vec-len symv))
+                     (let ((sym (vec-ref symv snum)))
+                       (if (and (fx= (fxand (at sym 1) 14) 14) (fx= (at sym 2) 1))
+                         (at sym 4)
+                         'ext))
+                     'ext))
+                  ((and (fx= snum 1) (fx<= (fx+ ra 4) (string-length text)))
+                   (let* ((w (xa-dwo-rd text ra 4))
+                          (im (fxand w 67108863))
+                          (s (if (fx>= im 33554432) (fx- im 67108864) im)))
+                     (fx+ ra (fx* s 4))))
+                  (t 'ext))))
+          (xa-dwo-macho-text-rel-map b off n text symv (fx+ i 1) (put m ra val)))))))
+
 ;; Add Apple `__DWARF` 4 sections, AArch64 CFI (including callee-saved x19..x28) and `ARM64_RELOC_UNSIGNED`
 ;; relocations to the Mach-O 64 `MH_OBJECT` byte string `b`, with optional `sym-info` and in-memory `extra`.
-(def xa-dwarf-obj-macho-add-ext (b dbg sym-info extra) (!fs-ro !try)
+;; `-g` source description `dbg` without the Windows PAL source, so ELF64 and Mach-O 64 runtime routines that share a
+;; name with a Win64 PAL routine are lined to their POSIX/Apple definition (COFF keeps the full list).
+(def- xa-dwo-dbg-no-win (dbg)
+  (if (and (pairp dbg) (pairp (cdr dbg)) (pairp (cddr dbg)))
+    (cons (car dbg) (cons (cadr dbg) (cons (xa-dwo-drop-win (nth 2 dbg) nil) (cdr (cddr dbg))))) dbg))
+
+(def- xa-dwo-drop-win (ps acc)
+  (cond ((not (pairp ps)) (reverse acc))
+        ((let* ((e (car ps)) (p (if (pairp e) (cdr e) e)))
+           (and (stringp p) (fx>= (string-find p "xa_air_rt_pal_win.aln" 0) 0)))
+         (xa-dwo-drop-win (cdr ps) acc))
+        (t (xa-dwo-drop-win (cdr ps) (cons (car ps) acc)))))
+
+(def xa-dwarf-obj-macho-add-ext (b dbg0 sym-info extra) (!fs-ro !try)
   (cond
    ((xa-obj-leaf-twin-bytes-p b) b)
    ((not (xa-dwo-m-layout-ok-p b))
     (error "-g: debug info supports the ARM64 Mach-O 64 objects of the Alien object writer only"))
    (t
-    (let* ((rd (xa-dwo-m-ro-d b))
+    (let* ((dbg (xa-dwo-dbg-no-win dbg0)) (rd (xa-dwo-m-ro-d b))
            (ld (xa-dwo-m-leaf-d b))
            (d (fx+ rd ld))
            (text-sz (xa-dwo-rd b 144 8))
@@ -1085,30 +2052,40 @@
            (n-anc (if (or (vecp sym-info) (pairp sym-info)) (fx- n-loc (xa-list-len si-loc)) -1))
            (loc-syms (if (fx>= n-anc 0) (xa-obj-bss-drop syms n-anc) nil))
            (fidn0 (if (fx>= n-anc 0) (xa-dwo-m-loc-fidn (append si-loc si-glob) loc-syms (fx> rd 0) ro-addr ro-bytes data-addr data (map)) (map)))
+           (mpairs (xa-dwo-macho-pers-pairs syms))
+           (matoms (xa-dwo-m-atom-starts syms nil))
+           (mrel (if (fx> n-trel 0) (xa-dwo-macho-text-rel-map b trel-off n-trel text (apply vec syms) 0 (map)) nil))
            (bs (if (or (vecp sym-info) (pairp sym-info))
                  (xa-dwo-m-bundle-syms (append si-loc si-glob) "" "" (map) fidn0 nil)
-                 (vec (xa-dwo-m-symtab-lmap syms (map)) fidn0 nil)))
+                 (vec (xa-dwo-m-add-pers-lmap mpairs (xa-dwo-m-symtab-lmap syms (map))) fidn0 nil)))
            (lmap (at bs 0))
+           (alt-r (xa-dwo-m-drop-intra-alts text syms matoms mrel mpairs lmap))
+           (lmap-cfi (at alt-r 0))
+           (init-st-m (at alt-r 1))
+           (add-ks (at alt-r 2))
            (usrcs (nth 1 dbg))
            (rsrcs (nth 2 dbg))
            (sc (xa-dw-scan-sources usrcs))
-           (ctx (vec lmap (at bs 1) (xa-dw-lam-owners (at bs 2) (map)) (at sc 0) (at sc 1)
+           (ctx (vec lmap (xa-dwo-funs-fid-names extra (at bs 1)) (xa-dw-lam-owners (at bs 2) (map)) (at sc 0) (at sc 1)
                      (xa-dw-scan-rt-sources rsrcs 1 (map) t) (fx+ (length rsrcs) 1)))
-           (fs (xa-dw-fill-lines (xa-dw-fn-records (xa-dwc-isort (map-keys lmap)) text-sz ctx nil) (at sc 2)))
-           (cf-m (xa-be-leaf-cfi-funcs (xa-dw-cfi-funcs fs 0 nil) (xa-be-leaf-extra-recs extra) nil))
-           (fr0 (xa-dw-debug-frame text 0 cf-m t))
+           (fs (xa-dw-fill-lines (xa-dw-fn-records (xa-dwc-isort (map-keys lmap)) (cons text-sz matoms) ctx nil) (at sc 2)))
+           (fs-cfi (let ((ff (xa-dwo-m-filter-fs fs lmap-cfi nil)))
+                     (if (null add-ks) ff (xa-dwo-m-merge-synth-fs ff add-ks nil))))
+           (cf-m (xa-be-leaf-cfi-funcs
+                   (xa-dwo-m-cfi-funcs fs-cfi text-sz matoms init-st-m nil)
+                   (xa-be-leaf-extra-recs extra) nil))
+           (fr0 (xa-dw-debug-frame-rel text 0 cf-m t mrel))
            (frels (xa-dwo-m-frame-rels (at fr0 3) rel1 nil))
            (disp (xa-dw-display dbg))
            (ufs (xa-dw-filter-user fs t nil))
-           (ex (xa-dwo-build-extra ufs text sc extra t rel1 (xa-dw-scan-structs usrcs)))
+           (ex (xa-dwo-build-extra-rel ufs text sc extra t rel1 (xa-dw-scan-structs usrcs) mrel))
            (dw0 (xa-dwo-m-debug-sections ufs (car ex) (cdr ex) (at disp 1) (xa-dw-filter-user fs nil nil)
-                  (append (at disp 3) (list "<alien-runtime>")) (at disp 0) (at disp 2) rel1))
+                  (append (at disp 3) (list "<alien-runtime>")) (at disp 0) (at disp 2) rel1 matoms))
            (ab-b (xa-dw-abbrev))
            (d0-a (xa-macho-align-up (fx+ data-addr data-sz) 8))
            (ar-end-a (fx+ d0-a (fx+ (string-length ab-b) (fx+ (string-length (at dw0 0)) (fx+ (string-length (at dw0 2)) (fx+ (string-length (at dw0 4)) (string-length (at dw0 6))))))))
            (eh-addr-m (xa-macho-align-up (fx+ (xa-macho-align-up ar-end-a 8) (fx+ (string-length (at fr0 0)) (fx+ (string-length (at dw0 8)) (string-length (at dw0 10))))) 8))
-           (mpairs (xa-dwo-macho-pers-pairs syms))
-           (eh-m (if (xa-dwo-has-valid-pers-p mpairs) (at (xa-dw-macho-eh-frame-pers text cf-m eh-addr-m mpairs) 0) ""))
+           (eh-m (if (xa-dwo-has-valid-pers-p mpairs) (at (xa-dw-macho-eh-frame-pers-rel text cf-m eh-addr-m mpairs mrel) 0) ""))
            (rmap (if (and (or (vecp sym-info) (pairp sym-info)) (fx>= n-anc 0))
                    (xa-dwo-m-rename-map si-loc loc-syms n-anc 0 (xa-dwo-rec-map fs (map))
                      (xa-dwo-m-sym-name-set syms (map)) (map))
@@ -1173,53 +2150,63 @@
 (def xa-dwarf-obj-add-file (path dbg) (!fs !try)
   (progn (write-file path (xa-dwarf-obj-add (read-file path) dbg)) 0))
 
-;; Build `cf` (`(off flen 0)` list) for every `.text` function boundary in sorted address list `ks`.
-(def- xa-dwo-eh-only-funcs (ks text-len acc)
+;; Rewrite ELF64 object file `path` in place with `.eh_frame` + `.rela.eh_frame`. Returns 0.
+(def xa-dwarf-obj-add-eh-only-file (path) (!fs !try)
+  (progn (write-file path (xa-dwarf-obj-add-eh-only (read-file path))) 0))
+
+;; Rewrite Mach-O64 ARM64 object file `path` in place with `__TEXT,__eh_frame`. Returns 0.
+(def xa-dwarf-obj-macho-add-eh-only-file (path) (!fs !try)
+  (progn (write-file path (xa-dwarf-obj-macho-add-eh-only (read-file path))) 0))
+
+;; Build `cf` (`(off flen seed-kind)` list) for every `.text` function boundary in sorted address list `ks`, each
+;; clamped to the end of its owning `.text.*` section or Mach-O atom (`bv` bounds, see `xa-dw-bound-end`).
+(def- xa-dwo-eh-only-funcs (ks text-len bv acc)
   (if (null ks)
     (reverse acc)
     (let* ((off (car ks))
-           (nxt (if (null (cdr ks)) text-len (cadr ks))))
-      (xa-dwo-eh-only-funcs (cdr ks) text-len (xa-cl3 off (fx- nxt off) 0 acc)))))
+           (nxt (xa-dw-bound-end (cons text-len bv) off (if (null (cdr ks)) text-len (cadr ks)))))
+      (xa-dwo-eh-only-funcs (cdr ks) text-len bv (xa-cl3 off (fx- nxt off) 0 acc)))))
 
-;; Encode `.rela.eh_frame` entries against original `.symtab` symbol 1 (`.text` when target is `'text`) or an explicit symbol index.
-(def- xa-dwo-eh-only-rela (rels acc a64)
-  (if (null rels)
-    (xa-dw-join (reverse acc))
-    (let* ((r (car rels))
-           (ty (if a64 261 2))
-           (tgt (nth 2 r))
-           (sym (if (equal tgt 'text) 1 tgt)))
-      (xa-dwo-eh-only-rela (cdr rels)
-        (cons (xa-dw-join (list (xa-dw-u64 (nth 0 r)) (xa-dw-u32 ty) (xa-dw-u32 sym) (xa-dw-u64 (nth 3 r)))) acc)
-        a64))))
+;; Mach-O variant of `xa-dwo-eh-only-funcs` attaching `#(init-st)` / `#(init-st cs)` for un-dropped continuations.
+(def- xa-dwo-m-eh-only-funcs (ks text-len bv init-st-m acc)
+  (if (null ks)
+    (reverse acc)
+    (let* ((off (car ks))
+           (ist (get init-st-m off))
+           (nxt (xa-dw-bound-end (cons text-len bv) off (if (null (cdr ks)) text-len (cadr ks)))))
+      (xa-dwo-m-eh-only-funcs (cdr ks) text-len bv init-st-m
+        (cons (list off (fx- nxt off) (cond ((vecp ist) ist) ((numberp ist) (vec ist)) (t 0))) acc)))))
+
+;; Ascending Mach-O atom starts: offset 0 and every `__text` `N_SECT` symbol without `N_ALT_ENTRY`.
+(def- xa-dwo-m-atom-starts (syms acc)
+  (if (null syms) (i64-vec-from-list (xa-obj-elf-sort-ints (cons 0 acc)))
+    (let ((s (car syms)))
+      (xa-dwo-m-atom-starts (cdr syms)
+        (if (and (fx= (at s 2) 1) (fx= (fxand (at s 1) 238) 14) (fx= (fxand (at s 3) 512) 0)) (cons (at s 4) acc) acc)))))
 
 ;; Copy original ELF64 sections `i..` verbatim (preserving `.bss` as nil and `.shstrtab` as `""` for `xa-dwo-assemble`).
 (def- xa-dwo-eh-only-copy (b hs names i acc)
-  (if (null hs)
-    (reverse acc)
-    (let* ((h (car hs))
-           (nm (car names))
-           (sec (cond
-                  ((fx= i 0) (xa-dw-sec "" 0 0 0 0 0 0 0 0 0 nil))
-                  ((equal nm ".bss") (xa-dwo-keep h nm nil))
-                  ((equal nm ".shstrtab") (xa-dw-sec ".shstrtab" 3 0 0 0 0 0 0 1 0 ""))
-                  (t (xa-dwo-keep h nm (xa-dwo-sec-data b h))))))
+  (if (null hs) (reverse acc)
+    (let* ((h (car hs)) (nm (car names))
+           (sec (cond ((fx= i 0) (xa-dw-sec "" 0 0 0 0 0 0 0 0 0 nil))
+                      ((equal nm ".bss") (xa-dwo-keep h nm nil))
+                      ((equal nm ".shstrtab") (xa-dw-sec ".shstrtab" 3 0 0 0 0 0 0 1 0 ""))
+                      (t (xa-dwo-keep h nm (xa-dwo-sec-data b h))))))
       (xa-dwo-eh-only-copy b (cdr hs) (cdr names) (fx+ i 1) (cons sec acc)))))
 
-;; Find `.symtab` symbol index of ELF64 symbol named `want` (`.text` defined or `SHN_UNDEF` external) in `syms`, or `-1`.
-(def- xa-dwo-find-elf-sym-idx (syms want i)
+;; Find `.symtab` symbol index of ELF64 symbol named `want` (`sh == 0` or `sh` in `sh2v`) in `syms`, or `-1`.
+(def- xa-dwo-find-elf-sym-idx (syms sh2v want i)
   (cond
     ((null syms) -1)
-    ((and (or (fx= (at (car syms) 3) 1) (fx= (at (car syms) 3) 0)) (equal (at (car syms) 0) want)) i)
-    (t (xa-dwo-find-elf-sym-idx (cdr syms) want (fx+ i 1)))))
+    ((and (or (fx= (at (car syms) 3) 0) (has sh2v (at (car syms) 3))) (equal (at (car syms) 0) want)) i)
+    (t (xa-dwo-find-elf-sym-idx (cdr syms) sh2v want (fx+ i 1)))))
 
-;; Collect `(exp-sym . st_value)` pairs for every ELF64 `STB_LOCAL` `.text` symbol prefixed `"__xa_exp_eh_"` in O(S).
-(def- xa-dwo-elf-exp-pers-pairs (syms exp-sym acc)
-  (if (or (null syms) (fx<= exp-sym 0))
-    acc
+;; Collect `(exp-sym . v_off)` pairs for every ELF64 `STB_LOCAL` `.text`/`.text.*` symbol prefixed `"__xa_exp_eh_"` in O(S).
+(def- xa-dwo-elf-exp-pers-pairs (syms sh2v exp-sym acc)
+  (if (or (null syms) (fx<= exp-sym 0)) acc
     (let* ((s (car syms)) (nm (at s 0)) (bind (fxshr (at s 1) 4)) (sh (at s 3))
-           (hit (and (fx= bind 0) (fx= sh 1) (fx>= (string-length nm) 12) (equal (substring nm 0 12) "__xa_exp_eh_"))))
-      (xa-dwo-elf-exp-pers-pairs (cdr syms) exp-sym (if hit (cons (cons exp-sym (at s 4)) acc) acc)))))
+           (hit (and (fx= bind 0) (has sh2v sh) (fx>= (string-length nm) 12) (equal (substring nm 0 12) "__xa_exp_eh_"))))
+      (xa-dwo-elf-exp-pers-pairs (cdr syms) sh2v exp-sym (if hit (cons (cons exp-sym (fx+ (get sh2v sh) (at s 4))) acc) acc)))))
 
 ;; Collect `(pers-off . n_value)` pairs for every Mach-O64 local `N_SECT` `__text` symbol prefixed `"l_xa_eh_"` in O(S).
 (def- xa-dwo-macho-exp-pers-pairs (syms pers-off acc)
@@ -1236,16 +2223,16 @@
     ((and (fx>= (car (car pairs)) 0) (fx>= (cdr (car pairs)) 0)) t)
     (t (xa-dwo-has-valid-pers-p (cdr pairs)))))
 
-;; Collect `(pers-sym-idx . fn-off)` pairs for ELF64 shared-rt modules and runtime objects (both `-g` and non-`-g`) in O(S).
-(def- xa-dwo-elf-pers-pairs (syms)
-  (let* ((p0 (list (cons (xa-dwo-find-elf-sym-idx syms "rt_lib_init_eh_personality" 0)
-                         (xa-dwo-find-elf-sym-off syms "rt_lib_run_mod_init_on_tc"))
-                   (cons (xa-dwo-find-elf-sym-idx syms "rt_lib_shared_attach_eh_personality" 0)
-                         (xa-dwo-find-elf-sym-off syms "rt_lib_shared_attach_tc"))
-                   (cons (xa-dwo-find-elf-sym-idx syms "rt_lib_init_park_eh_personality" 0)
-                         (xa-dwo-find-elf-sym-off syms "rt_lib_init_park_locked"))))
-         (esym (xa-dwo-find-elf-sym-idx syms "rt_lib_export_eh_personality" 0)))
-    (xa-dwo-elf-exp-pers-pairs syms esym p0)))
+;; Collect `(pers-sym-idx . fn-voff)` pairs for ELF64 shared-rt modules and runtime objects (both `-g` and non-`-g`) in O(S).
+(def- xa-dwo-elf-pers-pairs (syms sh2v)
+  (let* ((p0 (list (cons (xa-dwo-find-elf-sym-idx syms sh2v "rt_lib_init_eh_personality" 0)
+                         (xa-dwo-find-elf-sym-off syms sh2v "rt_lib_run_mod_init_on_tc"))
+                   (cons (xa-dwo-find-elf-sym-idx syms sh2v "rt_lib_shared_attach_eh_personality" 0)
+                         (xa-dwo-find-elf-sym-off syms sh2v "rt_lib_shared_attach_tc"))
+                   (cons (xa-dwo-find-elf-sym-idx syms sh2v "rt_lib_init_park_eh_personality" 0)
+                         (xa-dwo-find-elf-sym-off syms sh2v "rt_lib_init_park_locked"))))
+         (esym (xa-dwo-find-elf-sym-idx syms sh2v "rt_lib_export_eh_personality" 0)))
+    (xa-dwo-elf-exp-pers-pairs syms sh2v esym p0)))
 
 ;; Collect `(pers-text-off . fn-off)` pairs for Apple ARM64 Mach-O64 shared-rt modules and runtime objects in O(S).
 (def- xa-dwo-macho-pers-pairs (syms)
@@ -1258,12 +2245,13 @@
          (ep (xa-dwo-find-macho-sym-off syms "l_xa_lib_export_eh_pers")))
     (xa-dwo-macho-exp-pers-pairs syms ep p0)))
 
-;; Find `.text` offset of ELF64 symbol named `want` in parsed `syms`, or `-1`.
-(def- xa-dwo-find-elf-sym-off (syms want)
+;; Find virtual `.text` offset of ELF64 symbol named `want` in parsed `syms` (`sh` in `sh2v`), or `-1`.
+(def- xa-dwo-find-elf-sym-off (syms sh2v want)
   (cond
     ((null syms) -1)
-    ((and (fx= (at (car syms) 3) 1) (equal (at (car syms) 0) want)) (at (car syms) 4))
-    (t (xa-dwo-find-elf-sym-off (cdr syms) want))))
+    ((and (has sh2v (at (car syms) 3)) (equal (at (car syms) 0) want))
+     (fx+ (get sh2v (at (car syms) 3)) (at (car syms) 4)))
+    (t (xa-dwo-find-elf-sym-off (cdr syms) sh2v want))))
 
 ;; Find `__text` offset of Mach-O64 symbol named `want` (with or without leading `_`) in parsed `syms`, or `-1`.
 (def- xa-dwo-find-macho-sym-off (syms want)
@@ -1272,37 +2260,50 @@
            (nm (if (and (fx> (string-length nm0) 1) (fx= (char-code-at nm0 0) 95)) (substring nm0 1 (string-length nm0)) nm0)))
       (if (and (fx= (at s 2) 1) (equal nm want)) (at s 4) (xa-dwo-find-macho-sym-off (cdr syms) want)))))
 
-;; Append compact `.eh_frame` + `.rela.eh_frame` (zero `.debug_*` sections) to an Alien ELF64 `.o` so `_Unwind_ForcedUnwind`
-;; (POSIX cancellation / C++ RAII host guards) unwinds through generated frames without `-g`, attaching `rt_lib_init_eh_personality`
-;; to `rt_lib_run_mod_init_on_tc` when both are present.
+;; Record explicit valid `(pers >= 0 . tgt >= 0)` EH personality target offsets in `m` so `"zPR"` slow trampolines
+;; (`l_xa_eh_*` / `rt_lib_*` personality entries) still receive their dedicated personality FDEs while ordinary
+;; `N_ALT_ENTRY` symbols stay merged inside their enclosing CFI range.
+(def- xa-dwo-m-add-pers-lmap (pairs m)
+  (if (null pairs) m
+    (let ((p (car pairs)))
+      (xa-dwo-m-add-pers-lmap (cdr pairs)
+        (if (and (fx>= (car p) 0) (fx>= (cdr p) 0) (not (has m (cdr p))))
+          (put m (cdr p) (list "eh"))
+          m)))))
+
+;; Append compact `.eh_frame` + `.rela.eh_frame` (zero `.debug_*` sections) to an Alien ELF64 `.o` (single-`.text` or `.text.<sym>`).
 (def xa-dwarf-obj-add-eh-only (b) (!try)
   (let* ((shoff (xa-dwo-rd b 40 8))
          (hs (xa-dwo-shdrs b shoff 0 (xa-dwo-rd b 60 2) nil))
-         (names (xa-dwo-sec-names b hs (at (nth (xa-dwo-rd b 62 2) hs) 4) nil)))
-    (if (not (xa-dwo-layout-ok-p b names))
-      b
-      (let* ((ro-d (if (equal (nth 4 names) ".rodata") 1 0))
+         (names (xa-dwo-sec-names b hs (at (nth (xa-dwo-rd b 62 2) hs) 4) nil))
+         (has-eh (fx>= (xa-dwo-find-sec-name names ".eh_frame" 0) 0))
+         (ok0 (and (not has-eh) (xa-dwo-layout-ok-p b names)))
+         (gc-p (and (not has-eh) (not ok0) (xa-dwo-gc-layout-p b hs names))))
+    (if (not (or ok0 gc-p)) b
+      (let* ((sc-r (if gc-p (xa-dwo-gc-scan-secs b hs names 0 0 nil nil (map) nil 3)
+                     (vec (xa-dwo-sec-data b (nth 1 hs)) nil nil (put (map) 1 0) 3)))
+             (text (at sc-r 0)) (vstarts (at sc-r 1)) (tshs (at sc-r 2)) (sh2v (at sc-r 3)) (la (at sc-r 4))
              (a64 (fx= (xa-dwo-rd b 18 2) 183))
-             (text (xa-dwo-sec-data b (nth 1 hs)))
-             (sh-sym (fx+ 6 ro-d))
-             (st (xa-dwo-sec-data b (nth sh-sym hs)))
-             (strs (xa-dwo-sec-data b (nth (fx+ 7 ro-d) hs)))
-             (syms (xa-dwo-syms st strs 0 nil))
-             (ks (xa-obj-elf-sort-ints (map-keys (xa-dwo-code-labels syms (map)))))
-             (cf (xa-dwo-eh-only-funcs ks (string-length text) nil))
-             (pers-pairs (xa-dwo-elf-pers-pairs syms))
-             (eh (xa-dw-eh-frame-pers text cf a64 pers-pairs))
+             (sh-sym (xa-dwo-find-sec-name names ".symtab" 0))
+             (sh-str (xa-dwo-find-sec-name names ".strtab" 0))
+             (sh-shstr (xa-dwo-find-sec-name names ".shstrtab" 0))
+             (syms (xa-dwo-syms (xa-dwo-sec-data b (nth sh-sym hs)) (xa-dwo-sec-data b (nth sh-str hs)) 0 nil))
+             (ks (xa-obj-elf-sort-ints (map-keys (xa-dwo-code-labels syms sh2v (map)))))
+             (cf (xa-dwo-eh-only-funcs ks (string-length text) (if gc-p vstarts (i64-vec-from-list (list 0))) nil))
+             (eh (xa-dw-eh-frame-pers-rel text cf a64 (xa-dwo-elf-pers-pairs syms sh2v)
+                   (xa-dwo-text-rel-map b hs sh2v (apply vec syms) a64 (map))))
              (base-secs (xa-dwo-eh-only-copy b hs names 0 nil))
              (eh-idx (xa-list-len base-secs))
              (eh-secs (list (xa-dw-sec ".eh_frame" (if a64 1 1879048193) 2 0 0 0 0 0 8 0 (at eh 0))
                             (xa-dw-sec ".rela.eh_frame" 4 64 0 0 0 sh-sym eh-idx 8 24
-                              (xa-dwo-eh-only-rela (at eh 3) nil a64)))))
-        (xa-dwo-assemble (substring b 0 64) (xa-append-fast base-secs eh-secs) ro-d)))))
+                              (xa-dwo-gc-rela (at eh 3) a64 vstarts tshs 0 la 0 nil)))))
+        (xa-dwo-assemble-at (substring b 0 64) (xa-append-fast base-secs eh-secs) sh-shstr)))))
 
 ;; Append compact Apple ARM64 `__TEXT,__eh_frame` (zero `__DWARF` sections, zero relocations) to a Mach-O 64 `MH_OBJECT`
 ;; (including leaf-promoted objects carrying `__ALIEN,__leaf`) so `_Unwind_ForcedUnwind` unwinds through generated frames
-;; without `-g`, using O(F log F) boundary sorting. Only diagnostic `--leaf-twin-{elf,manifest}` non-Mach-O outputs bypass.
-(def xa-dwarf-obj-macho-add-eh-only (b) (!try)
+;; without `-g`, using O(F log F) boundary sorting. Optional `sym-info` (`(locals . globals)`) provides bundle function
+;; starts; `xa-dwo-m-drop-intra-alts` filters intra-function `N_ALT_ENTRY` offsets on both paths.
+(def xa-dwarf-obj-macho-add-eh-only-syms (b sym-info) (!try)
   (if (or (xa-obj-leaf-twin-bytes-p b) (not (xa-dwo-m-layout-ok-p b)))
     b
     (let* ((rd (xa-dwo-m-ro-d b)) (ld (xa-dwo-m-leaf-d b)) (d (fx+ rd ld))
@@ -1322,8 +2323,20 @@
            (data (substring b data-off (fx+ data-off data-sz)))
            (strtab (substring b str-off (fx+ str-off str-sz)))
            (syms (xa-dwo-m-nlists b sym-off 0 nsyms strtab nil))
-           (ks (xa-obj-elf-sort-ints (map-keys (xa-dwo-m-symtab-lmap syms (map)))))
-           (cf (xa-dwo-eh-only-funcs ks text-sz nil))
+           (pers-pairs (xa-dwo-macho-pers-pairs syms))
+           (matoms (xa-dwo-m-atom-starts syms nil))
+           (tb (if (fx> n-trel 0) (substring b trel-off (fx+ trel-off (fx* n-trel 8))) ""))
+           (mrel (if (fx> n-trel 0) (xa-dwo-macho-text-rel-map b trel-off n-trel text (apply vec syms) 0 (map)) nil))
+           (lmap0 (if (or (vecp sym-info) (pairp sym-info))
+                    (let* ((sl (if (vecp sym-info) (at sym-info 0) (car sym-info)))
+                           (sg (if (vecp sym-info) (at sym-info 1) (cdr sym-info))))
+                      (xa-dwo-m-add-pers-lmap pers-pairs (at (xa-dwo-m-bundle-syms (append sl sg) "" "" (map) (map) nil) 0)))
+                    (xa-dwo-m-add-pers-lmap pers-pairs (xa-dwo-m-symtab-lmap syms (map)))))
+           (alt-r (xa-dwo-m-drop-intra-alts text syms matoms mrel pers-pairs lmap0))
+           (lmap (at alt-r 0))
+           (init-st-m (at alt-r 1))
+           (ks (xa-obj-elf-sort-ints (map-keys lmap)))
+           (cf (xa-dwo-m-eh-only-funcs ks text-sz matoms init-st-m nil))
            (tpad (fx- (if (fx= rd 0) data-addr ro-addr) text-sz))
            (rpad (if (fx= rd 0) 0 (fx- data-addr (fx+ ro-addr ro-sz))))
            (nsects (fx+ 4 (fx+ (if (fx= rd 0) 0 1) (if (fx= ld 0) 0 1))))
@@ -1333,9 +2346,7 @@
            (eh-addr (xa-macho-align-up (fx+ data-addr data-sz) 8))
            (eh-pad (fx- eh-addr (fx+ data-addr data-sz)))
            (eh-off (fx+ data-off2 (fx+ data-sz eh-pad)))
-           (tb (if (fx> n-trel 0) (substring b trel-off (fx+ trel-off (fx* n-trel 8))) ""))
-           (pers-pairs (xa-dwo-macho-pers-pairs syms))
-           (eh (at (xa-dw-macho-eh-frame-pers text cf eh-addr pers-pairs) 0))
+           (eh (at (xa-dw-macho-eh-frame-pers-rel text cf eh-addr pers-pairs mrel) 0))
            (eh-sz (string-length eh))
            (lf-addr (if (null leaf) (fx+ eh-addr eh-sz) (xa-macho-align-up (fx+ eh-addr eh-sz) 4)))
            (lf-pad (if (null leaf) 0 (fx- lf-addr (fx+ eh-addr eh-sz))))
@@ -1370,6 +2381,8 @@
         (list hdr text (xa-dw-zeros tpad) ro-bytes (xa-dw-zeros rpad) data (xa-dw-zeros eh-pad) eh
               (xa-dw-zeros lf-pad) (if (null leaf) "" leaf) (xa-dw-zeros rel0-pad) tb db (xa-dw-zeros sym-pad)
               (xa-macho-nlists-str-loop (nth 2 st-res) nil 0 nil) (nth 1 st-res))))))
+
+(def xa-dwarf-obj-macho-add-eh-only (b) (!try) (xa-dwarf-obj-macho-add-eh-only-syms b nil))
 
 ;; Rewrite Mach-O 64 object file `path` in place with DWARF using explicit `sym-info` (`(locals . globals)`). Returns 0.
 (def xa-dwarf-obj-macho-add-file (path dbg sym-info) (!fs !try)

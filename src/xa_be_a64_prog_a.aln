@@ -116,6 +116,18 @@
       430227734 506948616 659060556 883997877 958139571 1322822218 1537002063 1747873779
       1955562222 2024104815 2227730452 2361852424 2428436474 2756734187 3204031479 3329325298)
     nil))
+;; Return the 128-byte ARMv8.0 NEON `tbl` mask table for VP8 4x4 intra modes 2..9 in little-endian u32 order.
+(def- xa-be-a64-vp8-p4-tbl-bytes ()
+  (xa-be-a64-u32-list-bytes-loop
+    '(404166165 404166165 404166165 404166165
+      320017171 303174162 286331153 269488144
+      387323156 370480147 353637138 336794129
+      134678021 387323156 117835027 370480146
+      421009174 437852183 454695192 471538201
+      151521030 421009174 436799495 454629399
+      370480132 335811331 318968322 302125313
+      285348355 268505346 4097 0)
+    nil))
 ;; Return true when `tgt-desc` and `minos` statically guarantee optional ARMv8.0 / mandatory ARMv8.1 CRC32
 ;; (macOS, iOS simulator, or iOS with `--minos >= 17`; iOS `< 17` includes A7/A8/A9 which lack CRC32).
 (def- xa-be-a64-static-crc32-p (tgt-desc minos)
@@ -142,10 +154,12 @@
           (list '(align16) '(lbl "a64_sha256_k64") (list 'bytes (xa-be-a64-sha256-k64-bytes)))
           nil)
         (xa-append-fast
-          (xa-be-a64-rt-packed-cstr-data "a64_env_crc32" "ALIEN_A64_CRC32=")
+          (list '(align16) '(lbl "a64_vp8_p4_tbl") (list 'bytes (xa-be-a64-vp8-p4-tbl-bytes)))
           (xa-append-fast
-            (xa-be-a64-rt-packed-cstr-data "a64_env_sha2" "ALIEN_A64_SHA2=")
-            (xa-be-a64-rt-packed-cstr-data "a64_env_noshani" "ALIEN_NO_SHA_NI=")))))))
+            (xa-be-a64-rt-packed-cstr-data "a64_env_crc32" "ALIEN_A64_CRC32=")
+            (xa-append-fast
+              (xa-be-a64-rt-packed-cstr-data "a64_env_sha2" "ALIEN_A64_SHA2=")
+              (xa-be-a64-rt-packed-cstr-data "a64_env_noshani" "ALIEN_NO_SHA_NI="))))))))
 ;; Emit AArch64 hardware feature flags, SHA-256 K64 table, and Linux/Android CPU-override env prefixes for
 ;; `tgt-desc` and `minos` (`rt_has_sha_ni=1` on Apple arm64; `rt_has_sse42=1` only when static CRC32 is guaranteed).
 (def- xa-be-a64-rt-data-hw-tail (tgt-desc minos)
