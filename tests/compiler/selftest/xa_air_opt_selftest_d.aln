@@ -834,6 +834,39 @@
             (xa-air-opt-licm-st-check (fx= (xa-air-sroa-st-n m "bx_f6_lane_alias" "h.f64.box") 0) "bx-f6-lane-alias-forwarded"))
           nil)))))
 
+;; Build a synthetic `n`-block AIR-H jump chain `(blocks . blkidx)` for `> dense-cap` sparse-RPO regression testing.
+;; When `perm-p` is true, builds permuted chain `0 -> n-1 -> 1 -> ... -> n-2 (ret)` so the last block is non-ret.
+(def- xa-air-opt-st-mk-chain ((i i64) (n i64) (perm-p bool) acc (bi !map))
+  (if (fx>= i n)
+    (cons (xa-air-list-to-vec (reverse acc)) bi)
+    (let* ((nm (cat "b" (str i)))
+           (tgt (cond
+                  ((not perm-p) (if (fx< (fx+ i 1) n) (fx+ i 1) -1))
+                  ((fx= i 0) (fx- n 1))
+                  ((fx= i (fx- n 1)) 1)
+                  ((fx= i (fx- n 2)) -1)
+                  (t (fx+ i 1))))
+           (tm (if (fx>= tgt 0)
+                 (xa-air-mk-term "jump" (list (xa-air-bref (cat "b" (str tgt)) nil)) nil nil)
+                 (xa-air-mk-term "ret" (list (list 'var "x")) nil nil)))
+           (ps (if (fx= i 0) (list (list "x" "val" nil)) nil))
+           (blk (xa-air-mk-blk i nm ps (vec) tm nil)))
+      (xa-air-opt-st-mk-chain (fx+ i 1) n perm-p (cons blk acc) (put bi nm i)))))
+
+;; Regression test: `nb > dense-cap` (`32770` blocks) succeeds through `xa-air-opt-h-facts-with-rpo-mv` (which passes
+;; a `vec` `succs` to `xa-air-opt-rpo-dense`) for both straight and non-ret-last-block permuted chains,
+;; and `xa-air-opt-dp-pc-at` returns `0` (not `nil`) on sparse map miss.
+(def- xa-air-opt-st-sparse-rpo-ok () -> bool
+  (let* ((n (fx+ (xa-air-opt-dense-cap) 2))
+         (ch1 (xa-air-opt-st-mk-chain 0 n nil nil (map)))
+         (rpo1 (car (nth 2 (xa-air-opt-h-facts-with-rpo-mv (car ch1) (cdr ch1) (map)))))
+         (ch2 (xa-air-opt-st-mk-chain 0 n t nil (map)))
+         (rpo2 (car (nth 2 (xa-air-opt-h-facts-with-rpo-mv (car ch2) (cdr ch2) (map)))))
+         (pc-map-ok (and (fx= (xa-air-opt-dp-pc-at (map) 0) 0)
+                         (fx= (xa-air-opt-dp-pc-at (put (map) 1 3) 1) 3)
+                         (fx= (xa-air-opt-dp-pc-at (i64-vec-make 2 0) 0) 0))))
+    (and (fx= (xa-list-len rpo1) n) (fx= (xa-list-len rpo2) n) pc-map-ok)))
+
 ;; Soundness self-test: `h.case` arms block unsound `(kind list)` / `(range 0 0)` IPA stamping, `dp-fast-sub` keeps
 ;; fact-bearing `l.load` instructions, and `xa-air-opt-kb-mk` returns `nil` when aligned `lo` exceeds `i64_max`.
 (def xa-air-ipa2-soundness-st-p ()
@@ -911,10 +944,11 @@
          (o1res (if (null o1cm) nil (xa-air-m4b-o1-leaf-cands o1ns o1cm (put (map) "lerp_f" 0) (map) (map))))
          (o1-leaf-ok (and (not (null o1res)) (not (has (car o1res) "u_fx")) (not (has (car o1res) "bad_u"))
                           (not (has (car o1res) "bad_big")) (not (has (car o1res) "bad_cmp")) (not (has (car o1res) "bad_fcmp"))
-                          (has (car o1res) "t_fx") (has (car o1res) "lerp_f") (has (car o1res) "fx_ch"))))
+                          (has (car o1res) "t_fx") (has (car o1res) "lerp_f") (has (car o1res) "fx_ch")))
+         (sparse-rpo-ok (xa-air-opt-st-sparse-rpo-ok)))
     (and (not (null pblk)) (null pfs)
          (not (null lcal)) (null (xa-air-opt-kb-param-rng lfs))
-         dp-keep kb-ovf dp-hcase-ok o1-leaf-ok)))
+         dp-keep kb-ovf dp-hcase-ok o1-leaf-ok sparse-rpo-ok)))
 
 ;; Applies xa-air-opt-licm-fn to every function of an AIR-L module record (verification is the caller's job).
 (def xa-air-opt-licm-mod (lmod)

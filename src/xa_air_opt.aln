@@ -949,7 +949,10 @@
           ((fx<= nb (xa-air-opt-dense-cap))
            (xa-air-opt-rpo-dfs-dense 0 s0 nil (i64-vec-set (i64-vec-make nb 0) 0 1) nil blocks blkidx scan-insts-p succs))
           (t
-           (let ((sm (if (null succs) (xa-air-opt-rpo-succs blocks 1 nb blkidx scan-insts-p (put (map) 0 s0)) succs)))
+           (let ((sm (cond
+                       ((null succs) (xa-air-opt-rpo-succs blocks 1 nb blkidx scan-insts-p (put (map) 0 s0)))
+                       ((vecp succs) (xa-air-opt-pv-to-map succs 0 nb (map)))
+                       (t succs))))
              (xa-air-v-dfs-rpo-loop (list (cons 0 s0)) (put (map) 0 t) nil sm))))))))
 
 ;; Computes reachable RPO ordering and block-to-RPO-rank map from entry block 0, skipping instruction scans when no handler exists.
