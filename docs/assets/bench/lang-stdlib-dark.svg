@@ -15,9 +15,9 @@
   <rect x="16.0" y="134.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
   <rect x="16.0" y="134.0" width="76.5" height="11.0" rx="4" fill="#c084fc"/>
   <text x="16.0" y="165.0" font-size="14.5" font-weight="600" fill="#94a3b8">C (-O3) · 143 suites</text>
-  <text x="370.0" y="165.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">1.95x</text>
+  <text x="370.0" y="165.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">1.96x</text>
   <rect x="16.0" y="172.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="172.0" width="104.3" height="11.0" rx="4" fill="#94a3b8"/>
+  <rect x="16.0" y="172.0" width="104.4" height="11.0" rx="4" fill="#94a3b8"/>
   <text x="16.0" y="203.0" font-size="14.5" font-weight="600" fill="#94a3b8">Rust (-O) · 125 suites</text>
   <text x="370.0" y="203.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">2.06x</text>
   <rect x="16.0" y="210.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
