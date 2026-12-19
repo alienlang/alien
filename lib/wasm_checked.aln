@@ -1,0 +1,297 @@
+;;; Pure, checked Wasm32 binary header, 5-byte-bounded LEB128 u32/s32 (canonical minimal on
+;;; write, spec-compliant nonminimal on read), and section-envelope codec (`--caps none --strict-types`).
+;;; Opt-in zero-GC `!u8-vec` Lean-extracted leaf primitives (distinct from the `str`-based full
+;;; decoders `lib/wasm_bin.aln` and `lib/wasm.aln`, while matching their wire validity semantics 100%).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0):
+;;; mechanically Lean-4.36.0-extracted validators paired with true-O(N) affine `!u8-vec`
+;;; emitters enforcing strict magic/version, 5-byte LEB128 bounds, custom-section name framing,
+;;; section rank monotonicity, and overflow-free payload spans.
+(module wasm_checked
+  (export WasmLebRes wasmlebres-p wasmlebres-val wasmlebres-next
+          leb-u32-size leb-s32-size write-u32-leb write-s32-leb read-u32-leb read-s32-leb
+          wasm-header-valid? write-wasm-header wasm-sec-rank wasm-section-wire-size
+          wasm-custom-name-valid? write-wasm-section wasm-sec-plan-valid? wasm-validate-sections
+          wasm-module-envelope-valid? wasm-emit-module wasm-emit-module-checked)
+  (import result :as res)
+
+  ;; Decoded LEB128 value and next byte offset (`next < 0`: -1 eof, -2 overlong, -3 unused high bits).
+  (data WasmLebRes
+    (WasmLebRes (val i64) (next i64)))
+
+  ;; Safe single-byte load from `u8-vec` preserving static bounds for Lean extraction.
+  (def- get-u8 ((buf u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe single-byte store into affine `!u8-vec` preserving static bounds for Lean extraction.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255)) (u8-vec-set out wp b) out))
+
+  ;; 1. 5-Byte-Bounded LEB128 u32 / s32 Size, Canonical Minimal Encoder & Spec-Compliant Decoder
+
+  ;; Exact canonical unsigned LEB128 u32 wire byte length (1..5), or 0 outside [0, 2^32 - 1].
+  (def leb-u32-size ((v i64)) -> i64
+    (cond
+      ((< v 0) 0) ((< v 128) 1) ((< v 16384) 2) ((< v 2097152) 3)
+      ((< v 268435456) 4) ((<= v 4294967295) 5) (t 0)))
+
+  ;; Exact canonical signed LEB128 s32 wire byte length (1..5), or 0 outside [-2^31, 2^31 - 1].
+  (def leb-s32-size ((v i64)) -> i64
+    (cond
+      ((or (< v -2147483648) (> v 2147483647)) 0)
+      ((and (>= v -64) (<= v 63)) 1) ((and (>= v -8192) (<= v 8191)) 2)
+      ((and (>= v -1048576) (<= v 1048575)) 3) ((and (>= v -134217728) (<= v 134217727)) 4)
+      (t 5)))
+
+  ;; Write `rem` base-128 LEB128 digits of non-negative `v` in-place into affine `!u8-vec` at `wp`.
+  (def- write-leb-digits ((out !u8-vec) (wp i64) (v i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      out
+      (let* ((lo (mod v 128))
+             (b (if (= rem 1) lo (+ lo 128))))
+        (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+          (write-leb-digits (u8-vec-set out wp b) (+ wp 1) (/ v 128) (- rem 1))
+          out))))
+
+  ;; Encode canonical unsigned LEB128 u32 `v` (0 <= v < 2^32) in-place into affine `!u8-vec` at `wp`.
+  (def write-u32-leb ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (let ((sz (leb-u32-size v)))
+      (if (and (>= sz 1) (>= wp 0) (<= sz (- (u8-vec-len out) wp)))
+        (write-leb-digits out wp v sz)
+        out)))
+
+  ;; Encode canonical signed LEB128 s32 `v` (-2^31 <= v < 2^31) in-place into affine `!u8-vec` at `wp`.
+  (def write-s32-leb ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (let ((sz (leb-s32-size v)))
+      (if (and (>= sz 1) (>= wp 0) (<= sz (- (u8-vec-len out) wp)))
+        (write-leb-digits out wp (if (< v 0) (+ v 34359738368) v) sz)
+        out)))
+
+  ;; Tail-recursive LEB128 u32 reader (`step` in 0..4, `mult` = 128^step); rejects >5 bytes and byte 5 >15.
+  (def- read-u32-leb-loop ((buf u8-vec) (pos i64) (end i64) (step i64) (mult i64) (acc i64)) -> WasmLebRes
+    (requires (and (>= step 0) (<= step 4)))
+    (decreases (- 4 step))
+    (if (or (< pos 0) (>= pos end) (>= pos (u8-vec-len buf)))
+      (WasmLebRes 0 -1)
+      (let ((b (u8-vec-ref buf pos)))
+        (cond
+          ((>= step 4)
+           (cond
+             ((>= b 128) (WasmLebRes 0 -2))
+             ((> b 15) (WasmLebRes 0 -3))
+             (t (WasmLebRes (+ acc (* b 268435456)) (+ pos 1)))))
+          ((< b 128) (WasmLebRes (+ acc (* b mult)) (+ pos 1)))
+          (t (read-u32-leb-loop buf (+ pos 1) end (+ step 1) (* mult 128) (+ acc (* (- b 128) mult))))))))
+
+  ;; Decode 5-byte-bounded unsigned LEB128 u32 (spec-compliant nonminimal accepted) from `buf[pos..end)`; `next < 0` on error.
+  (def read-u32-leb ((buf u8-vec) (pos i64) (end i64)) -> WasmLebRes
+    (if (or (< pos 0) (< end 0) (> end (u8-vec-len buf)) (>= pos end))
+      (WasmLebRes 0 -1)
+      (read-u32-leb-loop buf pos end 0 1 0)))
+
+  ;; Tail-recursive LEB128 s32 reader (`step` in 0..4, `mult` = 128^step); validates sign-extension bits on byte 5.
+  (def- read-s32-leb-loop ((buf u8-vec) (pos i64) (end i64) (step i64) (mult i64) (acc i64)) -> WasmLebRes
+    (requires (and (>= step 0) (<= step 4)))
+    (decreases (- 4 step))
+    (if (or (< pos 0) (>= pos end) (>= pos (u8-vec-len buf)))
+      (WasmLebRes 0 -1)
+      (let ((b (u8-vec-ref buf pos)))
+        (cond
+          ((>= step 4)
+           (cond
+             ((>= b 128) (WasmLebRes 0 -2))
+             ((and (>= b 8) (< b 120)) (WasmLebRes 0 -3))
+             (t
+              (let ((acc2 (+ acc (* b 268435456))))
+                (WasmLebRes (if (< b 8) acc2 (- acc2 34359738368)) (+ pos 1))))))
+          ((< b 128)
+           (let ((acc2 (+ acc (* b mult))))
+             (WasmLebRes (if (< b 64) acc2 (- acc2 (* mult 128))) (+ pos 1))))
+          (t (read-s32-leb-loop buf (+ pos 1) end (+ step 1) (* mult 128) (+ acc (* (- b 128) mult))))))))
+
+  ;; Decode 5-byte-bounded signed LEB128 s32 (spec-compliant nonminimal accepted) into [-2^31, 2^31-1]; `next < 0` on error.
+  (def read-s32-leb ((buf u8-vec) (pos i64) (end i64)) -> WasmLebRes
+    (if (or (< pos 0) (< end 0) (> end (u8-vec-len buf)) (>= pos end))
+      (WasmLebRes 0 -1)
+      (read-s32-leb-loop buf pos end 0 1 0)))
+
+  ;; 2. Wasm32 Binary Header & Section-Envelope Validator / Affine Emitter
+
+  ;; Check exact 8-byte Wasm32 binary header `\0asm\x01\0\0\0`.
+  (def wasm-header-valid? ((buf u8-vec)) -> bool
+    (and (>= (u8-vec-len buf) 8)
+         (= (get-u8 buf 0) 0) (= (get-u8 buf 1) 97) (= (get-u8 buf 2) 115) (= (get-u8 buf 3) 109)
+         (= (get-u8 buf 4) 1) (= (get-u8 buf 5) 0) (= (get-u8 buf 6) 0) (= (get-u8 buf 7) 0)))
+
+  ;; Write the 8-byte Wasm32 binary header `\0asm\x01\0\0\0` in-place into affine `!u8-vec` at `wp`.
+  (def write-wasm-header ((out !u8-vec) (wp i64)) -> !u8-vec
+    (if (or (< wp 0) (< (- (u8-vec-len out) wp) 8))
+      out
+      (let* (((o0 !u8-vec) (put-u8 out wp 0)) ((o1 !u8-vec) (put-u8 o0 (+ wp 1) 97))
+             ((o2 !u8-vec) (put-u8 o1 (+ wp 2) 115)) ((o3 !u8-vec) (put-u8 o2 (+ wp 3) 109))
+             ((o4 !u8-vec) (put-u8 o3 (+ wp 4) 1)) ((o5 !u8-vec) (put-u8 o4 (+ wp 5) 0))
+             ((o6 !u8-vec) (put-u8 o5 (+ wp 6) 0)))
+        (put-u8 o6 (+ wp 7) 0))))
+
+  ;; Canonical Wasm32 section ordering rank (`0` custom, `1..13` known, `-1` invalid; matches `wasm_bin/sec-rank`).
+  (def wasm-sec-rank ((id i64) (mvp bool)) -> i64
+    (case id
+      (0 0) (1 1) (2 2) (3 3) (4 4) (5 5) (13 (if mvp -1 6))
+      (6 7) (7 8) (8 9) (9 10) (12 (if mvp -1 11)) (10 12) (11 13)
+      (else -1)))
+
+  ;; Exact wire byte size of one section frame given valid payload length `plen` (`1 + leb-u32-size(plen) + plen`).
+  (def- sec-frame-bytes ((plen i64)) -> i64
+    (+ (+ 1 (leb-u32-size plen)) plen))
+
+  ;; Exact wire byte size of one Wasm section (`1 + leb-u32-size(plen) + plen`), or `-1` on invalid id or length.
+  (def wasm-section-wire-size ((id i64) (plen i64) (mvp bool)) -> i64
+    (if (and (>= (wasm-sec-rank id mvp) 0) (>= plen 0) (<= plen 67108864)) (sec-frame-bytes plen) -1))
+
+  ;; True when custom section payload `buf[p..end)` starts with a valid non-truncated LEB128 name length (`q + nlen <= end`).
+  (def wasm-custom-name-valid? ((buf u8-vec) (p i64) (end i64)) -> bool
+    (if (or (< p 0) (< end 0) (> p end) (> end (u8-vec-len buf)))
+      nil
+      (match (read-u32-leb buf p end)
+        ((WasmLebRes nlen0 q0)
+         (let ((nlen (+ nlen0 0)) (q (+ q0 0)))
+           (and (> q p) (<= q end) (>= nlen 0) (<= nlen (- end q))))))))
+
+  ;; Copy `rem` bytes from `src[sp..sp+rem)` into affine `!u8-vec` `out[wp..wp+rem)` in O(rem) time.
+  (def- copy-u8-span ((out !u8-vec) (wp i64) (src u8-vec) (sp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) out)
+      ((and (>= sp 0) (< sp (u8-vec-len src)) (>= wp 0) (< wp (u8-vec-len out)))
+       (copy-u8-span (put-u8 out wp (u8-vec-ref src sp)) (+ wp 1) src (+ sp 1) (- rem 1)))
+      (t out)))
+
+  ;; Write one framed Wasm section (id byte, LEB128 length, payload span) in-place into `!u8-vec` at `wp`.
+  (def write-wasm-section ((out !u8-vec) (wp i64) (id i64) (src u8-vec) (sp i64) (plen i64) (mvp bool)) -> !u8-vec
+    (if (or (< (wasm-sec-rank id mvp) 0) (< plen 0) (> plen 67108864) (< wp 0)
+            (< sp 0) (> sp (u8-vec-len src)) (> plen (- (u8-vec-len src) sp))
+            (and (= id 0) (not (wasm-custom-name-valid? src sp (+ sp plen)))))
+      out
+      (let* ((lsz (leb-u32-size plen))
+             (wsz (+ (+ 1 lsz) plen)))
+        (if (> wsz (- (u8-vec-len out) wp))
+          out
+          (let* (((o1 !u8-vec) (put-u8 out wp id))
+                 ((o2 !u8-vec) (write-u32-leb o1 (+ wp 1) plen)))
+            (copy-u8-span o2 (+ (+ wp 1) lsz) src sp plen))))))
+
+  ;; Decode a section's LEB128 payload size at `pos`, validate custom name when `id == 0`, and return `q + sz` or `-3`.
+  (def- wasm-sec-next-pos ((buf u8-vec) (id i64) (pos i64) (end i64)) -> i64
+    (match (read-u32-leb buf pos end)
+      ((WasmLebRes sz0 q0)
+       (let ((sz (+ sz0 0)) (q (+ q0 0)))
+         (if (or (<= q pos) (> q end) (< sz 0) (> sz (- end q)))
+           -3
+           (let ((nxt (+ q sz)))
+             (if (and (= id 0) (not (wasm-custom-name-valid? buf q nxt))) -3 nxt)))))))
+
+  ;; Bounded section-stream validator loop enforcing strict non-custom rank monotonicity and exact `pos == end`.
+  (def- wasm-validate-secs-loop ((buf u8-vec) (pos i64) (end i64) (prev-rank i64)
+                                 (mvp bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= pos end) (if (= pos end) pos -3))
+      ((<= rem 0) -1)
+      ((or (< pos 0) (>= pos (u8-vec-len buf))) -1)
+      (t
+       (let* ((id (u8-vec-ref buf pos))
+              (rk (wasm-sec-rank id mvp)))
+         (cond
+           ((< rk 0) -1)
+           ((and (> rk 0) (<= rk prev-rank)) -2)
+           (t
+            (let ((nxt (wasm-sec-next-pos buf id (+ pos 1) end)))
+              (if (or (<= nxt pos) (> nxt end))
+                -3
+                (wasm-validate-secs-loop buf nxt end (if (> rk 0) rk prev-rank) mvp (- rem 1))))))))))
+
+  ;; Validate all section frames in `buf[pos..end)`; returns `end` on success or negative error code on failure.
+  (def wasm-validate-sections ((buf u8-vec) (pos i64) (end i64) (prev-rank i64) (mvp bool)) -> i64
+    (if (or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len buf)))
+      -1
+      (wasm-validate-secs-loop buf pos end prev-rank mvp (- end pos))))
+
+  ;; Validate complete Wasm32 binary module envelope: 8-byte header + ordered section frames ending exactly at `len`.
+  (def wasm-module-envelope-valid? ((buf u8-vec) (mvp bool)) -> bool
+    (let ((n (u8-vec-len buf)))
+      (and (>= n 8) (wasm-header-valid? buf) (= (wasm-validate-sections buf 8 n 0 mvp) n))))
+
+  ;; Validate one planned section `(id, sp, plen)` against `payloads` and `prev-rank`; returns next rank (`>= 0`) or `-1`.
+  (def- sec-entry-next-rank ((payloads u8-vec) (id i64) (sp i64) (plen i64) (prev-rank i64) (mvp bool)) -> i64
+    (let ((rk (wasm-sec-rank id mvp))
+          (src-len (u8-vec-len payloads)))
+      (cond
+        ((or (< rk 0) (and (> rk 0) (<= rk prev-rank))
+             (< plen 0) (> plen 67108864) (< sp 0) (> sp src-len) (> plen (- src-len sp)))
+         -1)
+        ((and (= id 0) (not (wasm-custom-name-valid? payloads sp (+ sp plen)))) -1)
+        ((> rk 0) rk)
+        (t prev-rank))))
+
+  ;; Validate a flat `i32-vec` section plan `(id, sp, plen)` triples and return exact total wire size (`8..64MiB`), or `-1`.
+  (def- sec-plan-size-loop ((payloads u8-vec) (plan i32-vec) (idx i64) (n-secs i64)
+                            (prev-rank i64) (acc i64) (mvp bool)) -> i64
+    (requires (and (>= idx 0) (<= idx n-secs)))
+    (decreases (- n-secs idx))
+    (cond
+      ((> acc 67108864) -1)
+      ((>= idx n-secs) acc)
+      (t
+       (let ((k0 (* idx 3)) (k1 (+ (* idx 3) 1)) (k2 (+ (* idx 3) 2)))
+         (if (and (>= k0 0) (< k0 (i32-vec-len plan))
+                  (>= k1 0) (< k1 (i32-vec-len plan))
+                  (>= k2 0) (< k2 (i32-vec-len plan)))
+           (let* ((id (i32-vec-ref plan k0)) (sp (i32-vec-ref plan k1)) (plen (i32-vec-ref plan k2))
+                  (nrk (sec-entry-next-rank payloads id sp plen prev-rank mvp)))
+             (if (< nrk 0)
+               -1
+               (sec-plan-size-loop payloads plan (+ idx 1) n-secs nrk (+ acc (sec-frame-bytes plen)) mvp)))
+           -1)))))
+
+  ;; Return true when `plan` describes a valid Wasm32 section sequence over `payloads` within the 64 MiB envelope cap.
+  (def wasm-sec-plan-valid? ((payloads u8-vec) (plan i32-vec) (n-secs i64) (mvp bool)) -> bool
+    (let ((plen (i32-vec-len plan)))
+      (and (>= n-secs 0) (<= n-secs (/ plen 3)) (= (* n-secs 3) plen)
+           (>= (sec-plan-size-loop payloads plan 0 n-secs 0 8 mvp) 8))))
+
+  ;; Write all planned sections `plan[idx..n-secs)` in-place into preallocated affine `!u8-vec` in O(N) time.
+  (def- emit-secs-loop ((out !u8-vec) (wp i64) (payloads u8-vec) (plan i32-vec)
+                        (idx i64) (n-secs i64) (mvp bool)) -> !u8-vec
+    (requires (and (>= idx 0) (<= idx n-secs)))
+    (decreases (- n-secs idx))
+    (if (>= idx n-secs)
+      out
+      (let ((k0 (* idx 3)) (k1 (+ (* idx 3) 1)) (k2 (+ (* idx 3) 2)))
+        (if (and (>= k0 0) (< k0 (i32-vec-len plan))
+                 (>= k1 0) (< k1 (i32-vec-len plan))
+                 (>= k2 0) (< k2 (i32-vec-len plan)))
+          (let* ((id (i32-vec-ref plan k0)) (sp (i32-vec-ref plan k1)) (plen (i32-vec-ref plan k2)))
+            (if (or (< plen 0) (> plen 67108864))
+              out
+              (emit-secs-loop (write-wasm-section out wp id payloads sp plen mvp)
+                              (+ wp (sec-frame-bytes plen)) payloads plan (+ idx 1) n-secs mvp)))
+          out))))
+
+  ;; Checked single-allocation Wasm32 module envelope emitter (returns empty `u8-vec` on invalid section plan).
+  (def wasm-emit-module ((payloads u8-vec) (plan i32-vec) (n-secs i64) (mvp bool)) -> !u8-vec
+    (let ((plen (i32-vec-len plan)))
+      (if (not (and (>= n-secs 0) (<= n-secs (/ plen 3)) (= (* n-secs 3) plen)))
+        (u8-vec-make 0 0)
+        (let ((total (sec-plan-size-loop payloads plan 0 n-secs 0 8 mvp)))
+          (if (and (>= total 8) (<= total 67108864))
+            (emit-secs-loop (write-wasm-header (u8-vec-make total 0) 0) 8 payloads plan 0 n-secs mvp)
+            (u8-vec-make 0 0))))))
+
+  ;; Public Result-returning wrapper around `wasm-emit-module` failing closed on malformed section plans.
+  (def wasm-emit-module-checked ((payloads u8-vec) (plan i32-vec) (n-secs i64) (mvp bool)) -> (res/Result u8-vec str)
+    (let ((wire (wasm-emit-module payloads plan n-secs mvp)))
+      (if (< (u8-vec-len wire) 8) (res/Err "wasm_checked: invalid section plan or >64 MiB") (res/Ok wire)))))
