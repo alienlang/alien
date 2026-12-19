@@ -23,13 +23,16 @@
   ;; Inline reflected half-open uniform (1 - u, u in [0, 1)) from 60 output bits (exact multiply by 2^-53).
   (defmacro bits-unif-m (b) `(f64- 1.0 (f64* (f64 (fxshr ,b 7)) 1.1102230246251565e-16)))
 
-  ;; True when every lane of v[i..n) is finite (step-1 counted loop -> BCE threshold n >= 2 hits on n = 16).
+  ;; Unboxes the f64 log-density car of a target return pair directly into XMM0 without heap boxing.
+  (def- pair-lp ((y (pair f64 f64-vec))) -> f64 (car y))
+
+  ;; True when every lane of v[i..n) is finite (compact step-1 fallback; fin-fast? uses f64-vec-sum).
   (def- fin-vec? ((v &f64-vec) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
       (let ((x (f64-vec-ref v i)))
         (if (f64= (f64- x x) 0.0) (fin-vec? v (fx+ i 1) n) nil))))
 
-  ;; Fast AVX2 finiteness check: a finite sum proves all lanes finite; overflow falls back to exact fin-vec?.
+  ;; Fast AVX finiteness check: a finite sum proves all lanes finite; overflow falls back to exact fin-vec?.
   (def- fin-fast? ((v &f64-vec) (n i64)) -> bool
     (or (fin? (f64-vec-sum v)) (fin-vec? v 0 n)))
 
@@ -112,17 +115,12 @@
       (scales! (f64-vec-set sd i (exp-scale-k (f64-vec-ref x diag))) x full (fx+ i 1) n
         (fx+ diag (if full (fx+ i 2) 1)))))
 
-  ;; Advances SplitMix64 state (h, l) by steps words via native u64 multiply-add.
-  (def- advance-rng ((h i64) (l i64) (steps i64)) -> (values i64 i64)
-    (let ((z (u64+ (u64-or (u64-shl h 32) l) (u64* (u64 steps) 11400714819323198485))))
-      (values (u64-fix (u64-shr z 32)) (u64-fix (u64-and z 4294967295)))))
-
   ;; Computes mean-field reparameterization offsets vc[i] = sd[i] * eps[i] (disjoint -> 256-bit AVX2 + __pwf).
   (def- mf-offsets! ((vc !f64-vec) (sd &f64-vec) (eps &f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) vc
       (mf-offsets! (f64-vec-set vc i (f64* (f64-vec-ref sd i) (f64-vec-ref eps i))) sd eps (fx+ i 1) n)))
 
-  ;; Step-1 __pwf Cholesky row dot + write into vc[i] (mutates vc param-0 -> BOTH chol-row-write! AND chol-rows! become 100% __pwf, 0 rt_x64_wr_slow!).
+  ;; Step-1 __pwf AVX2 Cholesky row dot + write into vc[i] (disjoint -> 256-bit AVX2!).
   (def- chol-row-write! ((vc !f64-vec) (x &f64-vec) (eps &f64-vec) (rbase i64) (j i64) (i i64) (acc f64)) -> !f64-vec
     (if (fx>= j i) (f64-vec-set vc i acc)
       (chol-row-write! vc x eps rbase (fx+ j 1) i
@@ -252,16 +250,21 @@
              (let (((out AdviFit) (vec mu (dev-from-cov! (f64-vec-make n 0.0) cov n 0) cov hist))) (r/Ok out)))))
         (let (((out AdviFit) (vec mu sd1 (f64-vec-make 0 0.0) hist))) (r/Ok out)))))
 
-  ;; Evaluates one reparameterized ADVI draw (z = mu + sign * vc) and validates target output.
+  ;; Evaluates one reparameterized ADVI draw without allocating Result::Ok (+Inf = bad draw, NaN = bad target).
   (def- eval-draw ((target b/GaussianTarget) (x &f64-vec) (vc &f64-vec)
-                   (n i64) (sign f64)) -> (r/Result (pair f64 f64-vec) str)
+                   (n i64) (sign f64)) -> (pair f64 f64-vec)
     (let ((z (reparam-rows! (f64-vec-make n 0.0) x vc sign 0 n)))
-      (if (not (fin-fast? z n)) (r/Err "advi: nonfinite reparameterized draw")
-        (let* ((y (target z)) (lp (car y)) (g (cdr y)))
-          (if (and (fin? lp) (fx= (f64-vec-len g) n) (fin-fast? g n)) (r/Ok y)
-            (r/Err "advi: nonfinite target or invalid gradient"))))))
+      (if (not (fin-fast? z n)) (cons (f64/ 1.0 0.0) z)
+        (let* ((y (target z)) (lp (pair-lp y)) (g (cdr y)))
+          (if (and (fin? lp) (fx= (f64-vec-len g) n) (fin-fast? g n)) y
+            (cons (f64/ 0.0 0.0) z))))))
 
-  ;; Single self-tail-recursive optimizer and fused antithetic-pair Monte Carlo loop over disjoint !f64-vec buffers.
+  ;; Maps a nonfinite eval-draw sentinel (+Inf or NaN) to its exact contract error message.
+  (def- draw-err ((lp f64)) -> (r/Result AdviFit str)
+    (if (f64= lp lp) (r/Err "advi: nonfinite reparameterized draw")
+      (r/Err "advi: nonfinite target or invalid gradient")))
+
+  ;; Single self-tail-recursive optimizer and fused antithetic-pair Monte Carlo loop (zero Result::Ok boxing!).
   (def- optimize-loop! ((target b/GaussianTarget) (l Layout)
                         (x !f64-vec) (m1 !f64-vec) (m2 !f64-vec) (grad !f64-vec)
                         (sd !f64-vec) (eps !f64-vec) (vc !f64-vec) (hist !f64-vec)
@@ -295,29 +298,33 @@
                           ((g2 !f64-vec) (zero-vec! g1 0 p)))
                      (optimize-loop! target l xb m1a m2a g2 sd1 eps vc h1 rh rl nxt steps 0 samples weight 0.0 c1 c2)))))))))
       (t
-       (let* ((n (layout-n l)) (full (layout-full l))
+       (let* ((n (layout-n l))
+              (full (layout-full l))
               ((eps1 !f64-vec) (b/normal-fill-into! eps rh rl n))
-              ((vc1 !f64-vec) (if full (chol-rows! vc x sd eps1 0) (mf-offsets! vc sd eps1 0 n))))
-         (bind ((rh2 i64) (rl2 i64)) (advance-rng rh rl (fxshl n 1))
-           (match (eval-draw target x vc1 n 1.0)
-             ((r/Err msg) (r/Err msg))
-             ((r/Ok yp)
-              (if (fx< (fx+ sample 1) samples)
-                (match (eval-draw target x vc1 n -1.0)
-                  ((r/Err msg) (r/Err msg))
-                  ((r/Ok ym)
-                   (let (((g1 !f64-vec) (if full
-                                          (grad-pair-rows! grad (cdr yp) (cdr ym) sd eps1 0 weight)
-                                          (grad-pair-mf! grad (cdr yp) (cdr ym) sd eps1 0 n weight))))
-                     (optimize-loop! target l x m1 m2 g1 sd eps1 vc1 hist rh2 rl2 step steps
-                       (fx+ sample 2) samples weight
-                       (f64+ (f64+ elbo (f64* weight (car yp))) (f64* weight (car ym))) b1 b2))))
-                (let* ((z0 (f64-vec-make n 0.0))
-                       ((g1 !f64-vec) (if full
-                                        (grad-pair-rows! grad (cdr yp) z0 sd eps1 0 weight)
-                                        (grad-pair-mf! grad (cdr yp) z0 sd eps1 0 n weight))))
+              ((vc1 !f64-vec) (if full (chol-rows! vc x sd eps1 0) (mf-offsets! vc sd eps1 0 n)))
+              (zr (u64+ (u64-or (u64-shl rh 32) rl) (u64* (u64 (fxshl n 1)) 11400714819323198485)))
+              (rh2 (u64-fix (u64-shr zr 32)))
+              (rl2 (u64-fix (u64-and zr 4294967295)))
+              (yp (eval-draw target x vc1 n 1.0))
+              (lpp (pair-lp yp)))
+         (cond
+           ((not (fin? lpp)) (draw-err lpp))
+           ((fx< (fx+ sample 1) samples)
+            (let* ((ym (eval-draw target x vc1 n -1.0)) (lpm (pair-lp ym)))
+              (if (not (fin? lpm)) (draw-err lpm)
+                (let (((g1 !f64-vec) (if full
+                                       (grad-pair-rows! grad (cdr yp) (cdr ym) sd eps1 0 weight)
+                                       (grad-pair-mf! grad (cdr yp) (cdr ym) sd eps1 0 n weight))))
                   (optimize-loop! target l x m1 m2 g1 sd eps1 vc1 hist rh2 rl2 step steps
-                    (fx+ sample 1) samples weight (f64+ elbo (f64* weight (car yp))) b1 b2))))))))))
+                    (fx+ sample 2) samples weight
+                    (f64+ (f64+ elbo (f64* weight lpp)) (f64* weight lpm)) b1 b2)))))
+           (t
+            (let* ((z0 (f64-vec-make n 0.0))
+                   ((g1 !f64-vec) (if full
+                                    (grad-pair-rows! grad (cdr yp) z0 sd eps1 0 weight)
+                                    (grad-pair-mf! grad (cdr yp) z0 sd eps1 0 n weight))))
+              (optimize-loop! target l x m1 m2 g1 sd eps1 vc1 hist rh2 rl2 step steps
+                (fx+ sample 1) samples weight (f64+ elbo (f64* weight lpp)) b1 b2))))))))
 
   ;; Completes all shape, work and input checks before creating the disjoint optimizer workspace.
   (def- (fit a c) ((target b/GaussianTarget) (mu f64-vec) (opts a) (seed int) (limits c) (full bool)) -> (r/Result AdviFit str)
