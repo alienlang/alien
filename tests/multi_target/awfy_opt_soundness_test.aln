@@ -158,6 +158,58 @@
                         (fx>= (string-find (at r-lh1c 1) "288230379542081989" 0) 0)))))
     (and ok-h1 ok-h2 ok-m1 ok-nh1 ok-nm1 ok-nl1 ok-lh1)))
 
+;; Verify Neon-R1476 Pass 1 & Pass 2 MIR guards (self-rec dead-all, numeric local addr-take, upper-YMM clobber & vzeroupper, post-ret stop).
+(def- aos-check-neon-r1476-mir-guards () -> bool (!io !exec !try)
+  (let* ((r-na15 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv" "--args"
+                                    "(user ((0 \"xfn_f\") (15 0 77) (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"e\" 88) (0 77) (86 0 1) (105) (21) (0 88) (21)))") ""))
+         (r-na47 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv" "--args"
+                                    "(user ((0 \"xfn_f\") (47 77) (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"e\" 88) (0 77) (86 0 1) (105) (21) (0 88) (21)))") ""))
+         (r-ymm (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv" "--args"
+                                   "(user ((0 \"xfn_ymm\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"e\" 2) (0 1) (106 3 7 0) (95 3 6 0) (107 7 0 3) (105) (21) (0 2) (21)))") ""))
+         (r-vzu (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv" "--args"
+                                   "(user ((0 \"xfn_vzu\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"e\" 3) (0 1) (106 3 7 0) (105) (86 0 1) (7 2) (0 2) (107 7 0 3) (105) (21) (0 3) (21)))") ""))
+         (r-pret (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-p1-avx-blk" "--args"
+                                    "(((86 0 1) (105) (21) (95 0 7 0)) 0 0 () 0 #(() () ()) nil)") ""))
+         (r-srf (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-stream-build-fenv" "--args"
+                                   "(user1 ((0 \"xfn_rec\") (2 7 7 15) (10 7 7) (5 \"e\" 1) (9 \"xfn_rec\") (21) (0 1) (4 0 56) (21)))") ""))
+         (ok-na (aos-check "AVX Neon-R1476: numeric local addr-take (15 0 77) & (47 77) reject promotion"
+                  (and (= (at r-na15 0) 0) (= (at r-na47 0) 0)
+                       (equal (aos-line1 (at r-na15 1)) "#(user nil \"xfn_f\" nil nil)")
+                       (equal (aos-line1 (at r-na47 1)) "#(user nil \"xfn_f\" nil nil)"))))
+         (ok-ymm (aos-check "AVX Neon-R1476: live upper YMM3 across SSE2 write rejects promotion; interior vzeroupper kept when YMM3 live; p1 stops at ret"
+                   (and (= (at r-ymm 0) 0) (= (at r-vzu 0) 0) (= (at r-pret 0) 0)
+                        (equal (aos-line1 (at r-ymm 1)) "#(user nil \"xfn_ymm\" nil nil)")
+                        (fx>= (string-find (aos-line1 (at r-vzu 1)) "#(#<map:1> #<map:2> #<map:0>)" 0) 0)
+                        (fx>= (string-find (aos-line1 (at r-pret 1)) "(((21) (95 0 7 0))" 0) 0))))
+         (ok-srf (aos-check "Pass 1 Neon-R1476: self-rec (9 elbl) preserves entry block in dead-all (2049, rdi live)"
+                   (and (= (at r-srf 0) 0)
+                        (fx>= (string-find (aos-line1 (at r-srf 1)) "#(#<map:2> 2049 " 0) 0)))))
+    (and ok-na ok-ymm ok-srf)))
+
+;; Verify Pass 3A/3B AIR-L soundness guards (narrow i8 wraparound, 2^60-1 disp overflow, Wasm32 2^29 idx bound, ord acq barrier)
+;; plus positive controls ensuring valid `i64` BCE & bounded disjoint forwarding still fire.
+(def- aos-check-air-p3-guards () -> bool (!io !exec !try)
+  (let* ((s-pb "(air-module p3b (func f ((ln i64)) -> (i64) (attrs loop-opt) (block b0 ((ln i64)) (= (c1 b1) (l.ult (i 260) ln)) (br c1 b1 b2)) (block b1 () (= (c2 b1) (l.ult (i 100) ln)) (br c2 b3 b2)) (block b3 () (ret (i 1))) (block b2 () (ret (i 0)))))")
+         (s-i8 "(air-module p3i8 (func f ((ln i8)) -> (i64) (attrs loop-opt) (block b0 ((ln i8)) (= (c1 b1) (l.ult (i 260) ln)) (br c1 b1 b2)) (block b1 () (= (c2 b1) (l.ult (i 100) ln)) (br c2 b3 b2)) (block b3 () (ret (i 1))) (block b2 () (ret (i 0)))))")
+         (s-pf "(air-module p3f (func f ((p ptr) (idx i64) (v i64)) -> (i64) (attrs loop-opt) (block b0 ((p ptr) (idx i64) (v i64)) (= (c b1) (l.ult idx (i 1024))) (br c b1 b2)) (block b1 () (= (a i64) (l.load (type i64) p (i 0))) (l.storex (type i64) p idx (i 8) (i 8) v) (= (b i64) (l.load (type i64) p (i 0))) (= (r i64) (l.add a b)) (ret r)) (block b2 () (ret (i 0)))))")
+         (s-ov "(air-module p3ov (func f ((p ptr) (v i64) (idx i64)) -> (i64) (attrs loop-opt) (block b0 ((p ptr) (v i64) (idx i64)) (= (x i64) (l.loadx (type i64) p idx (i 8) (i 0))) (= (a i64) (l.load (type i64) p (i 1152921504606846975))) (l.store (type i64) p (i 1152921504606846975) v) (= (b i64) (l.load (type i64) p (i 1152921504606846975))) (= (r i64) (l.add a b)) (= (r2 i64) (l.add r x)) (jump (b1 r2))) (block b1 ((out i64)) (ret out))))")
+         (s-w32 "(air-module p3w32 (func f ((p ptr) (idx i64) (v i64)) -> (i64) (attrs loop-opt) (block b0 ((p ptr) (idx i64) (v i64)) (= (c b1) (l.ult idx (i 536870912))) (br c b1 b2)) (block b1 () (= (a i64) (l.load (type i64) p (i 0))) (l.storex (type i64) p idx (i 8) (i 8) v) (= (b i64) (l.load (type i64) p (i 0))) (= (r i64) (l.add a b)) (ret r)) (block b2 () (ret (i 0)))))")
+         (s-acq "(air-module p3acq (func f ((p ptr) (idx i64)) -> (i64) (attrs loop-opt) (block b0 ((p ptr) (idx i64)) (= (x i64) (l.loadx (type i64) p idx (i 8) (i 0))) (= (a i64) (l.load (type i64) p (i 0))) (= (q i64) (l.load (type i64) p (i 8)) (ord acq)) (= (b i64) (l.load (type i64) p (i 0))) (= (r0 i64) (l.add a b)) (= (r1 i64) (l.add r0 q)) (= (r2 i64) (l.add r1 x)) (jump (b1 r2))) (block b1 ((out i64)) (ret out))))")
+         (r-pb (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-air-dom-stride-bce-text" "--args" (cat "(\"" s-pb "\")")) ""))
+         (r-i8 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-air-dom-stride-bce-text" "--args" (cat "(\"" s-i8 "\")")) ""))
+         (r-pf (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-air-dom-load-fwd-text" "--args" (cat "(\"" s-pf "\")")) ""))
+         (r-ov (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-air-dom-load-fwd-text" "--args" (cat "(\"" s-ov "\")")) ""))
+         (r-w32 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-air-dom-load-fwd-text" "--args" (cat "(\"" s-w32 "\")")) ""))
+         (r-acq (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-air-dom-load-fwd-text" "--args" (cat "(\"" s-acq "\")")) "")))
+    (aos-check "Pass 3 Neon-R1476: i8 BCE wraparound, 2^60-1 disp overflow, Wasm32 2^29 idx bound & (ord acq) barrier stay sound (+ positive controls)"
+      (and (= (at r-pb 0) 0) (= (at r-i8 0) 0) (= (at r-pf 0) 0) (= (at r-ov 0) 0) (= (at r-w32 0) 0) (= (at r-acq 0) 0)
+           (fx>= (string-find (at r-pb 1) "(l.eq (i 0) (i 0))" 0) 0)
+           (fx>= (string-find (at r-i8 1) "(l.ult (i 100) ln)" 0) 0)
+           (fx< (string-find (at r-pf 1) "(= (b i64) (l.load" 0) 0)
+           (fx>= (string-find (at r-ov 1) "(= (b i64) (l.load (type i64) p (i 1152921504606846975)))" 0) 0)
+           (fx>= (string-find (at r-w32 1) "(= (b i64) (l.load (type i64) p (i 0)))" 0) 0)
+           (fx>= (string-find (at r-acq 1) "(= (b i64) (l.load (type i64) p (i 0)))" 0) 0)))))
+
 ;; Build the exact 6,144-byte static `rt_d_byte_strs` payload (256 x 24-byte 1-byte Alien strings).
 (def- aos-byte-strs-blob ((b i64) (sb !strbuf)) -> str
   (if (fx>= b 256)
@@ -230,6 +282,10 @@
                   (and (= (at c2 0) 0) (aos-run-eq (list b2 "--call" "main") want))))
          (ok-gc (aos-check "x86-64 -O2 GC64K (--gc-size 65536) matches expected"
                   (and (= (at c2 0) 0) (aos-run-eq (list b2 "--gc-size" "65536" "--call" "main") want))))
+         (ok-noavx (aos-check "x86-64 -O2 ALIEN_NO_AVX2=1 & ALIEN_NO_AVX512=1 match expected"
+                     (and (= (at c2 0) 0)
+                          (aos-run-eq (list "env" "ALIEN_NO_AVX2=1" b2 "--call" "main") want)
+                          (aos-run-eq (list "env" "ALIEN_NO_AVX512=1" b2 "--call" "main") want))))
          (q (sh/which "qemu-aarch64"))
          (ok-a64 (if (null q)
                    (aos-skip "AArch64 -O1/-O2 parity" "qemu-aarch64")
@@ -261,9 +317,11 @@
          (ok-im3 (aos-check-image "bench/perf_guard/awfy/Queens.aln" "queens_img" tmp))
          (ok-cg (aos-check-codegen tmp (sh/which "objdump")))
          (ok-avx (aos-check-avx-mir-guards))
+         (ok-nr (aos-check-neon-r1476-mir-guards))
+         (ok-p3 (aos-check-air-p3-guards))
          (ok-rt (aos-check-rt-tables (list "x86-64" "aarch64" "wasm32" "windows")))
          (ok-wbt (aos-check-wasm-compact-byte-tab tmp nd)))
-    (and ok-o1 ok-o2 ok-gc ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx ok-rt ok-wbt)))
+    (and ok-o1 ok-o2 ok-gc ok-noavx ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx ok-nr ok-p3 ok-rt ok-wbt)))
 
 ;; Entry point running all soundness lanes in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)

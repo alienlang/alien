@@ -2134,10 +2134,33 @@
                       (not (xa-air-r2bs-dom-o1-p 0 4 tt)))))
     (and ok-ci ok-eb0 ok-fm ok-dom)))
 
-;; Regressions for `r3-sink-br-pure`, `r3-coal-i32-store`, and `r2bs` entry-block/pinned-op/fold-m/O(1)-dom guards.
+;; Verify Pass 3A/3B soundness guards (i8 wraparound BCE, 2^60-1 disp overflow, Wasm32 2^29 idx bound, ord acq barrier)
+;; plus positive controls ensuring valid `i64` BCE & bounded disjoint forwarding still fire.
+(def- xa-air-opt-cg-dom-p3-ok-p ()
+  (let* ((s-pos-b "(air-module p3b (func f ((ln i64)) -> (i64) (attrs loop-opt) (block b0 ((ln i64)) (= (c1 b1) (l.ult (i 260) ln)) (br c1 b1 b2)) (block b1 () (= (c2 b1) (l.ult (i 100) ln)) (br c2 b3 b2)) (block b3 () (ret (i 1))) (block b2 () (ret (i 0)))))")
+         (s-i8 "(air-module p3i8 (func f ((ln i8)) -> (i64) (attrs loop-opt) (block b0 ((ln i8)) (= (c1 b1) (l.ult (i 260) ln)) (br c1 b1 b2)) (block b1 () (= (c2 b1) (l.ult (i 100) ln)) (br c2 b3 b2)) (block b3 () (ret (i 1))) (block b2 () (ret (i 0)))))")
+         (s-pos-f "(air-module p3f (func f ((p ptr) (idx i64) (v i64)) -> (i64) (attrs loop-opt) (block b0 ((p ptr) (idx i64) (v i64)) (= (c b1) (l.ult idx (i 1024))) (br c b1 b2)) (block b1 () (= (a i64) (l.load (type i64) p (i 0))) (l.storex (type i64) p idx (i 8) (i 8) v) (= (b i64) (l.load (type i64) p (i 0))) (= (r i64) (l.add a b)) (ret r)) (block b2 () (ret (i 0)))))")
+         (s-ov "(air-module p3ov (func f ((p ptr) (v i64) (idx i64)) -> (i64) (attrs loop-opt) (block b0 ((p ptr) (v i64) (idx i64)) (= (x i64) (l.loadx (type i64) p idx (i 8) (i 0))) (= (a i64) (l.load (type i64) p (i 1152921504606846975))) (l.store (type i64) p (i 1152921504606846975) v) (= (b i64) (l.load (type i64) p (i 1152921504606846975))) (= (r i64) (l.add a b)) (= (r2 i64) (l.add r x)) (jump (b1 r2))) (block b1 ((out i64)) (ret out))))")
+         (s-w32 "(air-module p3w32 (func f ((p ptr) (idx i64) (v i64)) -> (i64) (attrs loop-opt) (block b0 ((p ptr) (idx i64) (v i64)) (= (c b1) (l.ult idx (i 536870912))) (br c b1 b2)) (block b1 () (= (a i64) (l.load (type i64) p (i 0))) (l.storex (type i64) p idx (i 8) (i 8) v) (= (b i64) (l.load (type i64) p (i 0))) (= (r i64) (l.add a b)) (ret r)) (block b2 () (ret (i 0)))))")
+         (s-acq "(air-module p3acq (func f ((p ptr) (idx i64)) -> (i64) (attrs loop-opt) (block b0 ((p ptr) (idx i64)) (= (x i64) (l.loadx (type i64) p idx (i 8) (i 0))) (= (a i64) (l.load (type i64) p (i 0))) (= (q i64) (l.load (type i64) p (i 8)) (ord acq)) (= (b i64) (l.load (type i64) p (i 0))) (= (r0 i64) (l.add a b)) (= (r1 i64) (l.add r0 q)) (= (r2 i64) (l.add r1 x)) (jump (b1 r2))) (block b1 ((out i64)) (ret out))))")
+         (o-pb (xa-air-dom-stride-bce-text s-pos-b))
+         (o-i8 (xa-air-dom-stride-bce-text s-i8))
+         (o-pf (xa-air-dom-load-fwd-text s-pos-f))
+         (o-ov (xa-air-dom-load-fwd-text s-ov))
+         (o-w32 (xa-air-dom-load-fwd-text s-w32))
+         (o-acq (xa-air-dom-load-fwd-text s-acq)))
+    (and (fx>= (string-find o-pb "(l.eq (i 0) (i 0))" 0) 0)
+         (fx>= (string-find o-i8 "(l.ult (i 100) ln)" 0) 0)
+         (fx< (string-find o-pf "(= (b i64) (l.load" 0) 0)
+         (fx>= (string-find o-ov "(= (b i64) (l.load (type i64) p (i 1152921504606846975)))" 0) 0)
+         (fx>= (string-find o-w32 "(= (b i64) (l.load (type i64) p (i 0)))" 0) 0)
+         (fx>= (string-find o-acq "(= (b i64) (l.load (type i64) p (i 0)))" 0) 0))))
+
+;; Regressions for `r3-sink-br-pure`, `r3-coal-i32-store`, `r2bs`, and Pass 3A/3B `dom-stride-bce`/`dom-load-fwd` guards.
 (def xa-air-opt-core-guards-selftest ()
   (xa-air-opt-licm-st-fails
     (list (xa-air-opt-licm-st-check (xa-air-opt-cg-sink-ok-p) "r3sb-entry0-arena-pinned-guards")
-          (xa-air-opt-licm-st-check (xa-air-opt-cg-ci32-r2bs-ok-p) "r3ci-loc-r2bs-eb0-foldm-o1dom-guards"))
+          (xa-air-opt-licm-st-check (xa-air-opt-cg-ci32-r2bs-ok-p) "r3ci-loc-r2bs-eb0-foldm-o1dom-guards")
+          (xa-air-opt-licm-st-check (xa-air-opt-cg-dom-p3-ok-p) "dom-stride-bce-load-fwd-p3-guards"))
     nil))
 

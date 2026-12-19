@@ -2527,9 +2527,12 @@
         (16 (if (and (fx= (nth 1 ins) 11) (fx> (xa-stream-rip-cmp-shape ins rest) 0))
               (xa-stream-no-lbl-r11-p (cdr (xa-stream-skip-xdbg rest)) lbl-m killed rk)
               (xa-stream-no-lbl-r11-p rest lbl-m (or killed (fx= (nth 1 ins) 11)) rk)))
-        (4 (if (and (fx= (nth 1 ins) 11) (> (nth 2 ins) 2147483647) (xa-stream-bt-shape ins rest))
-             (xa-stream-no-lbl-r11-p (cdr (xa-stream-skip-xdbg rest)) lbl-m killed rk)
-             (xa-stream-no-lbl-r11-p rest lbl-m (or killed (fx= (nth 1 ins) 11)) rk)))
+        (4 (cond
+             ((and (fx= (nth 1 ins) 11) (> (nth 2 ins) 2147483647) (xa-stream-bt-shape ins rest))
+              (xa-stream-no-lbl-r11-p (cdr (xa-stream-skip-xdbg rest)) lbl-m killed rk))
+             ((and (fx= (nth 1 ins) 11) (not (null (xa-stream-movmi32-shape ins rest))))
+              (xa-stream-no-lbl-r11-p (cdr (xa-stream-skip-xdbg rest)) lbl-m killed rk))
+             (t (xa-stream-no-lbl-r11-p rest lbl-m (or killed (fx= (nth 1 ins) 11)) rk))))
         (140
           (cond
             ((and (fx= (nth 2 ins) 11)
@@ -2580,6 +2583,8 @@
         (4
           (cond
             ((and (fx= (nth 1 ins) 11) (> (nth 2 ins) 2147483647) (xa-stream-bt-shape ins rest))
+             (xa-stream-r11-dead-after-p (cdr (xa-stream-skip-xdbg rest)) lbl-m no-lbl rk (fx- fuel 1)))
+            ((and (fx= (nth 1 ins) 11) (not (null (xa-stream-movmi32-shape ins rest))))
              (xa-stream-r11-dead-after-p (cdr (xa-stream-skip-xdbg rest)) lbl-m no-lbl rk (fx- fuel 1)))
             ((fx= (nth 1 ins) 11) t)
             (t (xa-stream-r11-dead-after-p rest lbl-m no-lbl rk (fx- fuel 1)))))
@@ -2641,12 +2646,13 @@
           (0 (let ((rk1 (if (and rk-ok (not (xa-stream-local-lbl-p (nth 1 ins))) (not (xa-stream-xdbg-ins-p ins))) nil rk-ok)))
                (xa-stream-fenv-scan rest elbl user-p rk1 has59 hasll r11-c cmp-c ej avx-c)))
           (9 (let* ((tgt (nth 1 ins))
+                    (self-p (and (not (null elbl)) (equal tgt elbl)))
                     (rk1 (if (and rk-ok
                                   (or (not (xa-stream-abi-callee-p tgt))
-                                      (and (equal tgt elbl)
+                                      (and self-p
                                            (not (and user-p (xa-stream-flags-dead-p rest 16 elbl))))))
                            nil rk-ok)))
-               (xa-stream-fenv-scan rest elbl user-p rk1 has59 hasll r11-c cmp-c ej avx-c)))
+               (xa-stream-fenv-scan rest elbl user-p rk1 has59 hasll r11-c cmp-c (or ej self-p) avx-c)))
           (59 (xa-stream-fenv-scan rest elbl user-p (if hasll nil rk-ok) t hasll r11-c cmp-c ej avx-c))
           (15 (let* ((lbl (nth 2 ins)) (ll (or (xa-stream-local-lbl-p lbl) (equal lbl elbl))))
                 (xa-stream-fenv-scan rest elbl user-p (if (and ll has59) nil rk-ok) has59 (or hasll ll) r11-c cmp-c ej avx-c)))

@@ -137,6 +137,14 @@
 (def- fill-i32 ((v i32-vec) (n i64) (i i64)) -> i32-vec
   (if (fx>= i n) v (fill-i32 (i32-vec-set v i (fx+ (fx* i 3) 1)) n (fx+ i 1))))
 
+;; Self-recursive entry-arg-live regression for Pass 1 `xa-stream-fenv-scan` (`ej` on self-call):
+;; loads struct field into arg reg `n`, compares against constant, and self-recurses without clobbering `n`.
+(def- self-rec-arg-live-entry ((n any) (k i64)) -> i64
+  (cond
+    ((fx<= k 0) 0)
+    ((pairp n) (let ((nx (car n))) (if (eq nx 7) 7 (self-rec-arg-live-entry nx (fx- k 1)))))
+    (t (if (eq n 7) 7 -1))))
+
 ;; Fill `f64-vec` with deterministic values.
 (def- fill-f64 ((v f64-vec) (n i64) (i i64) (bias f64)) -> f64-vec
   (if (fx>= i n)
@@ -177,9 +185,12 @@
                    (if (eq (at r 0) 'err) 902 (at r 1))))
          ;; Bytes runtime check (Pillar 1 parse-s converted routines)
          (bs (bytes-concat (list "alien-" (bytes-u32 305419896) (bytes-byte 119))))
-         (r-bs (fx+ (len bs) (byte bs 6))))
+         (bv1 (bytes-from-tvec (u8-vec-make 1 65) 0 1))
+         (r-bs (fx+ (fx+ (len bs) (byte bs 6)) (byte bv1 0)))
+         ;; Pass 1 P0 self-rec entry-arg-live regression
+         (r-sre (self-rec-arg-live-entry (cons (cons 7 nil) nil) 4)))
     (print (cat (str r-cmp) " " (str r-rec) " " (str ub) " " (str r-fp) " " (str r-avx) " "
                 (str r-nfma) " " (str r-nz) " " (str r-gc) " "
                 (str r-alias) " " (str r-disj) " " (str r-sb) " "
-                (str r-neg1) " " (str r-neg2) " " (str r-bs)))
+                (str r-neg1) " " (str r-neg2) " " (str r-bs) " " (str r-sre)))
     0))

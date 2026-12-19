@@ -2240,9 +2240,11 @@
               (cons (fxand (fxor (fxshl 1 (nth 1 c)) (fxshl 1 (nth 2 c))) 63487) (cdr r1)))
             (cons (fxshl 1 (fx+ 16 (nth 1 ins))) rest)))
       (4 (let ((bs (if (and (fx= (nth 1 ins) 11) (> (nth 2 ins) 2147483647)) (xa-stream-bt-shape ins rest) nil)))
-           (if bs
-             (cons (fxshl 1 (car bs)) (cdr (xa-stream-skip-xdbg rest)))
-             (cons (fxshl 1 (fx+ 16 (nth 1 ins))) rest))))
+           (cond
+             (bs (cons (fxshl 1 (car bs)) (cdr (xa-stream-skip-xdbg rest))))
+             ((let ((nx (xa-stream-movmi32-shape ins rest))) (not (null nx)))
+              (cons (xa-stream-st32-rd-mask (xa-stream-movmi32-shape ins rest)) (cdr (xa-stream-skip-xdbg rest))))
+             (t (cons (fxshl 1 (fx+ 16 (nth 1 ins))) rest)))))
       ((2 38 135 245 261 42 44 120 247)
        (cons (fxor (xa-stream-ld-rd-mask ins) (fxshl 1 (fx+ 16 (nth 1 ins)))) rest))
       (15 (if (and (pairp rest) (let ((o1 (car (car rest)))) (or (fx= o1 11) (fx= o1 0)))
@@ -2447,7 +2449,7 @@
        (fxshl 1 (fx+ 16 (nth 1 ins))))
       ((case op ((96 98 107 115 122 128 151) t) (else nil))
        (fxshl 1 (nth 3 ins)))
-      ((case op ((152 164 165 166 167 173 209 214 225 226 253 254 255 256 265 274 275 320 323 360) t) (else nil))
+      ((case op ((133 152 164 165 166 167 173 209 214 225 226 253 254 255 256 265 274 275 320 323 360) t) (else nil))
        (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (fx+ 16 (nth 1 ins)))))
       ((case op ((112 258) t) (else nil))
        (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (fx+ 16 (nth 1 ins)))))
@@ -2461,6 +2463,38 @@
                   289 290 321 322 324 325 358 359 366 367 368 369 370) t) (else nil))
        (fxor (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))) (fxshl 1 (fx+ 16 (nth 1 ins)))))
       ((case op ((110 125 161 162 175 176 215 216) t) (else nil))
+       (fxor (fxor (fxshl 1 (nth 1 ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))) (fxshl 1 (fx+ 16 (nth 1 ins)))))
+      (t 65535))))
+
+;; Packed upper-YMM (`[128..255]`) `(yrd | (ywr << 16))` mask for exact upper-lane clobber & `vzeroupper` checks.
+;; Legacy 128-bit SSE/SHA/AES ops never read `ymm[128..255]`; unknown/ZMM ops fail closed with `65535`.
+(def- xa-avx-ymm-hi-rw (ins)
+  (let ((op (car ins)))
+    (cond
+      ((or (xa-avx-non-xmm-op-p op) (xa-avx-promo-sse-p op)
+           (case op
+             ((79 80 82 84 92 93 155 156 157 158 159 160 179 180 181 204 205 206 217 218 219 220 221 222 223 224
+               239 240 241 242 260 262 362 363 364 365)
+              t)
+             (else nil)))
+       0)
+      ((fx= op 105) 4294901760)
+      ((case op ((106 111 121 126 127 133 134 161 162 165 166 167 171 173 215 216 225 226 256 259) t) (else nil))
+       (fxshl 1 (fx+ 16 (nth 1 ins))))
+      ((case op ((107 122 128) t) (else nil)) (fxshl 1 (nth 3 ins)))
+      ((case op ((132 271 272) t) (else nil)) (fxshl 1 (nth 2 ins)))
+      ((case op ((112 258) t) (else nil))
+       (let ((wr (fxshl 1 (fx+ 16 (nth 1 ins)))))
+         (if (fx= (fxand (nth 3 ins) 1) 1) (fxor (fxshl 1 (nth 2 ins)) wr) wr)))
+      ((fx= op 257)
+       (let ((wr (fxshl 1 (fx+ 16 (nth 1 ins)))))
+         (if (fx= (fxand (nth 4 ins) 1) 0) (fxor (fxshl 1 (nth 2 ins)) wr) wr)))
+      ((case op ((164 214 253 254 255 265 274 275 323 360) t) (else nil))
+       (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (fx+ 16 (nth 1 ins)))))
+      ((case op ((108 109 113 123 124 129 130 131 172 174 212 213 249 250 251 252 264 268 269 270 273
+                  289 290 321 322 324 325 358 359 366 367 368 369 370) t) (else nil))
+       (fxor (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins))) (fxshl 1 (fx+ 16 (nth 1 ins)))))
+      ((case op ((110 125 175 176) t) (else nil))
        (fxor (fxor (fxshl 1 (nth 1 ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))) (fxshl 1 (fx+ 16 (nth 1 ins)))))
       (t 65535))))
 
@@ -2482,15 +2516,16 @@
             ((equal (nth 1 i2) "ne") (cons 2 (nth 2 i2)))
             (t nil)))))))
 
-;; Split `insts` into basic blocks for AVX-128 dominance and XMM liveness (capped at 512 blocks).
-;; Block tuple: `#(bid lbls xuse xdef tk tt safe-p avx-edge has-vzu has-sse has-br-body)`.
-(def- xa-avx-cfg-build (xs lbl-m bid lbls xu xd safe ae vzu hsse has-op blks)
+;; Split `insts` into basic blocks for AVX-128 dominance, XMM liveness, and upper-YMM `[128..255]` liveness (<= 512 blocks).
+;; Returns `(list nb blks has-yrd)`; block tuple: `#(bid lbls xuse xdef tk tt safe-p avx-edge has-vzu has-sse has-ret yuse ydef rev-xins)`.
+(def- xa-avx-cfg-build (xs lbl-m bid lbls xu xd yu yd rxi safe ae vzu hsse has-op hyrd blks)
   (cond
     ((fx>= bid 512) nil)
     ((null xs)
      (if (or has-op (pairp lbls))
-       (cons (fx+ bid 1) (cons (vec bid lbls (fxor xu (fxand 65535 (fxxor xd 65535))) xd 3 nil safe ae vzu hsse t) blks))
-       (cons bid blks)))
+       (list (fx+ bid 1)
+         (cons (vec bid lbls (fxor xu (fxand 65535 (fxxor xd 65535))) xd 3 nil safe ae vzu hsse t yu yd rxi) blks) hyrd)
+       (list bid blks hyrd)))
     (t
      (let* ((ins (car xs))
             (rest (cdr xs))
@@ -2498,62 +2533,99 @@
        (case op
          (0 (cond
               ((xa-stream-xdbg-ins-p ins)
-               (xa-avx-cfg-build rest lbl-m bid lbls xu xd safe ae vzu hsse has-op blks))
-              ((and (not (xa-stream-local-lbl-p (nth 1 ins))) (or (fx> bid 0) has-op (pairp lbls)))
-               nil)
+               (xa-avx-cfg-build rest lbl-m bid lbls xu xd yu yd rxi safe ae vzu hsse has-op hyrd blks))
+              ((and (not (xa-stream-local-lbl-p (nth 1 ins))) (or (fx> bid 0) has-op (pairp lbls))) nil)
               ((not has-op)
-               (xa-avx-cfg-build rest lbl-m bid (cons (nth 1 ins) lbls) xu xd safe ae vzu hsse nil blks))
-              (t (xa-avx-cfg-build rest lbl-m (fx+ bid 1) (list (nth 1 ins)) 0 0 t 0 nil nil nil
-                   (cons (vec bid lbls xu xd 0 nil safe ae vzu hsse nil) blks)))))
+               (xa-avx-cfg-build rest lbl-m bid (cons (nth 1 ins) lbls) xu xd yu yd rxi safe ae vzu hsse nil hyrd blks))
+              (t (xa-avx-cfg-build rest lbl-m (fx+ bid 1) (list (nth 1 ins)) 0 0 0 0 nil t 0 nil nil nil hyrd
+                   (cons (vec bid lbls xu xd 0 nil safe ae vzu hsse nil yu yd rxi) blks)))))
          ((50 51 191 267)
           (if (or has-op (pairp lbls))
-            (xa-avx-cfg-build rest lbl-m (fx+ bid 1) nil 0 0 t 0 nil nil nil
-              (cons (vec bid lbls xu xd 0 nil safe 0 vzu hsse nil) blks))
-            (xa-avx-cfg-build rest lbl-m bid nil 0 0 safe 0 vzu hsse nil blks)))
+            (xa-avx-cfg-build rest lbl-m (fx+ bid 1) nil 0 0 0 0 nil t 0 nil nil nil hyrd
+              (cons (vec bid lbls xu xd 0 nil safe 0 vzu hsse nil yu yd rxi) blks))
+            (xa-avx-cfg-build rest lbl-m bid nil 0 0 0 0 nil safe 0 vzu hsse nil hyrd blks)))
          (21 (let ((u1 (fxor xu (fxand 255 (fxxor xd 65535)))))
-               (xa-avx-cfg-build rest lbl-m (fx+ bid 1) nil 0 0 t 0 nil nil nil
-                 (cons (vec bid lbls u1 xd 3 nil safe ae vzu hsse t) blks))))
+               (xa-avx-cfg-build rest lbl-m (fx+ bid 1) nil 0 0 0 0 nil t 0 nil nil nil hyrd
+                 (cons (vec bid lbls u1 xd 3 nil safe ae vzu hsse t yu yd rxi) blks))))
          ((59 60) nil)
          (9 (if (has lbl-m (nth 1 ins))
               nil
               (let ((u1 (fxor xu (fxand 65535 (fxxor xd 65535)))))
-                (xa-avx-cfg-build rest lbl-m bid lbls u1 xd nil 0 nil hsse t blks))))
+                (xa-avx-cfg-build rest lbl-m bid lbls u1 xd yu (fxor yd 65535) rxi nil 0 nil hsse t hyrd blks))))
          ((15 47)
-          (if (or (and (pairp (cdr ins)) (stringp (nth 1 ins)) (has lbl-m (nth 1 ins)))
-                  (and (pairp (cdr ins)) (pairp (cddr ins)) (stringp (nth 2 ins)) (has lbl-m (nth 2 ins))))
-            nil
-            (xa-avx-cfg-build rest lbl-m bid lbls xu xd safe 0 vzu hsse t blks)))
+           (let ((lbl
+                   (cond
+                     ((fx= op 15)
+                      (if (and (pairp (cdr ins)) (pairp (cddr ins))) (nth 2 ins) nil))
+                     ((pairp (cdr ins)) (nth 1 ins))
+                     (t nil))))
+             (if (and (not (null lbl)) (has lbl-m lbl))
+               nil
+               (xa-avx-cfg-build rest lbl-m bid lbls xu xd yu yd rxi safe 0 vzu hsse t hyrd blks))))
          ((7 8)
           (let ((tgt (nth 1 ins)))
             (if (has lbl-m tgt)
-              (xa-avx-cfg-build rest lbl-m (fx+ bid 1) nil 0 0 t 0 nil nil nil
-                (cons (vec bid lbls xu xd 1 tgt safe ae vzu hsse nil) blks))
+              (xa-avx-cfg-build rest lbl-m (fx+ bid 1) nil 0 0 0 0 nil t 0 nil nil nil hyrd
+                (cons (vec bid lbls xu xd 1 tgt safe ae vzu hsse nil yu yd rxi) blks))
               (let ((u1 (fxor xu (fxand 65535 (fxxor xd 65535)))))
-                (xa-avx-cfg-build rest lbl-m (fx+ bid 1) nil 0 0 t 0 nil nil nil
-                  (cons (vec bid lbls u1 xd 3 nil nil ae vzu hsse nil) blks))))))
+                (xa-avx-cfg-build rest lbl-m (fx+ bid 1) nil 0 0 0 0 nil t 0 nil nil nil hyrd
+                  (cons (vec bid lbls u1 xd 3 nil nil ae vzu hsse nil yu yd rxi) blks))))))
          ((5 6)
           (let ((tgt (nth 2 ins)))
             (if (has lbl-m tgt)
-              (xa-avx-cfg-build rest lbl-m (fx+ bid 1) nil 0 0 t 0 nil nil nil
-                (cons (vec bid lbls xu xd 2 tgt safe ae vzu hsse nil) blks))
+              (xa-avx-cfg-build rest lbl-m (fx+ bid 1) nil 0 0 0 0 nil t 0 nil nil nil hyrd
+                (cons (vec bid lbls xu xd 2 tgt safe ae vzu hsse nil yu yd rxi) blks))
               (let ((u1 (fxor xu (fxand 65535 (fxxor xd 65535)))))
-                (xa-avx-cfg-build rest lbl-m bid lbls u1 xd nil 0 vzu hsse t blks)))))
+                (xa-avx-cfg-build rest lbl-m bid lbls u1 xd yu yd rxi nil 0 vzu hsse t hyrd blks)))))
          (else
            (let* ((ge (if (fx= op 16) (xa-avx-guard-edge ins rest) nil))
-                  (ae1
-                    (cond
-                      ((not (null ge)) (car ge))
-                      ((or (fx= op 10) (fx= op 28)) ae)
-                      (t 0)))
-                  (promo (xa-avx-promo-sse-p op))
-                  (avex (xa-avx-already-vex-p op))
+                  (ae1 (cond ((not (null ge)) (car ge)) ((or (fx= op 10) (fx= op 28)) ae) (t 0)))
+                  (promo (xa-avx-promo-sse-p op)) (avex (xa-avx-already-vex-p op))
                   (s1 (and safe (or promo avex (xa-avx-non-xmm-op-p op))))
                   (vzu1 (cond ((fx= op 105) t) ((or promo avex) nil) (t vzu)))
-                  (pk (xa-avx-xmm-rw ins))
-                  (rd (fxand pk 65535))
-                  (wr (fxand (fxshr pk 16) 65535))
-                  (u1 (fxor xu (fxand rd (fxxor xd 65535)))))
-             (xa-avx-cfg-build rest lbl-m bid lbls u1 (fxor xd wr) s1 ae1 vzu1 (or hsse promo) t blks))))))))
+                  (pk (xa-avx-xmm-rw ins)) (rd (fxand pk 65535)) (wr (fxand (fxshr pk 16) 65535))
+                  (ypk (xa-avx-ymm-hi-rw ins)) (yrd (fxand ypk 65535)) (ywr (fxand (fxshr ypk 16) 65535))
+                  (u1 (fxor xu (fxand rd (fxxor xd 65535))))
+                  (yu1 (fxor yu (fxand yrd (fxxor yd 65535))))
+                  (rxi1 (if (or promo avex) (cons ins rxi) rxi)))
+             (xa-avx-cfg-build rest lbl-m bid lbls u1 (fxor xd wr) yu1 (fxor yd ywr) rxi1
+               s1 ae1 vzu1 (or hsse promo) t (or hyrd (not (fx= yrd 0))) blks))))))))
+
+;; Backward-walk reversed XMM/YMM ops of one `avx-dom` block from `ylive`: returns `(cons ok no-vzu)` (`ok=nil` if any
+;; promoted SSE2 write would zero a live upper `ymm[128..255]`, `no-vzu=t` if any `vzeroupper` has live upper YMM).
+(def- xa-avx-check-ymm-rxi (rxi (ylive i64) no-vzu)
+  (if (null rxi)
+    (cons t no-vzu)
+    (let* ((ins (car rxi)) (op (car ins)))
+      (cond
+        ((fx= op 105)
+         (xa-avx-check-ymm-rxi (cdr rxi) 0 (or no-vzu (not (fx= ylive 0)))))
+        ((xa-avx-promo-sse-p op)
+         (let ((xwr (fxand (fxshr (xa-avx-xmm-rw ins) 16) 65535)))
+           (if (not (fx= (fxand xwr ylive) 0))
+             (cons nil t)
+             (xa-avx-check-ymm-rxi (cdr rxi) ylive no-vzu))))
+        (t
+         (let* ((ypk (xa-avx-ymm-hi-rw ins))
+                (yrd (fxand ypk 65535)) (ywr (fxand (fxshr ypk 16) 65535))
+                (yl1 (fxor yrd (fxand ylive (fxxor ywr 65535)))))
+           (xa-avx-check-ymm-rxi (cdr rxi) yl1 no-vzu)))))))
+
+;; Verify upper-YMM safety across all `avx-dom` blocks: returns `(cons ok no-vzu-id-map)`.
+(def- xa-avx-check-ymm-blks (blks no-avx from-avx vs1 vs2 yvin nvz-m)
+  (if (null blks)
+    (cons t nvz-m)
+    (let* ((b (car blks)) (id (at b 0))
+           (in-d (and (fx= (i64-vec-ref no-avx id) 0) (fx= (i64-vec-ref from-avx id) 1))))
+      (if (not in-d)
+        (xa-avx-check-ymm-blks (cdr blks) no-avx from-avx vs1 vs2 yvin nvz-m)
+        (let* ((s1 (i64-vec-ref vs1 id)) (s2 (i64-vec-ref vs2 id))
+               (yout (fxor (if (fx>= s1 0) (i64-vec-ref yvin s1) 0) (if (fx>= s2 0) (i64-vec-ref yvin s2) 0)))
+               (ck (xa-avx-check-ymm-rxi (at b 13) yout nil)))
+          (if (not (car ck))
+            (cons nil nvz-m)
+            (xa-avx-check-ymm-blks (cdr blks) no-avx from-avx vs1 vs2 yvin
+              (if (cdr ck) (put nvz-m id t) nvz-m))))))))
 
 ;; BFS reachability over `(vs1 vs2)` mutating `vis` in-place (O(V+E)), skipping edges where `skip-ae` matches `vae[u]`.
 (def- xa-avx-reach-s2 (wl vs1 vs2 vae skip-ae (s2 i64) (vis !i64-vec))
@@ -2583,8 +2655,8 @@
 (def- xa-avx-mark-wl (wl (vis !i64-vec)) -> !i64-vec
   (if (null wl) vis (xa-avx-mark-wl (cdr wl) (i64-vec-set vis (car wl) 1))))
 
-;; Run AVX-128 dominance, validation, XMM backward liveness, and promotion map construction over filled CFG arrays.
-(def- xa-avx-run-dom (blks nb vu vd vs1 vs2 vae vsafe vvzu vhsse vlbl vret)
+;; Run AVX-128 dominance, validation, XMM & upper-YMM backward liveness, and promotion map construction.
+(def- xa-avx-run-dom (blks nb vu vd vs1 vs2 vae vsafe vvzu vhsse vlbl vret yvu yvd (yvin0 !i64-vec) has-yrd)
   (let* ((no-avx (xa-avx-reach-bfs (list 0) vs1 vs2 vae 1 (xa-avx-mark-wl (list 0) (i64-vec-make nb 0))))
          (swl (xa-avx-seed-wl 0 nb vs1 vs2 vae nil))
          (from-avx (if (null swl) (i64-vec-make nb 0)
@@ -2592,18 +2664,27 @@
          (vr (xa-avx-validate-dom 0 nb no-avx from-avx vs1 vs2 vsafe vvzu vhsse vlbl vret nil t)))
     (if (or (not (nth 0 vr)) (not (nth 1 vr)))
       nil
-      (let ((xvin (xa-stream-cfg-sweep (fx- nb 1) nb vu vd vs1 vs2
-                    (xa-avx-xvin-init 0 nb no-avx from-avx vu (i64-vec-make nb 65535)) 32 nil)))
-        (if (null xvin)
+      (let* ((yvin (if has-yrd (xa-stream-cfg-sweep (fx- nb 1) nb yvu yvd vs1 vs2 yvin0 32 nil) nil))
+             (yck (cond
+                    ((not has-yrd) (cons t (map)))
+                    ((null yvin) (cons nil (map)))
+                    (t (xa-avx-check-ymm-blks blks no-avx from-avx vs1 vs2 yvin (map))))))
+        (if (not (car yck))
           nil
-          (xa-avx-build-maps blks no-avx from-avx vs1 vs2 vret xvin (nth 2 vr) (map) (map) (map)))))))
+          (let ((xvin (xa-stream-cfg-sweep (fx- nb 1) nb vu vd vs1 vs2
+                        (xa-avx-xvin-init 0 nb no-avx from-avx vu (i64-vec-make nb 65535)) 32 nil)))
+            (if (null xvin)
+              nil
+              (xa-avx-build-maps blks no-avx from-avx vs1 vs2 vret xvin (nth 2 vr) (cdr yck) (map) (map) (map)))))))))
 
 ;; Populate `!i64-vec` tables in-place from `xa-avx-cfg-build` blocks (O(nb) zero-copy) and run dominance analysis.
 (def- xa-avx-cfg-fill (blks all-blks nb l2b (vu !i64-vec) (vd !i64-vec) (vs1 !i64-vec) (vs2 !i64-vec)
-                       (vae !i64-vec) (vsafe !i64-vec) (vvzu !i64-vec) (vhsse !i64-vec) (vlbl !i64-vec) (vret !i64-vec))
+                       (vae !i64-vec) (vsafe !i64-vec) (vvzu !i64-vec) (vhsse !i64-vec) (vlbl !i64-vec) (vret !i64-vec)
+                       (yvu !i64-vec) (yvd !i64-vec) (yvin !i64-vec) has-yrd)
   (if (null blks)
-    (xa-avx-run-dom all-blks nb vu vd vs1 vs2 vae vsafe vvzu vhsse vlbl vret)
+    (xa-avx-run-dom all-blks nb vu vd vs1 vs2 vae vsafe vvzu vhsse vlbl vret yvu yvd yvin has-yrd)
     (let* ((b (car blks)) (id (at b 0)) (u0 (at b 2)) (d0 (at b 3)) (tk (at b 4)) (tt (at b 5))
+           (yu0 (at b 11)) (yd0 (at b 12))
            (ft (if (fx< (fx+ id 1) nb) (fx+ id 1) -1))
            (tb (if (or (fx= tk 1) (fx= tk 2)) (get l2b tt) -1))
            (tb1 (if (numberp tb) tb -1))
@@ -2617,7 +2698,9 @@
         (i64-vec-set vs1 id s1) (i64-vec-set vs2 id s2) (i64-vec-set vae id (at b 7))
         (i64-vec-set vsafe id (if (at b 6) 1 0)) (i64-vec-set vvzu id (if (at b 8) 1 0))
         (i64-vec-set vhsse id (if (at b 9) 1 0)) (i64-vec-set vlbl id (if (pairp (at b 1)) 1 0))
-        (i64-vec-set vret id (if (at b 10) 1 0))))))
+        (i64-vec-set vret id (if (at b 10) 1 0))
+        (i64-vec-set yvu id yu0) (i64-vec-set yvd id yd0) (i64-vec-set yvin id yu0)
+        (or has-yrd (not (fx= yu0 0)))))))
 
 ;; Validate all candidate `avx-dom` blocks (`no-avx[i]==0 && from-avx[i]==1`): returns `(list ok has-sse all-exits-vzu)`.
 (def- xa-avx-validate-dom (i nb no-avx from-avx vs1 vs2 vsafe vvzu vhsse vlbl vret hsse ex-vzu)
@@ -2639,21 +2722,21 @@
               (and ex-vzu (or (not exits) (fx= (i64-vec-ref vvzu i) 1))))))))))
 
 ;; Build AVX-128 promotion maps `(avx-lbl-m xlive-m vzu-elide-m)` from validated CFG blocks.
-(def- xa-avx-build-maps (blks no-avx from-avx vs1 vs2 vret xvin ex-vzu am xm vm)
+(def- xa-avx-build-maps (blks no-avx from-avx vs1 vs2 vret xvin ex-vzu nvz-m am xm vm)
   (if (null blks)
     (vec am xm vm)
     (let* ((b (car blks)) (id (at b 0)) (lbls (at b 1)) (hsse (at b 9))
            (in-d (and (fx= (i64-vec-ref no-avx id) 0) (fx= (i64-vec-ref from-avx id) 1))))
       (if (not in-d)
-        (xa-avx-build-maps (cdr blks) no-avx from-avx vs1 vs2 vret xvin ex-vzu am xm vm)
+        (xa-avx-build-maps (cdr blks) no-avx from-avx vs1 vs2 vret xvin ex-vzu nvz-m am xm vm)
         (let* ((s1 (i64-vec-ref vs1 id)) (s2 (i64-vec-ref vs2 id))
                (s1-in (and (fx>= s1 0) (fx= (i64-vec-ref no-avx s1) 0) (fx= (i64-vec-ref from-avx s1) 1)))
                (s2-in (or (fx< s2 0) (and (fx= (i64-vec-ref no-avx s2) 0) (fx= (i64-vec-ref from-avx s2) 1))))
-               (interior (and ex-vzu (fx= (i64-vec-ref vret id) 0) s1-in s2-in))
+               (interior (and ex-vzu (not (has nvz-m id)) (fx= (i64-vec-ref vret id) 0) s1-in s2-in))
                (am1 (if (and (pairp lbls) hsse) (xa-stream-cfg-l2b-put lbls t am) am))
                (xm1 (if (pairp lbls) (xa-stream-cfg-l2b-put lbls (i64-vec-ref xvin id) xm) xm))
                (vm1 (if (and (pairp lbls) hsse interior) (xa-stream-cfg-l2b-put lbls t vm) vm)))
-          (xa-avx-build-maps (cdr blks) no-avx from-avx vs1 vs2 vret xvin ex-vzu am1 xm1 vm1))))))
+          (xa-avx-build-maps (cdr blks) no-avx from-avx vs1 vs2 vret xvin ex-vzu nvz-m am1 xm1 vm1))))))
 
 ;; Initialize XMM backward liveness `!i64-vec` `vin` in-place (`65535` outside `avx-dom`, `vu[i]` inside `avx-dom`).
 (def- xa-avx-xvin-init (i nb no-avx from-avx vu (vin !i64-vec)) -> !i64-vec
@@ -2668,14 +2751,15 @@
 
 ;; Build `#(avx-lbl-m xlive-m vzu-elide-m)` for a `'user`/`'user1` function containing `rt_has_avx2_fma`, or `nil`.
 (def xa-stream-build-avx-env (insts lbl-m)
-  (let ((built (xa-avx-cfg-build insts lbl-m 0 nil 0 0 t 0 nil nil nil nil)))
-    (if (or (null built) (fx<= (car built) 1))
+  (let ((built (xa-avx-cfg-build insts lbl-m 0 nil 0 0 0 0 nil t 0 nil nil nil nil nil)))
+    (if (or (null built) (fx<= (nth 0 built) 1))
       nil
-      (let* ((nb (car built)) (blks (cdr built)) (l2b (xa-avx-l2b blks (map))))
+      (let* ((nb (nth 0 built)) (blks (nth 1 built)) (l2b (xa-avx-l2b blks (map))))
         (xa-avx-cfg-fill blks blks nb l2b
           (i64-vec-make nb 0) (i64-vec-make nb 0) (i64-vec-make nb -1) (i64-vec-make nb -1)
           (i64-vec-make nb 0) (i64-vec-make nb 0) (i64-vec-make nb 0) (i64-vec-make nb 0)
-          (i64-vec-make nb 0) (i64-vec-make nb 0))))))
+          (i64-vec-make nb 0) (i64-vec-make nb 0)
+          (i64-vec-make nb 0) (i64-vec-make nb 0) (i64-vec-make nb 0) (nth 2 built))))))
 
 ;; Bounded check that XMM reg bit `xbit` is dead at the start of `xs` inside an `avx-dom` block.
 (def- xa-avx-xmm-dead-p (xs xbit xlive-m fuel)
@@ -2840,7 +2924,7 @@
         ((xa-stream-xdbg-ins-p ins)
          (let ((f1 (xa-stream-p1-xdbg-only xs pos origin evts meta)))
            (xa-stream-p1-avx-blk (nth 0 f1) pos (nth 1 f1) (nth 2 f1) (nth 3 f1) avx-env vzu-elide)))
-        ((case op ((0 5 6 7 8 50 51 191 267) t) (else nil))
+        ((case op ((0 5 6 7 8 21 50 51 191 267) t) (else nil))
          (list xs pos origin evts meta))
         (t
          (let ((m (xa-avx-match-step ins rest (at avx-env 1) vzu-elide)))
@@ -2859,7 +2943,7 @@
       (cond
         ((xa-stream-xdbg-ins-p ins)
          (xa-stream-p2-avx-blk rest va gtbl ltbl acc avx-env vzu-elide))
-        ((case op ((0 5 6 7 8 50 51 191 267) t) (else nil))
+        ((case op ((0 5 6 7 8 21 50 51 191 267) t) (else nil))
          (list xs va acc))
         (t
          (let ((m (xa-avx-match-step ins rest (at avx-env 1) vzu-elide)))
