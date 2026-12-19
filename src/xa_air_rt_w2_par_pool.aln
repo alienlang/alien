@@ -176,8 +176,8 @@
     (parse-s "rt_w2p_pool_run_l0" ((job i64)) nil nil
       "(routine\"rt_w2p_pool_run_l0\"((job i64))-> nil($x8(save_buf(ptr->i64(alloca 3088))kind($x6 job 0)jn(
   $x6 job 8)slim(tc-load stack-limit)can_steal(if(or(== slim 0)(and(u<= slim -8193)(u>(fp-get)(+ slim 8192))
-  ))1 0)need_steal(if(and(!= can_steal 0)(!= kind 5))1 0))($x12 can_steal(call-void\"rt_w2p_pool_grow\"(- jn
-  1)))($x8(nw(load-acq i64(i64->ptr(sym-addr\"rt_pool_nworkers\"))0)is_static(if(and(!= can_steal 0)(== jn(+
+  ))1 0)need_steal(if(and(!= can_steal 0)(!= kind 5))1 0))(call-void\"rt_w2p_pool_grow\"(if(!= can_steal 0)(
+  - jn 1)jn))($x8(nw(load-acq i64(i64->ptr(sym-addr\"rt_pool_nworkers\"))0)is_static(if(and(!= can_steal 0)(== jn(+
   nw 1)))1 0))($x12 need_steal(call-void\"rt_w2p_pool_enter_steal\"save_buf 0))(if(!= is_static 0)($x45 job
   16 -1))($x48(sym-addr\"rt_pool_l0_done\")0 0)($x48(sym-addr\"rt_pool_l0_job\")0 job)(xadd i64(i64->ptr(
   sym-addr\"rt_pool_l0_gen\"))0 1)(call-void\"rt_w2p_pool_wake\"nw)($x12 is_static(call-void
@@ -373,7 +373,7 @@
   \"rt_rem_slot\"(+ fp 8)(val->i64 thunk))(ret(i64->val(or fp 5)))))(call-void\"rt_w2p_enter_multicore\")(
   call-void\"rt_pool_ensure_init\")($x13(load-acq i64(i64->ptr(sym-addr\"rt_pool_nworkers\"))0)(let((fp i64(
   call\"rt_alloc\"24)))($x45 fp 0 6320)($x45 fp 16 1)(call-void\"rt_rem_slot\"(+ fp 8)(val->i64 thunk))(ret(
-  i64->val(or fp 5)))))(call-void\"rt_w2p_fut_gc_pressure\")(let*((fp0 i64(call\"rt_alloc\"24))(fval val(
+  i64->val(or fp 5)))))(call-void\"rt_w2p_pool_grow_fut\")(call-void\"rt_w2p_fut_gc_pressure\")(let*((fp0 i64(call\"rt_alloc\"24))(fval val(
   i64->val(or fp0 5))))($x45 fp0 0 6320)($x50 fp0 8(nil))($x45 fp0 16 1)(let*((cp ptr(i64->ptr(-(val->i64
   thunk)4)))($x2 fn_p(load i64 cp 8)ar(load i64 cp 16)nenv(load i64 cp 24))(sv val(load val cp 32))(env_msg
   i64 0))(if(or(> nenv 0)(!=(val->i64 sv)7))(let((acc val(nil))(i i64(- nenv 1)))(while(>= i 0)(let((ev val(
@@ -487,6 +487,7 @@
 ;; Lazy parse-one Alien-S v2 specs for work-stealing pool helpers (part B: encode, dispatch, worker, wasm32).
 (def- xa-air-rt-w2p-pool-specs-b ()
   '(
+    ("rt_w2p_pool_grow_fut" nil nil (attrs noguard) "(routine\"rt_w2p_pool_grow_fut\"nil -> nil(attrs noguard)(if(==(tc-load non-main)2)(ret))(let*((cap i64(shr(load-acq i64(i64->ptr(sym-addr\"rt_pool_inited\"))0)8))(tgt i64(if(< 7 cap)7 cap)))(if(<= tgt(load-acq i64(i64->ptr(sym-addr\"rt_pool_nworkers\"))0))(ret))(let((l0lk i64(sym-addr\"rt_pool_l0_lock\")))(let-mv((old i64)(ok b1))(cas i64(i64->ptr l0lk)0 0 1)(if ok(progn(call-void\"rt_w2p_tc_lock_set\"4)(call-void\"rt_w2p_pool_grow\"tgt)(call-void\"rt_w2p_tc_lock_clr\"4)(call-void\"rt_spin_unlock\"l0lk)))))))")
     ("rt_w2p_pool_dec_out" ((enc i64) (keep i64)) (val) nil "(routine\"rt_w2p_pool_dec_out\"((enc i64)(keep i64))->(val)(if(or(==(and enc 7)0)(== enc 7))(ret(i64->val enc)))(let*((msg i64(and enc -8))(v val(call\"rt_w2p_xfer_unpack\"msg)))(if(== keep 0)(call-void\"rt_w2p_msg_free\"msg))(ret v)))")
     ("rt_w2p_pool_check_traps" ((out_arr i64) (n i64) (free_job i64) (job i64) (lock_addr i64)) nil nil "(routine\"rt_w2p_pool_check_traps\"((out_arr i64)(n i64)(free_job i64)(job i64)(lock_addr i64))-> nil(let((i i64 0)(found i64 -1))(while(< i n)(let((e i64(load-acq i64(i64->ptr(+ out_arr(shl i 3)))0)))(if(==(and e 7)3)(progn(set! found i)(break))))(set! i(+ i 1)))(if(< found 0)(ret))(let((err_enc i64(loadx i64(i64->ptr out_arr)found 8 0))(j i64 0))(while(< j n)(if(!= j found)(let((e i64(loadx i64(i64->ptr out_arr)j 8 0)))(if(or(==(and e 7)1)(==(and e 7)3))(call-void\"rt_w2p_msg_free\"(and e -8)))))(set! j(+ j 1)))(if(!= free_job 0)(sys-void munmap job(load i64(i64->ptr job)48)))(if(!= lock_addr 0)(progn(call-void\"rt_w2p_tc_lock_clr\"12)(call-void\"rt_spin_unlock\"lock_addr)))(let((one i64(ptr->i64(alloca 8)))(tcr i64(tc-load base)))(store i64(i64->ptr one)0 err_enc)(store i64(i64->ptr(+ tcr 69656))0 0)(store i64(i64->ptr(+ tcr 69664))0 0)(store i64(i64->ptr(+ tcr 69672))0 one)(store i64(i64->ptr(+ tcr 69680))0 1)(store i64(i64->ptr(+ tcr 69688))0 0))(let*((err_msg val(call\"rt_w2p_pool_dec_out\"err_enc 0))(_clr i64(call\"rt_w2p_pool_rec_clear\"))(emsg val(if(==(and(val->i64 err_msg)7)2)err_msg(call\"rt_b_format_sexp\"err_msg)))(av ptr(alloca 8)))(store val av 0 emsg)(call-void\"rt_b_error\"1 av)))))")
     ("rt_w2p_pfold_take_err" ((res_arr i64) (errj i64) (nchunks i64) (mbytes i64) (job i64)) (val) nil "(routine\"rt_w2p_pfold_take_err\"((res_arr i64)(errj i64)(nchunks i64)(mbytes i64)(job i64))->(val)(let((err_enc i64(loadx i64(i64->ptr res_arr)errj 8 0))(j i64(+ errj 1)))(storex i64(i64->ptr res_arr)errj 8 0 0)(while(< j nchunks)(let((e i64(loadx i64(i64->ptr res_arr)j 8 0)))(if(or(==(and e 7)1)(==(and e 7)3))(call-void\"rt_w2p_msg_free\"(and e -8)))(storex i64(i64->ptr res_arr)j 8 0 0))(set! j(+ j 1)))(if(!= mbytes 0)(sys-void munmap job mbytes))(let((one i64(ptr->i64(alloca 8)))(tcr i64(tc-load base)))(store i64(i64->ptr one)0 err_enc)(store i64(i64->ptr(+ tcr 69656))0 0)(store i64(i64->ptr(+ tcr 69664))0 0)(store i64(i64->ptr(+ tcr 69672))0 one)(store i64(i64->ptr(+ tcr 69680))0 1)(store i64(i64->ptr(+ tcr 69688))0 0))(let*((err_msg val(call\"rt_w2p_pool_dec_out\"err_enc 0))(_clr i64(call\"rt_w2p_pool_rec_clear\")))(ret err_msg))))")
