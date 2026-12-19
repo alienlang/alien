@@ -2278,3 +2278,74 @@
       (list "w4e-a64-slot-disjoint-not-written"
         (xa-be-a64-leaf-slot-written-p '(stur-x 0 29 -24) -16)
         nil))))
+
+;; PRE/RO-PRE bailout helper splicing + 512-bit AVX-512/AVX2 leaf memset/memcpy vectorization regressions.
+(def xa-be-leaf-stc-pre-bail-vec-cases ()
+  (let* ((s-pre (cat "(air-module m"
+                     " (func bad ((x val)) -> (val) (attrs (effects trap div noreturn)) (block e ((x val)) (tailcall (sym bad) x)))"
+                     " (func good ((x val)) -> (val) (attrs (effects trap)) (block e ((x val)) (= (b i64) (l.val.bits x)) (= (r i64) (l.add b (i 8))) (= (v val) (l.fix.word r)) (ret v)))"
+                     " (func w ((x val) (em val)) -> (val) (attrs (effects trap div noreturn))"
+                     "  (block e ((x val) (em val)) (= (eb i64) (l.val.bits em)) (= (c b1) (l.eq eb (i 0))) (br c g b))"
+                     "  (block g () (tailcall (sym good) x))"
+                     "  (block b () (tailcall (sym bad) x))))"))
+         (m-pre (cdr (xa-air-parse-str s-pre)))
+         (fm-pre (xa-be-leaf-stc-fm (xa-air-mod-funcs m-pre) (map)))
+         (sp-pre (xa-be-leaf-splice-helpers (get fm-pre "w") fm-pre))
+         (un-pre (xa-be-leaf-unify-mod-data (get fm-pre "w") fm-pre '(("x" . "i32") ("em" . "i32")) "i32" nil))
+         (s-ro (cat "(air-module m"
+                    " (func bad ((p val)) -> (val) (attrs (effects read write trap div noreturn) (caps ffi)) (block e ((p val)) (tailcall (sym bad) p)))"
+                    " (func good ((p val)) -> (val) (attrs (effects read write trap div noreturn) (caps ffi)) (block e ((p val)) (= (v val) (h.const (i 7))) (ret v)))"
+                    " (func w ((p val)) -> (val) (attrs (effects read write trap div noreturn) (caps ffi))"
+                    "  (block e ((p val)) (= (pb i64) (l.val.bits p)) (= (pr i64) (l.shr pb (i 3))) (= (pp ptr) (l.i64.to.ptr pr) (cap ffi))"
+                    "   (= (ld i32) (l.load (type i32) pp (i 0))) (= (c b1) (l.eq ld (i 0))) (br c g b))"
+                    "  (block g () (tailcall (sym good) p))"
+                    "  (block b () (tailcall (sym bad) p))))"))
+         (m-ro (cdr (xa-air-parse-str s-ro)))
+         (fm-ro (xa-be-leaf-stc-fm (xa-air-mod-funcs m-ro) (map)))
+         (sp-ro (xa-be-leaf-splice-helpers (get fm-ro "w") fm-ro))
+         (s-wr (cat "(air-module m"
+                    " (func bad ((p val)) -> (val) (attrs (effects read write trap div noreturn) (caps ffi)) (block e ((p val)) (tailcall (sym bad) p)))"
+                    " (func good ((p val)) -> (val) (attrs (effects read write trap div noreturn) (caps ffi)) (block e ((p val)) (= (v val) (h.const (i 7))) (ret v)))"
+                    " (func w ((p val)) -> (val) (attrs (effects read write trap div noreturn) (caps ffi))"
+                    "  (block e ((p val)) (= (pb i64) (l.val.bits p)) (= (pr i64) (l.shr pb (i 3))) (= (pp ptr) (l.i64.to.ptr pr) (cap ffi))"
+                    "   (l.store (type i32) pp (i 0) (i 1)) (= (c b1) (l.eq pr (i 0))) (br c g b))"
+                    "  (block g () (tailcall (sym good) p))"
+                    "  (block b () (tailcall (sym bad) p))))"))
+         (m-wr (cdr (xa-air-parse-str s-wr)))
+         (fm-wr (xa-be-leaf-stc-fm (xa-air-mod-funcs m-wr) (map)))
+         (sp-wr (xa-be-leaf-splice-helpers (get fm-wr "w") fm-wr))
+         (f-fill (xa-be-leaf-st-fn
+                   (cat "(air-module m"
+                        " (func f ((p i64) (n i64) (v i64)) -> (i64) (attrs (effects read write div) (caps ffi))"
+                        "  (block entry ((p i64) (n i64) (v i64)) (= (dp ptr) (l.i64.to.ptr p) (cap ffi)) (= (l8 i64) (l.sub n (i 8))) (jump sh (i 0)))"
+                        "  (block sh ((i i64)) (attrs loop-header) (= (c b1) (l.le i l8)) (br c sb dn))"
+                        "  (block sb () (l.storex (type i64) dp i (i 1) (i 0) v) (= (i8 i64) (l.add i (i 8))) (jump sh i8))"
+                        "  (block dn () (ret n))))") "f"))
+         (fv-fill (xa-be-leaf-vec-mem-fn f-fill))
+         (f-copy (xa-be-leaf-st-fn
+                   (cat "(air-module m"
+                        " (func f ((d i64) (s i64) (n i64)) -> (i64) (attrs (effects read write div) (caps ffi))"
+                        "  (block entry ((d i64) (s i64) (n i64)) (= (dp ptr) (l.i64.to.ptr d) (cap ffi)) (= (sp ptr) (l.i64.to.ptr s) (cap ffi))"
+                        "   (= (l8 i64) (l.sub n (i 8))) (jump sh (i 0)))"
+                        "  (block sh ((i i64)) (attrs loop-header) (= (c b1) (l.le i l8)) (br c sb dn))"
+                        "  (block sb () (= (w i64) (l.loadx (type i64) sp i (i 1) (i 0))) (l.storex (type i64) dp i (i 1) (i 0) w)"
+                        "   (= (i8 i64) (l.add i (i 8))) (jump sh i8))"
+                        "  (block dn () (ret n))))") "f"))
+         (fv-copy (xa-be-leaf-vec-mem-fn f-copy))
+         (g512-bad (list '(0 ".L0") '(16 9 "rt_has_avx2_fma") '(28 9 9) '(5 "e" ".Ldn") '(343 0 6) '(105) '(0 ".Ldn") '(21)))
+         (g512-ok (list '(0 ".L0") '(16 9 "rt_has_avx512vl_dq") '(28 9 9) '(5 "e" ".Ldn") '(343 0 6) '(105) '(0 ".Ldn") '(21))))
+    (list
+      (list "pre-bail-splice-strict-pre-cuts-bad" (and (not (null sp-pre)) (xa-be-leaf-ub-verify-air-p sp-pre nil)) t)
+      (list "pre-bail-splice-strict-pre-unifies-t2" (and (pairp un-pre) (xa-be-leaf-fn-has-bail-p (nth 0 un-pre))) t)
+      (list "pre-bail-splice-ro-pre-cuts-bad" (and (not (null sp-ro)) (xa-be-leaf-ub-verify-air-p sp-ro nil)) t)
+      (list "pre-bail-splice-post-write-rejects" (null sp-wr) t)
+      (list "leaf-vec-mem-fill-emits-avx512-and-verifies"
+        (and (not (eq fv-fill f-fill)) (xa-be-leaf-fn-has-op-p fv-fill '("v.broadcast"))
+             (xa-be-leaf-fn-has-op-p fv-fill '("v.store"))
+             (car (xa-air-v-verify-fn-opts2 fv-fill nil (put (map) "f" fv-fill) (map) nil t))) t)
+      (list "leaf-vec-mem-copy-emits-avx512-and-verifies"
+        (and (not (eq fv-copy f-copy)) (xa-be-leaf-fn-has-op-p fv-copy '("v.load"))
+             (xa-be-leaf-fn-has-op-p fv-copy '("v.store"))
+             (car (xa-air-v-verify-fn-opts2 fv-copy nil (put (map) "f" fv-copy) (map) nil t))) t)
+      (list "leaf-avx512-guard-rejects-avx2-only" (xa-be-x64-leaf-avx2-guard-ok-p g512-bad ".Lb") nil)
+      (list "leaf-avx512-guard-accepts-avx512-flag" (xa-be-x64-leaf-avx2-guard-ok-p g512-ok ".Lb") t))))

@@ -2515,10 +2515,19 @@
 ;; when fn contains direct module-local calls/tailcalls, splices the acyclic helper DAG from fn-map into `fn-pre`
 ;; first, then runs Step 3-4.
 (def xa-be-leaf-unify-mod-data (fn fn-map cps cret mdata) (xa-be-leaf-unify-mod-data-opt fn fn-map cps cret mdata t))
-;; The same with the untagging passes enabled only when untag-p.
+;; The same with the untagging passes enabled only when untag-p; if full-budget splicing declines inside `unify`,
+;; retries once with tight RO-PRE bailout splicing (`384b / 2560i`) so cold non-leaf RO-PRE fallbacks bail cleanly.
 (def- xa-be-leaf-unify-mod-data-opt (fn fn-map cps cret mdata untag-p)
-  (let ((fn-pre (xa-be-leaf-splice-helpers fn fn-map)))
-    (if (null fn-pre) nil (xa-be-leaf-unify-data-opt fn-pre cps cret mdata untag-p))))
+  (let* ((fn-pre (xa-be-leaf-splice-helpers fn fn-map))
+         (r (if (null fn-pre) nil (xa-be-leaf-unify-data-opt fn-pre cps cret mdata untag-p))))
+    (if (or (not (null r)) (not (xa-be-leaf-fn-has-calls-p fn)) (null fn-map))
+      r
+      (let ((fn-tight (xa-be-leaf-splice-helpers-tight fn fn-map)))
+        (if (or (null fn-tight)
+                (and (not (null fn-pre))
+                     (fx= (xa-air-v-nblks (xa-air-fn-blocks fn-tight)) (xa-air-v-nblks (xa-air-fn-blocks fn-pre)))))
+          nil
+          (xa-be-leaf-unify-data-opt fn-tight cps cret mdata untag-p))))))
 
 ;; The same with the untagging passes enabled only when untag-p: `(lfn tags wits retry)`, retry non-nil when the
 ;; replayed script applied an untagging step (R11p, R16, R12, R13), so a backend decline of this clone is retried without
