@@ -1063,7 +1063,7 @@ static bool rt_ackpt_load_slice_one(RtState *st, const RtCkptOpenShard *rd, cons
  * RPC Dispatcher
  * ------------------------------------------------------------------------- */
 
-static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
+RT_NOINLINE static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                            char *payload, size_t payload_sz,
                                            char *errcode, char *errbuf, size_t errsz) {
     bool is_ckpt = (strncmp(verb, "CKPT_", 5) == 0);

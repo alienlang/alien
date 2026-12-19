@@ -329,8 +329,10 @@ static inline int rt_ptxz_decode(const void *blob, size_t avail, char **out, siz
  * cuModuleLoadDataEx interception
  * ------------------------------------------------------------------------------------------------------------- */
 
-/* ABI-compatible view of CUresult (*)(CUmodule *, const void *, unsigned, CUjit_option *, void **). */
-typedef int (*rt_ptxz_load_fn)(void *, const void *, unsigned int, void *, void **);
+/* Exact C prototype of CUresult (*)(CUmodule *, const void *, unsigned int, CUjit_option *, void **)
+ * matching rt_device_abi.h (CUmodule = struct CUmod_st *, CUjit_option = int) for strict -fsanitize=function. */
+struct CUmod_st;
+typedef int (*rt_ptxz_load_fn)(struct CUmod_st **, const void *, unsigned int, int *, void **);
 
 /* ---------------------------------------------------------------------------------------------------------------
  * Blob registry: the shim only ever decodes pointers to packer-emitted blobs, with their exact compile-time length.
@@ -394,8 +396,8 @@ static inline size_t rt_ptxz_registry_len(const void *img) {
 
 /* Loads img through real: images outside the blob registry pass straight through untouched; registered blobs are
  * decoded with their exact registered length, loaded, and freed. */
-static inline int rt_ptxz_load_with(rt_ptxz_load_fn real, void *mod, const void *img, unsigned int nopt,
-                                    void *opts, void **vals) {
+static inline int rt_ptxz_load_with(rt_ptxz_load_fn real, struct CUmod_st **mod, const void *img,
+                                    unsigned int nopt, int *opts, void **vals) {
     if (!real) return RT_PTXZ_CUDA_ERROR_INVALID_VALUE;
     size_t avail = img ? rt_ptxz_registry_len(img) : 0u;
     if (avail == 0) return real(mod, img, nopt, opts, vals);
@@ -428,16 +430,16 @@ static inline rt_ptxz_load_fn rt_ptxz_slot_get(int i) {
     return f;
 }
 
-static inline int rt_ptxz_shim0(void *m, const void *img, unsigned int n, void *o, void **v) {
+static inline int rt_ptxz_shim0(struct CUmod_st **m, const void *img, unsigned int n, int *o, void **v) {
     return rt_ptxz_load_with(rt_ptxz_slot_get(0), m, img, n, o, v);
 }
-static inline int rt_ptxz_shim1(void *m, const void *img, unsigned int n, void *o, void **v) {
+static inline int rt_ptxz_shim1(struct CUmod_st **m, const void *img, unsigned int n, int *o, void **v) {
     return rt_ptxz_load_with(rt_ptxz_slot_get(1), m, img, n, o, v);
 }
-static inline int rt_ptxz_shim2(void *m, const void *img, unsigned int n, void *o, void **v) {
+static inline int rt_ptxz_shim2(struct CUmod_st **m, const void *img, unsigned int n, int *o, void **v) {
     return rt_ptxz_load_with(rt_ptxz_slot_get(2), m, img, n, o, v);
 }
-static inline int rt_ptxz_shim3(void *m, const void *img, unsigned int n, void *o, void **v) {
+static inline int rt_ptxz_shim3(struct CUmod_st **m, const void *img, unsigned int n, int *o, void **v) {
     return rt_ptxz_load_with(rt_ptxz_slot_get(3), m, img, n, o, v);
 }
 
