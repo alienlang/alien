@@ -1,0 +1,288 @@
+#!/usr/bin/env alien-run
+;;; Real-production mutant testing for the f32_math Lean 4.36.0 formal verification suite.
+;;; Reads root manifests from bench/verify/f32_math/f32_math_roots.txt, positive-control checks
+;;; the unmutated proof module first, then injects 19 strictly non-equivalent faults directly into
+;;; the shared production Ziv macros and guards in temp copies of lib/f32_math.aln, re-extracts via
+;;; build/alien + build/alien-lean, verifies each mutated extraction compiles cleanly, and asserts
+;;; Lean 4.36.0 rejects the SPECIFIC pinned target theorem with a genuine proof error.
+(import sh :as sh)
+(import str :as s)
+
+;; Replace the unique occurrence of needle in haystack; fails if needle occurs 0 or >= 2 times.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; True iff lean --version reports exact release 4.36.0.
+(def- exact-lean-4360? ((ver str)) -> bool
+  (let ((idx (string-find ver "version 4.36.0" 0)))
+    (if (fx< idx 0)
+      nil
+      (let ((k (fx+ idx 14)))
+        (if (fx>= k (len ver))
+          t
+          (let ((ch (byte ver k)))
+            (or (fx= ch 44) (fx= ch 32) (fx= ch 10) (fx= ch 13))))))))
+
+;; Parse optional `--lean <path>` CLI argument; falls back to portable `sh/find-lean` when omitted.
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+;; Lookup roots CSV for mod-name from bench/verify/f32_math/f32_math_roots.txt.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; True iff name appears in xs.
+(def- in-list? ((name str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal name (car xs)) t)
+    (t (in-list? name (cdr xs)))))
+
+;; Extract exact unmodified AST forms matching mod/name in roots from a module body.
+(def- filter-mod-body ((mod-name str) (body (list any)) (roots (list str)) (defs (list str)) (exps (list str))) ->
+                      (values (list str) (list str))
+  (if (null body)
+    (values (reverse defs) (reverse exps))
+    (let ((f (car body)))
+      (if (and (pairp f) (pairp (cdr f))
+               (or (equal (str (car f)) "def") (equal (str (car f)) "def-")
+                   (equal (str (car f)) "defun") (equal (str (car f)) "defun-local"))
+               (in-list? (cat mod-name "/" (str (car (cdr f)))) roots))
+        (filter-mod-body mod-name (cdr body) roots (cons (format-sexp f) defs) (cons (str (car (cdr f))) exps))
+        (filter-mod-body mod-name (cdr body) roots defs exps)))))
+
+;; Locate (module <name> ...) inside macro-expanded AST and slice only the manifest root defs.
+(def- slice-expanded ((forms (list any)) (roots (list str))) -> (values i64 str)
+  (if (null forms)
+    (values 0 "")
+    (let ((f (car forms)))
+      (if (and (pairp f) (equal (str (car f)) "module") (pairp (cdr f)))
+        (let ((mname (str (car (cdr f)))))
+          (bind ((defs (list str)) (exps (list str))) (filter-mod-body mname (cdr (cdr f)) roots nil nil)
+            (values (length defs)
+                    (cat "(module " mname " (export " (s/join-nonempty exps " ") ")\n"
+                         (s/join-nonempty defs "\n") ")\n"))))
+        (slice-expanded (cdr forms) roots)))))
+
+;; Locate end line of theorem span in proof-file lines.
+(def- find-thm-end ((lines (list str)) (ln i64)) -> i64
+  (if (null lines)
+    ln
+    (let ((t0 (car lines)))
+      (if (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ") (s/starts-with t0 "end "))
+        (fx- ln 1)
+        (find-thm-end (cdr lines) (fx+ ln 1))))))
+
+;; Locate 1-indexed (start . end) line span of `theorem <name>` inside proof-file lines.
+(def- find-thm-span ((lines (list str)) (ln i64) (pfx str)) -> (pair i64 i64)
+  (cond
+    ((null lines) (cons -1 -1))
+    ((s/starts-with (car lines) pfx) (cons ln (find-thm-end (cdr lines) (fx+ ln 1))))
+    (t (find-thm-span (cdr lines) (fx+ ln 1) pfx))))
+
+;; Parse decimal integer prefix starting at position i of s; returns -1 if none.
+(def- parse-uint ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len s))
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t -1)))))
+
+;; True when Lean diagnostic reports a genuine proof error specifically inside [lo, hi] of proof-file.
+(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (car lines)))
+      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
+               (fx< (string-find ln "linter." 0) 0)
+               (fx< (string-find ln "unused" 0) 0)
+               (fx< (string-find ln "heartbeat" 0) 0)
+               (fx< (string-find ln "maximum recursion" 0) 0)
+               (fx< (string-find ln "unknown module" 0) 0)
+               (fx< (string-find ln "no such file" 0) 0))
+        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
+          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
+        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
+
+;; Positive control: build AlienPrelude + unmutated F32MathExtracted + verify F32MathProof passes cleanly.
+(def- build-positive-control ((lean-bin str) (base-dir str)) -> bool (!io !fs !exec !try)
+  (let* ((r0 (sh/exec-cmd (list "env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean")
+                                "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "F32MathExtracted.olean")
+                                  "bench/verify/f32_math/F32MathExtracted.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "env" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
+                                  "bench/verify/f32_math/F32MathProof.lean") "")
+               r1)))
+    (if (fx= (at r2 0) 0)
+      (progn (print "[PASS] positive control: unmutated F32MathExtracted + F32MathProof verified by Lean 4.36.0") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r2 1) (at r2 2))) nil))))
+
+;; Run one real-production mutant on lib/f32_math.aln -> re-extract -> compile -> assert proof rejection in target-thm.
+(def- run-mutant ((lean-bin str) (alien str) (alien-lean str) (dir str) (base-olean-dir str)
+                  (roots-csv str) (label str) (target-thm str) (needle str) (repl str)) -> i64 (!io !fs !exec !try)
+  (let* ((mdir (sh/path-join dir label))
+         (mlib (sh/path-join mdir "lib"))
+         (moln (sh/path-join mdir "olean"))
+         (proof-file "bench/verify/f32_math/F32MathProof.lean")
+         (pbody (sh/read-file-or proof-file ""))
+         (span (find-thm-span (s/split-lines pbody) 1 (cat "theorem " target-thm)))
+         (orig (sh/read-file-or "lib/f32_math.aln" "")))
+    (cond
+      ((fx< (car span) 0)
+       (progn (print-err (cat "[FAIL] mutant " label ": target theorem " target-thm " not found")) 1))
+      ((not (and (sh/mkdir-p mlib) (sh/mkdir-p moln)))
+       (progn (print-err (cat "[FAIL] mutant " label ": temp workspace setup failed")) 1))
+      (else
+       (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
+         (let ((mfile (sh/path-join mlib "f32_math.aln")))
+           (if (or (not matched) (not (sh/write-atomic mfile mutated 420)))
+             (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in lib/f32_math.aln")) 1)
+             (let* ((expanded (sh/path-join mdir "F32MathExtracted.expanded.aln"))
+                    (sliced (sh/path-join mdir "F32MathExtracted.roots.aln"))
+                    (ext-lean (sh/path-join mdir "F32MathExtracted.lean"))
+                    (ext-oln (sh/path-join moln "F32MathExtracted.olean"))
+                    (r-exp (sh/exec-cmd (list alien "--expand-macros" "--file" mfile "--lib-dir" mlib "--out" expanded) ""))
+                    (roots (s/split-str roots-csv ",")))
+               (if (not (fx= (at r-exp 0) 0))
+                 (progn (print-err (cat "[FAIL] mutant " label ": expand-macros failed: " (at r-exp 1) (at r-exp 2))) 1)
+                 (bind ((nkept i64) (mod-src str)) (slice-expanded (parse-lisp (sh/read-file-or expanded "")) roots)
+                   (if (or (not (fx= nkept (length roots))) (not (sh/write-atomic sliced mod-src 420)))
+                     (progn (print-err (cat "[FAIL] mutant " label ": root slice failed")) 1)
+                     (let ((r-ext (sh/exec-cmd (list alien-lean "--file" sliced "--roots" roots-csv
+                                                     "--module" "F32MathExtracted" "--import-prelude" "--out" ext-lean) "")))
+                       (if (not (fx= (at r-ext 0) 0))
+                         (progn (print-err (cat "[FAIL] mutant " label ": alien-lean failed: " (at r-ext 1) (at r-ext 2))) 1)
+                         (let* ((lp (cat moln ":" base-olean-dir))
+                                (r-dep (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lp)
+                                                          lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) "")))
+                           (if (not (fx= (at r-dep 0) 0))
+                             (progn (print-err (cat "[FAIL] mutant " label ": mutated extraction failed to compile: "
+                                                    (at r-dep 1) (at r-dep 2))) 1)
+                             (let* ((r-prf (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lp)
+                                                              lean-bin "-DwarningAsError=true" proof-file) ""))
+                                    (diag (cat (at r-prf 1) (at r-prf 2)))
+                                    (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
+                               (cond
+                                 ((fx= (at r-prf 0) 0)
+                                  (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean 4.36.0 proof gate!")) 1))
+                                 ((not hit)
+                                  (progn (print-err (cat "[FAIL] mutant " label " did not fail inside "
+                                                         target-thm " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
+                                 (else
+                                  (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm)) 0)))))))))))))))))))
+
+;; Execute all 19 planted-fault mutants sequentially, returning total failures (must be 0).
+(def- run-all-mutants ((lean-bin str) (alien str) (alien-lean str) (dir str) (base-dir str)
+                       (roots str) (cases (list (list str)))) -> i64 (!io !fs !exec !try)
+  (if (null cases)
+    0
+    (let ((c (car cases)))
+      (fx+ (run-mutant lean-bin alien alien-lean dir base-dir roots (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c))
+           (run-all-mutants lean-bin alien alien-lean dir base-dir roots (cdr cases))))))
+
+;; Define 19 strictly non-equivalent planted-fault mutants in shared production Ziv macros of lib/f32_math.aln.
+(def- mutant-cases () -> (list (list str))
+  (list
+    (list "M01_exp_bits_shift_51" "ziv_exp_bits_eq"
+          "(defmacro ziv-exp-bits-expr (b) `(u64-and (u64-shr ,b 52) 2047))"
+          "(defmacro ziv-exp-bits-expr (b) `(u64-and (u64-shr ,b 51) 2047))")
+    (list "M02_exp_bits_mask_1023" "ziv_exp_bits_eq"
+          "(defmacro ziv-exp-bits-expr (b) `(u64-and (u64-shr ,b 52) 2047))"
+          "(defmacro ziv-exp-bits-expr (b) `(u64-and (u64-shr ,b 52) 1023))")
+    (list "M03_norm_exp_lo_896" "ziv_normal_exp_iff"
+          "(defmacro ziv-normal-exp-expr (e) `(u64< (u64- ,e 897) 254))"
+          "(defmacro ziv-normal-exp-expr (e) `(u64< (u64- ,e 896) 254))")
+    (list "M04_norm_exp_hi_255" "ziv_normal_exp_iff"
+          "(defmacro ziv-normal-exp-expr (e) `(u64< (u64- ,e 897) 254))"
+          "(defmacro ziv-normal-exp-expr (e) `(u64< (u64- ,e 897) 255))")
+    (list "M05_scal_exp_lo_896" "ziv_scalar_exp_iff"
+          "(defmacro ziv-scalar-exp-expr (e) `(u64< (u64- ,e 897) 253))"
+          "(defmacro ziv-scalar-exp-expr (e) `(u64< (u64- ,e 896) 253))")
+    (list "M06_scal_exp_hi_254" "ziv_scalar_exp_iff"
+          "(defmacro ziv-scalar-exp-expr (e) `(u64< (u64- ,e 897) 253))"
+          "(defmacro ziv-scalar-exp-expr (e) `(u64< (u64- ,e 897) 254))")
+    (list "M07_low_center_minus1" "ziv_low_safe_iff"
+          "(u64> (u64-and (u64+ ,b (u64+ 268435456 ,err)) 536870911) (u64+ ,err ,err))"
+          "(u64> (u64-and (u64+ ,b (u64+ 268435455 ,err)) 536870911) (u64+ ,err ,err))")
+    (list "M08_low_center_plus16" "ziv_low_safe_iff"
+          "(u64> (u64-and (u64+ ,b (u64+ 268435456 ,err)) 536870911) (u64+ ,err ,err))"
+          "(u64> (u64-and (u64+ ,b (u64+ 268435472 ,err)) 536870911) (u64+ ,err ,err))")
+    (list "M09_low_mask_28bit" "ziv_low_safe_iff"
+          "(u64> (u64-and (u64+ ,b (u64+ 268435456 ,err)) 536870911) (u64+ ,err ,err))"
+          "(u64> (u64-and (u64+ ,b (u64+ 268435456 ,err)) 268435455) (u64+ ,err ,err))")
+    (list "M10_low_ge_boundary" "ziv_low_safe_iff"
+          "(u64> (u64-and (u64+ ,b (u64+ 268435456 ,err)) 536870911) (u64+ ,err ,err))"
+          "(u64>= (u64-and (u64+ ,b (u64+ 268435456 ,err)) 536870911) (u64+ ,err ,err))")
+    (list "M11_low_single_err" "ziv_low_safe_iff"
+          "(u64> (u64-and (u64+ ,b (u64+ 268435456 ,err)) 536870911) (u64+ ,err ,err))"
+          "(u64> (u64-and (u64+ ,b (u64+ 268435456 ,err)) 536870911) ,err)")
+    (list "M12_round_bits_trunc" "ziv_round_bits_exact"
+          "(defmacro ziv-round-bits-expr (b) `(u64-and (u64+ ,b 268435456) 18446744073172680704))"
+          "(defmacro ziv-round-bits-expr (b) `(u64-and (u64+ ,b 0) 18446744073172680704))")
+    (list "M13_round_bits_dirty_mask" "ziv_round_bits_exact"
+          "(defmacro ziv-round-bits-expr (b) `(u64-and (u64+ ,b 268435456) 18446744073172680704))"
+          "(defmacro ziv-round-bits-expr (b) `(u64-and (u64+ ,b 268435456) 18446744073441116160))")
+    (list "M14_binade_err_2pow28" "ziv_binade_safe_err_iff"
+          "(and (fx>= err 0) (fx< err 134217728))"
+          "(and (fx>= err 0) (fx< err 268435456))")
+    (list "M15_binade_neg_err_admit" "ziv_binade_safe_err_iff"
+          "(and (fx>= err 0) (fx< err 134217728))"
+          "(and (fx>= err -1) (fx< err 134217728))")
+    (list "M16_low_safe_drops_err_guard" "ziv_low_safe_rejects_invalid_err"
+          "(and (ziv-binade-safe-err? err) (ziv-low-ok-expr low29 err))"
+          "(ziv-low-ok-expr low29 err)")
+    (list "M17_scalar_ok_uses_normal_exp" "ziv_scalar_bits_select_refines_rne"
+          "(defmacro ziv-scalar-ok-expr (b err) `(and (ziv-scalar-exp-expr (ziv-exp-bits-expr ,b)) (ziv-low-ok-expr ,b ,err)))"
+          "(defmacro ziv-scalar-ok-expr (b err) `(and (ziv-normal-exp-expr (ziv-exp-bits-expr ,b)) (ziv-low-ok-expr ,b ,err)))")
+    (list "M18_raw_ok_uses_scalar_exp" "ziv_raw_bits_ok_iff"
+          "(defmacro ziv-raw-ok-expr (b err) `(and (ziv-normal-exp-expr (ziv-exp-bits-expr ,b)) (ziv-low-ok-expr ,b ,err)))"
+          "(defmacro ziv-raw-ok-expr (b err) `(and (ziv-scalar-exp-expr (ziv-exp-bits-expr ,b)) (ziv-low-ok-expr ,b ,err)))")
+    (list "M19_dual_select_mask28" "ziv_dual_select_refines_rne_across_binades"
+          "(ziv-safe? exp (fxand approx-sig 536870911) err)"
+          "(ziv-safe? exp (fxand approx-sig 268435455) err)")))
+
+;; Main entry point: verifies Lean 4.36.0, runs positive control, then kills all 19 production mutants.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((lean-bin (parse-lean-arg (cdr (sys-argv))))
+         (alien (sh/abs-path "build/alien"))
+         (alien-lean (sh/abs-path "build/alien-lean"))
+         (manifest (sh/read-file-or "bench/verify/f32_math/f32_math_roots.txt" ""))
+         (roots (find-manifest-roots (s/split-lines manifest) "F32MathExtracted")))
+    (cond
+      ((fx= (len lean-bin) 0) (progn (print-err "[FAIL] lean 4.36.0 binary not found") 1))
+      ((or (not (sh/exec-p alien)) (not (sh/exec-p alien-lean)))
+       (progn (print-err "[FAIL] missing build/alien or build/alien-lean") 1))
+      ((fx= (len roots) 0) (progn (print-err "[FAIL] missing F32MathExtracted entry in f32_math_roots.txt") 1))
+      (else
+       (let* ((rv (sh/exec-cmd (list lean-bin "--version") ""))
+              (ver (cat (at rv 1) (at rv 2))))
+         (if (or (not (fx= (at rv 0) 0)) (not (exact-lean-4360? ver)))
+           (progn (print-err (cat "[FAIL] expected Lean 4.36.0, got: " ver)) 1)
+           (let ((fails (sh/with-temp-dir "f32-math-mut"
+                          (lambda ((dir str))
+                            (let ((base-dir (sh/path-join dir "base")))
+                              (if (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir))
+                                (run-all-mutants lean-bin alien alien-lean dir base-dir roots (mutant-cases))
+                                1))))))
+             (if (fx= fails 0)
+               (progn (print "[PASS] f32_math mutant gate: 19/19 real-production mutants KILLED by Lean 4.36.0") 0)
+               (progn (print-err (cat "[FAIL] f32_math mutant gate: " (str fails) " failure(s)")) 1)))))))))
