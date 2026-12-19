@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 352" width="390" height="352" role="img" aria-label="Offline-First QueryState and OutboxState Pipeline">
+  <title>Offline-First QueryState and OutboxState Pipeline</title>
+  <desc>Three-step durable outbox flow from O(1) enqueue through atomic AlienDB Mobile WAL commit to out-of-order ACK deduplication.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2" y="2" width="382" height="348" rx="12" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="16" y="30" font-size="16.5" font-weight="700" fill="#1f2328">Offline-First Data &amp; Outbox Engine</text>
+  <text x="16" y="50" font-size="13.0" fill="#57606a">Pure data.aln + durable AlienDB Mobile WAL</text>
+  <rect x="16" y="64" width="354" height="50" rx="9" fill="#ffffff" stroke="#1d4ed8" stroke-width="1.2"/>
+  <text x="26" y="85" font-size="14.2" font-weight="700" fill="#1d4ed8">1. outbox-enqueue (O(1) HAMT)</text>
+  <text x="26" y="105" font-size="13.0" fill="#57606a">Intrusive FIFO; 5,000 ops in 3.34 ms</text>
+  <line x1="193" y1="114" x2="193" y2="128" stroke="#1d4ed8" stroke-width="2"/>
+  <polygon points="188,124 198,124 193,131" fill="#1d4ed8"/>
+  <rect x="16" y="132" width="354" height="50" rx="9" fill="#ffffff" stroke="#6d28d9" stroke-width="1.2"/>
+  <text x="26" y="153" font-size="14.2" font-weight="700" fill="#6d28d9">2. outbox-stage-txn -&gt; WAL</text>
+  <text x="26" y="173" font-size="13.0" fill="#57606a">Atomic DbTxn + fdatasync durability fence</text>
+  <line x1="193" y1="182" x2="193" y2="196" stroke="#6d28d9" stroke-width="2"/>
+  <polygon points="188,192 198,192 193,199" fill="#6d28d9"/>
+  <rect x="16" y="200" width="354" height="50" rx="9" fill="#ffffff" stroke="#0f766e" stroke-width="1.2"/>
+  <text x="26" y="221" font-size="14.2" font-weight="700" fill="#0f766e">3. outbox-ack (Out-of-Order)</text>
+  <text x="26" y="241" font-size="13.0" fill="#57606a">O(1) unlink + 1,024-op dedup ring</text>
+  <rect x="16" y="264" width="171" height="72" rx="9" fill="#eef2f6" stroke="#d0d7de" stroke-width="1"/>
+  <text x="26" y="286" font-size="14.0" font-weight="700" fill="#1f2328">QueryState</text>
+  <text x="26" y="306" font-size="13.0" fill="#57606a">IDLE -&gt; LOADING</text>
+  <text x="26" y="325" font-size="13.0" fill="#57606a">READY / ERROR</text>
+  <rect x="199" y="264" width="171" height="72" rx="9" fill="#ccfbf1" stroke="#0f766e" stroke-width="1"/>
+  <text x="209" y="286" font-size="14.0" font-weight="700" fill="#1f2328">Pure Core</text>
+  <text x="209" y="306" font-size="13.0" fill="#1f2328">--caps none lib</text>
+  <text x="209" y="325" font-size="13.0" fill="#1f2328">fs,try in shell</text>
+</svg>
