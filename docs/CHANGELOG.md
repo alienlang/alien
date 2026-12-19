@@ -2,9 +2,11 @@
 
 Daily engineering summaries of `main` since Alien's initial public snapshot (`74db74d495`, `2026-12-02`, `America/Los_Angeles`). Each daily page (~1 page) covers important new features, performance wins, bug fixes and hardening, and formal verification and testing milestones, crediting community PR and issue contributors inline (or in a compact grouped `Community Contributors` bullet on high-volume days to keep entries readable).
 
-**Coverage:** `2026-12-02` through `2026-12-17` (`16` complete days, `5,014` first-parent commits on `main`).
+**Coverage:** `2026-12-02` through `2026-12-17` (`16` complete days, `5,014` first-parent commits on `main`), plus in-progress `2026-12-18` highlights below.
 
 ## Notable Landings (2026-12-18, In Progress)
+
+- **Unified Dual-Body Verified Hardware-Leaf Convention (`make verify-hw-leaves`):** Codified Alien's cross-pillar dual-body hardware-leaf architecture in [Dual-Body Verified Hardware Leaves](VERIFIED-HARDWARE-LEAVES.md), [`bench/verify/alien_s/DualBodyLeafContract.lean`](../bench/verify/alien_s/DualBodyLeafContract.lean) (20 Init-only Lean 4.36.0 theorems, `0 sorry`, standard axioms only), and [`tools/scripts/verify_hw_leaves.aln`](../tools/scripts/verify_hw_leaves.aln) (12 registered families across `crypto`, `audio_rt`, `media_mobile`, `ml`, and `alien_s` with zero `src/` changes). Clean-room design inspiration credit: Anthropic's [`anthropics/rattle`](https://github.com/anthropics/rattle) (Anthropic PBC, Apache-2.0) for the dual-body verified hardware-leaf pattern; implemented 100% clean-room in pure Alien and Lean 4 with zero verbatim copying.
 
 - **[AlienTrain-GPU](ALIEN-TRAIN-GPU-DESIGN.md) Dual-Arch A100 & H100 (`b0455f5e2d`):** Pure-Alien Transformer pre-training, 8B LoRA, and 8B GRPO engine achieving `5/5 #1` on H100 `sm_90a` (`1.006x-1.096x` vs `PyTorch 2.17 + torch.compile`, `12.5x-85.8x` faster cold start, up to `-14.44 GiB` VRAM) with `63/63` Lean 4 proofs.
 - **[AlienTouch Kit](TOUCH-KIT.md) (`3f22ec3350`, `3e22a0cc94`, `25bf2b70df`):** Opt-in batteries-included UI and app-services kit (`0 B` core bloat, `22/22` Lean 4 proofs, real iOS 26.2 + Android 15 Retina screenshots).
