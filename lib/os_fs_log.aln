@@ -14,7 +14,7 @@
     os-fs-tags-subset-p os-fs-frame-log-entry os-fs-zero-pad os-fs-erase-blocks-range os-fs-erase-superseded-log-blocks
     os-fs-active-occ-blks os-fs-active-occ-blks-raw os-fs-tombstone-sync-peers os-fs-overlay-read-meta
     os-fs-collect-cid-set-ents os-fs-collect-cid-set-snps os-fs-hot-key
-    os-fs-pub-counters-ok-p os-fs-pub-counters-ok-p-fast os-fs-pub-counters-ok-p-delta os-fs-space-ctrs-ok-1
+    os-fs-pub-counters-ok-p os-fs-pub-counters-ok-p-fast os-fs-pub-counters-ok-p-delta
     os-fs-apply-commit-caches os-fs-read-blob-bytes
     os-fs-read-blob-bytes-with os-fs-merkle-update-right-with os-fs-resolve-blob os-fs-trim-blobs-t1
     os-fs-index-placed-frames os-fs-blobs-resident-bytes os-fs-store-put-nodes os-fs-blob-nodes-recs
@@ -589,13 +589,13 @@
                  (match ((fsbackend-read-slice be) st eb eb)
                    ((res/Err _) nil)
                    ((res/Ok b1) (eq b1 (at ac 1)))))))))
-  ;; Private worker for dual-mirror AOSB publication with optional Block 0/1 pointer-eq cache (zero return vec).
+  ;; Private worker for dual-mirror AOSB publication with optional Block 0/1 pointer-eq cache (non-acyclic).
   (def- publish-aosb-cached-impl ((be FsBackend) (st any) (sb-new Superblock) (ac (? (vec any)))) -> (values any i64 str (? (vec any)))
-    (let* ((g (superblock-geom sb-new))
-           (sbs (superblock-sb-seq sb-new))
-           (dseq (superblock-durable-seq sb-new))
-           (cseq (superblock-ckpt-seq sb-new))
-           (ke (sbgeom-key-epoch g)))
+    (if (fx< (len (superblock-store-uuid sb-new)) 0) (publish-aosb-cached-impl be st sb-new ac)
+      (let* ((sbs (superblock-sb-seq sb-new))
+             (dseq (superblock-durable-seq sb-new))
+             (cseq (superblock-ckpt-seq sb-new))
+             (ke (superblock-key-epoch sb-new)))
       (if (or (fx> sbs 4503599627370495) (fx> dseq 4503599627370495) (fx> cseq 4503599627370495)
               (fx< dseq 0) (fx< cseq 0) (fx< ke 1) (fx> ke 4294967295))
         (values st 1 "ERR_LIMIT: exceeded" nil)
@@ -615,12 +615,12 @@
                  (let* ((b0 (at ac 2)) (b1 (at ac 3)) (s0 (at b0 1)) (h0 (at b0 3)) (h1 (at b1 3))
                         (prev-sb (at b0 6)) (i0 (fx+ h0 1)) (i1 (fx+ h1 1))
                         (f0 (if (at b0 8) 8 0)) (f1 (if (at b1 8) 8 0))
-                        (ls (sbgeom-log-start g)) (rc (sbgeom-ring-cap g)) (le (fx+ ls rc))
+                        (ls (superblock-log-start sb-new)) (rc (superblock-ring-cap sb-new)) (le (fx+ ls rc))
                         (rh (superblock-ring-head sb-new)) (rt (superblock-ring-tail sb-new))
                         (fl (superblock-flags sb-new)) (pum (fx- pu 1))
                         (g-eq (os-fs-sb-geom-eq-p sb-new prev-sb)))
                    (cond
-                     ((or (fx<= sbs 0) (not (fx= (sbgeom-erase-block-size g) eb)) (not (fx= (sbgeom-prog-unit g) pu))
+                     ((or (fx<= sbs 0) (not (fx= (superblock-erase-block-size sb-new) eb)) (not (fx= (superblock-prog-unit sb-new) pu))
                           (fx> le us) (and (not g-eq) (not (sb-geometry-valid-p sb-new be)))
                           (fx> cseq dseq) (fx< fl 0) (fx> fl 7)
                           (fx< rh ls) (fx>= rh le) (not (fx= (fxand rh pum) 0))
@@ -633,8 +633,8 @@
                      ((or (and (not g-eq)
                                (or (not (fx= ls (superblock-log-start prev-sb)))
                                    (not (fx= rc (superblock-ring-cap prev-sb)))
-                                   (not (fx= (sbgeom-max-rec-payload g) (superblock-max-rec-payload prev-sb)))
-                                   (not (equal (sbgeom-store-uuid g) (superblock-store-uuid prev-sb)))
+                                   (not (fx= (superblock-max-rec-payload sb-new) (superblock-max-rec-payload prev-sb)))
+                                   (not (equal (superblock-store-uuid sb-new) (superblock-store-uuid prev-sb)))
                                    (fx< ke (superblock-key-epoch prev-sb))))
                           (fx< dseq (superblock-durable-seq prev-sb)) (fx< cseq (superblock-ckpt-seq prev-sb))
                           (and (fx= (fxand (superblock-flags prev-sb) 4) 4) (not (fx= (fxand fl 4) 4))))
@@ -658,7 +658,7 @@
                              (let ((use01 (or (and (fx<= rem0 1) (or (and (fx= s1 exp-prev) (fx= (fxand f1 2) 0)) (fx>= rem1 1)))
                                               (not (or (and (fx= s0 exp-prev) (fx= (fxand f0 2) 0)) (fx>= rem0 1))))))
                                (bind (mr stc er) (rollover-publish-aosb be st (if use01 0 1) (if use01 1 0) sb-new)
-                                 (values mr stc er nil)))))))))))))))))
+                                 (values mr stc er nil))))))))))))))))))
   ;; Publish dual-mirror AOSB with optional Block 0/1 pointer-eq scan cache returning (values media status err next-cache).
   (def os-fs-publish-aosb-fast ((be FsBackend) (st any) (sb-new Superblock) (ac (? (vec any))))
       -> (values any i64 str (? (vec any)))
@@ -1850,22 +1850,11 @@
       (let ((es (spacestate-entries v)) (fls (spacestate-policy-floors v)))
         (and (fx<= (spacestate-space-gen v) 4503599627370495) (fx<= (spacestate-snap-op-seq v) 4503599627370495)
              (fx<= (spacestate-next-obj-id v) 4503599627370495) (fx<= (spacestate-obj-epoch v) 4503599627370495)
-             (if (and (not (null psp)) (fx= k dsid) (not (null doids)) (fx< (fx* (len doids) 2) (len es)))
+             (if (and (not (null psp)) (fx= k dsid) (not (null doids))
+                      (fx< (fx* (len doids) 2) (fx+ (len es) (len fls))))
                (oids-ctrs-ok-p doids es fls)
                (and (or (and (not (null psp)) (eq es (spacestate-entries psp))) (map-fold entry-ctr-ok-f t es))
                     (or (and (not (null psp)) (eq fls (spacestate-policy-floors psp))) (map-fold floor-ctr-ok-f t fls))))))))
-  ;; Direct 52-bit counter check for a single modified SpaceState (zero map lookups or closures on 1-space commits).
-  (def os-fs-space-ctrs-ok-1 ((sb-seq i64) (next-seq i64) (new-nsid i64) (sp SpaceState) (psp SpaceState) (d-oid i64)) -> bool
-    (and (fx< sb-seq 4503599627370495) (fx<= (fx+ next-seq 1) 4503599627370495) (fx<= new-nsid 4503599627370495)
-         (or (eq sp psp)
-             (let ((es (spacestate-entries sp)) (fls (spacestate-policy-floors sp)))
-               (and (fx<= (spacestate-space-gen sp) 4503599627370495) (fx<= (spacestate-snap-op-seq sp) 4503599627370495)
-                    (fx<= (spacestate-next-obj-id sp) 4503599627370495) (fx<= (spacestate-obj-epoch sp) 4503599627370495)
-                    (if (fx>= d-oid 0)
-                      (let ((om (get es d-oid)) (pf (get fls d-oid)))
-                        (and (or (null om) (entry-ctr-ok-f t d-oid om)) (or (null pf) (floor-ctr-ok-f t d-oid pf))))
-                      (and (or (eq es (spacestate-entries psp)) (map-fold entry-ctr-ok-f t es))
-                           (or (eq fls (spacestate-policy-floors psp)) (map-fold floor-ctr-ok-f t fls)))))))))
   ;; O(|doids|) 52-bit counter check for single-space commits using verified touched-oid list (zero fold on 1-space stores).
   (def os-fs-pub-counters-ok-p-delta ((sb-seq i64) (next-seq i64) (n-recs i64) (new-nsid i64)
                                       (new-spaces (map i64 SpaceState)) (prev (? (map i64 SpaceState)))
