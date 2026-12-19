@@ -309,13 +309,13 @@
           (v1 (otel-lower-hex-val (byte hdr 1))))
       (and (fx>= v0 0) (fx>= v1 0) (not (and (fx= v0 15) (fx= v1 15))))))
 
-  ;; True iff hdr length matches version: exactly 55 for "00"; 55 or >= 57 with '-' + visible ASCII for 01..fe.
+  ;; True iff hdr length matches version: exactly 55 for "00"; 55 or >= 56 with '-' + visible ASCII for 01..fe.
   (def- tp-length-ok-p ((hdr str) (ver str)) -> bool
     (let ((n (len hdr)))
       (if (equal ver "00")
         (fx= n 55)
         (or (fx= n 55)
-            (and (fx>= n 57) (fx= (byte hdr 55) 45) (visible-ascii-range-p hdr 56 n))))))
+            (and (fx>= n 56) (fx= (byte hdr 55) 45) (visible-ascii-range-p hdr 56 n))))))
 
   ;; Strictly parse a W3C Level 1 traceparent, preserving ALL 8 trace-flags bits across versions 00..fe.
   (def otel-parse-traceparent ((hdr str)) -> (res/Result OtelTraceparent str)
@@ -445,7 +445,7 @@
                    (and (fx= c0 63) (fx= c1 63))
                    (and (fx= c0 48) (fx= c1 48))
                    (not (or (fx= n 55)
-                            (and (fx>= n 57) (fx= (byte hdr 55) 45) (visible-ascii-range-p hdr 56 n)))))
+                            (and (fx>= n 56) (fx= (byte hdr 55) 45) (visible-ascii-range-p hdr 56 n)))))
              ""
              (tp-decode-lut hdr remote)))))))
 
@@ -1954,8 +1954,7 @@
                      ((and (fx<= bn 1023) (not (fx= (fxand (byte (CHAR-CLASS-LUT) (byte bag 0)) 4) 0)))
                       (let ((br (bag-canon-sm bag 1 4 1 0)))
                         (cond
-                          ((fx= br 0) t)
-                          ((fx> br 0) (canon-dups-ok-p bag br))
+                          ((fx>= br 0) t)
                           ((fx= br -2) (or (bag-canonical-fast-loop bag 0 bn 0 0) (otel-baggage-valid-p bag)))
                           (t (otel-baggage-valid-p bag)))))
                      (t (otel-baggage-valid-p bag)))))
