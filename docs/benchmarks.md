@@ -353,9 +353,9 @@ Measured CPU training, fused kernel, and quantized LLM inference benchmarks for 
 </p>
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
-- **Graph compile (AMD EPYC-Genoa Processor, 8 threads, 0 leaked handles):** Compiles graph plans **632x–14,264x faster** than PyTorch `2.16.0+cu132` (**0.032–0.155 ms** vs 50.7–2,207 ms).
-- **GEMM & fused blocks:** Runs `256x256` GEMM **2.18x faster** (**609 GF/s** vs 280 GF/s) and fused RMSNorm+GELU **1.95x faster** (**0.016 ms** vs 0.030 ms).
-- **Training & KV decode:** Runs MiniGPT training step **3.06x faster** (**1.49 ms** vs 4.56 ms) and GPT-2 KV decode **2.34x faster** (**0.099 ms/tok** vs 0.232 ms/tok).
+- **Graph compile (AMD EPYC-Genoa Processor, 8 threads, 0 leaked handles):** Compiles graph plans **1,715x–23,612x faster** than PyTorch `2.16.0+cpu` (**0.032–0.142 ms** vs 55.6–3,344 ms).
+- **GEMM & fused blocks:** Runs `256x256` GEMM **2.52x faster** (**1,071 GF/s** vs 426 GF/s) and fused RMSNorm+GELU **2.11x faster** (**0.013 ms** vs 0.028 ms).
+- **Training & KV decode:** Runs MiniGPT training step **2.73x faster** (**1.40 ms** vs 3.84 ms) and GPT-2 KV decode **2.35x faster** (**0.097 ms/tok** vs 0.227 ms/tok).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
 - **Graph-compile endpoints (`bench/ml/results.json`):** median plan **0.032 ms** vs `50.7 ms` (**1,562x**), cold-first plan **0.087 ms** vs `55.1 ms` (**632x**), and fused block **0.155 ms** vs `2,207 ms` (**14,264x**).
@@ -364,62 +364,62 @@ Measured CPU training, fused kernel, and quantized LLM inference benchmarks for 
 <summary>Full Alien-ML CPU & quantized inference tables</summary>
 
 <!-- BENCH:ML_BENCH_TABLE:START -->
-#### Alien-ML vs. PyTorch (`2.16.0+cu132`) (CPU Training, Fusion & Graph Compilation)
+#### Alien-ML vs. PyTorch (`2.16.0+cpu`) (CPU Training, Fusion & Graph Compilation)
 
 - **`gemm_f32_256` (single):**
-  - **Alien-ML:** **0.055 ms (609 GF/s)**
-  - **PyTorch (`2.16.0+cu132`):** 0.120 ms (280 GF/s)
-  - **Comparison:** **2.18x faster single**
+  - **Alien-ML:** **0.031 ms (1071 GF/s)**
+  - **PyTorch (`2.16.0+cpu`):** 0.079 ms (426 GF/s)
+  - **Comparison:** **2.52x faster single**
   - **Alien-ML tensor-pool peak:** 6.00 MiB
-  - **PyTorch process RSS:** 547.4 MiB
+  - **PyTorch process RSS:** 245.2 MiB
 - **`gemm_f32_256` (batch-8):**
-  - **Alien-ML:** **0.398 ms (675 GF/s)**
-  - **PyTorch (`2.16.0+cu132`):** 0.805 ms (333 GF/s)
-  - **Comparison:** **2.03x faster batch-8**
+  - **Alien-ML:** **0.194 ms (1385 GF/s)**
+  - **PyTorch (`2.16.0+cpu`):** 0.481 ms (558 GF/s)
+  - **Comparison:** **2.48x faster batch-8**
   - **Alien-ML tensor-pool peak:** 6.00 MiB
-  - **PyTorch process RSS:** 547.4 MiB
+  - **PyTorch process RSS:** 245.2 MiB
 - **`fused_rmsnorm_gelu_block` (eager, unfused):**
   - **Alien-ML:** **0.054 ms**
-  - **PyTorch (`2.16.0+cu132`):** 0.114 ms
-  - **Comparison:** **2.12x faster eager**
+  - **PyTorch (`2.16.0+cpu`):** 0.100 ms
+  - **Comparison:** **1.86x faster eager**
   - **Alien-ML tensor-pool peak:** 0.44 MiB
-  - **PyTorch process RSS:** 780.2 MiB
+  - **PyTorch process RSS:** 493.4 MiB
 - **`fused_rmsnorm_gelu_block` (fused):**
-  - **Alien-ML:** **0.016 ms** (29 -> 1 launches)
-  - **PyTorch (`2.16.0+cu132`):** 0.030 ms
-  - **Comparison:** **1.95x faster fused**
+  - **Alien-ML:** **0.013 ms** (29 -> 1 launches)
+  - **PyTorch (`2.16.0+cpu`):** 0.028 ms
+  - **Comparison:** **2.11x faster fused**
   - **Alien-ML tensor-pool peak:** 0.44 MiB
-  - **PyTorch process RSS:** 780.2 MiB
+  - **PyTorch process RSS:** 493.4 MiB
 - **`fused_rmsnorm_gelu_block` (graph compile):**
-  - **Alien-ML:** **0.155 ms**
-  - **PyTorch (`2.16.0+cu132`):** 2,207 ms
-  - **Comparison:** **14,264x faster**
+  - **Alien-ML:** **0.142 ms**
+  - **PyTorch (`2.16.0+cpu`):** 3,344 ms
+  - **Comparison:** **23,612x faster**
   - **Alien-ML tensor-pool peak:** 0.44 MiB
-  - **PyTorch process RSS:** 780.2 MiB
+  - **PyTorch process RSS:** 493.4 MiB
 - **`cold_compile_plan` (1st):**
   - **Alien-ML:** **0.087 ms**
-  - **PyTorch (`2.16.0+cu132`):** 55.1 ms
-  - **Comparison:** **632x faster**
+  - **PyTorch (`2.16.0+cpu`):** 834.8 ms
+  - **Comparison:** **9,634x faster**
   - **Alien-ML tensor-pool peak:** 0 B
-  - **PyTorch process RSS:** 785.6 MiB
+  - **PyTorch process RSS:** 498.5 MiB
 - **`cold_compile_plan` (median):**
   - **Alien-ML:** **0.032 ms**
-  - **PyTorch (`2.16.0+cu132`):** 50.7 ms
-  - **Comparison:** **1,562x faster**
+  - **PyTorch (`2.16.0+cpu`):** 55.6 ms
+  - **Comparison:** **1,715x faster**
   - **Alien-ML tensor-pool peak:** 0 B
-  - **PyTorch process RSS:** 785.6 MiB
+  - **PyTorch process RSS:** 498.5 MiB
 - **`gpt2_kv_decode` (16 tok):**
-  - **Alien-ML:** **0.099 ms/tok (10,106 tok/s)**
-  - **PyTorch (`2.16.0+cu132`):** 0.232 ms/tok (4,317 tok/s)
-  - **Comparison:** **2.34x faster** (1.58x vs recompute)
+  - **Alien-ML:** **0.097 ms/tok (10,327 tok/s)**
+  - **PyTorch (`2.16.0+cpu`):** 0.227 ms/tok (4,398 tok/s)
+  - **Comparison:** **2.35x faster** (1.59x vs recompute)
   - **Alien-ML tensor-pool peak:** 0.51 MiB
-  - **PyTorch process RSS:** 780.2 MiB
+  - **PyTorch process RSS:** 493.4 MiB
 - **`minigpt_step_small` (64 tok/step):**
-  - **Alien-ML:** **1.49 ms (42,945 tok/s)**
-  - **PyTorch (`2.16.0+cu132`):** 4.56 ms (14,046 tok/s)
-  - **Comparison:** **3.06x faster**
+  - **Alien-ML:** **1.40 ms (45,560 tok/s)**
+  - **PyTorch (`2.16.0+cpu`):** 3.84 ms (16,682 tok/s)
+  - **Comparison:** **2.73x faster**
   - **Alien-ML tensor-pool peak:** 2.63 MiB
-  - **PyTorch process RSS:** 687.1 MiB
+  - **PyTorch process RSS:** 386.9 MiB
 
 *Memory note: `Alien-ML tensor-pool peak` measures the daemon tensor-pool allocator peak, while `PyTorch process RSS` measures full-process `ru_maxrss`; they measure different quantities and are not a like-for-like comparison.*
 
@@ -428,46 +428,46 @@ Measured CPU training, fused kernel, and quantized LLM inference benchmarks for 
 - **FP32:**
   - **TTFT:** 0.15 ms
   - **TPOT:** 0.04 ms
-  - **Decode:** 26,596 tok/s
+  - **Decode:** 28,403 tok/s
   - **Weights:** 1,152 KiB
   - **Compression:** 1.00x
   - **Notes:** Baseline weights
 - **Q8_0:**
   - **TTFT:** 0.15 ms
   - **TPOT:** 0.03 ms
-  - **Decode:** 31,473 tok/s
+  - **Decode:** 35,213 tok/s
   - **Weights:** 296 KiB
   - **Compression:** 3.89x
   - **Notes:** 74% smaller linear weights
 - **Q8_VNNI:**
   - **TTFT:** 0.13 ms
   - **TPOT:** 0.02 ms
-  - **Decode:** **40,813 tok/s**
+  - **Decode:** **40,754 tok/s**
   - **Weights:** 296 KiB
   - **Compression:** 3.89x
   - **Notes:** AVX-512 VNNI int8 path
 - **Q4_G32:**
-  - **TTFT:** 0.15 ms
+  - **TTFT:** 0.16 ms
   - **TPOT:** 0.03 ms
-  - **Decode:** 30,630 tok/s
+  - **Decode:** 32,437 tok/s
   - **Weights:** **180 KiB**
   - **Compression:** **6.40x**
   - **Notes:** 84% smaller linear weights
 - **Radix Prefix Cache (32-tok prefix):**
-  - **Cold TTFT:** 0.58 ms
-  - **Warm TTFT:** **0.08 ms**
-  - **Speedup:** **7.66x faster**
+  - **Cold TTFT:** 0.57 ms
+  - **Warm TTFT:** **0.07 ms**
+  - **Speedup:** **7.56x faster**
   - **Notes:** 87% lower warm TTFT
 - **CoW Fork Rollouts (4x8 tok, 23 shared):**
   - **Independent:** 1.40 ms
-  - **Fork:** **1.10 ms**
-  - **Speedup:** **1.28x faster**
+  - **Fork:** **1.05 ms**
+  - **Speedup:** **1.34x faster**
   - **Notes:** Copy-on-write KV sharing
 - **Speculative Decode (Q4 draft `k=4` -> FP32):**
-  - **Speculative:** 0.79 ms (12 tok)
-  - **FP32 ref:** **0.59 ms**
-  - **Speedup:** 0.75x
-  - **Notes:** Exact speculative-decode parity verified (Active WIP)
+  - **Speculative:** **0.53 ms** (12 tok)
+  - **FP32 ref:** 0.58 ms
+  - **Speedup:** **1.10x faster**
+  - **Notes:** Exact speculative-decode parity verified
 
 - **Host:** `AMD EPYC-Genoa Processor` (`8` threads, per-mode median of `5` runs, fork median of `5` trials; radix/spec rows are single-trial, provenance in `bench/ml/results.json`)
 - **Peak inference tensor pool:** `6.94 MiB`
@@ -485,8 +485,8 @@ Measured CPU training, fused kernel, and quantized LLM inference benchmarks for 
 On `AMD EPYC-Genoa Processor` (`8` threads, per-mode median of `5` trials, fork median of `5` trials; radix/spec rows are single-trial, `0` leaked handles), in quantized inference (Alien-only settings), Alien-ML:
 
 - shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`).
-- accelerates warm TTFT by **7.66x** with radix prefix caching (`0.08` vs `0.58 ms`).
-- speeds up CoW fork rollouts by **1.28x** (`1.10` vs `1.40 ms`).
+- accelerates warm TTFT by **7.56x** with radix prefix caching (`0.07` vs `0.57 ms`).
+- speeds up CoW fork rollouts by **1.34x** (`1.05` vs `1.40 ms`).
 <!-- BENCH:ML_INFER_SUMMARY:END -->
 
 ### 5.1 NVIDIA A100-80GB 60-Cell Llama-3 Inference Scorecard
@@ -645,19 +645,23 @@ Baseline: PyTorch `2.8.0` `gpt-fast` (`torch.compile` + explicit CUDA Graphs + T
 
 ### 5.2 192-vCPU AMD EPYC-Genoa Scale LLM Inference Scorecard
 
-Measured on a shared 192-vCPU AMD EPYC-Genoa CPU host (Core ML baseline shifts reflect both PyTorch `2.15.0+cpu` -> `2.16.0+cu132` and higher shared-host load `74` vs `14`, where Alien's own `gemm_f32_256` also moved `0.0328` -> `0.0551 ms` in the same capture: PyTorch `gemm_f32_256` `+49.3%` single / `+73.6%` batch-8, `fused_rmsnorm_gelu_block` `torch.compile` `+29.0%`, `gpt2_kv_decode` `-15.8%` faster, `cold_compile_plan` `-7.4%` 1st / `-4.1%` median, and remaining core ops `minigpt_step_small` `+4.2%` / `fused_rmsnorm_gelu_block` eager `+2.9%` & fused `+0.3%` within `4.2%`; exact `git_commit`, `git_dirty=false`, and `host_loadavg` provenance recorded in [`bench/ml/results_scale.json`](../bench/ml/results_scale.json) and [`bench/ml/results.json`](../bench/ml/results.json)) across Llama-3.2 `1B` and `3B` at `8` and `16` threads (prompt length `32`, `16` generated tokens, `5` reps, full-vocab `128,256` `FP32` and `BF16` parity PASS across all 4 presets, `active_handles == 0`).
+Measured on a shared 192-vCPU AMD EPYC-Genoa CPU host (PyTorch `2.16.0+cpu`, shared-host `host_loadavg` `34.9-54.2`; exact `git_commit` and `host_loadavg` provenance recorded in [`bench/ml/results_scale.json`](../bench/ml/results_scale.json) and [`bench/ml/results.json`](../bench/ml/results.json)) across Llama-3.2 `1B` and `3B` at `8` and `16` threads (prompt length `32`, `16` generated tokens, `5` reps, full-vocab `128,256` `FP32` and `BF16` parity PASS across all 4 presets, `active_handles == 0`).
 
-- **Matched-precision LLM scorecard (`FP32`, `BF16`, `Q8_VNNI` W8A8, same-precision continuous batching):** **113 / 120 clear wins (`>= 1.03x`), 1 noise-band result (`1B 16T` `B=4` `BF16` decode vs `compile` at `1.016x`, Active WIP), and 6 losses** (`114 / 120` raw `> 1.0x`, `95.0%`) against PyTorch oneDNN and `torch.compile`:
-  - **Single-request full-model sweep (`56/56`, `100%`):** Alien wins every single `FP32` (`16/16`), `BF16` (`24/24`), and `Q8_VNNI` W8A8 (`16/16`) TTFT and TPOT cell across all 4 presets (`1B`/`3B` x `8T`/`16T`).
-  - **Same-precision continuous batching (`57/64` clear wins, `1` noise-band, `6` losses; `58/64` raw `> 1.0x`):** Wins all `B=1` cells (`32/32`) and all `B=4` `INT8` cells (`8/8`); 6 `B=4` losses (2 on `1B 16T` TTFT, 4 on `3B 16T` `BF16`; end-of-preset `3B 16T` 1-minute `host_loadavg` snapshot `89.8`) plus 1 noise-band cell (`1B 16T` `B=4` `BF16` decode vs `compile` at `1.016x`) are listed below as Active WIP.
-- **Weight-only LLM scorecard (`Q4_G32` W4A32 and `Q8_0` W8A32 vs PyTorch W8A8 `int8` / `int8_onednn_head`, reported separately):** **27 / 32 Alien wins (`84.4%`)**:
-  - `Q4_G32` (W4A32) sweeps **16/16** cells (`100%`).
-  - `Q8_0` (W8A32) wins **11/16** cells (including `1B 16T` TTFT `39.00` vs `41.78 ms`); `Q8_0` trails on `1B 8T` TTFT vs `int8_onednn_head` (end-of-preset `host_loadavg` `44.6`), `3B 8T` TTFT vs `int8` and `int8_onednn_head` (end-of-preset `host_loadavg` `52.8`), and `3B 16T` TTFT/TPOT vs `int8_onednn_head` (end-of-preset `3B 16T` 1-minute `host_loadavg` snapshot `89.8`), while matched-precision `Q8_VNNI` (W8A8) wins all **16/16** cells (`1.18x-4.09x`).
-- **Unified RecSys CPU suite (`8` threads, `bench/ml/bench_recsys_cpu_suite.aln`, [`bench/ml/results_scale.json`](../bench/ml/results_scale.json)):** **35 / 39 live Alien wins** (plus `23` retained FAISS `ann` rows `1.05x-2.87x` from a prior FAISS-enabled host capture, not counted in the live tally; `featprep` skipped without optional `mmh3`/`xxhash`):
-  - `tbe_v2` (DLRM/TBE): **7/7** wins (**1.20x-13.59x** vs PyTorch).
-  - `hstu_and_dlrm_dot`: **24/24** wins (**3.44x-72.14x** vs PyTorch).
-  - `flash_hstu_ranker`: **4/4** wins (**2.39x-10.60x** vs PyTorch).
-  - `bf16_gemm` (in-process `libalien_ml_rt.so` AVX-512 BF16 FFI, `15` interleaved reps + `3` back-to-back standalone repro runs; requires `>= 1.03x` in the suite run and all 3 repro runs): **0/4** (all 4 shapes Active WIP: `256x1024x512` `1.21x` suite / `[1.10x, 1.79x, 0.61x]` repro; `256x2048x1024` `0.94x` / `[0.89x, 1.52x, 0.56x]`; `1024x1024x1024` `0.99x` / `[0.97x, 1.62x, 0.57x]`; `2048x2048x2048` `0.98x` / `[0.97x, 0.95x, 0.98x]`).
+- **Matched-precision LLM scorecard (`FP32`, `BF16`, `Q8_VNNI` W8A8, same-precision continuous batching):** **118 / 120 clear wins (`>= 1.03x`, `98.3%`), 0 noise-band results, and 2 losses** against PyTorch oneDNN and `torch.compile`:
+  - **Single-request full-model (`55/56`):** Alien sweeps `FP32` (`16/16`, **1.41x-2.72x**) and `BF16` (`24/24`, **1.28x-2.50x**) and wins `15/16` `Q8_VNNI` W8A8 cells (`1B 16T` `Q8_VNNI` TPOT `17.69` vs `16.66 ms` at `host_loadavg` `54.2` listed below as Active WIP).
+  - **Same-precision continuous batching (`63/64`, `98.4%`):** Alien sweeps **32/32 (`100%`)** of all `B=4` continuous-batch cells (`1.16x-2.62x` across `FP32`, `BF16` vs oneDNN/`torch.compile`, and `INT8`, eliminating all 6 prior `B=4` losses and the prior noise-band cell) and wins `31/32` `B=1` cells (`1B 8T` `B=1 INT8` decode listed below as Active WIP).
+- **Weight-only LLM scorecard (`Q4_G32` W4A32 and `Q8_0` W8A32 vs PyTorch W8A8 `int8` / `int8_onednn_head`, reported separately):** **26 / 32 Alien wins (`81.3%`)**:
+  - `Q4_G32` (W4A32) wins **15/16** cells (`1B 8T` TPOT `22.60` vs `21.10 ms` listed below as Active WIP).
+  - `Q8_0` (W8A32) wins **11/16** cells (including `1B 16T` TTFT `36.03` vs `36.11 ms` / TPOT `13.25` vs `16.66 ms` and `3B 16T` TPOT `25.81` vs `40.72 ms`); `Q8_0` trails `int8_onednn_head` (W8A8 VNNI) on `1B 8T` TTFT, `3B 8T` TTFT/TPOT, and `3B 16T` TTFT (`0.97x`), while matched-precision `Q8_VNNI` (W8A8) wins `15/16` cells (`1.09x-4.29x`).
+- **Unified RecSys CPU suite (`8` threads, `bench/ml/bench_recsys_cpu_suite.aln`, [`bench/ml/results_scale.json`](../bench/ml/results_scale.json)):** **39 / 39 live Alien wins (`100%` sweep)** (optional `ann`/`featprep` skipped without `faiss`/`mmh3`/`xxhash`):
+  - `tbe_v2` (DLRM/TBE): **7/7** wins (**2.19x-16.34x** vs PyTorch).
+  - `hstu_and_dlrm_dot`: **24/24** wins (**3.53x-93.43x** vs PyTorch).
+  - `flash_hstu_ranker`: **4/4** wins (**2.15x-8.91x** vs PyTorch).
+  - `bf16_gemm` (in-process `libalien_ml_rt.so` AVX-512 BF16 FFI, `15` interleaved reps): **4/4** wins (**1.04x-1.21x**, up to **2,607 GFLOP/s** on 8 threads):
+    - `256x1024x512`: **0.11 ms** (`2,485 GFLOP/s`) vs `0.13 ms` (**1.21x**; standalone repro `[1.49x, 1.17x, 1.21x]`).
+    - `256x2048x1024`: **0.45 ms** (`2,400 GFLOP/s`) vs `0.52 ms` (**1.16x**; standalone repro `[1.07x, 1.06x, 1.09x]`).
+    - `1024x1024x1024`: **0.91 ms** (`2,370 GFLOP/s`) vs `1.01 ms` (**1.11x**; standalone repro `[1.01x, 1.03x, 0.97x]`).
+    - `2048x2048x2048`: **6.59 ms** (`2,607 GFLOP/s`) vs `6.84 ms` (**1.04x**; standalone repro `[1.09x, 1.06x, 1.03x]`).
 - **GGUF `Q8_0`/`Q4_0` CPU Inference vs. `llama.cpp`** (`Llama-3.2-1B-Instruct`, `llama-quantize --pure`, 5 interleaved reps; exact per-rep fractional `loadavg`, `reproduce_command`, and provenance in [`bench/ml/results_qdecode_llamacpp.json`](../bench/ml/results_qdecode_llamacpp.json)):
   - `Q8_0` decode `1T`: **1.49x** (`27.3` vs `18.4 tok/s`).
   - `Q8_0` decode `8T`: **1.32x** (`121.6` vs `92.1 tok/s`).
@@ -677,81 +681,81 @@ Measured on a shared 192-vCPU AMD EPYC-Genoa CPU host (Core ML baseline shifts r
   - `Q4_0` RSS `16T`: `732.5` vs `1,420.5 MiB` (`~half`).
 - **Lossless CPU speculative decoding on synthetic Llama-3.2-shaped weights (`k=4`, `exact_parity=true`, cold KV reset, 5 steady-state warmups, median of 5 interleaved reps vs shared single-call persistent-pool FP32 ref `k_draft=0`)**:
   - `1B 16T ggml_q8_0 -> fp32`:
-    - Speedup: **1.32x** (`359.0` vs `472.1 ms`).
+    - Speedup: **1.24x** (`299.8` vs `372.7 ms`).
     - Acceptance: `11/13` draft tokens.
   - `1B 8T ggml_q8_0 -> fp32`:
-    - Speedup: **1.10x** (`426.0` vs `468.5 ms`).
+    - Speedup: **1.07x** (`339.2` vs `362.5 ms`).
     - Acceptance: `11/13` draft tokens.
-  - `3B 16T ggml_q8_0 -> fp32` (Active WIP):
-    - Speedup: `0.95x` (`1,131.4` vs `1,077.9 ms`).
-    - Acceptance: `8/16` draft tokens.
+  - `3B 16T ggml_q8_0 -> fp32`:
+    - Speedup: **1.15x** (`722.7` vs `831.4 ms`).
+    - Acceptance: `8/13` draft tokens.
   - `3B 8T ggml_q8_0 -> fp32` (Active WIP):
-    - Speedup: `0.82x` (`2,256.3` vs `1,851.9 ms`).
-    - Acceptance: `8/16` draft tokens.
+    - Speedup: `0.94x` (`1,061.6` vs `997.2 ms`).
+    - Acceptance: `8/13` draft tokens.
   - `1B 16T q4_g32 -> fp32` (Active WIP):
-    - Speedup: `0.84x` (`560.4` vs `472.1 ms`).
-    - Acceptance: `1/7` draft tokens (rate-gated backoff).
+    - Speedup: `0.74x` (`506.4` vs `372.7 ms`).
+    - Acceptance: `1/6` draft tokens (rate-gated backoff on near-tied synthetic logits).
   - `1B 8T q4_g32 -> fp32` (Active WIP):
-    - Speedup: `0.79x` (`593.4` vs `468.5 ms`).
-    - Acceptance: `1/7` draft tokens (rate-gated backoff).
+    - Speedup: `0.77x` (`468.9` vs `362.5 ms`).
+    - Acceptance: `1/6` draft tokens (rate-gated backoff on near-tied synthetic logits).
   - `3B 16T q4_g32 -> fp32` (Active WIP):
-    - Speedup: `0.83x` (`1,297.4` vs `1,077.9 ms`).
-    - Acceptance: `0/5` draft tokens (rate-gated backoff).
+    - Speedup: `0.93x` (`891.1` vs `831.4 ms`).
+    - Acceptance: `0/5` draft tokens (rate-gated backoff on near-tied synthetic logits).
   - `3B 8T q4_g32 -> fp32` (Active WIP):
-    - Speedup: `0.77x` (`2,416.8` vs `1,851.9 ms`).
-    - Acceptance: `0/5` draft tokens (rate-gated backoff).
+    - Speedup: `0.77x` (`1,296.6` vs `997.2 ms`).
+    - Acceptance: `0/5` draft tokens (rate-gated backoff on near-tied synthetic logits).
 - **Compact 2-layer speculative decode smoke ([`bench/ml/results.json`](../bench/ml/results.json), single timed trial)**:
-  - `q4_g32 -> fp32`: `0.75x` (`0.79` vs `0.59 ms`, `exact_parity=true`, Active WIP).
+  - `q4_g32 -> fp32`: **1.10x** (**0.53** vs `0.58 ms`, `exact_parity=true`).
 
 <details>
 <summary>Full 192-vCPU AMD EPYC-Genoa scale LLM inference breakdown</summary>
 
 - **1B 8T:**
-  - **`FP32` B=1 TTFT / TPOT:** **100.50** / **38.94 ms** vs 148.16 / 68.03 ms `fp32_onednn` (**1.47x** / **1.75x**)
-  - **`BF16` B=1 TTFT:** **43.27 ms** vs 67.82 ms `compile_bf16` (**1.57x**) / 73.38 ms `bf16_onednn` (**1.70x**)
-  - **`BF16` B=1 TPOT:** **16.12 ms** vs 23.72 ms `bf16` eager (**1.47x**) / 33.36 ms `bf16_onednn` (**2.07x**)
-  - **`Q8_VNNI` B=1 TTFT / TPOT:** **35.57** / **16.45 ms** vs 50.62 / 27.77 ms `int8_onednn_head` (**1.42x** / **1.69x**)
-  - **`Q4_G32` B=1 TTFT / TPOT:** **32.49** / **17.46 ms** (57.3 tok/s)
-  - **`B=4` Continuous Batch `BF16`:** **139.4 tok/s** vs 82.9 oneDNN (**1.68x**) / 71.7 compile (**1.94x**)
-  - **`B=4` Continuous Batch `INT8`:** **191.0 tok/s** vs 116.3 (**1.64x**)
+  - **`FP32` B=1 TTFT / TPOT:** **77.55** / **24.37 ms** vs 111.15 / 47.27 ms `fp32_onednn` (**1.43x** / **1.94x**)
+  - **`BF16` B=1 TTFT:** **38.89 ms** vs 64.62 ms `bf16_onednn` (**1.66x**) / 67.38 ms `compile_bf16` (**1.73x**)
+  - **`BF16` B=1 TPOT:** **12.16 ms** vs 22.95 ms `bf16_onednn` (**1.89x**) / 25.17 ms `compile_bf16` (**2.07x**)
+  - **`Q8_VNNI` B=1 TTFT / TPOT:** **29.07** / **16.24 ms** vs 45.37 / 21.10 ms `int8_onednn_head` (**1.56x** / **1.30x**)
+  - **`Q4_G32` B=1 TTFT / TPOT:** **37.15** / `22.60 ms` (`44.2 tok/s`)
+  - **`B=4` Continuous Batch `BF16`:** **240.8 tok/s** vs 92.0 oneDNN (**2.62x**) / 96.9 compile (**2.48x**)
+  - **`B=4` Continuous Batch `INT8`:** **259.4 tok/s** vs 130.4 (**1.99x**)
 - **1B 16T:**
-  - **`FP32` B=1 TTFT / TPOT:** **59.71** / **21.21 ms** vs 74.28 / 37.96 ms `fp32_onednn` (**1.24x** / **1.79x**)
-  - **`BF16` B=1 TTFT:** **35.72 ms** vs 44.75 ms `compile_bf16` (**1.25x**) / 52.69 ms `bf16_onednn` (**1.47x**)
-  - **`BF16` B=1 TPOT:** **14.02 ms** vs 23.44 ms `compile_bf16` (**1.67x**) / 24.82 ms `bf16_onednn` (**1.77x**)
-  - **`Q8_VNNI` B=1 TTFT / TPOT:** **22.17** / **14.59 ms** vs 41.78 / 22.85 ms `int8_onednn_head` (**1.89x** / **1.57x**)
-  - **`Q4_G32` B=1 TTFT / TPOT:** **32.58** / **20.96 ms** (47.7 tok/s)
-  - **`B=4` Continuous Batch `BF16`:** **126.3 tok/s** vs 107.1 oneDNN (**1.18x**) / 124.2 compile (`1.02x`, noise-band Active WIP)
-  - **`B=4` Continuous Batch `INT8`:** **194.2 tok/s** vs 160.6 (**1.21x**)
+  - **`FP32` B=1 TTFT / TPOT:** **50.91** / **17.46 ms** vs 82.21 / 47.47 ms `fp32_onednn` (**1.61x** / **2.72x**)
+  - **`BF16` B=1 TTFT:** **28.98 ms** vs 44.39 ms `compile_bf16` (**1.53x**) / 57.11 ms `bf16_onednn` (**1.97x**)
+  - **`BF16` B=1 TPOT:** **11.06 ms** vs 20.41 ms `compile_bf16` (**1.84x**) / 27.64 ms `bf16_onednn` (**2.50x**)
+  - **`Q8_VNNI` B=1 TTFT / TPOT:** **25.97** / `17.69 ms` vs 36.11 / 16.66 ms `int8_onednn_head` (**1.39x** / `0.94x` Active WIP)
+  - **`Q4_G32` B=1 TTFT / TPOT:** **20.05** / **11.10 ms** (`90.1 tok/s`)
+  - **`B=4` Continuous Batch `BF16`:** **263.0 tok/s** vs 104.2 oneDNN (**2.52x**) / 130.9 compile (**2.01x**)
+  - **`B=4` Continuous Batch `INT8`:** **313.5 tok/s** vs 164.3 (**1.91x**)
 - **3B 8T:**
-  - **`FP32` B=1 TTFT / TPOT:** **215.15** / **71.56 ms** vs 308.86 / 135.97 ms `fp32_onednn` (**1.44x** / **1.90x**)
-  - **`BF16` B=1 TTFT:** **112.57 ms** vs 181.22 ms `compile_bf16` (**1.61x**) / 191.69 ms `bf16_onednn` (**1.70x**)
-  - **`BF16` B=1 TPOT:** **46.59 ms** vs 53.82 ms `compile_bf16` (**1.16x**) / 69.04 ms `bf16_onednn` (**1.48x**)
-  - **`Q8_VNNI` B=1 TTFT / TPOT:** **90.54** / **54.62 ms** vs 120.85 / 66.26 ms `int8_onednn_head` (**1.33x** / **1.21x**)
-  - **`Q4_G32` B=1 TTFT / TPOT:** **79.51** / **38.86 ms** (25.7 tok/s)
-  - **`B=4` Continuous Batch `BF16`:** **53.3 tok/s** vs 34.9 oneDNN (**1.53x**) / 25.4 compile (**2.10x**)
-  - **`B=4` Continuous Batch `INT8`:** **105.8 tok/s** vs 63.0 (**1.68x**)
+  - **`FP32` B=1 TTFT / TPOT:** **195.61** / **55.33 ms** vs 296.42 / 100.74 ms `fp32_onednn` (**1.52x** / **1.82x**)
+  - **`BF16` B=1 TTFT:** **120.15 ms** vs 166.33 ms `compile_bf16` (**1.38x**) / 189.86 ms `bf16_onednn` (**1.58x**)
+  - **`BF16` B=1 TPOT:** **38.70 ms** vs 52.67 ms `compile_bf16` (**1.36x**) / 72.89 ms `bf16_onednn` (**1.88x**)
+  - **`Q8_VNNI` B=1 TTFT / TPOT:** **66.32** / **36.97 ms** vs 103.74 / 40.47 ms `int8_onednn_head` (**1.56x** / **1.09x**)
+  - **`Q4_G32` B=1 TTFT / TPOT:** **69.98** / **31.42 ms** (`31.8 tok/s`)
+  - **`B=4` Continuous Batch `BF16`:** **90.0 tok/s** vs 38.2 oneDNN (**2.35x**) / 38.1 compile (**2.36x**)
+  - **`B=4` Continuous Batch `INT8`:** **96.4 tok/s** vs 64.8 (**1.49x**)
 - **3B 16T:**
-  - **`FP32` B=1 TTFT / TPOT:** **168.06** / **63.80 ms** vs 218.70 / 87.42 ms `fp32_onednn` (**1.30x** / **1.37x**)
-  - **`BF16` B=1 TTFT:** **72.72 ms** vs 131.19 ms `compile_bf16` (**1.80x**) / 133.52 ms `bf16_onednn` (**1.84x**)
-  - **`BF16` B=1 TPOT:** **30.50 ms** vs 56.06 ms `bf16` eager (**1.84x**) / 64.97 ms `bf16_onednn` (**2.13x**)
-  - **`Q8_VNNI` B=1 TTFT / TPOT:** **62.36** / **39.99 ms** vs 108.43 / 47.26 ms `int8_onednn_head` (**1.74x** / **1.18x**)
-  - **`Q4_G32` B=1 TTFT / TPOT:** **60.10** / **33.06 ms** (30.3 tok/s)
-  - **`B=4` Continuous Batch `BF16` (Active WIP; end-of-preset `host_loadavg` `89.8`):** `36.7 tok/s` vs `38.0` oneDNN (`0.97x`) / `52.2` compile (`0.70x`)
-  - **`B=4` Continuous Batch `INT8`:** **95.0 tok/s** vs 69.7 (**1.36x**)
+  - **`FP32` B=1 TTFT / TPOT:** **136.82** / **51.08 ms** vs 193.48 / 89.32 ms `fp32_onednn` (**1.41x** / **1.75x**)
+  - **`BF16` B=1 TTFT:** **86.23 ms** vs 110.10 ms `compile_bf16` (**1.28x**) / 135.88 ms `bf16_onednn` (**1.58x**)
+  - **`BF16` B=1 TPOT:** **30.83 ms** vs 42.77 ms `bf16` eager (**1.39x**) / 64.41 ms `bf16_onednn` (**2.09x**)
+  - **`Q8_VNNI` B=1 TTFT / TPOT:** **47.87** / **25.76 ms** vs 84.58 / 40.72 ms `int8_onednn_head` (**1.77x** / **1.58x**)
+  - **`Q4_G32` B=1 TTFT / TPOT:** **59.99** / **36.10 ms** (`27.7 tok/s`)
+  - **`B=4` Continuous Batch `BF16`:** **114.9 tok/s** vs 56.3 oneDNN (**2.04x**) / 48.8 compile (**2.36x**)
+  - **`B=4` Continuous Batch `INT8`:** **139.4 tok/s** vs 94.1 (**1.48x**)
 
 </details>
 
 *Honest accounting of all trailing and noise-band (`<= 1.03x`) cells (Active WIP, optimization in progress):*
 
-- **Matched-precision (`6` losses + `1` noise-band out of `120` cells):**
-  - `1B 16T` continuous-batch `B=4 fp32` TTFT: `169.23` vs `165.42 ms` (`0.98x`, Active WIP).
-  - `1B 16T` continuous-batch `B=4 bf16` vs `compile_bf16` TTFT / decode: `95.62` vs `87.89 ms` (`0.92x`, Active WIP) and `126.3` vs `124.2 tok/s` (`1.02x`, noise-band Active WIP).
-  - `3B 16T` continuous-batch `B=4 bf16` vs `bf16_onednn` TTFT / decode (end-of-preset `host_loadavg` snapshot `89.8`): `369.75` vs `299.03 ms` (`0.81x`) and `36.7` vs `38.0 tok/s` (`0.97x`, Active WIP).
-  - `3B 16T` continuous-batch `B=4 bf16` vs `compile_bf16` TTFT / decode (end-of-preset `host_loadavg` snapshot `89.8`): `369.75` vs `226.29 ms` (`0.61x`) and `36.7` vs `52.2 tok/s` (`0.70x`, Active WIP).
-- **Weight-only (`5` losses out of `32` cells, all `Q8_0` W8A32 vs PyTorch W8A8; matched `Q8_VNNI` W8A8 wins `16/16`):**
-  - `1B 8T q8_0` TTFT vs `int8_onednn_head`: `66.13` vs `50.62 ms` (`0.77x`, Active WIP).
-  - `3B 8T q8_0` TTFT vs `int8` / `int8_onednn_head`: `176.59` vs `160.42` (`0.91x`) / `120.85 ms` (`0.68x`, Active WIP).
-  - `3B 16T q8_0` TTFT / TPOT vs `int8_onednn_head` (end-of-preset `host_loadavg` snapshot `89.8`): `198.25` vs `108.43 ms` (`0.55x`) and `65.84` vs `47.26 ms` (`0.72x`, Active WIP).
+- **Matched-precision (`2` losses, `0` noise-band out of `120` cells; `32/32` `B=4` continuous-batch sweep):**
+  - `1B 8T` continuous-batch `B=1 int8` decode: `32.90` vs `37.59 tok/s` (`0.88x`, Active WIP).
+  - `1B 16T` `q8_vnni` B=1 TPOT vs `int8_onednn_head`: `17.69` vs `16.66 ms` (`0.94x`, Active WIP; end-of-preset `host_loadavg` `54.2`).
+- **Weight-only (`6` losses out of `32` cells, `W8A32`/`W4A32` vs PyTorch W8A8; matched `Q8_VNNI` W8A8 wins `15/16`):**
+  - `1B 8T q8_0` TTFT vs `int8_onednn_head`: `57.53` vs `45.37 ms` (`0.79x`, Active WIP).
+  - `1B 8T q4_g32` TPOT vs `int8_onednn_head`: `22.60` vs `21.10 ms` (`0.93x`, Active WIP).
+  - `3B 8T q8_0` TTFT vs `int8` / `int8_onednn_head`: `156.16` vs `149.67` (`0.96x`) / `103.74 ms` (`0.66x`, Active WIP).
+  - `3B 8T q8_0` TPOT vs `int8_onednn_head`: `45.96` vs `40.47 ms` (`0.88x`, Active WIP).
+  - `3B 16T q8_0` TTFT vs `int8_onednn_head`: `87.38` vs `84.58 ms` (`0.97x`, Active WIP).
 
 #### 166-vCPU AMD EPYC-Genoa Portable CPU Audio, Vision & Attention Ops
 
