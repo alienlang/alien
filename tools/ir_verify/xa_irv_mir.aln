@@ -1929,9 +1929,7 @@
 (def xav-rt-fx-ret-p (tgt) -> bool
   (cond
     ((not (and (stringp tgt) (fx>= (len tgt) 8))) nil)
-    ((string-eq-at tgt 0 "rt_ffi_")
-     (or (equal tgt "rt_ffi_read_i64_fx") (equal tgt "rt_ffi_read_u8") (equal tgt "rt_ffi_read_i32")
-         (equal tgt "rt_ffi_read_u32") (equal tgt "rt_ffi_read_u32_be")))
+    ((string-eq-at tgt 0 "rt_ffi_") (xav-rt-ffi-fx-ret-p tgt))
     ((not (string-eq-at tgt 0 "rt_b_")) nil)
     (t (case (at tgt 5)
          (99 (equal tgt "rt_b_char_code_at"))

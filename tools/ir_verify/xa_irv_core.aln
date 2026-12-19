@@ -865,7 +865,7 @@
       "rt_ffi_zc_aes256_gcm_ctx_init" "rt_ffi_zc_aes256_gcm_ctx_seal" "rt_ffi_zc_aes256_gcm_ctx_open" "rt_ffi_zc_aes256_gcm_ctx_open_noclobb" "rt_ffi_zc_aes256_gcm_ctx_wipe"
       "rt_ffi_zc_hkdf_sha256_extract" "rt_ffi_zc_hkdf_sha256_expand" "rt_ffi_zc_hkdf_sha256_expand_label"
       "rt_b_secret_slot_aes128_hp_mask5"
-      "rt_ffi_read_leb128_to" "rt_ffi_read_zigzag_to" "rt_ffi_read_zigzag_array" "rt_ffi_write_i64_dec" "rt_ffi_write_leb128" "rt_ffi_write_zigzag" "rt_ffi_write_zigzag_from" "rt_ffi_write_zigzag_array"
+      "rt_ffi_read_leb128_to" "rt_ffi_read_zigzag_to" "rt_ffi_read_zigzag_array" "rt_ffi_write_bytes" "rt_ffi_write_i64_dec" "rt_ffi_write_leb128" "rt_ffi_write_zigzag" "rt_ffi_write_zigzag_from" "rt_ffi_write_zigzag_array"
       "rt_ffi_crc32" "rt_ffi_crc32c" "rt_ffi_find_byte" "rt_ffi_write_i32_vec"
       "rt_val_to_i64" "rt_val_to_raw_i64" "rt_rem_slot" "rt_cell_set" "rt_sandbox_tick" "rt_sb_chk_cap"
       "rt_tail_guard_chk" "rt_arena_unwind_to" "rt_arena_unwind_to_depth"

@@ -2546,3 +2546,21 @@
 ;; macro-only source whose dump has no MIR either, so nothing is left unverified) instead of rejecting it.
 (def xav-air-verify-mod-opts (mod-form (allow-empty bool))
   (xav-air-verify-mod-ex mod-form allow-empty nil))
+
+;; Strictly 61-bit fixnum-returning `rt_ffi_*` helpers (matching `xa-air-opt-h-rt-proven-fact`; excludes BigInt-capable
+;; `rt_ffi_read_u64`/`rt_ffi_read_ptr`/`rt_ffi_read_i64`/`rt_ffi_read_u64_be`/`rt_ffi_xxh64`/`rt_ffi_ptr_add`).
+(def xav-rt-ffi-fx-ret-p ((tgt str)) -> bool
+  (and (fx>= (len tgt) 12) (string-eq-at tgt 0 "rt_ffi_")
+       (case (at tgt 7)
+         (99 (or (equal tgt "rt_ffi_copy_at") (equal tgt "rt_ffi_crc32") (equal tgt "rt_ffi_crc32c")))
+         (102 (or (equal tgt "rt_ffi_find_byte") (equal tgt "rt_ffi_find_json_special")))
+         (109 (or (equal tgt "rt_ffi_memcpy") (equal tgt "rt_ffi_memset")))
+         (112 (or (equal tgt "rt_ffi_parse_f64_to") (equal tgt "rt_ffi_parse_i64_to")))
+         (114 (or (equal tgt "rt_ffi_read_i32") (equal tgt "rt_ffi_read_i64_fx") (equal tgt "rt_ffi_read_leb128_to")
+                  (equal tgt "rt_ffi_read_u16") (equal tgt "rt_ffi_read_u32") (equal tgt "rt_ffi_read_u32_be")
+                  (equal tgt "rt_ffi_read_u8") (equal tgt "rt_ffi_read_zigzag_array") (equal tgt "rt_ffi_read_zigzag_to")))
+         (115 (or (equal tgt "rt_ffi_scan_copy_json_str") (equal tgt "rt_ffi_skip_json_ws")))
+         (119 (or (equal tgt "rt_ffi_write_bytes") (equal tgt "rt_ffi_write_i32_vec") (equal tgt "rt_ffi_write_i64_dec")
+                  (equal tgt "rt_ffi_write_leb128") (equal tgt "rt_ffi_write_zigzag")
+                  (equal tgt "rt_ffi_write_zigzag_array") (equal tgt "rt_ffi_write_zigzag_from")))
+         (else nil))))
