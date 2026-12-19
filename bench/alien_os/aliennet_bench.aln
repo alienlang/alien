@@ -101,122 +101,152 @@
 ;; 2. Scalar Root Microbenchmarks (Section 12)
 ;; ---------------------------------------------------------------------------
 
-;; Run n iterations of os-net-zone-v4 over varying IPv4 octets and return checksum.
-(def- loop-zone-v4 ((i i64) (acc i64)) -> i64
+;; Run n iterations of os-net-zone-v4 over runtime-fed IPv4 octets (anti-hoist) and return checksum.
+(def- loop-zone-v4 ((i i64) (acc i64) (v (vec i64)) (mask i64)) -> i64
   (if (fx<= i 0)
     acc
-    (let* ((k (fxand i 3))
+    (let* ((b (fxshl (fxand (fx+ i mask) 3) 2))
            (d (fxand i 255))
-           (z (cond
-                ((fx= k 0) (acc/os-net-zone-v4 93 184 216 d))
-                ((fx= k 1) (acc/os-net-zone-v4 10 0 2 d))
-                ((fx= k 2) (acc/os-net-zone-v4 127 0 0 d))
-                (t (acc/os-net-zone-v4 169 254 1 d)))))
-      (loop-zone-v4 (fx- i 1) (fx+ acc z)))))
+           (z (acc/os-net-zone-v4 (at v b) (at v (fx+ b 1)) (at v (fx+ b 2)) d)))
+      (loop-zone-v4 (fx- i 1) (fx+ acc z) v mask))))
 
 ;; Collect batch timings for os-net-zone-v4 (target p50 < 10 ns).
-(def- collect-zone-v4 ((rem i64) (iters i64) (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
+(def- collect-zone-v4 ((rem i64) (iters i64) (v (vec i64)) (mask i64) (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
   (if (fx<= rem 0)
     (cons samples chk)
     (let* ((t0 (sys-time-ns))
-           (c (loop-zone-v4 iters 0))
+           (c (loop-zone-v4 iters 0 v mask))
            (dt (fx- (sys-time-ns) t0))
            (ns-op (f64/ (f64 dt) (f64 iters))))
-      (collect-zone-v4 (fx- rem 1) iters (cons ns-op samples) (fx+ chk c)))))
+      (collect-zone-v4 (fx- rem 1) iters v mask (cons ns-op samples) (fx+ chk c)))))
 
 ;; Benchmark os-net-zone-v4 with warmup and 201 batches x 2,000 iters (402,000 total).
 (def- bench-zone-v4 () -> map !io
-  (let* ((warm (loop-zone-v4 2000 0))
-         (res (collect-zone-v4 201 2000 nil 0)))
+  (let* ((mask (if (fx< (sys-time-ns) 0) 1 0))
+         (v (vec 93 184 216 0 10 0 2 0 127 0 0 0 169 254 1 0))
+         (warm (loop-zone-v4 2000 0 v mask))
+         (res (collect-zone-v4 201 2000 v mask nil 0)))
     (if (fx= warm 0) (error "unexpected zero checksum in zone-v4 warmup"))
     (make-bench-entry "os_net_zone_v4" "os-net-zone-v4" "scalar"
                       201 2000 (car res) 10.0 0.0 (cdr res))))
 
-;; Run n iterations of os-net-zone-v6 over varying IPv6 hextets and return checksum.
-(def- loop-zone-v6 ((i i64) (acc i64)) -> i64
+;; Run n iterations of os-net-zone-v6 over varying IPv6 hextets with runtime anti-hoist vector inputs.
+(def- loop-zone-v6 ((i i64) (v &i64-vec) (z i64) (acc i64)) -> i64
   (if (fx<= i 0)
     acc
-    (let* ((k (fxand i 3))
-           (h7 (fxand i 255))
-           (z (cond
-                ((fx= k 0) (acc/os-net-zone-v6 8193 3512 0 0 0 0 0 h7))
-                ((fx= k 1) (acc/os-net-zone-v6 64512 0 0 0 0 0 0 h7))
-                ((fx= k 2) (acc/os-net-zone-v6 0 0 0 0 0 0 0 1))
-                (t (acc/os-net-zone-v6 65152 0 0 0 0 0 0 h7)))))
-      (loop-zone-v6 (fx- i 1) (fx+ acc z)))))
+    (let* ((base (fxshl (fxand i 3) 3))
+           (h0 (fxxor (i64-vec-ref v base) (fxand z acc)))
+           (h1 (i64-vec-ref v (fx+ base 1)))
+           (h2 (i64-vec-ref v (fx+ base 2)))
+           (h3 (i64-vec-ref v (fx+ base 3)))
+           (h4 (i64-vec-ref v (fx+ base 4)))
+           (h5 (i64-vec-ref v (fx+ base 5)))
+           (h6 (i64-vec-ref v (fx+ base 6)))
+           (h7 (if (fx= base 16) 1 (fxand i 255)))
+           (zn (acc/os-net-zone-v6 h0 h1 h2 h3 h4 h5 h6 h7)))
+      (loop-zone-v6 (fx- i 1) v z (fx+ acc zn)))))
 
 ;; Collect batch timings for os-net-zone-v6 (target p50 < 20 ns).
-(def- collect-zone-v6 ((rem i64) (iters i64) (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
+(def- collect-zone-v6 ((rem i64) (iters i64) (v &i64-vec) (z i64)
+                       (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
   (if (fx<= rem 0)
     (cons samples chk)
     (let* ((t0 (sys-time-ns))
-           (c (loop-zone-v6 iters 0))
+           (c (loop-zone-v6 iters v z 0))
            (dt (fx- (sys-time-ns) t0))
            (ns-op (f64/ (f64 dt) (f64 iters))))
-      (collect-zone-v6 (fx- rem 1) iters (cons ns-op samples) (fx+ chk c)))))
+      (collect-zone-v6 (fx- rem 1) iters v z (cons ns-op samples) (fx+ chk c)))))
 
 ;; Benchmark os-net-zone-v6 with warmup and 201 batches x 2,000 iters (402,000 total).
 (def- bench-zone-v6 () -> map !io
-  (let* ((warm (loop-zone-v6 2000 0))
-         (res (collect-zone-v6 201 2000 nil 0)))
+  (let* ((z (if (fx< (sys-time-ns) 0) 1 0))
+         (v0 (i64-vec-make 32 0))
+         (v1 (i64-vec-set (i64-vec-set v0 0 (fx+ 8193 z)) 1 3512))
+         (v2 (i64-vec-set (i64-vec-set v1 8 (fx+ 64512 z)) 24 (fx+ 65152 z)))
+         (warm (loop-zone-v6 2000 v2 z 0))
+         (res (collect-zone-v6 201 2000 v2 z nil 0)))
     (if (fx= warm 0) (error "unexpected zero checksum in zone-v6 warmup"))
     (make-bench-entry "os_net_zone_v6" "os-net-zone-v6" "scalar"
                       201 2000 (car res) 20.0 0.0 (cdr res))))
 
-;; Run n iterations of os-net-tx-chunk-ok on valid stream & chunk inputs.
-(def- loop-tx-chunk-ok ((i i64) (acc i64)) -> i64
+;; Run n iterations of os-net-tx-chunk-ok on runtime-loaded vector inputs (anti-hoist against constant folding).
+(def- loop-tx-chunk-ok ((i i64) (v &i64-vec) (z i64) (acc i64)) -> i64
   (if (fx<= i 0)
     acc
     (let* ((sent (fx* (fxand i 63) 1024))
+           (now-ms (fx+ (fxxor (i64-vec-ref v 17) (fxand z acc)) (fxand i 255)))
            (ok (acc/os-net-tx-chunk-ok
-                 1 0 1 7 7 1 1 5 5 1 1 1 1 2 2 1 1
-                 (fx+ 1000 (fxand i 255)) 60000 0
-                 1 0 63 16 sent 4096 4194304)))
-      (loop-tx-chunk-ok (fx- i 1) (fx+ acc (if ok 1 0))))))
+                 (i64-vec-ref v 0) (i64-vec-ref v 1) (i64-vec-ref v 2) (i64-vec-ref v 3)
+                 (i64-vec-ref v 4) (i64-vec-ref v 5) (i64-vec-ref v 6) (i64-vec-ref v 7)
+                 (i64-vec-ref v 8) (i64-vec-ref v 9) (i64-vec-ref v 10) (i64-vec-ref v 11)
+                 (i64-vec-ref v 12) (i64-vec-ref v 13) (i64-vec-ref v 14) (i64-vec-ref v 15)
+                 (i64-vec-ref v 16) now-ms (i64-vec-ref v 18) (i64-vec-ref v 19)
+                 (i64-vec-ref v 20) (i64-vec-ref v 21) (i64-vec-ref v 22) (i64-vec-ref v 23)
+                 sent (i64-vec-ref v 25) (i64-vec-ref v 26))))
+      (loop-tx-chunk-ok (fx- i 1) v z (fx+ acc (if ok 1 0))))))
+
+;; Populate an i64-vec from a list of integers starting at idx.
+(def- fill-i64-vec ((v !i64-vec) (idx i64) (xs (list i64))) -> !i64-vec
+  (if (null xs) v (fill-i64-vec (i64-vec-set v idx (car xs)) (fx+ idx 1) (cdr xs))))
 
 ;; Collect batch timings for os-net-tx-chunk-ok (target p50 < 30 ns).
-(def- collect-tx-chunk-ok ((rem i64) (iters i64) (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
+(def- collect-tx-chunk-ok ((rem i64) (iters i64) (v &i64-vec) (z i64)
+                           (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
   (if (fx<= rem 0)
     (cons samples chk)
     (let* ((t0 (sys-time-ns))
-           (c (loop-tx-chunk-ok iters 0))
+           (c (loop-tx-chunk-ok iters v z 0))
            (dt (fx- (sys-time-ns) t0))
            (ns-op (f64/ (f64 dt) (f64 iters))))
-      (collect-tx-chunk-ok (fx- rem 1) iters (cons ns-op samples) (fx+ chk c)))))
+      (collect-tx-chunk-ok (fx- rem 1) iters v z (cons ns-op samples) (fx+ chk c)))))
 
 ;; Benchmark os-net-tx-chunk-ok with warmup and 201 batches x 1,000 iters (201,000 total).
 (def- bench-tx-chunk-ok () -> map !io
-  (let* ((warm (loop-tx-chunk-ok 1000 0))
-         (res (collect-tx-chunk-ok 201 1000 nil 0)))
+  (let* ((z (if (fx< (sys-time-ns) 0) 1 0))
+         (v (fill-i64-vec (i64-vec-make 27 0) 0
+              (list (fx+ 1 z) 0 1 7 7 1 1 5 5 1 1 1 1 2 2 1 1 1000 60000 0 1 0 63 16 0 4096 4194304)))
+         (warm (loop-tx-chunk-ok 1000 v z 0))
+         (res (collect-tx-chunk-ok 201 1000 v z nil 0)))
     (if (not (fx= warm 1000)) (error "unexpected checksum in tx-chunk-ok warmup"))
     (make-bench-entry "os_net_tx_chunk_ok" "os-net-tx-chunk-ok" "scalar"
                       201 1000 (car res) 30.0 0.0 (cdr res))))
 
-;; Run n iterations of os-net-dial-allowed-core on valid HTTPS public-zone inputs.
-(def- loop-dial-allowed ((i i64) (acc i64)) -> i64
+;; Run n iterations of os-net-dial-allowed-core on runtime-loaded vector inputs (anti-hoist against folding).
+(def- loop-dial-allowed ((i i64) (v &i64-vec) (z i64) (acc i64)) -> i64
   (if (fx<= i 0)
     acc
-    (let ((ok (acc/os-net-dial-allowed-core
-                1 1 1 1 5 5 1 1 1 1 7 7
-                (fx+ 1000 (fxand i 255)) 60000 0
-                0 1 0 63 0 1 0 16 4 1 1 443 443
-                1 1 443 3 1 0 0 8)))
-      (loop-dial-allowed (fx- i 1) (fx+ acc (if ok 1 0))))))
+    (let* ((now-ms (fx+ (fxxor (i64-vec-ref v 12) (fxand z acc)) (fxand i 255)))
+           (ok (acc/os-net-dial-allowed-core
+                 (i64-vec-ref v 0) (i64-vec-ref v 1) (i64-vec-ref v 2) (i64-vec-ref v 3)
+                 (i64-vec-ref v 4) (i64-vec-ref v 5) (i64-vec-ref v 6) (i64-vec-ref v 7)
+                 (i64-vec-ref v 8) (i64-vec-ref v 9) (i64-vec-ref v 10) (i64-vec-ref v 11)
+                 now-ms (i64-vec-ref v 13) (i64-vec-ref v 14) (i64-vec-ref v 15)
+                 (i64-vec-ref v 16) (i64-vec-ref v 17) (i64-vec-ref v 18) (i64-vec-ref v 19)
+                 (i64-vec-ref v 20) (i64-vec-ref v 21) (i64-vec-ref v 22) (i64-vec-ref v 23)
+                 (i64-vec-ref v 24) (i64-vec-ref v 25) (i64-vec-ref v 26) (i64-vec-ref v 27)
+                 (i64-vec-ref v 28) (i64-vec-ref v 29) (i64-vec-ref v 30) (i64-vec-ref v 31)
+                 (i64-vec-ref v 32) (i64-vec-ref v 33) (i64-vec-ref v 34) (i64-vec-ref v 35))))
+      (loop-dial-allowed (fx- i 1) v z (fx+ acc (if ok 1 0))))))
 
 ;; Collect batch timings for os-net-dial-allowed-core (target p50 < 60 ns, p99 < 150 ns).
-(def- collect-dial-allowed ((rem i64) (iters i64) (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
+(def- collect-dial-allowed ((rem i64) (iters i64) (v &i64-vec) (z i64)
+                            (samples (list f64)) (chk i64)) -> (pair (list f64) i64) !io
   (if (fx<= rem 0)
     (cons samples chk)
     (let* ((t0 (sys-time-ns))
-           (c (loop-dial-allowed iters 0))
+           (c (loop-dial-allowed iters v z 0))
            (dt (fx- (sys-time-ns) t0))
            (ns-op (f64/ (f64 dt) (f64 iters))))
-      (collect-dial-allowed (fx- rem 1) iters (cons ns-op samples) (fx+ chk c)))))
+      (collect-dial-allowed (fx- rem 1) iters v z (cons ns-op samples) (fx+ chk c)))))
 
 ;; Benchmark os-net-dial-allowed-core with warmup and 201 batches x 1,000 iters (201,000 total).
 (def- bench-dial-allowed () -> map !io
-  (let* ((warm (loop-dial-allowed 1000 0))
-         (res (collect-dial-allowed 201 1000 nil 0)))
+  (let* ((z (if (fx< (sys-time-ns) 0) 1 0))
+         (v (fill-i64-vec (i64-vec-make 36 0) 0
+              (list (fx+ 1 z) 1 1 1 5 5 1 1 1 1 7 7 1000 60000 0 0 1 0 63 0 1 0 16 4 1 1 443 443
+                    1 1 443 3 1 0 0 8)))
+         (warm (loop-dial-allowed 1000 v z 0))
+         (res (collect-dial-allowed 201 1000 v z nil 0)))
     (if (not (fx= warm 1000)) (error "unexpected checksum in dial-allowed warmup"))
     (make-bench-entry "os_net_dial_allowed_core" "os-net-dial-allowed-core" "scalar"
                       201 1000 (car res) 60.0 150.0 (cdr res))))
@@ -929,9 +959,12 @@
          (gcc-p (sh/which "gcc"))
          (rc0 (sh/which "rustc"))
          (home (sh/getenv "HOME"))
-         (rustc-p (if (not (null rc0)) rc0
-                    (if (and (not (null home)) (sh/exists-p (cat home "/.cargo/bin/rustc")))
-                      (cat home "/.cargo/bin/rustc") nil)))
+         (rustc-p
+           (cond
+             ((not (null rc0)) rc0)
+             ((and (not (null home)) (sh/exists-p (cat home "/.cargo/bin/rustc")))
+              (cat home "/.cargo/bin/rustc"))
+             (t nil)))
          (c-map
            (if (null gcc-p) (map)
              (let ((cb (sh/exec-cmd (list gcc-p "-O3" "-march=native" "-DNDEBUG"

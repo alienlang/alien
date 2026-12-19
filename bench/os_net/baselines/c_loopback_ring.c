@@ -131,28 +131,32 @@ static void run_size(size_t plen, uint64_t *samples, uint64_t *tot_ns) {
     bb_ptr(dst);
   }
   memset(dst, 0, sizeof(dst));
-  enum { ITERS = 2000 };
+  enum { BATCHES = 2000, INNER = 10, ITERS = BATCHES * INNER };
   uint64_t t0 = now_ns();
-  for (int i = 0; i < ITERS; i++) {
-    bb_ptr(req);
-    dst[0] = (uint8_t)(src[0] ^ 0xff);
+  for (int i = 0; i < BATCHES; i++) {
     uint64_t a = now_ns();
-    if (!lb_ring_step_fast(&v, req[0], plen, req[1])) abort();
-    memcpy(dst, src, plen);
-    bb_ptr(dst);
+    for (int j = 0; j < INNER; j++) {
+      bb_ptr(req);
+      dst[0] = (uint8_t)(src[0] ^ 0xff);
+      if (!lb_ring_step_fast(&v, req[0], plen, req[1])) abort();
+      memcpy(dst, src, plen);
+      bb_ptr(dst);
+      if (dst[0] != src[0] || dst[plen - 1] != src[plen - 1]) abort();
+    }
     samples[i] = now_ns() - a;
-    if (dst[0] != src[0] || dst[plen - 1] != src[plen - 1]) abort();
-    if (i == ITERS - 1 && memcmp(dst, src, plen) != 0) abort();
   }
-  if (v.delivered_bytes != (int64_t)(3000 * plen)) abort();
+  if (memcmp(dst, src, plen) != 0) abort();
+  if (v.delivered_bytes != (int64_t)((1000 + ITERS) * plen)) abort();
   *tot_ns = now_ns() - t0;
 }
 
-static void print_stats(const char *key, uint64_t *samples, uint64_t tot_ns, int iters, size_t bpo, int comma) {
-  qsort(samples, (size_t)iters, sizeof(uint64_t), cmp_u64);
-  double p50 = (double)samples[(iters * 50) / 100] / 1000.0;
-  double p95 = (double)samples[(iters * 95) / 100] / 1000.0;
-  double p99 = (double)samples[(iters * 99) / 100] / 1000.0;
+static void print_stats(const char *key, uint64_t *samples, uint64_t tot_ns, int batches, int inner, size_t bpo, int comma) {
+  int iters = batches * inner;
+  qsort(samples, (size_t)batches, sizeof(uint64_t), cmp_u64);
+  double div_us = 1000.0 * (double)inner;
+  double p50 = (double)samples[(batches * 50) / 100] / div_us;
+  double p95 = (double)samples[(batches * 95) / 100] / div_us;
+  double p99 = (double)samples[(batches * 99) / 100] / div_us;
   double ts = (double)tot_ns / 1e9;
   if (ts < 1e-7) ts = 1e-7;
   double ops = (double)iters / ts;
@@ -167,15 +171,15 @@ int main(void) {
   volatile uint64_t wa = 0;
   while (now_ns() < we) wa++;
   (void)wa;
-  enum { ITERS = 2000 };
-  uint64_t s64[ITERS], s1220[ITERS], t64 = 0, t1220 = 0;
+  enum { BATCHES = 2000, INNER = 10 };
+  uint64_t s64[BATCHES], s1220[BATCHES], t64 = 0, t1220 = 0;
   size_t sizes[2] = {64, 1220};
   bb_ptr(sizes);
   run_size(sizes[0], s64, &t64);
   run_size(sizes[1], s1220, &t1220);
   printf("{\"suite1b_loopback\":{");
-  print_stats("seg64", s64, t64, ITERS, 64, 1);
-  print_stats("seg1220", s1220, t1220, ITERS, 1220, 0);
+  print_stats("seg64", s64, t64, BATCHES, INNER, 64, 1);
+  print_stats("seg1220", s1220, t1220, BATCHES, INNER, 1220, 0);
   printf("}}\n");
   return 0;
 }

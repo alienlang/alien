@@ -734,20 +734,22 @@
                                      (equal vout want-exact)))
                      (jm (if parity-ok (run-pinned-median3-json taskset-p out) nil))
                      (mm (if (null jm) (map) (mget-map jm "quic_1rtt_1200b_seal_open"))))
-                (if (not parity-ok)
-                  (progn
-                    (print-err (cat "[FAIL] c_openssl3_quic_1rtt full-packet SHA-256 --verify-vec mismatch: got=" vout
-                                    " want=" want-exact))
-                    (mk-row "c_openssl3_quic_1rtt" "error" "ranked-quic-1rtt" "in-memory-bio" feats arts (map)))
-                  (if (or (null jm) (not (stats-iters-ok-p mm)))
-                    (mk-row "c_openssl3_quic_1rtt" "error" "ranked-quic-1rtt" "in-memory-bio" feats arts (map))
-                    (progn
-                      (print (cat "[OK] c_openssl3_quic_1rtt (OpenSSL " ossl-ver ", byte-exact parity PASS): stripped="
-                                  (fmt-bytes sz) " ops=" (fmt-ops (mget-f64 mm "ops_per_sec")) "/s"
-                                  " p50=" (fmt2 (mget-f64 mm "p50_us")) " us"))
-                      (mk-row "c_openssl3_quic_1rtt" "ok" "ranked-quic-1rtt" "in-memory-bio" feats arts
-                              (put (put (put mm "stripped_bytes" sz) "openssl_version" ossl-ver)
-                                   "byte_exact_parity_verified" t)))))))))))))
+                (cond
+                  ((not parity-ok)
+                   (progn
+                     (print-err (cat "[FAIL] c_openssl3_quic_1rtt full-packet SHA-256 --verify-vec mismatch: got=" vout
+                                     " want=" want-exact))
+                     (mk-row "c_openssl3_quic_1rtt" "error" "ranked-quic-1rtt" "in-memory-bio" feats arts (map))))
+                  ((or (null jm) (not (stats-iters-ok-p mm)))
+                   (mk-row "c_openssl3_quic_1rtt" "error" "ranked-quic-1rtt" "in-memory-bio" feats arts (map)))
+                  (t
+                   (progn
+                     (print (cat "[OK] c_openssl3_quic_1rtt (OpenSSL " ossl-ver ", byte-exact parity PASS): stripped="
+                                 (fmt-bytes sz) " ops=" (fmt-ops (mget-f64 mm "ops_per_sec")) "/s"
+                                 " p50=" (fmt2 (mget-f64 mm "p50_us")) " us"))
+                     (mk-row "c_openssl3_quic_1rtt" "ok" "ranked-quic-1rtt" "in-memory-bio" feats arts
+                             (put (put (put mm "stripped_bytes" sz) "openssl_version" ossl-ver)
+                                  "byte_exact_parity_verified" t)))))))))))))
 
 ;; Compile and run Alien -O2 Suite 1..3 benchmark binary, asserting exit 0 and ok_iters == iters.
 (def- run-alien-suites ((tmp str) (strip-p (? str)) (taskset-p (? str)))
@@ -867,8 +869,11 @@
          "  <rect x=\"226.0\" y=\"59.0\" width=\"10.0\" height=\"10.0\" rx=\"2.5\" fill=\"" c-sl "\"/>\n"
          "  <text x=\"240.0\" y=\"68.0\" font-size=\"13.0\" font-weight=\"600\" fill=\"" sub "\">C11/lwIP/OpenSSL</text>\n"
          "  <text x=\"16.0\" y=\"90.0\" font-size=\"16.2\" font-weight=\"700\" fill=\"" sub "\">Suite 1: TCP Ring &amp; Loopback</text>\n"
-         (svg-bar2 110 "TCP Ring 1220 B (vs C11 lwIP 2.2)"
-                   (cat (fmt-ops a-s1a) " seg/s") (cat (fmt-ops lwip-s1a) " seg/s") a-s1a lwip-s1a fg sub trk c-al c-sl)
+         (if p0a
+           (svg-bar2 110 "TCP Ring 1220 B (vs C11 lwIP 2.2)"
+                     (cat (fmt-ops a-s1a) " seg/s") (cat (fmt-ops lwip-s1a) " seg/s") a-s1a lwip-s1a fg sub trk c-al c-sl)
+           (svg-bar1 110 "TCP Ring 1220 B (lwIP/smoltcp skipped)"
+                     (cat (fmt-ops a-s1a) " seg/s") a-s1a a-s1a fg trk c-al))
          (svg-bar2 170 "Loopback 1220 B HWM (vs C11 -O3)"
                    (cat (fmt-ops a-s1b) " msg/s") (cat (fmt-ops c-s1b) " msg/s") a-s1b c-s1b fg sub trk c-al c-sl)
          "  <line x1=\"16.0\" y1=\"228.0\" x2=\"370.0\" y2=\"228.0\" stroke=\"" bdr "\" stroke-width=\"1\"/>\n"
@@ -881,7 +886,7 @@
                    (cat (fmt-ops a-h2) " ops/s") (cat (fmt-ops c-h2) " ops/s") a-h2 c-h2 fg sub trk c-al c-sl)
          (svg-bar2 446 "TLS 1.3 16 KiB Seal-Only (vs OpenSSL)"
                    (cat (fmt1 a-tls-seal) " MiB/s") (cat (fmt1 o-tls-seal) " MiB/s") a-tls-seal o-tls-seal fg sub trk c-al c-sl)
-         (svg-bar2 506 "TLS 1.3 16 KiB Bidir Seal+Open"
+         (svg-bar2 506 "TLS 1.3 16 KiB Record Seal + Open"
                    (cat (fmt1 a-tls-rw) " MiB/s") (cat (fmt1 o-tls-rw) " MiB/s") a-tls-rw o-tls-rw fg sub trk c-al c-sl)
          (svg-bar2 566 "QUIC v1 1-RTT 1200B Seal+HP+Open"
                    (cat (fmt-ops a-q1rtt) " ops/s") (cat (fmt-ops o-q1rtt) " ops/s") a-q1rtt o-q1rtt fg sub trk c-al c-sl)
@@ -980,7 +985,7 @@
                             (mget-map a-s3 "record_16k_seal")))
          (a-rw-row (mk-row "alien_os_net_tls_native_record_16k_seal_open" "ok"
                            "ranked-tls-record-rw" "in-memory-bio"
-                           (list "tls13_aes128gcm" "16k_bidirectional_seal_open"
+                           (list "tls13_aes128gcm" "16k_record_seal_open"
                                  "tls_v2_seal_tx_checked" "open_app_bit_exact_verified")
                            (list "lib/os_net_tls_native.aln" "lib/acr_tls_sansio.aln")
                            (mget-map a-s3 "record_16k_seal_open")))
@@ -1020,11 +1025,11 @@
          (o-rw-row (if (null ossl-jm)
                      (mk-row "c_openssl3_bio_record_16k_write_read" "unavailable"
                              "ranked-tls-record-rw" "in-memory-bio"
-                             (list "tls13_aes128gcm" "16k_bidirectional_write_read")
+                             (list "tls13_aes128gcm" "16k_record_write_read")
                              (list "bench/os_net/baselines/c_openssl_bio.c") (map))
                      (mk-row "c_openssl3_bio_record_16k_write_read" "ok"
                              "ranked-tls-record-rw" "in-memory-bio"
-                             (list "tls13_aes128gcm" "16k_bidirectional_write_read"
+                             (list "tls13_aes128gcm" "16k_record_write_read"
                                    "plaintext_memcmp_verified" "gcc_O3_march_native")
                              (list "bench/os_net/baselines/c_openssl_bio.c")
                              (mget-map ossl-jm "record_16k_write_read")))))
