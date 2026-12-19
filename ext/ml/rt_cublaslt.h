@@ -1120,13 +1120,14 @@ failed:
     return INFINITY;
 }
 
-/* Sweeps cuBLASLt FP32 algo IDs (tiles/stages/splitK/swizzle) for beta=1.0 LT_GEMM_ACC when heuristics
- * miss a faster strict-IEEE COMPUTE_32F configuration (explores up to explore_deadline, reserving time
- * up to confirm_deadline so measured winners confirm instead of being discarded on expiry). */
-static void rt_lt_acc_sweep_f32(RtState *st, const RtLtStreamBufs *bufs, const RtLtEntry *e, const RtSlot *a,
-                                const RtSlot *b, const RtSlot *c_in, void *out, size_t available,
-                                uint64_t explore_deadline, uint64_t confirm_deadline,
-                                RtLtHeuristic *best_out, float *best_ms_io) {
+/* Sweeps cuBLASLt algo IDs (tiles/stages/splitK/swizzle) for FP32 beta=1.0 LT_GEMM_ACC or opt-in
+ * BF16 (ALIEN_ML_LT_BF16_SWEEP=1) when heuristics miss a faster configuration (explores up to
+ * explore_deadline, reserving time up to confirm_deadline so measured winners confirm instead of
+ * being discarded on expiry). */
+static void rt_lt_algo_sweep(RtState *st, const RtLtStreamBufs *bufs, const RtLtEntry *e, const RtSlot *a,
+                             const RtSlot *b, const RtSlot *c_in, void *out, size_t available,
+                             uint64_t explore_deadline, uint64_t confirm_deadline,
+                             RtLtHeuristic *best_out, float *best_ms_io) {
     struct RtCublasLt *lt = st->cublaslt;
     if (!lt->lib || !lt->algo_check || !lt->algo_cfg_set || !isfinite(*best_ms_io)) return;
     if (explore_deadline && !rt_lt_budget_left(explore_deadline)) return;
@@ -1137,10 +1138,11 @@ static void rt_lt_acc_sweep_f32(RtState *st, const RtLtStreamBufs *bufs, const R
     LtAlgoInitFn init = (LtAlgoInitFn)dlsym(lt->lib, "cublasLtMatmulAlgoInit");
     LtAlgoCapFn cap = (LtAlgoCapFn)dlsym(lt->lib, "cublasLtMatmulAlgoCapGetAttribute");
     if (!get_ids || !init || !cap) return;
-    enum { COMPUTE_32F = 68, R_32F = 0, CAP_SPLITK = 0, CAP_RED = 1, CAP_SWZ = 2, CAP_TILES = 6, CAP_STAGES = 13,
-           CFG_TILE = 1, CFG_SPLITK = 2, CFG_RED = 3, CFG_SWZ = 4, CFG_STAGES = 6 };
+    enum { COMPUTE_32F = 68, R_32F = 0, R_16BF = 14, CAP_SPLITK = 0, CAP_RED = 1, CAP_SWZ = 2,
+           CAP_TILES = 6, CAP_STAGES = 13, CFG_TILE = 1, CFG_SPLITK = 2, CFG_RED = 3, CFG_SWZ = 4, CFG_STAGES = 6 };
+    const int r_dt = (e->key.dtype == DT_BF16) ? R_16BF : R_32F;
     int ids[64], nids = 0;
-    if (get_ids(lt->handle, COMPUTE_32F, R_32F, R_32F, R_32F, R_32F, R_32F, 64, ids, &nids) != CUBLAS_STATUS_SUCCESS)
+    if (get_ids(lt->handle, COMPUTE_32F, R_32F, r_dt, r_dt, r_dt, r_dt, 64, ids, &nids) != CUBLAS_STATUS_SUCCESS)
         return;
     if (nids > 64) nids = 64;
     static const int splits[] = {1, 2, 3, 4, 6, 8};
@@ -1149,7 +1151,7 @@ static void rt_lt_acc_sweep_f32(RtState *st, const RtLtStreamBufs *bufs, const R
     bool improved = false;
     for (int ii = 0; ii < nids && !st->poisoned && (!explore_deadline || rt_lt_budget_left(explore_deadline)); ++ii) {
         RtLtAlgo base;
-        if (init(lt->handle, COMPUTE_32F, R_32F, R_32F, R_32F, R_32F, R_32F, ids[ii], &base) != CUBLAS_STATUS_SUCCESS)
+        if (init(lt->handle, COMPUTE_32F, R_32F, r_dt, r_dt, r_dt, r_dt, ids[ii], &base) != CUBLAS_STATUS_SUCCESS)
             continue;
         int tiles[64], stages[64], splitk = 0, swz = 0;
         uint32_t red_mask = 0;
@@ -1221,8 +1223,14 @@ static int rt_lt_select_algo(RtState *st, const RtLtStreamBufs *bufs, const RtLt
                        st->cublas.loaded && !st->cu.is_mock;
     bool try_acc_f32_sweep = key.acc && key.dtype == DT_F32 && !key.tf32 && key.ep == RT_LT_NONE &&
                              override_out && has_override_out;
+    const char *bf16_sw_env = getenv("ALIEN_ML_LT_BF16_SWEEP");
+    bool try_bf16_sweep = (bf16_sw_env && strcmp(bf16_sw_env, "1") == 0) && key.dtype == DT_BF16 &&
+                          override_out && has_override_out;
+    bool try_algo_sweep = try_acc_f32_sweep || try_bf16_sweep;
+    /* Never enter event-timed tuning/sweep while the active stream is capturing (owned or external). */
+    if (rt_cuda_capture_state(st) != 0) return first;
     /* Event timing on small GEMMs is sensitive to host enqueue gaps. */
-    if ((first + 1 >= count && !try_classic && !try_acc_f32_sweep) ||
+    if ((first + 1 >= count && !try_classic && !try_algo_sweep) ||
         output_elems > RT_LT_TUNE_MAX_FMA / (uint64_t)key.k ||
         output_elems * key.k < RT_LT_TUNE_MIN_FMA ||
         (key.ep != RT_LT_NONE && key.ep != RT_LT_BIAS && key.ep != RT_LT_RELU_BIAS &&
@@ -1261,7 +1269,7 @@ static int rt_lt_select_algo(RtState *st, const RtLtStreamBufs *bufs, const RtLt
         if (st->cu.aux_stream) (void)st->cu.cuStreamSynchronize(st->cu.aux_stream);
     }
     uint64_t t0 = rt_lt_monotonic_ns();
-    uint64_t budget_ns = (try_acc_f32_sweep && !getenv("ALIEN_ML_LT_TUNE_BUDGET_MS"))
+    uint64_t budget_ns = (try_algo_sweep && !getenv("ALIEN_ML_LT_TUNE_BUDGET_MS"))
                              ? RT_LT_ACC_F32_SWEEP_BUDGET_NS
                              : rt_lt_select_budget_ns();
     uint64_t confirm_reserve_ns = rt_lt_confirm_reserve_ns(budget_ns);
@@ -1290,11 +1298,11 @@ static int rt_lt_select_algo(RtState *st, const RtLtStreamBufs *bufs, const RtLt
             if (confirm < fminf(baseline, repeat) * RT_LT_SELECT_WIN_RATIO) { chosen = best; chosen_time = confirm; }
         }
     }
-    if (!st->poisoned && try_acc_f32_sweep && isfinite(chosen_time) &&
+    if (!st->poisoned && try_algo_sweep && isfinite(chosen_time) &&
         (!explore_deadline || rt_lt_budget_left(explore_deadline))) {
         RtLtHeuristic ov = candidates[chosen];
         float ov_ms = chosen_time;
-        rt_lt_acc_sweep_f32(st, bufs, e, a, b, c_in, out, available, explore_deadline, deadline, &ov, &ov_ms);
+        rt_lt_algo_sweep(st, bufs, e, a, b, c_in, out, available, explore_deadline, deadline, &ov, &ov_ms);
         if (ov_ms < chosen_time) {
             *override_out = ov;
             *has_override_out = true;
@@ -1305,7 +1313,8 @@ static int rt_lt_select_algo(RtState *st, const RtLtStreamBufs *bufs, const RtLt
         float cl = rt_lt_measure(st, bufs, e, a, b, c_in, out, NULL,
                                  chosen_time * RT_LT_SELECT_PRUNE_RATIO, deadline);
         if (isfinite(cl) && cl < chosen_time * RT_LT_SELECT_WIN_RATIO && (!deadline || rt_lt_budget_left(deadline))) {
-            float re_lt = rt_lt_measure(st, bufs, e, a, b, c_in, out, &candidates[chosen], INFINITY, deadline);
+            const RtLtHeuristic *lt_win = (has_override_out && *has_override_out) ? override_out : &candidates[chosen];
+            float re_lt = rt_lt_measure(st, bufs, e, a, b, c_in, out, lt_win, INFINITY, deadline);
             float re_cl = rt_lt_measure(st, bufs, e, a, b, c_in, out, NULL, INFINITY, deadline);
             if (isfinite(re_lt) && isfinite(re_cl) && re_cl < fminf(chosen_time, re_lt) * RT_LT_SELECT_WIN_RATIO)
                 *prefer_classic_out = true;
@@ -3666,6 +3675,86 @@ static int rt_lt_sym_verb(RtState *st, const char *verb, char **toks, int ntoks,
 }
 /* CR11-W1 end */
 
+/* Byte-range overlap check on GPU device pointers (fail-closed on overflow). */
+static bool rt_lt_dev_overlap(CUdeviceptr p0, uint64_t n0, CUdeviceptr p1, uint64_t n1) {
+    if (n0 == 0u || n1 == 0u) return false;
+    uint64_t a = (uint64_t)p0, b = (uint64_t)p1;
+    if (n0 > UINT64_MAX - a || n1 > UINT64_MAX - b) return true;
+    return a < b + n1 && b < a + n0;
+}
+
+/* Syntax-only parser for "<handle>" or "<handle>+<elem_off>" (element offset >= 0; "0+<off>" rejected). */
+static bool rt_lt_parse_handle_off(const char *tok, uint64_t *h_out, int64_t *off_out, bool *has_off_out) {
+    uint64_t h = 0;
+    int64_t off = 0;
+    const char *plus = strchr(tok, '+');
+    if (plus) {
+        char hbuf[32];
+        size_t hl = (size_t)(plus - tok);
+        if (hl == 0 || hl >= sizeof(hbuf)) return false;
+        memcpy(hbuf, tok, hl);
+        hbuf[hl] = '\0';
+        if (!rt_parse_u64(hbuf, &h) || h == 0 || !rt_parse_i64(plus + 1, &off) || off < 0) return false;
+        *h_out = h;
+        *off_out = off;
+        *has_off_out = true;
+        return true;
+    }
+    if (!rt_parse_u64(tok, &h)) return false;
+    *h_out = h;
+    *off_out = 0;
+    *has_off_out = false;
+    return true;
+}
+
+/* Resolves a parsed (handle, elem_off) into a validated stack RtSlot view (byte offset must keep 256-byte
+ * alignment checked downstream by rt_lt_slot_fits). When !has_off and h is missing, sets *ptr_out = NULL
+ * and returns true so existing wire error codes (ERR_INVALID_ARG / ERR_STALE_HANDLE) are preserved. */
+static bool rt_lt_resolve_slot_view(RtState *st, uint64_t h, int64_t off, bool has_off, bool allow_zero,
+                                    RtSlot *view_out, RtSlot **ptr_out, char *errcode, char *errbuf, size_t errsz) {
+    if (allow_zero && h == 0 && !has_off) {
+        *ptr_out = NULL;
+        return true;
+    }
+    RtSlot *s = rt_lookup_handle(st, h);
+    if (!s) {
+        if (has_off) {
+            strcpy(errcode, "ERR_STALE_HANDLE");
+            snprintf(errbuf, errsz, "cuBLASLt view references stale or unknown handle");
+            return false;
+        }
+        *ptr_out = NULL;
+        return true;
+    }
+    if (off == 0) {
+        *ptr_out = s;
+        return true;
+    }
+    if (!s->is_cuda || off > s->numel) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "cuBLASLt slot +off requires a CUDA slot with 0 <= off <= numel");
+        return false;
+    }
+    size_t esz = rt_dtype_size(s->dtype);
+    if (esz == 0 || (uint64_t)off > UINT64_MAX / (uint64_t)esz) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "cuBLASLt slot +off byte offset overflow");
+        return false;
+    }
+    uint64_t byte_off = (uint64_t)off * (uint64_t)esz;
+    if (byte_off > (uint64_t)s->nbytes || byte_off > UINT64_MAX - (uint64_t)s->dev_ptr) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "cuBLASLt slot +off exceeds slot size or pointer range");
+        return false;
+    }
+    *view_out = *s;
+    view_out->dev_ptr = (CUdeviceptr)((uint64_t)s->dev_ptr + byte_off);
+    view_out->numel = s->numel - off;
+    view_out->nbytes = s->nbytes - (size_t)byte_off;
+    *ptr_out = view_out;
+    return true;
+}
+
 /* Validates one rt_cublaslt_exec[_ex] request and completes key (dtype, packed leading dimensions); *aux_ld_out
  * receives the aux leading dimension of the aux epilogues (0 otherwise). False with errcode set. */
 static bool rt_lt_exec_validate(RtState *st, RtLtKey *kp, RtSlot *a, RtSlot *b, RtSlot *c_in, RtSlot *d,
@@ -3704,10 +3793,33 @@ static bool rt_lt_exec_validate(RtState *st, RtLtKey *kp, RtSlot *a, RtSlot *b, 
         !rt_lt_slot_fits(d, key.dtype, (int64_t)key.m * key.n) ||
         (c_in && (!rt_lt_ep_forward(key.ep) || !rt_lt_slot_fits(c_in, key.dtype, (int64_t)key.m * key.n))) ||
         (rt_lt_ep_takes_bias(key.ep) ? !rt_lt_slot_fits(bias, key.dtype, key.n) : bias_given) ||
-        (aux_ld ? !rt_lt_slot_fits(aux, relu_aux ? DT_U8 : key.dtype, aux_len) : aux_given) ||
-        d == a || d == b || d == bias || d == aux || d->is_kv_pool ||
-        (bias_out && (bias == a || bias == b || bias == aux || bias->is_kv_pool)) ||
-        (aux_out && (aux == a || aux == b || aux == bias || aux->is_kv_pool))) {
+        (aux_ld ? !rt_lt_slot_fits(aux, relu_aux ? DT_U8 : key.dtype, aux_len) : aux_given)) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "cuBLASLt slot dtype, size, alignment, or output alias mismatch");
+        return false;
+    }
+    uint64_t esz = (uint64_t)rt_dtype_size(key.dtype);
+    uint64_t a_bytes = (uint64_t)key.m * (uint64_t)key.k * esz;
+    uint64_t b_bytes = (uint64_t)key.k * (uint64_t)key.n * esz;
+    uint64_t d_bytes = (uint64_t)key.m * (uint64_t)key.n * esz;
+    uint64_t bias_bytes = (uint64_t)key.n * esz;
+    uint64_t aux_bytes = aux_ld ? (uint64_t)aux_len * (relu_aux ? 1u : esz) : 0u;
+    bool bad_c_alias = c_in && rt_lt_dev_overlap(d->dev_ptr, d_bytes, c_in->dev_ptr, d_bytes) &&
+                       d->dev_ptr != c_in->dev_ptr;
+    if (bad_c_alias ||
+        rt_lt_dev_overlap(d->dev_ptr, d_bytes, a->dev_ptr, a_bytes) ||
+        rt_lt_dev_overlap(d->dev_ptr, d_bytes, b->dev_ptr, b_bytes) ||
+        (bias && rt_lt_dev_overlap(d->dev_ptr, d_bytes, bias->dev_ptr, bias_bytes)) ||
+        (aux && rt_lt_dev_overlap(d->dev_ptr, d_bytes, aux->dev_ptr, aux_bytes)) ||
+        d->is_kv_pool || rt_slot_is_readonly(d) ||
+        (bias_out && (rt_lt_dev_overlap(bias->dev_ptr, bias_bytes, a->dev_ptr, a_bytes) ||
+                      rt_lt_dev_overlap(bias->dev_ptr, bias_bytes, b->dev_ptr, b_bytes) ||
+                      (aux && rt_lt_dev_overlap(bias->dev_ptr, bias_bytes, aux->dev_ptr, aux_bytes)) ||
+                      bias->is_kv_pool || rt_slot_is_readonly(bias))) ||
+        (aux_out && (rt_lt_dev_overlap(aux->dev_ptr, aux_bytes, a->dev_ptr, a_bytes) ||
+                     rt_lt_dev_overlap(aux->dev_ptr, aux_bytes, b->dev_ptr, b_bytes) ||
+                     (bias && rt_lt_dev_overlap(aux->dev_ptr, aux_bytes, bias->dev_ptr, bias_bytes)) ||
+                     aux->is_kv_pool || rt_slot_is_readonly(aux)))) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "cuBLASLt slot dtype, size, alignment, or output alias mismatch");
         return false;
@@ -3918,44 +4030,87 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
     bool acc_prepare = strcmp(verb, "LT_GEMM_ACC_PREPARE") == 0;
     if (acc_prepare || strcmp(verb, "LT_GEMM_ACC") == 0) {
         RtLtKey key = {0};
-        uint64_t ah, bh, ch, dh, biash;
+        uint64_t ha = 0, hb = 0, hc = 0, hd = 0, hbias = 0;
+        int64_t oa = 0, ob = 0, oc = 0, od = 0, obias = 0;
+        bool has_off_a = false, has_off_b = false, has_off_c = false, has_off_d = false, has_off_bias = false;
         if (ntoks != 14 || !(key.ep = rt_lt_parse_epilogue_ex(toks[3], &key.tf32)) ||
-            !rt_parse_u64(toks[4], &ah) || !rt_parse_u64(toks[5], &bh) ||
-            !rt_parse_u64(toks[6], &ch) || !rt_parse_u64(toks[7], &dh) ||
+            !rt_lt_parse_handle_off(toks[4], &ha, &oa, &has_off_a) ||
+            !rt_lt_parse_handle_off(toks[5], &hb, &ob, &has_off_b) ||
+            !rt_lt_parse_handle_off(toks[6], &hc, &oc, &has_off_c) ||
+            !rt_lt_parse_handle_off(toks[7], &hd, &od, &has_off_d) ||
             !rt_parse_int(toks[8], &key.m) || !rt_parse_int(toks[9], &key.n) || !rt_parse_int(toks[10], &key.k) ||
             !rt_parse_int(toks[11], &key.ta) || !rt_parse_int(toks[12], &key.tb) ||
-            !rt_parse_u64(toks[13], &biash)) {
+            !rt_lt_parse_handle_off(toks[13], &hbias, &obias, &has_off_bias)) {
             strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "%s expects ep A B C D M N K ta tb bias", verb);
+            snprintf(errbuf, errsz, "%s expects ep A[+off] B[+off] C[+off] D[+off] M N K ta tb bias[+off] (256B-aligned +off)", verb);
             return -1;
         }
-        RtSlot *cs = rt_lookup_handle(st, ch);
-        if (!cs) {
+        /* Preserve legacy LT_GEMM_ACC[_PREPARE] error precedence: missing plain C handle -> ERR_STALE_HANDLE. */
+        if (!has_off_c && !rt_lookup_handle(st, hc)) {
             strcpy(errcode, "ERR_STALE_HANDLE");
-            snprintf(errbuf, errsz, "%s: invalid C accumulator handle", verb);
+            snprintf(errbuf, errsz, "%s: unknown accumulator C handle", verb);
             return -1;
         }
-        return rt_cublaslt_gemm_acc(st, key, acc_prepare, rt_lookup_handle(st, ah), rt_lookup_handle(st, bh),
-                                    cs, rt_lookup_handle(st, dh), rt_lookup_handle(st, biash),
-                                    biash != 0, NULL, errcode, errbuf, errsz);
+        if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock) {
+            strcpy(errcode, "ERR_UNSUPPORTED");
+            snprintf(errbuf, errsz, "cuBLASLt requires a physical CUDA backend");
+            return -1;
+        }
+        RtSlot va, vb, vc, vd, vbias;
+        RtSlot *sa = NULL, *sb = NULL, *sc = NULL, *sd = NULL, *sbias = NULL;
+        bool bias_given = (hbias != 0 || has_off_bias);
+        if (!rt_lt_resolve_slot_view(st, ha, oa, has_off_a, false, &va, &sa, errcode, errbuf, errsz) ||
+            !rt_lt_resolve_slot_view(st, hb, ob, has_off_b, false, &vb, &sb, errcode, errbuf, errsz) ||
+            !rt_lt_resolve_slot_view(st, hc, oc, has_off_c, false, &vc, &sc, errcode, errbuf, errsz) ||
+            !rt_lt_resolve_slot_view(st, hd, od, has_off_d, false, &vd, &sd, errcode, errbuf, errsz) ||
+            !rt_lt_resolve_slot_view(st, hbias, obias, has_off_bias, true, &vbias, &sbias, errcode, errbuf, errsz)) {
+            return -1;
+        }
+        if (!sc) {
+            strcpy(errcode, "ERR_STALE_HANDLE");
+            snprintf(errbuf, errsz, "%s: unknown accumulator C handle", verb);
+            return -1;
+        }
+        return rt_cublaslt_gemm_acc(st, key, acc_prepare, sa, sb, sc, sd, sbias, bias_given,
+                                    NULL, errcode, errbuf, errsz);
     }
     bool prepare = strcmp(verb, "LT_GEMM_PREPARE") == 0;
     if (!prepare && strcmp(verb, "LT_GEMM") != 0) return 0;
 
     RtLtKey key = {0};
-    uint64_t ah, bh, dh, biash, auxh;
+    uint64_t ha = 0, hb = 0, hd = 0, hbias = 0, haux = 0;
+    int64_t oa = 0, ob = 0, od = 0, obias = 0, oaux = 0;
+    bool has_off_a = false, has_off_b = false, has_off_d = false, has_off_bias = false, has_off_aux = false;
     if (ntoks != 14 || !(key.ep = rt_lt_parse_epilogue_ex(toks[3], &key.tf32)) ||
-        !rt_parse_u64(toks[4], &ah) || !rt_parse_u64(toks[5], &bh) || !rt_parse_u64(toks[6], &dh) ||
+        !rt_lt_parse_handle_off(toks[4], &ha, &oa, &has_off_a) ||
+        !rt_lt_parse_handle_off(toks[5], &hb, &ob, &has_off_b) ||
+        !rt_lt_parse_handle_off(toks[6], &hd, &od, &has_off_d) ||
         !rt_parse_int(toks[7], &key.m) || !rt_parse_int(toks[8], &key.n) || !rt_parse_int(toks[9], &key.k) ||
         !rt_parse_int(toks[10], &key.ta) || !rt_parse_int(toks[11], &key.tb) ||
-        !rt_parse_u64(toks[12], &biash) || !rt_parse_u64(toks[13], &auxh)) {
+        !rt_lt_parse_handle_off(toks[12], &hbias, &obias, &has_off_bias) ||
+        !rt_lt_parse_handle_off(toks[13], &haux, &oaux, &has_off_aux)) {
         strcpy(errcode, "ERR_PARSE");
-        snprintf(errbuf, errsz, "%s expects ep A B D M N K ta tb bias aux", verb);
+        snprintf(errbuf, errsz, "%s expects ep A[+off] B[+off] D[+off] M N K ta tb bias[+off] aux[+off] (256B-aligned +off)", verb);
         return -1;
     }
-    return rt_cublaslt_exec(st, key, prepare, rt_lookup_handle(st, ah), rt_lookup_handle(st, bh),
-                            rt_lookup_handle(st, dh), rt_lookup_handle(st, biash), rt_lookup_handle(st, auxh),
-                            biash != 0, auxh != 0, NULL, errcode, errbuf, errsz);
+    if (!st->is_cuda || !st->cu.loaded || st->cu.is_mock) {
+        strcpy(errcode, "ERR_UNSUPPORTED");
+        snprintf(errbuf, errsz, "cuBLASLt requires a physical CUDA backend");
+        return -1;
+    }
+    RtSlot va, vb, vd, vbias, vaux;
+    RtSlot *sa = NULL, *sb = NULL, *sd = NULL, *sbias = NULL, *saux = NULL;
+    bool bias_given = (hbias != 0 || has_off_bias);
+    bool aux_given = (haux != 0 || has_off_aux);
+    if (!rt_lt_resolve_slot_view(st, ha, oa, has_off_a, false, &va, &sa, errcode, errbuf, errsz) ||
+        !rt_lt_resolve_slot_view(st, hb, ob, has_off_b, false, &vb, &sb, errcode, errbuf, errsz) ||
+        !rt_lt_resolve_slot_view(st, hd, od, has_off_d, false, &vd, &sd, errcode, errbuf, errsz) ||
+        !rt_lt_resolve_slot_view(st, hbias, obias, has_off_bias, true, &vbias, &sbias, errcode, errbuf, errsz) ||
+        !rt_lt_resolve_slot_view(st, haux, oaux, has_off_aux, true, &vaux, &saux, errcode, errbuf, errsz)) {
+        return -1;
+    }
+    return rt_cublaslt_exec(st, key, prepare, sa, sb, sd, sbias, saux,
+                            bias_given, aux_given, NULL, errcode, errbuf, errsz);
 }
 
 #endif
