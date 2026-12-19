@@ -3,13 +3,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn. Specification: docs/ALIEN-BROWSER-DESIGN.md §4.1.
 
 (module browser.net
-  (export ALIEN-ACCEPT-HEADER
-          NavigationPolicy make-navigationpolicy navigationpolicy-p
-          navigationpolicy-url-policy navigationpolicy-limits nav-default-policy nav-dev-policy
-          HttpFetchPlan make-httpfetchplan httpfetchplan-p
-          httpfetchplan-url httpfetchplan-method httpfetchplan-headers httpfetchplan-hops
-          net-prepare-nav-fetch net-validate-redirect-hop net-decompress-bounded
-          net-validate-cors-response)
+  (export ALIEN-ACCEPT-HEADER NavigationPolicy nav-dev-policy HttpFetchPlan make-httpfetchplan httpfetchplan-url net-prepare-nav-fetch net-validate-redirect-hop net-decompress-bounded net-validate-cors-response)
 
   (import result :as res)
   (import deflate :as z)
@@ -17,7 +11,7 @@
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
-  (import browser.sec_validate :as sv)
+  (import browser.sec_validate :as sv) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; Canonical AlienBrowser Accept header requesting .amlb binary first, then .aml text, then HTML fallback.
   (def ALIEN-ACCEPT-HEADER () -> str
@@ -29,7 +23,7 @@
     (limits lim/BrowserLimits))
 
   ;; Default hardened top-level navigation policy.
-  (def nav-default-policy () -> NavigationPolicy
+  (def- nav-default-policy () -> NavigationPolicy
     (make-navigationpolicy (u/url-default-policy) (lim/browser-default-limits)))
 
   ;; Dev/test top-level navigation policy permitting loopback HTTP.
@@ -78,7 +72,7 @@
     (if (null hs)
       (reverse acc)
       (let ((k (bytes-ascii-downcase (car (car hs)))))
-        (if (or (equal k "cookie") (equal k "authorization"))
+        (if (or (se? k "cookie") (se? k "authorization"))
           (strip-cred-headers (cdr hs) acc)
           (strip-cred-headers (cdr hs) (cons (car hs) acc))))))
 
@@ -96,14 +90,14 @@
                (with-floor (if (< scaled 65536) 65536 scaled))
                (eff-max (if (< with-floor max-resp) with-floor max-resp)))
           (cond
-            ((or (= (len enc) 0) (equal enc "identity")) (res/Ok raw-body))
-            ((equal enc "gzip") (z/gzip-decompress-limit raw-body eff-max))
-            ((equal enc "deflate")
+            ((or (= (len enc) 0) (se? enc "identity")) (res/Ok raw-body))
+            ((se? enc "gzip") (z/gzip-decompress-limit raw-body eff-max))
+            ((se? enc "deflate")
              ;; RFC 9110 Content-Encoding: deflate is zlib-wrapped (with raw deflate fallback if needed).
              (match (z/zlib-decompress-limit raw-body eff-max)
                ((res/Ok out) (res/Ok out))
                ((res/Err _) (z/deflate-decompress-limit raw-body eff-max))))
-            ((equal enc "zstd") (zstd/decompress-limits raw-body eff-max 16777216))
+            ((se? enc "zstd") (zstd/decompress-limits raw-body eff-max 16777216))
             (t (res/Err (cat "ERR_ENCODING: unsupported Content-Encoding " enc))))))))
 
   ;; Enforce CORS response exposure rules independently of outbound request permission.
@@ -114,6 +108,6 @@
       (let ((req-s (u/origin-to-str req-origin)))
         (cond
           ((= (len acao-hdr) 0) (res/Err "ERR_CORS: missing Access-Control-Allow-Origin header"))
-          ((and (equal acao-hdr "*") (not with-creds)) (res/Ok t))
+          ((and (se? acao-hdr "*") (not with-creds)) (res/Ok t))
           ((equal acao-hdr req-s) (res/Ok t))
           (t (res/Err "ERR_CORS: Access-Control-Allow-Origin does not match requesting origin")))))))

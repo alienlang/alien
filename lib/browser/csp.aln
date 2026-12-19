@@ -11,31 +11,7 @@
 ;;;      sanitization, executable extension + MIME + magic-byte blocking (`ELF`/`MZ`/`#!`/Mach-O), and SHA-256.
 
 (module browser.csp
-  (export RES-SCRIPT RES-IMG RES-STYLE RES-CONNECT RES-FRAME
-          CspSource CspNone CspSelf CspOrigin CspScheme CspNonce CspSha256
-          CspPolicy make-csppolicy csppolicy-p
-          csppolicy-default-src csppolicy-script-src csppolicy-img-src csppolicy-style-src
-          csppolicy-connect-src csppolicy-frame-src csppolicy-frame-ancestors
-          csppolicy-has-default csppolicy-has-script csppolicy-has-img csppolicy-has-style
-          csppolicy-has-connect csppolicy-has-frame-src csppolicy-has-frame-anc
-          csppolicy-nosniff csppolicy-referrer-policy
-          csppolicy-perm-camera csppolicy-perm-mic csppolicy-perm-geo csppolicy-perm-clipboard
-          csp-all-none csp-default-strict csp-parse-header csp-from-headers csp-intersect
-          csp-allows-resource? csp-allows-framing? csp-nosniff-mime-ok? csp-referrer-for
-          csp-summary-json
-          DownloadGrant downloadgrant-p
-          downloadgrant-id downloadgrant-origin downloadgrant-max-bytes downloadgrant-used
-          DownloadLedger downloadledger-p
-          downloadledger-next-id downloadledger-minted downloadledger-consumed
-          DownloadArtifact make-downloadartifact downloadartifact-p
-          downloadartifact-safe-name downloadartifact-mime downloadartifact-size
-          downloadartifact-sha256 downloadartifact-exec-allowed downloadartifact-bytes
-          DownloadOutcome make-downloadoutcome downloadoutcome-p
-          downloadoutcome-artifact downloadoutcome-grant
-          DownloadLedgerOutcome downloadledgeroutcome-p
-          downloadledgeroutcome-artifact downloadledgeroutcome-ledger
-          download-grant-new download-ledger-new download-ledger-mint download-ledger-stage
-          download-sanitize-filename download-stage-quarantined)
+  (export RES-SCRIPT RES-IMG RES-STYLE RES-CONNECT RES-FRAME CspSource CspNone CspSelf CspOrigin CspScheme CspNonce CspSha256 CspPolicy csppolicy-nosniff csppolicy-referrer-policy csp-all-none csp-default-strict csp-parse-header csp-from-headers csp-intersect csp-allows-resource? csp-allows-framing? csp-nosniff-mime-ok? csp-referrer-for csp-summary-json DownloadGrant DownloadLedger DownloadArtifact downloadartifact-safe-name downloadartifact-sha256 downloadartifact-exec-allowed DownloadOutcome downloadoutcome-artifact downloadoutcome-grant DownloadLedgerOutcome downloadledgeroutcome-artifact downloadledgeroutcome-ledger download-grant-new download-ledger-new download-ledger-mint download-ledger-stage download-sanitize-filename download-stage-quarantined)
 
   (import result :as res)
   (import browser.verify_sec :as vs)
@@ -168,7 +144,7 @@
            ((res/Ok su)
             ;; Fail closed on path/query/fragment-bearing host sources so policies are never silently widened!
             (let ((p (u/safeurl-path su)))
-              (if (and (or (equal p "") (equal p "/"))
+              (if (and (or (fx= (len p) 0) (equal p "/"))
                        (fx= (len (u/safeurl-query su)) 0)
                        (fx= (len (u/safeurl-fragment su)) 0))
                 (CspOrigin (u/origin-to-str (u/safeurl-origin su)))
@@ -491,9 +467,7 @@
          (if (not (u/origin-same? from-origin (u/safeurl-origin su)))
            ""
            (let ((q (u/safeurl-query su)))
-             (cat (u/origin-to-str (u/safeurl-origin su))
-                  (u/safeurl-path su)
-                  (if (fx> (len q) 0) (cat "?" q) ""))))))))
+             (cat (cat (u/origin-to-str (u/safeurl-origin su)) (u/safeurl-path su)) (if (fx> (len q) 0) (cat "?" q) ""))))))))
 
   ;; Compute downgrade-safe, sanitized Referer header value (never leaks HTTPS referrer onto HTTP or fragments/userinfo).
   (def csp-referrer-for ((pol CspPolicy) (from-origin u/Origin) (to-origin u/Origin) (from-url str)) -> str
@@ -518,14 +492,7 @@
       "no-referrer"))
 
   (def csp-summary-json ((pol CspPolicy)) -> str
-    (cat "{\"nosniff\":" (if (csppolicy-nosniff pol) "true" "false")
-         ",\"referrer_policy\":\"" (safe-rp-json (csppolicy-referrer-policy pol)) "\""
-         ",\"script_blocked\":" (if (has-none? (csppolicy-script-src pol)) "true" "false")
-         ",\"frame_ancestors_none\":" (if (has-none? (csppolicy-frame-ancestors pol)) "true" "false")
-         ",\"camera\":" (if (csppolicy-perm-camera pol) "true" "false")
-         ",\"mic\":" (if (csppolicy-perm-mic pol) "true" "false")
-         ",\"geo\":" (if (csppolicy-perm-geo pol) "true" "false")
-         ",\"clipboard\":" (if (csppolicy-perm-clipboard pol) "true" "false") "}"))
+    (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"nosniff\":" (if (csppolicy-nosniff pol) "true" "false")) ",\"referrer_policy\":\"") (safe-rp-json (csppolicy-referrer-policy pol))) "\"") ",\"script_blocked\":") (if (has-none? (csppolicy-script-src pol)) "true" "false")) ",\"frame_ancestors_none\":") (if (has-none? (csppolicy-frame-ancestors pol)) "true" "false")) ",\"camera\":") (if (csppolicy-perm-camera pol) "true" "false")) ",\"mic\":") (if (csppolicy-perm-mic pol) "true" "false")) ",\"geo\":") (if (csppolicy-perm-geo pol) "true" "false")) ",\"clipboard\":") (if (csppolicy-perm-clipboard pol) "true" "false")) "}"))
 
   ;; ===========================================================================
   ;; One-Shot CAP_DOWNLOAD Quarantine Staging & Consumed-ID Ledger

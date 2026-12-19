@@ -4,16 +4,7 @@
 ;;; via lib/browser/verify_sec.aln. Specification: docs/ALIEN-BROWSER-DESIGN.md §5.1.
 
 (module browser.layout
-  (export LayoutEnv make-layoutenv layoutenv-p
-          layoutenv-viewport-w-q4 layoutenv-viewport-h-q4 layoutenv-dark-mode
-          layoutenv-scroll-y-q4 layoutenv-font layoutenv-vm-state layoutenv-limits
-          default-layout-env q4-from-f64
-          RectQ4 make-rectq4 rectq4-p rectq4-x rectq4-y rectq4-w rectq4-h
-          LayoutBox make-layoutbox layoutbox-p
-          layoutbox-node-id layoutbox-kind layoutbox-rect layoutbox-style
-          layoutbox-text layoutbox-lines layoutbox-action-id layoutbox-link-url
-          layoutbox-children layoutbox-content-h-q4
-          layout-aml-doc layout-aml-node layout-aml-doc-incremental)
+  (export LayoutEnv make-layoutenv layoutenv-viewport-w-q4 layoutenv-viewport-h-q4 layoutenv-dark-mode layoutenv-scroll-y-q4 layoutenv-font default-layout-env q4-from-f64 RectQ4 make-rectq4 rectq4-x rectq4-y rectq4-w rectq4-h LayoutBox make-layoutbox layoutbox-node-id layoutbox-kind layoutbox-rect layoutbox-style layoutbox-text layoutbox-lines layoutbox-action-id layoutbox-link-url layoutbox-children layoutbox-content-h-q4 layout-aml-doc layout-aml-node layout-aml-doc-incremental)
 
   (import result :as res)
   (import ttf :as ttf)

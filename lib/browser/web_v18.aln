@@ -3,32 +3,11 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32 + Native ARM64 clean.
 
 (module browser.web_v18
-  (export V18-MAX-GRAD-STOPS V18-MAX-SHADOWS V18-MAX-CLIP-DEPTH
-          V18-MAX-SURFACES V18-MAX-SURFACE-PX V18-MAX-ANIMS
-          GradStopV18 make-gradstopv18 gradstopv18-p gradstopv18-pos-q16 gradstopv18-rgba
-          GradV18 make-gradv18 gradv18-p gradv18-kind gradv18-angle-deg gradv18-stops
-          ShadowV18 make-shadowv18 shadowv18-p shadowv18-ox shadowv18-oy shadowv18-blur
-          shadowv18-spread shadowv18-rgba shadowv18-inset
-          RRectV18 make-rrectv18 rrectv18-p rrectv18-x rrectv18-y rrectv18-w rrectv18-h
-          rrectv18-tl rrectv18-tr rrectv18-br rrectv18-bl
-          ClipStackV18 make-clipstackv18 clipstackv18-p clipstackv18-clips
-          clipstackv18-depth clipstackv18-clipped-out
-          OffscreenLedgerV18 make-offscreenledgerv18 offscreenledgerv18-p
-          offscreenledgerv18-surfaces offscreenledgerv18-pixels
-          AnimKeyframeV18 make-animkeyframev18 animkeyframev18-p animkeyframev18-t-q16 animkeyframev18-val-q16
-          AnimSpecV18 make-animspecv18 animspecv18-p animspecv18-prop animspecv18-dur-ms
-          animspecv18-delay-ms animspecv18-iter-cap animspecv18-layout-affecting animspecv18-frames
-          v18-cos-q12 v18-sin-q12
-          v18-parse-gradient v18-grad-sample-rgba v18-paint-gradient-box! v18-paint-gradient-box-clip!
-          v18-parse-box-shadows v18-parse-text-shadow
-          v18-norm-radii v18-point-in-rrect-q16?
-          v18-clip-stack-empty v18-clip-stack-push v18-clip-stack-hit?
-          v18-offscreen-ledger-new v18-offscreen-reserve
-          v18-anim-prop-layout? v18-anim-eval-q16 v18-present-commit-admit?)
+  (export V18-MAX-GRAD-STOPS V18-MAX-SHADOWS V18-MAX-CLIP-DEPTH V18-MAX-SURFACES V18-MAX-SURFACE-PX V18-MAX-ANIMS GradStopV18 make-gradstopv18 GradV18 make-gradv18 gradv18-kind gradv18-angle-deg gradv18-stops ShadowV18 shadowv18-blur shadowv18-inset RRectV18 rrectv18-tl rrectv18-tr rrectv18-br rrectv18-bl ClipStackV18 OffscreenLedgerV18 AnimKeyframeV18 make-animkeyframev18 AnimSpecV18 make-animspecv18 v18-cos-q12 v18-sin-q12 v18-parse-gradient v18-paint-gradient-box! v18-paint-gradient-box-clip! v18-parse-box-shadows v18-parse-text-shadow v18-norm-radii v18-point-in-rrect-q16? v18-clip-stack-empty v18-clip-stack-push v18-clip-stack-hit? v18-offscreen-ledger-new v18-offscreen-reserve v18-anim-prop-layout? v18-anim-eval-q16 v18-present-commit-admit?)
 
   (import browser.web_v18_paint :as p18)
   (import common_util :as _cu)
-  (import browser.verify_sec_v18 :as vs18)
+  (import browser.verify_sec_v18 :as vs18) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   (def V18-MAX-GRAD-STOPS () -> i64 16)
   (def V18-MAX-SHADOWS () -> i64 4)
@@ -129,12 +108,12 @@
     (let ((lo (bytes-ascii-downcase (trim raw))))
       (cond
         ((and (fx> (len lo) 0) (fx= (byte lo 0) 35)) (parse-hex-color lo))
-        ((equal lo "black") (pack-rgba 0 0 0 255))
-        ((equal lo "white") (pack-rgba 255 255 255 255))
-        ((equal lo "red") (pack-rgba 255 0 0 255))
-        ((equal lo "green") (pack-rgba 0 128 0 255))
-        ((equal lo "blue") (pack-rgba 0 0 255 255))
-        ((equal lo "transparent") (pack-rgba 0 0 0 0))
+        ((se? lo "black") (pack-rgba 0 0 0 255))
+        ((se? lo "white") (pack-rgba 255 255 255 255))
+        ((se? lo "red") (pack-rgba 255 0 0 255))
+        ((se? lo "green") (pack-rgba 0 128 0 255))
+        ((se? lo "blue") (pack-rgba 0 0 255 255))
+        ((se? lo "transparent") (pack-rgba 0 0 0 0))
         (t -1))))
 
   ;; Split comma-separated tokens outside parentheses, bounded to `rem` parts to prevent comma-flood DoS.
@@ -154,11 +133,11 @@
   (def- parse-grad-angle ((tok str)) -> (pair bool i64)
     (let ((lo (bytes-ascii-downcase (trim tok))))
       (cond
-        ((equal lo "to top") (cons t 0))
-        ((equal lo "to right") (cons t 90))
-        ((equal lo "to bottom") (cons t 180))
-        ((equal lo "to left") (cons t 270))
-        ((and (fx> (len lo) 3) (equal (sub lo (fx- (len lo) 3) (len lo)) "deg"))
+        ((se? lo "to top") (cons t 0))
+        ((se? lo "to right") (cons t 90))
+        ((se? lo "to bottom") (cons t 180))
+        ((se? lo "to left") (cons t 270))
+        ((and (fx> (len lo) 3) (se? (sub lo (fx- (len lo) 3) (len lo)) "deg"))
          (parse-signed (sub lo 0 (fx- (len lo) 3))))
         (t (cons nil 180)))))
 
@@ -184,8 +163,8 @@
            (n (len lo))
            (kind (cond
                    ((fx> n 4096) 0)
-                   ((and (fx> n 17) (equal (sub lo 0 16) "linear-gradient(")) 1)
-                   ((and (fx> n 17) (equal (sub lo 0 16) "radial-gradient(")) 2)
+                   ((and (fx> n 17) (se? (sub lo 0 16) "linear-gradient(")) 1)
+                   ((and (fx> n 17) (se? (sub lo 0 16) "radial-gradient(")) 2)
                    (t 0))))
       (if (or (fx= kind 0) (not (fx= (byte lo (fx- n 1)) 41)))
         nil
@@ -219,7 +198,7 @@
                            (lerp-ch (rgba-a c0) (rgba-a c1) f)))))
           (sample-stops-go (cdr st) cur t-q16)))))
 
-  (def v18-grad-sample-rgba ((g GradV18) (t-q16 i64)) -> i64
+  (def- v18-grad-sample-rgba ((g GradV18) (t-q16 i64)) -> i64
     (let ((sts (gradv18-stops g)))
       (if (null sts) 0
         (let ((t0 (_cu/clampi t-q16 0 65536)) (h (car sts)))
@@ -363,9 +342,9 @@
     (let* ((lo (bytes-ascii-downcase (trim tok)))
            (n (len lo)))
       (cond
-        ((and (fx>= n 2) (equal (sub lo (fx- n 2) n) "px"))
+        ((and (fx>= n 2) (se? (sub lo (fx- n 2) n) "px"))
          (parse-signed (sub lo 0 (fx- n 2))))
-        ((equal lo "0") (cons t 0))
+        ((se? lo "0") (cons t 0))
         (t (cons nil 0)))))
 
   (struct ShAcc (ins bool) (col i64) (nums (list i64)))
@@ -375,7 +354,7 @@
       (make-shacc ins col (reverse nums))
       (let* ((tk (car ts)) (lo (bytes-ascii-downcase tk)) (c (parse-color-tok tk)))
         (cond
-          ((and allow-inset (equal lo "inset")) (scan-shadow-toks (cdr ts) allow-inset t col nums))
+          ((and allow-inset (se? lo "inset")) (scan-shadow-toks (cdr ts) allow-inset t col nums))
           ((fx>= c 0) (scan-shadow-toks (cdr ts) allow-inset ins c nums))
           (t (let ((p (parse-px tk)))
                (scan-shadow-toks (cdr ts) allow-inset ins col (if (car p) (cons (cdr p) nums) nums))))))))
@@ -402,12 +381,12 @@
 
   (def v18-parse-box-shadows ((raw str)) -> (list ShadowV18)
     (let ((lo (bytes-ascii-downcase (trim raw))))
-      (if (or (fx= (len lo) 0) (fx> (len lo) 4096) (equal lo "none")) nil
+      (if (or (fx= (len lo) 0) (fx> (len lo) 4096) (se? lo "none")) nil
         (parse-shadows-go (split-top-comma raw 0 (len raw) 0 0 16 nil) 0 nil))))
 
   (def v18-parse-text-shadow ((raw str)) -> (? ShadowV18)
     (let ((lo (bytes-ascii-downcase (trim raw))))
-      (if (or (fx= (len lo) 0) (equal lo "none")) nil (parse-one-shadow raw nil))))
+      (if (or (fx= (len lo) 0) (se? lo "none")) nil (parse-one-shadow raw nil))))
 
   ;; --- Circular Per-Corner `border-radius` Normalizer, Exact Q16 SDF & <= 8 Ancestor Clip Stack ---
 
@@ -473,7 +452,7 @@
   ;; Paint-only props (`opacity`, `transform`, `color`, `background-color`) return nil; layout props return t.
   (def v18-anim-prop-layout? ((prop str)) -> bool
     (let ((lo (bytes-ascii-downcase (trim prop))))
-      (not (or (equal lo "opacity") (equal lo "transform") (equal lo "color") (equal lo "background-color")))))
+      (not (or (se? lo "opacity") (se? lo "transform") (se? lo "color") (se? lo "background-color")))))
 
   (def- eval-kfs-go ((kfs (list AnimKeyframeV18)) (prev AnimKeyframeV18) (t-q16 i64)) -> i64
     (if (null kfs)

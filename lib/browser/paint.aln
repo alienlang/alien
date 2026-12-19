@@ -4,26 +4,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn. Specification: docs/ALIEN-BROWSER-DESIGN.md §5.2.
 
 (module browser.paint
-  (export DisplayCmd DFillRect DFillRoundedRect DStrokeRect DDrawText DDrawBitmap DPushClip DPopClip DHitRegion
-          HIT-ACTION HIT-LINK HIT-INPUT HIT-SCROLL
-          HitEntry make-hitentry hitentry-p hitentry-rect hitentry-node-id hitentry-kind hitentry-target-idx
-          ValidatedFrame make-validatedframe validatedframe-p
-          validatedframe-owner-dom validatedframe-owner-gen validatedframe-nav-token
-          validatedframe-viewport validatedframe-cmds validatedframe-hits
-          BitmapAsset make-bitmapasset bitmapasset-p
-          bitmapasset-asset-id bitmapasset-owner-dom bitmapasset-owner-gen bitmapasset-w bitmapasset-h bitmapasset-rgba
-          GlyphCache make-glyphcache glyphcache-p glyphcache-entries glyphcache-bytes
-          glyph-cache-new glyph-cache-lookup glyph-cache-insert
-          TileGrid make-tilegrid tilegrid-p tilegrid-nx tilegrid-ny tilegrid-buckets
-          compositor-build-tile-grid compositor-paint-dirty-tiles-indexed!
-          build-display-list build-display-list-with-bitmaps build-display-list-visible
-          compositor-validate-display-list compositor-hit-test
-          compositor-register-bitmap compositor-tile-hashes compositor-count-dirty-tiles
-          compositor-paint-into-buf! compositor-paint-into-buf-ref! compositor-paint-into-buf-atlas! compositor-paint-overlay-buf!
-          compositor-paint-rgba compositor-paint-rgba-with-bitmaps
-          compositor-paint-dirty-tiles!
-          compositor-paint-png compositor-paint-png-with-bitmaps
-          paint-alpha-rect! paint-linear-gradient! paint-box-shadow! paint-rounded-rect-aa!)
+  (export DisplayCmd DFillRect DFillRoundedRect DStrokeRect DDrawText DDrawBitmap DPushClip DPopClip DHitRegion HIT-ACTION HIT-LINK HIT-INPUT HIT-SCROLL HitEntry hitentry-rect hitentry-node-id hitentry-kind hitentry-target-idx ValidatedFrame make-validatedframe validatedframe-owner-dom validatedframe-owner-gen validatedframe-nav-token validatedframe-viewport validatedframe-cmds validatedframe-hits BitmapAsset make-bitmapasset bitmapasset-p bitmapasset-asset-id bitmapasset-owner-dom bitmapasset-owner-gen bitmapasset-w bitmapasset-h bitmapasset-rgba GlyphCache glyph-cache-new glyph-cache-lookup glyph-cache-insert TileGrid tilegrid-nx tilegrid-ny tilegrid-buckets compositor-build-tile-grid compositor-paint-dirty-tiles-indexed! build-display-list build-display-list-with-bitmaps build-display-list-visible compositor-validate-display-list compositor-hit-test compositor-register-bitmap compositor-tile-hashes compositor-count-dirty-tiles compositor-paint-into-buf! compositor-paint-into-buf-ref! compositor-paint-into-buf-atlas! compositor-paint-overlay-buf! compositor-paint-rgba compositor-paint-rgba-with-bitmaps compositor-paint-dirty-tiles! compositor-paint-png compositor-paint-png-with-bitmaps paint-alpha-rect! paint-linear-gradient! paint-box-shadow! paint-rounded-rect-aa!)
 
   (import result :as res)
   (import raster :as r)
@@ -95,7 +76,7 @@
   (type GlyphCache GlyphCacheRec)
 
   ;; Construct a GlyphCache preserving the legacy 5-argument constructor contract.
-  (def make-glyphcache ((entries (map str str)) (order (list str)) (bytes i64)
+  (def- make-glyphcache ((entries (map str str)) (order (list str)) (bytes i64)
                         (max-entries i64) (max-bytes i64)) -> GlyphCache
     (make-glyphcacherec entries order nil bytes max-entries max-bytes))
 
@@ -103,10 +84,10 @@
   (def (glyphcache-p a) ((v a)) -> bool (glyphcacherec-p v))
 
   ;; Return the cached glyph bitmap map keyed by owner-namespaced SHA-256 key.
-  (def glyphcache-entries ((gc GlyphCache)) -> (map str str) (glyphcacherec-entries gc))
+  (def- glyphcache-entries ((gc GlyphCache)) -> (map str str) (glyphcacherec-entries gc))
 
   ;; Return total cached glyph bitmap payload bytes currently retained.
-  (def glyphcache-bytes ((gc GlyphCache)) -> i64 (glyphcacherec-bytes gc))
+  (def- glyphcache-bytes ((gc GlyphCache)) -> i64 (glyphcacherec-bytes gc))
 
   ;; Construct empty bounded FIFO glyph cache from BrowserLimits.
   (def glyph-cache-new ((limits lim/BrowserLimits)) -> GlyphCache
@@ -116,7 +97,7 @@
 
   ;; Build full-SHA-256 owner-namespaced cache key (prevents cross-origin cache collisions & probes).
   (def- glyph-key ((owner-dom str) (owner-gen i64) (font-sha256 str) (cp i64) (size-q4 i64)) -> str
-    (cat owner-dom "|" (str owner-gen) "|" font-sha256 "|" (str cp) "|" (str size-q4)))
+    (cat (cat (cat (cat (cat (cat (cat (cat owner-dom "|") (str owner-gen)) "|") font-sha256) "|") (str cp)) "|") (str size-q4)))
 
   ;; Look up cached glyph payload bytes, or nil on miss.
   (def glyph-cache-lookup ((gc GlyphCache) (owner-dom str) (owner-gen i64) (font-sha256 str) (cp i64) (size-q4 i64)) -> (? str)

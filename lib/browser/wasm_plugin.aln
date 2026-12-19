@@ -7,13 +7,7 @@
 ;;;      and strict instruction fuel (<= `browserlimits-max-vm-fuel`).
 
 (module browser.wasm_plugin
-  (export WasmPluginResult make-wasmpluginresult wasmpluginresult-p
-          wasmpluginresult-ok wasmpluginresult-val-i64 wasmpluginresult-fuel-used
-          wasmpluginresult-mem-bytes wasmpluginresult-exports
-          WasmSliceResult make-wasmsliceresult wasmsliceresult-p
-          wasmsliceresult-ok wasmsliceresult-out-bytes wasmsliceresult-fuel-used
-          wasmsliceresult-mem-bytes wasmsliceresult-exports
-          wasm-plugin-allowed? wasm-plugin-run-i32 wasm-plugin-run-bytes)
+  (export WasmPluginResult wasmpluginresult-val-i64 WasmSliceResult wasmsliceresult-out-bytes wasmsliceresult-fuel-used wasmsliceresult-mem-bytes wasm-plugin-run-i32 wasm-plugin-run-bytes)
 
   (import result :as res)
   (import wasm :as w)
@@ -50,7 +44,7 @@
     (exports (list str)))
 
   ;; True strictly when tab `cap-mask` carries `CAP-WASM` (2048).
-  (def wasm-plugin-allowed? ((cap-mask i64)) -> bool
+  (def- wasm-plugin-allowed? ((cap-mask i64)) -> bool
     (not (fx= (fxand cap-mask (nc/CAP-WASM)) 0)))
 
   ;; Build strict WasmConfig bounded by BrowserLimits (max 16 pages = 1 MiB, 4096 table elems, depth 32, fuel <= max-vm-fuel).

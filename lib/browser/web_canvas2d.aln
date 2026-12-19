@@ -6,25 +6,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 
 (module browser.web_canvas2d
-  (export ImgSnapV16 make-imgsnapv16 imgsnapv16-p
-          imgsnapv16-px imgsnapv16-w imgsnapv16-h imgsnapv16-origin imgsnapv16-opaque
-          imgsnapv16-tainted imgsnapv16-ready
-          CanvasStateV16 make-canvasstatev16 canvasstatev16-p
-          canvasstatev16-uid canvasstatev16-gen canvasstatev16-cturn
-          canvasstatev16-w canvasstatev16-h canvasstatev16-rgba
-          canvasstatev16-tainted canvasstatev16-doc-origin
-          canvasstatev16-fill canvasstatev16-stroke canvasstatev16-lw-q4 canvasstatev16-alpha
-          canvasstatev16-ctm canvasstatev16-stack canvasstatev16-ops canvasstatev16-raster-px
-          canvasstatev16-path canvasstatev16-segs
-          canvas2d-new canvas2d-resize canvas2d-end-turn-reset
-          canvas2d-set-fill canvas2d-set-stroke canvas2d-set-line-width canvas2d-set-global-alpha
-          canvas2d-save canvas2d-restore canvas2d-translate canvas2d-scale canvas2d-rotate-deg
-          canvas2d-clear-rect canvas2d-fill-rect canvas2d-stroke-rect
-          canvas2d-begin-path canvas2d-move-to canvas2d-line-to canvas2d-quad-to canvas2d-arc
-          canvas2d-close-path canvas2d-stroke-path canvas2d-fill-path
-          canvas2d-fill-linear-gradient canvas2d-fill-text
-          canvas2d-draw-image canvas2d-as-snap
-          canvas2d-get-image-data canvas2d-to-data-url-bmp)
+  (export ImgSnapV16 make-imgsnapv16 CanvasStateV16 make-canvasstatev16 canvasstatev16-gen canvasstatev16-cturn canvasstatev16-w canvasstatev16-h canvasstatev16-rgba canvasstatev16-tainted canvasstatev16-ops canvasstatev16-raster-px canvasstatev16-path canvasstatev16-segs canvas2d-new canvas2d-resize canvas2d-set-fill canvas2d-set-stroke canvas2d-set-line-width canvas2d-clear-rect canvas2d-fill-rect canvas2d-stroke-rect canvas2d-begin-path canvas2d-move-to canvas2d-line-to canvas2d-quad-to canvas2d-arc canvas2d-close-path canvas2d-stroke-path canvas2d-fill-path canvas2d-fill-linear-gradient canvas2d-fill-text canvas2d-draw-image canvas2d-as-snap canvas2d-get-image-data canvas2d-to-data-url-bmp)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -111,7 +93,7 @@
                      255 255 16 255 (fx/v16-mat-id) nil 0 0 nil 0 0 0 0 0 nil)))))))
 
   ;; Clear per-turn transient counters/path at end of turn while preserving persistent RGBA, gen, and tainted bit!
-  (def canvas2d-end-turn-reset ((c CanvasStateV16)) -> CanvasStateV16
+  (def- canvas2d-end-turn-reset ((c CanvasStateV16)) -> CanvasStateV16
     (make-canvasstatev16 (canvasstatev16-uid c) (canvasstatev16-gen c) (canvasstatev16-cturn c)
       (canvasstatev16-w c) (canvasstatev16-h c) (canvasstatev16-rgba c)
       (canvasstatev16-tainted c) (canvasstatev16-doc-origin c)
@@ -137,11 +119,11 @@
       (with-style c (canvasstatev16-fill c) (canvasstatev16-stroke c) lw-q4 (canvasstatev16-alpha c) (canvasstatev16-ctm c) (canvasstatev16-stack c))))
 
   ;; Clamp globalAlpha in [0, 255] (out-of-range ignored per HTML spec).
-  (def canvas2d-set-global-alpha ((c CanvasStateV16) (a255 i64)) -> CanvasStateV16
+  (def- canvas2d-set-global-alpha ((c CanvasStateV16) (a255 i64)) -> CanvasStateV16
     (if (or (fx< a255 0) (fx> a255 255)) c
       (with-style c (canvasstatev16-fill c) (canvasstatev16-stroke c) (canvasstatev16-lw-q4 c) a255 (canvasstatev16-ctm c) (canvasstatev16-stack c))))
 
-  (def canvas2d-save ((c CanvasStateV16)) -> CanvasStateV16
+  (def- canvas2d-save ((c CanvasStateV16)) -> CanvasStateV16
     (if (fx>= (len (canvasstatev16-stack c)) 16)
       c
       (let ((sv (make-c2dsaved (canvasstatev16-fill c) (canvasstatev16-stroke c) (canvasstatev16-lw-q4 c)
@@ -150,7 +132,7 @@
           (canvasstatev16-alpha c) (canvasstatev16-ctm c) (cons sv (canvasstatev16-stack c))))))
 
   ;; Restore saved state (NEVER resets tainted bit!).
-  (def canvas2d-restore ((c CanvasStateV16)) -> CanvasStateV16
+  (def- canvas2d-restore ((c CanvasStateV16)) -> CanvasStateV16
     (let ((stk (canvasstatev16-stack c)))
       (if (null stk) c
         (let ((sv (car stk)))
@@ -163,15 +145,15 @@
         (with-style c (canvasstatev16-fill c) (canvasstatev16-stroke c) (canvasstatev16-lw-q4 c)
           (canvasstatev16-alpha c) m1 (canvasstatev16-stack c)))))
 
-  (def canvas2d-translate ((c CanvasStateV16) (tx i64) (ty i64)) -> CanvasStateV16
+  (def- canvas2d-translate ((c CanvasStateV16) (tx i64) (ty i64)) -> CanvasStateV16
     (if (and (coord-ok? tx) (coord-ok? ty) (fx<= (_cu/iabs tx) 4096) (fx<= (_cu/iabs ty) 4096))
       (apply-ctm c (fx/v16-mat-translate tx ty)) c))
 
-  (def canvas2d-scale ((c CanvasStateV16) (sx-q16 i64) (sy-q16 i64)) -> CanvasStateV16
+  (def- canvas2d-scale ((c CanvasStateV16) (sx-q16 i64) (sy-q16 i64)) -> CanvasStateV16
     (if (and (fx<= (_cu/iabs sx-q16) 524288) (fx<= (_cu/iabs sy-q16) 524288))
       (apply-ctm c (fx/v16-mat-scale sx-q16 sy-q16)) c))
 
-  (def canvas2d-rotate-deg ((c CanvasStateV16) (deg-milli i64)) -> CanvasStateV16
+  (def- canvas2d-rotate-deg ((c CanvasStateV16) (deg-milli i64)) -> CanvasStateV16
     (apply-ctm c (fx/v16-mat-rotate-deg deg-milli)))
 
   (def- ctm-nonsingular? ((m fx/Mat2D)) -> bool

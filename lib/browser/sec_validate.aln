@@ -5,18 +5,7 @@
 ;;; per-class child embed attenuation, and delegates scalar classification/quota decisions to verify_sec.aln.
 
 (module browser.sec_validate
-  (export AuditPolicy make-auditpolicy auditpolicy-p
-          auditpolicy-url-policy auditpolicy-limits auditpolicy-max-allowed-caps
-          auditpolicy-allow-privileged auditpolicy-allow-inline-data-img-in-pure
-          audit-default-policy audit-dev-policy
-          ResolvedPolicy make-resolvedpolicy resolvedpolicy-p
-          resolvedpolicy-origin resolvedpolicy-cap-mask resolvedpolicy-storage-quota
-          resolvedpolicy-net-origins resolvedpolicy-img-origins resolvedpolicy-embed-origins
-          SecReport make-secreport secreport-p
-          secreport-ok secreport-risk-tier secreport-effective-cap-mask
-          secreport-no-auto-fetch secreport-resolved secreport-findings
-          resolve-origin-list origin-in-list?
-          svg-has-external-ref? aml-sec-audit)
+  (export AuditPolicy make-auditpolicy auditpolicy-url-policy auditpolicy-limits auditpolicy-max-allowed-caps audit-default-policy audit-dev-policy ResolvedPolicy make-resolvedpolicy resolvedpolicy-storage-quota SecReport make-secreport secreport-ok secreport-risk-tier secreport-effective-cap-mask secreport-no-auto-fetch secreport-resolved secreport-findings resolve-origin-list origin-in-list? svg-has-external-ref? aml-sec-audit)
 
   (import result :as res)
   (import browser.verify_sec :as vs)
@@ -440,7 +429,7 @@
            (decl (ast/amldoc-declared-tier doc))
            (fs9 (if (and (fx>= decl 0) (not (fx= decl tier)))
                   (push-finding (lim/SEV-CRITICAL) "ERR_TIER_MISMATCH"
-                               (cat "declared_risk_tier=" (lim/lim-i64->str decl) " != computed=" (lim/lim-i64->str tier)) fs8)
+                               (cat (cat (cat "declared_risk_tier=" (lim/lim-i64->str decl)) " != computed=") (lim/lim-i64->str tier)) fs8)
                   fs8))
            (no-auto (and (fx= cm-clamped 0) (fx= has-subres 0) (fx= has-priv 0)))
            (ok (not (has-error-finding? fs9))))

@@ -7,30 +7,10 @@
 
 (module browser.web_v18_bidi
   (export
-          BIDI-CLS-L BIDI-CLS-R BIDI-CLS-AL BIDI-CLS-EN BIDI-CLS-AN
-
-              BIDI-CLS-PDF
-          BIDI-CLS-LRI BIDI-CLS-RLI BIDI-CLS-FSI BIDI-CLS-PDI
-          BidiEntry make-bidientry bidientry-p bidientry-level bidientry-kind bidientry-ovr
-          BidiStack make-bidistack bidistack-p bidistack-entries bidistack-scope-floor
-          bidistack-eov bidistack-iov
-          BidiRun make-bidirun bidirun-p bidirun-start bidirun-end bidirun-level
-          v18-bidi-class
-          v18-strip-chrome-bidi
-          v18-bidi-stack-new
-          v18-bidi-enter-scope
-          v18-bidi-push-embed
-          v18-bidi-push-isolate
-          v18-bidi-pop-pdf
-          v18-bidi-pop-pdi
-          v18-bidi-close-scope
-          v18-bidi-resolve-levels
-          v18-bidi-reorder-runs
-          v18-bidi-visual-text
-          v18-has-arabic?
-          v18-shape-arabic)
+          BIDI-CLS-L BIDI-CLS-R BIDI-CLS-AL BIDI-CLS-EN BIDI-CLS-AN BIDI-CLS-PDF BIDI-CLS-LRI BIDI-CLS-RLI BIDI-CLS-FSI BIDI-CLS-PDI BidiEntry bidientry-level BidiStack make-bidistack bidistack-entries bidistack-scope-floor bidistack-eov bidistack-iov BidiRun make-bidirun bidirun-p bidirun-start bidirun-end v18-bidi-class v18-strip-chrome-bidi v18-bidi-stack-new v18-bidi-enter-scope v18-bidi-push-embed v18-bidi-push-isolate v18-bidi-pop-pdf v18-bidi-pop-pdi v18-bidi-close-scope v18-bidi-resolve-levels v18-bidi-reorder-runs v18-bidi-visual-text v18-has-arabic? v18-shape-arabic)
 
   (import browser.verify_sec_v18 :as vs18)
+  (import browser.limits :as lim)
   (import browser.web_v17 :as w17)
   (import html5_ent :as h5e)
 
@@ -73,37 +53,24 @@
   (def v18-bidi-class ((cp i64)) -> i64
     (cond
       ((or (and (fx>= cp 65) (fx<= cp 90)) (and (fx>= cp 97) (fx<= cp 122))
-           (and (fx>= cp 192) (fx<= cp 687))) (BIDI-CLS-L))
-      ((and (fx>= cp 48) (fx<= cp 57)) (BIDI-CLS-EN))
-      ((or (fx= cp 43) (fx= cp 45)) (BIDI-CLS-ES))
-      ((or (fx= cp 35) (fx= cp 36) (fx= cp 37)) (BIDI-CLS-ET))
-      ((or (fx= cp 44) (fx= cp 46) (fx= cp 47) (fx= cp 58)) (BIDI-CLS-CS))
-      ((or (fx= cp 9) (fx= cp 12) (fx= cp 32)) (BIDI-CLS-WS))
-      ;; Hebrew (U+0590..U+05FF, excluding combining marks U+0591..U+05BD)
-      ((and (fx>= cp 1425) (fx<= cp 1469)) (BIDI-CLS-NSM))
-      ((and (fx>= cp 1488) (fx<= cp 1535)) (BIDI-CLS-R))
-      ;; Arabic letter mark U+061C & Arabic block U+0600..U+06FF / U+0750..U+077F / U+FB50..U+FDFF / U+FE70..U+FEFF
-      ((fx= cp 1564) (BIDI-CLS-AL))
-      ;; Format / zero-width BN controls (U+FEFF BOM, U+200B..U+200D, U+2060..U+2064) BEFORE Arabic range!
-      ((or (fx= cp 65279) (and (fx>= cp 8203) (fx<= cp 8205)) (and (fx>= cp 8288) (fx<= cp 8292))) (BIDI-CLS-BN))
-      ((and (fx>= cp 1632) (fx<= cp 1641)) (BIDI-CLS-AN))
-      ((and (fx>= cp 1611) (fx<= cp 1631)) (BIDI-CLS-NSM))
+           (and (fx>= cp 192) (fx<= cp 687))) 0)
+      ((and (fx>= cp 48) (fx<= cp 57)) 3)
+      ((or (fx= cp 43) (fx= cp 45)) 5)
+      ((or (fx= cp 35) (fx= cp 36) (fx= cp 37)) 6)
+      ((or (fx= cp 44) (fx= cp 46) (fx= cp 47) (fx= cp 58)) 7)
+      ((or (fx= cp 9) (fx= cp 12) (fx= cp 32)) 10)
+      ((and (fx>= cp 1425) (fx<= cp 1469)) 8)
+      ((and (fx>= cp 1488) (fx<= cp 1535)) 1)
+      ((fx= cp 1564) 2)
+      ((or (fx= cp 65279) (and (fx>= cp 8203) (fx<= cp 8205)) (and (fx>= cp 8288) (fx<= cp 8292))) 9)
+      ((and (fx>= cp 1632) (fx<= cp 1641)) 4)
+      ((and (fx>= cp 1611) (fx<= cp 1631)) 8)
       ((or (and (fx>= cp 1536) (fx<= cp 1791)) (and (fx>= cp 1872) (fx<= cp 1919))
-           (and (fx>= cp 64336) (fx<= cp 65023)) (and (fx>= cp 65136) (fx<= cp 65278))) (BIDI-CLS-AL))
-      ;; Explicit BiDi marks and formatting controls
-      ((fx= cp 8206) (BIDI-CLS-L))
-      ((fx= cp 8207) (BIDI-CLS-R))
-      ((fx= cp 8234) (BIDI-CLS-LRE))
-      ((fx= cp 8235) (BIDI-CLS-RLE))
-      ((fx= cp 8236) (BIDI-CLS-PDF))
-      ((fx= cp 8237) (BIDI-CLS-LRO))
-      ((fx= cp 8238) (BIDI-CLS-RLO))
-      ((fx= cp 8294) (BIDI-CLS-LRI))
-      ((fx= cp 8295) (BIDI-CLS-RLI))
-      ((fx= cp 8296) (BIDI-CLS-FSI))
-      ((fx= cp 8297) (BIDI-CLS-PDI))
-      ((fx< cp 32) (BIDI-CLS-BN))
-      (t (BIDI-CLS-ON))))
+           (and (fx>= cp 64336) (fx<= cp 65023)) (and (fx>= cp 65136) (fx<= cp 65278))) 2)
+      ((fx= cp 8206) 0) ((fx= cp 8207) 1)
+      ((and (fx>= cp 8234) (fx<= cp 8238)) (fx- cp 8222))
+      ((and (fx>= cp 8294) (fx<= cp 8297)) (fx- cp 8277))
+      ((fx< cp 32) 9) (t 11)))
 
   ;; Complete Unicode `Bidi_Control` predicate (Trojan Source defense for trusted chrome surfaces):
   ;; U+061C (1564), U+200E (8206), U+200F (8207), U+202A..U+202E (8234..8238), U+2066..U+2069 (8294..8297).
@@ -143,28 +110,22 @@
   (def v18-bidi-enter-scope ((st BidiStack)) -> BidiStack
     (make-bidistack (bidistack-entries st) (len (bidistack-entries st)) 0 0))
 
-  (def v18-bidi-push-embed ((st BidiStack) (rtl bool) (is-override bool)) -> BidiStack
+  ;; Shared explicit embedding/override/isolate stack push helper.
+  (def- push-lvl ((st BidiStack) (rtl bool) (kind i64) (ovr i64)) -> BidiStack
     (let ((es (bidistack-entries st)))
-      (if (null es)
-        st
-        (let* ((top (car es))
-               (nxt (if rtl (next-odd (bidientry-level top)) (next-even (bidientry-level top)))))
-          (if (or (fx> (bidistack-iov st) 0) (fx> (bidistack-eov st) 0) (fx> nxt (BIDI-MAX-DEPTH)))
-            (make-bidistack es (bidistack-scope-floor st)
-              (if (fx= (bidistack-iov st) 0) (fx+ (bidistack-eov st) 1) (bidistack-eov st))
-              (bidistack-iov st))
-            (make-bidistack (cons (make-bidientry nxt (if is-override 1 0) (if is-override (if rtl 2 1) 0)) es)
-              (bidistack-scope-floor st) 0 0))))))
+      (if (null es) st
+        (let* ((lv (bidientry-level (car es))) (nxt (fx+ lv (if rtl (if (fx= (fxand lv 1) 0) 1 2) (if (fx= (fxand lv 1) 0) 2 1))))
+               (fl (bidistack-scope-floor st)) (eov (bidistack-eov st)) (iov (bidistack-iov st)))
+          (if (or (fx> iov 0) (fx> eov 0) (fx> nxt 125))
+            (if (fx= kind 2) (make-bidistack es fl eov (fx+ iov 1))
+              (make-bidistack es fl (if (fx= iov 0) (fx+ eov 1) eov) iov))
+            (make-bidistack (cons (make-bidientry nxt kind ovr) es) fl 0 0))))))
+
+  (def v18-bidi-push-embed ((st BidiStack) (rtl bool) (is-override bool)) -> BidiStack
+    (push-lvl st rtl (if is-override 1 0) (if is-override (if rtl 2 1) 0)))
 
   (def v18-bidi-push-isolate ((st BidiStack) (rtl bool)) -> BidiStack
-    (let ((es (bidistack-entries st)))
-      (if (null es)
-        st
-        (let* ((top (car es))
-               (nxt (if rtl (next-odd (bidientry-level top)) (next-even (bidientry-level top)))))
-          (if (or (fx> (bidistack-iov st) 0) (fx> (bidistack-eov st) 0) (fx> nxt (BIDI-MAX-DEPTH)))
-            (make-bidistack es (bidistack-scope-floor st) (bidistack-eov st) (fx+ (bidistack-iov st) 1))
-            (make-bidistack (cons (make-bidientry nxt 2 0) es) (bidistack-scope-floor st) 0 0))))))
+    (push-lvl st rtl 2 0))
 
   ;; PDF only pops non-isolate entries strictly above `scope_floor`; never leaks past `scope_floor` or an isolate.
   (def v18-bidi-pop-pdf ((st BidiStack)) -> BidiStack
@@ -247,79 +208,58 @@
     (if (fx>= i n) nil
       (let ((cls (v18-bidi-class (vi cps i))))
         (cond
-          ((or (fx= cls (BIDI-CLS-LRI)) (fx= cls (BIDI-CLS-RLI)) (fx= cls (BIDI-CLS-FSI)))
-           (first-strong-rtl-go cps (fx+ i 1) n (fx+ iso-depth 1) stop-pdi?))
-          ((fx= cls (BIDI-CLS-PDI))
-           (cond
-             ((fx> iso-depth 0) (first-strong-rtl-go cps (fx+ i 1) n (fx- iso-depth 1) stop-pdi?))
-             (stop-pdi? nil)
-             (t (first-strong-rtl-go cps (fx+ i 1) n 0 stop-pdi?))))
+          ((and (fx>= cls 17) (fx<= cls 19)) (first-strong-rtl-go cps (fx+ i 1) n (fx+ iso-depth 1) stop-pdi?))
+          ((fx= cls 20)
+           (cond ((fx> iso-depth 0) (first-strong-rtl-go cps (fx+ i 1) n (fx- iso-depth 1) stop-pdi?))
+                 (stop-pdi? nil) (t (first-strong-rtl-go cps (fx+ i 1) n 0 stop-pdi?))))
           ((fx> iso-depth 0) (first-strong-rtl-go cps (fx+ i 1) n iso-depth stop-pdi?))
-          ((or (fx= cls (BIDI-CLS-R)) (fx= cls (BIDI-CLS-AL))) t)
-          ((fx= cls (BIDI-CLS-L)) nil)
+          ((or (fx= cls 1) (fx= cls 2)) t)
+          ((fx= cls 0) nil)
           (t (first-strong-rtl-go cps (fx+ i 1) n 0 stop-pdi?))))))
 
   (def- decode-cps-pair ((s str) (i i64) (n i64) (cnt i64) (acc (list i64))) -> (pair (vec i64) bool)
     (cond
       ((fx>= i n) (cons (list-i64-to-vec (reverse acc)) nil))
-      ((fx>= cnt (BIDI-MAX-CODEPOINTS)) (cons (list-i64-to-vec (reverse acc)) t))
-      (t (let ((r (utf8-next s i n)))
-           (decode-cps-pair s (cdr r) n (fx+ cnt 1) (cons (car r) acc))))))
+      ((fx>= cnt 16384) (cons (list-i64-to-vec (reverse acc)) t))
+      (t (let ((r (utf8-next s i n))) (decode-cps-pair s (cdr r) n (fx+ cnt 1) (cons (car r) acc))))))
 
   (def- decode-cps-go ((s str) (i i64) (n i64) (cnt i64) (acc (list i64))) -> (vec i64)
     (car (decode-cps-pair s i n cnt acc)))
 
-  ;; Single O(N) stack pass computing UAX #9 X5c first-strong RTL direction (1 = RTL, 0 = LTR) for every FSI index.
-  ;; `stk` holds open isolate scopes: >= 0 is an unresolved FSI index, -1 is LRI/RLI or an already-resolved FSI.
   (def- compute-fsi-dirs-go ((cps (vec i64)) (i i64) (n i64) (stk (list i64)) (out !u8-vec)) -> u8-vec
-    (if (fx>= i n)
-      out
+    (if (fx>= i n) out
       (let ((cls (v18-bidi-class (vi cps i))))
         (cond
-          ((fx= cls (BIDI-CLS-FSI))
-           (compute-fsi-dirs-go cps (fx+ i 1) n (cons i stk) out))
-          ((or (fx= cls (BIDI-CLS-LRI)) (fx= cls (BIDI-CLS-RLI)))
-           (compute-fsi-dirs-go cps (fx+ i 1) n (cons -1 stk) out))
-          ((fx= cls (BIDI-CLS-PDI))
-           (compute-fsi-dirs-go cps (fx+ i 1) n (if (null stk) nil (cdr stk)) out))
-          ((and (not (null stk)) (fx>= (car stk) 0)
-                (or (fx= cls (BIDI-CLS-R)) (fx= cls (BIDI-CLS-AL))))
+          ((fx= cls 19) (compute-fsi-dirs-go cps (fx+ i 1) n (cons i stk) out))
+          ((or (fx= cls 17) (fx= cls 18)) (compute-fsi-dirs-go cps (fx+ i 1) n (cons -1 stk) out))
+          ((fx= cls 20) (compute-fsi-dirs-go cps (fx+ i 1) n (if (null stk) nil (cdr stk)) out))
+          ((and (not (null stk)) (fx>= (car stk) 0) (or (fx= cls 1) (fx= cls 2)))
            (compute-fsi-dirs-go cps (fx+ i 1) n (cons -1 (cdr stk)) (u8-vec-set out (car stk) 1)))
-          ((and (not (null stk)) (fx>= (car stk) 0) (fx= cls (BIDI-CLS-L)))
+          ((and (not (null stk)) (fx>= (car stk) 0) (fx= cls 0))
            (compute-fsi-dirs-go cps (fx+ i 1) n (cons -1 (cdr stk)) out))
           (t (compute-fsi-dirs-go cps (fx+ i 1) n stk out))))))
 
   (def- resolve-go ((cps (vec i64)) (i i64) (n i64) (st BidiStack) (fsi-dirs (? u8-vec)) (acc (list i64))) -> (vec i64)
     (if (fx>= i n)
       (list-i64-to-vec (reverse acc))
-      (let* ((cp (vi cps i))
-             (cls (v18-bidi-class cp))
-             (top (car (bidistack-entries st)))
-             (lv (bidientry-level top))
-             (ovr (bidientry-ovr top)))
-        (cond
-          ((fx= cls (BIDI-CLS-LRE)) (resolve-go cps (fx+ i 1) n (v18-bidi-push-embed st nil nil) fsi-dirs (cons lv acc)))
-          ((fx= cls (BIDI-CLS-RLE)) (resolve-go cps (fx+ i 1) n (v18-bidi-push-embed st t nil) fsi-dirs (cons lv acc)))
-          ((fx= cls (BIDI-CLS-LRO)) (resolve-go cps (fx+ i 1) n (v18-bidi-push-embed st nil t) fsi-dirs (cons lv acc)))
-          ((fx= cls (BIDI-CLS-RLO)) (resolve-go cps (fx+ i 1) n (v18-bidi-push-embed st t t) fsi-dirs (cons lv acc)))
-          ((fx= cls (BIDI-CLS-PDF)) (resolve-go cps (fx+ i 1) n (v18-bidi-pop-pdf st) fsi-dirs (cons lv acc)))
-          ((fx= cls (BIDI-CLS-LRI)) (resolve-go cps (fx+ i 1) n (v18-bidi-push-isolate st nil) fsi-dirs (cons lv acc)))
-          ((fx= cls (BIDI-CLS-RLI)) (resolve-go cps (fx+ i 1) n (v18-bidi-push-isolate st t) fsi-dirs (cons lv acc)))
-          ((fx= cls (BIDI-CLS-FSI))
-           (let* ((fd (if (null fsi-dirs) (compute-fsi-dirs-go cps i n nil (u8-vec-make n 0)) fsi-dirs))
-                  (fsi-rtl? (fx= (u8-vec-ref fd i) 1)))
-             (resolve-go cps (fx+ i 1) n (v18-bidi-push-isolate st fsi-rtl?) fd (cons lv acc))))
-          ((fx= cls (BIDI-CLS-PDI)) (resolve-go cps (fx+ i 1) n (v18-bidi-pop-pdi st) fsi-dirs (cons lv acc)))
-          (t
-           ;; I1/I2 resolved level under active override or strong/number class.
-           (let* ((eff (cond ((fx= ovr 1) (BIDI-CLS-L)) ((fx= ovr 2) (BIDI-CLS-R)) (t cls)))
-                  (odd? (fx= (fxand lv 1) 1))
-                  (rlv (cond
-                         ((and (not odd?) (or (fx= eff (BIDI-CLS-R)) (fx= eff (BIDI-CLS-AL)))) (fx+ lv 1))
-                         ((and (not odd?) (fx= eff (BIDI-CLS-AN))) (fx+ lv 2))
-                         ((and odd? (or (fx= eff (BIDI-CLS-L)) (fx= eff (BIDI-CLS-EN)) (fx= eff (BIDI-CLS-AN)))) (fx+ lv 1))
-                         (t lv))))
-             (resolve-go cps (fx+ i 1) n st fsi-dirs (cons (if (fx> rlv 127) 127 rlv) acc))))))))
+      (let* ((cls (v18-bidi-class (vi cps i))) (top (car (bidistack-entries st)))
+             (lv (bidientry-level top)) (ovr (bidientry-ovr top))
+             (fd (if (and (fx= cls 19) (null fsi-dirs)) (compute-fsi-dirs-go cps i n nil (u8-vec-make n 0)) fsi-dirs))
+             (st1 (cond ((or (fx= cls 12) (fx= cls 13)) (v18-bidi-push-embed st (fx= cls 13) nil))
+                        ((or (fx= cls 14) (fx= cls 15)) (v18-bidi-push-embed st (fx= cls 15) t))
+                        ((fx= cls 16) (v18-bidi-pop-pdf st))
+                        ((or (fx= cls 17) (fx= cls 18)) (v18-bidi-push-isolate st (fx= cls 18)))
+                        ((fx= cls 19) (v18-bidi-push-isolate st (and (not (null fd)) (fx= (u8-vec-ref fd i) 1))))
+                        ((fx= cls 20) (v18-bidi-pop-pdi st))
+                        (t st)))
+             (rlv (if (fx>= cls 12) lv
+                    (let* ((eff (cond ((fx= ovr 1) 0) ((fx= ovr 2) 1) (t cls))) (odd? (fx= (fxand lv 1) 1))
+                           (r0 (cond ((and (not odd?) (or (fx= eff 1) (fx= eff 2))) (fx+ lv 1))
+                                     ((and (not odd?) (fx= eff 4)) (fx+ lv 2))
+                                     ((and odd? (or (fx= eff 0) (fx= eff 3) (fx= eff 4))) (fx+ lv 1))
+                                     (t lv))))
+                      (if (fx> r0 127) 127 r0)))))
+        (resolve-go cps (fx+ i 1) n st1 fd (cons rlv acc)))))
 
   ;; Resolve per-codepoint embedding levels for UTF-8 string `s` (bounded to 16,384 codepoints).
   (def v18-bidi-resolve-levels ((s str) (base-rtl bool)) -> (vec i64)
@@ -373,7 +313,7 @@
   ;; Zero-alloc O(n) check: true if string contains any byte >= 128 (non-ASCII UTF-8).
   (def- has-non-ascii? ((s str) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) nil)
-          ((fx>= (byte s i) 128) t)
+          ((fx>= (lim/lim-b-at s i) 128) t)
           (t (has-non-ascii? s (fx+ i 1) n))))
 
   ;; Encode one Unicode scalar value into UTF-8 bytes on `!strbuf`, dropping `Bidi_Control` code points.
@@ -384,22 +324,15 @@
   (def- push-utf8-raw! ((sb !strbuf) (cp i64)) -> !strbuf
     (if (or (fx< cp 0) (fx> cp 1114111)) sb (h5e/html-push-utf8 sb cp)))
 
-  ;; Emit codepoints `cps[i, end)` forward into `sb`.
-  (def- emit-run-fwd! ((cps (vec i64)) (i i64) (end i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i end) sb (emit-run-fwd! cps (fx+ i 1) end (push-utf8-cp! sb (vi cps i)))))
-
-  ;; Emit codepoints `cps[start, i]` in reverse order into `sb`.
-  (def- emit-run-rev! ((cps (vec i64)) (i i64) (start i64) (sb !strbuf)) -> !strbuf
-    (if (fx< i start) sb (emit-run-rev! cps (fx- i 1) start (push-utf8-cp! sb (vi cps i)))))
+  ;; Emit codepoints stepping by `step` (`+1` forward, `-1` backward) from `i` until `end` into `sb`.
+  (def- emit-run! ((cps (vec i64)) (i i64) (end i64) (step i64) (sb !strbuf)) -> !strbuf
+    (if (fx= i end) sb (emit-run! cps (fx+ i step) end step (push-utf8-cp! sb (vi cps i)))))
 
   (def- emit-runs! ((cps (vec i64)) (rs (list BidiRun)) (sb !strbuf)) -> str
     (if (null rs)
       (strbuf-to-str sb)
-      (let* ((r (car rs))
-             (st (bidirun-start r)) (en (bidirun-end r))
-             (odd? (fx= (fxand (bidirun-level r) 1) 1))
-             ((sb1 !strbuf) (if odd? (emit-run-rev! cps (fx- en 1) st sb) (emit-run-fwd! cps st en sb))))
-        (emit-runs! cps (cdr rs) sb1))))
+      (let* ((r (car rs)) (st (bidirun-start r)) (en (bidirun-end r)) (odd? (fx= (fxand (bidirun-level r) 1) 1)))
+        (emit-runs! cps (cdr rs) (if odd? (emit-run! cps (fx- en 1) (fx- st 1) -1 sb) (emit-run! cps st en 1 sb))))))
 
   ;; Visual-order UTF-8 text via bounded UAX #9 BiDi (zero-alloc O(n) fast path for pure ASCII LTR;
   ;; applies isolate-aware P2/P3 first-strong RTL detection when `base-rtl` is nil on non-ASCII strings,
@@ -422,68 +355,55 @@
 
   ;; Zero-alloc O(n) check: true when `s` holds a UTF-8 lead byte 0xD8/0xD9 (U+0600..U+067F).
   (def v18-has-arabic? ((s str)) -> bool
-    (has-arabic-go s 0 (len s)))
+    (or (fx>= (bytes-find-byte s 0 216) 0) (fx>= (bytes-find-byte s 0 217) 0)))
 
-  (def- has-arabic-go ((s str) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) nil)
-          ((or (fx= (byte s i) 216) (fx= (byte s i) 217)) t)
-          (t (has-arabic-go s (fx+ i 1) n))))
-
-  ;; Shaping table for U+0621..U+064A: `(base - U+FE80) * 8 + joining type`
-  ;; (1 = non-joining, 2 = right-joining, 3 = dual-joining, 4 = join-causing tatweel; offset 0 on D/C = no forms).
-  (def- ar-table () -> (vec i64)
-    (vec 1 10 26 42 58 75 106 123 154 171 203 235 267 299 330 346 362 378 395 427 459 491 523 555 587 619
-         3 3 3 3 3 4 651 683 715 747 779 811 843 874 891 907))
+  ;; Packed 42-entry pure-ASCII shaping tables for U+0621..U+064A (`ar-jt-tbl`: `1..4`; `ar-off-tbl`: `0` or `(off+1)/2 + 48`).
+  (def- ar-jt-tbl () -> str "122223232333332222333333333333343333333233")
+  (def- ar-off-tbl () -> str "01234578:;=?ACEFGHIKMOQSUW000000Y[]_aceghi")
 
   ;; Joining type of `cp` (5 = transparent harakat / superscript alef; non-Arabic = 1 non-joining).
-  (def- ar-jt ((tb (vec i64)) (cp i64)) -> i64
-    (cond ((and (fx>= cp 1569) (fx<= cp 1610)) (fxand (vi tb (fx- cp 1569)) 7))
+  (def- ar-jt ((cp i64)) -> i64
+    (cond ((and (fx>= cp 1569) (fx<= cp 1610)) (fx- (lim/lim-b-at (ar-jt-tbl) (fx- cp 1569)) 48))
           ((or (and (fx>= cp 1611) (fx<= cp 1631)) (fx= cp 1648)) 5)
           (t 1)))
 
   ;; Index of the nearest non-transparent code point stepping by `d` from `i` (`-1` or `n` when none).
-  (def- ar-skip-t ((tb (vec i64)) (cps (vec i64)) (i i64) (n i64) (d i64)) -> i64
+  (def- ar-skip-t ((cps (vec i64)) (i i64) (n i64) (d i64)) -> i64
     (cond ((or (fx< i 0) (fx>= i n)) i)
-          ((fx= (ar-jt tb (vi cps i)) 5) (ar-skip-t tb cps (fx+ i d) n d))
+          ((fx= (ar-jt (vi cps i)) 5) (ar-skip-t cps (fx+ i d) n d))
           (t i)))
 
   ;; Joining type at codepoint index `i`, defaulting to `1` (non-joining) outside `[0, n)`.
-  (def- ar-jt-at ((tb (vec i64)) (cps (vec i64)) (i i64) (n i64)) -> i64
-    (if (or (fx< i 0) (fx>= i n)) 1 (ar-jt tb (vi cps i))))
+  (def- ar-jt-at ((cps (vec i64)) (i i64) (n i64)) -> i64
+    (if (or (fx< i 0) (fx>= i n)) 1 (ar-jt (vi cps i))))
 
   ;; Presentation form of letter `cp` (form 0 isolated, 1 final, 2 initial, 3 medial).
-  (def- ar-form ((tb (vec i64)) (cp i64) (form i64)) -> i64
-    (let* ((e (vi tb (fx- cp 1569))) (off (fxshr e 3)) (jt (fxand e 7)))
+  (def- ar-form ((cp i64) (form i64)) -> i64
+    (let* ((idx (fx- cp 1569)) (ov (fx- (lim/lim-b-at (ar-off-tbl) idx) 48)) (off (if (fx= ov 0) 0 (fx- (fxshl ov 1) 1)))
+           (jt (fx- (lim/lim-b-at (ar-jt-tbl) idx) 48)))
       (cond ((and (fx= off 0) (not (fx= jt 1))) cp)
             ((and (fx= cp 1609) (fx>= form 2)) (fx+ 64486 form))
             (t (fx+ (fx+ 65152 off) form)))))
 
   ;; Walk codepoint vector `cps[i, n)` emitting Arabic contextual Presentation Forms-B into `sb`.
-  (def- shape-go ((tb (vec i64)) (cps (vec i64)) (i i64) (n i64) (skip i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let* ((cp (vi cps i)) (jt (ar-jt tb cp)))
-        (cond
-          ((fx= i skip) (shape-go tb cps (fx+ i 1) n -1 sb))
-          ((or (fx= jt 1) (fx= jt 4) (fx= jt 5))
-           (if (and (fx= jt 1) (fx= cp 1569))
-             (shape-go tb cps (fx+ i 1) n skip (push-utf8-raw! sb 65152))
-             (shape-go tb cps (fx+ i 1) n skip (push-utf8-raw! sb cp))))
-          (t
-           (let* ((pj (ar-jt-at tb cps (ar-skip-t tb cps (fx- i 1) n -1) n))
-                  (prev? (or (fx= pj 3) (fx= pj 4)))
-                  (ni (ar-skip-t tb cps (fx+ i 1) n 1))
-                  (nj (ar-jt-at tb cps ni n))
-                  (ncp (if (fx< ni n) (vi cps ni) 0))
-                  (lig (cond ((not (fx= cp 1604)) 0) ((fx= ncp 1570) 65269) ((fx= ncp 1571) 65271)
-                             ((fx= ncp 1573) 65273) ((fx= ncp 1575) 65275) (t 0))))
-             (cond
-               ((fx> lig 0) (shape-go tb cps (fx+ i 1) n ni (push-utf8-raw! sb (if prev? (fx+ lig 1) lig))))
-               ((fx= jt 2) (shape-go tb cps (fx+ i 1) n skip (push-utf8-raw! sb (ar-form tb cp (if prev? 1 0)))))
-               (t
-                (let* ((next? (or (fx= nj 2) (fx= nj 3) (fx= nj 4)))
-                       (form (cond ((and prev? next?) 3) (prev? 1) (next? 2) (t 0))))
-                  (shape-go tb cps (fx+ i 1) n skip (push-utf8-raw! sb (ar-form tb cp form))))))))))))
+  (def- shape-go ((cps (vec i64)) (i i64) (n i64) (skip i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let* ((cp (vi cps i)) (jt (ar-jt cp)))
+        (if (fx= i skip) (shape-go cps (fx+ i 1) n -1 sb)
+          (let* ((simple? (or (fx= jt 1) (fx= jt 4) (fx= jt 5)))
+                 (pj (if simple? 1 (ar-jt-at cps (ar-skip-t cps (fx- i 1) n -1) n)))
+                 (prev? (or (fx= pj 3) (fx= pj 4)))
+                 (ni (if simple? -1 (ar-skip-t cps (fx+ i 1) n 1)))
+                 (nj (if simple? 1 (ar-jt-at cps ni n)))
+                 (ncp (if (and (not simple?) (fx< ni n)) (vi cps ni) 0))
+                 (lig (cond ((or simple? (not (fx= cp 1604))) 0) ((fx= ncp 1570) 65269) ((fx= ncp 1571) 65271)
+                            ((fx= ncp 1573) 65273) ((fx= ncp 1575) 65275) (t 0)))
+                 (out (cond (simple? (if (and (fx= jt 1) (fx= cp 1569)) 65152 cp))
+                            ((fx> lig 0) (if prev? (fx+ lig 1) lig))
+                            ((fx= jt 2) (ar-form cp (if prev? 1 0)))
+                            (t (let ((next? (or (fx= nj 2) (fx= nj 3) (fx= nj 4))))
+                                 (ar-form cp (cond ((and prev? next?) 3) (prev? 1) (next? 2) (t 0))))))))
+            (shape-go cps (fx+ i 1) n (if (fx> lig 0) ni skip) (push-utf8-raw! sb out)))))))
 
   ;; Arabic contextual shaping: maps U+0621..U+064A to Presentation Forms-B (isolated/final/initial/medial)
   ;; from logical joining neighbors (harakat transparent, tatweel join-causing) and forms the 4 Lam-Alef
@@ -492,4 +412,4 @@
     (if (not (v18-has-arabic? s))
       s
       (let* ((dp (decode-cps-pair s 0 (len s) 0 nil)) (cps (car dp)))
-        (if (cdr dp) s (shape-go (ar-table) cps 0 (len cps) -1 (strbuf-new (fx+ (len s) 8))))))))
+        (if (cdr dp) s (shape-go cps 0 (len cps) -1 (strbuf-new (fx+ (len s) 8))))))))

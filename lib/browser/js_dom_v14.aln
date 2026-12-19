@@ -6,11 +6,7 @@
 
 (module browser.js_dom_v14
   (export
-           v14-promise-coll-guard? v14-style-prop-allowed?
-          v14-dom-build-parents v14-dom-build-parents-p
-          core-dom-insert-before core-dom-insert-before-pm-p core-dom-remove-attr
-          v14-map-op-p v14-set-op-p  v14-coll-key-ok?
-          v14-val-bytes-deep-p v14-object-keys-p v14-object-method-p v14-coll-init-p)
+           v14-promise-coll-guard? v14-style-prop-allowed? v14-dom-build-parents v14-dom-build-parents-p core-dom-insert-before-pm-p core-dom-remove-attr v14-map-op-p v14-set-op-p v14-coll-key-ok? v14-val-bytes-deep-p v14-object-keys-p v14-object-method-p v14-coll-init-p)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -18,7 +14,7 @@
   (import browser.limits :as lim)
   (import browser.js_builtins :as bi)
   (import browser.js_dom_v11 :as d11)
-  (import browser.verify_sec :as vs)
+  (import browser.verify_sec :as vs) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; --- V14 Verified Hard Security & Resource Caps ---
   (def- V14-MAX-CREATED-NODES () -> i64 256)
@@ -188,7 +184,7 @@
   ;; Insert `cid` immediately before `ref-id` in `xs` (or append to end of `xs` when `ref-id == ""`).
   (def- insert-before-list ((xs (list str)) (cid str) (ref-id str) (acc (list str))) -> (pair bool (list str))
     (cond
-      ((equal ref-id "") (cons t (rev-app-str acc (append xs (list cid)))))
+      ((fx= (len ref-id) 0) (cons t (rev-app-str acc (append xs (list cid)))))
       ((null xs) (cons nil (reverse acc)))
       ((equal (car xs) ref-id) (cons t (rev-app-str (cons cid acc) xs)))
       (t (insert-before-list (cdr xs) cid ref-id (cons (car xs) acc)))))
@@ -244,7 +240,7 @@
 
   ;; Execute `parent.insertBefore(newChild, refChild)` on RealmCore (`ref-id == ""` appends).
   ;; Uses a single O(N) map-fold pass (zero map-keys sort, O(D) ancestor walk) for standalone callers.
-  (def core-dom-insert-before ((c d11/RealmCore) (pid str) (cid str) (ref-id str) (lims lim/BrowserLimits))
+  (def- core-dom-insert-before ((c d11/RealmCore) (pid str) (cid str) (ref-id str) (lims lim/BrowserLimits))
       -> (res/Result d11/RealmCore (pair bool str))
     (let ((dom (d11/realmcore-dom c)))
       (cond
@@ -358,13 +354,13 @@
   (def (v14-map-op-p v) ((em (map str v)) (meth str) (k str) (val v))
       -> (res/Result (tuple bool (map str v) i64 (? v) bool) str)
     (cond
-      ((equal meth "clear") (res/Ok (vec t (map) 3 nil nil)))
+      ((se? meth "clear") (res/Ok (vec t (map) 3 nil nil)))
       ((not (v14-coll-key-ok? k)) (res/Err (cat "SecurityError: forbidden Map key " k)))
-      ((equal meth "get") (res/Ok (vec nil em 0 (if (has em k) (get em k) nil) nil)))
-      ((equal meth "has") (res/Ok (vec nil em 1 nil (has em k))))
-      ((equal meth "delete")
+      ((se? meth "get") (res/Ok (vec nil em 0 (if (has em k) (get em k) nil) nil)))
+      ((se? meth "has") (res/Ok (vec nil em 1 nil (has em k))))
+      ((se? meth "delete")
        (let ((ex (has em k))) (res/Ok (vec ex (if ex (del em k) em) 1 nil ex))))
-      ((equal meth "set")
+      ((se? meth "set")
        (let ((sz1 (if (has em k) (len em) (fx+ (len em) 1))))
          (if (not (v14-promise-coll-guard? 0 0 sz1 0))
            (res/Err "ERR_LIMIT: Map capacity (256) exceeded")
@@ -377,12 +373,12 @@
   (def (v14-set-op-p v) ((em (map str v)) (meth str) (k str) (marker v))
       -> (res/Result (tuple bool (map str v) i64 bool) str)
     (cond
-      ((equal meth "clear") (res/Ok (vec t (map) 3 nil)))
+      ((se? meth "clear") (res/Ok (vec t (map) 3 nil)))
       ((not (v14-coll-key-ok? k)) (res/Err (cat "SecurityError: forbidden Set key " k)))
-      ((equal meth "has") (res/Ok (vec nil em 1 (has em k))))
-      ((equal meth "delete")
+      ((se? meth "has") (res/Ok (vec nil em 1 (has em k))))
+      ((se? meth "delete")
        (let ((ex (has em k))) (res/Ok (vec ex (if ex (del em k) em) 1 ex))))
-      ((equal meth "add")
+      ((se? meth "add")
        (let ((sz1 (if (has em k) (len em) (fx+ (len em) 1))))
          (if (not (v14-promise-coll-guard? 0 0 sz1 0))
            (res/Err "ERR_LIMIT: Set capacity (256) exceeded")

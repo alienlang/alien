@@ -8,13 +8,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean, strictly opt-in off cold boot.
 
 (module browser.storage_alienfs
-  (export AOSOPFS-MAGIC AOSOPFS-HDR-LEN AOSOPFS-CRC-LEN AOSOPFS-OVERHEAD
-          AOSOPFS-MAX-ORIGIN-BYTES AOSOPFS-MAX-TOTAL-BYTES AOSOPFS-MAX-SAFE-U52
-          OpfsFrame make-opfsframe opfsframe-p
-          opfsframe-gen opfsframe-boot-id opfsframe-payload opfsframe-crc32c
-          alienfs-persist-guard? alienfs-crc32c
-          alienfs-opfs-encode alienfs-opfs-decode alienfs-opfs-select-ab
-          alienfs-origin-quota-ok?)
+  (export AOSOPFS-MAGIC AOSOPFS-HDR-LEN AOSOPFS-CRC-LEN AOSOPFS-OVERHEAD AOSOPFS-MAX-ORIGIN-BYTES AOSOPFS-MAX-TOTAL-BYTES AOSOPFS-MAX-SAFE-U52 OpfsFrame opfsframe-gen opfsframe-boot-id alienfs-crc32c alienfs-opfs-encode alienfs-opfs-decode alienfs-opfs-select-ab alienfs-origin-quota-ok?)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -33,7 +27,7 @@
   (struct OpfsFrame (gen i64) (boot-id i64) (payload str) (crc32c i64))
 
   ;; Pre-guarded wrapper over Lean-verified `sec-alienfs-persist-ok` (fails closed without trapping).
-  (def alienfs-persist-guard? ((has-magic bool) (crc-ok bool) (origin-bytes i64) (total-bytes i64)) -> bool
+  (def- alienfs-persist-guard? ((has-magic bool) (crc-ok bool) (origin-bytes i64) (total-bytes i64)) -> bool
     (if (or (fx< origin-bytes -100000000) (fx> origin-bytes 100000000)
             (fx< total-bytes -100000000) (fx> total-bytes 100000000))
       nil
@@ -137,7 +131,7 @@
         ((res/Err ea)
          (match rb
            ((res/Ok fb) (res/Ok fb))
-           ((res/Err _) (res/Err (cat "ERR_CORRUPT: both A/B OPFS slots invalid (" ea ")"))))))))
+           ((res/Err _) (res/Err (cat (cat "ERR_CORRUPT: both A/B OPFS slots invalid (" ea) ")"))))))))
 
   ;; Check origin and total storage quota via Lean-verified `vs/sec-alienfs-persist-ok`.
   (def alienfs-origin-quota-ok? ((origin-bytes i64) (total-bytes i64)) -> bool

@@ -5,13 +5,7 @@
 ;;; delegating directly to lib/browser/verify_sec.aln. Specification: docs/ALIEN-BROWSER-DESIGN.md §2.2.
 
 (module browser.bipc
-  (export BIPC-FLAG-DATA BIPC-FLAG-END BIPC-FLAG-ABORT BIPC-FLAG-CREDIT-ACK
-          BIPC-HDR-BYTES BIPC-MAX-CHUNK-DATA BIPC-MAX-CHUNKS BIPC-TRAILER-BYTES
-          BipcFrame make-bipcframe bipcframe-p
-          bipcframe-stream-id bipcframe-nav-token bipcframe-seq bipcframe-total-chunks
-          bipcframe-flags bipcframe-credit-delta bipcframe-sha256-prefix bipcframe-payload
-          bipc-sha256-prefix-le bipc-encode-stream bipc-encode-credit-ack bipc-encode-abort
-          bipc-decode-frame bipc-reassemble-stream)
+  (export BIPC-FLAG-DATA BIPC-FLAG-END BIPC-FLAG-ABORT BIPC-FLAG-CREDIT-ACK BIPC-HDR-BYTES BIPC-MAX-CHUNK-DATA BIPC-MAX-CHUNKS BIPC-TRAILER-BYTES BipcFrame bipcframe-stream-id bipcframe-nav-token bipcframe-flags bipcframe-credit-delta bipcframe-sha256-prefix bipcframe-payload bipc-sha256-prefix-le bipc-encode-stream bipc-encode-credit-ack bipc-encode-abort bipc-decode-frame bipc-reassemble-stream)
 
   (import result :as res)
   (import browser.verify_sec :as vs)
@@ -63,7 +57,7 @@
   ;; The zero sha256_prefix of ABORT/CREDIT_ACK frames: 8 NUL bytes, built with bytes-byte because string literals
   ;; have no \x escape ("\x00" reads as the 3 bytes "x00").
   (def- zero8 () -> str
-    (let ((z (bytes-byte 0))) (cat z z z z z z z z)))
+    (let ((z (bytes-byte 0))) (cat (cat (cat (cat (cat (cat (cat z z) z) z) z) z) z) z)))
 
   ;; Check whether an 8-byte string is all zeros.
   (def- is-zero8? ((s str)) -> bool

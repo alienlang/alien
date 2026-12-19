@@ -439,7 +439,7 @@
       acc
       (let* ((k (bytes-ascii-downcase (car (car hs))))
              (v (cdr (car hs)))
-             (next (if (has acc k) (put acc k (cat (get acc k) ", " v)) (put acc k v))))
+             (next (if (has acc k) (put acc k (cat (cat (get acc k) ", ") v)) (put acc k v))))
         (hdrs-list-to-map (cdr hs) next))))
 
   ;; Evaluate CORS response readability for RES-FETCH-XHR against ticket's bound CORS metadata.
