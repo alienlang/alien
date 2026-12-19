@@ -99,6 +99,26 @@
   (def empty-tree-snapshot () -> TreeSnapshot
     (make-treesnapshot (res/None) nil 1 0 0 0))
 
+  ;; Prepend a BpRemoveChild op onto acc's removes list.
+  (def- acc-push-remove ((acc DiffAcc) (op cod/BpOp)) -> DiffAcc
+    (make-diffacc (diffacc-next-id acc) (diffacc-creates acc) (cons op (diffacc-removes acc))
+                  (diffacc-destroys acc) (diffacc-child-ops acc) (diffacc-node-patches acc) (diffacc-needs-reset acc)))
+
+  ;; Prepend a BpDestroy op onto acc's destroys list.
+  (def- acc-push-destroy ((acc DiffAcc) (op cod/BpOp)) -> DiffAcc
+    (make-diffacc (diffacc-next-id acc) (diffacc-creates acc) (diffacc-removes acc)
+                  (cons op (diffacc-destroys acc)) (diffacc-child-ops acc) (diffacc-node-patches acc) (diffacc-needs-reset acc)))
+
+  ;; Prepend a child op (BpInsertChild / BpMoveChild) onto acc's child-ops list.
+  (def- acc-push-child-op ((acc DiffAcc) (op cod/BpOp)) -> DiffAcc
+    (make-diffacc (diffacc-next-id acc) (diffacc-creates acc) (diffacc-removes acc)
+                  (diffacc-destroys acc) (cons op (diffacc-child-ops acc)) (diffacc-node-patches acc) (diffacc-needs-reset acc)))
+
+  ;; Prepend a NodePatch onto acc's node-patches list.
+  (def- acc-push-patch ((acc DiffAcc) (np NodePatch)) -> DiffAcc
+    (make-diffacc (diffacc-next-id acc) (diffacc-creates acc) (diffacc-removes acc)
+                  (diffacc-destroys acc) (diffacc-child-ops acc) (cons np (diffacc-node-patches acc)) (diffacc-needs-reset acc)))
+
   ;; ---------------------------------------------------------------------------
   ;; Small list and integer utilities
   ;; ---------------------------------------------------------------------------
@@ -393,7 +413,7 @@
           ((res/Ok _) (validate-pres-nodes (cdr pres) st1))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Profile admission mirroring am_rt_mk_vnode and lay_fill (ALIEN-UI-DESIGN §2.1, §3.1)
+  ;; Profile admission mirroring am_rt_mk_vnode and lay_fill (ALIEN-UI-DESIGN sec 2.1, sec 3.1)
   ;; ---------------------------------------------------------------------------
 
   ;; Explicit-stack pre-order profile admission over LayoutNodes threading aggregate NATIVE_CONFIG bytes (O(1) stack).
@@ -495,21 +515,12 @@
       acc
       (let* ((top (car stk)) (pid (car top)) (cs (cdr top)) (rest (cdr stk)))
         (cond
-          ((< pid 0)
-           (destroy-loop rest
-                         (make-diffacc (diffacc-next-id acc) (diffacc-creates acc)
-                                       (diffacc-removes acc)
-                                       (cons (cod/BpDestroy (fx- 0 pid)) (diffacc-destroys acc))
-                                       (diffacc-child-ops acc) (diffacc-node-patches acc)
-                                       (diffacc-needs-reset acc))))
+          ((< pid 0) (destroy-loop rest (acc-push-destroy acc (cod/BpDestroy (fx- 0 pid)))))
           ((null cs) (destroy-loop rest acc))
           (t
            (let* ((c (car cs))
                   (cid (mountednode-node-id c))
-                  (acc1 (make-diffacc (diffacc-next-id acc) (diffacc-creates acc)
-                                      (cons (cod/BpRemoveChild pid cid) (diffacc-removes acc))
-                                      (diffacc-destroys acc) (diffacc-child-ops acc)
-                                      (diffacc-node-patches acc) (diffacc-needs-reset acc)))
+                  (acc1 (acc-push-remove acc (cod/BpRemoveChild pid cid)))
                   (r1 (if (null (cdr cs)) rest (cons (cons pid (cdr cs)) rest)))
                   (r2 (cons (cons (fx- 0 cid) nil) r1))
                   (ckids (mountednode-children c)))
@@ -629,13 +640,7 @@
            (has-np (or (not (null (nodepatch-prop-ops np)))
                        (not (null (nodepatch-bind-ops np)))
                        (not (null (nodepatch-scroll-ops np)))))
-           (acc2 (if has-np
-                   (make-diffacc (diffacc-next-id acc1) (diffacc-creates acc1)
-                                 (diffacc-removes acc1) (diffacc-destroys acc1)
-                                 (diffacc-child-ops acc1)
-                                 (cons np-nf (diffacc-node-patches acc1))
-                                 (diffacc-needs-reset acc1))
-                   acc1))
+           (acc2 (if has-np (acc-push-patch acc1 np-nf) acc1))
            (mounted-lw
              (match (lay/layoutnode-list-window ln)
                ((res/None) (res/None))
@@ -674,11 +679,7 @@
       (t
        (let* ((fr (car stk)) (rest (cdr stk)) (sh (mountframe-shell fr))
               (idx (mountframe-idx fr)) (rem (mountframe-rem fr))
-              (acc1 (make-diffacc (diffacc-next-id acc) (diffacc-creates acc)
-                                  (diffacc-removes acc) (diffacc-destroys acc)
-                                  (cons (cod/BpInsertChild (mountednode-node-id sh) (mountednode-node-id ret) idx)
-                                        (diffacc-child-ops acc))
-                                  (diffacc-node-patches acc) (diffacc-needs-reset acc)))
+              (acc1 (acc-push-child-op acc (cod/BpInsertChild (mountednode-node-id sh) (mountednode-node-id ret) idx)))
               (kids1 (cons ret (mountframe-acc-kids fr))))
          (if (null rem)
            (mount-loop 1 ln (mn-with-kids sh (reverse kids1)) rest is-reset acc1 fops ps5)
@@ -703,11 +704,7 @@
       (values (reverse acc-kids) acc fops ps5)
       (bind ((mchild MountedNode) (acc1 DiffAcc) (fops1 (list cod/BpOp)) (ps5-1 (list cod/BpOp)))
         (mount-fresh-node (car cs) is-reset acc fops ps5)
-        (let ((acc2 (make-diffacc (diffacc-next-id acc1) (diffacc-creates acc1)
-                                  (diffacc-removes acc1) (diffacc-destroys acc1)
-                                  (cons (cod/BpInsertChild parent-id (mountednode-node-id mchild) idx)
-                                        (diffacc-child-ops acc1))
-                                  (diffacc-node-patches acc1) (diffacc-needs-reset acc1))))
+        (let ((acc2 (acc-push-child-op acc1 (cod/BpInsertChild parent-id (mountednode-node-id mchild) idx))))
           (mount-fresh-children parent-id (cdr cs) (fx+ idx 1) is-reset acc2 fops1 ps5-1 (cons mchild acc-kids))))))
 
   ;; Return string property pid from a MountedNode's prop list, or "" if absent.
@@ -915,11 +912,7 @@
        (destroy-unretained-at parent-id (cdr old-cs) mb fbase (fx+ i 1) acc))
       (t
        (let* ((oc (car old-cs))
-              (acc1 (make-diffacc (diffacc-next-id acc) (diffacc-creates acc)
-                                  (cons (cod/BpRemoveChild parent-id (mountednode-node-id oc))
-                                        (diffacc-removes acc))
-                                  (diffacc-destroys acc) (diffacc-child-ops acc)
-                                  (diffacc-node-patches acc) (diffacc-needs-reset acc)))
+              (acc1 (acc-push-remove acc (cod/BpRemoveChild parent-id (mountednode-node-id oc))))
               (acc2 (destroy-subtree oc acc1)))
          (destroy-unretained-at parent-id (cdr old-cs) mb fbase (fx+ i 1) acc2)))))
 
@@ -1022,19 +1015,7 @@
   ;; Remove and destroy unretained old children using O(1) retained-flag lookup.
   (def- destroy-unretained-flags ((parent-id i64) (old-cs (list MountedNode))
                                   (ret-flags i64-vec) (i i64) (acc DiffAcc)) -> DiffAcc
-    (cond
-      ((null old-cs) acc)
-      ((= (i64-vec-ref ret-flags i) 1)
-       (destroy-unretained-flags parent-id (cdr old-cs) ret-flags (fx+ i 1) acc))
-      (t
-       (let* ((oc (car old-cs))
-              (acc1 (make-diffacc (diffacc-next-id acc) (diffacc-creates acc)
-                                  (cons (cod/BpRemoveChild parent-id (mountednode-node-id oc))
-                                        (diffacc-removes acc))
-                                  (diffacc-destroys acc) (diffacc-child-ops acc)
-                                  (diffacc-node-patches acc) (diffacc-needs-reset acc)))
-              (acc2 (destroy-subtree oc acc1)))
-         (destroy-unretained-flags parent-id (cdr old-cs) ret-flags (fx+ i 1) acc2)))))
+    (destroy-unretained-at parent-id old-cs ret-flags 0 i acc))
 
   ;; Remap reversed orig-old-idxs through o2k into forward kept-idx order.
   (def- remap-idxs-to-fwd ((rev-idxs (list i64)) (o2k i64-vec) (acc (list i64))) -> (list i64)
@@ -1046,13 +1027,9 @@
   (def- append-move-ops ((parent-id i64) (moves (list (pair i64 i64))) (acc DiffAcc)) -> DiffAcc
     (if (null moves)
       acc
-      (let* ((mv (car moves))
-             (op (cod/BpMoveChild parent-id (car mv) (cdr mv)))
-             (acc1 (make-diffacc (diffacc-next-id acc) (diffacc-creates acc)
-                                 (diffacc-removes acc) (diffacc-destroys acc)
-                                 (cons op (diffacc-child-ops acc))
-                                 (diffacc-node-patches acc) (diffacc-needs-reset acc))))
-        (append-move-ops parent-id (cdr moves) acc1))))
+      (let ((mv (car moves)))
+        (append-move-ops parent-id (cdr moves)
+                         (acc-push-child-op acc (cod/BpMoveChild parent-id (car mv) (cdr mv)))))))
 
   ;; Build ordered DiffJob list from pre-matched old child options (tuple-key collision fallback).
   (def- prep-opt-jobs ((parent-id i64) (new-cs (list lay/LayoutNode))
@@ -1285,10 +1262,7 @@
                (values (mk-sh) has-kids acc fops1 ps5-1)))
             (t
              (let* ((ps-ops (rp/diff-props-str nid nil nil old-ps ps0 nil))
-                    (acc1 (make-diffacc (diffacc-next-id acc) (diffacc-creates acc) (diffacc-removes acc)
-                                        (diffacc-destroys acc) (diffacc-child-ops acc)
-                                        (cons (make-nodepatch nid ps-ops nil (res/None) nil) (diffacc-node-patches acc))
-                                        (diffacc-needs-reset acc))))
+                    (acc1 (acc-push-patch acc (make-nodepatch nid ps-ops nil (res/None) nil))))
                (values (mk-sh) has-kids acc1 fops1 ps5)))))
         (diff-node-self-slow old ln nid vn kind is-tf nfr edits acc fops1 ps5))))
 
@@ -1329,13 +1303,10 @@
              (if (null oc)
                (bind ((mchild MountedNode) (acc1 DiffAcc) (fops1 (list cod/BpOp)) (ps5-1 (list cod/BpOp)))
                  (mount-fresh-node nc nil acc fops ps5)
-                 (let ((acc2 (make-diffacc (diffacc-next-id acc1) (diffacc-creates acc1)
-                                           (diffacc-removes acc1) (diffacc-destroys acc1)
-                                           (cons (cod/BpInsertChild (diffjob-parent-id j)
-                                                                    (mountednode-node-id mchild)
-                                                                    (diffjob-idx j))
-                                                 (diffacc-child-ops acc1))
-                                           (diffacc-node-patches acc1) (diffacc-needs-reset acc1))))
+                 (let ((acc2 (acc-push-child-op acc1
+                                                (cod/BpInsertChild (diffjob-parent-id j)
+                                                                   (mountednode-node-id mchild)
+                                                                   (diffjob-idx j)))))
                    (diff-loop 2 old ln mchild
                               (cons (make-diffframe (diffframe-shell fr) (cdr rem) (cons mchild kids)) rest)
                               edits acc2 fops1 ps5-1)))
@@ -1697,7 +1668,7 @@
   ;; dry-run-*) live in touch.reconcile_dryrun to keep this file below the
   ;; 1,550 LOC comfort cap. The incremental pass reaches them via dr/.
 
-  ;; Execute one full or incremental reconcile pass and encode AMBP v1. oom-guard applies §3.1 guard 2 to a
+  ;; Execute one full or incremental reconcile pass and encode AMBP v1. oom-guard applies sec 3.1 guard 2 to a
   ;; reconcile FULL_RESET (am_reconcile_emit); recovery resets keep AM_ERR_FRAME_LIMIT like am_reconcile_recovery.
   (def- run-reconcile-pass ((profile i64) (admitted bool) (prev TreeSnapshot) (next-root (res/Option lay/LayoutNode))
                             (next-pres (list (tuple i64 lay/LayoutNode i64 str)))
