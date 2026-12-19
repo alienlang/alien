@@ -16,8 +16,9 @@
   ;; Returns the unsigned seed-zero XXH64 hash as an exact integer.
   (def xxh64 ((s str)) -> int (xx/xxh64 s))
 
-  ;; Out-of-band dictionary content and starting entropy, shared across concatenated frames.
-  (struct Dictionary (dict-id i64) (content str) (entropy seq/Entropy))
+  ;; Out-of-band dictionary content (starting at content-start, zero-sub for >16 MiB formatted dicts),
+  ;; 64B-padded u8-vec for inline SIMD cross-dict copies, and starting entropy.
+  (struct Dictionary (dict-id i64) (content str) (content-start i64) (content-u8 u8-vec) (entropy seq/Entropy))
 
   ;; Validates dictionary repeat offsets against the actual dictionary content.
   (def- dictionary-tail ((s str) (p i64) (tree h/Huff) (of f/Fse) (ml f/Fse) (ll f/Fse)) -> (res/Result Dictionary str)
@@ -26,9 +27,13 @@
              (a (bytes-u32-at s p)) (c (bytes-u32-at s (fx+ p 4))) (d (bytes-u32-at s (fx+ p 8))))
         (if (or (fx= id 0) (fx= a 0) (fx= c 0) (fx= d 0) (fx> a n) (fx> c n) (fx> d n))
           (res/Err "zstd: invalid dictionary ID or repeat offset")
-          (res/Ok (make-dictionary id (sub s start (len s))
-                    (seq/make-entropy (h/warm-huff tree) ll of ml a c d
-                      (seq/pack-fse-1280 (f/fse-tab ll) (f/fse-tab of) (f/fse-tab ml)))))))))
+          (let* ((du8 (seq/pad-dict-range s start n))
+                 (padded (fx> (u8-vec-len du8) 0))
+                 (content (if padded "" s))
+                 (cstart (if padded 0 start)))
+            (res/Ok (make-dictionary id content cstart du8
+                      (seq/make-entropy (h/warm-huff tree) ll of ml a c d
+                        (seq/pack-fse-1280 (f/fse-tab ll) (f/fse-tab of) (f/fse-tab ml))))))))))
 
   ;; Parses entropy tables in formatted dictionary wire order (Huffman, OF, ML, LL).
   (def- formatted-dictionary ((s str)) -> (res/Result Dictionary str)
@@ -44,11 +49,17 @@
                       (dictionary-tail s start tree of ml ll)))))))))))
 
   ;; Zero length disables dictionary decoding; a nonempty unformatted dictionary needs eight bytes.
-  (def- dict-of ((s str)) -> (res/Result Dictionary str)
-    (cond ((fx= (len s) 0) (res/Ok (make-dictionary 0 "" (seq/empty-entropy))))
+  ;; `eager-pad` pre-pads raw dictionaries <= 16 MiB into `content-u8` once (for `prepare-dict` reuse);
+  ;; one-shot `decompress-dict` keeps raw dictionaries zero-copy in `content` with no padding.
+  (def- dict-of ((s str) (eager-pad bool)) -> (res/Result Dictionary str)
+    (cond ((fx= (len s) 0) (res/Ok (make-dictionary 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy))))
           ((fx< (len s) 8) (res/Err "zstd: dictionary shorter than eight bytes"))
           ((fx= (bytes-u32-at s 0) 3962610743) (formatted-dictionary s))
-          (t (res/Ok (make-dictionary 0 s (seq/empty-entropy))))))
+          (eager-pad
+           (let* ((du8 (seq/pad-dict-range s 0 (len s)))
+                  (content (if (fx> (u8-vec-len du8) 0) "" s)))
+             (res/Ok (make-dictionary 0 content 0 du8 (seq/empty-entropy)))))
+          (t (res/Ok (make-dictionary 0 s 0 (u8-vec-make 0 0) (seq/empty-entropy))))))
 
   ;; Stores validated sizes and checksum mode for one frame, with -1 for no content size.
   ;; block-max is 131072 for single-segment frames (RFC 8878 compressed block bound) else min(window, 131072).
@@ -62,11 +73,9 @@
   (def- after-block ((last bool) (end i64) (entropy seq/Entropy) (budget i64)) -> seq/Cursor
     (if last (seq/Finish end budget) (seq/AtBlock end entropy budget)))
 
-  ;; Pure RFC 8878 block-header validator: 0 = ok, 1 = reserved block type, 2 = invalid block size or truncated.
+  ;; Pure RFC 8878 block-header validator shared with zstd_seq/emit-u8-direct (proved in Lean 4.36.0).
   (def- validate-block-header ((kind i64) (n i64) (max i64) (cmax i64) (end i64) (send i64)) -> i64
-    (cond ((fx= kind 3) 1)
-          ((or (fx> n (if (fx= kind 2) cmax max)) (fx> end send)) 2)
-          (t 0)))
+    (seq/validate-block-header kind n max cmax end send))
 
   ;; Validates both encoded and regenerated block sizes within s[..send) before allowing any writes.
   (def- block-step-in ((s str) (send i64) (p i64) (o i64) (hd Header) (entropy seq/Entropy) (budget i64)) -> (out/Step seq/Cursor)
@@ -108,13 +117,18 @@
 
   ;; Decodes one frame within s[..send) after the caller's window and content limits have been checked.
   (def- body-in ((s str) (send i64) (p i64) (hd Header) (dict Dictionary) (budget i64)) -> out/BudgetEmit
-    (let* ((content (dictionary-content dict)) (declared (header-content-size hd)) (empty (header-empty hd))
+    (let* ((content (dictionary-content dict)) (cstart (dictionary-content-start dict))
+           (content-u8 (dictionary-content-u8 dict))
+           (declared (header-content-size hd)) (empty (header-empty hd))
            (hint (if (fx< declared 0) 32 (b/min-size declared (b/min-size 16777216 (fxshl (fx- send p) 8)))))
-           (open (lambda ((q i64) (e seq/Entropy) (o i64) (left i64)) -> (out/Step seq/Cursor)
-                   (block-step-in s send q o hd e left))) (cap (header-caller-cap hd)) (win (header-window hd)))
-      (match (if (null empty) (seq/expand-frame s content win open p (dictionary-entropy dict) hint budget)
-               (seq/expand-budget s win open p (dictionary-entropy dict)
-                 (b/min-size cap (if (fx< send 16) 64 (fx* 4 send))) budget (fx+ 1 (fx/ cap 1024)) empty))
+           (cap (header-caller-cap hd)) (win (header-window hd)))
+      (match (if (null empty)
+               (seq/expand-frame-direct s send content cstart content-u8 win (header-block-max hd) (header-cap hd) (header-message hd)
+                 p (dictionary-entropy dict) hint budget)
+               (let ((open (lambda ((q i64) (e seq/Entropy) (o i64) (left i64)) -> (out/Step seq/Cursor)
+                             (block-step-in s send q o hd e left))))
+                 (seq/expand-budget s win open p (dictionary-entropy dict)
+                   (b/min-size cap (if (fx< send 16) 64 (fx* 4 send))) budget (fx+ 1 (fx/ cap 1024)) empty)))
         ((out/BDecoded data next) (trailer-in s send next hd data))
         (failure failure))))
 
@@ -198,7 +212,7 @@
     (let* ((cap (b/clamp-output output-limit)) (win (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728)))
            (budget (if (fx< sequence-limit 0) 0 (b/min-size sequence-limit 22369621))))
       (if (fx= (len s) 0) (res/Err "zstd: missing frame")
-        (match (dict-of dictionary)
+        (match (dict-of dictionary nil)
           ((res/Err err) (res/Err err))
           ((res/Ok dict) (frames-in s (len s) 0 cap win (b/limit-message cap) dict budget "" 0 (strbuf-new 0)))))))
 
@@ -209,7 +223,7 @@
       ((fx= start end) (res/Err "zstd: missing frame"))
       (t (let ((cap (b/clamp-output output-limit))
                (win (if (fx< window-limit 0) 0 (b/min-size window-limit 134217728))))
-           (frames-in s end start cap win (b/limit-message cap) (make-dictionary 0 "" (seq/empty-entropy))
+           (frames-in s end start cap win (b/limit-message cap) (make-dictionary 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy))
                       4194304 "" 0 (strbuf-new 0))))))
 
   ;; Decode only one non-skippable, dictionary-free frame. Do not call inside with-arena.
@@ -221,7 +235,7 @@
           (t (let ((limit (b/clamp-output cap))
                    (win (if (fx< window 0) 0 (b/min-size window 134217728)))
                    (seqs (if (fx< sequences 0) 0 (b/min-size sequences 22369621))))
-               (match (frame s 4 limit win (b/limit-message limit) (make-dictionary 0 "" (seq/empty-entropy))
+               (match (frame s 4 limit win (b/limit-message limit) (make-dictionary 0 "" 0 (u8-vec-make 0 0) (seq/empty-entropy))
                         seqs (if (fx< empty-blocks 0) 0 empty-blocks))
                  ((out/BDecoded bytes end) (if (fx= end (len s)) (res/Ok bytes) (res/Err (ZstdTrailing))))
                  ((out/BInvalid err) (res/Err (ZstdCorrupt err)))
@@ -306,7 +320,7 @@
 
   ;; Parses and pre-warms a raw or formatted dictionary once so repeated frames avoid rebuilding entropy tables.
   (def prepare-dict ((dictionary str)) -> (res/Result Dictionary str)
-    (dict-of dictionary))
+    (dict-of dictionary t))
 
   ;; Decodes standard and skippable frames using a pre-parsed Dictionary without re-parsing entropy tables.
   (def decompress-prepared-dict ((s str) (dict Dictionary) (output-limit i64) (window-limit i64)) -> (res/Result str str)

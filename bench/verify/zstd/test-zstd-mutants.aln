@@ -230,7 +230,7 @@
                                     "bench/verify/zstd/ZstdSeqFrameProof.lean" "window_size_exact_and_bounds"
                                     "(fx+ 10 (fxshr wd 3))" "(fx+ 9 (fxshr wd 3))"))
                               (f7 (run-prod-mutant lean-bin alien alien-lean dir base-dir "M8_block_reserved_type"
-                                    "zstd.aln" "zstd.aln" "ZstdFrameExtracted" mr
+                                    "zstd_seq.aln" "zstd.aln" "ZstdFrameExtracted" mr
                                     "bench/verify/zstd/ZstdSeqFrameProof.lean" "extracted_validate_block_header_sound"
                                     "((fx= kind 3) 1)" "((fx= kind 4) 1)"))
                               (f8 (run-prod-mutant lean-bin alien alien-lean dir base-dir "M9_leaf_28bit_guard"

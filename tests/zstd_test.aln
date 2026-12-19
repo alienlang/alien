@@ -486,9 +486,103 @@
          (fx= (zf/bits-at s4 0 0 8) 0)
          (fx= (zf/bits-at s4 4 1152921504606846975 8) 0))))
 
+;; Builds a deterministic n-byte raw sequence `(i * mul + add) % 251` for dictionary/window fixtures.
+(def- mk-seq-bytes ((i i64) (n i64) (mul i64) (add i64) (u !u8-vec)) -> str
+  (if (fx>= i n) (bytes-from-tvec u 0 n)
+    (mk-seq-bytes (fx+ i 1) n mul add (u8-vec-set u i (fxmod (fx+ (fx* i mul) add) 251)))))
+
+;; Wave 13 regressions: output-limit error precedence (with/without dict), empty-msg literals sentinel,
+;; reusable literal-buffer shrinking blocks (X1/small/n=0 valid & invalid), shared block-header validator,
+;; zero-call dict leaf (m<=16/32/64/>64 + o>wlim transition + >16 MiB fallback + win+dn>=2^28 boundary).
+(def- wave13-regressions () -> bool
+  (let* ((sol-frame (hex "28b52ffd000000020041414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141ed000050303132333435363738391054090425c3300cc3300cc3300cc3300c01"))
+         (ok-sol-plain (and (reject "sol-m1 plain cap=123" (z/decompress-limits sol-frame 123 131072) "compression: output exceeds limit")
+                            (reject "sol-m1 plain cap=124" (z/decompress-limits sol-frame 124 131072) "zstd: sequence overruns literals")))
+         (ok-sol-dict (match (z/prepare-dict "0123456789ABCDEF")
+                        ((res/Ok pd)
+                         (and (reject "sol-m1 dict cap=123" (z/decompress-prepared-dict sol-frame pd 123 131072) "compression: output exceeds limit")
+                              (reject "sol-m1 dict cap=124" (z/decompress-prepared-dict sol-frame pd 124 131072) "zstd: sequence overruns literals")))
+                        (_ nil)))
+         ;; Sol L1: empty limit message with max=0 must return pos=-1 and zero-length u8-vec sentinel.
+         (ok-empty-msg (and (bind (e0 p0 _t0 u0 n0) (zh/literals-u8-budget (hex "0841") 0 2 (zh/no-huff) 0 "")
+                              (and (equal e0 "") (fx= p0 -1) (fx= (u8-vec-len u0) 0) (fx= n0 0)))
+                            (bind (e1 p1 _t1 s1 _st1 n1) (zh/literals-budget (hex "0841") 0 2 (zh/no-huff) 0 "")
+                              (and (equal e1 "") (fx= p1 -1) (equal s1 "") (fx= n1 0)))))
+         ;; Shrinking multi-block literal-buffer reuse: 960B 1-stream -> 48B 4-stream X1 -> 9B -> 6B -> 0B valid -> 1B raw, plus invalid 0x03.
+         (f-shrink (hex "28b52ffd0038fc030002fc1e81100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100940000078303020002000200aa15aa15aa15aa15007400009780020100010001000d0a0f010074000067800201000100010005060701002c000003400001000900005a"))
+         (shrink-exp (cat (bytes-from-tvec (u8-vec-make 960 0) 0 960)
+                          (hex "0002000202000200020002000002000202000200020002000002000202000200020002000002000202000200020002000200020002000202020002020002025a")))
+         (f-shrink-bad (hex "28b52ffd0038fc030002fc1e811000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001002d00000340000300"))
+         (ok-shrink (and (expect "lbuf reuse shrinking blocks" (z/decompress f-shrink) shrink-exp)
+                         (reject "lbuf reuse invalid n=0 0x03" (z/decompress f-shrink-bad) "zstd: invalid Huffman literals")))
+         ;; Shared validate-block-header on direct untyped & typed paths.
+         (f-res (hex "28b52ffd0000070000"))
+         (ok-bhdr (and (reject "direct reserved block type" (z/decompress f-res) "zstd: reserved block type")
+                       (match (z/decompress-frame-budget f-res 1024 1024 1024 10)
+                         ((res/Err (z/ZstdCorrupt msg)) (equal msg "zstd: reserved block type"))
+                         (_ nil))))
+         ;; Dict leaf cross-dict m<=16/32/64/>64 + multi-block o > wlim leaf-eligible dispatch (block 2: 11 seqs, ~256 bits at o=2048 > wlim=1024).
+         (d512 (mk-seq-bytes 0 512 37 13 (u8-vec-make 512 0)))
+         (seed256 (mk-seq-bytes 0 256 53 7 (u8-vec-make 256 0)))
+         (dict-wlim-zst (hex "28b52ffd4000aa09bc00002058595a5705004af14a0e6ca73b691113db12b76d0101022000515d0900541021073c71a6db154a7fb4e923588dc2f731669bd00a3f74a9de184d82b7ec265b90c5fa34699ed30d4277ace11b5085baef295e93c802376ca1d610457aafe41e5388bdf22c6196cb053a6fa4d913487db2e721568bc0f52f6499ce083d72a7dc164b80b5ea24598ec3f832679cd10b4075aadf194e83b8ed275c91c600356a9fd40e4378ade21c5186bbf02a5f94c903386da2d711467bb0e51f5489bef32d6297cc063b70a5da14497eb3e822578cc1f630659acf093e73a8dd174c81b6eb255a8fc4f933689dd20c4176abe01a4f84b9ee285d92c701366ba0d50f4479aee31d5287bcf12b6095ca04396ea3d812477cb1e620558abff42e6398cd402324255e262a28290b006988523011f21edc8865dc52aedce88c2ec9265b24cacdbc7b2b9960dbf2fd979102"))
+         (dict-wlim-b1 (cat (sub d512 400 410)
+                            (cat "X" (cat (sub d512 300 325)
+                                          (cat "Y" (cat (sub d512 100 150)
+                                                        (cat "Z" (cat (sub d512 0 90)
+                                                                      (bytes-from-tvec (u8-vec-make 846 87) 0 846)))))))))
+         (dict-wlim-b2 (cat "!" seed256 "!" (sub seed256 0 30) "@" (sub seed256 40 80) "#" (sub seed256 90 135)
+                            "$" (sub seed256 150 200) "%" (sub seed256 10 45) "^" (sub seed256 60 110)
+                            "&" (sub seed256 120 160) "*" (sub seed256 170 220) "(" (sub seed256 20 55) ")" (sub seed256 80 120)))
+         (dict-wlim-exp (cat dict-wlim-b1 (bytes-from-tvec (u8-vec-make 1024 81) 0 1024) dict-wlim-b2))
+         (ok-dict-wlim (match (z/prepare-dict d512)
+                         ((res/Ok pd) (expect "dict leaf m<=16..>64 + o>wlim leaf" (z/decompress-prepared-dict dict-wlim-zst pd 8192 8192) dict-wlim-exp))
+                         (_ nil)))
+         ;; >16 MiB dictionary fallback (single-copy str path), one-shot zero-copy raw dict, & leaf-eligible win+dn>=2^28 guard (10 seqs, ~184 bits).
+         (tail512 (mk-seq-bytes 0 512 73 19 (u8-vec-make 512 0)))
+         (m2-leaf (cat "A0!" (sub tail512 0 40) "B1!" (sub tail512 60 115) "C2!" (sub tail512 130 190)
+                       "D3!" (sub tail512 210 275) "E4!" (sub tail512 290 360) "F5!" (sub tail512 380 445)
+                       "G6!" (sub tail512 450 512) "H7!" (sub tail512 15 70) "I8!" (sub tail512 95 165) "END!"))
+         (z2-leaf (hex "28b52ffd603d01250200f8413021423121433221443321453421463521473621483721493821454e44210a00c349a083adc539464b48c3b68434e698a0c3d82b8da4af3458bfce31200400780e01"))
+         (d16m1 (cat (bytes-from-tvec (u8-vec-make 16776705 120) 0 16776705) tail512))
+         (d16m-exact (cat (bytes-from-tvec (u8-vec-make 16776704 120) 0 16776704) tail512))
+         (raw1 (hex "28b52ffd20010900005a"))
+         (skip4m (cat (hex "502a4d1800004000") (bytes-from-tvec (u8-vec-make 4194304 0) 0 4194304)))
+         (ok-dict-16m (and (match (z/prepare-dict d16m1)
+                             ((res/Ok pd) (expect ">16MiB dict fallback" (z/decompress-prepared-dict z2-leaf pd 4096 131072) m2-leaf))
+                             (_ nil))
+                           (expect "one-shot unused exact 16MiB raw dict" (z/decompress-dict raw1 d16m-exact 64 131072) "Z")
+                           (expect "one-shot small frame + 4MiB skippable suffix + exact 16MiB dict"
+                             (z/decompress-dict (cat z2-leaf skip4m) d16m-exact 4096 131072) m2-leaf)
+                           ;; Direct unpadded exact 16 MiB dict with 4 MiB trailing skippable suffix & rejected block.
+                           (match (zs/expand-frame-direct (cat z2-leaf skip4m) (fx+ (len z2-leaf) (len skip4m))
+                                    d16m-exact 0 (u8-vec-make 0 0) 131072 131072 4096 "limit" 7 (zs/empty-entropy) 32 1024)
+                             ((co/BDecoded out _) (equal out m2-leaf))
+                             (_ nil))
+                           (match (zs/expand-frame-direct sol-frame (len sol-frame)
+                                    (b/repeat-byte 65 8192) 0 (u8-vec-make 0 0) 131072 131072 124 "limit" 6 (zs/empty-entropy) 32 1024)
+                             ((co/BInvalid em) (equal em "zstd: sequence overruns literals"))
+                             (_ nil))))
+         ;; >16 MiB formatted dictionary with long (>= 250 B) cross-dictionary matches (zero rt_b_substring).
+         (fmt-hdr (hex "37a430ec006821042a10485c07000000000000000000000000000000c0cc03f3c03c300fccabd0bfe5dbde77db9b071e98e7615331180c067b9de6ad99d9b6014400040101880908c1c10801010101010101010101010101010101010101010101010101c11b814020100e64424444e40114f354289c0a455114455114455114455114a594524a2955553d01000000040000000800000074615f67616d6d615f64656c74615f657073696c6f6e5f7a6574615f6574615f74686574615f48445230353a616c7068615f74615f67616d6d615f64656c74615f657073696c6f6e5f7a6574615f6574615f74686574615f48445232343a616c7068615f74615f74686574615f48445231363a616c7068615f615f74686574615f48445230333a616c7068615f74615f67616d6d615f64656c74615f657073696c6f6e5f7a6574615f6574615f74686574615f48445233313a616c7068615f74686574615f48445233303a616c7068615f74615f67616d6d615f64656c74615f657073696c6f6e5f7a6574615f6574615f74686574615f48445232373a616c7068615f6574615f67616d6d615f64656c74615f657073696c6f6e5f7a6574615f6574615f74686574615f48445231323a616c70686174615f67616d6d615f64656c74615f657073696c6f6e5f7a6574615f6574615f74686574615f48445230323a616c7068615f7461"))
+         (fmt-16m (cat fmt-hdr (bytes-from-tvec (u8-vec-make 16777216 121) 0 16777216) tail512))
+         (fmt-16m-zst (hex "28b52ffd63006821040b01dd00006848445221214d49442121454e4403dc08c41f024043eadedf7f6f"))
+         (fmt-16m-exp (cat "HDR!" (sub tail512 10 260) "!MID!" (sub tail512 200 460) "!END"))
+         (ok-fmt-16m (and (match (z/prepare-dict fmt-16m)
+                            ((res/Ok pd) (expect ">16MiB formatted dict long match" (z/decompress-prepared-dict fmt-16m-zst pd 4096 131072) fmt-16m-exp))
+                            (_ nil))
+                          (expect ">16MiB formatted dict one-shot long match" (z/decompress-dict fmt-16m-zst fmt-16m 4096 131072) fmt-16m-exp)))
+         (d16k (cat (b/repeat-byte 120 (fx- 16384 512)) tail512))
+         (ok-multi-raw (expect "multi-frame raw dict zero-copy"
+                         (z/decompress-dict (cat z2-leaf z2-leaf z2-leaf z2-leaf) d16k 16384 131072)
+                         (cat m2-leaf m2-leaf m2-leaf m2-leaf)))
+         (ok-cd28 (match (zs/expand-frame-direct z2-leaf (len z2-leaf) "" 0 (zs/pad-dict-range d16k 0 16384) 268435400 131072 4096 "limit" 7 (zs/empty-entropy) 32 1024)
+                    ((co/BDecoded out _) (equal out m2-leaf))
+                    (_ nil))))
+    (and ok-sol-plain ok-sol-dict ok-empty-msg ok-shrink ok-bhdr ok-dict-wlim ok-dict-16m ok-fmt-16m ok-multi-raw ok-cd28)))
+
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)
