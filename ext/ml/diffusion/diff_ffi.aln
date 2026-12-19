@@ -144,12 +144,16 @@
           (if (null s) "" s)))))
 
   (def ad-create ((dir str) (arch i64) (quant i64) (load-te i64) (vram i64)) -> (pair i64 i64) !ffi
-    (let ((cell (c-calloc 1 8)))
-      (if (fx= cell 0) (cons -4 0)
-        (let* ((rc (c-ad-create dir arch quant load-te vram cell))
-               (h (if (fx= rc 0) (ffi-read-i64 cell 0) 0)))
-          (c-free cell)
-          (cons rc h)))))
+    (if (or (not (in-range arch -2147483648 2147483647))
+            (not (in-range quant -2147483648 2147483647))
+            (not (in-range load-te -2147483648 2147483647)))
+      (cons -1 0)
+      (let ((cell (c-calloc 1 8)))
+        (if (fx= cell 0) (cons -4 0)
+          (let* ((rc (c-ad-create dir arch quant load-te vram cell))
+                 (h (if (fx= rc 0) (ffi-read-i64 cell 0) 0)))
+            (c-free cell)
+            (cons rc h))))))
 
   (def ad-destroy ((h i64)) -> i64 !ffi
     (if (fx= h 0) 0 (c-ad-destroy h)))
@@ -215,6 +219,9 @@
   (def- in-range ((v i64) (lo i64) (hi i64)) -> bool
     (and (fx>= v lo) (fx<= v hi)))
 
+  (def- finite-f64-p ((x f64)) -> bool
+    (and (f64= x x) (f64< x 1.0e308) (f64> x -1.0e308)))
+
   ;; Pack AdRunConfig (56 B), AdScheduleTables (15384 B), AdSlabPlan (1168 B) and call ad_ffi_prepare_run.
   ;; Strictly bounds-checks all scalar domains (zero 64->32 narrowing wrap) and ABI vector/list lengths!
   (def ad-prepare-run ((h i64) (height i64) (width i64) (bs i64) (txt-len i64) (nsteps i64)
@@ -247,12 +254,17 @@
               (not (in-range sdtype 0 1))
               (not (in-range use-graph 0 1))
               (not (in-range det-plan 0 1))
+              (not (finite-f64-p cfg-scale))
+              (not (finite-f64-p guid-scale))
               (not (fx= sc-n nsteps))
-              (fx> (pvec-len sv) 257) (fx> (pvec-len tv) 256) (fx> (pvec-len ov) 256)
-              (fx> (pvec-len av) 256) (fx> (pvec-len gv) 256) (fx> (pvec-len iv) 256)
-              (fx> (pvec-len so) 256) (fx> (pvec-len da) 256) (fx> (pvec-len db) 256)
-              (fx> (pvec-len sr) 256) (fx> (pvec-len ae) 256) (fx> (pvec-len ir) 256)
-              (fx> (pvec-len c0) 256) (fx> (pvec-len c1) 256) (fx> (pvec-len c2) 256)
+              (not (fx= (pvec-len sv) (fx+ nsteps 1)))
+              (not (fx= (pvec-len tv) nsteps)) (not (fx= (pvec-len ov) nsteps))
+              (not (fx= (pvec-len av) nsteps)) (not (fx= (pvec-len gv) nsteps))
+              (not (fx= (pvec-len iv) nsteps)) (not (fx= (pvec-len so) nsteps))
+              (not (fx= (pvec-len da) nsteps)) (not (fx= (pvec-len db) nsteps))
+              (not (fx= (pvec-len sr) nsteps)) (not (fx= (pvec-len ae) nsteps))
+              (not (fx= (pvec-len ir) nsteps)) (not (fx= (pvec-len c0) nsteps))
+              (not (fx= (pvec-len c1) nsteps)) (not (fx= (pvec-len c2) nsteps))
               (fx<= nregs 0) (fx> nregs 48))
         -1
         (let* ((rc-buf (c-calloc 1 56))
@@ -402,12 +414,16 @@
           v))))
 
   (def ad-read-model-file ((dir str) (sub str) (leaf str) (max-b i64)) -> (pair i64 str) !ffi
-    (let* ((buf (c-calloc max-b 1))
-           (lcell (c-calloc 1 8)))
-      (if (or (fx= buf 0) (fx= lcell 0))
-        (progn (if (fx= buf 0) nil (c-free buf)) (if (fx= lcell 0) nil (c-free lcell)) (cons -4 ""))
-        (let* ((rc (c-ad-read-file dir sub leaf max-b buf max-b lcell))
-               (n (if (fx= rc 0) (ffi-read-i64 lcell 0) 0))
-               (s (if (fx= rc 0) (ffi-read-str buf n) "")))
-          (c-free buf) (c-free lcell)
-          (cons rc s))))))
+    (if (not (in-range max-b 1 67108864))
+      (cons -1 "")
+      (let* ((buf (c-calloc max-b 1))
+             (lcell (c-calloc 1 8)))
+        (if (or (fx= buf 0) (fx= lcell 0))
+          (progn (if (fx= buf 0) nil (c-free buf)) (if (fx= lcell 0) nil (c-free lcell)) (cons -4 ""))
+          (let* ((rc (c-ad-read-file dir sub leaf max-b buf max-b lcell))
+                 (n (if (fx= rc 0) (ffi-read-i64 lcell 0) 0))
+                 (ok (and (fx= rc 0) (fx>= n 0) (fx<= n max-b)))
+                 (s (if ok (ffi-read-str buf n) ""))
+                 (out-rc (if (and (fx= rc 0) (not ok)) -2 rc)))
+            (c-free buf) (c-free lcell)
+            (cons out-rc s)))))))

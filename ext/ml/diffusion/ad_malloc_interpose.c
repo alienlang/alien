@@ -127,9 +127,43 @@ uint64_t ad_host_alloc_guard_hits(int family) {
     return atomic_load_explicit(&g_hits[family], memory_order_seq_cst);
 }
 
+static inline int is_boot_ptr(const void* ptr) {
+    uintptr_t p = (uintptr_t)ptr;
+    uintptr_t lo = (uintptr_t)g_boot_pool;
+    uintptr_t hi = lo + sizeof(g_boot_pool);
+    return p >= lo && p < hi;
+}
+
+static void* boot_alloc(size_t raw) {
+    if (raw > sizeof(g_boot_pool)) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    size_t tot = (raw == 0) ? 16u : ((raw + 15u) & ~(size_t)15u);
+    if (tot > sizeof(g_boot_pool)) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    size_t cur = atomic_load_explicit(&g_boot_off, memory_order_relaxed);
+    for (;;) {
+        if (cur > sizeof(g_boot_pool) || tot > sizeof(g_boot_pool) - cur) {
+            errno = ENOMEM;
+            return NULL;
+        }
+        if (atomic_compare_exchange_weak_explicit(&g_boot_off, &cur, cur + tot,
+                                                  memory_order_acq_rel, memory_order_relaxed)) {
+            return g_boot_pool + cur;
+        }
+    }
+}
+
 void* malloc(size_t sz) {
-    if (__builtin_expect(atomic_load_explicit(&g_init_state, memory_order_acquire) != 2, 0)) resolve_syms();
+    if (__builtin_expect(atomic_load_explicit(&g_init_state, memory_order_acquire) != 2, 0)) {
+        if (t_in_hook) return boot_alloc(sz);
+        resolve_syms();
+    }
     record_hit(AD_HA_MALLOC, __builtin_return_address(0));
+    if (!real_malloc) { errno = ENOMEM; return NULL; }
     t_in_hook++;
     void* p = real_malloc(sz);
     t_in_hook--;
@@ -139,14 +173,13 @@ void* malloc(size_t sz) {
 void* calloc(size_t n, size_t sz) {
     if (__builtin_expect(atomic_load_explicit(&g_init_state, memory_order_acquire) != 2, 0)) {
         if (t_in_hook) {
-            size_t tot = (n * sz + 15u) & ~15u;
-            size_t off = atomic_fetch_add(&g_boot_off, tot);
-            if (off + tot <= sizeof(g_boot_pool)) return g_boot_pool + off;
-            return NULL;
+            if (n != 0 && sz > SIZE_MAX / n) { errno = ENOMEM; return NULL; }
+            return boot_alloc(n * sz);
         }
         resolve_syms();
     }
     record_hit(AD_HA_CALLOC, __builtin_return_address(0));
+    if (!real_calloc) { errno = ENOMEM; return NULL; }
     t_in_hook++;
     void* p = real_calloc(n, sz);
     t_in_hook--;
@@ -154,8 +187,37 @@ void* calloc(size_t n, size_t sz) {
 }
 
 void* realloc(void* ptr, size_t sz) {
-    if (__builtin_expect(atomic_load_explicit(&g_init_state, memory_order_acquire) != 2, 0)) resolve_syms();
+    if (__builtin_expect(atomic_load_explicit(&g_init_state, memory_order_acquire) != 2, 0)) {
+        if (t_in_hook) {
+            if (!ptr) return boot_alloc(sz);
+            if (is_boot_ptr(ptr)) {
+                if (sz == 0) return NULL;
+                void* np = boot_alloc(sz);
+                if (!np) return NULL;
+                size_t avail = ((uintptr_t)np > (uintptr_t)ptr)
+                    ? (size_t)((uintptr_t)np - (uintptr_t)ptr)
+                    : (size_t)((uintptr_t)(g_boot_pool + sizeof(g_boot_pool)) - (uintptr_t)ptr);
+                memmove(np, ptr, sz < avail ? sz : avail);
+                return np;
+            }
+            errno = ENOMEM;
+            return NULL;
+        }
+        resolve_syms();
+    }
     record_hit(AD_HA_REALLOC, __builtin_return_address(0));
+    if (ptr && is_boot_ptr(ptr)) {
+        if (sz == 0) return NULL;
+        if (!real_malloc) { errno = ENOMEM; return NULL; }
+        t_in_hook++;
+        void* np = real_malloc(sz);
+        t_in_hook--;
+        if (!np) return NULL;
+        size_t avail = (size_t)((uintptr_t)(g_boot_pool + sizeof(g_boot_pool)) - (uintptr_t)ptr);
+        memmove(np, ptr, sz < avail ? sz : avail);
+        return np;
+    }
+    if (!real_realloc) { errno = ENOMEM; return NULL; }
     t_in_hook++;
     void* p = real_realloc(ptr, sz);
     t_in_hook--;
@@ -164,16 +226,24 @@ void* realloc(void* ptr, size_t sz) {
 
 void free(void* ptr) {
     if (!ptr) return;
-    if ((uint8_t*)ptr >= g_boot_pool && (uint8_t*)ptr < g_boot_pool + sizeof(g_boot_pool)) return;
-    if (__builtin_expect(atomic_load_explicit(&g_init_state, memory_order_acquire) != 2, 0)) resolve_syms();
+    if (is_boot_ptr(ptr)) return;
+    if (__builtin_expect(atomic_load_explicit(&g_init_state, memory_order_acquire) != 2, 0)) {
+        if (t_in_hook) return;
+        resolve_syms();
+    }
+    if (!real_free) return;
     t_in_hook++;
     real_free(ptr);
     t_in_hook--;
 }
 
 int posix_memalign(void** memptr, size_t alignment, size_t size) {
-    if (__builtin_expect(atomic_load_explicit(&g_init_state, memory_order_acquire) != 2, 0)) resolve_syms();
+    if (__builtin_expect(atomic_load_explicit(&g_init_state, memory_order_acquire) != 2, 0)) {
+        if (t_in_hook) return ENOMEM;
+        resolve_syms();
+    }
     record_hit(AD_HA_POSIX_MEMALIGN, __builtin_return_address(0));
+    if (!real_posix_memalign) return ENOMEM;
     t_in_hook++;
     int rc = real_posix_memalign(memptr, alignment, size);
     t_in_hook--;
@@ -181,8 +251,12 @@ int posix_memalign(void** memptr, size_t alignment, size_t size) {
 }
 
 void* aligned_alloc(size_t alignment, size_t size) {
-    if (__builtin_expect(atomic_load_explicit(&g_init_state, memory_order_acquire) != 2, 0)) resolve_syms();
+    if (__builtin_expect(atomic_load_explicit(&g_init_state, memory_order_acquire) != 2, 0)) {
+        if (t_in_hook) { errno = ENOMEM; return NULL; }
+        resolve_syms();
+    }
     record_hit(AD_HA_ALIGNED_ALLOC, __builtin_return_address(0));
+    if (!real_aligned_alloc) { errno = ENOMEM; return NULL; }
     t_in_hook++;
     void* p = real_aligned_alloc(alignment, size);
     t_in_hook--;
@@ -190,8 +264,12 @@ void* aligned_alloc(size_t alignment, size_t size) {
 }
 
 void* mmap(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
-    if (__builtin_expect(atomic_load_explicit(&g_init_state, memory_order_acquire) != 2, 0)) resolve_syms();
+    if (__builtin_expect(atomic_load_explicit(&g_init_state, memory_order_acquire) != 2, 0)) {
+        if (t_in_hook) { errno = ENOSYS; return MAP_FAILED; }
+        resolve_syms();
+    }
     record_hit(AD_HA_MMAP, __builtin_return_address(0));
+    if (!real_mmap) { errno = ENOSYS; return MAP_FAILED; }
     t_in_hook++;
     void* p = real_mmap(addr, len, prot, flags, fd, off);
     t_in_hook--;
@@ -199,8 +277,12 @@ void* mmap(void* addr, size_t len, int prot, int flags, int fd, off_t off) {
 }
 
 void* sbrk(intptr_t inc) {
-    if (__builtin_expect(atomic_load_explicit(&g_init_state, memory_order_acquire) != 2, 0)) resolve_syms();
+    if (__builtin_expect(atomic_load_explicit(&g_init_state, memory_order_acquire) != 2, 0)) {
+        if (t_in_hook) { errno = ENOMEM; return (void*)-1; }
+        resolve_syms();
+    }
     record_hit(AD_HA_SBRK, __builtin_return_address(0));
+    if (!real_sbrk) { errno = ENOMEM; return (void*)-1; }
     t_in_hook++;
     void* p = real_sbrk(inc);
     t_in_hook--;
