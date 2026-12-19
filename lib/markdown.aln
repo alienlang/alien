@@ -31,8 +31,8 @@
     try-parse-autolink parse-inline-link-tail))
   (import markdown_inline :only (BacktickMap build-bt-map build-bt-map-from drop-bt-before match-backtick-span
     rfind-byte normalize-code-span inline-special-p scan-plain-inline scan-flat-clean flat-clean-special-p
-    verify-flat-link count-trailing-spaces repeat-byte-loop d-base
-    match-delims-loop has-inline-syntax-p flat-inline-ok? flat-inline-kind flat-inline-kind-range
+    count-trailing-spaces repeat-byte-loop d-base
+    match-delims-loop has-inline-syntax-p flat-inline-kind-range
     render-flat-inline-range sb-push-esc-range-cap stream-md-direct all-space-p))
   (import markdown_toks :only (InlineTok ITokText ITokCode ITokHardBreak ITokSoftBreak ITokDelim ITokLinkOpen
     ITokLinkClose ITokImgOpen ITokImgClose ITokSimpleLink BrkEntry make-brkentry brkentry-raw-start brkentry-is-image
