@@ -1200,6 +1200,8 @@
     (print "  --link-dir <dir>          Repeatable library search dir (-L<dir>) for --link-exe/--link-shared")
     (print "  --check-contracts         Enable runtime requires/ensures contract checks")
     (print "  --verify-ir               Verify user AIR and backend invariants for ELF, native object, XAO, and Wasm32 builds")
+    (print "  --verify-compile          Per-compile Lean 4.36.0 Translation Validation (x86-64/AArch64 ELF64, Wasm32)")
+    (print "  --tv-emit-cert <dir>      Emit verified Lean 4.36.0 certificate bundle into <dir> (requires --verify-compile)")
     (print "  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration")
     (print "                            (preserves runtime type/memory safety guards and capability checks)")
     (print "  --strict-types            Require explicit type annotations on all top-level defs and reject implicit any")
@@ -1778,6 +1780,7 @@
     ((equal a "--check-only") "check-only")
     ((equal a "--check-contracts") "check-contracts")
     ((equal a "--verify-ir") "verify-ir")
+    ((equal a "--verify-compile") "verify-compile")
     ((equal a "--no-typecheck") "no-typecheck")
     ((equal a "--strict-types") "strict-types")
     ((equal a "--strict-c-abi") "strict-c-abi")
@@ -1869,6 +1872,8 @@
     ((equal a "--leaf-align") "leaf-align")
     ((equal a "--trap-mode") "trap-mode")
     ((equal a "--ir-verify-bin") "ir-verify-bin")
+    ((equal a "--verify-ir-tv-dir") "verify-ir-tv-dir")
+    ((equal a "--tv-emit-cert") "tv-emit-cert")
     ((equal a "--roots") "roots")
     ((equal a "--prelude-module") "prelude-module")
     ((equal a "--mmio-model") "mmio-model")
@@ -1942,6 +1947,20 @@
     ((equal a "--workers") "workers")
     ((equal a "--bench") "bench")
     (t nil)))
+
+;; Single shared source-of-truth option-arity table for BOTH `xac-parse-args-loop` and `tools/xa_cli.aln` TV dispatch
+;; (eliminates partial second CLI option list so e.g. `--emit-symmap --verify-compile` is NEVER hijacked!).
+(def xac-opt-takes-val-p ((a str)) -> bool
+  (or (not (null (xac-str-flag-key a)))
+      (not (null (xac-uint-flag-key a)))
+      (equal a "--assemble") (equal a "--mod-cache") (equal a "--setup-git-diff") (equal a "--caps")
+      (equal a "--runtime") (equal a "--diag-format") (equal a "--warn") (equal a "--acr-workers")
+      (equal a "--target") (equal a "--wasm-min-pages") (equal a "--wasm-max-pages") (equal a "--wasm-stack-size")
+      (equal a "--lib-prefix") (equal a "--lib-tc") (equal a "--rt-from") (equal a "--android-api")
+      (equal a "--minos") (equal a "--sdk-version") (equal a "--link-lib") (equal a "--link-dir")
+      (equal a "--debug-prefix-map") (equal a "--quoted-def") (equal a "--source")
+      (equal a "--gc-size") (equal a "--gc-max-heap")
+      (equal a "--lean-out") (equal a "--out") (equal a "--render-out") (equal a "--render")))
 
 ;; Parse all CLI argv tokens into a HAMT options map, rejecting unknown flags and post-'--' args.
 (def xac-parse-args-loop ((args xac-StrList) (opts xac-Opts)) -> (xac-Result any)

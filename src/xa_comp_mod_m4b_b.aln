@@ -168,10 +168,8 @@
                              (if (xa-cmod-o2-p cmod0b) 8192 0)))))
          (sst1a (xa-stream-add-ir tramp-ir 4194304
                   (xa-stream-new (if jit-note-p (xa-elf-air-jit-code-off) (xa-elf-code-off)) nil)))
-         (sst1 (if uses-jit-p
-                 (xa-stream-add-ir (xa-air-m4b-jit-compat-ir) 4194304 sst1a)
-                 (let ((stubs (xa-air-m4b-nonjit-stubs-ir rt-kept)))
-                   (if (null stubs) sst1a (xa-stream-add-ir stubs 4194304 sst1a)))))
+         (stub-ir (if uses-jit-p (xa-air-m4b-jit-compat-ir) (xa-air-m4b-nonjit-stubs-ir rt-kept)))
+         (sst1 (if (null stub-ir) sst1a (xa-stream-add-ir stub-ir 4194304 sst1a)))
          (rpr (xa-air-par-lower-compile-rt rt-rforms "x86-64" (nth 2 raw) (if uses-jit-p nil bclo-tbl)
                 rt-data rt-fn-lbl-map nil cmod0b sst1 index))
          (cmod0d (nth 0 rpr))
@@ -196,7 +194,7 @@
                                         (xa-lbl-put "xa_bss_base" t (nth 1 sst2)))))
                        (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-x64 rt-fn-lbl-map (xa-be-x64-fpx-user-table)) def-lbls nil))
                      nil)))
-    (list cmod0d sst2 bclo-refs jit-syms cli-main-p rt-kept)))
+    (list cmod0d sst2 bclo-refs jit-syms cli-main-p rt-kept tramp-ir stub-ir)))
 ;; Parallel worker lowering one slice of user defs to AIR-H and running H-opt -> H2L -> L-opt for M4b Stage 1.
 (def xa-air-m4b-par-vhl-chunk (task)
   (let* ((base-did (nth 0 task))
@@ -353,24 +351,31 @@
          (mod1c (if on-p (xa-on-cmod-enable mod1c0) mod1c0))
          (mres0 (at hd 1)))
     (xa-air-m4b-elf-from-prep mod1c mres0 o2 prof)))
-;; Build x86-64 M4b ELF with profiling and optional `--opt-notes-raw` capture.
+;; Build x86-64 M4b ELF with profiling and optional `--opt-notes-raw` / `--verify-ir-tv-dir` capture.
 (def xa-compile-air-m4b-elf-full-prof (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !fs !try)
-  (let ((on-p (xa-on-cli-raw-path)))
-    (xa-on-finish-elf-res on-p forms (xa-on-cli-origins-path)
-      (xa-compile-air-m4b-elf-full-prof-core forms caps-str shk prof pure o2 contracts trace-fn (not (null on-p)))
-      (xa-on-opt-str o2) "x86-64-linux" "m4b")))
+  (let* ((on-p (xa-on-cli-raw-path))
+         (core-res (xa-compile-air-m4b-elf-full-prof-core forms caps-str shk prof pure o2 contracts trace-fn (not (null on-p))))
+         (res (xa-tv-finish-x64-res core-res)))
+    (xa-on-finish-elf-res on-p forms (xa-on-cli-origins-path) res (xa-on-opt-str o2) "x86-64-linux" "m4b")))
 ;; Verified builds materialize a whole user module and never retry with the unchecked fused pipeline.
 (def xa-air-m4b-elf-from-prep (mod1c mres0 o2 prof) (!jit !io !fs-ro !try)
   (let ((mod (xa-xao-cmod-fp-contract mod1c)))
     (if (xa-cli-verify-ir-p)
-      (xa-air-m4b-verified-cmod-elf (xa-air-prep-cmod-canon-tail mod mres0 o2) prof)
+      (let* ((tv-p (not (null (xa-tv-dump-dir))))
+             (hsrc (if tv-p
+                     (let* ((mod-o1 (xa-cmod-set-o2 mod (cons nil (cdr (xa-cmod-xcmo2 mod)))))
+                            (cm0 (xa-air-prep-cmod-canon-tail mod-o1 mres0 nil)))
+                       (xa-tv-hmod-ref-str cm0 (xa-air-pick-top-fn (xa-cmod-xcmfuns cm0) 0) nil))
+                     nil))
+             (vres (xa-air-m4b-verified-cmod-elf (xa-air-prep-cmod-canon-tail mod mres0 o2) prof tv-p)))
+        (if (and tv-p (vecp vres) (eq (at vres 0) 'tv-x64-res)) (vec 'tv-x64-pkg vres hsrc) vres))
       (let ((r (xa-try (lambda () (xa-air-m4b-overlap-elf mod mres0 o2 prof)))))
         (if (equal (at r 0) 'ok)
           (at r 1)
           (xa-compile-air-m4b-cmod-elf (xa-air-prep-cmod-canon-tail-exact mod mres0 o2) prof))))))
 ;; Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` or `-O1` plan and optimization decisions, then one
 ;; sequential finish that verifies the optimized user AIR and every function's backend IR before emission.
-(def- xa-air-m4b-verified-cmod-elf (cmod prof) (!jit !try)
+(def- xa-air-m4b-verified-cmod-elf (cmod prof tv-p) (!jit !try)
   (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod) 0))
          (o2 (xa-cmod-o2-p cmod))
          (no-inl (xa-air-m4b-no-inline-p cmod prof))
@@ -379,6 +384,7 @@
          (o1-opt-p (and (not o2) can-opt
                         (fx<= (fx+ (xa-list-len (xa-cmod-xcmfunord cmod)) (xa-list-len (xa-cmod-xcmtops cmod))) 4096)
                         (not (xa-air-m4b-pre-jit-p cmod))))
+         (vir (if tv-p 'tv t))
          (plan (cond
                  (inline-p (xa-air-m4b-inline-plan cmod))
                  (o1-opt-p (xa-air-m4b-o1-inline-plan cmod))
@@ -387,15 +393,15 @@
       ((and inline-p (fx> (map-len plan) 0))
        (let ((pk (xa-air-m4b-o2-inline-pick cmod plan top-fn)))
          (xa-air-m4b-finish-hmod-ir (nth 0 pk) top-fn nil nil t
-           (xa-air-mk-mod "module" (nth 2 pk) (nth 1 pk) (list "target-independent")) t)))
+           (xa-air-mk-mod "module" (nth 2 pk) (nth 1 pk) (list "target-independent")) vir)))
       ((and o1-opt-p (or (fx> (map-len plan) 0) (xa-air-m4b-o1-has-rmv-p cmod)))
        (let ((pk (xa-air-m4b-o1-opt-pick cmod plan top-fn)))
          (xa-air-m4b-finish-hmod-ir (nth 0 pk) top-fn nil nil t
-           (xa-air-mk-mod "module" (nth 2 pk) (nth 1 pk) (list "target-independent")) t)))
+           (xa-air-mk-mod "module" (nth 2 pk) (nth 1 pk) (list "target-independent")) vir)))
       (t
        (let* ((lr (xa-air-l-lower-mod-cmod-opts cmod top-fn (list "module" t nil)))
               (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr))))
-         (xa-air-m4b-finish-hmod-ir cmod top-fn prof inline-p no-inl hmod t))))))
+         (xa-air-m4b-finish-hmod-ir cmod top-fn prof inline-p no-inl hmod vir))))))
 ;; Overlapped back half of `xa-compile-air-m4b-elf-full-prof`: the pure validating type check (the `-O2` declared-type
 ;; precheck when it applies, else the final pass's generic checker) is deferred into the parallel codegen wave as one
 ;; more task. Every path runs a pending check before returning, and deferring changes no module, so a returned ELF is
@@ -1643,8 +1649,12 @@
          (fn-lbl-map-s3 (if (and (not (xa-cmod-out-obj-p cmod0d)) (not (xa-cmod-lib-mode-p cmod0d)))
                           (put fn-lbl-map-s3b 'xa-jtbl-u32-p t)
                           fn-lbl-map-s3b))
+         (tv-p (eq verify-ir 'tv))
+         (ipr3 (if verify-ir
+                 (xa-air-m4b-stage3-verified-irs (xa-air-mod-funcs lmod) fn-lbl-map-s3 data-map cmod0d top-fn sst2)
+                 nil))
          (ipr (if verify-ir
-                (xa-air-m4b-stage3-verified (xa-air-mod-funcs lmod) fn-lbl-map-s3 data-map cmod0d top-fn sst2)
+                (cons (nth 0 ipr3) (nth 1 ipr3))
                 (xa-air-m4b-stage3-compile (xa-air-mod-funcs lmod) fn-lbl-map-s3 data-map cmod0d top-fn sst2)))
          (modf (car ipr))
          (sstf (cdr ipr))
@@ -1652,8 +1662,13 @@
                         bclo-refs
                         (xa-air-m4b-merge-bclos bclo-refs (xa-air-m4b-cmod-bclos-tbl modf bclo-tbl))))
          (udata (xa-build-user-data-pooled modf))
-         (rtdata (xa-air-m4b-rt-data-for-live-tbl bclo-refs-f jit-syms uses-jit-p sstf udata bclo-tbl)))
-    (xa-dwarf-finish-elf modf sstf rtdata udata (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil))))
+         (rtdata (xa-air-m4b-rt-data-for-live-tbl bclo-refs-f jit-syms uses-jit-p sstf udata bclo-tbl))
+         (note-desc (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil)))
+    (if (and tv-p (null (xa-cmod-xcmdbg modf)))
+      (let ((parts (xa-stream-finish-elf-parts sstf rtdata udata 0 note-desc)))
+        (vec 'tv-x64-res (xa-chunks-to-bytes (cdr (at parts 0))) hmod lmod (nth 2 ipr3) fn-lbl-map modf top-fn
+          (nth 3 ipr3) parts rtdata udata s2 bclo-refs-f jit-syms sstf (xa-cmod-o2-p cmod0)))
+      (xa-dwarf-finish-elf modf sstf rtdata udata note-desc))))
 ;; Emit checked functions and top-level initialization in the same order as the stock ELF path.
 ;; Compile user AIR-L functions with the verified single-threaded IR pipeline, returning `(list modf sstf user-irs pre-init)`.
 (def- xa-air-m4b-stage3-verified-irs (funcs fn-lbl-map data-map cmod top-fn sst)
