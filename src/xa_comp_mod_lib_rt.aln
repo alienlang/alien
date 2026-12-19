@@ -1041,16 +1041,23 @@
         (xa-lrt-x64-exts-data (cdr insts) def-m (put seen lbl t) (cons lbl acc-rev))
         (xa-lrt-x64-exts-data (cdr insts) def-m seen acc-rev)))))
 
-;; Scan x86-64 `ncode` for `jcc`/`jcc-s`/`jmp-s` targeting undefined external labels, rewriting them to 5-byte local
-;; cold thunks `(label .Lext_jcc_<lbl>) (jmp <lbl>)` so `x64-plt32` resolves them cleanly across `.o` files.
-(def- xa-lrt-x64-fix-ext-jcc (insts def-m seen acc thunks)
-  (if (null insts) (if (null thunks) (reverse acc) (xa-append-fast (reverse acc) (reverse thunks))) (let* ((ins (car insts))
-           (op (if (pairp ins) (car ins) -1)) (lbl (cond ((or (fx= op 5) (fx= op 6)) (nth 2 ins)) ((fx= op 8) (nth 1 ins)) (t nil))))
-      (if (and (stringp lbl) (null (get def-m lbl))) (let* ((tlbl (cat ".Lext_jcc_" lbl))
-               (nins (if (fx= op 8) (list 7 lbl) (list 5 (nth 1 ins) tlbl))) (add-p (and (not (fx= op 8)) (null (get seen lbl))))
-               (seen1 (if add-p (put seen lbl t) seen)) (th1 (if add-p (cons (list 7 lbl) (cons (list 0 tlbl) thunks)) thunks)))
-          (xa-lrt-x64-fix-ext-jcc (cdr insts) def-m seen1 (cons nins acc) th1))
-        (xa-lrt-x64-fix-ext-jcc (cdr insts) def-m seen (cons ins acc) thunks)))))
+;; Rewrite x86-64 conditional branches (ops `5`/`6`) targeting undefined external labels through cold thunks
+;; `(label .Lext_jcc_<lbl>) (jmp <lbl>)` and widen short `jmp` (op `8`) to near `jmp` (op `7`) so `x64-plt32`
+;; resolves them cleanly across `.o` files; returns `(acc seen thunks)`.
+(def- xa-lrt-x64-fix-ext-jcc-split (insts def-m seen acc thunks)
+  (if (null insts)
+    (list (reverse acc) seen thunks)
+    (let* ((ins (car insts))
+           (op (if (pairp ins) (car ins) -1))
+           (lbl (cond ((or (fx= op 5) (fx= op 6)) (nth 2 ins)) ((fx= op 8) (nth 1 ins)) (t nil))))
+      (if (and (stringp lbl) (null (get def-m lbl)))
+        (let* ((tlbl (cat ".Lext_jcc_" lbl))
+               (nins (if (fx= op 8) (list 7 lbl) (list 5 (nth 1 ins) tlbl)))
+               (add-p (and (not (fx= op 8)) (null (get seen lbl))))
+               (seen1 (if add-p (put seen lbl t) seen))
+               (th1 (if add-p (cons (list 7 lbl) (cons (list 0 tlbl) thunks)) thunks)))
+          (xa-lrt-x64-fix-ext-jcc-split (cdr insts) def-m seen1 (cons nins acc) th1))
+        (xa-lrt-x64-fix-ext-jcc-split (cdr insts) def-m seen (cons ins acc) thunks)))))
 
 ;; Reject user `extern-c` C symbols in the reserved `rt_*` namespace under `--lib-shared-rt`
 ;; so a host call cannot bind to an incompatible hidden runtime routine in `alien_rt.o`.
@@ -1113,33 +1120,82 @@
 (def- xa-lrt-mark-tramp-ir (exp-ir a64-p otel-sym)
   (xa-lrt-mark-tramp-loop exp-ir a64-p otel-sym nil 0 nil))
 
+;; Collect all label definitions across a list of IR lists (normalizing on demand) into `m`.
+(def- xa-lrt-x64-irs-defs (irs m)
+  (if (null irs)
+    m
+    (xa-lrt-x64-irs-defs (cdr irs) (xa-obj-x64-collect-defs (xa-norm-insts (car irs)) m))))
+
+;; Normalize and rewrite external conditional branches across a list of user IR lists, threading shared thunk state.
+(def- xa-lrt-x64-fix-ext-jcc-irs (irs def-m seen thunks acc)
+  (if (null irs)
+    (list (reverse acc) seen thunks)
+    (let ((r (xa-lrt-x64-fix-ext-jcc-split (xa-norm-insts (car irs)) def-m seen nil thunks)))
+      (xa-lrt-x64-fix-ext-jcc-irs (cdr irs) def-m (nth 1 r) (nth 2 r) (cons (nth 0 r) acc)))))
+
 ;; Emit an x86-64 `--lib-shared-rt` module `.o` (ZERO `rt_*` definitions; all `rt_*` references remain undefined).
 (def- xa-lrt-emit-x64-shared-mod (cmod0 lmod1 top-fn lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir cb-ir kept-fns kept-flbls eb-p) (!fs-ro !try)
-  (if (pairp cbs) (error "Target error: --lib-shared-rt does not yet support ffi-callback")
+  (if (pairp cbs)
+    (error "Target error: --lib-shared-rt does not yet support ffi-callback")
     (let* ((tc-r15-p (and (not (null tgt-desc)) (xa-tgt-tc-r15-p tgt-desc)))
-         (otel-sym (xa-lrt-otel-abi-sym (xa-cmod-otel-p cmod0)))
-         (ipr (xa-obj-x64-init-program-ir-opts cmod2 top-fn tc-r15-p)) (modf (car ipr))
-         (init-ir (xa-lrt-strip-freeze-ir (cdr ipr) nil nil)) (entry-ir (xa-lrt-x64-shared-mod-entry lib-pfx eb-p tgt-desc otel-sym))
-         (exp-mk (xa-lrt-mark-tramp-ir exp-ir nil otel-sym)) (code-all (xa-obj-flatten-irs-rev
-                     (list entry-ir (car exp-mk) cb-ir (xa-obj-flatten-irs-rev u-irs nil) init-ir) nil))
-         (ncode0 (xa-norm-insts code-all)) (code-def0 (xa-obj-x64-collect-defs ncode0 (map)))
-         (ncode (xa-lrt-x64-fix-ext-jcc ncode0 code-def0 (map) nil nil)) (code-refs (xa-obj-x64-collect-ref-lbls ncode (map)))
-         (udata0 (xa-build-user-data-shaken-fns-opts modf code-refs kept-fns kept-flbls (xa-obj-keep-btbl-p t lmod1 cmod0 tgt-desc)))
-         (ndata (xa-norm-insts (xa-append-fast udata0 (xa-lrt-x64-mod-desc-data)))) (exp-csyms (xa-obj-export-c-syms exps nil))
-         (gdefs (xa-append-fast (xa-obj-life-names-opt lib-pfx eb-p) exp-csyms))
-         (_rtdef (xa-lrt-reject-user-rt-defs gdefs t (xa-obj-allowed-exts-td nil tgt-desc))) (_rtext (xa-lrt-reject-user-rt-exts exts))
-         (watch (xa-obj-x64-str-set gdefs (map)))
-         (_dup (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map))))
-         (def-m (->> (put (map) "xa_bss_base" t)
-                  (xa-obj-x64-collect-defs ncode) (xa-obj-x64-collect-defs ndata))) (_xcol (xa-obj-check-extern-collisions exts def-m))
-         (ext-syms0 (xa-lrt-x64-collect-all-exts ncode ndata def-m))
-         (ext-syms (if (and (fx> (cdr exp-mk) 0) (not (has def-m "rt_lib_export_eh_personality")))
-                     (cons "rt_lib_export_eh_personality" ext-syms0) ext-syms0))
-         (allowed (xa-lrt-add-known-rt-syms tgt-desc (xa-obj-allowed-exts-td exts tgt-desc)))
-         (_xchk (xa-obj-check-exts ext-syms allowed)) (bopts (list (cons 'lib-p t) (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
-                      (cons 'rt-bss-labels nil) (cons 'tc-r15 tc-r15-p) (cons 'win64 nil) (cons 'target tgt-desc)))
-         (bundle (xa-obj-mark-ro-ok (xa-obj-leaf-attach (xa-emit-x64-obj-bundle-opts ncode ndata 0 gdefs ext-syms bopts)
-                   ncode "x86-64" exp-csyms)))) (xa-obj-emit-elf-with-dbg bundle modf tgt-desc))))
+           (stream-u (not tc-r15-p))
+           (otel-sym (xa-lrt-otel-abi-sym (xa-cmod-otel-p cmod0)))
+           (ipr (xa-obj-x64-init-program-ir-opts cmod2 top-fn tc-r15-p))
+           (modf (car ipr))
+           (init-ir (xa-lrt-strip-freeze-ir (cdr ipr) nil nil))
+           (entry-ir (xa-lrt-x64-shared-mod-entry lib-pfx eb-p tgt-desc otel-sym))
+           (exp-mk (xa-lrt-mark-tramp-ir exp-ir nil otel-sym))
+           (exp-sp (if stream-u (xa-obj-x64-split-cz-exp (car exp-mk)) (cons (car exp-mk) nil)))
+           (exp-nc (car exp-sp))
+           (cz-irs (cdr exp-sp))
+           (u-raw (if stream-u (xa-append-fast u-irs cz-irs) nil))
+           (code-all (xa-obj-flatten-irs-rev
+                       (list entry-ir exp-nc cb-ir (if stream-u nil (xa-obj-flatten-irs-rev u-irs nil)) init-ir)
+                       nil))
+           (ncode0 (xa-norm-insts code-all))
+           (code-def0 (xa-lrt-x64-irs-defs u-raw (xa-obj-x64-collect-defs ncode0 (map))))
+           (fx0 (xa-lrt-x64-fix-ext-jcc-split ncode0 code-def0 (map) nil nil))
+           (fxu (if stream-u
+                  (xa-lrt-x64-fix-ext-jcc-irs u-raw code-def0 (nth 1 fx0) (nth 2 fx0) nil)
+                  (list nil (nth 1 fx0) (nth 2 fx0))))
+           (ncode (if (null (nth 2 fxu)) (nth 0 fx0) (xa-append-fast (nth 0 fx0) (reverse (nth 2 fxu)))))
+           (u-fixed (nth 0 fxu))
+           (u-res (if (null u-fixed) (list 0 nil nil) (xa-obj-x64-stream-user-irs u-fixed nil 0 nil nil)))
+           (u-pos (nth 0 u-res))
+           (u-sdefs (nth 1 u-res))
+           (u-cacc (nth 2 u-res))
+           (u-align (if (fx> u-pos 0) (xa-obj-x64-align-mask-irs u-fixed 15) 0))
+           (code-refs (xa-obj-x64-collect-ref-lbls ncode (xa-obj-x64-cacc-ref-lbls u-cacc (map))))
+           (udata0 (xa-build-user-data-shaken-fns-opts modf code-refs kept-fns kept-flbls (xa-obj-keep-btbl-p t lmod1 cmod0 tgt-desc)))
+           (ndata (xa-norm-insts (xa-append-fast udata0 (xa-lrt-x64-mod-desc-data))))
+           (exp-csyms (xa-obj-export-c-syms exps nil))
+           (gdefs (xa-append-fast (xa-obj-life-names-opt lib-pfx eb-p) exp-csyms))
+           (_rtdef (xa-lrt-reject-user-rt-defs gdefs t (xa-obj-allowed-exts-td nil tgt-desc)))
+           (_rtext (xa-lrt-reject-user-rt-exts exts))
+           (watch (xa-obj-x64-str-set gdefs (map)))
+           (_dup (xa-obj-x64-sdefs-check-dup u-sdefs watch
+                   (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map)))))
+           (def-m (->> (put (map) "xa_bss_base" t)
+                    (xa-obj-x64-collect-defs ncode)
+                    (xa-obj-x64-collect-defs ndata)
+                    (xa-air-opt-sb-add-ps u-sdefs)))
+           (_xcol (xa-obj-check-extern-collisions exts def-m))
+           (ext-syms0a (xa-lrt-x64-collect-all-exts ncode ndata def-m))
+           (ext-syms0 (xa-append-fast ext-syms0a
+                        (xa-obj-x64-cacc-collect-exts (reverse u-cacc) def-m
+                          (xa-obj-x64-str-set ext-syms0a (map)) nil)))
+           (ext-syms (if (and (fx> (cdr exp-mk) 0) (not (has def-m "rt_lib_export_eh_personality")))
+                       (cons "rt_lib_export_eh_personality" ext-syms0) ext-syms0))
+           (allowed (xa-lrt-add-known-rt-syms tgt-desc (xa-obj-allowed-exts-td exts tgt-desc)))
+           (_xchk (xa-obj-check-exts ext-syms allowed))
+           (bopts (list (cons 'lib-p t) (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
+                        (cons 'rt-bss-labels nil) (cons 'tc-r15 tc-r15-p) (cons 'win64 nil) (cons 'target tgt-desc)))
+           (raw-b (if stream-u
+                    (xa-obj-x64-emit-bundle-with-streams ncode ndata 0 gdefs ext-syms bopts
+                      u-pos u-align u-sdefs u-cacc 0 nil nil)
+                    (xa-emit-x64-obj-bundle-opts ncode ndata 0 gdefs ext-syms bopts)))
+           (bundle (xa-obj-mark-ro-ok (xa-obj-leaf-attach raw-b ncode "x86-64" exp-csyms))))
+      (xa-obj-emit-elf-with-dbg bundle modf tgt-desc))))
 
 ;; Emit AArch64 80-byte local `xa_lib_mod_desc` descriptor in `.data`.
 (def- xa-lrt-a64-mod-desc-data ()

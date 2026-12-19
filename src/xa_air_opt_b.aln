@@ -2629,7 +2629,8 @@
                 (ss
                   (cond
                     ((not (null ss0)) ss0)
-                    ((and (pairp sc) (fx> (car sc) 0) (>= (xa-air-v-op-arg1 (nth 1 args)) 65536))
+                    ((and (pairp sc) (fx> (car sc) 0) (fx= (cdr sc) (xa-air-opt-sf-uses uses-m d0))
+                          (>= (xa-air-v-op-arg1 (nth 1 args)) 65536))
                      (cons (nth 0 args) 3))
                     (t nil))))
            (if (null ss)

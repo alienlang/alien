@@ -1968,8 +1968,9 @@
 ;;; Extended x86-64 User-Mode Streaming Fusions (SIB/s32/test cmp-mi, movl-mi, orl-rm)
 ;;; ============================================================================
 
-;; True when streaming fusion mode `mode` denotes user ELF code (`'user` or single-value `'user1`).
-(def xa-stream-user-mode-p (mode) (or (eq mode 'user) (eq mode 'user1)))
+;; True when streaming fusion mode `mode` denotes user code (`'user`, `'user1`, `'user-obj`, or `'user1-obj`).
+(def xa-stream-user-mode-p (mode)
+  (or (eq mode 'user) (eq mode 'user1) (eq mode 'user-obj) (eq mode 'user1-obj)))
 
 ;; True when branch condition `cc` is valid for flag-narrowing class `kind` (`1`=u/eq, `2`=s/eq, `3`=eq-only).
 (def- xa-stream-cc-k-p (cc kind)
