@@ -371509,7 +371509,9 @@ BJ U2 ^ !BJ0 xA8w
                  (xa-strict-check-body-loop rem st0 fn))
                 ((and (equal hn "__xa_uniq") (pairp (cdr args)) (pairp (cdr (cdr args)))
                       (pairp (nth 2 args)) (equal (car (nth 2 args)) 'quote) (pairp (cdr (nth 2 args))))
-                 (let ((_ok (xa-strict-check-raw-type-loop (list (nth 1 (nth 2 args))) st0 fn "let binding")))
+                 (let ((_ok (if (or (eq (car args) '__xa_oattrs) (eq (car args) '__xa_okv))
+                              t
+                              (xa-strict-check-raw-type-loop (list (nth 1 (nth 2 args))) st0 fn "let binding"))))
                    (xa-strict-check-body-loop (cons (nth 1 args) rem) st0 fn)))
                 ((and (equal hn "lambda") (pairp args))
                  (let* ((lh (xa-parse-lambda-hdr args))

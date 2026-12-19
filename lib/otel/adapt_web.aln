@@ -12,17 +12,37 @@
   (import otel.context :as oct)
   (import web.types :as wt)
 
-  ;; Return header value from req or empty string when absent.
-  (def- req-hdr-or ((req wt/WebReq) (name str)) -> str
-    (let ((v (wt/req-header-get req name)))
-      (if (null v) "" v)))
+  ;; Join non-empty repeated RFC 9110 list-syntax header values with "," in O(n) via !strbuf,
+  ;; skipping empty or OWS-only values per RFC 9110 Section 5.6.1 so empty duplicate headers never wipe baggage.
+  (def- join-hdr-csv ((xs (list str)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let ((v (wt/trim-ows (car xs))))
+        (if (fx= (len v) 0)
+          (join-hdr-csv (cdr xs) first sb)
+          (let* (((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+                 ((sb2 !strbuf) (strbuf-push-str! sb1 v)))
+            (join-hdr-csv (cdr xs) nil sb2))))))
+
+  ;; Return singleton traceparent value, rejecting duplicate traceparent headers per W3C Trace Context 3.2.2.
+  (def- req-singleton-tp ((req wt/WebReq)) -> str
+    (let ((vs (wt/req-headers-all req "traceparent")))
+      (if (and (not (null vs)) (null (cdr vs))) (car vs) "")))
+
+  ;; Return comma-joined header value for RFC 9110 list headers (tracestate, baggage) or "" when absent.
+  (def- req-csv-hdr ((req wt/WebReq) (name str)) -> str
+    (let ((vs (wt/req-headers-all req name)))
+      (cond
+        ((null vs) "")
+        ((null (cdr vs)) (car vs))
+        (t (join-hdr-csv vs t (strbuf-new 64))))))
 
   ;; Extract and normalize W3C (traceparent, tracestate) and baggage INDEPENDENTLY from an AlienWeb WebReq.
   ;; Malformed baggage degrades only baggage to "" while preserving valid traceparent/tracestate, and vice versa.
   (def otel-web-extract-bundle ((req wt/WebReq)) -> oct/OtelPropBundle
-    (let* ((tp (req-hdr-or req "traceparent"))
-           (ts (req-hdr-or req "tracestate"))
-           (bag (req-hdr-or req "baggage"))
+    (let* ((tp (req-singleton-tp req))
+           (ts (req-csv-hdr req "tracestate"))
+           (bag (req-csv-hdr req "baggage"))
            (trace-b
              (match (oct/otel-bundle-parse tp ts "" t)
                ((res/Ok b) b)
@@ -87,7 +107,14 @@
        (let ((r1 (wt/resp-with-header resp "traceparent" tp)))
          (if (fx> (len ts) 0) (wt/resp-with-header r1 "tracestate" ts) r1)))))
 
+  ;; True iff m is one of the 9 standard RFC 9110 / RFC 5789 HTTP methods (OTel HTTP SemConv low-cardinality set).
+  (def- known-http-method-p ((m str)) -> bool
+    (or (equal m "GET") (equal m "HEAD") (equal m "POST") (equal m "PUT") (equal m "DELETE")
+        (equal m "CONNECT") (equal m "OPTIONS") (equal m "TRACE") (equal m "PATCH")))
+
   ;; Execute an AlienWeb handler inside an extracted W3C context and SERVER span (SpanKind = 2) with HTTP attrs.
+  ;; Uses low-cardinality span name ("<METHOD> <route>" or "<METHOD>") and maps unknown HTTP methods to
+  ;; span prefix "HTTP" with http.request.method="_OTHER" and http.request.method_original per OTel SemConv.
   (def (otel-web-handle !e) ((route-name str) (req wt/WebReq) (env wt/ReqEnv)
                              (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)))
                             -> wt/WebResp (!trace !e)
@@ -96,12 +123,18 @@
            (in-ts (oct/otelpropbundle-tracestate b))
            (in-bag (oct/otelpropbundle-baggage b))
            (method (wt/webreq-method req))
+           (known (known-http-method-p method))
+           (norm-m (if known method "_OTHER"))
+           (span-m (if known method "HTTP"))
            (path (wt/webreq-path req))
-           (sname (if (fx> (len route-name) 0) (cat method " " route-name) (cat method " " path))))
+           (has-route (fx> (len route-name) 0))
+           (sname (if has-route (cat span-m " " route-name) span-m))
+           (base-attrs (list (otel-kv-str "http.request.method" norm-m)
+                             (otel-kv-str "url.path" path)))
+           (m-attrs (if known base-attrs (cons (otel-kv-str "http.request.method_original" method) base-attrs)))
+           (attrs (if has-route (cons (otel-kv-str "http.route" route-name) m-attrs) m-attrs)))
       (otel-with-ctx in-ctx in-ts in-bag
-        (with-span-kind 2 sname
-          (list (otel-kv-str "http.request.method" method)
-                (otel-kv-str "url.path" path))
+        (with-span-kind 2 sname attrs
           (let* ((resp (funcall handler req env))
                  (st (wt/webresp-status resp)))
             (trace-attr (otel-kv-i64 "http.response.status_code" st))
