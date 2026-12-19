@@ -313,7 +313,7 @@ Reproduce the full CPU/GPU benchmark comparison directly via the pure Alien runn
 
 - **GPU Serving, Training & Ecosystem Highlights:**
   - **4xB300 Blackwell & 2xH100 Hopper:** **1.95x-2.04x** TP4 70B (`3,191 tok/s`), **1.37x** TP4 405B, **1.15x-1.29x** 2xH100 TP2 (`1,682 tok/s` FP8), and **1.54x** 8xA100 70B TP8 (full 1,380-kernel A100/H100/B300 breakdown in **[`ML-INTERNALS.md`](ML-INTERNALS.md#nvidia-a100-gpu-stack-1380-0-spill-ptx-kernels)**).
-  - **Dedicated Pure-OSS Serving & Decoding:** **[`AlienServe`](ALIEN-SERVE.md)** (`17/18` highest throughput vs `vLLM` / `SGLang`, `2.3 MB` single binary), **[`AlienEmbed`](ALIEN-EMBED.md)** (`1.19x-4.89x` over `vLLM` / PyTorch at `3.9x-43x` less HBM), and **[`AlienFSM`](ALIEN-FSM.md)** (`3.5x-187x` faster mask fill than `xgrammar` / `llguidance`).
+  - **Dedicated Pure-OSS Serving & Decoding:** **[`AlienServe`](ALIEN-SERVE.md)** (`24/24` core & AWQ W4A16 workloads at or above parity vs `vLLM` / `SGLang`: `18` wins, `6` within `+/-1%`, `0` below; `3.5 MiB` single binary, Hopper WGMMA `477.5 TFLOPS`), **[`AlienEmbed`](ALIEN-EMBED.md)** (`1.19x-4.89x` over `vLLM` / PyTorch at `3.9x-43x` less HBM), and **[`AlienFSM`](ALIEN-FSM.md)** (`0.151-0.220 us` native fill, `6.7x-247x` faster than `xgrammar` / `llguidance`, up to `1.30x` C++20).
 
 
 ---
