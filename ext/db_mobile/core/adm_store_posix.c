@@ -2833,6 +2833,52 @@ AdmStatus adm_store_handle_read_file(AdmStoreHandle *h, const char *fname, uint6
     return ADM_OK;
 }
 
+/* Single-open bounded read for small immutable/read-only open files: 1 openat + 1 fstat + 1 pread + close,
+ * skipping redundant fstatat and LRU cache insertion. If file size > cap (but <= max_bytes), sets *out_size
+ * and returns ADM_ERR_CAPACITY_EXCEEDED so caller falls back to full heap/chunked load with exact size known. */
+AdmStatus adm_store_handle_read_small_ro(AdmStoreHandle *h, const char *fname, uint64_t max_bytes,
+                                         uint8_t *buf, size_t cap, uint64_t *out_size, size_t *out_read) {
+    if (h == NULL || h->ed_fd < 0 || fname == NULL || !adm_engine_file_name_valid(fname) ||
+        (buf == NULL && cap > 0u) || out_size == NULL || out_read == NULL) {
+        return ADM_ERR_BAD_ARG;
+    }
+    *out_size = 0u;
+    *out_read = 0u;
+    if (h->store != NULL && h->store->faults.fail_op != ADM_FAULT_NONE) {
+        return ADM_ERR_BUSY;
+    }
+    int fd = openat(h->ed_fd, fname, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ENOENT) return ADM_ERR_NOT_FOUND;
+        if (errno == ELOOP || errno == ENXIO || errno == EISDIR) return ADM_ERR_CORRUPT;
+        return ADM_ERR_IO;
+    }
+    struct stat st;
+    if (fstat(fd, &st) < 0) {
+        close(fd);
+        return ADM_ERR_IO;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > max_bytes) {
+        close(fd);
+        return ADM_ERR_CORRUPT;
+    }
+    uint64_t fsz = (uint64_t)st.st_size;
+    *out_size = fsz;
+    if (fsz > (uint64_t)cap) {
+        close(fd);
+        return ADM_ERR_CAPACITY_EXCEEDED;
+    }
+    if (fsz > 0u) {
+        int rerr = 0;
+        if (pread_all(fd, buf, (size_t)fsz, 0u, out_read, &rerr) < 0) {
+            close(fd);
+            return ADM_ERR_IO;
+        }
+    }
+    close(fd);
+    return ADM_OK;
+}
+
 #ifdef ADM_ENABLE_TEST_HOOKS
 static _Atomic uint64_t g_adm_madv_normal_calls = 0u;
 static _Atomic uint64_t g_adm_madv_random_calls = 0u;
