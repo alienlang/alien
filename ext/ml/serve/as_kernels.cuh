@@ -1,7 +1,7 @@
 #ifndef AS_KERNELS_CUH
 #define AS_KERNELS_CUH
 
-#ifndef AS_HOST_SAMPLE_EMUL_ONLY
+#if !defined(AS_HOST_SAMPLE_EMUL_ONLY) && !defined(AS_HOST_AWQ_EMUL_ONLY)
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -9,7 +9,7 @@
 #include <stdint.h>
 #include <math.h>
 #include "alien_serve_cuda.h"
-#ifndef AS_HOST_SAMPLE_EMUL_ONLY
+#if !defined(AS_HOST_SAMPLE_EMUL_ONLY) && !defined(AS_HOST_AWQ_EMUL_ONLY)
 #include "as_fsm.h"
 #endif
 
@@ -28,14 +28,16 @@
 #define AS_DECODE_SPLITS   32
 #define AS_GEMV_MAX_SPLITK 16
 
+#ifndef AS_HOST_AWQ_EMUL_ONLY
 static __device__ __forceinline__ float warp_reduce_sum(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1)
         v += __shfl_xor_sync(0xffffffffu, v, off);
     return v;
 }
+#endif
 
-#ifndef AS_HOST_SAMPLE_EMUL_ONLY
+#if !defined(AS_HOST_SAMPLE_EMUL_ONLY) && !defined(AS_HOST_AWQ_EMUL_ONLY)
 static __device__ __forceinline__ float halfwarp_reduce_sum(float v, unsigned mask) {
     #pragma unroll
     for (int off = 8; off > 0; off >>= 1)
@@ -579,7 +581,9 @@ __global__ void k_splitk_reduce_m1(
     for (int sk = 0; sk < split_k; ++sk) s += partial[(size_t)sk * N + n];
     out[n] = __float2bfloat16(s);
 }
+#endif /* !AS_HOST_SAMPLE_EMUL_ONLY && !AS_HOST_AWQ_EMUL_ONLY */
 
+#ifndef AS_HOST_SAMPLE_EMUL_ONLY
 /* ----------------------------------------------------------------------------
  * 6. AutoAWQ W4A16 Repacking & Coalesced Outer-Dequant GEMV / Marlin-style MMA
  *    Exact AutoAWQ FP16 scale + integer zero-point math:
@@ -597,8 +601,8 @@ __global__ void k_awq_repack(
     int32_t K
 ) {
     static constexpr int shifts[8] = {0, 16, 4, 20, 8, 24, 12, 28};
-    int n = blockIdx.y;
-    int kw = blockIdx.x * blockDim.x + threadIdx.x;
+    int n = blockIdx.x;
+    int kw = blockIdx.y * blockDim.x + threadIdx.x;
     int K8 = K >> 3;
     int N8 = N >> 3;
     if (n >= N || kw >= K8) return;
@@ -625,6 +629,7 @@ __global__ void k_awq_repack(
     }
 }
 
+#ifndef AS_HOST_AWQ_EMUL_ONLY
 static __device__ __forceinline__ void mma_m16n8k16_f16(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -636,11 +641,16 @@ static __device__ __forceinline__ void mma_m16n8k16_f16(
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+#endif
 
 static __device__ __forceinline__ uint32_t awq_lop3_h2(uint32_t w_shifted) {
+#ifdef AS_HOST_AWQ_EMUL_ONLY
+    return (w_shifted & 0x000f000fu) | 0x64006400u;
+#else
     uint32_t h_bits;
     asm volatile("lop3.b32 %0, %1, 0x000f000f, 0x64006400, 0xea;" : "=r"(h_bits) : "r"(w_shifted));
     return h_bits;
+#endif
 }
 
 static __device__ __forceinline__ uint32_t awq_dequant_f16x2(uint32_t w_shifted, __half2 neg_1024_z, __half2 sc_h2) {
@@ -650,6 +660,7 @@ static __device__ __forceinline__ uint32_t awq_dequant_f16x2(uint32_t w_shifted,
     return *reinterpret_cast<const uint32_t*>(&res);
 }
 
+#ifndef AS_HOST_AWQ_EMUL_ONLY
 static __device__ __forceinline__ void cp_async_16_cg(void* smem_ptr, const void* glob_ptr) {
     uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
@@ -685,6 +696,7 @@ __global__ void k_bf16_to_f16_vec(__half* __restrict__ dst, const __nv_bfloat16*
             dst[j] = __float2half(__bfloat162float(src[j]));
     }
 }
+#endif /* !AS_HOST_AWQ_EMUL_ONLY */
 
 /* Marlin-Class Pre-Shuffled 128-bit uint4 + Packed Scale/Zero Builder (load-time once!) */
 __global__ void k_awq_build_marlin(
@@ -696,8 +708,8 @@ __global__ void k_awq_build_marlin(
     const uint8_t* __restrict__ zeros_row,
     int32_t N, int32_t K
 ) {
-    int n = blockIdx.y;
-    int k32 = blockIdx.x * blockDim.x + threadIdx.x;
+    int n = blockIdx.x;
+    int k32 = blockIdx.y * blockDim.x + threadIdx.x;
     int K32 = K >> 5;
     int K8  = K >> 3;
     if (n >= N || k32 >= K32) return;
@@ -729,6 +741,7 @@ __global__ void k_awq_build_marlin(
     }
 }
 
+#ifndef AS_HOST_AWQ_EMUL_ONLY
 /* Marlin-Class V4 W4A16 Ampere FP16 Tensor-Core GEMM (M=2..192, 0 spills, 4-stage cp.async, ldmatrix.x4, 1 barrier/tile!) */
 template <int M_TILES>
 __global__ void k_awq_marlin_v4(
@@ -1330,6 +1343,7 @@ __global__ void k_awq_w4a16_gemv_direct(
         }
     }
 }
+#endif /* !AS_HOST_AWQ_EMUL_ONLY */
 
 __global__ void k_awq_dequant_to_bf16(
     __nv_bfloat16* __restrict__ dst,
@@ -1338,8 +1352,8 @@ __global__ void k_awq_dequant_to_bf16(
     int32_t N,
     int32_t K
 ) {
-    int n = blockIdx.y;
-    int kw = blockIdx.x * blockDim.x + threadIdx.x;
+    int n = blockIdx.x;
+    int kw = blockIdx.y * blockDim.x + threadIdx.x;
     int K8 = K >> 3;
     if (n >= N || kw >= K8) return;
 
@@ -1377,8 +1391,8 @@ __global__ void k_awq_dequant_to_fp32(
     int32_t N,
     int32_t K
 ) {
-    int n = blockIdx.y;
-    int kw = blockIdx.x * blockDim.x + threadIdx.x;
+    int n = blockIdx.x;
+    int kw = blockIdx.y * blockDim.x + threadIdx.x;
     int K8 = K >> 3;
     if (n >= N || kw >= K8) return;
 
@@ -1394,6 +1408,7 @@ __global__ void k_awq_dequant_to_fp32(
     }
 }
 
+#ifndef AS_HOST_AWQ_EMUL_ONLY
 static __device__ __forceinline__ void ldmatrix_x4_trans(
     uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr
 ) {
@@ -2346,8 +2361,10 @@ __global__ void k_gather_final_rmsnorm(
         y_ptr[i] = yv;
     }
 }
+#endif /* !AS_HOST_AWQ_EMUL_ONLY */
 #endif /* !AS_HOST_SAMPLE_EMUL_ONLY */
 
+#ifndef AS_HOST_AWQ_EMUL_ONLY
 static __device__ __forceinline__ float philox_uniform(uint64_t seed, int32_t abs_pos) {
     uint32_t c0 = (uint32_t)abs_pos;
     uint32_t c1 = (uint32_t)(seed >> 32);
@@ -2947,5 +2964,6 @@ __global__ void k_spec_verify_accept(
         d_spec_out[0] = K + 1;
     }
 }
+#endif /* !AS_HOST_AWQ_EMUL_ONLY */
 
 #endif /* AS_KERNELS_CUH */
