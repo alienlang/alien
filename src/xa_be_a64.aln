@@ -251,13 +251,19 @@
   (if (eq arr 's2)
     (error "Invalid AArch64 NEON across-lanes arrangement s2")
     (xa-be-a64-v-arr-bits arr nil)))
-;; Encode a NEON shift-by-immediate (USHR/USRA): immh:immb = 2*esize - shift for a shift of 1..esize bits; only
-;; the Q bit of the arrangement is used (immh carries the element size).
+;; Encode a NEON immediate right-shift word (`USHR`/`USRA`/`SSHR`): immh:immb = 2*esize - shift for shift 1..esize,
+;; using only the Q bit of the arrangement (immh carries the element size).
 (def- xa-be-a64-v-shr-word (base arr rd rn sh)
   (let* ((eb (xa-be-a64-v-arr-ebits arr))
          (s (xa-be-a64-chk-s sh 1 eb "NEON shift"))
          (qbit (fxand (xa-be-a64-v-arr-bits arr t) 1073741824)))
     (xa-be-a64-dproc2-word (fxor (fxor base qbit) (fxshl (fx- (fx* 2 eb) s) 16)) rd rn 0)))
+;; Encode a NEON immediate left-shift word (`SHL Vd.<T>, Vn.<T>, #sh`, `0 <= sh < ebits`).
+(def- xa-be-a64-v-shl-word (arr rd rn sh)
+  (let* ((eb (xa-be-a64-v-arr-ebits arr))
+         (s (xa-be-a64-chk-s sh 0 (fx- eb 1) "NEON shl"))
+         (qbit (fxand (xa-be-a64-v-arr-bits arr t) 1073741824)))
+    (xa-be-a64-dproc2-word (fxor (fxor 251679744 qbit) (fxshl (fx+ eb s) 16)) rd rn 0)))
 ;; imm5 field of a NEON element copy (DUP/UMOV/SMOV): index << (log2(bytes) + 1) | 1 << log2(bytes), the index
 ;; ranging over one 128-bit register.
 (def- xa-be-a64-v-imm5 (ebits idx)
@@ -693,6 +699,9 @@
     (v-mla (xa-be-a64-dproc2-word (fxor 237016064 (xa-be-a64-v-arr-bits a1 nil)) a2 a3 a4))
     (v-smin (xa-be-a64-dproc2-word (fxor 237005824 (xa-be-a64-v-arr-bits a1 nil)) a2 a3 a4))
     (v-smax (xa-be-a64-dproc2-word (fxor 237003776 (xa-be-a64-v-arr-bits a1 nil)) a2 a3 a4))
+    (v-umin (xa-be-a64-dproc2-word (fxor 773876736 (xa-be-a64-v-arr-bits a1 nil)) a2 a3 a4))
+    (v-umax (xa-be-a64-dproc2-word (fxor 773874688 (xa-be-a64-v-arr-bits a1 nil)) a2 a3 a4))
+    (v-uabd (xa-be-a64-dproc2-word (fxor 773878784 (xa-be-a64-v-arr-bits a1 nil)) a2 a3 a4))
     (v-cmeq (xa-be-a64-dproc2-word (fxor 773884928 (xa-be-a64-v-arr-bits a1 t)) a2 a3 a4))
     (v-fadd (xa-be-a64-dproc2-word (fxor 237032448 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
     (v-fsub (xa-be-a64-dproc2-word (fxor 245421056 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
@@ -756,8 +765,11 @@
     ;; (v-smov-b xd vn idx) ...: lane moves sign-extended to 64 bits.
     (v-smov-b (xa-be-a64-v-copy-word 1308634112 8 a1 a2 a3)) (v-smov-h (xa-be-a64-v-copy-word 1308634112 16 a1 a2 a3))
     (v-smov-s (xa-be-a64-v-copy-word 1308634112 32 a1 a2 a3))
-    ;; (v-movi0 vd): MOVI Vd.2D, #0.
+    ;; (v-movi0 vd): MOVI Vd.2D, #0; (v-movi-b16 vd imm8): MOVI Vd.16B, #imm8.
     (v-movi0 (xa-be-a64-u32 (fxor 1862329344 (xa-be-a64-chk-reg31 a1 "rd"))))
+    (v-movi-b16
+     (let ((im (xa-be-a64-chk-u a2 255 "movi imm8")))
+       (xa-be-a64-u32 (fxor 1325458432 (fxor (fxshl (fxshr im 5) 16) (fxor (fxshl (fxand im 31) 5) (xa-be-a64-chk-reg31 a1 "rd")))))))
     ;; (fmov-di dd imm8): FMOV Dd, #imm (scalar double, 8-bit VFP-expanded immediate).
     (fmov-di (xa-be-a64-u32 (fxor 509612032 (fxor (fxshl (xa-be-a64-chk-u a2 255 "fmov imm8") 13)
                                                   (xa-be-a64-chk-reg31 a1 "rd")))))
@@ -842,6 +854,11 @@
     (v-fcvtl-h (xa-be-a64-dproc2-word 237074432 a1 a2 0)) (v-fcvtl2-h (xa-be-a64-dproc2-word 1310816256 a1 a2 0))
     (v-fcvtn-h (xa-be-a64-dproc2-word 237070336 a1 a2 0)) (v-fcvtn2-h (xa-be-a64-dproc2-word 1310812160 a1 a2 0))
     (v-shll-s2 (xa-be-a64-dproc2-word 782317568 a1 a2 0)) (v-sshr (xa-be-a64-v-shr-word 251659264 a1 a2 a3 a4))
+    (v-shl (xa-be-a64-v-shl-word a1 a2 a3 a4))
+    (v-uaddlp-h8 (xa-be-a64-dproc2-word 1847601152 a1 a2 0))
+    (v-uaddlp-s4 (xa-be-a64-dproc2-word 1851795456 a1 a2 0))
+    (v-uaddlp-d2 (xa-be-a64-dproc2-word 1855989760 a1 a2 0))
+    (v-ins-b1-8 (xa-be-a64-dproc2-word 1845707776 a1 a2 0))
     (v-shl-d2 (xa-be-a64-dproc2-word (fxor 1329615872 (fxshl (xa-be-a64-chk-u a3 63 "shl imm") 16)) a1 a2 0))
     (v-shl-s2 (xa-be-a64-dproc2-word (fxor 253776896 (fxshl (xa-be-a64-chk-u a3 31 "shl imm") 16)) a1 a2 0))
     (raw-u32 a1)
@@ -2085,18 +2102,7 @@
           tst-bm tst-bm0 tst-r tst-r-lsl tst-r-lsr tst-r-asr
           cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far
           adr-str-x str-x stur-x str-w stur-w str-h stur-h str-b stur-b
-          str-rx str-rw str-rh str-rb str-d stur-d str-s stur-s str-q stur-q str-rd str-rs str-rq
-          stp-off stp-d-off stp-q-off stlr-x stlr-w stlr-h stlr-b
-          ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
-          fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d
-          fmov-dd fmov-dx scvtf-dx fmov-di
-          fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-sx fcvt-ds fcvt-sd fcvt-sh fcvt-hs
-          v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d
-          v-dup-s v-dup-d v-movi0 v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt
-          v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-rev32
-          v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
-          v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-sdot-s4
-          v-ushr v-usra v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt) nil)
+          str-rx str-rw str-rh str-rb stp-off stlr-x stlr-w stlr-h stlr-b) nil)
         ((ldp-off)
          (let ((r1 (nth 1 ins)) (r2 (nth 2 ins)))
            (or (equal r1 29) (equal r1 31) (equal r2 29) (equal r2 31))))
@@ -2104,6 +2110,17 @@
          (let ((r1 (nth 1 ins)) (r2 (nth 2 ins)) (b (nth 3 ins)))
            (or (equal r1 29) (equal r1 31) (equal r2 29) (equal r2 31) (equal b 29) (equal b 31))))
         ((stp-pre) (let ((b (nth 3 ins))) (or (equal b 29) (equal b 31))))
+        ((str-d stur-d str-s stur-s str-q stur-q str-rd str-rs str-rq stp-d-off stp-q-off
+          ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
+          fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d
+          fmov-dd fmov-dx scvtf-dx fmov-di
+          fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fmov-sx fcvt-ds fcvt-sd fcvt-sh fcvt-hs
+          v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d
+          v-dup-s v-dup-d v-movi0 v-movi-b16 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uabd v-cmeq v-cmgt
+          v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-rev32
+          v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1
+          v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4
+          v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt) nil)
         (else (let ((d (nth 1 ins))) (or (equal d 29) (equal d 31))))))))
 ;; Rewrite raw callee-saved `x23..x25` restore off `x29` to SP-relative `[sp, #sp_off]` (`0 <= sp_off <= 128`), else nil.
 (def- xa-be-a64-sprel-try-cs (ins frame-sz)

@@ -231,10 +231,8 @@
       t
       (error "AArch64 packed far NV branch encoding failed"))))
 
-;; LLVM-sourced (clang --target=aarch64-linux-gnu, objdump) words for the NEON forms of xa-be-a64-inst-word, covering
-;; every mnemonic, arrangement class, shift/lane limit and register extreme the lowering emits (the FDIV / FSQRT
-;; vector words come from the Arm ARM field layout, each checked against GNU objdump -m aarch64).
-(def xa-be-a64-neon-enc-table ()
+;; First half of LLVM-sourced NEON encoding words for `xa-be-a64-inst-word` (arithmetic, FP, crypto, widening).
+(def- xa-be-a64-neon-enc-table-a ()
   '(((v-add b8 0 1 2) 237143072)
     ((v-add b16 3 4 5) 1311081603)
     ((v-add h4 6 7 8) 241730790)
@@ -315,8 +313,11 @@
     ((v-smull2-h8 0 1 2) 1310900256)
     ((v-saddlp-s4 0 1) 1314924576)
     ((v-addp-s4 0 1 2) 1319287840)
-    ((v-sdot-s4 0 1 2) 1317180448)
-    ((v-ushr b8 0 1 1) 789513248)
+    ((v-sdot-s4 0 1 2) 1317180448)))
+
+;; Second half of LLVM-sourced NEON encoding words (shifts, reductions, lane moves, byte splats, umin/umax/uabd).
+(def- xa-be-a64-neon-enc-table-b ()
+  '(((v-ushr b8 0 1 1) 789513248)
     ((v-ushr b16 31 30 7) 1862862815)
     ((v-ushr h4 2 3 15) 789644386)
     ((v-ushr h8 4 5 16) 1863320740)
@@ -376,16 +377,36 @@
     ((ldr-rq 0 1 2 0) 1021470752)
     ((ldr-rq 3 4 5 1) 1021671555)
     ((str-rq 6 7 8 0) 1017669862)
-    ((str-rq 30 16 17 1) 1018264094)))
+    ((str-rq 30 16 17 1) 1018264094)
+    ((v-umin b16 3 1 2) 1847749667)
+    ((v-umax b16 3 1 2) 1847747619)
+    ((v-uabd b16 3 1 2) 1847751715)
+    ((v-uaddlp-h8 3 1) 1847601187)
+    ((v-uaddlp-s4 3 1) 1851795491)
+    ((v-uaddlp-d2 3 1) 1855989795)
+    ((v-shl s4 3 1 5) 1327846435)
+    ((v-shl d2 3 1 7) 1330074659)
+    ((v-sshr s4 3 1 5) 1329267747)
+    ((v-sshr d2 3 1 7) 1333330979)
+    ((v-ushr d2 3 1 7) 1870201891)
+    ((v-ins-b1-8 31 31) 1845708799)
+    ((v-movi-b16 3 42) 1325524291)
+    ((v-movi-b16 3 255) 1325918179)))
+
+;; Combined LLVM-sourced NEON encoding table for `xa-be-a64-inst-word` (split into `-a`/`-b` to stay <= 150 LOC).
+(def xa-be-a64-neon-enc-table ()
+  (xa-append-fast (xa-be-a64-neon-enc-table-a) (xa-be-a64-neon-enc-table-b)))
 
 ;; NEON forms the A64 IR checker must reject: reserved or unknown arrangements, registers past 31, shifts outside
 ;; 1..esize, lane indices past the 128-bit register (including ones whose product with the lane width would wrap a
 ;; fixnum) and register-offset scales other than 0/1.
 (def xa-be-a64-neon-bad-forms ()
-  '((v-mul d2 0 1 2) (v-mla d2 0 1 2) (v-smin d2 0 1 2) (v-smax d2 0 1 2) (v-bsl s4 0 1 2)
+  '((v-mul d2 0 1 2) (v-mla d2 0 1 2) (v-smin d2 0 1 2) (v-smax d2 0 1 2)
+    (v-umin d2 0 1 2) (v-umax d2 0 1 2) (v-uabd d2 0 1 2) (v-bsl s4 0 1 2)
     (v-addv s2 0 1) (v-addv d2 0 1) (v-sminv d2 0 1) (v-orr s4 0 1 2)
     (v-fadd b16 0 1 2) (v-fmla h8 0 1 2) (v-add q4 0 1 2) (v-add s4 32 0 0) (v-ushr b16 0 1 0)
-    (v-ushr b16 0 1 9) (v-usra d2 0 1 65) (v-dup-elt d2 0 1 2) (v-dup-elt b16 0 1 16) (v-umov-b 0 1 16)
+    (v-ushr b16 0 1 9) (v-usra d2 0 1 65) (v-sshr b16 0 1 0) (v-shl s4 0 1 32) (v-shl d2 0 1 64)
+    (v-ins-b1-8 32 0) (v-uaddlp-h8 0 32) (v-movi-b16 0 256) (v-movi-b16 32 0) (v-dup-elt d2 0 1 2) (v-dup-elt b16 0 1 16) (v-umov-b 0 1 16)
     (v-smov-s 0 1 4) (v-dup-d 0 1 2) (v-movi0 32) (ldr-rq 0 1 2 2) (v-dup-gpr x2 0 1) (v-mov 0 32)
     (v-umov-d 0 1 18014398509481984) (v-umov-b 0 1 144115188075855872) (v-dup-elt d2 0 1 1152921504606846975)))
 
@@ -501,7 +522,26 @@
          (= (x i64) (v.extract (type i64) b (i 1)))
          (= (s i64) (v.reduce (sym add) (type (vec i64 2)) a))
          (= (r i64) (l.add s x))
-         (ret r))))")
+         (ret r)))
+     (func n_parity ((p ptr)) -> (i64)
+       (attrs (effects read) noguard)
+       (block b0 ((p ptr))
+         (= (a (vec i8 16)) (v.load (type (vec i8 16)) p (i 0)))
+         (= (b (vec i8 16)) (v.load (type (vec i8 16)) p (i 16)))
+         (= (mn (vec i8 16)) (v.umin a b))
+         (= (mx (vec i8 16)) (v.umax a b))
+         (= (sd (vec i64 2)) (v.sad mn mx))
+         (= (w4 (vec i32 4)) (v.load (type (vec i32 4)) p (i 0)))
+         (= (l4 (vec i32 4)) (v.shl w4 (i 3)))
+         (= (r4 (vec i32 4)) (v.sar l4 (i 2)))
+         (= (d2a (vec i64 2)) (v.shl sd (i 4)))
+         (= (d2b (vec i64 2)) (v.shr d2a (i 1)))
+         (= (d2c (vec i64 2)) (v.sar d2b (i 2)))
+         (= (e1 i64) (v.extract (type i64) d2c (i 0)))
+         (= (e2 i32) (v.extract (type i32) r4 (i 0)))
+         (= (e2x i64) (l.sext (type i64) e2))
+         (= (res i64) (l.add e1 e2x))
+         (ret res))))")
 
 ;; NEON instruction shapes the lowering of xa-be-a64-neon-selftest-src must produce (`_` = any operand).
 (def xa-be-a64-neon-lower-pats ()
@@ -509,8 +549,10 @@
     (v-faddp-d _ _) (v-fmla s4 _ _ _) (v-fcvtl _ _) (v-fcvtl2 30 _) (fcvt-sd _ 31) (v-mul s4 _ _ _)
     (v-mla s4 _ _ _) (v-add s4 _ _ _) (v-sxtl _ _) (v-smov-s _ _ 2) (v-addv s4 31 _) (v-smov-s _ 31 0)
     (v-dup-gpr b16 _ _) (v-cmeq b16 _ _ _) (v-cmgt b16 _ _ _) (v-orr b16 _ _ _)
-    (v-ushr b16 31 _ 7) (v-usra h8 31 31 7) (v-usra s4 31 31 14) (v-usra d2 31 31 28) (v-umov-b _ 31 0)
-    (v-umov-b 17 31 8) (add-r-lsl _ _ 17 8) (v-sminv b16 31 _) (v-smaxv b16 31 _) (v-smov-b _ 31 0)
+    (v-ushr b16 31 _ 7) (v-usra h8 31 31 7) (v-usra s4 31 31 14) (v-usra d2 31 31 28)
+    (v-ins-b1-8 31 31) (v-umov-h _ 31 0) (v-sminv b16 31 _) (v-smaxv b16 31 _) (v-smov-b _ 31 0)
+    (v-umin b16 _ _ _) (v-umax b16 _ _ _) (v-uabd b16 30 _ _) (v-uaddlp-h8 30 30) (v-uaddlp-s4 30 30) (v-uaddlp-d2 _ 30)
+    (v-shl s4 _ _ 3) (v-sshr s4 _ _ 2) (v-shl d2 _ _ 4) (v-ushr d2 _ _ 1) (v-sshr d2 _ _ 2)
     (v-addp-d 31 _) (v-umov-d _ 31 0) (v-umov-d _ _ 1) (v-fdiv d2 _ _ _) (v-fsqrt d2 _ _)))
 
 ;; Compile the NEON self-test module (full or fast RA) and return the problems: a compile error, the lowering shapes

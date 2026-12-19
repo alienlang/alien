@@ -2696,11 +2696,11 @@
       fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fmov-ss fmov-sx fmov-xs fcvt-ds fcvt-sd fcvt-sh fcvt-hs
       cnt-8b addv-8b v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha256h v-sha256h2 v-sha256su1
       v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-sdot-s4 v-zip1-d
-      v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fmla v-fmls
+      v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fmla v-fmls
       v-fcmeq v-fcmgt v-orr v-and v-bsl v-eor
-      v-mov v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-sxtl v-addp-d v-faddp-d v-rev32
-      v-sha1h v-sha1su1 v-sha256su0 v-saddlp-s4 v-addv v-sminv v-smaxv v-dup-gpr v-fsqrt
-      v-ushr v-usra v-dup-elt v-dup-s v-dup-d v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s v-movi0) nil)
+      v-mov v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-sxtl v-addp-d v-faddp-d v-rev32
+      v-sha1h v-sha1su1 v-sha256su0 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-addv v-sminv v-smaxv v-dup-gpr v-fsqrt
+      v-ushr v-usra v-sshr v-shl v-dup-elt v-dup-s v-dup-d v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s v-movi0 v-movi-b16) nil)
     (else t)))
 
 ;; Propagate `tmap[100..130]` tag-0 GPR masks across `(csel rd r1 r2 cc)` when both `r1` and `r2` are `tag0` or in `tm0[k]`.
