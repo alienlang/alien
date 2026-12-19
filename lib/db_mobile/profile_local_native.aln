@@ -36,9 +36,18 @@
 (def adm-read-r1 ((h int) (dst int) (cap int)) -> i64 !ffi
   (flib/r1-adm-read h dst cap))
 
+;; Zero-64KiB-copy OP-OPEN-SELECT prefix callback bridging LocalState to fast-step-open-select-prefix.
+(def- local-open-select-cb ((st loc/LocalState) (sl i64) (prefix str))
+    -> (? (pair loc/LocalState (pair str bool)))
+  (let ((out (sopen/fast-step-open-select-prefix st sl prefix (pr/ADMP-MAX-HEAP-BYTES))))
+    (if (null out)
+      nil
+      (cons (loc/local-stepout-state out) (cons (loc/local-stepout-resp out) (loc/local-stepout-poisoned out))))))
+
 ;; Execute one ADMQ request on per-thread R1 handle h and write the ADMR response directly into dst[0..cap).
 (def adm-exec-into-r1 ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
-  (flib/r1-adm-exec-into h req-ptr req-len dst cap local-step-cb))
+  (flib/r1-adm-exec-into-fast h req-ptr req-len dst cap local-step-cb local-open-select-cb
+                              loc/local-fast-stage-write sc/emit-write-ok-spec))
 
 ;; Direct point PK lookup on per-thread R1 handle h (zero-GC with-arena decode/encode + VerifiedCache commit).
 (def adm-get-r1 ((h int) (tid int) (pk int) (dst int) (cap int)) -> i64 !ffi

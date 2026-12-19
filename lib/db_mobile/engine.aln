@@ -21,7 +21,7 @@
     engine-manifest-gen engine-selected-slot engine-last-ckpt-id engine-last-log-seq engine-pending-pub
     engine-pub-snap engine-dur-snap engine-staged-head-snap engine-staged engine-pub-unflushed
     StagedEntry PubUnflushed stagedentry-snap pubunflushed-snap engine-storage-ledger engine-stage-state engine-heap-ledger
-    engine-active-log-seq engine-listed-logs engine-listed-segs engine-log-sizes
+    engine-active-log-seq engine-active-log-salt engine-listed-logs engine-listed-segs engine-log-sizes
     engine-seg-format engine-vcache
     eng-with-vcache eng-with-v2-meta eng-set-seg-format eng-with-sync-bytes
     CreateResult createresult-engine createresult-genesis-bytes createresult-log1-header createresult-manifest-bytes
@@ -36,7 +36,7 @@
     snap-ckpt-est snap-ckpt-est-for-fmt eng-create eng-open-for-recovery eng-open-for-recovery-v2
     eng-promote-writable-open eng-finish-open-phase
     eng-get-row eng-get-row-vcache eng-get-staged-row-vcache eng-table-row-count
-    eng-stage-write eng-stage-write-drops-vcache eng-stage-write-parts-vcache
+    eng-stage-write eng-stage-write-drops-vcache eng-stage-write-parts-vcache eng-stage-write-nofb-vcache
     eng-stage-custom-frame eng-stage-custom-frame-vcache eng-stage-custom-frame-drops-vcache
     eng-on-append-ok eng-on-flush-ok eng-on-io-fail
     eng-rotate-start eng-ckpt-start eng-ckpt-start-v2-vcache eng-ckpt-seg-written eng-ckpt-abandon
@@ -600,20 +600,20 @@
       (let ((tbls (dbsnap-tables (engine-pub-snap eng))))
         (if (not (has tbls tid)) (res/Err (EngNotFound)) (res/Ok (tablesnap-row-count (get tbls tid)))))))
 
-  ;; Validate one OpPut row via fast-validate-row-enc-bytes with fallback to validate-row-checked; returns (crow . enc-b) or (nil . 0).
-  (def- validate-put-row ((mt val/MobileTable) (pki i64) (base i64) (row dbt/DbRow)) -> (pair (? dbt/DbRow) i64)
+  ;; Validate one OpPut row via fast-validate-row-enc-bytes with fallback to validate-row-checked; returns unboxed (values crow enc-b).
+  (def- validate-put-row ((mt val/MobileTable) (pki i64) (base i64) (row dbt/DbRow)) -> (values (? dbt/DbRow) i64)
     (cond
       ((fx< (len (val/mobiletable-col-ids mt)) -1) (validate-put-row mt pki base row))
-      ((fx< base 0) (cons nil 0))
+      ((fx< base 0) (values nil 0))
       (t (let* ((sc (val/mobiletable-schema mt)) (cols (dbt/tableschema-cols sc))
                 (lims (val/mobiletable-limits mt)) (ncols (vec-len lims))
                 (eb0 (cd/fast-validate-row-enc-bytes cols lims pki (dbt/tableschema-pk-col sc) ncols base row)))
            (cond
-             ((fx>= eb0 0) (cons row eb0))
-             ((fx= eb0 -1) (cons nil 0))
+             ((fx>= eb0 0) (values row eb0))
+             ((fx= eb0 -1) (values nil 0))
              (t (match (val/validate-row-checked mt pki row)
-                  ((res/Err _) (cons nil 0))
-                  ((res/Ok cr) (cons cr (val/row-encoded-size mt cr))))))))))
+                  ((res/Err _) (values nil 0))
+                  ((res/Ok cr) (values cr (val/row-encoded-size mt cr))))))))))
 
   ;; Resolve row from optional delta hit, tombstones, and RowSegView threading VerifiedCache (flat VblkResult, non-acyclic).
   (def- run-lookup-seg ((hit (? dbt/DbRow)) (tm (map i64 bool)) (sv (? rsv/RowSegView)) (tid i64) (pk i64)
@@ -658,26 +658,28 @@
                 (apply-tid-run mt pki base df0 cf0 cid-chk
                                (cd/open-cid-mut! cid-chk df0 cf0) nwi nlv 0 dcsf tm sv rc tlb pin db tot-live
                                ops rep-acc td idx pidxs drops vc dirty)))
-            (let* ((vpr (match op0
-                          ((cd/OpPut _ row) (validate-put-row mt pki base row))
-                          ((cd/OpDel _ _) (cons nil 0))))
-                   (crow (car vpr))
-                   (enc-b (cdr vpr)))
+            (bind (crow enc-b)
+                  (match op0
+                    ((cd/OpPut _ row) (validate-put-row mt pki base row))
+                    ((cd/OpDel _ _) (values nil 0)))
               (if (and is-put (null crow))
                 (eng-vblk-err vc dirty nil (EngSchemaErr))
                 (let* ((pk (if (null crow) pk-chk (dbt/dbrow-pk crow)))
                        (use-c (and (fx>= pk 0) (fx= (fxshr pk 6) cur-cid)))
                        (slot (fxand pk 63))
-                       (hit (cond (use-c (vec-ref cur-cv slot)) ((fx= (map-len delta) 0) nil) (t (get-or delta pk nil))))
-                       (lr (run-lookup-seg hit tm sv tid pk vc dirty))
-                       (vc1 (vv/vblkresult-vcache lr))
-                       (d1 (vv/vblkresult-dirty lr)))
-                  (match (vv/vblkresult-val lr)
-                    ((res/Err e) (eng-vblk-err vc1 d1 (vv/vblkresult-corrupt-id lr) e))
-                    ((res/Ok opr)
-                      (let* ((old-r (car opr))
-                             (in-d (cdr opr))
-                             (ex (not (null old-r)))
+                       (hit (cond (use-c (vec-ref cur-cv slot)) ((fx= (map-len delta) 0) nil) (t (get-or delta pk nil)))))
+                  (bind (old-r in-d lr-ok vc1 d1 lcid lerr)
+                        (if (or (not (null hit)) (null sv) (has tm pk))
+                          (values hit (not (null hit)) t vc dirty nil (EngBadArg))
+                          (let* ((lr (run-lookup-seg hit tm sv tid pk vc dirty))
+                                 (vca (vv/vblkresult-vcache lr))
+                                 (da (vv/vblkresult-dirty lr)))
+                            (match (vv/vblkresult-val lr)
+                              ((res/Err e) (values nil nil nil vca da (vv/vblkresult-corrupt-id lr) e))
+                              ((res/Ok opr) (values (car opr) (cdr opr) t vca da nil (EngBadArg))))))
+                    (if (not lr-ok)
+                      (eng-vblk-err vc1 d1 lcid lerr)
+                      (let* ((ex (not (null old-r)))
                              (old-b (if (null old-r) 0 (row-live-bytes mt old-r)))
                              (is-p (and td (not (null pidxs)) (fx= (car pidxs) idx)))
                              (p1 (if is-p (cdr pidxs) pidxs))
@@ -847,9 +849,10 @@
       ((or bad-arg (fx< free-bytes 0)) (EngBadArg))
       ((fx>= (engine-next-lsn eng) (dbt/DB-U60-MAX)) (EngAdmitCapacityExceeded))
       (t nil)))
-  ;; Shared implementation for `eng-stage-write*` returning split (StageResult with raw0 . fcrc) to avoid 85 KiB copy.
-  (def- eng-stage-write-core ((eng Engine) (ops (list cd/WriteOp)) (free-bytes i64) (td bool) (pidxs (list i64)))
-      -> (vv/VblkResult (res/Result (pair StageResult i64) EngErr))
+  ;; Shared implementation for `eng-stage-write*`: when nofb is true skips ADML allocation and returns (sr . plen);
+  ;; when nofb is false returns split (StageResult with raw0 . fcrc) to avoid an extra 85 KiB copy.
+  (def- eng-stage-write-core ((eng Engine) (ops (list cd/WriteOp)) (free-bytes i64) (td bool) (pidxs (list i64))
+                              (nofb bool)) -> (vv/VblkResult (res/Result (pair StageResult i64) EngErr))
     (let* ((vc0 (engine-vcache eng)) (nops (len ops))
            (pe (check-stage-preconds eng (or (fx< nops 1) (fx> nops (val/MAX-WRITE-BATCH-ROWS))) free-bytes)))
       (if (not (null pe)) (vv/make-vblkresult vc0 nil nil (res/Err pe))
@@ -859,18 +862,26 @@
             ((res/Err e) (vv/make-vblkresult (vv/vblkresult-vcache ar) (vv/vblkresult-dirty ar) (vv/vblkresult-corrupt-id ar) (res/Err e)))
             ((res/Ok pr-op)
              (let ((vc1 (vv/vblkresult-vcache ar)) (d1 (vv/vblkresult-dirty ar)))
-               (match (cd/adml-write-frame-parts (engine-active-log-salt eng) (engine-next-lsn eng) ops (lg/ADML-MAX-FRAME-BYTES))
-                 ((res/Err _) (vv/make-vblkresult vc1 d1 nil (res/Err (EngFrameTooLarge))))
-                 ((res/Ok fp)
-                  (let* ((raw0 (car fp)) (fcrc (cdr fp)) (fbytes (fx+ (len raw0) 4)))
-                    (match (stage-frame-ready-len (eng-with-vcache eng vc1) (car pr-op) (car (cdr pr-op))
-                                                  (cdr (cdr pr-op)) raw0 fbytes (fx- fbytes 24) nil free-bytes)
-                      ((res/Err e) (vv/make-vblkresult vc1 d1 nil (res/Err e)))
-                      ((res/Ok sr) (vv/make-vblkresult vc1 d1 nil (res/Ok (cons sr fcrc)))))))))))))))
+               (if nofb
+                 (let* ((plen (cd/ops-admw-size ops 12)) (fbytes (fx+ plen 24)))
+                   (if (or (not (fx= (len (engine-active-log-salt eng)) 8)) (fx> fbytes (lg/ADML-MAX-FRAME-BYTES)))
+                     (vv/make-vblkresult vc1 d1 nil (res/Err (EngFrameTooLarge)))
+                     (match (stage-frame-ready-len (eng-with-vcache eng vc1) (car pr-op) (car (cdr pr-op))
+                                                   (cdr (cdr pr-op)) "" fbytes plen nil free-bytes)
+                       ((res/Err e) (vv/make-vblkresult vc1 d1 nil (res/Err e)))
+                       ((res/Ok sr) (vv/make-vblkresult vc1 d1 nil (res/Ok (cons sr plen)))))))
+                 (match (cd/adml-write-frame-parts (engine-active-log-salt eng) (engine-next-lsn eng) ops (lg/ADML-MAX-FRAME-BYTES))
+                   ((res/Err _) (vv/make-vblkresult vc1 d1 nil (res/Err (EngFrameTooLarge))))
+                   ((res/Ok fp)
+                    (let* ((raw0 (car fp)) (fcrc (cdr fp)) (fbytes (fx+ (len raw0) 4)))
+                      (match (stage-frame-ready-len (eng-with-vcache eng vc1) (car pr-op) (car (cdr pr-op))
+                                                    (cdr (cdr pr-op)) raw0 fbytes (fx- fbytes 24) nil free-bytes)
+                        ((res/Err e) (vv/make-vblkresult vc1 d1 nil (res/Err e)))
+                        ((res/Ok sr) (vv/make-vblkresult vc1 d1 nil (res/Ok (cons sr fcrc))))))))))))))))
   ;; Join split (StageResult . fcrc) into a complete StageResult with materialized frame-bytes.
   (def- eng-stage-write-impl ((eng Engine) (ops (list cd/WriteOp)) (free-bytes i64) (td bool) (pidxs (list i64)))
       -> (vv/VblkResult (res/Result StageResult EngErr))
-    (let ((vr (eng-stage-write-core eng ops free-bytes td pidxs)))
+    (let ((vr (eng-stage-write-core eng ops free-bytes td pidxs nil)))
       (match (vv/vblkresult-val vr)
         ((res/Err e) (vv/make-vblkresult (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) (vv/vblkresult-corrupt-id vr) (res/Err e)))
         ((res/Ok pr)
@@ -882,7 +893,11 @@
   ;; Zero-copy OP-WRITE staging returning (StageResult with raw prefix . fcrc) so ADMR appends fcrc in one buffer.
   (def eng-stage-write-parts-vcache ((eng Engine) (ops (list cd/WriteOp)) (free-bytes i64))
       -> (vv/VblkResult (res/Result (pair StageResult i64) EngErr))
-    (eng-stage-write-core eng ops free-bytes nil nil))
+    (eng-stage-write-core eng ops free-bytes nil nil nil))
+  ;; Single-buffer OP-WRITE staging returning (StageResult with empty frame-bytes . admw-plen) for arena ADMR encoding.
+  (def eng-stage-write-nofb-vcache ((eng Engine) (ops (list cd/WriteOp)) (free-bytes i64))
+      -> (vv/VblkResult (res/Result (pair StageResult i64) EngErr))
+    (eng-stage-write-core eng ops free-bytes nil nil t))
 
   ;; Stage one write transaction with drops threading VblkResult.
   (def eng-stage-write-drops-vcache ((eng Engine) (ops (list cd/WriteOp)) (free-bytes i64) (pidxs (list i64))) -> (vv/VblkResult (res/Result StageResult EngErr)) (eng-stage-write-impl eng ops free-bytes t pidxs))
@@ -1729,10 +1744,15 @@
                                     (dbsnap-tables (engine-pub-snap eng)))))
        (eng-err (EngInvalidState)))
       ((and (fx= open-verify 2) (fx= (sg/adms-envelope-version-ext seg-bytes) (sg/ADMS-V2-VERSION)))
-       (let ((rl (rsv/row-seg-open-adms-ext-lazy seg-bytes seg-name exp-crc host-mapped (engine-vcache eng))))
-         (match (vv/vblkresult-val rl)
-           ((res/Err e) (eng-err (map-codec-err e)))
-           ((res/Ok pr) (finish-load-rsv (eng-with-vcache eng (vv/vblkresult-vcache rl)) (car pr) (cdr pr))))))
+       (if (and (not (null pre-vv)) (vv/vv-is-lazy-p (cdr pre-vv)))
+         (let ((rl (rsv/row-seg-open-from-vv-lazy (cdr pre-vv) host-mapped (engine-vcache eng))))
+           (match (vv/vblkresult-val rl)
+             ((res/Err e) (eng-err (map-codec-err e)))
+             ((res/Ok vw) (finish-load-rsv (eng-with-vcache eng (vv/vblkresult-vcache rl)) (car pre-vv) vw))))
+         (let ((rl (rsv/row-seg-open-adms-ext-lazy seg-bytes seg-name exp-crc host-mapped (engine-vcache eng))))
+           (match (vv/vblkresult-val rl)
+             ((res/Err e) (eng-err (map-codec-err e)))
+             ((res/Ok pr) (finish-load-rsv (eng-with-vcache eng (vv/vblkresult-vcache rl)) (car pr) (cdr pr)))))))
       ((and (not (null pre-vv)) (fx>= (vv/vv-payload-len (cdr pre-vv)) 24)
             (ext-bytes-eq-str-at seg-bytes (sg/ADMS-HEADER-BYTES) "ADRS")
             (fx= (ext-bytes-u32-at seg-bytes (fx+ (sg/ADMS-HEADER-BYTES) 4)) 2))

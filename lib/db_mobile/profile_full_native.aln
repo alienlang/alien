@@ -115,12 +115,35 @@
                       -999
                       (progn (ffi-write-bytes dst rlen resp) rlen))))))))))))
 
+;; Zero-64KiB-copy OP-OPEN-SELECT prefix callback bridging FullState to fast-step-open-select-prefix.
+(def- full-open-select-cb ((st fstep/FullState) (sl i64) (prefix str))
+    -> (? (pair fstep/FullState (pair str bool)))
+  (let* ((ss0 (fstep/fullstate-search st))
+         (out (sopen/fast-step-open-select-prefix (sstep/searchstate-core ss0) sl prefix (pr/ADMP-MAX-HEAP-BYTES))))
+    (if (null out)
+      nil
+      (cons (fstep/full-state-with-search st (sstep/search-state-with-core ss0 (core/stepout-state out)))
+            (cons (core/stepout-resp out) (core/stepout-poisoned out))))))
+
+;; Zero-GC-response OP-WRITE staging callback bridging FullState to core-fast-stage-write (when no search/vector index).
+(def- full-write-stage-cb ((st fstep/FullState) (raw str))
+    -> (values (? fstep/FullState) i64 i64 (? sc/WriteEmitSpec))
+  (let ((ss0 (fstep/fullstate-search st)))
+    (if (or (not (fx= (map-len (sstep/searchstate-indexes ss0)) 0))
+            (not (fx= (map-len (fstep/fullstate-vectors st)) 0)))
+      (values nil -1 0 nil)
+      (bind (nc wst tot wspec) (core/core-fast-stage-write (sstep/searchstate-core ss0) raw)
+        (if (or (not (fx= wst 0)) (null nc) (null wspec))
+          (values nil -1 0 nil)
+          (values (fstep/full-state-with-search st (sstep/search-state-with-core ss0 nc)) 0 tot wspec))))))
+
 ;; Execute one ADMQ request on per-thread R1 handle h and write the ADMR response directly into dst[0..cap).
 (def adm-exec-into-r1 ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
   (let ((fast (try-fast-vec-search-into h req-ptr req-len dst cap)))
     (if (fx> fast 0)
       fast
-      (flib/r1-adm-exec-into h req-ptr req-len dst cap full-step-cb))))
+      (flib/r1-adm-exec-into-fast h req-ptr req-len dst cap full-step-cb full-open-select-cb
+                                  full-write-stage-cb sc/emit-write-ok-spec))))
 
 ;; Step 1 prepare callback bridging FullState to fast-get-prepare-vcache.
 (def- full-get-prep-cb ((st fstep/FullState) (tid i64) (pk i64)) -> (values (? fstep/FullState) i64 i64 i64)
