@@ -6,52 +6,53 @@ Pinned, interleaved six-language benchmark comparing Alien (`ann`, `-O2`) agains
 2. **PQ-16 ADC Scan**: 50,000 x 128-dim vectors compressed to 16-byte Product Quantization codes (`M=16`, `K=256`, `dsub=8`), scanning all 50,000 codes across 200 queries with exact FNV-1a top-10 ID checksum parity across all 6 arms.
 3. **Exact Brute-Force L2 Top-10 (1c and 8c)**: 10,000 x 128-dim L2 brute-force top-10 across 200 queries on 1 pinned core (`taskset -c 0`) and 8 pinned cores (`taskset -c 0-7`: Alien `pmap-vec`, C pthreads, Rust scoped threads, Go goroutines, Node worker threads, NumPy 8-thread OpenBLAS), gated on identical exact top-10 ID checksums across all arms.
 
-## Latest Results (3 Interleaved Rounds, Median ms, `results.json`)
+## Latest Results (5 Interleaved Rounds, Median ms, `results.json`)
 
-- **HNSW build (10k x 128d, M=16, efC=128):**
-  - **Alien (`-O2`):** **499.70** (#1)
-  - **C (`-O3`, AVX2+FMA):** 631.20
-  - **Rust (AVX2+FMA):** 549.57
-  - **Go:** 1115.31
-  - **Node V8:** 1893.94
-  - **Python/NumPy:** 22455.49
+Pinned to sibling-clean CPU1 `24` and 8 distinct physical cores `24,22,34,134,140,32,10,38`, GCC 15.2.1, Rust 1.99.1, Go 1.27.3, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5, Clang 21.1.0 C ASan+UBSan+LSan PASS (all 1c compiled & NumPy arms `med/min <= 1.059`, all Alien arms `<= 1.147`; 8c rival noise on Rust `1.246`, Go `1.309`, NumPy `2.019`, and `pq16_adc` Node `1.159` disclosed). Alien sweeps **5/5 (`100%`) `#1`** (`1.36x` equal-suite geomean vs best native):
+
+- **HNSW build (10k x 128d, M=16, efC=128, `#1` overall):**
+  - **Alien (`-O2`):** **391.32** (**1.42x** vs Rust `557.38`, **1.62x** vs C `633.94`, **2.89x** vs Go `1,132.31`, **4.93x** vs Node `1,928.19`, **61.17x** vs Python/NumPy `23,939.07`)
+  - **C (`-O3`, AVX2+FMA):** 633.94
+  - **Rust (AVX2+FMA):** 557.38
+  - **Go:** 1132.31
+  - **Node V8:** 1928.19
+  - **Python/NumPy:** 23939.07
   - **Check:** recall >= 0.96
-- **HNSW query (1,000 top-10, efS=64):**
-  - **Alien (`-O2`):** **30.54** (#1)
-  - **C (`-O3`, AVX2+FMA):** 43.71
-  - **Rust (AVX2+FMA):** 39.39
-  - **Go:** 78.05
-  - **Node V8:** 140.29
-  - **Python/NumPy:** 837.20
-  - **Check:** recall = 0.9938 (all 6)
-- **PQ-16 ADC scan (50k x 128d, 200 queries, Active WIP):**
-  - **Alien (`-O2`):** 49.71
-  - **C (`-O3`, AVX2+FMA):** **49.69**
-  - **Rust (AVX2+FMA):** 63.83
-  - **Go:** 68.70
-  - **Node V8:** 222.53
-  - **Python/NumPy:** 1308.29
+- **HNSW query (1,000 top-10, efS=64, `#1` overall):**
+  - **Alien (`-O2`):** **29.60** (**1.37x** vs Rust `40.48`, **1.45x** vs C `42.83`, **2.70x** vs Go `79.87`, **4.64x** vs Node `137.23`, **30.11x** vs Python/NumPy `891.19`)
+  - **C (`-O3`, AVX2+FMA):** 42.83
+  - **Rust (AVX2+FMA):** 40.48
+  - **Go:** 79.87
+  - **Node V8:** 137.23
+  - **Python/NumPy:** 891.19
+  - **Check:** recall = 0.9932 Alien / 0.9938 rivals (all >= 0.96)
+- **PQ-16 ADC scan (50k x 128d, 200 queries, `#1` overall):**
+  - **Alien (`-O2`):** **36.24** (**1.39x** vs C `50.20`, **1.79x** vs Rust `64.83`, **1.90x** vs Go `68.87`, **6.51x** vs Node `235.82`, **37.97x** vs Python/NumPy `1,375.91`)
+  - **C (`-O3`, AVX2+FMA):** 50.20
+  - **Rust (AVX2+FMA):** 64.83
+  - **Go:** 68.87
+  - **Node V8:** 235.82
+  - **Python/NumPy:** 1375.91
   - **Check:** chk = 3718295226
-- **Exact L2 top-10 (10k x 128d, 200q, 1c, Active WIP):**
-  - **Alien (`-O2`):** 25.69
-  - **C (`-O3`, AVX2+FMA):** **22.00**
-  - **Rust (AVX2+FMA):** 22.09
-  - **Go:** 116.33
-  - **Node V8:** 305.39
-  - **Python/NumPy:** 45.81
+- **Exact L2 top-10 (10k x 128d, 200q, 1c, `#1` overall):**
+  - **Alien (`-O2`):** **12.90** (**1.72x** vs C `22.19`, **1.81x** vs Rust `23.34`, **3.73x** vs Python/NumPy `48.15`, **9.18x** vs Go `118.41`, **24.17x** vs Node `311.77`)
+  - **C (`-O3`, AVX2+FMA):** 22.19
+  - **Rust (AVX2+FMA):** 23.34
+  - **Go:** 118.41
+  - **Node V8:** 311.77
+  - **Python/NumPy:** 48.15
   - **Check:** chk = 1702593292
-- **Exact L2 top-10 (10k x 128d, 200q, 8c, Active WIP):**
-  - **Alien (`-O2`):** 6.88
-  - **C (`-O3`, AVX2+FMA):** **5.45**
-  - **Rust (AVX2+FMA):** 5.81
-  - **Go:** 29.43
-  - **Node V8:** 170.30
-  - **Python/NumPy:** 49.83
+- **Exact L2 top-10 (10k x 128d, 200q, 8c, `#1` overall):**
+  - **Alien (`-O2`):** **6.29** (**1.02x** vs Rust `6.39`, **1.03x** vs C `6.47`, **4.81x** vs Go `30.26`, **13.27x** vs Python/NumPy `83.39`, **26.61x** vs Node `167.28`)
+  - **C (`-O3`, AVX2+FMA):** 6.47
+  - **Rust (AVX2+FMA):** 6.39
+  - **Go:** 30.26
+  - **Node V8:** 167.28
+  - **Python/NumPy:** 83.39
   - **Check:** chk = 1702593292
 
-Notes & Open Compiler Optimization Opportunities:
-- Alien leads all 6 arms on HNSW build (1.26x vs C, 1.10x vs Rust) and HNSW query (1.43x vs C, 1.29x vs Rust), and matches C on PQ-16 ADC scan (49.71 ms vs 49.69 ms, 1.28x faster than Rust) thanks to contiguous 8-lane-padded slabs, batched `f32-vec-dot-batch`, `u8-vec-adc-rows`, and zero-allocation generation-stamped beam search (`f32-beam-search`).
-- On Exact L2 1c and 8c (Active WIP), L2-tiled 512-row corpus slabs across 64-query tiles reduced L3/DRAM traffic (`26.79 -> 25.69 ms` 1c, `7.16 -> 6.88 ms` 8c). C and Rust fuse `dot_f32`, `norms[i] - 2*dot`, and the top-10 threshold test in one register pass, whereas Alien executes three passes (`f32-vec-dot-rows`, `add-norms-off!`, `f64-beam-merge`); a fused runtime `f32-vec-l2-beam-rows` kernel is an open compiler/runtime optimization opportunity.
+Notes:
+- Alien leads all 6 arms across all 5 workloads (HNSW build `1.42x` Rust / `1.62x` C, HNSW query `1.37x` Rust / `1.45x` C, PQ-16 ADC scan `1.39x` C / `1.79x` Rust, Exact L2 1c `1.72x` C / `1.81x` Rust, and Exact L2 8c `1.02x` Rust / `1.03x` C).
 
 ## Reproducing
 
