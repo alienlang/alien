@@ -153,6 +153,27 @@
                   ((r/Err _) nil))))
     (and ok-prof ok-cc ok-fit ok-kk)))
 
+;; Computes max absolute difference between two equal-length f64-vecs.
+(def- max-abs-diff ((a f64-vec) (b f64-vec) (i i64) (best f64)) -> f64
+  (if (fx>= i (len a)) best
+    (let* ((d (f64- (f64-vec-ref a i) (f64-vec-ref b i)))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (max-abs-diff a b (fx+ i 1) (if (f64> ad best) ad best)))))
+
+;; Verifies FFT CV solver matches exact Thomas CV solver tightly across spans and node counts (pins damping exponent).
+(def- cv-fft-aliasing-check ((lim k/EchemLimits)) -> bool
+  (let* ((lim-exact32 (ok (k/echem-limits 1000000 10000 6000)))
+         (lim-exact1k (ok (k/echem-limits 1000000 10000 131072)))
+         (vf8 (ok (k/echem-cyclic-voltammetry 1 298.15 1.0e-4 1.0 1.0e-9 0.1 8.0 32 64 lim)))
+         (ve8 (ok (k/echem-cyclic-voltammetry 1 298.15 1.0e-4 1.0 1.0e-9 0.1 8.0 32 64 lim-exact32)))
+         (vf16 (ok (k/echem-cyclic-voltammetry 1 298.15 1.0e-4 1.0 1.0e-9 0.1 16.0 32 64 lim)))
+         (ve16 (ok (k/echem-cyclic-voltammetry 1 298.15 1.0e-4 1.0 1.0e-9 0.1 16.0 32 64 lim-exact32)))
+         (vf1k (ok (k/echem-cyclic-voltammetry 1 298.15 1.0e-4 1.0 1.0e-9 0.1 8.0 1024 64 lim)))
+         (ve1k (ok (k/echem-cyclic-voltammetry 1 298.15 1.0e-4 1.0 1.0e-9 0.1 8.0 1024 64 lim-exact1k))))
+    (and (f64< (max-abs-diff vf8 ve8 0 0.0) 5.0e-15)
+         (f64< (max-abs-diff vf16 ve16 0 0.0) 3.0e-15)
+         (f64< (max-abs-diff vf1k ve1k 0 0.0) 5.0e-13))))
+
 ;; Initializes a unit-scale spectrum and the smallest ordinary particle grid.
 (def main () -> str
   (let* ((p (ok (b/echem-spm-particle 1e-13 1e-5 10000.0 8.0 0.5)))
@@ -160,6 +181,6 @@
          (lim (k/echem-default-limits)) (z (ok (e/echem-eis-element 'r 1.0 0.0)))
          (freq (f64-vec-from-list '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0)))
          (obs (ok (e/echem-eis-eval z freq lim))) (g (f64-vec-from-list '(0.8 3.0 0.05 0.8 1.0))))
-    (if (not (wasm-o1-stack-checks cell lim))
-      (error "echem O(1)-stack regression failed")
+    (if (not (and (wasm-o1-stack-checks cell lim) (cv-fft-aliasing-check lim)))
+      (error "echem regression failed")
       (fuzz 0 153748322 (make-inputs lim (ok (k/echem-limits 16 8 128)) p cell z freq obs g (f64-vec-make 3 0.0))))))

@@ -555,11 +555,11 @@
           (values 0 0.0)
           (scan-simple-f64-frac s (fx+ i 1) hi (fx+ (fx* mant 10) d) (fx+ ndig 1) (fx+ fdig 1) neg?)))))
 
-  ;; Classifies a signed/unsigned numeric slice s[lo..hi) reusing scan-num-to-nl (eliminates duplicate scan-num-slice!).
+  ;; Classifies a signed/unsigned numeric slice s[lo..hi) reusing scan-num-to-nl (requires full-slice match te == hi).
   (def- classify-num-slice ((s str) (lo i64) (i i64) (hi i64) (neg? bool)) -> (values i64 i64 f64)
-    (bind (k _te _nxt iv fv) (scan-num-to-nl s lo i hi 0 0 neg?)
+    (bind (k te _nxt iv fv) (scan-num-to-nl s lo i hi 0 0 neg?)
       (cond
-        ((fx>= k 0) (values k iv fv))
+        ((and (fx>= k 0) (fx= te hi)) (values k iv fv))
         ((all-digits? s i hi) (values -1 0 0.0))
         (t (classify-float-fallback s lo hi)))))
 

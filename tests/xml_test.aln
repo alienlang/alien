@@ -280,7 +280,24 @@
            (xml/xml-equal? doc doc)
            (equal (xml/xml-text (xml/xmldoc-root doc)) "HELLO")
            (fx= (len (xml/xml-find-all doc "a")) 256)
-           (fx= (len (xml/xml-find-path doc (rep-tag "a" 256 nil))) 1)))))))
+           (fx= (len (xml/xml-find-path doc (rep-tag "a" 256 nil))) 1))))
+      ;; Post-warmup deep+wide+narrow-top hot-phase trees must stay bounded on Wasm32 --wasm-compact --wasm-no-tail-call.
+      (let* ((warm (rep-xml-str "\n  <item><a/><b>hello</b></item>" 20 ""))
+             (d10 (cat "<root>" warm "\n  " (build-deep-sibs-xml 10 20 "<leaf/>") "\n</root>"))
+             (d20 (cat "<root>" warm "\n  " (build-deep-sibs-xml 20 30 "<leaf/>") "\n</root>"))
+             (d2w (cat "<root>" warm "\n  " (build-deep-sibs-xml 2 150 "<leaf/>") "\n</root>"))
+             (d14s10 (cat "<root>" warm "\n  " (build-deep-sibs-xml 14 10 "<leaf/>") "\n</root>"))
+             (r10 (xml/xml-parse-ns d10))
+             (r20 (xml/xml-parse-ns d20))
+             (r2w (xml/xml-parse-ns d2w))
+             (r14 (xml/xml-parse-ns d14s10))
+             (t10 (match (xml/xml-parse d10) ((res/Ok d) (xml/xml-resolve-ns d)) ((res/Err e) (res/Err e)))))
+        (and (res/ok-p r10) (res/ok-p r20) (res/ok-p r2w) (res/ok-p r14) (equal r10 t10))))))
+
+;; Builds a d-level deep x s-sibling XML subtree for hot-phase Wasm32 stack-safety verification.
+(def- build-deep-sibs-xml ((d i64) (s i64) (leaf str)) -> str
+  (if (fx<= d 0) leaf
+    (cat "<d>" (rep-xml-str "<s/>" s "") (build-deep-sibs-xml (fx- d 1) s leaf) "</d>")))
 
 ;; Repeats s k times into one string for deep XML nesting regressions.
 (def- rep-xml-str ((s str) (k i64) (acc str)) -> str
