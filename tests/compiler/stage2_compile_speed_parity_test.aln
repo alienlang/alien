@@ -985,6 +985,50 @@
                (cat o2 " " (at r2 2)) f1)))
     f2))
 
+;; Corpus exercising -O1 pre-GVN br-select, lazy r1w guards (>6 GPR params + spill pressure),
+;; kb tag-test mask bounds (impossible (fx= (fxand x 3) 5) vs live (fx= (fxand x 7) 0)), and backend pre-filters.
+(def- prefilter-parity-src () -> str
+  (cat
+    ";; Multi-diamond br-select + r12 fixnum select + GVN CSE.\n"
+    "(def brs-mix (x y z)\n"
+    "  (let* ((a (if (fx< x y) 10 20))\n"
+    "         (b (if (fx< x y) (fx+ z 1) (fx+ z 2)))\n"
+    "         (c (if (fx= (fxand x 3) 5) 999 (if (fx= (fxand x 7) 0) a b))))\n"
+    "    (fx+ c (if (fx< x y) 10 20))))\n"
+    ";; 8-param function (>6 GPR slots) exercising lazy r1w branch-guard fallback across calls.\n"
+    "(def r1w-8arg (a b c d e f g h)\n"
+    "  (let* ((p (cons g h))\n"
+    "         (s1 (if (numberp g) (fx+ g 1) 0))\n"
+    "         (s2 (if (numberp h) (fx+ h 2) 0))\n"
+    "         (q (cons a (cons b (cons c (cons d (cons e f)))))))\n"
+    "    (fx+ (fx+ s1 s2) (fx+ (car p) (car q)))))\n"
+    ";; Loop with GC-slot immediate vs heap values exercising imm-vid-map + blks-has-lh-p.\n"
+    "(def lp-sum (n acc xs)\n"
+    "  (if (fx<= n 0) (cons acc xs)\n"
+    "    (lp-sum (fx- n 1) (fx+ acc (brs-mix n 5 3)) (cons n xs))))\n"
+    "(def xa-cli-main () (!io)\n"
+    "  (let ((r1 (r1w-8arg 1 2 3 4 5 6 7 8))\n"
+    "        (r2 (car (lp-sum 10 0 nil))))\n"
+    "    (print (list r1 r2 (brs-mix 8 10 4) (brs-mix 9 5 4)))))\n"))
+
+;; Verify -O1 --verify-ir == -O2 --verify-ir exact output parity on pre-filter/fast-path corpus.
+(def- run-prefilter-parity-checks ((alien str) (tmp str) (fail0 i64)) -> i64 (!io !fs !exec)
+  (let* ((src (sh/path-join tmp "prefilter_parity.aln"))
+         (b1 (sh/path-join tmp "prefilter_o1"))
+         (b2 (sh/path-join tmp "prefilter_o2")))
+    (write-file src (prefilter-parity-src))
+    (let* ((c1 (sh/exec-cmd (list alien "-O1" "--verify-ir" "--file" src "--bin" b1) ""))
+           (f1 (chk (fx= (at c1 0) 0) "build -O1 --verify-ir prefilter parity corpus" (cat (at c1 1) (at c1 2)) fail0))
+           (c2 (sh/exec-cmd (list alien "-O2" "--verify-ir" "--file" src "--bin" b2) ""))
+           (f2 (chk (fx= (at c2 0) 0) "build -O2 --verify-ir prefilter parity corpus" (cat (at c2 1) (at c2 2)) f1))
+           (o1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b1) "") (vec 1 "" "")))
+           (o2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b2) "") (vec 1 "" "")))
+           (s1 (s/trim (at o1 1)))
+           (s2 (s/trim (at o2 1))))
+      (chk (and (fx= (at o1 0) 0) (fx= (at o2 0) 0) (equal s1 s2) (equal s1 "(26 221 20 26)"))
+        (cat "-O1 == -O2 prefilter parity (" s1 ")")
+        (cat "o1=" s1 " o2=" s2) f2))))
+
 ;; Run all parity and soundness checks.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (sys-argv))
@@ -999,6 +1043,7 @@
          (f6 (run-dead-reuse-checks alien tmp f5))
          (f7 (run-fastcall-soundness-checks alien tmp f6))
          (f8 (run-probe-and-partial-checks alien tmp f7))
-         (f9 (run-selftest-guard-checks f8)))
+         (f9 (run-selftest-guard-checks f8))
+         (f10 (run-prefilter-parity-checks alien tmp f9)))
     (if own-tmp (sh/rm-rf tmp) nil)
-    (if (fx= f9 0) 0 1)))
+    (if (fx= f10 0) 0 1)))
