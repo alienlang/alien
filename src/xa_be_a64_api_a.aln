@@ -2386,7 +2386,9 @@
              (jvz (if (and (not (null vz)) (null (xa-air-blk-params vz)) (xa-be-a64-w256-vz-insts-p (xa-air-blk-insts vz)))
                     (xa-be-a64-w256-jmp-ref vz) nil)))
         (if (or (null h2) (null jvz))
-          nil
+          (if (and (null a1) (null a2))
+            (xa-be-a64-w256-one-sel-ovl b t1i t2i (nth 1 targs) blocks blkidx preds-m)
+            nil)
           (let* ((lim4 (xa-be-a64-w256-hdr-lim (xa-air-blk-insts h4) 0 (vec-len (xa-air-blk-insts h4)) nil))
                  (lim2 (xa-be-a64-w256-hdr-lim (xa-air-blk-insts h2) 0 (vec-len (xa-air-blk-insts h2)) nil))
                  (same-lim (and (not (null lim4)) (equal lim4 lim2)))
@@ -2731,12 +2733,13 @@
       (xa-be-a64-fq-need-blks blocks (fx+ b 1) nb vqm
         (if (xa-be-a64-fq-need-insts-p insts 0 (vec-len insts) vqm) (cons b acc) acc)))))
 
-;; Dominating call-free preheader id for loop body `b`, or `b` itself when `b` has no unique outside preheader.
-(def- xa-be-a64-fq-pre-id ((b i64) preds-m)
+;; Dominating call-free preheader id for loop body `b`, or `b` itself when `b` has no unique outside non-header preheader.
+(def- xa-be-a64-fq-pre-id ((b i64) blocks preds-m)
   (let ((ps (get preds-m b)))
     (if (and (pairp ps) (null (cdr ps)) (not (fx= (car ps) b)) (not (fx= (car ps) 0)))
       (let ((out (xa-be-x64-r3-drop-id (get preds-m (car ps)) b nil)))
-        (if (and (pairp out) (null (cdr out)) (not (fx= (car out) b)) (not (fx= (car out) (car ps))))
+        (if (and (pairp out) (null (cdr out)) (not (fx= (car out) b)) (not (fx= (car out) (car ps)))
+                 (not (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks (car out))) "loop-header")))
           (car out)
           b))
       b)))
@@ -2798,7 +2801,7 @@
   (if (null bids)
     bmap
     (let* ((bid (car bids))
-           (pid (xa-be-a64-fq-pre-id bid preds-m))
+           (pid (xa-be-a64-fq-pre-id bid blocks preds-m))
            (have (has pnz pid))
            (mk (if have nil (xa-be-a64-fq-mk-nz valtbl taken)))
            (vnz (if have (get pnz pid) (nth 0 mk)))
