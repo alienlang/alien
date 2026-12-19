@@ -1143,7 +1143,7 @@
     (let* ((name "t72_acr_chaselev_steal_stress")
            (env (list (cons "T72_RACES" "120") (cons "T72_OVERFLOW_N" "15000")
                       (cons "T72_PARK_ROUNDS" "120") (cons "T72_KILL_ROUNDS" "24")
-                      (cons "T72_SCALE_ITERS" "5000000") (cons "T72_BURN_REPS" "6")))
+                      (cons "T72_SCALE_ITERS" "10000000") (cons "T72_BURN_REPS" "6")))
            (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose nil env " W=4")))
       (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "8" 240 verbose (list "-O2") env " W=8"))
     (record-skip tly "t72_acr_chaselev_steal_stress [aarch64]: build/alien CLI not found")))

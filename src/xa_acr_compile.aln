@@ -590,27 +590,34 @@
     (t (xa-acr-c-gc-run-gate-x64 (cdr ir) need-ih seen-gc seen-ih (cons (car ir) acc)))))
 
 ;; Link the shaken stock runtime for an x86-64 ACR ELF, routing rt_gc_entry to ACR's pooled rt_acr_gc_run.
+;; ACR rejects JIT and sandbox modes at compile time (`TC[320]` is always 0), so `'nonjit` strips unreachable
+;; JIT evacuation (`rt_w2s_jev_*`), sandbox slow paths, and the full sandbox trampoline with zero-stub aliases.
 (def- xa-acr-c-stage2-rt (u-refs cmod0b bclo-refs0)
   (let* ((bclo-tbl (xa-air-rt-bclo-table))
          (index (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts)))
-         (raw (xa-air-m4b-select-rt-raw-prep u-refs cmod0b nil bclo-refs0 nil bclo-tbl index nil nil))
+         (raw (xa-air-m4b-select-rt-raw-prep u-refs cmod0b nil bclo-refs0 nil bclo-tbl index nil 'nonjit))
          (rt-data (nth 0 raw))
          (rt-rforms (nth 1 raw))
          (rt-fn-lbl-map (nth 3 raw))
          (cli-main-p (xa-air-m4b-main-export-p cmod0b))
+         ;; `fxor` is Alien's bitwise OR: force gc_entry(2)|clone_thread(8)|sse41(4096)|avx2(8192)|bmi2(131072),
+         ;; and `fxand -17` explicitly clears bit 16 (`full-sb-jit`).
          (tramp (xa-acr-c-gc-run-gate-x64
                   (xa-air-m4b-trampoline-ir-mask
-                    (fxor (if cli-main-p 146431 146430)
-                          (fxand (xa-air-m4b-tramp-mask-from-kept cli-main-p (nth 4 raw) u-refs bclo-refs0) 32768)))
+                    (fxand (fxor (xa-air-m4b-tramp-mask-from-kept cli-main-p (nth 4 raw) u-refs bclo-refs0) 143370) -17))
                   t nil nil nil))
          (sst1a (xa-stream-add-ir tramp 4194304 (xa-stream-new (xa-elf-code-off) nil)))
          (stubs (xa-air-m4b-nonjit-stubs-ir (nth 4 raw)))
          (sst1 (if (null stubs) sst1a (xa-stream-add-ir stubs 4194304 sst1a)))
          (rpr (xa-air-par-lower-compile-rt rt-rforms "x86-64" (nth 2 raw) bclo-tbl
                 rt-data rt-fn-lbl-map nil cmod0b sst1 index))
+         (sst2a (nth 1 rpr))
+         (sst2 (list (car sst2a)
+                     (xa-m4b-apply-zero-stub-lbls (xa-air-rt-nonjit-sb-alts) (nth 1 sst2a))
+                     (nth 2 sst2a)))
          (bclo-refs (xa-air-m4b-merge-bclos bclo-refs0
                       (xa-air-rt-bclo-refs-from-fn-lists (nth 2 rpr) rt-data nil bclo-tbl))))
-    (list (nth 0 rpr) (nth 1 rpr) bclo-refs)))
+    (list (nth 0 rpr) sst2 bclo-refs)))
 
 ;; Compile user forms with the bundled ACR green-actor runtime into a packed static ELF64 binary.
 ;; Runs the shared ACR front half (stage 1, fail-closed JIT-host rejection, audit/rewrite + preemption poll pass),
