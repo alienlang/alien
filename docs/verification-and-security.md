@@ -5,7 +5,7 @@ This page documents Alien's formal verification pipeline and security architectu
 - **Runtime security:** static effect/capability isolation, W^X + `seccomp-bpf` sandboxes, and authenticated TCP actor transport.
 - **Cryptography:** for Alien's zero-dependency cryptography stack, constant-time assurance matrix, and audit/FIPS/zeroization status, see **[Cryptography](CRYPTOGRAPHY.md)**.
 
-> **Related docs:** [README](../README.md) · [Cryptography](CRYPTOGRAPHY.md) · [Language Guide](language-guide.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Internals & Known Issues](internals.md) · [AIR Spec](AIR.md)
+> **Related docs:** [README](../README.md) · [Cryptography](CRYPTOGRAPHY.md) · [Dual-Body Verified Hardware Leaves](VERIFIED-HARDWARE-LEAVES.md) · [Language Guide](language-guide.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Internals & Known Issues](internals.md) · [AIR Spec](AIR.md)
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang-verif-lean-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang-verif-lean-light.svg"><img src="assets/bench/lang-verif-lean-light.svg" alt="Lean 4 Proof Effort: Alien vs. C11 Machine Model" width="390"></picture>
@@ -495,7 +495,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **233** Lean 4 proof files prove **10,744 public / 13,786 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **234** Lean 4 proof files prove **10,764 public / 13,806 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto, MVC & Zstd:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`
@@ -709,12 +709,12 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 34
   - **Total Theorems:** 35
   - **Make Target / Notes:** Init-only Lean 4.36.0 proofs covering AlienDW `wh_guard` abstract model bounds (`<= 512` AST nodes, rows, cols, no-Cartesian joins with `<= 4,096` dim rows & `sr.rows * rightRowBytes <= 16 MiB`, CTEs, all-window quadratic caps), AlienOS Wasm32 host fail-closed trap recovery (`opRevokedObjs` & `opRevokedSlots` preservation) vs explicit operator reboot (sticky `framed_ro` trace monotonicity, `bootId` monotonicity, terminal `faulted` state), Wasm32 linear-memory no-wrap/disjointness/resize-cap arithmetic, exact-byte `ffi-state` cache soundness & non-poisoning, `HashStr2` 2-string NULL-isolation injectivity, `PlanFilter` cardinality preservation, `fe_sexpr` depth bounds, fused Star-Join packed slot disjointness & bounds, lazy `ChunkStrDict` load-factor safety, flat `f32-vec` AD row-major injectivity, and custom-section strip preservation (see [AlienPic Playground Design](ALIENPIC-PLAYGROUND-DESIGN.md) and [AlienOS Playground Design](ALIEN-OS-PLAYGROUND-DESIGN.md))
-- **Typed Alien-S (Direct Extracted Leaves):**
-  - **Directory / Files:** [`bench/verify/alien_s/`](../bench/verify/alien_s/) (`AlienSModel`, `ExtractedA64Hal`, `A64HalRefinementProofs`, `ExtractedRuntimeLeaves`, `RuntimeLeavesProofs`, `ExtractedIsrAtomics`, `IsrAtomicsProofs`, `ExtractedAlienFsS2`, `AlienFsS2Proofs`)
-  - **Files:** 9
-  - **Public Theorems:** 156
-  - **Total Theorems:** 303
-  - **Make Target / Notes:** `make verify-alien-s-extract` (also run by `make verify`; byte-exact `build/alien-lean --alien-s ... --check` freshness across 5 generated files, Init-only Lean 4.36.0 `AlienSModel` prelude including universal `sPopcntSwar_eq_sPopcnt`, exact MMIO/sysreg/stride-walk trace proofs over all 13 extracted AArch64 HAL leaves, 16 proofs over 5 extracted `(attrs isr)` atomic spinlock/counter leaves, 40 safety & functional proofs over all 7 extracted AlienFS S2 data-plane leaves including exhaustive 256/256 Castagnoli inner-loop refinement, RFC 3720 `0xE3069283` check value, AOSLOG1 framing/tamper/PAD rejection, `INT64_MIN` non-mutation, 12 B FNV-1a read, and 32 B CID snapshot pin, and full SWAR + scalar-tail functional correctness proofs over all 4 extracted standalone portable runtime leaves `rt_w1d_eq_bytes_raw` (portable/AArch64; x86-64 uses hand-assembled SSE2), `rt_w1d_cmp_bytes`, `rt_w1d_find_byte_raw`, and `rt_w1n_scan_dec_exp` (`<= 10^15 + 9`), with 156/156 `#print axioms` and SHA-256 statement pins; see [Typed Alien-S](ALIEN-S.md))
+- **Typed Alien-S (Direct Extracted Leaves & Dual-Body Hardware-Leaf Contract):**
+  - **Directory / Files:** [`bench/verify/alien_s/`](../bench/verify/alien_s/) (`AlienSModel`, `ExtractedA64Hal`, `A64HalRefinementProofs`, `ExtractedRuntimeLeaves`, `RuntimeLeavesProofs`, `DualBodyLeafContract`, `ExtractedIsrAtomics`, `IsrAtomicsProofs`, `ExtractedAlienFsS2`, `AlienFsS2Proofs`)
+  - **Files:** 10
+  - **Public Theorems:** 176
+  - **Total Theorems:** 323
+  - **Make Target / Notes:** `make verify-alien-s-extract` (also run by `make verify`; plus `make verify-hw-leaves` for cross-pillar A/B parity); byte-exact `build/alien-lean --alien-s ... --check` freshness across 5 generated files, Init-only Lean 4.36.0 `AlienSModel` prelude including universal `sPopcntSwar_eq_sPopcnt`, exact MMIO/sysreg/stride-walk trace proofs over all 13 extracted AArch64 HAL leaves, 16 proofs over 5 extracted `(attrs isr)` atomic spinlock/counter leaves, 40 safety & functional proofs over all 7 extracted AlienFS S2 data-plane leaves including exhaustive 256/256 Castagnoli inner-loop refinement, RFC 3720 `0xE3069283` check value, AOSLOG1 framing/tamper/PAD rejection, `INT64_MIN` non-mutation, 12 B FNV-1a read, and 32 B CID snapshot pin, full SWAR + scalar-tail functional correctness proofs over all 4 extracted standalone portable runtime leaves `rt_w1d_eq_bytes_raw` (portable/AArch64; x86-64 uses hand-assembled SSE2), `rt_w1d_cmp_bytes`, `rt_w1d_find_byte_raw`, and `rt_w1n_scan_dec_exp` (`<= 10^15 + 9`), and 20 universal dual-body / multi-tier / bounded-error / rejection-parity hardware-leaf refinement theorems in `DualBodyLeafContract`, with 176/176 `#print axioms` and SHA-256 statement pins; see [Typed Alien-S](ALIEN-S.md) and [Dual-Body Verified Hardware Leaves](VERIFIED-HARDWARE-LEAVES.md)
 - **Zstandard RFC 8878 (Extracted + Operational Models):**
   - **Directory / Files:** [`bench/verify/zstd/`](../bench/verify/zstd/) (`ZstdFseExtracted`, `ZstdFrameExtracted`, `ZstdFseHuffProof`, `ZstdSeqFrameProof`)
   - **Files:** 4
@@ -747,9 +747,9 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Make Target / Notes:** `make verify-train` (also run by `make verify`; calls `run_verify.aln --verify-acr-file` on all 3 files plus `./bench/verify/train/verify_lean.sh`, proving 256-byte static slab alignment, non-overlapping disjointness, exact admission-bound soundness, LoRA/GRPO token-count & clipping bounds, and byte-exact `rfl` parity of all 13 top-level `(off, sz)` regions across `W1_1B_none`, `W1_1B_full`, `W2_3B_full`, `W3_8B_lora`, `W4_8B_grpo`, and boundary shapes; `0 sorry`, `0 native_decide`, `#print axioms` audited; see [AlienTrain-GPU Design](ALIEN-TRAIN-GPU-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **233**
-  - **Public Theorems:** **10,744**
-  - **Total Theorems:** **13,786**
+  - **Files:** **234**
+  - **Public Theorems:** **10,764**
+  - **Total Theorems:** **13,806**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
