@@ -562,6 +562,10 @@
             (_ nil)))
          (_ nil)))
       (_ nil))
+    (chk-sat? (cat "(set-logic QF_LRA)(declare-const x0 Real)(assert "
+                (repeat-text 29 "(not " nil) "(= x0 0)" (repeat-text 29 ")" nil) ")"))
+    (chk-unsat? (cat "(set-logic QF_LRA)(declare-const x0 Real)(assert "
+                  (repeat-text 31 "(not " nil) "(= x0 0)" (repeat-text 31 ")" nil) ")(assert (= x0 0))"))
     (chk-sat? (cat "(set-logic QF_LRA)(declare-const x0 Real)(declare-const x1 Real)(assert "
                 (repeat-text 60 "(not " nil) "(<= (- x0 x1) 5)" (repeat-text 60 ")" nil) ")"))
     (chk-unsat? (cat "(set-logic QF_LRA)(declare-const x0 Real)(declare-const x1 Real)(assert "
@@ -599,13 +603,87 @@
          (fx= (len (l/lra-mask-conflict (i32-vec-make 0 0) empty 0)) 0)
          (null (l/lra-mask-block (i32-vec-make 0 0) empty 0)))))
 
-;; Runs the exact same corpus under default and 64 KiB GC settings.
-;; Runs cutoff? (which allocates a 2.1 MiB oversized-input fixture) last so dead fixture bytes do not linger in old gen across fuzz.
+;; Verifies smt-verify-model fast path rejects forged unreduced power-of-2 q/Rat values (2/2, 0/2, 2/4)
+;; while accepting canonical reduced rationals (-3/4, 1/256, 0, 1/2, 1) on parse-fast programs.
+(def- (cast-rat a) ((x a)) -> q/Rat (let ((y (if (eq 0 1) 0 x))) y))
+
+;; Casts an arbitrary value to the expected type for forged-payload and internal-slot inspection under --strict-types.
+(def- (cast-any a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
+
+;; Reads SmtProgram slot 4 (raw input on parse-fast, "" on the general parser) for native depth-cap path verification.
+(def- prog-fast-src ((p s/SmtProgram)) -> str
+  (let (((v (vec str)) (cast-any p))) (at v 4)))
+
+;; Pins pf-term depth cap 24 natively: 21 nested nots around (= x0 0) stay on parse-fast, 22 fall back to general parser.
+(def- smt-parse-depth-cap-ok? () -> bool
+  (let* ((lim (s/smt-default-limits))
+         (s21 (cat "(set-logic QF_LRA)(declare-const x0 Real)(assert " (repeat-text 21 "(not " nil) "(= x0 0)" (repeat-text 21 ")" nil) ")"))
+         (s22 (cat "(set-logic QF_LRA)(declare-const x0 Real)(assert " (repeat-text 22 "(not " nil) "(= x0 0)" (repeat-text 22 ")" nil) ")")))
+    (and
+      (match (s/smt-parse lim s21)
+        ((r/Ok p)
+         (and (equal (prog-fast-src p) s21)
+              (match (s/smt-solve p) ((r/Ok (s/SmtSat m)) (s/smt-verify-model p m)) (_ nil))))
+        (_ nil))
+      (match (s/smt-parse lim s22)
+        ((r/Ok p)
+         (and (equal (prog-fast-src p) "")
+              (match (s/smt-solve p) ((r/Ok (s/SmtSat m)) (s/smt-verify-model p m)) (_ nil))))
+        (_ nil)))))
+
+(def- smt-verify-unreduced-rat-ok? () -> bool
+  (let ((lim (s/smt-default-limits)))
+    (match (s/smt-parse lim "(set-logic QF_LRA) (declare-const x Real) (assert (= (* 2 x) 1))")
+      ((r/Err _) nil)
+      ((r/Ok p)
+       (match (s/smt-solve p)
+         ((r/Err _) nil)
+         ((r/Ok (s/SmtSat m))
+          (let* ((half (match (q/rat-make 1 2) ((r/Ok rv) rv) ((r/Err _) (q/rat-zero))))
+                 (m-ok (put m 0 (s/RealValue half)))
+                 (m-24 (put m 0 (s/RealValue (cast-rat (vec (quote __struct_rational/rat) 2 4)))))
+                 (m-48 (put m 0 (s/RealValue (cast-rat (vec (quote __struct_rational/rat) 4 8))))))
+            (and (s/smt-verify-model p m-ok)
+                 (not (s/smt-verify-model p m-24))
+                 (not (s/smt-verify-model p m-48))
+                 (match (s/smt-parse lim "(set-logic QF_LRA) (declare-const x Real) (assert (= x 1))")
+                   ((r/Err _) nil)
+                   ((r/Ok p1)
+                    (match (s/smt-solve p1)
+                      ((r/Err _) nil)
+                      ((r/Ok (s/SmtSat m1))
+                       (and (s/smt-verify-model p1 m1)
+                            (not (s/smt-verify-model p1 (put m1 0 (s/RealValue (cast-rat (vec (quote __struct_rational/rat) 2 2))))))
+                            (match (s/smt-parse lim "(set-logic QF_LRA) (declare-const x Real) (assert (= x x))")
+                              ((r/Err _) nil)
+                              ((r/Ok px)
+                               (match (s/smt-solve px)
+                                 ((r/Err _) nil)
+                                 ((r/Ok (s/SmtSat mx))
+                                  (let ((r-neg34 (match (q/rat-make -3 4) ((r/Ok rv) rv) ((r/Err _) (q/rat-zero))))
+                                        (r-1256 (match (q/rat-make 1 256) ((r/Ok rv) rv) ((r/Err _) (q/rat-zero)))))
+                                    (and (not (s/smt-verify-model px (put mx 0 (s/RealValue (cast-rat (vec (quote __struct_rational/rat) 0 2))))))
+                                         (not (s/smt-verify-model px (put mx 0 (s/RealValue (cast-rat (vec (quote __struct_rational/rat) 0 256))))))
+                                         (not (s/smt-verify-model px (put mx 0 (s/RealValue (cast-rat (vec (quote __struct_rational/rat) -2 4))))))
+                                         (not (s/smt-verify-model px (put mx 0 (s/RealValue (cast-rat (vec (quote __struct_rational/rat) 2 128))))))
+                                         (not (s/smt-verify-model px (put mx 0 (s/RealValue (cast-rat (vec (quote __struct_rational/rat) 6 256))))))
+                                         (s/smt-verify-model px (put mx 0 (s/RealValue (q/rat-zero))))
+                                         (s/smt-verify-model px (put mx 0 (s/RealValue r-neg34)))
+                                         (s/smt-verify-model px (put mx 0 (s/RealValue r-1256))))))
+                                 (_ nil))))))
+                      (_ nil)))))))
+         (_ nil))))))
+
+;; Runs only the 50,000-input malformed corpus and cutoff checks so PEAK_LIVE measures corpus heap without pre-corpus fixtures.
+(def fuzz-main () -> str
+  (let ((res (fuzz 50000 719)))
+    (if (cutoff?) res "SMT_EDGE_FAIL limits")))
+
+;; Runs all regression checks and the exact same 50,000-input corpus under default and 64 KiB GC settings.
 (def main () -> str
   (if (and (wides? '(1152921504606846976 4611686018427387904 -9223372036854775808 1267650600228229401496703205376))
         (euf-chain-ok? 172) (euf-chain-ok? 352) (comments-ok?)
         (lra-bigint-ok?) (lra-strict-ok?) (push-pop-ok?) (euf-cyclic-ok?) (smt-dpllt-ok?) (smt-swing115-ok?) (smt-adv-regress-ok?)
-        (lra-mask-guards-ok?))
-    (let ((res (fuzz 50000 719)))
-      (if (cutoff?) res "SMT_EDGE_FAIL limits"))
+        (lra-mask-guards-ok?) (smt-verify-unreduced-rat-ok?) (smt-parse-depth-cap-ok?))
+    (fuzz-main)
     "SMT_EDGE_FAIL limits"))
