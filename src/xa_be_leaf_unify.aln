@@ -1337,6 +1337,8 @@
                              (and g (or (equal op "l.and") (equal op "l.or") (equal op "l.xor"))))
                          (xa-be-leaf-ub-r12-reads-p ref (xa-air-inst-args (car is))))
                     (and g (equal op "l.and") (xa-be-leaf-ub-r12-shr-read-p ref (xa-air-inst-args (car is))))
+                    (and g (equal op "l.shl") (xa-be-leaf-rw-imm-s (xa-be-leaf-rw-arg (car is) 0))
+                         (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg (car is) 1)))
                     (and (equal op "l.shl") (xa-be-leaf-rw-sar-src ref (xa-be-leaf-rw-vname (xa-be-leaf-rw-arg (car is) 0)))))))
          (xa-be-leaf-ub-r12-is ref (cdr is) (cons (xa-be-leaf-rw-d0 (car is)) acc) g))
         (t (xa-be-leaf-ub-r12-is ref (cdr is) acc g))))
