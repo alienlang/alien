@@ -818,6 +818,81 @@
           (fs-check "R8 SSA hygiene C99 -O1 == -O2 == ref parity"
             (and (fx= (at p1 0) 0) (fx= (at p2 0) 0) (equal (at p1 1) "OK\n") (equal (at p2 1) "OK\n"))))))))
 
+;; Regression: freestanding x86-64 -O2 32-bit memory-operand fusion (`cmp-mi32` op 390, `or32-rm` op 391),
+;; MIR verification under `--strict-unpriv`, and live C99 parity across `-O1` and `-O2`.
+(def- fs-test-mem32-fuse ((comp str) (irv str) (dir str)) -> bool (!io !fs !exec)
+  (let* ((d (cat dir "/mem32_fuse"))
+         (_mk (sh/mkdir-p d))
+         (src (cat d "/mem32.aln"))
+         (o1-o (cat d "/m32_x64_o1.o"))
+         (o1-m (cat d "/m32_x64_o1.mir"))
+         (o2-o (cat d "/m32_x64_o2.o"))
+         (o2-m (cat d "/m32_x64_o2.mir"))
+         (a2-o (cat d "/m32_a64_o2.o"))
+         (a2-m (cat d "/m32_a64_o2.mir"))
+         (gcc (sh/which "gcc")))
+    (write-file src
+      (cat "(struct-layout Pair32 (a u32) (b u32))\n"
+           "(def check_cmp0 ((buf (slice u8))) -> i64\n"
+           "  (if (< (len buf) 8) (return -1))\n"
+           "  (let ((x i64 (field-get Pair32 a buf 0)))\n"
+           "    (if (= x 0) (return 10) (return 20))))\n"
+           "(def check_cmp7 ((buf (slice u8))) -> i64\n"
+           "  (if (< (len buf) 8) (return -1))\n"
+           "  (let ((x i64 (field-get Pair32 a buf 0)))\n"
+           "    (if (= x 7) (return 11) (return 21))))\n"
+           "(def check_or ((buf (slice u8)) (out (slice u8 mut)) (k i64)) -> i64\n"
+           "  (if (< (len buf) 8) (return -1))\n"
+           "  (if (< (len out) 8) (return -1))\n"
+           "  (let* ((x i64 (field-get Pair32 a buf 0))\n"
+           "         (y i64 (field-get Pair32 b buf 0))\n"
+           "         (z i64 (bit-or x y)))\n"
+           "    (if (= z 0)\n"
+           "      (progn (put-u64! out 0 (len out)) (return k))\n"
+           "      (progn (put-u64! out 0 z) (return (len out))))))\n"))
+    (fs-expect-ok comp "mem32-fuse: x86-64-none -O1"
+      (list "--target" "x86-64-none" "-O1" "--file" src "--out-obj" o1-o "--emit-mir" o1-m))
+    (fs-verify-mir irv "x86-64" o1-m "mem32-fuse: x86-64-none -O1 MIR")
+    (fs-expect-ok comp "mem32-fuse: x86-64-none -O2"
+      (list "--target" "x86-64-none" "-O2" "--file" src "--out-obj" o2-o "--emit-mir" o2-m))
+    (let ((mir2 (read-file o2-m)))
+      (fs-check "mem32-fuse: x86-64-none -O2 emits op 390 (cmp-mi32) and op 391 (or32-rm)"
+        (and (fx>= (string-find mir2 "(390 " 0) 0) (fx>= (string-find mir2 "(391 " 0) 0))))
+    (fs-verify-mir irv "x86-64" o2-m "mem32-fuse: x86-64-none -O2 MIR")
+    (fs-expect-ok comp "mem32-fuse: aarch64-none -O2"
+      (list "--target" "aarch64-none" "-O2" "--file" src "--out-obj" a2-o "--emit-mir" a2-m))
+    (fs-verify-mir irv "aarch64" a2-m "mem32-fuse: aarch64-none -O2 MIR")
+    (if (not (stringp gcc))
+      (progn (print "[SKIP] mem32-fuse live C99 check: gcc not found") t)
+      (let ((csrc (cat d "/chk.c"))
+            (e1 (cat d "/e1"))
+            (e2 (cat d "/e2")))
+        (write-file csrc
+          (cat "#include <stdint.h>\n#include <stdio.h>\n"
+               "extern int64_t check_cmp0(const uint8_t *p, int64_t n);\n"
+               "extern int64_t check_cmp7(const uint8_t *p, int64_t n);\n"
+               "extern int64_t check_or(const uint8_t *p, int64_t n, uint8_t *o, int64_t on, int64_t k);\n"
+               "int main(void) {\n"
+               "  uint32_t b0[2] = {0, 0}, b1[2] = {7, 0}, b2[2] = {0, 0x80000004u}, b3[2] = {3, 4};\n"
+               "  uint64_t out = 0;\n"
+               "  if (check_cmp0((const uint8_t*)b0, 8) != 10) return 1;\n"
+               "  if (check_cmp0((const uint8_t*)b1, 8) != 20) return 2;\n"
+               "  if (check_cmp0((const uint8_t*)b0, 4) != -1) return 3;\n"
+               "  if (check_cmp7((const uint8_t*)b1, 8) != 11) return 4;\n"
+               "  if (check_cmp7((const uint8_t*)b3, 8) != 21) return 5;\n"
+               "  if (check_or((const uint8_t*)b0, 8, (uint8_t*)&out, 8, 99) != 99 || out != 8) return 6;\n"
+               "  if (check_or((const uint8_t*)b2, 8, (uint8_t*)&out, 8, 99) != 8 || out != 0x80000004ull) return 7;\n"
+               "  if (check_or((const uint8_t*)b3, 8, (uint8_t*)&out, 8, 99) != 8 || out != 7) return 8;\n"
+               "  printf(\"OK\\n\");\n  return 0;\n}\n"))
+        (fs-check "mem32-fuse C99 -O1 link"
+          (fx= (at (sys-exec (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" csrc o1-o "-o" e1) "") 0) 0))
+        (fs-check "mem32-fuse C99 -O2 link"
+          (fx= (at (sys-exec (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" csrc o2-o "-o" e2) "") 0) 0))
+        (let ((p1 (sys-exec (list e1) ""))
+              (p2 (sys-exec (list e2) "")))
+          (fs-check "mem32-fuse C99 -O1 == -O2 == ref parity"
+            (and (fx= (at p1 0) 0) (fx= (at p2 0) 0) (equal (at p1 1) "OK\n") (equal (at p2 1) "OK\n"))))))))
+
 ;; Main test entrypoint invoked by `alien-run` or `alien-runner`.
 (def xa-cli-main () (!io !fs !exec !try)
   (let* ((comp (fs-bin "COMPILER" "build/alien-compiler"))
@@ -835,6 +910,7 @@
     (fs-test-r1-hoist-and-irv-regs comp irv dir)
     (fs-test-r17-bt-rr comp irv dir)
     (fs-test-r8-ssa-hygiene comp irv dir)
+    (fs-test-mem32-fuse comp irv dir)
     (sh/rm-rf dir)
     (print "[OK] Wave 1 freestanding core test suite passed!")
     0))
