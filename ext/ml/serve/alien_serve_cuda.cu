@@ -418,13 +418,31 @@ struct LtPlan {
     bool has_algo = false;
 };
 
+struct LtPlanKey {
+    int32_t M = 0;
+    int32_t N = 0;
+    int32_t K = 0;
+    bool operator==(const LtPlanKey& o) const {
+        return M == o.M && N == o.N && K == o.K;
+    }
+};
+
+struct LtPlanKeyHash {
+    size_t operator()(const LtPlanKey& k) const {
+        uint64_t h = (uint64_t)(uint32_t)k.M * 0x9E3779B97F4A7C15ULL;
+        h ^= (uint64_t)(uint32_t)k.N * 0xBF58476D1CE4E5B9ULL + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+        h ^= (uint64_t)(uint32_t)k.K * 0x94D049BB133111EBULL + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2);
+        return (size_t)h;
+    }
+};
+
 struct AsEngine {
     AsModelInfo info{};
     cudaStream_t stream = nullptr;
     cublasLtHandle_t lt_handle = nullptr;
     void* lt_workspace = nullptr;
     size_t lt_workspace_bytes = 64 * 1024 * 1024;
-    std::unordered_map<uint64_t, LtPlan> lt_cache;
+    std::unordered_map<LtPlanKey, LtPlan, LtPlanKeyHash> lt_cache;
 
     /* Model weights */
     __nv_bfloat16* d_embed = nullptr;    /* [V, H] */
@@ -586,16 +604,17 @@ static bool load_and_repack_awq_part(
     }
 
     dim3 blk(256);
-    dim3 grd(((K / 8) + 255) / 256, N);
+    dim3 grd(N, ((K / 8) + 255) / 256);
     k_awq_repack<<<grd, blk, 0, stream>>>(d_qw_dst, d_sc_dst, d_zp_dst, d_qw_raw, d_qz_raw, d_sc_raw, N, K);
     cudaStreamSynchronize(stream);
     cudaFree(d_qw_raw); cudaFree(d_qz_raw); cudaFree(d_sc_raw);
     return cudaGetLastError() == cudaSuccess;
 }
 
-static void build_awq_col_view(AwqMatrix& m, cudaStream_t stream) {
-    dim3 g(((m.K / 32) + 255) / 256, m.N);
+static bool build_awq_col_view(AwqMatrix& m, cudaStream_t stream) {
+    dim3 g(m.N, ((m.K / 32) + 255) / 256);
     k_awq_build_marlin<<<g, 256, 0, stream>>>(m.qw_marlin, m.sz_col, m.sz_row, m.qw, m.scales, m.zeros, m.N, m.K);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 static bool alloc_awq_matrix(AwqMatrix& m, int32_t N, int32_t K, int64_t& byte_acc) {
@@ -639,7 +658,7 @@ static void run_cublaslt_bf16(
         };
         for (int b : kBuckets) { if (M <= b) { M_eff = b; break; } }
     }
-    uint64_t key = ((uint64_t)(uint32_t)M_eff << 42) | ((uint64_t)(uint32_t)N << 21) | (uint64_t)(uint32_t)K;
+    LtPlanKey key{M_eff, N, K};
     auto it = eng->lt_cache.find(key);
     LtPlan* plan = nullptr;
     if (it == eng->lt_cache.end()) {
@@ -761,7 +780,9 @@ static void run_cublaslt_bf16(
                         best_ms = ms; best_algo = algo; have_best = true; best_is_fp32 = is_fp32_cand;
                     }
                 };
+#ifndef AS_MOCK_CUDA_RUNTIME_H
                 int probed_valid = 0;
+#endif
                 for (int i = 0; i < returned; ++i) {
                     if (!cand_valid[i]) continue;
                     if (M_eff >= 6 && cand_ok[i] && cand_sk[i] <= sk_cap) {
@@ -966,7 +987,7 @@ static void run_linear(
         } else {
             /* Large Prefill (> awq_uses_marlin cutoff: M > 256 Hopper, M > 384/512 Ampere):
              * 100%-coalesced vectorized lop3 dequant + startup-autotuned cuBLASLt */
-            dim3 dgrd(((K / 8) + 255) / 256, N);
+            dim3 dgrd(N, ((K / 8) + 255) / 256);
             k_awq_dequant_to_bf16<<<dgrd, 256, 0, eng->stream>>>(eng->d_awq_dequant, W_awq->qw, W_awq->sz_row, N, K);
             run_cublaslt_bf16(eng, Y, X, eng->d_awq_dequant, M_bucket, N, K);
         }
@@ -1235,8 +1256,10 @@ AsEngine* as_engine_create(
     }
 
     auto* eng = new AsEngine();
+    (void)cudaGetLastError();
     auto fail_create = [&](const char* msg) -> AsEngine* {
         if (msg) fprintf(stderr, "[AlienServe] %s\n", msg);
+        (void)cudaGetLastError();
         as_engine_destroy(eng);
         return nullptr;
     };
@@ -1244,6 +1267,7 @@ AsEngine* as_engine_create(
     cudaError_t _e = (call); \
     if (_e != cudaSuccess) { \
         fprintf(stderr, "[AlienServe CUDA ERROR] %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(_e)); \
+        (void)cudaGetLastError(); \
         as_engine_destroy(eng); return nullptr; \
     } \
 } while (0)
@@ -1294,8 +1318,10 @@ AsEngine* as_engine_create(
     int64_t kv_dim64 = (int64_t)inf.num_kv_heads * AS_HEAD_DIM;
     if (q_dim64 + 2 * kv_dim64 > INT32_MAX ||
         (int64_t)inf.intermediate_size * 2 > INT32_MAX ||
-        (int64_t)inf.hidden_size * 2 > INT32_MAX) {
-        return fail_create("Unsupported model geometry (dimension product exceeds int32)");
+        (int64_t)inf.hidden_size * 2 > INT32_MAX ||
+        (int64_t)inf.num_attention_heads + (int64_t)inf.num_kv_heads > 65535 ||
+        inf.hidden_size > 134215680 || inf.intermediate_size > 134215680) {
+        return fail_create("Unsupported model geometry (dimension exceeds int32 or CUDA grid limits)");
     }
 
     /* Parse scalar or array eos_token_id from config.json AND generation_config.json */
@@ -1489,10 +1515,12 @@ AsEngine* as_engine_create(
                 !load_and_repack_awq_part(repo, p + ".mlp.down_proj", lw.awq_down.qw, lw.awq_down.scales, lw.awq_down.zeros, H, FFN, eng->stream)) {
                 return fail_create("Failed to load/repack AWQ layer weights");
             }
-            build_awq_col_view(lw.awq_qkv, eng->stream);
-            build_awq_col_view(lw.awq_o, eng->stream);
-            build_awq_col_view(lw.awq_gate_up, eng->stream);
-            build_awq_col_view(lw.awq_down, eng->stream);
+            if (!build_awq_col_view(lw.awq_qkv, eng->stream) ||
+                !build_awq_col_view(lw.awq_o, eng->stream) ||
+                !build_awq_col_view(lw.awq_gate_up, eng->stream) ||
+                !build_awq_col_view(lw.awq_down, eng->stream)) {
+                return fail_create("Failed to build AWQ Marlin column views");
+            }
         }
     }
     CREATE_CUDA_CHECK(cudaStreamSynchronize(eng->stream));
@@ -2056,7 +2084,7 @@ float as_engine_verify_awq_dequant(AsEngine* eng, int32_t layer_idx, const float
     /* 1. Verify exact FP32 AWQ dequant matches reference oracle */
     float* d_fp32 = nullptr;
     if (cudaMalloc(&d_fp32, (size_t)m.N * m.K * sizeof(float)) != cudaSuccess) return -3.0f;
-    dim3 dgrd(((m.K / 8) + 255) / 256, m.N);
+    dim3 dgrd(m.N, ((m.K / 8) + 255) / 256);
     k_awq_dequant_to_fp32<<<dgrd, 256, 0, eng->stream>>>(d_fp32, m.qw, m.scales, m.zeros, m.N, m.K);
     /* 2. Verify ACTUAL production serving path (packed FP16 sz_row + lop3 k_awq_dequant_to_bf16) matches BF16 oracle! */
     __nv_bfloat16* d_bf16 = nullptr;
@@ -2096,6 +2124,7 @@ float as_engine_verify_awq_dequant(AsEngine* eng, int32_t layer_idx, const float
 }
 
 int64_t as_engine_gpu_mem_used(AsEngine* eng) {
+    (void)eng;
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return -1;
     return (int64_t)(total_b - free_b);
