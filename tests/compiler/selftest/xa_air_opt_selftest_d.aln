@@ -879,21 +879,39 @@
          (dp-f (if (xa-air-err-p dp-p) nil (xa-air-opt-l-dom-prop-fn (car (xa-air-mod-funcs (cdr dp-p))))))
          (dp-hcase-ok (and (not (null dp-f))
                            (equal (str (xa-air-term-op (xa-air-blk-term (vec-ref (xa-air-fn-blocks dp-f) 2)))) "br")))
-         ;; Neon M1: `-O1` leaf filter rejects untyped `h.fx.add` and `rt_b_eq` -> `h.f64.unbox`, admits proven-fix `h.fx.add`.
+         ;; Neon M1 + Wave 27: `-O1` leaf filter rejects untyped/bool/bignum operands while admitting nested proven f64/fix chains.
          (o1src (cat "(air-module st_o1_leaf\n"
                      "  (func u_fx ((x val) (y val)) -> (val) (attrs (effects trap))\n"
                      "    (block b0 ((x val) (y val)) (= (r val) (h.fx.add x y)) (ret r)))\n"
                      "  (func t_fx ((x val (fix)) (y val (fix))) -> (val) (attrs)\n"
                      "    (block b0 ((x val (fix)) (y val (fix))) (= (r val) (h.fx.add x y)) (ret r)))\n"
                      "  (func bad_u ((x val) (y val)) -> (f64) (attrs (effects trap))\n"
-                     "    (block b0 ((x val) (y val)) (= (e val) (call.rt (sym rt_b_eq) x y)) (= (d f64) (h.f64.unbox e)) (ret d))))"))
+                     "    (block b0 ((x val) (y val)) (= (e val) (call.rt (sym rt_b_eq) x y)) (= (d f64) (h.f64.unbox e)) (ret d)))\n"
+                     "  (func lerp_f ((a f64) (b f64) (w f64)) -> (f64) (attrs)\n"
+                     "    (block b0 ((a f64) (b f64) (w f64)) (= (ba val) (h.f64.box a)) (= (bb val) (h.f64.box b)) (= (bw val) (h.f64.box w))\n"
+                     "      (= (r0 val) (call.rt (sym rt_b_f64_sub) bb ba)) (= (r1 val) (call.rt (sym rt_b_f64_mul) bw r0))\n"
+                     "      (= (r2 val) (call.rt (sym rt_b_f64_add) ba r1)) (= (u f64) (h.f64.unbox r2)) (ret u)))\n"
+                     "  (func fx_ch ((a val (fix)) (b val (fix))) -> (val) (attrs)\n"
+                     "    (block b0 ((a val (fix)) (b val (fix))) (= (k val) (h.const (i 1))) (= (r0 val) (h.fx.add a k)) (= (r1 val) (h.fx.mul b r0)) (ret r1)))\n"
+                     "  (func bad_big ((a val (fix))) -> (val) (attrs (effects trap))\n"
+                     "    (block b0 ((a val (fix))) (= (k val) (h.const (i 4611686018427387904))) (= (r val) (h.fx.add a k)) (ret r)))\n"
+                     "  (func bad_cmp ((a val (fix)) (b val (fix))) -> (val) (attrs (effects trap))\n"
+                     "    (block b0 ((a val (fix)) (b val (fix))) (= (c val) (h.fx.lt a b)) (= (r val) (h.fx.add a c)) (ret r)))\n"
+                     "  (func bad_fcmp ((a f64) (b f64)) -> (val) (attrs (effects trap))\n"
+                     "    (block b0 ((a f64) (b f64)) (= (ba val) (h.f64.box a)) (= (bb val) (h.f64.box b))\n"
+                     "      (= (c val) (call.rt (sym rt_b_f64_lt) ba bb)) (= (r val) (call.rt (sym rt_b_f64_add) ba c)) (ret r))))"))
          (o1p (xa-air-parse-str o1src))
          (o1fs (if (xa-air-err-p o1p) nil (xa-air-mod-funcs (cdr o1p))))
-         (o1cm (if (and (pairp o1fs) (pairp (cdr o1fs)) (pairp (cddr o1fs)))
-                 (put (put (put (map) "u_fx" (nth 0 o1fs)) "t_fx" (nth 1 o1fs)) "bad_u" (nth 2 o1fs)) nil))
-         (o1res (if (null o1cm) nil (xa-air-m4b-o1-leaf-cands '("u_fx" "t_fx" "bad_u") o1cm (map) (map) (map))))
+         (o1ns '("u_fx" "t_fx" "bad_u" "lerp_f" "fx_ch" "bad_big" "bad_cmp" "bad_fcmp"))
+         (o1cm (if (fx= (xa-list-len o1fs) 8)
+                 (put (put (put (put (put (put (put (put (map) "u_fx" (nth 0 o1fs)) "t_fx" (nth 1 o1fs))
+                                          "bad_u" (nth 2 o1fs)) "lerp_f" (nth 3 o1fs)) "fx_ch" (nth 4 o1fs))
+                                "bad_big" (nth 5 o1fs)) "bad_cmp" (nth 6 o1fs)) "bad_fcmp" (nth 7 o1fs))
+                 nil))
+         (o1res (if (null o1cm) nil (xa-air-m4b-o1-leaf-cands o1ns o1cm (put (map) "lerp_f" 0) (map) (map))))
          (o1-leaf-ok (and (not (null o1res)) (not (has (car o1res) "u_fx")) (not (has (car o1res) "bad_u"))
-                          (has (car o1res) "t_fx"))))
+                          (not (has (car o1res) "bad_big")) (not (has (car o1res) "bad_cmp")) (not (has (car o1res) "bad_fcmp"))
+                          (has (car o1res) "t_fx") (has (car o1res) "lerp_f") (has (car o1res) "fx_ch"))))
     (and (not (null pblk)) (null pfs)
          (not (null lcal)) (null (xa-air-opt-kb-param-rng lfs))
          dp-keep kb-ovf dp-hcase-ok o1-leaf-ok)))
