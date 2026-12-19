@@ -4,12 +4,13 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean. Specification: §12.2.
 
 (module browser.web_live_v17
-  (export PresentedBoxV17 make-presentedboxv17 presentedboxv17-p
+  (export PresentedBoxV17 make-presentedboxv17 make-presentedboxv17-o pbox-for-strip presentedboxv17-p at-pb
           presentedboxv17-uid presentedboxv17-dom-id presentedboxv17-x presentedboxv17-y
           presentedboxv17-w presentedboxv17-h presentedboxv17-href presentedboxv17-click
           presentedboxv17-ctl-id presentedboxv17-scroll-uid presentedboxv17-mat
           presentedboxv17-clip-x0 presentedboxv17-clip-y0 presentedboxv17-clip-x1 presentedboxv17-clip-y1
-          presentedboxv17-filtered presentedboxv17-interactive
+          presentedboxv17-filtered presentedboxv17-interactive presentedboxv17-opaque presentedboxv17-rad-px
+          presentedboxv17-grad presentedboxv17-eff-op presentedboxv17-bdr-px
           PresentedScrollV17 make-presentedscrollv17 presentedscrollv17-uid
           presentedscrollv17-x presentedscrollv17-y presentedscrollv17-cw presentedscrollv17-ch
           presentedscrollv17-ctw presentedscrollv17-cth presentedscrollv17-sx presentedscrollv17-sy
@@ -18,7 +19,7 @@
           presentedframe-dark-flags presentedframe-complete presentedframe-root-sy
           presentedframe-max-root-sy presentedframe-scroll-offsets presentedframe-scrollers
           presentedframe-boxes presentedframe-sel-doc
-          empty-presented-frame pf-interactive? pf-hit-dev-box
+          empty-presented-frame pf-interactive? pf-hit-dev-box box-hit-dev? box-opaque-at?
           ScrollOutcome make-scrolloutcome scrolloutcome-ok scrolloutcome-root-sy scrolloutcome-offsets
           pf-scroll-at-dev pf-scroll-root
           v17-blit-object-fit-rgba! v17-blit-canvas-rgba!
@@ -30,19 +31,90 @@
   (import browser.verify_sec :as vs)
   (import common_util :as _cu)
   (import browser.legacy_parse :as lp)
+  (import browser.web_v15 :as w15)
   (import browser.web_v16_sel :as wsel)
   (import browser.web_v16_fx :as w16fx)
   (import browser.web_v17 :as w17)
+  (import browser.web_v18_paint :as p18)
 
-  (def- iclamp ((v i64) (lo i64) (hi i64)) -> i64 (_cu/imax lo (_cu/imin hi v)))
 
-  ;; One admitted paint-committed box in PresentedFrame with composed CSS-space affine matrix and clip rect.
-  (struct PresentedBoxV17
+  ;; One admitted paint-committed box in PresentedFrame with composed CSS-space affine matrix, clip rect, opacity occlusion, corner radius & optional gradient.
+  (struct PresentedBoxV17Data
     (uid i64) (dom-id i64) (x i64) (y i64) (w i64) (h i64)
     (href str) (click str) (ctl-id str) (scroll-uid i64)
     (mat w16fx/Mat2D)
     (clip-x0 i64) (clip-y0 i64) (clip-x1 i64) (clip-y1 i64)
-    (filtered bool) (interactive bool))
+    (filtered bool) (interactive bool) (opaque bool) (rad-px i64) (grad str) (eff-op-pk i64) (bdr-px i64))
+
+  ;; Public alias for presented V17 paint box records.
+  (type PresentedBoxV17 PresentedBoxV17Data)
+
+  ;; Construct a full 22-field `PresentedBoxV17` with radius, gradient, opacity, and border width.
+  (def make-presentedboxv17-o ((uid i64) (did i64) (x i64) (y i64) (w i64) (h i64)
+                               (href str) (clk str) (cid str) (suid i64) (mat w16fx/Mat2D)
+                               (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (filt bool) (inter bool)
+                               (opq bool) (rad i64) (grad str) (eff-op i64) (bdr-px i64)) -> PresentedBoxV17
+    (make-presentedboxv17data uid did x y w h href clk cid suid mat cx0 cy0 cx1 cy1 filt inter opq rad grad eff-op bdr-px))
+
+  ;; Construct a 17-field `PresentedBoxV17` with default opaque alpha and zero border/gradient.
+  (def make-presentedboxv17 ((uid i64) (did i64) (x i64) (y i64) (w i64) (h i64)
+                             (href str) (clk str) (cid str) (suid i64) (mat w16fx/Mat2D)
+                             (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (filt bool) (inter bool)) -> PresentedBoxV17
+    (make-presentedboxv17data uid did x y w h href clk cid suid mat cx0 cy0 cx1 cy1 filt inter nil 0 "" 255 0))
+
+  ;; Clone `PresentedBoxV17` `b` for a gradient strip with updated `(clip-y0, clip-y1, opaque, grad)`.
+  (def pbox-for-strip ((b PresentedBoxV17) (ny0 i64) (ny1 i64) (opq bool) (grad str)) -> PresentedBoxV17
+    (make-presentedboxv17data (presentedboxv17data-uid b) (presentedboxv17data-dom-id b) (presentedboxv17data-x b) (presentedboxv17data-y b)
+      (presentedboxv17data-w b) (presentedboxv17data-h b) (presentedboxv17data-href b) (presentedboxv17data-click b) (presentedboxv17data-ctl-id b)
+      (presentedboxv17data-scroll-uid b) (presentedboxv17data-mat b) (presentedboxv17data-clip-x0 b) ny0 (presentedboxv17data-clip-x1 b) ny1
+      nil (presentedboxv17data-interactive b) opq (presentedboxv17data-rad-px b) grad (presentedboxv17data-eff-op-pk b) (presentedboxv17data-bdr-px b)))
+
+  ;; Type predicate for `PresentedBoxV17`.
+  (def (presentedboxv17-p a) ((v a)) -> bool (presentedboxv17data-p v))
+  ;; Return box id (`uid`) of `PresentedBoxV17`.
+  (def presentedboxv17-uid ((b PresentedBoxV17)) -> i64 (presentedboxv17data-uid b))
+  ;; Return display-list index (`dom-id`) of `PresentedBoxV17`.
+  (def presentedboxv17-dom-id ((b PresentedBoxV17)) -> i64 (presentedboxv17data-dom-id b))
+  ;; Return CSS x origin of `PresentedBoxV17`.
+  (def presentedboxv17-x ((b PresentedBoxV17)) -> i64 (presentedboxv17data-x b))
+  ;; Return CSS y origin of `PresentedBoxV17`.
+  (def presentedboxv17-y ((b PresentedBoxV17)) -> i64 (presentedboxv17data-y b))
+  ;; Return CSS width of `PresentedBoxV17`.
+  (def presentedboxv17-w ((b PresentedBoxV17)) -> i64 (presentedboxv17data-w b))
+  ;; Return CSS height of `PresentedBoxV17`.
+  (def presentedboxv17-h ((b PresentedBoxV17)) -> i64 (presentedboxv17data-h b))
+  ;; Return anchor href of `PresentedBoxV17`.
+  (def presentedboxv17-href ((b PresentedBoxV17)) -> str (presentedboxv17data-href b))
+  ;; Return click handler token of `PresentedBoxV17`.
+  (def presentedboxv17-click ((b PresentedBoxV17)) -> str (presentedboxv17data-click b))
+  ;; Return control id of `PresentedBoxV17`.
+  (def presentedboxv17-ctl-id ((b PresentedBoxV17)) -> str (presentedboxv17data-ctl-id b))
+  ;; Return enclosing scrollport uid of `PresentedBoxV17` (`0` for root).
+  (def presentedboxv17-scroll-uid ((b PresentedBoxV17)) -> i64 (presentedboxv17data-scroll-uid b))
+  ;; Return Q16 2D transform matrix of `PresentedBoxV17`.
+  (def presentedboxv17-mat ((b PresentedBoxV17)) -> w16fx/Mat2D (presentedboxv17data-mat b))
+  ;; Return left CSS clip bound of `PresentedBoxV17`.
+  (def presentedboxv17-clip-x0 ((b PresentedBoxV17)) -> i64 (presentedboxv17data-clip-x0 b))
+  ;; Return top CSS clip bound of `PresentedBoxV17`.
+  (def presentedboxv17-clip-y0 ((b PresentedBoxV17)) -> i64 (presentedboxv17data-clip-y0 b))
+  ;; Return right CSS clip bound of `PresentedBoxV17`.
+  (def presentedboxv17-clip-x1 ((b PresentedBoxV17)) -> i64 (presentedboxv17data-clip-x1 b))
+  ;; Return bottom CSS clip bound of `PresentedBoxV17`.
+  (def presentedboxv17-clip-y1 ((b PresentedBoxV17)) -> i64 (presentedboxv17data-clip-y1 b))
+  ;; True when `PresentedBoxV17` has an active CSS filter blocking click-through.
+  (def presentedboxv17-filtered ((b PresentedBoxV17)) -> bool (presentedboxv17data-filtered b))
+  ;; True when `PresentedBoxV17` is an interactive link, control, or JS click target.
+  (def presentedboxv17-interactive ((b PresentedBoxV17)) -> bool (presentedboxv17data-interactive b))
+  ;; True when `PresentedBoxV17` has an opaque solid fill or image at its effective opacity.
+  (def presentedboxv17-opaque ((b PresentedBoxV17)) -> bool (presentedboxv17data-opaque b))
+  ;; Return corner border-radius in CSS px of `PresentedBoxV17`.
+  (def presentedboxv17-rad-px ((b PresentedBoxV17)) -> i64 (presentedboxv17data-rad-px b))
+  ;; Return serialized CSS gradient descriptor of `PresentedBoxV17`.
+  (def presentedboxv17-grad ((b PresentedBoxV17)) -> str (presentedboxv17data-grad b))
+  ;; Return effective opacity `[0..255]` of `PresentedBoxV17` (low 8 bits of packed `eff-op-pk` field; bits 8..15 hold raw solid background alpha `[0..255]`).
+  (def presentedboxv17-eff-op ((b PresentedBoxV17)) -> i64 (fxand (presentedboxv17data-eff-op-pk b) 255))
+  ;; Return border width in CSS px of `PresentedBoxV17`.
+  (def presentedboxv17-bdr-px ((b PresentedBoxV17)) -> i64 (presentedboxv17data-bdr-px b))
 
   ;; One admitted bounded inner scroll container in PresentedFrame (`#67`).
   (struct PresentedScrollV17
@@ -80,53 +152,120 @@
                     (fx>= (w17/viewportdesc-backing-h vp) 1) (fx<= (w17/viewportdesc-backing-h vp) 1600)))
         nil
         (let* ((rpx (fx* (w17/viewportdesc-backing-w vp) (w17/viewportdesc-backing-h vp)))
-               (rbud (_cu/imax 16777216 (fx* 16 rpx))))
+               (rbud (_cu/imax 16777216 (fx* 16 rpx)))
+               (cnts (count-fx-boxes (presentedframe-boxes pf) 0 bx-n 0 0)))
           (w17/v17-live-fx-budget-ok?
-            64 256 sc-n
-            (count-xform-boxes (presentedframe-boxes pf) 0 bx-n 0)
-            (count-filt-boxes (presentedframe-boxes pf) 0 bx-n 0)
+            64 256 sc-n (car cnts) (cdr cnts)
             0 0 (_cu/imin rbud 141557760)
             rpx bx-n t t)))))
 
-  (def- count-xform-boxes ((bs (vec PresentedBoxV17)) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc
-      (let ((m (presentedboxv17-mat (at bs i))))
-        (count-xform-boxes bs (fx+ i 1) n
-          (if (or (not (fx= (w16fx/mat2d-a m) 65536)) (not (fx= (w16fx/mat2d-b m) 0))
-                  (not (fx= (w16fx/mat2d-c m) 0)) (not (fx= (w16fx/mat2d-d m) 65536)))
-            (fx+ acc 1) acc)))))
+  ;; Out-of-line monomorphic `pvec` lookup on `(vec PresentedBoxV17)` (avoids inline pvec codegen bloat).
+  (def at-pb ((bs (vec PresentedBoxV17)) (i i64)) -> PresentedBoxV17 (at bs i))
+  ;; Out-of-line monomorphic `pvec` lookup on `(vec PresentedScrollV17)` (avoids inline pvec codegen bloat).
+  (def- at-ps ((sc (vec PresentedScrollV17)) (i i64)) -> PresentedScrollV17 (at sc i))
+  ;; Single-pass count of `(transformed-boxes . filtered-boxes)` in `bs[i..n)`.
+  (def- count-fx-boxes ((bs (vec PresentedBoxV17)) (i i64) (n i64) (xf i64) (fl i64)) -> (pair i64 i64)
+    (if (fx>= i n) (cons xf fl)
+      (let* ((b (at-pb bs i)) (m (presentedboxv17data-mat b))
+             (x? (or (not (fx= (w16fx/mat2d-a m) 65536)) (not (fx= (w16fx/mat2d-b m) 0))
+                     (not (fx= (w16fx/mat2d-c m) 0)) (not (fx= (w16fx/mat2d-d m) 65536)))))
+        (count-fx-boxes bs (fx+ i 1) n (if x? (fx+ xf 1) xf) (if (presentedboxv17data-filtered b) (fx+ fl 1) fl)))))
 
-  (def- count-filt-boxes ((bs (vec PresentedBoxV17)) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc
-      (count-filt-boxes bs (fx+ i 1) n (if (presentedboxv17-filtered (at bs i)) (fx+ acc 1) acc))))
+  ;; Normalized uniform corner radius for box `(x0, y0, w, h)` with requested radius `r0`.
+  (def- box-norm-rad ((x0 i64) (y0 i64) (w i64) (h i64) (r0 i64)) -> i64
+    (p18/paintrrectv18-tl (p18/v18-norm-radii-p x0 y0 w h r0 r0 r0 r0)))
 
-  ;; Check whether device pixel (ix, iy) lies inside PresentedBoxV17 via exact M_inv_exact + clip rect.
-  (def- box-hit-dev? ((b PresentedBoxV17) (vp w17/ViewportDesc) (ix i64) (iy i64)) -> bool
-    (let* ((dq (w17/viewportdesc-eff-dpr-q4 vp))
-           (sp (w16fx/v16-dev-sample-q16 ix iy dq))
-           (vx-q16 (car sp)) (vy-q16 (cdr sp))
-           (cx (fx/ vx-q16 65536)) (cy (fx/ vy-q16 65536)))
-      (if (or (fx< cx (presentedboxv17-clip-x0 b)) (fx>= cx (presentedboxv17-clip-x1 b))
-              (fx< cy (presentedboxv17-clip-y0 b)) (fx>= cy (presentedboxv17-clip-y1 b)))
-        nil
-        (let* ((m (presentedboxv17-mat b))
-               (det (fx- (fx* (w16fx/mat2d-a m) (w16fx/mat2d-d m)) (fx* (w16fx/mat2d-b m) (w16fx/mat2d-c m)))))
-          (if (and (fx< det 16777216) (fx> det -16777216))
+  ;; True when `b`'s matrix is a pure identity translation to its CSS `(x, y)` (matches `paint-box-fields!` device-pixel rasterizer).
+  (def- box-axis-aligned? ((b PresentedBoxV17)) -> bool
+    (let ((m (presentedboxv17data-mat b)))
+      (and (fx= (w16fx/mat2d-a m) 65536) (fx= (w16fx/mat2d-b m) 0)
+           (fx= (w16fx/mat2d-c m) 0) (fx= (w16fx/mat2d-d m) 65536)
+           (fx= (w16fx/mat2d-tx m) (fxshl (presentedboxv17data-x b) 16))
+           (fx= (w16fx/mat2d-ty m) (fxshl (presentedboxv17data-y b) 16)))))
+
+  ;; Out-of-line monomorphic `pvec` lookup on `(vec i64)` (avoids inline pvec codegen across 12 `box-dev-rect` reads).
+  ;; Out-of-line `(vec i64)` index access delegated to shared `w17/v17-vi`.
+  (def- vi ((v (vec i64)) (i i64)) -> i64 (w17/v17-vi v i))
+  ;; Device-pixel bounding rect `(x0, y0, x1, y1)` of axis-aligned `PresentedBoxV17` `b` at DPR `dq`, matching `paint-box-fields!`.
+  (def- box-dev-rect ((b PresentedBoxV17) (dq i64)) -> (vec i64)
+    (let* ((bx (presentedboxv17data-x b)) (by (presentedboxv17data-y b))
+           (x0 (fx/ (fx* bx dq) 16)) (y0 (fx/ (fx* by dq) 16)))
+      (vec x0 y0 (_cu/imax (fx+ x0 1) (fx/ (fx* (fx+ bx (presentedboxv17data-w b)) dq) 16))
+                 (_cu/imax (fx+ y0 1) (fx/ (fx* (fx+ by (presentedboxv17data-h b)) dq) 16)))))
+
+  ;; Check whether device pixel (ix, iy) lies inside PresentedBoxV17, matching `fill-rrect-clip!` & `v15-paint-gradient-rrect!` bit-for-bit.
+  (def box-hit-dev? ((b PresentedBoxV17) (vp w17/ViewportDesc) (ix i64) (iy i64)) -> bool
+    (let ((dq (w17/viewportdesc-eff-dpr-q4 vp)))
+      (if (box-axis-aligned? b)
+        (let* ((cx0 (fx/ (fx* (presentedboxv17data-clip-x0 b) dq) 16)) (cy0 (fx/ (fx* (presentedboxv17data-clip-y0 b) dq) 16))
+               (cx1 (fx/ (fx* (presentedboxv17data-clip-x1 b) dq) 16)) (cy1 (fx/ (fx* (presentedboxv17data-clip-y1 b) dq) 16)))
+          (if (or (fx< ix cx0) (fx>= ix cx1) (fx< iy cy0) (fx>= iy cy1)) nil
+            (let* ((dr (box-dev-rect b dq)) (x0 (vi dr 0)) (y0 (vi dr 1)) (x1 (vi dr 2)) (y1 (vi dr 3)))
+              (if (or (fx< ix x0) (fx>= ix x1) (fx< iy y0) (fx>= iy y1)) nil
+                (let* ((r0 (fx/ (fx* (presentedboxv17data-rad-px b) dq) 16)) (hh (fx- y1 y0))
+                       (r (box-norm-rad x0 y0 (fx- x1 x0) hh r0)))
+                  (if (fx<= r 1) t
+                    (let ((ins (w15/v15-rrect-row-inset (fx- iy y0) hh r)))
+                      (and (fx>= ix (fx+ x0 ins)) (fx< ix (fx- x1 ins))))))))))
+        (let* ((sp (w16fx/v16-dev-sample-q16 ix iy dq))
+               (vx-q16 (car sp)) (vy-q16 (cdr sp))
+               (cx (fx/ vx-q16 65536)) (cy (fx/ vy-q16 65536)))
+          (if (or (fx< cx (presentedboxv17data-clip-x0 b)) (fx>= cx (presentedboxv17data-clip-x1 b))
+                  (fx< cy (presentedboxv17data-clip-y0 b)) (fx>= cy (presentedboxv17data-clip-y1 b)))
             nil
-            (let* ((lp (w16fx/v16-mat-inv-exact m vx-q16 vy-q16))
-                   (lx (car lp)) (ly (cdr lp)))
-              (and (fx>= lx 0) (fx< lx (presentedboxv17-w b))
-                   (fx>= ly 0) (fx< ly (presentedboxv17-h b)))))))))
+            (let* ((m (presentedboxv17data-mat b))
+                   (det (fx- (fx* (w16fx/mat2d-a m) (w16fx/mat2d-d m)) (fx* (w16fx/mat2d-b m) (w16fx/mat2d-c m)))))
+              (if (and (fx< det 16777216) (fx> det -16777216))
+                nil
+                (let* ((lp (w16fx/v16-mat-inv-exact m vx-q16 vy-q16))
+                       (lx (car lp)) (ly (cdr lp))
+                       (bw (presentedboxv17data-w b)) (bh (presentedboxv17data-h b))
+                       (r (presentedboxv17data-rad-px b)))
+                  (and (fx>= lx 0) (fx< lx bw) (fx>= ly 0) (fx< ly bh)
+                       (if (fx<= r 1) t
+                         (p18/v18-point-in-rrect-p-q16? (p18/v18-norm-radii-p 0 0 bw bh r r r r)
+                                                        (fx+ (fxshl lx 16) 32768) (fx+ (fxshl ly 16) 32768))))))))))))
 
-  ;; Back-to-front hit test over PresentedFrame boxes: filtered/non-interactive overlays occlude targets behind them!
+  ;; True when device pixel `(ix, iy)` (already confirmed inside `b`'s outer mask) lands on `b`'s opaque painted border ring (`rrect-ring-rows!`).
+  (def- box-border-hit? ((b PresentedBoxV17) (vp w17/ViewportDesc) (ix i64) (iy i64)) -> bool
+    (let ((bp0 (presentedboxv17data-bdr-px b)))
+      (if (or (fx<= bp0 0) (not (box-axis-aligned? b))) nil
+        (let* ((dq (w17/viewportdesc-eff-dpr-q4 vp)) (dr (box-dev-rect b dq))
+               (x0 (vi dr 0)) (y0 (vi dr 1)) (x1 (vi dr 2)) (y1 (vi dr 3))
+               (bpx (_cu/imax 1 (fx/ (fx* bp0 dq) 16)))
+               (ry (fx- iy y0)) (hh (fx- y1 y0)) (ihh (fx- hh (fx* 2 bpx))))
+          (if (or (fx< ry bpx) (fx>= ry (fx- hh bpx)) (fx<= ihh 0)) t
+            (let* ((r0 (fx/ (fx* (presentedboxv17data-rad-px b) dq) 16))
+                   (r (box-norm-rad x0 y0 (fx- x1 x0) hh r0))
+                   (iw (fx- (fx- x1 x0) (fx* 2 bpx)))
+                   (ri (if (or (fx<= r 1) (fx<= iw 0)) 0 (box-norm-rad 0 0 iw ihh (_cu/imax 0 (fx- r bpx)))))
+                   (ins-i (fx+ bpx (if (fx<= ri 1) 0 (w15/v15-rrect-row-inset (fx- ry bpx) ihh ri)))))
+              (or (fx< ix (fx+ x0 ins-i)) (fx>= ix (fx- x1 ins-i)))))))))
+
+  ;; True when box `b` is visually opaque at device pixel `(ix, iy)` (checking opaque border ring, solid background fill, then composited source-over alpha of solid background + per-pixel gradient).
+  (def box-opaque-at? ((b PresentedBoxV17) (vp w17/ViewportDesc) (ix i64) (iy i64)) -> bool
+    (if (or (box-border-hit? b vp ix iy) (presentedboxv17data-opaque b)) t
+      (let ((gs (presentedboxv17data-grad b)))
+        (if (fx= (len gs) 0) nil
+          (let ((g (w15/v15-parse-gradient gs)))
+            (if (null g) nil
+              (let* ((dr (box-dev-rect b (w17/viewportdesc-eff-dpr-q4 vp)))
+                     (x0 (vi dr 0)) (y0 (vi dr 1)) (x1 (vi dr 2)) (y1 (vi dr 3))
+                     (pk (presentedboxv17data-eff-op-pk b)) (op (fxand pk 255)) (ba0 (fxand (fxshr pk 8) 255))
+                     (ga0 (w15/v15-gradient-alpha-at g 255 (fx- x1 x0) (fx- y1 y0) (fx- ix x0) (fx- iy y0)))
+                     (ca (fx- (fx+ ba0 ga0) (w15/v15-div255-exact (fx* ba0 ga0)))))
+                (fx> (w15/v15-div255-exact (fx* ca op)) 204))))))))
+
+  ;; Back-to-front hit test over PresentedFrame boxes: filtered & visually opaque non-interactive overlays occlude targets behind them at exact device pixel (ix, iy)!
   (def- pf-hit-scan ((bs (vec PresentedBoxV17)) (i i64) (vp w17/ViewportDesc) (ix i64) (iy i64)) -> (? PresentedBoxV17)
     (if (fx< i 0)
       nil
-      (let ((b (at bs i)))
+      (let ((b (at-pb bs i)))
         (if (box-hit-dev? b vp ix iy)
           (cond
-            ((presentedboxv17-filtered b) nil)
-            ((presentedboxv17-interactive b) b)
+            ((presentedboxv17data-filtered b) nil)
+            ((presentedboxv17data-interactive b) b)
+            ((box-opaque-at? b vp ix iy) nil)
             (t (pf-hit-scan bs (fx- i 1) vp ix iy)))
           (pf-hit-scan bs (fx- i 1) vp ix iy)))))
 
@@ -140,32 +279,47 @@
 
   (struct ScrollOutcome (ok bool) (root-sy i64) (offsets (map i64 (pair i64 i64))))
 
-  ;; Find topmost inner scroll container covering CSS point (cx, cy) unless blocked by a foreign overlay.
-  (def- find-scroller-at ((sc (vec PresentedScrollV17)) (i i64) (cx i64) (cy i64)) -> (? PresentedScrollV17)
+  ;; Find topmost inner scroll container covering device pixel (ix, iy), using the exact same `(coord * dq) / 16` projection as clip paint.
+  (def- find-scroller-at ((sc (vec PresentedScrollV17)) (i i64) (ix i64) (iy i64) (dq i64)) -> (? PresentedScrollV17)
     (if (fx< i 0)
       nil
-      (let ((s (at sc i)))
-        (if (and (fx>= cx (presentedscrollv17-x s)) (fx< cx (fx+ (presentedscrollv17-x s) (presentedscrollv17-cw s)))
-                 (fx>= cy (presentedscrollv17-y s)) (fx< cy (fx+ (presentedscrollv17-y s) (presentedscrollv17-ch s))))
+      (let* ((s (at-ps sc i))
+             (sx0 (fx/ (fx* (presentedscrollv17-x s) dq) 16))
+             (sy0 (fx/ (fx* (presentedscrollv17-y s) dq) 16))
+             (sx1 (fx/ (fx* (fx+ (presentedscrollv17-x s) (presentedscrollv17-cw s)) dq) 16))
+             (sy1 (fx/ (fx* (fx+ (presentedscrollv17-y s) (presentedscrollv17-ch s)) dq) 16)))
+        (if (and (fx>= ix sx0) (fx< ix sx1) (fx>= iy sy0) (fx< iy sy1))
           s
-          (find-scroller-at sc (fx- i 1) cx cy)))))
+          (find-scroller-at sc (fx- i 1) ix iy dq)))))
 
-  ;; Check whether a foreign/filtered overlay box sits above scroll container target-uid at device pixel (ix, iy).
-  (def- foreign-overlay-blocks-scroll? ((bs (vec PresentedBoxV17)) (i i64) (vp w17/ViewportDesc)
-                                        (ix i64) (iy i64) (target-uid i64)) -> bool
-    (if (fx< i 0)
-      nil
-      (let ((b (at bs i)))
+  ;; Find inner scroll container by exact `uid`, or nil.
+  (def- find-scroller-by-uid ((sc (vec PresentedScrollV17)) (i i64) (uid i64)) -> (? PresentedScrollV17)
+    (if (fx< i 0) nil
+      (let ((s (at-ps sc i))) (if (fx= (presentedscrollv17-uid s) uid) s (find-scroller-by-uid sc (fx- i 1) uid)))))
+
+  ;; Smallest paint-order index in `bs` belonging to scroll container `target-uid`, or 0 if none.
+  (def- scroller-first-box ((bs (vec PresentedBoxV17)) (i i64) (n i64) (target-uid i64)) -> i64
+    (cond ((fx>= i n) 0)
+          ((fx= (presentedboxv17data-scroll-uid (at-pb bs i)) target-uid) i)
+          (t (scroller-first-box bs (fx+ i 1) n target-uid))))
+
+  ;; Check whether a box painted at or above `min-i` covers `(ix, iy)` over `target-uid`:
+  ;; returns -1 (unoccluded -> scroll `target-uid`), -2 (filtered -> block scroll), or `b.scroll-uid >= 0` (0 = root, >0 = overlay's scroller).
+  (def- overlay-scroll-uid ((bs (vec PresentedBoxV17)) (i i64) (min-i i64) (vp w17/ViewportDesc)
+                            (ix i64) (iy i64) (target-uid i64)) -> i64
+    (if (fx< i min-i)
+      -1
+      (let ((b (at-pb bs i)))
         (if (box-hit-dev? b vp ix iy)
           (cond
-            ((presentedboxv17-filtered b) t)
-            ((fx= (presentedboxv17-scroll-uid b) target-uid) nil)
-            ((fx= (presentedboxv17-uid b) target-uid) nil)
-            ((presentedboxv17-interactive b) t)
-            (t (foreign-overlay-blocks-scroll? bs (fx- i 1) vp ix iy target-uid)))
-          (foreign-overlay-blocks-scroll? bs (fx- i 1) vp ix iy target-uid)))))
+            ((presentedboxv17data-filtered b) -2)
+            ((fx= (presentedboxv17data-scroll-uid b) target-uid) -1)
+            ((or (presentedboxv17data-interactive b) (box-opaque-at? b vp ix iy))
+             (let ((su (presentedboxv17data-scroll-uid b))) (if (fx> su 0) su 0)))
+            (t (overlay-scroll-uid bs (fx- i 1) min-i vp ix iy target-uid)))
+          (overlay-scroll-uid bs (fx- i 1) min-i vp ix iy target-uid)))))
 
-  ;; Frame-bound device-pixel inner-scroll routing with foreign-overlay occlusion, 128-bit aggregate non-overshoot + root chaining (§12.2.3).
+  ;; Frame-bound device-pixel inner-scroll routing with paint-order overlay occlusion, 128-bit aggregate non-overshoot + root chaining (§12.2.3).
   (def pf-scroll-at-dev ((pf PresentedFrame) (ix i64) (iy i64) (dx-css i64) (dy-css i64)) -> ScrollOutcome
     (let ((vp (presentedframe-vp pf)))
       (if (or (not (pf-interactive? pf))
@@ -173,25 +327,25 @@
               (fx< dx-css -65536) (fx> dx-css 65536) (fx< dy-css -65536) (fx> dy-css 65536))
         (make-scrolloutcome nil (presentedframe-root-sy pf) (presentedframe-scroll-offsets pf))
         (let* ((dq (w17/viewportdesc-eff-dpr-q4 vp))
-               (cx (fx/ (fx* (fx+ (fx* ix 2) 1) 8) dq))
-               (cy (fx/ (fx* (fx+ (fx* iy 2) 1) 8) dq))
                (sc (presentedframe-scrollers pf))
-               (hit0 (find-scroller-at sc (fx- (len sc) 1) cx cy))
+               (hit0 (find-scroller-at sc (fx- (len sc) 1) ix iy dq))
                (bs (presentedframe-boxes pf))
-               (blocked? (and (not (null hit0))
-                              (foreign-overlay-blocks-scroll? bs (fx- (len bs) 1) vp ix iy (presentedscrollv17-uid hit0))))
+               (ov (if (null hit0) -1
+                     (let ((tuid (presentedscrollv17-uid hit0)))
+                       (overlay-scroll-uid bs (fx- (len bs) 1) (scroller-first-box bs 0 (len bs) tuid) vp ix iy tuid))))
+               (hit (cond ((fx= ov -2) nil) ((fx= ov -1) hit0) ((fx= ov 0) nil) (t (find-scroller-by-uid sc (fx- (len sc) 1) ov))))
                (offs (presentedframe-scroll-offsets pf)))
           (cond
-            (blocked? (make-scrolloutcome nil (presentedframe-root-sy pf) offs))
-            ((null hit0)
+            ((fx= ov -2) (make-scrolloutcome nil (presentedframe-root-sy pf) offs))
+            ((null hit)
              (let* ((max-ry (_cu/imax 0 (presentedframe-max-root-sy pf)))
-                    (nry (iclamp (fx+ (presentedframe-root-sy pf) dy-css) 0 max-ry)))
+                    (nry (_cu/clampi (fx+ (presentedframe-root-sy pf) dy-css) 0 max-ry)))
                (make-scrolloutcome t nry offs)))
             (t
-             (let* ((uid (presentedscrollv17-uid hit0))
-                    (cur (get-or offs uid (cons (presentedscrollv17-sx hit0) (presentedscrollv17-sy hit0))))
-                    (msx (_cu/imax 0 (fx- (presentedscrollv17-ctw hit0) (presentedscrollv17-cw hit0))))
-                    (msy (_cu/imax 0 (fx- (presentedscrollv17-cth hit0) (presentedscrollv17-ch hit0))))
+             (let* ((uid (presentedscrollv17-uid hit))
+                    (cur (get-or offs uid (cons (presentedscrollv17-sx hit) (presentedscrollv17-sy hit))))
+                    (msx (_cu/imax 0 (fx- (presentedscrollv17-ctw hit) (presentedscrollv17-cw hit))))
+                    (msy (_cu/imax 0 (fx- (presentedscrollv17-cth hit) (presentedscrollv17-ch hit))))
                     (dx-q16 (fxshl dx-css 16)) (dy-q16 (fxshl dy-css 16))
                     (step (wsel/v16-scroll-step-admit (car cur) (cdr cur) msx msy
                                                       65536 0 0 65536 4294967296
@@ -201,7 +355,7 @@
                  (let* ((noffs (put offs uid (cons (wsel/scrollstepres-sx step) (wsel/scrollstepres-sy step))))
                         (rem-y (fx/ (wsel/scrollstepres-rem-y step) 65536))
                         (max-ry (_cu/imax 0 (presentedframe-max-root-sy pf)))
-                        (nry (iclamp (fx+ (presentedframe-root-sy pf) rem-y) 0 max-ry)))
+                        (nry (_cu/clampi (fx+ (presentedframe-root-sy pf) rem-y) 0 max-ry)))
                    (make-scrolloutcome t nry noffs))))))))))
 
   ;; Frame-bound root-only scrollbar thumb scroll (never hit-tests or mutates inner scrollports, §12.2.3).
@@ -209,7 +363,7 @@
     (if (or (not (pf-interactive? pf)) (fx< dy-css -65536) (fx> dy-css 65536))
       (make-scrolloutcome nil (presentedframe-root-sy pf) (presentedframe-scroll-offsets pf))
       (let* ((max-ry (_cu/imax 0 (presentedframe-max-root-sy pf)))
-             (nry (iclamp (fx+ (presentedframe-root-sy pf) dy-css) 0 max-ry)))
+             (nry (_cu/clampi (fx+ (presentedframe-root-sy pf) dy-css) 0 max-ry)))
         (make-scrolloutcome t nry (presentedframe-scroll-offsets pf)))))
 
   ;; --- Fast In-Place RGBA Blitters (Object-Fit `#75`, Canvas `#73`, Transformed `#68`, Filtered `#69`) ---

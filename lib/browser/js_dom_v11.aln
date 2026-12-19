@@ -48,6 +48,7 @@
   (import browser.verify_sec :as vs)
   (import browser.storage :as bstor)
   (import browser.web_media_core :as wm)
+  (import browser.css_core :as css)
 
   ;; Async network/timer/storage effect returned as data from pure JS VM to the tab driver.
   (struct JsEffect
@@ -533,21 +534,29 @@
     (make-realmcore (realmcore-dom c) (realmcore-logs c) (append (realmcore-effects c) (list e))
                     (realmcore-fuel c) (realmcore-heap c) (realmcore-muts c) (realmcore-listeners c)))
 
-  ;; Metered DOM node text/attribute write enforcing `max_dom_mutations`, fuel, and heap caps.
+  ;; Metered DOM node text/attribute write enforcing `max_dom_mutations`, proportional fuel (including CSSOM `style.zIndex` validation), and heap caps.
   (def core-dom-write ((c RealmCore) (id-s str) (txt? bool) (txt str) (ak str) (av str) (lims lim/BrowserLimits))
       -> (res/Result RealmCore str)
     (let ((m1 (fx+ (realmcore-muts c) 1)))
       (if (fx> m1 (lim/browserlimits-max-dom-mutations lims))
         (res/Err "ERR_LIMIT: DOM mutation budget exceeded")
-        (match (core-charge c 1 (fx+ (len txt) (len av)) lims)
-          ((res/Err e) (res/Err e))
-          ((res/Ok c1)
-           (let* ((old (get (realmcore-dom c1) id-s))
-                  (nd (make-jsdomnode id-s (jsdomnode-tag old) (if txt? txt (jsdomnode-text old))
-                                      (if (equal ak "") (jsdomnode-attrs old) (put (jsdomnode-attrs old) ak av))
-                                      (jsdomnode-children old))))
-             (res/Ok (make-realmcore (put (realmcore-dom c1) id-s nd) (realmcore-logs c1) (realmcore-effects c1)
-                                     (realmcore-fuel c1) (realmcore-heap c1) m1 (realmcore-listeners c1)))))))))
+        (let ((zf (if (and (not txt?) (equal ak "style.zIndex"))
+                    (fx+ 1 (if (fx>= (bytes-find-byte av 0 40) 0) (fx+ 64 (fxshl (len av) 2)) (fxshr (len av) 3)))
+                    1)))
+          (match (core-charge c zf (fx+ (len txt) (len av)) lims)
+            ((res/Err e) (res/Err e))
+            ((res/Ok c1)
+             (let* ((old (get (realmcore-dom c1) id-s))
+                    (oas (jsdomnode-attrs old))
+                    (nas (cond ((equal ak "") oas)
+                               ((and (not txt?) (equal ak "style.zIndex"))
+                                (cond ((equal av "") (del oas ak))
+                                      ((css/css-z-index-valid? av) (put oas ak av))
+                                      (t oas)))
+                               (t (put oas ak av))))
+                    (nd (make-jsdomnode id-s (jsdomnode-tag old) (if txt? txt (jsdomnode-text old)) nas (jsdomnode-children old))))
+               (res/Ok (make-realmcore (put (realmcore-dom c1) id-s nd) (realmcore-logs c1) (realmcore-effects c1)
+                                       (realmcore-fuel c1) (realmcore-heap c1) m1 (realmcore-listeners c1))))))))))
 
   ;; Execute `el.classList.add|remove|toggle|contains(tok)` on RealmCore: returns `(Ok (new-core . (class-str . bool)))`.
   (def core-dom-classlist ((c RealmCore) (id-s str) (op str) (tok str) (lims lim/BrowserLimits))

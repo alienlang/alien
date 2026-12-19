@@ -6,7 +6,7 @@
   (export web-load-pdf-page-v10
           web-decode-audio-wav-json
           web-decode-audio-wav-pcm
-          web-hover-info-json
+          web-hover-info-json web-hover-info-json-vp
           web-select-text-json
           web-reader-mode-html
           web-reader-mode-json)
@@ -28,6 +28,8 @@
   (import browser.web_style :as ws)
   (import browser.web_media :as wm)
   (import browser.web_engine_core :as we)
+  (import browser.web_v12 :as w12)
+  (import browser.web_v13 :as w13)
 
   ;; --- Pure-Alien Zero-Cap PDF Viewer (`web-load-pdf-page-v10`) ---
 
@@ -316,25 +318,14 @@
 
   ;; --- Live Hover Hit-Testing (`web-hover-info-json`) ---
 
-  ;; Index of topmost WebControl containing page coords (x, y), or -1.
-  (def- hit-ctl-rev ((cs (vec we/WebControl)) (i i64) (x i64) (y i64)) -> i64
-    (if (fx< i 0)
-      -1
-      (let ((c (at cs i)))
-        (if (and (fx>= x (we/webcontrol-x c)) (fx< x (fx+ (we/webcontrol-x c) (we/webcontrol-w c)))
-                 (fx>= y (we/webcontrol-y c)) (fx< y (fx+ (we/webcontrol-y c) (we/webcontrol-h c))))
-          i
-          (hit-ctl-rev cs (fx- i 1) x y)))))
-
-  ;; Index of topmost WebBox containing page coords (x, y), or -1.
-  (def- hit-box-rev ((bs (vec we/WebBox)) (i i64) (x i64) (y i64)) -> i64
-    (if (fx< i 0)
-      -1
-      (let ((b (at bs i)))
-        (if (and (fx>= x (we/webbox-x b)) (fx< x (fx+ (we/webbox-x b) (we/webbox-w b)))
-                 (fx>= y (we/webbox-y b)) (fx< y (fx+ (we/webbox-y b) (we/webbox-h b))))
-          i
-          (hit-box-rev bs (fx- i 1) x y)))))
+  ;; Index of WebControl matching display box `bi` (or synthetic box-less control at `(x, y)` when `bi < 0`), or -1.
+  (def- hit-ctl-rev ((cs (vec we/WebControl)) (i i64) (bi i64) (x i64) (y i64)) -> i64
+    (if (fx< i 0) -1
+      (let* ((c (at cs i)) (cbi (we/webcontrol-box-idx c)))
+        (if (or (and (fx>= bi 0) (fx= cbi bi))
+                (and (fx< bi 0) (fx< cbi 0) (fx>= x (we/webcontrol-x c)) (fx< x (fx+ (we/webcontrol-x c) (we/webcontrol-w c)))
+                     (fx>= y (we/webcontrol-y c)) (fx< y (fx+ (we/webcontrol-y c) (we/webcontrol-h c)))))
+          i (hit-ctl-rev cs (fx- i 1) bi x y)))))
 
   ;; Format hover info JSON response with escaped fields.
   (def- hover-json ((cursor str) (href str) (title str) (ctl str) (kind str)) -> str
@@ -344,26 +335,30 @@
          "\",\"ctl\":\"" (wm/web-json-escape ctl)
          "\",\"kind\":\"" (wm/web-json-escape kind) "\"}"))
 
-  ;; Hit-test controls and display boxes at page coords (x-px, y-px), returning cursor, link preview, title, ctl, kind.
-  (def web-hover-info-json ((pg we/WebPage) (x-px i64) (y-px i64)) -> str
-    (let* ((cs (we/webpage-controls pg)) (ci (hit-ctl-rev cs (fx- (len cs) 1) x-px y-px)))
+  ;; Hit-test controls and display boxes at viewport coords (x-px, y-vp) + scroll-y honoring PaintClip, projection, occlusion, and stacking order.
+  (def web-hover-info-json-vp ((pg we/WebPage) (x-px i64) (y-vp i64) (scroll-y i64)) -> str
+    (let* ((bi (we/hit-hover-viewport pg x-px y-vp scroll-y)) (dy (fx+ y-vp scroll-y))
+           (cs (we/webpage-controls pg)) (ci (hit-ctl-rev cs (fx- (len cs) 1) bi x-px dy)))
       (if (fx>= ci 0)
         (let* ((c (at cs ci)) (kd (we/webcontrol-kind c))
                (cur (if (or (equal kd "input") (equal kd "textarea") (equal kd "password")) "text" "pointer")))
           (hover-json cur "" (we/webcontrol-placeholder c) (we/webcontrol-id c) kd))
-        (let* ((bs (we/webpage-boxes pg)) (bi (hit-box-rev bs (fx- (len bs) 1) x-px y-px)))
-          (if (fx< bi 0)
-            (hover-json "default" "" "" "" "none")
-            (let* ((b (at bs bi)) (href (we/webbox-href b)) (did (we/webbox-dom-id b)) (k (we/webbox-kind b)))
-              (cond
-                ((fx> (len href) 0) (hover-json "pointer" href (we/webbox-text b) "" "link"))
-                ((and (fx> (len did) 0) (has (we/webpage-js-state pg) (cat "c:" did)))
-                 (hover-json "pointer" "" (we/webbox-text b) did "js"))
-                ((fx= k 3) (hover-json "pointer" "" (we/webbox-text b) did "button"))
-                ((fx= k 4) (hover-json "text" "" "" did "input"))
-                ((or (fx= k 1) (fx= k 2)) (hover-json "text" "" "" "" "text"))
-                ((fx= k 7) (hover-json "default" "" "" "" "image"))
-                (t (hover-json "default" "" "" "" "box")))))))))
+        (if (fx< bi 0)
+          (hover-json "default" "" "" "" "none")
+          (let* ((b (at (we/webpage-boxes pg) bi)) (href (we/webbox-href b)) (did (we/webbox-dom-id b)) (k (we/webbox-kind b)))
+            (cond
+              ((fx> (len href) 0) (hover-json "pointer" href (we/webbox-text b) "" "link"))
+              ((and (fx> (len did) 0) (has (we/webpage-js-state pg) (cat "c:" did)))
+               (hover-json "pointer" "" (we/webbox-text b) did "js"))
+              ((fx= k 3) (hover-json "pointer" "" (we/webbox-text b) did "button"))
+              ((fx= k 4) (hover-json "text" "" "" did "input"))
+              ((or (fx= k 1) (fx= k 2)) (hover-json "text" "" "" "" "text"))
+              ((fx= k 7) (hover-json "default" "" "" "" "image"))
+              (t (hover-json "default" "" "" "" "box"))))))))
+
+  ;; Hit-test controls and display boxes at document coords (x-px, y-px) with scroll-y = 0.
+  (def web-hover-info-json ((pg we/WebPage) (x-px i64) (y-px i64)) -> str
+    (web-hover-info-json-vp pg x-px y-px 0))
 
   ;; --- Canvas Text Selection & Copy (`web-select-text-json`) ---
 
