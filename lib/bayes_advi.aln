@@ -320,9 +320,12 @@
                    (voff i64) (n i64) (sign f64)) -> (pair f64 f64-vec)
     (let ((z (reparam-rows! (f64-vec-make n 0.0) x ws voff 0 n sign 0.0)))
       (if (not (fin? (f64-vec-ref z 0))) (cons (f64/ 1.0 0.0) z)
-        (let* ((y (target z)) (lp (pair-lp y)) (g (cdr y)))
-          (if (and (fin? lp) (fx= (f64-vec-len g) n) (fin-fast? g n)) y
-            (cons (f64/ 0.0 0.0) z))))))
+        (let ((y (target z)))
+          (if (not (and (pairp y) (f64p (car y)) (f64-vecp (cdr y))))
+            (cons (f64/ 0.0 0.0) z)
+            (let ((lp (pair-lp y)) (g (cdr y)))
+              (if (and (fin? lp) (fx= (f64-vec-len g) n) (fin-fast? g n)) y
+                (cons (f64/ 0.0 0.0) z))))))))
 
   ;; Maps a nonfinite eval-draw sentinel (+Inf or NaN) to its exact contract error message.
   (def- draw-err ((lp f64)) -> (r/Result AdviFit str)
