@@ -121,7 +121,7 @@
 ;;; 8b. Extended Post-Liveness Peepholes & Framed Spill Promotion
 
 ;; Count all references (branches, jumps, calls, RIP-relative loads/stores, jump-table `.quad`) to each label.
-(def- xa-be-x64-ext-lbl-refs (xs m)
+(def xa-be-x64-ext-lbl-refs (xs m)
   (if (null xs)
     m
     (let* ((ins (car xs)) (op (car ins)))
@@ -135,7 +135,7 @@
         (t (xa-be-x64-ext-lbl-refs (cdr xs) m))))))
 
 ;; True when `xs` contains an indirect register jump (`op 60` `jmp-r`), so CFG/label passes fail closed.
-(def- xa-be-x64-ext-has-indirect-p (xs)
+(def xa-be-x64-ext-has-indirect-p (xs)
   (cond
     ((null xs) nil)
     ((fx= (car (car xs)) 60) t)

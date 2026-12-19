@@ -1436,7 +1436,8 @@
                  (if has-lh (xa-be-x64-ft-align-m (car layout) blks bmap (cdr layout)) (cdr layout))
                  (xa-be-leaf-ut-al-map (xa-air-ra-res-save-plan ra-res) (map))
                  jtbl-blk-m td (if has-ctz (xa-be-x64-nz-ctz-map air-l-fn) nil) nil nil
-                 (if has-sw (xa-be-x64-sw-live-map air-l-fn ra-res loc-map vmap fr) nil)))
+                 (if has-sw (xa-be-x64-sw-live-map air-l-fn ra-res loc-map vmap fr) nil)
+                 (if (xa-air-v-has-attr-p (xa-air-fn-attrs air-l-fn) "loop-opt") (xa-be-x64-zext-only-loads air-l-fn) nil)))
          (ctx1 (if has-store (vec-set ctx0 15 (xa-be-x64-rmw-map air-l-fn ctx0)) ctx0))
          (ctx (vec-set ctx1 16 (xa-be-x64-backedge-scrub-map air-l-fn ctx1)))
          (st0 (list nil nil (xa-dws-x64-reset cmod2)))

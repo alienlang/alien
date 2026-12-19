@@ -1797,10 +1797,11 @@
       (let ((vs (if (eq (car vres) 'ok) (list (nth 1 vres)) (nth 1 vres))))
         (if (fx> (xa-list-len vs) 8)
           (xa-air-l-cont (list 'err "air-lower: h.catch-ret exceeds max 8 return values") rem st)
-          (let* ((st0 (xa-air-l-unwind-otel-loop (xa-air-l-st-ostack st) nil (not (fx= (xa-list-len vs) 1)) st))
-                 (st1 (xa-air-l-close-blk (xa-air-mk-term "h.catch-ret" (xa-air-l-map-vars vs nil) nil
-                        (if (null (nth 3 vres)) nil (list (list "catch-result-count" (nth 3 vres))))) st0)))
-            (xa-air-l-cont (list 'term) rem st1))))
+          (->> (xa-air-l-unwind-otel-loop (xa-air-l-st-ostack st) nil (not (fx= (xa-list-len vs) 1)) st)
+            (xa-air-l-close-blk
+              (xa-air-mk-term "h.catch-ret" (xa-air-l-map-vars vs nil) nil
+(if (null (nth 3 vres)) nil (list (list "catch-result-count" (nth 3 vres))))))
+            (xa-air-l-cont (list 'term) rem))))
       ;; Lexically enclosed inside catch-return (all catch-mv values)
       (let* ((cf (car cs))
              (jblk (nth 0 cf))
@@ -2715,14 +2716,17 @@
                   (xa-air-fn-blkidx fn) (xa-air-fn-attrs fn))))
       (xa-air-l-apply-effs (cdr fns) eff-m (cons nfn acc)))))
 
-;; Run the call-graph SCC effect summary fixpoint pass with explicit privilege flag (`priv-p`).
-(def xa-air-l-fix-effects-opts (fns priv-p)
-  (let* ((fns0 (if priv-p fns (xa-air-rt-r5-split-fns fns)))
-         (fn-map (xa-air-l-build-fn-map fns0 (map)))
-         (infos (xa-air-l-collect-local-infos fns0 fn-map priv-p nil))
+;; Run the call-graph SCC effect summary fixpoint pass without splitting runtime helpers.
+(def xa-air-l-fix-effects-nosplit (fns priv-p)
+  (let* ((fn-map (xa-air-l-build-fn-map fns (map)))
+         (infos (xa-air-l-collect-local-infos fns fn-map priv-p nil))
          (maps (xa-air-l-build-leff-adj infos (map) (map)))
          (eff-m (xa-air-l-tarjan-outer infos (car maps) (cdr maps) (map) (map) 0 nil (map) (map))))
-    (xa-air-l-apply-effs fns0 eff-m nil)))
+    (xa-air-l-apply-effs fns eff-m nil)))
+
+;; Run the call-graph SCC effect summary fixpoint pass with explicit privilege flag (`priv-p`).
+(def xa-air-l-fix-effects-opts (fns priv-p)
+  (xa-air-l-fix-effects-nosplit (if priv-p fns (xa-air-rt-r5-split-fns fns)) priv-p))
 
 ;;; ============================================================================
 ;;; 7. Public Entry Points (AST -> AIR-H)

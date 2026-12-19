@@ -2847,7 +2847,8 @@
              (rc-id (if (null lf-id) nil (xa-air-r4-bref0-id (nth 2 tas) bi)))
              (pidx (if (null rc-id) -1 (xa-air-opt-sf-param-pos ps pknm 0))))
         (if (or (fx< pidx 0) (not (equal (str (xa-air-v-param-type (nth pidx ps))) "i64"))
-                (not (xa-air-r2u-facts-clean-p fn blocks (put (map) pknm t))))
+                (not (xa-air-r2u-facts-clean-p fn blocks (put (map) pknm t)))
+                (not (equal (get (xa-air-opt-count-uses-blks-u blocks 0 nb (vec) 0 0 (map)) d0) 1)))
           nil
           (let* ((preds-m (nth 0 (xa-air-opt-blks-pri blocks bi)))
                  (it (if (pairp (get preds-m 0)) nil (xa-air-dbp-inst-tgts-blks blocks 0 nb (map)))))

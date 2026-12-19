@@ -7079,6 +7079,15 @@
       (progn (print "[PASS] Round-2 C2 AIR soundness: blk0 l.uge sole-edge (neg+pos) + pipe-SSA (cons idx lim) key (neg+pos)") 0)
       (progn (print-err (cat "[FAIL] Round-2 C2 AIR soundness: v=" (at v1 1) "/" (at v1p 1) "/" (at v2 1) "/" (at v3 1) " o1=" o1 " o1p=" o1p " o2=" o2 " o3=" o3)) 1))))
 
+;; Run Round-3 adversarial-audit direct AIR/MIR soundness self-tests (`zext-sib`, `smj`, `ifuse`, `spb`, `gels`, `crf`).
+(def- run-r3-audit-air-tests () -> i64 (!io !fs-ro !exec)
+  (let* ((comp (tk/resolve-selftest-compiler))
+         (r (sh/exec-cmd (list comp "--call" "xa-air-r3-audit-selftest") ""))
+         (out (at r 1)))
+    (if (and (fx= (at r 0) 0) (or (equal out "t\n") (equal out "t")))
+      (progn (print "[PASS] Round-3 adversarial-audit AIR/MIR soundness: zext-sib + smj + ifuse + spb + gels + crf") 0)
+      (progn (print-err (cat "[FAIL] Round-3 adversarial-audit AIR/MIR soundness: rc=" (str (at r 0)) " out=" out " err=" (at r 2))) 1))))
+
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((work (sh/mktemp-dir "alien-fs-c3-"))
          (x1 (check-fs-obj "x86-64-linux" "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal_x64.o") 1500))
@@ -7148,7 +7157,8 @@
          (rg2w6 (run-g2w6-fs-raw-carrier-tests work))
          (rsf (run-stream-fusions-regress-tests work))
          (rc2a (run-r2-audit-c2-air-tests work))
+         (rr3a (run-r3-audit-air-tests))
          (_ (sh/rm-rf work)))
-    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb (fx+ rr2s (fx+ rg2w6 (fx+ rsf rc2a)))))))))))))))))))))))))))))))))))))))))))))))))))))))) 0)
+    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb (fx+ rr2s (fx+ rg2w6 (fx+ rsf (fx+ rc2a rr3a))))))))))))))))))))))))))))))))))))))))))))))))))))))))) 0)
       (progn (print "[OK] freestanding_lib_and_air_opt_test: ALL PASSED") 0)
       1)))
