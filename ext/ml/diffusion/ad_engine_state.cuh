@@ -2,7 +2,9 @@
 #define AD_ENGINE_STATE_CUH
 
 #include "ad_cublaslt.cuh"
+#include "ad_dit_kernels.cuh"
 #include "ad_flash_attn.cuh"
+#include "ad_flash_attn_sm90.cuh"
 #include "ad_text_kernels.cuh"
 #include "ad_vae_kernels.cuh"
 #include "ad_weights.cuh"
@@ -177,9 +179,13 @@ struct AdEngine {
         }
     }
 
+    int32_t sm_major = 8;
+    bool sm90_wgmma_avail = false;
     bool fa2_attr_d128_set = false;
     bool fa2_attr_d72_set  = false;
     bool fa2_attr_d64_set  = false;
+    bool fa3_sm90_d128_set = false;
+    bool fa3_sm90_d72_set  = false;
 
     void set_last_error(const char* msg) { last_err = msg ? msg : ""; }
 
@@ -276,6 +282,31 @@ static inline cudaError_t launch_fa2_d128_flux(
     AdEngine& eng,
     const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V, __nv_bfloat16* O,
     int32_t B, int32_t H, int32_t S, int32_t ld_o, float scale, cudaStream_t stream) {
+    if (eng.sm90_wgmma_avail) {
+        /* Hopper sm_90a native WGMMA FA3 (BR=128 2-WG, BC=64, 96 KiB SMEM -> 2 CTAs/SM on 228 KiB H100!) */
+        constexpr size_t smem90 = 96u * 1024u;
+        if (!eng.fa3_sm90_d128_set) {
+            cudaError_t e = cudaFuncSetAttribute(ad_fa3_wgmma_d128_bhsd_bf16_kernel<true>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem90));
+            if (e == cudaSuccess) e = cudaFuncSetAttribute(ad_fa3_wgmma_d128_bhsd_bf16_kernel<true>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            if (e == cudaSuccess) e = cudaFuncSetAttribute(ad_fa3_wgmma_d128_bhsd_bf16_kernel<false>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem90));
+            if (e == cudaSuccess) e = cudaFuncSetAttribute(ad_fa3_wgmma_d128_bhsd_bf16_kernel<false>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            if (e != cudaSuccess) return e;
+            eng.fa3_sm90_d128_set = true;
+        }
+        dim3 grid(static_cast<uint32_t>((S + 127) / 128), static_cast<uint32_t>(H), static_cast<uint32_t>(B));
+        if ((S & 63) == 0) {
+            ad_fa3_wgmma_d128_bhsd_bf16_kernel<true><<<grid, 256, smem90, stream>>>(
+                Q, K, V, O, B, H, S, S, ld_o, scale);
+        } else {
+            ad_fa3_wgmma_d128_bhsd_bf16_kernel<false><<<grid, 256, smem90, stream>>>(
+                Q, K, V, O, B, H, S, S, ld_o, scale);
+        }
+        return cudaGetLastError();
+    }
     constexpr size_t smem = static_cast<size_t>(256 * 128) * sizeof(__nv_bfloat16); /* 64 KB exact -> 2 CTAs/SM! */
     if (!eng.fa2_attr_d128_set) {
         cudaError_t e = cudaFuncSetAttribute(ad_flash_attn_d128_bc64_8w_bhsd_bf16_kernel<true>,
@@ -302,14 +333,30 @@ static inline cudaError_t launch_fa2_d128_flux(
     return cudaGetLastError();
 }
 
-/* Launchers for custom sm_80 FlashAttention-2 */
+/* Launchers for custom sm_80 / sm_90a FlashAttention */
 template <int D_REAL, int D_PAD, int BR, int BC>
 static inline cudaError_t launch_fa2_tpl(
     AdEngine& eng,
     const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V, __nv_bfloat16* O,
     int32_t B, int32_t H, int32_t S, int32_t ld_o, float scale,
     int32_t is_causal, const __nv_bfloat16* t5_rel_bias, const int8_t* t5_bucket_lut,
-    cudaStream_t stream) {
+    cudaStream_t stream, int32_t row_stride_qkv = 0) {
+    if (D_REAL == 72 && eng.sm90_wgmma_avail && !is_causal && !t5_rel_bias) {
+        constexpr size_t smem90 = 96u * 1024u;
+        if (!eng.fa3_sm90_d72_set) {
+            cudaError_t e = cudaFuncSetAttribute(ad_fa3_wgmma_d72_bf16_kernel,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem90));
+            if (e == cudaSuccess) e = cudaFuncSetAttribute(ad_fa3_wgmma_d72_bf16_kernel,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            if (e != cudaSuccess) return e;
+            eng.fa3_sm90_d72_set = true;
+        }
+        int32_t stride = (row_stride_qkv > 0) ? row_stride_qkv : (H * D_REAL);
+        dim3 grid(static_cast<uint32_t>((S + 127) / 128), static_cast<uint32_t>(H), static_cast<uint32_t>(B));
+        ad_fa3_wgmma_d72_bf16_kernel<<<grid, 256, smem90, stream>>>(
+            Q, K, V, O, B, H, S, S, stride, ld_o, scale);
+        return cudaGetLastError();
+    }
     constexpr int NTHREADS = (BR / 16) * 32;
     size_t smem = flash_attn_smem_bytes<D_PAD, BR, BC>();
     bool& attr_set = (D_REAL == 72) ? eng.fa2_attr_d72_set : eng.fa2_attr_d64_set;
@@ -327,7 +374,7 @@ static inline cudaError_t launch_fa2_tpl(
     int64_t total_work = static_cast<int64_t>(B) * H * ((S + BR - 1) / BR);
     int grid = static_cast<int>(total_work > 65535 ? 65535 : total_work);
     ad_flash_attn_bf16_kernel<D_REAL, D_PAD, BR, BC><<<grid, NTHREADS, smem, stream>>>(
-        Q, K, V, O, t5_rel_bias, t5_bucket_lut, B, H, S, S, ld_o, scale, is_causal);
+        Q, K, V, O, t5_rel_bias, t5_bucket_lut, B, H, S, S, ld_o, scale, is_causal, row_stride_qkv);
     return cudaGetLastError();
 }
 

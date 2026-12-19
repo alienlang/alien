@@ -44,6 +44,33 @@ static inline cudaError_t launch_vae_conv3x3(
     __nv_bfloat16* im2col = custom_im2col ? custom_im2col : eng.reg<__nv_bfloat16>(AD_REG_VAE_IM2COL);
     const int64_t im2col_cap = custom_im2col ? custom_im2col_cap : eng.reg_bytes(AD_REG_VAE_IM2COL);
     const int64_t row_bytes = static_cast<int64_t>(W_out) * K * sizeof(__nv_bfloat16);
+    const int64_t full_img_bytes = static_cast<int64_t>(H_out) * row_bytes;
+    if (B > 1 && full_img_bytes > 0 && full_img_bytes * 2 <= im2col_cap) {
+        /* Batched multi-image im2col + single Tensor Core GEMM (4x fewer launches & weight HBM reads!) */
+        int32_t b_chunk = static_cast<int32_t>(std::min<int64_t>(B, im2col_cap / full_img_bytes));
+        for (int32_t b0 = 0; b0 < B; b0 += b_chunk) {
+            int32_t bc = std::min<int32_t>(b_chunk, B - b0);
+            const __nv_bfloat16* xb = x + static_cast<int64_t>(b0) * H_in * W_in * C_in;
+            __nv_bfloat16* yb = y + static_cast<int64_t>(b0) * H_out * W_out * C_out;
+            int64_t pix = static_cast<int64_t>(bc) * H_out * W_out;
+            int64_t vecs = ((C_in & 7) == 0) ? (pix * (C_in >> 3)) : (pix * K);
+            int blocks = static_cast<int>(std::min<int64_t>((vecs + 255) / 256, 65535));
+            if (upsample_2x) {
+                ad_nhwc_im2col_3x3_strip_kernel<true><<<blocks, 256, 0, stream>>>(
+                    xb, im2col, H_in, W_in, C_in, 0, H_out, bc);
+            } else {
+                ad_nhwc_im2col_3x3_strip_kernel<false><<<blocks, 256, 0, stream>>>(
+                    xb, im2col, H_in, W_in, C_in, 0, H_out, bc);
+            }
+            cudaError_t ce = eng.lt_cache.gemm_rowmajor_bf16(
+                im2col, w.w, w.b, yb,
+                pix, C_out, K, K, C_out,
+                GemmEpilogue::BIAS, beta, stream, capturing);
+            if (ce != cudaSuccess) return ce;
+        }
+        return cudaSuccess;
+    }
+
     int32_t strip_h = static_cast<int32_t>(std::max<int64_t>(1, im2col_cap / std::max<int64_t>(row_bytes, 1)));
     strip_h = std::min<int32_t>(strip_h, H_out);
 
@@ -57,10 +84,10 @@ static inline cudaError_t launch_vae_conv3x3(
             int blocks = static_cast<int>(std::min<int64_t>((vecs + 255) / 256, 65535));
             if (upsample_2x) {
                 ad_nhwc_im2col_3x3_strip_kernel<true><<<blocks, 256, 0, stream>>>(
-                    xb, im2col, H_in, W_in, C_in, y0, sh);
+                    xb, im2col, H_in, W_in, C_in, y0, sh, 1);
             } else {
                 ad_nhwc_im2col_3x3_strip_kernel<false><<<blocks, 256, 0, stream>>>(
-                    xb, im2col, H_in, W_in, C_in, y0, sh);
+                    xb, im2col, H_in, W_in, C_in, y0, sh, 1);
             }
             cudaError_t ce = eng.lt_cache.gemm_rowmajor_bf16(
                 im2col, w.w, w.b, yb + static_cast<int64_t>(y0) * W_out * C_out,
@@ -115,6 +142,12 @@ static inline cudaError_t launch_vae_gn_silu_conv3x3(
     return cudaGetLastError();
 }
 
+static inline bool ad_range_disjoint(const void* a, int64_t ab, const void* b, int64_t bb) {
+    uintptr_t a0 = reinterpret_cast<uintptr_t>(a), a1 = a0 + static_cast<uintptr_t>(ab);
+    uintptr_t b0 = reinterpret_cast<uintptr_t>(b), b1 = b0 + static_cast<uintptr_t>(bb);
+    return a1 <= b0 || b1 <= a0;
+}
+
 static inline cudaError_t launch_vae_resnet(
     AdEngine& eng, const VaeResnetW& r,
     __nv_bfloat16* cur, __nv_bfloat16* alt, __nv_bfloat16* res,
@@ -125,17 +158,44 @@ static inline cudaError_t launch_vae_resnet(
     cudaError_t ce = launch_vae_conv3x3(eng, alt, r.conv1, res, B, H, W, r.c_in, r.c_out, 0, 0.0f, stream, capturing, custom_im2col, custom_im2col_cap);
     if (ce != cudaSuccess) return ce;
     launch_vae_groupnorm(eng, res, r.norm2, alt, B, H, W, r.c_out, 1, stream);
+    const int64_t io_bytes = static_cast<int64_t>(B) * H * W * r.c_out * static_cast<int64_t>(sizeof(__nv_bfloat16));
     if (r.has_shortcut) {
         ce = eng.lt_cache.gemm_rowmajor_bf16(
             cur, r.shortcut.w, r.shortcut.b, res,
             static_cast<int64_t>(B) * H * W, r.c_out, r.c_in, r.c_in, r.c_out,
             GemmEpilogue::BIAS, 0.0f, stream, capturing);
         if (ce != cudaSuccess) return ce;
-        ce = launch_vae_conv3x3(eng, alt, r.conv2, res, B, H, W, r.c_out, r.c_out, 0, 1.0f, stream, capturing, custom_im2col, custom_im2col_cap);
+        /* cur is now idle; reuse cur as im2col only if strictly disjoint from [alt, res] and larger than IM2COL */
+        __nv_bfloat16* c2_col = custom_im2col;
+        int64_t c2_cap = custom_im2col_cap;
+        if (!c2_col && B > 1) {
+            int64_t cur_cap = (cur == eng.reg<__nv_bfloat16>(AD_REG_VAE_PING)) ? eng.reg_bytes(AD_REG_VAE_PING)
+                            : ((cur == eng.reg<__nv_bfloat16>(AD_REG_VAE_PONG)) ? eng.reg_bytes(AD_REG_VAE_PONG)
+                            : ((cur == eng.reg<__nv_bfloat16>(AD_REG_VAE_RES)) ? eng.reg_bytes(AD_REG_VAE_RES) : 0));
+            if (cur_cap > eng.reg_bytes(AD_REG_VAE_IM2COL) &&
+                ad_range_disjoint(cur, cur_cap, alt, io_bytes) &&
+                ad_range_disjoint(cur, cur_cap, res, io_bytes)) {
+                c2_col = cur; c2_cap = cur_cap;
+            }
+        }
+        ce = launch_vae_conv3x3(eng, alt, r.conv2, res, B, H, W, r.c_out, r.c_out, 0, 1.0f, stream, capturing, c2_col, c2_cap);
         if (ce != cudaSuccess) return ce;
         *out_ptr = res;
     } else {
-        ce = launch_vae_conv3x3(eng, alt, r.conv2, cur, B, H, W, r.c_out, r.c_out, 0, 1.0f, stream, capturing, custom_im2col, custom_im2col_cap);
+        /* res is now idle (conv2 reads alt and accumulates into cur); reuse res only if strictly disjoint */
+        __nv_bfloat16* c2_col = custom_im2col;
+        int64_t c2_cap = custom_im2col_cap;
+        if (!c2_col && B > 1) {
+            int64_t res_cap = (res == eng.reg<__nv_bfloat16>(AD_REG_VAE_PING)) ? eng.reg_bytes(AD_REG_VAE_PING)
+                            : ((res == eng.reg<__nv_bfloat16>(AD_REG_VAE_PONG)) ? eng.reg_bytes(AD_REG_VAE_PONG)
+                            : ((res == eng.reg<__nv_bfloat16>(AD_REG_VAE_RES)) ? eng.reg_bytes(AD_REG_VAE_RES) : 0));
+            if (res_cap > eng.reg_bytes(AD_REG_VAE_IM2COL) &&
+                ad_range_disjoint(res, res_cap, alt, io_bytes) &&
+                ad_range_disjoint(res, res_cap, cur, io_bytes)) {
+                c2_col = res; c2_cap = res_cap;
+            }
+        }
+        ce = launch_vae_conv3x3(eng, alt, r.conv2, cur, B, H, W, r.c_out, r.c_out, 0, 1.0f, stream, capturing, c2_col, c2_cap);
         if (ce != cudaSuccess) return ce;
         *out_ptr = cur;
     }
