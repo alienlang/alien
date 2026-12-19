@@ -111,7 +111,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#9-browser-alienbrowser">9. Browser (AlienBrowser)</a></strong> (<a href="docs/ALIEN-BROWSER-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/browser/">Live Wasm Demo</a> · <a href="docs/assets/alien-browser-showcase.gif">Live GIF</a>)<br>
       • A pure-Alien, capability-isolated web and AML browser built for speed and formal security.<br>
-      • <strong>98 us</strong> 720p render (2.27x C11, 16.6x V8), <strong>21.1x-23.2x</strong> faster cold TTFR than Apple WebKit on M4 Pro (<strong>0.37-0.93 ms</strong> on Galaxy S23), <strong>308.7 KiB</strong> cold Wasm32, <strong>850</strong> public Lean proofs.
+      • <strong>98 us</strong> 720p render (2.27x C11, 16.6x V8), <strong>21.1x-23.2x</strong> faster cold TTFR than Apple WebKit on M4 Pro (<strong>0.37-0.93 ms</strong> on Galaxy S23), <strong>360.0 KiB</strong> cold Wasm32, <strong>850</strong> public Lean proofs.
     </td>
   </tr>
 </table>
@@ -1191,11 +1191,11 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
   - Zero-import in-tab Wasm32 sandbox (`CAP_WASM`) and native zero-WebView iOS/Android app (`14.1 KiB` gz9 ARM64 Mach-O, **20%** smaller than Clang `-O2`)
 - **Formally verified, fuzz-hardened & live zero-import Wasm32 browser:**
   - **850** public (**871** total) Lean 4.36.0 security proofs (`0 sorry`, zero skipped proof steps inside Lean; combining extracted pure guards and hand-written abstract security models in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean))
-  - **25.0M** differential fuzz trials across a **180-page** corpus plus **86** WPT, html5lib, Acid2, and layout-snapshot checks
-  - **1,686** adversarial security assertions
-  - **308.7 KiB** gz9 (`851.9 KiB` raw, **0** polymorphic runtime fns) cold boot for the [Live Retina Wasm32 Browser](https://alienlang.github.io/alien/browser/) (**73.7%** smaller than Full)
-  - **268.9 KiB** gz9 dedicated 64 MiB image-decode sandbox
-  - **100.9 KiB** gz9 Ultra-Slim Core profile ([demos](examples/alien_browser/README.md))
+  - **25.0M** differential fuzz trials across a **180-page** corpus plus **285** WPT, html5lib, Acid2, and layout-snapshot checks (`69` WPT CSS reftests + `24` html5lib + Acid2 + `191` snapshots)
+  - **1,729** adversarial security assertions (`1,375` core + `354` V18)
+  - **360.0 KiB** gz9 (`898.8 KiB` raw, **0** imports, **0** polymorphic runtime fns) cold boot for the [Live Retina Wasm32 Browser](https://alienlang.github.io/alien/browser/) (**67.4%** gz smaller than Full)
+  - **275.4 KiB** gz9 (`678.6 KiB` raw) dedicated 64 MiB image-decode sandbox
+  - **77.3 KiB** gz9 (`190.5 KiB` raw, **14.3x** smaller than Full) Ultra-Slim Core profile ([demos](examples/alien_browser/README.md))
 
 <p align="center">
   <img src="docs/assets/alien-browser-showcase.gif" alt="AlienBrowser Obsidian Bioluminescence and Glacial Porcelain live-rendered showcase GIF" width="640"><br>
