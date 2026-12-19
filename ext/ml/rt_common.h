@@ -1563,6 +1563,8 @@ typedef struct {
     uint64_t comp_epoch;
     /* Set by rt_plan_async_mark; cleared once a full scan/join proves no plan has an unjoined async replay. */
     bool plan_async_maybe;
+    /* Sticky: set when rt_plan_cg_destroy drops a plan with an unconfirmed async replay. */
+    bool plan_async_lost;
     uint64_t comp_completed_epoch;
     uint64_t comp_any_slot_epoch;
     uint64_t last_alloc_free_epoch;

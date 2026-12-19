@@ -54,6 +54,7 @@
            (n (len payload)))
       (cond
         ((fx= ptr 0) -1)
+        ((fx< cap 0) cap)
         ((fx> n cap) -4)
         ((fx= n 0) 0)
         (t (progn (ffi-write-bytes ptr n payload) n)))))
