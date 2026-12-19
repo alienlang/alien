@@ -633,17 +633,10 @@
 
 ;; Emit asymmetric-barrier per-worker hazard unpin helper.
 (def- xa-acr-reactor-tcp-pin-routines ()
-  '(
-    (routine "rt_acr_tcp_fd_unpin_cur" ()
-      ->
-      ()
-      (attrs noguard)
-      ($x9
-        (pins (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_pins_raw")) 0))
-        ($x12 pins
-          (let
-            ((cw i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0)))
-            (if (!= cw 0) (store-rel i64 (i64->ptr (+ pins (shl (load i64 (i64->ptr cw) 72) 6))) 0 0))))))))
+  (xa-std-parse-lisp
+    "(routine\"rt_acr_tcp_fd_unpin_cur\"()->()(attrs noguard)($x9(pins(load-acq i64(i64->ptr(sym-addr
+  \"acr_tcp_fd_pins_raw\"))0))($x12 pins(let((cw i64($x6(+(tc-load base)122896)0)))(if(!= cw 0)($x48(+ pins(
+  shl($x6 cw 72)6))0 0))))))"))
 
 ;; Emit handle reference get and take routines.
 (def- xa-acr-reactor-tcp-ref-routines ()
@@ -812,36 +805,16 @@
 
 ;; Emit the owner-epoch CAS that lib/acr_tls.aln uses to reject stale or handed-off TLS connection states.
 (def- xa-acr-reactor-tcp-owner-routines ()
-  '(
-    (routine "rt_acr_tcp_owner_cas"
-      ((fd_val val) (lane_val val) (expect_val val) (new_val val))
-      ->
-      (val)
-      (call-void "rt_w1s_chk_cap" 8)
-      ($x9
-        (fw (val->i64 fd_val) lw (val->i64 lane_val) ew (val->i64 expect_val) nw (val->i64 new_val))
-        ($x12 (and (or (or fw ew) nw) 7) (ret (nil)))
-        (if (== lw 8)
-          (if (or (> ew -16) (and (!= nw -8) (or (> nw -16) (!= nw (- ew 8))))) (ret (nil)))
-          (if
-            (or (and (!= lw 0) (!= lw 16)) (< ew 0)
-              (and (!= nw -8) (not (and (== lw 0) (== nw -16))) (or (< nw 0) (!= nw (+ ew 8)))))
-            (ret (nil))))
-        ($x8
-          (th (sar fw 3) fd (call "rt_acr_tcp_fd_get" th))
-          (if (< fd 0) (ret (nil)))
-          ($x8
-            (ep
-              (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 1048575) 6))
-              at
-              (+ ep (if (== lw 16) 56 48)))
-            ($x11
-              (and (== lw 16) (> (load-acq i64 (i64->ptr ep) 48) -16)) (call-void "rt_acr_tcp_fd_put" th)
-              (ret (nil)))
-            (let-mv ((seen i64) (ok b1))
-              (cas i64 (i64->ptr at) 0 ew nw)
-              (call-void "rt_acr_tcp_fd_put" th)
-              (ret (if ok (true) (nil))))))))))
+  (xa-std-parse-lisp
+    "(routine\"rt_acr_tcp_owner_cas\"((fd_val val)(lane_val val)(expect_val val)(new_val val))->(val)(
+  call-void\"rt_w1s_chk_cap\"8)($x9(fw(val->i64 fd_val)lw(val->i64 lane_val)ew(val->i64 expect_val)nw(
+  val->i64 new_val))($x12(and(or(or fw ew)nw)7)(ret(nil)))(if(== lw 8)($x14(or(> ew -16)(and(!= nw -8)(or(>
+  nw -16)(!= nw(- ew 8)))))(nil))($x14(or(and(!= lw 0)(!= lw 16))(< ew 0)(and(!= nw -8)(not(and(== lw 0)(==
+  nw -16)))(or(< nw 0)(!= nw(+ ew 8)))))(nil)))($x8(th(sar fw 3)fd(call\"rt_acr_tcp_fd_get\"th))($x14(< fd 0
+  )(nil))($x8(ep(+(load-acq i64(i64->ptr(sym-addr\"acr_tcp_fd_tbl\"))0)(shl(and th 1048575)6))at(+ ep(if(==
+  lw 16)56 48)))($x11(and(== lw 16)(>(load-acq i64(i64->ptr ep)48)-16))(call-void\"rt_acr_tcp_fd_put\"th)(
+  ret(nil)))(let-mv((seen i64)(ok b1))(cas i64(i64->ptr at)0 ew nw)(call-void\"rt_acr_tcp_fd_put\"th)(ret(if
+  ok(true)(nil))))))))"))
 
 ;; Emit the connect wait and IPv4 listen variants.
 (def- xa-acr-reactor-tcp-listen-routines ()
@@ -957,36 +930,17 @@
 
 ;; Emit the TCP read entry point with direct worker-pinned fast dispatch.
 (def- xa-acr-reactor-tcp-read-entry-routines ()
-  '(
-    (routine "rt_acr_tcp_read"
-      ((fd_val val) (max_bytes_val val) (timeout_ms_val val))
-      ->
-      (val)
-      (let
-        ((cw i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0)))
-        ($x16 (== cw 0) "rt_acr_tcp_read_stk" fd_val max_bytes_val timeout_ms_val)
-        ($x9
-          (fw (val->i64 fd_val) mw (val->i64 max_bytes_val) tw (val->i64 timeout_ms_val))
-          ($x13 (and (or (or fw mw) tw) 7)
-            ($x9 (max_b (sar mw 3) th (sar fw 3))
-              (if
-                (and (> max_b 0) (<= max_b 65536) (>= th 1048576) (u< th 1152921504606846976)
-                  (== (load-acq i64 (i64->ptr (sym-addr "acr_uring_pbuf_on")) 0) 0))
-                ($x9
-                  (pins
-                    (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_pins")) 0)
-                    tbl_p
-                    (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0))
-                  (if (and (!= pins 0) (!= tbl_p 0))
-                    ($x9
-                      (st0 (load-acq i64 (i64->ptr (+ tbl_p (shl (and th 1048575) 6))) 8))
-                      ($x11
-                        (and (!= (and st0 4194304) 0) (== ($x21 st0 54 511) (+ (load i64 (i64->ptr cw) 72) 1)))
-                        (if
-                        (and (== (tc-load sandbox) 2) (== (and (tc-load caps-mask) 8) 0))
-                        (tailcall "rt_w2p_sb_cap_err_val"))
-                        (tailcall "rt_acr_tcp_read_pinned" th max_b (sar tw 3) pins)))))))))
-        (tailcall "rt_acr_tcp_read_core" fd_val max_bytes_val timeout_ms_val 0)))))
+  (xa-std-parse-lisp
+    "(routine\"rt_acr_tcp_read\"((fd_val val)(max_bytes_val val)(timeout_ms_val val))->(val)(let((cw i64($x6
+  (+(tc-load base)122896)0)))($x16(== cw 0)\"rt_acr_tcp_read_stk\"fd_val max_bytes_val timeout_ms_val)($x9(
+  fw(val->i64 fd_val)mw(val->i64 max_bytes_val)tw(val->i64 timeout_ms_val))($x13(and(or(or fw mw)tw)7)($x9(
+  max_b(sar mw 3)th(sar fw 3))(if(and(> max_b 0)(<= max_b 65536)(>= th 1048576)(u< th 1152921504606846976)(
+  ==(load-acq i64(i64->ptr(sym-addr\"acr_uring_pbuf_on\"))0)0))($x9(pins(load-acq i64(i64->ptr(sym-addr
+  \"acr_tcp_fd_pins\"))0)tbl_p(load-acq i64(i64->ptr(sym-addr\"acr_tcp_fd_tbl\"))0))(if(and(!= pins 0)(!=
+  tbl_p 0))($x9(st0(load-acq i64(i64->ptr(+ tbl_p(shl(and th 1048575)6)))8))($x11(and(!=(and st0 4194304)0)(
+  ==($x21 st0 54 511)(+($x6 cw 72)1)))(if(and(==(tc-load sandbox)2)(==(and(tc-load caps-mask)8)0))(tailcall
+  \"rt_w2p_sb_cap_err_val\"))(tailcall\"rt_acr_tcp_read_pinned\"th max_b(sar tw 3)pins)))))))))(tailcall
+  \"rt_acr_tcp_read_core\"fd_val max_bytes_val timeout_ms_val 0)))"))
 
 ;; Emit TCP write, sendfile entry and transfer liveness and deadline helpers.
 (def- xa-acr-reactor-tcp-write-routines ()
@@ -1301,77 +1255,27 @@
 
 ;; Emit the IPv6 literal parser.
 (def- xa-acr-reactor-v6-parse-routines ()
-  '(
-    (routine "rt_acr_parse_ipv6" (($x7 s_ptr slen out16))
-      i64
-      (if (== slen 9)
-        ($x9
-          (lc (val->i64 (data "acr_d_reactor_localhost")) eq_p 1 k 0)
-          (while (< k 9)
-            (if
-              (!= (zext i64 (load i8 (i64->ptr s_ptr) k)) (zext i64 (load i8 (i64->ptr lc) k)))
-              (progn (set! eq_p 0) (break)))
-            (set! k (+ k 1)))
-          ($x12 eq_p (progn (memset (i64->ptr out16) 0 16) ($x4 (i64->ptr out16) 15 1) (ret 1)))))
-      (if (or (< slen 2) (> slen 45)) (ret 0))
-      ($x9
-        (groups (ptr->i64 (alloca 16)) ng 0 dc_idx -1 pos 0)
-        (memset (i64->ptr groups) 0 16)
-        ($x11 (== ($x5 (i64->ptr s_ptr) 0) 58) ($x14 (!= ($x5 (i64->ptr s_ptr) 1) 58) 0) ($x10 dc_idx 0 pos 2))
-        (while (< pos slen)
-          (if (>= ng 8) (ret 0))
-          ($x9 (gstart pos gval 0 nd 0)
-            (while (< pos slen)
-              ($x9
-                (c (zext i64 (load i8 (i64->ptr s_ptr) pos)) d -1)
-                (if (and (>= c 48) (<= c 57))
-                  (set! d (- c 48))
-                  (if (and (>= c 97) (<= c 102)) (set! d (- c 87)) ($x15 (and (>= c 65) (<= c 70)) d (- c 55))))
-                (if (< d 0) (break))
-                (set! gval ($x28 gval 4 d)) (set! nd (+ nd 1))
-                (if (> nd 4) (ret 0))
-                (set! pos (+ pos 1))))
-            ($x13 nd (ret 0))
-            ($x11
-              (and (< pos slen) (== (zext i64 (load i8 (i64->ptr s_ptr) pos)) 46))
-              (if (or (and (== ng 0) (< dc_idx 0)) (> ng 6)) (ret 0))
-              ($x9
-                (ip4 (call "rt_w2p_parse_ipv4" (+ s_ptr gstart) (- slen gstart)))
-                (if (< ip4 0) (ret 0))
-                ($x4 (i64->ptr groups) (* ng 2) (and ip4 255))
-                ($x4 (i64->ptr groups) ($x22 ng 2 1) ($x21 ip4 8 255))
-                ($x4 (i64->ptr groups) ($x22 ng 2 2) ($x21 ip4 16 255))
-                ($x4 (i64->ptr groups) ($x22 ng 2 3) ($x21 ip4 24 255))
-                ($x23 ng 2)
-                (set! pos slen)
-                (break)))
-            ($x4 (i64->ptr groups) (* ng 2) ($x21 gval 8 255))
-            ($x4 (i64->ptr groups) ($x22 ng 2 1) (and gval 255))
-            ($x23 ng 1)
-            (if (== pos slen) (break))
-            (if (!= (zext i64 (load i8 (i64->ptr s_ptr) pos)) 58) (ret 0))
-            (set! pos (+ pos 1))
-            (if (== pos slen) (ret 0))
-            ($x11
-              (== (zext i64 (load i8 (i64->ptr s_ptr) pos)) 58)
-              (if (>= dc_idx 0) (ret 0))
-              (set! dc_idx ng) (set! pos (+ pos 1))
-              (if (== pos slen) (break)))))
-        (memset (i64->ptr out16) 0 16)
-        (if (< dc_idx 0)
-          (progn (if (!= ng 8) (ret 0))
-            (let ((i i64 0))
-              (while (< i 16) (store i8 (i64->ptr out16) i (load i8 (i64->ptr groups) i)) (set! i (+ i 1))))
-            (ret 1))
-          (progn (if (>= ng 8) (ret 0))
-            ($x9
-              (head_b (* dc_idx 2) zero_b (* (- 8 ng) 2) tail_b (* (- ng dc_idx) 2) i 0)
-              (while (< i head_b) (store i8 (i64->ptr out16) i (load i8 (i64->ptr groups) i)) (set! i (+ i 1)))
-              (set! i 0)
-              (while (< i tail_b)
-                (store i8 (i64->ptr out16) ($x40 head_b zero_b i) (load i8 (i64->ptr groups) (+ head_b i)))
-                (set! i (+ i 1)))
-              (ret 1))))))))
+  (xa-std-parse-lisp
+    "(routine\"rt_acr_parse_ipv6\"(($x7 s_ptr slen out16))i64(if(== slen 9)($x9(lc(val->i64(data
+  \"acr_d_reactor_localhost\"))eq_p 1 k 0)(while(< k 9)(if(!=($x5(i64->ptr s_ptr)k)($x5(i64->ptr lc)k))(
+  progn(set! eq_p 0)(break)))($x23 k 1))($x12 eq_p(progn(memset(i64->ptr out16)0 16)($x4(i64->ptr out16)15 1
+  )(ret 1)))))($x14(or(< slen 2)(> slen 45))0)($x9(groups(ptr->i64(alloca 16))ng 0 dc_idx -1 pos 0)(memset(
+  i64->ptr groups)0 16)($x11(==($x5(i64->ptr s_ptr)0)58)($x14(!=($x5(i64->ptr s_ptr)1)58)0)($x10 dc_idx 0
+  pos 2))(while(< pos slen)($x14(>= ng 8)0)($x9(gstart pos gval 0 nd 0)(while(< pos slen)($x9(c($x5(i64->ptr
+  s_ptr)pos)d -1)(if(and(>= c 48)(<= c 57))(set! d(- c 48))(if(and(>= c 97)(<= c 102))(set! d(- c 87))($x15(
+  and(>= c 65)(<= c 70))d(- c 55))))(if(< d 0)(break))(set! gval($x28 gval 4 d))($x23 nd 1)($x14(> nd 4)0)(
+  $x23 pos 1)))($x13 nd(ret 0))($x11(and(< pos slen)(==($x5(i64->ptr s_ptr)pos)46))($x14(or(and(== ng 0)(<
+  dc_idx 0))(> ng 6))0)($x9(ip4(call\"rt_w2p_parse_ipv4\"(+ s_ptr gstart)(- slen gstart)))($x14(< ip4 0)0)(
+  $x4(i64->ptr groups)(* ng 2)(and ip4 255))($x4(i64->ptr groups)($x22 ng 2 1)($x21 ip4 8 255))($x4(i64->ptr
+  groups)($x22 ng 2 2)($x21 ip4 16 255))($x4(i64->ptr groups)($x22 ng 2 3)($x21 ip4 24 255))($x23 ng 2)(set!
+  pos slen)(break)))($x4(i64->ptr groups)(* ng 2)($x21 gval 8 255))($x4(i64->ptr groups)($x22 ng 2 1)(and
+  gval 255))($x23 ng 1)(if(== pos slen)(break))($x14(!=($x5(i64->ptr s_ptr)pos)58)0)($x23 pos 1)($x14(== pos
+  slen)0)($x11(==($x5(i64->ptr s_ptr)pos)58)($x14(>= dc_idx 0)0)(set! dc_idx ng)($x23 pos 1)(if(== pos slen)
+  (break)))))(memset(i64->ptr out16)0 16)(if(< dc_idx 0)(progn($x14(!= ng 8)0)(let((i i64 0))(while(< i 16)(
+  store i8(i64->ptr out16)i(load i8(i64->ptr groups)i))($x23 i 1)))(ret 1))(progn($x14(>= ng 8)0)($x9(head_b
+  (* dc_idx 2)zero_b(*(- 8 ng)2)tail_b(*(- ng dc_idx)2)i 0)(while(< i head_b)(store i8(i64->ptr out16)i(load
+  i8(i64->ptr groups)i))($x23 i 1))(set! i 0)(while(< i tail_b)(store i8(i64->ptr out16)($x40 head_b zero_b
+  i)(load i8(i64->ptr groups)(+ head_b i)))($x23 i 1))(ret 1))))))"))
 
 ;; Emit IPv4/IPv6 address formatting and IPv6 TCP listen.
 (def- xa-acr-reactor-v6-fmt-routines ()
@@ -1491,49 +1395,25 @@
     ) '($__0 $__1 $__2 $__3 $__4) (list (xa-acr-rn-tcp-connect-routine "rt_acr_tcp6_connect" t) (xa-acr-rn-chk-tag '(hw) 2 "rt_err_not_str" '(ret (nil))) (xa-acr-rn-chk-tag '(pw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-udp-sa-v4 0 t) (xa-acr-rn-parse-udp-sa '(ret (nil)) t))))
 
 ;; Emit the UDP FIFO copy, drain and page reclaim shared by recvfrom and recvmmsg.
+;; Fill one batch destination from validated recvmsg_out, clipping to the caller's byte limit.
+;; Discard only drained data pages. On larger-page Linux hosts, the first data bytes
+;; can share a page with the record, so round the start up and let Linux round the end up.
+;; Copy whole FIFO entries before reclaiming their pages, under the shard lock or
+;; the handle stripe after retirement. The caller's limit still clips the payload.
+;; Restart at slot zero to keep future short bursts near the start of the mapping.
 (def xa-acr-reactor-udp-fifo-routines ()
-  '(
-    ;; Fill one batch destination from validated recvmsg_out, clipping to the caller's byte limit.
-    (routine "rt_acr_udp_copy_msg" ((src ptr) (p ptr) (maxb i64)) -> ()
-      (attrs noguard)
-      (let* ((iov ptr (i64->ptr (load i64 p 16)))
-             (n i64 (zext i64 (load i32 src 8)))
-             (k i64 (if (< n maxb) n maxb)))
-        (memcpy (i64->ptr (load i64 p 0)) (i64->ptr (+ (ptr->i64 src) 16)) (zext i64 (load i32 src 0)))
-        (if (> k 0) (memcpy (i64->ptr (load i64 iov 0)) (i64->ptr (+ (ptr->i64 src) 44)) k))
-        (store i32 p 56 (trunc i32 k))))
-
-    ;; Discard only drained data pages. On larger-page Linux hosts, the first data bytes
-    ;; can share a page with the record, so round the start up and let Linux round the end up.
-    (routine "rt_acr_udp_reclaim" ((a i64)) -> ()
-      (attrs noguard)
-      (let* ((hi i64 (+ (+ a 4096) (load i64 (i64->ptr a) 88)))
-             (pg i64 (call "rt_acr_pagesz")))
-        (if (== pg 0) (ret))
-        (let ((lo i64 (and (+ (+ a 4096) (- pg 1)) (- 0 pg))))
-          (if (or (<= hi lo) (== (call "rt_acr_madvise" lo (- hi lo) 4) 0)) (store i64 (i64->ptr a) 88 0)))))
-
-    ;; Copy whole FIFO entries before reclaiming their pages, under the shard lock or
-    ;; the handle stripe after retirement. The caller's limit still clips the payload.
-    (routine "rt_acr_udp_pop" ((a i64) (mvec i64) (cnt i64) (maxb i64)) -> (i64)
-      (attrs noguard)
-      (let ((head i64 (load i64 (i64->ptr a) 40))
-            (tail i64 (load i64 (i64->ptr a) 48)) (i i64 0))
-        (while (and (< i cnt) (!= head tail))
-          (let* ((src ptr (i64->ptr (+ (+ a 4096) (* (and head 63) 69632))))
-                 (p ptr (i64->ptr (+ mvec (shl i 6)))))
-            (call-void "rt_acr_udp_copy_msg" src p maxb))
-          (set! i (+ i 1))
-          (set! head (+ head 1)))
-        (if (and (> i 0) (== head tail))
-          (progn
-            (call-void "rt_acr_udp_reclaim" a)
-            ;; Restart at slot zero to keep future short bursts near the start of the mapping.
-            (store i64 (i64->ptr a) 40 0)
-            (store i64 (i64->ptr a) 48 0))
-          (store i64 (i64->ptr a) 40 head))
-        (ret i)))
-    ))
+  (xa-std-parse-lisp
+    "(routine\"rt_acr_udp_copy_msg\"((src ptr)(p ptr)(maxb i64))->()(attrs noguard)(let*((iov ptr(i64->ptr(
+  load i64 p 16)))(n i64($x29 src 8))(k i64(if(< n maxb)n maxb)))(memcpy(i64->ptr(load i64 p 0))(i64->ptr(+(
+  ptr->i64 src)16))($x29 src 0))(if(> k 0)(memcpy(i64->ptr(load i64 iov 0))(i64->ptr(+(ptr->i64 src)44))k))(
+  store i32 p 56(trunc i32 k))))(routine\"rt_acr_udp_reclaim\"((a i64))->()(attrs noguard)(let*((hi i64(+(+
+  a 4096)($x6 a 88)))(pg i64(call\"rt_acr_pagesz\")))(if(== pg 0)(ret))(let((lo i64(and(+(+ a 4096)(- pg 1))
+  (- 0 pg))))(if(or(<= hi lo)(==(call\"rt_acr_madvise\"lo(- hi lo)4)0))($x45 a 88 0)))))(routine
+  \"rt_acr_udp_pop\"((a i64)(mvec i64)(cnt i64)(maxb i64))->(i64)(attrs noguard)(let((head i64($x6 a 40))(
+  tail i64($x6 a 48))(i i64 0))(while(and(< i cnt)(!= head tail))(let*((src ptr(i64->ptr(+(+ a 4096)(*(and
+  head 63)69632))))(p ptr(i64->ptr(+ mvec(shl i 6)))))(call-void\"rt_acr_udp_copy_msg\"src p maxb))($x23 i 1
+  )($x23 head 1))(if(and(> i 0)(== head tail))(progn(call-void\"rt_acr_udp_reclaim\"a)($x45 a 40 0)($x45 a
+  48 0))($x45 a 40 head))(ret i)))"))
 
 ;; Emit UDP multishot receive routing, parking and retirement handoff.
 (def xa-acr-reactor-udp-mshot-routines ()

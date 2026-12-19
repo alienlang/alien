@@ -1919,17 +1919,20 @@
     acc
     (let ((f (car forms)))
       (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
-        (let ((hn (string-downcase (str (car f)))))
-          (cond
-            ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data"))
-             (let ((hinfo (xa-parse-type-hdr (nth 1 f) (if (equal hn "data") "Data error" "Struct error"))))
-               (xa-ta-collect-sd-loop (cdr forms)
-                 (xa-ta-sd-mark-nt (nth 0 hinfo) (xa-nt-carrier-p f) (xa-avl-put (nth 0 hinfo) (nth 1 hinfo) acc)))))
-            ((xa-nt-meta-form-p f) (xa-ta-collect-sd-loop (cdr forms) (xa-ta-sd-mark-nt (nth 1 f) t (xa-avl-put (nth 1 f) (nth 2 f) acc))))
-            ((or (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta"))
-             (let ((nt (if (and (pairp (cdr (cdr (cdr (cdr f))))) (numberp (nth 4 f))) (nth 4 f) 0)))
-               (xa-ta-collect-sd-loop (cdr forms) (xa-avl-put (nth 1 f) nt acc))))
-            (t (xa-ta-collect-sd-loop (cdr forms) acc))))
+        (let ((h (car f)))
+          (if (or (eq h 'def) (eq h 'def-) (eq h 'defun) (eq h 'defmacro))
+            (xa-ta-collect-sd-loop (cdr forms) acc)
+            (let ((hn (string-downcase (str h))))
+              (cond
+                ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data"))
+                 (let ((hinfo (xa-parse-type-hdr (nth 1 f) (if (equal hn "data") "Data error" "Struct error"))))
+                   (xa-ta-collect-sd-loop (cdr forms)
+                     (xa-ta-sd-mark-nt (nth 0 hinfo) (xa-nt-carrier-p f) (xa-avl-put (nth 0 hinfo) (nth 1 hinfo) acc)))))
+                ((xa-nt-meta-form-p f) (xa-ta-collect-sd-loop (cdr forms) (xa-ta-sd-mark-nt (nth 1 f) t (xa-avl-put (nth 1 f) (nth 2 f) acc))))
+                ((or (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta"))
+                 (let ((nt (if (and (pairp (cdr (cdr (cdr (cdr f))))) (numberp (nth 4 f))) (nth 4 f) 0)))
+                   (xa-ta-collect-sd-loop (cdr forms) (xa-avl-put (nth 1 f) nt acc))))
+                (t (xa-ta-collect-sd-loop (cdr forms) acc))))))
         (xa-ta-collect-sd-loop (cdr forms) acc)))))
 
 ;; Adds newtype name `nm` (when `nt-p`, for a carrier struct or a newtype record) to the reserved ` ?nts` name set of

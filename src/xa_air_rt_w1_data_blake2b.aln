@@ -121,10 +121,10 @@
   '(
     ;; Zero a 128-byte aligned scratch block using 16 unrolled 64-bit stores without register clobbers.
     (parse-s "rt_w1d_blake2b_zero128" ((p ptr)) nil (attrs noguard)
-      "(routine \"rt_w1d_blake2b_zero128\" ((p ptr)) -> () (attrs noguard) (store i64 p 0 0) (store i64 p 8 0)
-      (store i64 p 16 0) (store i64 p 24 0) (store i64 p 32 0) (store i64 p 40 0) (store i64 p 48 0) (store i64 p 56 0)
-      (store i64 p 64 0) (store i64 p 72 0) (store i64 p 80 0) (store i64 p 88 0) (store i64 p 96 0) (store i64 p 104 0)
-      (store i64 p 112 0) (store i64 p 120 0))")
+      "(routine\"rt_w1d_blake2b_zero128\"((p ptr))->()(attrs noguard)(store i64 p 0 0)(store i64 p 8 0)(
+  store i64 p 16 0)(store i64 p 24 0)(store i64 p 32 0)(store i64 p 40 0)(store i64 p 48 0)(store i64 p 56 0
+  )(store i64 p 64 0)(store i64 p 72 0)(store i64 p 80 0)(store i64 p 88 0)(store i64 p 96 0)(store i64 p
+  104 0)(store i64 p 112 0)(store i64 p 120 0))")
 
     ;; Hash untagged string objects (od=data, ok=key, os=salt, op=personal) into oo (pre-allocated output string).
     ;; Wipes the 192-byte scratch buffer holding h and the padded block via rt_w1d_aead_zero_buf and runs one
@@ -283,16 +283,13 @@
   '(
     ;; Portable constant-time 64-bit Argon2 G(prev, ref) -> dst (XORing dst when xorp != 0; 0 ptr = all-zero block).
     (parse-s "rt_w1d_argon2_fill_block_sw" ((dstp i64) (prevp i64) (refp i64) (xorp i64)) nil (attrs noguard)
-      "(routine \"rt_w1d_argon2_fill_block_sw\" ((dstp i64) (prevp i64) (refp i64) (xorp i64)) -> () (attrs noguard)
-      (let* ((scr ptr (alloca 2048)) (rbuf ptr scr) (zbuf ptr (ptr+ scr 1024)) (i i64 0)) (while (< i 1024)
-      (let ((w i64 0)) (if (!= prevp 0) (set! w (load i64 (i64->ptr (+ prevp i)) 0)))
-      (if (!= refp 0) (set! w (xor w (load i64 (i64->ptr (+ refp i)) 0)))) (store i64 rbuf i w) (store i64 zbuf i w))
-      (set! i (+ i 8)))
-      (let ((r i64 0)) (while (< r 8) (call-void \"rt_w1d_argon2_p_row\" (ptr+ zbuf (shl r 7))) (set! r (+ r 1))))
-      (let ((c i64 0)) (while (< c 8) (call-void \"rt_w1d_argon2_p_col\" (ptr+ zbuf (shl c 4))) (set! c (+ c 1))))
-      (set! i 0) (while (< i 1024) (let ((o i64 (xor (load i64 rbuf i) (load i64 zbuf i))))
-      (if (!= xorp 0) (set! o (xor o (load i64 (i64->ptr (+ dstp i)) 0)))) (store i64 (i64->ptr (+ dstp i)) 0 o))
-      (set! i (+ i 8))) (call-void \"rt_w1d_aead_zero_buf\" scr 2048)))")
+      "(routine\"rt_w1d_argon2_fill_block_sw\"((dstp i64)(prevp i64)(refp i64)(xorp i64))->()(attrs noguard)
+  (let*((scr ptr(alloca 2048))(rbuf ptr scr)(zbuf ptr(ptr+ scr 1024))(i i64 0))(while(< i 1024)(let((w i64 0
+  ))($x15(!= prevp 0)w($x6(+ prevp i)0))($x15(!= refp 0)w(xor w($x6(+ refp i)0)))(store i64 rbuf i w)(store
+  i64 zbuf i w))($x23 i 8))(let((r i64 0))(while(< r 8)(call-void\"rt_w1d_argon2_p_row\"(ptr+ zbuf(shl r 7))
+  )($x23 r 1)))(let((c i64 0))(while(< c 8)(call-void\"rt_w1d_argon2_p_col\"(ptr+ zbuf(shl c 4)))($x23 c 1))
+  )(set! i 0)(while(< i 1024)(let((o i64(xor(load i64 rbuf i)(load i64 zbuf i))))($x15(!= xorp 0)o(xor o($x6
+  (+ dstp i)0)))($x45(+ dstp i)0 o))($x23 i 8))(call-void\"rt_w1d_aead_zero_buf\"scr 2048)))")
 
     ;; Dispatch Argon2 block fill to AVX-512F, else AVX2, else portable 64-bit Alien-S leaf.
     (routine "rt_w1d_argon2_fill_block_raw" ((dstp i64) (prevp i64) (refp i64) (xorp i64)) -> ()

@@ -2465,6 +2465,9 @@
 ;; negative effect obligation (a refined type parameter a generic re-check marks) is refused (`xa-gtyp-vecref-neg-chk`).
 (def xa-gtyp-eval-std-poly (hn argc args_orig arg_vals state dyn)
   (cond
+    ((or (not (stringp hn)) (fx< (len hn) 5)
+         (not (case (at hn 0) ((103 108 109 112 116 118) t) (else nil))))
+     (cons nil dyn))
     ((and (equal hn "pvec-empty") (equal argc 0))
      (let ((gid (cdr dyn)))
        (cons (list "g" "pvec" (list (list "uv" gid))) (cons (car dyn) (+ gid 1)))))
