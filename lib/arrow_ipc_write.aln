@@ -365,57 +365,72 @@
     (and (= (m/dictenc-id de) (m/dict-id d)) (equal (m/dictenc-index de) (m/dict-index d))))
 
   ;; Explicit work item for O(1)-stack Wasm32 batch validation against schema fields.
+  ;; CWKids carries full?: nil for batch column trees (scanned in parallel afterward), t inside dictionary chunks.
   (data CheckWork
-    (CWKids (fs (vec m/Field)) (as (vec m/Array)) (i i64) (d i64))
+    (CWKids (fs (vec m/Field)) (as (vec m/Array)) (i i64) (d i64) (full? bool))
     (CWChunks (vf m/Field) (cs (vec m/Array)) (i i64) (d i64)))
 
-  ;; Checks one array against its field and pushes child/chunk work onto stk (O(1) Wasm32 stack).
-  (def- check-work-loop ((stk (list CheckWork))) -> (r/Result bool str)
-    (if (null stk) (r/Ok t)
+  ;; Validates one array a against field f and pushes any child/chunk work onto rest; deduplicates validated dict chunks
+  ;; in O(1) via pointer identity (eq cs prev-cs) for matching value fields.
+  (def- check-one-field ((f m/Field) (a m/Array) (nd i64) (full? bool) (rest (list CheckWork))
+                         (seen (map int rd/DictSeen)))
+    -> (r/Result (pair (list CheckWork) (map int rd/DictSeen)) str)
+    (let ((de (m/field-dict f)) (d (m/array-dict a)))
+      (cond ((fx> nd 64) (r/Err "arrow: array nesting exceeds the depth limit"))
+            ((not (equal (m/field-type f) (m/array-type a)))
+             (r/Err (cat "arrow: array type does not match field " (m/field-name f))))
+            ((null de)
+             (if (not (null d)) (r/Err "arrow: dictionary array for a plain field")
+               (ok-let ((_s (if full? (rd/validate-array a) (rd/validate-array-structural a))))
+                 (r/Ok (cons (cons (CWKids (m/field-children f) (m/array-children a) 0 nd full?) rest) seen)))))
+            ((null d) (r/Err "arrow: plain array for a dictionary-encoded field"))
+            ((not (dict-match? de d)) (r/Err "arrow: dictionary id or index type does not match the field"))
+            ((fx> (len (m/array-children a)) 0) (r/Err "arrow: dictionary-encoded array with children"))
+            (t (let* ((vf (rd/value-field f)) (cs (m/dict-chunks d)) (id (m/dict-id d))
+                      (prev (get-or seen id nil))
+                      (ck (rd/dict-cache-check d vf prev))
+                      (start (at ck 0)) (tot (at ck 1)) (hit? (at ck 2)))
+                 (if (fx< tot 0)
+                   (r/Err "arrow: invalid dictionary chunk count")
+                   (ok-let ((_s (if full? (rd/validate-array-nodict a) (rd/validate-array-structural-nodict a))))
+                     (let ((seen1 (if hit? seen (put seen id (rd/dict-cache-update prev cs tot vf)))))
+                       (if (fx= start (len cs))
+                         (r/Ok (cons rest seen1))
+                         (r/Ok (cons (cons (CWChunks vf cs start nd) rest) seen1)))))))))))
+
+  ;; Checks queued field/chunk work items in O(1) Wasm32 stack, threading deduplicated dictionary chunks in seen.
+  (def- check-work-loop ((stk (list CheckWork)) (seen (map int rd/DictSeen)))
+    -> (r/Result (map int rd/DictSeen) str)
+    (if (null stk) (r/Ok seen)
       (let ((tail (cdr stk)))
         (match (car stk)
-          ((CWKids fs as i depth)
+          ((CWKids fs as i depth full?)
            (cond ((not (fx= (len fs) (len as))) (r/Err "arrow: child array count does not match the field"))
-                 ((fx= i (len fs)) (check-work-loop tail))
-                 (t (let* ((f (at fs i)) (a (at as i)) (de (m/field-dict f)) (d (m/array-dict a)) (nd (fx+ depth 1))
-                           (t1 (if (fx< (fx+ i 1) (len fs)) (cons (CWKids fs as (fx+ i 1) depth) tail) tail)))
-                      (cond ((fx> nd 64) (r/Err "arrow: array nesting exceeds the depth limit"))
-                            ((not (equal (m/field-type f) (m/array-type a)))
-                             (r/Err (cat "arrow: array type does not match field " (m/field-name f))))
-                            ((null de)
-                             (if (not (null d)) (r/Err "arrow: dictionary array for a plain field")
-                               (ok-let ((_s (rd/validate-array a)))
-                                 (check-work-loop (cons (CWKids (m/field-children f) (m/array-children a) 0 nd) t1)))))
-                            ((null d) (r/Err "arrow: plain array for a dictionary-encoded field"))
-                            ((not (dict-match? de d)) (r/Err "arrow: dictionary id or index type does not match the field"))
-                            ((fx> (len (m/array-children a)) 0) (r/Err "arrow: dictionary-encoded array with children"))
-                            (t (ok-let ((_s (rd/validate-array a)))
-                                 (check-work-loop (cons (CWChunks (rd/value-field f) (m/dict-chunks d) 0 nd) t1)))))))))
+                 ((fx= i (len fs)) (check-work-loop tail seen))
+                 (t (let ((t1 (if (fx< (fx+ i 1) (len fs)) (cons (CWKids fs as (fx+ i 1) depth full?) tail) tail)))
+                      (ok-let ((nxt (check-one-field (at fs i) (at as i) (fx+ depth 1) full? t1 seen)))
+                        (check-work-loop (car nxt) (cdr nxt)))))))
           ((CWChunks vf cs i depth)
            (if (fx= i (len cs))
-             (check-work-loop tail)
-             (let* ((a (at cs i)) (de (m/field-dict vf)) (d (m/array-dict a)) (nd (fx+ depth 1))
-                    (t1 (if (fx< (fx+ i 1) (len cs)) (cons (CWChunks vf cs (fx+ i 1) depth) tail) tail)))
-               (cond ((fx> nd 64) (r/Err "arrow: array nesting exceeds the depth limit"))
-                     ((not (equal (m/field-type vf) (m/array-type a)))
-                      (r/Err (cat "arrow: array type does not match field " (m/field-name vf))))
-                     ((null de)
-                      (if (not (null d)) (r/Err "arrow: dictionary array for a plain field")
-                        (ok-let ((_s (rd/validate-array a)))
-                          (check-work-loop (cons (CWKids (m/field-children vf) (m/array-children a) 0 nd) t1)))))
-                     ((null d) (r/Err "arrow: plain array for a dictionary-encoded field"))
-                     ((not (dict-match? de d)) (r/Err "arrow: dictionary id or index type does not match the field"))
-                     ((fx> (len (m/array-children a)) 0) (r/Err "arrow: dictionary-encoded array with children"))
-                     (t (ok-let ((_s (rd/validate-array a)))
-                          (check-work-loop (cons (CWChunks (rd/value-field vf) (m/dict-chunks d) 0 nd) t1))))))))))))
+             (check-work-loop tail seen)
+             (let ((t1 (if (fx< (fx+ i 1) (len cs)) (cons (CWChunks vf cs (fx+ i 1) depth) tail) tail)))
+               (ok-let ((nxt (check-one-field vf (at cs i) (fx+ depth 1) t t1 seen)))
+                 (check-work-loop (car nxt) (cdr nxt))))))))))
 
-  ;; Checks every batch: one array per field, each matching its field, top-level lengths equal to the batch length.
-  (def- check-batches ((sc m/Schema) (bs (list m/Batch))) -> (r/Result bool str)
+  ;; Checks every batch structurally against the schema (plus full nested dictionary chunk validation), then validates
+  ;; all offsets and dictionary indices in full (parallelized across large multi-batch tables).
+  (def- check-batches-struct ((sc m/Schema) (bs (list m/Batch)) (seen (map int rd/DictSeen)))
+    -> (r/Result bool str)
     (if (null bs) (r/Ok t)
       (let* ((b (car bs)) (fs (m/schema-fields sc)) (cs (m/batch-columns b)))
         (cond ((not (fx= (len cs) (len fs))) (r/Err "arrow: batch column count does not match the schema"))
               ((or (fx< (m/batch-length b) 0) (not (lengths-ok? cs 0 (m/batch-length b)))) (r/Err "arrow: column length differs from the batch length"))
-              (t (ok-let ((_k (check-work-loop (list (CWKids fs cs 0 0))))) (check-batches sc (cdr bs))))))))
+              (t (ok-let ((seen1 (check-work-loop (list (CWKids fs cs 0 0 nil)) seen)))
+                   (check-batches-struct sc (cdr bs) seen1)))))))
+
+  ;; Checks every batch: schema match, lengths, full nested dictionary chunks, and parallel offset/index validation.
+  (def- check-batches ((sc m/Schema) (bs (list m/Batch))) -> (r/Result bool str)
+    (ok-let ((_s (check-batches-struct sc bs (map)))) (rd/validate-batches-parallel bs nil)))
 
   ;; True when every column has length n.
   (def- lengths-ok? ((cs (vec m/Array)) (i i64) (n i64)) -> bool
@@ -955,12 +970,71 @@
       (r/Ok (cons (m/make-buf (cat "ARROW1" (sub z 0 2)) 0 8)
                   (msg-pieces (prog-msgs p) (list (eos) (m/make-buf footer 0 (len footer)) (m/make-buf (cat (bytes-u32 (len footer)) "ARROW1") 0 10)))))))
 
-  ;; Emits pieces as parts under the size limit: pieces gathered into exact-sized parts of at most 32 MiB, except whole
-  ;; strings of 1 MiB or more (decompressed, compressed or built buffers), which become parts of their own without copy.
+  ;; Dedicated freeze wrapper so the compiler's FBIP pass emits zero-copy rt_fbip_strbuf_to_str.
+  (def- freeze-sb ((sb !strbuf)) -> str
+    (strbuf-to-str sb))
+
+  ;; Planned output part: either a zero-copy whole/oversized Buf (n <= 0) or a list of slices to pack into an n-byte strbuf.
+  (struct PartPlan (n i64) (raw (? m/Buf)) (slices (list m/Buf)))
+
+  ;; Packs slice list xs into pre-sized !strbuf b and freezes zero-copy via freeze-sb.
+  (def- pack-slices! ((xs (list m/Buf)) (b !strbuf)) -> str
+    (if (null xs) (freeze-sb b)
+      (let* ((x (car xs)) (o (m/buf-off x)) (n (m/buf-len x)))
+        (pack-slices! (cdr xs) (if (fx= n 0) b (strbuf-push-slice! b (m/buf-src x) o (fx+ o n)))))))
+
+  ;; Materializes one copy-needing PartPlan into its packed output string.
+  (def- pack-part-plan ((p PartPlan)) -> str
+    (pack-slices! (partplan-slices p) (strbuf-new (partplan-n p))))
+
+  ;; Filters out only copy-needing PartPlans so zero-copy whole strings stay on the main thread untouched.
+  (def- collect-copy-plans ((ps (list PartPlan)) (acc (list PartPlan))) -> (list PartPlan)
+    (if (null ps) (reverse acc)
+      (let ((p (car ps)))
+        (collect-copy-plans (cdr ps) (if (null (partplan-raw p)) (cons p acc) acc)))))
+
+  ;; Splices parallel-packed copy parts back with main-thread zero-copy whole/raw strings in O(parts),
+  ;; preserving pointer identity (eq out-part whole-str) on whole strings >= 1 MiB.
+  (def- splice-parts ((ps (list PartPlan)) (rs (vec str)) (k i64) (acc (list str))) -> (list str)
+    (if (null ps) (reverse acc)
+      (let ((rw (partplan-raw (car ps))))
+        (if (not (null rw))
+          (splice-parts (cdr ps) rs k (cons (if (whole? rw) (m/buf-src rw) (raw-of rw)) acc))
+          (splice-parts (cdr ps) rs (fx+ k 1) (cons (at rs k) acc))))))
+
+  ;; Partitions pieces into <= cap byte PartPlans (keeping >= big whole strings zero-copy), returning (plans, copy-count, copy-bytes).
+  (def- plan-parts ((ps (list m/Buf)) (cap i64) (big i64) (cur-n i64) (cur (list m/Buf))
+                    (acc (list PartPlan)) (ccnt i64) (cbytes i64)) -> (tuple (list PartPlan) i64 i64)
+    (if (null ps)
+      (if (fx> cur-n 0)
+        (vec (reverse (cons (make-partplan cur-n nil (reverse cur)) acc)) (fx+ ccnt 1) (fx+ cbytes cur-n))
+        (vec (reverse acc) ccnt cbytes))
+      (let* ((x (car ps)) (n (m/buf-len x)))
+        (cond
+          ((fx= n 0) (plan-parts (cdr ps) cap big cur-n cur acc ccnt cbytes))
+          ((or (and (fx>= n big) (whole? x)) (fx> n cap))
+           (let* ((a1 (if (fx> cur-n 0) (cons (make-partplan cur-n nil (reverse cur)) acc) acc))
+                  (c1 (if (fx> cur-n 0) (fx+ ccnt 1) ccnt))
+                  (b1 (if (fx> cur-n 0) (fx+ cbytes cur-n) cbytes)))
+             (plan-parts (cdr ps) cap big 0 nil (cons (make-partplan 0 x nil) a1) c1 b1)))
+          ((fx<= (fx+ cur-n n) cap)
+           (plan-parts (cdr ps) cap big (fx+ cur-n n) (cons x cur) acc ccnt cbytes))
+          (t
+           (plan-parts ps cap big 0 nil (cons (make-partplan cur-n nil (reverse cur)) acc)
+                       (fx+ ccnt 1) (fx+ cbytes cur-n)))))))
+
+  ;; Emits pieces into <= 8 MiB slab-pooled parts (parallelizing only copy parts via pmap-vec when >= 2 copy parts
+  ;; total >= 8 MiB); whole strings >= 1 MiB pass through zero-copy on the main thread with pointer identity preserved.
   (def- to-parts ((ps (r/Result (list m/Buf) str)) (o Options)) -> (r/Result (list str) str)
     (ok-let ((xs ps))
       (if (fx> (pieces-size xs 0) (options-limit o)) (r/Err "arrow: output exceeds the size limit")
-        (r/Ok (emit xs 33554432 1048576 nil)))))
+        (let* ((pl (plan-parts xs 8388608 1048576 0 nil nil 0 0))
+               (plans (at pl 0)) (ccnt (at pl 1)) (cbytes (at pl 2)))
+          (if (and (fx>= ccnt 2) (fx>= cbytes 8388608))
+            (let* ((cps (collect-copy-plans plans nil))
+                   (rs (pmap-vec pack-part-plan (apply vec cps))))
+              (r/Ok (splice-parts plans rs 0 nil)))
+            (r/Ok (emit xs 8388608 1048576 nil)))))))
 
   ;; Emits pieces as one string (at most 64 MiB and the size limit).
   (def- to-string ((ps (r/Result (list m/Buf) str)) (o Options)) -> (r/Result str str)
