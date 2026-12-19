@@ -10,62 +10,45 @@
   (import json_scan :as utf8)
   (import xlsx_types :as t)
 
-  ;; ---------------------------------------------------------------------------
-  ;; Low-level XML 1.0 character, entity, and name scanning helpers
-  ;; ---------------------------------------------------------------------------
-
   ;; Return the byte at i or -1 at EOF without risking out-of-bounds access.
-  (def- peek ((s str) (i i64) (n i64)) -> i64
-    (if (fx< i n) (byte s i) -1))
+  (def- peek ((s str) (i i64) (n i64)) -> i64 (if (fx< i n) (byte s i) -1))
 
   ;; True iff byte b is XML 1.0 whitespace S (space, tab, LF, CR).
-  (def- ws? ((b i64)) -> bool
-    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+  (def- ws? ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
 
   ;; Advance past XML S bytes in s[i .. n).
-  (def- skip-ws ((s str) (i i64) (n i64)) -> i64
-    (if (ws? (peek s i n)) (skip-ws s (fx+ i 1) n) i))
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64 (if (ws? (peek s i n)) (skip-ws s (fx+ i 1) n) i))
 
   ;; True iff Unicode scalar cp is a legal XML 1.0 Fifth Edition Char.
   (def- xml-char? ((cp i64)) -> bool
     (or (fx= cp 9) (fx= cp 10) (fx= cp 13)
-        (and (fx>= cp 32) (fx<= cp 55295))
-        (and (fx>= cp 57344) (fx<= cp 65533))
+        (and (fx>= cp 32) (fx<= cp 55295)) (and (fx>= cp 57344) (fx<= cp 65533))
         (and (fx>= cp 65536) (fx<= cp 1114111))))
+
+  ;; Fold UTF-8 continuation bytes into the code point accumulator.
+  (def- scalar-tail ((s str) (i i64) (end i64) (cp i64)) -> i64
+    (if (fx>= i end) cp (scalar-tail s (fx+ i 1) end (fxor (fxshl cp 6) (fxand (byte s i) 63)))))
 
   ;; Decode one UTF-8 scalar at s[i .. n); returns (values -1 0) on invalid UTF-8.
   (def- read-scalar ((s str) (i i64) (n i64) (b i64)) -> (values i64 i64)
     (if (fx< b 128) (values b 1)
       (let ((sz (utf8/utf8-len s i n)))
-        (if (fx= sz 0) (values -1 0)
-          (values (scalar-tail s (fx+ i 1) (fx+ i sz) (fxand b (fxshr 127 sz))) sz)))))
-
-  ;; Fold UTF-8 continuation bytes into the code point accumulator.
-  (def- scalar-tail ((s str) (i i64) (end i64) (cp i64)) -> i64
-    (if (fx>= i end) cp
-      (scalar-tail s (fx+ i 1) end (fxor (fxshl cp 6) (fxand (byte s i) 63)))))
+        (if (fx= sz 0) (values -1 0) (values (scalar-tail s (fx+ i 1) (fx+ i sz) (fxand b (fxshr 127 sz))) sz)))))
 
   ;; Push a validated XML scalar onto out as UTF-8 bytes.
   (def- push-utf8 ((out !strbuf) (cp i64)) -> !strbuf
     (cond
       ((fx< cp 128) (strbuf-push-byte! out cp))
-      ((fx< cp 2048)
-       (strbuf-push-byte! (strbuf-push-byte! out (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
+      ((fx< cp 2048) (strbuf-push-byte! (strbuf-push-byte! out (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
       ((fx< cp 65536)
-       (strbuf-push-byte!
-         (strbuf-push-byte! (strbuf-push-byte! out (fxor 224 (fxshr cp 12)))
-                            (fxor 128 (fxand (fxshr cp 6) 63)))
-         (fxor 128 (fxand cp 63))))
-      (t (strbuf-push-byte!
-           (strbuf-push-byte!
-             (strbuf-push-byte! (strbuf-push-byte! out (fxor 240 (fxshr cp 18)))
-                                (fxor 128 (fxand (fxshr cp 12) 63)))
-             (fxor 128 (fxand (fxshr cp 6) 63)))
-           (fxor 128 (fxand cp 63))))))
+       (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out (fxor 224 (fxshr cp 12)))
+                            (fxor 128 (fxand (fxshr cp 6) 63))) (fxor 128 (fxand cp 63))))
+      (t (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out (fxor 240 (fxshr cp 18)))
+                                                 (fxor 128 (fxand (fxshr cp 12) 63)))
+                              (fxor 128 (fxand (fxshr cp 6) 63))) (fxor 128 (fxand cp 63))))))
 
   ;; Encoded UTF-8 byte width (1..4) of a validated Unicode scalar value.
-  (def- utf8-cp-len ((cp i64)) -> i64
-    (cond ((fx< cp 128) 1) ((fx< cp 2048) 2) ((fx< cp 65536) 3) (t 4)))
+  (def- utf8-cp-len ((cp i64)) -> i64 (cond ((fx< cp 128) 1) ((fx< cp 2048) 2) ((fx< cp 65536) 3) (t 4)))
 
   ;; True iff non-ASCII Unicode scalar cp satisfies XML 1.0 Fifth Edition NameStartChar.
   (def- non-ascii-name-start? ((cp i64)) -> bool
@@ -89,7 +72,7 @@
   (def- ascii-name-char? ((b i64)) -> bool
     (or (ascii-name-start? b) (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 46)))
 
-  ;; Scan an XML Name starting at i; returns end offset (== i if invalid).
+  ;; Scan an XML Name tail starting at i; returns end offset.
   (def- scan-name-tail ((s str) (i i64) (n i64)) -> i64
     (let ((b (peek s i n)))
       (cond
@@ -98,7 +81,7 @@
         (t (bind (cp sz) (read-scalar s i n b)
              (if (and (fx> sz 0) (non-ascii-name-char? cp)) (scan-name-tail s (fx+ i sz) n) i))))))
 
-  ;; Scan an XML Name requiring a valid start character.
+  ;; Scan an XML Name requiring a valid start character (returns i if invalid).
   (def- scan-name ((s str) (i i64) (n i64)) -> i64
     (let ((b (peek s i n)))
       (cond
@@ -121,14 +104,9 @@
     (if (fx< (fx- end i) 7) (_cu/find-char s i end target)
       (find-byte-words s i end target (fx* target 282578800148737))))
 
-  ;; Child markup commonly starts at the current cursor on compact worksheet XML.
+  ;; Fast-path scan for next '<' at or after i.
   (def- next-tag ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (fx= (byte s i) 60)) i (bytes-find-byte s i 60)))
-
-  ;; Find the local-name start inside qualified name s[start .. end) (after any ':'), bounded to [start..end).
-  (def- local-start ((s str) (start i64) (end i64)) -> i64
-    (let ((c (find-byte-in s start end 58)))
-      (if (fx>= c start) (fx+ c 1) start)))
 
   ;; Zero-alloc exact match of s[start .. end) against literal lit.
   (def- slice-eq? ((s str) (start i64) (end i64) (lit str)) -> bool
@@ -136,7 +114,7 @@
 
   ;; Zero-alloc local-name match of XML name s[start .. end) (ignoring any namespace prefix) against lit.
   (def- local-eq? ((s str) (start i64) (end i64) (lit str)) -> bool
-    (let ((ls (local-start s start end)))
+    (let* ((c (find-byte-in s start end 58)) (ls (if (fx>= c start) (fx+ c 1) start)))
       (and (fx= (fx- end ls) (len lit)) (string-eq-at s ls lit))))
 
   ;; Decode decimal/hex digit value for character references, or -1 if invalid.
@@ -149,8 +127,7 @@
 
   ;; Parse a numeric XML character reference up to ';', validating XML Char range.
   (def- read-char-ref ((s str) (i i64) (start i64) (end i64) (radix i64) (cp i64)) -> (values i64 i64 bool)
-    (if (or (fx>= i end) (fx> cp 1114111))
-      (values 0 i nil)
+    (if (or (fx>= i end) (fx> cp 1114111)) (values 0 i nil)
       (let* ((b (byte s i)) (d (ref-digit b radix)))
         (cond
           ((fx>= d 0) (read-char-ref s (fx+ i 1) start end radix (fx+ (fx* cp radix) d)))
@@ -169,8 +146,7 @@
       ((and (fx< i end) (fx= (byte s i) 35)) (read-char-ref s (fx+ i 1) (fx+ i 1) end 10 0))
       (t (values 0 i nil))))
 
-  ;; Validate UTF-8/XML Chars in s[i .. end) and find the first '&' or '\r' (returns -1 on invalid UTF-8/char,
-  ;; -2 on forbidden ']]>' in character data, or end if clean).
+  ;; Validate UTF-8/XML Chars in s[i .. end) and find the first '&' or '\r' (-1 bad char, -2 ']]>', end clean).
   (def- scan-plain-text ((s str) (i i64) (end i64) (is-attr bool)) -> i64
     (if (fx>= i end) end
       (let ((b (byte s i)))
@@ -178,10 +154,8 @@
           ((or (fx= b 38) (fx= b 13)) i)
           ((and is-attr (or (fx= b 9) (fx= b 10))) i)
           ((and (not is-attr) (fx= b 93) (fx< (fx+ i 2) end)
-                (fx= (byte s (fx+ i 1)) 93) (fx= (byte s (fx+ i 2)) 62))
-           -2)
-          ((fx< b 128)
-           (if (or (fx>= b 32) (fx= b 9) (fx= b 10)) (scan-plain-text s (fx+ i 1) end is-attr) -1))
+                (fx= (byte s (fx+ i 1)) 93) (fx= (byte s (fx+ i 2)) 62)) -2)
+          ((fx< b 128) (if (or (fx>= b 32) (fx= b 9) (fx= b 10)) (scan-plain-text s (fx+ i 1) end is-attr) -1))
           (t (bind (cp sz) (read-scalar s i end b)
                (if (and (fx> sz 0) (xml-char? cp)) (scan-plain-text s (fx+ i sz) end is-attr) -1)))))))
 
@@ -193,38 +167,33 @@
       ((fx>= stop end)
        (if (fx> (fx+ (strbuf-len out) (fx- end i)) cap) (r/Err "xlsx: decoded text exceeds limit")
          (r/Ok (strbuf-to-str (strbuf-push-slice! out s i end)))))
-      (t (let* ((b (byte s stop))
-                (pre-len (fx- stop i)))
+      (t (let ((b (byte s stop)) (pre-len (fx- stop i)))
            (cond
              ((fx= b 38)
               (bind (cp nxt ok) (decode-entity s (fx+ stop 1) end)
                 (cond
                   ((not ok) (r/Err "xlsx: invalid or unknown XML entity"))
-                  ((fx> (fx+ (strbuf-len out) (fx+ pre-len (utf8-cp-len cp))) cap)
-                   (r/Err "xlsx: decoded text exceeds limit"))
+                  ((fx> (fx+ (strbuf-len out) (fx+ pre-len (utf8-cp-len cp))) cap) (r/Err "xlsx: decoded text exceeds limit"))
                   (t (let (((out1 !strbuf) (strbuf-push-slice! out s i stop)))
                        (decode-text-loop s nxt end (scan-plain-text s nxt end is-attr) is-attr cap (push-utf8 out1 cp)))))))
-             ((fx> (fx+ (strbuf-len out) (fx+ pre-len 1)) cap)
-              (r/Err "xlsx: decoded text exceeds limit"))
+             ((fx> (fx+ (strbuf-len out) (fx+ pre-len 1)) cap) (r/Err "xlsx: decoded text exceeds limit"))
              ((fx= b 13)
               (let (((out1 !strbuf) (strbuf-push-slice! out s i stop))
                     (nxt (if (and (fx< (fx+ stop 1) end) (fx= (byte s (fx+ stop 1)) 10)) (fx+ stop 2) (fx+ stop 1))))
                 (decode-text-loop s nxt end (scan-plain-text s nxt end is-attr) is-attr cap
                                   (strbuf-push-byte! out1 (if is-attr 32 10)))))
-             (t (let (((out1 !strbuf) (strbuf-push-slice! out s i stop))
-                      (nxt (fx+ stop 1)))
-                  (decode-text-loop s nxt end (scan-plain-text s nxt end is-attr) is-attr cap
+             (t (let (((out1 !strbuf) (strbuf-push-slice! out s i stop)))
+                  (decode-text-loop s (fx+ stop 1) end (scan-plain-text s (fx+ stop 1) end is-attr) is-attr cap
                                     (strbuf-push-byte! out1 32)))))))))
 
-  ;; Decode XML text or attribute slice s[start .. end) with zero-alloc strbuf bypass when plain, enforcing cap first.
+  ;; Decode XML text or attribute slice s[start .. end) with zero-alloc strbuf bypass when plain.
   (def- decode-xml-slice ((s str) (start i64) (end i64) (is-attr bool) (cap i64)) -> (r/Result str str)
     (let ((stop (scan-plain-text s start end is-attr)))
       (cond
         ((fx= stop -2) (r/Err "xlsx: ']]>' forbidden in XML character data"))
         ((fx< stop 0) (r/Err "xlsx: invalid UTF-8 or XML character"))
         ((fx= stop end)
-         (if (fx> (fx- end start) cap)
-           (r/Err "xlsx: decoded text exceeds limit")
+         (if (fx> (fx- end start) cap) (r/Err "xlsx: decoded text exceeds limit")
            (r/Ok (if (fx= start end) "" (sub s start end)))))
         (t (let* ((raw-len (fx- end start))
                   (init-cap (cond ((fx< cap 0) 16) ((fx< raw-len cap) (fx+ raw-len 16)) (t (fx+ cap 16)))))
@@ -232,17 +201,15 @@
 
   ;; Return s[vs .. ve) zero-alloc when plain, or entity-decoded/whitespace-normalized copy when needed.
   (def- decode-attr-span ((s str) (vs i64) (ve i64)) -> (values bool str str i64 i64)
-    (let ((stop (scan-plain-text s vs ve t)))
-      (if (fx= stop ve)
-        (values t "" s vs ve)
-        (match (decode-xml-slice s vs ve t 256)
-          ((r/Err e) (values nil e "" 0 0))
-          ((r/Ok dec) (values t "" dec 0 (len dec)))))))
+    (if (fx= (scan-plain-text s vs ve t) ve)
+      (values t "" s vs ve)
+      (match (decode-xml-slice s vs ve t 256)
+        ((r/Err e) (values nil e "" 0 0))
+        ((r/Ok dec) (values t "" dec 0 (len dec))))))
 
-  ;; Validate inter-tag XML character data s[i .. end) without allocating: rejects invalid UTF-8/Char, bad entities, and ']]>'.
+  ;; Validate inter-tag XML character data s[i .. end) without allocating.
   (def- validate-chardata ((s str) (i i64) (end i64)) -> (r/Result bool str)
-    (if (fx>= i end)
-      (r/Ok t)
+    (if (fx>= i end) (r/Ok t)
       (let ((stop (scan-plain-text s i end nil)))
         (cond
           ((fx= stop end) (r/Ok t))
@@ -253,20 +220,15 @@
              (if (not ok) (r/Err "xlsx: invalid or unknown XML entity") (validate-chardata s nxt end))))
           (t (validate-chardata s (fx+ stop 1) end))))))
 
-  ;; Find the next '<' at or after i, validating any intervening character data s[i .. lt) without allocating.
+  ;; Find the next '<' at or after i, validating any intervening character data s[i .. lt).
   (def- next-valid-tag ((s str) (i i64) (n i64)) -> (r/Result i64 str)
     (let ((lt (next-tag s i n)))
-      (cond
-        ((fx< lt 0) (r/Ok -1))
-        ((fx= lt i) (r/Ok lt))
-        (t (match (validate-chardata s i lt)
-             ((r/Err e) (r/Err e))
-             ((r/Ok _) (r/Ok lt)))))))
+      (cond ((fx< lt 0) (r/Ok -1)) ((fx= lt i) (r/Ok lt))
+            (t (match (validate-chardata s i lt) ((r/Err e) (r/Err e)) ((r/Ok _) (r/Ok lt)))))))
 
-  ;; Validate quoted XML attribute value s[i .. end) without allocating: forbids '<', bad UTF-8/Char, and unknown entities.
+  ;; Validate quoted XML attribute value s[i .. end) without allocating.
   (def- validate-attr-val ((s str) (i i64) (end i64)) -> (r/Result bool str)
-    (if (fx>= i end)
-      (r/Ok t)
+    (if (fx>= i end) (r/Ok t)
       (let ((b (byte s i)))
         (cond
           ((fx= b 60) (r/Err "xlsx: literal '<' forbidden in XML attribute"))
@@ -274,12 +236,10 @@
            (bind (_cp nxt ok) (decode-entity s (fx+ i 1) end)
              (if (not ok) (r/Err "xlsx: invalid or unknown XML entity") (validate-attr-val s nxt end))))
           ((fx< b 128)
-           (if (or (fx>= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
-             (validate-attr-val s (fx+ i 1) end)
+           (if (or (fx>= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (validate-attr-val s (fx+ i 1) end)
              (r/Err "xlsx: invalid UTF-8 or XML character")))
           (t (bind (cp sz) (read-scalar s i end b)
-               (if (and (fx> sz 0) (xml-char? cp))
-                 (validate-attr-val s (fx+ i sz) end)
+               (if (and (fx> sz 0) (xml-char? cp)) (validate-attr-val s (fx+ i sz) end)
                  (r/Err "xlsx: invalid UTF-8 or XML character"))))))))
 
   ;; Seen attribute-name tracker: zero-string span list for <= 8 attributes, promoting to HAMT map beyond 8.
@@ -288,16 +248,19 @@
   ;; Construct an empty attribute-name tracker.
   (def- attr-seen-empty () -> AttrSeen (make-attrseen nil nil 0))
 
+  ;; Compare two equal-length spans s[a..a+k) and s[b..b+k) byte by byte without allocating.
+  (def- slice-bytes-eq? ((s str) (a i64) (b i64) (k i64)) -> bool
+    (cond ((fx<= k 0) t) ((fx= (byte s a) (byte s b)) (slice-bytes-eq? s (fx+ a 1) (fx+ b 1) (fx- k 1))) (t nil)))
+
   ;; True when attribute name s[js .. je) already appears in the small span list.
   (def- attr-in-spans? ((s str) (js i64) (je i64) (xs (list (pair i64 i64)))) -> bool
     (if (null xs) nil
-      (let* ((p (car xs)) (ps (car p)) (pe (cdr p)) (k (fx- je js)))
-        (if (and (fx= k (fx- pe ps)) (slice-bytes-eq? s js ps k)) t (attr-in-spans? s js je (cdr xs))))))
+      (let* ((p (car xs)) (ps (car p)) (k (fx- je js)))
+        (if (and (fx= k (fx- (cdr p) ps)) (slice-bytes-eq? s js ps k)) t (attr-in-spans? s js je (cdr xs))))))
 
   ;; Promote a small span list into a string membership map when a tag has > 8 attributes.
   (def- spans-to-map ((s str) (xs (list (pair i64 i64))) (acc (map str bool))) -> (map str bool)
-    (if (null xs) acc
-      (let ((p (car xs))) (spans-to-map s (cdr xs) (put acc (sub s (car p) (cdr p)) t)))))
+    (if (null xs) acc (let ((p (car xs))) (spans-to-map s (cdr xs) (put acc (sub s (car p) (cdr p)) t)))))
 
   ;; Record attribute name s[js .. je) in st, returning nil on duplicate attribute name.
   (def- attr-seen-add ((s str) (js i64) (je i64) (st AttrSeen)) -> (? AttrSeen)
@@ -306,46 +269,44 @@
         (if (attr-in-spans? s js je (attrseen-small st)) nil
           (let ((sm1 (cons (cons js je) (attrseen-small st))) (cnt1 (fx+ cnt 1)))
             (if (fx< cnt1 8) (make-attrseen sm1 nil cnt1) (make-attrseen nil (spans-to-map s sm1 (make-map)) cnt1))))
-        (let ((nm (sub s js je)))
-          (if (has big nm) nil (make-attrseen nil (put big nm t) (fx+ cnt 1)))))))
+        (let ((nm (sub s js je))) (if (has big nm) nil (make-attrseen nil (put big nm t) (fx+ cnt 1)))))))
 
-  ;; Normalize CRLF/CR line endings in validated CDATA slice s[i .. end) into out under cap.
-  (def- normalize-cdata-loop ((s str) (i i64) (end i64) (cap i64) (out !strbuf)) -> (r/Result str str)
-    (if (fx>= i end)
-      (r/Ok (strbuf-to-str out))
-      (let* ((cr (find-byte-in s i end 13))
-             (seg-end (if (fx< cr 0) end cr))
-             (seg-len (fx- seg-end i)))
-        (cond
-          ((fx> (fx+ (strbuf-len out) seg-len) cap) (r/Err "xlsx: XML text exceeds limit"))
-          ((fx< cr 0) (r/Ok (strbuf-to-str (strbuf-push-slice! out s i end))))
-          ((fx> (fx+ (fx+ (strbuf-len out) seg-len) 1) cap) (r/Err "xlsx: XML text exceeds limit"))
-          (t (let* (((o1 !strbuf) (if (fx> seg-len 0) (strbuf-push-slice! out s i seg-end) out))
-                    (nxt (if (and (fx< (fx+ cr 1) end) (fx= (byte s (fx+ cr 1)) 10)) (fx+ cr 2) (fx+ cr 1))))
-               (normalize-cdata-loop s nxt end cap (strbuf-push-byte! o1 10))))))))
-
-  ;; Validate UTF-8/XML Char, enforce cap before allocating, and normalize CRLF/CR -> LF in CDATA s[start .. end).
-  (def- decode-cdata-slice ((s str) (start i64) (end i64) (cap i64)) -> (r/Result str str)
-    (if (not (validate-raw-chars s start end))
-      (r/Err "xlsx: invalid CDATA section")
-      (let ((cr (find-byte-in s start end 13)))
-        (if (fx< cr 0)
-          (if (fx> (fx- end start) cap) (r/Err "xlsx: XML text exceeds limit")
-            (r/Ok (if (fx= start end) "" (sub s start end))))
-          (let* ((raw-len (fx- end start))
-                 (init-cap (cond ((fx< cap 0) 16) ((fx< raw-len cap) (fx+ raw-len 16)) (t (fx+ cap 16)))))
-            (normalize-cdata-loop s start end cap (strbuf-new init-cap)))))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Prolog, comment, PI, CDATA, and generic element skipping
-  ;; ---------------------------------------------------------------------------
-
-  ;; Reject DOCTYPE / ENTITY / invalid '<!' markup cleanly.
-  (def- check-bang-err ((s str) (i i64)) -> str
-    (cond
-      ((string-eq-at s i "<!DOCTYPE") "xlsx: XML DOCTYPE declarations are disallowed")
-      ((string-eq-at s i "<!ENTITY") "xlsx: XML ENTITY declarations are disallowed")
-      (t "xlsx: invalid XML markup")))
+  ;; Shared zero-alloc pull step for one XML start-tag attribute preserving exact per-context error messages.
+  ;; Returns (values status a b c d seen1 err):
+  ;;   status 0 = '>', a = next-off; status 1 = '/>', a = next-off;
+  ;;   status 2 = attr, a=ns b=ne c=vs d=ve seen1=updated; status -1 = error in err.
+  (def- next-xml-attr ((s str) (i i64) (n i64) (need-ws bool) (cnt i64) (max-cnt i64) (seen AttrSeen) (ctx str))
+      -> (values i64 i64 i64 i64 i64 (? AttrSeen) str)
+    (let* ((j (skip-ws s i n)) (b (peek s j n)) (is-xml (equal ctx "XML")))
+      (cond
+        ((fx= b 62) (values 0 (fx+ j 1) 0 0 0 seen ""))
+        ((and (fx= b 47) (fx= (peek s (fx+ j 1) n) 62)) (values 1 (fx+ j 2) 0 0 0 seen ""))
+        ((and need-ws (fx= j i)) (values -1 0 0 0 0 nil (cat "xlsx: expected whitespace before " ctx " attribute")))
+        ((fx>= cnt max-cnt)
+         (values -1 0 0 0 0 nil
+           (cond (is-xml "xlsx: XML element exceeds max attribute count")
+                 ((or (equal ctx "<f>") (equal ctx "<mergeCell>")) (cat "xlsx: " ctx " exceeds max attributes"))
+                 (t (cat "xlsx: " ctx " exceeds max attribute count")))))
+        (t (let ((ne (scan-name s j n)))
+             (if (fx= ne j) (values -1 0 0 0 0 nil (cat "xlsx: invalid " ctx " attribute name"))
+               (let ((seen1 (attr-seen-add s j ne seen)))
+                 (if (null seen1)
+                   (values -1 0 0 0 0 nil (if is-xml "xlsx: duplicate XML attribute" (cat "xlsx: duplicate attribute on " ctx)))
+                   (let ((eqp (skip-ws s ne n)))
+                     (if (not (fx= (peek s eqp n) 61))
+                       (values -1 0 0 0 0 nil
+                         (cond (is-xml "xlsx: expected '=' after XML attribute")
+                               ((equal ctx "<mergeCell>") "xlsx: expected '=' in <mergeCell>")
+                               (t (cat "xlsx: expected '=' in " ctx " attribute"))))
+                       (let* ((qp (skip-ws s (fx+ eqp 1) n)) (q (peek s qp n)))
+                         (if (not (or (fx= q 34) (fx= q 39)))
+                           (values -1 0 0 0 0 nil
+                             (if is-xml "xlsx: expected quoted XML attribute value" (cat "xlsx: expected quoted " ctx " attribute")))
+                           (let* ((vs (fx+ qp 1)) (ve (bytes-find-byte s vs q)))
+                             (if (fx< ve 0) (values -1 0 0 0 0 nil (cat "xlsx: unterminated " ctx " attribute"))
+                               (match (validate-attr-val s vs ve)
+                                 ((r/Err e) (values -1 0 0 0 0 nil e))
+                                 ((r/Ok _) (values 2 j ne vs ve seen1 "")))))))))))))))))
 
   ;; Validate UTF-8 and XML Char over raw comment/CDATA/PI span s[i .. end).
   (def- validate-raw-chars ((s str) (i i64) (end i64)) -> bool
@@ -356,39 +317,59 @@
           (bind (cp sz) (read-scalar s i end b)
             (if (and (fx> sz 0) (xml-char? cp)) (validate-raw-chars s (fx+ i sz) end) nil))))))
 
+  ;; Normalize CRLF/CR line endings in validated CDATA slice s[i .. end) into out under cap.
+  (def- normalize-cdata-loop ((s str) (i i64) (end i64) (cap i64) (out !strbuf)) -> (r/Result str str)
+    (if (fx>= i end) (r/Ok (strbuf-to-str out))
+      (let* ((cr (find-byte-in s i end 13)) (seg-end (if (fx< cr 0) end cr)) (seg-len (fx- seg-end i)))
+        (cond
+          ((fx> (fx+ (strbuf-len out) seg-len) cap) (r/Err "xlsx: XML text exceeds limit"))
+          ((fx< cr 0) (r/Ok (strbuf-to-str (strbuf-push-slice! out s i end))))
+          ((fx> (fx+ (fx+ (strbuf-len out) seg-len) 1) cap) (r/Err "xlsx: XML text exceeds limit"))
+          (t (let (((o1 !strbuf) (if (fx> seg-len 0) (strbuf-push-slice! out s i seg-end) out))
+                   (nxt (if (and (fx< (fx+ cr 1) end) (fx= (byte s (fx+ cr 1)) 10)) (fx+ cr 2) (fx+ cr 1))))
+               (normalize-cdata-loop s nxt end cap (strbuf-push-byte! o1 10))))))))
+
+  ;; Validate UTF-8/XML Char, enforce cap, and normalize CRLF/CR -> LF in CDATA s[start .. end).
+  (def- decode-cdata-slice ((s str) (start i64) (end i64) (cap i64)) -> (r/Result str str)
+    (if (not (validate-raw-chars s start end)) (r/Err "xlsx: invalid CDATA section")
+      (let ((cr (find-byte-in s start end 13)))
+        (if (fx< cr 0)
+          (if (fx> (fx- end start) cap) (r/Err "xlsx: XML text exceeds limit") (r/Ok (if (fx= start end) "" (sub s start end))))
+          (let* ((raw-len (fx- end start))
+                 (init-cap (cond ((fx< cap 0) 16) ((fx< raw-len cap) (fx+ raw-len 16)) (t (fx+ cap 16)))))
+            (normalize-cdata-loop s start end cap (strbuf-new init-cap)))))))
+
+  ;; Reject DOCTYPE / ENTITY / invalid '<!' markup cleanly.
+  (def- check-bang-err ((s str) (i i64)) -> str
+    (cond ((string-eq-at s i "<!DOCTYPE") "xlsx: XML DOCTYPE declarations are disallowed")
+          ((string-eq-at s i "<!ENTITY") "xlsx: XML ENTITY declarations are disallowed")
+          (t "xlsx: invalid XML markup")))
+
   ;; Skip an XML comment starting at '<!--', rejecting '--' inside comment body.
   (def- skip-comment ((s str) (i i64) (n i64)) -> (r/Result i64 str)
     (let ((stop (string-find s "--" (fx+ i 4))))
-      (if (and (fx>= stop 0) (fx<= (fx+ stop 3) n) (string-eq-at s stop "-->")
-               (validate-raw-chars s (fx+ i 4) stop))
-        (r/Ok (fx+ stop 3))
-        (r/Err "xlsx: invalid or unterminated XML comment"))))
+      (if (and (fx>= stop 0) (fx<= (fx+ stop 3) n) (string-eq-at s stop "-->") (validate-raw-chars s (fx+ i 4) stop))
+        (r/Ok (fx+ stop 3)) (r/Err "xlsx: invalid or unterminated XML comment"))))
 
   ;; Skip an XML processing instruction starting at '<?', returning offset after '?>'.
   (def- skip-pi ((s str) (i i64) (n i64) (allow-xml bool)) -> (r/Result i64 str)
-    (let* ((tstart (fx+ i 2))
-           (tend (scan-name s tstart n)))
+    (let* ((tstart (fx+ i 2)) (tend (scan-name s tstart n)))
       (cond
         ((fx= tend tstart) (r/Err "xlsx: invalid XML processing instruction"))
         ((and (not allow-xml) (fx= (fx- tend tstart) 3) (t/xlsx-ci-equal? (sub s tstart tend) "xml"))
          (r/Err "xlsx: unexpected XML declaration"))
-        ((not (or (string-eq-at s tend "?>") (ws? (peek s tend n))))
-         (r/Err "xlsx: invalid XML processing instruction"))
-        (t
-         (let ((stop (string-find s "?>" tend)))
-           (if (and (fx>= stop 0) (validate-raw-chars s tend stop))
-             (r/Ok (fx+ stop 2))
-             (r/Err "xlsx: unterminated XML processing instruction")))))))
+        ((not (or (string-eq-at s tend "?>") (ws? (peek s tend n)))) (r/Err "xlsx: invalid XML processing instruction"))
+        (t (let ((stop (string-find s "?>" tend)))
+             (if (and (fx>= stop 0) (validate-raw-chars s tend stop)) (r/Ok (fx+ stop 2))
+               (r/Err "xlsx: unterminated XML processing instruction")))))))
 
-  ;; Skip optional BOM, optional XMLDecl, and leading Misc comments/PIs before the root start tag.
+  ;; Skip optional leading Misc comments/PIs before the root start tag.
   (def- skip-prolog-misc ((s str) (i i64) (n i64)) -> (r/Result i64 str)
     (let ((j (skip-ws s i n)))
       (cond
         ((fx>= j n) (r/Err "xlsx: expected XML root element"))
-        ((string-eq-at s j "<!--")
-         (match (skip-comment s j n) ((r/Err e) (r/Err e)) ((r/Ok nxt) (skip-prolog-misc s nxt n))))
-        ((string-eq-at s j "<?")
-         (match (skip-pi s j n nil) ((r/Err e) (r/Err e)) ((r/Ok nxt) (skip-prolog-misc s nxt n))))
+        ((string-eq-at s j "<!--") (match (skip-comment s j n) ((r/Err e) (r/Err e)) ((r/Ok nxt) (skip-prolog-misc s nxt n))))
+        ((string-eq-at s j "<?") (match (skip-pi s j n nil) ((r/Err e) (r/Err e)) ((r/Ok nxt) (skip-prolog-misc s nxt n))))
         ((string-eq-at s j "<!") (r/Err (check-bang-err s j)))
         ((fx= (byte s j) 60) (r/Ok j))
         (t (r/Err "xlsx: expected XML root element")))))
@@ -396,10 +377,9 @@
   ;; Skip a validated CDATA section starting at '<![CDATA[', returning offset after ']]>'.
   (def- skip-cdata ((s str) (i i64)) -> (r/Result i64 str)
     (let ((ce (string-find s "]]>" (fx+ i 9))))
-      (cond
-        ((fx< ce 0) (r/Err "xlsx: unterminated CDATA"))
-        ((not (validate-raw-chars s (fx+ i 9) ce)) (r/Err "xlsx: invalid UTF-8 or XML character"))
-        (t (r/Ok (fx+ ce 3))))))
+      (cond ((fx< ce 0) (r/Err "xlsx: unterminated CDATA"))
+            ((not (validate-raw-chars s (fx+ i 9) ce)) (r/Err "xlsx: invalid UTF-8 or XML character"))
+            (t (r/Ok (fx+ ce 3))))))
 
   ;; Match XMLDecl pseudo-attribute name, '=', and opening quote, returning offset after quote or -1.
   (def- decl-open ((s str) (i i64) (n i64) (word str)) -> i64
@@ -413,46 +393,36 @@
   (def- decl-close ((s str) (start i64) (end i64) (n i64)) -> i64
     (if (fx= (peek s end n) (byte s (fx- start 1))) (fx+ end 1) -1))
 
-  ;; Match one quoted XMLDecl pseudo-attribute value (case-insensitive when ci? is true), returning end + 1 or -1.
+  ;; Match one quoted XMLDecl pseudo-attribute value (case-insensitive when ci? is true).
   (def- decl-val-end ((s str) (i i64) (n i64) (word str) (val str) (ci? bool)) -> i64
     (let ((st (decl-open s i n word)))
       (if (fx< st 0) -1
         (let* ((vl (len val)) (end (decl-close s st (fx+ st vl) n)))
-          (if (and (fx>= end 0)
-                   (if ci? (t/xlsx-ci-equal? (sub s st (fx+ st vl)) val) (string-eq-at s st val)))
-            end -1)))))
+          (if (and (fx>= end 0) (if ci? (t/xlsx-ci-equal? (sub s st (fx+ st vl)) val) (string-eq-at s st val))) end -1)))))
 
-  ;; Validate XML 1.0 Section 2.8 XMLDecl starting at i ("<?xml" + S): version 1.x, optional UTF-8 encoding, optional standalone.
+  ;; Validate XML 1.0 Section 2.8 XMLDecl starting at i ("<?xml" + S).
   (def- validate-xml-decl ((s str) (i i64) (n i64)) -> (r/Result i64 str)
     (let ((vst (decl-open s (skip-ws s (fx+ i 5) n) n "version")))
       (if (or (fx< vst 0) (not (string-eq-at s vst "1.")) (not (_cu/digit? (peek s (fx+ vst 2) n))))
         (r/Err "xlsx: invalid XML declaration")
         (let ((v (decl-close s vst (scan-f-digits s (fx+ vst 3) n) n)))
-          (if (fx< v 0)
-            (r/Err "xlsx: invalid XML declaration")
+          (if (fx< v 0) (r/Err "xlsx: invalid XML declaration")
             (let* ((p (skip-ws s v n))
-                   (e (if (and (fx> p v) (string-eq-at s p "encoding"))
-                        (decl-val-end s p n "encoding" "utf-8" t) v)))
-              (if (fx< e 0)
-                (r/Err "xlsx: invalid XML declaration")
+                   (e (if (and (fx> p v) (string-eq-at s p "encoding")) (decl-val-end s p n "encoding" "utf-8" t) v)))
+              (if (fx< e 0) (r/Err "xlsx: invalid XML declaration")
                 (let* ((q (skip-ws s e n))
                        (a (if (and (fx> q e) (string-eq-at s q "standalone"))
                             (let ((yes (decl-val-end s q n "standalone" "yes" nil)))
                               (if (fx< yes 0) (decl-val-end s q n "standalone" "no" nil) yes)) e)))
-                  (if (fx< a 0)
-                    (r/Err "xlsx: invalid XML declaration")
+                  (if (fx< a 0) (r/Err "xlsx: invalid XML declaration")
                     (let ((end (skip-ws s a n)))
-                      (if (string-eq-at s end "?>")
-                        (r/Ok (fx+ end 2))
-                        (r/Err "xlsx: invalid XML declaration"))))))))))))
+                      (if (string-eq-at s end "?>") (r/Ok (fx+ end 2)) (r/Err "xlsx: invalid XML declaration"))))))))))))
 
   ;; Validate optional UTF-8 BOM and XML declaration, returning the root element '<' offset.
   (def- skip-xml-prolog ((s str) (n i64)) -> (r/Result i64 str)
     (let ((i0 (if (and (fx>= n 3) (fx= (byte s 0) 239) (fx= (byte s 1) 187) (fx= (byte s 2) 191)) 3 0)))
       (if (and (string-eq-at s i0 "<?xml") (ws? (peek s (fx+ i0 5) n)))
-        (match (validate-xml-decl s i0 n)
-          ((r/Err e) (r/Err e))
-          ((r/Ok nxt) (skip-prolog-misc s nxt n)))
+        (match (validate-xml-decl s i0 n) ((r/Err e) (r/Err e)) ((r/Ok nxt) (skip-prolog-misc s nxt n)))
         (skip-prolog-misc s i0 n))))
 
   ;; Verify only whitespace, comments, and non-xml PIs follow the root element.
@@ -460,269 +430,191 @@
     (let ((j (skip-ws s i n)))
       (cond
         ((fx>= j n) (r/Ok t))
-        ((string-eq-at s j "<!--")
-         (match (skip-comment s j n) ((r/Err e) (r/Err e)) ((r/Ok nxt) (skip-epilog s nxt n))))
-        ((string-eq-at s j "<?")
-         (match (skip-pi s j n nil) ((r/Err e) (r/Err e)) ((r/Ok nxt) (skip-epilog s nxt n))))
+        ((string-eq-at s j "<!--") (match (skip-comment s j n) ((r/Err e) (r/Err e)) ((r/Ok nxt) (skip-epilog s nxt n))))
+        ((string-eq-at s j "<?") (match (skip-pi s j n nil) ((r/Err e) (r/Err e)) ((r/Ok nxt) (skip-epilog s nxt n))))
         ((string-eq-at s j "<!") (r/Err (check-bang-err s j)))
         (t (r/Err "xlsx: trailing content after XML root element")))))
 
-  ;; Skip attributes of any start tag from after its tag name up to '>' or '/>', validating uniqueness, UTF-8, entities, and '<' absence.
+  ;; Skip attributes of any start tag from after its tag name up to '>' or '/>'.
   (def- skip-tag-attrs-loop ((s str) (i i64) (n i64) (need-ws bool) (count i64) (seen AttrSeen)) -> (r/Result (pair i64 bool) str)
-    (let* ((j (skip-ws s i n))
-           (b (peek s j n)))
+    (bind (st a _b _c ve seen1 err) (next-xml-attr s i n need-ws count 256 seen "XML")
       (cond
-        ((fx= b 62) (r/Ok (cons (fx+ j 1) nil)))
-        ((and (fx= b 47) (fx= (peek s (fx+ j 1) n) 62)) (r/Ok (cons (fx+ j 2) t)))
-        ((and need-ws (fx= j i)) (r/Err "xlsx: expected whitespace before XML attribute"))
-        ((fx>= count 256) (r/Err "xlsx: XML element exceeds max attribute count"))
-        (t
-         (let ((ne (scan-name s j n)))
-           (if (fx= ne j)
-             (r/Err "xlsx: invalid XML attribute name")
-             (let ((seen1 (attr-seen-add s j ne seen)))
-               (if (null seen1)
-                 (r/Err "xlsx: duplicate XML attribute")
-                 (let ((eqp (skip-ws s ne n)))
-                   (if (not (fx= (peek s eqp n) 61))
-                     (r/Err "xlsx: expected '=' after XML attribute")
-                     (let* ((qp (skip-ws s (fx+ eqp 1) n))
-                            (q (peek s qp n)))
-                       (if (not (or (fx= q 34) (fx= q 39)))
-                         (r/Err "xlsx: expected quoted XML attribute value")
-                         (let ((close (bytes-find-byte s (fx+ qp 1) q)))
-                           (if (fx< close 0)
-                             (r/Err "xlsx: unterminated XML attribute")
-                             (match (validate-attr-val s (fx+ qp 1) close)
-                               ((r/Err e) (r/Err e))
-                               ((r/Ok _) (skip-tag-attrs-loop s (fx+ close 1) n t (fx+ count 1) seen1)))))))))))))))))
+        ((fx= st 0) (r/Ok (cons a nil)))
+        ((fx= st 1) (r/Ok (cons a t)))
+        ((fx< st 0) (r/Err err))
+        (t (skip-tag-attrs-loop s (fx+ ve 1) n t (fx+ count 1) (if (null seen1) seen seen1))))))
 
   ;; Entry wrapper for skip-tag-attrs-loop starting with an empty attribute-name tracker.
   (def- skip-tag-attrs ((s str) (i i64) (n i64) (need-ws bool) (count i64)) -> (r/Result (pair i64 bool) str)
     (skip-tag-attrs-loop s i n need-ws count (attr-seen-empty)))
 
-  ;; Match exact closing tag '</name>' starting at i (where s[i..i+2] == '</'), returning offset after '>'.
+  ;; Match exact closing tag '</name>' starting at i, returning offset after '>'.
   (def- match-close-tag ((s str) (i i64) (n i64) (tstart i64) (tend i64)) -> (r/Result i64 str)
     (let* ((cs (fx+ i 2)) (k (fx- tend tstart)) (term (fx+ cs k)))
       (if (and (fx> k 0) (fx< term n) (fx= (byte s term) 62) (slice-bytes-eq? s cs tstart k))
         (r/Ok (fx+ term 1))
         (let* ((ce (scan-name s cs n)) (end (skip-ws s ce n)))
           (if (and (fx= (fx- ce cs) k) (slice-bytes-eq? s cs tstart k) (fx= (peek s end n) 62))
-            (r/Ok (fx+ end 1))
-            (r/Err "xlsx: mismatched or malformed XML closing tag"))))))
+            (r/Ok (fx+ end 1)) (r/Err "xlsx: mismatched or malformed XML closing tag"))))))
 
-  ;; Compare two equal-length spans s[a..a+k) and s[b..b+k) byte by byte without allocating.
-  (def- slice-bytes-eq? ((s str) (a i64) (b i64) (k i64)) -> bool
-    (cond
-      ((fx<= k 0) t)
-      ((fx= (byte s a) (byte s b)) (slice-bytes-eq? s (fx+ a 1) (fx+ b 1) (fx- k 1)))
-      (t nil)))
+  ;; Shared zero-alloc pull step over element children: skips validated character data, comments, CDATA, and PIs.
+  ;; Returns (values kind a b err): kind 0 = close tag (a = next-off); kind 1 = child start tag (a=cs, b=ce); -1 = err.
+  (def- next-child-elem ((s str) (i i64) (n i64) (ts i64) (te i64) (ctx str)) -> (values i64 i64 i64 str)
+    (match (next-valid-tag s i n)
+      ((r/Err e) (values -1 0 0 e))
+      ((r/Ok lt)
+       (cond
+         ((fx< lt 0) (values -1 0 0 (cat "xlsx: unclosed " ctx " element")))
+         ((fx= (peek s (fx+ lt 1) n) 47)
+          (match (match-close-tag s lt n ts te) ((r/Err e) (values -1 0 0 e)) ((r/Ok nxt) (values 0 nxt 0 ""))))
+         ((string-eq-at s lt "<!--")
+          (match (skip-comment s lt n) ((r/Err e) (values -1 0 0 e)) ((r/Ok nxt) (next-child-elem s nxt n ts te ctx))))
+         ((string-eq-at s lt "<![CDATA[")
+          (match (skip-cdata s lt) ((r/Err e) (values -1 0 0 e)) ((r/Ok nxt) (next-child-elem s nxt n ts te ctx))))
+         ((string-eq-at s lt "<?")
+          (match (skip-pi s lt n nil) ((r/Err e) (values -1 0 0 e)) ((r/Ok nxt) (next-child-elem s nxt n ts te ctx))))
+         ((string-eq-at s lt "<!") (values -1 0 0 (check-bang-err s lt)))
+         (t (let* ((cs (fx+ lt 1)) (ce (scan-name s cs n)))
+              (if (fx= cs ce)
+                (values -1 0 0
+                  (cond ((or (equal ctx "<row>") (equal ctx "<sheetData>")) (cat "xlsx: invalid XML element name in " ctx))
+                        ((equal ctx "<c>") "xlsx: invalid XML element name inside <c>")
+                        ((or (equal ctx "<mergeCells>") (equal ctx "<worksheet>")) (cat "xlsx: invalid XML element inside " ctx))
+                        (t "xlsx: invalid XML element name")))
+                (values 1 cs ce ""))))))))
 
-  ;; Skip an element's entire content until its matching closing tag, enforcing depth <= 64 and valid markup.
+  ;; Skip an element's entire content until its matching closing tag, enforcing depth <= 64.
   (def- skip-elem-body ((s str) (i i64) (n i64) (ts i64) (te i64) (depth i64)) -> (r/Result i64 str)
-    (if (fx> depth 64)
-      (r/Err "xlsx: XML nesting exceeds max depth")
-      (match (next-valid-tag s i n)
-        ((r/Err e) (r/Err e))
-        ((r/Ok lt)
-         (cond
-           ((fx< lt 0) (r/Err "xlsx: unclosed XML element"))
-           ((fx= (peek s (fx+ lt 1) n) 47) (match-close-tag s lt n ts te))
-           ((string-eq-at s lt "<!--")
-            (match (skip-comment s lt n) ((r/Err e) (r/Err e)) ((r/Ok nxt) (skip-elem-body s nxt n ts te depth))))
-           ((string-eq-at s lt "<![CDATA[")
-            (let ((ce (string-find s "]]>" (fx+ lt 9))))
-              (cond
-                ((fx< ce 0) (r/Err "xlsx: unterminated CDATA"))
-                ((not (validate-raw-chars s (fx+ lt 9) ce))
-                 (r/Err "xlsx: invalid UTF-8 or XML character"))
-                (t (skip-elem-body s (fx+ ce 3) n ts te depth)))))
-           ((string-eq-at s lt "<?")
-            (match (skip-pi s lt n nil) ((r/Err e) (r/Err e)) ((r/Ok nxt) (skip-elem-body s nxt n ts te depth))))
-           ((string-eq-at s lt "<!") (r/Err (check-bang-err s lt)))
-           (t (let* ((cs (fx+ lt 1)) (ce (scan-name s cs n)))
-                (if (fx= cs ce) (r/Err "xlsx: invalid XML element name")
-                  (match (skip-tag-attrs s ce n t 0)
+    (if (fx> depth 64) (r/Err "xlsx: XML nesting exceeds max depth")
+      (bind (k a b err) (next-child-elem s i n ts te "XML")
+        (cond
+          ((fx< k 0) (r/Err err))
+          ((fx= k 0) (r/Ok a))
+          (t (match (skip-tag-attrs s b n t 0)
+               ((r/Err e) (r/Err e))
+               ((r/Ok tail)
+                (if (cdr tail) (skip-elem-body s (car tail) n ts te depth)
+                  (match (skip-elem-body s (car tail) n a b (fx+ depth 1))
                     ((r/Err e) (r/Err e))
-                    ((r/Ok tail)
-                     (if (cdr tail)
-                       (skip-elem-body s (car tail) n ts te depth)
-                       (match (skip-elem-body s (car tail) n cs ce (fx+ depth 1))
-                         ((r/Err e) (r/Err e))
-                         ((r/Ok nxt) (skip-elem-body s nxt n ts te depth))))))))))))))
+                    ((r/Ok nxt) (skip-elem-body s nxt n ts te depth)))))))))))
+
+  ;; Skip unknown child element starting after tag name s[cs..ce) (handles both self-closing and body).
+  (def- skip-unknown-child ((s str) (cs i64) (ce i64) (n i64) (depth i64)) -> (r/Result i64 str)
+    (match (skip-tag-attrs s ce n t 0)
+      ((r/Err e) (r/Err e))
+      ((r/Ok tail) (if (cdr tail) (r/Ok (car tail)) (skip-elem-body s (car tail) n cs ce depth)))))
+
+  ;; Join reversed string parts list with fast paths for 0 and 1 elements.
+  (def- join-rev-parts ((parts (list str))) -> str
+    (cond ((null parts) "") ((null (cdr parts)) (car parts)) (t (string-join (reverse parts) ""))))
 
   ;; Read plain/CDATA text inside a leaf element (<t>, <v>, <f>) until its matching close tag.
   (def- read-leaf-text-loop ((s str) (i i64) (n i64) (ts i64) (te i64) (cap i64) (parts (list str)) (tot i64)) -> (r/Result (pair str i64) str)
     (let ((lt (next-tag s i n)))
       (if (fx< lt 0) (r/Err "xlsx: unclosed XML leaf element")
-        (let ((chunk-res (if (fx= lt i) (r/Ok "") (decode-xml-slice s i lt nil (fx- cap tot)))))
-          (match chunk-res
-            ((r/Err e) (r/Err e))
-            ((r/Ok txt)
-             (let* ((ntot (fx+ tot (len txt)))
-                    (nparts (if (fx= (len txt) 0) parts (cons txt parts))))
-               (cond
-                 ((fx> ntot cap) (r/Err "xlsx: XML text exceeds limit"))
-                 ((fx= (peek s (fx+ lt 1) n) 47)
-                  (match (match-close-tag s lt n ts te)
-                    ((r/Err e) (r/Err e))
-                    ((r/Ok nxt)
-                     (let ((joined (cond ((null nparts) "") ((null (cdr nparts)) (car nparts)) (t (string-join (reverse nparts) "")))))
-                       (r/Ok (cons joined nxt))))))
-                 ((string-eq-at s lt "<![CDATA[")
-                  (let ((ce (string-find s "]]>" (fx+ lt 9))))
-                    (if (fx< ce 0)
-                      (r/Err "xlsx: invalid CDATA section")
-                      (match (decode-cdata-slice s (fx+ lt 9) ce (fx- cap ntot))
-                        ((r/Err e) (r/Err e))
-                        ((r/Ok cd)
-                         (read-leaf-text-loop s (fx+ ce 3) n ts te cap
-                                              (if (fx= (len cd) 0) nparts (cons cd nparts))
-                                              (fx+ ntot (len cd))))))))
-                 ((string-eq-at s lt "<!--")
-                  (match (skip-comment s lt n) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-leaf-text-loop s nxt n ts te cap nparts ntot))))
-                 ((string-eq-at s lt "<?")
-                  (match (skip-pi s lt n nil) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-leaf-text-loop s nxt n ts te cap nparts ntot))))
-                 ((string-eq-at s lt "<!") (r/Err (check-bang-err s lt)))
-                 (t (r/Err "xlsx: unexpected nested element inside leaf tag"))))))))))
+        (match (if (fx= lt i) (r/Ok "") (decode-xml-slice s i lt nil (fx- cap tot)))
+          ((r/Err e) (r/Err e))
+          ((r/Ok txt)
+           (let* ((ntot (fx+ tot (len txt))) (nparts (if (fx= (len txt) 0) parts (cons txt parts))))
+             (cond
+               ((fx> ntot cap) (r/Err "xlsx: XML text exceeds limit"))
+               ((fx= (peek s (fx+ lt 1) n) 47)
+                (match (match-close-tag s lt n ts te)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok nxt) (r/Ok (cons (join-rev-parts nparts) nxt)))))
+               ((string-eq-at s lt "<![CDATA[")
+                (let ((ce (string-find s "]]>" (fx+ lt 9))))
+                  (if (fx< ce 0) (r/Err "xlsx: invalid CDATA section")
+                    (match (decode-cdata-slice s (fx+ lt 9) ce (fx- cap ntot))
+                      ((r/Err e) (r/Err e))
+                      ((r/Ok cd) (read-leaf-text-loop s (fx+ ce 3) n ts te cap
+                                   (if (fx= (len cd) 0) nparts (cons cd nparts)) (fx+ ntot (len cd))))))))
+               ((string-eq-at s lt "<!--")
+                (match (skip-comment s lt n) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-leaf-text-loop s nxt n ts te cap nparts ntot))))
+               ((string-eq-at s lt "<?")
+                (match (skip-pi s lt n nil) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-leaf-text-loop s nxt n ts te cap nparts ntot))))
+               ((string-eq-at s lt "<!") (r/Err (check-bang-err s lt)))
+               (t (r/Err "xlsx: unexpected nested element inside leaf tag")))))))))
 
-  ;; Read direct text content of a leaf element with fast-path bypass for simple <v>...</v> / <t>...</t>.
+  ;; Read direct text content of a leaf element.
   (def- read-leaf-text ((s str) (i i64) (n i64) (ts i64) (te i64) (cap i64)) -> (r/Result (pair str i64) str)
     (read-leaf-text-loop s i n ts te cap nil 0))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Shared strings (<sst>) and inline rich-text (<si>/<is>) streaming parser
-  ;; ---------------------------------------------------------------------------
-
   ;; Scan children of an <r> rich-text run, collecting any <t> text and skipping <rPr>.
   (def- read-r-run ((s str) (i i64) (n i64) (ts i64) (te i64) (depth i64) (cap i64) (parts (list str)) (tot i64))
-    -> (r/Result (tuple (list str) i64 i64) str)
-    (match (next-valid-tag s i n)
-      ((r/Err e) (r/Err e))
-      ((r/Ok lt)
-       (cond
-         ((fx< lt 0) (r/Err "xlsx: unclosed <r> element"))
-         ((fx= (peek s (fx+ lt 1) n) 47)
-          (match (match-close-tag s lt n ts te)
-            ((r/Err e) (r/Err e))
-            ((r/Ok nxt) (r/Ok (vec parts tot nxt)))))
-         ((string-eq-at s lt "<!--")
-          (match (skip-comment s lt n) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-r-run s nxt n ts te depth cap parts tot))))
-         ((string-eq-at s lt "<![CDATA[")
-          (match (skip-cdata s lt) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-r-run s nxt n ts te depth cap parts tot))))
-         ((string-eq-at s lt "<?")
-          (match (skip-pi s lt n nil) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-r-run s nxt n ts te depth cap parts tot))))
-         ((string-eq-at s lt "<!") (r/Err (check-bang-err s lt)))
-         (t (let* ((cs (fx+ lt 1)) (ce (scan-name s cs n)))
-              (if (fx= cs ce) (r/Err "xlsx: invalid XML element name")
-                (match (skip-tag-attrs s ce n t 0)
-                  ((r/Err e) (r/Err e))
-                  ((r/Ok tail)
-                   (cond
-                     ((cdr tail) (read-r-run s (car tail) n ts te depth cap parts tot))
-                     ((local-eq? s cs ce "t")
-                      (match (read-leaf-text s (car tail) n cs ce (fx- cap tot))
-                        ((r/Err e) (r/Err e))
-                        ((r/Ok res)
-                         (let ((txt (car res)))
-                           (read-r-run s (cdr res) n ts te depth cap (if (fx= (len txt) 0) parts (cons txt parts))
-                                       (fx+ tot (len txt)))))))
-                     (t (match (skip-elem-body s (car tail) n cs ce (fx+ depth 1))
-                          ((r/Err e) (r/Err e))
-                          ((r/Ok nxt) (read-r-run s nxt n ts te depth cap parts tot))))))))))))))
+      -> (r/Result (tuple (list str) i64 i64) str)
+    (bind (k cs ce err) (next-child-elem s i n ts te "<r>")
+      (cond
+        ((fx< k 0) (r/Err err))
+        ((fx= k 0) (r/Ok (vec parts tot cs)))
+        (t (match (skip-tag-attrs s ce n t 0)
+             ((r/Err e) (r/Err e))
+             ((r/Ok tail)
+              (cond
+                ((cdr tail) (read-r-run s (car tail) n ts te depth cap parts tot))
+                ((local-eq? s cs ce "t")
+                 (match (read-leaf-text s (car tail) n cs ce (fx- cap tot))
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok res)
+                    (let ((txt (car res)))
+                      (read-r-run s (cdr res) n ts te depth cap (if (fx= (len txt) 0) parts (cons txt parts)) (fx+ tot (len txt)))))))
+                (t (match (skip-elem-body s (car tail) n cs ce (fx+ depth 1))
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok nxt) (read-r-run s nxt n ts te depth cap parts tot)))))))))))
 
   ;; Read an <si> or <is> container, concatenating direct <t> and rich-text <r><t> while skipping <rPh>.
   (def- read-si-body ((s str) (i i64) (n i64) (ts i64) (te i64) (depth i64) (cap i64) (parts (list str)) (tot i64))
-    -> (r/Result (pair str i64) str)
-    (match (next-valid-tag s i n)
-      ((r/Err e) (r/Err e))
-      ((r/Ok lt)
-       (cond
-         ((fx< lt 0) (r/Err "xlsx: unclosed string item element"))
-         ((fx= (peek s (fx+ lt 1) n) 47)
-          (match (match-close-tag s lt n ts te)
-            ((r/Err e) (r/Err e))
-            ((r/Ok nxt)
-             (let ((joined (cond ((null parts) "") ((null (cdr parts)) (car parts)) (t (string-join (reverse parts) "")))))
-               (r/Ok (cons joined nxt))))))
-         ((string-eq-at s lt "<!--")
-          (match (skip-comment s lt n) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-si-body s nxt n ts te depth cap parts tot))))
-         ((string-eq-at s lt "<![CDATA[")
-          (match (skip-cdata s lt) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-si-body s nxt n ts te depth cap parts tot))))
-         ((string-eq-at s lt "<?")
-          (match (skip-pi s lt n nil) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-si-body s nxt n ts te depth cap parts tot))))
-         ((string-eq-at s lt "<!") (r/Err (check-bang-err s lt)))
-         (t (let* ((cs (fx+ lt 1)) (ce (scan-name s cs n)))
-              (if (fx= cs ce) (r/Err "xlsx: invalid XML element name")
-                (match (skip-tag-attrs s ce n t 0)
-                  ((r/Err e) (r/Err e))
-                  ((r/Ok tail)
-                   (cond
-                     ((cdr tail) (read-si-body s (car tail) n ts te depth cap parts tot))
-                     ((local-eq? s cs ce "t")
-                      (match (read-leaf-text s (car tail) n cs ce (fx- cap tot))
-                        ((r/Err e) (r/Err e))
-                        ((r/Ok res)
-                         (let ((txt (car res)))
-                           (read-si-body s (cdr res) n ts te depth cap (if (fx= (len txt) 0) parts (cons txt parts))
-                                         (fx+ tot (len txt)))))))
-                     ((local-eq? s cs ce "r")
-                      (match (read-r-run s (car tail) n cs ce (fx+ depth 1) cap parts tot)
-                        ((r/Err e) (r/Err e))
-                        ((r/Ok rres) (read-si-body s (at rres 2) n ts te depth cap (at rres 0) (at rres 1)))))
-                     (t (match (skip-elem-body s (car tail) n cs ce (fx+ depth 1))
-                          ((r/Err e) (r/Err e))
-                          ((r/Ok nxt) (read-si-body s nxt n ts te depth cap parts tot))))))))))))))
+      -> (r/Result (pair str i64) str)
+    (bind (k cs ce err) (next-child-elem s i n ts te "string item")
+      (cond
+        ((fx< k 0) (r/Err err))
+        ((fx= k 0) (r/Ok (cons (join-rev-parts parts) cs)))
+        (t (match (skip-tag-attrs s ce n t 0)
+             ((r/Err e) (r/Err e))
+             ((r/Ok tail)
+              (cond
+                ((cdr tail) (read-si-body s (car tail) n ts te depth cap parts tot))
+                ((local-eq? s cs ce "t")
+                 (match (read-leaf-text s (car tail) n cs ce (fx- cap tot))
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok res)
+                    (let ((txt (car res)))
+                      (read-si-body s (cdr res) n ts te depth cap (if (fx= (len txt) 0) parts (cons txt parts)) (fx+ tot (len txt)))))))
+                ((local-eq? s cs ce "r")
+                 (match (read-r-run s (car tail) n cs ce (fx+ depth 1) cap parts tot)
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok rres) (read-si-body s (at rres 2) n ts te depth cap (at rres 0) (at rres 1)))))
+                (t (match (skip-elem-body s (car tail) n cs ce (fx+ depth 1))
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok nxt) (read-si-body s nxt n ts te depth cap parts tot)))))))))))
 
   ;; Stream all <si> entries inside <sst>, enforcing max-shared-strings and cumulative text limit.
-  (def- read-sst-loop ((s str) (i i64) (n i64) (ts i64) (te i64) (max-ss i64) (cap i64) (cnt i64) (acc (list str))) -> (r/Result (pair (vec str) i64) str)
-    (match (next-valid-tag s i n)
-      ((r/Err e) (r/Err e))
-      ((r/Ok lt)
-       (cond
-         ((fx< lt 0) (r/Err "xlsx: unclosed <sst> element"))
-         ((fx= (peek s (fx+ lt 1) n) 47)
-          (match (match-close-tag s lt n ts te)
-            ((r/Err e) (r/Err e))
-            ((r/Ok nxt) (r/Ok (cons (apply vec (reverse acc)) nxt)))))
-         ((string-eq-at s lt "<!--")
-          (match (skip-comment s lt n) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-sst-loop s nxt n ts te max-ss cap cnt acc))))
-         ((string-eq-at s lt "<![CDATA[")
-          (match (skip-cdata s lt) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-sst-loop s nxt n ts te max-ss cap cnt acc))))
-         ((string-eq-at s lt "<?")
-          (match (skip-pi s lt n nil) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-sst-loop s nxt n ts te max-ss cap cnt acc))))
-         ((string-eq-at s lt "<!") (r/Err (check-bang-err s lt)))
-         (t
-          (let* ((cs (fx+ lt 1))
-                 (ce (scan-name s cs n)))
-            (if (fx= cs ce)
-              (r/Err "xlsx: invalid XML element name")
-              (match (skip-tag-attrs s ce n t 0)
-                ((r/Err e) (r/Err e))
-                ((r/Ok tail)
-                  (cond
-                    ((local-eq? s cs ce "si")
-                     (cond
-                       ((fx>= cnt max-ss)
-                        (r/Err "xlsx: shared string count exceeds max-shared-strings"))
-                       ((cdr tail)
-                        (read-sst-loop s (car tail) n ts te max-ss cap (fx+ cnt 1) (cons "" acc)))
-                       (t
-                        (match (read-si-body s (car tail) n cs ce 2 cap nil 0)
-                          ((r/Err e) (r/Err e))
-                          ((r/Ok res) (read-sst-loop s (cdr res) n ts te max-ss cap (fx+ cnt 1) (cons (car res) acc)))))))
-                    ((cdr tail)
-                     (read-sst-loop s (car tail) n ts te max-ss cap cnt acc))
-                    (t
-                     (match (skip-elem-body s (car tail) n cs ce 2)
-                       ((r/Err e) (r/Err e))
-                       ((r/Ok nxt) (read-sst-loop s nxt n ts te max-ss cap cnt acc))))))))))))))
+  (def- read-sst-loop ((s str) (i i64) (n i64) (ts i64) (te i64) (max-ss i64) (cap i64) (cnt i64) (acc (list str)))
+      -> (r/Result (pair (vec str) i64) str)
+    (bind (k cs ce err) (next-child-elem s i n ts te "<sst>")
+      (cond
+        ((fx< k 0) (r/Err err))
+        ((fx= k 0) (r/Ok (cons (apply vec (reverse acc)) cs)))
+        (t (match (skip-tag-attrs s ce n t 0)
+             ((r/Err e) (r/Err e))
+             ((r/Ok tail)
+              (cond
+                ((local-eq? s cs ce "si")
+                 (cond
+                   ((fx>= cnt max-ss) (r/Err "xlsx: shared string count exceeds max-shared-strings"))
+                   ((cdr tail) (read-sst-loop s (car tail) n ts te max-ss cap (fx+ cnt 1) (cons "" acc)))
+                   (t (match (read-si-body s (car tail) n cs ce 2 cap nil 0)
+                        ((r/Err e) (r/Err e))
+                        ((r/Ok res) (read-sst-loop s (cdr res) n ts te max-ss cap (fx+ cnt 1) (cons (car res) acc)))))))
+                ((cdr tail) (read-sst-loop s (car tail) n ts te max-ss cap cnt acc))
+                (t (match (skip-elem-body s (car tail) n cs ce 2)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok nxt) (read-sst-loop s nxt n ts te max-ss cap cnt acc)))))))))))
 
   ;; Parse xl/sharedStrings.xml into a flat vector of decoded strings without building an XML DOM.
   (def xlsx-parse-shared-strings ((xml str) (lim t/XlsxLimits)) -> (r/Result (vec str) str)
     (let ((n (len xml)) (max-b (t/xlsxlimits-max-xml-bytes lim)) (max-ss (t/xlsxlimits-max-shared-strings lim)))
-      (if (fx> n max-b)
-        (r/Err "xlsx: sharedStrings XML exceeds max-xml-bytes")
+      (if (fx> n max-b) (r/Err "xlsx: sharedStrings XML exceeds max-xml-bytes")
         (match (skip-xml-prolog xml n)
           ((r/Err e) (r/Err e))
           ((r/Ok p)
@@ -733,242 +625,135 @@
                  ((r/Err e) (r/Err e))
                  ((r/Ok tail)
                   (if (cdr tail)
-                    (match (skip-epilog xml (car tail) n)
-                      ((r/Err e) (r/Err e))
-                      ((r/Ok _) (r/Ok (vec))))
+                    (match (skip-epilog xml (car tail) n) ((r/Err e) (r/Err e)) ((r/Ok _) (r/Ok (vec))))
                     (match (read-sst-loop xml (car tail) n ts te max-ss max-b 0 nil)
                       ((r/Err e) (r/Err e))
-                      ((r/Ok res)
-                       (match (skip-epilog xml (cdr res) n)
-                         ((r/Err e) (r/Err e))
-                         ((r/Ok _) (r/Ok (car res))))))))))))))))
+                      ((r/Ok res) (match (skip-epilog xml (cdr res) n) ((r/Err e) (r/Err e)) ((r/Ok _) (r/Ok (car res))))))))))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Worksheet (<worksheet>) zero-DOM streaming parser
-  ;; ---------------------------------------------------------------------------
-
-  ;; Parsed attributes of one <c> cell tag, kept in a lightweight stack-like struct with zero maps.
+  ;; Parsed attributes of one <c> cell tag, kept in a lightweight struct with zero maps.
   (struct CellAttrs (row i64) (col i64) (has-r bool) (ctype i64) (style i64) (next i64) (self-close bool))
 
   ;; Type tag codes for <c t="...">: 0=n, 1=s, 2=inlineStr, 3=str, 4=b, 5=e, 6=d.
   (def- decode-ctype ((s str) (a i64) (b i64)) -> i64
-    (cond
-      ((slice-eq? s a b "n") 0)
-      ((slice-eq? s a b "s") 1)
-      ((slice-eq? s a b "inlineStr") 2)
-      ((slice-eq? s a b "str") 3)
-      ((slice-eq? s a b "b") 4)
-      ((slice-eq? s a b "e") 5)
-      ((slice-eq? s a b "d") 6)
-      (t -1)))
+    (cond ((slice-eq? s a b "n") 0) ((slice-eq? s a b "s") 1) ((slice-eq? s a b "inlineStr") 2)
+          ((slice-eq? s a b "str") 3) ((slice-eq? s a b "b") 4) ((slice-eq? s a b "e") 5) ((slice-eq? s a b "d") 6) (t -1)))
 
-  ;; Scan <c> attributes directly into CellAttrs, validating attribute uniqueness, UTF-8, entities, and '<' absence.
-  (def- read-cell-attrs ((s str) (i i64) (n i64) (row i64) (col i64) (has-r bool) (ct i64) (sty i64) (seen AttrSeen) (cnt i64)) -> (r/Result CellAttrs str)
-    (let* ((j (skip-ws s i n))
-           (b (peek s j n)))
+  ;; Scan <c> attributes directly into CellAttrs.
+  (def- read-cell-attrs ((s str) (i i64) (n i64) (row i64) (col i64) (has-r bool) (ct i64) (sty i64) (seen AttrSeen) (cnt i64))
+      -> (r/Result CellAttrs str)
+    (bind (st ns ne vs ve seen1 err) (next-xml-attr s i n t cnt 64 seen "<c>")
       (cond
-        ((fx= b 62) (r/Ok (make-cellattrs row col has-r ct sty (fx+ j 1) nil)))
-        ((and (fx= b 47) (fx= (peek s (fx+ j 1) n) 62)) (r/Ok (make-cellattrs row col has-r ct sty (fx+ j 2) t)))
-        ((fx= j i) (r/Err "xlsx: expected whitespace before <c> attribute"))
-        ((fx>= cnt 64) (r/Err "xlsx: <c> exceeds max attribute count"))
-        (t
-         (let ((ne (scan-name s j n)))
-           (if (fx= ne j)
-             (r/Err "xlsx: invalid <c> attribute name")
-             (let ((seen1 (attr-seen-add s j ne seen)))
-               (if (null seen1)
-                 (r/Err "xlsx: duplicate attribute on <c>")
-                 (let ((eqp (skip-ws s ne n)))
-                   (if (not (fx= (peek s eqp n) 61))
-                     (r/Err "xlsx: expected '=' in <c> attribute")
-                     (let* ((qp (skip-ws s (fx+ eqp 1) n))
-                            (q (peek s qp n)))
-                       (if (not (or (fx= q 34) (fx= q 39)))
-                         (r/Err "xlsx: expected quoted <c> attribute")
-                         (let* ((vs (fx+ qp 1))
-                                (ve (bytes-find-byte s vs q)))
-                           (if (fx< ve 0)
-                             (r/Err "xlsx: unterminated <c> attribute")
-                             (match (validate-attr-val s vs ve)
-                               ((r/Err e) (r/Err e))
-                               ((r/Ok _)
-                                (cond
-                                  ((slice-eq? s j ne "r")
-                                   (bind (dok derr ds da db) (decode-attr-span s vs ve)
-                                     (if (not dok) (r/Err derr)
-                                       (bind (rr cc ok) (t/xlsx-parse-ref-slice ds da db)
-                                         (if (not ok) (r/Err "xlsx: invalid cell reference in <c>")
-                                           (read-cell-attrs s (fx+ ve 1) n rr cc t ct sty seen1 (fx+ cnt 1)))))))
-                                  ((slice-eq? s j ne "t")
-                                   (bind (dok derr ds da db) (decode-attr-span s vs ve)
-                                     (if (not dok) (r/Err derr)
-                                       (let ((tc (decode-ctype ds da db)))
-                                         (if (fx< tc 0) (r/Err "xlsx: unknown cell type attribute")
-                                           (read-cell-attrs s (fx+ ve 1) n row col has-r tc sty seen1 (fx+ cnt 1)))))))
-                                  ((slice-eq? s j ne "s")
-                                   (bind (dok derr ds da db) (decode-attr-span s vs ve)
-                                     (if (not dok) (r/Err derr)
-                                       (bind (sv ok) (t/xlsx-parse-i64-slice ds da db)
-                                         (if (or (not ok) (fx< sv 0)) (r/Err "xlsx: invalid style index in <c>")
-                                           (read-cell-attrs s (fx+ ve 1) n row col has-r ct sv seen1 (fx+ cnt 1)))))))
-                                  (t (read-cell-attrs s (fx+ ve 1) n row col has-r ct sty seen1 (fx+ cnt 1))))))))))))))))))))
+        ((fx= st 0) (r/Ok (make-cellattrs row col has-r ct sty ns nil)))
+        ((fx= st 1) (r/Ok (make-cellattrs row col has-r ct sty ns t)))
+        ((fx< st 0) (r/Err err))
+        (t (let ((sn (if (null seen1) seen seen1)))
+             (cond
+               ((slice-eq? s ns ne "r")
+                (bind (dok derr ds da db) (decode-attr-span s vs ve)
+                  (if (not dok) (r/Err derr)
+                    (bind (rr cc ok) (t/xlsx-parse-ref-slice ds da db)
+                      (if (not ok) (r/Err "xlsx: invalid cell reference in <c>")
+                        (read-cell-attrs s (fx+ ve 1) n rr cc t ct sty sn (fx+ cnt 1)))))))
+               ((slice-eq? s ns ne "t")
+                (bind (dok derr ds da db) (decode-attr-span s vs ve)
+                  (if (not dok) (r/Err derr)
+                    (let ((tc (decode-ctype ds da db)))
+                      (if (fx< tc 0) (r/Err "xlsx: unknown cell type attribute")
+                        (read-cell-attrs s (fx+ ve 1) n row col has-r tc sty sn (fx+ cnt 1)))))))
+               ((slice-eq? s ns ne "s")
+                (bind (dok derr ds da db) (decode-attr-span s vs ve)
+                  (if (not dok) (r/Err derr)
+                    (bind (sv ok) (t/xlsx-parse-i64-slice ds da db)
+                      (if (or (not ok) (fx< sv 0)) (r/Err "xlsx: invalid style index in <c>")
+                        (read-cell-attrs s (fx+ ve 1) n row col has-r ct sv sn (fx+ cnt 1)))))))
+               (t (read-cell-attrs s (fx+ ve 1) n row col has-r ct sty sn (fx+ cnt 1)))))))))
 
-  ;; Scan <row> attributes directly for optional positive row number r="N", validating uniqueness, UTF-8, entities, and '<' absence.
-  (def- read-row-attrs ((s str) (i i64) (n i64) (rnum i64) (has-r bool) (seen AttrSeen) (cnt i64)) -> (r/Result (tuple i64 bool i64 bool) str)
-    (let* ((j (skip-ws s i n))
-           (b (peek s j n)))
+  ;; Scan <row> attributes directly for optional positive row number r="N".
+  (def- read-row-attrs ((s str) (i i64) (n i64) (rnum i64) (has-r bool) (seen AttrSeen) (cnt i64))
+      -> (r/Result (tuple i64 bool i64 bool) str)
+    (bind (st ns ne vs ve seen1 err) (next-xml-attr s i n t cnt 64 seen "<row>")
       (cond
-        ((fx= b 62) (r/Ok (vec rnum has-r (fx+ j 1) nil)))
-        ((and (fx= b 47) (fx= (peek s (fx+ j 1) n) 62)) (r/Ok (vec rnum has-r (fx+ j 2) t)))
-        ((fx= j i) (r/Err "xlsx: expected whitespace before <row> attribute"))
-        ((fx>= cnt 64) (r/Err "xlsx: <row> exceeds max attribute count"))
-        (t
-         (let ((ne (scan-name s j n)))
-           (if (fx= ne j)
-             (r/Err "xlsx: invalid <row> attribute name")
-             (let ((seen1 (attr-seen-add s j ne seen)))
-               (if (null seen1)
-                 (r/Err "xlsx: duplicate attribute on <row>")
-                 (let ((eqp (skip-ws s ne n)))
-                   (if (not (fx= (peek s eqp n) 61))
-                     (r/Err "xlsx: expected '=' in <row> attribute")
-                     (let* ((qp (skip-ws s (fx+ eqp 1) n))
-                            (q (peek s qp n)))
-                       (if (not (or (fx= q 34) (fx= q 39)))
-                         (r/Err "xlsx: expected quoted <row> attribute")
-                         (let* ((vs (fx+ qp 1))
-                                (ve (bytes-find-byte s vs q)))
-                           (if (fx< ve 0)
-                             (r/Err "xlsx: unterminated <row> attribute")
-                             (match (validate-attr-val s vs ve)
-                               ((r/Err e) (r/Err e))
-                               ((r/Ok _)
-                                (if (slice-eq? s j ne "r")
-                                  (bind (dok derr ds da db) (decode-attr-span s vs ve)
-                                    (if (not dok) (r/Err derr)
-                                      (bind (rv ok) (t/xlsx-parse-i64-slice ds da db)
-                                        (if (or (not ok) (fx< rv 1) (fx> rv 1048576))
-                                          (r/Err "xlsx: invalid row index in <row>")
-                                          (read-row-attrs s (fx+ ve 1) n rv t seen1 (fx+ cnt 1))))))
-                                  (read-row-attrs s (fx+ ve 1) n rnum has-r seen1 (fx+ cnt 1)))))))))))))))))))
+        ((fx= st 0) (r/Ok (vec rnum has-r ns nil)))
+        ((fx= st 1) (r/Ok (vec rnum has-r ns t)))
+        ((fx< st 0) (r/Err err))
+        (t (let ((sn (if (null seen1) seen seen1)))
+             (if (slice-eq? s ns ne "r")
+               (bind (dok derr ds da db) (decode-attr-span s vs ve)
+                 (if (not dok) (r/Err derr)
+                   (bind (rv ok) (t/xlsx-parse-i64-slice ds da db)
+                     (if (or (not ok) (fx< rv 1) (fx> rv 1048576)) (r/Err "xlsx: invalid row index in <row>")
+                       (read-row-attrs s (fx+ ve 1) n rv t sn (fx+ cnt 1))))))
+               (read-row-attrs s (fx+ ve 1) n rnum has-r sn (fx+ cnt 1))))))))
 
   ;; True iff style index sty refers to a date/time cellXf in styles.
   (def- style-is-date? ((styles (vec t/XlsxStyle)) (sty i64)) -> bool
     (and (fx>= sty 0) (fx< sty (len styles)) (t/xlsxstyle-is-date (at styles sty))))
 
-  ;; Fast-path scan of <v>...</v> returning raw slice [vs .. ve) only when plain UTF-8/XML Char without entity/CR/']]>/over-cap.
+  ;; Fast-path scan of <v>...</v> returning raw slice [vs .. ve) when plain.
   (def- read-v-fast ((s str) (i i64) (n i64) (ts i64) (te i64) (cap i64)) -> (r/Result (tuple str i64 i64 i64 bool) str)
     (let ((lt (next-tag s i n)))
-      (if (and (fx>= lt i) (fx= (peek s (fx+ lt 1) n) 47)
-               (fx<= (fx- lt i) cap) (fx= (scan-plain-text s i lt nil) lt))
-        (match (match-close-tag s lt n ts te)
-          ((r/Err e) (r/Err e))
-          ((r/Ok nxt) (r/Ok (vec "" i lt nxt t))))
-        (match (read-leaf-text s i n ts te cap)
-          ((r/Err e) (r/Err e))
-          ((r/Ok res) (r/Ok (vec (car res) 0 (len (car res)) (cdr res) nil)))))))
+      (if (and (fx>= lt i) (fx= (peek s (fx+ lt 1) n) 47) (fx<= (fx- lt i) cap) (fx= (scan-plain-text s i lt nil) lt))
+        (match (match-close-tag s lt n ts te) ((r/Err e) (r/Err e)) ((r/Ok nxt) (r/Ok (vec "" i lt nxt t))))
+        (match (read-leaf-text s i n ts te cap) ((r/Err e) (r/Err e)) ((r/Ok res) (r/Ok (vec (car res) 0 (len (car res)) (cdr res) nil)))))))
 
-  ;; Decode a parsed cell's raw <v> slice/string into typed XlsxCellVal according to ctype, sst, styles, date1904, and cap.
+  ;; Decode a parsed cell's raw <v> slice/string into typed XlsxCellVal.
   (def- decode-cell-val ((ctype i64) (has-v bool) (v-raw bool) (xml str) (v-str str) (vs i64) (ve i64)
                          (has-is bool) (is-txt str) (sty i64) (sst (vec str)) (styles (vec t/XlsxStyle))
                          (date1904 bool) (cap i64)) -> (r/Result t/XlsxCellVal str)
     (let ((src (if v-raw xml v-str)))
       (cond
         ((fx= ctype 0)
-         (if (or (not has-v) (fx= vs ve))
-           (r/Ok (t/XEmpty))
+         (if (or (not has-v) (fx= vs ve)) (r/Ok (t/XEmpty))
            (bind (num ok) (t/xlsx-parse-f64-slice src vs ve)
              (if (not ok) (r/Err "xlsx: invalid numeric cell value")
                (r/Ok (if (style-is-date? styles sty) (t/XDate num) (t/XNum num)))))))
         ((fx= ctype 1)
-         (if (or (not has-v) (fx= vs ve))
-           (r/Err "xlsx: empty shared string index")
+         (if (or (not has-v) (fx= vs ve)) (r/Err "xlsx: empty shared string index")
            (bind (idx ok) (t/xlsx-parse-i64-slice src vs ve)
-             (if (or (not ok) (fx< idx 0) (fx>= idx (len sst)))
-               (r/Err "xlsx: shared string index out of range")
+             (if (or (not ok) (fx< idx 0) (fx>= idx (len sst))) (r/Err "xlsx: shared string index out of range")
                (r/Ok (t/XStr (at sst idx)))))))
-        ((fx= ctype 2)
-         (r/Ok (if has-is (t/XStr is-txt) (t/XEmpty))))
+        ((fx= ctype 2) (r/Ok (if has-is (t/XStr is-txt) (t/XEmpty))))
         ((fx= ctype 3)
-         (cond
-           ((not has-v) (r/Ok (t/XEmpty)))
-           (v-raw
-            (match (decode-xml-slice xml vs ve nil cap)
-              ((r/Err e) (r/Err e))
-              ((r/Ok dec) (r/Ok (t/XStr dec)))))
-           (t (r/Ok (t/XStr v-str)))))
+         (cond ((not has-v) (r/Ok (t/XEmpty)))
+               (v-raw (match (decode-xml-slice xml vs ve nil cap) ((r/Err e) (r/Err e)) ((r/Ok dec) (r/Ok (t/XStr dec)))))
+               (t (r/Ok (t/XStr v-str)))))
         ((fx= ctype 4)
-         (cond
-           ((or (not has-v) (fx= vs ve))
-            (r/Err "xlsx: empty boolean cell value"))
-           ((or (slice-eq? src vs ve "1") (slice-eq? src vs ve "true") (slice-eq? src vs ve "TRUE")) (r/Ok (t/XBool t)))
-           ((or (slice-eq? src vs ve "0") (slice-eq? src vs ve "false") (slice-eq? src vs ve "FALSE")) (r/Ok (t/XBool nil)))
-           (t (r/Err "xlsx: invalid boolean cell value"))))
+         (cond ((or (not has-v) (fx= vs ve)) (r/Err "xlsx: empty boolean cell value"))
+               ((or (slice-eq? src vs ve "1") (slice-eq? src vs ve "true") (slice-eq? src vs ve "TRUE")) (r/Ok (t/XBool t)))
+               ((or (slice-eq? src vs ve "0") (slice-eq? src vs ve "false") (slice-eq? src vs ve "FALSE")) (r/Ok (t/XBool nil)))
+               (t (r/Err "xlsx: invalid boolean cell value"))))
         ((fx= ctype 5)
-         (cond
-           ((or (not has-v) (fx= vs ve)) (r/Ok (t/XErr "#VALUE!")))
-           (v-raw
-            (match (decode-xml-slice xml vs ve nil cap)
-              ((r/Err e) (r/Err e))
-              ((r/Ok dec) (r/Ok (t/XErr dec)))))
-           (t (r/Ok (t/XErr v-str)))))
+         (cond ((or (not has-v) (fx= vs ve)) (r/Ok (t/XErr "#VALUE!")))
+               (v-raw (match (decode-xml-slice xml vs ve nil cap) ((r/Err e) (r/Err e)) ((r/Ok dec) (r/Ok (t/XErr dec)))))
+               (t (r/Ok (t/XErr v-str)))))
         (t
-         (cond
-           ((or (not has-v) (fx= vs ve)) (r/Ok (t/XEmpty)))
-           (v-raw
-            (match (decode-xml-slice xml vs ve nil cap)
-              ((r/Err e) (r/Err e))
-              ((r/Ok ds)
-               (match (t/xlsx-parse-iso-date ds date1904)
-                 ((r/Some ser) (r/Ok (t/XDate ser)))
-                 ((r/None) (r/Ok (t/XStr ds)))))))
-           (t (match (t/xlsx-parse-iso-date v-str date1904)
-                ((r/Some ser) (r/Ok (t/XDate ser)))
-                ((r/None) (r/Ok (t/XStr v-str))))))))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Shared formula (<f t="shared" si="N">) attribute reader and ref translator
-  ;; ---------------------------------------------------------------------------
+         (if (or (not has-v) (fx= vs ve)) (r/Ok (t/XEmpty))
+           (match (if v-raw (decode-xml-slice xml vs ve nil cap) (r/Ok v-str))
+             ((r/Err e) (r/Err e))
+             ((r/Ok ds) (match (t/xlsx-parse-iso-date ds date1904) ((r/Some ser) (r/Ok (t/XDate ser))) ((r/None) (r/Ok (t/XStr ds)))))))))))
 
   ;; Master shared-formula anchor recorded in SheetAcc by si index.
   (struct SharedMaster (row i64) (col i64) (formula str))
 
-  ;; Scan <f ...> attributes capturing t="shared" and non-negative integer si="N" (O(1) fast path on bare <f>),
-  ;; validating uniqueness, UTF-8, entities, and '<' absence.
+  ;; Scan <f ...> attributes capturing t="shared" and non-negative integer si="N".
   (def- read-f-attrs ((s str) (i i64) (n i64) (is-sh bool) (si i64) (seen AttrSeen) (cnt i64))
-    -> (r/Result (tuple bool i64 i64 bool) str)
-    (let* ((j (skip-ws s i n)) (b (peek s j n)))
+      -> (r/Result (tuple bool i64 i64 bool) str)
+    (bind (st ns ne vs ve seen1 err) (next-xml-attr s i n t cnt 32 seen "<f>")
       (cond
-        ((fx= b 62) (r/Ok (vec is-sh si (fx+ j 1) nil)))
-        ((and (fx= b 47) (fx= (peek s (fx+ j 1) n) 62)) (r/Ok (vec is-sh si (fx+ j 2) t)))
-        ((fx= j i) (r/Err "xlsx: expected whitespace before <f> attribute"))
-        ((fx>= cnt 32) (r/Err "xlsx: <f> exceeds max attributes"))
-        (t (let ((ne (scan-name s j n)))
-             (if (fx= ne j) (r/Err "xlsx: invalid <f> attribute name")
-               (let ((seen1 (attr-seen-add s j ne seen)))
-                 (if (null seen1)
-                   (r/Err "xlsx: duplicate attribute on <f>")
-                   (let ((eqp (skip-ws s ne n)))
-                     (if (not (fx= (peek s eqp n) 61)) (r/Err "xlsx: expected '=' in <f> attribute")
-                       (let* ((qp (skip-ws s (fx+ eqp 1) n)) (q (peek s qp n)))
-                         (if (not (or (fx= q 34) (fx= q 39))) (r/Err "xlsx: expected quoted <f> attribute")
-                           (let* ((vs (fx+ qp 1)) (ve (bytes-find-byte s vs q)))
-                             (if (fx< ve 0)
-                               (r/Err "xlsx: unterminated <f> attribute")
-                               (match (validate-attr-val s vs ve)
-                                 ((r/Err e) (r/Err e))
-                                 ((r/Ok _)
-                                  (cond
-                                    ((slice-eq? s j ne "t")
-                                     (bind (dok derr ds da db) (decode-attr-span s vs ve)
-                                       (if (not dok) (r/Err derr)
-                                         (read-f-attrs s (fx+ ve 1) n (slice-eq? ds da db "shared") si seen1 (fx+ cnt 1)))))
-                                    ((slice-eq? s j ne "si")
-                                     (bind (dok derr ds da db) (decode-attr-span s vs ve)
-                                       (if (not dok) (r/Err derr)
-                                         (bind (sv ok) (t/xlsx-parse-i64-slice ds da db)
-                                           (read-f-attrs s (fx+ ve 1) n is-sh (if (and ok (fx>= sv 0)) sv -1) seen1 (fx+ cnt 1))))))
-                                    (t (read-f-attrs s (fx+ ve 1) n is-sh si seen1 (fx+ cnt 1))))))))))))))))))))
+        ((fx= st 0) (r/Ok (vec is-sh si ns nil)))
+        ((fx= st 1) (r/Ok (vec is-sh si ns t)))
+        ((fx< st 0) (r/Err err))
+        (t (let ((sn (if (null seen1) seen seen1)))
+             (cond
+               ((slice-eq? s ns ne "t")
+                (bind (dok derr ds da db) (decode-attr-span s vs ve)
+                  (if (not dok) (r/Err derr) (read-f-attrs s (fx+ ve 1) n (slice-eq? ds da db "shared") si sn (fx+ cnt 1)))))
+               ((slice-eq? s ns ne "si")
+                (bind (dok derr ds da db) (decode-attr-span s vs ve)
+                  (if (not dok) (r/Err derr)
+                    (bind (sv ok) (t/xlsx-parse-i64-slice ds da db)
+                      (read-f-attrs s (fx+ ve 1) n is-sh (if (and ok (fx>= sv 0)) sv -1) sn (fx+ cnt 1))))))
+               (t (read-f-attrs s (fx+ ve 1) n is-sh si sn (fx+ cnt 1)))))))))
 
   ;; True iff byte b can be part of an identifier/sheet/function token around a cell reference.
   (def- formula-ident-byte? ((b i64)) -> bool
@@ -976,13 +761,9 @@
 
   ;; Scan end of a double-quoted or single-quoted literal inside a formula (doubled quote escapes).
   (def- scan-formula-quoted ((s str) (i i64) (n i64) (q i64)) -> i64
-    (cond
-      ((fx>= i n) n)
-      ((fx= (byte s i) q)
-       (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) q))
-         (scan-formula-quoted s (fx+ i 2) n q)
-         (fx+ i 1)))
-      (t (scan-formula-quoted s (fx+ i 1) n q))))
+    (cond ((fx>= i n) n)
+          ((fx= (byte s i) q) (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) q)) (scan-formula-quoted s (fx+ i 2) n q) (fx+ i 1)))
+          (t (scan-formula-quoted s (fx+ i 1) n q))))
 
   ;; Scan end of ASCII letters in s[i .. n).
   (def- scan-f-letters ((s str) (i i64) (n i64)) -> i64
@@ -998,8 +779,7 @@
 
   ;; Push translated cell reference (or #REF! if shifted out of Excel bounds) into out.
   (def- push-shifted-ref ((out !strbuf) (abs-c bool) (col i64) (abs-r bool) (row i64) (dr i64) (dc i64)) -> !strbuf
-    (let ((nc (if abs-c col (fx+ col dc)))
-          (nr (if abs-r row (fx+ row dr))))
+    (let ((nc (if abs-c col (fx+ col dc))) (nr (if abs-r row (fx+ row dr))))
       (if (or (fx< nc 1) (fx> nc 16384) (fx< nr 1) (fx> nr 1048576))
         (strbuf-push-str! out "#REF!")
         (let* (((o1 !strbuf) (if abs-c (strbuf-push-byte! out 36) out))
@@ -1009,8 +789,7 @@
 
   ;; Translate relative A1 references inside formula s[i .. n) by (dr, dc) into out.
   (def- translate-shared-loop ((s str) (i i64) (n i64) (dr i64) (dc i64) (prev-id bool) (out !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str out)
+    (if (fx>= i n) (strbuf-to-str out)
       (let ((b (byte s i)))
         (cond
           ((or (fx= b 34) (fx= b 39))
@@ -1020,32 +799,25 @@
            (let ((e (scan-f-ident-end s (fx+ i 1) n)))
              (translate-shared-loop s e n dr dc nil (strbuf-push-slice! out s i e))))
           ((and (not prev-id) (or (fx= b 36) (_cu/ascii-alpha? b)))
-           (let* ((abs-c (fx= b 36))
-                  (c0 (if abs-c (fx+ i 1) i))
-                  (c1 (scan-f-letters s c0 n))
-                  (abs-r (and (fx< c1 n) (fx= (byte s c1) 36)))
-                  (r0 (if abs-r (fx+ c1 1) c1))
-                  (r1 (scan-f-digits s r0 n))
-                  (after (peek s r1 n))
+           (let* ((abs-c (fx= b 36)) (c0 (if abs-c (fx+ i 1) i)) (c1 (scan-f-letters s c0 n))
+                  (abs-r (and (fx< c1 n) (fx= (byte s c1) 36))) (r0 (if abs-r (fx+ c1 1) c1))
+                  (r1 (scan-f-digits s r0 n)) (after (peek s r1 n))
                   (blocked (or (fx= after 40) (fx= after 33) (formula-ident-byte? after))))
              (if (and (not blocked) (fx> c1 c0) (fx> r1 r0) (not (fx= (byte s r0) 48)))
                (let ((col (t/xlsx-name-to-col-slice s c0 c1)))
                  (bind (row rok) (t/xlsx-parse-i64-slice s r0 r1)
                    (if (and (fx>= col 1) rok (fx>= row 1) (fx<= row 1048576))
                      (translate-shared-loop s r1 n dr dc nil (push-shifted-ref out abs-c col abs-r row dr dc))
-                     (let ((e (scan-f-ident-end s i n)))
-                       (translate-shared-loop s e n dr dc t (strbuf-push-slice! out s i e))))))
-               (let ((e (scan-f-ident-end s (fx+ i 1) n)))
-                 (translate-shared-loop s e n dr dc t (strbuf-push-slice! out s i e))))))
+                     (let ((e (scan-f-ident-end s i n))) (translate-shared-loop s e n dr dc t (strbuf-push-slice! out s i e))))))
+               (let ((e (scan-f-ident-end s (fx+ i 1) n))) (translate-shared-loop s e n dr dc t (strbuf-push-slice! out s i e))))))
           (t (translate-shared-loop s (fx+ i 1) n dr dc (formula-ident-byte? b) (strbuf-push-byte! out b)))))))
 
   ;; Translate a shared master formula by relative (dr, dc) offset, preserving strings, sheets, and $ anchors.
   (def- translate-shared-formula ((f str) (dr i64) (dc i64)) -> str
-    (if (or (and (fx= dr 0) (fx= dc 0)) (fx> (len f) 32768))
-      f
+    (if (or (and (fx= dr 0) (fx= dc 0)) (fx> (len f) 32768)) f
       (translate-shared-loop f 0 (len f) dr dc nil (strbuf-new (fx+ (len f) 16)))))
 
-  ;; Accumulate children of one <c> element (<v>, <f>, <is>) until </c>, including shared formula metadata.
+  ;; Accumulate children of one <c> element (<v>, <f>, <is>) until </c>.
   (struct CellBody (has-v bool) (v-raw bool) (v-str str) (vs i64) (ve i64)
                    (has-is bool) (is-txt str) (formula (? str)) (f-shared bool) (f-si i64) (next i64))
 
@@ -1053,368 +825,201 @@
   (def- read-cell-body ((s str) (i i64) (n i64) (ts i64) (te i64) (cap i64)
                         (has-v bool) (v-raw bool) (v-str str) (vs i64) (ve i64)
                         (has-is bool) (is-txt str) (form (? str)) (f-sh bool) (f-si i64)) -> (r/Result CellBody str)
-    (match (next-valid-tag s i n)
-      ((r/Err e) (r/Err e))
-      ((r/Ok lt)
-       (cond
-         ((fx< lt 0) (r/Err "xlsx: unclosed <c> element"))
-         ((fx= (peek s (fx+ lt 1) n) 47)
-          (match (match-close-tag s lt n ts te)
-            ((r/Err e) (r/Err e))
-            ((r/Ok nxt) (r/Ok (make-cellbody has-v v-raw v-str vs ve has-is is-txt form f-sh f-si nxt)))))
-         ((string-eq-at s lt "<!--")
-          (match (skip-comment s lt n) ((r/Err e) (r/Err e))
-            ((r/Ok nxt) (read-cell-body s nxt n ts te cap has-v v-raw v-str vs ve has-is is-txt form f-sh f-si))))
-         ((string-eq-at s lt "<![CDATA[")
-          (match (skip-cdata s lt) ((r/Err e) (r/Err e))
-            ((r/Ok nxt) (read-cell-body s nxt n ts te cap has-v v-raw v-str vs ve has-is is-txt form f-sh f-si))))
-         ((string-eq-at s lt "<?")
-          (match (skip-pi s lt n nil) ((r/Err e) (r/Err e))
-            ((r/Ok nxt) (read-cell-body s nxt n ts te cap has-v v-raw v-str vs ve has-is is-txt form f-sh f-si))))
-         ((string-eq-at s lt "<!") (r/Err (check-bang-err s lt)))
-         (t (let* ((cs (fx+ lt 1)) (ce (scan-name s cs n)))
+    (bind (k cs ce err) (next-child-elem s i n ts te "<c>")
+      (cond
+        ((fx< k 0) (r/Err err))
+        ((fx= k 0) (r/Ok (make-cellbody has-v v-raw v-str vs ve has-is is-txt form f-sh f-si cs)))
+        ((local-eq? s cs ce "f")
+         (match (read-f-attrs s ce n nil -1 (attr-seen-empty) 0)
+           ((r/Err e) (r/Err e))
+           ((r/Ok fa)
+            (let ((nsh (or f-sh (at fa 0))) (nsi (if (fx>= (at fa 1) 0) (at fa 1) f-si)))
+              (if (at fa 3)
+                (read-cell-body s (at fa 2) n ts te cap has-v v-raw v-str vs ve has-is is-txt form nsh nsi)
+                (match (read-leaf-text s (at fa 2) n cs ce cap)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok fr)
+                   (read-cell-body s (cdr fr) n ts te cap has-v v-raw v-str vs ve has-is is-txt
+                                   (if (fx> (len (car fr)) 0) (car fr) form) nsh nsi))))))))
+        (t (match (skip-tag-attrs s ce n t 0)
+             ((r/Err e) (r/Err e))
+             ((r/Ok tail)
               (cond
-                ((fx= cs ce) (r/Err "xlsx: invalid XML element name inside <c>"))
-                ((local-eq? s cs ce "f")
-                 (match (read-f-attrs s ce n nil -1 (attr-seen-empty) 0)
-                   ((r/Err e) (r/Err e))
-                   ((r/Ok fa)
-                    (let ((nsh (or f-sh (at fa 0)))
-                          (nsi (if (fx>= (at fa 1) 0) (at fa 1) f-si)))
-                      (if (at fa 3)
-                        (read-cell-body s (at fa 2) n ts te cap has-v v-raw v-str vs ve has-is is-txt form nsh nsi)
-                        (match (read-leaf-text s (at fa 2) n cs ce cap)
-                          ((r/Err e) (r/Err e))
-                          ((r/Ok fr)
-                           (let ((ft (if (fx> (len (car fr)) 0) (car fr) form)))
-                             (read-cell-body s (cdr fr) n ts te cap has-v v-raw v-str vs ve has-is is-txt ft nsh nsi)))))))))
-                (t (match (skip-tag-attrs s ce n t 0)
+                ((local-eq? s cs ce "v")
+                 (if (cdr tail) (read-cell-body s (car tail) n ts te cap t nil "" 0 0 has-is is-txt form f-sh f-si)
+                   (match (read-v-fast s (car tail) n cs ce cap)
                      ((r/Err e) (r/Err e))
-                     ((r/Ok tail)
-                      (cond
-                        ((local-eq? s cs ce "v")
-                         (if (cdr tail)
-                           (read-cell-body s (car tail) n ts te cap t nil "" 0 0 has-is is-txt form f-sh f-si)
-                           (match (read-v-fast s (car tail) n cs ce cap)
-                             ((r/Err e) (r/Err e))
-                             ((r/Ok vr)
-                              (read-cell-body s (at vr 3) n ts te cap t (at vr 4) (at vr 0) (at vr 1) (at vr 2) has-is is-txt form f-sh f-si)))))
-                        ((local-eq? s cs ce "is")
-                         (if (cdr tail)
-                           (read-cell-body s (car tail) n ts te cap has-v v-raw v-str vs ve t "" form f-sh f-si)
-                           (match (read-si-body s (car tail) n cs ce 5 cap nil 0)
-                             ((r/Err e) (r/Err e))
-                             ((r/Ok sr)
-                              (read-cell-body s (cdr sr) n ts te cap has-v v-raw v-str vs ve t (car sr) form f-sh f-si)))))
-                        ((cdr tail)
-                         (read-cell-body s (car tail) n ts te cap has-v v-raw v-str vs ve has-is is-txt form f-sh f-si))
-                        (t (match (skip-elem-body s (car tail) n cs ce 5)
-                             ((r/Err e) (r/Err e))
-                             ((r/Ok nxt) (read-cell-body s nxt n ts te cap has-v v-raw v-str vs ve has-is is-txt form f-sh f-si)))))))))))))))
+                     ((r/Ok vr) (read-cell-body s (at vr 3) n ts te cap t (at vr 4) (at vr 0) (at vr 1) (at vr 2) has-is is-txt form f-sh f-si)))))
+                ((local-eq? s cs ce "is")
+                 (if (cdr tail) (read-cell-body s (car tail) n ts te cap has-v v-raw v-str vs ve t "" form f-sh f-si)
+                   (match (read-si-body s (car tail) n cs ce 5 cap nil 0)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok sr) (read-cell-body s (cdr sr) n ts te cap has-v v-raw v-str vs ve t (car sr) form f-sh f-si)))))
+                ((cdr tail) (read-cell-body s (car tail) n ts te cap has-v v-raw v-str vs ve has-is is-txt form f-sh f-si))
+                (t (match (skip-elem-body s (car tail) n cs ce 5)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok nxt) (read-cell-body s nxt n ts te cap has-v v-raw v-str vs ve has-is is-txt form f-sh f-si)))))))))))
 
-  ;; Mutable-style threaded state carried across <sheetData> rows, cells, and shared formula anchors; frem is the
-  ;; workbook-wide byte budget left for translated shared-formula copies.
-  (struct SheetAcc (cells (list t/XlsxCell)) (max-r i64) (max-c i64) (rem i64) (prev-row i64) (shared (map i64 SharedMaster))
-    (frem i64))
+  ;; Threaded state carried across <sheetData> rows, cells, and shared formula anchors.
+  (struct SheetAcc (cells (list t/XlsxCell)) (max-r i64) (max-c i64) (rem i64) (prev-row i64) (shared (map i64 SharedMaster)) (frem i64))
 
-  ;; Resolve a cell's final formula, the updated shared-formula master table for <f t="shared" si="N">, and the
-  ;; remaining expansion budget: every follower's translated copy is charged, and -1 means the budget is exhausted.
+  ;; Resolve a cell's final formula, updated shared-formula master table, and remaining expansion budget.
   (def- resolve-cell-formula ((crow i64) (ccol i64) (cb CellBody) (sh-map (map i64 SharedMaster)) (frem i64))
-    -> (tuple (? str) (map i64 SharedMaster) i64)
-    (let ((form (cellbody-formula cb))
-          (is-sh (cellbody-f-shared cb))
-          (si (cellbody-f-si cb)))
+      -> (tuple (? str) (map i64 SharedMaster) i64)
+    (let ((form (cellbody-formula cb)) (is-sh (cellbody-f-shared cb)) (si (cellbody-f-si cb)))
       (cond
         ((or (not is-sh) (fx< si 0)) (vec form sh-map frem))
         ((not (null form)) (vec form (put sh-map si (make-sharedmaster crow ccol form)) frem))
         (t (match (r/map-get-opt sh-map si)
              ((r/Some m)
               (let ((mf (sharedmaster-formula m)))
-                (if (fx> (len mf) frem)
-                  (vec nil sh-map -1)
+                (if (fx> (len mf) frem) (vec nil sh-map -1)
                   (let ((tf (translate-shared-formula mf (fx- crow (sharedmaster-row m)) (fx- ccol (sharedmaster-col m)))))
                     (vec tf sh-map (if (fx> (len tf) frem) -1 (fx- frem (len tf))))))))
              ((r/None) (vec nil sh-map frem)))))))
 
   ;; Parse one <row> element's <c> children and fold non-empty/formula cells into acc.
   (def- read-row-cells ((s str) (i i64) (n i64) (ts i64) (te i64) (cur-row i64) (prev-col i64)
-                        (sst (vec str)) (styles (vec t/XlsxStyle)) (date1904 bool) (lim t/XlsxLimits) (acc SheetAcc)) -> (r/Result (pair SheetAcc i64) str)
-    (match (next-valid-tag s i n)
-      ((r/Err e) (r/Err e))
-      ((r/Ok lt)
-       (cond
-         ((fx< lt 0) (r/Err "xlsx: unclosed <row> element"))
-         ((fx= (peek s (fx+ lt 1) n) 47)
-          (match (match-close-tag s lt n ts te)
-            ((r/Err e) (r/Err e))
-            ((r/Ok nxt) (r/Ok (cons acc nxt)))))
-         ((string-eq-at s lt "<!--")
-          (match (skip-comment s lt n) ((r/Err e) (r/Err e))
-            ((r/Ok nxt) (read-row-cells s nxt n ts te cur-row prev-col sst styles date1904 lim acc))))
-         ((string-eq-at s lt "<![CDATA[")
-          (match (skip-cdata s lt) ((r/Err e) (r/Err e))
-            ((r/Ok nxt) (read-row-cells s nxt n ts te cur-row prev-col sst styles date1904 lim acc))))
-         ((string-eq-at s lt "<?")
-          (match (skip-pi s lt n nil) ((r/Err e) (r/Err e))
-            ((r/Ok nxt) (read-row-cells s nxt n ts te cur-row prev-col sst styles date1904 lim acc))))
-         ((string-eq-at s lt "<!") (r/Err (check-bang-err s lt)))
-         (t
-          (let* ((cs (fx+ lt 1))
-                 (ce (scan-name s cs n)))
-            (cond
-              ((fx= cs ce) (r/Err "xlsx: invalid XML element name in <row>"))
-              ((not (local-eq? s cs ce "c"))
-               (match (skip-tag-attrs s ce n t 0)
-                 ((r/Err e) (r/Err e))
-                 ((r/Ok tail)
-                  (if (cdr tail)
-                    (read-row-cells s (car tail) n ts te cur-row prev-col sst styles date1904 lim acc)
-                    (match (skip-elem-body s (car tail) n cs ce 4)
-                      ((r/Err e) (r/Err e))
-                      ((r/Ok nxt) (read-row-cells s nxt n ts te cur-row prev-col sst styles date1904 lim acc)))))))
-              (t
-               (match (read-cell-attrs s ce n cur-row 0 nil 0 0 (attr-seen-empty) 0)
-                 ((r/Err e) (r/Err e))
-                 ((r/Ok ca)
-                   (let* ((crow (if (cellattrs-has-r ca) (cellattrs-row ca) cur-row))
-                          (ccol (if (cellattrs-has-r ca) (cellattrs-col ca) (fx+ prev-col 1))))
-                     (cond
-                       ((or (fx< crow 1) (fx> crow (t/xlsxlimits-max-rows lim)))
-                        (r/Err "xlsx: cell row exceeds max-rows"))
-                       ((or (fx< ccol 1) (fx> ccol (t/xlsxlimits-max-cols lim)))
-                        (r/Err "xlsx: cell column exceeds max-cols"))
-                       ((cellattrs-self-close ca)
-                        (read-row-cells s (cellattrs-next ca) n ts te cur-row ccol sst styles date1904 lim acc))
-                       (t
-                        (match (read-cell-body s (cellattrs-next ca) n cs ce (t/xlsxlimits-max-xml-bytes lim)
-                                               nil nil "" 0 0 nil "" nil nil -1)
+                        (sst (vec str)) (styles (vec t/XlsxStyle)) (date1904 bool) (lim t/XlsxLimits) (acc SheetAcc))
+      -> (r/Result (pair SheetAcc i64) str)
+    (bind (k cs ce err) (next-child-elem s i n ts te "<row>")
+      (cond
+        ((fx< k 0) (r/Err err))
+        ((fx= k 0) (r/Ok (cons acc cs)))
+        ((not (local-eq? s cs ce "c"))
+         (match (skip-unknown-child s cs ce n 4)
+           ((r/Err e) (r/Err e))
+           ((r/Ok nxt) (read-row-cells s nxt n ts te cur-row prev-col sst styles date1904 lim acc))))
+        (t (match (read-cell-attrs s ce n cur-row 0 nil 0 0 (attr-seen-empty) 0)
+             ((r/Err e) (r/Err e))
+             ((r/Ok ca)
+              (let ((crow (if (cellattrs-has-r ca) (cellattrs-row ca) cur-row))
+                    (ccol (if (cellattrs-has-r ca) (cellattrs-col ca) (fx+ prev-col 1))))
+                (cond
+                  ((or (fx< crow 1) (fx> crow (t/xlsxlimits-max-rows lim))) (r/Err "xlsx: cell row exceeds max-rows"))
+                  ((or (fx< ccol 1) (fx> ccol (t/xlsxlimits-max-cols lim))) (r/Err "xlsx: cell column exceeds max-cols"))
+                  ((cellattrs-self-close ca) (read-row-cells s (cellattrs-next ca) n ts te cur-row ccol sst styles date1904 lim acc))
+                  (t (match (read-cell-body s (cellattrs-next ca) n cs ce (t/xlsxlimits-max-xml-bytes lim) nil nil "" 0 0 nil "" nil nil -1)
+                       ((r/Err e) (r/Err e))
+                       ((r/Ok cb)
+                        (match (decode-cell-val (cellattrs-ctype ca) (cellbody-has-v cb) (cellbody-v-raw cb)
+                                                s (cellbody-v-str cb) (cellbody-vs cb) (cellbody-ve cb)
+                                                (cellbody-has-is cb) (cellbody-is-txt cb)
+                                                (cellattrs-style ca) sst styles date1904 (t/xlsxlimits-max-xml-bytes lim))
                           ((r/Err e) (r/Err e))
-                          ((r/Ok cb)
-                            (match (decode-cell-val (cellattrs-ctype ca) (cellbody-has-v cb) (cellbody-v-raw cb)
-                                                    s (cellbody-v-str cb) (cellbody-vs cb) (cellbody-ve cb)
-                                                    (cellbody-has-is cb) (cellbody-is-txt cb)
-                                                    (cellattrs-style ca) sst styles date1904
-                                                    (t/xlsxlimits-max-xml-bytes lim))
-                              ((r/Err e) (r/Err e))
-                              ((r/Ok cval)
-                                (let* ((fres (resolve-cell-formula crow ccol cb (sheetacc-shared acc) (sheetacc-frem acc)))
-                                       (form (at fres 0))
-                                       (sh2 (at fres 1))
-                                       (frem2 (at fres 2)))
-                                  (cond
-                                    ((fx< frem2 0) (r/Err "xlsx: shared formula expansion exceeds max-xml-bytes"))
-                                    ((and (t/xempty-p cval) (null form))
-                                     (let ((acc-sh (make-sheetacc (sheetacc-cells acc) (sheetacc-max-r acc) (sheetacc-max-c acc)
-                                                                  (sheetacc-rem acc) (sheetacc-prev-row acc) sh2 frem2)))
-                                       (read-row-cells s (cellbody-next cb) n ts te cur-row ccol sst styles date1904 lim acc-sh)))
-                                    ((fx<= (sheetacc-rem acc) 0)
-                                     (r/Err "xlsx: cell count exceeds max-cells"))
-                                    (t
-                                     (let* ((cell (t/make-xlsxcell crow ccol cval form (cellattrs-style ca)))
-                                            (mr (if (fx> crow (sheetacc-max-r acc)) crow (sheetacc-max-r acc)))
-                                            (mc (if (fx> ccol (sheetacc-max-c acc)) ccol (sheetacc-max-c acc)))
-                                            (nacc (make-sheetacc (cons cell (sheetacc-cells acc)) mr mc
-                                                                 (fx- (sheetacc-rem acc) 1) (sheetacc-prev-row acc) sh2 frem2)))
-                                       (read-row-cells s (cellbody-next cb) n ts te cur-row ccol sst styles date1904 lim nacc))))))))))))))))))))))
+                          ((r/Ok cval)
+                           (let* ((fres (resolve-cell-formula crow ccol cb (sheetacc-shared acc) (sheetacc-frem acc)))
+                                  (form (at fres 0)) (sh2 (at fres 1)) (frem2 (at fres 2)))
+                             (cond
+                               ((fx< frem2 0) (r/Err "xlsx: shared formula expansion exceeds max-xml-bytes"))
+                               ((and (t/xempty-p cval) (null form))
+                                (read-row-cells s (cellbody-next cb) n ts te cur-row ccol sst styles date1904 lim
+                                                (sheetacc-with-frem (sheetacc-with-shared acc sh2) frem2)))
+                               ((fx<= (sheetacc-rem acc) 0) (r/Err "xlsx: cell count exceeds max-cells"))
+                               (t (let ((nacc (make-sheetacc (cons (t/make-xlsxcell crow ccol cval form (cellattrs-style ca)) (sheetacc-cells acc))
+                                                (if (fx> crow (sheetacc-max-r acc)) crow (sheetacc-max-r acc))
+                                                (if (fx> ccol (sheetacc-max-c acc)) ccol (sheetacc-max-c acc))
+                                                (fx- (sheetacc-rem acc) 1) (sheetacc-prev-row acc) sh2 frem2)))
+                                    (read-row-cells s (cellbody-next cb) n ts te cur-row ccol sst styles date1904 lim nacc))))))))))))))))))
 
   ;; Stream all <row> elements inside <sheetData> until </sheetData>.
   (def- read-sheet-data ((s str) (i i64) (n i64) (ts i64) (te i64)
-                         (sst (vec str)) (styles (vec t/XlsxStyle)) (date1904 bool) (lim t/XlsxLimits) (acc SheetAcc)) -> (r/Result (pair SheetAcc i64) str)
-    (match (next-valid-tag s i n)
-      ((r/Err e) (r/Err e))
-      ((r/Ok lt)
-       (cond
-         ((fx< lt 0) (r/Err "xlsx: unclosed <sheetData> element"))
-         ((fx= (peek s (fx+ lt 1) n) 47)
-          (match (match-close-tag s lt n ts te)
-            ((r/Err e) (r/Err e))
-            ((r/Ok nxt) (r/Ok (cons acc nxt)))))
-         ((string-eq-at s lt "<!--")
-          (match (skip-comment s lt n) ((r/Err e) (r/Err e))
-            ((r/Ok nxt) (read-sheet-data s nxt n ts te sst styles date1904 lim acc))))
-         ((string-eq-at s lt "<![CDATA[")
-          (match (skip-cdata s lt) ((r/Err e) (r/Err e))
-            ((r/Ok nxt) (read-sheet-data s nxt n ts te sst styles date1904 lim acc))))
-         ((string-eq-at s lt "<?")
-          (match (skip-pi s lt n nil) ((r/Err e) (r/Err e))
-            ((r/Ok nxt) (read-sheet-data s nxt n ts te sst styles date1904 lim acc))))
-         ((string-eq-at s lt "<!") (r/Err (check-bang-err s lt)))
-         (t
-          (let* ((cs (fx+ lt 1))
-                 (ce (scan-name s cs n)))
-            (cond
-              ((fx= cs ce)
-               (r/Err "xlsx: invalid XML element name in <sheetData>"))
-              ((not (local-eq? s cs ce "row"))
-               (match (skip-tag-attrs s ce n t 0)
-                 ((r/Err e) (r/Err e))
-                 ((r/Ok tail)
-                  (if (cdr tail)
-                    (read-sheet-data s (car tail) n ts te sst styles date1904 lim acc)
-                    (match (skip-elem-body s (car tail) n cs ce 3)
-                      ((r/Err e) (r/Err e))
-                      ((r/Ok nxt) (read-sheet-data s nxt n ts te sst styles date1904 lim acc)))))))
-              (t
-               (match (read-row-attrs s ce n 0 nil (attr-seen-empty) 0)
-                 ((r/Err e) (r/Err e))
-                 ((r/Ok ra)
-                  (let* ((rnum (if (at ra 1) (at ra 0) (fx+ (sheetacc-prev-row acc) 1)))
-                         (acc1 (make-sheetacc (sheetacc-cells acc) (sheetacc-max-r acc) (sheetacc-max-c acc)
-                                              (sheetacc-rem acc) rnum (sheetacc-shared acc) (sheetacc-frem acc))))
-                    (cond
-                      ((or (fx< rnum 1) (fx> rnum (t/xlsxlimits-max-rows lim)))
-                       (r/Err "xlsx: row index exceeds max-rows"))
-                      ((at ra 3)
-                       (read-sheet-data s (at ra 2) n ts te sst styles date1904 lim acc1))
-                      (t (match (read-row-cells s (at ra 2) n cs ce rnum 0 sst styles date1904 lim acc1)
-                           ((r/Err e) (r/Err e))
-                           ((r/Ok rres)
-                            (read-sheet-data s (cdr rres) n ts te sst styles date1904 lim (car rres)))))))))))))))))
-
-  ;; Extract ref="..." attribute from a <mergeCell> tag, validating uniqueness, UTF-8, entities, and '<' absence.
-  (def- read-merge-attrs ((s str) (i i64) (n i64) (ref str) (has-ref bool) (seen AttrSeen) (cnt i64)) -> (r/Result (tuple str bool i64 bool) str)
-    (let* ((j (skip-ws s i n))
-           (b (peek s j n)))
+                         (sst (vec str)) (styles (vec t/XlsxStyle)) (date1904 bool) (lim t/XlsxLimits) (acc SheetAcc))
+      -> (r/Result (pair SheetAcc i64) str)
+    (bind (k cs ce err) (next-child-elem s i n ts te "<sheetData>")
       (cond
-        ((fx= b 62) (r/Ok (vec ref has-ref (fx+ j 1) nil)))
-        ((and (fx= b 47) (fx= (peek s (fx+ j 1) n) 62)) (r/Ok (vec ref has-ref (fx+ j 2) t)))
-        ((fx= j i) (r/Err "xlsx: expected whitespace before <mergeCell> attribute"))
-        ((fx>= cnt 32) (r/Err "xlsx: <mergeCell> exceeds max attributes"))
-        (t
-         (let ((ne (scan-name s j n)))
-           (if (fx= ne j)
-             (r/Err "xlsx: invalid <mergeCell> attribute name")
-             (let ((seen1 (attr-seen-add s j ne seen)))
-               (if (null seen1)
-                 (r/Err "xlsx: duplicate attribute on <mergeCell>")
-                 (let ((eqp (skip-ws s ne n)))
-                   (if (not (fx= (peek s eqp n) 61))
-                     (r/Err "xlsx: expected '=' in <mergeCell>")
-                     (let* ((qp (skip-ws s (fx+ eqp 1) n))
-                            (q (peek s qp n)))
-                       (if (not (or (fx= q 34) (fx= q 39)))
-                         (r/Err "xlsx: expected quoted <mergeCell> attribute")
-                         (let* ((vs (fx+ qp 1))
-                                (ve (bytes-find-byte s vs q)))
-                           (if (fx< ve 0)
-                             (r/Err "xlsx: unterminated <mergeCell> attribute")
-                             (match (validate-attr-val s vs ve)
-                               ((r/Err e) (r/Err e))
-                               ((r/Ok _)
-                                (if (slice-eq? s j ne "ref")
-                                  (bind (dok derr ds da db) (decode-attr-span s vs ve)
-                                    (if (not dok) (r/Err derr)
-                                      (read-merge-attrs s (fx+ ve 1) n (sub ds da db) t seen1 (fx+ cnt 1))))
-                                  (read-merge-attrs s (fx+ ve 1) n ref has-ref seen1 (fx+ cnt 1)))))))))))))))))))
+        ((fx< k 0) (r/Err err))
+        ((fx= k 0) (r/Ok (cons acc cs)))
+        ((not (local-eq? s cs ce "row"))
+         (match (skip-unknown-child s cs ce n 3)
+           ((r/Err e) (r/Err e))
+           ((r/Ok nxt) (read-sheet-data s nxt n ts te sst styles date1904 lim acc))))
+        (t (match (read-row-attrs s ce n 0 nil (attr-seen-empty) 0)
+             ((r/Err e) (r/Err e))
+             ((r/Ok ra)
+              (let* ((rnum (if (at ra 1) (at ra 0) (fx+ (sheetacc-prev-row acc) 1)))
+                     (acc1 (sheetacc-with-prev-row acc rnum)))
+                (cond
+                  ((or (fx< rnum 1) (fx> rnum (t/xlsxlimits-max-rows lim))) (r/Err "xlsx: row index exceeds max-rows"))
+                  ((at ra 3) (read-sheet-data s (at ra 2) n ts te sst styles date1904 lim acc1))
+                  (t (match (read-row-cells s (at ra 2) n cs ce rnum 0 sst styles date1904 lim acc1)
+                       ((r/Err e) (r/Err e))
+                       ((r/Ok rres) (read-sheet-data s (cdr rres) n ts te sst styles date1904 lim (car rres)))))))))))))
 
-  ;; Stream <mergeCell ref="..."/> children inside <mergeCells>, prepending in O(1) and enforcing a sheet-wide 65,536 cap.
+  ;; Extract ref="..." attribute from a <mergeCell> tag.
+  (def- read-merge-attrs ((s str) (i i64) (n i64) (ref str) (has-ref bool) (seen AttrSeen) (cnt i64))
+      -> (r/Result (tuple str bool i64 bool) str)
+    (bind (st ns ne vs ve seen1 err) (next-xml-attr s i n t cnt 32 seen "<mergeCell>")
+      (cond
+        ((fx= st 0) (r/Ok (vec ref has-ref ns nil)))
+        ((fx= st 1) (r/Ok (vec ref has-ref ns t)))
+        ((fx< st 0) (r/Err err))
+        (t (let ((sn (if (null seen1) seen seen1)))
+             (if (slice-eq? s ns ne "ref")
+               (bind (dok derr ds da db) (decode-attr-span s vs ve)
+                 (if (not dok) (r/Err derr) (read-merge-attrs s (fx+ ve 1) n (sub ds da db) t sn (fx+ cnt 1))))
+               (read-merge-attrs s (fx+ ve 1) n ref has-ref sn (fx+ cnt 1))))))))
+
+  ;; Stream <mergeCell ref="..."/> children inside <mergeCells> under a sheet-wide 65,536 cap.
   (def- read-merge-cells ((s str) (i i64) (n i64) (ts i64) (te i64) (lim t/XlsxLimits) (cnt i64) (acc (list t/XlsxRange)))
-    -> (r/Result (tuple (list t/XlsxRange) i64 i64) str)
-    (match (next-valid-tag s i n)
-      ((r/Err e) (r/Err e))
-      ((r/Ok lt)
-       (cond
-         ((fx< lt 0) (r/Err "xlsx: unclosed <mergeCells> element"))
-         ((fx= (peek s (fx+ lt 1) n) 47)
-          (match (match-close-tag s lt n ts te)
-            ((r/Err e) (r/Err e))
-            ((r/Ok nxt) (r/Ok (vec acc cnt nxt)))))
-         ((string-eq-at s lt "<!--")
-          (match (skip-comment s lt n) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-merge-cells s nxt n ts te lim cnt acc))))
-         ((string-eq-at s lt "<![CDATA[")
-          (match (skip-cdata s lt) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-merge-cells s nxt n ts te lim cnt acc))))
-         ((string-eq-at s lt "<?")
-          (match (skip-pi s lt n nil) ((r/Err e) (r/Err e)) ((r/Ok nxt) (read-merge-cells s nxt n ts te lim cnt acc))))
-         ((string-eq-at s lt "<!") (r/Err (check-bang-err s lt)))
-         (t
-          (let* ((cs (fx+ lt 1))
-                 (ce (scan-name s cs n)))
-            (cond
-              ((fx= cs ce)
-               (r/Err "xlsx: invalid XML element inside <mergeCells>"))
-              ((local-eq? s cs ce "mergeCell")
-               (if (fx>= cnt 65536)
-                 (r/Err "xlsx: mergeCell count exceeds limit")
-                 (match (read-merge-attrs s ce n "" nil (attr-seen-empty) 0)
-                   ((r/Err e) (r/Err e))
-                   ((r/Ok ma)
-                     (if (not (at ma 1))
-                       (r/Err "xlsx: <mergeCell> missing ref attribute")
-                       (match (t/xlsx-parse-range (at ma 0))
-                         ((r/None) (r/Err "xlsx: invalid <mergeCell> range"))
-                         ((r/Some rng)
-                           (cond
-                             ((or (fx> (t/xlsxrange-r2 rng) (t/xlsxlimits-max-rows lim))
-                                  (fx> (t/xlsxrange-c2 rng) (t/xlsxlimits-max-cols lim)))
-                              (r/Err "xlsx: <mergeCell> range exceeds sheet limits"))
-                             ((at ma 3)
-                              (read-merge-cells s (at ma 2) n ts te lim (fx+ cnt 1) (cons rng acc)))
-                             (t
-                              (match (skip-elem-body s (at ma 2) n cs ce 3)
-                                ((r/Err e) (r/Err e))
-                                ((r/Ok nxt) (read-merge-cells s nxt n ts te lim (fx+ cnt 1) (cons rng acc)))))))))))))
-              (t
-               (match (skip-tag-attrs s ce n t 0)
-                 ((r/Err e) (r/Err e))
-                 ((r/Ok tail)
-                  (if (cdr tail)
-                    (read-merge-cells s (car tail) n ts te lim cnt acc)
-                    (match (skip-elem-body s (car tail) n cs ce 3)
-                      ((r/Err e) (r/Err e))
-                      ((r/Ok nxt) (read-merge-cells s nxt n ts te lim cnt acc))))))))))))))
+      -> (r/Result (tuple (list t/XlsxRange) i64 i64) str)
+    (bind (k cs ce err) (next-child-elem s i n ts te "<mergeCells>")
+      (cond
+        ((fx< k 0) (r/Err err))
+        ((fx= k 0) (r/Ok (vec acc cnt cs)))
+        ((local-eq? s cs ce "mergeCell")
+         (if (fx>= cnt 65536) (r/Err "xlsx: mergeCell count exceeds limit")
+           (match (read-merge-attrs s ce n "" nil (attr-seen-empty) 0)
+             ((r/Err e) (r/Err e))
+             ((r/Ok ma)
+              (if (not (at ma 1)) (r/Err "xlsx: <mergeCell> missing ref attribute")
+                (match (t/xlsx-parse-range (at ma 0))
+                  ((r/None) (r/Err "xlsx: invalid <mergeCell> range"))
+                  ((r/Some rng)
+                   (cond
+                     ((or (fx> (t/xlsxrange-r2 rng) (t/xlsxlimits-max-rows lim))
+                          (fx> (t/xlsxrange-c2 rng) (t/xlsxlimits-max-cols lim)))
+                      (r/Err "xlsx: <mergeCell> range exceeds sheet limits"))
+                     ((at ma 3) (read-merge-cells s (at ma 2) n ts te lim (fx+ cnt 1) (cons rng acc)))
+                     (t (match (skip-elem-body s (at ma 2) n cs ce 3)
+                          ((r/Err e) (r/Err e))
+                          ((r/Ok nxt) (read-merge-cells s nxt n ts te lim (fx+ cnt 1) (cons rng acc)))))))))))))
+        (t (match (skip-unknown-child s cs ce n 3)
+             ((r/Err e) (r/Err e))
+             ((r/Ok nxt) (read-merge-cells s nxt n ts te lim cnt acc)))))))
 
-  ;; Walk top-level children of <worksheet>, accumulating merges in O(1) reverse order under a total 65,536 cap.
+  ;; Walk top-level children of <worksheet>, accumulating merges in O(1) reverse order.
   (def- read-worksheet-body ((s str) (i i64) (n i64) (ts i64) (te i64)
                              (sst (vec str)) (styles (vec t/XlsxStyle)) (date1904 bool) (lim t/XlsxLimits)
                              (acc SheetAcc) (merges-rev (list t/XlsxRange)) (merge-cnt i64))
-    -> (r/Result (tuple SheetAcc (list t/XlsxRange) i64) str)
-    (match (next-valid-tag s i n)
-      ((r/Err e) (r/Err e))
-      ((r/Ok lt)
-       (cond
-         ((fx< lt 0) (r/Err "xlsx: unclosed <worksheet> element"))
-         ((fx= (peek s (fx+ lt 1) n) 47)
-          (match (match-close-tag s lt n ts te)
-            ((r/Err e) (r/Err e))
-            ((r/Ok nxt) (r/Ok (vec acc (reverse merges-rev) nxt)))))
-         ((string-eq-at s lt "<!--")
-          (match (skip-comment s lt n) ((r/Err e) (r/Err e))
-            ((r/Ok nxt) (read-worksheet-body s nxt n ts te sst styles date1904 lim acc merges-rev merge-cnt))))
-         ((string-eq-at s lt "<![CDATA[")
-          (match (skip-cdata s lt) ((r/Err e) (r/Err e))
-            ((r/Ok nxt) (read-worksheet-body s nxt n ts te sst styles date1904 lim acc merges-rev merge-cnt))))
-         ((string-eq-at s lt "<?")
-          (match (skip-pi s lt n nil) ((r/Err e) (r/Err e))
-            ((r/Ok nxt) (read-worksheet-body s nxt n ts te sst styles date1904 lim acc merges-rev merge-cnt))))
-         ((string-eq-at s lt "<!") (r/Err (check-bang-err s lt)))
-         (t (let* ((cs (fx+ lt 1)) (ce (scan-name s cs n)))
-              (if (fx= cs ce) (r/Err "xlsx: invalid XML element inside <worksheet>")
-                (match (skip-tag-attrs s ce n t 0)
-                  ((r/Err e) (r/Err e))
-                  ((r/Ok tail)
-                   (cond
-                     ((cdr tail) (read-worksheet-body s (car tail) n ts te sst styles date1904 lim acc merges-rev merge-cnt))
-                     ((local-eq? s cs ce "sheetData")
-                      (match (read-sheet-data s (car tail) n cs ce sst styles date1904 lim acc)
-                        ((r/Err e) (r/Err e))
-                        ((r/Ok sres) (read-worksheet-body s (cdr sres) n ts te sst styles date1904 lim (car sres) merges-rev merge-cnt))))
-                     ((local-eq? s cs ce "mergeCells")
-                      (match (read-merge-cells s (car tail) n cs ce lim merge-cnt merges-rev)
-                        ((r/Err e) (r/Err e))
-                        ((r/Ok mres)
-                         (read-worksheet-body s (at mres 2) n ts te sst styles date1904 lim acc (at mres 0) (at mres 1)))))
-                     (t (match (skip-elem-body s (car tail) n cs ce 2)
-                          ((r/Err e) (r/Err e))
-                          ((r/Ok nxt) (read-worksheet-body s nxt n ts te sst styles date1904 lim acc merges-rev merge-cnt))))))))))))))
+      -> (r/Result (tuple SheetAcc (list t/XlsxRange) i64) str)
+    (bind (k cs ce err) (next-child-elem s i n ts te "<worksheet>")
+      (cond
+        ((fx< k 0) (r/Err err))
+        ((fx= k 0) (r/Ok (vec acc (reverse merges-rev) cs)))
+        (t (match (skip-tag-attrs s ce n t 0)
+             ((r/Err e) (r/Err e))
+             ((r/Ok tail)
+              (cond
+                ((cdr tail) (read-worksheet-body s (car tail) n ts te sst styles date1904 lim acc merges-rev merge-cnt))
+                ((local-eq? s cs ce "sheetData")
+                 (match (read-sheet-data s (car tail) n cs ce sst styles date1904 lim acc)
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok sres) (read-worksheet-body s (cdr sres) n ts te sst styles date1904 lim (car sres) merges-rev merge-cnt))))
+                ((local-eq? s cs ce "mergeCells")
+                 (match (read-merge-cells s (car tail) n cs ce lim merge-cnt merges-rev)
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok mres) (read-worksheet-body s (at mres 2) n ts te sst styles date1904 lim acc (at mres 0) (at mres 1)))))
+                (t (match (skip-elem-body s (car tail) n cs ce 2)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok nxt) (read-worksheet-body s nxt n ts te sst styles date1904 lim acc merges-rev merge-cnt)))))))))))
 
-  ;; Parse one xl/worksheets/sheetN.xml into (sheet, remaining cell budget, remaining shared-formula expansion bytes)
-  ;; without building an XML DOM.
+  ;; Parse one xl/worksheets/sheetN.xml into (sheet, remaining cell budget, remaining shared-formula expansion bytes).
   (def xlsx-parse-worksheet ((xml str) (name str) (sheet-id i64) (sst (vec str)) (styles (vec t/XlsxStyle))
                              (date1904 bool) (lim t/XlsxLimits) (cells-rem i64) (form-rem i64))
-    -> (r/Result (tuple t/XlsxSheet i64 i64) str)
+      -> (r/Result (tuple t/XlsxSheet i64 i64) str)
     (let ((n (len xml)) (max-b (t/xlsxlimits-max-xml-bytes lim)))
-      (if (fx> n max-b)
-        (r/Err "xlsx: worksheet XML exceeds max-xml-bytes")
+      (if (fx> n max-b) (r/Err "xlsx: worksheet XML exceeds max-xml-bytes")
         (match (skip-xml-prolog xml n)
           ((r/Err e) (r/Err e))
           ((r/Ok p)
@@ -1438,6 +1043,5 @@
                            ((r/Ok _)
                             (let* ((fa (at wres 0))
                                    (sorted (t/xlsx-sort-dedup-cells (apply vec (reverse (sheetacc-cells fa)))))
-                                   (sheet (t/make-xlsxsheet name sheet-id (sheetacc-max-r fa) (sheetacc-max-c fa)
-                                                            sorted (at wres 1))))
+                                   (sheet (t/make-xlsxsheet name sheet-id (sheetacc-max-r fa) (sheetacc-max-c fa) sorted (at wres 1))))
                               (r/Ok (vec sheet (sheetacc-rem fa) (sheetacc-frem fa))))))))))))))))))))
