@@ -1342,7 +1342,7 @@
                (cached (has bp-inc-m b))
                (bm (if cached
                      (get bp-inc-m b)
-                     (let ((edges (get in-edges-m b)))
+                     (let ((edges (xa-air-opt-dp-preds-at in-edges-m b)))
                        (if (null edges)
                          (map)
                          (xa-word-l-sc-blk-inc-map edges (xa-air-blk-params (vec-ref orig-blocks b)) (map))))))
@@ -2280,7 +2280,7 @@
            (pst (cond
                   (is-hnd nil)
                   ((and (not is-be) (pairp pst0)) pst0)
-                  ((fx> b 0) (let ((d (get idom b))) (if (null d) nil (get exit-st d))))
+                  ((fx> b 0) (let ((d (xa-air-opt-dp-idom-at idom b))) (if (null d) nil (get exit-st d))))
                   (t nil)))
            (lm0 (if (pairp pst) (nth 0 pst) (map)))
            (rm0 (if (pairp pst) (nth 1 pst) (map)))
@@ -2372,8 +2372,8 @@
           ((and has-it (not (xa-air-opt-has-handler-p blks 0 nb)))
            (let* ((rpo (car (xa-air-opt-blks-rpo-opt blks blkidx t))) (rpos (xa-air-opt-build-rpo-num rpo 0 (map))))
              (cons nm (list rpo (map) (xa-air-ipa-lr-be-scan rpo blks blkidx rpos (map)) it))))
-          (t (let* ((pri (xa-air-opt-blks-pri blks blkidx)) (rpo (nth 1 pri)) (rpos (xa-air-opt-build-rpo-num rpo 0 (map))))
-               (cons nm (list rpo (nth 2 pri) (xa-air-ipa-lr-be-scan rpo blks blkidx rpos (map)) it)))))))))
+          (t (let* ((pri (xa-air-opt-blks-rpo-idom blks blkidx)) (rpo (car pri)) (rpos (xa-air-opt-build-rpo-num rpo 0 (map))))
+               (cons nm (list rpo (cdr pri) (xa-air-ipa-lr-be-scan rpo blks blkidx rpos (map)) it)))))))))
 (def- xa-air-ipa-lr-pris-put ((v vec) (i i64) (n i64) acc)
   (if (fx>= i n) acc
     (let ((p (vec-ref v i))) (xa-air-ipa-lr-pris-put v (fx+ i 1) n (if (null p) acc (put acc (car p) (cdr p)))))))

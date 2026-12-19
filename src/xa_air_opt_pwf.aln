@@ -2093,7 +2093,7 @@
              (not (xa-air-opt-l-dp-loop-blk-ok-p (vec-ref blocks b))))
          nil)
         (t
-         (let ((ps (if (fx= b tid) nil (get preds-m b))))
+         (let ((ps (if (fx= b tid) nil (xa-air-opt-dp-preds-at preds-m b))))
            (xa-air-opt-l-dp-collect-bfs (append ps (cdr wl)) tid preds-m idom blocks rpo-pos (put body b t))))))))
 
 ;; Inserts block id `b` into ascending `rpo-pos`-sorted list `xs`.
@@ -2318,7 +2318,7 @@
         (xa-air-opt-l-dp-vfy-walk (cdr rpo) tid params cand-m body-set nest-m cfg in-m cmp-m ok-m depth)
         (let* ((blk (vec-ref blocks b))
                (sb (if (and (not (fx= b tid)) (has nest-m b) (fx> depth 0))
-                     (let ((ep (xa-air-opt-l-dp-nested-entry (get preds-m b) b body-set rpo-pos nil)))
+                     (let ((ep (xa-air-opt-l-dp-nested-entry (xa-air-opt-dp-preds-at preds-m b) b body-set rpo-pos nil)))
                        (if (and (not (null ep)) (xa-air-opt-l-dp-loop-entry-p ep b preds-m idom))
                          (xa-air-opt-l-dp-loop-srng-rec ep b cfg sb0 cmp-m (fx- depth 1))
                          sb0))
@@ -2366,7 +2366,7 @@
      (let* ((b (car rpo))
             (rb (xa-air-opt-rn-get rpo-pos b)))
        (if (and (not (null rb))
-                (xa-air-opt-l-dp-reducible-preds-p (get preds-m b) b rb body-set rpo-pos idom))
+                (xa-air-opt-l-dp-reducible-preds-p (xa-air-opt-dp-preds-at preds-m b) b rb body-set rpo-pos idom))
          (xa-air-opt-l-dp-reducible-p (cdr rpo) tid preds-m body-set rpo-pos idom)
          nil)))))
 
@@ -2376,7 +2376,7 @@
     acc
     (let ((b (car rpo)))
       (xa-air-opt-l-dp-nest-map (cdr rpo) tid preds-m body-set rpo-pos
-        (if (and (not (fx= b tid)) (xa-air-opt-l-dp-nested-hdr-p (get preds-m b) b body-set rpo-pos))
+        (if (and (not (fx= b tid)) (xa-air-opt-l-dp-nested-hdr-p (xa-air-opt-dp-preds-at preds-m b) b body-set rpo-pos))
           (put acc b t)
           acc)))))
 
@@ -2416,9 +2416,9 @@
          (tname (xa-air-blk-name hblk))
          (params (xa-air-blk-params hblk))
          (base (xa-air-opt-l-sbpos-del-params params srng))
-         (all-ps (get preds-m tid))
+         (all-ps (xa-air-opt-dp-preds-at preds-m tid))
          (bps (xa-air-opt-l-dp-back-preds all-ps from-b nil))
-         (pc (get pred-cnt tid))
+         (pc (xa-air-opt-dp-pc-at pred-cnt tid))
          (ebref (if (and (pairp params) (pairp bps) (not (null pc)) (fx= pc (xa-list-len all-ps)))
                   (xa-air-opt-l-dp-sole-bref from-b tname blocks)
                   nil)))
@@ -2770,7 +2770,7 @@
     (let* ((b (car rpo)) (blks (xa-air-fn-blocks fn)) (blk (vec-ref blks b)) (bn (str (xa-air-blk-name blk)))
            (b0n (str (xa-air-blk-name (vec-ref blks 0)))) (idom (nth 1 pi)) (be-m (nth 2 pi)) (it (nth 3 pi)) (nm (str (xa-air-fn-name fn)))
            (bad (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler") (has it bn)))
-           (d (if (and (fx> b 0) (not bad)) (get idom b) nil))
+           (d (if (and (fx> b 0) (not bad)) (xa-air-opt-dp-idom-at idom b) nil))
            (st0 (cond (bad (map))
                       ((fx= b 0) (if (has cands nm) (xa-air-ipa-lsub-seed-ps nm (xa-air-blk-params blk) 0 (xa-air-blk-params blk) rel-m t (map)) (map)))
                       ((null d) (map))

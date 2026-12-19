@@ -102,7 +102,7 @@
 ;; Derive sole-predecessor edge state `(list eq-m ne-m nn-m ld-m st-m)` for block `b` from `out-m`.
 ;; Inherits `eq-m`/`ne-m`/`nn-m` from `idom[b]`; inherits `ld-m`/`st-m` ONLY along a sole non-handler pred edge.
 (def- xa-air-r22-edge-st ((b i64) (blks vec) bi preds-m def-m vt iref-m out-m idom)
-  (let* ((idb (get idom b))
+  (let* ((idb (xa-air-opt-dp-idom-at idom b))
          (id-st (if (and (fx> b 0) (not (null idb)) (has out-m idb)) (get out-m idb) nil))
          (eq0 (if (null id-st) (map) (nth 0 id-st)))
          (ne0 (if (null id-st) (map) (nth 1 id-st)))
@@ -438,7 +438,7 @@
   (if (or (fx<= rem 0) (not (xa-air-opt-loop-enabled-p fn))) fn
     (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
       (if (or (fx< nb 3) (not (xa-air-r22-za-cand-p blks 0 nb 0))) fn
-        (let* ((vt (xa-air-fn-valtbl fn)) (bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri blks bi)) (rpo (nth 1 pri)))
+        (let* ((vt (xa-air-fn-valtbl fn)) (bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri-iv blks bi)) (rpo (nth 1 pri)))
           (if (not (fx= (xa-list-len rpo) nb)) fn
             (let ((r (xa-air-r22-za-rpo rpo fn blks bi (nth 0 pri) (nth 2 pri) vt (xa-air-r4d3-all-defs blks 0 nb (map))
                        (xa-air-opt-count-uses-blks blks 0 nb (map)) (if (xa-air-opt-has-handler-p blks 0 nb) (xa-air-r22-iref-blks blks 0 nb (map)) (map))
@@ -476,7 +476,7 @@
          (fl (if (fx= nb0 0) 0 (xa-air-r22-pre blks0 0 nb0 (vec) 0 0 0)))
          (need-sar (fx= (fxand fl 24) 24)) (need-st (fx= (fxand fl 96) 96))
          (f1 (if (not (or (and (fx> nb0 1) (not (fx= (fxand fl 2) 0))) (fx= (fxand fl 5) 5) need-sar need-st)) fn
-               (let* ((vt (xa-air-fn-valtbl fn)) (bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri blks0 bi)) (rpo (nth 1 pri)))
+               (let* ((vt (xa-air-fn-valtbl fn)) (bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri-iv blks0 bi)) (rpo (nth 1 pri)))
                  (if (not (fx= (xa-list-len rpo) nb0)) fn
                    (let* ((iref-m (if (or (fx= nb0 1) (not (xa-air-opt-has-handler-p blks0 0 nb0))) (map) (xa-air-r22-iref-blks blks0 0 nb0 (map))))
                           (s61-m (if (not need-sar) (map) (xa-air-r22-s61-params blks0 0 nb0 iref-m
@@ -619,7 +619,7 @@
            (buse-m (vec-ref ctx 8)) (pred-cnt (vec-ref ctx 9))
            (dom-ok (and (not (equal dn self-dn)) (if (fx= db b) (fx< di idx) (xa-air-r1-dom-p db b idom nb))))
            (near-ok (or (fx= db b) (fx= db 0) (has (get buse-m b) dn)
-                        (and (equal (get idom b) db) (equal (get pred-cnt b) 1)))))
+                        (and (equal (xa-air-opt-dp-idom-at idom b) db) (equal (get pred-cnt b) 1)))))
       (if (and dom-ok near-ok) dn (xa-air-r1-dom-s3-list (cdr es) b idx self-dn ctx)))))
 
 ;; Look up any strictly dominating `i64` `(l.sar v 3)` result for `cmp` untagging (replaces already-live `v`).
@@ -2695,7 +2695,7 @@
 ;; Build shared loop-analysis context `#(bi vt preds-m idom hm hdrs rn it def-m blocks nb pc)` for `r8us`/`r8cd`, else nil.
 (def xa-air-r8-loop-ctx (fn (blocks vec) (nb i64) need-pc)
   (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
-         (pri (xa-air-opt-blks-pri blocks bi)) (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
+         (pri (xa-air-opt-blks-pri-iv blocks bi)) (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
     (if (or (not (fx= (xa-list-len rpo) nb)) (xa-air-opt-rpo-has-hcase-p rpo blocks)) nil
       (let* ((hm (xa-air-opt-licm-backedges rpo blocks bi idom (map))) (hdrs (xa-air-opt-licm-headers rpo hm nil)))
         (if (null hdrs) nil
@@ -2777,7 +2777,7 @@
                      (not (has spec-m h)) (not (xa-air-opt-tags-has-p (xa-air-blk-attrs blk) "handler"))))
            (hr (if ok0 (xa-air-opt-rn-get rn h) nil))
            (backs (if (null hr) nil (xa-air-kd-sec-backs rpo blocks rn hr (str (xa-air-blk-name blk)) live-m nil)))
-           (idom1 (if (and (pairp backs) (fx> h 0) (null idom)) (nth 2 (xa-air-opt-blks-pri blocks blkidx)) idom)))
+           (idom1 (if (and (pairp backs) (fx> h 0) (null idom)) (cdr (xa-air-opt-blks-rpo-idom blocks blkidx)) idom)))
       (if (or (null backs) (not (xa-air-kd-sec-dom-ok-p h backs idom1)))
         (xa-air-kd-sec-hdrs (cdr hdrs) rpo blocks blkidx rn spec-m entry-seed live-m seen-m pend-m mul-m idom1 acc)
         (let* ((fwd-j (xa-air-opt-kd-join-edges params fedges nil))

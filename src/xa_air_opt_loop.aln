@@ -198,7 +198,7 @@
 (def xa-air-opt-loop-fcx (fn)
   (let* ((blocks (xa-air-fn-blocks fn))
          (blkidx (xa-air-fn-blkidx fn))
-         (pri (xa-air-opt-blks-pri blocks blkidx))
+         (pri (xa-air-opt-blks-pri-iv blocks blkidx))
          (rpo (nth 1 pri))
          (idom (nth 2 pri))
          (hm (xa-air-opt-licm-backedges rpo blocks blkidx idom (map))))
@@ -367,7 +367,7 @@
 ;; (whose implicit function-entry edge no predecessor list shows) that the branch alone enters and that dominates the
 ;; header. A then never moves, so its raw bits are stable across safepoints.
 (def- xa-air-opt-loop-imm-dom-p (an (lp vec) (fx vec) (b i64) (n i64))
-  (let* ((d (xa-sb-get-val b (vec-ref fx 5)))
+  (let* ((d (xa-air-opt-dp-idom-at (vec-ref fx 5) b))
          (term (if (and (numberp d) (not (fx= d b))) (xa-air-blk-term (vec-ref (vec-ref fx 0) d)) nil))
          (args (if (null term) nil (xa-air-term-args term)))
          (br (and (not (null term)) (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "br") (fx= (xa-list-len args) 3)
@@ -2348,7 +2348,7 @@
 (def xa-air-opt-loop-fn-ok-p (fn)
   (let* ((blocks (xa-air-fn-blocks fn))
          (blkidx (xa-air-fn-blkidx fn))
-         (pri (xa-air-opt-blks-pri blocks blkidx))
+         (pri (xa-air-opt-blks-pri-iv blocks blkidx))
          (fx (vec blocks blkidx (xa-air-fn-valtbl fn) (nth 0 pri) (nth 1 pri) (nth 2 pri) nil nil)))
     (xa-air-opt-loop-ssa-ok-p (nth 1 pri) fx)))
 ;; Applies transformation `kind` ('bce, 'lsr or 'unroll) to a canonical loop: (new-fn . header-names) or nil.
@@ -2927,7 +2927,7 @@
                  (let* ((blocks (xa-air-fn-blocks f1)) (nb (vec-len blocks)))
                    (if (or (fx< nb 4) (not (xa-air-r2bs-has-lh-p blocks 1 nb)) (xa-air-opt-has-handler-p blocks 0 nb)) f1
                      (let* ((bi (xa-air-fn-blkidx f1)) (vt (xa-air-fn-valtbl f1))
-                            (idom (nth 2 (xa-air-opt-blks-pri blocks bi)))
+                            (idom (cdr (xa-air-opt-blks-rpo-idom blocks bi)))
                             (preds-m (xa-air-r2u-preds blocks 0 nb bi (map)))
                             (inst-tgts (xa-air-dbp-inst-tgts-blks blocks 0 nb (map)))
                             (hit (xa-air-r2bs-find f1 blocks 1 nb bi vt preds-m idom inst-tgts nil nil)))

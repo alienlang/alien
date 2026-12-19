@@ -676,7 +676,7 @@
         (if (pairp ent) (xa-sb-put (car ent) t m) m)))))
 
 ;; Compile the shaken runtime, synthesize `xa_init_program` and JIT symtab, and link user+runtime+top chunks into ELF64.
-(def- xa-be-a64-finish-elf-from-user-opts (u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map0)
+(def- xa-be-a64-finish-elf-from-user-opts-mv (u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map0 no-mv-p)
   (let* ((bclo-tbl (xa-air-rt-bclo-table))
          (raw-p (and (pairp rt-pr) (pairp (cdr rt-pr)) (pairp (cddr rt-pr))))
          (rt-mod (if raw-p nil (car rt-pr)))
@@ -684,9 +684,14 @@
          (rt-mod-data (if raw-p (car rt-pr) (xa-air-mod-data rt-mod)))
          (rt-dm (xa-be-x64-build-data-map-loop rt-mod-data (map)))
          (cmod0p (xa-air-preintern-data-loop rt-mod-data cmod0c))
+         (no-sb2-p (and (not uses-jit-p) (null (xa-cmod-sandbox-p cmod0p))))
+         (rt-sv-p (and no-mv-p (not uses-jit-p)))
          (rt-res (if raw-p
-                   (xa-be-a64-compile-full-rt-packed (nth 1 rt-pr) (nth 2 rt-pr) rt-fn-lbl-map rt-dm cmod0p)
-                   (xa-be-a64-compile-mod-packed-par (xa-air-mod-funcs rt-mod) rt-fn-lbl-map rt-dm cmod0p nil nil)))
+                   (xa-be-a64-compile-full-rt-packed-opts (nth 1 rt-pr) (nth 2 rt-pr) rt-fn-lbl-map rt-dm cmod0p no-sb2-p rt-sv-p)
+                   (let* ((rf0 (xa-air-mod-funcs rt-mod))
+                          (rf1 (if no-sb2-p (xa-air-opt-no-sb2-fns rf0 nil) rf0))
+                          (rf2 (if rt-sv-p (xa-be-a64-tag-rt-sv-nomv rf1 rt-fn-lbl-map (xa-be-a64-compute-sv-lbls rf1 rt-fn-lbl-map) nil) rf1)))
+                     (xa-be-a64-compile-mod-packed-par rf2 rt-fn-lbl-map rt-dm cmod0p nil nil))))
          (rt-pl (if (xa-air-err-p rt-res) (error (cdr rt-res)) (cdr rt-res)))
          (rt-chunks (nth 0 rt-pl))
          (cmod1 (xa-be-a64-cmod-reset-code (nth 1 rt-pl)))
@@ -878,7 +883,7 @@
                  (er-pr (xa-be-a64-extra-roots-compact cmod0c u-refs bclo-refs0 bclo-flbls uses-jit-p cli-main-p))
                  (rt-pr (xa-be-a64-elf-rt-plan-ext uses-jit-p u-refs (cdr er-pr) (car er-pr) bclo-refs0 cmod0c cli-main-p
                           (xa-air-m4b-daemon-export-p cmod0c))))
-            (xa-be-a64-finish-elf-from-user-opts u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-mapp))))
+            (xa-be-a64-finish-elf-from-user-opts-mv u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-mapp nil))))
       (let* ((lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
              (hmod0 (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
              (hmod (xa-obj-add-fn-attr-mod hmod0 "tgt-a64"))
@@ -919,7 +924,8 @@
              (er-pr (xa-be-a64-extra-roots-compact cmod0c refs bclo-refs0 bclo-flbls uses-jit-p cli-main-p))
              (rt-pr (xa-be-a64-elf-rt-plan-ext uses-jit-p refs (cdr er-pr) (car er-pr) bclo-refs0 cmod0c cli-main-p
                       (xa-air-m4b-daemon-export-p cmod0c))))
-        (xa-be-a64-finish-elf-from-user-opts u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map)))))
+        (xa-be-a64-finish-elf-from-user-opts-mv u-chunks top-chunks cmod0c uses-jit-p bclo-refs0 rt-pr top-fn fn-lbl-map
+          (not (xa-be-a64-fns-has-mv-p lfuncs)))))))
 
 ;; Default-option AArch64 AIR ELF64 build (no profiling, contracts, or tracing).
 (def xa-be-a64-build-elf-from-air (forms caps-str shk pure o2) (!jit !io !try)

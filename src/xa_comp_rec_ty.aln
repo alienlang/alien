@@ -2200,8 +2200,10 @@
   (cond
     ((fx= a b) t)
     ((or (fx<= fuel 0) (fx<= b 0)) nil)
-    (t (let ((p (get idom b)))
-         (if (or (null p) (fx= p b)) nil (xa-air-r1-dom-p a p idom (fx- fuel 1)))))))
+    ((pairp idom) (xa-air-v-dom-p a b (car idom)))
+    ((i64-vecp idom)
+     (let ((p (i64-vec-ref idom b))) (if (or (fx< p 0) (fx= p b)) nil (xa-air-r1-dom-p a p idom (fx- fuel 1)))))
+    (t (let ((p (xa-air-opt-dp-idom-at idom b))) (if (or (null p) (fx= p b)) nil (xa-air-r1-dom-p a p idom (fx- fuel 1)))))))
 
 ;; Minimum signed bit-width `w` (`1..61`) such that `k` lies in `[-2^(w-1), 2^(w-1)-1]` (requires fixnum `k`).
 (def- xa-air-r1-ubits ((u i64) (w i64)) -> i64

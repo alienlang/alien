@@ -1818,7 +1818,9 @@
                 (xa-be-a64-peep-pair-rq-loop xs2 (map) (not (xa-be-a64-peep-x16-ue-p xs2 nil)) nil)
                 xs2))
          (xs4 (if (and (not fp-only) (null acc)) (xa-be-a64-peep-fold-dead-fp-init xs3 nil) xs3)))
-    (if (and (not fp-only) (null acc)) (xa-be-a64-peep-merge-epilogues-bp xs4 bp-lbls) xs4)))
+    (if (and (not fp-only) (null acc))
+      (xa-be-a64-peep-merge-epilogues-bp xs4 bp-lbls)
+      xs4)))
 
 (def xa-be-a64-peep-pair-ldst-ex (xs acc fp-only) (xa-be-a64-peep-pair-ldst-ex-bp xs acc fp-only nil))
 

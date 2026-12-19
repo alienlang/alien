@@ -1979,7 +1979,7 @@
     (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
       (if (fx< nb 3) fn
         (let* ((blkidx (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
-               (idom (nth 2 (xa-air-opt-blks-pri blocks blkidx)))
+               (idom (cdr (xa-air-opt-blks-rpo-idom blocks blkidx)))
                (len-m (xa-air-bp-objlen-def-blk blocks 0 nb vt (map)))
                (sc (xa-air-r1-scan-blks blocks 0 nb (map) (map) (map) (map)))
                (pred-cnt (xa-air-opt-l-dp-pred-counts blocks 0 nb blkidx (map)))
