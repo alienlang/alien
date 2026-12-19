@@ -1650,8 +1650,8 @@
            (d-plen (length d-pref)) (t-plen (length t-pref)))
       (if (not (and use-draft greedy (fx>= n-max 2) (not (null d-ws0)) (not (null t-ws))
                     (or (fx> t-plen 0) (not (has eos-set tok0))) (equal (rt/rtsession-dir (inferengine-sess d-eng)) (rt/rtsession-dir tsess))
-                    (sf/spec-pre-reserve-geom-p tsess (weightsnapshot-weights d-ws0) dkp dvp d-pref
-                      (weightsnapshot-weights t-ws) tkp tvp t-pref eos-ids k n-max)))
+                    (sf/spec-pre-reserve-eligible-p tsess (weightsnapshot-weights d-ws0) (weightsnapshot-plan d-ws0) dkp dvp dbs d-pref
+                      (weightsnapshot-weights t-ws) (weightsnapshot-plan t-ws) tkp tvp tbs t-pref eos-ids k n-max)))
         (SpFallback d-eng)
         (let* ((d-res (cdr (spec-reserve-safe d-eng d-sid (fx+ d-plen (fx- n-max 1)))))
                (t-res (if (null d-res) nil (cdr (spec-reserve-safe t-eng t-sid (fx+ t-plen (fx- n-max 1))))))
