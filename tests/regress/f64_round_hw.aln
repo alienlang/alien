@@ -13,12 +13,27 @@
 (def- dyn-floor (x)
   (f64-floor x))
 
-;; Tight unboxed f64 loop exercising -O2 f64 dual-entry ABI and roundsd/frint peepholes.
+;; Exercises dynamic boxed fallback for f32-round on unknown argument types (fixnum/BigInt/error).
+(def- dyn-f32-round (x)
+  (f32-round x))
+
+;; Compare f32-round bit-for-bit against an f32-vec store/load round-trip.
+(def- chk-f32-vec-parity ((x f64)) -> i64
+  (let* (((v !f32-vec) (f32-vec-make 1 0.0))
+         (v1 (f32-vec-set v 0 x))
+         (r-vec (f32-vec-ref v1 0))
+         (r-bi (f32-round x)))
+    (cond
+      ((f64= r-vec r-vec) (chk r-bi r-vec))
+      ((f64= r-bi r-bi) 1)
+      (t 0))))
+
+;; Tight unboxed f64 loop exercising -O2 f64 dual-entry ABI and roundsd/frint/cvtss2sd peepholes.
 (def- sum-round ((n i64) (x f64) (acc f64)) -> f64
   (if (fx<= n 0)
     acc
     (let ((v (f64+ (f64-floor x) (f64+ (f64-ceil x) (f64-trunc x)))))
-      (sum-round (fx- n 1) (f64+ x 0.25) (f64+ acc v)))))
+      (sum-round (fx- n 1) (f64+ x 0.25) (f32-round (f64+ acc v))))))
 
 ;; Runs edge cases across +-0.0, subnormals, +-0.5, +-2^51+0.5, +-2^52, +-2^53, +-Inf, NaNs, closures, and errors.
 (def main () -> str !try
@@ -75,6 +90,43 @@
          (e (fx+ e (chk (apply1 f64-trunc -0.5) nz)))
          (e (fx+ e (chk (dyn-floor -3) -3.0)))
          (e (fx+ e (chk (sum-round 8 -1.25 0.0) -8.0)))
+         (e (fx+ e (chk (f32-round 0.0) 0.0)))
+         (e (fx+ e (chk (f32-round nz) nz)))
+         (e (fx+ e (chk (f32-round 1.5) 1.5)))
+         (e (fx+ e (chk (f32-round -1.5) -1.5)))
+         (e (fx+ e (chk (f32-round 16777217.0) 16777216.0)))
+         (e (fx+ e (chk (f32-round 16777219.0) 16777220.0)))
+         (e (fx+ e (chk (f32-round -16777217.0) -16777216.0)))
+         (e (fx+ e (chk (f32-round -16777219.0) -16777220.0)))
+         (e (fx+ e (chk (f32-round (bits->f64 3936146074321813504)) (bits->f64 3936146074321813504))))
+         (e (fx+ e (chk (f32-round (bits->f64 3931642474694443008)) 0.0)))
+         (e (fx+ e (chk (f32-round (f64- 0.0 (bits->f64 3931642474694443008))) nz)))
+         (e (fx+ e (chk (f32-round (bits->f64 3938397874135498752)) (bits->f64 3940649673949184000))))
+         (e (fx+ e (chk (f32-round 3.4028235677973366e38) pinf)))
+         (e (fx+ e (chk (f32-round -3.4028235677973366e38) ninf)))
+         (e (fx+ e (chk (f32-round 1.0e300) pinf)))
+         (e (fx+ e (chk (f32-round -1.0e300) ninf)))
+         (e (fx+ e (chk (f32-round pinf) pinf)))
+         (e (fx+ e (chk (f32-round ninf) ninf)))
+         (e (fx+ e (if (f64= (f32-round pqnan) (f32-round pqnan)) 1 0)))
+         (e (fx+ e (if (f64= (f32-round psnan) (f32-round psnan)) 1 0)))
+         (e (fx+ e (chk (f32-round (bits->f64 9218868437764276224)) (bits->f64 9221120237577961472))))
+         (e (fx+ e (chk (apply1 f32-round 16777217.0) 16777216.0)))
+         (e (fx+ e (chk (apply1 f32-round nz) nz)))
+         (e (fx+ e (chk (dyn-f32-round 16777217) 16777216.0)))
+         (e (fx+ e (chk (dyn-f32-round -16777219) -16777220.0)))
+         (e (fx+ e (chk-f32-vec-parity 0.0)))
+         (e (fx+ e (chk-f32-vec-parity nz)))
+         (e (fx+ e (chk-f32-vec-parity 3.141592653589793)))
+         (e (fx+ e (chk-f32-vec-parity 16777217.0)))
+         (e (fx+ e (chk-f32-vec-parity 16777219.0)))
+         (e (fx+ e (chk-f32-vec-parity (bits->f64 3936146074321813504))))
+         (e (fx+ e (chk-f32-vec-parity (bits->f64 3938397874135498752))))
+         (e (fx+ e (chk-f32-vec-parity 3.4028235677973366e38)))
+         (e (fx+ e (chk-f32-vec-parity -1.0e300)))
+         (e (fx+ e (chk-f32-vec-parity pqnan)))
          (tr (xa-try (lambda () (dyn-floor "bad"))))
-         (e (fx+ e (if (and (vecp tr) (eq (at tr 0) 'err)) 0 1))))
+         (e (fx+ e (if (and (vecp tr) (eq (at tr 0) 'err)) 0 1)))
+         (tr2 (xa-try (lambda () (dyn-f32-round "bad"))))
+         (e (fx+ e (if (and (vecp tr2) (eq (at tr2 0) 'err)) 0 1))))
     (if (fx= e 0) "F64_ROUND_HW_OK" (cat "FAIL:" (str e)))))

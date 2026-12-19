@@ -169,7 +169,7 @@
         "alCons" "alHead" "alListHeadOr" "alTail" "alIsPair" "alIsVec" "alList"
         "alGet" "alMapGetOr" "alMapFold" "alPut" "alHas" "alDel" "alNarrow" "alSliceHeadOpt" "alApply" "alAssert"
         "alBigInt" "alNaN" "alInf" "alNegZero" "alCatchReturn" "alReturnVal"
-        "alF64Fma" "alF32Fma" "alF64Floor" "alF64Ceil" "alF64Trunc" "alF16Widen" "alF16Narrow"
+        "alF64Fma" "alF32Fma" "alF64Floor" "alF64Ceil" "alF64Trunc" "alF32Round" "alF16Widen" "alF16Narrow"
         "alFuture" "alForce" "alRecv" "alRecvTimeout"
         "alQuasiquote" "alUnquote" "alUnquoteSplice" "alValues"))
 
@@ -1276,7 +1276,8 @@
        (xar-t21-render-go args env stbl))
       ((and (not (xar-go-special-head-p hn)) (not (null (get (xar-env-rmap env) hn))))
        (xar-go-render-user-call hn args env stbl))
-      ((xar-fpx-builtin-p hn) (xar-go-m-call (cat (xar-fpx-helper hn n "go") "(") ")" args env stbl))
+      ((and (xar-fpx-builtin-p hn) (not (xar-fpx-shadowed-p hn env stbl)))
+       (xar-go-m-call (cat (xar-fpx-helper hn n "go") "(") ")" args env stbl))
       ((equal hn "quote")
        (if (pairp args) (xar-go-render-quote (car args)) "nil"))
       ((equal hn "quasiquote")
@@ -1415,10 +1416,13 @@
     ((f64p expr) (xar-go-f64-lit expr))
     ((stringp expr) (xar-go-escape-str expr))
     ((symbolp expr)
-     (if (and (null (get (xar-env-rmap env) (str expr)))
-              (xar-adt-zero-field-in-p expr env stbl))
-       (cat (xar-go-adt-vname (str expr) env stbl (xar-env-kw env)) "{}")
-       (xar-go-env-lookup (str expr) env stbl)))
+     (let ((raw (str expr)))
+       (cond
+         ((and (null (get (xar-env-rmap env) raw)) (xar-adt-zero-field-in-p expr env stbl))
+          (cat (xar-go-adt-vname raw env stbl (xar-env-kw env)) "{}"))
+         ((and (not (xar-fpx-shadowed-p raw env stbl)) (xar-fpx-builtin-p (string-downcase raw)))
+          (xar-fpx-val-name raw "go"))
+         (t (xar-go-env-lookup raw env stbl)))))
     ((vecp expr)
      (bind (cnt inner) (xar-peel-singleton-vec expr 0)
        (if (fx>= cnt 2)

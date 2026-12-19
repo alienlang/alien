@@ -2813,32 +2813,28 @@
     (xa-be-x64-emit (list 220 b 8))
     (xa-be-x64-emit (list 217 a b))))
 
-;; Regroup four signed-byte squares per output lane when `a == b`, unpacking each half once (saves 4 SSE2 ops).
-(def- xa-be-x64-sdot-i8-sq (a hi-a tmp st)
-  (->> st
-    (xa-be-x64-emit (list 152 hi-a a))
-    (xa-be-x64-emit (list 218 a a))
-    (xa-be-x64-emit (list 220 a 8))
-    (xa-be-x64-emit (list 217 a a))
-    (xa-be-x64-emit (list 219 hi-a hi-a))
-    (xa-be-x64-emit (list 220 hi-a 8))
-    (xa-be-x64-emit (list 217 hi-a hi-a))
-    (xa-be-x64-emit (list 152 tmp a))
-    (xa-be-x64-emit (list 221 tmp hi-a 136))
-    (xa-be-x64-emit (list 221 a hi-a 221))
-    (xa-be-x64-emit (list 154 a tmp))))
+;; Regroup low/high `pmaddwd` halves into lane-exact order, or `paddd` directly when only horizontal sum is observed.
+(def- xa-be-x64-sdot-i8-regroup (a b hi-a sum-only st)
+  (if sum-only (xa-be-x64-emit (list 154 a hi-a) st)
+    (->> st (xa-be-x64-emit (list 152 b a)) (xa-be-x64-emit (list 221 b hi-a 136))
+      (xa-be-x64-emit (list 221 a hi-a 221)) (xa-be-x64-emit (list 154 a b)))))
 
-;; Regroup four signed-byte products per output lane using two cross-register shuffles.
-(def- xa-be-x64-sdot-i8 (a b hi-a hi-b st)
-  (->> st
-    (xa-be-x64-emit (list 152 hi-a a))
-    (xa-be-x64-emit (list 152 hi-b b))
-    (xa-be-x64-sdot-i8-half 218 a b)
-    (xa-be-x64-sdot-i8-half 219 hi-a hi-b)
-    (xa-be-x64-emit (list 152 b a))
-    (xa-be-x64-emit (list 221 b hi-a 136))
-    (xa-be-x64-emit (list 221 a hi-a 221))
-    (xa-be-x64-emit (list 154 a b))))
+;; Regroup four signed-byte squares per output lane when `a == b`, unpacking each half once (saves 4 SSE2 ops).
+(def- xa-be-x64-sdot-i8-sq (a hi-a tmp sum-only st)
+  (xa-be-x64-sdot-i8-regroup a tmp hi-a sum-only
+    (->> st (xa-be-x64-emit (list 152 hi-a a)) (xa-be-x64-emit (list 218 a a))
+      (xa-be-x64-emit (list 220 a 8)) (xa-be-x64-emit (list 217 a a))
+      (xa-be-x64-emit (list 219 hi-a hi-a)) (xa-be-x64-emit (list 220 hi-a 8))
+      (xa-be-x64-emit (list 217 hi-a hi-a)))))
+
+;; Regroup four signed-byte products per output lane; reuses `bx` directly when `clobber-b`, else reloads `b` from `bx`.
+(def- xa-be-x64-sdot-i8 (a b hi-a hi-b bx clobber-b sum-only st)
+  (xa-be-x64-sdot-i8-regroup a b hi-a sum-only
+    (if (null hi-b)
+      (let ((s1 (->> st (xa-be-x64-emit (list 152 hi-a a)) (xa-be-x64-sdot-i8-half 218 a b))))
+        (xa-be-x64-sdot-i8-half 219 hi-a (if clobber-b bx b) (if clobber-b s1 (xa-be-x64-emit (list 152 b bx) s1))))
+      (->> st (xa-be-x64-emit (list 152 hi-a a)) (xa-be-x64-emit (list 152 hi-b b))
+        (xa-be-x64-sdot-i8-half 218 a b) (xa-be-x64-sdot-i8-half 219 hi-a hi-b)))))
 
 ;; Preserve the low 128 bits of borrowed registers; legacy SSE instructions preserve their high halves.
 (def- xa-be-x64-sdot-save (xs off store-p st)
@@ -2851,18 +2847,28 @@
 (def xa-be-x64-sdot-temp (avoid)
   (xa-be-x64-pick-temp-loop '(15 14 0 1 2 3 4 5 6 7 8 9 10 11 12 13) avoid))
 
-;; Bitmask of XMM/YMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
-(def- xa-be-x64-sdot-used-xmms (xm (i i64) (n i64) (mask i64))
+;; Bitmask of XMM/YMM/ZMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
+(def xa-be-x64-sdot-used-xmms (xm (i i64) (n i64) (mask i64))
   (cond ((not (vecp xm)) 65535)
         ((fx>= i n) mask)
         (t (let ((xl (vec-ref xm i)))
              (xa-be-x64-sdot-used-xmms xm (fx+ i 1) n
-               (if (and (pairp xl) (or (eq (car xl) 'xmm) (eq (car xl) 'ymm)))
+               (if (and (pairp xl) (or (eq (car xl) 'xmm) (eq (car xl) 'ymm) (eq (car xl) 'zmm)))
                  (fxor mask (fxshl 1 (cdr xl)))
                  mask))))))
 
+;; O(1) 16-bit bitmask of XMM/YMM/ZMM registers (`0..15`) used anywhere in frame `fr` via precomputed `fr[26]` bits.
+(def xa-be-x64-fr-used-xmms (fr)
+  (let ((fl (if (and (vecp fr) (fx> (vec-len fr) 26)) (vec-ref fr 26) nil)))
+    (cond
+      ((and (numberp fl) (not (fx= (fxand fl 16777216) 0)))
+       (fxor (fxand (fxshr fl 25) 255) (fxand (fxshr fl 8) 65280)))
+      ((numberp fl) 65535)
+      (t (let ((xm (if (and (vecp fr) (fx> (vec-len fr) 25)) (vec-ref fr 25) nil)))
+           (xa-be-x64-sdot-used-xmms xm 0 (if (vecp xm) (vec-len xm) 0) 0))))))
+
 ;; Pick an unused XMM temp outside `avoid` when `free15` holds, falling back to `xa-be-x64-sdot-temp`.
-(def- xa-be-x64-sdot-pick (pool avoid (used i64))
+(def xa-be-x64-sdot-pick (pool avoid (used i64))
   (cond ((null pool) (xa-be-x64-sdot-temp avoid))
         ((and (not (xa-be-x64-in-list-p (car pool) avoid))
               (or (fx= (car pool) 15) (fx= (fxand used (fxshl 1 (car pool))) 0)))
@@ -2876,38 +2882,105 @@
       (xa-be-x64-sdot-saves (cdr temps) free15 used
         (if (and free15 (or (fx= r 15) (fx= (fxand used (fxshl 1 r)) 0))) acc (cons r acc))))))
 
+;; True when `(vec i32 4)` vreg `vn` feeds solely a single-use chain of `v.sdot`/`v.add` ending in `(v.reduce add ...)`.
+(def- xa-be-x64-vsdot-sum-only-p (insts (i i64) (n i64) vn ucm (left i64))
+  (if (or (fx>= i n) (fx<= left 0) (not (equal (xa-be-x64-use-cnt ucm vn) 1))) nil
+    (let* ((ins (xa-air-v-inst-at insts i)) (as (xa-air-inst-args ins)) (vop (list 'var vn)))
+      (if (not (xa-be-x64-in-list-p vop as))
+        (xa-be-x64-vsdot-sum-only-p insts (fx+ i 1) n vn ucm (fx- left 1))
+        (let ((op (xa-r23-op ins)) (ds (xa-air-inst-dsts ins)))
+          (cond
+            ((and (equal op "v.reduce") (pairp as)
+                  (let* ((hr (eq (xa-air-v-op-tag (car as)) 'imm-sym))
+                         (rop (if hr (string-downcase (xa-air-v-op-arg1 (car as))) "add"))
+                         (rem (if hr (cdr as) as))
+                         (src (if (and (pairp rem) (eq (xa-air-v-op-tag (car rem)) 'imm-type)) (nth 1 rem) (car rem))))
+                    (and (equal rop "add") (equal src vop)))) t)
+            ((and (pairp ds) (null (cdr ds))
+                  (or (and (equal op "v.sdot") (fx= (xa-list-len as) 3) (equal (car as) vop)
+                           (not (equal (nth 1 as) vop)) (not (equal (nth 2 as) vop)))
+                      (and (equal op "v.add") (fx= (xa-list-len as) 2)
+                           (or (and (equal (nth 0 as) vop) (not (equal (nth 1 as) vop)))
+                               (and (equal (nth 1 as) vop) (not (equal (nth 0 as) vop)))))))
+             (xa-be-x64-vsdot-sum-only-p insts (fx+ i 1) n (xa-air-v-dst-name (car ds)) ucm (fx- left 1)))
+            (t nil)))))))
+
+;; True when `insts[j]` (searching back up to `left` ops) has single dst `vn`.
+(def- xa-be-x64-def-before-p (insts (j i64) vn (left i64))
+  (if (or (not (vecp insts)) (fx< j 0) (fx<= left 0)) nil
+    (let ((ds (xa-air-inst-dsts (vec-ref insts j))))
+      (if (and (pairp ds) (null (cdr ds)) (equal (xa-air-v-dst-name (car ds)) vn)) t
+        (xa-be-x64-def-before-p insts (fx- j 1) vn (fx- left 1))))))
+
+;; True when `op` is a single-use `(var vn)` defined in the same block before `insts[i]`.
+(def- xa-be-x64-local-dead-p (insts (i i64) op ucm)
+  (and (eq (xa-air-v-op-tag op) 'var) (equal (xa-be-x64-use-cnt ucm (xa-air-v-op-arg1 op)) 1)
+       (xa-be-x64-def-before-p insts (fx- i 1) (xa-air-v-op-arg1 op) 8)))
+
+;; Fuse single-use `(v.broadcast (vec i32 4) 0)` + `(v.sdot vz a b)` into zero-acc `v.sdot` (no `pxor`, no final `paddd`).
+(def xa-be-x64-try-vzero-sdot (insts (i i64) (n i64) ins0 ins1 air-fn ctx st)
+  (if (not (and (equal (xa-r23-op ins0) "v.broadcast") (equal (xa-r23-op ins1) "v.sdot"))) nil
+    (let* ((d0s (xa-air-inst-dsts ins0)) (d1s (xa-air-inst-dsts ins1))
+           (a0s (xa-air-inst-args ins0)) (a1s (xa-air-inst-args ins1)) (ucm (at ctx 8)))
+      (if (not (and (pairp d0s) (null (cdr d0s)) (pairp d1s) (null (cdr d1s))
+                    (fx= (xa-list-len a0s) 2) (equal (nth 1 a0s) '(imm-i 0))
+                    (fx= (xa-list-len a1s) 3) (equal (car a1s) (list 'var (xa-air-v-dst-name (car d0s))))
+                    (fx= (xa-be-x64-use-cnt ucm (xa-air-v-dst-name (car d0s))) 1))) nil
+        (let ((d1n (xa-air-v-dst-name (car d1s))) (j (fx+ i 1)))
+          (xa-be-x64-emit-vsdot-ex (xa-be-x64-vreg-loc d1n (at ctx 2) (at ctx 3) (at ctx 4))
+            (list nil (nth 1 a1s) (nth 2 a1s)) (xa-air-fn-valtbl air-fn) (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 1)
+            (xa-be-x64-vsdot-sum-only-p insts (fx+ i 2) n d1n ucm 16)
+            (xa-be-x64-local-dead-p insts j (nth 1 a1s) ucm) (xa-be-x64-local-dead-p insts j (nth 2 a1s) ucm) st))))))
+
+;; Lower a standalone `v.sdot` at `insts[i]` using sum-only lane elision when only its horizontal sum is observed.
+(def xa-be-x64-try-vsdot-sum (insts (i i64) (n i64) ins air-fn ctx st)
+  (let* ((ds (xa-air-inst-dsts ins)) (d0n (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
+         (ucm (at ctx 8)) (as (xa-air-inst-args ins)))
+    (if (or (null d0n) (not (xa-be-x64-vsdot-sum-only-p insts (fx+ i 1) n d0n ucm 16))) nil
+      (xa-be-x64-emit-vsdot-ex (xa-be-x64-vreg-loc d0n (at ctx 2) (at ctx 3) (at ctx 4))
+        as (xa-air-fn-valtbl air-fn) (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 1) t
+        (xa-be-x64-local-dead-p insts i (nth 1 as) ucm) (xa-be-x64-local-dead-p insts i (nth 2 as) ucm) st))))
+
 ;; Lower a signed dot without clobbering a live input, even when the destination aliases the accumulator.
-;; On SysV/Android (`xmm15` free, all XMMs caller-saved), picks unallocated XMM temps first to avoid stack spills.
 (def xa-be-x64-emit-vsdot (dst args valtbl lm vm fr dm st)
-  (let* ((acc (car args)) (a (nth 1 args)) (b (nth 2 args))
-         (i8-p (equal (nth 0 (xa-be-x64-vec-info (xa-air-v-op-type a valtbl))) "i8"))
-         (avoid (list (xa-be-x64-op-xmm-id dst) (xa-be-x64-v-op-xid acc lm vm fr)
-                  (xa-be-x64-v-op-xid a lm vm fr) (xa-be-x64-v-op-xid b lm vm fr)))
+  (xa-be-x64-emit-vsdot-ex dst args valtbl lm vm fr dm nil nil nil st))
+
+;; Core signed-dot lowering; `acc = nil` elides `pxor`+`paddd`, `sum-only` elides `shufps`, and dead local regs reuse in place.
+(def- xa-be-x64-emit-vsdot-ex (dst args valtbl lm vm fr dm sum-only dead-a0 dead-b0 st)
+  (let* ((acc (car args)) (a0 (nth 1 args)) (b0 (nth 2 args))
+         (i8-p (equal (nth 0 (xa-be-x64-vec-info (xa-air-v-op-type a0 valtbl))) "i8"))
+         (dx (xa-be-x64-op-xmm-id dst)) (acc-x (if (null acc) -1 (xa-be-x64-v-op-xid acc lm vm fr)))
+         (ax0 (xa-be-x64-v-op-xid a0 lm vm fr)) (bx0 (xa-be-x64-v-op-xid b0 lm vm fr))
+         (sw (and (null acc) (fx>= dx 0) (fx= dx bx0) (not (fx= dx ax0))))
+         (a (if sw b0 a0)) (b (if sw a0 b0)) (ax (if sw bx0 ax0)) (bx (if sw ax0 bx0))
+         (da (if sw dead-b0 dead-a0)) (db (if sw dead-a0 dead-b0))
+         (avoid (list dx acc-x ax bx)) (sq-p (and i8-p (equal a b)))
+         (dir-p (and (null acc) (fx>= dx 0) (or sq-p (not (fx= dx bx)))))
+         (reuse-a (and (not dir-p) (not sq-p) da (fx>= ax 0) (not (fx= ax acc-x)) (not (fx= ax bx)) (not (fx= ax dx))))
+         (skip-la (or reuse-a (and dir-p (fx= dx ax)))) (own-ra (or dir-p reuse-a))
+         (need-hb (and i8-p (not sq-p) (fx< bx 0)))
          (free15 (xa-be-x64-xmm-free-p fr 15))
-         (xm (at fr 25))
-         (used (if free15 (xa-be-x64-sdot-used-xmms xm 0 (if (vecp xm) (vec-len xm) 0) 0) 65535))
-         (pool '(15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0))
-         (sq-p (and i8-p (equal a b)))
-         (ra (xa-be-x64-sdot-pick pool avoid used))
+         (used (if free15 (xa-be-x64-fr-used-xmms fr) 65535))
+         (pool '(7 6 5 4 3 2 1 0 15 14 13 12 11 10 9 8))
+         (ra (cond (dir-p dx) (reuse-a ax) (t (xa-be-x64-sdot-pick pool avoid used))))
          (rb (xa-be-x64-sdot-pick pool (cons ra avoid) used))
          (ha (if i8-p (xa-be-x64-sdot-pick pool (cons rb (cons ra avoid)) used) nil))
-         (hb (if (and i8-p (not sq-p)) (xa-be-x64-sdot-pick pool (cons ha (cons rb (cons ra avoid))) used) nil))
-         (temps (cond (sq-p (list ra rb ha)) (i8-p (list ra rb ha hb)) (t (list ra rb))))
-         (saves (xa-be-x64-sdot-saves temps free15 used nil))
-         (nb (fx* (xa-list-len saves) 16))
+         (hb (if need-hb (xa-be-x64-sdot-pick pool (cons ha (cons rb (cons ra avoid))) used) nil))
+         (clob-b (and i8-p (not sq-p) (not need-hb) db (fx>= bx 0) (not (fx= bx acc-x))
+                      (not (fx= bx ax)) (not (fx= bx dx)) (not (fx= bx ra))))
+         (temps (cond ((and own-ra need-hb) (list rb ha hb)) ((and own-ra i8-p) (list rb ha)) (own-ra (list rb))
+                      (need-hb (list ra rb ha hb)) (i8-p (list ra rb ha)) (t (list ra rb))))
+         (saves (xa-be-x64-sdot-saves temps free15 used nil)) (nb (fx* (xa-list-len saves) 16))
          (s00 (if (fx> nb 0) (->> st (xa-be-x64-emit (list 12 4 nb)) (xa-be-x64-sdot-save saves 0 t)) st))
-         (s0 (if sq-p
-               (xa-be-x64-load-op-xmm a ra lm vm fr dm s00)
-               (->> s00
-                 (xa-be-x64-load-op-xmm a ra lm vm fr dm)
-                 (xa-be-x64-load-op-xmm b rb lm vm fr dm))))
-         (s1 (cond (sq-p (xa-be-x64-sdot-i8-sq ra ha rb s0))
-                   (i8-p (xa-be-x64-sdot-i8 ra rb ha hb s0))
+         (s0a (if skip-la s00 (xa-be-x64-load-op-xmm a ra lm vm fr dm s00)))
+         (s0 (if sq-p s0a (xa-be-x64-load-op-xmm b rb lm vm fr dm s0a)))
+         (s1 (cond (sq-p (xa-be-x64-sdot-i8-sq ra ha rb sum-only s0))
+                   (i8-p (xa-be-x64-sdot-i8 ra rb ha hb bx clob-b sum-only s0))
                    (t (xa-be-x64-emit (list 217 ra rb) s0))))
-         (s2 (->> s1
-               (xa-be-x64-load-op-xmm acc rb lm vm fr dm)
-               (xa-be-x64-emit (list 154 ra rb))
-               (xa-be-x64-store-xmm dst ra fr))))
+         (s2 (cond (dir-p s1) ((null acc) (xa-be-x64-store-xmm dst ra fr s1))
+               ((and (fx>= acc-x 0) (eq (car dst) 'xmm) (fx= (cdr dst) acc-x)) (xa-be-x64-emit (list 154 acc-x ra) s1))
+               ((fx>= acc-x 0) (->> s1 (xa-be-x64-emit (list 154 ra acc-x)) (xa-be-x64-store-xmm dst ra fr)))
+               (t (->> s1 (xa-be-x64-load-op-xmm acc rb lm vm fr dm) (xa-be-x64-emit (list 154 ra rb)) (xa-be-x64-store-xmm dst ra fr))))))
     (if (fx> nb 0) (->> s2 (xa-be-x64-sdot-save saves 0 nil) (xa-be-x64-emit (list 11 4 nb))) s2)))
 
 ;; Text of `(rt-air-v1 ...)` appended to an x86-64 MIR dump, or "" for dump-only mode without a linked image.

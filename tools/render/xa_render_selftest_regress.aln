@@ -584,7 +584,7 @@
            (if (not (fx= (car cr) 0))
              (progn (xar-safe-unlink (xar-path-join td "alien_mod.beam")) nil)
              (let ((rr (sys-exec (list erl "-noshell" "-pa" td "-eval"
-                                   (cat "io:format(\"~p~n\", [" eval-expr "]), halt(0).")) "")))
+                                   (cat "io:format(\"~0p~n\", [" eval-expr "]), halt(0).")) "")))
                (xar-safe-unlink (xar-path-join td "alien_mod.beam"))
                (and (fx= (car rr) 0) (equal (xar-trim (cadr rr)) want))))))))))
 
@@ -654,7 +654,7 @@
                 (xar-safe-unlink f12p)
                 (xar-safe-unlink f13g)
                 (xar-safe-unlink f16g)
-                (let* ((ok10r (xar-st-run-erl td "r10 erl huge f64" r10-erl "alien_mod:main()" "[al_inf,al_neg_inf,1]"))
+                (let* ((ok10r (xar-st-run-erl td "r10 erl huge f64" r10-erl "alien_mod:main()" "[{'$al_nf',pos_inf},{'$al_nf',neg_inf},1]"))
                 (ok13p (xar-st-run-py td "r13 py gbox" r13-py "print(main())" "9"))
                 (ok14p (xar-st-run-py td "r14 py f64div" r14-py "print(main())" "[inf, 7]"))
                 (nodeb (xar-which-cached "node" td))

@@ -73,6 +73,7 @@
 (xae-def-b xae-b-f64-floor "f64-floor" f64-floor f64num)
 (xae-def-b xae-b-f64-ceil "f64-ceil" f64-ceil f64num)
 (xae-def-b xae-b-f64-trunc "f64-trunc" f64-trunc f64num)
+(xae-def-b xae-b-f32-round "f32-round" f32-round f64num)
 (xae-def-b xae-b-f16-widen "f16-bits->f32" f16-bits->f32 int)
 (xae-def-b xae-b-f16-narrow "f32->f16-bits" f32->f16-bits f64num-f64)
 

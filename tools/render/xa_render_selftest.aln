@@ -1175,6 +1175,193 @@
                         (cat "txt=" (xar-st-m-tf txt-ok) " run=" (xar-st-m-tf run-ok) " py_err=" py-err " js_err=" js-err
                              " py=" py-det " js=" js-det "\n" py)))))))))))))
 
+;; Verify an imported `f32-round` binding shadows first-class and call-site builtin helpers across all 9 targets,
+;; and binds external `:only` imports to `m:f32_round(X)` and `fun m:f32_round/1` in Erlang.
+(def- xar-st-f32-shadow-ok ((td str) (src str)) -> bool (!io !fs !exec)
+  (let ((pres (xar-parse-lisp src)))
+    (if (null (car pres)) nil
+      (let ((forms (cdr pres)))
+        (xar-st-m-render forms ((py "py") (js "js") (ts "ts") (rs "rust") (cpp "cpp") (go "go") (sw "swift") (kt "kotlin") (erl "erl"))
+          (bind (erl-syn _erl-e) (xar-st-check-erl-str td erl)
+            (and erl-syn
+                 (not (xar-str-contains-p py "al_f32_round"))
+                 (not (xar-str-contains-p js "al_f32_round"))
+                 (not (xar-str-contains-p ts "al_f32_round"))
+                 (not (xar-str-contains-p rs "al_f32_round"))
+                 (not (xar-str-contains-p cpp "al_f32_round"))
+                 (not (xar-str-contains-p go "alF32Round"))
+                 (not (xar-str-contains-p sw "Double(Float("))
+                 (not (xar-str-contains-p kt ".toFloat().toDouble()"))
+                 (not (xar-str-contains-p erl "al_f32_round"))
+                 (xar-has-all erl "m:f32_round(X)" "fun m:f32_round/1" "m:f32_round(12.0, 3.0)" "use2(fun m:f32_round/2)")
+                 (not (xar-str-contains-p erl "(fun m:f32_round/1)(12.0, 3.0)"))
+                 (not (xar-str-contains-p erl "use2(fun m:f32_round/1)"))
+                 (not (xar-str-contains-p erl "'f32-round'"))
+                 (not (xar-str-contains-p erl "'F32-ROUND'"))
+                 (not (xar-str-contains-p erl "fun f32_round/1")))))))))
+
+;; Verify module-scoped external `:only` imports beat outer top-level defs in Erlang calls, `funcall`, and
+;; value references, while module-local defs/params/`let` win and local untyped `use2` never inherits top-level arities.
+(def- xar-st-erl-mod-import-shadow-ok ((td str)) -> bool (!io !fs !exec)
+  (let* ((src (cat
+                "(def f32-round ((x f64)) -> f64 (f64+ x 10.0))\n"
+                "(def use2 ((f (fn (f64 f64) f64))) -> f64 (funcall f 12.0 3.0))\n"
+                "(def top-call (x) (list (f32-round x) (funcall f32-round x) (use2 f32-round) f32-round))\n"
+                "(module client\n"
+                "  (import m :only (f32-round))\n"
+                "  (def g (x) (f32-round x))\n"
+                "  (def call2 () (funcall f32-round 12.0 3.0))\n"
+                "  (def call-use2 () -> f64 (use2 f32-round))\n"
+                "  (def bare () f32-round)\n"
+                "  (def via-param (f32-round) (list (f32-round 1.0) (funcall f32-round 2.0 3.0) (use2 f32-round) f32-round))\n"
+                "  (def via-let () (let ((f32-round (lambda (a b) (f64+ a b))))\n"
+                "                    (list (f32-round 1.0 2.0) (funcall f32-round 3.0 4.0) (use2 f32-round)))))\n"
+                "(module client-local\n"
+                "  (import m :only (f32-round))\n"
+                "  (def f32-round ((x f64)) -> f64 (f64+ x 1.0))\n"
+                "  (def use2 (f) (funcall f 1.0))\n"
+                "  (def local-all (x) (list (f32-round x) (funcall f32-round x) (use2 f32-round) f32-round)))\n"
+                "(module client-untyped\n"
+                "  (import m :only (f32-round))\n"
+                "  (def use2 (f) (funcall f 1.0))\n"
+                "  (def call-untyped () (use2 f32-round)))\n"))
+         (pres (xar-parse-lisp src)))
+    (if (null (car pres)) nil
+      (let ((erl (xar-st-m-r (cdr pres) "erl" nil)))
+        (bind (erl-syn _erl-e) (xar-st-check-erl-str td erl)
+          (and erl-syn
+               (not (xar-str-contains-p erl "al_f32_round"))
+               (xar-has-all erl
+                 "top_call(X) ->\n    [f32_round(X), (fun f32_round/1)(X), use2(fun f32_round/1), fun f32_round/1]."
+                 "client__g(X) ->\n    m:f32_round(X)."
+                 "client__call2() ->\n    m:f32_round(12.0, 3.0)."
+                 "client__call_use2() ->\n    use2(fun m:f32_round/2)."
+                 "client__bare() ->\n    fun m:f32_round/1."
+                 "client__via_param(F32Round) ->\n    [F32Round(1.0), F32Round(2.0, 3.0), use2(F32Round), F32Round]."
+                 "client__via_let() ->\n    F32Round = fun(A, B) -> (A + B) end,\n    [F32Round(1.0, 2.0), F32Round(3.0, 4.0), use2(F32Round)]."
+                 "client_local__local_all(X) ->"
+                 "client_local__f32_round(X),"
+                 "(fun client_local__f32_round/1)(X),"
+                 "client_local__use2(fun client_local__f32_round/1),"
+                 "fun client_local__f32_round/1"
+                 "client_untyped__call_untyped() ->\n    client_untyped__use2(fun m:f32_round/1).")
+               (not (xar-str-contains-p erl "client_untyped__use2(fun m:f32_round/2)"))))))))
+
+;; Verify Kotlin emits callable references (`M::f32Round`) for first-class imported module functions.
+(def- xar-st-kt-import-fn-ref-ok ((src str) (want str) (bad str)) -> bool
+  (let ((pres (xar-parse-lisp src)))
+    (if (null (car pres)) nil
+      (let ((kt (xar-st-m-r (cdr pres) "kotlin" nil)))
+        (and (xar-str-contains-p kt want)
+             (not (xar-str-contains-p kt bad))
+             (not (xar-str-contains-p kt ".toFloat().toDouble()")))))))
+
+;; Verify typed and untyped Kotlin `f32-round` emission and run under live `kotlinc`/`java` when present.
+(def- xar-st-f32-kt-exec-ok ((td str) (kt str)) -> bool (!io !fs !exec)
+  (let ((txt-ok (xar-has-all kt "x.toDouble().toFloat().toDouble()"
+                  "((x as Number).toDouble()).toFloat().toDouble()"
+                  "{ x: Any? -> ((x as Number).toDouble()).toFloat().toDouble() }"))
+        (ktb (xar-which-cached "kotlinc" td))
+        (java (xar-which-cached "java" td)))
+    (cond
+      ((not txt-ok) nil)
+      ((equal ktb "") (progn (xar-skip "kotlinc" "f32-round kotlin build+run" (cat td "/x")) t))
+      ((equal java "") (progn (xar-skip "java" "f32-round kotlin build+run" (cat td "/x")) t))
+      (t
+       (let* ((p (xar-path-join td "f32_round_kt.kt"))
+              (jar (xar-path-join td "f32_round_kt.jar"))
+              (tail (cat "\nfun main() { println(\"${r32(16777217.0) == 16777216.0}"
+                         "|${roundInput(16777217) == 16777216.0}|${roundInput(16777217L) == 16777216.0}"
+                         "|${viaR32() == 16777216.0}|${idemInf() == Double.POSITIVE_INFINITY}"
+                         "|${r32I64(9007199791611905L) == 9007199254740992.0}|${r32DblTrap1() == 9007199254740992.0}"
+                         "|${r32I64(576460786663161857L) == 5.764607523034235e17}|${r32DblTrap2() == 5.764607523034235e17}"
+                         "|${roundClosure(16777217) == 16777216.0}|${roundClosure(16777217.0) == 16777216.0}"
+                         "|${shadowUntyped(1.0) == 16777216.0}|${shadowNullable(1.0) == 16777216.0}\") }\n"))
+              (_w (write-file p (cat kt tail)))
+              (r (sys-exec (list ktb p "-include-runtime" "-d" jar) ""))
+              (run (if (fx= (car r) 0) (sys-exec (list java "-jar" jar) "") r)))
+         (xar-safe-unlink p)
+         (xar-safe-unlink jar)
+         (and (fx= (car run) 0)
+              (equal (xar-trim (cadr run)) "true|true|true|true|true|true|true|true|true|true|true|true|true")))))))
+
+;; Validate `f32-round` fixtures under strict `tsc`, live `kotlinc`, and live `erlc`/`erl`, plus import shadowing.
+(def- xar-st-f32-round-exec-check (td) (!io !fs !exec)
+  (let* ((src-ts (cat "(def r32 ((x f64)) -> f64 (f32-round x))\n"
+                      "(def round-input (x) (f32-round x))\n"
+                      "(def via ((f (fn (f64) f64)) (x f64)) -> f64 (funcall f x))\n"
+                      "(def via-r32 () -> f64 (via f32-round 16777217.0))\n"
+                      "(def idem-inf () -> f64 (f32-round (f32-round 1.0e300)))\n"))
+         (src-kt (cat src-ts
+                      "(def r32-i64 ((x i64)) -> f64 (f32-round x))\n"
+                      "(def r32-dbl-trap1 () -> f64 (f32-round 9007199791611905))\n"
+                      "(def r32-dbl-trap2 () -> f64 (f32-round 576460786663161857))\n"
+                      "(def round-closure (x) (funcall f32-round x))\n"
+                      "(def shadow-untyped ((x f64)) -> f64 (let (((f (fn (any) f64)) (lambda (x) (f32-round x)))) (funcall f 16777217)))\n"
+                      "(def shadow-nullable ((x f64)) -> f64 (funcall (lambda ((x (or f64 nil))) (f32-round x)) 16777217.0))\n"))
+         (src-erl (cat src-ts
+                       "(def eq-inf-f64 () (f64= (f32-round 1.0e300) 1.0e309))\n"
+                       "(def eq-inf-val () (equal (f32-round 1.0e300) 1.0e309))\n"
+                       "(def eq-sym () (equal (f32-round 1.0e300) (quote al_inf)))\n"
+                       "(def idem-lit () (f64= (f32-round 1.0e309) 1.0e309))\n"
+                       "(def is-f64-inf () (f64p (f32-round 1.0e300)))\n"
+                       "(def is-f64-lit () (f64p 1.0e309))\n"
+                       "(def is-f64-sym () (f64p (quote al_inf)))\n"))
+         (p-ts (xar-parse-lisp src-ts))
+         (p-kt (xar-parse-lisp src-kt))
+         (p-erl (xar-parse-lisp src-erl))
+         (sh1 (xar-st-f32-shadow-ok td
+                (cat "(import m :only (|F32-ROUND|))\n"
+                     "(def via ((f (fn (f64) f64)) (x f64)) -> f64 (funcall f x))\n"
+                     "(def use2 ((f (fn (f64 f64) f64))) -> f64 (funcall f 12.0 3.0))\n"
+                     "(def f () |F32-ROUND|)\n(def g (x) (|F32-ROUND| x))\n"
+                     "(def run (x) (via |F32-ROUND| x))\n"
+                     "(def call2 () (funcall |F32-ROUND| 12.0 3.0))\n"
+                     "(def call-use2 () -> f64 (use2 |F32-ROUND|))\n")))
+         (sh2 (xar-st-f32-shadow-ok td
+                (cat "(import m :only (f32-round))\n"
+                     "(def via ((f (fn (f64) f64)) (x f64)) -> f64 (funcall f x))\n"
+                     "(def use2 ((f (fn (f64 f64) f64))) -> f64 (funcall f 12.0 3.0))\n"
+                     "(def f () f32-round)\n(def g (x) (f32-round x))\n"
+                     "(def run (x) (via f32-round x))\n"
+                     "(def call2 () (funcall f32-round 12.0 3.0))\n"
+                     "(def call-use2 () -> f64 (use2 f32-round))\n")))
+         (sh3 (xar-st-erl-mod-import-shadow-ok td))
+         (kt1 (xar-st-kt-import-fn-ref-ok
+                (cat "(module m (export f32-round) (def f32-round ((x f64)) -> f64 (f64+ x 10.0)))\n"
+                     "(import m :only (f32-round))\n"
+                     "(def via ((f (fn (f64) f64)) (x f64)) -> f64 (funcall f x))\n"
+                     "(def run-first () -> f64 (via f32-round 16777217.0))\n")
+                "M::f32Round" "M.f32Round"))
+         (kt2 (xar-st-kt-import-fn-ref-ok
+                (cat "(module m (export f32-round) (def f32-round ((x f64)) -> f64 (f64+ x 10.0)))\n"
+                     "(import m :only (|F32-ROUND|))\n"
+                     "(def via ((f (fn (f64) f64)) (x f64)) -> f64 (funcall f x))\n"
+                     "(def run-first () -> f64 (via |F32-ROUND| 16777217.0))\n")
+                "M::f32Round" "M.f32Round")))
+    (if (or (null (car p-ts)) (null (car p-kt)) (null (car p-erl)))
+      (values nil nil nil)
+      (let ((ts (xar-st-m-r (cdr p-ts) "ts" nil))
+            (kt (xar-st-m-r (cdr p-kt) "kotlin" nil))
+            (erl (xar-st-m-r (cdr p-erl) "erl" nil))
+            (tscb (xar-which-cached "tsc" td))
+            (ts-f (xar-path-join td "f32_only.ts")))
+        (write-file ts-f ts)
+        (bind (ts-syn _ts-e) (xar-validate-ts ts-f)
+          (let ((tsc-ok (if (equal tscb "")
+                          (progn (xar-skip "tsc" "f32-round tsc --noEmit --strict" ts-f) t)
+                          (fx= (car (sys-exec (list tscb "--noEmit" "--strict" "--target" "ES2022" "--module" "ES2022" ts-f) "")) 0)))
+                (ts-clean (not (xar-str-contains-p ts "f64p(")))
+                (kt-ok (xar-st-f32-kt-exec-ok td kt))
+                (erl-ok1 (xar-st-run-erl td "f32-round erlang infinities" erl
+                           "{alien_mod:round_input(10),alien_mod:via_r32(),alien_mod:round_input(1.0e300),alien_mod:idem_inf() =:= {'$al_nf',pos_inf},alien_mod:round_input(-1.0e300) =:= {'$al_nf',neg_inf}}"
+                           "{10.0,16777216.0,{'$al_nf',pos_inf},true,true}"))
+                (erl-ok2 (xar-st-run-erl td "f32-round erlang eq and f64p" erl
+                           "{alien_mod:eq_inf_f64(),alien_mod:eq_inf_val(),alien_mod:eq_sym(),alien_mod:idem_lit(),alien_mod:is_f64_inf(),alien_mod:is_f64_lit(),alien_mod:is_f64_sym(),try alien_mod:round_input(al_inf) of _ -> bad catch error:function_clause -> ok end}"
+                           "{true,true,false,true,true,true,false,ok}")))
+            (xar-safe-unlink ts-f)
+            (values (and ts-syn ts-clean tsc-ok) (and erl-ok1 erl-ok2) (and sh1 sh2 sh3 kt1 kt2 kt-ok))))))))
+
 ;; Exercise each float builtin in every supported renderer, and run the double-rounding traps on Node and Python.
 (def- xar-st-fpx-check (td) (!io !fs !exec)
   (xar-with-parsed "float-builtins" forms
@@ -1183,47 +1370,80 @@
       "(def rfl ((x f64)) -> f64 (f64-floor x))\n"
       "(def rcl ((x f64)) -> f64 (f64-ceil x))\n"
       "(def rtr ((x f64)) -> f64 (f64-trunc x))\n"
+      "(def r32 ((x f64)) -> f64 (f32-round x))\n"
+      "(def round-it (x) (f32-round x))\n"
+      "(def via (f x) (funcall f x))\n"
+      "(def via-r32 () (via f32-round 16777217.0))\n"
       "(def widen-half ((h i64)) -> f64 (f16-bits->f32 h))\n"
       "(def narrow-half ((x f64)) -> i64 (f32->f16-bits x))\n"
       "(def negative-zero-bits () -> i64 (f32->f16-bits -0.0))\n")
     (xar-st-m-render forms ((py "py") (ts "ts") (js "js") (rs "rust") (cpp "cpp") (go "go") (sw "swift") (kt "kotlin") (erl "erl"))
       (let* ((txt-ok (and (xar-has-all py "from math import fma" "return al_round_f32(s)" "struct.pack('>e', x)"
-                            "def al_f64_floor(x):" "def al_f64_ceil(x):" "def al_f64_trunc(x):")
+                            "def al_f64_floor(x):" "def al_f64_ceil(x):" "def al_f64_trunc(x):"
+                            "def al_f32_round(x):" "via(al_f32_round, 16777217.0)")
                          (xar-has-all ts "function al_soft_fma(a: number" "Math.fround" "h: bigint" "return 0x7e00n"
-                            "Math.floor(x)" "Math.ceil(x)" "Math.trunc(x)")
+                            "Math.floor(x)" "Math.ceil(x)" "Math.trunc(x)"
+                            "function al_f32_round(x: unknown): number" "via(al_f32_round, 16777217.0)")
                          (xar-has-all rs "f64::mul_add" "f32::mul_add" "f64::from_bits" "(x as f32).to_bits()"
-                            "f64::floor(x)" "f64::ceil(x)" "f64::trunc(x)")
+                            "f64::floor(x)" "f64::ceil(x)" "f64::trunc(x)"
+                            "fn al_f32_round(x: f64)" "via(al_f32_round, 16777217.0)")
                          (xar-has-all cpp "#include <bit>" "#include <cmath>" "std::fma(static_cast<float>(a)"
-                            "std::floor(x)" "std::ceil(x)" "std::trunc(x)")
+                            "std::floor(x)" "std::ceil(x)" "std::trunc(x)"
+                            "inline double al_f32_round(double x)" "via(al_f32_round, 16777217.0)")
                          (xar-has-all go "import alMath \"math\"" "alMath.FMA" "alMath.Nextafter" "alMath.Float32bits"
-                           "alF16Narrow(alNegZero())" "alMath.Floor(x)" "alMath.Ceil(x)" "alMath.Trunc(x)")
-                         (xar-has-all sw "x.rounded(.down)" "x.rounded(.up)" "x.rounded(.towardZero)")
-                         (xar-has-all kt "kotlin.math.floor(x)" "kotlin.math.ceil(x)" "kotlin.math.truncate(x)")
-                         (xar-has-all erl "math:floor(X)" "math:ceil(X)" "al_f64_trunc(X)")))
+                           "alF16Narrow(alNegZero())" "alMath.Floor(x)" "alMath.Ceil(x)" "alMath.Trunc(x)"
+                           "func alF32Round(x float64)" "via(alF32Round, 16777217.0)")
+                         (xar-has-all sw "x.rounded(.down)" "x.rounded(.up)" "x.rounded(.towardZero)"
+                            "Double(Float(x))" "{ Double(Float($0)) }")
+                         (xar-has-all kt "kotlin.math.floor(x)" "kotlin.math.ceil(x)" "kotlin.math.truncate(x)"
+                            "x.toDouble().toFloat().toDouble()" "((x as Number).toDouble()).toFloat().toDouble()"
+                            "{ x: Any? -> ((x as Number).toDouble()).toFloat().toDouble() }")
+                         (xar-has-all erl "math:floor(X)" "math:ceil(X)" "al_f64_trunc(X)"
+                            "al_f32_round({'$al_nf', Kind} = X)" "{'$al_nf', pos_inf}" "{'$al_nf', neg_inf}"
+                            "al_f32_round(X) when is_number(X) ->" "fun al_f32_round/1")
+                         (not (xar-str-contains-p erl "al_f32_round(al_inf)"))
+                         (not (xar-str-contains-p erl "al_f32_round(al_neg_inf)"))
+                         (not (xar-str-contains-p erl "al_f32_round(al_nan)"))))
              (nodeb (xar-which-cached "node" td))
-             (pyb (xar-which-cached "python3" td)))
-        (bind (js-ok js-det)
-          (xar-exec-expect "node" nodeb (list nodeb "-")
-            (cat js "\nconsole.log(dfma(1 + 2**-27, 1 - 2**-27, -1) === -(2**-54)\n"
-              "  && sfma(1 + 2**-12, 1 + 2**-12, 2**-80) === 1 + 2**-11 + 2**-23\n"
-              "  && Object.is(widenHalf(0x18000n), -0) && narrowHalf(NaN) === 0x7e00n\n"
-              "  && narrowHalf(1 + 2**-11 + 2**-30) === 0x3c00n);\n")
-            "true" "float-builtins node execution" (xar-path-join td "fpx.js"))
-          (bind (py-ok py-det)
-            (xar-exec-expect "python3" pyb (list pyb "-")
-              (cat py "\nimport math\nassert sfma(1 + 2**-12, 1 + 2**-12, 2**-80) == 1 + 2**-11 + 2**-23\n"
-                "assert math.copysign(1, widen_half(0x18000)) == -1\n"
-                "assert narrow_half(math.nan) == 0x7e00 and narrow_half(1 + 2**-11 + 2**-30) == 0x3c00\n"
-                "print('ok')\n")
-              "ok" "float-builtins python execution" (xar-path-join td "fpx.py"))
-            (let* ((py-fma (if (equal pyb "") ""
-                            (let ((probe (sys-exec (list pyb "-c" "from math import fma") "")))
-                              (if (fx= (car probe) 0) pyb ""))))
-                   (dfma-ok (xar-exec-expect-ok "Python 3.13+ with math.fma" py-fma (list py-fma "-")
-                              (cat py "\nassert dfma(1 + 2**-27, 1 - 2**-27, -1) == -2**-54\nprint('ok')\n")
-                              "ok" "float-builtins Python f64-fma execution" (xar-path-join td "fpx-f64.py"))))
-              (xar-st-report "float-builtins" (and txt-ok js-ok py-ok dfma-ok)
-                (cat "mappings=" (xar-st-m-tf txt-ok) "; Python=" py-det "; Node=" js-det)))))))))
+             (pyb (xar-which-cached "python3" td))
+             (ts-f (xar-path-join td "fpx.ts")))
+        (write-file ts-f ts)
+        (bind (ts-syn _ts-syn-e) (xar-validate-ts ts-f)
+          (xar-safe-unlink ts-f)
+          (bind (tsc-ok erl-ok sh-ok) (xar-st-f32-round-exec-check td)
+            (bind (js-ok js-det)
+              (xar-exec-expect "node" nodeb (list nodeb "-")
+                (cat js "\nfunction throwsType(fn) { try { fn(); return false; } catch (e) { return e instanceof TypeError; } }\n"
+                  "console.log(dfma(1 + 2**-27, 1 - 2**-27, -1) === -(2**-54)\n"
+                  "  && sfma(1 + 2**-12, 1 + 2**-12, 2**-80) === 1 + 2**-11 + 2**-23\n"
+                  "  && Object.is(widenHalf(0x18000n), -0) && narrowHalf(NaN) === 0x7e00n\n"
+                  "  && narrowHalf(1 + 2**-11 + 2**-30) === 0x3c00n\n"
+                  "  && roundIt(10n) === 10 && roundIt(10) === 10 && viaR32() === 16777216\n"
+                  "  && roundIt(1e300) === Infinity && roundIt(-1e300) === -Infinity\n"
+                  "  && throwsType(() => roundIt('1.25')) && throwsType(() => roundIt(true)));\n")
+                "true" "float-builtins node execution" (xar-path-join td "fpx.js"))
+              (bind (py-ok py-det)
+                (xar-exec-expect "python3" pyb (list pyb "-")
+                  (cat py "\nimport math\nassert sfma(1 + 2**-12, 1 + 2**-12, 2**-80) == 1 + 2**-11 + 2**-23\n"
+                    "assert math.copysign(1, widen_half(0x18000)) == -1\n"
+                    "assert narrow_half(math.nan) == 0x7e00 and narrow_half(1 + 2**-11 + 2**-30) == 0x3c00\n"
+                    "assert round_it(10) == 10.0 and via_r32() == 16777216.0\n"
+                    "assert round_it(1e300) == math.inf and round_it(-1e300) == -math.inf\n"
+                    "assert round_it(10**400) == math.inf and round_it(-(10**400)) == -math.inf\n"
+                    "for bad in ('1.25', True, None):\n"
+                    "    try:\n        round_it(bad); raise AssertionError(bad)\n"
+                    "    except TypeError:\n        pass\n"
+                    "print('ok')\n")
+                  "ok" "float-builtins python execution" (xar-path-join td "fpx.py"))
+                (let* ((py-fma (if (equal pyb "") ""
+                                (let ((probe (sys-exec (list pyb "-c" "from math import fma") "")))
+                                  (if (fx= (car probe) 0) pyb ""))))
+                       (dfma-ok (xar-exec-expect-ok "Python 3.13+ with math.fma" py-fma (list py-fma "-")
+                                  (cat py "\nassert dfma(1 + 2**-27, 1 - 2**-27, -1) == -2**-54\nprint('ok')\n")
+                                  "ok" "float-builtins Python f64-fma execution" (xar-path-join td "fpx-f64.py"))))
+                  (xar-st-report "float-builtins" (and txt-ok ts-syn tsc-ok erl-ok sh-ok js-ok py-ok dfma-ok)
+                    (cat "mappings=" (xar-st-m-tf txt-ok) "; TS=" (xar-st-m-tf (and ts-syn tsc-ok))
+                      "; Erl=" (xar-st-m-tf erl-ok) "; Shadow=" (xar-st-m-tf sh-ok) "; Python=" py-det "; Node=" js-det)))))))))))
 
 ;; JS/TS integers are BigInt: exact beyond 2^53, floored `/` and `mod` on negatives, 61-bit fx wrap,
 ;; and mixing an integer with an f64 is an error as in Alien.  Executes the rendered JS with node (SKIP when absent).
