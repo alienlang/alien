@@ -4,7 +4,34 @@
 (module sql_util
   (export decl-affinity cmp-aff remove-slot sort-slots str-pos agg-code scalar-spec list-min lower-all
           index-compatible ordinal nulls-first values-names zero-list count-sets aff-decl integer-type-p
-          int-pos iota drop-table-indexes)
+          int-pos iota drop-table-indexes list-len-gt str-cmp and3 not3)
+
+  ;; Three-valued AND of two truth codes (0 false, 1 true, 2 NULL).
+  (def and3 ((a i64) (b i64)) -> i64
+    (cond
+      ((or (fx= a 0) (fx= b 0)) 0)
+      ((and (fx= a 1) (fx= b 1)) 1)
+      (t 2)))
+
+  ;; Three-valued NOT of a truth code (0 false, 1 true, 2 NULL).
+  (def not3 ((a i64)) -> i64
+    (if (fx= a 2) 2 (fx- 1 a)))
+
+  ;; True when list xs has strictly more than k elements in O(min(len, k)) time.
+  (def (list-len-gt a) ((xs (list a)) (k i64)) -> bool
+    (cond ((null xs) nil) ((fx<= k 0) t) (t (list-len-gt (cdr xs) (fx- k 1)))))
+
+  ;; Bytewise comparison of two strings (BINARY collation): -1, 0 or 1.
+  (def str-cmp ((a str) (b str)) -> i64
+    (let ((na (len a)) (nb (len b)))
+      (str-cmp-loop a b 0 (if (fx< na nb) na nb) na nb)))
+
+  ;; Compares bytes from i, then lengths.
+  (def- str-cmp-loop ((a str) (b str) (i i64) (m i64) (na i64) (nb i64)) -> i64
+    (if (fx>= i m)
+      (cond ((fx< na nb) -1) ((fx> na nb) 1) (t 0))
+      (let ((x (byte a i)) (y (byte b i)))
+        (cond ((fx< x y) -1) ((fx> x y) 1) (t (str-cmp-loop a b (fx+ i 1) m na nb))))))
 
   ;; True when s contains needle (ASCII case-insensitive needle given in lowercase).
   (def- has-ci ((s str) (needle str)) -> bool

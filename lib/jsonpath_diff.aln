@@ -4,7 +4,8 @@
 
 (module jsonpath_diff
   (export keys-in? vec-range big-fixnum? Intern intern-key intern-str intern-big fresh-id
-          IdT IdLeaf IdArr IdObj idt-id DV DArr DObj DScalar DOp DAdd DRemove DReplace DMove diff-values)
+          IdT IdLeaf IdArr IdObj idt-id DV DArr DObj DScalar DOp DAdd DRemove DReplace DMove diff-values
+          KHint make-khint khint-klen khint-keys khint-kids intern-key-ids fmt-arr-key fmt-obj-key)
   (import result :as res)
   (import common_util :as _cu)
   (import jsonpath_lex :as lex)
@@ -490,4 +491,24 @@
        (match (funcall view x)
          ((DArr _) (match (funcall view y) ((DArr _) t) (_ nil)))
          ((DObj _) (match (funcall view y) ((DObj _) t) (_ nil)))
-         (_ nil))))))
+         (_ nil)))))
+
+  ;; Cached sorted object keys and their interned ids shared across same-shaped array elements during jpatch-diff.
+  (struct KHint (klen i64) (keys (list str)) (kids (list i64)))
+
+  ;; Interns keys ks into tab, returning their ids in order.
+  (def- intern-key-ids ((ks (list str)) (tab Intern) (acc (list i64))) -> (values (list i64) Intern)
+    (if (null ks) (values (reverse acc) tab)
+      (bind ((kid i64) (t1 Intern)) (intern-str (car ks) tab)
+        (intern-key-ids (cdr ks) t1 (cons kid acc)))))
+
+  ;; Formats forward child ids into "[id0,id1,..." for array hash-consing.
+  (def- fmt-arr-key ((ids (list i64)) (sb !strbuf)) -> str
+    (if (null ids) (strbuf-to-str sb)
+      (fmt-arr-key (cdr ids) (strbuf-push-byte! (strbuf-push-i64! sb (car ids)) 44))))
+
+  ;; Formats forward (kid . vid) pairs into "{kid0:vid0,..." for object hash-consing.
+  (def- fmt-obj-key ((ps (list (pair i64 i64))) (sb !strbuf)) -> str
+    (if (null ps) (strbuf-to-str sb)
+      (let ((p (car ps)))
+        (fmt-obj-key (cdr ps) (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! sb (car p)) 58) (cdr p)) 44))))))

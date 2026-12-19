@@ -3,7 +3,8 @@
 
 (module sql_eval_ops
   (export take-n drop-list vcat-vec vtake-vec true-const-cond-p eval-hoist-maybe eval-hoist-specs
-          eval-sort-rows eval-sort-rows-limit eval-dedupe eval-sort-keys group-lists eval-compound)
+          eval-sort-rows eval-sort-rows-limit eval-dedupe eval-sort-keys group-lists eval-compound make-scan-pred
+          copy-row-vec distinct-vals count-nonnull)
   (import sql_bind)
   (import sql_util)
 
@@ -11,9 +12,9 @@
   (def- (vlist-pre v) ((a (vec v)) (i i64) (acc (list v))) -> (list v)
     (if (fx< i 0) acc (vlist-pre a (fx- i 1) (cons (at a i) acc))))
 
-  ;; Concatenation of two vectors, avoiding list allocation for common widths.
+  ;; Concatenation of two vectors, avoiding list allocation for common widths (uses inline vec-len).
   (def (vcat-vec v) ((a (vec v)) (b (vec v))) -> (vec v)
-    (let ((la (len a)) (lb (len b)))
+    (let ((la (vec-len a)) (lb (vec-len b)))
       (cond
         ((fx= la 0) b)
         ((fx= lb 0) a)
@@ -24,12 +25,78 @@
               (at b 0) (at b 1) (at b 2) (at b 3)))
         (t (apply vec (vlist-pre a (fx- la 1) (vlist-pre b (fx- lb 1) nil)))))))
 
+  ;; Copies src row into a fresh affine !vec for O(C + K) in-place UPDATE column assignments.
+  (def (copy-row-vec v) ((src (vec v)) (i i64) (n i64) (dst (!vec v))) -> (!vec v)
+    (if (fx>= i n) dst (copy-row-vec src (fx+ i 1) n (vec-set dst i (at src i)))))
+
+  ;; Non-NULL values with duplicates removed (first occurrences, in order).
+  (def (distinct-vals v) ((vs (list v)) (null-p (fn (v) bool)) (vkey (fn (v) v)) (seen (map v bool)) (acc (list v))) -> (list v)
+    (cond
+      ((null vs) (reverse acc))
+      ((funcall null-p (car vs)) (distinct-vals (cdr vs) null-p vkey seen acc))
+      ((has seen (funcall vkey (car vs))) (distinct-vals (cdr vs) null-p vkey seen acc))
+      (t (distinct-vals (cdr vs) null-p vkey (put seen (funcall vkey (car vs)) t) (cons (car vs) acc)))))
+
+  ;; Number of non-NULL values.
+  (def (count-nonnull v) ((vs (list v)) (null-p (fn (v) bool)) (n i64)) -> i64
+    (cond
+      ((null vs) n)
+      ((funcall null-p (car vs)) (count-nonnull (cdr vs) null-p n))
+      (t (count-nonnull (cdr vs) null-p (fx+ n 1)))))
+
   ;; First n values of a vector (zero-copy when n >= len).
   (def (vtake-vec v) ((a (vec v)) (n i64)) -> (vec v)
     (cond
       ((fx>= n (len a)) a)
       ((fx<= n 0) (vec))
       (t (apply vec (vlist-pre a (fx- n 1) nil)))))
+
+  ;; Specializes common single-column text =, !=, and OR-of-= predicates to avoid per-row AST dispatch during scans.
+  (def (make-scan-pred v) ((fconds (list (BExpr v))) (text-of (fn (v) (? str))) (null-p (fn (v) bool))
+                           (cmp-slow (fn (i64 v v i64) bool)) (fallback (fn ((vec v)) bool))) -> (fn ((vec v)) bool)
+    (if (and (pairp fconds) (null (cdr fconds)))
+      (match (car fconds)
+        ((BCmp op a b aff)
+         (if (or (fx= op 7) (fx= op 8))
+           (match a
+             ((BCol dp c _af)
+              (if (fx= dp 0)
+                (match b
+                  ((BConst cv)
+                   (let ((tgt (funcall text-of cv)))
+                     (if tgt
+                       (lambda ((r (vec v))) -> bool
+                         (let* ((vl (at r c)) (s (funcall text-of vl)))
+                           (cond
+                             (s (if (fx= op 7) (equal s tgt) (not (equal s tgt))))
+                             ((funcall null-p vl) nil)
+                             (t (funcall cmp-slow op vl cv aff)))))
+                       fallback)))
+                  (_ fallback))
+                fallback))
+             (_ fallback))
+           fallback))
+        ((BOr l r0)
+         (match l
+           ((BCmp op1 (BCol dp1 c1 _a1) (BConst cv1) af1)
+            (let ((t1 (if (and (fx= op1 7) (fx= dp1 0)) (funcall text-of cv1) nil)))
+              (if t1
+                (match r0
+                  ((BCmp op2 (BCol dp2 c2 _a2) (BConst cv2) af2)
+                   (let ((t2 (if (and (fx= op2 7) (fx= dp2 0) (fx= c1 c2)) (funcall text-of cv2) nil)))
+                     (if t2
+                       (lambda ((r (vec v))) -> bool
+                         (let* ((vl (at r c1)) (s (funcall text-of vl)))
+                           (cond
+                             (s (or (equal s t1) (equal s t2)))
+                             ((funcall null-p vl) nil)
+                             (t (or (funcall cmp-slow 7 vl cv1 af1) (funcall cmp-slow 7 vl cv2 af2))))))
+                       fallback)))
+                  (_ fallback))
+                fallback)))
+           (_ fallback)))
+        (_ fallback))
+      fallback))
 
   ;; True when a bound expression has no column references at any depth and no subqueries.
   (def (true-const-cond-p v) ((e (BExpr v))) -> bool

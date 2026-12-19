@@ -389,18 +389,17 @@
     (case n
       ((1) 10.0) ((2) 100.0) ((3) 1000.0) ((4) 10000.0) ((5) 100000.0) (else 1000000.0)))
 
-  ;; Rounds non-negative r to n decimal places (n >= 1): uses Clinger's exact IEEE-754 fast path away from halfway
-  ;; ties (accounting for fmt-fixed's 3e-16 printf correction and scaling ulp) and falls back to fmt-fixed otherwise.
+  ;; Rounds non-negative r to n decimal places (n >= 1): uses Clinger's exact IEEE-754 fast path away from the tiny
+  ;; 1e-14*s rounding boundary around fmt-fixed's x + 3e-16*x + 0.5e-n rule, falling back to fmt-fixed otherwise.
   (def round-fixed-f64 ((r f64) (n i64)) -> f64
-    (if (and (fx>= n 1) (fx<= n 6) (f64< r 1.0e9))
+    (if (and (fx>= n 1) (fx<= n 6) (f64< r 1.0e7))
       (let* ((sc (pow10-f64 n))
              (s (f64* r sc))
              (k (f64->int s))
-             (d (f64- (f64- s (f64 k)) 0.5))
-             (eps (f64+ 1.0e-5 (f64* s 5.0e-16))))
+             (d (f64- (f64- s (f64 k)) 0.5)))
         (cond
-          ((f64> d eps) (f64/ (f64 (fx+ k 1)) sc))
-          ((f64< d (f64- 0.0 eps)) (f64/ (f64 k) sc))
+          ((f64> d (f64- 0.0 (f64* s 1.5e-16))) (f64/ (f64 (fx+ k 1)) sc))
+          ((f64< d (f64- 0.0 (f64+ 1.0e-12 (f64* s 1.0e-14)))) (f64/ (f64 k) sc))
           (t (f64 (fmt-fixed r n)))))
       (f64 (fmt-fixed r n))))
 
