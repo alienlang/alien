@@ -570,14 +570,24 @@
       (list fn-lbl-map (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0)
             (xa-air-build-data-map-loop (xa-air-mod-data hmod) (map)) lmod))))
 
-;; Route rt_gc_entry's call from stock rt_gc_run to ACR's pooled rt_acr_gc_run (fails closed if missing).
-(def- xa-acr-c-gc-run-gate-x64 (ir seen acc)
+;; Route rt_gc_entry's call from stock rt_gc_run to ACR's pooled rt_acr_gc_run, and when `need-ih` is truthy
+;; (ELF binaries with `_start`), set native main's TC+123000 = 1 right before `rt_w1s_init_heap` so MADV_HUGEPAGE never
+;; splits main's nursery/old-gen VMAs at +2 MiB (which would cause linear-send mremap(MREMAP_DONTUNMAP) to fail with
+;; EFAULT before the first self/spawn). Fails closed if any required call site is missing.
+(def- xa-acr-c-gc-run-gate-x64 (ir need-ih seen-gc seen-ih acc)
   (cond
     ((null ir)
-     (if seen (reverse acc) (error "acr-compile: rt_gc_entry call to rt_gc_run missing")))
+     (cond
+       ((not seen-gc) (error "acr-compile: rt_gc_entry call to rt_gc_run missing"))
+       ((and need-ih (not seen-ih)) (error "acr-compile: _start call to rt_w1s_init_heap missing"))
+       (t (reverse acc))))
     ((or (equal (car ir) (list 9 "rt_gc_run")) (equal (car ir) (list "call" "rt_gc_run")))
-     (xa-acr-c-gc-run-gate-x64 (cdr ir) t (cons (list (car (car ir)) "rt_acr_gc_run") acc)))
-    (t (xa-acr-c-gc-run-gate-x64 (cdr ir) seen (cons (car ir) acc)))))
+     (xa-acr-c-gc-run-gate-x64 (cdr ir) need-ih t seen-ih (cons (list (car (car ir)) "rt_acr_gc_run") acc)))
+    ((and need-ih (or (equal (car ir) (list 9 "rt_w1s_init_heap")) (equal (car ir) (list "call" "rt_w1s_init_heap"))))
+     ;; `xa-asm` prepends onto reversed `acc` in execution order (`mov r11d, 1` -> `mov gs:[123000], r11` -> `call`).
+     (xa-acr-c-gc-run-gate-x64 (cdr ir) need-ih seen-gc t
+       (cons (car ir) (xa-asm acc (mov-ri 11 1) (mov-gsr 123000 11)))))
+    (t (xa-acr-c-gc-run-gate-x64 (cdr ir) need-ih seen-gc seen-ih (cons (car ir) acc)))))
 
 ;; Link the shaken stock runtime for an x86-64 ACR ELF, routing rt_gc_entry to ACR's pooled rt_acr_gc_run.
 (def- xa-acr-c-stage2-rt (u-refs cmod0b bclo-refs0)
@@ -592,7 +602,7 @@
                   (xa-air-m4b-trampoline-ir-mask
                     (fxor (if cli-main-p 146431 146430)
                           (fxand (xa-air-m4b-tramp-mask-from-kept cli-main-p (nth 4 raw) u-refs bclo-refs0) 32768)))
-                  nil nil))
+                  t nil nil nil))
          (sst1a (xa-stream-add-ir tramp 4194304 (xa-stream-new (xa-elf-code-off) nil)))
          (stubs (xa-air-m4b-nonjit-stubs-ir (nth 4 raw)))
          (sst1 (if (null stubs) sst1a (xa-stream-add-ir stubs 4194304 sst1a)))
@@ -1469,7 +1479,7 @@
                   (t1 (xa-air-m4b-tramp-try-unwind-ir-td-ext t0 t (or lib-p has-ffi) otel-p))
                   (t2 (xa-air-m4b-tramp-par-sb-ir-td t1 t t))
                   (t3 (xa-acr-x64-shani-tramp-ir t2 rt-mod opt-fns user-lfuncs))
-                  (tramp-ir (xa-acr-x64-append-hw-leaves (xa-append-fast (xa-acr-c-gc-run-gate-x64 (reverse t3) nil nil) (cdr pswap)) rt-mod))
+                  (tramp-ir (xa-acr-x64-append-hw-leaves (xa-append-fast (xa-acr-c-gc-run-gate-x64 (reverse t3) nil nil nil nil) (cdr pswap)) rt-mod))
                   (exp-ir (xa-obj-x64-use-err-h htake-p (xa-be-x64-emit-export-c-tramps-td exps pfx td1 fn-lbl-map lib-p user-lfuncs u-irs)))
                   (cb-ir (xa-obj-x64-use-err-h htake-p (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) td1 fn-lbl-map)))
                   (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
