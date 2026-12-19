@@ -203,7 +203,7 @@
                         (if (= (at pub 0) 0)
                           (progn (print (cat "[PASS] emit_swift (" app-name "): wrote " out-path)) 0)
                           (progn (print-err (at pub 2)) 1)))))
-                  (match (np/emit-swift-project app-name swift-src (equal mode "eject") headless release)
+                  (match (np/emit-swift-project-ex app-name swift-src (equal mode "eject") headless release (not (null direct-sw)))
                     ((np/ProjErr c m)
                      (progn (print-err (cat "emit_swift manifest error (" (str c) "): " m)) 1))
                     ((np/ProjOk files)
