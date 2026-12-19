@@ -1523,28 +1523,95 @@
                       (t (xa-be-a64-leaf-tag-args params 0 chk)))))
     (xa-rev-prepend entry (xa-append-fast (vec-ref cl 1) (xa-cl2 'lbl slow (cdr general))))))
 
-;; Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (<= 6 args) or framed packer for 7/8 (64B), 9 (80B), 11/12 (96B).
-(def- xa-be-a64-leaf-zc-fast-body (c-sym rt-zc-sym nparams)
-  (if (fx<= nparams 6) (list (list 'lbl (xa-be-leaf-fast-lbl c-sym)) (list 'b rt-zc-sym))
-    (let* ((fsz (cond ((or (fx= nparams 7) (fx= nparams 8)) 64) ((fx= nparams 9) 80) (t 96)))
+;; Emit AArch64 load of C parameter `pk` into `x9` (preserving all C argument registers `x0..x7`).
+(def- xa-be-a64-leaf-zc-ld-param (pk acc)
+  (if (fx< pk 8) (cons (list 'mov-rr 9 pk) acc) (cons (list 'ldr-x 9 29 (fx+ 16 (fx* (fx- pk 8) 8))) acc)))
+
+;; Emit AArch64 pre-call checks (`'fix` and `'cmp-imm`), returning `(cons rev-ir err-vals)`.
+(def- xa-be-a64-leaf-zc-checks (chks c-sym acc errs)
+  (if (null chks) (cons (reverse acc) errs)
+    (let* ((c (car chks)) (tag (nth 0 c))
+           (ev (if (eq tag 'fix) (nth 3 c) (nth 4 c)))
+           (elbl (xa-be-leaf-zc-err-lbl c-sym ev))
+           (errs1 (if (member ev errs) errs (cons ev errs)))
+           (a1 (if (eq tag 'fix)
+                 (let ((a0 (xa-be-a64-leaf-zc-ld-param (nth 1 c) acc)))
+                   (if (nth 2 c)
+                     (xa-rev-prepend (list '(ubfm 10 9 60 63) (list 'cbnz 10 elbl)) a0)
+                     (xa-rev-prepend (list '(sbfm 10 9 0 60) '(cmp-r 9 10) (list 'bcond "ne" elbl)) a0)))
+                 (let* ((a0 (xa-be-a64-leaf-zc-ld-param (nth 2 c) acc))
+                        (ncc (cond ((equal (nth 1 c) "l.eq") "ne") ((equal (nth 1 c) "l.ne") "eq")
+                                   ((equal (nth 1 c) "l.lt") "ge") ((equal (nth 1 c) "l.le") "gt")
+                                   ((equal (nth 1 c) "l.gt") "le") (t "lt"))))
+                   (xa-rev-prepend (list '(cmp-r 9 10) (list 'bcond ncc elbl))
+                     (xa-be-a64-emit-imm64-onto 10 (nth 3 c) a0))))))
+      (xa-be-a64-leaf-zc-checks (cdr chks) c-sym a1 errs1))))
+
+;; Emit AArch64 error-return tail blocks for unique error values `errs`.
+(def- xa-be-a64-leaf-zc-err-tails (errs c-sym l-done acc)
+  (if (null errs) (reverse acc)
+    (let* ((ev (car errs)) (elbl (xa-be-leaf-zc-err-lbl c-sym ev)))
+      (xa-be-a64-leaf-zc-err-tails (cdr errs) c-sym l-done
+        (cons (list 'b l-done) (xa-be-a64-emit-imm64-onto 0 ev (cons (list 'lbl elbl) acc)))))))
+
+;; Emit AArch64 stores packing `specs` into `[sp + 8*j]` for `j = 0..rt-n-1` (conflict-free via `x9`).
+(def- xa-be-a64-leaf-zc-pack-specs (specs j acc)
+  (if (null specs) (reverse acc)
+    (let* ((sp (car specs)) (off (fx* j 8)))
+      (xa-be-a64-leaf-zc-pack-specs (cdr specs) (fx+ j 1)
+        (cond
+          ((eq (car sp) 'imm) (cons (list 'str-x 9 31 off) (xa-be-a64-emit-imm64-onto 9 (cdr sp) acc)))
+          ((fx< (cdr sp) 8) (cons (list 'str-x (cdr sp) 31 off) acc))
+          (t (cons (list 'str-x 9 31 off) (cons (list 'ldr-x 9 29 (fx+ 16 (fx* (fx- (cdr sp) 8) 8))) acc))))))))
+
+;; Emit AArch64 loads from `[sp + 8*j]` into `x0..x{rt-n-1}` for `j = 0..rt-n-1`.
+(def- xa-be-a64-leaf-zc-load-regs (j rt-n acc)
+  (if (fx>= j rt-n) (reverse acc)
+    (xa-be-a64-leaf-zc-load-regs (fx+ j 1) rt-n (cons (list 'ldr-x j 31 (fx* j 8)) acc))))
+
+;; Build AArch64 `xa_lf_fast_<c-sym>` MIR: tail branch (identity <= 6 args) or framed guarded/packer body.
+(def- xa-be-a64-leaf-zc-fast-body (c-sym slow rt-zc-sym rt-n specs checks epi nparams)
+  (if (and (null checks) (eq epi 'ret) (fx<= rt-n 6) (fx= nparams rt-n) (xa-be-leaf-zc-id-specs-p specs 0))
+    (list (list 'lbl (xa-be-leaf-fast-lbl c-sym)) (list 'b rt-zc-sym))
+    (let* ((psz (cond ((fx<= rt-n 6) 48) ((or (fx= rt-n 7) (fx= rt-n 8)) 64) ((fx= rt-n 9) 80) (t 96)))
+           (cw-p (and (pairp epi) (eq (nth 0 epi) 'chk-write)))
+           (fsz (if cw-p (fx+ psz 16) psz))
            (d (xa-be-leaf-mk-desc "aarch64" "aapcs64" t nil nil fsz nil))
-           (pack (cond
-                   ((fx= nparams 7) '((stp-off 0 1 31 0) (stp-off 2 3 31 2) (stp-off 4 5 31 4) (str-x 6 31 48)))
-                   ((fx= nparams 8) '((stp-off 0 1 31 0) (stp-off 2 3 31 2) (stp-off 4 5 31 4) (stp-off 6 7 31 6)))
-                   ((fx= nparams 9) '((stp-off 0 1 31 0) (stp-off 2 3 31 2) (stp-off 4 5 31 4) (stp-off 6 7 31 6) (ldr-x 9 29 16) (str-x 9 31 64)))
-                   ((fx= nparams 11) '((stp-off 0 1 31 0) (stp-off 2 3 31 2) (stp-off 4 5 31 4) (stp-off 6 7 31 6)
-                                       (ldp-off 9 10 29 2) (ldr-x 11 29 32) (stp-off 9 10 31 8) (stp-off 11 31 31 10)))
-                   (t '((stp-off 0 1 31 0) (stp-off 2 3 31 2) (stp-off 4 5 31 4) (stp-off 6 7 31 6)
-                        (ldp-off 9 10 29 2) (ldp-off 11 12 29 4) (stp-off 9 10 31 8) (stp-off 11 12 31 10))))))
-      (xa-cl2 'lbl (xa-be-leaf-fast-lbl c-sym) (xa-append-fast (xa-be-a64-leaf-prologue d)
-          (xa-append-fast pack (xa-append-fast (list '(mov-rr 0 31) (list 'bl rt-zc-sym)) (xa-be-a64-leaf-epilogue d '(ret)))))))))
+           (l-done (cat ".Lzc_dn_" c-sym)) (l-bail (cat ".Lzc_bl_" c-sym))
+           (cr (xa-be-a64-leaf-zc-checks checks c-sym nil nil))
+           (olp-pk (if cw-p (nth 2 epi) -1))
+           (need-bail (and cw-p (fx>= olp-pk 0) (not (nth 3 epi))))
+           (errs (if (and cw-p (not (member (nth 4 epi) (cdr cr)))) (cons (nth 4 epi) (cdr cr)) (cdr cr)))
+           (bail-chk (if (not need-bail) nil
+                       (reverse (xa-rev-prepend (list '(ubfm 10 9 60 63) (list 'cbnz 10 l-bail))
+                                  (xa-be-a64-leaf-zc-ld-param olp-pk nil)))))
+           (sv-epi (if (not cw-p) nil
+                     (xa-append-fast (reverse (cons (list 'str-x 9 31 psz) (xa-be-a64-leaf-zc-ld-param (nth 1 epi) nil)))
+                       (if (fx>= olp-pk 0) (reverse (cons (list 'str-x 9 31 (fx+ psz 8)) (xa-be-a64-leaf-zc-ld-param olp-pk nil))) nil))))
+           (pack (xa-be-a64-leaf-zc-pack-specs specs 0 nil))
+           (call-seq (if (fx<= rt-n 6)
+                       (xa-append-fast (xa-be-a64-leaf-zc-load-regs 0 rt-n nil) (list (list 'bl rt-zc-sym)))
+                       (list '(mov-rr 0 31) (list 'bl rt-zc-sym))))
+           (post (if (not cw-p) nil
+                   (let ((elbl (xa-be-leaf-zc-err-lbl c-sym (nth 4 epi))))
+                     (xa-append-fast (list (list 'ldr-x 10 31 psz) '(cmp-r 0 10) (list 'bcond "ne" elbl))
+                       (if (fx>= olp-pk 0) (list (list 'ldr-x 10 31 (fx+ psz 8)) (list 'cbz 10 l-done) '(str-x 0 10 0)) nil)))))
+           (done-seq (xa-append-fast (if (or (pairp errs) cw-p) (list (list 'lbl l-done)) nil) (xa-be-a64-leaf-epilogue d '(ret))))
+           (err-seq (xa-be-a64-leaf-zc-err-tails errs c-sym l-done nil))
+           (bail-seq (if (not need-bail) nil (cons (list 'lbl l-bail) (xa-be-a64-leaf-epilogue d (list 'b slow))))))
+      (xa-cl2 'lbl (xa-be-leaf-fast-lbl c-sym)
+        (xa-append-fast (xa-be-a64-leaf-prologue d)
+          (xa-append-fast (car cr) (xa-append-fast bail-chk (xa-append-fast sv-epi
+            (xa-append-fast pack (xa-append-fast call-seq (xa-append-fast post
+              (xa-append-fast done-seq (xa-append-fast err-seq bail-seq)))))))))))))
 
 ;; Emit 3-symbol TC-free AArch64 leaf trampoline (Linux/Android/Apple) for zero-copy crypto export `d`, or keep `general`.
 (def- xa-be-a64-leaf-zc-tramp-try (d flbl idx general)
   (let ((m (xa-be-leaf-zc-crypto-match d flbl idx)))
     (if (null m) general
       (let* ((c-sym (xa-ffi-exp-c-sym d)) (slow (xa-be-leaf-slow-lbl c-sym))
-             (fast (xa-be-a64-leaf-zc-fast-body c-sym (car m) (cdr m))))
+             (fast (xa-be-a64-leaf-zc-fast-body c-sym slow (nth 0 m) (nth 1 m) (nth 2 m) (nth 3 m) (nth 4 m)
+                     (xa-list-len (xa-ffi-exp-params d)))))
         (xa-rev-prepend (xa-be-a64-leaf-entry-guards c-sym slow)
           (xa-append-fast fast (xa-cl2 'lbl slow (cdr general))))))))
 

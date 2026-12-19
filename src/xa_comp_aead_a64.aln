@@ -557,8 +557,8 @@
         (xa-a64-c4 'add-i 31 31 192)
         (xa-a64-c4 'movz 0 0 0) (xa-a64-c1 'ret)))))
 
-;; Emit `rt_aead_aes{128,256}_ecb_hw(x0 = ctx {key, in, out, cache_ptr, cache_mode}) -> 0` for `nr` = 10 or 14.
-;; cache_mode: 0 uncached, 1 populate+enc, 2 frameless 16B HIT, 3 init-only, 6 frameless 5B QUIC HP mask HIT.
+;; Emit `rt_aead_aes{128,256}_ecb_hw(x0 = ctx {key, in, out, cache_ptr, cache_mode}) -> 0|u64` for `nr` = 10 or 14.
+;; cache_mode: 0 uncached, 1 populate+enc, 2 frameless 16B HIT, 3 init-only, 6 frameless 5B HP HIT, 7 frameless 8B word HIT in x0.
 (def- xa-a64ae-ecb-nr-ir (lbl nr p)
   (let* ((fsz (if (= nr 14) 240 176))
          (vlist (if (= nr 14)
@@ -567,19 +567,23 @@
          (glist (if (= nr 14) '(1 2 3 4 5 6 7 8 9 14) '(1 2 3 4 9 14)))
          (a0 (->> (list (list 'lbl lbl))
                (xa-a64-c4 'ldr-x 12 0 32) (xa-a64-c3 'cmp-i 12 2) (xa-a64-c3 'bcond "eq" (cat p "_hit"))
-               (xa-a64-c3 'cmp-i 12 6) (xa-a64-c3 'bcond "ne" (cat p "_slow"))
+               (xa-a64-c3 'cmp-i 12 6) (xa-a64-c3 'bcond "eq" (cat p "_hit"))
+               (xa-a64-c3 'cmp-i 12 7) (xa-a64-c3 'bcond "ne" (cat p "_slow"))
                (xa-a64-c2 'lbl (cat p "_hit"))
                (xa-a64-c4 'ldr-x 11 0 24) (xa-a64-c4 'ldr-x 13 0 8) (xa-a64-c4 'ldr-q 0 13 0)))
          (a1 (->> (xa-a64ae-zero-vregs
                     (->> (xa-a64ae-enc1 (xa-a64ae-load-keys-base a0 11 64 0 nr) 0 nr)
                       (xa-a64-c4 'ldr-x 13 0 16) (xa-a64-c3 'cmp-i 12 6) (xa-a64-c3 'bcond "eq" (cat p "_hp5"))
-                      (xa-a64-c4 'str-q 0 13 0) (xa-a64-c2 'b (cat p "_hret"))
+                      (xa-a64-c3 'cmp-i 12 7) (xa-a64-c3 'bcond "eq" (cat p "_w64"))
+                      (xa-a64-c4 'str-q 0 13 0) (xa-a64-c4 'movz 0 0 0) (xa-a64-c2 'b (cat p "_hret"))
                       (xa-a64-c2 'lbl (cat p "_hp5"))
                       (xa-a64-c4 'v-umov-d 14 0 0) (xa-a64-c4 'str-w 14 13 0)
                       (xa-a64-c5 'ubfm 14 14 32 39) (xa-a64-c4 'str-b 14 13 4)
-                      (xa-a64-c4 'movz 14 0 0) (xa-a64-c2 'lbl (cat p "_hret")))
+                      (xa-a64-c4 'movz 14 0 0) (xa-a64-c4 'movz 0 0 0) (xa-a64-c2 'b (cat p "_hret"))
+                      (xa-a64-c2 'lbl (cat p "_w64"))
+                      (xa-a64-c4 'v-umov-d 0 0 0) (xa-a64-c2 'lbl (cat p "_hret")))
                     vlist)
-               (xa-a64-c4 'movz 0 0 0) (xa-a64-c1 'ret)
+               (xa-a64-c1 'ret)
                (xa-a64-c2 'lbl (cat p "_slow"))
                (xa-a64-c4 'sub-i 31 31 fsz) (xa-a64-c4 'ldr-x 11 0 0)))
          (a2 (->> (xa-a64ae-expand a1 nr)
@@ -597,10 +601,10 @@
         (xa-a64ae-zero-gprs glist)
         (xa-a64-c4 'add-i 31 31 fsz) (xa-a64-c4 'movz 0 0 0) (xa-a64-c1 'ret)))))
 
-;; Emit `rt_aead_aes128_ecb_hw(x0 = ctx)` (10 rounds, cache_mode 0/1/2/3).
+;; Emit `rt_aead_aes128_ecb_hw(x0 = ctx)` (10 rounds, cache_mode 0/1/2/3/6/7).
 (def- xa-a64ae-ecb-ir (lbl) (xa-a64ae-ecb-nr-ir lbl 10 ".La_e128"))
 
-;; Emit `rt_aead_aes256_ecb_hw(x0 = ctx)` (14 rounds, cache_mode 0/1/2/3).
+;; Emit `rt_aead_aes256_ecb_hw(x0 = ctx)` (14 rounds, cache_mode 0/1/2/3/6/7).
 (def- xa-a64ae-ecb256-ir (lbl) (xa-a64ae-ecb-nr-ir lbl 14 ".La_e256"))
 
 ;; Little-endian 32-bit word of the bytes of `s` at `off..off+3`, zero past the end.

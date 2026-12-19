@@ -568,15 +568,15 @@
   op 0(bswap32(load i32 st 0)))(store i32 op 4(bswap32(load i32 st 4)))(store i32 op 8(bswap32(load i32 st 8
   )))(store i32 op 12(bswap32(load i32 st 12)))(store i32 op 16(bswap32(load i32 st 16)))(store i32 op 20(
   bswap32(load i32 st 20)))(store i32 op 24(bswap32(load i32 st 24)))(store i32 op 28(bswap32(load i32 st 28
-  ))))($x9(base(ptr->i64 scratch)wi 0)(while(< wi 96)($x48(+ base wi)0 0)($x23 wi 8)))(fence)))")
+  ))))($x9(base(ptr->i64 scratch)wi 0)(while(< wi 96)($x48(+ base wi)0 0)($x23 wi 8)))(fence rel)))")
     (parse-s "rt_b_sha256" ((s val)) (val) nil
       "(routine\"rt_b_sha256\"((s val))->(val)(let((ws i64(val->i64 s)))(if(!=(and ws 7)2)(progn(call-void
   \"rt_err_not_str\")(ret(nil))))(if(==(tc-load sandbox)2)($x9(slen0($x6(- ws 2)8))(call-void
-  \"rt_w1d_sb_charge\"(+ 1(shr slen0 6)))))($x8(hp0(hp-get)lim(hl-get)nxt(+ hp0 56))(if(and(==(tc-load
-  arena-depth)0)(u>= nxt hp0)(u<= nxt lim))(progn(hp-set nxt)(let*((op ptr(i64->ptr hp0))($x2 os(- ws 2)slen
-  ($x6 os 8)))($x3 op 0 14352 8 32 48 0)(call-void\"rt_sha256_raw\"(+ os 16)slen(+ hp0 16))(ret(i64->val(or
-  hp0 2))))))(let*((out val(call\"rt_str_alloc\"32))($x2 os(-(val->i64 s)2)slen($x6 os 8)oo(-(val->i64 out)2
-  )))(call-void\"rt_sha256_raw\"(+ os 16)slen(+ oo 16))(ret out)))))")))
+  \"rt_w1d_sb_charge\"(+ 1(shr slen0 6)))))($x8(hp0(hp-get)lim(hl-get)nxt(+ hp0 56))(if(and(u>= nxt hp0)(u<=
+  nxt lim))(progn(hp-set nxt)(let*((op ptr(i64->ptr hp0))($x2 os(- ws 2)slen($x6 os 8)))($x3 op 0 14352 8 32
+  48 0)(call-void\"rt_sha256_raw\"(+ os 16)slen(+ hp0 16))(ret(i64->val(or hp0 2))))))(let*((out val(call
+  \"rt_str_alloc\"32))($x2 os(-(val->i64 s)2)slen($x6 os 8)oo(-(val->i64 out)2)))(call-void\"rt_sha256_raw\"(
+  + os 16)slen(+ oo 16))(ret out)))))")))
 
 ;; Piece 1 of the oversized `rt_hmac_sha256_raw` routine form: consecutive child forms of one
 ;; nested list, verbatim, spliced back in order by xa-air-rt-w1d-hmac-sha256-raw-form.
@@ -659,7 +659,7 @@
       (store i32 op 28 (bswap32 (load i32 scratch 28))))
     (let ((base i64 (ptr->i64 scratch)) (wi i64 0))
       (while (< wi 288) (store-rel i64 (i64->ptr (+ base wi)) 0 0) (set! wi (+ wi 8))))
-    (fence)))
+    (fence rel)))
 
 ;; Rebuilds the oversized `rt_hmac_sha256_raw` routine form from inline quoted heads and same-shard
 ;; pieces so no helper exceeds the function size cap; the result is `equal` to the original.
@@ -682,8 +682,7 @@
       "(routine\"rt_b_hmac_sha256\"((key val)(msg val))val($x9(wk(val->i64 key)wm(val->i64 msg))(if(or(!=(
   and wk 7)2)(!=(and wm 7)2))(progn(call-void\"rt_err_not_str\")(ret(nil))))(if(==(tc-load sandbox)2)($x8(
   klen0($x6(- wk 2)8)mlen0($x6(- wm 2)8)kcost(if(> klen0 64)klen0 0))(call-void\"rt_w1d_sb_charge\"(+ 2(shr(
-  + kcost mlen0)6)))))($x8(hp0(hp-get)lim(hl-get)nxt(+ hp0 56))(if(and(==(tc-load arena-depth)0)(u>= nxt hp0
-  )(u<= nxt lim))(progn(hp-set nxt)(let*((op ptr(i64->ptr hp0))($x2 ok(- wk 2)klen($x6 ok 8)om(- wm 2)mlen(
+  + kcost mlen0)6)))))($x8(hp0(hp-get)lim(hl-get)nxt(+ hp0 56))(if(and(u>= nxt hp0)(u<= nxt lim))(progn(hp-set nxt)(let*((op ptr(i64->ptr hp0))($x2 ok(- wk 2)klen($x6 ok 8)om(- wm 2)mlen(
   $x6 om 8)))($x3 op 0 14352 8 32 48 0)(call-void\"rt_hmac_sha256_raw\"(+ ok 16)klen(+ om 16)mlen(+ hp0 16))
   (ret(i64->val(or hp0 2))))))(let*((out val(call\"rt_str_alloc\"32))($x2 ok(-(val->i64 key)2)klen($x6 ok 8)
   om(-(val->i64 msg)2)mlen($x6 om 8)oo(-(val->i64 out)2)))(call-void\"rt_hmac_sha256_raw\"(+ ok 16)klen(+ om

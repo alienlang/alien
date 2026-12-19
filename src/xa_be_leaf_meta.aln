@@ -273,3 +273,366 @@
         (cons (cat "\n  (" (str (xa-obj-tr-off r)) " " (str (xa-obj-tr-kind r)) " " (str (xa-obj-tr-skind r)) " "
                 (xa-obj-leaf-mf-q (xa-obj-lbl-name (xa-obj-tr-sname r))) " " (str (xa-obj-tr-addend r)) ")")
               acc)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; Target-independent zero-copy crypto C-ABI forwarder & guarded-export matcher (`rt_ffi_zc_*` -> `rt_zc_*`)
+;; ---------------------------------------------------------------------------------------------------------------
+
+;; Map boxed `!ffi` zero-copy crypto runtime label `rtn` to `(rt-zc-sym . rt-n)`, or nil.
+(def- xa-be-leaf-zc-rt-info (rtn)
+  (if (or (not (stringp rtn)) (fx< (len rtn) 16) (not (string-eq-at rtn 0 "rt_ffi_zc_")))
+    nil
+    (let* ((stem (sub rtn 10 (len rtn)))
+           (c (xa-kv-code stem
+                " sha256:4 hmac_sha256:6 hmac_sha256_trunc:6 aes128_ecb_block:6 aes256_ecb_block:6 chacha20_hp_mask:6 chacha20_block:7 chacha20_xor:9 hkdf_sha256_extract:6 hkdf_sha256_expand:6 hkdf_sha256_expand_label:8 aes128_gcm_seal:< aes128_gcm_open:< aes128_gcm_open_noclobb:< aes256_gcm_seal:< aes256_gcm_open:< aes256_gcm_open_noclobb:< chacha20_poly1305_seal:< chacha20_poly1305_open:< chacha20_poly1305_open_noclobb:< aes128_gcm_ctx_seal:; aes128_gcm_ctx_open:; aes128_gcm_ctx_open_noclobb:; aes256_gcm_ctx_seal:; aes256_gcm_ctx_open:; aes256_gcm_ctx_open_noclobb:; aes128_ecb_ctx_init:3 aes128_ecb_ctx_encrypt_block:5 aes128_ecb_ctx_hp_mask:5 aes128_ecb_ctx_wipe:1 aes256_ecb_ctx_init:3 aes256_ecb_ctx_encrypt_block:5 aes256_ecb_ctx_hp_mask:5 aes256_ecb_ctx_wipe:1 aes128_gcm_ctx_init:3 aes128_gcm_ctx_wipe:1 aes256_gcm_ctx_init:3 aes256_gcm_ctx_wipe:1 "))
+           (n (fx- c 48)))
+      (cond
+        ((fx= c 0) nil)
+        ((or (fx= n 11) (fx= n 12)) (cons (cat "rt_zc_" stem "_ctx") n))
+        ((or (fx= n 1) (fx= n 3) (fx= n 5)) (cons (cat "rt_zc_" stem) n))
+        (t (cons (cat "rt_zc_" stem "_raw") n))))))
+
+;; True when argument slot `j` of an `rt-n`-argument `rt_zc_*` call expects a pointer (`c-ptr`) rather than `i64`.
+(def- xa-be-leaf-zc-slot-ptr-p (rt-n j)
+  (cond
+    ((or (fx= rt-n 7) (fx= rt-n 9))
+     (or (fx= j 0) (and (fx>= j 3) (fx= (fxand (fx- j 3) 1) 0))))
+    ((fx= (fxand rt-n 1) 1)
+     (or (fx= j 0) (fx= (fxand (fx- j 1) 1) 0)))
+    (t (fx= (fxand j 1) 0))))
+
+;; Build `idx -> fty` map when every C parameter in `params` has type `"c-ptr"` or `"i64"`, else nil.
+(def- xa-be-leaf-zc-ptypes (params i acc)
+  (if (null params) acc
+    (let ((fty (xa-be-x64-param-fty (car params))))
+      (if (or (equal fty "c-ptr") (equal fty "i64"))
+        (xa-be-leaf-zc-ptypes (cdr params) (fx+ i 1) (put acc i fty))
+        nil))))
+
+;; Build name -> block map for AIR-L function blocks `blks` from index `i` to `nb`.
+(def- xa-be-leaf-zc-blk-map (blks i nb acc)
+  (if (fx>= i nb) acc
+    (let ((b (xa-air-v-blk-at blks i))) (xa-be-leaf-zc-blk-map blks (fx+ i 1) nb (put acc (str (xa-air-blk-name b)) b)))))
+
+;; Extract SSA variable name from AIR operand `o` (resolved through `alias`), or nil.
+(def- xa-be-leaf-zc-var (o alias)
+  (if (and (pairp o) (eq (xa-air-v-op-tag o) 'var))
+    (let* ((nm (str (xa-air-v-op-arg1 o))) (hit (get alias nm))) (if (null hit) nm hit))
+    nil))
+
+;; Extract integer immediate from an AIR operand, or nil.
+(def- xa-be-leaf-zc-immi (o) (if (and (pairp o) (eq (xa-air-v-op-tag o) 'imm-i) (numberp (xa-air-v-op-arg1 o))) (xa-air-v-op-arg1 o) nil))
+;; Extract zero-argument block-reference name from an AIR terminator target, or nil.
+(def- xa-be-leaf-zc-bref (r) (if (and (pairp r) (eq (car r) 'blk-ref) (null (nth 2 r))) (str (nth 1 r)) nil))
+;; Extract single destination variable name from an AIR instruction, or nil.
+(def- xa-be-leaf-zc-dst1 (ins) (let ((ds (xa-air-inst-dsts ins))) (if (and (pairp ds) (null (cdr ds))) (str (xa-air-v-param-name (car ds))) nil)))
+
+;; Match `cargs` against `rt-n` slots, allowing reordered/repeated `c-ptr`/`i64` C params and integer constants (`h.const (i k)`).
+(def- xa-be-leaf-zc-match-args (cargs j rt-n pidx ptypes alias consts acc)
+  (cond
+    ((null cargs) (if (fx= j rt-n) (reverse acc) nil))
+    ((fx>= j rt-n) nil)
+    (t (let* ((a (car cargs)) (ptr-p (xa-be-leaf-zc-slot-ptr-p rt-n j))
+              (vn (xa-be-leaf-zc-var a alias))
+              (pk (if (null vn) nil (get pidx vn)))
+              (cn (if (and (null pk) (not (null vn))) (get consts vn) nil)))
+         (cond
+           ((and (not (null pk)) (equal (get ptypes pk) (if ptr-p "c-ptr" "i64")))
+            (xa-be-leaf-zc-match-args (cdr cargs) (fx+ j 1) rt-n pidx ptypes alias consts (cons (cons 'param pk) acc)))
+           ((and (not (null cn)) (or (not ptr-p) (= cn 0)))
+            (xa-be-leaf-zc-match-args (cdr cargs) (fx+ j 1) rt-n pidx ptypes alias consts (cons (cons 'imm cn) acc)))
+           (t nil))))))
+
+;; True when `specs` is the identity parameter mapping `(('param . 0) ('param . 1) ...)`.
+(def xa-be-leaf-zc-id-specs-p (specs j)
+  (cond
+    ((null specs) t)
+    ((and (eq (car (car specs)) 'param) (fx= (cdr (car specs)) j)) (xa-be-leaf-zc-id-specs-p (cdr specs) (fx+ j 1)))
+    (t nil)))
+
+;; Consume leading pure alias (`h.refine`/`l.copy`) and integer constant (`h.const (i k)`) instructions; returns `(vec next-i alias consts)`.
+(def- xa-be-leaf-zc-skip-alias (insts i n alias consts)
+  (if (fx>= i n) (vec i alias consts)
+    (let* ((ins (xa-air-v-inst-at insts i)) (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins))
+           (d (xa-be-leaf-zc-dst1 ins))
+           (sv (if (and (pairp args) (or (equal op "h.refine") (equal op "l.copy"))) (xa-be-leaf-zc-var (car args) alias) nil))
+           (cv (if (and (pairp args) (equal op "h.const")) (xa-be-leaf-zc-immi (car args)) nil)))
+      (cond
+        ((and (not (null d)) (not (null sv))) (xa-be-leaf-zc-skip-alias insts (fx+ i 1) n (put alias d sv) consts))
+        ((and (not (null d)) (not (null cv))) (xa-be-leaf-zc-skip-alias insts (fx+ i 1) n alias (put consts d cv)))
+        (t (vec i alias consts))))))
+
+;; True when `big-nm` is the exact BigInt (`tag == 6`) companion block of an `int` guard diamond targeting `ok-nm`.
+(def- xa-be-leaf-zc-int-big-ok-p (bmap big-nm ok-nm tg-nm)
+  (let ((bb (get bmap big-nm)))
+    (if (or (null bb) (not (null (xa-air-blk-params bb)))) nil
+      (let* ((is (xa-air-blk-insts bb)) (tm (xa-air-blk-term bb)) (targs (xa-air-term-args tm)))
+        (if (not (and (fx= (xa-air-v-ninsts is) 1) (equal (str (xa-air-term-op tm)) "br") (fx= (xa-list-len targs) 3))) nil
+          (let* ((i0 (xa-air-v-inst-at is 0)) (d0 (xa-be-leaf-zc-dst1 i0)) (a0 (xa-air-inst-args i0))
+                 (fb (xa-be-leaf-zc-bref (nth 2 targs))) (trp (if (null fb) nil (get bmap fb))))
+            (and (not (null d0)) (equal (str (xa-air-inst-op i0)) "l.eq") (fx= (xa-list-len a0) 2)
+                 (equal (xa-be-leaf-zc-var (nth 0 a0) (map)) tg-nm) (equal (xa-be-leaf-zc-immi (nth 1 a0)) 6)
+                 (equal (xa-be-leaf-zc-var (nth 0 targs) (map)) d0) (equal (xa-be-leaf-zc-bref (nth 1 targs)) ok-nm)
+                 (not (null trp)) (null (xa-air-blk-params trp)) (fx= (xa-air-v-ninsts (xa-air-blk-insts trp)) 0)
+                 (equal (str (xa-air-term-op (xa-air-blk-term trp))) "trap"))))))))
+
+;; Check whether block `blk` at `i` is a sound `int` (`tag == 0 || tag == 6`) parameter guard on `pidx`;
+;; returns `(list ok-nm bits-var tag-var pk)` or nil.
+(def- xa-be-leaf-zc-int-guard-next (bmap blk i n pidx alias)
+  (let* ((is (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)) (targs (xa-air-term-args tm)))
+    (if (not (and (fx= (fx- n i) 3) (equal (str (xa-air-term-op tm)) "br") (fx= (xa-list-len targs) 3))) nil
+      (let* ((i0 (xa-air-v-inst-at is i)) (i1 (xa-air-v-inst-at is (fx+ i 1))) (i2 (xa-air-v-inst-at is (fx+ i 2)))
+             (d0 (xa-be-leaf-zc-dst1 i0)) (d1 (xa-be-leaf-zc-dst1 i1)) (d2 (xa-be-leaf-zc-dst1 i2))
+             (a0 (xa-air-inst-args i0)) (a1 (xa-air-inst-args i1)) (a2 (xa-air-inst-args i2))
+             (pv (if (and (equal (str (xa-air-inst-op i0)) "l.val.bits") (fx= (xa-list-len a0) 1)) (xa-be-leaf-zc-var (nth 0 a0) alias) nil))
+             (pk (if (null pv) nil (get pidx pv)))
+             (ok-nm (xa-be-leaf-zc-bref (nth 1 targs))) (big-nm (xa-be-leaf-zc-bref (nth 2 targs))))
+        (if (and (not (null pk)) (not (null d0)) (not (null d1)) (not (null d2))
+                 (equal (str (xa-air-inst-op i1)) "l.and") (fx= (xa-list-len a1) 2)
+                 (equal (xa-be-leaf-zc-var (nth 0 a1) (map)) d0) (equal (xa-be-leaf-zc-immi (nth 1 a1)) 7)
+                 (equal (str (xa-air-inst-op i2)) "l.eq") (fx= (xa-list-len a2) 2)
+                 (equal (xa-be-leaf-zc-var (nth 0 a2) (map)) d1) (equal (xa-be-leaf-zc-immi (nth 1 a2)) 0)
+                 (equal (xa-be-leaf-zc-var (nth 0 targs) (map)) d2) (not (null ok-nm)) (not (null big-nm))
+                 (xa-be-leaf-zc-int-big-ok-p bmap big-nm ok-nm d1))
+          (list ok-nm d0 d1 pk) nil)))))
+
+;; Return integer constant `k` when block `nm` in `bmap` strictly returns `(h.const (i k))`, else nil.
+(def- xa-be-leaf-zc-const-ret (bmap nm)
+  (let ((b (if (null nm) nil (get bmap nm))))
+    (if (or (null b) (not (null (xa-air-blk-params b)))) nil
+      (let* ((is (xa-air-blk-insts b)) (n (xa-air-v-ninsts is)) (sk (xa-be-leaf-zc-skip-alias is 0 n (map) (map)))
+             (tm (xa-air-blk-term b)) (ta (xa-air-term-args tm)))
+        (if (and (fx= (vec-ref sk 0) n) (equal (str (xa-air-term-op tm)) "ret") (fx= (xa-list-len ta) 1))
+          (let ((vn (xa-be-leaf-zc-var (nth 0 ta) (vec-ref sk 1)))) (if (null vn) nil (get (vec-ref sk 2) vn))) nil)))))
+
+;; Return C parameter index `pk` when block `nm` in `bmap` strictly returns parameter `pk` (via `pidx`), else nil.
+(def- xa-be-leaf-zc-param-ret (bmap nm pidx)
+  (let ((b (if (null nm) nil (get bmap nm))))
+    (if (or (null b) (not (null (xa-air-blk-params b)))) nil
+      (let* ((is (xa-air-blk-insts b)) (n (xa-air-v-ninsts is)) (sk (xa-be-leaf-zc-skip-alias is 0 n (map) (map)))
+             (tm (xa-air-blk-term b)) (ta (xa-air-term-args tm)))
+        (if (and (fx= (vec-ref sk 0) n) (equal (str (xa-air-term-op tm)) "ret") (fx= (xa-list-len ta) 1))
+          (let ((vn (xa-be-leaf-zc-var (nth 0 ta) (vec-ref sk 1)))) (if (null vn) nil (get pidx vn))) nil)))))
+
+;; Collect `(l.or t1 t2)` tag-combine instructions in `is[i..n-1)` using a 16-bit parameter mask; returns `(vec j ptags)`.
+(def- xa-be-leaf-zc-or-tags (is i n ptags)
+  (if (fx>= i n) (vec i ptags)
+    (let* ((ins (xa-air-v-inst-at is i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)) (d (xa-be-leaf-zc-dst1 ins)))
+      (if (and (not (null d)) (equal op "l.or") (fx= (xa-list-len as) 2))
+        (let* ((v0 (xa-be-leaf-zc-var (nth 0 as) (map))) (v1 (xa-be-leaf-zc-var (nth 1 as) (map)))
+               (m0 (if (null v0) nil (get ptags v0))) (m1 (if (null v1) nil (get ptags v1))))
+          (if (and (numberp m0) (numberp m1) (not (fx= m0 0)) (not (fx= m1 0)))
+            (xa-be-leaf-zc-or-tags is (fx+ i 1) n (put ptags d (fxor m0 m1)))
+            (vec i ptags)))
+        (vec i ptags)))))
+
+;; Append `('fix pk ptr-p err)` checks for every parameter bit set in `mask` (`pk` = `0..15`) and update `fset`; returns `(cons fset checks)`.
+(def- xa-be-leaf-zc-add-fix (mask pk ptypes err fset chks)
+  (cond
+    ((fx>= pk 16) (cons fset chks))
+    ((fx= (fxand mask (fxshl 1 pk)) 0)
+     (xa-be-leaf-zc-add-fix mask (fx+ pk 1) ptypes err fset chks))
+    (t
+     (let ((ch1 (if (get fset pk) chks (cons (list 'fix pk (equal (get ptypes pk) "c-ptr") err) chks))))
+       (xa-be-leaf-zc-add-fix mask (fx+ pk 1) ptypes err (put fset pk t) ch1)))))
+
+;; Try to match a scalar fixnum-tag or signed constant-comparison guard block at `i..n`; returns
+;; `(list ok-nm ptags fset chks)` or nil.
+(def- xa-be-leaf-zc-guard-next (bmap blk i n pbits ptags ptypes fset chks)
+  (let* ((is (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)) (targs (xa-air-term-args tm))
+         (or1 (xa-be-leaf-zc-or-tags is i n ptags)) (j (vec-ref or1 0)) (pt1 (vec-ref or1 1)))
+    (if (not (and (fx= (fx- n j) 1) (equal (str (xa-air-term-op tm)) "br") (fx= (xa-list-len targs) 3))) nil
+      (let* ((ins (xa-air-v-inst-at is j)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+             (d (xa-be-leaf-zc-dst1 ins)) (ok-nm (xa-be-leaf-zc-bref (nth 1 targs)))
+             (err-ret (xa-be-leaf-zc-const-ret bmap (xa-be-leaf-zc-bref (nth 2 targs)))))
+        (if (not (and (not (null d)) (fx= (xa-list-len as) 2) (equal (xa-be-leaf-zc-var (nth 0 targs) (map)) d)
+                      (not (null ok-nm)) (not (null err-ret))))
+          nil
+          (let* ((v0 (xa-be-leaf-zc-var (nth 0 as) (map))) (k (xa-be-leaf-zc-immi (nth 1 as)))
+                 (tmask (if (null v0) nil (get pt1 v0))) (pk (if (null v0) nil (get pbits v0))))
+            (cond
+              ((and (equal op "l.eq") (equal k 0) (numberp tmask) (not (fx= tmask 0)))
+               (let ((r (xa-be-leaf-zc-add-fix tmask 0 ptypes err-ret fset chks))) (list ok-nm pt1 (car r) (cdr r))))
+              ((and (not (null pk)) (get fset pk) (not (null k)) (= (mod k 8) 0)
+                    (xa-set-has op " l.eq l.ne l.lt l.le l.gt l.ge "))
+               (let ((u (/ k 8)))
+                 (if (and (numberp u) (>= u -1152921504606846976) (<= u 1152921504606846975))
+                   (list ok-nm pt1 fset (cons (list 'cmp-imm op pk u err-ret) chks)) nil)))
+              (t nil))))))))
+
+;; Format a clean local label suffix for integer error constant `ev` (no `-` sign in symbol names).
+(def xa-be-leaf-zc-err-lbl (c-sym ev)
+  (cat ".Lzc_e_" (cat c-sym (cat "_" (if (< ev 0) (cat "m" (str (- 0 ev))) (str ev))))))
+
+;; Verify optional `(if (fx= olp 0) want (progn (ffi-write-i64 olp 0 want) want))` block after `rc == want`; returns `olp-pk` (`-1` if no write) or nil.
+(def- xa-be-leaf-zc-match-owrite (bmap nm want-pk rc-bits want-bits pidx ptypes pbits fset)
+  (let ((b (if (null nm) nil (get bmap nm))))
+    (if (or (null b) (not (null (xa-air-blk-params b))))
+      nil
+      (let ((pr (xa-be-leaf-zc-param-ret bmap nm pidx)))
+        (if (equal pr want-pk)
+          -1
+          (let* ((is (xa-air-blk-insts b))
+                 (n (xa-air-v-ninsts is))
+                 (tm (xa-air-blk-term b))
+                 (ta (xa-air-term-args tm))
+                 (i0 (if (fx>= n 1) (xa-air-v-inst-at is 0) nil))
+                 (op0 (if i0 (str (xa-air-inst-op i0)) ""))
+                 (has-vb (and (fx= n 2) (equal op0 "l.val.bits")))
+                 (olp-v (if has-vb (xa-be-leaf-zc-var (nth 0 (xa-air-inst-args i0)) (map)) nil))
+                 (olp-b
+                   (cond
+                     (has-vb (xa-be-leaf-zc-dst1 i0))
+                     ((fx= n 1)
+                      (xa-be-leaf-zc-var (nth 0 (xa-air-inst-args i0)) (map)))
+                     (t nil)))
+                 (olp-pk
+                   (cond
+                     (has-vb (if olp-v (get pidx olp-v) nil))
+                     (olp-b (get pbits olp-b))
+                     (t nil)))
+                 (ci (if (and (or (fx= n 1) has-vb) (not (null olp-pk))) (xa-air-v-inst-at is (fx- n 1)) nil))
+                 (cd (if ci (xa-be-leaf-zc-dst1 ci) nil))
+                 (ca (if ci (xa-air-inst-args ci) nil)))
+            (if (not (and ci (equal (get ptypes olp-pk) "c-ptr") (equal (str (xa-air-inst-op ci)) "l.eq")
+                          (fx= (xa-list-len ca) 2) (equal (xa-be-leaf-zc-var (nth 0 ca) (map)) olp-b)
+                          (equal (xa-be-leaf-zc-immi (nth 1 ca)) 0) (equal (str (xa-air-term-op tm)) "br")
+                          (fx= (xa-list-len ta) 3) (equal (xa-be-leaf-zc-var (nth 0 ta) (map)) cd)
+                          (equal (xa-be-leaf-zc-param-ret bmap (xa-be-leaf-zc-bref (nth 1 ta)) pidx) want-pk)))
+              nil
+              (let* ((eb (get bmap (xa-be-leaf-zc-bref (nth 2 ta))))
+                     (eis (if (and eb (null (xa-air-blk-params eb))) (xa-air-blk-insts eb) nil))
+                     (etm (if eb (xa-air-blk-term eb) nil)) (eta (if etm (xa-air-term-args etm) nil))
+                     (ei0 (if (and eis (fx= (xa-air-v-ninsts eis) 2)) (xa-air-v-inst-at eis 0) nil))
+                     (ei1 (if ei0 (xa-air-v-inst-at eis 1) nil))
+                     (fb (if (and ei0 ei1 (equal (str (xa-air-inst-op ei0)) "l.tc.load")
+                                  (fx= (xa-list-len (xa-air-inst-args ei0)) 2)
+                                  (equal (str (xa-air-v-op-arg1 (nth 1 (xa-air-inst-args ei0)))) "sandbox")
+                                  (equal (str (xa-air-inst-op ei1)) "l.eq")
+                                  (equal (xa-be-leaf-zc-var (nth 0 (xa-air-inst-args ei1)) (map)) (xa-be-leaf-zc-dst1 ei0))
+                                  (equal (xa-be-leaf-zc-immi (nth 1 (xa-air-inst-args ei1))) 2)
+                                  (equal (str (xa-air-term-op etm)) "br") (fx= (xa-list-len eta) 3)
+                                  (equal (xa-be-leaf-zc-var (nth 0 eta) (map)) (xa-be-leaf-zc-dst1 ei1)))
+                           (get bmap (xa-be-leaf-zc-bref (nth 2 eta))) nil))
+                     (fis (if (and fb (null (xa-air-blk-params fb))) (xa-air-blk-insts fb) nil))
+                     (ftm (if fb (xa-air-blk-term fb) nil)) (fta (if ftm (xa-air-term-args ftm) nil))
+                     (sb (if (and fis (fx= (xa-air-v-ninsts fis) 2)
+                                  (equal (str (xa-air-inst-op (xa-air-v-inst-at fis 0))) "l.shr")
+                                  (equal (xa-be-leaf-zc-var (nth 0 (xa-air-inst-args (xa-air-v-inst-at fis 0))) (map)) olp-b)
+                                  (equal (xa-be-leaf-zc-immi (nth 1 (xa-air-inst-args (xa-air-v-inst-at fis 0)))) 3)
+                                  (equal (str (xa-air-inst-op (xa-air-v-inst-at fis 1))) "l.gt")
+                                  (equal (xa-be-leaf-zc-var (nth 0 (xa-air-inst-args (xa-air-v-inst-at fis 1))) (map)) olp-b)
+                                  (equal (xa-be-leaf-zc-immi (nth 1 (xa-air-inst-args (xa-air-v-inst-at fis 1)))) 0)
+                                  (equal (str (xa-air-term-op ftm)) "br") (fx= (xa-list-len fta) 3)
+                                  (equal (xa-be-leaf-zc-var (nth 0 fta) (map)) (xa-be-leaf-zc-dst1 (xa-air-v-inst-at fis 1))))
+                           (get bmap (xa-be-leaf-zc-bref (nth 1 fta))) nil))
+                     (sis (if (and sb (null (xa-air-blk-params sb))) (xa-air-blk-insts sb) nil))
+                     (stm (if sb (xa-air-blk-term sb) nil)) (sta (if stm (xa-air-term-args stm) nil)))
+                (if (and sis (fx= (xa-air-v-ninsts sis) 3)
+                         (equal (str (xa-air-inst-op (xa-air-v-inst-at sis 0))) "l.i64.to.ptr")
+                         (equal (xa-be-leaf-zc-var (nth 0 (xa-air-inst-args (xa-air-v-inst-at sis 0))) (map)) (xa-be-leaf-zc-dst1 (xa-air-v-inst-at fis 0)))
+                         (equal (str (xa-air-inst-op (xa-air-v-inst-at sis 1))) "l.sar")
+                         (let ((sv (xa-be-leaf-zc-var (nth 0 (xa-air-inst-args (xa-air-v-inst-at sis 1))) (map))))
+                           (or (equal sv rc-bits) (equal sv want-bits)))
+                         (equal (xa-be-leaf-zc-immi (nth 1 (xa-air-inst-args (xa-air-v-inst-at sis 1)))) 3)
+                         (equal (str (xa-air-inst-op (xa-air-v-inst-at sis 2))) "l.store")
+                         (equal (str (xa-air-v-op-arg1 (nth 0 (xa-air-inst-args (xa-air-v-inst-at sis 2))))) "i64")
+                         (equal (xa-be-leaf-zc-immi (nth 2 (xa-air-inst-args (xa-air-v-inst-at sis 2)))) 0)
+                         (equal (xa-be-leaf-zc-var (nth 1 (xa-air-inst-args (xa-air-v-inst-at sis 2))) (map)) (xa-be-leaf-zc-dst1 (xa-air-v-inst-at sis 0)))
+                         (equal (xa-be-leaf-zc-var (nth 3 (xa-air-inst-args (xa-air-v-inst-at sis 2))) (map)) (xa-be-leaf-zc-dst1 (xa-air-v-inst-at sis 1)))
+                         (equal (str (xa-air-term-op stm)) "ret") (fx= (xa-list-len sta) 1)
+                         (equal (get pidx (xa-be-leaf-zc-var (nth 0 sta) (map))) want-pk))
+                  (cons olp-pk (not (null (get fset olp-pk)))) nil)))))))))
+
+;; Match post-call epilogue after `(= (rd val) (call.rt rt_ffi_zc_* ...))`: direct `ret rd`, or `(if (fx= rc want) ... err)`.
+(def- xa-be-leaf-zc-match-epi (bmap is j n tm rd al2 pidx ptypes pbits fset)
+  (let ((top (str (xa-air-term-op tm))) (ta (xa-air-term-args tm)))
+    (cond
+      ((and (fx= j n) (equal top "ret") (fx= (xa-list-len ta) 1) (equal (xa-be-leaf-zc-var (nth 0 ta) al2) rd)) 'ret)
+      ((and (equal top "br") (fx= (xa-list-len ta) 3) (or (fx= (fx- n j) 2) (fx= (fx- n j) 3)))
+       (let* ((i0 (xa-air-v-inst-at is j)) (rb (xa-be-leaf-zc-dst1 i0))
+              (has-wb (fx= (fx- n j) 3))
+              (i1 (if has-wb (xa-air-v-inst-at is (fx+ j 1)) nil))
+              (wb-v (if has-wb (xa-be-leaf-zc-dst1 i1) nil))
+              (ci (xa-air-v-inst-at is (fx- n 1))) (cd (xa-be-leaf-zc-dst1 ci)) (ca (xa-air-inst-args ci))
+              (c0 (if (fx= (xa-list-len ca) 2) (xa-be-leaf-zc-var (nth 0 ca) (map)) nil))
+              (c1 (if (fx= (xa-list-len ca) 2) (xa-be-leaf-zc-var (nth 1 ca) (map)) nil))
+              (want-bits (cond ((equal c0 rb) c1) ((equal c1 rb) c0) (t nil)))
+              (want-pk (cond
+                         ((and has-wb (equal want-bits wb-v) (equal (str (xa-air-inst-op i1)) "l.val.bits"))
+                          (get pidx (xa-be-leaf-zc-var (nth 0 (xa-air-inst-args i1)) (map))))
+                         ((and (not has-wb) (not (null want-bits))) (get pbits want-bits))
+                         (t nil)))
+              (err-ret (xa-be-leaf-zc-const-ret bmap (xa-be-leaf-zc-bref (nth 2 ta)))))
+         (if (not (and (equal (str (xa-air-inst-op i0)) "l.val.bits") (equal (xa-be-leaf-zc-var (nth 0 (xa-air-inst-args i0)) (map)) rd)
+                       (equal (str (xa-air-inst-op ci)) "l.eq") (equal (xa-be-leaf-zc-var (nth 0 ta) (map)) cd)
+                       (not (null want-pk)) (get fset want-pk) (not (null err-ret))))
+           nil
+           (let ((ow (xa-be-leaf-zc-match-owrite bmap (xa-be-leaf-zc-bref (nth 1 ta)) want-pk rb want-bits pidx ptypes pbits fset)))
+             (cond
+               ((null ow) nil)
+               ((equal ow -1) (list 'chk-write want-pk -1 t err-ret))
+               (t (list 'chk-write want-pk (car ow) (cdr ow) err-ret)))))))
+      (t nil))))
+
+;; Walk `lfn` blocks from `blk` verifying `int` param guards, optional scalar pre-checks, `rt_ffi_zc_*` call, and epilogue.
+(def- xa-be-leaf-zc-walk (bmap blk pidx ptypes alias consts pbits ptags fset chks fuel)
+  (if (or (null blk) (fx<= fuel 0)) nil
+    (let* ((is (xa-air-blk-insts blk)) (n (xa-air-v-ninsts is)) (sk (xa-be-leaf-zc-skip-alias is 0 n alias consts))
+           (i (vec-ref sk 0)) (al1 (vec-ref sk 1)) (cs1 (vec-ref sk 2))
+           (tm (xa-air-blk-term blk)) (top (str (xa-air-term-op tm))) (targs (xa-air-term-args tm)))
+      (cond
+        ((and (fx= i n) (equal top "jmp") (fx= (xa-list-len targs) 1))
+         (let* ((nx (xa-be-leaf-zc-bref (nth 0 targs))) (nb (if (null nx) nil (get bmap nx))))
+           (if (and (not (null nb)) (null (xa-air-blk-params nb)))
+             (xa-be-leaf-zc-walk bmap nb pidx ptypes al1 cs1 pbits ptags fset chks (fx- fuel 1)) nil)))
+        ((and (fx= i n) (equal top "tailcall.rt") (pairp targs) (pairp (car targs)) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
+         (let* ((ri (xa-be-leaf-zc-rt-info (str (xa-air-v-op-arg1 (car targs)))))
+                (sp (if (null ri) nil (xa-be-leaf-zc-match-args (cdr targs) 0 (cdr ri) pidx ptypes al1 cs1 nil))))
+           (if (null sp) nil (list (car ri) (cdr ri) sp (reverse chks) 'ret ptypes))))
+        ((fx< i n)
+         (let ((ins (xa-air-v-inst-at is i)))
+           (if (equal (str (xa-air-inst-op ins)) "call.rt")
+             (let* ((ia (xa-air-inst-args ins)) (rd (xa-be-leaf-zc-dst1 ins))
+                    (ri (if (and (pairp ia) (pairp (car ia)) (eq (xa-air-v-op-tag (car ia)) 'imm-sym))
+                          (xa-be-leaf-zc-rt-info (str (xa-air-v-op-arg1 (car ia)))) nil))
+                    (sk2 (xa-be-leaf-zc-skip-alias is (fx+ i 1) n al1 cs1))
+                    (sp (if (and (not (null rd)) (not (null ri)))
+                          (xa-be-leaf-zc-match-args (cdr ia) 0 (cdr ri) pidx ptypes al1 cs1 nil) nil))
+                    (epi (if (null sp) nil
+                           (xa-be-leaf-zc-match-epi bmap is (vec-ref sk2 0) n tm rd (vec-ref sk2 1) pidx ptypes pbits fset))))
+               (if (null epi) nil (list (car ri) (cdr ri) sp (reverse chks) epi ptypes)))
+             (let ((ig (xa-be-leaf-zc-int-guard-next bmap blk i n pidx al1)))
+               (if (not (null ig))
+                 (let ((nb (get bmap (nth 0 ig))))
+                   (if (and (not (null nb)) (null (xa-air-blk-params nb)))
+                     (xa-be-leaf-zc-walk bmap nb pidx ptypes al1 cs1 (put pbits (nth 1 ig) (nth 3 ig))
+                       (put ptags (nth 2 ig) (fxshl 1 (nth 3 ig))) fset chks (fx- fuel 1)) nil))
+                 (let ((gg (xa-be-leaf-zc-guard-next bmap blk i n pbits ptags ptypes fset chks)))
+                   (if (null gg) nil
+                     (let ((nb (get bmap (nth 0 gg))))
+                       (if (and (not (null nb)) (null (xa-air-blk-params nb)))
+                         (xa-be-leaf-zc-walk bmap nb pidx ptypes al1 cs1 pbits (nth 1 gg) (nth 2 gg) (nth 3 gg) (fx- fuel 1)) nil)))))))))
+        (t nil)))))
+
+;; Build parameter-name -> C-index map for AIR parameter list `ps`.
+(def- xa-be-leaf-zc-pidx (ps i macc)
+  (if (null ps) macc
+    (xa-be-leaf-zc-pidx (cdr ps) (fx+ i 1) (put macc (str (xa-air-v-param-name (car ps))) i))))
+
+;; Match an `export-c` descriptor `d` whose AIR-L target `flbl` in `idx` is a zero-copy crypto forwarder;
+;; returns `(list rt-zc-sym rt-n specs checks epi ptypes)` or nil.
+(def xa-be-leaf-zc-crypto-match (d flbl idx)
+  (let* ((hit (if (null idx) nil (get idx flbl))) (params (xa-ffi-exp-params d))
+         (nparams (xa-list-len params)) (ret-ty (str (xa-ffi-exp-ret d)))
+         (ptypes (if (and (pairp hit) (fx>= nparams 1) (fx<= nparams 16)
+                          (or (equal ret-ty "i64") (equal ret-ty "int"))
+                          (equal (string-downcase (str (xa-air-fn-name (car hit)))) (string-downcase (str (xa-ffi-exp-alien-fn d)))))
+                   (xa-be-leaf-zc-ptypes params 0 (map)) nil)))
+    (if (null ptypes) nil
+      (let* ((lfn (car hit)) (blks (xa-air-fn-blocks lfn)) (nb (xa-air-v-nblks blks))
+             (eblk (if (fx> nb 0) (xa-air-v-blk-at blks 0) nil))
+             (eps (if (null eblk) nil (xa-air-blk-params eblk))))
+        (if (not (fx= (xa-list-len eps) nparams)) nil
+          (xa-be-leaf-zc-walk (xa-be-leaf-zc-blk-map blks 0 nb (map)) eblk (xa-be-leaf-zc-pidx eps 0 (map)) ptypes
+            (map) (map) (map) (map) (map) nil 64))))))
