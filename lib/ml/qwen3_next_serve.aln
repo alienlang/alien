@@ -24,64 +24,38 @@
   (import ml.cuda_sampling :as cs)
   (import ml.cuda_quant_w4_turbo :as w4t)
   (import ml.llama3_serve :as l3)
+  (import ml.ml_run_util :as mru)
   (export QNConfig make-qnconfig qnconfig-n-layers qnconfig-full-interval qnconfig-dim
           qnconfig-n-heads qnconfig-n-kv qnconfig-head-dim qnconfig-rotary-dim
           qnconfig-lin-k-heads qnconfig-lin-v-heads qnconfig-lin-k-dim qnconfig-lin-v-dim
           qnconfig-conv-k qnconfig-moe-ffn qnconfig-shared-ffn qnconfig-n-experts qnconfig-top-k
           qnconfig-norm-topk qnconfig-vocab qnconfig-theta qnconfig-eps qnconfig-tie-embed
           qn-config-80b-a3b qn-config-tiny qn-config-with-layers qn-is-full-layer
-          qn-parse-config-json qn-make-random-checkpoint!
-          QNSampling make-qnsampling qn-greedy
+          qn-parse-config-json qn-make-random-checkpoint! QNSampling make-qnsampling qn-greedy
           QNModel qnmodel-cfg qnmodel-handles qnmodel-load-ms qnmodel-weight-bytes qnmodel-active-bytes
           qn-load! qn-load-dir! qn-load-dir-layers! qn-model-free!
           QNEngine qnengine-model qnengine-max-batch qnengine-max-ctx qnengine-gid qnengine-logits
-          qnengine-kv-bytes qnengine-state-bytes qnengine-h qnengine-xn
-          qn-engine-new! qn-engine-free!
+          qnengine-kv-bytes qnengine-state-bytes qnengine-h qnengine-xn qn-engine-new! qn-engine-free!
           qn-prefill! qn-prefill-hidden! qn-decode-step! qn-decode-eager! qn-set-tokens!
           qn-generate! qn-bench-decode! qn-teacher-force-logits! qn-download-logits)
 
-  ;; ---------------------------------------------------------------------------
-  ;; Configuration
-  ;; ---------------------------------------------------------------------------
+  ;; --- Configuration ---
 
   ;; Qwen3-Next hybrid Gated DeltaNet + Full Gated Attention + Sparse MoE configuration.
   (struct QNConfig
-    (n-layers i64)
-    (full-interval i64)
-    (dim i64)
-    (n-heads i64)
-    (n-kv i64)
-    (head-dim i64)
-    (rotary-dim i64)
-    (lin-k-heads i64)
-    (lin-v-heads i64)
-    (lin-k-dim i64)
-    (lin-v-dim i64)
-    (conv-k i64)
-    (moe-ffn i64)
-    (shared-ffn i64)
-    (n-experts i64)
-    (top-k i64)
-    (norm-topk bool)
-    (vocab i64)
-    (theta f64)
-    (eps f64)
-    (tie-embed bool))
+    (n-layers i64) (full-interval i64) (dim i64) (n-heads i64) (n-kv i64) (head-dim i64) (rotary-dim i64)
+    (lin-k-heads i64) (lin-v-heads i64) (lin-k-dim i64) (lin-v-dim i64) (conv-k i64) (moe-ffn i64) (shared-ffn i64)
+    (n-experts i64) (top-k i64) (norm-topk bool) (vocab i64) (theta f64) (eps f64) (tie-embed bool))
 
   ;; Sampling parameters; temperature <= 0 selects greedy argmax.
   (struct QNSampling
-    (temperature f64)
-    (top-k i64)
-    (top-p f64)
-    (seed i64))
+    (temperature f64) (top-k i64) (top-p f64) (seed i64))
 
   ;; Greedy decoding configuration.
-  (def qn-greedy () -> QNSampling
-    (make-qnsampling 0.0 0 1.0 0))
+  (def qn-greedy () -> QNSampling (make-qnsampling 0.0 0 1.0 0))
 
   ;; True when layer l uses full gated attention rather than Gated DeltaNet linear attention.
-  (def qn-is-full-layer ((c QNConfig) (l i64)) -> bool
-    (fx= (fxmod (fx+ l 1) (qnconfig-full-interval c)) 0))
+  (def qn-is-full-layer ((c QNConfig) (l i64)) -> bool (fx= (fxmod (fx+ l 1) (qnconfig-full-interval c)) 0))
 
   ;; Qwen3-Next-80B-A3B-Instruct production configuration (48L: 36 DeltaNet + 12 Full Attn, 512E top-10).
   (def qn-config-80b-a3b () -> QNConfig
@@ -100,42 +74,29 @@
                    (qnconfig-n-experts c) (qnconfig-top-k c) (qnconfig-norm-topk c)
                    (qnconfig-vocab c) (qnconfig-theta c) (qnconfig-eps c) (qnconfig-tie-embed c)))
 
-  ;; Reads key as a fixnum i64, returning bad on BigInt overflow or default when absent/non-int.
-  (def- cfg-int ((m any) (key str) (default i64) (bad i64)) -> i64
-    (let ((v (sj/jget-int m key default)))
-      (if (fixnump v) v bad)))
-
   ;; Parses a HuggingFace Qwen3-Next config.json string into (ok . QNConfig) or (err . msg).
   (def qn-parse-config-json ((src str)) -> (pair sym any)
     (let ((dec (sj/decode src)))
-      (if (not (eq (car dec) 'ok))
-        dec
+      (if (not (eq (car dec) 'ok)) dec
         (let ((m (cdr dec)))
-          (if (not (mapp m))
-            (cons 'err "qn-parse-config-json: root must be a JSON object")
-            (let* ((nl (cfg-int m "num_hidden_layers" 0 -1))
-                   (fi (cfg-int m "full_attention_interval" 4 -1))
-                   (d (cfg-int m "hidden_size" 0 -1))
-                   (nh (cfg-int m "num_attention_heads" 0 -1))
-                   (nkv (cfg-int m "num_key_value_heads" nh -1))
-                   (hd (cfg-int m "head_dim" 256 -1))
-                   (prf (sj/jget-f64 m "partial_rotary_factor" 0.25))
+          (if (not (mapp m)) (cons 'err "qn-parse-config-json: root must be a JSON object")
+            (let* ((nl (mru/cfg-int m "num_hidden_layers" 0 -1))
+                   (fi (mru/cfg-int m "full_attention_interval" 4 -1)) (d (mru/cfg-int m "hidden_size" 0 -1))
+                   (nh (mru/cfg-int m "num_attention_heads" 0 -1)) (nkv (mru/cfg-int m "num_key_value_heads" nh -1))
+                   (hd (mru/cfg-int m "head_dim" 256 -1)) (prf (sj/jget-f64 m "partial_rotary_factor" 0.25))
                    (rdim (if (and (fx>= hd 32) (fx<= hd 4096) (f64> prf 0.0) (or (f64< prf 1.0) (f64= prf 1.0)))
                            (int (f64+ (f64* (f64 hd) prf) 0.5))
                            0))
-                   (lkh (cfg-int m "linear_num_key_heads" 16 -1))
-                   (lvh (cfg-int m "linear_num_value_heads" 32 -1))
-                   (lkd (cfg-int m "linear_key_head_dim" 128 -1))
-                   (lvd (cfg-int m "linear_value_head_dim" 128 -1))
-                   (ck (cfg-int m "linear_conv_kernel_dim" 4 -1))
-                   (mffn (cfg-int m "moe_intermediate_size" 0 -1))
-                   (sffn (cfg-int m "shared_expert_intermediate_size" mffn -1))
-                   (ne (cfg-int m "num_experts" 0 -1))
-                   (tk (cfg-int m "num_experts_per_tok" 0 -1))
-                   (ntk (sj/jget-bool m "norm_topk_prob" t))
-                   (v (cfg-int m "vocab_size" 0 -1))
-                   (theta (sj/jget-f64 m "rope_theta" 10000000.0))
-                   (eps (sj/jget-f64 m "rms_norm_eps" 0.000001))
+                   (lkh (mru/cfg-int m "linear_num_key_heads" 16 -1))
+                   (lvh (mru/cfg-int m "linear_num_value_heads" 32 -1))
+                   (lkd (mru/cfg-int m "linear_key_head_dim" 128 -1))
+                   (lvd (mru/cfg-int m "linear_value_head_dim" 128 -1))
+                   (ck (mru/cfg-int m "linear_conv_kernel_dim" 4 -1))
+                   (mffn (mru/cfg-int m "moe_intermediate_size" 0 -1))
+                   (sffn (mru/cfg-int m "shared_expert_intermediate_size" mffn -1))
+                   (ne (mru/cfg-int m "num_experts" 0 -1)) (tk (mru/cfg-int m "num_experts_per_tok" 0 -1))
+                   (ntk (sj/jget-bool m "norm_topk_prob" t)) (v (mru/cfg-int m "vocab_size" 0 -1))
+                   (theta (sj/jget-f64 m "rope_theta" 10000000.0)) (eps (sj/jget-f64 m "rms_norm_eps" 0.000001))
                    (tie (sj/jget-bool m "tie_word_embeddings" nil)))
               (if (or (fx< nl 1) (fx> nl 1024) (fx< fi 1) (fx> fi 1024)
                       (fx< d 128) (fx> d 65536) (fx< nh 1) (fx> nh 1024)
@@ -149,125 +110,41 @@
                 (cons 'err "qn-parse-config-json: invalid or unsupported Qwen3-Next config fields")
                 (cons 'ok (make-qnconfig nl fi d nh nkv hd rdim lkh lvh lkd lvd ck mffn sffn ne tk ntk v theta eps tie)))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Dimension & utility helpers
-  ;; ---------------------------------------------------------------------------
+  ;; --- Dimension & utility helpers ---
 
   ;; Full-attention Q width (without gate).
-  (def- fq-width ((c QNConfig)) -> i64
-    (fx* (qnconfig-n-heads c) (qnconfig-head-dim c)))
+  (def- fq-width ((c QNConfig)) -> i64 (fx* (qnconfig-n-heads c) (qnconfig-head-dim c)))
 
   ;; Full-attention KV width.
-  (def- fkv-width ((c QNConfig)) -> i64
-    (fx* (qnconfig-n-kv c) (qnconfig-head-dim c)))
+  (def- fkv-width ((c QNConfig)) -> i64 (fx* (qnconfig-n-kv c) (qnconfig-head-dim c)))
 
   ;; Full-attention fused Q+Gate+K+V projection width.
-  (def- fqkv-width ((c QNConfig)) -> i64
-    (fx+ (fx* 2 (fq-width c)) (fx* 2 (fkv-width c))))
+  (def- fqkv-width ((c QNConfig)) -> i64 (fx+ (fx* 2 (fq-width c)) (fx* 2 (fkv-width c))))
 
   ;; Linear-attention key width.
-  (def- lin-key-dim ((c QNConfig)) -> i64
-    (fx* (qnconfig-lin-k-heads c) (qnconfig-lin-k-dim c)))
+  (def- lin-key-dim ((c QNConfig)) -> i64 (fx* (qnconfig-lin-k-heads c) (qnconfig-lin-k-dim c)))
 
   ;; Linear-attention value width.
-  (def- lin-val-dim ((c QNConfig)) -> i64
-    (fx* (qnconfig-lin-v-heads c) (qnconfig-lin-v-dim c)))
+  (def- lin-val-dim ((c QNConfig)) -> i64 (fx* (qnconfig-lin-v-heads c) (qnconfig-lin-v-dim c)))
 
   ;; Linear-attention Conv1D width (2*key_dim + val_dim).
-  (def- lin-conv-dim ((c QNConfig)) -> i64
-    (fx+ (fx* 2 (lin-key-dim c)) (lin-val-dim c)))
+  (def- lin-conv-dim ((c QNConfig)) -> i64 (fx+ (fx* 2 (lin-key-dim c)) (lin-val-dim c)))
 
   ;; Linear-attention in_proj_qkvz width (2*key_dim + 2*val_dim).
-  (def- lin-qkvz-dim ((c QNConfig)) -> i64
-    (fx+ (fx* 2 (lin-key-dim c)) (fx* 2 (lin-val-dim c))))
+  (def- lin-qkvz-dim ((c QNConfig)) -> i64 (fx+ (fx* 2 (lin-key-dim c)) (fx* 2 (lin-val-dim c))))
 
   ;; Linear-attention in_proj_ba width (2*Hv).
-  (def- lin-ba-dim ((c QNConfig)) -> i64
-    (fx* 2 (qnconfig-lin-v-heads c)))
+  (def- lin-ba-dim ((c QNConfig)) -> i64 (fx* 2 (qnconfig-lin-v-heads c)))
 
-  ;; Joins command tokens with spaces.
-  (def- j ((xs (list any))) -> str
-    (string-join (map-str xs) " "))
-
-  ;; Converts each element to a string.
-  (def- map-str ((xs (list any))) -> (list str)
-    (if (null xs) nil (cons (if (stringp (car xs)) (car xs) (str (car xs))) (map-str (cdr xs)))))
-
-  ;; Unwraps an (ok . v) result or raises with context.
-  (def- ok! ((what str) (r (pair sym any))) -> any
-    (if (eq (car r) 'ok) (cdr r) (error (cat "qwen3_next_serve: " what ": " (str (cdr r))))))
-
-  ;; Repeats integer v n times.
-  (def- rep ((v i64) (n i64)) -> (list i64)
-    (_cu/rep-go v n nil))
-
-  ;; List of n nils.
-  (def- rep-nil ((n i64) (acc (list any))) -> (list any)
-    (if (fx<= n 0) acc (rep-nil (fx- n 1) (cons nil acc))))
-
-  ;; Allocates and zero-fills a device slot.
-  (def- zalloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
-    (let ((h (l3/l3-alloc! sess dt n)))
-      (l3/l3-call! sess (j (list "XFORM_ZERO" h n)))
-      h))
-
-  ;; Fills a mutable i32-vec from a list.
-  (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
-    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
-
-  ;; Uploads an i32 list into a fresh device slot.
-  (def- upload-i32! ((sess rt/RtSession) (xs (list i64))) -> i64 (!io !fs !net !try)
-    (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
-      (ok! "upload i32" (rt/rt-upload-i32 sess (fill-i32 xs v 0)))))
-
-  ;; Overwrites an existing i32 slot in place (keeps device address fixed for CUDA Graphs).
-  (def- update-i32! ((sess rt/RtSession) (dst i64) (xs (list i64))) -> bool (!io !fs !net !try)
-    (let ((src (upload-i32! sess xs)))
-      (l3/l3-call! sess (cat "COPY_INTO " (str src) " " (str dst)))
-      (l3/l3-call! sess (cat "FREE " (str src)))
-      t))
-
-  ;; Byte value of two hex digits at offset o.
-  (def- hexbyte ((h str) (o i64)) -> i64
-    (fx+ (fx* 16 (_cu/hexdig (byte h o))) (_cu/hexdig (byte h (fx+ o 1)))))
-
-  ;; Decodes little-endian i32 values from lowercase hex.
-  (def- hex-i32s ((hex str) (i i64) (n i64) (acc (list i64))) -> (list i64)
-    (if (fx>= i n)
-      (reverse acc)
-      (let* ((o (fx* i 8))
-             (u (fxor (fxor (hexbyte hex o) (fxshl (hexbyte hex (fx+ o 2)) 8))
-                      (fxor (fxshl (hexbyte hex (fx+ o 4)) 16) (fxshl (hexbyte hex (fx+ o 6)) 24)))))
-        (hex-i32s hex (fx+ i 1) n (cons (if (fx>= u 2147483648) (fx- u 4294967296) u) acc)))))
-
-  ;; Reads an i32 device slot of n elements via DOWNLOAD_INLINE fast path.
-  (def- download-i32! ((sess rt/RtSession) (h i64) (n i64)) -> (list i64) (!io !fs-ro !net !try)
-    (let* ((p (l3/l3-call! sess (cat "DOWNLOAD_INLINE " (str h))))
-           (parts (s/split-ws p)))
-      (if (and (fx= (length parts) 3) (equal (car parts) "INLINE"))
-        (hex-i32s (nth 2 parts) 0 n nil)
-        (_cu/i32-list (ok! "download i32" (rt/rt-download-i32 sess h)) 0 n nil))))
+  ;; Unwraps an (ok . v) result or raises with qwen3_next_serve context.
+  (def- ok! ((what str) (r (pair sym any))) -> any (mru/must "qwen3_next_serve: " what r))
 
   ;; Counts full-attention layers in [l, nl).
   (def- count-full-layers ((c QNConfig) (l i64) (acc i64)) -> i64
-    (if (fx>= l (qnconfig-n-layers c))
-      acc
+    (if (fx>= l (qnconfig-n-layers c)) acc
       (count-full-layers c (fx+ l 1) (if (qn-is-full-layer c l) (fx+ acc 1) acc))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Synthetic HF-layout Qwen3-Next checkpoint generator
-  ;; ---------------------------------------------------------------------------
-
-  ;; Appends routed expert parameter specs for experts e..ne-1 of layer l (reversed).
-  (def- expert-params ((l i64) (e i64) (ne i64) (d i64) (mf i64) (os f64) (acc (list any))) -> (list any)
-    (if (fx>= e ne)
-      acc
-      (let ((pfx (cat "mlp.experts." (str e) ".")))
-        (expert-params l (fx+ e 1) ne d mf os
-                       (append (list (list (_cu/lname l (cat pfx "down_proj.weight")) (list d mf) 0.0 os)
-                                     (list (_cu/lname l (cat pfx "up_proj.weight")) (list mf d) 0.0 0.02)
-                                     (list (_cu/lname l (cat pfx "gate_proj.weight")) (list mf d) 0.0 0.02))
-                               acc)))))
+  ;; --- Synthetic HF-layout Qwen3-Next checkpoint generator ---
 
   ;; Appends attention parameter specs for one layer (DeltaNet or Full Gated Attn, reversed).
   (def- attn-params ((c QNConfig) (l i64) (os f64) (acc (list any))) -> (list any)
@@ -292,8 +169,7 @@
 
   ;; Appends all parameter specs for layers l..nl-1 (reversed).
   (def- layer-params ((c QNConfig) (l i64) (acc (list any))) -> (list any)
-    (if (fx>= l (qnconfig-n-layers c))
-      acc
+    (if (fx>= l (qnconfig-n-layers c)) acc
       (let* ((d (qnconfig-dim c)) (ne (qnconfig-n-experts c)) (mf (qnconfig-moe-ffn c)) (sf (qnconfig-shared-ffn c))
              (os (f64/ 0.02 (f64sqrt (f64 (fx* 2 (qnconfig-n-layers c))))))
              (a0 (append (list (list (_cu/lname l "post_attention_layernorm.weight") (list d) 0.0 0.05)
@@ -306,114 +182,72 @@
                                (list (_cu/lname l "mlp.shared_expert.gate_proj.weight") (list sf d) 0.0 0.02)
                                (list (_cu/lname l "mlp.gate.weight") (list ne d) 0.0 0.05))
                          a1))
-             (a3 (expert-params l 0 ne d mf os a2)))
+             (a3 (mru/expert-params l 0 ne d mf os a2)))
         (layer-params c (fx+ l 1) a3))))
-
-  ;; Generates deterministic Philox bf16 tensors and adds them to safetensors writer wid.
-  (def- gen-params ((sess rt/RtSession) (wid i64) (ps (list any)) (seed i64) (idx i64)) -> bool (!io !net !try)
-    (if (null ps)
-      t
-      (let* ((p (car ps))
-             (h (l3/l3-alloc! sess "bf16" (_cu/prod (nth 1 p)))))
-        (l3/l3-call! sess (j (list "L3_RANDN" h seed idx (nth 2 p) (nth 3 p))))
-        (ok! "save add" (st/st-save-add! sess wid (nth 0 p) (nth 1 p) h))
-        (gen-params sess wid (cdr ps) seed (fx+ idx 1)))))
 
   ;; Writes a synthetic HF-layout Qwen3-Next checkpoint to path: (ok . bytes).
   (def qn-make-random-checkpoint! ((sess rt/RtSession) (c QNConfig) (path str) (seed i64) (lm-std f64))
     -> (pair sym any) (!io !net !try)
-    (let ((b (st/st-save-begin! sess path)))
-      (if (eq (car b) 'err)
-        b
-        (let* ((wid (cdr b))
-               (_e (rt/rt-epoch-push sess))
-               (head (list (list "model.embed_tokens.weight" (list (qnconfig-vocab c) (qnconfig-dim c)) 0.0 0.02)))
-               (mid (reverse (layer-params c 0 nil)))
-               (tail (list (list "model.norm.weight" (list (qnconfig-dim c)) 0.0 0.05)
-                           (list "lm_head.weight" (list (qnconfig-vocab c) (qnconfig-dim c)) 0.0 lm-std)))
-               (ps (append head (append mid tail)))
-               (r (xa-try (lambda ()
-                            (gen-params sess wid ps seed 0)
-                            (ok! "save commit" (st/st-save-commit! sess wid)))))
-               (_p (rt/rt-epoch-pop sess nil)))
-          (if (eq (at r 0) 'ok)
-            (cons 'ok (at r 1))
-            (let ((_a (st/st-save-abort! sess wid))) (cons 'err (str (at r 1)))))))))
+    (let* ((head (list (list "model.embed_tokens.weight" (list (qnconfig-vocab c) (qnconfig-dim c)) 0.0 0.02)))
+           (mid (reverse (layer-params c 0 nil)))
+           (tail (list (list "model.norm.weight" (list (qnconfig-dim c)) 0.0 0.05)
+                       (list "lm_head.weight" (list (qnconfig-vocab c) (qnconfig-dim c)) 0.0 lm-std)))
+           (ps (append head (append mid tail))))
+      (mru/with-save-epoch! sess path
+        (lambda (wid) (mru/gen-params! sess "qwen3_next_serve: " wid ps seed 0)
+          (ok! "save commit" (st/st-save-commit! sess wid))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Model loading (stream-quantizing 48 layers x 512 experts on GPU)
-  ;; ---------------------------------------------------------------------------
+  ;; --- Model loading (stream-quantizing 48 layers x 512 experts on GPU) ---
 
   ;; Per-layer device handles for either Gated DeltaNet (is-full=nil) or Full Gated Attention (is-full=t).
   (struct QNLayer
-    (is-full bool)
-    (attn-norm i64) (ffn-norm i64)
+    (is-full bool) (attn-norm i64) (ffn-norm i64)
     ;; Full attention handles (0 for DeltaNet layers)
     (q-norm i64) (k-norm i64) (fqkv-p i64) (fqkv-s i64) (fo-p i64) (fo-s i64)
     ;; Gated DeltaNet handles (0 for full-attention layers)
-    (qkvz-p i64) (qkvz-s i64) (ba-w i64) (conv-w i64) (a-log i64) (dt-bias i64) (lin-norm i64)
-    (lo-p i64) (lo-s i64)
+    (qkvz-p i64) (qkvz-s i64) (ba-w i64) (conv-w i64) (a-log i64) (dt-bias i64) (lin-norm i64) (lo-p i64) (lo-s i64)
     ;; 512-expert MoE + gated shared expert handles (all layers)
     (router i64) (gu-p i64) (gu-s i64) (dn-p i64) (dn-s i64)
     (sh-gate i64) (sh-gu-p i64) (sh-gu-s i64) (sh-dn-p i64) (sh-dn-s i64))
 
   ;; Loaded W4A16 Qwen3-Next hybrid model.
   (struct QNModel
-    (cfg QNConfig)
-    (embed i64) (final-norm i64)
-    (lm-mode sym) (lm-head i64) (lm-p i64) (lm-s i64)
-    (layers (list QNLayer))
-    (handles (list i64))
-    (load-ms f64)
-    (weight-bytes i64)
-    (active-bytes i64))
-
-  ;; Allocates W4T storage for an [n, k] projection: (packed . scales).
-  (def- alloc-w4! ((sess rt/RtSession) (n i64) (k i64)) -> (pair i64 i64) (!io !net !try)
-    (cons (l3/l3-alloc! sess "u32" (w4t/w4t-packed-numel n k))
-          (l3/l3-alloc! sess "f32" (fx* n (fx/ k 128)))))
-
-  ;; Loads and W4-quantizes one fused dense projection.
-  (def- load-w4! ((sess rt/RtSession) (fid i64) (n i64) (k i64) (names (list str))) -> (pair i64 i64) (!io !net !try)
-    (let ((ps (alloc-w4! sess n k)))
-      (ok! (cat "quantize " (car names)) (st/st-load-quant-w4! sess fid (car ps) (cdr ps) 0 128 names))
-      ps))
-
-  ;; Bytes of one W4T packed [n, k] matrix plus f32 group-128 scales.
-  (def- w4-bytes ((n i64) (k i64)) -> i64
-    (fx+ (fx* 4 (w4t/w4t-packed-numel n k)) (fx* 4 (fx* n (fx/ k 128)))))
+    (cfg QNConfig) (embed i64) (final-norm i64) (lm-mode sym) (lm-head i64) (lm-p i64) (lm-s i64)
+    (layers (list QNLayer)) (handles (list i64)) (load-ms f64) (weight-bytes i64) (active-bytes i64))
 
   ;; Loads and W4-quantizes one hybrid Qwen3-Next layer (DeltaNet or Full Gated Attn + 512E MoE + Shared).
   (def- load-one-layer! ((sess rt/RtSession) (fid i64) (c QNConfig) (l i64)) -> QNLayer (!io !net !try)
-    (let* ((d (qnconfig-dim c)) (full (qn-is-full-layer c l))
+    (let* ((d (qnconfig-dim c)) (full (qn-is-full-layer c l)) (pfx "qwen3_next_serve: ")
            (an (ok! "attn norm" (st/st-load! sess fid (_cu/lname l "input_layernorm.weight") "bf16")))
            (fn (ok! "ffn norm" (st/st-load! sess fid (_cu/lname l "post_attention_layernorm.weight") "bf16")))
            (qn (if full (ok! "q norm" (st/st-load! sess fid (_cu/lname l "self_attn.q_norm.weight") "bf16")) 0))
            (kn (if full (ok! "k norm" (st/st-load! sess fid (_cu/lname l "self_attn.k_norm.weight") "bf16")) 0))
            (fqkv (if full
-                   (load-w4! sess fid (fqkv-width c) d
-                             (list (_cu/lname l "self_attn.q_proj.weight") (_cu/lname l "self_attn.k_proj.weight")
-                                   (_cu/lname l "self_attn.v_proj.weight")))
+                   (mru/load-w4! sess pfx fid (fqkv-width c) d
+                                 (list (_cu/lname l "self_attn.q_proj.weight") (_cu/lname l "self_attn.k_proj.weight")
+                                       (_cu/lname l "self_attn.v_proj.weight")))
                    (cons 0 0)))
-           (fo (if full (load-w4! sess fid d (fq-width c) (list (_cu/lname l "self_attn.o_proj.weight"))) (cons 0 0)))
-           (qkvz (if full (cons 0 0) (load-w4! sess fid (lin-qkvz-dim c) d (list (_cu/lname l "linear_attn.in_proj_qkvz.weight")))))
+           (fo (if full (mru/load-w4! sess pfx fid d (fq-width c) (list (_cu/lname l "self_attn.o_proj.weight"))) (cons 0 0)))
+           (qkvz (if full (cons 0 0)
+                   (mru/load-w4! sess pfx fid (lin-qkvz-dim c) d (list (_cu/lname l "linear_attn.in_proj_qkvz.weight")))))
            (baw (if full 0 (ok! "in_proj_ba" (st/st-load! sess fid (_cu/lname l "linear_attn.in_proj_ba.weight") "bf16"))))
            (cw (if full 0 (ok! "conv1d" (st/st-load! sess fid (_cu/lname l "linear_attn.conv1d.weight") "bf16"))))
            (alog (if full 0 (ok! "A_log" (st/st-load! sess fid (_cu/lname l "linear_attn.A_log") "bf16"))))
            (dtb (if full 0 (ok! "dt_bias" (st/st-load! sess fid (_cu/lname l "linear_attn.dt_bias") "bf16"))))
            (lnrm (if full 0 (ok! "lin norm" (st/st-load! sess fid (_cu/lname l "linear_attn.norm.weight") "bf16"))))
-           (lo (if full (cons 0 0) (load-w4! sess fid d (lin-val-dim c) (list (_cu/lname l "linear_attn.out_proj.weight")))))
+           (lo (if full (cons 0 0)
+                 (mru/load-w4! sess pfx fid d (lin-val-dim c) (list (_cu/lname l "linear_attn.out_proj.weight")))))
            (ne (qnconfig-n-experts c)) (mf (qnconfig-moe-ffn c)) (sf (qnconfig-shared-ffn c))
            (rtr (ok! "router" (st/st-load! sess fid (_cu/lname l "mlp.gate.weight") "bf16")))
            (gup (l3/l3-alloc! sess "u32" (fx* ne (w4t/w4t-packed-numel (fx* 2 mf) d))))
            (gus (l3/l3-alloc! sess "f32" (fx* ne (fx* (fx* 2 mf) (fx/ d 128)))))
            (dnp (l3/l3-alloc! sess "u32" (fx* ne (w4t/w4t-packed-numel d mf))))
            (dns (l3/l3-alloc! sess "f32" (fx* ne (fx* d (fx/ mf 128)))))
-           (_ml (l3/l3-call! sess (j (list "DN_LOAD_MOE_LAYER_W4" fid l ne mf d gup gus dnp dns))))
+           (_ml (l3/l3-call! sess (mru/j (list "DN_LOAD_MOE_LAYER_W4" fid l ne mf d gup gus dnp dns))))
            (sg (ok! "shared gate" (st/st-load! sess fid (_cu/lname l "mlp.shared_expert_gate.weight") "bf16")))
-           (sgu (load-w4! sess fid (fx* 2 sf) d
-                          (list (_cu/lname l "mlp.shared_expert.gate_proj.weight") (_cu/lname l "mlp.shared_expert.up_proj.weight"))))
-           (sdn (load-w4! sess fid d sf (list (_cu/lname l "mlp.shared_expert.down_proj.weight")))))
+           (sgu (mru/load-w4! sess pfx fid (fx* 2 sf) d
+                              (list (_cu/lname l "mlp.shared_expert.gate_proj.weight") (_cu/lname l "mlp.shared_expert.up_proj.weight"))))
+           (sdn (mru/load-w4! sess pfx fid d sf (list (_cu/lname l "mlp.shared_expert.down_proj.weight")))))
       (make-qnlayer full an fn qn kn (car fqkv) (cdr fqkv) (car fo) (cdr fo)
                     (car qkvz) (cdr qkvz) baw cw alog dtb lnrm (car lo) (cdr lo)
                     rtr gup gus dnp dns sg (car sgu) (cdr sgu) (car sdn) (cdr sdn))))
@@ -421,51 +255,39 @@
   ;; Loads layers l..nl-1 into a list.
   (def- load-layers ((sess rt/RtSession) (fid i64) (c QNConfig) (l i64) (acc (list QNLayer))) -> (list QNLayer)
     (!io !net !try)
-    (if (fx>= l (qnconfig-n-layers c))
-      (reverse acc)
+    (if (fx>= l (qnconfig-n-layers c)) (reverse acc)
       (load-layers sess fid c (fx+ l 1) (cons (load-one-layer! sess fid c l) acc))))
-
-  ;; Collects all non-zero device handles owned by layers.
-  (def- nz ((xs (list i64)) (acc (list i64))) -> (list i64)
-    (cond ((null xs) acc) ((fx> (car xs) 0) (nz (cdr xs) (cons (car xs) acc))) (t (nz (cdr xs) acc))))
 
   ;; Collects all device handles across layer list ls.
   (def- layer-handles ((ls (list QNLayer)) (acc (list i64))) -> (list i64)
-    (if (null ls)
-      acc
+    (if (null ls) acc
       (let* ((x (car ls))
              (hs (list (qnlayer-attn-norm x) (qnlayer-ffn-norm x) (qnlayer-q-norm x) (qnlayer-k-norm x)
                        (qnlayer-fqkv-p x) (qnlayer-fqkv-s x) (qnlayer-fo-p x) (qnlayer-fo-s x)
                        (qnlayer-qkvz-p x) (qnlayer-qkvz-s x) (qnlayer-ba-w x) (qnlayer-conv-w x)
-                       (qnlayer-a-log x) (qnlayer-dt-bias x) (qnlayer-lin-norm x)
-                       (qnlayer-lo-p x) (qnlayer-lo-s x)
+                       (qnlayer-a-log x) (qnlayer-dt-bias x) (qnlayer-lin-norm x) (qnlayer-lo-p x) (qnlayer-lo-s x)
                        (qnlayer-router x) (qnlayer-gu-p x) (qnlayer-gu-s x) (qnlayer-dn-p x) (qnlayer-dn-s x)
                        (qnlayer-sh-gate x) (qnlayer-sh-gu-p x) (qnlayer-sh-gu-s x) (qnlayer-sh-dn-p x) (qnlayer-sh-dn-s x))))
-        (layer-handles (cdr ls) (nz hs acc)))))
+        (layer-handles (cdr ls) (mru/nonzero hs acc)))))
 
   ;; Computes total resident weight bytes and per-token active weight bytes.
   (def- model-byte-stats ((c QNConfig) (lm-mode sym)) -> (pair i64 i64)
     (let* ((d (qnconfig-dim c)) (v (qnconfig-vocab c)) (nl (qnconfig-n-layers c))
            (nf (count-full-layers c 0 0)) (nd (fx- nl nf))
            (full-a (fx+ (fx* 4 (fx+ d (qnconfig-head-dim c)))
-                        (fx+ (w4-bytes (fqkv-width c) d) (w4-bytes d (fq-width c)))))
+                        (fx+ (mru/w4-bytes (fqkv-width c) d) (mru/w4-bytes d (fq-width c)))))
            (dn-a (fx+ (fx* 2 (fx+ (fx* 2 d) (fx+ (fx* (lin-ba-dim c) d)
                                                  (fx+ (fx* (lin-conv-dim c) (qnconfig-conv-k c))
                                                       (fx+ (fx* 2 (qnconfig-lin-v-heads c)) (qnconfig-lin-v-dim c))))))
-                      (fx+ (w4-bytes (lin-qkvz-dim c) d) (w4-bytes d (lin-val-dim c)))))
-           (exp1 (fx+ (w4-bytes (fx* 2 (qnconfig-moe-ffn c)) d) (w4-bytes d (qnconfig-moe-ffn c))))
-           (sh1 (fx+ (fx* 2 d) (fx+ (w4-bytes (fx* 2 (qnconfig-shared-ffn c)) d) (w4-bytes d (qnconfig-shared-ffn c)))))
+                      (fx+ (mru/w4-bytes (lin-qkvz-dim c) d) (mru/w4-bytes d (lin-val-dim c)))))
+           (exp1 (fx+ (mru/w4-bytes (fx* 2 (qnconfig-moe-ffn c)) d) (mru/w4-bytes d (qnconfig-moe-ffn c))))
+           (sh1 (fx+ (fx* 2 d) (fx+ (mru/w4-bytes (fx* 2 (qnconfig-shared-ffn c)) d) (mru/w4-bytes d (qnconfig-shared-ffn c)))))
            (rtr-b (fx* 2 (fx* (qnconfig-n-experts c) d)))
            (ffn-tot (fx+ rtr-b (fx+ sh1 (fx* (qnconfig-n-experts c) exp1))))
-           (ffn-act (fx+ rtr-b (fx+ sh1 (fx* (qnconfig-top-k c) exp1))))
-           (emb-b (fx* 2 (fx* v d)))
-           (lm-b (if (eq lm-mode 'w4) (w4-bytes v d) emb-b)))
+           (ffn-act (fx+ rtr-b (fx+ sh1 (fx* (qnconfig-top-k c) exp1)))) (emb-b (fx* 2 (fx* v d)))
+           (lm-b (if (eq lm-mode 'w4) (mru/w4-bytes v d) emb-b)))
       (cons (fx+ (fx* nf full-a) (fx+ (fx* nd dn-a) (fx+ (fx* nl ffn-tot) (fx+ emb-b (fx+ (fx* 2 d) lm-b)))))
             (fx+ (fx* nf full-a) (fx+ (fx* nd dn-a) (fx+ (fx* nl ffn-act) (fx+ (fx* 2 d) lm-b)))))))
-
-  ;; Opens a single .safetensors file or a multi-shard .index.json.
-  (def- open-ckpt! ((sess rt/RtSession) (path str)) -> (pair sym any) (!io !net !try)
-    (if (s/ends-with path ".index.json") (st/st-open-index! sess path) (st/st-open! sess path)))
 
   ;; Model loading body inside an open epoch: (ok . QNModel) or (err . msg).
   (def- load-body ((sess rt/RtSession) (c QNConfig) (fid i64) (lm-mode sym)) -> (pair sym any) (!io !net !try)
@@ -477,7 +299,8 @@
                               (fnorm (ok! "final norm" (st/st-load! sess fid "model.norm.weight" "bf16")))
                               (lmh (if (eq lm-mode 'w4) 0 (ok! "lm head" (st/st-load! sess fid "lm_head.weight" "bf16"))))
                               (lmq (if (eq lm-mode 'w4)
-                                     (load-w4! sess fid (qnconfig-vocab c) (qnconfig-dim c) (list "lm_head.weight"))
+                                     (mru/load-w4! sess "qwen3_next_serve: " fid (qnconfig-vocab c) (qnconfig-dim c)
+                                                   (list "lm_head.weight"))
                                      (cons 0 0)))
                               (_s (l3/l3-call! sess "SYNC"))
                               (lm-hs (if (eq lm-mode 'w4) (list (car lmq) (cdr lmq)) (list lmh)))
@@ -489,36 +312,16 @@
 
   ;; Loads a HF-layout Qwen3-Next checkpoint from path (file or .index.json): (ok . QNModel).
   (def qn-load! ((sess rt/RtSession) (c QNConfig) (path str) (lm-mode sym)) -> (pair sym any) (!io !net !try)
-    (let ((o (open-ckpt! sess path)))
-      (if (eq (car o) 'err)
-        o
-        (let* ((fid (car (cdr o)))
-               (_e (rt/rt-epoch-push sess))
-               (r (load-body sess c fid lm-mode))
-               (_c (st/st-close! sess fid)))
-          (if (eq (car r) 'ok)
-            (let ((p (rt/rt-epoch-pop sess (qnmodel-handles (cdr r))))) (if (eq (car p) 'err) p r))
-            (let ((_p (rt/rt-epoch-pop sess nil))) r))))))
+    (mru/load-ckpt-common! sess path (lambda (fid) (load-body sess c fid lm-mode))
+                           (lambda (m) (qnmodel-handles m))))
 
   ;; Loads a HF Qwen3-Next checkpoint directory with optional layer limit (0 = all layers): (ok . QNModel).
   (def qn-load-dir-layers! ((sess rt/RtSession) (dir str) (lm-mode sym) (layer-limit i64)) -> (pair sym any)
     (!io !fs-ro !net !try)
-    (let* ((cfg-path (sh/path-join dir "config.json"))
-           (idx-path (sh/path-join dir "model.safetensors.index.json"))
-           (one-path (sh/path-join dir "model.safetensors"))
-           (ckpt-path (cond ((sh/file-p idx-path) idx-path) ((sh/file-p one-path) one-path) (t ""))))
-      (cond
-        ((not (sh/file-p cfg-path)) (cons 'err (cat "qn-load-dir!: missing " cfg-path)))
-        ((fx= (len ckpt-path) 0) (cons 'err (cat "qn-load-dir!: missing safetensors in " dir)))
-        (t
-         (let ((raw (xa-try (lambda () (read-file cfg-path)))))
-           (if (not (eq (at raw 0) 'ok))
-             (cons 'err (cat "qn-load-dir!: failed to read " cfg-path))
-             (let ((parsed (qn-parse-config-json (at raw 1))))
-               (if (eq (car parsed) 'err)
-                 parsed
-                 (let ((c (if (fx> layer-limit 0) (qn-config-with-layers (cdr parsed) layer-limit) (cdr parsed))))
-                   (qn-load! sess c ckpt-path lm-mode))))))))))
+    (mru/load-dir-common! "qn-load-dir!" dir (lambda (raw) (qn-parse-config-json raw))
+                          (lambda (cfg ckpt)
+                            (qn-load! sess (if (fx> layer-limit 0) (qn-config-with-layers cfg layer-limit) cfg)
+                                      ckpt lm-mode))))
 
   ;; Loads a full HF Qwen3-Next checkpoint directory: (ok . QNModel).
   (def qn-load-dir! ((sess rt/RtSession) (dir str) (lm-mode sym)) -> (pair sym any) (!io !fs-ro !net !try)
@@ -528,76 +331,48 @@
   (def qn-model-free! ((sess rt/RtSession) (m QNModel)) -> bool (!io !net !try)
     (l3/l3-free-all! sess (qnmodel-handles m)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Hybrid Engine (O(1) DeltaNet states + 12-layer Paged KV + CUDA Graph)
-  ;; ---------------------------------------------------------------------------
+  ;; --- Hybrid Engine (O(1) DeltaNet states + 12-layer Paged KV + CUDA Graph) ---
 
   ;; Decode-time hybrid engine state; buffer addresses stay fixed for whole-step CUDA Graph replay.
   (struct QNEngine
-    (model QNModel)
-    (max-batch i64) (max-ctx i64) (mbps i64) (nblocks i64) (max-splits i64)
-    (sampling QNSampling)
+    (model QNModel) (max-batch i64) (max-ctx i64) (mbps i64) (nblocks i64) (max-splits i64) (sampling QNSampling)
     ;; Per-layer state lists (entries are 0 on layers of the opposite type)
-    (kc (list i64)) (vc (list i64))
-    (conv-st (list i64)) (rec-st (list i64))
+    (kc (list i64)) (vc (list i64)) (conv-st (list i64)) (rec-st (list i64))
     ;; Step control & RoPE buffers
     (tok i64) (ctx i64) (bt i64) (pos i64) (slots i64) (attn-len i64) (err i64) (step i64)
     (cos-tab i64) (sin-tab i64) (cos-rows i64) (sin-rows i64)
     ;; Shared decode activations
-    (h i64) (h2 i64) (xn i64) (xn2 i64)
-    (qkvz i64) (ba i64) (conv-qkv i64) (dn-o i64) (dn-gn i64)
+    (h i64) (h2 i64) (xn i64) (xn2 i64) (qkvz i64) (ba i64) (conv-qkv i64) (dn-o i64) (dn-gn i64)
     (fqkv i64) (fq i64) (fattn i64) (part-o i64) (part-m i64) (part-l i64)
     (rlogits i64) (tk-ids i64) (tk-wts i64) (exp-offs i64) (srt-pairs i64) (moe-inter i64) (moe-dtmp i64)
-    (sh-gu i64) (sh-act i64) (sh-out i64)
-    (logits i64) (ws i64) (sem i64) (wbuf i64)
-    (gid i64)
-    (handles (list i64))
-    (kv-bytes i64)
-    (state-bytes i64))
-
-  ;; Maximum split-K workspace floats needed by L3_W4_GEMM across all hybrid shapes.
-  (def- ws-need ((sess rt/RtSession) (m i64) (shapes (list any)) (acc i64)) -> i64 (!io !net !try)
-    (if (null shapes)
-      acc
-      (let* ((sh (car shapes))
-             (p (s/split-ws (l3/l3-call! sess (j (list "L3_PLAN" m (car sh) (nth 1 sh))))))
-             (w (s/parse-int-strict (nth 1 p))))
-        (ws-need sess m (cdr shapes) (if (fx> w acc) w acc)))))
+    (sh-gu i64) (sh-act i64) (sh-out i64) (logits i64) (ws i64) (sem i64) (wbuf i64) (gid i64) (handles (list i64))
+    (kv-bytes i64) (state-bytes i64))
 
   ;; Largest dequantized bf16 weight matrix needed during prefill.
   (def- max-wbuf ((c QNConfig)) -> i64
     (let* ((d (qnconfig-dim c))
-           (a (fx* (lin-qkvz-dim c) d))
-           (b (fx* (fqkv-width c) d))
-           (e (fx* d (lin-val-dim c)))
-           (f (fx* d (fq-width c)))
-           (g (fx* (fx* 2 (qnconfig-shared-ffn c)) d))
-           (m1 (if (fx> a b) a b))
-           (m2 (if (fx> e f) e f))
-           (m3 (if (fx> m1 m2) m1 m2)))
+           (a (fx* (lin-qkvz-dim c) d)) (b (fx* (fqkv-width c) d)) (e (fx* d (lin-val-dim c)))
+           (f (fx* d (fq-width c))) (g (fx* (fx* 2 (qnconfig-shared-ffn c)) d)) (m1 (if (fx> a b) a b))
+           (m2 (if (fx> e f) e f)) (m3 (if (fx> m1 m2) m1 m2)))
       (if (fx> g m3) g m3)))
 
   ;; Allocates per-layer KV pools (only for full-attn layers) and DeltaNet states (only for linear layers).
   (def- alloc-layer-states ((sess rt/RtSession) (c QNConfig) (l i64) (kv-n i64) (cst-n i64) (rst-n i64)
                             (kcs (list i64)) (vcs (list i64)) (csts (list i64)) (rsts (list i64))) -> (list (list i64)) (!io !net !try)
     (cond
-      ((fx>= l (qnconfig-n-layers c))
-       (list (reverse kcs) (reverse vcs) (reverse csts) (reverse rsts)))
+      ((fx>= l (qnconfig-n-layers c)) (list (reverse kcs) (reverse vcs) (reverse csts) (reverse rsts)))
       ((qn-is-full-layer c l)
-       (alloc-layer-states sess c (fx+ l 1) kv-n cst-n rst-n
-                           (cons (l3/l3-alloc! sess "bf16" kv-n) kcs)
-                           (cons (l3/l3-alloc! sess "bf16" kv-n) vcs)
-                           (cons 0 csts) (cons 0 rsts)))
+       (alloc-layer-states sess c (fx+ l 1) kv-n cst-n rst-n (cons (l3/l3-alloc! sess "bf16" kv-n) kcs)
+                           (cons (l3/l3-alloc! sess "bf16" kv-n) vcs) (cons 0 csts) (cons 0 rsts)))
       (t
-       (alloc-layer-states sess c (fx+ l 1) kv-n cst-n rst-n
-                           (cons 0 kcs) (cons 0 vcs)
-                           (cons (zalloc! sess "bf16" cst-n) csts)
-                           (cons (zalloc! sess "f32" rst-n) rsts)))))
+       (alloc-layer-states sess c (fx+ l 1) kv-n cst-n rst-n (cons 0 kcs) (cons 0 vcs)
+                           (cons (mru/zalloc-l3! sess "bf16" cst-n) csts)
+                           (cons (mru/zalloc-l3! sess "f32" rst-n) rsts)))))
 
   ;; Executes L3_W4_GEMM for x[m, k] @ W4^T -> out[m, n].
   (def- w4-gemm! ((sess rt/RtSession) (e QNEngine) (x i64) (wp i64) (ws i64) (out i64)
                   (m i64) (n i64) (k i64)) -> bool (!io !net !try)
-    (l3/l3-call! sess (j (list "L3_W4_GEMM" x wp ws 0 out (qnengine-ws e) (qnengine-sem e) m n k 0)))
+    (l3/l3-call! sess (mru/j (list "L3_W4_GEMM" x wp ws 0 out (qnengine-ws e) (qnengine-sem e) m n k 0)))
     t)
 
   ;; Emits attention sub-block of one decode layer (DeltaNet or Full Gated Attention).
@@ -609,10 +384,10 @@
         (let ((hq (qnconfig-n-heads c)) (hkv (qnconfig-n-kv c)) (hd (qnconfig-head-dim c))
               (rdim (qnconfig-rotary-dim c)) (sc (f64/ 1.0 (f64sqrt (f64 (qnconfig-head-dim c))))))
           (w4-gemm! sess e (qnengine-xn e) (qnlayer-fqkv-p ly) (qnlayer-fqkv-s ly) (qnengine-fqkv e) b (fqkv-width c) d)
-          (l3/l3-call! sess (j (list "DN_GATED_QKNORM_PROPE_KV_DECODE" (qnengine-fqkv e) (qnlayer-q-norm ly)
+          (l3/l3-call! sess (mru/j (list "DN_GATED_QKNORM_PROPE_KV_DECODE" (qnengine-fqkv e) (qnlayer-q-norm ly)
                                      (qnlayer-k-norm ly) (qnengine-cos-rows e) (qnengine-sin-rows e) (qnengine-slots e)
                                      (qnengine-fq e) kc vc b hq hkv hd rdim 16 eps)))
-          (l3/l3-call! sess (j (list "DN_PAGED_ATTN_GATED_DECODE" (qnengine-fq e) (qnengine-fqkv e) kc vc
+          (l3/l3-call! sess (mru/j (list "DN_PAGED_ATTN_GATED_DECODE" (qnengine-fq e) (qnengine-fqkv e) kc vc
                                      (qnengine-bt e) (qnengine-attn-len e) (qnengine-part-o e) (qnengine-part-m e)
                                      (qnengine-part-l e) (qnengine-fattn e) b hq hkv hd 16 (qnengine-mbps e)
                                      (qnengine-max-splits e) sc)))
@@ -621,15 +396,15 @@
               (dk (qnconfig-lin-k-dim c)) (dv (qnconfig-lin-v-dim c)) (ck (qnconfig-conv-k c)))
           (w4-gemm! sess e (qnengine-xn e) (qnlayer-qkvz-p ly) (qnlayer-qkvz-s ly) (qnengine-qkvz e) b (lin-qkvz-dim c) d)
           (if (fx<= b 16)
-            (l3/l3-call! sess (j (list "DN_MOE_ROUTER_GEMV_BF16" (qnengine-xn e) (qnlayer-ba-w ly) (qnengine-ba e)
+            (l3/l3-call! sess (mru/j (list "DN_MOE_ROUTER_GEMV_BF16" (qnengine-xn e) (qnlayer-ba-w ly) (qnengine-ba e)
                                        b (lin-ba-dim c) d)))
-            (l3/l3-call! sess (j (list "LT_GEMM" "none" (qnengine-xn e) (qnlayer-ba-w ly) (qnengine-ba e)
+            (l3/l3-call! sess (mru/j (list "LT_GEMM" "none" (qnengine-xn e) (qnlayer-ba-w ly) (qnengine-ba e)
                                        b (lin-ba-dim c) d 0 1 0 0))))
-          (l3/l3-call! sess (j (list "DN_CONV1D_SILU_DECODE" (qnengine-qkvz e) (qnlayer-conv-w ly) cst
+          (l3/l3-call! sess (mru/j (list "DN_CONV1D_SILU_DECODE" (qnengine-qkvz e) (qnlayer-conv-w ly) cst
                                      (qnengine-conv-qkv e) (qnengine-slots e) b hk hv dk dv ck)))
-          (l3/l3-call! sess (j (list "DN_RECURRENCE_STEP" (qnengine-conv-qkv e) (qnengine-ba e) (qnlayer-a-log ly)
+          (l3/l3-call! sess (mru/j (list "DN_RECURRENCE_STEP" (qnengine-conv-qkv e) (qnengine-ba e) (qnlayer-a-log ly)
                                      (qnlayer-dt-bias ly) rst (qnengine-dn-o e) (qnengine-slots e) b 1 hk hv dk dv 0)))
-          (l3/l3-call! sess (j (list "DN_GATED_RMSNORM_BF16" (qnengine-dn-o e) (qnengine-qkvz e) (qnlayer-lin-norm ly)
+          (l3/l3-call! sess (mru/j (list "DN_GATED_RMSNORM_BF16" (qnengine-dn-o e) (qnengine-qkvz e) (qnlayer-lin-norm ly)
                                      (qnengine-dn-gn e) b hk hv dk dv eps)))
           (w4-gemm! sess e (qnengine-dn-gn e) (qnlayer-lo-p ly) (qnlayer-lo-s ly) (qnengine-h2 e) b d (lin-val-dim c))))
       t))
@@ -640,31 +415,30 @@
     (let* ((c (qnmodel-cfg (qnengine-model e))) (b (qnengine-max-batch e))
            (d (qnconfig-dim c)) (eps (qnconfig-eps c))
            (ne (qnconfig-n-experts c)) (tk (qnconfig-top-k c)) (mf (qnconfig-moe-ffn c))
-           (sf (qnconfig-shared-ffn c)) (ntk (if (qnconfig-norm-topk c) 1 0))
-           (grp (fx> b 4)))
+           (sf (qnconfig-shared-ffn c)) (ntk (if (qnconfig-norm-topk c) 1 0)) (grp (fx> b 4)))
       (decode-attn! sess e ly kc vc cst rst)
-      (l3/l3-call! sess (j (list "DN_ADD_ZCRMSNORM_BF16" (qnengine-h e) (qnengine-h2 e) (qnlayer-ffn-norm ly)
+      (l3/l3-call! sess (mru/j (list "DN_ADD_ZCRMSNORM_BF16" (qnengine-h e) (qnengine-h2 e) (qnlayer-ffn-norm ly)
                                  (qnengine-h e) (qnengine-xn e) b d eps)))
       ;; 512-expert router + top-10 + active W4 experts
       (if (fx<= b 16)
-        (l3/l3-call! sess (j (list "DN_MOE_ROUTER_GEMV_BF16" (qnengine-xn e) (qnlayer-router ly)
+        (l3/l3-call! sess (mru/j (list "DN_MOE_ROUTER_GEMV_BF16" (qnengine-xn e) (qnlayer-router ly)
                                    (qnengine-rlogits e) b ne d)))
         (ok! "router gemm" (xf/xf-gemm! sess (qnengine-xn e) (qnlayer-router ly) (qnengine-rlogits e)
                                         1 b ne d nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
-      (l3/l3-call! sess (j (list "DN_MOE_ROUTE_TOPK" (qnengine-rlogits e) (qnengine-tk-ids e) (qnengine-tk-wts e)
+      (l3/l3-call! sess (mru/j (list "DN_MOE_ROUTE_TOPK" (qnengine-rlogits e) (qnengine-tk-ids e) (qnengine-tk-wts e)
                                  b ne tk ntk)))
-      (l3/l3-call! sess (j (list "DN_MOE_W4_GATE_UP_SILU" (qnengine-xn e) (qnlayer-gu-p ly) (qnlayer-gu-s ly)
+      (l3/l3-call! sess (mru/j (list "DN_MOE_W4_GATE_UP_SILU" (qnengine-xn e) (qnlayer-gu-p ly) (qnlayer-gu-s ly)
                                  (qnengine-tk-ids e) (if grp (qnengine-exp-offs e) 0) (if grp (qnengine-srt-pairs e) 0)
                                  (qnengine-moe-inter e) b mf d ne tk)))
-      (l3/l3-call! sess (j (list "DN_MOE_W4_DOWN_ACC" (qnengine-moe-inter e) (qnlayer-dn-p ly) (qnlayer-dn-s ly)
+      (l3/l3-call! sess (mru/j (list "DN_MOE_W4_DOWN_ACC" (qnengine-moe-inter e) (qnlayer-dn-p ly) (qnlayer-dn-s ly)
                                  (qnengine-tk-ids e) (qnengine-tk-wts e) (if grp (qnengine-exp-offs e) 0)
                                  (if grp (qnengine-srt-pairs e) 0) (if grp (qnengine-moe-dtmp e) 0)
                                  (qnengine-h2 e) b d mf ne tk)))
       ;; Gated shared expert + fused residual add + next zero-centered RMSNorm
       (w4-gemm! sess e (qnengine-xn e) (qnlayer-sh-gu-p ly) (qnlayer-sh-gu-s ly) (qnengine-sh-gu e) b (fx* 2 sf) d)
-      (l3/l3-call! sess (j (list "L3_SWIGLU_FUSED_BF16" (qnengine-sh-gu e) (qnengine-sh-act e) b sf)))
+      (l3/l3-call! sess (mru/j (list "L3_SWIGLU_FUSED_BF16" (qnengine-sh-gu e) (qnengine-sh-act e) b sf)))
       (w4-gemm! sess e (qnengine-sh-act e) (qnlayer-sh-dn-p ly) (qnlayer-sh-dn-s ly) (qnengine-sh-out e) b d sf)
-      (l3/l3-call! sess (j (list "DN_ADD_GATED_SHARED_ZCRMSNORM_BF16" (qnengine-h e) (qnengine-h2 e)
+      (l3/l3-call! sess (mru/j (list "DN_ADD_GATED_SHARED_ZCRMSNORM_BF16" (qnengine-h e) (qnengine-h2 e)
                                  (qnengine-sh-out e) (qnengine-xn e) (qnlayer-sh-gate ly) next-norm
                                  (qnengine-h e) (qnengine-xn e) b d eps)))
       t))
@@ -673,8 +447,7 @@
   (def- decode-layers! ((sess rt/RtSession) (e QNEngine) (ls (list QNLayer))
                         (kcs (list i64)) (vcs (list i64)) (csts (list i64)) (rsts (list i64)))
     -> bool (!io !net !try)
-    (if (null ls)
-      t
+    (if (null ls) t
       (let ((next (if (null (cdr ls)) (qnmodel-final-norm (qnengine-model e)) (qnlayer-attn-norm (car (cdr ls))))))
         (decode-layer! sess e (car ls) next (car kcs) (car vcs) (car csts) (car rsts))
         (decode-layers! sess e (cdr ls) (cdr kcs) (cdr vcs) (cdr csts) (cdr rsts)))))
@@ -683,7 +456,7 @@
   (def- lm-head! ((sess rt/RtSession) (e QNEngine) (x i64) (logits i64) (m i64)) -> bool (!io !net !try)
     (let* ((md (qnengine-model e)) (c (qnmodel-cfg md)))
       (if (eq (qnmodel-lm-mode md) 'w4)
-        (l3/l3-call! sess (j (list "L3_W4_GEMM" x (qnmodel-lm-p md) (qnmodel-lm-s md) 0 logits
+        (l3/l3-call! sess (mru/j (list "L3_W4_GEMM" x (qnmodel-lm-p md) (qnmodel-lm-s md) 0 logits
                                    (qnengine-ws e) (qnengine-sem e) m (qnconfig-vocab c) (qnconfig-dim c) 0)))
         (ok! "lm head gemm" (xf/xf-gemm! sess x (qnmodel-lm-head md) logits 1 m (qnconfig-vocab c) (qnconfig-dim c)
                                          nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
@@ -691,25 +464,22 @@
 
   ;; Samples next token ids from f32 logits [m, V].
   (def- sample! ((sess rt/RtSession) (e QNEngine) (logits i64) (tok i64) (m i64)) -> bool (!io !net !try)
-    (let* ((sp (qnengine-sampling e)) (v (qnconfig-vocab (qnmodel-cfg (qnengine-model e)))))
-      (if (not (f64> (qnsampling-temperature sp) 0.0))
-        (ok! "argmax" (cs/cs-argmax! sess logits tok m v))
-        (ok! "sample" (cs/cs-topk-topp! sess logits tok (qnengine-step e) m v (qnsampling-top-k sp)
-                                        (qnsampling-top-p sp) (qnsampling-temperature sp)
-                                        (qnsampling-seed sp) t)))
-      t))
+    (let ((sp (qnengine-sampling e)))
+      (mru/sample-logits! sess "qwen3_next_serve: " (qnsampling-temperature sp) (qnsampling-top-k sp)
+                          (qnsampling-top-p sp) (qnsampling-seed sp) (qnengine-step e)
+                          logits tok m (qnconfig-vocab (qnmodel-cfg (qnengine-model e))))))
 
   ;; Emits one full decode step (eager or inside CUDA Graph capture).
   (def- decode-step-ops! ((sess rt/RtSession) (e QNEngine)) -> bool (!io !net !try)
     (let* ((md (qnengine-model e)) (c (qnmodel-cfg md)) (b (qnengine-max-batch e))
            (first-norm (qnlayer-attn-norm (car (qnmodel-layers md)))))
-      (l3/l3-call! sess (j (list "L3_STEP_PREP" (qnengine-ctx e) (qnengine-bt e) (qnengine-tok e) 0
+      (l3/l3-call! sess (mru/j (list "L3_STEP_PREP" (qnengine-ctx e) (qnengine-bt e) (qnengine-tok e) 0
                                  (qnengine-pos e) (qnengine-slots e) (qnengine-attn-len e) (qnengine-cos-tab e)
                                  (qnengine-sin-tab e) (qnengine-cos-rows e) (qnengine-sin-rows e) b (qnengine-mbps e)
                                  (qnengine-max-ctx e) (qnengine-err e))))
       (ok! "embed" (xf/xf-embed-fwd-v! sess (qnmodel-embed md) (qnengine-tok e) nil (qnengine-h e) b (qnconfig-dim c)
                                        1 1 nil (qnconfig-vocab c) 0))
-      (l3/l3-call! sess (j (list "DN_ADD_ZCRMSNORM_BF16" (qnengine-h e) 0 first-norm 0 (qnengine-xn e)
+      (l3/l3-call! sess (mru/j (list "DN_ADD_ZCRMSNORM_BF16" (qnengine-h e) 0 first-norm 0 (qnengine-xn e)
                                  b (qnconfig-dim c) (qnconfig-eps c))))
       (decode-layers! sess e (qnmodel-layers md) (qnengine-kc e) (qnengine-vc e)
                       (qnengine-conv-st e) (qnengine-rec-st e))
@@ -737,12 +507,8 @@
   ;; Builds a hybrid engine for up to max-batch sequences of max-ctx tokens and optionally captures its CUDA Graph.
   (def qn-engine-new! ((sess rt/RtSession) (md QNModel) (max-batch i64) (max-ctx i64) (sp QNSampling)
                        (use-graph bool)) -> (pair sym any) (!io !fs !net !try)
-    (let* ((_e (rt/rt-epoch-push sess))
-           (r (xa-try (lambda () (engine-new sess md max-batch max-ctx sp use-graph)))))
-      (if (eq (at r 0) 'ok)
-        (let ((p (rt/rt-epoch-pop sess (qnengine-handles (at r 1)))))
-          (if (eq (car p) 'err) p (cons 'ok (at r 1))))
-        (let ((_p (rt/rt-epoch-pop sess nil))) (cons 'err (str (at r 1)))))))
+    (mru/engine-new-epoch! sess (lambda () (engine-new sess md max-batch max-ctx sp use-graph))
+                           (lambda (e) (qnengine-handles e))))
 
   ;; Allocates engine buffers, warms up kernels/cuBLAS, and captures the decode CUDA Graph when requested.
   (def- engine-new ((sess rt/RtSession) (md QNModel) (b i64) (max-ctx i64) (sp QNSampling) (use-graph bool))
@@ -754,54 +520,48 @@
            (c (qnmodel-cfg md)) (d (qnconfig-dim c)) (hd (qnconfig-head-dim c)) (half-rot (fx/ (qnconfig-rotary-dim c) 2))
            (v (qnconfig-vocab c)) (hq (qnconfig-n-heads c)) (hkv (qnconfig-n-kv c))
            (nl (qnconfig-n-layers c)) (nf (count-full-layers c 0 0)) (nd (fx- nl nf))
-           (mbps (fx/ (fx+ max-ctx 15) 16)) (nblocks (fx* b mbps))
-           (kv-n (fx* nblocks (fx* hkv (fx* 16 hd))))
+           (mbps (fx/ (fx+ max-ctx 15) 16)) (nblocks (fx* b mbps)) (kv-n (fx* nblocks (fx* hkv (fx* 16 hd))))
            (cst-n (fx* b (fx* (lin-conv-dim c) (qnconfig-conv-k c))))
            (rst-n (fx* b (fx* (qnconfig-lin-v-heads c) (fx* (qnconfig-lin-v-dim c) (qnconfig-lin-k-dim c)))))
            (sts (alloc-layer-states sess c 0 kv-n cst-n rst-n nil nil nil nil))
            (kc (nth 0 sts)) (vc (nth 1 sts)) (conv-st (nth 2 sts)) (rec-st (nth 3 sts))
-           (kv-bytes (fx* 4 (fx* nf kv-n)))
-           (state-bytes (fx* nd (fx+ (fx* 2 cst-n) (fx* 4 rst-n))))
+           (kv-bytes (fx* 4 (fx* nf kv-n))) (state-bytes (fx* nd (fx+ (fx* 2 cst-n) (fx* 4 rst-n))))
            (msplits (cond ((fx<= b 2) 32) ((fx<= b 8) 16) ((fx<= b 16) 8) (t 4)))
-           (tok (zalloc! sess "i32" b)) (ctx (upload-i32! sess (rep -1 b))) (bt (zalloc! sess "i32" (fx* b mbps)))
-           (pos (zalloc! sess "i32" b)) (slots (zalloc! sess "i32" b)) (attn-len (zalloc! sess "i32" b))
-           (err (zalloc! sess "i32" 1)) (step (ok! "step" (cs/cs-new-step! sess 0)))
+           (tok (mru/zalloc-l3! sess "i32" b)) (ctx (mru/upload-i32! sess "qwen3_next_serve: " (_cu/rep-go -1 b nil))) (bt (mru/zalloc-l3! sess "i32" (fx* b mbps)))
+           (pos (mru/zalloc-l3! sess "i32" b)) (slots (mru/zalloc-l3! sess "i32" b)) (attn-len (mru/zalloc-l3! sess "i32" b))
+           (err (mru/zalloc-l3! sess "i32" 1)) (step (ok! "step" (cs/cs-new-step! sess 0)))
            (cos-tab (l3/l3-alloc! sess "f32" (fx* max-ctx half-rot)))
            (sin-tab (l3/l3-alloc! sess "f32" (fx* max-ctx half-rot)))
-           (_rt (l3/l3-call! sess (j (list "L3_ROPE_TABLE" cos-tab sin-tab max-ctx half-rot (qnconfig-theta c)))))
-           (cos-rows (zalloc! sess "f32" (fx* b half-rot))) (sin-rows (zalloc! sess "f32" (fx* b half-rot)))
-           (h (zalloc! sess "bf16" (fx* b d))) (h2 (zalloc! sess "bf16" (fx* b d)))
-           (xn (zalloc! sess "bf16" (fx* b d))) (xn2 (zalloc! sess "bf16" (fx* b d)))
-           (qkvz (zalloc! sess "bf16" (fx* b (lin-qkvz-dim c)))) (ba (zalloc! sess "bf16" (fx* b (lin-ba-dim c))))
-           (conv-qkv (zalloc! sess "bf16" (fx* b (lin-conv-dim c))))
-           (dn-o (zalloc! sess "bf16" (fx* b (lin-val-dim c)))) (dn-gn (zalloc! sess "bf16" (fx* b (lin-val-dim c))))
-           (fqkv (zalloc! sess "bf16" (fx* b (fqkv-width c)))) (fq (zalloc! sess "bf16" (fx* b (fq-width c))))
-           (fattn (zalloc! sess "bf16" (fx* b (fq-width c))))
-           (part-o (zalloc! sess "f32" (fx* (fx* b hq) (fx* msplits hd))))
-           (part-m (zalloc! sess "f32" (fx* (fx* b hq) msplits)))
-           (part-l (zalloc! sess "f32" (fx* (fx* b hq) msplits)))
-           (rlogits (zalloc! sess "f32" (fx* b (qnconfig-n-experts c))))
-           (tk-ids (zalloc! sess "i32" (fx* b (qnconfig-top-k c))))
-           (tk-wts (zalloc! sess "f32" (fx* b (qnconfig-top-k c))))
-           (exp-offs (zalloc! sess "i32" (fx+ (qnconfig-n-experts c) 1)))
-           (srt-pairs (zalloc! sess "i32" (fx* b (qnconfig-top-k c))))
-           (moe-inter (zalloc! sess "bf16" (fx* (fx* b (qnconfig-top-k c)) (qnconfig-moe-ffn c))))
-           (moe-dtmp (zalloc! sess "f32" (fx* (fx* b (qnconfig-top-k c)) d)))
-           (sh-gu (zalloc! sess "bf16" (fx* b (fx* 2 (qnconfig-shared-ffn c)))))
-           (sh-act (zalloc! sess "bf16" (fx* b (qnconfig-shared-ffn c))))
-           (sh-out (zalloc! sess "bf16" (fx* b d)))
-           (logits (zalloc! sess "f32" (fx* b v)))
+           (_rt (l3/l3-call! sess (mru/j (list "L3_ROPE_TABLE" cos-tab sin-tab max-ctx half-rot (qnconfig-theta c)))))
+           (cos-rows (mru/zalloc-l3! sess "f32" (fx* b half-rot))) (sin-rows (mru/zalloc-l3! sess "f32" (fx* b half-rot)))
+           (h (mru/zalloc-l3! sess "bf16" (fx* b d))) (h2 (mru/zalloc-l3! sess "bf16" (fx* b d)))
+           (xn (mru/zalloc-l3! sess "bf16" (fx* b d))) (xn2 (mru/zalloc-l3! sess "bf16" (fx* b d)))
+           (qkvz (mru/zalloc-l3! sess "bf16" (fx* b (lin-qkvz-dim c)))) (ba (mru/zalloc-l3! sess "bf16" (fx* b (lin-ba-dim c))))
+           (conv-qkv (mru/zalloc-l3! sess "bf16" (fx* b (lin-conv-dim c))))
+           (dn-o (mru/zalloc-l3! sess "bf16" (fx* b (lin-val-dim c)))) (dn-gn (mru/zalloc-l3! sess "bf16" (fx* b (lin-val-dim c))))
+           (fqkv (mru/zalloc-l3! sess "bf16" (fx* b (fqkv-width c)))) (fq (mru/zalloc-l3! sess "bf16" (fx* b (fq-width c))))
+           (fattn (mru/zalloc-l3! sess "bf16" (fx* b (fq-width c))))
+           (part-o (mru/zalloc-l3! sess "f32" (fx* (fx* b hq) (fx* msplits hd))))
+           (part-m (mru/zalloc-l3! sess "f32" (fx* (fx* b hq) msplits)))
+           (part-l (mru/zalloc-l3! sess "f32" (fx* (fx* b hq) msplits)))
+           (rlogits (mru/zalloc-l3! sess "f32" (fx* b (qnconfig-n-experts c))))
+           (tk-ids (mru/zalloc-l3! sess "i32" (fx* b (qnconfig-top-k c))))
+           (tk-wts (mru/zalloc-l3! sess "f32" (fx* b (qnconfig-top-k c))))
+           (exp-offs (mru/zalloc-l3! sess "i32" (fx+ (qnconfig-n-experts c) 1)))
+           (srt-pairs (mru/zalloc-l3! sess "i32" (fx* b (qnconfig-top-k c))))
+           (moe-inter (mru/zalloc-l3! sess "bf16" (fx* (fx* b (qnconfig-top-k c)) (qnconfig-moe-ffn c))))
+           (moe-dtmp (mru/zalloc-l3! sess "f32" (fx* (fx* b (qnconfig-top-k c)) d)))
+           (sh-gu (mru/zalloc-l3! sess "bf16" (fx* b (fx* 2 (qnconfig-shared-ffn c)))))
+           (sh-act (mru/zalloc-l3! sess "bf16" (fx* b (qnconfig-shared-ffn c))))
+           (sh-out (mru/zalloc-l3! sess "bf16" (fx* b d))) (logits (mru/zalloc-l3! sess "f32" (fx* b v)))
            (shapes (list (list (lin-qkvz-dim c) d) (list d (lin-val-dim c))
                          (list (fqkv-width c) d) (list d (fq-width c))
-                         (list (fx* 2 (qnconfig-shared-ffn c)) d) (list d (qnconfig-shared-ffn c))
-                         (list v d)))
-           (wsn (ws-need sess b shapes 1))
-           (max-n0 (if (fx> v (lin-qkvz-dim c)) v (lin-qkvz-dim c)))
-           (max-n1 (if (fx> max-n0 (fqkv-width c)) max-n0 (fqkv-width c)))
-           (max-n (if (fx> max-n1 d) max-n1 d))
-           (ws (l3/l3-alloc! sess "f32" wsn)) (sem (zalloc! sess "i32" (fx+ 2 (fx/ (fx+ max-n 63) 64))))
+                         (list (fx* 2 (qnconfig-shared-ffn c)) d) (list d (qnconfig-shared-ffn c)) (list v d)))
+           (wsn (mru/ws-need-w4 sess b shapes 1)) (max-n0 (if (fx> v (lin-qkvz-dim c)) v (lin-qkvz-dim c)))
+           (max-n1 (if (fx> max-n0 (fqkv-width c)) max-n0 (fqkv-width c))) (max-n (if (fx> max-n1 d) max-n1 d))
+           (ws (l3/l3-alloc! sess "f32" wsn)) (sem (mru/zalloc-l3! sess "i32" (fx+ 2 (fx/ (fx+ max-n 63) 64))))
            (wbuf (l3/l3-alloc! sess "bf16" (max-wbuf c)))
-           (all-hs (nz (append kc (append vc (append conv-st (append rec-st
+           (all-hs (mru/nonzero (append kc (append vc (append conv-st (append rec-st
                       (list tok ctx bt pos slots attn-len err step cos-tab sin-tab cos-rows sin-rows
                             h h2 xn xn2 qkvz ba conv-qkv dn-o dn-gn fqkv fq fattn part-o part-m part-l
                             rlogits tk-ids tk-wts exp-offs srt-pairs moe-inter moe-dtmp
@@ -811,11 +571,8 @@
                               h h2 xn xn2 qkvz ba conv-qkv dn-o dn-gn fqkv fq fattn part-o part-m part-l
                               rlogits tk-ids tk-wts exp-offs srt-pairs moe-inter moe-dtmp
                               sh-gu sh-act sh-out logits ws sem wbuf 0 all-hs kv-bytes state-bytes)))
-      (decode-step-ops! sess e0)
-      (l3/l3-call! sess "SYNC")
-      (l3/l3-call! sess "L3_TRIM_POOL")
-      (if (not use-graph)
-        e0
+      (decode-step-ops! sess e0) (l3/l3-call! sess "SYNC") (l3/l3-call! sess "L3_TRIM_POOL")
+      (if (not use-graph) e0
         (let* ((_b (ok! "graph begin" (cg/cg-begin! sess)))
                (cap (xa-try (lambda () (decode-step-ops! sess e0))))
                (gid (if (eq (at cap 0) 'ok)
@@ -830,19 +587,18 @@
 
   ;; Runs one decode step (CUDA Graph replay when captured, else eager) and reads back B token ids.
   (def qn-decode-step! ((sess rt/RtSession) (e QNEngine)) -> (list i64) (!io !fs-ro !net !try)
-    (if (fx> (qnengine-gid e) 0)
-      (ok! "graph run" (cg/cg-run! sess (qnengine-gid e) nil 1))
+    (if (fx> (qnengine-gid e) 0) (ok! "graph run" (cg/cg-run! sess (qnengine-gid e) nil 1))
       (decode-step-ops! sess e))
-    (download-i32! sess (qnengine-tok e) (qnengine-max-batch e)))
+    (mru/download-i32-inline! sess "qwen3_next_serve: " (qnengine-tok e) (qnengine-max-batch e)))
 
   ;; Runs one eager (uncaptured) decode step regardless of graph state (for parity checks).
   (def qn-decode-eager! ((sess rt/RtSession) (e QNEngine)) -> (list i64) (!io !fs-ro !net !try)
     (decode-step-ops! sess e)
-    (download-i32! sess (qnengine-tok e) (qnengine-max-batch e)))
+    (mru/download-i32-inline! sess "qwen3_next_serve: " (qnengine-tok e) (qnengine-max-batch e)))
 
   ;; Overwrites the next decode step's input token ids in place.
   (def qn-set-tokens! ((sess rt/RtSession) (e QNEngine) (toks (list i64))) -> bool (!io !fs !net !try)
-    (update-i32! sess (qnengine-tok e) toks))
+    (mru/update-i32-l3! sess "qwen3_next_serve: " (qnengine-tok e) toks))
 
   ;; Downloads f32 logits from handle h.
   (def qn-download-logits ((sess rt/RtSession) (h i64)) -> f32-vec (!io !fs-ro !net !try)
@@ -850,15 +606,9 @@
 
   ;; Checks and clears the device step-prep error word.
   (def- check-err! ((sess rt/RtSession) (e QNEngine)) -> bool (!io !fs-ro !net !try)
-    (let ((v (car (download-i32! sess (qnengine-err e) 1))))
-      (if (fx= v 0)
-        t
-        (progn (l3/l3-call! sess (j (list "XFORM_ZERO" (qnengine-err e) 1)))
-               (error (cat "qwen3_next_serve: decode step fault (err=" (str v) ")"))))))
+    (mru/check-err-slot! sess "qwen3_next_serve: " (qnengine-err e)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Prefill (exact DeltaNet O(1) state update + causal Full Gated Attention)
-  ;; ---------------------------------------------------------------------------
+  ;; --- Prefill (exact DeltaNet O(1) state update + causal Full Gated Attention) ---
 
   ;; Emits attention sub-block of one prefill layer over T = bp * sl tokens.
   (def- prefill-attn! ((sess rt/RtSession) (e QNEngine) (ly QNLayer) (kc i64) (vc i64) (cst i64) (rst i64)
@@ -871,27 +621,27 @@
       (if (qnlayer-is-full ly)
         (let ((hq (qnconfig-n-heads c)) (hkv (qnconfig-n-kv c)) (hd (qnconfig-head-dim c))
               (rdim (qnconfig-rotary-dim c)) (sc (f64/ 1.0 (f64sqrt (f64 (qnconfig-head-dim c))))))
-          (l3/l3-call! sess (j (list "L3_W4_DEQUANT" (qnlayer-fqkv-p ly) (qnlayer-fqkv-s ly) wb (fqkv-width c) d)))
-          (l3/l3-call! sess (j (list "LT_GEMM" "none" xn wb fqkv tt (fqkv-width c) d 0 1 0 0)))
-          (l3/l3-call! sess (j (list "DN_GATED_QKNORM_PROPE_KV_PREFILL" fqkv (qnlayer-q-norm ly) (qnlayer-k-norm ly)
+          (l3/l3-call! sess (mru/j (list "L3_W4_DEQUANT" (qnlayer-fqkv-p ly) (qnlayer-fqkv-s ly) wb (fqkv-width c) d)))
+          (l3/l3-call! sess (mru/j (list "LT_GEMM" "none" xn wb fqkv tt (fqkv-width c) d 0 1 0 0)))
+          (l3/l3-call! sess (mru/j (list "DN_GATED_QKNORM_PROPE_KV_PREFILL" fqkv (qnlayer-q-norm ly) (qnlayer-k-norm ly)
                                      ct stb slots fq kc vc bp sl hq hkv hd rdim 16 eps)))
-          (l3/l3-call! sess (j (list "DN_CAUSAL_ATTN_GATED_PREFILL" fq fqkv kc vc pbt fattn bp sl hq hkv hd 16
+          (l3/l3-call! sess (mru/j (list "DN_CAUSAL_ATTN_GATED_PREFILL" fq fqkv kc vc pbt fattn bp sl hq hkv hd 16
                                      (qnengine-mbps e) sc)))
-          (l3/l3-call! sess (j (list "L3_W4_DEQUANT" (qnlayer-fo-p ly) (qnlayer-fo-s ly) wb d (fq-width c))))
-          (l3/l3-call! sess (j (list "LT_GEMM" "none" fattn wb proj tt d (fq-width c) 0 1 0 0))))
+          (l3/l3-call! sess (mru/j (list "L3_W4_DEQUANT" (qnlayer-fo-p ly) (qnlayer-fo-s ly) wb d (fq-width c))))
+          (l3/l3-call! sess (mru/j (list "LT_GEMM" "none" fattn wb proj tt d (fq-width c) 0 1 0 0))))
         (let ((hk (qnconfig-lin-k-heads c)) (hv (qnconfig-lin-v-heads c))
               (dk (qnconfig-lin-k-dim c)) (dv (qnconfig-lin-v-dim c)) (ck (qnconfig-conv-k c)))
-          (l3/l3-call! sess (j (list "L3_W4_DEQUANT" (qnlayer-qkvz-p ly) (qnlayer-qkvz-s ly) wb (lin-qkvz-dim c) d)))
-          (l3/l3-call! sess (j (list "LT_GEMM" "none" xn wb qkvz tt (lin-qkvz-dim c) d 0 1 0 0)))
+          (l3/l3-call! sess (mru/j (list "L3_W4_DEQUANT" (qnlayer-qkvz-p ly) (qnlayer-qkvz-s ly) wb (lin-qkvz-dim c) d)))
+          (l3/l3-call! sess (mru/j (list "LT_GEMM" "none" xn wb qkvz tt (lin-qkvz-dim c) d 0 1 0 0)))
           (if (fx<= tt 16)
-            (l3/l3-call! sess (j (list "DN_MOE_ROUTER_GEMV_BF16" xn (qnlayer-ba-w ly) ba tt (lin-ba-dim c) d)))
-            (l3/l3-call! sess (j (list "LT_GEMM" "none" xn (qnlayer-ba-w ly) ba tt (lin-ba-dim c) d 0 1 0 0))))
-          (l3/l3-call! sess (j (list "DN_CONV1D_SILU_PREFILL" qkvz (qnlayer-conv-w ly) cst cqkv bp sl hk hv dk dv ck 1)))
-          (l3/l3-call! sess (j (list "DN_RECURRENCE_STEP" cqkv ba (qnlayer-a-log ly) (qnlayer-dt-bias ly) rst dno 0
+            (l3/l3-call! sess (mru/j (list "DN_MOE_ROUTER_GEMV_BF16" xn (qnlayer-ba-w ly) ba tt (lin-ba-dim c) d)))
+            (l3/l3-call! sess (mru/j (list "LT_GEMM" "none" xn (qnlayer-ba-w ly) ba tt (lin-ba-dim c) d 0 1 0 0))))
+          (l3/l3-call! sess (mru/j (list "DN_CONV1D_SILU_PREFILL" qkvz (qnlayer-conv-w ly) cst cqkv bp sl hk hv dk dv ck 1)))
+          (l3/l3-call! sess (mru/j (list "DN_RECURRENCE_STEP" cqkv ba (qnlayer-a-log ly) (qnlayer-dt-bias ly) rst dno 0
                                      bp sl hk hv dk dv 1)))
-          (l3/l3-call! sess (j (list "DN_GATED_RMSNORM_BF16" dno qkvz (qnlayer-lin-norm ly) dngn tt hk hv dk dv eps)))
-          (l3/l3-call! sess (j (list "L3_W4_DEQUANT" (qnlayer-lo-p ly) (qnlayer-lo-s ly) wb d (lin-val-dim c))))
-          (l3/l3-call! sess (j (list "LT_GEMM" "none" dngn wb proj tt d (lin-val-dim c) 0 1 0 0)))))
+          (l3/l3-call! sess (mru/j (list "DN_GATED_RMSNORM_BF16" dno qkvz (qnlayer-lin-norm ly) dngn tt hk hv dk dv eps)))
+          (l3/l3-call! sess (mru/j (list "L3_W4_DEQUANT" (qnlayer-lo-p ly) (qnlayer-lo-s ly) wb d (lin-val-dim c))))
+          (l3/l3-call! sess (mru/j (list "LT_GEMM" "none" dngn wb proj tt d (lin-val-dim c) 0 1 0 0)))))
       t))
 
   ;; Emits one hybrid prefill layer over T = bp * sl tokens.
@@ -906,21 +656,21 @@
            (pairs (nth 4 mbufs)) (inter (nth 5 mbufs)) (dtmp (nth 6 mbufs))
            (sgu (nth 7 mbufs)) (sact (nth 8 mbufs)) (sout (nth 9 mbufs)) (xn2 (nth 10 mbufs)))
       (prefill-attn! sess e ly kc vc cst rst bufs bp sl)
-      (l3/l3-call! sess (j (list "DN_ADD_ZCRMSNORM_BF16" h proj (qnlayer-ffn-norm ly) h2 xn tt d eps)))
+      (l3/l3-call! sess (mru/j (list "DN_ADD_ZCRMSNORM_BF16" h proj (qnlayer-ffn-norm ly) h2 xn tt d eps)))
       (if (fx<= tt 16)
-        (l3/l3-call! sess (j (list "DN_MOE_ROUTER_GEMV_BF16" xn (qnlayer-router ly) rlog tt ne d)))
+        (l3/l3-call! sess (mru/j (list "DN_MOE_ROUTER_GEMV_BF16" xn (qnlayer-router ly) rlog tt ne d)))
         (ok! "prefill router" (xf/xf-gemm! sess xn (qnlayer-router ly) rlog 1 tt ne d nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
-      (l3/l3-call! sess (j (list "DN_MOE_ROUTE_TOPK" rlog tids twts tt ne tk ntk)))
-      (l3/l3-call! sess (j (list "DN_MOE_W4_GATE_UP_SILU" xn (qnlayer-gu-p ly) (qnlayer-gu-s ly) tids offs pairs
+      (l3/l3-call! sess (mru/j (list "DN_MOE_ROUTE_TOPK" rlog tids twts tt ne tk ntk)))
+      (l3/l3-call! sess (mru/j (list "DN_MOE_W4_GATE_UP_SILU" xn (qnlayer-gu-p ly) (qnlayer-gu-s ly) tids offs pairs
                                  inter tt mf d ne tk)))
-      (l3/l3-call! sess (j (list "DN_MOE_W4_DOWN_ACC" inter (qnlayer-dn-p ly) (qnlayer-dn-s ly) tids twts
+      (l3/l3-call! sess (mru/j (list "DN_MOE_W4_DOWN_ACC" inter (qnlayer-dn-p ly) (qnlayer-dn-s ly) tids twts
                                  offs pairs dtmp proj tt d mf ne tk)))
-      (l3/l3-call! sess (j (list "L3_W4_DEQUANT" (qnlayer-sh-gu-p ly) (qnlayer-sh-gu-s ly) wb (fx* 2 sf) d)))
-      (l3/l3-call! sess (j (list "LT_GEMM" "none" xn wb sgu tt (fx* 2 sf) d 0 1 0 0)))
-      (l3/l3-call! sess (j (list "L3_SWIGLU_FUSED_BF16" sgu sact tt sf)))
-      (l3/l3-call! sess (j (list "L3_W4_DEQUANT" (qnlayer-sh-dn-p ly) (qnlayer-sh-dn-s ly) wb d sf)))
-      (l3/l3-call! sess (j (list "LT_GEMM" "none" sact wb sout tt d sf 0 1 0 0)))
-      (l3/l3-call! sess (j (list "DN_ADD_GATED_SHARED_ZCRMSNORM_BF16" h2 proj sout xn (qnlayer-sh-gate ly) next-norm
+      (l3/l3-call! sess (mru/j (list "L3_W4_DEQUANT" (qnlayer-sh-gu-p ly) (qnlayer-sh-gu-s ly) wb (fx* 2 sf) d)))
+      (l3/l3-call! sess (mru/j (list "LT_GEMM" "none" xn wb sgu tt (fx* 2 sf) d 0 1 0 0)))
+      (l3/l3-call! sess (mru/j (list "L3_SWIGLU_FUSED_BF16" sgu sact tt sf)))
+      (l3/l3-call! sess (mru/j (list "L3_W4_DEQUANT" (qnlayer-sh-dn-p ly) (qnlayer-sh-dn-s ly) wb d sf)))
+      (l3/l3-call! sess (mru/j (list "LT_GEMM" "none" sact wb sout tt d sf 0 1 0 0)))
+      (l3/l3-call! sess (mru/j (list "DN_ADD_GATED_SHARED_ZCRMSNORM_BF16" h2 proj sout xn (qnlayer-sh-gate ly) next-norm
                                  h xn tt d eps)))
       t))
 
@@ -928,63 +678,38 @@
   (def- prefill-layers! ((sess rt/RtSession) (e QNEngine) (ls (list QNLayer))
                          (kcs (list i64)) (vcs (list i64)) (csts (list i64)) (rsts (list i64))
                          (bufs (list i64)) (mbufs (list i64)) (bp i64) (sl i64)) -> bool (!io !net !try)
-    (if (null ls)
-      t
+    (if (null ls) t
       (let ((next (if (null (cdr ls)) (qnmodel-final-norm (qnengine-model e)) (qnlayer-attn-norm (car (cdr ls))))))
         (prefill-layer! sess e (car ls) next (car kcs) (car vcs) (car csts) (car rsts) bufs mbufs bp sl)
         (prefill-layers! sess e (cdr ls) (cdr kcs) (cdr vcs) (cdr csts) (cdr rsts) bufs mbufs bp sl))))
-
-  ;; True when every prompt has length n.
-  (def- same-len ((ps (list any)) (n i64)) -> bool
-    (cond ((null ps) t) ((not (fx= (length (car ps)) n)) nil) (t (same-len (cdr ps) n))))
-
-  ;; Flattens a list of token lists.
-  (def- flat ((xs (list any)) (acc (list i64))) -> (list i64)
-    (if (null xs) (reverse acc) (flat (cdr xs) (_cu/rev-onto (car xs) acc))))
-
-  ;; Slot ids of positions p..sl-1 of one block list.
-  (def- seq-slots ((bl (list i64)) (p i64) (sl i64) (acc (list i64))) -> (list i64)
-    (pa/pa-slots-onto bl p sl 16 acc))
-
-  ;; Paged-KV slot mapping for all prompts.
-  (def- prefill-slots ((blocks (list any)) (sl i64) (acc (list i64))) -> (list i64)
-    (if (null blocks) (reverse acc) (prefill-slots (cdr blocks) sl (seq-slots (car blocks) 0 sl acc))))
-
-  ;; Flattens per-sequence block lists into a row-major [B, mbps] table.
-  (def- block-table ((seqs (list any)) (mbps i64)) -> (list i64)
-    (if (null seqs) nil (append (_cu/bt-row (car seqs) mbps nil) (block-table (cdr seqs) mbps))))
 
   ;; Prefills bp equal-length prompts into DeltaNet states + paged KV cache: (first-tokens . logits-or-0).
   (def qn-prefill! ((sess rt/RtSession) (e QNEngine) (prompts (list any)) (blocks (list any)) (keep-logits bool))
     -> (pair (list i64) i64) (!io !fs !fs-ro !net !try)
     (let* ((_e (ok! "epoch push" (rt/rt-epoch-push sess)))
            (r (xa-try (lambda () (prefill-body sess e prompts blocks keep-logits nil)))))
-      (if (eq (at r 0) 'ok)
-        (at r 1)
-        (let ((_p (rt/rt-epoch-pop sess nil))) (error (str (at r 1)))))))
+      (if (eq (at r 0) 'ok) (at r 1) (let ((_p (rt/rt-epoch-pop sess nil))) (error (str (at r 1)))))))
 
   ;; Prefills prompts and retains post-layer unnormalized hidden states h [bp*sl, D] (bf16 handle) for parity checks.
   (def qn-prefill-hidden! ((sess rt/RtSession) (e QNEngine) (prompts (list any)) (blocks (list any)))
     -> (pair (list i64) i64) (!io !fs !fs-ro !net !try)
     (let* ((_e (ok! "epoch push" (rt/rt-epoch-push sess)))
            (r (xa-try (lambda () (prefill-body sess e prompts blocks nil t)))))
-      (if (eq (at r 0) 'ok)
-        (at r 1)
-        (let ((_p (rt/rt-epoch-pop sess nil))) (error (str (at r 1)))))))
+      (if (eq (at r 0) 'ok) (at r 1) (let ((_p (rt/rt-epoch-pop sess nil))) (error (str (at r 1)))))))
 
   ;; Prefill body inside an open epoch.
   (def- prefill-body ((sess rt/RtSession) (e QNEngine) (prompts (list any)) (blocks (list any))
                       (keep-logits bool) (keep-h bool)) -> (pair (list i64) i64) (!io !fs !fs-ro !net !try)
     (let* ((md (qnengine-model e)) (c (qnmodel-cfg md)) (bp (length prompts)) (sl (length (car prompts)))
-           (tt (fx* bp sl)) (d (qnconfig-dim c)) (v (qnconfig-vocab c))
+           (tt (fx* bp sl)) (d (qnconfig-dim c)) (v (qnconfig-vocab c)) (pfx "qwen3_next_serve: ")
            (_chk (if (or (fx> sl (qnengine-max-ctx e)) (fx< sl 1) (fx> bp (qnengine-max-batch e))
-                         (not (same-len prompts sl)) (not (fx= (length blocks) bp)))
+                         (not (mru/same-len prompts sl)) (not (fx= (length blocks) bp)))
                    (error "qwen3_next_serve: invalid prefill prompt/block dimensions")
                    nil))
-           (ids (upload-i32! sess (flat prompts nil)))
-           (slots (upload-i32! sess (prefill-slots blocks sl nil)))
-           (pbt (upload-i32! sess (block-table blocks (qnengine-mbps e))))
-           (lidx (upload-i32! sess (_cu/last-idx bp sl 0 nil)))
+           (ids (mru/upload-i32! sess pfx (mru/flat-i64 prompts nil)))
+           (slots (mru/upload-i32! sess pfx (mru/prefill-slots blocks sl nil)))
+           (pbt (mru/upload-i32! sess pfx (mru/block-table blocks (qnengine-mbps e))))
+           (lidx (mru/upload-i32! sess pfx (_cu/last-idx bp sl 0 nil)))
            (bufs (list (l3/l3-alloc! sess "bf16" (fx* tt d)) (l3/l3-alloc! sess "bf16" (fx* tt d))
                        (l3/l3-alloc! sess "bf16" (fx* tt d)) (l3/l3-alloc! sess "bf16" (fx* tt d))
                        (l3/l3-alloc! sess "bf16" (fx* tt (lin-qkvz-dim c))) (l3/l3-alloc! sess "bf16" (fx* tt (lin-ba-dim c)))
@@ -999,115 +724,40 @@
                         (l3/l3-alloc! sess "f32" (fx* (fx* tt tk) d)) (l3/l3-alloc! sess "bf16" (fx* tt (fx* 2 sf)))
                         (l3/l3-alloc! sess "bf16" (fx* tt sf)) (l3/l3-alloc! sess "bf16" (fx* tt d))
                         (l3/l3-alloc! sess "bf16" (fx* tt d))))
-           (xlast (l3/l3-alloc! sess "bf16" (fx* bp d)))
-           (logits (l3/l3-alloc! sess "f32" (fx* bp v)))
-           (tok (l3/l3-alloc! sess "i32" bp))
-           (first-norm (qnlayer-attn-norm (car (qnmodel-layers md)))))
-      (l3/l3-call! sess (j (list "XFORM_EMBED_FWD" (qnmodel-embed md) ids 0 (nth 0 bufs) tt d 1 1 0 v 0)))
-      (l3/l3-call! sess (j (list "DN_ADD_ZCRMSNORM_BF16" (nth 0 bufs) 0 first-norm 0 (nth 2 bufs) tt d (qnconfig-eps c))))
+           (xlast (l3/l3-alloc! sess "bf16" (fx* bp d))) (logits (l3/l3-alloc! sess "f32" (fx* bp v)))
+           (tok (l3/l3-alloc! sess "i32" bp)) (first-norm (qnlayer-attn-norm (car (qnmodel-layers md)))))
+      (l3/l3-call! sess (mru/j (list "XFORM_EMBED_FWD" (qnmodel-embed md) ids 0 (nth 0 bufs) tt d 1 1 0 v 0)))
+      (l3/l3-call! sess (mru/j (list "DN_ADD_ZCRMSNORM_BF16" (nth 0 bufs) 0 first-norm 0 (nth 2 bufs) tt d (qnconfig-eps c))))
       (prefill-layers! sess e (qnmodel-layers md) (qnengine-kc e) (qnengine-vc e)
                        (qnengine-conv-st e) (qnengine-rec-st e) bufs mbufs bp sl)
-      (l3/l3-call! sess (j (list "XFORM_EMBED_FWD" (nth 2 bufs) lidx 0 xlast bp d 1 1 0 tt 0)))
-      (lm-head! sess e xlast logits bp)
-      (sample! sess e logits tok bp)
-      (let* ((toks (download-i32! sess tok bp))
+      (l3/l3-call! sess (mru/j (list "XFORM_EMBED_FWD" (nth 2 bufs) lidx 0 xlast bp d 1 1 0 tt 0)))
+      (lm-head! sess e xlast logits bp) (sample! sess e logits tok bp)
+      (let* ((toks (mru/download-i32-inline! sess "qwen3_next_serve: " tok bp))
              (keep (cond (keep-h (list (nth 0 bufs))) (keep-logits (list logits)) (t nil)))
              (_p (ok! "epoch pop" (rt/rt-epoch-pop sess keep))))
         (cons toks (cond (keep-h (nth 0 bufs)) (keep-logits logits) (t 0))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Generation, Teacher-Forcing & Long-Context Decode Benchmarking
-  ;; ---------------------------------------------------------------------------
-
-  ;; Allocates block lists for n sequences of need blocks each.
-  (def- alloc-seqs ((free (list i64)) (n i64) (need i64) (acc (list any))) -> (pair (list any) (list i64))
-    (if (fx<= n 0)
-      (cons (reverse acc) free)
-      (let ((al (pa/pa-bm-alloc free need)))
-        (if (eq (car al) 'err) (error (cat "qwen3_next_serve: " (str (cdr al)))) nil)
-        (alloc-seqs (cdr (cdr al)) (fx- n 1) need (cons (car (cdr al)) acc)))))
-
-  ;; Runs n decode steps and returns the token lists (reversed).
-  (def- run-steps ((sess rt/RtSession) (e QNEngine) (n i64) (acc (list any))) -> (list any) (!io !fs-ro !net !try)
-    (if (fx<= n 0) acc (run-steps sess e (fx- n 1) (cons (qn-decode-step! sess e) acc))))
+  ;; --- Generation, Teacher-Forcing & Long-Context Decode Benchmarking ---
 
   ;; Single-prompt autoregressive generation stopping at stop-token or max-new: (ok . tokens).
   (def qn-generate! ((sess rt/RtSession) (e QNEngine) (prompt (list i64)) (max-new i64) (stop-token i64))
     -> (pair sym any) (!io !fs !fs-ro !net !try)
-    (let ((r (xa-try (lambda () (gen-one sess e prompt max-new stop-token)))))
+    (let ((r (xa-try (lambda ()
+                       (mru/gen-one-common! sess "qwen3_next_serve: " (qnengine-max-batch e) (qnengine-nblocks e)
+                                            (qnengine-mbps e) (qnengine-bt e) (qnengine-ctx e) (qnengine-tok e)
+                                            (qnengine-err e) prompt max-new stop-token
+                                            (lambda (ps bs) (car (qn-prefill! sess e ps bs nil)))
+                                            (lambda () (qn-decode-step! sess e)))))))
       (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
-
-  ;; Single-prompt generation loop.
-  (def- gen-one ((sess rt/RtSession) (e QNEngine) (prompt (list i64)) (max-new i64) (stop-token i64))
-    -> (list i64) (!io !fs !fs-ro !net !try)
-    (let* ((sl (length prompt)) (b (qnengine-max-batch e))
-           (need (pa/pa-blocks-needed (fx+ sl max-new) 16))
-           (al (pa/pa-bm-alloc (pa/pa-bm-new (qnengine-nblocks e)) need))
-           (blocks (if (eq (car al) 'ok) (car (cdr al)) (error (cat "qwen3_next_serve: " (str (cdr al))))))
-           (first (car (car (qn-prefill! sess e (list prompt) (list blocks) nil)))))
-      (if (or (fx<= max-new 1) (fx= first stop-token))
-        (list first)
-        (let ((ctxs (cons sl (rep -1 (fx- b 1))))
-              (toks (cons first (rep 0 (fx- b 1))))
-              (tables (cons blocks (rep-nil (fx- b 1) nil))))
-          (update-i32! sess (qnengine-bt e) (block-table tables (qnengine-mbps e)))
-          (update-i32! sess (qnengine-ctx e) ctxs)
-          (update-i32! sess (qnengine-tok e) toks)
-          (gen-one-steps sess e (fx- max-new 1) stop-token (list first))))))
-
-  ;; Steps slot 0 until rem == 0 or stop-token is emitted.
-  (def- gen-one-steps ((sess rt/RtSession) (e QNEngine) (rem i64) (stop i64) (acc (list i64)))
-    -> (list i64) (!io !fs-ro !net !try)
-    (if (fx<= rem 0)
-      (reverse acc)
-      (let ((tk (car (qn-decode-step! sess e))))
-        (check-err! sess e)
-        (if (fx= tk stop) (reverse (cons tk acc)) (gen-one-steps sess e (fx- rem 1) stop (cons tk acc))))))
 
   ;; Captures teacher-forced f32 logits [V] for prompt + targets[0..n-2] via the captured decode graph.
   (def qn-teacher-force-logits! ((sess rt/RtSession) (e QNEngine) (prompt (list i64)) (targets (list i64))
                                  (out-path str)) -> (pair sym any) (!io !fs !fs-ro !net !try)
-    (let ((b (st/st-save-begin! sess out-path)))
-      (if (eq (car b) 'err)
-        b
-        (let* ((wid (cdr b))
-               (_e (rt/rt-epoch-push sess))
-               (r (xa-try (lambda () (tf-logits-body sess e wid prompt targets))))
-               (_p (rt/rt-epoch-pop sess nil)))
-          (if (eq (at r 0) 'ok)
-            (cons 'ok (at r 1))
-            (let ((_a (st/st-save-abort! sess wid))) (cons 'err (str (at r 1)))))))))
-
-  ;; Teacher-forced logits capture body inside an open epoch.
-  (def- tf-logits-body ((sess rt/RtSession) (e QNEngine) (wid i64) (prompt (list i64)) (targets (list i64)))
-    -> i64 (!io !fs !fs-ro !net !try)
-    (let* ((c (qnmodel-cfg (qnengine-model e))) (v (qnconfig-vocab c)) (b (qnengine-max-batch e))
-           (sl (length prompt)) (ntf (length targets))
-           (need (pa/pa-blocks-needed (fx+ sl (fx+ ntf 2)) 16))
-           (al (pa/pa-bm-alloc (pa/pa-bm-new (qnengine-nblocks e)) need))
-           (blocks (if (eq (car al) 'ok) (car (cdr al)) (error (cat "qwen3_next_serve: " (str (cdr al))))))
-           (pre (qn-prefill! sess e (list prompt) (list blocks) t))
-           (lg0 (cdr pre))
-           (_a0 (ok! "save p0" (st/st-save-add! sess wid "p0" (list v) lg0)))
-           (ctxs (cons sl (rep -1 (fx- b 1))))
-           (tables (cons blocks (rep-nil (fx- b 1) nil))))
-      (update-i32! sess (qnengine-bt e) (block-table tables (qnengine-mbps e)))
-      (update-i32! sess (qnengine-ctx e) ctxs)
-      (tf-logits-steps sess e wid targets 1 ntf v b)
-      (ok! "save commit" (st/st-save-commit! sess wid))))
-
-  ;; Steps teacher-forced tokens targets[0..ntf-2], saving each step's [V] logits as "p<i>".
-  (def- tf-logits-steps ((sess rt/RtSession) (e QNEngine) (wid i64) (targets (list i64)) (i i64) (ntf i64)
-                         (v i64) (b i64)) -> bool (!io !fs !fs-ro !net !try)
-    (if (fx>= i ntf)
-      t
-      (let* ((_st (update-i32! sess (qnengine-tok e) (cons (car targets) (rep 0 (fx- b 1)))))
-             (_dp (qn-decode-step! sess e))
-             (_ce (check-err! sess e))
-             (dst (l3/l3-alloc! sess "f32" v)))
-        (l3/l3-call! sess (cat "COPY_INTO " (str (qnengine-logits e)) " " (str dst)))
-        (ok! "save pi" (st/st-save-add! sess wid (cat "p" (str i)) (list v) dst))
-        (tf-logits-steps sess e wid (cdr targets) (fx+ i 1) ntf v b))))
+    (mru/tf-logits-common! sess "qwen3_next_serve: " out-path (qnconfig-vocab (qnmodel-cfg (qnengine-model e)))
+                           (qnengine-max-batch e) (qnengine-nblocks e) (qnengine-mbps e)
+                           (qnengine-bt e) (qnengine-ctx e) (qnengine-tok e) (qnengine-logits e) (qnengine-err e)
+                           prompt targets (lambda (ps bs) (cdr (qn-prefill! sess e ps bs t)))
+                           (lambda () (qn-decode-step! sess e))))
 
   ;; Benchmarks steady-state CUDA-Graph decode throughput at batch B and context length ctx-len.
   ;; Allocates valid paged KV blocks for all B sequences at ctx-len and times `steps` decode steps.
@@ -1120,23 +770,20 @@
   ;; Steady-state decode benchmark body.
   (def- bench-decode-body ((sess rt/RtSession) (e QNEngine) (b i64) (ctx-len i64) (warmup i64) (steps i64))
     -> (list any) (!io !fs !fs-ro !net !try)
-    (let* ((need (pa/pa-blocks-needed (fx+ ctx-len (fx+ warmup (fx+ steps 2))) 16))
+    (let* ((pfx "qwen3_next_serve: ")
+           (need (pa/pa-blocks-needed (fx+ ctx-len (fx+ warmup (fx+ steps 2))) 16))
            (_c (if (or (fx> b (qnengine-max-batch e)) (fx> (fx+ ctx-len (fx+ warmup (fx+ steps 2))) (qnengine-max-ctx e)))
                  (error "qwen3_next_serve: bench-decode exceeds engine max-batch or max-ctx")
                  nil))
-           (blocks (car (alloc-seqs (pa/pa-bm-new (qnengine-nblocks e)) b need nil)))
-           (ctxs (append (rep ctx-len b) (rep -1 (fx- (qnengine-max-batch e) b))))
-           (toks (append (rep 100 b) (rep 0 (fx- (qnengine-max-batch e) b))))
-           (tables (append blocks (rep-nil (fx- (qnengine-max-batch e) b) nil))))
-      (update-i32! sess (qnengine-bt e) (block-table tables (qnengine-mbps e)))
-      (update-i32! sess (qnengine-ctx e) ctxs)
-      (update-i32! sess (qnengine-tok e) toks)
-      (l3/l3-call! sess "SYNC")
-      (run-steps sess e warmup nil)
+           (blocks (car (mru/alloc-seqs pfx (pa/pa-bm-new (qnengine-nblocks e)) b need nil)))
+           (ctxs (append (_cu/rep-go ctx-len b nil) (_cu/rep-go -1 (fx- (qnengine-max-batch e) b) nil)))
+           (toks (append (_cu/rep-go 100 b nil) (_cu/rep-go 0 (fx- (qnengine-max-batch e) b) nil)))
+           (tables (append blocks (mru/rep-nil (fx- (qnengine-max-batch e) b) nil))))
+      (mru/update-i32-l3! sess pfx (qnengine-bt e) (mru/block-table tables (qnengine-mbps e)))
+      (mru/update-i32-l3! sess pfx (qnengine-ctx e) ctxs) (mru/update-i32-l3! sess pfx (qnengine-tok e) toks)
+      (l3/l3-call! sess "SYNC") (mru/run-steps-common! warmup (lambda () (qn-decode-step! sess e)) nil)
       (l3/l3-call! sess "SYNC")
       (let* ((t0 (sys-time-ns))
-             (outs (run-steps sess e steps nil))
-             (_s (l3/l3-call! sess "SYNC"))
-             (t1 (sys-time-ns))
-             (_e (check-err! sess e)))
+             (outs (mru/run-steps-common! steps (lambda () (qn-decode-step! sess e)) nil))
+             (_s (l3/l3-call! sess "SYNC")) (t1 (sys-time-ns)) (_e (check-err! sess e)))
         (list (fx- t1 t0) (car outs))))))
