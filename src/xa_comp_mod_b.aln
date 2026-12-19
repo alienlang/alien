@@ -435,7 +435,7 @@
 ;; `--jit-aln <file> --call <entry>` unit; nested `xa-jit-call` compiles and source forms cannot reach it. The x86-64
 ;; backend compiles only what `entry` and the top-level forms reach (`xa-jit-aln-compile-x64`); AArch64 compiles the
 ;; whole program.
-(def- xa-jit-compile-demand (forms symalist jitvbase entry) (!jit !io !try)
+(def xa-jit-compile-demand (forms symalist jitvbase entry) (!jit !io !try)
   (case (xa-jit-host-kind symalist nil)
     (air-a64 (xa-be-a64-compile-jit forms symalist jitvbase))
     (air-x64
