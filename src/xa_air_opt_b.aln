@@ -1824,12 +1824,12 @@
       (let ((sp (xa-air-lv-fs-scan blocks 0 nb (xa-air-fn-blkidx fn) (xa-air-fn-valtbl fn))))
         (if (null sp) fn (xa-air-lv-fs-apply fn sp))))))
 ;; Combined SIMD vectorization phase: runs `xa-air-opt-loop-vec-phase` plus 2-wide `f64` early-exit search vectorization.
-(def xa-air-opt-loop-vec-phase-all (fn done cnt lim)
-  (let ((pv0 (xa-air-opt-loop-vec-phase fn done cnt lim)))
+(def xa-air-opt-loop-vec-phase-all (fn done cnt lim cache)
+  (let ((pv0 (xa-air-opt-loop-vec-phase fn done cnt lim cache)))
     (if (xa-air-opt-licm-tag-p (xa-air-fn-attrs (nth 0 pv0)) "acr-preempt")
       pv0
       (let ((fs (xa-air-opt-lv-f64-search-fn (nth 0 pv0))))
-        (if (eq fs (nth 0 pv0)) pv0 (list fs (nth 1 pv0) (fx+ (nth 2 pv0) 1)))))))
+        (if (eq fs (nth 0 pv0)) pv0 (list fs (nth 1 pv0) (fx+ (nth 2 pv0) 1) nil))))))
 ;;; ============================================================================
 ;;; Post-Loop AIR-L Single-Caller Pure Read-Only Leaf-Loop Inlining
 ;;; ============================================================================
