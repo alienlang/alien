@@ -1,0 +1,490 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/wasm32_embedded_switch_data_order_test.aln -- Regression & soundness checks for:
+;;;   1. Canonical deterministic Wasm32 `.data` ordering across shuffled strings, symbols, BigInts, and closures.
+;;;   2. 1-page `--wasm-embedded` compact static RAM offset (`off=16`) + `-O1` `rt_wasm_leaf_chk_ovf` vs `-O2` zero-call parity.
+;;;   3. Wasm32 9-arm switch tail-select unfolding, pure `ret`-diamond if-conversion + CSE, pure sinking, `select(ne0)` flip,
+;;;      `select(c, 1, 0)` -> `i64.extend_i32_u`, `i64.extend_i32_s/u` + `shl/shr_s` boundary soundness, and non-speculative trap arms.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Print PASS/FAIL line and return updated failure count.
+(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 (!io)
+  (if ok
+    (progn (print (cat "  [PASS] " msg)) fail)
+    (progn (print (cat "  [FAIL] " msg ": " detail)) (fx+ fail 1))))
+
+;; Source A for canonical `.data` ordering: strings/symbols/BigInts/closures declared in Z -> M -> A order.
+(def- data-order-src-a () -> str
+  (cat "(def fn-zeta ((x i64)) -> i64 (fx+ x 30))\n"
+       "(def fn-alpha ((x i64)) -> i64 (fx+ x 10))\n"
+       "(def- apply-clo ((f any) (x i64)) -> i64 (funcall f x))\n"
+       "(def run-order ((k i64)) -> i64\n"
+       "  (let* ((sv (cond ((fx= (fxand k 3) 0) \"zeta_val\") ((fx= (fxand k 3) 1) \"mu_val\") (t \"alpha_val\")))\n"
+       "         (yv (cond ((fx= (fxand k 3) 0) 'sym_zeta) ((fx= (fxand k 3) 1) 'sym_mu) (t 'sym_alpha)))\n"
+       "         (bv (if (fx= (fxand k 1) 0) 999999999999999999999 111111111111111111111))\n"
+       "         (fz (if (fx= (fxand k 1) 0) fn-zeta fn-alpha))\n"
+       "         (fa (if (fx= (fxand k 1) 0) fn-alpha fn-zeta))\n"
+       "         (r1 (fx+ (apply-clo fz k) (apply-clo fa k)))\n"
+       "         (r2 (fx+ (len sv) (char-code-at sv 0)))\n"
+       "         (r3 (if (eq yv 'sym_alpha) 1 (if (eq yv 'sym_mu) 2 3)))\n"
+       "         (r4 (if (= (+ bv k) (+ 999999999999999999999 k)) 100 50)))\n"
+       "    (fx+ r1 (fx+ r2 (fx+ r3 r4)))))\n"
+       "(export-c \"run_order\" run-order ((k i64)) -> i64)\n"))
+
+;; Source B for canonical `.data` ordering: identical semantics with A -> M -> Z declaration order.
+(def- data-order-src-b () -> str
+  (cat "(def fn-alpha ((x i64)) -> i64 (fx+ x 10))\n"
+       "(def fn-zeta ((x i64)) -> i64 (fx+ x 30))\n"
+       "(def- apply-clo ((f any) (x i64)) -> i64 (funcall f x))\n"
+       "(def run-order ((k i64)) -> i64\n"
+       "  (let* ((sv (cond ((fx= (fxand k 3) 2) \"alpha_val\") ((fx= (fxand k 3) 3) \"alpha_val\")\n"
+       "                   ((fx= (fxand k 3) 1) \"mu_val\") (t \"zeta_val\")))\n"
+       "         (yv (cond ((fx= (fxand k 3) 2) 'sym_alpha) ((fx= (fxand k 3) 3) 'sym_alpha)\n"
+       "                   ((fx= (fxand k 3) 1) 'sym_mu) (t 'sym_zeta)))\n"
+       "         (bv (if (fx= (fxand k 1) 1) 111111111111111111111 999999999999999999999))\n"
+       "         (fa (if (fx= (fxand k 1) 0) fn-alpha fn-zeta))\n"
+       "         (fz (if (fx= (fxand k 1) 0) fn-zeta fn-alpha))\n"
+       "         (r1 (fx+ (apply-clo fz k) (apply-clo fa k)))\n"
+       "         (r2 (fx+ (len sv) (char-code-at sv 0)))\n"
+       "         (r3 (if (eq yv 'sym_zeta) 3 (if (eq yv 'sym_mu) 2 1)))\n"
+       "         (r4 (if (= (+ bv k) (+ 999999999999999999999 k)) 100 50)))\n"
+       "    (fx+ r1 (fx+ r2 (fx+ r3 r4)))))\n"
+       "(export-c \"run_order\" run-order ((k i64)) -> i64)\n"))
+
+;; Pure-scalar 1-page MCU fixture exercising 9-arm switch tail unfolding, ret-diamond if-conversion + CSE,
+;; pure sinking, `select(c, 1, 0)` -> `i64.extend_i32_u`, and `i64.extend_i32_s/u` shift boundaries.
+(def- switch-mcu-src () -> str
+  (cat "(def- pack5 ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64\n"
+       "  (fxor (fxand a 1) (fxor (fxshl (fxand b 1) 1) (fxor (fxshl (fxand c 1) 2)\n"
+       "    (fxor (fxshl (fxand d 1) 3) (fxshl (fxand e 1) 4))))))\n"
+       "(def fsm-step ((st i64) (act i64)) -> i64\n"
+       "  (let ((ind (fxand st 1)) (sens (fxand (fxshr st 1) 1)) (therm (fxand (fxshr st 2) 1))\n"
+       "        (flt (fxand (fxshr st 3) 1)) (tok (fxand (fxshr st 4) 1)))\n"
+       "    (cond\n"
+       "      ((fx= act 0) (if (fx= flt 1) (pack5 ind sens therm flt tok) (pack5 1 sens therm flt tok)))\n"
+       "      ((fx= act 1) (pack5 0 0 therm flt tok))\n"
+       "      ((fx= act 2) (cond ((or (fx= flt 1) (fx= therm 1) (fx= ind 0)) (pack5 ind 0 therm flt tok))\n"
+       "                         ((fx= tok 1) (pack5 ind 1 therm flt 0))\n"
+       "                         (t (pack5 ind 0 therm flt tok))))\n"
+       "      ((fx= act 3) (if (or (fx= flt 1) (fx= therm 1) (fx= ind 0)) (pack5 ind 0 therm flt tok) (pack5 ind 1 therm flt tok)))\n"
+       "      ((fx= act 4) (pack5 ind 0 therm flt tok))\n"
+       "      ((fx= act 5) (if (or (fx= flt 1) (fx= therm 1)) (pack5 ind sens therm flt 0) (pack5 ind sens therm flt 1)))\n"
+       "      ((fx= act 6) (pack5 ind 0 1 flt 0))\n"
+       "      ((fx= act 7) (pack5 0 0 therm 1 0))\n"
+       "      ((fx= act 8) (pack5 ind 0 0 0 0))\n"
+       "      (t (pack5 ind 0 therm flt 0)))))\n"
+       "(def sel-bool ((a i64) (b i64)) -> i64\n"
+       "  (let ((x (if (fx= a b) 1 0)) (y (if (fx< a b) 0 1))) (fx+ (fxshl x 1) y)))\n"
+       "(def ext-shift-edge ((u i64) (s i64)) -> i64\n"
+       "  (let* ((u64v (fxand u 4294967295))\n"
+       "         (a (fxshr (fxshl u64v 28) 28))\n"
+       "         (b (fxshr (fxshl u64v 29) 29))\n"
+       "         (c (fxshr (fxshl s 29) 29)))\n"
+       "    (fxxor a (fxxor b c))))\n"
+       "(export-c \"fsm_step\" fsm-step ((st i64) (act i64)) -> i64)\n"
+       "(export-c \"sel_bool\" sel-bool ((a i64) (b i64)) -> i64)\n"
+       "(export-c \"ext_shift_edge\" ext-shift-edge ((u u32) (s i32)) -> i64)\n"))
+
+;; Minimal single-block `-O1 --wasm-embedded` leaf fixture exercising the shared `rt_wasm_leaf_chk_ovf` cold helper.
+(def- o1-leaf-src () -> str
+  (cat "(def add-two ((a i64) (b i64)) -> i64 (fx+ a b))\n"
+       "(def cmp-two ((a i64) (b i64)) -> i64 (if (fx< a b) 1 0))\n"
+       "(export-c \"add_two\" add-two ((a i64) (b i64)) -> i64)\n"
+       "(export-c \"cmp_two\" cmp-two ((a i64) (b i64)) -> i64)\n"))
+
+;; Negative soundness fixture: a `br -> ret / ret` arm with a trapping division must NOT be speculatively if-converted.
+(def- trap-arm-src () -> str
+  (cat "(def safe-div-or ((skip i64) (a i64) (b i64)) -> i64\n"
+       "  (if (fx= skip 1) 99 (fx/ a b)))\n"
+       "(export-c \"safe_div_or\" safe-div-or ((skip i64) (a i64) (b i64)) -> i64)\n"))
+
+;; Pure-safe-Alien moving-GC `l.val.bits` CSE regression (`run_repro(7n, 1n, 2n) == 400n` under normal GC and `gc_stress`).
+(def- gc-cse-src () -> str
+  (cat "(def- make-garbage ((n i64) (acc any)) -> any\n"
+       "  (if (fx<= n 0) acc (make-garbage (fx- n 1) (cons n acc))))\n"
+       "(def- check-gc-cse ((p any) (q any) (n i64) (a i64)) -> i64\n"
+       "  (let* ((pre (if (pairp p) 100 0))\n"
+       "         (_g (make-garbage n nil))\n"
+       "         (same (if (eq p q) 300 0))\n"
+       "         (b0 (fxand n 1))\n"
+       "         (b1 (fxand (fxshr n 1) 1)))\n"
+       "    (if (or (fx= b0 1) (fx= b1 1))\n"
+       "      (fx+ pre same)\n"
+       "      (fx+ pre a))))\n"
+       "(def run-repro ((n i64) (a i64) (b i64)) -> i64\n"
+       "  (let ((p (cons a b)))\n"
+       "    (check-gc-cse p p n a)))\n"
+       "(export-c \"run_repro\" run-repro ((n i64) (a i64) (b i64)) -> i64)\n"))
+
+;; Runnable AIR-L fixture pinning switch/select/GC soundness: `f_tag0`, `sink_eq_gc`, `sw_val_nil`,
+;; `sel10_tcload_b1`/`sel10_param`, and pre-existing `_icr_0`/`_icr_1`/`_icf_0` SSA param collision freedom.
+(def- sw-soundness-airl-src () -> str
+  (cat "(air-module sw_soundness_airl\n"
+       "  (attrs privileged)\n"
+       "  (func f_tag0 ((c b1) (x i64)) -> (val)\n"
+       "    (block entry ((c b1) (x i64)) (br c bt bf))\n"
+       "    (block bt () (= (t0 i64) (l.and x (i -8))) (= (vt val) (l.fix.word t0) (attr tag0 t)) (ret vt))\n"
+       "    (block bf () (= (vf val) (l.fix.word x)) (ret vf)))\n"
+       "  (func sink_eq_gc ((p val) (q val) (c b1)) -> (i64)\n"
+       "    (attrs (effects read write alloc move hp trap div))\n"
+       "    (block entry ((p val) (q val) (c b1))\n"
+       "      (= (bp i64) (l.val.bits p))\n"
+       "      (= (bq i64) (l.val.bits q))\n"
+       "      (= (t0 i64) (l.and bq (i 7)))\n"
+       "      (call.rt (sym rt_gc_entry))\n"
+       "      (br c bt bf))\n"
+       "    (block bt () (= (eq1 b1) (l.eq bp bq)) (= (r1 i64) (l.select eq1 (i 1) (i 0))) (ret r1))\n"
+       "    (block bf () (ret t0)))\n"
+       "  (func sw_val_nil ((x val)) -> (i64)\n"
+       "    (block entry ((x val))\n"
+       "      (= (xb i64) (l.val.bits x))\n"
+       "      (switch x ((i 1) b1) ((i 2) b2) ((i 3) b3) ((i 4) b4) (default bd)))\n"
+       "    (block b1 () (ret (i 11)))\n"
+       "    (block b2 () (ret (i 12)))\n"
+       "    (block b3 () (ret (i 13)))\n"
+       "    (block b4 () (ret (i 14)))\n"
+       "    (block bd () (= (c0 b1) (l.eq xb (i 0))) (= (r0 i64) (l.select c0 (i 17) (i 99))) (ret r0)))\n"
+       "  (func sw_val_nil_inner ((x val)) -> (i64)\n"
+       "    (block entry ((x val))\n"
+       "      (switch x ((i 1) b1) ((i 2) b2) ((i 3) b3) ((i 4) b4) (default bd)))\n"
+       "    (block b1 () (ret (i 11)))\n"
+       "    (block b2 () (ret (i 12)))\n"
+       "    (block b3 () (ret (i 13)))\n"
+       "    (block b4 () (ret (i 14)))\n"
+       "    (block bd () (= (xb i64) (l.val.bits x)) (= (c0 b1) (l.eq xb (i 0)))\n"
+       "      (= (r0 i64) (l.select c0 (i 17) (i 99))) (ret r0)))\n"
+       "  (func sw_val_fix_unfold ((x val (fix))) -> (i64)\n"
+       "    (block entry ((x val (fix)))\n"
+       "      (= (xb i64) (l.val.bits x))\n"
+       "      (switch x ((i 1) b1) ((i 2) b2) ((i 3) b3) ((i 4) b4) (default bd)))\n"
+       "    (block b1 () (ret (i 11)))\n"
+       "    (block b2 () (ret (i 12)))\n"
+       "    (block b3 () (ret (i 13)))\n"
+       "    (block b4 () (ret (i 14)))\n"
+       "    (block bd () (= (c0 b1) (l.eq xb (i 0))) (= (r0 i64) (l.select c0 (i 17) (i 99))) (ret r0)))\n"
+       "  (func sel10_tcload_b1 () -> (i64)\n"
+       "    (attrs (effects read))\n"
+       "    (block entry () (= (c b1) (l.tc.load base)) (= (r i64) (l.select c (i 1) (i 0))) (ret r)))\n"
+       "  (func sel10_tcload_mem_b1 () -> (i64)\n"
+       "    (attrs (effects read write))\n"
+       "    (block entry () (l.tc.store (type i64) gc-minor-cnt (i 4294967296))\n"
+       "      (= (c b1) (l.tc.load gc-minor-cnt)) (= (r i64) (l.select c (i 1) (i 0))) (ret r)))\n"
+       "  (func sel10_param ((c b1)) -> (i64)\n"
+       "    (block entry ((c b1)) (= (r i64) (l.select c (i 1) (i 0))) (ret r)))\n"
+       "  (func sel01_param ((c b1)) -> (i64)\n"
+       "    (block entry ((c b1)) (= (r i64) (l.select c (i 0) (i 1))) (ret r)))\n"
+       "  (func icr_collide ((_icr_0 i64) (_icr_1 i64) (_icf_0 i64) (c b1)) -> (val)\n"
+       "    (block entry ((_icr_0 i64) (_icr_1 i64) (_icf_0 i64) (c b1)) (jump b1))\n"
+       "    (block b1 () (br c bt bf))\n"
+       "    (block bt () (= (t0 i64) (l.add _icr_0 _icr_1)) (= (t1 i64) (l.shl t0 (i 3)))\n"
+       "      (= (vt val) (l.fix.word t1) (attr tag0 t)) (ret vt))\n"
+       "    (block bf () (= (f0 i64) (l.sub _icf_0 _icr_0)) (= (f1 i64) (l.shl f0 (i 3)))\n"
+       "      (= (vf val) (l.fix.word f1) (attr tag0 t)) (ret vf))))\n"))
+
+;; Node.js helper preamble and canonical `.data` ordering checks (part 1 of verify.mjs).
+(def- verify-js-part1 () -> str
+  (cat "import fs from 'node:fs';\n"
+       "import assert from 'node:assert/strict';\n"
+       "const dir = process.argv[2];\n"
+       "function uleb(b, i) {\n"
+       "  let r = 0, s = 0;\n"
+       "  while (true) { const v = b[i++]; r |= (v & 127) << s; if (!(v & 128)) return [r, i]; s += 7; }\n"
+       "}\n"
+       "function sleb(b, i) {\n"
+       "  let r = 0, s = 0;\n"
+       "  while (true) {\n"
+       "    const v = b[i++]; r |= (v & 127) << s; s += 7;\n"
+       "    if (!(v & 128)) { if (v & 64) r |= -(1 << s); return [r, i]; }\n"
+       "  }\n"
+       "}\n"
+       "function parseMod(buf) {\n"
+       "  let i = 8; const secs = new Map(); const exps = {}; const bodies = []; const datas = [];\n"
+       "  while (i < buf.length) {\n"
+       "    const sid = buf[i++]; const [sz, p0] = uleb(buf, i); const end = p0 + sz; let p = p0;\n"
+       "    secs.set(sid, { p: p0, sz });\n"
+       "    if (sid === 6) { const [cnt] = uleb(buf, p); secs.get(6).cnt = cnt; }\n"
+       "    else if (sid === 7) {\n"
+       "      const [n, q] = uleb(buf, p); p = q;\n"
+       "      for (let k = 0; k < n; k++) {\n"
+       "        const [nl, q1] = uleb(buf, p); const nm = buf.subarray(q1, q1 + nl).toString('utf8'); p = q1 + nl;\n"
+       "        const kind = buf[p++]; const [idx, q2] = uleb(buf, p); p = q2;\n"
+       "        if (kind === 0) exps[nm] = idx;\n"
+       "      }\n"
+       "    } else if (sid === 10) {\n"
+       "      const [n, q] = uleb(buf, p); p = q;\n"
+       "      for (let k = 0; k < n; k++) { const [bsz, q1] = uleb(buf, p); bodies.push(buf.subarray(q1, q1 + bsz)); p = q1 + bsz; }\n"
+       "    } else if (sid === 11) {\n"
+       "      const [n, q] = uleb(buf, p); p = q;\n"
+       "      for (let k = 0; k < n; k++) {\n"
+       "        const [, q1] = uleb(buf, p); assert.equal(buf[q1], 0x41);\n"
+       "        const [off, q2] = sleb(buf, q1 + 1); assert.equal(buf[q2], 0x0b);\n"
+       "        const [dl, q3] = uleb(buf, q2 + 1);\n"
+       "        datas.push({ off, bytes: buf.subarray(q3, q3 + dl) }); p = q3 + dl;\n"
+       "      }\n"
+       "    }\n"
+       "    i = end;\n"
+       "  }\n"
+       "  return { secs, exps, bodies, datas };\n"
+       "}\n"
+       "const readErr = (e) => {\n"
+       "  const p = e.alien_last_error(); if (!p) return '';\n"
+       "  const m = new Uint8Array(e.memory.buffer); let q = p; while (m[q]) q++;\n"
+       "  return Buffer.from(m.subarray(p, q)).toString('utf8');\n"
+       "};\n"
+       "// 1. Canonical `.data` ordering across opposite source declaration orders\n"
+       "for (const suf of ['cmp', 'emb']) {\n"
+       "  const bA = fs.readFileSync(`${dir}/ord_a_${suf}.wasm`);\n"
+       "  const bB = fs.readFileSync(`${dir}/ord_b_${suf}.wasm`);\n"
+       "  for (const [tag, buf] of [['A', bA], ['B', bB]]) {\n"
+       "    const m = parseMod(buf);\n"
+       "    const blob = Buffer.concat(m.datas.map(d => d.bytes));\n"
+       "    const idxOf = (s) => { const k = blob.indexOf(Buffer.from(s, 'utf8')); assert.ok(k >= 0, `${suf}/${tag} missing ${s}`); return k; };\n"
+       "    assert.ok(idxOf('alpha_val') < idxOf('mu_val') && idxOf('mu_val') < idxOf('zeta_val'), `${suf}/${tag} strings not canonical`);\n"
+       "    assert.ok(idxOf('sym_alpha') < idxOf('sym_mu') && idxOf('sym_mu') < idxOf('sym_zeta'), `${suf}/${tag} syms not canonical`);\n"
+       "    assert.ok(idxOf('111111111111111111111') < idxOf('999999999999999999999'), `${suf}/${tag} bigints not canonical`);\n"
+       "    assert.ok(idxOf('fn-alpha') < idxOf('fn-zeta'), `${suf}/${tag} closures not canonical`);\n"
+       "  }\n"
+       "  const eA = new WebAssembly.Instance(new WebAssembly.Module(bA), {}).exports;\n"
+       "  const eB = new WebAssembly.Instance(new WebAssembly.Module(bB), {}).exports;\n"
+       "  assert.equal(eA.alien_lib_init(), 0); assert.equal(eB.alien_lib_init(), 0);\n"
+       "  for (const k of [0n, 1n, 2n, 3n, 7n, 42n]) {\n"
+       "    const m4 = Number(k & 3n);\n"
+       "    const sv = m4 === 0 ? 'zeta_val' : (m4 === 1 ? 'mu_val' : 'alpha_val');\n"
+       "    const r2 = BigInt(sv.length + sv.charCodeAt(0));\n"
+       "    const r3 = m4 === 0 ? 3n : (m4 === 1 ? 2n : 1n);\n"
+       "    const r4 = (k & 1n) === 0n ? 100n : 50n;\n"
+       "    const want = 2n * k + 40n + r2 + r3 + r4;\n"
+       "    assert.equal(eA.run_order(k), want); assert.equal(eB.run_order(k), want);\n"
+       "  }\n"
+       "}\n"))
+
+;; Node.js 1-page MCU switch/select/overflow and trap-arm soundness checks (part 2 of verify.mjs).
+(def- verify-js-part2 () -> str
+  (cat "// 2. Pure-scalar 1-page MCU static RAM offset=16, 9-arm br_table, -O1 vs -O2 parity, and 61-bit boundary traps\n"
+       "function refFsm(st, act) {\n"
+       "  const ind = st & 1n, sens = (st >> 1n) & 1n, therm = (st >> 2n) & 1n, flt = (st >> 3n) & 1n, tok = (st >> 4n) & 1n;\n"
+       "  const p5 = (a,b,c,d,e) => (a&1n)|((b&1n)<<1n)|((c&1n)<<2n)|((d&1n)<<3n)|((e&1n)<<4n);\n"
+       "  if (act === 0n) return flt ? p5(ind,sens,therm,flt,tok) : p5(1n,sens,therm,flt,tok);\n"
+       "  if (act === 1n) return p5(0n,0n,therm,flt,tok);\n"
+       "  if (act === 2n) return (flt||therm||!ind) ? p5(ind,0n,therm,flt,tok) : (tok ? p5(ind,1n,therm,flt,0n) : p5(ind,0n,therm,flt,tok));\n"
+       "  if (act === 3n) return (flt||therm||!ind) ? p5(ind,0n,therm,flt,tok) : p5(ind,1n,therm,flt,tok);\n"
+       "  if (act === 4n) return p5(ind,0n,therm,flt,tok);\n"
+       "  if (act === 5n) return (flt||therm) ? p5(ind,sens,therm,flt,0n) : p5(ind,sens,therm,flt,1n);\n"
+       "  if (act === 6n) return p5(ind,0n,1n,flt,0n);\n"
+       "  if (act === 7n) return p5(0n,0n,therm,1n,0n);\n"
+       "  if (act === 8n) return p5(ind,0n,0n,0n,0n);\n"
+       "  return p5(ind,0n,therm,flt,0n);\n"
+       "}\n"
+       "for (const opt of ['o1', 'o2']) {\n"
+       "  const buf = fs.readFileSync(`${dir}/sw_${opt}.wasm`);\n"
+       "  const m = parseMod(buf);\n"
+       "  assert.equal(WebAssembly.Module.imports(new WebAssembly.Module(buf)).length, 0);\n"
+       "  assert.ok(!m.secs.has(13), `${opt} must have 0 EH tags`);\n"
+       "  if (opt === 'o2') {\n"
+       "    assert.equal(m.secs.get(6).cnt, 1, `o2 must have 1 global`);\n"
+       "    assert.equal(m.datas.length, 1, `o2 must have 1 data segment`);\n"
+       "    assert.equal(m.datas[0].off, 16, `o2 pure-scalar MCU data must start at off=16, got ${m.datas[0].off}`);\n"
+       "    const body = m.bodies[m.exps.fsm_step];\n"
+       "    // Verify dense 9-arm br_table (0x0e 0x09 0 1 2 3 4 5 6 7 8 9) emitted for fsm_step\n"
+       "    const pat = Buffer.from([0x0e, 0x09, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);\n"
+       "    assert.ok(body.indexOf(pat) >= 0, 'o2 fsm_step must emit full 9-arm br_table [0..8] dflt=9');\n"
+       "  }\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  assert.equal(e.memory.buffer.byteLength, 65536);\n"
+       "  assert.equal(e.alien_lib_init(), 0);\n"
+       "  for (let st = 0n; st < 32n; st++) {\n"
+       "    for (let act = -2n; act <= 12n; act++) {\n"
+       "      assert.equal(e.fsm_step(st, act), refFsm(st, act), `${opt} fsm_step(${st},${act})`);\n"
+       "    }\n"
+       "  }\n"
+       "  assert.equal(e.fsm_step(-(1n << 60n), 8n), 0n);\n"
+       "  assert.equal(e.fsm_step((1n << 60n) - 1n, 8n), 1n);\n"
+       "  assert.throws(() => e.fsm_step(1n << 60n, 0n));\n"
+       "  if (opt === 'o2') assert.equal(e.alien_last_error(), 16);\n"
+       "  assert.ok(readErr(e).includes('61-bit i64 range'));\n"
+       "  assert.equal(e.fsm_step(5n, 4n), 5n);\n"
+       "  assert.equal(e.alien_last_error(), 0);\n"
+       "  assert.throws(() => e.fsm_step(-(1n << 60n) - 1n, 0n));\n"
+       "  if (opt === 'o2') assert.equal(e.alien_last_error(), 16);\n"
+       "  e.alien_wasm_reset();\n"
+       "  assert.equal(e.fsm_step(5n, 4n), 5n);\n"
+       "  assert.equal(e.alien_last_error(), 0);\n"
+       "  for (const [a, b, w] of [[5n, 5n, 3n], [3n, 5n, 0n], [7n, 5n, 1n], [-10n, -10n, 3n]]) {\n"
+       "    assert.equal(e.sel_bool(a, b), w, `${opt} sel_bool(${a},${b})`);\n"
+       "  }\n"
+       "  for (const [u, s] of [[0x80000000, -1], [0xffffffff, -2147483648], [0x7fffffff, 12345], [0, 0]]) {\n"
+       "    const u64 = BigInt(u >>> 0);\n"
+       "    const a = BigInt.asIntN(61, u64 << 28n) >> 28n;\n"
+       "    const b = BigInt.asIntN(61, u64 << 29n) >> 29n;\n"
+       "    const c = BigInt.asIntN(61, BigInt(s | 0) << 29n) >> 29n;\n"
+       "    assert.equal(e.ext_shift_edge(u >>> 0, s | 0), a ^ b ^ c, `${opt} ext_shift_edge(${u},${s})`);\n"
+       "  }\n"
+       "}\n"
+       "// 3. `-O1 --wasm-embedded` shared `rt_wasm_leaf_chk_ovf` pure-leaf 1-global off=16 + overflow recovery\n"
+       "{\n"
+       "  const buf = fs.readFileSync(`${dir}/o1_leaf.wasm`);\n"
+       "  const m = parseMod(buf);\n"
+       "  assert.equal(m.secs.get(6).cnt, 1, 'o1_leaf must have 1 global');\n"
+       "  assert.equal(m.datas.length, 1, 'o1_leaf must have 1 data segment');\n"
+       "  assert.equal(m.datas[0].off, 16, `o1_leaf data must start at off=16, got ${m.datas[0].off}`);\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  assert.equal(e.add_two(20n, 22n), 42n);\n"
+       "  assert.equal(e.add_two(-10n, 5n), -5n);\n"
+       "  assert.equal(e.cmp_two(-3n, 2n), 1n);\n"
+       "  assert.equal(e.cmp_two(5n, 2n), 0n);\n"
+       "  assert.throws(() => e.add_two(1n << 60n, 1n));\n"
+       "  assert.equal(e.alien_last_error(), 16);\n"
+       "  assert.ok(readErr(e).includes('61-bit i64 range'));\n"
+       "  assert.equal(e.add_two(1n, 2n), 3n);\n"
+       "  assert.equal(e.alien_last_error(), 0);\n"
+       "}\n"
+       "// 4. Negative soundness: trapping division arm must NOT be speculatively evaluated\n"
+       "{\n"
+       "  const buf = fs.readFileSync(`${dir}/trap_arm.wasm`);\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  assert.equal(e.alien_lib_init(), 0);\n"
+       "  assert.equal(e.safe_div_or(1n, 10n, 0n), 99n);\n"
+       "  assert.equal(e.safe_div_or(0n, 42n, 6n), 7n);\n"
+       "  assert.throws(() => e.safe_div_or(0n, 10n, 0n));\n"
+       "  assert.ok(readErr(e).includes('Division by zero'));\n"
+       "  assert.equal(e.safe_div_or(1n, 10n, 0n), 99n);\n"
+       "  assert.equal(e.alien_last_error(), 0);\n"
+       "}\n"))
+
+;; Node.js switch/select/GC soundness checks for moving-GC `l.val.bits` CSE, `f_tag0`, sinking, `sw_val_nil`, `sel10`, and `_icr_1` (part 3 of verify.mjs).
+(def- verify-js-part3 () -> str
+  (cat "// 5. Pure-safe-Alien moving-GC `l.val.bits` CSE regression (`normal` + `gc_stress`)\n"
+       "{\n"
+       "  const buf = fs.readFileSync(`${dir}/gc_cse.wasm`);\n"
+       "  const e = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;\n"
+       "  assert.equal(e.alien_lib_init(), 0);\n"
+       "  assert.equal(e.run_repro(7n, 1n, 2n), 400n);\n"
+       "  e.alien_wasm_gc_stress(1);\n"
+       "  assert.equal(e.run_repro(7n, 1n, 2n), 400n);\n"
+       "  assert.equal(e.run_repro(4n, 5n, 2n), 105n);\n"
+       "}\n"
+       "// 6. Runnable AIR-L switch/select/GC soundness fixtures (`f_tag0`, `sink_eq_gc`, `sw_val_nil`, `sel10`, `icr_collide`)\n"
+       "if (fs.existsSync(`${dir}/sw_soundness_airl.wasm`)) {\n"
+       "  const buf = fs.readFileSync(`${dir}/sw_soundness_airl.wasm`);\n"
+       "  let e = null; let gcMoves = 0;\n"
+       "  const host = {\n"
+       "    trap: () => { throw new Error('wasm trap'); },\n"
+       "    div0: () => { throw new Error('wasm div0'); },\n"
+       "    gc: () => {\n"
+       "      gcMoves++;\n"
+       "      const dv = new DataView(e.memory.buffer);\n"
+       "      let fp = Number(e.g_fp.value);\n"
+       "      while (fp !== 0) {\n"
+       "        const n = Number(dv.getBigInt64(fp - 8, true));\n"
+       "        const tsb = fp - 8 * (n + 1);\n"
+       "        for (let k = 0; k < n; k++) {\n"
+       "          const v = dv.getBigInt64(tsb + 8 * k, true);\n"
+       "          if ((v & 7n) === 1n) dv.setBigInt64(tsb + 8 * k, v + 64n, true);\n"
+       "        }\n"
+       "        fp = Number(dv.getBigInt64(fp, true));\n"
+       "      }\n"
+       "    },\n"
+       "  };\n"
+       "  e = new WebAssembly.Instance(new WebAssembly.Module(buf), { host }).exports;\n"
+       "  assert.equal(e.f_tag0(0, 1n), 0n, 'f_tag0(0, 1n) must mask low tag bits to fixnum 0');\n"
+       "  assert.equal(e.f_tag0(0, 9n), 8n);\n"
+       "  assert.equal(e.f_tag0(1, 9n), 8n);\n"
+       "  assert.equal(e.sink_eq_gc(0x1001n, 0x1001n, 1), 1n, 'sink_eq_gc must keep eq(p,q) true across moving GC');\n"
+       "  assert.ok(gcMoves >= 1, 'host.gc must run');\n"
+       "  assert.equal(e.sw_val_nil(7n), 99n, 'sw_val_nil(nil=7) must return 99, not 17');\n"
+       "  assert.equal(e.sw_val_nil(0n), 17n);\n"
+       "  assert.equal(e.sw_val_nil(8n), 11n);\n"
+       "  assert.equal(e.sw_val_nil(1n), 99n);\n"
+       "  assert.equal(e.sw_val_nil(15n), 99n);\n"
+       "  assert.equal(e.sw_val_nil_inner(7n), 99n);\n"
+       "  assert.equal(e.sw_val_nil_inner(0n), 17n);\n"
+       "  assert.equal(e.sw_val_fix_unfold(0n), 17n);\n"
+       "  assert.equal(e.sw_val_fix_unfold(8n), 11n);\n"
+       "  assert.equal(e.sw_val_fix_unfold(40n), 99n);\n"
+       "  assert.equal(e.sel10_tcload_b1(), 1n, 'sel10_tcload_b1 must return 1, not 4096');\n"
+       "  assert.equal(e.sel10_tcload_mem_b1(), 1n, 'sel10_tcload_mem_b1 must normalize upper-32-bit i64 to 1');\n"
+       "  assert.equal(e.sel10_param(0), 0n);\n"
+       "  assert.equal(e.sel10_param(1), 1n);\n"
+       "  assert.equal(e.sel10_param(2), 1n, 'sel10_param(2) must normalize to 1');\n"
+       "  assert.equal(e.sel10_param(-1), 1n, 'sel10_param(-1) must normalize to 1');\n"
+       "  assert.equal(e.sel01_param(0), 1n);\n"
+       "  assert.equal(e.sel01_param(2), 0n);\n"
+       "  assert.equal(e.sel01_param(-1), 0n);\n"
+       "  assert.equal(e.icr_collide(10n, 20n, 30n, 1), 240n);\n"
+       "  assert.equal(e.icr_collide(10n, 20n, 30n, 0), 160n);\n"
+       "}\n"
+       "console.log('WASM_EMB_SWITCH_DATA_ORDER_OK');\n"))
+
+;; Compile one Wasm32 fixture and increment failure count on non-zero exit.
+(def- build-one ((alien str) (lbl str) (args (list str)) (fail i64)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (cons alien args) "")))
+    (chk (fx= (at r 0) 0) (cat "compile " lbl) (cat (at r 1) (at r 2)) fail)))
+
+;; Entry point: compile all canonical-order, 1-page MCU switch/select, trap-arm, and switch/select/GC soundness fixtures and run Node checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((alien (if (sh/file-p "build/alien") "build/alien" "alien"))
+         (stbin (if (sh/file-p "build/alien-compiler-selftest") "build/alien-compiler-selftest" ""))
+         (dir (sh/mktemp-dir "wasm32_emb_sw_data"))
+         (sa (sh/path-join dir "ord_a.aln"))
+         (sb (sh/path-join dir "ord_b.aln"))
+         (ssw (sh/path-join dir "sw_mcu.aln"))
+         (stp (sh/path-join dir "trap_arm.aln"))
+         (so1 (sh/path-join dir "o1_leaf.aln"))
+         (sgc (sh/path-join dir "gc_cse.aln"))
+         (sair (sh/path-join dir "sw_soundness_airl.air"))
+         (js (sh/path-join dir "verify.mjs"))
+         (_w1 (write-file sa (data-order-src-a)))
+         (_w2 (write-file sb (data-order-src-b)))
+         (_w3 (write-file ssw (switch-mcu-src)))
+         (_w4 (write-file stp (trap-arm-src)))
+         (_w4b (write-file so1 (o1-leaf-src)))
+         (_w4c (write-file sgc (gc-cse-src)))
+         (_w4d (write-file sair (sw-soundness-airl-src)))
+         (_w5 (write-file js (cat (verify-js-part1) (cat (verify-js-part2) (verify-js-part3)))))
+         (f0 0)
+         (f1 (build-one alien "ord_a_cmp"
+               (list "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact" "--wasm-no-eh" "--wasm-strip"
+                     "--verify-ir" "--file" sa "--out-obj" (sh/path-join dir "ord_a_cmp.wasm")) f0))
+         (f2 (build-one alien "ord_b_cmp"
+               (list "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact" "--wasm-no-eh" "--wasm-strip"
+                     "--verify-ir" "--file" sb "--out-obj" (sh/path-join dir "ord_b_cmp.wasm")) f1))
+         (f3 (build-one alien "ord_a_emb"
+               (list "--target" "wasm32-web" "--lib" "-O2" "--wasm-embedded" "--verify-ir" "--file" sa
+                     "--out-obj" (sh/path-join dir "ord_a_emb.wasm")) f2))
+         (f4 (build-one alien "ord_b_emb"
+               (list "--target" "wasm32-web" "--lib" "-O2" "--wasm-embedded" "--verify-ir" "--file" sb
+                     "--out-obj" (sh/path-join dir "ord_b_emb.wasm")) f3))
+         (f5 (build-one alien "sw_o1"
+               (list "--target" "wasm32-unknown-unknown" "--lib" "-O1" "--wasm-embedded" "--wasm-max-pages" "1"
+                     "--verify-ir" "--file" ssw "--out-obj" (sh/path-join dir "sw_o1.wasm")) f4))
+         (f6 (build-one alien "sw_o2"
+               (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-embedded" "--wasm-max-pages" "1"
+                     "--verify-ir" "--file" ssw "--out-obj" (sh/path-join dir "sw_o2.wasm")) f5))
+         (f6b (build-one alien "o1_leaf"
+                (list "--target" "wasm32-unknown-unknown" "--lib" "-O1" "--wasm-embedded" "--wasm-max-pages" "1"
+                      "--verify-ir" "--file" so1 "--out-obj" (sh/path-join dir "o1_leaf.wasm")) f6))
+         (f7 (build-one alien "trap_arm"
+               (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-embedded" "--verify-ir"
+                     "--file" stp "--out-obj" (sh/path-join dir "trap_arm.wasm")) f6b))
+         (f7b (build-one alien "gc_cse"
+                (list "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-no-eh" "--wasm-strip"
+                      "--verify-ir" "--file" sgc "--out-obj" (sh/path-join dir "gc_cse.wasm")) f7))
+         (f7c (if (fx= (len stbin) 0) f7b
+                (build-one stbin "sw_soundness_airl"
+                  (list "--call" "xa-be-wasm-airl-opt-fixture-cli" "--" sair (sh/path-join dir "sw_soundness_airl.wasm")) f7b)))
+         (f7d (if (fx= (len stbin) 0) f7c
+                (let ((r (sh/exec-cmd (list stbin "--call" "xa-be-wasm-linear-alloc-cf-selftest-cli") "")))
+                  (chk (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS]"))
+                    "wasm_sw_soundness_selftest" (cat (at r 1) (at r 2)) f7c))))
+         (node (sh/which "node"))
+         (f8 (cond
+               ((fx> f7d 0) f7d)
+               ((null node) (progn (print "  [SKIP] node not found") f7d))
+               (t (let ((r (sh/exec-cmd (list node js dir) "")))
+                    (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "WASM_EMB_SWITCH_DATA_ORDER_OK"))
+                      "node live canonical .data, 9-arm br_table, 1-page off=16, trap-arm, and switch/select/GC soundness"
+                      (cat (at r 1) (at r 2)) f7d)))))
+         (_rm (sh/rm-rf dir)))
+    (print (cat "=== wasm32_embedded_switch_data_order_test: FAIL=" (str f8) " ==="))
+    (if (fx= f8 0) 0 1)))

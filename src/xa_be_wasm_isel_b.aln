@@ -614,11 +614,21 @@
          (a0 (if dir-def acc (xa-obj-wasm-block 64 acc)))
          (r0 (xa-be-wasm-op scrut 126 nil fx mc a0))
          (base (if valp (* lo 8) lo))
+         (snm (if (and (= base 0) (not valp) (eq (xa-air-v-op-tag scrut) 'var)) (xa-air-v-op-arg1 scrut) nil))
+         (lm (get fx "loc")) (et (get fx "tree")) (km0 (get fx "kconst")) (srm (get fx "slot-res"))
+         (sl (if (and (not (null snm)) (mapp lm) (or (null et) (null (get et snm)))
+                      (or (null km0) (null (get km0 snm))) (or (null srm) (null (get srm snm)))
+                      (fx= (xa-be-wasm-lvt snm fx) 126))
+               (get lm snm) nil))
          (a1 (if (= base 0) (car r0) (cons 125 (xa-obj-wasm-i64-const base (car r0)))))
          (a2 (if valp (cons 138 (xa-obj-wasm-i64-const 3 a1)) a1))
-         (a3 (xa-be-wasm-asm a2
-               (ltee ta) (i64 span) (op 86) (xa-obj-wasm-br-if def-d)
-               (lget ta) (op 167) (xa-obj-wasm-br-table depths def-d))))
+         (a3 (if (not (null sl))
+               (xa-be-wasm-asm (car r0)
+                 (i64 span) (op 86) (xa-obj-wasm-br-if def-d)
+                 (lget sl) (op 167) (xa-obj-wasm-br-table depths def-d))
+               (xa-be-wasm-asm a2
+                 (ltee ta) (i64 span) (op 86) (xa-obj-wasm-br-if def-d)
+                 (lget ta) (op 167) (xa-obj-wasm-br-table depths def-d)))))
     (if dir-def
       (cons a3 (cdr r0))
       (xa-be-wasm-edge dflt bi d fx (cdr r0) (xa-obj-wasm-end a3)))))
@@ -1092,6 +1102,7 @@
     (->> (map)
       (xa-be-wasm-mput "name" fn-nm)
       (xa-be-wasm-mput "valtbl" valtbl)
+      (xa-be-wasm-mput "b01" (xa-be-wasm-b01-blks blks 0 nb (map)))
       (xa-be-wasm-mput "kconst" kc)
       (xa-be-wasm-mput "tree" trees)
       (xa-be-wasm-mput "vpair-pos" (car vpair)) (xa-be-wasm-mput "dead-add16" (cdr vpair))
@@ -2839,3 +2850,105 @@
 (def xa-be-wasm-fresh-leaf-name (base used idx)
   (let ((cand (if (fx< idx 0) base (cat base (cat "__" (str idx))))))
     (if (has used cand) (xa-be-wasm-fresh-leaf-name base used (fx+ idx 1)) cand)))
+;; Shared single-call cold overflow-trap/clear helper `rt_wasm_leaf_chk_ovf(ovf: i32)` for `--wasm-compact` pure-leaf exports.
+;; Traps with `$g_leaf_err = -1` when `ovf != 0`, else clears `$g_leaf_err = 0`; one call per export keeps V8 TurboFan to one trap block.
+(def xa-be-wasm-leaf-chk-ovf-body ()
+  (xa-be-wasm-asm nil
+    (lget 0) (if 64) (i64 -1) (gset (xa-be-wasm-g-leaf-err)) (unreach) (end)
+    (i64 0) (gset (xa-be-wasm-g-leaf-err))))
+;; Emit fast 60-bit non-negative + `$g_leaf_err` filter with `>u (2^60 - 1)` (x86-64 macro-fused `cmpq + jc/jnc`):
+;; places `$g_leaf_err` first on `nnz-p` (avoiding cold-path CSE of `a0|a1|...`), else last (fusing `orq reg, [rcx]`).
+(def- xa-be-wasm-leaf-nn-g64-opt (ps i seen nnz-p acc)
+  (if (null ps)
+    (let ((a1 (if nnz-p acc (xa-be-wasm-asm acc (gget (xa-be-wasm-g-leaf-err)) (op 132)))))
+      (xa-be-wasm-asm a1 (i64 1152921504606846975) (op 86)))
+    (let ((s (str (cdr (car ps)))))
+      (if (or (equal s "i64") (equal s "int") (equal s "u64"))
+        (let ((a1 (cond
+                    (seen (cons 132 (xa-obj-wasm-local-get i acc)))
+                    (nnz-p (xa-be-wasm-asm acc (lget i) (gget (xa-be-wasm-g-leaf-err)) (op 132)))
+                    (t (xa-obj-wasm-local-get i acc)))))
+          (xa-be-wasm-leaf-nn-g64-opt (cdr ps) (fx+ i 1) t nnz-p a1))
+        (xa-be-wasm-leaf-nn-g64-opt (cdr ps) (fx+ i 1) seen nnz-p acc)))))
+;; Emit compact cold range-check + clear sequence calling `rt_wasm_leaf_chk_ovf(ovf)` once per export.
+(def- xa-be-wasm-leaf-zero-cold-cmp (ps has-64 kloc nnz-p chk-fi acc)
+  (let* ((c1 (if has-64
+               (let ((ov (xa-be-wasm-leaf-ovf-i32-k ps kloc acc)))
+                 (xa-obj-wasm-call chk-fi (cdr ov)))
+               (xa-be-wasm-asm acc (i64 0) (gset (xa-be-wasm-g-leaf-err))))))
+    (if (and nnz-p has-64)
+      (let ((nn2 (xa-be-wasm-leaf-nn-or ps 0 nil c1)))
+        (xa-be-wasm-asm (cdr nn2) (if 64) (i64 0) (ret) (end)))
+      c1)))
+;; Zero-call-guard / compact-cold pure-scalar Wasm32 export-c wrapper (`has-init=nil`, `uses-heap=nil`).
+;; Keeps macro-fused `cmpq + jcc` (`>u 2^60-1`) and single-call `rt_wasm_leaf_chk_ovf` under `--wasm-compact`.
+(def xa-be-wasm-gen-export-leaf-zero-opt (csym pvts rvt ps c-locs body-rev nnz-p inl-p untag-p cinfo mc)
+  (let* ((ni64 (xa-be-wasm-leaf-cnt-i64 ps 0))
+         (cmp-p (and (xa-be-wasm-o mc "compact") (not (xa-be-wasm-o mc "o2"))))
+         (chk-fi (if cmp-p (xa-be-wasm-fidx "rt_wasm_leaf_chk_ovf" mc) -1))
+         (use-kloc (fx>= ni64 2))
+         (kloc (if use-kloc (fx+ (xa-list-len pvts) (xa-list-len c-locs)) -1))
+         (has-64 (or (fx> ni64 0) (car (xa-be-wasm-leaf-u64-or ps 0 nil nil))))
+         (a0 (if has-64 (xa-be-wasm-leaf-nn-g64-opt ps 0 nil nnz-p nil)
+               (xa-be-wasm-asm nil (gget (xa-be-wasm-g-leaf-err)) (op 80) (op 69))))
+         (c-if (xa-obj-wasm-if 64 a0))
+         (cold-end (xa-obj-wasm-end
+                     (if cmp-p
+                       (xa-be-wasm-leaf-zero-cold-cmp ps has-64 kloc nnz-p chk-fi c-if)
+                       (xa-be-wasm-leaf-zero-cold ps has-64 kloc nnz-p c-if))))
+         (code-rev (xa-be-wasm-leaf-emit-body ps pvts body-rev inl-p untag-p cinfo cold-end))
+         (locs-out (if use-kloc (xa-append-fast c-locs (list 126)) c-locs)))
+    (list csym pvts (if (null rvt) nil (list rvt)) locs-out code-rev)))
+;; Count total operand uses of every SSA var across operand list `ops`.
+(def- xa-be-wasm-ucnt-ops (ops m)
+  (if (null ops) m
+    (let* ((o (car ops)) (tg (xa-air-v-op-tag o)))
+      (cond
+        ((eq tg 'var) (let ((v (xa-air-v-op-arg1 o))) (xa-be-wasm-ucnt-ops (cdr ops) (put m v (fx+ (if (has m v) (get m v) 0) 1)))))
+        ((eq tg 'blk-ref) (xa-be-wasm-ucnt-ops (xa-append-fast (nth 2 o) (cdr ops)) m))
+        ((and (eq tg 'sw-arm) (pairp (nth 2 o)) (eq (car (nth 2 o)) 'blk-ref))
+         (xa-be-wasm-ucnt-ops (xa-append-fast (nth 2 (nth 2 o)) (cdr ops)) m))
+        (t (xa-be-wasm-ucnt-ops (cdr ops) m))))))
+;; Count total operand uses of every SSA var across `insts[i..n-1]`.
+(def- xa-be-wasm-ucnt-insts (insts i n m)
+  (if (fx>= i n) m (xa-be-wasm-ucnt-insts insts (fx+ i 1) n (xa-be-wasm-ucnt-ops (xa-air-inst-args (vec-ref insts i)) m))))
+;; Count total operand uses of every SSA var across `blks[b..nb-1]`.
+(def xa-be-wasm-ucnt-blks (blks b nb m)
+  (if (fx>= b nb) m
+    (let* ((blk (vec-ref blks b)) (is (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
+           (m1 (xa-be-wasm-ucnt-insts is 0 (vec-len is) m)))
+      (xa-be-wasm-ucnt-blks blks (fx+ b 1) nb (if (null tm) m1 (xa-be-wasm-ucnt-ops (xa-air-term-args tm) m1))))))
+;; Collect single-use `(l.ne x 0)` vars feeding `l.select` in `insts[i..n-1]` into `flips`.
+(def- xa-be-wasm-flips-find (insts i n bdef uc flips)
+  (if (fx>= i n) flips
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
+      (if (and (equal op "l.select") (fx= (xa-list-len as) 3) (eq (xa-air-v-op-tag (car as)) 'var))
+        (let* ((cn (xa-air-v-op-arg1 (car as))) (ci (if (equal (get uc cn) 1) (get bdef cn) nil)))
+          (if (and (not (null ci)) (equal (str (xa-air-inst-op ci)) "l.ne") (fx= (xa-list-len (xa-air-inst-args ci)) 2)
+                   (or (equal (nth 1 (xa-air-inst-args ci)) '(imm-i 0)) (equal (nth 0 (xa-air-inst-args ci)) '(imm-i 0))))
+            (xa-be-wasm-flips-find insts (fx+ i 1) n bdef uc (put flips cn t))
+            (xa-be-wasm-flips-find insts (fx+ i 1) n bdef uc flips)))
+        (xa-be-wasm-flips-find insts (fx+ i 1) n bdef uc flips)))))
+;; Rewrite flipped `(l.ne x 0)` -> `(l.eq x 0)` and swap `l.select` arms inside `insts[i..n-1]`.
+(def- xa-be-wasm-flips-rw (insts i n flips acc)
+  (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
+    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
+           (ni (cond
+                 ((and (equal op "l.ne") (pairp ds) (null (cdr ds)) (has flips (xa-air-v-dst-name (car ds))))
+                  (xa-air-mk-inst ds "l.eq" as (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
+                 ((and (equal op "l.select") (fx= (xa-list-len as) 3) (eq (xa-air-v-op-tag (car as)) 'var)
+                       (has flips (xa-air-v-op-arg1 (car as))))
+                  (xa-air-mk-inst ds "l.select" (list (nth 0 as) (nth 2 as) (nth 1 as))
+                    (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
+                 (t ins))))
+      (xa-be-wasm-flips-rw insts (fx+ i 1) n flips (cons ni acc)))))
+;; Rewrite single-use `(l.ne x 0)` feeding `l.select` across `blks[b..nb-1]`.
+(def xa-be-wasm-flip-select-blks (blks b nb uc acc chg)
+  (if (fx>= b nb) (cons (xa-air-list-to-vec (reverse acc)) chg)
+    (let* ((blk (vec-ref blks b)) (is (xa-air-blk-insts blk)) (n (vec-len is))
+           (flips (xa-be-wasm-flips-find is 0 n (xa-be-wasm-sw-blk-defs is 0 n (map)) uc (map))))
+      (if (fx= (map-len flips) 0)
+        (xa-be-wasm-flip-select-blks blks (fx+ b 1) nb uc (cons blk acc) chg)
+        (xa-be-wasm-flip-select-blks blks (fx+ b 1) nb uc
+          (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                  (xa-be-wasm-flips-rw is 0 n flips nil) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) acc) t)))))
