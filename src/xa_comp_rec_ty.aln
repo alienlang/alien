@@ -1412,7 +1412,8 @@
            (tr2 (if wide-p (nth 0 gt2) nil))
            (bp (nth 4 cst))
            (np (if wide-p (vec-len tpve) 0))
-           (len-ok (and wide-p tr1 tr2 (fx= (nth 1 tr1) np) (fx= (nth 1 tr2) np)))
+           ;; Cap shared-arm materialized jump arity to O(1) (<= 16 join params) to prevent O(N*P) AIR blowup.
+           (len-ok (and wide-p tr1 tr2 (fx<= np 16) (fx= (nth 1 tr1) np) (fx= (nth 1 tr2) np)))
            (bm0 (if len-ok (get bp t1) nil))
            (bm1 (if (mapp bm0) (get bm0 (car tr1)) nil))
            (known-bad (and (mapp bm1) (has bm1 (car tr2))))

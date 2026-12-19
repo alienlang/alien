@@ -985,16 +985,22 @@
                (cat o2 " " (at r2 2)) f1)))
     f2))
 
-;; Corpus exercising -O1 pre-GVN br-select, lazy r1w guards (>6 GPR params + spill pressure),
-;; kb tag-test mask bounds (impossible (fx= (fxand x 3) 5) vs live (fx= (fxand x 7) 0)), and backend pre-filters.
+;; Corpus exercising -O1 post-simp-cfg pre-GVN br-select (>24 blocks), -O2 r12 fixnum select,
+;; lazy r1w guards (>6 GPR params + spill pressure + multi-hop dispatch), kb tag-test mask bounds
+;; (including m = 0, impossible (fx= (fxand x 3) 5), and live (fx= (fxand x 7) 0)), and backend pre-filters.
 (def- prefilter-parity-src () -> str
   (cat
-    ";; Multi-diamond br-select + r12 fixnum select + GVN CSE.\n"
+    ";; Multi-diamond (>24 blocks) br-select + GVN CSE + KB m=0/3/7 tag-test bounds.\n"
     "(def brs-mix (x y z)\n"
     "  (let* ((a (if (fx< x y) 10 20))\n"
     "         (b (if (fx< x y) (fx+ z 1) (fx+ z 2)))\n"
+    "         (d (if (fx> y z) 3 7))\n"
+    "         (e (if (fx= (fxand x 0) 0) d 99))\n"
+    "         (f (if (fx< z x) (fx+ e 1) (fx+ e 2)))\n"
+    "         (g (if (fx<= x z) 4 8))\n"
+    "         (h (if (fx>= y x) 5 9))\n"
     "         (c (if (fx= (fxand x 3) 5) 999 (if (fx= (fxand x 7) 0) a b))))\n"
-    "    (fx+ c (if (fx< x y) 10 20))))\n"
+    "    (fx+ (fx+ c (fx+ f (fx+ g h))) (if (fx< x y) 10 20))))\n"
     ";; 8-param function (>6 GPR slots) exercising lazy r1w branch-guard fallback across calls.\n"
     "(def r1w-8arg (a b c d e f g h)\n"
     "  (let* ((p (cons g h))\n"
@@ -1002,7 +1008,7 @@
     "         (s2 (if (numberp h) (fx+ h 2) 0))\n"
     "         (q (cons a (cons b (cons c (cons d (cons e f)))))))\n"
     "    (fx+ (fx+ s1 s2) (fx+ (car p) (car q)))))\n"
-    ";; Loop with GC-slot immediate vs heap values exercising imm-vid-map + blks-has-lh-p.\n"
+    ";; Loop with GC-slot immediate vs heap values exercising imm-vid-map + blks-has-lh-p + -O2 r12.\n"
     "(def lp-sum (n acc xs)\n"
     "  (if (fx<= n 0) (cons acc xs)\n"
     "    (lp-sum (fx- n 1) (fx+ acc (brs-mix n 5 3)) (cons n xs))))\n"
@@ -1025,7 +1031,7 @@
            (o2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b2) "") (vec 1 "" "")))
            (s1 (s/trim (at o1 1)))
            (s2 (s/trim (at o2 1))))
-      (chk (and (fx= (at o1 0) 0) (fx= (at o2 0) 0) (equal s1 s2) (equal s1 "(26 221 20 26)"))
+      (chk (and (fx= (at o1 0) 0) (fx= (at o2 0) 0) (equal s1 s2) (equal s1 "(26 402 37 47)"))
         (cat "-O1 == -O2 prefilter parity (" s1 ")")
         (cat "o1=" s1 " o2=" s2) f2))))
 

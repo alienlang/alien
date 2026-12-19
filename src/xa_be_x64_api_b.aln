@@ -477,6 +477,8 @@
                 (if (and (not (equal rtn "")) (xa-air-ipa-svnm-x64-rt-ok-p rtn rt-m))
                   (xa-air-ipa-svnm-local-insts-ok-p insts (fx+ i 1) n mv-m rt-m)
                   nil)))
+             ((or (equal op "call.ext") (equal op "call.ext.raw"))
+              (xa-air-ipa-svnm-local-insts-ok-p insts (fx+ i 1) n mv-m rt-m))
              (t nil))))
         ;; `l.gc.poll` invokes `rt_gc_entry` -> `rt_gc_run`, which never writes `gs:[224]`.
         ((or (and (fx= c0 104) (or (equal op "h.const") (equal op "h.refine")))
@@ -1286,11 +1288,18 @@
            (r1 (xa-be-x64-r1w-vk1-insts insts 0 (vec-len insts) gb vmap loc-map raw-vids tm0 (map) (car r0) (cdr r0))))
       (xa-be-x64-r1w-vk1-blks blocks (fx+ b 1) nb inc-m g-in guards vmap loc-map raw-vids tm0 (car r1) (cdr r1)))))
 ;; Greatest fixpoint computing `ok-i64` (values proven `vkind = 1, nfx = 0` without raw spill loss or unproven ops).
-(def- xa-be-x64-r1w-vk1-fix (blocks nb inc-m g-in guards vmap loc-map raw-vids tm0 ok-val ok-i64)
+;; Run the greatest-fixpoint R1W `vkind = 1, nfx = 0` proof across blocks (`rem < 0` unbounded; `rem >= 0` caps
+;; speculative sweeps and returns `'capped` if not converged so callers fall through to the guarded solve in O(N)).
+(def- xa-be-x64-r1w-vk1-fix-lim (blocks nb inc-m g-in guards vmap loc-map raw-vids tm0 ok-val ok-i64 (rem i64))
   (let ((r (xa-be-x64-r1w-vk1-blks blocks 0 nb inc-m g-in guards vmap loc-map raw-vids tm0 ok-val ok-i64)))
-    (if (and (fx= (map-len (car r)) (map-len ok-val)) (fx= (map-len (cdr r)) (map-len ok-i64)))
-      (cdr r)
-      (xa-be-x64-r1w-vk1-fix blocks nb inc-m g-in guards vmap loc-map raw-vids tm0 (car r) (cdr r)))))
+    (cond
+      ((and (fx= (map-len (car r)) (map-len ok-val)) (fx= (map-len (cdr r)) (map-len ok-i64))) (cdr r))
+      ((fx= rem 0) 'capped)
+      (t (xa-be-x64-r1w-vk1-fix-lim blocks nb inc-m g-in guards vmap loc-map raw-vids tm0 (car r) (cdr r)
+           (if (fx> rem 0) (fx- rem 1) rem))))))
+;; Unbounded greatest-fixpoint R1W `vkind = 1, nfx = 0` proof driver.
+(def- xa-be-x64-r1w-vk1-fix (blocks nb inc-m g-in guards vmap loc-map raw-vids tm0 ok-val ok-i64)
+  (xa-be-x64-r1w-vk1-fix-lim blocks nb inc-m g-in guards vmap loc-map raw-vids tm0 ok-val ok-i64 -1))
 ;; True when `ins` is a `tag0` `l.fix.word` whose input is in `tm0` and unproven by both `ok-i64` and block guard `gb`.
 (def- xa-be-x64-r1w-strip-one-p (ins tm0 ok-i64 gb)
   (and (equal (str (xa-air-inst-op ins)) "l.fix.word")
@@ -1432,17 +1441,26 @@
                      (imm-pm0 (if (null (get inc-m (xa-air-blk-name (vec-ref blocks 0)))) pm0 (map)))
                      (ok-v0 (xa-be-x64-r1w-entry-vk1-vals (xa-air-fn-params fn) 0 (map)))
                      (seed (xa-be-x64-r1w-vk1-seed-blks blocks 0 nb vmap loc-map ipra-m ok-v0 (map)))
-                     (ok-i64-0 (xa-be-x64-r1w-vk1-fix blocks nb inc-m (map) nil vmap loc-map raw-vids tm0 (car seed) (cdr seed)))
-                     (nbs0 (xa-be-x64-r1w-strip-blks blocks 0 nb tm0 ok-i64-0 nil nil nil)))
-                (if (null nbs0)
+                     (ok-i64-0 (xa-be-x64-r1w-vk1-fix-lim blocks nb inc-m (map) nil vmap loc-map raw-vids tm0 (car seed) (cdr seed) 1))
+                     (cap-p (eq ok-i64-0 'capped))
+                     (nbs0 (if cap-p nil (xa-be-x64-r1w-strip-blks blocks 0 nb tm0 ok-i64-0 nil nil nil))))
+                (if (and (not cap-p) (null nbs0))
                   nil
                   (let ((nbs
                           (if (not (xa-be-x64-r1w-has-br-guard-p blocks 0 nb))
-                            nbs0
+                            (if cap-p
+                              (xa-be-x64-r1w-strip-blks blocks 0 nb tm0
+                                (xa-be-x64-r1w-vk1-fix blocks nb inc-m (map) nil vmap loc-map raw-vids tm0 (car seed) (cdr seed))
+                                nil nil nil)
+                              nbs0)
                             (let* ((ucm (xa-be-x64-count-fn-uses blocks nb vmap (vec-len (xa-air-ra-mfn-vregs mfn))))
                                    (guards (xa-be-x64-r1w-all-guards blocks 0 nb blkidx imm-pm0 ucm vmap loc-map nil nil)))
                               (if (null guards)
-                                nbs0
+                                (if cap-p
+                                  (xa-be-x64-r1w-strip-blks blocks 0 nb tm0
+                                    (xa-be-x64-r1w-vk1-fix blocks nb inc-m (map) nil vmap loc-map raw-vids tm0 (car seed) (cdr seed))
+                                    nil nil nil)
+                                  nbs0)
                                 (let* ((g-in (xa-be-x64-r1w-guard-flow blocks nb blkidx guards))
                                        (ok-i64 (xa-be-x64-r1w-vk1-fix blocks nb inc-m g-in guards vmap loc-map raw-vids tm0 (car seed) (cdr seed))))
                                   (xa-be-x64-r1w-strip-blks blocks 0 nb tm0 ok-i64 g-in nil nil)))))))
@@ -2570,6 +2588,7 @@
                (if (has lonly fid) ord (xa-be-x64-r4-part-ord ord lonly nil nil))))
             (t ord)))))))
 
+;; Reorder block emission order for `-O2` entry recursive fall-through and loop-header latch placement.
 (def- xa-be-x64-r3-latch-fallthrough (ord (blks vec) air-fn)
   (let* ((bi (xa-air-fn-blkidx air-fn)) (nb (vec-len blks))
          (ord0 (if (xa-air-opt-loop-enabled-p air-fn)
