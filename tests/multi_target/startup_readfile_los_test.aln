@@ -247,13 +247,14 @@
 
 ;; Minimal WASI runner script for Node execution of wasm32-wasi modules.
 (def- node-wasi-js () -> str
-  (cat "const fs = require('fs');\n"
-       "const { WASI } = require('wasi');\n"
+  (cat "const fs = require('node:fs');\n"
+       "const { WASI } = require('node:wasi');\n"
        "(async () => {\n"
-       "  const w = new WASI({ version: 'preview1', args: ['m'] });\n"
+       "  const w = new WASI({ version: 'preview1', args: ['m'], returnOnExit: true });\n"
        "  const m = await WebAssembly.compile(fs.readFileSync(process.argv[2]));\n"
-       "  const inst = await WebAssembly.instantiate(m, { wasi_snapshot_preview1: w.wasiImport });\n"
-       "  w.start(inst);\n"
+       "  const imp = typeof w.getImportObject === 'function' ? w.getImportObject() : { wasi_snapshot_preview1: w.wasiImport };\n"
+       "  const inst = await WebAssembly.instantiate(m, imp);\n"
+       "  process.exitCode = w.start(inst);\n"
        "})().catch(e => { console.error(e); process.exit(2); });\n"))
 
 ;; Compile and run one binary on x86-64 (-O1, -O2, GC64K), AArch64 (qemu), and optional Wasm32 (node).
@@ -290,8 +291,10 @@
       (let* ((cw (sh/exec-cmd (list "./build/alien" "-O2" "--target" "wasm32-wasi" "--caps" caps "--out-obj" bw "--file" src) ""))
              (f8 (chk (fx= (at cw 0) 0) (cat label " compile wasm32-wasi") (at cw 2) f7)))
         (if (fx> (len node) 0)
-          (let ((rw (sh/exec-cmd (list node js bw) "")))
-            (chk (and (fx= (at rw 0) 0) (equal (s/trim (at rw 1)) want)) (cat label " run wasm32 == " want) (cat (at rw 1) (at rw 2)) f8))
+          (let ((rw (sh/exec-cmd (list node "--no-warnings" js bw) "")))
+            (chk (and (fx= (at rw 0) 0) (equal (s/trim (at rw 1)) want))
+              (cat label " run wasm32 == " want)
+              (cat "rc=" (str (at rw 0)) " out=" (at rw 1) " err=" (at rw 2)) f8))
           (skp (cat label " run wasm32") "node not found" no-skip f8))))))
 
 ;; Run the read-file IO matrix with a fresh background FIFO writer feeding 65536 bytes per invocation.

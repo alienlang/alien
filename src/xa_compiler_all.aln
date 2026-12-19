@@ -464706,11 +464706,11 @@ KJ U2 ^ !KJ0 xA8w
       (xa-air-m4b-rmv-comp-acc (cdr ents) par (put gmap rt ng) (if (null prev) (cons rt roots) roots)))))
 
 ;; Emit weighted LPT items for each connected component (splitting any `> 128`-def component, or any multi-def
-;; `cnt > 4` component heavier than `250` AST weight, into balanced plain items so one `_rmv` cluster never dominates wave tail).
+;; `cnt > 8` component heavier than `1000` AST weight, into balanced plain items so one giant `_rmv` cluster never dominates wave tail).
 (def- xa-air-m4b-rmv-comp-emit (roots gmap acc has-rmv)
   (if (null roots) (cons (reverse acc) has-rmv)
     (let* ((g (get gmap (car roots))) (wt (nth 0 g)) (cnt (nth 1 g)) (ds (reverse (nth 2 g))))
-      (if (and (fx<= cnt 128) (or (fx<= cnt 4) (fx<= wt 250)))
+      (if (and (fx<= cnt 128) (or (fx<= cnt 8) (fx<= wt 1000)))
         (xa-air-m4b-rmv-comp-emit (cdr roots) gmap (cons (cons wt (cons ds (nth 3 g))) acc) t)
         (xa-air-m4b-rmv-comp-emit (cdr roots) gmap
           (xa-air-m4b-rmv-push-plain ds acc) has-rmv)))))
