@@ -1084,7 +1084,7 @@
                 (t 'none))))
     (cons (cons res (cdr pr)) ctx)))
 
-;; Collect every `imm-sym` name appearing in operand list `ops` (recursing into `blk-ref`/`sw-arm` via stack).
+;; Collect every `imm-sym` name (and its checked `wproof` partner) appearing in operand list `ops`.
 (def- xa-air-pwf-ext-refs-ops (stk acc)
   (if (null stk)
     acc
@@ -1093,7 +1093,11 @@
         (xa-air-pwf-ext-refs-ops tl acc)
         (let ((tg (xa-air-v-op-tag o)))
           (cond
-            ((eq tg 'imm-sym) (xa-air-pwf-ext-refs-ops tl (put acc (str (xa-air-v-op-arg1 o)) t)))
+            ((eq tg 'imm-sym)
+             (let* ((s (str (xa-air-v-op-arg1 o)))
+                    (pt (xa-air-wproof-partner s))
+                    (a1 (put acc s t)))
+               (xa-air-pwf-ext-refs-ops tl (if (null pt) a1 (put a1 pt t)))))
             ((eq tg 'blk-ref) (xa-air-pwf-ext-refs-ops (xa-append-fast (nth 2 o) tl) acc))
             ((eq tg 'sw-arm) (xa-air-pwf-ext-refs-ops (cons (nth 2 o) tl) acc))
             (t (xa-air-pwf-ext-refs-ops tl acc))))))))
@@ -1542,7 +1546,7 @@
 (def- xa-air-dsb-add-span (idx hi def-m len-m span-m)
   (let* ((s0 (put (put span-m (cat idx (cat "|" hi)) t) (cat idx "@ge0") t)) (hl (xa-air-dsb-hi-len hi def-m len-m)))
     (if (null hl) s0
-      (let* ((s1 (xa-air-dsb-unlock-idx idx def-m (xa-air-dsb-put-ub idx (car hl) (cdr hl) (put s0 (cat "sr0|" idx) t))))
+      (let* ((s1 (xa-air-dsb-unlock-idx idx def-m (xa-air-dsb-put-span idx (car hl) (cdr hl) (put s0 (cat "sr0|" idx) t))))
              (di (get def-m idx)))
         (if (and (pairp di) (equal (car di) "l.sar") (fx= (xa-list-len (cdr di)) 2)
                  (eq (xa-air-v-op-tag (nth 1 di)) 'var) (equal (nth 2 di) '(imm-i 3)))
@@ -1586,7 +1590,7 @@
                (let ((bl (xa-air-dsb-bpl-len dst def-m len-m)))
                  (if (pairp bl)
                    (let ((ix (xa-air-v-op-arg1 (car as))))
-                     (cons (xa-air-dsb-unlock-idx ix def-m (xa-air-dsb-put-ub ix (car bl) (fx+ (cdr bl) 1) (put span-m (cat ix "@ge0") t))) sub-m))
+                     (cons (xa-air-dsb-unlock-idx ix def-m (xa-air-dsb-put-span ix (car bl) (fx+ (cdr bl) 1) (put span-m (cat ix "@ge0") t))) sub-m))
                    (cons span-m sub-m))))))
           (t (xa-air-dsb-edge-cmp op pol as def-m len-m fit-m span-m sub-m)))))))
 
