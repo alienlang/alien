@@ -5,10 +5,7 @@
 ;;; `browser.paint/ValidatedFrame` (and PNG bytes) under `BrowserLimits`.
 
 (module browser.pdf_view
-  (export PdfViewDoc make-pdfviewdoc pdfviewdoc-p
-          pdfviewdoc-title pdfviewdoc-page-count pdfviewdoc-pages-rendered
-          pdfviewdoc-page-texts pdfviewdoc-safe-links pdfviewdoc-blocked-links
-          pdf-open-and-lower pdf-render-frame pdf-render-png)
+  (export PdfViewDoc make-pdfviewdoc pdfviewdoc-title pdfviewdoc-page-count pdfviewdoc-pages-rendered pdfviewdoc-page-texts pdfviewdoc-safe-links pdfviewdoc-blocked-links pdf-open-and-lower pdf-render-frame pdf-render-png)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -162,8 +159,7 @@
              (hdr (list (pt/DFillRect vp (ga/themepalette-bg pal))
                         (pt/DFillRect (lay/make-rectq4 0 0 (fxshl w-px 4) 640) (ga/themepalette-surface pal))
                         (pt/DDrawText 256 448 288 (ga/themepalette-fg pal)
-                          (cat "PDF [zero-cap]: " (pdfviewdoc-title pdoc) " ("
-                               (str (pdfviewdoc-page-count pdoc)) "p)"))))
+                          (cat (cat (cat (cat "PDF [zero-cap]: " (pdfviewdoc-title pdoc)) " (") (str (pdfviewdoc-page-count pdoc))) "p)"))))
              (body (reverse (emit-pdf-pages (pdfviewdoc-page-texts pdoc) 0 832 (fxshl w-px 4) pal nil)))
              (cmds (append hdr body)))
         (pt/compositor-validate-display-list "tab-pdf" 1 1 vp cmds (map) 0 limits))))

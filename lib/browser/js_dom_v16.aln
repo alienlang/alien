@@ -6,30 +6,12 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 
 (module browser.js_dom_v16
-  (export MAX-MONO-ID
-          v16-tag-id v16-scheme-id v16-sanitize-attr v16-sanitize-dataset-key v16-sanitize-style-val
-          DomNodeV16 make-domnodev16 domnodev16-uid domnodev16-tag domnodev16-parent
-          domnodev16-children domnodev16-attrs domnodev16-text domnodev16-attached
-          DomTreeV16 make-domtreev16 domtreev16-nodes domtreev16-root-uid domtreev16-next-uid
-          domtreev16-total-alloc domtreev16-turn-muts domtreev16-base-url
-          v16-dom-new v16-dom-create-element v16-dom-set-attr v16-dom-set-dataset
-          v16-dom-set-text v16-dom-append-child v16-dom-remove-child v16-dom-replace-children
-          v16-dom-node-depth v16-dom-subtree-height
-          PromiseSlotV16 make-promiseslotv16 promiseslotv16-pid promiseslotv16-state
-          promiseslotv16-val promiseslotv16-deps promiseslotv16-fetch-req
-          PromiseTableV16 make-promisetablev16 promisetablev16-slots promisetablev16-next-pid
-          promisetablev16-turn-created promisetablev16-waves promisetablev16-raf-q
-          v16-ptab-new v16-ptab-create v16-ptab-fulfill v16-ptab-reject
-          v16-ptab-add-dep v16-ptab-deref v16-ptab-terminal-cancel v16-ptab-sweep
-          v16-ptab-all-check v16-ptab-race-check v16-ptab-raf-enqueue v16-ptab-raf-tick-admit
-          v16-validate-async-await
-          v16-json-validate-parse v16-json-strip-proto v16-json-stringify-check
-          v16-obj-from-entries-safe v16-obj-merge-safe v16-array-flat-cap)
+  (export MAX-MONO-ID v16-tag-id v16-scheme-id v16-sanitize-attr v16-sanitize-dataset-key v16-sanitize-style-val DomNodeV16 domnodev16-attached DomTreeV16 make-domtreev16 domtreev16-nodes v16-dom-new v16-dom-create-element v16-dom-set-dataset v16-dom-append-child v16-dom-remove-child PromiseSlotV16 promiseslotv16-state PromiseTableV16 make-promisetablev16 promisetablev16-raf-q v16-ptab-new v16-ptab-create v16-ptab-fulfill v16-ptab-add-dep v16-ptab-deref v16-ptab-terminal-cancel v16-ptab-sweep v16-ptab-all-check v16-ptab-race-check v16-ptab-raf-enqueue v16-ptab-raf-tick-admit v16-validate-async-await v16-json-validate-parse v16-json-stringify-check v16-obj-from-entries-safe v16-array-flat-cap)
 
   (import result :as res)
   (import common_util :as _cu)
   (import browser.verify_sec :as vs)
-  (import browser.sec_url :as u)
+  (import browser.sec_url :as u) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; Maximum monotonic ID (2^52) -- prevents signed i64 overflow and IEEE-754 integer loss.
   (def MAX-MONO-ID () -> i64 4503599627370496)
@@ -57,24 +39,24 @@
            (n (len t0)))
       (if (or (fx< n 1) (fx> n 8)) 0
         (case (byte t0 0)
-          (97 (cond ((equal t0 "article") 5) ((equal t0 "aside") 10) ((equal t0 "a") 20) (t 0)))
-          (98 (cond ((equal t0 "button") 21) ((equal t0 "br") 38) (t 0)))
-          (99 (cond ((equal t0 "code") 31) ((equal t0 "canvas") 37) (t 0)))
-          (100 (if (equal t0 "div") 1 0))
-          (101 (if (equal t0 "em") 34 0))
-          (102 (cond ((equal t0 "footer") 7) ((equal t0 "form") 24) (t 0)))
-          (104 (cond ((equal t0 "header") 6) ((equal t0 "h1") 14) ((equal t0 "h2") 15) ((equal t0 "h3") 16)
-                     ((equal t0 "h4") 17) ((equal t0 "h5") 18) ((equal t0 "h6") 19) ((equal t0 "hr") 39) (t 0)))
-          (105 (cond ((equal t0 "input") 22) ((equal t0 "img") 36) (t 0)))
-          (108 (cond ((equal t0 "li") 13) ((equal t0 "label") 23) (t 0)))
-          (109 (cond ((equal t0 "main") 9) ((equal t0 "meter") 41) (t 0)))
-          (110 (if (equal t0 "nav") 8 0))
-          (111 (if (equal t0 "ol") 12 0))
-          (112 (cond ((equal t0 "p") 3) ((equal t0 "pre") 32) ((equal t0 "progress") 40) (t 0)))
-          (115 (cond ((equal t0 "span") 2) ((equal t0 "section") 4) ((equal t0 "strong") 33) ((equal t0 "small") 35) (t 0)))
-          (116 (cond ((equal t0 "table") 25) ((equal t0 "thead") 26) ((equal t0 "tbody") 27)
-                     ((equal t0 "tr") 28) ((equal t0 "td") 29) ((equal t0 "th") 30) (t 0)))
-          (117 (if (equal t0 "ul") 11 0))
+          (97 (cond ((se? t0 "article") 5) ((se? t0 "aside") 10) ((se? t0 "a") 20) (t 0)))
+          (98 (cond ((se? t0 "button") 21) ((se? t0 "br") 38) (t 0)))
+          (99 (cond ((se? t0 "code") 31) ((se? t0 "canvas") 37) (t 0)))
+          (100 (if (se? t0 "div") 1 0))
+          (101 (if (se? t0 "em") 34 0))
+          (102 (cond ((se? t0 "footer") 7) ((se? t0 "form") 24) (t 0)))
+          (104 (cond ((se? t0 "header") 6) ((se? t0 "h1") 14) ((se? t0 "h2") 15) ((se? t0 "h3") 16)
+                     ((se? t0 "h4") 17) ((se? t0 "h5") 18) ((se? t0 "h6") 19) ((se? t0 "hr") 39) (t 0)))
+          (105 (cond ((se? t0 "input") 22) ((se? t0 "img") 36) (t 0)))
+          (108 (cond ((se? t0 "li") 13) ((se? t0 "label") 23) (t 0)))
+          (109 (cond ((se? t0 "main") 9) ((se? t0 "meter") 41) (t 0)))
+          (110 (if (se? t0 "nav") 8 0))
+          (111 (if (se? t0 "ol") 12 0))
+          (112 (cond ((se? t0 "p") 3) ((se? t0 "pre") 32) ((se? t0 "progress") 40) (t 0)))
+          (115 (cond ((se? t0 "span") 2) ((se? t0 "section") 4) ((se? t0 "strong") 33) ((se? t0 "small") 35) (t 0)))
+          (116 (cond ((se? t0 "table") 25) ((se? t0 "thead") 26) ((se? t0 "tbody") 27)
+                     ((se? t0 "tr") 28) ((se? t0 "td") 29) ((se? t0 "th") 30) (t 0)))
+          (117 (if (se? t0 "ul") 11 0))
           (else 0)))))
 
   ;; --- 2. Positive Per-Tag Attribute Allowlist & Canonical sec_url Scheme Sanitizer ---
@@ -118,13 +100,13 @@
             ((fx> cp 0)
              (let ((sch (bytes-ascii-downcase (sub cl 0 cp))))
                (cond
-                 ((equal sch "mailto")
+                 ((se? sch "mailto")
                   (if (and allow-mailto (fx> n (fx+ cp 1)) (not (_cu/has-ctrl-byte? cl 0 n))) (cons 3 cl) (cons 0 "")))
-                 ((or (equal sch "http") (equal sch "https"))
+                 ((or (se? sch "http") (se? sch "https"))
                   (match (u/sec-url-parse cl (u/url-default-policy))
                     ((res/Err _) (cons 0 ""))
                     ((res/Ok su)
-                     (cons (if (equal sch "https") 2 1) (u/safeurl-canonical su)))))
+                     (cons (if (se? sch "https") 2 1) (u/safeurl-canonical su)))))
                  (t (cons 0 "")))) ;; blocks javascript:, vbscript:, data:, blob:, file:, canvas: etc.
              )
             ;; Relative path (reject protocol-relative //evil, /\evil, backslash \, leading `:`, and fail closed on invalid base!)
@@ -183,9 +165,9 @@
 
   (def- safe-input-type? ((v str)) -> bool
     (let ((lo (bytes-ascii-downcase (trim v))))
-      (or (equal lo "text") (equal lo "search") (equal lo "email") (equal lo "url") (equal lo "number")
-          (equal lo "checkbox") (equal lo "radio") (equal lo "submit") (equal lo "button")
-          (equal lo "range") (equal lo "hidden"))))
+      (or (se? lo "text") (se? lo "search") (se? lo "email") (se? lo "url") (se? lo "number")
+          (se? lo "checkbox") (se? lo "radio") (se? lo "submit") (se? lo "button")
+          (se? lo "range") (se? lo "hidden"))))
 
   ;; Positive per-tag attribute allowlist (ZERO denylist gaps!).
   ;; Returns Ok(cons scheme-id sanitized-val) where scheme-id is 0 for non-URL attrs or 1..4 for URL attrs.
@@ -193,52 +175,52 @@
     (let* ((tg (bytes-ascii-downcase (trim tag)))
            (a (bytes-ascii-downcase (trim attr-raw)))
            (an (len a)) (vn (len val-raw))
-           (is-data (and (fx> an 5) (equal (sub a 0 5) "data-"))))
+           (is-data (and (fx> an 5) (se? (sub a 0 5) "data-"))))
       (cond
         ((or (fx= (v16-tag-id tg) 0) (fx= an 0) (fx> an (if is-data 69 64)) (fx> vn 2048))
          (res/Err "ERR_SECURITY: disallowed tag or attribute size"))
         ;; Global allowlisted attributes
-        ((or (equal a "id") (equal a "class") (equal a "title") (equal a "role")
-             (equal a "aria-label") (equal a "aria-hidden") (equal a "aria-expanded")
-             (equal a "aria-selected") (equal a "dir") (equal a "lang"))
+        ((or (se? a "id") (se? a "class") (se? a "title") (se? a "role")
+             (se? a "aria-label") (se? a "aria-hidden") (se? a "aria-expanded")
+             (se? a "aria-selected") (se? a "dir") (se? a "lang"))
          (res/Ok (cons 0 val-raw)))
-        ((equal a "tabindex")
+        ((se? a "tabindex")
          (let ((tv (trim val-raw)))
-           (if (or (equal tv "0") (equal tv "-1")) (res/Ok (cons 0 tv)) (res/Err "ERR_SECURITY: tabindex must be 0 or -1"))))
-        ((equal a "style")
+           (if (or (se? tv "0") (se? tv "-1")) (res/Ok (cons 0 tv)) (res/Err "ERR_SECURITY: tabindex must be 0 or -1"))))
+        ((se? a "style")
          (match (v16-sanitize-style-val val-raw) ((res/Err e) (res/Err e)) ((res/Ok sv) (res/Ok (cons 0 sv)))))
-        ((and (fx> an 5) (equal (sub a 0 5) "data-") (fx<= an 69) (data-attr-ok? a 5 an))
+        ((and (fx> an 5) (se? (sub a 0 5) "data-") (fx<= an 69) (data-attr-ok? a 5 an))
          (res/Ok (cons 0 val-raw)))
         ;; Per-tag URL attributes routed through canonical sec_url
-        ((and (equal tg "a") (equal a "href"))
+        ((and (se? tg "a") (se? a "href"))
          (let ((pr (v16-scheme-id val-raw base-url t)))
            (if (fx= (car pr) 0) (res/Err "ERR_SECURITY: blocked href URL") (res/Ok pr))))
-        ((and (equal tg "img") (equal a "src"))
+        ((and (se? tg "img") (se? a "src"))
          (let ((pr (v16-scheme-id val-raw base-url nil)))
            (if (fx= (car pr) 0) (res/Err "ERR_SECURITY: blocked img src URL") (res/Ok pr))))
-        ((and (equal tg "form") (equal a "action"))
+        ((and (se? tg "form") (se? a "action"))
          (let ((pr (v16-scheme-id val-raw base-url nil)))
            (if (fx= (car pr) 0) (res/Err "ERR_SECURITY: blocked form action URL") (res/Ok pr))))
         ;; Per-tag non-URL attributes
-        ((and (equal tg "img") (or (equal a "alt") (equal a "width") (equal a "height"))) (res/Ok (cons 0 val-raw)))
-        ((and (equal tg "canvas") (or (equal a "width") (equal a "height"))) (res/Ok (cons 0 val-raw)))
-        ((and (equal tg "form") (equal a "method"))
+        ((and (se? tg "img") (or (se? a "alt") (se? a "width") (se? a "height"))) (res/Ok (cons 0 val-raw)))
+        ((and (se? tg "canvas") (or (se? a "width") (se? a "height"))) (res/Ok (cons 0 val-raw)))
+        ((and (se? tg "form") (se? a "method"))
          (let ((mv (bytes-ascii-downcase (trim val-raw))))
-           (if (or (equal mv "get") (equal mv "post")) (res/Ok (cons 0 mv)) (res/Err "ERR_SECURITY: invalid form method"))))
-        ((and (equal tg "input") (equal a "type"))
+           (if (or (se? mv "get") (se? mv "post")) (res/Ok (cons 0 mv)) (res/Err "ERR_SECURITY: invalid form method"))))
+        ((and (se? tg "input") (se? a "type"))
          (if (safe-input-type? val-raw) (res/Ok (cons 0 (bytes-ascii-downcase (trim val-raw)))) (res/Err "ERR_SECURITY: invalid input type")))
-        ((and (equal tg "input") (or (equal a "name") (equal a "value") (equal a "placeholder") (equal a "checked")
-                                     (equal a "disabled") (equal a "readonly") (equal a "min") (equal a "max")
-                                     (equal a "step") (equal a "maxlength")))
+        ((and (se? tg "input") (or (se? a "name") (se? a "value") (se? a "placeholder") (se? a "checked")
+                                     (se? a "disabled") (se? a "readonly") (se? a "min") (se? a "max")
+                                     (se? a "step") (se? a "maxlength")))
          (res/Ok (cons 0 val-raw)))
-        ((and (equal tg "button") (equal a "type"))
+        ((and (se? tg "button") (se? a "type"))
          (let ((tv (bytes-ascii-downcase (trim val-raw))))
-           (if (or (equal tv "button") (equal tv "submit") (equal tv "reset")) (res/Ok (cons 0 tv)) (res/Err "ERR_SECURITY: invalid button type"))))
-        ((and (equal tg "button") (or (equal a "name") (equal a "value") (equal a "disabled"))) (res/Ok (cons 0 val-raw)))
-        ((and (equal tg "label") (equal a "for")) (res/Ok (cons 0 val-raw)))
-        ((and (or (equal tg "td") (equal tg "th")) (or (equal a "colspan") (equal a "rowspan"))) (res/Ok (cons 0 val-raw)))
-        ((and (or (equal tg "progress") (equal tg "meter"))
-              (or (equal a "value") (equal a "min") (equal a "max") (equal a "low") (equal a "high") (equal a "optimum")))
+           (if (or (se? tv "button") (se? tv "submit") (se? tv "reset")) (res/Ok (cons 0 tv)) (res/Err "ERR_SECURITY: invalid button type"))))
+        ((and (se? tg "button") (or (se? a "name") (se? a "value") (se? a "disabled"))) (res/Ok (cons 0 val-raw)))
+        ((and (se? tg "label") (se? a "for")) (res/Ok (cons 0 val-raw)))
+        ((and (or (se? tg "td") (se? tg "th")) (or (se? a "colspan") (se? a "rowspan"))) (res/Ok (cons 0 val-raw)))
+        ((and (or (se? tg "progress") (se? tg "meter"))
+              (or (se? a "value") (se? a "min") (se? a "max") (se? a "low") (se? a "high") (se? a "optimum")))
          (res/Ok (cons 0 val-raw)))
         ;; EVERYTHING ELSE (on*, background, poster, ping, cite, form, formaction, target, srcdoc, srcset...) REJECTED!
         (t (res/Err (cat "ERR_SECURITY: attribute not on positive allowlist: " a))))))
@@ -279,7 +261,7 @@
     (if (null ks) (reverse acc) (collect-child-ord cord (cdr ks) (cons (get cord (car ks)) acc))))
 
   ;; Construct a DomNodeV16 with O(1) indexed child storage.
-  (def make-domnodev16 ((uid i64) (tag str) (parent i64) (children (list i64))
+  (def- make-domnodev16 ((uid i64) (tag str) (parent i64) (children (list i64))
                         (attrs (map str str)) (text str) (attached bool)) -> DomNodeV16
     (if (null children)
       (DomNode16 uid tag parent (map) (map) 0 attrs text attached)
@@ -287,19 +269,19 @@
         (DomNode16 uid tag parent (at ci 0) (at ci 1) (at ci 2) attrs text attached))))
 
   ;; Accessors for DomNodeV16 fields.
-  (def domnodev16-uid ((nd DomNodeV16)) -> i64 (match nd ((DomNode16 uid _ _ _ _ _ _ _ _) uid)))
+  (def- domnodev16-uid ((nd DomNodeV16)) -> i64 (match nd ((DomNode16 uid _ _ _ _ _ _ _ _) uid)))
   ;; Tag name of a DomNodeV16.
-  (def domnodev16-tag ((nd DomNodeV16)) -> str (match nd ((DomNode16 _ tag _ _ _ _ _ _ _) tag)))
+  (def- domnodev16-tag ((nd DomNodeV16)) -> str (match nd ((DomNode16 _ tag _ _ _ _ _ _ _) tag)))
   ;; Parent UID of a DomNodeV16 (-1 when detached/root).
-  (def domnodev16-parent ((nd DomNodeV16)) -> i64 (match nd ((DomNode16 _ _ parent _ _ _ _ _ _) parent)))
+  (def- domnodev16-parent ((nd DomNodeV16)) -> i64 (match nd ((DomNode16 _ _ parent _ _ _ _ _ _) parent)))
   ;; Ordered child UIDs of a DomNodeV16.
-  (def domnodev16-children ((nd DomNodeV16)) -> (list i64)
+  (def- domnodev16-children ((nd DomNodeV16)) -> (list i64)
     (match nd ((DomNode16 _ _ _ _ cord _ _ _ _)
                (if (fx= (len cord) 0) nil (collect-child-ord cord (map-keys cord) nil)))))
   ;; Sanitized attribute map of a DomNodeV16.
-  (def domnodev16-attrs ((nd DomNodeV16)) -> (map str str) (match nd ((DomNode16 _ _ _ _ _ _ attrs _ _) attrs)))
+  (def- domnodev16-attrs ((nd DomNodeV16)) -> (map str str) (match nd ((DomNode16 _ _ _ _ _ _ attrs _ _) attrs)))
   ;; Plain textContent of a DomNodeV16.
-  (def domnodev16-text ((nd DomNodeV16)) -> str (match nd ((DomNode16 _ _ _ _ _ _ _ text _) text)))
+  (def- domnodev16-text ((nd DomNodeV16)) -> str (match nd ((DomNode16 _ _ _ _ _ _ _ text _) text)))
   ;; Whether a DomNodeV16 is attached to the document root.
   (def domnodev16-attached ((nd DomNodeV16)) -> bool (match nd ((DomNode16 _ _ _ _ _ _ _ _ att) att)))
 
@@ -348,7 +330,7 @@
       (let ((par (domnodev16-parent (get ns uid))))
         (if (fx< par 0) acc (node-depth-go ns par (fx+ acc 1))))))
 
-  (def v16-dom-node-depth ((dt DomTreeV16) (uid i64)) -> i64
+  (def- v16-dom-node-depth ((dt DomTreeV16) (uid i64)) -> i64
     (node-depth-go (domtreev16-nodes dt) uid 0))
 
   ;; Leaf subtree_height == 0; parent of leaf has subtree_height == 1.
@@ -367,7 +349,7 @@
        (let ((nd (get ns uid)))
          (if (domnode-no-kids? nd) 0 (fx+ 1 (max-kid-ht ns (domnodev16-children nd) depth-rem 0)))))))
 
-  (def v16-dom-subtree-height ((dt DomTreeV16) (uid i64)) -> i64
+  (def- v16-dom-subtree-height ((dt DomTreeV16) (uid i64)) -> i64
     (subtree-ht-go (domtreev16-nodes dt) uid 66))
 
   (def- is-ancestor? ((ns (map i64 DomNodeV16)) (cand-anc i64) (cur i64) (hops i64)) -> bool
@@ -399,7 +381,7 @@
                            (fx+ uid 1) tot1 muts1 (domtreev16-base-url dt))
                          uid)))))))
 
-  (def v16-dom-set-attr ((dt DomTreeV16) (uid i64) (attr str) (val str)) -> (res/Result DomTreeV16 str)
+  (def- v16-dom-set-attr ((dt DomTreeV16) (uid i64) (attr str) (val str)) -> (res/Result DomTreeV16 str)
     (if (not (has (domtreev16-nodes dt) uid))
       (res/Err "ERR_DOM: stale node handle")
       (let ((nd (get (domtreev16-nodes dt) uid)))
@@ -425,7 +407,7 @@
       ((res/Ok dk) (v16-dom-set-attr dt uid dk val))))
 
   ;; Text-only setter (NEVER parses HTML!).
-  (def v16-dom-set-text ((dt DomTreeV16) (uid i64) (txt str)) -> (res/Result DomTreeV16 str)
+  (def- v16-dom-set-text ((dt DomTreeV16) (uid i64) (txt str)) -> (res/Result DomTreeV16 str)
     (cond
       ((not (has (domtreev16-nodes dt) uid)) (res/Err "ERR_DOM: stale node handle"))
       ((fx> (len txt) 65536) (res/Err "ERR_LIMIT: textContent > 65536 B"))
@@ -519,7 +501,7 @@
         ((res/Err e) (res/Err e))
         ((res/Ok d1) (append-list-go d1 par-uid (cdr ks))))))
 
-  (def v16-dom-replace-children ((dt DomTreeV16) (par-uid i64) (new-kids (list i64))) -> (res/Result DomTreeV16 str)
+  (def- v16-dom-replace-children ((dt DomTreeV16) (par-uid i64) (new-kids (list i64))) -> (res/Result DomTreeV16 str)
     (if (not (has (domtreev16-nodes dt) par-uid))
       (res/Err "ERR_DOM: stale parent handle")
       (let ((old-ks (domnodev16-children (get (domtreev16-nodes dt) par-uid))))
@@ -556,16 +538,16 @@
     (PTab16 slots next-pid turn-created waves (reverse raf-q) (len raf-q) (count-pending-map slots)))
 
   ;; Return the promise slot map of `pt`.
-  (def promisetablev16-slots ((pt PromiseTableV16)) -> (map i64 PromiseSlotV16)
+  (def- promisetablev16-slots ((pt PromiseTableV16)) -> (map i64 PromiseSlotV16)
     (match pt ((PTab16 slots _ _ _ _ _ _) slots)))
   ;; Return the next monotonic promise ID of `pt`.
-  (def promisetablev16-next-pid ((pt PromiseTableV16)) -> i64
+  (def- promisetablev16-next-pid ((pt PromiseTableV16)) -> i64
     (match pt ((PTab16 _ next-pid _ _ _ _ _) next-pid)))
   ;; Return the per-turn created promise counter of `pt`.
-  (def promisetablev16-turn-created ((pt PromiseTableV16)) -> i64
+  (def- promisetablev16-turn-created ((pt PromiseTableV16)) -> i64
     (match pt ((PTab16 _ _ tc _ _ _ _) tc)))
   ;; Return the settlement wave counter of `pt`.
-  (def promisetablev16-waves ((pt PromiseTableV16)) -> i64
+  (def- promisetablev16-waves ((pt PromiseTableV16)) -> i64
     (match pt ((PTab16 _ _ _ waves _ _ _) waves)))
   ;; Return queued rAF callback sources in FIFO order.
   (def promisetablev16-raf-q ((pt PromiseTableV16)) -> (list str)
@@ -615,7 +597,7 @@
                     (pend1 (if (fx> pend0 0) (fx- pend0 1) 0)))
                 (res/Ok (PTab16 (put m pid sl1) npid tc waves raf-rev rafn pend1))))))))))
 
-  (def v16-ptab-reject ((pt PromiseTableV16) (pid i64) (reason str)) -> (res/Result PromiseTableV16 str)
+  (def- v16-ptab-reject ((pt PromiseTableV16) (pid i64) (reason str)) -> (res/Result PromiseTableV16 str)
     (match pt
       ((PTab16 m npid tc waves raf-rev rafn pend0)
        (if (not (has m pid))
@@ -971,7 +953,7 @@
       (res/Err "ERR_LIMIT: JSON.stringify limit exceeded")))
 
   ;; Strip reserved "__proto__" while preserving ordinary inert data keys like "constructor" and "prototype".
-  (def v16-json-strip-proto ((m (map str str))) -> (map str str)
+  (def- v16-json-strip-proto ((m (map str str))) -> (map str str)
     (if (has m "__proto__") (del m "__proto__") m))
 
   (def- from-ent-go ((ps (list (pair str str))) (cnt i64) (acc (map str str))) -> (res/Result (map str str) str)
@@ -980,7 +962,7 @@
       ((fx>= cnt 256) (res/Err "ERR_LIMIT: Object.fromEntries > 256 entries"))
       (t
        (let ((k (car (car ps))) (v (cdr (car ps))))
-         (from-ent-go (cdr ps) (fx+ cnt 1) (if (equal k "__proto__") acc (put acc k v)))))))
+         (from-ent-go (cdr ps) (fx+ cnt 1) (if (se? k "__proto__") acc (put acc k v)))))))
 
   (def v16-obj-from-entries-safe ((ps (list (pair str str)))) -> (res/Result (map str str) str)
     (from-ent-go ps 0 (map)))
@@ -988,9 +970,9 @@
   (def- merge-keys-go ((ks (list str)) (src (map str str)) (dst (map str str))) -> (map str str)
     (if (null ks) dst
       (let ((k (car ks)))
-        (merge-keys-go (cdr ks) src (if (equal k "__proto__") dst (put dst k (get src k)))))))
+        (merge-keys-go (cdr ks) src (if (se? k "__proto__") dst (put dst k (get src k)))))))
 
-  (def v16-obj-merge-safe ((dst (map str str)) (src (map str str))) -> (map str str)
+  (def- v16-obj-merge-safe ((dst (map str str)) (src (map str str))) -> (map str str)
     (merge-keys-go (map-keys src) src (v16-json-strip-proto dst)))
 
   ;; Bounded Array.prototype.flat depth clamp (0..4) & output length cap (<= 4096).

@@ -3,10 +3,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn. Specification: docs/ALIEN-BROWSER-DESIGN.md.
 
 (module browser.browser
-  (export RenderResult make-renderresult renderresult-p
-          renderresult-doc renderresult-report renderresult-amlb
-          renderresult-frame renderresult-tile-hashes renderresult-png
-          browser-load-aml browser-load-amlb browser-render-aml-to-png)
+  (export RenderResult renderresult-doc renderresult-report renderresult-amlb renderresult-tile-hashes renderresult-png browser-load-aml browser-load-amlb browser-render-aml-to-png)
 
   (import result :as res)
   (import ttf :as ttf)
@@ -39,8 +36,7 @@
         ((res/Ok doc)
          (let ((rep (sv/aml-sec-audit doc final-origin apol)))
            (if (not (sv/secreport-ok rep))
-             (res/Err (cat "ERR_SEC_AUDIT: document failed security validation (tier="
-                           (str (sv/secreport-risk-tier rep)) ")"))
+             (res/Err (cat (cat "ERR_SEC_AUDIT: document failed security validation (tier=" (str (sv/secreport-risk-tier rep))) ")"))
              (match (ab/aml-encode-bin doc (sv/secreport-risk-tier rep))
                ((res/Err e) (res/Err e))
                ((res/Ok bin)
@@ -70,8 +66,7 @@
         ((res/Ok doc)
          (let ((rep (sv/aml-sec-audit doc final-origin apol)))
            (if (not (sv/secreport-ok rep))
-             (res/Err (cat "ERR_SEC_AUDIT: .amlb failed security validation (tier="
-                           (str (sv/secreport-risk-tier rep)) ")"))
+             (res/Err (cat (cat "ERR_SEC_AUDIT: .amlb failed security validation (tier=" (str (sv/secreport-risk-tier rep))) ")"))
              (let* ((actn (ast/amldoc-actn doc))
                     (st0 (if (null actn) nil (vm/aml-vm-init-state actn)))
                     (max-aid (if (null actn) -1 (- (len (ast/amlactn-handlers actn)) 1)))

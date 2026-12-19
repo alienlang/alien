@@ -6,14 +6,7 @@
 ;;; bit-for-bit pixel-identical to the reference DisplayList rasterizer.
 
 (module browser.paint_band
-  (export BandSpan make-bandspan bandspan-p bandspan-x0 bandspan-x1
-          BandTemplate make-bandtemplate bandtemplate-p
-          bandtemplate-cx0 bandtemplate-cx1 bandtemplate-w bandtemplate-rad
-          bandtemplate-bg bandtemplate-fill bandtemplate-has-bdr bandtemplate-bdr
-          bandtemplate-spans bandtemplate-caps bandtemplate-body1 bandtemplate-body4 bandtemplate-caps-top bandtemplate-caps-bot
-          band-rrect-inset make-solid-span make-row4
-          copy-contig-rows! copy-strided-rows! blit-bg-rows!
-          band-template-matches? build-band-template build-band-template-bg blit-band-template!)
+  (export BandSpan make-bandspan BandTemplate make-bandtemplate bandtemplate-spans bandtemplate-caps bandtemplate-body1 bandtemplate-body4 bandtemplate-caps-top bandtemplate-caps-bot band-rrect-inset make-solid-span make-row4 copy-contig-rows! copy-strided-rows! blit-bg-rows! band-template-matches? build-band-template build-band-template-bg blit-band-template!)
 
   ;; One sorted non-overlapping horizontal interval [x0..x1) inside a horizontal band.
   (struct BandSpan

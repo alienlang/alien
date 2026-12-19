@@ -5,13 +5,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn.
 
 (module browser.storage_wal
-  (export BrowserWalState make-browserwalstate browserwalstate-p
-          browserwalstate-bookmarks browserwalstate-history
-          browserwalstate-kv browserwalstate-perms browserwalstate-last-lsn
-          browser-wal-empty browser-wal-encode browser-wal-decode
-          browser-wal-append-bookmark browser-wal-append-history
-          browser-wal-set-kv browser-wal-clear-origin-kv
-          browser-wal-to-json)
+  (export BrowserWalState make-browserwalstate browserwalstate-bookmarks browserwalstate-history browserwalstate-kv browserwalstate-perms browserwalstate-last-lsn browser-wal-empty browser-wal-encode browser-wal-decode browser-wal-append-bookmark browser-wal-append-history browser-wal-set-kv browser-wal-clear-origin-kv browser-wal-to-json)
 
   (import db_mobile.log :as log)
   (import result :as res)
@@ -243,11 +237,11 @@
 
   ;; Encode a 2-field WAL record payload (tag || lstr(a) || lstr(b)).
   (def- enc-rec2 ((tag i64) (a str) (b str)) -> str
-    (cat (bytes-byte tag) (enc-lstr a) (enc-lstr b)))
+    (cat (cat (bytes-byte tag) (enc-lstr a)) (enc-lstr b)))
 
   ;; Encode a 3-field WAL record payload (tag || lstr(a) || lstr(b) || lstr(c)).
   (def- enc-rec3 ((tag i64) (a str) (b str) (c str)) -> str
-    (cat (bytes-byte tag) (enc-lstr a) (enc-lstr b) (enc-lstr c)))
+    (cat (cat (cat (bytes-byte tag) (enc-lstr a)) (enc-lstr b)) (enc-lstr c)))
 
   ;; Append one ADML frame with opcode `op` to frames list after checking the 2 MiB WAL byte budget.
   (def- push-op-frame ((frs (list str)) (used i64) (salt str) (op i64) (lsn i64) (payload str))

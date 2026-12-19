@@ -3,16 +3,12 @@
 ;;; 100% pure (--caps none --strict-types), zero image/SVG codec imports, zero JS VM imports, Wasm32-clean.
 
 (module browser.web_media_scan
-  (export web-extract-all-subresources
-          web-collect-inline-media-json
-          web-json-escape
-          web-parse-base-url
-          web-audit-http-url)
+  (export web-extract-all-subresources web-collect-inline-media-json web-json-escape)
 
   (import result :as res)
   (import common_util :as _cu)
   (import html5_tags :as tg)
-  (import browser.sec_url :as u)
+  (import browser.sec_url :as u) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; Skip leading ASCII whitespace from i in s[0, n).
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64
@@ -70,11 +66,11 @@
   (def- skip-scheme? ((raw str)) -> bool
     (let* ((n (len raw))
            (p (bytes-ascii-downcase (sub raw 0 (if (fx< n 12) n 12)))))
-      (or (and (fx>= (len p) 5) (equal (sub p 0 5) "data:"))
-          (and (fx>= (len p) 5) (equal (sub p 0 5) "file:"))
-          (and (fx>= (len p) 7) (equal (sub p 0 7) "mailto:"))
-          (and (fx>= (len p) 9) (equal (sub p 0 9) "vbscript:"))
-          (and (fx>= (len p) 11) (equal (sub p 0 11) "javascript:")))))
+      (or (and (fx>= (len p) 5) (se? (sub p 0 5) "data:"))
+          (and (fx>= (len p) 5) (se? (sub p 0 5) "file:"))
+          (and (fx>= (len p) 7) (se? (sub p 0 7) "mailto:"))
+          (and (fx>= (len p) 9) (se? (sub p 0 9) "vbscript:"))
+          (and (fx>= (len p) 11) (se? (sub p 0 11) "javascript:")))))
 
   ;; Resolve raw against optional base SafeUrl and audit under sec_url (http/https public hosts only,
   ;; enforcing mixed-content protection via `sec-url-check-subresource` whenever base is https://).
@@ -89,7 +85,7 @@
              ((res/Ok su)
                (let ((sc (u/safeurl-scheme su)))
                  (cond
-                   ((not (or (equal sc "https") (equal sc "http"))) "")
+                   ((not (or (se? sc "https") (se? sc "http"))) "")
                    ((null base) (u/safeurl-canonical su))
                    (t
                     (match (u/sec-url-check-subresource (u/safeurl-origin base) su pol)
@@ -101,7 +97,7 @@
     (cond
       ((fx>= i n) (strbuf-to-str sb))
       ((and (fx= (byte s i) 38) (fx<= (fx+ i 5) n)
-            (equal (bytes-ascii-downcase (sub s i (fx+ i 5))) "&amp;"))
+            (se? (bytes-ascii-downcase (sub s i (fx+ i 5))) "&amp;"))
        (unescape-amp-go s (fx+ i 5) n (strbuf-push-byte! sb 38)))
       (t (unescape-amp-go s (fx+ i 1) n (strbuf-push-byte! sb (byte s i))))))
 
@@ -416,7 +412,7 @@
         (let* ((e (scan-ws-end rel a n))
                (nxt (if (fx> e a) e (fx+ a 1)))
                (tok (bytes-ascii-downcase (sub rel a nxt))))
-          (rel-scan rel nxt n (or has-ss (equal tok "stylesheet")) (or has-alt (equal tok "alternate")))))))
+          (rel-scan rel nxt n (or has-ss (se? tok "stylesheet")) (or has-alt (se? tok "alternate")))))))
 
   ;; True when whitespace-separated rel value contains active "stylesheet" (excluding "alternate").
   (def- rel-has-stylesheet? ((rel str) (i i64) (n i64)) -> bool (rel-scan rel i n nil nil))
@@ -1140,8 +1136,8 @@
 
   ;; Closing tag prefix for HTML5 raw-text/RCDATA/template elements skipped by inline-media scan, or `""` for normal tags.
   (def- inline-raw-close ((tag str)) -> str
-    (if (or (equal tag "iframe") (equal tag "style") (equal tag "title") (equal tag "textarea")
-            (equal tag "template") (equal tag "noscript") (equal tag "noembed") (equal tag "noframes") (equal tag "xmp"))
+    (if (or (se? tag "iframe") (se? tag "style") (se? tag "title") (se? tag "textarea")
+            (se? tag "template") (se? tag "noscript") (se? tag "noembed") (se? tag "noframes") (se? tag "xmp"))
       (cat "</" tag)
       ""))
 
@@ -1153,7 +1149,7 @@
       -> (values i64 i64 i64 (map str bool) str str str)
     (let ((tag (bytes-ascii-downcase (sub s t0 te))))
       (cond
-        ((equal tag "img")
+        ((se? tag "img")
          (let* ((pr (parse-tag-attrs s te n (map)))
                 (attrs (car pr)) (nxt (cdr pr))
                 (src (trim (unescape-amp (get-or attrs "src" ""))))
@@ -1163,17 +1159,17 @@
                     (not (has seen src)))
              (values nxt svg-idx (fx+ data-idx 1) (put seen src t) "data" (cat "idata:" (str data-idx)) src)
              (values nxt svg-idx data-idx seen "" "" ""))))
-        ((equal tag "svg")
+        ((se? tag "svg")
          (let* ((r (scan-foreign-open-sq s te n sqh eqh))
                 (end-idx (if (fx= (fxand r 1) 1) (fxshr r 1) (find-svg-end s (fxshr r 1) n 1)))
                 (pay-len (fx- end-idx lt)))
            (if (and (fx> pay-len 0) (fx<= pay-len 65536))
              (values end-idx (fx+ svg-idx 1) data-idx seen "svg" (cat "iseq:" (str svg-idx)) (sub s lt end-idx))
              (values end-idx (fx+ svg-idx 1) data-idx seen "" "" ""))))
-        ((equal tag "plaintext") (values n svg-idx data-idx seen "" "" ""))
+        ((se? tag "plaintext") (values n svg-idx data-idx seen "" "" ""))
         (t
          (let* ((gt (skip-tag-end-sq s te n sqh eqh))
-                (nxt (if (equal tag "script")
+                (nxt (if (se? tag "script")
                        (skip-script-end s gt n nil nil -1)
                        (let ((rc (inline-raw-close tag)))
                          (if (fx> (len rc) 0) (skip-raw-end s gt n rc (len rc)) gt)))))
@@ -1251,9 +1247,9 @@
       (strbuf-to-str s2)))
 
   ;; Parse base-url under the hardened public http/https URL policy, returning nil on invalid/blocked base URLs.
-  (def web-parse-base-url ((base-url str)) -> (? u/SafeUrl)
+  (def- web-parse-base-url ((base-url str)) -> (? u/SafeUrl)
     (parse-base-url base-url))
 
   ;; Resolve raw0 against optional base SafeUrl and audit under sec_url (http/https public hosts only).
-  (def web-audit-http-url ((base (? u/SafeUrl)) (raw0 str)) -> str
+  (def- web-audit-http-url ((base (? u/SafeUrl)) (raw0 str)) -> str
     (audit-http-url base raw0)))

@@ -4,33 +4,10 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean. Specification: §12.
 
 (module browser.web_v17
-  (export CSS-MATH-NONE
-          CssMathVal make-cssmathval cssmathval-p cssmathval-ok cssmathval-q16 cssmathval-dim cssmathval-ops
-          v17-eval-css-math v17-eval-css-len-px
-          ObjFitRect make-objfitrect objfitrect-p objfitrect-ok
-          objfitrect-sx objfitrect-sy objfitrect-sw objfitrect-sh
-          objfitrect-dx objfitrect-dy objfitrect-dw objfitrect-dh
-          v17-parse-object-fit v17-object-fit-rect
-          v17-parse-aspect-ratio v17-aspect-ratio-dim
-          ViewportDesc make-viewportdesc viewportdesc-p viewportdesc-ok
-          viewportdesc-w-css viewportdesc-h-css viewportdesc-eff-dpr-q4
-          viewportdesc-backing-w viewportdesc-backing-h
-          v17-viewport-desc v17-dev-px-in-viewport?
-          ChromeGuardRes make-chromeguardres chromeguardres-ok chromeguardres-y0 chromeguardres-y1
-          chromeguardres-z chromeguardres-input-ok
-          v17-clamp-zindex v17-chrome-guard
-          InputEditRes make-inputeditres inputeditres-ok inputeditres-text inputeditres-cursor
-          inputeditres-sel0 inputeditres-sel1 inputeditres-copy-ok
-          v17-utf8-char-len v17-utf8-byte-at-char v17-input-edit v17-autofill-admit?
-          v17-find-admit? v17-find-step-idx
-          v17-live-fx-budget-ok? v17-gif-meta-ok?
-          v17-css-string-end  v17-var-candidate?  v17-has-var?
-           v17-css-wide-kw v17-css-resolve-var-computed v17-css-resolve-var-computed-b v17-css-resolve-var-raw
-          v17-elem-var-budget v17-css-compute-vars-b v17-css-compute-vars v17-css-var-cycles
-          v17-parse-css-int v17-isqrt v17-cp-raw v17-cp-next v17-utf8-len v17-tabs-out v17-skip-ws v17-trim-r v17-trim
-          v17-vi v17-nz-dig?)
+  (export CSS-MATH-NONE CssMathVal cssmathval-ok cssmathval-q16 cssmathval-dim v17-eval-css-math v17-eval-css-len-px ObjFitRect objfitrect-ok objfitrect-sx objfitrect-sy objfitrect-sw objfitrect-sh objfitrect-dx objfitrect-dy objfitrect-dw objfitrect-dh v17-parse-object-fit v17-object-fit-rect v17-parse-aspect-ratio v17-aspect-ratio-dim ViewportDesc make-viewportdesc viewportdesc-ok viewportdesc-w-css viewportdesc-h-css viewportdesc-eff-dpr-q4 viewportdesc-backing-w viewportdesc-backing-h v17-viewport-desc v17-dev-px-in-viewport? ChromeGuardRes chromeguardres-ok chromeguardres-y0 chromeguardres-y1 chromeguardres-z chromeguardres-input-ok v17-clamp-zindex v17-chrome-guard InputEditRes make-inputeditres inputeditres-ok inputeditres-text inputeditres-cursor inputeditres-copy-ok v17-utf8-char-len v17-utf8-byte-at-char v17-input-edit v17-autofill-admit? v17-find-admit? v17-find-step-idx v17-live-fx-budget-ok? v17-gif-meta-ok? v17-css-string-end v17-var-candidate? v17-has-var? v17-css-wide-kw v17-css-resolve-var-computed v17-css-resolve-var-computed-b v17-css-resolve-var-raw v17-elem-var-budget v17-css-compute-vars-b v17-css-var-cycles v17-parse-css-int v17-isqrt v17-cp-raw v17-cp-next v17-utf8-len v17-tabs-out v17-skip-ws v17-trim-r v17-trim v17-vi v17-nz-dig?)
 
   (import browser.verify_sec :as vs)
+  (import browser.limits :as lim)
   (import common_util :as _cu)
 
   ;; Sentinel returned by CSS length evaluators when a declaration fails closed (preserving prior value).
@@ -38,9 +15,9 @@
 
   (def- alpha? ((b i64)) -> bool (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))))
   ;; First non-CSS-whitespace byte index in `s[i, n)`.
-  (def v17-skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws?-2 (byte s i))) (v17-skip-ws s (fx+ i 1) n) i))
+  (def v17-skip-ws ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (_cu/ws?-2 (lim/lim-b-at s i))) (v17-skip-ws s (fx+ i 1) n) i))
   ;; End index after trimming trailing CSS whitespace from `s[lo, i)`.
-  (def v17-trim-r ((s str) (i i64) (lo i64)) -> i64 (if (and (fx> i lo) (_cu/ws?-2 (byte s (fx- i 1)))) (v17-trim-r s (fx- i 1) lo) i))
+  (def v17-trim-r ((s str) (i i64) (lo i64)) -> i64 (if (and (fx> i lo) (_cu/ws?-2 (lim/lim-b-at s (fx- i 1)))) (v17-trim-r s (fx- i 1) lo) i))
   ;; Trim leading and trailing CSS whitespace from `s` (zero-alloc when already trimmed).
   (def v17-trim ((s str)) -> str (let* ((n (len s)) (a (v17-skip-ws s 0 n)) (b (v17-trim-r s n a))) (cond ((fx>= a b) "") ((and (fx= a 0) (fx= b n)) s) (t (sub s a b)))))
 
@@ -60,31 +37,31 @@
   ;; Compact numeric literal parser (zero heap vector allocation; exact overflow detection).
   (def- scan-int-go ((s str) (i i64) (n i64) (iv i64) (ovf bool) (cnt i64) (neg bool)) -> ParseNum
     (cond
-      ((and (fx< i n) (_cu/digit? (byte s i)))
-       (let* ((d (fx- (byte s i) 48))
+      ((and (fx< i n) (_cu/digit? (lim/lim-b-at s i)))
+       (let* ((d (fx- (lim/lim-b-at s i) 48))
               (novf (or ovf (fx> iv 100000000) (and (fx= iv 100000000) (fx> d 0))))
               (niv (if novf 1000000000 (fx+ (fx* iv 10) d))))
          (scan-int-go s (fx+ i 1) n niv novf (fx+ cnt 1) neg)))
-      ((and (fx< i n) (fx= (byte s i) 46))
+      ((and (fx< i n) (fx= (lim/lim-b-at s i) 46))
        (scan-frac-go s (fx+ i 1) n iv 0 1000 ovf cnt 0 neg))
       ((fx= cnt 0) (make-parsenum nil 0 0 nil nil i))
       (t (make-parsenum t iv 0 neg ovf i))))
 
   (def- scan-frac-go ((s str) (i i64) (n i64) (iv i64) (fv i64) (sc i64) (ovf bool) (ic i64) (fc i64) (neg bool)) -> ParseNum
     (cond
-      ((and (fx< i n) (_cu/digit? (byte s i)))
-       (let* ((d (fx- (byte s i) 48)) (nfv (if (fx> sc 0) (fx+ fv (fx* d sc)) fv)))
-         (scan-frac-go s (fx+ i 1) n iv nfv (if (fx> sc 0) (fx/ sc 10) 0) ovf ic (fx+ fc 1) neg)))
+      ((and (fx< i n) (_cu/digit? (lim/lim-b-at s i)))
+       (let* ((d (fx- (lim/lim-b-at s i) 48)) (nfv (if (fx> sc 0) (fx+ fv (fx* d sc)) fv)))
+         (scan-frac-go s (fx+ i 1) n iv nfv (if (fx> sc 0) (lim/lim-fxd sc 10) 0) ovf ic (fx+ fc 1) neg)))
       ((and (fx= ic 0) (fx= fc 0)) (make-parsenum nil 0 0 nil nil i))
       (t (make-parsenum t iv fv neg ovf i))))
 
   (def- parse-css-num ((s str) (i0 i64) (n i64)) -> ParseNum
-    (let* ((i (v17-skip-ws s i0 n)) (b (if (fx< i n) (byte s i) 0))
+    (let* ((i (v17-skip-ws s i0 n)) (b (if (fx< i n) (lim/lim-b-at s i) 0))
            (neg (fx= b 45)) (i1 (if (or neg (fx= b 43)) (fx+ i 1) i)))
       (scan-int-go s i1 n 0 nil 0 neg)))
 
   (def- unit-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (or (alpha? (byte s i)) (fx= (byte s i) 37))) (unit-end s (fx+ i 1) n) i))
+    (if (and (fx< i n) (or (alpha? (lim/lim-b-at s i)) (fx= (lim/lim-b-at s i) 37))) (unit-end s (fx+ i 1) n) i))
 
   ;; Scale a parsed decimal by rational factor (num / den) into signed Q16, respecting the 3-branch basis rule.
   ;; Combines integer and 4-decimal fractional parts before ONE checked division (zero double-rounding & zero 63-bit wrap).
@@ -101,17 +78,17 @@
                 (bound (if (fx= dim 1) 34359738368 16777216))
                 ;; Safe pre-check: iv * num * 65536 / den <= bound ==> iv * num <= (bound * den) / 65536.
                 ;; Also keep scaled10k * num * 65536 safely below 2^62 - 1 (~4.6e18): split q = iv / den, r = iv % den.
-                (lim-iv-num (fx+ (fx* (fx/ bound 65536) den) den))
-                (ovf-iv (and (fx> iv 0) (fx> num (fx/ lim-iv-num iv)))))
+                (lim-iv-num (fx+ (fx* (lim/lim-fxd bound 65536) den) den))
+                (ovf-iv (and (fx> iv 0) (fx> num (lim/lim-fxd lim-iv-num iv)))))
            (if ovf-iv
              (if sat-ok (make-parseexpr t (fx* (if (parsenum-neg pn) min-px max-px) 65536) dim 0 u1) (mfail i0))
              (let* ((prod-i (fx* iv num))
-                    (qi (fx/ prod-i den))
-                    (ri (fxmod prod-i den))
+                    (qi (lim/lim-fxd prod-i den))
+                    (ri (lim/lim-fxmod prod-i den))
                     ;; Exact numerator for remainder + fractional part over (den * 10000):
                     ;; rem10k = ri * 10000 + fv * num (max <= 100*10000 + 9999*65536 <= 6.56e8; * 65536 <= 4.3e13 << 2^62).
                     (rem10k (fx+ (fx* ri 10000) (fx* fv num)))
-                    (rem-q16 (fx/ (fx* rem10k 65536) (fx* den 10000)))
+                    (rem-q16 (lim/lim-fxd (fx* rem10k 65536) (fx* den 10000)))
                     (mag (fx+ (fx* qi 65536) rem-q16))
                     (signed (if (parsenum-neg pn) (fx- 0 mag) mag)))
                (if (or (fx< mag 0) (fx> mag bound))
@@ -123,26 +100,26 @@
     (if (fx= (len u) 0) 1
       (if (or (fx>= (bytes-find-byte u 0 124) 0) (fx>= (bytes-find-byte u 0 61) 0)) 0
         (let* ((tbl "|px=a|%=b|vw=c|vh=d|em=e|rem=f|pt=g|in=h|pc=i|cm=j|mm=k|q=l|ex=m|ch=n|vmin=o|vmax=p|")
-               (p (string-find tbl (cat "|" u "=") 0)))
-          (if (fx< p 0) 0 (fx- (byte tbl (fx+ (fx+ p (len u)) 2)) 96))))))
+               (p (string-find tbl (cat (cat "|" u) "=") 0)))
+          (if (fx< p 0) 0 (fx- (lim/lim-b-at tbl (fx+ (fx+ p (len u)) 2)) 96))))))
 
-  ;; Convert a numeric literal + optional CSS unit to (ParseExpr) using explicit (vw, vh, ref-px, em-px, rem-px).
-  (def- eval-atom-num ((s str) (i0 i64) (n i64) (vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)
-                       (plain? bool) (min-px i64) (max-px i64)) -> ParseExpr
+  ;; Build 5-slot clamped viewport/font context `i64-vec` `[vw vh ref em rem]` for CSS math evaluation.
+  (def- mk-mctx ((vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)) -> i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 5 (_cu/clampi vw 0 65536)) 1 (_cu/clampi vh 0 65536)) 2 (if (fx< ref-px 0) -1 (_cu/imin ref-px 65536))) 3 (_cu/clampi em-px 1 65536)) 4 (_cu/clampi rem-px 1 65536)))
+
+  ;; Convert a numeric literal + optional CSS unit to ParseExpr using packed `ctx`.
+  (def- eval-atom-num ((s str) (i0 i64) (n i64) (ctx i64-vec) (plain? bool) (min-px i64) (max-px i64)) -> ParseExpr
     (let ((pn (parse-css-num s i0 n)))
-      (if (not (parsenum-ok pn))
-        (mfail i0)
+      (if (not (parsenum-ok pn)) (mfail i0)
         (let* ((u0 (parsenum-pos pn)) (u1 (unit-end s u0 n))
                (u (bytes-ascii-downcase (sub s u0 u1))) (uc (unit-code u)))
           (if (fx= uc 0) (mfail i0)
             (let* ((dim (if (fx= (len u) 0) 0 1))
-                   (cvw (_cu/clampi vw 0 65536)) (cvh (_cu/clampi vh 0 65536))
-                   (cref (if (fx< ref-px 0) -1 (_cu/imin ref-px 65536)))
-                   (cem (_cu/clampi em-px 1 65536)) (crem (_cu/clampi rem-px 1 65536))
+                   (cvw (at ctx 0)) (cvh (at ctx 1)) (cref (at ctx 2)) (cem (at ctx 3)) (crem (at ctx 4))
                    (num (cond ((fx= uc 1) 1) ((fx= uc 2) cref) ((fx= uc 3) cvw) ((fx= uc 4) cvh)
                               ((fx= uc 5) cem) ((fx= uc 6) crem) ((fx= uc 7) 4) ((fx= uc 8) 96)
                               ((fx= uc 9) 16) ((fx= uc 10) 4800) ((fx= uc 11) 480) ((fx= uc 12) 120)
-                              ((fx= uc 13) cem) ((fx= uc 14) (_cu/imax 1 (fx/ (fx* cem 55) 100)))
+                              ((fx= uc 13) cem) ((fx= uc 14) (_cu/imax 1 (lim/lim-fxd (fx* cem 55) 100)))
                               ((fx= uc 15) (_cu/imin cvw cvh)) (t (_cu/imax cvw cvh))))
                    (den (cond ((or (fx= uc 2) (fx= uc 3) (fx= uc 4) (fx>= uc 15)) 100)
                               ((fx= uc 7) 3) ((and (fx>= uc 10) (fx<= uc 12)) 127) ((fx= uc 13) 2) (t 1))))
@@ -150,201 +127,113 @@
 
   ;; Exact truncating-toward-zero integer division matching Lean 4 `Int.tdiv` identically on negative inputs.
   (def- tdiv-pos ((a i64) (d i64)) -> i64
-    (if (fx< a 0) (fx- 0 (fx/ (fx- 0 a) d)) (fx/ a d)))
+    (if (fx< a 0) (fx- 0 (lim/lim-fxd (fx- 0 a) d)) (lim/lim-fxd a d)))
 
   (def- tdiv-i64 ((a i64) (b i64)) -> i64
-    (let* ((aa (if (fx< a 0) (fx- 0 a) a))
-           (ab (if (fx< b 0) (fx- 0 b) b))
-           (q (fx/ aa ab)))
+    (let* ((aa (if (fx< a 0) (fx- 0 a) a)) (ab (if (fx< b 0) (fx- 0 b) b)) (q (lim/lim-fxd aa ab)))
       (if (or (and (fx< a 0) (fx> b 0)) (and (fx> a 0) (fx< b 0))) (fx- 0 q) q)))
 
-  ;; Compact inline check proving exact Contract #74 operation, dimension, and saturation invariants
-  ;; without pulling the 12 KiB `verify_sec/sec-css-calc-v17-ok` proof body into cold Wasm32.
-  (def- calc-op-bounds-ok? ((in-b i64) (depth i64) (nops i64) (opk i64)
-                            (ldim i64) (rdim i64) (lhs i64) (rhs i64) (res i64) (odim i64) (cl-px i64)) -> bool
-    (let* ((b0 (if (fx= ldim 1) 34359738368 16777216))
-           (b1 (if (fx= rdim 1) 34359738368 16777216))
-           (bo (if (fx= odim 1) 34359738368 16777216)))
-      (if (or (fx< lhs (fx- 0 b0)) (fx> lhs b0) (fx< rhs (fx- 0 b1)) (fx> rhs b1))
-        nil
-        (let* ((exp-res (cond
-                          ((fx= opk 0) (fx+ lhs rhs))
-                          ((fx= opk 1) (fx- lhs rhs))
-                          ((fx= opk 2) (tdiv-pos (fx* lhs rhs) 65536))
-                          ((fx= opk 3) (if (fx= rhs 0) 0 (tdiv-i64 (fx* lhs 65536) rhs)))
-                          ((fx= opk 4) (_cu/imin lhs rhs))
-                          (t (_cu/imax lhs rhs))))
-               (exp-cl (_cu/clampi (tdiv-pos res 65536) -65536 65536)))
-          (and (fx>= in-b 1) (fx<= in-b 512)
-               (fx>= depth 0) (fx<= depth 8)
-               (fx>= nops 1) (fx<= nops 32)
-               (fx>= opk 0) (fx<= opk 5)
-               (fx>= res (fx- 0 bo)) (fx<= res bo)
-               (or (not (fx= opk 3)) (not (fx= rhs 0)))
-               (fx= res exp-res)
-               (fx= cl-px exp-cl)
-               (fx>= cl-px -65536) (fx<= cl-px 65536))))))
-
-  (def- calc-root-bounds-ok? ((n i64) (q i64) (is-fs bool) (min-px i64) (max-px i64) (cl i64)) -> bool
-    (and (fx>= n 1) (fx<= n 512)
-         (fx>= min-px -65536) (fx<= max-px 65536) (fx<= min-px max-px)
-         (or (not is-fs) (and (fx= min-px 6) (fx= max-px 96)))
-         (fx>= q -34359738368) (fx<= q 34359738368)
-         (fx= cl (_cu/clampi (tdiv-pos q 65536) min-px max-px))
-         (fx>= cl min-px) (fx<= cl max-px)))
-
-  ;; Checked Q16 binary op executing Contract #74 (is-root = 0) at every reduction step with exact Int.tdiv semantics.
+  ;; Checked Q16 binary op enforcing Contract #74 operation, dimension, and saturation invariants.
   (def- checked-math-op ((in-b i64) (depth i64) (ops i64) (opk i64)
                          (a ParseExpr) (b ParseExpr) (pos i64)) -> ParseExpr
-    (let* ((ldim (parseexpr-dim a))
-           (rdim (parseexpr-dim b))
-           (lhs (parseexpr-q16 a))
-           (rhs (parseexpr-q16 b))
-           (nops (fx+ ops 1)))
+    (let* ((ldim (parseexpr-dim a)) (rdim (parseexpr-dim b)) (lhs (parseexpr-q16 a)) (rhs (parseexpr-q16 b))
+           (nops (fx+ ops 1)) (b0 (if (fx= ldim 1) 34359738368 16777216)) (b1 (if (fx= rdim 1) 34359738368 16777216)))
       (cond
-        ((or (fx> nops 32) (fx> depth 8)) (mfail pos))
+        ((or (fx< in-b 1) (fx> in-b 512) (fx< depth 0) (fx> depth 8) (fx> nops 32)
+             (fx< lhs (fx- 0 b0)) (fx> lhs b0) (fx< rhs (fx- 0 b1)) (fx> rhs b1)) (mfail pos))
         ((and (or (fx= opk 0) (fx= opk 1) (fx= opk 4) (fx= opk 5)) (not (fx= ldim rdim))) (mfail pos))
         ((and (fx= opk 2) (fx> (fx+ ldim rdim) 1)) (mfail pos))
         ((and (fx= opk 3) (or (not (fx= rdim 0)) (fx= rhs 0))) (mfail pos))
         (t
          (let* ((odim (if (fx= opk 2) (fx+ ldim rdim) ldim))
-                (res (cond
-                       ((fx= opk 0) (fx+ lhs rhs))
-                       ((fx= opk 1) (fx- lhs rhs))
-                       ((fx= opk 2) (tdiv-pos (fx* lhs rhs) 65536))
-                       ((fx= opk 3) (tdiv-i64 (fx* lhs 65536) rhs))
-                       ((fx= opk 4) (_cu/imin lhs rhs))
-                       (t (_cu/imax lhs rhs))))
-                (ob (if (fx= odim 1) 34359738368 16777216))
-                (raw-px (tdiv-pos res 65536))
-                (cl-px (_cu/clampi raw-px -65536 65536)))
-           (cond
-             ((or (fx< res (fx- 0 ob)) (fx> res ob)) (mfail pos))
-             ((calc-op-bounds-ok? in-b depth nops opk ldim rdim lhs rhs res odim cl-px)
-              (make-parseexpr t res odim nops pos))
-             (t (mfail pos))))))))
+                (res (cond ((fx= opk 0) (fx+ lhs rhs)) ((fx= opk 1) (fx- lhs rhs))
+                           ((fx= opk 2) (tdiv-pos (fx* lhs rhs) 65536)) ((fx= opk 3) (tdiv-i64 (fx* lhs 65536) rhs))
+                           ((fx= opk 4) (_cu/imin lhs rhs)) (t (_cu/imax lhs rhs))))
+                (ob (if (fx= odim 1) 34359738368 16777216)))
+           (if (or (fx< res (fx- 0 ob)) (fx> res ob)) (mfail pos) (make-parseexpr t res odim nops pos)))))))
 
   (def- ident-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (or (alpha? (byte s i)) (_cu/digit? (byte s i)) (fx= (byte s i) 45)))
+    (if (and (fx< i n) (or (alpha? (lim/lim-b-at s i)) (_cu/digit? (lim/lim-b-at s i)) (fx= (lim/lim-b-at s i) 45)))
       (ident-end s (fx+ i 1) n) i))
 
   ;; Parse comma-separated args of min(...) / max(...) reducing via opk (4=min, 5=max).
-  (def- eval-minmax-args ((s str) (i0 i64) (n i64) (opk i64) (acc ParseExpr) (depth i64)
-                          (vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)) -> ParseExpr
+  (def- eval-minmax-args ((s str) (i0 i64) (n i64) (opk i64) (acc ParseExpr) (depth i64) (ctx i64-vec)) -> ParseExpr
     (let ((i (v17-skip-ws s i0 n)))
       (cond
         ((not (parseexpr-ok acc)) acc)
-        ((and (fx< i n) (fx= (byte s i) 41)) (make-parseexpr t (parseexpr-q16 acc) (parseexpr-dim acc) (parseexpr-ops acc) (fx+ i 1)))
-        ((and (fx< i n) (fx= (byte s i) 44))
-         (let ((rhs (eval-add s (fx+ i 1) n (fx+ depth 1) (parseexpr-ops acc) vw vh ref-px em-px rem-px)))
+        ((and (fx< i n) (fx= (lim/lim-b-at s i) 41)) (make-parseexpr t (parseexpr-q16 acc) (parseexpr-dim acc) (parseexpr-ops acc) (fx+ i 1)))
+        ((and (fx< i n) (fx= (lim/lim-b-at s i) 44))
+         (let ((rhs (eval-bin s (fx+ i 1) n (fx+ depth 1) (parseexpr-ops acc) ctx t)))
            (if (not (parseexpr-ok rhs)) rhs
              (let ((comb (checked-math-op n depth (parseexpr-ops rhs) opk acc rhs (parseexpr-pos rhs))))
-               (eval-minmax-args s (parseexpr-pos comb) n opk comb depth vw vh ref-px em-px rem-px)))))
+               (eval-minmax-args s (parseexpr-pos comb) n opk comb depth ctx)))))
         (t (mfail i)))))
 
-  (def- eval-comma-arg ((s str) (prev ParseExpr) (n i64) (depth i64)
-                        (vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)) -> ParseExpr
+  (def- eval-comma-arg ((s str) (prev ParseExpr) (n i64) (depth i64) (ctx i64-vec)) -> ParseExpr
     (if (not (parseexpr-ok prev)) prev
       (let ((c (v17-skip-ws s (parseexpr-pos prev) n)))
-        (if (and (fx< c n) (fx= (byte s c) 44))
-          (eval-add s (fx+ c 1) n depth (parseexpr-ops prev) vw vh ref-px em-px rem-px)
-          (mfail c)))))
+        (if (and (fx< c n) (fx= (lim/lim-b-at s c) 44)) (eval-bin s (fx+ c 1) n depth (parseexpr-ops prev) ctx t) (mfail c)))))
 
-  (def- eval-clamp-fn ((s str) (i0 i64) (n i64) (depth i64) (ops i64)
-                       (vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)) -> ParseExpr
-    (let* ((lo (eval-add s i0 n depth ops vw vh ref-px em-px rem-px))
-           (val (eval-comma-arg s lo n depth vw vh ref-px em-px rem-px))
-           (hi (eval-comma-arg s val n depth vw vh ref-px em-px rem-px)))
+  (def- eval-clamp-fn ((s str) (i0 i64) (n i64) (depth i64) (ops i64) (ctx i64-vec)) -> ParseExpr
+    (let* ((lo (eval-bin s i0 n depth ops ctx t))
+           (val (eval-comma-arg s lo n depth ctx))
+           (hi (eval-comma-arg s val n depth ctx)))
       (if (not (parseexpr-ok hi)) hi
         (let ((rp (v17-skip-ws s (parseexpr-pos hi) n)))
-          (if (not (and (fx< rp n) (fx= (byte s rp) 41))) (mfail rp)
+          (if (not (and (fx< rp n) (fx= (lim/lim-b-at s rp) 41))) (mfail rp)
             (let ((mn (checked-math-op n depth (parseexpr-ops hi) 4 val hi (fx+ rp 1))))
               (if (not (parseexpr-ok mn)) mn (checked-math-op n depth (parseexpr-ops mn) 5 lo mn (fx+ rp 1)))))))))
 
   ;; Evaluate parenthesized additive CSS math sub-expression and consume closing `)`.
-  (def- eval-paren-add ((s str) (i0 i64) (n i64) (depth i64) (ops i64)
-                        (vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)) -> ParseExpr
-    (let ((r (eval-add s i0 n depth ops vw vh ref-px em-px rem-px)))
+  (def- eval-paren-add ((s str) (i0 i64) (n i64) (depth i64) (ops i64) (ctx i64-vec)) -> ParseExpr
+    (let ((r (eval-bin s i0 n depth ops ctx t)))
       (if (not (parseexpr-ok r)) r
         (let ((j (v17-skip-ws s (parseexpr-pos r) n)))
-          (if (and (fx< j n) (fx= (byte s j) 41))
-            (make-parseexpr t (parseexpr-q16 r) (parseexpr-dim r) (parseexpr-ops r) (fx+ j 1))
-            (mfail j))))))
+          (if (and (fx< j n) (fx= (lim/lim-b-at s j) 41))
+            (make-parseexpr t (parseexpr-q16 r) (parseexpr-dim r) (parseexpr-ops r) (fx+ j 1)) (mfail j))))))
 
-  (def- eval-primary ((s str) (i0 i64) (n i64) (depth i64) (ops i64)
-                      (vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)) -> ParseExpr
+  (def- eval-primary ((s str) (i0 i64) (n i64) (depth i64) (ops i64) (ctx i64-vec)) -> ParseExpr
     (let ((i (v17-skip-ws s i0 n)))
       (cond
         ((or (fx>= i n) (fx> depth 8) (fx> ops 32)) (mfail i))
-        ((fx= (byte s i) 40)
-         ;; Bare parenthesized expressions without a math function head are invalid at top level (depth == 0).
-         (if (fx= depth 0) (mfail i)
-           (eval-paren-add s (fx+ i 1) n (fx+ depth 1) ops vw vh ref-px em-px rem-px)))
-        ((alpha? (byte s i))
-         (let* ((e (ident-end s i n))
-                (fnm (bytes-ascii-downcase (sub s i e))))
+        ((fx= (lim/lim-b-at s i) 40) (if (fx= depth 0) (mfail i) (eval-paren-add s (fx+ i 1) n (fx+ depth 1) ops ctx)))
+        ((alpha? (lim/lim-b-at s i))
+         (let* ((e (ident-end s i n)) (fnm (bytes-ascii-downcase (sub s i e))))
            (cond
-             ((not (and (fx< e n) (fx= (byte s e) 40))) (mfail i))
-             ((equal fnm "calc") (eval-paren-add s (fx+ e 1) n (fx+ depth 1) ops vw vh ref-px em-px rem-px))
-             ((or (equal fnm "min") (equal fnm "max"))
-              (let* ((opk (if (equal fnm "min") 4 5))
-                     (a0 (eval-add s (fx+ e 1) n (fx+ depth 1) ops vw vh ref-px em-px rem-px)))
-                (if (not (parseexpr-ok a0)) a0
-                  (eval-minmax-args s (parseexpr-pos a0) n opk a0 depth vw vh ref-px em-px rem-px))))
-             ((equal fnm "clamp") (eval-clamp-fn s (fx+ e 1) n (fx+ depth 1) ops vw vh ref-px em-px rem-px))
+             ((not (and (fx< e n) (fx= (lim/lim-b-at s e) 40))) (mfail i))
+             ((lim/lim-se? fnm "calc") (eval-paren-add s (fx+ e 1) n (fx+ depth 1) ops ctx))
+             ((or (lim/lim-se? fnm "min") (lim/lim-se? fnm "max"))
+              (let ((a0 (eval-bin s (fx+ e 1) n (fx+ depth 1) ops ctx t)))
+                (if (not (parseexpr-ok a0)) a0 (eval-minmax-args s (parseexpr-pos a0) n (if (lim/lim-se? fnm "min") 4 5) a0 depth ctx))))
+             ((lim/lim-se? fnm "clamp") (eval-clamp-fn s (fx+ e 1) n (fx+ depth 1) ops ctx))
              (t (mfail i)))))
-        (t
-         (let ((a (eval-atom-num s i n vw vh ref-px em-px rem-px nil -65536 65536)))
-           (if (parseexpr-ok a)
-             (make-parseexpr t (parseexpr-q16 a) (parseexpr-dim a) ops (parseexpr-pos a))
-             a))))))
+        (t (let ((a (eval-atom-num s i n ctx nil -65536 65536)))
+             (if (parseexpr-ok a) (make-parseexpr t (parseexpr-q16 a) (parseexpr-dim a) ops (parseexpr-pos a)) a))))))
 
-  (def- eval-mul-tail ((s str) (n i64) (depth i64) (acc ParseExpr)
-                       (vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)) -> ParseExpr
-    (let ((i (v17-skip-ws s (parseexpr-pos acc) n)))
-      (if (or (not (parseexpr-ok acc)) (fx>= i n))
-        acc
-        (let ((b (byte s i)))
-          (if (or (fx= b 42) (fx= b 47))
-            (let* ((opk (if (fx= b 42) 2 3))
-                   (rhs (eval-primary s (fx+ i 1) n depth (parseexpr-ops acc) vw vh ref-px em-px rem-px)))
-              (if (not (parseexpr-ok rhs)) rhs
-                (let ((comb (checked-math-op n depth (parseexpr-ops rhs) opk acc rhs (parseexpr-pos rhs))))
-                  (eval-mul-tail s n depth comb vw vh ref-px em-px rem-px))))
-            acc)))))
-
-  (def- eval-mul ((s str) (i i64) (n i64) (depth i64) (ops i64)
-                  (vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)) -> ParseExpr
-    (let ((a (eval-primary s i n depth ops vw vh ref-px em-px rem-px)))
-      (if (not (parseexpr-ok a)) a (eval-mul-tail s n depth a vw vh ref-px em-px rem-px))))
-
-  (def- eval-add-tail ((s str) (n i64) (depth i64) (acc ParseExpr)
-                       (vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)) -> ParseExpr
+  ;; Unified additive (`add?=t`) / multiplicative (`add?=nil`) tail loop.
+  (def- eval-bin-tail ((s str) (n i64) (depth i64) (acc ParseExpr) (ctx i64-vec) (add? bool)) -> ParseExpr
     (let* ((p0 (parseexpr-pos acc)) (i (v17-skip-ws s p0 n)))
-      (if (or (not (parseexpr-ok acc)) (fx>= i n))
-        acc
-        (let ((b (byte s i)))
-          (if (and (or (fx= b 43) (fx= b 45)) (fx> i p0) (fx< (fx+ i 1) n) (_cu/ws?-2 (byte s (fx+ i 1))))
-            (let* ((opk (if (fx= b 43) 0 1))
-                   (rhs (eval-mul s (fx+ i 1) n depth (parseexpr-ops acc) vw vh ref-px em-px rem-px)))
+      (if (or (not (parseexpr-ok acc)) (fx>= i n)) acc
+        (let* ((b (lim/lim-b-at s i))
+               (hit? (if add? (and (or (fx= b 43) (fx= b 45)) (fx> i p0) (fx< (fx+ i 1) n) (_cu/ws?-2 (lim/lim-b-at s (fx+ i 1))))
+                       (or (fx= b 42) (fx= b 47)))))
+          (if (not hit?) acc
+            (let* ((opk (if add? (if (fx= b 43) 0 1) (if (fx= b 42) 2 3)))
+                   (rhs (if add? (eval-bin s (fx+ i 1) n depth (parseexpr-ops acc) ctx nil)
+                          (eval-primary s (fx+ i 1) n depth (parseexpr-ops acc) ctx))))
               (if (not (parseexpr-ok rhs)) rhs
-                (let ((comb (checked-math-op n depth (parseexpr-ops rhs) opk acc rhs (parseexpr-pos rhs))))
-                  (eval-add-tail s n depth comb vw vh ref-px em-px rem-px))))
-            acc)))))
+                (eval-bin-tail s n depth (checked-math-op n depth (parseexpr-ops rhs) opk acc rhs (parseexpr-pos rhs)) ctx add?))))))))
 
-  (def- eval-add ((s str) (i i64) (n i64) (depth i64) (ops i64)
-                  (vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)) -> ParseExpr
-    (let ((a (eval-mul s i n depth ops vw vh ref-px em-px rem-px)))
-      (if (not (parseexpr-ok a)) a (eval-add-tail s n depth a vw vh ref-px em-px rem-px))))
+  (def- eval-bin ((s str) (i i64) (n i64) (depth i64) (ops i64) (ctx i64-vec) (add? bool)) -> ParseExpr
+    (let ((a (if add? (eval-bin s i n depth ops ctx nil) (eval-primary s i n depth ops ctx))))
+      (if (not (parseexpr-ok a)) a (eval-bin-tail s n depth a ctx add?))))
 
   (def- v17-finish-root-px ((n i64) (q i64) (is-fs bool) (min-px i64) (max-px i64)) -> i64
     (if (or (fx< n 1) (fx> n 512) (fx< min-px -65536) (fx> max-px 65536) (fx> min-px max-px)
             (and is-fs (or (not (fx= min-px 6)) (not (fx= max-px 96))))
             (fx< q -34359738368) (fx> q 34359738368))
       (CSS-MATH-NONE)
-      (let ((cl (_cu/clampi (tdiv-pos q 65536) min-px max-px)))
-        (if (calc-root-bounds-ok? n q is-fs min-px max-px cl)
-          cl (CSS-MATH-NONE)))))
+      (_cu/clampi (tdiv-pos q 65536) min-px max-px)))
 
   ;; Parse a plain (non-math-function) CSS length with overflow-safe saturation to [min-px, max-px].
   (def- v17-parse-plain-len-px ((raw str) (vw i64) (vh i64) (ref-px i64) (em-px i64) (rem-px i64)
@@ -352,9 +241,9 @@
     (let* ((tr (v17-trim raw)) (n (len tr)))
       (cond
         ((or (fx= n 0) (fx> n 512)) (CSS-MATH-NONE))
-        ((equal tr "0") (v17-finish-root-px 1 0 is-fs min-px max-px))
+        ((lim/lim-se? tr "0") (v17-finish-root-px 1 0 is-fs min-px max-px))
         (t
-         (let ((a (eval-atom-num tr 0 n vw vh ref-px em-px rem-px t min-px max-px)))
+         (let ((a (eval-atom-num tr 0 n (mk-mctx vw vh ref-px em-px rem-px) t min-px max-px)))
            (if (and (parseexpr-ok a) (fx= (v17-skip-ws tr (parseexpr-pos a) n) n)
                     (or (fx= (parseexpr-dim a) 1) (fx= (parseexpr-q16 a) 0)))
              (v17-finish-root-px n (parseexpr-q16 a) is-fs min-px max-px)
@@ -365,7 +254,7 @@
     (let* ((tr (v17-trim raw)) (n (len tr)))
       (if (or (fx= n 0) (fx> n 512))
         (make-cssmathval nil 0 0 0)
-        (let ((r (eval-primary tr 0 n 0 0 vw vh ref-px em-px rem-px)))
+        (let ((r (eval-primary tr 0 n 0 0 (mk-mctx vw vh ref-px em-px rem-px))))
           (if (and (parseexpr-ok r) (fx= (v17-skip-ws tr (parseexpr-pos r) n) n))
             (make-cssmathval t (parseexpr-q16 r) (parseexpr-dim r) (parseexpr-ops r))
             (make-cssmathval nil 0 0 0))))))
@@ -392,8 +281,8 @@
   (def v17-parse-object-fit ((raw str)) -> i64
     (let ((lo (bytes-ascii-downcase (v17-trim raw))))
       (if (or (fx= (len lo) 0) (fx>= (bytes-find-byte lo 0 124) 0) (fx>= (bytes-find-byte lo 0 61) 0)) 0
-        (let ((p (string-find "|contain=1|cover=2|none=3|scale-down=4|" (cat "|" lo "=") 0)))
-          (if (fx< p 0) 0 (fx- (byte "|contain=1|cover=2|none=3|scale-down=4|" (fx+ (fx+ p (len lo)) 2)) 48))))))
+        (let ((p (string-find "|contain=1|cover=2|none=3|scale-down=4|" (cat (cat "|" lo) "=") 0)))
+          (if (fx< p 0) 0 (fx- (lim/lim-b-at "|contain=1|cover=2|none=3|scale-down=4|" (fx+ (fx+ p (len lo)) 2)) 48))))))
 
   (def- objfit-emit ((mode i64) (sw0 i64) (sh0 i64) (dw0 i64) (dh0 i64)
                      (sx i64) (sy i64) (sw i64) (sh i64) (dx i64) (dy i64) (dw i64) (dh i64)) -> ObjFitRect
@@ -415,20 +304,20 @@
           ((fx= eff 0) (objfit-emit mode sw0 sh0 dw0 dh0 0 0 sw0 sh0 0 0 dw0 dh0))
           ((fx= eff 3)
            (let* ((mw (_cu/imin sw0 dw0)) (mh (_cu/imin sh0 dh0)))
-             (objfit-emit mode sw0 sh0 dw0 dh0 (fx/ (fx- sw0 mw) 2) (fx/ (fx- sh0 mh) 2) mw mh
-                          (fx/ (fx- dw0 mw) 2) (fx/ (fx- dh0 mh) 2) mw mh)))
+             (objfit-emit mode sw0 sh0 dw0 dh0 (lim/lim-fxd (fx- sw0 mw) 2) (lim/lim-fxd (fx- sh0 mh) 2) mw mh
+                          (lim/lim-fxd (fx- dw0 mw) 2) (lim/lim-fxd (fx- dh0 mh) 2) mw mh)))
           ((fx= eff 1)
            (if wide
-             (let ((dh (_cu/clampi (fx/ (fx* dw0 sh0) sw0) 1 dh0)))
-               (objfit-emit mode sw0 sh0 dw0 dh0 0 0 sw0 sh0 0 (fx/ (fx- dh0 dh) 2) dw0 dh))
-             (let ((dw (_cu/clampi (fx/ (fx* sw0 dh0) sh0) 1 dw0)))
-               (objfit-emit mode sw0 sh0 dw0 dh0 0 0 sw0 sh0 (fx/ (fx- dw0 dw) 2) 0 dw dh0))))
+             (let ((dh (_cu/clampi (lim/lim-fxd (fx* dw0 sh0) sw0) 1 dh0)))
+               (objfit-emit mode sw0 sh0 dw0 dh0 0 0 sw0 sh0 0 (lim/lim-fxd (fx- dh0 dh) 2) dw0 dh))
+             (let ((dw (_cu/clampi (lim/lim-fxd (fx* sw0 dh0) sh0) 1 dw0)))
+               (objfit-emit mode sw0 sh0 dw0 dh0 0 0 sw0 sh0 (lim/lim-fxd (fx- dw0 dw) 2) 0 dw dh0))))
           (t
            (if wide
-             (let ((sw (_cu/clampi (fx/ (fx* sh0 dw0) dh0) 1 sw0)))
-               (objfit-emit mode sw0 sh0 dw0 dh0 (fx/ (fx- sw0 sw) 2) 0 sw sh0 0 0 dw0 dh0))
-             (let ((sh (_cu/clampi (fx/ (fx* sw0 dh0) dw0) 1 sh0)))
-               (objfit-emit mode sw0 sh0 dw0 dh0 0 (fx/ (fx- sh0 sh) 2) sw0 sh 0 0 dw0 dh0))))))))
+             (let ((sw (_cu/clampi (lim/lim-fxd (fx* sh0 dw0) dh0) 1 sw0)))
+               (objfit-emit mode sw0 sh0 dw0 dh0 (lim/lim-fxd (fx- sw0 sw) 2) 0 sw sh0 0 0 dw0 dh0))
+             (let ((sh (_cu/clampi (lim/lim-fxd (fx* sw0 dh0) dw0) 1 sh0)))
+               (objfit-emit mode sw0 sh0 dw0 dh0 0 (lim/lim-fxd (fx- sh0 sh) 2) sw0 sh 0 0 dw0 dh0))))))))
 
   ;; Parse CSS aspect-ratio: integer terms unscaled; decimal terms scaled x100 into [1, 10000].
   ;; Parse one positive aspect-ratio term into packed `i64`: `-1` invalid, else `(val<<1) | has-dot` (`has-dot=1` stores hundredths).
@@ -437,31 +326,20 @@
       (if (or (not (parsenum-ok pn)) (parsenum-neg pn) (parsenum-ovf pn) (not (fx= (parsenum-pos pn) n)))
         -1
         (let ((has-dot (has-byte? tr 0 n 46)))
-          (if has-dot (fxor (fxshl (fx+ (fx* (parsenum-int-v pn) 100) (fx/ (parsenum-frac4 pn) 100)) 1) 1)
+          (if has-dot (fxor (fxshl (fx+ (fx* (parsenum-int-v pn) 100) (lim/lim-fxd (parsenum-frac4 pn) 100)) 1) 1)
             (fxshl (parsenum-int-v pn) 1))))))
 
   (def v17-parse-aspect-ratio ((raw str)) -> (pair i64 i64)
     (let* ((tr (v17-trim raw)) (n (len tr)))
-      (if (or (fx= n 0) (fx> n 64))
-        (cons 0 0)
-        (let ((sl (find-slash tr 0 n)))
-          (if (fx< sl 0)
-            (let ((t0 (parse-ar-term tr)))
-              (if (fx< t0 0) (cons 0 0)
-                (let ((num (fxshr t0 1)) (den (if (fx= (fxand t0 1) 1) 100 1)))
-                  (if (and (fx>= num 1) (fx<= num 10000)) (cons num den) (cons 0 0)))))
-            (let ((ta (parse-ar-term (sub tr 0 sl)))
-                  (tb (parse-ar-term (sub tr (fx+ sl 1) n))))
-              (if (or (fx< ta 0) (fx< tb 0))
-                (cons 0 0)
-                (let* ((da (fx= (fxand ta 1) 1)) (db (fx= (fxand tb 1) 1)) (dec? (or da db))
-                       (num (if (and dec? (not da)) (fx* (fxshr ta 1) 100) (fxshr ta 1)))
-                       (den (if (and dec? (not db)) (fx* (fxshr tb 1) 100) (fxshr tb 1))))
-                  (if (and (fx>= num 1) (fx<= num 10000) (fx>= den 1) (fx<= den 10000))
-                    (cons num den) (cons 0 0))))))))))
-
-  (def- find-slash ((s str) (i i64) (n i64)) -> i64
-    (cond ((fx>= i n) -1) ((fx= (byte s i) 47) i) (t (find-slash s (fx+ i 1) n))))
+      (if (or (fx= n 0) (fx> n 64)) (cons 0 0)
+        (let* ((sl (bytes-find-byte-in tr 0 n 47))
+               (ta (parse-ar-term (if (fx< sl 0) tr (sub tr 0 sl))))
+               (tb (if (fx< sl 0) 2 (parse-ar-term (sub tr (fx+ sl 1) n)))))
+          (if (or (fx< ta 0) (fx< tb 0)) (cons 0 0)
+            (let* ((da (fx= (fxand ta 1) 1)) (db (fx= (fxand tb 1) 1)) (dec? (or da db))
+                   (num (if (and dec? (not da)) (fx* (fxshr ta 1) 100) (fxshr ta 1)))
+                   (den (if (and dec? (not db)) (fx* (fxshr tb 1) 100) (fxshr tb 1))))
+              (if (and (fx>= num 1) (fx<= num 10000) (fx>= den 1) (fx<= den 10000)) (cons num den) (cons 0 0))))))))
 
   ;; Derive missing dimension from CSS aspect-ratio (axis 0: height from width; axis 1: width from height, `#77`).
   (def v17-aspect-ratio-dim ((axis i64) (num i64) (den i64) (known-px i64)) -> i64
@@ -469,7 +347,7 @@
             (fx< num 1) (fx> num 10000) (fx< den 1) (fx> den 10000)
             (fx< known-px 1) (fx> known-px 16384))
       0
-      (let* ((raw (if (fx= axis 0) (fx/ (fx* known-px den) num) (fx/ (fx* known-px num) den)))
+      (let* ((raw (if (fx= axis 0) (lim/lim-fxd (fx* known-px den) num) (lim/lim-fxd (fx* known-px num) den)))
              (der (_cu/clampi raw 1 16384)))
         (if (fx= (vs/sec-aspect-ratio-v17-ok axis num den known-px der) 1) der 0))))
 
@@ -477,7 +355,7 @@
 
   (struct ViewportDesc (ok bool) (w-css i64) (h-css i64) (eff-dpr-q4 i64) (backing-w i64) (backing-h i64))
 
-  (def- div-ceil16 ((a i64)) -> i64 (fx/ (fx+ a 15) 16))
+  (def- div-ceil16 ((a i64)) -> i64 (lim/lim-fxd (fx+ a 15) 16))
 
   (def- find-eff-dpr ((w i64) (h i64) (dq i64)) -> i64
     (cond
@@ -511,8 +389,8 @@
               (fx< ix 0) (fx>= ix bw)
               (fx< iy 0) (fx>= iy bh))
         nil
-        (let* ((vx-q16 (fx/ (fx* (fx+ (fx* ix 2) 1) 524288) dq))
-               (vy-q16 (fx/ (fx* (fx+ (fx* iy 2) 1) 524288) dq)))
+        (let* ((vx-q16 (lim/lim-fxd (fx* (fx+ (fx* ix 2) 1) 524288) dq))
+               (vy-q16 (lim/lim-fxd (fx* (fx+ (fx* iy 2) 1) 524288) dq)))
           (and (fx< vx-q16 (fx* wc 65536))
                (fx< vy-q16 (fx* hc 65536)))))))
 
@@ -555,7 +433,7 @@
   (def- utf8-byte-go ((s str) (i i64) (n i64) (k i64) (seen i64)) -> i64
     (cond
       ((fx>= i n) n)
-      ((fx= (fxand (byte s i) 192) 128) (utf8-byte-go s (fx+ i 1) n k seen))
+      ((fx= (fxand (lim/lim-b-at s i) 192) 128) (utf8-byte-go s (fx+ i 1) n k seen))
       ((fx>= seen k) i)
       (t (utf8-byte-go s (fx+ i 1) n k (fx+ seen 1)))))
 
@@ -617,7 +495,7 @@
     (if (fx<= matches 0)
       -1
       (let* ((c (if (or (fx< cur 0) (fx>= cur matches)) 0 cur))
-             (d0 (fxmod delta matches))
+             (d0 (lim/lim-fxmod delta matches))
              (d (if (fx< d0 0) (fx+ d0 matches) d0))
              (rem (fx- matches c)))
         (if (fx< d rem) (fx+ c d) (fx- d rem)))))
@@ -646,7 +524,7 @@
   ;; Zero-alloc trim of CSS whitespace when s has no leading or trailing whitespace.
   (def- ctrim ((s str)) -> str
     (let ((n (len s)))
-      (if (or (fx= n 0) (and (not (_cu/ws?-2 (byte s 0))) (not (_cu/ws?-2 (byte s (fx- n 1))))))
+      (if (or (fx= n 0) (and (not (_cu/ws?-2 (lim/lim-b-at s 0))) (not (_cu/ws?-2 (lim/lim-b-at s (fx- n 1))))))
         s
         (let* ((a (v17-skip-ws s 0 n)) (b (v17-trim-r s n a)))
           (if (fx>= a b) "" (sub s a b))))))
@@ -660,43 +538,35 @@
   (def v17-css-string-end ((s str) (i i64) (n i64) (q i64)) -> i64
     (cond
       ((fx>= i n) n)
-      ((fx= (byte s i) q) i)
-      ((let ((b (byte s i))) (or (fx= b 10) (fx= b 12) (fx= b 13))) i)
-      ((and (fx= (byte s i) 92) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 13) (fx= (byte s (fx+ i 2)) 10))
+      ((fx= (lim/lim-b-at s i) q) i)
+      ((let ((b (lim/lim-b-at s i))) (or (fx= b 10) (fx= b 12) (fx= b 13))) i)
+      ((and (fx= (lim/lim-b-at s i) 92) (fx< (fx+ i 2) n) (fx= (lim/lim-b-at s (fx+ i 1)) 13) (fx= (lim/lim-b-at s (fx+ i 2)) 10))
        (v17-css-string-end s (fx+ i 3) n q))
-      ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n)) (v17-css-string-end s (fx+ i 2) n q))
+      ((and (fx= (lim/lim-b-at s i) 92) (fx< (fx+ i 1) n)) (v17-css-string-end s (fx+ i 2) n q))
       (t (v17-css-string-end s (fx+ i 1) n q))))
 
   ;; Index just past a CSS string whose opening quote q sits at i - 1.
   (def- skip-css-str ((s str) (i i64) (n i64) (q i64)) -> i64
     (let ((e (v17-css-string-end s i n q)))
-      (if (and (fx< e n) (fx= (byte s e) q)) (fx+ e 1) e)))
+      (if (and (fx< e n) (fx= (lim/lim-b-at s e) q)) (fx+ e 1) e)))
 
   ;; True when an unprefixed ASCII case-insensitive `var(` call starts at s[i].
   (def- v17-var-at? ((s str) (i i64) (n i64)) -> bool
-    (and (fx<= (fx+ i 4) n)
-         (let ((b0 (byte s i)) (b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
-           (and (or (fx= b0 118) (fx= b0 86)) (or (fx= b1 97) (fx= b1 65))
-                (or (fx= b2 114) (fx= b2 82)) (fx= (byte s (fx+ i 3)) 40)
-                (or (fx= i 0) (let ((pb (byte s (fx- i 1)))) (and (not (_cu/ident-byte? pb)) (not (fx= pb 35)) (not (fx= pb 64)))))))))
+    (and (fx<= (fx+ i 4) n) (_cu/ci-match? s i "var(" 0 4)
+         (or (fx= i 0) (let ((pb (lim/lim-b-at s (fx- i 1)))) (and (not (_cu/ident-byte? pb)) (not (fx= pb 35)) (not (fx= pb 64)))))))
 
   ;; Fast native `(` pre-check proving whether s[i..) can contain any ASCII case-insensitive `var(`.
   (def v17-var-candidate? ((s str) (i i64)) -> bool
     (let ((lp (bytes-find-byte s i 40)))
-      (cond
-        ((fx< lp 0) nil)
-        ((and (fx>= lp 3)
-              (or (fx= (byte s (fx- lp 3)) 118) (fx= (byte s (fx- lp 3)) 86))
-              (or (fx= (byte s (fx- lp 2)) 97) (fx= (byte s (fx- lp 2)) 65))
-              (or (fx= (byte s (fx- lp 1)) 114) (fx= (byte s (fx- lp 1)) 82)))
-         t)
-        (t (v17-var-candidate? s (fx+ lp 1))))))
+      (cond ((fx< lp 0) nil)
+            ((and (fx>= lp 3) (_cu/ci-match? s (fx- lp 3) "var(" 0 4)) t)
+            (t (v17-var-candidate? s (fx+ lp 1))))))
 
   ;; First index >= i of an unquoted, unprefixed `var(` in s[i, n), or -1.
   (def- v17-find-var-call ((s str) (i i64) (n i64)) -> i64
     (if (fx> (fx+ i 4) n)
       -1
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((or (fx= b 34) (fx= b 39)) (v17-find-var-call s (skip-css-str s (fx+ i 1) n b) n))
           ((v17-var-at? s i n) i)
@@ -710,7 +580,7 @@
   (def- v17-match-var-rparen ((s str) (i i64) (n i64) (d i64)) -> i64
     (if (fx>= i n)
       -1
-      (let ((b (byte s i)))
+      (let ((b (lim/lim-b-at s i)))
         (cond
           ((or (fx= b 34) (fx= b 39)) (v17-match-var-rparen s (skip-css-str s (fx+ i 1) n b) n d))
           ((fx= b 40) (v17-match-var-rparen s (fx+ i 1) n (fx+ d 1)))
@@ -719,23 +589,21 @@
 
   ;; True when s[i, n) contains no CSS whitespace byte.
   (def- no-cws? ((s str) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((_cu/ws?-2 (byte s i)) nil) (t (no-cws? s (fx+ i 1) n))))
+    (cond ((fx>= i n) t) ((_cu/ws?-2 (lim/lim-b-at s i)) nil) (t (no-cws? s (fx+ i 1) n))))
 
   ;; True when s is a valid CSS custom property name (`--` followed by >= 1 non-whitespace byte).
   (def- v17-valid-var-name? ((s str)) -> bool
     (let ((n (len s)))
-      (and (fx>= n 3) (fx= (byte s 0) 45) (fx= (byte s 1) 45) (no-cws? s 2 n))))
+      (and (fx>= n 3) (fx= (lim/lim-b-at s 0) 45) (fx= (lim/lim-b-at s 1) 45) (no-cws? s 2 n))))
 
   ;; Classify CSS-wide keywords on custom properties: 1 = initial, 2 = inherit/unset/revert/revert-layer, 0 = other.
   (def v17-css-wide-kw ((s str)) -> i64
     (let ((n (len s)))
-      (if (or (fx< n 5) (fx> n 12))
-        0
+      (if (or (fx< n 5) (fx> n 12)) 0
         (let ((lo (bytes-ascii-downcase s)))
-          (cond
-            ((equal lo "initial") 1)
-            ((or (equal lo "inherit") (equal lo "unset") (equal lo "revert") (equal lo "revert-layer")) 2)
-            (t 0))))))
+          (cond ((lim/lim-se? lo "initial") 1)
+                ((and (fx< (bytes-find-byte lo 0 124) 0) (fx>= (string-find "|inherit|unset|revert|revert-layer|" (cat (cat "|" lo) "|") 0) 0)) 2)
+                (t 0))))))
 
   ;; First comma byte inside s[a, b), or -1 (bounded SIMD scan stopping at b).
   (def- find-comma-in ((s str) (a i64) (b i64)) -> i64
@@ -747,51 +615,29 @@
     (let* ((vn (trim-sub s a b)) (hit (has id-of vn)) (vid (if hit (get id-of vn) -1)))
       (cons (if (and hit (not (fx= vid u))) (cons vid acc) acc) (or self? (fx= vid u)))))
 
-  ;; Single-pass O(N) tail-recursive extraction of local dependency edges u -> id-of[vname] and self-loop flag.
-  ;; Each stack frame is (name-start . nest): name-start >= 0 before the first comma of var(), -1 inside fallback.
-  ;; Unclosed var() frames at EOF roll back to (top-acc . top-self), matching v17-match-var-rparen < 0 exactly.
+  ;; Single-pass O(N) tail-recursive extraction of local dependency edges u -> id-of[vname] and self-loop flag (`stk` packs `(ns+1) | (nest<<30)`).
   (def- extract-edges-go ((s str) (i i64) (n i64) (id-of (map str i64)) (u i64)
-                          (stk (list (pair i64 i64))) (acc (list i64)) (self? bool)
+                          (stk (list i64)) (acc (list i64)) (self? bool)
                           (top-acc (list i64)) (top-self bool)) -> (pair (list i64) bool)
     (cond
       ((fx>= i n) (if (null stk) (cons acc self?) (cons top-acc top-self)))
       ((null stk)
        (let ((vp (v17-find-var-call s i n)))
-         (if (fx< vp 0)
-           (cons acc self?)
-           (extract-edges-go s (fx+ vp 4) n id-of u (list (cons (fx+ vp 4) 0)) acc self? acc self?))))
+         (if (fx< vp 0) (cons acc self?)
+           (extract-edges-go s (fx+ vp 4) n id-of u (list (fx+ vp 5)) acc self? acc self?))))
       (t
-       (let* ((b (byte s i)) (top (car stk)) (ns (car top)) (nest (cdr top)))
-         (cond
-           ((or (fx= b 34) (fx= b 39))
-            (extract-edges-go s (skip-css-str s (fx+ i 1) n b) n id-of u stk acc self? top-acc top-self))
-           ((fx>= ns 0)
-            (cond
-              ((fx= b 44)
-               (let ((e (add-edge s ns i id-of u acc self?)))
-                 (extract-edges-go s (fx+ i 1) n id-of u (cons (cons -1 nest) (cdr stk))
-                   (car e) (cdr e) top-acc top-self)))
-              ((fx= b 40)
-               (extract-edges-go s (fx+ i 1) n id-of u (cons (cons ns (fx+ nest 1)) (cdr stk))
-                 acc self? top-acc top-self))
-              ((fx= b 41)
-               (if (fx> nest 0)
-                 (extract-edges-go s (fx+ i 1) n id-of u (cons (cons ns (fx- nest 1)) (cdr stk))
-                   acc self? top-acc top-self)
-                 (let ((e (add-edge s ns i id-of u acc self?)))
-                   (extract-edges-go s (fx+ i 1) n id-of u (cdr stk) (car e) (cdr e) top-acc top-self))))
-              (t (extract-edges-go s (fx+ i 1) n id-of u stk acc self? top-acc top-self))))
-           ((and (or (fx= b 118) (fx= b 86)) (v17-var-at? s i n))
-            (extract-edges-go s (fx+ i 4) n id-of u (cons (cons (fx+ i 4) 0) stk) acc self? top-acc top-self))
-           ((fx= b 40)
-            (extract-edges-go s (fx+ i 1) n id-of u (cons (cons -1 (fx+ nest 1)) (cdr stk))
-              acc self? top-acc top-self))
-           ((fx= b 41)
-            (if (fx> nest 0)
-              (extract-edges-go s (fx+ i 1) n id-of u (cons (cons -1 (fx- nest 1)) (cdr stk))
-                acc self? top-acc top-self)
-              (extract-edges-go s (fx+ i 1) n id-of u (cdr stk) acc self? top-acc top-self)))
-           (t (extract-edges-go s (fx+ i 1) n id-of u stk acc self? top-acc top-self)))))))
+       (let* ((b (lim/lim-b-at s i)) (top (car stk)) (ns (fx- (fxand top 1073741823) 1)) (nest (fxshr top 30)) (rest (cdr stk))
+              (q? (or (fx= b 34) (fx= b 39))) (cm? (and (fx>= ns 0) (fx= b 44)))
+              (nv? (and (fx< ns 0) (or (fx= b 118) (fx= b 86)) (v17-var-at? s i n)))
+              (cl-edge? (and (fx= b 41) (fx= nest 0) (fx>= ns 0)))
+              (e (if (or cm? cl-edge?) (add-edge s ns i id-of u acc self?) (cons acc self?)))
+              (ni (cond (q? (skip-css-str s (fx+ i 1) n b)) (nv? (fx+ i 4)) (t (fx+ i 1))))
+              (stk1 (cond (cm? (cons (fxshl nest 30) rest))
+                          (nv? (cons (fx+ i 5) stk))
+                          ((fx= b 40) (cons (fxor (fx+ ns 1) (fxshl (fx+ nest 1) 30)) rest))
+                          ((fx= b 41) (if (fx> nest 0) (cons (fxor (fx+ ns 1) (fxshl (fx- nest 1) 30)) rest) rest))
+                          (t stk))))
+         (extract-edges-go s ni n id-of u stk1 (car e) (cdr e) top-acc top-self)))))
 
   (def- extract-edges ((s str) (id-of (map str i64)) (u i64)) -> (pair (list i64) bool)
     (extract-edges-go s 0 (len s) id-of u nil nil nil nil nil))
@@ -807,7 +653,7 @@
     (if (fx<= depth 1)
       65536
       (let* ((dn (if (fx< dom-n 1) 1 dom-n))
-             (b (fx/ 4194304 dn)))
+             (b (lim/lim-fxd 4194304 dn)))
         (cond ((fx> b 65536) 65536) ((fx< b 256) 256) (t b)))))
 
   ;; Resolve one `var(inner)` against already-computed vars in O(1); cdr > 0 valid (pack-br), <= 0 invalid/exhausted.
@@ -826,7 +672,7 @@
   ;; True when substituting `sub-s` directly before `s[ni]` would fuse adjacent ident/number tokens (`calc(var(--z)00)`).
   (def- need-tok-sep? ((sub-s str) (s str) (ni i64) (n i64)) -> bool
     (and (fx> (len sub-s) 0) (fx< ni n) (not (v17-var-at? s ni n))
-         (let ((a (byte sub-s (fx- (len sub-s) 1))) (b (byte s ni)))
+         (let ((a (lim/lim-b-at sub-s (fx- (len sub-s) 1))) (b (lim/lim-b-at s ni)))
            (and (_cu/ident-byte? a) (_cu/ident-byte? b)))))
   ;; Finalize a scan buffer after appending s[i, n), enforcing rem-cap and deducting newly allocated bytes.
   (def- finish-scan-var ((s str) (i i64) (n i64) (sb !strbuf) (bud i64) (rem i64)) -> (pair str i64)
@@ -872,20 +718,8 @@
               (cond
                 ((and (fx= vp 0) (fx= rp (fx- n 1))) (resolve-one-c s 4 rp vars depth bud rem))
                 ((fx< rp 0) (if (fx> n (rem-cap rem)) (cons "" 0) (cons s (pack-br bud rem))))
-                (t
-                 (let* ((rr (resolve-one-c s (fx+ vp 4) rp vars depth bud rem)) (rb (cdr rr)))
-                   (if (fx<= rb 0)
-                     rr
-                     (let* ((nb (fxand rb 511)) (rem1 (fxshr rb 9)))
-                       (if (fx> (fx+ vp (len (car rr))) (rem-cap rem1))
-                         (cons "" 0)
-                         (let* (((sb0 !strbuf) (strbuf-new (fx+ n 16)))
-                                ((s1 !strbuf) (if (fx> vp 0) (strbuf-push-slice! sb0 s 0 vp) sb0))
-                                (ni (fx+ rp 1))
-                                ((s2a !strbuf) (strbuf-push-str! s1 (car rr)))
-                                ((s2 !strbuf) (if (need-tok-sep? (car rr) s ni n) (strbuf-push-byte! s2a 32) s2a))
-                                (r2 (resolve-scan-c s ni n (v17-find-var-call s ni n) vars depth s2 nb rem1)))
-                           (if (fx<= (cdr r2) 0) r2 (cons (ctrim (car r2)) (cdr r2)))))))))))))))))
+                (t (let ((r2 (resolve-scan-c s 0 n vp vars depth (strbuf-new (fx+ n 16)) bud rem)))
+                     (if (fx<= (cdr r2) 0) r2 (cons (ctrim (car r2)) (cdr r2)))))))))))))
 
   ;; Resolve all `var(--name[, fallback])` calls in val against ALREADY-COMPUTED custom properties (O(1) per lookup).
   (def v17-css-resolve-var-computed ((val str) (vars (map str str))) -> str
@@ -959,34 +793,34 @@
   ;; Immutable local dependency graph bundle for compact iterative Tarjan SCC traversal.
   (struct VarGraph (k i64) (keys (vec str)) (vals (vec str)) (adj (vec (list i64))) (resolve? bool))
 
+  ;; Out-of-line `!i32-vec` helpers for Tarjan SCC (eliminates `i64-vec` boxing & repeated inline bounds-check codegen).
+  (def- iv-s! ((st !i32-vec) (i i64) (v i64)) -> !i32-vec (i32-vec-set st i v))
+  (def- iv-min! ((st !i32-vec) (i i64) (v i64)) -> !i32-vec (if (fx< v (i32-vec-ref st i)) (iv-s! st i v) st))
+  (def- vs-r ((v (vec str)) (i i64)) -> str (at v i))
+  (def- vl-r ((v (vec (list i64))) (i i64)) -> (list i64) (at v i))
+
   ;; Mark node u discovered at timestamp tm in Tarjan state vector st (disc, low, on-stack).
-  (def- tj-visit ((st !i64-vec) (k i64) (u i64) (tm i64)) -> !i64-vec
-    (i64-vec-set (i64-vec-set (i64-vec-set st u tm) (fx+ k u) tm) (fx+ (fx* 2 k) u) 1))
+  (def- tj-visit ((st !i32-vec) (k i64) (u i64) (tm i64)) -> !i32-vec
+    (iv-s! (iv-s! (iv-s! st u tm) (fx+ k u) tm) (fx+ (fxshl k 1) u) 1))
 
   ;; Delete or mark every node in a cyclic SCC comp inside acc (del when resolve?, put "1" when cycle-only).
   (def- apply-cyc-scc ((comp (list i64)) (keys (vec str)) (resolve? bool) (acc (map str str))) -> (map str str)
-    (if (null comp)
-      acc
-      (let ((k (at keys (car comp))))
-        (apply-cyc-scc (cdr comp) keys resolve?
-          (if resolve? (if (has acc k) (del acc k) acc) (put acc k "1"))))))
+    (if (null comp) acc
+      (let ((k (vs-r keys (car comp))))
+        (apply-cyc-scc (cdr comp) keys resolve? (if resolve? (if (has acc k) (del acc k) acc) (put acc k "1"))))))
 
   ;; Apply one popped SCC in reverse topological order, threading remaining newly-allocated byte budget rem.
   (def- apply-scc ((g VarGraph) (comp (list i64)) (self? bool) (acc (map str str)) (rem i64)) -> (pair (map str str) i64)
     (cond
-      ((or (not (null (cdr comp))) self?)
-       (cons (apply-cyc-scc comp (vargraph-keys g) (vargraph-resolve? g) acc) rem))
+      ((or (not (null (cdr comp))) self?) (cons (apply-cyc-scc comp (vargraph-keys g) (vargraph-resolve? g) acc) rem))
       ((not (vargraph-resolve? g)) (cons acc rem))
-      (t
-       (let* ((u (car comp)) (ku (at (vargraph-keys g) u))
-              (r (resolve-var-c (at (vargraph-vals g) u) acc 0 256 rem)) (rb (cdr r)))
-         (cond
-           ((fx> rb 0) (cons (put acc ku (car r)) (fxshr rb 9)))
-           ((has acc ku) (cons (del acc ku) rem))
-           (t (cons acc rem)))))))
+      (t (let* ((u (car comp)) (ku (vs-r (vargraph-keys g) u))
+                (r (resolve-var-c (vs-r (vargraph-vals g) u) acc 0 256 rem)) (rb (cdr r)))
+           (cond ((fx> rb 0) (cons (put acc ku (car r)) (fxshr rb 9)))
+                 ((has acc ku) (cons (del acc ku) rem)) (t (cons acc rem)))))))
 
-  ;; Iterative O(k + E_local) Tarjan SCC + reverse-topo resolution over k local nodes (O(1) call stack, affine state st).
-  (def- tarjan-loop ((g VarGraph) (st !i64-vec) (root i64) (timer i64) (call-stk (list (pair i64 (list i64))))
+  ;; Iterative O(k + E_local) Tarjan SCC + reverse-topo resolution over k local nodes (O(1) call stack, affine `!i32-vec` state st).
+  (def- tarjan-loop ((g VarGraph) (st !i32-vec) (root i64) (timer i64) (call-stk (list (pair i64 (list i64))))
                      (scc-stk (list i64)) (pop-u i64) (comp (list i64)) (mode i64)
                      (acc (map str str)) (rem i64)) -> (map str str)
     (let ((k (vargraph-k g)))
@@ -994,38 +828,27 @@
         ((fx= mode 0)
          (cond
            ((fx>= root k) acc)
-           ((not (fx= (i64-vec-ref st root) 0))
-            (tarjan-loop g st (fx+ root 1) timer nil scc-stk 0 nil 0 acc rem))
+           ((not (fx= (i32-vec-ref st root) 0)) (tarjan-loop g st (fx+ root 1) timer nil scc-stk 0 nil 0 acc rem))
            (t (tarjan-loop g (tj-visit st k root timer) root (fx+ timer 1)
-                (list (cons root (at (vargraph-adj g) root))) (cons root scc-stk) 0 nil 1 acc rem))))
+                (list (cons root (vl-r (vargraph-adj g) root))) (cons root scc-stk) 0 nil 1 acc rem))))
         ((fx= mode 1)
-         (if (null call-stk)
-           (tarjan-loop g st (fx+ root 1) timer nil scc-stk 0 nil 0 acc rem)
+         (if (null call-stk) (tarjan-loop g st (fx+ root 1) timer nil scc-stk 0 nil 0 acc rem)
            (let* ((top (car call-stk)) (u (car top)) (nbrs (cdr top)))
              (if (not (null nbrs))
-               (let* ((v (car nbrs)) (c1 (cons (cons u (cdr nbrs)) (cdr call-stk))) (dv (i64-vec-ref st v)))
-                 (cond
-                   ((fx= dv 0)
-                    (tarjan-loop g (tj-visit st k v timer) root (fx+ timer 1)
-                      (cons (cons v (at (vargraph-adj g) v)) c1) (cons v scc-stk) 0 nil 1 acc rem))
-                   ((fx= (i64-vec-ref st (fx+ (fx* 2 k) v)) 1)
-                    (let* ((lu (i64-vec-ref st (fx+ k u)))
-                           ((s1 !i64-vec) (if (fx< dv lu) (i64-vec-set st (fx+ k u) dv) st)))
-                      (tarjan-loop g s1 root timer c1 scc-stk 0 nil 1 acc rem)))
-                   (t (tarjan-loop g st root timer c1 scc-stk 0 nil 1 acc rem))))
-               (let* ((c1 (cdr call-stk)) (du (i64-vec-ref st u)) (lu (i64-vec-ref st (fx+ k u)))
-                      ((s1 !i64-vec)
-                       (if (null c1) st
-                         (let* ((par (car (car c1))) (lp (i64-vec-ref st (fx+ k par))))
-                           (if (fx< lu lp) (i64-vec-set st (fx+ k par) lu) st)))))
+               (let* ((v (car nbrs)) (c1 (cons (cons u (cdr nbrs)) (cdr call-stk))) (dv (i32-vec-ref st v))
+                      (new? (fx= dv 0)) (on? (and (not new?) (fx= (i32-vec-ref st (fx+ (fxshl k 1) v)) 1)))
+                      ((s1 !i32-vec) (cond (new? (tj-visit st k v timer)) (on? (iv-min! st (fx+ k u) dv)) (t st))))
+                 (tarjan-loop g s1 root (if new? (fx+ timer 1) timer)
+                              (if new? (cons (cons v (vl-r (vargraph-adj g) v)) c1) c1)
+                              (if new? (cons v scc-stk) scc-stk) 0 nil 1 acc rem))
+               (let* ((c1 (cdr call-stk)) (du (i32-vec-ref st u)) (lu (i32-vec-ref st (fx+ k u)))
+                      ((s1 !i32-vec) (if (null c1) st (iv-min! st (fx+ k (car (car c1))) lu))))
                  (tarjan-loop g s1 root timer c1 scc-stk (if (fx= lu du) u 0) nil (if (fx= lu du) 2 1) acc rem))))))
         (t
          (let* ((w (car scc-stk)) (scc1 (cdr scc-stk))
-                ((s1 !i64-vec) (i64-vec-set st (fx+ (fx* 2 k) w) 0)) (comp1 (cons w comp)))
-           (if (fx= w pop-u)
-             (let ((ar (apply-scc g comp1 (fx= (i64-vec-ref s1 (fx+ (fx* 3 k) pop-u)) 1) acc rem)))
-               (tarjan-loop g s1 root timer call-stk scc1 0 nil 1 (car ar) (cdr ar)))
-             (tarjan-loop g s1 root timer call-stk scc1 pop-u comp1 2 acc rem)))))))
+                ((s1 !i32-vec) (iv-s! st (fx+ (fxshl k 1) w) 0)) (comp1 (cons w comp)) (done? (fx= w pop-u))
+                (ar (if done? (apply-scc g comp1 (fx= (i32-vec-ref s1 (fx+ (fx* 3 k) pop-u)) 1) acc rem) (cons acc rem))))
+           (tarjan-loop g s1 root timer call-stk scc1 (if done? 0 pop-u) (if done? nil comp1) (if done? 1 2) (car ar) (cdr ar)))))))
 
   ;; Populate indexed key/val vectors and name->id map from active custom-property list ks.
   (def- fill-kv ((ks (list str)) (act (map str str)) (i i64) (kv (!vec str)) (vv (!vec str))
@@ -1039,22 +862,22 @@
 
   ;; Build local adjacency list vec and self-loop flags into st[3*k..4*k), then run iterative Tarjan.
   (def- build-adj-and-run ((u i64) (k i64) (keys (vec str)) (vals (vec str)) (id-of (map str i64))
-                           (adj (!vec (list i64))) (st !i64-vec) (resolve? bool) (acc (map str str)) (rem i64)) -> (map str str)
+                           (adj (!vec (list i64))) (st !i32-vec) (resolve? bool) (acc (map str str)) (rem i64)) -> (map str str)
     (if (fx>= u k)
       (tarjan-loop (make-vargraph k keys vals adj resolve?) st 0 1 nil nil 0 nil 0 acc rem)
-      (let* ((v (at vals u))
+      (let* ((v (vs-r vals u))
              (pr (if (and (fx>= (len v) 6) (v17-var-candidate? v 0))
                    (extract-edges v id-of u)
                    (cons nil nil)))
              ((adj1 (!vec (list i64))) (vec-set adj u (car pr)))
-             ((st1 !i64-vec) (if (cdr pr) (i64-vec-set st (fx+ (fx* 3 k) u) 1) st)))
+             ((st1 !i32-vec) (if (cdr pr) (iv-s! st (fx+ (fx* 3 k) u) 1) st)))
         (build-adj-and-run (fx+ u 1) k keys vals id-of adj1 st1 resolve? acc rem))))
 
   ;; Run Tarjan SCC over k >= 2 active custom properties in act (resolve? = t updates acc; nil returns cyclic set).
   (def- tarjan-over-act ((act (map str str)) (ks (list str)) (k i64) (resolve? bool) (acc (map str str)) (rem i64)) -> (map str str)
     (let* ((tri (fill-kv ks act 0 (vec-make k "") (vec-make k "") (map)))
            (keys (car tri)) (vals (car (cdr tri))) (id-of (cdr (cdr tri))))
-      (build-adj-and-run 0 k keys vals id-of (vec-make k nil) (i64-vec-make (fx* 4 k) 0) resolve? acc rem)))
+      (build-adj-and-run 0 k keys vals id-of (vec-make k nil) (i32-vec-make (fxshl k 2) 0) resolve? acc rem)))
 
   ;; Split element's own custom properties: apply plain/keyword values directly to base and collect var() entries in act.
   (def- split-own-vars ((ks (list str)) (own (map str str)) (base (map str str))
@@ -1071,54 +894,46 @@
            (split-own-vars (cdr ks) own (if (has base k) (del base k) base) act))
           (t (split-own-vars (cdr ks) own (put base k v) act))))))
 
+  (def- merge-str-map ((ks (list str)) (src (map str str)) (dst (map str str))) -> (map str str)
+    (if (null ks) dst (let ((k (car ks))) (merge-str-map (cdr ks) src (put dst k (get src k))))))
+
   ;; Compute W3C CSS Custom Properties Level 1 values for one element with explicit newly-allocated byte budget ebud.
   (def v17-css-compute-vars-b ((base (map str str)) (own (map str str)) (spec? bool) (ebud i64)) -> (map str str)
     (if (not spec?)
-      (map-fold (lambda ((m (map str str)) (k str) (v str)) -> (map str str) (put m k v)) base own)
+      (merge-str-map (map-keys own) own base)
       (let* ((pr (split-own-vars (map-keys own) own base (map)))
              (b1 (car pr)) (act (cdr pr)) (aks (map-keys act)) (k (len aks)))
-        (cond
-          ((fx= k 0) b1)
-          ((fx= k 1)
-           (let* ((k0 (car aks)) (v0 (get act k0)))
-             (if (cdr (extract-edges v0 (put (map) k0 0) 0))
-               (if (has b1 k0) (del b1 k0) b1)
-               (let ((r (resolve-var-c v0 b1 0 256 ebud)))
-                 (cond ((fx> (cdr r) 0) (put b1 k0 (car r))) ((has b1 k0) (del b1 k0)) (t b1))))))
-          (t (tarjan-over-act act aks k t b1 ebud))))))
+        (if (fx= k 0) b1 (tarjan-over-act act aks k t b1 ebud)))))
 
   ;; Compute W3C CSS Custom Properties Level 1 values for one element in O(k + E_local) with default 64 KiB budget.
-  (def v17-css-compute-vars ((base (map str str)) (own (map str str)) (spec? bool)) -> (map str str)
+  (def- v17-css-compute-vars ((base (map str str)) (own (map str str)) (spec? bool)) -> (map str str)
     (v17-css-compute-vars-b base own spec? 65536))
+
+  ;; Collect active custom properties containing `var(` from raw `vars` map.
+  (def- collect-var-act ((ks (list str)) (vars (map str str)) (acc (map str str))) -> (map str str)
+    (if (null ks) acc
+      (let* ((k (car ks)) (v (get vars k)))
+        (collect-var-act (cdr ks) vars (if (and (v17-valid-var-name? k) (fx>= (len v) 6) (v17-var-candidate? v 0)) (put acc k v) acc)))))
 
   ;; Return map of all cyclic custom-property keys in a raw (uncomputed) vars map for standalone css-resolve-var.
   (def v17-css-var-cycles ((vars (map str str))) -> (map str str)
-    (let* ((act (map-fold (lambda ((a (map str str)) (k str) (v str)) -> (map str str)
-                            (if (and (v17-valid-var-name? k) (fx>= (len v) 6) (v17-var-candidate? v 0))
-                              (put a k v) a))
-                          (map) vars))
-           (aks (map-keys act)) (k (len aks)))
-      (cond
-        ((fx= k 0) (map))
-        ((fx= k 1)
-         (let* ((k0 (car aks)) (v0 (get act k0)))
-           (if (cdr (extract-edges v0 (put (map) k0 0) 0)) (put (map) k0 "1") (map))))
-        (t (tarjan-over-act act aks k nil (map) 0)))))
+    (let* ((act (collect-var-act (map-keys vars) vars (map))) (aks (map-keys act)) (k (len aks)))
+      (if (fx= k 0) (map) (tarjan-over-act act aks k nil (map) 0))))
 
   ;; --- 7. Pure CSS integer, integer sqrt, UTF-8 decoding, and tab-expansion utilities ---
 
   ;; Parse ASCII digits of a strict CSS `<integer>`.
   (def- css-int-go ((s str) (i i64) (n i64) (acc i64)) -> (pair bool i64)
     (cond ((fx>= i n) (cons t acc))
-          ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57))
-           (css-int-go s (fx+ i 1) n (if (fx> acc 1000000000) acc (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+          ((and (fx>= (lim/lim-b-at s i) 48) (fx<= (lim/lim-b-at s i) 57))
+           (css-int-go s (fx+ i 1) n (if (fx> acc 1000000000) acc (fx+ (fx* acc 10) (fx- (lim/lim-b-at s i) 48)))))
           (t (cons nil 0))))
 
   ;; Parse strict CSS `<integer>` (`[+-]?[0-9]+`, rejecting floats & double signs), clamped to `[-1000000000, 1000000000]`.
   (def v17-parse-css-int ((v str)) -> (pair bool i64)
     (let ((n (len v)))
       (if (fx= n 0) (cons nil 0)
-        (let* ((b0 (byte v 0)) (neg (fx= b0 45)) (st (if (or neg (fx= b0 43)) 1 0)))
+        (let* ((b0 (lim/lim-b-at v 0)) (neg (fx= b0 45)) (st (if (or neg (fx= b0 43)) 1 0)))
           (if (fx>= st n) (cons nil 0)
             (let ((pr (css-int-go v st n 0)))
               (if (car pr)
@@ -1128,7 +943,7 @@
 
   ;; Newton iteration of integer square root.
   (def- isqrt-go ((n i64) (x i64)) -> i64
-    (let ((nx (fxshr (fx+ x (fx/ n x)) 1))) (if (fx>= nx x) x (isqrt-go n nx))))
+    (let ((nx (fxshr (fx+ x (lim/lim-fxd n x)) 1))) (if (fx>= nx x) x (isqrt-go n nx))))
 
   ;; Integer square root.
   (def v17-isqrt ((n i64)) -> i64 (cond ((fx<= n 0) 0) ((fx< n 4) 1) (t (isqrt-go n (fxshr n 1)))))
@@ -1136,12 +951,12 @@
   ;; Accumulate `k` UTF-8 continuation bytes from `i`, or -1 if invalid.
   (def- cont-bits ((s str) (i i64) (k i64) (acc i64)) -> i64
     (cond ((fx= k 0) acc)
-          ((not (fx= (fxand (byte s i) 192) 128)) -1)
-          (t (cont-bits s (fx+ i 1) (fx- k 1) (fxor (fxshl acc 6) (fxand (byte s i) 63))))))
+          ((not (fx= (fxand (lim/lim-b-at s i) 192) 128)) -1)
+          (t (cont-bits s (fx+ i 1) (fx- k 1) (fxor (fxshl acc 6) (fxand (lim/lim-b-at s i) 63))))))
 
   ;; Raw RFC 3629 UTF-8 decoder: returns `(codepoint . next-idx)` or `(-1 . i + 1)` on malformed/overlong/surrogate.
   (def v17-cp-raw ((s str) (i i64) (n i64)) -> (pair i64 i64)
-    (let* ((b0 (byte s i))
+    (let* ((b0 (lim/lim-b-at s i))
            (k (cond ((fx< b0 128) 1) ((and (fx>= b0 194) (fx<= b0 223)) 2) ((and (fx>= b0 224) (fx<= b0 239)) 3)
                     ((and (fx>= b0 240) (fx<= b0 244)) 4) (t 0)))
            (cp (cond ((fx= k 0) -1) ((fx> (fx+ i k) n) -1) ((fx= k 1) b0)
@@ -1157,14 +972,14 @@
 
   ;; Number of UTF-8 code points in `s[i, n)`.
   (def v17-utf8-len ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc (v17-utf8-len s (fx+ i 1) n (if (fx= (fxand (byte s i) 192) 128) acc (fx+ acc 1)))))
+    (if (fx>= i n) acc (v17-utf8-len s (fx+ i 1) n (if (fx= (fxand (lim/lim-b-at s i) 192) 128) acc (fx+ acc 1)))))
 
   ;; Tab expansion loop (expands `\t` to 4 spaces and drops `\r`).
   (def- tabs-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (cond ((fx>= i n) (strbuf-to-str sb))
-          ((fx= (byte s i) 9) (tabs-go s (fx+ i 1) n (strbuf-push-str! sb "    ")))
-          ((fx= (byte s i) 13) (tabs-go s (fx+ i 1) n sb))
-          (t (tabs-go s (fx+ i 1) n (strbuf-push-byte! sb (byte s i))))))
+          ((fx= (lim/lim-b-at s i) 9) (tabs-go s (fx+ i 1) n (strbuf-push-str! sb "    ")))
+          ((fx= (lim/lim-b-at s i) 13) (tabs-go s (fx+ i 1) n sb))
+          (t (tabs-go s (fx+ i 1) n (strbuf-push-byte! sb (lim/lim-b-at s i))))))
 
   ;; Line with tabs expanded and CR dropped.
   (def v17-tabs-out ((s str)) -> str
@@ -1173,4 +988,4 @@
   (def v17-vi ((v (vec i64)) (i i64)) -> i64 (at v i))
   ;; True when leading-minus numeric token `s[i..n)` contains any non-zero significand digit before unit/exponent (rejects `-5px`/`-.25px`, allows `-0px`).
   (def v17-nz-dig? ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) nil (let ((b (byte s i))) (cond ((and (fx>= b 49) (fx<= b 57)) t) ((or (fx= b 48) (fx= b 46)) (v17-nz-dig? s (fx+ i 1) n)) (t nil))))))
+    (if (fx>= i n) nil (let ((b (lim/lim-b-at s i))) (cond ((and (fx>= b 49) (fx<= b 57)) t) ((or (fx= b 48) (fx= b 46)) (v17-nz-dig? s (fx+ i 1) n)) (t nil))))))

@@ -6,35 +6,7 @@
 ;;; for CAP_FILE_OPEN, and frozen staged-transfer verification.
 
 (module browser.os_browser
-  (export NavResult make-navresult navresult-p
-          navresult-nav-id navresult-final-url navresult-final-origin navresult-content-type navresult-raw-sha256
-          CapRequest make-caprequest caprequest-p
-          caprequest-nav-id caprequest-raw-sha256 caprequest-canonical-sha256 caprequest-risk-tier
-          caprequest-cap-mask caprequest-storage-quota caprequest-net-origins caprequest-img-origins
-          caprequest-embed-origins
-          TabPolicy make-tabpolicy tabpolicy-p
-          tabpolicy-slot tabpolicy-gen tabpolicy-nav-token tabpolicy-origin tabpolicy-cap-mask
-          tabpolicy-storage-quota tabpolicy-net-origins tabpolicy-img-origins tabpolicy-embed-origins
-          tabpolicy-doc-sha256
-          ClipGrant make-clipgrant clipgrant-p
-          clipgrant-dom clipgrant-gen clipgrant-origin clipgrant-op clipgrant-arg-hash clipgrant-gesture-id clipgrant-used
-          BrowserOsState make-browserosstate browserosstate-p
-          browserosstate-kst browserosstate-policies browserosstate-inflight browserosstate-retired
-          browserosstate-next-nav-id browserosstate-next-gesture-id browserosstate-token-seed
-          browserosstate-clip-grants browserosstate-storage-used
-          browser-os-manifest browser-os-boot
-          browser-os-manifest-v2 browser-os-boot-v2
-          RecycleOutcome RecycleOk RecycleRetired
-          os-browser-alloc-frame os-browser-release-frame os-browser-send-frame
-          os-browser-drain-slot os-browser-recycle-slot os-browser-recycle-slot-ext
-          os-browser-admit-nav os-browser-check-net-req os-browser-check-storage-put
-          os-browser-grant-clipboard os-browser-consume-clipboard
-          os-browser-derive-file-oneshot os-browser-staged-check
-          os-browser-storage-save-vfs os-browser-storage-load-vfs
-          os-browser-aosd1-tab-surface-ok os-browser-aosd1-media-cap-ok
-          os-browser-aosn1-zone-ok os-browser-afs2-space-ok
-          os-browser-anet5-strip-headers os-browser-anet5-nav-req-ok?
-          os-browser-anet5-csp-connect-src)
+  (export NavResult make-navresult navresult-nav-id navresult-final-url navresult-final-origin navresult-raw-sha256 CapRequest make-caprequest caprequest-raw-sha256 caprequest-canonical-sha256 TabPolicy make-tabpolicy tabpolicy-gen tabpolicy-nav-token tabpolicy-origin tabpolicy-cap-mask tabpolicy-net-origins tabpolicy-img-origins tabpolicy-embed-origins tabpolicy-doc-sha256 ClipGrant BrowserOsState make-browserosstate browserosstate-kst browserosstate-policies browserosstate-inflight browserosstate-retired browserosstate-next-nav-id browserosstate-next-gesture-id browserosstate-token-seed browserosstate-clip-grants browserosstate-storage-used browser-os-boot browser-os-manifest-v2 browser-os-boot-v2 RecycleOutcome RecycleOk RecycleRetired os-browser-alloc-frame os-browser-send-frame os-browser-drain-slot os-browser-recycle-slot os-browser-recycle-slot-ext os-browser-admit-nav os-browser-check-net-req os-browser-check-storage-put os-browser-grant-clipboard os-browser-consume-clipboard os-browser-staged-check os-browser-storage-save-vfs os-browser-storage-load-vfs os-browser-aosd1-tab-surface-ok os-browser-aosd1-media-cap-ok os-browser-aosn1-zone-ok os-browser-afs2-space-ok os-browser-anet5-strip-headers os-browser-anet5-nav-req-ok? os-browser-anet5-csp-connect-src)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -52,7 +24,7 @@
   (import browser.sec_url :as u)
   (import browser.aml_bin_enc :as enc)
   (import browser.sec_validate :as sv)
-  (import browser.storage :as bstor)
+  (import browser.storage :as bstor) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; Authenticated top-level navigation metadata reported directly by `net` to `chrome`.
   (struct NavResult
@@ -149,9 +121,9 @@
     (if (null ss)
       (reverse acc)
       (let* ((u (car ss))
-             (o1 (mk-ch (cat "ch-" u "-in") (cat u "-in") "chrome" (vec u)))
-             (o2 (mk-ch (cat "ch-" u "-comp") (cat u "-comp") "compositor" (vec "compositor")))
-             (o3 (mk-ch (cat "ch-" u "-svc") (cat u "-svc") "chrome" (vec "chrome" "net" "storage" "decode"))))
+             (o1 (mk-ch (cat (cat "ch-" u) "-in") (cat u "-in") "chrome" (vec u)))
+             (o2 (mk-ch (cat (cat "ch-" u) "-comp") (cat u "-comp") "compositor" (vec "compositor")))
+             (o3 (mk-ch (cat (cat "ch-" u) "-svc") (cat u "-svc") "chrome" (vec "chrome" "net" "storage" "decode"))))
         (slot-objs (cdr ss) (cons o3 (cons o2 (cons o1 acc)))))))
 
   ;; Append default_caps for all 12 untrusted slots (14 rows/slot = 168 rows; total 192 <= 256).
@@ -159,9 +131,9 @@
     (if (null ss)
       (reverse acc)
       (let* ((u (car ss))
-             (cin (cat "ch-" u "-in"))
-             (ccomp (cat "ch-" u "-comp"))
-             (csvc (cat "ch-" u "-svc"))
+             (cin (cat (cat "ch-" u) "-in"))
+             (ccomp (cat (cat "ch-" u) "-comp"))
+             (csvc (cat (cat "ch-" u) "-svc"))
              (a1 (cons (mk-c cin u 16 "")
                  (cons (mk-c cin "chrome" 8 "")
                  (cons (mk-c cin "validator" 8 "")
@@ -191,7 +163,7 @@
         (svc-chan-caps (cdr cs) (cons (mk-c (at c 0) (at c 3) 24 "") (cons (mk-c (at c 0) (at c 2) 24 "") acc))))))
 
   ;; Exact 20-domain, 47-object, 192-cap AlienOS Browser manifest fitting unmodified os_ref* ceilings.
-  (def browser-os-manifest () -> (map str any)
+  (def- browser-os-manifest () -> (map str any)
     (let* ((ss (pool-slots))
            (base-doms (list (mk-d "kernel" "" "microkernel") (mk-d "init" "kernel" "supervisor")
                             (mk-d "chrome" "init" "supervisor") (mk-d "validator" "chrome" "service")
@@ -239,7 +211,7 @@
     (if (null ss)
       (reverse acc)
       (let* ((u (car ss))
-             (ch (mk-ch (cat "ch-" u "-net-in") (cat u "-net-in") "net" (vec u))))
+             (ch (mk-ch (cat (cat "ch-" u) "-net-in") (cat u "-net-in") "net" (vec u))))
         (slot-net-objs-v2 (cdr ss) (cons ch acc)))))
 
   ;; Append 24 default_caps rows for `ch-<slot>-net-in` ("net" sole CAP-SEND=8, <slot> CAP-RECV=16).
@@ -247,7 +219,7 @@
     (if (null ss)
       (reverse acc)
       (let* ((u (car ss))
-             (cid (cat "ch-" u "-net-in")))
+             (cid (cat (cat "ch-" u) "-net-in")))
         (slot-net-caps-v2 (cdr ss) (cons (mk-c cid u 16 "") (cons (mk-c cid "net" 8 "") acc))))))
 
   ;; Convert vector `v` into a list preserving exact order.
@@ -273,7 +245,7 @@
     (let ((b (r/ref-boot boot-id 0 (browser-os-manifest-v2))))
       (if (not (at b 0))
         (res/Err (str (at b 1)))
-        (res/Ok (make-browserosstate (at b 1) (map) (map) (map) 1 1 (sha256 (cat (str boot-id) ":" entropy-seed))
+        (res/Ok (make-browserosstate (at b 1) (map) (map) (map) 1 1 (sha256 (cat (cat (str boot-id) ":") entropy-seed))
                                      (map) (map))))))
 
   ;; Boot a fresh AlienOS Browser instance over os_ref.
@@ -281,7 +253,7 @@
     (let ((b (r/ref-boot boot-id 0 (browser-os-manifest))))
       (if (not (at b 0))
         (res/Err (str (at b 1)))
-        (res/Ok (make-browserosstate (at b 1) (map) (map) (map) 1 1 (sha256 (cat (str boot-id) ":" entropy-seed))
+        (res/Ok (make-browserosstate (at b 1) (map) (map) (map) 1 1 (sha256 (cat (cat (str boot-id) ":") entropy-seed))
                                      (map) (map))))))
 
   ;; Unsigned bytewise string order (the canonical map-keys order for string keys, shorter prefix first).
@@ -320,8 +292,8 @@
 
   ;; True when host is a standard loopback hostname allowed only when allow-loopback is set.
   (def- aosn1-loopback-name-p ((h str)) -> bool
-    (or (equal h "localhost") (equal h "localhost.localdomain")
-        (equal h "ip6-localhost") (equal h "ip6-loopback")))
+    (or (se? h "localhost") (se? h "localhost.localdomain")
+        (se? h "ip6-localhost") (se? h "ip6-loopback")))
 
   ;; Verify an isolated browser tab surface against AlienOS Desktop Shell AOSD1 Roots 5 & 6:
   ;; enforces KIND-SUB, LAYER-APP, HOLDER-UNTRUSTED, c_in_mask = 0, active non-quarantined cap,
@@ -418,22 +390,22 @@
       (if (or (fx= n 0) (anet5-hdr-name-bad-p name 0 n))
         t
         (let ((lc (bytes-ascii-downcase name)))
-          (or (equal lc "accept-encoding")
-              (equal lc "host")
-              (equal lc "content-length")
-              (equal lc "transfer-encoding")
-              (equal lc "connection")
-              (equal lc "keep-alive")
-              (equal lc "te")
-              (equal lc "trailer")
-              (equal lc "upgrade")
-              (equal lc "expect")
-              (equal lc "via")
-              (equal lc "max-forwards")
-              (equal lc "idempotency-key")
-              (equal lc "forwarded")
-              (equal lc "x-forwarded-for")
-              (and (fx>= (len lc) 6) (equal (sub lc 0 6) "proxy-")))))))
+          (or (se? lc "accept-encoding")
+              (se? lc "host")
+              (se? lc "content-length")
+              (se? lc "transfer-encoding")
+              (se? lc "connection")
+              (se? lc "keep-alive")
+              (se? lc "te")
+              (se? lc "trailer")
+              (se? lc "upgrade")
+              (se? lc "expect")
+              (se? lc "via")
+              (se? lc "max-forwards")
+              (se? lc "idempotency-key")
+              (se? lc "forwarded")
+              (se? lc "x-forwarded-for")
+              (and (fx>= (len lc) 6) (se? (sub lc 0 6) "proxy-")))))))
 
   ;; Tail-recursive filter stripping AlienNet Section 6.4 broker-owned headers while preserving order.
   (def- anet5-strip-hdrs-loop ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
@@ -454,7 +426,7 @@
   ;; requires method in {GET, HEAD, POST}, redirect-limit = 0, valid http/https URL, and
   ;; non-private AOSN1 target host (loopback permitted only when allow-loopback is true).
   (def os-browser-anet5-nav-req-ok? ((url str) (method str) (redirect-limit i64) (allow-loopback bool)) -> bool
-    (if (or (not (or (equal method "GET") (equal method "HEAD") (equal method "POST")))
+    (if (or (not (or (se? method "GET") (se? method "HEAD") (se? method "POST")))
             (not (fx= redirect-limit 0)))
       nil
       (match (u/sec-url-parse url (u/make-urlpolicy t nil allow-loopback 0))
@@ -486,9 +458,9 @@
            (let* ((sid (u/safeurl-scheme-id su))
                   (host (bytes-ascii-downcase (u/safeurl-host su)))
                   (path (u/safeurl-path su))
-                  (origin-only (and (or (equal path "") (equal path "/"))
-                                    (equal (u/safeurl-query su) "")
-                                    (equal (u/safeurl-fragment su) ""))))
+                  (origin-only (and (or (fx= (len path) 0) (se? path "/"))
+                                    (fx= (len (u/safeurl-query su)) 0)
+                                    (fx= (len (u/safeurl-fragment su)) 0))))
              (cond
                ((or (not origin-only) (fx= (len host) 0)) nil)
                ((fx= sid (vs/SCHEME-HTTPS))
@@ -496,7 +468,7 @@
                   (u/origin-to-str (u/safeurl-origin su))
                   nil))
                ((and mock-mode (fx= sid (vs/SCHEME-HTTP))
-                     (or (equal host "127.0.0.1") (equal host "localhost")))
+                     (or (se? host "127.0.0.1") (se? host "localhost")))
                 (u/origin-to-str (u/safeurl-origin su)))
                (t nil))))))))
 
@@ -557,7 +529,7 @@
                (res/Ok (cons bs1 h)))))))))
 
   ;; Trusted adapter frame release: calls mem_unmap and reconciles per-principal quota atomically.
-  (def os-browser-release-frame ((bs BrowserOsState) (owner-dom str) (credit-dom str) (handle str))
+  (def- os-browser-release-frame ((bs BrowserOsState) (owner-dom str) (credit-dom str) (handle str))
       -> (res/Result BrowserOsState str)
     (let* ((kst (browserosstate-kst bs))
            (p (r/ref-principal-of kst owner-dom))
@@ -658,8 +630,8 @@
     (let ((qs (get k0 "queues")))
       (if (or (not (mapp qs)) (fx= (len qs) 0))
         k0
-        (let* ((csvc (cat "ch-" slot "-svc"))
-               (ccomp (cat "ch-" slot "-comp"))
+        (let* ((csvc (cat (cat "ch-" slot) "-svc"))
+               (ccomp (cat (cat "ch-" slot) "-comp"))
                (has-svc (chan-has-queued? qs csvc))
                (has-comp (chan-has-queued? qs ccomp)))
           (if (not (or has-svc has-comp))
@@ -707,8 +679,8 @@
            (res/Err (str (at tr1 2)))
            (let* ((k1 (drain-slot-kst (at tr1 0) slot))
                   (qs1 (get k1 "queues"))
-                  (csvc (cat "ch-" slot "-svc"))
-                  (ccomp (cat "ch-" slot "-comp")))
+                  (csvc (cat (cat "ch-" slot) "-svc"))
+                  (ccomp (cat (cat "ch-" slot) "-comp")))
              (if (and (mapp qs1) (or (chan-has-queued? qs1 csvc) (chan-has-queued? qs1 ccomp)))
                (res/Err "ERR_DRAIN_INCOMPLETE: outbound IPC queue non-empty")
                (let* ((inf0 (browserosstate-inflight bs))
@@ -756,14 +728,14 @@
   (def- has-explicit-origin? ((xs (list str))) -> bool
     (cond
       ((null xs) nil)
-      ((not (equal (car xs) ":same-origin")) t)
+      ((not (se? (car xs) ":same-origin")) t)
       (t (has-explicit-origin? (cdr xs)))))
 
   ;; Check whether a raw origin list contains the symbolic :same-origin entry.
   (def- has-same-origin-tok? ((xs (list str))) -> bool
     (cond
       ((null xs) nil)
-      ((equal (car xs) ":same-origin") t)
+      ((se? (car xs) ":same-origin") t)
       (t (has-same-origin-tok? (cdr xs)))))
 
   ;; Authenticated admission: chrome verifies slot membership, cap_mask/quota/origin-class consistency, and CapRequest
@@ -792,7 +764,7 @@
         ((and (not (null (caprequest-embed-origins req))) (fx= (fxand cm (lim/CAP-EMBED)) 0))
          (res/Err "ERR_ADMIT: embed_origins without CAP_EMBED"))
         ((and (not (u/origin-opaque (navresult-final-origin nav)))
-              (not (equal (u/origin-scheme (navresult-final-origin nav)) "aml"))
+              (not (se? (u/origin-scheme (navresult-final-origin nav)) "aml"))
               (fx> (len (u/origin-host (navresult-final-origin nav))) 0)
               (not (os-browser-aosn1-zone-ok (u/origin-host (navresult-final-origin nav)) (u/urlpolicy-allow-loopback upol))))
          (res/Err "ERR_AOSN1_ZONE: navigation origin host/IP denied by AlienNet zone policy"))
@@ -820,7 +792,7 @@
                        (let* ((kst (browserosstate-kst bs1))
                               (gen (y/principal-gen (r/ref-principal-of kst slot)))
                               (nid (browserosstate-next-nav-id bs1))
-                              (new-seed (sha256 (cat (browserosstate-token-seed bs1) ":" (str nid) ":" orig-s)))
+                              (new-seed (sha256 (cat (cat (cat (cat (browserosstate-token-seed bs1) ":") (str nid)) ":") orig-s)))
                               (ntok (raw7-to-i56 new-seed 0 0))
                               (tp (make-tabpolicy slot gen ntok orig cm sq
                                     net-o img-o emb-o (caprequest-canonical-sha256 req)))
@@ -895,11 +867,11 @@
     (let ((tp (get-or (browserosstate-policies bs) slot nil)))
       (cond
         ((null tp) (res/Err "ERR_POLICY: no active TabPolicy for clipboard grant"))
-        ((and (equal op "write") (fx= (fxand (tabpolicy-cap-mask tp) (lim/CAP-CLIPBOARD-W)) 0))
+        ((and (se? op "write") (fx= (fxand (tabpolicy-cap-mask tp) (lim/CAP-CLIPBOARD-W)) 0))
          (res/Err "ERR_CAP_DENIED: tab lacks CAP_CLIPBOARD_W"))
-        ((and (equal op "read") (fx= (fxand (tabpolicy-cap-mask tp) (lim/CAP-CLIPBOARD-R)) 0))
+        ((and (se? op "read") (fx= (fxand (tabpolicy-cap-mask tp) (lim/CAP-CLIPBOARD-R)) 0))
          (res/Err "ERR_CAP_DENIED: tab lacks CAP_CLIPBOARD_R"))
-        ((not (or (equal op "write") (equal op "read")))
+        ((not (or (se? op "write") (se? op "read")))
          (res/Err "ERR_ARG: clipboard op must be write or read"))
         (t
          (let* ((gid (browserosstate-next-gesture-id bs))
@@ -936,7 +908,7 @@
            (res/Ok bs1))))))
 
   ;; Derive a real AlienOS kernel CAP_FLAG_ONESHOT (flags=1, strips BOTH G=32 and K=64) VFS read slot for CAP_FILE_OPEN.
-  (def os-browser-derive-file-oneshot ((bs BrowserOsState) (target-slot str) (canon-path str))
+  (def- os-browser-derive-file-oneshot ((bs BrowserOsState) (target-slot str) (canon-path str))
       -> (res/Result (pair BrowserOsState str) str)
     (let* ((kst (browserosstate-kst bs))
            (pslot (find-cap-slot kst "chrome" "vfs-root" 32)))
@@ -967,7 +939,7 @@
               (sr (if (fx= sq (vs/FRAME-QUARANTINED))
                     (vs/sec-frame-step sq owner-gen caller-gen (vs/OP-CRASH-RECLAIM))
                     sq)))
-         (res/Err (cat "ERR_DETACH_FAILED: quarantined(state=" (str sq) ")->reclaimed(state=" (str sr) ")"))))
+         (res/Err (cat (cat (cat (cat "ERR_DETACH_FAILED: quarantined(state=" (str sq)) ")->reclaimed(state=") (str sr)) ")"))))
       (t
        (let ((s1 (vs/sec-frame-step frame-state owner-gen caller-gen (vs/OP-STAGE-COMMIT-OK))))
          (if (fx< s1 0) (res/Err "ERR_STATE: invalid staged commit transition") (res/Ok s1))))))
@@ -989,10 +961,10 @@
              (cond
                (has-meta
                 (if (and (has v "owner_dom") (fixnump (get v "owner_dom"))) (get v "owner_dom") 0))
-               ((equal caller-dom "chrome") 5)
+               ((se? caller-dom "chrome") 5)
                (t 0)))
            (enc (if has-meta (equal (get-or v "encrypted" nil) t) t)))
-      (and (equal caller-dom "chrome") meta-ok
+      (and (se? caller-dom "chrome") meta-ok
            (os-browser-afs2-space-ok odom enc qtot mfiles)
            (os-browser-afs2-space-ok odom enc nbytes mfiles))))
 
@@ -1001,7 +973,7 @@
   (def os-browser-storage-save-vfs ((v (map str any)) (caller-dom str) (path str) (snap bstor/StorageSnapshot))
       -> (res/Result (map str any) str)
     (cond
-      ((not (equal caller-dom "chrome"))
+      ((not (se? caller-dom "chrome"))
        (res/Err "ERR_RIGHTS: only trusted chrome domain may persist profile snapshots"))
       ((not (vfs-afs2-ok? v caller-dom 1))
        (res/Err "ERR_AFS2_SPACE: VFS storage space violates afs-2 confinement policy"))
@@ -1029,7 +1001,7 @@
   (def os-browser-storage-load-vfs ((v (map str any)) (caller-dom str) (path str))
       -> (res/Result bstor/StorageSnapshot str)
     (cond
-      ((not (equal caller-dom "chrome"))
+      ((not (se? caller-dom "chrome"))
        (res/Err "ERR_RIGHTS: only trusted chrome domain may load profile snapshots"))
       ((not (vfs-afs2-ok? v caller-dom 1))
        (res/Err "ERR_AFS2_SPACE: VFS storage space violates afs-2 confinement policy"))

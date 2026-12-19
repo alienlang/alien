@@ -5,28 +5,7 @@
 ;;; `browser.storage_wal`, Find-in-Page bar, Omnibox prefix filter, and prefers-color-scheme theme.
 
 (module browser.touch_bridge
-  (export TouchBridgeSummary make-touchbridgesummary touchbridgesummary-p
-          touchbridgesummary-vnodes touchbridgesummary-buttons touchbridgesummary-inputs
-          touchbridgesummary-images touchbridgesummary-max-depth touchbridgesummary-zero-ambient
-          TouchEvent TouchTap TouchTextInput TouchToggle TouchScroll
-          TouchBridgeSession make-touchbridgesession touchbridgesession-p
-          touchbridgesession-doc touchbridgesession-vm-state touchbridgesession-limits
-          touchbridgesession-vnode touchbridgesession-summary
-          touchbridgesession-scroll-y-q4 touchbridgesession-rev
-          TouchDispatchResult make-touchdispatchresult touchdispatchresult-p
-          touchdispatchresult-session touchdispatchresult-vnode touchdispatchresult-dirty
-          touchdispatchresult-summary touchdispatchresult-effects
-          aml-style-to-touch aml-doc-to-touch-vnode aml-doc-to-touch-vnode-with-state
-          aml-doc-touch-summary browser-shell-to-touch-vnode
-          touch-tab-surface-confined? touch-v10-transport-label browser-shell-to-touch-vnode-v10
-          TouchA11yAudit make-toucha11yaudit toucha11yaudit-p
-          toucha11yaudit-issues toucha11yaudit-focus-order toucha11yaudit-ok
-          touch-wal-bookmarks-encode touch-wal-bookmarks-summary
-          touch-omnibox-filter touch-wal-bookmarks-filter
-          browser-shell-to-touch-vnode-v11 browser-shell-to-touch-vnode-v12
-          touch-admc-sync-pill browser-shell-to-touch-vnode-v13
-          touch-browser-a11y-audit
-          touch-bridge-new touch-bridge-from-session touch-bridge-dispatch)
+  (export TouchBridgeSummary touchbridgesummary-vnodes touchbridgesummary-buttons touchbridgesummary-inputs touchbridgesummary-max-depth touchbridgesummary-zero-ambient TouchEvent TouchTap TouchTextInput TouchToggle TouchScroll TouchBridgeSession touchbridgesession-vnode touchbridgesession-scroll-y-q4 touchbridgesession-rev TouchDispatchResult touchdispatchresult-session touchdispatchresult-vnode touchdispatchresult-dirty aml-doc-to-touch-vnode aml-doc-touch-summary browser-shell-to-touch-vnode touch-tab-surface-confined? touch-v10-transport-label browser-shell-to-touch-vnode-v10 TouchA11yAudit toucha11yaudit-issues toucha11yaudit-focus-order toucha11yaudit-ok touch-wal-bookmarks-encode touch-wal-bookmarks-summary touch-wal-bookmarks-filter browser-shell-to-touch-vnode-v11 browser-shell-to-touch-vnode-v12 touch-admc-sync-pill browser-shell-to-touch-vnode-v13 touch-browser-a11y-audit touch-bridge-new touch-bridge-dispatch)
 
   (import result :as res)
   (import os_ui_access :as oua)
@@ -44,7 +23,7 @@
   (import browser.aml_ast :as ast)
   (import browser.aml_vm :as vm)
   (import browser.sec_validate :as sv)
-  (import browser.session :as sess)
+  (import browser.session :as sess) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 
   ;; Structural & capability summary of a lowered AlienTouch VNode tree.
   (struct TouchBridgeSummary (vnodes i64) (buttons i64) (inputs i64) (images i64) (max-depth i64) (zero-ambient bool))
@@ -72,7 +51,7 @@
   (struct LowerKidsRes (nodes (list tui/VNode)) (next-key i64) (rem i64))
 
   ;; Convert an AML Q4 ComputedStyle into an AlienTouch Style (preserving exact Q4 geometry & padding).
-  (def aml-style-to-touch ((cs ast/ComputedStyle)) -> tui/Style
+  (def- aml-style-to-touch ((cs ast/ComputedStyle)) -> tui/Style
     (let* ((w (ast/computedstyle-w-q4 cs)) (h (ast/computedstyle-h-q4 cs))
            (s1 (if (or (fx>= w 0) (fx>= h 0)) (tui/style-with-size (tui/default-style) w h) (tui/default-style)))
            (s4 (tui/style-with-pad
@@ -196,7 +175,7 @@
     (lower-iter (list nd) styles actn vst lims next-key depth max-d rem nil nil))
 
   ;; Compile a verified AmlDoc with explicit AMLV1 VmState into a native AlienTouch VNode tree.
-  (def aml-doc-to-touch-vnode-with-state ((doc ast/AmlDoc) (vst (? vm/VmState))
+  (def- aml-doc-to-touch-vnode-with-state ((doc ast/AmlDoc) (vst (? vm/VmState))
                                           (limits lim/BrowserLimits)) -> (res/Result tui/VNode str)
     (let* ((l (lim/browser-clamp-limits limits))
            (max-d (lim/browserlimits-max-depth l)) (max-n (lim/browserlimits-max-nodes l)))
@@ -240,21 +219,21 @@
       (and (fx> nt 0) (fx<= nt 1000000) (fx>= aidx -1000000) (fx<= aidx 1000000) (fx= (vs/sec-tab-slot-ok nt aidx) 1))))
 
   ;; Format bounded address bar text for chrome labels.
-  (def- shell-url-text ((url str)) -> str (if (equal url "") "Address: (empty)" (cat "Address: " (chrome-text url 80))))
+  (def- shell-url-text ((url str)) -> str (if (fx= (len url) 0) "Address: (empty)" (cat "Address: " (chrome-text url 80))))
 
   ;; Format Find-in-Page label: when find-idx < 0 emits "(n)", else emits 1-based cursor "(cur/n)".
   (def- shell-find-text ((bs sess/BrowserSession) (query str) (find-idx i64)) -> str
     (cond
-      ((and (fx>= find-idx 0) (equal query "")) "Find: (type query)")
+      ((and (fx>= find-idx 0) (fx= (len query) 0)) "Find: (type query)")
       ((fx> (len query) 256) "Find: query exceeds 256 bytes")
       (t
        (let ((root (sess/browsersession-root-box bs)) (q (chrome-text query 24)))
-         (if (null root) (cat "Find: " q (if (fx< find-idx 0) " (0)" " (0/0)"))
+         (if (null root) (cat (cat "Find: " q) (if (fx< find-idx 0) " (0)" " (0/0)"))
            (let* ((found (rdr/find-in-page root query nil nil 256)) (n (len (rdr/findresult-matches found)))
                   (suf (if (rdr/findresult-truncated found) "+)" ")")))
-             (if (fx< find-idx 0) (cat "Find: " q " (" (str n) suf)
+             (if (fx< find-idx 0) (cat (cat (cat (cat "Find: " q) " (") (str n)) suf)
                (let ((cur (if (fx<= n 0) 0 (fx+ (mod (if (fx< find-idx 0) 0 find-idx) n) 1))))
-                 (cat "Find: " q " (" (str cur) "/" (str n) suf)))))))))
+                 (cat (cat (cat (cat (cat (cat "Find: " q) " (") (str cur)) "/") (str n)) suf)))))))))
 
   ;; Explicit heap frame for O(1)-stack shell VNode sentinel normalization on Wasm32.
   (struct SdFrame
@@ -333,27 +312,27 @@
 
   ;; Derive a bounded audio/PDF indicator pill from caller hint or active tab URL.
   (def- v10-media-pill-text ((url str) (media-pill str)) -> str
-    (if (not (equal media-pill "")) (cat "Media: " (chrome-text media-pill 48))
+    (if (not (fx= (len media-pill) 0)) (cat "Media: " (chrome-text media-pill 48))
       (let ((n (len url)))
         (cond
-          ((and (fx>= n 4) (equal (sub url (fx- n 4) n) ".pdf")) "Media: PDF viewer ready")
-          ((and (fx>= n 4) (equal (sub url (fx- n 4) n) ".wav")) "Media: Pure-Alien WAV audio")
+          ((and (fx>= n 4) (se? (sub url (fx- n 4) n) ".pdf")) "Media: PDF viewer ready")
+          ((and (fx>= n 4) (se? (sub url (fx- n 4) n) ".wav")) "Media: Pure-Alien WAV audio")
           (t "Media: Standby (PDF / WAV ready)")))))
 
   ;; Classify transport security label truthfully from the tab URL scheme (never claims TLS on plain http://).
   (def touch-v10-transport-label ((url str)) -> str
     (let ((lo (bytes-ascii-downcase url)))
       (cond
-        ((and (fx>= (len lo) 8) (equal (sub lo 0 8) "https://")) "HTTPS")
-        ((and (fx>= (len lo) 7) (equal (sub lo 0 7) "http://")) "Not Secure (HTTP)")
-        ((or (and (fx>= (len lo) 6) (equal (sub lo 0 6) "aml://"))
-             (and (fx>= (len lo) 6) (equal (sub lo 0 6) "about:"))) "Local Sandbox")
+        ((and (fx>= (len lo) 8) (se? (sub lo 0 8) "https://")) "HTTPS")
+        ((and (fx>= (len lo) 7) (se? (sub lo 0 7) "http://")) "Not Secure (HTTP)")
+        ((or (and (fx>= (len lo) 6) (se? (sub lo 0 6) "aml://"))
+             (and (fx>= (len lo) 6) (se? (sub lo 0 6) "about:"))) "Local Sandbox")
         (t "No Transport"))))
 
   ;; Format the AlienOS Shield badge truthfully from surface confinement and active URL scheme.
   (def- v10-shield-text ((confined bool) (url str) (reader-active bool)) -> str
     (if (not confined) "AlienOS Shield: confined surface unavailable"
-      (let ((base (cat "AlienOS Shield: AOSN1+AOSD1 Confined | " (touch-v10-transport-label url) " | 0 WebView")))
+      (let ((base (cat (cat "AlienOS Shield: AOSN1+AOSD1 Confined | " (touch-v10-transport-label url)) " | 0 WebView")))
         (if reader-active (cat base " | Reader") base))))
 
   ;; Build a chrome label with canonical AlienTouch a11y role, label, test-id, and optional traits.
@@ -405,7 +384,7 @@
                            (shell-label 100003 dark (shell-url-text url)) (shell-label 100004 dark shield)))
                (chrome (if v10 (append head (list (shell-label 100006 dark (if ok (v10-media-pill-text url media-pill) "Media: unavailable")))) head))
                (content (shell-content tab (if ok (shell-document tab) (shell-label 100007 dark "Tab unavailable"))))
-               (tail (if (or (equal find-query "") (not ok)) (list content)
+               (tail (if (or (fx= (len find-query) 0) (not ok)) (list content)
                        (list (shell-label 100005 dark (shell-find-text bs find-query -1)) content))))
           (shell-admit-or-fallback (p/AM-PROFILE-LEGACY-V1) gap dark tab chrome (shell-root gap dark (append chrome tail)))))))
 
@@ -434,17 +413,17 @@
 
   ;; Summarize a commit-trailer-framed ADML v1 bookmark WAL, failing closed on corruption or truncation.
   (def touch-wal-bookmarks-summary ((wal-bytes str)) -> str
-    (if (equal wal-bytes "") "Bookmarks: 0 (ADML v1 WAL empty)"
+    (if (fx= (len wal-bytes) 0) "Bookmarks: 0 (ADML v1 WAL empty)"
       (match (wal/browser-wal-decode wal-bytes (wal-bm-salt))
         ((res/Ok st) (let ((nb (len (wal/browserwalstate-bookmarks st))))
-                       (cat "Bookmarks: " (str nb) " (ADML v1 WAL LSN " (str nb) ")")))
-        ((res/Err e) (cat "Bookmarks: WAL err (" (chrome-text e 40) ")")))))
+                       (cat (cat (cat (cat "Bookmarks: " (str nb)) " (ADML v1 WAL LSN ") (str nb)) ")")))
+        ((res/Err e) (cat (cat "Bookmarks: WAL err (" (chrome-text e 40)) ")")))))
 
   ;; Case-insensitive ASCII prefix match helper for Omnibox instant bookmark/history filtering.
   (def- omnibox-filter-loop ((xs (list str)) (plo str) (rem i64) (acc (list str))) -> (list str)
     (if (or (null xs) (fx<= rem 0)) (reverse acc)
       (let* ((x (car xs)) (tlo (bytes-ascii-downcase x)) (pn (len plo)))
-        (if (or (equal plo "") (and (fx<= pn (len tlo)) (equal (sub tlo 0 pn) plo)))
+        (if (or (fx= (len plo) 0) (and (fx<= pn (len tlo)) (equal (sub tlo 0 pn) plo)))
           (omnibox-filter-loop (cdr xs) plo (fx- rem 1) (cons x acc))
           (omnibox-filter-loop (cdr xs) plo rem acc)))))
 
@@ -453,20 +432,20 @@
     (if (fx> (len s) cap) (sub s 0 cap) s))
 
   ;; Instant Omnibox prefix filter over bookmark/history strings (matches up to 32 entries).
-  (def touch-omnibox-filter ((entries (list str)) (prefix str)) -> (list str)
+  (def- touch-omnibox-filter ((entries (list str)) (prefix str)) -> (list str)
     (omnibox-filter-loop entries (bytes-ascii-downcase (prefix-cap prefix 64)) 32 nil))
 
   ;; Filter decoded WAL bookmark pairs directly by case-insensitive ASCII URL prefix.
   (def- wal-filter-pairs ((ps (list (pair str str))) (plo str) (rem i64) (acc (list str))) -> (list str)
     (if (or (null ps) (fx<= rem 0)) (reverse acc)
       (let* ((u (car (car ps))) (tlo (bytes-ascii-downcase u)) (pn (len plo)))
-        (if (or (equal plo "") (and (fx<= pn (len tlo)) (equal (sub tlo 0 pn) plo)))
+        (if (or (fx= (len plo) 0) (and (fx<= pn (len tlo)) (equal (sub tlo 0 pn) plo)))
           (wal-filter-pairs (cdr ps) plo (fx- rem 1) (cons u acc))
           (wal-filter-pairs (cdr ps) plo rem acc)))))
 
   ;; Decode ADML v1 bookmark WAL via browser.storage_wal and filter bookmark URLs by prefix.
   (def touch-wal-bookmarks-filter ((wal-bytes str) (prefix str)) -> (list str)
-    (if (equal wal-bytes "") nil
+    (if (fx= (len wal-bytes) 0) nil
       (match (wal/browser-wal-decode wal-bytes (wal-bm-salt))
         ((res/Ok st) (wal-filter-pairs (wal/browserwalstate-bookmarks st)
                        (bytes-ascii-downcase (prefix-cap prefix 64)) 32 nil))
@@ -501,7 +480,7 @@
                              (shell-label-a11y 100006 dark rtl pill "text" pill "ab-v11-media" 0)))
                (content (shell-content tab (if confined (shell-document tab)
                                              (shell-label-a11y 100007 dark rtl "Tab unavailable" "text" "Tab unavailable" "ab-v11-body" 0))))
-               (tail (if (or (equal find-query "") (not confined))
+               (tail (if (or (fx= (len find-query) 0) (not confined))
                        (list content)
                        (let ((ft (shell-find-text bs find-query -1)))
                          (list (shell-label-a11y 100005 dark rtl ft "text" ft "ab-v11-find" 0) content)))))
@@ -509,10 +488,10 @@
 
   ;; Format Omnibox instant filter summary from ADML v1 WAL bookmarks and prefix query.
   (def- shell-omnibox-summary ((wal-bytes str) (query str)) -> str
-    (if (equal query "") "Omnibox: ready (Search bookmarks/history)"
+    (if (fx= (len query) 0) "Omnibox: ready (Search bookmarks/history)"
       (let ((hits (touch-wal-bookmarks-filter wal-bytes query)))
         (if (null hits) (cat "Omnibox: 0 matches for " (chrome-text query 24))
-          (cat "Omnibox: " (str (len hits)) " match(es) -> " (chrome-text (car hits) 40))))))
+          (cat (cat (cat "Omnibox: " (str (len hits))) " match(es) -> ") (chrome-text (car hits) 40))))))
 
   ;; V12 Wave 17E AlienTouch bridge projection: canonical iOS/Android a11y roles ("header", "button",
   ;; "text"), prefers-color-scheme Dark/Light toggle, Find-in-Page bar (toggle + counter + Next/Close),
@@ -570,8 +549,8 @@
           (wb (if (fx< sync-wire-bytes 0) 0 sync-wire-bytes)))
       (cond
         ((fx= p 0) "ADMC v1 Sync: Standby (0 B / 256 KiB)")
-        (converged (cat "ADMC v1 Sync: Converged (" (str p) " pass, " (str wb) " B)"))
-        (t (cat "ADMC v1 Sync: Pending (" (str p) " pass, " (str wb) " B)")))))
+        (converged (cat (cat (cat (cat "ADMC v1 Sync: Converged (" (str p)) " pass, ") (str wb)) " B)"))
+        (t (cat (cat (cat (cat "ADMC v1 Sync: Pending (" (str p)) " pass, ") (str wb)) " B)")))))
 
   ;; Build an accessible 44pt+ multi-line text field with canonical role="textbox", max-lines, and test-id.
   (def- shell-textarea-a11y ((key i64) (fid i64) (dark bool) (rtl bool) (val str) (lbl str)
@@ -589,7 +568,7 @@
 
   ;; Format bounded quick-note preview text for V13 Wave 19E chrome.
   (def- shell-note-preview ((note-text str)) -> str
-    (if (equal note-text "") "Quick Note: (empty)" (cat "Quick Note: " (chrome-text note-text 96))))
+    (if (fx= (len note-text) 0) "Quick Note: (empty)" (cat "Quick Note: " (chrome-text note-text 96))))
 
   ;; V13 Wave 19E AlienTouch bridge projection: preserves all V12 controls and adds a multi-line
   ;; quick-note textarea + preview field and ADMC v1 sync status pill with distinct `ab-v13-*` test IDs.
@@ -610,7 +589,7 @@
                (reader-on (and reader-mode (sh/browsertab-reader-mode tab)))
                (url-txt (shell-url-text url)) (omni-txt (shell-omnibox-summary wal-bytes omnibox-query))
                (wal-txt (touch-wal-bookmarks-summary wal-bytes)) (shield (v10-shield-text confined url reader-on))
-               (sync-txt (if (equal sync-pill "") (touch-admc-sync-pill 0 0 nil) (chrome-text sync-pill 64)))
+               (sync-txt (if (fx= (len sync-pill) 0) (touch-admc-sync-pill 0 0 nil) (chrome-text sync-pill 64)))
                (note-prev (shell-note-preview note-text))
                (pill (if confined (v10-media-pill-text url media-pill) "Media: unavailable"))
                (rows (group-grid-rows (shell-tab-items (sh/browsershell-tabs sh) (sh/browsertab-tab-id tab) dark rtl t 0 nil)
@@ -658,10 +637,10 @@
   ;; Map canonical native AlienTouch role string or VNode view kind to A11yNode role symbol.
   (def- vnode-a11y-role ((kind i64) (rstr str)) -> sym
     (cond
-      ((or (equal rstr "header") (equal rstr "heading")) 'heading)
-      ((equal rstr "button") 'button) ((equal rstr "tab") 'tab) ((equal rstr "textbox") 'textbox)
-      ((equal rstr "switch") 'switch) ((equal rstr "link") 'link) ((equal rstr "searchbox") 'searchbox)
-      ((equal rstr "dialog") 'dialog) ((fx= kind (p/AM-VIEW-BUTTON)) 'button)
+      ((or (se? rstr "header") (se? rstr "heading")) 'heading)
+      ((se? rstr "button") 'button) ((se? rstr "tab") 'tab) ((se? rstr "textbox") 'textbox)
+      ((se? rstr "switch") 'switch) ((se? rstr "link") 'link) ((se? rstr "searchbox") 'searchbox)
+      ((se? rstr "dialog") 'dialog) ((fx= kind (p/AM-VIEW-BUTTON)) 'button)
       ((fx= kind (p/AM-VIEW-TEXT-FIELD)) 'textbox) ((fx= kind (p/AM-VIEW-TOGGLE)) 'switch)
       ((fx= kind (p/AM-VIEW-TEXT)) 'text) (t 'group)))
 
@@ -676,7 +655,7 @@
                       (fx= kind (p/AM-VIEW-TOGGLE)) (not (null (tui/vnode-binds vn)))))
            (st (tui/vnode-style vn)))
       (prim/make-A11yNode (tui/vnode-key vn) (if heading? 'heading role)
-        (if (equal lbl0 "") (vnode-str-prop ps (p/AM-PROP-TEXT)) lbl0)
+        (if (fx= (len lbl0) 0) (vnode-str-prop ps (p/AM-PROP-TEXT)) lbl0)
         inter (or inter heading?) (not (fx= (fxand traits 4) 0)) nil nil nil
         (if heading? 1 0) (vnode-i32-prop pi (p/AM-PROP-Z-INDEX) 0) ord
         (if (fx> (tui/style-w-q4 st) (tui/style-min-w-q4 st)) (tui/style-w-q4 st) (tui/style-min-w-q4 st))
@@ -759,7 +738,7 @@
       (build-bridge-session doc (if (null actn) nil (vm/aml-vm-init-state actn)) limits 0)))
 
   ;; Construct a TouchBridgeSession directly from an active BrowserSession's doc, VmState, and scroll offset.
-  (def touch-bridge-from-session ((bsess sess/BrowserSession)) -> (res/Result TouchBridgeSession str)
+  (def- touch-bridge-from-session ((bsess sess/BrowserSession)) -> (res/Result TouchBridgeSession str)
     (let ((doc (sess/browsersession-doc bsess)))
       (if (null doc) (res/Err "ERR_TOUCH_EMPTY: BrowserSession has no loaded document")
         (build-bridge-session doc (sess/browsersession-vm-state bsess)

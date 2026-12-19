@@ -2,8 +2,7 @@
 ;;; group, in table body, in row and in cell. Select content is parsed in body, as the current standard specifies.
 ;;; Handlers share the signature of html5_body; foster parenting is enabled for one token and cleared by the dispatcher.
 (module html5_table
-  (export in-table-mode in-table-text-mode in-caption-mode in-column-group-mode in-table-body-mode in-row-mode
-    in-cell-mode)
+  (export table-mode)
   (import html5_dom :as d)
   (import html5_tags :as tg)
   (import html5_body :as bd)
@@ -65,7 +64,7 @@
       (else (table-else m))))
 
   ;; The in table insertion mode (13.2.6.4.9).
-  (def in-table-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64)
+  (def- in-table-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64)
                       (b i64)) -> !i64-vec
     (cond
       ((or (fx= k (d/tt chars)) (fx= k (d/tt nul)))
@@ -94,7 +93,7 @@
         (flush-pieces (d/insert-chars m src a b) nx))))
 
   ;; The in table text insertion mode (13.2.6.4.10): pending text is foster-parented when it holds non-whitespace.
-  (def in-table-text-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64)
+  (def- in-table-text-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64)
                            (b i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt nul)) m)
@@ -121,7 +120,7 @@
           (if redo? (d/set-redo m2) m2)))))
 
   ;; The in caption insertion mode (13.2.6.4.11).
-  (def in-caption-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64)
+  (def- in-caption-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64)
                         (b i64)) -> !i64-vec
     (cond
       ((and (fx= k (d/tt end)) (fx= t0 (tg/tag caption))) (close-caption m nil))
@@ -142,7 +141,7 @@
     (d/set-reg (d/pop-open m) mode (d/md in-table)))
 
   ;; The in column group insertion mode (13.2.6.4.12).
-  (def in-column-group-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64)
+  (def- in-column-group-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64)
                              (a i64) (b i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt chars))
@@ -183,7 +182,7 @@
         (d/set-redo (d/set-reg (d/pop-open (clear-tbody m1)) mode (d/md in-table))))))
 
   ;; The in table body insertion mode (13.2.6.4.13).
-  (def in-table-body-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64)
+  (def- in-table-body-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64)
                            (b i64)) -> !i64-vec
     (cond
       ((and (fx= k (d/tt start)) (fx= t0 (tg/tag tr))) (d/set-reg (bd/ins (clear-tbody m) s strs t0) mode (d/md in-row)))
@@ -206,7 +205,7 @@
           (if redo? (d/set-redo m2) m2)))))
 
   ;; The in row insertion mode (13.2.6.4.14).
-  (def in-row-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64) (b i64))
+  (def- in-row-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64) (b i64))
     -> !i64-vec
     (cond
       ((and (fx= k (d/tt start)) (or (fx= t0 (tg/tag th)) (fx= t0 (tg/tag td))))
@@ -234,7 +233,7 @@
         (if (or (d/is-tag? m1 cur (tg/tag td)) (d/is-tag? m1 cur (tg/tag th))) m1 (pop-cell m1)))))
 
   ;; The in cell insertion mode (13.2.6.4.15).
-  (def in-cell-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64) (b i64))
+  (def- in-cell-mode ((m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64) (b i64))
     -> !i64-vec
     (cond
       ((and (fx= k (d/tt end)) (or (fx= t0 (tg/tag td)) (fx= t0 (tg/tag th))))
@@ -249,4 +248,15 @@
       ((and (fx= k (d/tt end)) (tg/tag-case t0 ((table tbody tfoot thead tr) t) (else nil)))
        (let* (((m1 !i64-vec) (in-table-scope m t0)))
          (if (fx= (d/reg m1 res) 0) m1 (d/set-redo (close-cell m1)))))
-      (t (d/set-use m (d/md in-body))))))
+      (t (d/set-use m (d/md in-body)))))
+  ;; Single exported table-mode dispatcher (keeps all 7 handlers private def- with zero per-mode ABI checks).
+  (def table-mode ((mode i64) (m !i64-vec) (s str) (strs (pvec str)) (k i64) (t0 i64) (src i64) (a i64) (b i64)) -> !i64-vec
+    (case mode
+      ((8) (in-table-mode m s strs k t0 src a b))
+      ((9) (in-table-text-mode m s strs k t0 src a b))
+      ((10) (in-caption-mode m s strs k t0 src a b))
+      ((11) (in-column-group-mode m s strs k t0 src a b))
+      ((12) (in-table-body-mode m s strs k t0 src a b))
+      ((13) (in-row-mode m s strs k t0 src a b))
+      ((14) (in-cell-mode m s strs k t0 src a b))
+      (else m))))
