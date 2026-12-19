@@ -1692,25 +1692,16 @@
       ((fx= w30 0) sa-raw)
       ((or (eq op 'bl) (eq op 'blr))
        (let* ((keep (fxxor w30 1073741823))
-              (is-ind (or (eq op 'blr) (equal (xav-i1 ins) "rt_call_clo")
-                          (equal (xav-i1 ins) "rt_b_funcall") (equal (xav-i1 ins) "rt_b_apply")))
-              (ind-hi (and is-ind (fx= (fxand csa 2199023255552) 0)))
+              (is-ind (or (eq op 'blr) (equal (xav-i1 ins) "rt_call_clo") (equal (xav-i1 ins) "rt_b_funcall")
+                          (equal (xav-i1 ins) "rt_b_apply") (equal (xav-i1 ins) "rt_tail_guard")
+                          (xav-a64-sa-hof-rt-p (xav-i1 ins))))
               (g8 (fxand csa 255))
-              (x0-hi (not (fx= (fxand csa 8796093022208) 0)))
-              (x1-hi (not (fx= (fxand csa 4398046511104) 0)))
-              (hi-m (fxor (if x0-hi 1 0) (if x1-hi 2 0)))
-              (lo
-                (fxor (fxand sa-raw keep)
-                  (cond
-                    (ind-hi 0)
-                    (is-ind g8)
-                    (t (fxand g8 (fxxor hi-m 255))))))
-              (hi
-                (fxor (fxand (fxshr sa-raw 30) keep)
-                  (cond
-                    (ind-hi g8)
-                    (is-ind 0)
-                    (t hi-m)))))
+              (hi-m (if is-ind
+                      (if (and (not (fx= (fxand g8 1) 0)) (fx= (fxand csa 2199023255552) 0)) 1 0)
+                      (fxor (if (not (fx= (fxand csa 8796093022208) 0)) 1 0)
+                            (if (not (fx= (fxand csa 4398046511104) 0)) 2 0))))
+              (lo (fxor (fxand sa-raw keep) (fxand g8 (fxxor hi-m 255))))
+              (hi (fxor (fxand (fxshr sa-raw 30) keep) hi-m)))
          (fxor lo (fxshl hi 30))))
       ((or (eq op 'adr-lbl) (eq op 'adr-lbl-add))
        (let* ((keep (fxxor w30 1073741823))
@@ -2042,7 +2033,7 @@
                                     ((fx= (fxand wmask 2147483647) 0) (values (at st 11) (at st 12) (at st 22)))
                                     (pure-alu (values (fxand (at st 11) keep) (fxand (at st 12) keep) (fxand (at st 22) keep)))
                                     (t (xav-a64-step-clo ins st wmask nconsts1)))
-                                  (let ((csa (if is-call (xav-a64-call-sa-pack ins st ctx) 0)))
+                                  (let ((csa (if is-call (xav-a64-call-sa-pack ins st ctx idx) 0)))
                                     (bind (neslots ntcf)
                                       (if (and nonst-gpr (fx= nsp (at st 0)))
                                         (values (at st 23) (at st 24))
@@ -2058,10 +2049,11 @@
                                                (nconsts
                                                  (let ((nc1 (if (and (not nonst-gpr) (or (has nconsts1 4000) (has nconsts1 7000)))
                                                               (xav-a64-consts-slot-inval nconsts1 ins st) nconsts1)))
-                                                   (case op
-                                                     ((bl csel cset stur-x str-x stp-off ldur-x ldr-x ldp-off adr-lbl-add)
-                                                      (xav-a64-step-consts-extra op ins st ctx csa nc1 idx))
-                                                     (else nc1))))
+                                                   (xav-a64-step-xtry-consts op ins st w30 csa
+                                                     (case op
+                                                       ((bl csel cset stur-x str-x stp-off ldur-x ldr-x ldp-off adr-lbl-add)
+                                                        (xav-a64-step-consts-extra op ins st ctx csa nc1 idx))
+                                                       (else nc1)))))
                                                (sa-zero (and (fx= (at st 25) 0) (fx= csa 0) (fx= (at st 28) 0)))
                                                (lw (if (and sa-zero (not pure-alu) (not (eq op 'mov-rr)) (not (eq op 'add-i)))
                                                      (xav-a64-load-width op) 0))

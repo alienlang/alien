@@ -616,8 +616,8 @@
          (ttc (if (fx= tcv 0) ntc (xav-a64-sa-tc-or-unk ntc tcv))))
     (values t0 t1 tfp0 tfp1 tfph ttc)))
 
-;; Apply 5-word per-lane return dependencies `dr` to caller provenance `(p0, p1, afp, atc)`, returning outputs plus 34-bit
-;; `icm` mask of lanes receiving non-zero parameter provenance (`0..7` GPR, bit 33 FP, bit 30 TC).
+;; Apply 5-word per-lane return dependencies `dr` to caller provenance `(p0, p1, afp, atc)`, returning outputs plus
+;; `icm` mask (`0..7` GPR / `30` TC / `33` FP param provenance; bit `34` marks `x0` receiving `gen` bit 10).
 (def- xav-a64-sa-apply-rno-ic ((dr vec) (p0 i64) (p1 i64) (afp i64) (atc i64)
                                (np0 i64) (np1 i64) (nfp0 i64) (nfp1 i64) (nfph i64) ntc)
   -> (values i64 i64 i64 i64 i64 (? (pair xai-int-int-map i64)) i64)
@@ -656,8 +656,9 @@
                            (if (fx= (fxand r7 1023) 0) 0 128)))))))))
          (fm (if (fx= (fxand (fxor d0 (fxor d1 (fxor d2 (fxor d3 (fxor d4 (fxor d5 (fxor d6 (fxor d7 fhi-p)))))))) 1023) 0)
                0 8589934592))
-         (tm (if (fx= (fxand tcv 1023) 0) 0 1073741824)))
-    (values t0 t1 tfp0 tfp1 tfph ttc (fxor gm (fxor fm tm)))))
+         (tm (if (fx= (fxand tcv 1023) 0) 0 1073741824))
+         (gn (if (fx= (fxand r0 1024) 0) 0 17179869184)))
+    (values t0 t1 tfp0 tfp1 tfph ttc (fxor gm (fxor fm (fxor tm gn))))))
 
 ;; Update bit `b` (0..33) of `so[396]` (`clo-oc`-induced provenance: GPRs `0..29`, TC `30`, unk-stack `31`, slot-flag `32`, FP `33`).
 (def- xav-a64-sa-ic-set (so (b i64) (flag bool))
@@ -826,7 +827,7 @@
 ;; Apply call-returned `icm` bits onto post-call `so1[396]` (keeping callee-saved/stack/TC bits `19..33`).
 (def xav-a64-sa-ic-apply-call (so1 (icm i64))
   (let* ((cur (if (null so1) 0 (get-or so1 396 0)))
-         (nv (fxor (fxand cur 17179344896) icm)))
+         (nv (fxor (fxand cur 17179344896) (fxand icm 17179869183))))
     (cond
       ((fx= nv cur) so1)
       ((fx= nv 0) (let ((m (del so1 396))) (if (fx= (map-len m) 0) nil m)))
@@ -849,15 +850,19 @@
             (if (fx>= (vec-len acc) 11) (at acc 10) nil)
             (xav-a64-sa-rno-or (if (fx>= (vec-len acc) 12) (at acc 11) nil) (vec dg0 dg1 df0 df1 dm))))))))
 
-;; Fold `ret` summary outputs (normal return lanes + optional slot-11 `ic-rno` lanes from `sp-off[396]`) into `acc`.
+;; Fold `ret` summary outputs (normal return lanes + optional slot-11 `ic-rno` lanes from `sp-off[396]`, plus `gen`
+;; bit 43 when returning an unpacked `rt_b_xa_try` wrapper vector) into `acc`.
 (def xav-a64-sa-ret-step ((fctx vec) (fn-fl i64) (p0 i64) (p1 i64) (fp0 i64) (fp1 i64) (fph i64)
                           (spm i64) (tcm i64) tc sp-off (x0k i64) (acc vec)) -> vec
-  (let ((acc1a (xav-a64-sa-acc-ret p0 p1 fp0 fp1 fph tc (xav-a64-sa-ret-errk x0k sp-off)
-                 (or (not (fx= (fxand spm 8796093022208) 0)) (xav-a64-tcm-nt5-p tcm 0))
-                 (or (not (fx= (fxand spm 17592186044416) 0)) (xav-a64-tcm-nt5-p tcm 1)) (at fctx 4)
-                 (xav-a64-sa-acc-sh acc (xav-a64-sa-ret-sh-bits p0 p1 tc sp-off (at fctx 4))))))
+  (let* ((x0-nt5 (or (not (fx= (fxand spm 8796093022208) 0)) (xav-a64-tcm-nt5-p tcm 0) (xav-a64-sa-t0-p sp-off 0)))
+         (acc1a (xav-a64-sa-acc-ret p0 p1 fp0 fp1 fph tc (xav-a64-sa-ret-errk x0k sp-off) x0-nt5
+                  (or (not (fx= (fxand spm 17592186044416) 0)) (xav-a64-tcm-nt5-p tcm 1)) (at fctx 4)
+                  (xav-a64-sa-acc-sh acc (xav-a64-sa-ret-sh-bits p0 p1 tc sp-off (at fctx 4)))))
+         (acc1b (if (and x0-nt5 (not (fx= (fxand (at fctx 4) 1) 0)) (not (fx= (fxand p0 1024) 0))
+                         (xav-a64-sa-xtry-p sp-off 0))
+                  (put acc1a 0 (fxor (at acc1a 0) 8796093022208)) acc1a)))
     (if (and (fx= (at fctx 6) 0) (fx= (fxand fn-fl 4) 0) (not (null sp-off)) (has sp-off 396))
-      (xav-a64-sa-acc-ic-ret (get sp-off 396) p0 p1 fp0 fp1 fph tc (at fctx 4) acc1a) acc1a)))
+      (xav-a64-sa-acc-ic-ret (get sp-off 396) p0 p1 fp0 fp1 fph tc (at fctx 4) acc1b) acc1b)))
 
 ;; Set bit 46 (`70368744177664`) on slot-11 `ic-rno` of `res` when `res[8]` bit 52 or `clo-oc` bit 46 is set.
 (def xav-a64-sa-finalize-ic-rno ((res vec) (clo-oc (? vec))) -> vec
@@ -914,8 +919,9 @@
              (atc (if (fx= (fxand in-m 512) 0) 0 (xav-a64-sa-tc-out tc)))
              (sh0 (if (null sp-off) 0 (get-or sp-off 395 0))))
         (bind (mp0 mp1) (xav-a64-sa-mask-p01 p0 p1 am1)
-          (bind (_t0 _t1 _tf0 _tf1 _tfh _ttc icm-w) (xav-a64-sa-apply-rno-ic wdr mp0 mp1 afp atc 0 0 0 0 0 nil)
-            (let* ((sh-hit (and (not (fx= icm-w 0))
+          (bind (_t0 _t1 _tf0 _tf1 _tfh _ttc icm-w0) (xav-a64-sa-apply-rno-ic wdr mp0 mp1 afp atc 0 0 0 0 0 nil)
+            (let* ((icm-w (fxand icm-w0 17179869183))
+                   (sh-hit (and (not (fx= icm-w 0))
                                 (or (not allow-nt0)
                                     (not (fx= (fxand sh0 (fxor (fxand am1 in-m) (if (fx= (fxand in-m 512) 0) 0 1073741824))) 0)))))
                    (acc1 (if sh-hit (put acc 8 (fxor (at acc 8) 4503599627370496)) acc)))
@@ -1020,34 +1026,48 @@
                  (xav-a64-blk-reg-src imap (fx- i 1) 10 256 t) nil))
          (eff-tgt (if (stringp tg-s) tg-s tgt))
          (eff-st (or st-p (equal eff-tgt "rt_call_clo") (equal eff-tgt "rt_b_funcall") (equal eff-tgt "rt_b_apply")))
-         (am (cond
-               (eff-st 255)
-               ((and is-bl (equal tgt "rt_tail_guard")) (xav-env-a-clo-use imap (fx- i 1) 32 10 t))
-               ((and (not is-bl) (fixnump (xav-i1 ins))) (xav-env-a-clo-use imap (fx- i 1) 32 (xav-i1 ins) t))
-               (t 255))))
-    (xav-a64-sa-ind-oc-effect (at fctx 14) eff-st am eff-tgt imap s i p0 p1 fp0 fp1 fph tc sp-sa sp-unk sp-off
-      np0 np1 nfp0 nfp1 nfph ntc acc)))
+         (hm (xav-a64-sa-hof-arg-mask eff-tgt)))
+    (cond
+      ((fx= hm 0) (values np0 np1 nfp0 nfp1 nfph ntc acc 0))
+      ((fx> hm 0)
+       (let* ((sfn (xav-a64-sa-hof-sclo-fn imap i (at fctx 15)))
+              (dr (if (stringp sfn)
+                    (let ((fsv (get-or (at fctx 2) sfn nil)))
+                      (if (vecp fsv) (xav-a64-sa-clo-oc-step nil fsv t) nil))
+                    (at fctx 14))))
+         (if (not (vecp dr))
+           (values np0 np1 nfp0 nfp1 nfph ntc acc 0)
+           (let* ((allow-nt0 (fx= (fxand (at dr 4) 70368744177664) 0))
+                  (am1 (if (and allow-nt0 (not (null sp-off))) (xav-a64-sa-filter-nt0-am 0 hm sp-off 0) hm))
+                  (v (if (fx= am1 0) 0 (fxand (fxshr p0 (if (fx= hm 2) 12 24)) 4095)))
+                  (bp0 (if (fx= v 0) 0 (fxor v (fxor (fxshl v 12) (fxor (fxshl v 24) (fxor (fxshl v 36) (fxshl v 48)))))))
+                  (bp1 (if (fx= v 0) 0 (fxor v (fxor (fxshl v 12) (fxshl v 24)))))
+                  (in-m (xav-a64-sa-rno-in-mask dr))
+                  (sh0 (if (null sp-off) 0 (get-or sp-off 395 0)))
+                  (sh-hit (and (not (fx= am1 0)) (not (fx= (fxand in-m 255) 0)) (not (fx= (fxand sh0 hm) 0))))
+                  (acc1 (if sh-hit (put acc 8 (fxor (at acc 8) 4503599627370496)) acc)))
+             (bind (t0 _t1 _tf0 _tf1 _tfh _ttc icm) (xav-a64-sa-apply-rno-ic dr bp0 bp1 0 0 0 0 0 0 0 nil)
+               (values (fxor np0 (fxand t0 4095)) np1 nfp0 nfp1 nfph ntc acc1 (fxand icm 17179869185)))))))
+      (t
+       (let ((am (cond
+                   (eff-st 255)
+                   ((and is-bl (equal tgt "rt_tail_guard")) (xav-env-a-clo-use imap (fx- i 1) 32 10 t))
+                   ((and (not is-bl) (fixnump (xav-i1 ins))) (xav-env-a-clo-use imap (fx- i 1) 32 (xav-i1 ins) t))
+                   (t 255))))
+         (xav-a64-sa-ind-oc-effect (at fctx 14) eff-st am eff-tgt imap s i p0 p1 fp0 fp1 fph tc sp-sa sp-unk sp-off
+           np0 np1 nfp0 nfp1 nfph ntc acc))))))
 
 ;; Fold an updated address-taken function summary `nv` into module-wide per-lane indirect `clo-oc` (folding `tag0-oc`
-;; return contracts in slot 10 and `clo-oc`-induced wrapper return contracts in slot 11, while keeping `ldur-x +6`/`+3`
-;; bit 51 on `clo-gen`).
+;; return contracts in slot 10, marking load-cleansing bit 51 as `allow-str = false` via bit 46, and slot-11 wrappers).
 (def xav-a64-sa-clo-oc-step ((coc (? vec)) (nv vec) (is-at bool)) -> (? vec)
   (if (not is-at)
     coc
-    (let* ((oc-r (if (and (fx>= (vec-len nv) 11) (vecp (at nv 10))
-                          (fx= (fxand (at nv 8) 2251799813685248) 0))
-                   (at nv 10) nil))
+    (let* ((oc-r0 (if (and (fx>= (vec-len nv) 11) (vecp (at nv 10))) (at nv 10) nil))
+           (oc-r (if (and (vecp oc-r0) (not (fx= (fxand (at nv 8) 2251799813685248) 0)))
+                   (vec (at oc-r0 0) (at oc-r0 1) (at oc-r0 2) (at oc-r0 3) (fxor (at oc-r0 4) 70368744177664))
+                   oc-r0))
            (ic-r (if (and (fx>= (vec-len nv) 12) (vecp (at nv 11))) (at nv 11) nil)))
       (xav-a64-sa-rno-or coc (xav-a64-sa-rno-or oc-r ic-r)))))
-
-;; Additional indirect-call `clo-gen` bits for load-cleansing (`oc` bit 51) functions whose `oc` params reach a return.
-(def xav-a64-sa-oc-ld-ataken-gen ((nv vec)) -> i64
-  (let* ((oc (if (fx>= (vec-len nv) 9) (at nv 8) 0))
-         (oc-ret (fxand (fxshr oc 30) 1023)))
-    (if (or (fx= oc-ret 0) (fx= (fxand oc 2251799813685248) 0))
-      0
-      (fxor 255 (fxor (if (fx= (fxand oc 562949953421312) 0) 0 (fxshl 4294902015 8))
-                  (if (fx= (fxand oc 1125899906842624) 0) 0 1099511627776))))))
 
 ;; Filter out clean unshifted `xstr_* + 2` registers (`xav-a64-sa-str-base-mark-p`) from 8-bit `sa8` when `allow-str`.
 (def- xav-a64-sa-filter-str-gpr ((k i64) (sa8 i64) (consts xai-int-int-map) (acc i64)) -> i64
@@ -1083,44 +1103,55 @@
            (fin (if (fx= (at st 28) 0) 0 256))
            (tcin (if (xav-a64-tcf-has-sa-p (at st 24)) 512 0))
            (consts (at st 13))
-           (in10 (if (null tgt)
-                   (let ((sa8f (if (and allow-str (not (fx= sa8-0 0)))
-                                 (xav-a64-sa-filter-str-gpr 0 sa8-0 consts 0) sa8-0)))
-                     (fxor sa8f (fxor fin tcin)))
-                   (let* ((is-cc (equal tgt "rt_call_clo"))
-                          (is-fc (equal tgt "rt_b_funcall"))
-                          (creg (if is-cc 1 0))
-                          (areg (if is-cc 2 1))
-                          (skip (if is-cc 0 1))
-                          (has-k (and (or is-cc is-fc) (has consts creg) (fx>= (get consts creg) skip)))
-                          (narg (if has-k (fx- (get consts creg) skip) -1)))
-                     (cond
-                       ((and has-k (fx= narg 0)) (fxor fin tcin))
-                       ((and has-k (fx<= narg 32) (has (at st 15) areg))
-                        (let ((gm (xav-a64-sa-ind-staged-mask (at st 23) consts (at st 1) (at st 3)
-                                    (get (at st 15) areg) skip 0 narg allow-str 0)))
-                          (fxor gm (fxor fin tcin))))
-                       (t
-                        (let* ((fpo (at st 3))
-                               (fr-ok (at st 1))
-                               (es-sa (map-fold (lambda ((a bool) (k i64) (v i64)) -> bool
-                                                  (if (or a (fx= (fxand v 18) 0))
-                                                    a
-                                                    (let ((xo (fx- k fpo)))
-                                                      (not (and allow-str fr-ok (fx< xo 0) (fx>= xo -1000)
-                                                                (xav-a64-sa-str-base-mark-p (get-or consts (fx+ 4000 xo) 0)))))))
-                                        nil (at st 23)))
-                               (sa8f (if (and allow-str (not (fx= sa8-0 0)))
-                                       (xav-a64-sa-filter-str-gpr 0 sa8-0 consts 0) sa8-0))
-                               (gin (if (or (not (fx= sa8f 0)) es-sa) 255 0))
-                               (tin (if (or (not (fx= tcin 0)) es-sa) 512 0)))
-                          (fxor gin (fxor fin tin)))))))))
+           (hm (xav-a64-sa-hof-arg-mask tgt))
+           (in10 (cond
+                   ((null tgt)
+                    (let ((sa8f (if (and allow-str (not (fx= sa8-0 0)))
+                                  (xav-a64-sa-filter-str-gpr 0 sa8-0 consts 0) sa8-0)))
+                      (fxor sa8f (fxor fin tcin))))
+                   ((fx> hm 0)
+                    (let* ((sa8-h (fxand sa8-0 hm))
+                           (sa8f (if (and allow-str (not (fx= sa8-h 0)))
+                                   (xav-a64-sa-filter-str-gpr 0 sa8-h consts 0) sa8-h)))
+                      (if (not (fx= sa8f 0)) 255 0)))
+                   (t
+                    (let* ((is-cc (equal tgt "rt_call_clo"))
+                           (is-fc (equal tgt "rt_b_funcall"))
+                           (creg (if is-cc 1 0))
+                           (areg (if is-cc 2 1))
+                           (skip (if is-cc 0 1))
+                           (has-k (and (or is-cc is-fc) (has consts creg) (fx>= (get consts creg) skip)))
+                           (narg (if has-k (fx- (get consts creg) skip) -1)))
+                      (cond
+                        ((and has-k (fx= narg 0)) (fxor fin tcin))
+                        ((and has-k (fx<= narg 32) (has (at st 15) areg))
+                         (let ((gm (xav-a64-sa-ind-staged-mask (at st 23) consts (at st 1) (at st 3)
+                                     (get (at st 15) areg) skip 0 narg allow-str 0)))
+                           (fxor gm (fxor fin tcin))))
+                        (t
+                         (let* ((fpo (at st 3))
+                                (fr-ok (at st 1))
+                                (es-sa (map-fold (lambda ((a bool) (k i64) (v i64)) -> bool
+                                                   (if (or a (fx= (fxand v 18) 0))
+                                                     a
+                                                     (let ((xo (fx- k fpo)))
+                                                       (not (and allow-str fr-ok (fx< xo 0) (fx>= xo -1000)
+                                                                 (xav-a64-sa-str-base-mark-p (get-or consts (fx+ 4000 xo) 0)))))))
+                                         nil (at st 23)))
+                                (sa8f (if (and allow-str (not (fx= sa8-0 0)))
+                                        (xav-a64-sa-filter-str-gpr 0 sa8-0 consts 0) sa8-0))
+                                (gin (if (or (not (fx= sa8f 0)) es-sa) 255 0))
+                                (tin (if (or (not (fx= tcin 0)) es-sa) 512 0)))
+                           (fxor gin (fxor fin tin))))))))))
       (if (fx= in10 0)
         pack
         (let ((ex (xav-a64-sa-eval-sum (vec 0 (at dr 0) (at dr 1) (at dr 2) (at dr 3) (at dr 4)) in10)))
-          (if (fx= ex 0)
-            pack
-            (fxor pack (fxor ex (if (fx= (fxand ex 255) 0) 0 2199023255552)))))))))
+          (cond
+            ((fx= ex 0) pack)
+            ((fx> hm 0)
+             (if (fx= (fxand ex 1) 0) pack (fxor pack 2199023255553)))
+            (t
+             (fxor pack (fxor ex (if (fx= (fxand ex 255) 0) 0 2199023255552))))))))))
 
 ;; Probe candidate keys `k` in `[k, hi)` in `x29`-slot map `sp-sa` (bounded `w + 7` lookups, strictly O(1) per access).
 (def xav-a64-sa-stk-probe (sp-sa (k i64) (hi i64) (acc i64)) -> i64
@@ -1190,3 +1221,1031 @@
          (xav-a64-sa-staged-loop sp-sa sp-unk (get sp-off areg) skip 0 (fx- k skip) m10 0))
         ((fx= (fxand m10 255) 0) 0)
         (t (xav-a64-sa-stk-all sp-sa sp-unk))))))
+
+;; Check whether any staged argument `j` in `0..narg-1` at `[boff + (skip + j)*8]` carries static-label taint (`eslots`
+;; bit 2) into `cstin` (arg `j < 8` checked against bit `j`, extra arg `j >= 8` against TC bit 9).
+(def- xav-a64-sa-staged-hit-p ((es xai-int-int-map) (boff i64) (skip i64) (j i64) (narg i64) (cstin i64)) -> bool
+  (cond
+    ((fx>= j narg) nil)
+    ((and (if (fx< j 8) (not (fx= (fxand cstin (xav-bit j)) 0)) (not (fx= (fxand cstin 512) 0)))
+          (xav-a64-word-bit-overlap-p es (fx+ boff (fx* (fx+ skip j) 8)) (fx+ boff (fx* (fx+ (fx+ skip j) 1) 8)) 18))
+     t)
+    (t (xav-a64-sa-staged-hit-p es boff skip (fx+ j 1) narg cstin))))
+
+;; Reject a closure dispatcher call (`rt_call_clo`, `rt_b_funcall`, `rt_b_apply`) when arity-scoped `clo-stin != 0` and
+;; any staged argument word matching `clo-stin` (or FP/TC) carries static-label taint.
+(def xav-a64-sa-ind-disp-err ((tgt str) (st vec) (ctx vec) (creg i64) (areg i64) (skip i64) (fn-name str) (idx i64)) -> str
+  (let* ((sa-info (at ctx 9))
+         (cstin0 (at sa-info 4))
+         (clo-cs (if (fx>= (vec-len sa-info) 11) (at sa-info 10) 0))
+         (cs-h (xav-a64-sa-cs-bad-store-word clo-cs st)))
+    (cond
+      ((not (fx= cs-h 0)) (xav-a64-sa-sink-msg cs-h tgt fn-name idx))
+      ((fx= cstin0 0) "")
+      (t
+       (let* ((has-k (and (has (at st 13) creg) (fx>= (get (at st 13) creg) 0)))
+              (k (if has-k (get (at st 13) creg) 8))
+              (narg (fx- k skip))
+              (c0 (cond
+                    ((equal tgt "rt_call_clo") (get-or (at st 13) 0 0))
+                    ((and (has (at st 15) areg) (at st 1))
+                     (let ((xo (fx- (get (at st 15) areg) (at st 3))))
+                       (if (and (fx< xo 0) (fx>= xo -1000)) (get-or (at st 13) (fx+ 4000 xo) 0) 0)))
+                    (t 0)))
+              (sc-ok (xav-a64-sclo-mark-p c0))
+              (ar (if (and (not sc-ok) (not (equal tgt "rt_b_apply")) has-k (fx>= narg 0)) narg -1))
+              (cstin (if sc-ok (fx- -281474976711000 c0) (xav-a64-sa-cstin-for cstin0 (at sa-info 5) ar))))
+         (if (fx= cstin 0)
+           ""
+           (let* ((fsa (if (fx= (at st 28) 0) 0 256))
+                 (tcin (if (xav-a64-tcf-has-sa-p (at st 24)) 512 0))
+                 (hit0 (fxand (fxor fsa tcin) cstin)))
+            (cond
+              ((not (fx= hit0 0)) (xav-a64-sa-sink-msg hit0 tgt fn-name idx))
+              ((or (fx= (fxand cstin 767) 0) (not (has (at st 15) areg))) "")
+              (t
+               (let* ((boff (get (at st 15) areg))
+                      (hit (if (and (not (equal tgt "rt_b_apply")) has-k (fx>= narg 0) (fx<= narg 32))
+                             (xav-a64-sa-staged-hit-p (at st 23) boff skip 0 narg cstin)
+                             (and (fx> narg 0) (not (fx= (fxand cstin 255) 0))
+                                  (xav-a64-word-bit-overlap-p (at st 23) (fx+ boff (fx* skip 8))
+                                    (fx+ boff (fx* (if (fx< k 8) k 8) 8)) 18)))))
+                 (if (not hit)
+                   ""
+                   (cat fn-name "@" (str idx) ": forbidden static code/data label address in staged arguments to "
+                        tgt " (stores through parameter)"))))))))))))
+
+;; Return the direct data-argument GPR mask (`init` register, excluding closure and container args) for higher-order
+;; runtime helpers: `2` (`x1`) for `rt_b_map_fold`, `4` (`x2`) for `rt_b_pfold`/`rt_acr_pfold` (which return their
+;; closure result or `init` on empty containers), `0` for `rt_b_xa_try` (which returns `#(ok r)` / `#(err m)` vector),
+;; or `-1` for any other target.
+(def xav-a64-sa-hof-arg-mask (tgt) -> i64
+  (cond
+    ((equal tgt "rt_b_xa_try") 0)
+    ((equal tgt "rt_b_map_fold") 2)
+    ((or (equal tgt "rt_b_pfold") (equal tgt "rt_acr_pfold")) 4)
+    (t -1)))
+
+;; True when `tgt` is a higher-order runtime helper invoking a user closure (`map_fold`, `pfold`, `acr_pfold`, `xa_try`).
+(def xav-a64-sa-hof-rt-p (tgt) -> bool
+  (fx>= (xav-a64-sa-hof-arg-mask tgt) 0))
+
+;; Scan backward up to `rem` insts from `j >= 0` tracing register `r` (following `mov-rr` and preserving callee-saved
+;; `r >= 19` across calls) for an exact single-unit static closure `(adr-lbl-add r lbl 4)`, returning its function name or nil.
+(def- xav-a64-sa-hof-sclo-loop ((imap vec) (j i64) (r i64) (rem i64) (known map)) -> (? str)
+  (if (or (fx< j 0) (fx<= rem 0) (fx< r 0) (fx>= r 30))
+    nil
+    (let* ((ins (at imap j)) (op (car ins)))
+      (cond
+        ((and (eq op 'adr-lbl-add) (equal (xav-i1 ins) r) (equal (xav-i3 ins) 4)
+              (stringp (xav-i2 ins)) (xav-sclo-lbl-p (xav-i2 ins)) (xav-sclo-same-unit-p (xav-i2 ins)))
+         (let ((hit (xav-list-fold (lambda ((acc list) (fn str)) -> list (if (has known fn) (cons fn acc) acc))
+                      nil (xav-sclo-code-lbls (xav-i2 ins)))))
+           (if (and (pairp hit) (null (cdr hit))) (car hit) nil)))
+        ((and (eq op 'mov-rr) (equal (xav-i1 ins) r) (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 0) (fx< (xav-i2 ins) 30))
+         (xav-a64-sa-hof-sclo-loop imap (fx- j 1) (xav-i2 ins) (fx- rem 1) known))
+        ((or (eq op 'lbl) (eq op 'b) (eq op 'br) (eq op 'ret)) nil)
+        ((or (eq op 'bl) (eq op 'blr))
+         (if (fx>= r 19) (xav-a64-sa-hof-sclo-loop imap (fx- j 1) r (fx- rem 1) known) nil))
+        ((not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit r)) 0)) nil)
+        (t (xav-a64-sa-hof-sclo-loop imap (fx- j 1) r (fx- rem 1) known))))))
+
+;; Return the unique same-unit target function when `imap[idx]` passes an exact static closure record in `x0`, else nil.
+(def xav-a64-sa-hof-sclo-fn (imap (idx i64) (known map)) -> (? str)
+  (if (and (vecp imap) (fx> idx 0) (fx< idx (vec-len imap)))
+    (xav-a64-sa-hof-sclo-loop imap (fx- idx 1) 0 12 known)
+    nil))
+
+;; Add reverse call-graph edges `fn -> caller` for every same-unit static closure record (`nth 8 cfg`) referenced in `cfgs`,
+;; ensuring `xav-a64-sa-wl` re-enqueues HOF callers that specialize on a static closure whenever that closure updates.
+(def xav-a64-cg-add-sclo-callers ((cfgs list) (cfgm map) (callers map)) -> map
+  (if (null cfgs)
+    callers
+    (let* ((c (car cfgs)) (nm (car c)) (cfg (cdr c)))
+      (if (not (and (pairp cfg) (fx>= (xav-list-len cfg) 9)))
+        (xav-a64-cg-add-sclo-callers (cdr cfgs) cfgm callers)
+        (let ((c1 (xav-list-fold
+                    (lambda ((acc map) it) -> map
+                      (if (not (and (stringp it) (xav-sclo-lbl-p it)))
+                        acc
+                        (xav-list-fold
+                          (lambda ((m map) (fn str)) -> map
+                            (if (and (has cfgm fn) (not (equal fn nm)))
+                              (put m fn (cons nm (get-or m fn nil))) m))
+                          acc (xav-sclo-code-lbls it))))
+                    callers (nth 8 cfg))))
+          (xav-a64-cg-add-sclo-callers (cdr cfgs) cfgm c1))))))
+
+;; Build summary vector `sv` for a higher-order runtime helper `tgt`: restricts return taint to lane `x0` + `may-t5`
+;; (specializing to the exact static closure summary when `x0` is an immutable same-unit `xclo_*` record), propagates
+;; `init` (`sv[1] = hm`) for fold helpers on empty containers, and marks bit 43 (`8796093022208`) for `rt_b_xa_try`.
+(def xav-a64-sa-hof-sv (tgt (sums map) (cfgm map) (clo-gen i64) (clo-cs i64) imap (idx i64)) -> vec
+  (let* ((hm (xav-a64-sa-hof-arg-mask tgt))
+         (sfn (if (or (fx= hm 0) (fx= hm 2)) (xav-a64-sa-hof-sclo-fn imap idx cfgm) nil))
+         (fsv (if (stringp sfn) (get-or sums sfn nil) nil))
+         (cg0 (fxand (if (stringp sfn) (if (vecp fsv) (at fsv 0) 0) clo-gen) 2199023255553))
+         (cs0 (if (stringp sfn) (if (and (vecp fsv) (fx>= (vec-len fsv) 10)) (at fsv 9) 0) clo-cs))
+         (g (if (and (fx= hm 0) (fx= cg0 1)) (fxor cg0 8796093022208) cg0)))
+    (vec g (if (fx> hm 0) hm 0) 0 0 0 0 -281474976710657 0 0 cs0)))
+
+;; Compute main-pass `csa` pack for higher-order runtime helper `tgt`: restricts closure taint to lane `x0` + bit 41
+;; (specializing to the exact static closure summary when `x0` is an immutable same-unit `xclo_*` record), propagates
+;; `init` pass-through (`lo` -> `lo`, `hi` -> `hi`, `xtry` -> `xtry`), and marks bit 44 for `rt_b_xa_try` wrapper vectors.
+(def xav-a64-sa-hof-pack ((sa-info vec) (st vec) (ctx vec) tgt (idx i64)) -> i64
+  (let* ((hm (xav-a64-sa-hof-arg-mask tgt))
+         (sums (at sa-info 0))
+         (sfn (if (or (fx= hm 0) (fx= hm 2)) (xav-a64-sa-hof-sclo-fn (at ctx 3) idx (at ctx 2)) nil))
+         (fsv (if (stringp sfn) (get-or sums sfn nil) nil))
+         (clo-gen (fxand (if (stringp sfn) (if (vecp fsv) (at fsv 0) 0) (at sa-info 1)) 2199023255553))
+         (clo-cs
+           (cond
+             ((stringp sfn)
+              (if (and (vecp fsv) (fx>= (vec-len fsv) 10)) (at fsv 9) 0))
+             ((fx>= (vec-len sa-info) 11) (at sa-info 10))
+             (t 0)))
+         (cs0 (fxand (xav-a64-sa-cs-pack-ind clo-cs st clo-gen) 2199023255553)))
+    (if (fx= hm 0)
+      (if (fx= cs0 1) (fxor 1 17592186044416) cs0)
+      (let* ((sa-i (if (stringp sfn)
+                     (let ((fdr (if (vecp fsv) (xav-a64-sa-clo-oc-step nil fsv t) nil)))
+                       (vec nil nil nil nil nil nil nil nil nil nil nil nil fdr))
+                     sa-info))
+             (oc0 (fxand (xav-a64-sa-ind-oc-pack sa-i st tgt cs0) 2199023255553))
+             (sa-raw (at st 25))
+             (init-p (cond
+                       ((not (fx= (fxand sa-raw hm) 0)) 2199023255553)
+                       ((not (fx= (fxand (fxshr sa-raw 30) hm) 0))
+                        (if (not (fx= (fxand (get-or (at st 13) 900 0) hm) 0)) (fxor 1 17592186044416) 1))
+                       (t 0))))
+        (fxor oc0 init-p)))))
+
+;; True when GPR `r` (0..29) is marked in `so[397]` as holding an unpacked `rt_b_xa_try` wrapper vector `#(ok r)`.
+(def xav-a64-sa-xtry-p (so r) -> bool
+  (and (not (null so)) (fixnump r) (fx>= r 0) (fx< r 30)
+       (not (fx= (fxand (get-or so 397 0) (xav-bit r)) 0))))
+
+;; Update bit `b` (0..30: GPRs `0..29`, slot-flag `30`) of `so[397]`.
+(def- xav-a64-sa-xtry-set (so (b i64) (flag bool))
+  (let ((cur (if (null so) 0 (get-or so 397 0))))
+    (cond
+      ((and (not flag) (fx= cur 0)) so)
+      (flag
+       (let ((nv (fxor cur (xav-bit b))))
+         (if (fx= nv cur) so (put (if (null so) (map) so) 397 nv))))
+      (t
+       (let ((nv (fxand cur (fxxor (xav-bit b) 2147483647))))
+         (cond
+           ((fx= nv cur) so)
+           ((fx= nv 0) (let ((m (del so 397))) (if (fx= (map-len m) 0) nil m)))
+           (t (put so 397 nv))))))))
+
+;; Clear register `r` (0..29) bit from `so[397]` inside `xav-a64-spoff-del` (preserving slot-flag bit 30).
+(def xav-a64-sa-xtry-del ((so map) (r i64)) -> map
+  (if (or (fx< r 0) (fx>= r 30) (not (has so 397)))
+    so
+    (let ((xt (fxand (get so 397) (fxxor (xav-bit r) 2147483647))))
+      (if (fx= xt 0) (del so 397) (put so 397 xt)))))
+
+;; Join `397` bitmask and `9000..9999` (`10000+off`) `xtry` frame slots from `a` and `b` into `m`.
+(def xav-a64-sa-xtry-join (a b (m map)) -> map
+  (let ((xt (fxor (if (null a) 0 (get-or a 397 0)) (if (null b) 0 (get-or b 397 0)))))
+    (if (fx= xt 0)
+      m
+      (let* ((m1 (if (or (null a) (fx= (fxand xt 1073741824) 0)) m
+                   (map-fold (lambda ((acc map) (k i64) (v i64)) -> map
+                               (if (and (fx>= k 9000) (fx< k 10000)) (put acc k v) acc)) m a)))
+             (m2 (if (or (null b) (fx= (fxand xt 1073741824) 0)) m1
+                   (map-fold (lambda ((acc map) (k i64) (v i64)) -> map
+                               (if (and (fx>= k 9000) (fx< k 10000)) (put acc k v) acc)) m1 b))))
+        (put m2 397 xt)))))
+
+;; Propagate `so[397]` across any 1-source GPR ALU op writing `d` with non-zero provenance `v`.
+(def xav-a64-sa-xtry-alu1 ((op sym) (d i64) sr (v i64) so-in so-out)
+  (if (or (null so-in) (not (has so-in 397)) (fx< d 0) (fx>= d 30))
+    so-out
+    (xav-a64-sa-xtry-set so-out d (and (not (fx= v 0)) (xav-a64-sa-xtry-p so-in sr)))))
+
+;; Propagate `so[397]` across any 2-source GPR ALU / `csel` op writing `d` from `s1`/`s2` with non-zero provenance `v`.
+(def xav-a64-sa-xtry-alu2 ((op sym) (d i64) s1 s2 (v i64) so-in so-out)
+  (if (or (null so-in) (not (has so-in 397)) (fx< d 0) (fx>= d 30))
+    so-out
+    (xav-a64-sa-xtry-set so-out d
+      (and (not (fx= v 0)) (or (xav-a64-sa-xtry-p so-in s1) (xav-a64-sa-xtry-p so-in s2))))))
+
+;; Record/invalidate spilled `so[397]` wrapper vectors in frame slots `10000+off` (`9000..9999`) across store `ins`.
+(def xav-a64-sa-xtry-store ((op sym) (ins list) (sp-rel i64) so-in so-out)
+  (if (or (null so-in) (not (has so-in 397)))
+    so-out
+    (bind (is-st base lo hi) (xav-a64-store-span ins)
+      (if (not is-st)
+        so-out
+        (let* ((has-x (or (fx= base 29) (and (fx= base 31) (fx<= sp-rel 0)) (has so-in base)))
+               (xlo (cond ((fx= base 29) lo) ((fx= base 31) (fx+ sp-rel lo)) (has-x (fx+ (get so-in base) lo)) (t 0))))
+          (cond
+            ((not (and has-x (fx< xlo 0) (fx>= xlo -1000) (fx= (fxand xlo 7) 0)))
+             so-out)
+            ((or (eq op 'stur-x) (eq op 'str-x))
+             (let ((k (fx+ 10000 xlo)))
+               (cond
+                 ((xav-a64-sa-xtry-p so-in (xav-i1 ins))
+                  (put (xav-a64-sa-xtry-set so-out 30 t) k 1))
+                 ((and (not (null so-out)) (has so-out k)) (del so-out k))
+                 (t so-out))))
+            ((or (eq op 'stp-off) (eq op 'stp-pre))
+             (let* ((k1 (fx+ 10000 xlo))
+                    (k2 (fx+ 10008 xlo))
+                    (s1
+                      (cond
+                        ((xav-a64-sa-xtry-p so-in (xav-i1 ins))
+                         (put (xav-a64-sa-xtry-set so-out 30 t) k1 1))
+                        ((and (not (null so-out)) (has so-out k1))
+                         (del so-out k1))
+                        (t so-out))))
+               (cond
+                 ((fx>= (fx+ xlo 8) 0) s1)
+                 ((xav-a64-sa-xtry-p so-in (xav-i2 ins))
+                  (put (xav-a64-sa-xtry-set s1 30 t) k2 1))
+                 ((and (not (null s1)) (has s1 k2)) (del s1 k2))
+                 (t s1))))
+            (t so-out)))))))
+
+;; Restore `so[397]` bit `d` ONLY on exact frame-slot reload from `10000+off` (heap element loads unpack `r` and clear it).
+(def xav-a64-sa-xtry-load-mem (d rb (off i64) (v i64) (sp-rel i64) so-in so-out)
+  (if (or (null so-in) (not (has so-in 397)) (not (fixnump d)) (fx< d 0) (fx>= d 30) (fx= v 0))
+    so-out
+    (let ((has-x (or (equal rb 29) (and (equal rb 31) (fx<= sp-rel 0)) (and (fixnump rb) (has so-in rb)))))
+      (if (not has-x)
+        so-out
+        (let ((xlo (cond ((equal rb 29) off) ((equal rb 31) (fx+ sp-rel off)) (t (fx+ (get so-in rb) off)))))
+          (if (and (fx< xlo 0) (fx>= xlo -1000) (has so-in (fx+ 10000 xlo)))
+            (xav-a64-sa-xtry-set so-out d t) so-out))))))
+
+;; Update `so[397]` (`xtry`) and `so[398]` (`tag0`) across a call: keep callee-saved bits `19..29`, and set `x0` when `xtry-ret-p`.
+(def xav-a64-sa-xtry-apply-call (so1 (xtry-ret-p bool))
+  (let* ((cur (if (null so1) 0 (get-or so1 397 0)))
+         (nv (fxor (fxand cur 2146959360) (if xtry-ret-p 1 0)))
+         (s1 (cond
+               ((fx= nv cur) so1)
+               ((fx= nv 0) (let ((m (del so1 397))) (if (fx= (map-len m) 0) nil m)))
+               (t (put (if (null so1) (map) so1) 397 nv))))
+         (t0 (if (null s1) 0 (get-or s1 398 0)))
+         (t1 (fxand t0 1073217536)))
+    (cond
+      ((fx= t1 t0) s1)
+      ((fx= t1 0) (let ((m (del s1 398))) (if (fx= (map-len m) 0) nil m)))
+      (t (put s1 398 t1)))))
+
+;; True when GPR `r` (0..29) is statically proven tag-0 (`(r & 7) == 0`, hence `!= 5` and `!= 1`) in `so[398]`.
+(def xav-a64-sa-t0-p (so r) -> bool
+  (and (not (null so)) (fixnump r) (fx>= r 0) (fx< r 30)
+       (not (fx= (fxand (get-or so 398 0) (xav-bit r)) 0))))
+
+;; Set or clear bit `d` (0..29) of `so[398]` (`tag0` GPR bitmask).
+(def xav-a64-sa-t0-set (so (d i64) (flag bool))
+  (if (or (fx< d 0) (fx>= d 30))
+    so
+    (let ((cur (if (null so) 0 (get-or so 398 0))))
+      (cond
+        ((and (not flag) (fx= cur 0)) so)
+        (flag
+         (let ((nv (fxor cur (xav-bit d))))
+           (if (fx= nv cur) so (put (if (null so) (map) so) 398 nv))))
+        (t
+         (let ((nv (fxand cur (fxxor (xav-bit d) 1073741823))))
+           (cond
+             ((fx= nv cur) so)
+             ((fx= nv 0) (let ((m (del so 398))) (if (fx= (map-len m) 0) nil m)))
+             (t (put so 398 nv)))))))))
+
+;; Clear bit `r` (0..29) from `so[398]` (`tag0`) and drop copy-equality alias `so[394]` if it mentions `r`.
+(def xav-a64-sa-t0-del ((so map) (r i64)) -> map
+  (let* ((s1 (if (or (fx< r 0) (fx>= r 30) (not (has so 398)))
+               so
+               (let ((t0 (fxand (get so 398) (fxxor (xav-bit r) 1073741823))))
+                 (if (fx= t0 0) (del so 398) (put so 398 t0))))))
+    (if (and (has s1 394) (let ((p (get s1 394))) (or (fx= r (fxand p 31)) (fx= r (fxshr p 5)))))
+      (del s1 394) s1)))
+
+;; Intersect `so[398]` (`tag0`) across CFG join inside `xav-a64-spoff-join`.
+(def xav-a64-sa-t0-join (a b (m map)) -> map
+  (let ((t0 (fxand (if (null a) 0 (get-or a 398 0)) (if (null b) 0 (get-or b 398 0)))))
+    (if (fx= t0 0) m (put m 398 t0))))
+
+;; Scan backward up to `rem` insts from `j >= s` collecting registers `d` copied from `r` via `(mov-rr d r)` with no
+;; intervening write to `r` or `d`, so `(tst-bm r 0 2)` proves `(d & 7) == 0` for all surviving copies of `r`.
+(def- xav-a64-sa-t0-alias-loop ((imap vec) (s i64) (j i64) (r i64) (rem i64) (wr i64) (acc i64)) -> i64
+  (if (or (fx< j s) (fx<= rem 0))
+    acc
+    (let* ((ins (at imap j)) (op (car ins)) (wm (fxand (xav-a64-gpr-write-mask ins) 1073741823)))
+      (cond
+        ((or (eq op 'lbl) (eq op 'bl) (eq op 'blr) (eq op 'b) (eq op 'br) (eq op 'ret)
+             (not (fx= (fxand wm (xav-bit r)) 0)))
+         acc)
+        ((and (eq op 'mov-rr) (equal (xav-i2 ins) r) (fixnump (xav-i1 ins))
+              (fx>= (xav-i1 ins) 0) (fx< (xav-i1 ins) 30)
+              (fx= (fxand wr (xav-bit (xav-i1 ins))) 0))
+         (xav-a64-sa-t0-alias-loop imap s (fx- j 1) r (fx- rem 1) (fxor wr wm) (fxor acc (xav-bit (xav-i1 ins)))))
+        (t (xav-a64-sa-t0-alias-loop imap s (fx- j 1) r (fx- rem 1) (fxor wr wm) acc))))))
+
+;; Record proven tag-0 (`(r & 7) == 0`) mask in `so[398]` on the Z=1 edge of `(tst-bm r 0 2) (bcond "ne"/"eq" _)`.
+(def xav-a64-sa-mark-t0 ((sv vec) (imap vec) (s i64) (i0 i64) (z-edge bool)) -> vec
+  (if (or (not z-edge) (fx< i0 (fx+ s 1)))
+    sv
+    (let ((p1 (at imap (fx- i0 1))))
+      (if (not (and (eq (car p1) 'tst-bm) (fixnump (xav-i1 p1)) (fx>= (xav-i1 p1) 0) (fx< (xav-i1 p1) 30)
+                    (equal (xav-i2 p1) 0) (equal (xav-i3 p1) 2)))
+        sv
+        (let* ((r (xav-i1 p1))
+               (tm (xav-a64-sa-t0-alias-loop imap s (fx- i0 2) r 8 0 (xav-bit r)))
+               (so (at sv 15))
+               (cur (if (null so) 0 (get-or so 398 0)))
+               (nv (fxor cur tm)))
+          (if (fx= nv cur) sv (put sv 15 (put (if (null so) (map) so) 398 nv))))))))
+
+;; Advance `so[398]` (`tag0`) and 1-entry copy-equality alias `so[394]` (`(sr << 5) | d`) across 1-source GPR ALU op `ins`.
+(def xav-a64-sa-t0-alu1 ((op sym) (ins list) (d i64) sr so-in so-out)
+  (let* ((ok (case op
+               ((ubfm and-bm) (and (equal (xav-i3 ins) 61) (equal (xav-i4 ins) 60)))
+               ((mov-rr) (xav-a64-sa-t0-p so-in sr))
+               ((add-i sub-i adds-i subs-i)
+                (and (xav-a64-sa-t0-p so-in sr) (fixnump (xav-i3 ins)) (fx= (fxand (xav-i3 ins) 7) 0)))
+               ((add-i12 sub-i12) (xav-a64-sa-t0-p so-in sr))
+               (else nil)))
+         (s1 (xav-a64-sa-t0-set so-out d ok)))
+    (if (and (eq op 'mov-rr) (fixnump sr) (fx>= sr 0) (fx< sr 30) (fx>= d 0) (fx< d 30) (not (fx= d sr)))
+      (put (if (null s1) (map) s1) 394 (fxor (fxshl sr 5) d))
+      s1)))
+
+;; Clear provenance and set `nt5` on register `r` (and its exact copy alias in `so[394]`, if any) when `r == k < 4096`.
+(def xav-a64-sa-clear-reg-alias ((st vec) (r i64)) -> vec
+  (let* ((so (at st 15))
+         (al (if (and (not (null so)) (has so 394))
+               (let* ((p (get so 394)) (a (fxand p 31)) (b (fxshr p 5)))
+                 (cond ((fx= r a) b) ((fx= r b) a) (t -1)))
+               -1))
+         (s1 (if (and (fx= (xav-a64-p-get r (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5)) 0)
+                      (xav-a64-tcm-nt5-p (at st 10) r))
+               st
+               (bind (q0 q1 q2 q3 q4 q5) (xav-a64-p-set r 0 (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5))
+                 (vec q0 q1 q2 q3 q4 q5 (at st 6) (at st 7) (at st 8) (at st 9) (xav-a64-tcm-set-nt5 (at st 10) r t)
+                   (at st 11) (at st 12) (at st 13) (at st 14) (at st 15) (at st 16))))))
+    (if (or (fx< al 0)
+            (and (fx= (xav-a64-p-get al (at s1 0) (at s1 1) (at s1 2) (at s1 3) (at s1 4) (at s1 5)) 0)
+                 (xav-a64-tcm-nt5-p (at s1 10) al)))
+      s1
+      (bind (q0 q1 q2 q3 q4 q5) (xav-a64-p-set al 0 (at s1 0) (at s1 1) (at s1 2) (at s1 3) (at s1 4) (at s1 5))
+        (vec q0 q1 q2 q3 q4 q5 (at s1 6) (at s1 7) (at s1 8) (at s1 9) (xav-a64-tcm-set-nt5 (at s1 10) al t)
+          (at s1 11) (at s1 12) (at s1 13) (at s1 14) (at s1 15) (at s1 16))))))
+
+;; Advance `so[398]` (`tag0`) across 2-source GPR ALU / `csel` op writing `d` from `s1`/`s2`.
+(def xav-a64-sa-t0-alu2 ((op sym) (d i64) s1 s2 so-in so-out)
+  (let ((ok (and (case op ((add-r sub-r adds-r subs-r csel) t) (else nil))
+                 (or (equal s1 31) (xav-a64-sa-t0-p so-in s1))
+                 (or (equal s2 31) (xav-a64-sa-t0-p so-in s2)))))
+    (xav-a64-sa-t0-set so-out d ok)))
+
+;; Advance main-pass `consts[900]` (30-bit GPR bitmask of unpacked `rt_b_xa_try` wrapper vectors) across one instruction.
+(def xav-a64-step-xtry-consts ((op sym) (ins list) (st vec) (w30 i64) (csa i64) (nc xai-int-int-map)) -> xai-int-int-map
+  (if (and (fx= w30 0) (fx= (fxand csa 17592186044416) 0))
+    nc
+    (let ((xm0 (get-or (at st 13) 900 0)))
+      (if (and (fx= xm0 0) (fx= (fxand csa 17592186044416) 0)
+               (or (fx= (map-len (at st 23)) 0)
+                   (not (or (eq op 'ldur-x) (eq op 'ldr-x) (eq op 'ldp-off) (eq op 'ldp-post)))))
+        nc
+        (let* ((xm1 (fxand xm0 (fxxor w30 1073741823)))
+               (xm2
+                 (case op
+                   ((bl blr) (fxor (fxand xm0 1073217536) (if (fx= (fxand csa 17592186044416) 0) 0 1)))
+                   ((ldur-x ldr-x)
+                    (let ((d (xav-i1 ins)))
+                      (if (and (fixnump d) (fx>= d 0) (fx< d 30) (fx> (map-len (at st 23)) 0))
+                        (bind (is-stk boff) (xav-a64-stk-base-off (xav-i2 ins) st)
+                          (if (and is-stk
+                                   (let ((lo (fx+ boff (xav-i3 ins))))
+                                     (xav-a64-word-bit-overlap-p (at st 23) lo (fx+ lo 8) 32)))
+                            (fxor xm1 (xav-bit d)) xm1))
+                        xm1)))
+                   ((ldp-off ldp-post)
+                    (if (fx= (map-len (at st 23)) 0)
+                      xm1
+                      (bind (is-stk boff) (xav-a64-stk-base-off (xav-i3 ins) st)
+                        (if (not is-stk)
+                          xm1
+                          (let* ((lo (fx+ boff (if (eq op 'ldp-off) (fx* 8 (xav-i4 ins)) 0)))
+                                 (r1 (xav-i1 ins)) (r2 (xav-i2 ins))
+                                 (b1 (if (and (fx>= r1 0) (fx< r1 30) (xav-a64-word-bit-overlap-p (at st 23) lo (fx+ lo 8) 32))
+                                       (xav-bit r1) 0))
+                                 (b2 (if (and (fx>= r2 0) (fx< r2 30) (xav-a64-word-bit-overlap-p (at st 23) (fx+ lo 8) (fx+ lo 16) 32))
+                                       (xav-bit r2) 0)))
+                            (fxor xm1 (fxor b1 b2)))))))
+                   (else
+                     (cond
+                       ((or (fx= xm0 0)
+                            (fx> (xav-a64-load-width op) 0)
+                            (and (eq op 'and-bm) (fx<= (xav-i4 ins) 15)
+                                 (or (fx< (fx+ (xav-i4 ins) (fxand (fx- 64 (xav-i3 ins)) 63)) 16)
+                                     (fx= (xav-i3 ins) 61))))
+                        xm1)
+                       ((not (fx= (fxand (xav-a64-gpr-val-read-mask ins) xm0) 0))
+                        (fxor xm1 w30))
+                       (t xm1))))))
+          (cond
+            ((fx= xm2 xm0) nc)
+            ((fx= xm2 0) (if (has nc 900) (del nc 900) nc))
+            (t (put nc 900 xm2))))))))
+
+;; Build indirect multi-value `x1` high-lane pin (`sink-p`: nil emits a sink-free control): an address-taken closure
+;; publishes a tag-5 static in `x1` (with clean `x0 = 7`, so `clo-gen` bit 41 is 0) and the caller receives `x1` via
+;; the verified MV sequence, tests tag-5 on `x1`, and stores through `x1`.
+(def xav-a64-tag0-ind-mv-x1-dump ((sink-p bool)) -> list
+  (list 'xa-air-a64-mir-dump "a64-test" nil nil
+    (list (list "xfn_t0_c" 0 32 t
+            (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+              '(adr-lbl 0 "xfn_t0_g") '(movz 1 1 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+              '(and-bm 17 0 0 2) '(cmp-i 17 4) '(bcond "ne" ".Lslow") '(ldur-x 17 0 12) '(cmp-i 17 1) '(bcond "ne" ".Lslow")
+              '(mov-rr 9 0) '(ldur-x 16 9 4) '(movz 0 7 0) '(str-x 31 28 224) '(blr 16)
+              '(ldp-off 17 16 28 27) '(cmp-r 16 29) '(movz 16 7 0) '(ccmp-i 17 1 4 "eq") '(csel 1 1 16 "gt")
+              '(and-bm 2 1 0 2) '(cmp-i 2 5) '(bcond "ne" ".Lend") '(movz 5 7 0) (if sink-p '(str-x 5 1 0) '(cmp-i 1 7))
+              '(lbl ".Lend") '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)
+              '(lbl ".Lslow") '(bl "rt_err_type") '(brk 0)))
+          (list "xfn_t0_g" 0 32 t
+            '((lbl "xfn_t0_g") (movz 0 7 0) (adr-lbl-add 1 "xstr_0" 5)
+              (movz 16 2 0) (str-x 16 28 216) (str-x 29 28 224) (ret))))))
+
+;; Build higher-order runtime helper (`rt_b_map_fold`, `rt_b_pfold`, `rt_acr_pfold`) direct & precision fixtures with
+;; runtime-valid non-empty containers (`rt_b_make_map`+`rt_b_map_put`, `rt_b_cons`, distinct arity-1/arity-2 closures):
+;; `kind`: `'map-fold`, `'map-fold-clean`, `'map-fold-hi-t5`, `'map-fold-oc`, `'map-fold-cs`, `'pfold`, `'pfold-clean`,
+;; `'pfold-oc`, `'acr-pfold`, `'acr-pfold-clean`; `sink-p`: nil = sink-free control.
+(def xav-a64-tag0-hof-dump ((kind sym) (sink-p bool)) -> list
+  (let* ((t2 '(tier2-v1 (sig (params val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls)))
+         (snk (if sink-p '(str-x 5 0 0) '(cmp-i 0 7)))
+         (mfn '((lbl "xfn_t0_m") (ret))))
+    (cond
+      ((or (eq kind 'acr-pfold) (eq kind 'acr-pfold-clean))
+       (list 'xa-air-a64-mir-dump "a64-test" nil nil
+         (list (list "xfn_t0_c" 0 64 t
+                 (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 48)
+                   '(adr-lbl 0 "xfn_t0_m") '(movz 1 1 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo") '(stur-x 0 29 -16)
+                   '(adr-lbl 0 "xfn_t0_g") '(movz 1 2 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo") '(stur-x 0 29 -24)
+                   '(movz 0 8 0) '(movz 1 7 0) '(bl "rt_b_cons") '(mov-rr 3 0)
+                   '(ldur-x 0 29 -16) '(ldur-x 1 29 -24) '(movz 2 7 0) '(bl "rt_acr_pfold")
+                   '(movz 5 7 0) snk '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+               (list "xfn_t0_m" 0 32 t mfn)
+               (list "xfn_t0_g" 0 32 t
+                 (if (eq kind 'acr-pfold-clean)
+                   '((lbl "xfn_t0_g") (movz 0 7 0) (ret))
+                   '((lbl "xfn_t0_g") (adr-lbl 0 "xfn_t0_g") (ret)))))))
+      ((eq kind 'map-fold-hi-t5)
+       (let ((c '((lbl "xfn_t0_c") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                  (adr-lbl-add 3 "xstr_0" 2)
+                  (bl "rt_b_make_map") (movz 1 8 0) (movz 2 16 0) (bl "rt_b_map_put") (mov-rr 2 0)
+                  (adr-lbl-add 0 "xclo_lam_t_9901" 4) (movz 1 7 0) (bl "rt_b_map_fold")
+                  (mov-rr 10 0) (and-bm 0 0 0 2) (cmp-i 0 5) (bcond "ne" ".Lend")
+                  (movz 5 7 0) (str-x 5 10 0) (lbl ".Lend")
+                  (mov-rr 0 10) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+             (g '((lbl "xfn_lam_9901") (and-bm 1 0 0 2) (cbnz 1 ".Ls") (add-i 0 0 5) (ret)
+                  (lbl ".Ls") (adr-lbl-add 0 "xstr_0" 2) (ret)))
+             (lmod '(air-module m (data str_0 string "hello")
+                      (func xfn_t0_c ((a val) (b val)) -> (val) (attrs)
+                        (block b0 ((a val) (b val)) (= (v2 val) (h.const (data str_0))) (= (vm0 val) (call.rt (sym rt_b_make_map)))
+                          (= (vm val) (call.rt (sym rt_b_map_put) vm0)) (= (v1 val) (call.rt (sym rt_b_map_fold) vm)) (ret v1)))
+                      (func xfn_lam_9901 ((a val) (b val)) -> (val) (attrs) (block b0 ((a val) (b val)) (ret a))))))
+         (list 'xa-air-a64-mir-dump-v2 "a64-test" nil lmod
+           (list (list "xfn_t0_c" 0 32 t c nil
+                   (list 'ev 1 '(csp-v1 0 -1 (imap (fn xfn_t0_c) (0 0 main 0 4) (0 1 main 4 5) (0 2 main 5 8) (0 3 main 8 22) (0 4 main 22 23))
+                                  (def ("vm0" ((main 4 0)) "x0") ("vm" ((main 7 0)) "x0") ("v1" ((main 11 0)) "x0")) (use)
+                                  (calls (4 (air 0 1 main) 1) (7 (air 0 2 main) 1) (11 (air 0 3 main) 1))) t2))
+                 (list "xfn_lam_9901" 0 32 t g nil
+                   (list 'ev 1 '(csp-v1 0 -1 (imap (fn xfn_lam_9901) (0 0 main 0 8)) (def) (use) (calls)) t2))))))
+      ((eq kind 'map-fold-cs)
+       (let ((c (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                  '(movz 16 1 0) '(stur-x 16 29 -8) '(movz 16 7 0) '(stur-x 16 29 -16)
+                  '(stur-x 24 29 -24) '(adr-lbl-add 3 "xstr_0" 2)
+                  '(bl "rt_b_make_map") '(movz 1 8 0) '(movz 2 16 0) '(bl "rt_b_map_put") '(stur-x 0 29 -16)
+                  '(adr-lbl 0 "xfn_t0_g") '(movz 1 3 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                  '(adr-lbl-add 24 "xstr_0" 2) '(movz 1 7 0) '(ldur-x 2 29 -16) '(bl "rt_b_map_fold")
+                  '(mov-rr 10 0) '(and-bm 1 0 0 2) '(cmp-i 1 5) '(bcond "ne" ".Lend") '(movz 5 7 0) snk
+                  '(lbl ".Lend") '(mov-rr 0 10) '(ldur-x 24 29 -24) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+             (g '((lbl "xfn_t0_g") (add-i 0 24 3) (ret)))
+             (lmod '(air-module m (data str_0 string "hello")
+                      (func xfn_t0_c ((a val) (b val)) -> (val) (attrs)
+                        (block b0 ((a val) (b val)) (= (v2 val) (h.const (data str_0))) (= (vm0 val) (call.rt (sym rt_b_make_map)))
+                          (= (vm val) (call.rt (sym rt_b_map_put) vm0)) (= (v0 val) (call.rt (sym rt_alloc_clo)))
+                          (= (v1 val) (call.rt (sym rt_b_map_fold) v0 vm)) (ret v1)))
+                      (func xfn_t0_g ((a val) (b val)) -> (val) (attrs) (block b0 ((a val) (b val)) (ret a))))))
+         (list 'xa-air-a64-mir-dump-v2 "a64-test" nil lmod
+           (list (list "xfn_t0_c" 1 48 t c nil
+                   (list 'ev 1 '(csp-v1 1 7 (imap (fn xfn_t0_c) (0 0 main 8 10) (0 1 main 10 11) (0 2 main 11 15) (0 3 main 15 20) (0 4 main 20 35) (0 5 main 35 36))
+                                  (def ("vm0" ((main 10 0)) "x0") ("vm" ((main 13 0)) "x0") ("v0" ((main 19 0)) "x0") ("v1" ((main 23 0)) "x0")) (use)
+                                  (calls (10 (air 0 1 main) 1) (13 (air 0 2 main) 1) (19 (air 0 3 main) 1) (23 (air 0 4 main) 1))) t2))
+                 (list "xfn_t0_g" 0 32 t g nil
+                   (list 'ev 1 '(csp-v1 0 -1 (imap (fn xfn_t0_g) (0 0 main 0 3)) (def) (use) (calls)) t2))))))
+      ((or (eq kind 'pfold) (eq kind 'pfold-clean) (eq kind 'pfold-oc))
+       (let* ((is-oc (eq kind 'pfold-oc))
+              (is-cln (eq kind 'pfold-clean))
+              (post (if is-oc
+                      (list '(mov-rr 10 0) '(and-bm 1 0 0 2) '(cmp-i 1 5) '(bcond "ne" ".Lend") '(movz 5 7 0) snk
+                        '(lbl ".Lend") '(mov-rr 0 10) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))
+                      (list '(mov-rr 10 0) '(movz 5 7 0) snk '(mov-rr 0 10) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
+              (c (append (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 48) '(adr-lbl-add 3 "xstr_0" 2)
+                           '(adr-lbl 0 "xfn_t0_m") '(movz 1 1 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo") '(stur-x 0 29 -16)
+                           '(adr-lbl 0 "xfn_t0_g") '(movz 1 2 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo") '(stur-x 0 29 -24)
+                           '(movz 0 8 0) '(movz 1 7 0) '(bl "rt_b_cons") '(mov-rr 3 0)
+                           '(ldur-x 0 29 -16) '(ldur-x 1 29 -24) (if is-oc '(adr-lbl 2 "xba_dfk_0") '(movz 2 7 0)) '(bl "rt_b_pfold"))
+                   post))
+              (g (cond
+                   (is-cln '((lbl "xfn_t0_g") (movz 0 7 0) (ret)))
+                   (is-oc '((lbl "xfn_t0_g") (and-bm 1 0 0 2) (cbnz 1 ".Ls") (add-i 0 0 5) (ret) (lbl ".Ls") (adr-lbl-add 0 "xstr_0" 2) (ret)))
+                   (t '((lbl "xfn_t0_g") (adr-lbl 0 "xfn_t0_g") (ret))))))
+         (list 'xa-air-a64-mir-dump "a64-test" nil nil
+           (list (list "xfn_t0_c" 0 64 t c) (list "xfn_t0_m" 0 32 t mfn) (list "xfn_t0_g" 0 32 t g)))))
+      (t
+       (let* ((is-oc (eq kind 'map-fold-oc))
+              (is-cln (eq kind 'map-fold-clean))
+              (post (if is-oc
+                      (list '(mov-rr 10 0) '(and-bm 1 0 0 2) '(cmp-i 1 5) '(bcond "ne" ".Lend") '(movz 5 7 0) snk
+                        '(lbl ".Lend") '(mov-rr 0 10) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))
+                      (list '(mov-rr 10 0) '(movz 5 7 0) snk '(mov-rr 0 10) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
+              (c (append (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                           '(movz 16 1 0) '(stur-x 16 29 -8) '(movz 16 7 0) '(stur-x 16 29 -16) '(adr-lbl-add 3 "xstr_0" 2)
+                           '(bl "rt_b_make_map") '(movz 1 8 0) '(movz 2 16 0) '(bl "rt_b_map_put") '(stur-x 0 29 -16)
+                           '(adr-lbl 0 "xfn_t0_g") '(movz 1 3 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                           (if is-oc '(adr-lbl 1 "xba_dfk_0") '(movz 1 7 0)) '(ldur-x 2 29 -16) '(bl "rt_b_map_fold"))
+                   post))
+              (cn (xav-list-len c))
+              (g (cond
+                   (is-cln '((lbl "xfn_t0_g") (movz 0 7 0) (ret)))
+                   (is-oc '((lbl "xfn_t0_g") (and-bm 1 0 0 2) (cbnz 1 ".Ls") (add-i 0 0 5) (ret) (lbl ".Ls") (adr-lbl-add 0 "xstr_0" 2) (ret)))
+                   (t '((lbl "xfn_t0_g") (adr-lbl 0 "xfn_t0_g") (ret)))))
+              (lmod '(air-module m (data str_0 string "hello")
+                       (func xfn_t0_c ((a val) (b val)) -> (val) (attrs)
+                         (block b0 ((a val) (b val)) (= (v2 val) (h.const (data str_0))) (= (vm0 val) (call.rt (sym rt_b_make_map)))
+                           (= (vm val) (call.rt (sym rt_b_map_put) vm0)) (= (v0 val) (call.rt (sym rt_alloc_clo)))
+                           (= (v1 val) (call.rt (sym rt_b_map_fold) v0 vm)) (ret v1)))
+                       (func xfn_t0_g ((a val) (b val)) -> (val) (attrs) (block b0 ((a val) (b val)) (ret a))))))
+         (list 'xa-air-a64-mir-dump-v2 "a64-test" nil lmod
+           (list (list "xfn_t0_c" 1 48 t c nil
+                   (list 'ev 1 (list 'csp-v1 1 7
+                                 (list 'imap '(fn xfn_t0_c) '(0 0 main 8 9) '(0 1 main 9 10) '(0 2 main 10 14) '(0 3 main 14 19)
+                                   (list 0 4 'main 19 (fx- cn 1)) (list 0 5 'main (fx- cn 1) cn))
+                                 (list 'def '("vm0" ((main 9 0)) "x0") '("vm" ((main 12 0)) "x0") '("v0" ((main 18 0)) "x0") '("v1" ((main 21 0)) "x0")) '(use)
+                                 (list 'calls '(9 (air 0 1 main) 1) '(12 (air 0 2 main) 1) '(18 (air 0 3 main) 1) '(21 (air 0 4 main) 1))) t2))
+                 (list "xfn_t0_g" 0 32 t g nil
+                   (list 'ev 1 (list 'csp-v1 0 -1 (list 'imap '(fn xfn_t0_g) (list 0 0 'main 0 (xav-list-len g))) '(def) '(use) '(calls)) t2)))))))))
+
+;; Build HOF summary-pass wrapper fixtures with real non-empty maps (`kind`: `'wrap`, `'wrap-tg`, `'wrap-cs`, `'wrap-oc`,
+;; `'wrap-oc-sh`) and `mov-rr` tag-5 refinement guard pins (`'movrr-src`, `'movrr-clob`, `'movrr-andbm`); `sink-p`: nil = control.
+(def xav-a64-tag0-hof-wrap-dump ((kind sym) (sink-p bool)) -> list
+  (let* ((t2 '(tier2-v1 (sig (params val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls)))
+         (snk (if sink-p '(str-x 5 0 0) '(cmp-i 0 7))))
+    (cond
+      ((or (eq kind 'movrr-src) (eq kind 'movrr-clob) (eq kind 'movrr-andbm))
+       (let* ((snk19 (if sink-p '(str-x 5 19 0) '(cmp-i 19 7)))
+              (seq (case kind
+                     (movrr-src '((mov-rr 19 1) (and-bm 0 0 0 2) (cmp-i 0 5) (bcond "ne" ".Lend")))
+                     (movrr-clob '((and-bm 2 0 0 2) (mov-rr 19 0) (ldp-off 10 19 29 -4) (cmp-i 2 5) (bcond "ne" ".Lend")))
+                     (else '((and-bm 2 0 0 2) (mov-rr 19 0) (and-bm 19 1 0 30) (cmp-i 2 5) (bcond "ne" ".Lend"))))))
+         (list 'xa-air-a64-mir-dump "a64-test" nil nil
+           (list (list "xfn_t0_c" 0 64 t
+                   (append '((lbl "xfn_t0_c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)
+                             (stur-x 19 29 -16) (bl "rt_b_make_map") (movz 1 8 0) (movz 2 16 0) (bl "rt_b_map_put") (stur-x 0 29 -40)
+                             (adr-lbl 0 "xfn_t0_g") (movz 1 3 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                             (movz 1 7 0) (ldur-x 2 29 -40) (bl "rt_b_map_fold") (mov-rr 1 0) (movz 0 7 0) (stur-x 1 29 -24) (stur-x 0 29 -32))
+                     (append seq (list '(movz 5 7 0) snk19 '(lbl ".Lend") '(movz 0 7 0) '(ldur-x 19 29 -16) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))))
+                 (list "xfn_t0_g" 0 32 t '((lbl "xfn_t0_g") (adr-lbl-add 0 "xstr_0" 2) (ret)))))))
+      ((eq kind 'wrap-oc-sh)
+       (let ((c (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                  '(movz 16 2 0) '(stur-x 16 29 -8) '(movz 16 7 0) '(stur-x 16 29 -16) '(stur-x 16 29 -24)
+                  '(adr-lbl-add 3 "xstr_0" 2) '(bl "rt_b_make_map") '(movz 1 8 0) '(movz 2 16 0) '(bl "rt_b_map_put") '(stur-x 0 29 -24)
+                  '(adr-lbl 0 "xfn_t0_g") '(movz 1 3 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                  '(stur-x 0 29 -16) '(adr-lbl 0 "xfn_t0_w") '(movz 1 3 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                  '(and-bm 17 0 0 2) '(cmp-i 17 4) '(bcond "ne" ".Lslow") '(ldur-x 17 0 12) '(cmp-i 17 3) '(bcond "ne" ".Lslow")
+                  '(mov-rr 9 0) '(ldur-x 16 9 4) '(ldur-x 0 29 -16) '(adr-lbl-add 1 "xstr_0" 2) '(ldur-x 2 29 -24) '(blr 16)
+                  '(mov-rr 10 0) '(movz 5 7 0) snk '(mov-rr 0 10) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)
+                  '(lbl ".Lslow") '(bl "rt_err_type") '(brk 0)))
+             (w '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (add-i 1 1 6) (bl "rt_b_map_fold")
+                  (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+             (g '((lbl "xfn_t0_g") (and-bm 1 0 0 2) (cbnz 1 ".Ls") (ret) (lbl ".Ls") (movz 0 7 0) (ret)))
+             (lmod '(air-module m (data str_0 string "hello")
+                      (func xfn_t0_c ((a val) (b val)) -> (val) (attrs)
+                        (block b0 ((a val) (b val)) (= (v2 val) (h.const (data str_0))) (= (vm0 val) (call.rt (sym rt_b_make_map)))
+                          (= (vm val) (call.rt (sym rt_b_map_put) vm0)) (= (v0 val) (call.rt (sym rt_alloc_clo)))
+                          (= (v3 val) (call.rt (sym rt_alloc_clo))) (= (v1 val) (call.clo v3 v0 vm)) (ret v1)))
+                      (func xfn_t0_w ((a val) (b val) (c val)) -> (val) (attrs)
+                        (block b0 ((a val) (b val) (c val)) (= (v1 val) (call.rt (sym rt_b_map_fold) a b c)) (ret v1)))
+                      (func xfn_t0_g ((a val) (b val)) -> (val) (attrs) (block b0 ((a val) (b val)) (ret a))))))
+         (list 'xa-air-a64-mir-dump-v2 "a64-test" nil lmod
+           (list (list "xfn_t0_c" 2 48 t c nil
+                   (list 'ev 1 '(csp-v1 2 8 (imap (fn xfn_t0_c) (0 0 main 9 10) (0 1 main 10 11) (0 2 main 11 15) (0 3 main 15 20) (0 4 main 20 26) (0 5 fast 26 44) (0 6 main 44 45) (0 5 slow 45 48))
+                                  (def ("vm0" ((main 10 0)) "x0") ("vm" ((main 13 0)) "x0") ("v0" ((main 19 0)) "x0") ("v3" ((main 25 0)) "x0") ("v1" ((fast 37 0)) "x0")) (use)
+                                  (calls (10 (air 0 1 main) 1) (13 (air 0 2 main) 1) (19 (air 0 3 main) 1) (25 (air 0 4 main) 1) (37 (air 0 5 fast) 1) (46 (rt trap) 0))) t2))
+                 (list "xfn_t0_w" 0 32 t w nil
+                   (list 'ev 1 '(csp-v1 0 -1 (imap (fn xfn_t0_w) (0 0 main 0 7) (0 1 main 7 8))
+                                  (def ("v1" ((main 4 0)) "x0")) (use) (calls (4 (air 0 0 main) 1)))
+                     '(tier2-v1 (sig (params val val val) (rets val) legacy) (layout (0 val gpr 0) (1 val gpr 1) (2 val gpr 2)) 0 0 (entry-copy 0 0) (calls))))
+                 (list "xfn_t0_g" 0 32 t g nil (list 'ev 1 '(csp-v1 0 -1 (imap (fn xfn_t0_g) (0 0 main 0 7)) (def) (use) (calls)) t2))))))
+      (t
+       (let* ((is-tg (eq kind 'wrap-tg))
+              (is-cs (eq kind 'wrap-cs))
+              (is-oc (eq kind 'wrap-oc))
+              (c (cond
+                   (is-cs
+                    (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                      '(stur-x 24 29 -24) '(adr-lbl-add 3 "xstr_0" 2)
+                      '(bl "rt_b_make_map") '(movz 1 8 0) '(movz 2 16 0) '(bl "rt_b_map_put") '(stur-x 0 29 -16)
+                      '(adr-lbl 0 "xfn_t0_g") '(movz 1 3 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                      '(adr-lbl-add 24 "xstr_0" 2) '(movz 1 7 0) '(ldur-x 2 29 -16) '(bl "xfn_t0_w")
+                      '(mov-rr 10 0) '(and-bm 1 0 0 2) '(cmp-i 1 5) '(bcond "ne" ".Lend") '(movz 5 7 0) snk
+                      '(lbl ".Lend") '(mov-rr 0 10) '(ldur-x 24 29 -24) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+                   (is-oc
+                    (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                      '(adr-lbl-add 3 "xstr_0" 2) '(bl "rt_b_make_map") '(movz 1 8 0) '(movz 2 16 0) '(bl "rt_b_map_put") '(stur-x 0 29 -16)
+                      '(adr-lbl 0 "xfn_t0_g") '(movz 1 3 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                      '(ldur-x 2 29 -16) '(bl "xfn_t0_w") '(mov-rr 10 0) '(and-bm 1 0 0 2) '(cmp-i 1 5) '(bcond "ne" ".Lend") '(movz 5 7 0) snk
+                      '(lbl ".Lend") '(mov-rr 0 10) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+                   (t
+                    (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                      '(bl "rt_b_make_map") '(movz 1 8 0) '(movz 2 16 0) '(bl "rt_b_map_put") '(stur-x 0 29 -16)
+                      '(adr-lbl 0 "xfn_t0_g") '(movz 1 3 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                      '(movz 1 7 0) '(ldur-x 2 29 -16) '(bl "xfn_t0_w") '(movz 5 7 0) snk
+                      '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))))
+              (w (cond
+                   (is-tg '((lbl "xfn_t0_w") (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0)
+                            (adr-lbl 10 "rt_b_map_fold") (movz 11 1 0) (b "rt_tail_guard")))
+                   (is-oc '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                            (adr-lbl-add 1 "xstr_0" 2) (add-i 1 1 6) (bl "rt_b_map_fold")
+                            (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                   (t '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "rt_b_map_fold")
+                        (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+              (g (cond
+                   (is-cs '((lbl "xfn_t0_g") (add-i 0 24 3) (ret)))
+                   (is-oc '((lbl "xfn_t0_g") (and-bm 1 0 0 2) (cbnz 1 ".Ls") (add-i 0 0 5) (ret) (lbl ".Ls") (adr-lbl-add 0 "xstr_0" 2) (ret)))
+                   (t '((lbl "xfn_t0_g") (adr-lbl 0 "xfn_t0_g") (ret))))))
+         (list 'xa-air-a64-mir-dump "a64-test" nil nil
+           (list (list "xfn_t0_c" 0 48 t c) (list "xfn_t0_w" 0 32 t w) (list "xfn_t0_g" 0 32 t g))))))))
+
+;; Build empty-container `init` pass-through HOF fixtures (`kind`: `'map-fold-init`, `'map-fold-init-t5`,
+;; `'map-fold-init-tg`, `'pfold-init`, `'acr-pfold-init`, `'wrap-init`, `'wrap-init-tg`, `'fp-no-flood`; `sink-p`: nil = control).
+(def xav-a64-tag0-hof-init-dump ((kind sym) (sink-p bool)) -> list
+  (let ((snk (if sink-p '(str-x 5 0 0) '(cmp-i 0 7)))
+        (gcln '((lbl "xfn_t0_g") (movz 0 7 0) (ret))))
+    (case kind
+      ((map-fold-init map-fold-init-t5 map-fold-init-tg)
+       (let* ((is-t5 (eq kind 'map-fold-init-t5))
+              (is-tg (eq kind 'map-fold-init-tg))
+              (init-i (if is-t5 '(adr-lbl-add 1 "xstr_0" 5) '(adr-lbl 1 "xfn_t0_g")))
+              (call-s (if is-tg '((adr-lbl 10 "rt_b_map_fold") (movz 11 0 0) (bl "rt_tail_guard")) '((bl "rt_b_map_fold"))))
+              (post (if is-t5
+                      (list '(and-bm 1 0 0 2) '(cmp-i 1 5) '(bcond "ne" ".Lend") '(movz 5 7 0) snk '(lbl ".Lend")
+                        '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))
+                      (list '(movz 5 7 0) snk '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))))
+         (list 'xa-air-a64-mir-dump "a64-test" nil nil
+           (list (list "xfn_t0_c" 0 48 t
+                   (append (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                             '(bl "rt_b_make_map") '(stur-x 0 29 -16)
+                             '(adr-lbl 0 "xfn_t0_g") '(movz 1 3 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                             init-i '(ldur-x 2 29 -16))
+                     (append call-s post)))
+                 (list "xfn_t0_g" 0 32 t gcln)))))
+      ((pfold-init acr-pfold-init)
+       (let ((rt-nm (if (eq kind 'pfold-init) "rt_b_pfold" "rt_acr_pfold")))
+         (list 'xa-air-a64-mir-dump "a64-test" nil nil
+           (list (list "xfn_t0_c" 0 48 t
+                   (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                     '(adr-lbl 0 "xfn_t0_m") '(movz 1 1 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo") '(stur-x 0 29 -16)
+                     '(adr-lbl 0 "xfn_t0_g") '(movz 1 2 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo") '(mov-rr 1 0)
+                     '(ldur-x 0 29 -16) '(adr-lbl 2 "xfn_t0_g") '(movz 3 7 0) (list 'bl rt-nm)
+                     '(movz 5 7 0) snk '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+                 (list "xfn_t0_m" 0 32 t '((lbl "xfn_t0_m") (ret)))
+                 (list "xfn_t0_g" 0 32 t gcln)))))
+      ((wrap-init wrap-init-tg)
+       (let ((w (if (eq kind 'wrap-init-tg)
+                  '((lbl "xfn_t0_w") (movz 3 7 0) (movz 4 7 0) (movz 5 7 0) (movz 6 7 0) (movz 7 7 0)
+                    (adr-lbl 10 "rt_b_map_fold") (movz 11 0 0) (b "rt_tail_guard"))
+                  '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "rt_b_map_fold")
+                    (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+         (list 'xa-air-a64-mir-dump "a64-test" nil nil
+           (list (list "xfn_t0_c" 0 48 t
+                   (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                     '(bl "rt_b_make_map") '(stur-x 0 29 -16)
+                     '(adr-lbl 0 "xfn_t0_g") '(movz 1 3 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                     '(adr-lbl 1 "xfn_t0_g") '(ldur-x 2 29 -16) '(bl "xfn_t0_w")
+                     '(movz 5 7 0) snk '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+                 (list "xfn_t0_w" 0 32 t w)
+                 (list "xfn_t0_g" 0 32 t gcln)))))
+      ((fp-no-flood)
+       (list 'xa-air-a64-mir-dump "a64-test" nil nil
+         (list (list "xfn_t0_c" 0 48 t
+                 '((lbl "xfn_t0_c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                   (bl "rt_b_make_map") (stur-x 0 29 -16)
+                   (adr-lbl 0 "xfn_t0_g") (movz 1 3 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                   (movz 1 7 0) (ldur-x 2 29 -16)
+                   (adr-lbl 3 "xba_dfk_0") (fmov-dx 0 3) (fmov-dx 1 31)
+                   (bl "xfn_t0_h") (fmov-xd 2 1) (movz 5 7 0) (str-x 5 2 0)
+                   (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+               (list "xfn_t0_h" 0 32 t
+                 '((lbl "xfn_t0_h") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                   (cbz 1 ".Lskip") (bl "rt_b_map_fold") (lbl ".Lskip")
+                   (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+               (list "xfn_t0_g" 0 32 t
+                 '((lbl "xfn_t0_g") (fmov-xd 2 0) (movz 5 7 0) (str-x 5 2 0) (adr-lbl 1 "xba_dfk_0") (fmov-dx 1 1) (movz 0 7 0) (ret))))))
+      ((fp-no-stin)
+       (list 'xa-air-a64-mir-dump "a64-test" nil nil
+         (list (list "xfn_t0_c" 0 32 t
+                 '((lbl "xfn_t0_c") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                   (adr-lbl 1 "xba_dfk_0") (fmov-dx 0 1) (bl "xfn_t0_h")
+                   (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+               (list "xfn_t0_h" 0 48 t
+                 '((lbl "xfn_t0_h") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                   (fmov-dd 2 2) (bl "rt_b_make_map") (stur-x 0 29 -16)
+                   (adr-lbl 0 "xfn_t0_g") (movz 1 3 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                   (movz 1 7 0) (ldur-x 2 29 -16) (bl "rt_b_map_fold")
+                   (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+               (list "xfn_t0_g" 0 32 t
+                 '((lbl "xfn_t0_g") (fmov-xd 2 0) (movz 5 7 0) (str-x 5 2 0) (movz 0 7 0) (ret))))))
+      (else
+       (list 'xa-air-a64-mir-dump "a64-test" nil nil
+         (list (list "xfn_t0_c" 0 32 t
+                 '((lbl "xfn_t0_c") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                   (bl "xfn_t0_w") (movz 5 7 0) (str-x 5 0 0)
+                   (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+               (list "xfn_t0_w" 1 48 t
+                 '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                   (movz 16 1 0) (stur-x 16 29 -8) (stur-x 19 29 -16)
+                   (bl "rt_b_make_map") (adr-lbl-add 19 "xstr_0" 2) (and-bm 1 19 0 2) (cmp-i 1 5) (bcond "ne" ".Lend")
+                   (mov-rr 0 19) (b ".Lret") (lbl ".Lend") (movz 0 7 0)
+                   (lbl ".Lret") (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))))))
+
+;; Build realistic `rt_b_xa_try` `#(ok r)` vector laundering and precision fixtures (`kind`: `'direct`, `'clean`,
+;; `'spill`, `'alu`, `'at`, `'t5`, `'wrap`, `'wrap-tail`, `'wrap-unpk`, `'mapfold-init`, `'unpk-t1`, `'wrap-nt5`;
+;; `sink-p`: nil = sink-free control).
+(def xav-a64-tag0-xtry-dump ((kind sym) (sink-p bool)) -> list
+  (let* ((snk0 (if sink-p '(str-x 5 0 0) '(cmp-i 0 7)))
+         (snk2 (if sink-p '(str-x 5 2 0) '(cmp-i 2 7)))
+         (g-code '((lbl "xfn_t0_g") (adr-lbl 0 "xfn_t0_g") (ret)))
+         (g-str '((lbl "xfn_t0_g") (adr-lbl-add 0 "xstr_0" 2) (ret)))
+         (g-t5 '((lbl "xfn_t0_g") (adr-lbl-add 0 "xstr_0" 5) (ret)))
+         (g-cln '((lbl "xfn_t0_g") (movz 0 7 0) (ret)))
+         (unpk0 (list '(and-bm 1 0 0 2) '(cmp-i 1 5) '(bcond "ne" ".Lend")
+                  '(ldur-x 1 0 -5) '(and-bm 1 1 61 4) '(cmp-i 1 104) '(bcond "ne" ".Lend")
+                  '(ldur-x 1 0 3) '(cmp-i 1 1) '(bcond "ls" ".Lend") '(ldur-x 2 0 19))))
+    (case kind
+      ((direct clean t5 unpk-t1)
+       (let* ((g (case kind (clean g-cln) (t5 g-t5) (unpk-t1 g-str) (else g-code)))
+              (c (if (eq kind 'unpk-t1)
+                   (append '((lbl "xfn_t0_c") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                             (adr-lbl 0 "xfn_t0_g") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                             (bl "rt_b_xa_try")
+                             (and-bm 1 0 0 2) (cmp-i 1 5) (bcond "ne" ".Lslow") (ldur-x 2 0 19) (b ".Lchk")
+                             (lbl ".Lslow") (movz 1 8 0) (bl "rt_b_at") (mov-rr 2 0)
+                             (lbl ".Lchk") (and-bm 1 2 0 2) (cmp-i 1 1) (bcond "ne" ".Lend"))
+                     (list '(movz 5 7 0) snk2 '(lbl ".Lend") '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+                   (let ((chk2 (if (eq kind 't5) '((and-bm 1 2 0 2) (cmp-i 1 5) (bcond "ne" ".Lend")) nil)))
+                     (append '((lbl "xfn_t0_c") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                               (adr-lbl 0 "xfn_t0_g") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                               (bl "rt_b_xa_try"))
+                       (append unpk0 (append chk2 (list '(movz 5 7 0) snk2 '(lbl ".Lend") '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))))))))
+         (list 'xa-air-a64-mir-dump "a64-test" nil nil (list (list "xfn_t0_c" 0 32 t c) (list "xfn_t0_g" 0 32 t g)))))
+      ((spill)
+       (let ((c (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                  '(adr-lbl 0 "xfn_t0_g") '(movz 1 0 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                  '(bl "rt_b_xa_try") '(stur-x 0 29 -16) '(bl "rt_b_make_map") '(ldur-x 0 29 -16)
+                  '(and-bm 1 0 0 2) '(cmp-i 1 5) '(bcond "ne" ".Lend") '(ldur-x 2 0 19)
+                  '(movz 5 7 0) snk2 '(lbl ".Lend") '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
+         (list 'xa-air-a64-mir-dump "a64-test" nil nil (list (list "xfn_t0_c" 0 48 t c) (list "xfn_t0_g" 0 32 t g-code)))))
+      ((alu)
+       (let ((c (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                  '(adr-lbl 0 "xfn_t0_g") '(movz 1 0 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                  '(bl "rt_b_xa_try") '(movz 1 0 0) '(orr-r 3 0 1)
+                  '(and-bm 1 3 0 2) '(cmp-i 1 5) '(bcond "ne" ".Lend") '(ldur-x 2 3 19)
+                  '(movz 5 7 0) snk2 '(lbl ".Lend") '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
+         (list 'xa-air-a64-mir-dump "a64-test" nil nil (list (list "xfn_t0_c" 0 32 t c) (list "xfn_t0_g" 0 32 t g-code)))))
+      ((at)
+       (let ((c (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                  '(adr-lbl 0 "xfn_t0_g") '(movz 1 0 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                  '(bl "rt_b_xa_try") '(movz 1 8 0) '(bl "rt_b_at")
+                  '(movz 5 7 0) snk0 '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
+         (list 'xa-air-a64-mir-dump "a64-test" nil nil (list (list "xfn_t0_c" 0 32 t c) (list "xfn_t0_g" 0 32 t g-code)))))
+      ((wrap wrap-tail)
+       (let ((w (if (eq kind 'wrap-tail)
+                  '((lbl "xfn_t0_w") (b "rt_b_xa_try"))
+                  '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "rt_b_xa_try") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+             (c (append '((lbl "xfn_t0_c") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                          (adr-lbl 0 "xfn_t0_g") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo") (bl "xfn_t0_w"))
+                  (append unpk0 (list '(movz 5 7 0) snk2 '(lbl ".Lend") '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))))
+         (list 'xa-air-a64-mir-dump "a64-test" nil nil
+           (list (list "xfn_t0_c" 0 32 t c) (list "xfn_t0_w" 0 32 t w) (list "xfn_t0_g" 0 32 t g-code)))))
+      ((wrap-unpk wrap-unpk-at wrap-nt5)
+       (let* ((is-p (eq kind 'wrap-nt5))
+              (is-at (eq kind 'wrap-unpk-at))
+              (w (cond
+                   (is-at
+                    '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                      (bl "rt_b_xa_try") (movz 1 8 0) (bl "rt_b_at") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                   (is-p
+                    '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                      (movz 16 1 0) (stur-x 16 29 -8) (stur-x 19 29 -16)
+                      (bl "rt_b_xa_try") (mov-rr 19 0)
+                      (and-bm 1 19 0 2) (cmp-i 1 5) (bcond "ne" ".Lslow") (ldur-x 0 19 19) (b ".Ldone")
+                      (lbl ".Lslow") (mov-rr 0 19) (movz 1 8 0) (bl "rt_b_at")
+                      (lbl ".Ldone") (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+                   (t
+                    '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                      (movz 16 1 0) (stur-x 16 29 -8) (stur-x 19 29 -16)
+                      (bl "rt_b_xa_try") (mov-rr 19 0)
+                      (and-bm 1 19 0 2) (cmp-i 1 5) (bcond "ne" ".Lslow") (ldur-x 0 19 19) (b ".Ldone")
+                      (lbl ".Lslow") (movz 0 7 0)
+                      (lbl ".Ldone") (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+              (c (if is-p
+                   '((lbl "xfn_t0_c") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                     (adr-lbl 0 "xfn_t0_w") (movz 1 1 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                     (adr-lbl 0 "xfn_t0_g") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                     (bl "xfn_t0_w") (and-bm 1 0 0 2) (cmp-i 1 1) (bcond "ne" ".Lend")
+                     (movz 5 7 0) (str-x 5 0 0) (lbl ".Lend") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                   (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                     '(adr-lbl 0 "xfn_t0_g") '(movz 1 0 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                     '(bl "xfn_t0_w") '(movz 5 7 0) snk0 '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))))
+         (list 'xa-air-a64-mir-dump "a64-test" nil nil
+           (list (list "xfn_t0_c" 0 32 t c) (list "xfn_t0_w" (if is-at 0 1) (if is-at 32 48) t w)
+             (list "xfn_t0_g" 0 32 t (if is-p g-str g-code))))))
+      (else
+       (let ((c (append '((lbl "xfn_t0_c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)
+                          (bl "rt_b_make_map") (stur-x 0 29 -16)
+                          (adr-lbl 0 "xfn_t0_g") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                          (bl "rt_b_xa_try") (stur-x 0 29 -24)
+                          (adr-lbl 0 "xfn_t0_m") (movz 1 3 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                          (ldur-x 1 29 -24) (ldur-x 2 29 -16) (bl "rt_b_map_fold"))
+                  (append unpk0 (list '(movz 5 7 0) snk2 '(lbl ".Lend") '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))))
+         (list 'xa-air-a64-mir-dump "a64-test" nil nil
+           (list (list "xfn_t0_c" 0 64 t c) (list "xfn_t0_m" 0 32 t '((lbl "xfn_t0_m") (movz 0 7 0) (ret)))
+             (list "xfn_t0_g" 0 32 t g-code))))))))
+
+;; Build CFG-join and frame-slot reload `rt_b_xa_try` vector laundering fixtures (`kind`: `'join`, `'spill-join`,
+;; `'slot-reload`, `'wrap-spill`, `'wrap-spill-nt5`; `sink-p`: nil = sink-free control).
+(def xav-a64-tag0-xtry-cfg-dump ((kind sym) (sink-p bool)) -> list
+  (let ((snk0 (if sink-p '(str-x 5 0 0) '(cmp-i 0 7)))
+        (snk2 (if sink-p '(str-x 5 2 0) '(cmp-i 2 7)))
+        (g-code '((lbl "xfn_t0_g") (adr-lbl 0 "xfn_t0_g") (ret)))
+        (g-str '((lbl "xfn_t0_g") (adr-lbl-add 0 "xstr_0" 2) (ret))))
+    (case kind
+      (join
+       (let ((c (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                  '(cbnz 0 ".Lalt") '(movz 0 7 0) '(b ".Lj")
+                  '(lbl ".Lalt") '(adr-lbl 0 "xfn_t0_g") '(movz 1 0 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                  '(bl "rt_b_xa_try")
+                  '(lbl ".Lj") '(and-bm 1 0 0 2) '(cmp-i 1 5) '(bcond "ne" ".Lend") '(ldur-x 2 0 19)
+                  '(movz 5 7 0) snk2 '(lbl ".Lend") '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
+         (list 'xa-air-a64-mir-dump "a64-test" nil nil (list (list "xfn_t0_c" 0 32 t c) (list "xfn_t0_g" 0 32 t g-code)))))
+      (spill-join
+       (let ((c (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                  '(movz 16 7 0) '(stur-x 16 29 -16) '(stur-x 16 29 -24)
+                  '(cbnz 0 ".Lalt") '(movz 0 7 0) '(stur-x 0 29 -24) '(b ".Lj")
+                  '(lbl ".Lalt") '(adr-lbl 0 "xfn_t0_g") '(movz 1 0 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                  '(bl "rt_b_xa_try") '(stur-x 0 29 -24)
+                  '(lbl ".Lj") '(ldp-off 0 3 29 -3) '(and-bm 1 0 0 2) '(cmp-i 1 5) '(bcond "ne" ".Lend") '(ldur-x 2 0 19)
+                  '(movz 5 7 0) snk2 '(lbl ".Lend") '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
+         (list 'xa-air-a64-mir-dump "a64-test" nil nil (list (list "xfn_t0_c" 0 48 t c) (list "xfn_t0_g" 0 32 t g-code)))))
+      (slot-reload
+       (let ((c (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                  '(adr-lbl 0 "xfn_t0_g") '(movz 1 0 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                  '(bl "rt_b_xa_try") '(stur-x 0 29 -16) '(movz 0 7 0)
+                  '(ldur-x 0 29 -16) '(and-bm 1 0 0 2) '(cmp-i 1 5) '(bcond "ne" ".Lend")
+                  '(ldur-x 3 29 -16) '(ldur-x 2 3 19)
+                  '(movz 5 7 0) snk2 '(lbl ".Lend") '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
+         (list 'xa-air-a64-mir-dump "a64-test" nil nil (list (list "xfn_t0_c" 0 48 t c) (list "xfn_t0_g" 0 32 t g-code)))))
+      (else
+       (let* ((is-p (eq kind 'wrap-spill-nt5))
+              (w '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                   (movz 16 1 0) (stur-x 16 29 -8) (movz 16 7 0) (stur-x 16 29 -16)
+                   (cbnz 1 ".Lalt") (movz 0 7 0) (stur-x 0 29 -16) (b ".Lj")
+                   (lbl ".Lalt") (bl "rt_b_xa_try") (stur-x 0 29 -16)
+                   (lbl ".Lj") (ldur-x 0 29 -16) (and-bm 1 0 0 2) (cmp-i 1 5) (bcond "ne" ".Lend")
+                   (ldur-x 0 0 19) (b ".Lret") (lbl ".Lend") (movz 0 7 0)
+                   (lbl ".Lret") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+              (c (if is-p
+                   '((lbl "xfn_t0_c") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                     (adr-lbl 0 "xfn_t0_g") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                     (movz 1 7 0) (bl "xfn_t0_w") (and-bm 1 0 0 2) (cmp-i 1 1) (bcond "ne" ".Lend")
+                     (movz 5 7 0) (str-x 5 0 0) (lbl ".Lend") (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                   (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                     '(adr-lbl 0 "xfn_t0_g") '(movz 1 0 0) '(movz 2 0 0) '(movz 3 7 0) '(bl "rt_alloc_clo")
+                     '(movz 1 7 0) '(bl "xfn_t0_w") '(movz 5 7 0) snk0
+                     '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))))
+         (list 'xa-air-a64-mir-dump "a64-test" nil nil
+           (list (list "xfn_t0_c" 0 32 t c) (list "xfn_t0_w" 1 48 t w) (list "xfn_t0_g" 0 32 t (if is-p g-str g-code)))))))))
+
+;; Build static-closure HOF specialization, tag-0 arithmetic, and copy-alias pins (`kind`: `'sclo-bad`, `'sclo-clean`,
+;; `'t0-add`, `'t0-odd`, `'eq-alias`; `sink-p`: nil = sink-free control).
+(def xav-a64-tag0-hof-sclo-dump ((kind sym) (sink-p bool)) -> list
+  (let ((snk (if sink-p '(str-x 5 0 0) '(cmp-i 0 7))))
+    (case kind
+      (sclo-bad
+       (list 'xa-air-a64-mir-dump "a64-test" nil nil
+         (list (list "xfn_t0_c" 0 48 t
+                 (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                   '(bl "rt_b_make_map") '(movz 1 8 0) '(movz 2 16 0) '(bl "rt_b_map_put") '(mov-rr 2 0)
+                   '(adr-lbl-add 0 "xclo_lam_t_9902" 4) '(movz 1 7 0) '(bl "rt_b_map_fold")
+                   '(movz 5 7 0) snk '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+               (list "xfn_lam_9902" 0 32 t '((lbl "xfn_lam_9902") (adr-lbl 0 "xfn_lam_9902") (ret))))))
+      (sclo-clean
+       (list 'xa-air-a64-mir-dump "a64-test" nil nil
+         (list (list "xfn_t0_c" 1 48 t
+                 '((lbl "xfn_t0_c") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+                   (movz 16 1 0) (stur-x 16 29 -8) (stur-x 22 29 -16)
+                   (adr-lbl-add 22 "xclo_lam_t_9903" 4)
+                   (bl "rt_b_make_map") (movz 1 8 0) (movz 2 16 0) (bl "rt_b_map_put") (mov-rr 2 0)
+                   (mov-rr 0 22) (movz 1 7 0) (bl "rt_b_map_fold")
+                   (movz 5 7 0) (str-x 5 0 0) (ldur-x 22 29 -16) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+               (list "xfn_lam_9903" 0 32 t '((lbl "xfn_lam_9903") (movz 0 7 0) (ret)))
+               (list "xfn_t0_g" 0 32 t '((lbl "xfn_t0_g") (adr-lbl 0 "xfn_t0_g") (ret))))))
+      ((t0-add t0-odd)
+       (let ((imm (if (eq kind 't0-odd) 5 432)))
+         (list 'xa-air-a64-mir-dump "a64-test" nil nil
+           (list (list "xfn_t0_c" 0 32 t
+                   (list '(lbl "xfn_t0_c") '(stp-pre 29 30 31 -2) '(mov-rr 29 31)
+                     '(movz 0 8 0) '(movz 1 16 0) '(bl "xfn_t0_w")
+                     '(and-bm 1 0 0 2) '(cmp-i 1 5) '(bcond "ne" ".Lend") '(movz 5 7 0) snk
+                     '(lbl ".Lend") '(movz 0 7 0) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))
+                 (list "xfn_t0_w" 1 48 t
+                   (list '(lbl "xfn_t0_w") '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
+                     '(movz 16 1 0) '(stur-x 16 29 -8) '(stur-x 19 29 -16) '(stur-x 23 29 -24)
+                     '(mov-rr 19 0) '(tst-bm 0 0 2) '(bcond "ne" ".Lerr")
+                     '(ubfm 23 1 61 60) '(adr-lbl 0 "xfn_t0_g") '(tst-bm 0 0 2) '(bcond "ne" ".Lerr")
+                     '(add-r 23 23 0) (list 'add-i 23 23 imm) '(add-r 0 19 23)
+                     '(ldur-x 19 29 -16) '(ldur-x 23 29 -24) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)
+                     '(lbl ".Lerr") '(bl "rt_err_not_num") '(brk 0)))
+                 (list "xfn_t0_g" 0 32 t '((lbl "xfn_t0_g") (movz 0 7 0) (ret)))))))
+      (else
+       (list 'xa-air-a64-mir-dump "a64-test" nil nil
+         (list (list "xfn_t0_c" 0 32 t
+                 '((lbl "xfn_t0_c") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+                   (adr-lbl 0 "xfn_t0_g") (movz 1 0 0) (movz 2 0 0) (movz 3 7 0) (bl "rt_alloc_clo")
+                   (bl "xfn_t0_w") (movz 5 7 0) (str-x 5 0 0)
+                   (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+               (list "xfn_t0_w" 1 48 t
+                 '((lbl "xfn_t0_w") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                   (movz 16 1 0) (stur-x 16 29 -8) (stur-x 20 29 -16)
+                   (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lerr") (ldur-x 17 0 12) (cbnz 17 ".Lerr")
+                   (mov-rr 9 0) (ldur-x 16 9 4) (blr 16)
+                   (mov-rr 20 0) (and-bm 1 0 0 2) (cmp-i 1 1) (bcond "ne" ".Lnil")
+                   (b ".Ldone")
+                   (lbl ".Lnil") (cmp-i 0 7) (bcond "eq" ".Ldone")
+                   (lbl ".Lerr") (bl "rt_err_type") (brk 0)
+                   (lbl ".Ldone") (mov-rr 0 20) (ldur-x 20 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+               (list "xfn_t0_g" 0 32 t '((lbl "xfn_t0_g") (adr-lbl-add 0 "xstr_0" 2) (ret)))))))))
+
+;; Negative AArch64 forgery fixtures (part 10): HOF empty-container `init` pass-through (`rt_b_map_fold`, `rt_b_pfold`,
+;; `rt_acr_pfold`, `rt_tail_guard`, wrappers), `rt_b_xa_try` `#(ok r)` vector laundering, static-closure & `tag0` guards.
+(def xav-a64-neg-tag0-pro-cases-j () -> list
+  (let ((err "forbidden store through static code/data label address x0")
+        (err2 "forbidden store through static code/data label address x2"))
+    (list
+      (list "a64-neg-sa-tag0-hof-map-fold-init" t (xav-a64-tag0-hof-init-dump 'map-fold-init t) err)
+      (list "a64-neg-sa-tag0-hof-map-fold-init-t5" t (xav-a64-tag0-hof-init-dump 'map-fold-init-t5 t) err)
+      (list "a64-neg-sa-tag0-hof-map-fold-init-tg" t (xav-a64-tag0-hof-init-dump 'map-fold-init-tg t) err)
+      (list "a64-neg-sa-tag0-hof-pfold-init" nil (xav-a64-tag0-hof-init-dump 'pfold-init t) err)
+      (list "a64-neg-sa-tag0-hof-acr-pfold-init" nil (xav-a64-tag0-hof-init-dump 'acr-pfold-init t) err)
+      (list "a64-neg-sa-tag0-hof-wrap-init" t (xav-a64-tag0-hof-init-dump 'wrap-init t) err)
+      (list "a64-neg-sa-tag0-hof-wrap-init-tg" t (xav-a64-tag0-hof-init-dump 'wrap-init-tg t) err)
+      (list "a64-neg-sa-tag0-hof-xa-try-spill" nil (xav-a64-tag0-xtry-dump 'spill t) err2)
+      (list "a64-neg-sa-tag0-hof-xa-try-alu" nil (xav-a64-tag0-xtry-dump 'alu t) err2)
+      (list "a64-neg-sa-tag0-hof-xa-try-at" nil (xav-a64-tag0-xtry-dump 'at t) err)
+      (list "a64-neg-sa-tag0-hof-xa-try-t5" nil (xav-a64-tag0-xtry-dump 't5 t) err2)
+      (list "a64-neg-sa-tag0-hof-xa-try-wrap" nil (xav-a64-tag0-xtry-dump 'wrap t) err2)
+      (list "a64-neg-sa-tag0-hof-xa-try-wrap-tail" nil (xav-a64-tag0-xtry-dump 'wrap-tail t) err2)
+      (list "a64-neg-sa-tag0-hof-xa-try-wrap-unpk" nil (xav-a64-tag0-xtry-dump 'wrap-unpk t) err)
+      (list "a64-neg-sa-tag0-hof-xa-try-wrap-unpk-at" nil (xav-a64-tag0-xtry-dump 'wrap-unpk-at t) err)
+      (list "a64-neg-sa-tag0-hof-xa-try-mapfold-init" nil (xav-a64-tag0-xtry-dump 'mapfold-init t) err2)
+      (list "a64-neg-sa-tag0-hof-xa-try-join" nil (xav-a64-tag0-xtry-cfg-dump 'join t) err2)
+      (list "a64-neg-sa-tag0-hof-xa-try-spill-join" nil (xav-a64-tag0-xtry-cfg-dump 'spill-join t) err2)
+      (list "a64-neg-sa-tag0-hof-xa-try-slot-reload" nil (xav-a64-tag0-xtry-cfg-dump 'slot-reload t) err2)
+      (list "a64-neg-sa-tag0-hof-xa-try-wrap-spill" nil (xav-a64-tag0-xtry-cfg-dump 'wrap-spill t) err)
+      (list "a64-neg-sa-tag0-hof-sclo-bad" t (xav-a64-tag0-hof-sclo-dump 'sclo-bad t) err)
+      (list "a64-neg-sa-tag0-sum-t0-odd-imm" t (xav-a64-tag0-hof-sclo-dump 't0-odd t) err))))
+
+;; Positive controls for HOF `init` pass-through, `rt_b_xa_try` vector unpacking, static-closure HOF, `tag0`, & FP isolation.
+(def xav-a64-pos-tag0-pro-cases-e () -> list
+  (list
+    (list "a64-pos-sa-tag0-hof-map-fold-init-sinkfree" t (xav-a64-tag0-hof-init-dump 'map-fold-init nil))
+    (list "a64-pos-sa-tag0-hof-pfold-init-sinkfree" nil (xav-a64-tag0-hof-init-dump 'pfold-init nil))
+    (list "a64-pos-sa-tag0-hof-acr-pfold-init-sinkfree" nil (xav-a64-tag0-hof-init-dump 'acr-pfold-init nil))
+    (list "a64-pos-sa-tag0-hof-wrap-init-sinkfree" t (xav-a64-tag0-hof-init-dump 'wrap-init nil))
+    (list "a64-pos-sa-tag0-hof-fp-no-flood" t (xav-a64-tag0-hof-init-dump 'fp-no-flood t))
+    (list "a64-pos-sa-tag0-hof-fp-no-stin" t (xav-a64-tag0-hof-init-dump 'fp-no-stin t))
+    (list "a64-pos-sa-tag0-hasgen-lane4" t (xav-a64-tag0-hof-init-dump 'hasgen-lane4 t))
+    (list "a64-pos-sa-tag0-hof-xa-try-unpk-t1" nil (xav-a64-tag0-xtry-dump 'unpk-t1 t))
+    (list "a64-pos-sa-tag0-hof-xa-try-wrap-nt5" nil (xav-a64-tag0-xtry-dump 'wrap-nt5 t))
+    (list "a64-pos-sa-tag0-hof-xa-try-wrap-sinkfree" nil (xav-a64-tag0-xtry-dump 'wrap nil))
+    (list "a64-pos-sa-tag0-hof-xa-try-wrap-unpk-sinkfree" nil (xav-a64-tag0-xtry-dump 'wrap-unpk nil))
+    (list "a64-pos-sa-tag0-hof-xa-try-mapfold-init-sinkfree" nil (xav-a64-tag0-xtry-dump 'mapfold-init nil))
+    (list "a64-pos-sa-tag0-hof-xa-try-join-sinkfree" nil (xav-a64-tag0-xtry-cfg-dump 'join nil))
+    (list "a64-pos-sa-tag0-hof-xa-try-spill-join-sinkfree" nil (xav-a64-tag0-xtry-cfg-dump 'spill-join nil))
+    (list "a64-pos-sa-tag0-hof-xa-try-slot-reload-sinkfree" nil (xav-a64-tag0-xtry-cfg-dump 'slot-reload nil))
+    (list "a64-pos-sa-tag0-hof-xa-try-wrap-spill-sinkfree" nil (xav-a64-tag0-xtry-cfg-dump 'wrap-spill nil))
+    (list "a64-pos-sa-tag0-hof-xa-try-wrap-spill-nt5" nil (xav-a64-tag0-xtry-cfg-dump 'wrap-spill-nt5 t))
+    (list "a64-pos-sa-tag0-hof-sclo-bad-sinkfree" t (xav-a64-tag0-hof-sclo-dump 'sclo-bad nil))
+    (list "a64-pos-sa-tag0-hof-sclo-clean" t (xav-a64-tag0-hof-sclo-dump 'sclo-clean t))
+    (list "a64-pos-sa-tag0-sum-t0-add" t (xav-a64-tag0-hof-sclo-dump 't0-add t))
+    (list "a64-pos-sa-tag0-sum-t0-odd-sinkfree" t (xav-a64-tag0-hof-sclo-dump 't0-odd nil))
+    (list "a64-pos-sa-tag0-sum-eq-alias" t (xav-a64-tag0-hof-sclo-dump 'eq-alias t))))
