@@ -11,7 +11,8 @@
     x64blkstate-sidx x64blkstate-ldelta x64blkstate-killed rollback-x64-slets join-x64-if-facts
     load-slot-raw store-slot-raw
     expr-f32-i32-bounds build-kconst-i32-map lookup-kconst-i32-bounds emit-clamp-gpr-bd try-emit-pack4-shuf
-    scaled-u32-ivar resolve-sib-fast mem-src-of commutable-mem-p t0-safe-rhs-p)
+    scaled-u32-ivar resolve-sib-fast mem-src-of commutable-mem-p t0-safe-rhs-p
+    try-emit-floor4 try-emit-peephole)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.eval :as ev)
@@ -770,4 +771,541 @@
            ((ir/XIBin _ _ u v)
             (or (and (fx>= (funcall dreg u) 0) (fx>= (funcall dreg v) 0))
                 (and (fx>= (funcall dreg u) 0) (match v ((ir/XInt _ _) t) (_ nil)))))
-           (_ nil)))))))
+           (_ nil))))))
+
+  ;; Free any `LocSlot`s scheduled at indices `idx .. idx + 3` in `pf` from `lp`.
+  (def- free-4-at ((lp ra/LocPool) (pf (map i64 (list ra/LocSlot))) (idx i64)) -> ra/LocPool
+    (let* ((f1 (lambda ((l ra/LocPool) (i i64)) -> ra/LocPool
+                 (if-some (fl (map-get pf i)) (ra/lp-free-list l fl) l))))
+      (funcall f1 (funcall f1 (funcall f1 (funcall f1 lp idx) (fx+ idx 1)) (fx+ idx 2)) (fx+ idx 3))))
+
+  ;; Match exact 4-statement `floor(x)` + `x - floor(x)` sequence (`kt = CvtFI32 x; ktf = CvtS kt; kf = Select(x < ktf, kt-1, kt); rf = x - CvtS kf`)
+  ;; for `|x| < 16384` (`expr-in-s14-p`) and emit 0-ULP bit-exact `vroundss $9 + vcvttss2si + vxorps + vaddss + vsubss`.
+  (def try-emit-floor4 ((b enc/X64Buf) (loc-base i64) (stride i64) (ymm-p bool)
+                        (lp ra/LocPool) (env (map str ra/LocSlot))
+                        (gowners (map i64 (pair str ra/LocSlot)))
+                        (nn (map str bool)) (ss (list ir/Stmt)) (idx i64)
+                        (recycle bool) (vcap i64) (gcap i64) (lu-map (map i64 i64))
+                        (pf (map i64 (list ra/LocSlot))))
+      -> (? (pair enc/X64Buf (pair ra/LocPool (pair (map str ra/LocSlot)
+                                (pair (map i64 (pair str ra/LocSlot))
+                                  (pair (map str bool) (pair (map i64 (list ra/LocSlot)) (list ir/Stmt))))))))
+    (if (or (not recycle) (null ss) (null (cdr ss)) (null (cdr (cdr ss))) (null (cdr (cdr (cdr ss))))) nil
+      (let ((s0 (car ss)) (s1 (car (cdr ss))) (s2 (car (cdr (cdr ss)))) (s3 (car (cdr (cdr (cdr ss)))))
+            (tail (cdr (cdr (cdr (cdr ss))))))
+        (match s0
+          ((ir/SLet kt (ir/TI32) (ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) (ir/XVar x)))
+           (match s1
+             ((ir/SLet ktf (ir/TF32) (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) (ir/XVar kt1)))
+              (match s2
+                ((ir/SLet kf (ir/TI32)
+                   (ir/XSelect (ir/TI32)
+                     (ir/XFCmp (ir/FLt) (ir/TF32) (ir/XVar x2) (ir/XVar ktf2))
+                     (ir/XIBin (ir/ISubW) (ir/TI32) (ir/XVar kt2) (ir/XInt (ir/TI32) 1))
+                     (ir/XVar kt3)))
+                 (match s3
+                   ((ir/SLet rf (ir/TF32)
+                      (ir/XFBin (ir/FSub) (ir/TF32) (ir/XVar x3) (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) (ir/XVar kf3))))
+                    (let* ((sl-x (map-get env x))
+                           (rx (if (and (not (null sl-x)) (ra/LocSlot-is-reg sl-x)) (ra/LocSlot-idx sl-x) -1))
+                           (lu0 (or (map-get lu-map idx) idx))
+                           (lu1 (or (map-get lu-map (fx+ idx 1)) (fx+ idx 1)))
+                           (lu2 (or (map-get lu-map (fx+ idx 2)) (fx+ idx 2)))
+                           (lu3 (or (map-get lu-map (fx+ idx 3)) (fx+ idx 3))))
+                      (if (and (fx>= rx 0) (equal kt1 kt) (equal x2 x) (equal ktf2 ktf) (equal kt2 kt) (equal kt3 kt)
+                               (equal x3 x) (equal kf3 kf)
+                               (fx<= lu0 (fx+ idx 2)) (fx<= lu1 (fx+ idx 2))
+                               (not (equal kt kf)) (not (equal kt rf)) (not (equal ktf kf)) (not (equal ktf rf))
+                               (not (equal kt x)) (not (equal ktf x)) (not (equal kf rf)) (not (equal kf x)) (not (equal rf x))
+                               (ops/expr-in-s14-p nn (ir/XVar x)))
+                        (let* ((ak (ra/lp-alloc-caps lp (ir/TI32) vcap gcap)) (sl-kf (car ak)) (lp1 (cdr ak))
+                               (ar (ra/lp-alloc-caps lp1 (ir/TF32) vcap gcap)) (sl-rf (car ar)) (lp2 (cdr ar))
+                               (b1 (enc/x-vroundss-rr b 2 rx rx 9))
+                               (b2 (if (ra/LocSlot-is-reg sl-kf)
+                                     (enc/x-vcvttss2si b1 (ra/LocSlot-idx sl-kf) 2)
+                                     (store-slot-raw (enc/x-vcvttss2si b1 (ops/SCR-G0) 2) sl-kf (ops/SCR-G0) loc-base stride ymm-p)))
+                               (b3 (enc/x-vfp-rr (enc/x-vfp-rr b2 0 87 3 3 3) 2 88 2 2 3))
+                               (b4 (if (ra/LocSlot-is-reg sl-rf)
+                                     (enc/x-vfp-rr b3 2 92 (ra/LocSlot-idx sl-rf) rx 2)
+                                     (store-slot-raw (enc/x-vfp-rr b3 2 92 0 rx 2) sl-rf 0 loc-base stride ymm-p)))
+                               (pf1 (ops/sched-free (ops/sched-free pf lu2 sl-kf) lu3 sl-rf))
+                               (lp3 (free-4-at lp2 pf1 idx))
+                               (env1 (map-put (map-put env kf sl-kf) rf sl-rf))
+                               (e0 (match s0 ((ir/SLet _ _ e) e) (_ (ir/XVar x))))
+                               (e1 (match s1 ((ir/SLet _ _ e) e) (_ (ir/XVar x))))
+                               (e2 (match s2 ((ir/SLet _ _ e) e) (_ (ir/XVar x))))
+                               (e3 (match s3 ((ir/SLet _ _ e) e) (_ (ir/XVar x))))
+                               (go1 (ra/gowners-after-slet gowners lp env env1 kf e2))
+                               (nn1 (map-put
+                                      (ops/nn-update-var
+                                        (ops/nn-update-var
+                                          (ops/nn-update-var (ops/nn-update-var nn kt e0) ktf e1)
+                                          kf e2)
+                                        rf e3)
+                                      (cat "__unit_" rf) t)))
+                          (cons b4 (cons lp3 (cons env1 (cons go1 (cons nn1 (cons pf1 tail)))))))
+                        nil)))
+                   (_ nil)))
+                (_ nil)))
+             (_ nil)))
+          (_ nil)))))
+
+  ;; Parsed table descriptor for AVX2 8-wide YMM LUT gather batch (`fm4_synth`, `wt_synth`, etc.).
+  (struct LutTab
+    (out-nm str) (out-pos i64) (rn str) (mbits i64) (add1 bool)
+    (base-var str) (base-sh i64) (base-lo i64) (base-hi i64) (safe-p bool))
+
+  ;; Parse optional table-frame base `(IMulc (1<<sh) (IVar bv | IClamp lo hi (IVar bv)))` -> `(bv . (sh . (lo . hi)))`.
+  (def- parse-lut-base ((ix ir/IExpr)) -> (? (pair str (pair i64 (pair i64 i64))))
+    (match ix
+      ((ir/IMulc sc inner)
+       (let ((sh (ops/pow2-sh sc 0)))
+         (if (fx<= sh 0) nil
+           (match inner
+             ((ir/IVar bv) (cons bv (cons sh (cons 0 -1))))
+             ((ir/IClamp lo hi (ir/IVar bv)) (if (fx<= lo hi) (cons bv (cons sh (cons lo hi))) nil))
+             (_ nil)))))
+      (_ nil)))
+
+  ;; Parse inner masked index `(IMask m (IVar ik))` or `(IMask m (IAdd (IVar ik) 1))` -> `(m . add1)`.
+  (def- parse-lut-mask ((ik str) (ix ir/IExpr)) -> (? (pair i64 bool))
+    (match ix
+      ((ir/IMask m inner)
+       (if (or (fx< m 1) (fx> m 16)) nil
+         (match inner
+           ((ir/IVar v) (if (equal v ik) (cons m nil) nil))
+           ((ir/IAdd (ir/IVar v) (ir/IConst 1)) (if (equal v ik) (cons m t) nil))
+           ((ir/IAdd (ir/IConst 1) (ir/IVar v)) (if (equal v ik) (cons m t) nil))
+           (_ nil))))
+      (_ nil)))
+
+  ;; Parse LUT load index `ix` using lane index var `ik` -> `LutTab` (with empty `out-nm` and `out-pos = 0`).
+  (def- parse-lut-ix ((rn str) (ik str) (ix ir/IExpr)) -> (? LutTab)
+    (if-some (mk (parse-lut-mask ik ix))
+      (make-LutTab "" 0 rn (car mk) (cdr mk) "" 0 0 -1 nil)
+      (match ix
+        ((ir/IAdd a b)
+         (let ((r1 (if-some (bs (parse-lut-base a))
+                     (if-some (mk (parse-lut-mask ik b))
+                       (if (fx>= (car (cdr bs)) (car mk))
+                         (make-LutTab "" 0 rn (car mk) (cdr mk) (car bs) (car (cdr bs))
+                                      (car (cdr (cdr bs))) (cdr (cdr (cdr bs))) nil) nil)
+                       nil) nil)))
+           (if (not (null r1)) r1
+             (if-some (bs (parse-lut-base b))
+               (if-some (mk (parse-lut-mask ik a))
+                 (if (fx>= (car (cdr bs)) (car mk))
+                   (make-LutTab "" 0 rn (car mk) (cdr mk) (car bs) (car (cdr bs))
+                                (car (cdr (cdr bs))) (cdr (cdr (cdr bs))) nil) nil)
+                 nil) nil))))
+        (_ nil))))
+
+  ;; True when two `LutTab` descriptors represent identical table/mask/base shapes across lanes.
+  (def- lut-tab-eq-p ((a LutTab) (b LutTab)) -> bool
+    (and (equal (LutTab-rn a) (LutTab-rn b)) (fx= (LutTab-mbits a) (LutTab-mbits b))
+         (equal (LutTab-add1 a) (LutTab-add1 b)) (equal (LutTab-base-var a) (LutTab-base-var b))
+         (fx= (LutTab-base-sh a) (LutTab-base-sh b)) (fx= (LutTab-base-lo a) (LutTab-base-lo b))
+         (fx= (LutTab-base-hi a) (LutTab-base-hi b))))
+
+  ;; Collect `1..4` LUT load statements for lane 0 -> `(tabs . (vnames . rest-ss))`.
+  (def- match-lane0-loads ((ss (list ir/Stmt)) (ik str) (n i64) (tabs (list LutTab)) (vs (list str)))
+      -> (pair (list LutTab) (pair (list str) (list ir/Stmt)))
+    (if (or (null ss) (fx>= n 4)) (cons (reverse tabs) (cons (reverse vs) ss))
+      (match (car ss)
+        ((ir/SLet nm (ir/TF32) (ir/XLoad (ir/TF32) rn ix))
+         (if-some (tb (parse-lut-ix rn ik ix))
+           (match-lane0-loads (cdr ss) ik (fx+ n 1) (cons tb tabs) (cons nm vs))
+           (cons (reverse tabs) (cons (reverse vs) ss))))
+        (_ (cons (reverse tabs) (cons (reverse vs) ss))))))
+
+  ;; Verify `want` LUT load statements for lane `k > 0` -> `(vnames . rest-ss)` or `nil`.
+  (def- match-lanek-loads ((ss (list ir/Stmt)) (ik str) (want (list LutTab)) (vs (list str))) -> (? (pair (list str) (list ir/Stmt)))
+    (cond
+      ((null want) (cons (reverse vs) ss))
+      ((null ss) nil)
+      (t
+       (match (car ss)
+         ((ir/SLet nm (ir/TF32) (ir/XLoad (ir/TF32) rn ix))
+          (if-some (tb (parse-lut-ix rn ik ix))
+            (if (lut-tab-eq-p tb (car want))
+              (match-lanek-loads (cdr ss) ik (cdr want) (cons nm vs)) nil)
+            nil))
+         (_ nil)))))
+
+  ;; Match one scalar LUT lane (`s_k, i_k, f_k, loads...`) -> `(fk . (tabs . (vnames . rest-ss)))`.
+  (def- match-one-lut-lane ((ss (list ir/Stmt)) (vs-nm str) (lane i64) (want (list LutTab))) -> (? (pair str (pair (list LutTab) (pair (list str) (list ir/Stmt)))))
+    (if (or (null ss) (null (cdr ss)) (null (cdr (cdr ss))))
+      nil
+      (let ((s0 (car ss))
+            (s1 (car (cdr ss)))
+            (s2 (car (cdr (cdr ss))))
+            (r3 (cdr (cdr (cdr ss)))))
+        (match s0
+          ((ir/SLet sk (ir/TF32) (ir/XExtract (ir/TF32x4) ln (ir/XVar vn)))
+            (if (or (not (fx= ln lane)) (and (not (equal vs-nm "")) (not (equal vn vs-nm))))
+              nil
+              (match s1
+                ((ir/SLet ik (ir/TI32) (ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) (ir/XVar sk1)))
+                  (if (not (equal sk1 sk))
+                    nil
+                    (match s2
+                      ((ir/SLet fk (ir/TF32) (ir/XFBin (ir/FSub) (ir/TF32) (ir/XVar sk2)
+                                                       (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) (ir/XVar ik2))))
+                        (cond
+                          ((or (not (equal sk2 sk)) (not (equal ik2 ik))) nil)
+                          ((null want)
+                           (let ((r (match-lane0-loads r3 ik 0 nil nil)))
+                             (if (null (car r)) nil (cons fk (cons (car r) (cdr r))))))
+                          (t
+                           (if-some (r (match-lanek-loads r3 ik want nil))
+                             (cons fk (cons want r)) nil))))
+                      (_ nil))))
+                (_ nil))))
+          (_ nil)))))
+
+  ;; Match 4 consecutive scalar LUT lanes `base-lane .. base-lane + 3` -> `(f4 . (v4s . (tabs . rest-ss)))`.
+  (def- match-4-lut-lanes ((ss (list ir/Stmt)) (vs-nm str) (base-lane i64) (want (list LutTab)))
+      -> (? (pair (list str) (pair (list (list str)) (pair (list LutTab) (list ir/Stmt)))))
+    (if-some (r0 (match-one-lut-lane ss vs-nm base-lane want))
+      (let ((ts (car (cdr r0))))
+        (if-some (r1 (match-one-lut-lane (cdr (cdr (cdr r0))) vs-nm (fx+ base-lane 1) ts))
+          (if-some (r2 (match-one-lut-lane (cdr (cdr (cdr r1))) vs-nm (fx+ base-lane 2) ts))
+            (if-some (r3 (match-one-lut-lane (cdr (cdr (cdr r2))) vs-nm (fx+ base-lane 3) ts))
+              (cons (list (car r0) (car r1) (car r2) (car r3))
+                    (cons (list (car (cdr (cdr r0))) (car (cdr (cdr r1))) (car (cdr (cdr r2))) (car (cdr (cdr r3))))
+                          (cons ts (cdr (cdr (cdr r3))))))
+              nil) nil) nil))
+      nil))
+
+  ;; Unwrap optional `safe-v4` + 4-lane `XInsert` pack -> `(safe-p . (list v0 v1 v2 v3))` or `nil`.
+  (def- unpack-pack4-vars ((e ir/Expr)) -> (? (pair bool (list str)))
+    (let* ((sp (match e
+                 ((ir/XFUn (ir/FFlush) (ir/TF32x4) (ir/XGuard (ir/TF32x4) inner (ir/XSplat (ir/TF32x4) (ir/XF32 b))))
+                  (if (fx= (fxand b 4294967295) 0) (cons t inner) (cons nil e)))
+                 (_ (cons nil e)))))
+      (match (cdr sp)
+        ((ir/XInsert (ir/TF32x4) 3
+           (ir/XInsert (ir/TF32x4) 2
+             (ir/XInsert (ir/TF32x4) 1
+               (ir/XInsert (ir/TF32x4) 0 _ (ir/XVar a0)) (ir/XVar a1)) (ir/XVar a2)) (ir/XVar a3))
+         (cons (car sp) (list a0 a1 a2 a3)))
+        (_ nil))))
+
+  ;; Transpose `4` lists of `nt` lane var names into `nt` lists of `4` var names for table `t`.
+  (def- col-vars ((v4s (list (list str))) (t-idx i64)) -> (list str)
+    (list (nth t-idx (nth 0 v4s)) (nth t-idx (nth 1 v4s)) (nth t-idx (nth 2 v4s)) (nth t-idx (nth 3 v4s))))
+
+  ;; Match `nt` lo-half `pack4` statements against `lo-v4s` -> `(lo-nms . rest-ss)` or `nil`.
+  (def- match-lo-packs ((ss (list ir/Stmt)) (lo-v4s (list (list str))) (t-idx i64) (nt i64) (acc (list str))) -> (? (pair (list str) (list ir/Stmt)))
+    (cond
+      ((fx>= t-idx nt) (cons (reverse acc) ss))
+      ((null ss) nil)
+      (t
+       (match (car ss)
+         ((ir/SLet nm (ir/TF32x4) e)
+          (if-some (pk (unpack-pack4-vars e))
+            (if (and (not (car pk)) (equal (cdr pk) (col-vars lo-v4s t-idx)))
+              (match-lo-packs (cdr ss) lo-v4s (fx+ t-idx 1) nt (cons nm acc)) nil)
+            nil))
+         (_ nil)))))
+
+  ;; Match `nt` hi-half `(pack4 ; XInsert 4 [safe-v4])` pairs -> `(tabs-out . rest-ss)` or `nil`.
+  (def- match-hi-packs ((ss (list ir/Stmt)) (hi-v4s (list (list str))) (lo-nms (list str)) (tabs (list LutTab))
+                        (t-idx i64) (pos i64) (acc (list LutTab))) -> (? (pair (list LutTab) (list ir/Stmt)))
+    (cond
+      ((null tabs) (cons (reverse acc) ss))
+      ((or (null ss) (null (cdr ss))) nil)
+      (t
+       (match (car ss)
+         ((ir/SLet hnm (ir/TF32x4) e1)
+          (if-some (pk (unpack-pack4-vars e1))
+            (if (and (not (car pk)) (equal (cdr pk) (col-vars hi-v4s t-idx)))
+              (match (car (cdr ss))
+                ((ir/SLet onm (ir/TF32x4) e2)
+                 (let* ((sp (match e2
+                              ((ir/XFUn (ir/FFlush) (ir/TF32x4)
+                                        (ir/XGuard (ir/TF32x4) inner (ir/XSplat (ir/TF32x4) (ir/XF32 b))))
+                               (if (fx= (fxand b 4294967295) 0) (cons t inner) (cons nil e2)))
+                              (_ (cons nil e2))))
+                        (lnm (car lo-nms))
+                        (ok (match (cdr sp)
+                              ((ir/XInsert (ir/TF32x4) 4 (ir/XVar a) (ir/XVar b))
+                               (and (equal a lnm) (equal b hnm)))
+                              (_ nil)))
+                        (tb (car tabs)))
+                   (if ok
+                     (match-hi-packs (cdr (cdr ss)) hi-v4s (cdr lo-nms) (cdr tabs) (fx+ t-idx 1) (fx+ pos 2)
+                                     (cons (make-LutTab onm (fx+ pos 1) (LutTab-rn tb) (LutTab-mbits tb)
+                                                        (LutTab-add1 tb) (LutTab-base-var tb) (LutTab-base-sh tb)
+                                                        (LutTab-base-lo tb) (LutTab-base-hi tb) (car sp)) acc))
+                     nil)))
+                (_ nil))
+              nil)
+            nil))
+         (_ nil)))))
+
+  ;; Verify every non-output statement index in `[idx, end-idx]` has `lu <= end-idx` (dead after batch).
+  (def- lut-temps-dead-p ((lu-map (map i64 i64)) (cur i64) (end-idx i64) (keep (map i64 bool))) -> bool
+    (cond
+      ((fx> cur end-idx) t)
+      ((or (map-get keep cur) nil) (lut-temps-dead-p lu-map (fx+ cur 1) end-idx keep))
+      ((fx> (or (map-get lu-map cur) cur) end-idx) nil)
+      (t (lut-temps-dead-p lu-map (fx+ cur 1) end-idx keep))))
+
+  ;; Check all `LutTab` base vars exist in `env` and no table needs both `RDI` for `Lconst` and `RDI` for `base-var`.
+  (def- lut-tabs-valid-p ((p sc/Program) (remap (map str str)) (kregs (map str i64))
+                          (env (map str ra/LocSlot)) (tabs (list LutTab))) -> bool
+    (if (null tabs) t
+      (let* ((tb (car tabs))
+             (bv (LutTab-base-var tb))
+             (rnm (or (map-get remap (LutTab-rn tb)) (LutTab-rn tb)))
+             (r (ir/kernel-find-region (sc/program-kernel p) rnm))
+             (is-k (and (not (null r)) (ir/rkind-const-p (ir/region-kind r))))
+             (kreg (or (map-get kregs rnm) -1))
+             (bv-ok (or (equal bv "") (not (null (map-get env bv))))))
+        (if (and (not (null r)) bv-ok (not (and is-k (fx< kreg 0) (not (equal bv "")))))
+          (lut-tabs-valid-p p remap kregs env (cdr tabs)) nil))))
+
+  ;; Allocate YMM `LocSlot`s for `tabs` -> `(pairs . lp-out)` where each pair is `(LutTab . LocSlot)`.
+  (def- alloc-lut-slots ((tabs (list LutTab)) (lp ra/LocPool) (vcap i64) (gcap i64)
+                         (acc (list (pair LutTab ra/LocSlot)))) -> (pair (list (pair LutTab ra/LocSlot)) ra/LocPool)
+    (if (null tabs) (cons (reverse acc) lp)
+      (let ((ap (ra/lp-alloc-caps lp (ir/TF32x4) vcap gcap)))
+        (alloc-lut-slots (cdr tabs) (cdr ap) vcap gcap (cons (cons (car tabs) (car ap)) acc)))))
+
+  ;; Emit clamp on `RDI (7)` against `[lo, hi]` with ZERO extra scratch GPRs (skips proven-in-bounds bounds via `ib`).
+  (def- emit-clamp-edi ((b enc/X64Buf) (ib (map str (pair i64 i64))) (bv str) (lo i64) (hi i64)) -> enc/X64Buf
+    (if (fx< hi lo) b
+      (let* ((bd (ops/iexpr-bounds ib (ir/IVar bv)))
+             (need-lo (or (null bd) (fx< (car bd) lo)))
+             (need-hi (or (null bd) (fx> (cdr bd) hi)))
+             (b1 (if (not need-lo) b
+                   (let* ((lp (enc/buf-new-lbl b)) (l-ok (car lp)) (b0 (cdr lp)))
+                     (enc/buf-def-lbl
+                       (enc/x-mov-ri32 (enc/x-jcc (enc/x-alu-ri b0 7 0 (enc/RDI) lo) (enc/CC-GE) l-ok) 0 (enc/RDI) lo)
+                       l-ok)))))
+        (if (not need-hi) b1
+          (let* ((lp (enc/buf-new-lbl b1)) (l-ok (car lp)) (b0 (cdr lp)))
+            (enc/buf-def-lbl
+              (enc/x-mov-ri32 (enc/x-jcc (enc/x-alu-ri b0 7 0 (enc/RDI) hi) (enc/CC-LE) l-ok) 0 (enc/RDI) hi)
+              l-ok))))))
+
+  ;; Emit 4-lane scalar gather (`vmovss` + 3x `vinsertps [base + r*4 + disp]`) for one `LutTab` half (`half` in `{0, 1}`).
+  (def- emit-lut-tab-half ((b enc/X64Buf) (p sc/Program) (remap (map str str)) (loc-base i64) (stride i64)
+                           (ib (map str (pair i64 i64))) (kregs (map str i64)) (env (map str ra/LocSlot))
+                           (tb LutTab) (sl ra/LocSlot) (half i64) (need-mask bool)) -> enc/X64Buf
+    (let* ((mask (fx- (fxshl 1 (LutTab-mbits tb)) 1))
+           (b0 (if (not need-mask) b
+                 (enc/x-alu-ri (enc/x-alu-ri (enc/x-alu-ri (enc/x-alu-ri b 4 0 0 mask) 4 0 1 mask) 4 0 2 mask) 4 0 6 mask)))
+           (bv (LutTab-base-var tb))
+           (b1 (if (equal bv "") b0
+                 (let* ((bsl (or (map-get env bv) (error "emit_x64_fold: missing lut base var")))
+                        (ba (if (ra/LocSlot-is-reg bsl)
+                              (enc/x-mov-rr b0 0 (enc/RDI) (ra/LocSlot-idx bsl))
+                              (load-slot-raw b0 bsl (enc/RDI) loc-base stride t)))
+                        (bb (emit-clamp-edi ba ib bv (LutTab-base-lo tb) (LutTab-base-hi tb)))
+                        (bc (enc/x-shift-ri bb 4 0 (enc/RDI) (LutTab-base-sh tb))))
+                   (enc/x-alu-rr (enc/x-alu-rr (enc/x-alu-rr (enc/x-alu-rr bc 0 0 0 (enc/RDI)) 0 0 1 (enc/RDI))
+                                               0 0 2 (enc/RDI)) 0 0 6 (enc/RDI)))))
+           (rnm (or (map-get remap (LutTab-rn tb)) (LutTab-rn tb)))
+           (r (ir/kernel-find-region (sc/program-kernel p) rnm))
+           (is-k (and (not (null r)) (ir/rkind-const-p (ir/region-kind r))))
+           (kreg (or (map-get kregs rnm) -1))
+           (b2 (if (and is-k (fx< kreg 0)) (enc/x-lea-rip b1 (enc/RDI) (cat "Lconst_" rnm)) b1))
+           (base (if is-k (if (fx>= kreg 0) kreg (enc/RDI)) (enc/RBX)))
+           (disp (if is-k 0
+                   (if-some (pl (lay/layout-find (sc/program-layout p) rnm))
+                     (lay/placed-offset pl) (error (cat "emit_x64_fold: missing slab region " rnm)))))
+           (dx (if (and (fx= half 0) (ra/LocSlot-is-reg sl)) (ra/LocSlot-idx sl) 0))
+           (b3 (enc/x-vmov-rsib b2 4 dx base 0 4 disp))
+           (b4 (enc/x-vinsertps-rsib b3 dx dx base 1 4 disp 16))
+           (b5 (enc/x-vinsertps-rsib b4 dx dx base 2 4 disp 32))
+           (b6 (enc/x-vinsertps-rsib b5 dx dx base 6 4 disp 48)))
+      (cond
+        ((and (fx= half 0) (ra/LocSlot-is-reg sl)) b6)
+        ((and (fx= half 1) (ra/LocSlot-is-reg sl)) (enc/x-vinsertf128-rr b6 (ra/LocSlot-idx sl) (ra/LocSlot-idx sl) 0 1))
+        (t (enc/x-vmov-mr b6 16 (enc/RSP) (fx+ (fx+ loc-base (fx* (ra/LocSlot-idx sl) stride)) (fx* half 16)) 0)))))
+
+  ;; Emit all `add0` or `add1` tables in `ps` for `half`, re-masking after any table that added a base offset.
+  (def- emit-lut-group ((b enc/X64Buf) (p sc/Program) (remap (map str str)) (loc-base i64) (stride i64)
+                        (ib (map str (pair i64 i64))) (kregs (map str i64)) (env (map str ra/LocSlot))
+                        (ps (list (pair LutTab ra/LocSlot))) (half i64) (dirty bool)) -> (pair enc/X64Buf bool)
+    (if (null ps) (cons b dirty)
+      (let* ((tb (car (car ps))) (sl (cdr (car ps)))
+             (b1 (emit-lut-tab-half b p remap loc-base stride ib kregs env tb sl half dirty))
+             (dirty1 (not (equal (LutTab-base-var tb) ""))))
+        (emit-lut-group b1 p remap loc-base stride ib kregs env (cdr ps) half dirty1))))
+
+  ;; Emit one full 4-lane half (`src-xmm` = `2` for lo, `3` for hi) across `add0` then `add1` table groups.
+  (def- emit-lut-half-all ((b enc/X64Buf) (p sc/Program) (remap (map str str)) (loc-base i64) (stride i64)
+                           (ib (map str (pair i64 i64))) (kregs (map str i64)) (env (map str ra/LocSlot))
+                           (a0 (list (pair LutTab ra/LocSlot))) (a1 (list (pair LutTab ra/LocSlot)))
+                           (src-xmm i64) (half i64)) -> enc/X64Buf
+    (let* ((b1 (enc/x-vpextrd (enc/x-vpextrd (enc/x-vpextrd (enc/x-vmovd-rx b 0 src-xmm) 1 src-xmm 1) 2 src-xmm 2) 6 src-xmm 3))
+           (r0 (emit-lut-group b1 p remap loc-base stride ib kregs env a0 half t)))
+      (if (null a1) (car r0)
+        (let ((b2 (enc/x-alu-ri (enc/x-alu-ri (enc/x-alu-ri (enc/x-alu-ri (car r0) 0 0 0 1) 0 0 1 1) 0 0 2 1) 0 0 6 1)))
+          (car (emit-lut-group b2 p remap loc-base stride ib kregs env a1 half t))))))
+
+  ;; Emit 8-wide YMM `safe32` on every `LutTab` output marked `safe-p` (runs after both halves when `ymm2/3` are dead).
+  (def- emit-lut-safes ((b enc/X64Buf) (loc-base i64) (stride i64) (pin-p bool)
+                        (ps (list (pair LutTab ra/LocSlot)))) -> enc/X64Buf
+    (if (null ps)
+      b
+      (let* ((tb (car (car ps)))
+             (sl (cdr (car ps)))
+             (b1
+               (cond
+                 ((not (LutTab-safe-p tb)) b)
+                 ((ra/LocSlot-is-reg sl)
+                  (ops/emit-safe-f32-w b (ir/TF32x4) (ra/LocSlot-idx sl) (ra/LocSlot-idx sl) pin-p t))
+                 (t
+                  (let* ((off (fx+ loc-base (fx* (ra/LocSlot-idx sl) stride)))
+                         (ba (enc/x-vmov256-rm b 16 0 (enc/RSP) off))
+                         (bb (ops/emit-safe-f32-w ba (ir/TF32x4) 0 0 pin-p t)))
+                    (enc/x-vmov256-mr bb 16 (enc/RSP) off 0))))))
+        (emit-lut-safes b1 loc-base stride pin-p (cdr ps)))))
+
+  ;; Free all `LocSlot`s scheduled at indices `cur .. end-idx` in `pf` from `lp`.
+  (def- free-range-at ((lp ra/LocPool) (pf (map i64 (list ra/LocSlot))) (cur i64) (end-idx i64)) -> ra/LocPool
+    (if (fx> cur end-idx) lp
+      (free-range-at (if-some (fl (map-get pf cur)) (ra/lp-free-list lp fl) lp) pf (fx+ cur 1) end-idx)))
+
+  ;; Split `(LutTab . LocSlot)` list into `(add0-list . add1-list)` preserving order.
+  (def- split-lut-add ((ps (list (pair LutTab ra/LocSlot))) (a0 (list (pair LutTab ra/LocSlot)))
+                       (a1 (list (pair LutTab ra/LocSlot)))) -> (pair (list (pair LutTab ra/LocSlot)) (list (pair LutTab ra/LocSlot)))
+    (cond
+      ((null ps) (cons (reverse a0) (reverse a1)))
+      ((LutTab-add1 (car (car ps)))
+       (split-lut-add (cdr ps) a0 (cons (car ps) a1)))
+      (t (split-lut-add (cdr ps) (cons (car ps) a0) a1))))
+
+  ;; Finalize `env`, `pf`, `nn` updates for all emitted `LutTab` outputs.
+  (def- finish-lut-outputs ((ps (list (pair LutTab ra/LocSlot))) (idx i64) (lu-map (map i64 i64))
+                            (env (map str ra/LocSlot)) (pf (map i64 (list ra/LocSlot))) (nn (map str bool))) -> (pair (map str ra/LocSlot) (pair (map i64 (list ra/LocSlot)) (map str bool)))
+    (if (null ps)
+      (cons env (cons pf nn))
+      (let* ((tb (car (car ps)))
+             (sl (cdr (car ps)))
+             (nm (LutTab-out-nm tb))
+             (pos (fx+ idx (LutTab-out-pos tb)))
+             (lu (or (map-get lu-map pos) pos))
+             (fin
+               (or (LutTab-safe-p tb)
+                 (map-get nn (cat "__freg_" (LutTab-rn tb)))
+                 nil))
+             (nn1
+               (cond
+                 ((ops/reserved-ib-name-p nm) nn)
+                 (fin (map-put (map-put nn nm t) (cat "__fin_" nm) t))
+                 (t (map-del (map-del nn nm) (cat "__fin_" nm))))))
+        (finish-lut-outputs (cdr ps) idx lu-map (map-put env nm sl) (ops/sched-free pf lu sl) nn1))))
+
+  ;; Match & emit a widened 8-wide YMM LUT gather batch (`fm4_synth`, `wt_synth`) with `vcvttps2dq` + `vcvtdq2ps` + zero-spill `vinsertps`.
+  (def- try-emit-lut8 ((b enc/X64Buf) (p sc/Program) (remap (map str str)) (loc-base i64) (stride i64)
+                       (ymm-p bool) (pin-p bool) (ib (map str (pair i64 i64))) (kregs (map str i64))
+                       (lp ra/LocPool) (env (map str ra/LocSlot)) (gowners (map i64 (pair str ra/LocSlot)))
+                       (nn (map str bool)) (ss (list ir/Stmt)) (idx i64) (recycle bool)
+                       (vcap i64) (gcap i64) (lu-map (map i64 i64)) (pf (map i64 (list ra/LocSlot))))
+      -> (? (pair enc/X64Buf (pair ra/LocPool (pair (map str ra/LocSlot)
+                                (pair (map i64 (pair str ra/LocSlot))
+                                  (pair (map str bool) (pair (map i64 (list ra/LocSlot))
+                                    (pair i64 (list ir/Stmt)))))))))
+    (if (or (not ymm-p) (not recycle) (null ss)) nil
+      (let ((vs-nm (match (car ss)
+                     ((ir/SLet _ (ir/TF32) (ir/XExtract (ir/TF32x4) 0 (ir/XVar vn))) vn)
+                     (_ ""))))
+        (if (or (equal vs-nm "") (null (map-get env vs-nm)) (not (ops/expr-in-i32-range-p nn (ir/XVar vs-nm)))) nil
+          (if-some (mlo (match-4-lut-lanes ss vs-nm 0 nil))
+            (let* ((lo-f (car mlo)) (lo-v4s (car (cdr mlo))) (tabs0 (car (cdr (cdr mlo))))
+                   (ss1 (cdr (cdr (cdr mlo)))) (nt (len tabs0)))
+              (if (null ss1) nil
+                (match (car ss1)
+                  ((ir/SLet vf-lo (ir/TF32x4) e-vfl)
+                   (if-some (pkf (unpack-pack4-vars e-vfl))
+                     (if (or (car pkf) (not (equal (cdr pkf) lo-f))) nil
+                       (if-some (lpk (match-lo-packs (cdr ss1) lo-v4s 0 nt nil))
+                         (if-some (mhi (match-4-lut-lanes (cdr lpk) vs-nm 4 tabs0))
+                           (let* ((hi-f (car mhi)) (hi-v4s (car (cdr mhi))) (ss3 (cdr (cdr (cdr mhi)))))
+                             (if (or (null ss3) (null (cdr ss3))) nil
+                               (match (car ss3)
+                                 ((ir/SLet vf-hi (ir/TF32x4) e-vfh)
+                                  (if-some (pkfh (unpack-pack4-vars e-vfh))
+                                    (if (or (car pkfh) (not (equal (cdr pkfh) hi-f))) nil
+                                      (match (car (cdr ss3))
+                                        ((ir/SLet vf-nm (ir/TF32x4) (ir/XInsert (ir/TF32x4) 4 (ir/XVar a) (ir/XVar b-v)))
+                                         (if (or (not (equal a vf-lo)) (not (equal b-v vf-hi))) nil
+                                           (let ((vf-pos (fx+ (fx* 8 (fx+ 3 nt)) (fx+ nt 2))))
+                                             (if-some (hpk (match-hi-packs (cdr (cdr ss3)) hi-v4s (car lpk) tabs0 0 (fx+ vf-pos 1) nil))
+                                               (let* ((tabs-out (car hpk)) (tail (cdr hpk))
+                                                      (k-cnt (fx+ (fx* 8 (fx+ 3 nt)) (fx* 3 (fx+ 1 nt))))
+                                                      (end-idx (fx- (fx+ idx k-cnt) 1))
+                                                      (keep0 (map-put (map) (fx+ idx vf-pos) t))
+                                                      (keep (letrec-keep-pos tabs-out idx keep0)))
+                                                 (if (and (lut-temps-dead-p lu-map idx end-idx keep)
+                                                          (lut-tabs-valid-p p remap kregs env tabs-out))
+                                                   (let* ((sl-vs (or (map-get env vs-nm) (error "emit_x64_fold: missing vs")))
+                                                          (b0 (if (ra/LocSlot-is-reg sl-vs) b
+                                                                (enc/x-vmov256-rm b 16 0 (enc/RSP)
+                                                                                  (fx+ loc-base (fx* (ra/LocSlot-idx sl-vs) stride)))))
+                                                          (rvs (if (ra/LocSlot-is-reg sl-vs) (ra/LocSlot-idx sl-vs) 0))
+                                                          (b1 (enc/x-vcvtdq2ps256-rr (enc/x-vcvttps2dq256-rr b0 2 rvs) 3 2))
+                                                          (apf (ra/lp-alloc-caps lp (ir/TF32x4) vcap gcap))
+                                                          (sl-vf (car apf)) (lp1 (cdr apf))
+                                                          (b2 (if (ra/LocSlot-is-reg sl-vf)
+                                                                (enc/x-vfp256-rr b1 0 92 (ra/LocSlot-idx sl-vf) rvs 3)
+                                                                (enc/x-vmov256-mr (enc/x-vfp256-rr b1 0 92 0 rvs 3) 16 (enc/RSP)
+                                                                                  (fx+ loc-base (fx* (ra/LocSlot-idx sl-vf) stride)) 0)))
+                                                          (b3 (enc/x-vextractf128-rr b2 3 2 1))
+                                                          (as (alloc-lut-slots tabs-out lp1 vcap gcap nil))
+                                                          (ps (car as)) (lp2 (cdr as))
+                                                          (sp (split-lut-add ps nil nil))
+                                                          (b4 (emit-lut-half-all b3 p remap loc-base stride ib kregs env (car sp) (cdr sp) 2 0))
+                                                          (b5 (emit-lut-half-all b4 p remap loc-base stride ib kregs env (car sp) (cdr sp) 3 1))
+                                                          (b6 (emit-lut-safes b5 loc-base stride pin-p ps))
+                                                          (lu-vf (or (map-get lu-map (fx+ idx vf-pos)) (fx+ idx vf-pos)))
+                                                          (pf1 (ops/sched-free pf lu-vf sl-vf))
+                                                          (env1 (map-put env vf-nm sl-vf))
+                                                          (nn1 (if (ops/reserved-ib-name-p vf-nm) nn
+                                                                 (map-put (map-put (map-put (map-put nn vf-nm t)
+                                                                                            (cat "__fin_" vf-nm) t)
+                                                                                   (cat "__unit_" vf-nm) t)
+                                                                          (cat "__s14_" vf-nm) t)))
+                                                          (fin (finish-lut-outputs ps idx lu-map env1 pf1 nn1))
+                                                          (lp3 (free-range-at lp2 (car (cdr fin)) idx end-idx)))
+                                                     (cons b6 (cons lp3 (cons (car fin) (cons gowners
+                                                                (cons (cdr (cdr fin)) (cons (car (cdr fin)) (cons k-cnt tail))))))))
+                                                   nil))
+                                               nil))))
+                                        (_ nil)))
+                                    nil))
+                                 (_ nil))))
+                           nil)
+                         nil))
+                     nil))
+                  (_ nil))))
+            nil)))))
+
+  ;; Populate `keep` map with output statement indices for `tabs`.
+  (def- letrec-keep-pos ((tabs (list LutTab)) (idx i64) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null tabs) acc
+      (letrec-keep-pos (cdr tabs) idx (map-put acc (fx+ idx (LutTab-out-pos (car tabs))) t))))
+
+  ;; Unified statement-sequence peephole (`try-emit-lut8` for YMM LUT gathers, then `try-emit-floor4` for `vroundss` floor).
+  ;; Returns `(buf . (lp . (env . (gowners . (nn . (pf . (consumed-count . tail-ss)))))))` or `nil`.
+  (def try-emit-peephole ((b enc/X64Buf) (p sc/Program) (remap (map str str)) (loc-base i64) (stride i64)
+                          (ymm-p bool) (pin-p bool) (ib (map str (pair i64 i64))) (kregs (map str i64))
+                          (lp ra/LocPool) (env (map str ra/LocSlot)) (gowners (map i64 (pair str ra/LocSlot)))
+                          (nn (map str bool)) (ss (list ir/Stmt)) (idx i64) (recycle bool)
+                          (vcap i64) (gcap i64) (lu-map (map i64 i64)) (pf (map i64 (list ra/LocSlot))))
+      -> (? (pair enc/X64Buf (pair ra/LocPool (pair (map str ra/LocSlot)
+                                (pair (map i64 (pair str ra/LocSlot))
+                                  (pair (map str bool) (pair (map i64 (list ra/LocSlot))
+                                    (pair i64 (list ir/Stmt)))))))))
+    (if-some (l8 (try-emit-lut8 b p remap loc-base stride ymm-p pin-p ib kregs lp env gowners nn ss idx recycle vcap gcap lu-map pf))
+      l8
+      (if-some (fl (try-emit-floor4 b loc-base stride ymm-p lp env gowners nn ss idx recycle vcap gcap lu-map pf))
+        (cons (car fl) (cons (car (cdr fl)) (cons (car (cdr (cdr fl))) (cons (car (cdr (cdr (cdr fl))))
+          (cons (car (cdr (cdr (cdr (cdr fl))))) (cons (car (cdr (cdr (cdr (cdr (cdr fl))))))
+            (cons 4 (cdr (cdr (cdr (cdr (cdr (cdr fl)))))))))))))
+        nil))))
