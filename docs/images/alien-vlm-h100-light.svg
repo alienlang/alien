@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 358 528" width="358" height="528">
+<rect width="358" height="528" rx="10" fill="#ffffff"/>
+<text x="12" y="26" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="17" font-weight="700" fill="#1f2328">AlienVLM on H100-95GB (sm_90a)</text>
+<text x="12" y="46" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" fill="#59636e">Native WGMMA/TMA FA3 + FP8 GEMV &amp; BF16 E2E</text>
+<line x1="12" y1="58" x2="346" y2="58" stroke="#eaeef2" stroke-width="1"/>
+<text x="12" y="84" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#1f2328">FA3 vs FA2 Latency S=2065 (ms)</text>
+<rect x="12" y="92" width="122" height="15" rx="3" fill="#1a7f37"/>
+<text x="141" y="104" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">FA3 0.182 (1.53x)</text>
+<rect x="12" y="115" width="186" height="15" rx="3" fill="#8c959f"/>
+<text x="205" y="127" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">FA2 0.278</text>
+<text x="12" y="156" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#1f2328">FA3 Throughput (TFLOPS, higher)</text>
+<rect x="12" y="164" width="186" height="15" rx="3" fill="#1a7f37"/>
+<text x="205" y="176" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">S=2065 168.0</text>
+<rect x="12" y="187" width="166" height="15" rx="3" fill="#1a7f37"/>
+<text x="185" y="199" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">S=1399 150.1</text>
+<rect x="12" y="210" width="128" height="15" rx="3" fill="#0969da"/>
+<text x="147" y="222" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">S=1054 115.3</text>
+<text x="12" y="251" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#1f2328">7B Decode GEMV Ceiling (tok/s)</text>
+<rect x="12" y="259" width="186" height="15" rx="3" fill="#1a7f37"/>
+<text x="205" y="271" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">FP8 kern 265.9</text>
+<rect x="12" y="282" width="111" height="15" rx="3" fill="#8c959f"/>
+<text x="130" y="294" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">BF16 kern 159.1</text>
+<text x="12" y="323" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#1f2328">H100 E2E BF16 TTFT (ms)</text>
+<rect x="12" y="331" width="37" height="15" rx="3" fill="#1a7f37"/>
+<text x="56" y="343" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">W1 448: 17.0</text>
+<rect x="12" y="354" width="110" height="15" rx="3" fill="#0969da"/>
+<text x="129" y="366" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">W4 4x448: 50.4</text>
+<rect x="12" y="377" width="133" height="15" rx="3" fill="#0969da"/>
+<text x="152" y="389" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">W2 1024: 61.0</text>
+<rect x="12" y="400" width="186" height="15" rx="3" fill="#8c959f"/>
+<text x="205" y="412" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">W3 1024x1536: 85.0</text>
+<text x="12" y="441" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="15" font-weight="700" fill="#1f2328">H100 Vision Throughput (img/s)</text>
+<rect x="12" y="449" width="186" height="15" rx="3" fill="#1a7f37"/>
+<text x="205" y="461" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="700" fill="#1f2328">SigLIP B=16 616.6</text>
+<rect x="12" y="472" width="98" height="15" rx="3" fill="#0969da"/>
+<text x="117" y="484" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">Qwen B=8 325.8</text>
+<rect x="12" y="495" width="93" height="15" rx="3" fill="#8c959f"/>
+<text x="112" y="507" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5" font-weight="400" fill="#1f2328">SigLIP B=1 308.2</text>
+</svg>
