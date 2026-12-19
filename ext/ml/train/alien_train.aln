@@ -1,0 +1,180 @@
+;;; alien_train.aln -- AlienTrain-GPU Native Single-Binary Pure-Alien Training CLI
+;;; Zero Python, zero IPC: compiled Pure-Alien control plane linked in-process with libalien_train_cuda.a.
+
+(import str :as s)
+(import train_planner :as tp)
+(import train_lora_grpo :as lg)
+(import train_data :as td)
+(import train_ckpt :as tc)
+(import train_ffi :as ffi)
+
+(def- now-ns () -> i64 !io (sys-time-ns))
+
+(def- print-plan-line ((name str) (p tp/TrainPlan)) -> void !io
+  (let* ((slab (tp/trainplan-total-bytes p))
+         (admit (tp/trainplan-admission-bytes p))
+         (wgo (fx+ (fx+ (tp/trainplan-sz-w-base p) (tp/trainplan-sz-w-bf16 p))
+                   (fx+ (fx+ (tp/trainplan-sz-w-master p) (tp/trainplan-sz-grad p))
+                        (fx+ (tp/trainplan-sz-adam-m p) (tp/trainplan-sz-adam-v p)))))
+         (gib (f64/ (f64 slab) 1073741824.0)))
+    (print (cat name ": valid=" (str (tp/trainplan-valid p))
+                " WGO=" (str wgo)
+                " ckpt=" (str (tp/trainplan-sz-ckpt p))
+                " persist=" (str (tp/trainplan-sz-persist p))
+                " in_slot=" (str (tp/trainplan-sz-in0 p))
+                " work=" (str (tp/trainplan-sz-work p))
+                " slab=" (str slab) " (" (str gib) " GiB)"
+                " admit=" (str admit) "\n"))))
+
+(def- dump-all-plans () -> void !io
+  (let ((lim 0))
+    (print-plan-line "W1_1B_none" (tp/plan-training-arena (tp/preset-1b) 0 4 2048 1024 0 0 lim))
+    (print-plan-line "W1_1B_full" (tp/plan-training-arena (tp/preset-1b) 0 4 2048 1024 0 1 lim))
+    (print-plan-line "W2_3B_full" (tp/plan-training-arena (tp/preset-3b) 0 2 2048 1024 0 1 lim))
+    (print-plan-line "W3_8B_lora" (tp/plan-training-arena (tp/preset-8b) 1 4 2048 1024 16 1 lim))
+    (print-plan-line "W4_8B_grpo" (tp/plan-training-arena (tp/preset-8b) 2 32 512 512 16 1 lim))))
+
+;; Warmup loop with matched last-3-step CUDA-event CV < 2% stability admission gate (cap max(warmup, 25))
+(def- cv3-ok ((a f64) (b f64) (c f64)) -> bool
+  (let* ((mean (f64/ (f64+ (f64+ a b) c) 3.0))
+         (da (f64- a mean))
+         (db (f64- b mean))
+         (dc (f64- c mean))
+         (sd (f64sqrt (f64/ (f64+ (f64+ (f64* da da) (f64* db db)) (f64* dc dc)) 3.0))))
+    (and (f64> mean 0.0) (f64< (f64/ sd mean) 0.02))))
+
+(def- run-warmup-loop ((h i64) (done i64) (min-w i64) (max-w i64) (lr f64) (t1 f64) (t2 f64) (t3 f64)) -> i64 (!io !ffi)
+  (cond
+    ((and (fx>= done min-w) (fx>= done 3) (cv3-ok t1 t2 t3)) 0)
+    ((fx>= done max-w) (progn (print "[ERR] warmup_unstable\n") -2))
+    (t
+     (let* ((rc (ffi/at-step-synthetic h (fx+ done 1) lr 1))
+            (dt (ffi/at-last-metric h 6)))
+       (if (fx< rc 0) rc
+         (run-warmup-loop h (fx+ done 1) min-w max-w lr t2 t3 dt))))))
+
+(def- run-timed-loop
+  ((h i64) (i i64) (n i64) (warmup i64) (total i64) (max-lr f64) (min-lr f64)) -> i64 (!io !ffi)
+  (if (fx>= i n) 0
+    (let* ((lr (lg/cosine-lr-schedule (fx+ warmup i) warmup total max-lr min-lr))
+           (rc (ffi/at-step-synthetic h (fx+ warmup i) lr 0)))
+      (if (fx< rc 0) rc (run-timed-loop h (fx+ i 1) n warmup total max-lr min-lr)))))
+
+(def- run-benchmark
+  ((name str) (preset i64) (mode i64) (b i64) (seq-len i64) (k i64)
+   (lora-r i64) (ckpt-mode i64) (use-graph i64) (det i64)
+   (warmup i64) (steps i64) (max-lr f64)) -> i64 (!io !ffi)
+  (let* ((t0 (now-ns))
+         (h (ffi/at-create-preset preset mode b seq-len k lora-r ckpt-mode use-graph det)))
+    (if (fx< h 0)
+      (progn (print (cat "[ERR] create failed for " name ": rc=" (str h) "\n")) h)
+      (let* ((rc0 (ffi/at-init-weights h 1337))
+             ;; Cold-start: time from create to completion of step 0
+             (rc1 (if (fx= rc0 0) (ffi/at-step-synthetic h 0 max-lr 1) rc0))
+             (t-cold-ns (fx- (now-ns) t0))
+             (cold-s (f64/ (f64 t-cold-ns) 1000000000.0))
+             (max-w (if (fx> warmup 25) warmup 25))
+             (rcw (if (fx= rc1 0) (run-warmup-loop h 0 warmup max-w max-lr 0.0 0.0 0.0) rc1))
+             (rcs0 (if (fx= rcw 0) (ffi/at-sync h) rcw))
+             (t-start (now-ns))
+             (rct (if (fx= rcs0 0) (run-timed-loop h 0 steps warmup (fx+ warmup steps) max-lr (f64* max-lr 0.1)) rcs0))
+             (rcs1 (if (fx= rct 0) (ffi/at-sync h) rct))
+             (t-end (now-ns))
+             (wall-s (f64/ (f64 (fx- t-end t-start)) 1000000000.0))
+             (step-ms (f64/ (f64* wall-s 1000.0) (f64 steps)))
+             (tok-per-step (fx* k (fx* b seq-len)))
+             (tok-s (f64/ (f64 (fx* tok-per-step steps)) wall-s))
+             (loss (ffi/at-last-metric h 0))
+             (gnorm (ffi/at-last-metric h 4))
+             (host-us (ffi/at-last-metric h 7))
+             (slab-b (ffi/at-vram-stat h 0))
+             (ws-b (ffi/at-vram-stat h 1))
+             (drv-b (ffi/at-vram-stat h 6))
+             (slab-gib (f64/ (f64 slab-b) 1073741824.0))
+             (drv-gib (f64/ (f64 drv-b) 1073741824.0)))
+        (ffi/at-destroy h)
+        (if (not (fx= rcs1 0))
+          (progn (print (cat "[ERR] step failed for " name ": rc=" (str rcs1) "\n")) rcs1)
+          (progn
+            (print (cat "{\"workload\":\"" name
+                        "\",\"preset\":" (str preset)
+                        ",\"mode\":" (str mode)
+                        ",\"B\":" (str b)
+                        ",\"T\":" (str seq-len)
+                        ",\"K\":" (str k)
+                        ",\"lora_r\":" (str lora-r)
+                        ",\"ckpt_mode\":" (str ckpt-mode)
+                        ",\"graph\":" (str use-graph)
+                        ",\"det\":" (str det)
+                        ",\"cold_start_s\":" (str cold-s)
+                        ",\"step_ms\":" (str step-ms)
+                        ",\"tok_per_s\":" (str tok-s)
+                        ",\"host_submit_us\":" (str host-us)
+                        ",\"loss\":" (str loss)
+                        ",\"grad_norm\":" (str gnorm)
+                        ",\"slab_bytes\":" (str slab-b)
+                        ",\"workspace_bytes\":" (str ws-b)
+                        ",\"slab_gib\":" (str slab-gib)
+                        ",\"driver_delta_gib\":" (str drv-gib)
+                        "}\n"))
+            0))))))
+
+(def- parse-cli-map ((args (list str)) (m any)) -> any
+  (cond
+    ((null args) m)
+    ((equal (car args) "--dump-plan") (parse-cli-map (cdr args) (put m "--dump-plan" "1")))
+    ((equal (car args) "--selftest") (parse-cli-map (cdr args) (put m "--selftest" "1")))
+    ((null (cdr args)) m)
+    (t (parse-cli-map (cdr (cdr args)) (put m (car args) (car (cdr args)))))))
+
+(def- cli-str ((m any) (k str) (dflt str)) -> str
+  (if (has m k) (get m k) dflt))
+
+(def- cli-i64 ((m any) (k str) (dflt i64)) -> i64
+  (if (has m k)
+    (let ((v (s/parse-int-strict (get m k))))
+      (if (null v) dflt v))
+    dflt))
+
+(def- run-bulk-ffi-selftest () -> i64 (!io !ffi)
+  ;; Test token-bound lease FFI with NUL-bearing binary int32 token streams (e.g. token IDs 0, 1, 5).
+  (let ((h (ffi/at-create-preset 0 0 1 64 1 0 0 0 1)))
+    (if (fx< h 0)
+      (progn (print (cat "[FAIL] selftest create rc=" (str h) "\n")) 1)
+      (let* ((rc0 (ffi/at-init-weights h 42))
+             (tok (ffi/at-window-acquire h))
+             (ids (td/gen-packed-tokens-le32 64 1024 7))
+             (tgts (td/gen-packed-tokens-le32 64 1024 19))
+             (w1 (ffi/at-write-staging-bytes h tok 0 ids))
+             (w2 (ffi/at-write-staging-bytes h tok 1 tgts))
+             (rc1 (ffi/at-commit-window h tok 64 0.0003 1))
+             (loss (ffi/at-last-metric h 0)))
+        (ffi/at-destroy h)
+        (if (and (fx= rc0 0) (fx> tok 0) (fx= w1 256) (fx= w2 256) (fx= rc1 0) (f64> loss 0.0))
+          (progn (print (cat "[PASS] bulk-ffi-selftest: lease_tok=" (str tok) " loss=" (str loss) "\n")) 0)
+          (progn (print (cat "[FAIL] bulk-ffi-selftest: rc0=" (str rc0) " tok=" (str tok)
+                             " w1=" (str w1) " w2=" (str w2) " rc1=" (str rc1) "\n")) 1))))))
+
+(def xa-cli-main () -> any (!io !ffi)
+  (let ((args (parse-cli-map (cdr (sys-argv)) (map))))
+    (cond
+      ((has args "--dump-plan")
+       (dump-all-plans))
+      ((has args "--selftest")
+       (let ((rc (run-bulk-ffi-selftest)))
+         (if (fx= rc 0) nil (error "selftest failed"))))
+      (t
+       (let* ((wname (cli-str args "--workload" "W1_1B_none"))
+              (preset (cli-i64 args "--preset" 1))
+              (mode (cli-i64 args "--mode" 0))
+              (b (cli-i64 args "--batch" 4))
+              (seq-len (cli-i64 args "--seq-len" 2048))
+              (k (cli-i64 args "--grad-accum" 1))
+              (lora-r (cli-i64 args "--lora-r" 0))
+              (ckpt (cli-i64 args "--ckpt-mode" 0))
+              (use-graph (cli-i64 args "--graph" 1))
+              (det (cli-i64 args "--deterministic" 0))
+              (warmup (cli-i64 args "--warmup" 10))
+              (steps (cli-i64 args "--steps" 30))
+              (rc (run-benchmark wname preset mode b seq-len k lora-r ckpt use-graph det warmup steps 0.0001)))
+         (if (fx= rc 0) nil (error "benchmark failed")))))))

@@ -1,0 +1,756 @@
+{
+  "benchmark": "alien-train-gpu",
+  "hardware": {
+    "gpu_name": "NVIDIA H100",
+    "compute_cap": "9.0",
+    "sm_arch": "sm_90a",
+    "sm_count": 132,
+    "total_vram_gib": 95.07,
+    "peak_bf16_tflops": 989.4,
+    "torch_version": "2.17.0a0",
+    "cuda_version": "13.3.0"
+  },
+  "protocol": {
+    "blocks": 2,
+    "warmup_steps": 5,
+    "timed_steps": 10,
+    "pt_compile_mode": "default"
+  },
+  "workloads": {
+    "W1_1B_none": {
+      "alien": {
+        "tok_per_s": {
+          "median": 53971.399,
+          "iqr": 128.096,
+          "ci95": [
+            53929.466,
+            54077.91
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 151.784,
+          "iqr": 0.36,
+          "ci95": [
+            151.485,
+            151.902
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 42.645,
+          "iqr": 0.103,
+          "ci95": [
+            42.61,
+            42.73
+          ],
+          "n": 4
+        },
+        "cold_start_s": {
+          "median": 0.585,
+          "iqr": 0.012,
+          "ci95": [
+            0.58,
+            0.595
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 416.921,
+          "iqr": 80.517,
+          "ci95": [
+            366.064,
+            458.584
+          ],
+          "n": 4
+        },
+        "slab_gib": 28.348,
+        "driver_delta_gib": 28.389,
+        "warmup_retries": 0
+      },
+      "pytorch_chunked_compiled": {
+        "tok_per_s": {
+          "median": 53695.95,
+          "iqr": 112.575,
+          "ci95": [
+            53613.7,
+            53736.7
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 152.563,
+          "iqr": 0.32,
+          "ci95": [
+            152.447,
+            152.797
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 42.425,
+          "iqr": 0.093,
+          "ci95": [
+            42.36,
+            42.46
+          ],
+          "n": 4
+        },
+        "compile_scope": "whole_model",
+        "grpo_head_logit_dtype": "bf16",
+        "cold_start_clean_s": 35.5696,
+        "cold_start_warm_s": {
+          "median": 15.472,
+          "iqr": 2.659,
+          "ci95": [
+            15.159,
+            18.513
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 133349.17,
+          "iqr": 250.06,
+          "ci95": [
+            133269.12,
+            133559.7
+          ],
+          "n": 4
+        },
+        "alloc_gib": 29.983,
+        "reserved_gib": 37.58,
+        "nvml_peak_gib": null,
+        "nvml_source": "torch_reserved_fallback",
+        "warmup_retries": 0
+      },
+      "precision_note": "BF16 forward/activations, FP32 master weights & AdamW moments",
+      "pytorch_standard_ce_compiled": {
+        "engine": "pytorch",
+        "workload": "W1_1B_none",
+        "compile_mode": "default",
+        "compile_scope": "whole_model",
+        "chunked": false,
+        "pure_bf16": false,
+        "grpo_head_logit_dtype": "bf16",
+        "warmup_admitted": true,
+        "cold_start_s": 32.0305,
+        "step_ms": 148.4665,
+        "gpu_step_ms": 148.4541,
+        "tok_per_s": 55177.4,
+        "mfu_pct": 43.6,
+        "host_submit_us": 129087.5,
+        "alloc_gib": 29.982,
+        "reserved_gib": 32.449,
+        "nvml_peak_gib": 32.449,
+        "nvml_source": "torch_reserved_fallback",
+        "loss": 149.96733,
+        "grad_norm": 150.5764,
+        "param_dtypes": [
+          "torch.float32"
+        ],
+        "grad_dtypes": [
+          "torch.float32"
+        ],
+        "torch_version": "2.17.0a0",
+        "cuda_version": "13.3.0",
+        "sm_arch": "sm_90a",
+        "peak_bf16_tflops": 989.4,
+        "warmup_retries": 0
+      },
+      "speedup_vs_pt_chunked": 1.0056,
+      "speedup_pooled_median": 1.0051,
+      "speedup_block_ci95": [
+        1.006,
+        1.006
+      ]
+    },
+    "W1_1B_full": {
+      "alien": {
+        "tok_per_s": {
+          "median": 46275.916,
+          "iqr": 189.4,
+          "ci95": [
+            46227.628,
+            46466.413
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 177.025,
+          "iqr": 0.722,
+          "ci95": [
+            176.299,
+            177.21
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 36.565,
+          "iqr": 0.15,
+          "ci95": [
+            36.52,
+            36.71
+          ],
+          "n": 4
+        },
+        "cold_start_s": {
+          "median": 0.656,
+          "iqr": 0.014,
+          "ci95": [
+            0.647,
+            0.664
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 575.757,
+          "iqr": 114.438,
+          "ci95": [
+            463.688,
+            608.307
+          ],
+          "n": 4
+        },
+        "slab_gib": 22.565,
+        "driver_delta_gib": 22.605,
+        "warmup_retries": 0
+      },
+      "pytorch_chunked_compiled": {
+        "tok_per_s": {
+          "median": 45023.35,
+          "iqr": 29.425,
+          "ci95": [
+            45008.3,
+            45039.3
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 181.95,
+          "iqr": 0.119,
+          "ci95": [
+            181.886,
+            182.011
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 35.57,
+          "iqr": 0.028,
+          "ci95": [
+            35.56,
+            35.59
+          ],
+          "n": 4
+        },
+        "compile_scope": "whole_model",
+        "grpo_head_logit_dtype": "bf16",
+        "cold_start_clean_s": 44.6877,
+        "cold_start_warm_s": {
+          "median": 17.132,
+          "iqr": 0.946,
+          "ci95": [
+            16.58,
+            17.601
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 164869.77,
+          "iqr": 62.65,
+          "ci95": [
+            164794.22,
+            164877.72
+          ],
+          "n": 4
+        },
+        "alloc_gib": 23.313,
+        "reserved_gib": 28.072,
+        "nvml_peak_gib": null,
+        "nvml_source": "torch_reserved_fallback",
+        "warmup_retries": 0
+      },
+      "precision_note": "BF16 forward/activations, FP32 master weights & AdamW moments",
+      "pytorch_standard_ce_compiled": {
+        "engine": "pytorch",
+        "workload": "W1_1B_full",
+        "compile_mode": "default",
+        "compile_scope": "whole_model",
+        "chunked": false,
+        "pure_bf16": false,
+        "grpo_head_logit_dtype": "bf16",
+        "warmup_admitted": true,
+        "cold_start_s": 39.8015,
+        "step_ms": 178.1004,
+        "gpu_step_ms": 178.0904,
+        "tok_per_s": 45996.5,
+        "mfu_pct": 36.34,
+        "host_submit_us": 160732.42,
+        "alloc_gib": 19.884,
+        "reserved_gib": 22.531,
+        "nvml_peak_gib": 22.531,
+        "nvml_source": "torch_reserved_fallback",
+        "loss": 150.5638,
+        "grad_norm": 173.20412,
+        "param_dtypes": [
+          "torch.float32"
+        ],
+        "grad_dtypes": [
+          "torch.float32"
+        ],
+        "torch_version": "2.17.0a0",
+        "cuda_version": "13.3.0",
+        "sm_arch": "sm_90a",
+        "peak_bf16_tflops": 989.4,
+        "warmup_retries": 0
+      },
+      "speedup_vs_pt_chunked": 1.0286,
+      "speedup_pooled_median": 1.0278,
+      "speedup_block_ci95": [
+        1.028,
+        1.03
+      ]
+    },
+    "W2_3B_full": {
+      "alien": {
+        "tok_per_s": {
+          "median": 16150.987,
+          "iqr": 12.696,
+          "ci95": [
+            16140.056,
+            16156.713
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 253.607,
+          "iqr": 0.199,
+          "ci95": [
+            253.517,
+            253.779
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 33.19,
+          "iqr": 0.023,
+          "ci95": [
+            33.17,
+            33.2
+          ],
+          "n": 4
+        },
+        "cold_start_s": {
+          "median": 0.885,
+          "iqr": 0.092,
+          "ci95": [
+            0.874,
+            0.991
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 141424.726,
+          "iqr": 2955.635,
+          "ci95": [
+            140144.25,
+            143891.252
+          ],
+          "n": 4
+        },
+        "slab_gib": 55.354,
+        "driver_delta_gib": 55.396,
+        "warmup_retries": 0
+      },
+      "pytorch_chunked_compiled": {
+        "tok_per_s": {
+          "median": 15130.6,
+          "iqr": 41.55,
+          "ci95": [
+            15110.5,
+            15154.3
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 270.71,
+          "iqr": 0.744,
+          "ci95": [
+            270.286,
+            271.07
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 31.095,
+          "iqr": 0.085,
+          "ci95": [
+            31.05,
+            31.14
+          ],
+          "n": 4
+        },
+        "compile_scope": "whole_model",
+        "grpo_head_logit_dtype": "bf16",
+        "cold_start_clean_s": 75.9757,
+        "cold_start_warm_s": {
+          "median": 27.814,
+          "iqr": 0.82,
+          "ci95": [
+            27.105,
+            28.107
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 253794.975,
+          "iqr": 595.688,
+          "ci95": [
+            253515.46,
+            254149.04
+          ],
+          "n": 4
+        },
+        "alloc_gib": 52.285,
+        "reserved_gib": 54.486,
+        "nvml_peak_gib": null,
+        "nvml_source": "torch_reserved_fallback",
+        "warmup_retries": 0
+      },
+      "precision_note": "BF16 forward/activations, FP32 master weights & AdamW moments",
+      "pytorch_standard_ce_compiled": {
+        "engine": "pytorch",
+        "workload": "W2_3B_full",
+        "compile_mode": "default",
+        "compile_scope": "whole_model",
+        "chunked": false,
+        "pure_bf16": false,
+        "grpo_head_logit_dtype": "bf16",
+        "warmup_admitted": true,
+        "cold_start_s": 72.6997,
+        "step_ms": 268.7894,
+        "gpu_step_ms": 268.7784,
+        "tok_per_s": 15238.7,
+        "mfu_pct": 31.32,
+        "host_submit_us": 251939.74,
+        "alloc_gib": 50.081,
+        "reserved_gib": 53.219,
+        "nvml_peak_gib": 53.219,
+        "nvml_source": "torch_reserved_fallback",
+        "loss": 185.5321,
+        "grad_norm": 215.67805,
+        "param_dtypes": [
+          "torch.float32"
+        ],
+        "grad_dtypes": [
+          "torch.float32"
+        ],
+        "torch_version": "2.17.0a0",
+        "cuda_version": "13.3.0",
+        "sm_arch": "sm_90a",
+        "peak_bf16_tflops": 989.4,
+        "warmup_retries": 0
+      },
+      "speedup_vs_pt_chunked": 1.0673,
+      "speedup_pooled_median": 1.0674,
+      "speedup_block_ci95": [
+        1.066,
+        1.068
+      ]
+    },
+    "W3_8B_lora": {
+      "alien": {
+        "tok_per_s": {
+          "median": 11175.236,
+          "iqr": 22.327,
+          "ci95": [
+            11158.544,
+            11184.566
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 733.05,
+          "iqr": 1.465,
+          "ci95": [
+            732.438,
+            734.146
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 36.01,
+          "iqr": 0.07,
+          "ci95": [
+            35.96,
+            36.04
+          ],
+          "n": 4
+        },
+        "cold_start_s": {
+          "median": 1.685,
+          "iqr": 0.01,
+          "ci95": [
+            1.68,
+            1.692
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 733238.473,
+          "iqr": 2049.095,
+          "ci95": [
+            732465.783,
+            735167.471
+          ],
+          "n": 4
+        },
+        "slab_gib": 20.169,
+        "driver_delta_gib": 20.223,
+        "warmup_retries": 0
+      },
+      "pytorch_chunked_compiled": {
+        "tok_per_s": {
+          "median": 10195.25,
+          "iqr": 29.475,
+          "ci95": [
+            10168.9,
+            10208.1
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 803.513,
+          "iqr": 2.325,
+          "ci95": [
+            802.502,
+            805.593
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 32.85,
+          "iqr": 0.09,
+          "ci95": [
+            32.77,
+            32.89
+          ],
+          "n": 4
+        },
+        "compile_scope": "per_layer",
+        "grpo_head_logit_dtype": "bf16",
+        "cold_start_clean_s": 40.9199,
+        "cold_start_warm_s": {
+          "median": 31.617,
+          "iqr": 1.162,
+          "ci95": [
+            31.207,
+            32.591
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 788314.54,
+          "iqr": 2343.42,
+          "ci95": [
+            787451.21,
+            790560.69
+          ],
+          "n": 4
+        },
+        "alloc_gib": 22.45,
+        "reserved_gib": 33.986,
+        "nvml_peak_gib": null,
+        "nvml_source": "torch_reserved_fallback",
+        "warmup_retries": 0
+      },
+      "precision_note": "BF16 forward/activations, FP32 master weights & AdamW moments",
+      "pytorch_standard_ce_compiled": {
+        "engine": "pytorch",
+        "workload": "W3_8B_lora",
+        "compile_mode": "default",
+        "compile_scope": "per_layer",
+        "chunked": false,
+        "pure_bf16": false,
+        "grpo_head_logit_dtype": "bf16",
+        "warmup_admitted": true,
+        "cold_start_s": 32.0856,
+        "step_ms": 798.9179,
+        "gpu_step_ms": 798.9052,
+        "tok_per_s": 10253.9,
+        "mfu_pct": 33.04,
+        "host_submit_us": 783962.51,
+        "alloc_gib": 29.295,
+        "reserved_gib": 43.277,
+        "nvml_peak_gib": 43.277,
+        "nvml_source": "torch_reserved_fallback",
+        "loss": 11.37196,
+        "grad_norm": 0.15661,
+        "param_dtypes": [
+          "torch.float32"
+        ],
+        "grad_dtypes": [
+          "torch.float32"
+        ],
+        "torch_version": "2.17.0a0",
+        "cuda_version": "13.3.0",
+        "sm_arch": "sm_90a",
+        "peak_bf16_tflops": 989.4,
+        "warmup_retries": 0
+      },
+      "speedup_vs_pt_chunked": 1.0963,
+      "speedup_pooled_median": 1.0961,
+      "speedup_block_ci95": [
+        1.096,
+        1.097
+      ]
+    },
+    "W4_8B_grpo": {
+      "alien": {
+        "tok_per_s": {
+          "median": 9170.712,
+          "iqr": 16.524,
+          "ci95": [
+            9165.011,
+            9184.143
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 1786.557,
+          "iqr": 3.217,
+          "ci95": [
+            1783.944,
+            1787.668
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 42.47,
+          "iqr": 0.078,
+          "ci95": [
+            42.44,
+            42.53
+          ],
+          "n": 4
+        },
+        "cold_start_s": {
+          "median": 3.632,
+          "iqr": 0.021,
+          "ci95": [
+            3.623,
+            3.648
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 1784593.956,
+          "iqr": 6400.192,
+          "ci95": [
+            1783266.627,
+            1791123.658
+          ],
+          "n": 4
+        },
+        "slab_gib": 24.675,
+        "driver_delta_gib": 24.729,
+        "warmup_retries": 0
+      },
+      "pytorch_chunked_compiled": {
+        "tok_per_s": {
+          "median": 8368.8,
+          "iqr": 25.575,
+          "ci95": [
+            8350.6,
+            8380.1
+          ],
+          "n": 4
+        },
+        "step_ms": {
+          "median": 1957.751,
+          "iqr": 5.991,
+          "ci95": [
+            1955.118,
+            1962.025
+          ],
+          "n": 4
+        },
+        "mfu_pct": {
+          "median": 38.755,
+          "iqr": 0.122,
+          "ci95": [
+            38.67,
+            38.81
+          ],
+          "n": 4
+        },
+        "compile_scope": "per_layer",
+        "grpo_head_logit_dtype": "bf16_output_cast_to_fp32",
+        "cold_start_clean_s": 45.2382,
+        "cold_start_warm_s": {
+          "median": 33.324,
+          "iqr": 1.375,
+          "ci95": [
+            33.012,
+            34.752
+          ],
+          "n": 4
+        },
+        "host_submit_us": {
+          "median": 1930161.415,
+          "iqr": 6315.187,
+          "ci95": [
+            1927286.22,
+            1934601.46
+          ],
+          "n": 4
+        },
+        "alloc_gib": 28.123,
+        "reserved_gib": 39.166,
+        "nvml_peak_gib": null,
+        "nvml_source": "torch_reserved_fallback",
+        "warmup_retries": 0
+      },
+      "precision_note": "W4 Alien computes direct FP32 GRPO head logits; PyTorch autocast computes BF16 head logits then widens to FP32",
+      "pytorch_standard_ce_compiled": {
+        "engine": "pytorch",
+        "workload": "W4_8B_grpo",
+        "compile_mode": "default",
+        "compile_scope": "per_layer",
+        "chunked": false,
+        "pure_bf16": false,
+        "grpo_head_logit_dtype": "bf16_output_cast_to_fp32",
+        "warmup_admitted": true,
+        "cold_start_s": 33.8063,
+        "step_ms": 1942.1922,
+        "gpu_step_ms": 1942.1764,
+        "tok_per_s": 8435.8,
+        "mfu_pct": 39.06,
+        "host_submit_us": 1914534.05,
+        "alloc_gib": 43.162,
+        "reserved_gib": 58.936,
+        "nvml_peak_gib": 58.936,
+        "nvml_source": "torch_reserved_fallback",
+        "loss": -0.03637,
+        "grad_norm": 0.0226,
+        "param_dtypes": [
+          "torch.float32"
+        ],
+        "grad_dtypes": [
+          "torch.float32"
+        ],
+        "torch_version": "2.17.0a0",
+        "cuda_version": "13.3.0",
+        "sm_arch": "sm_90a",
+        "peak_bf16_tflops": 989.4,
+        "warmup_retries": 0
+      },
+      "speedup_vs_pt_chunked": 1.0963,
+      "speedup_pooled_median": 1.0958,
+      "speedup_block_ci95": [
+        1.096,
+        1.096
+      ]
+    }
+  }
+}
