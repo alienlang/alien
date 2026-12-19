@@ -688,6 +688,80 @@
       (flat-parity-is o "a\nb,c\n" (csv/csvopts-with-max-bytes (csv/csvopts-with-max-cols lf 1) 0) "" (res/Err "csv: output exceeds max-bytes"))
       (flat-parity-is o "0123456789abc\na,b,c\n" (csv/csvopts-with-max-bytes (csv/csvopts-with-max-cols lf 2) 12) "PFX" (res/Err "csv: output exceeds max-bytes")))))
 
+;; Build a CSV with k distinct region keys repeated twice each to exercise open-addressing probes and 65-key spill.
+(def- build-group-csv ((i i64) (n i64) (out !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str out)
+    (build-group-csv (fx+ i 1) n
+      (strbuf-push-str! out (cat "a,b,k" (str (fxmod i n)) ",c,d,e\n" "a,b,k" (str (fxmod i n)) ",c,d,e\n")))))
+
+;; Zero-pad a small non-negative integer to 2 ASCII digits for shared-prefix key fixtures.
+(def- pad2-csv ((n i64)) -> str
+  (if (fx< n 10) (cat "0" (str n)) (str n)))
+
+;; Build a CSV with n distinct shared-prefix keys (kpfx + 2-digit index + ksfx) at non-zero column 4, repeated twice.
+(def- build-prefix-group-csv ((i i64) (n i64) (kpfx str) (ksfx str) (out !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str out)
+    (let ((row (cat "c0,c1,c2,c3," kpfx (pad2-csv i) ksfx ",c5\n")))
+      (build-prefix-group-csv (fx+ i 1) n kpfx ksfx (strbuf-push-str! (strbuf-push-str! out row) row)))))
+
+;; Check csv-flat-group-count on a shared-prefix key fixture at column 4 for exact cardinality and endpoint counts.
+(def- check-prefix-group ((o csv/CsvOpts) (n i64) (kpfx str) (ksfx str)) -> bool
+  (let ((src (build-prefix-group-csv 0 n kpfx ksfx (strbuf-push-str! (strbuf-new 4096) "c0,c1,c2,c3,grp,c5\n"))))
+    (match (csv/csv-parse-flat-opts src o)
+      ((res/Err _) nil)
+      ((res/Ok ft)
+       (match (csv/csv-flat-group-count ft "grp")
+         ((res/Err _) nil)
+         ((res/Ok h)
+          (and (fx= (len h) n)
+               (fx= (get-or h (cat kpfx "00" ksfx) 0) 2)
+               (fx= (get-or h (cat kpfx (pad2-csv (fx- n 1)) ksfx) 0) 2))))))))
+
+;; Verify 64-key open-addressing probing, 65-key HAMT spill, shared-prefix keys at non-zero col, and signed flat stats.
+(def- flat-open-addr-and-stats-tests ((o csv/CsvOpts)) -> bool
+  (let* ((csv64 (build-group-csv 0 64 (strbuf-push-str! (strbuf-new 2048) "c0,c1,grp,c3,c4,c5\n")))
+         (csv65 (build-group-csv 0 65 (strbuf-push-str! (strbuf-new 2048) "c0,c1,grp,c3,c4,c5\n")))
+         (empty-num "k,v\na,\nb,\n")
+         (neg-num "k,v\na,-50\nb,-10\nc,-999\n"))
+    (and
+      (check-prefix-group o 64 "2026-01-" "")
+      (check-prefix-group o 65 "2026-01-" "")
+      (check-prefix-group o 64 "user_10" "")
+      (check-prefix-group o 65 "user_10" "")
+      (check-prefix-group o 64 "prefix_0123456789_" "_suffix_0123456789")
+      (check-prefix-group o 65 "prefix_0123456789_" "_suffix_0123456789")
+      (match (csv/csv-parse-flat-opts csv64 o)
+        ((res/Err _) nil)
+        ((res/Ok ft)
+         (match (csv/csv-flat-group-count ft "grp")
+           ((res/Err _) nil)
+           ((res/Ok h) (and (fx= (len h) 64) (fx= (get-or h "k0" 0) 2) (fx= (get-or h "k63" 0) 2))))))
+      (match (csv/csv-parse-flat-opts csv65 o)
+        ((res/Err _) nil)
+        ((res/Ok ft)
+         (match (csv/csv-flat-group-count ft "grp")
+           ((res/Err _) nil)
+           ((res/Ok h) (and (fx= (len h) 65) (fx= (get-or h "k0" 0) 2) (fx= (get-or h "k64" 0) 2))))))
+      (match (csv/csv-parse-flat-opts empty-num o)
+        ((res/Err _) nil)
+        ((res/Ok ft)
+         (match (csv/csv-flat-stats-col ft "v")
+           ((res/Err _) nil)
+           ((res/Ok st) (and (fx= (csv/csvstats-count st) 0) (fx= (csv/csvstats-empty st) 2)
+                             (equal (csv/csvstats-min st) (res/None)) (equal (csv/csvstats-max st) (res/None)))))))
+      (match (csv/csv-parse-flat-opts neg-num o)
+        ((res/Err _) nil)
+        ((res/Ok ft)
+         (match (csv/csv-flat-stats-col ft "v")
+           ((res/Err _) nil)
+           ((res/Ok st)
+            (and (fx= (csv/csvstats-count st) 3)
+                 (match (csv/csvstats-sum st) ((csv/CsvInteger x) (= (csv/csvint-value x) -1059)) (_ nil))
+                 (match (csv/csvstats-min st) ((res/Some (csv/CsvInteger x)) (= (csv/csvint-value x) -999)) (_ nil))
+                 (match (csv/csvstats-max st) ((res/Some (csv/CsvInteger x)) (= (csv/csvint-value x) -10)) (_ nil))))))))))
+
 ;; Identify the failing class without requiring I/O or a throwing assertion.
 (def main () -> str
   (let ((o (csv/default-csv-opts)))
@@ -707,5 +781,6 @@
       ((not (flat-format-limit-tests o)) "FAIL: csv-flat-format-finish limits")
       ((not (flat-format-ceiling-tests o)) "FAIL: csv-flat-format-finish ceilings")
       ((not (flat-format-edge-parity-tests o)) "FAIL: csv-flat-format-finish edge parity")
+      ((not (flat-open-addr-and-stats-tests o)) "FAIL: csv-flat open-addr and stats regressions")
       ((not (wasm-stack-tests o)) "FAIL: Wasm32 --wasm-no-tail-call stack safety")
       (t "ALL_TESTS_PASSED"))))
