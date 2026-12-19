@@ -2844,7 +2844,7 @@
          (exp-fidxs (xa-be-wasm-export-fidxs exports0 nil))
          (root-fidxs (if shake-p exp-fidxs
                        (xa-append-fast exp-fidxs (xa-be-wasm-iota-from (cdr r0) (fx- (cdr r1) (cdr r0)) nil))))
-         (dl (xa-be-wasm-layout-data-shaken pre-recs nimp root-fidxs bclo-refs1 mc3i))
+         (dl (xa-be-wasm-layout-data-shaken pre-recs nimp root-fidxs bclo-refs1 mc3i (eq check-p 'tv)))
          (segs (nth 0 dl)) (amap (nth 1 dl)) (ffi-base (nth 2 dl)) (ffi-limit (nth 3 dl))
          (mmap-base (nth 4 dl)) (mc4 (nth 5 dl)) (live-seen (nth 6 dl))
          (_vstubs (xa-be-wasm-verify-live-stubs stub-specs live-seen mc4))
@@ -2864,10 +2864,10 @@
          (shk-roots (xa-append-fast tslots root-fidxs))
          (all-nms (xa-append-fast (xa-be-wasm-import-names imports nil) (nth 2 fin)))
          (shk (xa-be-wasm-shake-dispatch (nth 0 fin) nimp shk-roots exp-fidxs all-nms dbg mc6))
-         (out-bytes (xa-be-wasm-emit-shaken-bin imp-r shk exports0 tslots segs init-pages max-pages imp-mem
-                      ffi-base ffi-limit nimp (cdr r0) (cdr r1) all-nms dbg cmod shake-p mc6)))
-    (if check-p (xa-be-wasm-verify-ir-mod ufns out-bytes mc6) nil)
-    (xa-on-ret out-bytes (if on-p (get (cdr cu) "__on_ev") nil) on-p)))
+         (out-bytes (xa-be-wasm-emit-shaken-bin-tv imp-r shk exports0 tslots segs init-pages max-pages imp-mem
+                      ffi-base ffi-limit nimp (cdr r0) (cdr r1) all-nms dbg cmod shake-p mc6 (eq check-p 'tv))))
+    (xa-be-wasm-finish-tv out-bytes ufns mc6 segs amap ffi-base ffi-limit mmap-base init-pages max-pages
+      top-fn exps lib-p lib-pfx dbg shake-p check-p on-p cu)))
 
 ;; Encoder import entries with interned type indices.
 (def- xa-be-wasm-import-types (imps mc acc)

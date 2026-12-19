@@ -2165,9 +2165,11 @@
       nil)))
 ;; Read the opt-in driver flag, returning nil in Stage-0 where sys-argv is unavailable.
 ;; Also serves as the CLI capability probe, so older compilers cannot silently skip verification.
+(def- xa-obj-has-arg-p (av tok)
+  (if (not (pairp av)) nil (if (equal (car av) tok) t (xa-obj-has-arg-p (cdr av) tok))))
+
 (def xa-cli-verify-ir-p () (!io !try)
-  (let ((av (xa-cli-argv-after-dd)))
-    (and (pairp av) (equal (car av) "--verify-ir"))))
+  (xa-obj-has-arg-p (xa-cli-argv-after-dd) "--verify-ir"))
 ;; Split a newline-delimited manifest string into trimmed non-empty file path lines.
 (def- xa-obj-split-lines-loop (s i n cur acc)
   (if (fx>= i n)
@@ -2268,6 +2270,7 @@
           ((equal a "--no-shake") (xa-obj-cli-parse rest (put opts "shake" nil)))
           ((equal a "--check-contracts") (xa-obj-cli-parse rest (put opts "contracts" t)))
           ((equal a "--verify-ir") (xa-obj-cli-parse rest (put opts "verify-ir" t)))
+          ((equal a "--verify-ir-tv-dir") (if (pairp rest) (xa-obj-cli-parse (cdr rest) opts) (error "--verify-ir-tv-dir requires a dir")))
           ((or (equal a "--fp-contract=fast") (equal a "--fp-contract=off"))
            (xa-obj-cli-parse rest (put opts "fp-contract" (sub a 14 (len a)))))
           ((equal a "--otel") (xa-obj-cli-parse rest (put opts "otel" t)))

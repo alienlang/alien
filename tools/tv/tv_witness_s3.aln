@@ -1,0 +1,42 @@
+;;; tools/tv/tv_witness_s3.aln -- Stage 3 Untrusted-Data Witness Synthesizer (Wasm32 Binary)
+;;; Emits strictly bounded `(tv-wit-v1 (stage 3) ...)` S-expression hints from `tv_wasm_meta.sexp`.
+;;; Witness data is UNTRUSTED for soundness: verified independently by Lean 4.36.0 `TvStage3Wasm`.
+
+(module tv_witness_s3
+  (export synth-stage3-witness)
+
+  (def- assoc-val ((xs any) (k sym) (dflt any)) -> any
+    (cond
+      ((not (pairp xs)) dflt)
+      ((and (pairp (car xs)) (eq (car (car xs)) k) (pairp (cdr (car xs))))
+       (nth 1 (car xs)))
+      (t (assoc-val (cdr xs) k dflt))))
+
+  ;; Synthesize bounded Stage 3 Wasm32 witness S-expression from compiler-dumped `tv_wasm_meta.sexp`.
+  (def synth-stage3-witness ((meta-sexp any) (wasm-len i64)) -> str
+    (let* ((body (if (pairp meta-sexp) (cdr meta-sexp) nil))
+           (use-le (assoc-val body 'use-le nil))
+           (reuse-p (assoc-val body 'reuse-p nil))
+           (tc-sz (assoc-val body 'tc-size 65536))
+           (sh-lo (assoc-val body 'shadow-lo 0))
+           (sh-hi (assoc-val body 'shadow-hi 0))
+           (ob (assoc-val body 'outbuf 0))
+           (ob-cap (assoc-val body 'outbuf-cap 0))
+           (le (assoc-val body 'lasterr 0))
+           (sc (assoc-val body 'scratch 0))
+           (db (assoc-val body 'data-base 0))
+           (fb (assoc-val body 'ffi-base 0))
+           (fl (assoc-val body 'ffi-limit 0))
+           (mb (assoc-val body 'mmap-base 0))
+           (ip (assoc-val body 'init-pages 0))
+           (exps (assoc-val body 'exports nil))
+           (ng (assoc-val body 'n-globals 0)))
+      (format-sexp
+        (list 'tv-wit-v1
+          (list 'stage 3)
+          (list 'wasm-len wasm-len)
+          (list 'use-le use-le)
+          (list 'reuse-p reuse-p)
+          (list 'layout (list tc-sz sh-lo sh-hi ob ob-cap le sc db fb fl mb ip))
+          (list 'n-globals ng)
+          (list 'n-exports (if (pairp exps) (length exps) 0)))))))
