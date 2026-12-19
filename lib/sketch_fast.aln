@@ -106,27 +106,78 @@
   (def- fill-iota ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n) v (fill-iota (i64-vec-set v i i) (fx+ i 1) n)))
 
-  ;; 8-wide AVX-512 EVEX ZMM MurmurHash64A over keys[base..base+n) into L1-resident hbuf[0..n).
-  (def- mm-keys-zmm! ((hbuf !i64-vec) (keys &i64-vec) (base i64) (i i64) (n i64) (sl i64) (sh i64)) -> !i64-vec
-    (let ((sd (mm-seed sl sh)))
-      (if (fx>= i n) hbuf
-        (let* ((k0 (u64* (i64-vec-ref keys (fx+ base i)) 14313749767032793493))
-               (k1 (u64* (u64-xor k0 (u64-shr k0 47)) 14313749767032793493))
-               (h0 (u64* (u64-xor sd k1) 14313749767032793493))
-               (h1 (u64* (u64-xor h0 (u64-shr h0 47)) 14313749767032793493))
-               (h  (u64-xor h1 (u64-shr h1 47))))
-          (mm-keys-zmm! (i64-vec-set hbuf i (u64->i64 h)) keys base (fx+ i 1) n sl sh)))))
+  ;; 8-wide AVX-512 EVEX ZMM range shift hbuf[i] = iota[i] + base (5 params -> ZMM vpaddq!).
+  (def- mm-iota-add! ((hbuf !i64-vec) (iota &i64-vec) (base i64) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) hbuf
+      (mm-iota-add! (i64-vec-set hbuf i (u64->i64 (u64+ (i64-vec-ref iota i) base))) iota base (fx+ i 1) n)))
 
-  ;; 8-wide AVX-512 EVEX ZMM MurmurHash64A over range [base..base+n) via iota into L1-resident hbuf[0..n).
-  (def- mm-range-zmm! ((hbuf !i64-vec) (iota &i64-vec) (base i64) (i i64) (n i64) (sl i64) (sh i64)) -> !i64-vec
-    (let ((sd (mm-seed sl sh)))
-      (if (fx>= i n) hbuf
-        (let* ((k0 (u64* (u64+ (i64-vec-ref iota i) base) 14313749767032793493))
-               (k1 (u64* (u64-xor k0 (u64-shr k0 47)) 14313749767032793493))
-               (h0 (u64* (u64-xor sd k1) 14313749767032793493))
-               (h1 (u64* (u64-xor h0 (u64-shr h0 47)) 14313749767032793493))
-               (h  (u64-xor h1 (u64-shr h1 47))))
-          (mm-range-zmm! (i64-vec-set hbuf i (u64->i64 h)) iota base (fx+ i 1) n sl sh)))))
+  ;; 8-wide AVX-512 EVEX ZMM in-place MurmurHash64A over hbuf[0..n) (hoisted SSA m0 avoids imm64 folding -> 15 ZMM insns!).
+  (def- mm-hbuf-zmm! ((hbuf !i64-vec) (i i64) (n i64) (sdlo i64) (sdhi i64)) -> !i64-vec
+    (if (fx>= i n) hbuf
+      (let* ((z0 (u64-shr (u64 sdlo) 32))
+             (m0 (u64-or (u64-or (u64 1540483477) z0) (u64-shl (u64 3332679571) 32)))
+             (sd (u64-or (u64 sdlo) (u64-shl (u64 sdhi) 32)))
+             (k0 (u64* (i64-vec-ref hbuf i) m0))
+             (k1 (u64* (u64-xor k0 (u64-shr k0 47)) m0))
+             (h0 (u64* (u64-xor sd k1) m0))
+             (h1 (u64* (u64-xor h0 (u64-shr h0 47)) m0))
+             (h  (u64-xor h1 (u64-shr h1 47))))
+        (mm-hbuf-zmm! (i64-vec-set hbuf i (u64->i64 h)) (fx+ i 1) n sdlo sdhi))))
+
+  ;; 8-wide AVX-512 EVEX ZMM MurmurHash64A over keys[base..base+n) (hoisted SSA m0 -> 15 ZMM insns!).
+  (def- mm-keys6-zmm! ((hbuf !i64-vec) (keys &i64-vec) (i i64) (n i64) (sdlo i64) (bsh i64)) -> !i64-vec
+    (if (fx>= i n) hbuf
+      (let* ((base (fxand bsh 33554431))
+             (sdhi (fxshr bsh 25))
+             (z0 (u64-shr (u64 sdlo) 32))
+             (m0 (u64-or (u64-or (u64 1540483477) z0) (u64-shl (u64 3332679571) 32)))
+             (sd (u64-or (u64 sdlo) (u64-shl (u64 sdhi) 32)))
+             (k0 (u64* (i64-vec-ref keys (fx+ base i)) m0))
+             (k1 (u64* (u64-xor k0 (u64-shr k0 47)) m0))
+             (h0 (u64* (u64-xor sd k1) m0))
+             (h1 (u64* (u64-xor h0 (u64-shr h0 47)) m0))
+             (h  (u64-xor h1 (u64-shr h1 47))))
+        (mm-keys6-zmm! (i64-vec-set hbuf i (u64->i64 h)) keys (fx+ i 1) n sdlo bsh))))
+
+  ;; Wrapper for 8-wide ZMM MurmurHash64A over keys[base..base+n) (base <= 16777216 < 2^25; masks sl/sh to u32).
+  (def- mm-keys-zmm! ((hbuf !i64-vec) (keys &i64-vec) (base i64) (n i64) (sl i64) (sh i64)) -> !i64-vec
+    (mm-keys6-zmm! hbuf keys 0 n
+      (fxxor (fxand sl 4294967295) 3733933224)
+      (fxor (fxshl (fxxor (fxand sh 4294967295) 891632794) 25) (fxand base 33554431))))
+
+  ;; Wrapper for 8-wide ZMM MurmurHash64A over range [base..base+n) via iota (masks sl/sh to u32).
+  (def- mm-range-zmm! ((hbuf !i64-vec) (iota &i64-vec) (base i64) (n i64) (sl i64) (sh i64)) -> !i64-vec
+    (let (((hb !i64-vec) (mm-iota-add! hbuf iota base 0 n)))
+      (mm-hbuf-zmm! hb 0 n (fxxor (fxand sl 4294967295) 3733933224) (fxxor (fxand sh 4294967295) 891632794))))
+
+  ;; 8-wide AVX-512 EVEX ZMM CMS row-0 Murmur3 column index [0..w-1] from hbuf into L1-resident cbuf.
+  (def- cms-col-r0-zmm! ((cbuf !i64-vec) (hbuf &i64-vec) (i i64) (n i64) (uw i64)) -> !i64-vec
+    (if (fx>= i n) cbuf
+      (let* ((x0 (u64-and (i64-vec-ref hbuf i) 4294967295))
+             (a0 (u64-and (u64* (u64-xor x0 (u64-shr x0 16)) 2246822507) 4294967295))
+             (b0 (u64-and (u64* (u64-xor a0 (u64-shr a0 13)) 3266489909) 4294967295))
+             (c0 (u64-shr (u64* uw (u64-xor b0 (u64-shr b0 16))) 32)))
+        (cms-col-r0-zmm! (i64-vec-set cbuf i (u64->i64 c0)) hbuf (fx+ i 1) n uw))))
+
+  ;; 8-wide AVX-512 EVEX ZMM CMS row-1 Murmur3 column index + 516 offset from hbuf into L1-resident cbuf.
+  (def- cms-col-r1-zmm! ((cbuf !i64-vec) (hbuf &i64-vec) (i i64) (n i64) (uw i64)) -> !i64-vec
+    (if (fx>= i n) cbuf
+      (let* ((h (i64-vec-ref hbuf i))
+             (x1 (u64-and (u64+ (u64-and h 4294967295) (u64-or (u64-shr h 32) 1)) 4294967295))
+             (a1 (u64-and (u64* (u64-xor x1 (u64-shr x1 16)) 2246822507) 4294967295))
+             (b1 (u64-and (u64* (u64-xor a1 (u64-shr a1 13)) 3266489909) 4294967295))
+             (c1 (u64-shr (u64* uw (u64-xor b1 (u64-shr b1 16))) 32)))
+        (cms-col-r1-zmm! (i64-vec-set cbuf i (u64->i64 (u64+ c1 516))) hbuf (fx+ i 1) n uw))))
+
+  ;; 8-wide AVX-512 EVEX ZMM CMS row-2 Murmur3 column index + 1032 offset from hbuf into L1-resident cbuf.
+  (def- cms-col-r2-zmm! ((cbuf !i64-vec) (hbuf &i64-vec) (i i64) (n i64) (uw i64)) -> !i64-vec
+    (if (fx>= i n) cbuf
+      (let* ((h (i64-vec-ref hbuf i))
+             (x2 (u64-and (u64+ (u64-and h 4294967295) (u64-shl (u64-or (u64-shr h 32) 1) 1)) 4294967295))
+             (a2 (u64-and (u64* (u64-xor x2 (u64-shr x2 16)) 2246822507) 4294967295))
+             (b2 (u64-and (u64* (u64-xor a2 (u64-shr a2 13)) 3266489909) 4294967295))
+             (c2 (u64-shr (u64* uw (u64-xor b2 (u64-shr b2 16))) 32)))
+        (cms-col-r2-zmm! (i64-vec-set cbuf i (u64->i64 (u64+ c2 1032))) hbuf (fx+ i 1) n uw))))
 
   ;; 8-wide AVX-512 EVEX ZMM exact Barrett mod (m >= 262176, r48 = ceil(2^48/m) < 2^30) packing p0 | (st << 32).
   (def- bloom-p0st-zmm! ((pbuf !i64-vec) (hbuf &i64-vec) (i i64) (n i64) (um i64) (r48 i64)) -> !i64-vec
@@ -195,10 +246,10 @@
        (let* ((b (u8-vec-ref src i)) (f (hll-nz01 b)))
          (hll-from-u8-pigeon-loop (put dst (fx+ 5 i) (fx- b (fxand off (fx- 0 f)))) src (fx+ i 1) m (fx+ nz f) half-m off)))))
 
-  ;; Branchless p=14 dense HLL register update on (!u8-vec 16384) via mask50 CLZ (exact 13+rank in 14..64, zero BCE!).
+  ;; Branchless p=14 dense HLL register update on !u8-vec via mask50 CLZ (exact 13+rank in 14..64, LUT-BCE + __pwf!).
   (defmacro hll-u8-p14-step! (u h m50)
     `(let* ((hp--h ,h)
-            (hp--j (u64->fx (u64-shr hp--h 50)))
+            (hp--j (u64->fx (u64-and (u64-shr hp--h 50) 16383)))
             (hp--r (u64 (i64-clz (u64-and hp--h ,m50))))
             (hp--o (u64 (u8-vec-ref ,u hp--j)))
             (hp--m (if (u64> hp--r hp--o) hp--r hp--o)))
@@ -247,30 +298,30 @@
               (hll-p14-4step! u (u64+ k11 mm) sd mm m50 k15
                 (hll-u8-p14 u (fx+ i 16) end sl sh))))))))
 
-  ;; 4x-unrolled scatter of 512 pre-hashed p=14 HLL keys from L1-resident hbuf into (!u8-vec 16384) (zero BCE!).
-  (def- hll-u8-p14-scatter ((u (!u8-vec 16384)) (hbuf &i64-vec) (i i64) (n i64)) -> (!u8-vec 16384)
+  ;; 4x-unrolled scatter of 512 pre-hashed p=14 HLL keys from L1-resident hbuf into !u8-vec (LUT-BCE, zero tag recheck!).
+  (def- hll-u8-p14-scatter ((u !u8-vec) (hbuf &i64-vec) (i i64) (n i64)) -> !u8-vec
     (let ((m50 (u64 1125899906842623)))
       (cond
         ((fx<= (fx+ i 4) n)
-         (let* (((u (!u8-vec 16384)) (hll-u8-p14-step! u (u64 (i64-vec-ref hbuf i)) m50))
-                ((u (!u8-vec 16384)) (hll-u8-p14-step! u (u64 (i64-vec-ref hbuf (fx+ i 1))) m50))
-                ((u (!u8-vec 16384)) (hll-u8-p14-step! u (u64 (i64-vec-ref hbuf (fx+ i 2))) m50))
-                ((u (!u8-vec 16384)) (hll-u8-p14-step! u (u64 (i64-vec-ref hbuf (fx+ i 3))) m50)))
+         (let* (((u !u8-vec) (hll-u8-p14-step! u (u64 (i64-vec-ref hbuf i)) m50))
+                ((u !u8-vec) (hll-u8-p14-step! u (u64 (i64-vec-ref hbuf (fx+ i 1))) m50))
+                ((u !u8-vec) (hll-u8-p14-step! u (u64 (i64-vec-ref hbuf (fx+ i 2))) m50))
+                ((u !u8-vec) (hll-u8-p14-step! u (u64 (i64-vec-ref hbuf (fx+ i 3))) m50)))
            (hll-u8-p14-scatter u hbuf (fx+ i 4) n)))
         ((fx>= i n) u)
         (t (hll-u8-p14-scatter (hll-u8-p14-step! u (u64 (i64-vec-ref hbuf i)) m50) hbuf (fx+ i 1) n)))))
 
   ;; Chunked 8-wide ZMM p=14 dense HLL range update using 4 KB L1-resident hbuf + iota.
-  (def- hll-u8-p14-zmm ((u (!u8-vec 16384)) (hbuf !i64-vec) (iota &i64-vec) (i i64) (end i64) (sl i64) (sh i64)) -> !u8-vec
+  (def- hll-u8-p14-zmm ((u !u8-vec) (hbuf !i64-vec) (iota &i64-vec) (i i64) (end i64) (sl i64) (sh i64)) -> !u8-vec
     (if (fx>= i end) u
       (let* ((rem (fx- end i))
              (cnt (if (fx> rem 512) 512 rem))
-             ((hb !i64-vec) (mm-range-zmm! hbuf iota i 0 cnt sl sh))
-             ((u1 (!u8-vec 16384)) (hll-u8-p14-scatter u hb 0 cnt)))
+             ((hb !i64-vec) (mm-range-zmm! hbuf iota i cnt sl sh))
+             ((u1 !u8-vec) (hll-u8-p14-scatter u hb 0 cnt)))
         (hll-u8-p14-zmm u1 hb iota (fx+ i cnt) end sl sh))))
 
   ;; Forward p=14 dense HLL range updates to 8-wide ZMM chunked kernel (or scalar for tiny ranges < 64).
-  (def- hll-u8-p14-run ((u (!u8-vec 16384)) (i i64) (end i64) (sl i64) (sh i64)) -> !u8-vec
+  (def- hll-u8-p14-run ((u !u8-vec) (i i64) (end i64) (sl i64) (sh i64)) -> !u8-vec
     (if (fx>= (fx- end i) 64)
       (let ((sz (if (fx> (fx- end i) 512) 512 (fx- end i))))
         (hll-u8-p14-zmm u (i64-vec-make sz 0) (fill-iota (i64-vec-make sz 0) 0 sz) i end sl sh))
@@ -338,16 +389,16 @@
               (hll-u8-batch-p14 u keys (fx+ i 4) n sl sh)))))))
 
   ;; Chunked 8-wide ZMM p=14 dense HLL batch update using 4 KB L1-resident hbuf.
-  (def- hll-u8-batch-p14-zmm ((u (!u8-vec 16384)) (hbuf !i64-vec) (keys &i64-vec) (i i64) (n i64) (sl i64) (sh i64)) -> !u8-vec
+  (def- hll-u8-batch-p14-zmm ((u !u8-vec) (hbuf !i64-vec) (keys &i64-vec) (i i64) (n i64) (sl i64) (sh i64)) -> !u8-vec
     (if (fx>= i n) u
       (let* ((rem (fx- n i))
              (cnt (if (fx> rem 512) 512 rem))
-             ((hb !i64-vec) (mm-keys-zmm! hbuf keys i 0 cnt sl sh))
-             ((u1 (!u8-vec 16384)) (hll-u8-p14-scatter u hb 0 cnt)))
+             ((hb !i64-vec) (mm-keys-zmm! hbuf keys i cnt sl sh))
+             ((u1 !u8-vec) (hll-u8-p14-scatter u hb 0 cnt)))
         (hll-u8-batch-p14-zmm u1 hb keys (fx+ i cnt) n sl sh))))
 
   ;; Single-entry length guard dispatching p=14 dense HLL batch updates to 8-wide ZMM chunked kernel.
-  (def- hll-u8-batch-p14-run ((u (!u8-vec 16384)) (keys i64-vec) (i i64) (n i64) (sl i64) (sh i64)) -> !u8-vec
+  (def- hll-u8-batch-p14-run ((u !u8-vec) (keys i64-vec) (i i64) (n i64) (sl i64) (sh i64)) -> !u8-vec
     (if (fx>= (fx- n i) 64)
       (hll-u8-batch-p14-zmm u (i64-vec-make 512 0) keys i n sl sh)
       (hll-u8-batch-p14 u keys i n sl sh)))
@@ -614,38 +665,49 @@
               (cms-add8-step! v (u64+ k23 mm) sd mm uw k31
                 (cms-add3-small-main v (fx+ i 32) lim w0 sl sh))))))))
 
-  ;; Single-backedge tail scatter of 0..3 pre-hashed CMS keys from hbuf into (!i32-vec 2048).
-  (def- cms-add3-hbuf-tail ((v (!i32-vec 2048)) (hbuf &i64-vec) (i i64) (n i64) (w i64)) -> (!i32-vec 2048)
-    (let ((uw (u64 (fxand w 511))))
-      (if (fx>= i n) v
-        (cms-add3-hbuf-tail (cms-i32-a1-516! v (u64 (i64-vec-ref hbuf i)) uw) hbuf (fx+ i 1) n w))))
+  ;; Single-backedge tail increment of 0..3 pre-hashed CMS column indices from cbuf into !i32-vec (LUT-BCE via &2047).
+  (def- cms-inc-cbuf-tail ((v !i32-vec) (cbuf &i64-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) v
+      (let ((c (fxand (i64-vec-ref cbuf i) 2047)))
+        (cms-inc-cbuf-tail (put v c (fxand (fx+ (i32-vec-ref v c) 1) 2147483647)) cbuf (fx+ i 1) n))))
 
-  ;; Single-backedge 4x-unrolled L1d scatter increment from 8-wide ZMM pre-hashed hbuf into (!i32-vec 2048) (__pwf!).
-  (def- cms-add3-hbuf ((v (!i32-vec 2048)) (hbuf &i64-vec) (i i64) (lim i64) (w i64)) -> (!i32-vec 2048)
-    (let ((uw (u64 (fxand w 511))))
-      (if (fx>= i lim) v
-        (let* (((v (!i32-vec 2048)) (cms-i32-a1-516! v (u64 (i64-vec-ref hbuf i)) uw))
-               ((v (!i32-vec 2048)) (cms-i32-a1-516! v (u64 (i64-vec-ref hbuf (fx+ i 1))) uw))
-               ((v (!i32-vec 2048)) (cms-i32-a1-516! v (u64 (i64-vec-ref hbuf (fx+ i 2))) uw))
-               ((v (!i32-vec 2048)) (cms-i32-a1-516! v (u64 (i64-vec-ref hbuf (fx+ i 3))) uw)))
-          (cms-add3-hbuf v hbuf (fx+ i 4) lim w)))))
+  ;; Single-backedge 4x-unrolled L1d scatter increment from ZMM-computed cbuf into !i32-vec (zero Murmur3, zero tag check!).
+  (def- cms-inc-cbuf ((v !i32-vec) (cbuf &i64-vec) (i i64) (lim i64)) -> !i32-vec
+    (if (fx>= i lim) v
+      (let* ((c0 (fxand (i64-vec-ref cbuf i) 2047))
+             ((v !i32-vec) (put v c0 (fxand (fx+ (i32-vec-ref v c0) 1) 2147483647)))
+             (c1 (fxand (i64-vec-ref cbuf (fx+ i 1)) 2047))
+             ((v !i32-vec) (put v c1 (fxand (fx+ (i32-vec-ref v c1) 1) 2147483647)))
+             (c2 (fxand (i64-vec-ref cbuf (fx+ i 2)) 2047))
+             ((v !i32-vec) (put v c2 (fxand (fx+ (i32-vec-ref v c2) 1) 2147483647)))
+             (c3 (fxand (i64-vec-ref cbuf (fx+ i 3)) 2047)))
+        (cms-inc-cbuf (put v c3 (fxand (fx+ (i32-vec-ref v c3) 1) 2147483647)) cbuf (fx+ i 4) lim))))
 
-  ;; Chunked 8-wide ZMM MurmurHash64A + fast native imm32-imul Murmur3 3-row CMS range update (fast on BOTH AVX-512 & AVX2!).
-  (def- cms-add3-zmm ((v (!i32-vec 2048)) (hbuf !i64-vec) (iota &i64-vec) (i i64) (end i64) (w i64) (sl i64) (sh i64)) -> (!i32-vec 2048)
+  ;; Chunked 8-wide ZMM MurmurHash64A + 8-wide ZMM 3-row Murmur3 column hashing + L1d scatter increment.
+  (def- cms-add3-zmm ((v !i32-vec) (hbuf !i64-vec) (cbuf !i64-vec) (iota &i64-vec)
+                     (i i64) (end i64) (w i64) (sl i64) (sh i64)) -> !i32-vec
     (if (fx>= i end) v
       (let* ((rem (fx- end i))
              (cnt (if (fx> rem 512) 512 rem))
              (lim (fxand cnt -4))
-             ((hb !i64-vec) (mm-range-zmm! hbuf iota i 0 cnt sl sh))
-             ((v1 (!i32-vec 2048)) (cms-add3-hbuf v hb 0 lim w))
-             ((v2 (!i32-vec 2048)) (if (fx< lim cnt) (cms-add3-hbuf-tail v1 hb lim cnt w) v1)))
-        (cms-add3-zmm v2 hb iota (fx+ i cnt) end w sl sh))))
+             ((hb !i64-vec) (mm-range-zmm! hbuf iota i cnt sl sh))
+             ((cb0 !i64-vec) (cms-col-r0-zmm! cbuf hb 0 cnt w))
+             ((v0 !i32-vec) (cms-inc-cbuf v cb0 0 lim))
+             ((v0t !i32-vec) (if (fx< lim cnt) (cms-inc-cbuf-tail v0 cb0 lim cnt) v0))
+             ((cb1 !i64-vec) (cms-col-r1-zmm! cb0 hb 0 cnt w))
+             ((v1 !i32-vec) (cms-inc-cbuf v0t cb1 0 lim))
+             ((v1t !i32-vec) (if (fx< lim cnt) (cms-inc-cbuf-tail v1 cb1 lim cnt) v1))
+             ((cb2 !i64-vec) (cms-col-r2-zmm! cb1 hb 0 cnt w))
+             ((v2 !i32-vec) (cms-inc-cbuf v1t cb2 0 lim))
+             ((v2t !i32-vec) (if (fx< lim cnt) (cms-inc-cbuf-tail v2 cb2 lim cnt) v2)))
+        (cms-add3-zmm v2t hb cb2 iota (fx+ i cnt) end w sl sh))))
 
   ;; Run 8-wide ZMM fixed-stride 3-row CMS range update (or scalar tail for tiny ranges < 64).
-  (def- cms-add3-i32-small ((v (!i32-vec 2048)) (i i64) (end i64) (w0 i64) (sl i64) (sh i64)) -> (!i32-vec 2048)
+  (def- cms-add3-i32-small ((v (!i32-vec 2048)) (i i64) (end i64) (w0 i64) (sl i64) (sh i64)) -> !i32-vec
     (if (fx>= (fx- end i) 64)
       (let ((sz (if (fx> (fx- end i) 512) 512 (fx- end i))))
-        (cms-add3-zmm v (i64-vec-make sz 0) (fill-iota (i64-vec-make sz 0) 0 sz) i end (fxand w0 511) sl sh))
+        (cms-add3-zmm v (i64-vec-make sz 0) (i64-vec-make sz 0) (fill-iota (i64-vec-make sz 0) 0 sz)
+          i end (fxand w0 511) sl sh))
       (let* ((lim (fx+ i (fxand (fx- end i) -32)))
              ((v1 (!i32-vec 2048)) (cms-add3-small-main v i lim w0 sl sh)))
         (cms-add3-small-tail v1 lim end w0 sl sh))))
@@ -720,22 +782,30 @@
         (with-mm-from-k0 (u64* (u64 (i64-vec-ref keys i)) 14313749767032793493) sd h
           (cms-add3-batch-tail (cms-i32-a1-516-seq! v h uw) keys (fx+ i 1) n wsl sh)))))
 
-  ;; Chunked 8-wide ZMM MurmurHash64A + fast native imm32-imul Murmur3 3-row CMS batch update.
-  (def- cms-add3-batch-zmm ((v (!i32-vec 2048)) (hbuf !i64-vec) (keys &i64-vec) (i i64) (n i64) (w i64) (sl i64) (sh i64)) -> (!i32-vec 2048)
+  ;; Chunked 8-wide ZMM MurmurHash64A + 8-wide ZMM 3-row Murmur3 column hashing + L1d scatter batch update.
+  (def- cms-add3-batch-zmm ((v !i32-vec) (hbuf !i64-vec) (cbuf !i64-vec) (keys &i64-vec)
+                           (i i64) (n i64) (w i64) (sl i64) (sh i64)) -> !i32-vec
     (if (fx>= i n) v
       (let* ((rem (fx- n i))
              (cnt (if (fx> rem 512) 512 rem))
              (lim (fxand cnt -4))
-             ((hb !i64-vec) (mm-keys-zmm! hbuf keys i 0 cnt sl sh))
-             ((v1 (!i32-vec 2048)) (cms-add3-hbuf v hb 0 lim w))
-             ((v2 (!i32-vec 2048)) (if (fx< lim cnt) (cms-add3-hbuf-tail v1 hb lim cnt w) v1)))
-        (cms-add3-batch-zmm v2 hb keys (fx+ i cnt) n w sl sh))))
+             ((hb !i64-vec) (mm-keys-zmm! hbuf keys i cnt sl sh))
+             ((cb0 !i64-vec) (cms-col-r0-zmm! cbuf hb 0 cnt w))
+             ((v0 !i32-vec) (cms-inc-cbuf v cb0 0 lim))
+             ((v0t !i32-vec) (if (fx< lim cnt) (cms-inc-cbuf-tail v0 cb0 lim cnt) v0))
+             ((cb1 !i64-vec) (cms-col-r1-zmm! cb0 hb 0 cnt w))
+             ((v1 !i32-vec) (cms-inc-cbuf v0t cb1 0 lim))
+             ((v1t !i32-vec) (if (fx< lim cnt) (cms-inc-cbuf-tail v1 cb1 lim cnt) v1))
+             ((cb2 !i64-vec) (cms-col-r2-zmm! cb1 hb 0 cnt w))
+             ((v2 !i32-vec) (cms-inc-cbuf v1t cb2 0 lim))
+             ((v2t !i32-vec) (if (fx< lim cnt) (cms-inc-cbuf-tail v2 cb2 lim cnt) v2)))
+        (cms-add3-batch-zmm v2t hb cb2 keys (fx+ i cnt) n w sl sh))))
 
   ;; Single-entry dispatch for (!i32-vec 2048) fixed-stride 3-row CMS i64-vec batch update via 8-wide ZMM.
-  (def- cms-add3-i32-batch-small ((v (!i32-vec 2048)) (keys i64-vec) (i i64) (n i64) (wsl i64) (sh i64)) -> (!i32-vec 2048)
+  (def- cms-add3-i32-batch-small ((v (!i32-vec 2048)) (keys i64-vec) (i i64) (n i64) (wsl i64) (sh i64)) -> !i32-vec
     (let ((w (fxand wsl 511)) (sl (fxshr wsl 18)))
       (if (fx>= (fx- n i) 64)
-        (cms-add3-batch-zmm v (i64-vec-make 512 0) keys i n w sl sh)
+        (cms-add3-batch-zmm v (i64-vec-make 512 0) (i64-vec-make 512 0) keys i n w sl sh)
         (cms-add3-batch-tail v keys i n wsl sh))))
 
   ;; Arbitrary-row CMS i64-vec batch update on !i32-vec (wsl=(sl<<18)|w).
@@ -832,40 +902,49 @@
                   (cms-sum3-small-main v (fx+ i 32) lim wsl sh
                     (u64->fx (u64-and s31 1152921504606846975)))))))))))
 
-  ;; Single-backedge tail gather-min for 0..3 pre-hashed CMS keys in hbuf.
-  (def- cms-sum3-hbuf-tail ((v i32-vec) (hbuf &i64-vec) (i i64) (n i64) (w i64) (acc i64)) -> i64
-    (let ((uw (u64 (fxand w 511))))
-      (if (fx>= i n) acc
-        (cms-sum3-hbuf-tail v hbuf (fx+ i 1) n w
-          (fx+ acc (u64->fx (u64-and (cms-i32-q1-516! v (u64 (i64-vec-ref hbuf i)) uw) 2147483647)))))))
+  ;; Branchless 3-row minimum lookup from pre-computed L1d column buffers (LUT-BCE via &2047, zero Murmur3!).
+  (defmacro cms-min3-c3! (v c0b c1b c2b k)
+    `(let* ((cm--p0 (u64 (i32-vec-ref ,v (fxand (i64-vec-ref ,c0b ,k) 2047))))
+            (cm--p1 (u64 (i32-vec-ref ,v (fxand (i64-vec-ref ,c1b ,k) 2047))))
+            (cm--m01 (if (u64< cm--p1 cm--p0) cm--p1 cm--p0))
+            (cm--p2 (u64 (i32-vec-ref ,v (fxand (i64-vec-ref ,c2b ,k) 2047)))))
+       (if (u64< cm--p2 cm--m01) cm--p2 cm--m01)))
 
-  ;; Single-backedge 4x-unrolled L1d gather-min sum over 8-wide ZMM pre-hashed hbuf (LUT-BCE hoisted, zero AVX2 mul regression!).
-  (def- cms-sum3-hbuf ((v i32-vec) (hbuf &i64-vec) (i i64) (lim i64) (w i64) (acc i64)) -> i64
-    (let ((uw (u64 (fxand w 511))))
-      (if (fx>= i lim) acc
-        (let* ((a0 (u64-and (u64 acc) 1152921504606846975))
-               (q01 (u64+ (cms-i32-q1-516-b32! v (u64 (i64-vec-ref hbuf i)) uw)
-                          (cms-i32-q1-516-b32! v (u64 (i64-vec-ref hbuf (fx+ i 1))) uw)))
-               (q23 (u64+ (cms-i32-q1-516! v (u64 (i64-vec-ref hbuf (fx+ i 2))) uw)
-                          (cms-i32-q1-516! v (u64 (i64-vec-ref hbuf (fx+ i 3))) uw))))
-          (cms-sum3-hbuf v hbuf (fx+ i 4) lim w (u64->fx (u64-and (u64+ a0 (u64+ q01 q23)) 1152921504606846975)))))))
+  ;; Single-backedge tail gather-min for 0..3 pre-computed CMS keys in c0b/c1b/c2b.
+  (def- cms-sum3-c3buf-tail ((v i32-vec) (c0b &i64-vec) (c1b &i64-vec) (c2b &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (cms-sum3-c3buf-tail v c0b c1b c2b (fx+ i 1) n
+        (fx+ acc (u64->fx (u64-and (cms-min3-c3! v c0b c1b c2b i) 2147483647))))))
 
-  ;; Chunked 8-wide ZMM MurmurHash64A + fast native imm32-imul Murmur3 3-row CMS range sum.
-  (def- cms-sum3-zmm ((v i32-vec) (hbuf !i64-vec) (iota &i64-vec) (i i64) (end i64) (w i64) (sl i64) (sh i64) (acc i64)) -> i64
+  ;; Single-backedge 4x-unrolled L1d gather-min sum over ZMM-computed column buffers (LUT-BCE hoisted, zero Murmur3!).
+  (def- cms-sum3-c3buf ((v i32-vec) (c0b &i64-vec) (c1b &i64-vec) (c2b &i64-vec) (i i64) (lim i64) (acc i64)) -> i64
+    (if (fx>= i lim) acc
+      (let* ((a0 (u64-and (u64 acc) 1152921504606846975))
+             (q01 (u64+ (cms-min3-c3! v c0b c1b c2b i) (cms-min3-c3! v c0b c1b c2b (fx+ i 1))))
+             (q23 (u64+ (cms-min3-c3! v c0b c1b c2b (fx+ i 2)) (cms-min3-c3! v c0b c1b c2b (fx+ i 3)))))
+        (cms-sum3-c3buf v c0b c1b c2b (fx+ i 4) lim (u64->fx (u64-and (u64+ a0 (u64+ q01 q23)) 1152921504606846975))))))
+
+  ;; Chunked 8-wide ZMM MurmurHash64A + 8-wide ZMM 3-row Murmur3 column hashing + L1d gather-min sum.
+  (def- cms-sum3-zmm ((v i32-vec) (hbuf !i64-vec) (c0b !i64-vec) (c1b !i64-vec) (c2b !i64-vec) (iota &i64-vec)
+                     (i i64) (end i64) (w i64) (sl i64) (sh i64) (acc i64)) -> i64
     (if (fx>= i end) acc
       (let* ((rem (fx- end i))
              (cnt (if (fx> rem 512) 512 rem))
              (lim (fxand cnt -4))
-             ((hb !i64-vec) (mm-range-zmm! hbuf iota i 0 cnt sl sh))
-             (acc1 (cms-sum3-hbuf v hb 0 lim w acc))
-             (acc2 (if (fx< lim cnt) (cms-sum3-hbuf-tail v hb lim cnt w acc1) acc1)))
-        (cms-sum3-zmm v hb iota (fx+ i cnt) end w sl sh acc2))))
+             ((hb !i64-vec) (mm-range-zmm! hbuf iota i cnt sl sh))
+             ((r0 !i64-vec) (cms-col-r0-zmm! c0b hb 0 cnt w))
+             ((r1 !i64-vec) (cms-col-r1-zmm! c1b hb 0 cnt w))
+             ((r2 !i64-vec) (cms-col-r2-zmm! c2b hb 0 cnt w))
+             (acc1 (cms-sum3-c3buf v r0 r1 r2 0 lim acc))
+             (acc2 (if (fx< lim cnt) (cms-sum3-c3buf-tail v r0 r1 r2 lim cnt acc1) acc1)))
+        (cms-sum3-zmm v hb r0 r1 r2 iota (fx+ i cnt) end w sl sh acc2))))
 
   ;; Run small 3-row CMS range sum via 8-wide ZMM chunked kernel (or scalar for tiny ranges < 64).
   (def- cms-sum3-i32-small ((v i32-vec) (i i64) (end i64) (wsl i64) (sh i64)) -> i64
     (if (fx>= (fx- end i) 64)
       (let ((sz (if (fx> (fx- end i) 512) 512 (fx- end i))))
-        (cms-sum3-zmm v (i64-vec-make sz 0) (fill-iota (i64-vec-make sz 0) 0 sz) i end (fxand wsl 511) (fxshr wsl 18) sh 0))
+        (cms-sum3-zmm v (i64-vec-make sz 0) (i64-vec-make sz 0) (i64-vec-make sz 0) (i64-vec-make sz 0)
+          (fill-iota (i64-vec-make sz 0) 0 sz) i end (fxand wsl 511) (fxshr wsl 18) sh 0))
       (let* ((lim (fx+ i (fxand (fx- end i) -32)))
              (acc (cms-sum3-small-main v i lim wsl sh 0)))
         (cms-sum3-small-tail v lim end wsl sh acc))))
@@ -1225,7 +1304,7 @@
     (let ((um (u64 m)))
       (u64->fx (u64-and (u64-div (u64+ 281474976710656 (u64- um 1)) um) 1152921504606846975))))
 
-  ;; Set 7 probes in (!i64-vec 262145) from pre-computed packed pk = p0 | (st << 32) (zero hashing, zero modulo!).
+  ;; Set 7 probes in (!i64-vec 262145) from pre-computed packed pk = p0 | (st << 32) (zero hashing, zero modulo, zero BCE!).
   (defmacro bloom-i64-set7-pk! (b pk um)
     `(let* ((bp--k ,pk)
             (bp--p0 (u64-and bp--k 4294967295))
@@ -1256,7 +1335,7 @@
     (if (fx>= i end) b
       (let* ((rem (fx- end i))
              (cnt (if (fx> rem 1024) 1024 rem))
-             ((hb !i64-vec) (mm-keys-zmm! hbuf keys i 0 cnt sl sh))
+             ((hb !i64-vec) (mm-keys-zmm! hbuf keys i cnt sl sh))
              ((pb !i64-vec) (bloom-p0st-zmm! pbuf hb 0 cnt m r48))
              ((b1 (!i64-vec 262145)) (bloom-set7-pbuf b pb 0 cnt m)))
         (bloom-keys7-i64-zmm b1 hb pb keys (fx+ i cnt) end m r48 sl sh))))
@@ -1320,7 +1399,7 @@
       (let* ((rem (fx- end i))
              (cnt (if (fx> rem 1024) 1024 rem))
              (lim (fxand cnt -2))
-             ((hb !i64-vec) (mm-range-zmm! hbuf iota i 0 cnt sl sh))
+             ((hb !i64-vec) (mm-range-zmm! hbuf iota i cnt sl sh))
              ((pb !i64-vec) (bloom-p0st-zmm! pbuf hb 0 cnt m r48))
              (acc1 (bloom-qry7-pbuf b pb 0 lim m acc))
              (acc2 (if (fx< lim cnt) (bloom-qry7-pbuf-tail b pb lim cnt m acc1) acc1)))
