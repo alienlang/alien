@@ -1267,6 +1267,7 @@
   (let*
     (
          (_jtbl-mask-check (xa-be-x64-jtbl-mask-selftest))
+         (_lsr-sw2-check (xa-be-x64-lsr-sw2-selftest))
          (_sw-live-check (xa-be-x64-sw-live-selftest))
          (_bs-scrub-check (xa-be-x64-backedge-scrub-selftest))
          (_stream-fuse-check (xa-be-x64-stream-fusions-selftest))
