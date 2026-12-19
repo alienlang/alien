@@ -1311,10 +1311,10 @@
 ;; Branch-fused form of the two probes above (`vw-p`: `rt_w1d_vec_writable`, else `rt_w1d_in_nursery`) for a
 ;; `br` on `w != 0`: jumps straight to the writable edge `wlbl` and the miss edge `nlbl` with no 0/1 result, `test` or
 ;; `jz`. A nursery hit takes one forward `jb wlbl` over the inline old-space half (which falls through to the writable
-;; edge when `w-fall-p`); the in-nursery probe falls through on a hit instead. Kept inline so a frameless leaf never
-;; needs a cold-section frame bridge. The object address is read from its own GPR when it has one (else loaded into
-;; r11); only r10, r11 and RFLAGS are clobbered.
-(def xa-be-x64-emit-wr-probe-br (vw-p op-obj wlbl nlbl w-fall-p loc-map vmap fr data-map st)
+;; edge when `w-fall-p`); when `los-fast-p` is set (hot `-O2` loop-bearing function, non-cold block, `ro != 11`), an
+;; inline `TC+73936 & [ro]` exclusive-LOS check jumps straight to `wlbl` before `rt_x64_wr_slow`. The object address is
+;; read from its own GPR when it has one (else loaded into r11); only r10, r11 and RFLAGS are clobbered.
+(def xa-be-x64-emit-wr-probe-br (vw-p los-fast-p op-obj wlbl nlbl w-fall-p loc-map vmap fr data-map st)
   (let* ((g (if (eq (xa-air-v-op-tag op-obj) 'var)
               (xa-be-x64-op-gpr-id (xa-be-x64-vreg-loc (xa-air-v-op-arg1 op-obj) loc-map vmap fr))
               -1))
@@ -1323,10 +1323,17 @@
          (lold-r (if vw-p (xa-be-x64-new-lbl ".Lvwo_" st0) (cons nlbl st0)))
          (lold (car lold-r))
          (st1 (if vw-p
-                (->> (cdr lold-r)
-                  (xa-be-x64-emit-nursery-win ro lold "b" wlbl)
-                  (xa-be-x64-emit (list 0 lold))
-                  (xa-be-x64-emit-old-win ro nlbl))
+                (let ((st-o (->> (cdr lold-r)
+                              (xa-be-x64-emit-nursery-win ro lold "b" wlbl)
+                              (xa-be-x64-emit (list 0 lold)))))
+                  (xa-be-x64-emit-old-win ro nlbl
+                    (if (or (not los-fast-p) (fx= ro 11))
+                      st-o
+                      (->> st-o
+                        (xa-be-x64-emit (list 70 10 73936))
+                        (xa-be-x64-emit (list 2 11 ro 0))
+                        (xa-be-x64-emit (list 28 10 11))
+                        (xa-be-x64-emit (list 5 "ne" wlbl))))))
                 (xa-be-x64-emit-nursery-win ro nlbl "ae" nlbl (cdr lold-r)))))
     (if w-fall-p st1 (xa-be-x64-emit (list 7 wlbl) st1))))
 

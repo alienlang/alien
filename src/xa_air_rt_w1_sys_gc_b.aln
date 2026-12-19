@@ -1395,7 +1395,8 @@
         (if (!= existing 0) (ret existing 0))
         (let-mv ((dst i64) (err i64)) (call "rt_w1s_perm_alloc_grow_try_nolock" sz)
           (if (!= err 0) (ret v err)) (memcpy (i64->ptr dst) (i64->ptr obj) sz)
-          (store i64 (i64->ptr dst) 0 (and hdr -5))
+          (store i64 (i64->ptr dst) 0 (and hdr -7))
+          (if (!= (and hdr 2) 0) (store-rel i64 (i64->ptr obj) 0 (and hdr -3)))
           (let ((out i64 (or dst (and v 7)))) (store i64 (i64->ptr saved) 0 out) (ret out 0)))))
     ;; Shallow-copy one nursery/old-gen value into perm heap without recursing (caller holds rt_perm_lock and tc+432 bit 0).
     ;; Returns (frozen_v, status_or_dst): 0 = no child scan needed (immediate/perm/forwarded/leaf), 1 = perm OOB,

@@ -120,7 +120,7 @@
   obj)(loadx i64 vals j 8 0))(if(u<=(shl(+(load i64 stp 40)1)1)cap)($x8(totb(shr hdr 8)snap(if(and(not
   is_sbin)(u>= totb 1048576))(call\"rt_w2p_xf_leaf_snapshot\"st obj hdr)0))(if(or is_sbin(!= snap 0))($x8(m(
   if is_sbin(- obj 16)snap)xw(or(+ m 16)tg)rk(if(and is_sbin(not is_leaf))1 3))(if is_leaf($x45 st 112(+($x6
-  st 112)totb)))($x13(call\"rt_w2p_xf_addref\"st(or m rk))(progn($x12 snap(call-void\"rt_w2p_sbin_drop\"snap
+  st 112)totb)))(if(and is_leaf(!=(and hdr 2)0))(store-rel i64(i64->ptr m)16(and hdr -3)))($x13(call\"rt_w2p_xf_addref\"st(or m rk))(progn($x12 snap(call-void\"rt_w2p_sbin_drop\"snap
   ))(ret 0)))(if is_sbin(xadd i64(i64->ptr m)8 1))(storex i64 keys j 8 0 obj)(storex i64 vals j 8 0 xw)($x45
   st 40(+($x6 st 40)1))(ret xw)))($x11(u< totb 16)($x45 st 48 4)(ret 0))($x13(call\"rt_w2p_xf_reserve\"st
   totb)(ret 0))(let*((stp2 ptr(i64->ptr st))($x2 off(load i64 stp2 16)ref(or(or off tg)-9223372036854775808)
@@ -309,7 +309,7 @@
       "(routine\"rt_w2p_xf_leaf_copy\"(($x7 dst n refs nref))->()(attrs noguard)($x8(end(+ dst n)p end i 0)(
   while(< i nref)($x8(r(loadx i64(i64->ptr refs)i 8 0)rk(and r 7))(if(or(== rk 1)(== rk 3))($x8(obj(+(- r rk
   )16)hdr($x6 obj 0)sz(shr hdr 8))(memcpy(i64->ptr p)(i64->ptr obj)sz)($x45 p 0(if(== rk 1)(or(and hdr -249)
-  16)(and hdr -5)))($x23 p sz))))($x23 i 1))(set! p dst)(while(u< p end)(let-mv((fs i64)(fe i64))(call
+  16)(and hdr -7)))($x23 p sz))))($x23 i 1))(set! p dst)(while(u< p end)(let-mv((fs i64)(fe i64))(call
   \"rt_w2p_xf_fields\"p)(while(u< fs fe)($x8(slot(+ p fs)w($x6 slot 0))($x45 slot 0(call
   \"rt_w2p_xf_leaf_rebase\"w refs nref end)))($x23 fs 8)))($x23 p(shr($x6 p 0)8)))))")
     (parse-s "rt_w2p_xfer_unpack" ((msg i64)) (val) nil

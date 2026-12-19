@@ -299,7 +299,7 @@
   0)(set! slot(call\"rt_w1s_sbin_slot\"tab m))($x14(!=($x6 slot 0)0)1)(set! len($x6 tab 8)))($x11(or(== tab
   0)(>= len($x6 tab 0)))(set! tab(call\"rt_w2p_sbin_grow\"tc tab))($x14(== tab 0)0)(set! slot(call
   \"rt_w1s_sbin_slot\"tab m)))(storex i64(i64->ptr(+ tab 16))len 8 0 m)($x45 slot 0(+ len 1))($x45 tab 8(+
-  len 1))(xadd i64(i64->ptr m)8 1)(let*((p ptr(i64->ptr(+ tc 69968)))($x2 mbytes($x6 m 0)x(+(load i64 p 24)
+  len 1))(let((h0 i64($x6 m 16)))(if(!=(and h0 2)0)(store-rel i64(i64->ptr m)16(and h0 -3))))(xadd i64(i64->ptr m)8 1)(let*((p ptr(i64->ptr(+ tc 69968)))($x2 mbytes($x6 m 0)x(+(load i64 p 24)
   mbytes)y(+($x6(+ tc 168)0)x)))($x45(+ tc 69704)0(+($x6(+ tc 69704)0)mbytes))(store i64 p 24 x)(if(u> x(
   load i64 p 8))(store i64 p 8 x))(if(u> y(load i64 p 0))(store i64 p 0 y))($x45(+ tc 69712)0(+($x6(+ tc
   69712)0)1)))(ret 1)))")
