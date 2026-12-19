@@ -1,0 +1,864 @@
+;;; tools/tv/alien_tv_driver.aln -- Trusted Translation Validation (`--verify-compile`) Driver
+;;; Exact v19 Section 2.1 CLI allowlist, exit codes (0 pass, 1 verify reject, 2 CLI/collision reject, 3 infra/timeout),
+;;; executable-realpath-only root, umask-safe cleanup, symlink-safe exclusive `--tv-emit-cert` full bundle
+;;; written pre-publish, exact-buffer atomic commit, unconditional Lean 4.36.0 certification.
+
+(import sh :as sh)
+(import str :as s)
+(import crypto :as cr)
+(import tv_snap_conv :as sc)
+(import tv_native_bind :as nb)
+(import tv_wasm_validate :as wv)
+(import tv_witness_s1 :as ws1)
+(import tv_witness_s2 :as ws2)
+(import tv_witness_s3 :as ws3)
+
+;; Derive repo root STRICTLY from kernel `readlink("/proc/self/exe")` (`<root>/build/alien-tv` -> `<root>`).
+;; NEVER trusts `ALIEN_ROOT` env var or CWD fallback (immune to wrapper/PATH hijacking).
+(def- detect-root () -> (? str) (!fs-ro !try)
+  (let ((exe (sys-readlink "/proc/self/exe")))
+    (if (or (null exe) (fx<= (len exe) 1) (not (fx= (byte exe 0) 47)))
+      nil
+      (let* ((bdir (sh/dirname exe))
+             (root (sh/dirname bdir)))
+        (if (and (sh/file-p (sh/path-join root "build/alien"))
+                 (sh/file-p (sh/path-join root "bench/verify/run_verify.aln"))
+                 (sh/file-p (sh/path-join root "bench/verify/tv/TvCompose.lean")))
+          root nil)))))
+
+(def- strip-slash ((p str)) -> str
+  (if (and (fx> (len p) 1) (fx= (byte p (fx- (len p) 1)) 47))
+    (strip-slash (sub p 0 (fx- (len p) 1))) p))
+
+(def- canon-path ((p str)) -> (? str) (!exec !try)
+  (let* ((p0 (strip-slash p)) (d (sh/dirname p0)) (b (sh/basename p0))
+         (r (sh/exec-cmd (list "readlink" "-f" "--" d) "")))
+    (if (not (fx= (at r 0) 0)) nil
+      (let ((cd (strip-slash (s/trim (at r 1)))))
+        (if (equal cd "/") (cat "/" b) (cat cd "/" b))))))
+
+(def- path-prefix-p ((anc str) (desc str)) -> bool
+  (let ((na (len anc)) (nd (len desc)))
+    (or (equal anc desc)
+        (and (fx< na nd) (equal (sub desc 0 na) anc) (fx= (byte desc na) 47)))))
+
+;; Reject exact, ancestor, OR descendant collisions between `<out>` and `<cert-dir>` (before staging!).
+(def- paths-collide-p ((p1 str) (p2 str)) -> bool (!exec !try)
+  (let ((c1 (canon-path p1)) (c2 (canon-path p2)))
+    (if (or (null c1) (null c2)) t (or (path-prefix-p c1 c2) (path-prefix-p c2 c1)))))
+
+(def- out-path-safe-p ((p str)) -> bool (!fs-ro !try)
+  (let ((st (sys-lstat p)))
+    (if (null st) t (fx= (fxand (nth 2 st) 61440) 32768))))
+
+;; Create a private `0700` staging directory inside `parent-dir` (same filesystem as `<out>` for atomic rename).
+(def- create-stage-dir ((parent-dir str)) -> (? str) (!io !fs !exec !try)
+  (let* ((p (if (or (equal parent-dir "") (equal parent-dir ".")) "." parent-dir))
+         (r (sh/exec-cmd (list "mktemp" "-d" "--" (sh/path-join p ".alien_tv_stage_XXXXXX")) "")))
+    (if (not (fx= (at r 0) 0)) nil
+      (let* ((sd (s/trim (at r 1)))
+             (rc (sh/exec-cmd (list "chmod" "0700" "--" sd) ""))
+             (st (sys-lstat sd)))
+        (if (and (fx= (at rc 0) 0) (pairp st)
+                 (fx= (fxand (nth 2 st) 61440) 16384) (fx= (fxand (nth 2 st) 511) 448))
+          sd (progn (sh/rm-rf sd) nil))))))
+
+(def- pwrite-all ((fd i64) (bs str) (off i64) (n i64)) -> bool (!fs !try)
+  (if (fx>= off n) t
+    (let* ((chunk (if (fx= off 0) bs (sub bs off n)))
+           (nw (fd-pwrite fd chunk off)))
+      (if (or (not (numberp nw)) (fx<= nw 0)) nil (pwrite-all fd bs (fx+ off nw) n)))))
+
+;; Write one file exclusively via `O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW` (flags=78, mode=0600) + full pwrite + fdatasync!
+;; Also verifies exact mode `0600` (immune to restrictive `umask 0777` making written files unreadable!).
+(def- write-file-excl ((path str) (bs str)) -> bool (!fs !exec !try)
+  (let ((fd (fd-open path 78 384)))
+    (if (or (not (numberp fd)) (fx< fd 0))
+      nil
+      (let* ((ok (pwrite-all fd bs 0 (len bs)))
+             (_fs (if ok (fd-fdatasync fd) nil))
+             (_cl (fd-close fd))
+             (rc (if ok (sh/exec-cmd (list "chmod" "0600" "--" path) "") nil)))
+        (and ok (not (null rc)) (fx= (at rc 0) 0))))))
+
+;; Exact-buffer atomic publication directly from read-once in-memory `cand-bytes`!
+(def- publish-atomic ((stage-dir str) (out-path str) (cand-bytes str) (want-sha str) (is-elf bool)) -> any (!io !fs !exec !try)
+  (if (not (out-path-safe-p out-path))
+    (cons 'cli (cat "refusing symlink/non-regular output path: " out-path))
+    (let ((pub (sh/path-join stage-dir "publish.bin")))
+      (if (not (write-file-excl pub cand-bytes))
+        (cons 'infra "exclusive staged write failed (possible short write or restrictive umask)")
+        (let ((rsha (cr/sha256-hex (read-file pub))))
+          (if (not (equal rsha want-sha))
+            (cons 'infra "read-back SHA-256 mismatch before atomic commit")
+            (let* ((mode-s (if is-elf "0755" "0644"))
+                   (want-m (if is-elf 493 420))
+                   (rc (sh/exec-cmd (list "chmod" mode-s "--" pub) ""))
+                   (st (sys-lstat pub)))
+              (if (or (not (fx= (at rc 0) 0)) (null st) (not (fx= (fxand (nth 2 st) 511) want-m)))
+                (cons 'infra (cat "failed setting exact mode " mode-s " on staged artifact"))
+                (if (sys-rename pub out-path) (cons 'ok "published") (cons 'infra (cat "atomic rename failed: " out-path)))))))))))
+
+;; Create exclusive `0700` `--tv-emit-cert` directory BEFORE staging (fails closed if dir exists or is symlink!).
+(def- create-cert-dir-excl ((cert-dir str)) -> bool (!io !fs !exec !try)
+  (let ((rmk (sh/exec-cmd (list "mkdir" "-m" "0700" "--" cert-dir) "")))
+    (if (not (fx= (at rmk 0) 0)) nil
+      (let* ((rc (sh/exec-cmd (list "chmod" "0700" "--" cert-dir) ""))
+             (st (sys-lstat cert-dir)))
+        (and (fx= (at rc 0) 0) (pairp st)
+             (fx= (fxand (nth 2 st) 61440) 16384) (fx= (fxand (nth 2 st) 511) 448))))))
+
+;; Write complete certificate bundle via exclusive O_NOFOLLOW 0600 fds BEFORE atomic publication of `<out>`!
+(def- write-cert-bundle ((cert-dir str) (cert-txt str) (hmod-txt str) (lmod-txt str)
+                         (meta-txt str) (wit-txt str) (wasm-meta-txt str) (report-txt str)) -> bool (!fs !exec !try)
+  (and (write-file-excl (sh/path-join cert-dir "TvCert.lean") cert-txt)
+       (write-file-excl (sh/path-join cert-dir "tv_hmod_src.sexp") hmod-txt)
+       (write-file-excl (sh/path-join cert-dir "tv_lmod.sexp") lmod-txt)
+       (write-file-excl (sh/path-join cert-dir "tv_meta.sexp") meta-txt)
+       (write-file-excl (sh/path-join cert-dir "tv_witness.sexp") wit-txt)
+       (if (equal wasm-meta-txt "") t (write-file-excl (sh/path-join cert-dir "tv_wasm_meta.sexp") wasm-meta-txt))
+       (write-file-excl (sh/path-join cert-dir "tv_report.sexp") report-txt)))
+
+;; ============================================================================
+;; O(N) Pinned TCB Closure Audit
+;; ============================================================================
+
+;; Strict proper-list check (rejects dotted / improper lists, Panel C R8-M2!).
+(def- proper-list-p ((xs any)) -> bool
+  (cond ((null xs) t) ((pairp xs) (proper-list-p (cdr xs))) (t nil)))
+
+(def- valid-mod-seg-p ((seg str)) -> bool
+  (and (fx> (len seg) 0) (not (fx= (byte seg 0) 58))
+       (fx< (s/index-of seg "/") 0) (fx< (s/index-of seg " ") 0)))
+
+(def- valid-mod-segs-p ((segs (list str))) -> bool
+  (if (null segs) t (and (valid-mod-seg-p (car segs)) (valid-mod-segs-p (cdr segs)))))
+
+(def- valid-only-syms-p ((xs any)) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    (t (let ((it (car xs)))
+         (if (not (symbolp it)) nil
+           (let ((nm (symbol-to-string it)))
+             (if (or (equal nm "") (fx= (byte nm 0) 58) (fx>= (s/index-of nm "/") 0)) nil
+               (valid-only-syms-p (cdr xs)))))))))
+
+;; Strict `(import mod [:as alias] [:only (s1 ...)])` option-tail validator matching `src/xa_comp_mac_hygiene.aln`!
+(def- validate-import-opts ((opts any) (has-as bool) (has-only bool)) -> any
+  (cond
+    ((null opts) (cons t "ok"))
+    ((not (pairp opts)) (cons nil "malformed dotted (import ...) option tail"))
+    ((not (symbolp (car opts))) (cons nil "malformed non-symbol (import ...) option"))
+    (t (let ((ks (string-downcase (symbol-to-string (car opts)))) (rest (cdr opts)))
+         (cond
+           ((equal ks ":as")
+            (cond
+              (has-as (cons nil "duplicate :as option in (import ...)"))
+              ((or (not (pairp rest)) (not (symbolp (car rest))))
+               (cons nil "missing or non-symbol :as alias in (import ...)"))
+              (t (let ((al (symbol-to-string (car rest))))
+                   (if (or (not (valid-mod-seg-p al)) (fx>= (s/index-of al ".") 0))
+                     (cons nil (cat "invalid :as alias in (import ...): " al))
+                     (validate-import-opts (cdr rest) t has-only))))))
+           ((equal ks ":only")
+            (cond
+              (has-only (cons nil "duplicate :only option in (import ...)"))
+              ((or (not (pairp rest)) (not (proper-list-p (car rest))) (not (valid-only-syms-p (car rest))))
+               (cons nil "invalid :only list in (import ...)"))
+              (t (validate-import-opts (cdr rest) has-as t))))
+           (t (cons nil (cat "unknown (import ...) option: " ks))))))))
+
+;; Walk parsed Alien AST top-level / `module` / `progn` forms to collect & strictly validate ALL `(import ...)` forms!
+;; Handles multiline `(import\n  foo)`, multiple `(import ...)` on one line, and rejects malformed tails/improper lists
+;; (kills Panel C R7-M1, R8-M2 & Panel A R7-L2!).
+(def- walk-import-forms ((forms any) (acc (list str))) -> any
+  (cond
+    ((null forms) (cons t (reverse acc)))
+    ((not (pairp forms)) (cons nil "malformed improper form list in TCB source"))
+    (t
+     (let ((f (car forms)))
+       (cond
+         ((not (pairp f)) (walk-import-forms (cdr forms) acc))
+         ((eq (car f) 'import)
+          (cond
+            ((not (proper-list-p f)) (cons nil "malformed improper (import ...) list"))
+            ((not (pairp (cdr f))) (cons nil "malformed (import) form with missing module name"))
+            ((not (symbolp (nth 1 f))) (cons nil "malformed non-symbol (import ...) module name"))
+            (t (let* ((nm (symbol-to-string (nth 1 f)))
+                      (segs (s/split-char nm ".")))
+                 (if (or (equal nm "") (not (valid-mod-segs-p segs)))
+                   (cons nil (cat "malformed (import ...) module name: " nm))
+                   (let ((or1 (validate-import-opts (cdr (cdr f)) nil nil)))
+                     (if (not (car or1)) or1
+                       (walk-import-forms (cdr forms) (cons nm acc)))))))))
+         ((eq (car f) 'module)
+          (if (not (proper-list-p f))
+            (cons nil "malformed improper (module ...) form")
+            (let ((sub (if (and (pairp (cdr f)) (pairp (cdr (cdr f))))
+                         (walk-import-forms (cdr (cdr f)) nil) (cons t nil))))
+              (if (not (car sub)) sub
+                (walk-import-forms (cdr forms) (append (reverse (cdr sub)) acc))))))
+         ((eq (car f) 'progn)
+          (if (not (proper-list-p f))
+            (cons nil "malformed improper (progn ...) form")
+            (let ((sub (walk-import-forms (cdr f) nil)))
+              (if (not (car sub)) sub
+                (walk-import-forms (cdr forms) (append (reverse (cdr sub)) acc))))))
+         (t (walk-import-forms (cdr forms) acc)))))))
+
+(def- parse-file-imports ((path str)) -> any (!fs-ro !try)
+  (let ((pr (xa-try (lambda () (parse-lisp (read-file path))))))
+    (if (not (eq (at pr 0) 'ok))
+      (cons nil (cat "failed parsing TCB source file: " path))
+      (walk-import-forms (at pr 1) nil))))
+
+(def- mod-to-rel-path ((m str)) -> str
+  (string-join (s/split-char m ".") "/"))
+
+(def- resolve-mod-path ((root str) (cur-file str) (m str)) -> (? str) (!fs-ro !try)
+  (let* ((rel (mod-to-rel-path m))
+         (cdir (sh/dirname cur-file))
+         (p0 (sh/path-join cdir (cat rel ".aln")))
+         (p1 (sh/path-join root (cat "tools/tv/" rel ".aln")))
+         (p2 (sh/path-join root (cat "bench/verify/" rel ".aln")))
+         (p3 (sh/path-join root (cat "lib/" rel ".aln"))))
+    (cond ((sh/file-p p0) p0) ((sh/file-p p1) p1) ((sh/file-p p2) p2) ((sh/file-p p3) p3) (t nil))))
+
+(def- push-resolved-mods ((root str) (cur-file str) (imps (list str)) (work (list str))) -> any (!fs-ro !try)
+  (if (null imps) (cons t work)
+    (let* ((m (car imps)) (rp (resolve-mod-path root cur-file m)))
+      (if (null rp)
+        (cons nil (cat "unresolved TCB import '" m "' in " (rel-from-root root cur-file)))
+        (push-resolved-mods root cur-file (cdr imps) (cons rp work))))))
+
+(def- canon-path-f ((p str)) -> str (!exec !try)
+  (let ((r (sh/exec-cmd (list "/usr/bin/readlink" "-f" "--" p) "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; Verify `p` is an actual regular file (NOT a symlink) whose canonical path matches `canon-root/<rel>` (no symlinked
+;; dirs, no `src/` escape! Kills Panel C R9-M1!).
+(def- regular-nonsymlink-in-root-p ((root str) (canon-root str) (p str)) -> bool (!fs-ro !exec !try)
+  (let* ((st (sys-lstat p))
+         (rel (rel-from-root root p))
+         (cp (canon-path-f p)))
+    (and (pairp st)
+         (fx= (fxand (nth 2 st) 61440) 32768)
+         (not (equal canon-root ""))
+         (not (equal cp ""))
+         (equal cp (sh/path-join canon-root rel)))))
+
+(def- collect-tcb-dfs ((root str) (canon-root str) (work (list str)) (seen (map str bool)) (acc (list str))) -> any (!fs-ro !exec !try)
+  (if (null work) (cons t (reverse acc))
+    (let ((p (car work)))
+      (if (has seen p)
+        (collect-tcb-dfs root canon-root (cdr work) seen acc)
+        (cond
+          ((not (sh/file-p p)) (cons nil (cat "missing TCB file: " (rel-from-root root p))))
+          ((not (regular-nonsymlink-in-root-p root canon-root p))
+           (cons nil (cat "symlink or non-canonical TCB path rejected: " (rel-from-root root p))))
+          (t
+           (let* ((seen1 (put seen p t))
+                  (ir (parse-file-imports p)))
+             (if (not (car ir)) ir
+               (let ((nr (push-resolved-mods root p (cdr ir) (cdr work))))
+                 (if (not (car nr)) nr
+                   (collect-tcb-dfs root canon-root (cdr nr) seen1 (cons p acc))))))))))))
+
+(def- print-lines-loop ((xs (list str))) -> nil (!io)
+  (if (null xs) nil (progn (print (car xs)) (print-lines-loop (cdr xs)))))
+
+(def- rel-from-root ((root str) (p str)) -> str
+  (let ((pfx (cat root "/"))) (if (and (fx> (len p) (len pfx)) (equal (sub p 0 (len pfx)) pfx)) (sub p (len pfx) (len p)) p)))
+
+;; Exact complete pinned TCB closure set (verified for EXACT set equality in `--strict` mode;
+;; zero unrecorded dependencies, zero silent unresolved imports, zero compiler `src/` imports! Panel A M-1 & Panel C M-2!).
+(def- pinned-tcb-files () -> (list str)
+  (list "tools/tv/alien_tv_driver.aln" "tools/tv/tv_snap_conv.aln" "tools/tv/tv_native_bind.aln"
+        "tools/tv/tv_wasm_validate.aln" "tools/tv/tv_witness_s1.aln" "tools/tv/tv_witness_s2.aln"
+        "tools/tv/tv_witness_s3.aln"
+        "bench/verify/run_verify.aln" "bench/verify/opt_law_obligations.aln" "bench/verify/rv_pins.aln"
+        "bench/verify/rv_w7_vectors.aln" "bench/verify/rv_w8_vectors.aln"
+        "lib/sh.aln" "lib/str.aln" "lib/crypto.aln" "lib/crypto_scalar25519.aln"
+        "lib/crypto_field25519.aln" "lib/crypto_ecc_vm.aln" "lib/crypto_hash.aln"
+        "lib/result.aln" "lib/testkit.aln" "lib/cli.aln" "lib/sjson.aln"
+        "lib/json_scan.aln" "lib/macros.aln"))
+
+(def- rel-list ((root str) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (rel-list root (cdr xs) (cons (rel-from-root root (car xs)) acc))))
+
+(def- str-set-of ((xs (list str)) (m (map str bool))) -> (map str bool)
+  (if (null xs) m (str-set-of (cdr xs) (put m (car xs) t))))
+
+(def- missing-from-set ((xs (list str)) (m (map str bool)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (missing-from-set (cdr xs) m (if (has m (car xs)) acc (cons (car xs) acc)))))
+
+(def- any-src-prefix-p ((xs (list str))) -> bool
+  (if (null xs) nil
+    (let ((f (car xs)))
+      (if (and (fx>= (len f) 4) (equal (sub f 0 4) "src/")) t (any-src-prefix-p (cdr xs))))))
+
+(def- check-tcb-closure ((root str) (strict bool)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((canon-root (canon-path-f root))
+         (entry (sh/path-join root "tools/tv/alien_tv_driver.aln"))
+         (rv (sh/path-join root "bench/verify/run_verify.aln"))
+         (dfs-r (collect-tcb-dfs root canon-root (list entry rv) (map) nil)))
+    (if (not (car dfs-r))
+      (progn (print-err (cat "ERROR: TCB closure failed closed: " (cdr dfs-r))) 1)
+      (let* ((files (rel-list root (cdr dfs-r) nil))
+             (pinned (pinned-tcb-files))
+             (fset (str-set-of files (map)))
+             (pset (str-set-of pinned (map)))
+             (miss (missing-from-set pinned fset nil))
+             (extra (missing-from-set files pset nil))
+             (has-src (any-src-prefix-p files)))
+        (if (not strict)
+          (progn (print (cat "TCB_CLOSURE_COUNT=" (str (length files)))) (print-lines-loop files) 0)
+          (cond
+            (has-src (progn (print-err "ERROR: TCB closure illegally imports compiler src/!") 1))
+            ((not (null miss)) (progn (print-err (cat "ERROR: TCB closure missing pinned files: " (string-join miss ", "))) 1))
+            ((not (null extra)) (progn (print-err (cat "ERROR: TCB closure has unpinned extra files: " (string-join extra ", "))) 1))
+            (t (progn (print (cat "[TCB CLOSURE OK] exact pinned set of " (str (length files)) " files (incl. run_verify.aln + sibling modules), 0 unpinned, 0 src/ imports")) 0))))))))
+
+;; ============================================================================
+;; Strict Section 2.1 Positive CLI Allowlist Parser
+;; ============================================================================
+
+(def- norm-tv-arch ((t-raw str)) -> str
+  (cond ((or (equal t-raw "") (equal t-raw "x86-64-linux") (equal t-raw "x86_64-linux")) "x86-64")
+        ((or (equal t-raw "aarch64-linux") (equal t-raw "arm64-linux")) "aarch64")
+        ((or (equal t-raw "wasm32") (equal t-raw "wasm32-unknown-unknown")) "wasm32")
+        (t "")))
+
+;; Strict POSITIVE CLI allowlist parser matching v19 Section 2.1!
+;; Any unknown/disallowed flag, non-`none` `--caps`, or duplicate output route returns `('cli . msg)` (exit 2!).
+(def- parse-tv-args ((xs (list str)) (opts (map str any)) (pass (list str))) -> any
+  (if (null xs)
+    (cons 'ok (cons opts (reverse pass)))
+    (let ((a (car xs)) (r (cdr xs)))
+      (cond
+        ((or (equal a "--help") (equal a "-h")) (cons 'help ""))
+        ((equal a "--verify-compile") (parse-tv-args r (put opts "vc" t) pass))
+        ((equal a "--tv-no-cache") (parse-tv-args r (put opts "no-cache" t) pass))
+        ((or (equal a "-O1") (equal a "-O2") (equal a "--lib") (equal a "--strict-types")
+             (equal a "--wasm-compact") (equal a "--wasm-no-eh") (equal a "--wasm-strip")
+             (equal a "--a64-lse") (equal a "--a64-dotprod"))
+         (parse-tv-args r (put opts a t) (cons a pass)))
+        ((equal a "--caps")
+         (if (null r) (cons 'cli "--caps requires an argument")
+           (if (equal (car r) "none")
+             (parse-tv-args (cdr r) (put opts "caps" "none") (cons "none" (cons a pass)))
+             (cons 'cli (cat "disallowed --caps under --verify-compile v1 (only '--caps none' permitted): " (car r))))))
+        ((equal a "--file")
+         (cond ((null r) (cons 'cli "--file requires an argument"))
+               ((has opts "file") (cons 'cli "duplicate --file flag specified"))
+               (t (parse-tv-args (cdr r) (put opts "file" (car r)) (cons (car r) (cons a pass))))))
+        ((equal a "--lib-dir")
+         (if (null r) (cons 'cli "--lib-dir requires an argument")
+           (parse-tv-args (cdr r) opts (cons (car r) (cons a pass)))))
+        ((or (equal a "--wasm-stack-size") (equal a "--wasm-max-pages"))
+         (if (null r) (cons 'cli (cat a " requires a positive integer"))
+           (let ((pv (s/parse-pos-int (car r))))
+             (if (null pv) (cons 'cli (cat "invalid " a ": " (car r)))
+               (parse-tv-args (cdr r) opts (cons (car r) (cons a pass)))))))
+        ((equal a "--target")
+         (cond ((null r) (cons 'cli "--target requires an argument"))
+               ((has opts "target") (cons 'cli "duplicate --target flag specified"))
+               (t (parse-tv-args (cdr r) (put opts "target" (car r)) (cons (car r) (cons a pass))))))
+        ((or (equal a "--out-elf") (equal a "--bin"))
+         (cond ((null r) (cons 'cli (cat a " requires an argument")))
+               ((has opts "out") (cons 'cli "duplicate output flag specified (--out-elf/--bin/--out-obj)"))
+               (t (parse-tv-args (cdr r) (put (put opts "out" (car r)) "out-kind" "elf") pass))))
+        ((equal a "--out-obj")
+         (cond ((null r) (cons 'cli "--out-obj requires an argument"))
+               ((has opts "out") (cons 'cli "duplicate output flag specified (--out-elf/--bin/--out-obj)"))
+               (t (parse-tv-args (cdr r) (put (put opts "out" (car r)) "out-kind" "obj") pass))))
+        ((equal a "--tv-emit-cert")
+         (if (null r) (cons 'cli "--tv-emit-cert requires a directory path")
+           (parse-tv-args (cdr r) (put opts "cert-dir" (car r)) pass)))
+        ((equal a "--verify-compile-fn")
+         (if (null r) (cons 'cli "--verify-compile-fn requires a function name")
+           (let ((prev (if (has opts "fns") (get opts "fns") nil)))
+             (parse-tv-args (cdr r) (put opts "fns" (cons (car r) prev)) pass))))
+        ((equal a "--verify-compile-stage")
+         (if (null r) (cons 'cli "--verify-compile-stage requires 1|2|3|all")
+           (let ((st (car r)))
+             (if (or (equal st "1") (equal st "2") (equal st "3") (equal st "all"))
+               (parse-tv-args (cdr r) (put opts "stage" st) pass)
+               (cons 'cli (cat "invalid --verify-compile-stage: " st " (expected 1|2|3|all)"))))))
+        ((or (equal a "--tv-lean") (equal a "--lean"))
+         (if (null r) (cons 'cli (cat a " requires a path"))
+           (parse-tv-args (cdr r) (put opts "lean" (car r)) pass)))
+        ((equal a "--tv-lean-sha256")
+         (if (null r) (cons 'cli "--tv-lean-sha256 requires a 64-hex digest")
+           (parse-tv-args (cdr r) (put opts "lean-sha" (car r)) pass)))
+        ((equal a "--tv-timeout")
+         (if (null r) (cons 'cli "--tv-timeout requires positive seconds")
+           (let ((tv (s/parse-pos-int (car r))))
+             (if (null tv) (cons 'cli (cat "invalid --tv-timeout: " (car r)))
+               (parse-tv-args (cdr r) (put opts "timeout" tv) pass)))))
+        (t (cons 'cli (cat "disallowed or unknown flag under --verify-compile v1 allowlist: " a)))))))
+
+(def- rc-of-tag ((tag any)) -> i64
+  (cond ((eq tag 'ok) 0) ((eq tag 'cli) 2) ((eq tag 'infra) 3) (t 1)))
+
+(def- air-fn-name-set-loop ((xs any) (acc (map str bool))) -> (map str bool)
+  (if (not (pairp xs)) acc
+    (let ((it (car xs)))
+      (air-fn-name-set-loop (cdr xs)
+        (if (and (pairp it) (eq (car it) 'func) (pairp (cdr it)))
+          (let ((nm (cadr it)))
+            (put acc (if (stringp nm) nm (str nm)) t))
+          acc)))))
+
+(def- air-fn-name-set ((hmod-sx any)) -> (map str bool)
+  (if (pairp hmod-sx) (air-fn-name-set-loop (cdr hmod-sx) (map)) (map)))
+
+(def- check-fn-filters ((fns (list str)) (fset (map str bool))) -> (? str)
+  (if (null fns) nil
+    (let ((fn (car fns)))
+      (if (not (has fset fn)) fn (check-fn-filters (cdr fns) fset)))))
+
+(def- wasm-export-name-set-loop ((exps any) (acc (map str bool))) -> (map str bool)
+  (if (not (pairp exps)) acc
+    (let ((e (car exps)))
+      (wasm-export-name-set-loop (cdr exps)
+        (if (and (pairp e) (stringp (car e)) (pairp (cdr e)) (fx= (cadr e) 0))
+          (put acc (car e) t) acc)))))
+
+(def- wasm-export-name-set ((wsx any)) -> (map str bool)
+  (if (not (pairp wsx)) (map)
+    (let ((cl (sc-assoc-cl 'exports (cdr wsx))))
+      (if (and (pairp cl) (pairp (cdr cl))) (wasm-export-name-set-loop (cadr cl) (map)) (map)))))
+
+(def- sc-assoc-cl ((k any) (xs any)) -> any
+  (cond ((not (pairp xs)) nil) ((and (pairp (car xs)) (eq (car (car xs)) k)) (car xs)) (t (sc-assoc-cl k (cdr xs)))))
+
+(def- drv-sym-name ((x any)) -> str
+  (cond ((stringp x) x) ((symbolp x) (symbol-to-string x)) (t (str x))))
+
+;; Collect direct user call targets (`call` and `tailcall`) from one AIR block item stream.
+(def- collect-blk-callees ((items any) (acc (list str))) -> (list str)
+  (if (not (pairp items)) acc
+    (let ((it (car items)))
+      (cond
+        ((and (pairp it) (eq (car it) '=) (pairp (cdr it)) (pairp (cdr (cdr it)))
+              (pairp (nth 2 it)) (equal (drv-sym-name (car (nth 2 it))) "call") (pairp (cdr (nth 2 it))))
+         (let* ((tgt (nth 1 (nth 2 it)))
+                (nm (if (and (pairp tgt) (eq (car tgt) 'sym) (pairp (cdr tgt))) (drv-sym-name (nth 1 tgt)) (drv-sym-name tgt))))
+           (collect-blk-callees (cdr items) (cons nm acc))))
+        ((and (pairp it) (equal (drv-sym-name (car it)) "tailcall") (pairp (cdr it)))
+         (let* ((tgt (nth 1 it))
+                (nm (if (and (pairp tgt) (eq (car tgt) 'sym) (pairp (cdr tgt))) (drv-sym-name (nth 1 tgt)) (drv-sym-name tgt))))
+           (collect-blk-callees (cdr items) (cons nm acc))))
+        (t (collect-blk-callees (cdr items) acc))))))
+
+(def- collect-fn-callees ((forms any) (acc (list str))) -> (list str)
+  (if (not (pairp forms)) acc
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'block) (fx>= (length f) 4))
+        (collect-fn-callees (cdr forms) (collect-blk-callees (cdr (cdr (cdr f))) acc))
+        (collect-fn-callees (cdr forms) acc)))))
+
+(def- build-air-callgraph-loop ((forms any) (cg (map str (list str)))) -> (map str (list str))
+  (if (not (pairp forms)) cg
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'func) (fx>= (length f) 4))
+        (let* ((nm (drv-sym-name (nth 1 f)))
+               (prev (if (has cg nm) (get cg nm) nil))
+               (cs (collect-fn-callees (cdr (cdr (cdr f))) prev)))
+          (build-air-callgraph-loop (cdr forms) (put cg nm cs)))
+        (build-air-callgraph-loop (cdr forms) cg)))))
+
+(def- push-unseen-callees ((cs (list str)) (fset (map str bool)) (seen (map str bool)) (work (list str))) -> (list str)
+  (if (null cs) work
+    (let ((c (car cs)))
+      (push-unseen-callees (cdr cs) fset seen
+        (if (and (has fset c) (not (has seen c))) (cons c work) work)))))
+
+(def- air-cg-dfs ((work (list str)) (cg (map str (list str))) (fset (map str bool)) (seen (map str bool))) -> (map str bool)
+  (if (null work) seen
+    (let ((cur (car work)))
+      (if (has seen cur)
+        (air-cg-dfs (cdr work) cg fset seen)
+        (let* ((seen1 (put seen cur t))
+               (cs (if (has cg cur) (get cg cur) nil))
+               (work1 (push-unseen-callees cs fset seen1 (cdr work))))
+          (air-cg-dfs work1 cg fset seen1))))))
+
+(def- filter-air-mod-forms ((forms any) (keep (map str bool)) (acc (list any))) -> (list any)
+  (if (not (pairp forms)) (reverse acc)
+    (let ((it (car forms)))
+      (if (and (pairp it) (eq (car it) 'func) (pairp (cdr it)))
+        (let ((nm (drv-sym-name (nth 1 it))))
+          (filter-air-mod-forms (cdr forms) keep (if (has keep nm) (cons it acc) acc)))
+        (filter-air-mod-forms (cdr forms) keep (cons it acc))))))
+
+(def- filter-air-mod ((mod-sx any) (keep (map str bool))) -> any
+  (if (and (pairp mod-sx) (pairp (cdr mod-sx)))
+    (cons (car mod-sx) (cons (nth 1 mod-sx) (filter-air-mod-forms (cdr (cdr mod-sx)) keep nil)))
+    mod-sx))
+
+;; Compute exact direct-call transitive user closure for `--verify-compile-fn` (kills Panel C R8-M7!).
+(def- compute-fn-closure ((fn-filters (list str)) (hmod-sx any) (lmod-sx any) (meta-sx any) (fset (map str bool))) -> (map str bool)
+  (if (null fn-filters) (map)
+    (let* ((cg0 (if (and (pairp hmod-sx) (pairp (cdr hmod-sx))) (build-air-callgraph-loop (cdr (cdr hmod-sx)) (map)) (map)))
+           (cg1 (if (and (pairp lmod-sx) (pairp (cdr lmod-sx))) (build-air-callgraph-loop (cdr (cdr lmod-sx)) cg0) cg0))
+           (tf-cl (if (pairp meta-sx) (sc-assoc-cl 'top-fn (cdr meta-sx)) nil))
+           (tf (if (and (pairp tf-cl) (pairp (cdr tf-cl)) (stringp (nth 1 tf-cl))) (nth 1 tf-cl) ""))
+           (seeds (if (and (not (equal tf "")) (has fset tf)) (cons tf fn-filters) fn-filters)))
+      (air-cg-dfs seeds cg1 fset (map)))))
+
+;; Build bidirectional Wasm32 export<->AIR-fn maps from `tv_wasm_meta.sexp` so `--verify-compile-fn` works for
+;; BOTH renamed export names (`(export-c "public_name" implementation ...)`) AND internal AIR function names
+;; (kills Panel C R9-M6!).
+(def- build-wasm-exp-maps-loop ((em any) (e2a (map str str)) (a2e (map str (list str)))) -> any
+  (if (not (pairp em)) (cons e2a a2e)
+    (let ((it (car em)))
+      (if (and (pairp it) (pairp (cdr it)) (pairp (cdr (cdr it))) (stringp (nth 1 it)) (stringp (nth 2 it)))
+        (let* ((enm (nth 1 it)) (anm (nth 2 it))
+               (prev (if (has a2e anm) (get a2e anm) nil)))
+          (build-wasm-exp-maps-loop (cdr em) (put e2a enm anm) (put a2e anm (cons enm prev))))
+        (build-wasm-exp-maps-loop (cdr em) e2a a2e)))))
+
+(def- build-wasm-exp-maps ((wsx any) (fset (map str bool))) -> any
+  (let* ((em-cl (if (pairp wsx) (sc-assoc-cl 'exps (cdr wsx)) nil))
+         (em (if (and (pairp em-cl) (pairp (cdr em-cl))) (cadr em-cl) nil))
+         (tf-cl (if (pairp wsx) (sc-assoc-cl 'top-fn (cdr wsx)) nil))
+         (tf (if (and (pairp tf-cl) (pairp (cdr tf-cl)) (stringp (cadr tf-cl))) (cadr tf-cl) ""))
+         (mt (cond ((and (not (equal tf "")) (has fset tf)) tf)
+                   ((has fset "main") "main")
+                   ((has fset "xa-cli-main") "xa-cli-main") (t "")))
+         (r0 (build-wasm-exp-maps-loop em (map) (map)))
+         (e2a0 (car r0)) (a2e0 (cdr r0)))
+    (if (equal mt "") r0
+      (let* ((e2a1 (put (put e2a0 "main" mt) "_start" mt))
+             (pm (if (has a2e0 mt) (get a2e0 mt) nil))
+             (a2e1 (put a2e0 mt (cons "main" (cons "_start" pm)))))
+        (cons e2a1 a2e1)))))
+
+(def- filter-in-eset ((xs (list str)) (eset (map str bool)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc)
+    (filter-in-eset (cdr xs) eset (if (has eset (car xs)) (cons (car xs) acc) acc))))
+
+;; Resolve user `--verify-compile-fn` list on Wasm32 into `(t . (air-fns . wasm-exp-names))` or `(nil . bad-name)`.
+(def- resolve-wasm-fn-filters ((fns (list str)) (fset (map str bool)) (eset (map str bool))
+                               (e2a (map str str)) (a2e (map str (list str)))
+                               (aacc (list str)) (eacc (list str))) -> any
+  (if (null fns) (cons t (cons (reverse aacc) (reverse eacc)))
+    (let ((sel (car fns)))
+      (cond
+        ((and (has eset sel) (has e2a sel) (has fset (get e2a sel)))
+         (resolve-wasm-fn-filters (cdr fns) fset eset e2a a2e (cons (get e2a sel) aacc) (cons sel eacc)))
+        ((and (has fset sel) (has a2e sel))
+         (let ((exps-ok (filter-in-eset (get a2e sel) eset nil)))
+           (if (null exps-ok) (cons nil sel)
+             (resolve-wasm-fn-filters (cdr fns) fset eset e2a a2e (cons sel aacc) (append (reverse exps-ok) eacc)))))
+        ((and (has fset sel) (has eset sel))
+         (resolve-wasm-fn-filters (cdr fns) fset eset e2a a2e (cons sel aacc) (cons sel eacc)))
+        (t (cons nil sel))))))
+
+(def- fmt-sexp-strs ((xs (list str)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) " ")
+    (fmt-sexp-strs (cdr xs) (cons (cat "\"" (car xs) "\"") acc))))
+
+;; Create a brand-new random driver-owned `0700` snapshot directory COMPLETELY OUTSIDE `stage-dir`
+;; (in `/tmp/.alien_tv_snap_XXXXXX`, NEVER revealed to the compiler! Kills Panel A R8-H1 & R9-H1!).
+(def- create-snap-dir () -> (? str) (!fs !exec !try)
+  (let ((r (sh/exec-cmd (list "mktemp" "-d" "--" "/tmp/.alien_tv_snap_XXXXXX") "")))
+    (if (not (fx= (at r 0) 0)) nil
+      (let* ((d (s/trim (at r 1)))
+             (_ch (sh/exec-cmd (list "chmod" "0700" "--" d) "")))
+        (if (equal d "") nil d)))))
+
+;; Core staged compilation, pre-compile `.olean` SHA-256 pinning, process-group compiler isolation,
+;; read-once private snapshotting, verification, cert emission (pre-publish), and atomic commit!
+(def- run-tv-staged ((root str) (lean-bin str) (lean-ver str) (lean-sha str) (arch str) (file-p str)
+                     (out-p str) (out-kind str) (cert-dir str) (fn-filters (list str)) (stage-opt str)
+                     (timeout-sec i64) (no-cache bool) (pass (list str)) (stage-dir str) (snap-dir str)) -> i64 (!io !fs !exec !try)
+  (let ((pin-r (nb/prepare-pinned-oleans root snap-dir lean-bin lean-ver lean-sha no-cache timeout-sec)))
+    (if (not (eq (car pin-r) 'ok))
+      (progn (print-err (cat "ERROR: " (cdr pin-r))) 3)
+      (let* ((pin-info (cdr pin-r))
+             (bundle-dir (sh/path-join stage-dir "bundle"))
+             (rmk (sh/exec-cmd (list "mkdir" "-m" "0700" "--" bundle-dir) ""))
+             (_chb (sh/exec-cmd (list "chmod" "0700" "--" bundle-dir) "")))
+        (if (not (fx= (at rmk 0) 0))
+          (progn (print-err "ERROR: failed creating stage bundle dir") 3)
+          (let* ((staged-out (sh/path-join stage-dir "candidate.bin"))
+                 (out-flag (if (equal out-kind "obj") "--out-obj" "--out-elf"))
+                 (alien-bin (sh/path-join root "build/alien"))
+                 (cmd (append (list alien-bin "--verify-ir" "--verify-ir-tv-dir" bundle-dir)
+                              (append pass (list out-flag staged-out))))
+                 ;; Run compiler in its own `setsid` process group (log to stage-dir) and reap same-process-group descendants on exit or timeout!
+                 (cr-log (sh/path-join stage-dir "compiler.log"))
+                 (cr-r (nb/exec-compiler-isolated timeout-sec cr-log cmd))
+                 ;; Immediately verify `.olean`s were NOT tampered with during compilation (kills Panel A R9-H2!).
+                 (pin-chk (nb/verify-pinned-oleans-post-compile pin-info)))
+            (cond
+              ((not (eq (car pin-chk) 'ok))
+               (progn (print-err (cat "[TV REJECT] " (cdr pin-chk))) (rc-of-tag (car pin-chk))))
+              ((fx= (at cr-r 0) 124)
+               (progn (print-err (cat "ERROR: compiler timed out under --verify-compile after " (str timeout-sec) "s")) 3))
+              ((not (fx= (at cr-r 0) 0))
+               (progn (print-err (cat "ERROR: compiler failed under --verify-compile:\n" (at cr-r 2) (at cr-r 1))) 1))
+              ((not (sh/file-p staged-out))
+               (progn (print-err "ERROR: compiler produced no staged candidate artifact") 1))
+              (t
+               (let* ((priv-od (cdr pin-chk))
+                      (_chr (sh/exec-cmd (list "chmod" "0600" "--" staged-out) ""))
+                      (cand-bytes (read-file staged-out))
+                      (cand-sha (cr/sha256-hex cand-bytes))
+                      (snap-cand (sh/path-join snap-dir "cand.bin"))
+                      (hm-p (sh/path-join bundle-dir "tv_hmod_src.sexp"))
+                      (lm-p (sh/path-join bundle-dir "tv_lmod.sexp"))
+                      (mt-p (sh/path-join bundle-dir "tv_meta.sexp")))
+                 (cond
+                   ((not (write-file-excl snap-cand cand-bytes))
+                    (progn (print-err "ERROR: failed writing private candidate snapshot") 3))
+                   ((or (not (sh/file-p hm-p)) (not (sh/file-p lm-p)) (not (sh/file-p mt-p)))
+                    (progn (print-err "ERROR: missing required on-path TV snapshots (tv_hmod_src/tv_lmod/tv_meta)") 1))
+                   (t
+                    (let* ((hmod-txt (read-file hm-p)) (lmod-txt (read-file lm-p)) (meta-txt (read-file mt-p))
+                           ;; Snapshot target-specific files ONCE into memory & separate private `snap-dir`, then wipe compiler-visible paths!
+                           (t-snap
+                             (cond
+                               ((equal arch "wasm32")
+                                (let ((wp (sh/path-join bundle-dir "tv_wasm_meta.sexp")))
+                                  (if (sh/file-p wp) (list t (read-file wp)) (cons nil "missing tv_wasm_meta.sexp snapshot"))))
+                               ((equal arch "x86-64")
+                                (let ((rt-p (sh/path-join bundle-dir "tv_x64_rt_air.sexp"))
+                                      (img-p (sh/path-join bundle-dir "tv_x64_img.sexp"))
+                                      (dat-p (sh/path-join bundle-dir "tv_x64_data.sexp"))
+                                      (gas-p (sh/path-join bundle-dir "tv_x64_user.s")))
+                                  (if (or (not (sh/file-p rt-p)) (not (sh/file-p img-p)) (not (sh/file-p dat-p)))
+                                    (cons nil "missing x86-64 on-path snapshots (tv_x64_rt_air/img/data)")
+                                    (let* ((rt-t (read-file rt-p)) (img-t (read-file img-p)) (dat-t (read-file dat-p))
+                                           (gas-t (if (sh/file-p gas-p) (read-file gas-p) ""))
+                                           (s-rt (sh/path-join snap-dir "rt_air.sexp"))
+                                           (s-gas (sh/path-join snap-dir "user.s")))
+                                      (if (and (write-file-excl s-rt rt-t) (or (equal gas-t "") (write-file-excl s-gas gas-t)))
+                                        (list t s-rt rt-t img-t dat-t s-gas gas-t)
+                                        (cons nil "failed snapshotting x86-64 bundle into private snap-dir"))))))
+                               ((equal arch "aarch64")
+                                (let ((a64-p (sh/path-join bundle-dir "tv_a64_mir.sexp")))
+                                  (if (not (sh/file-p a64-p))
+                                    (cons nil "missing tv_a64_mir.sexp snapshot")
+                                    (let* ((a64-t (read-file a64-p))
+                                           (s-a64 (sh/path-join snap-dir "a64_mir.sexp")))
+                                      (if (write-file-excl s-a64 a64-t) (list t s-a64 a64-t)
+                                        (cons nil "failed snapshotting aarch64 MIR into private snap-dir"))))))
+                               (t (cons nil (cat "unsupported target: " arch)))))
+                           ;; Remove compiler-writable paths immediately so no external path remains!
+                           (_rm1 (sh/rm-rf bundle-dir))
+                           (_rm2 (sh/rm-rf staged-out)))
+                      (if (not (car t-snap))
+                        (progn (print-err (cat "[TV REJECT] " (cdr t-snap))) 1)
+                        (let* ((hmod-full (sc/parse-air-mod hmod-txt)) (lmod-full (sc/parse-air-mod lmod-txt))
+                               (mp (xa-try (lambda () (parse-lisp meta-txt))))
+                               (meta-sx (if (and (eq (at mp 0) 'ok) (pairp (at mp 1))) (car (at mp 1)) nil))
+                               (fset (air-fn-name-set hmod-full))
+                               ;; On Wasm32, resolve renamed C/Wasm exports (`(export-c "pub" impl ...)`) AND internal AIR names!
+                               (fn-res
+                                 (if (or (null fn-filters) (not (equal arch "wasm32")))
+                                   (let ((miss-fn (check-fn-filters fn-filters fset)))
+                                     (if (null miss-fn) (cons t (cons fn-filters fn-filters)) (cons nil miss-fn)))
+                                   (let* ((wp (xa-try (lambda () (parse-lisp (nth 1 t-snap)))))
+                                          (wsx (if (and (eq (at wp 0) 'ok) (pairp (at wp 1))) (car (at wp 1)) nil))
+                                          (eset (wasm-export-name-set wsx))
+                                          (emaps (build-wasm-exp-maps wsx fset)))
+                                     (resolve-wasm-fn-filters fn-filters fset eset (car emaps) (cdr emaps) nil nil)))))
+                          (if (not (car fn-res))
+                            (progn (print-err (cat "ERROR: --verify-compile-fn root not found or not exported: " (cdr fn-res))) 2)
+                            (let* ((air-filters (car (cdr fn-res)))
+                                   (exp-filters (cdr (cdr fn-res)))
+                                   (keep-m (compute-fn-closure air-filters hmod-full lmod-full meta-sx fset))
+                                   (hmod-sx (if (null air-filters) hmod-full (filter-air-mod hmod-full keep-m)))
+                                   (lmod-sx (if (null air-filters) lmod-full (filter-air-mod lmod-full keep-m)))
+                                   (d1 (sc/check-direct-only-air hmod-sx arch))
+                                   (d2 (sc/check-direct-only-air lmod-sx arch))
+                                   (w1-txt (ws1/synth-stage1-witness hmod-txt lmod-txt))
+                                   (w2-txt (ws2/synth-stage2-witness lmod-txt arch))
+                                   (w1 (sc/validate-witness-sexp w1-txt))
+                                   (w2 (sc/validate-witness-sexp w2-txt)))
+                              (cond
+                                ((not (car d1)) (progn (print-err (cat "[TV REJECT] source scope: " (cdr d1))) 1))
+                                ((not (car d2)) (progn (print-err (cat "[TV REJECT] optimized scope: " (cdr d2))) 1))
+                                ((not (car w1)) (progn (print-err (cat "[TV REJECT] Stage 1 witness: " (cdr w1))) 1))
+                                ((not (car w2)) (progn (print-err (cat "[TV REJECT] Stage 2 witness: " (cdr w2))) 1))
+                                (t
+                                 (verify-target-and-publish root lean-bin priv-od arch out-p cert-dir fn-filters exp-filters keep-m stage-opt
+                                   timeout-sec stage-dir snap-dir snap-cand cand-bytes cand-sha
+                                   hmod-txt lmod-txt meta-txt (cat w1-txt w2-txt) hmod-sx lmod-sx meta-sx t-snap)))))))))))))))))))
+
+(def- verify-target-and-publish ((root str) (lean-bin str) (priv-od str) (arch str)
+                                 (out-p str) (cert-dir str) (fn-filters (list str)) (exp-filters (list str)) (keep-m (map str bool))
+                                 (stage-opt str) (timeout-sec i64)
+                                 (stage-dir str) (snap-dir str) (snap-cand str) (cand-bytes str) (cand-sha str)
+                                 (hmod-txt str) (lmod-txt str) (meta-txt str) (wit-txt str)
+                                 (hmod-sx any) (lmod-sx any) (meta-sx any) (t-snap any)) -> i64 (!io !fs !exec !try)
+  (let* ((hmod-sha (cr/sha256-hex hmod-txt))
+         (lmod-sha (cr/sha256-hex lmod-txt))
+         (partial-p (not (null fn-filters)))
+         (scope-tok (if partial-p "SCOPE=PARTIAL" "SCOPE=FULL"))
+         (prep
+           (cond
+             ((equal arch "wasm32")
+              (let* ((wm-txt (nth 1 t-snap))
+                     (wv-r (wv/validate-wasm-binary cand-bytes)))
+                (if (not (car wv-r))
+                  (cons 'reject (cat "Wasm32 whole-module validator rejected candidate: " (cdr wv-r)))
+                  (let* ((wp (xa-try (lambda () (parse-lisp wm-txt))))
+                         (wsx (if (and (eq (at wp 0) 'ok) (pairp (at wp 1))) (car (at wp 1)) nil))
+                         (sc-r (sc/check-wasm-scope-meta wsx))
+                         (w3-txt (ws3/synth-stage3-witness wsx (len cand-bytes)))
+                         (w3 (sc/validate-witness-sexp w3-txt)))
+                    (cond
+                      ((not (car sc-r)) (cons 'reject (cdr sc-r)))
+                      ((not (car w3)) (cons 'reject (cat "Stage 3 witness: " (cdr w3))))
+                      (t (let ((cr (sc/emit-wasm-lean-cert hmod-sx lmod-sx cand-bytes wsx hmod-sha lmod-sha cand-sha exp-filters keep-m)))
+                           (if (not (car cr))
+                             (cons 'reject (cdr cr))
+                             (cons 'ok (list (cdr cr) "Wasm32 whole-module typed validator + Lean ByteTree kernel"
+                                             "WASM32_LEAN_TCB" wm-txt (cat wit-txt w3-txt)))))))))))
+             ((equal arch "x86-64")
+              (let* ((s-rt (nth 1 t-snap)) (rt-t (nth 2 t-snap)) (img-t (nth 3 t-snap))
+                     (dat-t (nth 4 t-snap)) (s-gas (nth 5 t-snap)) (gas-t (nth 6 t-snap))
+                     (nb-r (nb/verify-x64-native-binding root snap-dir snap-cand cand-bytes
+                             s-rt rt-t img-t dat-t s-gas gas-t hmod-sx meta-sx fn-filters timeout-sec)))
+                (if (not (eq (car nb-r) 'ok))
+                  nb-r
+                  (let* ((bind-s (car (cdr nb-r)))
+                         (msx (cdr (cdr nb-r)))
+                         (cr (sc/emit-native-lean-cert "x86-64" hmod-sx lmod-sx meta-sx msx hmod-sha lmod-sha cand-sha)))
+                    (if (not (car cr))
+                      (cons 'reject (cdr cr))
+                      (cons 'ok (list (cdr cr) bind-s "X64_GAS_AND_IRV_IMAGE" "" wit-txt)))))))
+             ((equal arch "aarch64")
+              (let* ((s-a64 (nth 1 t-snap)) (a64-t (nth 2 t-snap))
+                     (nb-r (nb/verify-a64-native-binding root cand-bytes s-a64 timeout-sec)))
+                (if (not (eq (car nb-r) 'ok))
+                  nb-r
+                  (let* ((mp (xa-try (lambda () (parse-lisp a64-t))))
+                         (msx (if (and (eq (at mp 0) 'ok) (pairp (at mp 1))) (car (at mp 1)) nil))
+                         (cr (sc/emit-native-lean-cert "aarch64" hmod-sx lmod-sx meta-sx msx hmod-sha lmod-sha cand-sha)))
+                    (if (not (car cr))
+                      (cons 'reject (cdr cr))
+                      (cons 'ok (list (cdr cr) (cdr nb-r) "NATIVE_BINARY_BINDING=MIR_ONLY_A64_TCB" "" wit-txt)))))))
+             (t (cons 'cli (cat "unsupported target: " arch))))))
+    (if (not (eq (car prep) 'ok))
+      (progn (print-err (cat "[TV REJECT] " (cdr prep))) (rc-of-tag (car prep)))
+      (let* ((cert-txt (nth 0 (cdr prep)))
+             (bind-note (nth 1 (cdr prep)))
+             (tcb-note (nth 2 (cdr prep)))
+             (wm-txt (nth 3 (cdr prep)))
+             (all-wit (nth 4 (cdr prep)))
+             (lr (nb/verify-cert-with-lean root snap-dir lean-bin priv-od cert-txt timeout-sec)))
+        (if (not (eq (car lr) 'ok))
+          (progn (print-err (cat "[TV REJECT] Lean 4.36.0 certification failed:\n" (cdr lr))) (rc-of-tag (car lr)))
+          (let* ((rep (cat "(tv-report-v1 (arch \"" arch "\") (scope " (if partial-p "partial" "full") ")"
+                           (if partial-p (cat " (verify-fns (" (fmt-sexp-strs fn-filters nil) "))") "")
+                           " (sha256 \"" cand-sha "\") (bytes " (str (len cand-bytes))
+                           ") (stage \"" stage-opt "\") (tcb \"" tcb-note "\") (binding \"" bind-note "\"))\n"))
+                 (cert-ok (if (equal cert-dir "") t
+                            (write-cert-bundle cert-dir cert-txt hmod-txt lmod-txt meta-txt all-wit wm-txt rep))))
+            (if (not cert-ok)
+              (progn (print-err (cat "ERROR: failed writing --tv-emit-cert bundle to " cert-dir " (output untouched)")) 3)
+              (if (not (equal stage-opt "all"))
+                (progn (print (cat "[TV PASS " scope-tok " diagnostic stage=" stage-opt "] verified (" arch ", " tcb-note ", sha256="
+                                   (sub cand-sha 0 16) "..., unpublished)")) 0)
+                (let ((pr (publish-atomic stage-dir out-p cand-bytes cand-sha (not (equal arch "wasm32")))))
+                  (if (not (eq (car pr) 'ok))
+                    (progn (print-err (cat "ERROR: " (cdr pr))) (rc-of-tag (car pr)))
+                    (progn
+                      (print (cat "[TV PASS" (if partial-p " SCOPE=PARTIAL" "") "] verified (" arch ", " tcb-note ", sha256="
+                                  (sub cand-sha 0 16) "..., " (str (len cand-bytes)) " B; axioms={propext,Classical.choice,Quot.sound}) -> " out-p))
+                      0)))))))))))
+
+;; Self-test / helper entry points for negative & security test suites + main CLI.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((av0 (sys-argv)) (av (if (pairp av0) (cdr av0) nil)) (root (detect-root)))
+    (if (null root)
+      (progn (print-err "ERROR: alien-tv must reside inside <repo>/build/alien-tv with bench/verify/tv present") 3)
+      (cond
+        ((and (pairp av) (equal (car av) "--print-tcb-closure")) (check-tcb-closure root nil))
+        ((and (pairp av) (equal (car av) "--check-tcb-closure")) (check-tcb-closure root t))
+        ((and (pairp av) (equal (car av) "--check-witness") (pairp (cdr av)))
+         (let ((r (sc/validate-witness-sexp (read-file (nth 1 av)))))
+           (if (car r) (progn (print "OK") 0) (progn (print-err (cdr r)) 1))))
+        ((and (pairp av) (equal (car av) "--check-cert-goal") (pairp (cdr av)))
+         (if (nb/check-cert-goal-pinned (read-file (nth 1 av)))
+           (progn (print "OK") 0) (progn (print-err "REJECT: missing pinned tv_cert_main soundness goal") 1)))
+        ((and (pairp av) (equal (car av) "--check-wasm-bin") (pairp (cdr av)))
+         (let ((r (wv/validate-wasm-binary (read-file (nth 1 av)))))
+           (if (car r) (progn (print "OK") 0) (progn (print-err (cdr r)) 1))))
+        ((and (pairp av) (equal (car av) "--check-x64-bind") (fx>= (length av) 6))
+         (let ((sd (create-stage-dir (sh/dirname (nth 1 av)))))
+           (if (null sd) 3
+             (let* ((mp (if (fx>= (length av) 7) (nth 6 av) ""))
+                    (r (nb/verify-x64-native-binding-cli root sd (nth 1 av)
+                         (nth 2 av) (nth 3 av) (nth 4 av) (nth 5 av) mp 60)))
+               (sh/rm-rf sd)
+               (if (eq (car r) 'ok) (progn (print (cdr r)) 0) (progn (print-err (cdr r)) (rc-of-tag (car r))))))))
+        (t
+         (let ((pr (parse-tv-args av (map) nil)))
+           (cond
+             ((eq (car pr) 'help)
+              (progn (print "Usage: alien --verify-compile --file <src.aln> (--out-elf <p>|--out-obj <p>) [--target x86-64-linux|aarch64-linux|wasm32|wasm32-unknown-unknown] [-O1|-O2] [--caps none] [--strict-types] [--lib] [--wasm-max-pages <N>] [--verify-compile-fn <f>] [--verify-compile-stage 1|2|3|all] [--tv-emit-cert <dir>] [--tv-lean <p>] [--tv-lean-sha256 <hex>] [--tv-timeout <sec>] [--tv-no-cache]") 0))
+             ((eq (car pr) 'cli) (progn (print-err (cat "ERROR: " (cdr pr))) 2))
+             (t
+              (let* ((opts (car (cdr pr))) (pass (cdr (cdr pr)))
+                     (file-p (get opts "file")) (out-p (get opts "out")) (out-kind (get opts "out-kind"))
+                     (tgt-raw (if (null (get opts "target")) "" (get opts "target")))
+                     (arch (norm-tv-arch tgt-raw))
+                     (cert-dir (if (null (get opts "cert-dir")) "" (get opts "cert-dir")))
+                     (fn-fs (if (has opts "fns") (reverse (get opts "fns")) nil))
+                     (st-opt (if (null (get opts "stage")) "all" (get opts "stage")))
+                     (t-sec (if (null (get opts "timeout")) 60 (get opts "timeout")))
+                     (no-cache (not (null (get opts "no-cache"))))
+                     (lib-p (not (null (get opts "--lib"))))
+                     (lean-sha-want (if (null (get opts "lean-sha")) "" (get opts "lean-sha")))
+                     (lean-opt (get opts "lean"))
+                     (lean-bin (if (not (null lean-opt)) lean-opt (nb/find-lean-safe))))
+                (cond
+                  ((null (get opts "vc")) (progn (print-err "ERROR: --tv-emit-cert / TV flags require --verify-compile") 2))
+                  ((or (null file-p) (equal file-p "")) (progn (print-err "ERROR: --verify-compile requires --file <path>") 2))
+                  ((or (null out-p) (equal out-p "")) (progn (print-err "ERROR: --verify-compile requires --out-elf <path> or --out-obj <path>") 2))
+                  ((equal arch "") (progn (print-err (cat "ERROR: --verify-compile unsupported v1 target: " tgt-raw)) 2))
+                  ((and lib-p (not (equal arch "wasm32"))) (progn (print-err "ERROR: --lib under --verify-compile v1 is only supported for wasm32") 2))
+                  ((and (equal arch "wasm32") (equal st-opt "2"))
+                   (progn (print-err "ERROR: --verify-compile-stage 2 is invalid for wasm32 target (use 1, 3, or all)") 2))
+                  ((and (not (equal arch "wasm32")) (equal st-opt "3"))
+                   (progn (print-err (cat "ERROR: --verify-compile-stage 3 is invalid for native target " arch " (use 1, 2, or all)")) 2))
+                  ((and (equal arch "wasm32") (not (equal out-kind "obj"))) (progn (print-err "ERROR: wasm32 requires --out-obj <path.wasm>") 2))
+                  ((and (not (equal arch "wasm32")) (equal out-kind "obj")) (progn (print-err "ERROR: native ELF targets require --out-elf or --bin") 2))
+                  ((not (out-path-safe-p out-p)) (progn (print-err (cat "ERROR: refusing symlink/non-regular output path: " out-p)) 2))
+                  ((and (not (equal cert-dir "")) (paths-collide-p out-p cert-dir))
+                   (progn (print-err "ERROR: --out-* and --tv-emit-cert paths collide (exact or ancestor/descendant)") 2))
+                  ((null lean-bin) (progn (print-err "ERROR: Lean 4.36.0 not found (required for --verify-compile)") 3))
+                  (t
+                   (let ((lv (nb/verify-lean-binary lean-bin lean-sha-want)))
+                     (if (not (eq (car lv) 'ok))
+                       (progn (print-err (cat "ERROR: " (cdr lv))) 3)
+                       (if (and (equal arch "x86-64") (not (eq (car (nb/check-mandatory-x64-binutils)) 'ok)))
+                         (progn (print-err (cat "ERROR: " (cdr (nb/check-mandatory-x64-binutils)))) 3)
+                         (if (and (not (equal cert-dir "")) (not (create-cert-dir-excl cert-dir)))
+                           (progn (print-err (cat "ERROR: --tv-emit-cert directory already exists or cannot be created exclusively: " cert-dir)) 2)
+                           (let* ((parent (sh/dirname out-p))
+                                  (stage-dir (create-stage-dir parent))
+                                  (snap-dir (create-snap-dir)))
+                             (if (or (null stage-dir) (null snap-dir))
+                               (progn (if (not (null stage-dir)) (sh/rm-rf stage-dir) nil)
+                                      (if (not (null snap-dir)) (sh/rm-rf snap-dir) nil)
+                                      (if (not (equal cert-dir "")) (sh/rm-rf cert-dir) nil)
+                                      (print-err (cat "ERROR: failed to create private 0700 stage/snap dir in " parent)) 3)
+                               (let* ((tr (xa-try (lambda ()
+                                            (run-tv-staged root lean-bin (car (cdr lv)) (cdr (cdr lv)) arch file-p out-p out-kind
+                                              cert-dir fn-fs st-opt t-sec no-cache pass stage-dir snap-dir))))
+                                      (rc (if (eq (at tr 0) 'ok) (at tr 1)
+                                            (progn (print-err (cat "ERROR: TV driver I/O/runtime failure: " (str (at tr 1)))) 3))))
+                                 (sh/rm-rf stage-dir)
+                                 (sh/rm-rf snap-dir)
+                                 (if (and (not (fx= rc 0)) (not (equal cert-dir ""))) (sh/rm-rf cert-dir) nil)
+                                 rc))))))))))))))))))

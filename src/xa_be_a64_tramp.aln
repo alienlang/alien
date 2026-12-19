@@ -376,6 +376,60 @@
             (xa-append-fast cbigord bigord)
             (xa-append-fast cquos quos)
             (xa-append-fast cdata data)))))))
+;; Pure passive pre-qs-guard TV capture loop for AArch64 (`ev-p = nil`, bit-identical chunks to packed loop).
+(def- xa-be-a64-compile-fns-tv-loop (funcs fn-lbl-map data-map cmod target sst sv-m nhr tv-acc)
+  (if (null funcs)
+    (xa-air-ok (list (xa-be-a64-stream-finish-chunk sst) cmod (reverse tv-acc)))
+    (let* ((afn (car funcs))
+           (old-data (xa-cmod-xcmdata cmod))
+           (res (xa-be-a64-compile-fn-with-tgt-sv-nhr afn fn-lbl-map data-map cmod nil t target sv-m nhr)))
+      (if (xa-air-err-p res) res
+        (let* ((pl (cdr res)) (ir0 (nth 0 pl)) (cmod1 (nth 1 pl)) (meta (nth 2 pl))
+               (fn-ir (xa-be-a64-qs-guard-fn-ir ir0 cmod1 cmod))
+               (flbl (xa-be-a64-fn-lbl (xa-air-fn-name afn) fn-lbl-map))
+               (jtbls (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata cmod1) old-data nil (map) nil))
+               (ent (xa-cat5 (xa-cat5 "(" (xa-ir-sexp-esc flbl) " " (str (nth 1 meta)) " ")
+                      (str (nth 2 meta)) (if (xa-air-v-has-attr-p (xa-air-fn-attrs afn) "noguard") " t\n" " nil\n")
+                      (xa-dump-air-a64-insts ir0) (xa-cat3 " " (xa-dump-air-mir-jtbls-sexp jtbls) ")\n"))))
+          (xa-be-a64-compile-fns-tv-loop (cdr funcs) fn-lbl-map data-map cmod1 target
+            (xa-be-a64-stream-add-fn-ir fn-ir 0 sst) sv-m nhr (cons ent tv-acc)))))))
+
+(def- xa-be-a64-tv-fmt-os (irs acc)
+  (if (null irs) (reverse acc)
+    (let* ((ir (car irs)) (flbl (if (and (pairp ir) (pairp (car ir)) (eq (car (car ir)) 'lbl)) (nth 1 (car ir)) "")))
+      (xa-be-a64-tv-fmt-os (cdr irs) (cons (xa-cat5 "(" (xa-ir-sexp-esc flbl) " 0 0 nil\n" (xa-dump-air-a64-insts ir) " nil)\n") acc)))))
+(def- xa-be-a64-tv-compile-unit (funcs fn-lbl-map data-map cmod sv-m nhr pfx)
+  (if (and (xa-cmod-opt-size-p cmod) (null (xa-cmod-xcmdbg cmod)) (pairp funcs) (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "opt-size"))
+    (let ((r0 (xa-be-a64-compile-fns-os-ir-loop funcs fn-lbl-map data-map cmod nil t (xa-air-ra-target-a64) sv-m nhr nil (map))))
+      (if (xa-air-err-p r0) r0
+        (let* ((pl (cdr r0)) (ep (xa-be-a64-outline-epilogues-pair (nth 0 pl) nil (nth 2 pl) pfx))
+               (sst1 (xa-be-a64-stream-irs-loop (nth 0 ep) (xa-be-a64-stream-new 0 nil)))
+               (sst2 (if (null (nth 2 ep)) sst1 (xa-be-a64-stream-add-fn-ir (nth 2 ep) 0 sst1))))
+          (xa-air-ok (list (xa-be-a64-stream-finish-chunk sst2) (nth 1 pl) (xa-be-a64-tv-fmt-os (nth 0 ep) nil))))))
+    (xa-be-a64-compile-fns-tv-loop funcs fn-lbl-map data-map cmod (xa-air-ra-target-a64) (xa-be-a64-stream-new 0 nil) sv-m nhr nil)))
+(def- xa-be-a64-par-compile-tv-chunk (task)
+  (let* ((m0 (xa-be-a64-cmod-chunk-init (nth 2 task) (nth 0 task))) (sv-m (if (fx> (xa-list-len task) 7) (nth 7 task) nil)) (nhr (if (fx> (xa-list-len task) 8) (nth 8 task) nil)))
+    (xa-be-a64-tv-compile-unit (nth 1 task) (nth 3 task) (nth 4 task) m0 sv-m nhr (cat "__xa_a64_epi_w" (cat (str (nth 0 task)) "_")))))
+(def- xa-be-a64-par-collect-tv (res-vec idx n acc)
+  (if (fx>= idx n) (reverse acc) (xa-be-a64-par-collect-tv res-vec (fx+ idx 1) n (xa-rev-prepend (nth 2 (cdr (at res-vec idx))) acc))))
+
+;; Compile AArch64 functions with passive pre-qs-guard MIR capture matching `packed-par-nhr` bit-for-bit (`<32` & `>=32`).
+(def xa-be-a64-compile-mod-tv (funcs fn-lbl-map data-map cmod nhr)
+  (let ((nfuncs (xa-list-len funcs)) (sv-m (xa-be-a64-compute-sv-lbls funcs fn-lbl-map)))
+    (if (or (< nfuncs 32) (not (null (xa-cmod-sandbox-p cmod))))
+      (let* ((pfx (if (pairp funcs) (cat "__xa_a64_epi_" (cat (xa-be-a64-fn-lbl (xa-air-fn-name (car funcs)) fn-lbl-map) "_")) "__xa_a64_epi_"))
+             (r (xa-be-a64-tv-compile-unit funcs fn-lbl-map data-map cmod sv-m nhr pfx)))
+        (if (xa-air-err-p r) r (xa-air-ok (list (list (nth 0 (cdr r))) (nth 1 (cdr r)) (nth 2 (cdr r))))))
+      (let* ((nw 8) (q (/ nfuncs nw)) (rem (mod nfuncs nw)) (id0 (xa-cmod-xcmid cmod)) (step 10000000)
+             (tasks (xa-be-a64-par-tasks-add-nhr
+                      (xa-be-a64-par-split-tasks-sv funcs 0 nw q rem id0 step (xa-on-cmod-worker-clear cmod) fn-lbl-map data-map nil t sv-m nil)
+                      0 nw nhr))
+             (rv (pmap-vec xa-be-a64-par-compile-tv-chunk tasks))
+             (mr (xa-be-a64-par-merge-packed-res rv 0 nw cmod (+ id0 (* (+ nw 1) step)) nil
+                   (xa-cmod-xcmsyms cmod) (xa-cmod-xcmsymord cmod) (xa-cmod-xcmstrs cmod) (xa-cmod-xcmstrord cmod)
+                   (xa-cmod-xcmbigs cmod) (xa-cmod-xcmbigord cmod) (xa-cmod-xcmquos cmod) (xa-cmod-xcmdata cmod))))
+        (if (xa-air-err-p mr) mr (xa-air-ok (list (nth 0 (cdr mr)) (nth 1 (cdr mr)) (xa-be-a64-par-collect-tv rv 0 nw nil))))))))
+
 ;; Compile and stream-assemble a module into packed code chunks using 8 parallel workers for `nfuncs >= 32`.
 (def xa-be-a64-compile-mod-packed-par (funcs fn-lbl-map data-map cmod fast-ra-p check-p)
   (xa-be-a64-compile-mod-packed-par-nhr funcs fn-lbl-map data-map cmod fast-ra-p check-p nil))

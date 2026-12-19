@@ -2951,13 +2951,14 @@
     mc3))
 
 ;; Build the final shaken Wasm binary bytes, omitting unused Table sections and implicit closure/tag types.
-(def xa-be-wasm-emit-shaken-bin (imp-r shk exports0 tslots segs init-pages max-pages imp-mem ffi-base ffi-limit nimp r0-end r1-end all-nms dbg cmod shake-p mc6) (!fs-ro !try)
+(def xa-be-wasm-emit-shaken-bin-tv (imp-r shk exports0 tslots segs init-pages max-pages imp-mem ffi-base ffi-limit nimp r0-end r1-end all-nms dbg cmod shake-p mc6 tv-p) (!fs-ro !try)
   (let* ((shk-fns (nth 0 shk)) (remap (nth 1 shk)) (dbg-rows (nth 2 shk)) (dbg-lmaps (nth 3 shk)) (name-remap (nth 4 shk))
          (nthunk (get mc6 "nthunk")) (has-tbl (or (fx> nthunk 0) (xa-obj-wasm-funcs-use-table-p shk-fns)))
          (has-tags (not (xa-be-wasm-o mc6 "no-eh")))
          (types (xa-obj-wasm-pp-types-opts (reverse (get mc6 "typelist")) (car imp-r) shk-fns (or has-tbl has-tags) has-tags))
-         (gcomp (xa-be-wasm-shake-globals (- (* init-pages 65536) 4096) ffi-base ffi-limit mc6
-                  (nth 2 types) (xa-be-wasm-remap-exports exports0 remap nil) dbg shake-p))
+         (r-exps (xa-be-wasm-remap-exports exports0 remap nil))
+         (fn-nms (xa-be-wasm-keep-names all-nms 0 name-remap nil))
+         (gcomp (xa-be-wasm-shake-globals (- (* init-pages 65536) 4096) ffi-base ffi-limit mc6 (nth 2 types) r-exps dbg shake-p))
          (spec (list (cons 'types (nth 0 types)) (cons 'imports (nth 1 types)) (cons 'funcs (nth 1 gcomp))
                      (cons 'table (if has-tbl (list (fx+ nthunk 1) (fx+ nthunk 1)) nil))
                      (cons 'memory (if imp-mem nil (list init-pages max-pages)))
@@ -2966,10 +2967,23 @@
                      (cons 'globals (nth 0 gcomp)) (cons 'exports (nth 2 gcomp)) (cons 'start nil)
                      (cons 'elems (if (fx= nthunk 0) nil (list (list 1 (xa-be-wasm-remap-idxs tslots remap nil)))))
                      (cons 'datas segs)
-                     (cons 'names (if (xa-be-wasm-o mc6 "strip") nil (xa-be-wasm-keep-names all-nms 0 name-remap nil)))
+                     (cons 'names (if (xa-be-wasm-o mc6 "strip") nil fn-nms))
                      (cons 'customs (xa-obj-wasm-dwarf-customs (nth 1 gcomp) all-nms dbg-rows dbg-lmaps nimp
-                                      r0-end r1-end name-remap dbg cmod (get mc6 "dbg-vmaps"))))))
-    (xa-obj-wasm-emit spec)))
+                                      r0-end r1-end name-remap dbg cmod (get mc6 "dbg-vmaps")))))
+         (bs (xa-obj-wasm-emit spec)))
+    (if tv-p (vec 'tv-wasm-bin bs gcomp (nth 2 types) r-exps fn-nms) bs)))
+
+(def xa-be-wasm-emit-shaken-bin (imp-r shk exports0 tslots segs init-pages max-pages imp-mem ffi-base ffi-limit nimp r0-end r1-end all-nms dbg cmod shake-p mc6) (!fs-ro !try)
+  (xa-be-wasm-emit-shaken-bin-tv imp-r shk exports0 tslots segs init-pages max-pages imp-mem ffi-base ffi-limit nimp r0-end r1-end all-nms dbg cmod shake-p mc6 nil))
+
+(def xa-be-wasm-finish-tv (raw-out ufns mc6 segs amap ffi-base ffi-limit mmap-base init-pages max-pages top-fn exps lib-p lib-pfx dbg shake-p check-p on-p cu) (!fs-ro !try)
+  (let* ((tv-p (and (vecp raw-out) (eq (at raw-out 0) 'tv-wasm-bin)))
+         (out-bytes (if tv-p (at raw-out 1) raw-out)))
+    (if check-p (xa-be-wasm-verify-ir-mod ufns out-bytes mc6) nil)
+    (if tv-p
+      (vec 'tv-wasm-res out-bytes ufns mc6 (at raw-out 2) segs amap ffi-base ffi-limit mmap-base init-pages max-pages
+        top-fn exps lib-p lib-pfx (at raw-out 5) (at raw-out 3) (at raw-out 4) dbg shake-p)
+      (xa-on-ret out-bytes (if on-p (get (cdr cu) "__on_ev") nil) on-p))))
 
 ;; Seed reachable-only mem-scan directly from generated export/main records `gens`.
 (def- xa-be-wasm-recs-gen-seed (gens refs calls ml-p mem-p)
