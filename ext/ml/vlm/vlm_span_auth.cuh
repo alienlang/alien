@@ -63,11 +63,13 @@ static inline int vlm_validate_span(const VlmEngine *eng, const VlmBufSpan *sp,
     }
     CUresult cr_ctx = cuPointerGetAttribute(&pctx, CU_POINTER_ATTRIBUTE_CONTEXT, dptr);
     if (cr_ctx != CUDA_SUCCESS && cr_ctx != CUDA_ERROR_INVALID_VALUE) {
+        ((VlmEngine *)eng)->poisoned = 1u;
         vlm_set_err(err, VLM_ERR_CUDA, VLM_DMA_DRAINED, "cuPointerGetAttribute(CONTEXT) failed");
         return VLM_ERR_CUDA;
     }
     CUresult cr_pool = cuPointerGetAttribute(&pool, CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE, dptr);
     if (cr_pool != CUDA_SUCCESS && cr_pool != CUDA_ERROR_INVALID_VALUE) {
+        ((VlmEngine *)eng)->poisoned = 1u;
         vlm_set_err(err, VLM_ERR_CUDA, VLM_DMA_DRAINED, "cuPointerGetAttribute(MEMPOOL) failed");
         return VLM_ERR_CUDA;
     }

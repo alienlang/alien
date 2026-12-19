@@ -14,7 +14,7 @@
         "bench/verify/vlm/VlmGeometryProofs.lean (15 theorems, Init-only, 0 sorry, 0 axiom)",
         "bench/verify/vlm/diff_planner_check.lean (25 theorems, Init-only)"
       ],
-      "three_way_conformance_checks": "41/41 Pure-Alien + 42/42 live C11 PASS + vlm_ffi.aln ELF .o all 10 C-ABI imports verified (Lean 4 == Pure Alien == C11)"
+      "three_way_conformance_checks": "42/42 Pure-Alien + 42/42 live C11 PASS + vlm_ffi.aln ELF .o all 10 C-ABI imports verified (Lean 4 == Pure Alien == C11)"
     },
     "gate_s_ptxas_zero_spill": {
       "status": "PASS",
@@ -57,7 +57,7 @@
         "eager KV page OOM + foreign-engine handle rejection",
         "host and device token -1/V rejection",
         "reordered {s1, s0} 8B span decode + Q18.110 uint128 radix top-p valid vocab IDs and deterministic seed repeatability",
-        "zero-replay early return on BOTH host and device metadata spans (out_len==0 and row_status==VLM_ROW_OK) + SigLIP perturbation invariance (max_diff=0.0)"
+        "zero-replay early return on BOTH host and device metadata spans (out_len==0 and row_status==VLM_ROW_OK) + SigLIP B=2 image-A perturbation invariance (max_diff=0.0)"
       ]
     },
     "gate_n_hf_parity": {
@@ -67,7 +67,7 @@
       "qwen25_vl_7b_448_logits_rel_l2": 0.029755,
       "qwen25_vl_7b_448_logits_kl": 0.0000251,
       "qwen25_vl_7b_448_vit_cos": 0.997995,
-      "qwen25_vl_7b_224x448_asym_vit_cos": 0.999665,
+      "qwen25_vl_7b_224x448_asym_vit_cos": 0.999682,
       "qwen25_vl_7b_greedy_len": "64/64",
       "qwen25_vl_7b_greedy_common_prefix": 48,
       "qwen25_vl_7b_teacher_forced_argmax": "64/64 (100.0%)",
