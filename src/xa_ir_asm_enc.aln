@@ -1647,7 +1647,8 @@
            (xa-stream-pass1-align-cursor rest (fx+ pos 3) origin evts meta fuse-p)))
         ((22 23 24 25 26 27 28 29 30) (xa-stream-pass1-align-cursor rest (fx+ pos 3) origin evts meta fuse-p))
         ((2 14)
-         (if (and (fx= op 2) fuse-p (pairp rest) (let ((o1 (car (car rest)))) (or (fx= o1 10) (fx= o1 0)))
+         (if (and (fx= op 2) fuse-p (pairp rest)
+                  (let ((o1 (car (car rest)))) (and (numberp o1) (or (fx= o1 10) (fx= o1 0))))
                   (xa-stream-cmp-mi-ok-p ins rest (xa-fenv-cmpmi fuse-p)))
            (xa-stream-p1-fuse-step rest pos
              (xa-stream-cmp-mi-size 2 (nth 2 ins) (nth 3 ins) (nth 2 (car (xa-stream-skip-xdbg rest))))
@@ -1661,7 +1662,8 @@
              (xa-stream-pass1-align-cursor rest (fx+ pos sz) origin evts meta fuse-p))))
         ((38 135 245)
          (cond
-           ((and fuse-p (pairp rest) (let ((o1 (car (car rest)))) (or (fx= o1 10) (fx= o1 0)))
+           ((and fuse-p (pairp rest)
+                 (let ((o1 (car (car rest)))) (and (numberp o1) (or (fx= o1 10) (fx= o1 0))))
                  (xa-stream-cmp-mi-ok-p ins rest (xa-fenv-cmpmi fuse-p)))
             (xa-stream-p1-fuse-step rest pos
               (xa-stream-cmp-mi-size op (nth 2 ins) (nth 3 ins) (nth 2 (car (xa-stream-skip-xdbg rest))))

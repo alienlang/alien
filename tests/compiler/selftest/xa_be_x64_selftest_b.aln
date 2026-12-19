@@ -1703,3 +1703,43 @@
       t
       (error (cat "x64 selftest: sw-live-map: "
                (str (list sp-ok map-ok hole-ok colive-ok e2e-ok cap-ok m-e8 m-e9 m-dir m-sp g-e2e p0-e2e p1-e2e)))))))
+
+;; Verify streaming assembler edge cases: mixed numeric/symbolic MIR on-demand normalization (`2/38/135/245/15`),
+;; direct `pass1` and `lea-tag` non-numeric safety, `and32-ri` BigInt/negative safety, and `15/16/47` entry-label `ej`.
+(def xa-be-x64-stream-fusions-edge-selftest ()
+  (let* ((enc-hex (lambda (ir)
+                    (let ((r (xa-stream-add-fn-ir-norm ir 0 4194304 (map) nil 'user)))
+                      (xa-chunks-to-hex-loop (xa-stream-resolve-loop (nth 2 r) (nth 1 r) nil) nil))))
+         (m2-ok (equal (funcall enc-hex '((0 "xfn_m2") (2 6 7 8) ("cmp-ri" 6 40) (5 "e" ".L1") (4 0 0) (21) (0 ".L1") (4 0 7) (21)))
+                       (funcall enc-hex '((0 "xfn_m2") (2 6 7 8) (10 6 40) (5 "e" ".L1") (4 0 0) (21) (0 ".L1") (4 0 7) (21)))))
+         (m38-ok (equal (funcall enc-hex '((0 "xfn_m38") (38 6 7 14) ("cmp-ri" 6 97) (5 "e" ".L1") (4 0 0) (21) (0 ".L1") (4 0 7) (21)))
+                        (funcall enc-hex '((0 "xfn_m38") (38 6 7 14) (10 6 97) (5 "e" ".L1") (4 0 0) (21) (0 ".L1") (4 0 7) (21)))))
+         (m135-ok (equal (funcall enc-hex '((0 "xfn_m135") (135 6 7 14) ("cmp-ri" 6 97) (5 "e" ".L1") (4 0 0) (21) (0 ".L1") (4 0 7) (21)))
+                         (funcall enc-hex '((0 "xfn_m135") (135 6 7 14) (10 6 97) (5 "e" ".L1") (4 0 0) (21) (0 ".L1") (4 0 7) (21)))))
+         (m245-ok (equal (funcall enc-hex '((0 "xfn_m245") (245 6 7 14) ("cmp-ri" 6 65) (5 "e" ".L1") (4 0 0) (21) (0 ".L1") (4 0 7) (21)))
+                         (funcall enc-hex '((0 "xfn_m245") (245 6 7 14) (10 6 65) (5 "e" ".L1") (4 0 0) (21) (0 ".L1") (4 0 7) (21)))))
+         (m15-ok (let* ((g (put (map) "xstr_0" 4198400))
+                        (ra (xa-stream-add-fn-ir-norm '((0 "xfn_m15") (15 0 "xstr_0") ("add-ri" 0 2) (21)) 0 4194304 g nil 'user))
+                        (rb (xa-stream-add-fn-ir-norm '((0 "xfn_m15") (15 0 "xstr_0") (11 0 2) (21)) 0 4194304 g nil 'user)))
+                   (equal (xa-chunks-to-hex-loop (xa-stream-resolve-loop (nth 2 ra) (nth 1 ra) nil) nil)
+                          (xa-chunks-to-hex-loop (xa-stream-resolve-loop (nth 2 rb) (nth 1 rb) nil) nil))))
+         (fenv-nil-ok (null (xa-stream-mk-fenv 'user '((0 "xfn_sym") ("ret")))))
+         (lea-sym-ok (not (xa-stream-lea-tag-p 'user t '(15 0 "xstr_0") '(("add-ri" 0 2) (21)))))
+         (fe0 (vec 'user nil t nil))
+         (p1-sym-ok (and (null (xa-stream-pass1-align-fn '((0 "xfn_p1a") (2 6 7 8) ("cmp-ri" 6 40) (21)) 0 0 nil 0 fe0))
+                         (null (xa-stream-pass1-align-fn '((0 "xfn_p1b") (38 6 7 14) ("cmp-ri" 6 97) (21)) 0 0 nil 0 fe0))))
+         (and-big-ok (and (not (xa-stream-and32-ri-mode-p 'user '(31 0 1152921504606846976)))
+                          (not (xa-stream-and32-ri-mode-p 'user '(31 0 -1152921504606846977)))
+                          (not (xa-stream-and32-ri-mode-p 'user '(31 0 -1)))))
+         (ej-chk (lambda (ref-ins)
+                   (let* ((ir (list '(0 "xfn_ej") '(1 0 6) ref-ins '(2 6 7 8) '(10 6 40) '(5 "e" ".L1")
+                                    '(4 0 7) '(21) '(0 ".L1") '(4 0 9) '(21)))
+                          (fe (xa-stream-mk-fenv 'user ir)))
+                     (fx= (fxand (at (at fe 3) 1) 64) 0))))
+         (ej-ok (and (funcall ej-chk '(15 10 "xfn_ej"))
+                     (funcall ej-chk '(16 10 "xfn_ej"))
+                     (funcall ej-chk '(47 "xfn_ej")))))
+    (if (and m2-ok m38-ok m135-ok m245-ok m15-ok fenv-nil-ok lea-sym-ok p1-sym-ok and-big-ok ej-ok)
+      t
+      (error (cat "x64 selftest: stream fusions edge: "
+               (str (list m2-ok m38-ok m135-ok m245-ok m15-ok fenv-nil-ok lea-sym-ok p1-sym-ok and-big-ok ej-ok)))))))
