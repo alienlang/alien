@@ -1426,14 +1426,14 @@
           (list 81 1 0 0) (list 82 1 0) (list 84 11 1) (list 58 11) (list 28 11 11) (list 5 "ne" l-len0)
           (list 81 1 0 16) (list 82 1 0) (list 84 2 1) (list 28 2 2) (list 5 "ne" l-len1)
           (list 81 1 0 32) (list 82 1 0) (list 84 2 1) (list 28 2 2) (list 5 "e" l-lens)
-          (list 189 0 2) (list 11 0 32) (list 24 0 1) (list 0 l-dn) (list 142 4 0 -1) (list 3 4 8 0))
+          (list 78 0 2) (list 11 0 32) (list 24 0 1) (list 0 l-dn) (list 142 4 0 -1) (list 3 4 8 0))
     acc))
 
 ;; Emit cold inline-strnlen tails (`l-len0` for chunk 0, `l-len1` for chunk 1, `l-lens` calling `rt_lib_cstr_len`).
 (def- xa-ffi-cstr-emit-len-tails (l-len0 l-len1 l-lens l-dn l-bail acc)
   (xa-rev-prepend
-    (list (list 0 l-len0) (list 189 0 11) (list 7 l-dn)
-          (list 0 l-len1) (list 189 0 2) (list 11 0 16) (list 24 0 1) (list 7 l-dn)
+    (list (list 0 l-len0) (list 78 0 11) (list 7 l-dn)
+          (list 0 l-len1) (list 78 0 2) (list 11 0 16) (list 24 0 1) (list 7 l-dn)
           (list 0 l-lens) (list 9 "rt_lib_cstr_len") (list 28 0 0) (list 5 "s" l-bail) (list 7 l-dn))
     acc))
 

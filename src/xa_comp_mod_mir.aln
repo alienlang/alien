@@ -1289,11 +1289,11 @@
        (xa-rt-data-q "rt_has_sse41" 0) (xa-rt-data-q "rt_has_avx512vl_dq" 0) (xa-rt-data-q "rt_has_bmi2" 0)
        (xa-rt-data-q "rt_vdso_clock_fn" 0) (xa-rt-data-q "rt_bss_str_cache" 0)))
 
-;; Emit `m4b_detect_bmi2()`: sets `rt_has_bmi2` to 1 when CPUID.0:EAX >= 7, CPUID.7.0:EBX bit 8 (BMI2) is set,
+;; Emit `m4b_detect_bmi2()`: sets `rt_has_bmi2` to 1 when CPUID.0:EAX >= 7, CPUID.7.0:EBX has BMI1+BMI2 (bits 3+8 = 264),
 ;; and `ALIEN_NO_BMI2=1` is absent from `rt_cli_envp`, else leaves 0. Preserves rbx.
 (def- xa-rt-detect-bmi2-onto (acc)
   (xa-append-fast
-    '((21) (0 ".Lm4b_bmi2_dn") (17 "rt_has_bmi2" 0) (4 0 1) (0 ".Lm4b_bmi2_ok") (21) (19 3) (0 ".Lm4b_bmi2_pop") (21) (6 "e" ".Lm4b_bmi2_lp") (10 0 0) (9 "m4b_cstr_eq") (15 6 "m4b_env_no_bmi2") (11 8 8) (6 "e" ".Lm4b_bmi2_ok") (10 7 0) (2 7 8 0) (0 ".Lm4b_bmi2_lp") (6 "e" ".Lm4b_bmi2_ok") (10 8 0) (16 8 "rt_cli_envp") (19 3) (6 "e" ".Lm4b_bmi2_pop") (13 3 256) (103) (27 1 1) (4 0 7) (6 "b" ".Lm4b_bmi2_pop") (10 0 7) (103) (27 0 0) (18 3) (0 "m4b_detect_bmi2"))
+    '((21) (0 ".Lm4b_bmi2_dn") (17 "rt_has_bmi2" 0) (4 0 1) (0 ".Lm4b_bmi2_ok") (21) (19 3) (0 ".Lm4b_bmi2_pop") (21) (6 "e" ".Lm4b_bmi2_lp") (10 0 0) (9 "m4b_cstr_eq") (15 6 "m4b_env_no_bmi2") (11 8 8) (6 "e" ".Lm4b_bmi2_ok") (10 7 0) (2 7 8 0) (0 ".Lm4b_bmi2_lp") (6 "e" ".Lm4b_bmi2_ok") (10 8 0) (16 8 "rt_cli_envp") (19 3) (6 "ne" ".Lm4b_bmi2_pop") (10 3 264) (31 3 264) (103) (27 1 1) (4 0 7) (6 "b" ".Lm4b_bmi2_pop") (10 0 7) (103) (27 0 0) (18 3) (0 "m4b_detect_bmi2"))
     acc))
 
 ;; Emit `m4b_detect_avx512vl_dq()`: sets `rt_has_avx512vl_dq` to 1 when `rt_has_avx2_fma != 0`, OSXSAVE+XGETBV(0)

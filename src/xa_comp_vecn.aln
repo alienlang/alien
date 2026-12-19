@@ -1385,17 +1385,41 @@
            (xa-air-dsb-ubt-down b lv k def-m s1 (fx- d 1)))
           (t s1))))))
 
-;; Scan recorded `"_ubtl"` triples when `x` becomes proven `f57` (wrap-free) to unlock transitive `ubt` on `x` and its sums.
-(def- xa-air-dsb-ubt-unlock (x def-m span-m)
-  (let ((s0 (put span-m (cat "f57|" x) t))) (xa-air-dsb-ubt-unlock-lp (get s0 "_ubtl") x def-m s0)))
+;; Appends pending `ubt` entry `e` to root bucket `k` in O(1), capping each root bucket at 8 entries so unlock is O(1) across sibling CFGs.
+(def- xa-air-dsb-ubt-push (span-m k e)
+  (let* ((b (get span-m k)) (n (if (pairp b) (car b) 0)))
+    (if (fx>= n 8) span-m (put span-m k (cons (fx+ n 1) (cons e (if (pairp b) (cdr b) nil)))))))
 
-;; Loop over `"_ubtl"` list unlocking `ubt` whenever `sum` is an increment chain rooted at `x`.
-(def- xa-air-dsb-ubt-unlock-lp (lst x def-m span-m)
+;; Tail-recursive worklist indexing pending `ubt` triple `e = (sum lv k)` under every root `r` of `sum` (`d <= 1`, O(1)).
+(def- xa-air-dsb-ubt-index-wl (wl e def-m (fuel i64) span-m)
+  (if (or (null wl) (fx<= fuel 0)) span-m
+    (let* ((it (car wl)) (sum (car it)) (d (cdr it)) (ds (get def-m sum)))
+      (if (not (and (pairp ds) (equal (car ds) "l.add") (fx= (xa-list-len (cdr ds)) 2)
+                    (eq (xa-air-v-op-tag (nth 1 ds)) 'var) (eq (xa-air-v-op-tag (nth 2 ds)) 'var)))
+        (xa-air-dsb-ubt-index-wl (cdr wl) e def-m (fx- fuel 1) span-m)
+        (let* ((a (xa-air-v-op-arg1 (nth 1 ds))) (b (xa-air-v-op-arg1 (nth 2 ds)))
+               (sb (xa-air-dsb-small-nonneg-p b def-m 3)) (sa (xa-air-dsb-small-nonneg-p a def-m 3))
+               (s1 (if sb (xa-air-dsb-ubt-push span-m (cat "_ubti|" a) e) span-m))
+               (s2 (if sa (xa-air-dsb-ubt-push s1 (cat "_ubti|" b) e) s1))
+               (q1 (if (and sb (fx> d 0)) (cons (cons a (fx- d 1)) (cdr wl)) (cdr wl)))
+               (q2 (if (and sa (fx> d 0)) (cons (cons b (fx- d 1)) q1) q1)))
+          (xa-air-dsb-ubt-index-wl q2 e def-m (fx- fuel 1) s2))))))
+
+;; Index pending `ubt` triple `e = (sum lv k)` under every root `r` satisfying `xa-air-dsb-inc-of-p(sum, r, def-m, d)` (O(1)).
+(def- xa-air-dsb-ubt-index (sum e def-m (d i64) span-m)
+  (xa-air-dsb-ubt-index-wl (list (cons sum d)) e def-m 8 span-m))
+
+;; Unlock transitive `ubt` on `x` and its increment sums when `x` becomes proven `f57`, consuming `x`'s capped <=8 bucket in O(1).
+(def- xa-air-dsb-ubt-unlock (x def-m span-m)
+  (let* ((bk (cat "_ubti|" x)) (b (get span-m bk)) (s0 (put span-m (cat "f57|" x) t)))
+    (if (not (pairp b)) s0
+      (xa-air-dsb-ubt-unlock-lp (cdr b) def-m (put s0 bk nil)))))
+
+;; Loop over root `x`'s indexed `"_ubti|x"` triples unlocking `ubt` downwards via `xa-air-dsb-ubt-down`.
+(def- xa-air-dsb-ubt-unlock-lp (lst def-m span-m)
   (if (null lst) span-m
-    (let* ((e (car lst)) (sum (nth 0 e))
-           (s1 (if (xa-air-dsb-inc-of-p sum x def-m 1)
-                 (xa-air-dsb-ubt-down sum (nth 1 e) (nth 2 e) def-m span-m 2) span-m)))
-      (xa-air-dsb-ubt-unlock-lp (cdr lst) x def-m s1))))
+    (let ((e (car lst)))
+      (xa-air-dsb-ubt-unlock-lp (cdr lst) def-m (xa-air-dsb-ubt-down (nth 0 e) (nth 1 e) (nth 2 e) def-m span-m 2)))))
 
 ;; Tail-recursive worklist computing sound upper bound `<= 4096` for bounded signed/masked increments, else -1.
 (def- xa-air-dsb-smax-wl (wl def-m (acc i64) (fuel i64)) -> i64
@@ -1435,12 +1459,31 @@
                (and (pairp ds) (equal (car ds) "l.sar") (fx= (xa-list-len (cdr ds)) 2) (eq (xa-air-v-op-tag (nth 2 ds)) 'imm-i)
                     (let ((k (xa-air-v-op-arg1 (nth 2 ds)))) (and (xa-air-s3-fixnum-p k) (fx>= k 16) (fx<= k 63)))))))))
 
+;; Match tagged container length bound `hi = (l.shl len 3)`, `(l.sub (l.shl len 3) 8*K)`, or `(l.shl (l.sub len K) 3)`
+;; where `len` is in `len-m` and `0 <= K <= 512`; returns `(cons canonical-len-key K)` or nil.
+(def- xa-air-dsb-hi-len-t (hi def-m len-m)
+  (let ((d (get def-m hi)))
+    (cond
+      ((not (and (pairp d) (fx= (xa-list-len (cdr d)) 2) (eq (xa-air-v-op-tag (nth 1 d)) 'var))) nil)
+      ((and (equal (car d) "l.shl") (equal (nth 2 d) '(imm-i 3)))
+       (xa-air-dsb-hi-len (xa-air-v-op-arg1 (nth 1 d)) def-m len-m))
+      ((and (equal (car d) "l.sub") (eq (xa-air-v-op-tag (nth 2 d)) 'imm-i))
+       (let* ((k8 (xa-air-v-op-arg1 (nth 2 d)))
+              (d1 (get def-m (xa-air-v-op-arg1 (nth 1 d)))))
+         (if (and (xa-air-s3-fixnum-p k8) (fx>= k8 0) (fx<= k8 4096) (fx= (fxand k8 7) 0)
+                  (pairp d1) (equal (car d1) "l.shl") (fx= (xa-list-len (cdr d1)) 2)
+                  (eq (xa-air-v-op-tag (nth 1 d1)) 'var) (equal (nth 2 d1) '(imm-i 3))
+                  (has len-m (xa-air-v-op-arg1 (nth 1 d1))))
+           (cons (get len-m (xa-air-v-op-arg1 (nth 1 d1))) (fxshr k8 3)) nil)))
+      (t nil))))
+
 ;; Handle `ubt`, `ub3`, `ub23` (for `(x >> 20) & -8 <= hi`), and non-negative floor comparisons in `xa-air-dsb-edge-cmp`.
-(def xa-air-dsb-ubt-on-cmp ((eop str) lo hi def-m span-m)
-  (let* ((u (get span-m (cat "ubt|" hi)))
+(def xa-air-dsb-ubt-on-cmp ((eop str) lo hi def-m len-m span-m)
+  (let* ((u0 (xa-air-dsb-get-ubt-or-shl hi def-m span-m))
+         (u (if (pairp u0) u0 (xa-air-dsb-hi-len-t hi def-m len-m)))
          (s1 (if (null u) span-m
                (let* ((lv (car u)) (k (cdr u))
-                      (s0 (put (put span-m (cat "ubt|" lo) u) "_ubtl" (cons (list lo lv k) (get span-m "_ubtl"))))
+                      (s0 (xa-air-dsb-ubt-index lo (list lo lv k) def-m 1 (put (put span-m (cat "ubt|" lo) u) "_ubtl" t)))
                       (dl (get def-m lo))
                       (s0b (if (and (pairp dl) (equal (car dl) "l.and") (fx= (xa-list-len (cdr dl)) 2)
                                     (eq (xa-air-v-op-tag (nth 1 dl)) 'var) (equal (nth 2 dl) '(imm-i -8)))
@@ -1479,7 +1522,7 @@
              (xa-air-dsb-sub-ub-wl (xa-air-v-op-arg1 (nth 1 di)) def-m span-m (fx- d 1) tagged-p) nil))))))
 
 ;; Resolve tagged `ubt` for `a` directly from `ubt|a`, or via `a = (l.shl u 3)` with `ub|u` and `lo50(u)`.
-(def- xa-air-dsb-get-ubt-or-shl (a def-m span-m)
+(def xa-air-dsb-get-ubt-or-shl (a def-m span-m)
   (let ((u0 (get span-m (cat "ubt|" a))))
     (if (pairp u0) u0
       (let ((da (get def-m a)))
@@ -2092,10 +2135,17 @@
                          (or (let* ((rs (xa-air-opt-licm-site raw valtbl blocks)) (ri (if (pairp rs) (nth 1 rs) nil))
                                     (ra (if (null ri) nil (xa-air-inst-args ri))))
                                (and (not (null ri)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ri)) "l.sub")
-                                    (fx= (xa-list-len ra) 2) (eq (xa-air-v-op-tag (car ra)) 'var) (eq (xa-air-v-op-tag (cadr ra)) 'var)
+                                    (fx= (xa-list-len ra) 2) (eq (xa-air-v-op-tag (car ra)) 'var)
                                     (xa-air-uiv2-is-vb-p (xa-air-v-op-arg1 (car ra)) pn blocks valtbl)
-                                    (xa-air-uiv2-snn-wl (list (cons (xa-air-v-op-arg1 (cadr ra)) 7)) blocks valtbl 32)
-                                    (xa-air-uiv2-dom-guard-p raw bid hbid blocks idom pc valtbl fn nil 64)))
+                                    (or (and (eq (xa-air-v-op-tag (cadr ra)) 'var)
+                                             (xa-air-uiv2-snn-wl (list (cons (xa-air-v-op-arg1 (cadr ra)) 7)) blocks valtbl 32)
+                                             (xa-air-uiv2-dom-guard-p raw bid hbid blocks idom pc valtbl fn nil 64))
+                                        (and (eq (xa-air-v-op-tag (cadr ra)) 'imm-i)
+                                             (let ((k (xa-air-v-op-arg1 (cadr ra))))
+                                               (and (xa-air-s3-fixnum-p k) (fx>= k 8) (fx<= k 33554432) (fx= (fxand k 7) 0)
+                                                    (or (xa-air-uiv2-dom-guard-p raw bid hbid blocks idom pc valtbl fn nil 64)
+                                                        (and (fx= k 8)
+                                                             (xa-air-uiv2-dom-guard-p (xa-air-v-op-arg1 (car ra)) bid hbid blocks idom pc valtbl fn nil 64)))))))))
                              (and (xa-air-uiv2-inc-vb-p raw pn blocks valtbl 1)
                                   (xa-air-uiv2-dom-guard-p raw bid hbid blocks idom pc valtbl fn t 64))))))
            (if ok (xa-air-uiv2-f60-eds-p (cdr eds) pn hbid body-set blocks idom pc valtbl fn has-ent t) nil)))))))

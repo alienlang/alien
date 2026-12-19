@@ -186,12 +186,12 @@
   (struct QuadEnd (a i64) (c i64) (d i64) (e i64) (end i64) (left i64) (last i64)
                   (depth i64) (mask i64) (orig i32-vec))
 
-  ;; 4-way interleaved 5-lookup/refill using sentinel-bit i64-ctz.
+  ;; 4-way interleaved 5-lookup/refill using sentinel-bit i64-ctz with unboxed pbA..pbE byte-aligned bit bases.
   (defmacro decode-quad-x2-4p (source table out ap cp dp ep oa oc od oe nap ncp ndp nep noa noc nod noe nout body)
-    `(let* ((pA# (fxshr (fx- ,ap 57) 3))
-            (pC# (fxshr (fx- ,cp 57) 3))
-            (pD# (fxshr (fx- ,dp 57) 3))
-            (pE# (fxshr (fx- ,ep 57) 3))
+    `(let* ((pbA# (fxand (fx- ,ap 57) -8)) (pA# (fxshr pbA# 3))
+            (pbC# (fxand (fx- ,cp 57) -8)) (pC# (fxshr pbC# 3))
+            (pbD# (fxand (fx- ,dp 57) -8)) (pD# (fxshr pbD# 3))
+            (pbE# (fxand (fx- ,ep 57) -8)) (pE# (fxshr pbE# 3))
             (bA0# (u64-shl (u64-or (bytes-u64-at ,source pA#) 1) (u64-and (u64- 0 (u64 ,ap)) 7)))
             (bC0# (u64-shl (u64-or (bytes-u64-at ,source pC#) 1) (u64-and (u64- 0 (u64 ,cp)) 7)))
             (bD0# (u64-shl (u64-or (bytes-u64-at ,source pD#) 1) (u64-and (u64- 0 (u64 ,dp)) 7)))
@@ -236,10 +236,10 @@
             (bD5# (u64-shl bD4# (u64 (fxshr eD4# 16)))) ((o43# !u8-vec) (u8-vec-set-u16 o42# pD4# eD4#)) (,nod (fx+ pD4# (fxand (fxshr eD4# 27) 3)))
             (kE4# (u64-shr bE4# 53)) (eE4# (i32-vec-ref ,table (fxand (if (fixnump kE4#) kE4# 0) 2047)))
             (bE5# (u64-shl bE4# (u64 (fxshr eE4# 16)))) ((,nout !u8-vec) (u8-vec-set-u16 o43# pE4# eE4#)) (,noe (fx+ pE4# (fxand (fxshr eE4# 27) 3)))
-            (,nap (fx- (fxshl (fx+ pA# 8) 3) (i64-ctz bA5#)))
-            (,ncp (fx- (fxshl (fx+ pC# 8) 3) (i64-ctz bC5#)))
-            (,ndp (fx- (fxshl (fx+ pD# 8) 3) (i64-ctz bD5#)))
-            (,nep (fx- (fxshl (fx+ pE# 8) 3) (i64-ctz bE5#))))
+            (,nap (fx- (fx+ (fxand (fx- ,ap 57) -8) 64) (i64-ctz bA5#)))
+            (,ncp (fx- (fx+ (fxand (fx- ,cp 57) -8) 64) (i64-ctz bC5#)))
+            (,ndp (fx- (fx+ (fxand (fx- ,dp 57) -8) 64) (i64-ctz bD5#)))
+            (,nep (fx- (fx+ (fxand (fx- ,ep 57) -8) 64) (i64-ctz bE5#))))
        ,body))
 
   ;; 4-lookup/refill (4-8 symbols, max 44 + 7 = 51 <= 64 bits) via 2x u8-vec-set-u32 (zero u56, zero u16 store!).

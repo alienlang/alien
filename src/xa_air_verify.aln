@@ -1882,10 +1882,14 @@
            (nmask (fxor fmask1 (fxor (fxor b1 b2) (fxor (fxor b4 b8) (fxor b16 (fxor b32 (fxor b64 b128)))))))
            (e4a (if (null facts) e3
                   (xa-air-v-check-facts-list facts fn-name blk-name src (cat "inst " opstr) e3)))
-           (e4 (if (null (xa-air-v-get-attr attrs "ret-guard"))
-                 e4a
-                 (xa-air-v-push-err e4a fn-name blk-name src
-                   (cat "ret-guard attribute is only valid on tailcall terminators, not " opstr))))
+           (e4b (if (null (xa-air-v-get-attr attrs "ret-guard"))
+                  e4a
+                  (xa-air-v-push-err e4a fn-name blk-name src
+                    (cat "ret-guard attribute is only valid on tailcall terminators, not " opstr))))
+           (e4 (if (null (xa-air-v-get-attr attrs "bmi2"))
+                 e4b
+                 (xa-air-v-push-err e4b fn-name blk-name src
+                   (cat "bmi2 attribute is compiler-internal and forbidden in AIR input on " opstr))))
            (e5 (xa-air-v-check-op-list args blocks blkidx valtbl data-map fn-name blk-name src is-catch-ent e4))
            (e6 (cond
                  ((or (equal opstr "h.const")
