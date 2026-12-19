@@ -14,7 +14,9 @@
           scan-f64-weights pick-f64-scale scale-f64-weights
           check-coords-finite f64-hypot coords-diam
           build-orig-of build-rank-off build-wrow-map fill-wsorted-tw
-          csr-bsearch count-shortcuts max-up-row calc-max-up fill-wsorted-unp)
+          csr-bsearch count-shortcuts max-up-row calc-max-up fill-wsorted-unp
+          build-jps-plus i32h-push i32h-dn build-alt-landmarks alt-pot-fast alt-pot-step alt-seed-st
+          dial-chain-len dial-fill-f dial-fill-b build-ch-labels)
   (import result :as res)
 
   ;; Hard ceilings checked before allocation so every packed vector stays within Alien's 33,554,432-lane cap.
@@ -540,9 +542,11 @@
              (dc (if (fx>= d 1073741824) 1073741824 d)))
         (calc-max-up off tw (fx+ r 1) n (if (fx> dc best) dc best) (i32-vec-set dp r dc)))))
 
-  ;; Precomputes O(1) shortcut unpack pairs [e1_tag, e2_tag] (or [-1, orig_dst]) for weight-sorted CH edges.
+  ;; Precomputes merged O(1) shortcut unpack pairs [e1_off, e2_off] (or [-1, orig_dst]) into one flat unp array
+  ;; where forward edges live at [0..2*fm) and backward edges live at [2*fm..2*(fm+rm)).
   (def fill-wsorted-unp ((foff &i32-vec) (fto &i32-vec) (roff &i32-vec) (rto &i32-vec) (mids &i32-vec)
-                         (fpmap &i32-vec) (rpmap &i32-vec) (want-rev bool) (m i64) (k i64) (out !i32-vec)) -> !i32-vec
+                         (fpmap &i32-vec) (rpmap &i32-vec) (want-rev bool) (fm2 i64) (m i64) (k i64)
+                         (out !i32-vec)) -> !i32-vec
     (if (fx>= k m) out
       (let* ((pm (if want-rev rpmap fpmap))
              (oe (i32-vec-ref pm (fx+ m k)))
@@ -550,15 +554,503 @@
              (tv (i32-vec-ref (if want-rev rto fto) oe))
              (mid (i32-vec-ref mids oe))
              (a (if want-rev tv row-v)) (b (if want-rev row-v tv))
-             (pos (fxshl k 1)))
+             (pos (fx+ (if want-rev fm2 0) (fxshl k 1))))
         (if (fx< mid 0)
-          (fill-wsorted-unp foff fto roff rto mids fpmap rpmap want-rev m (fx+ k 1)
+          (fill-wsorted-unp foff fto roff rto mids fpmap rpmap want-rev fm2 m (fx+ k 1)
             (i32-vec-set (i32-vec-set out pos -1) (fx+ pos 1) b))
           (let ((oe1 (csr-bsearch rto (i32-vec-ref roff mid) (i32-vec-ref roff (fx+ mid 1)) a))
                 (oe2 (csr-bsearch fto (i32-vec-ref foff mid) (i32-vec-ref foff (fx+ mid 1)) b)))
             (if (or (fx< oe1 0) (fx< oe2 0))
-              (fill-wsorted-unp foff fto roff rto mids fpmap rpmap want-rev m (fx+ k 1)
+              (fill-wsorted-unp foff fto roff rto mids fpmap rpmap want-rev fm2 m (fx+ k 1)
                 (i32-vec-set (i32-vec-set out pos -2) (fx+ pos 1) -1))
-              (fill-wsorted-unp foff fto roff rto mids fpmap rpmap want-rev m (fx+ k 1)
-                (i32-vec-set (i32-vec-set out pos (fxor (i32-vec-ref rpmap oe1) 1))
-                  (fx+ pos 1) (i32-vec-ref fpmap oe2))))))))))
+              (fill-wsorted-unp foff fto roff rto mids fpmap rpmap want-rev fm2 m (fx+ k 1)
+                (i32-vec-set (i32-vec-set out pos (fx+ fm2 (i32-vec-ref rpmap oe1)))
+                  (fx+ pos 1) (i32-vec-ref fpmap oe2)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; O(1) Strict-No-Corner-Cut JPS+ 8-Direction Jump Table Builder (3 Linear DP Passes)
+  ;; Layout: jpsp[(p << 3) + d] for d = 0:N, 1:S, 2:W, 3:E, 4:NW, 5:NE, 6:SW, 7:SE.
+  ;; Positive = exact steps to primary/straight jump point; negative = -walkable steps before wall; 0 = blocked at step 1.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pass 1: top-to-bottom sweep filling N (d=0), W (d=2), and E (d=3) jump distances.
+  (def- jpsp-pass-nwe ((pad u8-vec) (w i64) (h i64) (s i64) (y i64) (x i64) (rev bool) (out !i32-vec)) -> !i32-vec
+    (cond
+      ((fx> y h) out)
+      ((and (not rev) (fx> x w)) (jpsp-pass-nwe pad w h s y w t out))
+      ((and rev (fx< x 1)) (jpsp-pass-nwe pad w h s (fx+ y 1) 1 nil out))
+      ((not rev)
+       (let ((p (fx+ (fx* y s) x)))
+         (if (not (fx= (u8-vec-ref pad p) 0))
+           (jpsp-pass-nwe pad w h s y (fx+ x 1) nil out)
+           (let* ((o (fxshl p 3))
+                  (vn (if (not (fx= (u8-vec-ref pad (fx- p s)) 0)) 0
+                        (let ((q (fx- p s)))
+                          (if (or (and (not (fx= (u8-vec-ref pad (fx- p 1)) 0)) (fx= (u8-vec-ref pad (fx- q 1)) 0))
+                                  (and (not (fx= (u8-vec-ref pad (fx+ p 1)) 0)) (fx= (u8-vec-ref pad (fx+ q 1)) 0)))
+                            1 (let ((d (i32-vec-ref out (fxshl q 3)))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))))
+                  (vw (if (not (fx= (u8-vec-ref pad (fx- p 1)) 0)) 0
+                        (let ((q (fx- p 1)))
+                          (if (or (and (not (fx= (u8-vec-ref pad (fx- p s)) 0)) (fx= (u8-vec-ref pad (fx- q s)) 0))
+                                  (and (not (fx= (u8-vec-ref pad (fx+ p s)) 0)) (fx= (u8-vec-ref pad (fx+ q s)) 0)))
+                            1 (let ((d (i32-vec-ref out (fx+ (fxshl q 3) 2)))) (if (fx> d 0) (fx+ d 1) (fx- d 1))))))))
+             (jpsp-pass-nwe pad w h s y (fx+ x 1) nil (i32-vec-set (i32-vec-set out o vn) (fx+ o 2) vw))))))
+      (t
+       (let ((p (fx+ (fx* y s) x)))
+         (if (or (not (fx= (u8-vec-ref pad p) 0)) (not (fx= (u8-vec-ref pad (fx+ p 1)) 0)))
+           (jpsp-pass-nwe pad w h s y (fx- x 1) t out)
+           (let* ((q (fx+ p 1))
+                  (ve (if (or (and (not (fx= (u8-vec-ref pad (fx- p s)) 0)) (fx= (u8-vec-ref pad (fx- q s)) 0))
+                              (and (not (fx= (u8-vec-ref pad (fx+ p s)) 0)) (fx= (u8-vec-ref pad (fx+ q s)) 0)))
+                        1 (let ((d (i32-vec-ref out (fx+ (fxshl q 3) 3)))) (if (fx> d 0) (fx+ d 1) (fx- d 1))))))
+             (jpsp-pass-nwe pad w h s y (fx- x 1) t (i32-vec-set out (fx+ (fxshl p 3) 3) ve))))))))
+
+  ;; Pass 2: bottom-to-top sweep filling S (d=1), SW (d=6), and SE (d=7) jump distances.
+  (def- jpsp-pass-s-dn ((pad u8-vec) (w i64) (s i64) (y i64) (x i64) (out !i32-vec)) -> !i32-vec
+    (cond
+      ((fx< y 1) out)
+      ((fx> x w) (jpsp-pass-s-dn pad w s (fx- y 1) 1 out))
+      (t
+       (let ((p (fx+ (fx* y s) x)))
+         (if (not (fx= (u8-vec-ref pad p) 0))
+           (jpsp-pass-s-dn pad w s y (fx+ x 1) out)
+           (let* ((o (fxshl p 3)) (sok (fx= (u8-vec-ref pad (fx+ p s)) 0))
+                  (vs (if (not sok) 0
+                        (let ((q (fx+ p s)))
+                          (if (or (and (not (fx= (u8-vec-ref pad (fx- p 1)) 0)) (fx= (u8-vec-ref pad (fx- q 1)) 0))
+                                  (and (not (fx= (u8-vec-ref pad (fx+ p 1)) 0)) (fx= (u8-vec-ref pad (fx+ q 1)) 0)))
+                            1 (let ((d (i32-vec-ref out (fx+ (fxshl q 3) 1)))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))))
+                  (vsw (if (and sok (fx= (u8-vec-ref pad (fx- p 1)) 0) (fx= (u8-vec-ref pad (fx- (fx+ p s) 1)) 0))
+                         (let ((qo (fxshl (fx- (fx+ p s) 1) 3)))
+                           (if (or (fx> (i32-vec-ref out (fx+ qo 2)) 0) (fx> (i32-vec-ref out (fx+ qo 1)) 0))
+                             1 (let ((d (i32-vec-ref out (fx+ qo 6)))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
+                         0))
+                  (vse (if (and sok (fx= (u8-vec-ref pad (fx+ p 1)) 0) (fx= (u8-vec-ref pad (fx+ (fx+ p s) 1)) 0))
+                         (let ((qo (fxshl (fx+ (fx+ p s) 1) 3)))
+                           (if (or (fx> (i32-vec-ref out (fx+ qo 3)) 0) (fx> (i32-vec-ref out (fx+ qo 1)) 0))
+                             1 (let ((d (i32-vec-ref out (fx+ qo 7)))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
+                         0)))
+             (jpsp-pass-s-dn pad w s y (fx+ x 1)
+               (i32-vec-set (i32-vec-set (i32-vec-set out (fx+ o 1) vs) (fx+ o 6) vsw) (fx+ o 7) vse))))))))
+
+  ;; Pass 3: top-to-bottom sweep filling NW (d=4) and NE (d=5) jump distances.
+  (def- jpsp-pass-diag-up ((pad u8-vec) (w i64) (h i64) (s i64) (y i64) (x i64) (out !i32-vec)) -> !i32-vec
+    (cond
+      ((fx> y h) out)
+      ((fx> x w) (jpsp-pass-diag-up pad w h s (fx+ y 1) 1 out))
+      (t
+       (let ((p (fx+ (fx* y s) x)))
+         (if (or (not (fx= (u8-vec-ref pad p) 0)) (not (fx= (u8-vec-ref pad (fx- p s)) 0)))
+           (jpsp-pass-diag-up pad w h s y (fx+ x 1) out)
+           (let* ((o (fxshl p 3))
+                  (vnw (if (and (fx= (u8-vec-ref pad (fx- p 1)) 0) (fx= (u8-vec-ref pad (fx- (fx- p s) 1)) 0))
+                         (let ((qo (fxshl (fx- (fx- p s) 1) 3)))
+                           (if (or (fx> (i32-vec-ref out (fx+ qo 2)) 0) (fx> (i32-vec-ref out qo) 0))
+                             1 (let ((d (i32-vec-ref out (fx+ qo 4)))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
+                         0))
+                  (vne (if (and (fx= (u8-vec-ref pad (fx+ p 1)) 0) (fx= (u8-vec-ref pad (fx+ (fx- p s) 1)) 0))
+                         (let ((qo (fxshl (fx+ (fx- p s) 1) 3)))
+                           (if (or (fx> (i32-vec-ref out (fx+ qo 3)) 0) (fx> (i32-vec-ref out qo) 0))
+                             1 (let ((d (i32-vec-ref out (fx+ qo 5)))) (if (fx> d 0) (fx+ d 1) (fx- d 1)))))
+                         0)))
+             (jpsp-pass-diag-up pad w h s y (fx+ x 1)
+               (i32-vec-set (i32-vec-set out (fx+ o 4) vnw) (fx+ o 5) vne))))))))
+
+  ;; Builds flat 8-direction strict JPS+ jump table (8*pn i32s), or empty i32-vec if grid exceeds 33M-int cap.
+  (def build-jps-plus ((pad u8-vec) (w i64) (h i64) (s i64)) -> i32-vec
+    (let ((tot (fxshl (len pad) 3)))
+      (if (fx> tot 33554432) (i32-vec-make 0 0)
+        (jpsp-pass-diag-up pad w h s 1 1
+          (jpsp-pass-s-dn pad w s h 1
+            (jpsp-pass-nwe pad w h s 1 1 nil (i32-vec-make tot 0)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fast Unidirectional Bucket-Draining Dial & 4-Landmark ALT Builder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fills buf[off..end) with val in place.
+  (def- fill-i32-val ((buf !i32-vec) (off i64) (end i64) (val i64)) -> !i32-vec
+    (if (fx>= off end) buf (fill-i32-val (i32-vec-set buf off val) (fx+ off 1) end val)))
+
+  ;; Pushes unvisited neighbors of u in tw[ei..hi) onto BFS queue at buf[q0..].
+  (def- bfs-push-row ((tw &i32-vec) (ei i64) (hi i64) (q0 i64) (tail i64) (buf !i32-vec)) -> !i32-vec
+    (if (fx>= ei hi) (i32-vec-set buf (fx- q0 1) tail)
+      (let ((v (i32-vec-ref tw ei)))
+        (if (not (fx= (i32-vec-ref buf v) 0))
+          (bfs-push-row tw (fx+ ei 2) hi q0 tail buf)
+          (bfs-push-row tw (fx+ ei 2) hi q0 (fx+ tail 1)
+            (i32-vec-set (i32-vec-set buf v 1) (fx+ q0 tail) v))))))
+
+  ;; Unweighted BFS storing the last popped (peripheral) vertex from seed 0 into buf[q0 - 1] and returning buf.
+  (def- bfs-far-loop ((off &i32-vec) (tw &i32-vec) (q0 i64) (head i64) (tail i64) (last i64) (buf !i32-vec)) -> !i32-vec
+    (if (fx>= head tail) (i32-vec-set buf (fx- q0 1) last)
+      (let* ((u (i32-vec-ref buf (fx+ q0 head)))
+             ((b1 !i32-vec) (bfs-push-row tw (fxshl (i32-vec-ref off u) 1) (fxshl (i32-vec-ref off (fx+ u 1)) 1) q0 tail buf))
+             (ntail (i32-vec-ref b1 (fx- q0 1))))
+        (bfs-far-loop off tw q0 (fx+ head 1) ntail u b1))))
+
+  ;; O(1) 2-level bitmask scan returning distance delta to next non-empty circular Dial bucket.
+  (def- uni-next-delta ((buf &i32-vec) (bm0 i64) (cur-d i64) (summary i64)) -> i64
+    (let* ((pos (fxand cur-d 255)) (w (fxshr pos 4)) (bit (fxand pos 15))
+           (rem (fxshr (i32-vec-ref buf (fx+ bm0 w)) bit)))
+      (if (not (fx= rem 0))
+        (i64-ctz rem)
+        (let* ((w1 (fx+ w 1))
+               (rot (fxor (fxshr summary w1) (fxshl (fxand summary (fx- (fxshl 1 w1) 1)) (fx- 15 w))))
+               (dw (i64-ctz rot))
+               (nw (fxand (fx+ w1 dw) 15))
+               (nb (i64-ctz (i32-vec-ref buf (fx+ bm0 nw)))))
+          (fx+ (fx- 16 bit) (fx+ (fxshl dw 4) nb))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared 1-Buffer Stride-2 !i32-vec 4-ary Min-Heap (pwfc-specialized, zero f64 casts)
+  ;; Layout at base h0: entry i (0 <= i < sz) lives at buf[h0 + 2*i] = key, buf[h0 + 2*i + 1] = val.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Hole-sifting 4-ary sift-up inside !i32-vec at offset h0 (5 GPR params, full pwfc).
+  (def- i32h-up ((buf !i32-vec) (h0 i64) (idx i64) (key i64) (val i64)) -> !i32-vec
+    (if (fx<= idx 0)
+      (i32-vec-set (i32-vec-set buf h0 key) (fx+ h0 1) val)
+      (let* ((par (fxshr (fx- idx 1) 2)) (po (fx+ h0 (fxshl par 1))) (pk (i32-vec-ref buf po)))
+        (if (fx< key pk)
+          (let ((io (fx+ h0 (fxshl idx 1))) (pv (i32-vec-ref buf (fx+ po 1))))
+            (i32h-up (i32-vec-set (i32-vec-set buf io pk) (fx+ io 1) pv) h0 par key val))
+          (let ((io (fx+ h0 (fxshl idx 1))))
+            (i32-vec-set (i32-vec-set buf io key) (fx+ io 1) val))))))
+
+  ;; Leaf-append fast path + 4-ary sift-up into !i32-vec heap at h0 (sz = old size).
+  (def i32h-push ((buf !i32-vec) (h0 i64) (sz i64) (key i64) (val i64)) -> !i32-vec
+    (if (and (fx> sz 0) (fx< key (i32-vec-ref buf (fx+ h0 (fxshl (fxshr (fx- sz 1) 2) 1)))))
+      (i32h-up buf h0 sz key val)
+      (let ((io (fx+ h0 (fxshl sz 1))))
+        (i32-vec-set (i32-vec-set buf io key) (fx+ io 1) val))))
+
+  ;; Cold partial-leaf tail (1..3 children) for 4-ary !i32-vec sift-down.
+  (def- i32h-dn-tail ((buf !i32-vec) (h0 i64) (idx i64) (c0 i64) (sz i64) (key i64) (val i64)) -> !i32-vec
+    (let* ((b0 (fx+ h0 (fxshl c0 1))) (k0 (i32-vec-ref buf b0))
+           (c1 (fx+ c0 1)) (k1 (if (fx< c1 sz) (i32-vec-ref buf (fx+ b0 2)) k0))
+           (m1 (if (fx< k1 k0) k1 k0)) (i1 (if (fx< k1 k0) c1 c0))
+           (c2 (fx+ c0 2)) (k2 (if (fx< c2 sz) (i32-vec-ref buf (fx+ b0 4)) m1))
+           (bk (if (fx< k2 m1) k2 m1)) (bc (if (fx< k2 m1) c2 i1))
+           (io (fx+ h0 (fxshl idx 1))))
+      (if (fx< bk key)
+        (let* ((bo (fx+ h0 (fxshl bc 1))) (bv (i32-vec-ref buf (fx+ bo 1))))
+          (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set buf io bk) (fx+ io 1) bv) bo key) (fx+ bo 1) val))
+        (i32-vec-set (i32-vec-set buf io key) (fx+ io 1) val))))
+
+  ;; Hole-sifting 4-ary sift-down inside !i32-vec at offset h0 (6 GPR params, full pwfc, pure integer cmpl/cmovl).
+  (def i32h-dn ((buf !i32-vec) (h0 i64) (idx i64) (sz i64) (key i64) (val i64)) -> !i32-vec
+    (let ((c0 (fx+ (fxshl idx 2) 1)))
+      (cond
+        ((fx< (fx+ c0 3) sz)
+         (let* ((b0 (fx+ h0 (fxshl c0 1)))
+                (k0 (i32-vec-ref buf b0)) (k1 (i32-vec-ref buf (fx+ b0 2)))
+                (k2 (i32-vec-ref buf (fx+ b0 4))) (k3 (i32-vec-ref buf (fx+ b0 6)))
+                (m01 (if (fx< k1 k0) k1 k0)) (i01 (if (fx< k1 k0) (fx+ c0 1) c0))
+                (m23 (if (fx< k3 k2) k3 k2)) (i23 (if (fx< k3 k2) (fx+ c0 3) (fx+ c0 2)))
+                (bk (if (fx< m23 m01) m23 m01)) (bc (if (fx< m23 m01) i23 i01))
+                (io (fx+ h0 (fxshl idx 1))))
+           (if (fx< bk key)
+             (let* ((bo (fx+ h0 (fxshl bc 1))) (bv (i32-vec-ref buf (fx+ bo 1))))
+               (i32h-dn (i32-vec-set (i32-vec-set buf io bk) (fx+ io 1) bv) h0 bc sz key val))
+             (i32-vec-set (i32-vec-set buf io key) (fx+ io 1) val))))
+        ((fx>= c0 sz)
+         (let ((io (fx+ h0 (fxshl idx 1))))
+           (i32-vec-set (i32-vec-set buf io key) (fx+ io 1) val)))
+        (t (i32h-dn-tail buf h0 idx c0 sz key val)))))
+
+  ;; Fused bucket-draining + edge-relaxation unidirectional Dial loop (zero per-vertex call overhead, full pwfc).
+  (def- dial-uni-drain ((off &i32-vec) (tw &i32-vec) (n i64) (du2 i64) (slot i64) (ei i64) (hi i64) (dbuf !i32-vec)) -> !i32-vec
+    (cond
+      ((fx< ei hi)
+       (let* ((v (i32-vec-ref tw ei))
+              (nd2 (fx+ du2 (fxshl (i32-vec-ref tw (fx+ ei 1)) 1))))
+         (if (not (fx< (fx+ nd2 1) (i32-vec-ref dbuf v)))
+           (dial-uni-drain off tw n du2 slot (fx+ ei 2) hi dbuf)
+           (let* ((b (fxand (fxshr nd2 1) 255)) (ho (fx+ n b)) (oldh (i32-vec-ref dbuf ho))
+                  (pt (i32-vec-ref dbuf (fx+ n 273))) (po (fx+ (fx+ n 274) (fxshl pt 1)))
+                  ((b1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set dbuf v nd2) po v)
+                                                (fx+ po 1) oldh) ho pt) (fx+ n 273) (fx+ pt 1))))
+             (if (fx>= oldh 0)
+               (dial-uni-drain off tw n du2 slot (fx+ ei 2) hi b1)
+               (let* ((bw (fxshr b 4)) (bmo (fx+ (fx+ n 256) bw))
+                      (nbm (fxor (i32-vec-ref b1 bmo) (fxshl 1 (fxand b 15))))
+                      (nsum (fxor (i32-vec-ref b1 (fx+ n 272)) (fxshl 1 bw))))
+                 (dial-uni-drain off tw n du2 slot (fx+ ei 2) hi (i32-vec-set (i32-vec-set b1 bmo nbm) (fx+ n 272) nsum))))))))
+      ((fx< slot 0) dbuf)
+      (t
+       (let* ((po (fx+ (fx+ n 274) (fxshl slot 1)))
+              (u (i32-vec-ref dbuf po)) (nxt (i32-vec-ref dbuf (fx+ po 1))))
+         (if (not (fx= (i32-vec-ref dbuf u) du2))
+           (dial-uni-drain off tw n du2 nxt 0 0 dbuf)
+           (dial-uni-drain off tw n du2 nxt
+             (fxshl (i32-vec-ref off u) 1) (fxshl (i32-vec-ref off (fx+ u 1)) 1)
+             (i32-vec-set dbuf u (fxor du2 1))))))))
+
+  ;; Bucket-draining unidirectional Dial SSSP over packed interleaved CSR (off, tw).
+  (def- dial-uni-loop ((off &i32-vec) (tw &i32-vec) (n i64) (cur-d i64) (dbuf !i32-vec)) -> !i32-vec
+    (let ((sum (i32-vec-ref dbuf (fx+ n 272))))
+      (if (fx= sum 0) dbuf
+        (let* ((cd (if (fx< (i32-vec-ref dbuf (fx+ n (fxand cur-d 255))) 0)
+                     (fx+ cur-d (uni-next-delta dbuf (fx+ n 256) cur-d sum)) cur-d))
+               (b (fxand cd 255)) (ho (fx+ n b)) (slot (i32-vec-ref dbuf ho))
+               (bw (fxshr b 4)) (bmo (fx+ (fx+ n 256) bw))
+               (nw (fxand (i32-vec-ref dbuf bmo) (fxxor 65535 (fxshl 1 (fxand b 15)))))
+               ((b1 !i32-vec) (i32-vec-set (i32-vec-set dbuf ho -1) bmo nw))
+               ((b2 !i32-vec) (if (fx= nw 0) (i32-vec-set b1 (fx+ n 272) (fxand sum (fxxor 65535 (fxshl 1 bw)))) b1))
+               ((b3 !i32-vec) (dial-uni-drain off tw n (fxshl cd 1) slot 0 0 b2)))
+          (dial-uni-loop off tw n cd b3)))))
+
+  ;; Runs one unidirectional bucket-draining Dial SSSP from src, leaving dist[v] = dbuf[v] >> 1 (536870911 if unreachable).
+  (def- dial-uni-run ((off &i32-vec) (tw &i32-vec) (n i64) (src i64) (dbuf !i32-vec)) -> !i32-vec
+    (let* (((b0 !i32-vec) (fill-i32-val dbuf 0 n 1073741822))
+           ((b1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set b0 src 0) n 0)
+                                         (fx+ n 256) 1) (fx+ n 272) 1) (fx+ n 273) 1))
+           ((b2 !i32-vec) (i32-vec-set (i32-vec-set b1 (fx+ n 274) src) (fx+ n 275) -1)))
+      (dial-uni-loop off tw n 0 b2)))
+
+  ;; Copies one SSSP result dbuf[0..n)>>1 into lm[8*v + slot], clearing lm[8*n] to 0 if any vertex is unreachable.
+  (def- store-lm-col ((dbuf &i32-vec) (lm !i32-vec) (slot i64) (v i64) (n i64)) -> !i32-vec
+    (if (fx>= v n) lm
+      (let* ((d (fxshr (i32-vec-ref dbuf v) 1))
+             ((lm1 !i32-vec) (i32-vec-set lm (fx+ (fxshl v 3) slot) d)))
+        (store-lm-col dbuf (if (fx>= d 536870911) (i32-vec-set lm1 (fxshl n 3) 0) lm1) slot (fx+ v 1) n))))
+
+  ;; Updates min_d[v] = min(min_d[v], d_cur[v]), recording the farthest vertex at mind[n] and returning mind.
+  (def- update-mind-far ((dbuf &i32-vec) (mind !i32-vec) (v i64) (n i64)
+                         (best-d i64) (best-u i64) (unreach-u i64)) -> !i32-vec
+    (if (fx>= v n)
+      (i32-vec-set mind n (if (fx>= best-u 0) best-u (if (fx>= unreach-u 0) unreach-u 0)))
+      (let* ((d (fxshr (i32-vec-ref dbuf v) 1))
+             (old (i32-vec-ref mind v))
+             (nd (if (fx< d old) d old))
+             ((m1 !i32-vec) (if (fx< d old) (i32-vec-set mind v nd) mind)))
+        (cond
+          ((fx>= nd 536870911)
+           (update-mind-far dbuf m1 (fx+ v 1) n best-d best-u (if (fx< unreach-u 0) v unreach-u)))
+          ((fx> nd best-d)
+           (update-mind-far dbuf m1 (fx+ v 1) n nd v unreach-u))
+          (t (update-mind-far dbuf m1 (fx+ v 1) n best-d best-u unreach-u))))))
+
+  ;; Iterative builder computing k = 4 farthest-point landmarks (both forward d(L, v) and backward d(v, L)).
+  (def- build-alt-loop ((foff &i32-vec) (ftw &i32-vec) (roff &i32-vec) (rtw &i32-vec)
+                        (n i64) (k i64) (lm-node i64)
+                        (dbuf !i32-vec) (mind !i32-vec) (lm !i32-vec)) -> i32-vec
+    (if (fx>= k 4) lm
+      (let* (((d1 !i32-vec) (dial-uni-run foff ftw n lm-node dbuf))
+             ((lm1 !i32-vec) (store-lm-col d1 lm (fxshl k 1) 0 n))
+             ((m1 !i32-vec) (if (fx< k 3) (update-mind-far d1 mind 0 n -1 -1 -1) mind))
+             (nxt-lm (if (fx< k 3) (i32-vec-ref m1 n) 0))
+             ((d2 !i32-vec) (dial-uni-run roff rtw n lm-node d1))
+             ((lm2 !i32-vec) (store-lm-col d2 lm1 (fx+ (fxshl k 1) 1) 0 n)))
+        (build-alt-loop foff ftw roff rtw n (fx+ k 1) nxt-lm d2 m1 lm2))))
+
+  ;; Builds cache-packed 4-landmark ALT distance table (8*n + 1 i32s: [df0,db0,...,df3,db3] per node, lm[8*n]=1 iff all reachable).
+  (def build-alt-landmarks ((foff &i32-vec) (ftw &i32-vec) (roff &i32-vec) (rtw &i32-vec)
+                            (n i64) (m i64)) -> i32-vec
+    (let* ((p0 (fx+ n 274))
+           (need (i64-max (fx+ p0 n) (fx+ p0 (fxshl (fx+ m 4) 1))))
+           ((b0 !i32-vec) (i32-vec-make need 0))
+           ((b1 !i32-vec) (bfs-far-loop foff ftw p0 0 1 0 (i32-vec-set (i32-vec-set b0 0 1) p0 0)))
+           (l0 (i32-vec-ref b1 (fx- p0 1)))
+           ((b2 !i32-vec) (fill-i32-neg1 (fill-i32-val b1 (fx+ n 256) (fx+ n 272) 0) n (fx+ n 256)))
+           ((mind !i32-vec) (i32-vec-make (fx+ n 1) 536870911))
+           ((lm0 !i32-vec) (i32-vec-set (i32-vec-make (fx+ (fxshl n 3) 1) 536870911) (fxshl n 3) 1)))
+      (build-alt-loop foff ftw roff rtw n 0 l0 b2 mind lm0)))
+
+  ;; Unrolled branchless 4-landmark ALT potential for connected graphs (1 32B cache line, zero INF/reach checks).
+  (def alt-pot-fast ((lm &i32-vec) (ws &i32-vec) (o i64) (q0 i64)) -> i64
+    (let* ((f0 (i32-vec-ref lm o)) (b0 (i32-vec-ref lm (fx+ o 1)))
+           (f1 (i32-vec-ref lm (fx+ o 2))) (b1 (i32-vec-ref lm (fx+ o 3)))
+           (f2 (i32-vec-ref lm (fx+ o 4))) (b2 (i32-vec-ref lm (fx+ o 5)))
+           (f3 (i32-vec-ref lm (fx+ o 6))) (b3 (i32-vec-ref lm (fx+ o 7)))
+           (t0 (i64-max (fx- (i32-vec-ref ws q0) f0) (fx- b0 (i32-vec-ref ws (fx+ q0 1)))))
+           (s0 (i64-max (fx- f0 (i32-vec-ref ws (fx+ q0 2))) (fx- (i32-vec-ref ws (fx+ q0 3)) b0)))
+           (t1 (i64-max (fx- (i32-vec-ref ws (fx+ q0 4)) f1) (fx- b1 (i32-vec-ref ws (fx+ q0 5)))))
+           (s1 (i64-max (fx- f1 (i32-vec-ref ws (fx+ q0 6))) (fx- (i32-vec-ref ws (fx+ q0 7)) b1)))
+           (t2 (i64-max (fx- (i32-vec-ref ws (fx+ q0 8)) f2) (fx- b2 (i32-vec-ref ws (fx+ q0 9)))))
+           (s2 (i64-max (fx- f2 (i32-vec-ref ws (fx+ q0 10))) (fx- (i32-vec-ref ws (fx+ q0 11)) b2)))
+           (t3 (i64-max (fx- (i32-vec-ref ws (fx+ q0 12)) f3) (fx- b3 (i32-vec-ref ws (fx+ q0 13)))))
+           (s3 (i64-max (fx- f3 (i32-vec-ref ws (fx+ q0 14))) (fx- (i32-vec-ref ws (fx+ q0 15)) b3)))
+           (pt (i64-max 0 (i64-max (i64-max t0 t1) (i64-max t2 t3))))
+           (ps (i64-max 0 (i64-max (i64-max s0 s1) (i64-max s2 s3)))))
+      (fxshr (fx- pt ps) 1)))
+
+  ;; Fallback 4-landmark ALT potential for disconnected directed graphs; returns -1073741824 when v is provably pruned.
+  (def alt-pot-step ((lm &i32-vec) (ws &i32-vec) (o i64) (q0 i64) (k i64) (pt i64) (ps i64)) -> i64
+    (if (fx>= k 4)
+      (fxshr (fx- pt ps) 1)
+      (let* ((fv (i32-vec-ref lm o)) (bv (i32-vec-ref lm (fx+ o 1)))
+             (lt (i32-vec-ref ws q0)) (tl (i32-vec-ref ws (fx+ q0 1)))
+             (ls (i32-vec-ref ws (fx+ q0 2))) (sl (i32-vec-ref ws (fx+ q0 3))))
+        (if (or (and (fx>= fv 536870911) (fx>= ls 0))
+                (and (fx>= bv 536870911) (fx>= tl 0)))
+          -1073741824
+          (let* ((pt1 (if (and (fx>= lt 0) (fx< fv 536870911)) (i64-max pt (fx- lt fv)) pt))
+                 (pt2 (if (and (fx>= tl 0) (fx< bv 536870911)) (i64-max pt1 (fx- bv tl)) pt1))
+                 (ps1 (if (and (fx>= ls 0) (fx< fv 536870911)) (i64-max ps (fx- fv ls)) ps))
+                 (ps2 (if (and (fx>= sl 0) (fx< bv 536870911)) (i64-max ps1 (fx- sl bv)) ps1)))
+            (alt-pot-step lm ws (fx+ o 2) (fx+ q0 4) (fx+ k 1) pt2 ps2))))))
+
+  ;; Seeds query (s, t) 4-landmark bounds into ws[ms+16..ms+32), setting ws[ms+4]=3 if landmarks prove s cannot reach t.
+  (def alt-seed-st ((lm &i32-vec) (ws !i32-vec) (ms i64) (s i64) (t-node i64) (k i64)) -> !i32-vec
+    (if (fx>= k 4) ws
+      (let* ((so (fx+ (fxshl s 3) (fxshl k 1))) (to (fx+ (fxshl t-node 3) (fxshl k 1)))
+             (ls0 (i32-vec-ref lm so)) (sl0 (i32-vec-ref lm (fx+ so 1)))
+             (lt0 (i32-vec-ref lm to)) (tl0 (i32-vec-ref lm (fx+ to 1)))
+             (lt (if (fx< lt0 536870911) lt0 -1)) (tl (if (fx< tl0 536870911) tl0 -1))
+             (ls (if (fx< ls0 536870911) ls0 -1)) (sl (if (fx< sl0 536870911) sl0 -1))
+             (q0 (fx+ (fx+ ms 16) (fxshl k 2))))
+        (if (or (and (fx>= tl 0) (fx< sl 0)) (and (fx>= ls 0) (fx< lt 0)))
+          (i32-vec-set ws (fx+ ms 4) 3)
+          (alt-seed-st lm
+            (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ws q0 lt) (fx+ q0 1) tl) (fx+ q0 2) ls) (fx+ q0 3) sl)
+            ms s t-node (fx+ k 1))))))
+
+  ;; Counts vertices along forward (side=1) or backward (side=3) parent chain packed in ws[4*cur + side] low 18 bits.
+  (def dial-chain-len ((buf &i32-vec) (side i64) (cur i64) (steps i64) (max-n i64)) -> i64
+    (let ((par (fx- (fxand (i32-vec-ref buf (fx+ (fxshl cur 2) side)) 262143) 1)))
+      (if (or (fx< par 0) (fx>= steps max-n)) (if (fx= side 1) (fx+ steps 1) steps)
+        (dial-chain-len buf side par (fx+ steps 1) max-n))))
+
+  ;; Fills forward half [0..flen-1] from meet-u back to s borrowing packed workspace buf.
+  (def dial-fill-f ((buf &i32-vec) (cur i64) (idx i64) (nodes !i32-vec)) -> !i32-vec
+    (let* (((n1 !i32-vec) (i32-vec-set nodes idx cur))
+           (par (fx- (fxand (i32-vec-ref buf (fx+ (fxshl cur 2) 1)) 262143) 1)))
+      (if (or (fx< par 0) (fx<= idx 0)) n1 (dial-fill-f buf par (fx- idx 1) n1))))
+
+  ;; Fills backward half [flen..total-1] from start-b forward to t borrowing packed workspace buf.
+  (def dial-fill-b ((buf &i32-vec) (cur i64) (idx i64) (total i64) (nodes !i32-vec)) -> !i32-vec
+    (if (or (fx< cur 0) (fx>= idx total)) nodes
+      (let ((par (fx- (fxand (i32-vec-ref buf (fx+ (fxshl cur 2) 3)) 262143) 1)))
+        (dial-fill-b buf par (fx+ idx 1) total (i32-vec-set nodes idx cur)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pruned Top-K Core-CH 2-Hop Label Builder (Exact Tree-Parent Unpack Offsets)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff hub h at distance d is matched or beaten by lmark (Lf[u]/Lb[u]) intersected with other label ohd[p..end).
+  (def- clab-pruned? ((ohd &i32-vec) (sw &i32-vec) (mk0 i64) (stamp i64) (d i64) (p i64) (end i64)) -> bool
+    (if (fx>= p end) nil
+      (let* ((x (i32-vec-ref ohd p)) (xo (fx+ mk0 (fxshl x 1))))
+        (if (and (fx= (i32-vec-ref sw (fx+ xo 1)) stamp)
+                 (fx<= (fx+ (i32-vec-ref sw xo) (i32-vec-ref ohd (fx+ p 1))) d))
+          t
+          (clab-pruned? ohd sw mk0 stamp d (fx+ p 2) end)))))
+
+  ;; Single-buffer !i32-vec pwfc-specialized pruned upward CH Dijkstra for one core vertex u (stores [h,d,uoff,par_idx] at sw[res0..]).
+  ;; Fails closed (sw[res0-1] = -1) on heap overflow or work-budget exhaustion (sw[res0-2]) so labels are never corrupted or cubic.
+  (def- clab-dijk ((off &i32-vec) (tw &i32-vec) (ooff &i32-vec) (ohd &i32-vec) (k i64) (fm-add i64)
+                   (stamp i64) (u i64) (du i64) (pidx i64) (ei i64) (hi i64)
+                   (cnt i64) (hsz i64) (sw !i32-vec)) -> !i32-vec
+    (let* ((p0 (fxshl k 1)) (mk0 (fxshl k 2)) (res0 (fx+ (fx* k 6) 2))
+           (h0 (fx+ res0 (fxshl k 2))) (hcap (fxshl k 4)))
+      (cond
+        ((fx< ei hi)
+         (let* ((v (i32-vec-ref tw ei)) (nd (fx+ du (i32-vec-ref tw (fx+ ei 1)))) (vo (fxshl v 1)))
+           (cond
+             ((or (fx>= v k) (and (fx= (i32-vec-ref sw (fx+ vo 1)) stamp) (fx>= nd (i32-vec-ref sw vo))))
+              (clab-dijk off tw ooff ohd k fm-add stamp u du pidx (fx+ ei 2) hi cnt hsz sw))
+             ((fx>= hsz hcap) (i32-vec-set sw (fx- res0 1) -1))
+             (t
+              (let* ((po (fx+ p0 vo))
+                     ((s1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sw vo nd) (fx+ vo 1) stamp)
+                                                   po pidx) (fx+ po 1) (fx+ fm-add ei)))
+                     ((s2 !i32-vec) (i32h-push s1 h0 hsz nd v)))
+                (clab-dijk off tw ooff ohd k fm-add stamp u du pidx (fx+ ei 2) hi cnt (fx+ hsz 1) s2))))))
+        ((fx<= hsz 0) (i32-vec-set sw (fx- res0 1) cnt))
+        (t
+         (let* ((dk (i32-vec-ref sw h0)) (h (i32-vec-ref sw (fx+ h0 1))) (nsz (fx- hsz 1))
+                ((s1 !i32-vec)
+                 (if (fx<= nsz 0) sw
+                   (let* ((lo (fx+ h0 (fxshl nsz 1))) (lk (i32-vec-ref sw lo)) (lv (i32-vec-ref sw (fx+ lo 1))))
+                     (i32h-dn sw h0 0 nsz lk lv))))
+                (ho (fxshl h 1)))
+           (if (fx> dk (i32-vec-ref s1 ho))
+             (clab-dijk off tw ooff ohd k fm-add stamp 0 0 0 0 0 cnt nsz s1)
+             (let* ((os (i32-vec-ref ooff h)) (oe (i32-vec-ref ooff (fx+ h 1)))
+                    (rem1 (fx- (i32-vec-ref s1 (fx- res0 2)) (fx+ 1 (i64-max 0 (fxshr (fx- oe os) 4))))))
+               (cond
+                 ((fx<= rem1 0) (i32-vec-set s1 (fx- res0 1) -1))
+                 ((clab-pruned? ohd s1 mk0 stamp dk os oe)
+                  (clab-dijk off tw ooff ohd k fm-add stamp 0 0 0 0 0 cnt nsz (i32-vec-set s1 (fx- res0 2) rem1)))
+                 (t
+                  (let* ((es (i32-vec-ref off h)) (ee (i32-vec-ref off (fx+ h 1)))
+                         (deg (fxshr (fx- ee es) 1))
+                         (rem2 (fx- rem1 deg)))
+                    (if (or (fx<= rem2 0) (fx> deg 256)) (i32-vec-set s1 (fx- res0 1) -1)
+                      (let* ((mko (fx+ mk0 ho)) (po (fx+ p0 ho)) (ro (fx+ res0 (fxshl cnt 2)))
+                             (hpidx (i32-vec-ref s1 po)) (huoff (i32-vec-ref s1 (fx+ po 1)))
+                             ((s2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set s1 (fx- res0 2) rem2) mko dk)
+                                             (fx+ mko 1) stamp))
+                             ((s3 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set s2 ro h) (fx+ ro 1) dk)
+                                                          (fx+ ro 2) huoff) (fx+ ro 3) hpidx)))
+                        (clab-dijk off tw ooff ohd k fm-add stamp h dk cnt es ee (fx+ cnt 1) nsz s3)))))))))))))
+
+  ;; Grows an !i32-vec doubling capacity when pos + need exceeds len (capped at 4194304 = 16 MB per label vector).
+  (def- grow-i32-if ((buf !i32-vec) (used i64) (need i64)) -> !i32-vec
+    (let ((cap (len buf)))
+      (if (fx<= (fx+ used need) cap) buf
+        (let ((ncap (i64-min 4194304 (i64-max (fxshl cap 1) (fx+ used need)))))
+          (copy-i32-n buf (i32-vec-make ncap 0) 0 used)))))
+
+  ;; Copies cnt [h, d] pairs from sw[res0 + 4*i ..] into dst[dst0 + 2*i ..].
+  (def- copy-res-hd ((sw &i32-vec) (res0 i64) (dst !i32-vec) (dst0 i64) (i i64) (cnt i64)) -> !i32-vec
+    (if (fx>= i cnt) dst
+      (let ((so (fx+ res0 (fxshl i 2))) (do (fx+ dst0 (fxshl i 1))))
+        (copy-res-hd sw res0 (i32-vec-set (i32-vec-set dst do (i32-vec-ref sw so)) (fx+ do 1) (i32-vec-ref sw (fx+ so 1)))
+          dst0 (fx+ i 1) cnt))))
+
+  ;; Copies cnt [uoff, par_idx] pairs from sw[res0 + 4*i + 2 ..] into dst[dst0 + 2*i ..].
+  (def- copy-res-par ((sw &i32-vec) (res0 i64) (dst !i32-vec) (dst0 i64) (i i64) (cnt i64)) -> !i32-vec
+    (if (fx>= i cnt) dst
+      (let ((so (fx+ res0 (fx+ (fxshl i 2) 2))) (do (fx+ dst0 (fxshl i 1))))
+        (copy-res-par sw res0 (i32-vec-set (i32-vec-set dst do (i32-vec-ref sw so)) (fx+ do 1) (i32-vec-ref sw (fx+ so 1)))
+          dst0 (fx+ i 1) cnt))))
+
+  ;; Builds Lf[u] and Lb[u] for u = 0..k-1 in descending rank order, failing closed on overflow or budget exhaustion.
+  (def- build-labels-loop ((foff &i32-vec) (ftw &i32-vec) (roff &i32-vec) (rtw &i32-vec) (fm2 i64) (k i64)
+                           (u i64) (fpos i64) (bpos i64) (sw !i32-vec)
+                           (lfo !i32-vec) (lfh !i32-vec) (lfp !i32-vec)
+                           (lbo !i32-vec) (lbh !i32-vec) (lbp !i32-vec))
+    -> (tuple i32-vec i32-vec i32-vec i32-vec i32-vec i32-vec)
+    (if (fx>= u k)
+      (vec (i32-vec-set lfo k fpos) lfh lfp (i32-vec-set lbo k bpos) lbh lbp)
+      (let* ((p0 (fxshl k 1)) (res0 (fx+ (fx* k 6) 2)) (h0 (fx+ res0 (fxshl k 2)))
+             (uo (fxshl u 1)) (sf (fx+ (fxshl u 1) 1)) (sb (fx+ sf 1))
+             ((sw0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sw uo 0) (fx+ uo 1) sf)
+                                            (fx+ p0 uo) -1) (fx+ (fx+ p0 uo) 1) -1) h0 0) (fx+ h0 1) u))
+             ((sw1 !i32-vec) (clab-dijk foff ftw lbo lbh k 0 sf 0 0 0 0 0 0 1 sw0))
+             (fcnt (i32-vec-ref sw1 (fx- res0 1))) (fn2 (fxshl fcnt 1)))
+        (if (or (fx< fcnt 0) (fx> (fx+ fpos fn2) 4194304) (fx> bpos 4194304))
+          (let ((e (i32-vec-make 0 0))) (vec e e e e e e))
+          (let* (((lfo1 !i32-vec) (i32-vec-set (i32-vec-set lfo u fpos) (fx+ u 1) (fx+ fpos fn2)))
+                 ((lfh1 !i32-vec) (copy-res-hd sw1 res0 (grow-i32-if lfh fpos fn2) fpos 0 fcnt))
+                 ((lfp1 !i32-vec) (copy-res-par sw1 res0 (grow-i32-if lfp fpos fn2) fpos 0 fcnt))
+                 ((sw2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set sw1 uo 0) (fx+ uo 1) sb)
+                                                (fx+ p0 uo) -1) (fx+ (fx+ p0 uo) 1) -1) h0 0) (fx+ h0 1) u))
+                 ((sw3 !i32-vec) (clab-dijk roff rtw lfo1 lfh1 k fm2 sb 0 0 0 0 0 0 1 sw2))
+                 (bcnt (i32-vec-ref sw3 (fx- res0 1))) (bn2 (fxshl bcnt 1)))
+            (if (or (fx< bcnt 0) (fx> (fx+ bpos bn2) 4194304))
+              (let ((e (i32-vec-make 0 0))) (vec e e e e e e))
+              (let* (((lbo1 !i32-vec) (i32-vec-set (i32-vec-set lbo u bpos) (fx+ u 1) (fx+ bpos bn2)))
+                     ((lbh1 !i32-vec) (copy-res-hd sw3 res0 (grow-i32-if lbh bpos bn2) bpos 0 bcnt))
+                     ((lbp1 !i32-vec) (copy-res-par sw3 res0 (grow-i32-if lbp bpos bn2) bpos 0 bcnt)))
+                (build-labels-loop foff ftw roff rtw fm2 k (fx+ u 1) (fx+ fpos fn2) (fx+ bpos bn2)
+                  sw3 lfo1 lfh1 lfp1 lbo1 lbh1 lbp1))))))))
+
+  ;; Builds Pruned Top-K Core-CH 2-hop labels #(lf-off lf-hd lf-par lb-off lb-hd lb-par) under an explicit work budget.
+  (def build-ch-labels ((foff &i32-vec) (ftw &i32-vec) (roff &i32-vec) (rtw &i32-vec)
+                        (fm2 i64) (k i64) (max-work i64))
+    -> (tuple i32-vec i32-vec i32-vec i32-vec i32-vec i32-vec)
+    (let ((core-edges (fxshr (fx+ (i32-vec-ref foff k) (i32-vec-ref roff k)) 1)))
+      (if (fx> core-edges (fx* k 48))
+        (let ((e (i32-vec-make 0 0))) (vec e e e e e e))
+        (let* ((res0 (fx+ (fx* k 6) 2))
+               (sw-len (fx+ (fx+ (fx* k 10) 4) (fxshl (fxshl k 4) 1)))
+               (icap (i64-min 4194304 (i64-max 4096 (fx* k 192))))
+               (budget (i64-min 250000000 (i64-max 100000 max-work)))
+               ((sw0 !i32-vec) (i32-vec-set (i32-vec-make sw-len 0) (fx- res0 2) budget)))
+          (build-labels-loop foff ftw roff rtw fm2 k 0 0 0 sw0
+            (i32-vec-make (fx+ k 1) 0) (i32-vec-make icap 0) (i32-vec-make icap 0)
+            (i32-vec-make (fx+ k 1) 0) (i32-vec-make icap 0) (i32-vec-make icap 0)))))))
