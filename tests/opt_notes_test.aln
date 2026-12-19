@@ -44,6 +44,29 @@
 (def- on-file-exists ((p str)) -> bool !exec
   (fx= (nth 0 (sys-exec (list "test" "-e" p) "")) 0))
 
+;; Return `./build/alien-opt` when built, or materialize an executable POSIX pass-through optimizer stub in `td`
+;; so standalone runs in partial-build worktrees (without `make tools`) still exercise `--opt` and `--opt-bin` guards.
+(def- on-resolve-opt-bin ((td str)) -> str (!io !fs !exec)
+  (if (on-file-exists "./build/alien-opt")
+    "./build/alien-opt"
+    (let ((stub (cat td "/stub_alien_opt")))
+      (if (not (on-file-exists stub))
+        (progn
+          (write-file stub
+            (cat "#!/bin/sh\nset -eu\nin_p=\"\"\nout_p=\"\"\n"
+                 "while [ \"$#\" -gt 0 ]; do\n"
+                 "  case \"$1\" in\n"
+                 "    --file) in_p=\"$2\"; shift 2 ;;\n"
+                 "    --out) out_p=\"$2\"; shift 2 ;;\n"
+                 "    --laws) shift 2 ;;\n"
+                 "    *) shift 1 ;;\n"
+                 "  esac\n"
+                 "done\n"
+                 "cp -- \"$in_p\" \"$out_p\"\n"))
+          (on-assert (fx= (nth 0 (on-exec (list "chmod" "+x" stub))) 0) "chmod +x stub_alien_opt"))
+        nil)
+      stub)))
+
 ;; Look up string key `k` inside decoded sjson object `m`.
 (def- on-obj-get ((m any) (k str)) -> any
   (cond
@@ -384,11 +407,13 @@
          (bin-mc2 (cat td "/mc_b2"))
          (alien-cp (cat td "/alien_copy"))
          (opt-cp  (cat td "/opt_copy"))
+         (opt-src (on-resolve-opt-bin td))
          (bar-code "(def |a,b| ((x i64)) -> i64 (fx+ x 1))\n(def |Mixed| ((x i64)) -> i64 (fx+ x 2))\n(def main () -> i64 (fx+ (|a,b| 10) (|Mixed| 20)))\n")
          (pwf-code "(def- side-eff ((x i64)) -> i64 !io (progn (print (str x)) x))\n;; @opt-hot\n(def hot-k ((v !i64-vec) (n i64)) -> !i64-vec !io\n  (let* (((v1 !i64-vec) (i64-vec-set v 0 11)) (_ (side-eff n)) ((v2 !i64-vec) (i64-vec-set v1 1 22))) v2))\n(def main () -> i64 !io (let (((v !i64-vec) (hot-k (i64-vec-make 4 0) 7))) (i64-vec-ref v 1)))\n"))
     (write-file src-bar bar-code)
     (write-file src-pwf pwf-code)
-    (on-sh (cat "mkdir -p -m 700 '" mc-dir "' && cp ./build/alien '" alien-cp "' && cp ./build/alien-opt '" opt-cp "'"))
+    (on-assert (fx= (nth 0 (on-sh (cat "mkdir -p -m 700 '" mc-dir "' && cp ./build/alien '" alien-cp "' && cp '" opt-src "' '" opt-cp "'"))) 0)
+      "suite 7 tool copies succeeded")
     (let* ((r-b1 (on-exec (list "./build/alien" "--file" src-bar "-O2" "--check-only" "--opt-notes" "--json" "--opt-notes-fn" "|a,b|" "--opt-notes-fn" "|Mixed|")))
            (r-b2 (on-exec (list "./build/alien" "--file" src-bar "-O2" "--check-only" "--opt-notes-fn" "|unterm")))
            ;; Warm --mod-cache Layer-3 artifact: assert notes-off warm HIT first, then verify --fail-on-opt-fallback NEVER bypasses!
@@ -410,7 +435,7 @@
       (on-assert (and (fx= (nth 0 r-tc1) 1) (on-contains (nth 2 r-tc1) "aliases consumed input")) "self-exe alien_copy rejected by alias guard")
       (on-assert (on-cmp "./build/alien" alien-cp) "self-exe alien_copy left byte-unchanged")
       (on-assert (and (fx= (nth 0 r-tc2) 1) (on-contains (nth 2 r-tc2) "aliases consumed input")) "--opt-bin copy rejected by alias guard")
-      (on-assert (on-cmp "./build/alien-opt" opt-cp) "--opt-bin copy left byte-unchanged")
+      (on-assert (on-cmp opt-src opt-cp) "--opt-bin copy left byte-unchanged")
       (on-assert (on-contains (nth 1 r-hlp) "--opt-notes") "--help documents --opt-notes")
       (on-assert (on-contains (nth 1 r-hlp) "--fail-on-opt-fallback") "--help documents --fail-on-opt-fallback")
       (print "[PASS] 7. bar-quoted selectors, warm --mod-cache isolation, non-vacuous self-exe & --opt-bin alias guards, --help")
@@ -487,10 +512,13 @@
     (write-file p-gate "(def- side-eff ((x i64)) -> i64 !io (progn (print (str x)) x))\n;; @opt-hot\n(def hot-k ((v !i64-vec) (n i64)) -> !i64-vec !io\n  (let* (((v1 !i64-vec) (i64-vec-set v 0 11)) (_ (side-eff n)) ((v2 !i64-vec) (i64-vec-set v1 1 22))) v2))\n(def main () -> i64 !io (let (((v !i64-vec) (hot-k (i64-vec-make 4 0) 7))) (i64-vec-ref v 1)))\n")
     (on-sh (cat "chmod +x '" p-fopt "' && mkdir -p '" p-ali "' '" p-fr "/build' '" p-fr "/src' && ln -s \"$PWD/build/alien-compiler\" '" p-fr "/build/alien-compiler' && cc -c '" p-spc "' -o '" p-spo "'"))
     (write-file p-rt ";; KEEP-RT\n")
-    (let* ((r-pwf (on-exec (list "./build/alien" "--file" p-pwf "-O2" "--check-only" "--opt-notes" "--opt-notes-fn" "foo__pwf" "--json")))
+    (let* ((opt-src (on-resolve-opt-bin td))
+           (r-pwf (on-exec (list "./build/alien" "--file" p-pwf "-O2" "--check-only" "--opt-notes" "--opt-notes-fn" "foo__pwf" "--json")))
            (r-lam (on-exec (list "./build/alien" "--file" p-lam "-O2" "--check-only" "--opt-notes" "--opt-notes-fn" "foo_bar" "--json")))
            (r-mac (on-exec (list "./build/alien" "--lib-dir" "lib" "--file" p-mac "-O2" "--no-shake" "--check-only" "--opt-notes" "--json")))
-           (r-opt (on-exec (list "./build/alien" "--lib-dir" "lib" "--file" p-opt "-O2" "--opt" "--check-only" "--opt-notes" "--json")))
+           (r-opt (on-exec (if (equal opt-src "./build/alien-opt")
+                             (list "./build/alien" "--lib-dir" "lib" "--file" p-opt "-O2" "--opt" "--check-only" "--opt-notes" "--json")
+                             (list "./build/alien" "--lib-dir" "lib" "--file" p-opt "-O2" "--opt" "--opt-bin" opt-src "--check-only" "--opt-notes" "--json"))))
            (r-fop (on-exec (list "./build/alien" "--file" p-sp "-O2" "--opt" "--opt-bin" p-fopt "--check-only" "--opt-notes-out" p-fopt)))
            (r-ali (on-exec (list "/bin/sh" "-c" (cat "cd '" p-ali "' && \"$1\" --file '" p-gate "' -O2 --out-obj ./col.o --opt-notes-out col.o --fail-on-opt-fallback") "_" (cat (sys-getcwd) "/build/alien"))))
            (r-cr  (on-exec (list "./build/alien" "--aln-manifest" p-crm "-O2" "--out-obj" (cat td "/cr.o") "--opt-notes-out" p-cr2)))
