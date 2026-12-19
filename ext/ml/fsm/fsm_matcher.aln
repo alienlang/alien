@@ -203,7 +203,7 @@
          (cond
            ((fx< mcap req) (L/ERR_BUFFER))
            ((or (fx> req (L/MAX_MATCHER_BYTES)) (fx> vtot (L/MAX_ARENA_OFF))
-                (fx> vtbytes (L/MAX_DENSE_POOL_BYTES))) (L/ERR_LIMIT))
+                (fx> vtbytes (L/MAX_DENSE_POOL_BYTES)) (fx> gcap (L/MAX_ARENA_OFF))) (L/ERR_LIMIT))
            ((or (L/ranges-overlap? m req vmem vtot)
                 (L/ranges-overlap? m req gmem gcap)) (L/ERR_INVALID))
            (t
@@ -1286,7 +1286,7 @@
   ;;   2052..3075: dfs_node[256]
   ;;   3076..3331: dfs_phase[256]
   ;;   3332..4355: tree_prev_g[256]
-  ;;   4352..4447: tree_ctx (cached hot pointers & scalars)
+  ;;   4416..4579: tree_ctx (cached hot pointers & scalars)
   ;; ---------------------------------------------------------------------------
   ;; Compact 8-byte fill of i32 array dst[0..cnt) with -1 (zero vzeroupper / CPUID overhead for <= 257 nodes!).
   (def- fill-head-neg1-loop ((dst i64) (off i64) (end8 i64)) -> i64 !ffi
