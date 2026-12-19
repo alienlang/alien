@@ -1,0 +1,302 @@
+#!/usr/bin/env alien-run
+;;; bench/swiss_map_bench.aln -- Reproducible SwissTable benchmark driver (zero external deps).
+;;; Compares lib/swiss_map.aln (SIMD16) against its scalar byte-by-byte oracle (SW-ref), an
+;;; open-addressed linear-probing !i64-vec baseline (LP-i64v, 50% load, 1-cache-line slots),
+;;; and Alien's builtin affine HAMT (!map) on two 1.2M-op workloads (100K ins + 500K lkp +
+;;; 50K del + 50K reins + 500K lkp): wide random 61-bit signed keys and dense zero-centered keys.
+;;; Usage:
+;;;   taskset -c 18 ./build/alien-run -O2 --lib-dir lib bench/swiss_map_bench.aln [--reps 9]
+(import swiss_map :as sm)
+(import bench :as bench)
+
+;; Compute deterministic wide 61-bit signed key for ordinal index i (inline, 1 imul, full 61-bit span).
+(def- wide-key ((i i64)) -> i64
+  (fx* (fx+ i 1) 704602925438635313))
+
+;; Compute deterministic dense zero-centered signed key for ordinal index i (includes 0 and -1).
+(def- zero-key ((i i64)) -> i64
+  (fx- i 75000))
+
+;; Map ordinal i to either wide-61bit or zero-centered key depending on mode flag wide?.
+(def- gen-key ((wide? bool) (i i64)) -> i64
+  (if wide? (wide-key i) (zero-key i)))
+
+;; ============================================================================
+;; 1. Fair Open-Addressed Linear-Probing !i64-vec Baseline (LP-i64v, 50% load)
+;;    Layout: [0]=cap, [1]=mask, [2]=len, [3]=used; slot s at 4 + 3*s:
+;;            [+0]=state (0=empty, 1=full, 2=deleted), [+1]=key, [+2]=val.
+;; ============================================================================
+
+;; Compute 1-cache-line slot offset 4 + 3*s without multiplication.
+(def- lp-idx ((s i64)) -> i64
+  (fx+ 4 (fx+ s (fxshl s 1))))
+
+;; Allocate an empty linear-probing !i64-vec table of power-of-two capacity cap.
+(def- lp-alloc ((cap i64)) -> !i64-vec
+  (let* (((v0 !i64-vec) (i64-vec-make (fx+ 4 (fx+ cap (fxshl cap 1))) 0))
+         ((v1 !i64-vec) (i64-vec-set v0 0 cap)))
+    (i64-vec-set v1 1 (fx- cap 1))))
+
+;; Linear-probing lookup helper scanning from slot s mod (mask + 1).
+(def- lp-get-loop ((v &i64-vec) (mask i64) (s i64) (k i64) (defv i64)) -> i64
+  (let* ((idx (lp-idx s))
+         (st (i64-vec-ref v idx)))
+    (cond
+      ((fx= st 0) defv)
+      ((and (fx= st 1) (fx= (i64-vec-ref v (fx+ idx 1)) k)) (i64-vec-ref v (fx+ idx 2)))
+      (t (lp-get-loop v mask (fxand (fx+ s 1) mask) k defv)))))
+
+;; Linear-probing get-or using the exact same swiss-hash permutation as SwissMapI64.
+(def- lp-get-or ((v &i64-vec) (k i64) (defv i64)) -> i64
+  (let ((mask (i64-vec-ref v 1)))
+    (lp-get-loop v mask (fxand (sm/swiss-hash k) mask) k defv)))
+
+;; Insert (k, val) into a fresh rehashed LP-i64v destination known to have no tombstones or duplicates.
+(def- lp-reins-loop ((dst !i64-vec) (mask i64) (s i64) (k i64) (val i64)) -> !i64-vec
+  (let ((idx (lp-idx s)))
+    (if (fx= (i64-vec-ref dst idx) 0)
+      (i64-vec-set (i64-vec-set (i64-vec-set dst idx 1) (fx+ idx 1) k) (fx+ idx 2) val)
+      (lp-reins-loop dst mask (fxand (fx+ s 1) mask) k val))))
+
+;; Copy all live entries from old LP-i64v slots [i..ocap) into fresh dst.
+(def- lp-copy-loop ((old &i64-vec) (dst !i64-vec) (i i64) (ocap i64) (nmask i64)) -> !i64-vec
+  (if (fx>= i ocap)
+    dst
+    (let ((idx (lp-idx i)))
+      (if (fx= (i64-vec-ref old idx) 1)
+        (let* ((k (i64-vec-ref old (fx+ idx 1)))
+               (val (i64-vec-ref old (fx+ idx 2)))
+               ((d1 !i64-vec) (lp-reins-loop dst nmask (fxand (sm/swiss-hash k) nmask) k val)))
+          (lp-copy-loop old d1 (fx+ i 1) ocap nmask))
+        (lp-copy-loop old dst (fx+ i 1) ocap nmask)))))
+
+;; Rehash LP-i64v table to ncap (compact in place on tombstones or double when len*4 >= cap).
+(def- lp-rehash ((old !i64-vec)) -> !i64-vec
+  (let* ((ocap (i64-vec-ref old 0))
+         (nlen (i64-vec-ref old 2))
+         (ncap (if (fx< (fxshl nlen 2) ocap) ocap (fxshl ocap 1)))
+         (nmask (fx- ncap 1))
+         ((d0 !i64-vec) (lp-alloc ncap))
+         ((d1 !i64-vec) (i64-vec-set (i64-vec-set d0 2 nlen) 3 nlen)))
+    (lp-copy-loop old d1 0 ocap nmask)))
+
+;; Linear-probing insert scan remembering first tombstone index fd (-1 if none seen).
+(def- lp-put-loop ((v !i64-vec) (mask i64) (s i64) (fd i64) (k i64) (val i64)) -> !i64-vec
+  (let* ((idx (lp-idx s))
+         (st (i64-vec-ref v idx)))
+    (cond
+      ((fx= st 0)
+       (let* ((use-d (fx>= fd 0))
+              (tidx (if use-d fd idx))
+              (nlen (fx+ (i64-vec-ref v 2) 1))
+              (nused (if use-d (i64-vec-ref v 3) (fx+ (i64-vec-ref v 3) 1)))
+              ((v1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set v tidx 1) (fx+ tidx 1) k) (fx+ tidx 2) val)))
+         (i64-vec-set (i64-vec-set v1 2 nlen) 3 nused)))
+      ((and (fx= st 1) (fx= (i64-vec-ref v (fx+ idx 1)) k))
+       (i64-vec-set v (fx+ idx 2) val))
+      (t
+       (lp-put-loop v mask (fxand (fx+ s 1) mask) (if (and (fx< fd 0) (fx= st 2)) idx fd) k val)))))
+
+;; Insert or update (k -> val) in LP-i64v, rehashing when used >= cap / 2.
+(def- lp-put! ((v !i64-vec) (k i64) (val i64)) -> !i64-vec
+  (let* ((cap (i64-vec-ref v 0))
+         (used (i64-vec-ref v 3))
+         ((v1 !i64-vec) (if (fx>= (fxshl used 1) cap) (lp-rehash v) v))
+         (mask (i64-vec-ref v1 1)))
+    (lp-put-loop v1 mask (fxand (sm/swiss-hash k) mask) -1 k val)))
+
+;; Linear-probing delete helper marking matching slot as tombstone (state = 2).
+(def- lp-del-loop ((v !i64-vec) (mask i64) (s i64) (k i64)) -> !i64-vec
+  (let* ((idx (lp-idx s))
+         (st (i64-vec-ref v idx)))
+    (cond
+      ((fx= st 0) v)
+      ((and (fx= st 1) (fx= (i64-vec-ref v (fx+ idx 1)) k))
+       (let ((nlen (fx- (i64-vec-ref v 2) 1)))
+         (i64-vec-set (i64-vec-set v idx 2) 2 nlen)))
+      (t (lp-del-loop v mask (fxand (fx+ s 1) mask) k)))))
+
+;; Delete key k from LP-i64v table in place.
+(def- lp-del! ((v !i64-vec) (k i64)) -> !i64-vec
+  (let ((mask (i64-vec-ref v 1)))
+    (lp-del-loop v mask (fxand (sm/swiss-hash k) mask) k)))
+
+;; ============================================================================
+;; 2. Matched 1.2M-Op Workload Loops Across All 4 Engines
+;; ============================================================================
+
+;; Insert ordinal range [i..hi) into SwissMapI64 with deterministic derived values.
+(def- sw-ins-loop ((m sm/SwissMapI64) (wide? bool) (i i64) (hi i64) (tag i64)) -> sm/SwissMapI64
+  (if (fx>= i hi)
+    m
+    (let ((k (gen-key wide? i)))
+      (sw-ins-loop (sm/put! m k (fxxor (fx+ k tag) i)) wide? (fx+ i 1) hi tag))))
+
+;; Lookup n keys spanning [0..span) via SIMD16 sm/get-or, accumulating checksum.
+(def- sw-lkp-loop ((m &sm/SwissMapI64) (wide? bool) (i i64) (n i64) (cur i64) (span i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((v (sm/get-or m (gen-key wide? cur) -7))
+           (nxt (fx+ cur 1)))
+      (sw-lkp-loop m wide? (fx+ i 1) n (if (fx>= nxt span) 0 nxt) span (fx+ acc v)))))
+
+;; Lookup n keys spanning [0..span) via scalar oracle sm/get-or-ref, accumulating identical checksum.
+(def- sw-ref-lkp-loop ((m &sm/SwissMapI64) (wide? bool) (i i64) (n i64) (cur i64) (span i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((v (sm/get-or-ref m (gen-key wide? cur) -7))
+           (nxt (fx+ cur 1)))
+      (sw-ref-lkp-loop m wide? (fx+ i 1) n (if (fx>= nxt span) 0 nxt) span (fx+ acc v)))))
+
+;; Delete ordinal range [i..hi) from SwissMapI64.
+(def- sw-del-loop ((m sm/SwissMapI64) (wide? bool) (i i64) (hi i64)) -> sm/SwissMapI64
+  (if (fx>= i hi) m (sw-del-loop (sm/del! m (gen-key wide? i)) wide? (fx+ i 1) hi)))
+
+;; Execute one full 1.2M-op SwissMapI64 SIMD16 pass returning deterministic checksum.
+(def- run-simd16 ((wide? bool)) -> i64
+  (let* (((m1 sm/SwissMapI64) (sw-ins-loop (sm/new) wide? 0 100000 17))
+         (c1 (sw-lkp-loop m1 wide? 0 500000 0 150000 0))
+         ((m2 sm/SwissMapI64) (sw-del-loop m1 wide? 0 50000))
+         ((m3 sm/SwissMapI64) (sw-ins-loop m2 wide? 100000 150000 91))
+         (c2 (sw-lkp-loop m3 wide? 0 500000 0 180000 c1)))
+    (fx+ c2 (sm/sm-len m3))))
+
+;; Execute one full 1.2M-op SW-ref scalar-oracle lookup pass returning identical checksum.
+(def- run-sw-ref ((wide? bool)) -> i64
+  (let* (((m1 sm/SwissMapI64) (sw-ins-loop (sm/new) wide? 0 100000 17))
+         (c1 (sw-ref-lkp-loop m1 wide? 0 500000 0 150000 0))
+         ((m2 sm/SwissMapI64) (sw-del-loop m1 wide? 0 50000))
+         ((m3 sm/SwissMapI64) (sw-ins-loop m2 wide? 100000 150000 91))
+         (c2 (sw-ref-lkp-loop m3 wide? 0 500000 0 180000 c1)))
+    (fx+ c2 (sm/sm-len m3))))
+
+;; Insert ordinal range [i..hi) into LP-i64v with identical derived values.
+(def- lp-ins-loop ((v !i64-vec) (wide? bool) (i i64) (hi i64) (tag i64)) -> !i64-vec
+  (if (fx>= i hi)
+    v
+    (let ((k (gen-key wide? i)))
+      (lp-ins-loop (lp-put! v k (fxxor (fx+ k tag) i)) wide? (fx+ i 1) hi tag))))
+
+;; Lookup n keys spanning [0..span) in LP-i64v accumulating identical checksum.
+(def- lp-lkp-loop ((v &i64-vec) (wide? bool) (i i64) (n i64) (cur i64) (span i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((val (lp-get-or v (gen-key wide? cur) -7))
+           (nxt (fx+ cur 1)))
+      (lp-lkp-loop v wide? (fx+ i 1) n (if (fx>= nxt span) 0 nxt) span (fx+ acc val)))))
+
+;; Delete ordinal range [i..hi) from LP-i64v.
+(def- lp-del-keys-loop ((v !i64-vec) (wide? bool) (i i64) (hi i64)) -> !i64-vec
+  (if (fx>= i hi) v (lp-del-keys-loop (lp-del! v (gen-key wide? i)) wide? (fx+ i 1) hi)))
+
+;; Execute one full 1.2M-op LP-i64v pass returning identical checksum.
+(def- run-lp ((wide? bool)) -> i64
+  (let* (((v1 !i64-vec) (lp-ins-loop (lp-alloc 32) wide? 0 100000 17))
+         (c1 (lp-lkp-loop v1 wide? 0 500000 0 150000 0))
+         ((v2 !i64-vec) (lp-del-keys-loop v1 wide? 0 50000))
+         ((v3 !i64-vec) (lp-ins-loop v2 wide? 100000 150000 91))
+         (c2 (lp-lkp-loop v3 wide? 0 500000 0 180000 c1)))
+    (fx+ c2 (i64-vec-ref v3 2))))
+
+;; Insert ordinal range [i..hi) into builtin affine !map (HAMT) with identical derived values.
+(def- hamt-ins-loop ((m !map) (wide? bool) (i i64) (hi i64) (tag i64)) -> !map
+  (if (fx>= i hi)
+    m
+    (let ((k (gen-key wide? i)))
+      (hamt-ins-loop (map-put m k (fxxor (fx+ k tag) i)) wide? (fx+ i 1) hi tag))))
+
+;; Lookup n keys spanning [0..span) in builtin !map (HAMT) accumulating identical checksum.
+(def- hamt-lkp-loop ((m &map) (wide? bool) (i i64) (n i64) (cur i64) (span i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((val (map-get-or m (gen-key wide? cur) -7))
+           (nxt (fx+ cur 1)))
+      (hamt-lkp-loop m wide? (fx+ i 1) n (if (fx>= nxt span) 0 nxt) span (fx+ acc val)))))
+
+;; Delete ordinal range [i..hi) from builtin !map (HAMT).
+(def- hamt-del-loop ((m !map) (wide? bool) (i i64) (hi i64)) -> !map
+  (if (fx>= i hi) m (hamt-del-loop (map-del m (gen-key wide? i)) wide? (fx+ i 1) hi)))
+
+;; Execute one full 1.2M-op builtin !map (HAMT) pass returning identical checksum.
+(def- run-hamt ((wide? bool)) -> i64
+  (let* (((m1 !map) (hamt-ins-loop (make-map) wide? 0 100000 17))
+         (c1 (hamt-lkp-loop m1 wide? 0 500000 0 150000 0))
+         ((m2 !map) (hamt-del-loop m1 wide? 0 50000))
+         ((m3 !map) (hamt-ins-loop m2 wide? 100000 150000 91))
+         (c2 (hamt-lkp-loop m3 wide? 0 500000 0 180000 c1)))
+    (fx+ c2 (map-len m3))))
+
+;; ============================================================================
+;; 3. Timing Harness & CLI Entrypoint
+;; ============================================================================
+
+;; Run one engine id (0=SIMD16, 1=SW-ref, 2=LP-i64v, 3=HAMT) on workload wide?.
+(def- dispatch-engine ((eng i64) (wide? bool)) -> i64
+  (cond
+    ((fx= eng 0) (run-simd16 wide?))
+    ((fx= eng 1) (run-sw-ref wide?))
+    ((fx= eng 2) (run-lp wide?))
+    (t (run-hamt wide?))))
+
+;; Collect rem timed samples in milliseconds for one engine, checking checksum stability across reps.
+(def- time-engine-loop ((eng i64) (wide? bool) (rem i64) (want-chk i64)
+                        (acc (list f64))) -> (values f64 f64 i64) !io
+  (if (fx<= rem 0)
+    (values (or (bench/median-f64 acc) 0.0) (or (bench/min-f64 acc) 0.0) want-chk)
+    (let* ((t0 (sys-time-ns))
+           (chk (dispatch-engine eng wide?))
+           (t1 (sys-time-ns))
+           (ms (/ (f64 (fx- t1 t0)) 1000000.0)))
+      (if (not (fx= chk want-chk))
+        (error "swiss_map_bench: non-deterministic checksum across repetitions")
+        (time-engine-loop eng wide? (fx- rem 1) want-chk (cons ms acc))))))
+
+;; Run 1 warmup + reps timed iterations for one engine, returning (values med-ms min-ms checksum).
+(def- bench-one ((eng i64) (wide? bool) (reps i64)) -> (values f64 f64 i64) !io
+  (let ((warm-chk (dispatch-engine eng wide?)))
+    (time-engine-loop eng wide? reps warm-chk nil)))
+
+;; Run all 4 engines on one named workload, verify exact checksum parity, and print 9-rep medians.
+(def- run-workload ((label str) (wide? bool) (reps i64)) -> i64 !io
+  (print (cat "=== Workload: " label " (100K ins + 500K lkp + 50K del + 50K reins + 500K lkp, reps="
+              (str reps) ") ==="))
+  (bind ((m0 f64) (n0 f64) (c0 i64)) (bench-one 0 wide? reps)
+    (bind ((m1 f64) (n1 f64) (c1 i64)) (bench-one 1 wide? reps)
+      (bind ((m2 f64) (n2 f64) (c2 i64)) (bench-one 2 wide? reps)
+        (bind ((m3 f64) (n3 f64) (c3 i64)) (bench-one 3 wide? reps)
+          (print (cat "  SIMD16 (lib/swiss_map): median=" (bench/fmt-f64-2 m0) " ms  min=" (bench/fmt-f64-2 n0)
+                      " ms  ratio=1.00x  checksum=" (str c0)))
+          (print (cat "  SW-ref (scalar oracle): median=" (bench/fmt-f64-2 m1) " ms  min=" (bench/fmt-f64-2 n1)
+                      " ms  ratio=" (bench/ratio-str m1 m0) "  checksum=" (str c1)))
+          (print (cat "  LP-i64v (linear probe): median=" (bench/fmt-f64-2 m2) " ms  min=" (bench/fmt-f64-2 n2)
+                      " ms  ratio=" (bench/ratio-str m2 m0) "  checksum=" (str c2)))
+          (print (cat "  HAMT   (builtin !map):  median=" (bench/fmt-f64-2 m3) " ms  min=" (bench/fmt-f64-2 n3)
+                      " ms  ratio=" (bench/ratio-str m3 m0) "  checksum=" (str c3)))
+          (if (and (fx= c0 c1) (fx= c0 c2) (fx= c0 c3))
+            (progn (print (cat "  [PASS] 4-way checksum parity verified (" (str c0) ")")) 0)
+            (progn (print-err "[FAIL] checksum mismatch across engines!") 1)))))))
+
+;; Parse decimal integer prefix s[i..); returns -1 on invalid input.
+(def- parse-pos-int ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i (len s))
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (parse-pos-int s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t)
+        -1))))
+
+;; Parse optional `--reps N` CLI argument (default 9, clamped to >= 1).
+(def- parse-reps ((args (list str)) (def-reps i64)) -> i64
+  (cond
+    ((null args) def-reps)
+    ((and (equal (car args) "--reps") (pairp (cdr args)))
+     (let ((v (parse-pos-int (cadr args) 0 0 nil)))
+       (if (fx>= v 1) v def-reps)))
+    (t (parse-reps (cdr args) def-reps))))
+
+;; Main CLI entry point running both wide-61-bit and zero-centered workloads.
+(def xa-cli-main () -> i64 !io
+  (let* ((reps (parse-reps (cdr (sys-argv)) 9))
+         (f1 (run-workload "wide-61bit" t reps))
+         (f2 (run-workload "zero-centered" nil reps)))
+    (if (and (fx= f1 0) (fx= f2 0)) 0 1)))
