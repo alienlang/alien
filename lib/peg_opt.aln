@@ -124,6 +124,7 @@
     (nul i32-vec)
     (fsets i32-vec)
     (inl i32-vec)
+    (nc i32-vec)
     (cap-mode sym)
     (nr i64))
 
@@ -534,6 +535,15 @@
         ((ONot x) (loopy-wl? (cons x (cdr wl)) rules vis)) ((OCap _ x) (loopy-wl? (cons x (cdr wl)) rules vis))
         ((OWrap _ x) (loopy-wl? (cons x (cdr wl)) rules vis)) (_ (loopy-wl? (cdr wl) rules vis)))))
 
+  ;; True iff every rule j in refs is distinct from i and either j < i or j cannot reach i (strict DAG order).
+  (def- refs-acyclic-lt? ((refs (list i64)) (i i64) (rules (vec OptExpr)) (nr i64)) -> bool
+    (cond
+      ((null refs) t)
+      ((fx= (car refs) i) nil)
+      ((or (fx< (car refs) i) (not (reaches-rule? (vec-ref rules (car refs)) i rules nr)))
+       (refs-acyclic-lt? (cdr refs) i rules nr))
+      (t nil)))
+
   ;; Marks acyclic cut-free rules safe to inline without DAG fanout or re-running a scan canonical memoizes (cinl).
   (def- mark-acyclic-inline ((rules (vec OptExpr)) (indeg i32-vec) (cinl i32-vec) (cap-mode sym)
                              (i i64) (nr i64) (out !i32-vec)) -> i32-vec
@@ -549,8 +559,10 @@
              (chain-ok (and no-cut (fx<= ind 4) (fx<= nref 1) (fx<= sz 28)))
              (small-fan (and no-cut (fx<= ind 4) (fx<= nref 4) (fx<= sz 16) (all-refs-leaf? e rules)))
              (dup-ok (or (fx<= ind 1) (not (fx= (i32-vec-ref cinl i) 0)) (not (loopy-wl? (list e) rules (i32-vec-make nr 0)))))
-             (ok (and (or leaf-ok single-ok chain-ok small-fan) dup-ok
-                      (not (reaches-rule? e i rules nr)))))
+             (dag-ok (or (not (reaches-rule? e i rules nr))
+                         (and single-ok (refs-acyclic-lt? (push-orefs e nil) i rules nr))))
+             (is-dlr (match e ((ODirectLr _ _ _ _) t) (_ nil)))
+             (ok (and (not is-dlr) (or leaf-ok single-ok chain-ok small-fan) dup-ok dag-ok)))
         (mark-acyclic-inline rules indeg cinl cap-mode (fx+ i 1) nr (if ok (i32-vec-set out i 1) out)))))
 
   ;; Recursively substitutes inlined acyclic rules into xs under a strict total node budget.
@@ -1488,9 +1500,100 @@
               nil
               (collect-lr-char-arms (cdr xs) ws (syn/bset-add seen ch) tr (cons (cons ch (vec-ref sp 2)) acc))))))))
 
-  ;; Compiles fused FOP_SPAN_SWITCH arms for a DirectLr rule's left-factored suffix loop.
+  ;; Lattice join for exact top-level AST node counts (-1=unvisited, 0=zero, 1=one, 2=variable/many).
+  (def- nc-join ((a i64) (b i64)) -> i64
+    (cond ((fx< a 0) b) ((fx< b 0) a) ((fx= a b) a) (t 2)))
+
+  ;; Lattice sum for sequential top-level AST node counts.
+  (def- nc-seq ((xs (list OptExpr)) (ncv &i32-vec) (acc i64)) -> i64
+    (if (null xs) acc
+      (let ((v (opt-nc (car xs) ncv)))
+        (cond ((fx= v 2) 2)
+              ((or (fx< v 0) (fx< acc 0)) (nc-seq (cdr xs) ncv -1))
+              ((fx> (fx+ acc v) 1) 2)
+              (t (nc-seq (cdr xs) ncv (fx+ acc v)))))))
+
+  ;; Lattice join across choice arms.
+  (def- nc-ch ((xs (list OptExpr)) (ncv &i32-vec) (acc i64)) -> i64
+    (if (or (null xs) (fx= acc 2)) acc
+      (nc-ch (cdr xs) ncv (nc-join acc (opt-nc (car xs) ncv)))))
+
+  ;; True iff every branch of suffix e ends in a single non-nested OWrap preceded only by 0-node prefixes.
+  (def- all-wrapped-ok? ((e OptExpr) (ncv &i32-vec)) -> bool
+    (match e
+      ((OWrap _ x) (not (has-wrap? x)))
+      ((OChoice xs) (all-wrapped-list? xs ncv))
+      ((OSeq xs) (all-wrapped-seq? xs ncv))
+      (_ nil)))
+
+  ;; True iff every choice arm in xs satisfies all-wrapped-ok?.
+  (def- all-wrapped-list? ((xs (list OptExpr)) (ncv &i32-vec)) -> bool
+    (cond ((null xs) nil)
+          ((null (cdr xs)) (all-wrapped-ok? (car xs) ncv))
+          (t (and (all-wrapped-ok? (car xs) ncv) (all-wrapped-list? (cdr xs) ncv)))))
+
+  ;; True iff xs has 0-node prefixes followed by a single all-wrapped-ok? tail.
+  (def- all-wrapped-seq? ((xs (list OptExpr)) (ncv &i32-vec)) -> bool
+    (cond ((null xs) nil)
+          ((null (cdr xs)) (all-wrapped-ok? (car xs) ncv))
+          (t (and (fx= (opt-nc (car xs) ncv) 0) (all-wrapped-seq? (cdr xs) ncv)))))
+
+  ;; Static top-level AST node count of OptExpr e under current per-rule table ncv (-1/0/1/2).
+  (def- opt-nc ((e OptExpr) (ncv &i32-vec)) -> i64
+    (match e
+      ((OEmpty) 0) ((OAny) 0) ((OCut) 0) ((OLit _) 0) ((OClass _) 0) ((OAnd _) 0) ((ONot _) 0)
+      ((OCap _ _) 1) ((ODelimFast _ _ _ _ _) 1)
+      ((ORef idx) (i32-vec-ref ncv idx))
+      ((OSeq xs) (nc-seq xs ncv 0))
+      ((OChoice xs) (nc-ch xs ncv -1))
+      ((OStar x) (let ((v (opt-nc x ncv))) (cond ((fx= v 0) 0) ((fx< v 0) -1) (t 2))))
+      ((OPlus x) (let ((v (opt-nc x ncv))) (cond ((fx= v 0) 0) ((fx< v 0) -1) (t 2))))
+      ((OOpt x) (let ((v (opt-nc x ncv))) (cond ((fx= v 0) 0) ((fx< v 0) -1) (t 2))))
+      ((OWrap _ x) (if (has-wrap? x) 2 (opt-nc x ncv)))
+      ((ODirectLr b s rcap nmark)
+       (cond
+         ((fx> (len rcap) 0) 1)
+         (nmark
+          (let ((nb (opt-nc b ncv)))
+            (cond ((fx= nb 2) 2) ((fx< nb 0) -1) ((and (fx= nb 1) (all-wrapped-ok? s ncv)) 1) (t 2))))
+         (t
+          (let ((nb (opt-nc b ncv)) (ns (opt-nc s ncv)))
+            (cond ((or (fx= nb 2) (fx= ns 2)) 2) ((and (fx= nb 0) (fx= ns 0)) 0) ((or (fx< nb 0) (fx< ns 0)) -1) (t 2))))))))
+
+  ;; Runs one monotone fixed-point sweep updating per-rule node counts in ncv (slot nr tracks changes).
+  (def- nc-sweep ((rules (vec OptExpr)) (i i64) (nr i64) (ncv !i32-vec)) -> !i32-vec
+    (if (fx>= i nr) ncv
+      (let* ((old (i32-vec-ref ncv i))
+             (nv (opt-nc (vec-ref rules i) ncv)))
+        (if (fx= nv old)
+          (nc-sweep rules (fx+ i 1) nr ncv)
+          (nc-sweep rules (fx+ i 1) nr (i32-vec-set (i32-vec-set ncv i nv) nr 1))))))
+
+  ;; Replaces remaining unvisited -1 entries with 2 (unknown) after fixed-point convergence.
+  (def- nc-finalize ((ncv !i32-vec) (i i64) (nr i64)) -> i32-vec
+    (if (fx>= i nr) ncv
+      (nc-finalize (if (fx< (i32-vec-ref ncv i) 0) (i32-vec-set ncv i 2) ncv) (fx+ i 1) nr)))
+
+  ;; Computes converged per-rule exact node counts (0=zero, 1=one, 2=unknown) when cap-mode != 'none.
+  (def- compute-node-counts ((rules (vec OptExpr)) (nr i64) (cap-mode sym) (iters i64) (ncv !i32-vec)) -> i32-vec
+    (if (or (eq cap-mode 'none) (fx>= iters (syn/min-i64 (fx+ nr 4) 32)))
+      (i32-vec-make (fx+ nr 1) 2)
+      (let* (((n1 !i32-vec) (nc-sweep rules 0 nr (i32-vec-set ncv nr 0))))
+        (if (fx= (i32-vec-ref n1 nr) 0)
+          (nc-finalize n1 0 nr)
+          (compute-node-counts rules nr cap-mode (fx+ iters 1) n1)))))
+
+  ;; True iff every DirectLr switch arm is a single OWrap whose inner expression emits exactly 1 AST node.
+  (def- lr-arms-wrap2-ok? ((arms (list (pair i64 OptExpr))) (ncv i32-vec)) -> bool
+    (if (null arms) t
+      (match (cdr (car arms))
+        ((OWrap _ inner)
+         (and (not (has-wrap? inner)) (fx= (opt-nc inner ncv) 1) (lr-arms-wrap2-ok? (cdr arms) ncv)))
+        (_ nil))))
+
+  ;; Compiles fused FOP_SPAN_SWITCH arms for a DirectLr rule's left-factored suffix loop (wrap2 emits mode-4 WRAP2).
   (def- compile-lr-switch-arms ((arms (list (pair i64 OptExpr))) (ctx FastCtx) (inlining i32-vec)
-                                (ws-arg i64) (lut-next-pc i64) (lut !i32-vec)
+                                (ws-arg i64) (wrap2 bool) (lut !i32-vec)
                                 (next-pcs (list i64)) (fe FastEmit))
                                 -> (values i32-vec (list i64) FastEmit)
     (if (or (null arms) (fastemit-err fe))
@@ -1498,25 +1601,26 @@
       (let* ((arm (car arms)) (ch (car arm)) (body (cdr arm))
              (apc (fastemit-pc fe))
              ((lut2 !i32-vec) (i32-vec-set lut ch apc))
-             (fe1 (compile-fexpr body ctx nil nil inlining fe))
+             (fe1 (if wrap2
+                    (match body
+                      ((OWrap nm inner)
+                       (let* ((f0 (compile-fexpr inner ctx nil nil inlining fe))
+                              (cp (fintern-cap f0 nm)))
+                         (femit (cdr cp) (fop-mark-wrap) 4 (car cp) 0)))
+                      (_ (compile-fexpr body ctx nil nil inlining fe)))
+                    (compile-fexpr body ctx nil nil inlining fe)))
              (npc (fastemit-pc fe1))
              (fe2 (femit fe1 (fop-span-switch) ws-arg 1 0)))
-        (compile-lr-switch-arms (cdr arms) ctx inlining ws-arg lut-next-pc lut2 (cons npc next-pcs) fe2))))
+        (compile-lr-switch-arms (cdr arms) ctx inlining ws-arg wrap2 lut2 (cons npc next-pcs) fe2))))
 
   ;; Appends rule-level OWrap around each arm when cap-mode is 'rules.
   (def- wrap-lr-rule-cap ((rcap str) (e OptExpr)) -> OptExpr
     (if (fx= (len rcap) 0) e (OWrap rcap e)))
 
-  ;; Compiles ODirectLr using FOP_MARK_WRAP + fused FOP_SPAN_SWITCH (zero CHOICE on 0-suffix exit!).
+  ;; Compiles ODirectLr using zero-MARK WRAP2 when statically exact-1-node, else MARK/UNMARK + FOP_SPAN_SWITCH.
   (def- compile-direct-lr ((base OptExpr) (suf OptExpr) (rcap str) (nmark bool) (tail bool)
                            (ctx FastCtx) (inlining i32-vec) (fe FastEmit)) -> FastEmit
-    (let* ((fe0 (if nmark (femit fe (fop-mark-wrap) 0 0 0) fe))
-           (fe1 (compile-fexpr base ctx nil (list (list (OStar suf))) inlining fe0))
-           (fe2 (if (fx> (len rcap) 0)
-                  (let ((cp (fintern-cap fe1 rcap))) (femit (cdr cp) (fop-mark-wrap) 1 (car cp) 0))
-                  fe1))
-           (suf-w (wrap-lr-rule-cap rcap suf))
-           ;; Try matching left-factored `OSeq(SPAN(ws), OChoice(char-arms...))` with all arm chars outside ws!
+    (let* ((suf-w (wrap-lr-rule-cap rcap suf))
            (sw-spec
              (match suf-w
                ((OSeq xs)
@@ -1531,7 +1635,15 @@
                          (_ nil)))
                      (_ nil))
                    nil))
-               (_ nil))))
+               (_ nil)))
+           (ncv (fastctx-nc ctx))
+           (wrap2 (and nmark (fx= (len rcap) 0) (not (null sw-spec))
+                       (fx= (opt-nc base ncv) 1) (lr-arms-wrap2-ok? (vec-ref sw-spec 2) ncv)))
+           (fe0 (if (and nmark (not wrap2)) (femit fe (fop-mark-wrap) 0 0 0) fe))
+           (fe1 (compile-fexpr base ctx nil (list (list (OStar suf))) inlining fe0))
+           (fe2 (if (fx> (len rcap) 0)
+                  (let ((cp (fintern-cap fe1 rcap))) (femit (cdr cp) (fop-mark-wrap) 1 (car cp) 0))
+                  fe1)))
       (if (not (null sw-spec))
         (let* ((ws-bits (vec-ref sw-spec 0)) (has-tr (vec-ref sw-spec 1)) (arms (vec-ref sw-spec 2))
                (ke (classify-bset ws-bits)) (wk (if (fx= (fxand ke 15) 1) 1 0))
@@ -1541,26 +1653,29 @@
                (ent-pc (fastemit-pc fe3))
                (fe4 (femit fe3 (fop-span-switch) ws-arg 0 0)))
           (bind ((lut i32-vec) (npcs (list i64)) (fe5 FastEmit))
-                (compile-lr-switch-arms arms ctx inlining ws-arg 0 (i32-vec-make 256 -1) nil fe4)
+                (compile-lr-switch-arms arms ctx inlining ws-arg wrap2 (i32-vec-make 256 -1) nil fe4)
             (let* ((lp (fadd-lut fe5 lut))
                    (lbase (car lp))
                    (fe6 (cdr lp))
                    (exit0-pc (fastemit-pc fe6))
-                   (fe7 (if nmark (femit fe6 (fop-mark-wrap) 3 0 0) fe6))
-                   (fe8 (if nmark
-                          (if tail
-                            (let* ((a (femit fe7 (fop-return) 0 0 0))
-                                   (u-pc (fastemit-pc a))
-                                   (b (femit a (fop-mark-wrap) 2 0 0)))
-                              (fpatch-all b npcs 3 u-pc))
-                            (let* ((jpc (fastemit-pc fe7))
-                                   (a (femit fe7 (fop-jmp) 0 0 0))
-                                   (u-pc (fastemit-pc a))
-                                   (b (femit a (fop-mark-wrap) 2 0 0)))
-                              (fpatch (fpatch-all b npcs 3 u-pc) jpc 1 (fastemit-pc b))))
-                          (fpatch-all fe7 npcs 3 exit0-pc)))
-                   (fe9 (fpatch (fpatch fe8 ent-pc 2 lbase) ent-pc 3 exit0-pc)))
-              (fpatch-all fe9 npcs 2 (fxor lbase 1)))))
+                   (trbit (if (and (or wrap2 (not nmark)) tail) 4 0))
+                   (fe7 (if (and nmark (not wrap2)) (femit fe6 (fop-mark-wrap) 3 0 0) fe6))
+                   (fe8 (cond
+                          ((and nmark (not wrap2))
+                           (if tail
+                             (let* ((a (femit fe7 (fop-return) 0 0 0))
+                                    (u-pc (fastemit-pc a))
+                                    (b (femit a (fop-mark-wrap) 2 0 0)))
+                               (fpatch-all b npcs 3 u-pc))
+                             (let* ((jpc (fastemit-pc fe7))
+                                    (a (femit fe7 (fop-jmp) 0 0 0))
+                                    (u-pc (fastemit-pc a))
+                                    (b (femit a (fop-mark-wrap) 2 0 0)))
+                               (fpatch (fpatch-all b npcs 3 u-pc) jpc 1 (fastemit-pc b)))))
+                          (tail (fpatch-all (femit fe7 (fop-return) 0 0 0) npcs 3 exit0-pc))
+                          (t (fpatch-all fe7 npcs 3 exit0-pc))))
+                   (fe9 (fpatch (fpatch fe8 ent-pc 2 (fxor lbase trbit)) ent-pc 3 exit0-pc)))
+              (fpatch-all fe9 npcs 2 (fxor lbase (fxor 1 trbit))))))
         (let* ((fe3 (compile-fstar suf-w ctx nil inlining fe2)))
           (if nmark (femit fe3 (fop-mark-wrap) 2 0 0) fe3)))))
 
@@ -1642,12 +1757,14 @@
 
   ;; Compiles an ORef (inlining non-active single-use/small rules up to depth 6, else emitting tail FOP_JMP or FOP_CALL).
   (def- compile-fref ((idx i64) (ctx FastCtx) (tail bool) (cont (list (list OptExpr))) (inlining i32-vec) (fe FastEmit)) -> FastEmit
-    (let* ((nr (fastctx-nr ctx)) (dep (i32-vec-ref inlining nr)))
+    (let* ((nr (fastctx-nr ctx)) (dep (i32-vec-ref inlining nr))
+           (target (vec-ref (fastctx-rules ctx) idx))
+           (is-dlr (match target ((ODirectLr _ _ _ _) t) (_ nil))))
       (cond
         ((and (fx< dep 6) (not (fx= (i32-vec-ref (fastctx-inl ctx) idx) 0)) (fx= (i32-vec-ref inlining idx) 0))
-         (compile-fexpr (vec-ref (fastctx-rules ctx) idx) ctx tail cont
+         (compile-fexpr target ctx tail cont
            (i32-vec-set (i32-vec-set inlining idx 1) nr (fx+ dep 1)) fe))
-        (tail (femit fe (fop-jmp) (fx- -1 idx) 0 0))
+        ((and tail (not is-dlr)) (femit fe (fop-jmp) (fx- -1 idx) 0 0))
         (t (femit fe (fop-call) (fx- -1 idx) 0 0)))))
 
   ;; Lowers one OptExpr into stride-4 FastPlan bytecode.
@@ -1757,111 +1874,6 @@
   (def- apply-fpatches ((code !i32-vec) (ps (list (pair i64 i64)))) -> !i32-vec
     (if (null ps) code (let ((p (car ps))) (apply-fpatches (i32-vec-set code (car p) (cdr p)) (cdr ps)))))
 
-  ;; Post-link peephole pass on resolved stride-4 code (0 PC shifts):
-  ;; threads CALL+JMP return PCs, fuses CALL+SWITCH, CLOSE+RET/JMP, DELIM/LIT_INL/RANGE+RET,
-  ;; OPEN+SP_C_SP, and SP_TC+OPEN.
-  (def- peephole-fcode ((code !i32-vec) (pc i64) (end i64)) -> i32-vec
-    (if (fx>= pc end)
-      code
-      (let* ((op (i32-vec-ref code pc))
-             (has-nx (fx< (fx+ pc 4) end))
-             (nop (if has-nx (i32-vec-ref code (fx+ pc 4)) -1)))
-        (cond
-          ;; CALL -> return-address threading (CALL+JMP) and CALL+SWITCH fusion.
-          ((fx= op (fop-call))
-           (let* ((tpc (i32-vec-ref code (fx+ pc 1)))
-                  (rpc (if (and has-nx (fx= nop (fop-jmp))) (i32-vec-ref code (fx+ pc 5)) (fx+ pc 4)))
-                  ((c1 !i32-vec) (i32-vec-set code (fx+ pc 2) rpc)))
-             (if (and (fx>= tpc 0) (fx< tpc end) (fx= (i32-vec-ref c1 tpc) (fop-switch)))
-               (let* ((lbase (i32-vec-ref c1 (fx+ tpc 1)))
-                      (def-pc (i32-vec-ref c1 (fx+ tpc 2)))
-                      ((c2 !i32-vec) (i32-vec-set c1 (fx+ pc 1) lbase))
-                      ((c3 !i32-vec) (i32-vec-set c2 (fx+ pc 3) (fx+ def-pc 2))))
-                 (peephole-fcode c3 (fx+ pc 4) end))
-               (peephole-fcode c1 (fx+ pc 4) end))))
-          ;; CLOSE_CAP + RET (-2) or CLOSE_CAP + JMP (target).
-          ((fx= op (fop-close-cap))
-           (cond
-             ((and has-nx (fx= nop (fop-return)))
-              (peephole-fcode (i32-vec-set code (fx+ pc 2) -2) (fx+ pc 4) end))
-             ((and has-nx (fx= nop (fop-jmp)))
-              (peephole-fcode (i32-vec-set code (fx+ pc 2) (i32-vec-ref code (fx+ pc 5))) (fx+ pc 4) end))
-             (t (peephole-fcode code (fx+ pc 4) end))))
-          ;; DELIM + RET (set bit 14 of b when sid < 2048) OR DELIM(kind=2) + SP_C_SP(ws_kind=1, trail=1, nl=0, oc=0).
-          ((fx= op (fop-cap-delim-span))
-           (let ((b (i32-vec-ref code (fx+ pc 2))))
-             (cond
-               ((and has-nx (fx= nop (fop-return)) (fx< (fxand (fxshr b 3) 4095) 2048))
-                (peephole-fcode (i32-vec-set code (fx+ pc 2) (fxor b 16384)) (fx+ pc 4) end))
-               ((and has-nx (fx= nop (fop-span-char-span)) (fx= (fxand b 7) 2)
-                     (fx= (i32-vec-ref code (fx+ pc 6)) 1)
-                     (let ((sc (i32-vec-ref code (fx+ pc 7)))) (and (fx= (fxshr sc 9) 0) (fx= (fxand (fxshr sc 8) 1) 1))))
-                (let ((ch (fxand (i32-vec-ref code (fx+ pc 7)) 255)))
-                  (peephole-fcode (i32-vec-set code (fx+ pc 2) (fxor b (fxor (fxshl ch 15) 8388608))) (fx+ pc 4) end)))
-               (t (peephole-fcode code (fx+ pc 4) end)))))
-          ;; LIT_INLINE + RET (set bit 3 of a).
-          ((and (fx= op (fop-lit-inline)) has-nx (fx= nop (fop-return)))
-           (let ((a (i32-vec-ref code (fx+ pc 1))))
-             (peephole-fcode (i32-vec-set code (fx+ pc 1) (fxor a 8)) (fx+ pc 4) end)))
-          ;; RANGE_PLUS + RET (set bit 8 of a).
-          ((and (fx= op (fop-range-plus)) has-nx (fx= nop (fop-return)))
-           (let ((a (i32-vec-ref code (fx+ pc 1))))
-             (peephole-fcode (i32-vec-set code (fx+ pc 1) (fxor a 256)) (fx+ pc 4) end)))
-          ;; OPEN_CAP + SP_C_SP -> fused SP_C_SP at pc (advances pc+8 on match).
-          ((and (fx= op (fop-open-cap)) has-nx (fx= nop (fop-span-char-span))
-                (fx< (i32-vec-ref code (fx+ pc 1)) 1048576)
-                (fx= (fxshr (i32-vec-ref code (fx+ pc 7)) 10) 0))
-           (let* ((oid (i32-vec-ref code (fx+ pc 1)))
-                  (sid (i32-vec-ref code (fx+ pc 5)))
-                  (ke (i32-vec-ref code (fx+ pc 6)))
-                  (nc (fxor (i32-vec-ref code (fx+ pc 7)) (fxshl (fx+ oid 1) 10)))
-                  ((c1 !i32-vec) (i32-vec-set code pc (fop-span-char-span)))
-                  ((c2 !i32-vec) (i32-vec-set c1 (fx+ pc 1) sid))
-                  ((c3 !i32-vec) (i32-vec-set c2 (fx+ pc 2) ke))
-                  ((c4 !i32-vec) (i32-vec-set c3 (fx+ pc 3) nc)))
-             (peephole-fcode c4 (fx+ pc 8) end)))
-          ;; OPEN_CAP + RANGE_PLUS(lo, hi, c<=0) -> fused RANGE_PLUS at pc with open_cid in a>>9 (advances pc+8).
-          ((and (fx= op (fop-open-cap)) has-nx (fx= nop (fop-range-plus))
-                (fx< (i32-vec-ref code (fx+ pc 1)) 1048576)
-                (fx<= (i32-vec-ref code (fx+ pc 7)) 0)
-                (fx= (fxshr (i32-vec-ref code (fx+ pc 5)) 8) 0))
-           (let* ((oid (i32-vec-ref code (fx+ pc 1)))
-                  (lo (i32-vec-ref code (fx+ pc 5)))
-                  (hi (i32-vec-ref code (fx+ pc 6)))
-                  (rc (i32-vec-ref code (fx+ pc 7)))
-                  (na (fxor lo (fxshl (fx+ oid 1) 9)))
-                  ((c1 !i32-vec) (i32-vec-set code pc (fop-range-plus)))
-                  ((c2 !i32-vec) (i32-vec-set c1 (fx+ pc 1) na))
-                  ((c3 !i32-vec) (i32-vec-set c2 (fx+ pc 2) hi))
-                  ((c4 !i32-vec) (i32-vec-set c3 (fx+ pc 3) rc)))
-             (peephole-fcode c4 (fx+ pc 8) end)))
-          ;; SP_TC + OPEN_CAP -> fused SP_TC with open_cid (advances pc+8 on match).
-          ((and (fx= op (fop-span-test-char)) has-nx (fx= nop (fop-open-cap))
-                (fx< (i32-vec-ref code (fx+ pc 5)) 524288)
-                (fx= (fxshr (i32-vec-ref code (fx+ pc 2)) 11) 0))
-           (let* ((oid (i32-vec-ref code (fx+ pc 5)))
-                  (pk (fxor (i32-vec-ref code (fx+ pc 2)) (fxshl (fx+ oid 1) 11))))
-             (peephole-fcode (i32-vec-set code (fx+ pc 2) pk) (fx+ pc 8) end)))
-          ;; OPT_CR + PEEK_SET(sid, close_pc) where close_pc is CLOSE_CAP(cid) followed by RET -> pack into OPT_CR!
-          ((and (fx= op (fop-opt-char-range)) has-nx (fx= nop (fop-peek-set)))
-           (let* ((sid (i32-vec-ref code (fx+ pc 5)))
-                  (fpc (i32-vec-ref code (fx+ pc 6))))
-             (if (and (fx>= fpc 0) (fx< (fx+ fpc 4) end) (fx= (i32-vec-ref code fpc) (fop-close-cap))
-                      (fx= (i32-vec-ref code (fx+ fpc 4)) (fop-return))
-                      (fx< sid 4096) (fx< (i32-vec-ref code (fx+ fpc 1)) 262144))
-               (let* ((cid (i32-vec-ref code (fx+ fpc 1)))
-                      (ch (i32-vec-ref code (fx+ pc 1)))
-                      (lo (i32-vec-ref code (fx+ pc 2)))
-                      (hi (i32-vec-ref code (fx+ pc 3)))
-                      (pa (fxor ch (fxor (fxshl lo 8) (fxshl hi 16))))
-                      (pb (fxor sid (fxshl (fx+ cid 1) 12)))
-                      ((c1 !i32-vec) (i32-vec-set code (fx+ pc 1) pa))
-                      ((c2 !i32-vec) (i32-vec-set c1 (fx+ pc 2) pb))
-                      ((c3 !i32-vec) (i32-vec-set c2 (fx+ pc 3) (fx+ pc 8))))
-                 (peephole-fcode c3 (fx+ pc 8) end))
-               (peephole-fcode code (fx+ pc 4) end))))
-          (t (peephole-fcode code (fx+ pc 4) end))))))
-
   ;; Resolves negative rule-index call/tail-jmp targets (-(rid + 1)) into concrete entry PCs.
   (def- patch-fcalls ((code !i32-vec) (pc i64) (end i64) (rpcs i32-vec)) -> !i32-vec
     (if (fx>= pc end) code
@@ -1924,7 +1936,8 @@
                 nil
                 (let* ((ind2 (compute-oindeg orules2 0 nr (i32-vec-make nr 0)))
                        (cginl (mark-cg-inline orules2 ind2 cap-mode 0 nr (i32-vec-make nr 0)))
-                       (ctx (make-fastctx orules2 rnames nul fsets cginl cap-mode nr))
+                       (ncv (compute-node-counts orules2 nr cap-mode 0 (i32-vec-make (fx+ nr 1) -1)))
+                       (ctx (make-fastctx orules2 rnames nul fsets cginl ncv cap-mode nr))
                        (fe0 (femit (femit (make-femit max-insns) (fop-call) (fx- -1 sidx) 0 0) (fop-end) 0 0 0))
                        (cres (compile-frules-loop 0 nr ctx (i32-vec-make nr 0) fe0))
                        (rpcs (car cres)) (fef (cdr cres)))
@@ -1933,8 +1946,7 @@
                     (let* ((pend (fastemit-pc fef))
                            ((c0 !i32-vec) (fill-rev (fastemit-code fef) (fx- pend 1) (i32-vec-make pend 0)))
                            ((c1 !i32-vec) (apply-fpatches c0 (reverse (fastemit-patches fef))))
-                           ((c2 !i32-vec) (patch-fcalls c1 0 pend rpcs))
-                           (code (peephole-fcode c2 8 pend))
+                           (code (patch-fcalls c1 0 pend rpcs))
                            (ns (fastemit-nsets fef))
                            (bsets (pack-fbsets (fastemit-sets fef) (fx- ns 1) (u8-vec-make (fxshl ns 8) 0)))
                            (nl (fastemit-nluts fef))
