@@ -2862,3 +2862,66 @@
          (t (let ((m (xa-be-x64-ccw-ins-gpr-mask ins)))
               (if (and (fx>= m 0) (fx= (fxand m (fxshl 1 r)) 0))
                 (xa-be-x64-pp-hi32-dead-wl r (cdr xs) wl seen lt-m single-ret-p (fx- fuel 1)) nil))))))))
+
+;; True when every bounded path in worklist `wl` of `(tail . flags-clobbered-p)` reaches only 0-arg noreturn traps
+;; (`xa-be-x64-noreturn-rt0-p`: exit_group or `rt_sb_longjmp` which restores all callee-saved regs from its jmp_buf,
+;; never reading volatile or callee-saved `d`) without reading `d` or incoming RFLAGS beforehand.
+(def- xa-be-x64-pp-reaches-rt0-p ((d i64) wl lt-m (k i64)) -> bool
+  (cond
+    ((null wl) t)
+    ((fx<= k 0) nil)
+    (t (let* ((it (car wl)) (fok (cdr it)) (t1 (xa-be-x64-pp-skip-lbls (car it) 8))
+              (ins (if (pairp t1) (car t1) nil)) (op (if (null ins) -1 (car ins))))
+         (cond
+           ((null ins) nil)
+           ((and (or (fx= op 7) (fx= op 9)) (xa-be-x64-noreturn-rt0-p (nth 1 ins)))
+            (xa-be-x64-pp-reaches-rt0-p d (cdr wl) lt-m (fx- k 1)))
+           ((and (or (fx= op 7) (fx= op 8)) (not (null (get lt-m (nth 1 ins)))))
+            (xa-be-x64-pp-reaches-rt0-p d (cons (cons (get lt-m (nth 1 ins)) fok) (cdr wl)) lt-m (fx- k 1)))
+           ((and fok (fx= op 5) (not (null (get lt-m (nth 2 ins)))))
+            (xa-be-x64-pp-reaches-rt0-p d (cons (cons (get lt-m (nth 2 ins)) fok) (cons (cons (cdr t1) fok) (cdr wl))) lt-m (fx- k 1)))
+           ((or (and (fx= op 28) (not (fx= (nth 1 ins) d)) (not (fx= (nth 2 ins) d)))
+                (and (fx= op 10) (not (fx= (nth 1 ins) d))))
+            (xa-be-x64-pp-reaches-rt0-p d (cons (cons (cdr t1) t) (cdr wl)) lt-m (fx- k 1)))
+           ((or (and (fx= op 136) (not (fx= (nth 1 ins) d)) (not (fx= (nth 3 ins) d)))
+                (and (fx= op 1) (not (fx= (nth 1 ins) d)) (not (fx= (nth 2 ins) d))))
+            (xa-be-x64-pp-reaches-rt0-p d (cons (cons (cdr t1) fok) (cdr wl)) lt-m (fx- k 1)))
+           (t nil))))))
+
+;; True when `d` and RFLAGS are dead at jump target `tl` (or `tl` reaches only 0-arg noreturn traps without reading `d` or flags).
+(def xa-be-x64-pp-i32-trap-dead-p ((d i64) tl lt-m no-mv-ret-p) -> bool
+  (and (not (null tl))
+       (or (xa-be-x64-pp-reaches-rt0-p d (list (cons tl nil)) lt-m 8)
+           (and (xa-be-x64-pp-r2-dead-sr-p d tl lt-m no-mv-ret-p 96)
+                (xa-be-x64-pp-r2-flags-dead-lt-p tl lt-m 16)))))
+
+;; Fast O(N) pre-check: returns 2 if `ir` has `(145 32 ...)`, 1 if only a non-rsp/rbp `(1 d s)`, else 0.
+(def xa-be-x64-pp-es32-cand-k (xs (acc i64)) -> i64
+  (if (null xs) acc
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (fx= op 145) (fx= (nth 1 ins) 32)) 2)
+        ((and (fx= op 1) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5)))
+         (xa-be-x64-pp-es32-cand-k (cdr xs) 1))
+        (t (xa-be-x64-pp-es32-cand-k (cdr xs) acc))))))
+;; Advance `s32` (bitmask of GPRs proven equal to `sext32(r)`) across one instruction `ins` (fail-closed -> 0).
+(def xa-be-x64-pp-es32-step (ins (s32 i64)) -> i64
+  (let ((op (car ins)))
+    (cond
+      ((or (fx= op 120) (fx= op 261) (fx= op 38) (fx= op 40) (fx= op 69) (fx= op 141) (fx= op 143) (fx= op 245) (fx= op 246)
+           (and (fx= op 31) (let ((imm (nth 2 ins))) (and (xa-air-s3-fixnum-p imm) (fx>= imm 0) (fx<= imm 2147483647))))
+           (and (fx= op 35) (let ((k (nth 2 ins))) (and (xa-air-s3-fixnum-p k) (fx>= k 33)))))
+       (fxor s32 (fxshl 1 (nth 1 ins))))
+      ((fx= op 145) (fxor s32 (fxshl 1 (nth 2 ins))))
+      ((fx= op 76) (let ((db (fxshl 1 (nth 2 ins))) (sb (fxshl 1 (nth 3 ins))))
+                     (if (and (not (fx= (fxand s32 db) 0)) (not (fx= (fxand s32 sb) 0))) s32 (fxand s32 (fxxor 65535 db)))))
+      ((fx= op 1) (let ((db (fxshl 1 (nth 1 ins))))
+                    (if (not (fx= (fxand s32 (fxshl 1 (nth 2 ins))) 0)) (fxor s32 db) (fxand s32 (fxxor 65535 db)))))
+      ((fx= op 4) (let ((db (fxshl 1 (nth 1 ins))) (imm (nth 2 ins)))
+                    (if (and (xa-air-s3-fixnum-p imm) (fx>= imm -2147483648) (fx<= imm 2147483647)) (fxor s32 db) (fxand s32 (fxxor 65535 db)))))
+      ((and (or (fx= op 27) (fx= op 163)) (fx= (nth 1 ins) (nth 2 ins))) (fxor s32 (fxshl 1 (nth 1 ins))))
+      ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 51) (fx= op 75) (fx= op 191) (fx= op 267) (fx= op 71) (fx= op 150)) s32)
+      ((fx= op 70) (fxand s32 (fxxor 65535 (fxshl 1 (nth 1 ins)))))
+      ((or (fx= op 18) (fx= op 20)) (fxand s32 (fxxor 65535 16)))
+      (t (let ((rwd (xa-be-x64-lc-rw-def ins)))
+           (if (null rwd) 0 (fxand s32 (fxxor 65535 (cdr rwd)))))))))
