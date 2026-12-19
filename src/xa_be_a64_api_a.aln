@@ -69,7 +69,7 @@
       (cond
         ((and seen-fp (eq op 'sub-i) (equal (nth 1 ins) 31) (equal (nth 2 ins) 31) (equal (nth 3 ins) old-tot))
          (if (fx> new-tot 0)
-           (xa-rev-prepend acc (cons (list 'sub-i 31 31 new-tot) (cdr xs)))
+           (xa-rev-prepend acc (xa-cl4 'sub-i 31 31 new-tot (cdr xs)))
            (xa-rev-prepend acc (cdr xs))))
         ((and seen-fp (eq op 'lbl))
          (xa-rev-prepend acc xs))
@@ -360,8 +360,8 @@
                 (sop (if (eq op 'stp-off) 'stur-x 'ldur-x)))
            (cond
              ((and h1 h2) (xa-be-a64-rcs-mask-sr (cdr xs) off-m acc))
-             (h1 (xa-be-a64-rcs-mask-sr (cdr xs) off-m (cons (list sop (nth 2 ins) 29 o2) acc)))
-             (h2 (xa-be-a64-rcs-mask-sr (cdr xs) off-m (cons (list sop (nth 1 ins) 29 o1) acc)))
+             (h1 (xa-be-a64-rcs-mask-sr (cdr xs) off-m (xa-cl4 sop (nth 2 ins) 29 o2 acc)))
+             (h2 (xa-be-a64-rcs-mask-sr (cdr xs) off-m (xa-cl4 sop (nth 1 ins) 29 o1 acc)))
              (t (xa-be-a64-rcs-mask-sr (cdr xs) off-m (cons ins acc))))))
         (t (xa-be-a64-rcs-mask-sr (cdr xs) off-m (cons ins acc)))))))
 
@@ -934,11 +934,11 @@
               (pairp r1) (eq (car (car r1)) 'str-x) (equal (nth 2 (car r1)) 17) (equal (nth 3 (car r1)) 0))
          (xa-be-a64-tc-ovf-rewrite (cdr r1) slot-m acc))
         ((and (eq op 'ldur-x) (equal (nth 2 ins) 29) (has slot-m (nth 3 ins)))
-         (xa-be-a64-tc-ovf-rewrite r1 slot-m (cons (list 'ldr-x (nth 1 ins) 28 (get slot-m (nth 3 ins))) acc)))
+         (xa-be-a64-tc-ovf-rewrite r1 slot-m (xa-cl4 'ldr-x (nth 1 ins) 28 (get slot-m (nth 3 ins)) acc)))
         ((and (eq op 'sub-i) (equal (nth 2 ins) 29) (has slot-m (fx- 0 (nth 3 ins)))
               (pairp r1) (eq (car (car r1)) 'ldr-x) (equal (nth 2 (car r1)) (nth 1 ins)) (equal (nth 3 (car r1)) 0))
          (xa-be-a64-tc-ovf-rewrite (cdr r1) slot-m
-           (cons (list 'ldr-x (nth 1 (car r1)) 28 (get slot-m (fx- 0 (nth 3 ins)))) acc)))
+           (xa-cl4 'ldr-x (nth 1 (car r1)) 28 (get slot-m (fx- 0 (nth 3 ins))) acc)))
         (t (xa-be-a64-tc-ovf-rewrite r1 slot-m (cons ins acc)))))))
 
 ;; Eliminate eager `[x28+512..] -> [x29-k]` prologue copies in acyclic call-free uncounted AArch64 leaves.
@@ -1464,7 +1464,7 @@
   (if (null ks)
     (reverse acc)
     (let ((d (car ks)))
-      (xa-be-a64-sw-ren-restores (cdr ks) ren-m (cons (list 'mov-rr d (get ren-m d)) acc)))))
+      (xa-be-a64-sw-ren-restores (cdr ks) ren-m (xa-cl3 'mov-rr d (get ren-m d) acc)))))
 
 ;; Normalize a shrink-wrap `def1617` state (`nil` -> 0, `t` -> 1, or 2-bit mask `0..3`: bit 0 = `x16`, bit 1 = `x17`).
 (def- xa-be-a64-sw-d1617 (d)
@@ -1679,7 +1679,7 @@
           (cond
             ((and (not (null bi)) (fx< nsteps 2) (has all-exit-m (nth 2 bi)))
              (xa-be-a64-sw-parse-exit2 (cdr xs) 0 nil
-               (cons (list (reverse cur-acc) ins (get all-exit-m (nth 2 bi))) steps)
+               (xa-cl3 (reverse cur-acc) ins (get all-exit-m (nth 2 bi)) steps)
                (fx+ nsteps 1) all-exit-m epi-lbl-m))
             ((fx>= k 2) nil)
             (t
@@ -1715,7 +1715,7 @@
        (cond
          ((and (not (null bi)) (has ex2-m (nth 2 bi)))
           (xa-be-a64-sw-parse-inv-split lbl (cdr xs) 0 nil
-            (cons (list (reverse cur-acc) ins (get ex2-m (nth 2 bi))) steps)
+            (xa-cl3 (reverse cur-acc) ins (get ex2-m (nth 2 bi)) steps)
             (fx+ nsteps 1) ex2-m))
          ((and (fx< k 2)
                (let ((pi (xa-be-a64-sw-pure-info ins)))
@@ -1780,7 +1780,7 @@
     (reverse acc)
     (let ((d (car ks)))
       (if (if only-x0-p (fx= d 0) (and (fx>= d 0) (fx<= d 7)))
-        (xa-be-a64-sw-exit-ren-restores (cdr ks) ren-m only-x0-p (cons (list 'mov-rr d (get ren-m d)) acc))
+        (xa-be-a64-sw-exit-ren-restores (cdr ks) ren-m only-x0-p (xa-cl3 'mov-rr d (get ren-m d) acc))
         (xa-be-a64-sw-exit-ren-restores (cdr ks) ren-m only-x0-p acc)))))
 
 ;; Remove overwritten destination register(s) of `ins` from `ren-m` when `wm != 0`.
@@ -1866,7 +1866,7 @@
               (if (null tstub)
                 nil
                 (xa-be-a64-sw-build-flat-steps (cdr steps) cs-copy-m ren-m def1617
-                  (cons (list (nth 1 sb) br-rw tstub) acc))))))))))
+                  (xa-cl3 (nth 1 sb) br-rw tstub acc))))))))))
 
 ;; Validate and substitute `steps` of an `'inv-split` spec (targeting direct or `'exit2` exits) under `(cs-copy-m, ren-m, def1617)`.
 (def- xa-be-a64-sw-build-steps (steps cs-copy-m ren-m def1617 acc)
@@ -1897,7 +1897,7 @@
               (if (null tstub)
                 nil
                 (xa-be-a64-sw-build-steps (cdr steps) cs-copy-m ren-m def1617
-                  (cons (list (nth 1 sb) br-rw tstub) acc))))))))))
+                  (xa-cl3 (nth 1 sb) br-rw tstub acc))))))))))
 
 ;; Materialize a frameless exit stub (flat list, `'split`, `'exit2`, or `'inv-split`) under `(cs-copy-m, ren-m, forbid-wm, restore-movs, def1617)`.
 (def xa-be-a64-sw-build-stub-r6 (eb cs-copy-m ren-m forbid-wm restore-movs def1617)
@@ -1997,7 +1997,7 @@
                 (if (null stub)
                   best
                   (let* ((br-rw (xa-be-a64-sw-subst-r6 ins cs-copy-m ren-m -1))
-                         (pfx1 (cons (list 'sw-br br-rw tgt stub) pfx-acc))
+                         (pfx1 (xa-cl4 'sw-br br-rw tgt stub pfx-acc))
                          (hr1 (or has-real (not (eq (nth 0 eb) 'trap))))
                          (ok1617 (and (or (fx= (fxand dirty1617 1) 0)
                                           (xa-be-a64-sw-scratch-dead-p r1 16 10)
@@ -2014,7 +2014,7 @@
                    (or x16-ok (xa-be-a64-sw-lbl-scratch-dead-p full-rest tgt 16))
                    (or x17-ok (xa-be-a64-sw-lbl-scratch-dead-p full-rest tgt 17)))
               (let* ((br-rw (xa-be-a64-sw-subst-r6 ins cs-copy-m ren-m -1))
-                     (pfx1 (cons (list 'sw-br br-rw tgt (list 'framed tgt restores)) pfx-acc)))
+                     (pfx1 (xa-cl4 'sw-br br-rw tgt (list 'framed tgt restores) pfx-acc)))
                 (xa-be-a64-sw-scan-prefix-r6 r1 st cs-copy-m ren-m sunk-movs forbid-wm written dirty1617 def1617 (fx+ nfr 1)
                   join-lbl jrev1 pfx1 has-real best)))
              (t best))))
@@ -2069,7 +2069,7 @@
     (let* ((st (car steps))
            (lp (xa-cmod-label ".Lsw_" cmod))
            (tlbl (car lp))
-           (sa1 (xa-rev-prepend (nth 2 st) (cons (list 'lbl tlbl) stubs-acc))))
+           (sa1 (xa-rev-prepend (nth 2 st) (xa-cl2 'lbl tlbl stubs-acc))))
       (xa-be-a64-sw-emit-flat-steps (cdr steps) (cdr lp)
         (cons (xa-be-a64-sw-retarget-br (nth 1 st) tlbl) (xa-rev-prepend (nth 0 st) body-acc))
         sa1))))
@@ -2097,7 +2097,7 @@
               (xa-be-a64-sw-emit-steps (cdr steps) pro (nth 2 sub) seen1
                 (cons (xa-be-a64-sw-retarget-br br-ins tlbl) (xa-rev-prepend chk body-acc))
                 sa1))
-            (let ((sa1 (xa-rev-prepend tstub (cons (list 'lbl tlbl) stubs-acc))))
+            (let ((sa1 (xa-rev-prepend tstub (xa-cl2 'lbl tlbl stubs-acc))))
               (xa-be-a64-sw-emit-steps (cdr steps) pro cmod1 seen1
                 (cons (xa-be-a64-sw-retarget-br br-ins tlbl) (xa-rev-prepend chk body-acc))
                 sa1))))))))
@@ -2482,7 +2482,7 @@
     (t
      (let* ((nm (xa-air-opt-licm-fresh "a64w_o" "_" 0 valtbl taken))
             (op (xa-air-vop nm))
-            (ins (xa-air-mk-inst (list (list nm "i64")) "l.add" (list off (xa-air-iop 16)) nil nil nil)))
+            (ins (xa-air-mki2 (list (list nm "i64")) "l.add" off (xa-air-iop 16) nil nil nil)))
        (list op (cons ins insts-rev) (put offm (str off) op) (put taken nm t))))))
 
 ;; Lookup wide variable pair `(lo . hi)` in `wmap` for operand `op`, or nil if missing.
@@ -2508,7 +2508,7 @@
               (has-t (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-type)))
               (src (if has-t (nth 1 args) (car args)))
               (n0 (xa-air-opt-licm-fresh "a64w_b" "_" 0 valtbl taken))
-              (i0 (xa-air-mk-inst (list (list n0 hty)) "v.broadcast" (list (xa-air-top hty) src) nil nil nil))
+              (i0 (xa-air-mki2 (list (list n0 hty)) "v.broadcast" (xa-air-top hty) src nil nil nil))
               (v0 (xa-air-vop n0)))
          (list (cons i0 insts-rev) (put wmap dnm (cons v0 v0)) offm (put taken n0 t))))
       ((equal op "v.load")
@@ -2520,8 +2520,8 @@
               (n0 (xa-air-opt-licm-fresh "a64w_l" "_" 0 valtbl (nth 3 o16)))
               (t1 (put (nth 3 o16) n0 t))
               (n1 (xa-air-opt-licm-fresh "a64w_h" "_" 0 valtbl t1))
-              (i0 (xa-air-mk-inst (list (list n0 hty)) "v.load" (list (xa-air-top hty) base off) nil nil nil))
-              (i1 (xa-air-mk-inst (list (list n1 hty)) "v.load" (list (xa-air-top hty) base (nth 0 o16)) nil nil nil)))
+              (i0 (xa-air-mki3 (list (list n0 hty)) "v.load" (xa-air-top hty) base off nil nil nil))
+              (i1 (xa-air-mki3 (list (list n1 hty)) "v.load" (xa-air-top hty) base (nth 0 o16) nil nil nil)))
          (list (cons i1 (cons i0 (nth 1 o16))) (put wmap dnm (cons (xa-air-vop n0) (xa-air-vop n1)))
                (nth 2 o16) (put t1 n1 t))))
       ((equal op "v.store")
@@ -2534,8 +2534,8 @@
            nil
            (let* ((base (nth 0 rem)) (off (nth 1 rem))
                   (o16 (xa-be-a64-w256-off16 off valtbl insts-rev offm taken))
-                  (i0 (xa-air-mk-inst nil "v.store" (list (xa-air-top hty) base off (car vh)) nil nil nil))
-                  (i1 (xa-air-mk-inst nil "v.store" (list (xa-air-top hty) base (nth 0 o16) (cdr vh)) nil nil nil)))
+                  (i0 (xa-air-mki4 nil "v.store" (xa-air-top hty) base off (car vh) nil nil nil))
+                  (i1 (xa-air-mki4 nil "v.store" (xa-air-top hty) base (nth 0 o16) (cdr vh) nil nil nil)))
              (list (cons i1 (cons i0 (nth 1 o16))) wmap (nth 2 o16) (nth 3 o16))))))
       (t (xa-be-a64-w256-split-alu op dnm dty args valtbl insts-rev wmap offm taken)))))
 
@@ -2761,10 +2761,9 @@
          (n2 (xa-air-opt-licm-fresh "fq_vnz" "_" 0 valtbl t1))
          (t2 (put t1 n2 t))
          (vty '(vec "f32" 4))
-         (i0 (xa-air-mk-inst (list (list n0 "f64")) "l.bitcast"
-               (list (xa-air-top "f64") (xa-air-iop -9223372036854775808)) nil nil nil))
-         (i1 (xa-air-mk-inst (list (list n1 "f32")) "l.cvt.f32.f64" (list (xa-air-vop n0)) nil nil nil))
-         (i2 (xa-air-mk-inst (list (list n2 vty)) "v.broadcast" (list (xa-air-top vty) (xa-air-vop n1)) nil nil nil)))
+         (i0 (xa-air-mki2 (list (list n0 "f64")) "l.bitcast" (xa-air-top "f64") (xa-air-iop -9223372036854775808) nil nil nil))
+         (i1 (xa-air-mki1 (list (list n1 "f32")) "l.cvt.f32.f64" (xa-air-vop n0) nil nil nil))
+         (i2 (xa-air-mki2 (list (list n2 vty)) "v.broadcast" (xa-air-top vty) (xa-air-vop n1) nil nil nil)))
     (list (xa-air-vop n2) (list i0 i1 i2) t2)))
 
 ;; Quiet one `(vec f32 4)` operand `a` via `(v.add a vnz)` memoized in `bqm`: returns `(list opnd insts-rev bqm taken)`.
@@ -2776,7 +2775,7 @@
     (t
      (let* ((nm (xa-air-opt-licm-fresh "fq_v" "_" 0 valtbl taken))
             (vo (xa-air-vop nm))
-            (ins (xa-air-mk-inst (list (list nm '(vec "f32" 4))) "v.add" (list a vnz) nil nil nil))
+            (ins (xa-air-mki2 (list (list nm '(vec "f32" 4))) "v.add" a vnz nil nil nil))
             (bqm1 (if (and (pairp a) (eq (xa-air-v-op-tag a) 'var)) (put bqm (nth 1 a) vo) bqm)))
        (list vo (cons ins acc) bqm1 (put taken nm t))))))
 
@@ -2792,15 +2791,13 @@
       (cond
         ((and (xa-be-a64-fq-bin-p op) (fx= (xa-list-len args) 2) (not (xa-be-a64-fq-op-quiet-p (nth 1 args) vqm)))
          (let* ((q1 (xa-be-a64-fq-quiet-one (nth 1 args) vnz vqm valtbl acc bqm taken))
-                (ni (xa-air-mk-inst ds op (list (nth 0 args) (nth 0 q1))
-                      (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
+                (ni (xa-air-mki2 ds op (nth 0 args) (nth 0 q1) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
            (xa-be-a64-fq-rw-insts insts (fx+ i 1) n vnz vqm valtbl (cons ni (nth 1 q1)) (nth 2 q1) (nth 3 q1))))
         ((and (equal op "v.fma") (fx= (xa-list-len args) 3)
               (or (not (xa-be-a64-fq-op-quiet-p (nth 1 args) vqm)) (not (xa-be-a64-fq-op-quiet-p (nth 2 args) vqm))))
          (let* ((q1 (xa-be-a64-fq-quiet-one (nth 1 args) vnz vqm valtbl acc bqm taken))
                 (q2 (xa-be-a64-fq-quiet-one (nth 2 args) vnz vqm valtbl (nth 1 q1) (nth 2 q1) (nth 3 q1)))
-                (ni (xa-air-mk-inst ds op (list (nth 0 args) (nth 0 q1) (nth 0 q2))
-                      (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
+                (ni (xa-air-mki3 ds op (nth 0 args) (nth 0 q1) (nth 0 q2) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
            (xa-be-a64-fq-rw-insts insts (fx+ i 1) n vnz vqm valtbl (cons ni (nth 1 q2)) (nth 2 q2) (nth 3 q2))))
         (t (xa-be-a64-fq-rw-insts insts (fx+ i 1) n vnz vqm valtbl (cons ins acc) bqm taken))))))
 

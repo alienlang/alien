@@ -592,7 +592,7 @@
 (def- xa-obj-x64-flush-dgrp (grp psz acc)
   (if (null grp) acc
     (let ((nm (car (car grp))) (off (cdr (car grp))))
-      (xa-obj-x64-flush-dgrp (cdr grp) psz (cons (list nm 'data off (if (xa-obj-dot-lbl-p nm) 0 psz) 'obj) acc)))))
+      (xa-obj-x64-flush-dgrp (cdr grp) psz (xa-cl5 nm 'data off (if (xa-obj-dot-lbl-p nm) 0 psz) 'obj acc)))))
 ;; Derive exact x86-64 `.data` symbol definitions and producer-emitted payload extents directly from normalized `ndata`.
 (def xa-obj-x64-data-defs (insts data-m grp acc)
   (if (null insts)
@@ -1773,7 +1773,7 @@
              (r11-ok (or (equal dst 11) (xa-ffi-cstr-reg-dead-wl (list rest) 11 tails (map)))))
         (cond
           ((not r11-ok) 'fail)
-          ((eq only-bor t) (cons (fx+ cnt 1) (cons ld (cons (list 2 11 base 14) acc))))
+          ((eq only-bor t) (cons (fx+ cnt 1) (cons ld (xa-cl4 2 11 base 14 acc))))
           ((not (xa-ffi-cstr-flags-dead-p rest (xa-be-x64-leaf-all-flags) tails (map))) 'fail)
           (t
            (let ((l-dn (cat pfx (cat "bd_" (str cnt)))))
@@ -1798,40 +1798,40 @@
          (xa-ffi-cstr-emit-insts rest fall cfg cnt ub t
            (if (or (equal ins (list 51)) (equal ins (list 191)) (equal ins (list 267))) (cons ins acc) acc)))
         ((xa-ffi-cstr-mir-bail-blk-p xs)
-         (list (cons (list 7 l-bail) acc) cnt t))
+         (list (xa-cl2 7 l-bail acc) cnt t))
         ((and drop-fr (equal op 9) (pairp rest) (equal (car rest) (list 1 4 5))
               (pairp (cdr rest)) (equal (nth 1 rest) (list 19 5))
               (pairp (cddr rest)) (equal (nth 2 rest) (list 21)))
          (let ((mp (xa-ffi-cstr-map-callee (nth 1 ins) cl-map)))
-           (if (null mp) 'fail (xa-ffi-cstr-emit-insts (cdr (cddr rest)) fall cfg cnt ub t (cons (list 7 mp) acc)))))
+           (if (null mp) 'fail (xa-ffi-cstr-emit-insts (cdr (cddr rest)) fall cfg cnt ub t (xa-cl2 7 mp acc)))))
         ((and framed-p (equal ins (list 1 4 5)) (pairp rest) (equal (car rest) (list 19 5)) (pairp (cdr rest)))
          (let* ((ex (nth 1 rest))
                 (eop (if (pairp ex) (car ex) nil))
-                (acc1 (if drop-fr acc (cons (list 19 5) (cons (list 1 4 5) acc)))))
+                (acc1 (if drop-fr acc (xa-cl2 19 5 (xa-cl3 1 4 5 acc)))))
            (cond
              ((equal eop 21) (xa-ffi-cstr-emit-insts (cdr (cdr rest)) fall cfg cnt ub t (cons ex acc1)))
              ((equal eop 7)
               (let ((mp (xa-ffi-cstr-map-callee (nth 1 ex) cl-map)))
-                (if (null mp) 'fail (xa-ffi-cstr-emit-insts (cdr (cdr rest)) fall cfg cnt ub t (cons (list 7 mp) acc1)))))
+                (if (null mp) 'fail (xa-ffi-cstr-emit-insts (cdr (cdr rest)) fall cfg cnt ub t (xa-cl2 7 mp acc1)))))
              (t 'fail))))
         ((and (not framed-p) (equal op 21))
          (xa-ffi-cstr-emit-insts rest fall cfg cnt ub t (cons ins acc)))
         ((or (equal op 7) (equal op 8))
          (let ((tg (nth 1 ins)))
            (cond
-             ((has lm tg) (xa-ffi-cstr-emit-insts rest fall cfg cnt ub t (cons (list 7 (get lm tg)) acc)))
+             ((has lm tg) (xa-ffi-cstr-emit-insts rest fall cfg cnt ub t (xa-cl2 7 (get lm tg) acc)))
              ((and (not framed-p) (not (null (xa-ffi-cstr-map-callee tg cl-map))))
-              (xa-ffi-cstr-emit-insts rest fall cfg cnt ub t (cons (list 7 (xa-ffi-cstr-map-callee tg cl-map)) acc)))
+              (xa-ffi-cstr-emit-insts rest fall cfg cnt ub t (xa-cl2 7 (xa-ffi-cstr-map-callee tg cl-map) acc)))
              (t 'fail))))
         ((or (equal op 5) (equal op 6))
          (if (and (stringp (nth 1 ins)) (has lm (nth 2 ins)))
-           (xa-ffi-cstr-emit-insts rest fall cfg cnt ub nil (cons (list 5 (nth 1 ins) (get lm (nth 2 ins))) acc))
+           (xa-ffi-cstr-emit-insts rest fall cfg cnt ub nil (xa-cl3 5 (nth 1 ins) (get lm (nth 2 ins)) acc))
            'fail))
         ((and framed-p (not drop-fr) (equal op 9))
          (let ((mp (xa-ffi-cstr-map-callee (nth 1 ins) cl-map)))
            (if (null mp) 'fail
              (xa-ffi-cstr-emit-insts rest fall cfg cnt t nil
-               (cons (list 5 "e" l-bail) (cons (list 10 0 15) (cons (list 9 mp) acc)))))))
+               (xa-cl3 5 "e" l-bail (xa-cl3 10 0 15 (xa-cl2 9 mp acc)))))))
         ((equal op 2)
          (let ((d (nth 1 ins)) (b (nth 2 ins)) (disp (nth 3 ins)))
            (if (and (xa-ffi-cstr-reg-ok-p d allowed) (numberp disp)
@@ -1851,7 +1851,7 @@
            (xa-ffi-cstr-emit-insts rest fall cfg cnt ub nil (cons ins acc))
            'fail))
         ((and (equal op 70) (equal (nth 2 ins) 320) (xa-ffi-cstr-reg-ok-p (nth 1 ins) allowed))
-         (xa-ffi-cstr-emit-insts rest fall cfg cnt ub nil (cons (list 4 (nth 1 ins) 3) acc)))
+         (xa-ffi-cstr-emit-insts rest fall cfg cnt ub nil (xa-cl3 4 (nth 1 ins) 3 acc)))
         ((equal op 38)
          (let ((d (nth 1 ins)) (b (nth 2 ins)) (disp (nth 3 ins)))
            (cond
@@ -1893,11 +1893,11 @@
             (l-bail (nth 7 cfg))
             (tails (nth 9 cfg))
             (nxt (nth 10 cfg))
-            (fall (if (has nxt lbl) (cons (list 0 (get nxt lbl)) (get tails (get nxt lbl))) nil))
-            (acc0 (cons (list 0 (get lm lbl)) acc))
+            (fall (if (has nxt lbl) (xa-cl2 0 (get nxt lbl) (get tails (get nxt lbl))) nil))
+            (acc0 (xa-cl2 0 (get lm lbl) acc))
             (acc1 (if (equal lbl entry) (xa-rev-prepend pro-ir acc0) acc0)))
        (if (get bail-bm lbl)
-         (xa-ffi-cstr-emit-blks (cdr blks) seen bail-bm cfg pro-ir entry cnt t (cons (list 7 l-bail) acc1))
+         (xa-ffi-cstr-emit-blks (cdr blks) seen bail-bm cfg pro-ir entry cnt t (xa-cl2 7 l-bail acc1))
          (let ((r (xa-ffi-cstr-emit-insts (cdr b) fall cfg cnt ub nil acc1)))
            (if (eq r 'fail) 'fail
              (xa-ffi-cstr-emit-blks (cdr blks) seen bail-bm cfg pro-ir entry (nth 1 r) (nth 2 r) (nth 0 r)))))))))
@@ -1906,7 +1906,7 @@
 (def- xa-ffi-cstr-restore-csaves (pairs acc)
   (if (null pairs)
     acc
-    (xa-ffi-cstr-restore-csaves (cdr pairs) (cons (list 2 (car (car pairs)) 5 (cdr (car pairs))) acc))))
+    (xa-ffi-cstr-restore-csaves (cdr pairs) (xa-cl4 2 (car (car pairs)) 5 (cdr (car pairs)) acc))))
 
 ;; Verify and clone one x86-64 MIR function for the zero-copy `c-str` leaf closure; returns IR list or nil.
 (def xa-ffi-cstr-clone-one (hlbl u-ir cl-map only-bor cregs l-cl pfx)
@@ -1946,7 +1946,7 @@
                       nil))
              (hreg (if (null hoist) nil (nth 0 hoist)))
              (blks (if (null hoist) blks0
-                     (cons (cons hlbl (xa-append-fast (nth 1 hoist) (cons (list 2 hreg hreg 14) (nth 2 hoist))))
+                     (cons (cons hlbl (xa-append-fast (nth 1 hoist) (xa-cl4 2 hreg hreg 14 (nth 2 hoist))))
                            (cdr blks0))))
              (l-bail (cat pfx "bail"))
              (tails (xa-be-x64-leaf-label-tails rest (map)))
@@ -1958,9 +1958,9 @@
                  (ub (nth 1 er))
                  (racc (if (not ub)
                          racc0
-                         (let ((b0 (cons (list 4 0 15) (cons (list 0 l-bail) racc0))))
+                         (let ((b0 (xa-cl3 4 0 15 (xa-cl2 0 l-bail racc0))))
                            (if (and framed-p (not drop-fr))
-                             (cons (list 21) (cons (list 19 5) (cons (list 1 4 5) (xa-ffi-cstr-restore-csaves saved b0))))
+                             (cons (list 21) (xa-cl2 19 5 (xa-cl3 1 4 5 (xa-ffi-cstr-restore-csaves saved b0))))
                              (cons (list 21) b0))))))
             (if (xa-be-x64-leaf-ends-p racc) (reverse racc) nil)))))))
 
@@ -2389,9 +2389,6 @@
 ;;; Strictly gated on CFG dominance by `rt_has_avx2_fma != 0`, call-free & zero
 ;;; unpromotable legacy SSE ops, 100% bit-exact IEEE-754 (no operand swapping or
 ;;; FMA contraction), with exact 16-bit XMM liveness and exit-verified vzeroupper.
-
-;; True when `r` is a valid x86-64 XMM/GPR register index `0..15`.
-(def- xa-avx-reg-p (r) (and (numberp r) (fx>= r 0) (fx<= r 15)))
 
 ;; Encode `(pp << 8) | opc` for 3-operand binary SSE2 opcodes promoted to 128-bit VEX (`0F` map, W=0, L=0), or `-1`.
 ;; Packed `f64`/128b: `pp=1`; scalar `f64`: `pp=3`; packed `f32`: `pp=0`; scalar `f32`: `pp=2`.

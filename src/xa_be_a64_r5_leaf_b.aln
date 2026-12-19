@@ -26,7 +26,7 @@
            (cons (xa-r4a-r2 uop 3 0)) (cons (xa-r4a-r2 uop 4 1)) (cons (xa-r4a-r2 uop 5 2)))))
     (cons (xa-r4a-r2 qop 6 28)) (cons (xa-r4a-r2 qop 7 29))
     (xa-sba-s "q2 3 30")
-    (cons (list 'str-d 3 31 (if is-hi (+ cr-off 8) cr-off))))))
+    (xa-cl4 'str-d 3 31 (if is-hi (+ cr-off 8) cr-off)))))
 
 ;; Hoist BT.601 RGB->YCbCr constants into v20..v27, v31.
 (def- xa-r5a-hoist-rgb-ycc (acc)
@@ -95,15 +95,15 @@
 (def- xa-r5a-trn-quad (acc src dst)
   (->> (xa-r5a-trn4x4
          (->> acc
-           (cons (list 'ldr-q 0 31 src)) (cons (list 'ldr-q 1 31 (+ src 32)))
-           (cons (list 'ldr-q 2 31 (+ src 64))) (cons (list 'ldr-q 3 31 (+ src 96))))
+           (xa-cl4 'ldr-q 0 31 src) (xa-cl4 'ldr-q 1 31 (+ src 32))
+           (xa-cl4 'ldr-q 2 31 (+ src 64)) (xa-cl4 'ldr-q 3 31 (+ src 96)))
          0 1 2 3 4 5 6 7)
-    (cons (list 'str-q 0 31 dst)) (cons (list 'str-q 1 31 (+ dst 32))) (cons (list 'str-q 2 31 (+ dst 64)))
-    (cons (list 'str-q 3 31 (+ dst 96)))))
+    (xa-cl4 'str-q 0 31 dst) (xa-cl4 'str-q 1 31 (+ dst 32)) (xa-cl4 'str-q 2 31 (+ dst 64))
+    (xa-cl4 'str-q 3 31 (+ dst 96))))
 
 ;; Encode ARMv8 unaligned 128-bit load `ldur qVt, [xRn, #imm9]` (-256 <= imm9 <= 255).
 (def- xa-r5a-ldur-q (vt rn imm9 acc)
-  (cons (list 'raw-u32 (fxor 1019215872 (fxor (fxshl (fxand imm9 511) 12) (fxor (fxshl rn 5) vt)))) acc))
+  (xa-cl2 'raw-u32 (fxor 1019215872 (fxor (fxshl (fxand imm9 511) 12) (fxor (fxshl rn 5) vt))) acc))
 
 ;; Hoist 32-bit SWAR 0xFF constants into x12 (0x01010101) and x13 (0x80808080).
 (def- xa-r5a-hoist-swar-ff (acc)
@@ -115,7 +115,7 @@
 
 ;; Save or restore callee-saved NEON d8..d15 at [sp+off .. off+56] (`op` = 'str-d or 'ldr-d).
 (def xa-r5a-ldst-d8 (op off k acc)
-  (if (>= k 8) acc (xa-r5a-ldst-d8 op off (+ k 1) (cons (list op (+ 8 k) 31 (+ off (* k 8))) acc))))
+  (if (>= k 8) acc (xa-r5a-ldst-d8 op off (+ k 1) (xa-cl4 op (+ 8 k) 31 (+ off (* k 8)) acc))))
 
 ;; Hoist all 11 IJG 8x8 FDCT .4s constants into v8..v15, v29..v31 ONCE per call (used by fdct8x8 and jenc).
 (def xa-r5a-idct8-load-k (acc)
@@ -131,13 +131,11 @@
 
 ;; Encode indexed widening multiply/acc `Vd.4s, Vn.4h/8h, Vm.h[idx]` (vm in 0..15; base = smull/smlal/smlsl lo/hi).
 (def- xa-r5a-me (base vd vn vm idx acc)
-  (cons (list 'raw-u32
-          (fxor base
+  (xa-cl2 'raw-u32 (fxor base
             (fxor (fxshl (fxand (fxshr idx 1) 1) 21)
               (fxor (fxshl (fxand idx 1) 20)
                 (fxor (fxshl vm 16)
-                  (fxor (fxshl (fxshr idx 2) 11) (fxor (fxshl vn 5) vd)))))))
-        acc))
+                  (fxor (fxshl (fxshr idx 2) 11) (fxor (fxshl vn 5) vd)))))) acc))
 
 ;; Emit 8 butterfly + saturating narrow (`sqrshrn #11` in Pass 1 or `sqshrn #16` in Pass 2) ops from (v22..v25, v26..v29) -> v10..v17.
 (def- xa-r5a-idct8-bf-nar (nop acc)
@@ -202,27 +200,27 @@
   (if (>= r 8) acc
     (let ((a0 (->> acc
                 (cons (xa-r4a-r2 789480448 r r))
-                (cons (list 'str-d r 0 0)))))
+                (xa-cl4 'str-d r 0 0))))
       (xa-r5a-idct8-st8-rows (+ r 1) (if (< r 7) (xa-sba-s "ar 0 0 1" a0) a0)))))
 
 ;; Emit 8 loads of 16-bit halfwords from `[x2 + step*r]` into lane 0 of `v0..v7` (step = 16 for col0, 2 for row0).
 (def- xa-r5a-ldh8-x2 (step r acc)
   (if (>= r 8) acc
     (xa-r5a-ldh8-x2 step (+ r 1)
-      (cons (list 'raw-u32 (fxor 2101346368 (fxor (fxshl (fxshr (* r step) 1) 10) r))) acc))))
+      (xa-cl2 'raw-u32 (fxor 2101346368 (fxor (fxshl (fxshr (* r step) 1) 10) r)) acc))))
 
 ;; Emit 8 rows of `dup v1.8b, v0.b[r]; str d1, [x0]` (+ `x0 += x1`) for col0-only blocks.
 (def- xa-r5a-st8-col0 (r acc)
   (if (>= r 8) acc
     (let ((a0 (->> acc
-                (cons (list 'raw-u32 (fxor 234882049 (fxshl (fxor (fxshl r 1) 1) 16))))
-                (cons (list 'str-d 1 0 0)))))
+                (xa-cl2 'raw-u32 (fxor 234882049 (fxshl (fxor (fxshl r 1) 1) 16)))
+                (xa-cl4 'str-d 1 0 0))))
       (xa-r5a-st8-col0 (+ r 1) (if (< r 7) (xa-sba-s "ar 0 0 1" a0) a0)))))
 
 ;; Emit 8 identical row stores `str d0, [x0]` (+ `x0 += x1`) for row0-only blocks.
 (def- xa-r5a-st8-row0 (r acc)
   (if (>= r 8) acc
-    (let ((a0 (cons (list 'str-d 0 0 0) acc)))
+    (let ((a0 (xa-cl4 'str-d 0 0 0 acc)))
       (xa-r5a-st8-row0 (+ r 1) (if (< r 7) (xa-sba-s "ar 0 0 1" a0) a0)))))
 
 ;; Pack lane 0 of `v10..v17` into `v0.8h` in 7 NEON transpose instructions.
@@ -302,13 +300,13 @@
 
 ;; Emit one unaligned diagonal pair load + ext for 15-diagonal NEON inverse zigzag.
 (def- xa-r5a-izz-pair (base dst lo hi imm acc)
-  (->> acc (xa-r5a-ldur-q 0 31 (+ base lo)) (xa-r5a-ldur-q 1 31 (+ base hi)) (cons (list 'v-ext dst 0 1 imm))))
+  (->> acc (xa-r5a-ldur-q 0 31 (+ base lo)) (xa-r5a-ldur-q 1 31 (+ base hi)) (xa-cl5 'v-ext dst 0 1 imm)))
 
 ;; Cyclic left-rotate transposed rows v[r] by 2*r bytes and store to [sp+out+16*r] (r=1..7).
 (def- xa-r5a-izz-rot-st (out r acc)
   (if (>= r 8) acc
     (xa-r5a-izz-rot-st out (+ r 1)
-      (cons (list 'str-q r 31 (+ out (* r 16))) (cons (list 'v-ext r r r (* r 2)) acc)))))
+      (xa-cl4 'str-q r 31 (+ out (* r 16)) (xa-cl5 'v-ext r r r (* r 2) acc)))))
 
 ;; Emit 15-diagonal in-register NEON 8x8 i16 inverse zigzag from [sp+base..base+127] -> [sp+out..out+127] (preserves v8..v15,v29..v31!).
 (def- xa-r5a-izz16-load (base out acc)
@@ -319,21 +317,21 @@
               (xa-r5a-izz-pair base 22 112 42 14) (xa-r5a-ldur-q 23 31 (+ base 56))
               (xa-sba-s "r2 1314916352 16 16;v-ext 16 16 16 8;r2 1314916352 18 18;v-ext 18 18 18 8;r2 1314916352 20 20;v-ext 20 20 20 8;r2 1314916352 22 22;v-ext 22 22 22 8")
               (xa-r5a-trn8x8-i16 16 0)
-              (cons (list 'str-q 0 31 out)))))
+              (xa-cl4 'str-q 0 31 out))))
     (xa-r5a-izz-rot-st out 1 a1)))
 
 ;; Emit 8 consecutive ldr-q instructions loading v[v0..v0+7] from [rn + off + 16*k].
 (def- xa-r5a-ldq8 (v0 rn off k acc)
-  (if (>= k 8) acc (xa-r5a-ldq8 v0 rn off (+ k 1) (cons (list 'ldr-q (+ v0 k) rn (+ off (* k 16))) acc))))
+  (if (>= k 8) acc (xa-r5a-ldq8 v0 rn off (+ k 1) (xa-cl4 'ldr-q (+ v0 k) rn (+ off (* k 16)) acc))))
 
 ;; Emit 8 consecutive str-q storing v[v0..v0+7] to [rn + off + 16*k].
 (def- xa-r5a-stq8 (v0 rn off k acc)
-  (if (>= k 8) acc (xa-r5a-stq8 v0 rn off (+ k 1) (cons (list 'str-q (+ v0 k) rn (+ off (* k 16))) acc))))
+  (if (>= k 8) acc (xa-r5a-stq8 v0 rn off (+ k 1) (xa-cl4 'str-q (+ v0 k) rn (+ off (* k 16)) acc))))
 
 ;; Emit save or restore of callee-saved x19..x27 + x30 at [sp+off .. off+72] (`op` = 'str-x or 'ldr-x).
 (def- xa-r5a-ldst-x19 (op off k acc)
-  (if (>= k 9) (cons (list op 30 31 (+ off 72)) acc)
-    (xa-r5a-ldst-x19 op off (+ k 1) (cons (list op (+ 19 k) 31 (+ off (* k 8))) acc))))
+  (if (>= k 9) (xa-cl4 op 30 31 (+ off 72) acc)
+    (xa-r5a-ldst-x19 op off (+ k 1) (xa-cl4 op (+ 19 k) 31 (+ off (* k 8)) acc))))
 
 ;; Emit NEON 4x4 IDCT clamp-and-store ([sp+0,32,64,96] -> [x0], stride x1, 4x str-s).
 (def- xa-r5a-idct-st4 (acc)
@@ -343,7 +341,7 @@
                0 1 2 3 4 5 6 7))
          (r4 (lambda (a vr)
                (->> a
-    (cons (list 'v-add 's4 vr vr 27)) (cons (xa-r4a-r2 241256448 20 vr))
+    (xa-cl5 'v-add 's4 vr vr 27) (cons (xa-r4a-r2 241256448 20 vr))
     (xa-sba-s "q2 20 20;ru 3170893844;ar 0 0 1")))))
     (funcall r4 (funcall r4 (funcall r4 (funcall r4 b0 0) 1) 2) 3)))
 
@@ -355,10 +353,10 @@
                         (a1 (xa-r5a-trn4x4 a0 0 1 2 3 4 5 6 7))
                         (a2 (xa-r5a-trn4x4 a1 16 17 18 19 4 5 6 7)))
                    (->> a2
-    (cons (list 'str-q 0 31 dst0)) (cons (list 'str-q 1 31 (+ dst0 32))) (cons (list 'str-q 2 31 (+ dst0 64)))
-    (cons (list 'str-q 3 31 (+ dst0 96))) (cons (list 'str-q 16 31 dst4)) (cons (list 'str-q 17 31 (+ dst4 32)))
-    (cons (list 'str-q 18 31 (+ dst4 64)))
-    (cons (list 'str-q 19 31 (+ dst4 96))))))))
+    (xa-cl4 'str-q 0 31 dst0) (xa-cl4 'str-q 1 31 (+ dst0 32)) (xa-cl4 'str-q 2 31 (+ dst0 64))
+    (xa-cl4 'str-q 3 31 (+ dst0 96)) (xa-cl4 'str-q 16 31 dst4) (xa-cl4 'str-q 17 31 (+ dst4 32))
+    (xa-cl4 'str-q 18 31 (+ dst4 64))
+    (xa-cl4 'str-q 19 31 (+ dst4 96)))))))
     (funcall half
       (funcall half
         (->> acc
@@ -450,20 +448,20 @@
   (let ((lsw (cat pfx "_sw")) (ldn (cat pfx "_dn")))
     (->> acc
     (xa-sba-s "ru 215973988")
-    (cons (list 'tbnz 7 1 lsw))
+    (xa-cl4 'tbnz 7 1 lsw)
     (xa-sba-s "ru 1308899460;ru 1308965030")
-    (cons (list 'b ldn)) (cons (list 'lbl lsw))
+    (xa-cl2 'b ldn) (xa-cl2 'lbl lsw)
     (xa-sba-s "ru 1308899462;ru 1308965028")
-    (cons (list 'lbl ldn))
+    (xa-cl2 'lbl ldn)
     (xa-sba-s "q5 5 4;q1 4 4;q5 7 6;q1 6 6;q7 0 2"))))
 
 ;; Emit 8-pixel AArch64 NEON `YuvLibyuvBt601` conversion (`vy.8h`=y1, `vu.8h`=ui, `vv.8h`=vi -> R/G/B u8 in v16/v17/v18).
 (def- xa-r4a-nv12-libyuv8 (vy vu vv is-hi acc)
   (let ((qop (if is-hi 1847666688 773924864)))
     (->> acc
-      (cons (list 'v-mov 31 vy)) (cons (xa-r4a-r3 1314952192 31 vv 24))
+      (xa-cl3 'v-mov 31 vy) (cons (xa-r4a-r3 1314952192 31 vv 24))
       (xa-sba-s "r2 1327105024 31 31")
-      (cons (xa-r4a-r2 qop 16 31)) (cons (list 'v-mov 31 vy)) (cons (xa-r4a-r3 1851823104 31 vu 25))
+      (cons (xa-r4a-r2 qop 16 31)) (xa-cl3 'v-mov 31 vy) (cons (xa-r4a-r3 1851823104 31 vu 25))
       (cons (xa-r4a-r3 1851823104 31 vv 27))
       (xa-sba-s "r2 1327105024 31 31")
       (cons (xa-r4a-r2 qop 17 31)) (cons (xa-r4a-r2 1326928896 31 vu)) (cons (xa-r4a-r3 1314917376 31 vy 31))
@@ -529,9 +527,9 @@
     (let ((ql (+ 8 (* k 2))) (qh (+ 9 (* k 2))))
       (xa-r5a-jps-chk8 (+ k 1)
         (->> acc
-          (cons (xa-r4a-r2 252748800 27 k)) (cons (list 'v-mul 's4 27 27 ql))
+          (cons (xa-r4a-r2 252748800 27 k)) (xa-cl5 'v-mul 's4 27 27 ql)
           (xa-sba-s "a 27 27 24;n 27 27 25;o 26 26 27")
-          (cons (xa-r4a-r2 1326490624 27 k)) (cons (list 'v-mul 's4 27 27 qh))
+          (cons (xa-r4a-r2 1326490624 27 k)) (xa-cl5 'v-mul 's4 27 27 qh)
           (xa-sba-s "a 27 27 24;n 27 27 25;o 26 26 27"))))))
 
 ;; Hoist all 64 s16 quant entries from [x3] widened into s32 vectors v8..v23 (16 vectors, zero per-block q widen!).
@@ -539,7 +537,7 @@
   (if (>= k 8) acc
     (xa-r5a-jps-ldq (+ k 1)
       (cons (xa-r4a-r2 1326490624 (+ 9 (* k 2)) 0)
-        (cons (xa-r4a-r2 252748800 (+ 8 (* k 2)) 0) (cons (list 'ldr-q 0 3 (* k 16)) acc))))))
+        (cons (xa-r4a-r2 252748800 (+ 8 (* k 2)) 0) (xa-cl4 'ldr-q 0 3 (* k 16) acc))))))
 
 ;; Emit AArch64 NEON `flt 19 mode=5` (bpp=10 on rt_r5_jdec_hw) wrap-free progressive dequant range checker!
 (def- xa-r5a-jprog-safe-onto (acc)
@@ -557,24 +555,24 @@
 (def- xa-r5a-jp-achuff (pfx rb acc)
   (let ((lsl (cat pfx "_sl")) (llp (cat pfx "_lp")) (lnx (cat pfx "_nx")) (lgot (cat pfx "_gt")))
     (->> (xa-r5a-jdec-refill-ex (cat pfx "_r") -1 acc)
-      (xa-sba-s "ci 25 10") (cons (list 'bcond "lo" lsl))
-      (xa-sba-s "ub 0 24 54 63;ldr-rw 0 20 0 1") (cons (list 'cbz 0 lsl))
-      (xa-sba-s "ub 1 0 0 4;cr 1 25") (cons (list 'bcond "hi" rb))
-      (xa-sba-s "lv 24 24 1;sr 25 25 1;ub 0 0 6 31") (cons (list 'b lgot))
-      (cons (list 'lbl lsl)) (xa-sba-s "add-i12 11 20 1;mz 6 1 0") (cons (list 'lbl llp))
-      (xa-sba-s "ci 6 16") (cons (list 'bcond "hi" rb))
-      (xa-sba-s "cr 6 25") (cons (list 'bcond "hi" rb))
+      (xa-sba-s "ci 25 10") (xa-cl3 'bcond "lo" lsl)
+      (xa-sba-s "ub 0 24 54 63;ldr-rw 0 20 0 1") (xa-cl3 'cbz 0 lsl)
+      (xa-sba-s "ub 1 0 0 4;cr 1 25") (xa-cl3 'bcond "hi" rb)
+      (xa-sba-s "lv 24 24 1;sr 25 25 1;ub 0 0 6 31") (xa-cl2 'b lgot)
+      (xa-cl2 'lbl lsl) (xa-sba-s "add-i12 11 20 1;mz 6 1 0") (xa-cl2 'lbl llp)
+      (xa-sba-s "ci 6 16") (xa-cl3 'bcond "hi" rb)
+      (xa-sba-s "cr 6 25") (xa-cl3 'bcond "hi" rb)
       (xa-sba-s "si 2 6 1;al 2 11 2 2;lw 9 2 0;sb 9 9 0 31;mz 1 64 0;sr 1 1 6;lsrv 0 24 1;cr 0 9")
-      (cons (list 'bcond "ge" lnx))
-      (xa-sba-s "lv 24 24 6;sr 25 25 6;lw 9 2 64;sb 9 9 0 31;ar 0 0 9;ci 0 0") (cons (list 'bcond "lt" rb))
-      (xa-sba-s "ci 0 255") (cons (list 'bcond "hi" rb))
-      (xa-sba-s "ar 0 11 0;lb 0 0 128") (cons (list 'b lgot))
-      (cons (list 'lbl lnx)) (xa-sba-s "ai 6 6 1") (cons (list 'b llp)) (cons (list 'lbl lgot)))))
+      (xa-cl3 'bcond "ge" lnx)
+      (xa-sba-s "lv 24 24 6;sr 25 25 6;lw 9 2 64;sb 9 9 0 31;ar 0 0 9;ci 0 0") (xa-cl3 'bcond "lt" rb)
+      (xa-sba-s "ci 0 255") (xa-cl3 'bcond "hi" rb)
+      (xa-sba-s "ar 0 11 0;lb 0 0 128") (xa-cl2 'b lgot)
+      (xa-cl2 'lbl lnx) (xa-sba-s "ai 6 6 1") (xa-cl2 'b llp) (xa-cl2 'lbl lgot))))
 
 ;; Emit fast 1-bit refill for Progressive AC Refine (98.5% skipped via single `cbnz x25`).
 (def- xa-r5a-jp-refill1 (pfx acc)
   (let ((lok (cat pfx "_1ok")))
-    (->> acc (cons (list 'cbnz 25 lok)) (xa-r5a-jdec-refill-ex (cat pfx "_1r") -1) (cons (list 'lbl lok)))))
+    (->> acc (xa-cl3 'cbnz 25 lok) (xa-r5a-jdec-refill-ex (cat pfx "_1r") -1) (xa-cl2 'lbl lok))))
 
 ;; Emit Progressive AC First (mode=0) block body: x19=bptr, x26=eb, x27=se, x16=k, [sp+248]=ss, [sp+256]=al.
 (def- xa-r5a-jprog-ac-first-onto (acc)
@@ -660,9 +658,9 @@
 
 ;; --- Hand-assembled AArch64 ARMv8.0 NEON SIMD Batch Leaf (`rt_simd_batch_hw`) ---
 ;; Materialize 32-bit unsigned constant `v` into AArch64 GPR `r`.
-(def- xa-sba-li32 (r v acc) (let ((lo (fxand v 65535)) (hi (fxand (fxshr v 16) 65535))) (if (= hi 0) (cons (list 'movz r lo 0) acc) (cons (list 'movk r hi 1) (cons (list 'movz r lo 0) acc)))))
+(def- xa-sba-li32 (r v acc) (let ((lo (fxand v 65535)) (hi (fxand (fxshr v 16) 65535))) (if (= hi 0) (xa-cl4 'movz r lo 0 acc) (xa-cl4 'movk r hi 1 (xa-cl4 'movz r lo 0 acc)))))
 ;; Broadcast 32-bit constant `v` into NEON `s4` vector register `vd` via `x14`.
-(def- xa-sba-dup (vd v acc) (cons (list 'v-dup-gpr 's4 vd 14) (xa-sba-li32 14 v acc)))
+(def- xa-sba-dup (vd v acc) (xa-cl4 'v-dup-gpr 's4 vd 14 (xa-sba-li32 14 v acc)))
 ;; Broadcast space-separated `vd val` pairs from string `s[i..n)`.
 (def- xa-sba-dups-lp (s i n acc)
   (if (fx>= i n) acc (let* ((s1 (string-find s " " i)) (s2 (string-find s " " (fx+ s1 1))) (e (if (fx< s2 0) n s2))) (xa-sba-dups-lp s (fx+ e 1) n (xa-sba-dup (xa-sba-du s i s1 0) (xa-sba-du s (fx+ s1 1) e 0) acc)))))
@@ -678,13 +676,13 @@
     (if (= sh 32) (cons (xa-r4a-r3 1317033984 vd t0 t1) a0)
       (let ((shw (fxor 1866466304 (fxshl (fx- 64 sh) 16)))) (cons (xa-r4a-r3 1317017600 vd t0 t1) (cons (xa-r4a-r2 shw t1 t1) (cons (xa-r4a-r2 shw t0 t0) a0)))))))
 ;; Emit branchless lane-wise `vx == 0 ? 1 : 0` into `vd` (`vz = 0`, `v1 = 1`).
-(def- xa-sba-isz (vd vx vz v1 vt acc) (cons (list 'v-eor 'b16 vd vd v1) (cons (list 'v-ushr 's4 vd vd 31) (cons (list 'v-orr 'b16 vd vx vt) (cons (list 'v-sub 's4 vt vz vx) acc)))))
+(def- xa-sba-isz (vd vx vz v1 vt acc) (xa-cl5 'v-eor 'b16 vd vd v1 (xa-cl5 'v-ushr 's4 vd vd 31 (xa-cl5 'v-orr 'b16 vd vx vt (xa-cl5 'v-sub 's4 vt vz vx acc)))))
 ;; Emit 4-key scalar `fmix64` spilling lo32 / (hi32 | 1) to `[sp + 0..31]`.
 (def- xa-sba-fmix4 (k acc)
-  (if (>= k 4) acc (xa-sba-fmix4 (+ k 1) (cons (list 'str-w 6 31 (+ 16 (* k 4))) (xa-sba-s "ubfm 6 6 32 63;movz 7 1 0;or 6 6 7"
-    (cons (list 'str-w 6 31 (* k 4)) (xa-sba-s "eor-r 6 6 14;ubfm 7 6 33 63;eor-r 6 6 7;mul 6 6 12;ubfm 7 6 33 63;eor-r 6 6 7;mul 6 6 13;ubfm 7 6 33 63;eor-r 6 6 7" (cons (list 'ldr-x 6 2 (* k 8)) acc))))))))
+  (if (>= k 4) acc (xa-sba-fmix4 (+ k 1) (xa-cl4 'str-w 6 31 (+ 16 (* k 4)) (xa-sba-s "ubfm 6 6 32 63;movz 7 1 0;or 6 6 7"
+    (xa-cl4 'str-w 6 31 (* k 4) (xa-sba-s "eor-r 6 6 14;ubfm 7 6 33 63;eor-r 6 6 7;mul 6 6 12;ubfm 7 6 33 63;eor-r 6 6 7;mul 6 6 13;ubfm 7 6 33 63;eor-r 6 6 7" (xa-cl4 'ldr-x 6 2 (* k 8) acc))))))))
 ;; Emit 4-lane NEON Murmur3 finalizer + Lemire fast-range column index into `vd`.
-(def- xa-sba-col4 (vd vn acc) (xa-sba-mulhi vd vd 22 32 4 5 (->> acc (cons (list 'v-ushr 's4 4 vn 16)) (cons (list 'v-eor 'b16 vd vn 4)) (cons (list 'v-mul 's4 vd vd 20)) (cons (list 'v-ushr 's4 4 vd 13)) (cons (list 'v-eor 'b16 vd vd 4)) (cons (list 'v-mul 's4 vd vd 21)) (cons (list 'v-ushr 's4 4 vd 16)) (cons (list 'v-eor 'b16 vd vd 4)))))
+(def- xa-sba-col4 (vd vn acc) (xa-sba-mulhi vd vd 22 32 4 5 (->> acc (xa-cl5 'v-ushr 's4 4 vn 16) (xa-cl5 'v-eor 'b16 vd vn 4) (xa-cl5 'v-mul 's4 vd vd 20) (xa-cl5 'v-ushr 's4 4 vd 13) (xa-cl5 'v-eor 'b16 vd vd 4) (xa-cl5 'v-mul 's4 vd vd 21) (xa-cl5 'v-ushr 's4 4 vd 16) (xa-cl5 'v-eor 'b16 vd vd 4))))
 ;; Emit one CMS3 row saturating-add (`add-p`) or running-min lookup for lane offset `o`.
 (def- xa-sba-cms-row (r o base add-p acc)
   (xa-sba-s
@@ -693,18 +691,18 @@
        "ldr-w 7 6 0;sbfm 7 7 0 31;add-r 7 7 15;cmp-r 7 16;csel 7 16 7 \"gt\";str-w 7 6 0")
       ((= r 0) "ldr-w 7 6 0;sbfm 7 7 0 31")
       (t "ldr-w 8 6 0;sbfm 8 8 0 31;cmp-r 8 7;csel 7 8 7 \"lt\""))
-    (cons (list 'add-r 6 base 6) (cons (list 'ubfm 6 6 62 61) (cons (list 'ldr-w 6 31 (+ (* r 16) o)) acc)))))
+    (xa-cl4 'add-r 6 base 6 (xa-cl5 'ubfm 6 6 62 61 (xa-cl4 'ldr-w 6 31 (+ (* r 16) o) acc)))))
 ;; Apply 4-key CMS3 row updates or unbiased min-sum accumulation across all 3 rows.
 (def- xa-sba-cms-apply4 (j add-p acc)
   (if (>= j 4) acc (let* ((o (* j 4)) (a1 (->> acc (xa-sba-cms-row 0 o 1 add-p) (xa-sba-cms-row 1 o 10 add-p) (xa-sba-cms-row 2 o 11 add-p)))) (xa-sba-cms-apply4 (+ j 1) add-p (if add-p a1 (xa-sba-s "add-r 7 7 16;add-r 15 15 7" a1))))))
 ;; Emit 4-key NEON CMS3 add (`add-p = t`) or query-sum (`add-p = nil`) loop body.
 (def- xa-sba-cms-loop (lbl-l add-p acc)
-  (->> (cons (list 'lbl lbl-l) acc) (xa-sba-fmix4 0) (xa-sba-s "add-i 2 2 32;lq 0 31 0;lq 1 31 16;v-add s4 2 0 1;v-add s4 3 2 1") (xa-sba-col4 0 0) (xa-sba-col4 2 2) (xa-sba-col4 3 3)
-    (xa-sba-s "sq 0 31 0;sq 2 31 16;sq 3 31 32") (xa-sba-cms-apply4 0 add-p) (cons (list 'sub-i 17 17 4)) (cons (list 'cbnz 17 lbl-l)) (xa-sba-s (if add-p "add-i 31 31 64;mov-rr 0 4;b .Lqh" "add-i 31 31 64;mov-rr 0 15;b .Lqh"))))
+  (->> (xa-cl2 'lbl lbl-l acc) (xa-sba-fmix4 0) (xa-sba-s "add-i 2 2 32;lq 0 31 0;lq 1 31 16;v-add s4 2 0 1;v-add s4 3 2 1") (xa-sba-col4 0 0) (xa-sba-col4 2 2) (xa-sba-col4 3 3)
+    (xa-sba-s "sq 0 31 0;sq 2 31 16;sq 3 31 32") (xa-sba-cms-apply4 0 add-p) (xa-cl4 'sub-i 17 17 4) (xa-cl3 'cbnz 17 lbl-l) (xa-sba-s (if add-p "add-i 31 31 64;mov-rr 0 4;b .Lqh" "add-i 31 31 64;mov-rr 0 15;b .Lqh"))))
 ;; Emit one unary or binary 4-lane NEON vector loop arm (`op` in `2..6`).
 (def- xa-sba-op-loop (le ll two-p pre body acc)
-  (->> (cons (list 'lbl le) acc) (xa-sba-s (if two-p "mov-rr 6 2;mov-rr 7 3;mov-rr 8 1;mov-rr 9 4" "mov-rr 6 2;mov-rr 7 1;mov-rr 8 4")) (xa-sba-dups pre) (cons (list 'lbl ll)) (xa-sba-s (if two-p "ldr-q 0 6 0;ldr-q 1 7 0" "ldr-q 0 6 0")) (xa-sba-s body)
-    (xa-sba-s (if two-p "str-q 0 8 0;add-i 6 6 16;add-i 7 7 16;add-i 8 8 16;sub-i 9 9 4" "str-q 0 7 0;add-i 6 6 16;add-i 7 7 16;sub-i 8 8 4")) (cons (list 'cbnz (if two-p 9 8) ll)) (xa-sba-s "mov-rr 0 4;b .Lqh")))
+  (->> (xa-cl2 'lbl le acc) (xa-sba-s (if two-p "mov-rr 6 2;mov-rr 7 3;mov-rr 8 1;mov-rr 9 4" "mov-rr 6 2;mov-rr 7 1;mov-rr 8 4")) (xa-sba-dups pre) (xa-cl2 'lbl ll) (xa-sba-s (if two-p "ldr-q 0 6 0;ldr-q 1 7 0" "ldr-q 0 6 0")) (xa-sba-s body)
+    (xa-sba-s (if two-p "str-q 0 8 0;add-i 6 6 16;add-i 7 7 16;add-i 8 8 16;sub-i 9 9 4" "str-q 0 7 0;add-i 6 6 16;add-i 7 7 16;sub-i 8 8 4")) (xa-cl3 'cbnz (if two-p 9 8) ll) (xa-sba-s "mov-rr 0 4;b .Lqh")))
 ;; Emit AArch64 NEON `rt_simd_batch_hw(x0=opm, x1=p0, x2=p1, x3=p2, x4=p3, x5=p4) -> x0`.
 (def- xa-a64-simd-batch-ir (lbl)
   (reverse
@@ -746,15 +744,15 @@
 ;; Emit one output pixel (4x4 RGBA block at byte offset `off`) of AArch64 NEON box4x4 into `vd.8h` ([px0+px2 | px1+px3]).
 (def- xa-r5a-box4x4-px (off vd acc)
   (->> acc
-    (cons (list 'ldr-q 0 7 off)) (cons (list 'ldr-q 1 8 off))
-    (cons (list 'ldr-q 2 9 off)) (cons (list 'ldr-q 3 10 off))
+    (xa-cl4 'ldr-q 0 7 off) (xa-cl4 'ldr-q 1 8 off)
+    (xa-cl4 'ldr-q 2 9 off) (xa-cl4 'ldr-q 3 10 off)
     (xa-sba-s "r3 773849088 16 0 1;r3 1847590912 17 0 1;r3 773853184 16 16 2;r3 1847595008 17 17 2;r3 773853184 16 16 3;r3 1847595008 17 17 3")
-    (cons (list 'v-add 'h8 vd 16 17))))
+    (xa-cl5 'v-add 'h8 vd 16 17)))
 
 ;; Emit one source row (24 B, 0 overread) of AArch64 NEON 3:2 bilinear horizontal pass into (v-lo.8h, v-hi.8h).
 (def- xa-r5a-bilin32-hrow (base v-lo v-hi acc)
   (->> acc
-    (cons (list 'ldr-q 0 base 0)) (cons (list 'ldr-d 1 base 16))
+    (xa-cl4 'ldr-q 0 base 0) (xa-cl4 'ldr-d 1 base 16)
     (xa-sba-s "r3 1308631040 2 0 28;r3 1308631040 3 0 29")
     (cons (xa-r4a-r3 773898240 v-lo 2 30)) (cons (xa-r4a-r3 773853184 v-lo v-lo 3))
     (cons (xa-r4a-r3 1847640064 v-hi 2 30)) (cons (xa-r4a-r3 1847595008 v-hi v-hi 3))))
@@ -763,7 +761,7 @@
 (def- xa-r5a-bilin32-vout (dst-reg acc)
   (->> acc
     (xa-sba-s "v-add h8 4 22 22;v-add h8 4 4 22;v-add h8 4 4 20;v-add h8 5 23 23;v-add h8 5 5 23;v-add h8 5 5 21;r2 252480512 4 4;r2 1326222336 4 5")
-    (cons (list 'str-q 4 dst-reg 0))))
+    (xa-cl4 'str-q 4 dst-reg 0)))
 
 ;; Emit standalone AArch64 NEON `rt_r5_resize_hw(x0=fbm, x1=dp, x2=rp, x3=pp, x4=rb) -> x0=done` for flt=12 bpp=5/6.
 (def- xa-r5a-resize-ir (lbl)

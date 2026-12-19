@@ -902,8 +902,7 @@
 (def- xa-vlin-sv-load-val-elems (src idx end acc st)
   (if (fx>= idx end)
     (cons acc st)
-    (let ((r (xa-air-l-emit1 "ve" "val" "l.load"
-               (list (xa-air-top "val") (xa-air-vop src) (xa-air-iop (fx+ 11 (fx* 8 idx)))) st)))
+    (let ((r (xa-air-l-e3 "ve" "val" "l.load" (xa-air-top "val") (xa-air-vop src) (xa-air-iop (fx+ 11 (fx* 8 idx))) st)))
       (xa-vlin-sv-load-val-elems src (fx+ idx 1) end (cons (xa-air-vop (car r)) acc) (cdr r)))))
 
 ;; Loads boxed `val` elements across `(src lo hi)` segments and constructs a fresh plain vector via `h.vec.new`.
@@ -920,20 +919,17 @@
   (cond
     ((fx<= nbytes 0) st)
     ((fx>= nbytes 8)
-     (let* ((lr (xa-air-l-emit1 "vw" "i64" "l.load"
-                  (list (xa-air-top "i64") (xa-air-vop src) (xa-air-iop src-off)) st))
+     (let* ((lr (xa-air-l-e3 "vw" "i64" "l.load" (xa-air-top "i64") (xa-air-vop src) (xa-air-iop src-off) st))
             (st1 (xa-air-l-emit-0 "l.store"
                    (list (xa-air-top "i64") (xa-air-vop p) (xa-air-iop dst-off) (xa-air-vop (car lr))) (cdr lr))))
        (xa-vlin-sv-copy-bytes p (fx+ dst-off 8) src (fx+ src-off 8) (fx- nbytes 8) st1)))
     ((fx>= nbytes 4)
-     (let* ((lr (xa-air-l-emit1 "vd" "i32" "l.load"
-                  (list (xa-air-top "i32") (xa-air-vop src) (xa-air-iop src-off)) st))
+     (let* ((lr (xa-air-l-e3 "vd" "i32" "l.load" (xa-air-top "i32") (xa-air-vop src) (xa-air-iop src-off) st))
             (st1 (xa-air-l-emit-0 "l.store"
                    (list (xa-air-top "i32") (xa-air-vop p) (xa-air-iop dst-off) (xa-air-vop (car lr))) (cdr lr))))
        (xa-vlin-sv-copy-bytes p (fx+ dst-off 4) src (fx+ src-off 4) (fx- nbytes 4) st1)))
     (t
-     (let* ((lr (xa-air-l-emit1 "vb" "i8" "l.load"
-                  (list (xa-air-top "i8") (xa-air-vop src) (xa-air-iop src-off)) st))
+     (let* ((lr (xa-air-l-e3 "vb" "i8" "l.load" (xa-air-top "i8") (xa-air-vop src) (xa-air-iop src-off) st))
             (st1 (xa-air-l-emit-0 "l.store"
                    (list (xa-air-top "i8") (xa-air-vop p) (xa-air-iop dst-off) (xa-air-vop (car lr))) (cdr lr))))
        (xa-vlin-sv-copy-bytes p (fx+ dst-off 1) src (fx+ src-off 1) (fx- nbytes 1) st1)))))
@@ -954,7 +950,7 @@
          (rawb (fx+ 16 (fx* out stride)))
          (totb (fxand (fx+ rawb 7) -8))
          (hdr (fx+ (fx* totb 256) sub))
-         (pr (xa-air-l-emit1 "vp" "ptr" "l.alloc" (list (xa-air-iop totb) (xa-air-iop hdr)) st))
+         (pr (xa-air-l-e2 "vp" "ptr" "l.alloc" (xa-air-iop totb) (xa-air-iop hdr) st))
          (p (car pr))
          (st1 (xa-air-l-emit-0 "l.store"
                 (list (xa-air-top "i64") (xa-air-vop p) (xa-air-iop 8) (xa-air-iop out)) (cdr pr)))
@@ -1166,21 +1162,21 @@
 ;; Emit `|do - so| >=u cnt` branch guard for self-aliasing `u8-vec-copy` (`0 <= do, so <= 2^28`, overflow-free).
 (def- xa-air-h2l-u8copy-abs-guard (do-op so-op cnt-op fail src st)
   (let* ((d0 (if (null do-op) '(imm-i 0) do-op)) (s0 (if (null so-op) '(imm-i 0) so-op))
-         (df (xa-air-h2l-emit-fresh "i64" "l.sub" (list d0 s0) st))
-         (ng (xa-air-h2l-emit-fresh "b1" "l.lt" (list (xa-air-vop (car df)) '(imm-i 0)) (cdr df)))
-         (nd (xa-air-h2l-emit-fresh "i64" "l.sub" (list '(imm-i 0) (xa-air-vop (car df))) (cdr ng)))
-         (ad (xa-air-h2l-emit-fresh "i64" "l.select" (list (xa-air-vop (car ng)) (xa-air-vop (car nd)) (xa-air-vop (car df))) (cdr nd))))
-    (xa-air-h2l-guard "l.uge" (list (xa-air-vop (car ad)) cnt-op) fail src (cdr ad))))
+         (df (xa-air-h2l-ef2 "i64" "l.sub" d0 s0 st))
+         (ng (xa-air-h2l-ef2 "b1" "l.lt" (xa-air-vop (car df)) '(imm-i 0) (cdr df)))
+         (nd (xa-air-h2l-ef2 "i64" "l.sub" '(imm-i 0) (xa-air-vop (car df)) (cdr ng)))
+         (ad (xa-air-h2l-ef3 "i64" "l.select" (xa-air-vop (car ng)) (xa-air-vop (car nd)) (xa-air-vop (car df)) (cdr nd))))
+    (xa-air-h2l-gd2 "l.uge" (xa-air-vop (car ad)) cnt-op fail src (cdr ad))))
 
 ;; Guard `rt_w1f_u8_copy_fast` on `db != sb || |doff - soff| >= cnt` so disjoint self-copies avoid `rt_fbip_u8_vec_copy`.
 (def xa-air-h2l-u8copy-disj-guard (same-p db sb do-op so-op cnt-op fail src st)
   (cond
-    ((and (null do-op) (null so-op)) (xa-air-h2l-guard "l.ne" (list (xa-air-vop db) (xa-air-vop sb)) fail src st))
+    ((and (null do-op) (null so-op)) (xa-air-h2l-gd2 "l.ne" (xa-air-vop db) (xa-air-vop sb) fail src st))
     (same-p (xa-air-h2l-u8copy-abs-guard do-op so-op cnt-op fail src st))
     (t
      (let* ((ok (xa-air-h2l-fresh-blk st))
             (chk (xa-air-h2l-fresh-blk (cdr ok)))
-            (ne (xa-air-h2l-emit-fresh "b1" "l.ne" (list (xa-air-vop db) (xa-air-vop sb)) (cdr chk)))
+            (ne (xa-air-h2l-ef2 "b1" "l.ne" (xa-air-vop db) (xa-air-vop sb) (cdr chk)))
             (s1 (xa-air-h2l-close-blk (xa-air-h2l-br-term (car ne) (car ok) nil (car chk) nil src) (cdr ne))))
        (->> (xa-air-h2l-u8copy-abs-guard do-op so-op cnt-op fail src (xa-air-h2l-open-blk (car chk) nil nil s1))
          (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car ok) nil src))
@@ -1190,20 +1186,18 @@
 ;; and spans in bounds), jumping both paths straight to `jblk` with `dv` so PWF eliminates `rt_fbip_u8_vec_copy`.
 (def xa-air-h2l-u8copy-fast (dv sv do-op so-op cnt-op jblk src st)
   (let* ((ov (xa-air-h2l-fresh-blk st))
-         (db (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list dv) (cdr ov)))
-         (sb (if (equal dv sv) db (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list sv) (cdr db))))
-         (dp0 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car db)) (xa-air-iop 11)) (cdr sb)))
-         (dp (if (null do-op) dp0 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car dp0)) do-op) (cdr dp0))))
-         (sp0 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car sb)) (xa-air-iop 11)) (cdr dp)))
-         (sp (if (null so-op) sp0 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car sp0)) so-op) (cdr sp0))))
+         (db (xa-air-h2l-ef1 "i64" "l.val.bits" dv (cdr ov)))
+         (sb (if (equal dv sv) db (xa-air-h2l-ef1 "i64" "l.val.bits" sv (cdr db))))
+         (dp0 (xa-air-h2l-ef2 "i64" "l.add" (list 'var (car db)) (xa-air-iop 11) (cdr sb)))
+         (dp (if (null do-op) dp0 (xa-air-h2l-ef2 "i64" "l.add" (list 'var (car dp0)) do-op (cdr dp0))))
+         (sp0 (xa-air-h2l-ef2 "i64" "l.add" (list 'var (car sb)) (xa-air-iop 11) (cdr dp)))
+         (sp (if (null so-op) sp0 (xa-air-h2l-ef2 "i64" "l.add" (list 'var (car sp0)) so-op (cdr sp0))))
          (s0 (xa-air-h2l-u8copy-disj-guard (equal dv sv) (car db) (car sb) do-op so-op cnt-op (car ov) src (cdr sp)))
-         (s1 (xa-air-h2l-emit-inst (xa-air-mk-inst nil "call.rt"
-               (list (list 'imm-sym "rt_w1f_u8_copy_fast") (list 'var (car dp)) (list 'var (car sp)) cnt-op) nil src nil) s0))
-         (s2 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (xa-air-v-op-arg1 dv)) src) s1))
-         (s3 (xa-air-h2l-emit-inst (xa-air-mk-inst nil "call.rt"
-               (list (list 'imm-sym "rt_w1d_u8_move") (list 'var (car dp)) (list 'var (car sp)) cnt-op) nil src nil)
+         (s1 (xa-air-h2l-emit-inst (xa-air-mki4 nil "call.rt" (list 'imm-sym "rt_w1f_u8_copy_fast") (list 'var (car dp)) (list 'var (car sp)) cnt-op nil src nil) s0))
+         (s2 (xa-air-h2l-close-blk (xa-air-h2l-jt1 jblk (xa-air-v-op-arg1 dv) src) s1))
+         (s3 (xa-air-h2l-emit-inst (xa-air-mki4 nil "call.rt" (list 'imm-sym "rt_w1d_u8_move") (list 'var (car dp)) (list 'var (car sp)) cnt-op nil src nil)
                (xa-air-h2l-open-blk (car ov) nil (list "cold") s2))))
-    (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (xa-air-v-op-arg1 dv)) src) s3)))
+    (xa-air-h2l-close-blk (xa-air-h2l-jt1 jblk (xa-air-v-op-arg1 dv) src) s3)))
 
 ;; Seed candidate map `sr -> x` for `(l.sar x 3)` defs with `x` in `sh3-m` and `sr` absent from `frefs`.
 (def- xa-air-t32-seed-cands (ks sar3-m sh3-m frefs acc)
@@ -1662,7 +1656,7 @@
         ((or ult-hit le-hit) (xa-air-dsb-rw-iv iv (fx+ i 1) n def-m len-m fit-m span-m sub-m vt t0-m
                    (cons (xa-air-mk-inst (xa-air-inst-dsts ins) "l.eq" '((imm-i 0) (imm-i 0)) nil (xa-air-inst-src ins) nil) acc) t))
         (ult-ub (xa-air-dsb-rw-iv iv (fx+ i 1) n def-m len-m fit-m span-m sub-m vt t0-m
-                  (cons (xa-air-mk-inst (xa-air-inst-dsts ins) "l.ge" (list (car as) '(imm-i 0)) nil (xa-air-inst-src ins) nil) acc) t))
+                  (cons (xa-air-mki2 (xa-air-inst-dsts ins) "l.ge" (car as) '(imm-i 0) nil (xa-air-inst-src ins) nil) acc) t))
         ((not hit) (xa-air-dsb-rw-iv iv (fx+ i 1) n def-m len-m fit-m span-m sub-m vt t0-m (cons ins acc) chg))
         (t (let* ((mv (xa-air-v-op-arg1 (car as))) (sp (xa-air-dsb-match-span mv def-m)))
              (cond
@@ -1677,11 +1671,11 @@
                             (pairp di) (equal (car di) "l.sar") (fx= (xa-list-len (cdr di)) 2) (eq (xa-air-v-op-tag (nth 2 di)) 'imm-i)
                             (let ((s (xa-air-v-op-arg1 (nth 2 di)))) (and (xa-air-s3-fixnum-p s) (fx>= s 3) (fx<= s 63))))))
                 (xa-air-dsb-rw-iv iv (fx+ i 1) n def-m len-m fit-m span-m sub-m vt t0-m
-                  (cons (xa-air-mk-inst (xa-air-inst-dsts ins) "l.ge" (list (xa-air-vop (car sp)) '(imm-i 0)) nil (xa-air-inst-src ins) nil) acc) t))
+                  (cons (xa-air-mki2 (xa-air-inst-dsts ins) "l.ge" (xa-air-vop (car sp)) '(imm-i 0) nil (xa-air-inst-src ins) nil) acc) t))
                ((and (pairp sp) (pairp (xa-air-dsb-hi-len (cdr sp) def-m len-m))
                      (xa-air-dsb-idx-ge0-p (car sp) def-m len-m fit-m span-m))
                 (xa-air-dsb-rw-iv iv (fx+ i 1) n def-m len-m fit-m span-m sub-m vt t0-m
-                  (cons (xa-air-mk-inst (xa-air-inst-dsts ins) "l.le" (list (xa-air-vop (car sp)) (xa-air-vop (cdr sp))) nil (xa-air-inst-src ins) nil) acc) t))
+                  (cons (xa-air-mki2 (xa-air-inst-dsts ins) "l.le" (xa-air-vop (car sp)) (xa-air-vop (cdr sp)) nil (xa-air-inst-src ins) nil) acc) t))
                ((null sp)
                 (let ((md (get def-m mv)))
                   (if (not (and (pairp md) (equal (car md) "l.or") (fx= (xa-list-len (cdr md)) 2)

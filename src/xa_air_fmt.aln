@@ -38,22 +38,22 @@
          ((and (equal hd "kind") (equal n 2))
           (let ((k (xa-air-ident-str (nth 1 form))))
             (if (and (stringp k) (or (equal k "list") (not (null (xa-air-kind-info k)))))
-              (xa-air-ok (list "kind" k))
+              (xa-air-ok2 "kind" k)
               (xa-air-err "air-parse: invalid kind in fact"))))
          ((and (equal hd "tag") (equal n 2))
           (let ((tg (nth 1 form)))
             (if (and (numberp tg) (>= tg 0) (<= tg 7))
-              (xa-air-ok (list "tag" tg))
+              (xa-air-ok2 "tag" tg)
               (xa-air-err "air-parse: invalid tag in fact"))))
          ((and (equal hd "range") (equal n 3))
           (let ((lo (nth 1 form))
                 (hi (nth 2 form)))
             (if (and (numberp lo) (numberp hi) (<= lo hi))
-              (xa-air-ok (list "range" lo hi))
+              (xa-air-ok3 "range" lo hi)
               (xa-air-err "air-parse: invalid range in fact"))))
          ((and (equal hd "len-of") (equal n 2))
           (let ((vn (xa-air-val-ident-str (nth 1 form))))
-            (if (stringp vn) (xa-air-ok (list "len-of" vn)) (xa-air-err "air-parse: invalid len-of in fact"))))
+            (if (stringp vn) (xa-air-ok2 "len-of" vn) (xa-air-err "air-parse: invalid len-of in fact"))))
          ((and (or (equal hd "len-is") (equal hd "len-class")) (equal n 2))
           (let ((f (list hd (if (equal hd "len-is") (nth 1 form) (xa-air-ident-str (nth 1 form))))))
             (if (xa-air-fact-valid-p f) (xa-air-ok f) (xa-air-err (cat "air-parse: invalid " (cat hd " in fact"))))))
@@ -73,7 +73,7 @@
   (cond
     ((symbolp form)
      (let ((nm (xa-air-val-ident-str form)))
-       (if (null nm) (xa-air-err "air-parse: invalid param name") (xa-air-ok (list nm "val" nil)))))
+       (if (null nm) (xa-air-err "air-parse: invalid param name") (xa-air-ok3 nm "val" nil))))
     ((and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 2))
      (let ((nm (xa-air-val-ident-str (car form))))
        (if (null nm)
@@ -83,21 +83,21 @@
              tr
              (let ((rest (cdr (cdr form))))
                (cond
-                 ((null rest) (xa-air-ok (list nm (cdr tr) nil)))
+                 ((null rest) (xa-air-ok3 nm (cdr tr) nil))
                  ((null (cdr rest))
                   (let ((f1 (car rest)))
                     (if (null f1)
-                      (xa-air-ok (list nm (cdr tr) nil))
+                      (xa-air-ok3 nm (cdr tr) nil)
                       (let ((sfr (xa-air-parse-fact f1)))
                         (cond
-                          ((not (xa-air-err-p sfr)) (xa-air-ok (list nm (cdr tr) (list (cdr sfr)))))
+                          ((not (xa-air-err-p sfr)) (xa-air-ok3 nm (cdr tr) (list (cdr sfr))))
                           ((and (pairp f1) (xa-air-proper-list-p f1))
                            (let ((lfr (xa-air-parse-facts-loop f1 nil)))
-                             (if (xa-air-err-p lfr) lfr (xa-air-ok (list nm (cdr tr) (cdr lfr))))))
+                             (if (xa-air-err-p lfr) lfr (xa-air-ok3 nm (cdr tr) (cdr lfr)))))
                           (t sfr))))))
                  (t
                   (let ((fr (xa-air-parse-facts-loop rest nil)))
-                    (if (xa-air-err-p fr) fr (xa-air-ok (list nm (cdr tr) (cdr fr)))))))))))))
+                    (if (xa-air-err-p fr) fr (xa-air-ok3 nm (cdr tr) (cdr fr))))))))))))
     (t (xa-air-err "air-parse: malformed parameter"))))
 
 ;; Tail-recursively parses a parameter list into canonical (name type facts) entries.
@@ -169,24 +169,24 @@
 ;; Parses an (f ...) float immediate payload, accepting numbers, hex bit patterns, and special floats.
 (def xa-air-parse-operand-f (v)
   (cond
-    ((f64p v) (xa-air-ok (list 'imm-f (f64->str v))))
-    ((numberp v) (xa-air-ok (list 'imm-f (f64->str (f64 v)))))
+    ((f64p v) (xa-air-ok2 'imm-f (f64->str v)))
+    ((numberp v) (xa-air-ok2 'imm-f (f64->str (f64 v))))
     ((symbolp v)
      (let ((s (symbol-to-string v)))
        (if (xa-air-hex-imm-p s)
-         (xa-air-ok (list 'imm-f s))
+         (xa-air-ok2 'imm-f s)
          (let ((sp (xa-air-special-float-str s)))
            (if (stringp sp)
-             (xa-air-ok (list 'imm-f sp))
+             (xa-air-ok2 'imm-f sp)
              (xa-air-err (cat "air-parse: invalid (f ...) float literal " s)))))))
     ((stringp v)
      (cond
-       ((xa-air-hex-imm-p v) (xa-air-ok (list 'imm-f v)))
-       ((xa-std-fl-lit-p v) (xa-air-ok (list 'imm-f (f64->str (f64 v)))))
+       ((xa-air-hex-imm-p v) (xa-air-ok2 'imm-f v))
+       ((xa-std-fl-lit-p v) (xa-air-ok2 'imm-f (f64->str (f64 v))))
        (t
         (let ((sp (xa-air-special-float-str v)))
           (if (stringp sp)
-            (xa-air-ok (list 'imm-f sp))
+            (xa-air-ok2 'imm-f sp)
             (xa-air-err (cat "air-parse: invalid (f ...) float literal " v)))))))
     (t (xa-air-err "air-parse: invalid (f ...) operand"))))
 
@@ -197,42 +197,42 @@
     ((equal form t) (xa-air-ok (list 'imm-t)))
     ((symbolp form)
      (let ((s (symbol-to-string form)))
-       (if (fx> (len s) 0) (xa-air-ok (list 'var s)) (xa-air-err "air-parse: empty var name"))))
-    ((numberp form) (xa-air-ok (list 'imm-i form)))
-    ((f64p form) (xa-air-ok (list 'imm-f (f64->str form))))
-    ((stringp form) (xa-air-ok (list 'imm-str form)))
+       (if (fx> (len s) 0) (xa-air-ok2 'var s) (xa-air-err "air-parse: empty var name"))))
+    ((numberp form) (xa-air-ok2 'imm-i form))
+    ((f64p form) (xa-air-ok2 'imm-f (f64->str form)))
+    ((stringp form) (xa-air-ok2 'imm-str form))
     ((and (pairp form) (xa-air-proper-list-p form))
      (let ((hd (xa-air-ident-str (car form)))
            (n (xa-list-len form)))
        (cond
-         ((and (equal hd "i") (equal n 2) (numberp (nth 1 form))) (xa-air-ok (list 'imm-i (nth 1 form))))
+         ((and (equal hd "i") (equal n 2) (numberp (nth 1 form))) (xa-air-ok2 'imm-i (nth 1 form)))
          ((and (equal hd "f") (equal n 2)) (xa-air-parse-operand-f (nth 1 form)))
          ((and (equal hd "sym") (equal n 2))
           ;; Unlike identifiers, literal symbols may have an empty name (`||`).
           (let ((v (nth 1 form)))
             (cond
-              ((symbolp v) (xa-air-ok (list 'imm-sym (symbol-to-string v))))
-              ((stringp v) (xa-air-ok (list 'imm-sym (string-downcase v))))
+              ((symbolp v) (xa-air-ok2 'imm-sym (symbol-to-string v)))
+              ((stringp v) (xa-air-ok2 'imm-sym (string-downcase v)))
               (t (xa-air-err "air-parse: invalid (sym ...) operand")))))
-         ((and (equal hd "str") (equal n 2) (stringp (nth 1 form))) (xa-air-ok (list 'imm-str (nth 1 form))))
+         ((and (equal hd "str") (equal n 2) (stringp (nth 1 form))) (xa-air-ok2 'imm-str (nth 1 form)))
          ((and (equal hd "data") (equal n 2))
           (let ((lbl (xa-air-ident-str (nth 1 form))))
-            (if (null lbl) (xa-air-err "air-parse: invalid (data ...) operand") (xa-air-ok (list 'imm-data lbl)))))
+            (if (null lbl) (xa-air-err "air-parse: invalid (data ...) operand") (xa-air-ok2 'imm-data lbl))))
          ((and (equal hd "type") (equal n 2))
           (let ((tr (xa-air-parse-type (nth 1 form))))
-            (if (xa-air-err-p tr) tr (xa-air-ok (list 'imm-type (cdr tr))))))
+            (if (xa-air-err-p tr) tr (xa-air-ok2 'imm-type (cdr tr)))))
          ((and (equal hd "kind") (equal n 2))
           (let ((k (xa-air-ident-str (nth 1 form))))
             (if (xa-air-guard-kind-p k)
-              (xa-air-ok (list 'imm-kind k))
+              (xa-air-ok2 'imm-kind k)
               (xa-air-err "air-parse: unknown kind in (kind ...)"))))
          ((and (equal hd "fact") (equal n 2))
           (let ((fr (xa-air-parse-fact (nth 1 form))))
-            (if (xa-air-err-p fr) fr (xa-air-ok (list 'imm-fact (cdr fr))))))
+            (if (xa-air-err-p fr) fr (xa-air-ok2 'imm-fact (cdr fr)))))
          ((equal hd "blk") (xa-air-err "air-parse: nested (blk ...) not allowed inside block-ref args"))
          ((or (equal hd "v") (equal hd "vec"))
           (let ((tr (xa-air-parse-type form)))
-            (if (xa-air-err-p tr) tr (xa-air-ok (list 'imm-type (cdr tr))))))
+            (if (xa-air-err-p tr) tr (xa-air-ok2 'imm-type (cdr tr)))))
          (t (xa-air-err "air-parse: malformed operand form")))))
     (t (xa-air-err "air-parse: malformed operand"))))
 
@@ -250,13 +250,13 @@
      (let ((bn (xa-air-ident-str form)))
        (if (null bn)
          (xa-air-err "air-parse: block ref name must be non-empty symbol or string")
-         (xa-air-ok (list 'blk-ref bn nil)))))
+         (xa-air-ok3 'blk-ref bn nil))))
     ((and (pairp form) (xa-air-proper-list-p form))
      (let ((bn (xa-air-ident-str (car form))))
        (if (null bn)
          (xa-air-err "air-parse: block ref name must be non-empty symbol or string")
          (let ((ar (xa-air-parse-blk-ref-args (cdr form) nil)))
-           (if (xa-air-err-p ar) ar (xa-air-ok (list 'blk-ref bn (cdr ar))))))))
+           (if (xa-air-err-p ar) ar (xa-air-ok3 'blk-ref bn (cdr ar)))))))
     (t (xa-air-err "air-parse: malformed block ref"))))
 
 ;; Parses any instruction operand, routing (blk ...) forms to block-ref parsing and others to simple operands.
@@ -311,7 +311,7 @@
 ;; Parses trailing instruction/terminator clauses into (facts src attrs), enforcing uniqueness and domains.
 (def- xa-air-parse-clauses-loop (xs facts src attrs)
   (if (null xs)
-    (xa-air-ok (list facts src (reverse attrs)))
+    (xa-air-ok3 facts src (reverse attrs))
     (let ((cl (car xs)))
       (if (not (and (pairp cl) (xa-air-proper-list-p cl)))
         (xa-air-err "air-parse: malformed trailing clause")
@@ -393,15 +393,15 @@
   (if (and (pairp a0) (xa-air-proper-list-p a0) (equal (xa-air-ident-str (car a0)) "type"))
     (xa-air-parse-simple-operand a0)
     (let ((tr (xa-air-parse-type a0)))
-      (if (xa-air-err-p tr) tr (xa-air-ok (list 'imm-type (cdr tr)))))))
+      (if (xa-air-err-p tr) tr (xa-air-ok2 'imm-type (cdr tr))))))
 
 ;; Parses a leading symbol argument, promoting bare symbols or strings to (imm-sym ...) immediates.
 (def- xa-air-parse-sym-arg0 (a0)
   (cond
     ((and (symbolp a0) (not (equal a0 t)))
      (let ((s (symbol-to-string a0)))
-       (if (fx> (len s) 0) (xa-air-ok (list 'imm-sym s)) (xa-air-err "air-parse: empty symbol arg"))))
-    ((stringp a0) (if (fx> (len a0) 0) (xa-air-ok (list 'imm-sym a0)) (xa-air-err "air-parse: empty string arg")))
+       (if (fx> (len s) 0) (xa-air-ok2 'imm-sym s) (xa-air-err "air-parse: empty symbol arg"))))
+    ((stringp a0) (if (fx> (len a0) 0) (xa-air-ok2 'imm-sym a0) (xa-air-err "air-parse: empty string arg")))
     (t (xa-air-parse-operand a0))))
 
 ;; Checks whether a string is a valid runtime guard kind (header kinds plus fix, nil, number, and list).
@@ -415,7 +415,7 @@
     (xa-air-parse-simple-operand a0)
     (let ((k (xa-air-ident-str a0)))
       (if (xa-air-guard-kind-p k)
-        (xa-air-ok (list 'imm-kind k))
+        (xa-air-ok2 'imm-kind k)
         (xa-air-err (cat "air-parse: unknown kind " (if (stringp k) k "")))))))
 
 ;; Parses the refinement fact argument of h.refine, accepting bare fact syntax or (fact ...).
@@ -423,7 +423,7 @@
   (if (and (pairp a1) (xa-air-proper-list-p a1) (equal (xa-air-ident-str (car a1)) "fact"))
     (xa-air-parse-simple-operand a1)
     (let ((fr (xa-air-parse-fact a1)))
-      (if (xa-air-err-p fr) fr (xa-air-ok (list 'imm-fact (cdr fr)))))))
+      (if (xa-air-err-p fr) fr (xa-air-ok2 'imm-fact (cdr fr))))))
 
 ;; Parses a switch or h.case arm key (integer, symbol, string, (i ...), or (sym ...)).
 (def- xa-air-parse-sw-key (k)
@@ -448,7 +448,7 @@
       (if (xa-air-err-p kr)
         kr
         (let ((br1 (xa-air-parse-blk-ref (nth 1 arm))))
-          (if (xa-air-err-p br1) br1 (xa-air-ok (list 'sw-arm (cdr kr) (cdr br1)))))))))
+          (if (xa-air-err-p br1) br1 (xa-air-ok3 'sw-arm (cdr kr) (cdr br1))))))))
 
 ;; Tail-recursively parses a list of switch arms into sw-arm records.
 (def- xa-air-parse-sw-arms-loop (xs acc)
@@ -589,7 +589,7 @@
            (if (xa-air-err-p r0)
              r0
              (let ((r1 (xa-air-parse-fact-arg (nth 1 raw-args))))
-               (if (xa-air-err-p r1) r1 (xa-air-ok (list (cdr r0) (cdr r1))))))))
+               (if (xa-air-err-p r1) r1 (xa-air-ok2 (cdr r0) (cdr r1)))))))
         ((and (equal op "h.catch.enter") (equal n 1))
          (let ((br1 (if (and (pairp a0) (xa-air-proper-list-p a0) (equal (xa-air-ident-str (car a0)) "blk"))
                       (xa-air-parse-blk-ref (cdr a0))
@@ -631,16 +631,16 @@
   (cond
     ((symbolp spec)
      (let ((nm (xa-air-val-ident-str spec)))
-       (if (null nm) (xa-air-err "air-parse: invalid dst name") (xa-air-ok (list nm "val")))))
+       (if (null nm) (xa-air-err "air-parse: invalid dst name") (xa-air-ok2 nm "val"))))
     ((stringp spec)
      (let ((nm (xa-air-val-ident-str spec)))
-       (if (null nm) (xa-air-err "air-parse: invalid dst name") (xa-air-ok (list nm "val")))))
+       (if (null nm) (xa-air-err "air-parse: invalid dst name") (xa-air-ok2 nm "val"))))
     ((and (pairp spec) (xa-air-proper-list-p spec) (equal (xa-list-len spec) 2))
      (let ((nm (xa-air-val-ident-str (car spec))))
        (if (null nm)
          (xa-air-err "air-parse: dst name must be non-empty symbol or string (not t)")
          (let ((tr (xa-air-parse-type (nth 1 spec))))
-           (if (xa-air-err-p tr) tr (xa-air-ok (list nm (cdr tr))))))))
+           (if (xa-air-err-p tr) tr (xa-air-ok2 nm (cdr tr)))))))
     (t (xa-air-err "air-parse: malformed dst spec"))))
 
 ;; Tail-recursively parses a multi-destination list for instructions returning multiple SSA values.
@@ -738,13 +738,13 @@
         ((xa-air-err-p cnd) cnd)
         ((xa-air-err-p b1) b1)
         ((xa-air-err-p b2) b2)
-        (t (xa-air-ok (list (cdr cnd) (cdr b1) (cdr b2))))))))
+        (t (xa-air-ok3 (cdr cnd) (cdr b1) (cdr b2)))))))
 
 ;; Splits flat switch arguments at the (default ...) clause into arms, default, and trailing clauses.
 (def- xa-air-split-switch-flat (xs acc)
   (cond
     ((null xs) (xa-air-err "air-parse: switch missing (default ...) clause"))
-    ((xa-air-default-clause-p (car xs)) (xa-air-ok (list (reverse acc) (car xs) (cdr xs))))
+    ((xa-air-default-clause-p (car xs)) (xa-air-ok3 (reverse acc) (car xs) (cdr xs)))
     (t (xa-air-split-switch-flat (cdr xs) (cons (car xs) acc)))))
 
 ;; Parses a switch terminator in grouped or flat arm syntax along with its default target and clauses.
@@ -764,7 +764,7 @@
                 ((xa-air-err-p ar) ar)
                 ((xa-air-err-p dr) dr)
                 ((xa-air-err-p cr) cr)
-                (t (xa-air-ok (list (cons (cdr vr) (xa-append-fast (cdr ar) (list (cdr dr)))) (cdr cr))))))
+                (t (xa-air-ok2 (cons (cdr vr) (xa-append-fast (cdr ar) (list (cdr dr)))) (cdr cr)))))
             (let ((sr (xa-air-split-switch-flat rest nil)))
               (if (xa-air-err-p sr)
                 sr
@@ -776,7 +776,7 @@
                     ((xa-air-err-p ar) ar)
                     ((xa-air-err-p dr) dr)
                     ((xa-air-err-p cr) cr)
-                    (t (xa-air-ok (list (cons (cdr vr) (xa-append-fast (cdr ar) (list (cdr dr)))) (cdr cr))))))))))))))
+                    (t (xa-air-ok2 (cons (cdr vr) (xa-append-fast (cdr ar) (list (cdr dr)))) (cdr cr)))))))))))))
 
 ;; Validates that a parsed terminator carries no (facts ...) clause and constructs the air-term record.
 (def- xa-air-finish-term (op args ci)
@@ -896,7 +896,7 @@
 ;; Registers block parameter SSA bindings into the function value table, rejecting duplicate names.
 (def- xa-air-reg-params-valtbl (params blk-id valtbl valord-rev vid)
   (if (null params)
-    (xa-air-ok (list valtbl valord-rev vid))
+    (xa-air-ok3 valtbl valord-rev vid)
     (let* ((p (car params))
            (pname (nth 0 p))
            (pty (nth 1 p))
@@ -911,7 +911,7 @@
 ;; Registers an instruction's SSA destination bindings into the value table, rejecting duplicate names.
 (def- xa-air-reg-dsts-valtbl (dsts op facts blk-id idx valtbl valord-rev vid)
   (if (null dsts)
-    (xa-air-ok (list valtbl valord-rev vid))
+    (xa-air-ok3 valtbl valord-rev vid)
     (let* ((d (car dsts))
            (dname (nth 0 d))
            (dty (nth 1 d)))
@@ -925,7 +925,7 @@
 ;; Walks all instructions in a block to populate the function's SSA value table and definition order.
 (def- xa-air-reg-insts-valtbl (insts i n blk-id valtbl valord-rev vid)
   (if (fx>= i n)
-    (xa-air-ok (list valtbl valord-rev vid))
+    (xa-air-ok3 valtbl valord-rev vid)
     (let* ((ins (vec-ref insts i))
            (dsts (xa-air-inst-dsts ins))
            (op (xa-air-inst-op ins))
@@ -939,7 +939,7 @@
 ;; Parses all blocks in a function while building its value table, definition order, and block-name index.
 (def- xa-air-parse-blocks-loop (bforms blk-id blk-acc valtbl valord-rev vid blkidx)
   (if (null bforms)
-    (xa-air-ok (list (reverse blk-acc) valtbl (reverse valord-rev) blkidx))
+    (xa-air-ok4 (reverse blk-acc) valtbl (reverse valord-rev) blkidx)
     (let ((br1 (xa-air-parse-block (car bforms) blk-id)))
       (if (xa-air-err-p br1)
         br1
@@ -974,7 +974,7 @@
 ;; Parses a function's (attrs ...) clause, folding effects/caps bitmasks and preserving extra attributes.
 (def- xa-air-parse-fn-attrs-loop (xs effs caps attrs)
   (if (null xs)
-    (xa-air-ok (list effs caps (reverse attrs)))
+    (xa-air-ok3 effs caps (reverse attrs))
     (let ((x (car xs)))
       (cond
         ((xa-air-reserved-fn-attr-p x)
@@ -1027,7 +1027,7 @@
                      rr
                      (let* ((has-attrs (and (pairp body0) (pairp (car body0)) (xa-air-proper-list-p (car body0))
                                             (equal (xa-air-ident-str (car (car body0))) "attrs")))
-                            (ar (if has-attrs (xa-air-parse-fn-attrs-loop (cdr (car body0)) 0 0 nil) (xa-air-ok (list 0 0 nil))))
+                            (ar (if has-attrs (xa-air-parse-fn-attrs-loop (cdr (car body0)) 0 0 nil) (xa-air-ok3 0 0 nil)))
                             (bforms (if has-attrs (cdr body0) body0)))
                        (cond
                          ((xa-air-err-p ar) ar)
@@ -1090,12 +1090,12 @@
         ((not (xa-air-data-kind-valid-p kind)) (xa-air-err (cat "air-parse: invalid data kind " kind)))
         ((not (xa-air-v-data-payload-ok-p kind payload))
          (xa-air-err (xa-cat4 "air-parse: invalid " kind " data payload on " lbl)))
-        (t (xa-air-ok (list lbl kind payload)))))))
+        (t (xa-air-ok3 lbl kind payload))))))
 
 ;; Partitions top-level module body forms into (attrs ...), (data ...), and (func ...) lists.
 (def- xa-air-parse-mod-items (items data-acc fn-acc attr-acc)
   (if (null items)
-    (xa-air-ok (list (reverse data-acc) (reverse fn-acc) (reverse attr-acc)))
+    (xa-air-ok3 (reverse data-acc) (reverse fn-acc) (reverse attr-acc))
     (let ((it (car items)))
       (if (not (and (pairp it) (xa-air-proper-list-p it)))
         (xa-air-err "air-parse: malformed module item")
@@ -1872,7 +1872,7 @@
     (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins))
            (hit (and (pairp ds) (null (cdr ds)) (equal (xa-air-v-dst-name (car ds)) ivb-nm)
                      (equal (str (xa-air-inst-op ins)) "l.val.bits")))
-           (nins (if hit (xa-air-mk-inst ds "l.add" (list (list 'imm-i vk) (list 'imm-i 0)) nil (xa-air-inst-src ins) nil) ins)))
+           (nins (if hit (xa-air-mki2 ds "l.add" (list 'imm-i vk) (list 'imm-i 0) nil (xa-air-inst-src ins) nil) ins)))
       (xa-air-r2u-pin-iv insts (fx+ i 1) n ivb-nm vk (cons nins acc)))))
 
 (def- xa-air-r2u-clone-copy (lbids (hbid i64) blocks hname nxt-h lset-n sfx vren exit-on-true ivb-nm (vk i64) pin-p acc)
@@ -1888,7 +1888,7 @@
                   ((null tm) nil)
                   ((fx= b hbid)
                    (let ((tas (xa-air-r2u-ren-ops (xa-air-term-args tm) vren lset-n hname nxt-h sfx nil)))
-                     (xa-air-mk-term "jump" (list (if exit-on-true (nth 2 tas) (nth 1 tas))) (xa-air-term-src tm) nil)))
+                     (xa-air-mkt1 "jump" (if exit-on-true (nth 2 tas) (nth 1 tas)) (xa-air-term-src tm) nil)))
                   (t (xa-air-mk-term (xa-air-term-op tm)
                        (xa-air-r2u-ren-ops (xa-air-term-args tm) vren lset-n hname nxt-h sfx nil)
                        (xa-air-term-src tm) (xa-air-term-attrs tm)))))
@@ -1986,8 +1986,7 @@
          ;; Only loop-internal defs (`defset`) are renamed in `vren-t`; `he-blk` keeps its own block name, params & dsts!
          (vren-t (xa-air-r2u-build-vren defkeys tsfx (map)))
          (ht-tas (xa-air-r2u-ren-ops (xa-air-term-args (xa-air-blk-term hblk)) vren-t lset-n hname ht-nm tsfx nil))
-         (ht-ntm (xa-air-mk-term "jump" (list (if exit-on-true (nth 1 ht-tas) (nth 2 ht-tas)))
-                   (xa-air-term-src (xa-air-blk-term hblk)) nil))
+         (ht-ntm (xa-air-mkt1 "jump" (if exit-on-true (nth 1 ht-tas) (nth 2 ht-tas)) (xa-air-term-src (xa-air-blk-term hblk)) nil))
          (ht-blk (xa-air-mk-blk -1 ht-nm (xa-air-r2u-ren-dsts (xa-air-blk-params hblk) vren-t nil)
                    (xa-air-r2u-ren-insts (xa-air-blk-insts hblk) 0 (vec-len (xa-air-blk-insts hblk)) vren-t lset-n hname ht-nm tsfx nil)
                    ht-ntm (xa-air-r2u-strip-lh (xa-air-blk-attrs hblk) nil)))
@@ -2004,12 +2003,12 @@
          (pinsts (if need-hc
                    (let ((kv (fxshr (cdr ic) 3)))
                      (xa-air-list-to-vec (xa-append-fast (reverse (xa-air-opt-gvn-prefix (xa-air-blk-insts pblk) 0 (vec-len (xa-air-blk-insts pblk)) nil))
-                       (list (xa-air-mk-inst (list (list hc-nm "val")) "h.const" (list (list 'imm-i kv)) (list "fix" (list "range" kv kv)) nil nil)))))
+                       (list (xa-air-mki1 (list (list hc-nm "val")) "h.const" (list 'imm-i kv) (list "fix" (list "range" kv kv)) nil nil)))))
                    (xa-air-blk-insts pblk)))
          (p-bref (car (xa-air-term-args ptm)))
          (p-args (if need-hc (xa-air-uiv-set-nth (nth 2 p-bref) pos (list 'var hc-nm) nil) (nth 2 p-bref)))
          (npblk (xa-air-mk-blk pre-bid (xa-air-blk-name pblk) (xa-air-blk-params pblk) pinsts
-                  (xa-air-mk-term "jump" (list (list 'blk-ref h0-nm p-args)) (xa-air-term-src ptm) (xa-air-term-attrs ptm))
+                  (xa-air-mkt1 "jump" (list 'blk-ref h0-nm p-args) (xa-air-term-src ptm) (xa-air-term-attrs ptm))
                   (xa-air-blk-attrs pblk)))
          (drop-m (if he-clone-p (put lset hexit t) lset))
          (blks1 (xa-air-r2u-keep-blks blocks 0 nb pre-bid npblk drop-m nil))
@@ -2051,7 +2050,7 @@
             (lane (if (not (null h0)) 0 1)))
        (if (and (xa-air-r2m-dist-ok-p hv i n) (equal (xa-air-r2m-ty-key (xa-air-v-op-type (nth 4 hv) vt)) "v:f64:2"))
          (let ((vop (if (fx= (map-len sub-m) 0) (nth 4 hv) (car (xa-air-opt-subst-ops (list (nth 4 hv)) sub-m nil)))))
-           (xa-air-mk-inst ds "v.extract" (list (list 'imm-type "f64") vop (list 'imm-i lane)) nil nil nil))
+           (xa-air-mki3 ds "v.extract" (list 'imm-type "f64") vop (list 'imm-i lane) nil nil nil))
          nil)))
     (t nil)))
 
@@ -2409,12 +2408,12 @@
          (cont-nm (xa-air-opt-loop-fresh-blk "rl_cont_" "" seq bi (put (put (put (put (map) fast-nm t) fchk-nm t) ftrap-nm t) slow-nm t)))
          (pre-is (reverse (xa-air-opt-gvn-prefix iv 0 idx nil)))
          (chk-is (if vb-p
-                   (list (xa-air-mk-inst (list (list vb-nm "i64")) "l.val.bits" (list argk) nil nil nil)
-                         (xa-air-mk-inst (list (list cmp-nm "b1")) "l.eq" (list (list 'var vb-nm) (list 'imm-i kval)) nil nil nil))
-                   (list (xa-air-mk-inst (list (list cmp-nm "b1")) "l.eq" (list argk (list 'imm-i kval)) nil nil nil))))
+                   (list (xa-air-mki1 (list (list vb-nm "i64")) "l.val.bits" argk nil nil nil)
+                         (xa-air-mki2 (list (list cmp-nm "b1")) "l.eq" (list 'var vb-nm) (list 'imm-i kval) nil nil nil))
+                   (list (xa-air-mki2 (list (list cmp-nm "b1")) "l.eq" argk (list 'imm-i kval) nil nil nil))))
          (nb-head (xa-air-mk-blk bid (xa-air-blk-name blk) (xa-air-blk-params blk)
                     (xa-air-list-to-vec (xa-append-fast pre-is chk-is))
-                    (xa-air-mk-term "br" (list (list 'var cmp-nm) (list 'blk-ref fast-nm nil) (list 'blk-ref slow-nm nil)) nil nil)
+                    (xa-air-mkt3 "br" (list 'var cmp-nm) (list 'blk-ref fast-nm nil) (list 'blk-ref slow-nm nil) nil nil)
                     (xa-air-blk-attrs blk)))
          (post-is (xa-air-r1-vec-slice iv (fx+ idx 1) ni nil))
          (cdst-p (if (null (xa-air-inst-facts cins))
@@ -2424,14 +2423,14 @@
          (cins2 (xa-air-mk-inst (list (list rsl-nm rty)) (xa-air-inst-op cins) (xa-air-inst-args cins)
                   (xa-air-inst-facts cins) (xa-air-inst-src cins) (xa-air-inst-attrs cins)))
          (nb-slow (xa-air-mk-blk -1 slow-nm nil (xa-air-list-to-vec (list cins2))
-                    (xa-air-mk-term "jump" (list (list 'blk-ref cont-nm (list (list 'var rsl-nm)))) nil nil) nil))
+                    (xa-air-mkt1 "jump" (list 'blk-ref cont-nm (list (list 'var rsl-nm))) nil nil) nil))
          (rv-r (car (xa-air-opt-subst-ops (xa-air-r2u-ren-ops (list rv) vren lset-n "" "" sfx nil) pmap nil)))
          (i0-r (xa-air-r2rl-sub-insts (xa-air-r2u-ren-insts (xa-air-blk-insts b0) 0 (vec-len (xa-air-blk-insts b0)) vren lset-n "" "" sfx nil) pmap))
          (ib-r (xa-air-r2rl-sub-insts (xa-air-r2u-ren-insts (xa-air-blk-insts bbase) 0 (vec-len (xa-air-blk-insts bbase)) vren lset-n "" "" sfx nil) pmap))
          (extra (if (fx= chk-bid 0)
                   (let* ((fi (xa-air-list-to-vec (xa-append-fast (reverse (xa-air-opt-gvn-prefix i0-r 0 (vec-len i0-r) nil))
                                                                  (reverse (xa-air-opt-gvn-prefix ib-r 0 (vec-len ib-r) nil)))))
-                         (nb-fast (xa-air-mk-blk -1 fast-nm nil fi (xa-air-mk-term "jump" (list (list 'blk-ref cont-nm (list rv-r))) nil nil) nil)))
+                         (nb-fast (xa-air-mk-blk -1 fast-nm nil fi (xa-air-mkt1 "jump" (list 'blk-ref cont-nm (list rv-r)) nil nil) nil)))
                     (list nb-fast nb-slow nb-cont))
                   (let* ((ic-r (xa-air-r2rl-sub-insts (xa-air-r2u-ren-insts (xa-air-blk-insts bchk) 0 (vec-len (xa-air-blk-insts bchk)) vren lset-n "" "" sfx nil) pmap))
                          (c0-op (car (xa-air-opt-subst-ops (xa-air-r2u-ren-ops (list (nth 0 (xa-air-term-args (xa-air-blk-term b0)))) vren lset-n "" "" sfx nil) pmap nil)))
@@ -2440,7 +2439,7 @@
                                                            (list c0-op (list 'blk-ref ftrap-nm nil) (list 'blk-ref fchk-nm nil))) nil nil) nil))
                          (fc-is (xa-air-list-to-vec (xa-append-fast (reverse (xa-air-opt-gvn-prefix ic-r 0 (vec-len ic-r) nil))
                                                                     (reverse (xa-air-opt-gvn-prefix ib-r 0 (vec-len ib-r) nil)))))
-                         (nb-fchk (xa-air-mk-blk -1 fchk-nm nil fc-is (xa-air-mk-term "jump" (list (list 'blk-ref cont-nm (list rv-r))) nil nil) nil))
+                         (nb-fchk (xa-air-mk-blk -1 fchk-nm nil fc-is (xa-air-mkt1 "jump" (list 'blk-ref cont-nm (list rv-r)) nil nil) nil))
                          (btr (vec-ref blocks trap-bid)) (tr-tm (xa-air-blk-term btr))
                          (tr-is (xa-air-r2rl-sub-insts (xa-air-r2u-ren-insts (xa-air-blk-insts btr) 0 (vec-len (xa-air-blk-insts btr)) vren lset-n "" "" sfx nil) pmap))
                          (tr-tm1 (xa-air-mk-term (xa-air-term-op tr-tm)
@@ -2600,8 +2599,7 @@
                      (clones (xa-air-r2eq-clone rbids blocks vren (cdr db) sfx v k nil))
                      (fblk (vec-ref blocks fbid)) (ftm (xa-air-blk-term fblk)) (fbref (car (xa-air-term-args ftm)))
                      (nfblk (xa-air-mk-blk fbid (xa-air-blk-name fblk) (xa-air-blk-params fblk) (xa-air-blk-insts fblk)
-                              (xa-air-mk-term "jump" (list (list 'blk-ref (cat (str (xa-air-v-op-arg1 fbref)) sfx) (nth 2 fbref)))
-                                (xa-air-term-src ftm) (xa-air-term-attrs ftm)) (xa-air-blk-attrs fblk)))
+                              (xa-air-mkt1 "jump" (list 'blk-ref (cat (str (xa-air-v-op-arg1 fbref)) sfx) (nth 2 fbref)) (xa-air-term-src ftm) (xa-air-term-attrs ftm)) (xa-air-blk-attrs fblk)))
                      (blks1 (xa-air-r2-apply-edits blocks 0 nb (put (map) fbid nfblk) nil)))
                 (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn fn (xa-air-opt-l-append-blks blks1 0 nb clones nil)))))))))))
 
@@ -2631,16 +2629,16 @@
 (def xa-air-mk-i1 (dst ty op args) (xa-air-mk-inst (list (list dst ty)) op args nil nil nil))
 
 ;; Construct a single-result 1-operand AIR-L instruction with empty facts, source, and attrs.
-(def xa-air-mk-u1 (dst ty op a) (xa-air-mk-inst (list (list dst ty)) op (list a) nil nil nil))
+(def xa-air-mk-u1 (dst ty op a) (xa-air-mki1 (list (list dst ty)) op a nil nil nil))
 
 ;; Construct a single-result 2-operand AIR-L instruction with empty facts, source, and attrs.
-(def xa-air-mk-i2 (dst ty op a b) (xa-air-mk-inst (list (list dst ty)) op (list a b) nil nil nil))
+(def xa-air-mk-i2 (dst ty op a b) (xa-air-mki2 (list (list dst ty)) op a b nil nil nil))
 
 ;; Construct a conditional branch terminator branching on variable `cond-v` to `t-bref` or `f-bref`.
-(def xa-air-mk-br (cond-v t-bref f-bref) (xa-air-mk-term "br" (list (list 'var cond-v) t-bref f-bref) nil nil))
+(def xa-air-mk-br (cond-v t-bref f-bref) (xa-air-mkt3 "br" (list 'var cond-v) t-bref f-bref nil nil))
 
 ;; Construct an unconditional jump terminator to `bref`.
-(def xa-air-mk-jmp (bref) (xa-air-mk-term "jump" (list bref) nil nil))
+(def xa-air-mk-jmp (bref) (xa-air-mkt1 "jump" bref nil nil))
 
 ;; Construct an unnumbered AIR-L basic block from a list of instructions `is-list`.
 (def xa-air-mk-blkl (bn ps is-list term attrs) (xa-air-mk-blk 0 bn ps (xa-air-list-to-vec is-list) term attrs))
@@ -2711,7 +2709,7 @@
                              (or (fx= tn 0)
                                  (and (fx= tn 1) (equal (xa-r23-op (vec-ref tiv 0)) "call.rt")
                                       (xa-air-r18rf-novar-ops-p (xa-air-inst-args (vec-ref tiv 0))))))
-                      (xa-air-mk-term "br" (list c-op ok-ref (nth 2 ftas)) (xa-air-term-src tm) (xa-air-term-attrs tm))
+                      (xa-air-mkt3 "br" c-op ok-ref (nth 2 ftas) (xa-air-term-src tm) (xa-air-term-attrs tm))
                       tm)))))))))))
 ;; True when the branch condition along edge `pblk -> tnm` contradicts current range map `rm0`.
 (def xa-air-r20rf-edge-dead-p (rm0 pblk (tnm str) def-m vt) -> bool

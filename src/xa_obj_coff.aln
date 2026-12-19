@@ -258,7 +258,7 @@
                  (xa-obj-elf-push-u32 fn-end)
                  (xa-obj-elf-push-u32 xoff))))
       (->> prel-rev
-        (cons (list poff 0 3)) (cons (list (fx+ poff 4) 0 3)) (cons (list (fx+ poff 8) 8 3))
+        (xa-cl3 poff 0 3) (xa-cl3 (fx+ poff 4) 0 3) (xa-cl3 (fx+ poff 8) 8 3)
         (xa-obj-coff-build-unwind-loop (cdr entries)
           x2
           (fx+ xoff uinfo-sz)
@@ -388,7 +388,7 @@
                  (let* ((a32 (xa-obj-coff-chk-rel32 addend sname))
                         (pm1 (if (not (fx= a32 0)) (xa-obj-coff-patch-u32 patch-m off a32) patch-m)))
                    (xa-obj-coff-proc-trelocs (cdr trelocs) text-sz local-m ext-m pm1
-                     (cons (list off sidx rtype) acc)))))
+                     (xa-cl3 off sidx rtype acc)))))
              (let ((hit (get local-m sname)))
                (if (null hit)
                  (error (cat "xa-obj-coff-emit: undefined local symbol: " sname))
@@ -399,7 +399,7 @@
                      (let* ((inl (xa-obj-coff-chk-rel32 (+ (cdr hit) addend) sname))
                             (pm1 (xa-obj-coff-patch-u32 patch-m off inl)))
                        (xa-obj-coff-proc-trelocs (cdr trelocs) text-sz local-m ext-m pm1
-                         (cons (list off sidx rtype) acc))))))))))))))
+                         (xa-cl3 off sidx rtype acc))))))))))))))
 
 ;; Resolve .data 64-bit relocations into (relocs . patch-map) for inline COFF ADDR64 patching.
 (def- xa-obj-coff-proc-drelocs (drelocs data-sz local-m ext-m patch-m acc)
@@ -419,7 +419,7 @@
              (error (cat "xa-obj-coff-emit: undefined external .data symbol: " sname))
              (let ((pm1 (xa-obj-coff-patch-u64 patch-m off addend)))
                (xa-obj-coff-proc-drelocs (cdr drelocs) data-sz local-m ext-m pm1
-                 (cons (list off sidx 1) acc))))))
+                 (xa-cl3 off sidx 1 acc))))))
         (t
          (let ((hit (get local-m sname)))
            (if (null hit)
@@ -431,7 +431,7 @@
                  (let* ((inl (+ (cdr hit) addend))
                         (pm1 (xa-obj-coff-patch-u64 patch-m off inl)))
                    (xa-obj-coff-proc-drelocs (cdr drelocs) data-sz local-m ext-m pm1
-                     (cons (list off sidx 1) acc))))))))))))
+                     (xa-cl3 off sidx 1 acc))))))))))))
 
 ;; Emit a COFF relocation table (prepending NRELOC_OVFL sentinel when count >= 65535).
 (def- xa-obj-coff-push-relocs-loop (rels acc)
@@ -673,7 +673,7 @@
                     (error (cat "xa-obj-coff-emit-dbg: DWARF reloc offset out of bounds: " (str off)))))
            (rtype (if (fx= ty 1) 1 11))
            (pm1 (if (fx= ty 1) (xa-obj-coff-patch-u64 patch-m off add) (xa-obj-coff-patch-u32 patch-m off add))))
-      (xa-obj-coff-proc-dw-rels (cdr rels) sec-sz pm1 (cons (list off sidx rtype) acc)))))
+      (xa-obj-coff-proc-dw-rels (cdr rels) sec-sz pm1 (xa-cl3 off sidx rtype acc)))))
 
 ;; Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`/`.rdata`, ObjBundle symbols, `-g` spec
 ;; and optional `extra` (`#(xdbg-tbl dctx funs ftypes)` for locals, statement lines, inlined frames and structs).
@@ -881,7 +881,7 @@
 ;; using only `rax`, saving 10 B + 1 branch per additional pointer/u64 parameter).
 (def- xa-be-x64-leaf-chk-or-grp (params pos gi win64-p ptr56-p seen acc)
   (if (null params)
-    (if seen (cons (list 25 11 0) (cons (list 35 0 (if ptr56-p 56 60)) acc)) acc)
+    (if seen (xa-cl3 25 11 0 (xa-cl3 35 0 (if ptr56-p 56 60) acc)) acc)
     (let ((fty (xa-be-x64-param-fty (car params))))
       (if (equal fty "f64")
         (xa-be-x64-leaf-chk-or-grp (cdr params) (fx+ pos 1) gi win64-p ptr56-p seen acc)
@@ -889,7 +889,7 @@
                (hit (if ptr56-p
                       (or (equal fty "leaf-ptr56") (equal fty "leaf-rawptr56"))
                       (or (equal fty "u64") (equal fty "c-ptr") (equal fty "leaf-raw60u"))))
-               (a1 (if hit (if seen (cons (list 25 0 reg) acc) (cons (list 1 0 reg) acc)) acc)))
+               (a1 (if hit (if seen (xa-cl3 25 0 reg acc) (xa-cl3 1 0 reg acc)) acc)))
           (xa-be-x64-leaf-chk-or-grp (cdr params) (fx+ pos 1) (fx+ gi 1) win64-p ptr56-p (or seen hit) a1))))))
 
 ;; On Win64, slot `pos` is in `(rcx rdx r8 r9)`; on SysV, integer slot `gi` is in `(rdi rsi rdx rcx r8 r9)`.
@@ -904,12 +904,12 @@
           (cond
             ((and use-bias (or (equal fty "i64") (equal fty "int") (equal fty "leaf-rawi64-61")))
              (->> acc
-               (cons (list 148 0 reg 10 0 0)) (cons (list 35 0 61)) (cons (list 25 11 0))
+               (cons (list 148 0 reg 10 0 0)) (xa-cl3 35 0 61) (xa-cl3 25 11 0)
                (xa-be-x64-leaf-chk-loop-td (cdr params) (fx+ pos 1) (fx+ gi 1) win64-p use-bias)))
             ((or (equal fty "i64") (equal fty "int") (equal fty "leaf-rawi64-61"))
              (->> acc
-               (cons (list 1 0 reg)) (cons (list 34 0 3)) (cons (list 36 0 3)) (cons (list 27 0 reg))
-               (cons (list 25 11 0))
+               (xa-cl3 1 0 reg) (xa-cl3 34 0 3) (xa-cl3 36 0 3) (xa-cl3 27 0 reg)
+               (xa-cl3 25 11 0)
                (xa-be-x64-leaf-chk-loop-td (cdr params) (fx+ pos 1) (fx+ gi 1) win64-p use-bias)))
             (t (xa-be-x64-leaf-chk-loop-td (cdr params) (fx+ pos 1) (fx+ gi 1) win64-p use-bias acc))))))))
 
@@ -924,14 +924,14 @@
 ;; `shr rax, 61; or r11, rax` (turned into `jne slow` by `g-early`) instead of N serial shifts and branches.
 (def- xa-be-x64-leaf-chk-i64-or-loop (params pos gi win64-p sreg seen-i64 acc)
   (if (null params)
-    (if seen-i64 (cons (list 25 11 0) (cons (list 35 0 61) acc)) acc)
+    (if seen-i64 (xa-cl3 25 11 0 (xa-cl3 35 0 61 acc)) acc)
     (let ((fty (xa-be-x64-param-fty (car params))))
       (if (equal fty "f64")
         (xa-be-x64-leaf-chk-i64-or-loop (cdr params) (fx+ pos 1) gi win64-p sreg seen-i64 acc)
         (let ((reg (if win64-p (nth pos '(1 2 8 9)) (nth gi '(7 6 2 1 8 9)))))
           (if (or (equal fty "i64") (equal fty "int") (equal fty "leaf-rawi64-61"))
             (let ((a1 (if seen-i64
-                        (cons (list 25 0 sreg) (cons (list 148 sreg reg 10 0 0) acc))
+                        (xa-cl3 25 0 sreg (cons (list 148 sreg reg 10 0 0) acc))
                         (cons (list 148 0 reg 10 0 0) acc))))
               (xa-be-x64-leaf-chk-i64-or-loop (cdr params) (fx+ pos 1) (fx+ gi 1) win64-p sreg t a1))
             (xa-be-x64-leaf-chk-i64-or-loop (cdr params) (fx+ pos 1) (fx+ gi 1) win64-p sreg seen-i64 acc)))))))
@@ -939,12 +939,12 @@
 ;; Emit non-negative fast-filter `((a0 | a1 | ...) >>> 60)` OR'd into `r11` (leaves `rax` = top nibble, `r11` = guard | top nibble).
 (def- xa-be-x64-leaf-chk-nn-loop (params gi seen acc)
   (if (null params)
-    (if seen (cons (list 25 11 0) (cons (list 35 0 60) acc)) acc)
+    (if seen (xa-cl3 25 11 0 (xa-cl3 35 0 60 acc)) acc)
     (let ((fty (xa-be-x64-param-fty (car params))))
       (if (equal fty "f64")
         (xa-be-x64-leaf-chk-nn-loop (cdr params) gi seen acc)
         (let* ((reg (nth gi '(7 6 2 1 8 9)))
-               (a1 (if seen (cons (list 25 0 reg) acc) (cons (list 1 0 reg) acc))))
+               (a1 (if seen (xa-cl3 25 0 reg acc) (xa-cl3 1 0 reg acc))))
           (xa-be-x64-leaf-chk-nn-loop (cdr params) (fx+ gi 1) t a1))))))
 
 ;; Emit fast non-negative 60-bit filter `(a0 | a1 | ...) >>> 60` into `rax` and OR into `r11` onto `acc`.
@@ -954,12 +954,12 @@
 ;; Emit `(a0 | a1 | ...) >>> 60` into `rax` (sets ZF iff all integer params are in `[0, 2^60-1]`).
 (def xa-be-x64-leaf-nn-test-rax (params gi seen acc)
   (if (null params)
-    (if seen (cons (list 35 0 60) acc) acc)
+    (if seen (xa-cl3 35 0 60 acc) acc)
     (let ((fty (xa-be-x64-param-fty (car params))))
       (if (equal fty "f64")
         (xa-be-x64-leaf-nn-test-rax (cdr params) gi seen acc)
         (let* ((reg (nth gi '(7 6 2 1 8 9)))
-               (a1 (if seen (cons (list 25 0 reg) acc) (cons (list 1 0 reg) acc))))
+               (a1 (if seen (xa-cl3 25 0 reg acc) (xa-cl3 1 0 reg acc))))
           (xa-be-x64-leaf-nn-test-rax (cdr params) (fx+ gi 1) t a1))))))
 
 ;; Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`:
@@ -969,7 +969,7 @@
          (a-u (xa-be-x64-leaf-chk-or-grp params 0 0 win64-p nil nil a-p))
          (ni64 (xa-be-x64-leaf-cnt-i64 params 0))
          (use-bias (fx>= ni64 2))
-         (a0 (if use-bias (cons (list 4 10 1152921504606846976) a-u) a-u)))
+         (a0 (if use-bias (xa-cl3 4 10 1152921504606846976 a-u) a-u)))
     (cond
       ((and use-bias r11-free-p) (xa-be-x64-leaf-chk-i64-or-loop params 0 0 win64-p 11 nil a0))
       ((and use-bias (not win64-p) (fx<= (xa-be-x64-leaf-cnt-gpr params 0) 5))
@@ -985,28 +985,28 @@
     acc
     (let ((fty (xa-be-x64-param-fty (car params))))
       (if (equal fty "f64")
-        (let ((a1 (if (and win64-p (not (fx= fi pos))) (cons (list 94 fi pos) acc) acc)))
+        (let ((a1 (if (and win64-p (not (fx= fi pos))) (xa-cl3 94 fi pos acc) acc)))
           (xa-be-x64-leaf-tag-args-td (cdr params) (fx+ pos 1) gi (fx+ fi 1) win64-p a1))
         (let* ((src (if win64-p (nth pos '(1 2 8 9)) (nth gi '(7 6 2 1 8 9))))
                (reg (if win64-p (nth gi '(1 2 8 9)) src))
-               (a0 (if (not (fx= reg src)) (cons (list 1 reg src) acc) acc))
+               (a0 (if (not (fx= reg src)) (xa-cl3 1 reg src acc) acc))
                (a1 (cond
                      ((or (equal fty "i64") (equal fty "int") (equal fty "u64") (equal fty "c-ptr") (equal fty "leaf-ptr56"))
-                      (cons (list 34 reg 3) a0))
+                      (xa-cl3 34 reg 3 a0))
                      ((or (equal fty "leaf-raw64") (equal fty "leaf-rawptr56") (equal fty "leaf-rawi64-61") (equal fty "leaf-raw60u")) a0)
-                     ((equal fty "leaf-rawi32") (cons (list 145 32 reg reg) a0))
-                     ((equal fty "leaf-rawu32") (cons (list 56 reg reg) a0))
+                     ((equal fty "leaf-rawi32") (xa-cl4 145 32 reg reg a0))
+                     ((equal fty "leaf-rawu32") (xa-cl3 56 reg reg a0))
                      ((equal fty "leaf-rawbool")
-                      (->> a0 (cons (list 141 reg)) (cons (list 28 reg reg)) (cons (list 140 "ne" reg)) (cons (list 141 reg))))
+                      (->> a0 (xa-cl2 141 reg) (xa-cl3 28 reg reg) (xa-cl3 140 "ne" reg) (xa-cl2 141 reg)))
                      ((equal fty "i32")
-                      (cons (list 34 reg 3) (cons (list 145 32 reg reg) a0)))
+                      (xa-cl3 34 reg 3 (xa-cl4 145 32 reg reg a0)))
                      ((equal fty "u32")
-                      (cons (list 34 reg 3) (cons (list 56 reg reg) a0)))
+                      (xa-cl3 34 reg 3 (xa-cl3 56 reg reg a0)))
                      ((equal fty "bool")
                       (->> a0
-                        (cons (list 141 reg)) (cons (list 28 reg reg)) (cons (list 4 11 7))
-                        (cons (list 16 10 "rt_val_t")) (cons (list 76 "ne" 11 10))
-                        (cons (list 1 reg 11))))
+                        (xa-cl2 141 reg) (xa-cl3 28 reg reg) (xa-cl3 4 11 7)
+                        (xa-cl3 16 10 "rt_val_t") (xa-cl4 76 "ne" 11 10)
+                        (xa-cl3 1 reg 11)))
                      (t (error (cat "xa-be-x64-leaf-tag-args-td: unsupported type: " fty))))))
           (xa-be-x64-leaf-tag-args-td (cdr params) (fx+ pos 1) (fx+ gi 1) fi win64-p a1))))))
 
@@ -1029,12 +1029,12 @@
                   (xa-be-x64-emit-export-c-tramp-win64-err-otel c-sym alien-fn params ret-ty on-err otel-p)
                   (xa-be-x64-emit-export-c-tramp-sysv-v2-opt-otel c-sym alien-fn params ret-ty tc-r15-p on-err nil otel-p)))
          (g0 (->> (list (list 0 c-sym))
-               (cons (list 16 11 "rt_lib_leaf_gate"))
-               (cons (list 33 11 1))))
-         (g1 (cons (list 5 "ne" l-slow) (xa-be-x64-leaf-chk-args-td eps win64-p g0)))
+               (xa-cl3 16 11 "rt_lib_leaf_gate")
+               (xa-cl3 33 11 1)))
+         (g1 (xa-cl3 5 "ne" l-slow (xa-be-x64-leaf-chk-args-td eps win64-p g0)))
          (g2 (xa-be-x64-leaf-tag-args-td eps 0 0 0 win64-p g1)))
     (if (equal (car slow0) (list 0 c-sym))
-      (xa-rev-prepend g2 (cons (list 0 (xa-be-leaf-fast-lbl c-sym)) (xa-append-fast clone (cons (list 0 l-slow) (cdr slow0)))))
+      (xa-rev-prepend g2 (xa-cl2 0 (xa-be-leaf-fast-lbl c-sym) (xa-append-fast clone (xa-cl2 0 l-slow (cdr slow0)))))
       (error (cat "xa-be-x64-leaf-emit-tramp-td: general trampoline must start at its C symbol: " c-sym)))))
 
 ;; Build the verified register-only leaf body clone of export d (target label flbl) from idx for td as
@@ -1756,7 +1756,7 @@
            (if (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'var))
              (let* ((sv (xa-air-v-op-arg1 (car as))) (sk (get sc-m sv)) (su (get ub-m sv)))
                (if (or (eq sk 'scaled) (eq sk 'raw))
-                 (list (xa-air-mk-inst d-i64 "l.or" (list (car as) (list 'imm-i 0)) nil src nil)
+                 (list (xa-air-mki2 d-i64 "l.or" (car as) (list 'imm-i 0) nil src nil)
                    (put sc-m dn sk) b01-m sar-m (if (null su) ub-m (put ub-m dn su)))
                  nil))
              nil))
@@ -1764,14 +1764,14 @@
            (if (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-i)
                     (xa-air-opt-l-af-s60-p (xa-air-v-op-arg1 (car as))))
              (let* ((cv (xa-air-v-op-arg1 (car as))) (ub1 (if (and (>= cv 0) (<= cv 1000000000000000)) (put ub-m dn cv) ub-m)))
-               (list (xa-air-mk-inst d-i64 "l.or" (list (car as) (list 'imm-i 0)) nil src nil) (put sc-m dn 'scaled) b01-m sar-m ub1))
+               (list (xa-air-mki2 d-i64 "l.or" (car as) (list 'imm-i 0) nil src nil) (put sc-m dn 'scaled) b01-m sar-m ub1))
              nil))
           ((and (equal op "l.zext") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 1 as)) 'var)
                 (eq (get sc-m (xa-air-v-op-arg1 (nth 1 as))) 'b1))
            (list ins (put sc-m dn 'raw) (put b01-m dn t) sar-m ub-m))
           ((and (equal op "l.shl") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var)
                 (equal (nth 1 as) (list 'imm-i 3)) (has b01-m (xa-air-v-op-arg1 (nth 0 as))))
-           (list (xa-air-mk-inst d-i64 "l.or" (list (nth 0 as) (list 'imm-i 0)) nil src nil) (put sc-m dn 'scaled) b01-m sar-m (put ub-m dn 1)))
+           (list (xa-air-mki2 d-i64 "l.or" (nth 0 as) (list 'imm-i 0) nil src nil) (put sc-m dn 'scaled) b01-m sar-m (put ub-m dn 1)))
           ((and (equal op "l.and") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var)
                 (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (not (null (get sar-m (xa-air-v-op-arg1 (nth 0 as)))))
                 (not (null (xa-be-leaf-ut-div8 (xa-air-v-op-arg1 (nth 1 as))))))
@@ -1781,8 +1781,8 @@
                             (t u0)))
                   (ub1 (if (null nu) ub-m (put ub-m dn nu)))
                   (ni (if (= q -1)
-                        (xa-air-mk-inst d-i64 "l.or" (list (list 'var sv) (list 'imm-i 0)) nil src nil)
-                        (xa-air-mk-inst d-i64 "l.and" (list (list 'var sv) (list 'imm-i q)) nil src nil))))
+                        (xa-air-mki2 d-i64 "l.or" (list 'var sv) (list 'imm-i 0) nil src nil)
+                        (xa-air-mki2 d-i64 "l.and" (list 'var sv) (list 'imm-i q) nil src nil))))
              (list ni (put sc-m dn 'scaled) b01-m sar-m ub1)))
           ((and (or (equal op "l.and") (equal op "l.or") (equal op "l.xor")) (fx= (xa-list-len as) 2))
            (let ((s0 (xa-be-leaf-ut-sc-op (nth 0 as) sc-m)) (s1 (xa-be-leaf-ut-sc-op (nth 1 as) sc-m)))
@@ -1794,7 +1794,7 @@
                                  ((and (not (null u0)) (not (null u1))) (xa-be-leaf-ut-ub-cap (+ u0 u1)))
                                  (t nil)))
                        (ub1 (if (null nu) ub-m (put ub-m dn nu))))
-                  (list (xa-air-mk-inst d-i64 op (list s0 s1) nil src nil) (put sc-m dn 'scaled) b01-m sar-m ub1)))
+                  (list (xa-air-mki2 d-i64 op s0 s1 nil src nil) (put sc-m dn 'scaled) b01-m sar-m ub1)))
                ((and (xa-be-leaf-ut-raw-op-p (nth 0 as) sc-m) (xa-be-leaf-ut-raw-op-p (nth 1 as) sc-m))
                 (let ((b01 (and (equal op "l.and") (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'var)
                                 (has b01-m (xa-air-v-op-arg1 (nth 0 as))) (has b01-m (xa-air-v-op-arg1 (nth 1 as))))))
@@ -1805,7 +1805,7 @@
            (let ((s0 (xa-be-leaf-ut-sc-op (nth 0 as) sc-m)) (s1 (xa-be-leaf-ut-sc-op (nth 1 as) sc-m)))
              (cond
                ((and (not (null s0)) (not (null s1)))
-                (list (xa-air-mk-inst ds op (list s0 s1) nil src nil) (put sc-m dn 'b1) b01-m sar-m ub-m))
+                (list (xa-air-mki2 ds op s0 s1 nil src nil) (put sc-m dn 'b1) b01-m sar-m ub-m))
                ((and (xa-be-leaf-ut-raw-op-p (nth 0 as) sc-m) (xa-be-leaf-ut-raw-op-p (nth 1 as) sc-m))
                 (list ins (put sc-m dn 'b1) b01-m sar-m ub-m))
                (t nil))))
@@ -1816,14 +1816,14 @@
                ((and (not (null s1)) (not (null s2)))
                 (let* ((u1 (xa-be-leaf-ut-op-ub (nth 1 as) ub-m)) (u2 (xa-be-leaf-ut-op-ub (nth 2 as) ub-m))
                        (ub1 (if (and (not (null u1)) (not (null u2))) (put ub-m dn (if (> u1 u2) u1 u2)) ub-m)))
-                  (list (xa-air-mk-inst d-i64 "l.select" (list (nth 0 as) s1 s2) nil src nil) (put sc-m dn 'scaled) b01-m sar-m ub1)))
+                  (list (xa-air-mki3 d-i64 "l.select" (nth 0 as) s1 s2 nil src nil) (put sc-m dn 'scaled) b01-m sar-m ub1)))
                ((and (xa-be-leaf-ut-raw-op-p (nth 1 as) sc-m) (xa-be-leaf-ut-raw-op-p (nth 2 as) sc-m))
                 (list ins (put sc-m dn 'raw) b01-m sar-m ub-m))
                (t nil))))
           ((and (has aok dn) (or (equal op "l.add") (equal op "l.sub")) (fx= (xa-list-len as) 2))
            (let ((s0 (xa-be-leaf-ut-sc-op (nth 0 as) sc-m)) (s1 (xa-be-leaf-ut-sc-op (nth 1 as) sc-m)))
              (if (and (not (null s0)) (not (null s1)))
-               (list (xa-air-mk-inst d-i64 op (list s0 s1) nil src nil) (put sc-m dn 'scaled) b01-m sar-m ub-m) nil)))
+               (list (xa-air-mki2 d-i64 op s0 s1 nil src nil) (put sc-m dn 'scaled) b01-m sar-m ub-m) nil)))
           ((and (has aok dn) (equal op "l.mul") (fx= (xa-list-len as) 2))
            (let* ((a0 (nth 0 as)) (a1 (nth 1 as))
                   (sr0 (if (eq (xa-air-v-op-tag a0) 'var) (get sar-m (xa-air-v-op-arg1 a0)) nil))
@@ -1832,24 +1832,24 @@
                ((and (not (null sr0)) (= (cdr sr0) 3))
                 (let ((s1 (xa-be-leaf-ut-sc-op a1 sc-m)))
                   (if (null s1) nil
-                    (list (xa-air-mk-inst d-i64 "l.mul" (list (car sr0) s1) nil src nil) (put sc-m dn 'scaled) b01-m sar-m ub-m))))
+                    (list (xa-air-mki2 d-i64 "l.mul" (car sr0) s1 nil src nil) (put sc-m dn 'scaled) b01-m sar-m ub-m))))
                ((and (not (null sr1)) (= (cdr sr1) 3))
                 (let ((s0 (xa-be-leaf-ut-sc-op a0 sc-m)))
                   (if (null s0) nil
-                    (list (xa-air-mk-inst d-i64 "l.mul" (list s0 (car sr1)) nil src nil) (put sc-m dn 'scaled) b01-m sar-m ub-m))))
+                    (list (xa-air-mki2 d-i64 "l.mul" s0 (car sr1) nil src nil) (put sc-m dn 'scaled) b01-m sar-m ub-m))))
                (t nil))))
           ((and (equal op "l.shl") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i))
            (let* ((s0 (xa-be-leaf-ut-sc-op (nth 0 as) sc-m)) (sh (xa-air-v-op-arg1 (nth 1 as)))
                   (u0 (xa-be-leaf-ut-op-ub (nth 0 as) ub-m))
                   (ub-ok (and (not (null u0)) (>= sh 1) (<= sh 30) (<= u0 (fxshr 1000000000000000 sh)))))
              (if (and (not (null s0)) (or (has aok dn) ub-ok))
-               (list (xa-air-mk-inst d-i64 "l.shl" (list s0 (nth 1 as)) nil src nil)
+               (list (xa-air-mki2 d-i64 "l.shl" s0 (nth 1 as) nil src nil)
                  (put sc-m dn 'scaled) b01-m sar-m (if ub-ok (put ub-m dn (fxshl u0 sh)) ub-m))
                nil)))
           ((and (equal op "l.sar") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i))
            (let* ((s0 (xa-be-leaf-ut-sc-op (nth 0 as) sc-m)) (sh (xa-air-v-op-arg1 (nth 1 as))))
              (if (and (not (null s0)) (>= sh 1) (<= sh 60))
-               (list (xa-air-mk-inst d-i64 "l.sar" (list s0 (nth 1 as)) nil src nil)
+               (list (xa-air-mki2 d-i64 "l.sar" s0 (nth 1 as) nil src nil)
                  (put sc-m dn 'sar-tmp) b01-m (put sar-m dn (cons s0 sh)) ub-m)
                nil)))
           (t nil))))))
@@ -1866,7 +1866,7 @@
   (if (null aliases)
     (cons (reverse acc) sc-m)
     (let* ((a (car aliases)) (dn (car a)) (pn (cdr a))
-           (ins (xa-air-mk-inst (list (list dn "i64")) "l.or" (list (list 'var pn) (list 'imm-i 0)) nil nil nil)))
+           (ins (xa-air-mki2 (list (list dn "i64")) "l.or" (list 'var pn) (list 'imm-i 0) nil nil nil)))
       (xa-be-leaf-ut-alias-insts (cdr aliases) (put sc-m dn 'scaled) (cons ins acc)))))
 
 ;; Retype entry parameters `val -> i64` and seed `sc-m` with `'scaled`.
@@ -1874,7 +1874,7 @@
   (if (null fps)
     (cons (reverse acc) sc-m)
     (let ((pn (xa-air-v-param-name (car fps))))
-      (xa-be-leaf-ut-retype-params (cdr fps) (put sc-m pn 'scaled) (cons (list pn "i64" nil) acc)))))
+      (xa-be-leaf-ut-retype-params (cdr fps) (put sc-m pn 'scaled) (xa-cl3 pn "i64" nil acc)))))
 
 (def- xa-be-leaf-ut-rw-blks (ord idx blks body-bid nfps al-insts sc-m b01-m sar-m ub-m aok acc)
   (if (null ord)
@@ -2027,10 +2027,10 @@
          (xa-be-leaf-nnz-rw-insts insts (fx+ i 1) n trues sub-m acc))
         ((and (not (null dn)) (not (null sub-m)) (equal dn (nth 1 sub-m)))
          (xa-be-leaf-nnz-rw-insts insts (fx+ i 1) n trues sub-m
-           (cons (xa-air-mk-inst ds "l.add" (list (list 'var (nth 4 sub-m)) (list 'var (nth 5 sub-m))) nil src nil) acc)))
+           (cons (xa-air-mki2 ds "l.add" (list 'var (nth 4 sub-m)) (list 'var (nth 5 sub-m)) nil src nil) acc)))
         ((and (not (null dn)) (not (null sub-m)) (equal dn (nth 2 sub-m)))
          (xa-be-leaf-nnz-rw-insts insts (fx+ i 1) n trues sub-m
-           (cons (xa-air-mk-inst ds "l.le" (list (list 'var (nth 1 sub-m)) (list 'var (nth 3 sub-m))) nil src nil) acc)))
+           (cons (xa-air-mki2 ds "l.le" (list 'var (nth 1 sub-m)) (list 'var (nth 3 sub-m)) nil src nil) acc)))
         ((and (not (null dn)) (equal op "l.zext") (fx= (xa-list-len as) 2)
               (eq (xa-air-v-op-tag (nth 1 as)) 'var) (has trues (xa-air-v-op-arg1 (nth 1 as))))
          (xa-be-leaf-nnz-rw-insts insts (fx+ i 1) n (put trues dn t) sub-m acc))
@@ -2041,13 +2041,13 @@
            (cond
              ((and t0 t1)
               (xa-be-leaf-nnz-rw-insts insts (fx+ i 1) n (put trues dn t) sub-m
-                (cons (xa-air-mk-inst ds "l.or" (list (list 'imm-i 1) (list 'imm-i 0)) nil src nil) acc)))
+                (cons (xa-air-mki2 ds "l.or" (list 'imm-i 1) (list 'imm-i 0) nil src nil) acc)))
              (t0
               (xa-be-leaf-nnz-rw-insts insts (fx+ i 1) n trues sub-m
-                (cons (xa-air-mk-inst ds "l.or" (list (nth 1 as) (list 'imm-i 0)) nil src nil) acc)))
+                (cons (xa-air-mki2 ds "l.or" (nth 1 as) (list 'imm-i 0) nil src nil) acc)))
              (t1
               (xa-be-leaf-nnz-rw-insts insts (fx+ i 1) n trues sub-m
-                (cons (xa-air-mk-inst ds "l.or" (list (nth 0 as) (list 'imm-i 0)) nil src nil) acc)))
+                (cons (xa-air-mki2 ds "l.or" (nth 0 as) (list 'imm-i 0) nil src nil) acc)))
              (t (xa-be-leaf-nnz-rw-insts insts (fx+ i 1) n trues sub-m (cons ins acc))))))
         (t (xa-be-leaf-nnz-rw-insts insts (fx+ i 1) n trues sub-m (cons ins acc)))))))
 
@@ -2162,7 +2162,7 @@
            (dn (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil)))
       (if (equal dn drop-vn)
         (xa-be-leaf-mc-rw-insts insts (fx+ i 1) n drop-vn repl-vn
-          (cons (xa-air-mk-inst ds "l.or" (list (list 'var repl-vn) '(imm-i 0)) nil (xa-air-inst-src ins) nil) acc))
+          (cons (xa-air-mki2 ds "l.or" (list 'var repl-vn) '(imm-i 0) nil (xa-air-inst-src ins) nil) acc))
         (xa-be-leaf-mc-rw-insts insts (fx+ i 1) n drop-vn repl-vn (cons ins acc))))))
 
 (def- xa-be-leaf-untag-min-clamp-air (fn)

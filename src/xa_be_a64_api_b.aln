@@ -56,9 +56,8 @@
       (let* ((lp (xa-cmod-label ".Lswp_" cmod))
              (plbl (car lp))
              (cmod1 (cdr lp))
-             (st1 (cons (list 'b tgt)
-                    (xa-rev-prepend rm1
-                      (xa-rev-prepend pro (cons (list 'lbl plbl) stubs-acc))))))
+             (st1 (xa-cl2 'b tgt (xa-rev-prepend rm1
+                      (xa-rev-prepend pro (xa-cl2 'lbl plbl stubs-acc))))))
         (list plbl (put stub-lbl-m key plbl) cmod1 st1)))))
 
 ;; Emit rewritten hoisted prefix, shared `.Lsw_*` / `.Lswp_*` direct, split, 2-way, inverted-split, and framed stubs.
@@ -96,7 +95,7 @@
                           (xa-be-a64-sw-pro-stub ftgt rm1 pro stub-lbl-m cmod1 stubs-acc)))
                     (st1 (xa-rev-prepend (nth 4 stub)
                            (cons (xa-be-a64-sw-retarget-br (nth 2 stub) (nth 0 ps))
-                             (xa-rev-prepend (nth 1 stub) (cons (list 'lbl slbl) (nth 3 ps)))))))
+                             (xa-rev-prepend (nth 1 stub) (xa-cl2 'lbl slbl (nth 3 ps)))))))
                (xa-be-a64-sw-rewrite-pfx (cdr xs) pro rem-lbl fall-lbl fall-restores full-rest (nth 1 ps) href1 (nth 2 ps)
                  (cons (xa-be-a64-sw-retarget-br br-ins slbl) pfx-acc) st1)))
             ((eq stag 'exit2)
@@ -119,7 +118,7 @@
                           (list fall-lbl stub-lbl-m cmod1 stubs-acc)
                           (xa-be-a64-sw-pro-stub ftgt rm1 pro stub-lbl-m cmod1 stubs-acc)))
                     (em (xa-be-a64-sw-emit-steps (nth 2 stub) pro (nth 2 ps) (map) (list (list 'lbl slbl)) (nth 3 ps)))
-                    (st1 (cons (list 'b (nth 0 ps)) (nth 0 em)))
+                    (st1 (xa-cl2 'b (nth 0 ps) (nth 0 em)))
                     (sa1 (xa-append-fast st1 (nth 1 em))))
                (xa-be-a64-sw-rewrite-pfx (cdr xs) pro rem-lbl fall-lbl fall-restores full-rest (nth 1 ps) href1 (nth 2 em)
                  (cons (xa-be-a64-sw-retarget-br br-ins slbl) pfx-acc) sa1)))
@@ -131,7 +130,7 @@
                  (let* ((lp (xa-cmod-label ".Lsw_" cmod))
                         (slbl (car lp))
                         (cmod1 (cdr lp))
-                        (st1 (xa-rev-prepend stub (cons (list 'lbl slbl) stubs-acc))))
+                        (st1 (xa-rev-prepend stub (xa-cl2 'lbl slbl stubs-acc))))
                    (xa-be-a64-sw-rewrite-pfx (cdr xs) pro rem-lbl fall-lbl fall-restores full-rest (put stub-lbl-m key slbl) href1 cmod1
                      (cons (xa-be-a64-sw-retarget-br br-ins slbl) pfx-acc) st1)))))))
         (xa-be-a64-sw-rewrite-pfx (cdr xs) pro rem-lbl fall-lbl fall-restores full-rest stub-lbl-m href-m cmod (cons it pfx-acc) stubs-acc)))))
@@ -253,9 +252,9 @@
            (op (car ins)))
       (cond
         ((eq op 'lbl)
-         (xa-be-a64-sw-clone-loop-insns (cdr xs) lmap (cons (list 'lbl (get lmap (nth 1 ins))) acc)))
+         (xa-be-a64-sw-clone-loop-insns (cdr xs) lmap (xa-cl2 'lbl (get lmap (nth 1 ins)) acc)))
         ((eq op 'b)
-         (xa-be-a64-sw-clone-loop-insns (cdr xs) lmap (cons (list 'b (get lmap (nth 1 ins))) acc)))
+         (xa-be-a64-sw-clone-loop-insns (cdr xs) lmap (xa-cl2 'b (get lmap (nth 1 ins)) acc)))
         ((not (null (xa-be-a64-sw-br-info ins)))
          (let ((tgt (nth 2 (xa-be-a64-sw-br-info ins))))
            (xa-be-a64-sw-clone-loop-insns (cdr xs) lmap (cons (xa-be-a64-sw-retarget-br ins (get lmap tgt)) acc))))
@@ -293,20 +292,20 @@
                     (fast (xa-rev-prepend (nth 2 s0)
                             (cons (xa-be-a64-sw-retarget-br inv0 rlbl)
                               (xa-rev-prepend (nth 0 s0) (list (list 'lbl slbl))))))
-                    (rest-b (cons (list 'b plbl) (nth 0 em)))
+                    (rest-b (xa-cl2 'b plbl (nth 0 em)))
                     (sa1 (xa-append-fast rest-b (xa-append-fast fast (nth 1 em))))
-                    (sa2 (cons (list 'b (nth 1 stub)) (xa-rev-prepend pro (cons (list 'lbl plbl) sa1)))))
+                    (sa2 (xa-cl2 'b (nth 1 stub) (xa-rev-prepend pro (xa-cl2 'lbl plbl sa1)))))
                (xa-be-a64-sw-emit-loop-exits (cdr ks) exit-m lmap pro (nth 2 em) sa2))
              (let* ((lp2 (xa-cmod-label ".Lswp_" cmod))
                     (plbl (car lp2))
                     (em (xa-be-a64-sw-emit-steps steps pro (cdr lp2) (map) (list (list 'lbl slbl)) acc))
-                    (st1 (cons (list 'b plbl) (nth 0 em)))
+                    (st1 (xa-cl2 'b plbl (nth 0 em)))
                     (sa1 (xa-append-fast st1 (nth 1 em)))
-                    (sa2 (cons (list 'b (nth 1 stub)) (xa-rev-prepend pro (cons (list 'lbl plbl) sa1)))))
+                    (sa2 (xa-cl2 'b (nth 1 stub) (xa-rev-prepend pro (xa-cl2 'lbl plbl sa1)))))
                (xa-be-a64-sw-emit-loop-exits (cdr ks) exit-m lmap pro (nth 2 em) sa2)))))
         (t
          (xa-be-a64-sw-emit-loop-exits (cdr ks) exit-m lmap pro cmod
-           (xa-rev-prepend stub (cons (list 'lbl slbl) acc))))))))
+           (xa-rev-prepend stub (xa-cl2 'lbl slbl acc))))))))
 
 ;; Emit framed transition stubs `<pro>; (b L_fr)` for a cloned pure entry loop.
 (def- xa-be-a64-sw-emit-loop-frs (ks pro lmap acc)
@@ -314,7 +313,7 @@
     (reverse acc)
     (let ((k (car ks)))
       (xa-be-a64-sw-emit-loop-frs (cdr ks) pro lmap
-        (cons (list 'b k) (xa-rev-prepend pro (cons (list 'lbl (get lmap k)) acc)))))))
+        (xa-cl2 'b k (xa-rev-prepend pro (xa-cl2 'lbl (get lmap k) acc)))))))
 
 ;; Pure entry-loop frameless shrink-wrap (for flat-list loops like `bm-count-list`): clones a pure caller-saved-only
 ;; entry loop before `pro`, exiting framelessly on base cases and materializing `pro` lazily on the first framed branch.
@@ -433,7 +432,7 @@
           (if (null ep)
             (xa-be-a64-tco-rewrite (cdr xs) sv-m epi-m (cons ins acc))
             (xa-be-a64-tco-rewrite (cdr ep) sv-m epi-m
-              (cons (list 'b (nth 1 ins)) (xa-rev-prepend (car ep) acc)))))
+              (xa-cl2 'b (nth 1 ins) (xa-rev-prepend (car ep) acc)))))
         (xa-be-a64-tco-rewrite (cdr xs) sv-m epi-m (cons ins acc))))))
 
 ;; Sibling tail-call optimization for framed non-profiled functions without escaping `x29` or stack args:
@@ -798,20 +797,20 @@
   (if (null pairs)
     acc
     (let ((p (car pairs)))
-      (xa-be-a64-ccsw-emit-saves (cdr pairs) (cons (list 'stur-x (car p) 29 (cdr p)) acc)))))
+      (xa-be-a64-ccsw-emit-saves (cdr pairs) (xa-cl4 'stur-x (car p) 29 (cdr p) acc)))))
 
 ;; Emit `(ldur-x r 29 off)` for every `(r . off)` pair onto reversed accumulator `acc`.
 (def- xa-be-a64-ccsw-emit-loads (pairs acc)
   (if (null pairs)
     acc
     (let ((p (car pairs)))
-      (xa-be-a64-ccsw-emit-loads (cdr pairs) (cons (list 'ldur-x (car p) 29 (cdr p)) acc)))))
+      (xa-be-a64-ccsw-emit-loads (cdr pairs) (xa-cl4 'ldur-x (car p) 29 (cdr p) acc)))))
 
 ;; Emit `k` nil initializations `(stur-x 16 29 off)` ascending by +8 from `off` (deepest slot up to -16) onto reversed `acc`.
 (def- xa-be-a64-ccsw-emit-nils (k off acc)
   (if (fx<= k 0)
     acc
-    (xa-be-a64-ccsw-emit-nils (fx- k 1) (fx+ off 8) (cons (list 'stur-x 16 29 off) acc))))
+    (xa-be-a64-ccsw-emit-nils (fx- k 1) (fx+ off 8) (xa-cl4 'stur-x 16 29 off acc))))
 
 ;; Substitute `remap-m` across a forward instruction list onto reversed accumulator `acc` (dropping self-moves).
 (def- xa-be-a64-ccsw-subst-list (xs remap-m acc)
@@ -845,13 +844,12 @@
          (raw-saves (car raw-pr))
          (tot-slots (fx+ n-tot (fx+ (if pad-raw 1 0) (xa-list-len raw-saves))))
          (frame-sz (xa-be-a64-align-up (fx+ 8 (fx* 8 tot-slots)) 16))
-         (a0 (cons (list 'sub-i 31 31 frame-sz)
-               (cons '(mov-rr 29 31)
-                 (cons '(stp-pre 29 30 31 -2) (cons (list 'lbl lbl) acc)))))
+         (a0 (xa-cl4 'sub-i 31 31 frame-sz (cons '(mov-rr 29 31)
+                 (cons '(stp-pre 29 30 31 -2) (xa-cl2 'lbl lbl acc)))))
          (a1 (->>
                (if (fx> n-tot 0)
                  (xa-be-a64-ccsw-emit-nils n-tot (fx* -8 (fx+ n-tot 1))
-                   (cons '(movz 16 7 0) (cons '(stur-x 16 29 -8) (cons (list 'movz 16 n-tot 0) a0))))
+                   (cons '(movz 16 7 0) (cons '(stur-x 16 29 -8) (xa-cl4 'movz 16 n-tot 0 a0))))
                  (cons '(stur-x 31 29 -8) a0))
                (xa-be-a64-ccsw-emit-saves gc-saves)
                (xa-be-a64-ccsw-emit-saves raw-saves)
@@ -883,13 +881,13 @@
            (tag (car it)))
       (cond
         ((eq tag 'trap)
-         (let* ((a0 (xa-be-a64-ccsw-subst-list (nth 2 it) remap-m (cons (list 'lbl (nth 1 it)) acc)))
+         (let* ((a0 (xa-be-a64-ccsw-subst-list (nth 2 it) remap-m (xa-cl2 'lbl (nth 1 it) acc)))
                 (a1 (cons '(brk 0) (cons (xa-be-a64-ccsw-bl it 5) (cons '(mov-rr 29 31) (cons '(stp-pre 29 30 31 -2) a0))))))
            (xa-be-a64-ccsw-emit-items (cdr items) fr pro any-fp cs-gc cs-raw remap-m cold-live-m a1)))
         ((eq tag 'cold)
          (if any-fp
            ;; Case B (zero cs-used, cold rt_alloc spills): reuse original prologue `pro` verbatim!
-           (let* ((a0 (xa-rev-prepend pro (cons (list 'lbl (nth 1 it)) acc)))
+           (let* ((a0 (xa-rev-prepend pro (xa-cl2 'lbl (nth 1 it) acc)))
                   (a1 (xa-rev-prepend (nth 2 it) a0))
                   (a2 (cons (xa-be-a64-ccsw-bl it 8) a1))
                   (a3 (xa-rev-prepend (nth 4 it) a2))
@@ -1064,15 +1062,14 @@
                                    (stubs (nth 1 rw))
                                    (href-m (nth 2 rw))
                                    (cmod1 (nth 3 rw))
-                                   (pro-with-fl (if (null fall-lbl) pro (cons (list 'lbl fall-lbl) pro))))
+                                   (pro-with-fl (if (null fall-lbl) pro (xa-cl2 'lbl fall-lbl pro))))
                               (if (not (null join-lbl))
                                 (let* ((lp (xa-cmod-label ".Lswb_" cmod1))
                                        (blbl (car lp))
                                        (cmod2 (cdr lp))
                                        (tail0 (if (null stubs) rem0 (xa-append-fast rem0 stubs)))
                                        (after-pro (xa-append-fast restores1
-                                                    (cons (list 'b blbl)
-                                                      (xa-append-fast join-orig (cons (list 'lbl blbl) tail0)))))
+                                                    (xa-cl2 'b blbl (xa-append-fast join-orig (xa-cl2 'lbl blbl tail0)))))
                                        (ir1 (xa-append-fast pre-pro
                                               (xa-append-fast pfx-rw (xa-append-fast pro-with-fl after-pro)))))
                                   (cons ir1 cmod2))
@@ -1174,7 +1171,7 @@
          (st2 (xa-be-a64-emit-entry-params-dm air-l-fn ra-res loc-map vmap fr target clo-self-vids data-map use-cnt-m st1))
          (st3 (xa-be-a64-lower-blks-loop emit-ord air-l-fn ctx st2))
          (cold (reverse (nth 1 st3)))
-         (ir-list (xa-rev-prepend (nth 0 st3) (if ev-p (cons (list 'air-mark 'cold) cold) cold))))
+         (ir-list (xa-rev-prepend (nth 0 st3) (if ev-p (xa-cl2 'air-mark 'cold cold) cold))))
     (cons ir-list (xa-dws-a64-save-map (nth 2 st3) (xa-dws-x64-map st3)))))
 
 ;; Scan one AIR-L function's block terminators to check single-value return eligibility, returning `(cons ok-p tail-dep-lbls)`.
@@ -1903,7 +1900,7 @@
                      (or (fx= d r) (xa-be-a64-pp-dead-after-p r (cdr r1) lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32)))))
          (let* ((r (nth 1 ins)) (s (nth 2 ins)) (a2 (car r1)) (other (if (fx= (nth 3 a2) r) (nth 2 a2) (nth 3 a2))))
            (xa-be-a64-post-peep-loop (cdr r1) lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p
-             (cons (list 'bic-r (nth 1 a2) other s) acc))))
+             (xa-cl4 'bic-r (nth 1 a2) other s acc))))
         ;; (2) `(sbfm/ubfm d s 0 w)` (w in 7/15/31) + narrow store of `d` (bits <= w+1) -> store `s` directly when `d` dead.
         ((and (or (eq op 'sbfm) (eq op 'ubfm)) (fx= (nth 3 ins) 0) (fx< (nth 2 ins) 31)
               (or (fx= (nth 4 ins) 7) (fx= (nth 4 ins) 15) (fx= (nth 4 ins) 31))
@@ -1928,7 +1925,7 @@
                      (xa-be-a64-pp-dead-at-lbl-p r (nth 2 (car r1)) lbl-m lin-m))))
          (let ((r (nth 1 ins)) (k (nth 2 ins)) (br (car r1)))
            (xa-be-a64-post-peep-loop (cddr r1) lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p
-             (cons br (cons (list 'subs-i r r k) acc)))))
+             (cons br (xa-cl4 'subs-i r r k acc)))))
         ;; (5) `(add-i d s 1)` / `(neg-r d s)` / `(mvn-r d s)` + `(csel dst a b cc)` -> `csinc`/`csneg`/`csinv`.
         ((and (or (eq op 'add-i) (eq op 'neg-r) (eq op 'mvn-r)) (pairp r1) (eq (car (car r1)) 'csel)
               (not (null (xa-be-a64-peep-fold-csel-op ins (car r1))))
@@ -1963,7 +1960,7 @@
                          nil)))
            (if (not (null c0-br))
              (xa-be-a64-post-peep-loop (cdr r1) lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p (cons c0-br (cdr acc)))
-             (xa-be-a64-post-peep-loop (cdr r1) lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p (cons (list 'bcond eff-cc tgt) acc)))))
+             (xa-be-a64-post-peep-loop (cdr r1) lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p (xa-cl3 'bcond eff-cc tgt acc)))))
         ;; (8) `(cset r cc); (cmp-i r 0); <csel* chain>` -> direct `csel*` (+ immediate `add1/neg/mvn` fusion on 1-op chain).
         ((and (eq op 'cset)
               (not (null (xa-be-a64-pp-fold-cset-csel ins r1 lbl-m lin-m flag-m call-use-m single-ret-p raw-mv-p))))
@@ -2189,18 +2186,16 @@
              (op (xa-air-mk-inst (list (list nm ty)) "v.a64.fmls" as nil (xa-air-inst-src f) nil)))
         (cond
           ((fx= base-d 0)
-           (let ((ss (xa-air-mk-inst nil "v.store" (list (list 'imm-type ty) dst off (list 'var nm)) nil nil nil)))
+           (let ((ss (xa-air-mki4 nil "v.store" (list 'imm-type ty) dst off (list 'var nm) nil nil nil)))
              (cons tid (list (fx* n 5) op ss))))
           ((eq (xa-air-v-op-tag off) 'imm-i)
-           (let ((ss (xa-air-mk-inst nil "v.store"
-                       (list (list 'imm-type ty) dst (list 'imm-i (+ (xa-air-v-op-arg1 off) base-d)) (list 'var nm))
-                       nil nil nil)))
+           (let ((ss (xa-air-mki4 nil "v.store" (list 'imm-type ty) dst (list 'imm-i (+ (xa-air-v-op-arg1 off) base-d)) (list 'var nm) nil nil nil)))
              (cons tid (list (fx* n 5) op ss))))
           (t
            (let* ((fr (xa-air-opt-fresh-var "_a64_fmls_off_" tid vt))
                   (onm (car fr))
-                  (oa (xa-air-mk-inst (list (list onm "i64")) "l.add" (list off (list 'imm-i base-d)) nil nil nil))
-                  (ss (xa-air-mk-inst nil "v.store" (list (list 'imm-type ty) dst (list 'var onm) (list 'var nm)) nil nil nil)))
+                  (oa (xa-air-mki2 (list (list onm "i64")) "l.add" off (list 'imm-i base-d) nil nil nil))
+                  (ss (xa-air-mki4 nil "v.store" (list 'imm-type ty) dst (list 'var onm) (list 'var nm) nil nil nil)))
              (cons (cdr fr) (list (fx* n 5) oa op ss))))))
       nil)))
 
@@ -2264,13 +2259,13 @@
     (cond
       ((xa-air-v-has-attr-p fattrs "a64-aead-hw")
        (let ((fname (xa-air-fn-name air-l-fn0)))
-         (xa-air-ok (list (xa-a64-aead-leaf-ir fname (xa-be-a64-fn-lbl fname fn-lbl-map)) cmod (list 0 0 0 'fast)))))
+         (xa-air-ok3 (xa-a64-aead-leaf-ir fname (xa-be-a64-fn-lbl fname fn-lbl-map)) cmod (list 0 0 0 'fast))))
       ((xa-air-v-has-attr-p fattrs "a64-media-hw")
        (let ((fname (xa-air-fn-name air-l-fn0)))
-         (xa-air-ok (list (xa-a64-media-leaf-ir fname (xa-be-a64-fn-lbl fname fn-lbl-map)) cmod (list 0 0 0 'fast)))))
+         (xa-air-ok3 (xa-a64-media-leaf-ir fname (xa-be-a64-fn-lbl fname fn-lbl-map)) cmod (list 0 0 0 'fast))))
       ((and (xa-air-v-has-attr-p fattrs "hw-sha1") (xa-air-v-has-attr-p fattrs "noguard")
             (equal (xa-air-fn-name air-l-fn0) "rt_sha1_blocks_shani"))
-       (xa-air-ok (list (xa-a64-sha1-hw-ir (xa-be-a64-fn-lbl "rt_sha1_blocks_shani" fn-lbl-map)) cmod (list 0 0 0 'fast))))
+       (xa-air-ok3 (xa-a64-sha1-hw-ir (xa-be-a64-fn-lbl "rt_sha1_blocks_shani" fn-lbl-map)) cmod (list 0 0 0 'fast)))
       (t (xa-be-a64-compile-air-fn-sv-ipra air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr ipra nil)))))
 
 ;; Dump-evidence compile of one AIR-L function (checked, no IPRA): the payload of xa-be-a64-compile-fn-with-tgt-sv-nhr
@@ -2462,7 +2457,7 @@
 ;; Compile a list of AIR-L functions sequentially with a hoisted RA target and optional module IPRA while threading `cmod`.
 (def- xa-be-a64-compile-mod-loop-ipra (funcs fn-lbl-map data-map cmod fast-ra-p check-p target ipra acc)
   (if (null funcs)
-    (xa-air-ok (list (reverse acc) cmod))
+    (xa-air-ok2 (reverse acc) cmod)
     (let* ((fn (car funcs))
            (res (xa-be-a64-compile-fn-with-tgt-ipra fn fn-lbl-map data-map cmod fast-ra-p check-p target nil ipra)))
       (if (xa-air-err-p res)
@@ -2548,9 +2543,7 @@
 ;; Merge parallel worker IR lists and intern tables back into deterministic order.
 (def xa-be-a64-par-merge-res (res-vec idx nchunks cmod new-id irs-rev syms symord strs strord bigs bigord quos data)
   (if (fx>= idx nchunks)
-    (xa-air-ok
-      (list (reverse irs-rev)
-            (xa-be-a64-cmod-merge-final cmod new-id syms symord strs strord bigs bigord quos data)))
+    (xa-air-ok2 (reverse irs-rev) (xa-be-a64-cmod-merge-final cmod new-id syms symord strs strord bigs bigord quos data))
     (let ((cr (at res-vec idx)))
       (if (xa-air-err-p cr)
         cr

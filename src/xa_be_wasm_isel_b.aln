@@ -1163,7 +1163,7 @@
              (xa-be-wasm-emit-insts insts (fx+ i 2) n bi (if (null (get fx "ea-c")) fx (put fx "ea-c" nil)) (cdr r) (car r))))
           (t
            (let* ((src (xa-air-inst-src ins))
-                  (acc0 (if (and (not (null src)) (not (null (xa-be-wasm-o mc "dbg")))) (cons (list 'dbg src) acc) acc))
+                  (acc0 (if (and (not (null src)) (not (null (xa-be-wasm-o mc "dbg")))) (xa-cl2 'dbg src acc) acc))
                   (pl (get fx "ea-p")) (ent (if (null pl) nil (get pl i)))
                   (er (if (and (not (null ent)) (not (eq ent 'bar))) (xa-be-wasm-emit-mem-ea ins ent fx mc acc0 (get fx "ea-c")) nil)))
              (if (not (null er))
@@ -2177,10 +2177,10 @@
            (cond
              ((not (null mp))
               (xa-be-wasm-pn-ssp (car mp) old new pf ef (fx+ pcnt 1)
-                (cons (list 'call 16 pf) (xa-obj-wasm-bs (reverse (cdr mp)) (xa-obj-wasm-i32-const new acc)))))
+                (xa-cl3 'call 16 pf (xa-obj-wasm-bs (reverse (cdr mp)) (xa-obj-wasm-i32-const new acc)))))
              ((not (null me))
               (xa-be-wasm-pn-ssp (car me) old new pf ef pcnt
-                (cons (list 'call 16 ef) (xa-obj-wasm-bs (reverse (cdr me)) (xa-obj-wasm-i32-const new acc)))))
+                (xa-cl3 'call 16 ef (xa-obj-wasm-bs (reverse (cdr me)) (xa-obj-wasm-i32-const new acc)))))
              (t (let ((cp (xa-obj-wasm-pp-copy-imm 65 (cdr xs) (cons 65 acc))))
                   (xa-be-wasm-pn-ssp (car cp) old new pf ef pcnt (cdr cp)))))))))
     ((and (null ef) (fx= (car xs) 35) (pairp (cdr xs)) (not (pairp (car (cdr xs)))) (fx= (car (cdr xs)) (xa-be-wasm-g-ssp)))
@@ -2228,7 +2228,7 @@
                (xa-be-wasm-pn-pro (car cp) old-rb new-rb pf pfv has-al (cdr cp)))
              (let* ((a2 (xa-obj-wasm-i32-const new-rb (xa-obj-wasm-bs (reverse (cdr m2)) acc)))
                     (a3 (xa-obj-wasm-i32-const (car sl3) (xa-obj-wasm-bs (reverse (cdr sk3)) a2)))
-                    (a4 (cons (list 'call 16 cf) (xa-obj-wasm-bs (reverse (cdr m4)) a3))))
+                    (a4 (xa-cl3 'call 16 cf (xa-obj-wasm-bs (reverse (cdr m4)) a3))))
                (if (not has-al)
                  (xa-rev-prepend (car m4) a4)
                  (let* ((sk5 (xa-be-wasm-pn-dbg (car m4) a4))

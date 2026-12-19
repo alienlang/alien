@@ -71,7 +71,7 @@
             (t
              (xa-acr-a64-scan-asm-lbls (cdr insts)
                (xa-sb-put nm t seen)
-               (cons (list 0 nm) acc)))))
+               (xa-cl2 0 nm acc)))))
         (xa-acr-a64-scan-asm-lbls (cdr insts) seen acc)))))
 
 ;; Rewrite Linux svc 0 traps/stubs in xa-acr-a64-switch-runtime-ir to public libSystem calls for Apple targets (zero svc).
@@ -96,12 +96,12 @@
     ;; moved or unmapped" and fall back to copying.
     ((equal (car ir) (list 'lbl "rt_acr_sys_mremap"))
      (xa-acr-a64-strip-svc-apple (xa-acr-a64-drop-to-ret (cdr ir))
-       (cons (list 'ret) (cons (list 'movn 0 21 0) (cons (list 'lbl "rt_acr_sys_mremap") acc)))))
+       (cons (list 'ret) (xa-cl4 'movn 0 21 0 (xa-cl2 'lbl "rt_acr_sys_mremap" acc)))))
     ;; Replace Linux SYS_exit_group (94) + svc 0 with public libSystem _exit(x0).
     ((and (equal (car ir) (list 'movz 8 94 0))
           (pairp (cdr ir))
           (equal (car (cdr ir)) (list 'svc 0)))
-     (xa-acr-a64-strip-svc-apple (cdr (cdr ir)) (cons (list 'bl "_exit") acc)))
+     (xa-acr-a64-strip-svc-apple (cdr (cdr ir)) (xa-cl2 'bl "_exit" acc)))
     (t (xa-acr-a64-strip-svc-apple (cdr ir) (cons (car ir) acc)))))
 
 ;; Drop every `msr TPIDR_EL0` from AArch64 ACR ASM IR for Android: Bionic owns TPIDR_EL0 (its TLS, errno and
@@ -588,7 +588,7 @@
     ((null xs) (error "acr-compile-a64: acr_max_frame missing from the ACR runtime .data"))
     ((and (pairp (car xs)) (equal (car (car xs)) 0) (equal (nth 1 (car xs)) "acr_max_frame"))
      (if (and (pairp (cdr xs)) (pairp (car (cdr xs))) (equal (car (car (cdr xs))) 46))
-       (xa-append-fast (reverse acc) (cons (car xs) (cons (list 46 mf) (cdr (cdr xs)))))
+       (xa-append-fast (reverse acc) (cons (car xs) (xa-cl2 46 mf (cdr (cdr xs)))))
        (error "acr-compile-a64: acr_max_frame is not followed by a quad")))
     (t (xa-acr-a64-patch-max-frame (cdr xs) mf (cons (car xs) acc)))))
 
@@ -713,7 +713,7 @@
        ((and need-ih (not seen-ih)) (error "acr-compile-a64: _start bl to rt_w1s_init_heap missing"))
        (t (reverse acc))))
     ((equal (car ir) (list 'bl "rt_gc_run"))
-     (xa-acr-a64-gc-run-gate (cdr ir) need-ih t seen-ih (cons (list 'bl "rt_acr_gc_run") acc)))
+     (xa-acr-a64-gc-run-gate (cdr ir) need-ih t seen-ih (xa-cl2 'bl "rt_acr_gc_run" acc)))
     ((and need-ih (equal (car ir) (list 'bl "rt_w1s_init_heap")))
      ;; `add-i12` encodes shifted `add x16, x28, #30, lsl #12` (122880) + `str x17, [x16, #120]` = `TC+123000`.
      (xa-acr-a64-gc-run-gate (cdr ir) need-ih seen-gc t
@@ -973,7 +973,7 @@
     ((not gate-p) ir)
     ((null ir) (reverse acc))
     ((equal (car ir) (list 'b "rt_lib_shutdown"))
-     (xa-acr-lib-shutdown-gate-a64 gate-p (cdr ir) (cons (list 'b "rt_acr_lib_shutdown") acc)))
+     (xa-acr-lib-shutdown-gate-a64 gate-p (cdr ir) (xa-cl2 'b "rt_acr_lib_shutdown" acc)))
     (t (xa-acr-lib-shutdown-gate-a64 gate-p (cdr ir) (cons (car ir) acc)))))
 
 ;; Validate and resolve a target descriptor for AArch64 ACR .o emission, rejecting unknown and non-AArch64 targets.

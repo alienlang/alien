@@ -51,7 +51,7 @@
             (outer (xa-dws-src-chain orig))
             (ipos (if (null inst-src) cpos (xa-dws-src-pos inst-src))))
        (->> (if (null inst-src) nil (xa-dws-src-chain inst-src))
-         (cons (list callee cpos sid))
+         (xa-cl3 callee cpos sid)
          (append outer)
          (vec 'inl ipos))))
     (t (if (null inst-src) call-src inst-src))))
@@ -192,12 +192,12 @@
            (let* ((ln2 (xa-dws-line-at s lp q ln))
                   (src (xa-dws-src fi ln2))
                   (cctx (xa-dws-child-ctx form ctx))
-                  (acc1 (if (stringp ctx) (cons (list ctx form src) acc) acc))
-                  (acc2 (if (and (stringp cctx) (not (stringp ctx))) (cons (list cctx nil src) acc1) acc1)))
+                  (acc1 (if (stringp ctx) (xa-cl3 ctx form src acc) acc))
+                  (acc2 (if (and (stringp cctx) (not (stringp ctx))) (xa-cl3 cctx nil src acc1) acc1)))
              (xa-dws-step s n fi (fx+ q 1) (cons (vec 0 form cctx) stk) q ln2 acc2)))
           ((xa-dws-quote-p form c)
            (let* ((ln2 (xa-dws-line-at s lp q ln))
-                  (acc1 (if (stringp ctx) (cons (list ctx form (xa-dws-src fi ln2)) acc) acc))
+                  (acc1 (if (stringp ctx) (xa-cl3 ctx form (xa-dws-src fi ln2) acc) acc))
                   (w (if (and (fx= c 44) (fx< (fx+ q 1) n) (fx= (char-code-at s (fx+ q 1)) 64)) 2 1)))
              (xa-dws-visit (cadr form) ctx s n fi (fx+ q w) (cons (vec 1 nil ctx) stk) q ln2 acc1)))
           (t nil))))))
@@ -380,7 +380,7 @@
     (let ((a (car attrs)))
       (if (and (pairp a) (equal (car a) "dbg-locals") (pairp (cdr a)))
         (xa-dws-h2l-remap-attrs (cdr attrs) f64map
-          (cons (list "dbg-locals" (xa-dws-h2l-remap-locs (cadr a) f64map nil)) acc))
+          (xa-cl2 "dbg-locals" (xa-dws-h2l-remap-locs (cadr a) f64map nil) acc))
         (xa-dws-h2l-remap-attrs (cdr attrs) f64map (cons a acc))))))
 
 ;; Remap `"dbg-locals"` function attribute entries when `f64map` is non-empty (no-op without `-g`).
@@ -404,7 +404,7 @@
   (let ((d (xa-air-l-st-dbg st)))
     (if (or (null d) (fx<= (vec-len d) 2) (null (at d 2)))
       attrs
-      (cons (list "dbg-locals" (xa-dws-l-dedup-locals (reverse (at d 2)) (map) nil)) attrs))))
+      (xa-cl2 "dbg-locals" (xa-dws-l-dedup-locals (reverse (at d 2)) (map) nil) attrs))))
 
 ;; ---------------------------------------------------------------------------
 ;; AST lowering hooks (all inert when `-g` is off)
@@ -467,7 +467,7 @@
          (s (xa-dws-l-src expr d)))
     (if (null s)
       (xa-air-l-eval-call expr env in-tail want-mv kstk st)
-      (xa-air-l-eval-call expr env in-tail want-mv (cons (list 'dbg-src (at d 0)) kstk)
+      (xa-air-l-eval-call expr env in-tail want-mv (xa-cl2 'dbg-src (at d 0) kstk)
         (xa-air-l-st-set-dbg st (vec s (at d 1) (if (fx> (vec-len d) 2) (at d 2) nil) nil))))))
 
 ;; `-g` twin of `xa-air-l-eval-cond`: lower a branch condition at its own line when it has one.
@@ -476,7 +476,7 @@
          (s (if (pairp test) (xa-dws-l-src test d) nil)))
     (if (null s)
       (xa-air-l-eval-cond-at test env true-blk false-blk allow-t allow-f kstk st)
-      (xa-air-l-eval-cond-at test env true-blk false-blk allow-t allow-f (cons (list 'dbg-src (at d 0)) kstk)
+      (xa-air-l-eval-cond-at test env true-blk false-blk allow-t allow-f (xa-cl2 'dbg-src (at d 0) kstk)
         (xa-air-l-st-set-dbg st (vec s (at d 1) (if (fx> (vec-len d) 2) (at d 2) nil) nil))))))
 
 ;; Restore the current source position `src` saved by a `dbg-src` frame, remembering the popped child line in slot 3.
@@ -533,7 +533,7 @@
           st
           (list (nth 0 st) (nth 1 st)
                 (xa-cmod-upd (nth 2 st) :dbg
-                  (xa-dws-dbg-with-ckpts d (cons (list (nth 0 st) (nth 1 st) src dns) (at d 2))))))))))
+                  (xa-dws-dbg-with-ckpts d (xa-cl4 (nth 0 st) (nth 1 st) src dns (at d 2))))))))))
 
 ;; Checkpoint at the end of a block's separately lowered instructions: the first instruction fused into the
 ;; terminator, when there is one.
@@ -697,7 +697,7 @@
     (reverse acc)
     (let ((a (car attrs)))
       (if (and (pairp a) (equal (car a) "dbg-locals"))
-        (xa-dws-airl-set-locs (cdr attrs) nlocs (cons (list "dbg-locals" nlocs) acc))
+        (xa-dws-airl-set-locs (cdr attrs) nlocs (xa-cl2 "dbg-locals" nlocs acc))
         (xa-dws-airl-set-locs (cdr attrs) nlocs (cons a acc))))))
 
 ;; Preserve `-g` `"dbg-locals"` bindings across AIR-L DCE by recording unboxed `f64`/`i64` and tagged-fixnum aliases
@@ -1062,7 +1062,7 @@
              (flm0 (if (fx> (vec-len d) 4) (at d 4) (map)))
              (flm1 (if (null rlocs) flm0 (put flm0 fl rlocs)))
              (cmod1 (xa-cmod-upd cmod :dbg (vec (at d 0) (at d 1) nil (cdr er) flm1))))
-        (cons (cons (car ir) (cons (list 0 (xa-dw-join (list "xdbg_" fl "_m"))) (car er))) cmod1)))))
+        (cons (cons (car ir) (xa-cl2 0 (xa-dw-join (list "xdbg_" fl "_m")) (car er))) cmod1)))))
 
 ;; Final AArch64 IR labeling & `-g` metadata capture for one function (twin of `xa-dws-x64-finish-fn`).
 (def xa-dws-a64-finish-fn (ir dm-cmod fn-lbl air-l-fn loc-map vmap fr skip-cs-p skip-raw-p cmod ev-p)
@@ -1189,7 +1189,7 @@
           st
           (list (nth 0 st) (nth 1 st)
                 (xa-cmod-upd (nth 2 st) :dbg
-                  (xa-dws-dbg-with-ckpts d (cons (list (nth 0 st) (nth 1 st) src dns) (at d 2))))))))))
+                  (xa-dws-dbg-with-ckpts d (xa-cl4 (nth 0 st) (nth 1 st) src dns (at d 2))))))))))
 
 ;; Store the freshly lowered AArch64 instruction -> position map `dm` in slot 2 of `cmod`'s `:dbg` vector so the
 ;; post-peephole pass can attach `xdbg_*` labels without changing `xa-be-a64-emit-fn-body-ex`'s return shape.
