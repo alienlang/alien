@@ -2031,6 +2031,25 @@
 (def- xa-air-r2m-cap (xs (lim i64) acc)
   (if (not (xa-air-r2m-over-p xs lim)) xs (xa-air-r2m-cap-go xs lim acc)))
 
+;; Canonicalize an `i64` variable offset `vn` by tail-recursively peeling same-block `i64` `(l.add|l.sar|l.shr x imm)` defs in `acc`.
+;; Length-prefixes the base variable name so arbitrary SSA names can never collide with peeled `|op,imm` suffixes.
+(def- xa-air-r2m-off-key (vn acc vt (fuel i64) sfx) -> str
+  (cond ((or (null acc) (fx<= fuel 0)) (cat (str (len vn)) ":" vn sfx))
+        (t (let* ((ins (car acc)) (ds (xa-air-inst-dsts ins)))
+             (if (and (pairp ds) (null (cdr ds)) (equal (xa-air-v-dst-name (car ds)) vn))
+               (let ((op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
+                 (cond
+                   ((and (xa-air-v-type-is-p (xa-air-v-param-type (car ds)) "i64")
+                         (or (equal op "l.add") (equal op "l.sar") (equal op "l.shr"))
+                         (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var)
+                         (xa-air-v-type-is-p (xa-air-v-op-type (nth 0 as) vt) "i64")
+                         (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i))
+                    (xa-air-r2m-off-key (xa-air-v-op-arg1 (nth 0 as)) (cdr acc) vt (fx- fuel 1)
+                      (cat "|" op "," (str (xa-air-v-op-arg1 (nth 1 as))) sfx)))
+                   (t (cat (str (len vn)) ":" vn sfx))))
+               (xa-air-r2m-off-key vn (cdr acc) vt (fx- fuel 1) sfx))))))
+
+;; Forward constant-offset `l.load`/`v.load` and variable-offset `v.load` CSE within a basic block.
 (def- xa-air-r2m-fwd-insts ((insts vec) (i i64) (n i64) vt ents sub-m acc chg)
   (if (fx>= i n) (list (if chg (xa-air-list-to-vec (reverse acc)) insts) sub-m chg)
     (let* ((ins0 (vec-ref insts i))
@@ -2064,6 +2083,22 @@
               (let ((e1 (if (and (fx<= n 40) (fx> sz 0))
                           (xa-air-r2m-cap (cons (list base tk d sz (list 'var (xa-air-v-dst-name (car ds))) 'ld i) ents) 32 nil) ents)))
                 (xa-air-r2m-fwd-insts insts (fx+ i 1) n vt e1 sub-m (cons ins acc) chg))))))
+        ((and (equal op "v.load") (fx= (xa-list-len as) 3) (pairp ds) (null (cdr ds))
+              (null (xa-air-inst-attrs ins)) (null (xa-air-inst-facts ins))
+              (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type) (eq (xa-air-v-op-tag (nth 1 as)) 'var)
+              (eq (xa-air-v-op-tag (nth 2 as)) 'var)
+              (xa-air-v-type-is-p (xa-air-v-op-type (nth 2 as) vt) "i64"))
+         (let* ((ty0 (xa-air-v-op-arg1 (nth 0 as))) (tk (xa-air-r2m-ty-key ty0)) (sz (xa-air-r2m-ty-sz ty0))
+                (base (xa-air-v-op-arg1 (nth 1 as)))
+                (off (xa-air-r2m-off-key (xa-air-v-op-arg1 (nth 2 as)) acc vt 32 ""))
+                (bk (cat (str (len base)) ":" base ":" off))
+                (hit (if (fx> sz 0) (xa-air-r2m-find ents bk tk -1) nil)))
+           (if (and (xa-air-r2m-dist-ok-p hit i n) (eq (nth 5 hit) 'vld)
+                    (xa-air-type-eq-p (xa-air-v-op-type (nth 4 hit) vt) (xa-air-v-param-type (car ds))))
+             (xa-air-r2m-fwd-insts insts (fx+ i 1) n vt ents (put sub-m (xa-air-v-dst-name (car ds)) (nth 4 hit)) acc t)
+             (let ((e1 (if (fx> sz 0)
+                         (xa-air-r2m-cap (cons (list bk tk -1 sz (list 'var (xa-air-v-dst-name (car ds))) 'vld i) ents) 32 nil) ents)))
+               (xa-air-r2m-fwd-insts insts (fx+ i 1) n vt e1 sub-m (cons ins acc) chg)))))
         ((and (or (equal op "l.store") (equal op "v.store")) (fx= (xa-list-len as) 4) (null (xa-air-inst-attrs ins))
               (null (xa-air-inst-facts ins)) (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type)
               (eq (xa-air-v-op-tag (nth 1 as)) 'var) (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i)
@@ -2079,10 +2114,11 @@
                             (xa-air-r2m-cap (cons (list base tk d sz val 'st i) (xa-air-r2m-kill ents base d sz nil)) 32 nil)
                             (xa-air-r2m-kill ents base d sz nil))))
                   (xa-air-r2m-fwd-insts insts (fx+ i 1) n vt e1 sub-m (cons ins acc) chg))))))
-        ((xa-set-has op " l.loadx l.val.bits l.fix.word l.bitcast l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const ")
+        ((xa-set-has op " l.loadx l.val.bits l.fix.word l.bitcast l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc v.add v.sub v.mul v.div v.sqrt v.broadcast v.cmpeq v.cmpgt v.cmplt v.movemask v.pack v.packh v.extract l.add l.sub l.mul l.sar l.shr l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const ")
          (xa-air-r2m-fwd-insts insts (fx+ i 1) n vt ents sub-m (cons ins acc) chg))
         (t (xa-air-r2m-fwd-insts insts (fx+ i 1) n vt nil sub-m (cons ins acc) chg))))))
 
+;; Backward intra-block dead-store elimination for constant-offset `l.store`/`v.store` instructions.
 (def- xa-air-r2m-dse-insts ((insts vec) (i i64) live-st acc chg)
   (if (fx< i 0) (cons (if chg (xa-air-list-to-vec acc) insts) chg)
     (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
@@ -2105,7 +2141,7 @@
          (let* ((sz (xa-air-r2m-ty-sz (xa-air-v-op-arg1 (nth 0 as))))
                 (base (xa-air-v-op-arg1 (nth 1 as))) (d (xa-air-v-op-arg1 (nth 2 as))))
            (xa-air-r2m-dse-insts insts (fx- i 1) (if (fx> sz 0) (xa-air-r2m-kill live-st base d sz nil) nil) (cons ins acc) chg)))
-        ((xa-set-has op " l.val.bits l.fix.word l.bitcast l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc v.add v.sub v.mul v.div v.sqrt v.broadcast v.pack v.packh v.extract l.add l.sub l.mul l.sar l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const ")
+        ((xa-set-has op " l.val.bits l.fix.word l.bitcast l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.ffloor l.fceil l.ftrunc v.add v.sub v.mul v.div v.sqrt v.broadcast v.cmpeq v.cmpgt v.cmplt v.movemask v.pack v.packh v.extract l.add l.sub l.mul l.sar l.shr l.shl l.sext l.zext l.trunc l.and l.or l.xor l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.select h.const ")
          (xa-air-r2m-dse-insts insts (fx- i 1) live-st (cons ins acc) chg))
         (t (xa-air-r2m-dse-insts insts (fx- i 1) nil (cons ins acc) chg))))))
 

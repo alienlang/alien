@@ -427,15 +427,14 @@
           ((not (eq v xae-unbound-sentinel)) v)
           ((eq sym 't) t)
           ((eq sym '|nil|) nil)
-          ((xae-lazy-pure-bi-p sym) (xae-make-builtin sym))
-          ((and (not (and (pairp (at genv 7)) (eq (car (at genv 7)) 'pure-env)))
-                (or (xae-lazy-ffi-bi-p sym) (eq sym 'secret-slot-random) (eq sym 'sys-random-bytes)))
-           (xae-make-builtin sym))
           (t
-           (let ((spec (xae-xat-spec-lookup sym genv)))
-             (if (null spec)
-               (xae-raise (cat "Unbound symbol: " (str sym)))
-               spec))))))))
+           (let ((lbi (xae-lazy-builtin sym genv)))
+             (if (not (null lbi))
+               lbi
+               (let ((spec (xae-xat-spec-lookup sym genv)))
+                 (if (null spec)
+                   (xae-raise (cat "Unbound symbol: " (str sym)))
+                   spec))))))))))
 
 ;; Returns t iff sym is one of the hot pure builtins eligible for unshadowed direct dispatch in xae-eval-special-d.
 (def xae-hot-bi-p ((sym sym)) -> bool
@@ -1447,7 +1446,11 @@
       ((eq tag 'sv) (xae-wire-unpack (at sval 1)))
       ((eq tag 'sfut) (xae-make-future (xae-restore-val (at sval 1) genv)))
       ((eq tag 'sb)
-       (get (xae-genv-bindings genv) (at sval 1)))
+       (let* ((bn (at sval 1))
+              (lbi (xae-lazy-builtin bn genv)))
+         (if (not (null lbi))
+           lbi
+           (get (xae-genv-bindings genv) bn))))
       ((eq tag 'sraw)
        (xae-make-raw-ctor (at sval 1) (at sval 2) (at sval 3) (at sval 4) genv (at sval 5)
          (vec-get-or sval 6 nil)))

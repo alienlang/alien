@@ -201,9 +201,9 @@
           (xae-raise "Index out of bounds")
           (xae-t21-sub-fam fam v 1 (fx- n 1)))))))
 
-;; Registers the six Wave-T21 Pillar C vector builtins in the global evaluator binding map.
-(def xae-t21-reg-builtins ((m xae-sym-map)) -> xae-sym-map
-  (xae-reg-builtins m '(vec-append vec-push vec-sub vec-take vec-drop vec-tail)))
+;; Registers the six Wave-T21 Pillar C vector builtins in-place via FBIP in the global evaluator binding map.
+(def xae-t21-reg-builtins ((m (!map sym any))) -> (!map sym any)
+  (xae-reg-builtins! m '(vec-append vec-push vec-sub vec-take vec-drop vec-tail)))
 
 ;; Dispatches the six Wave-T21 Pillar C vector builtins from `xae-dispatch-pure-tail`.
 (def xae-t21-dispatch (bname arg-vals genv)

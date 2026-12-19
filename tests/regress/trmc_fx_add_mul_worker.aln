@@ -1,0 +1,90 @@
+;; regress: modes=o1,o2,gc64k,a64,eval,notc
+;; General-purpose branching TRMC (`fx+` and `fx*`), self-recursive fixnum worker splitting,
+;; base-case leaf bypass, TRMC/lbyp SSA namespace collision immunity, linear recursion parity,
+;; and non-associative `fx-` negative control.
+
+;; Double self-recursion modulo wrapping `fx+` (branching TRMC + fixnum worker + leaf bypass).
+(def- trmc-fib ((n i64)) -> i64
+  (if (fx<= n 1) n (fx+ (trmc-fib (fx- n 1)) (trmc-fib (fx- n 2)))))
+
+;; Dynamic-entry double self-recursion (exercises `<fn>__fx` worker split + TRMC + leaf bypass).
+(def trmc-fib-dyn (n)
+  (if (fx<= n 1) n (fx+ (trmc-fib-dyn (fx- n 1)) (trmc-fib-dyn (fx- n 2)))))
+
+;; 3-way left-nested tree self-recursion modulo `fx+` (matches trailing self-call with 2 earlier self-calls).
+(def- trmc-tri-l ((n i64)) -> i64
+  (if (fx<= n 2) n (fx+ (fx+ (trmc-tri-l (fx- n 1)) (trmc-tri-l (fx- n 2))) (trmc-tri-l (fx- n 3)))))
+
+;; 3-way right-nested tree self-recursion modulo `fx+`.
+(def- trmc-tri-r ((n i64)) -> i64
+  (if (fx<= n 2) n (fx+ (trmc-tri-r (fx- n 1)) (fx+ (trmc-tri-r (fx- n 2)) (trmc-tri-r (fx- n 3))))))
+
+;; Double self-recursion modulo wrapping `fx*` (branching multiplicative TRMC + 61-bit wrapping).
+(def- trmc-branch-mul ((n i64)) -> i64
+  (if (fx<= n 1) 3 (fx* (trmc-branch-mul (fx- n 1)) (trmc-branch-mul (fx- n 2)))))
+
+;; Branching `fx+` with 61-bit signed wrapping modular overflow.
+(def- trmc-branch-wrap-add ((n i64)) -> i64
+  (if (fx<= n 1) 576460752303423485 (fx+ (trmc-branch-wrap-add (fx- n 1)) (trmc-branch-wrap-add (fx- n 2)))))
+
+;; TRMC SSA namespace collision regression test (`fx+`): user params named `acc`, `a_2`, `r_1`.
+(def- trmc-collide-add ((acc i64) (a_2 i64) (r_1 i64)) -> i64
+  (if (fx<= acc 1)
+    (fx+ acc (fx+ a_2 r_1))
+    (let ((a_1 (fx+ a_2 1))
+          (r_2 (fx- r_1 1)))
+      (fx+ (trmc-collide-add (fx- acc 1) a_1 r_2) (trmc-collide-add (fx- acc 2) a_2 r_1)))))
+
+;; TRMC SSA namespace collision regression test (`fx*`): user params named `acc`, `a_2`, `r_1`.
+(def- trmc-collide-mul ((acc i64) (a_2 i64) (r_1 i64)) -> i64
+  (if (fx<= acc 1)
+    (fx+ a_2 r_1)
+    (fx* (trmc-collide-mul (fx- acc 1) a_2 r_1) (trmc-collide-mul (fx- acc 2) a_2 r_1))))
+
+;; Leaf-bypass SSA collision regression test: user param literally named `rc` with pure base case.
+(def- lbyp-collide-rc ((rc i64)) -> i64
+  (if (fx<= rc 1)
+    (fx+ rc 2)
+    (fx+ (lbyp-collide-rc (fx- rc 1)) (lbyp-collide-rc (fx- rc 2)))))
+
+;; Leaf-bypass dominating-entry-binding soundness probe: outer binding `k` must stay bound to each call's arg.
+(def- lbyp-dom-probe ((n i64) (bias i64)) -> i64
+  (let ((k (fx+ n bias)))
+    (if (fx<= k 2)
+      k
+      (fx+ (lbyp-dom-probe (fx- n 1) bias) (lbyp-dom-probe (fx- n 2) bias)))))
+
+;; Single-call linear recursion controls (must NOT be turned into loops so linear stack depth is preserved across -O1/-O2).
+(def- lin-sum ((n i64)) -> i64
+  (if (fx<= n 0) 0 (fx+ n (lin-sum (fx- n 1)))))
+
+;; Linear multiplicative recursion parity control.
+(def- lin-prod ((n i64)) -> i64
+  (if (fx<= n 1) 1 (fx* n (lin-prod (fx- n 1)))))
+
+;; Non-associative `fx-` negative control (must NOT be rewritten as commutative TRMC).
+(def- non-trmc-sub ((n i64)) -> i64
+  (if (fx<= n 0) 0 (fx- n (non-trmc-sub (fx- n 1)))))
+
+;; Branching non-associative `fx-` negative control (must preserve exact left-minus-right subtraction).
+(def- non-trmc-branch-sub ((n i64)) -> i64
+  (if (fx<= n 1) (fx+ n 1) (fx- (non-trmc-branch-sub (fx- n 1)) (non-trmc-branch-sub (fx- n 2)))))
+
+;; Regression entry point returning all branching TRMC, collision, leaf-bypass, linear, and negative-control results.
+(def main ()
+  (list
+    (trmc-fib 22)
+    (trmc-fib-dyn 20)
+    (trmc-tri-l 14)
+    (trmc-tri-r 14)
+    (trmc-branch-mul 7)
+    (trmc-branch-mul 9)
+    (trmc-branch-wrap-add 6)
+    (trmc-collide-add 8 3 5)
+    (trmc-collide-mul 6 1 2)
+    (lbyp-collide-rc 12)
+    (lbyp-dom-probe 10 1)
+    (lin-sum 300)
+    (lin-prod 20)
+    (non-trmc-sub 10)
+    (non-trmc-branch-sub 10)))

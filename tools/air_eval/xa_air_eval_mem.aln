@@ -1916,6 +1916,8 @@
     ("rt_b_u8_vec_u16_at" (cons 2 u8-vec-u16-at))
     ("rt_b_u8_vec_u32_at" (cons 2 u8-vec-u32-at))
     ("rt_b_u8_vec_u56_at" (cons 2 u8-vec-u56-at))
+    ("rt_b_u8_vec_msb16_mask" (cons 2 u8-vec-msb16-mask))
+    ("rt_b_u8_vec_eq16_mask" (cons 3 u8-vec-eq16-mask))
     (("rt_b_u8_vec_set_u16" "rt_fbip_u8_vec_set_u16") (cons 3 u8-vec-set-u16))
     (("rt_b_u8_vec_set_u32" "rt_fbip_u8_vec_set_u32") (cons 3 u8-vec-set-u32))
     (("rt_b_u8_vec_set_u56" "rt_fbip_u8_vec_set_u56") (cons 3 u8-vec-set-u56))
@@ -1950,6 +1952,8 @@
     ;; The IEEE-754 bit casts (exact unsigned 64-bit pattern and its inverse).
     ("rt_b_f64_to_bits" (cons 1 f64->bits))
     ("rt_b_bits_to_f64" (cons 1 bits->f64))
+    ("rt_b_f64_to_f32_bits" (cons 1 f64->f32-bits))
+    ("rt_b_f32_bits_to_f64" (cons 1 f32-bits->f64))
     ("rt_b_i64_popcnt" (cons 1 i64-popcnt))
     ("rt_b_i64_ctz" (cons 1 i64-ctz))
     ("rt_b_i64_clz" (cons 1 i64-clz))
@@ -2048,7 +2052,8 @@
                      ((equal msg "Division by zero") "div0")
                      (t "type")))
              ;; Keep the native error payload for builders and the bit casts, including the newline seen by xa-try.
-             (bits-op (or (equal rname "rt_b_f64_to_bits") (equal rname "rt_b_bits_to_f64")))
+             (bits-op (or (equal rname "rt_b_f64_to_bits") (equal rname "rt_b_bits_to_f64")
+                          (equal rname "rt_b_f64_to_f32_bits") (equal rname "rt_b_f32_bits_to_f64")))
              (strbuf-op (or bits-op
                             (string-eq-at rname 0 "rt_b_strbuf_")
                             (string-eq-at rname 0 "rt_fbip_strbuf_")))

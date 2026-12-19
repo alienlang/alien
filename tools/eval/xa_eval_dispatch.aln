@@ -414,10 +414,10 @@
       i32-vec-make i32-vec-from-list i32-vec-sum i32-vec-simd-batch i32-vec-cms3-add i32-vec-cms3-sum
       u8-vec-make u8-vec-from-list u8-vec-sum
       bytes-byte bytes-u32 bytes-u64 bytes-concat bytes-patch-u32 bytes-u32-at bytes-u64-at bytes-i64-at
-      bytes-xxh32 bytes-xxh64 bytes-xxh64-low f64-vec-make vec-make f64->bits bits->f64
+      bytes-xxh32 bytes-xxh64 bytes-xxh64-low f64-vec-make vec-make f64->bits bits->f64 f64->f32-bits f32-bits->f64
       i64-popcnt i64-ctz i64-clz
       crc32-ieee-str crc32-ieee-u8-vec adler32-update adler32-combine
-      u8-vec-u16-at u8-vec-u32-at u8-vec-u56-at u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56
+      u8-vec-u16-at u8-vec-u32-at u8-vec-u56-at u8-vec-msb16-mask u8-vec-eq16-mask u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56
       u8-vec-copy u8-vec-fill u8-vec-eq-range
       u64 u64->i64 u64-not u64-bswap u64+ u64- u64* u64-mulhi u64-div u64-rem u64-add-carry u64-sub-borrow
       u64-and u64-or u64-xor u64-shl u64-shr u64-sar u64-rotl u64-rotr u64= u64< u64<= u64> u64>=
@@ -441,50 +441,83 @@
                        (vec xae-ok-sentinel v ng))))))))
     (else (values (xae-dispatch-pure-1 bname arg-vals genv) genv))))
 
-;; Pure crypto/SecretSlot builtins resolved lazily on first lookup so `alien-eval` startup pays zero map-insert cost.
-(def xae-lazy-pure-bi-p ((sym sym)) -> bool
-  (case sym
-    ((bytes-hkdf-sha256-expand bytes-hkdf-sha256-expand-label
-      bytes-hmac-sha384-init bytes-hmac-sha384-mac bytes-aes128-ccm-star-seal bytes-aes128-ccm-star-open
-      bytes-aes256-gcm-siv-seal bytes-aes256-gcm-siv-open
-      secret-slot-from-bytes secret-slot-len secret-slot-live-p
-      secret-slot-slice secret-slot-concat secret-slot-wipe!
-      secret-slot-aead-seal secret-slot-aead-open secret-slot-tls13-seal secret-slot-tls13-open
-      secret-slot-hmac-into secret-slot-hkdf-expand secret-slot-hkdf-iv12
-      secret-slot-aes128-ecb secret-slot-aes256-ecb secret-slot-aes128-ecb-into secret-slot-aes256-ecb-into
-      secret-slot-aes128-ecb-u64 secret-slot-aes128-hp-mask5 secret-slot-ct-eq) t)
-    (else nil)))
+;; Builds `case` arms mapping each lazy builtin symbol to its own static zero-capture descriptor closure.
+(def xae-lazy-bi-arms (syms acc)
+  (if (null syms)
+    (reverse (cons '(else nil) acc))
+    (let ((s (car syms)))
+      (xae-lazy-bi-arms (cdr syms)
+        (cons (list s (list 'lambda '() (list 'vec ''xae-builtin (list 'quote s)))) acc)))))
 
-;; Impure `!ffi` builtins resolved lazily on lookup miss (outside `--pure`), raising the FFI error on call.
-(def xae-lazy-ffi-bi-p ((sym sym)) -> bool
-  (case sym
-    ((ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr ffi-find-json-special ffi-skip-json-ws
-      ffi-read-i64 ffi-read-i64-fx ffi-write-i64 ffi-read-i32 ffi-read-u32 ffi-write-i32 ffi-read-u16 ffi-write-u16 ffi-read-u64 ffi-write-u64 ffi-read-ptr ffi-write-ptr ffi-read-f64 ffi-write-f64
-      ffi-read-f32 ffi-write-f32 ffi-read-u32-be ffi-write-u32-be ffi-read-u64-be ffi-write-u64-be
-      ffi-span-eq ffi-memeq ffi-copy-at ffi-scan-copy-json-str ffi-parse-i64-to ffi-parse-f64-to
-      ffi-read-leb128-to ffi-read-zigzag-to ffi-read-zigzag-array ffi-write-leb128 ffi-write-zigzag
-      ffi-write-zigzag-from ffi-write-zigzag-array ffi-write-i64-dec
-      ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
-      ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
-      ffi-read-i64-vec ffi-write-i64-vec
-      ffi-read-i32-vec ffi-read-i32-vec-into! ffi-write-i32-vec
-      ffi-read-bytes-into! ffi-crc32 ffi-crc32c ffi-xxh64 ffi-find-byte
-      ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
-      ffi-alloc-buf ffi-free-buf ffi-state-get ffi-state-set ffi-secret-alloc ffi-zeroize! secret-slot-from-ffi
-      ffi-aes128-gcm-seal ffi-aes128-gcm-open ffi-aes128-gcm-open-noclobb
-      ffi-aes256-gcm-seal ffi-aes256-gcm-open ffi-aes256-gcm-open-noclobb
-      ffi-chacha20-poly1305-seal ffi-chacha20-poly1305-open ffi-chacha20-poly1305-open-noclobb
-      ffi-sha256 ffi-hmac-sha256 ffi-hmac-sha256-trunc ffi-aes128-ecb-block ffi-aes256-ecb-block
-      ffi-chacha20-block ffi-chacha20-hp-mask ffi-chacha20-xor
-      ffi-aes128-ecb-ctx-init ffi-aes128-ecb-ctx-encrypt-block ffi-aes128-ecb-ctx-hp-mask ffi-aes128-ecb-ctx-wipe
-      ffi-aes256-ecb-ctx-init ffi-aes256-ecb-ctx-encrypt-block ffi-aes256-ecb-ctx-hp-mask ffi-aes256-ecb-ctx-wipe
-      ffi-aes128-gcm-ctx-init ffi-aes128-gcm-ctx-seal ffi-aes128-gcm-ctx-open ffi-aes128-gcm-ctx-open-noclobb ffi-aes128-gcm-ctx-wipe
-      ffi-aes256-gcm-ctx-init ffi-aes256-gcm-ctx-seal ffi-aes256-gcm-ctx-open ffi-aes256-gcm-ctx-open-noclobb ffi-aes256-gcm-ctx-wipe
-      ffi-hkdf-sha256-extract ffi-hkdf-sha256-expand ffi-hkdf-sha256-expand-label) t)
-    (else nil)))
+;; Defines a canonical lookup function returning a single static zero-capture descriptor closure per lazy builtin
+;; (zero startup map-insert cost and exact pointer identity across lookups, map keys, and spawned child actors).
+(defmacro xae-def-lazy-bi-table (fname &rest syms)
+  (let ((ssym `s#))
+    `(def- ,fname ((,ssym sym))
+       ,(cons 'case (cons ssym (xae-lazy-bi-arms syms nil))))))
+
+;; Canonical pure crypto/SecretSlot/f32/SIMD-mask lazy builtins resolved on lookup at zero startup cost.
+(xae-def-lazy-bi-table xae-lazy-pure-bi
+  f64->f32-bits f32-bits->f64 u8-vec-msb16-mask u8-vec-eq16-mask
+  bytes-hkdf-sha256-expand bytes-hkdf-sha256-expand-label
+  bytes-hmac-sha384-init bytes-hmac-sha384-mac bytes-aes128-ccm-star-seal bytes-aes128-ccm-star-open
+  bytes-aes256-gcm-siv-seal bytes-aes256-gcm-siv-open
+  secret-slot-from-bytes secret-slot-len secret-slot-live-p
+  secret-slot-slice secret-slot-concat secret-slot-wipe!
+  secret-slot-aead-seal secret-slot-aead-open secret-slot-tls13-seal secret-slot-tls13-open
+  secret-slot-hmac-into secret-slot-hkdf-expand secret-slot-hkdf-iv12
+  secret-slot-aes128-ecb secret-slot-aes256-ecb secret-slot-aes128-ecb-into secret-slot-aes256-ecb-into
+  secret-slot-aes128-ecb-u64 secret-slot-aes128-hp-mask5 secret-slot-ct-eq)
+
+;; Canonical impure lazy builtins resolved on lookup outside `--pure` macro environments.
+(xae-def-lazy-bi-table xae-lazy-impure-bi
+  secret-slot-random sys-random-bytes
+  ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr ffi-find-json-special ffi-skip-json-ws
+  ffi-read-i64 ffi-read-i64-fx ffi-write-i64 ffi-read-i32 ffi-read-u32 ffi-write-i32 ffi-read-u16 ffi-write-u16 ffi-read-u64 ffi-write-u64 ffi-read-ptr ffi-write-ptr ffi-read-f64 ffi-write-f64
+  ffi-read-f32 ffi-write-f32 ffi-read-u32-be ffi-write-u32-be ffi-read-u64-be ffi-write-u64-be
+  ffi-span-eq ffi-memeq ffi-copy-at ffi-scan-copy-json-str ffi-parse-i64-to ffi-parse-f64-to
+  ffi-read-leb128-to ffi-read-zigzag-to ffi-read-zigzag-array ffi-write-leb128 ffi-write-zigzag
+  ffi-write-zigzag-from ffi-write-zigzag-array ffi-write-i64-dec
+  ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
+  ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
+  ffi-read-i64-vec ffi-write-i64-vec
+  ffi-read-i32-vec ffi-read-i32-vec-into! ffi-write-i32-vec
+  ffi-read-bytes-into! ffi-crc32 ffi-crc32c ffi-xxh64 ffi-find-byte
+  ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
+  ffi-alloc-buf ffi-free-buf ffi-state-get ffi-state-set ffi-secret-alloc ffi-zeroize! secret-slot-from-ffi
+  ffi-aes128-gcm-seal ffi-aes128-gcm-open ffi-aes128-gcm-open-noclobb
+  ffi-aes256-gcm-seal ffi-aes256-gcm-open ffi-aes256-gcm-open-noclobb
+  ffi-chacha20-poly1305-seal ffi-chacha20-poly1305-open ffi-chacha20-poly1305-open-noclobb
+  ffi-sha256 ffi-hmac-sha256 ffi-hmac-sha256-trunc ffi-aes128-ecb-block ffi-aes256-ecb-block
+  ffi-chacha20-block ffi-chacha20-hp-mask ffi-chacha20-xor
+  ffi-aes128-ecb-ctx-init ffi-aes128-ecb-ctx-encrypt-block ffi-aes128-ecb-ctx-hp-mask ffi-aes128-ecb-ctx-wipe
+  ffi-aes256-ecb-ctx-init ffi-aes256-ecb-ctx-encrypt-block ffi-aes256-ecb-ctx-hp-mask ffi-aes256-ecb-ctx-wipe
+  ffi-aes128-gcm-ctx-init ffi-aes128-gcm-ctx-seal ffi-aes128-gcm-ctx-open ffi-aes128-gcm-ctx-open-noclobb ffi-aes128-gcm-ctx-wipe
+  ffi-aes256-gcm-ctx-init ffi-aes256-gcm-ctx-seal ffi-aes256-gcm-ctx-open ffi-aes256-gcm-ctx-open-noclobb ffi-aes256-gcm-ctx-wipe
+  ffi-hkdf-sha256-extract ffi-hkdf-sha256-expand ffi-hkdf-sha256-expand-label)
+
+;; True iff sym names a lazily-resolved pure builtin.
+(def xae-lazy-pure-bi-p ((sym sym)) -> bool
+  (not (null (xae-lazy-pure-bi sym))))
+
+;; True iff sym names an impure lazily-resolved builtin available outside `--pure` macro environments.
+(def- xae-lazy-impure-bi-p ((sym sym)) -> bool
+  (not (null (xae-lazy-impure-bi sym))))
+
+;; True iff sym names any lazily-resolved builtin (pure or impure).
+(def- xae-lazy-bi-p ((sym sym)) -> bool
+  (or (xae-lazy-pure-bi-p sym) (xae-lazy-impure-bi-p sym)))
+
+;; Resolves a lazily-registered builtin to its canonical static descriptor closure, honoring `--pure` env isolation.
+(def- xae-lazy-builtin ((sym sym) (genv vec))
+  (let ((p (xae-lazy-pure-bi sym)))
+    (cond
+      ((not (null p)) p)
+      ((xae-genv-pure-p genv) nil)
+      (t (xae-lazy-impure-bi sym)))))
 
 ;; Registers a list of builtin symbol names into a unique `!map` in-place via FBIP for fast evaluator startup.
-(def- xae-reg-builtins! ((m (!map sym any)) (specs xae-sym-list)) -> (!map sym any)
+(def xae-reg-builtins! ((m (!map sym any)) (specs xae-sym-list)) -> (!map sym any)
   (if (null specs)
     m
     (let ((sym (car specs)))

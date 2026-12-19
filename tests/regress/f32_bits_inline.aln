@@ -1,0 +1,49 @@
+;; regress: modes=o1,o2,gc64k,a64,eval,notc
+;; Inline IEEE-754 single-precision bitcast builtins (`f64->f32-bits` and `f32-bits->f64`) across
+;; signed zeros, infinities, NaN, subnormals, ties-to-even rounding, low-32-bit masking, and closures.
+
+;; Identity the static type checker treats as opaque dynamic `any` for runtime trap tests.
+(def- hide (x) (car (list x)))
+
+;; Exercise special IEEE-754 f32 values, round-trips, ties-to-even rounding, and first-class closures.
+(def- run-f32-bits () -> str
+  (let* ((b-p0 (f64->f32-bits 0.0))
+         (b-n0 (f64->f32-bits (bits->f64 9223372036854775808)))
+         (b-1 (f64->f32-bits 1.0))
+         (b-m1 (f64->f32-bits -1.0))
+         (b-pinf (f64->f32-bits (f64/ 1.0 0.0)))
+         (b-ninf (f64->f32-bits (f64/ -1.0 0.0)))
+         (b-nan (f64->f32-bits (f64/ 0.0 0.0)))
+         (nan-ok (and (fx= (fxand b-nan 2139095040) 2139095040)
+                      (not (fx= (fxand b-nan 8388607) 0))))
+         (r-sub1 (f64->f32-bits (f32-bits->f64 1)))
+         (r-subm (f64->f32-bits (f32-bits->f64 8388607)))
+         (r-nmin (f64->f32-bits (f32-bits->f64 8388608)))
+         (r-fmax (f64->f32-bits (f32-bits->f64 2139095039)))
+         (r-nsub (f64->f32-bits (f32-bits->f64 2147483649)))
+         (r-hi (f64->f32-bits (f32-bits->f64 (fx+ 4294967296 1065353216))))
+         (r-neg (f64->f32-bits (f32-bits->f64 -1082130432)))
+         (ulp24 (f32-bits->f64 864026624))
+         (b-tie0 (f64->f32-bits (f64+ 1.0 ulp24)))
+         (b-tie1 (f64->f32-bits (f64+ 1.0 (f64* 3.0 ulp24))))
+         (f-to f64->f32-bits)
+         (f-fr f32-bits->f64)
+         (fc-1 (funcall f-to 1.0))
+         (fc-rt (funcall f-to (funcall f-fr 2147483649))))
+    (cat (str b-p0) "," (str b-n0) "," (str b-1) "," (str b-m1) ","
+         (str b-pinf) "," (str b-ninf) "," (if nan-ok "nan=ok" "nan=fail") ","
+         (str r-sub1) "," (str r-subm) "," (str r-nmin) "," (str r-fmax) "," (str r-nsub) ","
+         (str r-hi) "," (str r-neg) "," (str b-tie0) "," (str b-tie1) ","
+         (str fc-1) "," (str fc-rt))))
+
+;; Verify dynamic type errors on `f64->f32-bits` and `f32-bits->f64`.
+(def- run-f32-traps () -> str (!try)
+  (let* ((f-to (hide f64->f32-bits))
+         (f-fr (hide f32-bits->f64))
+         (t1 (eq (vec-ref (xa-try (lambda () (funcall f-to (hide "bad")))) 0) 'err))
+         (t2 (eq (vec-ref (xa-try (lambda () (funcall f-fr (hide "bad")))) 0) 'err))
+         (t3 (eq (vec-ref (xa-try (lambda () (funcall f-fr (hide 1.5)))) 0) 'err)))
+    (if (and t1 t2 t3) "traps=ok" "traps=fail")))
+
+;; Regression entry point returning bitcast outputs and dynamic trap checks.
+(def main () (!try) (list (run-f32-bits) (run-f32-traps)))
