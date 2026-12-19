@@ -266,6 +266,7 @@
       ((not (fx= pp 1)) nil)
       ((and (fx= w 0) (or (fx= opc 74) (fx= opc 75) (fx= opc 76))) (list (OP-VBLEND) 16 1 0 1)) ;; vblendvps/pd/vpblendvb
       ((and (fx= w 0) (or (fx= opc 4) (fx= opc 33))) (list (OP-VSHUF) 16 1 0 1)) ;; vpermilps / vinsertps
+      ((and (fx= w 0) (fx= opc 10)) (list (OP-VFP) 4 1 0 1)) ;; vroundss
       ((fx= opc 22) (list (OP-VSHUF) (if (fx= w 1) 8 4) 1 1 0)) ;; vpextrd/q (store when mem, GPR dst when reg)
       ((fx= opc 34) (list (OP-VSHUF) (if (fx= w 1) 8 4) 1 0 1)) ;; vpinsrd/q
       (t nil)))
@@ -286,7 +287,8 @@
        (list (OP-VFP) 32 0 0 1))
       ((and (fx= opc 194) (or (fx= pp 0) (fx= pp 1))) (list (OP-VCMP) 32 1 0 1)) ;; vcmpps/pd ymm
       ((and (fx= opc 198) (or (fx= pp 0) (fx= pp 1))) (list (OP-VSHUF) 32 1 0 1)) ;; vshufps/pd ymm
-      ;; Packed 256-bit AVX2 integer ALU
+      ;; Packed 256-bit AVX2 integer ALU & f32<->i32 conversions
+      ((and (fx= opc 91) (or (fx= pp 0) (fx= pp 2))) (list (OP-VCVT) 32 0 0 1)) ;; vcvtdq2ps / vcvttps2dq ymm
       ((and (fx= pp 1)
             (or (fx= opc 219) (fx= opc 223) (fx= opc 235) (fx= opc 239)
                 (fx= opc 254) (fx= opc 250) (fx= opc 118) (fx= opc 102)))
@@ -360,7 +362,7 @@
                ;; `#UD` guards for 256-bit VEX ops requiring `vvvv == 0` (`vmov*`, `vsqrt*`, `vbroadcast*`, `vpermilps`, `vextractf128`)
                ((and (fx= vl 1) (not (fx= vvvv 0))
                      (or (and (fx= mp 1) (or (fx= opc 16) (fx= opc 17) (fx= opc 40) (fx= opc 41)
-                                             (fx= opc 81) (fx= opc 111) (fx= opc 127)))
+                                             (fx= opc 81) (fx= opc 91) (fx= opc 111) (fx= opc 127)))
                          (and (fx= mp 2) (or (fx= opc 24) (fx= opc 88)))
                          (and (fx= mp 3) (or (fx= opc 4) (fx= opc 25)))))
                 (res/Err (cat "x64_dec: non-zero vvvv (#UD) on 256-bit VEX op at " (str off))))
@@ -370,7 +372,9 @@
                   ((res/Ok m)
                    (let* ((op0 (nth 0 cls))
                           (wd0 (nth 1 cls))
-                          (wd (if (and (fx= mp 2) (fx= opc 24) (MemOp-is-mem m)) 4 wd0))
+                          (wd (if (and (or (and (fx= mp 2) (fx= opc 24))
+                                           (and (fx= mp 3) (fx= opc 33)))
+                                       (MemOp-is-mem m)) 4 wd0))
                           (has-ib (fx= (nth 2 cls) 1))
                           (st-p (fx= (nth 3 cls) 1))
                           (p-end (if has-ib (fx+ (MemOp-next m) 1) (MemOp-next m))))

@@ -112,8 +112,8 @@
                  1912602624) (ConstLocs-ssp cl))))
           (if (fx< (ConstLocs-vlo cl) 0) s1
             (we/sb-lset! (we/sb-v128-c-u32x4!
-              (we/sb-lset! (we/sb-v128-c-u32x4! s1 226492416 226492416 226492416 226492416) (ConstLocs-vlo cl))
-              1912602624 1912602624 1912602624 1912602624) (ConstLocs-vsp cl)))))))
+              (we/sb-lset! (we/sb-v128-c-u32x4! s1 2373976064 2373976064 2373976064 2373976064) (ConstLocs-vlo cl))
+              4060086272 4060086272 4060086272 4060086272) (ConstLocs-vsp cl)))))))
 
   ;; Emit compact `f32` constant (2-byte `local.get` for pinned `0.0f`/`1.0f`/`0.5f`/`FLT_MAX`, else 5-byte `f32.const`).
   (def- emit-f32-c! ((sb !strbuf) (pl Pool) (bits i64)) -> !strbuf
@@ -408,13 +408,14 @@
         ((ir/TF32x4)
          (let* ((va (scr-v0 sc))
                 (lv-lo (ConstLocs-vlo cl)) (lv-sp (ConstLocs-vsp cl))
+                (bias 2373976064) (ssp 4060086272) ; signed 0x8D800000 / 0xF2000000 -> 1-insn vpcmpgtd!
                 ((s1 !strbuf) (we/sb-simd! (we/sb-lget! (we/sb-ltee! sb va) va) (we/SIMD-F32X4-ABS)))
                 ((s2 !strbuf) (we/sb-simd! (if (fx>= lv-lo 0) (we/sb-lget! s1 lv-lo)
-                                             (we/sb-v128-c-u32x4! s1 lo lo lo lo))
+                                             (we/sb-v128-c-u32x4! s1 bias bias bias bias))
                                            (we/SIMD-I32X4-SUB)))
                 ((s3 !strbuf) (we/sb-simd! (if (fx>= lv-sp 0) (we/sb-lget! s2 lv-sp)
-                                             (we/sb-v128-c-u32x4! s2 span span span span))
-                                           (we/SIMD-I32X4-LT-U))))
+                                             (we/sb-v128-c-u32x4! s2 ssp ssp ssp ssp))
+                                           (we/SIMD-I32X4-LT-S))))
            (we/sb-simd! s3 (we/SIMD-V128-AND))))
         (_ sb))))
 
@@ -1003,6 +1004,14 @@
                (match a ((ir/XVar nm) (or (map-get bfin nm) nil)) (_ nil))))
           (_ nil))))
 
+  ;; True when vector expression `e` is a compile-time all-zero `v128` splat (`+0.0f`/`+0.0`/`0`).
+  (def- wasm-zero-vec-p ((e ir/Expr)) -> bool
+    (match e
+      ((ir/XSplat (ir/TF32x4) (ir/XF32 b)) (fx= (fxand b 4294967295) 0))
+      ((ir/XSplat (ir/TF64x2) (ir/XF64 v)) (= (f64->bits v) 0))
+      ((ir/XSplat _ (ir/XInt _ v)) (= v 0))
+      (_ nil)))
+
   ;; Emit any ADSP IR expression pushing its value onto the WebAssembly operand stack.
   (def emit-expr! ((sb !strbuf) (p sc/Program) (wml wl/WasmMemLayout) (pl Pool) (e ir/Expr)) -> !strbuf
     (let ((sc (pool-scr pl)))
@@ -1046,12 +1055,17 @@
                              ((ir/XFCmp op cty ca cb)
                               (and (equal op (ir/FEq)) (equal cty ty) (ec/expr-bit-eq-p ca cb) (ec/expr-bit-eq-p ca a)))
                              (_ nil)))))
-           (if is-dn
-             (emit-denan! sb p wml pl ty a b)
-             (let* (((sb1 !strbuf) (emit-expr! sb p wml pl a))
-                    ((sb2 !strbuf) (emit-expr! sb1 p wml pl b))
-                    ((sb3 !strbuf) (emit-expr! sb2 p wml pl m)))
-               (if (ir/ty-vector-p ty) (we/sb-simd! sb3 (we/SIMD-V128-BITSELECT)) (we/sb-select! sb3))))))
+           (cond
+             (is-dn (emit-denan! sb p wml pl ty a b))
+             ((and (ir/ty-vector-p ty) (wasm-zero-vec-p b))
+              (we/sb-simd! (emit-expr! (emit-expr! sb p wml pl a) p wml pl m) (we/SIMD-V128-AND)))
+             ((and (ir/ty-vector-p ty) (wasm-zero-vec-p a))
+              (we/sb-simd! (emit-expr! (emit-expr! sb p wml pl b) p wml pl m) (we/SIMD-V128-ANDNOT)))
+             (t
+              (let* (((sb1 !strbuf) (emit-expr! sb p wml pl a))
+                     ((sb2 !strbuf) (emit-expr! sb1 p wml pl b))
+                     ((sb3 !strbuf) (emit-expr! sb2 p wml pl m)))
+                (if (ir/ty-vector-p ty) (we/sb-simd! sb3 (we/SIMD-V128-BITSELECT)) (we/sb-select! sb3)))))))
         ((ir/XGuard ty a r)
          (if (and (equal ty (ir/TF32)) (wasm-finite-f32-p (PoolRec-safe-ins pl) (PoolRec-bfin pl) a))
            (emit-expr! sb p wml pl a)

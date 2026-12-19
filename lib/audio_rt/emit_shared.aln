@@ -270,7 +270,21 @@
          (match a1
            ((ir/IConst ca) (if (fits-i32-p (* c ca)) (ir/IConst (fx* c ca)) (ir/IMulc c a1)))
            (_ (if (fx= c 1) a1 (ir/IMulc c a1))))))
-      ((ir/IMask k a) (ir/IMask k (simplify-iexpr-with ib var-fn bnds-fn a)))
+      ((ir/IMask k a)
+       (let ((a1 (simplify-iexpr-with ib var-fn bnds-fn a)))
+         (if (or (fx< k 1) (fx> k 30)) (ir/IMask k a1)
+           (let* ((mask (fx- (fxshl 1 k) 1))
+                  (a2 (match a1
+                        ((ir/IAdd x (ir/IConst c))
+                         (let ((cm (fxand c mask))) (if (fx= cm 0) x (ir/IAdd x (ir/IConst cm)))))
+                        ((ir/IAdd (ir/IConst c) x)
+                         (let ((cm (fxand c mask))) (if (fx= cm 0) x (ir/IAdd (ir/IConst cm) x))))
+                        (_ a1))))
+             (match a2
+               ((ir/IConst c) (ir/IConst (fxand c mask)))
+               (_ (if-some (ba (funcall bnds-fn ib a2))
+                    (if (and (fx>= (car ba) 0) (fx<= (cdr ba) mask)) a2 (ir/IMask k a2))
+                    (ir/IMask k a2))))))))
       (_ ix)))
 
   ;; Match contiguous 4-float `XInsert` chain loading `rn[ix0..ix0+3]` -> `(rn . ix0)` using simplifier `simp`.
