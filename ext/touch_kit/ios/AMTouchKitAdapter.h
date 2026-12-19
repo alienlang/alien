@@ -42,13 +42,11 @@ static int64_t tkSnapSlider(int64_t v, int64_t lo, int64_t hi, int64_t step) {
   int32_t v = (int32_t)tkSnapSlider((int64_t)llround((double)s.value), self.sliderMin, self.sliderMax, self.sliderStep);
   if (self.emit) self.emit(1, (uint32_t)v, v, [NSString stringWithFormat:@"%d", v]);
 }
+- (void)layoutSubviews { [super layoutSubviews]; if (self.slider) self.slider.frame = self.bounds; if (self.picker) { self.picker.frame = self.bounds; [self.picker reloadAllComponents]; } }
 - (NSInteger)numberOfComponentsInPickerView:(UIPickerView *)pv { (void)pv; return 1; }
 - (NSInteger)pickerView:(UIPickerView *)pv numberOfRowsInComponent:(NSInteger)c { (void)pv; (void)c; return (NSInteger)self.options.count; }
 - (NSString *)pickerView:(UIPickerView *)pv titleForRow:(NSInteger)r forComponent:(NSInteger)c { (void)pv; (void)c; return (r >= 0 && (NSUInteger)r < self.options.count) ? self.options[(NSUInteger)r] : @""; }
-- (void)pickerView:(UIPickerView *)pv didSelectRow:(NSInteger)r inComponent:(NSInteger)c {
-  (void)pv; (void)c; self.selecting = NO;
-  if (self.alive && !self.fallback && !self.configFallback && r >= 0 && (NSUInteger)r < self.options.count && self.emit) self.emit(2, (uint32_t)r, 0, self.options[(NSUInteger)r]);
-}
+- (void)pickerView:(UIPickerView *)pv didSelectRow:(NSInteger)r inComponent:(NSInteger)c { (void)pv; (void)c; self.selecting = NO; if (self.alive && !self.fallback && !self.configFallback && r >= 0 && (NSUInteger)r < self.options.count && self.emit) self.emit(2, (uint32_t)r, 0, self.options[(NSUInteger)r]); }
 @end
 
 @interface AMTouchKitViewController : AMUIKitViewController <UISheetPresentationControllerDelegate>
@@ -223,7 +221,7 @@ static void tkEncodeTimerEvent(uint8_t out[64], uint32_t ve, uint32_t fs, uint32
   for (NSString *kind in @[@"touch_kit.slider", @"touch_kit.picker"]) {
     BOOL isSlider = [kind isEqualToString:@"touch_kit.slider"]; uint32_t bit = isSlider ? 1U : 2U;
     [self registerNativeViewKind:kind create:^UIView *(NSString *k, NSString *cfg, UIViewController *pvc, AMNativeEventEmitBlock emit) {
-      (void)pvc; AMTouchKitCtrlBox *box = [[AMTouchKitCtrlBox alloc] initWithFrame:CGRectZero]; box.alive = YES; box.emit = emit; box.kindBit = bit; box.options = @[]; box.sliderStep = 1; AMTouchKitViewController *s = wSelf;
+      (void)pvc; AMTouchKitCtrlBox *box = [[AMTouchKitCtrlBox alloc] initWithFrame:CGRectZero]; box.clipsToBounds = YES; box.alive = YES; box.emit = emit; box.kindBit = bit; box.options = @[]; box.sliderStep = 1; AMTouchKitViewController *s = wSelf;
       @try {
         if (s && [s->_failViewKinds containsObject:k]) @throw [NSException exceptionWithName:@"TKInit" reason:@"fail" userInfo:nil];
         if (isSlider) { UISlider *sl = [[UISlider alloc] initWithFrame:CGRectZero]; sl.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight; [sl addTarget:box action:@selector(tkSliderChanged:) forControlEvents:UIControlEventValueChanged]; [box addSubview:sl]; box.slider = sl; }

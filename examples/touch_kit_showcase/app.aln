@@ -284,7 +284,7 @@
 (def- feed-tile ((key i64) (pid i64) (th TkTheme)) -> VNode
   (let* ((m6 (% pid 6))
          (img (tk-async-image (+ key 1) 1520 1120 (str-cat "bundle://card_" (int->str m6)) "icon:camera" 1))
-         (av (tk-avatar (+ key 2) "" (lbl (+ 47 m6)) 320 (TkTheme-accent th) (TkTheme-accent-fg th))))
+         (av (tk-avatar (+ key 2) "" (lbl (+ 47 m6)) 544 (TkTheme-accent th) (TkTheme-accent-fg th))))
     (tk-media-card (+ key 3) (TkTheme-card th) (TkTheme-border th) (TkTheme-fg th)
       (v-node 2 (+ key 4) nil nil (vec av img) (bst 1120 0 80 0 1 0) nil)
       (str-cat (lbl (+ 35 m6)) " #" (int->str pid)) (+ 10000 pid))))
@@ -314,8 +314,10 @@
          (c2 (tk-card 420 th
                (vec (tk-text-title 421 th "Inputs & Controls")
                     (tk-text-field 422 fld (TkTheme-surface th) (TkTheme-fg th) (TkTheme-border th) 92)
-                    (hrow 423 (vec (tk-text-body 424 th "Alerts") (tk-toggle 425 (= (vec-get m 5) 1) "Alerts" 90)
-                                   (tk-text-body 426 th "Haptics") (tk-toggle 427 (= (vec-get m 6) 1) "Haptics" 91)))
+                    (v-node 2 423 nil nil
+                      (vec (tk-text-body 424 th "Alerts") (tk-toggle 425 (= (vec-get m 5) 1) "Alerts" 90)
+                           (tk-text-body 426 th "Haptics") (tk-toggle 427 (= (vec-get m 6) 1) "Haptics" 91))
+                      (bst 704 0 192 0 1 0) nil)
                     (hrow 428 (vec (flt-chip 429 "All" (= ci 0) th 20) (flt-chip 431 "Hot" (= ci 1) th 21)
                                    (flt-chip 433 "Native" (= ci 2) th 22) (flt-chip 435 "Local" (= ci 3) th 23)))
                     (tk-text-caption 437 th (str-cat "Val=" (int->str sl) " caps=" (int->str hm)))
