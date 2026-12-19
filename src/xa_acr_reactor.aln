@@ -50,27 +50,12 @@
 
 ;; Append the trailing reactor data globals (handle table, control queue, pins, UDP cache, shutdown state) onto acc.
 (def- xa-acr-reactor-data-tail-ir (acc)
-  (xa-asm acc
-    (label "acr_tcp_fd_tbl") (quad-data 0)
-    ;; Monotonic high-water slot index + 1 ever published in acr_tcp_fd_tbl, bounding spill/teardown scans.
-    (label "acr_tcp_fd_hi") (quad-data 0) (label "acr_node_listen_claimed") (quad-data 0) (label "acr_ctrl_inited")
-    (quad-data 0) (label "acr_ctrl_init_lock") (quad-data 0) (label "acr_ctrl_q_lock") (quad-data 0)
-    (label "acr_ctrl_q_head") (quad-data 0) (label "acr_ctrl_q_tail") (quad-data 0) (label "acr_ctrl_q_futex")
-    (quad-data 0) (label "acr_ctrl_q_len") (quad-data 0) (label "acr_ctrl_fl_lock") (quad-data 0)
-    (label "acr_ctrl_fl_head") (quad-data 0)
-    ;; Lazily reserved 64 KiB TCP receive scratch regions, one per worker (src/xa_acr_reactor_tcp.aln).
-    (label "acr_tcp_rbufs") (quad-data 0)
-    ;; Per-worker 64B-stride TCP handle hazard-pin array (16384 B, 256 workers) when Linux PRIVATE_EXPEDITED membarrier is active.
-    ;; acr_tcp_fd_pins gates new fast-path entries (cleared on fail-closed membarrier error); acr_tcp_fd_pins_raw stays
-    ;; immutable until library teardown so in-flight workers always unpin and munmap cleanly.
-    (label "acr_tcp_fd_pins") (quad-data 0) (label "acr_tcp_fd_pins_raw") (quad-data 0)
-    ;; Lock-free 4-slot cache of 64 KiB recvmmsg slabs (src/xa_acr_reactor_net.aln).
-    (label "acr_udp_batch_cache")
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    ;; Process-wide shutdown state, touched only after explicit opt-in.
-    (label "acr_shutdown_pending") (quad-data 0)
-    (label "acr_shutdown_armed") (quad-data 0)
-    (label "acr_shutdown_lock") (quad-data 0)))
+  (xa-acr-emit-qspecs
+    '("acr_tcp_fd_tbl" "acr_tcp_fd_hi" "acr_node_listen_claimed" "acr_ctrl_inited" "acr_ctrl_init_lock"
+      "acr_ctrl_q_lock" "acr_ctrl_q_head" "acr_ctrl_q_tail" "acr_ctrl_q_futex" "acr_ctrl_q_len"
+      "acr_ctrl_fl_lock" "acr_ctrl_fl_head" "acr_tcp_rbufs" "acr_tcp_fd_pins" "acr_tcp_fd_pins_raw"
+      "acr_udp_batch_cache" 3 "acr_shutdown_pending" "acr_shutdown_armed" "acr_shutdown_lock")
+    acc))
 
 ;; Emit forward normalized static .data IR for reactor state, 8 unix-* closures, and 2 node closures.
 (def xa-acr-reactor-data-ir ()
