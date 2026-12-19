@@ -767,13 +767,15 @@
                (s16 (lcc-w4a3 s15 tools arun alien dir)))
           (lcc-gate s16 arun)))))
 
-  ;; Expected tiers of pc_w4a2.aln (Wave 4A-2 + B0): positive B0 & B1 unlocks + strict Tier-0 negative controls.
+  ;; Expected tiers of pc_w4a2.aln (Wave 4A-2 + B0): positive B0 & B1 unlocks, RO-PRE bailout spliced recursion
+  ;; (`b1_neg_rec` -> Tier 2: pure fast returns on n<0/n>12/n<=1, cold bailout on recursive branch), and strict
+  ;; Tier-0 negative controls (`b1_neg_alloc`, `b1_neg_post_store`, `b0_neg_unbounded_wr`).
   (def lcc-w4a2-want ()
     (list (list "u64_hash_16" 1) (list "buf_diff_32" 1) (list "b1_call_tail" 1) (list "b1_word_hash" 1)
           (list "b1_bytes_eq" 1) (list "b1_countdown" 1) (list "b1_helper_t2" 2) (list "b1_f64_helper" 1)
           (list "b0_varint2" 1) (list "b0_gm_pct" 1) (list "b0_gm_masked" 1) (list "b0_gm_chained" 1) (list "b0_cmp_bool_eq" 1)
           (list "b0_ret_bool_and" 1) (list "b0_bool_params_eq" 1) (list "b0_rw_u64be" 1) (list "b0_wr_i64_signed" 1)
-          (list "b1_neg_rec" 0) (list "b1_neg_alloc" 0) (list "b1_neg_post_store" 0) (list "b0_neg_unbounded_wr" 0)))
+          (list "b1_neg_rec" 2) (list "b1_neg_alloc" 0) (list "b1_neg_post_store" 0) (list "b0_neg_unbounded_wr" 0)))
 
   ;; Wave 4A-2 + B0 cross-target matrix (all 8 targets, -O2 and -O2 -g invariance, Win64 zero xmm6..15) and live
   ;; fast-vs-slow parity hosts on x86-64-linux, x86-64-linux-android, and aarch64-linux (qemu-aarch64 0-TLS).

@@ -147,11 +147,13 @@
       (progn (ffi-write-i64 out 0 h) 0))))
 (export-c "b0_wr_i64_signed" b0-wr-i64-signed ((a u64) (b u64) (out c-ptr)) -> int :on-error -9)
 
-;; Strict negative controls (must ALL decline to Tier 0 on every target!).
+;; RO-PRE bailout spliced recursion (Tier 2: pure fast paths for n<0/n>12/n<=1, cold bailout on recursive branch).
 (def- neg-rec-f ((n i64)) -> i64 (if (fx<= n 1) 1 (fx* n (neg-rec-f (fx- n 1)))))
 (def b1-neg-rec ((n i64)) -> i64 (if (and (fx>= n 0) (fx<= n 12)) (neg-rec-f n) -1))
 (export-c "b1_neg_rec" b1-neg-rec ((n i32)) -> i64)
 
+;; Strict negative controls (must ALL decline to Tier 0 on every target!).
+;; Unconditional cons allocation rejects leaf promotion on all targets.
 (def- neg-alloc-h ((x int)) -> int (len (cons x nil)))
 (def b1-neg-alloc ((x int)) -> int (neg-alloc-h x))
 (export-c "b1_neg_alloc" b1-neg-alloc ((x i64)) -> i64)
