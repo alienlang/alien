@@ -565,10 +565,11 @@
 ;; Scan switch arms for `br_table` eligibility: returns `(list km min-k max-k)` or nil.
 (def- xa-be-wasm-sw-scan (arms valp bi fx km lo hi)
   (if (null arms)
-    (if (and (fx>= (map-len km) 4) (not (null lo)) (not (null hi))
-             (<= (- hi lo) 511) (or (<= (- hi lo) (fx* 3 (map-len km))) (and (fx>= (map-len km) 40) (<= (- hi lo) (fx* 8 (map-len km))))))
-      (list km lo hi)
-      nil)
+    (let ((n (map-len km)))
+      (if (and (fx>= n 4) (not (null lo)) (not (null hi)) (<= (- hi lo) 511)
+               (or (<= (- hi lo) (fx+ (fx* 2 n) 7)) (<= (- hi lo) (fx* 3 n)) (and (fx>= n 40) (<= (- hi lo) (fx* 8 n)))))
+        (list km lo hi)
+        nil))
     (let* ((arm (car arms)) (key (xa-air-v-op-arg1 arm)) (bref (xa-air-v-op-arg2 arm)))
       (if (and (numberp key) (not (f64p key)) (or (not valp) (xa-be-a64-fixnum-fits key))
                (xa-be-wasm-sw-direct-p bref bi fx))
@@ -1067,6 +1068,7 @@
       (xa-be-wasm-mput "name" fn-nm)
       (xa-be-wasm-mput "valtbl" valtbl)
       (xa-be-wasm-mput "b01" (xa-be-wasm-b01-blks blks 0 nb (map)))
+      (xa-be-wasm-mput "zext-ld" (if (and (xa-be-wasm-o mc "o2") (not fn-cmp) (not rt-p)) (xa-be-wasm-zext-only-loads fn) nil))
       (xa-be-wasm-mput "kconst" kc)
       (xa-be-wasm-mput "tree" trees)
       (xa-be-wasm-mput "vpair-pos" (car vpair)) (xa-be-wasm-mput "dead-add16" (cdr vpair))
@@ -1095,6 +1097,33 @@
       (xa-be-wasm-mput "nlabels" (map-len (car layout)))
       (xa-be-wasm-mput "res" fn-res) (xa-be-wasm-mput "rets" rets) (xa-be-wasm-mput "dm" dm) (xa-be-wasm-mput "flm" flm) (xa-be-wasm-mput "rt-p" rt-p)
       (xa-be-wasm-put-rwslots framed has-hnd fn-cmp ng mc))))
+;; Collect narrow-load SSA names in `zm0` that feed at least one elidable `l.zext` in `iv`.
+(def- xa-be-wasm-zext-used-iv (iv i n zm0 acc)
+  (if (fx>= i n) acc
+    (let* ((ins (xa-air-v-inst-at iv i)) (op (str (xa-air-inst-op ins))))
+      (if (not (equal op "l.zext"))
+        (xa-be-wasm-zext-used-iv iv (fx+ i 1) n zm0 acc)
+        (let* ((as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins))
+               (src (if (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-type)) (nth 1 as) (car as)))
+               (vn (if (and (pairp ds) (null (cdr ds)) (pairp src) (eq (xa-air-v-op-tag src) 'var))
+                     (xa-air-v-op-arg1 src) nil))
+               (w (if (null vn) nil (get zm0 vn)))
+               (dt (if (null w) nil (xa-be-wasm-tyname (xa-air-v-param-type (car ds)))))
+               (hit (and (not (null w))
+                         (or (equal dt "i64") (and (equal dt "i32") (fx< w 32)) (and (equal dt "i16") (fx< w 16))))))
+          (xa-be-wasm-zext-used-iv iv (fx+ i 1) n zm0 (if hit (put acc vn w) acc)))))))
+;; Walk all blocks of `fn` retaining only `zext-only-loads` entries that actually eliminate an `l.zext`.
+(def- xa-be-wasm-zext-used-blks (blks b nb zm0 acc)
+  (if (fx>= b nb) acc
+    (let ((iv (xa-air-blk-insts (xa-air-v-blk-at blks b))))
+      (xa-be-wasm-zext-used-blks blks (fx+ b 1) nb zm0 (xa-be-wasm-zext-used-iv iv 0 (xa-air-v-ninsts iv) zm0 acc)))))
+;; Narrow loads eligible for unsigned Wasm32 lowering: safe per `xa-be-x64-zext-only-loads` and feeding `>= 1` `l.zext`.
+(def- xa-be-wasm-zext-only-loads (fn)
+  (let ((zm0 (xa-be-x64-zext-only-loads fn)))
+    (if (null zm0) nil
+      (let* ((blks (xa-air-fn-blocks fn))
+             (res (xa-be-wasm-zext-used-blks blks 0 (xa-air-v-nblks blks) zm0 (map))))
+        (if (fx= (map-len res) 0) nil res)))))
 ;; Attach outlined read/write slot helper maps to `fx` when eligible for compact outlined frames.
 (def- xa-be-wasm-put-rwslots (framed has-hnd fn-cmp ng mc fx)
   (if (and framed (not has-hnd) (not (xa-be-wasm-try-noeh-p mc)) fn-cmp
@@ -2314,15 +2343,19 @@
       (let* ((a1 (xa-obj-wasm-bs (reverse (nth 2 hit)) (xa-obj-wasm-bs imm-fwd (cons (nth 0 hit) acc))))
              (u (xa-be-wasm-peep-narrow-unscale (nth 1 hit) a1)))
         (if (not (null u)) u (list (nth 1 hit) nil a1))))))
-;; Drop redundant `i64.extend32_s` / `i64.extend{8,16,32}_s` immediately after an identical sign-extension.
+;; Drop redundant `i64.extend32_s` / `i64.extend{8,16,32}_s` after an identical sign-extension, and fold
+;; `i64.extend32_s (196); i32.wrap_i64 (167)` -> `i32.wrap_i64 (167)`.
 (def xa-be-wasm-peep-ext-dup (op rest acc)
-  (let* ((sk (xa-obj-wasm-pp-skip-dbg rest (cons op acc))) (r (car sk)))
-    (if (and (pairp r) (not (pairp (car r)))
-             (or (and (or (fx= op 172) (fx= op 196)) (fx= (car r) 196))
-                 (and (fx= op 194) (fx= (car r) 194))
-                 (and (fx= op 195) (fx= (car r) 195))))
-      (list (cdr r) nil (cdr sk))
-      nil)))
+  (let* ((sk0 (xa-obj-wasm-pp-skip-dbg rest acc)) (r0 (car sk0)))
+    (if (and (fx= op 196) (pairp r0) (not (pairp (car r0))) (fx= (car r0) 167))
+      (list (cdr r0) nil (cons 167 (cdr sk0)))
+      (let* ((sk (xa-obj-wasm-pp-skip-dbg rest (cons op acc))) (r (car sk)))
+        (if (and (pairp r) (not (pairp (car r)))
+                 (or (and (or (fx= op 172) (fx= op 196)) (fx= (car r) 196))
+                     (and (fx= op 194) (fx= (car r) 194))
+                     (and (fx= op 195) (fx= (car r) 195))))
+          (list (cdr r) nil (cdr sk))
+          nil)))))
 ;; Fold `i64.const` identity ops (`+0/-0/|0/^0/<<0/>>0/*1`), chained `add/sub/and`, and constant binary ops.
 (def xa-be-wasm-peep-i64-const (rest acc)
   (let* ((sl1 (xa-be-wasm-peep-sleb rest 0 1))

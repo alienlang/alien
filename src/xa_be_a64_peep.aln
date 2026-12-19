@@ -360,15 +360,7 @@
          ((cmp-i cmn-i cmp-i12 cmn-i12 cmp-r cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr ccmp-i
            tst-bm tst-bm0 tst-r tst-r-lsl tst-r-lsr tst-r-asr
            bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far
-           str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-rx str-rw str-rh str-rb
-           str-d stur-d str-s stur-s str-q stur-q str-rd str-rs str-rq
-           ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq
-           stp-off stp-d-off ldp-d-off stp-q-off ldp-q-off
-           fcmp-d fcmp-s fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcsel-d fmov-dd fmov-di fmov-dx scvtf-dx
-           fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fmov-ss fmov-sx fcvt-ds fcvt-sd fcvt-sh fcvt-hs
-           v-mov v-movi0 v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt
-           v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt
-           v-orr v-and v-eor v-bsl v-ushr v-usra v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt
+           str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-rx str-rw str-rh str-rb stp-off
            nop yield clrex dmb-ish dmb-osh dmb-ishld dmb-oshld dsb-ish dsb-ishst dsb-sy isb)
           t)
          (else nil))
@@ -379,6 +371,18 @@
       ((eq op 'adr-str-x) (xa-be-a64-peep-al-del-copy (nth 2 ins) copy-m nil))
       ((xa-be-a64-peep-single-gpr-def-p op)
        (let ((d (nth 1 ins))) (if (fx< d 31) (xa-be-a64-peep-al-del-copy d copy-m nil) nil)))
+      ((case op
+         ((str-d stur-d str-s stur-s str-q stur-q str-rd str-rs str-rq
+           ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq stp-d-off ldp-d-off stp-q-off ldp-q-off
+           fcmp-d fcmp-s fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcsel-d fmov-dd fmov-di fmov-dx scvtf-dx
+           fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fmov-ss fmov-sx fcvt-ds fcvt-sd fcvt-sh fcvt-hs
+           v-mov v-movi0 v-movi-b16 v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uabd v-cmeq v-cmgt
+           v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt
+           v-orr v-and v-eor v-bsl v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt
+           v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-ins-b1-8)
+          t)
+         (else nil))
+       copy-m)
       (t nil))))
 ;; Unscale narrow-load tagged-shift roundtrip `(load32/16/8 d ...); (ubfm d d 61 60); (add-i/sub-i d d 8*K); (sbfm d d 3 63)`
 ;; into `(load d ...); (add-i/sub-i d d K)` (exact: 32-bit/narrow values cannot overflow bit 63 under `lsl #3 + imm12`).
@@ -689,7 +693,7 @@
                                 ldrsh-rx ldr-rb ldrsb-rx str-rx str-rw str-rh str-rb
                                 ldr-rd ldr-rs ldr-rq str-rd str-rs str-rq) t) (else nil))
                      (or (equal r3 29) (equal r3 30))))))
-         ((fmov-di v-movi0 fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
+         ((fmov-di v-movi0 v-movi-b16 fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
            fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd fcvt-sh fcvt-hs)
           nil)
          ((ldr-d ldur-d str-d stur-d ldr-s ldur-s str-s stur-s ldr-q ldur-q str-q stur-q)
@@ -2338,10 +2342,10 @@
       ((member op '(fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fmov-dd fmov-dx scvtf-dx fcsel-d ldr-d ldur-d fmov-di
                     fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fmov-ss fmov-sx fcvt-ds fcvt-sd ldr-s ldur-s
                     ldr-q ldur-q ldr-rd ldr-rs ldr-rq cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d
-                    v-dup-s v-dup-d v-movi0))
+                    v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-ins-b1-8 v-dup-s v-dup-d v-movi0 v-movi-b16))
        (cat "d" (str (nth 1 ins))))
-      ((member op '(v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr
-                    v-and v-bsl v-addv v-sminv v-smaxv v-dup-gpr v-ushr v-usra v-dup-elt v-fdiv v-fsqrt))
+      ((member op '(v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-orr
+                    v-and v-bsl v-addv v-sminv v-smaxv v-dup-gpr v-ushr v-usra v-sshr v-shl v-dup-elt v-fdiv v-fsqrt))
        (cat "d" (str (nth 2 ins))))
       (t ""))))
 ;; True for an AIR call opcode whose result 0 is written by the call instruction itself.

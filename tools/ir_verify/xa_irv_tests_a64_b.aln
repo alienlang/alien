@@ -2991,7 +2991,7 @@
                         (let ((rc3 (xav-a64-vmk-run-real comp td rt-a)))
                           (if (stringp rc3)
                             (vec nil nn np nil rc3)
-                            (bind (okct nct errct) (xav-a64-run-ct-simd-loop (xav-a64-ct-simd-cases) rt-a 0)
+                            (bind (okct nct errct) (xav-a64-run-ct-simd-loop (append (xav-a64-ct-simd-cases) (xav-a64-ct-simd-extra-cases)) rt-a 0)
                               (if (null okct)
                                 (vec nil nn np nil errct)
                                 (bind (okr rf ri logs errr) (xav-a64-run-real-dumps comp td rt-a rt-b verbose)
