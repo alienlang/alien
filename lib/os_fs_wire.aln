@@ -82,27 +82,34 @@
     os-fs-leaf-cid os-fs-merkle-node-bytes os-fs-merkle-node-cid os-fs-blob-build-tree os-fs-read-blob-range
     os-fs-read-blob-range-with os-fs-entries-root os-fs-entries-root-cached os-fs-fences-root os-fs-space-root-cid
     os-fs-genesis-root-cid EntriesTrie make-entriestrie entriestrie-h os-fs-trie-put os-fs-trie-del
-    os-fs-trie-from-entries SnapCache snapcache-meta-len snapcache-delta os-fs-snap-cache-build
+    os-fs-trie-from-entries SnapCache snapcache-snps snapcache-live snapcache-meta-len snapcache-delta os-fs-snap-cache-build
     os-fs-snap-cache-on-snap-create os-fs-snap-cache-step
     os-fs-obj-meta-wire-len os-fs-entries-wire-len os-fs-snapshot-wire-len os-fs-space-hdr-wire-len
     os-fs-plain-space-body-wire-len os-fs-encode-obj-meta os-fs-decode-obj-meta
-    os-fs-obj-meta-hash os-fs-decode-policy-floor
+    os-fs-obj-meta-hash os-fs-obj-meta-encode-prefixed os-fs-decode-policy-floor
     os-fs-decode-fence-entry os-fs-encode-snapshot os-fs-encode-space-hdr os-fs-decode-space-hdr
-    os-fs-encode-checkpoint os-fs-decode-checkpoint os-fs-encode-superblock os-fs-decode-superblock
-    os-fs-decode-superblock-at os-fs-check-sb-slot-at os-fs-encode-keyslot
+    os-fs-encode-checkpoint os-fs-decode-checkpoint os-fs-encode-superblock os-fs-encode-superblock-padded
+    os-fs-decode-superblock os-fs-decode-superblock-at os-fs-check-sb-slot-at os-fs-encode-keyslot
     os-fs-encode-keytable os-fs-decode-keytable os-fs-encode-record os-fs-decode-record os-fs-encode-blob-payload
-    os-fs-decode-blob-payload os-fs-encode-commit-payload os-fs-decode-commit-payload os-fs-encode-fence-payload
+    os-fs-decode-blob-payload os-fs-encode-commit-payload os-fs-encode-commit-single-inline
+    os-fs-decode-commit-payload os-fs-encode-fence-payload
     os-fs-decode-fence-payload os-fs-encode-ckpt-part-payload os-fs-decode-ckpt-part-payload
-    os-fs-encode-space-create-payload os-fs-decode-space-create-payload os-fs-encode-snap-op-payload
+    os-fs-encode-space-create-payload os-fs-decode-space-create-payload os-fs-encode-snap-op-payload os-fs-encode-snap-op-raw
     os-fs-decode-snap-op-payload os-fs-slot-stride os-fs-slots-per-block os-fs-backend-geom-ok-p os-fs-plan-pad-sizes
     os-fs-plan-wrap-pad-sizes os-fs-planned-aligned-size os-fs-emergency-sec-reserve os-fs-encode-pad-frames
-    os-fs-plan-records-bytes os-fs-space-ordinary-bytes os-fs-space-ordinary-bytes-with
+    os-fs-plan-records-bytes os-fs-plan-single-rec-bytes os-fs-plan-snap-create-bytes os-fs-space-ordinary-bytes os-fs-space-ordinary-bytes-with
     os-fs-snap-delta-bytes os-fs-check-snap-budgets
-    os-fs-check-live-pub-budgets-fast os-fs-sort-i64 os-fs-sort-str os-fs-rebuild-labels os-fs-encode-plain-space-body
-    os-fs-sp-with os-fs-nonempty-err)
+    os-fs-check-live-pub-budgets-fast os-fs-check-live-pub-budgets-1 os-fs-sort-i64 os-fs-sort-str os-fs-rebuild-labels os-fs-encode-plain-space-body
+    os-fs-sp-with os-fs-sb-with os-fs-sb-geom-eq-p os-fs-nonempty-err
+    SbGeom superblock-geom sbgeom-version sbgeom-log-start sbgeom-ring-cap sbgeom-erase-block-size
+    sbgeom-key-epoch sbgeom-store-uuid sbgeom-max-rec-payload sbgeom-prog-unit
+    SpaceStateCold spacestate-cold spacestatecold-space-id spacestatecold-name spacestatecold-owner-dom spacestatecold-min-cls
+    spacestatecold-chunk-size spacestatecold-obj-epoch spacestatecold-op-revoked spacestatecold-encrypted
+    spacestatecold-sync-enabled spacestatecold-sync-ceiling spacestatecold-ever-synced
+    spacestatecold-max-bytes spacestatecold-max-snap-bytes spacestatecold-max-objs spacestatecold-max-snapshots
+    spacestatecold-max-ckpt-bytes spacestatecold-labels spacestatecold-fences spacestatecold-sync-peers)
   (import result :as res)
   (import os_access :as acc)
-
   ;; ---------------------------------------------------------------------------
   ;; 1. Constants & Normative Appendix A.1 Structs
   ;; ---------------------------------------------------------------------------
@@ -140,25 +147,86 @@
   (struct SyncPeerState
     (peer-id i64) (remote-space-id i64) (last-remote-seq i64)
     (id-map (map i64 i64)) (erased-remote-ids (map i64 i64)))
-  (struct SpaceState
-    (space-id i64) (name str) (owner-dom i64) (min-cls i64) (chunk-size i64)
-    (space-gen i64) (snap-op-seq i64) (next-obj-id i64) (obj-epoch i64) (space-key-gen i64)
-    (op-revoked bool) (encrypted bool) (sync-enabled bool) (sync-ceiling bool) (ever-synced bool)
+  (struct SpaceStateCold
+    (space-id i64) (name str) (owner-dom i64) (min-cls i64) (chunk-size i64) (obj-epoch i64)
+    (space-key-gen i64) (op-revoked bool) (encrypted bool) (sync-enabled bool) (sync-ceiling bool) (ever-synced bool)
     (root-op-mask i64) (root-type-mask i64) (root-sink-mask i64) (root-meta-mask i64)
     (root-max-cls i64) (root-remint-allowed bool)
-    (prev-root-cid str) (root-cid str) (max-bytes i64) (used-bytes i64)
-    (max-snap-bytes i64) (snap-bytes i64) (max-objs i64) (max-snapshots i64) (max-ckpt-bytes i64)
-    (entries (map i64 ObjectMeta))
-    (policy-floors (map i64 PolicyFloor))
-    (labels (map str i64))
-    (snapshots (map i64 SnapshotRecord))
-    (fences (map str FenceEntry))
-    (sync-peers (map str SyncPeerState)))
-  (struct Superblock
-    (version i64) (flags i64) (sb-seq i64) (durable-seq i64) (ckpt-seq i64)
-    (log-start i64) (ring-cap i64) (ring-head i64) (ring-tail i64)
-    (erase-block-size i64) (key-epoch i64) (store-uuid str)
-    (max-rec-payload i64) (prog-unit i64))
+    (max-bytes i64) (max-snap-bytes i64) (max-objs i64) (max-snapshots i64) (max-ckpt-bytes i64)
+    (labels (map str i64)) (fences (map str FenceEntry)) (sync-peers (map str SyncPeerState)))
+  (struct SpaceStateHot
+    (cold SpaceStateCold) (space-gen i64) (snap-op-seq i64) (next-obj-id i64)
+    (prev-root-cid str) (root-cid str) (used-bytes i64) (snap-bytes i64)
+    (entries (map i64 ObjectMeta)) (policy-floors (map i64 PolicyFloor)) (snapshots (map i64 SnapshotRecord)))
+  (type SpaceState SpaceStateHot)
+  (def spacestate-cold ((s SpaceState)) -> SpaceStateCold (spacestatehot-cold s))
+  (def make-spacestate ((sid i64) (nm str) (own i64) (mcls i64) (csz i64) (sg i64) (soq i64) (noid i64) (oep i64) (skg i64) (rev bool) (enc bool) (syne bool) (sync bool) (evsy bool) (rop i64) (rty i64) (rsk i64) (rme i64) (rmc i64) (rra bool) (prcid str) (rcid str) (mb i64) (ub i64) (msb i64) (sb i64) (mobjs i64) (msnaps i64) (mckpt i64) (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor)) (lbls (map str i64)) (snps (map i64 SnapshotRecord)) (fcs (map str FenceEntry)) (peers (map str SyncPeerState))) -> SpaceState
+    (make-spacestatehot (make-spacestatecold sid nm own mcls csz oep skg rev enc syne sync evsy rop rty rsk rme rmc rra mb msb mobjs msnaps mckpt lbls fcs peers) sg soq noid prcid rcid ub sb ents flrs snps))
+  (def spacestate-space-id ((s SpaceState)) -> i64 (spacestatecold-space-id (spacestatehot-cold s)))
+  (def spacestate-name ((s SpaceState)) -> str (spacestatecold-name (spacestatehot-cold s)))
+  (def spacestate-owner-dom ((s SpaceState)) -> i64 (spacestatecold-owner-dom (spacestatehot-cold s)))
+  (def spacestate-min-cls ((s SpaceState)) -> i64 (spacestatecold-min-cls (spacestatehot-cold s)))
+  (def spacestate-chunk-size ((s SpaceState)) -> i64 (spacestatecold-chunk-size (spacestatehot-cold s)))
+  (def spacestate-space-gen ((s SpaceState)) -> i64 (spacestatehot-space-gen s))
+  (def spacestate-snap-op-seq ((s SpaceState)) -> i64 (spacestatehot-snap-op-seq s))
+  (def spacestate-next-obj-id ((s SpaceState)) -> i64 (spacestatehot-next-obj-id s))
+  (def spacestate-obj-epoch ((s SpaceState)) -> i64 (spacestatecold-obj-epoch (spacestatehot-cold s)))
+  (def spacestate-space-key-gen ((s SpaceState)) -> i64 (spacestatecold-space-key-gen (spacestatehot-cold s)))
+  (def spacestate-op-revoked ((s SpaceState)) -> bool (spacestatecold-op-revoked (spacestatehot-cold s)))
+  (def spacestate-encrypted ((s SpaceState)) -> bool (spacestatecold-encrypted (spacestatehot-cold s)))
+  (def spacestate-sync-enabled ((s SpaceState)) -> bool (spacestatecold-sync-enabled (spacestatehot-cold s)))
+  (def spacestate-sync-ceiling ((s SpaceState)) -> bool (spacestatecold-sync-ceiling (spacestatehot-cold s)))
+  (def spacestate-ever-synced ((s SpaceState)) -> bool (spacestatecold-ever-synced (spacestatehot-cold s)))
+  (def spacestate-root-op-mask ((s SpaceState)) -> i64 (spacestatecold-root-op-mask (spacestatehot-cold s)))
+  (def spacestate-root-type-mask ((s SpaceState)) -> i64 (spacestatecold-root-type-mask (spacestatehot-cold s)))
+  (def spacestate-root-sink-mask ((s SpaceState)) -> i64 (spacestatecold-root-sink-mask (spacestatehot-cold s)))
+  (def spacestate-root-meta-mask ((s SpaceState)) -> i64 (spacestatecold-root-meta-mask (spacestatehot-cold s)))
+  (def spacestate-root-max-cls ((s SpaceState)) -> i64 (spacestatecold-root-max-cls (spacestatehot-cold s)))
+  (def spacestate-root-remint-allowed ((s SpaceState)) -> bool (spacestatecold-root-remint-allowed (spacestatehot-cold s)))
+  (def spacestate-prev-root-cid ((s SpaceState)) -> str (spacestatehot-prev-root-cid s))
+  (def spacestate-root-cid ((s SpaceState)) -> str (spacestatehot-root-cid s))
+  (def spacestate-max-bytes ((s SpaceState)) -> i64 (spacestatecold-max-bytes (spacestatehot-cold s)))
+  (def spacestate-used-bytes ((s SpaceState)) -> i64 (spacestatehot-used-bytes s))
+  (def spacestate-max-snap-bytes ((s SpaceState)) -> i64 (spacestatecold-max-snap-bytes (spacestatehot-cold s)))
+  (def spacestate-snap-bytes ((s SpaceState)) -> i64 (spacestatehot-snap-bytes s))
+  (def spacestate-max-objs ((s SpaceState)) -> i64 (spacestatecold-max-objs (spacestatehot-cold s)))
+  (def spacestate-max-snapshots ((s SpaceState)) -> i64 (spacestatecold-max-snapshots (spacestatehot-cold s)))
+  (def spacestate-max-ckpt-bytes ((s SpaceState)) -> i64 (spacestatecold-max-ckpt-bytes (spacestatehot-cold s)))
+  (def spacestate-entries ((s SpaceState)) -> (map i64 ObjectMeta) (spacestatehot-entries s))
+  (def spacestate-policy-floors ((s SpaceState)) -> (map i64 PolicyFloor) (spacestatehot-policy-floors s))
+  (def spacestate-labels ((s SpaceState)) -> (map str i64) (spacestatecold-labels (spacestatehot-cold s)))
+  (def spacestate-snapshots ((s SpaceState)) -> (map i64 SnapshotRecord) (spacestatehot-snapshots s))
+  (def spacestate-fences ((s SpaceState)) -> (map str FenceEntry) (spacestatecold-fences (spacestatehot-cold s)))
+  (def spacestate-sync-peers ((s SpaceState)) -> (map str SyncPeerState) (spacestatecold-sync-peers (spacestatehot-cold s)))
+  (struct SbGeom
+    (version i64) (log-start i64) (ring-cap i64) (erase-block-size i64)
+    (key-epoch i64) (store-uuid str) (max-rec-payload i64) (prog-unit i64))
+  (struct SuperblockHot
+    (geom SbGeom) (flags i64) (sb-seq i64) (durable-seq i64) (ckpt-seq i64) (ring-head i64) (ring-tail i64))
+  (type Superblock SuperblockHot)
+  (def superblock-geom ((s Superblock)) -> SbGeom (superblockhot-geom s))
+  (def make-superblock ((ver i64) (fl i64) (sbs i64) (dsq i64) (csq i64) (ls i64) (rc i64) (rh i64) (rt i64) (eb i64) (ke i64) (u str) (mrp i64) (pu i64)) -> Superblock
+    (make-superblockhot (make-sbgeom ver ls rc eb ke u mrp pu) fl sbs dsq csq rh rt))
+  (def superblock-version ((s Superblock)) -> i64 (sbgeom-version (superblockhot-geom s)))
+  (def superblock-flags ((s Superblock)) -> i64 (superblockhot-flags s))
+  (def superblock-sb-seq ((s Superblock)) -> i64 (superblockhot-sb-seq s))
+  (def superblock-durable-seq ((s Superblock)) -> i64 (superblockhot-durable-seq s))
+  (def superblock-ckpt-seq ((s Superblock)) -> i64 (superblockhot-ckpt-seq s))
+  (def superblock-log-start ((s Superblock)) -> i64 (sbgeom-log-start (superblockhot-geom s)))
+  (def superblock-ring-cap ((s Superblock)) -> i64 (sbgeom-ring-cap (superblockhot-geom s)))
+  (def superblock-ring-head ((s Superblock)) -> i64 (superblockhot-ring-head s))
+  (def superblock-ring-tail ((s Superblock)) -> i64 (superblockhot-ring-tail s))
+  (def superblock-erase-block-size ((s Superblock)) -> i64 (sbgeom-erase-block-size (superblockhot-geom s)))
+  (def superblock-key-epoch ((s Superblock)) -> i64 (sbgeom-key-epoch (superblockhot-geom s)))
+  (def superblock-store-uuid ((s Superblock)) -> str (sbgeom-store-uuid (superblockhot-geom s)))
+  (def superblock-max-rec-payload ((s Superblock)) -> i64 (sbgeom-max-rec-payload (superblockhot-geom s)))
+  (def superblock-prog-unit ((s Superblock)) -> i64 (sbgeom-prog-unit (superblockhot-geom s)))
+  ;; Update mutable Superblock fields via 7-field inline shell preserving immutable SbGeom pointer.
+  (def os-fs-sb-with ((sb Superblock) (fl i64) (sq i64) (dsq i64) (csq i64) (rh i64) (rt i64)) -> Superblock
+    (make-superblockhot (superblockhot-geom sb) fl sq dsq csq rh rt))
+  ;; O(1) pointer equality check for shared immutable Superblock geometry.
+  (def os-fs-sb-geom-eq-p ((a Superblock) (b Superblock)) -> bool
+    (eq (superblockhot-geom a) (superblockhot-geom b)))
   (struct KeySlot
     (space-id i64) (slot-gen i64) (max-attempted-slot-gen i64) (wrap-key-epoch i64)
     (slot-state i64) (revoked-flag i64) (min-valid-space-gen i64) (wrapped-dek str))
@@ -211,7 +279,6 @@
     (spaces (map i64 SpaceState)) (blobs (map str str)) (blob-locs (map str (vec i64)))
     (locked-recs (list LogRecord)) (locked-slices (map i64 str)) (locked-blob-cids (map str bool))
     (max-snap-id i64) (has-encrypted bool) (nor-dirty-tail bool) (extent-cids (pair (map str bool) i64)))
-
   ;; ---------------------------------------------------------------------------
   ;; 2. Profile Caps, LE/BE Binary Codecs, Castagnoli CRC32C & Validators
   ;; ---------------------------------------------------------------------------
@@ -238,7 +305,7 @@
   (def os-fs-zero-cid () -> str (os-fs-fill-byte 0 32))
   ;; Precomputed empty trie sentinel: sha256("AOSE1\x03") = bc2f6a6a98ef3757075cc48760883a4dabc75d33ae3e7bd2153cf56874ade256.
   (def os-fs-empty-trie-cid () -> str
-    (strbuf-to-str (push-u32-le (push-u32-le (push-u32-le (push-u32-le (push-u32-le (push-u32-le (push-u32-le (push-u32-le (strbuf-new 32) 1785343932) 1463283608) 2277792775) 1295681632) 861783979) 3531292334) 1760902165) 1457696116)))
+    (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 32) 1785343932) 1463283608) 2277792775) 1295681632) 861783979) 3531292334) 1760902165) 1457696116)))
   ;; Canonical 4,096-byte all-0xFF blank page constant for sparse paged SimMedia.
   (def os-fs-blank-4k () -> str (os-fs-fill-byte 255 4096))
   ;; Return true iff raw[i..end) is all 0xFF using 4-byte word loads.
@@ -333,7 +400,6 @@
                        (or (not (fx= b0 240)) (fx>= b1 144)) (or (not (fx= b0 244)) (fx< b1 144)))
                 (valid-utf8-loop s (fx+ i 4) n) nil)))
            (t nil))))))
-
   (def os-fs-valid-utf8-p ((s str)) -> bool (valid-utf8-loop s 0 (len s)))
   (def- lbl-ascii-ok ((s str) (i i64) (n i64)) -> bool
     (cond
@@ -365,7 +431,6 @@
       ((null xs) (reverse acc))
       ((and (not (null prev)) (equal (car xs) prev)) (dedup-sorted-str (cdr xs) prev acc))
       (t (dedup-sorted-str (cdr xs) (car xs) (cons (car xs) acc)))))
-
   (def os-fs-unique-sorted-tags ((ts (list str))) -> (list str)
     (dedup-sorted-str (os-fs-sort-str ts) nil nil))
   ;; Enforce T1 ObjectMeta bounds (section 3.3): label<=256B, <=16 tags<=32B, <=16 attrs<=128B, encoded<=4096B.
@@ -458,21 +523,17 @@
   ;; Sort short bounded string list (e.g. tags <= 16) in ascending byte-lexicographic order.
   (def os-fs-sort-str ((xs (list str))) -> (list str)
     (if (null xs) nil (ins-str (car xs) (os-fs-sort-str (cdr xs)))))
-
   ;; ---------------------------------------------------------------------------
   ;; 3. 64-ary Merkle BlobRef, Incremental Radix-16 Tries & SpaceRoot Hashing
   ;; ---------------------------------------------------------------------------
   ;; Canonical domain-separated leaf CID: sha256("AOSB1\x00" || u64_le(len) || bytes).
   (def os-fs-leaf-cid ((bytes str)) -> str
-    (sha256
-      (strbuf-to-str
-        (strbuf-push-str!
-          (push-u64-le (push-u8 (strbuf-push-str! (strbuf-new (fx+ 14 (len bytes))) "AOSB1") 0) (len bytes))
-          bytes))))
+    (let* ((n (len bytes))
+           ((sb !strbuf) (strbuf-push-str! (strbuf-push-u64! (strbuf-push-u16! (strbuf-push-u32! (strbuf-new (fx+ 14 n)) 1112756033) 49) n) bytes)))
+      (sha256 (strbuf-to-str sb))))
   ;; Encode internal Merkle node bytes: u32_le(k) || child_cid_0[32]...child_cid_{k-1}[32].
   (def- push-cids ((sb !strbuf) (cids (list str))) -> !strbuf
     (if (null cids) sb (push-cids (strbuf-push-str! sb (car cids)) (cdr cids))))
-
   (def os-fs-merkle-node-bytes ((cids (list str))) -> str
     (strbuf-to-str (push-cids (push-u32-le (strbuf-new (fx+ 4 (fx* 32 (len cids)))) (len cids)) cids)))
   ;; Internal Merkle node CID: sha256("AOSB1\x01" || node_bytes).
@@ -543,9 +604,12 @@
                        ((or (null (cdr sub-it)) (fx>= nd max-d)) (cdr (car sub-it)))
                        (t (radix16-branch sub-it nd max-d 0 nil)))))
         (radix16-branch (cdr sp) depth max-d (fxor bmap (fxshl 1 nib)) (cons ch cids)))))
+  ;; Encode `"AOSM1\x04" || canon_ObjectMeta` once so callers can SHA-256 and reuse bytes [6..len) in 2:COMMIT.
+  (def os-fs-obj-meta-encode-prefixed ((om ObjectMeta)) -> str
+    (strbuf-to-str (push-obj-meta (strbuf-push-u16! (strbuf-push-u32! (strbuf-new 166) 1297305409) 1073) om)))
   ;; Hash ObjectMeta leaf in one strbuf pass: sha256("AOSM1\x04" || canon_ObjectMeta).
   (def os-fs-obj-meta-hash ((om ObjectMeta)) -> str
-    (sha256 (strbuf-to-str (push-obj-meta (push-u8 (strbuf-push-str! (strbuf-new 166) "AOSM1") 4) om))))
+    (sha256 (os-fs-obj-meta-encode-prefixed om)))
   ;; Canonical persistent Radix-16 Merkle trie over u64_be(obj_id) (O(1) <=16-step incremental PUT/DEL).
   ;; Empty: c=nil & k<0; Leaf: c=nil & k=obj_id; Single branch: len(c)==1 & k=nib(0..15); Multi branch: len(c)==16 & k=bmap.
   (struct EntriesTrie (h str) (k i64) (c (? (vec EntriesTrie))))
@@ -635,11 +699,10 @@
   ;; Space root commit CID: sha256("AOSR1\x02" || u64_le(space_id) || u64_le(space_gen) || prev[32] || entries[32] || fences[32]).
   (def os-fs-space-root-cid ((space-id i64) (space-gen i64) (prev-root str) (entries-cid str) (fences-cid str)) -> str
     (sha256 (strbuf-to-str (strbuf-push-str! (strbuf-push-str! (strbuf-push-str!
-      (push-u64-le (push-u64-le (push-u8 (strbuf-push-str! (strbuf-new 120) "AOSR1") 2) space-id) space-gen) prev-root) entries-cid) fences-cid))))
+      (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u16! (strbuf-push-u32! (strbuf-new 120) 1381191489) 561) space-id) space-gen) prev-root) entries-cid) fences-cid))))
   ;; Genesis root CID for a new empty Space (space_gen=0, prev_root=32x00, empty entries & fences).
   (def os-fs-genesis-root-cid ((space-id i64)) -> str
     (let ((ec (os-fs-empty-trie-cid))) (os-fs-space-root-cid space-id 0 (os-fs-zero-cid) ec ec)))
-
   ;; ---------------------------------------------------------------------------
   ;; 4. Canonical Wire Encoders & Fail-Closed Decoders (Appendix A.2)
   ;; ---------------------------------------------------------------------------
@@ -655,8 +718,12 @@
     (let* ((raw-tags (objectmeta-tags om))
            (tags (if (or (null raw-tags) (null (cdr raw-tags))) raw-tags (os-fs-sort-str raw-tags)))
            (am (objectmeta-attrs om)) (na (len am))
-           (aks (if (fx= na 0) nil (map-keys am))))
-      (push-attrs (push-u16-le (push-tags (push-u16-le (push-str (push-u64-le (push-u64-le (push-u64-le (push-u64-le (push-u64-le (push-u64-le (push-u8 (push-u8 (push-u8 (push-u8 (push-u16-le (strbuf-push-str! (push-u64-le sb (objectmeta-obj-id om)) (objectmeta-cid om)) (objectmeta-type-bit om)) (objectmeta-conf-cls om)) (objectmeta-sealed om)) (objectmeta-allowed-sinks om)) (objectmeta-origin-foreign om)) (objectmeta-policy-epoch om)) (objectmeta-owner-dom om)) (objectmeta-size om)) (objectmeta-created-ms om)) (objectmeta-updated-ms om)) (objectmeta-rev om)) (objectmeta-label om)) (len tags)) tags) na) aks am)))
+           (lbl (objectmeta-label om)) (nl (len lbl))
+           ((sb !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u64! sb (objectmeta-obj-id om)) (objectmeta-cid om)) (objectmeta-type-bit om)) (fxand (objectmeta-conf-cls om) 255)) (fxand (objectmeta-sealed om) 255)) (fxand (objectmeta-allowed-sinks om) 255)) (fxand (objectmeta-origin-foreign om) 255)) (objectmeta-policy-epoch om)) (objectmeta-owner-dom om)) (objectmeta-size om)) (objectmeta-created-ms om)) (objectmeta-updated-ms om)) (objectmeta-rev om)))
+           ((sb !strbuf) (strbuf-push-u16! sb nl))
+           ((sb !strbuf) (if (fx= nl 0) sb (strbuf-push-str! sb lbl)))
+           ((sb !strbuf) (if (null tags) (strbuf-push-u16! sb 0) (push-tags (strbuf-push-u16! sb (len tags)) tags))))
+      (if (fx= na 0) (strbuf-push-u16! sb 0) (push-attrs (strbuf-push-u16! sb na) (map-keys am) am))))
   ;; Encode canon_ObjectMeta (Appendix A.2), skipping sort/map-keys on empty tags or attrs.
   (def os-fs-encode-obj-meta ((om ObjectMeta)) -> str (strbuf-to-str (push-obj-meta (strbuf-new 160) om)))
   ;; Decode strictly ascending unique tag list of length cnt into (values tags next-off err).
@@ -885,7 +952,6 @@
             (if (has lbls k)
               (values lbls "ERR_CORRUPT: invalid")
               (rebuild-labels (cdr ids) entries (put lbls k oid))))))))
-
   (def- dec-floors ((b str) (off i64) (end i64) (cnt i64) (prev-id i64) (m (map i64 PolicyFloor)))
       -> (values (map i64 PolicyFloor) i64 str)
     (if (fx<= cnt 0)
@@ -896,7 +962,6 @@
             (if (fx<= oid prev-id)
               (values m -1 "ERR_CORRUPT: invalid")
               (dec-floors b o1 end (fx- cnt 1) oid (put m oid pf))))))))
-
   (def- dec-snaps ((b str) (off i64) (end i64) (cnt i64) (prev-id i64) (m (map i64 SnapshotRecord)))
       -> (values (map i64 SnapshotRecord) i64 str)
     (cond
@@ -915,7 +980,6 @@
                         (if (fx< o2 0) (values m -1 err)
                           (dec-snaps b o2 end (fx- cnt 1) sid
                             (put m sid (make-snapshotrecord sid nm sg rcid es)))))))))))))))
-
   (def- dec-fences ((b str) (off i64) (end i64) (cnt i64) (prev-k (? str)) (m (map str FenceEntry)))
       -> (values (map str FenceEntry) i64 str)
     (if (fx<= cnt 0)
@@ -926,7 +990,6 @@
             (if (and (not (null prev-k)) (not (str-lt prev-k fk)))
               (values m -1 "ERR_CORRUPT: invalid")
               (dec-fences b o1 end (fx- cnt 1) fk (put m fk fe))))))))
-
   (def- dec-i64-map ((b str) (off i64) (end i64) (cnt i64) (prev-k i64) (m (map i64 i64)))
       -> (values (map i64 i64) i64 str)
     (cond
@@ -937,7 +1000,6 @@
          (if (or (fx< (fxor k v) 0) (fx<= k prev-k))
            (values m -1 "ERR_CORRUPT: invalid")
            (dec-i64-map b (fx+ off 16) end (fx- cnt 1) k (put m k v)))))))
-
   (def- dec-sync-peers ((b str) (off i64) (end i64) (cnt i64) (prev-k (? str)) (m (map str SyncPeerState)))
       -> (values (map str SyncPeerState) i64 str)
     (cond
@@ -959,30 +1021,16 @@
                         (if (fx< o2 0) (values m -1 ee)
                           (dec-sync-peers b o2 end (fx- cnt 1) pk
                             (put m pk (make-syncpeerstate p rs ls idm erm)))))))))))))))
-
-  ;; Private worker for SpaceState functional updater (closed-world unguarded, non-acyclic: 1 copy at -O2).
-  (def- sp-with-impl ((sp SpaceState) (mcls i64) (sg i64) (soq i64) (noid i64) (ep i64) (rev bool)
-                      (sync-en bool) (ever-sync bool) (prev-r str) (root str) (used i64) (sbytes i64)
-                      (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor)) (lbls (map str i64))
-                      (snps (map i64 SnapshotRecord)) (fcs (map str FenceEntry))
-                      (peers (map str SyncPeerState))) -> SpaceState
-    (if (fx< sg -1) (sp-with-impl sp mcls 0 soq noid ep rev sync-en ever-sync prev-r root used sbytes ents flrs lbls snps fcs peers)
-      (make-spacestate (spacestate-space-id sp) (spacestate-name sp) (spacestate-owner-dom sp) mcls
-                       (spacestate-chunk-size sp) sg soq noid ep (spacestate-space-key-gen sp) rev
-                       (spacestate-encrypted sp) sync-en (spacestate-sync-ceiling sp) ever-sync
-                       (spacestate-root-op-mask sp) (spacestate-root-type-mask sp) (spacestate-root-sink-mask sp)
-                       (spacestate-root-meta-mask sp) (spacestate-root-max-cls sp) (spacestate-root-remint-allowed sp)
-                       prev-r root (spacestate-max-bytes sp) used (spacestate-max-snap-bytes sp) sbytes
-                       (spacestate-max-objs sp) (spacestate-max-snapshots sp) (spacestate-max-ckpt-bytes sp)
-                       ents flrs lbls snps fcs peers)))
+  ;; Private worker for SpaceState functional updater using 11-field SpaceStateHot + 1-hop SpaceStateCold.
+  (def- sp-with-impl ((sp SpaceState) (mcls i64) (sg i64) (soq i64) (noid i64) (ep i64) (rev bool) (sync-en bool) (ever-sync bool) (prev-r str) (root str) (used i64) (sbytes i64) (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor)) (lbls (map str i64)) (snps (map i64 SnapshotRecord)) (fcs (map str FenceEntry)) (peers (map str SyncPeerState))) -> SpaceState
+    (let* ((c0 (spacestatehot-cold sp))
+           (c1 (if (and (fx= mcls (spacestatecold-min-cls c0)) (fx= ep (spacestatecold-obj-epoch c0)) (eq rev (spacestatecold-op-revoked c0)) (eq sync-en (spacestatecold-sync-enabled c0)) (eq ever-sync (spacestatecold-ever-synced c0)) (eq lbls (spacestatecold-labels c0)) (eq fcs (spacestatecold-fences c0)) (eq peers (spacestatecold-sync-peers c0)))
+                 c0
+                 (make-spacestatecold (spacestatecold-space-id c0) (spacestatecold-name c0) (spacestatecold-owner-dom c0) mcls (spacestatecold-chunk-size c0) ep (spacestatecold-space-key-gen c0) rev (spacestatecold-encrypted c0) sync-en (spacestatecold-sync-ceiling c0) ever-sync (spacestatecold-root-op-mask c0) (spacestatecold-root-type-mask c0) (spacestatecold-root-sink-mask c0) (spacestatecold-root-meta-mask c0) (spacestatecold-root-max-cls c0) (spacestatecold-root-remint-allowed c0) (spacestatecold-max-bytes c0) (spacestatecold-max-snap-bytes c0) (spacestatecold-max-objs c0) (spacestatecold-max-snapshots c0) (spacestatecold-max-ckpt-bytes c0) lbls fcs peers))))
+      (make-spacestatehot c1 sg soq noid prev-r root used sbytes ents flrs snps)))
   ;; Shared SpaceState functional updater across wire/log/store/core.
-  (def os-fs-sp-with ((sp SpaceState) (mcls i64) (sg i64) (soq i64) (noid i64) (ep i64) (rev bool)
-                      (sync-en bool) (ever-sync bool) (prev-r str) (root str) (used i64) (sbytes i64)
-                      (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor)) (lbls (map str i64))
-                      (snps (map i64 SnapshotRecord)) (fcs (map str FenceEntry))
-                      (peers (map str SyncPeerState))) -> SpaceState
+  (def os-fs-sp-with ((sp SpaceState) (mcls i64) (sg i64) (soq i64) (noid i64) (ep i64) (rev bool) (sync-en bool) (ever-sync bool) (prev-r str) (root str) (used i64) (sbytes i64) (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor)) (lbls (map str i64)) (snps (map i64 SnapshotRecord)) (fcs (map str FenceEntry)) (peers (map str SyncPeerState))) -> SpaceState
     (sp-with-impl sp mcls sg soq noid ep rev sync-en ever-sync prev-r root used sbytes ents flrs lbls snps fcs peers))
-
   ;; Decode plain_space_body into (values sp-opt err) with zero Result/pair allocations.
   (def- decode-plain-space-body-tail ((b str) (o3 i64) (end i64) (sp0 SpaceState)
                                       (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor)))
@@ -1020,7 +1068,6 @@
                (t (bind (flrs o3 ef) (dec-floors b (fx+ o2 4) end (rd-u32-le b o2) 0 (map))
                     (if (fx< o3 0) (values nil ef)
                       (decode-plain-space-body-tail b o3 end sp0 ents flrs))))))))))
-
   (def- dec-u64-list ((b str) (off i64) (end i64) (cnt i64) (prev i64) (acc (list i64)))
       -> (values (list i64) i64 str)
     (cond
@@ -1031,7 +1078,6 @@
          (if (or (fx< v 0) (fx<= v prev))
            (values nil -1 "ERR_CORRUPT: invalid")
            (dec-u64-list b (fx+ off 8) end (fx- cnt 1) v (cons v acc)))))))
-
   (def- dec-ckpt-spaces ((b str) (off i64) (end i64) (cnt i64) (prev-sid i64) (tier i64)
                          (spaces (map i64 SpaceState)) (locked (map i64 str)))
       -> (values (map i64 SpaceState) (map i64 str) i64 str)
@@ -1064,7 +1110,6 @@
                         ((not (equal (os-fs-encode-space-hdr hdr) (os-fs-encode-space-hdr sp)))
                          (values spaces locked -1 "ERR_CORRUPT: outer/inner Space header mismatch"))
                         (t (dec-ckpt-spaces b b1 end (fx- cnt 1) sid tier (put spaces sid sp) locked))))))))))))))
-
   ;; Decode canon_Checkpoint with global pre-allocation decode ceiling.
   ;; Returns Result (pair (pair next_space_id wiped_spaces) (pair spaces locked_slices)).
   (def os-fs-decode-checkpoint ((b str) (tier i64))
@@ -1090,14 +1135,19 @@
                              ((fx< o2 0) (werr es))
                              ((not (fx= o2 n)) (werr "ERR_CORRUPT: invalid"))
                              (t (res/Ok (cons (cons nsid ws) (cons sps lks))))))))))))))))))
-
+  ;; Push rem 0xFF padding bytes directly into affine strbuf sb using word stores.
+  (def- push-ff-pad ((sb !strbuf) (rem i64)) -> !strbuf
+    (cond ((fx>= rem 8) (push-ff-pad (strbuf-push-u64! sb -1) (fx- rem 8))) ((fx>= rem 4) (push-ff-pad (strbuf-push-u32! sb 4294967295) (fx- rem 4))) ((fx> rem 0) (push-ff-pad (strbuf-push-byte! sb 255) (fx- rem 1))) (t sb)))
+  ;; Encode 100-byte AOSB Superblock padded with 0xFF to stride bytes in one FBIP zero-copy output buffer (1-hop SbGeom read).
+  (def os-fs-encode-superblock-padded ((sb Superblock) (stride i64)) -> str
+    (let* ((g (superblockhot-geom sb))
+           (body (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! (strbuf-new 96) 1112756033) (sbgeom-version g)) (superblockhot-flags sb)) (superblockhot-sb-seq sb)) (superblockhot-durable-seq sb)) (superblockhot-ckpt-seq sb)) (sbgeom-log-start g)) (sbgeom-ring-cap g)) (superblockhot-ring-head sb)) (superblockhot-ring-tail sb)) (sbgeom-erase-block-size g)) (sbgeom-key-epoch g)) (sbgeom-store-uuid g)) (sbgeom-max-rec-payload g)) (sbgeom-prog-unit g))))
+           (crc (crc32c-str 0 body 0 96)))
+      (cond ((fx= stride 112) (strbuf-to-str (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 112) body) crc) -1) 4294967295)))
+            ((fx<= stride 100) (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new 100) body) crc)))
+            (t (strbuf-to-str (push-ff-pad (strbuf-push-u32! (strbuf-push-str! (strbuf-new stride) body) crc) (fx- stride 100)))))))
   ;; Encode 100-byte AOSB Superblock (section 5.1).
-  (def os-fs-encode-superblock ((sb Superblock)) -> str
-    (let* ((body (strbuf-to-str
-                   (push-u32-le (push-u32-le (strbuf-push-str! (push-u32-le (push-u32-le (push-u64-le (push-u64-le (push-u64-le (push-u64-le (push-u64-le (push-u64-le (push-u64-le (push-u16-le (push-u16-le (strbuf-push-str! (strbuf-new 100) "AOSB") (superblock-version sb)) (superblock-flags sb)) (superblock-sb-seq sb)) (superblock-durable-seq sb)) (superblock-ckpt-seq sb)) (superblock-log-start sb)) (superblock-ring-cap sb)) (superblock-ring-head sb)) (superblock-ring-tail sb)) (superblock-erase-block-size sb)) (superblock-key-epoch sb)) (superblock-store-uuid sb)) (superblock-max-rec-payload sb)) (superblock-prog-unit sb))))
-           (crc (os-fs-crc32c body)))
-      (strbuf-to-str (push-u32-le (strbuf-push-str! (strbuf-new 100) body) crc))))
-
+  (def os-fs-encode-superblock ((sb Superblock)) -> str (os-fs-encode-superblock-padded sb 100))
   ;; Decode 100-byte AOSB Superblock at offset off: distinguishes pre-CRC TORN vs post-CRC INVALID_HEADER.
   (def os-fs-decode-superblock-at ((raw str) (off i64)) -> (res/Result Superblock str)
     (cond
@@ -1138,13 +1188,11 @@
   ;; Zero-allocation, zero-idiv AOSB slot validator at offset off: returns sb_seq >= 1 if valid & geometry-ok, -1 TORN, -2 INVALID_HEADER.
   (def os-fs-check-sb-slot-at ((blk str) (off i64) (eb i64) (pu i64) (us i64)) -> i64
     (check-sb-slot-at-impl blk off eb pu us))
-
   ;; Encode 84-byte KeySlot (section 4.3).
   (def os-fs-encode-keyslot ((ks KeySlot)) -> str
     (let ((body (strbuf-to-str
                   (strbuf-push-str! (push-u64-le (push-u16-le (push-u8 (push-u8 (push-u32-le (push-u32-le (push-u32-le (push-u64-le (strbuf-new 84) (keyslot-space-id ks)) (keyslot-slot-gen ks)) (keyslot-max-attempted-slot-gen ks)) (keyslot-wrap-key-epoch ks)) (keyslot-slot-state ks)) (keyslot-revoked-flag ks)) 0) (keyslot-min-valid-space-gen ks)) (keyslot-wrapped-dek ks)))))
       (strbuf-to-str (push-u32-le (strbuf-push-str! (strbuf-new 84) body) (os-fs-crc32c body)))))
-
   (def- ins-keyslot ((x KeySlot) (xs (list KeySlot))) -> (list KeySlot)
     (cond ((null xs) (list x))
           ((let ((b (car xs)))
@@ -1152,13 +1200,10 @@
                  (and (fx= (keyslot-space-id x) (keyslot-space-id b)) (fx< (keyslot-slot-gen x) (keyslot-slot-gen b)))))
            (cons x xs))
           (t (cons (car xs) (ins-keyslot x (cdr xs))))))
-
   (def- sort-keyslots ((xs (list KeySlot))) -> (list KeySlot)
     (if (null xs) nil (ins-keyslot (car xs) (sort-keyslots (cdr xs)))))
-
   (def- push-keyslots ((sb !strbuf) (xs (list KeySlot))) -> !strbuf
     (if (null xs) sb (push-keyslots (strbuf-push-str! sb (os-fs-encode-keyslot (car xs))) (cdr xs))))
-
   ;; Encode AOSK KeySlotTable (canonical sort by (space_id, slot_gen); table_crc32c computed automatically).
   (def os-fs-encode-keytable ((kt KeySlotTable)) -> str
     (let* ((slots (sort-keyslots (keyslottable-slots kt)))
@@ -1166,7 +1211,6 @@
            (body (strbuf-to-str
                    (strbuf-push-str! (push-u64-list (push-u32-le (push-keyslots (push-u64-le (push-u32-le (push-u64-le (push-u16-le (push-u16-le (strbuf-push-str! (strbuf-new 256) "AOSK") (keyslottable-version kt)) (len slots)) (keyslottable-table-gen kt)) (keyslottable-tbl-key-epoch kt)) (keyslottable-alloc-hwm-space-id kt)) slots) (len rids)) rids) (keyslottable-table-tag kt)))))
       (strbuf-to-str (push-u32-le (strbuf-push-str! (strbuf-new (fx+ (len body) 4)) body) (os-fs-crc32c body)))))
-
   (def- dec-keyslots ((b str) (off i64) (end i64) (cnt i64) (prev (? KeySlot)) (acc (list KeySlot))) -> (values (list KeySlot) i64 str)
     (cond
       ((fx<= cnt 0) (values (reverse acc) off ""))
@@ -1183,7 +1227,6 @@
                                  (and (fx= (keyslot-space-id prev) sid) (fx< (keyslot-slot-gen prev) sg)))))
                  (values nil -1 "ERR_CORRUPT: invalid")
                  (dec-keyslots b (fx+ off 84) end (fx- cnt 1) ks (cons ks acc)))))))))
-
   ;; Decode AOSK KeySlotTable (verifies outer magic, version, slot/retired bounds, slot CRCs & table_crc32c;
   ;; caller in os_fs_crypto additionally authenticates table_tag under KEK_tbl).
   (def os-fs-decode-keytable ((raw str)) -> (res/Result KeySlotTable str)
@@ -1203,18 +1246,15 @@
                           (bind (ris o2 er) (dec-u64-list raw (fx+ rc-off 4) tag-off rcnt 0 nil)
                             (if (fx< o2 0) (werr er)
                               (res/Ok (make-keyslottable 1 tg tke hwm sls ris (sub raw tag-off (fx+ tag-off 16)))))))))))))))))
-
-  ;; Encode AOSLOG1 framed record (28B header + N B payload + 4B CRC32C).
+  ;; Encode AOSLOG1 framed record (28B header + N B payload + 4B CRC32C) using direct strbuf intrinsics.
   (def os-fs-encode-record ((rec LogRecord)) -> str
     (let* ((pl (logrecord-payload rec)) (n (len pl))
-           (hdr (strbuf-to-str (push-u32-le (push-u64-le (push-u64-le (push-u16-le (push-u8 (push-u8 (strbuf-push-str! (strbuf-new 28) "AOSL") 1) (logrecord-rec-type rec)) (logrecord-flags rec)) (logrecord-seq rec)) (logrecord-space-id rec)) n)))
+           (hdr (strbuf-to-str (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 28) 1280528193) 1) (fxand (logrecord-rec-type rec) 255)) (logrecord-flags rec)) (logrecord-seq rec)) (logrecord-space-id rec)) n)))
            (crc (crc32c-str (crc32c-str 0 hdr 0 28) pl 0 n)))
-      (strbuf-to-str (push-u32-le (strbuf-push-str! (strbuf-push-str! (strbuf-new (fx+ 32 n)) hdr) pl) crc))))
-
+      (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-push-str! (strbuf-new (fx+ 32 n)) hdr) pl) crc))))
   (def- all-zero-loop ((s str) (i i64) (end i64)) -> bool
     (cond ((fx<= (fx+ i 4) end) (if (fx= (bytes-u32-at s i) 0) (all-zero-loop s (fx+ i 4) end) nil))
           ((fx>= i end) t) ((not (fx= (at s i) 0)) nil) (t (all-zero-loop s (fx+ i 1) end))))
-
   ;; Private worker for AOSLOG1 record decode (non-acyclic: keeps 1 uncloned copy at -O2).
   (def- decode-record-impl ((raw str) (off i64) (end i64) (max-payload i64))
       -> (res/Result (pair LogRecord i64) str)
@@ -1238,19 +1278,16 @@
            ((and (fx= rt 4) (or (not (fx= sid 0)) (fx= (fxand fl 1) 1)))
             (werr "ERR_CORRUPT: invalid"))
            (t (res/Ok (cons (make-logrecord rt fl seq sid (sub raw (fx+ off 28) pl-end)) rec-end))))))))
-
   ;; Decode one AOSLOG1 record starting at off within [0..end), validating max-payload & zero-copy CRC32C.
   (def os-fs-decode-record ((raw str) (off i64) (end i64) (max-payload i64))
       -> (res/Result (pair LogRecord i64) str)
     (decode-record-impl raw off end max-payload))
-
   ;; Encode 1:BLOB payload: cid[32] || kind[1] || blob_len[4] || blob_bytes.
   (def os-fs-encode-blob-payload ((cid str) (kind i64) (blob-bytes str)) -> str
     (strbuf-to-str
       (strbuf-push-str! (push-u32-le (push-u8 (strbuf-push-str! (strbuf-new (fx+ 37 (len blob-bytes))) cid) kind)
                                      (len blob-bytes))
                         blob-bytes)))
-
   ;; Decode 1:BLOB payload and verify SHA-256 against cid[32] (for both plaintext & encrypted envelopes!).
   (def os-fs-decode-blob-payload ((pl str)) -> (res/Result (pair str (pair i64 str)) str)
     (let ((n (len pl)))
@@ -1273,7 +1310,6 @@
                  ((not (equal cid exp-cid))
                   (werr "ERR_CORRUPT: invalid"))
                  (t (res/Ok (cons cid (cons kind bb))))))))))))
-
   ;; Encode & decode 2:COMMIT payload (unencrypted; encrypted wrapper handled in os_fs_crypto).
   (def- push-commit-ops ((sb !strbuf) (ops (list CommitOp))) -> !strbuf
     (if (null ops)
@@ -1286,20 +1322,17 @@
               ((null om) sb)
               ((fx= (commitop-has-inline op) 1)
                (push-commit-ops
-                 (push-str (push-u8 (strbuf-push-str! (push-u8 sb 1) (os-fs-encode-obj-meta om)) 1) (commitop-inline-bytes op))
+                 (push-str (strbuf-push-byte! (push-obj-meta (strbuf-push-byte! sb 1) om) 1) (commitop-inline-bytes op))
                  (cdr ops)))
               (t
                (push-commit-ops
-                 (push-u8 (strbuf-push-str! (push-u8 sb 1) (os-fs-encode-obj-meta om)) 0)
+                 (strbuf-push-byte! (push-obj-meta (strbuf-push-byte! sb 1) om) 0)
                  (cdr ops)))))
-          (push-commit-ops (push-u64-le (push-u8 sb 2) (commitop-del-obj-id op)) (cdr ops))))))
-
+          (push-commit-ops (strbuf-push-u64! (strbuf-push-byte! sb 2) (commitop-del-obj-id op)) (cdr ops))))))
   (def- push-fence-list ((sb !strbuf) (fs (list FenceEntry))) -> !strbuf
     (if (null fs) sb (push-fence-list (strbuf-push-str! sb (os-fs-encode-fence-entry (car fs))) (cdr fs))))
-
   (def- push-pair-list ((sb !strbuf) (ps (list (pair i64 i64)))) -> !strbuf
     (if (null ps) sb (push-pair-list (push-u64-le (push-u64-le sb (car (car ps))) (cdr (car ps))) (cdr ps))))
-
   (def- push-sync-deltas ((sb !strbuf) (ds (list SyncDelta))) -> !strbuf
     (if (null ds)
       sb
@@ -1307,11 +1340,17 @@
         (push-sync-deltas
           (push-pair-list (push-u32-le (push-pair-list (push-u32-le (push-u64-list (push-u32-le (push-u64-le (push-u64-le (push-u64-le sb (syncdelta-peer-id d)) (syncdelta-remote-space-id d)) (syncdelta-last-remote-seq d)) (len (syncdelta-map-removes d))) (syncdelta-map-removes d)) (len (syncdelta-map-adds d))) (syncdelta-map-adds d)) (len (syncdelta-erased-adds d))) (syncdelta-erased-adds d))
           (cdr ds)))))
-
+  ;; Single-pass 2:COMMIT encoder for one inline PUT op reusing pre-encoded `"AOSM1\x04" || canon_ObjectMeta` (FBIP zero-copy).
+  (def os-fs-encode-commit-single-inline ((sg i64) (prev-root str) (root-cid str) (next-oid i64)
+                                          (obj-ep i64) (min-cls i64) (sync-en i64) (last-soq i64)
+                                          (om-pref str) (inl str)) -> str
+    (let* ((om-end (len om-pref)) (il (len inl))
+           ((sb !strbuf) (strbuf-new (fx+ 108 (fx+ om-end il))))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-str! (strbuf-push-str! (strbuf-push-u64! sb sg) prev-root) root-cid) next-oid) obj-ep) (fxand min-cls 255)) (fxand sync-en 255)) last-soq) 1)))
+      (strbuf-to-str (strbuf-push-u64! (strbuf-push-str! (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-slice! (strbuf-push-byte! sb 1) om-pref 6 om-end) 1) il) inl) 0))))
   (def os-fs-encode-commit-payload ((cp CommitPayload)) -> str
     (let* ((ops (commitpayload-ops cp)) (cap0 (if (and (not (null ops)) (null (cdr ops))) (fx+ 256 (len (commitop-inline-bytes (car ops)))) 256)))
-      (strbuf-to-str (push-sync-deltas (push-u32-le (push-fence-list (push-u32-le (push-commit-ops (push-u32-le (push-u64-le (push-u8 (push-u8 (push-u64-le (push-u64-le (strbuf-push-str! (strbuf-push-str! (push-u64-le (strbuf-new cap0) (commitpayload-space-gen cp)) (commitpayload-prev-root-cid cp)) (commitpayload-root-cid cp)) (commitpayload-next-obj-id cp)) (commitpayload-obj-epoch cp)) (commitpayload-min-cls cp)) (commitpayload-sync-enabled cp)) (commitpayload-last-snap-op-seq cp)) (len ops)) ops) (len (commitpayload-fences cp))) (commitpayload-fences cp)) (len (commitpayload-sync-deltas cp))) (commitpayload-sync-deltas cp)))))
-
+      (strbuf-to-str (push-sync-deltas (strbuf-push-u32! (push-fence-list (strbuf-push-u32! (push-commit-ops (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-str! (strbuf-push-str! (strbuf-push-u64! (strbuf-new cap0) (commitpayload-space-gen cp)) (commitpayload-prev-root-cid cp)) (commitpayload-root-cid cp)) (commitpayload-next-obj-id cp)) (commitpayload-obj-epoch cp)) (fxand (commitpayload-min-cls cp) 255)) (fxand (commitpayload-sync-enabled cp) 255)) (commitpayload-last-snap-op-seq cp)) (len ops)) ops) (len (commitpayload-fences cp))) (commitpayload-fences cp)) (len (commitpayload-sync-deltas cp))) (commitpayload-sync-deltas cp)))))
   (def- dec-commit-ops ((b str) (off i64) (end i64) (cnt i64) (acc (list CommitOp)))
       -> (values (list CommitOp) i64 str)
     (cond
@@ -1352,7 +1391,6 @@
                   ((fx< d 1) (values nil -1 "ERR_CORRUPT: DEL obj_id must be >= 1"))
                   (t (dec-commit-ops b (fx+ off 9) end (fx- cnt 1) (cons (make-commitop 2 nil 0 "" d) acc)))))))
            (t (values nil -1 "ERR_CORRUPT: invalid")))))))
-
   (def- dec-fence-list ((b str) (off i64) (end i64) (cnt i64) (acc (list FenceEntry)))
       -> (values (list FenceEntry) i64 str)
     (if (fx<= cnt 0)
@@ -1360,7 +1398,6 @@
       (bind (fe o1 err) (decode-fence-entry-impl b off end)
         (if (or (fx< o1 0) (null fe)) (values nil -1 err)
           (dec-fence-list b o1 end (fx- cnt 1) (cons fe acc))))))
-
   (def- dec-pair-list ((b str) (off i64) (end i64) (cnt i64) (acc (list (pair i64 i64))))
       -> (values (list (pair i64 i64)) i64 str)
     (cond
@@ -1371,7 +1408,6 @@
          (if (fx< (fxor a bv) 0)
            (values nil -1 "ERR_CORRUPT: invalid")
            (dec-pair-list b (fx+ off 16) end (fx- cnt 1) (cons (cons a bv) acc)))))))
-
   (def- dec-sync-deltas ((b str) (off i64) (end i64) (cnt i64) (acc (list SyncDelta))) -> (values (list SyncDelta) i64 str)
     (cond
       ((fx<= cnt 0) (values (reverse acc) off ""))
@@ -1387,7 +1423,6 @@
                        (if (fx< o3 0) (values nil -1 ee)
                          (dec-sync-deltas b o3 end (fx- cnt 1)
                            (cons (make-syncdelta p rs ls rems adds ers) acc)))))))))))))
-
   (def os-fs-decode-commit-payload ((pl str)) -> (res/Result CommitPayload str)
     (let ((n (len pl)))
       (if (fx< n 102) (werr "ERR_CORRUPT: invalid")
@@ -1410,11 +1445,9 @@
                               ((not (fx= o3 n)) (werr "ERR_CORRUPT: invalid"))
                               (t (res/Ok (make-commitpayload sg prcid rcid noid oep
                                                              mcls syne lsoq ops fns sds))))))))))))))))
-
   ;; Encode & decode standalone 3:FENCE payload (exact 161 bytes: space_gen[8] || prev[32] || root[32] || FenceEntry[89]).
   (def os-fs-encode-fence-payload ((space-gen i64) (prev-root str) (root-cid str) (fe FenceEntry)) -> str
     (strbuf-to-str (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (push-u64-le (strbuf-new 161) space-gen) prev-root) root-cid) (os-fs-encode-fence-entry fe))))
-
   (def os-fs-decode-fence-payload ((pl str)) -> (res/Result (pair (pair i64 (pair str str)) FenceEntry) str)
     (if (not (fx= (len pl) 161)) (werr "ERR_CORRUPT: invalid")
       (let ((sg (rd-u64-le-52 pl 0)))
@@ -1424,23 +1457,19 @@
               ((or (fx< o1 0) (null fe)) (werr ef))
               ((fx= (fenceentry-fence-kind fe) 1) (werr "ERR_CORRUPT: invalid"))
               (t (res/Ok (cons (cons sg (cons (sub pl 8 40) (sub pl 40 72))) fe)))))))))
-
   ;; Encode & decode 4:CKPT_PART payload: ckpt_id[8] || part_idx[4] || part_total[4] || slice_bytes.
   (def os-fs-encode-ckpt-part-payload ((ckpt-id i64) (part-idx i64) (part-total i64) (slice str)) -> str
     (strbuf-to-str (strbuf-push-str! (push-u32-le (push-u32-le (push-u64-le (strbuf-new (fx+ 16 (len slice))) ckpt-id) part-idx) part-total) slice)))
-
   (def os-fs-decode-ckpt-part-payload ((pl str)) -> (res/Result (pair (pair i64 (pair i64 i64)) str) str)
     (if (fx< (len pl) 16) (werr "ERR_CORRUPT: invalid")
       (let* ((id (rd-u64-le-52 pl 0)) (pi (rd-u32-le pl 8)) (pt (rd-u32-le pl 12)))
         (if (or (fx< id 0) (fx< pt 1) (fx>= pi pt)) (werr "ERR_CORRUPT: invalid")
           (res/Ok (cons (cons id (cons pi pt)) (sub pl 16 (len pl))))))))
-
   ;; Encode & decode 5:SPACE_CREATE payload (53 + len(name) bytes).
   (def os-fs-encode-space-create-payload ((sc SpaceCreatePayload)) -> str
     (let ((nm (spacecreatepayload-name sc)))
       (strbuf-to-str
         (push-str (push-u32-le (push-u32-le (push-u16-le (push-u32-le (push-u64-le (push-u64-le (push-u8 (push-u8 (push-u8 (push-u16-le (push-u16-le (push-u16-le (push-u8 (push-u8 (push-u8 (push-u8 (push-u64-le (strbuf-new (fx+ 53 (len nm))) (spacecreatepayload-owner-dom sc)) (spacecreatepayload-min-cls sc)) (spacecreatepayload-encrypted sc)) (spacecreatepayload-sync-enabled sc)) (spacecreatepayload-sync-ceiling sc)) (spacecreatepayload-root-op-mask sc)) (spacecreatepayload-root-type-mask sc)) (spacecreatepayload-root-sink-mask sc)) (spacecreatepayload-root-meta-mask sc)) (spacecreatepayload-root-max-cls sc)) (spacecreatepayload-root-remint-allowed sc)) (spacecreatepayload-max-bytes sc)) (spacecreatepayload-max-snap-bytes sc)) (spacecreatepayload-max-objs sc)) (spacecreatepayload-max-snapshots sc)) (spacecreatepayload-max-ckpt-bytes sc)) (spacecreatepayload-chunk-size sc)) nm))))
-
   (def os-fs-decode-space-create-payload ((pl str)) -> (res/Result SpaceCreatePayload str)
     (let ((n (len pl)))
       (if (fx< n 53)
@@ -1461,12 +1490,13 @@
                 (res/Ok (make-spacecreatepayload own mcls enc syne sync
                                                  rop rty rsk rme rmc rra mb msb
                                                  mobjs msnaps mckpt csz nm)))))))))
-
-  ;; Encode & decode 6:SNAP_OP payload.
+  ;; Encode 6:SNAP_OP payload directly from fields without allocating SnapOpPayload (FBIP zero-copy strbuf-to-str).
+  (def os-fs-encode-snap-op-raw ((op i64) (sn-id i64) (soq i64) (sg i64) (rcid str) (nm str)) -> str
+    (let ((nl (len nm)))
+      (strbuf-to-str (strbuf-push-str! (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-byte! (strbuf-new (fx+ 59 nl)) (fxand op 255)) sn-id) soq) sg) rcid) nl) nm))))
+  ;; Encode 6:SNAP_OP payload from SnapOpPayload struct.
   (def os-fs-encode-snap-op-payload ((sp SnapOpPayload)) -> str
-    (strbuf-to-str
-      (push-str (strbuf-push-str! (push-u64-le (push-u64-le (push-u64-le (push-u8 (strbuf-new 80) (snapoppayload-snap-op sp)) (snapoppayload-snap-id sp)) (snapoppayload-snap-op-seq sp)) (snapoppayload-space-gen sp)) (snapoppayload-root-cid sp)) (snapoppayload-snap-name sp))))
-
+    (os-fs-encode-snap-op-raw (snapoppayload-snap-op sp) (snapoppayload-snap-id sp) (snapoppayload-snap-op-seq sp) (snapoppayload-space-gen sp) (snapoppayload-root-cid sp) (snapoppayload-snap-name sp)))
   (def os-fs-decode-snap-op-payload ((pl str)) -> (res/Result SnapOpPayload str)
     (let ((n (len pl)))
       (if (fx< n 59)
@@ -1483,23 +1513,18 @@
               (if (or (fx< o1 0) (not (fx= o1 n)))
                 (werr "ERR_CORRUPT: invalid")
                 (res/Ok (make-snapoppayload sop sid soq sg rcid nm)))))))))
-
   ;; ---------------------------------------------------------------------------
   ;; 5. Multi-0:PAD prog_unit Planner & Exact Wire-Size check-snap-budgets
   ;; ---------------------------------------------------------------------------
-
   ;; Superblock physical stride: ceil(100 / prog_unit) * prog_unit (zero-idiv bitmask for power-of-2 prog_unit).
   (def os-fs-slot-stride ((prog-unit i64)) -> i64
     (if (os-fs-pow2-p prog-unit) (fxand (fx+ 99 prog-unit) (fx- 0 prog-unit)) (fx* (fx/ (fx+ 99 prog-unit) prog-unit) prog-unit)))
-
   (def os-fs-backend-geom-ok-p ((be FsBackend)) -> bool
     (let ((eb (fsbackend-erase-block-size be)) (pu (fsbackend-prog-unit be)) (us (fsbackend-usable-bytes be)))
       (and (os-fs-pow2-p eb) (fx>= eb 4096) (fx<= eb 2147483648) (os-fs-pow2-p pu) (fx>= pu 1) (fx<= pu eb)
            (fx>= eb (fxshl (os-fs-slot-stride pu) 1)) (fx>= us 0) (fx<= us 4503599627370495) (fx>= us (fx* 20 eb)))))
-
   (def os-fs-slots-per-block ((erase-blk i64) (prog-unit i64)) -> i64
-    (fx/ erase-blk (os-fs-slot-stride prog-unit)))
-
+    (if (and (fx= erase-blk 4096) (fx= prog-unit 16)) 36 (fx/ erase-blk (os-fs-slot-stride prog-unit))))
   ;; Split total pad byte count g >= 32 into deterministic 0:PAD frame sizes <= 32 + max_pad (each >= 32).
   (def- split-pad-loop ((rem i64) (m i64) (acc (list i64))) -> (list i64)
     (cond
@@ -1516,11 +1541,17 @@
            (g (cond ((fx= g0 0) (if (and (fx> (fx- log-end cur-off) 0) (fx< (fx- log-end cur-off) 32)) (fx- log-end cur-off) 0))
                     ((or (fx< rem-after 0) (and (fx> rem-after 0) (fx< rem-after 32))) (fx- log-end cur-off)) (t g0))))
       (if (fx= g 0) nil (split-pad-loop g (fx+ 32 max-pad) nil))))
-  ;; Physical aligned size of a single frame of raw byte size r under prog_unit (e.g., 229 @ pu=16 -> 272).
+  ;; Physical aligned size of a single frame of raw byte size r under prog_unit (zero-idiv for power-of-2 prog_unit).
   (def os-fs-planned-aligned-size ((r i64) (prog-unit i64)) -> i64
-    (let ((raw-gap (fxmod (fx- prog-unit (fxmod r prog-unit)) prog-unit)))
-      (if (fx= raw-gap 0) r
-        (let ((k (fx/ (fx+ (fx- 32 raw-gap) (fx- prog-unit 1)) prog-unit))) (fx+ r (fx+ raw-gap (fx* (if (fx< k 0) 0 k) prog-unit)))))))
+    (if (os-fs-pow2-p prog-unit)
+      (let* ((m (fx- prog-unit 1)) (rem (fxand r m)))
+        (if (fx= rem 0) r
+          (let ((raw-gap (fx- prog-unit rem)))
+            (if (fx>= raw-gap 32) (fx+ r raw-gap)
+              (fx+ r (fx+ raw-gap (fxand (fx+ (fx- 32 raw-gap) m) (fx- 0 prog-unit))))))))
+      (let ((raw-gap (fxmod (fx- prog-unit (fxmod r prog-unit)) prog-unit)))
+        (if (fx= raw-gap 0) r
+          (let ((k (fx/ (fx+ (fx- 32 raw-gap) (fx- prog-unit 1)) prog-unit))) (fx+ r (fx+ raw-gap (fx* (if (fx< k 0) 0 k) prog-unit))))))))
   ;; Reachable emergency security reserve E_sec (section 5.2).
   (def os-fs-emergency-sec-reserve ((erase-blk i64) (prog-unit i64)) -> i64
     (let ((a (fxshl erase-blk 1)) (b (fx+ (fxshl (os-fs-planned-aligned-size 229 prog-unit) 3) erase-blk))) (if (fx> a b) a b)))
@@ -1550,38 +1581,59 @@
                  ((sb !strbuf) (strbuf-push-str! (strbuf-push-str! sb wpad) fr)))
             (place-frames-loop (cdr frs) (fx+ ls rlen) ls le pu max-pad sb))
           (place-frames-loop (cdr frs) (if (fx= rem 0) ls (fx+ cur rlen)) ls le pu max-pad (strbuf-push-str! sb fr))))))
-
-  ;; Append `rem` zero bytes to `!strbuf` using word pushes (zero string allocations).
+  ;; Append `rem` zero bytes to `!strbuf` using direct word pushes (zero string allocations).
   (def- push-zeros ((sb !strbuf) (rem i64)) -> !strbuf
-    (cond ((fx>= rem 8) (push-zeros (push-u64-le sb 0) (fx- rem 8))) ((fx>= rem 4) (push-zeros (push-u32-le sb 0) (fx- rem 4))) ((fx> rem 0) (push-zeros (push-u8 sb 0) (fx- rem 1))) (t sb)))
-
+    (cond ((fx>= rem 8) (push-zeros (strbuf-push-u64! sb 0) (fx- rem 8))) ((fx>= rem 4) (push-zeros (strbuf-push-u32! sb 0) (fx- rem 4))) ((fx> rem 0) (push-zeros (strbuf-push-byte! sb 0) (fx- rem 1))) (t sb)))
+  ;; Precomputed Castagnoli CRC-32C for canonical 0:PAD frames of zero payload length 0..15.
+  (def- pad0-crc ((plen i64)) -> i64
+    (case plen (0 3628769057) (1 3093461951) (2 2323624989) (3 2508360593) (4 3362958282) (5 249887054) (6 3882282797) (7 1518207090) (8 3669226058) (9 1223486786) (10 243019069) (11 3124156191) (12 3379974869) (13 3950120171) (14 966009857) (t 420743313)))
   ;; Append one canonical 0:PAD frame (plen in 0..15) after `fr0` into a single pre-sized `!strbuf` (zero intermediate allocs).
   (def- append-pad0-fast ((fr0 str) (plen i64)) -> str
     (let* (((sb !strbuf) (strbuf-new (fx+ (len fr0) (fx+ 32 plen))))
-           ((sb !strbuf) (push-u32-le (push-u64-le (push-u64-le (push-u32-le (strbuf-push-str! (strbuf-push-str! sb fr0) "AOSL") 1) 0) 0) plen))
-           (crc (case plen (0 3628769057) (1 3093461951) (2 2323624989) (3 2508360593) (4 3362958282) (5 249887054) (6 3882282797) (7 1518207090) (8 3669226058) (9 1223486786) (10 243019069) (11 3124156191) (12 3379974869) (13 3950120171) (14 966009857) (t 420743313))))
-      (strbuf-to-str (push-u32-le (push-zeros sb plen) crc))))
-
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-str! (strbuf-push-str! sb fr0) "AOSL") 1) 0) 0) plen)))
+      (strbuf-to-str (strbuf-push-u32! (push-zeros sb plen) (pad0-crc plen)))))
+  ;; Compute single-frame 0:PAD payload len (-1 aligned, 0..15 pad0, -2 fallback to multi-frame planner).
+  (def- fast-pad-pl ((cur-off i64) (rlen i64) (log-end i64) (pu i64) (max-pad i64)) -> i64
+    (let* ((end0 (fx+ cur-off rlen)) (rem0 (fx- log-end end0)) (p2 (os-fs-pow2-p pu)) (pum (fx- pu 1)))
+      (cond ((and (fx>= rem0 0) (or (fx= rem0 0) (and (fx>= rem0 32) p2 (fx= (fxand end0 pum) 0)))) -1)
+            ((and p2 (fx>= rem0 32) (fx<= pu 16))
+             (let* ((p0 (fx- pu (fxand end0 pum))) (r2 (fx- rem0 (fx+ 32 p0))))
+               (if (and (fx<= p0 max-pad) (or (fx= r2 0) (fx>= r2 32))) p0 -2)))
+            (t -2))))
+  ;; Fused single-record encode + prog_unit 0:PAD planner returning (values next-rt wire-bytes) in one FBIP zero-copy buffer.
+  (def os-fs-plan-single-rec-bytes ((rt i64) (fl i64) (seq i64) (sid i64) (pl str) (cur-off i64) (log-start i64) (log-end i64) (prog-unit i64) (max-pad i64)) -> (values i64 str)
+    (let* ((n (len pl)) (rlen (fx+ 32 n)) (pad-pl (fast-pad-pl cur-off rlen log-end prog-unit max-pad)))
+      (if (fx< pad-pl -1)
+        (let ((pr (os-fs-plan-records-bytes (list (os-fs-encode-record (make-logrecord rt fl seq sid pl))) cur-off log-start log-end prog-unit max-pad))) (values (car pr) (cdr pr)))
+        (let* ((hdr (strbuf-to-str (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 28) 1280528193) 1) (fxand rt 255)) fl) seq) sid) n)))
+               (crc (crc32c-str (crc32c-str 0 hdr 0 28) pl 0 n)) (tot (if (fx< pad-pl 0) rlen (fx+ rlen (fx+ 32 pad-pl))))
+               (nxt0 (fx+ cur-off tot)) (nxt (if (fx= nxt0 log-end) log-start nxt0)))
+          (if (fx< pad-pl 0)
+            (values nxt (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-push-str! (strbuf-new tot) hdr) pl) crc)))
+            (values nxt (strbuf-to-str (strbuf-push-u32! (push-zeros (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-push-str! (strbuf-new tot) hdr) pl) crc) 1280528193) 1) 0) 0) pad-pl) pad-pl) (pad0-crc pad-pl)))))))))
   ;; Plan ring-aligned wire bytes for frames `frs` (zero-alloc single-frame fast path for aligned or pu<=16 0:PAD).
   (def os-fs-plan-records-bytes ((frs (list str)) (cur-off i64) (log-start i64) (log-end i64) (prog-unit i64) (max-pad i64)) -> (pair i64 str)
-    (let* ((fr0 (if (and (not (null frs)) (null (cdr frs))) (car frs) "")) (rl0 (len fr0)) (end0 (fx+ cur-off rl0)) (rem0 (fx- log-end end0)) (p2 (os-fs-pow2-p prog-unit)) (pum (fx- prog-unit 1)))
-      (cond
-        ((and (fx> rl0 0) (fx>= rem0 0) (or (fx= rem0 0) (and (fx>= rem0 32) p2 (fx= (fxand end0 pum) 0))))
-         (cons (if (fx= rem0 0) log-start end0) fr0))
-        ((and (fx> rl0 0) p2 (fx>= rem0 32) (fx<= prog-unit 16))
-         (let* ((pl (fx- prog-unit (fxand end0 pum))) (g0 (fx+ 32 pl)) (r2 (fx- rem0 g0)))
-           (if (and (fx<= pl max-pad) (or (fx= r2 0) (fx>= r2 32)))
-             (cons (if (fx= r2 0) log-start (fx+ end0 g0)) (append-pad0-fast fr0 pl))
-             (place-frames-loop frs cur-off log-start log-end prog-unit max-pad (strbuf-new 64)))))
-        (t (place-frames-loop frs cur-off log-start log-end prog-unit max-pad (strbuf-new 64))))))
-
-  ;; Exact wire-size ordinary ledger for one SpaceState (excluding REVOKE_SPACE/WIPE_DEK fences, which charge global security reserve).
+    (let* ((fr0 (if (and (not (null frs)) (null (cdr frs))) (car frs) "")) (rl0 (len fr0)) (pad-pl (if (fx> rl0 0) (fast-pad-pl cur-off rl0 log-end prog-unit max-pad) -2)))
+      (cond ((fx= pad-pl -1) (let ((e0 (fx+ cur-off rl0))) (cons (if (fx= e0 log-end) log-start e0) fr0)))
+            ((fx>= pad-pl 0) (let ((e1 (fx+ cur-off (fx+ rl0 (fx+ 32 pad-pl))))) (cons (if (fx= e1 log-end) log-start e1) (append-pad0-fast fr0 pad-pl))))
+            (t (place-frames-loop frs cur-off log-start log-end prog-unit max-pad (strbuf-new 64))))))
+  ;; Fused 6:SNAP_OP create encoder + prog_unit 0:PAD planner: 1 CRC-32C pass over hdr||payload, zero intermediate payload string.
+  (def os-fs-plan-snap-create-bytes ((seq i64) (sid i64) (soq i64) (sg i64) (rcid str) (nm str) (cur-off i64) (log-start i64) (log-end i64) (prog-unit i64) (max-pad i64)) -> (values i64 str)
+    (let* ((nl (len nm)) (n (fx+ 59 nl)) (rlen (fx+ 32 n)) (pad-pl (fast-pad-pl cur-off rlen log-end prog-unit max-pad)))
+      (if (fx< pad-pl -1)
+        (let ((pr (os-fs-plan-records-bytes (list (os-fs-encode-record (make-logrecord 6 0 seq sid (os-fs-encode-snap-op-raw 1 soq soq sg rcid nm)))) cur-off log-start log-end prog-unit max-pad))) (values (car pr) (cdr pr)))
+        (let* ((hlen (fx+ 28 n))
+               (hp (strbuf-to-str (strbuf-push-str! (strbuf-push-u16! (strbuf-push-str! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new hlen) 1280528193) 1) 6) 0) seq) sid) n) 1) soq) soq) sg) rcid) nl) nm)))
+               (crc (crc32c-str 0 hp 0 hlen)) (tot (if (fx< pad-pl 0) rlen (fx+ rlen (fx+ 32 pad-pl))))
+               (nxt0 (fx+ cur-off tot)) (nxt (if (fx= nxt0 log-end) log-start nxt0)))
+          (if (fx< pad-pl 0)
+            (values nxt (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new tot) hp) crc)))
+            (values nxt (strbuf-to-str (strbuf-push-u32! (push-zeros (strbuf-push-u32! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new tot) hp) crc) 1280528193) 1) 0) 0) pad-pl) pad-pl) (pad0-crc pad-pl)))))))))
   (def- count-sec-fences ((ks (list str)) (m (map str FenceEntry)) (acc i64)) -> i64
     (if (null ks)
       acc
       (let ((fk (fenceentry-fence-kind (get m (car ks)))))
         (count-sec-fences (cdr ks) m (if (or (fx= fk 2) (fx= fk 3)) (fx+ acc 1) acc)))))
-
   ;; Compute ordinary Space checkpoint bytes (excluding security fences), reusing known-el (>= 0) when supplied.
   (def os-fs-space-ordinary-bytes-with ((sp SpaceState) (known-el i64)) -> i64
     (let ((fcs (spacestate-fences sp)))
@@ -1596,7 +1648,6 @@
     (if (null sids) acc
       (let* ((fcs (spacestate-fences (get spaces (car sids)))) (cnt (if (fx= (len fcs) 0) 0 (count-sec-fences (map-keys fcs) fcs 0))))
         (sum-sec-fences (cdr sids) spaces (fx+ acc (fx* 89 cnt))))))
-
   ;; Shared single-entry PolicyFloor dominance & Space min_cls predicate.
   (def- om-floor-ok-p ((om ObjectMeta) (pf (? PolicyFloor)) (min-cls i64)) -> bool
     (and (not (null pf)) (fx>= (objectmeta-conf-cls om) min-cls) (fx>= (objectmeta-conf-cls om) (policyfloor-min-conf-cls pf))
@@ -1615,14 +1666,12 @@
               ((not (om-floor-ok-p om pf min-cls))
                "ERR_CORRUPT: min_cls")
               (t (check-live-floors (cdr ids) ents flrs min-cls tier))))))))
-
   (def- check-snap-entries-floors ((ids (list i64)) (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor)) (tier i64)) -> str
     (cond
       ((null ids) "")
       ((not (has flrs (car ids))) "ERR_CORRUPT: invalid")
       ((not (os-fs-obj-meta-t1-ok (get ents (car ids)) tier)) "ERR_CORRUPT: exceeds tier limits")
       (t (check-snap-entries-floors (cdr ids) ents flrs tier))))
-
   (def- check-snaps-loop ((sids (list i64)) (snps (map i64 SnapshotRecord))
                           (flrs (map i64 PolicyFloor)) (tier i64)) -> str
     (if (null sids) ""
@@ -1630,7 +1679,6 @@
         (if (and (fx= tier 1) (fx> (len eids) 64)) "ERR_QUOTA: exceeded"
           (let ((e (check-snap-entries-floors eids (snapshotrecord-entries sr) flrs tier)))
             (if (fx> (len e) 0) e (check-snaps-loop (cdr sids) snps flrs tier)))))))
-
   ;; True iff any space-id in ws overlaps an active Space in sps.
   (def- wiped-active-overlap-p ((ws (list i64)) (sps (map i64 SpaceState))) -> bool (cond ((null ws) nil) ((has sps (car ws)) t) (t (wiped-active-overlap-p (cdr ws) sps))))
   ;; Cached snapshot metadata wire length & per-CID divergence refcounts for O(|ops|*S) snap-delta-bytes & O(1) body wire len.
@@ -1742,45 +1790,36 @@
                                                        (and a (has flrs k))) t ses))
                                       "ERR_CORRUPT: invalid")
                                      (t ""))))) "" snps))))))))
+  ;; Shared per-Space geometry, sync, and quota check returning "" on ok or error msg.
+  (def- check-space-limits-one ((sp SpaceState) (el i64) (sl i64) (sec-fences-b i64) (tier i64)) -> str
+    (let* ((csz (spacestate-chunk-size sp)) (n-en (len (spacestate-entries sp))) (n-sn (len (spacestate-snapshots sp)))
+           (enc (spacestate-encrypted sp)) (mck (spacestate-max-ckpt-bytes sp))
+           (sec-res (os-fs-security-reserve-min (os-fs-profile-max-spaces tier)))
+           (ord (fx+ (os-fs-space-hdr-wire-len sp) (fx+ 4 (fx+ (fx- (plain-space-body-wire-len-with-sn sp el sl) sec-fences-b) (if enc 28 0))))))
+      (cond ((or (fx< csz 64) (fx> csz (os-fs-profile-max-chunk tier)) (not (os-fs-pow2-p csz))) "ERR_CORRUPT: invalid Space chunk_size")
+            ((and (spacestate-sync-enabled sp) (or (not (spacestate-sync-ceiling sp)) (not (spacestate-ever-synced sp)))) "ERR_CORRUPT: invalid")
+            ((and enc (or (spacestate-sync-enabled sp) (spacestate-sync-ceiling sp))) "ERR_CORRUPT: invalid")
+            ((or (fx> (spacestate-max-snapshots sp) (os-fs-profile-max-snapshots tier)) (fx> n-sn (spacestate-max-snapshots sp)) (fx> n-en (spacestate-max-objs sp))
+                 (and (fx= tier 1) (or (fx> (spacestate-max-objs sp) 240) (fx> n-en 240))) (fx> ord mck)
+                 (fx> (spacestate-used-bytes sp) (spacestate-max-bytes sp)) (fx> (spacestate-snap-bytes sp) (spacestate-max-snap-bytes sp))
+                 (and (fx= tier 1) enc (fx> (fx+ mck (fx+ sec-res 28)) 4224))) "ERR_QUOTA: exceeded")
+            (t ""))))
   ;; Validate wire-size, tier & floor invariants for one modified SpaceState sp, returning (values wcache' err).
   (def- check-space-budget-one ((sid i64) (sp SpaceState) (psp (? SpaceState)) (wcache (map i64 (vec any)))
                                 (tier i64) (full-utf8 bool)) -> (values (map i64 (vec any)) str)
-    (let* ((csz (spacestate-chunk-size sp)) (es (spacestate-entries sp))
-           (snps (spacestate-snapshots sp)) (n-en (len es)) (n-sn (len snps))
+    (let* ((es (spacestate-entries sp)) (snps (spacestate-snapshots sp)) (n-sn (len snps))
            (wc-v (if full-utf8 nil (get-or wcache sid nil)))
            (hv (if (and (not (null wc-v)) (eq (at wc-v 0) es)) wc-v nil))
-           (hl (if (null hv) 0 (len hv)))
-           (el (if (not (null hv)) (at hv 1) (os-fs-entries-wire-len es)))
+           (hl (if (null hv) 0 (len hv))) (el (if (not (null hv)) (at hv 1) (os-fs-entries-wire-len es)))
            (sc-raw (if (and (not (null hv)) (fx>= hl 4)) (at hv 3) nil))
            (sc-hit (and (not (null sc-raw)) (eq (snapcache-snps sc-raw) snps) (eq (snapcache-live sc-raw) es)))
            (sc1 (if (and (not full-utf8) (fx> n-sn 0) sc-hit) sc-raw nil))
            (sl (cond ((fx= n-sn 0) 0) ((not (null sc1)) (snapcache-meta-len sc1)) (t -1)))
            (tr-keep (if (and (not (null hv)) (fx>= hl 3)) (at hv 2) nil))
-           (wc1 (cond (full-utf8 wcache)
-                      ((and (fx= hl 4) (or (fx= n-sn 0) sc-hit (null sc-raw))) wcache)
-                      (t (put wcache sid (vec es el tr-keep sc1)))))
-           (fcs (spacestate-fences sp)) (enc (spacestate-encrypted sp)) (mck (spacestate-max-ckpt-bytes sp))
-           (ord (fx+ (os-fs-space-hdr-wire-len sp)
-                     (fx+ 4 (fx+ (fx- (plain-space-body-wire-len-with-sn sp el sl)
-                                      (fx* (if (fx= (len fcs) 0) 0 (count-sec-fences (map-keys fcs) fcs 0)) 89))
-                                 (if enc 28 0)))))
-           (max-sn (os-fs-profile-max-snapshots tier))
-           (sec-res (os-fs-security-reserve-min (os-fs-profile-max-spaces tier)))
-           (berr (cond
-                   ((or (fx< csz 64) (fx> csz (os-fs-profile-max-chunk tier)) (not (os-fs-pow2-p csz)))
-                    "ERR_CORRUPT: invalid Space chunk_size")
-                   ((and (spacestate-sync-enabled sp) (or (not (spacestate-sync-ceiling sp)) (not (spacestate-ever-synced sp))))
-                    "ERR_CORRUPT: invalid")
-                   ((and enc (or (spacestate-sync-enabled sp) (spacestate-sync-ceiling sp)))
-                    "ERR_CORRUPT: invalid")
-                   ((or (fx> (spacestate-max-snapshots sp) max-sn) (fx> n-sn (spacestate-max-snapshots sp)) (fx> n-en (spacestate-max-objs sp))
-                        (and (fx= tier 1) (or (fx> (spacestate-max-objs sp) 240) (fx> n-en 240)))
-                        (fx> ord mck) (fx> (spacestate-used-bytes sp) (spacestate-max-bytes sp))
-                        (fx> (spacestate-snap-bytes sp) (spacestate-max-snap-bytes sp))
-                        (and (fx= tier 1) enc (fx> (fx+ mck (fx+ sec-res 28)) 4224)))
-                    "ERR_QUOTA: exceeded")
-                   (t (check-space-floors-one sp psp hv hl tier full-utf8)))))
-      (values wc1 berr)))
+           (wc1 (cond (full-utf8 wcache) ((and (fx= hl 4) (or (fx= n-sn 0) sc-hit (null sc-raw))) wcache) (t (put wcache sid (vec es el tr-keep sc1)))))
+           (fcs (spacestate-fences sp)) (sfb (fx* (if (fx= (len fcs) 0) 0 (count-sec-fences (map-keys fcs) fcs 0)) 89))
+           (lerr (check-space-limits-one sp el sl sfb tier)))
+      (values wc1 (if (fx> (len lerr) 0) lerr (check-space-floors-one sp psp hv hl tier full-utf8)))))
   ;; Shared Space budget validator returning (values sum-mc wcache err) with zero Result/pair allocations.
   (def- check-spaces-budgets-ex ((sids (list i64)) (spaces (map i64 SpaceState)) (prev-spaces (? (map i64 SpaceState)))
                                  (wcache (map i64 (vec any))) (tier i64) (sum-mc i64) (full-utf8 bool))
@@ -1809,6 +1848,54 @@
              (cond ((fx> (len err) 0) (values wc1 err))
                    ((fx> (fx+ smc sec-res) (os-fs-profile-max-ckpt tier)) (values wc1 "ERR_QUOTA: exceeded"))
                    (t (values wc1 ""))))))))
+  ;; Promote a 4-elem wire-cache entry to 6-elem delta form when d-oid >= 0 so check-space-floors-one stays O(1+S).
+  (def- wce-with-doid ((wce (vec any)) (sp SpaceState) (d-oid i64)) -> (vec any)
+    (if (and (fx>= d-oid 0) (fx< (len wce) 6))
+      (vec (at wce 0) (at wce 1) (at wce 2) (at wce 3) (spacestate-policy-floors sp) (list d-oid))
+      wce))
+  ;; Fast single-space live-publish budget gate reusing pre-fetched sp/psp/wce (O(1+S) for d-oid>=0 across 1-space & multi-space).
+  (def os-fs-check-live-pub-budgets-1 ((sid i64) (sp SpaceState) (psp SpaceState) (wce (vec any)) (d-oid i64)
+                                       (spaces (map i64 SpaceState)) (prev-spaces (map i64 SpaceState))
+                                       (wcache (map i64 (vec any))) (wiped-spaces (list i64)) (tier i64)) -> str
+    (if (not (and (fx= (len spaces) 1) (null wiped-spaces)))
+      (bind (_ err) (check-budgets-core spaces prev-spaces (put wcache sid (wce-with-doid wce sp d-oid)) wiped-spaces tier nil) err)
+      (let* ((sec-res (os-fs-security-reserve-min (os-fs-profile-max-spaces tier))) (fcs (spacestate-fences sp))
+             (nf (len fcs)) (sfb (if (fx= nf 0) 0 (fx* 89 (count-sec-fences (map-keys fcs) fcs 0)))))
+        (cond ((fx> (fx+ 16 sfb) sec-res) "ERR_QUOTA: exceeded")
+              ((fx> (fx+ (spacestate-max-ckpt-bytes sp) sec-res) (os-fs-profile-max-ckpt tier)) "ERR_QUOTA: exceeded")
+              ((eq sp psp) "")
+              (t (let* ((es (spacestate-entries sp)) (snps (spacestate-snapshots sp)) (n-sn (len snps)) (sc1 (at wce 3))
+                        (sl (cond ((fx= n-sn 0) 0) ((and (not (null sc1)) (eq (snapcache-snps sc1) snps) (eq (snapcache-live sc1) es)) (snapcache-meta-len sc1)) (t -1)))
+                        (csz (spacestate-chunk-size sp)) (enc (spacestate-encrypted sp)) (mck (spacestate-max-ckpt-bytes sp))
+                        (ord (if (and (fx= nf 0) (fx= (len (spacestate-sync-peers sp)) 0) (fx>= sl 0))
+                               (fx+ (fxshl (fx+ 179 (len (spacestate-name sp))) 1) (fx+ 24 (fx+ (at wce 1) (fx+ (fx* 20 (len (spacestate-policy-floors sp))) (fx+ sl (if enc 28 0))))))
+                               (fx+ (os-fs-space-hdr-wire-len sp) (fx+ 4 (fx+ (fx- (plain-space-body-wire-len-with-sn sp (at wce 1) sl) sfb) (if enc 28 0))))))
+                        (lerr (cond ((and (not (fx= csz (spacestate-chunk-size psp))) (or (fx< csz 64) (fx> csz (os-fs-profile-max-chunk tier)) (not (os-fs-pow2-p csz)))) "ERR_CORRUPT: invalid Space chunk_size")
+                                    ((and (spacestate-sync-enabled sp) (or (not (spacestate-sync-ceiling sp)) (not (spacestate-ever-synced sp)))) "ERR_CORRUPT: invalid")
+                                    ((and enc (or (spacestate-sync-enabled sp) (spacestate-sync-ceiling sp))) "ERR_CORRUPT: invalid")
+                                    ((or (fx> (spacestate-max-snapshots sp) (os-fs-profile-max-snapshots tier)) (fx> n-sn (spacestate-max-snapshots sp)) (fx> (len es) (spacestate-max-objs sp))
+                                         (and (fx= tier 1) (or (fx> (spacestate-max-objs sp) 240) (fx> (len es) 240))) (fx> ord mck)
+                                         (fx> (spacestate-used-bytes sp) (spacestate-max-bytes sp)) (fx> (spacestate-snap-bytes sp) (spacestate-max-snap-bytes sp))
+                                         (and (fx= tier 1) enc (fx> (fx+ mck (fx+ sec-res 28)) 4224))) "ERR_QUOTA: exceeded")
+                                    (t ""))))
+                   (cond ((fx> (len lerr) 0) lerr)
+                         ((and (fx>= d-oid 0) (fx= (spacestate-min-cls sp) (spacestate-min-cls psp)))
+                          (let* ((flrs (spacestate-policy-floors sp)) (om (get es d-oid)))
+                            (cond ((not (or (null om) (om-floor-ok-p om (get flrs d-oid) (spacestate-min-cls sp)))) "ERR_CORRUPT: min_cls")
+                                  ((fx= n-sn 0) "")
+                                  (t (let ((prev-snps (spacestate-snapshots psp)) (flrs-eq (eq flrs (spacestate-policy-floors psp))))
+                                       (map-fold (lambda ((b str) (k i64) (sr SnapshotRecord)) -> str
+                                                   (if (fx> (len b) 0) b
+                                                     (let ((ses (snapshotrecord-entries sr)) (same-sr (eq sr (get prev-snps k))))
+                                                       (cond ((and (fx= tier 1) (fx> (len ses) 64)) "ERR_QUOTA: exceeded")
+                                                             ((or (eq ses es) (and same-sr flrs-eq)) "")
+                                                             (same-sr (let ((som (get ses d-oid))) (if (or (null som) (has flrs d-oid)) "" "ERR_CORRUPT: invalid")))
+                                                             ((not (map-fold (lambda ((a bool) (ok i64) (_ ObjectMeta)) -> bool (and a (has flrs ok))) t ses)) "ERR_CORRUPT: invalid")
+                                                             (t ""))))) "" snps))))))
+                         ((and (fx= n-sn 1) (eq es (spacestate-entries psp)) (eq (spacestate-policy-floors sp) (spacestate-policy-floors psp)) (fx= (spacestate-min-cls sp) (spacestate-min-cls psp)))
+                          (let ((sr1 (get snps (spacestate-snap-op-seq sp))))
+                            (if (and (not (null sr1)) (eq (snapshotrecord-entries sr1) es)) (if (and (fx= tier 1) (fx> (len es) 64)) "ERR_QUOTA: exceeded" "") (check-space-floors-one sp psp wce (len wce) tier nil))))
+                         (t (let ((wd (wce-with-doid wce sp d-oid))) (check-space-floors-one sp psp wd (len wd) tier nil))))))))))
   ;; Live-publish budget gate returning updated wire-len cache on success.
   (def os-fs-check-live-pub-budgets-fast ((spaces (map i64 SpaceState)) (prev-spaces (map i64 SpaceState))
                                           (wcache (map i64 (vec any))) (wiped-spaces (list i64)) (tier i64)) -> (res/Result (map i64 (vec any)) str)
@@ -1818,23 +1905,19 @@
   (def os-fs-check-snap-budgets ((spaces (map i64 SpaceState)) (wiped-spaces (list i64)) (tier i64)) -> (res/Result bool str)
     (bind (_ err) (check-budgets-core spaces nil (map) wiped-spaces tier t)
       (if (fx> (len err) 0) (werr err) (res/Ok t))))
-
   (def os-fs-rebuild-labels ((ids (list i64)) (entries (map i64 ObjectMeta)) (lbls (map str i64))) -> (res/Result (map str i64) str)
     (bind (out err) (rebuild-labels ids entries lbls)
       (if (fx> (len err) 0) (werr err) (res/Ok out))))
   (def os-fs-encode-plain-space-body ((sp SpaceState)) -> str (encode-plain-space-body sp))
-
   ;; Compute exact retained snapshot byte charge: sum(len(canon_SnapshotRecord)) + payload bytes of
   ;; snapshot entries whose CID differs from live entries (deduplicated by CID across snapshots).
   (def os-fs-snap-delta-bytes ((snps (map i64 SnapshotRecord)) (live (map i64 ObjectMeta))) -> i64
     (if (fx= (len snps) 0) 0
       (let ((sc (os-fs-snap-cache-build snps live)))
         (fx+ (snapcache-meta-len sc) (snapcache-delta sc)))))
-
   ;; Canonical height h >= 0 of a left-packed 64-ary Merkle tree with n leaves (n <= 1 -> h=0).
   (def- canonical-merkle-height ((n-leaves i64) (h i64)) -> i64
     (if (fx<= n-leaves 1) h (canonical-merkle-height (fx/ (fx+ n-leaves 63) 64) (fx+ h 1))))
-
   ;; O(log_64 N) canonical-shape Merkle BlobRef range reader returning (values bytes err).
   (def- read-range-at-level ((cid str) (get-node (fn (str) (res/Result str str))) (cs i64) (level i64)
                              (rem-size i64) (want-start i64) (want-end i64)) -> (values str str)
@@ -1876,7 +1959,6 @@
         (bind (ch err) (read-range-at-level ccid get-node cs sub-lvl c-sz lo hi)
           (if (fx> (len err) 0) (values "" err)
             (read-range-children-lvl bb (fx+ idx 1) last-idx k child-span rem-size get-node cs sub-lvl want-start want-end (strbuf-push-str! sb ch)))))))
-
   ;; Read verified slice [off..off+max-len) in O(log_64 N) via on-demand node resolver.
   (def os-fs-read-blob-range-with ((cid str) (get-node (fn (str) (res/Result str str))) (cs i64) (total-size i64)
                                    (off i64) (max-len i64)) -> (res/Result str str)
@@ -1892,31 +1974,22 @@
                 (h (canonical-merkle-height n-leaves 0)))
            (bind (out err) (read-range-at-level cid get-node cs h total-size off want-end)
              (if (fx> (len err) 0) (werr err) (res/Ok out)))))))
-
   ;; Read verified slice [off..off+max-len) in O(log_64 N) from an in-memory blob map.
   (def os-fs-read-blob-range ((cid str) (blobs (map str str)) (cs i64) (total-size i64)
                               (off i64) (max-len i64)) -> (res/Result str str)
     (os-fs-read-blob-range-with cid
       (lambda ((a str)) -> (res/Result str str) (if (has blobs a) (res/Ok (get blobs a)) (werr "ERR_CORRUPT: invalid")))
       cs total-size off max-len))
-
-  ;; Update SpaceState commit fields preserving unchanged header/policy/snapshot fields (avoids 11 cross-module getters per caller).
-  (def os-fs-sp-commit ((sp SpaceState) (sg i64) (noid i64) (root str) (used i64) (sbytes i64)
-                        (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor)) (lbls (map str i64))
-                        (fcs (map str FenceEntry)) (peers (map str SyncPeerState))) -> SpaceState
-    (sp-with-impl sp (spacestate-min-cls sp) sg (spacestate-snap-op-seq sp) noid (spacestate-obj-epoch sp)
-                  (spacestate-op-revoked sp) (spacestate-sync-enabled sp) (spacestate-ever-synced sp)
-                  (spacestate-root-cid sp) root used sbytes ents flrs lbls (spacestate-snapshots sp) fcs peers))
-
-  ;; Update SpaceState snapshot fields preserving unchanged live entries, roots, fences & peers.
-  (def os-fs-sp-snap ((sp SpaceState) (soq i64) (sbytes i64) (flrs (map i64 PolicyFloor))
-                      (snps (map i64 SnapshotRecord))) -> SpaceState
-    (sp-with-impl sp (spacestate-min-cls sp) (spacestate-space-gen sp) soq (spacestate-next-obj-id sp)
-                  (spacestate-obj-epoch sp) (spacestate-op-revoked sp) (spacestate-sync-enabled sp)
-                  (spacestate-ever-synced sp) (spacestate-prev-root-cid sp) (spacestate-root-cid sp)
-                  (spacestate-used-bytes sp) sbytes (spacestate-entries sp) flrs (spacestate-labels sp)
-                  snps (spacestate-fences sp) (spacestate-sync-peers sp)))
-
+  ;; Update SpaceState commit fields via 11-field inline SpaceStateHot (reuses 1-hop SpaceStateCold when labels/fences/peers unchanged).
+  (def os-fs-sp-commit ((sp SpaceState) (sg i64) (noid i64) (root str) (used i64) (sbytes i64) (ents (map i64 ObjectMeta)) (flrs (map i64 PolicyFloor)) (lbls (map str i64)) (fcs (map str FenceEntry)) (peers (map str SyncPeerState))) -> SpaceState
+    (let* ((c0 (spacestatehot-cold sp))
+           (c1 (if (and (eq lbls (spacestatecold-labels c0)) (eq fcs (spacestatecold-fences c0)) (eq peers (spacestatecold-sync-peers c0)))
+                 c0
+                 (make-spacestatecold (spacestatecold-space-id c0) (spacestatecold-name c0) (spacestatecold-owner-dom c0) (spacestatecold-min-cls c0) (spacestatecold-chunk-size c0) (spacestatecold-obj-epoch c0) (spacestatecold-space-key-gen c0) (spacestatecold-op-revoked c0) (spacestatecold-encrypted c0) (spacestatecold-sync-enabled c0) (spacestatecold-sync-ceiling c0) (spacestatecold-ever-synced c0) (spacestatecold-root-op-mask c0) (spacestatecold-root-type-mask c0) (spacestatecold-root-sink-mask c0) (spacestatecold-root-meta-mask c0) (spacestatecold-root-max-cls c0) (spacestatecold-root-remint-allowed c0) (spacestatecold-max-bytes c0) (spacestatecold-max-snap-bytes c0) (spacestatecold-max-objs c0) (spacestatecold-max-snapshots c0) (spacestatecold-max-ckpt-bytes c0) lbls fcs peers))))
+      (make-spacestatehot c1 sg (spacestatehot-snap-op-seq sp) noid (spacestatehot-root-cid sp) root used sbytes ents flrs (spacestatehot-snapshots sp))))
+  ;; Update SpaceState snapshot fields via 11-field inline SpaceStateHot (zero SpaceStateCold allocation, zero rt_b_vec).
+  (def os-fs-sp-snap ((sp SpaceState) (soq i64) (sbytes i64) (flrs (map i64 PolicyFloor)) (snps (map i64 SnapshotRecord))) -> SpaceState
+    (make-spacestatehot (spacestatehot-cold sp) (spacestatehot-space-gen sp) soq (spacestatehot-next-obj-id sp) (spacestatehot-prev-root-cid sp) (spacestatehot-root-cid sp) (spacestatehot-used-bytes sp) sbytes (spacestatehot-entries sp) flrs snps))
   ;; Update ObjectMeta mutable fields preserving immutable obj_id/type_bit/owner_dom/created_ms/label and bumping rev.
   (def os-fs-om-update ((om ObjectMeta) (cid str) (cls i64) (sealed i64) (sinks i64) (fgn i64) (pep i64)
                         (sz i64) (now-ms i64) (tags (list str)) (attrs (map str str))) -> ObjectMeta

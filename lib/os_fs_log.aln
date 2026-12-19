@@ -8,13 +8,13 @@
     os-fs-make-ram-backend os-fs-make-nor-backend os-fs-make-sim-media
     os-fs-sim-set-fault os-fs-sim-corrupt-slice os-fs-sim-add-ecc-range
     os-fs-sim-mark-maybe-torn os-fs-sim-mark-programmed-ff os-fs-sim-clear-fault
-    os-fs-scan-superblocks os-fs-publish-aosb os-fs-publish-aosb-cached os-fs-repair-aosb-mirror
+    os-fs-scan-superblocks os-fs-publish-aosb os-fs-publish-aosb-cached os-fs-publish-aosb-fast os-fs-repair-aosb-mirror
     os-fs-compute-mount-witness os-fs-replay-phase1 os-fs-merkle-update-right os-fs-space-with-revoked
     os-fs-union-i64 os-fs-entries-to-put-ops os-fs-is-log-attrs-p os-fs-space-has-sealed-p os-fs-obj-erased-bit
     os-fs-tags-subset-p os-fs-frame-log-entry os-fs-zero-pad os-fs-erase-blocks-range os-fs-erase-superseded-log-blocks
-    os-fs-active-occ-blks os-fs-tombstone-sync-peers os-fs-overlay-read-meta
+    os-fs-active-occ-blks os-fs-active-occ-blks-raw os-fs-tombstone-sync-peers os-fs-overlay-read-meta
     os-fs-collect-cid-set-ents os-fs-collect-cid-set-snps os-fs-hot-key
-    os-fs-pub-counters-ok-p os-fs-pub-counters-ok-p-fast os-fs-pub-counters-ok-p-delta
+    os-fs-pub-counters-ok-p os-fs-pub-counters-ok-p-fast os-fs-pub-counters-ok-p-delta os-fs-space-ctrs-ok-1
     os-fs-apply-commit-caches os-fs-read-blob-bytes
     os-fs-read-blob-bytes-with os-fs-merkle-update-right-with os-fs-resolve-blob os-fs-trim-blobs-t1
     os-fs-index-placed-frames os-fs-blobs-resident-bytes os-fs-store-put-nodes os-fs-blob-nodes-recs
@@ -42,14 +42,18 @@
     (or (fx< a 0) (fx< k 0) (fx> a usable) (fx> k (fx- usable a))))
   ;; True iff [off..off+n) has torn or pending-erase evidence (or backend query errored).
   (def- range-bad-p ((be FsBackend) (st any) (off i64) (n i64)) -> bool
-    (let ((rmt ((fsbackend-range-maybe-torn be) st off n)))
-      (if (or (res/err-p rmt) (res/ok-val rmt)) t
-        (let ((rpe ((fsbackend-range-pending-erase be) st off n)))
-          (or (res/err-p rpe) (res/ok-val rpe))))))
+    (match ((fsbackend-range-maybe-torn be) st off n)
+      ((res/Err _) t)
+      ((res/Ok v)
+       (if v t
+         (match ((fsbackend-range-pending-erase be) st off n)
+           ((res/Err _) t)
+           ((res/Ok v2) v2))))))
   ;; True iff [off..off+n) is certified blank by backend D2(k).
   (def- range-blank-p ((be FsBackend) (st any) (off i64) (n i64)) -> bool
-    (let ((rb ((fsbackend-is-range-blank be) st off n)))
-      (and (not (res/err-p rb)) (res/ok-val rb))))
+    (match ((fsbackend-is-range-blank be) st off n)
+      ((res/Err _) nil)
+      ((res/Ok v) v)))
   ;; Erase block blk and flush backend, returning (values media' err) with err="" on ok.
   (def- erase-and-flush ((be FsBackend) (st any) (blk i64)) -> (values any str)
     (let ((re ((fsbackend-erase-block be) st blk)))
@@ -307,9 +311,10 @@
            (min-rc1 (fxshl eb 4)) (min-rc2 (fx+ (fxshl (fx+ 32 mrp) 2) (fxshl eb 2)))
            (min-rc (if (fx> min-rc1 min-rc2) min-rc1 min-rc2)))
       (if (fx< (len (fsbackend-name be)) 0) (sb-geometry-valid-p sb be)
-      (and (os-fs-pow2-p eb) (fx>= eb 4096) (fx= (superblock-erase-block-size sb) eb)
+      (and (os-fs-pow2-p eb) (fx>= eb 4096) (fx<= eb 2147483648) (fx= (superblock-erase-block-size sb) eb)
            (or (fx= mrp 16384) (fx= mrp 4194304)) (os-fs-pow2-p pu) (fx= (superblock-prog-unit sb) pu)
            (fx>= eb (fxshl (os-fs-slot-stride pu) 1)) (fx<= pu eb) (fx<= pu (fxshr mrp 1))
+           (fx>= us (fx* 20 eb)) (fx<= us 4503599627370495)
            (fx>= ls (fxshl eb 2)) (fx= (fxand ls ebm) 0) (fx>= rc min-rc) (fx= (fxand rc ebm) 0) (fx<= (fx+ ls rc) us)
            (fx>= (superblock-sb-seq sb) 1) (fx>= fl 0) (fx<= fl 7)
            (fx>= rh ls) (fx< rh (fx+ ls rc)) (fx= (fxand rh pum) 0)
@@ -425,26 +430,51 @@
                 (t (mk-scan 4 (if (fx= s0 n) sb0 sb1) (if (fx= s0 n) 0 1) nb0 nb1 nil)))))))))
   ;; Scan dual-mirror AOSB superblock blocks 0 and 1 and classify mount recovery row.
   (def os-fs-scan-superblocks ((be FsBackend) (st any)) -> MountScanResult (scan-superblocks-impl be st))
+  ;; Write, flush, and read-back-verify one padded AOSB slot; on non-NOR eb<=4096 also returns full block page for cache reuse.
+  (def- write-verify-sb-slot-blk ((be FsBackend) (st any) (blk-idx i64) (slot-idx i64) (padded str) (stride i64) (want-blk bool)) -> (values any bool str str)
+    (if (fx< (len padded) 0)
+      (write-verify-sb-slot-blk be st blk-idx slot-idx padded stride want-blk)
+      (let* ((eb (fsbackend-erase-block-size be))
+             (bbase (fx* blk-idx eb))
+             (rel (fx* slot-idx stride))
+             (off (fx+ bbase rel)))
+        (if (not (range-blank-p be st off stride))
+          (values st nil "ERR_IO: failed" "")
+          (let ((rw ((fsbackend-write-slice be) st off padded)))
+            (match (cdr rw)
+              ((res/Err er) (let ((e (os-fs-nonempty-err er))) (values (car rw) (not (s/starts-with e "ERR_NOT_ISSUED")) e "")))
+              ((res/Ok _)
+                (let ((rf ((fsbackend-flush be) (car rw))))
+                  (match (cdr rf)
+                    ((res/Err er) (values (car rf) t (os-fs-nonempty-err er) ""))
+                    ((res/Ok _)
+                      (let* ((st2 (car rf))
+                             (bad (or (range-bad-p be st2 off stride)
+                                      (and (fsbackend-nor-mode be)
+                                           (match ((fsbackend-is-range-blank be) st2 off stride)
+                                             ((res/Err _) t) ((res/Ok bv) bv))))))
+                        (cond
+                          (bad (values st2 t "ERR_IO: failed" ""))
+                          (want-blk
+                           (match ((fsbackend-read-slice be) st2 bbase eb)
+                             ((res/Ok pg)
+                              (if (fx= (len pg) eb)
+                                (if (string-eq-at pg rel padded) (values st2 t "" pg) (values st2 t "ERR_IO: failed" ""))
+                                (match ((fsbackend-read-slice be) st2 off stride)
+                                  ((res/Ok raw) (if (equal raw padded) (values st2 t "" "") (values st2 t "ERR_IO: failed" "")))
+                                  ((res/Err _) (values st2 t "ERR_IO: failed" "")))))
+                             ((res/Err _)
+                              (match ((fsbackend-read-slice be) st2 off stride)
+                                ((res/Ok raw) (if (equal raw padded) (values st2 t "" "") (values st2 t "ERR_IO: failed" "")))
+                                ((res/Err _) (values st2 t "ERR_IO: failed" ""))))))
+                          (t
+                           (match ((fsbackend-read-slice be) st2 off stride)
+                             ((res/Ok raw) (if (equal raw padded) (values st2 t "" "") (values st2 t "ERR_IO: failed" "")))
+                             ((res/Err _) (values st2 t "ERR_IO: failed" ""))))))))))))))))
   ;; Write, flush, and read-back-verify one padded AOSB slot; returns (values media' issued err) with err="" on ok.
   (def- write-verify-sb-slot-padded ((be FsBackend) (st any) (blk-idx i64) (slot-idx i64) (padded str) (stride i64))
       -> (values any bool str)
-    (if (fx< (len padded) 0) (write-verify-sb-slot-padded be st blk-idx slot-idx padded stride)
-      (let* ((eb (fsbackend-erase-block-size be)) (off (fx+ (fx* blk-idx eb) (fx* slot-idx stride))))
-        (if (not (range-blank-p be st off stride)) (values st nil "ERR_IO: failed")
-          (let ((rw ((fsbackend-write-slice be) st off padded)))
-            (if (res/err-p (cdr rw))
-              (let ((e (os-fs-nonempty-err (res/err-err (cdr rw))))) (values (car rw) (not (s/starts-with e "ERR_NOT_ISSUED")) e))
-              (let ((rf ((fsbackend-flush be) (car rw))))
-                (if (res/err-p (cdr rf)) (values (car rf) t (os-fs-nonempty-err (res/err-err (cdr rf))))
-                  (let* ((st2 (car rf))
-                         (bad (or (range-bad-p be st2 off stride)
-                                  (and (fsbackend-nor-mode be)
-                                       (let ((rb2 ((fsbackend-is-range-blank be) st2 off stride)))
-                                         (or (res/err-p rb2) (res/ok-val rb2))))))
-                         (r-rd (if bad (lerr "") ((fsbackend-read-slice be) st2 off stride))))
-                    (if (and (not bad) (not (res/err-p r-rd)) (equal (res/ok-val r-rd) padded))
-                      (values st2 t "")
-                      (values st2 t "ERR_IO: failed")))))))))))
+    (bind (m iss e _) (write-verify-sb-slot-blk be st blk-idx slot-idx padded stride nil) (values m iss e)))
   (def- write-verify-sb-slot ((be FsBackend) (st any) (blk-idx i64) (slot-idx i64) (raw100 str)) -> (values any bool str)
     (let* ((stride (os-fs-slot-stride (fsbackend-prog-unit be)))
            (padded (if (fx= stride 100) raw100 (cat raw100 (os-fs-fill-byte 255 (fx- stride 100))))))
@@ -530,68 +560,115 @@
                   (and (fx= (fxand (superblock-flags prev-sb) 4) 4) (not (fx= (fxand (superblock-flags sb-new) 4) 4)))))
          "ERR_INVAL: invalid")
         (t ""))))
-  ;; Fast-path normal dual-mirror append & Block 0/1 pointer-eq cache refresh for publish-aosb-cached-impl.
-  (def- aosb-write-pair ((be FsBackend) (st any) (sb-new Superblock) (eb i64) (nor bool)
-                          (i0 i64) (i1 i64) (f0 i64) (f1 i64)) -> (vec any)
-    (let* ((raw (os-fs-encode-superblock sb-new))
-           (stride (os-fs-slot-stride (fsbackend-prog-unit be)))
-           (padded (if (fx= stride 100) raw (cat raw (os-fs-fill-byte 255 (fx- stride 100))))))
-      (bind (m0 iss0 e0) (write-verify-sb-slot-padded be st 0 i0 padded stride)
-        (if (fx> (len e0) 0) (aosb-fail m0 (if iss0 2 1) e0)
-          (bind (m1 _ e1) (write-verify-sb-slot-padded be m0 1 i1 padded stride)
-            (if (fx> (len e1) 0) (aosb-fail m1 2 e1)
-              (let ((ac1 (if (or nor (fx> eb 4096)) nil
-                           (let ((r0 ((fsbackend-read-slice be) m1 0 eb)) (r1 ((fsbackend-read-slice be) m1 eb eb)))
-                             (if (or (res/err-p r0) (res/err-p r1)) nil
-                               (let ((sq (superblock-sb-seq sb-new)))
-                                 (vec (res/ok-val r0) (res/ok-val r1)
-                                      (vec nil sq i0 i0 nil raw sb-new nil (not (fx= (fxand f0 8) 0)))
-                                      (vec nil sq i1 i1 nil raw sb-new nil (not (fx= (fxand f1 8) 0))))))))))
-                (vec m1 0 "" ac1))))))))
-  ;; True iff pointer-eq AOSB scan cache ac matches live Blocks 0 & 1 without torn/pending-erase flags.
-  (def- aosb-cache-hit-p ((be FsBackend) (st any) (eb i64) (nor bool) (ac (? (vec any)))) -> bool
-    (and (not (null ac)) (not nor) (fx<= eb 4096) (not (range-bad-p be st 0 (fxshl eb 1)))
-         (let ((r0 ((fsbackend-read-slice be) st 0 eb)))
-           (and (not (res/err-p r0)) (eq (res/ok-val r0) (at ac 0))
-                (let ((r1 ((fsbackend-read-slice be) st eb eb)))
-                  (and (not (res/err-p r1)) (eq (res/ok-val r1) (at ac 1))))))))
-  ;; Resolve Block 0/1 mirror scan state using pointer-eq cache ac when hit is true, else full block scan.
-  (def- aosb-scan-blk ((be FsBackend) (st any) (spb i64) (hit bool) (ac (? (vec any))) (blk i64))
-      -> (values i64 i64 i64 i64 str (? Superblock))
-    (if (and hit (not (null ac)))
-      (let ((b (at ac (if (fx= blk 0) 2 3))))
-        (values (pack-scan-fl (at b 0) (at b 4) (at b 7) (at b 8)) (at b 1) (at b 2) (at b 3) (at b 5) (at b 6)))
-      (scan-sb-block be st blk spb)))
-  ;; Private worker for dual-mirror AOSB publication with optional Block 0/1 pointer-eq cache.
-  (def- publish-aosb-cached-impl ((be FsBackend) (st any) (sb-new Superblock) (ac (? (vec any)))) -> (vec any)
-    (cond
-      ((or (fx> (superblock-sb-seq sb-new) 4503599627370495) (fx> (superblock-durable-seq sb-new) 4503599627370495)
-           (fx> (superblock-ckpt-seq sb-new) 4503599627370495) (fx< (superblock-durable-seq sb-new) 0)
-           (fx< (superblock-ckpt-seq sb-new) 0) (fx< (superblock-key-epoch sb-new) 1) (fx> (superblock-key-epoch sb-new) 4294967295))
-       (aosb-fail st 1 "ERR_LIMIT: exceeded"))
-      ((or (not (os-fs-backend-geom-ok-p be)) (not (sb-geometry-valid-p sb-new be)))
-       (aosb-fail st 1 "ERR_INVAL: invalid"))
-      (t
-       (let* ((eb (fsbackend-erase-block-size be)) (nor (fsbackend-nor-mode be))
-              (spb (os-fs-slots-per-block eb (fsbackend-prog-unit be)))
-              (hit (aosb-cache-hit-p be st eb nor ac))
-              (exp-prev (fx- (superblock-sb-seq sb-new) 1)))
-         (bind (f0 s0 _ h0 raw0 sb0) (aosb-scan-blk be st spb hit ac 0)
-           (bind (f1 s1 _ h1 raw1 sb1) (aosb-scan-blk be st spb hit ac 1)
-             (let ((terr (aosb-check-transition sb-new exp-prev f0 s0 h0 raw0 sb0 f1 s1 h1 raw1 sb1)))
-               (if (fx> (len terr) 0) (aosb-fail st 1 terr)
-                 (let* ((i0 (fx+ h0 1)) (i1 (fx+ h1 1)) (rem0 (fx- spb i0)) (rem1 (fx- spb i1)))
-                   (if (and (fx>= rem0 2) (fx>= rem1 2))
-                     (aosb-write-pair be st sb-new eb nor i0 i1 f0 f1)
-                     (let ((use01 (or (and (fx<= rem0 1) (or (and (fx= s1 exp-prev) (fx= (fxand f1 2) 0)) (fx>= rem1 1)))
-                                      (not (or (and (fx= s0 exp-prev) (fx= (fxand f0 2) 0)) (fx>= rem0 1))))))
-                       (bind (mr stc er) (rollover-publish-aosb be st (if use01 0 1) (if use01 1 0) sb-new)
-                         (aosb-fail mr stc er)))))))))))))
+  ;; Fast-path normal dual-mirror append & Block 0/1 pointer-eq cache refresh (pins eb/pu/usable and 100B raw superblock).
+  (def- aosb-write-pair ((be FsBackend) (st any) (sb-new Superblock) (eb i64) (pu i64) (us i64) (nor bool)
+                          (i0 i64) (i1 i64) (f0 i64) (f1 i64)) -> (values any i64 str (? (vec any)))
+    (let* ((stride (os-fs-slot-stride pu))
+           (padded (os-fs-encode-superblock-padded sb-new stride))
+           (wb (and (not nor) (fx<= eb 4096))))
+      (bind (m0 iss0 e0 pg0) (write-verify-sb-slot-blk be st 0 i0 padded stride wb)
+        (if (fx> (len e0) 0) (values m0 (if iss0 2 1) e0 nil)
+          (bind (m1 _ e1 pg1) (write-verify-sb-slot-blk be m0 1 i1 padded stride wb)
+            (if (fx> (len e1) 0) (values m1 2 e1 nil)
+              (let ((ac1 (if (and wb (fx= (len pg0) eb) (fx= (len pg1) eb))
+                           (let* ((sq (superblock-sb-seq sb-new)) (raw100 (sub padded 0 100))
+                                  (t0 (not (fx= (fxand f0 8) 0))) (t1 (not (fx= (fxand f1 8) 0)))
+                                  (b0 (vec nil sq i0 i0 nil raw100 sb-new nil t0))
+                                  (b1 (if (and (fx= i0 i1) (eq t0 t1)) b0 (vec nil sq i1 i1 nil raw100 sb-new nil t1))))
+                             (vec pg0 pg1 b0 b1 eb pu us))
+                           nil)))
+                (values m1 0 "" ac1))))))))
+  ;; True iff pointer-eq AOSB scan cache ac matches live Blocks 0 & 1 and backend (eb, pu, usable) without torn/pending-erase flags.
+  (def- aosb-cache-hit-p ((be FsBackend) (st any) (eb i64) (pu i64) (us i64) (nor bool) (ac (? (vec any)))) -> bool
+    (and (not (null ac)) (fx= (len ac) 7) (fx= (at ac 4) eb) (fx= (at ac 5) pu) (fx= (at ac 6) us)
+         (not nor) (fx<= eb 4096) (not (range-bad-p be st 0 (fxshl eb 1)))
+         (match ((fsbackend-read-slice be) st 0 eb)
+           ((res/Err _) nil)
+           ((res/Ok b0)
+            (and (eq b0 (at ac 0))
+                 (match ((fsbackend-read-slice be) st eb eb)
+                   ((res/Err _) nil)
+                   ((res/Ok b1) (eq b1 (at ac 1)))))))))
+  ;; Private worker for dual-mirror AOSB publication with optional Block 0/1 pointer-eq cache (zero return vec).
+  (def- publish-aosb-cached-impl ((be FsBackend) (st any) (sb-new Superblock) (ac (? (vec any)))) -> (values any i64 str (? (vec any)))
+    (let* ((g (superblock-geom sb-new))
+           (sbs (superblock-sb-seq sb-new))
+           (dseq (superblock-durable-seq sb-new))
+           (cseq (superblock-ckpt-seq sb-new))
+           (ke (sbgeom-key-epoch g)))
+      (if (or (fx> sbs 4503599627370495) (fx> dseq 4503599627370495) (fx> cseq 4503599627370495)
+              (fx< dseq 0) (fx< cseq 0) (fx< ke 1) (fx> ke 4294967295))
+        (values st 1 "ERR_LIMIT: exceeded" nil)
+        (let* ((eb (fsbackend-erase-block-size be))
+               (pu (fsbackend-prog-unit be))
+               (us (fsbackend-usable-bytes be))
+               (nor (fsbackend-nor-mode be)))
+          (if (or (not (os-fs-pow2-p eb)) (fx< eb 4096) (fx> eb 2147483648)
+                  (not (os-fs-pow2-p pu)) (fx< pu 1) (fx> pu eb)
+                  (fx< eb (fxshl (os-fs-slot-stride pu) 1))
+                  (fx< us (fx* 20 eb)) (fx> us 4503599627370495))
+            (values st 1 "ERR_INVAL: invalid" nil)
+            (let ((spb (os-fs-slots-per-block eb pu))
+                  (exp-prev (fx- sbs 1)))
+              (cond
+                ((and (not (null ac)) (aosb-cache-hit-p be st eb pu us nor ac))
+                 (let* ((b0 (at ac 2)) (b1 (at ac 3)) (s0 (at b0 1)) (h0 (at b0 3)) (h1 (at b1 3))
+                        (prev-sb (at b0 6)) (i0 (fx+ h0 1)) (i1 (fx+ h1 1))
+                        (f0 (if (at b0 8) 8 0)) (f1 (if (at b1 8) 8 0))
+                        (ls (sbgeom-log-start g)) (rc (sbgeom-ring-cap g)) (le (fx+ ls rc))
+                        (rh (superblock-ring-head sb-new)) (rt (superblock-ring-tail sb-new))
+                        (fl (superblock-flags sb-new)) (pum (fx- pu 1))
+                        (g-eq (os-fs-sb-geom-eq-p sb-new prev-sb)))
+                   (cond
+                     ((or (fx<= sbs 0) (not (fx= (sbgeom-erase-block-size g) eb)) (not (fx= (sbgeom-prog-unit g) pu))
+                          (fx> le us) (and (not g-eq) (not (sb-geometry-valid-p sb-new be)))
+                          (fx> cseq dseq) (fx< fl 0) (fx> fl 7)
+                          (fx< rh ls) (fx>= rh le) (not (fx= (fxand rh pum) 0))
+                          (fx< rt ls) (fx>= rt le) (not (fx= (fxand rt pum) 0))
+                          (and (fx= dseq 0) (not (fx= rh rt))))
+                      (values st 1 "ERR_INVAL: invalid" nil))
+                     ((fx= exp-prev 0) (values st 1 "ERR_STATE: invalid" nil))
+                     ((or (not (fx= s0 exp-prev)) (not (fx= (at b1 1) exp-prev)))
+                      (values st 1 "ERR_CORRUPT: invalid" nil))
+                     ((or (and (not g-eq)
+                               (or (not (fx= ls (superblock-log-start prev-sb)))
+                                   (not (fx= rc (superblock-ring-cap prev-sb)))
+                                   (not (fx= (sbgeom-max-rec-payload g) (superblock-max-rec-payload prev-sb)))
+                                   (not (equal (sbgeom-store-uuid g) (superblock-store-uuid prev-sb)))
+                                   (fx< ke (superblock-key-epoch prev-sb))))
+                          (fx< dseq (superblock-durable-seq prev-sb)) (fx< cseq (superblock-ckpt-seq prev-sb))
+                          (and (fx= (fxand (superblock-flags prev-sb) 4) 4) (not (fx= (fxand fl 4) 4))))
+                      (values st 1 "ERR_INVAL: invalid" nil))
+                     ((and (fx>= (fx- spb i0) 2) (fx>= (fx- spb i1) 2))
+                      (aosb-write-pair be st sb-new eb pu us nor i0 i1 f0 f1))
+                     (t
+                      (let ((use01 (or (fx<= (fx- spb i0) 1) (not (fx>= (fx- spb i0) 1)))))
+                        (bind (mr stc er) (rollover-publish-aosb be st (if use01 0 1) (if use01 1 0) sb-new)
+                          (values mr stc er nil)))))))
+                ((not (sb-geometry-valid-p sb-new be))
+                 (values st 1 "ERR_INVAL: invalid" nil))
+                (t
+                 (bind (f0 s0 _ h0 raw0 sb0) (scan-sb-block be st 0 spb)
+                   (bind (f1 s1 _ h1 raw1 sb1) (scan-sb-block be st 1 spb)
+                     (let ((terr (aosb-check-transition sb-new exp-prev f0 s0 h0 raw0 sb0 f1 s1 h1 raw1 sb1)))
+                       (if (fx> (len terr) 0) (values st 1 terr nil)
+                         (let* ((i0 (fx+ h0 1)) (i1 (fx+ h1 1)) (rem0 (fx- spb i0)) (rem1 (fx- spb i1)))
+                           (if (and (fx>= rem0 2) (fx>= rem1 2))
+                             (aosb-write-pair be st sb-new eb pu us nor i0 i1 f0 f1)
+                             (let ((use01 (or (and (fx<= rem0 1) (or (and (fx= s1 exp-prev) (fx= (fxand f1 2) 0)) (fx>= rem1 1)))
+                                              (not (or (and (fx= s0 exp-prev) (fx= (fxand f0 2) 0)) (fx>= rem0 1))))))
+                               (bind (mr stc er) (rollover-publish-aosb be st (if use01 0 1) (if use01 1 0) sb-new)
+                                 (values mr stc er nil)))))))))))))))))
+  ;; Publish dual-mirror AOSB with optional Block 0/1 pointer-eq scan cache returning (values media status err next-cache).
+  (def os-fs-publish-aosb-fast ((be FsBackend) (st any) (sb-new Superblock) (ac (? (vec any))))
+      -> (values any i64 str (? (vec any)))
+    (publish-aosb-cached-impl be st sb-new ac))
   ;; Publish dual-mirror AOSB with optional Block 0/1 pointer-eq scan cache (returns [media status err next-cache]).
-  (def os-fs-publish-aosb-cached ((be FsBackend) (st any) (sb-new Superblock) (ac (? (vec any)))) -> (vec any) (publish-aosb-cached-impl be st sb-new ac))
+  (def os-fs-publish-aosb-cached ((be FsBackend) (st any) (sb-new Superblock) (ac (? (vec any)))) -> (vec any)
+    (bind (m s e ac1) (publish-aosb-cached-impl be st sb-new ac) (vec m s e ac1)))
   ;; Publish dual-mirror AOSB without scan cache (returns (media . (status . err))).
   (def os-fs-publish-aosb ((be FsBackend) (st any) (sb-new Superblock)) -> (pair any (pair i64 str))
-    (let ((v (publish-aosb-cached-impl be st sb-new nil))) (cons (at v 0) (cons (at v 1) (at v 2)))))
+    (bind (m s e _) (publish-aosb-cached-impl be st sb-new nil) (cons m (cons s e))))
   ;; Scan non-active log-ring erase blocks for unblank NOR blocks (nor-p=t) or RAM torn/pending-erase evidence (nor-p=nil).
   (def- any-nonactive-dirty ((be FsBackend) (st any) (sb Superblock) (blk i64) (eb i64) (le i64) (nor-p bool)) -> bool
     (let ((b-off (fx* blk eb)))
@@ -670,9 +747,11 @@
                        (let ((cid (sub fr 28 60)) (nk (at fr 60)) (blen (fx- rlen 69)))
                          (put locs cid (vec (fx+ off 65) blen nk))))
                       ((and (fx= rt 2) (fx= (fxand (at fr 6) 1) 0))
-                       (let* ((pl (sub fr 28 (fx- rlen 4))) (n (len pl))
-                              (ocnt (if (fx>= n 102) (bytes-u32-at pl 98) 0)))
-                         (car (index-commit-inlines pl 102 n ocnt off locs 0))))
+                       (let* ((pl-end (fx- rlen 4)) (n (fx- pl-end 28))
+                              (ocnt (if (fx>= n 102) (bytes-u32-at fr 126) 0)))
+                         (if (fx>= off 28)
+                           (at (sim/os-fs-sim-walk-commit-inlines fr 130 pl-end ocnt (fx- off 28) locs 0) 1)
+                           (car (index-commit-inlines (sub fr 28 pl-end) 102 n ocnt off locs 0)))))
                       (t locs)))
              (nxt0 (fx+ off rlen))
              (nxt (if (fx= nxt0 log-end) log-start nxt0)))
@@ -1705,6 +1784,10 @@
               (if (res/err-p (cdr re)) re
                 (os-fs-erase-superseded-log-blocks be (car re) ls le eb new-rh new-rt (fx+ blk 1)))))))))
 
+  ;; Return active log-ring erase-block occupancy without allocating a Superblock (delegates to os_fs_sim).
+  (def os-fs-active-occ-blks-raw ((dseq i64) (ls i64) (rc i64) (rh i64) (rt i64) (eb i64)) -> i64
+    (sim/os-fs-sim-active-occ-blks-raw dseq ls rc rh rt eb))
+
   ;; Return active log-ring erase-block occupancy (delegates to os_fs_sim).
   (def os-fs-active-occ-blks ((sb Superblock) (eb i64)) -> i64
     (sim/os-fs-sim-active-occ-blks sb eb))
@@ -1761,23 +1844,43 @@
         (and (or (null om) (entry-ctr-ok-f t id om))
              (or (null pf) (floor-ctr-ok-f t id pf))
              (oids-ctrs-ok-p (cdr oids) es fls)))))
-  ;; O(|doids|) 52-bit counter check for single-space commits using verified touched-oid list.
+  ;; Single-space 52-bit counter check helper shared by fast 1-space path and multi-space fold.
+  (def- space-ctrs-ok-one ((k i64) (v SpaceState) (psp (? SpaceState)) (dsid i64) (doids (list i64))) -> bool
+    (if (and (not (null psp)) (eq v psp)) t
+      (let ((es (spacestate-entries v)) (fls (spacestate-policy-floors v)))
+        (and (fx<= (spacestate-space-gen v) 4503599627370495) (fx<= (spacestate-snap-op-seq v) 4503599627370495)
+             (fx<= (spacestate-next-obj-id v) 4503599627370495) (fx<= (spacestate-obj-epoch v) 4503599627370495)
+             (if (and (not (null psp)) (fx= k dsid) (not (null doids)) (fx< (fx* (len doids) 2) (len es)))
+               (oids-ctrs-ok-p doids es fls)
+               (and (or (and (not (null psp)) (eq es (spacestate-entries psp))) (map-fold entry-ctr-ok-f t es))
+                    (or (and (not (null psp)) (eq fls (spacestate-policy-floors psp))) (map-fold floor-ctr-ok-f t fls))))))))
+  ;; Direct 52-bit counter check for a single modified SpaceState (zero map lookups or closures on 1-space commits).
+  (def os-fs-space-ctrs-ok-1 ((sb-seq i64) (next-seq i64) (new-nsid i64) (sp SpaceState) (psp SpaceState) (d-oid i64)) -> bool
+    (and (fx< sb-seq 4503599627370495) (fx<= (fx+ next-seq 1) 4503599627370495) (fx<= new-nsid 4503599627370495)
+         (or (eq sp psp)
+             (let ((es (spacestate-entries sp)) (fls (spacestate-policy-floors sp)))
+               (and (fx<= (spacestate-space-gen sp) 4503599627370495) (fx<= (spacestate-snap-op-seq sp) 4503599627370495)
+                    (fx<= (spacestate-next-obj-id sp) 4503599627370495) (fx<= (spacestate-obj-epoch sp) 4503599627370495)
+                    (if (fx>= d-oid 0)
+                      (let ((om (get es d-oid)) (pf (get fls d-oid)))
+                        (and (or (null om) (entry-ctr-ok-f t d-oid om)) (or (null pf) (floor-ctr-ok-f t d-oid pf))))
+                      (and (or (eq es (spacestate-entries psp)) (map-fold entry-ctr-ok-f t es))
+                           (or (eq fls (spacestate-policy-floors psp)) (map-fold floor-ctr-ok-f t fls)))))))))
+  ;; O(|doids|) 52-bit counter check for single-space commits using verified touched-oid list (zero fold on 1-space stores).
   (def os-fs-pub-counters-ok-p-delta ((sb-seq i64) (next-seq i64) (n-recs i64) (new-nsid i64)
                                       (new-spaces (map i64 SpaceState)) (prev (? (map i64 SpaceState)))
                                       (dsid i64) (doids (list i64))) -> bool
     (and (fx< sb-seq 4503599627370495) (fx<= (fx+ next-seq n-recs) 4503599627370495) (fx<= new-nsid 4503599627370495)
-         (map-fold (lambda ((a bool) (k i64) (v SpaceState)) -> bool
-                     (if (not a) nil
-                       (let ((psp (if (null prev) nil (get-or prev k nil))))
-                         (if (and (not (null psp)) (eq v psp)) t
-                           (let ((es (spacestate-entries v)) (fls (spacestate-policy-floors v)))
-                             (and (fx<= (spacestate-space-gen v) 4503599627370495) (fx<= (spacestate-snap-op-seq v) 4503599627370495)
-                                  (fx<= (spacestate-next-obj-id v) 4503599627370495) (fx<= (spacestate-obj-epoch v) 4503599627370495)
-                                  (if (and (not (null psp)) (fx= k dsid) (not (null doids)) (fx< (fx* (len doids) 2) (len es)))
-                                    (oids-ctrs-ok-p doids es fls)
-                                    (and (or (and (not (null psp)) (eq es (spacestate-entries psp))) (map-fold entry-ctr-ok-f t es))
-                                         (or (and (not (null psp)) (eq fls (spacestate-policy-floors psp))) (map-fold floor-ctr-ok-f t fls))))))))))
-                   t new-spaces)))
+         (if (and (fx= (len new-spaces) 1) (fx> dsid 0))
+           (let ((v (get-or new-spaces dsid nil)))
+             (if (not (null v))
+               (space-ctrs-ok-one dsid v (if (null prev) nil (get-or prev dsid nil)) dsid doids)
+               (map-fold (lambda ((a bool) (k i64) (sv SpaceState)) -> bool
+                           (and a (space-ctrs-ok-one k sv (if (null prev) nil (get-or prev k nil)) dsid doids)))
+                         t new-spaces)))
+           (map-fold (lambda ((a bool) (k i64) (sv SpaceState)) -> bool
+                       (and a (space-ctrs-ok-one k sv (if (null prev) nil (get-or prev k nil)) dsid doids)))
+                     t new-spaces))))
   ;; Fast 52-bit counter check skipping unchanged entries/floors via pointer identity with prev-spaces.
   (def os-fs-pub-counters-ok-p-fast ((sb-seq i64) (next-seq i64) (n-recs i64) (new-nsid i64)
                                      (new-spaces (map i64 SpaceState)) (prev (? (map i64 SpaceState)))) -> bool
