@@ -305,16 +305,11 @@ def pct(xs, q):
     return s[int(q * (len(s) - 1))]
 
 
-def run_suite(vocab_size: int, n_rounds: int = 80):
-    print(f"\n================ VOCAB V = {vocab_size:,} ================")
+def _init_vocab_engines(vocab_size: int):
     tokens, tb_arr, offs, eos, spec, eos_id, spec_id = build_bpe_vocab(vocab_size)
     V = len(tokens)
-    W64 = (V + 63) // 64
-    W32 = (V + 31) // 32
-
-    # Init AlienFSM VocabTrie
     vsz = lib.alien_fsm_vocab_size_bytes(V, len(tb_arr))
-    _vr, vmem = alloc_aligned(vsz)
+    vr, vmem = alloc_aligned(vsz)
     t0 = time.perf_counter()
     assert lib.alien_fsm_vocab_init(
         vmem.ctypes.data, vsz, V, tb_arr.ctypes.data, len(tb_arr),
@@ -322,19 +317,16 @@ def run_suite(vocab_size: int, n_rounds: int = 80):
     ) == 0
     t_v_alien = (time.perf_counter() - t0) * 1000.0
 
-    # Init xgrammar TokenizerInfo
     xg_vocab = [tb.decode("latin-1") for tb in tokens]
     t0 = time.perf_counter()
     xg_ti = xgrammar.TokenizerInfo(xg_vocab, vocab_type=xgrammar.VocabType.RAW, vocab_size=V, stop_token_ids=[eos_id])
     xg_compiler = xgrammar.GrammarCompiler(xg_ti, cache_enabled=False)
     t_v_xg = (time.perf_counter() - t0) * 1000.0
 
-    # Init llguidance LLTokenizer
     t0 = time.perf_counter()
     llg_tok = llguidance.LLTokenizer(llguidance.TokenizerWrapper(LLGWrapper(tokens, eos_id, spec_id)))
     t_v_llg = (time.perf_counter() - t0) * 1000.0
 
-    # Init outlines_core Vocabulary (only for V <= 32000 or S1/S4 to keep runtime sane)
     t0 = time.perf_counter()
     oc_map = {}
     for tid, tb in enumerate(tokens):
@@ -344,7 +336,164 @@ def run_suite(vocab_size: int, n_rounds: int = 80):
     t_v_oc = (time.perf_counter() - t0) * 1000.0
 
     print(f"Vocab Init (ms): AlienFSM={t_v_alien:.2f}  xgrammar={t_v_xg:.2f}  llguidance={t_v_llg:.2f}  outlines_core={t_v_oc:.2f}")
+    return tokens, eos_id, spec_id, vr, vmem, xg_compiler, llg_tok, oc_vocab
 
+
+def _combine_abba(r1: NativeBenchResult, r2: NativeBenchResult) -> NativeBenchResult:
+    """Combine ABBA paired runs: mean of medians/means, conservative max of p95/p99 tails."""
+    out = NativeBenchResult()
+    for fn in ("fill_p50_us", "step_p50_us", "tree64_leg_us", "tree64_mask_us", "tree128_leg_us"):
+        setattr(out, fn, 0.5 * (getattr(r1, fn) + getattr(r2, fn)))
+    for fn in ("fill_p95_us", "fill_p99_us", "step_p95_us", "step_p99_us"):
+        setattr(out, fn, max(getattr(r1, fn), getattr(r2, fn)))
+    out.cache_hits = r1.cache_hits
+    out.cache_misses = r1.cache_misses
+    out.checksum = r1.checksum
+    return out
+
+
+def _bench_native_abba(wname, mmem, vmem, gmem, W64, trace_arr, n_rounds, p64, d64, p128, d128):
+    def _run_alien():
+        r = NativeBenchResult()
+        assert lib.run_native_bench_alien(
+            mmem.ctypes.data, W64, trace_arr.ctypes.data, len(trace_arr), n_rounds,
+            p64.ctypes.data, d64.ctypes.data, p128.ctypes.data, d128.ctypes.data,
+            ctypes.byref(r),
+        ) == 0
+        return r
+
+    def _run_cpp():
+        r = NativeBenchResult()
+        assert lib.run_native_bench_cpp(
+            vmem.ctypes.data, gmem.ctypes.data, W64, trace_arr.ctypes.data, len(trace_arr), n_rounds,
+            p64.ctypes.data, d64.ctypes.data, p128.ctypes.data, d128.ctypes.data,
+            ctypes.byref(r),
+        ) == 0
+        return r
+
+    ra1, rc1, rc2, ra2 = _run_alien(), _run_cpp(), _run_cpp(), _run_alien()
+    for ra_i, rc_i in ((ra1, rc1), (ra2, rc2)):
+        assert ra_i.checksum == rc_i.checksum, f"{wname} Alien vs C++ checksum mismatch!"
+    return _combine_abba(ra1, ra2), _combine_abba(rc1, rc2)
+
+
+def _bench_python_engines(wname, kind, spec_str, vocab_size, trace, n_rounds,
+                          mmem, W64, alien_mask_py, xg_compiler, xg_bitmask,
+                          llg_tok, llg_mask_arr, oc_vocab):
+    import _alien_fsm_py
+    _alien_fsm_py.init()
+    lib.alien_fsm_matcher_reset(mmem.ctypes.data)
+    m_ptr, out_ptr = mmem.ctypes.data, alien_mask_py.ctypes.data
+    for tid in trace:
+        _alien_fsm_py.fill_bitmask(m_ptr, out_ptr, W64)
+        _alien_fsm_py.accept_token(m_ptr, tid)
+    py_alien_fill, py_alien_step = [], []
+    for _ in range(min(n_rounds, 30)):
+        _alien_fsm_py.rollback(m_ptr, len(trace))
+        for tid in trace:
+            t0 = time.perf_counter_ns()
+            _alien_fsm_py.fill_bitmask(m_ptr, out_ptr, W64)
+            t1 = time.perf_counter_ns()
+            _alien_fsm_py.accept_token(m_ptr, tid)
+            t2 = time.perf_counter_ns()
+            py_alien_fill.append((t1 - t0) / 1000.0)
+            py_alien_step.append((t2 - t0) / 1000.0)
+
+    xg_res = None
+    try:
+        t0 = time.perf_counter()
+        if kind == "json":
+            xg_cg = xg_compiler.compile_json_schema(spec_str)
+        elif kind == "regex":
+            xg_cg = xg_compiler.compile_grammar(xgrammar.Grammar.from_regex(spec_str))
+        else:
+            xg_cg = xg_compiler.compile_grammar(xgrammar.Grammar.from_ebnf(spec_str))
+        t_comp_xg = (time.perf_counter() - t0) * 1000.0
+        xg_m = xgrammar.GrammarMatcher(xg_cg)
+        xg_fill, xg_step, ok_xg = [], [], True
+        for tid in trace:
+            xg_m.fill_next_token_bitmask(xg_bitmask)
+            if not xg_m.accept_token(tid):
+                ok_xg = False
+                break
+        if ok_xg:
+            for _ in range(min(n_rounds, 30)):
+                xg_m.rollback(len(trace))
+                for tid in trace:
+                    t0 = time.perf_counter_ns()
+                    xg_m.fill_next_token_bitmask(xg_bitmask)
+                    t1 = time.perf_counter_ns()
+                    xg_m.accept_token(tid)
+                    t2 = time.perf_counter_ns()
+                    xg_fill.append((t1 - t0) / 1000.0)
+                    xg_step.append((t2 - t0) / 1000.0)
+            xg_res = (t_comp_xg, pct(xg_fill, 0.5), pct(xg_fill, 0.99), pct(xg_step, 0.5))
+    except Exception as e:
+        xg_res = f"ERR({e})"
+
+    llg_res = None
+    try:
+        t0 = time.perf_counter()
+        if kind == "json":
+            llg_g = llguidance.grammar_from("json_schema", spec_str)
+        elif kind == "regex":
+            llg_g = llguidance.grammar_from("regex", spec_str)
+        else:
+            from llguidance.gbnf_to_lark import gbnf_to_lark
+            llg_g = llguidance.grammar_from("lark", gbnf_to_lark(spec_str))
+        llg_m = llguidance.LLMatcher(llg_tok, llg_g)
+        llg_m.unsafe_compute_mask_ptr(llg_mask_arr.ctypes.data, llg_mask_arr.nbytes)
+        t_comp_llg = (time.perf_counter() - t0) * 1000.0
+        ok_llg = True
+        for tid in trace:
+            llg_m.unsafe_compute_mask_ptr(llg_mask_arr.ctypes.data, llg_mask_arr.nbytes)
+            if not llg_m.consume_token(tid):
+                ok_llg = False
+                break
+        if ok_llg:
+            llg_fill, llg_step = [], []
+            for _ in range(min(n_rounds, 30)):
+                llg_m.rollback(len(trace))
+                for tid in trace:
+                    t0 = time.perf_counter_ns()
+                    llg_m.unsafe_compute_mask_ptr(llg_mask_arr.ctypes.data, llg_mask_arr.nbytes)
+                    t1 = time.perf_counter_ns()
+                    llg_m.consume_token(tid)
+                    t2 = time.perf_counter_ns()
+                    llg_fill.append((t1 - t0) / 1000.0)
+                    llg_step.append((t2 - t0) / 1000.0)
+            llg_res = (t_comp_llg, pct(llg_fill, 0.5), pct(llg_fill, 0.99), pct(llg_step, 0.5))
+    except Exception as e:
+        llg_res = f"ERR({e})"
+
+    oc_res = "UNSUPPORTED"
+    if wname in ("S1_simple_json", "S4_regex_uuid") and vocab_size <= 32000:
+        try:
+            t0 = time.perf_counter()
+            re_s = outlines_core.json_schema.build_regex_from_schema(spec_str) if kind == "json" else spec_str
+            oc_idx = outlines_core.Index(re_s, oc_vocab)
+            t_comp_oc = (time.perf_counter() - t0) * 1000.0
+            oc_g = outlines_core.Guide(oc_idx)
+            oc_fill = []
+            for _ in range(min(n_rounds, 20)):
+                oc_g.reset()
+                for tid in trace[:-1]:
+                    t0 = time.perf_counter_ns()
+                    _toks = oc_g.get_tokens()
+                    t1 = time.perf_counter_ns()
+                    oc_g.advance(tid, return_tokens=False)
+                    oc_fill.append((t1 - t0) / 1000.0)
+            oc_res = (t_comp_oc, pct(oc_fill, 0.5), pct(oc_fill, 0.99))
+        except Exception as e:
+            oc_res = f"ERR({e})"
+    return py_alien_fill, py_alien_step, xg_res, llg_res, oc_res
+
+
+def run_suite(vocab_size: int, n_rounds: int = 80):
+    print(f"\n================ VOCAB V = {vocab_size:,} ================")
+    tokens, eos_id, spec_id, _vr, vmem, xg_compiler, llg_tok, oc_vocab = _init_vocab_engines(vocab_size)
+    V = len(tokens)
+    W64, W32 = (V + 63) // 64, (V + 31) // 32
     msz = lib.alien_fsm_matcher_size_bytes(128)
     _mr, mmem = alloc_aligned(msz)
     xg_bitmask = xgrammar.allocate_token_bitmask(1, V)
@@ -373,161 +522,11 @@ def run_suite(vocab_size: int, n_rounds: int = 80):
         assert gused == gsz
 
         assert lib.alien_fsm_matcher_init(mmem.ctypes.data, msz, vmem.ctypes.data, gmem.ctypes.data, gsz, 128) == 0
-
-        # 1. Native C-to-C: Interleaved ABBA (Alien -> C++ -> C++ -> Alien) to cancel thermal/boost drift!
-        def _run_alien():
-            r = NativeBenchResult()
-            assert lib.run_native_bench_alien(
-                mmem.ctypes.data, W64, trace_arr.ctypes.data, len(trace), n_rounds,
-                p64.ctypes.data, d64.ctypes.data, p128.ctypes.data, d128.ctypes.data,
-                ctypes.byref(r),
-            ) == 0
-            return r
-
-        def _run_cpp():
-            r = NativeBenchResult()
-            assert lib.run_native_bench_cpp(
-                vmem.ctypes.data, gmem.ctypes.data, W64, trace_arr.ctypes.data, len(trace), n_rounds,
-                p64.ctypes.data, d64.ctypes.data, p128.ctypes.data, d128.ctypes.data,
-                ctypes.byref(r),
-            ) == 0
-            return r
-
-        ra1 = _run_alien()
-        rc1 = _run_cpp()
-        rc2 = _run_cpp()
-        ra2 = _run_alien()
-        for ra_i, rc_i in ((ra1, rc1), (ra2, rc2)):
-            assert ra_i.checksum == rc_i.checksum, f"{wname} Alien vs C++ checksum mismatch!"
-
-        def _med_res(r1, r2):
-            out = NativeBenchResult()
-            for fn in ("fill_p50_us", "fill_p95_us", "fill_p99_us",
-                       "step_p50_us", "step_p95_us", "step_p99_us",
-                       "tree64_leg_us", "tree64_mask_us", "tree128_leg_us"):
-                setattr(out, fn, 0.5 * (getattr(r1, fn) + getattr(r2, fn)))
-            out.cache_hits = r1.cache_hits
-            out.cache_misses = r1.cache_misses
-            out.checksum = r1.checksum
-            return out
-
-        res_alien = _med_res(ra1, ra2)
-        res_cpp = _med_res(rc1, rc2)
-
-        # 2. AlienFSM via thin CPython METH_FASTCALL extension (apples-to-apples vs TVM-FFI & PyO3!)
-        import _alien_fsm_py
-        _alien_fsm_py.init()
-        lib.alien_fsm_matcher_reset(mmem.ctypes.data)
-        m_ptr = mmem.ctypes.data
-        out_ptr = alien_mask_py.ctypes.data
-        for tid in trace:
-            _alien_fsm_py.fill_bitmask(m_ptr, out_ptr, W64)
-            _alien_fsm_py.accept_token(m_ptr, tid)
-        py_alien_fill, py_alien_step = [], []
-        for _ in range(min(n_rounds, 30)):
-            _alien_fsm_py.rollback(m_ptr, len(trace))
-            for tid in trace:
-                t0 = time.perf_counter_ns()
-                _alien_fsm_py.fill_bitmask(m_ptr, out_ptr, W64)
-                t1 = time.perf_counter_ns()
-                _alien_fsm_py.accept_token(m_ptr, tid)
-                t2 = time.perf_counter_ns()
-                py_alien_fill.append((t1 - t0) / 1000.0)
-                py_alien_step.append((t2 - t0) / 1000.0)
-
-        # 3. xgrammar 0.2.9 (C++ / TVM-FFI)
-        xg_res = None
-        try:
-            t0 = time.perf_counter()
-            if kind == "json":
-                xg_cg = xg_compiler.compile_json_schema(spec_str)
-            elif kind == "regex":
-                xg_cg = xg_compiler.compile_grammar(xgrammar.Grammar.from_regex(spec_str))
-            else:
-                xg_cg = xg_compiler.compile_grammar(xgrammar.Grammar.from_ebnf(spec_str))
-            t_comp_xg = (time.perf_counter() - t0) * 1000.0
-            xg_m = xgrammar.GrammarMatcher(xg_cg)
-            xg_fill, xg_step = [], []
-            # Verify trace accepted
-            ok_xg = True
-            for tid in trace:
-                xg_m.fill_next_token_bitmask(xg_bitmask)
-                if not xg_m.accept_token(tid):
-                    ok_xg = False
-                    break
-            if ok_xg:
-                for _ in range(min(n_rounds, 30)):
-                    xg_m.rollback(len(trace))
-                    for tid in trace:
-                        t0 = time.perf_counter_ns()
-                        xg_m.fill_next_token_bitmask(xg_bitmask)
-                        t1 = time.perf_counter_ns()
-                        xg_m.accept_token(tid)
-                        t2 = time.perf_counter_ns()
-                        xg_fill.append((t1 - t0) / 1000.0)
-                        xg_step.append((t2 - t0) / 1000.0)
-                xg_res = (t_comp_xg, pct(xg_fill, 0.5), pct(xg_fill, 0.99), pct(xg_step, 0.5))
-        except Exception as e:
-            xg_res = f"ERR({e})"
-
-        # 4. llguidance 1.11.0 (Rust fastest unsafe_compute_mask_ptr)
-        llg_res = None
-        try:
-            t0 = time.perf_counter()
-            if kind == "json":
-                llg_g = llguidance.grammar_from("json_schema", spec_str)
-            elif kind == "regex":
-                llg_g = llguidance.grammar_from("regex", spec_str)
-            else:
-                from llguidance.gbnf_to_lark import gbnf_to_lark
-                llg_g = llguidance.grammar_from("lark", gbnf_to_lark(spec_str))
-            llg_m = llguidance.LLMatcher(llg_tok, llg_g)
-            # Warmup 1 mask to count first-compile
-            llg_m.unsafe_compute_mask_ptr(llg_mask_arr.ctypes.data, llg_mask_arr.nbytes)
-            t_comp_llg = (time.perf_counter() - t0) * 1000.0
-            ok_llg = True
-            for tid in trace:
-                llg_m.unsafe_compute_mask_ptr(llg_mask_arr.ctypes.data, llg_mask_arr.nbytes)
-                if not llg_m.consume_token(tid):
-                    ok_llg = False
-                    break
-            if ok_llg:
-                llg_fill, llg_step = [], []
-                for _ in range(min(n_rounds, 30)):
-                    llg_m.rollback(len(trace))
-                    for tid in trace:
-                        t0 = time.perf_counter_ns()
-                        llg_m.unsafe_compute_mask_ptr(llg_mask_arr.ctypes.data, llg_mask_arr.nbytes)
-                        t1 = time.perf_counter_ns()
-                        llg_m.consume_token(tid)
-                        t2 = time.perf_counter_ns()
-                        llg_fill.append((t1 - t0) / 1000.0)
-                        llg_step.append((t2 - t0) / 1000.0)
-                llg_res = (t_comp_llg, pct(llg_fill, 0.5), pct(llg_fill, 0.99), pct(llg_step, 0.5))
-        except Exception as e:
-            llg_res = f"ERR({e})"
-
-        # 5. outlines-core 0.2.14 (Rust FSM; only supports regular S1/S4, not recursive S3/S5)
-        oc_res = "UNSUPPORTED"
-        if wname in ("S1_simple_json", "S4_regex_uuid") and vocab_size <= 32000:
-            try:
-                t0 = time.perf_counter()
-                re_s = outlines_core.json_schema.build_regex_from_schema(spec_str) if kind == "json" else spec_str
-                oc_idx = outlines_core.Index(re_s, oc_vocab)
-                t_comp_oc = (time.perf_counter() - t0) * 1000.0
-                oc_g = outlines_core.Guide(oc_idx)
-                oc_fill = []
-                for _ in range(min(n_rounds, 20)):
-                    oc_g.reset()
-                    for tid in trace[:-1]:
-                        t0 = time.perf_counter_ns()
-                        _toks = oc_g.get_tokens()
-                        t1 = time.perf_counter_ns()
-                        oc_g.advance(tid, return_tokens=False)
-                        oc_fill.append((t1 - t0) / 1000.0)
-                oc_res = (t_comp_oc, pct(oc_fill, 0.5), pct(oc_fill, 0.99))
-            except Exception as e:
-                oc_res = f"ERR({e})"
+        res_alien, res_cpp = _bench_native_abba(wname, mmem, vmem, gmem, W64, trace_arr, n_rounds, p64, d64, p128, d128)
+        py_alien_fill, py_alien_step, xg_res, llg_res, oc_res = _bench_python_engines(
+            wname, kind, spec_str, vocab_size, trace, n_rounds,
+            mmem, W64, alien_mask_py, xg_compiler, xg_bitmask, llg_tok, llg_mask_arr, oc_vocab,
+        )
 
         row = {
             "vocab": vocab_size,
