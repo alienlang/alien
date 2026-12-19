@@ -1,0 +1,432 @@
+;;; Pure, opt-in heuristic-vs-checked-emitter codec verification module (`--caps none --strict-types`).
+;;; Clean-room architectural pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0):
+;;; decouples fast unproved search heuristics (i32-vec token plans) from a mechanically
+;;; Lean-4.36.0-extracted, true-O(N) affine !u8-vec checked LZ4 wire emitter and an
+;;; atomic RFC 8878 Zstandard repeat-offset sequence validator.
+(module codec_emit
+  (export ZstdSeqStep Lz4Plan
+          valid-bounds? check-lit-span check-match-meta bytes-match-at? check-seq-token
+          checked-plan-valid? lz4-plan-valid?
+          checked-emit-lz4-block checked-emit-lz4-str plan-lz4-greedy
+          zstd-resolve-dist zstd-next-r1 zstd-next-r2 zstd-next-r3 zstd-check-and-step-repeat)
+  (import result :as res)
+
+  ;; Atomic Zstd repeat-offset transition result: pos = -1 with unchanged (r1, r2, r3) on rejection.
+  (data ZstdSeqStep
+    (ZstdSeqStep (pos i64) (r1 i64) (r2 i64) (r3 i64)))
+
+  ;; Flat i32-vec token plan (lit-len, dist, match-len triples) produced by an unproved heuristic planner.
+  (data Lz4Plan
+    (Lz4Plan (plan i32-vec) (n-toks i64)))
+
+  ;; ==========================================================================
+  ;; 1. Generic Token-Plan Checker (7 Lean-extracted roots)
+  ;; ==========================================================================
+
+  ;; Verify window/match/output bounds lie strictly inside safe 30-bit / 61-bit fixnum domains.
+  (def valid-bounds? ((max-win i64) (min-match i64) (max-match i64) (max-out i64)) -> bool
+    (and (>= max-win 1)
+         (<= max-win 1073741824)
+         (>= min-match 1)
+         (<= min-match max-match)
+         (<= max-match 1073741824)
+         (>= max-out 0)
+         (<= max-out 1073741824)))
+
+  ;; Overflow-free literal span check: 0 <= pos <= n and 0 <= lit-len <= n - pos.
+  (def check-lit-span ((n i64) (pos i64) (lit-len i64)) -> bool
+    (and (>= n 0)
+         (>= pos 0)
+         (<= pos n)
+         (>= lit-len 0)
+         (<= lit-len (- n pos))))
+
+  ;; Overflow-free backreference metadata check: 1 <= dist <= min(pos, max-win), min-match <= ml <= min(max-match, n - pos).
+  (def check-match-meta ((n i64) (pos i64) (dist i64) (ml i64)
+                         (max-win i64) (min-match i64) (max-match i64)) -> bool
+    (and (>= n 0)
+         (>= pos 0)
+         (<= pos n)
+         (>= dist 1)
+         (<= dist pos)
+         (<= dist max-win)
+         (>= ml min-match)
+         (<= ml max-match)
+         (<= ml (- n pos))))
+
+  ;; Tail-recursive exact byte verifier for src[pos + k] == src[pos + k - dist] over 0 <= k < rem (RLE-safe).
+  (def bytes-match-at? ((src u8-vec) (pos i64) (dist i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      t
+      (let ((prev (- pos dist)))
+        (if (and (>= pos 0) (< pos (u8-vec-len src))
+                 (>= prev 0) (< prev (u8-vec-len src)))
+          (if (= (u8-vec-ref src pos) (u8-vec-ref src prev))
+            (bytes-match-at? src (+ pos 1) dist (- rem 1))
+            nil)
+          nil))))
+
+  ;; Validate one (lit-len, dist, ml) sequence at `pos`: returns updated position or -1 on failure.
+  (def check-seq-token ((src u8-vec) (pos i64) (lit-len i64) (dist i64) (ml i64)
+                        (max-win i64) (min-match i64) (max-match i64)) -> i64
+    (let ((n (u8-vec-len src)))
+      (if (not (check-lit-span n pos lit-len))
+        -1
+        (let ((mpos (+ pos lit-len)))
+          (if (= ml 0)
+            (if (= dist 0) mpos -1)
+            (if (and (check-match-meta n mpos dist ml max-win min-match max-match)
+                     (>= ml 0)
+                     (bytes-match-at? src mpos dist ml))
+              (+ mpos ml)
+              -1))))))
+
+  ;; Private token-plan validation loop over flat i32-vec triples (3 * n-toks slots).
+  (def- validate-plan-loop ((src u8-vec) (n i64) (plan i32-vec) (idx i64) (n-toks i64) (pos i64)
+                            (max-win i64) (min-match i64) (max-match i64) (lz4-mode bool)) -> i64
+    (requires (and (>= idx 0) (<= idx n-toks)))
+    (decreases (- n-toks idx))
+    (if (>= idx n-toks)
+      (if (= pos n) pos -1)
+      (let ((k0 (* idx 3))
+            (k1 (+ (* idx 3) 1))
+            (k2 (+ (* idx 3) 2)))
+        (if (and (>= k0 0) (< k0 (i32-vec-len plan))
+                 (>= k1 0) (< k1 (i32-vec-len plan))
+                 (>= k2 0) (< k2 (i32-vec-len plan)))
+          (let* ((ll (i32-vec-ref plan k0))
+                 (dist (i32-vec-ref plan k1))
+                 (ml (i32-vec-ref plan k2))
+                 (is-last (= (+ idx 1) n-toks)))
+            (if (or (and (not is-last) (= ll 0) (= ml 0))
+                    (and lz4-mode (not is-last) (= ml 0))
+                    (and lz4-mode is-last (or (not (= ml 0)) (not (= dist 0)))))
+              -1
+              (let ((next-pos (check-seq-token src pos ll dist ml max-win min-match max-match)))
+                (if (< next-pos 0)
+                  -1
+                  (validate-plan-loop src n plan (+ idx 1) n-toks next-pos
+                                      max-win min-match max-match lz4-mode)))))
+          -1))))
+
+  ;; Public generic plan validator enforcing exact slot count (n-toks * 3 == len(plan)) and output cap.
+  (def checked-plan-valid? ((src u8-vec) (plan i32-vec) (n-toks i64)
+                            (max-win i64) (min-match i64) (max-match i64) (max-out i64)) -> bool
+    (let ((n (u8-vec-len src))
+          (plen (i32-vec-len plan)))
+      (and (valid-bounds? max-win min-match max-match max-out)
+           (>= n-toks 0)
+           (<= n-toks (/ plen 3))
+           (= (* n-toks 3) plen)
+           (<= n max-out)
+           (= (validate-plan-loop src n plan 0 n-toks 0 max-win min-match max-match nil) n))))
+
+  ;; ==========================================================================
+  ;; 2. LZ4 Block Wire Validity & True-O(N) Affine !u8-vec Serializer (10 roots)
+  ;; ==========================================================================
+
+  ;; Validate every LZ4 block wire rule matching lib/lz4.aln (66,844,990-byte cap, >= 5 trailing lits, >= 12 last match start).
+  (def lz4-plan-valid? ((src u8-vec) (plan i32-vec) (n-toks i64)) -> bool
+    (let ((n (u8-vec-len src))
+          (plen (i32-vec-len plan)))
+      (if (not (and (<= n 66844990)
+                    (>= n-toks 1)
+                    (<= n-toks (/ plen 3))
+                    (= (* n-toks 3) plen)))
+        nil
+        (let* ((last-i (- n-toks 1))
+               (k0 (* last-i 3))
+               (k1 (+ (* last-i 3) 1))
+               (k2 (+ (* last-i 3) 2)))
+          (if (not (and (>= k0 0) (< k0 (i32-vec-len plan))
+                        (>= k1 0) (< k1 (i32-vec-len plan))
+                        (>= k2 0) (< k2 (i32-vec-len plan))))
+            nil
+            (let ((last-ll (i32-vec-ref plan k0))
+                  (last-dist (i32-vec-ref plan k1))
+                  (last-ml (i32-vec-ref plan k2)))
+              (if (not (and (= last-dist 0) (= last-ml 0)))
+                nil
+                (if (= n-toks 1)
+                  (and (= last-ll n)
+                       (= (validate-plan-loop src n plan 0 n-toks 0 65535 4 66844990 t) n))
+                  (let* ((prev-i (- n-toks 2))
+                         (pk2 (+ (* prev-i 3) 2)))
+                    (if (not (and (>= pk2 0) (< pk2 (i32-vec-len plan))))
+                      nil
+                      (let ((prev-ml (i32-vec-ref plan pk2)))
+                        (and (>= last-ll 5)
+                             (>= prev-ml 4)
+                             (<= prev-ml (- n last-ll))
+                             (>= (+ last-ll prev-ml) 12)
+                             (= (validate-plan-loop src n plan 0 n-toks 0 65535 4 66844990 t) n)))))))))))))
+
+  ;; Exact LZ4 length-extension byte count for remainder `rem = len - 15`.
+  (def- lz4-ext-bytes ((rem i64)) -> i64
+    (if (< rem 0) 0 (+ (/ rem 255) 1)))
+
+  ;; Exact LZ4 wire byte length of one sequence `(ll, ml)`.
+  (def- lz4-seq-size ((ll i64) (ml i64)) -> i64
+    (let* ((ll-ext (if (>= ll 15) (lz4-ext-bytes (- ll 15)) 0))
+           (base (+ (+ 1 ll-ext) ll)))
+      (if (= ml 0)
+        base
+        (let* ((ml-adj (- ml 4))
+               (ml-ext (if (>= ml-adj 15) (lz4-ext-bytes (- ml-adj 15)) 0)))
+          (+ (+ base 2) ml-ext)))))
+
+  ;; Exact total LZ4 wire size across `plan[idx..n-toks)` in one O(n-toks) pass.
+  (def- lz4-plan-size-loop ((plan i32-vec) (idx i64) (n-toks i64) (acc i64)) -> i64
+    (requires (and (>= idx 0) (<= idx n-toks)))
+    (decreases (- n-toks idx))
+    (if (>= idx n-toks)
+      acc
+      (let ((k0 (* idx 3))
+            (k2 (+ (* idx 3) 2)))
+        (if (and (>= k0 0) (< k0 (i32-vec-len plan))
+                 (>= k2 0) (< k2 (i32-vec-len plan)))
+          (let ((ll (i32-vec-ref plan k0))
+                (ml (i32-vec-ref plan k2)))
+            (lz4-plan-size-loop plan (+ idx 1) n-toks (+ acc (lz4-seq-size ll ml))))
+          acc))))
+
+  ;; Write LZ4 255-continuation length extension bytes in-place into affine `!u8-vec` starting at `wp`.
+  (def- lz4-write-ext ((out !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (< rem 255)
+      (if (and (>= wp 0) (< wp (u8-vec-len out)))
+        (u8-vec-set out wp rem)
+        out)
+      (if (and (>= wp 0) (< wp (u8-vec-len out)))
+        (lz4-write-ext (u8-vec-set out wp 255) (+ wp 1) (- rem 255))
+        out)))
+
+  ;; Copy `rem` literal bytes from `src[pos..pos+rem)` in-place into affine `!u8-vec` starting at `wp`.
+  (def- lz4-write-lits ((out !u8-vec) (wp i64) (src u8-vec) (pos i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      out
+      (if (and (>= pos 0) (< pos (u8-vec-len src))
+               (>= wp 0) (< wp (u8-vec-len out)))
+        (let ((b (u8-vec-ref src pos)))
+          (if (and (>= b 0) (<= b 255))
+            (lz4-write-lits (u8-vec-set out wp b) (+ wp 1) src (+ pos 1) (- rem 1))
+            out))
+        out)))
+
+  ;; Write one LZ4 wire sequence (token, lit-len ext, literals, LE16 offset, match-len ext) in-place into `!u8-vec`.
+  (def- lz4-write-seq ((out !u8-vec) (wp i64) (src u8-vec) (pos i64) (ll i64) (dist i64) (ml i64)) -> !u8-vec
+    (let* ((ll-nib (if (< ll 15) ll 15))
+           (ml-adj (if (= ml 0) 0 (- ml 4)))
+           (ml-nib (if (= ml 0) 0 (if (< ml-adj 15) ml-adj 15)))
+           (tok (+ (* ll-nib 16) ml-nib))
+           ((o1 !u8-vec) (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= tok 0) (<= tok 255))
+                           (u8-vec-set out wp tok) out))
+           (wp1 (+ wp 1))
+           (ll-ext (if (>= ll 15) (lz4-ext-bytes (- ll 15)) 0))
+           ((o2 !u8-vec) (if (>= ll 15) (lz4-write-ext o1 wp1 (- ll 15)) o1))
+           (wp2 (+ wp1 ll-ext))
+           ((o3 !u8-vec) (if (>= ll 0) (lz4-write-lits o2 wp2 src pos ll) o2))
+           (wp3 (+ wp2 ll)))
+      (if (= ml 0)
+        o3
+        (let* ((lo (mod dist 256))
+               (hi (/ dist 256))
+               ((o3a !u8-vec) (if (and (>= wp3 0) (< wp3 (u8-vec-len o3)) (>= lo 0) (<= lo 255))
+                                (u8-vec-set o3 wp3 lo) o3))
+               (wp4 (+ wp3 1))
+               ((o4 !u8-vec) (if (and (>= wp4 0) (< wp4 (u8-vec-len o3a)) (>= hi 0) (<= hi 255))
+                               (u8-vec-set o3a wp4 hi) o3a))
+               (wp5 (+ wp4 1)))
+          (if (>= ml-adj 15)
+            (lz4-write-ext o4 wp5 (- ml-adj 15))
+            o4)))))
+
+  ;; Serialize all tokens `plan[idx..n-toks)` in-place into preallocated affine `!u8-vec` in O(N) time.
+  (def- lz4-write-plan-loop ((out !u8-vec) (wp i64) (src u8-vec) (plan i32-vec)
+                             (idx i64) (n-toks i64) (pos i64)) -> !u8-vec
+    (requires (and (>= idx 0) (<= idx n-toks)))
+    (decreases (- n-toks idx))
+    (if (>= idx n-toks)
+      out
+      (let ((k0 (* idx 3))
+            (k1 (+ (* idx 3) 1))
+            (k2 (+ (* idx 3) 2)))
+        (if (and (>= k0 0) (< k0 (i32-vec-len plan))
+                 (>= k1 0) (< k1 (i32-vec-len plan))
+                 (>= k2 0) (< k2 (i32-vec-len plan)))
+          (let* ((ll (i32-vec-ref plan k0))
+                 (dist (i32-vec-ref plan k1))
+                 (ml (i32-vec-ref plan k2))
+                 ((next-out !u8-vec) (lz4-write-seq out wp src pos ll dist ml))
+                 (sz (lz4-seq-size ll ml)))
+            (lz4-write-plan-loop next-out (+ wp sz) src plan (+ idx 1) n-toks (+ (+ pos ll) ml)))
+          out))))
+
+  ;; Literal-only lossless LZ4 block fallback (`[0x00]` on empty input; empty sentinel ONLY if n > 66,844,990).
+  (def- lz4-emit-lit-only-u8 ((src u8-vec)) -> !u8-vec
+    (let* ((n (u8-vec-len src))
+           (sz (lz4-seq-size n 0)))
+      (if (and (<= n 66844990) (>= sz 1) (<= sz 67108864))
+        (lz4-write-seq (u8-vec-make sz 0) 0 src 0 n 0 0)
+        (u8-vec-make 0 0))))
+
+  ;; Extracted checked LZ4 block emitter core: validates `plan` against `src` and falls back to literal-only on any rejection.
+  (def- checked-emit-lz4-u8 ((src u8-vec) (plan i32-vec) (n-toks i64)) -> !u8-vec
+    (if (> (u8-vec-len src) 66844990)
+      (u8-vec-make 0 0)
+      (if (and (>= n-toks 1) (lz4-plan-valid? src plan n-toks))
+        (let ((sz (lz4-plan-size-loop plan 0 n-toks 0)))
+          (if (and (>= sz 1) (<= sz 67108864))
+            (lz4-write-plan-loop (u8-vec-make sz 0) 0 src plan 0 n-toks 0)
+            (lz4-emit-lit-only-u8 src)))
+        (lz4-emit-lit-only-u8 src))))
+
+  ;; ==========================================================================
+  ;; 3. Zstd RFC 8878 Repeat-Offset Sequence Contract (5 Lean-extracted roots)
+  ;; ==========================================================================
+
+  ;; Resolve RFC 8878 Section 3.1.1.5 decoded `Offset_Value` to an actual match distance (0 on nonpositive off-val).
+  (def zstd-resolve-dist ((ll i64) (off-val i64) (r1 i64) (r2 i64) (r3 i64)) -> i64
+    (if (<= off-val 0)
+      0
+      (if (> off-val 3)
+        (- off-val 3)
+        (if (= ll 0)
+          (if (= off-val 1) r2 (if (= off-val 2) r3 (- r1 1)))
+          (if (= off-val 1) r1 (if (= off-val 2) r2 r3))))))
+
+  ;; Updated repeat offset 1 per RFC 8878 Section 3.1.1.5.
+  (def zstd-next-r1 ((ll i64) (off-val i64) (r1 i64) (r2 i64) (r3 i64)) -> i64
+    (zstd-resolve-dist ll off-val r1 r2 r3))
+
+  ;; Updated repeat offset 2 per RFC 8878 Section 3.1.1.5.
+  (def zstd-next-r2 ((ll i64) (off-val i64) (r1 i64) (r2 i64)) -> i64
+    (if (and (= off-val 1) (> ll 0)) r2 r1))
+
+  ;; Updated repeat offset 3 per RFC 8878 Section 3.1.1.5.
+  (def zstd-next-r3 ((ll i64) (off-val i64) (r2 i64) (r3 i64)) -> i64
+    (if (or (and (= off-val 1) (> ll 0))
+            (and (= off-val 2) (> ll 0))
+            (and (= off-val 1) (= ll 0)))
+      r3 r2))
+
+  ;; Atomic RFC 8878 repeat-offset sequence validator & state transition enforcing blk-cap = min(win, 131072)
+  ;; and trailing-literal reservation (0 <= rem-lits <= rem-blk <= blk-cap); returns (ZstdSeqStep -1 r1 r2 r3) on failure.
+  (def zstd-check-and-step-repeat ((src u8-vec) (pos i64) (ll i64) (off-val i64) (ml i64)
+                                   (r1 i64) (r2 i64) (r3 i64) (win i64)
+                                   (rem-blk i64) (rem-lits i64)) -> ZstdSeqStep
+    (let* ((n (u8-vec-len src))
+           (blk-cap (if (< win 131072) win 131072)))
+      (if (not (and (>= win 1)
+                    (<= win 1073741824)
+                    (>= rem-blk 1)
+                    (<= rem-blk blk-cap)
+                    (>= rem-lits 0)
+                    (<= rem-lits rem-blk)
+                    (>= r1 1) (>= r2 1) (>= r3 1)
+                    (>= off-val 1)
+                    (<= off-val 1073741827)
+                    (check-lit-span n pos ll)
+                    (<= ll rem-lits)))
+        (ZstdSeqStep -1 r1 r2 r3)
+        (let* ((mpos (+ pos ll))
+               (dist (zstd-resolve-dist ll off-val r1 r2 r3)))
+          (if (and (check-match-meta n mpos dist ml win 3 blk-cap)
+                   (<= ml (- rem-blk rem-lits))
+                   (>= ml 0)
+                   (bytes-match-at? src mpos dist ml))
+            (ZstdSeqStep (+ mpos ml)
+                         (zstd-next-r1 ll off-val r1 r2 r3)
+                         (zstd-next-r2 ll off-val r1 r2)
+                         (zstd-next-r3 ll off-val r2 r3))
+            (ZstdSeqStep -1 r1 r2 r3))))))
+
+  ;; ==========================================================================
+  ;; 4. Public Checked Wrappers & Unproved Fast Greedy LZ4 Planner
+  ;; ==========================================================================
+
+  ;; Sole exported LZ4 block emitter: returns Err on > 66,844,990-byte inputs, else Ok(verified lossless LZ4 block bytes).
+  (def checked-emit-lz4-block ((src u8-vec) (plan i32-vec) (n-toks i64)) -> (res/Result u8-vec str)
+    (if (> (u8-vec-len src) 66844990)
+      (res/Err "codec_emit: input exceeds 66844990-byte LZ4 block cap")
+      (res/Ok (checked-emit-lz4-u8 src plan n-toks))))
+
+  ;; String convenience wrapper for interop with `lz4/block-decompress`.
+  (def checked-emit-lz4-str ((src str) (plan i32-vec) (n-toks i64)) -> (res/Result str str)
+    (let* ((n (len src))
+           (sv (u8-vec-copy-str (u8-vec-make n 0) 0 src)))
+      (match (checked-emit-lz4-block sv plan n-toks)
+        ((res/Err e) (res/Err e))
+        ((res/Ok wire) (res/Ok (bytes-from-tvec wire 0 (u8-vec-len wire)))))))
+
+  ;; Read little-endian 32-bit word at `src[p..p+4)` for heuristic 4-byte match hashing.
+  (def- planner-u32 ((src u8-vec) (p i64)) -> i64
+    (fxor (u8-vec-ref src p)
+          (fxor (fxshl (u8-vec-ref src (fx+ p 1)) 8)
+                (fxor (fxshl (u8-vec-ref src (fx+ p 2)) 16)
+                      (fxshl (u8-vec-ref src (fx+ p 3)) 24)))))
+
+  ;; Extend match length from `(p, q)` up to `limit` (unproved heuristic; checked emitter verifies every byte!).
+  (def- planner-ext-match ((src u8-vec) (p i64) (q i64) (limit i64) (ml i64)) -> i64
+    (if (and (fx< p limit) (fx= (u8-vec-ref src p) (u8-vec-ref src q)))
+      (planner-ext-match src (fx+ p 1) (fx+ q 1) limit (fx+ ml 1))
+      ml))
+
+  ;; Copy first `cnt` i32 elements from `src` into fresh `dst` of length `new-cap`.
+  (def- planner-copy-i32 ((dst !i32-vec) (src i32-vec) (i i64) (cnt i64)) -> !i32-vec
+    (if (fx>= i cnt) dst (planner-copy-i32 (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) cnt)))
+
+  ;; Ensure affine `!i32-vec` plan buffer has at least `need` slots, growing geometrically in O(1) amortized time.
+  (def- planner-ensure ((buf !i32-vec) (used i64) (need i64)) -> !i32-vec
+    (let ((cap (i32-vec-len buf)))
+      (if (fx<= need cap)
+        buf
+        (let ((nc (if (fx> (fx* cap 2) need) (fx* cap 2) need)))
+          (planner-copy-i32 (i32-vec-make nc 0) buf 0 used)))))
+
+  ;; Trim affine `!i32-vec` plan buffer to exact `used = 3 * n-toks` slots (satisfying `n-toks * 3 == len(plan)`).
+  (def- planner-trim ((buf i32-vec) (used i64)) -> i32-vec
+    (if (fx= (i32-vec-len buf) used)
+      buf
+      (planner-copy-i32 (i32-vec-make used 0) buf 0 used)))
+
+  ;; Unproved O(N) greedy hash-table LZ4 planner: outputs `(Lz4Plan plan n-toks)` fed into `checked-emit-lz4-block`.
+  (def- plan-lz4-loop ((src u8-vec) (n i64) (mflimit i64) (mlimit i64)
+                       (anchor i64) (p i64) (ht !i32-vec) (buf !i32-vec) (used i64)) -> Lz4Plan
+    (if (fx>= p mflimit)
+      (let* (((b0 !i32-vec) (planner-ensure buf used (fx+ used 3)))
+             ((b1 !i32-vec) (i32-vec-set b0 used (fx- n anchor)))
+             ((b2 !i32-vec) (i32-vec-set b1 (fx+ used 1) 0))
+             ((b3 !i32-vec) (i32-vec-set b2 (fx+ used 2) 0))
+             (tot (fx+ used 3)))
+        (Lz4Plan (planner-trim b3 tot) (fx/ tot 3)))
+      (let* ((w (planner-u32 src p))
+             (h (fxand (fxshr (fx* w 2654435761) 20) 4095))
+             (ref (i32-vec-ref ht h))
+             ((ht1 !i32-vec) (i32-vec-set ht h p))
+             (dist (fx- p ref)))
+        (if (and (fx>= ref 0) (fx>= dist 1) (fx<= dist 65535) (fx= (planner-u32 src ref) w))
+          (let* ((ml (planner-ext-match src (fx+ p 4) (fx+ ref 4) mlimit 4))
+                 (ll (fx- p anchor))
+                 (np (fx+ p ml))
+                 ((b0 !i32-vec) (planner-ensure buf used (fx+ used 3)))
+                 ((b1 !i32-vec) (i32-vec-set b0 used ll))
+                 ((b2 !i32-vec) (i32-vec-set b1 (fx+ used 1) dist))
+                 ((b3 !i32-vec) (i32-vec-set b2 (fx+ used 2) ml)))
+            (plan-lz4-loop src n mflimit mlimit np np ht1 b3 (fx+ used 3)))
+          (plan-lz4-loop src n mflimit mlimit anchor (fx+ p 1) ht1 buf used)))))
+
+  ;; Fast unproved greedy LZ4 planner producing a compact i32-vec plan for `checked-emit-lz4-block`.
+  (def plan-lz4-greedy ((src u8-vec)) -> Lz4Plan
+    (let ((n (u8-vec-len src)))
+      (if (fx< n 13)
+        (let* (((b0 !i32-vec) (i32-vec-make 3 0))
+               ((b1 !i32-vec) (i32-vec-set b0 0 n)))
+          (Lz4Plan b1 1))
+        (plan-lz4-loop src n (fx- n 12) (fx- n 5) 0 0 (i32-vec-make 4096 -1) (i32-vec-make 96 0) 0)))))
