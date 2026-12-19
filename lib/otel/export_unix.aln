@@ -8,6 +8,7 @@
     OTEL-UNIX-MAX-FRAME-BYTES
     otel-unix-frame-encode otel-unix-frame-decode
     otel-unix-line-encode otel-unix-line-decode
+    otel-unix-rem-ms-ceil otel-unix-classify-ack
     otel-unix-export-raw otel-unix-export-line
     otel-unix-raw-sync-provider-start otel-unix-sync-provider-start
     otel-unix-batch-processor-start)
@@ -71,20 +72,30 @@
       ((res/Err e) (res/Err e))
       ((res/Ok frame) (res/Ok (cat "OTLP1 " (oct/otel-bytes-to-hex frame) "\n")))))
 
-  ;; Decode one "OTLP1 <hex>" line back into the verified OTLP payload via otel-unix-frame-decode.
+  ;; Strip optional trailing "\n" (and optional preceding "\r") from an OTLP1 line so line-encode/decode round-trip.
+  (def- line-hex-end ((line str) (n i64)) -> i64
+    (let ((e1 (if (and (fx> n 0) (fx= (byte line (fx- n 1)) 10)) (fx- n 1) n)))
+      (if (and (fx> e1 0) (fx= (byte line (fx- e1 1)) 13)) (fx- e1 1) e1)))
+
+  ;; Decode one "OTLP1 <hex>[\r\n]" line back into the verified OTLP payload via otel-unix-frame-decode.
   (def otel-unix-line-decode ((line str) (max-bytes i64)) -> (res/Result str str)
-    (let ((n (len line)))
-      (if (or (fx< n 14) (not (string-eq-at line 0 "OTLP1 ")))
-        (res/Err "unix-line-bad-prefix")
-        (match (oct/otel-hex-to-bytes (sub line 6 n))
-          ((res/Err _) (res/Err "unix-line-bad-hex"))
-          ((res/Ok raw)
-           (match (otel-unix-frame-decode raw max-bytes)
-             ((res/Err e) (res/Err e))
-             ((res/Ok pr)
-              (if (fx= (len (cdr pr)) 0)
-                (res/Ok (car pr))
-                (res/Err "unix-frame-trailing-bytes")))))))))
+    (let* ((cap (eff-max-bytes max-bytes))
+           (end (line-hex-end line (len line)))
+           (hlen (fx- end 6))
+           (max-hex (fx* (fx+ 4 cap) 2)))
+      (cond
+        ((or (fx< end 14) (not (string-eq-at line 0 "OTLP1 "))) (res/Err "unix-line-bad-prefix"))
+        ((fx> hlen max-hex) (res/Err "unix-frame-too-large"))
+        (t
+         (match (oct/otel-hex-to-bytes (sub line 6 end))
+           ((res/Err _) (res/Err "unix-line-bad-hex"))
+           ((res/Ok raw)
+            (match (otel-unix-frame-decode raw cap)
+              ((res/Err e) (res/Err e))
+              ((res/Ok pr)
+               (if (fx= (len (cdr pr)) 0)
+                 (res/Ok (car pr))
+                 (res/Err "unix-frame-trailing-bytes"))))))))))
 
   ;; Compute overflow-safe monotonic deadline in ns for a Unix export.
   (def- unix-deadline-ns ((tmo i64)) -> i64 !io
@@ -93,14 +104,29 @@
            (max-i61 1152921504606846975))
       (if (fx> delta (fx- max-i61 now)) max-i61 (fx+ now delta))))
 
-  ;; Remaining whole milliseconds until dl (0 when expired).
+  ;; Convert remaining nanoseconds into ceiling-rounded whole milliseconds clamped to [0, 60000].
+  (def otel-unix-rem-ms-ceil ((diff-ns i64)) -> i64
+    (if (fx<= diff-ns 0)
+      0
+      (let ((m (fx/ (fx+ diff-ns 999999) 1000000)))
+        (if (fx> m 60000) 60000 m))))
+
+  ;; Classify one bounded AF_UNIX ack line against deadline expiry without discarding an already-received "OK".
+  (def otel-unix-classify-ack ((ack (? str)) (expired bool)) -> (res/Result bool str)
+    (cond
+      ((null ack) (if expired (res/Err "unix-timeout") (res/Err "unix-eof")))
+      ((equal ack "OK") (res/Ok t))
+      ((and (fx>= (len ack) 4) (string-eq-at ack 0 "ERR "))
+       (res/Err (if (fx> (len ack) 4) (sub ack 4 (len ack)) "unix-remote-error")))
+      (t (res/Err "unix-bad-ack"))))
+
+  ;; Remaining whole milliseconds until dl (ceiling-rounded so bounded I/O timeouts reach dl; 0 when expired).
   (def- rem-unix-ms ((dl i64)) -> i64 !io
-    (let ((diff (fx- dl (sys-time-ns))))
-      (if (fx<= diff 0) 0 (let ((m (fx/ diff 1000000))) (if (fx> m 0) m 1)))))
+    (otel-unix-rem-ms-ceil (fx- dl (sys-time-ns))))
 
   ;; Send one already-framed wire string over AF_UNIX SOCK_STREAM under one end-to-end deadline, always closing handle.
   (def- send-unix-wire ((sock-path str) (wire str) (timeout-ms i64)) -> (res/Result bool str) (!io !net !try)
-    (if (or (fx= (len sock-path) 0) (fx> (len sock-path) 107))
+    (if (or (fx= (len sock-path) 0) (fx> (len sock-path) 107) (fx>= (bytes-find-byte sock-path 0 0) 0))
       (res/Err "unix-invalid-socket-path")
       (let* ((tmo (eff-timeout-ms timeout-ms))
              (dl (unix-deadline-ns tmo))
@@ -118,18 +144,12 @@
                               (if (fx<= w-rem 0)
                                 (res/Err "unix-timeout")
                                 (if (not (unix-write-bounded h wire w-rem))
-                                  (res/Err "unix-write-failed")
+                                  (if (fx>= (sys-time-ns) dl) (res/Err "unix-timeout") (res/Err "unix-write-failed"))
                                   (let ((r-rem (rem-unix-ms dl)))
                                     (if (fx<= r-rem 0)
                                       (res/Err "unix-timeout")
                                       (let ((ack (unix-read-line-bounded h 1024 r-rem)))
-                                        (cond
-                                          ((null ack) (res/Err "unix-eof"))
-                                          ((fx>= (sys-time-ns) dl) (res/Err "unix-timeout"))
-                                          ((equal ack "OK") (res/Ok t))
-                                          ((and (fx>= (len ack) 4) (string-eq-at ack 0 "ERR "))
-                                           (res/Err (sub ack 4 (len ack))))
-                                          (t (res/Err "unix-bad-ack")))))))))))))
+                                        (otel-unix-classify-ack ack (fx>= (sys-time-ns) dl))))))))))))
                     (_cl (xa-try (lambda () (unix-close h)))))
                (match io-res
                  ((res/Err _) (res/Err "unix-io-error"))

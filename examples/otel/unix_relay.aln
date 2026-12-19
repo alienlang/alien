@@ -86,31 +86,33 @@
                   (serve-loop lh opts ok-cnt tot-bytes)))))))))))
 
 ;; Safely remove stale socket path ONLY if it is absent OR an existing stale AF_UNIX socket (S_IFSOCK = 0o140000).
-;; Probes with unix-connect first so a live listening socket is NEVER unlinked ("unix-relay-socket-in-use").
+;; Rejects invalid paths upfront and probes with unix-connect so an already-listening replacement socket is preserved.
 (def- safe-unlink-socket ((sp str) (probe-live bool)) -> (res/Result bool str) (!net !fs !try)
-  (let ((st-try (res/from-try (xa-try (lambda () (sys-lstat sp))))))
-    (match st-try
-      ((res/Err _) (res/Err "unix-relay-stat-failed"))
-      ((res/Ok st)
-       (if (null st)
-         (res/Ok t)
-         (let ((mode (nth 2 st)))
-           (if (not (fx= (fxand mode 61440) 49152))
-             (res/Err "unix-relay-not-a-socket")
-             (let ((in-use
-                     (if (not probe-live)
-                       nil
-                       (match (res/from-try (xa-try (lambda () (unix-connect sp))))
-                         ((res/Err _) nil)
-                         ((res/Ok ch)
-                          (if (null ch)
-                            nil
-                            (progn (xa-try (lambda () (unix-close ch))) t)))))))
-               (if in-use
-                 (res/Err "unix-relay-socket-in-use")
-                 (match (res/from-try (xa-try (lambda () (sys-unlink sp))))
-                   ((res/Ok _) (res/Ok t))
-                   ((res/Err _) (res/Err "unix-relay-unlink-failed"))))))))))))
+  (if (or (fx= (len sp) 0) (fx> (len sp) 107) (fx>= (bytes-find-byte sp 0 0) 0))
+    (res/Err "unix-relay-invalid-socket-path")
+    (let ((st-try (res/from-try (xa-try (lambda () (sys-lstat sp))))))
+      (match st-try
+        ((res/Err _) (res/Err "unix-relay-stat-failed"))
+        ((res/Ok st)
+         (if (null st)
+           (res/Ok t)
+           (let ((mode (nth 2 st)))
+             (if (not (fx= (fxand mode 61440) 49152))
+               (res/Err "unix-relay-not-a-socket")
+               (let ((in-use
+                       (if (not probe-live)
+                         nil
+                         (match (res/from-try (xa-try (lambda () (unix-connect sp))))
+                           ((res/Err _) nil)
+                           ((res/Ok ch)
+                            (if (null ch)
+                              nil
+                              (progn (xa-try (lambda () (unix-close ch))) t)))))))
+                 (if in-use
+                   (res/Err "unix-relay-socket-in-use")
+                   (match (res/from-try (xa-try (lambda () (sys-unlink sp))))
+                     ((res/Ok _) (res/Ok t))
+                     ((res/Err _) (res/Err "unix-relay-unlink-failed")))))))))))))
 
 ;; CLI entrypoint launching the standalone AF_UNIX OTLP relay daemon.
 (def xa-cli-main () -> i64 (!io !net !fs !try)
@@ -129,6 +131,6 @@
              (print (cat "OTEL_UNIX_RELAY_READY " sp))
              (let* ((st (serve-loop lh opts 0 0))
                     (_cl (xa-try (lambda () (unix-close lh))))
-                    (_rm (safe-unlink-socket sp nil)))
+                    (_rm (safe-unlink-socket sp t)))
                (print (cat "OTEL_UNIX_RELAY_DONE frames=" (str (car st)) " bytes=" (str (cdr st))))
                0))))))))
