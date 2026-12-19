@@ -360,10 +360,34 @@
        (fx= (count-sub seg "($x48 (sym-addr \"rt_pool_fut_head\") 0 0)") 1)
        (fx= (count-sub seg "($x48 (sym-addr \"rt_pool_fut_tail\") 0 0)") 1)))
 
+;; Tail-recursively expand top-level `(parse-s ...)` entries in a parsed PAL raw list.
+(def- expand-pal-raw-loop ((rest any) (acc any)) -> str
+  (if (null rest)
+    (str (reverse acc))
+    (let* ((f (car rest))
+           (s (if (and (pairp f) (eq (car f) 'parse-s))
+                (let ((n (len f)))
+                  (cond ((and (fx>= n 6) (stringp (nth 5 f))) (nth 5 f))
+                        ((and (fx>= n 2) (stringp (cadr f))) (cadr f))
+                        (t nil)))
+                nil))
+           (e (if (stringp s)
+                (let ((p (try-parse-lisp s)))
+                  (if (and (vecp p) (eq (at p 0) 'ok) (pairp (at p 1))) (car (at p 1)) f))
+                f)))
+      (expand-pal-raw-loop (cdr rest) (cons e acc)))))
+
+;; Expand any top-level `(parse-s ...)` entries in a `xa-air-rt-pal-lib-raw` S-expression list into canonical text.
+(def- expand-pal-raw-str ((raw str)) -> str
+  (let ((p (try-parse-lisp raw)))
+    (if (and (vecp p) (eq (at p 0) 'ok) (pairp (at p 1)) (pairp (car (at p 1))))
+      (expand-pal-raw-loop (car (at p 1)) nil)
+      raw)))
+
 ;; Pin compiler PAL IR (`xa-air-rt-pal-lib-raw`) per OS arm (`linux`, `apple`, `android`) in `rt_lib_stop_pool`.
 (def- run-pal-ir-pin ((fail i64)) -> i64 (!io !exec !try)
   (let* ((r (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-air-rt-pal-lib-raw") ""))
-         (ir (if (fx= (at r 0) 0) (at r 1) ""))
+         (ir (if (fx= (at r 0) 0) (expand-pal-raw-str (at r 1)) ""))
          (sp-s (string-find ir "(routine \"rt_lib_stop_pool\" " 0))
          (sp-n (if (fx>= sp-s 0) (string-find ir "(routine \"" (fx+ sp-s 10)) -1))
          (sp (if (fx>= sp-s 0) (sub ir sp-s (if (fx>= sp-n 0) sp-n (len ir))) ""))
