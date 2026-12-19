@@ -337,7 +337,7 @@
         (StepErr "gif: palette index out of range")
         (match uni-bg
           ((res/Some clr)
-           (let* ((fast-t (and (not interlace) (fx>= trans 0)))
+           (let* ((fast-t (and (not interlace) (fx>= trans 0) (fx= (u8-vec-len ptab) 1024)))
                   (eff-ptab (if fast-t (freeze-u8 (put-px (copy-canvas ptab 1024) (fxshl trans 2) clr)) ptab))
                   (eff-trans (if fast-t -1 trans))
                   (skip-init (or full-opaque (and fast-t full-tile)))
@@ -388,7 +388,7 @@
                (lit (fx+ table (fx* pn 3))))
           (cond
             ((or (not (gg/gif-rect-in-screen? (header-width h) (header-height h) left top w hh))
-                 (fx>= lit end) (and (fx= pn 0) (fx= (i64-vec-len (header-palette h)) 0)))
+                 (fx>= lit end) (and (fx= pn 0) (fx= (i64-vec-len (header-palette h)) 0) (fx< (control-trans ctl) 0)))
              (StepErr "gif: invalid image rectangle or missing palette"))
             ((not (gg/gif-lzw-min-bits-ok? (byte s lit)))
              (StepErr "gif: invalid LZW parameters"))
@@ -468,7 +468,7 @@
 
   ;; Zero-allocation full-stream framing, rectangle, palette, LZW-entropy budget, and mandatory-trailer pre-check
   ;; before allocating any canvas in gif-decode-frames-opts / gif-decode-fold (blocks <1 KiB 32-64 MiB OOM bombs).
-  (def- precheck-stream ((h Header) (p i64) (budget i64) (count i64) (lzw-bytes i64) (max-f i64)) -> (res/Result i64 str)
+  (def- precheck-stream ((h Header) (p i64) (budget i64) (count i64) (lzw-bytes i64) (max-f i64) (has-trans bool)) -> (res/Result i64 str)
     (let ((s (header-s h)) (end (header-end h)))
       (if (fx>= p end)
         (res/Err "gif: missing trailer")
@@ -489,7 +489,7 @@
                       (w (c/u16le s (fx+ p 5))) (hh (c/u16le s (fx+ p 7)))
                       (pn (gg/gif-palette-size (byte s (fx+ p 9)))) (lit (fx+ (fx+ p 10) (fx* pn 3))))
                  (if (or (not (gg/gif-rect-in-screen? (header-width h) (header-height h) left top w hh))
-                         (fx>= lit end) (and (fx= pn 0) (fx= (i64-vec-len (header-palette h)) 0)))
+                         (fx>= lit end) (and (fx= pn 0) (fx= (i64-vec-len (header-palette h)) 0) (not has-trans)))
                    (res/Err "gif: invalid image rectangle or missing palette")
                    (let* ((mb (byte s lit)) (start (fx+ lit 1))
                           (span (blocks s start end budget)) (q (car span)) (rem (cdr span)))
@@ -499,7 +499,7 @@
                        (t (let* ((pay (fx- (fx- q start) (fx- budget rem)))
                                  (cap-pay (fx+ (fxshr (fx+ (fx* (fx* w hh) 3) 1) 1) 4))
                                  (cred (if (fx< pay cap-pay) pay cap-pay)))
-                            (precheck-stream h q rem (fx+ count 1) (fx+ lzw-bytes cred) max-f)))))))))
+                            (precheck-stream h q rem (fx+ count 1) (fx+ lzw-bytes cred) max-f nil)))))))))
             ((fx= tag 33)
              (if (fx>= (fx+ p 1) end)
                (res/Err "gif: truncated extension")
@@ -508,11 +508,11 @@
                    (if (or (fx> (fx+ p 8) end) (fx<= budget 1)
                            (not (fx= (byte s start) 4)) (not (fx= (byte s (fx+ p 7)) 0)))
                      (res/Err "gif: invalid graphic control extension")
-                     (precheck-stream h (fx+ p 8) (fx- budget 2) count lzw-bytes max-f))
+                     (precheck-stream h (fx+ p 8) (fx- budget 2) count lzw-bytes max-f (not (fx= (fxand (byte s (fx+ p 3)) 1) 0))))
                    (let ((span (blocks s start end budget)))
                      (if (fx< (car span) 0)
                        (res/Err "gif: truncated or oversized extension")
-                       (precheck-stream h (car span) (cdr span) count lzw-bytes max-f)))))))
+                       (precheck-stream h (car span) (cdr span) count lzw-bytes max-f (if (fx= ext 1) nil has-trans))))))))
             (t (res/Err "gif: unknown block")))))))
 
   ;; Validates the logical screen and starts decoding with spec GIF89a lazy canvas initialization.
@@ -523,7 +523,7 @@
        (if (fx> keep 0)
          (parse-loop h (header-first h) (c/codeclimits-max-blocks lim) (make-control 0 0 -1)
                      0 -1 (res/None) (res/None) keep init fold)
-         (match (precheck-stream h (header-first h) (c/codeclimits-max-blocks lim) 0 0 (max-anim-frames h keep))
+         (match (precheck-stream h (header-first h) (c/codeclimits-max-blocks lim) 0 0 (max-anim-frames h keep) nil)
            ((res/Err e) (res/Err e))
            ((res/Ok _)
             (parse-loop h (header-first h) (c/codeclimits-max-blocks lim) (make-control 0 0 -1)
@@ -610,7 +610,7 @@
            (if (fx> keep 0)
              (parse-loop h (header-first h) (c/codeclimits-max-blocks lim) (make-control 0 0 -1)
                          0 -1 (res/None) (res/None) keep init fold)
-             (match (precheck-stream h (header-first h) (c/codeclimits-max-blocks lim) 0 0 (max-anim-frames h keep))
+             (match (precheck-stream h (header-first h) (c/codeclimits-max-blocks lim) 0 0 (max-anim-frames h keep) nil)
                ((res/Err e) (res/Err e))
                ((res/Ok _)
                 (parse-loop h (header-first h) (c/codeclimits-max-blocks lim) (make-control 0 0 -1)
