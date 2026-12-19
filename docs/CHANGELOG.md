@@ -4,6 +4,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 **Coverage:** `2026-12-02` through `2026-12-17` (`16` complete days, `5,014` first-parent commits on `main`).
 
+## Notable Landings (2026-12-18, In Progress)
+
+- **[AlienTrain-GPU](ALIEN-TRAIN-GPU-DESIGN.md) Dual-Arch A100 & H100 (`b0455f5e2d`):** Pure-Alien Transformer pre-training, 8B LoRA, and 8B GRPO engine achieving `5/5 #1` on H100 `sm_90a` (`1.006x-1.096x` vs `PyTorch 2.17 + torch.compile`, `12.5x-85.8x` faster cold start, up to `-14.44 GiB` VRAM) with `63/63` Lean 4 proofs.
+- **[AlienTouch Kit](TOUCH-KIT.md) (`3f22ec3350`, `3e22a0cc94`, `25bf2b70df`):** Opt-in batteries-included UI and app-services kit (`0 B` core bloat, `22/22` Lean 4 proofs, real iOS 26.2 + Android 15 Retina screenshots).
+- **[OpenTelemetry](ALIEN-OTEL-GUIDE.md) Benchmarks & Proofs (`dfda038817`):** `#1` vs C++ and Go on disabled (`1.79 ns`, `0 B` delta), active span (`7.27 ns`, `0 B` heap), saturated ring (`76.8 ns`), and 100%-traced HTTP (`407.2k req/s`) with `214` public Lean 4 proofs.
+- **Compiler & Verification Tracks (`02fd30d0c6`, `d0316d2adb`, `88ef8267c2`, `758ef732c2`):** Landed the open-source [Agent Skills Playbook (`skills/alien/SKILL.md`)](../skills/alien/SKILL.md) (`88ef8267c2`), proof-safe PGO design (`02fd30d0c6`), and trust-hardening cache/sidecar/mutation design (`d0316d2adb`, clean-room design inspiration credited to [anthropics/rattle](https://github.com/anthropics/rattle)), plus `-378.3 KiB` compiler `.bss` reclamation and AVX-128 / stride BCE speedups (`758ef732c2`).
+
 ## Daily Entries (Newest First)
 
 - **[2026-12-17](changelog/2026-12-17.md)** (241 commits): Alien launched three ML serving engines ([AlienServe](ALIEN-SERVE.md), [AlienEmbed](ALIEN-EMBED.md), [AlienFSM](ALIEN-FSM.md)), Wave 1 zero-cost [OpenTelemetry](ALIEN-OTEL-DESIGN.md) tracing (thanks to [@richardhp](https://github.com/richardhp) for [#5](https://github.com/alienlang/alien/issues/5)) with an 11-bit capability system, and 512-bit AVX-512 EVEX ZMM loop vectorizers across `f64`, `f32`, and `i32`. Over 160 new machine-checked Lean 4 theorems also landed across OpenTelemetry, Zstd, AlienFSM, and Media alongside a 5/5 #1 sweep on the 7-language core suite.

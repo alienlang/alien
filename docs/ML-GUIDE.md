@@ -53,6 +53,23 @@ That split produces hidden `.grad` mutation bugs, fragile graph-capture breaks, 
 
 ## Performance Engineering and Measured Benchmarks
 
+### AlienTrain-GPU: Dual-Arch H100 (`sm_90a`) & A100 (`sm_80`) Training, LoRA & GRPO
+
+Full architecture and proofs: **[`docs/ALIEN-TRAIN-GPU-DESIGN.md`](ALIEN-TRAIN-GPU-DESIGN.md)** (`63/63` Lean 4 proofs via `make verify-train`, `92/92` zero-spill kernels).
+
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-train-h100-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-train-h100-light.svg"><img src="assets/bench/ml-train-h100-light.svg" alt="AlienTrain-GPU H100 (sm_90a): 5/5 #1 Throughput vs PyTorch" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-train-a100-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-train-a100-light.svg"><img src="assets/bench/ml-train-a100-light.svg" alt="AlienTrain-GPU A100 (sm_80): Training and RL vs PyTorch" width="390"></picture>
+</p>
+
+- **NVIDIA H100 (`sm_90a`, 95.1 GiB, `5/5 #1` vs `PyTorch 2.17 + torch.compile`, [`results_h100.json`](../bench/ml/train/results_h100.json)):**
+  - `W1_1B_none` **53,971 tok/s** (**1.006x**, `60.8x` faster cold start, `-9.19 GiB` VRAM) and `W1_1B_full` **46,276 tok/s** (**1.029x**, `68.1x` faster cold start, `-5.47 GiB` VRAM)
+  - `W2_3B_full` **16,151 tok/s** (**1.067x**, `85.8x` faster cold start)
+  - `W3_8B_lora` **11,175 tok/s** (**1.096x**, `-13.76 GiB` VRAM) and `W4_8B_grpo` **9,171 tok/s** (**1.096x**, `-14.44 GiB` VRAM)
+- **NVIDIA A100 (`sm_80`, 80.0 GiB, [`results.json`](../bench/ml/train/results.json)):**
+  - `W1_1B_none` **23,134 tok/s** (`0.997x` parity, `-7.20 GiB` NVML VRAM, `59.3x` faster cold start) and `W1_1B_full` **19,602 tok/s** (**1.009x**, `62.7x` cold start)
+  - `W2_3B_full` **6,992 tok/s** (**1.037x**, `52.9x` cold start), `W3_8B_lora` **4,485 tok/s** (**1.085x**, `-14.25 GiB` VRAM), and `W4_8B_grpo` **3,576 tok/s** (**1.084x**, `-14.91 GiB` VRAM)
+
 Alien-ML's C11 CPU runtime ([`ext/ml/rt_ops.h`](../ext/ml/rt_ops.h), [`ext/ml/alien_ml_rt.c`](../ext/ml/alien_ml_rt.c)) and compiler passes (`lib/ml/{cpu_emit,bpe,flash_attn,fuse,runtime}.aln`) pair AVX-512F and AVX2/F16C microkernels with inline batched RPC, fast strided copies, vectorized fusion codegen, and byte-preserving `CONCAT2` KV-cache updates.
 
 ### Measured CPU Benchmarks (AMD EPYC Genoa AVX-512F)

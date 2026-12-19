@@ -4,6 +4,10 @@ First-class OpenTelemetry tracing, metrics, logs, and W3C context propagation bu
 
 When tracing is not enabled (the default `--no-otel`), the compiler erases every tracing form before code generation, producing a byte-for-byte identical binary with `0` extra instructions and `0` extra bytes. When `--otel` is enabled, Alien lowers scoped spans directly to AIR-L with lock-free SPSC ring buffers, wait-free ACR green-actor sidecars, strict `!trace` capability isolation, and an opt-in pure-Alien OTLP v1.3.2 SDK supporting HTTP/Protobuf, HTTP/JSON, gzip, OTLP/gRPC over HTTP/2 (`h2c` and pinned TLS 1.3), and `AF_UNIX` relays.
 
+<p align="center">
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/otel-bench-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/otel-bench-light.svg"><img src="assets/bench/otel-bench-light.svg" alt="Alien OpenTelemetry Benchmarks vs C++ and Go" width="390"></picture>
+</p>
+
 ## Architecture: Two-Layer Split
 
 Alien separates compile-time tracing primitives from the opt-in OTLP SDK so applications pay zero cost when tracing is off and pure/Wasm32 code never pulls in networking or OS dependencies.
