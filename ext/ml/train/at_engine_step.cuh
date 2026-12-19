@@ -5,6 +5,7 @@
 #include "at_arena_manifest.h"
 #include "at_flash_attn.cuh"
 #include "at_kernels.cuh"
+#include "at_fp8.cuh"
 #include "at_engine_gemm.cuh"
 
 #include <atomic>
@@ -116,6 +117,29 @@ struct AtEngine {
     at_kern::AtOptimStepState *optim_state_ptr() const {
         return persist_ptr<at_kern::AtOptimStepState>(pl.off_optim_state);
     }
+
+    /* Hopper FP8 static slab accessors (valid when cfg.use_fp8 != 0) */
+    uint8_t *w_fp8_layer(int l, uint64_t proj_off) const {
+        return slab + plan.off_w_fp8 + (uint64_t)l * mo.fp8_layer_stride + proj_off;
+    }
+    uint8_t *w_fp8_t_layer(int l, uint64_t proj_off) const {
+        return slab + plan.off_w_fp8_t + (uint64_t)l * mo.fp8_layer_stride + proj_off;
+    }
+    float *fp8_w_inv_scale(int l, int proj_idx) const {
+        return ptr_at<float>(plan.off_fp8_scales) + (uint64_t)l * 4u + (uint64_t)proj_idx;
+    }
+    float *fp8_w_amax(int l, int proj_idx) const {
+        return ptr_at<float>(plan.off_fp8_scales) + (uint64_t)cfg.num_layers * 4u + (uint64_t)l * 4u + (uint64_t)proj_idx;
+    }
+    float *fp8_scratch_amax(int slot) const {
+        return ptr_at<float>(plan.off_fp8_scales) + (uint64_t)cfg.num_layers * 8u + (uint64_t)slot;
+    }
+    float *fp8_scratch_inv_scale(int slot) const {
+        return ptr_at<float>(plan.off_fp8_scales) + (uint64_t)cfg.num_layers * 8u + 32u + (uint64_t)slot;
+    }
+    uint8_t *fp8_work_buf(int idx) const {
+        return slab + plan.off_fp8_work + (uint64_t)idx * mo.fp8_act_buf_bytes;
+    }
 };
 
 static inline void at_build_tensor_tables(AtEngine *eng) {
@@ -204,6 +228,10 @@ static inline int32_t at_verify_arena_spans(const AtEngine *eng) {
     if (!check_span(p.off_out0, p.sz_out0)) return AT_ERR_PLAN_INVALID;
     if (!check_span(p.off_out1, p.sz_out1)) return AT_ERR_PLAN_INVALID;
     if (!check_span(p.off_work, p.sz_work)) return AT_ERR_PLAN_INVALID;
+    if (!check_span(p.off_w_fp8, p.sz_w_fp8)) return AT_ERR_PLAN_INVALID;
+    if (!check_span(p.off_w_fp8_t, p.sz_w_fp8_t)) return AT_ERR_PLAN_INVALID;
+    if (!check_span(p.off_fp8_scales, p.sz_fp8_scales)) return AT_ERR_PLAN_INVALID;
+    if (!check_span(p.off_fp8_work, p.sz_fp8_work)) return AT_ERR_PLAN_INVALID;
 
     /* Check pairwise disjointness of layer_bufs[32] inside A_work */
     uint64_t prev_end = 0;
@@ -262,6 +290,50 @@ static inline int32_t at_init_rope_tables(AtEngine *eng) {
         return AT_ERR_CUDA;
     }
     return AT_OK;
+}
+
+/* Pre-quantize and transpose all 4 * L linear layer weights into W_fp8 + W_fp8_t.
+ * Called once at init/load for frozen LoRA/GRPO base weights, and once per optimizer step in Pretrain. */
+static inline void at_refresh_fp8_weights(AtEngine *eng, cudaStream_t stream) {
+    if (!eng->cfg.use_fp8) return;
+    const AtConfig &c = eng->cfg;
+    const AtModelOffsets &mo = eng->mo;
+    const int L = c.num_layers;
+    const int H = c.hidden_size;
+    const int I = c.intermediate_size;
+    const int qd = (int)mo.q_dim;
+    const int qkvd = (int)mo.qkv_dim;
+    const __nv_bfloat16 *wm = eng->w_model_bf16();
+    /* Zero all 4 * L weight amax slots in one launch */
+    at_fp8::k_fp8_zero_f32<<<1, 32, 0, stream>>>(eng->fp8_w_amax(0, 0), 4 * L);
+
+    for (int l = 0; l < L; ++l) {
+        const uint64_t l2b = mo.layers_decay_base + (uint64_t)l * mo.layer_decay_stride;
+        const __nv_bfloat16 *w_qkv  = wm + l2b + mo.layer_qkv_off;
+        const __nv_bfloat16 *w_o    = wm + l2b + mo.layer_o_off;
+        const __nv_bfloat16 *w_gu   = wm + l2b + mo.layer_gu_off;
+        const __nv_bfloat16 *w_down = wm + l2b + mo.layer_down_off;
+
+        at_fp8::launch_reduce_amax_bf16_nozero(w_qkv, eng->fp8_w_amax(l, 0), (uint64_t)qkvd * (uint64_t)H, stream);
+        at_fp8::launch_transpose_quant<0, 1>(
+            w_qkv, eng->w_fp8_layer(l, mo.fp8_qkv_off), eng->w_fp8_t_layer(l, mo.fp8_qkv_off),
+            eng->fp8_w_amax(l, 0), eng->fp8_w_inv_scale(l, 0), nullptr, qkvd, H, stream);
+
+        at_fp8::launch_reduce_amax_bf16_nozero(w_o, eng->fp8_w_amax(l, 1), (uint64_t)H * (uint64_t)qd, stream);
+        at_fp8::launch_transpose_quant<0, 1>(
+            w_o, eng->w_fp8_layer(l, mo.fp8_o_off), eng->w_fp8_t_layer(l, mo.fp8_o_off),
+            eng->fp8_w_amax(l, 1), eng->fp8_w_inv_scale(l, 1), nullptr, H, qd, stream);
+
+        at_fp8::launch_reduce_amax_bf16_nozero(w_gu, eng->fp8_w_amax(l, 2), (uint64_t)(2 * I) * (uint64_t)H, stream);
+        at_fp8::launch_transpose_quant<0, 1>(
+            w_gu, eng->w_fp8_layer(l, mo.fp8_gu_off), eng->w_fp8_t_layer(l, mo.fp8_gu_off),
+            eng->fp8_w_amax(l, 2), eng->fp8_w_inv_scale(l, 2), nullptr, 2 * I, H, stream);
+
+        at_fp8::launch_reduce_amax_bf16_nozero(w_down, eng->fp8_w_amax(l, 3), (uint64_t)H * (uint64_t)I, stream);
+        at_fp8::launch_transpose_quant<0, 1>(
+            w_down, eng->w_fp8_layer(l, mo.fp8_down_off), eng->w_fp8_t_layer(l, mo.fp8_down_off),
+            eng->fp8_w_amax(l, 3), eng->fp8_w_inv_scale(l, 3), nullptr, H, I, stream);
+    }
 }
 
 /* Forward single layer l (policy or pi_ref no-grad pass) */
@@ -336,14 +408,34 @@ static inline cublasStatus_t at_emit_layer_fwd(
     __nv_bfloat16 *u_down = lora_active ? (save_ckpt_none ? reinterpret_cast<__nv_bfloat16 *>(cb + eng->cl.off_u_down) : eng->lw_ptr<__nv_bfloat16>(AT_LW_U_DOWN)) : nullptr;
 
     cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
+    const int fp8 = c.use_fp8;
+    const int xn1_slot = (l & 1) ? at_fp8::AT_FP8_SLOT_XNORM1_1 : at_fp8::AT_FP8_SLOT_XNORM1_0;
+    const int next_xn1_slot = ((l + 1) & 1) ? at_fp8::AT_FP8_SLOT_XNORM1_1 : at_fp8::AT_FP8_SLOT_XNORM1_0;
 
     /* 1. RMSNorm 1 (skipped when fused with previous layer's residual add) */
     if (!skip_norm1) {
-        at_kern::k_rmsnorm_fwd<<<M, 256, 0, stream>>>(x_in, g1, x_norm1, inv1, nullptr, M, H, c.rms_eps, 0);
+        if (fp8) {
+            at_fp8::k_fp8_zero_f32<<<1, 32, 0, stream>>>(eng->fp8_scratch_amax(xn1_slot), 1);
+            at_fp8::k_fp8_rmsnorm_fwd_amax<<<M, 256, 0, stream>>>(
+                x_in, g1, x_norm1, inv1, eng->fp8_scratch_amax(xn1_slot), M, H, c.rms_eps);
+        } else {
+            at_kern::k_rmsnorm_fwd<<<M, 256, 0, stream>>>(x_in, g1, x_norm1, inv1, nullptr, M, H, c.rms_eps, 0);
+        }
     }
 
     /* 2. QKV base + LoRA */
-    st = eng->lt.run_rowmajor(M, qkvd, H, 0, x_norm1, H, 1, w_qkv, H, qkv, qkvd, 0, 1.0f, 0.0f, stream, do_bench);
+    if (fp8) {
+        uint8_t *fp8_a = eng->fp8_work_buf(0);
+        at_fp8::launch_quant_1d<0>(
+            x_norm1, fp8_a, eng->fp8_scratch_amax(xn1_slot), eng->fp8_scratch_inv_scale(xn1_slot),
+            eng->optim_state_ptr(), (uint64_t)M * (uint64_t)H, stream);
+        st = eng->lt.run_rowmajor_fp8_tn(
+            M, qkvd, H, 0, fp8_a, eng->fp8_scratch_inv_scale(xn1_slot),
+            eng->w_fp8_layer(l, mo.fp8_qkv_off), eng->fp8_w_inv_scale(l, 0),
+            qkv, 0, 1.0f, 0.0f, 1, stream);
+    } else {
+        st = eng->lt.run_rowmajor(M, qkvd, H, 0, x_norm1, H, 1, w_qkv, H, qkv, qkvd, 0, 1.0f, 0.0f, stream, do_bench);
+    }
     if (st != CUBLAS_STATUS_SUCCESS) return st;
     if (lora_active) {
         st = eng->lt.run_rowmajor(M, 3 * r, H, 0, x_norm1, H, 1, wl + llb + mo.lora_aqkv_off, H, u_qkv, 3 * r, 0, 1.0f, 0.0f, stream, do_bench);
@@ -371,7 +463,19 @@ static inline cublasStatus_t at_emit_layer_fwd(
     at_fa::at_fa2_launch_fwd(qkv, attn_o, fa_m, fa_logl, c.batch_size, c.seq_len, nh, nkv, Dh, (eng->use_sm90_fa3 & 1), stream);
 
     /* 6. O proj base + LoRA */
-    st = eng->lt.run_rowmajor(M, H, qd, 0, attn_o, qd, 1, w_o, qd, attn_p, H, 0, 1.0f, 0.0f, stream, do_bench);
+    if (fp8) {
+        uint8_t *fp8_a = eng->fp8_work_buf(0);
+        at_fp8::launch_reduce_amax_bf16(attn_o, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_ATTN_O), (uint64_t)M * (uint64_t)qd, stream);
+        at_fp8::launch_quant_1d<0>(
+            attn_o, fp8_a, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_ATTN_O), eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_ATTN_O),
+            eng->optim_state_ptr(), (uint64_t)M * (uint64_t)qd, stream);
+        st = eng->lt.run_rowmajor_fp8_tn(
+            M, H, qd, 0, fp8_a, eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_ATTN_O),
+            eng->w_fp8_layer(l, mo.fp8_o_off), eng->fp8_w_inv_scale(l, 1),
+            attn_p, 0, 1.0f, 0.0f, 1, stream);
+    } else {
+        st = eng->lt.run_rowmajor(M, H, qd, 0, attn_o, qd, 1, w_o, qd, attn_p, H, 0, 1.0f, 0.0f, stream, do_bench);
+    }
     if (st != CUBLAS_STATUS_SUCCESS) return st;
     if (lora_active) {
         st = eng->lt.run_rowmajor(M, r, qd, 0, attn_o, qd, 1, wl + llb + mo.lora_ao_off, qd, u_o, r, 0, 1.0f, 0.0f, stream, do_bench);
@@ -381,10 +485,27 @@ static inline cublasStatus_t at_emit_layer_fwd(
     }
 
     /* 7. Residual + RMSNorm 2 */
-    at_kern::k_add_rmsnorm_fwd<<<M, 256, 0, stream>>>(x_in, attn_p, g2, x_mid, x_norm2, inv2, M, H, c.rms_eps);
+    if (fp8) {
+        at_fp8::k_fp8_zero_f32<<<1, 32, 0, stream>>>(eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_XNORM2), 1);
+        at_fp8::k_fp8_add_rmsnorm_fwd_amax<<<M, 256, 0, stream>>>(
+            x_in, attn_p, g2, x_mid, x_norm2, inv2, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_XNORM2), M, H, c.rms_eps);
+    } else {
+        at_kern::k_add_rmsnorm_fwd<<<M, 256, 0, stream>>>(x_in, attn_p, g2, x_mid, x_norm2, inv2, M, H, c.rms_eps);
+    }
 
     /* 8. Gate/Up proj base + LoRA */
-    st = eng->lt.run_rowmajor(M, 2 * I, H, 0, x_norm2, H, 1, w_gu, H, gu, 2 * I, 0, 1.0f, 0.0f, stream, do_bench);
+    if (fp8) {
+        uint8_t *fp8_a = eng->fp8_work_buf(0);
+        at_fp8::launch_quant_1d<0>(
+            x_norm2, fp8_a, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_XNORM2), eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_XNORM2),
+            eng->optim_state_ptr(), (uint64_t)M * (uint64_t)H, stream);
+        st = eng->lt.run_rowmajor_fp8_tn(
+            M, 2 * I, H, 0, fp8_a, eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_XNORM2),
+            eng->w_fp8_layer(l, mo.fp8_gu_off), eng->fp8_w_inv_scale(l, 2),
+            gu, 0, 1.0f, 0.0f, 1, stream);
+    } else {
+        st = eng->lt.run_rowmajor(M, 2 * I, H, 0, x_norm2, H, 1, w_gu, H, gu, 2 * I, 0, 1.0f, 0.0f, stream, do_bench);
+    }
     if (st != CUBLAS_STATUS_SUCCESS) return st;
     if (lora_active) {
         st = eng->lt.run_rowmajor(M, 2 * r, H, 0, x_norm2, H, 1, wl + llb + mo.lora_agu_off, H, u_gu, 2 * r, 0, 1.0f, 0.0f, stream, do_bench);
@@ -398,12 +519,29 @@ static inline cublasStatus_t at_emit_layer_fwd(
     /* 9. SwiGLU (skip in pretrain recompute x_out==nullptr: k_swiglu_bwd fuses act_out!) */
     if (x_out != nullptr || lora_active) {
         const dim3 swiglu_grid((unsigned int)M, (unsigned int)((I / 8 + 255) / 256));
-        at_kern::k_swiglu_fwd<<<swiglu_grid, 256, 0, stream>>>(gu, act, M, I);
+        if (fp8 && x_out != nullptr) {
+            at_fp8::k_fp8_zero_f32<<<1, 32, 0, stream>>>(eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_ACT), 1);
+            at_fp8::k_fp8_swiglu_fwd_amax<<<swiglu_grid, 256, 0, stream>>>(
+                gu, act, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_ACT), M, I);
+        } else {
+            at_kern::k_swiglu_fwd<<<swiglu_grid, 256, 0, stream>>>(gu, act, M, I);
+        }
     }
 
     /* 10. Down proj base + LoRA */
     if (x_out != nullptr) {
-        st = eng->lt.run_rowmajor(M, H, I, 0, act, I, 1, w_down, I, mlp_p, H, 0, 1.0f, 0.0f, stream, do_bench);
+        if (fp8) {
+            uint8_t *fp8_a = eng->fp8_work_buf(0);
+            at_fp8::launch_quant_1d<0>(
+                act, fp8_a, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_ACT), eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_ACT),
+                eng->optim_state_ptr(), (uint64_t)M * (uint64_t)I, stream);
+            st = eng->lt.run_rowmajor_fp8_tn(
+                M, H, I, 0, fp8_a, eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_ACT),
+                eng->w_fp8_layer(l, mo.fp8_down_off), eng->fp8_w_inv_scale(l, 3),
+                mlp_p, 0, 1.0f, 0.0f, 1, stream);
+        } else {
+            st = eng->lt.run_rowmajor(M, H, I, 0, act, I, 1, w_down, I, mlp_p, H, 0, 1.0f, 0.0f, stream, do_bench);
+        }
         if (st != CUBLAS_STATUS_SUCCESS) return st;
         if (lora_active) {
             st = eng->lt.run_rowmajor(M, r, I, 0, act, I, 1, wl + llb + mo.lora_adown_off, I, u_down, r, 0, 1.0f, 0.0f, stream, do_bench);
@@ -413,7 +551,13 @@ static inline cublasStatus_t at_emit_layer_fwd(
         }
         /* 11. Residual add -> x_out (fused with next layer's RMSNorm 1 when provided) */
         if (next_g1 != nullptr) {
-            at_kern::k_add_rmsnorm_fwd<<<M, 256, 0, stream>>>(x_mid, mlp_p, next_g1, x_out, next_x_norm1, next_inv1, M, H, c.rms_eps);
+            if (fp8) {
+                at_fp8::k_fp8_zero_f32<<<1, 32, 0, stream>>>(eng->fp8_scratch_amax(next_xn1_slot), 1);
+                at_fp8::k_fp8_add_rmsnorm_fwd_amax<<<M, 256, 0, stream>>>(
+                    x_mid, mlp_p, next_g1, x_out, next_x_norm1, next_inv1, eng->fp8_scratch_amax(next_xn1_slot), M, H, c.rms_eps);
+            } else {
+                at_kern::k_add_rmsnorm_fwd<<<M, 256, 0, stream>>>(x_mid, mlp_p, next_g1, x_out, next_x_norm1, next_inv1, M, H, c.rms_eps);
+            }
         } else {
             const uint64_t mh_total = (uint64_t)M * (uint64_t)H;
             at_kern::k_add_bf16<<<((mh_total + 7ULL) / 8ULL + 255ULL) / 256ULL, 256, 0, stream>>>(x_mid, mlp_p, x_out, mh_total);
@@ -517,9 +661,30 @@ static inline cublasStatus_t at_emit_layer_bwd(
     float *rms_part         = eng->lw_ptr<float>(AT_LW_RMS_PART);
 
     const dim3 swiglu_grid((unsigned int)M, (unsigned int)((I / 8 + 255) / 256));
+    const int fp8 = c.use_fp8;
+    const int xn1_slot = (l & 1) ? at_fp8::AT_FP8_SLOT_XNORM1_1 : at_fp8::AT_FP8_SLOT_XNORM1_0;
 
     /* B1a: W_down dX (and LoRA dB_down / lora_du / d_act LoRA) - none read act */
-    st = eng->lt.run_rowmajor(M, I, H, 0, dx_buf_a, H, 0, w_down, I, d_act, I, 0, 1.0f, 0.0f, stream, do_bench);
+    if (fp8) {
+        uint8_t *fp8_a = eng->fp8_work_buf(0);
+        at_fp8::launch_reduce_amax_bf16(dx_buf_a, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_DY_DOWN), (uint64_t)M * (uint64_t)H, stream);
+        if (is_pretrain) {
+            uint8_t *fp8_b = eng->fp8_work_buf(1);
+            at_fp8::launch_transpose_quant<1, 1>(
+                dx_buf_a, fp8_a, fp8_b, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_DY_DOWN),
+                eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_DY_DOWN), eng->optim_state_ptr(), M, H, stream);
+        } else {
+            at_fp8::launch_quant_1d<1>(
+                dx_buf_a, fp8_a, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_DY_DOWN),
+                eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_DY_DOWN), eng->optim_state_ptr(), (uint64_t)M * (uint64_t)H, stream);
+        }
+        st = eng->lt.run_rowmajor_fp8_tn(
+            M, I, H, 1, fp8_a, eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_DY_DOWN),
+            eng->w_fp8_t_layer(l, mo.fp8_down_off), eng->fp8_w_inv_scale(l, 3),
+            d_act, 0, 1.0f, 0.0f, 0, stream);
+    } else {
+        st = eng->lt.run_rowmajor(M, I, H, 0, dx_buf_a, H, 0, w_down, I, d_act, I, 0, 1.0f, 0.0f, stream, do_bench);
+    }
     if (st != CUBLAS_STATUS_SUCCESS) return st;
     if (!is_pretrain) {
         st = eng->lt.run_rowmajor(H, r, M, 1, dx_buf_a, H, 0, u_down, r, grad + llb + mo.lora_bdown_off, r, 1, lscale, dw_beta, stream, do_bench);
@@ -532,11 +697,35 @@ static inline cublasStatus_t at_emit_layer_bwd(
 
     /* B2: SwiGLU backward + fused act reconstruction (eliminates separate backward k_swiglu_fwd!) */
     const int need_act_bwd = (!ckpt_full || is_pretrain) ? 1 : 0;
-    at_kern::k_swiglu_bwd<<<swiglu_grid, 256, 0, stream>>>(gu, d_act, dgu, need_act_bwd ? act : nullptr, M, I);
+    if (fp8) {
+        at_fp8::k_fp8_zero_f32<<<1, 32, 0, stream>>>(eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_DY_GU), 1);
+        if (is_pretrain) {
+            at_fp8::k_fp8_zero_f32<<<1, 32, 0, stream>>>(eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_ACT), 1);
+        }
+        at_fp8::k_fp8_swiglu_bwd_amax<<<swiglu_grid, 256, 0, stream>>>(
+            gu, d_act, dgu, need_act_bwd ? act : nullptr,
+            eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_DY_GU),
+            is_pretrain ? eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_ACT) : nullptr,
+            M, I);
+    } else {
+        at_kern::k_swiglu_bwd<<<swiglu_grid, 256, 0, stream>>>(gu, d_act, dgu, need_act_bwd ? act : nullptr, M, I);
+    }
 
     /* B1b: W_down / LoRA A_down weight gradient using act */
     if (is_pretrain) {
-        st = eng->lt.run_rowmajor(H, I, M, 1, dx_buf_a, H, 0, act, I, grad + l2b + mo.layer_down_off, I, 1, 1.0f, dw_beta, stream, do_bench);
+        if (fp8) {
+            uint8_t *fp8_b = eng->fp8_work_buf(1);
+            uint8_t *fp8_c = eng->fp8_work_buf(2);
+            at_fp8::launch_transpose_quant<0, 0>(
+                act, nullptr, fp8_c, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_ACT),
+                eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_ACT), eng->optim_state_ptr(), M, I, stream);
+            st = eng->lt.run_rowmajor_fp8_tn(
+                H, I, M, 1, fp8_b, eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_DY_DOWN),
+                fp8_c, eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_ACT),
+                grad + l2b + mo.layer_down_off, 1, 1.0f, dw_beta, 0, stream);
+        } else {
+            st = eng->lt.run_rowmajor(H, I, M, 1, dx_buf_a, H, 0, act, I, grad + l2b + mo.layer_down_off, I, 1, 1.0f, dw_beta, stream, do_bench);
+        }
         if (st != CUBLAS_STATUS_SUCCESS) return st;
     } else {
         st = eng->lt.run_rowmajor(r, I, M, 1, lora_du, r, 0, act, I, grad + llb + mo.lora_adown_off, I, 1, 1.0f, dw_beta, stream, do_bench);
@@ -544,7 +733,25 @@ static inline cublasStatus_t at_emit_layer_bwd(
     }
 
     /* B3a: W_gu dX (and LoRA dBg/dBu/lora_du/d_xnorm LoRA) - none read x_norm2 */
-    st = eng->lt.run_rowmajor(M, H, 2 * I, 0, dgu, 2 * I, 0, w_gu, H, d_xnorm, H, 0, 1.0f, 0.0f, stream, do_bench);
+    if (fp8) {
+        uint8_t *fp8_a = eng->fp8_work_buf(0);
+        if (is_pretrain) {
+            uint8_t *fp8_b = eng->fp8_work_buf(1);
+            at_fp8::launch_transpose_quant<1, 1>(
+                dgu, fp8_a, fp8_b, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_DY_GU),
+                eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_DY_GU), eng->optim_state_ptr(), M, 2 * I, stream);
+        } else {
+            at_fp8::launch_quant_1d<1>(
+                dgu, fp8_a, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_DY_GU),
+                eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_DY_GU), eng->optim_state_ptr(), (uint64_t)M * (uint64_t)(2 * I), stream);
+        }
+        st = eng->lt.run_rowmajor_fp8_tn(
+            M, H, 2 * I, 1, fp8_a, eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_DY_GU),
+            eng->w_fp8_t_layer(l, mo.fp8_gu_off), eng->fp8_w_inv_scale(l, 2),
+            d_xnorm, 0, 1.0f, 0.0f, 0, stream);
+    } else {
+        st = eng->lt.run_rowmajor(M, H, 2 * I, 0, dgu, 2 * I, 0, w_gu, H, d_xnorm, H, 0, 1.0f, 0.0f, stream, do_bench);
+    }
     if (st != CUBLAS_STATUS_SUCCESS) return st;
     if (!is_pretrain) {
         st = eng->lt.run_rowmajor(I, r, M, 1, dgu, 2 * I, 0, u_gu, 2 * r, grad + llb + mo.lora_bg_off, r, 1, lscale, dw_beta, stream, do_bench);
@@ -572,7 +779,22 @@ static inline cublasStatus_t at_emit_layer_bwd(
 
     /* B3b: W_gu / LoRA A_gu weight gradient using x_norm2 */
     if (is_pretrain) {
-        st = eng->lt.run_rowmajor(2 * I, H, M, 1, dgu, 2 * I, 0, x_norm2, H, grad + l2b + mo.layer_gu_off, H, 1, 1.0f, dw_beta, stream, do_bench);
+        if (fp8) {
+            uint8_t *fp8_b = eng->fp8_work_buf(1);
+            uint8_t *fp8_c = eng->fp8_work_buf(2);
+            if (!ckpt_full) {
+                at_fp8::launch_reduce_amax_bf16(x_norm2, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_XNORM2), (uint64_t)M * (uint64_t)H, stream);
+            }
+            at_fp8::launch_transpose_quant<0, 0>(
+                x_norm2, nullptr, fp8_c, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_XNORM2),
+                eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_XNORM2), eng->optim_state_ptr(), M, H, stream);
+            st = eng->lt.run_rowmajor_fp8_tn(
+                2 * I, H, M, 1, fp8_b, eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_DY_GU),
+                fp8_c, eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_XNORM2),
+                grad + l2b + mo.layer_gu_off, 1, 1.0f, dw_beta, 0, stream);
+        } else {
+            st = eng->lt.run_rowmajor(2 * I, H, M, 1, dgu, 2 * I, 0, x_norm2, H, grad + l2b + mo.layer_gu_off, H, 1, 1.0f, dw_beta, stream, do_bench);
+        }
         if (st != CUBLAS_STATUS_SUCCESS) return st;
     } else {
         st = eng->lt.run_rowmajor(2 * r, H, M, 1, lora_du, 2 * r, 0, x_norm2, H, grad + llb + mo.lora_agu_off, H, 1, 1.0f, dw_beta, stream, do_bench);
@@ -580,10 +802,44 @@ static inline cublasStatus_t at_emit_layer_bwd(
     }
 
     /* B5: W_o backward (incoming dx_mid in dx_buf_b) */
-    st = eng->lt.run_rowmajor(M, qd, H, 0, dx_buf_b, H, 0, w_o, qd, d_attn_o, qd, 0, 1.0f, 0.0f, stream, do_bench);
+    if (fp8) {
+        uint8_t *fp8_a = eng->fp8_work_buf(0);
+        at_fp8::launch_reduce_amax_bf16(dx_buf_b, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_DY_O), (uint64_t)M * (uint64_t)H, stream);
+        if (is_pretrain) {
+            uint8_t *fp8_b = eng->fp8_work_buf(1);
+            at_fp8::launch_transpose_quant<1, 1>(
+                dx_buf_b, fp8_a, fp8_b, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_DY_O),
+                eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_DY_O), eng->optim_state_ptr(), M, H, stream);
+        } else {
+            at_fp8::launch_quant_1d<1>(
+                dx_buf_b, fp8_a, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_DY_O),
+                eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_DY_O), eng->optim_state_ptr(), (uint64_t)M * (uint64_t)H, stream);
+        }
+        st = eng->lt.run_rowmajor_fp8_tn(
+            M, qd, H, 1, fp8_a, eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_DY_O),
+            eng->w_fp8_t_layer(l, mo.fp8_o_off), eng->fp8_w_inv_scale(l, 1),
+            d_attn_o, 0, 1.0f, 0.0f, 0, stream);
+    } else {
+        st = eng->lt.run_rowmajor(M, qd, H, 0, dx_buf_b, H, 0, w_o, qd, d_attn_o, qd, 0, 1.0f, 0.0f, stream, do_bench);
+    }
     if (st != CUBLAS_STATUS_SUCCESS) return st;
     if (is_pretrain) {
-        st = eng->lt.run_rowmajor(H, qd, M, 1, dx_buf_b, H, 0, attn_o, qd, grad + l2b + mo.layer_o_off, qd, 1, 1.0f, dw_beta, stream, do_bench);
+        if (fp8) {
+            uint8_t *fp8_b = eng->fp8_work_buf(1);
+            uint8_t *fp8_c = eng->fp8_work_buf(2);
+            if (!ckpt_full) {
+                at_fp8::launch_reduce_amax_bf16(attn_o, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_ATTN_O), (uint64_t)M * (uint64_t)qd, stream);
+            }
+            at_fp8::launch_transpose_quant<0, 0>(
+                attn_o, nullptr, fp8_c, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_ATTN_O),
+                eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_ATTN_O), eng->optim_state_ptr(), M, qd, stream);
+            st = eng->lt.run_rowmajor_fp8_tn(
+                H, qd, M, 1, fp8_b, eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_DY_O),
+                fp8_c, eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_ATTN_O),
+                grad + l2b + mo.layer_o_off, 1, 1.0f, dw_beta, 0, stream);
+        } else {
+            st = eng->lt.run_rowmajor(H, qd, M, 1, dx_buf_b, H, 0, attn_o, qd, grad + l2b + mo.layer_o_off, qd, 1, 1.0f, dw_beta, stream, do_bench);
+        }
         if (st != CUBLAS_STATUS_SUCCESS) return st;
     } else {
         st = eng->lt.run_rowmajor(H, r, M, 1, dx_buf_b, H, 0, u_o, r, grad + llb + mo.lora_bo_off, r, 1, lscale, dw_beta, stream, do_bench);
@@ -649,7 +905,26 @@ static inline cublasStatus_t at_emit_layer_bwd(
     }
 
     /* B8a: W_qkv dX (and LoRA dBq/dBk/dBv/lora_du/d_xnorm LoRA) - none read x_norm1 */
-    st = eng->lt.run_rowmajor(M, H, qkvd, 0, dqkv, qkvd, 0, w_qkv, H, d_xnorm, H, 0, 1.0f, 0.0f, stream, do_bench);
+    if (fp8) {
+        uint8_t *fp8_a = eng->fp8_work_buf(0);
+        at_fp8::launch_reduce_amax_bf16(dqkv, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_DY_QKV), (uint64_t)M * (uint64_t)qkvd, stream);
+        if (is_pretrain) {
+            uint8_t *fp8_b = eng->fp8_work_buf(1);
+            at_fp8::launch_transpose_quant<1, 1>(
+                dqkv, fp8_a, fp8_b, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_DY_QKV),
+                eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_DY_QKV), eng->optim_state_ptr(), M, qkvd, stream);
+        } else {
+            at_fp8::launch_quant_1d<1>(
+                dqkv, fp8_a, eng->fp8_scratch_amax(at_fp8::AT_FP8_SLOT_DY_QKV),
+                eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_DY_QKV), eng->optim_state_ptr(), (uint64_t)M * (uint64_t)qkvd, stream);
+        }
+        st = eng->lt.run_rowmajor_fp8_tn(
+            M, H, qkvd, 1, fp8_a, eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_DY_QKV),
+            eng->w_fp8_t_layer(l, mo.fp8_qkv_off), eng->fp8_w_inv_scale(l, 0),
+            d_xnorm, 0, 1.0f, 0.0f, 0, stream);
+    } else {
+        st = eng->lt.run_rowmajor(M, H, qkvd, 0, dqkv, qkvd, 0, w_qkv, H, d_xnorm, H, 0, 1.0f, 0.0f, stream, do_bench);
+    }
     if (st != CUBLAS_STATUS_SUCCESS) return st;
     if (!is_pretrain) {
         st = eng->lt.run_rowmajor(qd, r, M, 1, dqkv, qkvd, 0, u_qkv, 3 * r, grad + llb + mo.lora_bq_off, r, 1, lscale, dw_beta, stream, do_bench);
@@ -683,7 +958,22 @@ static inline cublasStatus_t at_emit_layer_bwd(
 
     /* B8b: W_qkv / LoRA A_qkv weight gradient using x_norm1 */
     if (is_pretrain) {
-        st = eng->lt.run_rowmajor(qkvd, H, M, 1, dqkv, qkvd, 0, x_norm1, H, grad + l2b + mo.layer_qkv_off, H, 1, 1.0f, dw_beta, stream, do_bench);
+        if (fp8) {
+            uint8_t *fp8_b = eng->fp8_work_buf(1);
+            uint8_t *fp8_c = eng->fp8_work_buf(2);
+            if (!ckpt_full) {
+                at_fp8::launch_reduce_amax_bf16(x_norm1, eng->fp8_scratch_amax(xn1_slot), (uint64_t)M * (uint64_t)H, stream);
+            }
+            at_fp8::launch_transpose_quant<0, 0>(
+                x_norm1, nullptr, fp8_c, eng->fp8_scratch_amax(xn1_slot),
+                eng->fp8_scratch_inv_scale(xn1_slot), eng->optim_state_ptr(), M, H, stream);
+            st = eng->lt.run_rowmajor_fp8_tn(
+                qkvd, H, M, 1, fp8_b, eng->fp8_scratch_inv_scale(at_fp8::AT_FP8_SLOT_DY_QKV),
+                fp8_c, eng->fp8_scratch_inv_scale(xn1_slot),
+                grad + l2b + mo.layer_qkv_off, 1, 1.0f, dw_beta, 0, stream);
+        } else {
+            st = eng->lt.run_rowmajor(qkvd, H, M, 1, dqkv, qkvd, 0, x_norm1, H, grad + l2b + mo.layer_qkv_off, H, 1, 1.0f, dw_beta, stream, do_bench);
+        }
         if (st != CUBLAS_STATUS_SUCCESS) return st;
     } else {
         st = eng->lt.run_rowmajor(3 * r, H, M, 1, lora_du, 3 * r, 0, x_norm1, H, grad + llb + mo.lora_aqkv_off, H, 1, 1.0f, dw_beta, stream, do_bench);
@@ -908,6 +1198,12 @@ static inline cudaError_t at_emit_optimizer(
         eng->adam_m_f32(), eng->adam_v_f32(),
         d_opt_sc, state, d_out, n_decay, n_train,
         c.weight_decay, c.adam_beta1, c.adam_beta2, c.adam_eps);
+
+    /* Refresh pre-quantized FP8 forward/transposed weight caches after Pretrain weight update.
+     * Frozen LoRA/GRPO base weights never change during training steps -> 0.0 ms overhead. */
+    if (c.use_fp8 && c.mode == AT_MODE_PRETRAIN) {
+        at_refresh_fp8_weights(eng, stream);
+    }
 
     return cudaMemcpyAsync(
         eng->pinned_out[out_slot], d_out, sizeof(at_kern::AtDeviceOutputSlot),

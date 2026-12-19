@@ -16,7 +16,7 @@ GENCODE_FLAGS := -gencode arch=compute_80,code=sm_80 -gencode arch=compute_90a,c
 NVCC_FLAGS := -std=c++17 -O3 $(GENCODE_FLAGS) -I$(CUDA_INC) -I. -Xcompiler -fPIC,-Wall,-Wextra
 
 HEADERS := alien_train_cuda.h at_arena_manifest.h at_flash_attn.cuh at_kernels.cuh \
-           at_engine_gemm.cuh at_engine_step.cuh at_engine_ffi.cuh
+           at_fp8.cuh at_engine_gemm.cuh at_engine_step.cuh at_engine_ffi.cuh
 
 .PHONY: all c11-check spill-gate smoke sanitize aln clean
 
