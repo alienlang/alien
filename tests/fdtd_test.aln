@@ -408,6 +408,19 @@
               (bits (ac/acoustic2d-pressure ac4)) (bits (m3/maxwell3d-ez m3a2))
               (bits (m3/maxwell3d-ez m3b2))))))
 
+;; Advance a 2D Maxwell state n single steps on 1 worker for step-by-step parity checks.
+(def- step-n-1c ((st m2/Maxwell2D) (srcs (vec m2/FdtdSource)) (n i64)) -> m2/Maxwell2D
+  (if (fx<= n 0) st (step-n-1c (ok (m2/maxwell2d-step st srcs 1)) srcs (fx- n 1))))
+
+;; Verify bit-exact 1c == 2c == 3c == 4c == step-by-step Hy parity for a 2D Maxwell configuration.
+(def- assert-hy-parity ((st m2/Maxwell2D) (steps i64) (srcs (vec m2/FdtdSource)) (msg str)) -> bool
+  (let ((b1 (bits (m2/maxwell2d-hy (ok (m2/maxwell2d-run st steps srcs 1)))))
+        (b2 (bits (m2/maxwell2d-hy (ok (m2/maxwell2d-run st steps srcs 2)))))
+        (b3 (bits (m2/maxwell2d-hy (ok (m2/maxwell2d-run st steps srcs 3)))))
+        (b4 (bits (m2/maxwell2d-hy (ok (m2/maxwell2d-run st steps srcs 4)))))
+        (bs (bits (m2/maxwell2d-hy (step-n-1c st srcs steps)))))
+    (require (and (equal b1 b2) (equal b1 b3) (equal b1 b4) (equal b1 bs)) msg)))
+
 ;; Regression for R81 state-validity invariants: extreme-scale dimensionless CPML,
 ;; time/step-count bounds in *-run, and CPML psi overflow rejection.
 (def- oracle-scale-state-invariants () -> str
@@ -426,10 +439,23 @@
          (m2-psi0 (ok (m2/maxwell2d-init 8 8 1.0e-10 1.0e-10 5.0e-11 1.0 'cpml 'cpml 2 (r/None) (r/None) lim)))
          (m2-psi1 (ok (m2/maxwell2d-set-fields m2-psi0 (f64-vec-set (f64-vec-make 64 0.0) 9 1.0e96) z64 z64)))
          (ac-psi0 (ok (ac/acoustic2d-init-uniform 8 8 1.0e-10 1.0e-10 5.0e-11 1.0 1.0 'cpml 'cpml 2 lim)))
-         (ac-psi1 (ok (ac/acoustic2d-set-fields ac-psi0 (f64-vec-set (f64-vec-make 64 0.0) 9 1.0e96) z64 z64))))
+         (ac-psi1 (ok (ac/acoustic2d-set-fields ac-psi0 (f64-vec-set (f64-vec-make 64 0.0) 9 1.0e96) z64 z64)))
+         ;; Regression: wavefront, strip tau=1, and periodic-y Hy end-bound bit parity on -0.0 Hy across 1c..4c & step.
+         (nw0 (ok (m2/maxwell2d-init 33 97 1.0 1.0 0.5 1.0 'cpml 'cpml 9 (r/None) (r/None) lim)))
+         (nw1 (ok (m2/maxwell2d-set-fields nw0 (f64-vec-make 3201 0.0) (f64-vec-make 3201 0.0) (f64-vec-make 3201 -0.0))))
+         (nw-src (vec (ok (m2/fdtd-source-point 16 50 'soft 'ricker 1.0 0.0 0.2))))
+         (pw0 (ok (m2/maxwell2d-init 7 33 1.0 1.0 0.5 1.0 'pec 'periodic 0 (r/None) (r/None) lim)))
+         (pw1 (ok (m2/maxwell2d-set-fields pw0 (f64-vec-make 231 0.0) (f64-vec-make 231 0.0) (f64-vec-make 231 -0.0))))
+         (pw-src (vec (ok (m2/fdtd-source-point 3 16 'soft 'ricker 1.0 0.0 0.2)))))
     (require (and (m2/maxwell2d-valid? m2-hi) (m2/maxwell2d-valid? m2-lo) (ac/acoustic2d-valid? ac-hi)
                   (m2/maxwell2d-valid? m2-hi1) (ac/acoustic2d-valid? ac-hi1)
-                  (equal (bits (m2/maxwell2d-ez m2-hi1)) (bits (m2/maxwell2d-ez m2-hi4))))
+                  (equal (bits (m2/maxwell2d-ez m2-hi1)) (bits (m2/maxwell2d-ez m2-hi4)))
+                  (equal (bits (m2/maxwell2d-hy (ok (m2/maxwell2d-step nw1 nw-src 1))))
+                         (bits (m2/maxwell2d-hy (ok (m2/maxwell2d-step nw1 nw-src 2)))))
+                  (assert-hy-parity nw1 2 nw-src "33x97 CPML 2-step Hy parity failed")
+                  (assert-hy-parity nw1 1 nw-src "33x97 CPML 1-step Hy parity failed")
+                  (assert-hy-parity pw1 4 pw-src "7x33 periodic-y 4-step Hy parity failed")
+                  (assert-hy-parity pw1 1 pw-src "7x33 periodic-y 1-step Hy parity failed"))
       "R81 extreme-scale dimensionless CPML validity or parity failed")
     (require (and (r/err-p (m2/maxwell2d-run m2-tovf 2 (vec) 1))
                   (r/err-p (m3/maxwell3d-run m3-tovf 2 (vec) 1))
