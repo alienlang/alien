@@ -680,7 +680,7 @@
         (xav-a64-csp-pro-bridge-dump "xfn_pro_p1" 'ok))
       (list "a64-csp-pos-shared-pro-bridge-depth4" nil
         (xav-a64-csp-pro-bridge-dump "xfn_pro_p2" 'depth4)))
-      (xav-a64-pos-tag0-pro-cases-b))))
+      (append (xav-a64-otel-pos-cases) (xav-a64-pos-tag0-pro-cases-b)))))
 
 ;; Build an AIR-backed 2-function `-v2` indirect `blr` closure dump (`static-p` selects `xclo_lam_t_9901 + 4` vs
 ;; `rt_alloc_clo` of `xfn_t0_g`) passing a raw 8-aligned code/data label (`xfn_t0_g` or `xba_dfk_0`) to `blr 16` while
@@ -826,7 +826,7 @@
         (xav-a64-tag0-oc-dump t c-tc 6
           '((lbl "xfn_t0_g") (ldr-x 1 28 512) (and-bm 2 1 0 2) (cbnz 2 ".Ls") (movz 5 7 0) (str-x 5 1 0) (lbl ".Ls") (movz 0 7 0) (ret)))
         "forbidden static code/data label address passed in tc to xfn_t0_g (stores through parameter)"))
-      (xav-a64-neg-tag0-pro-cases-b))))
+      (append (xav-a64-otel-neg-cases) (xav-a64-neg-tag0-pro-cases-b)))))
 
 ;; Negative AArch64 forgery fixtures (part 2) pinning `[x28 + 216]` mv-count provenance preservation, self-fallthrough
 ;; conditional branch soundness, opcode/depth live guards, indirect `blr`/`sclo` raw labels, and shared prologue bridges.
@@ -2597,3 +2597,195 @@
                  (list "xfn_t0_g" 0 32 t g nil
                    (list 'ev 1 '(csp-v1 0 -1 (imap (fn xfn_t0_g) (0 0 main 0 13) (0 1 main 13 18))
                                   (def ("v1" ((main 12 0)) "x0")) (use) (calls (12 (air 0 0 main) 1))) t2)))))))))
+
+;; Helper building an x86-64 OTel 64-byte catch-handler dump with `pre-insts` injected before the handler unwind bracket.
+(def- xav-pol-otel-hdl-dump ((fn str) (pre-insts list) (extra-fns list)) -> list
+  (list 'xa-air-mir-dump "neg" nil nil
+    (cons
+      (list fn 3 96 t
+        (append
+          (list (list 0 fn) '(18 5) '(1 5 4) '(20 3) '(18 3) '(18 14) '(18 15)
+            '(70 10 208) '(10 10 0) '(5 "e" ".Loce") '(14 11 10 64) '(70 0 0) '(11 0 63392)
+            '(22 11 0) '(5 "ae" ".Locd") '(7 ".Locp") '(0 ".Loce") '(70 11 0) '(11 11 8736)
+            '(0 ".Locp") '(70 0 77352) '(3 11 -32 0) '(70 0 77368) '(3 11 -24 0)
+            '(3 11 0 10) '(3 11 8 5) '(3 11 16 4) '(15 0 ".Loch") '(3 11 24 0) '(71 208 11)
+            '(9 "rt_otel_span_enter")
+            '(70 11 208) '(2 10 11 0) '(71 208 10) '(4 0 8) '(7 ".Locx")
+            '(0 ".Loch") '(2 3 5 -16) '(2 14 5 -24) '(2 15 5 -32))
+          (append pre-insts
+            '((18 0) (18 1) (18 2) (18 8) (70 7 0) (1 6 9)
+              (9 "rt_otel_catch_unwind") (19 8) (19 2) (19 1) (19 0) (163 10 10) (150 224 0)
+              (0 ".Locx") (2 3 5 -16) (2 14 5 -24) (2 15 5 -32) (1 4 5) (19 5) (21)
+              (0 ".Locd") (9 "rt_err_catch_depth") (75)))))
+      extra-fns)))
+
+;; Negative x86-64 OTel catch-handler and catch-record security controls (called from `xav-pol-neg-otel-cases`).
+(def xav-pol-neg-otel-catch-cases () -> list
+  (list
+    (list "otel-neg-forged-cuw-bracket-outside-handler" nil
+      (xav-pol-dump "xfn_oc1" 0
+        '((0 "xfn_oc1") (18 5) (1 5 4) (20 0) (12 4 8)
+          (18 0) (18 1) (18 2) (18 8) (70 7 0) (1 6 9) (9 "rt_otel_catch_unwind") (19 8) (19 2) (19 1) (19 0)
+          (1 4 5) (19 5) (21)))
+      "forbidden standalone call to rt_otel_catch_unwind outside verified catch-handler unwind block")
+    (list "otel-neg-strict-cuw-bracket" t
+      (xav-pol-dump "xfn_oc2" 0
+        '((0 "xfn_oc2") (18 5) (1 5 4) (20 0) (12 4 8)
+          (18 0) (18 1) (18 2) (18 8) (70 7 0) (1 6 9) (9 "rt_otel_catch_unwind") (19 8) (19 2) (19 1) (19 0)
+          (1 4 5) (19 5) (21)))
+      "non-user-callable runtime routine: rt_otel_catch_unwind")
+    (list "otel-neg-32b-cslot-otel-write" nil
+      (xav-pol-dump "xfn_oc3" 0
+        '((0 "xfn_oc3") (18 5) (1 5 4) (20 0) (12 4 8)
+          (70 10 208) (10 10 0) (5 "e" ".Le") (14 11 10 32) (70 0 0) (11 0 63392)
+          (22 11 0) (5 "ae" ".Lx") (70 0 77352) (3 11 -32 0)
+          (0 ".Le") (0 ".Lx") (4 0 8) (1 4 5) (19 5) (21)))
+      "malformed write into the free catch record")
+    (list "otel-neg-ocslot-missing-depths" nil
+      (xav-pol-dump "xfn_oc4" 0
+        '((0 "xfn_oc4") (18 5) (1 5 4) (20 0) (12 4 8)
+          (70 10 208) (10 10 0) (5 "e" ".Le") (14 11 10 64) (70 0 0) (11 0 63392)
+          (22 11 0) (5 "ae" ".Lx") (3 11 0 10) (3 11 8 5) (3 11 16 4) (15 0 ".Lh") (3 11 24 0) (71 208 11)
+          (0 ".Lh") (0 ".Le") (0 ".Lx") (4 0 8) (1 4 5) (19 5) (21)))
+      "catch record installed before its four h.catch.enter fields were written")
+    (list "otel-neg-hdl-call-user-before-cuw" nil
+      (xav-pol-otel-hdl-dump "xfn_oc5" '((9 "xfn_evil"))
+        '(("xfn_evil" 0 16 t ((0 "xfn_evil") (4 9 1094795585) (4 0 8) (21)))))
+      "call-clobbered register rcx escapes")
+    (list "otel-neg-hdl-call-rt-before-cuw" nil
+      (xav-pol-otel-hdl-dump "xfn_oc6" '((9 "rt_otel_ctx_get") (4 1 8) (4 2 8) (4 8 8)) nil)
+      "forbidden standalone call to rt_otel_catch_unwind outside verified catch-handler unwind block")
+    (list "otel-neg-hdl-clobber-r9-before-cuw" nil
+      (xav-pol-otel-hdl-dump "xfn_oc7" '((4 9 8)) nil)
+      "call-clobbered register rcx escapes")
+    (list "otel-neg-hdl-cuw-twice" nil
+      (xav-pol-otel-hdl-dump "xfn_oc8"
+        '((18 0) (18 1) (18 2) (18 8) (70 7 0) (1 6 9) (9 "rt_otel_catch_unwind")
+          (19 8) (19 2) (19 1) (19 0) (4 1 8) (4 2 8) (4 8 8)) nil)
+      "forbidden standalone call to rt_otel_catch_unwind outside verified catch-handler unwind block")))
+
+;; Helper building a single-function AArch64 MIR dump for OTel policy positive/negative tests.
+(def- xav-a64-otel-dump ((fn str) (insts list)) -> list
+  (list 'xa-air-a64-mir-dump "a64-test" nil nil (list (list fn 0 32 t insts))))
+
+;; Helper building an AArch64 OTel 64-byte catch-handler dump with `pre-insts` injected before the handler unwind bracket.
+(def- xav-a64-otel-hdl-dump ((fn str) (pre-insts list)) -> list
+  (xav-a64-otel-dump fn
+    (append
+      (list (list 'lbl fn) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 144)
+        '(stp-off 19 20 29 -2) '(stp-off 21 22 29 -4) '(stp-off 23 24 29 -6) '(stur-x 25 29 -56)
+        '(stp-d-off 9 8 29 -11) '(stp-d-off 11 10 29 -13) '(stp-d-off 13 12 29 -15) '(stp-d-off 15 14 29 -17)
+        '(ldr-x 1 28 208) '(cbz 1 ".Lz") '(add-i 2 1 64) '(add-i12 0 28 15) '(add-i 0 0 1952)
+        '(cmp-r 2 0) '(bcond "cs" ".Ld") '(b ".Lp")
+        '(lbl ".Lz") '(add-i12 2 28 2) '(add-i 2 2 544)
+        '(lbl ".Lp") '(add-i12 17 28 18) '(ldr-x 16 17 3624) '(stur-x 16 2 -32)
+        '(ldr-x 16 17 3640) '(stur-x 16 2 -24) '(stp-off 1 29 2 0) '(mov-rr 0 31) '(adr-lbl 16 ".Lh")
+        '(stp-off 0 16 2 2) '(str-x 2 28 208)
+        '(bl "rt_otel_span_enter")
+        '(ldr-x 16 28 208) '(ldr-x 17 16 0) '(str-x 17 28 208) '(movz 0 8 0) '(b ".Lx")
+        '(lbl ".Lh") '(ldp-off 19 20 29 -2) '(ldp-off 21 22 29 -4) '(ldp-off 23 24 29 -6) '(ldur-x 25 29 -56)
+        '(ldp-d-off 9 8 29 -11) '(ldp-d-off 11 10 29 -13) '(ldp-d-off 13 12 29 -15) '(ldp-d-off 15 14 29 -17))
+      (append pre-insts
+        '((stp-pre 0 1 31 -8) (stp-off 2 3 31 2) (stp-off 4 5 31 4) (stp-off 6 7 31 6)
+          (mov-rr 0 28) (mov-rr 1 9) (bl "rt_otel_catch_unwind")
+          (ldp-off 6 7 31 6) (ldp-off 4 5 31 4) (ldp-off 2 3 31 2) (ldp-post 0 1 31 8) (str-x 31 28 224)
+          (lbl ".Lx") (ldp-off 19 20 29 -2) (ldp-off 21 22 29 -4) (ldp-off 23 24 29 -6) (ldur-x 25 29 -56)
+          (ldp-d-off 9 8 29 -11) (ldp-d-off 11 10 29 -13) (ldp-d-off 13 12 29 -15) (ldp-d-off 15 14 29 -17)
+          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+          (lbl ".Ld") (bl "rt_err_catch_depth") (brk 0))))))
+
+;; Positive AArch64 OTel controls: exact arity-4 (`x4` holds `x29`) and OTel 64-byte catch-enter + handler unwind bracket.
+(def xav-a64-otel-pos-cases () -> list
+  (list
+    (list "a64-pos-otel-arity4-dead-fp-x4" nil
+      (xav-a64-otel-dump "xfn_ao_p1"
+        '((lbl "xfn_ao_p1") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+          (movz 0 8 0) (movz 1 8 0) (movz 2 7 0) (movz 3 7 0) (mov-rr 4 29)
+          (bl "rt_otel_span_commit") (movz 0 8 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    (list "a64-pos-otel-catch-handler-unwind" nil
+      (xav-a64-otel-hdl-dump "xfn_ao_p2" nil))))
+
+;; Negative AArch64 OTel parity controls (raw/forged args, `--strict-unpriv` `adr-lbl`, forged labels, handler brackets).
+(def xav-a64-otel-neg-cases () -> list
+  (list
+    (list "a64-neg-otel-raw-x0-span-end" nil
+      (xav-a64-otel-dump "xfn_ao_n1"
+        '((lbl "xfn_ao_n1") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 42 0) (bl "rt_otel_span_end")
+          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forged tagged constant in x0 passed to rt_otel_span_end")
+    (list "a64-neg-otel-raw-x3-span-commit" nil
+      (xav-a64-otel-dump "xfn_ao_n2"
+        '((lbl "xfn_ao_n2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 8 0) (movz 1 8 0) (movz 2 7 0) (movz 3 42 0)
+          (bl "rt_otel_span_commit") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forged tagged constant in x3 passed to rt_otel_span_commit")
+    (list "a64-neg-otel-raw-x0-release-drain" nil
+      (xav-a64-otel-dump "xfn_ao_n3"
+        '((lbl "xfn_ao_n3") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 4097 0) (bl "rt_otel_release_drain_cap")
+          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forged tagged constant in x0 passed to rt_otel_release_drain_cap")
+    (list "a64-neg-otel-unboxed-x0-span-end" nil
+      (xav-a64-otel-dump "xfn_ao_n4"
+        '((lbl "xfn_ao_n4") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sbfm 0 0 3 63) (bl "rt_otel_span_end")
+          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "R1 violation: raw/forged value in x0 at call rt_otel_span_end")
+    (list "a64-neg-otel-raw-x1-trace-event" nil
+      (xav-a64-otel-dump "xfn_ao_n5"
+        '((lbl "xfn_ao_n5") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 8 0) (movz 1 42 0) (bl "rt_otel_trace_event")
+          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forged tagged constant in x1 passed to rt_otel_trace_event")
+    (list "a64-neg-otel-raw-x2-ctx-enter" nil
+      (xav-a64-otel-dump "xfn_ao_n6"
+        '((lbl "xfn_ao_n6") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 8 0) (movz 1 8 0) (movz 2 42 0)
+          (bl "rt_otel_ctx_enter") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "forged tagged constant in x2 passed to rt_otel_ctx_enter")
+    (list "a64-neg-otel-strict-adr-lbl-code" t
+      (xav-a64-otel-dump "xfn_ao_n7" '((lbl "xfn_ao_n7") (adr-lbl 0 "rt_otel_ctx_get") (movz 0 8 0) (ret)))
+      "forbidden adr-lbl of effectful runtime routine under --strict-unpriv: rt_otel_ctx_get")
+    (list "a64-neg-otel-strict-adr-lbl-clo" t
+      (xav-a64-otel-dump "xfn_ao_n8" '((lbl "xfn_ao_n8") (adr-lbl 0 "rt_clo_otel_after_fork") (movz 0 8 0) (ret)))
+      "forbidden adr-lbl of effectful builtin closure under --strict-unpriv: rt_clo_otel_after_fork")
+    (list "a64-neg-otel-forged-multi-label" nil
+      (xav-a64-otel-dump "xfn_ao_n9"
+        '((lbl "xfn_ao_n9") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 8 0) (movz 1 8 0) (movz 2 7 0) (movz 3 7 0)
+          (bl "rt_otel_span_enter:0 rt_otel_span_commit") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "non-user-callable runtime routine: rt_otel_span_enter:0 rt_otel_span_commit")
+    (list "a64-neg-otel-standalone-catch-unwind" nil
+      (xav-a64-otel-dump "xfn_ao_n10"
+        '((lbl "xfn_ao_n10") (stp-pre 29 30 31 -2) (mov-rr 29 31) (movz 0 8 0) (movz 1 8 0) (bl "rt_otel_catch_unwind")
+          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "non-user-callable runtime routine: rt_otel_catch_unwind")
+    (list "a64-neg-otel-forged-cuw-outside-handler" nil
+      (xav-a64-otel-dump "xfn_ao_n11"
+        '((lbl "xfn_ao_n11") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+          (stp-pre 0 1 31 -8) (stp-off 2 3 31 2) (stp-off 4 5 31 4) (stp-off 6 7 31 6)
+          (mov-rr 0 28) (mov-rr 1 9) (bl "rt_otel_catch_unwind")
+          (ldp-off 6 7 31 6) (ldp-off 4 5 31 4) (ldp-off 2 3 31 2) (ldp-post 0 1 31 8)
+          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "non-user-callable runtime routine: rt_otel_catch_unwind")
+    (list "a64-neg-otel-strict-cuw-bracket" t
+      (xav-a64-otel-dump "xfn_ao_n12"
+        '((lbl "xfn_ao_n12") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+          (stp-pre 0 1 31 -8) (stp-off 2 3 31 2) (stp-off 4 5 31 4) (stp-off 6 7 31 6)
+          (mov-rr 0 28) (mov-rr 1 9) (bl "rt_otel_catch_unwind")
+          (ldp-off 6 7 31 6) (ldp-off 4 5 31 4) (ldp-off 2 3 31 2) (ldp-post 0 1 31 8)
+          (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "non-user-callable runtime routine: rt_otel_catch_unwind")
+    (list "a64-neg-otel-32b-crec-depth-write" nil
+      (xav-a64-otel-dump "xfn_ao_n13"
+        '((lbl "xfn_ao_n13") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+          (ldr-x 1 28 208) (cbz 1 ".Lz") (add-i 2 1 32) (add-i12 0 28 15) (add-i 0 0 1952)
+          (cmp-r 2 0) (bcond "cs" ".Ld") (add-i12 17 28 18) (ldr-x 16 17 3624) (stur-x 16 2 -32)
+          (ldr-x 16 17 3640) (stur-x 16 2 -24) (stp-off 1 29 2 0) (mov-rr 0 31) (adr-lbl 16 ".Lz")
+          (stp-off 0 16 2 2) (str-x 2 28 208)
+          (lbl ".Lz") (movz 0 8 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+          (lbl ".Ld") (bl "rt_err_catch_depth") (brk 0)))
+      "unverified catch record field store at offset -32")
+    (list "a64-neg-otel-hdl-clobber-x9-before-cuw" nil
+      (xav-a64-otel-hdl-dump "xfn_ao_n14" '((movz 9 8 0)))
+      "forbidden store escaping TC/frame/stack pointer to memory")
+    (list "a64-neg-otel-hdl-cuw-twice" nil
+      (xav-a64-otel-hdl-dump "xfn_ao_n15"
+        '((stp-pre 0 1 31 -8) (stp-off 2 3 31 2) (stp-off 4 5 31 4) (stp-off 6 7 31 6)
+          (mov-rr 0 28) (mov-rr 1 9) (bl "rt_otel_catch_unwind")
+          (ldp-off 6 7 31 6) (ldp-off 4 5 31 4) (ldp-off 2 3 31 2) (ldp-post 0 1 31 8)))
+      "forbidden store escaping TC/frame/stack pointer to memory")))

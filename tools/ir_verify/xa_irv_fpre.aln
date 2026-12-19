@@ -1590,7 +1590,7 @@
     ((or (equal op "call.clo") (equal op "tailcall.clo") (equal op "h.mv.call")) (put m "rt_call_clo" t))
     ((equal op "h.arena.enter") (put m "rt_arena_enter" t))
     ((equal op "h.arena.exit") (put (put m "rt_arena_exit" t) "rt_arena_exit_mv" t))
-    ((equal op "h.catch.enter") (put m "rt_err_catch_depth" t))
+    ((equal op "h.catch.enter") (put (put m "rt_err_catch_depth" t) "rt_otel_catch_unwind" t))
     ((equal op "h.catch-ret") (put (put m "rt_unwind_return" t) "rt_arena_unwind_to" t))
     ((equal op "l.fma") (put (put m "rt_fma_soft_f64" t) "rt_fma_soft_f32" t))
     ((equal op "l.fmsub") (put (put m "rt_fmsub_soft_f64" t) "rt_fmsub_soft_f32" t))
