@@ -3370,6 +3370,9 @@
       "ALL_TESTS_PASSED")
     (run-modes repo-dir alien "arrow_ipc_scale 1M rows, 20k batches, 4,096 deltas, 64 MiB bomb"
       "tests/arrow_ipc_scale_test.aln" (list "--strict-types" "--caps" "io") "ARROW_SCALE_OK" (list 'o2))
+    (run-modes repo-dir alien "arrow_ipc_file mmap, OSFile, waves, ReadLimits & fault safety"
+      "tests/arrow_ipc_file_test.aln" (list "--strict-types" "--caps" "io,fs-ro,fs,exec,try") "ALL_TESTS_PASSED" (all-modes))
+    (run-caps-a64 repo-dir alien tmp-dir "arrow_ipc_file" "tests/arrow_ipc_file_test.aln" "io,fs-ro,fs,exec,try")
     (run-arrow-oracle repo-dir alien tmp-dir)))
 
 ;; Runs the live NumPy differential oracle for fft and linalg at -O2 ([SKIP] uncounted if numpy is absent).
