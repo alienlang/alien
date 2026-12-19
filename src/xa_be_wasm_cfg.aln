@@ -604,7 +604,7 @@
            (equal op "call") (equal op "call.u") (equal op "call.clo")) t)
       ((equal op "call.rt")
        (let ((nm (xa-air-v-callee-name (xa-air-inst-args ins))))
-         (not (or (equal nm "rt_w1d_vec_writable") (equal nm "rt_w1d_in_nursery") (equal nm "rt_w1d_hash_seed")))))
+         (not (or (equal nm "rt_w1d_vec_writable") (equal nm "rt_w1d_in_nursery") (equal nm "rt_w1d_hash_seed") (equal nm "rt_wasm_memory_size")))))
       (t nil))))
 
 ;; Key string for an indexed `l.loadx`/`l.storex` access `(base, idx, scale)` in `mchk` maps (NUL-separated).
@@ -1890,6 +1890,8 @@
          (vw-p (equal nm "rt_w1d_vec_writable"))
          (in-p (equal nm "rt_w1d_in_nursery")))
     (cond
+      ((and (equal op "call.rt") (equal nm "rt_wasm_memory_size") (fx= (xa-list-len args) 1) (pairp ds) (null (cdr ds)))
+       (cons (xa-be-wasm-set (xa-air-v-dst-name (car ds)) 126 fx (xa-be-wasm-asm acc (msize) (op 173))) mc))
       ((and (equal op "call.rt") (or vw-p in-p) (fx= (xa-list-len args) 2) (pairp ds) (null (cdr ds))
             (not (get fx "fn-compact")) (not (get fx "rt-p")))
        (let* ((ta (get fx "ta"))

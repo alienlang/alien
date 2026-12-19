@@ -1621,6 +1621,406 @@
                          (cat (vec-ref r1 1) (vec-ref r1 2) "|" (vec-ref r2 1) (vec-ref r2 2) "|" (vec-ref r3 1) (vec-ref r3 2)))))))
     (fx+ f0 (fx+ f1 f2))))
 
+;; Shared integer + float formatting fixture used for x86-64 vs Wasm32 byte-for-byte parity in `run-wave8-suite`.
+(def- wave8-fmt-defs () -> str
+  (cat "(def- fmt-ints () -> str\n"
+       "  (cat (str 0) \",\" (str -1) \",\" (str 9) \",\" (str 10) \",\" (str 99) \",\" (str 100) \",\"\n"
+       "       (str 999) \",\" (str 1000) \",\" (str 9999) \",\" (str 10000) \",\" (str 99999) \",\"\n"
+       "       (str 100000) \",\" (str 999999) \",\" (str 1000000) \",\" (str 9999999) \",\" (str 10000000) \",\"\n"
+       "       (str 99999999) \",\" (str 100000000) \",\" (str 999999999) \",\" (str 1000000000) \",\"\n"
+       "       (str 4294967295) \",\" (str 4294967296) \",\" (str -4294967295) \",\" (str -4294967296) \",\"\n"
+       "       (str 1152921504606846975) \",\" (str -1152921504606846976)))\n"
+       "(def- fmt-floats () -> str\n"
+       "  (cat (f64->str 0.0) \",\" (f64->str -0.0) \",\" (f64->str 1.0) \",\" (f64->str -1.0) \",\"\n"
+       "       (f64->str 9.0) \",\" (f64->str 10.0) \",\" (f64->str 99.0) \",\" (f64->str 100.0) \",\"\n"
+       "       (f64->str 999.0) \",\" (f64->str 1000.0) \",\" (f64->str -1000.0) \",\"\n"
+       "       (f64->str 9999.0) \",\" (f64->str 10000.0) \",\" (f64->str -10000.0) \",\"\n"
+       "       (f64->str 99999.0) \",\" (f64->str 100000.0) \",\" (f64->str -100000.0) \",\"\n"
+       "       (f64->str 999999.0) \",\" (f64->str 1000000.0) \",\" (f64->str -1000000.0) \",\"\n"
+       "       (f64->str 9999999.0) \",\" (f64->str 10000000.0) \",\" (f64->str -10000000.0) \",\"\n"
+       "       (f64->str 99999999.0) \",\" (f64->str 100000000.0) \",\"\n"
+       "       (f64->str 999999999.0) \",\" (f64->str 1000000000.0) \",\" (f64->str 4294967295.0) \",\"\n"
+       "       (f64->str -4294967295.0) \",\" (f64->str 4294967296.0) \",\" (f64->str -4294967296.0) \",\"\n"
+       "       (f64->str 12.5) \",\" (f64->str 12.25) \",\" (f64->str 0.1) \",\" (f64->str 1e15) \",\"\n"
+       "       (f64->str 1e-5) \",\" (f64->str 5e-324) \",\" (f64->str -5e-324) \",\"\n"
+       "       (f64->str 1.7976931348623157e308) \",\" (f64->str -1.7976931348623157e308) \",\"\n"
+       "       (f64->str 0.9999999999999999) \",\" (f64->str 1.0000000000000002) \",\" (f64->str 4294967295.5) \",\"\n"
+       "       (f64->str (f64/ 0.0 0.0)) \",\" (f64->str (f64/ 1.0 0.0)) \",\" (f64->str (f64/ -1.0 0.0))))\n"))
+
+;; Tight `--wasm-max-pages` (12, 16, 24, 40) and host-capped `--wasm-import-memory` (12, 24, no `--wasm-max-pages`)
+;; `--wasm-embedded` churn test (500 rounds of 600-element cons-string churn).
+(def- run-wave8-tight-pages ((alien str) (tdir str) (node (? str)) (bun (? str))) -> i64 (!io !fs !exec)
+  (let* ((csrc (sh/path-join tdir "w8_churn.aln"))
+         (cjs (sh/path-join tdir "w8_churn.mjs"))
+         (_w1 (write-file csrc
+                (cat "(def- mk-list ((n i64) (r i64) (acc (list str))) -> (list str)\n"
+                     "  (if (fx<= n 0) acc (mk-list (fx- n 1) r (cons (cat \"s\" (str (fx+ r n))) acc))))\n"
+                     "(def- sum-lens ((xs (list str)) (acc i64)) -> i64\n"
+                     "  (if (null xs) acc (sum-lens (cdr xs) (fx+ acc (len (car xs))))))\n"
+                     "(def- rounds ((r i64) (keep (list str)) (acc i64)) -> i64\n"
+                     "  (if (fx<= r 0) (fx+ acc (sum-lens keep 0))\n"
+                     "    (rounds (fx- r 1) keep (fx+ acc (sum-lens (mk-list 600 r nil) 0)))))\n"
+                     "(def xa-cli-main () -> i64\n"
+                     "  (let ((keep (mk-list 600 0 nil))) (if (fx> (rounds 500 keep 0) 0) 0 1)))\n")))
+         (_w2 (write-file cjs
+                (cat "import fs from 'node:fs';\n"
+                     "const [wp, mpStr, mode] = process.argv.slice(2);\n"
+                     "const mp = Number(mpStr);\n"
+                     "const mod = new WebAssembly.Module(fs.readFileSync(wp));\n"
+                     "const impMem = mode === 'imp' ? new WebAssembly.Memory({ initial: mp, maximum: mp }) : null;\n"
+                     "const inst = new WebAssembly.Instance(mod, impMem ? { env: { memory: impMem } } : {});\n"
+                     "const rc = inst.exports.main();\n"
+                     "const mem = impMem || inst.exports.memory;\n"
+                     "const pages = mem.buffer.byteLength >>> 16;\n"
+                     "if (rc !== 0 || pages > mp) { console.error('FAIL rc=' + rc + ' pages=' + pages + ' mp=' + mp); process.exit(1); }\n"
+                     "console.log('CHURN_OK:' + pages);\n")))
+         (run-one
+           (lambda (mp)
+             (let* ((wp (sh/path-join tdir (cat "w8_churn_" mp ".wasm")))
+                    (c (sh/exec-cmd (list alien "-O2" "--target" "wasm32-unknown-unknown" "--wasm-embedded"
+                                          "--wasm-max-pages" mp "--verify-ir" "--file" csrc "--out-obj" wp) ""))
+                    (f0 (report (fx= (vec-ref c 0) 0) (cat "wave8 tight --wasm-max-pages " mp " compile") (vec-ref c 2)))
+                    (f1 (if (or (not (fx= f0 0)) (null node)) 0
+                          (let ((r (sh/exec-cmd (list node cjs wp mp "def") "")))
+                            (report (and (fx= (vec-ref r 0) 0) (s/starts-with (s/trim (vec-ref r 1)) "CHURN_OK:"))
+                                    (cat "wave8 tight --wasm-max-pages " mp " 500x600 churn node: " (s/trim (vec-ref r 1)))
+                                    (cat (vec-ref r 1) (vec-ref r 2))))))
+                    (f2 (if (or (not (fx= f0 0)) (null bun)) 0
+                          (let ((r (sh/exec-cmd (list bun cjs wp mp "def") "")))
+                            (report (and (fx= (vec-ref r 0) 0) (s/starts-with (s/trim (vec-ref r 1)) "CHURN_OK:"))
+                                    (cat "wave8 tight --wasm-max-pages " mp " 500x600 churn bun: " (s/trim (vec-ref r 1)))
+                                    (cat (vec-ref r 1) (vec-ref r 2)))))))
+               (fx+ f0 (fx+ f1 f2)))))
+         (imp-wp (sh/path-join tdir "w8_churn_imp.wasm"))
+         (ic (sh/exec-cmd (list alien "-O2" "--target" "wasm32-unknown-unknown" "--wasm-embedded"
+                                "--wasm-import-memory" "--verify-ir" "--file" csrc "--out-obj" imp-wp) ""))
+         (fi0 (report (fx= (vec-ref ic 0) 0) "wave8 --wasm-embedded --wasm-import-memory compile (no --wasm-max-pages)" (vec-ref ic 2)))
+         (run-imp
+           (lambda (mp)
+             (if (not (fx= fi0 0)) 0
+               (let* ((f1 (if (null node) 0
+                            (let ((r (sh/exec-cmd (list node cjs imp-wp mp "imp") "")))
+                              (report (and (fx= (vec-ref r 0) 0) (s/starts-with (s/trim (vec-ref r 1)) "CHURN_OK:"))
+                                      (cat "wave8 --wasm-import-memory host-cap " mp " pages 500x600 churn node: " (s/trim (vec-ref r 1)))
+                                      (cat (vec-ref r 1) (vec-ref r 2))))))
+                      (f2 (if (null bun) 0
+                            (let ((r (sh/exec-cmd (list bun cjs imp-wp mp "imp") "")))
+                              (report (and (fx= (vec-ref r 0) 0) (s/starts-with (s/trim (vec-ref r 1)) "CHURN_OK:"))
+                                      (cat "wave8 --wasm-import-memory host-cap " mp " pages 500x600 churn bun: " (s/trim (vec-ref r 1)))
+                                      (cat (vec-ref r 1) (vec-ref r 2)))))))
+                 (fx+ f1 f2))))))
+    (fx+ (run-one "12") (fx+ (run-one "16") (fx+ (run-one "24") (fx+ (run-one "40") (fx+ fi0 (fx+ (run-imp "12") (run-imp "24")))))))))
+
+;; Wave 8: private-scratch c-str immutability/non-aliasing/NUL-literal, SWAR high-byte & length 0..32/mmap/70-deep
+;; re-entry, checked rt_ffi_write_bytes bounds/hi32/negcap/u8-vec/BigInt/memory.grow, rt_f64_to_str_raw x86-64 parity,
+;; rt_str_append2 non-string error, alien_wasm_gc_stress(1) slow paths, tight --wasm-max-pages, and Node + Bun EH.
+(def- run-wave8-suite ((alien str) (tdir str) (node (? str)) (bun (? str))) -> i64 (!io !fs !exec)
+  (let* ((f-churn (run-wave8-tight-pages alien tdir node bun))
+         (osrc (sh/path-join tdir "w8_oracle.aln"))
+         (obin (sh/path-join tdir "w8_oracle_bin"))
+         (src (sh/path-join tdir "w8.aln"))
+         (js (sh/path-join tdir "w8_host.mjs"))
+         (wo0 (sh/path-join tdir "w8_o0.wasm"))
+         (wo1 (sh/path-join tdir "w8_o1.wasm"))
+         (wf (sh/path-join tdir "w8_fast.wasm"))
+         (we (sh/path-join tdir "w8_emb.wasm"))
+         (weh (sh/path-join tdir "w8_eh.wasm"))
+         (_wo (write-file osrc
+                (cat (wave8-fmt-defs)
+                     "(def xa-cli-main () -> i64 (!io)\n"
+                     "  (print (cat (fmt-ints) \"|\" (fmt-floats)))\n"
+                     "  0)\n")))
+         (oc (sh/exec-cmd (list alien "-O2" "--file" osrc "--bin" obin) ""))
+         (orun (if (fx= (vec-ref oc 0) 0) (sh/exec-cmd (list obin) "") (vec 1 "" (vec-ref oc 2))))
+         (expect-fmt (s/trim (vec-ref orun 1)))
+         (f-ora (report (and (fx= (vec-ref orun 0) 0) (fx> (len expect-fmt) 20))
+                        "wave8 native x86-64 fmt-ints + fmt-floats parity oracle"
+                        (cat (vec-ref oc 2) (vec-ref orun 2))))
+         (_w1 (write-file src
+                (cat "(extern-c host-pair \"host_pair\" ((k c-str) (v c-str)) -> i32)\n"
+                     "(extern-c host-one \"host_one\" ((s c-str)) -> i32)\n"
+                     "(extern-c host-reenter \"host_reenter\" ((k c-str) (v c-str)) -> i32)\n"
+                     "(extern-c host-mutate \"host_mutate\" ((s c-str)) -> i32)\n"
+                     "(extern-c host-alias \"host_alias\" ((a c-str) (b c-str)) -> i32)\n"
+                     "(extern-c host-raw \"host_raw\" ((s c-str) (expect-len i32)) -> i32)\n"
+                     "(extern-c host-deep \"host_deep\" ((depth i32) (s c-str)) -> i32)\n"
+                     "(def- as-any ((x any)) -> any x)\n"
+                     "(def- mk-nul-str ((slen i64) (pos i64) (i i64) (acc str)) -> str\n"
+                     "  (if (fx>= i slen) acc\n"
+                     "    (mk-nul-str slen pos (fx+ i 1) (cat acc (if (fx= i pos) (bytes-byte 0) \"A\")))))\n"
+                     "(def- mk-dbl ((k i64) (s str)) -> str\n"
+                     "  (if (fx<= k 0) s (mk-dbl (fx- k 1) (cat s s))))\n"
+                     "(def- mk-hi-range ((b i64) (end i64) (acc str)) -> str\n"
+                     "  (if (fx>= b end) acc (mk-hi-range (fx+ b 1) end (cat acc (bytes-byte b)))))\n"
+                     (wave8-fmt-defs)
+                     "(def- churn-fmt ((n i64) (acc i64)) -> i64\n"
+                     "  (if (fx<= n 0) acc\n"
+                     "    (churn-fmt (fx- n 1) (fx+ acc (len (cat \"x\" (str n) \"-\" (f64->str (f64 n))))))))\n"
+                     "(def w8-parity () -> i64 !ffi\n"
+                     "  (let* ((si (fmt-ints))\n"
+                     "         (sf (fmt-floats))\n"
+                     "         (r1 (host-pair \"ints\" si))\n"
+                     "         (r2 (host-pair \"floats\" sf))\n"
+                     "         (r3 (host-pair \"empty\" \"\"))\n"
+                     "         (r4 (host-reenter \"rekey\" (cat \"v=\" (str 12345))))\n"
+                     "         (ch (churn-fmt 400 0)))\n"
+                     "    (fx+ r1 (fx+ r2 (fx+ r3 (fx+ r4 ch))))))\n"
+                     "(def w8-gc-trigger ((n i64)) -> i64 (churn-fmt n 0))\n"
+                     "(def w8-lit-nul () -> i64 !ffi (host-one \"ab" (bytes-byte 0) "cd\"))\n"
+                     "(def w8-mut-cstr () -> i64 !ffi\n"
+                     "  (let* ((_ (host-mutate \"abc\"))\n"
+                     "         (after (cat \"abc\" \"\")))\n"
+                     "    (if (equal after \"abc\") 1 0)))\n"
+                     "(def w8-alias-cstr () -> i64 !ffi (host-alias \"abc\" \"abc\"))\n"
+                     "(def w8-cstr-len ((n i64)) -> i64 !ffi\n"
+                     "  (let ((s (if (fx<= n 64) (mk-nul-str n 999 0 \"\") (sub (mk-dbl 8 \"0123456789abcdef\") 0 n))))\n"
+                     "    (host-one s)))\n"
+                     "(def- munmap-loop ((s str) (k i64) (acc i64)) -> i64 !ffi\n"
+                     "  (if (fx<= k 0) acc (munmap-loop s (fx- k 1) (fx+ acc (host-one s)))))\n"
+                     "(def w8-cstr-munmap-loop ((k i64)) -> i64 !ffi\n"
+                     "  (let ((s (mk-dbl 8 \"0123456789abcdef\"))) (munmap-loop s k 0)))\n"
+                     "(def w8-cstr-nul ((n i64) (pos i64)) -> i64 !ffi\n"
+                     "  (let ((s (mk-nul-str n pos 0 \"\"))) (host-one s)))\n"
+                     "(def w8-cstr-hi ((pad i64)) -> i64 !ffi\n"
+                     "  (let* ((pfx (mk-nul-str pad 999 0 \"\"))\n"
+                     "         (brw (cat (bytes-byte 1) (bytes-byte 128) (bytes-byte 128) (bytes-byte 1)\n"
+                     "                   (bytes-byte 255) (bytes-byte 128) (bytes-byte 127) (bytes-byte 128)))\n"
+                     "         (allhi (mk-hi-range 128 256 \"\"))\n"
+                     "         (s (cat pfx brw allhi)))\n"
+                     "    (host-raw s (len s))))\n"
+                     "(def w8-cstr-hi-nul ((kind i64) (pad i64)) -> i64 !ffi\n"
+                     "  (let* ((pfx (mk-nul-str pad 999 0 \"\"))\n"
+                     "         (b (cond ((fx= kind 0) 1) ((fx= kind 1) 128) ((fx= kind 2) 255) (t 127)))\n"
+                     "         (s (cat pfx (bytes-byte b) (bytes-byte 0) (bytes-byte 128))))\n"
+                     "    (host-one s)))\n"
+                     "(def w8-deep-reenter ((depth i64)) -> i64 !ffi\n"
+                     "  (host-deep depth (cat \"d=\" (str depth) \"-xyz\")))\n"
+                     "(def w8-write-ok ((n i64)) -> i64 !ffi\n"
+                     "  (let* ((buf (ffi-alloc-buf 64))\n"
+                     "         (s (mk-nul-str n 999 0 \"\"))\n"
+                     "         (n1 (ffi-write-bytes buf 64 s))\n"
+                     "         (sback (ffi-read-str buf n1))\n"
+                     "         (u (u8-vec-make 12 66))\n"
+                     "         (n2 (ffi-write-bytes buf 64 u))\n"
+                     "         (uback (ffi-read-bytes buf n2))\n"
+                     "         (_ (ffi-free-buf buf 64)))\n"
+                     "    (if (and (fx= n1 n) (equal sback s) (fx= n2 12) (fx= (u8-vec-ref uback 0) 66) (fx= (u8-vec-ref uback 11) 66)) 1 0)))\n"
+                     "(def w8-write-at ((p i64) (cap i64)) -> i64 !ffi (ffi-write-bytes p cap \"hello\"))\n"
+                     "(def w8-write-u8-at ((p i64) (cap i64)) -> i64 !ffi (ffi-write-bytes p cap (u8-vec-make 5 66)))\n"
+                     "(def w8-write-hi32 () -> i64 !ffi\n"
+                     "  (let ((p (fx+ (fxshl 1 32) 70000))) (ffi-write-bytes p 16 \"hello\")))\n"
+                     "(def w8-write-negcap ((kind i64)) -> i64 !ffi\n"
+                     "  (let* ((buf (ffi-alloc-buf 64))\n"
+                     "         (r (cond ((fx= kind 0) (ffi-write-bytes buf -1 \"hello\"))\n"
+                     "                  ((fx= kind 1) (ffi-write-bytes buf -1 \"\"))\n"
+                     "                  ((fx= kind 2) (ffi-write-bytes buf -1 (u8-vec-make 4 65)))\n"
+                     "                  (t (ffi-write-bytes buf -1 (u8-vec-make 0 0)))))\n"
+                     "         (_ (ffi-free-buf buf 64)))\n"
+                     "    r))\n"
+                     "(def w8-write-badb () -> i64 !ffi\n"
+                     "  (let* ((buf (ffi-alloc-buf 64))\n"
+                     "         (r (ffi-write-bytes buf 16 (as-any (vec 1 2))))\n"
+                     "         (_ (ffi-free-buf buf 64)))\n"
+                     "    r))\n"
+                     "(def w8-write-big ((mode i64)) -> i64 !ffi\n"
+                     "  (let* ((big2 (* 2 1152921504606846976))\n"
+                     "         (buf (ffi-alloc-buf 64))\n"
+                     "         (r (cond ((fx= mode 0) (ffi-write-bytes (+ big2 70000) 16 \"hello\"))\n"
+                     "                  ((fx= mode 1) (ffi-write-bytes buf big2 \"hello\"))\n"
+                     "                  (t (ffi-write-bytes buf (* -2 1152921504606846976) \"hello\"))))\n"
+                     "         (_ (ffi-free-buf buf 64)))\n"
+                     "    r))\n"
+                     "(def w8-cat-bad ((side i64) (v i64)) -> i64\n"
+                     "  (let ((x (as-any v))) (if (fx= side 0) (len (cat x \"a\")) (len (cat \"a\" x)))))\n"
+                     "(export-c \"w8_parity\" w8-parity () -> i32)\n"
+                     "(export-c \"w8_gc_trigger\" w8-gc-trigger ((n i32)) -> i32)\n"
+                     "(export-c \"w8_lit_nul\" w8-lit-nul () -> i32)\n"
+                     "(export-c \"w8_mut_cstr\" w8-mut-cstr () -> i32)\n"
+                     "(export-c \"w8_alias_cstr\" w8-alias-cstr () -> i32)\n"
+                     "(export-c \"w8_cstr_len\" w8-cstr-len ((n i32)) -> i32)\n"
+                     "(export-c \"w8_cstr_munmap_loop\" w8-cstr-munmap-loop ((k i32)) -> i32)\n"
+                     "(export-c \"w8_cstr_nul\" w8-cstr-nul ((n i32) (pos i32)) -> i32)\n"
+                     "(export-c \"w8_cstr_hi\" w8-cstr-hi ((pad i32)) -> i32)\n"
+                     "(export-c \"w8_cstr_hi_nul\" w8-cstr-hi-nul ((kind i32) (pad i32)) -> i32)\n"
+                     "(export-c \"w8_deep_reenter\" w8-deep-reenter ((depth i32)) -> i32)\n"
+                     "(export-c \"w8_write_ok\" w8-write-ok ((n i32)) -> i32)\n"
+                     "(export-c \"w8_write_at\" w8-write-at ((p i32) (cap i32)) -> i32)\n"
+                     "(export-c \"w8_write_u8_at\" w8-write-u8-at ((p i32) (cap i32)) -> i32)\n"
+                     "(export-c \"w8_write_hi32\" w8-write-hi32 () -> i32)\n"
+                     "(export-c \"w8_write_negcap\" w8-write-negcap ((kind i32)) -> i32)\n"
+                     "(export-c \"w8_write_badb\" w8-write-badb () -> i32)\n"
+                     "(export-c \"w8_write_big\" w8-write-big ((mode i32)) -> i32)\n"
+                     "(export-c \"w8_cat_bad\" w8-cat-bad ((side i32) (v i32)) -> i32)\n")))
+         (_w3 (write-file js
+                (cat "import fs from 'node:fs';\n"
+                     "const [wasmPath, ehFlag, expectFmt] = process.argv.slice(2);\n"
+                     "const isEh = ehFlag === '1';\n"
+                     "const [expInts, expFloats] = expectFmt.split('|');\n"
+                     "let mem, ex;\n"
+                     "const rd = (p) => { const u = new Uint8Array(mem.buffer); let e = p; while (u[e] !== 0) e++; return Buffer.from(u.subarray(p, e)).toString('utf8'); };\n"
+                     "const got = {};\n"
+                     "const errs = [];\n"
+                     "const chk = (c, tag) => { if (!c) errs.push(tag); };\n"
+                     "const TC_BASE = 4096;\n"
+                     "const CSTR_TOP_OFF = TC_BASE + 70080;\n"
+                     "const SENT_OFF = TC_BASE + 72192;\n"
+                     "const SENT_LEN = 64;\n"
+                     "const sentPat = Uint8Array.from({ length: SENT_LEN }, (_, i) => ((i * 37) ^ 0xA5) & 0xFF);\n"
+                     "let sentArmed = false, sentOkAtDepth0 = true, lastHostOneTop = -1n;\n"
+                     "const getCstrTop = () => new DataView(mem.buffer).getBigInt64(CSTR_TOP_OFF, true);\n"
+                     "const imports = { env: {\n"
+                     "  host_pair: (k, v) => { got[rd(k)] = rd(v); return rd(k).length + rd(v).length; },\n"
+                     "  host_one: (s) => { lastHostOneTop = getCstrTop(); const u = new Uint8Array(mem.buffer); let e = s; while (u[e] !== 0) e++; return e - s; },\n"
+                     "  host_reenter: (k, v) => { const k0 = rd(k), v0 = rd(v); ex.w8_gc_trigger(300); if (rd(k) !== k0 || rd(v) !== v0) return -999; got[k0] = v0; return 1; },\n"
+                     "  host_mutate: (s) => { const u = new Uint8Array(mem.buffer); if (rd(s) !== 'abc') return -1; u[s] = 88; return 1; },\n"
+                     "  host_alias: (a, b) => (a !== b && rd(a) === 'abc' && rd(b) === 'abc') ? 1 : 0,\n"
+                     "  host_raw: (s, expLen) => {\n"
+                     "    const u = new Uint8Array(mem.buffer);\n"
+                     "    let e = s; while (u[e] !== 0) e++;\n"
+                     "    if (e - s !== expLen) return -1;\n"
+                     "    const tail = e - 128;\n"
+                     "    for (let i = 0; i < 128; i++) { if (u[tail + i] !== 128 + i) return -2; }\n"
+                     "    return expLen;\n"
+                     "  },\n"
+                     "  host_deep: (depth, s) => {\n"
+                     "    const exp = 'd=' + depth + '-xyz';\n"
+                     "    if (rd(s) !== exp) return -10;\n"
+                     "    if (depth === 0 && sentArmed) {\n"
+                     "      const sv = new Uint8Array(mem.buffer, SENT_OFF, SENT_LEN);\n"
+                     "      for (let i = 0; i < SENT_LEN; i++) { if (sv[i] !== sentPat[i]) sentOkAtDepth0 = false; }\n"
+                     "    }\n"
+                     "    if (depth > 0) { const r = ex.w8_deep_reenter(depth - 1); if (r !== depth) return -20; }\n"
+                     "    if (rd(s) !== exp) return -30;\n"
+                     "    return depth + 1;\n"
+                     "  },\n"
+                     "} };\n"
+                     "const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(wasmPath)), imports);\n"
+                     "ex = inst.exports; mem = ex.memory;\n"
+                     "const failErr = (fn, wantSub, tag) => {\n"
+                     "  let trapped = false, ret = -1;\n"
+                     "  try { ret = fn(); } catch (_) { trapped = true; }\n"
+                     "  const ep = ex.alien_last_error ? ex.alien_last_error() : 0;\n"
+                     "  const msg = ep ? rd(ep) : '';\n"
+                     "  if (isEh) {\n"
+                     "    chk(!trapped && ret === 0 && msg.includes(wantSub), tag + ':eh(tr=' + trapped + ',ret=' + ret + ',msg=' + JSON.stringify(msg) + ')');\n"
+                     "  } else {\n"
+                     "    chk(trapped || (ret === 0 && msg.includes(wantSub)), tag + ':noeh(tr=' + trapped + ',ret=' + ret + ',msg=' + JSON.stringify(msg) + ')');\n"
+                     "    if (trapped && msg.length > 0) chk(msg.includes(wantSub), tag + ':noeh_sub(' + JSON.stringify(msg) + ')');\n"
+                     "    if (trapped && ex.alien_wasm_reset) ex.alien_wasm_reset();\n"
+                     "  }\n"
+                     "};\n"
+                     "chk(ex.w8_parity() > 0 && got.ints === expInts && got.floats === expFloats && got.empty === '' && got.rekey === 'v=12345', 'parity');\n"
+                     "chk(ex.w8_mut_cstr() === 1 && ex.w8_mut_cstr() === 1, 'mut_cstr');\n"
+                     "chk(ex.w8_alias_cstr() === 1, 'alias_cstr');\n"
+                     "failErr(() => ex.w8_lit_nul(), 'interior NUL', 'lit_nul');\n"
+                     "for (let len = 0; len <= 32; len++) chk(ex.w8_cstr_len(len) === len, 'cstr_len_' + len);\n"
+                     "for (let len = 1; len <= 32; len++) { for (let pos = 0; pos < len; pos++) failErr(() => ex.w8_cstr_nul(len, pos), 'interior NUL', 'nul_' + len + '_' + pos); }\n"
+                     "for (let pad = 0; pad < 8; pad++) chk(ex.w8_cstr_hi(pad) === pad + 8 + 128, 'cstr_hi_' + pad);\n"
+                     "for (let k = 0; k < 4; k++) { for (let pad = 0; pad < 8; pad++) failErr(() => ex.w8_cstr_hi_nul(k, pad), 'interior NUL', 'hi_nul_' + k + '_' + pad); }\n"
+                     "for (const bigL of [1024, 1500, 4096]) chk(ex.w8_cstr_len(bigL) === bigL, 'mmap_cstr_' + bigL);\n"
+                     "const pgBefore = mem.buffer.byteLength;\n"
+                     "chk(ex.w8_cstr_munmap_loop(200) === 200 * 4096, 'munmap_loop');\n"
+                     "chk(mem.buffer.byteLength === pgBefore, 'munmap_no_leak');\n"
+                     "const sentSave = new Uint8Array(mem.buffer.slice(SENT_OFF, SENT_OFF + SENT_LEN));\n"
+                     "new Uint8Array(mem.buffer, SENT_OFF, SENT_LEN).set(sentPat);\n"
+                     "sentArmed = true;\n"
+                     "chk(getCstrTop() === 0n, 'cstr_top_pre_deep70');\n"
+                     "chk(ex.w8_deep_reenter(70) === 71, 'deep70');\n"
+                     "sentArmed = false;\n"
+                     "chk(sentOkAtDepth0, 'arena_epochs_sentinel_depth0');\n"
+                     "const sentAfter = new Uint8Array(mem.buffer, SENT_OFF, SENT_LEN);\n"
+                     "for (let i = 0; i < SENT_LEN; i++) chk(sentAfter[i] === sentPat[i], 'arena_epochs_sentinel_' + i);\n"
+                     "new Uint8Array(mem.buffer, SENT_OFF, SENT_LEN).set(sentSave);\n"
+                     "chk(getCstrTop() === 0n, 'cstr_top_post_deep70');\n"
+                     "for (let i = 0; i < 100; i++) {\n"
+                     "  const [sl, expTop] = i % 4 === 0 ? [0, 32n] : (i % 4 === 1 ? [7, 32n] : (i % 4 === 2 ? [15, 32n] : [40, 64n]));\n"
+                     "  lastHostOneTop = -1n;\n"
+                     "  chk(ex.w8_cstr_len(sl) === sl, 'seq_cstr_len_' + i);\n"
+                     "  chk(lastHostOneTop === expTop, 'seq_cstr_in_top_' + i + '_' + lastHostOneTop);\n"
+                     "  chk(getCstrTop() === 0n, 'seq_cstr_pop_reset_' + i + '_' + getCstrTop());\n"
+                     "}\n"
+                     "for (const n of [0, 1, 7, 8, 16, 40]) chk(ex.w8_write_ok(n) === 1, 'write_ok_' + n);\n"
+                     "const tcSnap = new Uint8Array(mem.buffer.slice(70000, 70016));\n"
+                     "failErr(() => ex.w8_write_hi32(), 'out of bounds', 'write_hi32');\n"
+                     "const tcAfter = new Uint8Array(mem.buffer, 70000, 16);\n"
+                     "for (let i = 0; i < 16; i++) chk(tcSnap[i] === tcAfter[i], 'hi32_tc_intact_' + i);\n"
+                     "for (let k = 0; k < 4; k++) failErr(() => ex.w8_write_negcap(k), 'out of bounds', 'negcap_' + k);\n"
+                     "failErr(() => ex.w8_write_badb(), 'u8-vec or str', 'write_badb');\n"
+                     "failErr(() => ex.w8_write_big(0), 'out of bounds', 'write_big_p');\n"
+                     "chk(ex.w8_write_big(1) === 5, 'write_big_cap_ok');\n"
+                     "failErr(() => ex.w8_write_big(2), 'out of bounds', 'write_big_negcap');\n"
+                     "failErr(() => ex.w8_cat_bad(0, 42), 'Expected string', 'cat_bad_l');\n"
+                     "failErr(() => ex.w8_cat_bad(1, 42), 'Expected string', 'cat_bad_r');\n"
+                     "for (const [fn, tag] of [[(p,c)=>ex.w8_write_at(p,c), 'str'], [(p,c)=>ex.w8_write_u8_at(p,c), 'u8']]) {\n"
+                     "  failErr(() => fn(0, 16), 'null pointer', tag + '_null');\n"
+                     "  failErr(() => fn(100, 16), 'out of bounds', tag + '_100');\n"
+                     "  failErr(() => fn(4095, 16), 'out of bounds', tag + '_4095');\n"
+                     "  failErr(() => fn(4096, 3), 'out of bounds', tag + '_cap3');\n"
+                     "  const mlim = mem.buffer.byteLength;\n"
+                     "  failErr(() => fn(mlim - 4, 16), 'out of bounds', tag + '_mlim4');\n"
+                     "  failErr(() => fn(mlim, 16), 'out of bounds', tag + '_mlim');\n"
+                     "  const tailSave = new Uint8Array(mem.buffer.slice(mlim - 5, mlim));\n"
+                     "  chk(fn(mlim - 5, 5) === 5, tag + '_mlim5_ok');\n"
+                     "  const tailNow = new Uint8Array(mem.buffer, mlim - 5, 5);\n"
+                     "  const expB = tag === 'str' ? [104,101,108,108,111] : [66,66,66,66,66];\n"
+                     "  for (let i = 0; i < 5; i++) chk(tailNow[i] === expB[i], tag + '_mlim5_b' + i);\n"
+                     "  new Uint8Array(mem.buffer, mlim - 5, 5).set(tailSave);\n"
+                     "}\n"
+                     "if (ex.alien_wasm_gc_stress) {\n"
+                     "  ex.alien_wasm_gc_stress(1);\n"
+                     "  const gc0 = ex.alien_wasm_gc_stress_count();\n"
+                     "  got.ints = ''; got.floats = '';\n"
+                     "  chk(ex.w8_parity() > 0 && got.ints === expInts && got.floats === expFloats, 'gc_stress_parity');\n"
+                     "  chk(ex.w8_write_ok(12) === 1 && ex.w8_cstr_len(11) === 11, 'gc_stress_ffi');\n"
+                     "  chk(ex.alien_wasm_gc_stress_count() > gc0, 'gc_stress_ran');\n"
+                     "  ex.alien_wasm_gc_stress(0);\n"
+                     "}\n"
+                     "const oldLen = mem.buffer.byteLength;\n"
+                     "mem.grow(1);\n"
+                     "const newLen = mem.buffer.byteLength;\n"
+                     "chk(newLen === oldLen + 65536, 'mem_grow_1');\n"
+                     "chk(ex.w8_write_at(oldLen + 16, 16) === 5, 'grow_write_str');\n"
+                     "chk(Buffer.from(new Uint8Array(mem.buffer, oldLen + 16, 5)).toString('ascii') === 'hello', 'grow_write_str_val');\n"
+                     "chk(ex.w8_write_u8_at(oldLen + 32, 16) === 5, 'grow_write_u8');\n"
+                     "chk(new Uint8Array(mem.buffer, oldLen + 32, 5).every((b) => b === 66), 'grow_write_u8_val');\n"
+                     "chk(ex.w8_write_at(newLen - 5, 5) === 5, 'grow_mlim5_ok');\n"
+                     "failErr(() => ex.w8_write_at(newLen - 4, 5), 'out of bounds', 'grow_mlim4_fail');\n"
+                     "console.log(errs.length === 0 ? 'W8_OK' : ('W8_FAIL:' + errs.slice(0, 12).join(',')));\n")))
+         (c0 (sh/exec-cmd (list alien "-O0" "--target" "wasm32-web" "--lib" "--file" src "--out-obj" wo0) ""))
+         (c1 (sh/exec-cmd (list alien "-O1" "--target" "wasm32-web" "--lib" "--verify-ir" "--file" src "--out-obj" wo1) ""))
+         (c2 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--lib" "--wasm-no-eh" "--wasm-no-simd" "--wasm-no-tail-call" "--wasm-min-pages" "1" "--gc-size" "1048576" "--verify-ir" "--file" src "--out-obj" wf) ""))
+         (c3 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--lib" "--wasm-embedded" "--verify-ir" "--file" src "--out-obj" we) ""))
+         (c4 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-web" "--lib" "--verify-ir" "--file" src "--out-obj" weh) ""))
+         (f0 (report (and (fx= (vec-ref c0 0) 0) (fx= (vec-ref c1 0) 0) (fx= (vec-ref c2 0) 0) (fx= (vec-ref c3 0) 0) (fx= (vec-ref c4 0) 0))
+                     "wave8 compile (-O0 + -O1 + fast + emb + eh + --verify-ir)"
+                     (cat (vec-ref c0 2) "|" (vec-ref c1 2) "|" (vec-ref c2 2) "|" (vec-ref c3 2) "|" (vec-ref c4 2))))
+         (f1 (if (or (not (fx= f0 0)) (not (fx= f-ora 0)) (null node)) 0
+               (let* ((r0 (sh/exec-cmd (list node js wo0 "1" expect-fmt) ""))
+                      (r1 (sh/exec-cmd (list node js wo1 "1" expect-fmt) ""))
+                      (r2 (sh/exec-cmd (list node js wf "0" expect-fmt) ""))
+                      (r3 (sh/exec-cmd (list node js we "0" expect-fmt) ""))
+                      (r4 (sh/exec-cmd (list node js weh "1" expect-fmt) "")))
+                 (report (and (fx= (vec-ref r0 0) 0) (equal (s/trim (vec-ref r0 1)) "W8_OK")
+                              (fx= (vec-ref r1 0) 0) (equal (s/trim (vec-ref r1 1)) "W8_OK")
+                              (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) "W8_OK")
+                              (fx= (vec-ref r3 0) 0) (equal (s/trim (vec-ref r3 1)) "W8_OK")
+                              (fx= (vec-ref r4 0) 0) (equal (s/trim (vec-ref r4 1)) "W8_OK"))
+                         "wave8 full audit matrix (-O0/-O1/fast/emb/eh + gc-stress + grow + x86-64 parity) node"
+                         (cat "o0=" (vec-ref r0 1) (vec-ref r0 2) "|o1=" (vec-ref r1 1) (vec-ref r1 2)
+                              "|fast=" (vec-ref r2 1) (vec-ref r2 2) "|emb=" (vec-ref r3 1) (vec-ref r3 2)
+                              "|eh=" (vec-ref r4 1) (vec-ref r4 2))))))
+         (f2 (if (or (not (fx= f0 0)) (not (fx= f-ora 0)) (null bun)) 0
+               (let* ((r1 (sh/exec-cmd (list bun js wf "0" expect-fmt) ""))
+                      (r2 (sh/exec-cmd (list bun js we "0" expect-fmt) ""))
+                      (r3 (sh/exec-cmd (list bun js weh "1" expect-fmt) "")))
+                 (report (and (fx= (vec-ref r1 0) 0) (equal (s/trim (vec-ref r1 1)) "W8_OK")
+                              (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) "W8_OK")
+                              (fx= (vec-ref r3 0) 0) (equal (s/trim (vec-ref r3 1)) "W8_OK"))
+                         "wave8 full audit matrix (fast/emb/eh + gc-stress + grow + x86-64 parity) bun"
+                         (cat "fast=" (vec-ref r1 1) (vec-ref r1 2) "|emb=" (vec-ref r2 1) (vec-ref r2 2)
+                              "|eh=" (vec-ref r3 1) (vec-ref r3 2)))))))
+    (fx+ f-churn (fx+ f-ora (fx+ f0 (fx+ f1 f2))))))
+
 ;; Entry point: compile native x86-64 baseline and all Wasm32 flag variants, verify parity and bytecode properties.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien "build/alien")
@@ -1658,7 +2058,8 @@
          (f17 (run-wave6-suite alien tdir node bun))
          (f18 (run-u24-xqp-align-suite alien js tdir node bun))
          (f19 (run-wave7-suite alien tdir node bun))
-         (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 (fx+ f16 (fx+ f17 (fx+ f18 f19))))))))))))))))))))
+         (f20 (run-wave8-suite alien tdir node bun))
+         (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 (fx+ f16 (fx+ f17 (fx+ f18 (fx+ f19 f20)))))))))))))))))))))
          (_rm (sh/rm-rf tdir)))
     (print (cat "=== wasm32_codegen_opt_test: " (if (fx= fails 0) "ALL PASS" (cat "FAIL=" (str fails))) " ==="))
     (if (fx= fails 0) 0 1)))
