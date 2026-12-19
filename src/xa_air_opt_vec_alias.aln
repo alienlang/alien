@@ -1,0 +1,276 @@
+;;; ============================================================================
+;;; Overlapping-Lap Vector Tails & Alias-Guarded Cell Register Promotion (-O2)
+;;; ============================================================================
+;;; Clean-room AIR-L loop passes inspired by anthropics/rattle (Anthropic PBC,
+;;; Apache-2.0; design in docs/ALIEN-VEC-TAILS-ALIAS-DESIGN.md):
+;;;   1. Overlapping-lap vector tails (Path 1A map + Path 1B direct-IV write-only
+;;;      single-latch SLP): preserves the canonical 2-block hot vector loop
+;;;      (vhdr_W -> vbody_W -> vhdr_W) and emits a cold 1-shot overlapping final
+;;;      lap diamond (vtail_chk_W -> vtail_body_W -> vdone_W -> H(iv_end)).
+;;;   2. Alias-guarded cell register promotion (Mode RO + Mode RMW) over packed
+;;;      typed vectors (f64-vec, f32-vec, i64-vec, i32-vec, u8-vec).
+
+;;; ============================================================================
+;;; 1. Overlapping-Lap Vector Tails (Path 1A Map & Path 1B Single-Latch SLP)
+;;; ============================================================================
+
+;; True when induction record `iv` is a canonical mode-0 strict-< unit-stride upward IV (step 8 if tagged, 1 if raw).
+(def xa-air-opt-lv-iv-mode0-unit-p (iv)
+  (and (vecp iv)
+       (eq (vec-ref iv 8) 'add)
+       (fx= (vec-ref iv 5) (if (vec-ref iv 2) 8 1))
+       (not (vec-ref iv 11))
+       (not (vec-ref iv 13))
+       (or (null (vec-ref iv 14)) (fx= (vec-ref iv 14) 0))
+       (not (vec-ref iv 15))))
+
+;; True when Path 1A map (`fn`, `iv`, `spec`) is eligible for 1-shot overlapping-lap vector tails (fail closed).
+(def xa-air-opt-lv-map-ovl-ok-p (fn iv spec)
+  (let* ((attrs (xa-air-fn-attrs fn))
+         (ety (vec-ref spec 0))
+         (expr (vec-ref spec 7))
+         (tag (car expr))
+         (wasm-p (xa-air-v-has-attr-p attrs "tgt-wasm")))
+    (and (not (xa-air-opt-licm-tag-p attrs "acr-preempt"))
+         (not (xa-air-opt-licm-tag-p attrs "opt-size"))
+         (xa-air-opt-lv-iv-mode0-unit-p iv)
+         (not (or (eq tag 'fused) (eq tag 'i32t)))
+         (not (and (or (eq tag 'u8-sat) (eq tag 'u8-rng)) (eq (nth 1 expr) 'self)))
+         (null (xa-air-opt-lv-map-ovf-kind ety expr))
+         (not (and (equal ety "i64") (eq tag 'bin) (equal (nth 1 expr) "v.mul")))
+         (not (xa-air-dual-str-mem-p (vec-ref spec 4) (xa-air-opt-lv-expr-vecs expr)))
+         (or (not wasm-p) (not (or (equal ety "f32") (equal ety "f64")))))))
+
+;; Emit exact 8-byte alignment guards `(ml & 7) == 0` and `(b0 & 7) == 0` for tagged IVs (`pval = t`).
+(def xa-air-opt-lv-ovl-align-chks (iv ml b0 ms conds fx)
+  (if (not (vec-ref iv 2))
+    (cons conds ms)
+    (let* ((am (xa-air-opt-loop-emit ms "lv_am" "i64" "l.and" (list ml (list 'imm-i 7)) fx))
+           (cm (xa-air-opt-loop-emit (cdr am) "lv_cm" "b1" "l.eq" (list (car am) (list 'imm-i 0)) fx))
+           (ab (xa-air-opt-loop-emit (cdr cm) "lv_ab" "i64" "l.and" (list b0 (list 'imm-i 7)) fx))
+           (cb (xa-air-opt-loop-emit (cdr ab) "lv_cb" "b1" "l.eq" (list (car ab) (list 'imm-i 0)) fx)))
+      (cons (cons (car cm) (cons (car cb) conds)) (cdr cb)))))
+
+;; Emit overflow-checked `chk` block `lim = ml - w*step; br (!ovf && b0 <= lim) -> t-nm else f-nm`.
+;; Returns `(list lim blk taken)`.
+(def xa-air-opt-lv-ovl-chk-blk (chk-nm ml b0 (wstep i64) t-nm f-nm taken fx)
+  (let* ((ms0 (xa-air-opt-loop-ms taken))
+         (lm (xa-air-opt-loop-emit2 ms0 "lv_lm" "i64" "lv_lo" "b1" "l.sub.ovf"
+               (list ml (list 'imm-i wstep)) fx))
+         (nf (xa-air-opt-lv-u-noflags (list (nth 1 lm)) (nth 2 lm) fx nil))
+         (cle (xa-air-opt-loop-emit (cdr nf) "lv_cl" "b1" "l.le" (list b0 (nth 0 lm)) fx))
+         (ok (xa-air-opt-loop-all (cons (car cle) (car nf)) (cdr cle) fx))
+         (blk (xa-air-mk-blk -1 chk-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr ok) 0)))
+                (xa-air-mk-term "br" (list (car ok) (list 'blk-ref t-nm nil) (list 'blk-ref f-nm nil)) nil nil)
+                nil)))
+    (list (nth 0 lm) blk (vec-ref (cdr ok) 1))))
+
+;; Emit the cold tail-check block `vtail_chk_W` and done/zeroupper block `vdone_W` shared by Path 1A and Path 1B:
+;; computes `ml_end = lim + w*step`, `iv_end = fix(ml_end)`, and `rem_p = (xv < ml_end)` inside `vtail_chk_W`,
+;; keeping `vdone_W` strictly `v.zeroupper`-only (or empty on 128-bit arms).
+;; Returns `(list tc-blk vd-blk tb-nm vd-nm taken)`.
+(def xa-air-opt-lv-ovl-tail-shell (lp iv fx vh lim (w i64) vz-nm taken)
+  (let* ((bi (vec-ref fx 1))
+         (hnm (vec-ref lp 5))
+         (tc-nm (xa-air-opt-loop-fresh-blk hnm "_vt" 0 bi taken))
+         (t1 (put taken tc-nm t))
+         (tb-nm (xa-air-opt-loop-fresh-blk hnm "_vtb" 0 bi t1))
+         (t2 (put t1 tb-nm t))
+         (vd-nm (if (null vz-nm) (xa-air-opt-loop-fresh-blk hnm "_vd" 0 bi t2) vz-nm))
+         (t3 (put t2 vd-nm t))
+         (ms0 (xa-air-opt-loop-ms t3))
+         (me (xa-air-opt-loop-emit ms0 "lv_me" "i64" "l.add" (list lim (list 'imm-i (fx* w (vec-ref iv 5)))) fx))
+         (ie (if (vec-ref iv 2)
+               (xa-air-opt-loop-emit (cdr me) "lv_ie" "val" "l.fix.word" (list (car me)) fx)
+               me))
+         (rp (xa-air-opt-loop-emit (cdr ie) "lv_rp" "b1" "l.lt" (list (nth 4 vh) (car me)) fx))
+         (tc-blk (xa-air-mk-blk -1 tc-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr rp) 0)))
+                   (xa-air-mk-term "br" (list (car rp) (list 'blk-ref tb-nm nil) (list 'blk-ref vd-nm nil)) nil nil)
+                   nil))
+         (hvars-end (xa-air-opt-l-fmm-put (nth 2 vh) (vec-ref iv 0) (car ie) 0 nil))
+         (vd-blk (if (null vz-nm)
+                   (xa-air-mk-blk -1 vd-nm nil (vec)
+                     (xa-air-opt-loop-jump (list 'blk-ref hnm hvars-end)) nil)
+                   (xa-air-opt-lv-avx2-vz vd-nm hnm hvars-end))))
+    (list tc-blk vd-blk tb-nm vd-nm tc-nm (vec-ref (cdr rp) 1))))
+
+;; Build Path 1A 1-shot overlapping-lap tail diamond around an eligible map arm at width `w`:
+;; returns `(list vh-redir tc-blk tb-blk vd-blk taken)` or nil when `vbody` exceeds 16 instructions.
+(def xa-air-opt-lv-ovl-map-tail (lp iv fx vh vbody lim (w i64) vz-nm mdst msrcs vsc spw vty taken)
+  (if (fx> (vec-len (xa-air-blk-insts vbody)) 16)
+    nil
+    (let* ((sh (xa-air-opt-lv-ovl-tail-shell lp iv fx vh lim w vz-nm taken))
+           (tc-blk (nth 0 sh))
+           (vd-blk (nth 1 sh))
+           (tb-nm (nth 2 sh))
+           (vd-nm (nth 3 sh))
+           (tc-nm (nth 4 sh))
+           (t1 (nth 5 sh))
+           (ms-tb (xa-air-opt-lv-map-body-insts lim mdst msrcs vsc iv spw vty fx t1))
+           (tb-blk (xa-air-mk-blk -1 tb-nm nil (xa-air-list-to-vec (reverse (vec-ref ms-tb 0)))
+                     (xa-air-opt-loop-jump (list 'blk-ref vd-nm nil)) nil))
+           (vh-red (xa-air-opt-lv-avx2-hexit (nth 0 vh) tc-nm)))
+      (list vh-red tc-blk tb-blk vd-blk (vec-ref ms-tb 1)))))
+
+;; True when every value tree in worklist `wl` is deterministic for overlapping-lap tails: rejects `v.fma`, `l.fmsub`,
+;; `i64` `v.mul`, and (on `tgt-wasm`) any FP arithmetic op (`f32` rejected outright; `f64` pure load/fill leaves only).
+(def- xa-air-opt-lv-slp-tree-ovl-ok-p (wl ety wasm-p seen)
+  (cond
+    ((null wl) t)
+    ((null (car wl)) (xa-air-opt-lv-slp-tree-ovl-ok-p (cdr wl) ety wasm-p seen))
+    (t
+     (let* ((nd (car wl)) (tag (car nd)))
+       (cond
+         ((or (eq tag 'l) (eq tag 'i) (eq tag 'if32) (eq tag 'if32-nz) (eq tag 'ii32) (eq tag 'ii8) (eq tag 'ii8w))
+          (xa-air-opt-lv-slp-tree-ovl-ok-p (cdr wl) ety wasm-p seen))
+         ((eq tag 'idg)
+          (if (has seen (nth 1 nd))
+            (xa-air-opt-lv-slp-tree-ovl-ok-p (cdr wl) ety wasm-p seen)
+            (xa-air-opt-lv-slp-tree-ovl-ok-p (cons (nth 2 nd) (cdr wl)) ety wasm-p (put seen (nth 1 nd) t))))
+         ((or (eq tag 'ish) (eq tag 'idv))
+          (xa-air-opt-lv-slp-tree-ovl-ok-p (cons (nth 2 nd) (cdr wl)) ety wasm-p seen))
+         ((eq tag 'isl)
+          (xa-air-opt-lv-slp-tree-ovl-ok-p (append (cdr (cdr nd)) (cdr wl)) ety wasm-p seen))
+         ((eq tag 'o)
+          (let ((op (nth 1 nd)))
+            (if (or (equal op "v.fma") (equal op "l.fmsub")
+                    (and (equal ety "i64") (equal op "v.mul"))
+                    (and wasm-p (or (equal ety "f64") (equal ety "f32"))))
+              nil
+              (xa-air-opt-lv-slp-tree-ovl-ok-p (cons (nth 2 nd) (cons (nth 3 nd) (cdr wl))) ety wasm-p seen))))
+         ((eq tag 'u)
+          (if (and wasm-p (or (equal ety "f64") (equal ety "f32")))
+            nil
+            (xa-air-opt-lv-slp-tree-ovl-ok-p (cons (nth 2 nd) (cdr wl)) ety wasm-p seen)))
+         ((eq tag 'f)
+          (let ((op (nth 1 nd)))
+            (if (or (equal op "v.fma") (equal op "l.fmsub")
+                    (and wasm-p (or (equal ety "f64") (equal ety "f32"))))
+              nil
+              (xa-air-opt-lv-slp-tree-ovl-ok-p (append (cdr (cdr nd)) (cdr wl)) ety wasm-p seen))))
+         (t nil))))))
+
+;; True when dispatch pair list `ps` contains zero `'noov`/`'noov2` same-vector overlap guards.
+(def- xa-air-opt-lv-slp-no-noov-p (ps)
+  (cond
+    ((null ps) t)
+    ((and (pairp (car ps)) (or (eq (car (car ps)) 'noov) (eq (car (car ps)) 'noov2))) nil)
+    (t (xa-air-opt-lv-slp-no-noov-p (cdr ps)))))
+
+;; Verify all store groups `gs` have 1 direct-IV zero-offset store per distinct destination base: returns dst-set or nil.
+(def- xa-air-opt-lv-slp-dsts-ok (gs iv0 fx (eb i64) seen)
+  (if (null gs)
+    seen
+    (let* ((gr (car gs))
+           (es (vec-ref gr 5))
+           (e (if (and (pairp es) (null (cdr es))) (car es) nil))
+           (db (vec-ref gr 2))
+           (dk (if (pairp db) (str db) "")))
+      (if (and (not (null e))
+               (not (has seen dk))
+               (fx= (nth 7 e) 11)
+               (not (null (nth 9 e)))
+               (xa-air-opt-lv-idx-ok-p (nth 9 e) (nth 6 e) eb iv0 fx))
+        (xa-air-opt-lv-slp-dsts-ok (cdr gs) iv0 fx eb (put seen dk t))
+        nil))))
+
+;; Verify all load leaves `lds` are direct-IV zero-offset streams targeting bases outside `dst-set`.
+(def- xa-air-opt-lv-slp-lds-ok-p (lds dst-set iv0 fx (eb i64))
+  (if (null lds)
+    t
+    (let* ((x (car lds))
+           (bk (if (pairp (nth 1 x)) (str (nth 1 x)) "")))
+      (if (and (not (has dst-set bk))
+               (fx= (nth 5 x) 11)
+               (not (null (nth 7 x)))
+               (xa-air-opt-lv-idx-ok-p (nth 7 x) (nth 4 x) eb iv0 fx))
+        (xa-air-opt-lv-slp-lds-ok-p (cdr lds) dst-set iv0 fx eb)
+        nil))))
+
+;; True when single-latch SLP (`fn`, original `iv0`, `plan`) is eligible for Path 1B overlapping-lap vector tails.
+(def xa-air-opt-lv-slp-ovl-ok-p (fn iv0 plan fx)
+  (let* ((attrs (xa-air-fn-attrs fn))
+         (wasm-p (xa-air-v-has-attr-p attrs "tgt-wasm")))
+    (if (not (and (not (null plan))
+                  (not (xa-air-opt-licm-tag-p attrs "acr-preempt"))
+                  (not (xa-air-opt-licm-tag-p attrs "opt-size"))
+                  (xa-air-opt-lv-iv-mode0-unit-p iv0)
+                  (eq (vec-ref plan 5) 's)
+                  (null (vec-ref plan 7))
+                  (xa-air-opt-lv-slp-no-noov-p (vec-ref plan 3))))
+      nil
+      (let* ((ety (vec-ref plan 0))
+             (eb (xa-air-opt-lv-eb ety))
+             (ts (xa-air-opt-lv-ms-trees (vec-ref plan 2) nil)))
+        (if (or (fx<= eb 0)
+                (and wasm-p (equal ety "f32"))
+                (not (xa-air-opt-lv-slp-tree-ovl-ok-p ts ety wasm-p (map))))
+          nil
+          (let* ((dsts (xa-air-opt-lv-slp-dsts-ok (vec-ref plan 2) iv0 fx eb (map)))
+                 (lds (if (null dsts) nil (car (xa-air-opt-lv-vt-leaves ts nil nil)))))
+            (and (not (null dsts))
+                 (xa-air-opt-lv-slp-lds-ok-p lds dsts iv0 fx eb))))))))
+
+;; Stage D1 for Path 1B overlapping-lap SLP: checks `b0 >= 0`, `lim_128 = ml - W128*step` (no ovf), `b0 <= lim_128`,
+;; `ml + step` (no ovf), and exact 8-byte alignment when `pval`. Returns `(list b0 lim128 c1 ms1 ml)` or nil.
+(def xa-air-opt-lv-u-d1-ovl (iv dk cx fx)
+  (let* ((b0 (xa-air-opt-loop-b0 iv dk (xa-air-opt-loop-ms (vec-ref dk 3)) fx))
+         (rl (xa-air-opt-lv-ev (vec-ref iv 4) cx nil (cdr b0) nil 0))
+         (xl (if (or (null rl) (nth 3 rl)) nil
+               (xa-air-opt-loop-emit2 (nth 1 rl) "lv_xl" "i64" "lv_xo" "b1" "l.sub.ovf"
+                 (list (nth 0 rl) (xa-air-iop (vec-ref iv 12))) fx)))
+         (xn (if (null xl) nil
+               (xa-air-opt-loop-emit2 (nth 2 xl) "lv_xn" "i64" "lv_xw" "b1" "l.add.ovf"
+                 (list (nth 0 rl) (xa-air-iop (vec-ref iv 5))) fx))))
+    (if (null xn)
+      nil
+      (let* ((nf (xa-air-opt-lv-u-noflags (list (nth 1 xl) (nth 1 xn)) (nth 2 xn) fx nil))
+             (c0 (xa-air-opt-loop-emit (cdr nf) "lv_nn" "b1" "l.ge" (list (car b0) (xa-air-iop 0)) fx))
+             (c1 (xa-air-opt-loop-emit (cdr c0) "lv_x1" "b1" "l.le" (list (car b0) (nth 0 xl)) fx))
+             (cs0 (list (car c1) (car c0) (car (car nf))))
+             (al (xa-air-opt-lv-ovl-align-chks iv (nth 0 rl) (car b0) (cdr c1) cs0 fx))
+             (a1 (xa-air-opt-loop-all (car al) (cdr al) fx)))
+        (list (car b0) (nth 0 xl) (car a1) (cdr a1) (nth 0 rl))))))
+
+;; Build Path 1B 1-shot overlapping-lap tail diamond around an eligible SLP arm at width `w`:
+;; returns `(list vh-redir tc-blk tb-blk vd-blk taken)` or nil when `vbody` exceeds 16 insts or emission fails.
+(def xa-air-opt-lv-ovl-slp-tail (lp iv fx cx plan (w i64) lim vh vbody vz-nm bm rsel taken)
+  (if (fx> (vec-len (xa-air-blk-insts vbody)) 16)
+    nil
+    (let* ((sh (xa-air-opt-lv-ovl-tail-shell lp iv fx vh lim w vz-nm taken))
+           (tc-blk (nth 0 sh))
+           (vd-blk (nth 1 sh))
+           (tb-nm (nth 2 sh))
+           (vd-nm (nth 3 sh))
+           (tc-nm (nth 4 sh))
+           (t1 (nth 5 sh))
+           (ms-pre (if (vec-ref iv 2)
+                     (xa-air-opt-loop-emit (xa-air-opt-loop-ms t1) "lv_tl" "val" "l.fix.word" (list lim) fx)
+                     (cons lim (xa-air-opt-loop-ms t1))))
+           (iv-lim (car ms-pre))
+           (pre-rev (vec-ref (cdr ms-pre) 0))
+           (t2 (vec-ref (cdr ms-pre) 1))
+           (hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
+           (hvars-lim (xa-air-opt-l-fmm-put (nth 2 vh) (vec-ref iv 0) iv-lim 0 nil))
+           (env-t (xa-air-r2m-merge-map (map-keys (nth 0 rsel)) (nth 0 rsel)
+                    (xa-air-vsum-bind-map hps hvars-lim (map))))
+           (wc-t (xa-air-opt-lv-u-run lp iv fx env-t t2))
+           (keep0 (if (null wc-t) nil (xa-air-opt-lv-slp-keep (reverse (vec-ref wc-t 2)) (map) nil)))
+           (vty (list 'vec (vec-ref plan 0) w))
+           (ms-t (if (null wc-t) nil
+                   (xa-air-opt-lv-slp-groups plan 0 cx (vec-ref wc-t 0) bm (vec-ref wc-t 3) vty
+                     (vec (append keep0 pre-rev) (vec-ref wc-t 6) (map)) nil))))
+      (if (null ms-t)
+        nil
+        (let ((tb-blk (xa-air-mk-blk -1 tb-nm nil (xa-air-list-to-vec (reverse (vec-ref ms-t 0)))
+                        (xa-air-opt-loop-jump (list 'blk-ref vd-nm nil)) nil))
+              (vh-red (xa-air-opt-lv-avx2-hexit (nth 0 vh) tc-nm)))
+          (list vh-red tc-blk tb-blk vd-blk (vec-ref ms-t 1)))))))
+
+;;; ============================================================================
+;;; 2. Alias-Guarded Cell Register Promotion (Populated in Wave 2B)
+;;; ============================================================================
+
+;; Entry point for Wave 2B alias-guarded cell register promotion phase: returns `(list fn done cnt)`.
+(def xa-air-opt-cp-phase (fn done (cnt i64) (left i64))
+  (list fn done cnt))

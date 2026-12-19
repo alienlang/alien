@@ -1280,12 +1280,12 @@
          (xa-air-opt-lv-fused-bcast (cdr scs) vty (cdr b) fx (cons (car b) acc))))))
 
 ;; One arm of a dual-width map at `w` lanes: the vector header `X <= lim` (exit redirected to the `v.zeroupper` block
-;; `vz-nm` when given), a preheader `pre-nm` broadcasting the prepared scalar `msc` (nil: none, see
-;; xa-air-opt-lv-map-sc-val) at that width, and the map body. Returns (list vhdr-blk pre-blk body-blk vh-name taken
-;; hvars).
-(def xa-air-opt-lv-map-arm (fx lp iv spec (w i64) lim msc mdst msrcs pre-nm vb-nm vz-nm vh-args taken)
+;; `vz-nm` when given, or to a 1-shot overlapping-lap tail diamond when `ovl-p` is true and `ninsts(vbody) <= 16`),
+;; a preheader `pre-nm` broadcasting the prepared scalar `msc` at that width, and the map body.
+;; Returns `(list vhdr-blk pre-blk body-blk vh-name taken hvars ovl-tail)`.
+(def xa-air-opt-lv-map-arm (fx lp iv spec (w i64) lim msc mdst msrcs pre-nm vb-nm vz-nm vh-args taken ovl-p)
   (if (eq (car (vec-ref spec 7)) 'i32t)
-    (xa-air-opt-lv-i32t-arm fx lp iv spec w lim msc mdst msrcs pre-nm vb-nm vz-nm vh-args taken)
+    (append (xa-air-opt-lv-i32t-arm fx lp iv spec w lim msc mdst msrcs pre-nm vb-nm vz-nm vh-args taken) (list nil))
     (let* ((vty (list 'vec (vec-ref spec 0) w)) (vh (xa-air-opt-lv-mk-vhdr lp iv fx lim nil vb-nm nil taken))
            (bc (cond
                  ((or (eq (car (vec-ref spec 7)) 'u8-sat) (eq (car (vec-ref spec 7)) 'u8-rng))
@@ -1298,15 +1298,23 @@
            (spw (vec (vec-ref spec 0) (vec-ref spec 1) (vec-ref spec 2) w (vec-ref spec 4) (vec-ref spec 5) (vec-ref spec 6)
                      (vec-ref spec 7)))
            (body (xa-air-opt-lv-map-body vb-nm (nth 1 vh) (nth 2 vh) (nth 3 vh) (nth 4 vh) mdst msrcs (car bc) nil nil iv spw vty fx
-                   (vec-ref (cdr bc) 1))))
-      (list (if (null vz-nm) (nth 0 vh) (xa-air-opt-lv-avx2-hexit (nth 0 vh) vz-nm))
-            (xa-air-mk-blk -1 pre-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr bc) 0)))
-              (xa-air-opt-loop-jump (list 'blk-ref (nth 1 vh) vh-args)) nil)
-            (car body) (nth 1 vh) (cdr body) (nth 2 vh)))))
+                   (vec-ref (cdr bc) 1)))
+           (ovl (if ovl-p
+                  (xa-air-opt-lv-ovl-map-tail lp iv fx vh (car body) lim w vz-nm mdst msrcs (car bc) spw vty (cdr body))
+                  nil)))
+      (if (not (null ovl))
+        (list (nth 0 ovl)
+              (xa-air-mk-blk -1 pre-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr bc) 0)))
+                (xa-air-opt-loop-jump (list 'blk-ref (nth 1 vh) vh-args)) nil)
+              (car body) (nth 1 vh) (nth 4 ovl) (nth 2 vh) (list (nth 1 ovl) (nth 2 ovl) (nth 3 ovl)))
+        (list (if (null vz-nm) (nth 0 vh) (xa-air-opt-lv-avx2-hexit (nth 0 vh) vz-nm))
+              (xa-air-mk-blk -1 pre-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr bc) 0)))
+                (xa-air-opt-loop-jump (list 'blk-ref (nth 1 vh) vh-args)) nil)
+              (car body) (nth 1 vh) (cdr body) (nth 2 vh) nil)))))
 
 ;; Dual-width elementwise/clamp map: prepares scalar operands once in the dispatch block, checks `L - W * step`, and
 ;; uses an `lv-avx2` select to run the W-lane 256-bit arm (with `v.zeroupper` exit) or the 128-bit arm before the
-;; untouched scalar remainder loop. Returns `(new-fn . (vh2-name vh4-name))` or nil.
+;; untouched scalar remainder loop (or 1-shot overlapping-lap tail diamond when eligible).
 (def- xa-air-opt-lv-emit-map-dual (fn fx lp iv spec dk pr mdst msrcs conds ms)
   (let* ((expr (vec-ref spec 7))
          (scv (cond ((or (eq (car expr) 'u8-sat) (eq (car expr) 'u8-rng)) (list nil conds ms))
@@ -1319,50 +1327,72 @@
                     ((eq (car expr) 'i32t)
                      (xa-air-opt-lv-i32t-mat-scs (nth 3 expr) lp fx (vec-ref dk 2) conds ms nil))
                     (t (xa-air-opt-lv-map-sc-val (vec-ref spec 0) expr lp fx (vec-ref dk 2) conds ms))))
-         (wide (xa-air-opt-lv-map-wide spec)))
+         (wide (xa-air-opt-lv-map-wide spec))
+         (ovl-p (xa-air-opt-lv-map-ovl-ok-p fn iv spec)))
     (if (null scv) nil
       (let* ((l4 (xa-air-opt-loop-emit (nth 2 scv) "lv_v4" "i64" "l.sub"
                    (list (vec-ref pr 2) (list 'imm-i (fx* wide (vec-ref iv 5)))) fx))
+             (b0r (if (or ovl-p (and (eq (car expr) 'i32t) (nth 4 expr))) (xa-air-opt-loop-b0 iv dk (cdr l4) fx) nil))
              (c8 (if (and (eq (car expr) 'i32t) (nth 4 expr))
-                   (let* ((b0 (xa-air-opt-loop-b0 iv dk (cdr l4) fx)))
-                     (xa-air-opt-loop-emit (cdr b0) "lv_c8" "b1" "l.le" (list (car b0) (car l4)) fx))
+                   (xa-air-opt-loop-emit (cdr b0r) "lv_c8" "b1" "l.le" (list (car b0r) (car l4)) fx)
                    nil))
-             (all (xa-air-opt-loop-all (if (null c8) (nth 1 scv) (cons (car c8) (nth 1 scv)))
-                    (if (null c8) (cdr l4) (cdr c8)) fx))
+             (cs0 (if (null c8) (nth 1 scv) (cons (car c8) (nth 1 scv))))
+             (ms0 (cond ((not (null c8)) (cdr c8)) ((not (null b0r)) (cdr b0r)) (t (cdr l4))))
+             (al (if ovl-p (xa-air-opt-lv-ovl-align-chks iv (vec-ref pr 2) (car b0r) ms0 cs0 fx) (cons cs0 ms0)))
+             (all (xa-air-opt-loop-all (car al) (cdr al) fx))
              (nm (xa-air-opt-lv-u-dual-names lp fx (vec-ref (cdr all) 1)))
              (dps (xa-air-sroa-param-vars (vec-ref dk 1) nil)) (pwf-idx (vec-ref spec 6))
              (vh-args (if (fx>= pwf-idx 0) (xa-air-opt-l-fmm-put dps pwf-idx (xa-air-iop 1) 0 nil) dps))
              (no-w2 (and (equal (vec-ref spec 0) "i64") (eq (car expr) 'bin) (equal (nth 1 expr) "v.mul")))
              (arm2 (if no-w2 nil
                      (xa-air-opt-lv-map-arm fx lp iv spec (vec-ref spec 3) (vec-ref pr 1) (nth 0 scv) mdst msrcs (vec-ref nm 3)
-                       (vec-ref nm 5) nil vh-args (vec-ref nm 7))))
+                       (vec-ref nm 5) nil vh-args (vec-ref nm 7) ovl-p)))
              (arm4 (xa-air-opt-lv-map-arm fx lp iv spec wide (car l4) (nth 0 scv) mdst msrcs (vec-ref nm 2) (vec-ref nm 4)
-                     (vec-ref nm 6) vh-args (if no-w2 (vec-ref nm 7) (nth 4 arm2))))
+                     (vec-ref nm 6) vh-args (if no-w2 (vec-ref nm 7) (nth 4 arm2)) ovl-p))
+             (ov4 (nth 6 arm4))
+             (chk256-nm (if (not (null ov4))
+                          (xa-air-opt-loop-fresh-blk (vec-ref lp 5) "_lv2" 0 (vec-ref fx 1) (nth 4 arm4))
+                          nil))
+             (chk256-r (if (null chk256-nm) nil
+                         (let* ((ce (xa-air-opt-loop-emit (xa-air-opt-loop-ms (put (nth 4 arm4) chk256-nm t))
+                                      "lv_c4" "b1" "l.le" (list (car b0r) (car l4)) fx)))
+                           (cons (xa-air-mk-blk -1 chk256-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr ce) 0)))
+                                   (xa-air-mk-term "br" (list (car ce) (list 'blk-ref (vec-ref nm 2) nil)
+                                                              (list 'blk-ref (vec-ref nm 3) nil)) nil nil) nil)
+                                 (vec-ref (cdr ce) 1)))))
+             (tk4 (if (null chk256-r) (nth 4 arm4) (cdr chk256-r)))
              (r512 (if (or (and (or (equal (vec-ref spec 0) "f64") (equal (vec-ref spec 0) "i64")) (fx= wide 4))
                            (and (or (equal (vec-ref spec 0) "f32") (equal (vec-ref spec 0) "i32")) (fx= wide 8))
                            (and (equal (vec-ref spec 0) "i8") (fx= wide 32)))
-                     (xa-air-opt-lv-map-avx512 fx lp iv spec dk wide (car l4) scv mdst msrcs vh-args (vec-ref nm 1) (nth 4 arm4)) nil))
-             (sel (xa-air-opt-lv-avx2-sel (vec-ref nm 1) (vec-ref nm 2) (vec-ref nm 3) (if (null r512) (nth 4 arm4) (nth 3 r512)) fx))
+                     (xa-air-opt-lv-map-avx512 fx lp iv spec dk wide (vec-ref pr 2) (car l4) scv mdst msrcs vh-args (vec-ref nm 1) tk4 ovl-p) nil))
+             (sel (xa-air-opt-lv-avx2-sel (vec-ref nm 1) (if (null chk256-nm) (vec-ref nm 2) chk256-nm)
+                    (vec-ref nm 3) (if (null r512) tk4 (nth 3 r512)) fx))
              (dblk (xa-air-opt-loop-disp-blk dk (cdr all)
                      (xa-air-mk-term "br" (list (car all) (list 'blk-ref (if (null r512) (vec-ref nm 1) (nth 0 r512)) nil) (list 'blk-ref (vec-ref lp 5) dps)) nil nil)))
-             (vz (xa-air-opt-lv-avx2-vz (vec-ref nm 6) (vec-ref lp 5) (nth 5 arm4)))
-             (tail-blks (if no-w2
-                          (list (xa-air-mk-blk -1 (vec-ref nm 3) nil (vec)
-                                  (xa-air-opt-loop-jump (list 'blk-ref (vec-ref lp 5) dps)) nil))
-                          (list (nth 1 arm2) (nth 0 arm2) (nth 2 arm2))))
+             (arm4-blks (if (not (null ov4))
+                          (cons (car chk256-r) (append (list (nth 1 arm4) (nth 0 arm4) (nth 2 arm4)) ov4))
+                          (list (nth 1 arm4) (nth 0 arm4) (nth 2 arm4)
+                                (xa-air-opt-lv-avx2-vz (vec-ref nm 6) (vec-ref lp 5) (nth 5 arm4)))))
+             (tail-blks (cond
+                          (no-w2 (list (xa-air-mk-blk -1 (vec-ref nm 3) nil (vec)
+                                         (xa-air-opt-loop-jump (list 'blk-ref (vec-ref lp 5) dps)) nil)))
+                          ((not (null (nth 6 arm2)))
+                           (append (list (nth 1 arm2) (nth 0 arm2) (nth 2 arm2)) (nth 6 arm2)))
+                          (t (list (nth 1 arm2) (nth 0 arm2) (nth 2 arm2)))))
              (vhs (if no-w2 (list (nth 3 arm4)) (list (nth 3 arm2) (nth 3 arm4)))))
         (cons (xa-air-opt-lv-avx2-eff
                 (xa-air-opt-loop-assemble fn fx lp (map)
                   (append (cons dblk (if (null r512) nil (nth 1 r512)))
-                    (append (list (car sel) (nth 1 arm4) (nth 0 arm4) (nth 2 arm4) vz) tail-blks))
+                    (append (cons (car sel) arm4-blks) tail-blks))
                   (vec-ref dk 0)))
               (if (null r512) vhs (cons (nth 2 r512) vhs)))))))
 
 ;; The 2-lane (or single-width) map build of xa-air-opt-lv-emit-map-build: broadcasts any scalar operand, builds
-;; `vhdr`, `vbody`, optional `vexit`, and `dblk`.
+;; `vhdr`, `vbody`, optional `vexit` or 1-shot overlapping-lap tail diamond, and `dblk`.
 (def- xa-air-opt-lv-emit-map-w2 (fn fx lp iv spec dk pr mdst msrcs conds ms)
   (let* ((ety (vec-ref spec 0)) (lanes (vec-ref spec 3)) (vty (list 'vec ety lanes)) (expr (vec-ref spec 7))
          (ovf-k (xa-air-opt-lv-map-ovf-kind ety expr))
+         (ovl-p (and (null ovf-k) (xa-air-opt-lv-map-ovl-ok-p fn iv spec)))
          (scp (cond ((eq (car expr) 'fused)
                      (xa-air-opt-lv-fused-broadcasts (nth 2 expr) vty lp fx (vec-ref dk 2) conds ms nil))
                     ((or (eq (car expr) 'u8-sat) (eq (car expr) 'u8-rng))
@@ -1376,7 +1406,10 @@
              (vb (if (eq ovf-k 'mul)
                    (xa-air-opt-loop-emit (cdr vz) "lv_vm" vty "v.broadcast" (list (list 'imm-type vty) (xa-air-iop 32768)) fx)
                    (cons nil (cdr vz))))
-             (all (xa-air-opt-loop-all (nth 1 scp) (cdr vb) fx)) (tk0 (vec-ref (cdr all) 1))
+             (b0r (if ovl-p (xa-air-opt-loop-b0 iv dk (cdr vb) fx) nil))
+             (al (if ovl-p (xa-air-opt-lv-ovl-align-chks iv (vec-ref pr 2) (car b0r) (cdr b0r) (nth 1 scp) fx)
+                   (cons (nth 1 scp) (cdr vb))))
+             (all (xa-air-opt-loop-all (car al) (cdr al) fx)) (tk0 (vec-ref (cdr all) 1))
              (vb-nm (xa-air-opt-loop-fresh-blk (vec-ref lp 5) "_vb" 0 (vec-ref fx 1) tk0))
              (ve-nm (if (not (null ovf-k))
                       (xa-air-opt-loop-fresh-blk (vec-ref lp 5) "_ve" 0 (vec-ref fx 1) (put tk0 vb-nm t))
@@ -1388,6 +1421,9 @@
              (vh (xa-air-opt-lv-mk-vhdr lp iv fx (vec-ref pr 1) eps vb-nm ve-nm tk2))
              (vbody-r (xa-air-opt-lv-map-body vb-nm (nth 1 vh) (nth 2 vh) (nth 3 vh) (nth 4 vh) mdst msrcs vsc
                         (car vb) ovf-k iv spec vty fx (nth 5 vh)))
+             (ovl (if ovl-p
+                    (xa-air-opt-lv-ovl-map-tail lp iv fx vh (car vbody-r) (vec-ref pr 1) lanes nil mdst msrcs vsc spec vty (cdr vbody-r))
+                    nil))
              (dps (xa-air-sroa-param-vars (vec-ref dk 1) nil)) (pwf-idx (vec-ref spec 6))
              (vh-args0 (if (fx>= pwf-idx 0) (xa-air-opt-l-fmm-put dps pwf-idx (xa-air-iop 1) 0 nil) dps))
              (vh-args (if (not (null ovf-k)) (append vh-args0 (list (car vz))) vh-args0))
@@ -1395,10 +1431,13 @@
                       (list (car all) (list 'blk-ref (nth 1 vh) vh-args) (list 'blk-ref (vec-ref lp 5) dps))
                       nil nil))
              (dblk (xa-air-opt-loop-disp-blk dk (cdr all) dterm))
-             (new-blks (if (not (null ovf-k))
-                         (list dblk (nth 0 vh) (car vbody-r)
-                           (xa-air-opt-lv-map-ovf-exit ve-nm lp dps ovf-k fx (cdr vbody-r)))
-                         (list dblk (nth 0 vh) (car vbody-r)))))
+             (new-blks (cond
+                         ((not (null ovf-k))
+                          (list dblk (nth 0 vh) (car vbody-r)
+                            (xa-air-opt-lv-map-ovf-exit ve-nm lp dps ovf-k fx (cdr vbody-r))))
+                         ((not (null ovl))
+                          (list dblk (nth 0 ovl) (car vbody-r) (nth 1 ovl) (nth 2 ovl) (nth 3 ovl)))
+                         (t (list dblk (nth 0 vh) (car vbody-r))))))
         (cons (xa-air-opt-loop-assemble fn fx lp (map) new-blks (vec-ref dk 0)) (nth 1 vh))))))
 
 ;; Materialize each invariant fused operand once, leaving a nil slot for each vector load.
@@ -1467,10 +1506,11 @@
             (or0 (xa-air-opt-loop-emit (cdr b1) "lv_or" vty "v.or" (list (car b0) (car b1)) fx)))
        (xa-air-opt-loop-emit (cdr or0) "lv_vo" vty "v.or" (list vo (car or0)) fx)))))
 
-;; Builds the 128-bit SIMD elementwise map body block: returns `(blk . taken)`.
-(def- xa-air-opt-lv-map-body (vb-nm vh-nm hvars evars xv mdst msrcs vsc v32k ovf-k iv spec vty fx taken)
+;; Core map computation and `v.store` emission at IV value `xv` (shared by `vbody` and 1-shot overlapping tail):
+;; returns `(list comp ms1)` where `comp` is `(res o0 o1 ms)` (nil for `'fused`) and `ms1` holds all instructions.
+(def- xa-air-opt-lv-map-core (xv mdst msrcs vsc iv spec vty fx taken)
   (let* ((ms0 (xa-air-opt-loop-ms taken)) (sc (vec-ref spec 2))
-         (lanes (vec-ref spec 3)) (off (xa-air-opt-lv-byte-off xv iv sc 11 ms0 fx))
+         (off (xa-air-opt-lv-byte-off xv iv sc 11 ms0 fx))
          (expr (vec-ref spec 7))
          (comp (cond ((eq (car expr) 'fused) nil)
                  ((eq (car expr) 'mmt)
@@ -1505,7 +1545,17 @@
                    (list (car vr) (car o0) (car o1) (cdr vr))))))
          (ms1 (if (null comp) (xa-air-opt-lv-fused-map-store expr msrcs vsc mdst off vty fx)
                 (let ((st-ins (xa-air-mk-inst nil "v.store" (list (list 'imm-type vty) mdst (car off) (nth 0 comp)) nil nil nil)))
-                  (vec (cons st-ins (vec-ref (nth 3 comp) 0)) (vec-ref (nth 3 comp) 1) (vec-ref (nth 3 comp) 2)))))
+                  (vec (cons st-ins (vec-ref (nth 3 comp) 0)) (vec-ref (nth 3 comp) 1) (vec-ref (nth 3 comp) 2))))))
+    (cons comp ms1)))
+
+;; Emit straight-line map body instructions + `v.store` at `xv` (no IV step), for overlapping-lap tail blocks.
+(def xa-air-opt-lv-map-body-insts (xv mdst msrcs vsc iv spec vty fx taken)
+  (cdr (xa-air-opt-lv-map-core xv mdst msrcs vsc iv spec vty fx taken)))
+
+;; Builds the 128-bit SIMD elementwise map body block: returns `(blk . taken)`.
+(def- xa-air-opt-lv-map-body (vb-nm vh-nm hvars evars xv mdst msrcs vsc v32k ovf-k iv spec vty fx taken)
+  (let* ((core (xa-air-opt-lv-map-core xv mdst msrcs vsc iv spec vty fx taken))
+         (comp (car core)) (ms1 (cdr core)) (lanes (vec-ref spec 3))
          (vo2 (if (not (null ovf-k))
                 (xa-air-opt-lv-map-ovf-step ovf-k (nth 0 evars) (nth 1 comp) (nth 2 comp) (nth 0 comp) v32k vty ms1 fx)
                 (cons nil ms1)))
