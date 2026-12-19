@@ -407,34 +407,157 @@
               (put4 out o (hermite4 wx0 wx1 wx2 wx3 a0 a1 b0 b1) (hermite4 du0 du1 du2 du3 a0 a1 b0 b1)
                     (hermite4 wx0 wx1 wx2 wx3 c0 c1 d0 d1) (hermite4 du0 du1 du2 du3 c0 c1 d0 d1))))))))
 
-  ;; Unclamped 16-load cell contraction for 'error policy queries (no clamp branches).
-  (def- patch-cell-raw ((f0 f64-vec) (f1 f64-vec) (f2 f64-vec) (f3 f64-vec) (ny i64) (iu i64) (tu f64) (hu f64)
-                        (iv i64) (tv f64) (hv f64) (o i64) (out !f64-vec)) -> !f64-vec
-    (value-weights tu hu wx0 wx1 wx2 wx3
-      (value-weights tv hv wy0 wy1 wy2 wy3
-        (slope-weights tu hu du0 du1 du2 du3
-          (slope-weights tv hv dv0 dv1 dv2 dv3
-            (let* ((i (fx+ (fx* iu ny) iv)) (i1 (fx+ i 1)) (j (fx+ i ny)) (j1 (fx+ j 1))
-                   (v00 (f64-vec-ref f0 i)) (v01 (f64-vec-ref f0 i1))
-                   (v10 (f64-vec-ref f0 j)) (v11 (f64-vec-ref f0 j1))
-                   (x00 (f64-vec-ref f1 i)) (x01 (f64-vec-ref f1 i1))
-                   (x10 (f64-vec-ref f1 j)) (x11 (f64-vec-ref f1 j1))
-                   (y00 (f64-vec-ref f2 i)) (y01 (f64-vec-ref f2 i1))
-                   (y10 (f64-vec-ref f2 j)) (y11 (f64-vec-ref f2 j1))
-                   (m00 (f64-vec-ref f3 i)) (m01 (f64-vec-ref f3 i1))
-                   (m10 (f64-vec-ref f3 j)) (m11 (f64-vec-ref f3 j1))
-                   (a0 (hermite4 wy0 wy1 wy2 wy3 v00 y00 v01 y01)) (a1 (hermite4 wy0 wy1 wy2 wy3 x00 m00 x01 m01))
-                   (b0 (hermite4 wy0 wy1 wy2 wy3 v10 y10 v11 y11)) (b1 (hermite4 wy0 wy1 wy2 wy3 x10 m10 x11 m11))
-                   (c0 (hermite4 dv0 dv1 dv2 dv3 v00 y00 v01 y01)) (c1 (hermite4 dv0 dv1 dv2 dv3 x00 m00 x01 m01))
-                   (d0 (hermite4 dv0 dv1 dv2 dv3 v10 y10 v11 y11)) (d1 (hermite4 dv0 dv1 dv2 dv3 x10 m10 x11 m11)))
-              (put4 out o (hermite4 wx0 wx1 wx2 wx3 a0 a1 b0 b1) (hermite4 du0 du1 du2 du3 a0 a1 b0 b1)
-                    (hermite4 wx0 wx1 wx2 wx3 c0 c1 d0 d1) (hermite4 du0 du1 du2 du3 c0 c1 d0 d1))))))))
-
   ;; Exact binary search for q in [ax[0], ax[hi+1]], returning largest k in [0, hi] with ax[k] <= q (or hi at right end).
   (def- bsearch-axis ((ax f64-vec) (q f64) (lo i64) (hi i64)) -> i64
     (if (fx>= lo hi) lo
       (let ((m (fxshr (fx+ (fx+ lo hi) 1) 1)))
         (if (f64> (f64-vec-ref ax m) q) (bsearch-axis ax q lo (fx- m 1)) (bsearch-axis ax q m hi)))))
+
+  ;; Advances monotonic knot cursor k while k < last and ax[k+1] <= bound (or < bound when strict).
+  (def- adv-knot ((ax f64-vec) (k i64) (last i64) (bound f64) (strict bool)) -> i64
+    (if (fx>= k last) last
+      (let ((nx (f64-vec-ref ax (fx+ k 1))))
+        (if (if strict (f64< nx bound) (not (f64> nx bound)))
+          (adv-knot ax (fx+ k 1) last bound strict) k))))
+
+  ;; Builds a 512-bucket [lo, hi] cell-index accelerator LUT in O(nx + 512) for O(1) unsorted axis bracketing.
+  (def- fill-axis-lut ((ax f64-vec) (lo0 f64) (span f64) (last i64) (b i64) (k i64) (lut !i32-vec)) -> i32-vec
+    (if (fx= b 512) lut
+      (let* ((step (f64/ span 512.0))
+             (xlo (f64+ lo0 (f64* (f64 b) step)))
+             (xhi (f64+ lo0 (f64* (f64 (fx+ b 1)) step)))
+             (k0 (adv-knot ax k last xlo nil))
+             (k1 (adv-knot ax k0 last xhi t))
+             (b2 (fxshl b 1)))
+        (fill-axis-lut ax lo0 span last (fx+ b 1) k0 (i32-vec-set (i32-vec-set lut b2 k0) (fx+ b2 1) k1)))))
+
+  ;; O(1) bucket-accelerated bracket lookup, verified against ax[lo]/ax[hi+1] so results are bit-exact to bsearch-axis.
+  (def- lut-find ((ax f64-vec) (lut i32-vec) (x f64) (lo0 f64) (sc f64) (last i64)) -> i64
+    (let* ((b0 (f64->int (f64* (f64- x lo0) sc)))
+           (b (cond ((fx< b0 0) 0) ((fx>= b0 512) 511) (t b0)))
+           (b2 (fxshl b 1)) (lo (i32-vec-ref lut b2)) (hi (i32-vec-ref lut (fx+ b2 1))))
+      (cond
+        ((and (fx= lo hi) (not (f64< x (f64-vec-ref ax lo)))
+              (or (fx= lo last) (f64< x (f64-vec-ref ax (fx+ lo 1))))) lo)
+        ((and (not (f64< x (f64-vec-ref ax lo)))
+              (or (fx= hi last) (f64< x (f64-vec-ref ax (fx+ hi 1))))) (bsearch-axis ax x lo hi))
+        (t (bsearch-axis ax x 0 last)))))
+
+  ;; Packs the 4 nodal fields (f0, f1, f2, f3) into one interleaved array (4*idx + 0..3) to cut cache lines 4x.
+  (def- pack-fields4 ((f0 f64-vec) (f1 f64-vec) (f2 f64-vec) (f3 f64-vec) (i i64) (n i64) (pf !f64-vec)) -> f64-vec
+    (if (fx>= i n) pf
+      (let ((o (fxshl i 2)))
+        (pack-fields4 f0 f1 f2 f3 (fx+ i 1) n
+          (put4 pf o (f64-vec-ref f0 i) (f64-vec-ref f1 i) (f64-vec-ref f2 i) (f64-vec-ref f3 i))))))
+
+  ;; 8-wide %zmm Hermite value contraction reading (t, h) from th and 4 inputs from src into dst[od..od+b).
+  (def- herm-val-off! ((th &f64-vec) (ot i64) (oh i64) (src &f64-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64)
+                       (dst !f64-vec) (od i64) (k i64) (b i64)) -> !f64-vec
+    (if (fx>= k b) dst
+      (let* ((t0 (f64-vec-ref th (fx+ ot k))) (h (f64-vec-ref th (fx+ oh k))) (u (f64- 1.0 t0))
+             (tt (f64* t0 t0)) (uu (f64* u u))
+             (w0 (f64* (f64+ 1.0 (f64* 2.0 t0)) uu)) (w1 (f64* h (f64* t0 uu)))
+             (w2 (f64* tt (f64- 3.0 (f64* 2.0 t0)))) (w3 (f64* h (f64* tt (f64- t0 1.0))))
+             (res (f64+ (f64+ (f64* w0 (f64-vec-ref src (fx+ o0 k))) (f64* w2 (f64-vec-ref src (fx+ o2 k))))
+                        (f64+ (f64* w1 (f64-vec-ref src (fx+ o1 k))) (f64* w3 (f64-vec-ref src (fx+ o3 k)))))))
+        (herm-val-off! th ot oh src o0 o1 o2 o3 (f64-vec-set dst (fx+ od k) res) od (fx+ k 1) b))))
+
+  ;; 8-wide %zmm Hermite slope contraction reading (t, h) from th and 4 inputs from src into dst[od..od+b).
+  (def- herm-slp-off! ((th &f64-vec) (ot i64) (oh i64) (src &f64-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64)
+                       (dst !f64-vec) (od i64) (k i64) (b i64)) -> !f64-vec
+    (if (fx>= k b) dst
+      (let* ((t0 (f64-vec-ref th (fx+ ot k))) (h (f64-vec-ref th (fx+ oh k))) (u (f64- 1.0 t0))
+             (v (f64/ (f64* 6.0 (f64* t0 u)) h))
+             (w0 (f64- 0.0 v)) (w1 (f64* u (f64- 1.0 (f64* 3.0 t0))))
+             (w3 (f64* t0 (f64- (f64* 3.0 t0) 2.0)))
+             (res (f64+ (f64+ (f64* w0 (f64-vec-ref src (fx+ o0 k))) (f64* v (f64-vec-ref src (fx+ o2 k))))
+                        (f64+ (f64* w1 (f64-vec-ref src (fx+ o1 k))) (f64* w3 (f64-vec-ref src (fx+ o3 k)))))))
+        (herm-slp-off! th ot oh src o0 o1 o2 o3 (f64-vec-set dst (fx+ od k) res) od (fx+ k 1) b))))
+
+  ;; Checks all b queries in q[i..end) are finite and inside [lox,hix] x [loy,hiy].
+  (def- tile-in-dom? ((q f64-vec) (lox f64) (hix f64) (loy f64) (hiy f64) (i i64) (end i64)) -> bool
+    (if (fx>= i end) t
+      (let* ((j (fxshl i 1)) (x (f64-vec-ref q j)) (y (f64-vec-ref q (fx+ j 1))))
+        (and (not (f64< x lox)) (not (f64> x hix)) (not (f64< y loy)) (not (f64> y hiy))
+             (f64= x x) (f64= y y) (tile-in-dom? q lox hix loy hiy (fx+ i 1) end)))))
+
+  ;; Gathers O(1)-LUT cell indices (iu in idx[0..b), iv in idx[128..128+b)) in place (zero allocation).
+  (def- gather-bi-idx! ((ax f64-vec) (ay f64-vec) (lx i32-vec) (ly i32-vec) (lox f64) (scx f64) (lastx i64)
+                        (loy f64) (scy f64) (lasty i64) (q f64-vec) (base i64) (k i64) (b i64) (idx !i32-vec)) -> !i32-vec
+    (if (fx>= k b) idx
+      (let* ((j (fxshl (fx+ base k) 1)) (x (f64-vec-ref q j)) (y (f64-vec-ref q (fx+ j 1)))
+             (iu (lut-find ax lx x lox scx lastx)) (iv (lut-find ay ly y loy scy lasty)))
+        (gather-bi-idx! ax ay lx ly lox scx lastx loy scy lasty q base (fx+ k 1) b
+          (i32-vec-set (i32-vec-set idx k iu) (fx+ 128 k) iv)))))
+
+  ;; Computes (tu, hu, tv, hv) into th[0..512) from idx[0..b)/idx[128..128+b) (zero alloc).
+  (def- gather-bi-th! ((ax f64-vec) (ay f64-vec) (q f64-vec) (idx &i32-vec) (base i64) (k i64) (b i64) (th !f64-vec)) -> !f64-vec
+    (if (fx>= k b) th
+      (let* ((j (fxshl (fx+ base k) 1)) (x (f64-vec-ref q j)) (y (f64-vec-ref q (fx+ j 1)))
+             (iu (i32-vec-ref idx k)) (iv (i32-vec-ref idx (fx+ 128 k)))
+             (xu (f64-vec-ref ax iu)) (hu (f64- (f64-vec-ref ax (fx+ iu 1)) xu))
+             (yv (f64-vec-ref ay iv)) (hv (f64- (f64-vec-ref ay (fx+ iv 1)) yv))
+             ((t1 !f64-vec) (f64-vec-set (f64-vec-set th k (f64/ (f64- x xu) hu)) (fx+ 128 k) hu))
+             ((t2 !f64-vec) (f64-vec-set (f64-vec-set t1 (fx+ 256 k) (f64/ (f64- y yv) hv)) (fx+ 384 k) hv)))
+        (gather-bi-th! ax ay q idx base (fx+ k 1) b t2))))
+
+  ;; Gathers 4 cell corner values (pf[p+sh], pf[p+sh+2], pf[p+sh+4], pf[p+sh+6]) into s1[0..512) (zero alloc!).
+  (def- gather-pf4! ((pf f64-vec) (idx &i32-vec) (ny4 i64) (sh i64) (k i64) (b i64) (s1 !f64-vec)) -> !f64-vec
+    (if (fx>= k b) s1
+      (let* ((p (fx+ (fx+ (fx* (i32-vec-ref idx k) ny4) (fxshl (i32-vec-ref idx (fx+ 128 k)) 2)) sh))
+             ((a1 !f64-vec) (f64-vec-set (f64-vec-set s1 k (f64-vec-ref pf p)) (fx+ 128 k) (f64-vec-ref pf (fx+ p 2))))
+             ((a2 !f64-vec) (f64-vec-set (f64-vec-set a1 (fx+ 256 k) (f64-vec-ref pf (fx+ p 4))) (fx+ 384 k) (f64-vec-ref pf (fx+ p 6)))))
+        (gather-pf4! pf idx ny4 sh (fx+ k 1) b a2))))
+
+  ;; Scatters [val, fx, fy, fxy] from s1[0..512) into out[4*base..4*(base+b)).
+  (def- scatter-bi4! ((s1 &f64-vec) (base i64) (k i64) (b i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k b) out
+      (scatter-bi4! s1 base (fx+ k 1) b
+        (put4 out (fxshl (fx+ base k) 2)
+              (f64-vec-ref s1 k) (f64-vec-ref s1 (fx+ 128 k))
+              (f64-vec-ref s1 (fx+ 256 k)) (f64-vec-ref s1 (fx+ 384 k))))))
+
+  ;; Zero-alloc 8-wide %zmm tiled 'error-policy bicubic batch driver (B = 128, 4 reused L1 buffers, 0 per-tile alloc).
+  (def- patch-batch-lut ((ax f64-vec) (ay f64-vec) (lx i32-vec) (ly i32-vec) (pf f64-vec)
+                         (f0 f64-vec) (f1 f64-vec) (f2 f64-vec) (f3 f64-vec)
+                         (lox f64) (hix f64) (scx f64) (lastx i64)
+                         (loy f64) (hiy f64) (scy f64) (lasty i64) (ny4 i64)
+                         (q f64-vec) (i i64) (n i64) (idx !i32-vec) (th !f64-vec)
+                         (s1 !f64-vec) (s2 !f64-vec) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let* ((rem (fx- n i)) (b (if (fx< rem 128) rem 128)) (end (fx+ i b)))
+        (if (not (tile-in-dom? q lox hix loy hiy i end))
+          (patch-batch-lut ax ay lx ly pf f0 f1 f2 f3 lox hix scx lastx loy hiy scy lasty ny4
+                           q end n idx th s1 s2 (patch-batch-gen ax ay f0 f1 f2 f3 'error q i end out))
+          (let* (((idx1 !i32-vec) (gather-bi-idx! ax ay lx ly lox scx lastx loy scy lasty q i 0 b idx))
+                 ((th1 !f64-vec) (gather-bi-th! ax ay q idx1 i 0 b th))
+                 ((g0 !f64-vec) (gather-pf4! pf idx1 ny4 0 0 b s1))
+                 ((r0 !f64-vec) (herm-val-off! th1 256 384 g0 0 128 256 384 s2 0 0 b))
+                 ((r1 !f64-vec) (herm-slp-off! th1 256 384 g0 0 128 256 384 r0 512 0 b))
+                 ((g1 !f64-vec) (gather-pf4! pf idx1 ny4 1 0 b g0))
+                 ((r2 !f64-vec) (herm-val-off! th1 256 384 g1 0 128 256 384 r1 128 0 b))
+                 ((r3 !f64-vec) (herm-slp-off! th1 256 384 g1 0 128 256 384 r2 640 0 b))
+                 ((g2 !f64-vec) (gather-pf4! pf idx1 ny4 ny4 0 b g1))
+                 ((r4 !f64-vec) (herm-val-off! th1 256 384 g2 0 128 256 384 r3 256 0 b))
+                 ((r5 !f64-vec) (herm-slp-off! th1 256 384 g2 0 128 256 384 r4 768 0 b))
+                 ((g3 !f64-vec) (gather-pf4! pf idx1 ny4 (fx+ ny4 1) 0 b g2))
+                 ((r6 !f64-vec) (herm-val-off! th1 256 384 g3 0 128 256 384 r5 384 0 b))
+                 ((r7 !f64-vec) (herm-slp-off! th1 256 384 g3 0 128 256 384 r6 896 0 b))
+                 ((o0 !f64-vec) (herm-val-off! th1 0 128 r7 0 128 256 384 g3 0 0 b))
+                 ((o1 !f64-vec) (herm-slp-off! th1 0 128 r7 0 128 256 384 o0 128 0 b))
+                 ((o2 !f64-vec) (herm-val-off! th1 0 128 r7 512 640 768 896 o1 256 0 b))
+                 ((o3 !f64-vec) (herm-slp-off! th1 0 128 r7 512 640 768 896 o2 384 0 b))
+                 ((out1 !f64-vec) (scatter-bi4! o3 i 0 b out)))
+            (patch-batch-lut ax ay lx ly pf f0 f1 f2 f3 lox hix scx lastx loy hiy scy lasty ny4
+                             q end n idx1 th1 o3 r7 out1))))))
+
+  ;; General fallback batch loop over subrange [i..end).
+  (def- patch-batch-gen ((ax f64-vec) (ay f64-vec) (f0 f64-vec) (f1 f64-vec) (f2 f64-vec) (f3 f64-vec) (p sym)
+                         (q f64-vec) (i i64) (end i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i end) out
+      (let ((j (fx* i 2)))
+        (patch-batch-gen ax ay f0 f1 f2 f3 p q (fx+ i 1) end
+                         (patch-into ax ay f0 f1 f2 f3 p (f64-vec-ref q j) (f64-vec-ref q (fx+ j 1)) (fx* i 4) out)))))
 
   ;; Evaluates [value, fx, fy, fxy] at (x, y) into out[o..o+4), or four NaNs outside an 'error domain.
   (def- patch-into ((ax f64-vec) (ay f64-vec) (f0 f64-vec) (f1 f64-vec) (f2 f64-vec) (f3 f64-vec) (p sym)
@@ -472,41 +595,25 @@
           (r/Ok v) (r/Err "interp: grid coordinate outside domain or overflow")))
       (r/Err "interp: invalid bicubic grid")))
 
-  ;; Fast 'error-policy batch loop with hoisted domain bounds and matched binary-search bracketing.
-  (def- patch-batch-err ((ax f64-vec) (ay f64-vec) (f0 f64-vec) (f1 f64-vec)
-                         (f2 f64-vec) (f3 f64-vec) (lox f64) (hix f64) (lastx i64)
-                         (loy f64) (hiy f64) (lasty i64) (ny i64)
-                         (q f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i n) out
-      (let* ((j (fxshl i 1)) (x (f64-vec-ref q j)) (y (f64-vec-ref q (fx+ j 1))) (o (fxshl i 2)))
-        (if (or (f64< x lox) (f64> x hix) (f64< y loy) (f64> y hiy) (not (f64= x x)) (not (f64= y y)))
-          (let ((nan (f64/ 0.0 0.0)))
-            (patch-batch-err ax ay f0 f1 f2 f3 lox hix lastx loy hiy lasty ny
-                             q (fx+ i 1) n (put4 out o nan nan nan nan)))
-          (let* ((iu (bsearch-axis ax x 0 lastx))
-                 (iv (bsearch-axis ay y 0 lasty))
-                 (xu (f64-vec-ref ax iu)) (hu (f64- (f64-vec-ref ax (fx+ iu 1)) xu)) (tu (f64/ (f64- x xu) hu))
-                 (yv (f64-vec-ref ay iv)) (hv (f64- (f64-vec-ref ay (fx+ iv 1)) yv)) (tv (f64/ (f64- y yv) hv)))
-            (patch-batch-err ax ay f0 f1 f2 f3 lox hix lastx loy hiy lasty ny
-                             q (fx+ i 1) n (patch-cell-raw f0 f1 f2 f3 ny iu tu hu iv tv hv o out)))))))
-
-  ;; Packs one value/gradient row per query point using hoisted 'error bounds or general policy lookup.
+  ;; Packs one value/gradient row per query point using hoisted 'error bounds (+ O(1) LUT + %zmm tiles) or general lookup.
   (def- patch-batch ((ax f64-vec) (ay f64-vec) (f0 f64-vec) (f1 f64-vec) (f2 f64-vec) (f3 f64-vec) (p sym)
                      (q f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
     (if (and (eq p 'error) (fx= i 0))
       (let* ((nx (f64-vec-len ax)) (ny (f64-vec-len ay)) (lastx (fx- nx 2)) (lasty (fx- ny 2))
              (lox (f64-vec-ref ax 0)) (hix (f64-vec-ref ax (fx- nx 1)))
-             (loy (f64-vec-ref ay 0)) (hiy (f64-vec-ref ay (fx- ny 1))))
-        (patch-batch-err ax ay f0 f1 f2 f3 lox hix lastx loy hiy lasty ny q 0 n out))
+             (loy (f64-vec-ref ay 0)) (hiy (f64-vec-ref ay (fx- ny 1)))
+             (spx (f64- hix lox)) (spy (f64- hiy loy))
+             (scx (f64/ 512.0 spx)) (scy (f64/ 512.0 spy))
+             (gn (fx* nx ny)))
+        (if (and (fx>= n 256) (fx>= (fxshl n 2) gn) (fx>= nx 8) (fx>= ny 8) (fx<= gn 65536)
+                 (finite? spx) (f64> spx 0.0) (finite? scx) (finite? spy) (f64> spy 0.0) (finite? scy))
+          (let ((lx (fill-axis-lut ax lox spx lastx 0 0 (i32-vec-make 1024 0)))
+                (ly (fill-axis-lut ay loy spy lasty 0 0 (i32-vec-make 1024 0)))
+                (pf (pack-fields4 f0 f1 f2 f3 0 gn (f64-vec-make (fxshl gn 2) 0.0))))
+            (patch-batch-lut ax ay lx ly pf f0 f1 f2 f3 lox hix scx lastx loy hiy scy lasty (fxshl ny 2)
+                             q 0 n (i32-vec-make 256 0) (f64-vec-make 512 0.0) (f64-vec-make 512 0.0) (f64-vec-make 1024 0.0) out))
+          (patch-batch-gen ax ay f0 f1 f2 f3 p q i n out)))
       (patch-batch-gen ax ay f0 f1 f2 f3 p q i n out)))
-
-  ;; General fallback batch loop supporting all boundary policies and degenerate span ranges.
-  (def- patch-batch-gen ((ax f64-vec) (ay f64-vec) (f0 f64-vec) (f1 f64-vec) (f2 f64-vec) (f3 f64-vec) (p sym)
-                         (q f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i n) out
-      (let ((j (fx* i 2)))
-        (patch-batch-gen ax ay f0 f1 f2 f3 p q (fx+ i 1) n
-                         (patch-into ax ay f0 f1 f2 f3 p (f64-vec-ref q j) (f64-vec-ref q (fx+ j 1)) (fx* i 4) out)))))
 
   ;; Packs rows for a grid with a nonzero frame, scaling each point in and its row out.
   (def- framed-patch-batch ((g InterpGrid) (q f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
