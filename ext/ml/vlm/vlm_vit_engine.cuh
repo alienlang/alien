@@ -197,7 +197,8 @@ static inline int vlm_run_encode_qwen(VlmEngine *eng, const VlmEncodeRequest *re
         }
     };
     build_tiles(cu_seq, tiles_full); build_tiles(cu_win, tiles_win);
-    uint32_t *d_tiles_full = (uint32_t *)eng->d_prefill_pos_3d;
+    /* Place tile maps inside idle d_merger_h after d_pos_hw (2560*Np B >> 10*N B for all valid configs). */
+    uint32_t *d_tiles_full = (uint32_t *)(d_pos_hw + (size_t)2 * (size_t)N);
     uint32_t *d_tiles_win  = d_tiles_full + tiles_full.size();
     uint8_t *st_p = (uint8_t *)eng->h_stage;
     size_t o_win = 0, b_win = win_idx.size() * 4u;
