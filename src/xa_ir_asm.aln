@@ -2657,12 +2657,13 @@
           (0 (let ((rk1 (if (and rk-ok (not (xa-stream-local-lbl-p (nth 1 ins))) (not (xa-stream-xdbg-ins-p ins))) nil rk-ok)))
                (xa-stream-fenv-scan rest elbl user-p rk1 has59 hasll r11-c cmp-c ej avx-c)))
           (9 (let* ((tgt (nth 1 ins))
+                    (self-p (and (not (null elbl)) (equal tgt elbl)))
                     (rk1 (if (and rk-ok
                                   (or (not (xa-stream-abi-callee-p tgt))
-                                      (and (equal tgt elbl)
+                                      (and self-p
                                            (not (and user-p (xa-stream-flags-dead-p rest 16 elbl))))))
                            nil rk-ok)))
-               (xa-stream-fenv-scan rest elbl user-p rk1 has59 hasll r11-c cmp-c ej avx-c)))
+               (xa-stream-fenv-scan rest elbl user-p rk1 has59 hasll r11-c cmp-c (or ej self-p) avx-c)))
           (59 (xa-stream-fenv-scan rest elbl user-p (if hasll nil rk-ok) t hasll r11-c cmp-c ej avx-c))
           (15 (let* ((lbl (nth 2 ins)) (el (and (not (null elbl)) (equal lbl elbl))) (ll (or (xa-stream-local-lbl-p lbl) el)))
                 (xa-stream-fenv-scan rest elbl user-p (if (and ll has59) nil rk-ok) has59 (or hasll ll) r11-c cmp-c (or ej el) avx-c)))

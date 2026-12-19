@@ -2141,3 +2141,20 @@
           (xa-air-opt-licm-st-check (xa-air-opt-cg-ci32-r2bs-ok-p) "r3ci-loc-r2bs-eb0-foldm-o1dom-guards"))
     nil))
 
+;; Direct AIR-L text harness for `xa-air-opt-dom-stride-bce-fn`.
+(def xa-air-dom-stride-bce-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m0 (cdr pr))
+             (f1 (xa-air-opt-dom-stride-bce-fn (car (xa-air-mod-funcs m0)))))
+        (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (list f1) (xa-air-mod-attrs m0)))))))
+
+;; Direct AIR-L text harness for `xa-air-opt-dom-load-fwd-fn`.
+(def xa-air-dom-load-fwd-text ((txt str)) -> str
+  (let ((pr (xa-air-parse-str txt)))
+    (if (null (car pr)) (error (cdr pr))
+      (let* ((m0 (cdr pr))
+             (f1 (xa-air-opt-dom-load-fwd-fn (car (xa-air-mod-funcs m0)))))
+        (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (list f1) (xa-air-mod-attrs m0)))))))
+
+
