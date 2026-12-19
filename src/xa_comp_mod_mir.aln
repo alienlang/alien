@@ -94,7 +94,7 @@
                (ir-list (nth 0 payload))
                (new-cmod (nth 1 payload))
                (opt (xa-peephole-for-mod ir-list new-cmod))
-               (nsst (xa-stream-add-fn-ir-user opt 4194304 sst)))
+               (nsst (xa-stream-add-fn-ir-user-mode opt 4194304 sst (xa-air-fn-user-stream-mode afn))))
           (xa-air-compile-fns-tgt-facts-loop (cdr funcs) fn-lbl-map data-map new-cmod fast-ra-p nsst target nogc-fns nhr-ctx))))))
 
 ;; Sequentially compile AIR-L functions through the x86-64 AIR backend, peephole-optimize, and stream into `sst`.
@@ -119,7 +119,7 @@
                (ir-list (nth 0 payload))
                (new-mod (nth 1 payload))
                (opt (if (xa-cmod-sandbox-p new-mod) (xa-peephole-for-mod ir-list new-mod) (xa-peephole-o2 ir-list)))
-               (streamed (xa-par-stream-fn opt sst sdefs))
+               (streamed (xa-par-stream-fn-mode opt sst sdefs (xa-air-fn-user-stream-mode afn)))
                (nsst (car streamed))
                (nsdefs (cdr streamed)))
           (xa-air-par-compile-chunk-loop (cdr funcs) fn-lbl-map data-map
