@@ -245,17 +245,33 @@
        "  return 0;\n"
        "}\n"))
 
-;; Minimal WASI runner script for Node execution of wasm32-wasi modules.
+;; Minimal pure-JS WASI preview1 runner for Node execution of wasm32-wasi modules.
+;; Re-fetches `inst.exports.memory.buffer` on every call so `memory.grow` (8 MiB -> 44+ MiB in pure_los)
+;; cannot hit Node v22 `node:wasi` uvwasi stale-buffer SIGSEGV (`rc=139`).
 (def- node-wasi-js () -> str
   (cat "const fs = require('node:fs');\n"
-       "const { WASI } = require('node:wasi');\n"
-       "(async () => {\n"
-       "  const w = new WASI({ version: 'preview1', args: ['m'], returnOnExit: true });\n"
-       "  const m = await WebAssembly.compile(fs.readFileSync(process.argv[2]));\n"
-       "  const imp = typeof w.getImportObject === 'function' ? w.getImportObject() : { wasi_snapshot_preview1: w.wasiImport };\n"
-       "  const inst = await WebAssembly.instantiate(m, imp);\n"
-       "  process.exitCode = w.start(inst);\n"
-       "})().catch(e => { console.error(e); process.exit(2); });\n"))
+       "let inst;\n"
+       "const dv = () => new DataView(inst.exports.memory.buffer);\n"
+       "const u8 = () => new Uint8Array(inst.exports.memory.buffer);\n"
+       "const imp = { wasi_snapshot_preview1: {\n"
+       "  fd_write(fd, iov, n, nw) {\n"
+       "    const d = dv(), b = u8(); let t = 0;\n"
+       "    for (let i = 0; i < n; i++, iov += 8) {\n"
+       "      const p = d.getUint32(iov, true), l = d.getUint32(iov + 4, true);\n"
+       "      if (p + l > b.length) return 21;\n"
+       "      fs.writeSync(fd === 2 ? 2 : 1, b.subarray(p, p + l)); t += l;\n"
+       "    }\n"
+       "    d.setUint32(nw, t, true); return 0;\n"
+       "  },\n"
+       "  fd_read(fd, iov, n, nr) { dv().setUint32(nr, 0, true); return 0; },\n"
+       "  clock_time_get(id, pr, out) { dv().setBigUint64(out, process.hrtime.bigint(), true); return 0; },\n"
+       "  proc_exit(c) { throw Object.assign(new Error('exit'), { code: c }); }\n"
+       "} };\n"
+       "const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));\n"
+       "inst = new WebAssembly.Instance(mod, imp);\n"
+       "let rc = 0;\n"
+       "try { inst.exports._start(); } catch (e) { if (e && typeof e.code === 'number') rc = e.code; else { console.error(e); rc = 2; } }\n"
+       "process.exitCode = rc;\n"))
 
 ;; Compile and run one binary on x86-64 (-O1, -O2, GC64K), AArch64 (qemu), and optional Wasm32 (node).
 (def- run-matrix ((label str) (src str) (caps str) (want str) (do-wasm bool) (pin1 bool)
