@@ -1149,7 +1149,9 @@
       (equal nm "rt_p384_mont_mul_hw") (equal nm "rt_p384_mont_sq_hw")
       (equal nm "rt_p384_add_hw") (equal nm "rt_p384_sub_hw") (equal nm "rt_p384_lookup_hw")
       (equal nm "rt_modexp_hw_probe") (equal nm "rt_mont_mul_hw")
-      (equal nm "rt_mont_sqr_hw") (equal nm "rt_mont_gather_hw") (equal nm "rt_mont_rmodn_hw")
+      (equal nm "rt_mont_sqr_hw") (equal nm "rt_mont_gather_hw")
+      (equal nm "rt_mont_amm_ifma20_hw") (equal nm "rt_mont_amm_ifma40_hw")
+      (equal nm "rt_mont_amm_ifma20_x2_hw") (equal nm "rt_mont_gather_zmm_hw")
       (equal nm "rt_ffi_bmi2_probe")
       (equal nm "rt_ffi_leb128_dec_bmi2") (equal nm "rt_ffi_leb128_enc_bmi2")
       (equal nm "rt_bytes_notstr") (equal nm "rt_f64_xmm0_to_int")
@@ -1167,7 +1169,8 @@
       (equal nm "rt_keccak1x_absorb_avx512") (equal nm "rt_keccak4x_hw")
       (equal nm "rt_ntt_avx2") (equal nm "rt_pqmul_avx2")
       (equal nm "rt_ecc_lookup_hw") (equal nm "rt_p384_lookup_hw")
-      (equal nm "rt_mont_gather_hw")
+      (equal nm "rt_mont_gather_hw") (equal nm "rt_mont_gather_zmm_hw")
+      (equal nm "rt_mont_amm_ifma20_hw") (equal nm "rt_mont_amm_ifma40_hw") (equal nm "rt_mont_amm_ifma20_x2_hw")
       (equal nm "rt_adler32_hw") (equal nm "rt_crc32_ieee_hw") (equal nm "rt_crc32c_hw")
       (equal nm "rt_x64_u8_copy_fast") (equal nm "rt_x64_u8_copy_avx512")))
 
@@ -1178,7 +1181,7 @@
       (equal nm "rt_fe25519_mul_hw") (equal nm "rt_fe25519_sq_hw")
       (equal nm "rt_p256_mont_mul_hw") (equal nm "rt_p256_mont_sq_hw")
       (equal nm "rt_p384_mont_mul_hw") (equal nm "rt_p384_mont_sq_hw")
-      (equal nm "rt_mont_mul_hw") (equal nm "rt_mont_sqr_hw") (equal nm "rt_mont_rmodn_hw")
+      (equal nm "rt_mont_mul_hw") (equal nm "rt_mont_sqr_hw")
       (equal nm "rt_ffi_leb128_dec_bmi2") (equal nm "rt_ffi_leb128_enc_bmi2")))
 
 ;; Template-pinned `rt` media HW leaves (`x64-hw-leaf`, SHA-256 pinned to x86-64 template shards) whose AVX2 modes are

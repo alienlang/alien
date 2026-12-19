@@ -83,6 +83,10 @@
       (lambda () -> str (str (apply bytes-modexp-ct (list 42 "a" m3)))))
     (assert-fails "mod-not-str" "Expected string"
       (lambda () -> str (str (apply bytes-modexp-ct (list "a" "b" 42)))))
+    (assert-fails "x2-base1-not-str" "Expected string"
+      (lambda () -> str (str (apply bytes-modexp-ct-x2 (list 42 "a" m3 "a" "b" m3)))))
+    (assert-fails "x2-mod2-not-str" "Expected string"
+      (lambda () -> str (str (apply bytes-modexp-ct-x2 (list "a" "b" m3 "a" "b" 42)))))
     (assert-fails "direct-sha1-not-str" "Expected string"
       (lambda () -> str (bytes-sha1 (dyn 42))))
     (assert-fails "direct-hmac-key-not-str" "Expected string"
@@ -99,6 +103,10 @@
       (lambda () -> str (bytes-modexp-ct (dyn 42) "a" m3)))
     (assert-fails "direct-mod-not-str" "Expected string"
       (lambda () -> str (bytes-modexp-ct "a" "b" (dyn 42))))
+    (assert-fails "direct-x2-base2-not-str" "Expected string"
+      (lambda () -> str (bytes-modexp-ct-x2 "a" "b" m3 (dyn 42) "b" m3)))
+    (assert-fails "direct-x2-mod2-not-str" "Expected string"
+      (lambda () -> str (bytes-modexp-ct-x2 "a" "b" m3 "a" "b" (dyn 42))))
     ;; ML-KEM sub-freeze-compress-at endpoint boundary regressions (o=-1, n=-2^60 no-op; o=1, n=2^60-1 fails closed).
     (let ((v0 (ntt/sub-freeze-compress-at (i64-vec-make 4 77) -1 (i64-vec-make 4 3) 0 -1152921504606846976 1))
           (ov (xa-try (lambda () -> str
