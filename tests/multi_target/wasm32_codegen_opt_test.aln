@@ -1629,7 +1629,9 @@
        "       (str 100000) \",\" (str 999999) \",\" (str 1000000) \",\" (str 9999999) \",\" (str 10000000) \",\"\n"
        "       (str 99999999) \",\" (str 100000000) \",\" (str 999999999) \",\" (str 1000000000) \",\"\n"
        "       (str 4294967295) \",\" (str 4294967296) \",\" (str -4294967295) \",\" (str -4294967296) \",\"\n"
-       "       (str 1152921504606846975) \",\" (str -1152921504606846976)))\n"
+       "       (str 1152921504606846975) \",\" (str -1152921504606846976) \",\"\n"
+       "       (str (- -9223372036854775807 1)) \",\" (str (+ (* 2 9223372036854775807) 1)) \",\"\n"
+       "       (str (- 0 (+ (* 2 9223372036854775807) 1)))))\n"
        "(def- fmt-floats () -> str\n"
        "  (cat (f64->str 0.0) \",\" (f64->str -0.0) \",\" (f64->str 1.0) \",\" (f64->str -1.0) \",\"\n"
        "       (f64->str 9.0) \",\" (f64->str 10.0) \",\" (f64->str 99.0) \",\" (f64->str 100.0) \",\"\n"
@@ -1645,6 +1647,7 @@
        "       (f64->str 1e-5) \",\" (f64->str 5e-324) \",\" (f64->str -5e-324) \",\"\n"
        "       (f64->str 1.7976931348623157e308) \",\" (f64->str -1.7976931348623157e308) \",\"\n"
        "       (f64->str 0.9999999999999999) \",\" (f64->str 1.0000000000000002) \",\" (f64->str 4294967295.5) \",\"\n"
+       "       (f64->str (bits->f64 18446744073709551615)) \",\" (f64->str (bits->f64 9218868437227405313)) \",\"\n"
        "       (f64->str (f64/ 0.0 0.0)) \",\" (f64->str (f64/ 1.0 0.0)) \",\" (f64->str (f64/ -1.0 0.0))))\n"))
 
 ;; Tight `--wasm-max-pages` (12, 16, 24, 40) and host-capped `--wasm-import-memory` (12, 24, no `--wasm-max-pages`)
@@ -1710,6 +1713,268 @@
                                       (cat (vec-ref r 1) (vec-ref r 2)))))))
                  (fx+ f1 f2))))))
     (fx+ (run-one "12") (fx+ (run-one "16") (fx+ (run-one "24") (fx+ (run-one "40") (fx+ fi0 (fx+ (run-imp "12") (run-imp "24")))))))))
+
+;; Wave 8 audit regressions: hot `-O2 --wasm-embedded` diamond skip (no unpruned dead-block SSA/runtime leak),
+;; tight-page two-phase churn (12..16 pages via bounded largest-free-hole GC fallback), large allocation
+;; recovery after churn, and repeated `xa-try` OOM rollback integrity across Node and Bun.
+(def- run-wave8-audit-fixes ((alien str) (tdir str) (node (? str)) (bun (? str))) -> i64 (!io !fs !exec)
+  (let* ((dsrc (sh/path-join tdir "w8_dm.aln"))
+         (dbin (sh/path-join tdir "w8_dm_x64"))
+         (dw2 (sh/path-join tdir "w8_dm_o2.wasm"))
+         (dw1 (sh/path-join tdir "w8_dm_o1.wasm"))
+         (djs (sh/path-join tdir "w8_dm.mjs"))
+         (psrc (sh/path-join tdir "w8_tp2.aln"))
+         (pjs (sh/path-join tdir "w8_tp2.mjs"))
+         (pimp2 (sh/path-join tdir "w8_tp2_imp_o2.wasm"))
+         (pimp1 (sh/path-join tdir "w8_tp2_imp_o1.wasm"))
+         (_w1 (write-file dsrc
+                (cat "(def- sum-v1 ((xs (list any)) (acc i64)) -> i64\n"
+                     "  (if (null xs) acc (let ((v (car xs))) (sum-v1 (cdr xs) (fx+ acc (fx+ (vec-len v) (vec-ref v 1)))))))\n"
+                     "(def xa-cli-main () -> i64\n"
+                     "  (let ((s (sum-v1 (list (vec 10 20) (vec 30 40 50)) 0))) (if (fx= s 65) 0 1)))\n")))
+         (_w2 (write-file djs
+                (cat "import fs from 'node:fs';\n"
+                     "const [w2, w1] = process.argv.slice(2);\n"
+                     "const namesOf = (buf) => {\n"
+                     "  let p = 8; const res = new Set();\n"
+                     "  const uleb = () => { let r = 0, s = 0; while (true) { const x = buf[p++]; r |= (x & 0x7f) << s; if (!(x & 0x80)) return r; s += 7; } };\n"
+                     "  while (p < buf.length) {\n"
+                     "    const id = buf[p++], sz = uleb(), end = p + sz;\n"
+                     "    if (id === 0) {\n"
+                     "      const nl = uleb(), sn = buf.subarray(p, p + nl).toString('utf8'); p += nl;\n"
+                     "      if (sn === 'name') { while (p < end) { const sub = buf[p++], ssz = uleb(), se = p + ssz; if (sub === 1) { const cnt = uleb(); for (let i = 0; i < cnt; i++) { uleb(); const fl = uleb(); res.add(buf.subarray(p, p + fl).toString('utf8')); p += fl; } } p = se; } }\n"
+                     "    } p = end;\n"
+                     "  } return res;\n"
+                     "};\n"
+                     "const b2 = fs.readFileSync(w2), b1 = fs.readFileSync(w1);\n"
+                     "const n2 = namesOf(b2), n1 = namesOf(b1);\n"
+                     "if (n2.has('rt_wasm_vref1') || !n1.has('rt_wasm_vref1')) { console.error('BAD_NAMES', n2.has('rt_wasm_vref1'), n1.has('rt_wasm_vref1')); process.exit(1); }\n"
+                     "const r2 = new WebAssembly.Instance(new WebAssembly.Module(b2), {}).exports.main();\n"
+                     "const r1 = new WebAssembly.Instance(new WebAssembly.Module(b1), {}).exports.main();\n"
+                     "if (r2 !== 0 || r1 !== 0) { console.error('BAD_RC', r2, r1); process.exit(1); }\n"
+                     "console.log('DM_OK');\n")))
+         (dc0 (sh/exec-cmd (list alien "-O2" "--file" dsrc "--bin" dbin) ""))
+         (dr0 (if (fx= (vec-ref dc0 0) 0) (sh/exec-cmd (list dbin) "") (vec 1 "" (vec-ref dc0 2))))
+         (dc2 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-unknown-unknown" "--wasm-no-eh" "--wasm-no-simd"
+                                 "--wasm-no-tail-call" "--wasm-compact" "--wasm-min-pages" "1" "--verify-ir"
+                                 "--file" dsrc "--out-obj" dw2) ""))
+         (dc1 (sh/exec-cmd (list alien "-O1" "--target" "wasm32-unknown-unknown" "--wasm-no-eh" "--wasm-no-simd"
+                                 "--wasm-no-tail-call" "--wasm-compact" "--wasm-min-pages" "1" "--verify-ir"
+                                 "--file" dsrc "--out-obj" dw1) ""))
+         (fd0 (report (and (fx= (vec-ref dr0 0) 0) (fx= (vec-ref dc2 0) 0) (fx= (vec-ref dc1 0) 0))
+                      "wave8 audit hot-O2 diet-diamonds skip compile + x86-64 oracle"
+                      (cat (vec-ref dc0 2) "|" (vec-ref dc2 2) "|" (vec-ref dc1 2))))
+         (fd1 (if (or (not (fx= fd0 0)) (null node)) 0
+                (let ((r (sh/exec-cmd (list node djs dw2 dw1) "")))
+                  (report (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) "DM_OK"))
+                          "wave8 audit hot-O2 diet-diamonds skip + compact O1 control node" (cat (vec-ref r 1) (vec-ref r 2))))))
+         (fd2 (if (or (not (fx= fd0 0)) (null bun)) 0
+                (let ((r (sh/exec-cmd (list bun djs dw2 dw1) "")))
+                  (report (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) "DM_OK"))
+                          "wave8 audit hot-O2 diet-diamonds skip + compact O1 control bun" (cat (vec-ref r 1) (vec-ref r 2))))))
+         (_w3 (write-file psrc
+                (cat "(def- mk-list ((n i64) (r i64) (acc (list str))) -> (list str)\n"
+                     "  (if (fx<= n 0) acc (mk-list (fx- n 1) r (cons (cat \"s0123456789abcdef\" (str (fx+ r n))) acc))))\n"
+                     "(def- sum-lens ((xs (list str)) (acc i64)) -> i64\n"
+                     "  (if (null xs) acc (sum-lens (cdr xs) (fx+ acc (len (car xs))))))\n"
+                     "(def- rounds ((r i64) (n i64) (keep (list str)) (acc i64)) -> i64\n"
+                     "  (if (fx<= r 0) (fx+ acc (sum-lens keep 0))\n"
+                     "    (rounds (fx- r 1) n keep (fx+ acc (sum-lens (mk-list n r nil) 0)))))\n"
+                     "(def run-two-phase ((r1 i64) (r2 i64) (k2 i64)) -> i64\n"
+                     "  (let* ((a (rounds r1 300 nil 0)) (keep (mk-list k2 0 nil)) (b (rounds r2 300 keep 0)))\n"
+                     "    (if (fx> (fx+ a b) 0) 0 1)))\n"
+                     "(def test-large-after-churn ((k i64) (bigsz i64)) -> i64 !try\n"
+                     "  (let* ((keep (mk-list k 0 nil)) (s0 (rounds 300 250 keep 0)) (v (u8-vec-make bigsz 77))\n"
+                     "         (ok1 (and (fx= (u8-vec-ref v 0) 77) (fx= (u8-vec-ref v (fx- bigsz 1)) 77)))\n"
+                     "         (s1 (sum-lens keep 0)) (ro (xa-try (lambda () (u8-vec-make 1048576 99))))\n"
+                     "         (ok2 (and (vecp ro) (eq (vec-ref ro 0) 'err)))\n"
+                     "         (ok3 (and (fx= (u8-vec-ref v (fx- bigsz 1)) 77) (fx= (sum-lens keep 0) s1))))\n"
+                     "    (if (and (fx> s0 0) ok1 ok2 ok3) 0 1)))\n"
+                     "(def- oom-loop ((n i64) (acc (list str))) -> i64\n"
+                     "  (if (fx<= n 0) (len (car acc)) (oom-loop (fx- n 1) (cons (cat \"0123456789abcdef0123456789abcdef\" (str n)) acc))))\n"
+                     "(def run-oom-recover () -> i64 !try\n"
+                     "  (let* ((keep (mk-list 50 0 nil)) (r1 (xa-try (lambda () (oom-loop 100000 nil))))\n"
+                     "         (r2 (xa-try (lambda () (oom-loop 100000 nil))))\n"
+                     "         (ok1 (and (vecp r1) (eq (vec-ref r1 0) 'err) (vecp r2) (eq (vec-ref r2 0) 'err)))\n"
+                     "         (ok2 (fx= (sum-lens keep 0) (sum-lens (mk-list 50 0 nil) 0))))\n"
+                     "    (if (and ok1 ok2) 0 1)))\n"
+                     "(def test-tp-vec ((r2 i64) (nelem i64)) -> i64\n"
+                     "  (let* ((a (rounds 800 300 nil 0)) (keep (mk-list 1200 0 nil)) (b (rounds r2 300 keep 0))\n"
+                     "         (v (vec-make nelem 77)) (klen (sum-lens keep 0)))\n"
+                     "    (if (and (fx> (fx+ a (fx+ b klen)) 0) (fx= (vec-ref v 0) 77) (fx= (vec-ref v (fx- nelem 1)) 77)) 0 1)))\n"
+                     "(export-c \"run_two_phase\" run-two-phase ((r1 i32) (r2 i32) (k2 i32)) -> i32)\n"
+                     "(export-c \"test_large_after_churn\" test-large-after-churn ((k i32) (bigsz i32)) -> i32)\n"
+                     "(export-c \"test_tp_vec\" test-tp-vec ((r2 i32) (nelem i32)) -> i32)\n"
+                     "(export-c \"run_oom_recover\" run-oom-recover () -> i32)\n")))
+         (_w4 (write-file pjs
+                (cat "import fs from 'node:fs';\n"
+                     "const [imp2, imp1, def12, def14, def16] = process.argv.slice(2);\n"
+                     "const errs = [];\n"
+                     "const chk = (c, t) => { if (!c) errs.push(t); };\n"
+                     "for (const [wp, tag] of [[imp2, 'imp_o2'], [imp1, 'imp_o1']]) {\n"
+                     "  const mod = new WebAssembly.Module(fs.readFileSync(wp));\n"
+                     "  for (const mp of [12, 13, 14, 15, 16]) {\n"
+                     "    const mem = new WebAssembly.Memory({ initial: mp, maximum: mp });\n"
+                     "    const ex = new WebAssembly.Instance(mod, { env: { memory: mem } }).exports;\n"
+                     "    chk(ex.run_two_phase(800, 300, 1200) === 0, `${tag}_tp_${mp}`);\n"
+                     "  }\n"
+                     "  for (const [mp, bsz] of [[13, 196608], [14, 229376], [16, 262144]]) {\n"
+                     "    const mem = new WebAssembly.Memory({ initial: mp, maximum: mp });\n"
+                     "    const ex = new WebAssembly.Instance(mod, { env: { memory: mem } }).exports;\n"
+                     "    chk(ex.test_large_after_churn(800, bsz) === 0, `${tag}_big_${mp}_${bsz}`);\n"
+                     "  }\n"
+                     "  for (const [mp, r2] of [[13, 295], [14, 295], [14, 299], [14, 300]]) {\n"
+                     "    const mem = new WebAssembly.Memory({ initial: mp, maximum: mp });\n"
+                     "    const ex = new WebAssembly.Instance(mod, { env: { memory: mem } }).exports;\n"
+                     "    chk(ex.test_tp_vec(r2, 25000) === 0, `${tag}_tpv_${mp}_${r2}`);\n"
+                     "  }\n"
+                     "  for (const mp of [10, 12, 14, 16]) {\n"
+                     "    const mem = new WebAssembly.Memory({ initial: mp, maximum: mp });\n"
+                     "    const ex = new WebAssembly.Instance(mod, { env: { memory: mem } }).exports;\n"
+                     "    chk(ex.run_oom_recover() === 0, `${tag}_rec_${mp}`);\n"
+                     "  }\n"
+                     "}\n"
+                     "for (const [wp, mp] of [[def12, 12], [def14, 14], [def16, 16]]) {\n"
+                     "  const ex = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(wp)), {}).exports;\n"
+                     "  chk(ex.run_two_phase(800, 300, 1200) === 0, `def_tp_${mp}`);\n"
+                     "}\n"
+                     "console.log(errs.length === 0 ? 'TP2_OK' : ('TP2_FAIL:' + errs.join(',')));\n")))
+         (pdef12 (sh/path-join tdir "w8_tp2_def12.wasm"))
+         (pdef14 (sh/path-join tdir "w8_tp2_def14.wasm"))
+         (pdef16 (sh/path-join tdir "w8_tp2_def16.wasm"))
+         (pc1 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-import-memory" "--verify-ir" "--file" psrc "--out-obj" pimp2) ""))
+         (pc2 (sh/exec-cmd (list alien "-O1" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-import-memory" "--verify-ir" "--file" psrc "--out-obj" pimp1) ""))
+         (pc3 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-min-pages" "12" "--wasm-max-pages" "12" "--verify-ir" "--file" psrc "--out-obj" pdef12) ""))
+         (pc4 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-min-pages" "14" "--wasm-max-pages" "14" "--verify-ir" "--file" psrc "--out-obj" pdef14) ""))
+         (pc5 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-min-pages" "16" "--wasm-max-pages" "16" "--verify-ir" "--file" psrc "--out-obj" pdef16) ""))
+         (fp0 (report (and (fx= (vec-ref pc1 0) 0) (fx= (vec-ref pc2 0) 0) (fx= (vec-ref pc3 0) 0) (fx= (vec-ref pc4 0) 0) (fx= (vec-ref pc5 0) 0))
+                      "wave8 audit tight-page free-hole fallback compile"
+                      (cat (vec-ref pc1 2) "|" (vec-ref pc2 2) "|" (vec-ref pc3 2) "|" (vec-ref pc4 2) "|" (vec-ref pc5 2))))
+         (fp1 (if (or (not (fx= fp0 0)) (null node)) 0
+                (let ((r (sh/exec-cmd (list node pjs pimp2 pimp1 pdef12 pdef14 pdef16) "")))
+                  (report (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) "TP2_OK"))
+                          "wave8 audit tight-page free-hole fallback + OOM recover node" (cat (vec-ref r 1) (vec-ref r 2))))))
+         (fp2 (if (or (not (fx= fp0 0)) (null bun)) 0
+                (let ((r (sh/exec-cmd (list bun pjs pimp2 pimp1 pdef12 pdef14 pdef16) "")))
+                  (report (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) "TP2_OK"))
+                          "wave8 audit tight-page free-hole fallback + OOM recover bun" (cat (vec-ref r 1) (vec-ref r 2)))))))
+    (fx+ fd0 (fx+ fd1 (fx+ fd2 (fx+ fp0 (fx+ fp1 fp2)))))))
+
+;; Tight-page embedded GC safety & anti-regression pins: bounded fallback root scan (no OOB trap under root-heavy
+;; frames), failed-fallback free-hole return across repeated OOMs, post-fallback is-major reset, largest-hole
+;; selection over fragmented free lists, and zero false OOM regression on high-live vector/u8-vec workloads.
+(def- run-wave8-tight-page-guards ((alien str) (tdir str) (node (? str)) (bun (? str))) -> i64 (!io !fs !exec)
+  (let* ((gsrc (sh/path-join tdir "w8_tpg.aln"))
+         (msrc (sh/path-join tdir "w8_tpg_main.aln"))
+         (gjs (sh/path-join tdir "w8_tpg.mjs"))
+         (gimp2 (sh/path-join tdir "w8_tpg_imp_o2.wasm"))
+         (gimp1 (sh/path-join tdir "w8_tpg_imp_o1.wasm"))
+         (gdef15 (sh/path-join tdir "w8_tpg_def15.wasm"))
+         (gm19 (sh/path-join tdir "w8_tpg_main19.wasm"))
+         (_w1 (write-file gsrc
+                (cat "(def- mk-list ((n i64) (r i64) (acc (list str))) -> (list str)\n"
+                     "  (if (fx<= n 0) acc (mk-list (fx- n 1) r (cons (cat \"s0123456789abcdef\" (str (fx+ r n))) acc))))\n"
+                     "(def- sum-lens ((xs (list str)) (acc i64)) -> i64\n"
+                     "  (if (null xs) acc (sum-lens (cdr xs) (fx+ acc (len (car xs))))))\n"
+                     "(def- rounds ((r i64) (n i64) (keep (list str)) (acc i64)) -> i64\n"
+                     "  (if (fx<= r 0) (fx+ acc (sum-lens keep 0)) (rounds (fx- r 1) n keep (fx+ acc (sum-lens (mk-list n r nil) 0)))))\n"
+                     "(def- mk-vecs ((n i64) (b i64) (acc any)) -> any\n"
+                     "  (if (fx<= n 0) acc (mk-vecs (fx- n 1) b (cons (vec (fx+ b n) (fx* n 3) (fx+ n 7) (fx- n 1)) acc))))\n"
+                     "(def- sum-vecs ((xs any) (acc i64)) -> i64\n"
+                     "  (if (null xs) acc (let ((v (car xs))) (sum-vecs (cdr xs) (fx+ acc (fx+ (vec-ref v 0) (fx+ (vec-ref v 1) (fx+ (vec-ref v 2) (vec-ref v 3)))))))))\n"
+                     "(def- vchurn ((r i64) (n i64) (keep any) (acc i64)) -> i64\n"
+                     "  (if (fx<= r 0) (fx+ acc (sum-vecs keep 0)) (vchurn (fx- r 1) n keep (fx+ acc (sum-vecs (mk-vecs n r nil) 0)))))\n"
+                     "(def- wrap ((f (fn () i64 !try))) -> i64 !try\n"
+                     "  (let ((r (xa-try f)))\n"
+                     "    (if (and (vecp r) (eq (vec-ref r 0) 'ok)) (if (fx= (vec-ref r 1) 0) 0 1) (if (and (vecp r) (eq (vec-ref r 0) 'err)) 2 3))))\n"
+                     "(def- rh-rec ((d i64) (sz i64) (r i64)) -> i64\n"
+                     "  (let* ((tg (fxand (fx+ d 19) 255)) (v (u8-vec-make sz tg))\n"
+                     "         (sub (if (fx<= d 1) (rounds r 250 nil 0) (rh-rec (fx- d 1) sz r))))\n"
+                     "    (if (and (fx>= sub 0) (fx= (u8-vec-ref v 0) tg) (fx= (u8-vec-ref v (fx- sz 1)) tg)) (fx+ sub tg) -1)))\n"
+                     "(def run-root-heavy ((d i64) (sz i64) (r i64)) -> i64 !try\n"
+                     "  (wrap (lambda () (let* ((p1 (rounds 120 250 nil 0)) (p2 (rh-rec d sz r))) (if (and (fx> p1 0) (fx>= p2 0)) 0 1)))))\n"
+                     "(def- oom-u8 ((n i64) (acc any)) -> i64\n"
+                     "  (if (fx<= n 0) 0 (oom-u8 (fx- n 1) (cons (u8-vec-make 8192 (fxand n 255)) acc))))\n"
+                     "(def- oom-reclaim-loop ((k i64) (keep (list str)) (want i64)) -> i64 !try\n"
+                     "  (if (fx<= k 0) 0\n"
+                     "    (let* ((r (xa-try (lambda () (oom-u8 500 nil)))) (ok1 (and (vecp r) (eq (vec-ref r 0) 'err)))\n"
+                     "           (tg (fxand k 255)) (b (u8-vec-make 131072 tg)) (c (rounds 30 150 keep 0)))\n"
+                     "      (if (and ok1 (fx> c 0) (fx= (u8-vec-ref b 0) tg) (fx= (u8-vec-ref b 131071) tg) (fx= (sum-lens keep 0) want))\n"
+                     "        (oom-reclaim-loop (fx- k 1) keep want) 1))))\n"
+                     "(def run-oom-reclaim () -> i64 !try\n"
+                     "  (wrap (lambda () (let* ((keep (mk-list 60 0 nil)) (want (sum-lens keep 0))) (oom-reclaim-loop 5 keep want)))))\n"
+                     "(def- hole-sel-body ((kb i64)) -> i64\n"
+                     "  (let* ((a (rounds 500 300 nil 0)) (s1 (u8-vec-make 32768 11)) (p1 (u8-vec-make 4096 22))\n"
+                     "         (b1 (u8-vec-make 262144 33)) (p2 (u8-vec-make 4096 44)) (s0 (fx+ (u8-vec-ref s1 0) (u8-vec-ref b1 0)))\n"
+                     "         (sz (fx* kb 1024)) (lv (u8-vec-make sz 55)) (c (rounds 200 250 nil 0)))\n"
+                     "    (if (and (fx> a 0) (fx> c 0) (fx= s0 44) (fx= (u8-vec-ref p1 0) 22) (fx= (u8-vec-ref p2 0) 44)\n"
+                     "             (fx= (u8-vec-ref lv 0) 55) (fx= (u8-vec-ref lv (fx- sz 1)) 55)) 0 1)))\n"
+                     "(def run-hole-sel ((kb i64)) -> i64 !try (wrap (lambda () (hole-sel-body kb))))\n"
+                     "(def run-vchurn () -> i64 !try\n"
+                     "  (wrap (lambda ()\n"
+                     "    (let* ((p0 (vchurn 250 100 nil 0)) (k2 (mk-vecs 2500 20 nil)) (c2 (vchurn 300 80 k2 0))\n"
+                     "           (e2 (fx+ (fx* 2500 26) (fx* 3 (fx* 2500 2501)))))\n"
+                     "      (if (and (fx= (sum-vecs k2 0) e2) (fx> p0 0) (fx> c2 0)) 0 1)))))\n"
+                     "(export-c \"run_root_heavy\" run-root-heavy ((d i32) (sz i32) (r i32)) -> i32)\n"
+                     "(export-c \"run_oom_reclaim\" run-oom-reclaim () -> i32)\n"
+                     "(export-c \"run_hole_sel\" run-hole-sel ((kb i32)) -> i32)\n"
+                     "(export-c \"run_vchurn\" run-vchurn () -> i32)\n")))
+         (_w2 (write-file msrc
+                (cat "(def- mk-vecs ((n i64) (b i64) (acc any)) -> any\n"
+                     "  (if (fx<= n 0) acc (mk-vecs (fx- n 1) b (cons (vec (fx+ b n) (fx* n 3) (fx+ n 7) (fx- n 1)) acc))))\n"
+                     "(def- sum-vecs ((xs any) (acc i64)) -> i64\n"
+                     "  (if (null xs) acc (let ((v (car xs))) (sum-vecs (cdr xs) (fx+ acc (fx+ (vec-ref v 0) (fx+ (vec-ref v 1) (fx+ (vec-ref v 2) (vec-ref v 3)))))))))\n"
+                     "(def- vchurn ((r i64) (n i64) (keep any) (acc i64)) -> i64\n"
+                     "  (if (fx<= r 0) (fx+ acc (sum-vecs keep 0)) (vchurn (fx- r 1) n keep (fx+ acc (sum-vecs (mk-vecs n r nil) 0)))))\n"
+                     "(def- rec-frames ((d i64)) -> i64\n"
+                     "  (let* ((tg (fxand (fx+ d 17) 255)) (buf (u8-vec-make 20480 tg))\n"
+                     "         (sub (if (fx<= d 1) (let ((kv (mk-vecs 300 5 nil))) (vchurn 160 140 kv 0)) (rec-frames (fx- d 1)))))\n"
+                     "    (if (and (fx>= sub 0) (fx= (u8-vec-ref buf 0) tg) (fx= (u8-vec-ref buf 20479) tg)) (fx+ sub tg) -1)))\n"
+                     "(def xa-cli-main () -> i64 (if (fx>= (rec-frames 12) 0) 0 1))\n")))
+         (_w3 (write-file gjs
+                (cat "import fs from 'node:fs';\n"
+                     "const [imp2, imp1, def15, m19] = process.argv.slice(2);\n"
+                     "const errs = []; const chk = (c, t) => { if (!c) errs.push(t); };\n"
+                     "for (const [wp, tag] of [[imp2, 'o2'], [imp1, 'o1']]) {\n"
+                     "  const mod = new WebAssembly.Module(fs.readFileSync(wp));\n"
+                     "  const run = (mp, fn, args) => {\n"
+                     "    try {\n"
+                     "      const mem = new WebAssembly.Memory({ initial: mp, maximum: mp });\n"
+                     "      return new WebAssembly.Instance(mod, { env: { memory: mem } }).exports[fn](...args);\n"
+                     "    } catch (e) { return 'TRAP:' + String(e && e.message || e); }\n"
+                     "  };\n"
+                     "  for (const mp of [15, 16, 17, 18, 19, 20]) {\n"
+                     "    const r = run(mp, 'run_root_heavy', [20, 24576, 60]);\n"
+                     "    chk(r === 0 || r === 2, `${tag}_root_scan_${mp}(${r})`);\n"
+                     "  }\n"
+                     "  for (const mp of [13, 14, 15, 16]) chk(run(mp, 'run_oom_reclaim', []) === 0, `${tag}_oom_reclaim_${mp}`);\n"
+                     "  for (const [mp, kb] of [[13, 96], [15, 96], [16, 96], [14, 128], [17, 128], [18, 128]])\n"
+                     "    chk(run(mp, 'run_hole_sel', [kb]) === 0, `${tag}_hole_sel_${mp}_${kb}`);\n"
+                     "  for (const mp of [17, 18, 19, 20]) chk(run(mp, 'run_vchurn', []) === 0, `${tag}_vchurn_${mp}`);\n"
+                     "}\n"
+                     "const e15 = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(def15)), {}).exports;\n"
+                     "chk(e15.run_vchurn() === 0 && e15.memory.buffer.byteLength <= 15 * 65536, 'def15_vchurn');\n"
+                     "const em19 = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(m19)), {}).exports;\n"
+                     "chk(em19.main() === 0, 'main19_rec');\n"
+                     "console.log(errs.length === 0 ? 'TPG_OK' : ('TPG_FAIL:' + errs.join(',')));\n")))
+         (c1 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-import-memory" "--verify-ir" "--file" gsrc "--out-obj" gimp2) ""))
+         (c2 (sh/exec-cmd (list alien "-O1" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-import-memory" "--verify-ir" "--file" gsrc "--out-obj" gimp1) ""))
+         (c3 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "15" "--verify-ir" "--file" gsrc "--out-obj" gdef15) ""))
+         (c4 (sh/exec-cmd (list alien "-O2" "--target" "wasm32-unknown-unknown" "--wasm-embedded" "--wasm-max-pages" "19" "--verify-ir" "--file" msrc "--out-obj" gm19) ""))
+         (f0 (report (and (fx= (vec-ref c1 0) 0) (fx= (vec-ref c2 0) 0) (fx= (vec-ref c3 0) 0) (fx= (vec-ref c4 0) 0))
+                     "wave8 tight-page safety + anti-regression guards compile"
+                     (cat (vec-ref c1 2) "|" (vec-ref c2 2) "|" (vec-ref c3 2) "|" (vec-ref c4 2))))
+         (f1 (if (or (not (fx= f0 0)) (null node)) 0
+               (let ((r (sh/exec-cmd (list node gjs gimp2 gimp1 gdef15 gm19) "")))
+                 (report (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) "TPG_OK"))
+                         "wave8 tight-page root-scan + hole-return + hole-sel + vchurn/rec guards node"
+                         (cat (vec-ref r 1) (vec-ref r 2))))))
+         (f2 (if (or (not (fx= f0 0)) (null bun)) 0
+               (let ((r (sh/exec-cmd (list bun gjs gimp2 gimp1 gdef15 gm19) "")))
+                 (report (and (fx= (vec-ref r 0) 0) (equal (s/trim (vec-ref r 1)) "TPG_OK"))
+                         "wave8 tight-page root-scan + hole-return + hole-sel + vchurn/rec guards bun"
+                         (cat (vec-ref r 1) (vec-ref r 2)))))))
+    (fx+ f0 (fx+ f1 f2))))
 
 ;; Wave 8: private-scratch c-str immutability/non-aliasing/NUL-literal, SWAR high-byte & length 0..32/mmap/70-deep
 ;; re-entry, checked rt_ffi_write_bytes bounds/hi32/negcap/u8-vec/BigInt/memory.grow, rt_f64_to_str_raw x86-64 parity,
@@ -2059,7 +2324,9 @@
          (f18 (run-u24-xqp-align-suite alien js tdir node bun))
          (f19 (run-wave7-suite alien tdir node bun))
          (f20 (run-wave8-suite alien tdir node bun))
-         (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 (fx+ f16 (fx+ f17 (fx+ f18 (fx+ f19 f20)))))))))))))))))))))
+         (f21 (run-wave8-audit-fixes alien tdir node bun))
+         (f22 (run-wave8-tight-page-guards alien tdir node bun))
+         (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 (fx+ f16 (fx+ f17 (fx+ f18 (fx+ f19 (fx+ f20 (fx+ f21 f22)))))))))))))))))))))))
          (_rm (sh/rm-rf tdir)))
     (print (cat "=== wasm32_codegen_opt_test: " (if (fx= fails 0) "ALL PASS" (cat "FAIL=" (str fails))) " ==="))
     (if (fx= fails 0) 0 1)))
