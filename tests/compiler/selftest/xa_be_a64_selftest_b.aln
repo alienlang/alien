@@ -1442,6 +1442,37 @@
          (r3-mod (if (car r3-pr) (cdr r3-pr) (error (cat "r3 parse: " (cdr r3-pr))))))
     (list rx-ok cbz-lbls w-cbz w-cbnz w-cbz-far bad-cbz widen-cbz rt-full-pr rt-shk-pr r3-mod)))
 
+;; Verify dynamic `l.memcpy`/`l.memset` emits 16B `ldp`/`stp` loops only in non-`opt-size`, non-runtime user functions.
+(def- xa-be-a64-mem16-gate-ok-p (cmod0)
+  (let* ((src "(air-module mem16_gate (attrs privileged)
+                 (func user_mem ((d ptr) (s ptr) (n i64)) -> (i64)
+                   (attrs (effects read write) (caps))
+                   (block entry ((d ptr) (s ptr) (n i64)) (l.memcpy d s n) (l.memset d (i 65) n) (ret n)))
+                 (func rt_mem ((d ptr) (s ptr) (n i64)) -> (i64)
+                   (attrs (effects read write) (caps))
+                   (block entry ((d ptr) (s ptr) (n i64)) (l.memcpy d s n) (l.memset d (i 65) n) (ret n)))
+                 (func os_mem ((d ptr) (s ptr) (n i64)) -> (i64)
+                   (attrs opt-size (effects read write) (caps))
+                   (block entry ((d ptr) (s ptr) (n i64)) (l.memcpy d s n) (l.memset d (i 65) n) (ret n))))")
+         (pr (xa-air-parse-str src))
+         (md (if (car pr) (cdr pr) (error (cat "mem16_gate parse: " (cdr pr)))))
+         (fm (put (put (put (map) "user_mem" '("xfn_user_mem" "xclo_user_mem" 3))
+                       "rt_mem" '("rt_mem" "xclo_rt_mem" 3))
+                  "os_mem" '("xfn_os_mem" "xclo_os_mem" 3)))
+         (cr (xa-be-a64-compile-mod-opts md fm cmod0 nil t))
+         (irs (if (xa-air-err-p cr) (error (cdr cr)) (nth 0 (cdr cr))))
+         (iu (nth 0 irs)) (irt (nth 1 irs)) (ios (nth 2 irs)))
+    (and (xa-be-a64-ir-has-exact-op-p iu '(sub-r 16 0 1))
+         (xa-be-a64-ir-has-exact-op-p iu '(and-bm 16 16 0 55))
+         (xa-be-a64-ir-has-exact-op-p iu '(cmp-i 16 16))
+         (xa-be-a64-ir-has-exact-op-p iu '(ldp-off 16 17 1 0))
+         (xa-be-a64-ir-has-exact-op-p iu '(stp-off 16 17 0 0))
+         (xa-be-a64-ir-has-exact-op-p iu '(stp-off 3 3 0 0))
+         (not (xa-be-a64-ir-has-exact-op-p irt '(ldp-off 16 17 1 0)))
+         (not (xa-be-a64-ir-has-exact-op-p irt '(stp-off 3 3 0 0)))
+         (not (xa-be-a64-ir-has-exact-op-p ios '(ldp-off 16 17 1 0)))
+         (not (xa-be-a64-ir-has-exact-op-p ios '(stp-off 3 3 0 0))))))
+
 ;; Check segment of `xa-be-a64-selftest`: R4 perf & codegen checks:
 ;; Evaluates bindings `r3-fmap` through `sb-tr-ir` in order and returns the list (ir-leaf-ok ir-leaf-fr ir-mem lf-id-2p r4-ok r3-ok sb-tr-ir) consumed by later checks.
 (def- xa-be-a64-selftest-r4-perf-codegen-checks (lmod cmod0 fmap irs ir-arith ir-reg mfn tr-ir cbz-lbls w-cbz w-cbnz w-cbz-far bad-cbz widen-cbz rt-full-pr rt-shk-pr r3-mod)
@@ -1520,6 +1551,7 @@
                 (xa-be-a64-ir-has-op-p ir-tbz 'tbnz)
                 (xa-be-a64-ir-has-op-p ir-tbz 'tbz)
                 (xa-be-a64-ir-has-exact-op-p tr-ir (list 'movz 21 64 1))
+                (xa-be-a64-mem16-gate-ok-p cmod0)
                 (not (null (nth 0 mir-no-hnd)))
                 (not (null (nth 0 mir-w-hnd)))))
          (r3-ok
@@ -2796,3 +2828,42 @@
     (and ft-bad tk-bad lbl-ft-bad b-lbl-bad br-r-bad kill-ok trp-br-ok
          lr-ret-bad lr-lbl-bad lr-cft-bad lr-cbz-bad tc-b-bad tc-br-bad tc-bc-bad tc-cbz-bad tc-tbz-bad tc-msg-bad
          tc-epi-ok tc-trp-ok tc-rst-ok sc-x16-bad mv-tc-ok tag-ok)))
+
+;; Collect `"xfn_<name>"` global symbol names for every function in `fns`.
+(def- xa-be-a64-air-obj-gdefs (fns acc)
+  (if (null fns) (reverse acc)
+    (xa-be-a64-air-obj-gdefs (cdr fns) (cons (xa-be-a64-fn-lbl (xa-air-fn-name (car fns)) nil) acc))))
+
+;; Compile privileged AIR-L module text `air-src` to a relocatable AArch64 ELF `.o` at `out-path` (returns `"OK"`).
+(def xa-be-a64-emit-air-obj-file (air-src out-path) !fs-rw
+  (let* ((pr (xa-air-parse-str air-src))
+         (md (if (car pr) (cdr pr) (error (cat "xa-be-a64-emit-air-obj-file parse: " (str (cdr pr))))))
+         (cr (xa-be-a64-compile-mod-opts md (map) (xa-cmod-new) nil t))
+         (irs (if (xa-air-err-p cr) (error (cat "xa-be-a64-emit-air-obj-file: " (str (cdr cr)))) (nth 0 (cdr cr))))
+         (flat (xa-be-a64-neon-cat-irs irs nil))
+         (gdefs (xa-be-a64-air-obj-gdefs (xa-air-mod-funcs md) nil)))
+    (xa-be-a64-emit-gc-elf-file flat gdefs out-path)
+    "OK"))
+
+;; Compile a 2-arg `(ptr, i64) -> i64` AIR-L function from `air-src` into a standalone Wasm32 `.wasm` at `out-path`
+;; exporting `"zext_multi"` and `"memory"`, with `-O2` enabled so `xa-be-wasm-zext-only-loads` runs.
+(def xa-be-wasm-emit-zext-multi-file (air-src out-path) !fs-rw
+  (let* ((pr (xa-air-parse-str air-src))
+         (md (if (car pr) (cdr pr) (error (cat "xa-be-wasm-emit-zext-multi-file parse: " (str (cdr pr))))))
+         (fn0 (car (xa-air-mod-funcs md)))
+         (infos (put (put (put (put (map) "rt_wasm_oob_trap" '(1)) "__wasm_chk1" '(2)) "__wasm_chk2" '(3)) "__wasm_chk4" '(4)))
+         (mc (put (put (put (map) "nogc" (map)) "fns" infos) "wo" (put (map) "o2" t)))
+         (rec (car (xa-be-wasm-compile-fn fn0 nil nil nil mc)))
+         (pp (xa-obj-wasm-pp-body (reverse (nth 4 rec)) 2 (nth 3 rec) (list 126) 1))
+         (fmap (put (put (put (put (put (map) 0 1) 1 1) 2 2) 3 3) 4 4))
+         (f0 (list 0 (nth 2 pp) (xa-obj-wasm-pp-fix (nth 0 pp) fmap (nth 3 pp) nil)))
+         (f-trap (list 1 nil (list 0)))
+         (f-chk (list 2 nil (list 32 0)))
+         (bs (xa-obj-wasm-emit
+               (list (cons 'types (list (list (nth 1 rec) (nth 2 rec)) (list nil nil) (list (list 127) (list 127))))
+                     (cons 'funcs (list f0 f-trap f-chk f-chk f-chk))
+                     (cons 'memory (list 1 1))
+                     (cons 'globals (xa-be-wasm-globals 61440 0 0 (map)))
+                     (cons 'exports (list (list "zext_multi" 0 0) (list "memory" 2 0)))))))
+    (xa-obj-write-file out-path bs)
+    "OK"))

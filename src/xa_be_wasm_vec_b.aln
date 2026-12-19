@@ -10,13 +10,17 @@
          (sty (xa-be-wasm-opty src fx)))
     (xa-be-wasm-str-case op
       ("l.zext"
-       (if (equal sty "b1")
-         (let ((r (xa-be-wasm-op src 127 nil fx mc acc))) (list (cons 173 (car r)) (cdr r) 126))
-         (let* ((r (xa-be-wasm-op src 126 nil fx mc acc)) (zm (xa-be-wasm-zmask sty)))
-           (list (cond ((null zm) (car r))
-                       ((= zm 4294967295) (cons 173 (cons 167 (car r))))
-                       (t (cons 131 (xa-obj-wasm-i64-const zm (car r)))))
-                 (cdr r) 126))))
+       (cond
+         ((equal sty "b1")
+          (let ((r (xa-be-wasm-op src 127 nil fx mc acc))) (list (cons 173 (car r)) (cdr r) 126)))
+         ((xa-be-wasm-zext-ld-noop-p src dt fx)
+          (let ((r (xa-be-wasm-op src 126 nil fx mc acc))) (list (car r) (cdr r) 126)))
+         (t
+          (let* ((r (xa-be-wasm-op src 126 nil fx mc acc)) (zm (xa-be-wasm-zmask sty)))
+            (list (cond ((null zm) (car r))
+                        ((= zm 4294967295) (cons 173 (cons 167 (car r))))
+                        (t (cons 131 (xa-obj-wasm-i64-const zm (car r)))))
+                  (cdr r) 126)))))
       ("l.sext"
        (if (equal sty "b1")
          (let ((r (xa-be-wasm-op src 127 nil fx mc (xa-obj-wasm-i64-const 0 acc))))
@@ -427,8 +431,9 @@
          (sk (if (eq (xa-air-v-op-tag scale) 'imm-i) (xa-air-v-op-arg1 scale) 0))
          (ok (if (eq (xa-air-v-op-tag off) 'imm-i) (xa-air-v-op-arg1 off) nil))
          (hot-p (xa-be-wasm-hot-inline-mem-p fx mc))
-         (spec (if hot-p nil (xa-be-wasm-ldx-spec-stub mty sk ok mc)))
-         (stub (if (or hot-p (not (null spec))) nil (xa-be-wasm-ldx-gen-stub mty sk mc))))
+         (zp (xa-be-wasm-zext-ld-p dn fx))
+         (spec (if (or hot-p zp) nil (xa-be-wasm-ldx-spec-stub mty sk ok mc)))
+         (stub (if (or hot-p zp (not (null spec))) nil (xa-be-wasm-ldx-gen-stub mty sk mc))))
     (cond
       ((not (null spec))
        (let* ((r0 (xa-be-wasm-op (nth 0 rest) 126 nil fx mc a0))
@@ -441,11 +446,11 @@
          (cons (xa-be-wasm-set-pre dn dsk 126 fx (xa-obj-wasm-call (nth 0 stub) (car r2))) (cdr r2))))
       ((and (not hot-p) (not (null (xa-be-wasm-fn-info "__wasm_chk8" mc))))
        (let ((r (xa-be-wasm-addrx (nth 0 rest) (nth 1 rest) scale off (xa-be-wasm-mem-width mty) fx mc a0)))
-         (cons (xa-be-wasm-set-pre dn dsk (xa-be-wasm-mem-vt mty) fx (xa-be-wasm-load-ty mty (car r))) (cdr r))))
+         (cons (xa-be-wasm-set-pre dn dsk (xa-be-wasm-mem-vt mty) fx (xa-be-wasm-load-ty-oz mty 0 zp (car r))) (cdr r))))
       (t
        (let ((r (xa-be-wasm-addrx-b (nth 0 rest) (nth 1 rest) scale off (xa-be-wasm-mem-width mty) fx mc a0)))
          (cons (xa-be-wasm-set-pre dn dsk (xa-be-wasm-mem-vt mty) fx
-                 (xa-be-wasm-load-ty-o mty (xa-be-wasm-moff off) (car r)))
+                 (xa-be-wasm-load-ty-oz mty (xa-be-wasm-moff off) zp (car r)))
                (cdr r)))))))
 
 ;; Lower l.fcmp (pred a b) producing b1, directly on the stack for simple IEEE predicates and `ord x x`.
