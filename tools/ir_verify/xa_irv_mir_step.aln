@@ -34,7 +34,7 @@
          (and (fx>= op-f 279) (fx<= op-f 282))
          (fx= op-f 9) (fx= op-f 59) (fx= op-f 61) (fx= op-f 69) (fx= op-f 72)
          (fx= op-f 74) (fx= op-f 91) (fx= op-f 163) (fx= op-f 235) (fx= op-f 236) (fx= op-f 266)
-         (fx= op-f 388) (fx= op-f 390) (fx= op-f 391))
+         (fx= op-f 388) (fx= op-f 390) (fx= op-f 391) (fx= op-f 392))
      (fxand cd (fxxor 1008806316530991104 -1)))
     (t cd)))
 
@@ -494,7 +494,7 @@
     nil
     (let ((op (car (at imap i))))
       (cond
-        ((or (and (fx>= op 10) (fx<= op 13)) (and (fx>= op 22) (fx<= op 28)) (and (fx>= op 31) (fx<= op 33)) (fx= op 388) (fx= op 390) (fx= op 391)) t)
+        ((or (and (fx>= op 10) (fx<= op 13)) (and (fx>= op 22) (fx<= op 28)) (and (fx>= op 31) (fx<= op 33)) (fx= op 388) (fx= op 390) (fx= op 391) (fx= op 392)) t)
         ((or (fx= op 0) (and (fx>= op 5) (fx<= op 9)) (fx= op 21) (fx= op 29) (fx= op 30) (fx= op 53) (fx= op 59)
              (fx= op 60) (fx= op 76) (fx= op 140))
          nil)
@@ -2469,8 +2469,8 @@
      (let* ((ins (car insts))
             (alen (if (pairp ins) (xav-list-len ins) -1)))
        (cond
-         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 391)))
-          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..391): "
+         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 392)))
+          (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..392): "
                        (str ins))
                   code-lbls owners dup-err ll))
          ((or (not (eq (car ins) 0)) (fx< alen 2))

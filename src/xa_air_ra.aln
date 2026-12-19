@@ -2465,7 +2465,7 @@
       ((and (fx< w 100) (fx>= iv-w 100) (eq (xa-air-ra-rep-kind (vec-ref other 1)) 'raw-int)
             (not (equal (vec-ref other 1) "ptr")) (not (and (fx> (vec-len other) 4) (vec-ref other 4)))) ow)
       ((and (fx< w iv-w) (or (fx< ow iv-d) (and (fx>= olen iv-len) (fx<= ow iv-d)))) ow)
-      ((and (fx<= w (fx* iv-w 2)) (fx>= olen (fx* iv-len 32)) (fx< (fx* ow 4) iv-d)) ow)
+      ((and (fx<= w (fx* iv-w 4)) (fx>= olen (fx* iv-len 16)) (fx< (fx* ow 4) iv-d)) ow)
       (t -1))))
 
 ;;; ============================================================================
