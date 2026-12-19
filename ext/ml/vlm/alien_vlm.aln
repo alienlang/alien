@@ -1,0 +1,41 @@
+;;; alien_vlm.aln -- Pure-Alien Standalone CLI & Control Plane Entry Point for AlienVLM
+;;; Computes formally verified static arena ledgers, 2D NaViT window bijections,
+;;; binary32 video M-RoPE schedules, and generation_config.json schema validation.
+
+(import vlm_planner)
+(import vlm_rope_plan)
+(import vlm_ckpt_plan)
+
+;; Print one formatted static VRAM arena plan line.
+(def print-plan ((label str) (p VlmPlan)) -> i64 !io
+  (progn
+    (print (cat label
+                " | slab=" (str (vlmplan-slab p))
+                " B | A_work=" (str (vlmplan-a-work p))
+                " B | total+64MiB=" (str (vlmplan-total p)) " B"))
+    0))
+
+;; CLI entry point: display plans and verify geometry + checkpoint schema validators.
+(def xa-cli-main () -> i64 !io
+  (let* ((q0 (plan-qwen7b 0))
+         (q1 (plan-qwen7b 1))
+         (q2 (plan-qwen7b 2))
+         (sg (plan-siglip384))
+         (w1-ok (verify-window-bijection 1 16 16))
+         (w3-ok (verify-window-bijection 1 36 54))
+         (vt-pos (video-pos-t-f32 0 45 2 0.7 32768))
+         (ck-ok (validate-qwen-gen-config "{\"eos_token_id\":[151645,151643],\"pad_token_id\":151643}" 152064))
+         (ck-bad (validate-qwen-gen-config "{\"eos_token_id\":[],\"pad_token_id\":151643}" 152064))
+         (ck-oob (validate-qwen-gen-config "{\"eos_token_id\":[152064],\"pad_token_id\":151643}" 152064))
+         (hb-ok (validate-header-bounds 1024 4096 0 3064)))
+    (print "=== AlienVLM Pure-Alien Control Plane ===")
+    (print-plan "Qwen2.5-VL-7B BF16       " q0)
+    (print-plan "Qwen2.5-VL-7B FP8-primary" q1)
+    (print-plan "Qwen2.5-VL-7B FP8-dual   " q2)
+    (print-plan "SigLIP-SO400M-384 B=16   " sg)
+    (print (cat "NaViT window bijection 448x448=" (str w1-ok)
+                " 1024x1536=" (str w3-ok)
+                " | video_pos_t(45, 2, 0.7)=" (str vt-pos)
+                " | ckpt_schema=" (str ck-ok) "/" (str ck-bad) "/" (str ck-oob)
+                " hdr=" (str hb-ok)))
+    (if (and (fx= vt-pos 63) (fx= ck-ok 1) (fx= ck-bad 0) (fx= ck-oob 0) (fx= hb-ok 1)) 0 1)))
