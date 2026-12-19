@@ -1,0 +1,462 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/par_fused_qs_gc64k_test.aln -- Regression suite for parallel-fused static-quote GC64K freeze
+;;; Verifies that `xa-air-m4b-finish-hmod-par` (-O2 with `def-` inline plan) and `xa-compile-air-m4b-cmod-elf-plan`
+;;; (-O1/-O2) overlay worker chunks' literals (`symord`, `bigord`, `quos` from `user-res-vec` and `top-cres`) onto
+;;; the read-only RT selection module, and that `xa-air-rt-compact-elf-alts-ext` + `xa-qs-any-static-p` fail closed
+;;; on `no-qs` (`cmod=nil`, `rt_w2s_qs_pf_kick` in `u-both`, and multi-quote lists where an eager quote precedes a
+;;; static quote) while keeping the `rt_freeze_soft_init` alias for eager-only (<=3-cell) quotes.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Discover `qemu-aarch64` via `$HOME/.local/bin`, `$HOME/bin`, or `PATH` (never hardcodes a user home path).
+(def- find-qemu () -> any (!fs-ro !exec)
+  (let* ((home (sh/getenv-or "HOME" ""))
+         (loc1 (if (equal home "") "" (cat home "/.local/bin/qemu-aarch64")))
+         (loc2 (if (equal home "") "" (cat home "/bin/qemu-aarch64"))))
+    (cond
+      ((and (not (equal loc1 "")) (sh/exec-p loc1)) loc1)
+      ((and (not (equal loc2 "")) (sh/exec-p loc2)) loc2)
+      (t (or (sh/which "qemu-aarch64") (sh/which "qemu-aarch64-static"))))))
+
+;; Print one `[PASS]`/`[FAIL]` diagnostic and return updated failure count.
+(def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " msg)) fail)
+    (progn (print (cat "  [FAIL] " msg " :: " (s/trunc detail 300 "..."))) (fx+ fail 1))))
+
+;; Emit an explicit `[SKIP]` line when an optional external tool is absent.
+(def- skp ((msg str) (why str) (fail i64)) -> i64 !io
+  (progn (print (cat "  [SKIP] " msg ": " why)) fail))
+
+;; Read unsigned little-endian integer of `k+1` bytes from `b` at `off`.
+(def- rd-le ((b str) (off i64) (k i64) (acc i64)) -> i64
+  (if (fx< k 0) acc (rd-le b off (fx- k 1) (fxor (fxshl acc 8) (byte b (fx+ off k))))))
+
+;; Read unsigned 16-bit, 32-bit, and 64-bit little-endian values from `b` at `off`.
+(def- u16 ((b str) (off i64)) -> i64 (rd-le b off 1 0))
+
+;; Read unsigned 32-bit little-endian value from `b` at `off`.
+(def- u32 ((b str) (off i64)) -> i64 (rd-le b off 3 0))
+
+;; Read unsigned 64-bit little-endian value from `b` at `off`.
+(def- u64 ((b str) (off i64)) -> i64 (rd-le b off 7 0))
+
+;; Scan for NUL terminator in `b` starting at `p`, bounded by `lim`.
+(def- cstr-end ((b str) (p i64) (lim i64)) -> i64
+  (cond ((fx>= p lim) lim) ((fx= (byte b p) 0) p) (t (cstr-end b (fx+ p 1) lim))))
+
+;; Extract NUL-terminated ASCII string from `b` at `off`, bounded by `lim`.
+(def- cstr ((b str) (off i64) (lim i64)) -> str
+  (if (or (fx< off 0) (fx>= off lim)) "" (sub b off (cstr-end b off lim))))
+
+;; Find ELF64 section header index named `want-nm`, or -1.
+(def- elf-find-sec ((b str) (shoff i64) (shnum i64) (shstr-o i64) (shstr-e i64) (want-nm str) (i i64)) -> i64
+  (if (fx>= i shnum)
+    -1
+    (let* ((h (fx+ shoff (fx* i 64)))
+           (nm (cstr b (fx+ shstr-o (u32 b h)) shstr-e)))
+      (if (equal nm want-nm) i (elf-find-sec b shoff shnum shstr-o shstr-e want-nm (fx+ i 1))))))
+
+;; Find ELF64 symbol address in `.symtab` matching `want-nm`, or -1.
+(def- elf-sym-loop ((b str) (so i64) (es i64) (sto i64) (ste i64) (want-nm str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let* ((e (fx+ so (fx* i es)))
+           (nm-o (u32 b e))
+           (nm (if (fx> nm-o 0) (cstr b (fx+ sto nm-o) ste) "")))
+      (if (equal nm want-nm) (u64 b (fx+ e 8)) (elf-sym-loop b so es sto ste want-nm (fx+ i 1) n)))))
+
+;; Look up ELF64 symbol address by name in a `-g` executable, returning -1 if absent.
+(def- elf-find-sym ((b str) (want-nm str)) -> i64
+  (if (or (fx< (len b) 64) (not (fx= (byte b 0) 127)) (not (fx= (byte b 1) 69)))
+    -1
+    (let* ((shoff (u64 b 40))
+           (shnum (u16 b 60))
+           (shstr (u16 b 62))
+           (shstr-h (fx+ shoff (fx* shstr 64)))
+           (shstr-o (u64 b (fx+ shstr-h 24)))
+           (shstr-e (fx+ shstr-o (u64 b (fx+ shstr-h 32))))
+           (si (elf-find-sec b shoff shnum shstr-o shstr-e ".symtab" 0)))
+      (if (fx< si 0)
+        -1
+        (let* ((sh (fx+ shoff (fx* si 64)))
+               (so (u64 b (fx+ sh 24)))
+               (ss (u64 b (fx+ sh 32)))
+               (li (u32 b (fx+ sh 40)))
+               (ses (u64 b (fx+ sh 56)))
+               (sth (fx+ shoff (fx* li 64)))
+               (sto (u64 b (fx+ sth 24)))
+               (ste (fx+ sto (u64 b (fx+ sth 32)))))
+          (elf-sym-loop b so ses sto ste want-nm 0 (/ ss ses)))))))
+
+;; Build space-separated quoted symbols `'s_<i>_0 ... 's_<i>_<k-1>` so `xa_init_program` overflows a 64 KiB nursery.
+(def- gen-sym-line ((i i64) (j i64) (k i64) (acc (list str))) -> str
+  (if (fx>= j k)
+    (string-join (reverse acc) " ")
+    (gen-sym-line i (fx+ j 1) k (cons (cat "'s_" (str i) "_" (str j)) acc))))
+
+;; Generate `n` live chained helper definitions (above the parallel-fused threshold) with 15 symbols each.
+(def- gen-live-helpers ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "\n")
+    (let* ((syms (gen-sym-line i 0 15 nil))
+           (is (str i))
+           (chk-s (cat "(if (eq (car lst) 's_" is "_0) 1 0)"))
+           (nxt (if (fx> i 0) (cat "(f" (str (fx- i 1)) " (fx+ acc " chk-s "))") (cat "(fx+ acc " chk-s ")")))
+           (line (cat "(def f" is " ((acc i64)) -> i64 (let ((lst (list " syms "))) " nxt "))")))
+      (gen-live-helpers (fx+ i 1) n (cons line acc)))))
+
+;; Common old-gen growth churn helper forcing major GC semispace flip & unmap under `--gc-size 65536`.
+(def- churn-src () -> str
+  (cat "\n(def keep-churn ((n i64) (acc any)) -> any\n"
+       "  (if (fx<= n 0) acc (keep-churn (fx- n 1) (cons (cons n (cons (fx+ n 1) nil)) acc))))\n"))
+
+;; Fixture 1: 180 live defs + static quote containing symbols (reproduces `m3b` -O1/-O2 GC64K SIGSEGV).
+(def- src-sym-qs () -> str
+  (cat (gen-live-helpers 0 180 nil)
+       (churn-src)
+       "(def get-static-q () -> any '(alpha beta gamma delta epsilon))\n"
+       "(def main () -> str\n"
+       "  (let* ((cnt (f179 0))\n"
+       "         (k0 (keep-churn 30000 nil))\n"
+       "         (q (get-static-q))\n"
+       "         (k1 (keep-churn 120000 k0))\n"
+       "         (s1 (car (cdr q)))\n"
+       "         (ok-eq (if (eq s1 'beta) \"1\" \"0\")))\n"
+       "    (cat (str s1) \":\" ok-eq \":\" (str cnt) \":\" (str (length q)) \":\" (str (length k1)))))\n"))
+
+;; Fixture 1b: 180 live defs + private `def-` inline candidate + static symbol quote (routes `-O2` through `hmod-par`).
+(def- src-sym-qs-hpar () -> str
+  (cat (gen-live-helpers 0 180 nil)
+       (churn-src)
+       "(def- bump ((x i64)) -> i64 (fx+ x 1))\n"
+       "(def get-static-q () -> any '(alpha beta gamma delta epsilon))\n"
+       "(def main () -> str\n"
+       "  (let* ((cnt (bump (f179 0)))\n"
+       "         (k0 (keep-churn 30000 nil))\n"
+       "         (q (get-static-q))\n"
+       "         (k1 (keep-churn 120000 k0))\n"
+       "         (s1 (car (cdr q)))\n"
+       "         (ok-eq (if (eq s1 'beta) \"1\" \"0\")))\n"
+       "    (cat (str s1) \":\" ok-eq \":\" (str cnt) \":\" (str (length q)) \":\" (str (length k1)))))\n"))
+
+;; Fixture 1c: early static quote + late eager quote so `xcmquos` head is eager (pins `xa-qs-any-static-p` on AArch64).
+(def- src-mixed-qs-a64 () -> str
+  (cat (gen-live-helpers 0 180 nil)
+       (churn-src)
+       "(def get-static-q () -> any '(alpha beta gamma delta epsilon))\n"
+       "(def get-eager-q () -> any '(zz yy))\n"
+       "(def main () -> str\n"
+       "  (let* ((cnt (f179 0))\n"
+       "         (k0 (keep-churn 30000 nil))\n"
+       "         (q (get-static-q))\n"
+       "         (e (get-eager-q))\n"
+       "         (k1 (keep-churn 120000 k0))\n"
+       "         (s1 (car (cdr q)))\n"
+       "         (ok-eq (if (eq s1 'beta) \"1\" \"0\")))\n"
+       "    (cat (str s1) \":\" ok-eq \":\" (str (car e)) \":\" (str cnt) \":\" (str (length q)) \":\" (str (length k1)))))\n"))
+
+;; Fixture 2: 180 live defs + static quote containing BigInts and boxed f64s (reproduces -O1/-O2 GC64K corruption).
+(def- src-big-f64-qs () -> str
+  (cat (gen-live-helpers 0 180 nil)
+       (churn-src)
+       "(def get-bf-q () -> any '(123456789012345678901234567890 987654321098765432109876543210 1.25 2.5 3.75))\n"
+       "(def main () -> str\n"
+       "  (let* ((cnt (f179 0))\n"
+       "         (k0 (keep-churn 30000 nil))\n"
+       "         (q (get-bf-q))\n"
+       "         (k1 (keep-churn 120000 k0))\n"
+       "         (b0 (car q))\n"
+       "         (b1 (car (cdr q)))\n"
+       "         (f0 (nth 2 q))\n"
+       "         (f2 (nth 4 q)))\n"
+       "    (cat (str b0) \":\" (str b1) \":\" (str f0) \":\" (str f2) \":\" (str cnt) \":\" (str (length k1)))))\n"))
+
+;; Fixture 3: 180 live defs + static quote ONLY in top-level form (`top-cres`), zero static quotes in defs.
+(def- src-top-only-qs () -> str
+  (cat (gen-live-helpers 0 180 nil)
+       (churn-src)
+       "(let* ((cnt (f179 0))\n"
+       "       (k0 (keep-churn 30000 nil))\n"
+       "       (q '(top_a top_b top_c top_d top_e))\n"
+       "       (k1 (keep-churn 120000 k0)))\n"
+       "  (print (cat (str (car (cdr q))) \":\" (str (nth 4 q)) \":\" (str cnt) \":\" (str (length k1)))))\n"
+       "(def main () -> i64 0)\n"))
+
+;; Fixture 4: 180 live defs with ZERO static quotes (control: keeps `rt_freeze_const_globals == rt_freeze_soft_init`).
+(def- src-no-qs-ctrl () -> str
+  (cat (gen-live-helpers 0 180 nil)
+       (churn-src)
+       "(def main () -> str\n"
+       "  (let* ((cnt (f179 0))\n"
+       "         (k0 (keep-churn 30000 nil))\n"
+       "         (k1 (keep-churn 60000 k0)))\n"
+       "    (cat \"ok:\" (str cnt) \":\" (str (length k1)))))\n"))
+
+;; Build a string of `n` repeated copies of ASCII char `ch` in O(n) via chunk doubling.
+(def- repeat-str ((s str) (n i64) (acc str)) -> str
+  (cond
+    ((fx<= n 0) acc)
+    ((fx= (fxand n 1) 1) (repeat-str (cat s s) (fxshr n 1) (cat acc s)))
+    (t (repeat-str (cat s s) (fxshr n 1) acc))))
+
+;; Fixture 5: 180 live public defs + 2-cell eager quoted 4100-digit BigInt (exercises `xa-compile-air-m4b-cmod-elf-plan`).
+(def- src-dc-big-def () -> str
+  (let ((big (repeat-str "9" 4100 "")))
+    (cat (gen-live-helpers 0 180 nil)
+         "\n(def get-big () -> any '(" big " 1))\n"
+         "(def main () -> i64 (fx+ (f179 0) (if (> (car (get-big)) 0) 1 0)))\n")))
+
+;; Fixture 6: 180 live defs + private `def-` inline candidate + 2-cell eager quoted 4100-digit BigInt (exercises `xa-air-m4b-finish-hmod-par`).
+(def- src-dc-big-hpar () -> str
+  (let ((big (repeat-str "9" 4100 "")))
+    (cat (gen-live-helpers 0 180 nil)
+         "\n(def- bump ((x i64)) -> i64 (fx+ x 1))\n"
+         "(def get-big () -> any '(" big " 1))\n"
+         "(def main () -> i64 (fx+ (bump (f179 0)) (if (> (car (get-big)) 0) 1 0)))\n")))
+
+;; Fixture 7: 180 live defs + 2-cell eager quoted 4100-digit BigInt ONLY in top-level form (tests `cmod-sel` `top-cres`).
+(def- src-dc-big-top () -> str
+  (let ((big (repeat-str "9" 4100 "")))
+    (cat (gen-live-helpers 0 180 nil)
+         "\n(if (> (car '(" big " 1)) 0) (f179 0) 0)\n"
+         "(def main () -> i64 (f179 0))\n")))
+
+;; Fixture 8: 180 live defs + `def-` inline candidate + quoted 4100-digit BigInt ONLY in top-level form (`hmod-par` `top-cres`).
+(def- src-dc-big-top-hpar () -> str
+  (let ((big (repeat-str "9" 4100 "")))
+    (cat (gen-live-helpers 0 180 nil)
+         "\n(def- bump ((x i64)) -> i64 (fx+ x 1))\n"
+         "(if (> (car '(" big " 1)) 0) (bump (f179 0)) 0)\n"
+         "(def main () -> i64 (bump (f179 0)))\n")))
+
+;; Generate `n` tiny uniform helpers `(def h0 ...) .. (def h<n-1> ...)` above the parallel-fused threshold (64 defs).
+(def- gen-tiny-helpers ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "\n")
+    (let* ((is (str i))
+           (nxt (if (fx> i 0) (cat "(h" (str (fx- i 1)) " (fx+ x 1))") "(fx+ x 1)")))
+      (gen-tiny-helpers (fx+ i 1) n (cons (cat "(def h" is " ((x i64)) -> i64 " nxt ")") acc)))))
+
+;; Fixture 9: one heavy helper (`f-ch0`) outweighs every other LPT bucket combined, guaranteeing chunk 0 at -O1/-O2.
+(def- src-dc-big-ch0 () -> str
+  (let ((big (repeat-str "9" 4100 ""))
+        (heavy-syms (gen-sym-line 999 0 120 nil)))
+    (cat (gen-tiny-helpers 0 72 nil)
+         "\n(def- bump ((x i64)) -> i64 (fx+ x 1))\n"
+         "(def f-ch0 ((acc i64)) -> i64 (let ((lst (list " heavy-syms ")) (q '(" big " 1))) (fx+ acc (if (and (eq (car lst) 's_999_0) (> (car q) 0)) 1 0))))\n"
+         "(def main () -> i64 (bump (f-ch0 (h71 0))))\n")))
+
+;; Fixture 10: 180 live defs + bare (unquoted) 4100-digit BigInt literal (pins `bigord` vs `symord` overlay wiring).
+(def- src-dc-big-bare () -> str
+  (let ((big (repeat-str "9" 4100 "")))
+    (cat (gen-live-helpers 0 180 nil)
+         "\n(def- bump ((x i64)) -> i64 (fx+ x 1))\n"
+         "(def get-bare-big () -> any " big ")\n"
+         "(def main () -> i64 (fx+ (bump (f179 0)) (if (> (get-bare-big) 0) 1 0)))\n")))
+
+;; Compile `src` to `bin` with `flags`, run under `--gc-size 65536 --call main` (with optional `env-pfx` / `qemu`),
+;; and require exit code 0 and exact trimmed stdout `want`.
+(def- compile-and-run-gc64 ((alien str) (src str) (bin str) (flags (list str)) (env-pfx (list str)) (qemu any) (want str) (lbl str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((c (sh/exec-cmd (append (list alien) (append flags (list "--file" src "--out-elf" bin))) "")))
+    (if (not (fx= (at c 0) 0))
+      (chk nil (cat lbl " (compile)") (cat "rc=" (str (at c 0)) " err=" (s/trim (at c 2))) fail)
+      (let* ((base (list bin "--gc-size" "65536" "--call" "main"))
+             (cmd0 (if (stringp qemu) (cons qemu base) base))
+             (cmd (if (null env-pfx) cmd0 (append (cons "env" env-pfx) cmd0)))
+             (r (sh/exec-cmd cmd ""))
+             (out (s/trim (at r 1))))
+        (chk (and (fx= (at r 0) 0) (equal out want))
+          lbl
+          (cat "rc=" (str (at r 0)) " got=" out " want=" want " err=" (s/trim (at r 2)))
+          fail)))))
+
+;; Verify compiler unit-level alias rules in `xa-air-rt-compact-elf-alts-ext` across all `no-qs` branches.
+(def- run-compiler-unit-pins ((comp str) (fail i64)) -> i64 (!io !exec)
+  (let* ((cm-empty "(nil nil 1 . #(nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil \"\" t nil nil nil))")
+         (cm-eager "(nil nil 1 . #(nil nil nil nil nil nil nil nil nil nil nil nil ((0 a b)) nil nil nil nil nil nil \"\" t nil nil nil))")
+         (cm-eager3 "(nil nil 1 . #(nil nil nil nil nil nil nil nil nil nil nil nil ((0 a b c)) nil nil nil nil nil nil \"\" t nil nil nil))")
+         (cm-qs "(nil nil 1 . #(nil nil nil nil nil nil nil nil nil nil nil nil ((0 a b c d)) nil nil nil nil nil nil \"\" t nil nil nil))")
+         (cm-mixed "(nil nil 1 . #(nil nil nil nil nil nil nil nil nil nil nil nil ((1 zz yy) (0 a b c d)) nil nil nil nil nil nil \"\" t nil nil nil))")
+         (r1 (sh/exec-cmd (list comp "--call" "xa-air-rt-compact-elf-alts-ext" "--args" "(nil nil nil nil nil nil nil nil)") ""))
+         (f1 (chk (and (fx= (at r1 0) 0) (not (s/contains (at r1 1) "rt_freeze_const_globals")))
+               "unit pin: xa-air-rt-compact-elf-alts-ext fails closed on cmod=nil"
+               (cat "rc=" (str (at r1 0)) " out=" (at r1 1) " err=" (at r1 2))
+               fail))
+         (r2 (sh/exec-cmd (list comp "--call" "xa-air-rt-compact-elf-alts-ext" "--args"
+                            (cat "(nil (\"rt_w2s_qs_pf_kick\") nil nil " cm-empty " nil nil nil)")) ""))
+         (f2 (chk (and (fx= (at r2 0) 0) (not (s/contains (at r2 1) "rt_freeze_const_globals")))
+               "unit pin: xa-air-rt-compact-elf-alts-ext keeps rt_freeze_const_globals when rt_w2s_qs_pf_kick is live (empty cmod)"
+               (cat "rc=" (str (at r2 0)) " out=" (at r2 1) " err=" (at r2 2))
+               f1))
+         (r3 (sh/exec-cmd (list comp "--call" "xa-air-rt-compact-elf-alts-ext" "--args"
+                            (cat "(nil nil nil nil " cm-qs " nil nil nil)")) ""))
+         (f3 (chk (and (fx= (at r3 0) 0) (not (s/contains (at r3 1) "rt_freeze_const_globals")))
+               "unit pin: xa-air-rt-compact-elf-alts-ext keeps rt_freeze_const_globals when cmod has >=4-cell static quote"
+               (cat "rc=" (str (at r3 0)) " out=" (at r3 1) " err=" (at r3 2))
+               f2))
+         (r4 (sh/exec-cmd (list comp "--call" "xa-air-rt-compact-elf-alts-ext" "--args"
+                            (cat "(nil nil nil nil " cm-mixed " nil nil nil)")) ""))
+         (f4 (chk (and (fx= (at r4 0) 0) (not (s/contains (at r4 1) "rt_freeze_const_globals")))
+               "unit pin: xa-air-rt-compact-elf-alts-ext keeps rt_freeze_const_globals when eager quote precedes static quote"
+               (cat "rc=" (str (at r4 0)) " out=" (at r4 1) " err=" (at r4 2))
+               f3))
+         (r5 (sh/exec-cmd (list comp "--call" "xa-air-rt-compact-elf-alts-ext" "--args"
+                            (cat "(nil nil nil nil " cm-eager " nil nil nil)")) ""))
+         (f5 (chk (and (fx= (at r5 0) 0) (s/contains (at r5 1) "(\"rt_freeze_const_globals\" . \"rt_freeze_soft_init\")"))
+               "unit pin: xa-air-rt-compact-elf-alts-ext still aliases to rt_freeze_soft_init for eager-only (2-cell) quotes"
+               (cat "rc=" (str (at r5 0)) " out=" (at r5 1) " err=" (at r5 2))
+               f4))
+         (r6 (sh/exec-cmd (list comp "--call" "xa-air-rt-compact-elf-alts-ext" "--args"
+                            (cat "(nil nil nil nil " cm-eager3 " nil nil nil)")) "")))
+    (chk (and (fx= (at r6 0) 0) (s/contains (at r6 1) "(\"rt_freeze_const_globals\" . \"rt_freeze_soft_init\")"))
+      "unit pin: xa-air-rt-compact-elf-alts-ext still aliases to rt_freeze_soft_init for eager-only (3-cell) quotes"
+      (cat "rc=" (str (at r6 0)) " out=" (at r6 1) " err=" (at r6 2))
+      f5)))
+
+;; Inspect ELF64 `.symtab` of a `-g` binary to verify `rt_w1n_s2n_dc` is NOT aliased to `rt_w1n_s2n_big_loop`.
+(def- check-elf-dc-sym ((alien str) (src str) (bin str) (flags (list str)) (lbl str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((c (sh/exec-cmd (append (list alien) (append flags (list "-g" "--file" src "--out-elf" bin))) "")))
+    (if (not (fx= (at c 0) 0))
+      (chk nil (cat lbl " (compile)") (at c 2) fail)
+      (let* ((b (read-file bin))
+             (va-dc (elf-find-sym b "rt_w1n_s2n_dc"))
+             (va-lp (elf-find-sym b "rt_w1n_s2n_big_loop")))
+        (chk (and (fx> va-dc 0) (fx> va-lp 0) (not (fx= va-dc va-lp)))
+          lbl
+          (cat "rt_w1n_s2n_dc=" (str va-dc) " rt_w1n_s2n_big_loop=" (str va-lp))
+          fail)))))
+
+;; Inspect ELF64 `.symtab` of a `-g` binary for `xa_qs_chk`, `rt_freeze_const_globals`, and `rt_freeze_soft_init`.
+(def- check-elf-freeze-sym ((alien str) (src str) (bin str) (flags (list str)) (expect-real bool) (lbl str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((c (sh/exec-cmd (append (list alien) (append flags (list "-g" "--file" src "--out-elf" bin))) "")))
+    (if (not (fx= (at c 0) 0))
+      (chk nil (cat lbl " (compile)") (at c 2) fail)
+      (let* ((b (read-file bin))
+             (va-qs (elf-find-sym b "xa_qs_chk"))
+             (va-fcg (elf-find-sym b "rt_freeze_const_globals"))
+             (va-fsi (elf-find-sym b "rt_freeze_soft_init"))
+             (ok (if expect-real
+                   (and (fx> va-qs 0) (fx> va-fcg 0) (fx< va-fsi 0))
+                   (and (fx< va-qs 0) (fx> va-fcg 0) (fx= va-fcg va-fsi)))))
+        (chk ok
+          lbl
+          (cat "xa_qs_chk=" (str va-qs) " rt_freeze_const_globals=" (str va-fcg) " rt_freeze_soft_init=" (str va-fsi))
+          fail)))))
+
+;; Run D&C BigInt `.symtab` overlay pins across `cmod-elf-plan`, `hmod-par`, `top-cres`, chunk 0, and bare BigInts.
+(def- run-dc-sym-pins ((alien str) (td str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((f-dcd (sh/path-join td "dc_big_def.aln"))
+         (f-dch (sh/path-join td "dc_big_hpar.aln"))
+         (f-dct (sh/path-join td "dc_big_top.aln"))
+         (f-dcth (sh/path-join td "dc_big_top_hpar.aln"))
+         (f-dcc0 (sh/path-join td "dc_big_ch0.aln"))
+         (f-dcb (sh/path-join td "dc_big_bare.aln"))
+         (_w1 (write-file f-dcd (src-dc-big-def)))
+         (_w2 (write-file f-dch (src-dc-big-hpar)))
+         (_w3 (write-file f-dct (src-dc-big-top)))
+         (_w4 (write-file f-dcth (src-dc-big-top-hpar)))
+         (_w5 (write-file f-dcc0 (src-dc-big-ch0)))
+         (_w6 (write-file f-dcb (src-dc-big-bare))))
+    (->> fail
+      (check-elf-dc-sym alien f-dcd (sh/path-join td "dcd_o1_g") '("-O1")
+        "ELF64 -O1 -g par-fused plan worker quoted 4100-digit BigInt keeps rt_w1n_s2n_dc")
+      (check-elf-dc-sym alien f-dch (sh/path-join td "dch_o2_g") '("-O2")
+        "ELF64 -O2 -g par-fused hmod-par worker quoted 4100-digit BigInt keeps rt_w1n_s2n_dc")
+      (check-elf-dc-sym alien f-dct (sh/path-join td "dct_o1_g") '("-O1")
+        "ELF64 -O1 -g par-fused top-cres quoted 4100-digit BigInt keeps rt_w1n_s2n_dc")
+      (check-elf-dc-sym alien f-dcth (sh/path-join td "dcth_o2_g") '("-O2")
+        "ELF64 -O2 -g par-fused hmod-par top-cres quoted 4100-digit BigInt keeps rt_w1n_s2n_dc")
+      (check-elf-dc-sym alien f-dcc0 (sh/path-join td "dcc0_o1_g") '("-O1")
+        "ELF64 -O1 -g par-fused chunk-0 quoted 4100-digit BigInt keeps rt_w1n_s2n_dc")
+      (check-elf-dc-sym alien f-dcc0 (sh/path-join td "dcc0_o2_g") '("-O2")
+        "ELF64 -O2 -g par-fused hmod-par chunk-0 quoted 4100-digit BigInt keeps rt_w1n_s2n_dc")
+      (check-elf-dc-sym alien f-dcb (sh/path-join td "dcb_o1_g") '("-O1")
+        "ELF64 -O1 -g par-fused bare 4100-digit BigInt keeps rt_w1n_s2n_dc")
+      (check-elf-dc-sym alien f-dcb (sh/path-join td "dcb_o2_g") '("-O2")
+        "ELF64 -O2 -g par-fused hmod-par bare 4100-digit BigInt keeps rt_w1n_s2n_dc"))))
+
+;; Run full regression matrix across -O0/-O1/-O2, hmod-par, --verify-ir, --otel, --acr, ALIEN_NO_AVX512=1, and AArch64 qemu.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((_h (print "=== par_fused_qs_gc64k_test: parallel-fused static-quote GC64K freeze regression ==="))
+         (alien "build/alien")
+         (comp "build/alien-compiler")
+         (td (sh/mktemp-dir "alien-par-qs-gc64k"))
+         (f-sym (sh/path-join td "sym_qs.aln"))
+         (f-sym-hp (sh/path-join td "sym_qs_hpar.aln"))
+         (f-mix (sh/path-join td "mixed_qs_a64.aln"))
+         (f-bf (sh/path-join td "big_f64_qs.aln"))
+         (f-top (sh/path-join td "top_only_qs.aln"))
+         (f-ctl (sh/path-join td "no_qs_ctrl.aln"))
+         (_w1 (write-file f-sym (src-sym-qs)))
+         (_w2 (write-file f-sym-hp (src-sym-qs-hpar)))
+         (_w3 (write-file f-mix (src-mixed-qs-a64)))
+         (_w4 (write-file f-bf (src-big-f64-qs)))
+         (_w5 (write-file f-top (src-top-only-qs)))
+         (_w6 (write-file f-ctl (src-no-qs-ctrl)))
+         (w-sym "\"beta:1:180:5:150000\"")
+         (w-sym-hp "\"beta:1:181:5:150000\"")
+         (w-mix "\"beta:1:zz:180:5:150000\"")
+         (w-bf "\"123456789012345678901234567890:987654321098765432109876543210:1.25:3.75:180:150000\"")
+         (w-top "top_b:top_e:180:150000\n0")
+         (w-ctl "\"ok:180:90000\"")
+         (qemu (find-qemu))
+         (f0 (run-compiler-unit-pins comp 0))
+         (f1 (->> f0
+               (check-elf-freeze-sym alien f-sym (sh/path-join td "sym_o1_g") '("-O1") t
+                 "ELF64 -O1 -g static-quote binary keeps real rt_freeze_const_globals (not soft_init)")
+               (check-elf-freeze-sym alien f-sym (sh/path-join td "sym_o2_g") '("-O2") t
+                 "ELF64 -O2 -g static-quote binary keeps real rt_freeze_const_globals (not soft_init)")
+               (check-elf-freeze-sym alien f-sym-hp (sh/path-join td "sym_hp_o2_g") '("-O2") t
+                 "ELF64 -O2 -g hmod-par static-quote binary keeps real rt_freeze_const_globals (not soft_init)")
+               (check-elf-freeze-sym alien f-top (sh/path-join td "top_o1_g") '("-O1") t
+                 "ELF64 -O1 -g top-only static-quote binary keeps real rt_freeze_const_globals")
+               (check-elf-freeze-sym alien f-ctl (sh/path-join td "ctl_o1_g") '("-O1") nil
+                 "ELF64 -O1 -g zero-static-quote control still aliases rt_freeze_const_globals -> rt_freeze_soft_init")
+               (run-dc-sym-pins alien td)
+               (compile-and-run-gc64 alien f-sym (sh/path-join td "sym_o0") '("-O0") nil nil w-sym
+                 "sym static-quote -O0 GC64K")
+               (compile-and-run-gc64 alien f-sym (sh/path-join td "sym_o1") '("-O1") nil nil w-sym
+                 "sym static-quote -O1 GC64K")
+               (compile-and-run-gc64 alien f-sym (sh/path-join td "sym_o1_no512") '("-O1") '("ALIEN_NO_AVX512=1") nil w-sym
+                 "sym static-quote -O1 ALIEN_NO_AVX512=1 GC64K")
+               (compile-and-run-gc64 alien f-sym (sh/path-join td "sym_o2") '("-O2") nil nil w-sym
+                 "sym static-quote -O2 GC64K")
+               (compile-and-run-gc64 alien f-sym-hp (sh/path-join td "sym_hp_o2") '("-O2") nil nil w-sym-hp
+                 "sym static-quote hmod-par -O2 GC64K")
+               (compile-and-run-gc64 alien f-sym (sh/path-join td "sym_o1_vir") '("-O1" "--verify-ir") nil nil w-sym
+                 "sym static-quote -O1 --verify-ir GC64K")
+               (compile-and-run-gc64 alien f-sym (sh/path-join td "sym_o1_otel") '("-O1" "--otel") nil nil w-sym
+                 "sym static-quote -O1 --otel GC64K")
+               (compile-and-run-gc64 alien f-sym (sh/path-join td "sym_o1_acr") '("-O1" "--acr") nil nil w-sym
+                 "sym static-quote -O1 --acr GC64K")
+               (compile-and-run-gc64 alien f-bf (sh/path-join td "bf_o0") '("-O0") nil nil w-bf
+                 "bigint+f64 static-quote -O0 GC64K")
+               (compile-and-run-gc64 alien f-bf (sh/path-join td "bf_o1") '("-O1") nil nil w-bf
+                 "bigint+f64 static-quote -O1 GC64K")
+               (compile-and-run-gc64 alien f-bf (sh/path-join td "bf_o2") '("-O2") nil nil w-bf
+                 "bigint+f64 static-quote -O2 GC64K")
+               (compile-and-run-gc64 alien f-top (sh/path-join td "top_o1") '("-O1") nil nil w-top
+                 "top-only static-quote -O1 GC64K")
+               (compile-and-run-gc64 alien f-top (sh/path-join td "top_o2") '("-O2") nil nil w-top
+                 "top-only static-quote -O2 GC64K")
+               (compile-and-run-gc64 alien f-ctl (sh/path-join td "ctl_o1") '("-O1") nil nil w-ctl
+                 "zero-static-quote control -O1 GC64K")
+               (compile-and-run-gc64 alien f-ctl (sh/path-join td "ctl_o2") '("-O2") nil nil w-ctl
+                 "zero-static-quote control -O2 GC64K")))
+         (f2 (if (stringp qemu)
+               (->> f1
+                 (compile-and-run-gc64 alien f-sym (sh/path-join td "sym_a64_o1") '("-O1" "--target" "aarch64-linux") nil qemu w-sym
+                   "sym static-quote aarch64 -O1 GC64K (qemu)")
+                 (compile-and-run-gc64 alien f-bf (sh/path-join td "bf_a64_o2") '("-O2" "--target" "aarch64-linux") nil qemu w-bf
+                   "bigint+f64 static-quote aarch64 -O2 GC64K (qemu)")
+                 (compile-and-run-gc64 alien f-mix (sh/path-join td "mix_a64_o1") '("-O1" "--target" "aarch64-linux") nil qemu w-mix
+                   "mixed static+eager quote aarch64 -O1 GC64K (qemu)")
+                 (compile-and-run-gc64 alien f-mix (sh/path-join td "mix_a64_o2") '("-O2" "--target" "aarch64-linux") nil qemu w-mix
+                   "mixed static+eager quote aarch64 -O2 GC64K (qemu)"))
+               (skp "aarch64 static-quote GC64K checks" "qemu-aarch64 not found" f1)))
+         (_rm (sh/rm-rf td)))
+    (if (fx= f2 0)
+      (progn (print "=== par_fused_qs_gc64k_test: ALL PASSED ===") 0)
+      (progn (print (cat "=== par_fused_qs_gc64k_test: FAIL=" (str f2) " ===")) 1))))
