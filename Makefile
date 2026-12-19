@@ -1508,10 +1508,10 @@ verify-f32-math: build/alien-compiler build/alien build/alien-lean build/alien-r
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/f32_math/F32MathProof.lean; \
 	./bench/verify/f32_math/test-f32-math-mutants.aln --lean "$$LEAN_BIN"
 
-# 16-byte SWAR SwissTable map Lean 4.36.0 files (26-root mechanical alien-lean extraction + SWAR/probe/rehash proofs; referenced by verify-swiss-map).
+# 16-byte SIMD SwissTable map Lean 4.36.0 files (29-root mechanical alien-lean extraction + SIMD16-mask/probe/rehash proofs; referenced by verify-swiss-map).
 SWISS_MAP_LEAN_FILES := bench/verify/swiss_map/SwissMapExtracted.lean bench/verify/swiss_map/SwissMapProof.lean
 
-# Verify lib/swiss_map Lean 4.36.0 proofs (zero-drift 26-root extraction + bijective hash/SWAR/triangular-probe/rehash theorems + 18 real-production mutants).
+# Verify lib/swiss_map Lean 4.36.0 proofs (zero-drift 29-root extraction + bijective hash/sentinel/SIMD16-mask/triangular-probe/rehash theorems + 26 real-production mutants).
 verify-swiss-map: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
