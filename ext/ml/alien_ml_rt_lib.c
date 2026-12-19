@@ -25,6 +25,13 @@
 #endif
 
 #include <stdarg.h>
+#if defined(ALIEN_ML_RT_FFI_SELFTEST) && defined(__GLIBC__) && \
+    (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
+#include <malloc.h>
+#define ST_HAS_MALLINFO2 1
+#else
+#define ST_HAS_MALLINFO2 0
+#endif
 
 #include "rt_ffi_api.h"
 
@@ -62,6 +69,32 @@ typedef struct {
     char *resp;
     struct FfiDwStream *dw;
 } FfiCtxSlot;
+
+/* Per-session non-aliasing scratch for multi-tensor and plan FFI entry points
+ * (owned by RtState.ffi_scratch; freed in rt_cleanup_all_ex and ffi_fork_drop_abandoned_ctxs). */
+typedef struct {
+    RtSlot *write_slots[RT_FFI_MULTI_MAX];
+    RtSlot *dl_slots[RT_FFI_MULTI_MAX];
+    CUdeviceptr cg_patch_dst[RT_PLAN_MAX_IO];
+    CUdeviceptr cg_copy_dst[RT_PLAN_MAX_IO];
+    uint64_t cg_alloc_hs[RT_PLAN_MAX_IO];
+    uint64_t cold_tmp_hs[RT_PLAN_MAX_IO];
+    RtSlot *one_in_slots[RT_PLAN_MAX_IO];
+    RtSlot *one_reuse_slots[RT_PLAN_MAX_IO];
+    RtSlot *d2h_slots[RT_PLAN_MAX_IO];
+    RtSlot *sync_in_slots[RT_PLAN_MAX_IO];
+    RtSlot *sync_reuse_slots[RT_PLAN_MAX_IO];
+} RtFfiScratch;
+
+static inline RtFfiScratch *ffi_ensure_scratch(RtState *st) {
+    if (!st) return NULL;
+    if (st->ffi_scratch) return (RtFfiScratch *)st->ffi_scratch;
+    if (RT_SCRATCH_OOM_HIT(2)) return NULL;
+    RtFfiScratch *fs = (RtFfiScratch *)malloc(sizeof(*fs));
+    if (!fs) return NULL;
+    st->ffi_scratch = fs;
+    return fs;
+}
 
 /* Serializes entry points into the runtime registries and per-context dispatcher. */
 static pthread_mutex_t g_ffi_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -844,6 +877,8 @@ static void ffi_fork_drop_abandoned_ctxs(void) {
             rt_hstu_scratch_free(st);
             rt_bf16_ws_free(st);
             rt_host_pool_drain(st);
+            rt_batch_scratch_free(st);
+            rt_session_scratch_free(st);
             free(st->ext_defers);
             free(st->pool.core);
             if (st->dir_fd >= 0) close(st->dir_fd);
@@ -872,7 +907,6 @@ static void ffi_fork_drop_inherited(void) {
     rt_ann_release_all();
     rt_wpack_release_state(NULL);
     rt_dyn_emb_release_all();
-    rt_batch_scratch_free();
     rt_safetensors_fork_drop_all();
     rt_pg_fork_drop_all();
     rt_async_ckpt_fork_drop_all();
@@ -2256,8 +2290,9 @@ RT_FFI_API int32_t alien_ml_ffi_upload_multi_into(RtFfiState *handle, int32_t co
     rc = ffi_check_poison(st);
     if (rc != RT_FFI_OK) return ffi_leave(rc);
     if (count == 0) return ffi_leave(RT_FFI_OK);
-    /* Calls through this entry point are serialized by g_ffi_mu. */
-    static RtSlot *slots[RT_FFI_MULTI_MAX];
+    RtFfiScratch *fs = ffi_ensure_scratch(st);
+    if (!fs) return ffi_leave(ffi_fail(RT_FFI_E_OOM, "ERR_OOM failed to allocate FFI scratch"));
+    RtSlot **slots = fs->write_slots;
     bool any_cuda = false;
     for (int32_t i = 0; i < count; ++i) {
         rc = ffi_write_validate_locked(st, handles[i], ptrs[i], nbytes[i], &slots[i]);
@@ -2291,8 +2326,9 @@ RT_FFI_API int32_t alien_ml_ffi_download_multi(RtFfiState *handle, int32_t count
         for (int32_t i = 0; i < count; ++i) out_nbytes[i] = 0;
     }
     if (count == 0) return ffi_leave(RT_FFI_OK);
-    /* Calls through this entry point are serialized by g_ffi_mu. */
-    static RtSlot *slots[RT_FFI_MULTI_MAX];
+    RtFfiScratch *fs = ffi_ensure_scratch(st);
+    if (!fs) return ffi_leave(ffi_fail(RT_FFI_E_OOM, "ERR_OOM failed to allocate FFI scratch"));
+    RtSlot **slots = fs->dl_slots;
     bool any_cuda = false;
     for (int32_t i = 0; i < count; ++i) {
         RtSlot *s = rt_lookup_handle(st, handles[i]);
@@ -2388,52 +2424,15 @@ static bool ffi_plan_check_mmap_handles(RtState *st, RtCompiledPlan *pl, const i
     return true;
 }
 
-/* Wraparound-safe byte-range overlap test on a single address space. */
-static bool ffi_ranges_overlap(uint64_t a, size_t na, uint64_t b, size_t nb) {
-    if (na == 0 || nb == 0 || a == 0 || b == 0) return false;
-    return (a <= b) ? (b - a < (uint64_t)na) : (a - b < (uint64_t)nb);
-}
-
-/* Returns true if device range [v, v+nbytes) overlaps any plan REF_HANDLE (weights/constants/kernel args). */
-static bool ffi_plan_ref_overlaps(RtState *st, const RtCompiledPlan *pl, uint64_t v, size_t nbytes) {
-    for (int i = 0; i < pl->n_ops; ++i) {
-        const RtPlanOp *op = &pl->ops[i];
-        for (int r = 0; r < (int)(sizeof(op->refs) / sizeof(op->refs[0])); ++r) {
-            if (op->refs[r].kind != REF_HANDLE) continue;
-            RtSlot *rs = rt_lookup_handle(st, op->refs[r].handle);
-            if (rs && rs->is_cuda && ffi_ranges_overlap(v, nbytes, (uint64_t)rs->dev_ptr, rs->nbytes)) return true;
-        }
-        if (op->kind == POP_KERNEL_LAUNCH && op->klaunch) {
-            for (int a = 0; a < op->klaunch->nargs; ++a) {
-                const RtPlanKernelArg *pa = &op->klaunch->args[a];
-                if ((pa->arg_kind != 1 && pa->arg_kind != 2) || pa->ref.kind != REF_HANDLE) continue;
-                RtSlot *rs = rt_lookup_handle(st, pa->ref.handle);
-                if (rs && rs->is_cuda && ffi_ranges_overlap(v, nbytes, (uint64_t)rs->dev_ptr, rs->nbytes)) return true;
-            }
-        }
-    }
-    return false;
-}
+/* Forward declaration for unified DLPack reuse-slot patch helper defined in alien_ml_dlpack.c. */
+static void dlp_cg_patch_reuse_slots(RtState *st, const RtCompiledPlan *pl, RtSlot *const *in_slots, int32_t n_in,
+                                     RtSlot *const *reuse_slots, CUdeviceptr *patch_dst, CUdeviceptr *copy_dst);
 
 /* Builds safe CG_PATCH output targets (patch_dst[j] = 0 falls back to staged copy) and final copy
- * destinations (copy_dst[j]) for REUSE_OUTS, matching dlp_cg_patch_dsts safety rules (H1). */
+ * destinations (copy_dst[j]) for REUSE_OUTS, sharing dlp_cg_patch_dsts safety & complexity rules. */
 static void ffi_plan_cg_build_reuse_dsts(RtState *st, const RtCompiledPlan *pl, RtSlot *const *in_slots, int32_t n_in,
                                          RtSlot *const *reuse_slots, CUdeviceptr *patch_dst, CUdeviceptr *copy_dst) {
-    for (int j = 0; j < pl->cg_n_out; ++j) {
-        uint64_t v = (uint64_t)reuse_slots[j]->dev_ptr;
-        size_t nb = reuse_slots[j]->nbytes;
-        copy_dst[j] = reuse_slots[j]->dev_ptr;
-        bool ok = pl->cg_patch != NULL && v != 0 && nb > 0 && (v % RT_CGP_ALIGN == 0);
-        for (int32_t i = 0; ok && i < n_in; ++i) {
-            ok = !ffi_ranges_overlap(v, nb, (uint64_t)in_slots[i]->dev_ptr, in_slots[i]->nbytes);
-        }
-        for (int k = 0; ok && k < pl->cg_n_out; ++k) {
-            ok = (k == j) || !ffi_ranges_overlap(v, nb, (uint64_t)reuse_slots[k]->dev_ptr, reuse_slots[k]->nbytes);
-        }
-        if (ok && ffi_plan_ref_overlaps(st, pl, v, nb)) ok = false;
-        if (ok && reuse_slots[j]->is_external && !rt_cgp_ptr_device(st, pl->cg_patch, (CUdeviceptr)v, nb)) ok = false;
-        patch_dst[j] = ok ? (CUdeviceptr)v : 0;
-    }
+    dlp_cg_patch_reuse_slots(st, pl, in_slots, n_in, reuse_slots, patch_dst, copy_dst);
 }
 
 /* In-process async CUDA Graph replay invariant (M5):
@@ -2449,9 +2448,10 @@ static bool ffi_plan_async_allowed(const RtState *st) {
            (!ss || st->cu.stream == ss->default_stream);
 }
 
-/* Validates caller-provided output handles for RT_FFI_PLAN_REUSE_OUTS. */
+/* Validates caller-provided output handles for RT_FFI_PLAN_REUSE_OUTS in O(n_out) time. */
 static int32_t ffi_plan_validate_reuse_outs(RtState *st, int32_t n_out, const int64_t *out_handles,
                                             RtSlot **out_slots) {
+    uint32_t seen_gen = (n_out > 1) ? rt_state_next_reuse_gen(st) : 0u;
     for (int32_t j = 0; j < n_out; ++j) {
         if (out_handles[j] <= 0) {
             return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE invalid reuse output handle at index %d", (int)j);
@@ -2466,10 +2466,11 @@ static int32_t ffi_plan_validate_reuse_outs(RtState *st, int32_t n_out, const in
         if (os->is_cuda != st->is_cuda) {
             return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG reuse output handle %d backend mismatch", (int)j);
         }
-        for (int32_t k = 0; k < j; ++k) {
-            if (out_slots[k] == os) {
+        if (seen_gen != 0u) {
+            if (os->reuse_seen == seen_gen) {
                 return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG duplicate reuse output handle at index %d", (int)j);
             }
+            os->reuse_seen = seen_gen;
         }
         out_slots[j] = os;
     }
@@ -2503,11 +2504,14 @@ static int ffi_plan_try_cg_replay(RtState *st, RtCompiledPlan *pl, RtSlot **in_s
     }
     bool reuse = (flags & RT_FFI_PLAN_REUSE_OUTS) != 0u;
     bool do_async = (flags & RT_FFI_PLAN_ASYNC) != 0u && ffi_plan_async_allowed(st);
-    /* All FFI plan entry points serialize replay under g_ffi_mu. Avoid stacking
-     * three max-I/O arrays on top of the caller's input and reuse arrays. */
-    static CUdeviceptr patch_dst[RT_PLAN_MAX_IO];
-    static CUdeviceptr copy_dst[RT_PLAN_MAX_IO];
-    static uint64_t alloc_hs[RT_PLAN_MAX_IO];
+    RtFfiScratch *fs = ffi_ensure_scratch(st);
+    if (!fs) {
+        *rc_out = ffi_fail(RT_FFI_E_OOM, "ERR_OOM failed to allocate FFI scratch");
+        return 1;
+    }
+    CUdeviceptr *patch_dst = fs->cg_patch_dst;
+    CUdeviceptr *copy_dst = fs->cg_copy_dst;
+    uint64_t *alloc_hs = fs->cg_alloc_hs;
     int n_alloced = 0;
     char errbuf[256] = {0};
     if (reuse) {
@@ -2589,10 +2593,12 @@ static int32_t ffi_plan_run_cold_locked(RtState *st, RtCompiledPlan *pl, const i
     for (int32_t i = 0; i < n_in; ++i) ffi_put_u64(req, &pos, (uint64_t)in_handles[i]);
     ffi_put_str(req, &pos, " 0");
     req[pos] = '\0';
+    RtFfiScratch *fs = ffi_ensure_scratch(st);
+    if (!fs) return ffi_fail(RT_FFI_E_OOM, "ERR_OOM failed to allocate FFI scratch");
     const char *payload = NULL;
     int32_t rc = ffi_dispatch_internal(st, req, &payload);
     if (rc != RT_FFI_OK) return rc;
-    static uint64_t tmp_hs[RT_PLAN_MAX_IO];
+    uint64_t *tmp_hs = fs->cold_tmp_hs;
     int32_t nout = 0;
     rc = ffi_parse_handles(payload, tmp_hs, max_out, &nout);
     if (rc != RT_FFI_OK) return rc;
@@ -2698,7 +2704,9 @@ static int32_t ffi_plan_run_resolved_locked(RtState *st, RtCompiledPlan *pl, con
 /* Executes one step of compiled plan pl under g_ffi_mu. */
 static int32_t ffi_plan_run_one_locked(RtState *st, RtCompiledPlan *pl, const int64_t *in_handles, int32_t n_in,
                                        int64_t *out_handles, int32_t max_out, int32_t *out_n, uint32_t flags) {
-    static RtSlot *in_slots[RT_PLAN_MAX_IO];
+    RtFfiScratch *fs = ffi_ensure_scratch(st);
+    if (!fs) return ffi_fail(RT_FFI_E_OOM, "ERR_OOM failed to allocate FFI scratch");
+    RtSlot **in_slots = fs->one_in_slots;
     for (int32_t i = 0; i < n_in; ++i) {
         if (in_handles[i] <= 0 || !(in_slots[i] = rt_lookup_handle(st, (uint64_t)in_handles[i]))) {
             return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE invalid PLAN_RUN input handle at index %d", (int)i);
@@ -2707,7 +2715,7 @@ static int32_t ffi_plan_run_one_locked(RtState *st, RtCompiledPlan *pl, const in
     if (!ffi_plan_check_mmap_handles(st, pl, in_handles, n_in)) {
         return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s", RT_MMAP_OP_ERR);
     }
-    static RtSlot *reuse_slots[RT_PLAN_MAX_IO];
+    RtSlot **reuse_slots = fs->one_reuse_slots;
     if ((flags & RT_FFI_PLAN_REUSE_OUTS) != 0u) {
         int32_t vrc = ffi_plan_validate_reuse_outs(st, pl->n_outputs, out_handles, reuse_slots);
         if (vrc != RT_FFI_OK) return vrc;
@@ -3044,9 +3052,11 @@ static int32_t ffi_sync_io_d2h_locked(RtState *st, const int64_t *out_handles, R
                                       void *const *out_host_ptrs, const uint64_t *out_caps, uint64_t *out_nbytes,
                                       int32_t n_out, bool *queued_async_out) {
     if (queued_async_out) *queued_async_out = false;
-    static RtSlot *slots_buf[RT_PLAN_MAX_IO];
     RtSlot *const *slots = reuse_slots;
     if (!slots) {
+        RtFfiScratch *fs = ffi_ensure_scratch(st);
+        if (!fs) return ffi_fail(RT_FFI_E_OOM, "ERR_OOM failed to allocate FFI scratch");
+        RtSlot **slots_buf = fs->d2h_slots;
         for (int32_t j = 0; j < n_out; ++j) {
             slots_buf[j] = rt_lookup_handle(st, (uint64_t)out_handles[j]);
             if (!slots_buf[j]) return ffi_fail(RT_FFI_E_STALE, "ERR_STALE_HANDLE missing output slot %d", (int)j);
@@ -3114,8 +3124,10 @@ RT_FFI_API int32_t alien_ml_ffi_plan_sync_io(RtFfiState *handle, int32_t plan_id
         return ffi_leave(ffi_fail(RT_FFI_E_OVERFLOW, "ERR_TOO_LARGE plan has %d outputs, max_out is %d",
                                   pl->n_outputs, (int)max_out));
     }
-    static RtSlot *in_slots[RT_PLAN_MAX_IO];
-    static RtSlot *reuse_slots[RT_PLAN_MAX_IO];
+    RtFfiScratch *fs = ffi_ensure_scratch(st);
+    if (!fs) return ffi_leave(ffi_fail(RT_FFI_E_OOM, "ERR_OOM failed to allocate FFI scratch"));
+    RtSlot **in_slots = fs->sync_in_slots;
+    RtSlot **reuse_slots = fs->sync_reuse_slots;
     rc = ffi_plan_sync_io_prevalidate_locked(st, pl, in_handles, in_host_ptrs, in_nbytes, n_in, out_handles,
                                              out_host_ptrs, out_caps, flags, in_slots, reuse_slots);
     if (rc != RT_FFI_OK) return ffi_leave(rc);
@@ -6089,15 +6101,19 @@ static void st_session_id_limit(void) {
     g_ffi_next_session_id = saved;
 }
 
-typedef void *(*StCreateFn)(const char *, int32_t);
-typedef int32_t (*StDestroyFn)(void *);
-typedef int32_t (*StRpcFn)(void *, const char *, uint64_t, char *, uint64_t, uint64_t *);
-typedef int32_t (*StDownloadFn)(void *, uint64_t, void *, uint64_t, uint64_t *);
-typedef int32_t (*StPinnedAllocFn)(void *, uint64_t, void **);
+typedef RtFfiState *(*StCreateFn)(const char *, int32_t);
+typedef int32_t (*StDestroyFn)(RtFfiState *);
+typedef int32_t (*StRpcFn)(RtFfiState *, const char *, uint64_t, char *, uint64_t, uint64_t *);
+typedef int32_t (*StDownloadFn)(RtFfiState *, uint64_t, void *, uint64_t, uint64_t *);
+typedef int32_t (*StPinnedAllocFn)(RtFfiState *, uint64_t, void **);
+typedef int32_t (*StUploadF32Fn)(RtFfiState *, const float *, int64_t, uint64_t *);
+typedef int32_t (*StDownloadF32Fn)(RtFfiState *, uint64_t, float *, int64_t, int64_t *);
+typedef int32_t (*StFreeFn)(RtFfiState *, uint64_t);
+typedef int32_t (*StPlanStatsFn)(RtFfiState *, int64_t, RtDlPlanStats *);
 
 /* Through a dlopen'ed library: maps a 64-float file, truncates it, and checks that a typed download reports
  * the caught SIGBUS (RT_FFI_E_RPC "ERR_IO ...") instead of dying. */
-static bool st_dl_fault(StRpcFn rpc, StDownloadFn download, void *st) {
+static bool st_dl_fault(StRpcFn rpc, StDownloadFn download, RtFfiState *st) {
     char path[PATH_MAX];
     st_tmp_path(path, sizeof(path), "dlbus");
     int fd = mkstemp(path);
@@ -6126,7 +6142,7 @@ static int st_dlclose_live(const char *lib_path) {
     StCreateFn create = lib ? (StCreateFn)dlsym(lib, "alien_ml_ffi_create") : NULL;
     StRpcFn rpc = lib ? (StRpcFn)dlsym(lib, "alien_ml_ffi_rpc") : NULL;
     StDownloadFn download = lib ? (StDownloadFn)dlsym(lib, "alien_ml_ffi_download") : NULL;
-    void *st = (create && rpc && download) ? create("cpu", 1) : NULL;
+    RtFfiState *st = (create && rpc && download) ? create("cpu", 1) : NULL;
     bool installed = st != NULL && st_dl_fault(rpc, download, st);
     printf("%s dlopen host: a fresh copy installs the guard and catches a fault\n", installed ? "[PASS]" : "[FAIL]");
     if (lib) dlclose(lib); /* the session is left live on purpose */
@@ -6150,13 +6166,99 @@ static int st_dlclose_clean_unload(const char *lib_path) {
     void *lib = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
     StCreateFn create = lib ? (StCreateFn)dlsym(lib, "alien_ml_ffi_create") : NULL;
     StDestroyFn destroy = lib ? (StDestroyFn)dlsym(lib, "alien_ml_ffi_destroy") : NULL;
-    void *st = (create && destroy) ? create("cpu", 1) : NULL;
+    RtFfiState *st = (create && destroy) ? create("cpu", 1) : NULL;
     bool ok = (st != NULL && destroy(st) == RT_FFI_OK);
     if (lib) dlclose(lib);
     void *still = dlopen(lib_path, RTLD_LAZY | RTLD_NOLOAD);
     if (still) dlclose(still);
     ok = ok && (still == NULL);
     printf("%s dlopen host: clean 0-stuck dlclose unloads DSO (RTLD_NOLOAD == NULL)\n", ok ? "[PASS]" : "[FAIL]");
+    return ok ? 0 : 1;
+}
+
+/* Clean mock-CUDA PLAN_RUN (CUDA Graph capture + replay -> exercises st->plan_capture_scratch,
+ * st->plan_scratch, st->disp_scratch) followed by destroy + dlclose across 5 cycles: must unload
+ * DSO on every cycle, leak 0 B under Valgrind, and stay bounded (< 64 KiB) in mallinfo2().uordblks. */
+static int st_dlclose_plan_clean(const char *lib_path) {
+    signal(SIGBUS, SIG_DFL);
+    const char *prev_pcg = getenv("ALIEN_ML_PLAN_CGRAPH");
+    char prev_pcg_buf[64] = {0};
+    bool had_pcg = prev_pcg != NULL;
+    if (had_pcg) snprintf(prev_pcg_buf, sizeof(prev_pcg_buf), "%s", prev_pcg);
+    setenv("ALIEN_ML_PLAN_CGRAPH", "1", 1);
+    bool ok = true;
+    size_t uord_base = 0;
+    size_t uord_after = 0;
+    for (int cyc = 0; ok && cyc < 5; ++cyc) {
+        void *lib = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+        StCreateFn create = lib ? (StCreateFn)dlsym(lib, "alien_ml_ffi_create") : NULL;
+        StDestroyFn destroy = lib ? (StDestroyFn)dlsym(lib, "alien_ml_ffi_destroy") : NULL;
+        StRpcFn rpc = lib ? (StRpcFn)dlsym(lib, "alien_ml_ffi_rpc") : NULL;
+        StUploadF32Fn upload_f32 = lib ? (StUploadF32Fn)dlsym(lib, "alien_ml_ffi_upload_f32") : NULL;
+        StDownloadF32Fn download_f32 = lib ? (StDownloadF32Fn)dlsym(lib, "alien_ml_ffi_download_f32") : NULL;
+        StFreeFn free_h = lib ? (StFreeFn)dlsym(lib, "alien_ml_ffi_free") : NULL;
+        StPlanStatsFn plan_stats = lib ? (StPlanStatsFn)dlsym(lib, "alien_ml_dlpack_plan_stats") : NULL;
+        RtFfiState *st = (create && destroy && rpc && upload_f32 && download_f32 && free_h && plan_stats)
+                             ? create("cuda", 0)
+                             : NULL;
+        ok = (st != NULL);
+        float in[16], out[16];
+        for (int i = 0; i < 16; ++i) in[i] = (float)(i + 1 + cyc);
+        uint64_t in_h = 0;
+        if (ok) ok = (upload_f32(st, in, 16, &in_h) == RT_FFI_OK && in_h != 0);
+        char resp[512], cmd[256];
+        uint64_t rn = 0;
+        unsigned long long pid = 0;
+        if (ok) {
+            const char *plan = "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 2;NOPS 3;"
+                               "FILL f32 16 3.0;EW_BINARY add p:0 r:0;EW_BINARY mul r:1 r:0";
+            ok = rpc(st, plan, strlen(plan), resp, sizeof(resp) - 1, &rn) == RT_FFI_OK &&
+                 (resp[rn] = '\0', sscanf(resp, "OK 1 %llu", &pid) == 1 && pid > 0);
+        }
+        for (int run = 0; ok && run < 2; ++run) {
+            snprintf(cmd, sizeof(cmd), "V1 %d PLAN_RUN %llu 1 %" PRIu64 " 0", 2 + run, pid, in_h);
+            unsigned long long oh = 0;
+            ok = rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &rn) == RT_FFI_OK &&
+                 (resp[rn] = '\0', sscanf(resp, "OK %*d %llu", &oh) == 1 && oh > 0);
+            int64_t got = 0;
+            if (ok) {
+                memset(out, 0, sizeof(out));
+                ok = download_f32(st, (uint64_t)oh, out, 16, &got) == RT_FFI_OK && got == 16;
+                for (int i = 0; ok && i < 16; ++i) {
+                    float exp = (in[i] + 3.0f) * 3.0f;
+                    if (out[i] != exp) ok = false;
+                }
+                if (free_h(st, (uint64_t)oh) != RT_FFI_OK) ok = false;
+            }
+        }
+        if (ok) {
+            RtDlPlanStats ps;
+            memset(&ps, 0, sizeof(ps));
+            ok = plan_stats(st, (int64_t)pid, &ps) == RT_FFI_OK &&
+                 ps.cg_captured == 1 && ps.cg_captures == 1 && ps.cg_replays == 1;
+        }
+        if (st && pid > 0) {
+            snprintf(cmd, sizeof(cmd), "V1 9 PLAN_FREE %llu", pid);
+            (void)rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &rn);
+        }
+        if (st && in_h != 0) (void)free_h(st, in_h);
+        if (st) ok = (destroy(st) == RT_FFI_OK) && ok;
+        if (lib) dlclose(lib);
+        void *still = dlopen(lib_path, RTLD_LAZY | RTLD_NOLOAD);
+        if (still) dlclose(still);
+        ok = ok && (still == NULL);
+#if ST_HAS_MALLINFO2
+        struct mallinfo2 mi = mallinfo2();
+        if (cyc == 0) uord_base = mi.uordblks;
+        if (cyc == 4) uord_after = mi.uordblks;
+#endif
+    }
+    if (had_pcg) setenv("ALIEN_ML_PLAN_CGRAPH", prev_pcg_buf, 1);
+    else unsetenv("ALIEN_ML_PLAN_CGRAPH");
+    size_t leak_delta = (uord_after > uord_base) ? (uord_after - uord_base) : 0u;
+    ok = ok && (leak_delta < 65536u);
+    printf("%s dlopen host: 5x clean mock-CUDA PLAN_RUN capture+replay destroy+dlclose unloads cleanly (uordblks delta=%zu B)\n",
+           ok ? "[PASS]" : "[FAIL]", leak_delta);
     return ok ? 0 : 1;
 }
 
@@ -6167,7 +6269,7 @@ static int st_dlclose_stuck_pin(const char *lib_path) {
     StDestroyFn destroy = lib ? (StDestroyFn)dlsym(lib, "alien_ml_ffi_destroy") : NULL;
     StRpcFn rpc = lib ? (StRpcFn)dlsym(lib, "alien_ml_ffi_rpc") : NULL;
     StPinnedAllocFn palloc = lib ? (StPinnedAllocFn)dlsym(lib, "alien_ml_ffi_pinned_alloc") : NULL;
-    void *st = (create && destroy && rpc && palloc) ? create("cuda", 0) : NULL;
+    RtFfiState *st = (create && destroy && rpc && palloc) ? create("cuda", 0) : NULL;
     void *pinned = NULL;
     char out[512];
     uint64_t n = 0;
@@ -6221,12 +6323,17 @@ static int st_dlopen_host(const char *lib_path) {
         const char *cl = getenv("ALIEN_ML_CUDA_LIB");
         if (cl && cl[0] != '\0') {
             fflush(stdout);
+            pid_t ppid = fork();
+            if (ppid == 0) _exit(st_dlclose_plan_clean(lib_path));
+            int pstatus = st_wait_child(ppid);
+            if (!(WIFEXITED(pstatus) && WEXITSTATUS(pstatus) == 0)) fails++;
+            fflush(stdout);
             pid_t spid = fork();
             if (spid == 0) _exit(st_dlclose_stuck_pin(lib_path));
             int sstatus = st_wait_child(spid);
             if (!(WIFEXITED(sstatus) && WEXITSTATUS(sstatus) == 0)) fails++;
         } else {
-            printf("[SKIP] dlopen host: stuck-capture RTLD_NODELETE pin check (ALIEN_ML_CUDA_LIB not set)\n");
+            printf("[SKIP] dlopen host: mock-CUDA clean plan & stuck-capture checks (ALIEN_ML_CUDA_LIB not set)\n");
         }
     }
     struct sigaction host;
@@ -6253,7 +6360,7 @@ static int st_dlopen_host(const char *lib_path) {
     StDestroyFn destroy = (StDestroyFn)dlsym(lib, "alien_ml_ffi_destroy");
     StRpcFn rpc = (StRpcFn)dlsym(lib, "alien_ml_ffi_rpc");
     StDownloadFn download = (StDownloadFn)dlsym(lib, "alien_ml_ffi_download");
-    void *st = (create && destroy && rpc && download) ? create("cpu", 1) : NULL;
+    RtFfiState *st = (create && destroy && rpc && download) ? create("cpu", 1) : NULL;
     if (!st) {
         printf("[FAIL] dlopen host: create\n");
         return 1;
@@ -6286,7 +6393,7 @@ static int st_dlopen_host(const char *lib_path) {
             StCreateFn cr = (StCreateFn)dlsym(lh, "alien_ml_ffi_create");
             StDestroyFn ds = (StDestroyFn)dlsym(lh, "alien_ml_ffi_destroy");
             StRpcFn rp = (StRpcFn)dlsym(lh, "alien_ml_ffi_rpc");
-            void *cs = (cr && ds && rp) ? cr("cpu", 1) : NULL;
+            RtFfiState *cs = (cr && ds && rp) ? cr("cpu", 1) : NULL;
             if (!cs) { dlclose(lh); cyc_ok = false; break; }
             char out[512], cmd[256];
             uint64_t n = 0;
@@ -14644,7 +14751,7 @@ static void st_alloc_zero_once(void) {
     RtCompiledPlan *pl = rt_plan_lookup(mst, pid);
     st_check(pl != NULL && pl->has_zero_once && !pl->zero_once_dirty && pl->ops[0].dscratch != NULL,
              "ZERO_ONCE sets has_zero_once=true, zero_once_dirty=false, and allocates op->dscratch");
-    if (!pl) { free(mst); return; }
+    if (!pl) { rt_session_scratch_free(mst); free(mst); return; }
 
     g_st_zo_allocs = 0; g_st_zo_frees = 0; g_st_zo_memsets = 0;
 
@@ -14721,6 +14828,7 @@ static void st_alloc_zero_once(void) {
     rt_plan_pool_trim(mst, 0);
     st_check(g_st_zo_frees == g_st_zo_allocs && mst->active_handles == 0,
              "ZERO_ONCE teardown frees all device allocations with 0 leaks and active_handles=0");
+    rt_session_scratch_free(mst);
     free(mst);
 }
 
@@ -15028,8 +15136,3735 @@ static void st_lv_gemv_and_q4_vnni_parity(void) {
 #endif
 }
 
+typedef struct {
+    int tid;
+    bool ok;
+} StW32bWorkerArg;
+
+static void *st_w32b_worker(void *arg) {
+    StW32bWorkerArg *wa = (StW32bWorkerArg *)arg;
+    const int tid = wa->tid;
+    const float c = (float)(tid + 1) * 2.0f;
+    bool ok = true;
+    RtFfiState *st = alien_ml_ffi_gpu_create("cpu", -1, 2);
+    if (!st) { wa->ok = false; return NULL; }
+    char plan_cmd[256], resp[512], rpc_cmd[256];
+    uint64_t rn = 0;
+    snprintf(plan_cmd, sizeof(plan_cmd),
+             "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 2;NOPS 3;"
+             "FILL f32 16 %.1f;EW_BINARY add p:0 r:0;EW_BINARY mul r:1 r:0",
+             (double)c);
+    unsigned long long pid = 0;
+    if (alien_ml_ffi_rpc(st, plan_cmd, strlen(plan_cmd), resp, sizeof(resp) - 1, &rn) != RT_FFI_OK) {
+        ok = false;
+    } else {
+        resp[rn] = '\0';
+        if (sscanf(resp, "OK 1 %llu", &pid) != 1 || pid == 0) ok = false;
+    }
+    float zeros[16] = {0};
+    uint64_t in_hs[2] = {0, 0}, reuse_h = 0;
+    if (ok) {
+        ok = alien_ml_ffi_upload_f32(st, zeros, 16, &in_hs[0]) == RT_FFI_OK &&
+             alien_ml_ffi_upload_f32(st, zeros, 16, &in_hs[1]) == RT_FFI_OK &&
+             alien_ml_ffi_upload_f32(st, zeros, 16, &reuse_h) == RT_FFI_OK;
+    }
+    for (int it = 0; ok && it < 50; ++it) {
+        float x0[16], x1[16], exp0[16], got0[16], got1[16];
+        for (int k = 0; k < 16; ++k) {
+            x0[k] = (float)(tid * 100 + it) + 0.25f * (float)k;
+            x1[k] = x0[k] + 1.5f;
+            exp0[k] = (x0[k] + c) * c;
+        }
+        /* 1. Multi-tensor write (fs->write_slots). */
+        const void *wptrs[2] = {x0, x1};
+        const uint64_t wnbs[2] = {sizeof(x0), sizeof(x1)};
+        if (alien_ml_ffi_upload_multi_into(st, 2, in_hs, wptrs, wnbs) != RT_FFI_OK) { ok = false; break; }
+
+        /* 2. PLAN_RUN RPC (ds->line_toks, ps->run_*, ps->out_buf) + download_multi (fs->dl_slots). */
+        snprintf(rpc_cmd, sizeof(rpc_cmd), "V1 %d PLAN_RUN %llu 1 %" PRIu64 " 0", 10 + it, pid, in_hs[0]);
+        unsigned long long out_rpc = 0;
+        if (alien_ml_ffi_rpc(st, rpc_cmd, strlen(rpc_cmd), resp, sizeof(resp) - 1, &rn) != RT_FFI_OK) {
+            ok = false; break;
+        }
+        resp[rn] = '\0';
+        if (sscanf(resp, "OK %*d %llu", &out_rpc) != 1 || out_rpc == 0) { ok = false; break; }
+        uint64_t dhs[2] = {(uint64_t)out_rpc, in_hs[1]};
+        void *dptrs[2] = {got0, got1};
+        uint64_t dcaps[2] = {sizeof(got0), sizeof(got1)};
+        uint64_t dnbs[2] = {0, 0};
+        memset(got0, 0, sizeof(got0));
+        memset(got1, 0, sizeof(got1));
+        if (alien_ml_ffi_download_multi(st, 2, dhs, dptrs, dcaps, dnbs) != RT_FFI_OK ||
+            dnbs[0] != sizeof(got0) || dnbs[1] != sizeof(got1) ||
+            memcmp(got0, exp0, sizeof(exp0)) != 0 || memcmp(got1, x1, sizeof(x1)) != 0) {
+            ok = false;
+        }
+        if (alien_ml_ffi_free(st, (uint64_t)out_rpc) != RT_FFI_OK) ok = false;
+        if (!ok) break;
+
+        /* 3. alien_ml_ffi_plan_run_handles fresh + reuse (fs->one_*, fs->cold_tmp_hs). */
+        int64_t in_i64[1] = {(int64_t)in_hs[0]};
+        int64_t out_i64[1] = {0};
+        int32_t out_n = 0;
+        int64_t got_n = 0;
+        if (alien_ml_ffi_plan_run_handles(st, (int32_t)pid, in_i64, 1, out_i64, 1, &out_n, 0u) != RT_FFI_OK ||
+            out_n != 1 || out_i64[0] <= 0) { ok = false; break; }
+        memset(got0, 0, sizeof(got0));
+        if (alien_ml_ffi_download_f32(st, (uint64_t)out_i64[0], got0, 16, &got_n) != RT_FFI_OK ||
+            got_n != 16 || memcmp(got0, exp0, sizeof(exp0)) != 0) ok = false;
+        if (alien_ml_ffi_free(st, (uint64_t)out_i64[0]) != RT_FFI_OK) ok = false;
+        if (!ok) break;
+
+        out_i64[0] = (int64_t)reuse_h;
+        out_n = 0;
+        if (alien_ml_ffi_plan_run_handles(st, (int32_t)pid, in_i64, 1, out_i64, 1, &out_n, RT_FFI_PLAN_REUSE_OUTS) != RT_FFI_OK ||
+            out_n != 1) { ok = false; break; }
+        memset(got0, 0, sizeof(got0));
+        if (alien_ml_ffi_download_f32(st, reuse_h, got0, 16, &got_n) != RT_FFI_OK ||
+            got_n != 16 || memcmp(got0, exp0, sizeof(exp0)) != 0) { ok = false; break; }
+
+        /* 4. alien_ml_ffi_plan_run_repeat. */
+        out_i64[0] = (int64_t)reuse_h;
+        out_n = 0;
+        if (alien_ml_ffi_plan_run_repeat(st, (int32_t)pid, 2, in_i64, 1, 0, out_i64, 1, &out_n,
+                                         RT_FFI_PLAN_REUSE_OUTS) != RT_FFI_OK || out_n != 1) { ok = false; break; }
+
+        /* 5. alien_ml_ffi_plan_sync_io (fs->sync_*, fs->d2h_slots). */
+        const void *s_in_ptrs[1] = {x0};
+        const uint64_t s_in_nbs[1] = {sizeof(x0)};
+        void *s_out_ptrs[1] = {got0};
+        const uint64_t s_out_caps[1] = {sizeof(got0)};
+        uint64_t s_out_nbs[1] = {0};
+        out_i64[0] = (int64_t)reuse_h;
+        out_n = 0;
+        memset(got0, 0, sizeof(got0));
+        if (alien_ml_ffi_plan_sync_io(st, (int32_t)pid, in_i64, s_in_ptrs, s_in_nbs, 1,
+                                      out_i64, s_out_ptrs, s_out_caps, s_out_nbs, 1, &out_n,
+                                      RT_FFI_PLAN_REUSE_OUTS) != RT_FFI_OK ||
+            out_n != 1 || s_out_nbs[0] != sizeof(got0) || memcmp(got0, exp0, sizeof(exp0)) != 0) {
+            ok = false; break;
+        }
+
+        /* 6. BATCH_INLINE (st->batch_scratch). */
+        snprintf(rpc_cmd, sizeof(rpc_cmd),
+                 "V1 %d BATCH_INLINE DONATE 0;OUTPUTS 1 1;NOPS 2;FILL f32 16 %.1f;EW_BINARY add h:%" PRIu64 " r:0",
+                 500 + it, (double)c, in_hs[0]);
+        unsigned long long bh = 0;
+        if (alien_ml_ffi_rpc(st, rpc_cmd, strlen(rpc_cmd), resp, sizeof(resp) - 1, &rn) != RT_FFI_OK) {
+            ok = false; break;
+        }
+        resp[rn] = '\0';
+        if (sscanf(resp, "OK %*d %llu", &bh) != 1 || bh == 0) { ok = false; break; }
+        memset(got0, 0, sizeof(got0));
+        if (alien_ml_ffi_download_f32(st, (uint64_t)bh, got0, 16, &got_n) != RT_FFI_OK || got_n != 16) ok = false;
+        for (int k = 0; ok && k < 16; ++k) {
+            if (got0[k] != x0[k] + c) ok = false;
+        }
+        if (alien_ml_ffi_free(st, (uint64_t)bh) != RT_FFI_OK) ok = false;
+    }
+    if (pid > 0) {
+        snprintf(rpc_cmd, sizeof(rpc_cmd), "V1 999 PLAN_FREE %llu", pid);
+        (void)alien_ml_ffi_rpc(st, rpc_cmd, strlen(rpc_cmd), resp, sizeof(resp) - 1, &rn);
+    }
+    if (in_hs[0]) (void)alien_ml_ffi_free(st, in_hs[0]);
+    if (in_hs[1]) (void)alien_ml_ffi_free(st, in_hs[1]);
+    if (reuse_h) (void)alien_ml_ffi_free(st, reuse_h);
+    int64_t active_h = -1, active_b = -1, active_bl = -1;
+    if (alien_ml_ffi_stats(st, &active_h, &active_b, &active_bl) != RT_FFI_OK || active_h != 0) ok = false;
+    if (alien_ml_ffi_destroy(st) != RT_FFI_OK) ok = false;
+    wa->ok = ok;
+    return NULL;
+}
+
+/* 4 concurrent pthreads with independent RtFfiState* sessions exercising plan, FFI multi, sync_io,
+ * repeat, and batch per-session scratch buffers simultaneously (0 TSan races, 100% distinct outputs). */
+static void st_plan_scratch_multi_session_concurrent(void) {
+    enum { NT = 4 };
+    pthread_t th[NT];
+    bool created[NT];
+    StW32bWorkerArg args[NT];
+    for (int i = 0; i < NT; ++i) {
+        args[i].tid = i;
+        args[i].ok = false;
+        created[i] = (pthread_create(&th[i], NULL, st_w32b_worker, &args[i]) == 0);
+        st_check(created[i], "w32b concurrent: pthread_create");
+    }
+    bool all_ok = true;
+    for (int i = 0; i < NT; ++i) {
+        if (created[i]) pthread_join(th[i], NULL);
+        if (!created[i] || !args[i].ok) all_ok = false;
+    }
+    st_check(all_ok, "w32b concurrent: 4 independent sessions x 50 iters (plan+multi+sync_io+batch) bit-exact");
+}
+
+/* Mock CUDA graph API callbacks for white-box rt_cgp_scan_graph OOM testing. */
+static CUresult st_w32b_cgp_get_nodes(CUgraph graph, RtCgNode *nodes, size_t *n) {
+    (void)graph;
+    if (!n) return CUDA_ERROR_UNKNOWN;
+    if (!nodes) {
+        *n = 2;
+        return CUDA_SUCCESS;
+    }
+    if (*n < 2) return CUDA_ERROR_UNKNOWN;
+    nodes[0] = (RtCgNode)(uintptr_t)0x1001;
+    nodes[1] = (RtCgNode)(uintptr_t)0x1002;
+    *n = 2;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_cgp_node_type(RtCgNode node, int *type) {
+    (void)node;
+    if (!type) return CUDA_ERROR_UNKNOWN;
+    *type = RT_CGN_EMPTY;
+    return CUDA_SUCCESS;
+}
+
+/* Returns the underlying RtState* of an opaque multi-context handle for white-box scratch tests. */
+static RtState *st_w32b_raw_state(RtFfiState *handle) {
+    ffi_lock();
+    FfiCtxSlot *slot = ffi_find_slot(handle);
+    RtState *st = slot ? slot->st : NULL;
+    ffi_unlock();
+    return st;
+}
+
+/* Deterministic OOM injection across every per-session scratch allocator: clean ERR_OOM / RT_FFI_E_OOM
+ * (or eager fallback for optional plan_capture_scratch), zero crash, zero leak, full recovery. */
+static void st_plan_scratch_oom_safety(void) {
+    atomic_store(&g_rt_scratch_oom_mask, 0u);
+    RtFfiState *st = alien_ml_ffi_gpu_create("cpu", -1, 1);
+    st_check(st != NULL, "w32b oom: create cpu session");
+    if (!st) return;
+    RtState *rst = st_w32b_raw_state(st);
+    st_check(rst != NULL, "w32b oom: raw cpu RtState");
+    char resp[512], cmd[256];
+    uint64_t rn = 0;
+    const char *plan_cmd = "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 2;NOPS 3;"
+                           "FILL f32 16 4.0;EW_BINARY add p:0 r:0;EW_BINARY mul r:1 r:0";
+
+    /* 1. plan_scratch OOM during PLAN_CREATE_INLINE -> ERR_OOM, then recovers. */
+    atomic_store(&g_rt_scratch_oom_mask, 1u << 0);
+    st_check(alien_ml_ffi_rpc(st, plan_cmd, strlen(plan_cmd), resp, sizeof(resp) - 1, &rn) == RT_FFI_OK &&
+                 (resp[rn] = '\0', strstr(resp, "ERR_OOM") != NULL) && rst->plan_scratch == NULL,
+             "w32b oom: PLAN_CREATE_INLINE returns ERR_OOM on plan_scratch OOM");
+    atomic_store(&g_rt_scratch_oom_mask, 0u);
+    unsigned long long pid = 0;
+    st_check(alien_ml_ffi_rpc(st, plan_cmd, strlen(plan_cmd), resp, sizeof(resp) - 1, &rn) == RT_FFI_OK &&
+                 (resp[rn] = '\0', sscanf(resp, "OK 1 %llu", &pid) == 1 && pid > 0) && rst->plan_scratch != NULL,
+             "w32b oom: PLAN_CREATE_INLINE recovers once plan_scratch succeeds");
+
+    float in[16], out[16];
+    for (int i = 0; i < 16; ++i) in[i] = (float)(i + 1);
+    uint64_t in_h = 0, reuse_h = 0;
+    st_check(alien_ml_ffi_upload_f32(st, in, 16, &in_h) == RT_FFI_OK &&
+                 alien_ml_ffi_upload_f32(st, in, 16, &reuse_h) == RT_FFI_OK,
+             "w32b oom: upload input & reuse slots");
+
+    /* 2. plan_scratch OOM during PLAN_RUN -> ERR_OOM, then recovers bit-exact. */
+    ffi_lock();
+    free(rst->plan_scratch);
+    rst->plan_scratch = NULL;
+    ffi_unlock();
+    atomic_store(&g_rt_scratch_oom_mask, 1u << 0);
+    snprintf(cmd, sizeof(cmd), "V1 2 PLAN_RUN %llu 1 %" PRIu64 " 0", pid, in_h);
+    st_check(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &rn) == RT_FFI_OK &&
+                 (resp[rn] = '\0', strstr(resp, "ERR_OOM") != NULL),
+             "w32b oom: PLAN_RUN returns ERR_OOM on plan_scratch OOM");
+    atomic_store(&g_rt_scratch_oom_mask, 0u);
+    unsigned long long oh = 0;
+    st_check(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &rn) == RT_FFI_OK &&
+                 (resp[rn] = '\0', sscanf(resp, "OK 2 %llu", &oh) == 1 && oh > 0),
+             "w32b oom: PLAN_RUN recovers once plan_scratch succeeds");
+    if (oh > 0) (void)alien_ml_ffi_free(st, (uint64_t)oh);
+
+    /* 3. disp_scratch OOM during PLAN_RUN -> ERR_OOM, then recovers. */
+    ffi_lock();
+    free(rst->disp_scratch);
+    rst->disp_scratch = NULL;
+    ffi_unlock();
+    atomic_store(&g_rt_scratch_oom_mask, 1u << 4);
+    st_check(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &rn) == RT_FFI_OK &&
+                 (resp[rn] = '\0', strstr(resp, "ERR_OOM") != NULL) && rst->disp_scratch == NULL,
+             "w32b oom: PLAN_RUN returns ERR_OOM on disp_scratch OOM");
+    atomic_store(&g_rt_scratch_oom_mask, 0u);
+    oh = 0;
+    st_check(alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &rn) == RT_FFI_OK &&
+                 (resp[rn] = '\0', sscanf(resp, "OK 2 %llu", &oh) == 1 && oh > 0),
+             "w32b oom: PLAN_RUN recovers once disp_scratch succeeds");
+    if (oh > 0) (void)alien_ml_ffi_free(st, (uint64_t)oh);
+
+    /* 4. ffi_scratch OOM across multi-tensor & plan FFI entry points -> RT_FFI_E_OOM, then recovers. */
+    const void *wptrs[1] = {in};
+    const uint64_t wnbs[1] = {sizeof(in)};
+    void *dptrs[1] = {out};
+    uint64_t dcaps[1] = {sizeof(out)}, dnbs[1] = {0};
+    int64_t in_i64[1] = {(int64_t)in_h}, out_i64[1] = {(int64_t)reuse_h};
+    int32_t out_n = 0;
+    atomic_store(&g_rt_scratch_oom_mask, 1u << 2);
+    st_check(alien_ml_ffi_upload_multi_into(st, 1, &in_h, wptrs, wnbs) == RT_FFI_E_OOM &&
+                 alien_ml_ffi_download_multi(st, 1, &in_h, dptrs, dcaps, dnbs) == RT_FFI_E_OOM &&
+                 alien_ml_ffi_plan_run_handles(st, (int32_t)pid, in_i64, 1, out_i64, 1, &out_n,
+                                               RT_FFI_PLAN_REUSE_OUTS) == RT_FFI_E_OOM &&
+                 alien_ml_ffi_plan_sync_io(st, (int32_t)pid, in_i64, wptrs, wnbs, 1, out_i64, dptrs, dcaps, dnbs, 1,
+                                           &out_n, RT_FFI_PLAN_REUSE_OUTS) == RT_FFI_E_OOM &&
+                 rst->ffi_scratch == NULL,
+             "w32b oom: multi-tensor & plan FFI APIs return RT_FFI_E_OOM on ffi_scratch OOM");
+    atomic_store(&g_rt_scratch_oom_mask, 0u);
+    memset(out, 0, sizeof(out));
+    st_check(alien_ml_ffi_plan_sync_io(st, (int32_t)pid, in_i64, wptrs, wnbs, 1, out_i64, dptrs, dcaps, dnbs, 1,
+                                       &out_n, RT_FFI_PLAN_REUSE_OUTS) == RT_FFI_OK &&
+                 out_n == 1 && out[0] == (in[0] + 4.0f) * 4.0f && out[15] == (in[15] + 4.0f) * 4.0f,
+             "w32b oom: plan_sync_io recovers once ffi_scratch succeeds");
+
+    /* 5. batch_scratch OOM -> ERR_OOM, then recovers. */
+    const char *bcmd = "V1 3 BATCH_INLINE DONATE 0;OUTPUTS 1 0;NOPS 1;FILL f32 16 7.0";
+    atomic_store(&g_rt_scratch_oom_mask, 1u << 6);
+    st_check(alien_ml_ffi_rpc(st, bcmd, strlen(bcmd), resp, sizeof(resp) - 1, &rn) == RT_FFI_OK &&
+                 (resp[rn] = '\0', strstr(resp, "ERR_OOM") != NULL) && rst->batch_scratch == NULL,
+             "w32b oom: BATCH_INLINE returns ERR_OOM on batch_scratch OOM");
+    atomic_store(&g_rt_scratch_oom_mask, 0u);
+    unsigned long long bh = 0;
+    st_check(alien_ml_ffi_rpc(st, bcmd, strlen(bcmd), resp, sizeof(resp) - 1, &rn) == RT_FFI_OK &&
+                 (resp[rn] = '\0', sscanf(resp, "OK 3 %llu", &bh) == 1 && bh > 0),
+             "w32b oom: BATCH_INLINE recovers once batch_scratch succeeds");
+    if (bh > 0) (void)alien_ml_ffi_free(st, (uint64_t)bh);
+
+    /* 6. dlp_scratch OOM -> RT_FFI_E_OOM, then recovers bit-exact. */
+    RtDlPtrArg d_in[1] = {{.dev_ptr = (uint64_t)(uintptr_t)in, .numel = 16, .dtype = RT_FFI_F32, .flags = 0}};
+    RtDlPtrArg d_out[1] = {{.dev_ptr = (uint64_t)(uintptr_t)out, .numel = 16, .dtype = RT_FFI_F32, .flags = 0}};
+    atomic_store(&g_rt_scratch_oom_mask, 1u << 3);
+    st_check(alien_ml_dlpack_plan_run_ptrs(st, (int64_t)pid, 0u, 1, d_in, 1, d_out, 0u) == RT_FFI_E_OOM &&
+                 rst->dlp_scratch == NULL,
+             "w32b oom: dlpack_plan_run_ptrs returns RT_FFI_E_OOM on dlp_scratch OOM");
+    atomic_store(&g_rt_scratch_oom_mask, 0u);
+    memset(out, 0, sizeof(out));
+    st_check(alien_ml_dlpack_plan_run_ptrs(st, (int64_t)pid, 0u, 1, d_in, 1, d_out, 0u) == RT_FFI_OK &&
+                 out[0] == (in[0] + 4.0f) * 4.0f && out[15] == (in[15] + 4.0f) * 4.0f,
+             "w32b oom: dlpack_plan_run_ptrs recovers once dlp_scratch succeeds");
+
+    /* 7. plan_capture_scratch OOM unit check (and live CUDA eager fallback when mock CUDA is enabled). */
+    atomic_store(&g_rt_scratch_oom_mask, 1u << 1);
+    st_check(rt_plan_ensure_capture_scratch(rst) == NULL && rst->plan_capture_scratch == NULL,
+             "w32b oom: rt_plan_ensure_capture_scratch returns NULL under bit-1 OOM");
+    atomic_store(&g_rt_scratch_oom_mask, 0u);
+    st_check(rt_plan_ensure_capture_scratch(rst) != NULL && rst->plan_capture_scratch != NULL,
+             "w32b oom: rt_plan_ensure_capture_scratch allocates cleanly after OOM cleared");
+
+    /* 8. bulk_scratch OOM (bit 5) via rt_bulk_fused_plan + rt_bulk_ensure_scratch recovery. */
+    ffi_lock();
+    free(rst->bulk_scratch);
+    rst->bulk_scratch = NULL;
+    ffi_unlock();
+    atomic_store(&g_rt_scratch_oom_mask, 1u << 5);
+    {
+        char *btoks[1] = {(char *)"1"};
+        const char *bcode = NULL, *bmsg = NULL;
+        int bat = -1;
+        bool bok = rt_bulk_fused_plan(rst, 77u, btoks, 1, &bcode, &bmsg, &bat);
+        st_check(!bok && bcode && strcmp(bcode, "ERR_OOM") == 0 && rst->bulk_scratch == NULL,
+                 "w32b oom: rt_bulk_fused_plan returns ERR_OOM on bulk_scratch bit-5 OOM");
+    }
+    atomic_store(&g_rt_scratch_oom_mask, 0u);
+    st_check(rt_bulk_ensure_scratch(rst) != NULL && rst->bulk_scratch != NULL,
+             "w32b oom: rt_bulk_ensure_scratch allocates cleanly after bit-5 OOM cleared");
+
+    /* 9. rt_cgp_scan_graph OOM (bit 7 nodes OOM + bit 8 param_scratch OOM) -> leak-free cleanup & recovery. */
+    {
+        RtCgPatch cg;
+        memset(&cg, 0, sizeof(cg));
+        cg.api.get_nodes = st_w32b_cgp_get_nodes;
+        cg.api.node_type = st_w32b_cgp_node_type;
+        atomic_store(&g_rt_scratch_oom_mask, 1u << 7);
+        st_check(!rt_cgp_scan_graph(&cg, (CUgraph)(uintptr_t)0x2000),
+                 "w32b oom: rt_cgp_scan_graph returns false and frees param_scratch on bit-7 nodes OOM");
+        atomic_store(&g_rt_scratch_oom_mask, 1u << 8);
+        st_check(!rt_cgp_scan_graph(&cg, (CUgraph)(uintptr_t)0x2000),
+                 "w32b oom: rt_cgp_scan_graph returns false and frees nodes on bit-8 param_scratch OOM");
+        atomic_store(&g_rt_scratch_oom_mask, 0u);
+        st_check(rt_cgp_scan_graph(&cg, (CUgraph)(uintptr_t)0x2000),
+                 "w32b oom: rt_cgp_scan_graph succeeds once bits 7 & 8 OOM are cleared");
+    }
+
+    snprintf(cmd, sizeof(cmd), "V1 4 PLAN_FREE %llu", pid);
+    (void)alien_ml_ffi_rpc(st, cmd, strlen(cmd), resp, sizeof(resp) - 1, &rn);
+    (void)alien_ml_ffi_free(st, in_h);
+    (void)alien_ml_ffi_free(st, reuse_h);
+    st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "w32b oom: destroy cpu session cleanly");
+
+    const char *cuda = getenv("ALIEN_ML_FFI_SELFTEST_CUDA");
+    if (cuda && strcmp(cuda, "1") == 0) {
+        const char *prev_pcg = getenv("ALIEN_ML_PLAN_CGRAPH");
+        char prev_pcg_buf[64] = {0};
+        bool had_pcg = prev_pcg != NULL;
+        if (had_pcg) snprintf(prev_pcg_buf, sizeof(prev_pcg_buf), "%s", prev_pcg);
+        setenv("ALIEN_ML_PLAN_CGRAPH", "1", 1);
+        RtFfiState *cst = alien_ml_ffi_gpu_create("cuda", 0, 1);
+        st_check(cst != NULL, "w32b oom cuda: create cuda session");
+        if (cst) {
+            RtState *crst = st_w32b_raw_state(cst);
+            unsigned long long cpid = 0;
+            uint64_t cin_h = 0;
+            st_check(alien_ml_ffi_rpc(cst, plan_cmd, strlen(plan_cmd), resp, sizeof(resp) - 1, &rn) == RT_FFI_OK &&
+                         (resp[rn] = '\0', sscanf(resp, "OK 1 %llu", &cpid) == 1 && cpid > 0) &&
+                         alien_ml_ffi_upload_f32(cst, in, 16, &cin_h) == RT_FFI_OK,
+                     "w32b oom cuda: compile plan & upload input");
+            /* Inject OOM on plan_capture_scratch: PLAN_RUN must fall back to eager cleanly! */
+            atomic_store(&g_rt_scratch_oom_mask, 1u << 1);
+            snprintf(cmd, sizeof(cmd), "V1 5 PLAN_RUN %llu 1 %" PRIu64 " 0", cpid, cin_h);
+            unsigned long long coh = 0;
+            int64_t cgot = 0;
+            memset(out, 0, sizeof(out));
+            st_check(alien_ml_ffi_rpc(cst, cmd, strlen(cmd), resp, sizeof(resp) - 1, &rn) == RT_FFI_OK &&
+                         (resp[rn] = '\0', sscanf(resp, "OK 5 %llu", &coh) == 1 && coh > 0) &&
+                         crst->plan_capture_scratch == NULL &&
+                         alien_ml_ffi_download_f32(cst, (uint64_t)coh, out, 16, &cgot) == RT_FFI_OK &&
+                         cgot == 16 && out[0] == (in[0] + 4.0f) * 4.0f && out[15] == (in[15] + 4.0f) * 4.0f,
+                     "w32b oom cuda: plan_capture_scratch OOM falls back to eager execution bit-exactly");
+            if (coh > 0) (void)alien_ml_ffi_free(cst, (uint64_t)coh);
+            /* Clear OOM: next PLAN_RUN captures CUDA Graph and allocates crst->plan_capture_scratch. */
+            atomic_store(&g_rt_scratch_oom_mask, 0u);
+            coh = 0;
+            memset(out, 0, sizeof(out));
+            st_check(alien_ml_ffi_rpc(cst, cmd, strlen(cmd), resp, sizeof(resp) - 1, &rn) == RT_FFI_OK &&
+                         (resp[rn] = '\0', sscanf(resp, "OK 5 %llu", &coh) == 1 && coh > 0) &&
+                         crst->plan_capture_scratch != NULL &&
+                         alien_ml_ffi_download_f32(cst, (uint64_t)coh, out, 16, &cgot) == RT_FFI_OK &&
+                         cgot == 16 && out[0] == (in[0] + 4.0f) * 4.0f && out[15] == (in[15] + 4.0f) * 4.0f,
+                     "w32b oom cuda: capture recovers and allocates per-session plan_capture_scratch");
+            if (coh > 0) (void)alien_ml_ffi_free(cst, (uint64_t)coh);
+            snprintf(cmd, sizeof(cmd), "V1 6 PLAN_FREE %llu", cpid);
+            (void)alien_ml_ffi_rpc(cst, cmd, strlen(cmd), resp, sizeof(resp) - 1, &rn);
+            if (cin_h) (void)alien_ml_ffi_free(cst, cin_h);
+            st_check(alien_ml_ffi_destroy(cst) == RT_FFI_OK, "w32b oom cuda: destroy frees plan_capture_scratch");
+        }
+        if (had_pcg) setenv("ALIEN_ML_PLAN_CGRAPH", prev_pcg_buf, 1);
+        else unsetenv("ALIEN_ML_PLAN_CGRAPH");
+    }
+    atomic_store(&g_rt_scratch_oom_mask, 0u);
+}
+
+/* Worker for small-stack pthread regression test: exercises DIST_ALLREDUCE_MULTI,
+ * DIST_ALL_TO_ALL_V, and DIST_ALLTOALLV_QUANT on tight 36 KiB / 40 KiB stacks without SIGSEGV. */
+typedef struct {
+    RtFfiState *st;
+    bool ok;
+} StW32bSmallStackArg;
+
+static void *st_w32b_small_stack_worker(void *arg) {
+    StW32bSmallStackArg *a = (StW32bSmallStackArg *)arg;
+    char resp[512];
+    uint64_t rn = 0;
+    const char *c1 = "V1 1 DIST_ALLREDUCE_MULTI 0 0 sum 1 1";
+    const char *c2 = "V1 2 DIST_ALL_TO_ALL_V 0 0 1 1 1 1";
+    const char *c3 = "V1 3 DIST_ALLTOALLV_QUANT 0 0 1 f32 1 1 1 1";
+    bool ok = true;
+    ok = ok && alien_ml_ffi_rpc(a->st, c1, strlen(c1), resp, sizeof(resp) - 1, &rn) == RT_FFI_OK &&
+         (resp[rn] = '\0', strstr(resp, "ERR_INVALID_ARG") != NULL);
+    ok = ok && alien_ml_ffi_rpc(a->st, c2, strlen(c2), resp, sizeof(resp) - 1, &rn) == RT_FFI_OK &&
+         (resp[rn] = '\0', strstr(resp, "ERR_INVALID_ARG") != NULL);
+    ok = ok && alien_ml_ffi_rpc(a->st, c3, strlen(c3), resp, sizeof(resp) - 1, &rn) == RT_FFI_OK &&
+         (resp[rn] = '\0', strstr(resp, "ERR_INVALID_ARG") != NULL);
+    a->ok = ok;
+    return NULL;
+}
+
+static bool st_w32b_run_small_stack_probe(size_t requested_stack_sz) {
+    size_t stack_sz = requested_stack_sz;
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    /* Sanitizer instrumentation inflates compiler frames; keep stack tight but sanitizer-safe. */
+    if (stack_sz < 131072u) stack_sz = 131072u;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+    if (stack_sz < 131072u) stack_sz = 131072u;
+#endif
+#endif
+#ifdef PTHREAD_STACK_MIN
+    if ((size_t)PTHREAD_STACK_MIN > stack_sz) stack_sz = (size_t)PTHREAD_STACK_MIN;
+#endif
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        RtFfiState *cst = alien_ml_ffi_gpu_create("cpu", -1, 1);
+        if (!cst) _exit(2);
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) != 0) _exit(3);
+        if (pthread_attr_setstacksize(&attr, stack_sz) != 0) {
+            pthread_attr_destroy(&attr);
+            _exit(4);
+        }
+        StW32bSmallStackArg a = {.st = cst, .ok = false};
+        pthread_t th;
+        bool created = (pthread_create(&th, &attr, st_w32b_small_stack_worker, &a) == 0);
+        pthread_attr_destroy(&attr);
+        if (created) pthread_join(th, NULL);
+        bool ok = created && a.ok && alien_ml_ffi_destroy(cst) == RT_FFI_OK;
+        _exit(ok ? 0 : 1);
+    }
+    int wstatus = 0;
+    while (waitpid(pid, &wstatus, 0) < 0) {
+        if (errno != EINTR) return false;
+    }
+    return WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0;
+}
+
+/* Regression test: distributed dispatchers must keep large handle/token arrays in
+ * st->disp_scratch and handle_line / rt_try_ext_dispatch must keep small frames so 36 KiB and
+ * 40 KiB pthread stacks return ERR_INVALID_ARG cleanly (isolated via fork so any stack overflow
+ * reports FAIL cleanly instead of crashing the harness), and bit-4 OOM returns ERR_OOM. */
+static void st_w32b_small_stack_dist_dispatch(void) {
+    st_check(st_w32b_run_small_stack_probe(36864u),
+             "w32b small-stack: 36 KiB pthread stack DIST_ALLREDUCE_MULTI / DIST_ALL_TO_ALL_V / DIST_ALLTOALLV_QUANT return ERR_INVALID_ARG cleanly");
+    st_check(st_w32b_run_small_stack_probe(40960u),
+             "w32b small-stack: 40 KiB pthread stack DIST_ALLREDUCE_MULTI / DIST_ALL_TO_ALL_V / DIST_ALLTOALLV_QUANT return ERR_INVALID_ARG cleanly");
+
+    /* Verify clean ERR_OOM in-process when disp_scratch allocation fails (tracks leaks cleanly). */
+    RtFfiState *st = alien_ml_ffi_gpu_create("cpu", -1, 1);
+    st_check(st != NULL, "w32b small-stack: create cpu session for OOM check");
+    if (!st) return;
+    RtState *rst = st_w32b_raw_state(st);
+    ffi_lock();
+    free(rst->disp_scratch);
+    rst->disp_scratch = NULL;
+    ffi_unlock();
+    atomic_store(&g_rt_scratch_oom_mask, 1u << 4);
+    char resp[512];
+    uint64_t rn = 0;
+    const char *c1 = "V1 4 DIST_ALLREDUCE_MULTI 0 0 sum 1 1";
+    const char *c2 = "V1 5 DIST_ALL_TO_ALL_V 0 0 1 1 1 1";
+    const char *c3 = "V1 6 DIST_ALLTOALLV_QUANT 0 0 1 f32 1 1 1 1";
+    st_check(alien_ml_ffi_rpc(st, c1, strlen(c1), resp, sizeof(resp) - 1, &rn) == RT_FFI_OK &&
+                 (resp[rn] = '\0', strstr(resp, "ERR_OOM") != NULL) &&
+                 alien_ml_ffi_rpc(st, c2, strlen(c2), resp, sizeof(resp) - 1, &rn) == RT_FFI_OK &&
+                 (resp[rn] = '\0', strstr(resp, "ERR_OOM") != NULL) &&
+                 alien_ml_ffi_rpc(st, c3, strlen(c3), resp, sizeof(resp) - 1, &rn) == RT_FFI_OK &&
+                 (resp[rn] = '\0', strstr(resp, "ERR_OOM") != NULL) &&
+                 rst->disp_scratch == NULL,
+             "w32b small-stack: distributed dispatchers return ERR_OOM on disp_scratch bit-4 OOM");
+    atomic_store(&g_rt_scratch_oom_mask, 0u);
+    st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "w32b small-stack: destroy cpu session cleanly");
+}
+
+/* Mock cuLaunchKernel state for white-box Valgrind-checked batch-copy tail-zeroing test. */
+static int g_st_bcopy_launches = 0;
+static uint32_t g_st_bcopy_seen_m[4];
+static bool g_st_bcopy_tail_zero_ok = true;
+static uint64_t g_st_bcopy_defined_acc = 0;
+
+static CUresult st_w32b_mock_bcopy_launch(CUfunction fn, unsigned int gx, unsigned int gy, unsigned int gz,
+                                          unsigned int bx, unsigned int by, unsigned int bz,
+                                          unsigned int smem, CUstream stream, void **params, void **extra) {
+    (void)fn; (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)smem; (void)stream; (void)extra;
+    if (!params || !params[0] || !params[1]) {
+        g_st_bcopy_tail_zero_ok = false;
+        return CUDA_ERROR_UNKNOWN;
+    }
+    const RtCudaCopy *tab = (const RtCudaCopy *)params[0];
+    uint32_t m = *(const uint32_t *)params[1];
+    if (g_st_bcopy_launches < 4) g_st_bcopy_seen_m[g_st_bcopy_launches] = m;
+    g_st_bcopy_launches++;
+    /* Touch and branch on EVERY byte of the 3,072 B by-value parameter struct so Valgrind flags
+     * any uninitialized stack byte immediately. */
+    const uint8_t *raw = (const uint8_t *)tab;
+    size_t total_bytes = (size_t)RT_CUDA_BCOPY_MAX * sizeof(RtCudaCopy);
+    uint64_t acc = 0;
+    for (size_t i = 0; i < total_bytes; ++i) {
+        if (raw[i] != 0u) acc += (uint64_t)raw[i];
+    }
+    g_st_bcopy_defined_acc += acc;
+    if (m > RT_CUDA_BCOPY_MAX) {
+        g_st_bcopy_tail_zero_ok = false;
+        return CUDA_ERROR_UNKNOWN;
+    }
+    if (m < RT_CUDA_BCOPY_MAX) {
+        size_t active_bytes = (size_t)m * sizeof(RtCudaCopy);
+        for (size_t i = active_bytes; i < total_bytes; ++i) {
+            if (raw[i] != 0u) {
+                g_st_bcopy_tail_zero_ok = false;
+                break;
+            }
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
+/* Helper to dirty a 4 KiB stack frame before invoking rt_cuda_copy_many on a partial batch. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static uint8_t st_w32b_dirty_stack(uint8_t fill) {
+    volatile uint8_t buf[4096];
+    for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = (uint8_t)(fill ^ (uint8_t)i);
+    return buf[sizeof(buf) - 1];
+}
+
+/* Regression test: partial batch-copy launches (both standalone after a dirty stack and
+ * trailing after a full RT_CUDA_BCOPY_MAX batch) must pass 0 uninitialized/stale bytes in all
+ * 3,072 B of the by-value parameter struct, and batch-copy state is strictly per-session. */
+static void st_w32b_bcopy_tail_zeroed(void) {
+    RtState *mst = (RtState *)calloc(1, sizeof(RtState));
+    RtState *mst2 = (RtState *)calloc(1, sizeof(RtState));
+    st_check(mst != NULL && mst2 != NULL, "w32b bcopy: alloc mock RtStates");
+    if (!mst || !mst2) { free(mst); free(mst2); return; }
+    mst->cu.plan_recsys_mod = (CUmodule)(uintptr_t)0x1234;
+    mst->cu.cuLaunchKernel = st_w32b_mock_bcopy_launch;
+    mst->cu.fn_pr_bcopy = (CUfunction)(uintptr_t)0x5678;
+    mst->cu.bcopy_probe_state = 1;
+    mst2->cu.plan_recsys_mod = (CUmodule)(uintptr_t)0x9ABC;
+    mst2->cu.fn_pr_bcopy = (CUfunction)(uintptr_t)0xDEF0;
+    mst2->cu.bcopy_probe_state = -1;
+
+    /* Case A: standalone 2-entry partial batch right after dirtying the stack. */
+    RtCudaCopy copies[RT_CUDA_BCOPY_MAX + 2];
+    for (int i = 0; i < RT_CUDA_BCOPY_MAX + 2; ++i) {
+        copies[i].dst = (CUdeviceptr)(0x100000u + (uint64_t)i * 64u);
+        copies[i].src = (CUdeviceptr)(0x200000u + (uint64_t)i * 64u);
+        copies[i].nbytes = 64u;
+    }
+    (void)st_w32b_dirty_stack(0xA5u);
+    g_st_bcopy_launches = 0;
+    g_st_bcopy_tail_zero_ok = true;
+    g_st_bcopy_defined_acc = 0;
+    memset(g_st_bcopy_seen_m, 0, sizeof(g_st_bcopy_seen_m));
+    uint64_t batches = 0;
+    bool ok_a = rt_cuda_copy_many(mst, copies, 2, true, &batches);
+    st_check(ok_a && batches == 1 && g_st_bcopy_launches == 1 && g_st_bcopy_seen_m[0] == 2 &&
+                 g_st_bcopy_tail_zero_ok && g_st_bcopy_defined_acc > 0,
+             "w32b bcopy: standalone 2-entry partial batch zeroes all 3,024 tail bytes (0 uninit under Valgrind)");
+
+    /* Case B: full 128-entry batch immediately followed by a 2-entry partial tail batch. */
+    g_st_bcopy_launches = 0;
+    g_st_bcopy_tail_zero_ok = true;
+    g_st_bcopy_defined_acc = 0;
+    memset(g_st_bcopy_seen_m, 0, sizeof(g_st_bcopy_seen_m));
+    batches = 0;
+    bool ok_b = rt_cuda_copy_many(mst, copies, RT_CUDA_BCOPY_MAX + 2, true, &batches);
+    st_check(ok_b && batches == 2 && g_st_bcopy_launches == 2 &&
+                 g_st_bcopy_seen_m[0] == RT_CUDA_BCOPY_MAX && g_st_bcopy_seen_m[1] == 2 &&
+                 g_st_bcopy_tail_zero_ok && g_st_bcopy_defined_acc > 0 &&
+                 mst->cu.bcopy_probe_state == 1 && mst2->cu.bcopy_probe_state == -1,
+             "w32b bcopy: full 128-entry batch + 2-entry tail zeroes all 3,024 tail bytes and isolates per-session probe cache");
+
+    free(mst2);
+    free(mst);
+}
+
+/* Reference bit-by-bit CRC32 (poly 0xedb88320u for IEEE, 0x82f63b78u for Castagnoli). */
+static uint32_t st_w32b_crc_bitref(uint32_t crc, const uint8_t *p, size_t n, uint32_t poly) {
+    for (size_t i = 0; i < n; ++i) {
+        crc ^= p[i];
+        for (int k = 0; k < 8; ++k) crc = (crc & 1u) ? (crc >> 1) ^ poly : (crc >> 1);
+    }
+    return crc;
+}
+
+/* Regression test: verifies bit-exact parity of race-free immutable lookup-table
+ * IEEE CRC32 (rt_flx_crc, rt_vd_crc) and Castagnoli CRC32C (rt_ann_crc32c_sw_update, rt_ann_crc_update). */
+static void st_w32b_crc32_parity(void) {
+    static const uint8_t tv[9] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
+    uint32_t ieee_tv = rt_flx_crc(0u, tv, sizeof(tv));
+    uint32_t ieee_vd = rt_vd_crc(0u, tv, sizeof(tv));
+    uint32_t c32c_sw = ~rt_ann_crc32c_sw_update(0xffffffffu, tv, sizeof(tv));
+    uint32_t c32c_hw = ~rt_ann_crc_update(0xffffffffu, tv, sizeof(tv));
+    st_check(ieee_tv == 0xcbf43926u && ieee_vd == 0xcbf43926u,
+             "w32b crc32: IEEE CRC32 check vector '123456789' == 0xcbf43926");
+    st_check(c32c_sw == 0xe3069283u && c32c_hw == 0xe3069283u,
+             "w32b crc32: Castagnoli CRC32C check vector '123456789' == 0xe3069283 (SW == HW)");
+
+    enum { N = 4099 };
+    uint8_t *buf = (uint8_t *)malloc(N);
+    st_check(buf != NULL, "w32b crc32: alloc test buffer");
+    if (!buf) return;
+    uint32_t s = 0x13579bdfu;
+    for (int i = 0; i < N; ++i) {
+        s = s * 1664525u + 1013904223u;
+        buf[i] = (uint8_t)(s >> 24);
+    }
+    uint32_t ref_ieee = ~st_w32b_crc_bitref(~0u, buf, N, 0xedb88320u);
+    uint32_t got_flx = rt_flx_crc(0u, buf, N);
+    uint32_t got_vd = rt_vd_crc(0u, buf, N);
+    /* Also verify incremental streaming update parity. */
+    uint32_t got_inc = rt_flx_crc(rt_flx_crc(0u, buf, 1237u), buf + 1237u, N - 1237u);
+    uint32_t ref_c32c = st_w32b_crc_bitref(0xffffffffu, buf, N, 0x82f63b78u);
+    uint32_t got_c32c_sw = rt_ann_crc32c_sw_update(0xffffffffu, buf, N);
+    uint32_t got_c32c_hw = rt_ann_crc_update(0xffffffffu, buf, N);
+    st_check(got_flx == ref_ieee && got_vd == ref_ieee && got_inc == ref_ieee,
+             "w32b crc32: 4,099-byte pseudo-random IEEE CRC32 + streaming update bit-exact vs reference");
+    st_check(got_c32c_sw == ref_c32c && got_c32c_hw == ref_c32c,
+             "w32b crc32: 4,099-byte pseudo-random Castagnoli CRC32C SW == HW == reference");
+    free(buf);
+}
+
+#if defined(RT_ASAN) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || defined(__SANITIZE_UNDEFINED__)
+#define RT_ANY_SAN_ACTIVE 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
+    __has_feature(undefined_behavior_sanitizer) || __has_feature(memory_sanitizer)
+#define RT_ANY_SAN_ACTIVE 1
+#endif
+#endif
+
+static inline bool st_w32b_timing_enabled(void) {
+#if defined(RT_ANY_SAN_ACTIVE)
+    return false;
+#else
+    return !getenv("ALIEN_ML_VALGRIND") && !getenv("ALIEN_ML_SKIP_TIMING");
+#endif
+}
+
+static inline uint64_t st_w32b_xorshift64(uint64_t *s) {
+    uint64_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *s = x;
+    return x;
+}
+
+/* Mock cuMemcpyDtoDAsync_v2 spy for public eager CUDA DLPack direct-target vs staged checks. */
+static CUresult (*g_st_w32b_orig_dtod_async)(CUdeviceptr, CUdeviceptr, size_t, CUstream) = NULL;
+static size_t g_st_w32b_dtod_calls = 0u;
+static CUdeviceptr g_st_w32b_dtod_dsts[64];
+
+static CUresult st_w32b_mock_dtod_async(CUdeviceptr dst, CUdeviceptr src, size_t bytes, CUstream stream) {
+    if (g_st_w32b_dtod_calls < 64u) g_st_w32b_dtod_dsts[g_st_w32b_dtod_calls] = dst;
+    g_st_w32b_dtod_calls++;
+    return g_st_w32b_orig_dtod_async ? g_st_w32b_orig_dtod_async(dst, src, bytes, stream) : CUDA_SUCCESS;
+}
+
+static bool st_w32b_dtod_saw_dst(uint64_t ptr) {
+    size_t lim = g_st_w32b_dtod_calls < 64u ? g_st_w32b_dtod_calls : 64u;
+    for (size_t i = 0u; i < lim; ++i) {
+        if ((uint64_t)g_st_w32b_dtod_dsts[i] == ptr) return true;
+    }
+    return false;
+}
+
+/* Mock cuLaunchKernel spy for verifying ADAMW_MULTI_STEP input preservation before launch. */
+static CUresult (*g_st_w32b_orig_launch_kernel)(CUfunction, unsigned int, unsigned int, unsigned int,
+                                                unsigned int, unsigned int, unsigned int,
+                                                unsigned int, CUstream, void **, void **) = NULL;
+static const float *g_st_w32b_watch_f32 = NULL;
+static float g_st_w32b_watch_seen = -1.0f;
+static size_t g_st_w32b_launch_calls = 0u;
+
+static CUresult st_w32b_mock_launch_kernel(CUfunction fn,
+                                           unsigned int gx, unsigned int gy, unsigned int gz,
+                                           unsigned int bx, unsigned int by, unsigned int bz,
+                                           unsigned int smem, CUstream stream,
+                                           void **params, void **extra) {
+    if (g_st_w32b_watch_f32) g_st_w32b_watch_seen = *g_st_w32b_watch_f32;
+    g_st_w32b_launch_calls++;
+    return g_st_w32b_orig_launch_kernel
+        ? g_st_w32b_orig_launch_kernel(fn, gx, gy, gz, bx, by, bz, smem, stream, params, extra)
+        : CUDA_SUCCESS;
+}
+
+/* Mock cuPointerGetAttribute callback for white-box dlp_cg_patch_dsts / reuse_dsts checks. */
+static uint64_t g_st_w32b_ptr_attr_base = 0u;
+static size_t g_st_w32b_ptr_attr_size = 0u;
+static size_t g_st_w32b_ptr_attr_calls = 0u;
+
+static CUresult st_w32b_cgp_ptr_attr(void *data, int attr, CUdeviceptr v) {
+    g_st_w32b_ptr_attr_calls++;
+    if (!data) return CUDA_ERROR_UNKNOWN;
+    if (attr == RT_CG_PTR_ATTR_MEMORY_TYPE) {
+        *(unsigned int *)data = RT_CG_MEM_DEVICE;
+        return CUDA_SUCCESS;
+    }
+    if (attr == RT_CG_PTR_ATTR_DEVICE_ORDINAL) {
+        *(int *)data = 0;
+        return CUDA_SUCCESS;
+    }
+    if (attr == RT_CG_PTR_ATTR_RANGE_START) {
+        *(CUdeviceptr *)data = (CUdeviceptr)g_st_w32b_ptr_attr_base;
+        return CUDA_SUCCESS;
+    }
+    if (attr == RT_CG_PTR_ATTR_RANGE_SIZE) {
+        *(size_t *)data = g_st_w32b_ptr_attr_size;
+        return CUDA_SUCCESS;
+    }
+    (void)v;
+    return CUDA_ERROR_UNKNOWN;
+}
+
+/* Public eager CUDA DLPack scaling (N=1024 vs N=4096), sparse fast paths (4096+1 non-direct &
+ * direct), repeated-REF zero-alloc deduplication, descending REF addresses, POP_ADAMW_MULTI
+ * (state_ref + grad ref) and POP_KERNEL_LAUNCH REF_HANDLE overlap, and bit-11 OOM fail-closed. */
+static void st_w32b_dlpack_eager_cuda_public(void) {
+    const char *cuda = getenv("ALIEN_ML_FFI_SELFTEST_CUDA");
+    if (!cuda || strcmp(cuda, "1") != 0) return;
+
+    RtFfiState *cst = alien_ml_ffi_gpu_create("cuda", 0, 1);
+    st_check(cst != NULL, "w32b dlpack eager cuda: create mock CUDA session");
+    if (!cst) return;
+    RtState *crst = st_w32b_raw_state(cst);
+    uint64_t cstream = 0u;
+    st_check(crst != NULL && alien_ml_dlpack_get_stream(cst, &cstream) == RT_FFI_OK && cstream != 0u,
+             "w32b dlpack eager cuda: raw RtState and non-NULL CUDA stream");
+    if (!crst || cstream == 0u) {
+        (void)alien_ml_ffi_destroy(cst);
+        return;
+    }
+
+    g_st_w32b_orig_dtod_async = crst->cu.cuMemcpyDtoDAsync_v2;
+    crst->cu.cuMemcpyDtoDAsync_v2 = st_w32b_mock_dtod_async;
+
+    enum { N_MAX = 4096 };
+    void *in_arena = NULL, *out_arena = NULL;
+    int pa1 = posix_memalign(&in_arena, 256u, (size_t)N_MAX * 256u);
+    int pa2 = posix_memalign(&out_arena, 256u, (size_t)N_MAX * 256u);
+    RtDlPtrArg *in_args = (RtDlPtrArg *)calloc(N_MAX, sizeof(*in_args));
+    RtDlPtrArg *out_args = (RtDlPtrArg *)calloc(N_MAX, sizeof(*out_args));
+    st_check(pa1 == 0 && pa2 == 0 && in_arena && out_arena && in_args && out_args,
+             "w32b dlpack eager cuda: alloc 256B-aligned 4096-IO arenas");
+    if (pa1 == 0 && pa2 == 0 && in_arena && out_arena && in_args && out_args) {
+        memset(in_arena, 0, (size_t)N_MAX * 256u);
+        memset(out_arena, 0, (size_t)N_MAX * 256u);
+        uint64_t in_base = (uint64_t)(uintptr_t)in_arena;
+        uint64_t out_base = (uint64_t)(uintptr_t)out_arena;
+
+        /* 1. Public eager scaling: N = 1,024 vs N = 4,096 inputs & aligned ALLOC f32 1 outputs. */
+        const int32_t ns[2] = { 1024, 4096 };
+        double ms[2] = { 9999.0, 9999.0 };
+        size_t dtods[2] = { 9999u, 9999u };
+        bool scale_ok = true;
+        char resp[512], fcmd[128];
+        uint64_t rn = 0u;
+        for (int s = 0; s < 2; ++s) {
+            int32_t n = ns[s];
+            const char op_str[] = ";ALLOC f32 1";
+            size_t cap = 128u + 8u * (size_t)n + sizeof(op_str) * (size_t)n;
+            char *line = (char *)malloc(cap);
+            if (!line) { scale_ok = false; break; }
+            size_t pos = (size_t)snprintf(line, cap, "V1 1 PLAN_CREATE_INLINE INPUTS %d;OUTPUTS %d",
+                                          (int)n, (int)n);
+            for (int32_t i = 0; i < n; ++i)
+                pos += (size_t)snprintf(line + pos, cap - pos, " %d", (int)i);
+            pos += (size_t)snprintf(line + pos, cap - pos, ";NOPS %d", (int)n);
+            for (int32_t i = 0; i < n; ++i) {
+                memcpy(line + pos, op_str, sizeof(op_str) - 1u);
+                pos += sizeof(op_str) - 1u;
+            }
+            line[pos] = '\0';
+            unsigned long long pid = 0ULL;
+            int32_t crc = alien_ml_ffi_rpc(cst, line, pos, resp, sizeof(resp) - 1u, &rn);
+            free(line);
+            if (crc != RT_FFI_OK) { scale_ok = false; break; }
+            resp[rn] = '\0';
+            if (sscanf(resp, "OK 1 %llu", &pid) != 1 || pid == 0ULL) { scale_ok = false; break; }
+            for (int32_t i = 0; i < n; ++i) {
+                in_args[i] = (RtDlPtrArg){ in_base + (uint64_t)i * 256u, 1, (int32_t)DT_F32, 0u };
+                out_args[i] = (RtDlPtrArg){ out_base + (uint64_t)i * 256u, 1, (int32_t)DT_F32, 0u };
+            }
+            /* Warm once (allocates per-session dlp_scratch), then time steady-state eager call. */
+            g_st_w32b_dtod_calls = 0u;
+            int32_t r0 = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid, cstream, n, in_args, n, out_args,
+                                                       RT_DLPACK_RUN_NO_CGRAPH);
+            g_st_w32b_dtod_calls = 0u;
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            int32_t r1 = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid, cstream, n, in_args, n, out_args,
+                                                       RT_DLPACK_RUN_NO_CGRAPH);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            ms[s] = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+            dtods[s] = g_st_w32b_dtod_calls;
+            RtDlPlanStats pst;
+            int32_t src = alien_ml_dlpack_plan_stats(cst, (int64_t)pid, &pst);
+            if (r0 != RT_FFI_OK || r1 != RT_FFI_OK || dtods[s] != 0u ||
+                src != RT_FFI_OK || pst.cg_captures != 0u) {
+                scale_ok = false;
+            }
+            snprintf(fcmd, sizeof(fcmd), "V1 2 PLAN_FREE %llu", pid);
+            (void)alien_ml_ffi_rpc(cst, fcmd, strlen(fcmd), resp, sizeof(resp) - 1u, &rn);
+        }
+        printf("[INFO] w32b dlpack eager cuda public: N=1024 %.3f ms (dtod=%zu), N=4096 %.3f ms (dtod=%zu)\n",
+               ms[0], dtods[0], ms[1], dtods[1]);
+        st_check(scale_ok,
+                 "w32b dlpack eager cuda: public RT_DLPACK_RUN_NO_CGRAPH N=1024 & N=4096 direct-target all outputs (0 D2D copies)");
+        if (st_w32b_timing_enabled()) {
+            st_check(ms[1] < 50.0, "w32b dlpack eager cuda: public N=4096 eager run < 50 ms");
+        }
+
+        /* 2. Public eager overlap correctness: input overlap + output-output overlap (incl. unaligned). */
+        {
+            const char *ov_cmd = "V1 3 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 6 0 1 2 3 4 5;NOPS 6;"
+                                 "ALLOC f32 4;ALLOC f32 4;ALLOC f32 4;ALLOC f32 4;ALLOC f32 4;ALLOC f32 4";
+            unsigned long long pid = 0ULL;
+            int32_t crc = alien_ml_ffi_rpc(cst, ov_cmd, strlen(ov_cmd), resp, sizeof(resp) - 1u, &rn);
+            resp[rn] = '\0';
+            bool ok_ov = (crc == RT_FFI_OK && sscanf(resp, "OK 3 %llu", &pid) == 1 && pid > 0ULL);
+            if (ok_ov) {
+                RtDlPtrArg oin[2] = {
+                    { in_base + 0u,   4, (int32_t)DT_F32, 0u },
+                    { in_base + 256u, 4, (int32_t)DT_F32, 0u }
+                };
+                RtDlPtrArg oout[6] = {
+                    { in_base + 0u,     4, (int32_t)DT_F32, 0u }, /* overlaps in[0] -> staged */
+                    { out_base + 0u,    4, (int32_t)DT_F32, 0u }, /* disjoint 256B-aligned -> direct */
+                    { out_base + 256u,  4, (int32_t)DT_F32, 0u }, /* overlaps unaligned out[3] -> staged */
+                    { out_base + 260u,  4, (int32_t)DT_F32, 0u }, /* unaligned, overlaps out[2] -> staged */
+                    { out_base + 512u,  4, (int32_t)DT_F32, 0u }, /* overlaps out[5] -> staged */
+                    { out_base + 512u,  4, (int32_t)DT_F32, 0u }  /* overlaps out[4] -> staged */
+                };
+                g_st_w32b_dtod_calls = 0u;
+                int32_t rc = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid, cstream, 2, oin, 6, oout,
+                                                           RT_DLPACK_RUN_NO_CGRAPH);
+                ok_ov = (rc == RT_FFI_OK && g_st_w32b_dtod_calls == 5u &&
+                         st_w32b_dtod_saw_dst(oout[0].dev_ptr) &&
+                         !st_w32b_dtod_saw_dst(oout[1].dev_ptr) &&
+                         st_w32b_dtod_saw_dst(oout[2].dev_ptr) &&
+                         st_w32b_dtod_saw_dst(oout[3].dev_ptr) &&
+                         st_w32b_dtod_saw_dst(oout[4].dev_ptr));
+                snprintf(fcmd, sizeof(fcmd), "V1 4 PLAN_FREE %llu", pid);
+                (void)alien_ml_ffi_rpc(cst, fcmd, strlen(fcmd), resp, sizeof(resp) - 1u, &rn);
+            }
+            st_check(ok_ov,
+                     "w32b dlpack eager cuda: input overlap and output-output overlap (incl. unaligned) stay staged while disjoint output direct-targets");
+        }
+
+        /* 2b. Public eager n_cand == 1 output-vs-output overlap (1 aligned candidate vs 1 unaligned output). */
+        {
+            const char *ov1_cmd = "V1 41 PLAN_CREATE_INLINE INPUTS 0;OUTPUTS 2 0 1;NOPS 2;"
+                                  "ALLOC f32 4;ALLOC f32 4";
+            unsigned long long pid1 = 0ULL;
+            int32_t crc1 = alien_ml_ffi_rpc(cst, ov1_cmd, strlen(ov1_cmd), resp, sizeof(resp) - 1u, &rn);
+            resp[rn] = '\0';
+            bool ok_ov1 = (crc1 == RT_FFI_OK && sscanf(resp, "OK 41 %llu", &pid1) == 1 && pid1 > 0ULL);
+            if (ok_ov1) {
+                RtDlPtrArg o1[2] = {
+                    { out_base + 1024u, 4, (int32_t)DT_F32, 0u }, /* aligned candidate (n_cand == 1) */
+                    { out_base + 1028u, 4, (int32_t)DT_F32, 0u }  /* unaligned non-candidate overlapping out[0] */
+                };
+                g_st_w32b_dtod_calls = 0u;
+                int32_t r_ov = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid1, cstream, 0, NULL, 2, o1,
+                                                             RT_DLPACK_RUN_NO_CGRAPH);
+                ok_ov1 = (r_ov == RT_FFI_OK && g_st_w32b_dtod_calls == 2u &&
+                          st_w32b_dtod_saw_dst(o1[0].dev_ptr) && st_w32b_dtod_saw_dst(o1[1].dev_ptr));
+                /* Disjoint unaligned out[1]: aligned out[0] direct-targets, only out[1] stages (dtod == 1). */
+                o1[1].dev_ptr = out_base + 2052u;
+                g_st_w32b_dtod_calls = 0u;
+                int32_t r_dj = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid1, cstream, 0, NULL, 2, o1,
+                                                             RT_DLPACK_RUN_NO_CGRAPH);
+                ok_ov1 = ok_ov1 && (r_dj == RT_FFI_OK && g_st_w32b_dtod_calls == 1u &&
+                                    !st_w32b_dtod_saw_dst(o1[0].dev_ptr) && st_w32b_dtod_saw_dst(o1[1].dev_ptr));
+                snprintf(fcmd, sizeof(fcmd), "V1 42 PLAN_FREE %llu", pid1);
+                (void)alien_ml_ffi_rpc(cst, fcmd, strlen(fcmd), resp, sizeof(resp) - 1u, &rn);
+            }
+            st_check(ok_ov1,
+                     "w32b dlpack eager cuda: n_cand==1 aligned output overlapping unaligned non-candidate stays staged");
+        }
+
+        /* 3. Public eager REF_HANDLE overlap at DESCENDING device addresses (4 refs & 300 refs):
+         * kills missing-sort regressions, verifies zero heap alloc on production ds->ov_intervals,
+         * and verifies dlp_collect_merged_ref_ranges_ex(..., stack_256, 256) heap growth + bit-11 OOM. */
+        const int ref_counts[2] = { 4, 300 };
+        for (int rc_idx = 0; rc_idx < 2; ++rc_idx) {
+            int nref = ref_counts[rc_idx];
+            uint64_t *rhandles = (uint64_t *)calloc((size_t)nref, sizeof(*rhandles));
+            size_t cap = 256u + (size_t)nref * 48u;
+            char *line = (char *)malloc(cap);
+            bool ok_ref = (rhandles != NULL && line != NULL);
+            int wrapped = 0;
+            for (int k = 0; ok_ref && k < nref; ++k) {
+                uint64_t rh = 0u;
+                /* Descending addresses ensure intervals arrive unsorted before dlp_sort_intervals. */
+                uint64_t addr = in_base + (uint64_t)(nref - 1 - k) * 256u;
+                if (alien_ml_dlpack_wrap_cuda(cst, (int32_t)DT_F32, addr, 4, &rh) != RT_FFI_OK ||
+                    rh == 0u) {
+                    ok_ref = false;
+                    break;
+                }
+                rhandles[wrapped++] = rh;
+            }
+            unsigned long long pid = 0ULL;
+            if (ok_ref) {
+                size_t pos = (size_t)snprintf(line, cap,
+                                              "V1 5 PLAN_CREATE_INLINE INPUTS 0;OUTPUTS 2 %d %d;NOPS %d",
+                                              nref, nref + 1, nref + 2);
+                for (int k = 0; k < nref; ++k) {
+                    pos += (size_t)snprintf(line + pos, cap - pos, ";EW_UNARY silu h:%" PRIu64, rhandles[k]);
+                }
+                pos += (size_t)snprintf(line + pos, cap - pos, ";ALLOC f32 4;ALLOC f32 4");
+                int32_t crc = alien_ml_ffi_rpc(cst, line, pos, resp, sizeof(resp) - 1u, &rn);
+                resp[rn] = '\0';
+                ok_ref = (crc == RT_FFI_OK && sscanf(resp, "OK 5 %llu", &pid) == 1 && pid > 0ULL);
+            }
+            if (ok_ref) {
+                int hit_idx = (nref > 256) ? 280 : 2;
+                uint64_t hit_addr = in_base + (uint64_t)(nref - 1 - hit_idx) * 256u;
+                RtDlPtrArg rout[2] = {
+                    { hit_addr,         4, (int32_t)DT_F32, 0u }, /* overlaps descending REF_HANDLE -> staged */
+                    { out_base + 1024u, 4, (int32_t)DT_F32, 0u }  /* disjoint -> direct */
+                };
+                /* Public warm run with bit-11 OOM armed proves production ds->ov_intervals does 0 heap alloc. */
+                g_st_w32b_dtod_calls = 0u;
+                atomic_store(&g_rt_scratch_oom_mask, 1u << 11);
+                int32_t r1 = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid, cstream, 0, NULL, 2, rout,
+                                                           RT_DLPACK_RUN_NO_CGRAPH);
+                atomic_store(&g_rt_scratch_oom_mask, 0u);
+                ok_ref = (r1 == RT_FFI_OK && g_st_w32b_dtod_calls == 1u &&
+                          st_w32b_dtod_saw_dst(rout[0].dev_ptr) && !st_w32b_dtod_saw_dst(rout[1].dev_ptr));
+                if (ok_ref && nref > 256) {
+                    /* Direct heap-growth (> 256) + sorted-order + bit-11 OOM fail-closed (0 leaks) check. */
+                    ffi_lock();
+                    const RtCompiledPlan *pl = rt_plan_lookup(crst, (int)pid);
+                    RtDlpackScratch *ds = dlp_ensure_scratch(crst);
+                    bool ex_ok = (pl != NULL && ds != NULL);
+                    if (ex_ok) {
+                        RtDlpInterval stack_256[256];
+                        RtDlpInterval *out_iv = NULL;
+                        size_t out_n = 0u;
+                        ex_ok = dlp_collect_merged_ref_ranges_ex(crst, pl, stack_256, 256u, &out_iv, &out_n) &&
+                                out_iv != NULL && out_iv != stack_256 && out_n == (size_t)nref;
+                        for (size_t m = 1u; ex_ok && m < out_n; ++m) {
+                            if (!(out_iv[m - 1u].last < out_iv[m].lo)) ex_ok = false;
+                        }
+                        if (out_iv && out_iv != stack_256) free(out_iv);
+
+                        out_iv = (RtDlpInterval *)(uintptr_t)0x1u;
+                        out_n = 999u;
+                        atomic_store(&g_rt_scratch_oom_mask, 1u << 11);
+                        bool oom_ret = dlp_collect_merged_ref_ranges_ex(crst, pl, stack_256, 256u, &out_iv, &out_n);
+                        atomic_store(&g_rt_scratch_oom_mask, 0u);
+                        ex_ok = ex_ok && !oom_ret && out_iv == NULL && out_n == 0u;
+
+                        /* Production wrapper uses ds->ov_intervals (8192 inline cap): 0 heap alloc. */
+                        out_iv = NULL;
+                        out_n = 0u;
+                        ex_ok = ex_ok &&
+                                dlp_collect_merged_ref_ranges(crst, pl, ds, &out_iv, &out_n) &&
+                                out_iv == ds->ov_intervals && out_n == (size_t)nref;
+                    }
+                    ffi_unlock();
+                    ok_ref = ex_ok;
+                }
+                snprintf(fcmd, sizeof(fcmd), "V1 6 PLAN_FREE %llu", pid);
+                (void)alien_ml_ffi_rpc(cst, fcmd, strlen(fcmd), resp, sizeof(resp) - 1u, &rn);
+            }
+            for (int k = 0; k < wrapped; ++k) (void)alien_ml_ffi_free(cst, rhandles[k]);
+            free(line);
+            free(rhandles);
+            st_check(ok_ref, nref <= 256
+                         ? "w32b dlpack eager cuda: descending REF_HANDLE <= 256 stages overlapping output and direct-targets disjoint output"
+                         : "w32b dlpack eager cuda: 300 descending REF_HANDLEs (inline 0-alloc + stack_256 heap growth + bit-11 OOM fail-closed, 0 leaks)");
+        }
+
+        /* 4. Public eager POP_ADAMW_MULTI REF_HANDLE overlap (grad ref + state_ref, n_cand=1 & n_cand=2). */
+        {
+            unsigned long long st_h = 0ULL;
+            const char *st_cmd = "V1 10 OPTIM_STATE_NEW 1.0 2.0 0.5 100";
+            int32_t scrc = alien_ml_ffi_rpc(cst, st_cmd, strlen(st_cmd), resp, sizeof(resp) - 1u, &rn);
+            resp[rn] = '\0';
+            bool ok_aw = (scrc == RT_FFI_OK && sscanf(resp, "OK 10 %llu", &st_h) == 1 && st_h > 0ULL);
+            uint64_t pgmv[4] = { 0u, 0u, 0u, 0u };
+            for (int t = 0; ok_aw && t < 4; ++t) {
+                if (alien_ml_dlpack_wrap_cuda(cst, (int32_t)DT_F32, in_base + (uint64_t)t * 256u, 4, &pgmv[t]) != RT_FFI_OK ||
+                    pgmv[t] == 0u) {
+                    ok_aw = false;
+                }
+            }
+            uint64_t state_aligned = 0u;
+            if (ok_aw) {
+                ffi_lock();
+                const RtSlot *ss = rt_lookup_handle(crst, (uint64_t)st_h);
+                if (ss && ss->is_cuda && ss->dev_ptr != 0u && ss->nbytes >= 256u) {
+                    uint64_t a = ((uint64_t)ss->dev_ptr + 255u) & ~UINT64_C(255);
+                    if (a >= (uint64_t)ss->dev_ptr && a + 16u <= (uint64_t)ss->dev_ptr + ss->nbytes) {
+                        state_aligned = a;
+                    }
+                }
+                ffi_unlock();
+                if (state_aligned == 0u) ok_aw = false;
+            }
+            g_st_w32b_orig_launch_kernel = crst->cu.cuLaunchKernel;
+            crst->cu.cuLaunchKernel = st_w32b_mock_launch_kernel;
+            for (int nc = 1; ok_aw && nc <= 2; ++nc) {
+                char pcmd[512];
+                if (nc == 1) {
+                    snprintf(pcmd, sizeof(pcmd),
+                             "V1 11 PLAN_CREATE_INLINE INPUTS 0;OUTPUTS 1 0;NOPS 2;"
+                             "ALLOC f32 4;ADAMW_MULTI_STEP h:%llu 0.01 0.9 0.999 1e-8 0.0 0 1 "
+                             "h:%" PRIu64 " h:%" PRIu64 " h:%" PRIu64 " h:%" PRIu64,
+                             st_h, pgmv[0], pgmv[1], pgmv[2], pgmv[3]);
+                } else {
+                    snprintf(pcmd, sizeof(pcmd),
+                             "V1 11 PLAN_CREATE_INLINE INPUTS 0;OUTPUTS 2 0 1;NOPS 3;"
+                             "ALLOC f32 4;ALLOC f32 4;ADAMW_MULTI_STEP h:%llu 0.01 0.9 0.999 1e-8 0.0 0 1 "
+                             "h:%" PRIu64 " h:%" PRIu64 " h:%" PRIu64 " h:%" PRIu64,
+                             st_h, pgmv[0], pgmv[1], pgmv[2], pgmv[3]);
+                }
+                unsigned long long pid = 0ULL;
+                int32_t crc = alien_ml_ffi_rpc(cst, pcmd, strlen(pcmd), resp, sizeof(resp) - 1u, &rn);
+                resp[rn] = '\0';
+                if (crc != RT_FFI_OK || sscanf(resp, "OK 11 %llu", &pid) != 1 || pid == 0ULL) {
+                    ok_aw = false;
+                    break;
+                }
+                /* (a) Alias ALLOC output with EACH of p, g, m, v: sentinel MUST remain intact at launch. */
+                for (int t = 0; ok_aw && t < 4; ++t) {
+                    float *t_host = (float *)(uintptr_t)(in_base + (uint64_t)t * 256u);
+                    float sentinel = 1.0f + (float)t;
+                    t_host[0] = sentinel; t_host[1] = 2.0f; t_host[2] = 3.0f; t_host[3] = 4.0f;
+                    RtDlPtrArg aout[2] = {
+                        { in_base + (uint64_t)t * 256u, 4, (int32_t)DT_F32, 0u }, /* aliases p/g/m/v -> must stage */
+                        { out_base + 512u,              4, (int32_t)DT_F32, 0u }  /* disjoint -> direct */
+                    };
+                    g_st_w32b_dtod_calls = 0u;
+                    g_st_w32b_watch_f32 = t_host;
+                    g_st_w32b_watch_seen = -1.0f;
+                    g_st_w32b_launch_calls = 0u;
+                    int32_t r_t = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid, cstream, 0, NULL, nc, aout,
+                                                                RT_DLPACK_RUN_NO_CGRAPH);
+                    g_st_w32b_watch_f32 = NULL;
+                    if (r_t != RT_FFI_OK || g_st_w32b_launch_calls == 0u || g_st_w32b_watch_seen != sentinel ||
+                        g_st_w32b_dtod_calls != 1u || !st_w32b_dtod_saw_dst(aout[0].dev_ptr) ||
+                        (nc == 2 && st_w32b_dtod_saw_dst(aout[1].dev_ptr))) {
+                        ok_aw = false;
+                    }
+                }
+                /* (b) Alias ALLOC output with optimizer state_ref: must stage (dtod == 1). */
+                uint8_t saved_state[16];
+                memcpy(saved_state, (const void *)(uintptr_t)state_aligned, sizeof(saved_state));
+                RtDlPtrArg sout_aw[2] = {
+                    { state_aligned,   4, (int32_t)DT_F32, 0u },
+                    { out_base + 512u, 4, (int32_t)DT_F32, 0u }
+                };
+                g_st_w32b_dtod_calls = 0u;
+                int32_t r_s = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid, cstream, 0, NULL, nc, sout_aw,
+                                                            RT_DLPACK_RUN_NO_CGRAPH);
+                memcpy((void *)(uintptr_t)state_aligned, saved_state, sizeof(saved_state));
+                if (r_s != RT_FFI_OK || g_st_w32b_dtod_calls != 1u ||
+                    !st_w32b_dtod_saw_dst(state_aligned) ||
+                    (nc == 2 && st_w32b_dtod_saw_dst(sout_aw[1].dev_ptr))) {
+                    ok_aw = false;
+                }
+                /* (c) Disjoint outputs: direct-target with 0 D2D copies. */
+                sout_aw[0].dev_ptr = out_base + 256u;
+                g_st_w32b_dtod_calls = 0u;
+                int32_t r_d = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid, cstream, 0, NULL, nc, sout_aw,
+                                                            RT_DLPACK_RUN_NO_CGRAPH);
+                if (r_d != RT_FFI_OK || g_st_w32b_dtod_calls != 0u) ok_aw = false;
+
+                /* (d) Same live AdamW plan on dlp_any_ref_overlaps_range, ffi_plan_cg_build_reuse_dsts,
+                 * and dlp_cg_patch_dsts: ALL 5 refs (p, g, m, v, state_ref) must block patching
+                 * while disjoint outputs get patched (both n_cand == 1 and n_cand == 2). */
+                ffi_lock();
+                RtCompiledPlan *aw_pl = rt_plan_lookup(crst, (int)pid);
+                if (!aw_pl) {
+                    ok_aw = false;
+                } else {
+                    RtCgPatch *saved_cgp = aw_pl->cg_patch;
+                    int saved_cg_in = aw_pl->cg_n_in, saved_cg_out = aw_pl->cg_n_out;
+                    RtCgPatch tmp_cgp;
+                    bool tmp_ok[2] = { true, true };
+                    memset(&tmp_cgp, 0, sizeof(tmp_cgp));
+                    tmp_cgp.api.ptr_attr = st_w32b_cgp_ptr_attr;
+                    tmp_cgp.nbuf = nc;
+                    tmp_cgp.ok = tmp_ok;
+                    aw_pl->cg_patch = &tmp_cgp;
+                    aw_pl->cg_n_in = 0;
+                    aw_pl->cg_n_out = nc;
+                    g_st_w32b_ptr_attr_base = 0u;
+                    g_st_w32b_ptr_attr_size = SIZE_MAX;
+
+                    uint64_t aw_targets[5] = {
+                        in_base + 0u, in_base + 256u, in_base + 512u, in_base + 768u, state_aligned
+                    };
+                    for (int t = 0; ok_aw && t < 5; ++t) {
+                        if (!dlp_any_ref_overlaps_range(crst, aw_pl, aw_targets[t], 16u)) ok_aw = false;
+                        /* dlp_cg_patch_dsts */
+                        RtDlPtrArg pout[2] = {
+                            { aw_targets[t],   4, (int32_t)DT_F32, 0u },
+                            { out_base + 512u, 4, (int32_t)DT_F32, 0u }
+                        };
+                        size_t pnb[2] = { 16u, 16u };
+                        g_st_w32b_ptr_attr_calls = 0u;
+                        const CUdeviceptr *pd = dlp_cg_patch_dsts(crst, aw_pl, 0, NULL, nc, pout, pnb);
+                        if (!pd || pd[0] != 0u || (nc == 1 && g_st_w32b_ptr_attr_calls != 0u) ||
+                            (nc == 2 && pd[1] != (CUdeviceptr)pout[1].dev_ptr)) {
+                            ok_aw = false;
+                        }
+                        /* ffi_plan_cg_build_reuse_dsts */
+                        RtSlot rs[2];
+                        memset(rs, 0, sizeof(rs));
+                        rs[0].is_cuda = true; rs[0].is_external = true; rs[0].dev_ptr = (CUdeviceptr)aw_targets[t]; rs[0].nbytes = 16u;
+                        rs[1].is_cuda = true; rs[1].is_external = true; rs[1].dev_ptr = (CUdeviceptr)(out_base + 512u); rs[1].nbytes = 16u;
+                        RtSlot *rp[2] = { &rs[0], &rs[1] };
+                        CUdeviceptr rpatch[2] = { 1u, 1u }, rcopy[2] = { 0u, 0u };
+                        g_st_w32b_ptr_attr_calls = 0u;
+                        ffi_plan_cg_build_reuse_dsts(crst, aw_pl, NULL, 0, rp, rpatch, rcopy);
+                        if (rpatch[0] != 0u || rcopy[0] != rs[0].dev_ptr ||
+                            (nc == 1 && g_st_w32b_ptr_attr_calls != 0u) ||
+                            (nc == 2 && (rpatch[1] != rs[1].dev_ptr || rcopy[1] != rs[1].dev_ptr))) {
+                            ok_aw = false;
+                        }
+                    }
+                    /* Disjoint output must NOT match dlp_any_ref_overlaps_range and MUST patch in both paths. */
+                    if (dlp_any_ref_overlaps_range(crst, aw_pl, out_base + 256u, 16u)) ok_aw = false;
+                    RtDlPtrArg pdj[2] = {
+                        { out_base + 256u, 4, (int32_t)DT_F32, 0u },
+                        { out_base + 512u, 4, (int32_t)DT_F32, 0u }
+                    };
+                    size_t pnb[2] = { 16u, 16u };
+                    const CUdeviceptr *pd = dlp_cg_patch_dsts(crst, aw_pl, 0, NULL, nc, pdj, pnb);
+                    if (!pd || pd[0] != (CUdeviceptr)pdj[0].dev_ptr ||
+                        (nc == 2 && pd[1] != (CUdeviceptr)pdj[1].dev_ptr)) {
+                        ok_aw = false;
+                    }
+                    RtSlot rs[2];
+                    memset(rs, 0, sizeof(rs));
+                    rs[0].is_cuda = true; rs[0].is_external = true; rs[0].dev_ptr = (CUdeviceptr)(out_base + 256u); rs[0].nbytes = 16u;
+                    rs[1].is_cuda = true; rs[1].is_external = true; rs[1].dev_ptr = (CUdeviceptr)(out_base + 512u); rs[1].nbytes = 16u;
+                    RtSlot *rp[2] = { &rs[0], &rs[1] };
+                    CUdeviceptr rpatch[2] = { 0u, 0u }, rcopy[2] = { 0u, 0u };
+                    ffi_plan_cg_build_reuse_dsts(crst, aw_pl, NULL, 0, rp, rpatch, rcopy);
+                    if (rpatch[0] != rs[0].dev_ptr || (nc == 2 && rpatch[1] != rs[1].dev_ptr)) ok_aw = false;
+
+                    aw_pl->cg_patch = saved_cgp;
+                    aw_pl->cg_n_in = saved_cg_in;
+                    aw_pl->cg_n_out = saved_cg_out;
+                }
+                ffi_unlock();
+
+                snprintf(fcmd, sizeof(fcmd), "V1 12 PLAN_FREE %llu", pid);
+                (void)alien_ml_ffi_rpc(cst, fcmd, strlen(fcmd), resp, sizeof(resp) - 1u, &rn);
+            }
+            crst->cu.cuLaunchKernel = g_st_w32b_orig_launch_kernel;
+            g_st_w32b_orig_launch_kernel = NULL;
+            for (int t = 0; t < 4; ++t) if (pgmv[t]) (void)alien_ml_ffi_free(cst, pgmv[t]);
+            if (st_h) (void)alien_ml_ffi_free(cst, (uint64_t)st_h);
+            st_check(ok_aw,
+                     "w32b dlpack eager cuda: POP_ADAMW_MULTI p/g/m/v/state_ref aliases blocked across eager, dlp_cg_patch_dsts, and ffi_plan_cg_build_reuse_dsts (n_cand=1 & 2)");
+        }
+
+        /* 5. Public eager POP_KERNEL_LAUNCH REF_HANDLE arg overlap (r: and w:, n_cand=1 & n_cand=2). */
+        {
+            static const char W32B_MOCK_PTX[] =
+                ".version 7.0\n.target sm_80\n.address_size 64\n"
+                ".visible .entry w32b_ref_k(.param .u64 p0, .param .s64 n0) { ret; }\n";
+            int32_t kid = 0;
+            uint64_t kh = 0u;
+            bool ok_kl = (alien_ml_dlpack_load_ptx(cst, "w32b_ref_k", 32, 1, 1, 0,
+                                                   W32B_MOCK_PTX, sizeof(W32B_MOCK_PTX) - 1u, &kid) == RT_FFI_OK &&
+                          kid > 0 &&
+                          alien_ml_dlpack_wrap_cuda(cst, (int32_t)DT_F32, in_base + 2048u, 4, &kh) == RT_FFI_OK &&
+                          kh != 0u);
+            for (int nc = 1; ok_kl && nc <= 2; ++nc) {
+                char pcmd[512];
+                if (nc == 1) {
+                    snprintf(pcmd, sizeof(pcmd),
+                             "V1 13 PLAN_CREATE_INLINE INPUTS 0;OUTPUTS 1 0;NOPS 2;"
+                             "ALLOC f32 4;KERNEL_LAUNCH %d 1 1 1 32 1 1 0 1 r:f32:h:%" PRIu64,
+                             (int)kid, kh);
+                } else {
+                    snprintf(pcmd, sizeof(pcmd),
+                             "V1 13 PLAN_CREATE_INLINE INPUTS 0;OUTPUTS 2 0 1;NOPS 3;"
+                             "ALLOC f32 4;ALLOC f32 4;KERNEL_LAUNCH %d 1 1 1 32 1 1 0 1 w:f32:h:%" PRIu64,
+                             (int)kid, kh);
+                }
+                unsigned long long pid = 0ULL;
+                int32_t crc = alien_ml_ffi_rpc(cst, pcmd, strlen(pcmd), resp, sizeof(resp) - 1u, &rn);
+                resp[rn] = '\0';
+                if (crc != RT_FFI_OK || sscanf(resp, "OK 13 %llu", &pid) != 1 || pid == 0ULL) {
+                    ok_kl = false;
+                    break;
+                }
+                RtDlPtrArg kout[2] = {
+                    { in_base + 2048u,  4, (int32_t)DT_F32, 0u }, /* aliases KERNEL_LAUNCH REF_HANDLE -> staged */
+                    { out_base + 2048u, 4, (int32_t)DT_F32, 0u }  /* disjoint -> direct */
+                };
+                g_st_w32b_dtod_calls = 0u;
+                int32_t rk = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid, cstream, 0, NULL, nc, kout,
+                                                           RT_DLPACK_RUN_NO_CGRAPH);
+                if (rk != RT_FFI_OK || g_st_w32b_dtod_calls != 1u ||
+                    !st_w32b_dtod_saw_dst(kout[0].dev_ptr) ||
+                    (nc == 2 && st_w32b_dtod_saw_dst(kout[1].dev_ptr))) {
+                    ok_kl = false;
+                }
+                kout[0].dev_ptr = out_base + 1536u;
+                g_st_w32b_dtod_calls = 0u;
+                int32_t rkd = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid, cstream, 0, NULL, nc, kout,
+                                                            RT_DLPACK_RUN_NO_CGRAPH);
+                if (rkd != RT_FFI_OK || g_st_w32b_dtod_calls != 0u) ok_kl = false;
+                snprintf(fcmd, sizeof(fcmd), "V1 14 PLAN_FREE %llu", pid);
+                (void)alien_ml_ffi_rpc(cst, fcmd, strlen(fcmd), resp, sizeof(resp) - 1u, &rn);
+            }
+            if (kh) (void)alien_ml_ffi_free(cst, kh);
+            st_check(ok_kl,
+                     "w32b dlpack eager cuda: POP_KERNEL_LAUNCH REF_HANDLE args (r:/w:) stage aliased output (n_cand=1 & n_cand=2)");
+        }
+
+        /* 6. Sparse fast paths: 4096 inputs + 1 non-direct output (n_cand=0) and 4096 inputs + 1 direct output (n_cand=1). */
+        {
+            for (int32_t i = 0; i < N_MAX; ++i) {
+                in_args[i] = (RtDlPtrArg){ in_base + (uint64_t)i * 256u, 1, (int32_t)DT_F32, 0u };
+            }
+            /* 6a. 4096 inputs + 1 non-direct output (EW_UNARY silu p:0). */
+            const char *nd_cmd = "V1 15 PLAN_CREATE_INLINE INPUTS 4096;OUTPUTS 1 0;NOPS 1;EW_UNARY silu p:0";
+            unsigned long long pid_nd = 0ULL;
+            int32_t crc_nd = alien_ml_ffi_rpc(cst, nd_cmd, strlen(nd_cmd), resp, sizeof(resp) - 1u, &rn);
+            resp[rn] = '\0';
+            bool ok_sp_nd = (crc_nd == RT_FFI_OK && sscanf(resp, "OK 15 %llu", &pid_nd) == 1 && pid_nd > 0ULL);
+            double nd_us = 99999.0;
+            if (ok_sp_nd) {
+                RtDlPtrArg sout = { out_base, 1, (int32_t)DT_F32, 0u };
+                int32_t rw = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid_nd, cstream, N_MAX, in_args, 1, &sout,
+                                                           RT_DLPACK_RUN_NO_CGRAPH);
+                struct timespec t0, t1;
+                g_st_w32b_dtod_calls = 0u;
+                clock_gettime(CLOCK_MONOTONIC, &t0);
+                int32_t r = RT_FFI_OK;
+                for (int it = 0; it < 10 && r == RT_FFI_OK; ++it) {
+                    r = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid_nd, cstream, N_MAX, in_args, 1, &sout,
+                                                      RT_DLPACK_RUN_NO_CGRAPH);
+                }
+                clock_gettime(CLOCK_MONOTONIC, &t1);
+                nd_us = ((double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-3) / 10.0;
+                ok_sp_nd = (rw == RT_FFI_OK && r == RT_FFI_OK && g_st_w32b_dtod_calls == 10u);
+                snprintf(fcmd, sizeof(fcmd), "V1 16 PLAN_FREE %llu", pid_nd);
+                (void)alien_ml_ffi_rpc(cst, fcmd, strlen(fcmd), resp, sizeof(resp) - 1u, &rn);
+            }
+            printf("[INFO] w32b dlpack sparse 4096+1 non-direct: %.1f us\n", nd_us);
+            st_check(ok_sp_nd, "w32b dlpack eager cuda: sparse 4096+1 non-direct output runs cleanly");
+            if (st_w32b_timing_enabled()) {
+                st_check(nd_us < 250.0, "w32b dlpack eager cuda: sparse 4096+1 non-direct < 250 us");
+            }
+
+            /* 6b. 4096 inputs + 1 direct output (ALLOC f32 1): disjoint fast path + overlapping input + overlapping REF_HANDLE. */
+            uint64_t sp_rh = 0u;
+            bool ok_sp_d = (alien_ml_dlpack_wrap_cuda(cst, (int32_t)DT_F32, out_base + 4096u, 1, &sp_rh) == RT_FFI_OK &&
+                            sp_rh != 0u);
+            double d_us = 99999.0;
+            if (ok_sp_d) {
+                char d_cmd[256];
+                snprintf(d_cmd, sizeof(d_cmd),
+                         "V1 17 PLAN_CREATE_INLINE INPUTS 4096;OUTPUTS 1 0;NOPS 2;ALLOC f32 1;EW_UNARY silu h:%" PRIu64,
+                         sp_rh);
+                unsigned long long pid_d = 0ULL;
+                int32_t crc_d = alien_ml_ffi_rpc(cst, d_cmd, strlen(d_cmd), resp, sizeof(resp) - 1u, &rn);
+                resp[rn] = '\0';
+                ok_sp_d = (crc_d == RT_FFI_OK && sscanf(resp, "OK 17 %llu", &pid_d) == 1 && pid_d > 0ULL);
+                if (ok_sp_d) {
+                    RtDlPtrArg sout = { out_base, 1, (int32_t)DT_F32, 0u };
+                    int32_t rw = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid_d, cstream, N_MAX, in_args, 1, &sout,
+                                                               RT_DLPACK_RUN_NO_CGRAPH);
+                    struct timespec t0, t1;
+                    g_st_w32b_dtod_calls = 0u;
+                    clock_gettime(CLOCK_MONOTONIC, &t0);
+                    int32_t r = RT_FFI_OK;
+                    for (int it = 0; it < 10 && r == RT_FFI_OK; ++it) {
+                        r = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid_d, cstream, N_MAX, in_args, 1, &sout,
+                                                          RT_DLPACK_RUN_NO_CGRAPH);
+                    }
+                    clock_gettime(CLOCK_MONOTONIC, &t1);
+                    d_us = ((double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-3) / 10.0;
+                    ok_sp_d = (rw == RT_FFI_OK && r == RT_FFI_OK && g_st_w32b_dtod_calls == 0u);
+                    /* Input overlap on last input (index 4095) must stage. */
+                    sout.dev_ptr = in_args[N_MAX - 1].dev_ptr;
+                    g_st_w32b_dtod_calls = 0u;
+                    int32_t r_in = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid_d, cstream, N_MAX, in_args, 1, &sout,
+                                                                 RT_DLPACK_RUN_NO_CGRAPH);
+                    ok_sp_d = ok_sp_d && (r_in == RT_FFI_OK && g_st_w32b_dtod_calls == 1u &&
+                                          st_w32b_dtod_saw_dst(sout.dev_ptr));
+                    /* REF_HANDLE overlap must stage. */
+                    sout.dev_ptr = out_base + 4096u;
+                    g_st_w32b_dtod_calls = 0u;
+                    int32_t r_rh = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid_d, cstream, N_MAX, in_args, 1, &sout,
+                                                                 RT_DLPACK_RUN_NO_CGRAPH);
+                    ok_sp_d = ok_sp_d && (r_rh == RT_FFI_OK && g_st_w32b_dtod_calls == 1u &&
+                                          st_w32b_dtod_saw_dst(sout.dev_ptr));
+                    snprintf(fcmd, sizeof(fcmd), "V1 18 PLAN_FREE %llu", pid_d);
+                    (void)alien_ml_ffi_rpc(cst, fcmd, strlen(fcmd), resp, sizeof(resp) - 1u, &rn);
+                }
+            }
+            if (sp_rh) (void)alien_ml_ffi_free(cst, sp_rh);
+            printf("[INFO] w32b dlpack sparse 4096+1 direct: %.1f us\n", d_us);
+            st_check(ok_sp_d,
+                     "w32b dlpack eager cuda: sparse 4096+1 direct output fast path + input/REF_HANDLE overlap staging");
+            if (st_w32b_timing_enabled()) {
+                st_check(d_us < 250.0, "w32b dlpack eager cuda: sparse 4096+1 direct < 250 us");
+            }
+        }
+
+        /* 7. Repeated REF_HANDLE deduplication & zero warm heap allocation (1 handle x 800 refs,
+         * 200 distinct handles x 3 refs, and 300 overlapping handles compacting in-place to 4). */
+        {
+            uint64_t rep_h = 0u;
+            bool ok_rep = (alien_ml_dlpack_wrap_cuda(cst, (int32_t)DT_F32, in_base + 512u, 4, &rep_h) == RT_FFI_OK &&
+                           rep_h != 0u);
+            size_t cap = 256u + 800u * 48u;
+            char *line = (char *)malloc(cap);
+            if (!line) ok_rep = false;
+            unsigned long long pid_rep = 0ULL;
+            if (ok_rep) {
+                size_t pos = (size_t)snprintf(line, cap,
+                                              "V1 19 PLAN_CREATE_INLINE INPUTS 0;OUTPUTS 2 800 801;NOPS 802");
+                for (int k = 0; k < 800; ++k) {
+                    pos += (size_t)snprintf(line + pos, cap - pos, ";EW_UNARY silu h:%" PRIu64, rep_h);
+                }
+                pos += (size_t)snprintf(line + pos, cap - pos, ";ALLOC f32 4;ALLOC f32 4");
+                int32_t crc = alien_ml_ffi_rpc(cst, line, pos, resp, sizeof(resp) - 1u, &rn);
+                resp[rn] = '\0';
+                ok_rep = (crc == RT_FFI_OK && sscanf(resp, "OK 19 %llu", &pid_rep) == 1 && pid_rep > 0ULL);
+            }
+            if (ok_rep) {
+                RtDlPtrArg rout[2] = {
+                    { in_base + 512u,   4, (int32_t)DT_F32, 0u }, /* aliases rep_h -> staged */
+                    { out_base + 1024u, 4, (int32_t)DT_F32, 0u }  /* disjoint -> direct */
+                };
+                /* Warm once, then verify 0 heap allocation via both bit-11 OOM guard and mallinfo2. */
+                int32_t r0 = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid_rep, cstream, 0, NULL, 2, rout,
+                                                           RT_DLPACK_RUN_NO_CGRAPH);
+#if ST_HAS_MALLINFO2 && !defined(RT_ANY_SAN_ACTIVE)
+                struct mallinfo2 mi_before = mallinfo2();
+#endif
+                g_st_w32b_dtod_calls = 0u;
+                atomic_store(&g_rt_scratch_oom_mask, 1u << 11);
+                int32_t r1 = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid_rep, cstream, 0, NULL, 2, rout,
+                                                           RT_DLPACK_RUN_NO_CGRAPH);
+                atomic_store(&g_rt_scratch_oom_mask, 0u);
+#if ST_HAS_MALLINFO2 && !defined(RT_ANY_SAN_ACTIVE)
+                struct mallinfo2 mi_after = mallinfo2();
+                size_t alloc_before = mi_before.uordblks + mi_before.hblkhd;
+                size_t alloc_after = mi_after.uordblks + mi_after.hblkhd;
+                if (alloc_after != alloc_before) ok_rep = false;
+#endif
+                ok_rep = ok_rep && (r0 == RT_FFI_OK && r1 == RT_FFI_OK && g_st_w32b_dtod_calls == 1u &&
+                                    st_w32b_dtod_saw_dst(rout[0].dev_ptr) && !st_w32b_dtod_saw_dst(rout[1].dev_ptr));
+                /* Direct check: 1 handle x 800 refs stays on stack_256 with out_n == 1. */
+                ffi_lock();
+                const RtCompiledPlan *pl = rt_plan_lookup(crst, (int)pid_rep);
+                if (!pl) {
+                    ok_rep = false;
+                } else {
+                    RtDlpInterval stack_256[256];
+                    RtDlpInterval *out_iv = NULL;
+                    size_t out_n = 0u;
+                    ok_rep = ok_rep &&
+                             dlp_collect_merged_ref_ranges_ex(crst, pl, stack_256, 256u, &out_iv, &out_n) &&
+                             out_iv == stack_256 && out_n == 1u;
+                }
+                ffi_unlock();
+                snprintf(fcmd, sizeof(fcmd), "V1 20 PLAN_FREE %llu", pid_rep);
+                (void)alien_ml_ffi_rpc(cst, fcmd, strlen(fcmd), resp, sizeof(resp) - 1u, &rn);
+            }
+            free(line);
+            if (rep_h) (void)alien_ml_ffi_free(cst, rep_h);
+
+            /* Also verify 200 distinct handles x 3 refs (600 refs) on warm public call (0 heap alloc) + stack_256. */
+            uint64_t dh[200];
+            memset(dh, 0, sizeof(dh));
+            int dwrap = 0;
+            size_t dcap = 256u + 600u * 48u;
+            char *dline = (char *)malloc(dcap);
+            bool ok_d200 = (dline != NULL);
+            for (int k = 0; ok_d200 && k < 200; ++k) {
+                uint64_t addr = in_base + (uint64_t)(199 - k) * 256u;
+                if (alien_ml_dlpack_wrap_cuda(cst, (int32_t)DT_F32, addr, 4, &dh[k]) != RT_FFI_OK || dh[k] == 0u) {
+                    ok_d200 = false;
+                    break;
+                }
+                dwrap++;
+            }
+            unsigned long long pid_d200 = 0ULL;
+            if (ok_d200) {
+                size_t pos = (size_t)snprintf(dline, dcap,
+                                              "V1 23 PLAN_CREATE_INLINE INPUTS 0;OUTPUTS 2 600 601;NOPS 602");
+                for (int k = 0; k < 600; ++k) {
+                    pos += (size_t)snprintf(dline + pos, dcap - pos, ";EW_UNARY silu h:%" PRIu64, dh[k % 200]);
+                }
+                pos += (size_t)snprintf(dline + pos, dcap - pos, ";ALLOC f32 4;ALLOC f32 4");
+                int32_t crc = alien_ml_ffi_rpc(cst, dline, pos, resp, sizeof(resp) - 1u, &rn);
+                resp[rn] = '\0';
+                ok_d200 = (crc == RT_FFI_OK && sscanf(resp, "OK 23 %llu", &pid_d200) == 1 && pid_d200 > 0ULL);
+            }
+            if (ok_d200) {
+                RtDlPtrArg dout[2] = {
+                    { in_base + (uint64_t)123u * 256u, 4, (int32_t)DT_F32, 0u }, /* aliases dh[76] -> staged */
+                    { out_base + 2048u,                4, (int32_t)DT_F32, 0u }  /* disjoint -> direct */
+                };
+                int32_t rd0 = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid_d200, cstream, 0, NULL, 2, dout,
+                                                            RT_DLPACK_RUN_NO_CGRAPH);
+#if ST_HAS_MALLINFO2 && !defined(RT_ANY_SAN_ACTIVE)
+                struct mallinfo2 mi_d0 = mallinfo2();
+#endif
+                g_st_w32b_dtod_calls = 0u;
+                atomic_store(&g_rt_scratch_oom_mask, 1u << 11);
+                int32_t rd1 = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid_d200, cstream, 0, NULL, 2, dout,
+                                                            RT_DLPACK_RUN_NO_CGRAPH);
+                atomic_store(&g_rt_scratch_oom_mask, 0u);
+#if ST_HAS_MALLINFO2 && !defined(RT_ANY_SAN_ACTIVE)
+                struct mallinfo2 mi_d1 = mallinfo2();
+                if ((mi_d1.uordblks + mi_d1.hblkhd) != (mi_d0.uordblks + mi_d0.hblkhd)) ok_d200 = false;
+#endif
+                ok_d200 = ok_d200 && (rd0 == RT_FFI_OK && rd1 == RT_FFI_OK && g_st_w32b_dtod_calls == 1u &&
+                                      st_w32b_dtod_saw_dst(dout[0].dev_ptr) && !st_w32b_dtod_saw_dst(dout[1].dev_ptr));
+                ffi_lock();
+                const RtCompiledPlan *pl = rt_plan_lookup(crst, (int)pid_d200);
+                if (!pl) {
+                    ok_d200 = false;
+                } else {
+                    RtDlpInterval stack_256[256];
+                    RtDlpInterval *out_iv = NULL;
+                    size_t out_n = 0u;
+                    ok_d200 = ok_d200 &&
+                              dlp_collect_merged_ref_ranges_ex(crst, pl, stack_256, 256u, &out_iv, &out_n) &&
+                              out_iv == stack_256 && out_n == 200u;
+                    if (out_iv && out_iv != stack_256) free(out_iv);
+                }
+                ffi_unlock();
+                snprintf(fcmd, sizeof(fcmd), "V1 24 PLAN_FREE %llu", pid_d200);
+                (void)alien_ml_ffi_rpc(cst, fcmd, strlen(fcmd), resp, sizeof(resp) - 1u, &rn);
+            }
+            for (int k = 0; k < dwrap; ++k) (void)alien_ml_ffi_free(cst, dh[k]);
+            free(dline);
+
+            /* Also verify 300 distinct handles overlapping into 4 regions compact in place on stack_256 (0 heap alloc). */
+            uint64_t ch[300];
+            memset(ch, 0, sizeof(ch));
+            int cwrap = 0;
+            size_t ccap = 256u + 600u * 48u;
+            char *cline = (char *)malloc(ccap);
+            bool ok_comp = (cline != NULL);
+            for (int k = 0; ok_comp && k < 300; ++k) {
+                /* 4 disjoint 256B regions, 75 overlapping 4-float slices each -> merges to 4 intervals. */
+                uint64_t region = (uint64_t)(k % 4) * 1024u;
+                uint64_t off = (uint64_t)((k / 4) % 4) * 4u;
+                if (alien_ml_dlpack_wrap_cuda(cst, (int32_t)DT_F32, in_base + region + off, 4, &ch[k]) != RT_FFI_OK ||
+                    ch[k] == 0u) {
+                    ok_comp = false;
+                    break;
+                }
+                cwrap++;
+            }
+            unsigned long long pid_c = 0ULL;
+            if (ok_comp) {
+                size_t pos = (size_t)snprintf(cline, ccap,
+                                              "V1 21 PLAN_CREATE_INLINE INPUTS 0;OUTPUTS 2 600 601;NOPS 602");
+                for (int k = 0; k < 600; ++k) {
+                    pos += (size_t)snprintf(cline + pos, ccap - pos, ";EW_UNARY silu h:%" PRIu64, ch[k % 300]);
+                }
+                pos += (size_t)snprintf(cline + pos, ccap - pos, ";ALLOC f32 4;ALLOC f32 4");
+                int32_t crc = alien_ml_ffi_rpc(cst, cline, pos, resp, sizeof(resp) - 1u, &rn);
+                resp[rn] = '\0';
+                ok_comp = (crc == RT_FFI_OK && sscanf(resp, "OK 21 %llu", &pid_c) == 1 && pid_c > 0ULL);
+            }
+            if (ok_comp) {
+                ffi_lock();
+                const RtCompiledPlan *pl = rt_plan_lookup(crst, (int)pid_c);
+                if (!pl) {
+                    ok_comp = false;
+                } else {
+                    RtDlpInterval stack_256[256];
+                    RtDlpInterval *out_iv = NULL;
+                    size_t out_n = 0u;
+                    atomic_store(&g_rt_scratch_oom_mask, 1u << 11);
+                    bool cr = dlp_collect_merged_ref_ranges_ex(crst, pl, stack_256, 256u, &out_iv, &out_n);
+                    atomic_store(&g_rt_scratch_oom_mask, 0u);
+                    ok_comp = cr && out_iv == stack_256 && out_n == 4u;
+                    if (out_iv && out_iv != stack_256) free(out_iv);
+                }
+                ffi_unlock();
+                snprintf(fcmd, sizeof(fcmd), "V1 22 PLAN_FREE %llu", pid_c);
+                (void)alien_ml_ffi_rpc(cst, fcmd, strlen(fcmd), resp, sizeof(resp) - 1u, &rn);
+            }
+            for (int k = 0; k < cwrap; ++k) (void)alien_ml_ffi_free(cst, ch[k]);
+            free(cline);
+            st_check(ok_rep && ok_d200 && ok_comp,
+                     "w32b dlpack eager cuda: repeated REF_HANDLEs (1x800, 200x3) & 300 overlapping handles compact inline with 0 heap alloc");
+        }
+
+        /* 8. Unlimited O(1) per-slot REF_HANDLE dedup: 4,097 disjoint handles + 4,096 repeats of
+         * handle #4,097 (8,193 total refs) -> 0 B warm heap alloc even with bit-11 OOM armed,
+         * plus dlp_cg_patch_dsts REF_HANDLE overlap check (n_cand=1 & n_cand=2) and 2nd heap-growth
+         * OOM + 8,193-disjoint-handle eager OOM fail-closed checks (0 leaks). */
+        {
+            enum { N_BIG_DISJ = 8193, N_LATE_DISJ = 4097 };
+            void *ref_arena = NULL;
+            int paref = posix_memalign(&ref_arena, 256u, (size_t)N_BIG_DISJ * 256u);
+            uint64_t *bh = (uint64_t *)calloc((size_t)N_BIG_DISJ, sizeof(*bh));
+            bool ok_m2 = (paref == 0 && ref_arena != NULL && bh != NULL);
+            int bwrap = 0;
+            if (ok_m2) {
+                memset(ref_arena, 0, (size_t)N_BIG_DISJ * 256u);
+                uint64_t rbase = (uint64_t)(uintptr_t)ref_arena;
+                for (int k = 0; k < N_BIG_DISJ; ++k) {
+                    /* Descending addresses to exercise unsorted input as well. */
+                    uint64_t addr = rbase + (uint64_t)(N_BIG_DISJ - 1 - k) * 256u;
+                    if (alien_ml_dlpack_wrap_cuda(cst, (int32_t)DT_F32, addr, 4, &bh[k]) != RT_FFI_OK || bh[k] == 0u) {
+                        ok_m2 = false;
+                        break;
+                    }
+                    bwrap++;
+                }
+
+                /* 8a. 4,097 disjoint handles + 4,096 repeats of bh[4096] (8,193 total refs). */
+                size_t lcap = 512u + 4100u * 72u;
+                char *lline = (char *)malloc(lcap);
+                if (!lline) ok_m2 = false;
+                unsigned long long pid_m2 = 0ULL;
+                if (ok_m2) {
+                    /* 2048 EW_BINARY (h[0..4095]) + 2048 EW_BINARY (h[4096], h[4096]) + 1 EW_UNARY (h[4096])
+                     * = 4096 + 4096 + 1 = 8193 total refs (4097 disjoint + 4096 repeats of h[4096]). */
+                    size_t pos = (size_t)snprintf(lline, lcap,
+                                                  "V1 43 PLAN_CREATE_INLINE INPUTS 0;OUTPUTS 2 4097 4098;NOPS 4099");
+                    for (int k = 0; k < 2048; ++k) {
+                        pos += (size_t)snprintf(lline + pos, lcap - pos,
+                                                ";EW_BINARY add h:%" PRIu64 " h:%" PRIu64,
+                                                bh[2 * k], bh[2 * k + 1]);
+                    }
+                    for (int k = 0; k < 2048; ++k) {
+                        pos += (size_t)snprintf(lline + pos, lcap - pos,
+                                                ";EW_BINARY add h:%" PRIu64 " h:%" PRIu64,
+                                                bh[N_LATE_DISJ - 1], bh[N_LATE_DISJ - 1]);
+                    }
+                    pos += (size_t)snprintf(lline + pos, lcap - pos,
+                                            ";EW_UNARY silu h:%" PRIu64 ";ALLOC f32 4;ALLOC f32 4",
+                                            bh[N_LATE_DISJ - 1]);
+                    int32_t crc = alien_ml_ffi_rpc(cst, lline, pos, resp, sizeof(resp) - 1u, &rn);
+                    resp[rn] = '\0';
+                    ok_m2 = (crc == RT_FFI_OK && sscanf(resp, "OK 43 %llu", &pid_m2) == 1 && pid_m2 > 0ULL);
+                }
+                size_t warm_delta_bytes = 999999u;
+                if (ok_m2) {
+                    uint64_t addr_last = rbase + (uint64_t)(N_BIG_DISJ - 1 - (N_LATE_DISJ - 1)) * 256u;
+                    uint64_t addr_first = rbase + (uint64_t)(N_BIG_DISJ - 1) * 256u;
+                    RtDlPtrArg m2out[2] = {
+                        { addr_last,        4, (int32_t)DT_F32, 0u }, /* aliases bh[4096] -> staged */
+                        { out_base + 1024u, 4, (int32_t)DT_F32, 0u }  /* disjoint -> direct */
+                    };
+                    int32_t rw0 = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid_m2, cstream, 0, NULL, 2, m2out,
+                                                                RT_DLPACK_RUN_NO_CGRAPH);
+#if ST_HAS_MALLINFO2 && !defined(RT_ANY_SAN_ACTIVE)
+                    struct mallinfo2 mi0 = mallinfo2();
+#endif
+                    g_st_w32b_dtod_calls = 0u;
+                    atomic_store(&g_rt_scratch_oom_mask, 1u << 11);
+                    int32_t rw1 = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid_m2, cstream, 0, NULL, 2, m2out,
+                                                                RT_DLPACK_RUN_NO_CGRAPH);
+                    atomic_store(&g_rt_scratch_oom_mask, 0u);
+#if ST_HAS_MALLINFO2 && !defined(RT_ANY_SAN_ACTIVE)
+                    struct mallinfo2 mi1 = mallinfo2();
+                    size_t b0 = mi0.uordblks + mi0.hblkhd;
+                    size_t b1 = mi1.uordblks + mi1.hblkhd;
+                    warm_delta_bytes = (b1 >= b0) ? (b1 - b0) : (b0 - b1);
+                    if (warm_delta_bytes != 0u) ok_m2 = false;
+#else
+                    warm_delta_bytes = 0u;
+#endif
+                    ok_m2 = ok_m2 && (rw0 == RT_FFI_OK && rw1 == RT_FFI_OK && g_st_w32b_dtod_calls == 1u &&
+                                      st_w32b_dtod_saw_dst(addr_last) && !st_w32b_dtod_saw_dst(m2out[1].dev_ptr));
+                    /* Also verify alias against first handle bh[0] and inline collection (4,097 intervals). */
+                    m2out[0].dev_ptr = addr_first;
+                    g_st_w32b_dtod_calls = 0u;
+                    int32_t rw2 = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid_m2, cstream, 0, NULL, 2, m2out,
+                                                                RT_DLPACK_RUN_NO_CGRAPH);
+                    ok_m2 = ok_m2 && (rw2 == RT_FFI_OK && g_st_w32b_dtod_calls == 1u &&
+                                      st_w32b_dtod_saw_dst(addr_first) && !st_w32b_dtod_saw_dst(m2out[1].dev_ptr));
+                    ffi_lock();
+                    RtCompiledPlan *m2pl = rt_plan_lookup(crst, (int)pid_m2);
+                    RtDlpackScratch *m2ds = dlp_ensure_scratch(crst);
+                    if (!m2pl || !m2ds) {
+                        ok_m2 = false;
+                    } else {
+                        RtDlpInterval *out_iv = NULL;
+                        size_t out_n = 0u;
+                        atomic_store(&g_rt_scratch_oom_mask, 1u << 11);
+                        bool col_ok = dlp_collect_merged_ref_ranges(crst, m2pl, m2ds, &out_iv, &out_n);
+                        atomic_store(&g_rt_scratch_oom_mask, 0u);
+                        if (!col_ok || out_iv != m2ds->ov_intervals || out_n != (size_t)N_LATE_DISJ) ok_m2 = false;
+                        /* Also test dlp_cg_patch_dsts against regular h: REF_HANDLE (n_cand == 1 and n_cand == 2). */
+                        RtCgPatch *saved_cgp = m2pl->cg_patch;
+                        int saved_in = m2pl->cg_n_in, saved_out = m2pl->cg_n_out;
+                        RtCgPatch tmp_cgp;
+                        bool ok2[2] = { true, true };
+                        memset(&tmp_cgp, 0, sizeof(tmp_cgp));
+                        tmp_cgp.api.ptr_attr = st_w32b_cgp_ptr_attr;
+                        tmp_cgp.nbuf = 2;
+                        tmp_cgp.ok = ok2;
+                        m2pl->cg_patch = &tmp_cgp;
+                        m2pl->cg_n_in = 0;
+                        m2pl->cg_n_out = 2;
+                        g_st_w32b_ptr_attr_base = 0u;
+                        g_st_w32b_ptr_attr_size = SIZE_MAX;
+                        size_t nb2[2] = { 16u, 16u };
+                        RtDlPtrArg cg1[1] = { { addr_last, 4, (int32_t)DT_F32, 0u } };
+                        g_st_w32b_ptr_attr_calls = 0u;
+                        const CUdeviceptr *cd1 = dlp_cg_patch_dsts(crst, m2pl, 0, NULL, 1, cg1, nb2);
+                        if (!cd1 || cd1[0] != 0u || g_st_w32b_ptr_attr_calls != 0u) ok_m2 = false;
+                        RtDlPtrArg cg2[2] = {
+                            { addr_last,        4, (int32_t)DT_F32, 0u },
+                            { out_base + 1024u, 4, (int32_t)DT_F32, 0u }
+                        };
+                        const CUdeviceptr *cd2 = dlp_cg_patch_dsts(crst, m2pl, 0, NULL, 2, cg2, nb2);
+                        if (!cd2 || cd2[0] != 0u || cd2[1] != (CUdeviceptr)cg2[1].dev_ptr) ok_m2 = false;
+                        m2pl->cg_patch = saved_cgp;
+                        m2pl->cg_n_in = saved_in;
+                        m2pl->cg_n_out = saved_out;
+                    }
+                    ffi_unlock();
+                    snprintf(fcmd, sizeof(fcmd), "V1 44 PLAN_FREE %llu", pid_m2);
+                    (void)alien_ml_ffi_rpc(cst, fcmd, strlen(fcmd), resp, sizeof(resp) - 1u, &rn);
+                }
+                free(lline);
+                printf("[INFO] w32b dlpack ref dedup 4097+4096: warm_alloc_delta=%zu B\n", warm_delta_bytes);
+                st_check(ok_m2,
+                         "w32b dlpack eager cuda: 4097 disjoint + 4096 late repeats -> 0 B warm alloc (bit-11 OOM armed) + dlp_cg_patch_dsts h: ref overlap");
+
+                /* 8b. 2nd heap-to-heap growth OOM (inline_cap=16, 64 disjoint handles -> 1st malloc succeeds,
+                 * 2nd realloc hits bit-11 OOM and frees 1st heap buffer with 0 leaks) + 8,193 disjoint handles
+                 * eager fail-closed on bit-11 OOM (dtod == 2, 0 leaks) and heap-growth success when disarmed. */
+                bool ok_l5 = true;
+                /* 64-handle plan for 2nd heap-to-heap growth OOM. */
+                char *line64 = (char *)malloc(256u + 64u * 48u);
+                unsigned long long pid64 = 0ULL;
+                if (!line64) {
+                    ok_l5 = false;
+                } else {
+                    size_t pos = (size_t)snprintf(line64, 256u + 64u * 48u,
+                                                  "V1 45 PLAN_CREATE_INLINE INPUTS 0;OUTPUTS 2 64 65;NOPS 66");
+                    for (int k = 0; k < 64; ++k) {
+                        pos += (size_t)snprintf(line64 + pos, 256u + 64u * 48u - pos,
+                                                ";EW_UNARY silu h:%" PRIu64, bh[k]);
+                    }
+                    pos += (size_t)snprintf(line64 + pos, 256u + 64u * 48u - pos, ";ALLOC f32 4;ALLOC f32 4");
+                    int32_t crc64 = alien_ml_ffi_rpc(cst, line64, pos, resp, sizeof(resp) - 1u, &rn);
+                    resp[rn] = '\0';
+                    ok_l5 = (crc64 == RT_FFI_OK && sscanf(resp, "OK 45 %llu", &pid64) == 1 && pid64 > 0ULL);
+                    free(line64);
+                }
+                if (ok_l5) {
+                    ffi_lock();
+                    const RtCompiledPlan *pl64 = rt_plan_lookup(crst, (int)pid64);
+                    if (!pl64) {
+                        ok_l5 = false;
+                    } else {
+                        RtDlpInterval stack_16[16];
+                        RtDlpInterval *out_iv = (RtDlpInterval *)(uintptr_t)0x1u;
+                        size_t out_n = 777u;
+                        /* Allow 1st growth (16 -> 32 malloc), fail 2nd growth (32 -> 64 realloc). */
+                        atomic_store(&g_rt_scratch_oom11_skip, 1u);
+                        atomic_store(&g_rt_scratch_oom_mask, 1u << 11);
+                        bool r2 = dlp_collect_merged_ref_ranges_ex(crst, pl64, stack_16, 16u, &out_iv, &out_n);
+                        uint32_t rem_skip = atomic_load(&g_rt_scratch_oom11_skip);
+                        atomic_store(&g_rt_scratch_oom_mask, 0u);
+                        atomic_store(&g_rt_scratch_oom11_skip, 0u);
+                        if (r2 || out_iv != NULL || out_n != 0u || rem_skip != 0u) ok_l5 = false;
+                    }
+                    ffi_unlock();
+                    snprintf(fcmd, sizeof(fcmd), "V1 46 PLAN_FREE %llu", pid64);
+                    (void)alien_ml_ffi_rpc(cst, fcmd, strlen(fcmd), resp, sizeof(resp) - 1u, &rn);
+                }
+                /* 8,193 disjoint live handles eager fail-closed OOM + heap-growth success. */
+                size_t cap8k = 512u + 4100u * 72u;
+                char *line8k = (char *)malloc(cap8k);
+                unsigned long long pid8k = 0ULL;
+                if (!line8k) {
+                    ok_l5 = false;
+                } else {
+                    size_t pos = (size_t)snprintf(line8k, cap8k,
+                                                  "V1 47 PLAN_CREATE_INLINE INPUTS 0;OUTPUTS 2 4097 4098;NOPS 4099");
+                    for (int k = 0; k < 4096; ++k) {
+                        pos += (size_t)snprintf(line8k + pos, cap8k - pos,
+                                                ";EW_BINARY add h:%" PRIu64 " h:%" PRIu64,
+                                                bh[2 * k], bh[2 * k + 1]);
+                    }
+                    pos += (size_t)snprintf(line8k + pos, cap8k - pos,
+                                            ";EW_UNARY silu h:%" PRIu64 ";ALLOC f32 4;ALLOC f32 4",
+                                            bh[N_BIG_DISJ - 1]);
+                    int32_t crc8k = alien_ml_ffi_rpc(cst, line8k, pos, resp, sizeof(resp) - 1u, &rn);
+                    resp[rn] = '\0';
+                    ok_l5 = ok_l5 && (crc8k == RT_FFI_OK && sscanf(resp, "OK 47 %llu", &pid8k) == 1 && pid8k > 0ULL);
+                    free(line8k);
+                }
+                if (ok_l5) {
+                    /* Bit-11 OOM on 8,193rd disjoint ref -> eager fails closed, staging BOTH disjoint outputs (dtod==2). */
+                    RtDlPtrArg o8k[2] = {
+                        { out_base + 512u,  4, (int32_t)DT_F32, 0u },
+                        { out_base + 1024u, 4, (int32_t)DT_F32, 0u }
+                    };
+                    g_st_w32b_dtod_calls = 0u;
+                    atomic_store(&g_rt_scratch_oom_mask, 1u << 11);
+                    int32_t r_oom = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid8k, cstream, 0, NULL, 2, o8k,
+                                                                  RT_DLPACK_RUN_NO_CGRAPH);
+                    atomic_store(&g_rt_scratch_oom_mask, 0u);
+                    if (r_oom != RT_FFI_OK || g_st_w32b_dtod_calls != 2u ||
+                        !st_w32b_dtod_saw_dst(o8k[0].dev_ptr) || !st_w32b_dtod_saw_dst(o8k[1].dev_ptr)) {
+                        ok_l5 = false;
+                    }
+                    /* Without OOM: grows to 16,384, catches alias against bh[8192] (dtod==1), frees heap buffer cleanly. */
+                    o8k[0].dev_ptr = rbase; /* bh[8192] lives at rbase + 0 */
+                    g_st_w32b_dtod_calls = 0u;
+                    int32_t r_ok = alien_ml_dlpack_plan_run_ptrs(cst, (int64_t)pid8k, cstream, 0, NULL, 2, o8k,
+                                                                 RT_DLPACK_RUN_NO_CGRAPH);
+                    if (r_ok != RT_FFI_OK || g_st_w32b_dtod_calls != 1u ||
+                        !st_w32b_dtod_saw_dst(rbase) || st_w32b_dtod_saw_dst(o8k[1].dev_ptr)) {
+                        ok_l5 = false;
+                    }
+                    snprintf(fcmd, sizeof(fcmd), "V1 48 PLAN_FREE %llu", pid8k);
+                    (void)alien_ml_ffi_rpc(cst, fcmd, strlen(fcmd), resp, sizeof(resp) - 1u, &rn);
+                }
+                st_check(ok_l5,
+                         "w32b dlpack eager cuda: 2nd heap-growth OOM (inline_cap=16, 64 refs) + 8193-ref eager OOM fail-closed (0 leaks)");
+            } else {
+                st_check(false, "w32b dlpack eager cuda: alloc 8193-ref arena and handle array");
+            }
+            for (int k = 0; k < bwrap; ++k) (void)alien_ml_ffi_free(cst, bh[k]);
+            free(bh);
+            free(ref_arena);
+        }
+    }
+    free(out_args);
+    free(in_args);
+    free(out_arena);
+    free(in_arena);
+    crst->cu.cuMemcpyDtoDAsync_v2 = g_st_w32b_orig_dtod_async;
+    g_st_w32b_orig_dtod_async = NULL;
+    st_check(alien_ml_ffi_destroy(cst) == RT_FFI_OK, "w32b dlpack eager cuda: destroy mock CUDA session cleanly");
+}
+
+/* White-box equivalence + scaling test for O(n log n) DLPack overlap sweep vs O((ni+no)*no) oracle. */
+static void st_w32b_dlpack_overlap_bigo(void) {
+    uint64_t rng = 0x9e3779b97f4a7c15ULL;
+    bool equiv_ok = true;
+    enum { MAX_SMALL = 64 };
+    uint64_t in_a[MAX_SMALL], out_a[MAX_SMALL];
+    size_t in_n[MAX_SMALL], out_n[MAX_SMALL];
+    RtDlpInterval iv[2 * MAX_SMALL];
+    bool got[MAX_SMALL], ref[MAX_SMALL];
+
+    /* Directed edge cases: overlapping inputs allowed, adjacent allowed, 1-byte overlap rejected,
+     * identical lo input+output rejected, contained interval rejected, zero-length/NULL ignored. */
+    for (int tc = 0; tc < 256 && equiv_ok; ++tc) {
+        int32_t ni = (tc == 0) ? 4 : (int32_t)(st_w32b_xorshift64(&rng) % (MAX_SMALL + 1));
+        int32_t no = (tc == 0) ? 5 : (int32_t)(st_w32b_xorshift64(&rng) % (MAX_SMALL + 1));
+        if (tc == 0) {
+            /* Inputs [100,200) and [120,180) overlap each other; output 0=[200,300) adjacent (ok),
+             * output 1=[299,350) 1-byte overlap with out 0 (both rejected), output 2=[400,500) ok,
+             * output 3=[100,101) identical lo with input 0 (rejected), output 4=[400,400) zero-len. */
+            in_a[0] = 100u; in_n[0] = 100u;
+            in_a[1] = 120u; in_n[1] = 60u;
+            in_a[2] = 0u;   in_n[2] = 64u;
+            in_a[3] = 400u; in_n[3] = 0u;
+            out_a[0] = 200u; out_n[0] = 100u;
+            out_a[1] = 299u; out_n[1] = 51u;
+            out_a[2] = 400u; out_n[2] = 100u;
+            out_a[3] = 100u; out_n[3] = 1u;
+            out_a[4] = 400u; out_n[4] = 0u;
+        } else {
+            uint64_t dom = (tc & 1) ? 256u : 4096u;
+            for (int32_t i = 0; i < ni; ++i) {
+                uint64_t r = st_w32b_xorshift64(&rng);
+                in_a[i] = (r % 16u == 0u) ? 0u : (1024u + (r % dom));
+                in_n[i] = (r % 11u == 0u) ? 0u : (size_t)(1u + ((r >> 16) % 64u));
+            }
+            for (int32_t j = 0; j < no; ++j) {
+                uint64_t r = st_w32b_xorshift64(&rng);
+                out_a[j] = (r % 16u == 0u) ? 0u : (1024u + (r % dom));
+                out_n[j] = (r % 11u == 0u) ? 0u : (size_t)(1u + ((r >> 16) % 64u));
+            }
+        }
+        size_t n_iv = 0u;
+        for (int32_t i = 0; i < ni; ++i) {
+            if (in_a[i] != 0u && in_n[i] > 0u)
+                iv[n_iv++] = (RtDlpInterval){ in_a[i], dlp_interval_last(in_a[i], in_n[i]), -1 };
+        }
+        for (int32_t j = 0; j < no; ++j) {
+            if (out_a[j] != 0u && out_n[j] > 0u)
+                iv[n_iv++] = (RtDlpInterval){ out_a[j], dlp_interval_last(out_a[j], out_n[j]), j };
+        }
+        dlp_mark_overlapping_outputs(iv, n_iv, got, no);
+        for (int32_t j = 0; j < no; ++j) {
+            bool ov = false;
+            if (out_a[j] != 0u && out_n[j] > 0u) {
+                for (int32_t i = 0; !ov && i < ni; ++i)
+                    ov = dlp_ranges_overlap(out_a[j], out_n[j], in_a[i], in_n[i]);
+                for (int32_t k = 0; !ov && k < no; ++k)
+                    ov = (k != j) && dlp_ranges_overlap(out_a[j], out_n[j], out_a[k], out_n[k]);
+            }
+            ref[j] = ov;
+            if (got[j] != ref[j]) equiv_ok = false;
+        }
+        if (tc == 0) {
+            st_check(got[0] == true && got[1] == true && got[2] == false && got[3] == true && got[4] == false,
+                     "w32b dlpack bigo: directed edge cases (overlapping inputs, adjacent, 1-byte overlap, identical lo, zero-len)");
+        }
+    }
+    st_check(equiv_ok, "w32b dlpack bigo: 256 randomized cases 100% bit-exact vs O((ni+no)*no) oracle");
+
+    /* Scale test: 4,096 disjoint inputs + 4,096 disjoint outputs (8,192 intervals). */
+    enum { N_SCALE = 4096 };
+    RtDlpInterval *big_iv = (RtDlpInterval *)malloc(2u * N_SCALE * sizeof(*big_iv));
+    bool *big_hit = (bool *)malloc(N_SCALE * sizeof(*big_hit));
+    st_check(big_iv != NULL && big_hit != NULL, "w32b dlpack bigo: alloc 4096+4096 scale buffers");
+    if (big_iv && big_hit) {
+        for (int32_t i = 0; i < N_SCALE; ++i) {
+            uint64_t ib = (UINT64_C(1) << 33) + (uint64_t)(N_SCALE - 1 - i) * 4096u;
+            uint64_t ob = (UINT64_C(1) << 34) + (uint64_t)(N_SCALE - 1 - i) * 4096u;
+            big_iv[i] = (RtDlpInterval){ ib, dlp_interval_last(ib, 4096u), -1 };
+            big_iv[N_SCALE + i] = (RtDlpInterval){ ob, dlp_interval_last(ob, 4096u), i };
+        }
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        dlp_mark_overlapping_outputs(big_iv, 2u * N_SCALE, big_hit, N_SCALE);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+        int any_hit = 0;
+        for (int32_t j = 0; j < N_SCALE; ++j) any_hit += big_hit[j] ? 1 : 0;
+        /* Inject a single 1-byte overlap on output 4095 against input 0 and verify exact detection. */
+        for (int32_t i = 0; i < N_SCALE; ++i) {
+            uint64_t ib = (UINT64_C(1) << 33) + (uint64_t)i * 4096u;
+            uint64_t ob = (i == N_SCALE - 1) ? (ib - (uint64_t)i * 4096u + 4095u)
+                                             : ((UINT64_C(1) << 34) + (uint64_t)i * 4096u);
+            big_iv[i] = (RtDlpInterval){ ib, dlp_interval_last(ib, 4096u), -1 };
+            big_iv[N_SCALE + i] = (RtDlpInterval){ ob, dlp_interval_last(ob, 4096u), i };
+        }
+        dlp_mark_overlapping_outputs(big_iv, 2u * N_SCALE, big_hit, N_SCALE);
+        int hit_cnt = 0;
+        for (int32_t j = 0; j < N_SCALE; ++j) hit_cnt += big_hit[j] ? 1 : 0;
+        printf("[INFO] w32b dlpack bigo: 4096 in + 4096 out sweep elapsed=%.3f ms\n", ms);
+        st_check(any_hit == 0 && hit_cnt == 1 && big_hit[N_SCALE - 1],
+                 "w32b dlpack bigo: 4096 in + 4096 out exact disjoint & single-byte overlap detection");
+    }
+    free(big_iv);
+    free(big_hit);
+
+    /* Merge + binary-search overlap equivalence (incl. UINT64_MAX boundary & 256 randomized cases). */
+    {
+        RtDlpInterval edge_iv[5] = {
+            { 100u, 199u, -1 },
+            { 200u, 299u, -1 },                 /* adjacent non-overlapping */
+            { 150u, 180u, -1 },                 /* contained inside [100, 199] */
+            { UINT64_MAX - 10u, UINT64_MAX - 2u, -1 },
+            { UINT64_MAX - 2u, UINT64_MAX, -1 } /* overlaps at UINT64_MAX-2, ends at UINT64_MAX */
+        };
+        dlp_sort_intervals(edge_iv, 5u);
+        size_t em = dlp_merge_sorted_intervals(edge_iv, 5u);
+        bool edge_ok = (em == 3u &&
+                        edge_iv[0].lo == 100u && edge_iv[0].last == 199u &&
+                        edge_iv[1].lo == 200u && edge_iv[1].last == 299u &&
+                        edge_iv[2].lo == UINT64_MAX - 10u && edge_iv[2].last == UINT64_MAX &&
+                        !dlp_ranges_bsearch_overlap(edge_iv, em, 1u, 99u) &&
+                        dlp_ranges_bsearch_overlap(edge_iv, em, 99u, 100u) &&
+                        dlp_ranges_bsearch_overlap(edge_iv, em, 199u, 200u) &&
+                        !dlp_ranges_bsearch_overlap(edge_iv, em, 300u, UINT64_MAX - 11u) &&
+                        dlp_ranges_bsearch_overlap(edge_iv, em, UINT64_MAX, UINT64_MAX) &&
+                        !dlp_ranges_bsearch_overlap(edge_iv, 0u, 100u, 200u));
+        bool rand_ok = true;
+        for (int tc = 0; tc < 256 && rand_ok; ++tc) {
+            size_t n = (size_t)(st_w32b_xorshift64(&rng) % (MAX_SMALL + 1));
+            for (size_t i = 0u; i < n; ++i) {
+                uint64_t r = st_w32b_xorshift64(&rng);
+                in_a[i] = 1024u + (r % 512u);
+                in_n[i] = (size_t)(1u + ((r >> 16) % 64u));
+                iv[i] = (RtDlpInterval){ in_a[i], dlp_interval_last(in_a[i], in_n[i]), -1 };
+            }
+            dlp_sort_intervals(iv, n);
+            size_t m = dlp_merge_sorted_intervals(iv, n);
+            for (size_t q = 0u; q < 32u && rand_ok; ++q) {
+                uint64_t r = st_w32b_xorshift64(&rng);
+                uint64_t qa = 1000u + (r % 600u);
+                size_t qn = (size_t)(1u + ((r >> 16) % 80u));
+                bool g = dlp_ranges_bsearch_overlap(iv, m, qa, dlp_interval_last(qa, qn));
+                bool o = false;
+                for (size_t i = 0u; !o && i < n; ++i) o = dlp_ranges_overlap(qa, qn, in_a[i], in_n[i]);
+                if (g != o) rand_ok = false;
+            }
+        }
+        st_check(edge_ok && rand_ok,
+                 "w32b dlpack bigo: dlp_merge_sorted_intervals + dlp_ranges_bsearch_overlap exact (UINT64_MAX + 256 random cases)");
+    }
+
+    /* Prearm static inputs check: 4,096 static inputs + 4,096 outputs in O((n_in + n_out) log n_out). */
+    {
+        RtDlpackScratch *ds = (RtDlpackScratch *)calloc(1, sizeof(*ds));
+        RtCompiledPlan *pl = (RtCompiledPlan *)calloc(1, sizeof(*pl));
+        RtDlPtrArg *pin = (RtDlPtrArg *)calloc(N_SCALE, sizeof(*pin));
+        RtSlot *pslots = (RtSlot *)calloc(N_SCALE, sizeof(*pslots));
+        RtDlPtrArg *pout = (RtDlPtrArg *)calloc(N_SCALE, sizeof(*pout));
+        size_t *pout_nb = (size_t *)calloc(N_SCALE, sizeof(*pout_nb));
+        st_check(ds && pl && pin && pslots && pout && pout_nb,
+                 "w32b dlpack bigo: alloc 4096-IO prearm static inputs buffers");
+        if (ds && pl && pin && pslots && pout && pout_nb) {
+            pl->cg_bind_enable = true;
+            for (int32_t j = 0; j < N_SCALE; ++j) {
+                pout[j].dev_ptr = (UINT64_C(1) << 35) + (uint64_t)(N_SCALE - 1 - j) * 4096u;
+                pout_nb[j] = 1024u;
+            }
+            for (int32_t i = 0; i < N_SCALE; ++i) {
+                pin[i].dev_ptr = (UINT64_C(1) << 34) + (uint64_t)i * 4096u;
+                pin[i].flags = RT_DLPACK_ARG_STATIC;
+                pslots[i].nbytes = 1024u;
+            }
+            /* Inject 3 aliasing static inputs, 1 cg_bind_never, 1 non-static, 1 zero-byte static. */
+            pin[7].dev_ptr = pout[100].dev_ptr;                       /* exact overlap */
+            pin[42].dev_ptr = pout[2000].dev_ptr + 1023u;             /* 1-byte tail overlap */
+            pin[4095].dev_ptr = pout[0].dev_ptr - 1023u;              /* 1-byte head overlap */
+            pl->cg_bind_never[13] = true;                             /* never bind */
+            pin[99].flags = 0u;                                       /* non-static */
+            pslots[123].nbytes = 0u;                                  /* 0-byte static (still binds) */
+            struct timespec t0, t1;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            dlp_prearm_static_inputs(ds, pl, N_SCALE, pin, pslots, N_SCALE, pout, pout_nb);
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            double pre_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+            bool pre_ok = true;
+            for (int32_t i = 0; i < N_SCALE; ++i) {
+                bool expect = (i != 7 && i != 42 && i != 4095 && i != 13 && i != 99);
+                if (pl->cg_bind_want[i] != expect) pre_ok = false;
+                if (expect && (pl->cg_last_ptr[i] != (CUdeviceptr)pin[i].dev_ptr ||
+                               pl->cg_ptr_streak[i] != RT_PLAN_BIND_STREAK)) {
+                    pre_ok = false;
+                }
+            }
+            printf("[INFO] w32b dlpack bigo: prearm_static_inputs 4096+4096 elapsed=%.3f ms\n", pre_ms);
+            st_check(pre_ok,
+                     "w32b dlpack bigo: dlp_prearm_static_inputs 4096+4096 marks aliasing/never/non-static false and disjoint true");
+            if (st_w32b_timing_enabled()) {
+                st_check(pre_ms < 5.0, "w32b dlpack bigo: dlp_prearm_static_inputs 4096+4096 < 5 ms");
+            }
+
+            /* Sparse prearm: 1 static input + 4,096 outputs (disjoint fast path + aliasing rejection). */
+            memset(pl->cg_bind_want, 0, sizeof(pl->cg_bind_want));
+            memset(pl->cg_bind_never, 0, sizeof(pl->cg_bind_never));
+            pin[0].dev_ptr = (UINT64_C(1) << 34);
+            pin[0].flags = RT_DLPACK_ARG_STATIC;
+            pslots[0].nbytes = 1024u;
+            /* Warm once, then average 10 calls. */
+            dlp_prearm_static_inputs(ds, pl, 1, pin, pslots, N_SCALE, pout, pout_nb);
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            for (int it = 0; it < 10; ++it) {
+                pl->cg_bind_want[0] = false;
+                dlp_prearm_static_inputs(ds, pl, 1, pin, pslots, N_SCALE, pout, pout_nb);
+            }
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            double sp_pre_us = ((double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-3) / 10.0;
+            bool sp_pre_ok = pl->cg_bind_want[0] &&
+                             pl->cg_last_ptr[0] == (CUdeviceptr)pin[0].dev_ptr &&
+                             pl->cg_ptr_streak[0] == RT_PLAN_BIND_STREAK;
+            /* Alias against last output (index 4095) must reject binding. */
+            pl->cg_bind_want[0] = false;
+            pin[0].dev_ptr = pout[N_SCALE - 1].dev_ptr + 1023u;
+            dlp_prearm_static_inputs(ds, pl, 1, pin, pslots, N_SCALE, pout, pout_nb);
+            sp_pre_ok = sp_pre_ok && !pl->cg_bind_want[0];
+            printf("[INFO] w32b dlpack sparse prearm 1+4096: %.1f us\n", sp_pre_us);
+            st_check(sp_pre_ok,
+                     "w32b dlpack bigo: sparse dlp_prearm_static_inputs 1+4096 binds disjoint and rejects aliasing");
+            if (st_w32b_timing_enabled()) {
+                st_check(sp_pre_us < 100.0, "w32b dlpack bigo: sparse dlp_prearm_static_inputs 1+4096 < 100 us");
+            }
+        }
+        free(pout_nb);
+        free(pout);
+        free(pslots);
+        free(pin);
+        free(pl);
+        free(ds);
+    }
+
+    /* White-box dlp_cg_patch_dsts overlap regression (n_cand=0, n_cand=1, and n_cand>=2 overlapping outputs). */
+    {
+        RtState *pst = (RtState *)calloc(1, sizeof(*pst));
+        RtCompiledPlan *ppl = (RtCompiledPlan *)calloc(1, sizeof(*ppl));
+        RtCgPatch *pcg = (RtCgPatch *)calloc(1, sizeof(*pcg));
+        st_check(pst && ppl && pcg, "w32b dlpack bigo: alloc dlp_cg_patch_dsts fixtures");
+        if (pst && ppl && pcg) {
+            uint64_t base = UINT64_C(1) << 36;
+            g_st_w32b_ptr_attr_base = base;
+            g_st_w32b_ptr_attr_size = 65536u;
+            pst->cu.dev = 0;
+            pcg->api.ptr_attr = st_w32b_cgp_ptr_attr;
+            bool ok_small[6] = { true, true, true, true, true, true };
+            pcg->nbuf = 6;
+            pcg->ok = ok_small;
+            ppl->cg_n_in = 1;
+            ppl->cg_n_out = 5;
+            ppl->cg_patch = pcg;
+
+            RtSlot in_s[1];
+            memset(in_s, 0, sizeof(in_s));
+            in_s[0].dev_ptr = (CUdeviceptr)(base + 0u);
+            in_s[0].nbytes = 256u;
+            RtSlot *in_p[1] = { &in_s[0] };
+
+            /* (a) n_cand == 0 (unaligned outputs): all dst[j] == 0. */
+            RtDlPtrArg out0[2] = {
+                { base + 1028u, 64, (int32_t)DT_F32, 0u },
+                { base + 2052u, 64, (int32_t)DT_F32, 0u }
+            };
+            size_t nb0[2] = { 256u, 256u };
+            const CUdeviceptr *d0 = dlp_cg_patch_dsts(pst, ppl, 1, in_p, 2, out0, nb0);
+            bool ok_p0 = (d0 != NULL && d0[0] == 0u && d0[1] == 0u);
+
+            /* (b) n_cand == 1: disjoint -> patched; input overlap -> 0; unaligned-output overlap -> 0. */
+            RtDlPtrArg out1[2] = {
+                { base + 1024u, 64, (int32_t)DT_F32, 0u },
+                { base + 2052u, 64, (int32_t)DT_F32, 0u }
+            };
+            size_t nb1[2] = { 256u, 256u };
+            const CUdeviceptr *d1a = dlp_cg_patch_dsts(pst, ppl, 1, in_p, 2, out1, nb1);
+            bool ok_p1 = (d1a != NULL && d1a[0] == (CUdeviceptr)out1[0].dev_ptr && d1a[1] == 0u);
+            out1[0].dev_ptr = base + 0u; /* overlaps in_s[0] */
+            const CUdeviceptr *d1b = dlp_cg_patch_dsts(pst, ppl, 1, in_p, 2, out1, nb1);
+            ok_p1 = ok_p1 && (d1b != NULL && d1b[0] == 0u && d1b[1] == 0u);
+            out1[0].dev_ptr = base + 2048u; /* overlaps unaligned out1[1] at base+2052 */
+            const CUdeviceptr *d1c = dlp_cg_patch_dsts(pst, ppl, 1, in_p, 2, out1, nb1);
+            ok_p1 = ok_p1 && (d1c != NULL && d1c[0] == 0u && d1c[1] == 0u);
+
+            /* (c) n_cand >= 2: overlapping outputs (exact & partial) and input overlap stay 0, disjoint patches. */
+            RtDlPtrArg out2[5] = {
+                { base + 0u,    64, (int32_t)DT_F32, 0u }, /* overlaps input -> 0 */
+                { base + 1024u, 64, (int32_t)DT_F32, 0u }, /* disjoint -> patched */
+                { base + 2048u, 64, (int32_t)DT_F32, 0u }, /* exact overlap with out2[3] -> 0 */
+                { base + 2048u, 64, (int32_t)DT_F32, 0u }, /* exact overlap with out2[2] -> 0 */
+                { base + 2300u, 64, (int32_t)DT_F32, 0u }  /* unaligned partial overlap with out2[2]/[3] -> 0 */
+            };
+            size_t nb2[5] = { 256u, 256u, 256u, 256u, 256u };
+            const CUdeviceptr *d2 = dlp_cg_patch_dsts(pst, ppl, 1, in_p, 5, out2, nb2);
+            bool ok_p2 = (d2 != NULL && d2[0] == 0u && d2[1] == (CUdeviceptr)out2[1].dev_ptr &&
+                          d2[2] == 0u && d2[3] == 0u && d2[4] == 0u);
+            st_check(ok_p0 && ok_p1 && ok_p2,
+                     "w32b dlpack bigo: dlp_cg_patch_dsts rejects overlapping outputs and inputs across n_cand=0/1/>=2");
+
+            /* (d) rt_cgp_ptr_device rejection in BOTH dlp_cg_patch_dsts & ffi_plan_cg_build_reuse_dsts
+             * for BOTH n_cand == 1 and n_cand >= 2 (output past ptr_attr range -> 0, in-range -> patched). */
+            g_st_w32b_ptr_attr_base = base;
+            g_st_w32b_ptr_attr_size = 4096u;
+            RtDlPtrArg rej1[1] = { { base + 4096u, 64, (int32_t)DT_F32, 0u } };
+            RtDlPtrArg rej2[2] = {
+                { base + 4096u, 64, (int32_t)DT_F32, 0u }, /* past ptr_attr range -> 0 */
+                { base + 1024u, 64, (int32_t)DT_F32, 0u }  /* inside ptr_attr range -> patched */
+            };
+            size_t rnb[2] = { 256u, 256u };
+            const CUdeviceptr *dr1 = dlp_cg_patch_dsts(pst, ppl, 1, in_p, 1, rej1, rnb);
+            const CUdeviceptr *dr2 = dlp_cg_patch_dsts(pst, ppl, 1, in_p, 2, rej2, rnb);
+            RtSlot rs_rej[2];
+            memset(rs_rej, 0, sizeof(rs_rej));
+            rs_rej[0].is_cuda = true; rs_rej[0].is_external = true; rs_rej[0].dev_ptr = (CUdeviceptr)(base + 4096u); rs_rej[0].nbytes = 256u;
+            rs_rej[1].is_cuda = true; rs_rej[1].is_external = true; rs_rej[1].dev_ptr = (CUdeviceptr)(base + 1024u); rs_rej[1].nbytes = 256u;
+            RtSlot *rp_rej[2] = { &rs_rej[0], &rs_rej[1] };
+            CUdeviceptr rpatch[2] = { 1u, 1u }, rcopy[2] = { 0u, 0u };
+            ppl->cg_n_out = 1;
+            ffi_plan_cg_build_reuse_dsts(pst, ppl, in_p, 1, rp_rej, rpatch, rcopy);
+            bool ok_rej = (dr1 != NULL && dr1[0] == 0u &&
+                           dr2 != NULL && dr2[0] == 0u && dr2[1] == (CUdeviceptr)rej2[1].dev_ptr &&
+                           rpatch[0] == 0u && rcopy[0] == rs_rej[0].dev_ptr);
+            ppl->cg_n_out = 2;
+            rpatch[0] = 1u; rpatch[1] = 1u;
+            ffi_plan_cg_build_reuse_dsts(pst, ppl, in_p, 1, rp_rej, rpatch, rcopy);
+            ok_rej = ok_rej && (rpatch[0] == 0u && rpatch[1] == rs_rej[1].dev_ptr &&
+                                rcopy[0] == rs_rej[0].dev_ptr && rcopy[1] == rs_rej[1].dev_ptr);
+            st_check(ok_rej,
+                     "w32b dlpack bigo: rt_cgp_ptr_device rejection blocks out-of-range outputs in dlp_cg_patch_dsts & reuse_dsts (n_cand=1 & >=2)");
+
+            /* (e) cg_patch->ok pre-filtering: 1 ok=true output + 4,095 aligned ok=false outputs ->
+             * sparse path issues <= 4 ptr_attr queries (not 16,384), and overlapping an ok=false
+             * staged output returns dst==0 with 0 ptr_attr queries in BOTH dlp_cg_patch_dsts and
+             * ffi_plan_cg_build_reuse_dsts. */
+            bool *ok_big = (bool *)calloc((size_t)(1 + N_SCALE), sizeof(bool));
+            RtDlPtrArg *out_big = (RtDlPtrArg *)calloc((size_t)N_SCALE, sizeof(*out_big));
+            size_t *nb_big = (size_t *)calloc((size_t)N_SCALE, sizeof(*nb_big));
+            RtSlot *rs_big = (RtSlot *)calloc((size_t)N_SCALE, sizeof(*rs_big));
+            RtSlot **rp_big = (RtSlot **)calloc((size_t)N_SCALE, sizeof(*rp_big));
+            CUdeviceptr *rpatch_big = (CUdeviceptr *)calloc((size_t)N_SCALE, sizeof(*rpatch_big));
+            CUdeviceptr *rcopy_big = (CUdeviceptr *)calloc((size_t)N_SCALE, sizeof(*rcopy_big));
+            bool ok_m1 = (ok_big && out_big && nb_big && rs_big && rp_big && rpatch_big && rcopy_big);
+            size_t dlp_attr_disj = 999999u, dlp_attr_ovl = 999999u;
+            size_t reuse_attr_disj = 999999u, reuse_attr_ovl = 999999u;
+            if (ok_m1) {
+                g_st_w32b_ptr_attr_base = base;
+                g_st_w32b_ptr_attr_size = (size_t)(N_SCALE + 4) * 256u;
+                ok_big[1 + 0] = true; /* only output 0 is patchable; outputs 1..4095 have ok=false */
+                pcg->nbuf = 1 + N_SCALE;
+                pcg->ok = ok_big;
+                ppl->cg_n_in = 1;
+                ppl->cg_n_out = N_SCALE;
+                for (int32_t j = 0; j < N_SCALE; ++j) {
+                    uint64_t addr = base + (uint64_t)(j + 1) * 256u;
+                    out_big[j] = (RtDlPtrArg){ addr, 64, (int32_t)DT_F32, 0u };
+                    nb_big[j] = 256u;
+                    rs_big[j].is_cuda = true;
+                    rs_big[j].is_external = true;
+                    rs_big[j].dev_ptr = (CUdeviceptr)addr;
+                    rs_big[j].nbytes = 256u;
+                    rp_big[j] = &rs_big[j];
+                }
+                /* Disjoint: exactly 4 ptr_attr calls (1 candidate), dst[0] patched, dst[1..4095] == 0. */
+                g_st_w32b_ptr_attr_calls = 0u;
+                const CUdeviceptr *db = dlp_cg_patch_dsts(pst, ppl, 1, in_p, N_SCALE, out_big, nb_big);
+                dlp_attr_disj = g_st_w32b_ptr_attr_calls;
+                if (!db || db[0] != (CUdeviceptr)out_big[0].dev_ptr || dlp_attr_disj != 4u) ok_m1 = false;
+                for (int32_t j = 1; ok_m1 && j < N_SCALE; ++j) {
+                    if (db[j] != 0u) ok_m1 = false;
+                }
+                g_st_w32b_ptr_attr_calls = 0u;
+                ffi_plan_cg_build_reuse_dsts(pst, ppl, in_p, 1, rp_big, rpatch_big, rcopy_big);
+                reuse_attr_disj = g_st_w32b_ptr_attr_calls;
+                if (rpatch_big[0] != rs_big[0].dev_ptr || reuse_attr_disj != 4u) ok_m1 = false;
+                for (int32_t j = 1; ok_m1 && j < N_SCALE; ++j) {
+                    if (rpatch_big[j] != 0u || rcopy_big[j] != rs_big[j].dev_ptr) ok_m1 = false;
+                }
+                /* Overlap output 0 (ok=true) with output 4095 (ok=false staged): dst[0] == 0 and 0 ptr_attr calls! */
+                out_big[0].dev_ptr = out_big[N_SCALE - 1].dev_ptr;
+                rs_big[0].dev_ptr = rs_big[N_SCALE - 1].dev_ptr;
+                g_st_w32b_ptr_attr_calls = 0u;
+                const CUdeviceptr *db_ov = dlp_cg_patch_dsts(pst, ppl, 1, in_p, N_SCALE, out_big, nb_big);
+                dlp_attr_ovl = g_st_w32b_ptr_attr_calls;
+                if (!db_ov || db_ov[0] != 0u || dlp_attr_ovl != 0u) ok_m1 = false;
+                g_st_w32b_ptr_attr_calls = 0u;
+                ffi_plan_cg_build_reuse_dsts(pst, ppl, in_p, 1, rp_big, rpatch_big, rcopy_big);
+                reuse_attr_ovl = g_st_w32b_ptr_attr_calls;
+                if (rpatch_big[0] != 0u || reuse_attr_ovl != 0u) ok_m1 = false;
+
+                /* Also verify O(n) ffi_plan_validate_reuse_outs at N=4096 + generation wraparound. */
+                int64_t *r_hs = (int64_t *)calloc((size_t)N_SCALE, sizeof(*r_hs));
+                RtSlot **r_out = (RtSlot **)calloc((size_t)N_SCALE, sizeof(*r_out));
+                if (!r_hs || !r_out) {
+                    ok_m1 = false;
+                } else {
+                    pst->is_cuda = true;
+                    for (int32_t j = 0; j < N_SCALE; ++j) {
+                        int sidx = j + 1;
+                        pst->slots[sidx].in_use = true;
+                        pst->slots[sidx].gen = 1u;
+                        pst->slots[sidx].is_cuda = true;
+                        r_hs[j] = (int64_t)rt_make_handle(sidx, 1u);
+                    }
+                    /* Wraparound check for both reuse_gen and dlp_ref_gen. */
+                    pst->reuse_gen = UINT32_MAX;
+                    pst->slots[1].reuse_seen = 1u;
+                    int32_t vr0 = ffi_plan_validate_reuse_outs(pst, N_SCALE, r_hs, r_out);
+                    if (vr0 != RT_FFI_OK || pst->reuse_gen != 1u || r_out[0] != &pst->slots[1]) ok_m1 = false;
+                    /* Inject duplicate at index 4095 matching index 0 -> must reject cleanly. */
+                    r_hs[N_SCALE - 1] = r_hs[0];
+                    int32_t vr1 = ffi_plan_validate_reuse_outs(pst, N_SCALE, r_hs, r_out);
+                    if (vr1 != RT_FFI_E_INVAL) ok_m1 = false;
+                    pst->dlp_ref_gen = UINT32_MAX;
+                    pst->slots[1].dlp_ref_seen = 1u;
+                    uint32_t wg = rt_state_next_dlp_ref_gen(pst);
+                    if (wg != 1u || pst->slots[1].dlp_ref_seen != 0u) ok_m1 = false;
+                }
+                free(r_out);
+                free(r_hs);
+            }
+            printf("[INFO] w32b cg-patch ok-filter (1 ok + 4095 !ok): dlp_ptr_attr=%zu (ovl=%zu), reuse_ptr_attr=%zu (ovl=%zu)\n",
+                   dlp_attr_disj, dlp_attr_ovl, reuse_attr_disj, reuse_attr_ovl);
+            st_check(ok_m1,
+                     "w32b dlpack bigo: cg_patch->ok pre-filter keeps ptr_attr==4 (0 on staged overlap) & O(n) reuse_outs + gen wraparound");
+
+            /* (f) White-box coverage for reuse_dsts overlap matrix (n_cand=1 & multi-candidate),
+             * 8,193-ref heap-growth + bit-11 OOM fail-closed across BOTH dlp_cg_patch_dsts and
+             * ffi_plan_cg_build_reuse_dsts (n_cand>=2), and n_out==2 duplicate reuse handle rejection. */
+            {
+                const uint64_t ref_base = base + UINT64_C(0x1000000);
+                enum { N_REFS_8K = 8193, N_OPS_8K = (N_REFS_8K + 7) / 8 };
+                g_st_w32b_ptr_attr_base = base;
+                g_st_w32b_ptr_attr_size = UINT64_C(0x2000000);
+
+                RtPlanOp *ops_wb = (RtPlanOp *)calloc((size_t)N_OPS_8K, sizeof(*ops_wb));
+                bool ok_wb = (ops_wb != NULL);
+                if (ok_wb) {
+                    /* L1a: ffi_plan_cg_build_reuse_dsts with 1 candidate overlapping input -> patch_dst[0]==0. */
+                    bool ok_l1_1[2] = { true, true };
+                    pcg->nbuf = 2;
+                    pcg->ok = ok_l1_1;
+                    ppl->cg_n_in = 1;
+                    ppl->cg_n_out = 1;
+                    ppl->ops = NULL;
+                    ppl->n_ops = 0;
+
+                    RtSlot rs1[1];
+                    memset(rs1, 0, sizeof(rs1));
+                    rs1[0].is_cuda = true; rs1[0].is_external = true;
+                    rs1[0].dev_ptr = in_s[0].dev_ptr; rs1[0].nbytes = 256u;
+                    RtSlot *rp1[1] = { &rs1[0] };
+                    CUdeviceptr rpatch1[1] = { 1u }, rcopy1[1] = { 0u };
+                    ffi_plan_cg_build_reuse_dsts(pst, ppl, in_p, 1, rp1, rpatch1, rcopy1);
+                    if (rpatch1[0] != 0u || rcopy1[0] != rs1[0].dev_ptr) ok_wb = false;
+
+                    /* L1b: multi-candidate ffi_plan_cg_build_reuse_dsts where outputs overlap input,
+                     * each other, a staged (!ok) output, and a live CUDA REF (all stay 0), while
+                     * the disjoint candidate gets patched. */
+                    pst->slots[1].in_use = true;
+                    pst->slots[1].gen = 1u;
+                    pst->slots[1].is_cuda = true;
+                    pst->slots[1].dev_ptr = (CUdeviceptr)(ref_base + 0u);
+                    pst->slots[1].nbytes = 256u;
+                    ops_wb[0].refs[0].kind = REF_HANDLE;
+                    ops_wb[0].refs[0].handle = rt_make_handle(1, 1u);
+                    ppl->ops = ops_wb;
+                    ppl->n_ops = 1;
+
+                    bool ok_l1_m[8] = { true, true, true, true, true, true, true, false };
+                    pcg->nbuf = 8;
+                    pcg->ok = ok_l1_m;
+                    ppl->cg_n_in = 1;
+                    ppl->cg_n_out = 7; /* 6 ok=true candidates + 1 ok=false staged output */
+
+                    RtSlot rsm[7];
+                    memset(rsm, 0, sizeof(rsm));
+                    const uint64_t m_addrs[7] = {
+                        base + 0u,      /* 0 (ok=true): overlaps input in_s[0] -> 0 */
+                        base + 1024u,   /* 1 (ok=true): overlaps output 2 -> 0 */
+                        base + 1024u,   /* 2 (ok=true): overlaps output 1 -> 0 */
+                        base + 2048u,   /* 3 (ok=true): overlaps staged (!ok) output 6 -> 0 */
+                        ref_base + 0u,  /* 4 (ok=true): overlaps live CUDA REF slot 1 -> 0 */
+                        base + 4096u,   /* 5 (ok=true): completely disjoint -> patched */
+                        base + 2048u    /* 6 (ok=false): staged output -> 0 */
+                    };
+                    RtSlot *rpm[7];
+                    CUdeviceptr rpatchm[7], rcopym[7];
+                    for (int j = 0; j < 7; ++j) {
+                        rsm[j].is_cuda = true;
+                        rsm[j].is_external = true;
+                        rsm[j].dev_ptr = (CUdeviceptr)m_addrs[j];
+                        rsm[j].nbytes = 256u;
+                        rpm[j] = &rsm[j];
+                        rpatchm[j] = 1u;
+                        rcopym[j] = 0u;
+                    }
+                    ffi_plan_cg_build_reuse_dsts(pst, ppl, in_p, 1, rpm, rpatchm, rcopym);
+                    for (int j = 0; j < 7; ++j) {
+                        CUdeviceptr exp_patch = (j == 5) ? rsm[5].dev_ptr : 0u;
+                        if (rpatchm[j] != exp_patch || rcopym[j] != rsm[j].dev_ptr) ok_wb = false;
+                    }
+
+                    /* L2 + L3: 8,193 disjoint live CUDA refs through BOTH dlp_cg_patch_dsts and
+                     * ffi_plan_cg_build_reuse_dsts (n_cand == 2): bit-11 OOM fails closed with all
+                     * outputs 0 and 0 leaks, then OOM disarmed patches disjoint output, blocks
+                     * 8,193rd-ref alias, and frees heap ref_iv cleanly. */
+                    memset(ops_wb, 0, (size_t)N_OPS_8K * sizeof(*ops_wb));
+                    for (int k = 0; k < N_REFS_8K; ++k) {
+                        int sidx = k + 1;
+                        pst->slots[sidx].in_use = true;
+                        pst->slots[sidx].gen = 1u;
+                        pst->slots[sidx].is_cuda = true;
+                        pst->slots[sidx].dev_ptr = (CUdeviceptr)(ref_base + (uint64_t)k * 256u);
+                        pst->slots[sidx].nbytes = 16u;
+                        ops_wb[k / 8].refs[k % 8].kind = REF_HANDLE;
+                        ops_wb[k / 8].refs[k % 8].handle = rt_make_handle(sidx, 1u);
+                    }
+                    ppl->ops = ops_wb;
+                    ppl->n_ops = N_OPS_8K;
+
+                    bool ok_l2[3] = { true, true, true };
+                    pcg->nbuf = 3;
+                    pcg->ok = ok_l2;
+                    ppl->cg_n_in = 1;
+                    ppl->cg_n_out = 2;
+
+                    RtDlPtrArg d8k[2] = {
+                        { base + 1024u, 64, (int32_t)DT_F32, 0u },
+                        { base + 2048u, 64, (int32_t)DT_F32, 0u }
+                    };
+                    size_t nb8k[2] = { 256u, 256u };
+                    RtSlot rs8k[2];
+                    memset(rs8k, 0, sizeof(rs8k));
+                    rs8k[0].is_cuda = true; rs8k[0].is_external = true;
+                    rs8k[0].dev_ptr = (CUdeviceptr)(base + 1024u); rs8k[0].nbytes = 256u;
+                    rs8k[1].is_cuda = true; rs8k[1].is_external = true;
+                    rs8k[1].dev_ptr = (CUdeviceptr)(base + 2048u); rs8k[1].nbytes = 256u;
+                    RtSlot *rp8k[2] = { &rs8k[0], &rs8k[1] };
+                    CUdeviceptr rpatch8k[2] = { 1u, 1u }, rcopy8k[2] = { 0u, 0u };
+
+                    /* Arm bit-11 OOM: both dlp_cg_patch_dsts and reuse_dsts must fail closed (all 0). */
+                    atomic_store(&g_rt_scratch_oom_mask, 1u << 11);
+                    const CUdeviceptr *dp_oom = dlp_cg_patch_dsts(pst, ppl, 1, in_p, 2, d8k, nb8k);
+                    ffi_plan_cg_build_reuse_dsts(pst, ppl, in_p, 1, rp8k, rpatch8k, rcopy8k);
+                    atomic_store(&g_rt_scratch_oom_mask, 0u);
+                    if (!dp_oom || dp_oom[0] != 0u || dp_oom[1] != 0u ||
+                        rpatch8k[0] != 0u || rpatch8k[1] != 0u ||
+                        rcopy8k[0] != rs8k[0].dev_ptr || rcopy8k[1] != rs8k[1].dev_ptr) {
+                        ok_wb = false;
+                    }
+
+                    /* Disarm OOM: output 0 aliases 8,193rd ref (blocked -> 0), output 1 is disjoint (patched);
+                     * heap ref_iv is freed cleanly on both paths. */
+                    d8k[0].dev_ptr = ref_base + (uint64_t)(N_REFS_8K - 1) * 256u;
+                    rs8k[0].dev_ptr = (CUdeviceptr)(ref_base + (uint64_t)(N_REFS_8K - 1) * 256u);
+                    const CUdeviceptr *dp_ok = dlp_cg_patch_dsts(pst, ppl, 1, in_p, 2, d8k, nb8k);
+                    rpatch8k[0] = 1u; rpatch8k[1] = 0u;
+                    ffi_plan_cg_build_reuse_dsts(pst, ppl, in_p, 1, rp8k, rpatch8k, rcopy8k);
+                    if (!dp_ok || dp_ok[0] != 0u || dp_ok[1] != (CUdeviceptr)d8k[1].dev_ptr ||
+                        rpatch8k[0] != 0u || rpatch8k[1] != rs8k[1].dev_ptr ||
+                        rcopy8k[0] != rs8k[0].dev_ptr || rcopy8k[1] != rs8k[1].dev_ptr) {
+                        ok_wb = false;
+                    }
+
+                    /* L4: ffi_plan_validate_reuse_outs with n_out == 2 rejects duplicate handle with RT_FFI_E_INVAL. */
+                    pst->is_cuda = true;
+                    int64_t dup2[2] = { (int64_t)rt_make_handle(1, 1u), (int64_t)rt_make_handle(1, 1u) };
+                    int64_t ok2[2]  = { (int64_t)rt_make_handle(1, 1u), (int64_t)rt_make_handle(2, 1u) };
+                    RtSlot *out2_s[2] = { NULL, NULL };
+                    if (ffi_plan_validate_reuse_outs(pst, 2, dup2, out2_s) != RT_FFI_E_INVAL ||
+                        ffi_plan_validate_reuse_outs(pst, 2, ok2, out2_s) != RT_FFI_OK ||
+                        out2_s[0] != &pst->slots[1] || out2_s[1] != &pst->slots[2]) {
+                        ok_wb = false;
+                    }
+
+                    ppl->ops = NULL;
+                    ppl->n_ops = 0;
+                    free(ops_wb);
+                }
+                st_check(ok_wb,
+                         "w32b dlpack bigo: reuse_dsts overlap matrix (n_cand=1 & multi), 8193-ref OOM/heap-growth (dlp+reuse), & n_out=2 dup rejection");
+            }
+
+            free(rcopy_big);
+            free(rpatch_big);
+            free(rp_big);
+            free(rs_big);
+            free(nb_big);
+            free(out_big);
+            free(ok_big);
+            free(pst->dlp_scratch);
+        }
+        free(pcg);
+        free(ppl);
+        free(pst);
+    }
+
+    st_w32b_dlpack_eager_cuda_public();
+}
+
+/* Mock CUDA kernel graph callbacks for white-box rt_cgp_create_with_api range/overflow tests. */
+static uint64_t g_st_w32b_kparam_word = 0u;
+static void *g_st_w32b_kparam_argv[1] = { &g_st_w32b_kparam_word };
+
+static CUresult st_w32b_cgp_k_get_nodes(CUgraph graph, RtCgNode *nodes, size_t *n) {
+    (void)graph;
+    if (!n) return CUDA_ERROR_UNKNOWN;
+    if (!nodes) { *n = 1; return CUDA_SUCCESS; }
+    if (*n < 1) return CUDA_ERROR_UNKNOWN;
+    nodes[0] = (RtCgNode)(uintptr_t)0x3001;
+    *n = 1;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_cgp_k_node_type(RtCgNode node, int *type) {
+    (void)node;
+    if (!type) return CUDA_ERROR_UNKNOWN;
+    *type = RT_CGN_KERNEL;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_cgp_k_kn_get(RtCgNode node, RtCgKernelParams *kp) {
+    (void)node;
+    if (!kp) return CUDA_ERROR_UNKNOWN;
+    memset(kp, 0, sizeof(*kp));
+    kp->func = (CUfunction)(uintptr_t)0x4001;
+    kp->kernel_params = g_st_w32b_kparam_argv;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_cgp_k_kn_set(CUgraphExec exec, RtCgNode node, const RtCgKernelParams *kp) {
+    (void)exec; (void)node; (void)kp;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_cgp_k_fn_pinfo(CUfunction fn, size_t idx, size_t *off, size_t *sz) {
+    (void)fn;
+    if (!off || !sz) return CUDA_ERROR_UNKNOWN;
+    if (idx == 0u) { *off = 0u; *sz = 8u; return CUDA_SUCCESS; }
+    return 1; /* CUDA_ERROR_INVALID_VALUE: past last param */
+}
+
+/* Mock 4,096-node overflowing memcpy/memset graph callbacks for rt_cgp_create_with_api early-stop test. */
+static size_t g_st_w32b_ovf_node_count = 0u;
+static int g_st_w32b_ovf_first_type = RT_CGN_MEMCPY;
+static size_t g_st_w32b_ovf_ntype_calls = 0u;
+static size_t g_st_w32b_ovf_mc_calls = 0u;
+static size_t g_st_w32b_ovf_ms_calls = 0u;
+
+static CUresult st_w32b_cgp_ovf_get_nodes(CUgraph graph, RtCgNode *nodes, size_t *n) {
+    (void)graph;
+    if (!n) return CUDA_ERROR_UNKNOWN;
+    if (!nodes) { *n = g_st_w32b_ovf_node_count; return CUDA_SUCCESS; }
+    if (*n < g_st_w32b_ovf_node_count) return CUDA_ERROR_UNKNOWN;
+    for (size_t i = 0; i < g_st_w32b_ovf_node_count; ++i)
+        nodes[i] = (RtCgNode)(uintptr_t)(0x6000u + i);
+    *n = g_st_w32b_ovf_node_count;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_cgp_ovf_node_type(RtCgNode node, int *type) {
+    if (!type) return CUDA_ERROR_UNKNOWN;
+    g_st_w32b_ovf_ntype_calls++;
+    size_t idx = (size_t)((uintptr_t)node - 0x6000u);
+    int alt = (g_st_w32b_ovf_first_type == RT_CGN_MEMCPY) ? RT_CGN_MEMSET : RT_CGN_MEMCPY;
+    *type = (idx & 1u) ? alt : g_st_w32b_ovf_first_type;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_cgp_ovf_mc_get(RtCgNode node, RtCgMemcpy3D *m) {
+    (void)node;
+    if (!m) return CUDA_ERROR_UNKNOWN;
+    g_st_w32b_ovf_mc_calls++;
+    memset(m, 0, sizeof(*m));
+    m->src_type = RT_CG_MEM_DEVICE;
+    m->src_dev = (CUdeviceptr)(UINT64_MAX - 1u);
+    m->dst_type = RT_CG_MEM_DEVICE;
+    m->dst_dev = (CUdeviceptr)(UINT64_MAX - 1u);
+    m->width_bytes = 3u;
+    m->height = 1u;
+    m->depth = 1u;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_cgp_ovf_mc_set(CUgraphExec exec, RtCgNode node, const RtCgMemcpy3D *m, CUcontext ctx) {
+    (void)exec; (void)node; (void)m; (void)ctx;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_cgp_ovf_ms_get(RtCgNode node, RtCgMemsetParams *m) {
+    (void)node;
+    if (!m) return CUDA_ERROR_UNKNOWN;
+    g_st_w32b_ovf_ms_calls++;
+    memset(m, 0, sizeof(*m));
+    m->dst = (CUdeviceptr)(UINT64_MAX - 1u);
+    m->element_size = 1u;
+    m->width = 3u;
+    m->height = 1u;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_cgp_ovf_ms_set(CUgraphExec exec, RtCgNode node, const RtCgMemsetParams *m, CUcontext ctx) {
+    (void)exec; (void)node; (void)m; (void)ctx;
+    return CUDA_SUCCESS;
+}
+
+/* Mock configurable graph callbacks for early-exit & partial-rejection tests (a)-(d). */
+enum {
+    ST_W32B_CGP_MODE_OPAQUE_K0 = 0,
+    ST_W32B_CGP_MODE_LOGSIZE_FILL = 1,
+    ST_W32B_CGP_MODE_LOGSIZE_MCPY = 2,
+    ST_W32B_CGP_MODE_LOGSIZE_KERN = 3,
+    ST_W32B_CGP_MODE_FULLRANGE_MS = 4,
+    ST_W32B_CGP_MODE_PARTIAL_K = 5,
+    ST_W32B_CGP_MODE_PARTIAL_MC = 6
+};
+static int g_st_w32b_ee_mode = ST_W32B_CGP_MODE_OPAQUE_K0;
+static size_t g_st_w32b_ee_node_count = 0u;
+static size_t g_st_w32b_ee_ntype_calls = 0u;
+static uint64_t g_st_w32b_ee_base0 = 0u;
+static uint64_t g_st_w32b_ee_base1 = 0u;
+static uint64_t g_st_w32b_ee_span = 0u;
+static uint64_t g_st_w32b_ee_karg0 = 0u;
+static uint64_t g_st_w32b_ee_karg1 = 0u;
+static void *g_st_w32b_ee_kargv[2] = { &g_st_w32b_ee_karg0, &g_st_w32b_ee_karg1 };
+
+static CUresult st_w32b_ee_get_nodes(CUgraph graph, RtCgNode *nodes, size_t *n) {
+    (void)graph;
+    if (!n) return CUDA_ERROR_UNKNOWN;
+    if (!nodes) { *n = g_st_w32b_ee_node_count; return CUDA_SUCCESS; }
+    if (*n < g_st_w32b_ee_node_count) return CUDA_ERROR_UNKNOWN;
+    for (size_t i = 0; i < g_st_w32b_ee_node_count; ++i)
+        nodes[i] = (RtCgNode)(uintptr_t)(0x7000u + i);
+    *n = g_st_w32b_ee_node_count;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_ee_node_type(RtCgNode node, int *type) {
+    if (!type) return CUDA_ERROR_UNKNOWN;
+    g_st_w32b_ee_ntype_calls++;
+    size_t idx = (size_t)((uintptr_t)node - 0x7000u);
+    if (idx == 0u) {
+        switch (g_st_w32b_ee_mode) {
+            case ST_W32B_CGP_MODE_OPAQUE_K0:
+            case ST_W32B_CGP_MODE_LOGSIZE_KERN: *type = RT_CGN_KERNEL; break;
+            case ST_W32B_CGP_MODE_LOGSIZE_MCPY:
+            case ST_W32B_CGP_MODE_PARTIAL_MC: *type = RT_CGN_MEMCPY; break;
+            default: *type = RT_CGN_MEMSET; break;
+        }
+        return CUDA_SUCCESS;
+    }
+    if (g_st_w32b_ee_mode == ST_W32B_CGP_MODE_PARTIAL_K) {
+        *type = RT_CGN_KERNEL;
+        return CUDA_SUCCESS;
+    }
+    *type = (idx & 1u) ? RT_CGN_KERNEL : RT_CGN_MEMSET;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_ee_kn_get(RtCgNode node, RtCgKernelParams *kp) {
+    if (!kp) return CUDA_ERROR_UNKNOWN;
+    size_t idx = (size_t)((uintptr_t)node - 0x7000u);
+    if (idx == 0u && g_st_w32b_ee_mode == ST_W32B_CGP_MODE_OPAQUE_K0) return CUDA_ERROR_UNKNOWN;
+    memset(kp, 0, sizeof(*kp));
+    kp->func = (CUfunction)(uintptr_t)(g_st_w32b_ee_mode == ST_W32B_CGP_MODE_PARTIAL_K ? 0x4002 : 0x4001);
+    kp->kernel_params = g_st_w32b_ee_kargv;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_ee_fn_pinfo(CUfunction fn, size_t idx, size_t *off, size_t *sz) {
+    if (!off || !sz) return CUDA_ERROR_UNKNOWN;
+    size_t nargs = ((uintptr_t)fn == 0x4002u) ? 2u : 1u;
+    if (idx < nargs) { *off = idx * 8u; *sz = 8u; return CUDA_SUCCESS; }
+    return 1; /* CUDA_ERROR_INVALID_VALUE: past last param */
+}
+
+static CUresult st_w32b_ee_mc_get(RtCgNode node, RtCgMemcpy3D *m) {
+    (void)node;
+    if (!m) return CUDA_ERROR_UNKNOWN;
+    memset(m, 0, sizeof(*m));
+    m->src_type = RT_CG_MEM_DEVICE;
+    m->src_dev = (CUdeviceptr)g_st_w32b_ee_base0;
+    m->dst_type = RT_CG_MEM_DEVICE;
+    m->dst_dev = (CUdeviceptr)(g_st_w32b_ee_mode == ST_W32B_CGP_MODE_PARTIAL_MC
+                                   ? g_st_w32b_ee_base1
+                                   : g_st_w32b_ee_base0);
+    m->width_bytes = (size_t)g_st_w32b_ee_span;
+    m->height = 1u;
+    m->depth = 1u;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_ee_ms_get(RtCgNode node, RtCgMemsetParams *m) {
+    (void)node;
+    if (!m) return CUDA_ERROR_UNKNOWN;
+    memset(m, 0, sizeof(*m));
+    m->dst = (CUdeviceptr)g_st_w32b_ee_base0;
+    m->element_size = 1u;
+    m->width = (size_t)g_st_w32b_ee_span;
+    m->height = 1u;
+    return CUDA_SUCCESS;
+}
+
+/* Mock graph callbacks for late-rejection node compaction and intra-node compaction regressions. */
+enum {
+    ST_W32B_COMP_LATE_4096 = 0,
+    ST_W32B_COMP_INTRA_K = 1,
+    ST_W32B_COMP_INTRA_MC_PAD = 2,
+    ST_W32B_COMP_INTRA_MC_OVL = 3
+};
+static int g_st_w32b_comp_mode = ST_W32B_COMP_LATE_4096;
+static size_t g_st_w32b_comp_n = 0u;
+static uint64_t g_st_w32b_comp_a = 0u;
+static uint64_t g_st_w32b_comp_b = 0u;
+static uint64_t g_st_w32b_comp_limit_a = 0u;
+static uint64_t g_st_w32b_comp_karg0 = 0u;
+static uint64_t g_st_w32b_comp_karg1 = 0u;
+static void *g_st_w32b_comp_kargv[2] = { &g_st_w32b_comp_karg0, &g_st_w32b_comp_karg1 };
+static size_t g_st_w32b_comp_kn_sets = 0u;
+static size_t g_st_w32b_comp_mc_sets = 0u;
+static size_t g_st_w32b_comp_ms_sets = 0u;
+static RtCgNode g_st_w32b_comp_last_node = NULL;
+static uint64_t g_st_w32b_comp_last_word = 0u;
+
+static CUresult st_w32b_comp_get_nodes(CUgraph graph, RtCgNode *nodes, size_t *n) {
+    (void)graph;
+    if (!n) return CUDA_ERROR_UNKNOWN;
+    if (!nodes) { *n = g_st_w32b_comp_n; return CUDA_SUCCESS; }
+    if (*n < g_st_w32b_comp_n) return CUDA_ERROR_UNKNOWN;
+    for (size_t i = 0; i < g_st_w32b_comp_n; ++i)
+        nodes[i] = (RtCgNode)(uintptr_t)(0x8000u + i);
+    *n = g_st_w32b_comp_n;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_comp_node_type(RtCgNode node, int *type) {
+    if (!type) return CUDA_ERROR_UNKNOWN;
+    size_t idx = (size_t)((uintptr_t)node - 0x8000u);
+    if (g_st_w32b_comp_mode == ST_W32B_COMP_LATE_4096) {
+        if (idx + 2u == g_st_w32b_comp_n) { *type = RT_CGN_KERNEL; return CUDA_SUCCESS; }
+        if (idx + 1u == g_st_w32b_comp_n) { *type = RT_CGN_KERNEL; return CUDA_SUCCESS; }
+        size_t m = idx % 3u;
+        *type = (m == 0u) ? RT_CGN_KERNEL : (m == 1u ? RT_CGN_MEMCPY : RT_CGN_MEMSET);
+        return CUDA_SUCCESS;
+    }
+    if (idx == 0u && (g_st_w32b_comp_mode == ST_W32B_COMP_INTRA_MC_PAD ||
+                      g_st_w32b_comp_mode == ST_W32B_COMP_INTRA_MC_OVL)) {
+        *type = RT_CGN_MEMCPY;
+        return CUDA_SUCCESS;
+    }
+    *type = RT_CGN_KERNEL;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_comp_kn_get(RtCgNode node, RtCgKernelParams *kp) {
+    if (!kp) return CUDA_ERROR_UNKNOWN;
+    size_t idx = (size_t)((uintptr_t)node - 0x8000u);
+    memset(kp, 0, sizeof(*kp));
+    kp->kernel_params = g_st_w32b_comp_kargv;
+    if (g_st_w32b_comp_mode == ST_W32B_COMP_LATE_4096) {
+        kp->func = (CUfunction)(uintptr_t)0x4001;
+        if (idx + 2u == g_st_w32b_comp_n)
+            g_st_w32b_comp_karg0 = g_st_w32b_comp_a + g_st_w32b_comp_limit_a; /* late pad kill of A */
+        else if (idx + 1u == g_st_w32b_comp_n)
+            g_st_w32b_comp_karg0 = g_st_w32b_comp_b + 16u; /* live B site with delta == 16 */
+        else
+            g_st_w32b_comp_karg0 = g_st_w32b_comp_a;
+        return CUDA_SUCCESS;
+    }
+    if (idx == 0u && g_st_w32b_comp_mode == ST_W32B_COMP_INTRA_K) {
+        kp->func = (CUfunction)(uintptr_t)0x4002;
+        g_st_w32b_comp_karg0 = g_st_w32b_comp_a;
+        g_st_w32b_comp_karg1 = g_st_w32b_comp_a + g_st_w32b_comp_limit_a;
+        return CUDA_SUCCESS;
+    }
+    kp->func = (CUfunction)(uintptr_t)0x4001;
+    g_st_w32b_comp_karg0 = g_st_w32b_comp_b;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_comp_kn_set(CUgraphExec exec, RtCgNode node, const RtCgKernelParams *kp) {
+    (void)exec;
+    g_st_w32b_comp_kn_sets++;
+    g_st_w32b_comp_last_node = node;
+    if (kp && kp->kernel_params && kp->kernel_params[0]) {
+        uint64_t w = 0u;
+        memcpy(&w, kp->kernel_params[0], 8u);
+        g_st_w32b_comp_last_word = w;
+    }
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_comp_mc_get(RtCgNode node, RtCgMemcpy3D *m) {
+    (void)node;
+    if (!m) return CUDA_ERROR_UNKNOWN;
+    memset(m, 0, sizeof(*m));
+    m->src_type = RT_CG_MEM_DEVICE;
+    m->dst_type = RT_CG_MEM_DEVICE;
+    m->src_dev = (CUdeviceptr)g_st_w32b_comp_a;
+    if (g_st_w32b_comp_mode == ST_W32B_COMP_INTRA_MC_PAD) {
+        m->dst_dev = (CUdeviceptr)(g_st_w32b_comp_a + g_st_w32b_comp_limit_a);
+    } else if (g_st_w32b_comp_mode == ST_W32B_COMP_INTRA_MC_OVL) {
+        m->dst_dev = (CUdeviceptr)(g_st_w32b_comp_a - 32u);
+    } else {
+        m->dst_dev = (CUdeviceptr)(g_st_w32b_comp_a + 64u);
+    }
+    m->width_bytes = 64u;
+    m->height = 1u;
+    m->depth = 1u;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_comp_mc_set(CUgraphExec exec, RtCgNode node, const RtCgMemcpy3D *m, CUcontext ctx) {
+    (void)exec; (void)node; (void)m; (void)ctx;
+    g_st_w32b_comp_mc_sets++;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_comp_ms_get(RtCgNode node, RtCgMemsetParams *m) {
+    (void)node;
+    if (!m) return CUDA_ERROR_UNKNOWN;
+    memset(m, 0, sizeof(*m));
+    m->dst = (CUdeviceptr)g_st_w32b_comp_a;
+    m->element_size = 1u;
+    m->width = 64u;
+    m->height = 1u;
+    return CUDA_SUCCESS;
+}
+
+static CUresult st_w32b_comp_ms_set(CUgraphExec exec, RtCgNode node, const RtCgMemsetParams *m, CUcontext ctx) {
+    (void)exec; (void)node; (void)m; (void)ctx;
+    g_st_w32b_comp_ms_sets++;
+    return CUDA_SUCCESS;
+}
+
+/* White-box equivalence, edge-case (UINT64_MAX / [0, 0] / overflow), and adversarial nested-interval
+ * scaling test for static max-last segment trees across rt_plan_cgp_unique_indexed,
+ * rt_plan_cgp_scalar_clash, rt_cgp_match, rt_cgp_poison_range, and rt_cgp_create_with_api. */
+static void st_w32b_cg_patch_bigo(void) {
+    uint64_t rng = 0xd1b54a32d192ed03ULL;
+    bool uniq_ok = true, clash_ok = true, cgp_ok = true;
+    enum { MAX_N = 64 };
+
+    /* 0. Exact UINT64_MAX, [0, 0], and overflow boundary checks across all 3 indexes + rt_cgp_create. */
+    {
+        uint64_t last = 123u;
+        bool cr_ok = !rt_closed_range_u64(0u, 0u, &last) &&
+                     rt_closed_range_u64(0u, 1u, &last) && last == 0u &&
+                     rt_closed_range_u64(UINT64_MAX, 1u, &last) && last == UINT64_MAX &&
+                     rt_closed_range_u64(UINT64_MAX - 1u, 2u, &last) && last == UINT64_MAX &&
+                     !rt_closed_range_u64(UINT64_MAX - 1u, 3u, &last) &&
+                     !rt_closed_range_u64(UINT64_MAX, 2u, &last) &&
+                     rt_closed_range_u64(1u, UINT64_MAX, &last) && last == UINT64_MAX &&
+                     !rt_closed_range_u64(2u, UINT64_MAX, &last);
+        st_check(cr_ok, "w32b cg-patch closed-range: exact [0, 0], [UINT64_MAX-1, UINT64_MAX], and overflow rejection");
+
+        /* 0a. rt_plan_cgp_unique_indexed: UINT64_MAX-1 (2B), UINT64_MAX (1B), [0, 0], and overflow fail-closed. */
+        CUdeviceptr p1[2] = { (CUdeviceptr)(UINT64_MAX - 1u), (CUdeviceptr)UINT64_MAX };
+        size_t b1[2] = { 2u, 1u };
+        RtCgAllocLog lg1 = { p1, b1, 1, 1, true, false };
+        RtCgAllocIdx idx1;
+        rt_cg_alloc_idx_build(&lg1, &idx1);
+        st_check(idx1.valid && !idx1.has_overflow &&
+                 rt_plan_cgp_unique_indexed(&idx1, (CUdeviceptr)(UINT64_MAX - 1u), 2u) &&
+                 rt_plan_cgp_unique_indexed(&idx1, (CUdeviceptr)(UINT64_MAX - 1u), 1u) &&
+                 !rt_plan_cgp_unique_indexed(&idx1, (CUdeviceptr)UINT64_MAX, 1u) &&
+                 !rt_plan_cgp_unique_indexed(&idx1, (CUdeviceptr)(UINT64_MAX - 1u), 3u),
+                 "w32b cg-patch u64max: unique_indexed handles [UINT64_MAX-1, UINT64_MAX] and rejects 3B overflow");
+        rt_cg_alloc_idx_free(&idx1);
+
+        /* Overlapping [UINT64_MAX-1, UINT64_MAX] and [UINT64_MAX, UINT64_MAX] must BOTH be rejected. */
+        RtCgAllocLog lg1b = { p1, b1, 2, 2, true, false };
+        rt_cg_alloc_idx_build(&lg1b, &idx1);
+        st_check(idx1.valid &&
+                 !rt_plan_cgp_unique_indexed(&idx1, (CUdeviceptr)(UINT64_MAX - 1u), 2u) &&
+                 !rt_plan_cgp_unique_indexed(&idx1, (CUdeviceptr)UINT64_MAX, 1u),
+                 "w32b cg-patch u64max: unique_indexed catches overlap at UINT64_MAX byte");
+        rt_cg_alloc_idx_free(&idx1);
+
+        /* Solo 1-byte [UINT64_MAX, UINT64_MAX] and 1-byte [0, 0] (non-sentinel last == 0). */
+        CUdeviceptr p2[2] = { (CUdeviceptr)0u, (CUdeviceptr)UINT64_MAX };
+        size_t b2[2] = { 1u, 1u };
+        RtCgAllocLog lg2 = { p2, b2, 2, 2, true, false };
+        rt_cg_alloc_idx_build(&lg2, &idx1);
+        st_check(idx1.valid &&
+                 rt_plan_cgp_unique_indexed(&idx1, (CUdeviceptr)0u, 1u) &&
+                 rt_plan_cgp_unique_indexed(&idx1, (CUdeviceptr)UINT64_MAX, 1u) &&
+                 !rt_plan_cgp_unique_indexed(&idx1, (CUdeviceptr)1u, 1u) &&
+                 !rt_plan_cgp_unique_indexed(&idx1, (CUdeviceptr)UINT64_MAX, 2u),
+                 "w32b cg-patch u64max: unique_indexed handles [0, 0] and [UINT64_MAX, UINT64_MAX]");
+        rt_cg_alloc_idx_free(&idx1);
+
+        /* Overflowing entry in alloc log sets has_overflow and fails closed for ALL queries. */
+        CUdeviceptr p3[2] = { (CUdeviceptr)0x100000000ULL, (CUdeviceptr)(UINT64_MAX - 1u) };
+        size_t b3[2] = { 64u, 3u };
+        RtCgAllocLog lg3 = { p3, b3, 2, 2, true, false };
+        rt_cg_alloc_idx_build(&lg3, &idx1);
+        st_check(idx1.has_overflow && !idx1.valid &&
+                 !rt_plan_cgp_unique_indexed(&idx1, (CUdeviceptr)0x100000000ULL, 64u),
+                 "w32b cg-patch u64max: overflowing alloc-log entry fails closed for all uniqueness queries");
+        rt_cg_alloc_idx_free(&idx1);
+
+        /* 0b. rt_plan_cgp_scalar_clash: [UINT64_MAX-1, UINT64_MAX], [UINT64_MAX, UINT64_MAX], and 3B overflow. */
+        RtCompiledPlan *epl = (RtCompiledPlan *)calloc(1, sizeof(RtCompiledPlan));
+        RtPlanOp *eops = (RtPlanOp *)calloc(2, sizeof(RtPlanOp));
+        if (epl && eops) {
+            epl->ops = eops;
+            epl->n_ops = 1;
+            eops[0].kind = POP_FILL;
+            eops[0].scalar.val.u64 = UINT64_MAX;
+            RtCgpBufDesc ed[5] = {
+                { (CUdeviceptr)(UINT64_MAX - 1u), 2u, 2u, true },
+                { (CUdeviceptr)UINT64_MAX, 1u, 1u, true },
+                { (CUdeviceptr)(UINT64_MAX - 3u), 2u, 2u, true }, /* [UINT64_MAX-3, UINT64_MAX-2]: no clash */
+                { (CUdeviceptr)(UINT64_MAX - 1u), 3u, 3u, true }, /* 3B overflow: must fail closed */
+                { (CUdeviceptr)0x200000000ULL, 0u, 0u, true }     /* 0B empty: must fail closed */
+            };
+            RtCgpInterval eiv[8];
+            uint64_t esm[16];
+            uint8_t esa[16];
+            rt_plan_cgp_scalar_clash(epl, ed, 5, eiv, esm, esa);
+            st_check(!ed[0].cand && !ed[1].cand && ed[2].cand && !ed[3].cand && !ed[4].cand,
+                     "w32b cg-patch u64max: scalar_clash hits UINT64_MAX in 2B/1B ranges and rejects overflow/empty");
+
+            /* Also verify scalar UINT64_MAX - 1 hits [UINT64_MAX-1, UINT64_MAX] but not [UINT64_MAX, UINT64_MAX]. */
+            eops[0].scalar.val.u64 = UINT64_MAX - 1u;
+            RtCgpBufDesc ed2[2] = {
+                { (CUdeviceptr)(UINT64_MAX - 1u), 2u, 2u, true },
+                { (CUdeviceptr)UINT64_MAX, 1u, 1u, true }
+            };
+            rt_plan_cgp_scalar_clash(epl, ed2, 2, eiv, esm, esa);
+            st_check(!ed2[0].cand && ed2[1].cand,
+                     "w32b cg-patch u64max: scalar_clash distinguishes UINT64_MAX-1 vs UINT64_MAX");
+        }
+        free(eops);
+        free(epl);
+
+        /* 0c. rt_cgp_match & rt_cgp_poison_range: [0, 0], [UINT64_MAX-1, UINT64_MAX], [UINT64_MAX, UINT64_MAX], overflow. */
+        RtCgpBufDesc eb[3] = {
+            { (CUdeviceptr)0u, 1u, 1u, true },
+            { (CUdeviceptr)(UINT64_MAX - 1u), 2u, 2u, true },
+            { (CUdeviceptr)0x200000000ULL, 64u, 64u, true }
+        };
+        bool eok[3] = { true, true, true };
+        RtCgpInterval eiv[3] = {
+            { 0u, 0u, 0 }, { UINT64_MAX - 1u, UINT64_MAX, 1 }, { 0x200000000ULL, 0x20000003fULL, 2 }
+        };
+        uint64_t esm[8], esam[8];
+        uint8_t esha[8];
+        RtCgPatch ep;
+        memset(&ep, 0, sizeof(ep));
+        ep.nbuf = 3;
+        ep.desc = eb;
+        ep.ok = eok;
+        rt_cgp_segtree_build_inplace(&ep.tree, eiv, 3, esm, esam, esha, false);
+        st_check(rt_cgp_match(&ep, (CUdeviceptr)0u) == 0 &&
+                 rt_cgp_match(&ep, (CUdeviceptr)1u) == -1 &&
+                 rt_cgp_match(&ep, (CUdeviceptr)(UINT64_MAX - 2u)) == -1 &&
+                 rt_cgp_match(&ep, (CUdeviceptr)(UINT64_MAX - 1u)) == 1 &&
+                 rt_cgp_match(&ep, (CUdeviceptr)UINT64_MAX) == 1,
+                 "w32b cg-patch u64max: rt_cgp_match exact on [0, 0] and [UINT64_MAX-1, UINT64_MAX]");
+        /* 0-byte poison is a no-op. */
+        rt_cgp_poison_range(&ep, (CUdeviceptr)0u, 0u, -1);
+        st_check(eok[0] && eok[1] && eok[2], "w32b cg-patch u64max: 0-byte poison_range is a no-op");
+        /* Poison [0, 0] hits only b=0. */
+        rt_cgp_poison_range(&ep, (CUdeviceptr)0u, 1u, -1);
+        st_check(!eok[0] && eok[1] && eok[2], "w32b cg-patch u64max: poison_range hits [0, 0]");
+        /* Poison [UINT64_MAX, UINT64_MAX] hits b=1 ([UINT64_MAX-1, UINT64_MAX]), leaves b=2 alive. */
+        rt_cgp_poison_range(&ep, (CUdeviceptr)UINT64_MAX, 1u, -1);
+        st_check(!eok[0] && !eok[1] && eok[2], "w32b cg-patch u64max: poison_range at UINT64_MAX hits [UINT64_MAX-1, UINT64_MAX]");
+        /* Overflowing poison (UINT64_MAX-1, 3) fails closed and poisons b=2 even with keep=2. */
+        rt_cgp_poison_range(&ep, (CUdeviceptr)(UINT64_MAX - 1u), 3u, 2);
+        st_check(ep.all_poisoned && !eok[0] && !eok[1] && !eok[2] && ep.tree.seg_has_alive[1u] == 0u,
+                 "w32b cg-patch u64max: overflowing poison_range fails closed and poisons all candidates");
+
+        /* 0d. rt_cgp_create_with_api end-to-end on [UINT64_MAX-1, UINT64_MAX], [UINT64_MAX, UINT64_MAX], and overflow/empty. */
+        RtCgPatchApi kapi;
+        memset(&kapi, 0, sizeof(kapi));
+        kapi.get_nodes = st_w32b_cgp_k_get_nodes;
+        kapi.node_type = st_w32b_cgp_k_node_type;
+        kapi.kn_get = st_w32b_cgp_k_kn_get;
+        kapi.kn_set = st_w32b_cgp_k_kn_set;
+        kapi.fn_pinfo = st_w32b_cgp_k_fn_pinfo;
+
+        g_st_w32b_kparam_word = UINT64_MAX;
+        RtCgpBufDesc cb_2b[1] = { { (CUdeviceptr)(UINT64_MAX - 1u), 2u, 2u, true } };
+        RtCgPatch *cp = rt_cgp_create_with_api(NULL, &kapi, (CUgraph)(uintptr_t)0x5001, cb_2b, 1);
+        st_check(cp != NULL && cp->ok[0] && cp->n_sites == 1 && cp->sites[0].delta == 1u,
+                 "w32b cg-patch u64max: rt_cgp_create accepts [UINT64_MAX-1, UINT64_MAX] matching UINT64_MAX");
+        rt_cgp_free(NULL, cp);
+
+        RtCgpBufDesc cb_1b[1] = { { (CUdeviceptr)UINT64_MAX, 1u, 1u, true } };
+        cp = rt_cgp_create_with_api(NULL, &kapi, (CUgraph)(uintptr_t)0x5002, cb_1b, 1);
+        st_check(cp != NULL && cp->ok[0] && cp->n_sites == 1 && cp->sites[0].delta == 0u,
+                 "w32b cg-patch u64max: rt_cgp_create accepts [UINT64_MAX, UINT64_MAX] matching UINT64_MAX");
+        rt_cgp_free(NULL, cp);
+
+        RtCgpBufDesc cb_ovf[2] = {
+            { (CUdeviceptr)0x200000000ULL, 64u, 64u, true },
+            { (CUdeviceptr)(UINT64_MAX - 1u), 3u, 3u, true }
+        };
+        cp = rt_cgp_create_with_api(NULL, &kapi, (CUgraph)(uintptr_t)0x5003, cb_ovf, 2);
+        st_check(cp == NULL, "w32b cg-patch u64max: rt_cgp_create rejects overflowing 3B candidate at UINT64_MAX-1");
+
+        RtCgpBufDesc cb_zero[1] = { { (CUdeviceptr)0x200000000ULL, 0u, 0u, true } };
+        cp = rt_cgp_create_with_api(NULL, &kapi, (CUgraph)(uintptr_t)0x5004, cb_zero, 1);
+        st_check(cp == NULL, "w32b cg-patch u64max: rt_cgp_create rejects 0-byte candidate");
+
+        /* OOM bits 7 & 8 during rt_cgp_create_with_api -> NULL with 0 leaks. */
+        atomic_store(&g_rt_scratch_oom_mask, 1u << 7);
+        cp = rt_cgp_create_with_api(NULL, &kapi, (CUgraph)(uintptr_t)0x5005, cb_2b, 1);
+        st_check(cp == NULL, "w32b cg-patch oom: rt_cgp_create returns NULL cleanly on bit-7 OOM");
+        atomic_store(&g_rt_scratch_oom_mask, 1u << 8);
+        cp = rt_cgp_create_with_api(NULL, &kapi, (CUgraph)(uintptr_t)0x5006, cb_2b, 1);
+        atomic_store(&g_rt_scratch_oom_mask, 0u);
+        st_check(cp == NULL, "w32b cg-patch oom: rt_cgp_create returns NULL cleanly on bit-8 OOM");
+    }
+
+    /* 1. Randomized equivalence for rt_plan_cgp_unique_indexed vs exact __uint128_t brute-force oracle
+     * (including [0, 0], [UINT64_MAX-1, UINT64_MAX], zero-byte blockers, nested & duplicate ranges). */
+    CUdeviceptr log_ptrs[MAX_N];
+    size_t log_bytes[MAX_N];
+    for (int tc = 0; tc < 256 && uniq_ok; ++tc) {
+        int na = (int)(st_w32b_xorshift64(&rng) % (MAX_N + 1));
+        for (int k = 0; k < na; ++k) {
+            uint64_t r = st_w32b_xorshift64(&rng);
+            if (k == 0 && (tc % 7 == 0)) {
+                log_ptrs[k] = (CUdeviceptr)0u;
+                log_bytes[k] = 1u;
+            } else if (k == 1 && (tc % 7 == 1)) {
+                log_ptrs[k] = (CUdeviceptr)(UINT64_MAX - 1u);
+                log_bytes[k] = 2u;
+            } else if (k == 2 && (tc % 7 == 2)) {
+                log_ptrs[k] = (CUdeviceptr)UINT64_MAX;
+                log_bytes[k] = 1u;
+            } else {
+                log_ptrs[k] = (CUdeviceptr)(0x100000000ULL + (r % 512u));
+                log_bytes[k] = (r % 13u == 0u) ? 0u : (size_t)(1u + ((r >> 16) % 64u));
+            }
+        }
+        RtCgAllocLog lg = { log_ptrs, log_bytes, na, na, true, false };
+        RtCgAllocIdx idx;
+        rt_cg_alloc_idx_build(&lg, &idx);
+        for (int q = 0; q < 64 && uniq_ok; ++q) {
+            CUdeviceptr base;
+            size_t span;
+            if (q < na && (q & 1)) {
+                base = log_ptrs[q];
+                span = log_bytes[q] ? log_bytes[q] : 1u;
+            } else if (q == 62) {
+                base = (CUdeviceptr)(UINT64_MAX - 1u);
+                span = (tc & 1) ? 2u : 3u;
+            } else if (q == 63) {
+                base = (CUdeviceptr)0u;
+                span = 1u;
+            } else {
+                uint64_t r = st_w32b_xorshift64(&rng);
+                base = (CUdeviceptr)(0x100000000ULL + (r % 540u));
+                span = (r % 17u == 0u) ? 0u : (size_t)(1u + ((r >> 16) % 64u));
+            }
+            bool got = rt_plan_cgp_unique_indexed(&idx, base, span);
+            int hits = 0;
+            bool exact = false;
+            bool q_valid = span > 0u && ((__uint128_t)base + (__uint128_t)(span - 1u) <= (__uint128_t)UINT64_MAX);
+            if (q_valid && na > 0) {
+                __uint128_t q_lo = (__uint128_t)base;
+                __uint128_t q_last = q_lo + (__uint128_t)(span - 1u);
+                for (int k = 0; k < na; ++k) {
+                    if (log_bytes[k] == 0u) {
+                        if (log_ptrs[k] != 0u && q_lo <= (__uint128_t)log_ptrs[k] &&
+                            (__uint128_t)log_ptrs[k] <= q_last) {
+                            hits++;
+                            exact = false;
+                        }
+                        continue;
+                    }
+                    __uint128_t e_lo = (__uint128_t)log_ptrs[k];
+                    __uint128_t e_last = e_lo + (__uint128_t)(log_bytes[k] - 1u);
+                    if (e_lo <= q_last && q_lo <= e_last) {
+                        hits++;
+                        exact = (log_ptrs[k] == base && log_bytes[k] >= span);
+                    }
+                }
+            }
+            bool ref = (hits == 1 && exact);
+            if (got != ref) uniq_ok = false;
+        }
+        rt_cg_alloc_idx_free(&idx);
+    }
+    /* Verify bit-9 OOM fails closed (idx.valid == false, 0 leaks). */
+    log_ptrs[0] = (CUdeviceptr)0x100000000ULL;
+    log_bytes[0] = 256u;
+    RtCgAllocLog oom_lg = { log_ptrs, log_bytes, 1, 1, true, false };
+    RtCgAllocIdx oom_idx;
+    atomic_store(&g_rt_scratch_oom_mask, 1u << 9);
+    rt_cg_alloc_idx_build(&oom_lg, &oom_idx);
+    atomic_store(&g_rt_scratch_oom_mask, 0u);
+    st_check(!oom_idx.valid && !rt_plan_cgp_unique_indexed(&oom_idx, log_ptrs[0], 256u),
+             "w32b cg-patch bigo: alloc-log index fails closed cleanly on bit-9 OOM");
+    rt_cg_alloc_idx_free(&oom_idx);
+    st_check(uniq_ok, "w32b cg-patch bigo: 256 randomized alloc-log uniqueness cases bit-exact vs u128 oracle");
+
+    /* 2. Randomized equivalence for rt_plan_cgp_scalar_clash vs exact __uint128_t oracle. */
+    RtCompiledPlan *pl = (RtCompiledPlan *)calloc(1, sizeof(RtCompiledPlan));
+    RtPlanOp *pl_ops = (RtPlanOp *)calloc(64, sizeof(RtPlanOp));
+    st_check(pl != NULL && pl_ops != NULL, "w32b cg-patch bigo: alloc synthetic plan");
+    if (pl && pl_ops) {
+        pl->ops = pl_ops;
+        RtCgpBufDesc d_got[MAX_N], d_ref[MAX_N];
+        RtCgpInterval iv_buf[MAX_N];
+        uint64_t sm_buf[2 * MAX_N];
+        uint8_t sa_buf[2 * MAX_N];
+        for (int tc = 0; tc < 256 && clash_ok; ++tc) {
+            int nb = (int)(st_w32b_xorshift64(&rng) % (MAX_N + 1));
+            int nops = (int)(st_w32b_xorshift64(&rng) % 64u);
+            pl->n_ops = nops;
+            for (int b = 0; b < nb; ++b) {
+                uint64_t r = st_w32b_xorshift64(&rng);
+                CUdeviceptr base;
+                size_t span;
+                if (b == 0 && (tc % 5 == 0)) {
+                    base = (CUdeviceptr)(UINT64_MAX - 1u);
+                    span = (tc & 1) ? 2u : 3u;
+                } else if (b == 1 && (tc % 5 == 1)) {
+                    base = (CUdeviceptr)UINT64_MAX;
+                    span = 1u;
+                } else {
+                    base = (r % 9u == 0u) ? (CUdeviceptr)(r % 1024u)
+                                          : (CUdeviceptr)(0x200000000ULL + (r % 512u));
+                    span = (r % 19u == 0u) ? 0u : (size_t)(1u + ((r >> 16) % 64u));
+                }
+                d_got[b] = d_ref[b] = (RtCgpBufDesc){ base, span, span, (r & 1u) != 0u };
+            }
+            for (int i = 0; i < nops; ++i) {
+                uint64_t r = st_w32b_xorshift64(&rng);
+                pl->ops[i].kind = POP_FILL;
+                pl->ops[i].klaunch = NULL;
+                if (i == 0 && (tc % 4 == 0)) pl->ops[i].scalar.val.u64 = UINT64_MAX;
+                else if (i == 1 && (tc % 4 == 1)) pl->ops[i].scalar.val.u64 = UINT64_MAX - 1u;
+                else pl->ops[i].scalar.val.u64 = (r % 5u == 0u) ? (r % 256u)
+                                                                : (0x200000000ULL + (r % 540u));
+            }
+            rt_plan_cgp_scalar_clash(pl, d_got, nb, iv_buf, sm_buf, sa_buf);
+            for (int b = 0; b < nb; ++b) {
+                if (!d_ref[b].cand) continue;
+                if ((uint64_t)d_ref[b].base < (UINT64_C(1) << 32) || d_ref[b].span == 0u ||
+                    ((__uint128_t)d_ref[b].base + (__uint128_t)(d_ref[b].span - 1u) > (__uint128_t)UINT64_MAX))
+                    d_ref[b].cand = false;
+            }
+            for (int i = 0; i < nops; ++i) {
+                __uint128_t v = (__uint128_t)pl->ops[i].scalar.val.u64;
+                for (int b = 0; b < nb; ++b) {
+                    if (!d_ref[b].cand) continue;
+                    __uint128_t lo = (__uint128_t)d_ref[b].base;
+                    __uint128_t last = lo + (__uint128_t)(d_ref[b].span - 1u);
+                    if (v >= lo && v <= last) d_ref[b].cand = false;
+                }
+            }
+            for (int b = 0; b < nb; ++b)
+                if (d_got[b].cand != d_ref[b].cand) clash_ok = false;
+        }
+    }
+    free(pl_ops);
+    free(pl);
+    st_check(clash_ok, "w32b cg-patch bigo: 256 randomized scalar-clash cases bit-exact vs u128 oracle");
+
+    /* 3. Randomized equivalence for rt_cgp_match & rt_cgp_poison_range vs exact __uint128_t oracle
+     * (including [0, 0], [UINT64_MAX-1, UINT64_MAX], nested/overlapping ranges, keep, and overflow). */
+    for (int tc = 0; tc < 256 && cgp_ok; ++tc) {
+        int nb = 1 + (int)(st_w32b_xorshift64(&rng) % MAX_N);
+        RtCgpBufDesc bufs[MAX_N];
+        RtCgpInterval iv[MAX_N];
+        uint64_t seg_max[2 * MAX_N], seg_alive_max[2 * MAX_N];
+        uint8_t seg_has_alive[2 * MAX_N];
+        bool ok_got[MAX_N], ok_ref[MAX_N];
+        for (int b = 0; b < nb; ++b) {
+            uint64_t r = st_w32b_xorshift64(&rng);
+            CUdeviceptr base;
+            size_t span;
+            if (b == 0 && (tc % 6 == 0)) {
+                base = (CUdeviceptr)0u;
+                span = 1u;
+            } else if (b == 1 && (tc % 6 == 1)) {
+                base = (CUdeviceptr)(UINT64_MAX - 1u);
+                span = 2u;
+            } else if (b == 2 && (tc % 6 == 2)) {
+                base = (CUdeviceptr)UINT64_MAX;
+                span = 1u;
+            } else {
+                base = (CUdeviceptr)(0x300000000ULL + (r % 512u));
+                span = (size_t)(1u + ((r >> 16) % 96u));
+            }
+            uint64_t last = 0u;
+            (void)rt_closed_range_u64((uint64_t)base, (uint64_t)span, &last);
+            bufs[b] = (RtCgpBufDesc){ base, span, span, true };
+            iv[b] = (RtCgpInterval){ (uint64_t)base, last, b };
+            ok_got[b] = ok_ref[b] = true;
+        }
+        RtCgPatch patch;
+        memset(&patch, 0, sizeof(patch));
+        patch.nbuf = nb;
+        patch.desc = bufs;
+        patch.ok = ok_got;
+        rt_cgp_segtree_build_inplace(&patch.tree, iv, nb, seg_max, seg_alive_max, seg_has_alive, false);
+
+        for (int q = 0; q < 64 && cgp_ok; ++q) {
+            uint64_t r = st_w32b_xorshift64(&rng);
+            CUdeviceptr v = (q == 0) ? (CUdeviceptr)0u
+                          : (q == 1) ? (CUdeviceptr)(UINT64_MAX - 1u)
+                          : (q == 2) ? (CUdeviceptr)UINT64_MAX
+                                     : (CUdeviceptr)(0x300000000ULL + (r % 640u));
+            int got = rt_cgp_match(&patch, v);
+            bool any_ref = false;
+            for (int b = 0; b < nb; ++b) {
+                __uint128_t lo = (__uint128_t)bufs[b].base;
+                __uint128_t last = lo + (__uint128_t)(bufs[b].span - 1u);
+                if ((__uint128_t)v >= lo && (__uint128_t)v <= last) any_ref = true;
+            }
+            if (any_ref) {
+                if (got < 0 || got >= nb) {
+                    cgp_ok = false;
+                } else {
+                    __uint128_t lo = (__uint128_t)bufs[got].base;
+                    __uint128_t last = lo + (__uint128_t)(bufs[got].span - 1u);
+                    if ((__uint128_t)v < lo || (__uint128_t)v > last) cgp_ok = false;
+                }
+            } else if (got != -1) {
+                cgp_ok = false;
+            }
+        }
+        for (int q = 0; q < 16 && cgp_ok; ++q) {
+            uint64_t r = st_w32b_xorshift64(&rng);
+            CUdeviceptr lo;
+            uint64_t bytes;
+            if (q == 0) { lo = (CUdeviceptr)0u; bytes = 1u; }
+            else if (q == 1) { lo = (CUdeviceptr)(UINT64_MAX - 1u); bytes = 2u; }
+            else if (q == 15 && (tc % 8 == 0)) { lo = (CUdeviceptr)(UINT64_MAX - 1u); bytes = 3u; }
+            else { lo = (CUdeviceptr)(0x300000000ULL + (r % 580u)); bytes = 1u + ((r >> 16) % 64u); }
+            int keep = (q & 1) ? -1 : (int)(r % (uint64_t)nb);
+            rt_cgp_poison_range(&patch, lo, bytes, keep);
+            if (bytes > 0u) {
+                if ((__uint128_t)lo + (__uint128_t)(bytes - 1u) > (__uint128_t)UINT64_MAX) {
+                    for (int b = 0; b < nb; ++b) ok_ref[b] = false;
+                } else {
+                    __uint128_t q_lo = (__uint128_t)lo;
+                    __uint128_t q_last = q_lo + (__uint128_t)(bytes - 1u);
+                    for (int b = 0; b < nb; ++b) {
+                        __uint128_t b_lo = (__uint128_t)bufs[b].base;
+                        __uint128_t b_last = b_lo + (__uint128_t)(bufs[b].span - 1u);
+                        if (b != keep && b_lo <= q_last && q_lo <= b_last) ok_ref[b] = false;
+                    }
+                }
+            }
+            for (int b = 0; b < nb; ++b)
+                if (ok_got[b] != ok_ref[b]) cgp_ok = false;
+        }
+    }
+    st_check(cgp_ok, "w32b cg-patch bigo: 256 randomized rt_cgp_match & rt_cgp_poison_range cases exact vs u128 oracle");
+
+    /* 4. Large-scale disjoint AND adversarial nested enclosing-interval scaling tests (N = 4,096).
+     * Proves strict worst-case O((k + 1) log N) even with arr[0] = [0x100000000, +0x1000000000)
+     * enclosing all 4,095 small intervals (which degenerated to O(N^2) under prefix-max walkback). */
+    enum { N_BIG = 4096 };
+    CUdeviceptr *b_ptrs = (CUdeviceptr *)malloc(N_BIG * sizeof(*b_ptrs));
+    size_t *b_bytes = (size_t *)malloc(N_BIG * sizeof(*b_bytes));
+    RtCgpBufDesc *b_desc = (RtCgpBufDesc *)malloc(N_BIG * sizeof(*b_desc));
+    RtCgpInterval *b_iv = (RtCgpInterval *)malloc(N_BIG * sizeof(*b_iv));
+    uint64_t *b_sm = (uint64_t *)malloc((2u * N_BIG) * sizeof(*b_sm));
+    uint64_t *b_sam = (uint64_t *)malloc((2u * N_BIG) * sizeof(*b_sam));
+    uint8_t *b_sha = (uint8_t *)malloc((2u * N_BIG) * sizeof(*b_sha));
+    bool *b_ok = (bool *)malloc(N_BIG * sizeof(*b_ok));
+    RtCompiledPlan *sc_pl = (RtCompiledPlan *)calloc(1, sizeof(RtCompiledPlan));
+    RtPlanOp *sc_ops = (RtPlanOp *)calloc(N_BIG, sizeof(RtPlanOp));
+    st_check(b_ptrs && b_bytes && b_desc && b_iv && b_sm && b_sam && b_sha && b_ok && sc_pl && sc_ops,
+             "w32b cg-patch bigo: alloc 4096-scale buffers");
+    if (b_ptrs && b_bytes && b_desc && b_iv && b_sm && b_sam && b_sha && b_ok && sc_pl && sc_ops) {
+        /* 4a. Disjoint 4,096 scale. */
+        for (int i = 0; i < N_BIG; ++i) {
+            int rev = N_BIG - 1 - i;
+            CUdeviceptr base = (CUdeviceptr)((UINT64_C(1) << 34) + (uint64_t)rev * 4096u);
+            b_ptrs[i] = base;
+            b_bytes[i] = 2048u;
+            b_desc[i] = (RtCgpBufDesc){ base, 2048u, 2048u, true };
+            b_iv[i] = (RtCgpInterval){ (uint64_t)base, (uint64_t)base + 2047u, i };
+            b_ok[i] = true;
+        }
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        RtCgAllocLog lg = { b_ptrs, b_bytes, N_BIG, N_BIG, true, false };
+        RtCgAllocIdx idx;
+        rt_cg_alloc_idx_build(&lg, &idx);
+        int uniq_hits = 0;
+        for (int i = 0; i < N_BIG; ++i)
+            uniq_hits += rt_plan_cgp_unique_indexed(&idx, b_ptrs[i], 2048u) ? 1 : 0;
+        rt_cg_alloc_idx_free(&idx);
+
+        RtCgPatch patch;
+        memset(&patch, 0, sizeof(patch));
+        patch.nbuf = N_BIG;
+        patch.desc = b_desc;
+        patch.ok = b_ok;
+        rt_cgp_segtree_build_inplace(&patch.tree, b_iv, N_BIG, b_sm, b_sam, b_sha, false);
+        int match_hits = 0;
+        for (int i = 0; i < N_BIG; ++i) {
+            if (rt_cgp_match(&patch, b_desc[i].base + 128u) == i) match_hits++;
+            rt_cgp_poison_range(&patch, b_desc[i].base, 2048u, i);
+        }
+        int still_ok = 0;
+        for (int i = 0; i < N_BIG; ++i) still_ok += b_ok[i] ? 1 : 0;
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double disj_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+        printf("[INFO] w32b cg-patch bigo (disjoint 4096): alloc-uniq + match + poison elapsed=%.3f ms\n", disj_ms);
+        st_check(uniq_hits == N_BIG && match_hits == N_BIG && still_ok == N_BIG,
+                 "w32b cg-patch bigo: disjoint 4096-scale alloc-log, match, and poison-range 100% exact");
+
+        /* 4b. Adversarial nested enclosing-interval 4,096 scale:
+         * arr[0] = [0x100000000, 0x100000000 + 0x1000000000 - 1] encloses 4,095 small disjoint intervals. */
+        const uint64_t enc_base = 0x100000000ULL;
+        const uint64_t enc_span = 0x1000000000ULL;
+        b_ptrs[0] = (CUdeviceptr)enc_base;
+        b_bytes[0] = (size_t)enc_span;
+        b_desc[0] = (RtCgpBufDesc){ (CUdeviceptr)enc_base, (size_t)enc_span, (size_t)enc_span, true };
+        b_iv[0] = (RtCgpInterval){ enc_base, enc_base + enc_span - 1u, 0 };
+        b_ok[0] = true;
+        for (int i = 1; i < N_BIG; ++i) {
+            uint64_t base = enc_base + (uint64_t)i * 4096u;
+            b_ptrs[i] = (CUdeviceptr)base;
+            b_bytes[i] = 2048u;
+            b_desc[i] = (RtCgpBufDesc){ (CUdeviceptr)base, 2048u, 2048u, true };
+            b_iv[i] = (RtCgpInterval){ base, base + 2047u, i };
+            b_ok[i] = true;
+        }
+        /* Nested alloc-log uniqueness: every query overlaps arr[0] -> all 4,096 must return false in O(N log N). */
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        RtCgAllocLog nlg = { b_ptrs, b_bytes, N_BIG, N_BIG, true, false };
+        rt_cg_alloc_idx_build(&nlg, &idx);
+        int nested_uniq_false = 0;
+        for (int i = 0; i < N_BIG; ++i)
+            nested_uniq_false += rt_plan_cgp_unique_indexed(&idx, b_ptrs[i], b_bytes[i]) ? 0 : 1;
+        rt_cg_alloc_idx_free(&idx);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double nested_uniq_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+
+        /* Nested rt_cgp_match + rt_cgp_poison_range:
+         * Keep arr[0] alive across 4,095 gap queries (keep = 0) AND match 4,096 points, then poison arr[0]. */
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        memset(&patch, 0, sizeof(patch));
+        patch.nbuf = N_BIG;
+        patch.desc = b_desc;
+        patch.ok = b_ok;
+        rt_cgp_segtree_build_inplace(&patch.tree, b_iv, N_BIG, b_sm, b_sam, b_sha, false);
+        int nested_match_ok = 0;
+        for (int i = 0; i < N_BIG; ++i) {
+            CUdeviceptr pt = (i == 0) ? (CUdeviceptr)(enc_base + 128u) : (CUdeviceptr)(b_desc[i].base + 128u);
+            int m = rt_cgp_match(&patch, pt);
+            if (m >= 0 && pt >= b_desc[m].base && (uint64_t)(pt - b_desc[m].base) < (uint64_t)b_desc[m].span)
+                nested_match_ok++;
+            /* Gap [base + 2560, base + 3071] lies strictly inside arr[0] and misses all small intervals! */
+            rt_cgp_poison_range(&patch, (CUdeviceptr)(enc_base + (uint64_t)i * 4096u + 2560u), 512u, 0);
+        }
+        int nested_gap_alive = 0;
+        for (int i = 0; i < N_BIG; ++i) nested_gap_alive += b_ok[i] ? 1 : 0;
+        /* Now poison [b_desc[i].base, +2048) with keep = i for i = 1..N_BIG-1: drops arr[0], keeps all 1..N_BIG-1! */
+        for (int i = 1; i < N_BIG; ++i)
+            rt_cgp_poison_range(&patch, b_desc[i].base, 2048u, i);
+        int nested_post_alive = 0;
+        for (int i = 1; i < N_BIG; ++i) nested_post_alive += b_ok[i] ? 1 : 0;
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double nested_mp_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+
+        /* Nested rt_plan_cgp_scalar_clash: 4,096 scalars hitting gap inside arr[0] + every odd small interval. */
+        sc_pl->ops = sc_ops;
+        sc_pl->n_ops = N_BIG;
+        for (int i = 0; i < N_BIG; ++i) {
+            b_desc[i].cand = true;
+            sc_ops[i].kind = POP_FILL;
+            sc_ops[i].klaunch = NULL;
+            sc_ops[i].scalar.val.u64 = (i & 1) ? ((uint64_t)b_desc[i].base + 16u)
+                                                : (enc_base + (uint64_t)i * 4096u + 2560u);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        rt_plan_cgp_scalar_clash(sc_pl, b_desc, N_BIG, b_iv, b_sam, b_sha);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double nested_sc_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+        bool nested_sc_exact = !b_desc[0].cand;
+        for (int i = 1; i < N_BIG && nested_sc_exact; ++i) {
+            bool want = ((i & 1) == 0);
+            if (b_desc[i].cand != want) nested_sc_exact = false;
+        }
+
+        printf("[INFO] w32b cg-patch bigo (nested 4096): uniq=%.3f ms, match+poison=%.3f ms, scalar-clash=%.3f ms\n",
+               nested_uniq_ms, nested_mp_ms, nested_sc_ms);
+        st_check(nested_uniq_false == N_BIG,
+                 "w32b cg-patch bigo: nested 4096 alloc-log uniqueness 100% exact");
+        st_check(nested_match_ok == N_BIG && nested_gap_alive == N_BIG && !b_ok[0] && nested_post_alive == N_BIG - 1,
+                 "w32b cg-patch bigo: nested 4096 rt_cgp_match & rt_cgp_poison_range 100% exact");
+        st_check(nested_sc_exact,
+                 "w32b cg-patch bigo: nested 4096 rt_plan_cgp_scalar_clash 100% exact");
+
+        /* 4c. Repeated-overflow O(1) idempotence regression (N = 4,096 candidates x 4,096 overflowing calls):
+         * covers keep=-1, keep=0, and rt_cgp_scan_addr (ext_ok=false and overflowing range). */
+        for (int i = 0; i < N_BIG; ++i) {
+            uint64_t base = enc_base + (uint64_t)(i + 1) * 4096u;
+            b_desc[i] = (RtCgpBufDesc){ (CUdeviceptr)base, 2048u, 2048u, true };
+            b_iv[i] = (RtCgpInterval){ base, base + 2047u, i };
+            b_ok[i] = true;
+        }
+        memset(&patch, 0, sizeof(patch));
+        patch.nbuf = N_BIG;
+        patch.desc = b_desc;
+        patch.ok = b_ok;
+        rt_cgp_segtree_build_inplace(&patch.tree, b_iv, N_BIG, b_sm, b_sam, b_sha, false);
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int i = 0; i < N_BIG; ++i) {
+            rt_cgp_poison_range(&patch, (CUdeviceptr)(UINT64_MAX - 1u), 3u, -1);
+            rt_cgp_poison_range(&patch, (CUdeviceptr)(UINT64_MAX - 1u), 3u, 0);
+            bool any_dummy = false;
+            (void)rt_cgp_scan_addr(&patch, 0, 0u, (CUdeviceptr)(UINT64_MAX - 1u), 3u, true, &any_dummy);
+            (void)rt_cgp_scan_addr(&patch, 0, 0u, (CUdeviceptr)enc_base, 0u, false, &any_dummy);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double rep_ovf_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+        bool rep_ovf_all_dead = patch.all_poisoned && patch.tree.seg_has_alive[1u] == 0u;
+        for (int i = 0; i < N_BIG && rep_ovf_all_dead; ++i)
+            if (b_ok[i]) rep_ovf_all_dead = false;
+
+        /* Also verify first-call keep=0 and first-call rt_cgp_scan_addr(ext_ok=false) both poison all. */
+        for (int i = 0; i < N_BIG; ++i) {
+            uint64_t base = enc_base + (uint64_t)(i + 1) * 4096u;
+            b_iv[i] = (RtCgpInterval){ base, base + 2047u, i };
+            b_ok[i] = true;
+        }
+        memset(&patch, 0, sizeof(patch));
+        patch.nbuf = N_BIG;
+        patch.desc = b_desc;
+        patch.ok = b_ok;
+        rt_cgp_segtree_build_inplace(&patch.tree, b_iv, N_BIG, b_sm, b_sam, b_sha, false);
+        rt_cgp_poison_range(&patch, (CUdeviceptr)(UINT64_MAX - 1u), 3u, 0);
+        bool keep0_ovf_dead = patch.all_poisoned && patch.tree.seg_has_alive[1u] == 0u && !b_ok[0] && !b_ok[N_BIG - 1];
+
+        for (int i = 0; i < N_BIG; ++i) {
+            uint64_t base = enc_base + (uint64_t)(i + 1) * 4096u;
+            b_iv[i] = (RtCgpInterval){ base, base + 2047u, i };
+            b_ok[i] = true;
+        }
+        memset(&patch, 0, sizeof(patch));
+        patch.nbuf = N_BIG;
+        patch.desc = b_desc;
+        patch.ok = b_ok;
+        rt_cgp_segtree_build_inplace(&patch.tree, b_iv, N_BIG, b_sm, b_sam, b_sha, false);
+        bool scan_any = false;
+        bool scan_rc = rt_cgp_scan_addr(&patch, 0, 0u, (CUdeviceptr)(UINT64_MAX - 1u), 3u, true, &scan_any);
+        bool scan_ovf_dead = scan_rc && !scan_any && patch.all_poisoned &&
+                             patch.tree.seg_has_alive[1u] == 0u && !b_ok[0] && !b_ok[N_BIG - 1];
+
+        /* 4d. End-to-end rt_cgp_create_with_api probe: 4,096 candidates + 4,096 overflowing memcpy/memset nodes
+         * must break on the 1st overflowing node (call counter == 1, NOT 4,096), return NULL, and leak 0 B. */
+        RtCgPatchApi ovf_api;
+        memset(&ovf_api, 0, sizeof(ovf_api));
+        ovf_api.get_nodes = st_w32b_cgp_ovf_get_nodes;
+        ovf_api.node_type = st_w32b_cgp_ovf_node_type;
+        ovf_api.kn_get = st_w32b_cgp_k_kn_get;
+        ovf_api.kn_set = st_w32b_cgp_k_kn_set;
+        ovf_api.fn_pinfo = st_w32b_cgp_k_fn_pinfo;
+        ovf_api.mc_get = st_w32b_cgp_ovf_mc_get;
+        ovf_api.mc_set = st_w32b_cgp_ovf_mc_set;
+        ovf_api.ms_get = st_w32b_cgp_ovf_ms_get;
+        ovf_api.ms_set = st_w32b_cgp_ovf_ms_set;
+
+        g_st_w32b_ovf_node_count = N_BIG;
+        g_st_w32b_ovf_first_type = RT_CGN_MEMCPY;
+        g_st_w32b_ovf_ntype_calls = 0u;
+        g_st_w32b_ovf_mc_calls = 0u;
+        g_st_w32b_ovf_ms_calls = 0u;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        RtCgPatch *ovf_cp_mc = rt_cgp_create_with_api(NULL, &ovf_api, (CUgraph)(uintptr_t)0x6101, b_desc, N_BIG);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double e2e_ovf_mc_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+        bool e2e_ovf_mc_ok = (ovf_cp_mc == NULL && g_st_w32b_ovf_ntype_calls == 1u &&
+                              g_st_w32b_ovf_mc_calls == 1u && g_st_w32b_ovf_ms_calls == 0u);
+        rt_cgp_free(NULL, ovf_cp_mc);
+
+        g_st_w32b_ovf_first_type = RT_CGN_MEMSET;
+        g_st_w32b_ovf_ntype_calls = 0u;
+        g_st_w32b_ovf_mc_calls = 0u;
+        g_st_w32b_ovf_ms_calls = 0u;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        RtCgPatch *ovf_cp_ms = rt_cgp_create_with_api(NULL, &ovf_api, (CUgraph)(uintptr_t)0x6102, b_desc, N_BIG);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double e2e_ovf_ms_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+        bool e2e_ovf_ms_ok = (ovf_cp_ms == NULL && g_st_w32b_ovf_ntype_calls == 1u &&
+                              g_st_w32b_ovf_ms_calls == 1u && g_st_w32b_ovf_mc_calls == 0u);
+        rt_cgp_free(NULL, ovf_cp_ms);
+
+        /* 4e. Dead-tree upward propagation regression (catches broken ancestor updates in rt_cgp_segtree_kill):
+         * 1 full-range non-overflowing poison kills all 4,096 leaves -> seg_has_alive[1] == 0 (all_poisoned stays false),
+         * then 4,096 repeated full-range poisons must finish in O(1) per call (< 5.0 ms total). */
+        for (int i = 0; i < N_BIG; ++i) {
+            uint64_t base = enc_base + (uint64_t)(i + 1) * 4096u;
+            b_iv[i] = (RtCgpInterval){ base, base + 2047u, i };
+            b_ok[i] = true;
+        }
+        memset(&patch, 0, sizeof(patch));
+        patch.nbuf = N_BIG;
+        patch.desc = b_desc;
+        patch.ok = b_ok;
+        rt_cgp_segtree_build_inplace(&patch.tree, b_iv, N_BIG, b_sm, b_sam, b_sha, false);
+        rt_cgp_poison_range(&patch, (CUdeviceptr)enc_base, enc_span, -1);
+        bool dead_tree_ok = !patch.all_poisoned && patch.tree.seg_has_alive[1u] == 0u;
+        for (int i = 0; i < N_BIG && dead_tree_ok; ++i)
+            if (b_ok[i]) dead_tree_ok = false;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int i = 0; i < N_BIG; ++i)
+            rt_cgp_poison_range(&patch, (CUdeviceptr)enc_base, enc_span, -1);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double dead_tree_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+        dead_tree_ok = dead_tree_ok && !patch.all_poisoned && patch.tree.seg_has_alive[1u] == 0u;
+
+        printf("[INFO] w32b cg-patch bigo (overflow+deadtree 4096): rep_ovf=%.3f ms, e2e_mc=%.3f ms, e2e_ms=%.3f ms, dead_tree=%.3f ms\n",
+               rep_ovf_ms, e2e_ovf_mc_ms, e2e_ovf_ms_ms, dead_tree_ms);
+        st_check(rep_ovf_all_dead && keep0_ovf_dead && scan_ovf_dead,
+                 "w32b cg-patch bigo: repeated overflow poison (keep=-1, keep=0, scan_addr) sets all_poisoned and kills all 4,096");
+        st_check(e2e_ovf_mc_ok && e2e_ovf_ms_ok,
+                 "w32b cg-patch bigo: rt_cgp_create_with_api stops on 1st overflowing memcpy/memset node (1/4096 calls, NULL, 0 leaks)");
+        st_check(dead_tree_ok,
+                 "w32b cg-patch bigo: full-range kill propagates seg_has_alive[1]==0 across all 4,096 candidates");
+
+        /* 4f. Early-exit & partial-rejection regressions (a)-(e):
+         * (a) Opaque first kernel (4,096-node graph),
+         * (b) Logical-size rejection of sole candidate (memset, memcpy, kernel; 4,096-node graph),
+         * (c) Non-overflowing full-range poison killing all 4,096 candidates (node 0 of 4,096),
+         * (d) Partial rejection (2 candidates, b=0 rejected by node 0 -> 0 sites for b=0, live site for b=1),
+         * (e) rt_plan_cgp_scalar_clash dead-root early return (16,384 ops x 128 rounds). */
+        RtCgPatchApi ee_api;
+        memset(&ee_api, 0, sizeof(ee_api));
+        ee_api.get_nodes = st_w32b_ee_get_nodes;
+        ee_api.node_type = st_w32b_ee_node_type;
+        ee_api.kn_get = st_w32b_ee_kn_get;
+        ee_api.kn_set = st_w32b_cgp_k_kn_set;
+        ee_api.fn_pinfo = st_w32b_ee_fn_pinfo;
+        ee_api.mc_get = st_w32b_ee_mc_get;
+        ee_api.mc_set = st_w32b_cgp_ovf_mc_set;
+        ee_api.ms_get = st_w32b_ee_ms_get;
+        ee_api.ms_set = st_w32b_cgp_ovf_ms_set;
+
+        /* (a) Opaque first kernel in 4,096-node graph -> NULL, node_type_calls == 1, 0 leaks, < 5 ms. */
+        g_st_w32b_ee_mode = ST_W32B_CGP_MODE_OPAQUE_K0;
+        g_st_w32b_ee_node_count = N_BIG;
+        g_st_w32b_ee_ntype_calls = 0u;
+        g_st_w32b_ee_base0 = b_desc[0].base;
+        g_st_w32b_ee_span = 64u;
+        g_st_w32b_ee_karg0 = (uint64_t)b_desc[0].base;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        RtCgPatch *ee_opk = rt_cgp_create_with_api(NULL, &ee_api, (CUgraph)(uintptr_t)0x7101, b_desc, N_BIG);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double ee_opk_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+        bool ee_opk_ok = (ee_opk == NULL && g_st_w32b_ee_ntype_calls == 1u);
+        rt_cgp_free(NULL, ee_opk);
+
+        /* (b) Logical-size rejection of sole candidate (memset + memcpy + kernel, 4,096-node graphs). */
+        RtCgpBufDesc sole_desc[1] = {
+            { (CUdeviceptr)0x200000000ULL, 4096u, 1024u, true }
+        };
+        g_st_w32b_ee_base0 = (uint64_t)sole_desc[0].base;
+        g_st_w32b_ee_span = 2048u; /* > limit (1024), <= span (4096), non-overflowing */
+        g_st_w32b_ee_node_count = N_BIG;
+
+        g_st_w32b_ee_mode = ST_W32B_CGP_MODE_LOGSIZE_FILL;
+        g_st_w32b_ee_ntype_calls = 0u;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        RtCgPatch *ee_ls_ms = rt_cgp_create_with_api(NULL, &ee_api, (CUgraph)(uintptr_t)0x7102, sole_desc, 1);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double ee_ls_ms_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+        bool ee_ls_ms_ok = (ee_ls_ms == NULL && g_st_w32b_ee_ntype_calls == 1u);
+        rt_cgp_free(NULL, ee_ls_ms);
+
+        g_st_w32b_ee_mode = ST_W32B_CGP_MODE_LOGSIZE_MCPY;
+        g_st_w32b_ee_ntype_calls = 0u;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        RtCgPatch *ee_ls_mc = rt_cgp_create_with_api(NULL, &ee_api, (CUgraph)(uintptr_t)0x7103, sole_desc, 1);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double ee_ls_mc_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+        bool ee_ls_mc_ok = (ee_ls_mc == NULL && g_st_w32b_ee_ntype_calls == 1u);
+        rt_cgp_free(NULL, ee_ls_mc);
+
+        g_st_w32b_ee_mode = ST_W32B_CGP_MODE_LOGSIZE_KERN;
+        g_st_w32b_ee_ntype_calls = 0u;
+        g_st_w32b_ee_karg0 = (uint64_t)sole_desc[0].base + 1024u; /* delta == limit */
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        RtCgPatch *ee_ls_k = rt_cgp_create_with_api(NULL, &ee_api, (CUgraph)(uintptr_t)0x7104, sole_desc, 1);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double ee_ls_k_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+        bool ee_ls_k_ok = (ee_ls_k == NULL && g_st_w32b_ee_ntype_calls == 1u);
+        rt_cgp_free(NULL, ee_ls_k);
+
+        /* (c) Non-overflowing full-range memset poisoning all 4,096 candidates on node 0 of 4,096. */
+        g_st_w32b_ee_mode = ST_W32B_CGP_MODE_FULLRANGE_MS;
+        g_st_w32b_ee_node_count = N_BIG;
+        g_st_w32b_ee_ntype_calls = 0u;
+        g_st_w32b_ee_base0 = enc_base;
+        g_st_w32b_ee_span = enc_span;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        RtCgPatch *ee_full_ms = rt_cgp_create_with_api(NULL, &ee_api, (CUgraph)(uintptr_t)0x7105, b_desc, N_BIG);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double ee_full_ms_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+        bool ee_full_ms_ok = (ee_full_ms == NULL && g_st_w32b_ee_ntype_calls == 1u);
+        rt_cgp_free(NULL, ee_full_ms);
+
+        /* (d) Partial rejection: 2 candidates, node 0 logical-size rejects b=0, node 1 touches b=0 and b=1. */
+        RtCgpBufDesc part_desc[2] = {
+            { (CUdeviceptr)0x200000000ULL, 4096u, 1024u, true },
+            { (CUdeviceptr)0x200010000ULL, 4096u, 4096u, true }
+        };
+        g_st_w32b_ee_mode = ST_W32B_CGP_MODE_PARTIAL_K;
+        g_st_w32b_ee_node_count = 2u;
+        g_st_w32b_ee_ntype_calls = 0u;
+        g_st_w32b_ee_base0 = (uint64_t)part_desc[0].base;
+        g_st_w32b_ee_base1 = (uint64_t)part_desc[1].base;
+        g_st_w32b_ee_span = 2048u; /* node 0 memset exceeds b=0 limit (1024) */
+        g_st_w32b_ee_karg0 = (uint64_t)part_desc[0].base;
+        g_st_w32b_ee_karg1 = (uint64_t)part_desc[1].base;
+        RtCgPatch *ee_part_k = rt_cgp_create_with_api(NULL, &ee_api, (CUgraph)(uintptr_t)0x7106, part_desc, 2);
+        bool ee_part_k_ok = (ee_part_k != NULL && !ee_part_k->ok[0] && ee_part_k->ok[1] &&
+                             ee_part_k->count[0] == 0 && ee_part_k->count[1] == 1 &&
+                             ee_part_k->n_sites == 1 && ee_part_k->sites[0].buf == 1 &&
+                             ee_part_k->n_nodes == 1 && ee_part_k->buf_leaf == NULL);
+        rt_cgp_free(NULL, ee_part_k);
+
+        /* Also verify memcpy partial rejection: src rejects b=0 (2048 > 1024), dst accepts b=1 (2048 <= 4096). */
+        g_st_w32b_ee_mode = ST_W32B_CGP_MODE_PARTIAL_MC;
+        g_st_w32b_ee_node_count = 1u;
+        g_st_w32b_ee_ntype_calls = 0u;
+        RtCgPatch *ee_part_mc = rt_cgp_create_with_api(NULL, &ee_api, (CUgraph)(uintptr_t)0x7107, part_desc, 2);
+        bool ee_part_mc_ok = (ee_part_mc != NULL && !ee_part_mc->ok[0] && ee_part_mc->ok[1] &&
+                              ee_part_mc->count[0] == 0 && ee_part_mc->count[1] == 1 &&
+                              ee_part_mc->n_sites == 1 && ee_part_mc->sites[0].buf == 1 &&
+                              ee_part_mc->sites[0].where == 1u && ee_part_mc->n_nodes == 1 &&
+                              ee_part_mc->buf_leaf == NULL);
+        rt_cgp_free(NULL, ee_part_mc);
+
+        /* (e) Scalar-clash dead-root early return: 16,384 ops where op 0's FILL kills sole candidate, 128 rounds. */
+        enum { SC_EARLY_NOPS = 16384, SC_EARLY_ROUNDS = 128 };
+        RtCompiledPlan *sc_early_pl = (RtCompiledPlan *)calloc(1, sizeof(RtCompiledPlan));
+        RtPlanOp *sc_early_ops = (RtPlanOp *)calloc(SC_EARLY_NOPS, sizeof(RtPlanOp));
+        bool ee_sc_early_ok = false;
+        double ee_sc_early_ms = 9999.0;
+        if (sc_early_pl && sc_early_ops) {
+            sc_early_pl->ops = sc_early_ops;
+            sc_early_pl->n_ops = SC_EARLY_NOPS;
+            sc_early_ops[0].kind = POP_FILL;
+            sc_early_ops[0].scalar.val.u64 = 0x300000080ULL;
+            for (int i = 1; i < SC_EARLY_NOPS; ++i) {
+                sc_early_ops[i].kind = POP_FILL;
+                sc_early_ops[i].scalar.val.u64 = 0x400000000ULL + (uint64_t)i;
+            }
+            RtCgpBufDesc sc_early_d[1] = {
+                { (CUdeviceptr)0x300000000ULL, 4096u, 4096u, true }
+            };
+            RtCgpInterval sc_early_iv[2];
+            uint64_t sc_early_sam[4];
+            uint8_t sc_early_sha[4];
+            ee_sc_early_ok = true;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            for (int r = 0; r < SC_EARLY_ROUNDS; ++r) {
+                sc_early_d[0].cand = true;
+                rt_plan_cgp_scalar_clash(sc_early_pl, sc_early_d, 1, sc_early_iv, sc_early_sam, sc_early_sha);
+                if (sc_early_d[0].cand) ee_sc_early_ok = false;
+            }
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            ee_sc_early_ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;
+        }
+        free(sc_early_ops);
+        free(sc_early_pl);
+
+        printf("[INFO] w32b cg-patch early-exit: opaque_k0=%.3f ms, logsize_ms=%.3f ms, logsize_mc=%.3f ms, logsize_k=%.3f ms, fullrange_ms=%.3f ms, scalar_clash_16384x128=%.3f ms\n",
+               ee_opk_ms, ee_ls_ms_ms, ee_ls_mc_ms, ee_ls_k_ms, ee_full_ms_ms, ee_sc_early_ms);
+        st_check(ee_opk_ok,
+                 "w32b cg-patch early-exit (a): opaque first kernel stops on node 0 (1/4096 calls, NULL, 0 leaks)");
+        st_check(ee_ls_ms_ok && ee_ls_mc_ok && ee_ls_k_ok,
+                 "w32b cg-patch early-exit (b): logical-size rejection of sole candidate (memset/memcpy/kernel) stops on node 0 (1/4096 calls, NULL, 0 leaks)");
+        st_check(ee_full_ms_ok,
+                 "w32b cg-patch early-exit (c): non-overflowing full-range poison killing all 4,096 candidates stops on node 0 (1/4096 calls, NULL, 0 leaks)");
+        st_check(ee_part_k_ok && ee_part_mc_ok,
+                 "w32b cg-patch early-exit (d): partial rejection skips site/node creation for rejected b=0 and preserves live b=1");
+        st_check(ee_sc_early_ok,
+                 "w32b cg-patch early-exit (e): rt_plan_cgp_scalar_clash 16,384 ops x 128 rounds kills sole candidate on op 0");
+
+        /* 4g. Late-rejection node compaction (4,096-node graph: 0..4093 valid K/MC/MS on A, 4094 kills A
+         * via padding, 4095 touches B) + OOM on node_remap + replay setter check + intra-node compaction. */
+        RtCgPatchApi comp_api;
+        memset(&comp_api, 0, sizeof(comp_api));
+        comp_api.get_nodes = st_w32b_comp_get_nodes;
+        comp_api.node_type = st_w32b_comp_node_type;
+        comp_api.kn_get = st_w32b_comp_kn_get;
+        comp_api.kn_set = st_w32b_comp_kn_set;
+        comp_api.fn_pinfo = st_w32b_ee_fn_pinfo;
+        comp_api.mc_get = st_w32b_comp_mc_get;
+        comp_api.mc_set = st_w32b_comp_mc_set;
+        comp_api.ms_get = st_w32b_comp_ms_get;
+        comp_api.ms_set = st_w32b_comp_ms_set;
+
+        g_st_w32b_comp_a = (uint64_t)part_desc[0].base;
+        g_st_w32b_comp_b = (uint64_t)part_desc[1].base;
+        g_st_w32b_comp_limit_a = (uint64_t)part_desc[0].limit;
+
+        /* Late rejection (4,096 nodes) OOM bit-10 check: must fail closed with 0 leaks. */
+        g_st_w32b_comp_mode = ST_W32B_COMP_LATE_4096;
+        g_st_w32b_comp_n = N_BIG;
+        atomic_store(&g_rt_scratch_oom_mask, 1u << 10);
+        RtCgPatch *comp_oom = rt_cgp_create_with_api(NULL, &comp_api, (CUgraph)(uintptr_t)0x8100, part_desc, 2);
+        atomic_store(&g_rt_scratch_oom_mask, 0u);
+        st_check(comp_oom == NULL,
+                 "w32b cg-patch compact: OOM on node_remap fails closed (NULL, 0 leaks across 4095 nodes)");
+
+        /* Late rejection (4,096 nodes) compaction + replay setter verification. */
+        g_st_w32b_comp_kn_sets = 0u;
+        g_st_w32b_comp_mc_sets = 0u;
+        g_st_w32b_comp_ms_sets = 0u;
+        g_st_w32b_comp_last_node = NULL;
+        g_st_w32b_comp_last_word = 0u;
+        RtCgPatch *comp_late = rt_cgp_create_with_api(NULL, &comp_api, (CUgraph)(uintptr_t)0x8101, part_desc, 2);
+        bool comp_late_ok = (comp_late != NULL && !comp_late->ok[0] && comp_late->ok[1] &&
+                             comp_late->n_nodes == 1 && comp_late->n_sites == 1 &&
+                             comp_late->count[0] == 0 && comp_late->count[1] == 1 &&
+                             comp_late->first[1] == 0 &&
+                             comp_late->sites[0].buf == 1 && comp_late->sites[0].node == 0 &&
+                             comp_late->sites[0].delta == 16u &&
+                             comp_late->nodes[0].type == RT_CGN_KERNEL &&
+                             comp_late->nodes[0].node == (RtCgNode)(uintptr_t)(0x8000u + (N_BIG - 1)));
+        if (comp_late_ok) {
+            RtState *dummy_st = (RtState *)calloc(1, sizeof(RtState));
+            CUdeviceptr new_b = (CUdeviceptr)0x500000000ULL;
+            rt_cgp_retarget(comp_late, 0, (CUdeviceptr)0x600000000ULL); /* rejected A: must be no-op */
+            rt_cgp_retarget(comp_late, 1, new_b);
+            bool commit_ok = dummy_st != NULL &&
+                             rt_cgp_commit(dummy_st, comp_late, (CUgraphExec)(uintptr_t)0x9101);
+            comp_late_ok = commit_ok &&
+                           g_st_w32b_comp_kn_sets == 1u &&
+                           g_st_w32b_comp_mc_sets == 0u &&
+                           g_st_w32b_comp_ms_sets == 0u &&
+                           g_st_w32b_comp_last_node == (RtCgNode)(uintptr_t)(0x8000u + (N_BIG - 1)) &&
+                           g_st_w32b_comp_last_word == (uint64_t)new_b + 16u &&
+                           comp_late->node_sets == 1u &&
+                           dummy_st->cg_patch_node_sets == 1u;
+            free(dummy_st);
+        }
+        rt_cgp_free(NULL, comp_late);
+        st_check(comp_late_ok,
+                 "w32b cg-patch compact: 4096-node late rejection compacts to n_nodes==1, n_sites==1, remaps node==0, 1 replay setter, 0 leaks");
+
+        /* Intra-node compaction: (1) kernel arg0=A valid + arg1=A+limit kills A in same node, node 1 touches B. */
+        g_st_w32b_comp_mode = ST_W32B_COMP_INTRA_K;
+        g_st_w32b_comp_n = 2u;
+        RtCgPatch *comp_ik = rt_cgp_create_with_api(NULL, &comp_api, (CUgraph)(uintptr_t)0x8102, part_desc, 2);
+        bool comp_ik_ok = (comp_ik != NULL && !comp_ik->ok[0] && comp_ik->ok[1] &&
+                           comp_ik->n_nodes == 1 && comp_ik->n_sites == 1 &&
+                           comp_ik->count[0] == 0 && comp_ik->count[1] == 1 &&
+                           comp_ik->sites[0].buf == 1 && comp_ik->sites[0].node == 0);
+        rt_cgp_free(NULL, comp_ik);
+
+        /* Intra-node compaction: (2) memcpy src=A valid + dst=A+limit (pad) or dst=A-32 (overlap) kills A in same node. */
+        g_st_w32b_comp_mode = ST_W32B_COMP_INTRA_MC_PAD;
+        g_st_w32b_comp_n = 2u;
+        RtCgPatch *comp_imc_pad = rt_cgp_create_with_api(NULL, &comp_api, (CUgraph)(uintptr_t)0x8103, part_desc, 2);
+        bool comp_imc_pad_ok = (comp_imc_pad != NULL && !comp_imc_pad->ok[0] && comp_imc_pad->ok[1] &&
+                                comp_imc_pad->n_nodes == 1 && comp_imc_pad->n_sites == 1 &&
+                                comp_imc_pad->count[0] == 0 && comp_imc_pad->count[1] == 1 &&
+                                comp_imc_pad->sites[0].buf == 1 && comp_imc_pad->sites[0].node == 0);
+        rt_cgp_free(NULL, comp_imc_pad);
+
+        g_st_w32b_comp_mode = ST_W32B_COMP_INTRA_MC_OVL;
+        g_st_w32b_comp_n = 2u;
+        RtCgPatch *comp_imc_ovl = rt_cgp_create_with_api(NULL, &comp_api, (CUgraph)(uintptr_t)0x8104, part_desc, 2);
+        bool comp_imc_ovl_ok = (comp_imc_ovl != NULL && !comp_imc_ovl->ok[0] && comp_imc_ovl->ok[1] &&
+                                comp_imc_ovl->n_nodes == 1 && comp_imc_ovl->n_sites == 1 &&
+                                comp_imc_ovl->count[0] == 0 && comp_imc_ovl->count[1] == 1 &&
+                                comp_imc_ovl->sites[0].buf == 1 && comp_imc_ovl->sites[0].node == 0);
+        rt_cgp_free(NULL, comp_imc_ovl);
+
+        st_check(comp_ik_ok && comp_imc_pad_ok && comp_imc_ovl_ok,
+                 "w32b cg-patch compact: intra-node kernel & memcpy (pad + overlap) self-kill preserves only live B (n_nodes==1, count==[0,1])");
+
+        /* Intra-node memcpy self-kill with comp_api.mc_set == NULL must still preserve live B. */
+        RtCgPatchApi comp_api_no_mc = comp_api;
+        comp_api_no_mc.mc_set = NULL;
+        g_st_w32b_comp_mode = ST_W32B_COMP_INTRA_MC_PAD;
+        g_st_w32b_comp_n = 2u;
+        RtCgPatch *comp_imc_nomc = rt_cgp_create_with_api(NULL, &comp_api_no_mc, (CUgraph)(uintptr_t)0x8105, part_desc, 2);
+        bool comp_imc_nomc_ok = (comp_imc_nomc != NULL && !comp_imc_nomc->ok[0] && comp_imc_nomc->ok[1] &&
+                                 comp_imc_nomc->n_nodes == 1 && comp_imc_nomc->n_sites == 1 &&
+                                 comp_imc_nomc->count[0] == 0 && comp_imc_nomc->count[1] == 1 &&
+                                 comp_imc_nomc->sites[0].buf == 1 && comp_imc_nomc->sites[0].node == 0);
+        rt_cgp_free(NULL, comp_imc_nomc);
+        st_check(comp_imc_nomc_ok,
+                 "w32b cg-patch compact: intra-node memcpy self-kill with mc_set==NULL returns non-NULL preserving live B (n_nodes==1, count==[0,1])");
+
+        if (st_w32b_timing_enabled()) {
+            st_check(nested_uniq_ms < 5.0 && nested_mp_ms < 5.0 && nested_sc_ms < 5.0,
+                     "w32b cg-patch bigo: nested 4096 uniq, match+poison, and scalar-clash each < 5 ms");
+            st_check(rep_ovf_ms < 5.0 && e2e_ovf_mc_ms < 5.0 && e2e_ovf_ms_ms < 5.0 && dead_tree_ms < 5.0,
+                     "w32b cg-patch bigo: repeated overflow, e2e 4096-node overflow, and dead-tree 4096 each < 5 ms");
+            st_check(ee_opk_ms < 5.0 && ee_ls_ms_ms < 5.0 && ee_ls_mc_ms < 5.0 &&
+                     ee_ls_k_ms < 5.0 && ee_full_ms_ms < 5.0 && ee_sc_early_ms < 5.0,
+                     "w32b cg-patch early-exit: opaque/logsize/fullrange 4096-node early-exit and scalar-clash 16384x128 each < 5 ms");
+        }
+    }
+    free(sc_ops);
+    free(sc_pl);
+    free(b_ptrs);
+    free(b_bytes);
+    free(b_desc);
+    free(b_iv);
+    free(b_sm);
+    free(b_sam);
+    free(b_sha);
+    free(b_ok);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--dlopen") == 0) return st_dlopen_host(argv[2]);
+    if (argc == 3 && strcmp(argv[1], "--dlopen-plan-clean") == 0) return st_dlclose_plan_clean(argv[2]);
+    if (argc == 2 && strcmp(argv[1], "--selftest-w32b-only") == 0) {
+        st_plan_scratch_multi_session_concurrent();
+        st_plan_scratch_oom_safety();
+        st_w32b_small_stack_dist_dispatch();
+        st_w32b_bcopy_tail_zeroed();
+        st_w32b_crc32_parity();
+        st_w32b_dlpack_overlap_bigo();
+        st_w32b_cg_patch_bigo();
+        if (g_st_fail) {
+            printf("[FAIL] rt_ffi w32b selftest: %d failed checks\n", g_st_fail);
+            return 1;
+        }
+        printf("[PASS] rt_ffi w32b selftest\n");
+        return 0;
+    }
     st_check(alien_ml_ffi_abi_version() == RT_FFI_ABI_VERSION, "ABI version");
     st_check(alien_ml_ffi_create("tpu", 0) == NULL && strstr(alien_ml_ffi_last_error(), "invalid backend") != NULL,
              "unknown backend");
@@ -15069,6 +18904,13 @@ int main(int argc, char **argv) {
     st_fork_concurrent_ackpt_commit();
     st_fork_sigbus_quiescence();
     st_cpu_kernel_load_blob_guard();
+    st_plan_scratch_multi_session_concurrent();
+    st_plan_scratch_oom_safety();
+    st_w32b_small_stack_dist_dispatch();
+    st_w32b_bcopy_tail_zeroed();
+    st_w32b_crc32_parity();
+    st_w32b_dlpack_overlap_bigo();
+    st_w32b_cg_patch_bigo();
     const char *cuda = getenv("ALIEN_ML_FFI_SELFTEST_CUDA");
     if (cuda && strcmp(cuda, "1") == 0) {
         st_cuda_mock();

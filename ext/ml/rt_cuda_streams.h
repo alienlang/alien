@@ -1985,7 +1985,7 @@ static bool rt_streams_bucket_fsdp_async(RtState *st, int kind, int pg_id, const
 
 static bool rt_dma_sync_all(RtState *st);
 
-static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
+RT_NOINLINE static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                         char *payload, size_t payload_sz,
                                         char *errcode, char *errbuf, size_t errsz) {
     payload[0] = '\0';

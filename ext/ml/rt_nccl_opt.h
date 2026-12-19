@@ -33,7 +33,9 @@
 
 #include <dirent.h>
 
+#ifndef RT_NCCL_MULTI_MAX
 #define RT_NCCL_MULTI_MAX 512
+#endif
 
 /* Returns the number of open fds of this process (excluding the directory stream used to count
  * them), or -1 when /proc is unavailable. */
@@ -521,8 +523,14 @@ static bool rt_nccl_allreduce_multi(RtState *st, int pg_id, int64_t seq, const c
         snprintf(errbuf, errsz, "tensor count %d out of range 1..%d", n, RT_NCCL_MULTI_MAX);
         return false;
     }
-    RtSlot *ins[RT_NCCL_MULTI_MAX];
-    RtSlot *outs[RT_NCCL_MULTI_MAX];
+    RtDispatchScratch *ds = rt_disp_ensure_scratch(st);
+    if (!ds) {
+        strcpy(errcode, "ERR_OOM");
+        snprintf(errbuf, errsz, "DIST_ALLREDUCE_MULTI scratch allocation failed");
+        return false;
+    }
+    RtSlot **ins = ds->nccl_ins;
+    RtSlot **outs = ds->nccl_outs;
     int64_t total = 0;
     for (int i = 0; i < n; ++i) {
         ins[i] = rt_lookup_handle(st, in_hs[i]);
@@ -693,7 +701,7 @@ static int rt_nccl_opt_report_drain_abort(RtState *st, const char *verb, char **
 }
 
 /* Verb dispatch for this header; returns 1 handled-OK, -1 handled-error, 0 not ours. */
-static int rt_nccl_opt_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
+RT_NOINLINE static int rt_nccl_opt_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                     char *payload, size_t payload_sz,
                                     char *errcode, char *errbuf, size_t errsz) {
     int ar = rt_nccl_opt_report_drain_abort(st, verb, toks, ntoks, errcode, errbuf, errsz);
@@ -713,8 +721,14 @@ static int rt_nccl_opt_try_dispatch(RtState *st, const char *verb, char **toks, 
         snprintf(errbuf, errsz, "tensor count %d out of range 1..%d", n, RT_NCCL_MULTI_MAX);
         return -1;
     }
-    static uint64_t in_hs[RT_NCCL_MULTI_MAX];
-    static uint64_t out_hs[RT_NCCL_MULTI_MAX];
+    RtDispatchScratch *ds = rt_disp_ensure_scratch(st);
+    if (!ds) {
+        strcpy(errcode, "ERR_OOM");
+        snprintf(errbuf, errsz, "DIST_ALLREDUCE_MULTI scratch allocation failed");
+        return -1;
+    }
+    uint64_t *in_hs = ds->nccl_in_hs;
+    uint64_t *out_hs = ds->nccl_out_hs;
     if (!rt_streams_parse_handle_list(toks, ntoks, 7, n, true, in_hs, errcode, errbuf, errsz)) return -1;
     if (ntoks == 9 && !rt_streams_parse_handle_list(toks, ntoks, 8, n, true, out_hs, errcode, errbuf, errsz)) return -1;
     dist_begin_collective();
