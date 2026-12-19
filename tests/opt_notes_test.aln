@@ -1151,6 +1151,8 @@
     "         (f-os  (car (xa-air-mod-funcs (cdr (xa-air-parse-str \"(air-module m3 (func fos ((a i64)) -> (i64) (attrs no-loop-vec loop-opt) (block entry ((a i64)) (jump lp a)) (block lp ((k i64)) (attrs loop-header) (= (z b1) (l.eq k (i 0))) (br z dn bd)) (block bd () (= (k1 i64) (l.sub k (i 1))) (jump lp k1)) (block dn () (ret (i 0)))))\\n\")))))\n"
     "         (r-lv  (xa-air-opt-loop-vec-phase-all-on f-os (map) 0 0 t)) (r-lv2 (xa-air-opt-loop-fn-on f-os t))\n"
     "         (f-hd  (car (xa-air-mod-funcs (cdr (xa-air-parse-str \"(air-module m4 (func fhd ((a i64)) -> (i64) (attrs loop-opt) (block entry ((a i64)) (jump lp a)) (block lp ((k i64)) (attrs loop-header) (= (z b1) (l.eq k (i 0))) (br z dn c1)) (block c1 () (= (u1 b1) (l.ult k (i 10))) (br u1 c2 tr1)) (block c2 () (= (u2 b1) (l.ult k (i 20))) (br u2 bd tr1)) (block bd () (= (k1 i64) (l.sub k (i 1))) (jump lp k1)) (block tr1 () (trap (i 1))) (block dn () (ret (i 0))) (block h ((e val)) (attrs handler) (ret (i 0)))))\\n\")))))\n"
+    "         (f-hc  (car (xa-air-mod-funcs (cdr (xa-air-parse-str \"(air-module m4b (func fhc ((a i64) (v val)) -> (i64) (attrs loop-opt) (block entry ((a i64) (v val)) (jump lp a)) (block lp ((k i64)) (attrs loop-header) (= (z b1) (l.eq k (i 0))) (br z dn bd)) (block bd () (h.case v (((i 1) (b0))) (default (b0))) (jump b0)) (block b0 () (= (k1 i64) (l.sub k (i 1))) (jump lp k1)) (block dn () (ret (i 0)))))\\n\")))))\n"
+    "         (f-irr (car (xa-air-mod-funcs (cdr (xa-air-parse-str \"(air-module m4c (func firr ((a i64) (c b1)) -> (i64) (attrs opt-size loop-opt) (block entry ((a i64) (c b1)) (br c l1 l2)) (block l1 () (= (z b1) (l.eq a (i 0))) (br z dn l2)) (block l2 () (= (z2 b1) (l.eq a (i 1))) (br z2 dn l1)) (block dn () (ret (i 0)))))\\n\")))))\n"
     "         (r-li  (xa-air-opt-licm-fn-on f-hd t)) (r-bw  (xa-air-opt-bw-fn-on f-hd t))\n"
     "         (f-cl  (car (xa-air-mod-funcs (cdr (xa-air-parse-str \"(air-module m5 (func fcl ((a i64)) -> (i64) (attrs loop-opt) (block entry ((a i64)) (ret a))))\\n\")))))\n"
     "         (r-pw  (xa-air-pwf-run-on f-cl (xa-air-fn-blocks f-cl) 1 (map) t))\n"
@@ -1171,7 +1173,11 @@
     "    (if (or (not (car (xa-air-verify-mod-opts m-bwo t))) (not (car (xa-air-verify-mod-opts (xa-air-mk-mod \"m_bw\" nil (list (car r-bwo)) (xa-air-mod-attrs m-bwo)) t))) (eq (car r-bwo) f-bwo) (not (car (xa-air-verify-mod-opts m-bwd t))) (eq (car r-bwd) f-bwd)) (error \"R7-M1 real BW same-window & diff-window recovery commits failed\") nil)\n"
     "    (if (or (not (car (xa-air-verify-mod-opts (xa-air-mk-mod \"mbw\" nil (list (car r-bwc)) (xa-air-mod-attrs m-wd)) t))) (fx<= (xa-l1t-cnt-op (car r-bwc) \"l.ult\") 6) (not (xa-l1t-has-ev (cdr r-bw) \"bw\" \"info\" \"has_handler\"))) (error \"real BW coalesce + handler failed\") nil)\n"
     "    (if (or (not (xa-l1t-has-ev (nth 3 r-lv) \"loop_vec\" \"info\" \"phase_budget_cap_reached\")) (not (xa-l1t-has-ev (cdr r-lv2) \"loop_vec\" \"info\" \"no_loop_vec_attr\"))) (error \"real loop_vec info failed\") nil)\n"
-    "    (if (or (not (xa-l1t-has-ev (cdr r-li) \"licm\" \"info\" \"has_handler\")) (not (xa-l1t-has-ev (cdr r-pw) \"pwf\" \"info\" \"no_writable_site_matched\"))) (error \"real LICM/PWF info failed\") nil)\n"
+    "    (if (not (xa-l1t-has-ev (cdr r-li) \"licm\" \"info\" \"has_handler\")) (error \"real LICM handler info failed\") nil)\n"
+    "    (if (not (xa-l1t-has-ev (cdr r-pw) \"pwf\" \"info\" \"no_writable_site_matched\")) (error \"real PWF info failed\") nil)\n"
+    "    (if (not (xa-l1t-has-ev (cdr (xa-air-opt-loop-fn-on f-hd t)) \"loop_vec\" \"info\" \"has_handler\")) (error \"real loop_vec has_handler info failed\") nil)\n"
+    "    (if (not (xa-l1t-has-ev (cdr (xa-air-opt-loop-fn-on f-hc t)) \"loop_vec\" \"info\" \"has_hcase\")) (error \"real loop_vec has_hcase info failed\") nil)\n"
+    "    (if (or (not (null (xa-air-opt-loop-fcx f-irr))) (not (xa-l1t-has-ev (cdr (xa-air-opt-loop-fn-on f-irr t)) \"loop_vec\" \"info\" \"opt_size_disabled\"))) (error \"real loop_vec irreducible -Os opt_size_disabled info failed\") nil)\n"
     "    (if (or (not (car (xa-air-verify-mod-opts m-lfc t))) (not (car (xa-air-verify-mod-opts (xa-air-mk-mod \"m_lfc\" nil (list (car r-lfc)) (xa-air-mod-attrs m-lfc)) t))) (xa-l1t-has-ev (cdr r-lfc) \"licm\" \"fallback\" \"reg_pressure_cap\") (not (xa-l1t-has-ev (cdr r-lfc) \"licm\" \"info\" \"hot_call_const_dropped\"))) (error \"R9-H1 LICM fconst-only misclassified as reg_pressure_cap\") nil)\n"
     "    (if (or (not (car (xa-air-verify-mod-opts m-lmx t))) (not (car (xa-air-verify-mod-opts (xa-air-mk-mod \"m_lmx\" nil (list (car r-lmx)) (xa-air-mod-attrs m-lmx)) t))) (not (xa-l1t-has-ev-det (cdr r-lmx) \"licm\" \"fallback\" \"reg_pressure_cap\" \"dropped=1,op=l.load,dst=vl,gp_over=4,fp_over=4\")) (not (xa-l1t-has-ev (cdr r-lmx) \"licm\" \"info\" \"hot_call_const_dropped\"))) (error \"R9-H1 LICM mixed fconst+load dropped count mismatch\") nil)\n"
     "    (if (or (not (xa-l1t-has-ev (nth 3 r-x64) \"wide_simd\" \"fallback\" \"x64_wide_fast_ra_stripped\")) (not (xa-l1t-has-ev (cdr r-a64) \"wide_simd\" \"fallback\" \"a64_w256_malformed_select\")) (not (xa-l1t-has-ev (cdr r-was) \"wide_simd\" \"fallback\" \"wasm_w256_malformed_select\"))) (error \"real wide_simd x64/a64/wasm fallbacks failed\") nil)\n"
@@ -1234,7 +1240,142 @@
         (print "[PASS] 14. Layer-1 real compiler pass harness (R6-H1 diamond + neg control, R7-M1 SLP scalar-after-pressure, loop_vec post_ssa_verify_rejected, BW rollback+same/diff recovery, 65-fn fixnum cap, SROA, wide_simd, PWF)")
         t))))
 
-;; Run all 14 H3 --opt-notes test suites in an isolated temp workspace.
+;; Generate `n` public functions calling `(tiny-o1 x)` plus `main` for parallel M4b `-O1` chunk inlining test.
+(def- on-gen-o1-par ((i i64) (n i64) (defs (list str)) (calls (list str))) -> str
+  (if (fx>= i n)
+    (cat "(def- tiny-o1 ((x i64)) -> i64 (fx+ x 1))\n"
+         (bytes-concat (reverse defs))
+         "(def main () -> i64 " (bytes-concat (reverse calls)) "0" (on-rep-str ")" n nil) ")\n")
+    (on-gen-o1-par (fx+ i 1) n
+      (cons (cat "(def pub_" (str i) " ((x i64)) -> i64 (fx+ (tiny-o1 x) " (str i) "))\n") defs)
+      (cons (cat "(fx+ (pub_" (str i) " " (str i) ") ") calls))))
+
+;; Generate `n` public loop functions calling `(leaf-o1 n)` plus `main` for parallel M4b `-O1` loop-host leaf inlining test.
+(def- on-gen-o1-par-loop ((i i64) (n i64) (defs (list str)) (calls (list str))) -> str
+  (if (fx>= i n)
+    (cat "(def- leaf-o1 ((x i64)) -> i64 (fx+ x 1))\n"
+         (bytes-concat (reverse defs))
+         "(def main () -> i64 " (bytes-concat (reverse calls)) "0" (on-rep-str ")" n nil) ")\n")
+    (on-gen-o1-par-loop (fx+ i 1) n
+      (cons (cat "(def lp_" (str i) " ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (lp_" (str i) " (fx- n 1) (fx+ acc (leaf-o1 n)))))\n") defs)
+      (cons (cat "(fx+ (lp_" (str i) " 3 " (str i) ") ") calls))))
+
+;; Repeat string `s` `n` times onto reversed accumulator `acc`.
+(def- on-rep-str ((s str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (on-rep-str s (fx- n 1) (cons s acc))))
+
+;; Generate `n` tiny public defs plus `main` for AArch64 fused `>= 2048`-def object D-record regression.
+(def- on-gen-a64-fused ((i i64) (n i64) (defs (list str))) -> str
+  (if (fx>= i n)
+    (cat (bytes-concat (reverse defs)) "(def main () -> i64 (fx+ (af_0 1) (af_2048 2)))\n")
+    (on-gen-a64-fused (fx+ i 1) n (cons (cat "(def af_" (str i) " ((x i64)) -> i64 (fx+ x " (str i) "))\n") defs))))
+
+;; 15. Regressions for default M4b inline-p=t HOF/SROA notes, Route obj & A64 fused D records,
+;; M4b -O1 small/parallel inlining provenance, and loop_vec -Os/has_handler/has_hcase info notes.
+(def- test-m4b-obj-o1-loopvec-regressions ((td str)) -> bool (!io !fs !exec !try)
+  (let* ((d15 (cat td "/r15"))
+         (p-hof (cat d15 "/hof_m4b.aln"))
+         (p-hof-bin (cat d15 "/hof_m4b"))
+         (p-hof-a64 (cat d15 "/hof_a64"))
+         (p-hof-off (cat d15 "/hof_off"))
+         (p-hof-on (cat d15 "/hof_on"))
+         (p-hof-o (cat d15 "/hof.o"))
+         (p-hof-raw (cat d15 "/hof_obj.raw"))
+         (p-a64f (cat d15 "/a64_fused.aln"))
+         (p-a64f-o (cat d15 "/a64_fused.o"))
+         (p-a64f-raw (cat d15 "/a64_fused.raw"))
+         (p-o1s (cat d15 "/o1_small.aln"))
+         (p-o1m (cat d15 "/o1_micro.aln"))
+         (p-o1p (cat d15 "/o1_par70.aln"))
+         (p-o1pl (cat d15 "/o1_par70_loop.aln"))
+         (p-os (cat d15 "/os_loop.aln"))
+         (p-cr (cat d15 "/cr_loop.aln"))
+         (hof-src (cat "(def apply-hof (f x n) (if (<= n 0) x (apply-hof f (f x) (- n 1))))\n"
+                       ";; @opt-hot\n"
+                       "(def hot-caller (x)\n"
+                       "  (+ (apply-hof (lambda (v) (+ v 1)) x 10)\n"
+                       "     (+ (apply-hof (lambda (v) (+ v 2)) x 10)\n"
+                       "        (+ (apply-hof (lambda (v) (+ v 3)) x 10)\n"
+                       "           (+ (apply-hof (lambda (v) (+ v 4)) x 10)\n"
+                       "              (apply-hof (lambda (v) (+ v 5)) x 10))))))\n"
+                       "(def main () (hot-caller 10))\n")))
+    (on-sh (cat "mkdir -p '" d15 "'"))
+    (write-file p-hof hof-src)
+    (write-file p-a64f (on-gen-a64-fused 0 2050 nil))
+    (write-file p-o1s "(def- tiny-add ((x i64)) -> i64 (fx+ x 1))\n(def caller-loop ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (caller-loop (fx- n 1) (fx+ acc (tiny-add n)))))\n(def main () -> i64 (caller-loop 20 0))\n")
+    (write-file p-o1m "(def- tiny-inc ((x i64)) -> i64 (fx+ x 1))\n(def caller-a ((x i64)) -> i64 (fx+ (tiny-inc x) 10))\n(def caller-b ((x i64)) -> i64 (fx+ (tiny-inc x) 20))\n(def main () -> i64 (fx+ (caller-a 5) (caller-b 7)))\n")
+    (write-file p-o1p (on-gen-o1-par 0 70 nil nil))
+    (write-file p-o1pl (on-gen-o1-par-loop 0 70 nil nil))
+    (write-file p-os "(def sum-n ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (sum-n (fx- n 1) (fx+ acc n))))\n(def main () -> i64 (sum-n 100 0))\n")
+    (write-file p-cr "(def loop-cr ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (let ((v (catch-return 'k (fx+ acc n)))) (loop-cr (fx- n 1) v))))\n(def main () -> i64 (loop-cr 10 0))\n")
+    (let* ((r-m4b (on-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "-O2" "--fail-on-opt-fallback" "--json" "--file" p-hof "--bin" p-hof-bin)))
+           (r-chk (on-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "-O2" "--check-only" "--fail-on-opt-fallback" "--json" "--file" p-hof)))
+           (r-a64 (on-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "--target" "aarch64-linux" "-O2" "--fail-on-opt-fallback" "--json" "--file" p-hof "--bin" p-hof-a64)))
+           (r-off (on-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "-O2" "--file" p-hof "--bin" p-hof-off)))
+           (r-on  (on-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "-O2" "--opt-notes" "--file" p-hof "--bin" p-hof-on)))
+           (r-obj (on-exec (list "./build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-linux" "-O2" "--file" p-hof "--out-obj" p-hof-o "--opt-notes-raw" p-hof-raw)))
+           (raw-obj (read-file p-hof-raw))
+           (r-a64f (on-exec (list "./build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--" "--target" "aarch64-linux" "-O2" "--no-shake" "--file" p-a64f "--out-obj" p-a64f-o "--opt-notes-raw" p-a64f-raw)))
+           (raw-a64f (read-file p-a64f-raw))
+           (r-o1s (on-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "-O1" "--opt-notes" "--json" "--opt-notes-fn" "tiny-add" "--file" p-o1s "--bin" (cat d15 "/o1s"))))
+           (r-o1m (on-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "-O1" "--opt-notes" "--json" "--opt-notes-fn" "tiny-inc" "--file" p-o1m "--bin" (cat d15 "/o1m"))))
+           (r-o1p (on-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "-O1" "--opt-notes" "--json" "--opt-notes-fn" "tiny-o1" "--file" p-o1p "--bin" (cat d15 "/o1p"))))
+           (r-o1po (on-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "-O1" "--file" p-o1p "--bin" (cat d15 "/o1po"))))
+           (r-o1pl (on-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "-O1" "--opt-notes" "--json" "--opt-notes-fn" "leaf-o1" "--file" p-o1pl "--bin" (cat d15 "/o1pl"))))
+           (r-o1plo (on-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "-O1" "--file" p-o1pl "--bin" (cat d15 "/o1plo"))))
+           (r-os2 (on-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "-O2" "--opt-notes" "--json" "--opt-notes-fn" "sum-n" "--file" p-os "--bin" (cat d15 "/os2"))))
+           (r-os  (on-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "-Os" "--opt-notes" "--json" "--file" p-os "--bin" (cat d15 "/os"))))
+           (r-cr  (on-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "-O2" "--opt-notes" "--json" "--file" p-cr "--bin" (cat d15 "/cr_on"))))
+           (r-cro (on-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "-O2" "--file" p-cr "--bin" (cat d15 "/cr_off")))))
+      (on-assert (and (fx= (nth 0 r-m4b) 2) (not (on-file-exists p-hof-bin))
+                      (on-contains (nth 1 r-m4b) "\"reason_code\":\"hof_clone_budget\"")
+                      (on-contains (nth 1 r-m4b) "\"reason_code\":\"closure_rewrite_rolled_back\"")
+                      (on-contains (nth 1 r-m4b) "\"reason_code\":\"fixnum_callee_ineligible\"")
+                      (on-contains (nth 1 r-m4b) "\"reason_code\":\"ret_sroa_ineligible\"")
+                      (on-contains (nth 1 r-m4b) "\"info_count\":16")
+                      (on-contains (nth 1 r-m4b) "\"target_bailout_count\":6")
+                      (on-contains (nth 1 r-m4b) "\"into\":[\"__ipa_hof_0\",\"__ipa_hof_1\",\"__ipa_hof_2\",\"__ipa_hof_3\"]")
+                      (on-contains (nth 1 r-m4b) "\"air_function\":\"__ipa_hof_0\",\"air_function_id\":0,\"hot\":true,\"via_inlined\":[\"hot-caller\"],\"via_inlined_ids\":[5],\"kind\":\"info\",\"pass\":\"loop_vec\",\"reason_code\":\"non_canonical_iv\""))
+        (cat "M4b inline-p=t HOF/SROA-clo/IPA/order fallback/provenance regressed: " (nth 1 r-m4b)))
+      (on-assert (and (fx= (nth 0 r-chk) 2) (on-contains (nth 1 r-chk) "\"target_bailout_count\":6"))
+        (cat "M4b --check-only inline-p=t gate regressed: " (nth 1 r-chk)))
+      (on-assert (and (fx= (nth 0 r-a64) 2) (not (on-file-exists p-hof-a64))
+                      (on-contains (nth 1 r-a64) "\"target_bailout_count\":6")
+                      (on-contains (nth 1 r-a64) "\"info_count\":16"))
+        (cat "AArch64 -O2 AIR-H inline-mod-on notes regressed: " (nth 1 r-a64)))
+      (on-assert (and (fx= (nth 0 r-off) 0) (fx= (nth 0 r-on) 0) (equal (read-file p-hof-off) (read-file p-hof-on)))
+        "M4b inline-p=t 0-byte parity failed")
+      (on-assert (and (fx= (nth 0 r-obj) 0)
+                      (on-contains raw-obj "\nD\tapply-hof\n") (on-contains raw-obj "\nD\thot-caller\n") (on-contains raw-obj "\nD\tmain\n")
+                      (on-contains raw-obj "\thof_clone_budget\t") (on-contains raw-obj "\tclosure_rewrite_rolled_back\t")
+                      (on-contains raw-obj "\tfixnum_callee_ineligible\t") (on-contains raw-obj "\tret_sroa_ineligible\t"))
+        (cat "Route obj missing D post-shake or AIR-H core records in wire: " raw-obj))
+      (on-assert (and (fx= (nth 0 r-a64f) 0) (on-contains raw-a64f "\nD\taf_0\n") (on-contains raw-a64f "\nD\taf_2048\n") (on-contains raw-a64f "\nD\tmain\n"))
+        "AArch64 fused obj missing D post-shake records in wire")
+      (on-assert (and (fx= (nth 0 r-o1s) 0) (on-contains (nth 1 r-o1s) "\"into\":[\"caller-loop\"]"))
+        (cat "M4b -O1 small loop-caller inlining provenance regressed: " (nth 1 r-o1s)))
+      (on-assert (and (fx= (nth 0 r-o1m) 0) (on-contains (nth 1 r-o1m) "\"into\":[\"caller-a\",\"caller-b\",\"main\"]"))
+        (cat "M4b -O1 small micro+local inlining provenance regressed: " (nth 1 r-o1m)))
+      (on-assert (and (fx= (nth 0 r-o1p) 0) (fx= (nth 0 r-o1po) 0)
+                      (on-contains (nth 1 r-o1p) "\"pub_0\"")
+                      (equal (read-file (cat d15 "/o1p")) (read-file (cat d15 "/o1po"))))
+        (cat "M4b -O1 parallel chunk micro inlining provenance/parity regressed: " (nth 1 r-o1p)))
+      (on-assert (and (fx= (nth 0 r-o1pl) 0) (fx= (nth 0 r-o1plo) 0)
+                      (on-contains (nth 1 r-o1pl) "\"lp_0\"")
+                      (equal (read-file (cat d15 "/o1pl")) (read-file (cat d15 "/o1plo"))))
+        (cat "M4b -O1 parallel chunk leaf-loop inlining provenance/parity regressed: " (nth 1 r-o1pl)))
+      (on-assert (and (fx= (nth 0 r-os2) 0) (on-contains (nth 1 r-os2) "\"into\":[\"main\",\"sum-n__fx\"]"))
+        (cat "M4b -O2 leaf-loop inlining provenance regressed: " (nth 1 r-os2)))
+      (on-assert (and (fx= (nth 0 r-os) 0) (on-contains (nth 1 r-os) "\"pass\":\"loop_vec\",\"reason_code\":\"opt_size_disabled\",\"site\":\"entry\""))
+        (cat "loop_vec -Os opt_size_disabled info note/site missing: " (nth 1 r-os)))
+      (on-assert (and (fx= (nth 0 r-cr) 0) (fx= (nth 0 r-cro) 0)
+                      (on-contains (nth 1 r-cr) "\"pass\":\"loop_vec\",\"reason_code\":\"has_handler\",\"site\":\"entry\"")
+                      (equal (read-file (cat d15 "/cr_on")) (read-file (cat d15 "/cr_off"))))
+        (cat "CLI catch-return loop_vec has_handler regression/parity failed: " (nth 1 r-cr)))
+      (print "[PASS] 15. M4b inline-p=t HOF/SROA-clo exit-2, Route obj + A64 fused D records, M4b -O1 small/parallel provenance & loop_vec -Os/handler/hcase info")
+      t)))
+
+;; Run all 15 H3 --opt-notes test suites in an isolated temp workspace.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((td (on-mktemp))
          (tr (xa-try (lambda ()
@@ -1253,8 +1394,9 @@
                          (test-round3-regressions td)
                          (test-round4-barrier-and-graph td)
                          (test-layer1-pass-matrix td)
+                         (test-m4b-obj-o1-loopvec-regressions td)
                          0)))))
     (on-rmrf td)
     (if (eq (at tr 0) 'ok)
-      (progn (print "[OK] opt_notes_test: ALL 14 suites PASSED") 0)
+      (progn (print "[OK] opt_notes_test: ALL 15 suites PASSED") 0)
       (progn (print (cat "[FAIL] opt_notes_test exception: " (str (at tr 1)))) 1))))
