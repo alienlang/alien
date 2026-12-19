@@ -2,7 +2,7 @@
 ;;; bench/verify/media/check-media-extraction.aln -- Verify MediaExtracted.lean extraction freshness,
 ;;; MediaProofs.lean static/contract/import audit (reusing run_verify.aln's single manifest), structural
 ;;; S-expression caller drift checks (Addendum Section 8, not a formal proof of caller semantics), and
-;;; automated 306-case negative self-tests (--self-test).
+;;; automated 318-case negative self-tests (--self-test).
 (import sh :as sh)
 (import str :as s)
 
@@ -10,58 +10,106 @@
 (import media_extraction_webp :as webp_ext)
 (import media_extraction_webp_selftest :as webp_st)
 
+;; Strips Alien comments/strings/shebang from raw source.
+(def- strip1 ((raw str)) -> str
+  (ast/strip-aln raw 0 (len raw) nil nil (strbuf-new (len raw))))
+
+;; Prefixes every opaque legacy macro name with "@" for ast/parse-mod-defs.
+(def- prefix-at ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (cat "@" (car xs)) (prefix-at (cdr xs)))))
+
+;; Replaces calls to opaque legacy macros in expression e with opaque ('macro) while preserving data and binders.
+(def- sanitize-mac-binds (opq bs)
+  (if (not (pairp bs))
+    bs
+    (let ((b (car bs)))
+      (cons (if (pairp b) (cons (car b) (sanitize-mac-list opq (cdr b))) b) (sanitize-mac-binds opq (cdr bs))))))
+
+(def- sanitize-mac-list (opq xs)
+  (if (not (pairp xs)) xs (cons (sanitize-mac-expr opq (car xs)) (sanitize-mac-list opq (cdr xs)))))
+
+(def- sanitize-mac-expr (opq e)
+  (if (not (pairp e))
+    e
+    (let ((hd (car e)) (tl (cdr e)))
+      (cond
+        ((and (stringp hd) (equal hd "quote")) e)
+        ((and (stringp hd) (ast/str-in-list? hd opq)) (list 'macro))
+        ((and (stringp hd) (or (equal hd "let") (equal hd "let*")))
+         (cons hd (if (pairp tl) (cons (sanitize-mac-binds opq (car tl)) (sanitize-mac-list opq (cdr tl))) tl)))
+        ((and (stringp hd) (or (equal hd "lambda") (equal hd "bind")))
+         (cons hd (if (pairp tl) (cons (car tl) (sanitize-mac-list opq (cdr tl))) tl)))
+        ((and (stringp hd) (equal hd "match"))
+         (cons hd (if (pairp tl) (cons (sanitize-mac-expr opq (car tl)) (sanitize-mac-binds opq (cdr tl))) tl)))
+        (t (cons (sanitize-mac-expr opq hd) (sanitize-mac-list opq tl)))))))
+
+;; Sanitizes the body expression (last element) of a definition form against opaque legacy macros.
+(def- sanitize-mac-def (opq xs)
+  (cond ((not (pairp xs)) xs) ((null (cdr xs)) (list (sanitize-mac-expr opq (car xs))))
+        (t (cons (car xs) (sanitize-mac-def opq (cdr xs))))))
+
+;; True iff parsed module defs map binds every required (alias . expected-mod) import pair.
+(def- imps-pinned? ((defs (map str any)) (reqs (list (pair str str)))) -> bool
+  (cond
+    ((null reqs) t)
+    ((let ((k (cat "#imp:" (car (car reqs)))))
+       (and (map-has defs k) (equal (map-get defs k) (cdr (car reqs)))))
+     (imps-pinned? defs (cdr reqs)))
+    (t nil)))
+
+;; Structurally parses and hygiene-checks a module, verifying required (alias . mod) imports and pairing opaque macros.
+(def- mod-index ((raw str) (macs (list str)) (opq (list str)) (reqs (list (pair str str))))
+  (let ((pm (ast/parse-mod-defs (strip1 raw) (append macs (prefix-at opq)))))
+    (cons (if (and (car pm) (imps-pinned? (cdr pm) reqs)) pm (cons nil (map))) opq)))
+
+;; Looks up name in a verified module index, failing closed on hygiene errors, disallowed/core binders, or mod-def shadowing.
+(def- checked-def (mi (name str))
+  (let ((pm (car mi)) (opq (cdr mi)))
+    (if (not (car pm))
+      nil
+      (let ((f (ast/mod-def-get (cdr pm) name)))
+        (cond
+          ((null f) nil)
+          ((ast/has-disallowed-binder? f) nil)
+          ((ast/def-shadows-mod? f (cdr pm)) nil)
+          ((null opq) f)
+          (t (sanitize-mac-def opq f)))))))
+
+;; Hygienic pure backquote macros defined in lib/jpeg.aln.
+(def- jpeg-macs () -> (list str)
+  (list "st-has-sof" "st-prog" "st-saw-jfif" "st-saw-adobe" "st-seen-exif" "st-ori"
+        "st-adobe-xform" "st-tdef" "parse-sof" "prog-dc-only?" "prog-r5-start" "hdr-next-marker"))
+
 ;; Checks structural drift for W2 PNG callers + W5 media callers (Rules 1 and 2).
 (def- check-all-caller-links ((pf-raw str) (pu-raw str) (pn-raw str)
                               (im-raw str) (mf-raw str) (mr-raw str)
                               (my-raw str) (ml-raw str) (mz-raw str)) -> (list str)
-  (let* ((pf (ast/strip-aln pf-raw 0 (len pf-raw) nil nil (strbuf-new (len pf-raw))))
-         (pu (ast/strip-aln pu-raw 0 (len pu-raw) nil nil (strbuf-new (len pu-raw))))
-         (pn (ast/strip-aln pn-raw 0 (len pn-raw) nil nil (strbuf-new (len pn-raw))))
-         (im (ast/strip-aln im-raw 0 (len im-raw) nil nil (strbuf-new (len im-raw))))
-         (mf (ast/strip-aln mf-raw 0 (len mf-raw) nil nil (strbuf-new (len mf-raw))))
-         (mr (ast/strip-aln mr-raw 0 (len mr-raw) nil nil (strbuf-new (len mr-raw))))
-         (my (ast/strip-aln my-raw 0 (len my-raw) nil nil (strbuf-new (len my-raw))))
-         (ml (ast/strip-aln ml-raw 0 (len ml-raw) nil nil (strbuf-new (len ml-raw))))
-         (mz (ast/strip-aln mz-raw 0 (len mz-raw) nil nil (strbuf-new (len mz-raw))))
+  (let* ((r-pg (list (cons "res" "result") (cons "pg" "png_geom")))
+         (r-mg (list (cons "res" "result") (cons "mg" "media_geom")))
+         (pf (mod-index pf-raw nil nil r-pg)) (pu (mod-index pu-raw nil nil r-pg)) (pn (mod-index pn-raw nil nil r-pg))
+         (im (mod-index im-raw nil nil r-mg)) (mf (mod-index mf-raw nil nil r-mg)) (mr (mod-index mr-raw nil nil r-mg))
+         (my (mod-index my-raw nil nil r-mg)) (ml (mod-index ml-raw (list "lut-vig-px") nil r-mg)) (mz (mod-index mz-raw nil nil r-mg))
          ;; W2 forms
-         (f-eb (ast/parse-def-form pf "(def png-expected-bytes "))
-         (f-a7spr (ast/parse-def-form pf "(def- decode-a7-str-pass-rows "))
-         (f-a7s (ast/parse-def-form pf "(def- decode-a7-str-passes "))
-         (f-a7pr (ast/parse-def-form pf "(def- decode-a7-pass-rows "))
-         (f-a7p (ast/parse-def-form pf "(def- decode-a7-passes "))
-         (f-pf (ast/parse-def-form pf "(def- unfilt-paeth "))
-         (f-pu1 (ast/parse-def-form pu "(def- s-gen-row-to-u8! "))
-         (f-pug (ast/parse-def-form pu "(def- s-gen-u8-to-u8! "))
-         (f-puw (ast/parse-def-form pu "(def- unfilter-wide-str-row "))
-         (f-vct (ast/parse-def-form pn "(def- valid-ct-bd? "))
+         (f-eb (checked-def pf "png-expected-bytes")) (f-a7spr (checked-def pf "decode-a7-str-pass-rows"))
+         (f-a7s (checked-def pf "decode-a7-str-passes")) (f-a7pr (checked-def pf "decode-a7-pass-rows"))
+         (f-a7p (checked-def pf "decode-a7-passes")) (f-pf (checked-def pf "unfilt-paeth"))
+         (f-pu1 (checked-def pu "s-gen-row-to-u8!")) (f-pug (checked-def pu "s-gen-u8-to-u8!"))
+         (f-puw (checked-def pu "unfilter-wide-str-row")) (f-vct (checked-def pn "valid-ct-bd?"))
          ;; W5 forms
-         (f-icd (ast/parse-def-form im "(def image-check-dims "))
-         (f-cp (ast/parse-def-form mf "(def- check-plane "))
-         (f-mpv (ast/parse-def-form mf "(def- make-packed-validated "))
-         (f-mnv (ast/parse-def-form mf "(def- make-nv-validated "))
-         (f-mtv (ast/parse-def-form mf "(def- make-tri-yuv-validated "))
-         (f-pmr (ast/parse-def-form mf "(def- premul-row! "))
-         (f-pm (ast/parse-def-form mf "(def premultiply "))
-         (f-csr (ast/parse-def-form mr "(def copy-strided-rows! "))
-         (f-yref (ast/parse-def-form my "(def- write-ref-px! "))
-         (f-y2r (ast/parse-def-form my "(def yuv-to-rgba "))
-         (f-ypl (ast/parse-def-form my "(def yuv-to-rgba-plan "))
-         (f-laxis (ast/parse-def-form ml "(def- build-axis-go! "))
-         (f-lrs (ast/parse-def-form ml "(def- lut-rows! "))
-         (f-bs0 (ast/parse-def-form mz "(def resize-band-sy0 "))
-         (f-bs1 (ast/parse-def-form mz "(def resize-band-sy1 "))
-         (f-ba (ast/parse-def-form mz "(def- build-bilin-axis "))
-         (f-ar (ast/parse-def-form mz "(def- build-area-row "))
-         (f-hb (ast/parse-def-form mz "(def- h-bilin-ch! "))
-         (f-hb4 (ast/parse-def-form mz "(def- h-bilin-row4! "))
-         (f-ha (ast/parse-def-form mz "(def- h-area-ch! "))
-         (f-ha4 (ast/parse-def-form mz "(def- h-area-row4! "))
-         (f-hpr (ast/parse-def-form mz "(def- h-pass-rows! "))
-         (f-hr4 (ast/parse-def-form mz "(def- h-pass-r4! "))
-         (f-hprs (ast/parse-def-form mz "(def- h-pass-rows-scalar! "))
-         (f-vpr (ast/parse-def-form mz "(def- v-pass-rows! "))
-         (f-vb (ast/parse-def-form mz "(def- v-bilin-row! "))
-         (f-va (ast/parse-def-form mz "(def- v-area-row! "))
+         (f-icd (checked-def im "image-check-dims")) (f-cp (checked-def mf "check-plane"))
+         (f-mpv (checked-def mf "make-packed-validated")) (f-mnv (checked-def mf "make-nv-validated"))
+         (f-mtv (checked-def mf "make-tri-yuv-validated")) (f-pmr (checked-def mf "premul-row!"))
+         (f-pm (checked-def mf "premultiply")) (f-csr (checked-def mr "copy-strided-rows!"))
+         (f-yref (checked-def my "write-ref-px!")) (f-y2r (checked-def my "yuv-to-rgba"))
+         (f-ypl (checked-def my "yuv-to-rgba-plan")) (f-laxis (checked-def ml "build-axis-go!"))
+         (f-lrs (checked-def ml "lut-rows!")) (f-bs0 (checked-def mz "resize-band-sy0"))
+         (f-bs1 (checked-def mz "resize-band-sy1")) (f-ba (checked-def mz "build-bilin-axis"))
+         (f-ar (checked-def mz "build-area-row")) (f-hb (checked-def mz "h-bilin-ch!"))
+         (f-hb4 (checked-def mz "h-bilin-row4!")) (f-ha (checked-def mz "h-area-ch!"))
+         (f-ha4 (checked-def mz "h-area-row4!")) (f-hpr (checked-def mz "h-pass-rows!"))
+         (f-hr4 (checked-def mz "h-pass-r4!")) (f-hprs (checked-def mz "h-pass-rows-scalar!"))
+         (f-vpr (checked-def mz "v-pass-rows!")) (f-vb (checked-def mz "v-bilin-row!"))
+         (f-va (checked-def mz "v-area-row!"))
          (checks
            (list
              ;; W2 checks
@@ -171,21 +219,18 @@
 
 ;; Checks live-argument S-expression caller links for W11 EXIF/D4 (P15) and VP8 lossy encode (P16).
 (def- check-w11-caller-links ((et-raw str) (d4-raw str) (mf-raw str) (im-raw str) (io-raw str) (ve-raw str) (vb-raw str)) -> (list str)
-  (let* ((strip1 (lambda ((raw str)) (ast/strip-aln raw 0 (len raw) nil nil (strbuf-new (len raw)))))
-         (et (strip1 et-raw)) (d4 (strip1 d4-raw)) (mf (strip1 mf-raw)) (im (strip1 im-raw))
-         (io (strip1 io-raw)) (ve (strip1 ve-raw)) (vb (strip1 vb-raw))
-         (f-opt (ast/parse-def-form et "(def exif-parse-tiff-orientation-opt "))
-         (f-u8 (ast/parse-def-form et "(def exif-parse-tiff-orientation-u8 "))
-         (f-d4src (ast/def-body-expr (ast/parse-def-form d4 "(def- orient-src-at ")))
-         (f-d4buf (ast/def-body-expr (ast/parse-def-form d4 "(def orient-buf! ")))
-         (f-fori (ast/def-body-expr (ast/parse-def-form mf "(def frame-orient ")))
-         (f-iori (ast/def-body-expr (ast/parse-def-form im "(def image-apply-orientation ")))
-         (f-irow (ast/def-body-expr (ast/parse-def-form im "(def- orient-flat-row! ")))
-         (f-oori (ast/def-body-expr (ast/parse-def-form io "(def apply-exif-orientation ")))
-         (f-orow (ast/def-body-expr (ast/parse-def-form io "(def- orient-row-loop ")))
-         (f-vcfg (ast/parse-def-form ve "(def- validate-cfg "))
-         (f-friff (ast/parse-def-form ve "(def- finalize-riff "))
-         (f-vbit (ast/def-body-expr (ast/parse-def-form vb "(def vp8-bool-enc-bit! ")))
+  (let* ((r-eg (list (cons "res" "result") (cons "eg" "media_exif_geom")))
+         (r-d4 (list (cons "res" "result") (cons "mg" "media_geom") (cons "eg" "media_exif_geom") (cons "d4" "media_d4_buf")))
+         (et (mod-index et-raw nil nil r-eg)) (d4 (mod-index d4-raw nil nil (list (cons "eg" "media_exif_geom"))))
+         (mf (mod-index mf-raw nil nil r-d4)) (im (mod-index im-raw nil nil r-d4)) (io (mod-index io-raw nil nil r-eg))
+         (ve (mod-index ve-raw nil nil (list (cons "res" "result") (cons "eg" "webp_vp8_enc_geom"))))
+         (vb (mod-index vb-raw nil nil (list (cons "eg" "webp_vp8_enc_geom"))))
+         (f-opt (checked-def et "exif-parse-tiff-orientation-opt")) (f-u8 (checked-def et "exif-parse-tiff-orientation-u8"))
+         (f-d4src (ast/def-body-expr (checked-def d4 "orient-src-at"))) (f-d4buf (ast/def-body-expr (checked-def d4 "orient-buf!")))
+         (f-fori (ast/def-body-expr (checked-def mf "frame-orient"))) (f-iori (ast/def-body-expr (checked-def im "image-apply-orientation")))
+         (f-irow (ast/def-body-expr (checked-def im "orient-flat-row!"))) (f-oori (ast/def-body-expr (checked-def io "apply-exif-orientation")))
+         (f-orow (ast/def-body-expr (checked-def io "orient-row-loop"))) (f-vcfg (checked-def ve "validate-cfg"))
+         (f-friff (checked-def ve "finalize-riff")) (f-vbit (ast/def-body-expr (checked-def vb "vp8-bool-enc-bit!")))
          (hdr-pat (list "eg/exif-ifd-hdr-ok" "blen" "off" "eff-len" "ifd0-off"))
          (d4-ori (list "sw" "sh" "ori" "dx" "dy"))
          (d4-orient (list "sw" "sh" "orient" "dx" "dy"))
@@ -395,21 +440,17 @@
 ;; full 8-root decode/encode isolation.
 (def- check-jpeg-caller-links ((jp-raw str) (js-raw str) (jc-raw str) (ji-raw str) (jh-raw str)
                                (im-raw str) (mg-raw str) (md-raw str) (je-raw str)) -> (list str)
-  (let* ((strip1 (lambda ((raw str)) (ast/strip-aln raw 0 (len raw) nil nil (strbuf-new (len raw)))))
-         (jp (strip1 jp-raw)) (js (strip1 js-raw)) (jc (strip1 jc-raw)) (ji (strip1 ji-raw))
-         (jh (strip1 jh-raw)) (im (strip1 im-raw)) (mg (strip1 mg-raw)) (md (strip1 md-raw)) (je (strip1 je-raw))
-         (f-cfg (ast/parse-def-form jp "(def- check-frame-geom "))
-         (f-hsos (ast/parse-def-form jp "(def- handle-sos-ex "))
-         (f-hsos-w (ast/parse-def-form jp "(def- handle-sos "))
-         (f-psos (ast/parse-def-form jp "(def- parse-sos-comps "))
-         (f-bas (ast/parse-def-form js "(def- base-ac-sym "))
-         (f-bar (ast/parse-def-form js "(def- base-ac-reg "))
-         (f-pfs (ast/parse-def-form js "(def- pac-first-sym "))
-         (f-pfd (ast/parse-def-form js "(def- pac-first-dir "))
-         (f-dqt (ast/parse-def-form je "(def- build-dqt-loop "))
-         (f-dht (ast/parse-def-form je "(def jpeg-enc-validate-dht "))
-         (f-stdh (ast/parse-def-form je "(def- build-std-huff "))
-         (f-opth (ast/parse-def-form je "(def- build-opt-huff "))
+  (let* ((jp (strip1 jp-raw)) (js (strip1 js-raw)) (jc (strip1 jc-raw)) (ji (strip1 ji-raw))
+         (jh (strip1 jh-raw)) (im (strip1 im-raw)) (mg (strip1 mg-raw)) (md (strip1 md-raw))
+         (d-jp (mod-index jp-raw (jpeg-macs) nil (list (cons "res" "result") (cons "mg" "media_geom"))))
+         (d-js (mod-index js-raw nil (list "coef16-set") (list (cons "res" "result") (cons "mg" "media_geom"))))
+         (d-je (mod-index je-raw nil (list "hist-bump-tok!") (list (cons "res" "result") (cons "eg" "jpeg_enc_geom"))))
+         (f-cfg (checked-def d-jp "check-frame-geom")) (f-hsos (checked-def d-jp "handle-sos-ex"))
+         (f-hsos-w (checked-def d-jp "handle-sos")) (f-psos (checked-def d-jp "parse-sos-comps"))
+         (f-bas (checked-def d-js "base-ac-sym")) (f-bar (checked-def d-js "base-ac-reg"))
+         (f-pfs (checked-def d-js "pac-first-sym")) (f-pfd (checked-def d-js "pac-first-dir"))
+         (f-dqt (checked-def d-je "build-dqt-loop")) (f-dht (checked-def d-je "jpeg-enc-validate-dht"))
+         (f-stdh (checked-def d-je "build-std-huff")) (f-opth (checked-def d-je "build-opt-huff"))
          (no-enc? (lambda ((src str)) (and (fx< (s/index-of src "jpeg_enc") 0) (fx< (s/index-of src "jpeg_fdct") 0))))
          (checks
            (list
@@ -455,10 +496,15 @@
     (reverse acc)
     (missing-checks (cdr xs) (if (nth 1 (car xs)) acc (cons (nth 0 (car xs)) acc)))))
 
-;; Replaces first occurrence of old with new in s.
+;; Replaces the unique occurrence of old with new in s (fails closed on missing or ambiguous targets).
 (def- replace-once ((s str) (old str) (new str)) -> str
   (let ((hit (s/index-of s old)))
-    (if (fx< hit 0) s (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s))))))
+    (cond
+      ((fx< hit 0)
+       (error (cat "check-media-extraction self-test: replace-once target not found: " old)))
+      ((fx>= (s/index-of (sub s (fx+ hit 1) (len s)) old) 0)
+       (error (cat "check-media-extraction self-test: replace-once target ambiguous: " old)))
+      (t (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s)))))))
 
 ;; Prints the first failing self-test assertion message in cases ((cons ok? msg) ...) and returns 1, or 0 if all pass.
 (def- first-fail ((cases (list (pair bool str)))) -> i64 !io
@@ -474,24 +520,28 @@
                                    "(mg/bilinear-h-q8 w0 (fxand p0 255) w1 (fxshr p1 24))"))
          (miss13 (check-all-caller-links pf pu pn im mf mr my ml mz-lane))
          ;; 14) Disabling RGBA h-bilin-row4! dispatch via constant-false branch (if nil ...)
-         (mz-disp (replace-once mz "(if (fx= ch 4)" "(if nil"))
+         (mz-disp (replace-once mz "(if (not (mode-is-area? (resizeplan-mode plan)))\n                (if (fx= ch 4)"
+                                   "(if (not (mode-is-area? (resizeplan-mode plan)))\n                (if nil"))
          (miss14 (check-all-caller-links pf pu pn im mf mr my ml mz-disp))
          ;; 15) Disabling v-bilin-row! scalar tail cond clause via constant-false test
-         (mz-tail (replace-once mz "((fx< i row-elems)" "(nil"))
+         (mz-tail (replace-once mz "((fx< i row-elems)\n       (let* ((v0 (i32-vec-ref hbuf (fx+ hr0 i)))"
+                                   "(nil\n       (let* ((v0 (i32-vec-ref hbuf (fx+ hr0 i)))"))
          (miss15 (check-all-caller-links pf pu pn im mf mr my ml mz-tail))
          ;; 16) Disabling RGBA dispatch via wrapped constant (if t nil (fx= ch 4))
-         (mz-wrap (replace-once mz "(if (fx= ch 4)" "(if (if t nil (fx= ch 4))"))
+         (mz-wrap (replace-once mz "(if (not (mode-is-area? (resizeplan-mode plan)))\n                (if (fx= ch 4)"
+                                   "(if (not (mode-is-area? (resizeplan-mode plan)))\n                (if (if t nil (fx= ch 4))"))
          (miss16 (check-all-caller-links pf pu pn im mf mr my ml mz-wrap))
          ;; 17) Swapping s0 and s1 positional bind variables in h-area-row4!
-         (mz-swap (replace-once mz "(bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64))"
-                                   "(bind ((s1 i64) (s0 i64) (s2 i64) (s3 i64))"))
+         (mz-swap (replace-once mz "(bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64)) (area-h-sum4"
+                                   "(bind ((s1 i64) (s0 i64) (s2 i64) (s3 i64)) (area-h-sum4"))
          (miss17 (check-all-caller-links pf pu pn im mf mr my ml mz-swap))
          ;; 18) Disabling RGBA dispatch via bodyless (not (cond (t)))
-         (mz-bc (replace-once mz "(if (fx= ch 4)" "(if (not (cond (t)))"))
+         (mz-bc (replace-once mz "(if (not (mode-is-area? (resizeplan-mode plan)))\n                (if (fx= ch 4)"
+                                 "(if (not (mode-is-area? (resizeplan-mode plan)))\n                (if (not (cond (t)))"))
          (miss18 (check-all-caller-links pf pu pn im mf mr my ml mz-bc))
          ;; 19) Dead-cond decoy bind paired with swapped s0/s1 live bind in h-area-row4!
-         (mz-dec (replace-once mz "(bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64))"
-                                  "(progn (cond (nil (bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64)) (area-h-sum4 src srow x-idx x-w ks ke 0 0 0 0) hbuf))) (bind ((s1 i64) (s0 i64) (s2 i64) (s3 i64))"))
+         (mz-dec (replace-once mz "(bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64)) (area-h-sum4"
+                                  "(progn (cond (nil (bind ((s0 i64) (s1 i64) (s2 i64) (s3 i64)) (area-h-sum4 src srow x-idx x-w ks ke 0 0 0 0) hbuf))) (bind ((s1 i64) (s0 i64) (s2 i64) (s3 i64)) (area-h-sum4"))
          (mz-dec2 (replace-once mz-dec
                                 "(h-area-row4! src srow h3 hrow x-off x-idx x-w (fx+ x 1) dst-w src-w))))))"
                                 "(h-area-row4! src srow h3 hrow x-off x-idx x-w (fx+ x 1) dst-w src-w)))))))"))
@@ -509,7 +559,8 @@
                                   "(bind ((ho i64) (junk i64)) (values (fx- ho 1) 0) (i32-vec-set h0 (fx+ ho 1) (mg/area-h-q8 s1 src-w)))"))
          (miss22 (check-all-caller-links pf pu pn im mf mr my ml mz-bho))
          ;; 23) W6-C: dropping mg/lut-pos in build-axis-go!
-         (ml-ax (replace-once ml "(p (mg/lut-pos v n))" "(p 0)"))
+         (ml-ax (replace-once ml "(let* ((p (mg/lut-pos v n))\n             (idx (mg/lut-idx p n))\n             (frac (mg/lut-frac p idx))\n             ((t1 !i32-vec)"
+                                 "(let* ((p 0)\n             (idx (mg/lut-idx p n))\n             (frac (mg/lut-frac p idx))\n             ((t1 !i32-vec)"))
          (miss23 (check-all-caller-links pf pu pn im mf mr my ml-ax mz))
          ;; 24) W6-D: disabling R4 u8-vec-resample-h dispatch in h-pass-rows!
          (mz-r4h (replace-once mz "(h-pass-r4! plan src src-off src-stride (make-h-params plan) hbuf r nrows)"
@@ -633,36 +684,59 @@
 (def- vp8-prefix-lf-list? ((xs (list any))) -> bool
   (cond ((null xs) nil) ((vp8-prefix-lf-ok? (car xs)) t) (t (vp8-prefix-lf-list? (cdr xs)))))
 
-;; True iff s is a valid Alien pattern variable binder (starts with ASCII letter, not nil/t/_ or literal).
-(def- ident-var? ((s any)) -> bool
-  (and (stringp s) (fx> (len s) 0) (not (equal s "nil")) (not (equal s "t")) (not (equal s "_"))
-       (let ((b (byte s 0)))
-         (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))))))
+;; True iff match arm carries a `:when` guard: (pat :when guard body...).
+(def- match-arm-when? (arm) -> bool
+  (and (pairp arm) (pairp (cdr arm)) (stringp (nth 1 arm)) (equal (nth 1 arm) ":when")))
 
-;; True iff arm is an exhaustive ((res/err <var>) (res/err <var>)) forwarding arm (rejects literals, nil/t/nums, drops).
-(def- err-arm-forwards? ((arm any)) -> bool
+;; Returns the body expression list of a match arm, skipping `:when <guard>` when present.
+(def- match-arm-body (arm)
+  (cond
+    ((not (pairp arm)) nil)
+    ((match-arm-when? arm) (if (pairp (cdr (cdr arm))) (cdr (cdr (cdr arm))) nil))
+    (t (cdr arm))))
+
+;; True iff pattern p0 is a surely irrefutable wildcard (`_` or `else`).
+(def- match-wildcard? (p0) -> bool
+  (and (stringp p0) (or (equal p0 "_") (equal p0 "else"))))
+
+;; True iff s is a bare non-wildcard identifier pattern (could be a binder OR a nullary ADT constructor like none).
+(def- bare-ident-pat? (s) -> bool
+  (and (stringp s) (fx> (len s) 0)
+       (not (equal s "nil")) (not (equal s "t"))
+       (not (equal s "_")) (not (equal s "else"))
+       (fx< (s/index-of s "/") 0)
+       (let ((b (byte s 0))) (and (fx>= b 97) (fx<= b 122)))))
+
+;; True iff s is a valid Alien pattern variable binder (starts with ASCII letter, not nil/t/_/else or qualified).
+(def- ident-var? (s) -> bool
+  (and (stringp s) (fx> (len s) 0) (not (equal s "nil")) (not (equal s "t"))
+       (not (equal s "_")) (not (equal s "else")) (fx< (s/index-of s "/") 0)
+       (let ((b (byte s 0))) (or (and (fx>= b 97) (fx<= b 122)) (fx= b 95)))))
+
+;; True iff arm is an exhaustive unguarded ((res/err <var>) (res/err <var>)) forwarding arm.
+(def- err-arm-forwards? (arm) -> bool
   (and (pairp arm) (pairp (car arm)) (fx= (len (car arm)) 2)
-       (equal (car (car arm)) "res/err")
+       (equal (car (car arm)) "res/err") (not (match-arm-when? arm))
        (let ((ev (nth 1 (car arm))))
          (and (ident-var? ev) (equal (ast/last-elem (cdr arm)) (list "res/err" ev))))))
 
 ;; True iff match expression is an exact 2-arm (match vname ((res/err e) (res/err e)) ((res/ok x) ...)).
-(def- match-propagates-err? ((e any) (vname str)) -> bool
+(def- match-propagates-err? (e (vname str)) -> bool
   (and (pairp e) (stringp (car e)) (equal (car e) "match") (fx= (len (cdr e)) 3)
        (equal (nth 1 e) vname)
        (err-arm-forwards? (nth 2 e))
        (let ((arm1 (nth 3 e)))
-         (and (pairp arm1) (pairp (car arm1)) (equal (car (car arm1)) "res/ok")))))
+         (and (pairp arm1) (not (match-arm-when? arm1)) (pairp (car arm1)) (equal (car (car arm1)) "res/ok")))))
 
 ;; True iff <else> of (if use-lim ...) computes tot-blks via check-comp-words-sum and guards with prog-pat -> Err.
-(def- parse-sof-core-else-ok? ((e any) (prog-pat any) (prot (list str))) -> bool
+(def- parse-sof-core-else-ok? (e prog-pat (prot (list str))) -> bool
   (and (pairp e) (stringp (car e)) (equal (car e) "match") (fx= (len (cdr e)) 3)
        (equal (nth 1 e)
               (list "if" (list "fx<" "mwb" "0") (list "res/ok" "0")
                     (list "check-comp-words-sum" "0" "nf" "prog" "hs" "vs" "mcols" "mrows" "0")))
        (let ((arm0 (nth 2 e)) (arm1 (nth 3 e)))
          (and (err-arm-forwards? arm0)
-              (pairp arm1) (equal (car arm1) (list "res/ok" "tot-blks"))
+              (pairp arm1) (not (match-arm-when? arm1)) (equal (car arm1) (list "res/ok" "tot-blks"))
               (let ((ok-body (ast/last-elem (cdr arm1))))
                 (and (pairp ok-body) (stringp (car ok-body)) (equal (car ok-body) "if") (fx>= (len (cdr ok-body)) 3)
                      (equal (nth 1 ok-body) prog-pat)
@@ -694,7 +768,7 @@
         ((and (stringp hd) (equal hd "let*"))
          (parse-sof-core-prog-binds? (car tl) (cdr tl) prog-pat prot))
         ((and (stringp hd) (equal hd "match") (pairp tl))
-         (parse-sof-core-prog-match? (cdr tl) prog-pat prot nil))
+         (parse-sof-core-prog-match? (cdr tl) prog-pat prot nil nil))
         (t nil)))))
 
 ;; Sequence helper for parse-sof-core-prog-guard-ok?.
@@ -735,35 +809,44 @@
              (and (or (ast/err-expr? last0) w)
                   (parse-sof-core-prog-cond? (cdr clauses) prog-pat prot (or seen w)))))))))
 
-;; Universal match helper for parse-sof-core-prog-guard-ok?: every reachable arm must return Err or pass the guard,
-;; stopping at irrefutable wildcard/var arms so dead trailing arms cannot supply the witness.
-(def- parse-sof-core-prog-match? ((arms (list any)) (prog-pat any) (prot (list str)) (seen bool)) -> bool
+;; Universal match helper for parse-sof-core-prog-guard-ok?: every reachable arm must return Err or pass the guard.
+;; Only bare `_` or `else` without `:when` is surely irrefutable; bare identifiers without `:when` or `:when` true
+;; arms freeze witness collection while continuing to check later arms for unguarded Ok.
+(def- parse-sof-core-prog-match? (arms prog-pat (prot (list str)) (seen bool) (frozen bool)) -> bool
   (if (null arms)
     seen
-    (let* ((arm (car arms)) (p0 (if (pairp arm) (car arm) nil))
-           (b0 (if (pairp arm) (cdr arm) nil)) (last0 (ast/last-elem b0))
-           (w (and (not (ast/pat-shadows-prot? p0 prot)) (parse-sof-core-prog-seq? b0 prog-pat prot)))
-           (irref (or (equal p0 "_") (ident-var? p0))))
+    (let* ((arm (car arms))
+           (p0 (if (pairp arm) (car arm) nil))
+           (has-when (match-arm-when? arm))
+           (guard-false (and has-when (pairp (cdr (cdr arm))) (eq (ast/const-truth (nth 2 arm)) 'false)))
+           (guard-true (and has-when (pairp (cdr (cdr arm))) (eq (ast/const-truth (nth 2 arm)) 'true)))
+           (b0 (match-arm-body arm))
+           (last0 (ast/last-elem b0))
+           (w (and (not guard-false) (not (ast/pat-shadows-prot? p0 prot))
+                   (parse-sof-core-prog-seq? b0 prog-pat prot)))
+           (arm-ok (or guard-false (ast/err-expr? last0) w))
+           (seen1 (or seen (and (not frozen) w)))
+           (irref (and (not has-when) (match-wildcard? p0)))
+           (freeze1 (or frozen
+                        (and (not has-when) (bare-ident-pat? p0))
+                        (and guard-true (or (match-wildcard? p0) (bare-ident-pat? p0))))))
       (if irref
-        (and (or (ast/err-expr? last0) w) (or seen w))
-        (and (or (ast/err-expr? last0) w)
-             (parse-sof-core-prog-match? (cdr arms) prog-pat prot (or seen w)))))))
+        (and arm-ok seen1)
+        (and arm-ok (parse-sof-core-prog-match? (cdr arms) prog-pat prot seen1 freeze1))))))
 
 ;; Verifies Wave 13 P20..P21 production call sites via S-expression AST dominance & exact-argument checks.
 (def- check-w13-caller-links ((jp-src str) (jt-src str) (mt-src str) (vp8-src str)) -> (list str)
-  (let* ((strip1 (lambda ((raw str)) (ast/strip-aln raw 0 (len raw) nil nil (strbuf-new (len raw)))))
-         (jp (strip1 jp-src)) (jt (strip1 jt-src)) (mt (strip1 mt-src)) (vp8 (strip1 vp8-src))
-         (f-jds (ast/parse-def-form jt "(def jpeg-decode-scaled-work "))
-         (f-jds-b (ast/def-body-expr f-jds))
-         (f-sof (ast/parse-def-form jp "(def- parse-sof-core "))
-         (f-sof-rs (ast/parse-def-form jp "(def- parse-sof-region-scaled "))
-         (f-tj (ast/parse-def-form mt "(def- thumb-jpeg "))
-         (f-tj-b (ast/def-body-expr f-tj))
-         (f-vp8r (ast/parse-def-form mt "(def- decode-webp-vp8-region-rw "))
-         (f-vp8r-b (ast/def-body-expr f-vp8r))
-         (f-vp8l (ast/parse-def-form mt "(def- decode-webp-vp8l-region-rw "))
-         (f-vp8p (ast/def-body-expr (ast/parse-def-form vp8 "(def vp8-decode-yuv-prefix ")))
-         (f-vp8m (ast/def-body-expr (ast/parse-def-form vp8 "(def- decode-mbs-tile! ")))
+  (let* ((jp (mod-index jp-src (jpeg-macs) nil (list (cons "res" "result") (cons "img" "image") (cons "jtg" "jpeg_thumb_geom"))))
+         (jt (mod-index jt-src nil nil (list (cons "res" "result") (cons "jtg" "jpeg_thumb_geom"))))
+         (mt (mod-index mt-src nil nil (list (cons "res" "result") (cons "jtg" "jpeg_thumb_geom") (cons "mtg" "media_tile_geom"))))
+         (vp8 (mod-index vp8-src nil nil (list (cons "res" "result") (cons "lf" "webp_vp8_loop"))))
+         (f-jds (checked-def jt "jpeg-decode-scaled-work")) (f-jds-b (ast/def-body-expr f-jds))
+         (f-sof (checked-def jp "parse-sof-core")) (f-sof-rs (checked-def jp "parse-sof-region-scaled"))
+         (f-tj (checked-def mt "thumb-jpeg")) (f-tj-b (ast/def-body-expr f-tj))
+         (f-vp8r (checked-def mt "decode-webp-vp8-region-rw")) (f-vp8r-b (ast/def-body-expr f-vp8r))
+         (f-vp8l (checked-def mt "decode-webp-vp8l-region-rw"))
+         (f-vp8p (ast/def-body-expr (checked-def vp8 "vp8-decode-yuv-prefix")))
+         (f-vp8m (ast/def-body-expr (checked-def vp8 "decode-mbs-tile!")))
          (prog-pat (list "and" "prog" (list "not" (list "jtg/tile-prog-work-ok?" "w" "mv" "tot-blks" "nf" "mwb"))))
          (prog-pat-sof (list "and" (list "fx>=" "mwb" "0") "prog" (list "not" (list "jtg/tile-prog-work-ok?" "w" "mv" "tot-blks" "nf" "mwb"))))
          (checks
@@ -900,17 +983,13 @@
 
 ;; Verifies all P22 (GIF) production call sites in lib/gif_lzw.aln and lib/gif_decode.aln with exact unshadowed args.
 (def- check-gif-caller-links ((gl-src str) (gd-src str)) -> (list str)
-  (let* ((strip1 (lambda ((raw str)) (ast/strip-aln raw 0 (len raw) nil nil (strbuf-new (len raw)))))
-         (gl (strip1 gl-src)) (gd (strip1 gd-src))
-         (f-gdl (ast/parse-def-form gl "(def- decode-loop "))
-         (f-gdi (ast/parse-def-form gl "(def- lzw-decode-inner "))
-         (f-grh (ast/parse-def-form gd "(def- read-header "))
-         (f-gpi (ast/parse-def-form gd "(def- (parse-image a) "))
-         (f-gpe (ast/parse-def-form gd "(def- (parse-extension a) "))
-         (f-gpt (ast/parse-def-form gd "(def- paint-tile "))
-         (f-gpr (ast/parse-def-form gd "(def- paint-rows "))
-         (f-gct (ast/parse-def-form gd "(def- clear-tile "))
-         (f-gps (ast/parse-def-form gd "(def- precheck-stream "))
+  (let* ((gl (mod-index gl-src (list "entry" "pack-st") nil (list (cons "res" "result") (cons "gg" "gif_geom"))))
+         (gd (mod-index gd-src nil (list "bg-for-trans") (list (cons "res" "result") (cons "c" "image_codec") (cons "gg" "gif_geom"))))
+         (f-gdl (checked-def gl "decode-loop")) (f-gdi (checked-def gl "lzw-decode-inner"))
+         (f-grh (checked-def gd "read-header")) (f-gpi (checked-def gd "parse-image"))
+         (f-gpe (checked-def gd "parse-extension")) (f-gpt (checked-def gd "paint-tile"))
+         (f-gpr (checked-def gd "paint-rows")) (f-gct (checked-def gd "clear-tile"))
+         (f-gps (checked-def gd "precheck-stream"))
          (dims-pat (list "gg/gif-screen-dims-ok?" "w" "h"
                          (list "c/codeclimits-max-width" "lim") (list "c/codeclimits-max-height" "lim")
                          (list "c/codeclimits-max-pixels" "lim") (list "c/codeclimits-max-bytes" "lim")))
@@ -972,18 +1051,13 @@
 
 ;; Verifies all P23 (BMP) production call sites in lib/bmp_rle.aln and lib/bmp_decode.aln with exact unshadowed args.
 (def- check-bmp-caller-links ((br-src str) (bd-src str)) -> (list str)
-  (let* ((strip1 (lambda ((raw str)) (ast/strip-aln raw 0 (len raw) nil nil (strbuf-new (len raw)))))
-         (br (strip1 br-src)) (bd (strip1 bd-src))
-         (f-bcmd (ast/parse-def-form br "(def- commands "))
-         (f-bval (ast/parse-def-form br "(def- validate-rle "))
-         (f-bh (ast/parse-def-form bd "(def- header "))
-         (f-bl (ast/parse-def-form bd "(def- layout "))
-         (f-bf (ast/parse-def-form bd "(def- field "))
-         (f-bcm (ast/parse-def-form bd "(def- checked-masks "))
-         (f-bs (ast/parse-def-form bd "(def- sample "))
-         (f-bsr (ast/parse-def-form bd "(def- source-row "))
-         (f-b24 (ast/parse-def-form bd "(def- raster-bgr24 "))
-         (f-b32 (ast/parse-def-form bd "(def- raster-bgra32 "))
+  (let* ((br (mod-index br-src nil nil (list (cons "res" "result") (cons "bg" "bmp_geom"))))
+         (bd (mod-index bd-src nil nil (list (cons "res" "result") (cons "c" "image_codec") (cons "bg" "bmp_geom"))))
+         (f-bcmd (checked-def br "commands")) (f-bval (checked-def br "validate-rle"))
+         (f-bh (checked-def bd "header")) (f-bl (checked-def bd "layout"))
+         (f-bf (checked-def bd "field")) (f-bcm (checked-def bd "checked-masks"))
+         (f-bs (checked-def bd "sample")) (f-bsr (checked-def bd "source-row"))
+         (f-b24 (checked-def bd "raster-bgr24")) (f-b32 (checked-def bd "raster-bgra32"))
          (rle-enc-pat (list "bg/bmp-rle-run-ok?" "x" "y" "n" (list "rle-w" "ctx") (list "rle-h" "ctx")))
          (rle-abs-pat (list "bg/bmp-rle-run-ok?" "x" "y" "v" (list "rle-w" "ctx") (list "rle-h" "ctx")))
          (rle-del-pat (list "bg/bmp-rle-delta-ok?" "x" "y" "dx" "dy" (list "rle-w" "ctx") (list "rle-h" "ctx")))
@@ -1044,10 +1118,10 @@
 ;; Runs R1 audit bypass negative self-tests (cases 65..80): sentinel=0, tile top=0, fx*0 discard, BMP h=1 / inverted compressed,
 ;; JPEG mwb=-1 shadow / dead use-lim / discarded progn, LZW/interlace/RLE/source-row bypasses, and 33-binding DAG Big-O check.
 (def- run-self-test-r1-audit ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)
-                              (js str) (jc str) (ji str) (jh str) (im str) (mg str) (md str) (je str)) -> i64 (!io !fs-ro)
+                              (js str) (jc str) (ji str) (jh str) (im str) (mg str) (md str) (je str)) -> i64 (!io !fs-ro !try)
   (let* (;; 65) GIF read-header sentinel=0 bypass (routing dims-ok through (bytes (if dims-ok ... 0)))
          (gd65 (replace-once gd
-                 "(if (not (gg/gif-screen-dims-ok? w h (c/codeclimits-max-width lim) (c/codeclimits-max-height lim)\n                                           (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim)))\n            (res/Err \"gif: invalid screen or truncated color table\")\n            (let* ((bytes (fx* (fx* w h) 4))"
+                 "(if (not (gg/gif-screen-dims-ok? w h (c/codeclimits-max-width lim) (c/codeclimits-max-height lim)\n                                           (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim)))\n            (res/Err err-scr)\n            (let* ((bytes (fx* (fx* w h) 4))"
                  "(let* ((dims-ok (gg/gif-screen-dims-ok? w h (c/codeclimits-max-width lim) (c/codeclimits-max-height lim) (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim))) (bytes (if dims-ok (fx* (fx* w h) 4) 0))"))
          (gd65b (replace-once gd65 "bg-idx first (compute-fold-budget n lim) lim))))))))))" "bg-idx first (compute-fold-budget n lim) lim)))))))))"))
          (miss65 (check-gif-bmp-caller-links gl gd65b br bd))
@@ -1091,13 +1165,15 @@
          (gd75 (replace-once gd "(nr (gg/gif-interlace-pass-rows th np))" "(nr 0)"))
          (miss75 (check-gif-bmp-caller-links gl gd75 br bd))
          ;; 76) BMP bmp_rle bmp-rle-run-ok? bypassed in commands
-         (br76 (replace-once br "((not (bg/bmp-rle-run-ok? x y n (rle-w ctx) (rle-h ctx)))" "(nil"))
+         (br76 (replace-once br "((not (bg/bmp-rle-run-ok? x y n (rle-w ctx) (rle-h ctx)))\n           (res/Err \"bmp: RLE run crosses row boundary\"))\n          (t\n           (let* ((four (rle-four ctx)) (a"
+                             "(nil\n           (res/Err \"bmp: RLE run crosses row boundary\"))\n          (t\n           (let* ((four (rle-four ctx)) (a"))
          (miss76 (check-gif-bmp-caller-links gl gd br76 bd))
          ;; 77) BMP bmp_rle bmp-rle-delta-ok? bypassed in commands
-         (br77 (replace-once br "(if (not (bg/bmp-rle-delta-ok? x y dx dy (rle-w ctx) (rle-h ctx)))" "(if nil"))
+         (br77 (replace-once br "(if (not (bg/bmp-rle-delta-ok? x y dx dy (rle-w ctx) (rle-h ctx)))\n                    (res/Err \"bmp: invalid RLE delta\")\n                    (commands"
+                             "(if nil\n                    (res/Err \"bmp: invalid RLE delta\")\n                    (commands"))
          (miss77 (check-gif-bmp-caller-links gl gd br77 bd))
          ;; 78) BMP bmp_decode bmp-source-row bypassed in raster-bgr24
-         (bd78 (replace-once bd "(row (bg/bmp-source-row h top ny))" "(row ny)"))
+         (bd78 (replace-once bd "(row (bg/bmp-source-row h top ny)))\n         (raster-bgr24" "(row ny))\n         (raster-bgr24"))
          (miss78 (check-gif-bmp-caller-links gl gd br bd78))
          ;; 79) BMP bmp_decode bmp-palette-colors wrapped in (fx* 0 ...)
          (bd79 (replace-once bd "(nc (bg/bmp-palette-colors bits used))" "(nc (fx* 0 (bg/bmp-palette-colors bits used)))"))
@@ -1142,13 +1218,13 @@
 
 ;; Runs R1 re-audit negative self-tests (cases 81..94): nested parallel let O(N), polarity inversions, JPEG Ok-0 / g-res
 ;; discard / partial Err match, BMP early uncompressed Ok (inner & outer) / w=1 provenance, and GIF w/h provenance & outer early Ok.
-(def- run-self-test-r1-reaudit ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)) -> i64 (!io !fs-ro)
+(def- run-self-test-r1-reaudit ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)) -> i64 (!io !fs-ro !try)
   (let* (;; 81) 20-deep nested parallel let O(N) liveness check (would take ~100ms under O(2^N); <1ms under O(N))
          (par20 (build-nested-par-let 20))
          (par20-ok (and (ast/live-var-in-expr? par20 "leaf") (not (ast/live-var-in-expr? par20 "missing"))))
          ;; 82) Polarity inversion in bmp_rle:commands cond ((not (bg/bmp-rle-run-ok? ...)) -> ((bg/bmp-rle-run-ok? ...)))
-         (br82 (replace-once br "((not (bg/bmp-rle-run-ok? x y n (rle-w ctx) (rle-h ctx)))"
-                             "((bg/bmp-rle-run-ok? x y n (rle-w ctx) (rle-h ctx))"))
+         (br82 (replace-once br "((not (bg/bmp-rle-run-ok? x y n (rle-w ctx) (rle-h ctx)))\n           (res/Err \"bmp: RLE run crosses row boundary\"))\n          (t\n           (let* ((four (rle-four ctx)) (a"
+                             "((bg/bmp-rle-run-ok? x y n (rle-w ctx) (rle-h ctx))\n           (res/Err \"bmp: RLE run crosses row boundary\"))\n          (t\n           (let* ((four (rle-four ctx)) (a"))
          (miss82 (check-gif-bmp-caller-links gl gd br82 bd))
          ;; 83) Polarity inversion in gif_decode:parse-image cond ((not (gg/gif-lzw-min-bits-ok? ...)))
          (gd83 (replace-once gd "((not (gg/gif-lzw-min-bits-ok? (byte s lit)))"
@@ -1222,7 +1298,7 @@
 
 ;; Runs final R1 seal negative self-tests (cases 95..97): JPEG outer cond early Ok, non-ident Err binders (5/nil/t),
 ;; and GIF post-w/h early Ok before screen-dims guard.
-(def- run-self-test-r1-final ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)) -> i64 (!io !fs-ro)
+(def- run-self-test-r1-final ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)) -> i64 (!io !fs-ro !try)
   (let* (;; 95) JPEG parse-sof-core early Ok clause inserted in enclosing cond before g-res
          (jp95 (replace-once jp "((not (fx= (fx- end off) (fx+ 6 (fx* 3 nf)))) (res/Err \"jpeg: invalid SOF segment length\"))"
                              "((not (fx= (fx- end off) (fx+ 6 (fx* 3 nf)))) (res/Err \"jpeg: invalid SOF segment length\"))\n             ((and (not use-lim) prog (fx= mwb 0)) (res/Ok st))"))
@@ -1243,32 +1319,369 @@
                  (cons lit-rej " 96: err-arm-forwards? accepted non-ident literal binder (5/nil/t)")
                  (cons (ast/str-in-list? "gif_decode:read-header:screen-dims-ok" miss97) " 97: GIF read-header post-w/h early Ok before dims guard was accepted")))))
     (if (fx= rc 0)
-      (webp_st/run-self-test-webp-p24-p25
-        (read-file "lib/webp.aln") (read-file "lib/webp_pixels.aln")
-        (read-file "lib/webp_transform.aln") (read-file "lib/webp_huffman.aln"))
+      (let ((rc-h (run-self-test-hardening gl gd br bd jp jt mt vp8)))
+        (if (fx= rc-h 0)
+          (webp_st/run-self-test-webp-p24-p25
+            (read-file "lib/webp.aln") (read-file "lib/webp_pixels.aln")
+            (read-file "lib/webp_transform.aln") (read-file "lib/webp_huffman.aln"))
+          rc-h))
       rc)))
+
+;; True iff every raw snippet in xs parses to nil under pf.
+(def- all-str-pred? (pred (want bool) (xs (list str))) -> bool
+  (cond ((null xs) t) ((not (eq (funcall pred (car xs)) want)) nil) (t (all-str-pred? pred want (cdr xs)))))
+
+;; Runs module-hygiene, |nil|/t/not rebinding, data Not, local defmacro, :when, dominance, let*, and replace-once pins.
+(def- run-self-test-hardening ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)) -> i64 (!io !fs-ro !try)
+  (let* ((pf (lambda ((raw str)) (ast/def-body-expr (checked-def (mod-index raw nil nil nil) "f"))))
+         (g-w (list "let*" (list (list "g-res" (list "if" "use-lim" "ok"
+                                                     (list "match" (list "if" (list "fx<" "mwb" "0") (list "res/ok" "0")
+                                                                         (list "check-comp-words-sum" "0" "nf" "prog" "hs" "vs" "mcols" "mrows" "0"))
+                                                           (list (list "res/err" "e") (list "res/err" "e"))
+                                                           (list (list "res/ok" "tot-blks") (list "if" (list "p") (list "res/err" "e") (list "res/ok" "1")))))))
+                    (list "match" "g-res" (list (list "res/err" "e") (list "res/err" "e")) (list (list "res/ok" "g6") (list "res/ok" "st")))))
+         (jp104 (replace-once jp "(st-with-sof st prog w h nf c6 g6 mcols mrows))))))))))))))))"
+                              "(st-with-sof st prog w h nf c6 g6 mcols mrows))))))))\n                    (r :when (fx= nf 3) (res/Err \"x\"))\n                    (_ (res/Ok st)))))))))"))
+         (jp114a (replace-once jp "((res/Ok _)\n                     (match (parse-sof-comps"
+                               "((res/Ok _) :when (fx= nf 1)\n                     (match (parse-sof-comps"))
+         (jp114 (replace-once jp114a "(st-with-sof st prog w h nf c6 g6 mcols mrows))))))))))))))))"
+                              "(st-with-sof st prog w h nf c6 g6 mcols mrows))))))))\n                    (_ |:when| nil (res/Err \"x\"))\n                    (_ (res/Ok st)))))))))"))
+         (gd-dn (replace-once gd "(import gif_geom :as gg)" "(import gif_geom :as gg)\n  (data ZzNotD (Not a))"))
+         (gd-not (replace-once gd "(import gif_geom :as gg)" "(import gif_geom :as gg)\n  (def- not (x) nil)"))
+         (gd-nil (replace-once gd "(import gif_geom :as gg)" "(import gif_geom :as gg)\n  (def- |nil| () 0)"))
+         (gd-imp (replace-once gd "(import gif_geom :as gg)" "(import gif_geom :as gg)\n  (import zz_core)"))
+         (gd-mc0 (replace-once gd "(import gif_geom :as gg)"
+                               "(import gif_geom :as gg)\n  (defmacro zz-with (n b) `(let ((,n (lambda (x) nil))) ,b))"))
+         (gd-mc1 (replace-once gd-mc0 "((not (gg/gif-lzw-min-bits-ok? (byte s lit)))\n             (StepErr \"gif: invalid LZW parameters\"))\n            (t"
+                               "(t (zz-with not (if (not (gg/gif-lzw-min-bits-ok? (byte s lit))) (StepErr \"gif: invalid LZW parameters\")"))
+         (gd-mc (replace-once gd-mc1 "tile interlace keep acc fold))))))))))))" "tile interlace keep acc fold))))))))))))))"))
+         (gd-bg0 (replace-once gd "((not (gg/gif-lzw-min-bits-ok? (byte s lit)))\n             (StepErr \"gif: invalid LZW parameters\"))\n            (t"
+                               "(t (bg-for-trans not (if (not (gg/gif-lzw-min-bits-ok? (byte s lit))) (StepErr \"gif: invalid LZW parameters\")"))
+         (gd-bg (replace-once gd-bg0 "tile interlace keep acc fold))))))))))))" "tile interlace keep acc fold))))))))))))))"))
+         (m-ok (and (ast/str-in-list? "jpeg:parse-sof-region-scaled:prog-work-ok" (check-w13-caller-links jp104 jt mt vp8))
+                    (ast/str-in-list? "jpeg:parse-sof-region-scaled:prog-work-ok" (check-w13-caller-links jp114 jt mt vp8))
+                    (not (parse-sof-core-prog-guard-ok?
+                           (list "match" "opt" (list (list "some" "v") g-w)
+                                 (list "_" ":when" (list "fx=" "nf" "3") (list "res/err" "e")) (list "_" (list "res/ok" "st")))
+                           (list "p") (list "use-lim" "prog" "mwb")))
+                    (not (parse-sof-core-prog-guard-ok?
+                           (list "match" "opt" (list (list "some" "v") g-w)
+                                 (list "_" ":when" (list "fx=" "nf" "3") (list "res/ok" "st")) (list "_" (list "res/err" "e")))
+                           (list "p") (list "use-lim" "prog" "mwb")))
+                    (not (parse-sof-core-prog-guard-ok?
+                           (list "match" "opt" (list (list "some" "v") g-w)
+                                 (list "none" (list "res/err" "e")) (list "_" (list "res/ok" "st")))
+                           (list "p") (list "use-lim" "prog" "mwb")))
+                    (not (parse-sof-core-prog-guard-ok?
+                           (list "match" "opt" (list "x" (list "res/err" "e")) (list "_" g-w))
+                           (list "p") (list "use-lim" "prog" "mwb")))
+                    (not (parse-sof-core-prog-guard-ok?
+                           (list "match" "opt" (list "else" (list "res/err" "e")) (list "_" g-w))
+                           (list "p") (list "use-lim" "prog" "mwb")))
+                    (parse-sof-core-prog-guard-ok?
+                      (list "match" "opt" (list (list "res/err" "e") (list "res/err" "e")) (list "else" g-w))
+                      (list "p") (list "use-lim" "prog" "mwb"))
+                    (not (parse-sof-core-prog-guard-ok?
+                           (list "match" "opt" (list "_" ":when" "nil" g-w) (list "_" (list "res/err" "e")))
+                           (list "p") (list "use-lim" "prog" "mwb")))
+                    (not (parse-sof-core-prog-guard-ok?
+                           (list "match" "opt" (list "_" ":when" "t" (list "res/err" "e")) (list "_" g-w))
+                           (list "p") (list "use-lim" "prog" "mwb")))
+                    (not (err-arm-forwards? (list (list "res/err" "e") ":when" "nil" (list "res/err" "e"))))
+                    (not (match-propagates-err? (list "match" "g-res" (list (list "res/err" "e") (list "res/err" "e"))
+                                                      (list (list "res/ok" "g") ":when" "nil" "g")) "g-res"))
+                    (not (ident-var? "_")) (not (ident-var? "a/b")) (not (ident-var? "else"))
+                    (bare-ident-pat? "a") (bare-ident-pat? "z") (not (bare-ident-pat? "a/b")) (not (bare-ident-pat? "0"))))
+         (rep-ok (and (eq (at (xa-try (lambda () (replace-once "abc" "missing" "x"))) 0) 'err)
+                      (eq (at (xa-try (lambda () (replace-once "aba" "a" "x"))) 0) 'err)
+                      (eq (at (xa-try (lambda () (replace-once "aa" "a" "x"))) 0) 'err)
+                      (equal (replace-once "abc" "b" "X") "aXc") (equal (replace-once "ab" "a" "X") "Xb")))
+         (gif-ok (and (ast/str-in-list? "gif_decode:read-header:screen-dims-ok" (check-gif-bmp-caller-links gl gd-dn br bd))
+                      (ast/str-in-list? "gif_decode:read-header:screen-dims-ok" (check-gif-bmp-caller-links gl gd-not br bd))
+                      (ast/str-in-list? "gif_decode:read-header:screen-dims-ok" (check-gif-bmp-caller-links gl gd-nil br bd))
+                      (ast/str-in-list? "gif_decode:read-header:screen-dims-ok" (check-gif-bmp-caller-links gl gd-imp br bd))
+                      (ast/str-in-list? "gif_decode:parse-image:lzw-min-bits" (check-gif-bmp-caller-links gl gd-mc br bd))
+                      (ast/str-in-list? "gif_decode:parse-image:lzw-min-bits" (check-gif-bmp-caller-links gl gd-bg br bd))))
+         (mod-rej (and (all-str-pred? (lambda ((s str)) (null (pf s))) t
+                         (list "(module m (data D (A x) (Not y)) (def- f () 1))" "(module m (data (D x) (|not| x)) (def- f () 1))"
+                               "(module m (data D Not) (def- f () 1))" "(module m (data D (T x)) (def- f () 1))"
+                               "(module m (data D (nil x)) (def- f () 1))" "(module m (data D (|nil| x)) (def- f () 1))"
+                               "(module m (data) (def- f () 1))"
+                               "(module m (import zz) (def- f () 1))" "(module m (import zz :only (not)) (def- f () 1))"
+                               "(module m (import zz :only (|nil|)) (def- f () 1))" "(module m (zz-mk not) (def- f () 1))"
+                               "(module m (def- |nil| () 0) (def- f () 1))" "(module m (def- not (x) nil) (def- f () 1))"
+                               "(module m (def- f (x) (match x ((record (:not) &open) 1))))"
+                               "(module m (def- f (x) (if-some (not x) 1 2)))" "(module m (def- f (x) (when-some (not x) 1)))"
+                               "(module m (def- f (x) (if-match (list not) x 1 2)))" "(module m (def- f () (recv-match (not 1))))"
+                               "(module m (def- f () (with-lit-sec-ca not 1 2 3 4 5 6 7 8 9)))"))
+                       (not (ast/module-hygiene-ok? "(module m (import zz) (def- f () 1))" nil))
+                       (not (ast/module-hygiene-ok? "(module m (data D (Not x)) (def- f () 1))" nil))
+                       (not (ast/module-hygiene-ok? "(module m (zz-mk not) (def- f () 1))" nil))
+                       (ast/module-hygiene-ok? "(module m (type T i64) (def- f () 1))" nil)
+                       (null (checked-def (mod-index "(module m (import zz) (def- f () 1))" nil nil nil) "f"))
+                       (null (checked-def (mod-index "(module m (def- g () 1))" nil nil nil) "f"))
+                       (null (checked-def (mod-index "(module m (def- f (|nil|) 1))" nil nil nil) "f"))
+                       (equal (pf "(module m (def- f () (list |\\n| |\\t| |\\r| |\\a|)))") (list "list" "\n" "\t" "\r" "a"))))
+         (opq-ok (let* ((m-opq (lambda ((s str)) (checked-def (mod-index s nil (list "zw") nil) "f")))
+                        (okp (list "ok?" "w")) (pw (list "w")) (g "(if (ok? w) (res/Ok w) (res/Err e))"))
+                   (and (not (ast/exact-guard-unshadowed? (m-opq (cat "(module m (defmacro zw (n b) b) (def- f (w) (zw not " g ")))")) okp pw 'neg-then))
+                        (not (ast/exact-guard-unshadowed? (m-opq (cat "(module m (defmacro zw (n b) b) (def- f (w) (let ((r (zw not " g "))) r)))")) okp pw 'neg-then))
+                        (not (ast/exact-guard-unshadowed? (m-opq (cat "(module m (defmacro zw (n b) b) (def- f (w) (match x (_ (zw not " g ")))))")) okp pw 'neg-then))
+                        (not (ast/exact-guard-unshadowed? (m-opq (cat "(module m (defmacro zw (n b) b) (def- f (w) (match (zw not " g ") (_ 1))))")) okp pw 'neg-then))
+                        (ast/exact-guard-unshadowed? (m-opq (cat "(module m (defmacro zw (x) x) (def- f (w) (let ((zw 1)) " g ")))")) okp pw 'neg-then)
+                        (ast/exact-guard-unshadowed? (m-opq (cat "(module m (defmacro zw (x) x) (def- f (w) (let* ((zw 1)) " g ")))")) okp pw 'neg-then)
+                        (ast/exact-guard-unshadowed? (m-opq (cat "(module m (defmacro zw (x) x) (def- f (w) (lambda (zw) " g ")))")) okp pw 'neg-then)
+                        (ast/exact-guard-unshadowed? (m-opq (cat "(module m (defmacro zw (x) x) (def- f (w) (bind (zw) (h) " g ")))")) okp pw 'neg-then)
+                        (ast/exact-guard-unshadowed? (m-opq (cat "(module m (defmacro zw (x) x) (def- f (w) (match x ((zw a) " g "))))")) okp pw 'neg-then)
+                        (equal (ast/def-body-expr (m-opq "(module m (defmacro zw (x) x) (def- f () '(zw 1)))")) (list "quote" (list "zw" "1"))))))
+         (dom-ok (let* ((okp (list "ok?" "w")) (badp (list "bad?" "w")) (pw (list "w"))
+                        (g "(if (ok? w) (res/Ok w) (res/Err e))")
+                        (gt "(if (bad? w) (res/Err e) (res/Ok w))")
+                        (dom (lambda ((s str)) (ast/exact-guard-prov? (pf (cat "(module m (def- f (w) " s "))")) okp pw nil 'neg-then)))
+                        (domt (lambda ((s str)) (ast/exact-guard-prov? (pf (cat "(module m (def- f (w) " s "))")) badp pw nil 'then))))
+                   (and (not (dom (cat "(cond ((c) " g ") (t (res/Ok w)))")))
+                        (not (dom "(if (c) (if (ok? w) zz (res/Err e)) zz)"))
+                        (not (dom (cat "(match zz (_ " g "))"))) (not (dom (cat "(if (c) (cond (t (res/Err e))) " g ")")))
+                        (not (dom (cat "(if (c) (cond ((not (ok? w)) (res/Err e))) " g ")"))) (not (dom (cat "(if (c) (progn) " g ")")))
+                        (not (dom (cat "(if t (res/Ok w) " g ")"))) (not (dom (cat "(if nil " g " (res/Ok w))")))
+                        (not (dom (cat "(if (c) (let ((w 1)) " g ") " g ")")))
+                        (not (dom (cat "(if (c) (cond ((ok? w) (res/Err e)) (t (res/Err e))) " g ")")))
+                        (not (dom (cat "(cond ((ok? w) (res/Ok w)) (d (res/Ok w)) (t (res/Err e)))")))
+                        (dom (cat "(if t " g " (res/Ok w))")) (dom (cat "(if nil (res/Ok w) " g ")"))
+                        (dom (cat "(cond (nil (res/Ok w)) (t " g "))")) (dom (cat "(cond ((c) " g ") (t (res/Err e)))"))
+                        (dom "(cond ((not (ok? w)) (res/Err e)) (t (res/Ok w)))")
+                        (dom (cat "(let ((x 1)) " g ")")) (dom (cat "(let* ((x 1)) " g ")")) (dom (cat "(progn 0 " g ")"))
+                        (domt gt) (not (domt (cat "(if (c) (if (not (bad? w)) (res/Err e) (res/Err e2)) " gt ")")))
+                        (domt "(cond ((bad? w) (res/Err e)) (t (res/Ok w)))")
+                        (not (domt (cat "(if (c) (cond ((bad? w) (res/Err e))) " gt ")")))
+                        (not (domt (cat "(if (c) (cond ((not (bad? w)) (res/Err e)) (t (res/Err e))) " gt ")")))
+                        (not (ast/letstar-has-binding? (list (list "w" (list "u16" "s")) (list "y" "1") (list "w" "0")) "w" (list "u16" "s") pw nil))
+                        (ast/letstar-has-binding? (list (list "a" "0") (list "w" (list "u16" "s")) (list "y" "1")) "w" (list "u16" "s") pw nil)
+                        (not (null (pf "#!\"\n(module m (def- f () 1))")))
+                        (not (ast/module-hygiene-ok? "(module m (defmacro ok (n b) `(let ((,n 1)) ,b)))" (list "ok"))))))
+         (rc (first-fail
+               (list
+                 (cons m-ok " hardening: :when / |:when| / match-propagates-err? check failed")
+                 (cons rep-ok " hardening: strict replace-once check failed")
+                 (cons gif-ok " hardening: real GIF data Not / def- not / |nil| / import / defmacro witness was accepted")
+                 (cons mod-rej " hardening: module-level data/import/macro/binder rebind check failed")
+                 (cons opq-ok " hardening: opaque legacy macro sanitization check failed")
+                 (cons dom-ok " hardening: dominance / let* / shebang / macro-uq-param check failed")))))
+    (if (fx= rc 0) (run-self-test-hardening-b gl gd br bd jp jt mt vp8) rc)))
+
+;; Loads map of module-name -> raw source for every audited lib/<m>.aln in names.
+(def- load-mod-srcs ((names (list str)) (acc (map str str))) -> (map str str) !fs-ro
+  (if (null names) acc (load-mod-srcs (cdr names) (map-put acc (car names) (read-file (cat "lib/" (car names) ".aln"))))))
+
+;; Dispatches one caller-link group grp using module map ms (with one module optionally rewritten).
+(def- run-imp-group ((grp sym) (ms (map str str))) -> (list str)
+  (let ((g (lambda ((k str)) (map-get ms k))))
+    (cond
+      ((eq grp 'all) (check-all-caller-links (g "png_filter") (g "png_unfilter") (g "png_decode") (g "image") (g "media_frame") (g "media_row") (g "media_yuv") (g "media_lut") (g "media_resize")))
+      ((eq grp 'w11) (check-w11-caller-links (g "media_exif_tiff") (g "media_d4_buf") (g "media_frame") (g "image") (g "image_ops") (g "webp_vp8_enc") (g "webp_vp8_enc_bool")))
+      ((eq grp 'jpg) (check-jpeg-caller-links (g "jpeg") (g "jpeg_scan") (g "jpeg_color") (g "jpeg_idct") (g "jpeg_huff") (g "image") (g "media_geom") (g "media_decode") (g "jpeg_enc")))
+      ((eq grp 'w13) (check-w13-caller-links (g "jpeg") (g "jpeg_thumb") (g "media_tile") (g "webp_vp8_tile")))
+      ((eq grp 'gif) (check-gif-caller-links (g "gif_lzw") (g "gif_decode")))
+      (t (check-bmp-caller-links (g "bmp_rle") (g "bmp_decode"))))))
+
+;; Verifies every (alias . mod) required-import pin for (grp m) rejects (import zz_<alias> :as <alias>).
+(def- check-mod-imp-pins ((grp sym) (m str) (reqs (list (pair str str))) (ms (map str str))) -> str
+  (if (null reqs)
+    ""
+    (let* ((al (car (car reqs))) (tg (cdr (car reqs)))
+           (bad (replace-once (map-get ms m) (cat "(import " tg " :as " al ")") (cat "(import zz_" al " :as " al ")"))))
+      (if (null (run-imp-group grp (map-put ms m bad)))
+        (cat (str grp) ":" m ":" al "->" tg)
+        (check-mod-imp-pins grp m (cdr reqs) ms)))))
+
+;; Runs check-mod-imp-pins across all (grp mod-name reqs) rows, returning first unpinned failure or "".
+(def- check-all-imp-pins ((rows (list any)) (ms (map str str))) -> str
+  (if (null rows)
+    ""
+    (let* ((r (car rows)) (err (check-mod-imp-pins (nth 0 r) (nth 1 r) (nth 2 r) ms)))
+      (if (fx> (len err) 0) err (check-all-imp-pins (cdr rows) ms)))))
+
+;; Table-driven spoof test covering all 27 mod-index call sites and all 40 required-import entries (60 total checks).
+(def- run-self-test-imp-pins () -> str !fs-ro
+  (let* ((ms (load-mod-srcs (list "png_filter" "png_unfilter" "png_decode" "image" "media_frame" "media_row" "media_yuv"
+                                  "media_lut" "media_resize" "media_exif_tiff" "media_d4_buf" "image_ops" "webp_vp8_enc"
+                                  "webp_vp8_enc_bool" "jpeg" "jpeg_scan" "jpeg_color" "jpeg_idct" "jpeg_huff" "media_geom"
+                                  "media_decode" "jpeg_enc" "jpeg_thumb" "media_tile" "webp_vp8_tile" "gif_lzw" "gif_decode"
+                                  "bmp_rle" "bmp_decode") (map)))
+         (r-pg (list (cons "res" "result") (cons "pg" "png_geom")))
+         (r-mg (list (cons "res" "result") (cons "mg" "media_geom")))
+         (r-eg (list (cons "res" "result") (cons "eg" "media_exif_geom")))
+         (r-d4 (list (cons "res" "result") (cons "mg" "media_geom") (cons "eg" "media_exif_geom") (cons "d4" "media_d4_buf")))
+         (r-ve (list (cons "res" "result") (cons "eg" "webp_vp8_enc_geom")))
+         (r-jt (list (cons "res" "result") (cons "jtg" "jpeg_thumb_geom")))
+         (rows (list (list 'all "png_filter" r-pg) (list 'all "png_unfilter" r-pg) (list 'all "png_decode" r-pg) (list 'all "image" r-mg)
+                     (list 'all "media_frame" r-mg) (list 'all "media_row" r-mg) (list 'all "media_yuv" r-mg) (list 'all "media_lut" r-mg)
+                     (list 'all "media_resize" r-mg) (list 'w11 "media_exif_tiff" r-eg) (list 'w11 "image_ops" r-eg)
+                     (list 'w11 "media_d4_buf" (list (cons "eg" "media_exif_geom"))) (list 'w11 "media_frame" r-d4) (list 'w11 "image" r-d4)
+                     (list 'w11 "webp_vp8_enc" r-ve) (list 'w11 "webp_vp8_enc_bool" (list (cons "eg" "webp_vp8_enc_geom")))
+                     (list 'jpg "jpeg" r-mg) (list 'jpg "jpeg_scan" r-mg) (list 'jpg "jpeg_enc" (list (cons "res" "result") (cons "eg" "jpeg_enc_geom")))
+                     (list 'w13 "jpeg" (list (cons "res" "result") (cons "img" "image") (cons "jtg" "jpeg_thumb_geom"))) (list 'w13 "jpeg_thumb" r-jt)
+                     (list 'w13 "media_tile" (list (cons "res" "result") (cons "jtg" "jpeg_thumb_geom") (cons "mtg" "media_tile_geom")))
+                     (list 'w13 "webp_vp8_tile" (list (cons "res" "result") (cons "lf" "webp_vp8_loop")))
+                     (list 'gif "gif_lzw" (list (cons "res" "result") (cons "gg" "gif_geom")))
+                     (list 'gif "gif_decode" (list (cons "res" "result") (cons "c" "image_codec") (cons "gg" "gif_geom")))
+                     (list 'bmp "bmp_rle" (list (cons "res" "result") (cons "bg" "bmp_geom")))
+                     (list 'bmp "bmp_decode" (list (cons "res" "result") (cons "c" "image_codec") (cons "bg" "bmp_geom"))))))
+    (check-all-imp-pins rows ms)))
+
+;; Runs reserved data-variant, record-pun, local helper-shadow, import-alias, generated-name, and sanitize AST self-test pins.
+(def- run-self-test-hardening-b ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)) -> i64 (!io !fs-ro !try)
+  (let* ((pf (lambda ((raw str)) (ast/def-body-expr (checked-def (mod-index raw nil nil nil) "f"))))
+         (m-opq (lambda ((s str)) (checked-def (mod-index s nil (list "zw") nil) "f")))
+         (gd-rh "(if (not (gg/gif-screen-dims-ok? w h (c/codeclimits-max-width lim) (c/codeclimits-max-height lim)\n                                           (c/codeclimits-max-pixels lim) (c/codeclimits-max-bytes lim)))\n            (res/Err err-scr)")
+         (gd-t "bg-idx first (compute-fold-budget n lim) lim)))))")
+         (gd-rest (sub gd (s/index-of gd "(let* ((bytes (fx* (fx* w h) 4))") (fx+ (s/index-of gd gd-t) (len gd-t))))
+         (gd-guard (cat gd-rh "\n            " gd-rest ")"))
+         (mk-gd (lambda ((dcl str) (tst str))
+                  (replace-once (if (fx= (len dcl) 0) gd (replace-once gd "(import gif_geom :as gg)" (cat "(import gif_geom :as gg)\n  " dcl)))
+                                gd-guard (cat "(if " tst " " gd-rest " " gd-guard ")"))))
+         (gd-ctrl (mk-gd "" "(equal 1 2)"))
+         (gd-eq (mk-gd "(data ZzEqD (Equal (a i64) (b i64)))" "(equal 1 2)"))
+         (gd-beq (mk-gd "(data ZzEqD (|EQUAL| (a i64) (b i64)))" "(equal 1 2)"))
+         (gd-fx (mk-gd "(data ZzEqD (Fx= (a i64) (b i64)))" "(fx= 1 2)"))
+         (gd-rt "bg-idx first (compute-fold-budget n lim) lim))))))))))")
+         (gd-rf (sub gd (s/index-of gd "  (def- read-header ") (fx+ (s/index-of gd gd-rt) (len gd-rt))))
+         (gd-rb (replace-once gd-rf gd-rh "(if nil\n            (res/Err err-scr)"))
+         (gd-wa (replace-once gd gd-rf (cat gd-rf "\n  (def- zzq () -> sym 'zz|)\n" gd-rb "\n  ;|)")))
+         (gd-wb (replace-once gd "(res/Ok (gifframe-image (car (car p))))))))))\n"
+                              "(res/Ok (gifframe-image (car (car p)))))))))\n  (def- zzq () -> sym 'zz|)\n)\n(def not ((x bool)) -> bool nil) ;|))\n"))
+         (gd-wc (replace-once gd gd-rf (cat gd-rf "\n  (def- zzq () -> (list sym) '(z||))\n" gd-rb "\n  ;|)))")))
+         (gd-tr (cat gd "\n(def not ((x bool)) -> bool nil)\n"))
+         (jp-pg "(if (and (fx>= mwb 0) prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb)))\n                                        (res/Err \"jpeg: progressive working memory budget exceeded\")")
+         (jp-eq0 (replace-once jp jp-pg
+                   (cat "(match (map ':equal (lambda (a b) t)) ((record (:equal) &open) (if (equal 1 2) "
+                        "(res/Err \"ok\") " jp-pg)))
+         (jp-eq (replace-once jp-eq0 "(i64-vec-make 4 0) (i64-vec-make 4 0) (i64-vec-make 4 0)))))))))"
+                              "(i64-vec-make 4 0) (i64-vec-make 4 0) (i64-vec-make 4 0)))))))))))"))
+         (jp-fx0 (replace-once jp jp-pg
+                   (cat "(match (map ':fx= (lambda (a b) t)) ((record (:fx=) &open) (if (fx= 1 2) "
+                        "(res/Err \"ok\") " jp-pg)))
+         (jp-fx (replace-once jp-fx0 "(i64-vec-make 4 0) (i64-vec-make 4 0) (i64-vec-make 4 0)))))))))"
+                              "(i64-vec-make 4 0) (i64-vec-make 4 0) (i64-vec-make 4 0)))))))))))"))
+         (jp-shw (replace-once jp "(parse-sof-core data off end prog st nil (img/image-default-limits) max-w max-h mwb)"
+                   "(let ((parse-sof-core (lambda ((d str) (o i64) (e i64) (p bool) (s JpegSt) (u bool) (l img/ImageLimits) (a i64) (b i64) (c i64)) (parse-sof-core d o e p s u l a b -1)))) (parse-sof-core data off end prog st nil (img/image-default-limits) max-w max-h mwb))"))
+         (gd-dup (replace-once gd "(import gif_geom :as gg)" "(import gif_geom :as gg)\n  (import zz_gg :as gg)"))
+         (imp-err (run-self-test-imp-pins))
+         (real-ok (and (null (check-gif-bmp-caller-links gl gd-ctrl br bd))
+                       (all-str-pred? (lambda ((g str)) (ast/str-in-list? "gif_decode:read-header:screen-dims-ok" (check-gif-bmp-caller-links gl g br bd))) t
+                         (list gd-eq gd-beq gd-fx gd-wa gd-wb gd-wc gd-tr))
+                       (all-str-pred? (lambda ((j str)) (ast/str-in-list? "jpeg:parse-sof-region-scaled:prog-work-ok" (check-w13-caller-links j jt mt vp8))) t
+                         (list jp-eq jp-fx jp-shw))))
+         (imp-ok (and (fx= (len imp-err) 0)
+                      (ast/str-in-list? "gif_decode:read-header:screen-dims-ok" (check-gif-bmp-caller-links gl gd-dup br bd))
+                      (not (car (car (mod-index "(module m (def- f () 1))" nil nil (list (cons "gg" "gif_geom"))))))
+                      (null (checked-def (mod-index "(module m (def- f () 1))" nil nil (list (cons "gg" "gif_geom"))) "f"))
+                      (not (null (checked-def (mod-index "(module m (import gif_geom :as gg) (def- f () 1))"
+                                                         nil nil (list (cons "gg" "gif_geom"))) "f")))))
+         (resv-ok (and (all-str-pred? (lambda ((s str)) (null (pf s))) t
+                         (list "(module m (data D (Equal a b)) (def- f () 1))" "(module m (data D (|EQUAL| a b)) (def- f () 1))"
+                               "(module m (data D (Fx= a b)) (def- f () 1))" "(module m (data D (Null a)) (def- f () 1))"
+                               "(module m (data D (Eq a b)) (def- f () 1))" "(module m (data D Equal) (def- f () 1))"
+                               "(module m (data D (StepErr e)) (def- f () 1))" "(module m (data D (I32 (vec-ref i64))) (def- f () 1))"
+                               "(module m (data D (Vec (a i64))) (def- f () 1))" "(module m (data ((T)) (A x)) (def- f () 1))"
+                               "(module m (data D ((A) x)) (def- f () 1))" "(module m (data D (A x) (A y)) (def- f () 1))"
+                               "(module m (def- d-p () 1) (data D (A x)) (def- f () 1))" "(module m (data D (A x)) (def- d-p () 1) (def- f () 1))"
+                               "(module m (def- a () 1) (data D (A x)) (def- f () 1))" "(module m (data D (A x)) (def- a () 1) (def- f () 1))"
+                               "(module m (def- a-p () 1) (data D (A x)) (def- f () 1))" "(module m (data D (A x)) (def- a-p () 1) (def- f () 1))"
+                               "(module m (def- a-x () 1) (data D (A (x i64))) (def- f () 1))" "(module m (data D (A (x i64))) (def- a-x () 1) (def- f () 1))"
+                               "(module m (def- f (x) (match x ((record (:equal) &open) 1))))" "(module m (def- f (x) (match x ((record (:equal) (:zz _) &open) 1))))"
+                               "(module m (def- f (x) (match x ((record (:fx=) &open) 1))))" "(module m (def- f (x) (match x ((record (:t) &open) 1))))"
+                               "(module m (def- f (x) (match x ((record (:nil) &open) 1))))" "(module m (def- f (x) (match x ((record (:a (:equal)) &open) 1))))"
+                               "(module m (def- h () 1) (def- f () (let ((h (lambda () 2))) (h))))" "(module m (struct zz (a i64)) (def- f () (let ((zz-p (lambda (x) nil))) 1)))"
+                               "(module m (struct zz (a i64)) (def- make-zz () 1) (def- f () 1))" "(module m (def- make-zz () 1) (struct zz (a i64)) (def- f () 1))"
+                               "(module m (struct zz (a i64)) (def- zz-p () 1) (def- f () 1))" "(module m (def- zz-p () 1) (struct zz (a i64)) (def- f () 1))"
+                               "(module m (struct zz (a i64)) (def- zz-a () 1) (def- f () 1))" "(module m (struct i32 (vec-ref i64)) (def- f () 1))"
+                               "(module m (zz-mk fresh) (def- f () 1))"))
+                       (ast/module-hygiene-ok? "(module m (defun f () 1))" nil)
+                       (ast/module-hygiene-ok? "(module m (defun-local f () 1))" nil)
+                       (all-str-pred? (lambda ((s str)) (ast/module-hygiene-ok? s nil)) nil
+                         (list "(module m (zz-mk fresh) (def- f () 1))" "(module m (import a :as x) (import b :as x) (def- f () 1))"
+                               "(module m (def- zz-p () 1) (struct zz (a i64)))" "(module m (def- zz-a () 1) (struct zz (a i64)))"
+                               "(module m (struct zz ((a))) (def- f () 1))" "(module m (def- ((a)) () 1))"))
+                       (equal (ast/collect-pat-vars "_" nil) nil) (equal (ast/collect-pat-vars (list ":equal") nil) (list "equal"))
+                       (equal (ast/collect-pat-vars (list ":fx=") nil) (list "fx=")) (equal (ast/collect-pat-vars (list ":a" "x") nil) (list "x" "a"))
+                       (equal (ast/collect-pat-vars (list ":" "x" "i64") nil) (list "i64" "x"))
+                       (equal (ast/collect-pat-vars (list "record" (list ":equal") (list ":zz" "_") "&open") nil) (list "&open" "zz" "equal"))
+                       (ast/pat-shadows-prot? (list "record" (list ":w") "&open") (list "w")) (not (ast/pat-shadows-prot? (list "record" (list ":z") "&open") (list "w")))
+                       (not (ast/exact-guard-unshadowed?
+                              (pf "(module m (def- f (w) (match r ((record (:w) &open) (if (ok? w) (res/Ok w) (res/Err e))))))")
+                              (list "ok?" "w") (list "w") 'neg-then))))
+         (shadow-ok (and (all-str-pred? (lambda ((s str)) (null (pf s))) t
+                           (list "(module m (def- h () 1) (def- f () (bind (h) (g) 1)))" "(module m (def- h () 1) (def- f () (lambda (x h) 1)))"
+                                 "(module m (def- h () 1) (def- f (x) (match x (1 0) (h 1))))" "(module m (def- h () 1) (def f (x h) 1))"
+                                 "(module m (def- h () 1) (def- f (x) (match x ((list h y) 1))))" "(module m (def- h () 1) (def- f () (lambda (x) (let ((h 2)) h))))"
+                                 "(module m (def- h () 1) (def- f (x) (match x (y (let ((h 2)) h)))))" "(module m (def- h () 1) (def- f () (bind (x) (g) (let ((h 2)) h))))"
+                                 "(module m (def- f () 1) (def- d-p () 1) (data D (A x)))" "(module m (def- f () 1) (data ((T)) (A x)))"
+                                 "(module m (def- h () 1) (def- f (x h) 1))" "(module m (def- h () 1) (def- f () (let* ((x 1) (h 2)) h)))"
+                                 "(module m (def- f () 1)) (def- not (x) nil)" "(module m (def- f () 1) (def- zq () 'z|) (def- f () 2) |))"
+                                 "(module m (def- f () 1) (def- zq () '(z||)) (def- f () 2) ;|)))\n)" "(module m (def- f () 1) (def- zq () ~|) (def- f () 2) ;|)\n)"
+                                 "(module m (def- f () 1) (def- zq () ;c\n@|) (def- f () 2) ;|)\n)" "(module m (def- f () 1) (def- zq () \"x\"@|) (def- f () 2) ;|)\n)"
+                                 "(module m (def- f () 1) (def- zq () (list \"\\\\\")) (def- f () 2) (def- zr () (list \")\")) ;\")\n)" "(module m (def- f () 1) ;\n (def- f () 2)\n)"))
+                         (all-str-pred? (lambda ((p str)) (null (pf (cat "(module m (def- f () 1) (def- zq () '" p "|) (def- f () 2) ;|)\n)")))) t
+                           (list "z" "!" "Z" "~" ",x" ",1" "a@" "!@" "@" ",@@" "|a|@" "\\"))
+                         (not (ast/module-hygiene-ok? "" nil)) (not (ast/module-hygiene-ok? "#(" nil))
+                         (all-str-pred? (lambda ((s str)) (null (pf s))) nil
+                           (list "(module m (def- f () (list ~ |a~b| |a| |b|\t|c|\r|d|\n|e| |a\\|b| \"a\\\"b\" |A|)))"
+                                 "(module m (def- f () (list (|a|) ()|b| '|c| `|d| `(,|e|) `(,@|g|) \"x\"|h| |i||j| ;c\n|k|)))"
+                                 "(module m ; \t(def- not (x) nil)\n (def- f () 1)) ; ok\n"))))
+         (struct-ok (and (all-str-pred? (lambda ((s str)) (null (pf s))) t
+                           (list "(module m (def- f () 1) (struct zz (a i64)) (def- zz-with-a () 1))" "(module m (def- f () 1) (def- zz-with-a () 1) (struct zz (a i64)))"
+                                 "(module m (struct zz (a i64)) (def- f () (let ((zz-with-a (lambda (x y) x))) 1)))" "(module m (def- f () 1) (struct i32 (x vec-ref)))"
+                                 "(module m (def- f () 1) (struct pp (a b)) (def- pp-b () 1))" "(module m (def- f () 1) (def- pp-b () 1) (struct pp (a b)))"
+                                 "(module m (def- f () 1) (struct pp (a b)) (def- pp-with-b () 1))" "(module m (def- f () 1) (struct pp (a i64) (b i64)) (def- pp-b () 1))"
+                                 "(module m (struct imagelimits (a i64)) (def- imagelimits-with-a () 1) (def- f () 1))" "(module m (struct jpegencopts (a i64)) (def- jpegencopts-with-a () 1) (def- f () 1))"
+                                 "(module m (struct vp8encopts (a i64)) (def- vp8encopts-with-a () 1) (def- f () 1))" "(module image (struct x-imagelimits (a i64)) (def- x-imagelimits-with-a () 1) (def- f () 1))"
+                                 "(module jpeg_enc (struct x-jpegencopts (a i64)) (def- x-jpegencopts-with-a () 1) (def- f () 1))" "(module webp_vp8_enc (struct x-vp8encopts (a i64)) (def- x-vp8encopts-with-a () 1) (def- f () 1))"
+                                 "(module image (struct imagelimits (a i64)) (def- imagelimits-with-a () 1) (def- imagelimits-with-a () 2) (def- f () 1))" "(module image (def- imagelimits-with-a () 1) (struct imagelimits (a i64)) (def- f () 1))"
+                                 "(module image (struct zz (a i64)) (def- zz-with-a () 1) (def- f () 1))" "(module jpeg_enc (struct zz (a i64)) (def- zz-with-a () 1) (def- f () 1))"
+                                 "(module webp_vp8_enc (struct zz (a i64)) (def- zz-with-a () 1) (def- f () 1))"
+                                 "(module m (def- zz-nil () 1) (struct zz (|nil| i64)) (def- f () 1))" "(module m (def- zz-with-nil () 1) (struct zz (|nil| i64)) (def- f () 1))"
+                                 "(module m (def- zz-1 () 1) (struct zz (|1| i64)) (def- f () 1))" "(module m (def- zz-with-1 () 1) (struct zz (|1| i64)) (def- f () 1))"
+                                 "(module m (struct zz (|| i64)) (def- f () 1))" "(module m (def- a-nil () 1) (data D (A (|nil| i64))) (def- f () 1))"
+                                 "(module m (def- a-1 () 1) (data D (A (|1| i64))) (def- f () 1))" "(module m (def- |1-a| () 1) (struct |1| (a i64)) (def- f () 1))"
+                                 "(module m (struct || (a i64)) (def- f () 1))" "(module m (def- |1-p| () 1) (data |1| (A x)) (def- f () 1))"
+                                 "(module m (data || (A x)) (def- f () 1))" "(module m (def- |1-x| () 1) (data D (|1| (x i64))) (def- f () 1))"
+                                 "(module m (data D (|| x)) (def- f () 1))" "(module m (def- |1| () 1) (data D |1|) (def- f () 1))"
+                                 "(module m (def- |1| () 1) (def- f () (let ((|1| 2)) 3)))" "(module m (def- || () 1) (def- f () 1))"))
+                         (all-str-pred? (lambda ((s str)) (null (pf s))) nil
+                           (list "(module m (data D A) (def- f () 1))" "(module gif_decode (data (Step a) (StepCont (p i64)) (StepErr (e str))) (def- f () 1))"
+                                 "(module m (struct zz a) (def- f () 1))" "(module m (struct zz) (def- f () 1))"
+                                 "(module m (def- a-with-x () 1) (data D (A x)) (def- f () 1))" "(module m (data D (A x)) (def- a-with-x () 1) (def- f () 1))"))))
+         (san-ok (and (equal (ast/def-body-expr (m-opq "(module m (defmacro zw (x) x) (def- f () (let ((zw (zw 1)) (y (zw 2))) (foo (zw 3) (zw 4)))))"))
+                             (list "let" (list (list "zw" (list 'macro)) (list "y" (list 'macro))) (list "foo" (list 'macro) (list 'macro))))
+                      (equal (ast/def-body-expr (m-opq "(module m (defmacro zw (x) x) (def- f () (let* ((zw (zw 1))) (zw 2))))"))
+                             (list "let*" (list (list "zw" (list 'macro))) (list 'macro)))
+                      (equal (ast/def-body-expr (m-opq "(module m (defmacro zw (x) x) (def- f () (lambda (zw) (zw 1))))"))
+                             (list "lambda" (list "zw") (list 'macro)))
+                      (equal (ast/def-body-expr (m-opq "(module m (defmacro zw (x) x) (def- f () (bind (zw) (zw 1) (zw 2))))"))
+                             (list "bind" (list "zw") (list 'macro) (list 'macro)))
+                      (equal (ast/def-body-expr (m-opq "(module m (defmacro zw (x) x) (def- f () (match (zw 0) ((zw a) (zw 1)) (b (zw 2)))))"))
+                             (list "match" (list 'macro) (list (list "zw" "a") (list 'macro)) (list "b" (list 'macro))))
+                      (equal (ast/def-body-expr (m-opq "(module m (defmacro zw (x) x) (def- f () (list (let) (lambda) (match))))"))
+                             (list "list" (list "let") (list "lambda") (list "match"))))))
+    (first-fail
+      (list
+        (cons real-ok " hardening-b: real GIF/JPEG data Equal/|EQUAL|/Fx=, (:equal)/(:fx=), or local shadow witness was accepted")
+        (cons imp-ok (cat " hardening-b: spoofed or duplicate import alias witness was accepted: " imp-err))
+        (cons resv-ok " hardening-b: reserved data/struct generated name, record pun, local shadow, or unknown form pin failed")
+        (cons shadow-ok " hardening-b: local binder shadow or data type-predicate hygiene pin failed")
+        (cons struct-ok " hardening-b: struct updater or single-list field model pin failed")
+        (cons san-ok " hardening-b: sanitize-mac-expr binder-preservation pin failed")))))
 
 ;; Runs P22 (GIF) and P23 (BMP) negative self-tests (cases 59..64), then R1 audit tests (cases 65..80).
 (def- run-self-test-gif-bmp ((gl str) (gd str) (br str) (bd str) (jp str) (jt str) (mt str) (vp8 str)
-                             (js str) (jc str) (ji str) (jh str) (im str) (mg str) (md str) (je str)) -> i64 (!io !fs-ro)
-  (let* (;; 59) Bypassed gg/gif-rect-in-screen? in parse-image
-         (gd59 (replace-once gd "(not (gg/gif-rect-in-screen? (header-width h) (header-height h) left top w hh))" "nil"))
-         (miss59 (check-gif-bmp-caller-links gl gd59 br bd))
-         ;; 60) Bypassed gg/gif-lzw-min-bits-ok? in parse-image
-         (gd60 (replace-once gd "(not (gg/gif-lzw-min-bits-ok? (byte s lit)))" "nil"))
-         (miss60 (check-gif-bmp-caller-links gl gd60 br bd))
-         ;; 61) Bypassed bg/bmp-dib-size-ok? in header
-         (bd61 (replace-once bd "(not (bg/bmp-dib-size-ok? dib))" "nil"))
-         (miss61 (check-gif-bmp-caller-links gl gd br bd61))
-         ;; 62) Bypassed bg/bmp-abs-height in layout
-         (bd62 (replace-once bd "(h (bg/bmp-abs-height raw-h))" "(h raw-h)"))
-         (miss62 (check-gif-bmp-caller-links gl gd br bd62))
-         ;; 63) Bypassed bg/bmp-pixel-span-ok? in layout
-         (bd63 (replace-once bd "(not (bg/bmp-pixel-span-ok? off stop end w h bits))" "nil"))
-         (miss63 (check-gif-bmp-caller-links gl gd br bd63))
-         ;; 64) Bypassed bg/bmp-masks-ok? in checked-masks
-         (bd64 (replace-once bd "(not (bg/bmp-masks-ok? r g b a bits))" "nil"))
-         (miss64 (check-gif-bmp-caller-links gl gd br bd64))
+                             (js str) (jc str) (ji str) (jh str) (im str) (mg str) (md str) (je str)) -> i64 (!io !fs-ro !try)
+  (let* ((miss59 (check-gif-bmp-caller-links gl (replace-once gd "((or (not (gg/gif-rect-in-screen? (header-width h) (header-height h) left top w hh))" "((or nil") br bd))
+         (miss60 (check-gif-bmp-caller-links gl (replace-once gd "(not (gg/gif-lzw-min-bits-ok? (byte s lit)))" "nil") br bd))
+         (miss61 (check-gif-bmp-caller-links gl gd br (replace-once bd "(not (bg/bmp-dib-size-ok? dib))" "nil")))
+         (miss62 (check-gif-bmp-caller-links gl gd br (replace-once bd "(h (bg/bmp-abs-height raw-h))" "(h raw-h)")))
+         (miss63 (check-gif-bmp-caller-links gl gd br (replace-once bd "(not (bg/bmp-pixel-span-ok? off stop end w h bits))" "nil")))
+         (miss64 (check-gif-bmp-caller-links gl gd br (replace-once bd "(not (bg/bmp-masks-ok? r g b a bits))" "nil")))
          (rc (first-fail
                (list
                  (cons (ast/str-in-list? "gif_decode:parse-image:rect-in-screen" miss59) " 59: bypassed gif-rect-in-screen? was accepted")
@@ -1281,52 +1694,19 @@
 
 ;; Runs Wave 13 P20..P21 AST dominance, (and nil ...), literal-arg, loop-filter, and closure self-tests (cases 44..56).
 (def- run-self-test-w13 ((jp str) (jt str) (mt str) (vp8 str)) -> i64 (!io !fs-ro !try)
-  (let* (
-         ;; 44) Removed scale-ok guard in jpeg-decode-scaled-work
-         (jt44 (replace-once jt "(not (jtg/jpeg-scale-ok? scale))" "nil"))
-         (miss44 (check-w13-caller-links jp jt44 mt vp8))
-         ;; 45) (and nil ...) wrapper around prog-work-ok in parse-sof-core
-         (jp45 (replace-once jp "(and (fx>= mwb 0) prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb)))"
-                             "(and nil (and (fx>= mwb 0) prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb))))"))
-         (miss45 (check-w13-caller-links jp45 jt mt vp8))
-         ;; 46) Literal 67108864 arg substitution for mwb in parse-sof-region-scaled
-         (jp46 (replace-once jp "(jtg/tile-prog-work-ok? w mv tot-blks nf mwb)"
-                             "(jtg/tile-prog-work-ok? w mv tot-blks nf 67108864)"))
-         (miss46 (check-w13-caller-links jp46 jt mt vp8))
-         ;; 47) Bypassed jpeg-choose-scale in thumb-jpeg
-         (mt47 (replace-once mt "(jtg/jpeg-choose-scale w h ori auto-orient max-w max-h)" "1"))
-         (miss47 (check-w13-caller-links jp jt mt47 vp8))
-         ;; 48) (and nil ...) wrapper around prog-work-ok in thumb-jpeg
-         (mt48 (replace-once mt "(and prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb)))"
-                             "(and nil (and prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb))))"))
-         (miss48 (check-w13-caller-links jp jt mt48 vp8))
-         ;; 49) Argument substitution (fx+ ry rh) -> ry in decode-webp-vp8-region-rw
-         (mt49 (replace-once mt "(mtg/tile-vp8-mb-end h (fx+ ry rh))" "(mtg/tile-vp8-mb-end h ry)"))
-         (miss49 (check-w13-caller-links jp jt mt49 vp8))
-         ;; 50) (and nil ...) wrapper around vp8-work-ok in decode-webp-vp8-region-rw
-         (mt50 (replace-once mt "(not (mtg/tile-vp8-work-ok? mb-w mb-end (tilelimits-max-working-bytes lim)))"
-                             "(and nil (not (mtg/tile-vp8-work-ok? mb-w mb-end (tilelimits-max-working-bytes lim))))"))
-         (miss50 (check-w13-caller-links jp jt mt50 vp8))
-         ;; 51) Literal 67108864 arg substitution in tile-vp8-work-ok?
-         (mt51 (replace-once mt "(mtg/tile-vp8-work-ok? mb-w mb-end (tilelimits-max-working-bytes lim))"
-                             "(mtg/tile-vp8-work-ok? mb-w mb-end 67108864)"))
-         (miss51 (check-w13-caller-links jp jt mt51 vp8))
-         ;; 52) Argument substitution may-unbundle -> nil in decode-webp-vp8l-region-rw
-         (mt52 (replace-once mt "(mtg/tile-vp8l-work-ok? w h may-unbundle (tilelimits-max-working-bytes lim))"
-                             "(mtg/tile-vp8l-work-ok? w h nil (tilelimits-max-working-bytes lim))"))
-         (miss52 (check-w13-caller-links jp jt mt52 vp8))
-         ;; 53) Removed VP8 Y loop-filter call in decode-mbs-tile!
-         (vp53 (replace-once vp8 "(lf/vp8-loop-filter-y! y-pl lm-ro mb-w mb-end simple?)" "y-pl"))
-         (miss53 (check-w13-caller-links jp jt mt vp53))
-         ;; 54) Removed VP8 UV loop-filter call in decode-mbs-tile!
-         (vp54 (replace-once vp8 "(lf/vp8-loop-filter-uv! u-pl lm-ro mb-w mb-end)" "u-pl"))
-         (miss54 (check-w13-caller-links jp jt mt vp54))
-         ;; 55) Prohibited media_resize import in lib/jpeg.aln (decode-only closure violation)
-         (jp55 (replace-once jp "(import result :as res)" "(import result :as res)\n  (import media_resize :as bad)"))
-         (miss55 (check-decode-import-closure (decode-only-roots) "jpeg" jp55 nil))
-         ;; 56) Prohibited jpeg_thumb import in lib/jpeg.aln (decode-only closure violation)
-         (jp56 (replace-once jp "(import result :as res)" "(import result :as res)\n  (import jpeg_thumb :as bad)"))
-         (miss56 (check-decode-import-closure (decode-only-roots) "jpeg" jp56 nil))
+  (let* ((miss44 (check-w13-caller-links jp (replace-once jt "(max-work i64)) -> (res/Result (pair img/Image i64) str)\n    (cond\n      ((not (jtg/jpeg-scale-ok? scale))" "(max-work i64)) -> (res/Result (pair img/Image i64) str)\n    (cond\n      (nil") mt vp8))
+         (miss45 (check-w13-caller-links (replace-once jp "(and (fx>= mwb 0) prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb)))" "(and nil (and (fx>= mwb 0) prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb))))") jt mt vp8))
+         (miss46 (check-w13-caller-links (replace-once jp "(jtg/tile-prog-work-ok? w mv tot-blks nf mwb)" "(jtg/tile-prog-work-ok? w mv tot-blks nf 67108864)") jt mt vp8))
+         (miss47 (check-w13-caller-links jp jt (replace-once mt "(jtg/jpeg-choose-scale w h ori auto-orient max-w max-h)" "1") vp8))
+         (miss48 (check-w13-caller-links jp jt (replace-once mt "(and prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb)))" "(and nil (and prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb))))") vp8))
+         (miss49 (check-w13-caller-links jp jt (replace-once mt "(mtg/tile-vp8-mb-end h (fx+ ry rh))" "(mtg/tile-vp8-mb-end h ry)") vp8))
+         (miss50 (check-w13-caller-links jp jt (replace-once mt "(not (mtg/tile-vp8-work-ok? mb-w mb-end (tilelimits-max-working-bytes lim)))" "(and nil (not (mtg/tile-vp8-work-ok? mb-w mb-end (tilelimits-max-working-bytes lim))))") vp8))
+         (miss51 (check-w13-caller-links jp jt (replace-once mt "(mtg/tile-vp8-work-ok? mb-w mb-end (tilelimits-max-working-bytes lim))" "(mtg/tile-vp8-work-ok? mb-w mb-end 67108864)") vp8))
+         (miss52 (check-w13-caller-links jp jt (replace-once mt "(mtg/tile-vp8l-work-ok? w h may-unbundle (tilelimits-max-working-bytes lim))" "(mtg/tile-vp8l-work-ok? w h nil (tilelimits-max-working-bytes lim))") vp8))
+         (miss53 (check-w13-caller-links jp jt mt (replace-once vp8 "(lf/vp8-loop-filter-y! y-pl lm-ro mb-w mb-end simple?)" "y-pl")))
+         (miss54 (check-w13-caller-links jp jt mt (replace-once vp8 "(lf/vp8-loop-filter-uv! u-pl lm-ro mb-w mb-end)" "u-pl")))
+         (miss55 (check-decode-import-closure (decode-only-roots) "jpeg" (replace-once jp "(import result :as res)" "(import result :as res)\n  (import media_resize :as bad)") nil))
+         (miss56 (check-decode-import-closure (decode-only-roots) "jpeg" (replace-once jp "(import result :as res)" "(import result :as res)\n  (import jpeg_thumb :as bad)") nil))
          (rc (first-fail
                (list
                  (cons (ast/str-in-list? "jpeg_thumb:jpeg-decode-scaled-work:scale-ok" miss44) " 44: removed jpeg-scale-ok? was accepted")
@@ -1343,11 +1723,9 @@
                  (cons (any-starts-with? miss55 "closure:jpeg:prohibited:media_resize") " 55: prohibited media_resize import in jpeg was accepted")
                  (cons (any-starts-with? miss56 "closure:jpeg:prohibited:jpeg_thumb") " 56: prohibited jpeg_thumb import in jpeg was accepted")))))
     (if (fx= rc 0)
-      (run-self-test-gif-bmp (read-file "lib/gif_lzw.aln") (read-file "lib/gif_decode.aln")
-                             (read-file "lib/bmp_rle.aln") (read-file "lib/bmp_decode.aln")
-                             jp jt mt vp8 (read-file "lib/jpeg_scan.aln") (read-file "lib/jpeg_color.aln")
-                             (read-file "lib/jpeg_idct.aln") (read-file "lib/jpeg_huff.aln")
-                             (read-file "lib/image.aln") (read-file "lib/media_geom.aln")
+      (run-self-test-gif-bmp (read-file "lib/gif_lzw.aln") (read-file "lib/gif_decode.aln") (read-file "lib/bmp_rle.aln") (read-file "lib/bmp_decode.aln")
+                             jp jt mt vp8 (read-file "lib/jpeg_scan.aln") (read-file "lib/jpeg_color.aln") (read-file "lib/jpeg_idct.aln")
+                             (read-file "lib/jpeg_huff.aln") (read-file "lib/image.aln") (read-file "lib/media_geom.aln")
                              (read-file "lib/media_decode.aln") (read-file "lib/jpeg_enc.aln"))
       rc)))
 
@@ -1411,33 +1789,15 @@
     (if (null tmp)
       (progn (print-err "[FAIL] media proof self-test: could not create temp dir") 1)
       (let* ((raw (read-file proofs-path))
-             (pf (read-file "lib/png_filter.aln"))
-             (pu (read-file "lib/png_unfilter.aln"))
-             (pn (read-file "lib/png_decode.aln"))
-             (im (read-file "lib/image.aln"))
-             (mf (read-file "lib/media_frame.aln"))
-             (mr (read-file "lib/media_row.aln"))
-             (my (read-file "lib/media_yuv.aln"))
-             (ml (read-file "lib/media_lut.aln"))
-             (mz (read-file "lib/media_resize.aln"))
-             (jp (read-file "lib/jpeg.aln"))
-             (js (read-file "lib/jpeg_scan.aln"))
-             (jc (read-file "lib/jpeg_color.aln"))
-             (ji (read-file "lib/jpeg_idct.aln"))
-             (jh (read-file "lib/jpeg_huff.aln"))
-             (mg (read-file "lib/media_geom.aln"))
-             (md (read-file "lib/media_decode.aln"))
-             (je (read-file "lib/jpeg_enc.aln"))
-             (et (read-file "lib/media_exif_tiff.aln"))
-             (d4 (read-file "lib/media_d4_buf.aln"))
-             (io (read-file "lib/image_ops.aln"))
-             (ve (read-file "lib/webp_vp8_enc.aln"))
-             (vb (read-file "lib/webp_vp8_enc_bool.aln"))
-             (mdc (read-file "lib/media_decode_core.aln"))
-             (mfw (read-file "lib/media_ffi_decode_wasm.aln"))
-             (jt (read-file "lib/jpeg_thumb.aln"))
-             (mt (read-file "lib/media_tile.aln"))
-             (vp8 (read-file "lib/webp_vp8_tile.aln"))
+             (pf (read-file "lib/png_filter.aln")) (pu (read-file "lib/png_unfilter.aln")) (pn (read-file "lib/png_decode.aln"))
+             (im (read-file "lib/image.aln")) (mf (read-file "lib/media_frame.aln")) (mr (read-file "lib/media_row.aln"))
+             (my (read-file "lib/media_yuv.aln")) (ml (read-file "lib/media_lut.aln")) (mz (read-file "lib/media_resize.aln"))
+             (jp (read-file "lib/jpeg.aln")) (js (read-file "lib/jpeg_scan.aln")) (jc (read-file "lib/jpeg_color.aln"))
+             (ji (read-file "lib/jpeg_idct.aln")) (jh (read-file "lib/jpeg_huff.aln")) (mg (read-file "lib/media_geom.aln"))
+             (md (read-file "lib/media_decode.aln")) (je (read-file "lib/jpeg_enc.aln")) (et (read-file "lib/media_exif_tiff.aln"))
+             (d4 (read-file "lib/media_d4_buf.aln")) (io (read-file "lib/image_ops.aln")) (ve (read-file "lib/webp_vp8_enc.aln"))
+             (vb (read-file "lib/webp_vp8_enc_bool.aln")) (mdc (read-file "lib/media_decode_core.aln")) (mfw (read-file "lib/media_ffi_decode_wasm.aln"))
+             (jt (read-file "lib/jpeg_thumb.aln")) (mt (read-file "lib/media_tile.aln")) (vp8 (read-file "lib/webp_vp8_tile.aln"))
              ;; 0) Baseline must be completely clean (0 missing checks) so negative tests cannot pass via baseline failure!
              (base-miss (append (check-all-caller-links pf pu pn im mf mr my ml mz)
                                 (append (check-jpeg-caller-links jp js jc ji jh im mg md je)
@@ -1472,7 +1832,8 @@
              (_ (write-file p1 weak))
              (r3 (sh/exec-cmd (list runner "--lib-dir" "lib" rv-path "--audit-lean-file" p1) ""))
              ;; 4) Commented-out caller link
-             (pf-bad (replace-once pf "(pg/a7-pixel-step obpp p)))))))" "obpp)))))) ;; (pg/a7-pixel-step obpp p)"))
+             (pf-bad (replace-once pf "rb bpp obpp\n                                     (pg/a7-pixel-step obpp p)))))))"
+                                   "rb bpp obpp\n                                     obpp)))))) ;; (pg/a7-pixel-step obpp p)"))
              (miss4 (check-all-caller-links pf-bad pu pn im mf mr my ml mz))
              ;; 5) Rule 2 violation: discarded (_ (mg/premul-u8 ...)) call
              (mf-disc (replace-once mf "(pr (mg/premul-u8 r a))" "(_ (mg/premul-u8 r a)) (pr r)"))
@@ -1579,39 +1940,31 @@
                  (if (fx> (len (at r2 1)) 0) (print (at r2 1)) nil)
                  (if (fx> (len (at r2 2)) 0) (print-err (at r2 2)) nil)
                  (at r2 0))
-               (let ((caller-miss (append
-                                    (check-all-caller-links
-                                      (read-file "lib/png_filter.aln") (read-file "lib/png_unfilter.aln")
-                                      (read-file "lib/png_decode.aln") (read-file "lib/image.aln")
-                                      (read-file "lib/media_frame.aln") (read-file "lib/media_row.aln")
-                                      (read-file "lib/media_yuv.aln") (read-file "lib/media_lut.aln")
-                                      (read-file "lib/media_resize.aln"))
-                                    (append
-                                      (check-jpeg-caller-links
-                                        (read-file "lib/jpeg.aln") (read-file "lib/jpeg_scan.aln")
-                                        (read-file "lib/jpeg_color.aln") (read-file "lib/jpeg_idct.aln")
-                                        (read-file "lib/jpeg_huff.aln") (read-file "lib/image.aln")
-                                        (read-file "lib/media_geom.aln") (read-file "lib/media_decode.aln")
-                                        (read-file "lib/jpeg_enc.aln"))
-                                      (append
-                                        (check-w11-caller-links
-                                          (read-file "lib/media_exif_tiff.aln") (read-file "lib/media_d4_buf.aln")
-                                          (read-file "lib/media_frame.aln")
-                                          (read-file "lib/image.aln") (read-file "lib/image_ops.aln")
-                                          (read-file "lib/webp_vp8_enc.aln") (read-file "lib/webp_vp8_enc_bool.aln"))
-                                        (append
-                                          (check-w13-caller-links
-                                            (read-file "lib/jpeg.aln") (read-file "lib/jpeg_thumb.aln")
-                                            (read-file "lib/media_tile.aln") (read-file "lib/webp_vp8_tile.aln"))
-                                          (append
-                                            (check-gif-bmp-caller-links
-                                              (read-file "lib/gif_lzw.aln") (read-file "lib/gif_decode.aln")
-                                              (read-file "lib/bmp_rle.aln") (read-file "lib/bmp_decode.aln"))
-                                            (append
-                                              (webp_ext/check-webp-p24-p25-caller-links
-                                                (read-file "lib/webp.aln") (read-file "lib/webp_pixels.aln")
-                                                (read-file "lib/webp_transform.aln") (read-file "lib/webp_huffman.aln"))
-                                              (check-decode-import-closure (decode-only-roots) "" "" nil)))))))))
+               (let ((caller-miss
+                       (append
+                         (check-all-caller-links (read-file "lib/png_filter.aln") (read-file "lib/png_unfilter.aln")
+                           (read-file "lib/png_decode.aln") (read-file "lib/image.aln") (read-file "lib/media_frame.aln")
+                           (read-file "lib/media_row.aln") (read-file "lib/media_yuv.aln") (read-file "lib/media_lut.aln")
+                           (read-file "lib/media_resize.aln"))
+                         (append
+                           (check-jpeg-caller-links (read-file "lib/jpeg.aln") (read-file "lib/jpeg_scan.aln")
+                             (read-file "lib/jpeg_color.aln") (read-file "lib/jpeg_idct.aln") (read-file "lib/jpeg_huff.aln")
+                             (read-file "lib/image.aln") (read-file "lib/media_geom.aln") (read-file "lib/media_decode.aln")
+                             (read-file "lib/jpeg_enc.aln"))
+                           (append
+                             (check-w11-caller-links (read-file "lib/media_exif_tiff.aln") (read-file "lib/media_d4_buf.aln")
+                               (read-file "lib/media_frame.aln") (read-file "lib/image.aln") (read-file "lib/image_ops.aln")
+                               (read-file "lib/webp_vp8_enc.aln") (read-file "lib/webp_vp8_enc_bool.aln"))
+                             (append
+                               (check-w13-caller-links (read-file "lib/jpeg.aln") (read-file "lib/jpeg_thumb.aln")
+                                 (read-file "lib/media_tile.aln") (read-file "lib/webp_vp8_tile.aln"))
+                               (append
+                                 (check-gif-bmp-caller-links (read-file "lib/gif_lzw.aln") (read-file "lib/gif_decode.aln")
+                                   (read-file "lib/bmp_rle.aln") (read-file "lib/bmp_decode.aln"))
+                                 (append
+                                   (webp_ext/check-webp-p24-p25-caller-links (read-file "lib/webp.aln") (read-file "lib/webp_pixels.aln")
+                                     (read-file "lib/webp_transform.aln") (read-file "lib/webp_huffman.aln"))
+                                   (check-decode-import-closure (decode-only-roots) "" "" nil)))))))))
                  (if (not (null caller-miss))
                    (progn (print-err (cat "[FAIL] structural caller drift check failed: "
                                           (string-join caller-miss ", "))) 1)
