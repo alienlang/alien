@@ -999,7 +999,7 @@
       (xa-air-opt-add-preds-v b (cdr succs) (vec-set pv s (cons b (vec-ref pv s)))))))
 
 ;; Materialize non-empty entries of dense predecessor vector `pv` into a `!map` once (1 `put` per block).
-(def- xa-air-opt-pv-to-map ((pv vec) (b i64) (nb i64) (m !map)) -> !map
+(def xa-air-opt-pv-to-map ((pv vec) (b i64) (nb i64) (m !map)) -> !map
   (if (fx>= b nb) m
     (let ((ps (vec-ref pv b)))
       (xa-air-opt-pv-to-map pv (fx+ b 1) nb (if (null ps) m (put m b ps))))))

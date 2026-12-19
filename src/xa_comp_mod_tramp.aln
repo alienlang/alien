@@ -120,7 +120,7 @@
     (mov-rr 9 1)))
     (b (xa-air-m4b-tramp-detect-f16c a))
     (c (xa-asm b
-    (cmp-ri 8 7) (jcc "b" ".Lm4b_cpu_done") (mov-rr 10 9) (and-ri 10 402657280) (cmp-ri 10 402657280)
+    (cmp-ri 8 7) (jcc "b" ".Lm4b_cpu_done") (mov-rr 10 9) (and-ri 10 411045888) (cmp-ri 10 411045888)
     (jcc "ne" ".Lm4b_cpu_chk_shani") (xor-rr 1 1)
     (xgetbv)
     (and-ri 0 6) (cmp-ri 0 6) (jcc "ne" ".Lm4b_cpu_chk_shani") (mov-ri 0 7) (xor-rr 1 1)

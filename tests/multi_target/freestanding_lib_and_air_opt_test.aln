@@ -5578,7 +5578,7 @@
                   (fx= (at ush-n 0) 0) (s/contains (at ush-n 1) "(1 10 9) (34 10 3) (10 9 -1)")
                   (fx= (at ucv1 0) 0) (s/contains scv1 "(5 \"le\" \".Lr24cs_f_0\")") (s/contains scv1 "(4 6 32)") (s/contains scv1 "(0 \".Lr24cs_f_0\")")
                   (fx= (at ucv2 0) 0) (s/contains scv2 "(5 \"le\" \".Lr24cs_f_0\")") (s/contains scv2 "(1 7 8)") (not (s/contains scv2 "(6 "))
-                  (fx= (at ucv2b 0) 0) (s/contains scv2b "(42 11 0 9 55) (32 11 1) (43 0 9 11 55)") (s/contains scv2b "(5 \"le\" \".Lr24cs_f_0\") (136 0 19 8) (1 6 9) (1 7 11) (0 \".Lr24cj_f_0\")")
+                  (fx= (at ucv2b 0) 0) (s/contains scv2b "(42 7 0 9 55) (32 7 1) (43 0 9 7 55)") (s/contains scv2b "(5 \"le\" \".Lr24cs_f_0\") (136 0 19 8) (1 6 9) (0 \".Lr24cj_f_0\")")
                   (fx= (at ucvn1 0) 0) (not (s/contains (at ucvn1 1) ".Lr24cs_"))
                   (fx= (at ucvn2 0) 0) (not (s/contains (at ucvn2 1) ".Lr24cs_"))
                   (fx= (at ucvn3 0) 0) (not (s/contains (at ucvn3 1) ".Lr24cs_"))
@@ -6958,6 +6958,127 @@
       (progn (print "[PASS] Streaming fusions & string-eq chunk parity (jt op60 + raw-mv rcx + widths 0..16 + HAMT bt)") 0)
       (progn (print (cat "[FAIL] Streaming fusions regress: o1=" (at r1 1) " o2=" (at r2 1))) 1))))
 
+;; Direct AIR-L regression tests for Round-2 C2 audit findings:
+;;  (1) `xa-air-r17sf-sole-edge-p` rejects block 0 backedges (`l.uge` false edge cannot prove `x >= 0` on entry).
+;;  (2) `xa-air-opt-r6-neg-idx-dom-fn` uses structural `(cons idx lim)` keys so `|x\|y|`+`z` never collides with `x`+`|y\|z|` while identical `(x, z)` still optimizes.
+(def- run-r2-audit-c2-air-tests ((work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((comp (tk/resolve-selftest-compiler))
+         (f1 (cat work "/r2_c2_h1.air"))
+         (f1p (cat work "/r2_c2_h1_pos.air"))
+         (f2 (cat work "/r2_c2_h2_neg.air"))
+         (f3 (cat work "/r2_c2_h2_pos.air"))
+         (s1 (cat "(air-module c2_h1\n"
+                  "  (func f ((v val ((kind i32-vec))) (x i64) (w i32) (s i32)) -> (i32)\n"
+                  "    (attrs (effects read write div) loop-opt)\n"
+                  "    (block h ((v val ((kind i32-vec))) (x i64) (w i32) (s i32))\n"
+                  "      (l.storex (type i32) v x (i 4) (i 15) w)\n"
+                  "      (l.store (type i32) v (i 11) s)\n"
+                  "      (= (z i32) (l.loadx (type i32) v x (i 4) (i 15)))\n"
+                  "      (jump (p)))\n"
+                  "    (block p ()\n"
+                  "      (= (c b1) (l.uge x (i 64)))\n"
+                  "      (br c (e) (h v x w s)))\n"
+                  "    (block e () (ret z))))\n"))
+         (s1p (cat "(air-module c2_h1_pos\n"
+                   "  (func f ((v val ((kind i32-vec))) (x i64) (w i32) (s i32)) -> (i32)\n"
+                   "    (attrs (effects read write) loop-opt)\n"
+                   "    (block p ((v val ((kind i32-vec))) (x i64) (w i32) (s i32))\n"
+                   "      (= (c b1) (l.uge x (i 64)))\n"
+                   "      (br c (e w) (h)))\n"
+                   "    (block h ()\n"
+                   "      (l.storex (type i32) v x (i 4) (i 15) w)\n"
+                   "      (l.store (type i32) v (i 11) s)\n"
+                   "      (= (z i32) (l.loadx (type i32) v x (i 4) (i 15)))\n"
+                   "      (jump (e z)))\n"
+                   "    (block e ((r i32)) (ret r))))\n"))
+         (s2 (cat "(air-module c2_h2_neg\n"
+                  "  (func f ((v val ((kind i32-vec))) (|x\\|y| i64) (x i64) (|y\\|z| i64) (val0 i32)) -> (i64)\n"
+                  "    (attrs (effects read write trap noreturn) loop-opt)\n"
+                  "    (block entry ((v val ((kind i32-vec))) (|x\\|y| i64) (x i64) (|y\\|z| i64) (val0 i32))\n"
+                  "      (= (z i64) (l.load (type i64) v (i 3)))\n"
+                  "      (= (c0 b1) (l.ult |x\\|y| z))\n"
+                  "      (br c0 (m |x\\|y|) (c1)))\n"
+                  "    (block c1 () (attrs cold)\n"
+                  "      (= (idx2 i64) (l.add |x\\|y| z))\n"
+                  "      (= (c2 b1) (l.ult idx2 z))\n"
+                  "      (br c2 (m idx2) (tr1)))\n"
+                  "    (block tr1 () (attrs cold) (trap (sym bounds)))\n"
+                  "    (block m ((idx_res i64))\n"
+                  "      (= (u0 i32) (l.loadx (type i32) v idx_res (i 4) (i 11)))\n"
+                  "      (= (c3 b1) (l.ult x |y\\|z|))\n"
+                  "      (br c3 (st_fast) (st_slow)))\n"
+                  "    (block st_fast ()\n"
+                  "      (l.storex (type i32) v x (i 4) (i 11) val0)\n"
+                  "      (jump (done)))\n"
+                  "    (block st_slow () (attrs cold)\n"
+                  "      (= (bi i64) (l.add x |y\\|z|))\n"
+                  "      (= (c4 b1) (l.ult bi |y\\|z|))\n"
+                  "      (br c4 (st_neg) (tr2)))\n"
+                  "    (block st_neg () (attrs cold)\n"
+                  "      (l.storex (type i32) v bi (i 4) (i 11) val0)\n"
+                  "      (jump (done)))\n"
+                  "    (block tr2 () (attrs cold) (trap (sym bounds)))\n"
+                  "    (block done () (ret (i 0)))))\n"))
+         (s3 (cat "(air-module c2_h2_pos\n"
+                  "  (func f ((v val ((kind i32-vec))) (x i64) (val0 i32)) -> (i64)\n"
+                  "    (attrs (effects read write trap noreturn) loop-opt)\n"
+                  "    (block entry ((v val ((kind i32-vec))) (x i64) (val0 i32))\n"
+                  "      (= (z i64) (l.load (type i64) v (i 3)))\n"
+                  "      (= (c0 b1) (l.ult x z))\n"
+                  "      (br c0 (m x) (c1)))\n"
+                  "    (block c1 () (attrs cold)\n"
+                  "      (= (idx2 i64) (l.add x z))\n"
+                  "      (= (c2 b1) (l.ult idx2 z))\n"
+                  "      (br c2 (m idx2) (tr1)))\n"
+                  "    (block tr1 () (attrs cold) (trap (sym bounds)))\n"
+                  "    (block m ((idx_res i64))\n"
+                  "      (= (u0 i32) (l.loadx (type i32) v idx_res (i 4) (i 11)))\n"
+                  "      (= (c3 b1) (l.ult x z))\n"
+                  "      (br c3 (st_fast) (st_slow)))\n"
+                  "    (block st_fast ()\n"
+                  "      (l.storex (type i32) v x (i 4) (i 11) val0)\n"
+                  "      (jump (done)))\n"
+                  "    (block st_slow () (attrs cold)\n"
+                  "      (= (bi i64) (l.add x z))\n"
+                  "      (= (c4 b1) (l.ult bi z))\n"
+                  "      (br c4 (st_neg) (tr2)))\n"
+                  "    (block st_neg () (attrs cold)\n"
+                  "      (l.storex (type i32) v bi (i 4) (i 11) val0)\n"
+                  "      (jump (done)))\n"
+                  "    (block tr2 () (attrs cold) (trap (sym bounds)))\n"
+                  "    (block done () (ret (i 0)))))\n"))
+         (_ (write-file f1 s1))
+         (_ (write-file f1p s1p))
+         (_ (write-file f2 s2))
+         (_ (write-file f3 s3))
+         (v1 (sh/exec-cmd (list comp "--call" "xa-air-verify-str" "--file-arg" f1) ""))
+         (v1p (sh/exec-cmd (list comp "--call" "xa-air-verify-str" "--file-arg" f1p) ""))
+         (v2 (sh/exec-cmd (list comp "--call" "xa-air-verify-str" "--file-arg" f2) ""))
+         (v3 (sh/exec-cmd (list comp "--call" "xa-air-verify-str" "--file-arg" f3) ""))
+         (r1 (sh/exec-cmd (list comp "--call" "xa-air-opt-r17-post-mod-text" "--file-arg" f1) ""))
+         (r1p (sh/exec-cmd (list comp "--call" "xa-air-opt-r17-post-mod-text" "--file-arg" f1p) ""))
+         (r2 (sh/exec-cmd (list comp "--call" "xa-air-opt-r6-post-air-str" "--file-arg" f2) ""))
+         (r3 (sh/exec-cmd (list comp "--call" "xa-air-opt-r6-post-air-str" "--file-arg" f3) ""))
+         (o1 (at r1 1))
+         (o1p (at r1p 1))
+         (o2 (at r2 1))
+         (o3 (at r3 1))
+         (ok (and (fx= (at v1 0) 0) (fx= (at v1p 0) 0) (fx= (at v2 0) 0) (fx= (at v3 0) 0)
+                  (s/contains (at v1 1) "(t nil)") (s/contains (at v1p 1) "(t nil)")
+                  (s/contains (at v2 1) "(t nil)") (s/contains (at v3 1) "(t nil)")
+                  (fx= (at r1 0) 0) (fx= (at r1p 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)
+                  (s/contains o1 "(l.loadx (type i32) v x (i 4) (i 15))")
+                  (not (s/contains o1 "(ret w)"))
+                  (not (s/contains o1p "(l.loadx (type i32) v x (i 4) (i 15))"))
+                  (s/contains o1p "(jump e w)")
+                  (s/contains o2 "(br c3 st_fast st_slow)")
+                  (s/contains o2 "(l.storex (type i32) v x (i 4) (i 11) val0)")
+                  (not (s/contains o3 "st_slow"))
+                  (s/contains o3 "(l.storex (type i32) v idx_res (i 4) (i 11) val0)"))))
+    (if ok
+      (progn (print "[PASS] Round-2 C2 AIR soundness: blk0 l.uge sole-edge (neg+pos) + pipe-SSA (cons idx lim) key (neg+pos)") 0)
+      (progn (print-err (cat "[FAIL] Round-2 C2 AIR soundness: v=" (at v1 1) "/" (at v1p 1) "/" (at v2 1) "/" (at v3 1) " o1=" o1 " o1p=" o1p " o2=" o2 " o3=" o3)) 1))))
+
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((work (sh/mktemp-dir "alien-fs-c3-"))
          (x1 (check-fs-obj "x86-64-linux" "dsp_signal" "examples/wasm_embedded/dsp_signal.aln" (cat work "/dsp_signal_x64.o") 1500))
@@ -7026,7 +7147,8 @@
          (rr2s (run-r2s-fs-and-dwarf-tests work))
          (rg2w6 (run-g2w6-fs-raw-carrier-tests work))
          (rsf (run-stream-fusions-regress-tests work))
+         (rc2a (run-r2-audit-c2-air-tests work))
          (_ (sh/rm-rf work)))
-    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb (fx+ rr2s (fx+ rg2w6 rsf))))))))))))))))))))))))))))))))))))))))))))))))))))))) 0)
+    (if (fx= (fx+ (fx+ (fx+ x1 x2) (fx+ x3 x4)) (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ rx ra) (fx+ (fx+ rn rc4) (fx+ (fx+ raw rru) (fx+ (fx+ raw2 raw3) (fx+ raw4 (fx+ raw5 (fx+ raw6 (fx+ raw7 (fx+ raw8 (fx+ raw9 (fx+ raw10 (fx+ raw11 (fx+ raw12 (fx+ raw13 (fx+ raw14 (fx+ raw15 (fx+ raw16 (fx+ raw17 (fx+ raw18 (fx+ raw19 (fx+ raw20 (fx+ raw21 (fx+ raw22 (fx+ raw23 (fx+ raw24 (fx+ rnnz (fx+ rs41 (fx+ raw25 (fx+ raw26 (fx+ raw27 (fx+ rsng (fx+ rsmh (fx+ raw28 (fx+ raw29 (fx+ raw30 (fx+ raw31 (fx+ raw32 (fx+ raw33 (fx+ raw34 (fx+ r202 (fx+ raw35 (fx+ raw36 (fx+ r214 (fx+ r214a (fx+ raw37 (fx+ raw38 (fx+ raw39 (fx+ raw40 (fx+ rs5b (fx+ r219 (fx+ reb (fx+ rr2s (fx+ rg2w6 (fx+ rsf rc2a)))))))))))))))))))))))))))))))))))))))))))))))))))))))) 0)
       (progn (print "[OK] freestanding_lib_and_air_opt_test: ALL PASSED") 0)
       1)))
