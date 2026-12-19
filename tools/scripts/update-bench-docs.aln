@@ -675,7 +675,6 @@
               nil)
             0))))))
 
-
 ;; Runs bench/ml/train/gen_charts.aln --root <root> (with --check in check-mode) to keep AlienTrain-GPU Light/Dark SVGs synced.
 (def- sync-train-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
   (let ((scr-p (sh/path-join root "bench/ml/train/gen_charts.aln"))
@@ -722,6 +721,33 @@
         (if (not (fx= rc 0))
           (progn
             (print-err (cat "ERROR: Alien OTel SVG check/update failed: " (str (at res 2))))
+            1)
+          (progn
+            (if (not quiet)
+              (let ((out (str (at res 1))))
+                (if (fx> (len out) 0) (print (s/trim out)) nil))
+              nil)
+            0))))))
+
+;; Runs bench/rattle/gen_charts.aln --root <root> (with --check in check-mode) to keep Alien vs Rattle Light/Dark SVGs synced.
+(def- sync-rattle-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
+  (let ((scr-p (sh/path-join root "bench/rattle/gen_charts.aln"))
+        (res-p (sh/path-join root "bench/rattle/results.json")))
+    (if (not (and (try-file-p scr-p) (try-file-p res-p)))
+      (progn
+        (if (not quiet)
+          (print "[SKIP] Alien vs Rattle SVG sync: missing gen_charts.aln or results.json under --root")
+          nil)
+        0)
+      (let* ((local-ar (sh/path-join root "build/alien-run"))
+             (ar (if (try-file-p local-ar) local-ar "alien-run"))
+             (base (list ar "--lib-dir" (sh/path-join root "lib") scr-p "--root" root))
+             (cmd (if check-mode (append base (list "--check")) base))
+             (res (sh/exec-cmd cmd ""))
+             (rc (at res 0)))
+        (if (not (fx= rc 0))
+          (progn
+            (print-err (cat "ERROR: Alien vs Rattle SVG check/update failed: " (str (at res 2))))
             1)
           (progn
             (if (not quiet)
@@ -871,8 +897,9 @@
                                (rc5 (if (fx= rc4 0) (sync-awfy-svgs root check-mode quiet) rc4))
                                (rc6 (if (fx= rc5 0) (sync-touch-clean-aot-svgs root check-mode quiet) rc5))
                                (rc7 (if (fx= rc6 0) (sync-stdlib-verif-svgs root check-mode quiet) rc6))
-                               (rc8 (if (fx= rc7 0) (sync-train-svgs root check-mode quiet) rc7)))
-                          (if (fx= rc8 0) (sync-otel-svgs root check-mode quiet) rc8))))))))))))))
+                               (rc8 (if (fx= rc7 0) (sync-train-svgs root check-mode quiet) rc7))
+                               (rc9 (if (fx= rc8 0) (sync-otel-svgs root check-mode quiet) rc8)))
+                          (if (fx= rc9 0) (sync-rattle-svgs root check-mode quiet) rc9))))))))))))))
 
 ;; Resolves optional CLI JSON inputs #(key flag default-rel label) into #(key canon-path required label) entries.
 (def- resolve-opt-specs (root opts defs acc) (!fs-ro !try)

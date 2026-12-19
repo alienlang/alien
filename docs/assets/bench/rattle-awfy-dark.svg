@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 402" width="390" height="402" role="img" aria-label="Alien vs Rattle: AWFY 14/14 (1.231x Faster Geomean)">
+  <style>
+    .t{font:700 13px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}
+    .sub{font:400 9.8px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}
+    .l{font:600 10px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}
+    .v{font:500 9px ui-monospace,SFMono-Regular,Menlo,monospace}
+    .p{font:700 8.5px ui-monospace,SFMono-Regular,Menlo,monospace}
+    .n{font:400 9px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}
+  </style>
+  <rect x="0.5" y="0.5" width="389" height="401" rx="10" fill="#0d1117" stroke="#30363d"/>
+  <text x="16" y="23" class="t" fill="#f0f6fc">Alien vs Rattle: AWFY 14/14 (1.231x Faster Geomean)</text>
+  <text x="16" y="38" class="sub" fill="#8b949e">9 #1 vs Rattle best | 5 Active WIP until soc (lower ms = better)</text>
+  <rect x="16" y="47" width="8" height="6" rx="1.5" fill="#3fb950"/><text x="28" y="53" class="n" fill="#8b949e">Alien (#1)</text>
+  <rect x="84" y="47" width="8" height="6" rx="1.5" fill="#e3b341"/><text x="96" y="53" class="n" fill="#8b949e">Alien (WIP)</text>
+  <rect x="160" y="47" width="8" height="6" rx="1.5" fill="#58a6ff"/><text x="172" y="53" class="n" fill="#8b949e">Rattle best</text>
+  <text x="306" y="53" text-anchor="end" class="n" fill="#8b949e">Alien / Rattle</text>
+  <line x1="16" y1="59" x2="374" y2="59" stroke="#30363d" stroke-width="1"/>
+  <text x="16" y="77" class="l" fill="#f0f6fc">Storage</text>
+  <rect x="84" y="68" width="136" height="6" rx="2" fill="#21262d"/>
+  <rect x="84" y="68" width="30" height="6" rx="2" fill="#3fb950"/>
+  <rect x="84" y="76" width="136" height="5" rx="2" fill="#21262d"/>
+  <rect x="84" y="76" width="136" height="5" rx="2" fill="#58a6ff"/>
+  <text x="306" y="78" text-anchor="end" class="v" fill="#8b949e">15.4 / 68.7 ms</text>
+  <rect x="312" y="67" width="62" height="15" rx="7.5" fill="#1f3d2b"/>
+  <text x="343" y="78" text-anchor="middle" class="p" fill="#56d364">4.46x #1</text>
+  <text x="16" y="99" class="l" fill="#f0f6fc">Mandelbrot</text>
+  <rect x="84" y="90" width="136" height="6" rx="2" fill="#21262d"/>
+  <rect x="84" y="90" width="40" height="6" rx="2" fill="#3fb950"/>
+  <rect x="84" y="98" width="136" height="5" rx="2" fill="#21262d"/>
+  <rect x="84" y="98" width="136" height="5" rx="2" fill="#58a6ff"/>
+  <text x="306" y="100" text-anchor="end" class="v" fill="#8b949e">12.9 / 43.6 ms</text>
+  <rect x="312" y="89" width="62" height="15" rx="7.5" fill="#1f3d2b"/>
+  <text x="343" y="100" text-anchor="middle" class="p" fill="#56d364">3.39x #1</text>
+  <text x="16" y="121" class="l" fill="#f0f6fc">Permute</text>
+  <rect x="84" y="112" width="136" height="6" rx="2" fill="#21262d"/>
+  <rect x="84" y="112" width="66" height="6" rx="2" fill="#3fb950"/>
+  <rect x="84" y="120" width="136" height="5" rx="2" fill="#21262d"/>
+  <rect x="84" y="120" width="136" height="5" rx="2" fill="#58a6ff"/>
+  <text x="306" y="122" text-anchor="end" class="v" fill="#8b949e">8.4 / 17.3 ms</text>
+  <rect x="312" y="111" width="62" height="15" rx="7.5" fill="#1f3d2b"/>
+  <text x="343" y="122" text-anchor="middle" class="p" fill="#56d364">2.07x #1</text>
+  <text x="16" y="143" class="l" fill="#f0f6fc">NBody</text>
+  <rect x="84" y="134" width="136" height="6" rx="2" fill="#21262d"/>
+  <rect x="84" y="134" width="95" height="6" rx="2" fill="#3fb950"/>
+  <rect x="84" y="142" width="136" height="5" rx="2" fill="#21262d"/>
+  <rect x="84" y="142" width="136" height="5" rx="2" fill="#58a6ff"/>
+  <text x="306" y="144" text-anchor="end" class="v" fill="#8b949e">10.6 / 15.2 ms</text>
+  <rect x="312" y="133" width="62" height="15" rx="7.5" fill="#1f3d2b"/>
+  <text x="343" y="144" text-anchor="middle" class="p" fill="#56d364">1.43x #1</text>
+  <text x="16" y="165" class="l" fill="#f0f6fc">Towers</text>
+  <rect x="84" y="156" width="136" height="6" rx="2" fill="#21262d"/>
+  <rect x="84" y="156" width="95" height="6" rx="2" fill="#3fb950"/>
+  <rect x="84" y="164" width="136" height="5" rx="2" fill="#21262d"/>
+  <rect x="84" y="164" width="136" height="5" rx="2" fill="#58a6ff"/>
+  <text x="306" y="166" text-anchor="end" class="v" fill="#8b949e">7.2 / 10.3 ms</text>
+  <rect x="312" y="155" width="62" height="15" rx="7.5" fill="#1f3d2b"/>
+  <text x="343" y="166" text-anchor="middle" class="p" fill="#56d364">1.43x #1</text>
+  <text x="16" y="187" class="l" fill="#f0f6fc">Sieve</text>
+  <rect x="84" y="178" width="136" height="6" rx="2" fill="#21262d"/>
+  <rect x="84" y="178" width="96" height="6" rx="2" fill="#3fb950"/>
+  <rect x="84" y="186" width="136" height="5" rx="2" fill="#21262d"/>
+  <rect x="84" y="186" width="136" height="5" rx="2" fill="#58a6ff"/>
+  <text x="306" y="188" text-anchor="end" class="v" fill="#8b949e">13.7 / 19.5 ms</text>
+  <rect x="312" y="177" width="62" height="15" rx="7.5" fill="#1f3d2b"/>
+  <text x="343" y="188" text-anchor="middle" class="p" fill="#56d364">1.42x #1</text>
+  <text x="16" y="209" class="l" fill="#f0f6fc">Richards</text>
+  <rect x="84" y="200" width="136" height="6" rx="2" fill="#21262d"/>
+  <rect x="84" y="200" width="115" height="6" rx="2" fill="#3fb950"/>
+  <rect x="84" y="208" width="136" height="5" rx="2" fill="#21262d"/>
+  <rect x="84" y="208" width="136" height="5" rx="2" fill="#58a6ff"/>
+  <text x="306" y="210" text-anchor="end" class="v" fill="#8b949e">3.3 / 4.0 ms</text>
+  <rect x="312" y="199" width="62" height="15" rx="7.5" fill="#1f3d2b"/>
+  <text x="343" y="210" text-anchor="middle" class="p" fill="#56d364">1.18x #1</text>
+  <text x="16" y="231" class="l" fill="#f0f6fc">Queens</text>
+  <rect x="84" y="222" width="136" height="6" rx="2" fill="#21262d"/>
+  <rect x="84" y="222" width="129" height="6" rx="2" fill="#3fb950"/>
+  <rect x="84" y="230" width="136" height="5" rx="2" fill="#21262d"/>
+  <rect x="84" y="230" width="136" height="5" rx="2" fill="#58a6ff"/>
+  <text x="306" y="232" text-anchor="end" class="v" fill="#8b949e">4.8 / 5.1 ms</text>
+  <rect x="312" y="221" width="62" height="15" rx="7.5" fill="#1f3d2b"/>
+  <text x="343" y="232" text-anchor="middle" class="p" fill="#56d364">1.05x #1</text>
+  <text x="16" y="253" class="l" fill="#f0f6fc">DeltaBlue</text>
+  <rect x="84" y="244" width="136" height="6" rx="2" fill="#21262d"/>
+  <rect x="84" y="244" width="130" height="6" rx="2" fill="#3fb950"/>
+  <rect x="84" y="252" width="136" height="5" rx="2" fill="#21262d"/>
+  <rect x="84" y="252" width="136" height="5" rx="2" fill="#58a6ff"/>
+  <text x="306" y="254" text-anchor="end" class="v" fill="#8b949e">4.9 / 5.1 ms</text>
+  <rect x="312" y="243" width="62" height="15" rx="7.5" fill="#1f3d2b"/>
+  <text x="343" y="254" text-anchor="middle" class="p" fill="#56d364">1.05x #1</text>
+  <text x="16" y="275" class="l" fill="#f0f6fc">List</text>
+  <rect x="84" y="266" width="136" height="6" rx="2" fill="#21262d"/>
+  <rect x="84" y="266" width="136" height="6" rx="2" fill="#e3b341"/>
+  <rect x="84" y="274" width="136" height="5" rx="2" fill="#21262d"/>
+  <rect x="84" y="274" width="121" height="5" rx="2" fill="#58a6ff"/>
+  <text x="306" y="276" text-anchor="end" class="v" fill="#8b949e">15.9 / 14.2 ms</text>
+  <rect x="312" y="265" width="62" height="15" rx="7.5" fill="#2d2210"/>
+  <text x="343" y="276" text-anchor="middle" class="p" fill="#e3b341">1.12x WIP</text>
+  <text x="16" y="297" class="l" fill="#f0f6fc">Bounce</text>
+  <rect x="84" y="288" width="136" height="6" rx="2" fill="#21262d"/>
+  <rect x="84" y="288" width="136" height="6" rx="2" fill="#e3b341"/>
+  <rect x="84" y="296" width="136" height="5" rx="2" fill="#21262d"/>
+  <rect x="84" y="296" width="109" height="5" rx="2" fill="#58a6ff"/>
+  <text x="306" y="298" text-anchor="end" class="v" fill="#8b949e">12.9 / 10.4 ms</text>
+  <rect x="312" y="287" width="62" height="15" rx="7.5" fill="#2d2210"/>
+  <text x="343" y="298" text-anchor="middle" class="p" fill="#e3b341">1.25x WIP</text>
+  <text x="16" y="319" class="l" fill="#f0f6fc">CD</text>
+  <rect x="84" y="310" width="136" height="6" rx="2" fill="#21262d"/>
+  <rect x="84" y="310" width="136" height="6" rx="2" fill="#e3b341"/>
+  <rect x="84" y="318" width="136" height="5" rx="2" fill="#21262d"/>
+  <rect x="84" y="318" width="109" height="5" rx="2" fill="#58a6ff"/>
+  <text x="306" y="320" text-anchor="end" class="v" fill="#8b949e">16.7 / 13.3 ms</text>
+  <rect x="312" y="309" width="62" height="15" rx="7.5" fill="#2d2210"/>
+  <text x="343" y="320" text-anchor="middle" class="p" fill="#e3b341">1.25x WIP</text>
+  <text x="16" y="341" class="l" fill="#f0f6fc">Havlak</text>
+  <rect x="84" y="332" width="136" height="6" rx="2" fill="#21262d"/>
+  <rect x="84" y="332" width="136" height="6" rx="2" fill="#e3b341"/>
+  <rect x="84" y="340" width="136" height="5" rx="2" fill="#21262d"/>
+  <rect x="84" y="340" width="81" height="5" rx="2" fill="#58a6ff"/>
+  <text x="306" y="342" text-anchor="end" class="v" fill="#8b949e">8.0 / 4.8 ms</text>
+  <rect x="312" y="331" width="62" height="15" rx="7.5" fill="#2d2210"/>
+  <text x="343" y="342" text-anchor="middle" class="p" fill="#e3b341">1.68x WIP</text>
+  <text x="16" y="363" class="l" fill="#f0f6fc">Json</text>
+  <rect x="84" y="354" width="136" height="6" rx="2" fill="#21262d"/>
+  <rect x="84" y="354" width="136" height="6" rx="2" fill="#e3b341"/>
+  <rect x="84" y="362" width="136" height="5" rx="2" fill="#21262d"/>
+  <rect x="84" y="362" width="62" height="5" rx="2" fill="#58a6ff"/>
+  <text x="306" y="364" text-anchor="end" class="v" fill="#8b949e">7.0 / 3.2 ms</text>
+  <rect x="312" y="353" width="62" height="15" rx="7.5" fill="#2d2210"/>
+  <text x="343" y="364" text-anchor="middle" class="p" fill="#e3b341">2.20x WIP</text>
+  <text x="16" y="391" class="n" fill="#8b949e">Source: bench/rattle/results.json | anthropics/rattle -O3 --whole-program vs Alien -O2</text>
+</svg>
