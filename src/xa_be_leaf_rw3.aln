@@ -411,8 +411,7 @@
            (cmp (nth 5 e)) (k (nth 6 e))
            (dead (xa-append-fast (list cn) (if n1 (list n1 tr) nil)))
            (r1 (if (xa-be-leaf-rw-blk ref hn)
-                 (let* ((ni (xa-air-mk-inst (xa-air-inst-dsts cmp) "l.eq" (list (xa-air-vop raw-w) (xa-air-iop k))
-                              (xa-air-inst-facts cmp) (xa-air-inst-src cmp) (xa-air-inst-attrs cmp)))
+                 (let* ((ni (xa-air-mki2 (xa-air-inst-dsts cmp) "l.eq" (xa-air-vop raw-w) (xa-air-iop k) (xa-air-inst-facts cmp) (xa-air-inst-src cmp) (xa-air-inst-attrs cmp)))
                         (ra (xa-be-leaf-rw-repl-inst ref fn cmp ni))
                         (rb (xa-be-leaf-rw-set-term ra hn (xa-air-mk-jmp (xa-air-bref0 fn)))))
                    (xa-be-leaf-rw-prune (xa-be-leaf-rw-rm-blks rb dead)))
@@ -723,8 +722,7 @@
                        ref1))
                  (r1 (if bsi
                        (xa-be-leaf-rw-repl-inst r0 sbn bsi
-                         (xa-air-mk-inst (xa-air-inst-dsts bsi) (xa-air-inst-op bsi) (list (xa-air-vop rw))
-                           nil (xa-air-inst-src bsi) (xa-air-inst-attrs bsi)))
+                         (xa-air-mki1 (xa-air-inst-dsts bsi) (xa-air-inst-op bsi) (xa-air-vop rw) nil (xa-air-inst-src bsi) (xa-air-inst-attrs bsi)))
                        (xa-be-leaf-rw-repl-inst r0 sbn st (xa-be-leaf-rw-r3w-store-repl-val st rw))))
                  (r2 (xa-be-leaf-rw-prune (xa-be-leaf-rw-set-term r1 ffo (xa-air-mk-jmp (xa-air-bref0 sbn)))))
                  (r3 (xa-be-leaf-rw-sweep r2 (cons shn sw)))
@@ -751,7 +749,7 @@
       'fail
       (xa-be-leaf-rw-dirty
         (xa-be-leaf-rw-log
-          (put (xa-be-leaf-rw-del-def (xa-be-leaf-rw-set-term ref bn (xa-air-mk-term "ret" (list x) nil nil)) v 'R5)
+          (put (xa-be-leaf-rw-del-def (xa-be-leaf-rw-set-term ref bn (xa-air-mkt1 "ret" x nil nil)) v 'R5)
             "rp" (put rp xn 'unsigned))
           (list 'R5 bn))))))
 
@@ -2052,7 +2050,7 @@
 (def- xa-be-leaf-rw-r6-apply (ref bn b v plan)
   (let ((k (car plan)) (is (xa-be-leaf-rb-insts b)))
     (cond
-      ((eq k 'imm) (xa-be-leaf-rw-set-term ref bn (xa-air-mk-term "ret" (list (xa-air-iop (nth 1 plan))) nil nil)))
+      ((eq k 'imm) (xa-be-leaf-rw-set-term ref bn (xa-air-mkt1 "ret" (xa-air-iop (nth 1 plan)) nil nil)))
       ((eq k 'var) ref)
       ((eq k 'sar)
        (let* ((fr (xa-be-leaf-rw-freshes ref (list (cat bn "_rcw") (cat bn "_rcd")) nil))
@@ -2061,7 +2059,7 @@
            (xa-be-leaf-rb-mk bn (xa-be-leaf-rb-params b)
              (xa-append-fast is (list (xa-be-leaf-rw-mk w "i64" "l.val.bits" (list (xa-air-vop v)))
                                       (xa-be-leaf-rw-mk d "i64" "l.sar" (list (xa-air-vop w) (xa-air-iop 3)))))
-             (xa-air-mk-term "ret" (list (xa-air-vop d)) nil nil) (xa-be-leaf-rb-attrs b)))))
+             (xa-air-mkt1 "ret" (xa-air-vop d) nil nil) (xa-be-leaf-rb-attrs b)))))
       (t (xa-be-leaf-rw-r6-chk ref bn b v plan)))))
 
 ;; Range-checked conversion: block bn ends `br ck ok bail`, `ok` returns the converted word, `bail` is cold
@@ -2079,7 +2077,7 @@
                  (xa-be-leaf-rb-attrs b))))
          (r2 (xa-be-leaf-rw-put-blk r1
                (xa-be-leaf-rb-mk okn nil (if sar-p (list (xa-be-leaf-rw-mk d "i64" "l.sar" (list (xa-air-vop w) (xa-air-iop 3)))) nil)
-                 (xa-air-mk-term "ret" (list (if sar-p (xa-air-vop d) (xa-air-vop v))) nil nil) nil)))
+                 (xa-air-mkt1 "ret" (if sar-p (xa-air-vop d) (xa-air-vop v)) nil nil) nil)))
          (r3 (xa-be-leaf-rw-put-blk r2 (xa-be-leaf-rb-mk bln nil nil (xa-be-leaf-rw-bail-term) (list "cold")))))
     (xa-be-leaf-rw-conv-add
       (xa-be-leaf-rw-log (xa-be-leaf-rw-log (put r3 "order" (xa-be-leaf-rw-splice (get r3 "order") bn (list bn okn bln))) (list 'R0 bln 'bail))
@@ -2530,15 +2528,14 @@
     (xa-be-leaf-rw-dirty
       (xa-be-leaf-rw-log
         (xa-be-leaf-rw-repl-inst ref bn ins
-          (xa-air-mk-inst (xa-air-inst-dsts ins) "l.select" (list (xa-air-vop (car ce)) (if (cdr ce) b a) (if (cdr ce) a b))
-            (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
+          (xa-air-mki3 (xa-air-inst-dsts ins) "l.select" (xa-air-vop (car ce)) (if (cdr ce) b a) (if (cdr ce) a b) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
         (list 'R15 bn nm)))))
 ;; Replace ins (nm, block bn) by `[pre...] nm = (l.zext (type i64) c)`.
 (def- xa-be-leaf-rw-r15-set (ref bn ins nm pre c)
   (xa-be-leaf-rw-dirty
     (xa-be-leaf-rw-log
       (xa-be-leaf-rw-repl-inst-many ref bn ins
-        (xa-append-fast pre (list (xa-air-mk-inst (xa-air-inst-dsts ins) "l.zext" (list (xa-air-top "i64") (xa-air-vop c)) nil (xa-air-inst-src ins) nil))))
+        (xa-append-fast pre (list (xa-air-mki2 (xa-air-inst-dsts ins) "l.zext" (xa-air-top "i64") (xa-air-vop c) nil (xa-air-inst-src ins) nil))))
       (list 'R15 bn nm))))
 ;; Range pair: nm = (l.select c1 y (i 0)) with y single-use and the 0/1 of c2, c1 and c2 a lower and an upper signed
 ;; bound on the same `i64` x with lo <= hi; unless lo is 0, c1 or c2 must be single-use, so the fold never grows the

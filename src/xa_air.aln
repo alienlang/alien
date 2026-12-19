@@ -24,6 +24,12 @@
 (type (xa-air-mapper a b) (fn (a) b))
 ;; Wraps a successful AIR parse or verification result in a (t . value) pair.
 (def xa-air-ok (v) -> xa-air-res (cons t v))
+;; Return an AIR ok-result wrapping a 2-element list `(list a b)`.
+(def xa-air-ok2 (a b) -> xa-air-res (xa-air-ok (list a b)))
+;; Return an AIR ok-result wrapping a 3-element list `(list a b c)`.
+(def xa-air-ok3 (a b c) -> xa-air-res (xa-air-ok (list a b c)))
+;; Return an AIR ok-result wrapping a 4-element list `(list a b c d)`.
+(def xa-air-ok4 (a b c d) -> xa-air-res (xa-air-ok (list a b c d)))
 ;; Constructs a tagged AIR error result (nil . msg) for uniform failure propagation.
 (def xa-air-err (msg) -> xa-air-res (cons nil msg))
 ;; Tests whether an AIR result pair represents an error (car is nil).
@@ -241,6 +247,14 @@
     (t nil)))
 ;; Inst: `#('air-inst dsts op args facts src attrs)`, flat 7-slot vector (1 GC object vs 4-7 cons cells, O(1) reads).
 (def xa-air-mk-inst (dsts op args facts src attrs) (vec 'air-inst dsts op args facts src attrs))
+;; Construct an AIR instruction with 1-argument list `(list a)`.
+(def xa-air-mki1 (dsts op a facts src attrs) (xa-air-mk-inst dsts op (list a) facts src attrs))
+;; Construct an AIR instruction with 2-argument list `(list a b)`.
+(def xa-air-mki2 (dsts op a b facts src attrs) (xa-air-mk-inst dsts op (list a b) facts src attrs))
+;; Construct an AIR instruction with 3-argument list `(list a b c)`.
+(def xa-air-mki3 (dsts op a b c facts src attrs) (xa-air-mk-inst dsts op (list a b c) facts src attrs))
+;; Construct an AIR instruction with 4-argument list `(list a b c d)`.
+(def xa-air-mki4 (dsts op a b c d facts src attrs) (xa-air-mk-inst dsts op (list a b c d) facts src attrs))
 ;; Extracts the list of (name type) SSA destinations defined by an instruction.
 (def xa-air-inst-dsts (ins) (if (vecp ins) (vec-ref ins 1) (nth 1 ins)))
 ;; Extracts the operation mnemonic string from an air-inst record.
@@ -269,6 +283,12 @@
     (t nil)))
 ;; Term: `#('air-term op args src attrs)`, flat 5-slot vector (1 GC object vs 3-5 cons cells, O(1) reads).
 (def xa-air-mk-term (op args src attrs) (vec 'air-term op args src attrs))
+;; Construct an AIR terminator with 1-argument list `(list a)`.
+(def xa-air-mkt1 (op a src attrs) (xa-air-mk-term op (list a) src attrs))
+;; Construct an AIR terminator with 2-argument list `(list a b)`.
+(def xa-air-mkt2 (op a b src attrs) (xa-air-mk-term op (list a b) src attrs))
+;; Construct an AIR terminator with 3-argument list `(list a b c)`.
+(def xa-air-mkt3 (op a b c src attrs) (xa-air-mk-term op (list a b c) src attrs))
 ;; Extracts the terminator mnemonic string from an air-term record.
 (def xa-air-term-op (tm) (if (vecp tm) (vec-ref tm 1) (nth 1 tm)))
 ;; Extracts the parsed operand and branch-target list from an air-term record.

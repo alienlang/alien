@@ -99,7 +99,7 @@
   (if (= n 0)
     tail
     (xa-acr-a64-clear-pairs reg (- n 1)
-      (cons (list 'stp-off 31 31 reg (* 2 (- n 1))) tail))))
+      (xa-cl5 'stp-off 31 31 reg (* 2 (- n 1)) tail))))
 
 ;; Clear a retired descriptor or only the live control/root regions of a TC before reuse.
 (def- xa-acr-a64-clear-ir ()

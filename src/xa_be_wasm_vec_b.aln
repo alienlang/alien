@@ -177,7 +177,7 @@
              ("l.sym.addr"
               (let* ((lbl (str (xa-air-v-op-arg1 (car args))))
                      (fnm (xa-be-wasm-code-lbl-name lbl mc)))
-                (list (if (null fnm) (xa-be-wasm-addr64 lbl 0 acc) (cons (list 'tslot fnm) acc)) mc 126)))
+                (list (if (null fnm) (xa-be-wasm-addr64 lbl 0 acc) (xa-cl2 'tslot fnm acc)) mc 126)))
              (("v.add" "v.sub" "v.mul" "v.div" "v.min" "v.max" "v.umin" "v.umax" "v.and" "v.or" "v.xor" "v.cmpeq" "v.cmpgt")
               (let ((r (xa-be-wasm-push-vbin ins op fx mc acc))) (list (car r) (cdr r) 123)))
              ("v.sqrt"
@@ -231,7 +231,7 @@
               (rs (xa-be-wasm-stub-fld s (fx+ c2 1) end)))
           (if (and ps rs)
             (xa-be-wasm-parse-stubs s (fx+ end 1) n
-              (cons (list (sub s i c1) (car ps) (car rs) (cdr ps) (cdr rs)) acc))
+              (xa-cl5 (sub s i c1) (car ps) (car rs) (cdr ps) (cdr rs) acc))
             (xa-be-wasm-parse-stubs s (fx+ end 1) n acc)))
         (xa-be-wasm-parse-stubs s (fx+ end 1) n acc)))))
 
@@ -1200,7 +1200,7 @@
                     (equal (xa-air-v-op-arg1 (nth 0 ta)) p) (equal (xa-air-v-op-arg1 (nth 1 ta)) 1))
              (xa-be-wasm-gd-alloc-insts insts (fx+ i 4) n uc
                (cons (xa-air-mk-inst (xa-air-inst-dsts it) "call.rt"
-                       (cons (list 'imm-sym "rt_b_cons") vs) (xa-air-inst-facts it)
+                       (xa-cl2 'imm-sym "rt_b_cons" vs) (xa-air-inst-facts it)
                        (xa-air-inst-src it) (xa-air-inst-attrs it))
                      acc))
              (xa-be-wasm-gd-alloc-insts insts (fx+ i 1) n uc (cons i0 acc)))))
@@ -1220,7 +1220,7 @@
                         (equal (xa-air-v-op-arg1 (nth 0 ta)) p) (equal (xa-air-v-op-arg1 (nth 1 ta)) 5))
                  (xa-be-wasm-gd-alloc-insts insts end n uc
                    (cons (xa-air-mk-inst (xa-air-inst-dsts it) "call.rt"
-                           (cons (list 'imm-sym (xa-be-wasm-gd-vec-rt-name k)) vs)
+                           (xa-cl2 'imm-sym (xa-be-wasm-gd-vec-rt-name k) vs)
                            (xa-air-inst-facts it) (xa-air-inst-src it) (xa-air-inst-attrs it))
                          acc))
                  (xa-be-wasm-gd-alloc-insts insts (fx+ i 1) n uc (cons i0 acc))))
@@ -1254,7 +1254,7 @@
         ((and (equal top "br") (fx= (xa-list-len ta) 3) (equal (nth 1 ta) (nth 2 ta)))
          (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc in0 dm vt nid
            (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) insts
-                   (xa-air-mk-term "jump" (list (nth 1 ta)) tsrc (xa-air-term-attrs tm)) (xa-air-blk-attrs b))
+                   (xa-air-mkt1 "jump" (nth 1 ta) tsrc (xa-air-term-attrs tm)) (xa-air-blk-attrs b))
                  acc)))
         ((and (not (null tt)) (eq (xa-air-v-op-tag (nth 0 ta)) 'var)
               (equal (xa-air-v-op-arg1 (nth 0 ta)) (nth 3 tt)))
@@ -1279,14 +1279,12 @@
              ((not (null st-m))
               (let* ((fr (xa-be-wasm-gd-fresh "__wgd_" vt uc nid)) (svar (car fr))
                      (p0 (xa-be-wasm-gd-keep-tail insts ni bv av cv uc (xa-be-wasm-gd-prefix-rev insts 0 (fx- ni 3) nil)))
-                     (p1 (cons (xa-air-mk-inst nil "call.rt"
-                                 (list (list 'imm-sym "rt_wasm_chk_struct") (xa-air-vop v) (xa-air-iop (nth 0 st-m))
-                                       (xa-air-vop svar)) nil tsrc nil)
-                           (cons (xa-air-mk-inst (list (list svar "val")) "h.const" (list (list 'imm-sym (nth 1 st-m))) nil tsrc nil) p0))))
+                     (p1 (cons (xa-air-mki4 nil "call.rt" (list 'imm-sym "rt_wasm_chk_struct") (xa-air-vop v) (xa-air-iop (nth 0 st-m)) (xa-air-vop svar) nil tsrc nil)
+                           (cons (xa-air-mki1 (list (list svar "val")) "h.const" (list 'imm-sym (nth 1 st-m)) nil tsrc nil) p0))))
                 (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc in0 dm
                   (put vt svar (list svar "val" nil)) (cdr fr)
                   (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) (xa-air-list-to-vec (reverse p1))
-                          (xa-air-mk-term "jump" (list (xa-air-bref0 (nth 2 st-m))) tsrc nil) (xa-air-blk-attrs b))
+                          (xa-air-mkt1 "jump" (xa-air-bref0 (nth 2 st-m)) tsrc nil) (xa-air-blk-attrs b))
                         acc))))
              ((not (null adt-m))
               (let* ((lfx0 (nth 0 adt-m))
@@ -1296,16 +1294,13 @@
                      (vt1 (if (null lfx0) (put vt dvar (list dvar "i64" nil)) vt))
                      (nid1 (cdr fr))
                      (p0 (xa-be-wasm-gd-keep-tail insts ni bv av cv uc (xa-be-wasm-gd-prefix-rev insts 0 (fx- ni 3) nil)))
-                     (p1 (cons (xa-air-mk-inst (list (list dvar "i64")) "call.rt"
-                                 (list (list 'imm-sym "rt_wasm_chk_adt") (xa-air-vop v) (xa-air-iop (nth 1 adt-m))
-                                       (xa-air-iop (nth 2 adt-m))) nil tsrc nil) p0))
+                     (p1 (cons (xa-air-mki4 (list (list dvar "i64")) "call.rt" (list 'imm-sym "rt_wasm_chk_adt") (xa-air-vop v) (xa-air-iop (nth 1 adt-m)) (xa-air-iop (nth 2 adt-m)) nil tsrc nil) p0))
                      (p2 (if (null live-lv)
                            p1
-                           (cons (xa-air-mk-inst (list (list live-lv "i64")) "l.load"
-                                   (list (xa-air-top "i64") (xa-air-vop v) (xa-air-iop 3)) nil tsrc nil) p1))))
+                           (cons (xa-air-mki3 (list (list live-lv "i64")) "l.load" (xa-air-top "i64") (xa-air-vop v) (xa-air-iop 3) nil tsrc nil) p1))))
                 (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc in0 dm vt1 nid1
                   (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) (xa-air-list-to-vec (reverse p2))
-                          (xa-air-mk-term "jump" (list (xa-air-bref0 (nth 3 adt-m))) tsrc nil) (xa-air-blk-attrs b))
+                          (xa-air-mkt1 "jump" (xa-air-bref0 (nth 3 adt-m)) tsrc nil) (xa-air-blk-attrs b))
                         acc))))
              ((or (and (fx= k 2) (equal ekind "type") (fx= (xa-list-len etrap) 1))
                   (and (fx= k 1) (equal ekind "pair") (fx= (xa-list-len etrap) 1))
@@ -1315,31 +1310,29 @@
               (let* ((rnm (cond ((fx= k 2) "rt_wasm_chk_tag2") ((fx= k 1) "rt_wasm_chk_pair")
                                 ((equal ekind "i64") "rt_wasm_chk_i64") (t "rt_wasm_chk_int")))
                      (p0 (xa-be-wasm-gd-keep-tail insts ni bv av cv uc (xa-be-wasm-gd-prefix-rev insts 0 (fx- ni 3) nil)))
-                     (p1 (cons (xa-air-mk-inst nil "call.rt" (list (list 'imm-sym rnm) (xa-air-vop v)) nil tsrc nil) p0)))
+                     (p1 (cons (xa-air-mki2 nil "call.rt" (list 'imm-sym rnm) (xa-air-vop v) nil tsrc nil) p0)))
                 (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc in0 dm vt nid
                   (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) (xa-air-list-to-vec (reverse p1))
-                          (xa-air-mk-term "jump" (list (xa-air-bref0 ok)) tsrc nil) (xa-air-blk-attrs b))
+                          (xa-air-mkt1 "jump" (xa-air-bref0 ok) tsrc nil) (xa-air-blk-attrs b))
                         acc))))
              ((and (fx= k 5) (equal ekind "type") (fx= (xa-list-len etrap) 1)
                    (not (null (xa-be-wasm-gd-match-chk-sub (get bmap ok) v err uc))))
               (let* ((sm (xa-be-wasm-gd-match-chk-sub (get bmap ok) v err uc))
                      (p0 (xa-be-wasm-gd-keep-tail insts ni bv av cv uc (xa-be-wasm-gd-prefix-rev insts 0 (fx- ni 3) nil)))
-                     (p1 (cons (xa-air-mk-inst nil "call.rt"
-                                 (list (list 'imm-sym "rt_wasm_chk_sub") (xa-air-vop v) (xa-air-iop (car sm))) nil tsrc nil) p0)))
+                     (p1 (cons (xa-air-mki3 nil "call.rt" (list 'imm-sym "rt_wasm_chk_sub") (xa-air-vop v) (xa-air-iop (car sm)) nil tsrc nil) p0)))
                 (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc in0 dm vt nid
                   (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) (xa-air-list-to-vec (reverse p1))
-                          (xa-air-mk-term "jump" (list (xa-air-bref0 (cdr sm))) tsrc nil) (xa-air-blk-attrs b))
+                          (xa-air-mkt1 "jump" (xa-air-bref0 (cdr sm)) tsrc nil) (xa-air-blk-attrs b))
                         acc))))
              ((and (not (null estr)) (not (fx= k 5)))
               (let* ((fr (xa-be-wasm-gd-fresh "__wgd_" vt uc nid)) (mvar (car fr))
                      (p0 (xa-be-wasm-gd-keep-tail insts ni bv av cv uc (xa-be-wasm-gd-prefix-rev insts 0 (fx- ni 3) nil)))
-                     (p1 (cons (xa-air-mk-inst nil "call.rt"
-                                 (list (list 'imm-sym "rt_wasm_chk_tag_msg") (xa-air-vop v) (xa-air-iop k) (xa-air-vop mvar)) nil tsrc nil)
-                           (cons (xa-air-mk-inst (list (list mvar "val")) "h.const" (list (list 'imm-data estr)) nil tsrc nil) p0))))
+                     (p1 (cons (xa-air-mki4 nil "call.rt" (list 'imm-sym "rt_wasm_chk_tag_msg") (xa-air-vop v) (xa-air-iop k) (xa-air-vop mvar) nil tsrc nil)
+                           (cons (xa-air-mki1 (list (list mvar "val")) "h.const" (list 'imm-data estr) nil tsrc nil) p0))))
                 (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc in0 dm
                   (put vt mvar (list mvar "val" nil)) (cdr fr)
                   (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) (xa-air-list-to-vec (reverse p1))
-                          (xa-air-mk-term "jump" (list (xa-air-bref0 ok)) tsrc nil) (xa-air-blk-attrs b))
+                          (xa-air-mkt1 "jump" (xa-air-bref0 ok) tsrc nil) (xa-air-blk-attrs b))
                         acc))))
              (t (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc in0 dm vt nid
                   (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) insts tm (xa-air-blk-attrs b)) acc))))))
@@ -1350,7 +1343,7 @@
                     (p1 (cons (nth 0 mg) p0)))
                (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc in0 dm vt nid
                  (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) (xa-air-list-to-vec (reverse p1))
-                         (xa-air-mk-term "jump" (list (xa-air-bref (nth 1 mg) (list (xa-air-vop (nth 2 mg))))) tsrc nil)
+                         (xa-air-mkt1 "jump" (xa-air-bref (nth 1 mg) (list (xa-air-vop (nth 2 mg)))) tsrc nil)
                          (xa-air-blk-attrs b))
                        acc)))
              (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc in0 dm vt nid
@@ -1598,27 +1591,27 @@
             (let* ((base-args (list (xa-air-vop p0) (nth 2 a1) (xa-air-vop svar) (nth 2 a2)))
                    (tcall
                      (if (fx= ni 3)
-                       (cons (list 'imm-sym "rt_wasm_sget_any") base-args)
+                       (xa-cl2 'imm-sym "rt_wasm_sget_any" base-args)
                        (let* ((i3 (xa-air-v-inst-at insts 3))
                               (a3 (xa-air-inst-args i3))
                               (c3 (if (equal (str (xa-air-inst-op i3)) "call.rt") (xa-air-v-callee-name a3) nil)))
                          (cond
                            ((and (equal c3 "rt_wasm_chk_i64") (fx= (xa-list-len a3) 2)
                                  (eq (xa-air-v-op-tag (nth 1 a3)) 'var) (equal (xa-air-v-op-arg1 (nth 1 a3)) fv))
-                            (cons (list 'imm-sym "rt_wasm_sget_i64") base-args))
+                            (xa-cl2 'imm-sym "rt_wasm_sget_i64" base-args))
                            ((and (equal c3 "rt_wasm_chk_int") (fx= (xa-list-len a3) 2)
                                  (eq (xa-air-v-op-tag (nth 1 a3)) 'var) (equal (xa-air-v-op-arg1 (nth 1 a3)) fv))
-                            (cons (list 'imm-sym "rt_wasm_sget_int") base-args))
+                            (xa-cl2 'imm-sym "rt_wasm_sget_int" base-args))
                            ((and (equal c3 "rt_wasm_chk_tag2") (fx= (xa-list-len a3) 2)
                                  (eq (xa-air-v-op-tag (nth 1 a3)) 'var) (equal (xa-air-v-op-arg1 (nth 1 a3)) fv))
-                            (cons (list 'imm-sym "rt_wasm_sget_tag2") base-args))
+                            (xa-cl2 'imm-sym "rt_wasm_sget_tag2" base-args))
                            ((and (equal c3 "rt_wasm_chk_pair") (fx= (xa-list-len a3) 2)
                                  (eq (xa-air-v-op-tag (nth 1 a3)) 'var) (equal (xa-air-v-op-arg1 (nth 1 a3)) fv))
-                            (cons (list 'imm-sym "rt_wasm_sget_pair") base-args))
+                            (xa-cl2 'imm-sym "rt_wasm_sget_pair" base-args))
                            ((and (equal c3 "rt_wasm_chk_sub") (fx= (xa-list-len a3) 3)
                                  (eq (xa-air-v-op-tag (nth 1 a3)) 'var) (equal (xa-air-v-op-arg1 (nth 1 a3)) fv)
                                  (eq (xa-air-v-op-tag (nth 2 a3)) 'imm-i))
-                            (cons (list 'imm-sym "rt_wasm_sget_sub") (xa-append-fast base-args (list (nth 2 a3)))))
+                            (xa-cl2 'imm-sym "rt_wasm_sget_sub" (xa-append-fast base-args (list (nth 2 a3)))))
                            (t nil))))))
               (if (null tcall)
                 blks

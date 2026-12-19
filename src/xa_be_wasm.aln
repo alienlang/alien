@@ -311,10 +311,10 @@
   (if (fx<= n 0) acc (xa-be-wasm-repeat x (fx- n 1) (cons x acc))))
 
 ;; Push an address placeholder for data label `lbl` + `addend` as an `i64.const` (resolved after data layout).
-(def xa-be-wasm-addr64 (lbl addend acc) (cons (list 'a64 lbl addend) acc))
+(def xa-be-wasm-addr64 (lbl addend acc) (xa-cl3 'a64 lbl addend acc))
 
 ;; Push an address placeholder for data label `lbl` + `addend` as an `i32.const`.
-(def xa-be-wasm-addr32 (lbl addend acc) (cons (list 'a32 lbl addend) acc))
+(def xa-be-wasm-addr32 (lbl addend acc) (xa-cl3 'a32 lbl addend acc))
 
 ;; Expand a reversed body accumulator with address and thunk-slot placeholders into a forward byte list using
 ;; `amap` and `thunks`; `(tbr)` trap branches pass through to the post-pass of xa-obj-wasm-pp-body.
@@ -1941,12 +1941,12 @@
 (def- xa-be-wasm-q-pairs (elems d tasks)
   (if (null elems) tasks
     (xa-be-wasm-q-pairs (cdr elems) d
-      (cons (list 'visit (fx+ d 1) (car elems)) (cons (list 'pair d nil) tasks)))))
+      (xa-cl3 'visit (fx+ d 1) (car elems) (xa-cl3 'pair d nil tasks)))))
 
 ;; Schedule vector elements into consecutive, GC-visible shadow slots.
 (def- xa-be-wasm-q-vector (rev k tasks)
   (if (null rev) tasks
-    (xa-be-wasm-q-vector (cdr rev) (fx- k 1) (cons (list 'visit k (car rev)) tasks))))
+    (xa-be-wasm-q-vector (cdr rev) (fx- k 1) (xa-cl3 'visit k (car rev) tasks))))
 
 ;; Emit an atomic quote value; compound values are handled by the worklist.
 (def- xa-be-wasm-q-atom (qv mc)
@@ -2006,12 +2006,12 @@
                     (xa-be-wasm-q-work (xa-be-wasm-q-vec-fill (reverse (cdr qv)) d (fx- n 1) rest) fx mc a1))))
                ((fx>= (fx+ d n) (get fx "N"))
                 (error "unsupported on wasm32: quoted vector exceeds startup shadow slots"))
-               (t (xa-be-wasm-q-work (xa-be-wasm-q-vector (reverse (cdr qv)) (fx+ d n) (cons (list 'vec d n) rest)) fx mc acc))))))
+               (t (xa-be-wasm-q-work (xa-be-wasm-q-vector (reverse (cdr qv)) (fx+ d n) (xa-cl3 'vec d n rest)) fx mc acc))))))
         ((and (pairp qv) (eq (car qv) '__xa_map_lit))
-         (xa-be-wasm-q-work (cons (list 'visit (fx+ d 1) (cdr qv)) (cons (list 'map d nil) rest)) fx mc acc))
+         (xa-be-wasm-q-work (xa-cl3 'visit (fx+ d 1) (cdr qv) (xa-cl3 'map d nil rest)) fx mc acc))
         ((pairp qv)
          (let ((sp (xa-be-a64-q-list-split qv nil)))
-           (xa-be-wasm-q-work (cons (list 'visit d (cdr sp)) (xa-be-wasm-q-pairs (reverse (car sp)) d rest)) fx mc acc)))
+           (xa-be-wasm-q-work (xa-cl3 'visit d (cdr sp) (xa-be-wasm-q-pairs (reverse (car sp)) d rest)) fx mc acc)))
         (t
          (let ((r (xa-be-wasm-q-atom qv mc)))
            (xa-be-wasm-q-work rest fx (cdr r) (xa-be-wasm-slot-put d (car r) fx acc))))))))
@@ -2402,14 +2402,14 @@
 (def xa-be-wasm-segments-loop (bs pos cur cur-start zrun remaining acc)
   (cond
     ((null bs)
-     (reverse (if (null cur) acc (cons (list cur-start (reverse (xa-be-wasm-drop-n cur zrun))) acc))))
+     (reverse (if (null cur) acc (xa-cl2 cur-start (reverse (xa-be-wasm-drop-n cur zrun)) acc))))
     ((fx= (car bs) 0)
      (cond
        ((null cur)
         (xa-be-wasm-segments-loop (cdr bs) (fx+ pos 1) nil cur-start 0 remaining acc))
        ((and (fx> remaining 1) (fx>= (fx+ zrun 1) 16))
         (xa-be-wasm-segments-loop (cdr bs) (fx+ pos 1) nil 0 0 (fx- remaining 1)
-          (cons (list cur-start (reverse (xa-be-wasm-drop-n cur zrun))) acc)))
+          (xa-cl2 cur-start (reverse (xa-be-wasm-drop-n cur zrun)) acc)))
        (t
         (xa-be-wasm-segments-loop (cdr bs) (fx+ pos 1) (cons 0 cur) cur-start (fx+ zrun 1) remaining acc))))
     (t (if (null cur)
@@ -2516,7 +2516,7 @@
       (if (not (null (get m sym)))
         (xa-be-wasm-ext-imports (cdr exts) idx ents m)
         (xa-be-wasm-ext-imports (cdr exts) (fx+ idx 1)
-          (cons (list "env" sym pvts (if (null rvt) nil (list rvt))) ents)
+          (xa-cl4 "env" sym pvts (if (null rvt) nil (list rvt)) ents)
           (put m sym (list idx pvts rvt signed)))))))
 
 ;; Intern a function type (params . results) returning (typeidx . mc).
@@ -2529,7 +2529,7 @@
         (cons k (->> mc
                   (xa-be-wasm-mput "types" (put (get mc "types") key k))
                   (xa-be-wasm-mput "ntypes" (fx+ k 1))
-                  (xa-be-wasm-mput "typelist" (cons (list pv rv) (get mc "typelist")))))))))
+                  (xa-be-wasm-mput "typelist" (xa-cl2 pv rv (get mc "typelist")))))))))
 
 ;; Build an inverse map `new-idx -> debug-name` for all surviving functions in `remap`.
 (def- xa-be-wasm-name-by-new (names i remap m)
@@ -2557,7 +2557,7 @@
   (cond
     ((null es) (reverse acc))
     ((fx= (nth 1 (car es)) 0)
-     (xa-be-wasm-remap-exports (cdr es) remap (cons (list (nth 0 (car es)) 0 (get remap (nth 2 (car es)))) acc)))
+     (xa-be-wasm-remap-exports (cdr es) remap (xa-cl3 (nth 0 (car es)) 0 (get remap (nth 2 (car es))) acc)))
     (t (xa-be-wasm-remap-exports (cdr es) remap (cons (car es) acc)))))
 
 ;; Renumber a list of function indices through remap.
@@ -2578,7 +2578,7 @@
     (let* ((nm (car ord))
            (locals (if (xa-be-wasm-variadic-p nm mc) (xa-be-wasm-gen-locals) nil)))
       (xa-be-wasm-thunk-recs (cdr ord) mc
-        (cons (list (cat "__thunk_" nm) (list 126 127 127) (list 126) locals (xa-be-wasm-thunk-body nm mc)) acc)))))
+        (xa-cl5 (cat "__thunk_" nm) (list 126 127 127) (list 126) locals (xa-be-wasm-thunk-body nm mc) acc)))))
 
 ;; Stub records from stub specs (dead stubs with unrooted deps use a placeholder; `xa-be-wasm-verify-live-stubs` fails closed if reachable).
 (def- xa-be-wasm-stub-recs (specs mc acc)
@@ -2589,11 +2589,11 @@
            (b (if (null (xa-be-wasm-stub-missing-dep nm mc))
                 (xa-be-wasm-stub-body nm mc)
                 (list nil (xa-obj-wasm-unreachable nil)))))
-      (xa-be-wasm-stub-recs (cdr specs) mc (cons (list nm (nth 3 s) (nth 4 s) (nth 0 b) (nth 1 b)) acc)))))
+      (xa-be-wasm-stub-recs (cdr specs) mc (xa-cl5 nm (nth 3 s) (nth 4 s) (nth 0 b) (nth 1 b) acc)))))
 
 ;; Export entries for generated helper and entry records.
 (def- xa-be-wasm-exports-for (names idx acc)
-  (if (null names) (reverse acc) (xa-be-wasm-exports-for (cdr names) (fx+ idx 1) (cons (list (car names) 0 idx) acc))))
+  (if (null names) (reverse acc) (xa-be-wasm-exports-for (cdr names) (fx+ idx 1) (xa-cl3 (car names) 0 idx acc))))
 
 ;; Entry function choice (xa-cli-main, else main) among compiled user functions.
 (def- xa-be-wasm-entry-name (mc)
@@ -2607,11 +2607,11 @@
   (let ((base (list (list "xa_init_program" nil nil) (list "__wasm_rt_init" nil nil)))
         (especs (xa-be-wasm-exp-specs exps nil)))
     (xa-append-fast base
-      (if lib-p especs (cons (list "__wasm_main" nil nil) especs)))))
+      (if lib-p especs (xa-cl3 "__wasm_main" nil nil especs)))))
 
 ;; Specs of export-c wrappers.
 (def- xa-be-wasm-exp-specs (exps acc)
-  (if (null exps) (reverse acc) (xa-be-wasm-exp-specs (cdr exps) (cons (list (cat "__wasm_exp_" (xa-ffi-exp-c-sym (car exps))) nil nil) acc))))
+  (if (null exps) (reverse acc) (xa-be-wasm-exp-specs (cdr exps) (xa-cl3 (cat "__wasm_exp_" (xa-ffi-exp-c-sym (car exps))) nil nil acc))))
 
 ;; Generate export-c wrapper records.
 (def- xa-be-wasm-gen-exports (exps mc acc)
@@ -2781,7 +2781,7 @@
                 (xa-be-wasm-mput "cmod" cmod1) (xa-be-wasm-mput "fns" (map)) (xa-be-wasm-mput "thunks" (map)) (xa-be-wasm-mput "thunk-ord" nil) (xa-be-wasm-mput "nthunk" 0)
                 (xa-be-wasm-mput "raw-lbls" (map)) (xa-be-wasm-mput "f64-lbls" (map)) (xa-be-wasm-mput "caps" caps) (xa-be-wasm-mput "dm" data-map)
                 (xa-be-wasm-mput "wasi" wasi) (xa-be-wasm-mput "lib-p" lib-p) (xa-be-wasm-mput "imports" (nth 1 ei))
-                (xa-be-wasm-mput "types" (put (put (map) (format-sexp (cons (list 126 127 127) (list 126))) 0)
+                (xa-be-wasm-mput "types" (put (put (map) (format-sexp (xa-cl3 126 127 127 (list 126))) 0)
                                (format-sexp (cons nil nil)) 1))
                 (xa-be-wasm-mput "ntypes" 2)
                 (xa-be-wasm-mput "typelist" (list (list nil nil) (list (list 126 127 127) (list 126))))
@@ -2844,8 +2844,7 @@
                            (xa-append-fast (list (car gi) rti)
                              (xa-append-fast gens helpers)))))))
          (gen-names (xa-air-opt-loop-ck-bids (xa-append-fast gens helpers) nil))
-         (exports0 (cons (list "memory" 2 0)
-                         (xa-be-wasm-exports-for gen-names (fx+ gen-base 2) nil)))
+         (exports0 (xa-cl3 "memory" 2 0 (xa-be-wasm-exports-for gen-names (fx+ gen-base 2) nil)))
          (exp-fidxs (xa-be-wasm-export-fidxs exports0 nil))
          (root-fidxs (if shake-p exp-fidxs
                        (xa-append-fast exp-fidxs (xa-be-wasm-iota-from (cdr r0) (fx- (cdr r1) (cdr r0)) nil))))
@@ -2880,7 +2879,7 @@
     (cons (reverse acc) mc)
     (let* ((i (car imps))
            (tr (xa-be-wasm-type-idx (nth 2 i) (nth 3 i) mc)))
-      (xa-be-wasm-import-types (cdr imps) (cdr tr) (cons (list (nth 0 i) (nth 1 i) (car tr)) acc)))))
+      (xa-be-wasm-import-types (cdr imps) (cdr tr) (xa-cl3 (nth 0 i) (nth 1 i) (car tr) acc)))))
 
 ;; Debug names for imported functions.
 (def- xa-be-wasm-import-names (imps acc)

@@ -1511,7 +1511,7 @@
                     (kmin (+ (if (null sp) (xa-air-v-op-arg1 off) (car sp)) (if (null ap) 0 (cdr ap))))
                     (slen (if (null sp) (xa-be-wasm-mem-width mty) (cdr sp))))
                (if (and (not (null bsym)) (>= kmin -1073741824) (<= (+ kmin slen) 1073741824) (> slen 0) (<= slen 4096))
-                 (let ((hs2 (cons (list bsym kmin slen) hs)) (sk2 (put skip key t)))
+                 (let ((hs2 (xa-cl3 bsym kmin slen hs)) (sk2 (put skip key t)))
                    (if is-ld (xa-be-wasm-invh-scan insts (fx+ ii 1) n bi lh le allow-st def-blk inv-map aff sk2 spans valtbl hs2)
                      (list nil hs2 sk2)))
                  (list nil hs skip))))))
@@ -1540,7 +1540,7 @@
                                (wop (if (null ci) -1 (xa-be-wasm-invh-cmp-op (str (xa-air-inst-op ci)) et)))
                                (c0 (if (fx< wop 0) nil (xa-be-wasm-invh-copnd (nth 0 (xa-air-inst-args ci)) lh le def-blk hpm aff valtbl)))
                                (c1 (if (null c0) nil (xa-be-wasm-invh-copnd (nth 1 (xa-air-inst-args ci)) lh le def-blk hpm aff valtbl))))
-                          (if (not (null c1)) (cons (list wop c0 c1) (if et t1 t0)) nil))
+                          (if (not (null c1)) (xa-cl3 wop c0 c1 (if et t1 t0)) nil))
                         nil))
                (br (if (null cs-bi) (cons nil (nth 2 hr))
                      (xa-be-wasm-invh-body blks (cdr cs-bi) lh le bidx def-blk inv-map aff (nth 2 hr) spans valtbl nil)))
@@ -1671,7 +1671,7 @@
       (let* ((k2 (+ k (* (cdr ap) sk))) (rsym (if (and (>= k2 0) (<= k2 4096)) (xa-be-wasm-lh-i64-sym (car ap) (get fx "valtbl")) nil)))
         (if (and (not (null rsym)) (null (xa-be-wasm-tree-of rsym fx))
                  (or (not (null (get (get fx "loc") rsym))) (not (null (xa-be-wasm-slot-of rsym fx)))))
-          (cons (list 'var rsym) k2) (cons idx k))))))
+          (xa-cl2 'var rsym k2) (cons idx k))))))
 
 ;; Memarg offset paired with `xa-be-wasm-unchecked-addr` / `xa-be-wasm-unchecked-addrx`.
 (def- xa-be-wasm-unchecked-moff (k) (if (and (>= k 0) (<= k 4096)) k 0))
@@ -1958,7 +1958,7 @@
   (if (null rev-elems)
     rest
     (xa-be-wasm-q-vec-fill (cdr rev-elems) d (fx- i 1)
-      (cons (list 'visit (fx+ d 1) (car rev-elems)) (cons (list 'vset d i) rest)))))
+      (xa-cl3 'visit (fx+ d 1) (car rev-elems) (xa-cl3 'vset d i rest)))))
 
 ;; Fail closed at compile time if `nslots` startup shadow slots exceed usable Wasm32 shadow-stack capacity.
 (def xa-be-wasm-q-check-cap (nslots mc)
@@ -2117,7 +2117,7 @@
   (if (null ws)
     acc
     (let ((w (car ws)))
-      (xa-be-wasm-qs-wide-items (cdr ws) (cons (list 48 (xa-qs-word-bytes (cdr w))) (cons (list 0 (car w)) acc))))))
+      (xa-be-wasm-qs-wide-items (cdr ws) (xa-cl2 48 (xa-qs-word-bytes (cdr w)) (xa-cl2 0 (car w) acc))))))
 
 ;; Prepend static boxed f64 `(4312, bits)` records onto reversed data accumulator `acc`.
 (def- xa-be-wasm-qs-f64-items (fs acc)
@@ -2125,7 +2125,7 @@
     acc
     (let ((f (car fs)))
       (xa-be-wasm-qs-f64-items (cdr fs)
-        (cons (list 46 (cdr f)) (cons (list 46 4312) (cons (list 0 (car f)) (cons (list 50) acc))))))))
+        (xa-cl2 46 (cdr f) (xa-cl2 46 4312 (xa-cl2 0 (car f) (cons (list 50) acc))))))))
 
 ;; Prepend `(root-byte-off+1, &xq_<qid>)` quad pairs onto reversed data accumulator `acc`.
 (def xa-be-wasm-qs-root-items (roots mod acc)
@@ -2133,7 +2133,7 @@
     acc
     (let ((r (car roots)))
       (xa-be-wasm-qs-root-items (cdr roots) mod
-        (cons (list 47 (xa-obj-sym "xq_" (car r) mod)) (cons (list 46 (fx+ (fx* (cdr r) 24) 1)) acc))))))
+        (xa-cl2 47 (xa-obj-sym "xq_" (car r) mod) (xa-cl2 46 (fx+ (fx* (cdr r) 24) 1) acc))))))
 
 ;; Build Wasm32 static-quote DAG plan for live quotes `lquos`.
 ;; Returns `(list equos qs-bss-rev qs-data-rev ncells nroots mc2)` (`ncells = 0` when no quotes qualify).
@@ -2157,12 +2157,12 @@
                       (xa-be-wasm-qs-wide-items (reverse (at st 5)))
                       (xa-be-wasm-qs-f64-items (reverse (at st 8)))
                       (cons (list 50))
-                      (cons (list 0 "xa_qs_src"))
+                      (xa-cl2 0 "xa_qs_src")
                       (xa-qs-src-items (reverse (at st 2)))
-                      (cons (list 0 "xa_qs_roots"))
+                      (xa-cl2 0 "xa_qs_roots")
                       (xa-be-wasm-qs-root-items roots mod)
-                      (cons (list 0 "xqp_all"))
-                      (cons (list 48 packed))
+                      (xa-cl2 0 "xqp_all")
+                      (xa-cl2 48 packed)
                       (cons (list 50)))))
         (list equos qbss qdata ncells nroots (put mc "cmod" mod))))))
 
@@ -2855,7 +2855,7 @@
     ((and (pairp live-pairs) (fx= (car (car live-pairs)) pos))
      (xa-be-wasm-finish-assemble (fx+ pos 1) total (cdr live-pairs) (cons (cdr (car live-pairs)) acc)))
     (t
-     (xa-be-wasm-finish-assemble (fx+ pos 1) total live-pairs (cons (list 0 nil nil nil nil) acc)))))
+     (xa-be-wasm-finish-assemble (fx+ pos 1) total live-pairs (xa-cl5 0 nil nil nil nil acc)))))
 
 ;; Finish live Wasm records in parallel LPT waves (or sequentially when small / `ALIEN_PAR_WORKERS=1`).
 (def xa-be-wasm-finish-funcs-live-par (recs idx thunk-base live-seen amap mc)

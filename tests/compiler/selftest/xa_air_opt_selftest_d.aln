@@ -2094,6 +2094,17 @@
       ((eq f1 f0) 'same)
       (t 'rw))))
 
+;; Tail-recursive block loop backing `xa-air-opt-st-d-blk-named-like`.
+(def- xa-air-opt-st-d-blk-like-loop (blocks i n part)
+  (cond
+    ((fx>= i n) nil)
+    ((fx>= (string-find (str (xa-air-blk-name (vec-ref blocks i))) part 0) 0) (vec-ref blocks i))
+    (t (xa-air-opt-st-d-blk-like-loop blocks (fx+ i 1) n part))))
+
+;; First block of `fn` whose name contains `part`, or nil (local copy so shard D runs standalone without shard A).
+(def- xa-air-opt-st-d-blk-named-like (fn part)
+  (xa-air-opt-st-d-blk-like-loop (xa-air-fn-blocks fn) 0 (vec-len (xa-air-fn-blocks fn)) part))
+
 ;; Run `xa-air-opt-r2-simd-bytescan-fns` on a split-arm `fold-m` shape with custom `entry` terminator, `mblk` heavy
 ;; target, and `heavy` block; verifies input and output and returns `'folded`, `'kept`, or nil.
 (def- xa-air-opt-cg-foldm-run ((eterm str) (hcall str) (hblk str))
@@ -2119,8 +2130,8 @@
          (f0 (if (and (not (null vr0)) (not (null (car vr0)))) (car (xa-air-mod-funcs m0)) nil))
          (f1 (if (null f0) nil (car (xa-air-opt-r2-simd-bytescan-fns (list f0) nil))))
          (vr1 (if (null f1) nil (xa-air-verify-mod (xa-air-mk-mod "cg_r2bs_foldm" nil (list f1) nil))))
-         (mb (if (null f1) nil (xa-air-opt-st-blk-named-like f1 "mblk")))
-         (cb (if (null f1) nil (xa-air-opt-st-blk-named-like f1 "chk"))))
+         (mb (if (null f1) nil (xa-air-opt-st-d-blk-named-like f1 "mblk")))
+         (cb (if (null f1) nil (xa-air-opt-st-d-blk-named-like f1 "chk"))))
     (cond
       ((or (null f1) (eq f1 f0) (null vr1) (null (car vr1)) (null cb)) nil)
       ((and (null mb) (equal (str (xa-air-v-op-arg1 (nth 1 (xa-air-term-args (xa-air-blk-term cb))))) "heavy")) 'folded)

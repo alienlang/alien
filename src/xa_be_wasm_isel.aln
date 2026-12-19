@@ -545,7 +545,7 @@
 (def- xa-be-wasm-native-pops (vts ds acc)
   (if (null vts) (cons acc ds)
     (xa-be-wasm-native-pops (cdr vts) (if (null ds) nil (cdr ds))
-      (cons (list (car vts) (if (null ds) nil (xa-air-v-dst-name (car ds)))) acc))))
+      (xa-cl2 (car vts) (if (null ds) nil (xa-air-v-dst-name (car ds))) acc))))
 ;; Consume native results before any safepoint, rooting tagged results exactly as for single-result calls.
 (def- xa-be-wasm-native-recv (pops fx acc)
   (if (null pops) acc
@@ -890,7 +890,7 @@
              (tb (get fx "tb"))
              (a1 (->> acc
                    (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx)
-                   (cons (list 'tslot tfnm))
+                   (xa-cl2 'tslot tfnm)
                    (xa-obj-wasm-i64-const arity)
                    (xa-obj-wasm-i64-const nenv)
                    (xa-obj-wasm-i64-const 7)
@@ -1299,7 +1299,7 @@
 (def xa-be-wasm-take-pad (xs n acc)
   (cond
     ((fx<= n 0) (reverse acc))
-    ((null xs) (xa-be-wasm-take-pad nil (fx- n 1) (cons (list 'imm-i 0) acc)))
+    ((null xs) (xa-be-wasm-take-pad nil (fx- n 1) (xa-cl2 'imm-i 0 acc)))
     (t (xa-be-wasm-take-pad (cdr xs) (fx- n 1) (cons (car xs) acc)))))
 ;; Store nil into every shadow slot not holding a value live across safepoint (bi, ii) (arena-exit scrub).
 (def- xa-be-wasm-scrub (live fx acc)
@@ -1497,7 +1497,7 @@
          (fnm (xa-be-wasm-code-lbl-name lbl mc)))
     (if (null fnm)
       (cons (xa-be-wasm-set dn 126 fx (xa-be-wasm-addr64 lbl 0 acc)) mc)
-      (cons (xa-be-wasm-set dn 126 fx (cons (list 'tslot fnm) acc)) mc))))
+      (cons (xa-be-wasm-set dn 126 fx (xa-cl2 'tslot fnm acc)) mc))))
 ;; Lower a call to the named intrinsic with no operands, storing an i64 result into the first destination.
 (def- xa-be-wasm-emit-nullary-call (ins nm pre fx mc acc)
   (let ((a1 (xa-obj-wasm-call (nth 0 (xa-be-wasm-fn-info nm mc)) (xa-be-wasm-acc-append pre acc)))
@@ -2298,7 +2298,7 @@
                   (let ((sw (xa-be-wasm-pcp-swap-op (car (car nx3)))))
                     (if (fx< sw 0)
                       nil
-                      (let* ((a0 (if (and (fx>= x np) (equal (get gcnt x) 1)) acc (cons (list 'loc 34 x) acc)))
+                      (let* ((a0 (if (and (fx>= x np) (equal (get gcnt x) 1)) acc (xa-cl3 'loc 34 x acc)))
                              (a1 (xa-obj-wasm-bs (reverse (cdr nx1)) a0))
                              (a2 (xa-obj-wasm-bs (reverse (cdr p)) a1))
                              (a3 (xa-obj-wasm-bs (reverse (cdr nx2)) a2))
@@ -2322,9 +2322,9 @@
               (let* ((b (nth 2 (car (car nx3))))
                      (a1 (xa-obj-wasm-bs (reverse (cdr cp1)) acc))
                      (a2 (xa-obj-wasm-bs (reverse (cdr nx1)) a1))
-                     (a3 (xa-obj-wasm-bs (reverse (cdr nx2)) (cons (list 'loc 34 a) a2)))
+                     (a3 (xa-obj-wasm-bs (reverse (cdr nx2)) (xa-cl3 'loc 34 a a2)))
                      (a4 (xa-obj-wasm-bs (reverse (cdr nx3)) a3)))
-                (cons (cdr (car nx3)) (cons (list 'loc 33 b) a4)))
+                (cons (cdr (car nx3)) (xa-cl3 'loc 33 b a4)))
               nil)))))))
 ;; Match `(loc 34 A); (loc 33 B); (loc 32 A|B)` -> `(loc 34 B); (loc 34 A)` or `(loc 34 A); (loc 34 B)`.
 (def- xa-be-wasm-pcp-tee-set-get (a rest acc)
@@ -2340,12 +2340,12 @@
           (let ((c (nth 2 (car (car nx2)))))
             (cond
               ((and (fx= c a) (not (fx= a b)))
-               (let* ((a1 (xa-obj-wasm-bs (reverse (cdr nx1)) (cons (list 'loc 34 b) acc)))
-                      (a2 (xa-obj-wasm-bs (reverse (cdr nx2)) (cons (list 'loc 34 a) a1))))
+               (let* ((a1 (xa-obj-wasm-bs (reverse (cdr nx1)) (xa-cl3 'loc 34 b acc)))
+                      (a2 (xa-obj-wasm-bs (reverse (cdr nx2)) (xa-cl3 'loc 34 a a1))))
                  (cons (cdr (car nx2)) a2)))
               ((fx= c b)
-               (let* ((a1 (xa-obj-wasm-bs (reverse (cdr nx1)) (cons (list 'loc 34 a) acc)))
-                      (a2 (xa-obj-wasm-bs (reverse (cdr nx2)) (cons (list 'loc 34 b) a1))))
+               (let* ((a1 (xa-obj-wasm-bs (reverse (cdr nx1)) (xa-cl3 'loc 34 a acc)))
+                      (a2 (xa-obj-wasm-bs (reverse (cdr nx2)) (xa-cl3 'loc 34 b a1))))
                  (cons (cdr (car nx2)) a2)))
               (t nil))))))))
 ;; Match `(loc 32 S); (loc 33 A); (loc 32 S); (loc 33 B)` (`A != S`) -> `(loc 32 S); (loc 34 A); (loc 33 B)`.
@@ -2363,10 +2363,10 @@
             (if (and (not (null nx3)) (pairp (car (car nx3))) (eq (car (car (car nx3))) 'loc)
                      (fx= (nth 1 (car (car nx3))) 33))
               (let* ((b (nth 2 (car (car nx3))))
-                     (a1 (xa-obj-wasm-bs (reverse (cdr nx1)) (cons (list 'loc 32 s) acc)))
-                     (a2 (xa-obj-wasm-bs (reverse (cdr nx2)) (cons (list 'loc 34 a) a1)))
+                     (a1 (xa-obj-wasm-bs (reverse (cdr nx1)) (xa-cl3 'loc 32 s acc)))
+                     (a2 (xa-obj-wasm-bs (reverse (cdr nx2)) (xa-cl3 'loc 34 a a1)))
                      (a3 (xa-obj-wasm-bs (reverse (cdr nx3)) a2)))
-                (cons (cdr (car nx3)) (cons (list 'loc 33 b) a3)))
+                (cons (cdr (car nx3)) (xa-cl3 'loc 33 b a3)))
               nil)))))))
 ;; Match surviving `i64.const 0; i64.ne` (`66 0 82`) -> `i64.eqz; i32.eqz` (or `i64.eqz` when followed by `i32.eqz`).
 (def- xa-be-wasm-pcp-i64ne0 (rest acc)

@@ -2151,7 +2151,7 @@
       (if (and (pairp hit) (eq (car hit) t))
         (let* ((k (cdr hit)) (cn (cat "ptwc_k" (str idx)))
                (f1 (cons (list "range" k k) (xa-air-opt-facts-add pf "fix")))
-               (ins (xa-air-mk-inst (list (list cn "val")) "h.const" (list (list 'imm-i k)) f1 nil nil)))
+               (ins (xa-air-mki1 (list (list cn "val")) "h.const" (list 'imm-i k) f1 nil nil)))
           (xa-air-pwf-ptw-cpre-build (cdr ps) (fx+ idx 1) orig cam
             (cons (list nn pt f1) pacc) (cons ins iacc) (cons (list 'var cn) vacc) t))
         (xa-air-pwf-ptw-cpre-build (cdr ps) (fx+ idx 1) orig cam
@@ -2256,7 +2256,7 @@
               (if (not (nth 3 cp))
                 (xa-air-pwf-ptw-apply-cargs (cdr fns) esc cam wtbl (cons fn acc))
                 (let* ((pre (xa-air-mk-blk 0 "ptwc_pre0" (nth 0 cp) (xa-air-list-to-vec (nth 1 cp))
-                              (xa-air-mk-term "jump" (list (list 'blk-ref b0n (nth 2 cp))) nil nil) nil))
+                              (xa-air-mkt1 "jump" (list 'blk-ref b0n (nth 2 cp)) nil nil) nil))
                        (nblks (xa-air-list-to-vec (cons pre (xa-air-pwf-ptw-shift1 blks 0 nb nil))))
                        (fn1 (xa-air-mk-fn nm (nth 0 cp) (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn)
                               nblks (map) nil (map) (xa-air-fn-attrs fn))))
@@ -2482,8 +2482,7 @@
                 (xa-air-opt-l-cks-rw-insts insts (fx+ i 1) n bnds am a2m (put base-m rt (cons dn k))
                   (if chg (cons ins acc) acc) chg)
                 (let* ((diff (- k (cdr prev)))
-                       (nins (xa-air-mk-inst ds "l.add" (list (list 'var (car prev)) (list 'imm-i diff))
-                               (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
+                       (nins (xa-air-mki2 ds "l.add" (list 'var (car prev)) (list 'imm-i diff) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
                   (xa-air-opt-l-cks-rw-insts insts (fx+ i 1) n bnds am a2m base-m
                     (cons nins (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))) t))))))))))
 ;; Partition `cblks` putting block named `fh` first so `xa-air-opt-blks-pri` roots dominators at `fh` (block 0).

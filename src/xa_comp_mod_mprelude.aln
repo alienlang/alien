@@ -1890,10 +1890,6 @@
                 (v (cdr (cdr (cdr mod)))))
             (xa-cmod-with-v mod (put v 1 kept))))))))
 
-;; Backwards-compatible wrapper for `xa-air-shake-all-std-u` when no pre-expansion module provenance is supplied.
-(def- xa-air-shake-all-std (mod)
-  (xa-air-shake-all-std-u mod nil))
-
 ;; Root user exports and implicit trait dispatch, but not compiler-injected stdlib helpers merely because
 ;; their definitions are public. A user override of a public stdlib name remains a normal export.
 (def- xa-air-shake-pub-roots (names locals st acc)

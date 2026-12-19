@@ -53,13 +53,13 @@
 (def- xa-be-a64-emit-f64-bits-fpr (bits freg tmp st)
   (let ((imm8 (xa-be-a64-fmov-imm8 bits)))
     (cond
-      ((equal bits 0) (xa-be-a64-emit (list 'v-movi0 freg) st))
-      ((fx>= imm8 0) (xa-be-a64-emit (list 'fmov-di freg imm8) st))
+      ((equal bits 0) (xa-be-a64-e2 'v-movi0 freg st))
+      ((fx>= imm8 0) (xa-be-a64-e3 'fmov-di freg imm8 st))
       ((fx>= (xa-list-len (xa-be-a64-emit-imm64-onto tmp bits nil)) 3)
        (let ((hit (xa-be-a64-find-f64-pool-lbl (xa-cmod-xcmdata (nth 2 st)) bits 512)))
          (if (not (null hit))
            (->> st
-             (xa-be-a64-emit (list 'adr-lbl tmp hit))
+             (xa-be-a64-e3 'adr-lbl tmp hit)
              (xa-be-a64-emit-load-off 'd freg tmp 0 17))
            (let* ((lp (xa-be-a64-new-data-lbl "xba_dfk_" st))
                   (lbl (car lp))
@@ -69,12 +69,12 @@
                          (xa-cmod-emit-data (list 0 lbl))
                          (xa-cmod-emit-data (list 46 bits)))))
              (->> (list (nth 0 st1) (nth 1 st1) cm1)
-               (xa-be-a64-emit (list 'adr-lbl tmp lbl))
+               (xa-be-a64-e3 'adr-lbl tmp lbl)
                (xa-be-a64-emit-load-off 'd freg tmp 0 17))))))
       (t
        (->> st
          (xa-be-a64-emit-imm64 tmp bits)
-         (xa-be-a64-emit (list 'fmov-dx freg tmp)))))))
+         (xa-be-a64-e3 'fmov-dx freg tmp))))))
 ;; Load a constant AIR operand into FPR `freg`: `imm-f` payloads use `xa-be-a64-emit-f64-bits-fpr`, every other constant
 ;; keeps the GPR staging through `tmp` + `fmov`.
 (def xa-be-a64-load-const-fpr (op freg tmp data-map st)
@@ -82,7 +82,7 @@
     (xa-be-a64-emit-f64-bits-fpr (xa-be-a64-imm-f-bits (xa-air-v-op-arg1 op)) freg tmp st)
     (->> st
       (xa-be-a64-load-const-reg op tmp nil data-map)
-      (xa-be-a64-emit (list 'fmov-dx freg tmp)))))
+      (xa-be-a64-e3 'fmov-dx freg tmp))))
 ;; True when `l.bitcast` of constant `op` into f64 location `xloc` can use the FPR constant forms: the destination is an
 ;; FPR and the operand is raw integer bits (`imm-i`) or an `imm-f` literal.
 (def xa-be-a64-f64-imm-to-fpr-p (xloc op)
@@ -378,7 +378,7 @@
               (xa-be-a64-peep-flags-dead-both-p tail (nth 2 ins2) flag-m)
               (fx= d 16) x16-ok-p
               (xa-be-a64-peep-gpr-dead-in-p tail 16 8))
-         (cons (list (if (equal (nth 1 ins2) "ne") 'tbnz 'tbz) rn bit (nth 2 ins2)) tail))
+         (xa-cl4 (if (equal (nth 1 ins2) "ne") 'tbnz 'tbz) rn bit (nth 2 ins2) tail))
         ((and (eq op2 'cset) (equal (nth 2 ins2) "ne") (fx< (nth 1 ins2) 31)
               (or (equal (nth 1 ins2) d) (xa-be-a64-peep-gpr-dead-in-p tail d 8))
               (xa-be-a64-peep-flags-dead-next-p tail flag-m 16))
@@ -435,7 +435,7 @@
                  (numberp (nth 3 i2)) (fx= (fxand (nth 3 i2) 7) 0)
                  (equal i3 (list 'sbfm d d 3 63)))
           (let ((k (fxshr (nth 3 i2) 3)) (tail (cdr (cdr (cdr rest)))))
-            (if (fx= k 0) (cons ins tail) (cons ins (cons (list (car i2) d d k) tail))))
+            (if (fx= k 0) (cons ins tail) (cons ins (xa-cl4 (car i2) d d k tail))))
           nil)))))
 ;; Demote `(ldrsw-x|ldursw-x|ldrsw-rx d ...)` before `(rev32 d d)` to `ldr-w|ldur-w|ldr-rw` (rev32 overwrites hi32).
 (def- xa-be-a64-peep-demote-ldrsw-rev32 (ins ins1)
@@ -450,10 +450,10 @@
     (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((and (or (eq op 'str-x) (eq op 'stur-x)) (equal (nth 1 ins) 16) (not (equal (nth 2 ins) 16)))
-         (xa-be-a64-peep-xzr-stores (cdr xs) (fx- rem 1) (cons (list op 31 (nth 2 ins) (nth 3 ins)) acc)))
+         (xa-be-a64-peep-xzr-stores (cdr xs) (fx- rem 1) (xa-cl4 op 31 (nth 2 ins) (nth 3 ins) acc)))
         ((and (eq op 'stp-off) (not (equal (nth 3 ins) 16)) (or (equal (nth 1 ins) 16) (equal (nth 2 ins) 16)))
          (xa-be-a64-peep-xzr-stores (cdr xs) (fx- rem 1)
-           (cons (list 'stp-off (if (equal (nth 1 ins) 16) 31 (nth 1 ins)) (if (equal (nth 2 ins) 16) 31 (nth 2 ins)) (nth 3 ins) (nth 4 ins)) acc)))
+           (xa-cl5 'stp-off (if (equal (nth 1 ins) 16) 31 (nth 1 ins)) (if (equal (nth 2 ins) 16) 31 (nth 2 ins)) (nth 3 ins) (nth 4 ins) acc)))
         (t (if (and (pairp acc) (xa-be-a64-peep-gpr-dead-in-p xs 16 8)) (cons (reverse acc) xs) nil))))))
 ;; Fold `(movz|movn|orr-bm r ...); (cmp-r d r | r d); (bcond cc L); (<same imm into d>); (lbl L)` into branchless `csel`.
 (def xa-be-a64-peep-fold-imm-clamp (ins rest)
@@ -467,7 +467,7 @@
                  (numberp d) (fx>= d 0) (fx< d 29) (not (fx= d r))
                  (or (and (equal (nth 1 i1) d) (equal (nth 2 i1) r)) (and (equal (nth 1 i1) r) (equal (nth 2 i1) d)))
                  (xa-be-a64-peep-leading-lbl-p tail (nth 2 i2)))
-          (cons ins (cons i1 (cons (list 'csel d d r (nth 1 i2)) tail))) nil)))))
+          (cons ins (cons i1 (xa-cl5 'csel d d r (nth 1 i2) tail))) nil)))))
 ;; Forward post-RA rewrite loop over final IR: unref-label drop, copy-redundant/self/dead/folded moves, 1-step retarget,
 ;; frame reload forwarding, branch inversion, `cbz`/`cbnz`/`tbz`/`tbnz`, range/swidth/select/adds/mul-add/shift-ALU.
 (def- xa-be-a64-peep-post-loop-ex (xs ref-m flag-m back-m x16-ok-p copy-m acc chg)
@@ -566,27 +566,27 @@
                    (xa-be-a64-peep-flags-dead-next-p (cdr rest) flag-m 16))
               (xa-be-a64-peep-post-loop-ex (cdr rest) ref-m flag-m back-m x16-ok-p
                 (xa-be-a64-peep-post-cp-step (list 'ubfm (nth 1 ins1) (nth 1 ins) 63 63) copy-m)
-                (cons (list 'ubfm (nth 1 ins1) (nth 1 ins) 63 63) acc) t))
+                (xa-cl5 'ubfm (nth 1 ins1) (nth 1 ins) 63 63 acc) t))
              (t (xa-be-a64-peep-post-loop-ex rest ref-m flag-m back-m x16-ok-p copy-m (cons ins acc) chg)))))
         ((and (eq op 'csel) (equal (nth 2 ins) (nth 3 ins)) (fx< (nth 1 ins) 29))
          (let ((d (nth 1 ins)) (s (nth 2 ins)))
            (xa-be-a64-peep-post-loop-ex
-             (cond ((fx= s 31) (cons (list 'movz d 0 0) rest)) ((fx= d s) rest) (t (cons (list 'mov-rr d s) rest)))
+             (cond ((fx= s 31) (xa-cl4 'movz d 0 0 rest)) ((fx= d s) rest) (t (xa-cl3 'mov-rr d s rest)))
              ref-m flag-m back-m x16-ok-p copy-m acc t)))
         ((and (or (eq op 'orr-r) (eq op 'and-r) (eq op 'eor-r) (eq op 'sub-r))
               (equal (nth 2 ins) (nth 3 ins)) (fx< (nth 1 ins) 29) (fx< (nth 2 ins) 31))
          (let ((d (nth 1 ins)) (s (nth 2 ins)))
            (xa-be-a64-peep-post-loop-ex
-             (cond ((or (eq op 'eor-r) (eq op 'sub-r)) (cons (list 'movz d 0 0) rest))
+             (cond ((or (eq op 'eor-r) (eq op 'sub-r)) (xa-cl4 'movz d 0 0 rest))
                    ((fx= d s) rest)
-                   (t (cons (list 'mov-rr d s) rest)))
+                   (t (xa-cl3 'mov-rr d s rest)))
              ref-m flag-m back-m x16-ok-p copy-m acc t)))
         ((and (eq op 'tst-bm) (equal (nth 3 ins) 0) (fx< (nth 1 ins) 31) (not (null flag-m)))
          (let ((bit (fxand (fx- 64 (nth 2 ins)) 63)))
            (cond
              ((and (eq (car ins1) 'bcond) (or (equal (nth 1 ins1) "eq") (equal (nth 1 ins1) "e") (equal (nth 1 ins1) "ne"))
                    (xa-be-a64-peep-flags-dead-both-p (cdr rest) (nth 2 ins1) flag-m))
-              (xa-be-a64-peep-post-loop-ex (cons (list (if (equal (nth 1 ins1) "ne") 'tbnz 'tbz) (nth 1 ins) bit (nth 2 ins1)) (cdr rest))
+              (xa-be-a64-peep-post-loop-ex (xa-cl4 (if (equal (nth 1 ins1) "ne") 'tbnz 'tbz) (nth 1 ins) bit (nth 2 ins1) (cdr rest))
                 ref-m flag-m back-m x16-ok-p copy-m acc t))
              ((and (eq (car ins1) 'cset) (equal (nth 2 ins1) "ne") (fx< (nth 1 ins1) 31)
                    (xa-be-a64-peep-flags-dead-next-p (cdr rest) flag-m 16))
@@ -904,7 +904,7 @@
         (list km (reverse ins-acc) id)
         (let* ((fr (xa-air-opt-fresh-var "_a64k_" id valtbl))
                (vn (car fr))
-               (mi (xa-air-mk-inst (list (list vn "i64")) "l.add" (list (list 'imm-i bk) (list 'imm-i 0)) nil nil nil)))
+               (mi (xa-air-mki2 (list (list vn "i64")) "l.add" (list 'imm-i bk) (list 'imm-i 0) nil nil nil)))
           (xa-be-a64-hc-pick-n ks cnt-m valtbl (fx- rem 1) (cdr fr) (put km bk vn) (cons mi ins-acc)))))))
 (def- xa-be-a64-hc-rw-insts ((insts vec) (i i64) (n i64) valtbl km acc chg)
   (if (fx>= i n)
@@ -2077,9 +2077,9 @@
 ;; Maximal runs `(owner start end)` of equal owner keys `kv` over the owner vector ov[j, n) from the run opened at `s`.
 (def- xa-be-a64-ev-runs (ov kv j n s acc)
   (cond
-    ((fx>= j n) (reverse (if (fx< s n) (cons (list (at ov s) s n) acc) acc)))
+    ((fx>= j n) (reverse (if (fx< s n) (xa-cl3 (at ov s) s n acc) acc)))
     ((fx= (at kv j) (at kv s)) (xa-be-a64-ev-runs ov kv (fx+ j 1) n s acc))
-    (t (xa-be-a64-ev-runs ov kv (fx+ j 1) n j (cons (list (at ov s) s j) acc)))))
+    (t (xa-be-a64-ev-runs ov kv (fx+ j 1) n j (xa-cl3 (at ov s) s j acc)))))
 ;; AIR instruction `idx` of block `bid` of `air-fn` (its terminator when `idx` is the instruction count), or nil.
 (def- xa-be-a64-ev-air-ins (air-fn bid idx)
   (let* ((blks (xa-air-fn-blocks air-fn)))
@@ -2155,7 +2155,7 @@
              (cons r (xa-be-a64-ev-empties (at o 0) 0 (at o 1) (nth 1 r) a1)))))))))
 ;; Empty hot ranges of block `bid` positions [i, k) at `pos`, consed on `acc`.
 (def- xa-be-a64-ev-empties (bid i k pos acc)
-  (if (fx>= i k) acc (xa-be-a64-ev-empties bid (fx+ i 1) k pos (cons (list (vec bid i nil) pos pos) acc))))
+  (if (fx>= i k) acc (xa-be-a64-ev-empties bid (fx+ i 1) k pos (xa-cl3 (vec bid i nil) pos pos acc))))
 ;; `acc` with the open block `cb`'s remaining positions from `ni` through its terminator as empty ranges at `pos`.
 (def- xa-be-a64-ev-close (afn cb ni pos acc)
   (if (or (null cb) (fx< cb 0))
@@ -2203,7 +2203,7 @@
                 (cons (xa-cat5 (xa-cat3 " (" (str j) " (air ") (str ob) " " (str oi)
                         (xa-cat5 " " path ") " (str (fxand fl 1)) ")"))
                       acc)
-                (cons (list j ob oi path fl) bound)))
+                (xa-cl5 j ob oi path fl bound)))
             (let ((og (xa-be-a64-csp-ev-origin v j n)))
               (xa-be-a64-ev-calls v (fx+ j 1) n own kv afn mfn runs fn-lbl-map used
                 (cons (cat " (" (cat (str j) (cat " " (cat og (if (string-eq-at og 0 "(rt trap") " 0)" " 1)"))))) acc)

@@ -155,22 +155,22 @@
 ;; Emit the actor-side read-file wrapper that parks the caller during blocking reads.
 (def- xa-acr-dio-abi-read ()
   (xa-std-parse-lisp
-    "(routine\"rt_acr_io_read_file\"((path val))->(val)(call-void\"rt_w1s_chk_cap\"2)(call-void
-  \"rt_w1s_str_check_no_nul\"path)($x8(act(call\"rt_acr_current_actor\")po(-(val->i64 path)2)plen($x6 po 8)
-  sb(tc-load sandbox)pstack(ptr->i64(alloca 4096))rstack(ptr->i64(alloca 4096))job(ptr->i64(alloca 128)))(
-  let-mv((pbuf i64)(pcap i64))(call\"rt_acr_dio_detach_cstr\"(+ po 16)plen pstack)($x13 pbuf(progn(call-void
-  \"rt_w1s_io_err\")(ret(nil))))($x3(i64->ptr job)16 1 24 pbuf 32 rstack 40 0 48 sb)(call-void
-  \"rt_acr_dio_submit_and_wait\"act job)(call-void\"rt_acr_dio_free_buf\"pbuf pcap)(if(==($x6 job 88)7)($x9(
-  sfd($x6 job 56))($x11(!=(call\"rt_acr_dio_cancelled\"job)0)(sys-void close sfd)(call-void\"rt_w1s_io_err\"
-  )(ret(nil)))($x3(i64->ptr job)16 21 24 sfd 32 rstack 40 0 48 sb 56 0 64 0 72 0 88 0)(call-void
-  \"rt_acr_dio_submit_and_wait\"act job)))($x12($x6 job 88)(progn(call-void\"rt_w1s_io_err\")(ret(nil))))(
-  $x9(rbuf($x6 job 56)rlen($x6 job 64)rcap($x6 job 72))($x11(== rlen 0)(call-void\"rt_acr_dio_free_buf\"rbuf
-  rcap)(ret(data\"acr_d_dio_empty\")))(if(== sb 2)($x8(tc(tc-load base)totb(and(+ rlen 24)-8)used_sb(-(
-  hp-get)($x6(+ tc 408)0))mlft($x6(+ tc 336)0))($x11(or(u> used_sb mlft)(u> totb(- mlft used_sb)))(call-void
-  \"rt_acr_dio_free_buf\"rbuf rcap)(call-void\"rt_w1s_fatal_sb_mem\")(ret(nil)))))(let*((out val(call
-  \"rt_w1s_str_alloc_large\"rlen 0))(oo i64(-(val->i64 out)2)))(call-void\"rt_acr_dio_memcpy\"(+ oo 16)rbuf
-  rlen)($x45 oo 8 rlen)($x4(i64->ptr(+ oo 16))rlen 0)(call-void\"rt_acr_dio_free_buf\"rbuf rcap)(ret out))))
-  ))"))
+"(routine\"rt_acr_io_read_file\"((path val))->(val)(call-void\"rt_w1s_chk_cap\"2)(call-void
+\"rt_w1s_str_check_no_nul\"path)($x8(act(call\"rt_acr_current_actor\")po(-(val->i64 path)2)plen($x6 po 8)
+sb(tc-load sandbox)pstack(ptr->i64(alloca 4096))rstack(ptr->i64(alloca 4096))job(ptr->i64(alloca 128)))(
+let-mv((pbuf i64)(pcap i64))(call\"rt_acr_dio_detach_cstr\"(+ po 16)plen pstack)($x13 pbuf(progn(call-void
+\"rt_w1s_io_err\")(ret(nil))))($x3(i64->ptr job)16 1 24 pbuf 32 rstack 40 0 48 sb)(call-void
+\"rt_acr_dio_submit_and_wait\"act job)(call-void\"rt_acr_dio_free_buf\"pbuf pcap)(if(==($x6 job 88)7)($x9(
+sfd($x6 job 56))($x11(!=(call\"rt_acr_dio_cancelled\"job)0)(sys-void close sfd)(call-void\"rt_w1s_io_err\"
+)(ret(nil)))($x3(i64->ptr job)16 21 24 sfd 32 rstack 40 0 48 sb 56 0 64 0 72 0 88 0)(call-void
+\"rt_acr_dio_submit_and_wait\"act job)))($x12($x6 job 88)(progn(call-void\"rt_w1s_io_err\")(ret(nil))))(
+$x9(rbuf($x6 job 56)rlen($x6 job 64)rcap($x6 job 72))($x11(== rlen 0)(call-void\"rt_acr_dio_free_buf\"rbuf
+rcap)(ret(data\"acr_d_dio_empty\")))(if(== sb 2)($x8(tc(tc-load base)totb(and(+ rlen 24)-8)used_sb(-(
+hp-get)($x6(+ tc 408)0))mlft($x6(+ tc 336)0))($x11(or(u> used_sb mlft)(u> totb(- mlft used_sb)))(call-void
+\"rt_acr_dio_free_buf\"rbuf rcap)(call-void\"rt_w1s_fatal_sb_mem\")(ret(nil)))))(let*((out val(call
+\"rt_w1s_str_alloc_large\"rlen 0))(oo i64(-(val->i64 out)2)))(call-void\"rt_acr_dio_memcpy\"(+ oo 16)rbuf
+rlen)($x45 oo 8 rlen)($x4(i64->ptr(+ oo 16))rlen 0)(call-void\"rt_acr_dio_free_buf\"rbuf rcap)(ret out))))
+))"))
 
 ;; Emit `(store i64 (i64->ptr job) off val)` statements for a list of `(off val)` pairs.
 (def- xa-acr-dio-job-init (pairs acc)
@@ -231,20 +231,20 @@
 ;; Emit the bytes-write-file wrapper, which preserves the requested file mode.
 (def- xa-acr-dio-abi-bytes-write ()
   (xa-std-parse-lisp
-    "(routine\"rt_acr_io_bytes_write_file\"((data_v val)(path val)(mode val))->(val)(call-void
-  \"rt_sb_chk_cap\"4)($x9(sb(tc-load sandbox)wp(val->i64 path)wd(val->i64 data_v)wm(val->i64 mode))(if(or(!=
-  (and wp 7)2)(!=(and wd 7)2))(progn(call-void\"rt_err_not_str\")(ret(nil))))(if(!=(and wm 7)0)(progn(
-  call-void\"rt_prim_oob\")(ret(nil))))($x8(po(- wp 2)plen($x6 po 8)i 0)(while(< i plen)($x13($x5(i64->ptr(+
-  po 16))i)(progn(call-void\"rt_err_nul\")(ret(nil))))($x23 i 1))($x8(act(call\"rt_acr_current_actor\")do_(-
-  wd 2)dlen($x6 do_ 8)m(and(sar wm 3)4095)pstack(ptr->i64(alloca 4096))dstack(ptr->i64(alloca 4096))job(
-  ptr->i64(alloca 128)))(let-mv((pbuf i64)(pcap i64))(call\"rt_acr_dio_detach_cstr\"(+ po 16)plen pstack)(
-  $x13 pbuf(progn(call-void\"rt_err_io\")(ret(nil))))(let-mv((dbuf i64)(dcap i64))(call
-  \"rt_acr_dio_detach_bytes\"(+ do_ 16)dlen dstack)($x13 dbuf(progn(call-void\"rt_acr_dio_free_buf\"pbuf
-  pcap)(call-void\"rt_err_io\")(ret(nil))))($x3(i64->ptr job)16 4 24 pbuf 32 dbuf 40 dlen 48($x20 m sb 16)56
-  0 64 0 88 0)(call-void\"rt_acr_dio_submit_and_wait\"act job)(if(==($x6 job 88)7)(call-void
-  \"rt_acr_dio_finish_write_handoff\"act job pbuf dbuf dlen(or m 65536)))(call-void\"rt_acr_dio_free_buf\"
-  dbuf dcap)(call-void\"rt_acr_dio_free_buf\"pbuf pcap)($x12($x6 job 88)(progn(call-void\"rt_err_io\")(ret(
-  nil))))(ret(true))))))))"))
+"(routine\"rt_acr_io_bytes_write_file\"((data_v val)(path val)(mode val))->(val)(call-void
+\"rt_sb_chk_cap\"4)($x9(sb(tc-load sandbox)wp(val->i64 path)wd(val->i64 data_v)wm(val->i64 mode))(if(or(!=
+(and wp 7)2)(!=(and wd 7)2))(progn(call-void\"rt_err_not_str\")(ret(nil))))(if(!=(and wm 7)0)(progn(
+call-void\"rt_prim_oob\")(ret(nil))))($x8(po(- wp 2)plen($x6 po 8)i 0)(while(< i plen)($x13($x5(i64->ptr(+
+po 16))i)(progn(call-void\"rt_err_nul\")(ret(nil))))($x23 i 1))($x8(act(call\"rt_acr_current_actor\")do_(-
+wd 2)dlen($x6 do_ 8)m(and(sar wm 3)4095)pstack(ptr->i64(alloca 4096))dstack(ptr->i64(alloca 4096))job(
+ptr->i64(alloca 128)))(let-mv((pbuf i64)(pcap i64))(call\"rt_acr_dio_detach_cstr\"(+ po 16)plen pstack)(
+$x13 pbuf(progn(call-void\"rt_err_io\")(ret(nil))))(let-mv((dbuf i64)(dcap i64))(call
+\"rt_acr_dio_detach_bytes\"(+ do_ 16)dlen dstack)($x13 dbuf(progn(call-void\"rt_acr_dio_free_buf\"pbuf
+pcap)(call-void\"rt_err_io\")(ret(nil))))($x3(i64->ptr job)16 4 24 pbuf 32 dbuf 40 dlen 48($x20 m sb 16)56
+0 64 0 88 0)(call-void\"rt_acr_dio_submit_and_wait\"act job)(if(==($x6 job 88)7)(call-void
+\"rt_acr_dio_finish_write_handoff\"act job pbuf dbuf dlen(or m 65536)))(call-void\"rt_acr_dio_free_buf\"
+dbuf dcap)(call-void\"rt_acr_dio_free_buf\"pbuf pcap)($x12($x6 job 88)(progn(call-void\"rt_err_io\")(ret(
+nil))))(ret(true))))))))"))
 
 ;; Build `rt_acr_io_sys_stat` (op=5) or `rt_acr_io_sys_lstat` (op=10).
 (def- xa-acr-dio-mk-stat-routine (rname op)
@@ -341,132 +341,132 @@
 ;; Emit the readdir wrapper that unpacks names on the actor heap.
 (def- xa-acr-dio-abi-directory ()
   (xa-std-parse-lisp
-    "(routine\"rt_acr_io_sys_readdir\"((path val))->(val)(call-void\"rt_w1s_chk_cap\"2)(call-void
-  \"rt_w1s_str_check_no_nul\"path)($x8(act(call\"rt_acr_current_actor\")po(-(val->i64 path)2)plen($x6 po 8)
-  pstack(ptr->i64(alloca 4096))ostack(ptr->i64(alloca 4096))job(ptr->i64(alloca 128)))(let-mv((pbuf i64)(
-  pcap i64))(call\"rt_acr_dio_detach_cstr\"(+ po 16)plen pstack)($x13 pbuf(ret(nil)))($x3(i64->ptr job)16 13
-  24 pbuf 32 ostack 40 0 48 0)(call-void\"rt_acr_dio_submit_and_wait\"act job)(call-void
-  \"rt_acr_dio_free_buf\"pbuf pcap)($x9(err($x6 job 88)rbuf($x6 job 56)rused($x6 job 64)rcap($x6 job 72))(
-  $x11(!= err 0)(call-void\"rt_acr_dio_free_buf\"rbuf rcap)(ret(nil)))(let((acc val(nil))(off i64 0))(while(
-  < off rused)($x9(nlen 0 np(+ rbuf off))(while(!=($x5(i64->ptr np)nlen)0)($x23 nlen 1))(let((s val(call
-  \"rt_w1s_str_from_buf\"np nlen)))(set! acc(call\"rt_b_cons\"s acc)))(set! off($x40 off nlen 1))))(
-  call-void\"rt_acr_dio_free_buf\"rbuf rcap)(ret acc))))))"))
+"(routine\"rt_acr_io_sys_readdir\"((path val))->(val)(call-void\"rt_w1s_chk_cap\"2)(call-void
+\"rt_w1s_str_check_no_nul\"path)($x8(act(call\"rt_acr_current_actor\")po(-(val->i64 path)2)plen($x6 po 8)
+pstack(ptr->i64(alloca 4096))ostack(ptr->i64(alloca 4096))job(ptr->i64(alloca 128)))(let-mv((pbuf i64)(
+pcap i64))(call\"rt_acr_dio_detach_cstr\"(+ po 16)plen pstack)($x13 pbuf(ret(nil)))($x3(i64->ptr job)16 13
+24 pbuf 32 ostack 40 0 48 0)(call-void\"rt_acr_dio_submit_and_wait\"act job)(call-void
+\"rt_acr_dio_free_buf\"pbuf pcap)($x9(err($x6 job 88)rbuf($x6 job 56)rused($x6 job 64)rcap($x6 job 72))(
+$x11(!= err 0)(call-void\"rt_acr_dio_free_buf\"rbuf rcap)(ret(nil)))(let((acc val(nil))(off i64 0))(while(
+< off rused)($x9(nlen 0 np(+ rbuf off))(while(!=($x5(i64->ptr np)nlen)0)($x23 nlen 1))(let((s val(call
+\"rt_w1s_str_from_buf\"np nlen)))(set! acc(call\"rt_b_cons\"s acc)))(set! off($x40 off nlen 1))))(
+call-void\"rt_acr_dio_free_buf\"rbuf rcap)(ret acc))))))"))
 
 ;; Emit stdin read-line and the shared result conversion for subprocess pipes.
 (def- xa-acr-dio-abi-read-line ()
   (xa-std-parse-lisp
-    "(routine\"rt_acr_dio_finish_read_line\"((job i64))->(val)($x9(err($x6 job 88)buf($x6 job 56)n($x6 job
-  64)cap($x6 job 72)got($x6 job 80))($x11(== err 5)(call-void\"rt_fatal_str\"(data\"acr_d_dio_proc_handle\")
-  )(ret(nil)))($x11(== err 3)(call-void\"rt_fatal_str\"(data\"acr_d_dio_rl_toolarge\"))(ret(nil)))($x11(==
-  err 2)(call-void\"rt_sandbox_mem_err\")(ret(nil)))(if(!= err 0)(progn(call-void\"rt_w1s_io_err\")(ret(nil)
-  )))($x11(== got 0)(call-void\"rt_acr_dio_free_buf\"buf cap)(ret(nil)))(if(and(> n 0)(==(tc-load sandbox)2)
-  )($x8(tc(tc-load base)used_sb(-(hp-get)($x6(+ tc 408)0))mlft($x6(+ tc 336)0))($x11(or(u> used_sb mlft)(u>(
-  + cap(and(+ n 24)-8))(- mlft used_sb)))(call-void\"rt_acr_dio_free_buf\"buf cap)(call-void
-  \"rt_sandbox_mem_err\")(ret(nil)))))(let((s val(if(== n 0)(data\"acr_d_dio_empty\")(call
-  \"rt_w1s_str_from_buf\"buf n))))(call-void\"rt_acr_dio_free_buf\"buf cap)(ret s))))(routine
-  \"rt_acr_io_read_line\"()->(val)(call-void\"rt_w1s_chk_cap\"1)($x11(!=($x6(sym-addr\"rt_rl_stdin_poison\")
-  0)0)(call-void\"rt_fatal_str\"(data\"acr_d_dio_rl_toolarge\"))(ret(nil)))($x8(act(call
-  \"rt_acr_current_actor\")sb_rem(call\"rt_acr_dio_sb_rem\")job(ptr->i64(alloca 128)))($x3(i64->ptr job)16
-  14 24 sb_rem 32 0 40 0 48 0 56 0 64 0 72 0 80 0)(call-void\"rt_acr_dio_submit_and_wait\"act job)(ret(call
-  \"rt_acr_dio_finish_read_line\"job))))"))
+"(routine\"rt_acr_dio_finish_read_line\"((job i64))->(val)($x9(err($x6 job 88)buf($x6 job 56)n($x6 job
+64)cap($x6 job 72)got($x6 job 80))($x11(== err 5)(call-void\"rt_fatal_str\"(data\"acr_d_dio_proc_handle\")
+)(ret(nil)))($x11(== err 3)(call-void\"rt_fatal_str\"(data\"acr_d_dio_rl_toolarge\"))(ret(nil)))($x11(==
+err 2)(call-void\"rt_sandbox_mem_err\")(ret(nil)))(if(!= err 0)(progn(call-void\"rt_w1s_io_err\")(ret(nil)
+)))($x11(== got 0)(call-void\"rt_acr_dio_free_buf\"buf cap)(ret(nil)))(if(and(> n 0)(==(tc-load sandbox)2)
+)($x8(tc(tc-load base)used_sb(-(hp-get)($x6(+ tc 408)0))mlft($x6(+ tc 336)0))($x11(or(u> used_sb mlft)(u>(
++ cap(and(+ n 24)-8))(- mlft used_sb)))(call-void\"rt_acr_dio_free_buf\"buf cap)(call-void
+\"rt_sandbox_mem_err\")(ret(nil)))))(let((s val(if(== n 0)(data\"acr_d_dio_empty\")(call
+\"rt_w1s_str_from_buf\"buf n))))(call-void\"rt_acr_dio_free_buf\"buf cap)(ret s))))(routine
+\"rt_acr_io_read_line\"()->(val)(call-void\"rt_w1s_chk_cap\"1)($x11(!=($x6(sym-addr\"rt_rl_stdin_poison\")
+0)0)(call-void\"rt_fatal_str\"(data\"acr_d_dio_rl_toolarge\"))(ret(nil)))($x8(act(call
+\"rt_acr_current_actor\")sb_rem(call\"rt_acr_dio_sb_rem\")job(ptr->i64(alloca 128)))($x3(i64->ptr job)16
+14 24 sb_rem 32 0 40 0 48 0 56 0 64 0 72 0 80 0)(call-void\"rt_acr_dio_submit_and_wait\"act job)(ret(call
+\"rt_acr_dio_finish_read_line\"job))))"))
 
 ;; Emit the sys-exec wrapper that marshals input and reconstructs the result.
 (def- xa-acr-dio-abi-exec ()
   (xa-std-parse-lisp
-    "(routine\"rt_acr_io_sys_exec\"((argv val)(stdin_str val))->(val)(call-void\"rt_w1s_chk_cap\"16)(if(!=(
-  and(val->i64 stdin_str)7)2)(progn(call-void\"rt_err_not_str\")(ret(nil))))($x8(act(call
-  \"rt_acr_current_actor\")so(-(val->i64 stdin_str)2)sin_len($x6 so 8)sb_rem(call\"rt_acr_dio_sb_rem\")
-  avstack(ptr->i64(alloca 4096))instack(ptr->i64(alloca 4096))job(ptr->i64(alloca 128)))(let-mv((av_buf i64)
-  (av_cap i64))(call\"rt_acr_dio_detach_argv\"argv avstack)($x13 av_buf(progn(call-void\"rt_w1s_io_err\")(
-  ret(nil))))(let-mv((in_buf i64)(in_cap i64))(call\"rt_acr_dio_detach_bytes\"(+ so 16)sin_len instack)($x13
-  in_buf(progn(call-void\"rt_acr_dio_free_buf\"av_buf av_cap)(call-void\"rt_w1s_io_err\")(ret(nil))))($x3(
-  i64->ptr job)16 15 24 av_buf 32 in_buf 40 sin_len 48 sb_rem)(call-void\"rt_acr_dio_submit_and_wait\"act
-  job)(call-void\"rt_acr_dio_free_buf\"in_buf in_cap)(call-void\"rt_acr_dio_free_buf\"av_buf av_cap)($x9(err
-  ($x6 job 88))($x11(== err 2)(call-void\"rt_w1s_fatal_sb_mem\")(ret(nil)))(if(!= err 0)(progn(call-void
-  \"rt_w1s_io_err\")(ret(nil))))($x9(code($x6 job 56)out_buf($x6 job 64)out_used($x6 job 72)out_cap($x6 job
-  80)err_buf($x6 job 96)err_used($x6 job 104)err_cap($x6 job 112))($x11(or(u> out_used 536870880)(u>
-  err_used 536870880))(call-void\"rt_acr_dio_free_buf\"out_buf out_cap)(call-void\"rt_acr_dio_free_buf\"
-  err_buf err_cap)(call-void\"rt_prim_oob\")(ret(nil)))(if(==(tc-load sandbox)2)($x8(tc(tc-load base)need(
-  $x40 out_used err_used 256)used_sb(-(hp-get)($x6(+ tc 408)0))mlft($x6(+ tc 336)0))($x11(or(u> used_sb mlft
-  )(u> need(- mlft used_sb)))(call-void\"rt_acr_dio_free_buf\"out_buf out_cap)(call-void
-  \"rt_acr_dio_free_buf\"err_buf err_cap)(call-void\"rt_w1s_fatal_sb_mem\")(ret(nil)))))(let((out_s val($x13
-  out_used(data\"acr_d_dio_empty\")(call\"rt_w1s_str_from_buf\"out_buf out_used))))(call-void
-  \"rt_acr_dio_free_buf\"out_buf out_cap)(let((err_s val(if(== err_used 0)(data\"acr_d_dio_empty\")(call
-  \"rt_w1s_str_from_buf\"err_buf err_used))))(call-void\"rt_acr_dio_free_buf\"err_buf err_cap)(let*((l1 val(
-  call\"rt_b_cons\"err_s(nil)))(l2 val(call\"rt_b_cons\"out_s l1)))(tailcall\"rt_b_cons\"(fix-word(shl code
-  3))l2))))))))))"))
+"(routine\"rt_acr_io_sys_exec\"((argv val)(stdin_str val))->(val)(call-void\"rt_w1s_chk_cap\"16)(if(!=(
+and(val->i64 stdin_str)7)2)(progn(call-void\"rt_err_not_str\")(ret(nil))))($x8(act(call
+\"rt_acr_current_actor\")so(-(val->i64 stdin_str)2)sin_len($x6 so 8)sb_rem(call\"rt_acr_dio_sb_rem\")
+avstack(ptr->i64(alloca 4096))instack(ptr->i64(alloca 4096))job(ptr->i64(alloca 128)))(let-mv((av_buf i64)
+(av_cap i64))(call\"rt_acr_dio_detach_argv\"argv avstack)($x13 av_buf(progn(call-void\"rt_w1s_io_err\")(
+ret(nil))))(let-mv((in_buf i64)(in_cap i64))(call\"rt_acr_dio_detach_bytes\"(+ so 16)sin_len instack)($x13
+in_buf(progn(call-void\"rt_acr_dio_free_buf\"av_buf av_cap)(call-void\"rt_w1s_io_err\")(ret(nil))))($x3(
+i64->ptr job)16 15 24 av_buf 32 in_buf 40 sin_len 48 sb_rem)(call-void\"rt_acr_dio_submit_and_wait\"act
+job)(call-void\"rt_acr_dio_free_buf\"in_buf in_cap)(call-void\"rt_acr_dio_free_buf\"av_buf av_cap)($x9(err
+($x6 job 88))($x11(== err 2)(call-void\"rt_w1s_fatal_sb_mem\")(ret(nil)))(if(!= err 0)(progn(call-void
+\"rt_w1s_io_err\")(ret(nil))))($x9(code($x6 job 56)out_buf($x6 job 64)out_used($x6 job 72)out_cap($x6 job
+80)err_buf($x6 job 96)err_used($x6 job 104)err_cap($x6 job 112))($x11(or(u> out_used 536870880)(u>
+err_used 536870880))(call-void\"rt_acr_dio_free_buf\"out_buf out_cap)(call-void\"rt_acr_dio_free_buf\"
+err_buf err_cap)(call-void\"rt_prim_oob\")(ret(nil)))(if(==(tc-load sandbox)2)($x8(tc(tc-load base)need(
+$x40 out_used err_used 256)used_sb(-(hp-get)($x6(+ tc 408)0))mlft($x6(+ tc 336)0))($x11(or(u> used_sb mlft
+)(u> need(- mlft used_sb)))(call-void\"rt_acr_dio_free_buf\"out_buf out_cap)(call-void
+\"rt_acr_dio_free_buf\"err_buf err_cap)(call-void\"rt_w1s_fatal_sb_mem\")(ret(nil)))))(let((out_s val($x13
+out_used(data\"acr_d_dio_empty\")(call\"rt_w1s_str_from_buf\"out_buf out_used))))(call-void
+\"rt_acr_dio_free_buf\"out_buf out_cap)(let((err_s val(if(== err_used 0)(data\"acr_d_dio_empty\")(call
+\"rt_w1s_str_from_buf\"err_buf err_used))))(call-void\"rt_acr_dio_free_buf\"err_buf err_cap)(let*((l1 val(
+call\"rt_b_cons\"err_s(nil)))(l2 val(call\"rt_b_cons\"out_s l1)))(tailcall\"rt_b_cons\"(fix-word(shl code
+3))l2))))))))))"))
 
 ;; Emit the proc-spawn and proc-write wrappers.
 (def- xa-acr-dio-abi-proc-input ()
   (xa-std-parse-lisp
-    "(routine\"rt_acr_io_proc_spawn\"((argv val))->(val)(call-void\"rt_w1s_chk_cap\"16)($x8(act(call
-  \"rt_acr_current_actor\")avstack(ptr->i64(alloca 4096))job(ptr->i64(alloca 128)))(let-mv((av_buf i64)(
-  av_cap i64))(call\"rt_acr_dio_detach_argv\"argv avstack)($x13 av_buf(progn(call-void\"rt_w1s_io_err\")(ret
-  (nil))))($x3(i64->ptr job)16 16 24 av_buf 32 0 40 0 48 0)(call-void\"rt_acr_dio_submit_and_wait\"act job)(
-  call-void\"rt_acr_dio_free_buf\"av_buf av_cap)($x9(err($x6 job 88))($x11(== err 4)(call-void
-  \"rt_fatal_str\"(data\"acr_d_dio_proc_full\"))(ret(nil)))(if(!= err 0)(progn(call-void\"rt_w1s_io_err\")(
-  ret(nil))))(ret(fix-word(shl($x6 job 56)3)))))))(routine\"rt_acr_io_proc_write\"((h val)(data val))->(val)
-  (call-void\"rt_w1s_chk_cap\"16)($x9(hw(val->i64 h)dw(val->i64 data))($x11(!=(and hw 7)0)(call-void
-  \"rt_fatal_str\"(data\"acr_d_dio_proc_handle\"))(ret(nil)))(let((hi i64(sar hw 3)))($x11(< hi 64)(
-  call-void\"rt_fatal_str\"(data\"acr_d_dio_proc_handle\"))(ret(nil)))($x8(act(call\"rt_acr_current_actor\")
-  job(ptr->i64(alloca 128)))($x11(== dw 7)($x3(i64->ptr job)16 17 24 hi 32 0 40 -1 48 0)(call-void
-  \"rt_acr_dio_submit_and_wait\"act job)($x9(err($x6 job 88))($x11(== err 5)(call-void\"rt_fatal_str\"(data
-  \"acr_d_dio_proc_handle\"))(ret(nil)))(if(!= err 0)(progn(call-void\"rt_w1s_io_err\")(ret(nil))))(ret(true
-  ))))(if(!=(and dw 7)2)(progn(call-void\"rt_err_not_str\")(ret(nil))))($x8(so(- dw 2)slen($x6 so 8)dstack(
-  ptr->i64(alloca 4096)))(let-mv((dbuf i64)(dcap i64))(call\"rt_acr_dio_detach_bytes\"(+ so 16)slen dstack)(
-  $x13 dbuf(progn(call-void\"rt_w1s_io_err\")(ret(nil))))($x3(i64->ptr job)16 17 24 hi 32 dbuf 40 slen 48 0)
-  (call-void\"rt_acr_dio_submit_and_wait\"act job)(call-void\"rt_acr_dio_free_buf\"dbuf dcap)($x9(err($x6
-  job 88))($x11(== err 5)(call-void\"rt_fatal_str\"(data\"acr_d_dio_proc_handle\"))(ret(nil)))(if(!= err 0)(
-  progn(call-void\"rt_w1s_io_err\")(ret(nil))))(ret(true)))))))))"))
+"(routine\"rt_acr_io_proc_spawn\"((argv val))->(val)(call-void\"rt_w1s_chk_cap\"16)($x8(act(call
+\"rt_acr_current_actor\")avstack(ptr->i64(alloca 4096))job(ptr->i64(alloca 128)))(let-mv((av_buf i64)(
+av_cap i64))(call\"rt_acr_dio_detach_argv\"argv avstack)($x13 av_buf(progn(call-void\"rt_w1s_io_err\")(ret
+(nil))))($x3(i64->ptr job)16 16 24 av_buf 32 0 40 0 48 0)(call-void\"rt_acr_dio_submit_and_wait\"act job)(
+call-void\"rt_acr_dio_free_buf\"av_buf av_cap)($x9(err($x6 job 88))($x11(== err 4)(call-void
+\"rt_fatal_str\"(data\"acr_d_dio_proc_full\"))(ret(nil)))(if(!= err 0)(progn(call-void\"rt_w1s_io_err\")(
+ret(nil))))(ret(fix-word(shl($x6 job 56)3)))))))(routine\"rt_acr_io_proc_write\"((h val)(data val))->(val)
+(call-void\"rt_w1s_chk_cap\"16)($x9(hw(val->i64 h)dw(val->i64 data))($x11(!=(and hw 7)0)(call-void
+\"rt_fatal_str\"(data\"acr_d_dio_proc_handle\"))(ret(nil)))(let((hi i64(sar hw 3)))($x11(< hi 64)(
+call-void\"rt_fatal_str\"(data\"acr_d_dio_proc_handle\"))(ret(nil)))($x8(act(call\"rt_acr_current_actor\")
+job(ptr->i64(alloca 128)))($x11(== dw 7)($x3(i64->ptr job)16 17 24 hi 32 0 40 -1 48 0)(call-void
+\"rt_acr_dio_submit_and_wait\"act job)($x9(err($x6 job 88))($x11(== err 5)(call-void\"rt_fatal_str\"(data
+\"acr_d_dio_proc_handle\"))(ret(nil)))(if(!= err 0)(progn(call-void\"rt_w1s_io_err\")(ret(nil))))(ret(true
+))))(if(!=(and dw 7)2)(progn(call-void\"rt_err_not_str\")(ret(nil))))($x8(so(- dw 2)slen($x6 so 8)dstack(
+ptr->i64(alloca 4096)))(let-mv((dbuf i64)(dcap i64))(call\"rt_acr_dio_detach_bytes\"(+ so 16)slen dstack)(
+$x13 dbuf(progn(call-void\"rt_w1s_io_err\")(ret(nil))))($x3(i64->ptr job)16 17 24 hi 32 dbuf 40 slen 48 0)
+(call-void\"rt_acr_dio_submit_and_wait\"act job)(call-void\"rt_acr_dio_free_buf\"dbuf dcap)($x9(err($x6
+job 88))($x11(== err 5)(call-void\"rt_fatal_str\"(data\"acr_d_dio_proc_handle\"))(ret(nil)))(if(!= err 0)(
+progn(call-void\"rt_w1s_io_err\")(ret(nil))))(ret(true)))))))))"))
 
 ;; Emit the proc-read-line and proc-wait wrappers.
 (def- xa-acr-dio-abi-proc-output ()
   (xa-std-parse-lisp
-    "(routine\"rt_acr_io_proc_read_line\"((h val))->(val)(call-void\"rt_w1s_chk_cap\"16)(let((hw i64(
-  val->i64 h)))($x11(!=(and hw 7)0)(call-void\"rt_fatal_str\"(data\"acr_d_dio_proc_handle\"))(ret(nil)))(let
-  ((hi i64(sar hw 3)))($x11(< hi 64)(call-void\"rt_fatal_str\"(data\"acr_d_dio_proc_handle\"))(ret(nil)))(
-  $x8(act(call\"rt_acr_current_actor\")sb_rem(call\"rt_acr_dio_sb_rem\")job(ptr->i64(alloca 128)))($x3(
-  i64->ptr job)16 18 24 hi 32 sb_rem 40 0 48 0 56 0 64 0 72 0 80 0)(call-void\"rt_acr_dio_submit_and_wait\"
-  act job)(ret(call\"rt_acr_dio_finish_read_line\"job))))))(routine\"rt_acr_io_proc_wait\"((h val))->(val)(
-  call-void\"rt_w1s_chk_cap\"16)(let((hw i64(val->i64 h)))($x11(!=(and hw 7)0)(call-void\"rt_fatal_str\"(
-  data\"acr_d_dio_proc_handle\"))(ret(nil)))(let((hi i64(sar hw 3)))($x11(< hi 64)(call-void\"rt_fatal_str\"
-  (data\"acr_d_dio_proc_handle\"))(ret(nil)))($x8(act(call\"rt_acr_current_actor\")job(ptr->i64(alloca 128))
-  )($x3(i64->ptr job)16 19 24 hi 32 0 40 0 48 0)(call-void\"rt_acr_dio_submit_and_wait\"act job)($x9(err($x6
-  job 88))($x11(== err 5)(call-void\"rt_fatal_str\"(data\"acr_d_dio_proc_handle\"))(ret(nil)))(if(!= err 0)(
-  progn(call-void\"rt_w1s_io_err\")(ret(nil))))(ret(fix-word(shl($x6 job 56)3))))))))"))
+"(routine\"rt_acr_io_proc_read_line\"((h val))->(val)(call-void\"rt_w1s_chk_cap\"16)(let((hw i64(
+val->i64 h)))($x11(!=(and hw 7)0)(call-void\"rt_fatal_str\"(data\"acr_d_dio_proc_handle\"))(ret(nil)))(let
+((hi i64(sar hw 3)))($x11(< hi 64)(call-void\"rt_fatal_str\"(data\"acr_d_dio_proc_handle\"))(ret(nil)))(
+$x8(act(call\"rt_acr_current_actor\")sb_rem(call\"rt_acr_dio_sb_rem\")job(ptr->i64(alloca 128)))($x3(
+i64->ptr job)16 18 24 hi 32 sb_rem 40 0 48 0 56 0 64 0 72 0 80 0)(call-void\"rt_acr_dio_submit_and_wait\"
+act job)(ret(call\"rt_acr_dio_finish_read_line\"job))))))(routine\"rt_acr_io_proc_wait\"((h val))->(val)(
+call-void\"rt_w1s_chk_cap\"16)(let((hw i64(val->i64 h)))($x11(!=(and hw 7)0)(call-void\"rt_fatal_str\"(
+data\"acr_d_dio_proc_handle\"))(ret(nil)))(let((hi i64(sar hw 3)))($x11(< hi 64)(call-void\"rt_fatal_str\"
+(data\"acr_d_dio_proc_handle\"))(ret(nil)))($x8(act(call\"rt_acr_current_actor\")job(ptr->i64(alloca 128))
+)($x3(i64->ptr job)16 19 24 hi 32 0 40 0 48 0)(call-void\"rt_acr_dio_submit_and_wait\"act job)($x9(err($x6
+job 88))($x11(== err 5)(call-void\"rt_fatal_str\"(data\"acr_d_dio_proc_handle\"))(ret(nil)))(if(!= err 0)(
+progn(call-void\"rt_w1s_io_err\")(ret(nil))))(ret(fix-word(shl($x6 job 56)3))))))))"))
 
 ;; Emit the SHM call wrapper that parks the actor only for a pending response.
 (def- xa-acr-dio-abi-shm ()
   (xa-std-parse-lisp
-    "(routine\"rt_acr_io_shm_ring_call\"((h val)(req val)(timeout_ms val))->(val)($x8(act(call
-  \"rt_acr_current_actor\")idx(call\"rt_w1s_shm_call_begin\"h req timeout_ms))($x14(< idx 0)(nil))($x8(dl(
-  call\"rt_w1s_shm_deadline\"(sar(val->i64 timeout_ms)3))wst(call\"rt_w1s_shm_call_wait\"idx 256 -1))(if(and
-  (== wst 0)(>= dl 0))($x9(job(ptr->i64(alloca 128)))($x3(i64->ptr job)16 20 24 idx 32 dl 40 0 48 0 56 0 88
-  0)(call-void\"rt_acr_dio_submit_and_wait\"act job)(set! wst($x6 job 56))))(tailcall
-  \"rt_w1s_shm_call_finish\"(sar(val->i64 h)3)idx wst))))"))
+"(routine\"rt_acr_io_shm_ring_call\"((h val)(req val)(timeout_ms val))->(val)($x8(act(call
+\"rt_acr_current_actor\")idx(call\"rt_w1s_shm_call_begin\"h req timeout_ms))($x14(< idx 0)(nil))($x8(dl(
+call\"rt_w1s_shm_deadline\"(sar(val->i64 timeout_ms)3))wst(call\"rt_w1s_shm_call_wait\"idx 256 -1))(if(and
+(== wst 0)(>= dl 0))($x9(job(ptr->i64(alloca 128)))($x3(i64->ptr job)16 20 24 idx 32 dl 40 0 48 0 56 0 88
+0)(call-void\"rt_acr_dio_submit_and_wait\"act job)(set! wst($x6 job 56))))(tailcall
+\"rt_w1s_shm_call_finish\"(sar(val->i64 h)3)idx wst))))"))
 
 ;; Emit the fd job submission helper and actor-side fast paths.
 (def- xa-acr-dio-abi-fd ()
   (xa-std-parse-lisp
-    "(routine\"rt_acr_dio_fd_job\"(($x7 act op arg0 arg1))->(val)($x9(job(ptr->i64(alloca 128)))($x3(
-  i64->ptr job)16 op 24 arg0 32 arg1)(if(== op 23)(progn($x12(call\"rt_acr_dio_flock_identity\"job arg0 1)(
-  ret(fix-word(shl -9 3))))($x45 job 104 0))(progn($x3(i64->ptr job)40 0 48 0)))(call-void
-  \"rt_acr_dio_submit_and_wait\"act job)(if(and(== op 23)(==(load-acq i64(i64->ptr act)192)2))(call-void
-  \"rt_fatal_str\"(data\"acr_d_msg_killed\")))(ret(fix-word(shl($x6 job 56)3)))))(routine
-  \"rt_acr_io_fd_flock\"((fd_v val)(op_v val))->(val)($x9(act($x6(+(tc-load base)122888)0)opw(val->i64 op_v)
-  )($x16(or(== act 0)(and(!= opw 8)(!= opw 16)))\"rt_b_fd_flock\"fd_v op_v)(let*((nb i64(or opw 32))(probe
-  val(call\"rt_b_fd_flock\"fd_v(fix-word nb))))($x14(!=(val->i64 probe)(shl -11 3))probe)(tailcall
-  \"rt_acr_dio_fd_job\"act 23(sar(val->i64 fd_v)3)(sar nb 3)))))(routine\"rt_acr_io_fd_fdatasync\"((fd_v val
-  ))->(val)(impl(apple(tailcall\"rt_b_fd_fdatasync\"fd_v))(portable(let((act i64($x6(+(tc-load base)122888)0
-  )))($x16(== act 0)\"rt_b_fd_fdatasync\"fd_v)(call-void\"rt_w1s_chk_cap\"4)(if(!=(and(val->i64 fd_v)7)0)(
-  progn(call-void\"rt_err_not_num\")(ret(nil))))(let((fd i64(sar(val->i64 fd_v)3)))($x14(u> fd 2147483647)(
-  fix-word(shl -9 3)))(tailcall\"rt_acr_dio_fd_job\"act 24 fd 0))))))(routine\"rt_acr_io_fd_fsync_dir\"((
-  path val))->(val)(impl(apple(tailcall\"rt_b_fd_fsync_dir\"path))(portable(let((act i64($x6(+(tc-load base)
-  122888)0)))($x16(== act 0)\"rt_b_fd_fsync_dir\"path)(call-void\"rt_w1s_chk_cap\"4)(call-void
-  \"rt_w1s_str_check_no_nul\"path)($x8(obj(-(val->i64 path)2)scratch(ptr->i64(alloca 4096)))(let-mv((buf i64
-  )(cap i64))(call\"rt_acr_dio_detach_cstr\"(+ obj 16)($x6 obj 8)scratch)($x14(== buf 0)(fix-word(shl -12 3)
-  ))(let((res val(call\"rt_acr_dio_fd_job\"act 25 buf 0)))(call-void\"rt_acr_dio_free_buf\"buf cap)(ret res)
-  )))))))"))
+"(routine\"rt_acr_dio_fd_job\"(($x7 act op arg0 arg1))->(val)($x9(job(ptr->i64(alloca 128)))($x3(
+i64->ptr job)16 op 24 arg0 32 arg1)(if(== op 23)(progn($x12(call\"rt_acr_dio_flock_identity\"job arg0 1)(
+ret(fix-word(shl -9 3))))($x45 job 104 0))(progn($x3(i64->ptr job)40 0 48 0)))(call-void
+\"rt_acr_dio_submit_and_wait\"act job)(if(and(== op 23)(==(load-acq i64(i64->ptr act)192)2))(call-void
+\"rt_fatal_str\"(data\"acr_d_msg_killed\")))(ret(fix-word(shl($x6 job 56)3)))))(routine
+\"rt_acr_io_fd_flock\"((fd_v val)(op_v val))->(val)($x9(act($x6(+(tc-load base)122888)0)opw(val->i64 op_v)
+)($x16(or(== act 0)(and(!= opw 8)(!= opw 16)))\"rt_b_fd_flock\"fd_v op_v)(let*((nb i64(or opw 32))(probe
+val(call\"rt_b_fd_flock\"fd_v(fix-word nb))))($x14(!=(val->i64 probe)(shl -11 3))probe)(tailcall
+\"rt_acr_dio_fd_job\"act 23(sar(val->i64 fd_v)3)(sar nb 3)))))(routine\"rt_acr_io_fd_fdatasync\"((fd_v val
+))->(val)(impl(apple(tailcall\"rt_b_fd_fdatasync\"fd_v))(portable(let((act i64($x6(+(tc-load base)122888)0
+)))($x16(== act 0)\"rt_b_fd_fdatasync\"fd_v)(call-void\"rt_w1s_chk_cap\"4)(if(!=(and(val->i64 fd_v)7)0)(
+progn(call-void\"rt_err_not_num\")(ret(nil))))(let((fd i64(sar(val->i64 fd_v)3)))($x14(u> fd 2147483647)(
+fix-word(shl -9 3)))(tailcall\"rt_acr_dio_fd_job\"act 24 fd 0))))))(routine\"rt_acr_io_fd_fsync_dir\"((
+path val))->(val)(impl(apple(tailcall\"rt_b_fd_fsync_dir\"path))(portable(let((act i64($x6(+(tc-load base)
+122888)0)))($x16(== act 0)\"rt_b_fd_fsync_dir\"path)(call-void\"rt_w1s_chk_cap\"4)(call-void
+\"rt_w1s_str_check_no_nul\"path)($x8(obj(-(val->i64 path)2)scratch(ptr->i64(alloca 4096)))(let-mv((buf i64
+)(cap i64))(call\"rt_acr_dio_detach_cstr\"(+ obj 16)($x6 obj 8)scratch)($x14(== buf 0)(fix-word(shl -12 3)
+))(let((res val(call\"rt_acr_dio_fd_job\"act 25 buf 0)))(call-void\"rt_acr_dio_free_buf\"buf cap)(ret res)
+)))))))"))
 
 ;; Collect actor-side wrappers in declaration order for both runtime manifests.
 (def- xa-acr-dio-abi-routines ()
@@ -496,7 +496,7 @@
     (let* ((sp (string-find s " " p)) (end (if (fx< sp 0) n sp))
            (c1 (string-find s ":" p)) (c2 (string-find s ":" (fx+ c1 1))))
       (xa-acr-dio-sigs-unpack s (fx+ end 1) n
-        (cons (list (cat "rt_acr_" (sub s p c1)) (xa-acr-dio-tys s (fx+ c1 1) c2 nil) (xa-acr-dio-tys s (fx+ c2 1) end nil)) acc)))))
+        (xa-cl3 (cat "rt_acr_" (sub s p c1)) (xa-acr-dio-tys s (fx+ c1 1) c2 nil) (xa-acr-dio-tys s (fx+ c2 1) end nil) acc)))))
 
 ;; Return the exact signature allowlist matching every (routine ...) in xa-acr-dio-forms.
 (def xa-acr-dio-expected-sigs ()

@@ -35,6 +35,17 @@
 ;;; 2. LEB128 and primitive byte emitters (reversed accumulators)
 ;;; ============================================================================
 
+;; Non-inlined cons helper used by `xa-cl2`..`xa-cl5` to keep cold list-cons wrappers out-of-line.
+(def- xa-cl-push (x acc) (cons x acc))
+;; Prepend a 2-element list `(list a b)` onto accumulator `acc`.
+(def xa-cl2 (a b acc) (xa-cl-push (list a b) acc))
+;; Prepend a 3-element list `(list a b c)` onto accumulator `acc`.
+(def xa-cl3 (a b c acc) (xa-cl-push (list a b c) acc))
+;; Prepend a 4-element list `(list a b c d)` onto accumulator `acc`.
+(def xa-cl4 (a b c d acc) (xa-cl-push (list a b c d) acc))
+;; Prepend a 5-element list `(list a b c d e)` onto accumulator `acc`.
+(def xa-cl5 (a b c d e acc) (xa-cl-push (list a b c d e) acc))
+
 ;; Prepend a list of literal bytes (in forward order) onto a reversed accumulator.
 (def xa-obj-wasm-bs (xs acc)
   (if (null xs) acc (xa-obj-wasm-bs (cdr xs) (cons (car xs) acc))))
@@ -278,9 +289,9 @@
 ;; Compress a list of local valtypes into (count type) runs (reversed run list).
 (def- xa-obj-wasm-local-runs (ls cur cnt acc)
   (cond
-    ((null ls) (if (fx> cnt 0) (cons (list cnt cur) acc) acc))
+    ((null ls) (if (fx> cnt 0) (xa-cl2 cnt cur acc) acc))
     ((and (fx> cnt 0) (equal (car ls) cur)) (xa-obj-wasm-local-runs (cdr ls) cur (fx+ cnt 1) acc))
-    (t (xa-obj-wasm-local-runs (cdr ls) (car ls) 1 (if (fx> cnt 0) (cons (list cnt cur) acc) acc)))))
+    (t (xa-obj-wasm-local-runs (cdr ls) (car ls) 1 (if (fx> cnt 0) (xa-cl2 cnt cur acc) acc)))))
 ;; Encode local declaration runs (already in forward order).
 (def- xa-obj-wasm-enc-local-runs (rs acc)
   (if (null rs)
@@ -573,7 +584,7 @@
 (def- xa-obj-wasm-pp-flush (pend acc)
   (if (fx< pend 0) acc (xa-obj-wasm-pp-lop 33 pend acc)))
 ;; Push a local.get/set/tee (op 32/33/34) of local v as a (loc op v) placeholder, renumbered by xa-obj-wasm-pp-fix.
-(def- xa-obj-wasm-pp-lop (op v acc) (cons (list 'loc op v) acc))
+(def- xa-obj-wasm-pp-lop (op v acc) (xa-cl3 'loc op v acc))
 ;; Shift a branch label that leaves the body (label >= depth d) past the w wrapper blocks.
 (def- xa-obj-wasm-pp-lbl (v d w) (if (fx>= v d) (fx+ v w) v))
 ;; Copy br_table's k remaining labels, shifted by xa-obj-wasm-pp-lbl, returning (rest . acc).
@@ -757,7 +768,7 @@
        (xa-obj-wasm-pp-rw (car b) lp d w -1 0 cs (cdr b))))
     ((or (fx= op 16) (fx= op 18) (fx= op 210))
      (let ((r (xa-obj-wasm-pp-uleb xs 0 1)))
-       (xa-obj-wasm-pp-rw (cdr r) lp d w -1 0 (cons (car r) cs) (cons (list 'call op (car r)) acc))))
+       (xa-obj-wasm-pp-rw (cdr r) lp d w -1 0 (cons (car r) cs) (xa-cl3 'call op (car r) acc))))
     (t
      (let ((r (xa-obj-wasm-pp-copy-imm op xs (cons op acc)))
            (d2 (cond ((or (and (fx>= op 2) (fx<= op 4)) (fx= op 6)) (fx+ d 1)) ((fx= op 11) (fx- d 1)) (t d)))
@@ -804,7 +815,7 @@
     acc
     (let ((e (car winit)))
       (xa-obj-wasm-pp-wrap-pre (cdr winit)
-        (cons (list 'loc 33 (cdr e)) (cons 167 (cons (list 'loc 32 (car e)) acc)))))))
+        (xa-cl3 'loc 33 (cdr e) (cons 167 (xa-cl3 'loc 32 (car e) acc)))))))
 ;; Opcodes after which the operand stack is polymorphic (unreachable, br, br_table, return, the tail calls, throw).
 (def xa-obj-wasm-pp-noreturn-p (op)
   (or (fx= op 0) (fx= op 8) (fx= op 9) (fx= op 12) (fx= op 14) (fx= op 15) (fx= op 18) (fx= op 19)))
@@ -1024,7 +1035,7 @@
                         ((or (fx= x 3) (fx= x 2) (fx= x 4) (fx= x 6) (fx= x 11) (xa-obj-wasm-pp-cf-op-p x)) (cons pos lexit))
                         (t (cons lbar lexit))))
                 (ncstk (cond
-                         ((fx= x 3) (cons (list 'loop pos (get (at (at cfg 3) 5) pos)) cstk))
+                         ((fx= x 3) (xa-cl3 'loop pos (get (at (at cfg 3) 5) pos) cstk))
                          ((or (fx= x 2) (fx= x 4) (fx= x 6)) (cons 'other cstk))
                          ((fx= x 11) (if (pairp cstk) (cdr cstk) nil))
                          (t cstk)))
@@ -1350,7 +1361,7 @@
       (t (let* ((noeh-try (fx< trap-fn 0))
                 (tfn (if noeh-try (fx- -1 trap-fn) trap-fn))
                 (tail (if (fx= w 2) (xa-obj-wasm-end (xa-obj-wasm-return (xa-obj-wasm-end (car r)))) (xa-obj-wasm-end (car r))))
-                (a1 (cons (list 'call 16 tfn) tail))
+                (a1 (xa-cl3 'call 16 tfn tail))
                 (a2 (if noeh-try (xa-obj-wasm-return (xa-be-wasm-push-zero-rets rv a1)) (xa-obj-wasm-unreachable a1))))
            (cons (if o2-p (xa-obj-wasm-pp-opt2 a2 np locals w has-nld) a2) (cons tfn (cdr r))))))))
 ;; Rewrite pass plus trap block wrapper of xa-obj-wasm-pp-body, returning (body-rev . call-targets).
@@ -1397,7 +1408,7 @@
                 (n (if is-loc (let ((l (get lmap v))) (if (null l) v l)) (get remap v)))
                 (ub (xa-obj-wasm-uleb n nil))
                 (tlen1 (fx+ tlen (fx+ 1 (xa-obj-wasm-len ub))))
-                (luse1 (if is-loc (put luse n (cons (list (nth 1 x) tlen1 tlen) (get luse n))) luse)))
+                (luse1 (if is-loc (put luse n (xa-cl3 (nth 1 x) tlen1 tlen (get luse n))) luse)))
            (xa-obj-wasm-pp-fix-dbg (cdr rev) remap lmap (cons (nth 1 x) (xa-obj-wasm-bs ub out))
              tlen1 ds luse1)))))
     (t (xa-obj-wasm-pp-fix-dbg (cdr rev) remap lmap (cons (car rev) out) (fx+ tlen 1) ds luse))))
@@ -1426,7 +1437,7 @@
     ((null (get seen i)) (xa-obj-wasm-pp-keep (cdr fs) (fx+ i 1) seen remap acc))
     (t (let ((f (car fs)))
          (xa-obj-wasm-pp-keep (cdr fs) (fx+ i 1) seen remap
-           (cons (list (nth 0 f) (nth 1 f) (xa-obj-wasm-pp-fix (nth 2 f) remap (nth 4 f) nil)) acc))))))
+           (xa-cl3 (nth 0 f) (nth 1 f) (xa-obj-wasm-pp-fix (nth 2 f) remap (nth 4 f) nil) acc))))))
 ;; Accumulate call-site counts of targets `ts` into `m`.
 (def- xa-obj-wasm-pp-add-calls (ts m)
   (if (null ts) m (xa-obj-wasm-pp-add-calls (cdr ts) (xa-obj-wasm-pp-inc m (car ts)))))
@@ -1454,7 +1465,7 @@
     (reverse acc)
     (let ((f (cdr (cdr (car es)))))
       (xa-obj-wasm-pp-hot-keep (cdr es) remap
-        (cons (list (nth 0 f) (nth 1 f) (xa-obj-wasm-pp-fix (nth 2 f) remap (nth 4 f) nil)) acc)))))
+        (xa-cl3 (nth 0 f) (nth 1 f) (xa-obj-wasm-pp-fix (nth 2 f) remap (nth 4 f) nil) acc)))))
 ;; Compare two `(neg-cnt . (old-idx . fn-rec))` entries deterministically by `(neg-cnt, old-idx)` ascending.
 (def- xa-obj-wasm-pp-hot-lt (a b)
   (or (fx< (car a) (car b))
@@ -1504,7 +1515,7 @@
     (t (let* ((f (car fs))
               (fxr (xa-obj-wasm-pp-fix-dbg (nth 2 f) remap (nth 4 f) nil 0 nil (map))))
          (xa-obj-wasm-pp-keep-dbg (cdr fs) (fx+ i 1) seen remap
-           (cons (list (nth 0 f) (nth 1 f) (nth 0 fxr)) acc)
+           (xa-cl3 (nth 0 f) (nth 1 f) (nth 0 fxr) acc)
            (cons (nth 1 fxr) dacc)
            (cons (cons (nth 4 f) (nth 2 fxr)) lacc))))))
 ;; Like `xa-obj-wasm-pp-hot-keep`, returning `(list funcs-fwd exact-dbg-rows-fwd lmaps-fwd)`.
@@ -1514,7 +1525,7 @@
     (let* ((f (cdr (cdr (car es))))
            (fxr (xa-obj-wasm-pp-fix-dbg (nth 2 f) remap (nth 4 f) nil 0 nil (map))))
       (xa-obj-wasm-pp-hot-keep-dbg (cdr es) remap
-        (cons (list (nth 0 f) (nth 1 f) (nth 0 fxr)) acc)
+        (xa-cl3 (nth 0 f) (nth 1 f) (nth 0 fxr) acc)
         (cons (nth 1 fxr) dacc)
         (cons (cons (nth 4 f) (nth 2 fxr)) lacc)))))
 ;; Like `xa-obj-wasm-pp-shake`, returning `(list funcs remap exact-dbg-rows lmaps)` with exact post-shake byte offsets.
@@ -1911,7 +1922,7 @@
                        seen st acc blks))
                     (t
                      (xa-obj-wasm-dw-var-dies (cdr dlocs) vmap lvt lmap luse np ty-map stmts low sz name-fins inl-ranges
-                       seen (cdr sr) acc (cons (list abs-lo abs-hi vdie) blks)))))))))))))
+                       seen (cdr sr) acc (xa-cl3 abs-lo abs-hi vdie blks)))))))))))))
 ;; Encode all Wasm `DW_TAG_subprogram` DIEs (with params, locals and inlined children): `(bytes-list . st1)`.
 (def- xa-obj-wasm-dw-sub-dies (subs funs ftypes dbg-vmaps inlm ty-map abs-map st acc)
   (if (null subs)
@@ -2131,7 +2142,7 @@
     (reverse acc)
     (let ((f (car fs)))
       (xa-obj-wasm-pp-grew-funcs (cdr fs) gm
-        (cons (list (nth 0 f) (nth 1 f) (xa-obj-wasm-pp-grew-body (nth 2 f) gm nil)) acc)))))
+        (xa-cl3 (nth 0 f) (nth 1 f) (xa-obj-wasm-pp-grew-body (nth 2 f) gm nil) acc)))))
 ;; Rewrite global export indices (`kind == 3`) using old->new global map `gm`.
 (def- xa-obj-wasm-pp-grew-exps (exps gm acc)
   (if (null exps)
