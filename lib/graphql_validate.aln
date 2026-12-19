@@ -37,7 +37,24 @@
           (dup-report (cdr xs) (put m x 0) rule pre (cons (verr rule (cat pre (clip x) "\".")) acc))
           (dup-report (cdr xs) m rule pre acc)))))
 
-  ;; One error per name occurring more than once in xs (fast-paths 2-item lists without a map).
+  ;; True when string x occurs in short list xs (used only for lists bounded to <= 6 items).
+  (def- list-has-str? ((x str) (xs (list str))) -> bool
+    (and (pairp xs) (or (equal x (car xs)) (list-has-str? x (cdr xs)))))
+
+  ;; True when xs has at most k elements (O(min(len, k))).
+  (def- short-list? ((xs (list str)) (k i64)) -> bool
+    (cond ((null xs) t) ((fx<= k 0) nil) (t (short-list? (cdr xs) (fx- k 1)))))
+
+  ;; Reports duplicate names in short list xs (<= 6 items) in first-occurrence order without allocating a map.
+  (def- dup-names-small ((xs (list str)) (seen (list str)) (rule str) (pre str) (acc (list str))) -> (list str)
+    (if (null xs)
+      acc
+      (let ((x (car xs)) (tl (cdr xs)))
+        (if (and (not (list-has-str? x seen)) (list-has-str? x tl))
+          (dup-names-small tl (cons x seen) rule pre (cons (verr rule (cat pre (clip x) "\".")) acc))
+          (dup-names-small tl seen rule pre acc)))))
+
+  ;; One error per name occurring more than once in xs (zero-map fast path for <= 6 items, O(n) map above).
   (def- dup-names ((xs (list str)) (rule str) (pre str) (acc (list str))) -> (list str)
     (cond
       ((or (null xs) (null (cdr xs))) acc)
@@ -45,6 +62,7 @@
        (if (equal (car xs) (car (cdr xs)))
          (cons (verr rule (cat pre (clip (car xs)) "\".")) acc)
          acc))
+      ((short-list? xs 6) (dup-names-small xs nil rule pre acc))
       (t (dup-report xs (count-names xs (make-map)) rule pre acc))))
 
   ;; Set of names.
@@ -64,6 +82,17 @@
             (let ((fu (car fi)) (sp (cdr fi)))
               (op-closure (append sp (cdr stack)) info (put seen (car stack) t) (append fu uses)
                 (fx- budget (fx+ 1 (fx+ (len fu) (len sp)))))))))))
+
+  ;; NoUndefinedVariables over short defined list (<= 6 items) without allocating a map.
+  (def- undef-errs-small ((uses (list str)) (defined (list str)) (op str) (acc (list str))) -> (list str)
+    (if (null uses)
+      acc
+      (undef-errs-small (cdr uses) defined op
+        (if (list-has-str? (car uses) defined)
+          acc
+          (cons (verr "NoUndefinedVariables"
+                  (cat "Variable \"$" (clip (car uses)) "\" is not defined" (if (fx= (len op) 0) "." (cat " by operation " (qn op) "."))))
+            acc)))))
 
   ;; NoUndefinedVariables: one error per usage (in the operation and its fragments) of an undefined variable.
   (def- undef-errs ((uses (list str)) (defined (map str bool)) (op str) (acc (list str))) -> (list str)
@@ -135,9 +164,15 @@
                  ((ast/VObj fields) (u-val-work (if (null fields) s1 (cons (GVArgs fields) s1)) acc))
                  (_ (u-val-work s1 acc))))))))))
 
-  ;; Variable names used in argument values in O(1) call stack.
+  ;; Variable names used in argument values with zero GValW allocation for scalar arguments.
   (def- u-args ((as (list ast/GArg)) (acc (list str))) -> (list str)
-    (if (null as) acc (u-val-work (list (GVArgs as)) acc)))
+    (if (null as)
+      acc
+      (match (ast/garg-value (car as))
+        ((ast/VVar name) (u-args (cdr as) (cons name acc)))
+        ((ast/VList items) (u-args (cdr as) (if (null items) acc (u-val-work (list (GVList items)) acc))))
+        ((ast/VObj fields) (u-args (cdr as) (if (null fields) acc (u-val-work (list (GVArgs fields)) acc))))
+        (_ (u-args (cdr as) acc)))))
 
   ;; Variable names used in directive arguments.
   (def- u-dirs ((ds (list ast/GDir)) (acc (list str))) -> (list str)
@@ -322,6 +357,18 @@
           ((ast/DOp _ _ vars _ _) (dup-names (var-names vars nil) "UniqueVariableNames" "There can be only one variable named \"$" acc))
           (_ acc)))))
 
+  ;; NoUnusedVariables over short uses list (<= 6 items) without allocating a map.
+  (def- unused-errs-small ((vars (list ast/GVarDef)) (used (list str)) (op str) (acc (list str))) -> (list str)
+    (if (null vars)
+      acc
+      (let ((name (ast/gvardef-name (car vars))))
+        (unused-errs-small (cdr vars) used op
+          (if (list-has-str? name used)
+            acc
+            (cons (verr "NoUnusedVariables"
+                    (cat "Variable \"$" (clip name) "\" is never used" (if (fx= (len op) 0) "." (cat " in operation " (qn op) "."))))
+              acc))))))
+
   ;; NoUnusedVariables: one error per variable definition never used by the operation or its fragments.
   (def- unused-errs ((vars (list ast/GVarDef)) (used (map str bool)) (op str) (acc (list str))) -> (list str)
     (if (null vars)
@@ -365,7 +412,20 @@
           (obj-dups (cdr fs) seen (cons (verr "UniqueInputFieldNames" (cat "There can be only one input field named " (qn name) ".")) acc))
           (obj-dups (cdr fs) (put seen name t) acc)))))
 
-  ;; Checks one VObj's immediate field names for UniqueInputFieldNames (fast-paths 2-field objects).
+  ;; True when argument list fs has at most k items (O(min(len, k))).
+  (def- short-args? ((fs (list ast/GArg)) (k i64)) -> bool
+    (cond ((null fs) t) ((fx<= k 0) nil) (t (short-args? (cdr fs) (fx- k 1)))))
+
+  ;; UniqueInputFieldNames for short object values (<= 6 fields) without allocating a map.
+  (def- obj-dups-small ((fs (list ast/GArg)) (seen (list str)) (acc (list str))) -> (list str)
+    (if (null fs)
+      acc
+      (let ((name (ast/garg-name (car fs))))
+        (if (list-has-str? name seen)
+          (obj-dups-small (cdr fs) seen (cons (verr "UniqueInputFieldNames" (cat "There can be only one input field named " (qn name) ".")) acc))
+          (obj-dups-small (cdr fs) (cons name seen) acc)))))
+
+  ;; Checks one VObj's immediate field names for UniqueInputFieldNames (zero-map fast path for <= 6 fields).
   (def- w-check-obj ((fields (list ast/GArg)) (w Walk)) -> Walk
     (cond
       ((or (null fields) (null (cdr fields))) w)
@@ -374,6 +434,7 @@
          (if (equal n0 (ast/garg-name (car (cdr fields))))
            (walk-with-objerrs w (cons (verr "UniqueInputFieldNames" (cat "There can be only one input field named " (qn n0) ".")) (walk-objerrs w)))
            w)))
+      ((short-args? fields 6) (walk-with-objerrs w (obj-dups-small fields nil (walk-objerrs w))))
       (t (walk-with-objerrs w (obj-dups fields (make-map) (walk-objerrs w))))))
 
   ;; Self-tail-recursive value/object-field walker over explicit GValW stack (O(1) Wasm32 stack).
@@ -404,9 +465,14 @@
       ((ast/VObj fields) (if (null fields) w (w-val-work (list (GVArgs fields)) (w-check-obj fields w))))
       (_ w)))
 
-  ;; Walks the values of named items in O(1) call stack.
+  ;; Walks the values of named items directly with zero GValW allocation for scalar arguments.
   (def- w-fields ((as (list ast/GArg)) (w Walk)) -> Walk
-    (if (null as) w (w-val-work (list (GVArgs as)) w)))
+    (if (null as)
+      w
+      (match (ast/garg-value (car as))
+        ((ast/VList items) (w-fields (cdr as) (if (null items) w (w-val-work (list (GVList items)) w))))
+        ((ast/VObj fields) (w-fields (cdr as) (if (null fields) w (w-val-work (list (GVArgs fields)) (w-check-obj fields w)))))
+        (_ (w-fields (cdr as) w)))))
 
   ;; UniqueArgumentNames for a field's or directive's arguments, then their values (fast-paths 2-arg calls).
   (def- w-args ((as (list ast/GArg)) (w Walk)) -> Walk
@@ -524,6 +590,21 @@
            (scan-ops (cdr ds) has-frags (cons (make-opscan name vars uses sps) oacc) (if (null sps) sacc (append sps sacc)))))
         (_ (scan-ops (cdr ds) has-frags oacc sacc)))))
 
+  ;; True when every spread name in sps exists in fragment map info.
+  (def- all-known-sps? ((sps (list str)) (info FragInfo)) -> bool
+    (or (null sps) (and (has info (car sps)) (all-known-sps? (cdr sps) info))))
+
+  ;; True when every fragment definition's spreads exist in info (valid only when fragment names are unique).
+  (def- all-frag-sps-known? ((ds (list ast/GDef)) (info FragInfo)) -> bool
+    (if (null ds)
+      t
+      (match (car ds)
+        ((ast/DFrag name _ _ _)
+         (match (res/map-get-opt info name)
+           ((res/Some fi) (and (all-known-sps? (cdr fi) info) (all-frag-sps-known? (cdr ds) info)))
+           ((res/None) nil)))
+        (_ (all-frag-sps-known? (cdr ds) info)))))
+
   ;; Runs both variable rules over pre-scanned operations without re-walking AST selections.
   (def- r-vars-scanned ((ops (list OpScan)) (info FragInfo) (has-frags bool) (budget i64)
                         (undef (list str)) (unused (list str))) -> (values (list str) (list str) i64)
@@ -537,9 +618,18 @@
                 (if (and has-frags (pairp sps))
                   (op-closure sps info (make-map) own (fx- budget (fx+ (len vars) (fx+ 1 (len own)))))
                   (values own (fx- budget (fx+ (len vars) (fx+ 1 (len own))))))
-            (r-vars-scanned (cdr ops) info has-frags b1
-              (if (null uses) undef (undef-errs uses (if (null vars) (map) (name-set (var-names vars nil) (make-map))) name undef))
-              (if (null vars) unused (unused-errs vars (if (null uses) (map) (name-set uses (make-map))) name unused))))))))
+            (let* ((vnames (if (null vars) nil (var-names vars nil)))
+                   (u1 (cond
+                         ((null uses) undef)
+                         ((null vnames) (undef-errs-small uses nil name undef))
+                         ((short-list? vnames 6) (undef-errs-small uses vnames name undef))
+                         (t (undef-errs uses (name-set vnames (make-map)) name undef))))
+                   (u2 (cond
+                         ((null vars) unused)
+                         ((null uses) (unused-errs-small vars nil name unused))
+                         ((short-list? uses 6) (unused-errs-small vars uses name unused))
+                         (t (unused-errs vars (name-set uses (make-map)) name unused)))))
+              (r-vars-scanned (cdr ops) info has-frags b1 u1 u2)))))))
 
   ;; Runs all twelve rules with a work budget for the variable rules; shares single-pass scans across fragment and
   ;; variable rules and skips inapplicable passes in O(1), preserving exact rule error order.
@@ -553,10 +643,12 @@
              (a2 (if (fx> n-ops 1) (r-lone-anon ds a1) a1))
              (a3 (if (fx> n-frags 1) (r-frag-names ds (make-map) a2) a2)))
         (bind (ops opsps) (if has-ops (scan-ops ds has-frags nil nil) (values nil nil))
-          (let* ((a4 (if (or has-ops has-frags) (r-known ds info a3) a3))
+          (let* ((uniq-frags (and has-frags (fx= n-frags (len info))))
+                 (all-known (and uniq-frags (all-known-sps? opsps info) (all-frag-sps-known? ds info)))
+                 (a4 (if (and (or has-ops has-frags) (not all-known)) (r-known ds info a3) a3))
                  (a5 (if has-frags (r-unused-frags ds (if (pairp opsps) (reach-all opsps info (make-map)) (map)) a4) a4))
                  (a6 (if has-frags
-                       (let ((cinfo (if (fx= n-frags (len info)) info (cycle-info-union ds (make-map)))))
+                       (let ((cinfo (if uniq-frags info (cycle-info-union ds (make-map)))))
                          (r-cycles nil ds cinfo (make-map) a5))
                        a5))
                  (a7 (if has-ops (r-var-names ds a6) a6))

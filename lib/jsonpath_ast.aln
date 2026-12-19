@@ -10,7 +10,9 @@
           ArgLit ArgQuery ArgFn ArgLogic CmpLit
           CmpQuery CmpFn ExOr ExAnd ExNot
           ExExists ExFn ExCmp PrLit PrQuery
-          APrim AExpr parse-slice-rest)
+          APrim AExpr parse-slice-rest
+          rel-field-name FastPred make-fastpred fastpred-op fastpred-key fastpred-kcost fastpred-lit
+          FastFilt make-fastfilt fastfilt-stop-on fastfilt-ps compile-fast-filter)
   (import jsonpath_lex :as lex)
 
   ;; One selector: member name, wildcard, array index, slice (omitted parts hold slice-none), filter, or a constant-false
@@ -207,4 +209,50 @@
     (cond
       ((null sels) t)
       ((match (car sels) ((SelFilter _) nil) (_ t)) (countable? (cdr sels)))
-      (t nil))))
+      (t nil)))
+
+  ;; Extracts the field name when c is a 1-segment relative singular field query @.k, else nil.
+  (def- (rel-field-name a) ((c (JpCmp a))) -> (? str)
+    (match c
+      ((CmpQuery q)
+       (if (and (jpquery-rel q) (jpquery-singular q))
+         (let ((segs (jpquery-segs q)))
+           (if (and (pairp segs) (null (cdr segs)))
+             (match (car segs)
+               ((SegChild sels)
+                (if (and (pairp sels) (null (cdr sels)))
+                  (match (car sels) ((SelName k) k) (_ nil))
+                  nil))
+               (_ nil))
+             nil))
+         nil))
+      (_ nil)))
+
+  ;; Precompiled simple comparison predicate @.key <op> lit with precomputed key text-cost.
+  (struct (FastPred a) (op i64) (key str) (kcost i64) (lit a))
+
+  ;; Precompiled filter expression for zero-trampoline array filtering (stop-on = nil for And, t for Or).
+  (struct (FastFilt a) (stop-on bool) (ps (list (FastPred a))))
+
+  ;; Converts one ExCmp into a FastPred when it has the form @.k <op> lit, else nil.
+  (def- (extract-pred a) ((e (JpExpr a))) -> (? (FastPred a))
+    (match e
+      ((ExCmp op l r)
+       (let ((k (rel-field-name l)))
+         (if k (match r ((CmpLit lit) (make-fastpred op k (fxshr (len k) 6) lit)) (_ nil)) nil)))
+      (_ nil)))
+
+  ;; Extracts a list of FastPreds from xs, returning nil if any element is not a simple @.k <op> lit comparison.
+  (def- (extract-preds a) ((xs (list (JpExpr a))) (acc (list (FastPred a)))) -> (list (FastPred a))
+    (if (null xs)
+      (reverse acc)
+      (let ((p (extract-pred (car xs))))
+        (if p (extract-preds (cdr xs) (cons p acc)) nil))))
+
+  ;; Compiles a filter expression once per array into FastFilt when every term is @.k <op> lit, else nil.
+  (def- (compile-fast-filter a) ((e (JpExpr a))) -> (? (FastFilt a))
+    (match e
+      ((ExCmp _ _ _) (let ((p (extract-pred e))) (if p (make-fastfilt nil (list p)) nil)))
+      ((ExAnd xs) (if (null xs) nil (let ((ps (extract-preds xs nil))) (if (pairp ps) (make-fastfilt nil ps) nil))))
+      ((ExOr xs) (if (null xs) nil (let ((ps (extract-preds xs nil))) (if (pairp ps) (make-fastfilt t ps) nil))))
+      (_ nil))))
