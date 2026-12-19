@@ -4257,6 +4257,14 @@
   (if (<= n 0) (cat "(and " (bytes-concat acc) ")")
     (mk-flat-and (- n 1) (cons " (State-flag s)" acc))))
 
+;; Build alternating (or (and ...)) tree of depth d with width w leaves per level to test depth & expr-node caps.
+(def- mk-alt-bool ((d i64) (w i64) (use-or bool)) -> str
+  (if (<= d 0) "(State-flag s)"
+    (let ((inner (mk-alt-bool (- d 1) w (not use-or)))
+          (op (if use-or "or" "and"))
+          (tail (rep-str (- w 1) " (State-flag s)" nil)))
+      (cat "(" op " " inner tail ")"))))
+
 ;; Build k right-nested str-cat copies of atom to probe pre-flattening C frame-arena exhaustion (Sol H2b/L1).
 (def- mk-right-cat ((k i64) (atom str)) -> str
   (if (<= k 1) atom (cat "(str-cat " atom " " (mk-right-cat (- k 1) atom) ")")))
@@ -4348,6 +4356,20 @@
                        (str-contains? pxd-sw "let _v0 = ")
                        (str-contains? pxd-sw "if _v0 <= 256 || ("))
                   "wave3 r4 seal: dynamic lazy count uses actual runtime count in Compose & SwiftUI guards"))
+         ;; 2a. Fixed-height lazy list at exact Q4 boundary (h=4335 = 255*17, total=1000) must NOT hide on .dp px rounding
+         (fx4335-src (cat "(struct State (n i64))\n(def init () -> State (make-State 1000))\n(def update ((s State) (e Event)) (cons s nil))\n"
+                          "(def view ((s State)) (v-box 1 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) (vec (v-lazy-list 2 (make-style 3200 4335 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) 1 (State-n s) 17 0 0 0 0 0))))\n"
+                          "(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"row\"))\n"))
+         (fx4335-kt (kt/kotlin-ok-files (kt/aot-compile-kotlin-src fx4335-src (nc/make-kotlinemitopts "Fix4335" "com.w3.fx4" t nil 2 63))))
+         (fx4335-ui (find-kt-content fx4335-kt "Fix4335Ui.kt"))
+         (fx4335-sw0 (dn/aot-compile-swift-direct-eject fx4335-src (nc/make-swiftemitopts "Fix4335" t nil 2 63)))
+         (fx4335-sw (if (null fx4335-sw0) "" fx4335-sw0))
+         (_ (need (and (str-contains? fx4335-ui "fun Fix4335DirectView()")
+                       (str-contains? fx4335-ui "val _rp = (17f / 16f).dp.roundToPx(); if (!_c.hasBoundedHeight || _rp <= 0)")
+                       (not (str-contains? fx4335-ui "_vh > 4335L"))
+                       (not (null fx4335-sw0))
+                       (not (str-contains? fx4335-sw "GeometryReader")))
+                  "wave3 r5 seal: fixed-height lazy list at exact 255*ih Q4 boundary skips _vh check (no .dp rounding hide)"))
          ;; 2b. Root v-text and root v-spacer stretch to full viewport on both Compose & SwiftUI (Opus M1)
          (rt-src (cat "(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (e Event)) (cons s nil))\n"
                       "(def view ((s State)) (v-node 4 1 (vec (make-prop 100 \"x\") (make-prop 15 1) (make-prop 1 16711935)) nil nil (make-style -1 -1 0 536870911 0 536870911 32 32 32 32 0 0 1 -1 3 0 255 0) nil))\n"))
@@ -4380,7 +4402,7 @@
          (nt-sw0 (dn/aot-compile-swift-direct-eject nt-src (nc/make-swiftemitopts "NestT" t nil 2 63)))
          (nt-sw (if (null nt-sw0) "" nt-sw0))
          (_ (need (and (not (null nt-sw0)) (str-contains? nt-sw "as Swift.String"))
-                  "wave3 r2/r3 seal: 5-deep binary if-inside-str-cat + 120-deep nested and + empty (and) eligible"))
+                  "wave3 r2/r3/r5 seal: 5-deep binary if-inside-str-cat + 63-deep nested and + empty (and) eligible"))
          (ns0 (str-find-idx nt-sw "public struct NestTDirectState" 0))
          (ns1 (str-find-idx nt-sw "#endif" ns0))
          (_ (write-file (cat dd "/nest_sw.swift")
@@ -4695,6 +4717,9 @@
          (rcat16 (mk-right-cat 16 "(State-k s)"))
          (bool65 (mk-flat-and 65 nil))
          (bool1000 (mk-flat-and 1000 nil))
+         (alt18 (mk-alt-bool 18 2 t))
+         (alt28 (mk-alt-bool 28 64 t))
+         (wide-bool (cat "(or " (rep-str 5 (cat " " (mk-flat-and 64 nil)) nil) ")"))
          (neg-cases
            (list
              ;; 0: listId == 0
@@ -4746,7 +4771,15 @@
              ;; 23 (Sol M4): padded v-lazy-list (C places rows at (0,0) with full outer list width)
              "(struct State (n i64))\n(def init () -> State (make-State 3))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-lazy-list 1 (make-style -1 -1 0 536870911 0 536870911 320 0 0 480 0 0 1 -1 3 0 255 0) 1 (State-n s) 640 0 0 0 0 0))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"
              ;; 24 (Sol M5): non-constant str-byte-len fails closed (avoids O(N) Kotlin UTF-8 ByteArray allocation)
-             "(struct State (b bool))\n(def init () -> State (make-State t))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) (int->str (str-byte-len (if (State-b s) \"ab\" \"cde\")))))\n"))
+             "(struct State (b bool))\n(def init () -> State (make-State t))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) (int->str (str-byte-len (if (State-b s) \"ab\" \"cde\")))))\n"
+             ;; 25 (Sol R5): 18-deep alternating or/and exceeds strict expression nesting depth <= 16
+             (cat "(struct State (flag bool))\n(def init () -> State (make-State t))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) (if " alt18 " \"ok\" \"bad\")))\n")
+             ;; 26 (Sol R5 H1): 28-deep alternating or/and with 64 leaves/level (1792 ops) falls back cleanly (no kotlinc StackOverflowError)
+             (cat "(struct State (flag bool))\n(def init () -> State (make-State t))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) (if " alt28 " \"ok\" \"bad\")))\n")
+             ;; 27 (Sol R5): wide shallow (or (and 64) x 5) = 320 leaves exceeds single-expr 256-node cap
+             (cat "(struct State (flag bool))\n(def init () -> State (make-State t))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) (if " wide-bool " \"ok\" \"bad\")))\n")
+             ;; 28 (Sol R5): stretched auto-height lazy list inside fixed h=4336 box exceeds 255*17 Q4 limit statically
+             "(struct State (n i64))\n(def init () -> State (make-State 1000))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-box 1 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) (vec (v-box 2 (make-style 3200 4336 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (vec (v-lazy-list 3 (default-style) 1 (State-n s) 17 0 0 0 0 0))))))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"row\"))\n"))
          (_ (check-w3-neg-cases neg-cases 0)))
     0))
 
