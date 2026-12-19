@@ -404,11 +404,11 @@
 
   ;; Verify one listed SegEntry directly in place over an ext-bytes view (ADMS v1 or v2), returning (ver . (opt-vv . vc)).
   (def- verify-one-seg-ext-v2 ((m sg/Manifest) (se sg/SegEntry) (seg-map (map str ext-bytes)) (open-verify i64)
-                               (vc vv/VerifiedCache))
+                               (vc vv/VerifiedCache) (keep-lazy bool))
       -> (res/Result (pair i64 (pair (? (pair sg/SegHeader vv/VerifiedView)) vv/VerifiedCache)) RecErr)
     (let ((nm (sg/segentry-name se)) (ek (sg/segentry-kind se)))
       (cond
-        ((fx< (len nm) 0) (verify-one-seg-ext-v2 m se seg-map open-verify vc))
+        ((fx< (len nm) 0) (verify-one-seg-ext-v2 m se seg-map open-verify vc keep-lazy))
         ((or (fx< ek (sg/SEG-KIND-GENESIS)) (fx> ek (sg/SEG-KIND-VECTOR))
              (and (fx= ek (sg/SEG-KIND-GENESIS)) (not (equal nm "genesis.adms"))))
          (rec-err (RecSegmentCorrupt)))
@@ -435,10 +435,11 @@
                     ((res/Err _) (rec-err (RecSegmentCorrupt)))
                     ((res/Ok lpr)
                      (let* ((h (car lpr))
-                            (he (verify-seg-header-against-manifest m se b h)))
+                            (he (verify-seg-header-against-manifest m se b h))
+                            (vp (if keep-lazy (cons h (car (cdr lpr))) nil)))
                        (if (not (null he))
                          (rec-err he)
-                         (res/Ok (cons ver (cons (cons h (car (cdr lpr))) (cdr (cdr lpr))))))))))
+                         (res/Ok (cons ver (cons vp (cdr (cdr lpr))))))))))
                  (t
                   (let* ((crc-len (fx- n (sg/ADMS-TRAILER-BYTES)))
                          (computed (ext-bytes-crc32c 0 b 0 crc-len)))
@@ -457,7 +458,8 @@
   ;; and returning (vers . (pre-verified-row-views . updated-vcache)) (1x CRC & 1x ADMB footer verify!).
   (def- verify-segs-loop-ext-v2 ((m sg/Manifest) (segs (list sg/SegEntry)) (seg-map (map str ext-bytes))
                                  (open-verify i64) (saw-gen bool) (saw-v2 bool) (vers (map str i64))
-                                 (views (map str (pair sg/SegHeader vv/VerifiedView))) (vc vv/VerifiedCache))
+                                 (views (map str (pair sg/SegHeader vv/VerifiedView))) (vc vv/VerifiedCache)
+                                 (keep-lazy bool))
       -> (res/Result (pair (map str i64) (pair (map str (pair sg/SegHeader vv/VerifiedView)) vv/VerifiedCache)) RecErr)
     (if (null segs)
       (let ((has-feat (not (fx= (fxand (sg/manifest-feat-flags m) (sg/ADMN-FEAT-ADMS-V2)) 0))))
@@ -466,7 +468,7 @@
           ((not (eq has-feat saw-v2)) (res/Err (RecSegmentCorrupt)))
           (t (res/Ok (cons vers (cons views vc))))))
       (let ((se (car segs)))
-        (match (verify-one-seg-ext-v2 m se seg-map open-verify vc)
+        (match (verify-one-seg-ext-v2 m se seg-map open-verify vc keep-lazy)
           ((res/Err e) (res/Err e))
           ((res/Ok pr)
            (let* ((ver (car pr))
@@ -478,18 +480,18 @@
              (verify-segs-loop-ext-v2 m (cdr segs) seg-map open-verify
                                       (or saw-gen (fx= (sg/segentry-kind se) (sg/SEG-KIND-GENESIS)))
                                       (or saw-v2 (fx= ver (sg/ADMS-V2-VERSION)))
-                                      (put vers nm ver) views1 vc1)))))))
+                                      (put vers nm ver) views1 vc1 keep-lazy)))))))
 
   ;; Verify all listed segments with explicit open-verify mode threading vcache, returning (seg-vers . (views . vc1)).
   (def verify-segments-ext-v2-views-vc ((m sg/Manifest) (seg-map (map str ext-bytes)) (open-verify i64)
                                         (vc vv/VerifiedCache))
       -> (res/Result (pair (map str i64) (pair (map str (pair sg/SegHeader vv/VerifiedView)) vv/VerifiedCache)) RecErr)
-    (verify-segs-loop-ext-v2 m (sg/manifest-segs m) seg-map open-verify nil nil (map) (map) vc))
+    (verify-segs-loop-ext-v2 m (sg/manifest-segs m) seg-map open-verify nil nil (map) (map) vc t))
 
   ;; Verify all listed segments with explicit open-verify mode, returning (seg-vers . eager-row-views) (1x CRC!).
   (def verify-segments-ext-v2-views ((m sg/Manifest) (seg-map (map str ext-bytes)) (open-verify i64))
       -> (res/Result (pair (map str i64) (map str (pair sg/SegHeader vv/VerifiedView))) RecErr)
-    (match (verify-segments-ext-v2-views-vc m seg-map open-verify (vv/vv-cache-new 0))
+    (match (verify-segs-loop-ext-v2 m (sg/manifest-segs m) seg-map open-verify nil nil (map) (map) (vv/vv-cache-new 0) nil)
       ((res/Err e) (res/Err e))
       ((res/Ok pr) (res/Ok (cons (car pr) (car (cdr pr)))))))
 
