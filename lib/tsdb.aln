@@ -444,16 +444,25 @@
   (def- parts-len ((ps (list Part)) (acc i64)) -> i64
     (if (null ps) acc (parts-len (cdr ps) (fx+ acc (fx- (part-b (car ps)) (part-a (car ps)))))))
 
-  ;; Copies the kept timestamps of parts into one vector from offset o (fixnum path).
+  ;; Copies the kept timestamps of parts into one vector from offset o (unit-step vectorizable copy).
   (def- concat-ts ((ps (list Part)) (o i64) (out !i64-vec)) -> i64-vec
     (if (null ps) out
-      (let ((pt (car ps)))
-        (concat-ts (cdr ps) (fx+ o (fx- (part-b pt) (part-a pt))) (copy-ts (g/samples-ts (part-sm pt)) (part-a pt) (part-b pt) (fx- o (part-a pt)) out)))))
+      (let* ((pt (car ps)) (a (part-a pt)) (m (fx- (part-b pt) a)))
+        (concat-ts (cdr ps) (fx+ o m) (copy-ts (g/samples-ts (part-sm pt)) a o 0 m out)))))
 
-  ;; Copies v[i..b) into out at i + d while every element is a fixnum.
-  (def- copy-ts ((v i64-vec) (i i64) (b i64) (d i64) (out !i64-vec)) -> !i64-vec
-    (if (fx>= i b) out
-      (let ((x (i64-vec-ref v i))) (copy-ts v (fx+ i 1) b d (i64-vec-set out (fx+ d i) (if (fixnump x) x 0))))))
+  ;; 4x-unrolled unit-step copy of fixnum v[a..a+m) into out[o..o+m) (cuts loop overhead 4x!).
+  (def- copy-ts ((v i64-vec) (a i64) (o i64) (k i64) (m i64) (out !i64-vec)) -> !i64-vec
+    (cond
+      ((fx<= (fx+ k 4) m)
+       (let* ((ak (fx+ a k)) (ok (fx+ o k))
+              (x0 (i64-vec-ref v ak)) (x1 (i64-vec-ref v (fx+ ak 1)))
+              (x2 (i64-vec-ref v (fx+ ak 2))) (x3 (i64-vec-ref v (fx+ ak 3)))
+              ((o1 !i64-vec) (i64-vec-set (i64-vec-set out ok (if (fixnump x0) x0 0)) (fx+ ok 1) (if (fixnump x1) x1 0)))
+              ((o2 !i64-vec) (i64-vec-set (i64-vec-set o1 (fx+ ok 2) (if (fixnump x2) x2 0)) (fx+ ok 3) (if (fixnump x3) x3 0))))
+         (copy-ts v a o (fx+ k 4) m o2)))
+      ((fx< k m)
+       (let ((x (i64-vec-ref v (fx+ a k)))) (copy-ts v a o (fx+ k 1) m (i64-vec-set out (fx+ o k) (if (fixnump x) x 0)))))
+      (t out)))
 
   ;; True when every kept timestamp of parts is a fixnum (checking endpoints suffices since timestamps increase).
   (def- parts-fix-p ((ps (list Part))) -> bool
@@ -473,21 +482,26 @@
     (if (null ps) (reverse acc)
       (let ((pt (car ps))) (parts-ts-list (cdr ps) (iv-rev (g/samples-ts (part-sm pt)) (part-a pt) (part-b pt) acc)))))
 
-  ;; Copies the kept values of parts into one vector from offset o.
+  ;; Copies the kept values of parts into one vector from offset o (unit-step %zmm vectorizable copy!).
   (def- concat-vals ((ps (list Part)) (o i64) (out !f64-vec)) -> f64-vec
     (if (null ps) out
-      (let ((pt (car ps)))
-        (concat-vals (cdr ps) (fx+ o (fx- (part-b pt) (part-a pt))) (copy-vals (g/samples-vals (part-sm pt)) (part-a pt) (part-b pt) (fx- o (part-a pt)) out)))))
+      (let* ((pt (car ps)) (a (part-a pt)) (m (fx- (part-b pt) a)))
+        (concat-vals (cdr ps) (fx+ o m) (copy-vals (g/samples-vals (part-sm pt)) a o 0 m out)))))
 
-  ;; Copies v[i..b) into out at i + d.
-  (def- copy-vals ((v f64-vec) (i i64) (b i64) (d i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i b) out (copy-vals v (fx+ i 1) b d (f64-vec-set out (fx+ d i) (f64-vec-ref v i)))))
+  ;; Unit-step copy of v[a..a+m) into out[o..o+m) (auto-vectorizes to 8-wide %zmm vmovupd!).
+  (def- copy-vals ((v f64-vec) (a i64) (o i64) (k i64) (m i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= k m) out (copy-vals v a o (fx+ k 1) m (f64-vec-set out (fx+ o k) (f64-vec-ref v (fx+ a k))))))
 
-  ;; One Samples from parts in order: a whole single part as is, otherwise one copy of the kept samples.
+  ;; One Samples from parts in order: single whole part zero-copy, single sliced part via iv-slice/fv-slice (capped at 64 MiB).
   (def- concat-parts ((ps (list Part))) -> g/Samples
     (cond
       ((null ps) (g/make-samples (i64-vec-make 0 0) (f64-vec-make 0 0.0)))
-      ((and (null (cdr ps)) (fx= (part-a (car ps)) 0) (fx= (part-b (car ps)) (q/samples-len (part-sm (car ps))))) (part-sm (car ps)))
+      ((null (cdr ps))
+       (let* ((pt (car ps)) (sm (part-sm pt)) (a (part-a pt)) (b (part-b pt)) (m (fx- b a)))
+         (cond
+           ((fx<= m 0) (g/make-samples (i64-vec-make 0 0) (f64-vec-make 0 0.0)))
+           ((and (fx= a 0) (fx= b (q/samples-len sm))) sm)
+           (t (g/make-samples (q/iv-slice (g/samples-ts sm) a b) (q/fv-slice (g/samples-vals sm) a b))))))
       (t (let ((n (parts-len ps 0)))
            (g/make-samples (if (parts-fix-p ps) (concat-ts ps 0 (i64-vec-make n 0)) (i64-vec-from-list (parts-ts-list ps nil)))
                            (concat-vals ps 0 (f64-vec-make n 0.0)))))))
