@@ -65,12 +65,20 @@
   $x6 cur 0)0)($x9(name($x6 cur 0)fn_start($x6 cur 8))($x11(and(!= fn_start 0)(u< fn_start ret_addr)(u>
   fn_start best_start))($x10 best_start fn_start best_name(if(== name 1)0 name))))($x23 cur 16))($x3 best 0
   best_start 8 best_name)))")
+    (parse-s "rt_bt_scan_tbl3" (($x7 ret_addr tbl end_addr) (best ptr)) () (attrs noguard)
+      "(routine\"rt_bt_scan_tbl3\"(($x7 ret_addr tbl end_addr)(best ptr))->()(attrs noguard)(if(or(== tbl 0)
+  (u>= ret_addr end_addr))(ret))($x9(best_start(load i64 best 0)best_name(load i64 best 8)cur tbl)(while(!=(
+  sext i64(load i32(i64->ptr cur)0))0)($x9(no(sext i64(load i32(i64->ptr cur)0))fo(sext i64(load i32(i64->ptr
+  cur)4)))($x12 fo($x9(fn_start(+(+ cur 4)fo))($x11(and(u< fn_start ret_addr)(u> fn_start best_start))($x10
+  best_start fn_start best_name(if(== no 1)0(+ cur no)))))))($x23 cur 8))($x3 best 0 best_start 8 best_name)
+  ))")
     (parse-s "rt_bt_scan_any" (($x7 ret_addr tbl end_addr) (best ptr)) () (attrs noguard)
       "(routine\"rt_bt_scan_any\"(($x7 ret_addr tbl end_addr)(best ptr))->()(attrs noguard)(if(or(== tbl 0)(
   u>= ret_addr end_addr))(ret))($x9(cur tbl)(while(!=($x6 cur 0)0)($x23 cur 24))($x9(magic($x6 cur 8))(if(==
-  magic 1112817987)(tailcall\"rt_bt_scan_tbl2\"ret_addr(+ cur 24)end_addr best)(if(== magic 1112817986)(
-  tailcall\"rt_bt_scan_tbl\"ret_addr(+ cur 24)end_addr best)(tailcall\"rt_bt_scan_tbl\"ret_addr tbl end_addr
-  best))))))")
+  magic 1112817987)(tailcall\"rt_bt_scan_tbl2\"ret_addr(+ cur 24)end_addr best)(if(== magic 1112817988)(
+  tailcall\"rt_bt_scan_tbl3\"ret_addr(+ cur 24)end_addr best)(if(== magic 1112817986)(tailcall
+  \"rt_bt_scan_tbl\"ret_addr(+ cur 24)end_addr best)(tailcall\"rt_bt_scan_tbl\"ret_addr tbl end_addr best))))
+  )))")
     (parse-s "rt_print_backtrace" () (i64) (attrs noguard)
       "(routine\"rt_print_backtrace\"()i64(let(($x2 fp(fp-get)depth 0 printed 0 steps 0 tc(tc-load base)
   aot_exp(sym-addr\"xa_exports_table\")aot_end(sym-addr\"xa_init_program\"))(best ptr(alloca 16)))(while(and

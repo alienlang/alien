@@ -247,7 +247,7 @@
      (let* ((ins (at imap cur))
             (op (car ins)))
        (cond
-         ((and (fx= op 44) (fx= (xav-i1 ins) dst-reg))
+         ((and (or (fx= op 44) (fx= op 42)) (fx= (xav-i1 ins) dst-reg))
           (if (and (fx> cur s) (fx= (xav-list-len ins) 4))
             (let ((i2 (at imap (fx- cur 1))))
               (if (and (fx= (car i2) 15) (fx= (xav-i1 i2) (xav-i2 ins))

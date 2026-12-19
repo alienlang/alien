@@ -1,7 +1,7 @@
 ;;; xa_ir_asm_enc.aln: x86-64 sizing, encoding, and streaming ELF/JIT/object assembly (Stage-0)
 
 ;; Verifies a signed 32-bit relocation fits in `i32`, formatting the label name only on overflow to keep the hot path allocation-free.
-(def- xa-chk-i32-lbl ((n i64) lbl)
+(def xa-chk-i32-lbl ((n i64) lbl)
   (if (and (fx>= n -2147483648) (fx<= n 2147483647))
     n
     (error (cat "32-bit immediate/disp/rel out of range: " (xa-gas-lbl lbl)))))
@@ -74,7 +74,7 @@
     (226 6)
     ((217 218 219 222 224 221 223) (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
     (220 (if (fx>= (nth 1 ins) 8) 6 5))
-    ((46 47) 8)
+    ((46 47) (if (pairp (cdr (cdr ins))) 4 8))
     (48 (len (nth 1 ins)))
     (49 (nth 1 ins))
     (50 (xa-align8-pad pos))
@@ -250,8 +250,8 @@
     (43 (xa-enc-idxop-disp-raw 0 137 (nth 3 ins) (nth 1 ins) (nth 2 ins) 2 (xa-idx-disp ins) acc))
     (44 (xa-enc-idxop-disp-raw 1 139 (nth 1 ins) (nth 2 ins) (nth 3 ins) 3 (xa-idx-disp ins) acc))
     (45 (xa-enc-idxop-disp-raw 1 137 (nth 3 ins) (nth 1 ins) (nth 2 ins) 3 (xa-idx-disp ins) acc))
-    (46 (xa-push-u64-raw (nth 1 ins) acc))
-    (47 (xa-push-u64-raw (xa-lookup-label (nth 1 ins) lbls) acc))
+    (46 (if (pairp (cdr (cdr ins))) (xa-push-data-u32-raw ins acc) (xa-push-u64-raw (nth 1 ins) acc)))
+    (47 (if (pairp (cdr (cdr ins))) (xa-push-data-lbl32-raw ins vaddr lbls acc) (xa-push-u64-raw (xa-lookup-label (nth 1 ins) lbls) acc)))
     (48 (xa-push-ascii-raw (nth 1 ins) acc))
     (49 (xa-push-zeros-raw (nth 1 ins) acc))
     (50 (xa-push-zeros-raw (xa-align8-pad vaddr) acc))
@@ -1213,7 +1213,7 @@
            (op (car ins)))
       (case op
         (0 (xa-pass1-loop rest pos vbase (xa-lbl-put-strict (car (cdr ins)) (fx+ vbase pos) tbl)))
-        ((46 47) (xa-pass1-loop rest (fx+ pos 8) vbase tbl))
+        ((46 47) (xa-pass1-loop rest (fx+ pos (if (pairp (cdr (cdr ins))) 4 8)) vbase tbl))
         (48 (xa-pass1-loop rest (fx+ pos (len (car (cdr ins)))) vbase tbl))
         (49 (xa-pass1-loop rest (fx+ pos (car (cdr ins))) vbase tbl))
         (50 (xa-pass1-loop rest (fx+ pos (xa-align8-pad pos)) vbase tbl))
@@ -1233,17 +1233,30 @@
     ((eq n 0) (cons -8 acc))
     ((and (>= n -1152921504606846976) (<= n 1152921504606846975)) (cons (bytes-u64 n) acc))
     (t (xa-push-u64-raw n acc))))
+;; Encode a checked unsigned 4-byte `'u32` literal data word (`0 <= n <= 2^32-1`) onto `acc`.
+(def- xa-push-data-u32-raw (ins acc)
+  (let ((n (nth 1 ins)) (mode (nth 2 ins)))
+    (if (and (eq mode 'u32) (>= n 0) (<= n 4294967295))
+      (cons (xa-pk-u32 n) acc)
+      (error (cat "data u32 out of range or unknown mode: " (str n) " " (str mode))))))
+;; Encode a checked 4-byte label data word (`'u32` abs `0..2^32-1`, `'rel32` self-relative, or base-label relative) onto `acc`.
+(def- xa-push-data-lbl32-raw (ins va lbls acc)
+  (let ((lbl (nth 1 ins)) (mode (nth 2 ins)) (dst (xa-lookup-label (nth 1 ins) lbls)))
+    (cond ((eq mode 'u32) (if (and (>= dst 0) (<= dst 4294967295)) (cons (xa-pk-u32 dst) acc) (error (cat "data u32 label out of range: " (str lbl)))))
+          ((eq mode 'rel32) (cons (xa-pk-u32 (xa-chk-i32-lbl (fx- dst va) lbl)) acc))
+          ((stringp mode) (cons (xa-pk-u32 (xa-chk-i32-lbl (fx- dst (xa-lookup-label mode lbls)) lbl)) acc))
+          (t (error (cat "unknown data lbl32 mode: " (str mode)))))))
 ;; Assembler pass 2: encode IR at its resolved vaddr, using one byte chunk per data word.
 (def xa-pass2-raw-loop (insts pos vbase lbls acc)
   (if (null insts)
     acc
-    (let* ((ins (car insts))
-           (rest (cdr insts))
-           (op (car ins)))
+    (let* ((ins (car insts)) (rest (cdr insts)) (op (car ins)))
       (case op
         (0 (xa-pass2-raw-loop rest pos vbase lbls acc))
-        (46 (xa-pass2-raw-loop rest (fx+ pos 8) vbase lbls (xa-push-data-u64-raw (car (cdr ins)) acc)))
-        (47 (xa-pass2-raw-loop rest (fx+ pos 8) vbase lbls (xa-push-data-u64-raw (xa-lookup-label (car (cdr ins)) lbls) acc)))
+        (46 (if (pairp (cdr (cdr ins))) (xa-pass2-raw-loop rest (fx+ pos 4) vbase lbls (xa-push-data-u32-raw ins acc))
+              (xa-pass2-raw-loop rest (fx+ pos 8) vbase lbls (xa-push-data-u64-raw (car (cdr ins)) acc))))
+        (47 (if (pairp (cdr (cdr ins))) (xa-pass2-raw-loop rest (fx+ pos 4) vbase lbls (xa-push-data-lbl32-raw ins (fx+ vbase pos) lbls acc))
+              (xa-pass2-raw-loop rest (fx+ pos 8) vbase lbls (xa-push-data-u64-raw (xa-lookup-label (car (cdr ins)) lbls) acc))))
         (48
          (let* ((s (car (cdr ins))) (n (len s)))
            (xa-pass2-raw-loop rest (fx+ pos n) vbase lbls (if (fx= n 0) acc (cons s acc)))))
@@ -2308,14 +2321,7 @@
          (r3 (xa-pass2-raw-loop dnorm 0 datavaddr tbl2 r2))
          (chunks (xa-stream-resolve-loop r3 tbl2 nil))
          (totbytes (+ dataoff datasz)))
-    (list
-      totbytes
-      dataoff
-      initaddr
-      expaddr
-      gsaddr
-      geaddr
-      chunks)))
+    (list totbytes dataoff initaddr expaddr gsaddr geaddr chunks)))
 ;; Decode cnt packed little-endian bytes from a fixnum chunk into lowercase hex text.
 (def- xa-pk-hex-loop ((val i64) (cnt i64) (acc xa-ir-str-list)) -> str
   (if (fx<= cnt 0)
@@ -2526,14 +2532,16 @@
            (sz (xa-inst-size ins pos)))
       (case op
         (0 (xa-obj-x64-pass2-data (cdr insts) pos text-m data-m bss-m ext-m bytes-acc rels-acc))
-        (46 (xa-obj-x64-pass2-data (cdr insts) (fx+ pos 8) text-m data-m bss-m ext-m
-              (xa-push-data-u64-raw (nth 1 ins) bytes-acc) rels-acc))
+        (46 (if (pairp (cdr (cdr ins))) (error "xa-emit-x64-obj-bundle: compact 4B data op 46 unsupported in .o")
+              (xa-obj-x64-pass2-data (cdr insts) (fx+ pos 8) text-m data-m bss-m ext-m
+                (xa-push-data-u64-raw (nth 1 ins) bytes-acc) rels-acc)))
         (47
-         (let* ((lbl (nth 1 ins))
-                (skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m)))
-           (xa-obj-x64-pass2-data (cdr insts) (fx+ pos 8) text-m data-m bss-m ext-m
-             (xa-push-zeros-raw 8 bytes-acc)
-             (cons (list pos skind lbl 0) rels-acc))))
+         (if (pairp (cdr (cdr ins))) (error "xa-emit-x64-obj-bundle: compact 4B data op 47 unsupported in .o")
+           (let* ((lbl (nth 1 ins))
+                  (skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m)))
+             (xa-obj-x64-pass2-data (cdr insts) (fx+ pos 8) text-m data-m bss-m ext-m
+               (xa-push-zeros-raw 8 bytes-acc)
+               (cons (list pos skind lbl 0) rels-acc)))))
         (48
          (let ((s (nth 1 ins)))
            (xa-obj-x64-pass2-data (cdr insts) (fx+ pos (len s)) text-m data-m bss-m ext-m

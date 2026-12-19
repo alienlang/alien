@@ -1198,6 +1198,12 @@
     (quad-data 0) (quad-data 1112817987)
     (quad-data 0)))
 
+;; Emit the 24-byte exports terminator carrying the compact 8B `BTBL3` self-rel32 sentinel (`1112817988`).
+(def- xa-emit-exports-btbl3-term-onto (acc)
+  (xa-asm acc
+    (quad-data 0) (quad-data 1112817988)
+    (quad-data 0)))
+
 ;; Emit compact 16-byte `(name-ptr, fn-start)` `BTBL2` entries for every function in `names` (no `xclo_*` needed).
 (def- xa-emit-data-btbl2-body (names mod acc)
   (if (null names)
@@ -1210,6 +1216,45 @@
       (xa-asm acc
         (quad-label elbl) (quad-label flbl)
         (xa-emit-data-btbl2-body (cdr names) mod)))))
+
+;; Emit compact 8-byte `(s32 name-rel32, s32 fn-rel32)` `BTBL3` entries for every function in `names`.
+(def- xa-emit-data-btbl3-body (names mod acc)
+  (if (null names)
+    acc
+    (let* ((fname (car names))
+           (frec (cdr (xa-sb-get fname (xa-cmod-xcmfuns mod))))
+           (fid (car frec))
+           (flbl (xa-fn-lbl-of fid fname mod))
+           (elbl (xa-obj-sym "xen_" fid mod)))
+      (xa-emit-data-btbl3-body (cdr names) mod (cons (list 47 flbl 'rel32) (cons (list 47 elbl 'rel32) acc))))))
+
+;; Emit compact 8-byte `BTBL3` entries for lifted lambdas in forward `xcmdata`, optionally filtered by `xen-set`.
+(def- xa-emit-data-lam-btbl3-fwd (xs mod xen-set acc)
+  (if (null xs)
+    acc
+    (let ((it (car xs)) (r1 (cdr xs)))
+      (if (and (pairp it) (equal (car it) 0) (pairp (cdr it)) (stringp (nth 1 it)))
+        (let ((clbl (nth 1 it)))
+          (if (equal clbl "xa_bt_top_bar_mark")
+            (xa-emit-data-lam-btbl3-fwd r1 mod xen-set
+              (cons (list 47 "xa_bt_top_bar" 'rel32) (cons (list 46 1 'u32) acc)))
+            (let ((fid (xa-parse-lam-btbl-fid clbl (xa-cmod-xcmobjpfx mod))))
+              (if (and (not (null fid))
+                       (pairp r1) (pairp (cdr r1))
+                       (pairp (car r1)) (equal (car (car r1)) 46) (equal (nth 1 (car r1)) 10272)
+                       (pairp (car (cdr r1))) (equal (car (car (cdr r1))) 47) (stringp (nth 1 (car (cdr r1)))))
+                (let ((elbl (xa-obj-sym "xen_" fid mod))
+                      (flbl (nth 1 (car (cdr r1)))))
+                  (if (and (not (null xen-set)) (not (xa-sb-has-p elbl xen-set)))
+                    (xa-emit-data-lam-btbl3-fwd r1 mod xen-set acc)
+                    (xa-emit-data-lam-btbl3-fwd r1 mod xen-set
+                      (cons (list 47 flbl 'rel32) (cons (list 47 elbl 'rel32) acc)))))
+                (xa-emit-data-lam-btbl3-fwd r1 mod xen-set acc)))))
+        (xa-emit-data-lam-btbl3-fwd r1 mod xen-set acc)))))
+
+;; Emit the 8-byte zero terminator closing a compact `BTBL3` table.
+(def- xa-emit-btbl3-end-onto (acc)
+  (cons (list 46 0 'u32) (cons (list 46 0 'u32) acc)))
 
 ;; Emit compact 16-byte `BTBL2` entries for lifted lambdas in forward `xcmdata` (reading `flbl` directly from each
 ;; `(label clbl) (quad-data 10272) (quad-label flbl)` record), optionally filtered by `xen-set`.
@@ -1387,17 +1432,19 @@
                 (xa-asm d4 (label "xa_const_globals_end") (label "xa_mut_globals_start")))))
     (xa-asm d4d (label "xa_mut_globals_end") (label "xa_user_globals_end"))))
 
-;; Build user `.data` with optional constant pooling, `BTBL2`, and closure shaking (`live-m`).
+;; Build user `.data` with optional constant pooling, `BTBL2`/`BTBL3` (`'btbl3`), and closure shaking (`live-m`).
 (def xa-build-user-data-opts-live (mod pool-p btbl-p live-m)
   (let* ((exps (xa-host-export-names-for mod))
          (exp-m (if (null live-m) nil (xa-str-list-to-sb exps (map))))
          (d8b (xa-emit-user-data-prefix mod pool-p))
          (d9 (xa-emit-data-fnclos-sel (xa-cmod-xcmfunord mod) mod exp-m live-m d8b))
          (d11 (xa-emit-data-exports-body exps mod (xa-asm d9 (label "xa_exports_table"))))
-         (d12 (if btbl-p (xa-emit-data-btbl mod d11) (xa-emit-exports-term-onto d11))))
+         (d12 (cond ((eq btbl-p 'btbl3) (xa-emit-data-btbl3 mod d11))
+                    (btbl-p (xa-emit-data-btbl mod d11))
+                    (t (xa-emit-exports-term-onto d11)))))
     (->> d12 (xa-emit-data-prof-table mod) (xa-emit-user-data-globals mod) reverse)))
 
-;; Build user `.data` with optional constant pooling and `BTBL2` backtrace table (retains all closures for JIT/legacy).
+;; Build user `.data` with optional constant pooling and `BTBL2`/`BTBL3` backtrace table (retains all closures for JIT/legacy).
 (def- xa-build-user-data-opts (mod pool-p btbl-p)
   (xa-build-user-data-opts-live mod pool-p btbl-p nil))
 
@@ -1408,6 +1455,14 @@
     (xa-emit-data-btbl2-body (xa-cmod-xcmfunord mod) mod)
     (xa-emit-data-lam-btbl2-fwd (reverse (xa-cmod-xcmdata mod)) mod nil)
     xa-emit-btbl2-end-onto))
+
+;; Append compact 8-byte `BTBL3` self-rel32 metadata (`1112817988`) for standalone ELF executables.
+(def- xa-emit-data-btbl3 (mod acc)
+  (->> acc
+    xa-emit-exports-btbl3-term-onto
+    (xa-emit-data-btbl3-body (xa-cmod-xcmfunord mod) mod)
+    (xa-emit-data-lam-btbl3-fwd (reverse (xa-cmod-xcmdata mod)) mod nil)
+    xa-emit-btbl3-end-onto))
 
 ;; Preserve the original data layout for JIT and other emitters not using the portable AOT constant pool.
 (def xa-build-user-data (mod)
@@ -1441,9 +1496,9 @@
     acc
     (xa-emit-data-fnbclos-live names mod live-m (xa-emit-data-fnnames-live names mod live-m acc))))
 
-;; Select pooling only for native AOT finalization; code and labels have all been collected at this point.
+;; Select pooling and compact `BTBL3` for standalone native AOT ELF executables.
 (def xa-build-user-data-pooled (mod)
-  (xa-build-user-data-opts mod t t))
+  (xa-build-user-data-opts mod t 'btbl3))
 
 ;; Filter a list of function names to those present in `kept-fns`, preserving order.
 (def- xa-filter-kept-fnames (names kept-fns acc)
@@ -1913,7 +1968,8 @@
     (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0)))
            (args (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins))
            (is-call (or (equal op "call") (equal op "call.u"))) (is-rt (equal op "call.rt"))
-           (md1 (or md-p (and (pairp ds) (pairp (cdr ds)) (not (and is-call (xa-air-int-call-raw-mv-p ins))))))
+           (md1 (or md-p (and (pairp ds) (pairp (cdr ds)) (not (xa-air-svnm-nonmv-2dst-p op))
+                              (not (and is-call (xa-air-int-call-raw-mv-p ins))))))
            (c0 (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)) (str (xa-air-v-op-arg1 (car args))) nil))
            (mv1 (or mv-p (and is-rt (equal c0 "rt_ffi_f64_dot_norm_ptr"))))
            (esc1 (xa-air-ipa-svnm-esc-ops (if (and (or is-call is-rt) (not (null c0))) (cdr args) args) esc-m)))
@@ -1936,7 +1992,7 @@
            (tcs1 (if (and is-tc (not (null tc-nm))) (cons tc-nm tcs) tcs))
            (bad1 (or bad-p
                      (cond (is-tc (null tc-nm))
-                           (is-tcrt (or (null tc-nm) (not (has rt-m tc-nm))))
+                           (is-tcrt (or (null tc-nm) (not (xa-air-ipa-svnm-x64-rt-ok-p tc-nm rt-m))))
                            ((or (null tm) (equal top "ret") (equal top "jump") (equal top "br")
                                 (equal top "switch") (equal top "trap") (equal top "unreachable")
                                 (equal top "h.catch-ret")) nil)

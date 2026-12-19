@@ -455,7 +455,8 @@
            (op (if (stringp op0) op0 (str op0)))
            (c0 (if (fx>= (len op) 2) (char-code-at op 0) 0)))
       (cond
-        ((and (pairp ds) (pairp (cdr ds)) (not (and (fx= c0 99) (or (equal op "call") (equal op "call.u")) (xa-air-int-call-raw-mv-p ins)))) nil)
+        ((and (pairp ds) (pairp (cdr ds)) (not (xa-air-svnm-nonmv-2dst-p op))
+              (not (and (fx= c0 99) (or (equal op "call") (equal op "call.u")) (xa-air-int-call-raw-mv-p ins)))) nil)
         ((fx= c0 108)
          (let ((info (xa-air-op-info op)))
            (if (and (not (null info)) (equal (nth 0 info) "l")
@@ -481,7 +482,7 @@
               (xa-air-ipa-svnm-local-insts-ok-p insts (fx+ i 1) n mv-m rt-m))
              (t nil))))
         ;; `l.gc.poll` invokes `rt_gc_entry` -> `rt_gc_run`, which never writes `gs:[224]`.
-        ((or (and (fx= c0 104) (or (equal op "h.const") (equal op "h.refine")))
+        ((or (and (fx= c0 104) (or (equal op "h.const") (equal op "h.refine") (equal op "h.clo.new")))
              (and (fx= c0 118) (fx= (char-code-at op 1) 46)))
          (xa-air-ipa-svnm-local-insts-ok-p insts (fx+ i 1) n mv-m rt-m))
         (t nil)))))
@@ -509,6 +510,12 @@
         ((or (equal top "tailcall") (equal top "tailcall.u"))
          (if (and (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym)
                   (not (has mv-m (let ((v (xa-air-v-op-arg1 (car targs)))) (if (stringp v) v (str v)))))
+                  (xa-air-ipa-svnm-local-insts-ok-p ins 0 (vec-len ins) mv-m rt-m))
+           (xa-air-ipa-svnm-local-blks-ok-p blks (fx+ b 1) nb mv-m rt-m)
+           nil))
+        ((equal top "tailcall.rt")
+         (if (and (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym)
+                  (xa-air-ipa-svnm-x64-rt-ok-p (let ((v (xa-air-v-op-arg1 (car targs)))) (if (stringp v) v (str v))) rt-m)
                   (xa-air-ipa-svnm-local-insts-ok-p ins 0 (vec-len ins) mv-m rt-m))
            (xa-air-ipa-svnm-local-blks-ok-p blks (fx+ b 1) nb mv-m rt-m)
            nil))
@@ -568,14 +575,17 @@
 (def- xa-air-ipa-svnm-insts-mv-p (insts (i i64) (n i64)) -> bool
   (if (fx>= i n)
     nil
-    (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)))
-      (if (and (pairp ds) (pairp (cdr ds)))
-        t
-        (let* ((op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins)))
-          (if (and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
-                   (equal (str (xa-air-v-op-arg1 (car args))) "rt_ffi_f64_dot_norm_ptr"))
-            t
-            (xa-air-ipa-svnm-insts-mv-p insts (fx+ i 1) n)))))))
+    (let* ((ins (vec-ref insts i))
+           (ds (xa-air-inst-dsts ins))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins)))
+      (cond
+        ((and (pairp ds) (pairp (cdr ds)) (not (xa-air-svnm-nonmv-2dst-p op)))
+         t)
+        ((and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+              (equal (str (xa-air-v-op-arg1 (car args))) "rt_ffi_f64_dot_norm_ptr"))
+         t)
+        (t (xa-air-ipa-svnm-insts-mv-p insts (fx+ i 1) n))))))
 ;; True when any block of `blks[b..nb)` returns >1 values (`ret` or `h.catch-ret`) or executes a multi-value call.
 (def- xa-air-ipa-svnm-blks-mv-p (blks (b i64) (nb i64)) -> bool
   (if (fx>= b nb)
@@ -2682,34 +2692,6 @@
 ;;   32-bit sign-extended value (`r == sext32(r)`). Uses exact CFG `lv-ctx` for deadness proofs.
 ;; ============================================================================
 
-;; Fast O(N) pre-check: returns 2 if `ir` has `(145 32 ...)`, 1 if only a non-rsp/rbp `(1 d s)`, else 0.
-(def- xa-be-x64-pp-es32-cand-k (xs (acc i64)) -> i64
-  (if (null xs) acc
-    (let* ((ins (car xs)) (op (car ins)))
-      (cond
-        ((and (fx= op 145) (fx= (nth 1 ins) 32)) 2)
-        ((and (fx= op 1) (not (fx= (nth 1 ins) 4)) (not (fx= (nth 1 ins) 5)))
-         (xa-be-x64-pp-es32-cand-k (cdr xs) 1))
-        (t (xa-be-x64-pp-es32-cand-k (cdr xs) acc))))))
-;; Advance `s32` (bitmask of GPRs proven equal to `sext32(r)`) across one instruction `ins` (fail-closed -> 0).
-(def- xa-be-x64-pp-es32-step (ins (s32 i64)) -> i64
-  (let ((op (car ins)))
-    (cond
-      ((or (fx= op 120) (fx= op 261) (fx= op 38) (fx= op 40) (fx= op 141) (fx= op 245) (fx= op 246)
-           (and (fx= op 31) (let ((imm (nth 2 ins))) (and (xa-air-s3-fixnum-p imm) (fx>= imm 0) (fx<= imm 2147483647))))
-           (and (fx= op 35) (let ((k (nth 2 ins))) (and (xa-air-s3-fixnum-p k) (fx>= k 33)))))
-       (fxor s32 (fxshl 1 (nth 1 ins))))
-      ((fx= op 145) (fxor s32 (fxshl 1 (nth 2 ins))))
-      ((fx= op 1) (let ((db (fxshl 1 (nth 1 ins))))
-                    (if (not (fx= (fxand s32 (fxshl 1 (nth 2 ins))) 0)) (fxor s32 db) (fxand s32 (fxxor 65535 db)))))
-      ((fx= op 4) (let ((db (fxshl 1 (nth 1 ins))) (imm (nth 2 ins)))
-                    (if (and (xa-air-s3-fixnum-p imm) (fx>= imm -2147483648) (fx<= imm 2147483647)) (fxor s32 db) (fxand s32 (fxxor 65535 db)))))
-      ((and (or (fx= op 27) (fx= op 163)) (fx= (nth 1 ins) (nth 2 ins))) (fxor s32 (fxshl 1 (nth 1 ins))))
-      ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 51) (fx= op 75) (fx= op 191) (fx= op 267) (fx= op 71) (fx= op 150)) s32)
-      ((fx= op 70) (fxand s32 (fxxor 65535 (fxshl 1 (nth 1 ins)))))
-      ((or (fx= op 18) (fx= op 20)) (fxand s32 (fxxor 65535 16)))
-      (t (let ((rwd (xa-be-x64-lc-rw-def ins)))
-           (if (null rwd) 0 (fxand s32 (fxxor 65535 (cdr rwd)))))))))
 ;; Merge incoming `s32` into local label `tgt` in `in-m`, returning `(cons new-in-m chg)`.
 (def- xa-be-x64-pp-es32-merge (tgt (s32 i64) in-m (chg bool))
   (cond
