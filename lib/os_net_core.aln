@@ -906,13 +906,12 @@
                   (let* ((head-str (cs/net-build-staged-head method pu headers blen))
                          (hlen (len head-str))
                          (charge (if (fx> redirect-limit 0) (fx+ (fx* 2 blen) (fx* 2 hlen)) (fx+ blen hlen))))
-                    (cond
-                      ((fx> hlen (cs/NET-MAX-TX-FRAMING-BYTES)) (res/Err "ERR_SIZE"))
-                      ((fx> charge (fx+ (fx* 2 max-req) 65536)) (res/Err "ERR_LIMIT"))
-                      (t (res/Ok (cs/make-netstagedreq (cs/netcaller-boot-id caller) (cs/netcaller-dom-id caller)
-                                   (cs/netcaller-domain-gen caller) slot-id s-ep (cs/OP-KIND-REQUEST) pu method
-                                   headers body head-str redirect-limit max-req max-resp max-redir sch-mask
-                                   op-mask charge (cs/NET-HEAD-CREDIT-SIZE)))))))))))))))
+                    (if (fx> hlen (cs/NET-MAX-TX-FRAMING-BYTES))
+                      (res/Err "ERR_SIZE")
+                      (res/Ok (cs/make-netstagedreq (cs/netcaller-boot-id caller) (cs/netcaller-dom-id caller)
+                                (cs/netcaller-domain-gen caller) slot-id s-ep (cs/OP-KIND-REQUEST) pu method
+                                headers body head-str redirect-limit max-req max-resp max-redir sch-mask
+                                op-mask charge (cs/NET-HEAD-CREDIT-SIZE))))))))))))))
   ;; Guarded V2 S0 stage + HTTP/HTTPS admission entry point: verifies live principal & non-quarantine,
   ;; enforces T1-TLS pre-staging caps on a single URL parse, checks receipt-full before commit, then admits.
   (def net-s0-stage-and-admit-v2 ((st cs/NetBrokerState) (caller cs/NetCaller) (slot-id i64) (raw-url str)
@@ -999,14 +998,20 @@
                (match (net-attach-conn st2 conn)
                  ((res/Err _) (cs/net-call-res st (cs/net-outcome-clean "ERR_LIMIT" nil)))
                  ((res/Ok st3) (cs/net-call-res st3 out))))))))))
-  ;; True iff allocator IDs and per-domain/global S0 staging/head/handle/op counters stay within limits.
-  (def- s0-admit-limits-ok-p ((st cs/NetBrokerState) (dc cs/NetDomCounters) (new-stg i64)
-                              (new-hd i64) (oid i64) (hid i64) (cur-gen i64)) -> bool
-    (and (fx<= oid (cs/NET-MAX-ID)) (fx<= hid (cs/NET-MAX-ID)) (fx< cur-gen (cs/NET-MAX-ID))
-         (fx<= new-stg (cs/NET-MAX-STAGING-PER-DOM)) (fx<= new-hd (cs/NET-MAX-HEAD-POOL-PER-DOM))
-         (fx< (cs/netdomcounters-live-handles dc) (cs/NET-MAX-HANDLES-PER-DOM))
-         (fx< (cs/netdomcounters-live-ops dc) (cs/NET-MAX-OPS-PER-DOM))
-         (fx< (cs/netbrokerstate-total-ops st) (cs/NET-MAX-OPS-TOTAL))))
+  ;; True iff allocator IDs and per-domain/global S0 staging/head/handle/op counters are non-negative and within limits.
+  (def- s0-admit-limits-ok-p ((st cs/NetBrokerState) (dc cs/NetDomCounters) (stgb i64)
+                              (hcred i64) (oid i64) (hid i64) (cur-gen i64)) -> bool
+    (let ((cur-stg (cs/netdomcounters-staging-bytes dc)) (cur-hd (cs/netdomcounters-head-credit-bytes dc))
+          (lops (cs/netdomcounters-live-ops dc)) (lhds (cs/netdomcounters-live-handles dc))
+          (tops (cs/netbrokerstate-total-ops st)))
+      (and (fx>= oid 1) (fx<= oid (cs/NET-MAX-ID)) (fx>= hid 1) (fx<= hid (cs/NET-MAX-ID))
+           (fx>= (fxor stgb (fxor hcred (fxor cur-stg (fxor cur-hd (fxor cur-gen (fxor tops (fxor lops lhds))))))) 0)
+           (fx< cur-gen (cs/NET-MAX-ID))
+           (fx<= stgb (fx- (cs/NET-MAX-STAGING-PER-DOM) cur-stg))
+           (fx<= hcred (fx- (cs/NET-MAX-HEAD-POOL-PER-DOM) cur-hd))
+           (fx< lhds (cs/NET-MAX-HANDLES-PER-DOM))
+           (fx< lops (cs/NET-MAX-OPS-PER-DOM))
+           (fx< tops (cs/NET-MAX-OPS-TOTAL)))))
   ;; Internal non-stream S0 commit after liveness, non-quarantine, principal binding, and OP-KIND-REQUEST checks.
   (def- net-s0-admit-http-checked ((st cs/NetBrokerState) (caller cs/NetCaller) (staged cs/NetStagedReq)) -> cs/NetCallResult
     (cs/net-broker-commit-s0 st caller staged))
@@ -1019,9 +1024,8 @@
              (dc (if (null dc0) (cs/net-dom-counters-zero) dc0))
              (oid (cs/netbrokerstate-next-rec-id st)) (hid (cs/netbrokerstate-next-handle-id st))
              (cur-gen (cs/netbrokerstate-next-gen st)))
-        (if (not (s0-admit-limits-ok-p st dc (fx+ (cs/netdomcounters-staging-bytes dc) (cs/netstagedreq-staging-bytes staged))
-                                       (fx+ (cs/netdomcounters-head-credit-bytes dc) (cs/netstagedreq-head-credit staged))
-                                       oid hid cur-gen))
+        (if (not (s0-admit-limits-ok-p st dc (cs/netstagedreq-staging-bytes staged)
+                                       (cs/netstagedreq-head-credit staged) oid hid cur-gen))
           (cs/net-call-res st (cs/net-outcome-clean "ERR_LIMIT" nil))
           (commit-t1-udp-open st caller staged oid hid (fx+ cur-gen 1))))
       (net-s0-admit-http-checked st caller staged)))
@@ -1618,7 +1622,8 @@
              (ogen (cs/nethandleentry-owner-gen h))
              (oid (cs/nethandleentry-op-id h))
              (dc (cs/net-get-dom-counters st odom ogen))
-             (new-buf (fx+ (cs/netdomcounters-buf-credit-bytes dc) (cs/NET-BUF-UNIT-SIZE))))
+             (cur-buf (cs/netdomcounters-buf-credit-bytes dc))
+             (rx-cr (cs/nethandleentry-rx-buf-credits h)))
         (cond
           ((or (not (fx= (cs/nethandleentry-handle-gen h) handle-gen))
                (not (cs/net-owner-gen-live-p st odom ogen))
@@ -1631,8 +1636,9 @@
            (cs/net-call-res st (cs/net-outcome-clean "ERR_STATE" (net-quarantined-p st))))
           ((or (fx<= (len chunk) 0) (fx> (len chunk) (cs/NET-BUF-UNIT-SIZE)))
            (cs/net-call-res st (cs/net-outcome-clean "ERR_SIZE" (net-quarantined-p st))))
-          ((or (fx>= (cs/nethandleentry-rx-buf-credits h) (cs/NET-MAX-BUF-UNITS-PER-HANDLE))
-               (fx> new-buf (cs/NET-MAX-BUF-POOL-PER-DOM)))
+          ((or (fx< (fxor cur-buf rx-cr) 0)
+               (fx>= rx-cr (cs/NET-MAX-BUF-UNITS-PER-HANDLE))
+               (fx> (cs/NET-BUF-UNIT-SIZE) (fx- (cs/NET-MAX-BUF-POOL-PER-DOM) cur-buf)))
            (cs/net-call-res st (cs/net-outcome-clean "ERR_LIMIT" (net-quarantined-p st))))
           (t
            (let* ((op0 (get (cs/netbrokerstate-ops st) oid))
@@ -1682,7 +1688,8 @@
                                       (cs/netdomcounters-occupied-slots dc) (cs/netdomcounters-live-ops dc)
                                       (cs/netdomcounters-live-handles dc) (cs/netdomcounters-live-resolves dc)
                                       (cs/netdomcounters-staging-bytes dc)
-                                      (cs/netdomcounters-head-credit-bytes dc) new-buf))
+                                      (cs/netdomcounters-head-credit-bytes dc)
+                                      (fx+ cur-buf (cs/NET-BUF-UNIT-SIZE))))
                                (st2 (cs/net-broker-with-ops-handles
                                       st1 (put (cs/netbrokerstate-ops st1) oid op2)
                                       (put (cs/netbrokerstate-handles st1) handle h2)
