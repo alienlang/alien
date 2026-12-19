@@ -988,8 +988,52 @@
                      (match (sg/admn-decode-prefix (sub slot 0 (fx- off-pad 1)))
                        ((res/Err _) t) ((res/Ok _) nil))
                      (match (sg/admn-decode-prefix (sub slot 0 (fx+ off-pad 1)))
-                       ((res/Err _) t) ((res/Ok _) nil))))))))
-    (and mv-ok pref-ok)))
+                       ((res/Err _) t) ((res/Ok _) nil)))))))
+         ;; Oversized ASCII row (2 x 600 KiB text cols -> each < 1 MiB, total > MAX-ROW-BYTES): direct encoder MUST reject!
+         (sc2 (dbt/make-tableschema 1 "wide" 1 "id"
+                (list (dbt/make-coldef "id" 'i64 nil "")
+                      (dbt/make-coldef "a" 'str nil "")
+                      (dbt/make-coldef "b" 'str nil ""))
+                nil 'local))
+         (mt2 (val/make-mobiletable sc2 (vec 1 2 3)
+                (vec (val/col-limit-none) (val/col-limit-bytes 1000000) (val/col-limit-bytes 1000000))
+                (val/SyncLocal) nil 0))
+         (big-t (rep-str "x" 600000 (strbuf-new 600000)))
+         (r-big (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText big-t) (dbt/DbText big-t))))
+         (pr-big (mk-adms-v2-seg (list mt2) 1 (list r-big) 1 1))
+         (ro-big (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str (car pr-big)) "seg-1-0.adms" (cdr pr-big) t
+                                                (vv/vv-cache-new 91)))
+         (big-rej-ok
+           (match (vv/vblkresult-val ro-big)
+             ((res/Err _) nil)
+             ((res/Ok hvw)
+              (let ((vw (cdr hvw)) (vc1 (vv/vblkresult-vcache ro-big)))
+                (bind (_i o0 o1 ok1 vc2 _d _c) (rsv/row-seg-prepare-get-vcache vw 1 1 vc1)
+                  (and ok1
+                       (match (rsv/row-seg-encode-get-at-span vw 1 1 o0 o1 vc2)
+                         ((res/Err _) t) ((res/Ok _) nil))
+                       (match (rsv/row-seg-decode-at-span vw 1 1 o0 o1 vc2)
+                         ((res/Err _) t) ((res/Ok _) nil))))))))
+         ;; Legacy verify-segments-ext-v2-views with open-verify=2 MUST omit lazy ADMS v2 segments from eager view map!
+         (adsc1 (match (cd/adsc-encode 1 (list mt)) ((res/Ok s) s) ((res/Err _) (error "adsc1"))))
+         (s-fp (match (val/schema-fingerprint (list mt)) ((res/Ok s) s) ((res/Err _) (error "sfp"))))
+         (gpay (match (rc/genesis-payload-encode (rc/make-genesisparams 1 2 4194304 1 adsc1))
+                 ((res/Ok s) s) ((res/Err _) (error "gpay"))))
+         (ghdr (sg/make-segheader (sg/SEG-KIND-GENESIS) s-fp 1 0 0 0 (len gpay) 0))
+         (gen-b (match (sg/adms-encode ghdr gpay) ((res/Ok s) s) ((res/Err _) (error "gen"))))
+         (gen-crc (bytes-u32-at gen-b (fx- (len gen-b) 4)))
+         (se-gen (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" (len gen-b) gen-crc 0 0 0))
+         (se-row (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-1-0.adms" (len seg) mcrc 1 0 0))
+         (m-v2 (sg/make-manifest-feat 2 1 2 4194304 s-fp 1 1 1 1 nil (list se-gen se-row) (list le1) 1))
+         (smap (put (put (map) "genesis.adms" (ext-bytes-from-str gen-b)) "seg-1-0.adms" eb))
+         (leg-ok
+           (and (match (rc/verify-segments-ext-v2-views m-v2 smap 2)
+                  ((res/Ok pr) (null (map-get (cdr pr) "seg-1-0.adms")))
+                  ((res/Err _) nil))
+                (match (rc/verify-segments-ext-v2-views-vc m-v2 smap 2 (vv/vv-cache-new 92))
+                  ((res/Ok pr) (not (null (map-get (car (cdr pr)) "seg-1-0.adms"))))
+                  ((res/Err _) nil)))))
+    (and mv-ok pref-ok big-rej-ok leg-ok)))
 
 ;; Main entrypoint: return 0 when all 8 groups pass, else 1-based failing group index.
 (def main () -> i64
