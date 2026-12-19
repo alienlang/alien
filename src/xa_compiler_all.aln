@@ -481982,34 +481982,58 @@ BJ U2 ^ !BJ0 xA8w
 ;; Earliest of two `string-find` results (-1 = absent).
 (def- xa-dw-min-pos (a b)
   (cond ((fx< a 0) b) ((fx< b 0) a) ((fx< a b) a) (t b)))
-;; Record every runtime definition site of runtime source `s` from byte `i` as `(name . offset)` entries: Alien-S
-;; v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), target-matching ASM labels
-;; (`(label "NAME"` on x86-64; indented `(list 'lbl "NAME"` and `(cons '(lbl "NAME"` on AArch64), Typed Alien-S
-;; definitions (`(def rt_NAME`) and embedded standard library functions (`(defun NAME` / `(defun-local NAME`).
-(def- xa-dw-rt-entries (s i n a64 acc)
-  (let* ((r (string-find s "routine \"" i))
-         (l (if a64 -1 (string-find s "(label \"" i)))
-         (a (if a64 (string-find s "\n    (list 'lbl \"" i) -1))
-         (c (if a64 (string-find s "(cons '(lbl \"" i) -1))
-         (d (string-find s "(def rt_" i))
-         (u (string-find s "(defun " i))
-         (k (string-find s "(defun-local " i))
-         (j (xa-dw-min-pos (xa-dw-min-pos (xa-dw-min-pos r l) (xa-dw-min-pos a c))
-                           (xa-dw-min-pos d (xa-dw-min-pos u k)))))
+;; Refresh a cached `string-find` offset only when `0 <= pos < i` (`-1` stays absent; `pos >= i` stays valid),
+;; keeping runtime source scanning strictly O(N) instead of O(entries * N).
+(def- xa-dw-next-pos (pos s pat i)
+  (if (or (fx< pos 0) (fx>= pos i)) pos (string-find s pat i)))
+;; Cached-cursor loop for `xa-dw-rt-entries`: advances only needles whose cached position fell behind `i`.
+(def- xa-dw-rt-entries-c (s i n a64 r l a c p d u k acc)
+  (let* ((r1 (xa-dw-next-pos r s "routine \"" i))
+         (l1 (if a64 -1 (xa-dw-next-pos l s "(label \"" i)))
+         (a1 (if a64 (xa-dw-next-pos a s "\n    (list 'lbl \"" i) -1))
+         (c1 (if a64 (xa-dw-next-pos c s "(cons '(lbl \"" i) -1))
+         (p1 (if a64 (xa-dw-next-pos p s "(lbl \\\"" i) -1))
+         (d1 (xa-dw-next-pos d s "(def rt_" i))
+         (u1 (xa-dw-next-pos u s "(defun " i))
+         (k1 (xa-dw-next-pos k s "(defun-local " i))
+         (j (xa-dw-min-pos (xa-dw-min-pos (xa-dw-min-pos r1 l1) (xa-dw-min-pos (xa-dw-min-pos a1 c1) p1))
+                           (xa-dw-min-pos d1 (xa-dw-min-pos u1 k1)))))
     (cond
       ((fx< j 0) (reverse acc))
-      ((or (fx= j d) (fx= j u) (fx= j k))
-       (let* ((b (fx+ j (cond ((fx= j d) 5) ((fx= j u) 7) (t 13))))
+      ((or (fx= j d1) (fx= j u1) (fx= j k1))
+       (let* ((b (fx+ j (cond ((fx= j d1) 5) ((fx= j u1) 7) (t 13))))
               (e (if (fx< b n) (xa-std-scan-atom s (fx+ b 1) n) b)))
-         (xa-dw-rt-entries s e n a64
+         (xa-dw-rt-entries-c s e n a64 r1 l1 a1 c1 p1 d1 u1 k1
            (if (or (fx>= b n) (xa-std-is-delim (char-code-at s b))) acc (cons (cons (substring s b e) j) acc)))))
+      ((fx= j p1)
+       (let* ((q (fx+ j 7))
+              (e (string-find s "\\\"" q)))
+         (if (fx< e 0)
+           (reverse acc)
+           (xa-dw-rt-entries-c s (fx+ e 2) n a64 r1 l1 a1 c1 p1 d1 u1 k1 (cons (cons (substring s q e) j) acc)))))
       (t
        (let* ((q (fx+ (string-find s "\"" j) 1))
               (e (string-find s "\"" q))
-              (off (if (fx= j a) (fx+ j 1) j)))
+              (off (if (fx= j a1) (fx+ j 1) j)))
          (if (fx< e 0)
            (reverse acc)
-           (xa-dw-rt-entries s (fx+ e 1) n a64 (cons (cons (substring s q e) off) acc))))))))
+           (xa-dw-rt-entries-c s (fx+ e 1) n a64 r1 l1 a1 c1 p1 d1 u1 k1
+             (cons (cons (substring s q e) off) acc))))))))
+;; Record every runtime definition site of runtime source `s` from byte `i` as `(name . offset)` entries: Alien-S
+;; v2 routines (`routine "NAME"`, built literally or with `(list 'routine "NAME" ...)`), target-matching ASM labels
+;; (`(label "NAME"` on x86-64; indented `(list 'lbl "NAME"`, `(cons '(lbl "NAME"`, and `(xa-std-parse-lisp "(lbl \"NAME\"..."`)`
+;; on AArch64), Typed Alien-S definitions (`(def rt_NAME`) and embedded standard library functions (`(defun NAME` / `(defun-local NAME`).
+(def- xa-dw-rt-entries (s i n a64 acc)
+  (xa-dw-rt-entries-c s i n a64
+    (string-find s "routine \"" i)
+    (if a64 -1 (string-find s "(label \"" i))
+    (if a64 (string-find s "\n    (list 'lbl \"" i) -1)
+    (if a64 (string-find s "(cons '(lbl \"" i) -1)
+    (if a64 (string-find s "(lbl \\\"" i) -1)
+    (string-find s "(def rt_" i)
+    (string-find s "(defun " i)
+    (string-find s "(defun-local " i)
+    acc))
 ;; Scan runtime source `s` of file index `file` into the name -> `(file . line)` map `m` for target `a64`
 ;; (a later definition of a name replaces an earlier one, as `xa-dw-lines-map` adds them).
 (def- xa-dw-scan-rt-source (s file m a64)
@@ -490586,14 +490610,17 @@ BJ U2 ^ !BJ0 xA8w
           (if (and (== (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0)
                    (!= (tc-load sandbox) 2))
             (let* ((ns i64 (tc-load nursery-start))
+                   (ne i64 (tc-load nursery-end))
                    (rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0))
                    (re i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_end")) 0))
                    (os i64 (tc-load old-start))
                    (oe i64 (tc-load old-end))
                    (as i64 (tc-load old-alt-start))
                    (ae i64 (tc-load old-alt-end)))
-              (if (and (!= rb 0) (== rb ns) (u> re rb))
-                (sys-void madvise rb (- re rb) 15))
+              (if (and (!= rb 0) (u> re rb) (u>= ns rb) (u<= ne re))
+                (sys-void madvise rb (- re rb) 15)
+                (if (and (!= ns 0) (u> ne ns))
+                  (sys-void madvise ns (- ne ns) 15)))
               (if (!= (and as 1) 0)
                 (let* ((sb i64 (and as -2))
                        (rr i64 (- ae sb)))
@@ -500705,21 +500732,21 @@ BJ U2 ^ !BJ0 xA8w
 
 ;; Emit forward AArch64 ASM IR for raw Linux epoll/eventfd2/getsockname/getpeername/sendmsg syscalls.
 ;; Linux AArch64 numbers: epoll_create1=20, epoll_ctl=21, epoll_pwait=22, eventfd2=19, getsockname=204, getpeername=205,
-;; Build AArch64 Linux syscall stubs `(lbl name) (movz 8 nr 0) (svc 0) (ret)` from `(name nr)` pairs.
+;; Build AArch64 Linux syscall stubs `(lbl name) (movz 8 nr 0) (svc 0) (ret)` from `(lbl name nr)` triples.
 (def- xa-acr-reactor-a64-stubs-l (xs acc)
   (if (null xs)
     (reverse acc)
     (let ((p (car xs)))
       (xa-acr-reactor-a64-stubs-l (cdr xs)
-        (cons (list 'ret) (cons (list 'svc 0) (cons (list 'movz 8 (cadr p) 0)
-          (cons (list 'lbl (cat "rt_acr_sys_" (car p))) acc))))))))
+        (cons (list 'ret) (cons (list 'svc 0) (cons (list 'movz 8 (nth 2 p) 0)
+          (cons (list 'lbl (nth 1 p)) acc))))))))
 
 ;; Emit Linux AArch64 reactor syscall stubs: epoll_create1=20, epoll_ctl=21, epoll_pwait=22, eventfd2=19,
 ;; getsockname=204, getpeername=205, sendmsg=211, recvmsg=212, sendfile=71, splice=76,
 ;; io_uring setup/enter/register=425/426/427, epoll_pwait2=441, recvmmsg=243, sendmmsg=269, membarrier=283.
 (def xa-acr-reactor-a64-asm-ir ()
   (xa-acr-reactor-a64-stubs-l
-    (xa-std-parse-lisp "(\"epoll_create1\" 20) (\"epoll_ctl\" 21) (\"epoll_pwait\" 22) (\"eventfd2\" 19) (\"getsockname\" 204) (\"getpeername\" 205) (\"sendmsg\" 211) (\"recvmsg\" 212) (\"sendfile\" 71) (\"splice\" 76) (\"io_uring_setup\" 425) (\"io_uring_enter\" 426) (\"io_uring_register\" 427) (\"epoll_pwait2\" 441) (\"recvmmsg\" 243) (\"sendmmsg\" 269) (\"membarrier\" 283)")
+    (xa-std-parse-lisp "(lbl \"rt_acr_sys_epoll_create1\" 20) (lbl \"rt_acr_sys_epoll_ctl\" 21) (lbl \"rt_acr_sys_epoll_pwait\" 22) (lbl \"rt_acr_sys_eventfd2\" 19) (lbl \"rt_acr_sys_getsockname\" 204) (lbl \"rt_acr_sys_getpeername\" 205) (lbl \"rt_acr_sys_sendmsg\" 211) (lbl \"rt_acr_sys_recvmsg\" 212) (lbl \"rt_acr_sys_sendfile\" 71) (lbl \"rt_acr_sys_splice\" 76) (lbl \"rt_acr_sys_io_uring_setup\" 425) (lbl \"rt_acr_sys_io_uring_enter\" 426) (lbl \"rt_acr_sys_io_uring_register\" 427) (lbl \"rt_acr_sys_epoll_pwait2\" 441) (lbl \"rt_acr_sys_recvmmsg\" 243) (lbl \"rt_acr_sys_sendmmsg\" 269) (lbl \"rt_acr_sys_membarrier\" 283)")
     nil))
 
 ;; True for the raw syscall stubs Android app seccomp policy kills with SIGSYS (io_uring setup/enter/register on every
@@ -512407,14 +512434,24 @@ BJ U2 ^ !BJ0 xA8w
       (list fn-lbl-map (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0)
             (xa-air-build-data-map-loop (xa-air-mod-data hmod) (map)) lmod))))
 
-;; Route rt_gc_entry's call from stock rt_gc_run to ACR's pooled rt_acr_gc_run (fails closed if missing).
-(def- xa-acr-c-gc-run-gate-x64 (ir seen acc)
+;; Route rt_gc_entry's call from stock rt_gc_run to ACR's pooled rt_acr_gc_run, and when `need-ih` is truthy
+;; (ELF binaries with `_start`), set native main's TC+123000 = 1 right before `rt_w1s_init_heap` so MADV_HUGEPAGE never
+;; splits main's nursery/old-gen VMAs at +2 MiB (which would cause linear-send mremap(MREMAP_DONTUNMAP) to fail with
+;; EFAULT before the first self/spawn). Fails closed if any required call site is missing.
+(def- xa-acr-c-gc-run-gate-x64 (ir need-ih seen-gc seen-ih acc)
   (cond
     ((null ir)
-     (if seen (reverse acc) (error "acr-compile: rt_gc_entry call to rt_gc_run missing")))
+     (cond
+       ((not seen-gc) (error "acr-compile: rt_gc_entry call to rt_gc_run missing"))
+       ((and need-ih (not seen-ih)) (error "acr-compile: _start call to rt_w1s_init_heap missing"))
+       (t (reverse acc))))
     ((or (equal (car ir) (list 9 "rt_gc_run")) (equal (car ir) (list "call" "rt_gc_run")))
-     (xa-acr-c-gc-run-gate-x64 (cdr ir) t (cons (list (car (car ir)) "rt_acr_gc_run") acc)))
-    (t (xa-acr-c-gc-run-gate-x64 (cdr ir) seen (cons (car ir) acc)))))
+     (xa-acr-c-gc-run-gate-x64 (cdr ir) need-ih t seen-ih (cons (list (car (car ir)) "rt_acr_gc_run") acc)))
+    ((and need-ih (or (equal (car ir) (list 9 "rt_w1s_init_heap")) (equal (car ir) (list "call" "rt_w1s_init_heap"))))
+     ;; `xa-asm` prepends onto reversed `acc` in execution order (`mov r11d, 1` -> `mov gs:[123000], r11` -> `call`).
+     (xa-acr-c-gc-run-gate-x64 (cdr ir) need-ih seen-gc t
+       (cons (car ir) (xa-asm acc (mov-ri 11 1) (mov-gsr 123000 11)))))
+    (t (xa-acr-c-gc-run-gate-x64 (cdr ir) need-ih seen-gc seen-ih (cons (car ir) acc)))))
 
 ;; Link the shaken stock runtime for an x86-64 ACR ELF, routing rt_gc_entry to ACR's pooled rt_acr_gc_run.
 (def- xa-acr-c-stage2-rt (u-refs cmod0b bclo-refs0)
@@ -512429,7 +512466,7 @@ BJ U2 ^ !BJ0 xA8w
                   (xa-air-m4b-trampoline-ir-mask
                     (fxor (if cli-main-p 146431 146430)
                           (fxand (xa-air-m4b-tramp-mask-from-kept cli-main-p (nth 4 raw) u-refs bclo-refs0) 32768)))
-                  nil nil))
+                  t nil nil nil))
          (sst1a (xa-stream-add-ir tramp 4194304 (xa-stream-new (xa-elf-code-off) nil)))
          (stubs (xa-air-m4b-nonjit-stubs-ir (nth 4 raw)))
          (sst1 (if (null stubs) sst1a (xa-stream-add-ir stubs 4194304 sst1a)))
@@ -513306,7 +513343,7 @@ BJ U2 ^ !BJ0 xA8w
                   (t1 (xa-air-m4b-tramp-try-unwind-ir-td-ext t0 t (or lib-p has-ffi) otel-p))
                   (t2 (xa-air-m4b-tramp-par-sb-ir-td t1 t t))
                   (t3 (xa-acr-x64-shani-tramp-ir t2 rt-mod opt-fns user-lfuncs))
-                  (tramp-ir (xa-acr-x64-append-hw-leaves (xa-append-fast (xa-acr-c-gc-run-gate-x64 (reverse t3) nil nil) (cdr pswap)) rt-mod))
+                  (tramp-ir (xa-acr-x64-append-hw-leaves (xa-append-fast (xa-acr-c-gc-run-gate-x64 (reverse t3) nil nil nil nil) (cdr pswap)) rt-mod))
                   (exp-ir (xa-obj-x64-use-err-h htake-p (xa-be-x64-emit-export-c-tramps-td exps pfx td1 fn-lbl-map lib-p user-lfuncs u-irs)))
                   (cb-ir (xa-obj-x64-use-err-h htake-p (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) td1 fn-lbl-map)))
                   (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
@@ -514138,14 +514175,23 @@ BJ U2 ^ !BJ0 xA8w
 ;;; 5. Full AArch64 ACR Compilation Pipeline (Trusted Bundled Manifest Only)
 ;;; ============================================================================
 
-;; Route AArch64 rt_gc_entry's bl from stock rt_gc_run to ACR's pooled rt_acr_gc_run (fails closed if missing).
-(def- xa-acr-a64-gc-run-gate (ir seen acc)
+;; Route AArch64 rt_gc_entry's bl from stock rt_gc_run to ACR's pooled rt_acr_gc_run, and when `need-ih` is truthy
+;; (ELF binaries with `_start`), set native main's TC+123000 = 1 right before `rt_w1s_init_heap` so MADV_HUGEPAGE never
+;; splits main's nursery/old-gen VMAs at +2 MiB. Fails closed if any required call site is missing.
+(def- xa-acr-a64-gc-run-gate (ir need-ih seen-gc seen-ih acc)
   (cond
     ((null ir)
-     (if seen (reverse acc) (error "acr-compile-a64: rt_gc_entry bl to rt_gc_run missing")))
+     (cond
+       ((not seen-gc) (error "acr-compile-a64: rt_gc_entry bl to rt_gc_run missing"))
+       ((and need-ih (not seen-ih)) (error "acr-compile-a64: _start bl to rt_w1s_init_heap missing"))
+       (t (reverse acc))))
     ((equal (car ir) (list 'bl "rt_gc_run"))
-     (xa-acr-a64-gc-run-gate (cdr ir) t (cons (list 'bl "rt_acr_gc_run") acc)))
-    (t (xa-acr-a64-gc-run-gate (cdr ir) seen (cons (car ir) acc)))))
+     (xa-acr-a64-gc-run-gate (cdr ir) need-ih t seen-ih (cons (list 'bl "rt_acr_gc_run") acc)))
+    ((and need-ih (equal (car ir) (list 'bl "rt_w1s_init_heap")))
+     ;; `add-i12` encodes shifted `add x16, x28, #30, lsl #12` (122880) + `str x17, [x16, #120]` = `TC+123000`.
+     (xa-acr-a64-gc-run-gate (cdr ir) need-ih seen-gc t
+       (cons (car ir) (cons '(str-x 17 16 120) (cons '(movz 17 1 0) (cons '(add-i12 16 28 30) acc))))))
+    (t (xa-acr-a64-gc-run-gate (cdr ir) need-ih seen-gc seen-ih (cons (car ir) acc)))))
 
 ;; Compile user Alien forms with the bundled ACR green-actor runtime into a packed Linux AArch64
 ;; static ELF64 binary. Runs the shared ACR front half (stage 1 + audit/rewrite/preempt pass), validates
@@ -514260,7 +514306,7 @@ BJ U2 ^ !BJ0 xA8w
                   (init-ir (cdr ipr))
                   (bclo-refs-f (xa-be-a64-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
                   (jit-stubs (xa-be-a64-unused-jit-cli-stubs rt-mod))
-                  (pfx-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-be-a64-trampoline-ir) nil nil) jit-stubs))
+                  (pfx-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-be-a64-trampoline-ir) t nil nil nil) jit-stubs))
                   (pfx-chunk (xa-be-a64-stream-finish-chunk
                                (xa-be-a64-stream-add-fn-ir pfx-ir 0 (xa-be-a64-stream-new 0 nil))))
                   (init-chunk (xa-be-a64-stream-finish-chunk
@@ -514505,7 +514551,7 @@ BJ U2 ^ !BJ0 xA8w
                   (bclo-refs-f (xa-be-a64-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
                   ;; Apple and Android objects that start threads also carry the machine-level pthread start trampoline
                   ;; (pswap); both drop the raw clone trampoline (its msr TPIDR_EL0 would clobber Bionic's TLS).
-                  (tramp-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-obj-a64-rt-tramps-otel pthread-p (or lib-p1 has-ffi) otel-p) nil nil) (cdr pswap)))
+                  (tramp-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-obj-a64-rt-tramps-otel pthread-p (or lib-p1 has-ffi) otel-p) nil nil nil nil) (cdr pswap)))
                   ;; export-c entry points and ffi-callback trampolines (R8 #3), as in xa-obj-finish-a64.
                   (exp-ir (xa-obj-a64-use-err-h htake-p (xa-obj-a64-emit-tramps-indexed exps pfx td1 fn-lbl-map lib-p1 nil (xa-be-a64-use-lse-p cmod0b) nil)))
                   (cb-ir (xa-obj-a64-use-err-h htake-p (xa-be-a64-emit-callback-tramps-lse cbs lib-p1 td1 fn-lbl-map (xa-be-a64-use-lse-p cmod0b))))

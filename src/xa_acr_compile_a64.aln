@@ -700,14 +700,23 @@
 ;;; 5. Full AArch64 ACR Compilation Pipeline (Trusted Bundled Manifest Only)
 ;;; ============================================================================
 
-;; Route AArch64 rt_gc_entry's bl from stock rt_gc_run to ACR's pooled rt_acr_gc_run (fails closed if missing).
-(def- xa-acr-a64-gc-run-gate (ir seen acc)
+;; Route AArch64 rt_gc_entry's bl from stock rt_gc_run to ACR's pooled rt_acr_gc_run, and when `need-ih` is truthy
+;; (ELF binaries with `_start`), set native main's TC+123000 = 1 right before `rt_w1s_init_heap` so MADV_HUGEPAGE never
+;; splits main's nursery/old-gen VMAs at +2 MiB. Fails closed if any required call site is missing.
+(def- xa-acr-a64-gc-run-gate (ir need-ih seen-gc seen-ih acc)
   (cond
     ((null ir)
-     (if seen (reverse acc) (error "acr-compile-a64: rt_gc_entry bl to rt_gc_run missing")))
+     (cond
+       ((not seen-gc) (error "acr-compile-a64: rt_gc_entry bl to rt_gc_run missing"))
+       ((and need-ih (not seen-ih)) (error "acr-compile-a64: _start bl to rt_w1s_init_heap missing"))
+       (t (reverse acc))))
     ((equal (car ir) (list 'bl "rt_gc_run"))
-     (xa-acr-a64-gc-run-gate (cdr ir) t (cons (list 'bl "rt_acr_gc_run") acc)))
-    (t (xa-acr-a64-gc-run-gate (cdr ir) seen (cons (car ir) acc)))))
+     (xa-acr-a64-gc-run-gate (cdr ir) need-ih t seen-ih (cons (list 'bl "rt_acr_gc_run") acc)))
+    ((and need-ih (equal (car ir) (list 'bl "rt_w1s_init_heap")))
+     ;; `add-i12` encodes shifted `add x16, x28, #30, lsl #12` (122880) + `str x17, [x16, #120]` = `TC+123000`.
+     (xa-acr-a64-gc-run-gate (cdr ir) need-ih seen-gc t
+       (cons (car ir) (cons '(str-x 17 16 120) (cons '(movz 17 1 0) (cons '(add-i12 16 28 30) acc))))))
+    (t (xa-acr-a64-gc-run-gate (cdr ir) need-ih seen-gc seen-ih (cons (car ir) acc)))))
 
 ;; Compile user Alien forms with the bundled ACR green-actor runtime into a packed Linux AArch64
 ;; static ELF64 binary. Runs the shared ACR front half (stage 1 + audit/rewrite/preempt pass), validates
@@ -822,7 +831,7 @@
                   (init-ir (cdr ipr))
                   (bclo-refs-f (xa-be-a64-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
                   (jit-stubs (xa-be-a64-unused-jit-cli-stubs rt-mod))
-                  (pfx-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-be-a64-trampoline-ir) nil nil) jit-stubs))
+                  (pfx-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-be-a64-trampoline-ir) t nil nil nil) jit-stubs))
                   (pfx-chunk (xa-be-a64-stream-finish-chunk
                                (xa-be-a64-stream-add-fn-ir pfx-ir 0 (xa-be-a64-stream-new 0 nil))))
                   (init-chunk (xa-be-a64-stream-finish-chunk
@@ -1067,7 +1076,7 @@
                   (bclo-refs-f (xa-be-a64-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
                   ;; Apple and Android objects that start threads also carry the machine-level pthread start trampoline
                   ;; (pswap); both drop the raw clone trampoline (its msr TPIDR_EL0 would clobber Bionic's TLS).
-                  (tramp-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-obj-a64-rt-tramps-otel pthread-p (or lib-p1 has-ffi) otel-p) nil nil) (cdr pswap)))
+                  (tramp-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-obj-a64-rt-tramps-otel pthread-p (or lib-p1 has-ffi) otel-p) nil nil nil nil) (cdr pswap)))
                   ;; export-c entry points and ffi-callback trampolines (R8 #3), as in xa-obj-finish-a64.
                   (exp-ir (xa-obj-a64-use-err-h htake-p (xa-obj-a64-emit-tramps-indexed exps pfx td1 fn-lbl-map lib-p1 nil (xa-be-a64-use-lse-p cmod0b) nil)))
                   (cb-ir (xa-obj-a64-use-err-h htake-p (xa-be-a64-emit-callback-tramps-lse cbs lib-p1 td1 fn-lbl-map (xa-be-a64-use-lse-p cmod0b))))

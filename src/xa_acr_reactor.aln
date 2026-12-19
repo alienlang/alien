@@ -182,21 +182,21 @@
 
 ;; Emit forward AArch64 ASM IR for raw Linux epoll/eventfd2/getsockname/getpeername/sendmsg syscalls.
 ;; Linux AArch64 numbers: epoll_create1=20, epoll_ctl=21, epoll_pwait=22, eventfd2=19, getsockname=204, getpeername=205,
-;; Build AArch64 Linux syscall stubs `(lbl name) (movz 8 nr 0) (svc 0) (ret)` from `(name nr)` pairs.
+;; Build AArch64 Linux syscall stubs `(lbl name) (movz 8 nr 0) (svc 0) (ret)` from `(lbl name nr)` triples.
 (def- xa-acr-reactor-a64-stubs-l (xs acc)
   (if (null xs)
     (reverse acc)
     (let ((p (car xs)))
       (xa-acr-reactor-a64-stubs-l (cdr xs)
-        (cons (list 'ret) (cons (list 'svc 0) (cons (list 'movz 8 (cadr p) 0)
-          (cons (list 'lbl (cat "rt_acr_sys_" (car p))) acc))))))))
+        (cons (list 'ret) (cons (list 'svc 0) (cons (list 'movz 8 (nth 2 p) 0)
+          (cons (list 'lbl (nth 1 p)) acc))))))))
 
 ;; Emit Linux AArch64 reactor syscall stubs: epoll_create1=20, epoll_ctl=21, epoll_pwait=22, eventfd2=19,
 ;; getsockname=204, getpeername=205, sendmsg=211, recvmsg=212, sendfile=71, splice=76,
 ;; io_uring setup/enter/register=425/426/427, epoll_pwait2=441, recvmmsg=243, sendmmsg=269, membarrier=283.
 (def xa-acr-reactor-a64-asm-ir ()
   (xa-acr-reactor-a64-stubs-l
-    (xa-std-parse-lisp "(\"epoll_create1\" 20) (\"epoll_ctl\" 21) (\"epoll_pwait\" 22) (\"eventfd2\" 19) (\"getsockname\" 204) (\"getpeername\" 205) (\"sendmsg\" 211) (\"recvmsg\" 212) (\"sendfile\" 71) (\"splice\" 76) (\"io_uring_setup\" 425) (\"io_uring_enter\" 426) (\"io_uring_register\" 427) (\"epoll_pwait2\" 441) (\"recvmmsg\" 243) (\"sendmmsg\" 269) (\"membarrier\" 283)")
+    (xa-std-parse-lisp "(lbl \"rt_acr_sys_epoll_create1\" 20) (lbl \"rt_acr_sys_epoll_ctl\" 21) (lbl \"rt_acr_sys_epoll_pwait\" 22) (lbl \"rt_acr_sys_eventfd2\" 19) (lbl \"rt_acr_sys_getsockname\" 204) (lbl \"rt_acr_sys_getpeername\" 205) (lbl \"rt_acr_sys_sendmsg\" 211) (lbl \"rt_acr_sys_recvmsg\" 212) (lbl \"rt_acr_sys_sendfile\" 71) (lbl \"rt_acr_sys_splice\" 76) (lbl \"rt_acr_sys_io_uring_setup\" 425) (lbl \"rt_acr_sys_io_uring_enter\" 426) (lbl \"rt_acr_sys_io_uring_register\" 427) (lbl \"rt_acr_sys_epoll_pwait2\" 441) (lbl \"rt_acr_sys_recvmmsg\" 243) (lbl \"rt_acr_sys_sendmmsg\" 269) (lbl \"rt_acr_sys_membarrier\" 283)")
     nil))
 
 ;; True for the raw syscall stubs Android app seccomp policy kills with SIGSYS (io_uring setup/enter/register on every
