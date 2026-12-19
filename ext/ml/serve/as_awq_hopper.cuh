@@ -207,6 +207,11 @@ void k_awq_hopper_wgmma_bn64(
                 *reinterpret_cast<float4*>(partial + sk_off + (size_t)gm * N + gn4) = *reinterpret_cast<const float4*>(sm_out + m * 64 + (nv << 2));
         }
     }
+#elif defined(__CUDA_ARCH__)
+    (void)Y; (void)partial; (void)X_f16; (void)qw_marlin; (void)sz_col; (void)desc; (void)M_bucket; (void)N; (void)K; (void)split_k;
+    __trap();
+#else
+    (void)Y; (void)partial; (void)X_f16; (void)qw_marlin; (void)sz_col; (void)desc; (void)M_bucket; (void)N; (void)K; (void)split_k;
 #endif
 }
 
@@ -327,6 +332,11 @@ void k_awq_hopper_wgmma_bn128(
             __syncthreads();
         }
     }
+#elif defined(__CUDA_ARCH__)
+    (void)Y; (void)partial; (void)X_f16; (void)qw_marlin; (void)sz_col; (void)desc; (void)M_bucket; (void)N; (void)K; (void)split_k;
+    __trap();
+#else
+    (void)Y; (void)partial; (void)X_f16; (void)qw_marlin; (void)sz_col; (void)desc; (void)M_bucket; (void)N; (void)K; (void)split_k;
 #endif
 }
 

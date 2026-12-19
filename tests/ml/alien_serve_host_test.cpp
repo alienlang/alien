@@ -21,6 +21,10 @@
 
 extern "C" int as_test_verbatim_k_sample_rows(void);
 extern "C" int as_test_verbatim_k_spec_verify(void);
+extern "C" void as_awq_emul_exec_repack(dim3 grid, dim3 block, void* const* args, int nargs);
+extern "C" void as_awq_emul_exec_build_marlin(dim3 grid, dim3 block, void* const* args, int nargs);
+extern "C" void as_awq_emul_exec_dequant_to_bf16(dim3 grid, dim3 block, void* const* args, int nargs);
+extern "C" void as_awq_emul_exec_dequant_to_fp32(dim3 grid, dim3 block, void* const* args, int nargs);
 extern "C" uint64_t mock_cuda_default_stream_sync_count(void);
 extern "C" void mock_cuda_fail_next_memcpy_async(int countdown);
 extern "C" void mock_cuda_fail_next_default_sync(int countdown);
@@ -733,10 +737,693 @@ static int run_exact_ffi_boundary_tests(int64_t h) {
     return 0;
 }
 
+static int run_awq_grid_and_ltcache_tests(const std::string& base) {
+    /* 1. CUDA hardware maxGridSize enforcement in mock_cuda: x <= 2^31-1, y <= 65535, z <= 65535 */
+    {
+        auto dummy_fn = (const void*)&k_awq_repack;
+        CHECK(cudaLaunchKernel(dummy_fn, dim3(2147483647u, 65535u, 65535u), dim3(256, 1, 1), nullptr, 0, nullptr) == cudaSuccess,
+              "exact CUDA maxGridSize (2^31-1, 65535, 65535) must succeed");
+        CHECK(cudaLaunchKernel(dummy_fn, dim3(2147483648u, 1u, 1u), dim3(256, 1, 1), nullptr, 0, nullptr) != cudaSuccess,
+              "gridDim.x == 2^31 must fail");
+        (void)cudaGetLastError();
+        CHECK(cudaLaunchKernel(dummy_fn, dim3(1u, 65536u, 1u), dim3(256, 1, 1), nullptr, 0, nullptr) != cudaSuccess,
+              "gridDim.y == 65536 must fail");
+        (void)cudaGetLastError();
+        CHECK(cudaLaunchKernel(dummy_fn, dim3(1u, 1u, 65536u), dim3(256, 1, 1), nullptr, 0, nullptr) != cudaSuccess,
+              "gridDim.z == 65536 must fail");
+        (void)cudaGetLastError();
+    }
+
+    /* 2. Exact LtPlanKey non-collision in run_cublaslt_bf16 for N >= 2^21 and K >= 2^21 */
+    {
+        AsEngine eng{};
+        CHECK(cublasLtCreate(&eng.lt_handle) == CUBLAS_STATUS_SUCCESS, "lt_handle create");
+        CHECK(cudaStreamCreateWithFlags(&eng.stream, cudaStreamNonBlocking) == cudaSuccess, "stream create");
+        eng.lt_workspace_bytes = 64 * 1024 * 1024;
+        CHECK(cudaMalloc(&eng.lt_workspace, eng.lt_workspace_bytes) == cudaSuccess, "lt_workspace alloc");
+        __nv_bfloat16 dummy[4]{};
+        run_cublaslt_bf16(&eng, dummy, dummy, dummy, 2, 2097152, 128);
+        CHECK(eng.last_err == 0 && eng.lt_cache.size() == 1, "first N=2^21 shape cached");
+        run_cublaslt_bf16(&eng, dummy, dummy, dummy, 3, 2097152, 128);
+        CHECK(eng.last_err == 0 && eng.lt_cache.size() == 2,
+              "M=3 N=2^21 must NOT collide with M=2 N=2^21 in lt_cache");
+        run_cublaslt_bf16(&eng, dummy, dummy, dummy, 1, 128, 2097280);
+        CHECK(eng.last_err == 0 && eng.lt_cache.size() == 3, "K>=2^21 shape cached");
+        run_cublaslt_bf16(&eng, dummy, dummy, dummy, 1, 129, 128);
+        CHECK(eng.last_err == 0 && eng.lt_cache.size() == 4,
+              "(1,129,128) must NOT collide with (1,128,2097280) in lt_cache");
+        run_cublaslt_bf16(&eng, dummy, dummy, dummy, 2, 2097152, 128);
+        CHECK(eng.last_err == 0 && eng.lt_cache.size() == 4, "exact repeat shape must hit lt_cache");
+        run_cublaslt_bf16(&eng, dummy, dummy, dummy, 2, 2097152, 256);
+        CHECK(eng.last_err == 0 && eng.lt_cache.size() == 5, "distinct K must insert distinct lt_cache entry");
+        run_cublaslt_bf16(&eng, dummy, dummy, dummy, 2, 2097280, 128);
+        CHECK(eng.last_err == 0 && eng.lt_cache.size() == 6, "distinct N must insert distinct lt_cache entry");
+        /* High-bit truncation non-collision pins (K/N 21-bit truncation and M 22-bit truncation) */
+        run_cublaslt_bf16(&eng, dummy, dummy, dummy, 1, 128, 128);
+        CHECK(eng.last_err == 0 && eng.lt_cache.size() == 7, "(1,128,128) base shape cached");
+        run_cublaslt_bf16(&eng, dummy, dummy, dummy, 1, 128, 128 + (1 << 21));
+        CHECK(eng.last_err == 0 && eng.lt_cache.size() == 7, "(1,128,128+2^21) hits existing (1,128,2097280) without colliding with (1,128,128)");
+        run_cublaslt_bf16(&eng, dummy, dummy, dummy, 1, 128, 256);
+        CHECK(eng.last_err == 0 && eng.lt_cache.size() == 8, "(1,128,256) cached");
+        run_cublaslt_bf16(&eng, dummy, dummy, dummy, 1, 128, 256 + (1 << 21));
+        CHECK(eng.last_err == 0 && eng.lt_cache.size() == 9,
+              "(1,128,256+2^21) must NOT collide with (1,128,256) (kills 21-bit K truncation)");
+        run_cublaslt_bf16(&eng, dummy, dummy, dummy, 1, 128 + (1 << 21), 128);
+        CHECK(eng.last_err == 0 && eng.lt_cache.size() == 10,
+              "(1,128+2^21,128) must NOT collide with (1,128,128) (kills 21-bit N truncation)");
+        run_cublaslt_bf16(&eng, dummy, dummy, dummy, 1 + (1 << 22), 128, 128);
+        CHECK(eng.last_err == 0 && eng.lt_cache.size() == 11,
+              "(1+2^22,128,128) must NOT collide with (1,128,128) (kills 22-bit M truncation)");
+        /* Bucketed M_eff keying vs raw M keying: M=33 must hit the M_eff=36 plan without growing lt_cache */
+        run_cublaslt_bf16(&eng, dummy, dummy, dummy, 36, 128, 128);
+        CHECK(eng.last_err == 0 && eng.lt_cache.size() == 12, "(36,128,128) bucket plan cached");
+        run_cublaslt_bf16(&eng, dummy, dummy, dummy, 33, 128, 128);
+        CHECK(eng.last_err == 0 && eng.lt_cache.size() == 12 &&
+              eng.lt_cache.find(LtPlanKey{36, 128, 128}) != eng.lt_cache.end() &&
+              eng.lt_cache.find(LtPlanKey{33, 128, 128}) == eng.lt_cache.end(),
+              "M=33 must hit M_eff=36 plan without inserting raw M=33 entry");
+        /* Pin LtPlanKey::operator== on every field independently */
+        CHECK((LtPlanKey{2, 3, 4} == LtPlanKey{2, 3, 4}), "LtPlanKey equality reflexive");
+        CHECK(!(LtPlanKey{2, 3, 4} == LtPlanKey{1, 3, 4}), "LtPlanKey distinguishes M");
+        CHECK(!(LtPlanKey{2, 3, 4} == LtPlanKey{2, 1, 4}), "LtPlanKey distinguishes N");
+        CHECK(!(LtPlanKey{2, 3, 4} == LtPlanKey{2, 3, 1}), "LtPlanKey distinguishes K");
+        for (auto& kv : eng.lt_cache) {
+            cublasLtMatmulDescDestroy(kv.second.op_desc);
+            cublasLtMatrixLayoutDestroy(kv.second.a_desc);
+            cublasLtMatrixLayoutDestroy(kv.second.b_desc);
+            cublasLtMatrixLayoutDestroy(kv.second.c_desc);
+        }
+        cudaFree(eng.lt_workspace);
+        cublasLtDestroy(eng.lt_handle);
+        cudaStreamDestroy(eng.stream);
+    }
+
+    /* 3. FFN=65536 (gate_proj N=65536, gate_up N=131072) & Q=512 KV=64 (q_proj N=65536, QKV N=81920):
+     * verifies launch geometry, col-view launch log, and stale CUDA error entry baseline at N > 65535. */
+    {
+        std::string d = base + "/m_awq_n65536";
+        mkdir(d.c_str(), 0755);
+        {
+            std::ofstream f(d + "/config.json");
+            f << R"({"model_type":"llama","hidden_size":128,"intermediate_size":65536,
+                "num_hidden_layers":1,"num_attention_heads":512,"num_key_value_heads":64,
+                "head_dim":128,"vocab_size":16,"max_position_embeddings":2048,
+                "quantization_config":{"quant_method":"awq","bits":4,"group_size":128,"version":"gemm","zero_point":true}})";
+        }
+        struct T { std::string name; const char* dtype; size_t d0, d1, eb; };
+        std::vector<T> ts = {
+            {"model.embed_tokens.weight", "BF16", 16, 128, 2},
+            {"model.norm.weight", "BF16", 128, 0, 2},
+            {"lm_head.weight", "BF16", 16, 128, 2},
+            {"model.layers.0.input_layernorm.weight", "BF16", 128, 0, 2},
+            {"model.layers.0.post_attention_layernorm.weight", "BF16", 128, 0, 2},
+        };
+        auto add_awq = [&](const std::string& name, size_t N, size_t K) {
+            ts.push_back({name + ".qweight", "I32", K, N / 8, 4});
+            ts.push_back({name + ".qzeros", "I32", K / 128, N / 8, 4});
+            ts.push_back({name + ".scales", "F16", K / 128, N, 2});
+        };
+        add_awq("model.layers.0.self_attn.q_proj", 65536, 128);
+        add_awq("model.layers.0.self_attn.k_proj", 8192, 128);
+        add_awq("model.layers.0.self_attn.v_proj", 8192, 128);
+        add_awq("model.layers.0.self_attn.o_proj", 128, 65536);
+        add_awq("model.layers.0.mlp.gate_proj", 65536, 128);
+        add_awq("model.layers.0.mlp.up_proj", 65536, 128);
+        add_awq("model.layers.0.mlp.down_proj", 128, 65536);
+        std::string hdr = "{";
+        size_t off = 0;
+        for (size_t i = 0; i < ts.size(); ++i) {
+            size_t nb = (ts[i].d1 ? ts[i].d0 * ts[i].d1 : ts[i].d0) * ts[i].eb;
+            if (i) hdr += ",";
+            hdr += "\"" + ts[i].name + "\":{\"dtype\":\"" + ts[i].dtype + "\",\"shape\":[" + std::to_string(ts[i].d0);
+            if (ts[i].d1) hdr += "," + std::to_string(ts[i].d1);
+            hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nb) + "]}";
+            off += nb;
+        }
+        hdr += "}";
+        uint64_t hlen = hdr.size();
+        {
+            std::ofstream sf(d + "/model.safetensors", std::ios::binary);
+            sf.write((const char*)&hlen, 8);
+            sf.write(hdr.data(), hdr.size());
+            std::vector<char> zeros(off, 0);
+            sf.write(zeros.data(), zeros.size());
+        }
+        mock_cuda_launch_log_reset();
+        mock_cuda_launch_log_enable(1);
+        AsModelInfo inf{};
+        AsEngine* eng = as_engine_create(d.c_str(), 0.9f, 64, 0, &inf);
+        mock_cuda_launch_log_enable(0);
+        CHECK(eng != nullptr, "AWQ FFN=65536 Q=512 (N up to 131072) must create without exceeding CUDA gridDim.y");
+        /* Verify exact 4 k_awq_build_marlin launches per layer with expected grid.x = {QKV_N, H, 2*FFN, H} */
+        {
+            std::vector<uint32_t> marlin_gx;
+            std::vector<uint32_t> repack_gx;
+            size_t nlog = mock_cuda_launch_log_count();
+            for (size_t i = 0; i < nlog; ++i) {
+                MockCudaLaunchRec rec{};
+                if (!mock_cuda_launch_log_get(i, &rec)) continue;
+                if (rec.func == (const void*)&k_awq_build_marlin) {
+                    CHECK(rec.block.x == 256u, "k_awq_build_marlin must launch with 256 threads");
+                    marlin_gx.push_back(rec.grid.x);
+                } else if (rec.func == (const void*)&k_awq_repack) {
+                    CHECK(rec.block.x == 256u, "k_awq_repack must launch with 256 threads");
+                    repack_gx.push_back(rec.grid.x);
+                }
+            }
+            const std::vector<uint32_t> exp_marlin = {81920u, 128u, 131072u, 128u};
+            const std::vector<uint32_t> exp_repack = {65536u, 8192u, 8192u, 128u, 65536u, 65536u, 128u};
+            CHECK(marlin_gx == exp_marlin,
+                  "as_engine_create must launch k_awq_build_marlin 4 times per layer with grid.x={QKV_N,H,2*FFN,H}");
+            CHECK(repack_gx == exp_repack,
+                  "as_engine_create must launch k_awq_repack 7 times per layer with exact grid.x=N");
+        }
+        /* Exercises as_engine_verify_awq_dequant with m.N = QKV_N = 81920 > 65535 (k_awq_dequant_to_fp32 + bf16)! */
+        std::vector<float> ref_row(128, 0.0f);
+        CHECK(as_engine_verify_awq_dequant(eng, 0, ref_row.data(), 1, 128) >= 0.0f,
+              "as_engine_verify_awq_dequant with QKV N=81920 > 65535 must succeed");
+        /* build_awq_col_view fail-closed check on invalid N==0 */
+        {
+            AwqMatrix bad{};
+            bad.N = 0; bad.K = 128;
+            CHECK(!build_awq_col_view(bad, eng->stream), "build_awq_col_view must return false on invalid launch dims");
+            CHECK(cudaGetLastError() == cudaSuccess, "build_awq_col_view must consume its launch error");
+        }
+        /* Launch prefill M=513 (Ampere) and M=257 (Hopper) hitting k_awq_dequant_to_bf16 with N=131072! */
+        for (int arch : {800, 900}) {
+            eng->cuda_arch = arch;
+            int T = (arch >= 900) ? 257 : 513;
+            as_ffi_reset_step((int64_t)(uintptr_t)eng, 0, 0);
+            for (int t = 0; t < T; ++t) {
+                CHECK(as_ffi_add_token((int64_t)(uintptr_t)eng, 0, 1, t, 0, -1) == t, "add tok n65536");
+            }
+            CHECK(as_ffi_add_prefill_seq((int64_t)(uintptr_t)eng, 0, 0, 0, T, T) == 0, "add prefill n65536");
+            CHECK(as_ffi_add_logits_row((int64_t)(uintptr_t)eng, 0, T - 1, 0, 1000, 0, 1, T - 1) == 0, "add logits n65536");
+            CHECK(as_engine_launch_step(eng, 0) == 0 && as_engine_wait_step(eng, 0) == 0,
+                  "AWQ FFN=65536 dequant+cuBLASLt prefill must succeed with valid CUDA grid dims");
+        }
+        /* Pending CUDA error from failed as_engine_verify_awq_dequant (-3.0f) must NOT poison next AWQ create */
+        {
+            mock_cuda_set_total_bytes(1);
+            CHECK(as_engine_verify_awq_dequant(eng, 0, ref_row.data(), 1, 128) == -3.0f,
+                  "OOM as_engine_verify_awq_dequant must return -3.0f leaving pending CUDA error");
+            mock_cuda_set_total_bytes(0);
+            as_engine_destroy(eng);
+            eng = nullptr;
+            AsEngine* eng_clean = as_engine_create(d.c_str(), 0.9f, 64, 0, &inf);
+            CHECK(eng_clean != nullptr,
+                  "as_engine_create must establish a clean CUDA error baseline at entry after failed verify");
+            CHECK(cudaGetLastError() == cudaSuccess, "post-create CUDA error state must be clean");
+            as_engine_destroy(eng_clean);
+        }
+        rm_rf(d);
+    }
+
+    /* 3b. Col-view 4-way launch-failure injection + full non-zero view population pin */
+    {
+        std::string d = base + "/m_awq_colview_pin";
+        mkdir(d.c_str(), 0755);
+        {
+            std::ofstream f(d + "/config.json");
+            f << R"({"model_type":"llama","hidden_size":128,"intermediate_size":384,
+                "num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,
+                "head_dim":128,"vocab_size":16,"max_position_embeddings":2048,
+                "quantization_config":{"quant_method":"awq","bits":4,"group_size":128,"version":"gemm","zero_point":true}})";
+        }
+        struct T { std::string name; const char* dtype; size_t d0, d1, eb; std::vector<uint8_t> data; };
+        std::vector<T> ts;
+        auto add_bf16 = [&](const std::string& name, size_t d0, size_t d1) {
+            size_t nb = (d1 ? d0 * d1 : d0) * 2;
+            ts.push_back({name, "BF16", d0, d1, 2, std::vector<uint8_t>(nb, 0)});
+        };
+        add_bf16("model.embed_tokens.weight", 16, 128);
+        add_bf16("model.norm.weight", 128, 0);
+        add_bf16("lm_head.weight", 16, 128);
+        add_bf16("model.layers.0.input_layernorm.weight", 128, 0);
+        add_bf16("model.layers.0.post_attention_layernorm.weight", 128, 0);
+        auto add_awq_nz = [&](const std::string& name, size_t N, size_t K, uint32_t seed) {
+            std::vector<uint8_t> qw_b(K * (N / 8) * 4);
+            std::vector<uint8_t> qz_b((K / 128) * (N / 8) * 4);
+            std::vector<uint8_t> sc_b((K / 128) * N * 2);
+            int32_t* qw = reinterpret_cast<int32_t*>(qw_b.data());
+            int32_t* qz = reinterpret_cast<int32_t*>(qz_b.data());
+            __half*  sc = reinterpret_cast<__half*>(sc_b.data());
+            for (size_t i = 0; i < K * (N / 8); ++i) qw[i] = (int32_t)(0x12345678u ^ (seed * 2654435761u + (uint32_t)i * 747796405u));
+            for (size_t i = 0; i < (K / 128) * (N / 8); ++i) qz[i] = (int32_t)(0x01020304u ^ (seed + (uint32_t)i));
+            for (size_t i = 0; i < (K / 128) * N; ++i) sc[i] = __float2half(0.25f);
+            ts.push_back({name + ".qweight", "I32", K, N / 8, 4, std::move(qw_b)});
+            ts.push_back({name + ".qzeros", "I32", K / 128, N / 8, 4, std::move(qz_b)});
+            ts.push_back({name + ".scales", "F16", K / 128, N, 2, std::move(sc_b)});
+        };
+        add_awq_nz("model.layers.0.self_attn.q_proj", 256, 128, 1);
+        add_awq_nz("model.layers.0.self_attn.k_proj", 128, 128, 2);
+        add_awq_nz("model.layers.0.self_attn.v_proj", 128, 128, 3);
+        add_awq_nz("model.layers.0.self_attn.o_proj", 128, 256, 4);
+        add_awq_nz("model.layers.0.mlp.gate_proj", 384, 128, 5);
+        add_awq_nz("model.layers.0.mlp.up_proj", 384, 128, 6);
+        add_awq_nz("model.layers.0.mlp.down_proj", 128, 384, 7);
+        std::string hdr = "{";
+        size_t off = 0;
+        for (size_t i = 0; i < ts.size(); ++i) {
+            if (i) hdr += ",";
+            hdr += "\"" + ts[i].name + "\":{\"dtype\":\"" + ts[i].dtype + "\",\"shape\":[" + std::to_string(ts[i].d0);
+            if (ts[i].d1) hdr += "," + std::to_string(ts[i].d1);
+            hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + ts[i].data.size()) + "]}";
+            off += ts[i].data.size();
+        }
+        hdr += "}";
+        uint64_t hlen = hdr.size();
+        {
+            std::ofstream sf(d + "/model.safetensors", std::ios::binary);
+            sf.write((const char*)&hlen, 8);
+            sf.write(hdr.data(), hdr.size());
+            for (const auto& t : ts) sf.write(reinterpret_cast<const char*>(t.data.data()), (std::streamsize)t.data.size());
+        }
+        /* Inject a failure on each of the 4 build_awq_col_view launches independently */
+        for (int fail_idx = 1; fail_idx <= 4; ++fail_idx) {
+            mock_cuda_fail_next_launch_of((const void*)&k_awq_build_marlin, fail_idx);
+            AsModelInfo inf{};
+            AsEngine* bad = as_engine_create(d.c_str(), 0.9f, 64, 0, &inf);
+            CHECK(bad == nullptr, "injected failure on any of the 4 build_awq_col_view calls must fail create");
+            CHECK(cudaGetLastError() == cudaSuccess, "failed build_awq_col_view create must clear sticky CUDA error");
+        }
+        /* With verbatim CPU execution enabled, verify ALL 4 Marlin column views are actually populated */
+        mock_cuda_register_executor((const void*)&k_awq_repack, as_awq_emul_exec_repack);
+        mock_cuda_register_executor((const void*)&k_awq_build_marlin, as_awq_emul_exec_build_marlin);
+        mock_cuda_set_exec_enabled(1);
+        AsModelInfo inf{};
+        AsEngine* eng = as_engine_create(d.c_str(), 0.9f, 64, 0, &inf);
+        mock_cuda_set_exec_enabled(0);
+        CHECK(eng != nullptr, "small non-zero AWQ model create with verbatim emulator must succeed");
+        const auto& lw = eng->layers[0];
+        auto view_populated = [](const AwqMatrix& m) -> bool {
+            if (!m.qw_marlin || !m.sz_col || !m.sz_row) return false;
+            size_t n_u4 = (size_t)(m.K / 32) * (size_t)m.N;
+            size_t n_sz = (size_t)(m.K / 128) * (size_t)m.N;
+            bool any_nz = false;
+            for (size_t i = 0; i < n_u4; ++i) {
+                uint4 v = m.qw_marlin[i];
+                if (v.x || v.y || v.z || v.w) { any_nz = true; break; }
+            }
+            if (!any_nz) return false;
+            for (size_t i = 0; i < n_sz; ++i) {
+                if (m.sz_col[i] == 0u || m.sz_row[i] == 0u) return false;
+            }
+            return true;
+        };
+        CHECK(view_populated(lw.awq_qkv), "awq_qkv Marlin column view must be populated");
+        CHECK(view_populated(lw.awq_o), "awq_o Marlin column view must be populated");
+        CHECK(view_populated(lw.awq_gate_up), "awq_gate_up Marlin column view must be populated");
+        CHECK(view_populated(lw.awq_down), "awq_down Marlin column view must be populated");
+        as_engine_destroy(eng);
+        rm_rf(d);
+    }
+
+    /* 3c. Verbatim CPU execution of all 4 AWQ weight-conversion kernels directly from as_kernels.cuh
+     * through all 5 production launch sites across wide-N (>65535), tall-K, non-square, and partial-block shapes. */
+    {
+        mock_cuda_register_executor((const void*)&k_awq_repack, as_awq_emul_exec_repack);
+        mock_cuda_register_executor((const void*)&k_awq_build_marlin, as_awq_emul_exec_build_marlin);
+        mock_cuda_register_executor((const void*)&k_awq_dequant_to_bf16, as_awq_emul_exec_dequant_to_bf16);
+        mock_cuda_register_executor((const void*)&k_awq_dequant_to_fp32, as_awq_emul_exec_dequant_to_fp32);
+        struct ExecGuard {
+            ExecGuard() { mock_cuda_set_exec_enabled(1); }
+            ~ExecGuard() { mock_cuda_set_exec_enabled(0); }
+        } exec_guard;
+
+        AsEngine eng{};
+        CHECK(cublasLtCreate(&eng.lt_handle) == CUBLAS_STATUS_SUCCESS, "awq emul lt_handle");
+        CHECK(cudaStreamCreateWithFlags(&eng.stream, cudaStreamNonBlocking) == cudaSuccess, "awq emul stream");
+        eng.lt_workspace_bytes = 64 * 1024 * 1024;
+        CHECK(cudaMalloc(&eng.lt_workspace, eng.lt_workspace_bytes) == cudaSuccess, "awq emul lt_workspace");
+        eng.cuda_arch = 800;
+        eng.info.quant_mode = AS_QUANT_AWQ_INT4;
+        eng.info.num_hidden_layers = 1;
+        eng.layers.resize(1);
+
+        static constexpr int kAwqShifts[8] = {0, 16, 4, 20, 8, 24, 12, 28};
+        static constexpr float kDyadicScales[14] = {
+            -0.875f, -0.75f, -0.625f, -0.5f, -0.375f, -0.25f, -0.125f,
+             0.125f,  0.25f,  0.375f, 0.5f,   0.625f,  0.75f,  0.875f
+        };
+        static constexpr size_t kCanaryBytes = 64;
+        static constexpr uint8_t kCanaryByte = 0x5Cu;
+        static constexpr uint8_t kPoisonByte = 0xA5u;
+
+        auto make_guarded = [&](size_t payload_bytes, std::vector<uint8_t>& backing) -> uint8_t* {
+            backing.assign(payload_bytes + 2 * kCanaryBytes, kCanaryByte);
+            std::memset(backing.data() + kCanaryBytes, kPoisonByte, payload_bytes);
+            return backing.data() + kCanaryBytes;
+        };
+        auto check_canaries = [&](const std::vector<uint8_t>& backing) -> bool {
+            size_t n = backing.size();
+            for (size_t i = 0; i < kCanaryBytes; ++i) {
+                if (backing[i] != kCanaryByte || backing[n - kCanaryBytes + i] != kCanaryByte) return false;
+            }
+            return true;
+        };
+
+        auto run_awq_shape = [&](int32_t N, int32_t K, bool run_verify, bool include_exact_zero) -> int {
+            const size_t N8 = (size_t)(N / 8);
+            const size_t K8 = (size_t)(K / 8);
+            const size_t K32 = (size_t)(K / 32);
+            const size_t G = (size_t)(K / 128);
+
+            std::vector<int32_t> h_qweight((size_t)K * N8, 0);
+            std::vector<int32_t> h_qzeros(G * N8, 0);
+            std::vector<__half>  h_scales_f16(G * (size_t)N);
+            std::vector<float>   h_scales_f32(G * (size_t)N);
+            std::vector<uint8_t> z_mat((size_t)N * G, 0);
+
+            auto mix32 = [](uint32_t x) -> uint32_t {
+                x ^= x >> 16;
+                x *= 0x7feb352du;
+                x ^= x >> 15;
+                x *= 0x846ca68bu;
+                x ^= x >> 16;
+                return x;
+            };
+
+            /* Populate independent AutoAWQ zero-points and FP16 scales */
+            for (int32_t g = 0; g < (int32_t)G; ++g) {
+                for (int32_t n = 0; n < N; ++n) {
+                    uint32_t r = mix32((uint32_t)(g * 1315423911u) ^ (uint32_t)(n * 2654435761u) ^ 0x9e3779b9u);
+                    uint8_t z = (uint8_t)(r & 0xFu);
+                    z_mat[(size_t)n * G + (size_t)g] = z;
+                    uint32_t& zw = reinterpret_cast<uint32_t&>(h_qzeros[(size_t)g * N8 + (size_t)(n >> 3)]);
+                    zw |= ((uint32_t)z << kAwqShifts[n & 7]);
+                    float sc = kDyadicScales[(r >> 4) % 14u];
+                    __half sh = __float2half(sc);
+                    h_scales_f16[(size_t)g * (size_t)N + (size_t)n] = sh;
+                    h_scales_f32[(size_t)g * (size_t)N + (size_t)n] = __half2float(sh);
+                }
+            }
+
+            /* Populate independent AutoAWQ qweight (guarantee q != z on all non-zero spots so skipped
+             * elements cannot accidentally match zero-initialized buffers!) */
+            auto nib_at = [&](int32_t n, int32_t k) -> uint8_t {
+                uint8_t z = z_mat[(size_t)n * G + (size_t)(k >> 7)];
+                if (include_exact_zero && ((n + k) % 97 == 0)) return z;
+                uint32_t r = mix32((uint32_t)(n * 2246822519u) ^ (uint32_t)(k * 3266489917u) ^ 0x517cc1b7u);
+                uint8_t q = (uint8_t)(r & 0xFu);
+                if (q == z) q = (uint8_t)((q + 1u) & 0xFu);
+                return q;
+            };
+            for (int32_t k = 0; k < K; ++k) {
+                for (int32_t n = 0; n < N; ++n) {
+                    uint8_t q = nib_at(n, k);
+                    uint32_t& ww = reinterpret_cast<uint32_t&>(h_qweight[(size_t)k * N8 + (size_t)(n >> 3)]);
+                    ww |= ((uint32_t)q << kAwqShifts[n & 7]);
+                }
+            }
+
+            SafetensorsRepo repo;
+            repo.tensors["w.qweight"] = TensorView{
+                reinterpret_cast<const uint8_t*>(h_qweight.data()), h_qweight.size() * 4, "I32", {K, (int64_t)N8}
+            };
+            repo.tensors["w.qzeros"] = TensorView{
+                reinterpret_cast<const uint8_t*>(h_qzeros.data()), h_qzeros.size() * 4, "I32", {(int64_t)G, (int64_t)N8}
+            };
+            repo.tensors["w.scales"] = TensorView{
+                reinterpret_cast<const uint8_t*>(h_scales_f16.data()), h_scales_f16.size() * 2, "F16", {(int64_t)G, N}
+            };
+
+            std::vector<uint8_t> b_qw, b_sc, b_zp, b_marlin, b_szc, b_szr, b_deq;
+            uint32_t* d_qw = reinterpret_cast<uint32_t*>(make_guarded((size_t)N * K8 * sizeof(uint32_t), b_qw));
+            float*    d_sc = reinterpret_cast<float*>(make_guarded((size_t)N * G * sizeof(float), b_sc));
+            uint8_t*  d_zp = make_guarded((size_t)N * G * sizeof(uint8_t), b_zp);
+            uint4*    d_marlin = reinterpret_cast<uint4*>(make_guarded(K32 * (size_t)N * sizeof(uint4), b_marlin));
+            uint32_t* d_szc = reinterpret_cast<uint32_t*>(make_guarded(G * (size_t)N * sizeof(uint32_t), b_szc));
+            uint32_t* d_szr = reinterpret_cast<uint32_t*>(make_guarded((size_t)N * G * sizeof(uint32_t), b_szr));
+            __nv_bfloat16* d_deq = reinterpret_cast<__nv_bfloat16*>(make_guarded((size_t)N * (size_t)K * sizeof(__nv_bfloat16), b_deq));
+
+            /* Production launch site 1: load_and_repack_awq_part -> k_awq_repack */
+            CHECK(load_and_repack_awq_part(repo, "w", d_qw, d_sc, d_zp, N, K, eng.stream),
+                  "load_and_repack_awq_part failed during verbatim emulation");
+            CHECK(check_canaries(b_qw) && check_canaries(b_sc) && check_canaries(b_zp),
+                  "k_awq_repack canary corrupted (OOB write)");
+
+            /* Verify every repacked word, scale, and zero-point against independent reference */
+            for (int32_t n = 0; n < N; ++n) {
+                for (size_t kw = 0; kw < K8; ++kw) {
+                    uint32_t exp_pk = 0;
+                    int32_t k0 = (int32_t)(kw << 3);
+                    for (int i = 0; i < 8; ++i) exp_pk |= ((uint32_t)nib_at(n, k0 + i) << (i * 4));
+                    CHECK(d_qw[(size_t)n * K8 + kw] == exp_pk, "k_awq_repack qw_packed mismatch");
+                }
+                for (size_t g = 0; g < G; ++g) {
+                    CHECK(d_sc[(size_t)n * G + g] == h_scales_f32[g * (size_t)N + (size_t)n],
+                          "k_awq_repack scales_t mismatch");
+                    CHECK(d_zp[(size_t)n * G + g] == z_mat[(size_t)n * G + g],
+                          "k_awq_repack zeros_t mismatch");
+                }
+            }
+
+            /* Production launch site 2: build_awq_col_view -> k_awq_build_marlin */
+            AwqMatrix m{};
+            m.qw = d_qw; m.scales = d_sc; m.zeros = d_zp;
+            m.qw_marlin = d_marlin; m.sz_col = d_szc; m.sz_row = d_szr;
+            m.N = N; m.K = K;
+            CHECK(build_awq_col_view(m, eng.stream), "build_awq_col_view failed during verbatim emulation");
+            CHECK(check_canaries(b_marlin) && check_canaries(b_szc) && check_canaries(b_szr),
+                  "k_awq_build_marlin canary corrupted (OOB write)");
+
+            /* Verify every Marlin 128-bit word and sz_col/sz_row entry against independent reference */
+            auto exp_interleave = [&](int32_t n, int32_t k0) -> uint32_t {
+                uint32_t q0 = nib_at(n, k0 + 0), q1 = nib_at(n, k0 + 1);
+                uint32_t q2 = nib_at(n, k0 + 2), q3 = nib_at(n, k0 + 3);
+                uint32_t q4 = nib_at(n, k0 + 4), q5 = nib_at(n, k0 + 5);
+                uint32_t q6 = nib_at(n, k0 + 6), q7 = nib_at(n, k0 + 7);
+                return q0 | (q1 << 16) | (q2 << 4) | (q3 << 20) | (q4 << 8) | (q5 << 24) | (q6 << 12) | (q7 << 28);
+            };
+            for (size_t k32 = 0; k32 < K32; ++k32) {
+                int32_t kb = (int32_t)(k32 << 5);
+                for (int32_t n = 0; n < N; ++n) {
+                    uint4 got = d_marlin[k32 * (size_t)N + (size_t)n];
+                    CHECK(got.x == exp_interleave(n, kb + 0) &&
+                          got.y == exp_interleave(n, kb + 8) &&
+                          got.z == exp_interleave(n, kb + 16) &&
+                          got.w == exp_interleave(n, kb + 24),
+                          "k_awq_build_marlin qw_marlin mismatch");
+                }
+            }
+            for (size_t g = 0; g < G; ++g) {
+                for (int32_t n = 0; n < N; ++n) {
+                    __half2 sz = __halves2half2(__float2half(-(1024.0f + (float)z_mat[(size_t)n * G + g])),
+                                                __float2half(h_scales_f32[g * (size_t)N + (size_t)n]));
+                    uint32_t exp_sz = 0;
+                    std::memcpy(&exp_sz, &sz, sizeof(exp_sz));
+                    CHECK(d_szc[g * (size_t)N + (size_t)n] == exp_sz, "k_awq_build_marlin sz_col mismatch");
+                    CHECK(d_szr[(size_t)n * G + g] == exp_sz, "k_awq_build_marlin sz_row mismatch");
+                }
+            }
+
+            /* Production launch site 3: run_linear (M_bucket=513 > Ampere cutoff) -> k_awq_dequant_to_bf16 */
+            eng.d_awq_dequant = d_deq;
+            __nv_bfloat16 dummy_io[4]{};
+            run_linear(&eng, dummy_io, dummy_io, nullptr, &m, nullptr, 513, 513, N, K);
+            CHECK(eng.last_err == 0 && cudaGetLastError() == cudaSuccess, "run_linear AWQ dequant launch failed");
+            CHECK(check_canaries(b_deq), "k_awq_dequant_to_bf16 canary corrupted (OOB write)");
+            for (int32_t n = 0; n < N; ++n) {
+                for (int32_t k = 0; k < K; ++k) {
+                    size_t g = (size_t)(k >> 7);
+                    float ref = (float)((int32_t)nib_at(n, k) - (int32_t)z_mat[(size_t)n * G + g]) *
+                                h_scales_f32[g * (size_t)N + (size_t)n];
+                    __nv_bfloat16 exp_bf = __float2bfloat16(__half2float(__float2half(ref)));
+                    CHECK(d_deq[(size_t)n * (size_t)K + (size_t)k].raw == exp_bf.raw,
+                          "run_linear k_awq_dequant_to_bf16 element mismatch");
+                }
+            }
+            eng.d_awq_dequant = nullptr;
+
+            /* Production launch sites 4 & 5: as_engine_verify_awq_dequant -> k_awq_dequant_to_fp32 + bf16 */
+            if (run_verify) {
+                std::vector<float> ref_fp32((size_t)N * (size_t)K);
+                for (int32_t n = 0; n < N; ++n) {
+                    for (int32_t k = 0; k < K; ++k) {
+                        size_t g = (size_t)(k >> 7);
+                        ref_fp32[(size_t)n * (size_t)K + (size_t)k] =
+                            (float)((int32_t)nib_at(n, k) - (int32_t)z_mat[(size_t)n * G + g]) *
+                            h_scales_f32[g * (size_t)N + (size_t)n];
+                    }
+                }
+                eng.layers[0].awq_qkv = m;
+                float perr = as_engine_verify_awq_dequant(&eng, 0, ref_fp32.data(), N, K);
+                eng.layers[0].awq_qkv = AwqMatrix{};
+                CHECK(perr == 0.0f, "as_engine_verify_awq_dequant must be exact (0.0f) across all N*K elements");
+            }
+            return 0;
+        };
+
+        /* Cover minimal square + exact q==z zeros, non-square multi-y-block partial tails, tall-K, and wide-N > 65535 */
+        CHECK(run_awq_shape(128, 128, true, true) == 0, "AWQ verbatim emul 128x128 failed");
+        CHECK(run_awq_shape(256, 4224, true, false) == 0, "AWQ verbatim emul 256x4224 (3 partial y-blocks) failed");
+        CHECK(run_awq_shape(128, 16512, true, false) == 0, "AWQ verbatim emul 128x16512 (9 repack / 3 marlin partial y-blocks) failed");
+        CHECK(run_awq_shape(384, 2304, true, false) == 0, "AWQ verbatim emul 384x2304 failed");
+        CHECK(run_awq_shape(65664, 128, true, false) == 0, "AWQ verbatim emul 65664x128 (N > 65535) failed");
+        CHECK(run_awq_shape(131072, 128, false, false) == 0, "AWQ verbatim emul 131072x128 (2x65536 wide-N) failed");
+        CHECK(run_awq_shape(128, 65536, true, false) == 0, "AWQ verbatim emul 128x65536 (tall-K 32 y-blocks) failed");
+
+        for (auto& kv : eng.lt_cache) {
+            cublasLtMatmulDescDestroy(kv.second.op_desc);
+            cublasLtMatrixLayoutDestroy(kv.second.a_desc);
+            cublasLtMatrixLayoutDestroy(kv.second.b_desc);
+            cublasLtMatrixLayoutDestroy(kv.second.c_desc);
+        }
+        cudaFree(eng.lt_workspace);
+        cublasLtDestroy(eng.lt_handle);
+        cudaStreamDestroy(eng.stream);
+    }
+
+    /* 4. Exact geometry guards for CUDA gridDim.y (Q+KV <= 65535) and AWQ k-blocks (H/FFN <= 134215680) */
+    {
+        auto probe_early_geom = [&](const std::string& name, const char* cfg, bool expect_reached_gpu) -> bool {
+            std::string d = base + "/" + name;
+            write_model(d, cfg);
+            uint64_t mc0 = mock_cuda_malloc_count();
+            int64_t rc = as_ffi_create(d.c_str(), 800, 64, 0);
+            rm_rf(d);
+            bool reached_gpu = (mock_cuda_malloc_count() > mc0);
+            return rc == 0 && reached_gpu == expect_reached_gpu;
+        };
+        CHECK(probe_early_geom("m_qkv_65535",
+            R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":52428,"num_key_value_heads":13107,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048})",
+            true), "exact Q+KV == 65535 must pass early geometry guard");
+        CHECK(probe_early_geom("m_qkv_65536",
+            R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":32768,"num_key_value_heads":32768,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048})",
+            false), "Q+KV == 65536 must fail before GPU allocation");
+        CHECK(probe_early_geom("m_h_kgrid_exact",
+            R"({"model_type":"llama","hidden_size":134215680,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048})",
+            true), "exact H == 134215680 must pass early geometry guard");
+        CHECK(probe_early_geom("m_h_kgrid_ov",
+            R"({"model_type":"llama","hidden_size":134215808,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048})",
+            false), "H == 134215808 (> 134215680) must fail before GPU allocation");
+        CHECK(probe_early_geom("m_ffn_kgrid_exact",
+            R"({"model_type":"llama","hidden_size":128,"intermediate_size":134215680,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048})",
+            true), "exact FFN == 134215680 must pass early geometry guard");
+        CHECK(cudaGetLastError() == cudaSuccess, "CREATE_CUDA_CHECK must clear sticky cudaGetLastError after OOM");
+        CHECK(probe_early_geom("m_ffn_kgrid_ov",
+            R"({"model_type":"llama","hidden_size":128,"intermediate_size":134215808,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048})",
+            false), "FFN == 134215808 (> 134215680) must fail before GPU allocation");
+        /* Sticky CUDA OOM inside fail_create (alloc_s OOM after lt_workspace succeeds) must not poison next create! */
+        {
+            std::string d_oom = base + "/m_oom_sticky";
+            write_model(d_oom, R"({"model_type":"llama","hidden_size":128,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":128,"vocab_size":16,"max_position_embeddings":2048})");
+            mock_cuda_set_total_bytes(70ULL * 1024 * 1024); /* >64 MiB lt_workspace, <scratch buffers => hits fail_create */
+            CHECK(as_ffi_create(d_oom.c_str(), 800, 64, 0) == 0, "tight VRAM must fail inside alloc_s/fail_create");
+            CHECK(cudaGetLastError() == cudaSuccess, "fail_create must clear sticky cudaGetLastError after OOM");
+            mock_cuda_set_total_bytes(0);
+            rm_rf(d_oom);
+        }
+    }
+
+    /* 5. Pin awq_uses_marlin and should_use_fused4w exact boundary transitions (Ampere sm_80 & Hopper sm_90a) */
+    {
+        CHECK(awq_uses_marlin(800, 1, 4096, 14336) && awq_uses_marlin(900, 1, 4096, 14336), "M=1 uses Marlin/GEMV");
+        CHECK(awq_uses_marlin(900, 256, 6144, 4096) && !awq_uses_marlin(900, 257, 6144, 4096), "Hopper 256/257 cutoff");
+        CHECK(awq_uses_marlin(800, 384, 4096, 14336) && !awq_uses_marlin(800, 385, 4096, 14336), "Ampere Down 384/385 cutoff");
+        CHECK(awq_uses_marlin(800, 512, 28672, 4096) && !awq_uses_marlin(800, 513, 28672, 4096), "Ampere GateUp 512/513 cutoff");
+        CHECK(!should_use_fused4w(800, 8, 11, 100) && should_use_fused4w(800, 8, 12, 4096), "Ampere fused4w SM floor 96");
+        CHECK(!should_use_fused4w(800, 8, 12, 4097) && should_use_fused4w(800, 8, 24, 4097), "Ampere fused4w >4096 2xSM gate");
+        CHECK(!should_use_fused4w(900, 8, 15, 100) && should_use_fused4w(900, 8, 16, 4096), "Hopper fused4w SM floor 128");
+        CHECK(!should_use_fused4w(900, 8, 16, 4097) && should_use_fused4w(900, 8, 32, 4097), "Hopper fused4w >4096 2xSM gate");
+    }
+
+    /* 6. End-to-end AWQ graphs=1 + Q_dim != H + KV=8 decode (kv_len=4096/4097) & prefill (M=1..513) on sm_80 & sm_90a */
+    {
+        std::string d = base + "/m_awq_qwen3_g1";
+        mkdir(d.c_str(), 0755);
+        {
+            std::ofstream f(d + "/config.json");
+            f << R"({"model_type":"qwen3","hidden_size":256,"intermediate_size":512,
+                "num_hidden_layers":2,"num_attention_heads":32,"num_key_value_heads":8,
+                "head_dim":128,"vocab_size":32,"max_position_embeddings":8192,
+                "quantization_config":{"quant_method":"awq","bits":4,"group_size":128,"version":"gemm","zero_point":true}})";
+        }
+        struct T { std::string name; const char* dtype; size_t d0, d1, eb; };
+        std::vector<T> ts = {
+            {"model.embed_tokens.weight", "BF16", 32, 256, 2},
+            {"model.norm.weight", "BF16", 256, 0, 2},
+            {"lm_head.weight", "BF16", 32, 256, 2},
+        };
+        for (int L = 0; L < 2; ++L) {
+            std::string p = "model.layers." + std::to_string(L);
+            ts.push_back({p + ".input_layernorm.weight", "BF16", 256, 0, 2});
+            ts.push_back({p + ".post_attention_layernorm.weight", "BF16", 256, 0, 2});
+            ts.push_back({p + ".self_attn.q_norm.weight", "BF16", 128, 0, 2});
+            ts.push_back({p + ".self_attn.k_norm.weight", "BF16", 128, 0, 2});
+            auto add_awq = [&](const std::string& name, size_t N, size_t K) {
+                ts.push_back({name + ".qweight", "I32", K, N / 8, 4});
+                ts.push_back({name + ".qzeros", "I32", K / 128, N / 8, 4});
+                ts.push_back({name + ".scales", "F16", K / 128, N, 2});
+            };
+            add_awq(p + ".self_attn.q_proj", 4096, 256);
+            add_awq(p + ".self_attn.k_proj", 1024, 256);
+            add_awq(p + ".self_attn.v_proj", 1024, 256);
+            add_awq(p + ".self_attn.o_proj", 256, 4096);
+            add_awq(p + ".mlp.gate_proj", 512, 256);
+            add_awq(p + ".mlp.up_proj", 512, 256);
+            add_awq(p + ".mlp.down_proj", 256, 512);
+        }
+        std::string hdr = "{";
+        size_t off = 0;
+        for (size_t i = 0; i < ts.size(); ++i) {
+            size_t nb = (ts[i].d1 ? ts[i].d0 * ts[i].d1 : ts[i].d0) * ts[i].eb;
+            if (i) hdr += ",";
+            hdr += "\"" + ts[i].name + "\":{\"dtype\":\"" + ts[i].dtype + "\",\"shape\":[" + std::to_string(ts[i].d0);
+            if (ts[i].d1) hdr += "," + std::to_string(ts[i].d1);
+            hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + nb) + "]}";
+            off += nb;
+        }
+        hdr += "}";
+        uint64_t hlen = hdr.size();
+        {
+            std::ofstream sf(d + "/model.safetensors", std::ios::binary);
+            sf.write((const char*)&hlen, 8);
+            sf.write(hdr.data(), hdr.size());
+            std::vector<char> zeros(off, 0);
+            sf.write(zeros.data(), zeros.size());
+        }
+        AsModelInfo inf{};
+        AsEngine* eng = as_engine_create(d.c_str(), 0.9f, 512, 1, &inf);
+        CHECK(eng != nullptr, "Qwen3 AWQ Q_dim!=H KV=8 with enable_graphs=1 must create");
+        for (int arch : {800, 900}) {
+            eng->cuda_arch = arch;
+            for (int B : {1, 13, 16, 20, 32, 48, 64, 128, 256}) {
+                for (int kv_len : {16, 4096, 4097}) {
+                    as_ffi_reset_step((int64_t)(uintptr_t)eng, 0, 1);
+                    for (int r = 0; r < B; ++r) {
+                        CHECK(as_ffi_add_token((int64_t)(uintptr_t)eng, 0, 1, kv_len - 1, r, -1) == r, "dec tok");
+                        CHECK(as_ffi_add_decode_row((int64_t)(uintptr_t)eng, 0, r, kv_len) == 0, "dec row");
+                        CHECK(as_ffi_add_logits_row((int64_t)(uintptr_t)eng, 0, r, 0, 1000, 0, 1, kv_len - 1) == 0, "dec logits");
+                    }
+                    CHECK(as_engine_launch_step(eng, 0) == 0 && as_engine_wait_step(eng, 0) == 0,
+                          "AWQ Qwen3 graphs=1 decode across fused4w/split-K/buckets must succeed");
+                }
+            }
+            for (int T : {16, 64, 128, 256, 257, 384, 385, 512, 513}) {
+                as_ffi_reset_step((int64_t)(uintptr_t)eng, 1, 0);
+                for (int t = 0; t < T; ++t) {
+                    CHECK(as_ffi_add_token((int64_t)(uintptr_t)eng, 1, 1, t, 0, -1) == t, "pref tok");
+                }
+                CHECK(as_ffi_add_prefill_seq((int64_t)(uintptr_t)eng, 1, 0, 0, T, T) == 0, "pref seq");
+                CHECK(as_ffi_add_logits_row((int64_t)(uintptr_t)eng, 1, T - 1, 0, 1000, 0, 1, T - 1) == 0, "pref logits");
+                CHECK(as_engine_launch_step(eng, 1) == 0 && as_engine_wait_step(eng, 1) == 0,
+                      "AWQ Qwen3 prefill across 256/257, 384/385, 512/513 must succeed");
+            }
+        }
+        as_engine_destroy(eng);
+        rm_rf(d);
+    }
+
+    return 0;
+}
+
 static int run_all_tests(const std::string& base) {
     CHECK(run_mini_json_tests() == 0, "mini_json tests failed");
     CHECK(run_safetensors_cap_tests(base) == 0, "safetensors cap tests failed");
     CHECK(run_real_model_and_kv_tests(base) == 0, "real model and KV pool tests failed");
+    CHECK(run_awq_grid_and_ltcache_tests(base) == 0, "AWQ grid and LtPlanKey tests failed");
 
     std::string ok_cfg = R"({
         "model_type":"llama","hidden_size":128,"intermediate_size":128,
