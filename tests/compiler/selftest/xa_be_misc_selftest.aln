@@ -1568,3 +1568,51 @@
              (xa-be-x64-has-spilled-satsub-p ir-f))
       "OK"
       (error (cat "satsub_spill: missing spilled-dest cmovb+store in " (str ir-f))))))
+
+;; Regression pinning compact 4B op 46/47 GAS emission, ELF/A64 arity & integer checks, data-defs sizing, and JIT rejection.
+(def xa-be-x64-compact-data4-selftest () (!try)
+  (let* ((gas (xa-emit-gas '((0 "_start") (21))
+                '((0 "base") (46 305419896 u32) (46 0 u32) (46 4294967295 u32)
+                  (47 "_start" u32) (47 "base" rel32) (47 "_start" "base") (0 "after") (46 99) (47 "_start"))
+                0))
+         (want-gas
+           (cat ".intel_syntax noprefix\n.text\n.global _start\n_start:\n  ret\n\n.data\n.p2align 3\nbase:\n"
+                "  .long 305419896\n  .long 0\n  .long 4294967295\n"
+                "  .long _start\n  .long base - .\n  .long _start - base\n"
+                "after:\n  .quad 99\n  .quad _start\n\n.bss\n.p2align 3\nxa_bss_base:\n  .zero 0\n"))
+         (ok-gas (equal gas want-gas))
+         (ok-ge
+           (and
+             (xa-w13-st-raises-p (lambda () (xa-gas-inst '(46 -1 u32))) "data u32")
+             (xa-w13-st-raises-p (lambda () (xa-gas-inst '(46 4294967296 u32))) "data u32")
+             (xa-w13-st-raises-p (lambda () (xa-gas-inst '(46 1.5 u32))) "data u32")
+             (xa-w13-st-raises-p (lambda () (xa-gas-inst '(46 1 bogus))) "data u32")
+             (xa-w13-st-raises-p (lambda () (xa-gas-inst '(46 1 u32 extra))) "data u32")
+             (xa-w13-st-raises-p (lambda () (xa-gas-inst '(47 "foo" bogus))) "unknown data lbl32")
+             (xa-w13-st-raises-p (lambda () (xa-gas-inst '(47 "foo" rel32 extra))) "malformed data lbl32")))
+         (ok-elf
+           (and
+             (fx> (car (xa-emit-elf-packed '((0 "_start") (21)) '((46 0 u32) (46 4294967295 u32)) 0)) 0)
+             (xa-w13-st-raises-p (lambda () (xa-emit-elf-packed '((0 "_start") (21)) '((46 -1 u32)) 0)) "data u32")
+             (xa-w13-st-raises-p (lambda () (xa-emit-elf-packed '((0 "_start") (21)) '((46 4294967296 u32)) 0)) "data u32")
+             (xa-w13-st-raises-p (lambda () (xa-emit-elf-packed '((0 "_start") (21)) '((46 1.5 u32)) 0)) "data u32")
+             (xa-w13-st-raises-p (lambda () (xa-emit-elf-packed '((0 "_start") (21)) '((46 1 u32 extra)) 0)) "data u32")
+             (xa-w13-st-raises-p (lambda () (xa-emit-elf-packed '((0 "_start") (21)) '((47 "_start" rel32 extra)) 0)) "malformed data lbl32")))
+         (dm (put (put (put (map) "d0" 0) "d1" 4) "d2" 8))
+         (dd-ok (xa-obj-x64-data-defs '((0 "d0") (46 1 u32) (0 "d1") (47 "d0" rel32) (0 "d2") (46 2)) dm nil nil))
+         (dd-bad (xa-obj-x64-data-defs '((0 "d0") (46 1 u32 extra)) (put (map) "d0" 0) nil nil))
+         (ok-dd (and (equal dd-ok '(("d0" data 0 4 obj) ("d1" data 4 4 obj) ("d2" data 8 8 obj)))
+                     (equal dd-bad '(("d0" data 0 0 obj)))))
+         (ext-m (put (map) "ext_fn" 4194304))
+         (jc (list (map) ext-m 4194304))
+         (ok-jit
+           (and
+             (equal (xa-be-x64-jit-rewrite-data '((47 "ext_fn")) (map) ext-m nil) '((46 4194304)))
+             (xa-w13-st-raises-p (lambda () (xa-be-x64-jit-rewrite-data '((46 1 u32)) (map) ext-m nil)) "unsupported in JIT")
+             (xa-w13-st-raises-p (lambda () (xa-be-x64-jit-rewrite-data '((47 "ext_fn" rel32)) (map) ext-m nil)) "unsupported in JIT")
+             (xa-w13-st-raises-p (lambda () (xa-be-x64-jit-rw-loop '((47 "ext_fn" rel32)) jc 0 (map) nil nil)) "unsupported in JIT")))
+         (ok-a64
+           (xa-w13-st-raises-p (lambda () (xa-be-a64-encode-loop-ex '((u32 1.5)) 0 4194304 (map) nil nil)) "A64 data u32")))
+    (if (and ok-gas ok-ge ok-elf ok-dd ok-jit ok-a64)
+      "OK"
+      (error (cat "compact-data4 selftest failed: " (str (list ok-gas ok-ge ok-elf ok-dd ok-jit ok-a64)))))))
