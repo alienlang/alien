@@ -672,12 +672,13 @@ static void rt_free_slot_idx(RtState *st, int slot) {
     if (!s->in_use) return;
     if (s->is_cuda && st->cu.async_dma_pending) {
         int cap_st = rt_cuda_async_dma_capture_state(st);
-        bool drained = (cap_st == 0) && rt_cuda_drain_async_dma(st);
+        bool drained = !st->poisoned && (cap_st == 0) && rt_cuda_drain_async_dma(st);
         if (cap_st < 0) st->poisoned = true;
         if (!drained) {
             /* Quarantine device/external allocation when DMA completion cannot be confirmed
              * (never recycle to pool or run external deleter while DMA may still touch memory,
              * and never poison healthy capture when cap_st > 0). */
+            if (s->dev_ptr != 0) (void)rt_cublas_defer_stuck_handle((void *)(uintptr_t)s->dev_ptr);
             s->dev_ptr = 0;
             s->ext_free_fn = NULL;
             s->ext_free_ctx = NULL;
@@ -1060,7 +1061,7 @@ static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_
         rt_cuda_streams_sync_comm(st);
     }
     if (st->is_cuda && st->cu.loaded) {
-        if (st->cu.stream && !st->cu.is_capturing && !st->cu.capture_stuck) (void)rt_cuda_sync(st);
+        if (st->cu.stream && !st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck) (void)rt_cuda_sync(st);
         /* Destroy live CUDA Graphs before releasing plans, slots, scratch, or unloading PTX
          * modules (rt_moe_shutdown, rt_cuda_mxfp4_shutdown, etc.) in both daemon and FFI paths. */
         rt_cgraph_shutdown_all(st);

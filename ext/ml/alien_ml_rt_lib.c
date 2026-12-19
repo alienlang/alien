@@ -111,6 +111,7 @@ typedef struct {
     void *ptr;
     uint64_t sid;
     bool is_cu_host;
+    bool orphaned;
 } FfiPinnedEntry;
 static FfiPinnedEntry *g_ffi_pinned = NULL;
 static size_t g_ffi_pinned_len = 0;
@@ -145,6 +146,100 @@ static inline bool ffi_join_async_if_pending(RtState *st) {
     return ffi_join_async_slow(st);
 }
 
+/* CUDA-free liveness check for whether session st still has any unjoined async plan replay
+ * (or dropped an unconfirmed replay via rt_plan_cg_destroy). Clears a stale plan_async_maybe
+ * hint when no plan is actually pending so an idle poisoned session does not block healthy
+ * peers' pinned_free or orphan their pinned buffers on destroy. */
+static bool ffi_session_has_pending_async_plan(RtState *st) {
+    if (!st) return false;
+    if (st->plan_async_lost) return true;
+    if (!st->plan_async_maybe) return false;
+    for (int i = 0; i < RT_MAX_PLANS; ++i) {
+        if (st->plans[i] && st->plans[i]->cg_async_pending) return true;
+    }
+    st->plan_async_maybe = false;
+    return false;
+}
+
+/* Drains pending async DMA and async plan replays across all other live CUDA sessions in g_ffi_ctxs
+ * before freeing a process-wide CUDA pinned host buffer (caller holds g_ffi_mu).
+ * Temporarily binds each peer session's CUDA context when needed and restores the active binding. */
+static bool ffi_drain_peer_sessions_for_pinned(RtState *cur_st, uint64_t cur_sid,
+                                               int32_t *err_rc_out, const char **err_msg_out) {
+    for (int j = 0; j < RT_FFI_MAX_CONTEXTS; ++j) {
+        if (!g_ffi_ctxs[j].in_use || g_ffi_ctxs[j].st == NULL) continue;
+        if (g_ffi_ctxs[j].session_id == cur_sid || g_ffi_ctxs[j].st == cur_st) continue;
+        RtState *ost = g_ffi_ctxs[j].st;
+        if (!ost->is_cuda || !ost->cu.loaded) continue;
+        bool has_async_plan = ffi_session_has_pending_async_plan(ost);
+        bool need_drain = ost->cu.async_dma_pending || has_async_plan;
+        if (!need_drain) continue;
+        if (ost->poisoned) {
+            if (err_rc_out) *err_rc_out = RT_FFI_E_POISONED;
+            if (err_msg_out) *err_msg_out = "ERR_SESSION_POISONED live peer CUDA session is poisoned";
+            return false;
+        }
+        if (ost->cu.is_capturing || ost->cu.capture_stuck) {
+            if (err_rc_out) *err_rc_out = RT_FFI_E_UNSUPPORTED;
+            if (err_msg_out) *err_msg_out = "ERR_CAPTURE peer session capturing with pending async DMA";
+            return false;
+        }
+        CUcontext saved_ctx = NULL;
+        bool had_saved = (ost->cu.cuCtxGetCurrent != NULL && ost->cu.cuCtxGetCurrent(&saved_ctx) == CUDA_SUCCESS);
+        bool switched = false;
+        if (ost->cu.ctx != NULL && ost->cu.cuCtxSetCurrent != NULL && (!had_saved || saved_ctx != ost->cu.ctx)) {
+            if (ost->cu.cuCtxSetCurrent(ost->cu.ctx) != CUDA_SUCCESS) {
+                if (err_rc_out) *err_rc_out = RT_FFI_E_POISONED;
+                if (err_msg_out) *err_msg_out = "ERR_SESSION_POISONED failed to bind peer CUDA context";
+                return false;
+            }
+            switched = true;
+        }
+        bool ok = true;
+        int32_t fail_rc = RT_FFI_E_POISONED;
+        const char *fail_msg = "ERR_SESSION_POISONED failed to drain peer async DMA";
+        if (ost->cu.async_dma_pending && !rt_cuda_drain_async_dma(ost)) {
+            ok = false;
+            fail_rc = ost->poisoned ? RT_FFI_E_POISONED : RT_FFI_E_UNSUPPORTED;
+            fail_msg = ost->poisoned ? "ERR_SESSION_POISONED failed to drain peer async DMA"
+                                     : "ERR_CAPTURE peer async DMA stream capturing";
+        }
+        if (ok && has_async_plan) {
+            int peer_cap = ost->plan_async_lost ? -1 : rt_cuda_capture_state(ost);
+            if (peer_cap > 0) {
+                ok = false;
+                fail_rc = RT_FFI_E_UNSUPPORTED;
+                fail_msg = "ERR_CAPTURE peer session capturing with pending async plan";
+            } else if (peer_cap < 0 || !rt_plan_join_async_all(ost) || rt_cuda_sync(ost) != CUDA_SUCCESS) {
+                ost->poisoned = true;
+                ok = false;
+                fail_rc = RT_FFI_E_POISONED;
+                fail_msg = "ERR_SESSION_POISONED failed to drain peer async plan";
+            } else {
+                ost->plan_async_maybe = false;
+            }
+        }
+        if (switched) {
+            CUcontext restore_ctx = had_saved
+                                        ? saved_ctx
+                                        : ((cur_st && cur_st->is_cuda && cur_st->cu.loaded && !g_ffi_bind_failed)
+                                               ? cur_st->cu.ctx
+                                               : NULL);
+            if (ost->cu.cuCtxSetCurrent(restore_ctx) != CUDA_SUCCESS && ok) {
+                ok = false;
+                fail_rc = RT_FFI_E_POISONED;
+                fail_msg = "ERR_SESSION_POISONED failed to restore CUDA context after peer drain";
+            }
+        }
+        if (!ok) {
+            if (err_rc_out) *err_rc_out = fail_rc;
+            if (err_msg_out) *err_msg_out = fail_msg;
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Releases all pinned host buffers owned by sid (caller holds g_ffi_mu, st still live). */
 static void ffi_pinned_cleanup_session(RtState *st, uint64_t sid) {
     if (g_ffi_pinned_len == 0) {
@@ -155,11 +250,37 @@ static void ffi_pinned_cleanup_session(RtState *st, uint64_t sid) {
         }
         return;
     }
-    bool cap_blocked = st != NULL && (st->cu.is_capturing || st->cu.capture_stuck);
-    bool dma_unconfirmed = st != NULL && st->is_cuda && st->cu.async_dma_pending && !rt_cuda_drain_async_dma(st);
+    /* If this CUDA session is torn down while async DMA or async plan replays remain unconfirmed,
+     * queued work on its streams may still access any live CUDA pinned host buffer after
+     * cuStreamDestroy returns. Mark every live CUDA pinned entry orphaned so later pinned_free
+     * and session cleanup quarantine it instead of calling cuMemFreeHost. */
+    if (st != NULL && st->is_cuda && (st->cu.async_dma_pending || ffi_session_has_pending_async_plan(st))) {
+        for (size_t i = 0; i < g_ffi_pinned_len; ++i) {
+            if (g_ffi_pinned[i].is_cu_host) g_ffi_pinned[i].orphaned = true;
+        }
+    }
+    bool has_cu_host = false;
+    for (size_t i = 0; i < g_ffi_pinned_len; ++i) {
+        if (g_ffi_pinned[i].sid == sid && g_ffi_pinned[i].is_cu_host && !g_ffi_pinned[i].orphaned) {
+            has_cu_host = true;
+            break;
+        }
+    }
+    int cap_st = (has_cu_host && st != NULL && st->is_cuda && st->cu.loaded && !g_ffi_bind_failed)
+                     ? rt_cuda_capture_state(st)
+                     : 0;
+    bool cap_blocked = has_cu_host && st != NULL && (st->cu.is_capturing || st->cu.capture_stuck || cap_st > 0);
+    bool dma_unconfirmed =
+        has_cu_host && st != NULL && st->is_cuda && st->cu.async_dma_pending && !rt_cuda_drain_async_dma(st);
+    bool peer_unconfirmed =
+        has_cu_host && !cap_blocked && !dma_unconfirmed && !g_ffi_bind_failed &&
+        (st == NULL || !st->poisoned) && cap_st >= 0 &&
+        !ffi_drain_peer_sessions_for_pinned(st, sid, NULL, NULL);
+    bool sync_unconfirmed =
+        has_cu_host && ((st != NULL && (st->poisoned || cap_st < 0)) || peer_unconfirmed);
     CUresult (*fn_free_host)(void *) = NULL;
-    if (st != NULL && st->is_cuda && st->cu.loaded && st->cu.dl_handle != NULL &&
-        !g_ffi_bind_failed && !cap_blocked && !dma_unconfirmed) {
+    if (has_cu_host && st != NULL && st->is_cuda && st->cu.loaded && st->cu.dl_handle != NULL &&
+        !g_ffi_bind_failed && !cap_blocked && !dma_unconfirmed && !sync_unconfirmed) {
         rt_cuda_load_opt_sym(st->cu.dl_handle, "cuMemFreeHost", &fn_free_host);
     }
     size_t keep = 0;
@@ -169,9 +290,11 @@ static void ffi_pinned_cleanup_session(RtState *st, uint64_t sid) {
             continue;
         }
         if (g_ffi_pinned[i].is_cu_host) {
-            if (fn_free_host != NULL) {
+            if (g_ffi_pinned[i].orphaned) {
+                (void)rt_cublas_defer_stuck_handle(g_ffi_pinned[i].ptr);
+            } else if (fn_free_host != NULL) {
                 (void)fn_free_host(g_ffi_pinned[i].ptr);
-            } else if (cap_blocked || dma_unconfirmed) {
+            } else if (cap_blocked || dma_unconfirmed || sync_unconfirmed) {
                 (void)rt_cublas_defer_stuck_handle(g_ffi_pinned[i].ptr);
             }
         } else {
@@ -1032,7 +1155,7 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
     ffi_dw_destroy_session_locked(st, slot);
     if (st->is_cuda && st->dlpack_stream_active) {
         if (st->cu.loaded && st->cu.cuStreamSynchronize &&
-            !st->cu.is_capturing && !st->cu.capture_stuck) {
+            !st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck) {
             (void)st->cu.cuStreamSynchronize(st->cu.stream);
         }
         st->cu.stream = st->dlpack_saved_stream;
@@ -1048,7 +1171,8 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
     if (prev_known) keep = ffi_cuda_keep(st);
     if (g_ffi_bind_failed) {
         ffi_cuda_abandon(st);
-    } else if (st->is_cuda && st->cu.loaded && !st->cu.is_capturing && !st->cu.capture_stuck) {
+    } else if (st->is_cuda && st->cu.loaded && !st->poisoned && !st->cu.is_capturing && !st->cu.capture_stuck) {
+        (void)rt_cuda_drain_async_dma(st);
         (void)rt_plan_join_async_all(st);
         (void)rt_cuda_sync(st);
     }
@@ -2730,8 +2854,13 @@ RT_FFI_API int32_t alien_ml_ffi_pinned_alloc(RtFfiState *handle, uint64_t nbytes
     void *ptr = NULL;
     bool is_cu_host = false;
     if (st->is_cuda) {
-        if (st->cu.is_capturing) {
+        int cap_st = rt_cuda_capture_state(st);
+        if (cap_st > 0) {
             return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE pinned_alloc not allowed during capture"));
+        }
+        if (cap_st < 0) {
+            st->poisoned = true;
+            return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED cuStreamIsCapturing failed"));
         }
         if (!st->cu.loaded || st->cu.dl_handle == NULL) {
             return ffi_leave(ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA driver unavailable for cuMemHostAlloc"));
@@ -2753,6 +2882,7 @@ RT_FFI_API int32_t alien_ml_ffi_pinned_alloc(RtFfiState *handle, uint64_t nbytes
     g_ffi_pinned[g_ffi_pinned_len].ptr = ptr;
     g_ffi_pinned[g_ffi_pinned_len].sid = g_ffi_active_slot->session_id;
     g_ffi_pinned[g_ffi_pinned_len].is_cu_host = is_cu_host;
+    g_ffi_pinned[g_ffi_pinned_len].orphaned = false;
     g_ffi_pinned_len++;
     *out_ptr = ptr;
     return ffi_leave(RT_FFI_OK);
@@ -2767,26 +2897,48 @@ RT_FFI_API int32_t alien_ml_ffi_pinned_free(RtFfiState *handle, void *ptr) {
     for (size_t i = 0; i < g_ffi_pinned_len; ++i) {
         if (g_ffi_pinned[i].ptr == ptr && g_ffi_pinned[i].sid == sid) {
             bool is_cu_host = g_ffi_pinned[i].is_cu_host;
+            bool orphaned = g_ffi_pinned[i].orphaned;
             if (is_cu_host) {
-                if (st->is_cuda && (st->cu.is_capturing || st->cu.capture_stuck)) {
-                    return ffi_leave(
-                        ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE pinned_free not allowed during capture"));
+                if (st->poisoned) {
+                    return ffi_leave(ffi_fail(RT_FFI_E_POISONED,
+                                              "ERR_SESSION_POISONED pinned_free refused on poisoned session"));
                 }
                 if (st->is_cuda && st->cu.loaded) {
+                    int cap_st = rt_cuda_capture_state(st);
+                    if (cap_st > 0) {
+                        return ffi_leave(
+                            ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE pinned_free not allowed during capture"));
+                    }
+                    if (cap_st < 0) {
+                        st->poisoned = true;
+                        return ffi_leave(ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED cuStreamIsCapturing failed"));
+                    }
                     if (!rt_cuda_drain_async_dma(st)) {
                         return ffi_leave(ffi_fail(st->poisoned ? RT_FFI_E_POISONED : RT_FFI_E_UNSUPPORTED,
                                                   "%s failed to drain pending async DMA before pinned_free",
                                                   st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CAPTURE"));
                     }
-                    (void)rt_plan_join_async_all(st);
-                    (void)rt_cuda_sync(st);
+                    if (!rt_plan_join_async_all(st) || rt_cuda_sync(st) != CUDA_SUCCESS) {
+                        st->poisoned = true;
+                        return ffi_leave(ffi_fail(RT_FFI_E_POISONED,
+                                                  "ERR_SESSION_POISONED CUDA sync failed before pinned_free"));
+                    }
+                    int32_t peer_rc = RT_FFI_E_POISONED;
+                    const char *peer_msg = "ERR_SESSION_POISONED peer async DMA drain failed before pinned_free";
+                    if (!ffi_drain_peer_sessions_for_pinned(st, sid, &peer_rc, &peer_msg)) {
+                        return ffi_leave(ffi_fail(peer_rc, "%s", peer_msg));
+                    }
                 }
-                CUresult (*fn_free)(void *) = NULL;
-                if (st->is_cuda && st->cu.loaded && st->cu.dl_handle != NULL) {
-                    rt_cuda_load_opt_sym(st->cu.dl_handle, "cuMemFreeHost", &fn_free);
-                }
-                if (fn_free == NULL || fn_free(ptr) != CUDA_SUCCESS) {
-                    return ffi_leave(ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA cuMemFreeHost failed"));
+                if (orphaned) {
+                    (void)rt_cublas_defer_stuck_handle(ptr);
+                } else {
+                    CUresult (*fn_free)(void *) = NULL;
+                    if (st->is_cuda && st->cu.loaded && st->cu.dl_handle != NULL) {
+                        rt_cuda_load_opt_sym(st->cu.dl_handle, "cuMemFreeHost", &fn_free);
+                    }
+                    if (fn_free == NULL || fn_free(ptr) != CUDA_SUCCESS) {
+                        return ffi_leave(ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA cuMemFreeHost failed"));
+                    }
                 }
             } else {
                 free(ptr);
@@ -2877,6 +3029,8 @@ static int32_t ffi_sync_io_h2d_locked(RtState *st, RtSlot *const *in_slots, cons
                                             st->cu.stream) != CUDA_SUCCESS) {
                 return ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA cuMemcpyHtoDAsync_v2 failed at input %d", (int)i);
             }
+            st->cu.async_dma_pending = true;
+            st->cu.async_dma_stream = st->cu.stream;
         } else {
             int32_t wrc = ffi_write_slot_locked(st, in_slots[i], in_host_ptrs[i], in_nbytes[i]);
             if (wrc != RT_FFI_OK) return wrc;
@@ -2920,7 +3074,11 @@ static int32_t ffi_sync_io_d2h_locked(RtState *st, const int64_t *out_handles, R
             if (cu_rc != CUDA_SUCCESS) {
                 return ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA cuMemcpyDtoHAsync_v2 failed at output %d", (int)j);
             }
-            if (st->cu.cuMemcpyDtoHAsync_v2 != NULL && queued_async_out) *queued_async_out = true;
+            if (st->cu.cuMemcpyDtoHAsync_v2 != NULL) {
+                st->cu.async_dma_pending = true;
+                st->cu.async_dma_stream = st->cu.stream;
+                if (queued_async_out) *queued_async_out = true;
+            }
         } else {
             int32_t crc = ffi_copy_out(st, slots[j], out_host_ptrs[j], slots[j]->nbytes);
             if (crc != RT_FFI_OK) return crc;

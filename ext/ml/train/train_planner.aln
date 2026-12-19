@@ -33,21 +33,28 @@
 
   (def- fx!= ((a i64) (b i64)) -> bool (not (fx= a b)))
   (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  (def- fx-max-i64 () -> i64 1152921504606846975)
 
-  ;; Round byte count up to the next multiple of 64 bytes (AtInputScalars alignment).
+  ;; Round byte count up to the next multiple of 64 bytes (AtInputScalars alignment); fails closed on overflow.
   (def align-up-64 ((n i64)) -> i64
-    (if (fx<= n 0) 0
-      (fx* (fx/ (fx+ n 63) 64) 64)))
+    (cond
+      ((fx<= n 0) 0)
+      ((fx> n (fx- (fx-max-i64) 63)) (error "align-up-64: fixnum overflow"))
+      (t (fx* (fx/ (fx+ n 63) 64) 64))))
 
-  ;; Round byte count up to the next multiple of 256 bytes (cuBLASLt / TensorCore alignment).
+  ;; Round byte count up to the next multiple of 256 bytes (cuBLASLt / TensorCore alignment); fails closed on overflow.
   (def align-up-256 ((n i64)) -> i64
-    (if (fx<= n 0) 0
-      (fx* (fx/ (fx+ n 255) 256) 256)))
+    (cond
+      ((fx<= n 0) 0)
+      ((fx> n (fx- (fx-max-i64) 255)) (error "align-up-256: fixnum overflow"))
+      (t (fx* (fx/ (fx+ n 255) 256) 256))))
 
-  ;; Round element count up to the next multiple of 128 elements (256B BF16 / 512B FP32).
+  ;; Round element count up to the next multiple of 128 elements (256B BF16 / 512B FP32); fails closed on overflow.
   (def align-up-128 ((n i64)) -> i64
-    (if (fx<= n 0) 0
-      (fx* (fx/ (fx+ n 127) 128) 128)))
+    (cond
+      ((fx<= n 0) 0)
+      ((fx> n (fx- (fx-max-i64) 127)) (error "align-up-128: fixnum overflow"))
+      (t (fx* (fx/ (fx+ n 127) 128) 128))))
 
   (struct ModelDims
     (l i64)
@@ -175,159 +182,185 @@
                0)))
       (fx+ base-23 (fx+ lora-5 qk-4))))
 
-  ;; Compute canonical static arena plan with optional Hopper FP8 static regions.
-  (def plan-training-arena-fp8
+  ;; Fail-closed input validation for plan-training-arena-fp8; returns "" when valid.
+  (def- validate-arena-args
     ((d ModelDims) (mode i64) (batch i64) (seq-len i64) (chunk-rows i64)
-     (lora-r i64) (ckpt-mode i64) (vram-budget i64) (use-fp8 i64)) -> TrainPlan
+     (lora-r i64) (ckpt-mode i64) (vram-budget i64) (use-fp8 i64)) -> str
     (let* ((l (modeldims-l d))
            (h (modeldims-h d))
            (iw (modeldims-i d))
            (nh (modeldims-nh d))
            (nkv (modeldims-nkv d))
            (dh (modeldims-dh d))
-           (v (modeldims-v d)))
+           (v (modeldims-v d))
+           (qk (modeldims-qk-norm d))
+           (tie (modeldims-tie-emb d)))
       (cond
         ((or (fx<= l 0) (fx> l 256) (fx< h 64) (fx> h 8192)
              (fx<= iw 0) (fx> iw 65536) (fx<= v 0) (fx> v 1048576))
-         (err-plan "invalid model dims"))
+         "invalid model dims")
         ((or (fx!= (fxmod h 8) 0) (fx!= (fxmod iw 8) 0))
-         (err-plan "H and I must be multiples of 8"))
+         "H and I must be multiples of 8")
         ((and (fx!= dh 64) (fx!= dh 128))
-         (err-plan "Dh must be 64 or 128"))
+         "Dh must be 64 or 128")
         ((or (fx<= nh 0) (fx> nh 256) (fx<= nkv 0) (fx> nkv nh) (fx!= (fxmod nh nkv) 0))
-         (err-plan "invalid head counts"))
+         "invalid head counts")
+        ((or (and (fx!= qk 0) (fx!= qk 1)) (and (fx!= tie 0) (fx!= tie 1)))
+         "qk_norm and tie_emb must be 0 or 1")
         ((or (fx< mode 0) (fx> mode 2))
-         (err-plan "invalid mode"))
+         "invalid mode")
+        ((and (fx!= ckpt-mode 0) (fx!= ckpt-mode 1))
+         "ckpt_mode must be 0 or 1")
         ((and (fx!= use-fp8 0) (fx!= use-fp8 1))
-         (err-plan "use_fp8 must be 0 or 1"))
+         "use_fp8 must be 0 or 1")
+        ((fx< vram-budget 0)
+         "vram_budget must be non-negative")
         ;; Explicit pre-multiplication domain guards prevent 61-bit fixnum wraparound
         ((or (fx<= batch 0) (fx> batch 65535) (fx<= seq-len 0) (fx> seq-len 131072)
              (fx< chunk-rows 0) (fx> chunk-rows 4096))
-         (err-plan "invalid batch, seq_len, or chunk_rows"))
+         "invalid batch, seq_len, or chunk_rows")
         ((fx> (fx* batch seq-len) 1048576)
-         (err-plan "B * T exceeds maximum supported token window"))
+         "B * T exceeds maximum supported token window")
         ((and (fx= use-fp8 1)
               (or (fx!= (fxmod h 16) 0) (fx!= (fxmod iw 16) 0)
                   (fx!= (fxmod (fx* batch seq-len) 16) 0)))
-         (err-plan "FP8 requires H, I, and B*T multiples of 16"))
+         "FP8 requires H, I, and B*T multiples of 16")
         ((and (fx!= mode 0) (not (or (fx= lora-r 8) (fx= lora-r 16) (fx= lora-r 32) (fx= lora-r 64))))
-         (err-plan "LoRA/GRPO requires lora_r in {8, 16, 32, 64}"))
+         "LoRA/GRPO requires lora_r in {8, 16, 32, 64}")
         ((and (fx= mode 0) (fx!= lora-r 0))
-         (err-plan "Pretrain requires lora_r == 0"))
-        (t
-         (let* ((m (fx* batch seq-len))
-                (def-c (if (fx= mode 2) 512 1024))
-                (chunk-rows (if (fx= chunk-rows 0) (if (fx< m def-c) m def-c) chunk-rows))
-                (q-dim (fx* nh dh))
-                (kv-dim (fx* nkv dh))
-                (qkv-dim (fx+ q-dim (fx* 2 kv-dim)))
-                (v-pad (align-up-128 v))
-                (emb-p (align-up-128 (fx* v h)))
-                (lm-p (if (fx= (modeldims-tie-emb d) 1) 0 (align-up-128 (fx* v h))))
-                (body-2d (fx* l (layer-base-2d-padded d)))
-                (body-1d (fx+ (fx* l (layer-base-1d-padded d)) (align-up-128 h)))
-                (total-base (fx+ (fx+ emb-p lm-p) (fx+ body-2d body-1d)))
-                (n-decay (if (fx= mode 0) (fx+ (fx+ emb-p lm-p) body-2d)
-                           (fx* l (layer-lora-padded d lora-r))))
-                (n-nodecay (if (fx= mode 0) body-1d 0))
-                (n-train (fx+ n-decay n-nodecay))
-                (n-base (if (fx= mode 0) 0 total-base))
-                (sz-w-base (align-up-256 (fx* n-base 2)))
-                (sz-w-bf16 (align-up-256 (fx* n-train 2)))
-                (sz-w-master (align-up-256 (fx* n-train 4)))
-                (sz-grad (align-up-256 (fx* n-train 4)))
-                (sz-adam-m (align-up-256 (fx* n-train 4)))
-                (sz-adam-v (align-up-256 (fx* n-train 4)))
-                ;; A_ckpt (exact per-buffer align256 carving matching at_arena_manifest.h)
-                (b-mh2 (align-up-256 (fx* (fx* m h) 2)))
-                (b-q2 (align-up-256 (fx* (fx* m q-dim) 2)))
-                (b-mnh4 (align-up-256 (fx* (fx* m nh) 4)))
-                (ckpt-qk-extra
-                  (if (fx= (modeldims-qk-norm d) 1)
-                    (fx+ (fx+ b-q2 (align-up-256 (fx* (fx* m kv-dim) 2)))
-                         (fx+ b-mnh4 (align-up-256 (fx* (fx* m nkv) 4))))
-                    0))
-                (ckpt-lora-extra
-                  (if (fx> lora-r 0)
-                    (fx+ (align-up-256 (fx* (fx* m (fx* 3 lora-r)) 2))
-                         (fx+ (fx* 2 (align-up-256 (fx* (fx* m lora-r) 2)))
-                              (align-up-256 (fx* (fx* m (fx* 2 lora-r)) 2))))
-                    0))
-                (per-layer-none
-                  (fx+ (fx+ (fx* 2 b-mh2) (fx* 2 (align-up-256 (fx* m 4))))
-                       (fx+ (fx+ (align-up-256 (fx* (fx* m qkv-dim) 2)) b-q2)
-                            (fx+ (fx* 2 b-mnh4)
-                                 (fx+ (align-up-256 (fx* (fx* m (fx* 2 iw)) 2))
-                                      (fx+ ckpt-qk-extra ckpt-lora-extra))))))
-                (sz-ckpt (if (fx= ckpt-mode 1) (fx* l b-mh2) (fx* l per-layer-none)))
-                ;; A_persist: cos_tbl and sin_tbl carved separately as 2 x align256(T * (Dh/2) * 4)
-                (sz-rope-one (align-up-256 (fx* (fx* seq-len (fx/ dh 2)) 4)))
-                (sz-persist
-                  (fx+ (fx+ (fx* 5 b-mh2) (align-up-256 (fx* m 4)))
-                       (fx+ (if (fx= mode 2) (align-up-256 (fx* m 4)) 0)
-                            (fx+ (align-up-256 (fx* m 16))
-                                 (fx+ 256
-                                      (fx+ (fx* 2 sz-rope-one)
-                                           (fx+ 512 4096)))))))
-                ;; InputSlot[0..1]: align64 before AtInputScalars(256B), then align256
-                (in-pre-scalars
-                  (align-up-64
-                    (fx+ (fx* m 8)
-                         (fx+ (if (fx= mode 2) (fx* m 8) 0)
-                              (fx* (fx+ (fx* 3 m) 2) 4)))))
-                (sz-in (align-up-256 (fx+ in-pre-scalars 256)))
-                (sz-out 256)
-                ;; A_work = max(layer_work, head_work)
-                (layer-w (calc-layer-work-bytes d m lora-r))
-                (c-eff (if (fx< m chunk-rows) m chunk-rows))
-                (head-w
-                  (if (fx= mode 2)
-                    (fx+ (align-up-256 (fx* (fx* c-eff v-pad) 4))
-                         (align-up-256 (fx* (fx* c-eff v-pad) 2)))
-                    (align-up-256 (fx* (fx* c-eff v-pad) 2))))
-                (sz-work (if (fx> layer-w head-w) layer-w head-w))
-                ;; Optional Hopper FP8 regions (zero-sized when use-fp8 == 0)
-                (fp8-layer
-                  (if (fx= use-fp8 1)
-                    (fx+ (fx+ (align-up-256 (fx* qkv-dim h)) (align-up-256 (fx* h q-dim)))
-                         (fx+ (align-up-256 (fx* (fx* 2 iw) h)) (align-up-256 (fx* h iw))))
-                    0))
-                (sz-w-fp8 (if (fx= use-fp8 1) (align-up-256 (fx* l fp8-layer)) 0))
-                (sz-w-fp8-t sz-w-fp8)
-                (sz-fp8-scales (if (fx= use-fp8 1) (align-up-256 (fx* (fx+ (fx* 8 l) 64) 4)) 0))
-                (fp8-max-d (max-i64 h (max-i64 qkv-dim (fx* 2 iw))))
-                (fp8-act-buf (if (fx= use-fp8 1) (align-up-256 (fx* m fp8-max-d)) 0))
-                (fp8-nbufs (if (fx= mode 0) 3 1))
-                (sz-fp8-work (if (fx= use-fp8 1) (align-up-256 (fx* fp8-nbufs fp8-act-buf)) 0))
-                ;; Monotonic region carving
-                (o0 0)
-                (o1 (fx+ o0 sz-w-base))
-                (o2 (fx+ o1 sz-w-bf16))
-                (o3 (fx+ o2 sz-w-master))
-                (o4 (fx+ o3 sz-grad))
-                (o5 (fx+ o4 sz-adam-m))
-                (o6 (fx+ o5 sz-adam-v))
-                (o7 (fx+ o6 sz-ckpt))
-                (o8 (fx+ o7 sz-persist))
-                (o9 (fx+ o8 sz-in))
-                (o10 (fx+ o9 sz-in))
-                (o11 (fx+ o10 sz-out))
-                (o12 (fx+ o11 sz-out))
-                (o13 (fx+ o12 sz-work))
-                (o14 (fx+ o13 sz-w-fp8))
-                (o15 (fx+ o14 sz-w-fp8-t))
-                (o16 (fx+ o15 sz-fp8-scales))
-                (total (fx+ o16 sz-fp8-work))
-                (admit (fx+ total 33554432)))
-           (if (and (fx> vram-budget 0) (fx> admit vram-budget))
-             (err-plan "planned admission bytes exceed vram_budget_bytes")
-             (make-trainplan
-               1 "" n-decay n-nodecay n-train n-base
-               o0 sz-w-base o1 sz-w-bf16 o2 sz-w-master o3 sz-grad
-               o4 sz-adam-m o5 sz-adam-v o6 sz-ckpt o7 sz-persist
-               o8 sz-in o9 sz-in o10 sz-out o11 sz-out o12 sz-work
-               o13 sz-w-fp8 o14 sz-w-fp8-t o15 sz-fp8-scales o16 sz-fp8-work
-               layer-w head-w total admit)))))))
+         "Pretrain requires lora_r == 0")
+        (t ""))))
+
+  ;; Compute A_ckpt bytes for one layer under ckpt-mode == 0 (AT_CKPT_NONE).
+  (def- calc-ckpt-layer-none-bytes ((d ModelDims) (m i64) (lora-r i64)) -> i64
+    (let* ((h (modeldims-h d))
+           (iw (modeldims-i d))
+           (nh (modeldims-nh d))
+           (nkv (modeldims-nkv d))
+           (dh (modeldims-dh d))
+           (q-dim (fx* nh dh))
+           (kv-dim (fx* nkv dh))
+           (qkv-dim (fx+ q-dim (fx* 2 kv-dim)))
+           (b-mh2 (align-up-256 (fx* (fx* m h) 2)))
+           (b-q2 (align-up-256 (fx* (fx* m q-dim) 2)))
+           (b-mnh4 (align-up-256 (fx* (fx* m nh) 4)))
+           (ckpt-qk-extra
+             (if (fx= (modeldims-qk-norm d) 1)
+               (fx+ (fx+ b-q2 (align-up-256 (fx* (fx* m kv-dim) 2)))
+                    (fx+ b-mnh4 (align-up-256 (fx* (fx* m nkv) 4))))
+               0))
+           (ckpt-lora-extra
+             (if (fx> lora-r 0)
+               (fx+ (align-up-256 (fx* (fx* m (fx* 3 lora-r)) 2))
+                    (fx+ (fx* 2 (align-up-256 (fx* (fx* m lora-r) 2)))
+                         (align-up-256 (fx* (fx* m (fx* 2 lora-r)) 2))))
+               0)))
+      (fx+ (fx+ (fx* 2 b-mh2) (fx* 2 (align-up-256 (fx* m 4))))
+           (fx+ (fx+ (align-up-256 (fx* (fx* m qkv-dim) 2)) b-q2)
+                (fx+ (fx* 2 b-mnh4)
+                     (fx+ (align-up-256 (fx* (fx* m (fx* 2 iw)) 2))
+                          (fx+ ckpt-qk-extra ckpt-lora-extra)))))))
+
+  ;; Compute canonical static arena plan with optional Hopper FP8 static regions.
+  (def plan-training-arena-fp8
+    ((d ModelDims) (mode i64) (batch i64) (seq-len i64) (chunk-rows i64)
+     (lora-r i64) (ckpt-mode i64) (vram-budget i64) (use-fp8 i64)) -> TrainPlan
+    (let ((verr (validate-arena-args d mode batch seq-len chunk-rows lora-r ckpt-mode vram-budget use-fp8)))
+      (if (fx> (len verr) 0)
+        (err-plan verr)
+        (let* ((l (modeldims-l d))
+               (h (modeldims-h d))
+               (iw (modeldims-i d))
+               (nh (modeldims-nh d))
+               (nkv (modeldims-nkv d))
+               (dh (modeldims-dh d))
+               (v (modeldims-v d))
+               (m (fx* batch seq-len))
+               (def-c (if (fx= mode 2) 512 1024))
+               (chunk-rows (if (fx= chunk-rows 0) (if (fx< m def-c) m def-c) chunk-rows))
+               (q-dim (fx* nh dh))
+               (kv-dim (fx* nkv dh))
+               (qkv-dim (fx+ q-dim (fx* 2 kv-dim)))
+               (v-pad (align-up-128 v))
+               (emb-p (align-up-128 (fx* v h)))
+               (lm-p (if (fx= (modeldims-tie-emb d) 1) 0 (align-up-128 (fx* v h))))
+               (body-2d (fx* l (layer-base-2d-padded d)))
+               (body-1d (fx+ (fx* l (layer-base-1d-padded d)) (align-up-128 h)))
+               (total-base (fx+ (fx+ emb-p lm-p) (fx+ body-2d body-1d)))
+               (n-decay (if (fx= mode 0) (fx+ (fx+ emb-p lm-p) body-2d)
+                          (fx* l (layer-lora-padded d lora-r))))
+               (n-nodecay (if (fx= mode 0) body-1d 0))
+               (n-train (fx+ n-decay n-nodecay))
+               (n-base (if (fx= mode 0) 0 total-base))
+               (sz-w-base (align-up-256 (fx* n-base 2)))
+               (sz-w-bf16 (align-up-256 (fx* n-train 2)))
+               (sz-w-master (align-up-256 (fx* n-train 4)))
+               (sz-grad (align-up-256 (fx* n-train 4)))
+               (sz-adam-m (align-up-256 (fx* n-train 4)))
+               (sz-adam-v (align-up-256 (fx* n-train 4)))
+               (b-mh2 (align-up-256 (fx* (fx* m h) 2)))
+               (sz-ckpt (if (fx= ckpt-mode 1) (fx* l b-mh2) (fx* l (calc-ckpt-layer-none-bytes d m lora-r))))
+               (sz-rope-one (align-up-256 (fx* (fx* seq-len (fx/ dh 2)) 4)))
+               (sz-persist
+                 (fx+ (fx+ (fx* 5 b-mh2) (align-up-256 (fx* m 4)))
+                      (fx+ (if (fx= mode 2) (align-up-256 (fx* m 4)) 0)
+                           (fx+ (align-up-256 (fx* m 16))
+                                (fx+ 256 (fx+ (fx* 2 sz-rope-one) (fx+ 512 4096)))))))
+               (in-pre-scalars
+                 (align-up-64
+                   (fx+ (fx* m 8)
+                        (fx+ (if (fx= mode 2) (fx* m 8) 0)
+                             (fx* (fx+ (fx* 3 m) 2) 4)))))
+               (sz-in (align-up-256 (fx+ in-pre-scalars 256)))
+               (sz-out 256)
+               (layer-w (calc-layer-work-bytes d m lora-r))
+               (c-eff (if (fx< m chunk-rows) m chunk-rows))
+               (head-w
+                 (if (fx= mode 2)
+                   (fx+ (align-up-256 (fx* (fx* c-eff v-pad) 4))
+                        (align-up-256 (fx* (fx* c-eff v-pad) 2)))
+                   (align-up-256 (fx* (fx* c-eff v-pad) 2))))
+               (sz-work (if (fx> layer-w head-w) layer-w head-w))
+               (fp8-layer
+                 (if (fx= use-fp8 1)
+                   (fx+ (fx+ (align-up-256 (fx* qkv-dim h)) (align-up-256 (fx* h q-dim)))
+                        (fx+ (align-up-256 (fx* (fx* 2 iw) h)) (align-up-256 (fx* h iw))))
+                   0))
+               (sz-w-fp8 (if (fx= use-fp8 1) (align-up-256 (fx* l fp8-layer)) 0))
+               (sz-w-fp8-t sz-w-fp8)
+               (sz-fp8-scales (if (fx= use-fp8 1) (align-up-256 (fx* (fx+ (fx* 8 l) 64) 4)) 0))
+               (fp8-max-d (max-i64 h (max-i64 qkv-dim (fx* 2 iw))))
+               (fp8-act-buf (if (fx= use-fp8 1) (align-up-256 (fx* m fp8-max-d)) 0))
+               (fp8-nbufs (if (fx= mode 0) 3 1))
+               (sz-fp8-work (if (fx= use-fp8 1) (align-up-256 (fx* fp8-nbufs fp8-act-buf)) 0))
+               (o0 0)
+               (o1 (fx+ o0 sz-w-base))
+               (o2 (fx+ o1 sz-w-bf16))
+               (o3 (fx+ o2 sz-w-master))
+               (o4 (fx+ o3 sz-grad))
+               (o5 (fx+ o4 sz-adam-m))
+               (o6 (fx+ o5 sz-adam-v))
+               (o7 (fx+ o6 sz-ckpt))
+               (o8 (fx+ o7 sz-persist))
+               (o9 (fx+ o8 sz-in))
+               (o10 (fx+ o9 sz-in))
+               (o11 (fx+ o10 sz-out))
+               (o12 (fx+ o11 sz-out))
+               (o13 (fx+ o12 sz-work))
+               (o14 (fx+ o13 sz-w-fp8))
+               (o15 (fx+ o14 sz-w-fp8-t))
+               (o16 (fx+ o15 sz-fp8-scales))
+               (total (fx+ o16 sz-fp8-work))
+               (admit (fx+ total 33554432)))
+          (if (and (fx> vram-budget 0) (fx> admit vram-budget))
+            (err-plan "planned admission bytes exceed vram_budget_bytes")
+            (make-trainplan
+              1 "" n-decay n-nodecay n-train n-base
+              o0 sz-w-base o1 sz-w-bf16 o2 sz-w-master o3 sz-grad
+              o4 sz-adam-m o5 sz-adam-v o6 sz-ckpt o7 sz-persist
+              o8 sz-in o9 sz-in o10 sz-out o11 sz-out o12 sz-work
+              o13 sz-w-fp8 o14 sz-w-fp8-t o15 sz-fp8-scales o16 sz-fp8-work
+              layer-w head-w total admit))))))
 
   ;; Default BF16 arena planner (calls plan-training-arena-fp8 with use-fp8 = 0).
   (def plan-training-arena

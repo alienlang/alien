@@ -27,8 +27,9 @@
         (gen-tok-loop (fx+ idx 1) n vocab s2 (strbuf-push-u32! sb tok)))))
 
   ;; Generate deterministic packed LE int32 token byte string of length n in [0, vocab).
+  ;; Capped at 67,108,864 tokens (256 MiB = strbuf-new max byte capacity).
   (def gen-packed-tokens-le32 ((n i64) (vocab i64) (seed i64)) -> str
-    (if (or (fx<= n 0) (fx<= vocab 0)) ""
+    (if (or (fx<= n 0) (fx> n 67108864) (fx<= vocab 0)) ""
       (gen-tok-loop 0 n vocab (if (fx= seed 0) 1 seed) (strbuf-new (fx* n 4)))))
 
   (def- gen-grpo-tgt-loop ((idx i64) (n i64) (seq-len i64) (prompt-len i64) (vocab i64) (seed i64) (sb !strbuf)) -> str
@@ -42,6 +43,7 @@
         (gen-grpo-tgt-loop (fx+ idx 1) n seq-len prompt-len vocab s2 (strbuf-push-u32! sb tok)))))
 
   ;; Generate GRPO targets with prompt masking (last prompt pos predicts first completion token).
+  ;; Capped at 67,108,864 tokens (256 MiB = strbuf-new max byte capacity).
   (def gen-packed-grpo-targets-le32 ((n i64) (seq-len i64) (prompt-len i64) (vocab i64) (seed i64)) -> str
-    (if (or (fx<= n 0) (fx<= seq-len 0) (fx<= vocab 0)) ""
+    (if (or (fx<= n 0) (fx> n 67108864) (fx<= seq-len 0) (fx<= vocab 0)) ""
       (gen-grpo-tgt-loop 0 n seq-len prompt-len vocab (if (fx= seed 0) 1 seed) (strbuf-new (fx* n 4))))))
