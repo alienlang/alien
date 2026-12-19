@@ -1221,6 +1221,7 @@
     (print "  --opt                     Run proof-carrying E-Graph AST optimizer (alien-opt) before compile")
     (print "  --opt-laws <path>         Custom agent rewrite laws file for --opt")
     (print "  --opt-stats               Pass --stats to alien-opt and print OPT summary before compile")
+    (xac-on-print-help)
     (print "  --opt-bin <path>          Path to native alien-opt binary")
     (print "  --out, --lean-out, --render-out <path>")
     (print "                            Output path for --lean, --render, --expand-macros, --emit-air* (default: stdout)")
@@ -2018,7 +2019,8 @@
            (cons t opts)
            (cons nil (cat "arguments after -- are not supported (they would be silently ignored): " (car rest) " (use --args for function arguments)"))))
         (t
-         (cons nil (cat "unknown argument: " a)))))))
+         (let ((onr (xac-on-try-parse-flag a rest opts)))
+           (if (not (null onr)) (cdr onr) (cons nil (cat "unknown argument: " a)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Run-Flags Builder

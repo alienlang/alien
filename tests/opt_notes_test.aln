@@ -1,0 +1,1232 @@
+#!/usr/bin/env alien-run
+;;; tests/opt_notes_test.aln -- Comprehensive unit & CLI tests for H3 (--opt-notes & --fail-on-opt-fallback)
+;;; Design inspiration credit: anthropics/rattle (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import sjson :as j)
+
+;; Abort the test suite with a formatted failure message.
+(def- on-fail ((msg str)) -> i64 !io
+  (error (cat "[FAIL] opt_notes_test: " msg)))
+
+;; Assert boolean condition `cond-p`, failing with `msg` if false.
+(def- on-assert ((cond-p bool) (msg str)) -> bool !io
+  (if cond-p t (progn (on-fail msg) nil)))
+
+;; Return true when substring `sub-s` appears inside `s`.
+(def- on-contains ((s str) (sub-s str)) -> bool
+  (fx>= (string-find s sub-s 0) 0))
+
+;; Run executable argv via `sys-exec` with empty stdin.
+(def- on-exec ((argv (list str))) -> (list any) !exec
+  (sys-exec argv ""))
+
+;; Execute shell command `script` via `/bin/sh -c`.
+(def- on-sh ((script str)) -> (list any) !exec
+  (sys-exec (list "/bin/sh" "-c" script) ""))
+
+;; Allocate a fresh temporary scratch directory under `/tmp`.
+(def- on-mktemp () -> str !exec
+  (let* ((r (sys-exec (list "mktemp" "-d" "/tmp/alien_opt_notes_test.XXXXXX") ""))
+         (out (nth 1 r)))
+    (if (and (fx= (nth 0 r) 0) (fx> (len out) 1))
+      (sub out 0 (fx- (len out) 1))
+      "/tmp/alien_opt_notes_test_fallback")))
+
+;; Recursively remove temporary directory `d`.
+(def- on-rmrf ((d str)) -> i64 !exec
+  (nth 0 (sys-exec (list "rm" "-rf" "--" d) "")))
+
+;; Return true when files `a` and `b` are byte-identical (`cmp -s`).
+(def- on-cmp ((a str) (b str)) -> bool !exec
+  (fx= (nth 0 (sys-exec (list "cmp" "-s" "--" a b) "")) 0))
+
+;; Return true when filesystem path `p` exists (`test -e`).
+(def- on-file-exists ((p str)) -> bool !exec
+  (fx= (nth 0 (sys-exec (list "test" "-e" p) "")) 0))
+
+;; Look up string key `k` inside decoded sjson object `m`.
+(def- on-obj-get ((m any) (k str)) -> any
+  (cond
+    ((and (pairp m) (eq (car m) 'obj)) (on-alist-get (cdr m) k))
+    ((mapp m) (get m k))
+    (t nil)))
+
+;; Linear alist lookup for sjson object entries.
+(def- on-alist-get ((xs any) (k str)) -> any
+  (cond
+    ((not (pairp xs)) nil)
+    ((and (pairp (car xs)) (equal (car (car xs)) k)) (cdr (car xs)))
+    (t (on-alist-get (cdr xs) k))))
+
+;; Parse JSON string `txt` via `lib/sjson`, failing with context `ctx` on decode error.
+(def- on-parse-json-obj ((txt str) (ctx str)) -> any !io
+  (let ((r (j/decode txt)))
+    (if (not (and (pairp r) (eq (car r) 'ok)))
+      (progn (on-fail (cat ctx ": invalid JSON: " txt)) nil)
+      (cdr r))))
+
+;; 1. Core human + JSON schema, standalone --opt-notes-out determinism, 0-byte ELF parity, @opt-hot & inline provenance
+(def- test-core-and-provenance ((td str)) -> bool (!io !fs !exec !try)
+  (let* ((src-p (cat td "/core.aln"))
+         (src-crlf (cat td "/core_crlf.aln"))
+         (bin-off (cat td "/core_off"))
+         (bin-on (cat td "/core_on"))
+         (bin-crlf (cat td "/core_crlf_bin"))
+         (out1 (cat td "/rep1.json"))
+         (out2 (cat td "/rep2.json"))
+         (out-crlf (cat td "/rep_crlf.json"))
+         (code "(def- helper ((x i64)) -> i64 (fx+ x 1))\n\n;; @opt-hot\n(def hot-sum-loop ((v (vec i64)) (i i64) (n i64) (acc i64)) -> i64\n  (if (fx>= i n) acc (hot-sum-loop v (fx+ i 1) n (fx+ acc (helper (at v i))))))\n\n(def main () -> i64\n  (let ((v (vec 1 2 3 4 5 6 7 8))) (hot-sum-loop v 0 8 0)))\n")
+         (code-crlf "(def- helper ((x i64)) -> i64 (fx+ x 1))\r\n\r\n;; @opt-hot\r\n(def hot-sum-loop ((v (vec i64)) (i i64) (n i64) (acc i64)) -> i64\r\n  (if (fx>= i n) acc (hot-sum-loop v (fx+ i 1) n (fx+ acc (helper (at v i))))))\r\n\r\n(def main () -> i64\r\n  (let ((v (vec 1 2 3 4 5 6 7 8))) (hot-sum-loop v 0 8 0)))\r\n"))
+    (write-file src-p code)
+    (write-file src-crlf code-crlf)
+    (let* ((r-off (on-exec (list "./build/alien" "--file" src-p "-O2" "--bin" bin-off)))
+           (r-on1 (on-exec (list "./build/alien" "--file" src-p "-O2" "--bin" bin-on "--opt-notes" "--json" "--opt-notes-out" out1)))
+           (r-on2 (on-exec (list "./build/alien" "--file" src-p "-O2" "--bin" bin-on "--opt-notes" "--json" "--opt-notes-out" out2)))
+           (r-cr  (on-exec (list "./build/alien" "--file" src-crlf "-O2" "--bin" bin-crlf "--opt-notes" "--json" "--opt-notes-out" out-crlf)))
+           (r-hlp (on-exec (list "./build/alien" "--file" src-p "-O2" "--check-only" "--opt-notes" "--json" "--opt-notes-fn" "helper")))
+           (r-fx  (on-exec (list "./build/alien" "--file" src-p "-O2" "--check-only" "--opt-notes" "--json" "--opt-notes-fn" "hot-sum-loop__fx")))
+           (r-ok  (on-exec (list "./build/alien" "--file" src-p "-O2" "--check-only" "--fail-on-opt-fallback"))))
+      (on-assert (fx= (nth 0 r-off) 0) "core notes-off compile")
+      (on-assert (fx= (nth 0 r-on1) 0) "core notes-on compile 1")
+      (on-assert (fx= (nth 0 r-on2) 0) "core notes-on compile 2")
+      (on-assert (on-cmp bin-off bin-on) "m4b -O2 0-byte ELF parity")
+      (on-assert (on-cmp out1 out2) "standalone --opt-notes-out byte-identical determinism")
+      (on-assert (fx= (nth 0 r-cr) 0) "CRLF @opt-hot compile")
+      (on-assert (on-cmp out1 out-crlf) "LF vs CRLF @opt-hot parity")
+      (on-assert (fx= (nth 0 r-hlp) 0) "--opt-notes-fn helper inlined")
+      (on-assert (on-contains (nth 1 r-hlp) "\"status\":\"inlined\"") "helper status=inlined")
+      (on-assert (on-contains (nth 1 r-hlp) "\"via_inlined\":[\"helper\"]") "helper via_inlined attribution")
+      (on-assert (fx= (nth 0 r-fx) 0) "exact concrete specialization selector hot-sum-loop__fx")
+      (on-assert (fx= (nth 0 r-ok) 0) "clean kernel --fail-on-opt-fallback exit 0")
+      (let* ((env (on-parse-json-obj (nth 1 r-on1) "compile envelope"))
+             (rep (on-parse-json-obj (read-file out1) "standalone report")))
+        (on-assert (not (null env)) "envelope parsed")
+        (on-assert (not (null rep)) "standalone report parsed")
+        (on-assert (on-contains (read-file out1) "\"schema_version\":1") "schema_version=1")
+        (on-assert (on-contains (read-file out1) "\"via_inlined\":[]") "direct target does not self-list in via_inlined"))
+      (print "[PASS] 1. core schema, determinism, LF/CRLF @opt-hot, inline+clone provenance & m4b 0-byte parity")
+      t)))
+
+;; 2. Witnessed fallback triggering --fail-on-opt-fallback exit code 2 with ZERO published outputs & atomic report
+(def- test-fallback-gate-exit2 ((td str)) -> bool (!io !fs !exec !try)
+  (let* ((src-p (cat td "/pwf_kill.aln"))
+         (out-new (cat td "/must_not_exist_bin"))
+         (out-exist (cat td "/existing_bin"))
+         (rep-p (cat td "/gate_rep.json"))
+         ;; Real witnessed PWF proof_killed: in-place i64-vec-set proves v writable, non-RO print kills proof, second i64-vec-set lacks proof!
+         (code "(def- side-effect ((x i64)) -> i64 !io (progn (print (str x)) x))\n\n;; @opt-hot\n(def hot-pwf-kill ((v !i64-vec) (n i64)) -> !i64-vec !io\n  (let* (((v1 !i64-vec) (i64-vec-set v 0 11))\n         (_  (side-effect n))\n         ((v2 !i64-vec) (i64-vec-set v1 1 22)))\n    v2))\n\n(def main () -> i64 !io\n  (let (((v !i64-vec) (hot-pwf-kill (i64-vec-make 4 0) 7)))\n    (i64-vec-ref v 1)))\n"))
+    (write-file src-p code)
+    (write-file out-exist "SENTINEL_UNTOUCHED_BYTES")
+    (let* ((r-g1 (on-exec (list "./build/alien" "--file" src-p "-O2" "--bin" out-new "--fail-on-opt-fallback" "--json" "--opt-notes-out" rep-p)))
+           (r-g2 (on-exec (list "./build/alien" "--file" src-p "-O2" "--bin" out-exist "--fail-on-opt-fallback")))
+           (r-pf (on-exec (list "./build/alien" "--file" src-p "-O2" "--check-only" "--fail-on-opt-fallback" "--opt-notes-pass" "sroa"))))
+      (on-assert (fx= (nth 0 r-g1) 2) (cat "expected exit 2 on witnessed pwf proof_killed, got " (str (nth 0 r-g1)) " stdout=" (nth 1 r-g1) " stderr=" (nth 2 r-g1)))
+      (on-assert (not (on-file-exists out-new)) "exit 2 must NOT publish new --bin")
+      (on-assert (on-file-exists rep-p) "exit 2 must atomically publish --opt-notes-out")
+      (on-assert (on-contains (nth 1 r-g1) "\"stage\":\"opt-notes\"") "exit 2 JSON stage=opt-notes")
+      (on-assert (on-contains (nth 1 r-g1) "\"rc\":2") "exit 2 JSON rc=2")
+      (on-assert (on-contains (read-file rep-p) "\"reason_code\":\"proof_killed\"") "pwf proof_killed reason_code")
+      (on-assert (on-contains (read-file rep-p) "\"kind\":\"fallback\"") "pwf proof_killed kind=fallback")
+      (on-assert (not (null (on-parse-json-obj (nth 1 r-g1) "exit-2 JSON"))) "exit-2 JSON valid")
+      (on-assert (fx= (nth 0 r-g2) 2) "exit 2 over existing --bin")
+      (on-assert (equal (read-file out-exist) "SENTINEL_UNTOUCHED_BYTES") "exit 2 must leave pre-existing --bin untouched")
+      (on-assert (fx= (nth 0 r-pf) 0) "--opt-notes-pass sroa excludes pwf fallback so gate passes with exit 0")
+      (print "[PASS] 2. witnessed pwf:proof_killed triggers --fail-on-opt-fallback exit 2 with zero published build artifacts")
+      t)))
+
+;; 3. Paired 0-byte artifact parity across all 5 hosted routes & modes (-O0, -O1, -Os, -O2, -g, tab basename, sidecars)
+(def- test-5route-parity ((td str)) -> bool (!io !fs !exec !try)
+  (let* ((src-p (cat td "/p5.aln"))
+         (lib-p (cat td "/p5_lib.aln"))
+         (acr-p (cat td "/p5_acr.aln"))
+         (code "(def add2 ((x i64) (y i64)) -> i64 (fx+ x y))\n(def main () -> i64 (add2 20 22))\n")
+         (lcode "(def add2 ((x i64) (y i64)) -> i64 (fx+ x y))\n(export-c \"add2\" add2 ((x i64) (y i64)) -> i64)\n")
+         (acode "(def worker ((x i64)) -> i64 !actors (fx+ x 1))\n(def main () -> i64 !actors (let ((_ (spawn worker (list 41)))) 0))\n"))
+    (write-file src-p code)
+    (write-file lib-p lcode)
+    (write-file acr-p acode)
+    ;; m4b across -O0, -O1, -Os, -O2, -g, --verify-ir, and tab in basename
+    (let* ((b-o0-0 (cat td "/m_o0_0")) (b-o0-1 (cat td "/m_o0_1"))
+           (b-o1-0 (cat td "/m_o1_0")) (b-o1-1 (cat td "/m_o1_1"))
+           (b-os-0 (cat td "/m_os_0")) (b-os-1 (cat td "/m_os_1"))
+           (b-g0   (cat td "/m_g_0"))  (b-g1   (cat td "/m_g_1"))
+           (b-v0   (cat td "/m_v_0"))  (b-v1   (cat td "/m_v_1"))
+           (b-tab0 (cat td "/tab\tbin0")) (b-tab1 (cat td "/tab\tbin1"))
+           (a64-0  (cat td "/a64_0"))  (a64-1  (cat td "/a64_1"))
+           (ox-0   (cat td "/ox_0.o")) (ox-1   (cat td "/ox_1.o"))
+           (oa-0   (cat td "/oa_0.o")) (oa-1   (cat td "/oa_1.o"))
+           (ow-0   (cat td "/ow_0.wasm")) (ow-1 (cat td "/ow_1.wasm"))
+           (oc-0   (cat td "/oc_0.obj"))  (oc-1 (cat td "/oc_1.obj"))
+           (ofs-0  (cat td "/ofs_0.o"))   (ofs-1 (cat td "/ofs_1.o"))
+           (hdr-0  (cat td "/api0.h"))    (hdr-1 (cat td "/api1.h"))
+           (mm-0   (cat td "/m0.modulemap")) (mm-1 (cat td "/m1.modulemap"))
+           (acr-0  (cat td "/acr_0"))  (acr-1  (cat td "/acr_1")))
+      (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O0" "--bin" b-o0-0))) 0) "m4b -O0 off")
+      (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O0" "--bin" b-o0-1 "--opt-notes"))) 0) "m4b -O0 on")
+      (on-assert (on-cmp b-o0-0 b-o0-1) "m4b -O0 0-byte parity")
+      (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O1" "--bin" b-o1-0))) 0) "m4b -O1 off")
+      (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O1" "--bin" b-o1-1 "--opt-notes"))) 0) "m4b -O1 on")
+      (on-assert (on-cmp b-o1-0 b-o1-1) "m4b -O1 0-byte parity")
+      (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-Os" "--bin" b-os-0))) 0) "m4b -Os off")
+      (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-Os" "--bin" b-os-1 "--opt-notes"))) 0) "m4b -Os on")
+      (on-assert (on-cmp b-os-0 b-os-1) "m4b -Os 0-byte parity")
+      (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O2" "-g" "--bin" b-g0))) 0) "m4b -g off")
+      (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O2" "-g" "--bin" b-g1 "--opt-notes"))) 0) "m4b -g on")
+      (on-assert (on-cmp b-g0 b-g1) "m4b -g 0-byte parity")
+      (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O2" "--verify-ir" "--bin" b-v0))) 0) "m4b verify-ir off")
+      (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O2" "--verify-ir" "--bin" b-v1 "--opt-notes"))) 0) "m4b verify-ir on")
+      (on-assert (on-cmp b-v0 b-v1) "m4b --verify-ir 0-byte parity")
+      (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O2" "--bin" b-tab0))) 0) "m4b tab basename off")
+      (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O2" "--bin" b-tab1 "--opt-notes"))) 0) "m4b tab basename on")
+      (on-assert (on-cmp b-tab0 b-tab1) "m4b tab-in-basename 0-byte parity")
+      ;; a64-elf
+      (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O2" "--target" "aarch64-linux" "--bin" a64-0))) 0) "a64-elf off")
+      (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O2" "--target" "aarch64-linux" "--bin" a64-1 "--opt-notes"))) 0) "a64-elf on")
+      (on-assert (on-cmp a64-0 a64-1) "a64-elf 0-byte parity")
+      ;; obj: x64 + headers/modulemap (saving & comparing baseline bytes!), aarch64, wasm32, wasm-compact, windows COFF, freestanding
+      (let ((hdr-1 (cat td "/lib_on.h")) (mm-1 (cat td "/lib_on.modulemap"))
+            (owc-0 (cat td "/owc0.wasm")) (owc-1 (cat td "/owc1.wasm"))
+            (acra-0 (cat td "/acra0")) (acra-1 (cat td "/acra1"))
+            (p11-x0 (cat td "/p11x.o")) (p11-x0-cp (cat td "/p11x_off.o"))
+            (p11-a0 (cat td "/p11a.o")) (p11-a0-cp (cat td "/p11a_off.o")))
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" lib-p "-O2" "--lib" "--out-obj" ox-0 "--emit-header" hdr-0 "--emit-modulemap" mm-0))) 0) "obj x64 lib off")
+        (on-sh (cat "cp '" hdr-0 "' '" hdr-1 "' && cp '" mm-0 "' '" mm-1 "'"))
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" lib-p "-O2" "--lib" "--out-obj" ox-1 "--emit-header" hdr-0 "--emit-modulemap" mm-0 "--opt-notes"))) 0) "obj x64 lib on")
+        (on-assert (on-cmp ox-0 ox-1) "obj x64 --lib 0-byte parity")
+        (on-assert (on-cmp hdr-1 hdr-0) "obj x64 --emit-header 0-byte parity")
+        (on-assert (on-cmp mm-1 mm-0) "obj x64 --emit-modulemap 0-byte parity")
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O2" "--target" "aarch64-linux" "--out-obj" oa-0))) 0) "obj a64 off")
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O2" "--target" "aarch64-linux" "--out-obj" oa-1 "--opt-notes"))) 0) "obj a64 on")
+        (on-assert (on-cmp oa-0 oa-1) "obj aarch64 0-byte parity")
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O2" "--target" "wasm32-wasi" "--out-obj" ow-0))) 0) "obj wasm32 off")
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O2" "--target" "wasm32-wasi" "--out-obj" ow-1 "--opt-notes"))) 0) "obj wasm32 on")
+        (on-assert (on-cmp ow-0 ow-1) "obj wasm32 0-byte parity")
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O1" "--target" "wasm32-wasi" "--wasm-compact" "--out-obj" owc-0))) 0) "obj wasm-compact -O1 off")
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O1" "--target" "wasm32-wasi" "--wasm-compact" "--out-obj" owc-1 "--opt-notes"))) 0) "obj wasm-compact -O1 on")
+        (on-assert (on-cmp owc-0 owc-1) "obj wasm-compact -O1 0-byte parity")
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O2" "--target" "x86-64-pc-windows-msvc" "--out-obj" oc-0))) 0) "obj win64 COFF off")
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" src-p "-O2" "--target" "x86-64-pc-windows-msvc" "--out-obj" oc-1 "--opt-notes"))) 0) "obj win64 COFF on")
+        (on-assert (on-cmp oc-0 oc-1) "obj win64 COFF 0-byte parity")
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" lib-p "-O2" "--lib" "--freestanding" "--out-obj" ofs-0))) 0) "hosted freestanding off")
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" lib-p "-O2" "--lib" "--freestanding" "--out-obj" ofs-1 "--opt-notes"))) 0) "hosted freestanding on")
+        (on-assert (on-cmp ofs-0 ofs-1) "hosted freestanding 0-byte parity")
+        ;; Real compiler workload same-destination 0-byte parity (x64 & a64 obj)
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--lib-dir" "lib" "--file" "tests/compiler/p11_ipa_ret_sroa_test.aln" "-O2" "--target" "x86-64-linux" "--out-obj" p11-x0))) 0) "p11 x64 obj off")
+        (on-sh (cat "cp '" p11-x0 "' '" p11-x0-cp "'"))
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--lib-dir" "lib" "--file" "tests/compiler/p11_ipa_ret_sroa_test.aln" "-O2" "--target" "x86-64-linux" "--out-obj" p11-x0 "--opt-notes"))) 0) "p11 x64 obj on")
+        (on-assert (on-cmp p11-x0-cp p11-x0) "p11 x64 same-dest 0-byte parity")
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--lib-dir" "lib" "--file" "tests/compiler/p11_ipa_ret_sroa_test.aln" "-O2" "--target" "aarch64-linux" "--out-obj" p11-a0))) 0) "p11 a64 obj off")
+        (on-sh (cat "cp '" p11-a0 "' '" p11-a0-cp "'"))
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--lib-dir" "lib" "--file" "tests/compiler/p11_ipa_ret_sroa_test.aln" "-O2" "--target" "aarch64-linux" "--out-obj" p11-a0 "--opt-notes"))) 0) "p11 a64 obj on")
+        (on-assert (on-cmp p11-a0-cp p11-a0) "p11 a64 same-dest 0-byte parity")
+        ;; acr-x64 & acr-a64
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" acr-p "-O2" "--acr" "--bin" acr-0))) 0) "acr-x64 off")
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" acr-p "-O2" "--acr" "--bin" acr-1 "--opt-notes"))) 0) "acr-x64 on")
+        (on-assert (on-cmp acr-0 acr-1) "acr-x64 0-byte parity")
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" acr-p "-O2" "--acr" "--target" "aarch64-linux" "--bin" acra-0))) 0) "acr-a64 off")
+        (on-assert (fx= (nth 0 (on-exec (list "./build/alien" "--file" acr-p "-O2" "--acr" "--target" "aarch64-linux" "--bin" acra-1 "--opt-notes"))) 0) "acr-a64 on")
+        (on-assert (on-cmp acra-0 acra-1) "acr-a64 0-byte parity")
+        (print "[PASS] 3. paired 0-byte parity across all 5 routes (m4b, a64-elf, obj x64/a64/wasm32/compact/coff/fs/p11/hdr/mm, acr-x64, acr-a64)")
+        t))))
+
+;; 4. Fail-closed CLI rejections, @opt-hot grammar, non-UTF-8 raw-byte symbols, interleaved imports & Rule 3
+(def- test-validation-and-edge-cases ((td str)) -> bool (!io !fs !exec !try)
+  (let* ((src-ok (cat td "/ok.aln"))
+         (src-dang (cat td "/dangling.aln"))
+         (src-nest (cat td "/nested_mod.aln"))
+         (src-mod (cat td "/single_mod.aln"))
+         (src-gen (cat td "/uninst_gen.aln"))
+         (src-dead (cat td "/dead_fn.aln"))
+         (src-raw (cat td "/raw_nonutf8.aln"))
+         (sub-dir (cat td "/ilv"))
+         (sub-u (cat sub-dir "/local_util.aln"))
+         (sub-m (cat sub-dir "/ilv_main.aln"))
+         (run-rep (cat td "/run_rep.json")))
+    (write-file src-ok "(def f ((x i64)) -> i64 (fx+ x 1))\n(def main () -> i64 (f 41))\n")
+    (write-file src-dang "(def main () -> i64 0)\n;; @opt-hot\n")
+    (write-file src-nest "(module a (module b ;; @opt-hot\n(def g () -> i64 1)))\n(def main () -> i64 0)\n")
+    (write-file src-mod "(module m (export f)\n  ;; @opt-hot\n  (def f ((x i64)) -> i64 (fx+ x 1)))\n(import m)\n(def main () -> i64 (m/f 41))\n")
+    (write-file src-gen "(trait (MyEq a) (my-eq ((x a) (y a)) -> bool))\n(def (unused-gen (a MyEq)) ((x a)) -> a x)\n(def main () -> i64 0)\n")
+    (write-file src-dead "(def- shaken-away ((x i64)) -> i64 (fx+ x 1))\n(def main () -> i64 0)\n")
+    ;; Raw-byte non-UTF-8 colliding symbol pair: lone 0xFF vs valid UTF-8 0xC3 0xBF ('ÿ')
+    (write-file src-raw
+      (bytes-concat (list "(def |" (bytes-byte 255) "| ((x i64)) -> i64 (fx+ x 1))\n"
+                          "(def |" (bytes-byte 195) (bytes-byte 191) "| ((x i64)) -> i64 (fx+ x 2))\n"
+                          "(def main () -> i64 (fx+ (|" (bytes-byte 255) "| 10) (|" (bytes-byte 195) (bytes-byte 191) "| 20)))\n")))
+    (on-sh (cat "mkdir -p " sub-dir))
+    (write-file sub-u "(module local_util (export bump) (def bump ((x i64)) -> i64 (fx+ x 1)))\n")
+    (write-file sub-m "(import local_util :as u)\n(import str :as s)\n(def main () -> i64 (fx+ (u/bump 1) (len (s/trim \" hi \"))))\n")
+    (let* ((r-dang (on-exec (list "./build/alien" "--file" src-dang "-O2" "--check-only" "--opt-notes")))
+           (r-nest (on-exec (list "./build/alien" "--file" src-nest "-O2" "--check-only" "--opt-notes")))
+           (r-mod  (on-exec (list "./build/alien" "--file" src-mod  "-O2" "--check-only" "--opt-notes" "--json")))
+           (r-gen  (on-exec (list "./build/alien" "--file" src-gen  "-O2" "--check-only" "--opt-notes-fn" "unused-gen")))
+           (r-dead (on-exec (list "./build/alien" "--file" src-dead "-O2" "--check-only" "--opt-notes-fn" "shaken-away")))
+           (r-badp (on-exec (list "./build/alien" "--file" src-ok "-O2" "--check-only" "--opt-notes-pass" "bogus")))
+           (r-asm  (on-exec (list "./build/alien" "--assemble" td "--opt-notes")))
+           (r-bare (on-exec (list "./build/alien" "--file" src-ok "--target" "x86-64-none" "--out-obj" (cat td "/b.o") "--opt-notes")))
+           (r-winl (on-exec (list "./build/alien" "--file" src-ok "--target" "x86-64-pc-windows-msvc" "--link-exe" (cat td "/w.exe") "--opt-notes")))
+           (r-acr0 (on-exec (list "./build/alien" "--file" src-ok "--acr" "-O0" "--bin" (cat td "/a0") "--opt-notes")))
+           (r-run1 (on-exec (list "./build/alien" "--file" src-ok "-O2" "--run" "main" "--fail-on-opt-fallback")))
+           (r-run2 (on-exec (list "./build/alien" "--file" src-ok "-O2" "--run" "main" "--opt-notes" "--json")))
+           (r-run3 (on-exec (list "./build/alien" "--file" src-ok "-O2" "--run" "main" "--opt-notes" "--json" "--opt-notes-out" run-rep)))
+           (r-raw  (on-exec (list "./build/alien" "--file" src-raw "-O2" "--check-only" "--opt-notes" "--json")))
+           (r-ilv  (on-exec (list "./build/alien" "--lib-dir" "lib" "--file" sub-m "-O2" "--check-only" "--opt-notes" "--json"))))
+      (on-assert (fx= (nth 0 r-dang) 1) "dangling @opt-hot rejected")
+      (on-assert (fx= (nth 0 r-nest) 1) "nested (module ...) @opt-hot rejected")
+      (on-assert (fx= (nth 0 r-mod) 0) "single-level (module m ...) @opt-hot accepted")
+      (on-assert (on-contains (nth 1 r-mod) "\"targets\":[\"m/f\"]") "qualified m/f target")
+      (on-assert (fx= (nth 0 r-gen) 1) "uninstantiated generic rejected")
+      (on-assert (on-contains (nth 2 r-gen) "never instantiated") (cat "expected never instantiated diagnostic, got: " (nth 2 r-gen)))
+      (on-assert (fx= (nth 0 r-dead) 1) "dead-shaken target rejected")
+      (on-assert (on-contains (nth 2 r-dead) "dead-shaken") "expected dead-shaken diagnostic")
+      (on-assert (fx= (nth 0 r-badp) 1) "invalid --opt-notes-pass rejected")
+      (on-assert (fx= (nth 0 r-asm) 1) "--assemble with --opt-notes rejected")
+      (on-assert (fx= (nth 0 r-bare) 1) "bare-metal *-none rejected")
+      (on-assert (fx= (nth 0 r-winl) 1) "Windows COFF --link-exe rejected")
+      (on-assert (fx= (nth 0 r-acr0) 1) "--acr -O0 rejected")
+      (on-assert (fx= (nth 0 r-run1) 1) "--fail-on-opt-fallback with --run rejected")
+      (on-assert (fx= (nth 0 r-run2) 1) "--opt-notes --json --run without --opt-notes-out rejected")
+      (on-assert (fx= (nth 0 r-run3) 0) "allowed --opt-notes --json --run --opt-notes-out succeeds")
+      (on-assert (on-contains (nth 1 r-run3) "\"stage\":\"run\"") "allowed --run preserves stage:run JSON envelope")
+      (on-assert (on-file-exists run-rep) "allowed --run writes --opt-notes-out")
+      (on-assert (fx= (nth 0 r-raw) 0) "non-UTF-8 raw-byte symbols compile")
+      (on-assert (on-contains (nth 1 r-raw) "\"bytes_hex\":\"ff\"") "raw 0xFF carries reversible bytes_hex=ff")
+      (on-assert (not (null (on-parse-json-obj (nth 1 r-raw) "non-UTF-8 JSON"))) "non-UTF-8 report is valid JSON")
+      (on-assert (fx= (nth 0 r-ilv) 0) "interleaved local + lib/ import bundle succeeds")
+      (on-assert (on-contains (nth 1 r-ilv) "\"local_util/bump\"") "user local_util/bump included in Rule 3")
+      (on-assert (not (on-contains (nth 1 r-ilv) "\"str/trim\"")) "stdlib str/trim excluded from Rule 3")
+      (print "[PASS] 4. fail-closed rejections, @opt-hot grammar, uninstantiated generic, non-UTF-8 bytes_hex & interleaved imports")
+      t)))
+
+;; 5. Publication barrier: Phase A (imports, --opt-laws, --opt-bin, alien/ar copies, #member.aln) + Phase B GNU ld depfile
+;;    (explicit script INPUT, nested INCLUDE, symlink-.., thin archive member, comma parent via -Xlinker, positive -L dir)
+(def- test-publication-barrier ((td str)) -> bool (!io !fs !exec !try)
+  (let* ((src-p (cat td "/pb.aln"))
+         (lib-dir (cat td "/libs"))
+         (out-dir (cat td "/outside"))
+         (comma-dir (cat td "/build,debug"))
+         (ho (cat out-dir "/helper.o"))
+         (inc (cat out-dir "/nested.ld"))
+         (scr (cat lib-dir "/libhelper.so"))
+         (thin (cat lib-dir "/libthin.a"))
+         (law-p (cat td "/laws.aln"))
+         (man-p (cat td "/man.txt"))
+         (hash-m (cat td "/#member.aln")))
+    (on-sh (cat "mkdir -p '" lib-dir "' '" out-dir "' '" comma-dir "' '" td "/actual/subdir' '" td "/base'"))
+    (write-file src-p "(def main () -> i64 0)\n")
+    (write-file law-p "()\n")
+    (write-file hash-m "(def main () -> i64 0)\n")
+    (write-file man-p (cat hash-m "\n"))
+    ;; Build helper.o, nested INCLUDE script, symlink-.. script, and GNU thin archive
+    (let ((prep (on-sh (cat "printf 'int hf_sym(void){return 0;}\\n' > '" td "/h.c' && "
+                            "cc -c '" td "/h.c' -o '" ho "' && "
+                            "cp '" ho "' '" td "/actual/helper.o' && "
+                            "ln -s '" td "/actual/subdir' '" td "/base/hop' && "
+                            "printf 'INPUT(" ho ")\\n' > '" inc "' && "
+                            "printf 'INCLUDE " inc "\\n' > '" scr "' && "
+                            "ar rcsT '" thin "' '" ho "' && "
+                            "printf 'INPUT(" td "/base/hop/../helper.o)\\n' > '" lib-dir "/libhop.so' && "
+                            "cp '" ho "' '" lib-dir "/exact.o'"))))
+      (on-assert (fx= (nth 0 prep) 0) (cat "prep linker fixtures failed: " (nth 2 prep)))
+      (let* ((ho-orig (read-file ho))
+             (inc-orig (read-file inc))
+             (hash-orig (read-file hash-m))
+             (law-orig (read-file law-p))
+             (r-self (on-exec (list "./build/alien" "--file" src-p "-O2" "--check-only" "--opt-notes-out" src-p)))
+             (r-law  (on-exec (list "./build/alien" "--file" src-p "-O2" "--opt" "--opt-laws" law-p "--check-only" "--opt-notes-out" law-p)))
+             (r-hash (on-exec (list "./build/alien" "--aln-manifest" man-p "-O2" "--out-obj" hash-m "--opt-notes")))
+             (r-ex   (on-exec (list "./build/alien" "--file" src-p "-O2" "--link-exe" (cat td "/a1") "--link-dir" lib-dir "--link-lib" ":exact.o" "--opt-notes-out" (cat lib-dir "/exact.o"))))
+             (r-scr  (on-exec (list "./build/alien" "--file" src-p "-O2" "--link-exe" (cat td "/a2") "--link-dir" lib-dir "--link-lib" "helper" "--opt-notes-out" ho)))
+             (r-inc  (on-exec (list "./build/alien" "--file" src-p "-O2" "--link-exe" (cat td "/a3") "--link-dir" lib-dir "--link-lib" "helper" "--opt-notes-out" inc)))
+             (r-hop  (on-exec (list "./build/alien" "--file" src-p "-O2" "--link-exe" (cat td "/a4") "--link-dir" lib-dir "--link-lib" "hop" "--opt-notes-out" (cat td "/actual/helper.o"))))
+             (r-thin (on-exec (list "./build/alien" "--file" src-p "-O2" "--link-exe" (cat td "/a5") "--link-dir" lib-dir "--link-lib" "thin" "--opt-notes-out" ho)))
+             (r-pos1 (on-exec (list "./build/alien" "--file" src-p "-O2" "--link-exe" (cat lib-dir "/app_ok") "--link-dir" lib-dir "--link-lib" "thin" "--opt-notes")))
+             (r-pos2 (on-exec (list "./build/alien" "--file" src-p "-O2" "--link-exe" (cat comma-dir "/app_comma") "--opt-notes"))))
+        (on-assert (fx= (nth 0 r-self) 1) "--opt-notes-out aliasing entry rejected")
+        (on-assert (fx= (nth 0 r-law) 1) "--opt-notes-out aliasing --opt-laws rejected")
+        (on-assert (equal (read-file law-p) law-orig) "--opt-laws bytes untouched")
+        (on-assert (fx= (nth 0 r-hash) 1) "--out-obj aliasing literal #member.aln rejected")
+        (on-assert (equal (read-file hash-m) hash-orig) "#member.aln bytes untouched")
+        (on-assert (fx= (nth 0 r-ex) 1) "GNU -l:exact.o alias rejected")
+        (on-assert (fx= (nth 0 r-scr) 1) "GNU linker script INPUT(outside/helper.o) alias rejected")
+        (on-assert (equal (read-file ho) ho-orig) "outside/helper.o untouched")
+        (on-assert (fx= (nth 0 r-inc) 1) "nested INCLUDE script alias rejected")
+        (on-assert (equal (read-file inc) inc-orig) "nested.ld untouched")
+        (on-assert (fx= (nth 0 r-hop) 1) "symlink-.. INPUT(base/hop/../helper.o) alias rejected")
+        (on-assert (fx= (nth 0 r-thin) 1) "GNU thin archive external member alias rejected")
+        (on-assert (equal (read-file ho) ho-orig) "thin archive member untouched")
+        (on-assert (fx= (nth 0 r-pos1) 0) (cat "positive output inside -L dir + thin archive failed: " (nth 2 r-pos1)))
+        (on-assert (fx= (nth 0 r-pos2) 0) (cat "positive comma-in-parent linked build failed: " (nth 2 r-pos2)))
+        (print "[PASS] 5. Phase A/B publication barrier (scripts, INCLUDE, symlink-.., thin archives, #member.aln, -Xlinker comma parent)")
+        t))))
+
+;; 6. Direct compiler flag validation (missing/duplicate --opt-notes-raw, unpaired --emit-header-out)
+(def- test-compiler-flag-guards ((td str)) -> bool (!io !fs !exec !try)
+  (let* ((src-p (cat td "/fg.aln"))
+         (obj-p (cat td "/fg.o"))
+         (raw-p (cat td "/fg.raw")))
+    (write-file src-p "(def main () -> i64 0)\n")
+    (let* ((r-miss (on-exec (list "./build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--" "--file" src-p "--out-obj" obj-p "--opt-notes-raw")))
+           (r-dup  (on-exec (list "./build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--" "--file" src-p "--out-obj" obj-p "--opt-notes-raw" raw-p "--opt-notes-raw" raw-p)))
+           (r-unp  (on-exec (list "./build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--" "--file" src-p "--out-obj" obj-p "--emit-header-out" (cat td "/h.h")))))
+      (on-assert (not (fx= (nth 0 r-miss) 0)) "missing --opt-notes-raw value fails closed")
+      (on-assert (not (fx= (nth 0 r-dup) 0)) "duplicate --opt-notes-raw fails closed")
+      (on-assert (not (fx= (nth 0 r-unp) 0)) "unpaired --emit-header-out fails closed")
+      (print "[PASS] 6. compiler internal flag validation guards")
+      t)))
+
+;; 7. Bar-quoted --opt-notes-fn (|a,b|, |Mixed|), warm --mod-cache exclusion, direct-tool alias guards (--opt-bin, alien copy, ar copy), and --help
+(def- test-bar-cache-and-tools ((td str)) -> bool (!io !fs !exec !try)
+  (let* ((src-bar (cat td "/bar.aln"))
+         (src-pwf (cat td "/mc_pwf.aln"))
+         (mc-dir  (cat td "/mc_cache"))
+         (bin-mc1 (cat td "/mc_b1"))
+         (bin-mc2 (cat td "/mc_b2"))
+         (alien-cp (cat td "/alien_copy"))
+         (opt-cp  (cat td "/opt_copy"))
+         (bar-code "(def |a,b| ((x i64)) -> i64 (fx+ x 1))\n(def |Mixed| ((x i64)) -> i64 (fx+ x 2))\n(def main () -> i64 (fx+ (|a,b| 10) (|Mixed| 20)))\n")
+         (pwf-code "(def- side-eff ((x i64)) -> i64 !io (progn (print (str x)) x))\n;; @opt-hot\n(def hot-k ((v !i64-vec) (n i64)) -> !i64-vec !io\n  (let* (((v1 !i64-vec) (i64-vec-set v 0 11)) (_ (side-eff n)) ((v2 !i64-vec) (i64-vec-set v1 1 22))) v2))\n(def main () -> i64 !io (let (((v !i64-vec) (hot-k (i64-vec-make 4 0) 7))) (i64-vec-ref v 1)))\n"))
+    (write-file src-bar bar-code)
+    (write-file src-pwf pwf-code)
+    (on-sh (cat "mkdir -p -m 700 '" mc-dir "' && cp ./build/alien '" alien-cp "' && cp ./build/alien-opt '" opt-cp "'"))
+    (let* ((r-b1 (on-exec (list "./build/alien" "--file" src-bar "-O2" "--check-only" "--opt-notes" "--json" "--opt-notes-fn" "|a,b|" "--opt-notes-fn" "|Mixed|")))
+           (r-b2 (on-exec (list "./build/alien" "--file" src-bar "-O2" "--check-only" "--opt-notes-fn" "|unterm")))
+           ;; Warm --mod-cache Layer-3 artifact: assert notes-off warm HIT first, then verify --fail-on-opt-fallback NEVER bypasses!
+           (r-m1 (on-exec (list "./build/alien" "--file" src-pwf "-O2" "--mod-cache" mc-dir "--bin" bin-mc1)))
+           (r-mh (on-exec (list "./build/alien" "--file" src-pwf "-O2" "--mod-cache" mc-dir "--bin" (cat td "/mc_hit") "--json")))
+           (r-m2 (on-exec (list "./build/alien" "--file" src-pwf "-O2" "--mod-cache" mc-dir "--bin" bin-mc2 "--fail-on-opt-fallback")))
+           ;; Non-vacuous direct-tool alias checks: running alien copy WITH valid --compiler + --opt-bin copy (unchanged!)
+           (r-tc1 (on-exec (list alien-cp "--compiler" "./build/alien-compiler" "--file" src-bar "-O2" "--check-only" "--opt-notes-out" alien-cp)))
+           (r-tc2 (on-exec (list "./build/alien" "--file" src-bar "-O2" "--opt" "--opt-bin" opt-cp "--check-only" "--opt-notes-out" opt-cp)))
+           (r-hlp (on-exec (list "./build/alien" "--help"))))
+      (on-assert (fx= (nth 0 r-b1) 0) "bar-quoted |a,b| and |Mixed| selectors succeed")
+      (on-assert (on-contains (nth 1 r-b1) "\"a,b\"") "bar-quoted a,b preserved with comma")
+      (on-assert (on-contains (nth 1 r-b1) "\"mixed\"") "bar-quoted Mixed ASCII-folded to mixed")
+      (on-assert (fx= (nth 0 r-b2) 1) "unterminated bar-quoted selector rejected")
+      (on-assert (fx= (nth 0 r-m1) 0) "warm --mod-cache build succeeded")
+      (on-assert (and (fx= (nth 0 r-mh) 0) (on-contains (nth 1 r-mh) "\"backend\":\"mod-cache\"")) "notes-off warm --mod-cache hit verified")
+      (on-assert (fx= (nth 0 r-m2) 2) "warm --mod-cache must NOT bypass --fail-on-opt-fallback (expected exit 2)")
+      (on-assert (not (on-file-exists bin-mc2)) "warm --mod-cache gate trip published zero output")
+      (on-assert (and (fx= (nth 0 r-tc1) 1) (on-contains (nth 2 r-tc1) "aliases consumed input")) "self-exe alien_copy rejected by alias guard")
+      (on-assert (on-cmp "./build/alien" alien-cp) "self-exe alien_copy left byte-unchanged")
+      (on-assert (and (fx= (nth 0 r-tc2) 1) (on-contains (nth 2 r-tc2) "aliases consumed input")) "--opt-bin copy rejected by alias guard")
+      (on-assert (on-cmp "./build/alien-opt" opt-cp) "--opt-bin copy left byte-unchanged")
+      (on-assert (on-contains (nth 1 r-hlp) "--opt-notes") "--help documents --opt-notes")
+      (on-assert (on-contains (nth 1 r-hlp) "--fail-on-opt-fallback") "--help documents --fail-on-opt-fallback")
+      (print "[PASS] 7. bar-quoted selectors, warm --mod-cache isolation, non-vacuous self-exe & --opt-bin alias guards, --help")
+      t)))
+
+;; 8. -g --debug-prefix-map (valid real maps + '=' staging parent) parity, --run envelope, multi-pass filter & valid rejection matrix
+(def- test-dwarf-run-and-matrix ((td str)) -> bool (!io !fs !exec !try)
+  (let* ((eq-dir  (cat td "/build=debug"))
+         (src-dir (cat td "/dbg_src"))
+         (src-d   (cat src-dir "/dbg_p.aln"))
+         (elf-off (cat eq-dir "/dbg_off"))
+         (elf-on  (cat eq-dir "/dbg_on"))
+         (obj-off (cat eq-dir "/dbg_off.o"))
+         (obj-on  (cat eq-dir "/dbg_on.o"))
+         (run-src (cat td "/run_rc.aln"))
+         (rep-run (cat td "/run_rep.json"))
+         (asm-dst (cat td "/asm_keep"))
+         (src-txt "(def sq ((x i64)) -> i64 (fx* x x))\n(def main () -> i64 (sq 7))\n")
+         (run-txt "(def xa-cli-main () -> i64 42)\n"))
+    (on-sh (cat "mkdir -p -m 700 '" eq-dir "' '" src-dir "'"))
+    (write-file src-d src-txt)
+    (write-file run-src run-txt)
+    (write-file asm-dst "KEEP-ASM")
+    (let* ((pm1 (cat src-dir "=/virt"))
+           (pm2 "src=/rt")
+           (re0 (on-exec (list "./build/alien" "--file" src-d "-O2" "-g" "--debug-prefix-map" pm1 "--debug-prefix-map" pm2 "--bin" elf-off)))
+           (re1 (on-exec (list "./build/alien" "--file" src-d "-O2" "-g" "--debug-prefix-map" pm1 "--debug-prefix-map" pm2 "--bin" elf-on "--opt-notes")))
+           (ro0 (on-exec (list "./build/alien" "--file" src-d "-O2" "-g" "--debug-prefix-map" pm1 "--debug-prefix-map" pm2 "--out-obj" obj-off)))
+           (ro1 (on-exec (list "./build/alien" "--file" src-d "-O2" "-g" "--debug-prefix-map" pm1 "--debug-prefix-map" pm2 "--out-obj" obj-on "--opt-notes")))
+           (rr  (on-exec (list "./build/alien" "--file" run-src "-O2" "--run" "--opt-notes" "--json" "--opt-notes-out" rep-run)))
+           (rpf (on-exec (list "./build/alien" "--file" src-d "-O2" "--check-only" "--opt-notes" "--json" "--opt-notes-pass" "pwf,licm")))
+           (ras (on-exec (list "./build/alien" "--file" src-d "--assemble" "--bin" asm-dst "--opt-notes")))
+           (rxa (on-exec (list "./build/alien" "--file" src-d "-O2" "--xao-cache" td "--check-only" "--opt-notes")))
+           (rbm (on-exec (list "./build/alien" "--file" src-d "-O2" "--target" "x86-64-none" "--out-obj" (cat td "/bm.o") "--opt-notes")))
+           (rwc (on-exec (list "./build/alien" "--file" src-d "-O2" "--target" "x86-64-pc-windows-msvc" "--link-exe" (cat td "/w.exe") "--opt-notes"))))
+      (on-assert (and (fx= (nth 0 re0) 0) (fx= (nth 0 re1) 0)) "M4b -g --debug-prefix-map builds succeeded")
+      (on-assert (on-cmp elf-off elf-on) "M4b -g --debug-prefix-map with '=' staging parent: 0-byte parity")
+      (on-assert (and (fx= (nth 0 ro0) 0) (fx= (nth 0 ro1) 0)) "OBJ -g --debug-prefix-map builds succeeded")
+      (on-assert (on-cmp obj-off obj-on) "OBJ -g --debug-prefix-map with '=' staging parent: 0-byte parity")
+      (on-assert (fx= (nth 0 rr) 42) "--opt-notes --run preserves child exit status 42")
+      (on-assert (on-contains (nth 1 rr) "\"stage\":\"run\"") "--opt-notes --run --json preserves stage:run")
+      (on-assert (on-contains (read-file rep-run) "\"schema_version\":1") "--opt-notes-out written cleanly under --run")
+      (on-assert (fx= (nth 0 rpf) 0) "multi-pass --opt-notes-pass pwf,licm succeeded")
+      (on-assert (fx= (nth 0 ras) 1) "--assemble with --opt-notes rejected")
+      (on-assert (equal (read-file asm-dst) "KEEP-ASM") "--assemble rejection left destination untouched")
+      (on-assert (fx= (nth 0 rxa) 1) "--xao-cache with --opt-notes rejected")
+      (on-assert (fx= (nth 0 rbm) 1) "bare-metal x86-64-none with --opt-notes rejected")
+      (on-assert (and (fx= (nth 0 rwc) 1) (on-contains (nth 2 rwc) "Windows COFF")) "valid Windows COFF triple --link-exe rejected with exact error")
+      (print "[PASS] 8. -g --debug-prefix-map + '=' staging parent parity, --run envelope, multi-pass filter & valid rejection matrix")
+      t)))
+
+;; 9. Provenance (`foo__pwf`, `foo_bar`), defmacro + `--opt` origins, non-existent alias, CR manifest, space linker script, `-g` runtime alias & flag-like value guards
+(def- test-provenance-origins-and-barrier ((td str)) -> bool (!io !fs !exec !try)
+  (let* ((p-pwf (cat td "/nm_pwf.aln"))
+         (p-lam (cat td "/nm_lam.aln"))
+         (p-mac (cat td "/mac_imp.aln"))
+         (p-opt (cat td "/opt_imp.aln"))
+         (p-cr1 (cat td "/cr_a.aln")) (p-cr2 (cat td "/cr_b.aln")) (p-crm (cat td "/cr.man"))
+         (p-sp  (cat td "/sp_main.aln")) (p-ld (cat td "/sp.ld")) (p-spc (cat td "/foo bar.c")) (p-spo (cat td "/foo bar.o"))
+         (p-mkr (cat td "/opt_ran.mkr")) (p-fopt (cat td "/fake_opt"))
+         (p-fr  (cat td "/fake_repo")) (p-rt (cat p-fr "/src/xa_air_rt_core.aln"))
+         (p-ali (cat td "/alias_d")) (p-gate (cat td "/gate_pwf.aln")))
+    (write-file p-pwf "(def foo__pwf ((x i64)) -> i64 (fx+ x 1))\n(def main () -> i64 (foo__pwf 41))\n")
+    (write-file p-lam "(def foo_bar ((x i64)) -> i64 (let ((f (lambda ((y i64)) -> i64 (fx+ x y)))) (f 7)))\n(def main () -> i64 (foo_bar 10))\n")
+    (write-file p-mac "(import str :as s)\n(defmacro mk-fn (nm k) `(def ,nm ((x i64)) -> i64 (fx+ x ,k)))\n(mk-fn g1 10)\n(def main () -> i64 (fx+ (g1 5) (len (s/trim \" hi \"))))\n")
+    (write-file p-opt "(import str :as s)\n(def main () -> i64 (len (s/trim \" hi \")))\n")
+    (write-file p-cr1 "(def a1 () -> i64 1)\n")
+    (write-file p-cr2 "(def main () -> i64 (a1))\n")
+    (write-file p-crm (cat p-cr1 "\r" p-cr2 "\r"))
+    (write-file p-sp "(def main () -> i64 0)\n")
+    (write-file p-spc "int f(void){return 7;}\n")
+    (write-file (cat td "/libspwrap.so") (cat "INPUT(\"" p-spo "\")\n"))
+    (write-file p-fopt (cat "#!/bin/sh\necho RAN > '" p-mkr "'\nexit 0\n"))
+    (write-file p-gate "(def- side-eff ((x i64)) -> i64 !io (progn (print (str x)) x))\n;; @opt-hot\n(def hot-k ((v !i64-vec) (n i64)) -> !i64-vec !io\n  (let* (((v1 !i64-vec) (i64-vec-set v 0 11)) (_ (side-eff n)) ((v2 !i64-vec) (i64-vec-set v1 1 22))) v2))\n(def main () -> i64 !io (let (((v !i64-vec) (hot-k (i64-vec-make 4 0) 7))) (i64-vec-ref v 1)))\n")
+    (on-sh (cat "chmod +x '" p-fopt "' && mkdir -p '" p-ali "' '" p-fr "/build' '" p-fr "/src' && ln -s \"$PWD/build/alien-compiler\" '" p-fr "/build/alien-compiler' && cc -c '" p-spc "' -o '" p-spo "'"))
+    (write-file p-rt ";; KEEP-RT\n")
+    (let* ((r-pwf (on-exec (list "./build/alien" "--file" p-pwf "-O2" "--check-only" "--opt-notes" "--opt-notes-fn" "foo__pwf" "--json")))
+           (r-lam (on-exec (list "./build/alien" "--file" p-lam "-O2" "--check-only" "--opt-notes" "--opt-notes-fn" "foo_bar" "--json")))
+           (r-mac (on-exec (list "./build/alien" "--lib-dir" "lib" "--file" p-mac "-O2" "--no-shake" "--check-only" "--opt-notes" "--json")))
+           (r-opt (on-exec (list "./build/alien" "--lib-dir" "lib" "--file" p-opt "-O2" "--opt" "--check-only" "--opt-notes" "--json")))
+           (r-fop (on-exec (list "./build/alien" "--file" p-sp "-O2" "--opt" "--opt-bin" p-fopt "--check-only" "--opt-notes-out" p-fopt)))
+           (r-ali (on-exec (list "/bin/sh" "-c" (cat "cd '" p-ali "' && \"$1\" --file '" p-gate "' -O2 --out-obj ./col.o --opt-notes-out col.o --fail-on-opt-fallback") "_" (cat (sys-getcwd) "/build/alien"))))
+           (r-cr  (on-exec (list "./build/alien" "--aln-manifest" p-crm "-O2" "--out-obj" (cat td "/cr.o") "--opt-notes-out" p-cr2)))
+           (r-sp  (on-exec (list "./build/alien" "--file" p-sp "-O2" "--link-dir" td "--link-lib" "spwrap" "--link-exe" (cat td "/sp_b") "--opt-notes-out" p-spo)))
+           (r-rt  (on-exec (list "./build/alien" "--compiler" (cat p-fr "/build/alien-compiler") "--file" p-sp "-O2" "-g" "--bin" (cat td "/g_rt") "--opt-notes-out" p-rt)))
+           (r-flg (on-exec (list "./build/alien-compiler" "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-linux" "--file" p-sp "--out-obj" (cat td "/fl.o") "--opt-notes-raw" "--otel"))))
+      (on-assert (and (fx= (nth 0 r-pwf) 0) (on-contains (nth 1 r-pwf) "\"targets\":[\"foo__pwf\"]")) "foo__pwf real source owner preserved")
+      (on-assert (and (fx= (nth 0 r-lam) 0) (on-contains (nth 1 r-lam) "\"targets\":[\"foo_bar\"]")) "foo_bar lifted lambda owner preserved")
+      (on-assert (and (fx= (nth 0 r-mac) 0) (on-contains (nth 1 r-mac) "\"targets\":[\"g1\",\"main\"]")) "defmacro + import yields exact [g1, main]")
+      (on-assert (and (fx= (nth 0 r-opt) 0) (on-contains (nth 1 r-opt) "\"targets\":[\"main\"]")) "--opt + import yields exact [main] with zero stdlib leak")
+      (on-assert (and (fx= (nth 0 r-fop) 1) (not (on-file-exists p-mkr))) "--opt-bin never executes when aliased by --opt-notes-out")
+      (on-assert (and (fx= (nth 0 r-ali) 1) (not (on-file-exists (cat p-ali "/col.o")))) "non-existent ./col.o vs col.o rejected before exit-2 gate with zero output")
+      (on-assert (and (fx= (nth 0 r-cr) 1) (on-contains (read-file p-cr2) "(def main")) "CR-only manifest member protected")
+      (on-assert (and (fx= (nth 0 r-sp) 1) (on-contains (nth 2 r-sp) "refusing output")
+                      (fx= (nth 0 (on-exec (list "/bin/sh" "-c" (cat "file '" p-spo "' | grep -q ELF")))) 0))
+        "space-in-filename linker script INPUT protected via real --link-dir/--link-lib")
+      (on-assert (and (fx= (nth 0 r-rt) 1) (equal (read-file p-rt) ";; KEEP-RT\n")) "-g checkout runtime source protected")
+      (on-assert (and (not (fx= (nth 0 r-flg) 0)) (not (on-file-exists "--otel"))) "flag-like --opt-notes-raw --otel rejected with zero file created")
+      (print "[PASS] 9. provenance (foo__pwf/foo_bar), defmacro/--opt origins, non-existent alias, CR manifest, space INPUT, -g rt & flag-like guards")
+      t)))
+
+;; 10. Direct CLI unit tests: all-8-pass coverage + --acr-coop vs --acr, wire negatives, Apple ld64 parser, .dSYM symlink ancestry & Graph A/B/C/D scale gate
+(def- test-passes-wire-and-scale ((td str)) -> bool (!io !fs !exec !try)
+  (let* ((u-src (cat td "/unit_on.aln"))
+         (s-acr (cat td "/acr_loop.aln"))
+         (p-ds  (cat td "/dsym_t"))
+         (u-code
+           (cat
+             "(def- mk-graph-a ((k i64) (l i64) (os list) (is list)) -> vec\n"
+             "  (if (fx>= k l)\n"
+             "    (vec (list \"O2\" \"x86-64-linux\" \"m4b\") nil nil (cons (vec 1 \"t0\" \"t0\" 0) (cons (vec (fx+ l 2) \"sink\" \"sink\" 0) os))\n"
+             "         (cons (vec (fx+ l 1) (fx+ l 1) (fx+ l 2) (fx+ l 2) \"dropped\") is) (list (vec (fx+ l 2) \"sink\" \"sink\" \"u\")) nil nil nil)\n"
+             "    (let* ((id (fx+ k 2)) (nm (cat \"c\" (str k))))\n"
+             "      (mk-graph-a (fx+ k 1) l (cons (vec id nm nm 0) os)\n"
+             "        (cons (vec (if (fx= k 0) 1 (fx+ k 1)) (fx+ k 1) id (fx+ k 2) \"dropped\") is)))))\n"
+             "(def- mk-graph-d ((k i64) (n i64) (os list) (is list) (fs list) (ts xac-StrList)) -> list\n"
+             "  (if (fx>= k n)\n"
+             "    (let* ((fan-id (fx+ (fx* n 3) 2))\n"
+             "           (o-all (cons (vec 1 \"shared_sink\" \"shared_sink\" 0) (cons (vec fan-id \"fan_t\" \"fan_t\" 0) os)))\n"
+             "           (i-all (cons (vec fan-id 0 1 1 \"dropped\") is))\n"
+             "           (f-all (cons (vec 1 \"shared_sink\" \"shared_sink\" \"u\") fs)))\n"
+             "      (list (vec (list \"O2\" \"x86-64-linux\" \"m4b\") nil nil o-all i-all f-all nil nil nil) (cons \"fan_t\" ts)))\n"
+             "    (let* ((h (fx+ (fx* k 3) 2)) (l1 (fx+ h 1)) (l2 (fx+ h 2))\n"
+             "           (hn (cat \"h\" (str k))) (n1 (cat \"a\" (str k))) (n2 (cat \"b\" (str k))))\n"
+             "      (mk-graph-d (fx+ k 1) n\n"
+             "        (cons (vec h hn hn 0) (cons (vec l1 n1 n1 0) (cons (vec l2 n2 n2 0) os)))\n"
+             "        (cons (vec l1 0 h 1 \"dropped\") (cons (vec l2 0 h 1 \"dropped\") (cons (vec h 1 1 2 \"dropped\") is)))\n"
+             "        (cons (vec h hn hn \"u\") fs)\n"
+             "        (cons n1 (cons n2 ts))))))\n"
+             "(def- run-unit ((td str)) -> i64 (!io !fs !exec !try)\n"
+             "  (let* ((dsym (cat td \"/app.dSYM\"))\n"
+             "         (in1  (cat td \"/inputs/linkdir/s.aln\"))\n"
+             "         (in2  (cat td \"/base/hop/../helper.o\"))\n"
+             "         (real-s (cat td \"/real/s.aln\"))\n"
+             "         (dsym-s (cat td \"/app.dSYM/sub/s.aln\"))\n"
+             "         (ok1  (cat td \"/unrelated/s.aln\"))\n"
+             "         (bad-of \"M\\tO2\\tx86-64-linux\\tm4b\\nE\\t4611686018427387905\\t0\\t0\\t0\\t0\\t0\\t0\\t0\\t0\\n\")\n"
+             "         (bad-sp \"M\\tO2\\tx86-64-linux\\tm4b\\nO\\t1\\tbad name\\tbad name\\t0\\nF\\t1\\tbad name\\tbad name\\tu\\nE\\t1\\t0\\t0\\t1\\t0\\t1\\t0\\t0\\t0\\n\")\n"
+             "         (bad-do \"M\\tO2\\tx86-64-linux\\tm4b\\nO\\t1\\ta\\ta\\t0\\nO\\t1\\tb\\tb\\t0\\nF\\t1\\ta\\ta\\tu\\nE\\t1\\t0\\t0\\t2\\t0\\t1\\t0\\t0\\t0\\n\")\n"
+             "         (bad-mo \"M\\tO2\\tx86-64-linux\\tm4b\\nO\\t1\\ta\\ta\\t0\\nF\\t2\\tb\\tb\\tu\\nE\\t1\\t0\\t0\\t1\\t0\\t1\\t0\\t0\\t0\\n\")\n"
+             "         (bad-nf \"M\\tO2\\tx86-64-linux\\tm4b\\nO\\t1\\ta\\ta\\t0\\nO\\t2\\tb\\tb\\t0\\nI\\t2\\t0\\t1\\t0\\tdropped\\nF\\t1\\ta\\ta\\tu\\nE\\t1\\t0\\t0\\t2\\t1\\t1\\t0\\t0\\t0\\n\")\n"
+             "         (bad-ik \"M\\tO2\\tx86-64-linux\\tm4b\\nO\\t1\\ta\\ta\\t0\\nO\\t2\\tb\\tb\\t0\\nI\\t1\\t0\\t2\\t1\\tkept\\nF\\t2\\tb\\tb\\tu\\nE\\t1\\t0\\t0\\t2\\t1\\t1\\t0\\t0\\t0\\n\")\n"
+             "         (bad-a  \"M\\tO2\\tx86-64-linux\\tm4b\\nO\\t1\\ta\\ta\\t0\\nF\\t1\\ta\\ta\\tu\\nA\\tinline_size_guard_1pct\\tghost\\nE\\t1\\t0\\t0\\t1\\t0\\t1\\t0\\t1\\t0\\n\")\n"
+             "         (bad-n0 \"M\\tO2\\tx86-64-linux\\tm4b\\nO\\t1\\ta\\ta\\t0\\nF\\t1\\ta\\ta\\tu\\nN\\t0\\tmodule\\tmodule\\tipa\\tfallback\\tinline_size_guard_1pct\\tm\\td\\nE\\t1\\t0\\t0\\t1\\t0\\t1\\t0\\t0\\t1\\n\")\n"
+             "         (ap-ok  (bytes-concat (list (bytes-byte 0) \"ld64-900\" (bytes-byte 0) (bytes-byte 16) \"/s.o\" (bytes-byte 0) (bytes-byte 64) \"/out\" (bytes-byte 0))))\n"
+             "         (ap-b1  (bytes-concat (list (bytes-byte 16) \"/s.o\" (bytes-byte 0) (bytes-byte 0) \"ld64\" (bytes-byte 0))))\n"
+             "         (ap-b2  (bytes-concat (list (bytes-byte 0) \"ld64\" (bytes-byte 0) (bytes-byte 153) \"/x\" (bytes-byte 0))))\n"
+             "         (ap-b3  (bytes-concat (list (bytes-byte 0) \"x\" (bytes-byte 0) (bytes-byte 16) \"/s.o\" (bytes-byte 0))))\n"
+             "         (ap-b4  (bytes-concat (list (bytes-byte 0) \"ld64-900\" (bytes-byte 0) (bytes-byte 16) \"/s.o\" (bytes-byte 0) (bytes-byte 17) (bytes-byte 0)))))\n"
+             "    (if (not (xac-on-input-in-dir-p in1 dsym)) (error \"dsym intermediate symlink missed\") nil)\n"
+             "    (if (not (xac-on-input-in-dir-p in2 dsym)) (error \"dsym .. traversal missed\") nil)\n"
+             "    (if (xac-on-input-in-dir-p ok1 dsym) (error \"dsym false positive on sibling\") nil)\n"
+             "    (if (null (xac-on-check-all-aliases (list (cons dsym t)) (list real-s dsym-s))) (error \"dsym order [real, dsym] missed\") nil)\n"
+             "    (if (null (xac-on-check-all-aliases (list (cons dsym t)) (list dsym-s real-s))) (error \"dsym order [dsym, real] missed\") nil)\n"
+             "    (if (car (xac-on-parse-frame bad-of \"O2\" \"x86-64-linux\" \"m4b\")) (error \"overflow E.n_m accepted\") nil)\n"
+             "    (if (car (xac-on-parse-frame bad-sp \"O2\" \"x86-64-linux\" \"m4b\")) (error \"unescaped space accepted\") nil)\n"
+             "    (if (car (xac-on-parse-frame bad-do \"O2\" \"x86-64-linux\" \"m4b\")) (error \"duplicate O id accepted\") nil)\n"
+             "    (if (car (xac-on-parse-frame bad-mo \"O2\" \"x86-64-linux\" \"m4b\")) (error \"undefined O ref accepted\") nil)\n"
+             "    (if (car (xac-on-parse-frame bad-nf \"O2\" \"x86-64-linux\" \"m4b\")) (error \"non-forward same-epoch I accepted\") nil)\n"
+             "    (if (car (xac-on-parse-frame bad-ik \"O2\" \"x86-64-linux\" \"m4b\")) (error \"kept/dropped mismatch accepted\") nil)\n"
+             "    (if (car (xac-on-parse-frame bad-a  \"O2\" \"x86-64-linux\" \"m4b\")) (error \"unknown A owner accepted\") nil)\n"
+             "    (if (car (xac-on-parse-frame bad-n0 \"O2\" \"x86-64-linux\" \"m4b\")) (error \"id=0 fallback N accepted\") nil)\n"
+             "    (if (not (car (xac-on-parse-apple-dep-loop ap-ok 0 (len ap-ok) t nil))) (error \"valid apple depinfo rejected\") nil)\n"
+             "    (if (car (xac-on-parse-apple-dep-loop ap-b1 0 (len ap-b1) t nil)) (error \"apple depinfo version-not-first accepted\") nil)\n"
+             "    (if (car (xac-on-parse-apple-dep-loop ap-b2 0 (len ap-b2) t nil)) (error \"apple depinfo unknown opcode accepted\") nil)\n"
+             "    (if (car (xac-on-parse-apple-dep-loop ap-b3 0 (len ap-b3) t nil)) (error \"apple depinfo 1-byte version accepted\") nil)\n"
+             "    (if (car (xac-on-parse-apple-dep-loop ap-b4 0 (len ap-b4) t nil)) (error \"apple depinfo empty 0x11 accepted\") nil)\n"
+             "    (if (xac-on-verify-apple-ld (cat td \"/not-apple\")) (error \"spoofed PROGRAM:ld/PROJECT:ld banner accepted\") nil)\n"
+             "    (if (not (xac-on-verify-apple-ld (cat td \"/ok-apple\"))) (error \"genuine anchored Apple ld64 banner rejected\") nil)\n"
+             "    (let* ((f-ded (vec (list \"O2\" \"x86-64-linux\" \"m4b\") nil nil (list (vec 1 \"f\" \"f\" 0)) nil (list (vec 1 \"f\" \"f\" \"u\")) nil nil\n"
+             "                       (list (vec 1 \"f\" \"f\" \"pwf\" \"fallback\" \"proof_killed\" \"a\\tb\" \"c\")\n"
+             "                             (vec 1 \"f\" \"f\" \"pwf\" \"fallback\" \"proof_killed\" \"a\" \"b\\tc\"))))\n"
+             "           (ed (xac-on-eval-report f-ded (put (map) \"opt-notes\" t) nil (map))))\n"
+             "      (if (or (null (car ed)) (not (fx= (at (cdr ed) 8) 2))) (error \"length-prefixed dedup collided on embedded tab\") nil))\n"
+             "    (let* ((f-frz (vec (list \"O2\" \"x86-64-linux\" \"m4b\") nil nil\n"
+             "                       (list (vec 1 \"a\" \"a\" 0) (vec 2 \"b\" \"b\" 0) (vec 3 \"c\" \"c\" 0))\n"
+             "                       (list (vec 1 0 2 1 \"dropped\") (vec 2 0 3 2 \"kept\"))\n"
+             "                       (list (vec 2 \"b\" \"b\" \"u\") (vec 3 \"c\" \"c\" \"u\")) nil nil\n"
+             "                       (list (vec 3 \"c\" \"c\" \"pwf\" \"fallback\" \"proof_killed\" \"b0\" \"op=call\"))))\n"
+             "           (ef (xac-on-eval-report f-frz (put (put (map) \"opt-notes\" t) \"opt-notes-fn-rev\" (list \"a\")) nil (map))))\n"
+             "      (if (or (null (car ef)) (not (fx= (at (cdr ef) 10) 0))) (error \"frozen stale pc[B]@0->C@2 falsely heated C\") nil))\n"
+             "    (let* ((f-u (vec (list \"O2\" \"x86-64-linux\" \"m4b\") nil nil\n"
+             "                     (list (vec 1 \"old_cl\" \"old_cl\" 1) (vec 2 \"new_cl\" \"new_cl\" 1))\n"
+             "                     nil (list (vec 1 \"old_cl\" \"old_cl\" \"u\") (vec 2 \"new_cl\" \"new_cl\" \"u\"))\n"
+             "                     (list (vec 1 2 1)) nil (list (vec 1 \"old_cl\" \"old_cl\" \"pwf\" \"fallback\" \"proof_killed\" \"b0\" \"op=call\"))))\n"
+             "           (eu (xac-on-eval-report f-u (put (put (map) \"opt-notes\" t) \"opt-notes-fn-rev\" (list \"new_cl\")) nil (map))))\n"
+             "      (if (or (null (car eu)) (not (fx= (at (cdr eu) 10) 1))) (error \"same-epoch reverse-ID U cache reuse missed\") nil))\n"
+             "    (let* ((f-rad (vec (list \"O2\" \"x86-64-linux\" \"m4b\") nil nil\n"
+             "                       (list (vec 1 \"t\" \"t\" 0) (vec 2 \"h\" \"h\" 0))\n"
+             "                       (list (vec 1 0 2 100000000 \"dropped\")) (list (vec 2 \"h\" \"h\" \"u\")) nil nil nil))\n"
+             "           (er (xac-on-eval-report f-rad (put (put (map) \"opt-notes\" t) \"opt-notes-fn-rev\" (list \"t\")) nil (map))))\n"
+             "      (if (null (car er)) (error \"sparse LSD radix epoch carry failed\") nil))\n"
+             "    (let* ((ga (mk-graph-a 0 600 nil nil))\n"
+             "           (ea (xac-on-eval-report ga (put (put (map) \"opt-notes\" t) \"opt-notes-fn-rev\" (list \"t0\")) nil (map))))\n"
+             "      (if (null (car ea)) (error \"Graph A deep 600-node transit chain failed\") nil))\n"
+             "    (let* ((gd (mk-graph-d 0 80 nil nil nil nil))\n"
+             "           (opts-d (put (put (map) \"opt-notes-fn-rev\" (nth 1 gd)) \"opt-notes\" t))\n"
+             "           (t0 (sys-time-ns))\n"
+             "           (ev (xac-on-eval-report (nth 0 gd) opts-d nil (map)))\n"
+             "           (ms (/ (- (sys-time-ns) t0) 1000000)))\n"
+             "      (if (null (car ev)) (error (cat \"Graph D eval failed: \" (cdr ev))) nil)\n"
+             "      (if (not (fx= (len (at (cdr ev) 5)) 161)) (error \"Graph D target count mismatch\") nil)\n"
+             "      (if (fx> ms 2000) (error (cat \"Graph D too slow: \" (str ms) \" ms\")) nil))\n"
+             "    0))\n"
+             "(def xa-cli-main () -> i64 (!io !fs !exec !try) (run-unit \"" p-ds "\"))\n")))
+    (on-sh (cat "mkdir -p '" p-ds "/app.dSYM' '" p-ds "/real' '" p-ds "/inputs' '" p-ds "/base' '" p-ds "/unrelated' && "
+                "ln -s '" p-ds "/real' '" p-ds "/app.dSYM/sub' && ln -s '" p-ds "/app.dSYM/sub' '" p-ds "/inputs/linkdir' && "
+                "ln -s '" p-ds "/app.dSYM/sub' '" p-ds "/base/hop' && touch '" p-ds "/real/s.aln' '" p-ds "/unrelated/s.aln' && "
+                "printf '#!/bin/sh\\necho \"diagnostic: PROGRAM:ld then PROJECT:ld (not an Apple linker)\"\\nexit 0\\n' > '" p-ds "/not-apple' && "
+                "printf '#!/bin/sh\\necho \"@(#)PROGRAM:ld  PROJECT:ld64-900\"\\nexit 0\\n' > '" p-ds "/ok-apple' && "
+                "chmod +x '" p-ds "/not-apple' '" p-ds "/ok-apple'"))
+    (let* ((cli-drv (read-file "tools/xa_cli.aln"))
+           (mi (string-find cli-drv "(def xa-cli-main" 0))
+           (drv-pre (if (fx> mi 0) (sub cli-drv 0 mi) cli-drv)))
+      (write-file u-src (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_freestanding.aln") "\n"
+                             (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_opt_notes.aln") "\n"
+                             (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n"
+                             (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"
+                             (read-file "tools/alien_cli/xa_cli_verify.aln") "\n" drv-pre "\n" u-code)))
+    (write-file s-acr "(def sum-loop ((n i64) (i i64) (acc i64)) -> i64 (if (fx>= i n) acc (sum-loop n (fx+ i 1) (fx+ acc i))))\n(def main () -> i64 (sum-loop 100 0 0))\n")
+    (let* ((r-u    (on-exec (list "./build/alien-run" u-src)))
+           (r-sapi (on-exec (list "./build/alien" "--file" "examples/web/starter_api.aln" "--lib-dir" "lib" "-O2" "--check-only" "--opt-notes" "--json")))
+           (r-acrp (on-exec (list "./build/alien" "--file" s-acr "-O2" "--acr" "--bin" (cat td "/acrp") "--opt-notes" "--json")))
+           (r-acrc (on-exec (list "./build/alien" "--file" s-acr "-O1" "--acr" "--acr-coop" "--bin" (cat td "/acrc") "--opt-notes" "--json"))))
+      (on-assert (fx= (nth 0 r-u) 0) (cat "direct CLI unit tests (dSYM/wire/Apple/Graph D) failed: " (nth 2 r-u)))
+      (on-assert (and (fx= (nth 0 r-sapi) 0) (on-contains (nth 1 r-sapi) "\"closure_rewrite_rolled_back\"")
+                      (on-contains (nth 1 r-sapi) "\"inline_size_guard_1pct\"") (on-contains (nth 1 r-sapi) "\"no_preheader\""))
+        "starter_api exercises real sroa/ipa/licm notes")
+      (on-assert (fx= (nth 0 r-acrp) 0) "--acr -O2 succeeded")
+      (on-assert (and (fx= (nth 0 r-acrc) 0) (not (on-contains (nth 1 r-acrc) "acr_preempt_disabled")))
+        "--acr-coop must NOT emit false acr_preempt_disabled")
+      (print "[PASS] 10. all-8-pass / --acr-coop checks, direct .dSYM symlink ancestry, wire & Apple ld64 negatives & Graph D scale gate")
+      t)))
+
+;; 11. Round-2 regressions: 180-fn ACR & -Os parity, clone body-copy I, PWF first-writer diamond, trailing-space depfile (exit 0 & 2),
+;; symlinked thin archive, manifest mid-build replacement race, warm Tier-2 cache origin rebinding & top-level lib macro!
+(def- test-round2-regressions ((td str)) -> bool (!io !fs !exec !try)
+  (let* ((d11 (cat td "/r2reg"))
+         (p-a180 (cat d11 "/acr180.aln"))
+         (p-core (cat d11 "/clone_i.aln"))
+         (p-diam (cat d11 "/pwf_diam.aln"))
+         (p-hk (cat d11 "/hotkill.aln")))
+    (on-sh (cat "mkdir -p '" d11 "/sp' '" d11 "/thin/A' '" d11 "/thin/B' '" d11 "/race' '" d11 "/m/lib' '" d11 "/m/proj' && "
+                "{ i=1; while [ $i -le 180 ]; do echo \"(def xfn_$i ((x i64)) -> i64 (fx+ x $i))\"; i=$((i+1)); done; echo '(def main () -> i64 (xfn_180 42))'; } > '" p-a180 "' && "
+                "printf 'int e1(void){return 42;}\\n' > '" d11 "/sp/a.c' && printf 'int e2(void){return 7;}\\n' > '" d11 "/sp/b.c' && "
+                "cc -c '" d11 "/sp/a.c' -o '" d11 "/sp/trailing.o ' && cc -c '" d11 "/sp/b.c' -o '" d11 "/sp/trailing.o' && cp '" d11 "/sp/trailing.o ' '" d11 "/sp/orig' && "
+                "printf 'int tsym(void){return 17;}\\n' > '" d11 "/thin/A/m.c' && printf 'int tsym(void){return 23;}\\n' > '" d11 "/thin/B/m.c' && "
+                "printf 'extern int tsym(void); int csym(void){return tsym();}\\n' > '" d11 "/thin/c.c' && "
+                "cc -c '" d11 "/thin/A/m.c' -o '" d11 "/thin/A/m.o' && cc -c '" d11 "/thin/B/m.c' -o '" d11 "/thin/B/m.o' && cc -c '" d11 "/thin/c.c' -o '" d11 "/thin/c.o' && "
+                "cp '" d11 "/thin/B/m.o' '" d11 "/thin/B/orig' && (cd '" d11 "/thin/A' && ar rcT libreal.a m.o) && ln -s '" d11 "/thin/A/libreal.a' '" d11 "/thin/B/libalt.a'"))
+    (write-file (cat d11 "/sp/libsp.so") (cat "INPUT(\"" d11 "/sp/trailing.o \")\n"))
+    (write-file (cat d11 "/thin/libtw.so") (cat "INPUT(\"" d11 "/thin/A/libreal.a\" \"" d11 "/thin/c.o\" \"" d11 "/thin/B/libalt.a\")\n"))
+    (write-file p-core "(def- helper ((x i64)) -> i64 (fx+ x 1))\n(def hot-sum-loop ((v (vec i64)) (i i64) (n i64) (acc i64)) -> i64 (if (fx>= i n) acc (hot-sum-loop v (fx+ i 1) n (fx+ acc (helper (at v i))))))\n(def main () -> i64 (hot-sum-loop (vec 1 2 3 4) 0 4 0))\n")
+    (write-file p-diam "(def- side-eff ((x i64)) -> i64 !io (progn (print (str x)) x))\n;; @opt-hot\n(def hot-diam ((v !i64-vec) (c bool)) -> !i64-vec !io (let (((v1 !i64-vec) (if c (let (((v0 !i64-vec) (i64-vec-set v 0 11))) (let ((_ (side-eff 1))) v0)) v))) (i64-vec-set v1 1 22)))\n(def main () -> i64 !io (i64-vec-ref (hot-diam (i64-vec-make 4 0) (fx> (len (sys-argv)) 1)) 1))\n")
+    (write-file p-hk "(def- side-eff ((x i64)) -> i64 !io (progn (print (str x)) x))\n;; @opt-hot\n(def hot-kill ((v !i64-vec) (n i64)) -> !i64-vec !io (let* (((v1 !i64-vec) (i64-vec-set v 0 11)) (_ (side-eff n))) (i64-vec-set v1 1 22)))\n(def main () -> i64 !io (i64-vec-ref (hot-kill (i64-vec-make 4 0) 7) 1))\n")
+    (write-file (cat d11 "/race/u1.aln") "(def main () -> i64 111)\n")
+    (write-file (cat d11 "/race/u2.aln") "(def other () -> i64 222)\n")
+    (write-file (cat d11 "/race/man.txt") (cat d11 "/race/u1.aln\n"))
+    (write-file (cat d11 "/race/swap.sh") (cat "#!/bin/sh\nprintf '%s\\n' '" d11 "/race/u2.aln' > '" d11 "/race/man.txt'\nexec \"$PWD/build/alien-compiler\" \"$@\"\n"))
+    (write-file (cat d11 "/m/lib/sharedm.aln") "(module sharedm (export helper idm) (defmacro idm (e) e) (def helper ((x i64)) -> i64 (idm (fx+ x 9))))\n")
+    (write-file (cat d11 "/m/proj/use_sh.aln") "(import sharedm)\n(def main () -> i64 (sharedm/helper 3))\n")
+    (write-file (cat d11 "/m/lib/mgen.aln") "(defmacro gen-fn (nm k) `(def ,nm ((x i64)) -> i64 (fx+ x ,k)))\n(gen-fn lib-gen 10)\n")
+    (write-file (cat d11 "/m/proj/mapp.aln") "(gen-fn usr-gen 20)\n(def main () -> i64 (fx+ (lib-gen 1) (usr-gen 2)))\n")
+    (write-file (cat d11 "/m/man.txt") (cat d11 "/m/lib/mgen.aln\n" d11 "/m/proj/mapp.aln\n"))
+    (on-sh (cat "chmod +x '" d11 "/race/swap.sh'"))
+    (let* ((a0 (on-exec (list "./build/alien" "--file" p-a180 "--acr" "--no-actor-fastpath" "-O2" "--no-shake" "--bin" (cat d11 "/a_off"))))
+           (a1 (on-exec (list "./build/alien" "--file" p-a180 "--acr" "--no-actor-fastpath" "-O2" "--no-shake" "--bin" (cat d11 "/a_on") "--opt-notes")))
+           (o0 (on-exec (list "./build/alien" "--lib-dir" "lib" "--file" "bench/fmm_levelset/alien.aln" "-Os" "--bin" (cat d11 "/os_off"))))
+           (o1 (on-exec (list "./build/alien" "--lib-dir" "lib" "--file" "bench/fmm_levelset/alien.aln" "-Os" "--bin" (cat d11 "/os_on") "--opt-notes")))
+           (rc (on-exec (list "./build/alien" "--file" p-core "-O2" "--check-only" "--opt-notes" "--json" "--opt-notes-fn" "helper")))
+           (rd (on-exec (list "./build/alien" "--file" p-diam "-O2" "--bin" (cat d11 "/diam") "--opt-notes-pass" "pwf" "--fail-on-opt-fallback" "--json")))
+           (rs (on-exec (list "./build/alien" "--file" p-hk "-O2" "--link-dir" (cat d11 "/sp") "--link-lib" "sp" "--link-exe" (cat d11 "/sp/app") "--fail-on-opt-fallback" "--opt-notes-out" (cat d11 "/sp/trailing.o ") "--json")))
+           (rt (on-exec (list "./build/alien" "--file" p-core "-O2" "--link-dir" (cat d11 "/thin") "--link-lib" "tw" "--link-exe" (cat d11 "/thin/app") "--opt-notes-out" (cat d11 "/thin/B/m.o") "--json")))
+           (rr (on-exec (list "./build/alien" "--compiler" (cat d11 "/race/swap.sh") "--aln-manifest" (cat d11 "/race/man.txt") "-O2" "--out-obj" (cat d11 "/race/out.o") "--opt-notes" "--json")))
+           (rnm (on-sh (cat "nm '" d11 "/race/out.o'")))
+           (rm1 (on-sh (cat "ALIEN_MACRO_CACHE='" d11 "/m/cache' ./build/alien --lib-dir '" d11 "/m/lib' --file '" d11 "/m/proj/use_sh.aln' -O2 --check-only --opt-notes --json")))
+           (c1n (on-sh (cat "ls '" d11 "/m/cache'/prog_*.aln 2>/dev/null | wc -l | tr -d ' \\n'")))
+           (_cp (on-sh (cat "cp '" d11 "/m/lib/sharedm.aln' '" d11 "/m/proj/sharedm.aln'")))
+           (rm2 (on-sh (cat "ALIEN_MACRO_CACHE='" d11 "/m/cache' ./build/alien --lib-dir '" d11 "/m/lib' --file '" d11 "/m/proj/use_sh.aln' -O2 --check-only --opt-notes --json")))
+           (c2n (on-sh (cat "ls '" d11 "/m/cache'/prog_*.aln 2>/dev/null | wc -l | tr -d ' \\n'")))
+           (rm3 (on-exec (list "./build/alien" "--lib-dir" (cat d11 "/m/lib") "--aln-manifest" (cat d11 "/m/man.txt") "-O2" "--check-only" "--opt-notes" "--json"))))
+      (on-assert (and (fx= (nth 0 a0) 0) (fx= (nth 0 a1) 0) (on-cmp (cat d11 "/a_off") (cat d11 "/a_on"))) "180-fn ACR -O2 0-byte parity")
+      (on-assert (and (fx= (nth 0 o0) 0) (fx= (nth 0 o1) 0) (on-cmp (cat d11 "/os_off") (cat d11 "/os_on"))) "bench/fmm_levelset -Os 0-byte parity")
+      (on-assert (and (fx= (nth 0 rc) 0) (on-contains (nth 1 rc) "\"hot-sum-loop__fx\"")) "clone body-copy I reaches hot-sum-loop__fx")
+      (on-assert (and (fx= (nth 0 rd) 0) (on-contains (nth 1 rd) "\"bailout_count\":0")) "PWF sibling-arm first-writer diamond exits 0 with zero fallback")
+      (on-assert (and (fx= (nth 0 rs) 1) (on-cmp (cat d11 "/sp/trailing.o ") (cat d11 "/sp/orig")) (not (on-file-exists (cat d11 "/sp/app")))) "trailing-space depfile exits 1 & protects file even on gate-trip fixture")
+      (on-assert (and (fx= (nth 0 rt) 1) (on-cmp (cat d11 "/thin/B/m.o") (cat d11 "/thin/B/orig"))) "symlinked thin archive resolves per directory & protects B/m.o")
+      (on-assert (and (fx= (nth 0 rr) 0) (on-contains (nth 1 rnm) " T main") (not (on-contains (nth 1 rnm) " T other"))) "manifest race compiles snapshotted main, not replaced other")
+      (on-assert (and (fx= (nth 0 rm1) 0) (on-contains (nth 1 rm1) "\"targets\":[\"main\"]") (equal (nth 1 c1n) "2")) "Tier-2 macro lib module populates 2 prog_*.aln cache files & starts origin l")
+      (on-assert (and (fx= (nth 0 rm2) 0) (on-contains (nth 1 rm2) "\"sharedm/helper\"") (equal (nth 1 c2n) "2")) "warm Tier-2 program cache hit reuses exact 2 prog_*.aln files & rebinds ordinal origin l -> u")
+      (on-assert (and (fx= (nth 0 rm3) 0) (on-contains (nth 1 rm3) "\"targets\":[\"main\",\"usr-gen\"]")) "top-level lib macro outside (module ...) keeps lib-gen as l and usr-gen as u")
+      (print "[PASS] 11. Round-2 regressions (180-fn ACR/-Os parity, clone I, PWF diamond, trailing-space/thin-ar, manifest race, warm Tier-2 rebind)")
+      t)))
+
+;; 12. Round-3 regressions: multi-import -g DWARF parity (x64/a64 ELF, obj, --debug-prefix-map), user fn named `module`,
+;; entry --file inside --lib-dir (`u`), compiler stub `__air_top_init` (`l`), leading-space/embedded-LF GNU depfile & manifest error label!
+(def- test-round3-regressions ((td str)) -> bool (!io !fs !exec !try)
+  (let* ((d12 (cat td "/r3reg"))
+         (p-mod (cat d12 "/modfn.aln"))
+         (p-top (cat d12 "/top.aln"))
+         (p-bad (cat d12 "/bad-ann.aln"))
+         (p-man (cat d12 "/bad-ann.man")))
+    (on-sh (cat "mkdir -p '" d12 "/lib' '" d12 "/ldep/dlib' '" d12 "/ldep/dep' && "
+                "printf 'int rs(void){return 23;}\\n' > '" d12 "/ldep/m.c' && "
+                "printf 'int ds(void){return 17;}\\n' > '" d12 "/ldep/d.c' && "
+                "cc -c '" d12 "/ldep/m.c' -o '" d12 "/ldep/ leading.o' && "
+                "cc -c '" d12 "/ldep/d.c' -o '" d12 "/ldep/leading.o' && "
+                "cp '" d12 "/ldep/ leading.o' '" d12 "/ldep/orig_lead' && "
+                "cp '" d12 "/ldep/ leading.o' \"$(printf '%s/ldep/dep/emb\\n.o' '" d12 "')\" && "
+                "ln \"$(printf '%s/ldep/dep/emb\\n.o' '" d12 "')\" '" d12 "/ldep/report_emb.json' && "
+                "cp '" d12 "/ldep/ leading.o' '" d12 "/ldep/orig_emb'"))
+    (write-file (cat d12 "/ldep/dlib/liblead.so") (cat "INPUT(\"" d12 "/ldep/ leading.o\")\n"))
+    (write-file (cat d12 "/ldep/dlib/libemb.so") (cat "INPUT(\"" d12 "/ldep/dep/emb\n.o\")\n"))
+    (write-file p-mod "(def- side-eff ((x i64)) -> i64 !io (progn (print (str x)) x))\n;; @opt-hot\n(def module ((v !i64-vec) (n i64)) -> !i64-vec !io (let* (((v1 !i64-vec) (i64-vec-set v 0 11)) (_ (side-eff n))) (i64-vec-set v1 1 22)))\n(def main () -> i64 1)\n")
+    (write-file (cat d12 "/lib/main.aln") "(def main () -> i64 42)\n")
+    (write-file p-top "(print 7)\n(def main () -> i64 42)\n")
+    (write-file p-bad ";; @opt-hot\n(struct sample ((x i64)))\n(def main () -> i64 0)\n")
+    (write-file p-man (cat p-bad "\n"))
+    (let* ((p0 (nth 1 (on-sh "pwd")))
+           (cwd (if (and (fx> (len p0) 0) (fx= (at p0 (fx- (len p0) 1)) 10)) (sub p0 0 (fx- (len p0) 1)) p0))
+           (pmap (cat cwd "=/src"))
+           (g1a (on-exec (list "./build/alien" "--lib-dir" "lib" "--file" "bench/cfd/alien.aln" "-O2" "-g" "--bin" (cat d12 "/cfd_off"))))
+           (g1b (on-exec (list "./build/alien" "--lib-dir" "lib" "--file" "bench/cfd/alien.aln" "-O2" "-g" "--bin" (cat d12 "/cfd_on") "--opt-notes")))
+           (g2a (on-exec (list "./build/alien" "--lib-dir" "lib" "--file" "bench/cfd/alien.aln" "--target" "aarch64-linux" "-O2" "-g" "--bin" (cat d12 "/a64_off"))))
+           (g2b (on-exec (list "./build/alien" "--lib-dir" "lib" "--file" "bench/cfd/alien.aln" "--target" "aarch64-linux" "-O2" "-g" "--bin" (cat d12 "/a64_on") "--opt-notes")))
+           (g3a (on-exec (list "./build/alien" "--lib-dir" "lib" "--file" "examples/macros_demo.aln" "-O2" "-g" "--debug-prefix-map" pmap "--out-obj" (cat d12 "/m_off.o"))))
+           (g3b (on-exec (list "./build/alien" "--lib-dir" "lib" "--file" "examples/macros_demo.aln" "-O2" "-g" "--debug-prefix-map" pmap "--out-obj" (cat d12 "/m_on.o") "--opt-notes")))
+           (rmod (on-exec (list "./build/alien" "--file" p-mod "--no-shake" "-O2" "--out-obj" (cat d12 "/mod.o") "--fail-on-opt-fallback" "--opt-notes-pass" "pwf" "--json")))
+           (rlib (on-exec (list "./build/alien" "--lib-dir" (cat d12 "/lib") "--file" (cat d12 "/lib/main.aln") "-O2" "--check-only" "--opt-notes" "--json")))
+           (rtop (on-exec (list "./build/alien" "--file" p-top "-O2" "--check-only" "--opt-notes" "--json")))
+           (rl1  (on-exec (list "./build/alien" "--file" p-mod "--no-shake" "-O2" "--link-dir" (cat d12 "/ldep/dlib") "--link-lib" "lead" "--link-exe" (cat d12 "/ldep/app1") "--fail-on-opt-fallback" "--opt-notes-pass" "pwf" "--opt-notes-out" (cat d12 "/ldep/ leading.o") "--json")))
+           (rl2  (on-exec (list "./build/alien" "--file" (cat d12 "/lib/main.aln") "-O2" "--link-dir" (cat d12 "/ldep/dlib") "--link-lib" "emb" "--link-exe" (cat d12 "/ldep/app2") "--opt-notes-out" (cat d12 "/ldep/report_emb.json") "--json")))
+           (rbad (on-exec (list "./build/alien" "--aln-manifest" p-man "-O2" "--check-only" "--opt-notes" "--json"))))
+      (on-assert (and (fx= (nth 0 g1a) 0) (fx= (nth 0 g1b) 0) (on-cmp (cat d12 "/cfd_off") (cat d12 "/cfd_on"))) "multi-import -O2 -g x64 ELF 0-byte parity")
+      (on-assert (and (fx= (nth 0 g2a) 0) (fx= (nth 0 g2b) 0) (on-cmp (cat d12 "/a64_off") (cat d12 "/a64_on"))) "multi-import -O2 -g aarch64 ELF 0-byte parity")
+      (on-assert (and (fx= (nth 0 g3a) 0) (fx= (nth 0 g3b) 0) (on-cmp (cat d12 "/m_off.o") (cat d12 "/m_on.o"))) "multi-import -O2 -g --debug-prefix-map obj 0-byte parity")
+      (on-assert (and (fx= (nth 0 rmod) 2) (not (on-file-exists (cat d12 "/mod.o"))) (on-contains (nth 1 rmod) "\"function\":\"module\"")) "user fn named `module` triggers exit 2 cleanly without id=0 collision")
+      (on-assert (and (fx= (nth 0 rlib) 0) (on-contains (nth 1 rlib) "\"targets\":[\"main\"]")) "entry --file inside --lib-dir retains user origin u")
+      (on-assert (and (fx= (nth 0 rtop) 0) (on-contains (nth 1 rtop) "\"targets\":[\"main\"]") (not (on-contains (nth 1 rtop) "__air_top_init"))) "compiler stub __air_top_init keeps library origin l")
+      (on-assert (and (fx= (nth 0 rl1) 1) (on-cmp (cat d12 "/ldep/ leading.o") (cat d12 "/ldep/orig_lead")) (not (on-file-exists (cat d12 "/ldep/app1")))) "leading-space GNU depfile exits 1 & protects file even with decoy and gate-trip")
+      (on-assert (and (fx= (nth 0 rl2) 1) (on-cmp (cat d12 "/ldep/report_emb.json") (cat d12 "/ldep/orig_emb")) (not (on-file-exists (cat d12 "/ldep/app2")))) "embedded-LF GNU depfile rejects ASCII hardlink report & protects file")
+      (on-assert (and (fx= (nth 0 rbad) 1) (on-contains (nth 1 rbad) p-bad) (not (on-contains (nth 1 rbad) "xa_cli_on_snap"))) "manifest @opt-hot error reports original path, not snapshot temp path")
+      (print "[PASS] 12. Round-3 regressions (multi-import -g DWARF parity, fn `module`, --lib-dir entry, __air_top_init, leading-space/LF depfile, manifest path)")
+      t)))
+
+;; Build u13 Round-4/5/6 unit test driver body (closed schema, Graph A/B/C/D scalable DAG + deterministic visit counts).
+(def- r4-unit-body () -> str
+  (cat
+    "(def- mk-ga ((i i64) (n i64) os is)\n"
+    "  (if (fx>= i n) (cons os is)\n"
+    "    (let ((nm (cat \"a_\" (str i))))\n"
+    "      (mk-ga (fx+ i 1) n (cons (vec (fx+ i 1) nm nm 0) os)\n"
+    "        (if (fx> i 0) (cons (vec i (fx- i 1) (fx+ i 1) i \"dropped\") is) is)))))\n"
+    "(def- mk-gb-dag ((i i64) (n i64) os is)\n"
+    "  (if (fx>= i n) (cons (cons (vec (fx+ (fx* n 3) 1) (cat \"d_\" (str n)) (cat \"d_\" (str n)) 0) os) is)\n"
+    "    (let* ((d (fx+ (fx* i 3) 1)) (l (fx+ d 1)) (r (fx+ d 2)) (dn (fx+ d 3))\n"
+    "           (e0 (fx* i 2)) (e1 (fx+ e0 1)) (e2 (fx+ e0 2))\n"
+    "           (os1 (cons (vec r (cat \"r_\" (str i)) (cat \"r_\" (str i)) 0) (cons (vec l (cat \"l_\" (str i)) (cat \"l_\" (str i)) 0) (cons (vec d (cat \"d_\" (str i)) (cat \"d_\" (str i)) 0) os))))\n"
+    "           (is1 (cons (vec r e1 dn e2 \"dropped\") (cons (vec l e1 dn e2 \"dropped\") (cons (vec d e0 r e1 \"dropped\") (cons (vec d e0 l e1 \"dropped\") is))))))\n"
+    "      (mk-gb-dag (fx+ i 1) n os1 is1))))\n"
+    "(def- mk-gc-s1 ((i i64) (n i64) os is ts) -> (vec any)\n"
+    "  (if (fx>= i n) (vec os is ts) (let ((nm (cat \"mt_\" (str i)))) (mk-gc-s1 (fx+ i 1) n (cons (vec (fx+ i 10) nm nm 0) os) (cons (vec (fx+ i 10) 0 1 1 \"dropped\") is) (cons nm ts)))))\n"
+    "(def- mk-gc-s2 ((i i64) (n i64) os is fs) -> (vec any)\n"
+    "  (if (fx>= i n) (vec os is fs) (let ((nm (cat \"ms_\" (str i)))) (mk-gc-s2 (fx+ i 1) n (cons (vec (fx+ i 300) nm nm 0) os) (cons (vec 2 0 (fx+ i 300) 1 \"dropped\") is) (cons (vec (fx+ i 300) nm nm \"u\") fs)))))\n"
+    "(def- mk-gd-fan ((i i64) (n i64) os is ts) -> (vec any)\n"
+    "  (if (fx>= i n) (vec os is ts) (let ((nm (cat \"fan_\" (str i)))) (mk-gd-fan (fx+ i 1) n (cons (vec (fx+ i 10) nm nm 0) os) (cons (vec (fx+ i 10) 0 1 1 \"dropped\") is) (cons nm ts)))))\n"
+    "(def- mk-gd2-shards ((i i64) (n i64) os is ts) -> (vec any)\n"
+    "  (if (fx>= i n) (vec os is ts)\n"
+    "    (let* ((h (fx+ 10 (fx* i 3))) (a (fx+ h 1)) (b (fx+ h 2))\n"
+    "           (hn (cat \"hub_\" (str i))) (an (cat \"sa_\" (str i))) (bn (cat \"sb_\" (str i))))\n"
+    "      (mk-gd2-shards (fx+ i 1) n (cons (vec b bn bn 0) (cons (vec a an an 0) (cons (vec h hn hn 1) os)))\n"
+    "        (cons (vec h 1 1 2 \"dropped\") (cons (vec b 0 h 1 \"dropped\") (cons (vec a 0 h 1 \"dropped\") is)))\n"
+    "        (cons hn (cons bn (cons an ts)))))))\n"
+    "(def- mk-gc-ms-notes ((i i64) (n i64) (acc list)) -> list\n"
+    "  (if (fx>= i n) acc (let ((nm (cat \"ms_\" (str i)))) (mk-gc-ms-notes (fx+ i 1) n (cons (vec (fx+ i 300) nm nm \"pwf\" \"info\" \"no_writable_site_matched\" \"b0\" \"\") acc)))))\n"
+    "(def- mk-names ((pfx str) (i i64) (n i64) (acc xac-StrList)) -> xac-StrList\n"
+    "  (if (fx>= i n) acc (mk-names pfx (fx+ i 1) n (cons (cat pfx (str i)) acc))))\n"
+    "(def- sort-names ((xs xac-StrList)) -> xac-StrList\n"
+    "  (xac-on-merge-sort xs (lambda ((a str) (b str)) -> i64 (xac-on-str-cmp a b))))\n"
+    "(def- idx-into ((ts list) (acc map)) -> map\n"
+    "  (if (null ts) acc\n"
+    "    (let ((k (at (car ts) 0)))\n"
+    "      (if (has acc k) (error (cat \"duplicate target_status for \" k))\n"
+    "        (idx-into (cdr ts) (put acc k (at (car ts) 3)))))))\n"
+    "(def- idx-via ((ns list) (svec map) (acc map)) -> map\n"
+    "  (if (null ns) acc\n"
+    "    (let ((k (at (car ns) 1)))\n"
+    "      (if (has acc k) (error (cat \"duplicate note host for \" k))\n"
+    "        (idx-via (cdr ns) svec (put acc k (xac-on-ids-to-names (at (car ns) 3) svec nil)))))))\n"
+    "(def- chk-map-one ((m map) (k str) (want xac-StrList) (tag str)) -> bool\n"
+    "  (if (or (not (has m k)) (not (equal (get m k) want))) (error (cat tag \" endpoint mismatch for \" k)) t))\n"
+    "(def- chk-map-all ((m map) (nms xac-StrList) (want xac-StrList) (tag str)) -> bool\n"
+    "  (cond ((null nms) t) (t (progn (chk-map-one m (car nms) want tag) (chk-map-all m (cdr nms) want tag)))))\n"
+    "(def- chk-prod-edges ((rep vec) (cap i64) (tag str)) -> bool\n"
+    "  (let ((ec (at rep 14)))\n"
+    "    (if (or (fx<= ec 0) (fx> ec cap)) (error (cat tag \" production shard edges out of linear bound: \" (str ec) \"/\" (str cap))) t)))\n"
+    "(def- run-r4-unit () -> i64 (!io !fs !exec !try)\n"
+    "  (let* ((bad-rc \"M\\tO2\\tx86-64-linux\\tm4b\\nO\\t1\\tf\\tf\\t0\\nF\\t1\\tf\\tf\\tu\\nN\\t1\\tf\\tf\\tpwf\\tfallback\\tinvented_code\\tb0\\td\\nE\\t1\\t0\\t0\\t1\\t0\\t1\\t0\\t0\\t1\\n\")\n"
+    "         (bad-kd \"M\\tO2\\tx86-64-linux\\tm4b\\nO\\t1\\tf\\tf\\t0\\nF\\t1\\tf\\tf\\tu\\nN\\t1\\tf\\tf\\tpwf\\tfallback\\tno_writable_site_matched\\tb0\\td\\nE\\t1\\t0\\t0\\t1\\t0\\t1\\t0\\t0\\t1\\n\")\n"
+    "         (late-u (vec (list \"O2\" \"x86-64-linux\" \"m4b\") nil nil (list (vec 1 \"old\" \"old\" 1) (vec 2 \"old-host\" \"old-host\" 0) (vec 3 \"new\" \"new\" 0))\n"
+    "                      (list (vec 1 1 2 2 \"kept\")) (list (vec 1 \"old\" \"old\" \"u\") (vec 2 \"old-host\" \"old-host\" \"u\") (vec 3 \"new\" \"new\" \"u\")) (list (vec 1 3 3)) nil (list (vec 2 \"old-host\" \"old-host\" \"pwf\" \"fallback\" \"proof_killed\" \"b0\" \"op=call\"))))\n"
+    "         (ga0 (mk-ga 0 400 nil nil))\n"
+    "         (ga  (vec (list \"O2\" \"x86-64-linux\" \"m4b\") nil nil (car ga0) (cdr ga0) (list (vec 400 \"a_399\" \"a_399\" \"u\")) nil nil (list (vec 400 \"a_399\" \"a_399\" \"pwf\" \"fallback\" \"proof_killed\" \"b0\" \"op=call\"))))\n"
+    "         (gb0 (mk-gb-dag 0 100 (list (vec 999 \"unrel\" \"unrel\" 0)) nil))\n"
+    "         (gb  (vec (list \"O2\" \"x86-64-linux\" \"m4b\") nil nil (car gb0) (cdr gb0) (list (vec 301 \"d_100\" \"d_100\" \"u\") (vec 999 \"unrel\" \"unrel\" \"u\")) nil nil (list (vec 301 \"d_100\" \"d_100\" \"pwf\" \"fallback\" \"proof_killed\" \"b0\" \"op=call\"))))\n"
+    "         (s1 (mk-gc-s1 0 200 (list (vec 1 \"s_many\" \"s_many\" 0) (vec 2 \"t_one\" \"t_one\" 0) (vec 3 \"c1\" \"c1\" 1) (vec 4 \"c2\" \"c2\" 1)) nil (list \"t_one\" \"c2\")))\n"
+    "         (s2 (mk-gc-s2 0 200 (at s1 0) (at s1 1) (list (vec 1 \"s_many\" \"s_many\" \"u\") (vec 3 \"c1\" \"c1\" \"u\") (vec 4 \"c2\" \"c2\" \"u\"))))\n"
+    "         (gc-ns (mk-gc-ms-notes 0 200 (list (vec 3 \"c1\" \"c1\" \"pwf\" \"fallback\" \"proof_killed\" \"b0\" \"op=call\") (vec 1 \"s_many\" \"s_many\" \"pwf\" \"fallback\" \"proof_killed\" \"b0\" \"op=call\"))))\n"
+    "         (gc (vec (list \"O2\" \"x86-64-linux\" \"m4b\") nil nil (at s2 0) (at s2 1) (at s2 2) (list (vec 3 4 1) (vec 4 3 1)) nil gc-ns))\n"
+    "         (df (mk-gd-fan 0 300 (list (vec 1 \"sink\" \"sink\" 0) (vec 2 \"h0\" \"h0\" 0) (vec 3 \"a0\" \"a0\" 0)) (list (vec 3 0 2 1 \"dropped\") (vec 2 1 1 2 \"kept\")) (list \"a0\")))\n"
+    "         (gd (vec (list \"O2\" \"x86-64-linux\" \"m4b\") nil nil (at df 0) (at df 1) (list (vec 1 \"sink\" \"sink\" \"u\") (vec 2 \"h0\" \"h0\" \"u\")) nil nil (list (vec 2 \"h0\" \"h0\" \"pwf\" \"fallback\" \"proof_killed\" \"b0\" \"op=call\") (vec 1 \"sink\" \"sink\" \"pwf\" \"fallback\" \"proof_killed\" \"b0\" \"op=call\"))))\n"
+    "         (d2 (mk-gd2-shards 0 300 (list (vec 1 \"sink\" \"sink\" 0)) nil nil))\n"
+    "         (gd2 (vec (list \"O2\" \"x86-64-linux\" \"m4b\") nil nil (at d2 0) (at d2 1) (list (vec 1 \"sink\" \"sink\" \"u\")) nil nil (list (vec 1 \"sink\" \"sink\" \"pwf\" \"fallback\" \"proof_killed\" \"b0\" \"op=call\"))))\n"
+    "         (elu (xac-on-eval-report late-u (put (put (put (map) \"opt-notes\" t) \"fail-on-opt-fallback\" t) \"opt-notes-fn-rev\" (list \"new\")) nil (map)))\n"
+    "         (ea  (xac-on-eval-report ga (put (put (map) \"opt-notes\" t) \"opt-notes-fn-rev\" (list \"a_0\" \"a_199\" \"a_398\")) nil (map)))\n"
+    "         (eb1 (xac-on-eval-report gb (put (put (map) \"opt-notes\" t) \"opt-notes-fn-rev\" (list \"d_0\" \"l_0\" \"r_0\" \"l_99\" \"r_99\" \"d_99\")) nil (map)))\n"
+    "         (eb2 (xac-on-eval-report gb (put (put (map) \"opt-notes\" t) \"opt-notes-fn-rev\" (list \"unrel\")) nil (map)))\n"
+    "         (ec  (xac-on-eval-report gc (put (put (map) \"opt-notes\" t) \"opt-notes-fn-rev\" (at s1 2)) nil (map)))\n"
+    "         (ed  (xac-on-eval-report gd (put (put (map) \"opt-notes\" t) \"opt-notes-fn-rev\" (at df 2)) nil (map)))\n"
+    "         (ed2 (xac-on-eval-report gd2 (put (put (map) \"opt-notes\" t) \"opt-notes-fn-rev\" (at d2 2)) nil (map)))\n"
+    "         (mts (sort-names (mk-names \"mt_\" 0 200 nil))) (mss (sort-names (mk-names \"ms_\" 0 200 nil)))\n"
+    "         (fns (sort-names (mk-names \"fan_\" 0 300 nil))) (d2ts (sort-names (at d2 2)))\n"
+    "         (ia (idx-into (at (cdr ea) 5) (map))) (va (idx-via (at (cdr ea) 12) (at (cdr ea) 3) (map)))\n"
+    "         (ib1 (idx-into (at (cdr eb1) 5) (map))) (vb1 (idx-via (at (cdr eb1) 12) (at (cdr eb1) 3) (map)))\n"
+    "         (ib2 (idx-into (at (cdr eb2) 5) (map)))\n"
+    "         (ic (idx-into (at (cdr ec) 5) (map))) (vc (idx-via (at (cdr ec) 12) (at (cdr ec) 3) (map)))\n"
+    "         (id1 (idx-into (at (cdr ed) 5) (map))) (vd1 (idx-via (at (cdr ed) 12) (at (cdr ed) 3) (map)))\n"
+    "         (id2 (idx-into (at (cdr ed2) 5) (map))) (vd2 (idx-via (at (cdr ed2) 12) (at (cdr ed2) 3) (map))))\n"
+    "    (if (car (xac-on-parse-frame bad-rc \"O2\" \"x86-64-linux\" \"m4b\")) (error \"unknown reason accepted\") nil)\n"
+    "    (if (car (xac-on-parse-frame bad-kd \"O2\" \"x86-64-linux\" \"m4b\")) (error \"wrong-kind info reason accepted\") nil)\n"
+    "    (if (not (xac-on-line-pfx-p \"diag @(#)PROGRAM:ld  PROJECT:ld64-no\\n@(#)PROGRAM:ld  PROJECT:ld64-100\\n\" \"@(#)PROGRAM:ld  PROJECT:ld64-\")) (error \"later anchored Apple line rejected\") nil)\n"
+    "    (if (or (null (car elu)) (not (fx= (at (cdr elu) 10) 0))) (error \"late U walked backward\") nil)\n"
+    "    (if (or (null (car ea)) (not (fx= (at (cdr ea) 10) 1)) (not (fx= (map-len ia) 3)) (not (fx= (map-len va) 1))) (error \"Graph A failed\") nil)\n"
+    "    (chk-prod-edges (cdr ea) 40 \"Graph A\")\n"
+    "    (chk-map-all ia (list \"a_0\" \"a_199\" \"a_398\") (list \"a_399\") \"Graph A into\")\n"
+    "    (chk-map-one va \"a_399\" (list \"a_0\" \"a_199\" \"a_398\") \"Graph A via_inlined\")\n"
+    "    (if (or (null (car eb1)) (not (fx= (at (cdr eb1) 10) 1)) (not (fx= (map-len ib1) 6)) (not (fx= (map-len vb1) 1))) (error \"Graph B failed\") nil)\n"
+    "    (chk-prod-edges (cdr eb1) 1200 \"Graph B 2^100 DAG\")\n"
+    "    (chk-map-all ib1 (list \"d_0\" \"d_99\" \"l_0\" \"l_99\" \"r_0\" \"r_99\") (list \"d_100\") \"Graph B into\")\n"
+    "    (chk-map-one vb1 \"d_100\" (list \"d_0\" \"d_99\" \"l_0\" \"l_99\" \"r_0\" \"r_99\") \"Graph B via_inlined\")\n"
+    "    (if (or (null (car eb2)) (not (fx= (at (cdr eb2) 10) 0)) (not (fx= (map-len ib2) 1))) (error \"Graph B unrel heated d_100\") nil)\n"
+    "    (chk-map-one ib2 \"unrel\" nil \"Graph B unrel into\")\n"
+    "    (if (or (null (car ec)) (not (fx= (at (cdr ec) 10) 2)) (not (fx= (map-len ic) 202)) (not (fx= (map-len vc) 202))) (error \"Graph C failed\") nil)\n"
+    "    (chk-prod-edges (cdr ec) 1200 \"Graph C\")\n"
+    "    (chk-map-all ic mts (list \"s_many\") \"Graph C mt into\")\n"
+    "    (chk-map-all vc mss (list \"t_one\") \"Graph C ms via_inlined\")\n"
+    "    (chk-map-one ic \"t_one\" mss \"Graph C t_one into\")\n"
+    "    (chk-map-one ic \"c2\" nil \"Graph C c2 into\")\n"
+    "    (chk-map-one vc \"s_many\" mts \"Graph C s_many via_inlined\")\n"
+    "    (chk-map-one vc \"c1\" nil \"Graph C c1 via_inlined\")\n"
+    "    (if (or (null (car ed)) (not (fx= (at (cdr ed) 10) 2)) (not (fx= (map-len id1) 301)) (not (fx= (map-len vd1) 2))) (error \"Graph D1 failed\") nil)\n"
+    "    (chk-prod-edges (cdr ed) 2000 \"Graph D1\")\n"
+    "    (chk-map-all id1 fns (list \"sink\") \"Graph D1 fan into\")\n"
+    "    (chk-map-one id1 \"a0\" (list \"h0\" \"sink\") \"Graph D1 a0 into\")\n"
+    "    (chk-map-one vd1 \"h0\" (list \"a0\") \"Graph D1 h0 via_inlined\")\n"
+    "    (chk-map-one vd1 \"sink\" (cons \"a0\" fns) \"Graph D1 sink via_inlined\")\n"
+    "    (if (or (null (car ed2)) (not (fx= (at (cdr ed2) 10) 1)) (not (fx= (map-len id2) 900)) (not (fx= (map-len vd2) 1))) (error \"Graph D2 shared-sink shards failed\") nil)\n"
+    "    (chk-prod-edges (cdr ed2) 2000 \"Graph D2 300-shard shared-sink\")\n"
+    "    (chk-map-all id2 d2ts (list \"sink\") \"Graph D2 into\")\n"
+    "    (chk-map-one vd2 \"sink\" d2ts \"Graph D2 sink via_inlined\")\n"
+    "    0))\n"
+    "(def xa-cli-main () -> i64 (!io !fs !exec !try) (run-r4-unit))\n"))
+
+;; 13. Round-4/5/6 regressions, Graph A/B/C/D scalable deterministic BFS visits, R6-M1/M2, live LICM reg_pressure_cap & E2E isolation!
+(def- test-round4-barrier-and-graph ((td str)) -> bool (!io !fs !exec !try)
+  (let* ((d13 (cat td "/r4"))
+         (u13 (cat d13 "/u13.aln"))
+         (u-body (r4-unit-body)))
+    (on-sh (cat "mkdir -p '" d13 "/h1/lib' '" d13 "/h1/dep' '" d13 "/h2' '" d13 "/prov' '" d13 "/r5' && "
+                "printf 'int q(void){return 42;}\\n' > '" d13 "/h1/q.c' && printf 'extern int q(void); int cq(void){return q();}\\n' > '" d13 "/h1/c.c' && "
+                "printf 'int dc(void){return 1;}\\n' > '" d13 "/h1/d.c' && "
+                "cc -c '" d13 "/h1/q.c' -o \"$(printf '%s/h1/dep/before\\nafter.o' '" d13 "')\" && cc -c '" d13 "/h1/c.c' -o '" d13 "/h1/c.o' && cc -c '" d13 "/h1/d.c' -o '" d13 "/h1/dep/before' && "
+                "cp \"$(printf '%s/h1/dep/before\\nafter.o' '" d13 "')\" '" d13 "/h1/orig' && "
+                "(cd '" d13 "/h1' && ar rcT lib/libth.a \"$(printf 'dep/before\\nafter.o')\") && "
+                "ln \"$(printf '%s/h1/dep/before\\nafter.o' '" d13 "')\" '" d13 "/h1/report.json' && "
+                "printf '(def main () -> i64 !io (progn (print \"original\") 0))\\n' > \"$(printf '%s/h2/a\\rb.aln' '" d13 "')\" && "
+                "printf '(def main () -> i64 !io (progn (print \"decoy\") 0))\\n' > '" d13 "/h2/a' && printf '(def x () -> i64 9)\\n' > '" d13 "/h2/b.aln' && "
+                "printf '%s/h2/a\\rb.aln\\n' '" d13 "' > '" d13 "/h2/man.txt' && "
+                "printf '#!/bin/sh\\nprintf \"fixture compiler blew up\\\\n\" >&2\\nexit 2\\n' > '" d13 "/r5/fc' && chmod +x '" d13 "/r5/fc' && "
+                "printf '(def main () -> i64 9)\\n' > '" d13 "/r5/#mem.aln' && printf '%s/r5/#mem.aln\\n' '" d13 "' > '" d13 "/r5/lit.man' && "
+                "printf '(def main () misspelled)\\n' > '" d13 "/r5/diag-race.aln' && "
+                "printf '#!/bin/sh\\nprintf \"(def main () misspelled) ;; replacement never compiled\\\\n\" > \"%s/r5/diag-race.aln.new\"\\nmv \"%s/r5/diag-race.aln.new\" \"%s/r5/diag-race.aln\"\\nexec ./build/alien-compiler \"$@\"\\n' '" d13 "' '" d13 "' '" d13 "' > '" d13 "/r5/diag-wrap' && chmod +x '" d13 "/r5/diag-wrap'"))
+    (write-file (cat d13 "/h1/lib/libwrap.so") (cat "INPUT(\"" d13 "/h1/c.o\" \"" d13 "/h1/lib/libth.a\")\n"))
+    (write-file (cat d13 "/h1/ok.aln") "(def main () -> i64 42)\n")
+    (write-file (cat d13 "/h1/gate.aln") "(def- se ((x i64)) -> i64 !io (progn (print (str x)) x))\n;; @opt-hot\n(def hk ((v !i64-vec) (n i64)) -> !i64-vec !io (let* (((v1 !i64-vec) (i64-vec-set v 0 11)) (_ (se n))) (i64-vec-set v1 1 22)))\n(def main () -> i64 !io (i64-vec-ref (hk (i64-vec-make 4 0) 7) 1))\n")
+    (write-file (cat d13 "/r5/slp_hot.aln")
+      (cat ";; @opt-hot\n"
+           "(def slp-hot ((s f64-vec) (v !f64-vec) (v2 !f64-vec) (i i64) (n i64) (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64) (f5 f64) (f6 f64) (f7 f64) (f8 f64) (f9 f64) (f10 f64) (f11 f64) (f12 f64) (f13 f64) (f14 f64) (f15 f64)) -> f64\n"
+           "  (if (fx<= (fx+ i 2) n)\n"
+           "    (let* ((x0 (f64-vec-ref s i)) (x1 (f64-vec-ref s (fx+ i 1)))\n"
+           "           (a0 (f64+ (f64* (f64+ (f64* (f64+ (f64* (f64+ (f64* (f64+ (f64* (f64+ (f64* (f64+ (f64* (f64+ (f64* x0 f0) f1) f2) f3) f4) f5) f6) f7) f8) f9) f10) f11) f12) f13) f14) f15))\n"
+           "           (a1 (f64+ (f64* (f64+ (f64* (f64+ (f64* (f64+ (f64* (f64+ (f64* (f64+ (f64* (f64+ (f64* (f64+ (f64* x1 f0) f1) f2) f3) f4) f5) f6) f7) f8) f9) f10) f11) f12) f13) f14) f15))\n"
+           "           ((v1 !f64-vec) (f64-vec-set v i a0)) ((nv !f64-vec) (f64-vec-set v1 (fx+ i 1) a1))\n"
+           "           ((v21 !f64-vec) (f64-vec-set v2 i a0)) ((nv2 !f64-vec) (f64-vec-set v21 (fx+ i 1) a1)))\n"
+           "      (slp-hot s nv nv2 (fx+ i 2) n f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15))\n"
+           "    (if (fx< i n) (let* ((x (f64-vec-ref s i)) ((nv !f64-vec) (f64-vec-set v i x)) ((nv2 !f64-vec) (f64-vec-set v2 i x))) (slp-hot s nv nv2 (fx+ i 1) n f0 f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12 f13 f14 f15))\n"
+           "      (f64+ (f64-vec-ref v 0) (f64-vec-ref v2 0)))))\n"
+           "(def main () -> i64 (let* ((s (f64-vec-make 64 1.0)) (p (f64-vec-make 16 1.5)))\n"
+           "  (f64->int (slp-hot s (f64-vec-make 64 0.0) (f64-vec-make 64 0.0) 0 64 (f64-vec-ref p 0) (f64-vec-ref p 1) (f64-vec-ref p 2) (f64-vec-ref p 3) (f64-vec-ref p 4) (f64-vec-ref p 5) (f64-vec-ref p 6) (f64-vec-ref p 7) (f64-vec-ref p 8) (f64-vec-ref p 9) (f64-vec-ref p 10) (f64-vec-ref p 11) (f64-vec-ref p 12) (f64-vec-ref p 13) (f64-vec-ref p 14) (f64-vec-ref p 15)))))\n"))
+    (write-file (cat d13 "/prov/iso.aln")
+      (cat "(def- se ((x i64)) -> i64 !io (progn (print (str x)) x))\n"
+           "(def- h ((x i64)) -> i64 (fx+ x 3))\n"
+           "(def caller-a ((x i64)) -> i64 (fx* (h x) 2))\n"
+           "(def caller-x ((v !i64-vec) (n i64)) -> !i64-vec !io (let* (((v1 !i64-vec) (i64-vec-set v 0 (h n))) (_ (se n))) (i64-vec-set v1 1 22)))\n"
+           "(def- pstep ((v !i64-vec) (i i64)) -> !i64-vec (i64-vec-set v i (fx+ i 1)))\n"
+           "(def pdriver ((v !i64-vec)) -> !i64-vec (pstep (pstep v 0) 1))\n"
+           "(def main () -> i64 0)\n"))
+    (let* ((cli-drv (read-file "tools/xa_cli.aln")) (mi (string-find cli-drv "(def xa-cli-main" 0))
+           (drv-pre (if (fx> mi 0) (sub cli-drv 0 mi) cli-drv)))
+      (write-file u13 (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_freestanding.aln") "\n"
+                           (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_opt_notes.aln") "\n"
+                           (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n"
+                           (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"
+                           (read-file "tools/alien_cli/xa_cli_verify.aln") "\n" drv-pre "\n" u-body)))
+    (let* ((ru  (on-exec (list "./build/alien-run" u13)))
+           (r1a (on-exec (list "./build/alien" "--file" (cat d13 "/h1/ok.aln") "-O2" "--link-dir" (cat d13 "/h1/lib") "--link-lib" "wrap" "--link-exe" (cat d13 "/h1/app1") "--opt-notes-out" (cat d13 "/h1/report.json") "--json")))
+           (r1b (on-exec (list "./build/alien" "--file" (cat d13 "/h1/gate.aln") "-O2" "--link-dir" (cat d13 "/h1/lib") "--link-lib" "wrap" "--link-exe" (cat d13 "/h1/app2") "--fail-on-opt-fallback" "--opt-notes-pass" "pwf" "--opt-notes-out" (cat d13 "/h1/report.json") "--json")))
+           (r2a (on-exec (list "./build/alien" "--aln-manifest" (cat d13 "/h2/man.txt") "-O2" "--bin" (cat d13 "/h2/off"))))
+           (r2b (on-exec (list "./build/alien" "--aln-manifest" (cat d13 "/h2/man.txt") "-O2" "--bin" (cat d13 "/h2/on") "--opt-notes-out" (cat d13 "/h2/rep.txt"))))
+           (rck (on-exec (list "./build/alien" "--aln-manifest" (cat d13 "/h2/man.txt") "-O2" "--check-only" "--opt-notes" "--json")))
+           (rfc1 (on-exec (list "./build/alien" "--compiler" (cat d13 "/r5/fc") "--file" (cat d13 "/h1/ok.aln") "-O2" "--bin" (cat d13 "/r5/b1") "--fail-on-opt-fallback" "--json")))
+           (rfc2 (on-exec (list "./build/alien" "--compiler" (cat d13 "/r5/fc") "--file" (cat d13 "/h1/ok.aln") "-O2" "--out-obj" (cat d13 "/r5/o1.o") "--fail-on-opt-fallback" "--json")))
+           (rlaw (on-exec (list "./build/alien" "--file" (cat d13 "/h1/ok.aln") "-O2" "--bin" (cat d13 "/r5/l1") "--opt-laws" (cat d13 "/r5/no_such.aln") "--opt-notes" "--json")))
+           (rmb  (on-exec (list "./build/alien" "--aln-manifest" (cat d13 "/r5/lit.man") "--opt" "--opt-laws" (cat d13 "/r5/no_such.aln") "-O2" "--bin" (cat d13 "/r5/ml1") "--opt-notes" "--json")))
+           (rmo  (on-exec (list "./build/alien" "--aln-manifest" (cat d13 "/r5/lit.man") "--opt" "--opt-laws" (cat d13 "/r5/no_such.aln") "-O2" "--out-obj" (cat d13 "/r5/ml1.o") "--opt-notes" "--json")))
+           (rmc  (on-exec (list "./build/alien" "--aln-manifest" (cat d13 "/r5/lit.man") "--opt" "--opt-laws" (cat d13 "/r5/no_such.aln") "-O2" "--check-only" "--opt-notes" "--json")))
+           (rfno (on-exec (list "./build/alien" "--file" (cat d13 "/h1/ok.aln") "--opt" "--opt-laws" (cat d13 "/r5/no_such.aln") "-O2" "--check-only" "--opt-notes" "--json")))
+           (remp (on-exec (list "./build/alien" "--file" (cat d13 "/h1/ok.aln") "-O2" "--run" "main" "--json" "--opt-notes-out" "")))
+           (rlic (on-exec (list "./build/alien" "--file" "examples/crypto_ct_verified.aln" "-O2" "--check-only" "--opt-notes-pass" "licm" "--json")))
+           (rlg2 (on-exec (list "./build/alien" "--file" "examples/crypto_ct_verified.aln" "-O2" "--check-only" "--opt-notes-pass" "licm" "--opt-notes-fn" "select-loop" "--fail-on-opt-fallback" "--json")))
+           (rslp (on-exec (list "./build/alien" "--file" (cat d13 "/r5/slp_hot.aln") "-O2" "--bin" (cat d13 "/r5/slp_hot.bin") "--fail-on-opt-fallback" "--json")))
+           (has-st (fx= (nth 0 (on-sh "command -v strace >/dev/null 2>&1")) 0))
+           (rtr  (if has-st
+                   (on-sh (cat "strace -qq -f -e trace=open,openat -o '" d13 "/r5/t1' ./build/alien --file '" d13 "/h1/ok.aln' -O2 --bin '" d13 "/r5/s1' --opt-notes --json >/dev/null && "
+                               "strace -qq -f -e trace=open,openat -o '" d13 "/r5/t2' ./build/alien --aln-manifest '" d13 "/r5/lit.man' -O2 --out-obj '" d13 "/r5/lit.o' --opt-notes-out '" d13 "/r5/lit.rep' --json >/dev/null && "
+                               "strace -qq -f -e trace=open,openat -o '" d13 "/r5/t3' ./build/alien --compiler '" d13 "/r5/diag-wrap' --file '" d13 "/r5/diag-race.aln' -O2 --bin '" d13 "/r5/never.bin' --opt-notes > '" d13 "/r5/d.out' 2> '" d13 "/r5/d.err'; "
+                               "drc=$?; printf '%s:%s:%s:%s:%s' \"$(grep -c '" d13 "/h1/ok.aln' '" d13 "/r5/t1')\" \"$(grep -c '" d13 "/r5/lit.man' '" d13 "/r5/t2')\" \"$(grep -c '#mem.aln' '" d13 "/r5/t2')\" \"$drc\" \"$(grep -c '" d13 "/r5/diag-race.aln\"' '" d13 "/r5/t3')\""))
+                   (let ((r (on-exec (list "./build/alien" "--compiler" (cat d13 "/r5/diag-wrap") "--file" (cat d13 "/r5/diag-race.aln") "-O2" "--bin" (cat d13 "/r5/never.bin") "--opt-notes"))))
+                     (write-file (cat d13 "/r5/d.err") (nth 2 r))
+                     (list 0 (cat "SKIP:" (str (nth 0 r))) ""))))
+           (derr (read-file (cat d13 "/r5/d.err")))
+           (iso1 (on-exec (list "./build/alien" "--file" (cat d13 "/prov/iso.aln") "--no-shake" "-O2" "--check-only" "--fail-on-opt-fallback" "--opt-notes-pass" "pwf" "--opt-notes-fn" "caller-a" "--json")))
+           (iso2 (on-exec (list "./build/alien" "--file" (cat d13 "/prov/iso.aln") "--no-shake" "-O2" "--check-only" "--fail-on-opt-fallback" "--opt-notes-pass" "pwf" "--opt-notes-fn" "h" "--json")))
+           (iso3 (on-exec (list "./build/alien" "--file" (cat d13 "/prov/iso.aln") "--no-shake" "-O2" "--check-only" "--fail-on-opt-fallback" "--opt-notes-pass" "pwf" "--opt-notes-fn" "pstep" "--json")))
+           (rraw (on-exec (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" (cat d13 "/h1/ok.aln") "--out-elf" (cat d13 "/h1/rawbin") "--" "--opt-notes-raw" (cat d13 "/h1/raw.txt")))))
+      (on-assert (fx= (nth 0 ru) 0) (cat "Round-4/5/6 CLI & Graph A/B/C/D unit tests failed: " (nth 2 ru)))
+      (on-assert (and (fx= (nth 0 r1a) 1) (on-cmp (cat d13 "/h1/report.json") (cat d13 "/h1/orig")) (not (on-file-exists (cat d13 "/h1/app1")))) "R4-H1 thin-ar LF hardlink rejected exit 1 on normal build")
+      (on-assert (and (fx= (nth 0 r1b) 1) (on-cmp (cat d13 "/h1/report.json") (cat d13 "/h1/orig")) (not (on-file-exists (cat d13 "/h1/app2")))) "R4-H1 thin-ar LF hardlink rejected exit 1 even on gate-trip build")
+      (on-assert (and (fx= (nth 0 r2a) 0) (fx= (nth 0 r2b) 0) (on-cmp (cat d13 "/h2/off") (cat d13 "/h2/on"))) "R4-H2 embedded-CR manifest notes-on == notes-off 0-byte parity")
+      (on-assert (and (fx= (nth 0 rck) 0) (on-contains (nth 1 rck) (cat d13 "/h2/man.txt")) (not (on-contains (nth 1 rck) "xa_cli_on_snap"))) "Opus L1 manifest --check-only reports orig-manifest")
+      (on-assert (and (fx= (nth 0 rfc1) 1) (fx= (nth 0 rfc2) 1) (on-contains (nth 1 rfc1) "\"rc\":1")) "R5-H2 ordinary --compiler exit 2 maps to rc=1 on --bin & --out-obj")
+      (on-assert (fx= (nth 0 rlaw) 0) "R5-M1 --opt-laws ignored without --opt in notes mode")
+      (on-assert (and (fx= (nth 0 rmb) 0) (fx= (nth 0 rmo) 0) (fx= (nth 0 rmc) 0) (fx= (nth 0 rfno) 1)) "R6-M2 --aln-manifest ignores unused --opt-laws across --bin/--out-obj/--check-only while --file --opt rejects missing laws")
+      (on-assert (and (fx= (nth 0 remp) 1) (on-contains (nth 1 remp) "missing value for --opt-notes-out")) "R5-M2 separated empty --opt-notes-out rejected rc=1")
+      (on-assert (and (fx= (nth 0 rlic) 0) (on-contains (nth 1 rlic) "\"function\":\"select-loop\"") (on-contains (nth 1 rlic) "\"reason_code\":\"reg_pressure_cap\"") (on-contains (nth 1 rlic) "\"detail\":\"dropped=") (on-contains (nth 1 rlic) "\"kind\":\"fallback\"") (fx= (nth 0 rlg2) 2)) "Opus L1 + R7-L1 live LICM reg_pressure_cap (with dropped=<n>) on examples/crypto_ct_verified.aln -> exit 2")
+      (on-assert (and (fx= (nth 0 rslp) 2) (on-contains (nth 1 rslp) "\"pass\":\"loop_slp\"") (on-contains (nth 1 rslp) "\"reason_code\":\"reg_pressure_exceeded\"") (on-contains (nth 1 rslp) "\"detail\":\"mode=multi,fell_back=scalar_trace\"") (on-contains (nth 1 rslp) "\"target_bailout_count\":1")) "R7-M1 live E2E hot SLP reg_pressure_exceeded (scalar_trace fallback) -> exit 2")
+      (if has-st
+        (on-assert (equal (nth 1 rtr) "1:1:1:1:1") (cat "R5-H1 + R6-M1 single-open invariant failed (direct:litman:litmem:drc:diag_opens=" (nth 1 rtr) ")"))
+        (progn (print "[SKIP] single-open strace checks: strace not found on PATH")
+               (on-assert (equal (nth 1 rtr) "SKIP:1") "R6-M1 diagnostic failure exit code != 1")))
+      (on-assert (and (on-contains derr "diag-race.aln:1:14") (on-contains derr "(def main () misspelled)") (not (on-contains derr "replacement never compiled"))) "R6-M1 text error snippet uses captured snapshot bytes & original path without quoting replacement")
+      (on-assert (and (fx= (nth 0 iso1) 0) (on-contains (nth 1 iso1) "\"target_bailout_count\":0")) "Design §6 E2E isolation: caller-a does NOT heat caller-x")
+      (on-assert (and (fx= (nth 0 iso2) 2) (on-contains (nth 1 iso2) "\"caller-x\"") (on-contains (nth 1 iso2) "\"target_bailout_count\":1")) "Design §6 E2E reachability: helper h heats caller-x -> exit 2")
+      (on-assert (and (fx= (nth 0 iso3) 0) (on-contains (nth 1 iso3) "\"pdriver\"") (on-contains (nth 1 iso3) "\"target_bailout_count\":0")) "Design §6 E2E isolation: pstep reaches pdriver & does NOT heat caller-x")
+      (on-assert (and (fx= (nth 0 rraw) 0) (on-contains (read-file (cat d13 "/h1/raw.txt")) "D\tmain\n")) "R4-M3 raw wire frame includes surviving post-shake D main")
+      (print "[PASS] 13. Round-4/5/6/7 regressions (thin-ar LF, CR manifest, single-open 1:1:1:1:1, R6-M1/M2, live LICM+SLP pressure exit-2, prod-counted Graph A/B/C/D1/D2 & exact endpoints)")
+      t)))
+
+;; Emit helper code for R7-M1 real SLP multi-group pressure, terminal loop_vec post_ssa_verify_rejected, and BW ssa_dom_recheck_failed + same-window recovery fixtures.
+(def- l1t-decision-helpers () -> str
+  (cat
+    "(def- xa-l1t-has-ev-det (evs ps kd cd det) (cond ((null evs) nil) ((and (eq (vec-ref (car evs) 0) 'N) (equal (vec-ref (car evs) 2) ps) (equal (vec-ref (car evs) 3) kd) (equal (vec-ref (car evs) 4) cd) (equal (vec-ref (car evs) 6) det)) t) (t (xa-l1t-has-ev-det (cdr evs) ps kd cd det))))\n"
+    "(def- xa-l1t-has-pass (evs ps) (cond ((null evs) nil) ((and (eq (vec-ref (car evs) 0) 'N) (equal (vec-ref (car evs) 2) ps)) t) (t (xa-l1t-has-pass (cdr evs) ps))))\n"
+    "(def- xa-l1t-mk-slp-multi () (let ((fps (xa-l1t-mk-fps 0 16 nil)))\n"
+    "  (cat \"(air-module m_slp_pm (attrs privileged)\\n  (func lv_press_multi ((d val ((kind f64-vec))) (d2 val ((kind f64-vec))) (s val ((kind f64-vec))) (j i64) (n i64)\" fps \") -> (val)\\n\"\n"
+    "       \"    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\\n\"\n"
+    "       \"    (block entry ((d val ((kind f64-vec))) (d2 val ((kind f64-vec))) (s val ((kind f64-vec))) (j i64) (n i64)\" fps \") (jump (hdr (i 0) d d2)))\\n\"\n"
+    "       \"    (block hdr ((i i64) (dv val ((kind f64-vec))) (dv2 val ((kind f64-vec)))) (attrs loop-header) (= (i2 i64) (l.add i (i 2))) (= (c b1) (l.le i2 n)) (br c mw rem))\\n\"\n"
+    "       \"    (block mw () (= (db i64) (l.val.bits dv)) (= (dp i64) (l.sub db (i 5))) (= (w i64) (call.rt (sym rt_w1d_vec_writable) dp)) (= (wc b1) (l.ne w (i 0))) (br wc mw2 oob))\\n\"\n"
+    "       \"    (block mw2 () (= (db2 i64) (l.val.bits dv2)) (= (dp2 i64) (l.sub db2 (i 5))) (= (w2 i64) (call.rt (sym rt_w1d_vec_writable) dp2)) (= (wc2 b1) (l.ne w2 (i 0))) (br wc2 mb oob))\\n\"\n"
+    "       \"    (block mb () (= (sl i64) (l.load (type i64) s (i 3))) (= (dl i64) (l.load (type i64) dv (i 3))) (= (dl2 i64) (l.load (type i64) dv2 (i 3))) (= (i1 i64) (l.add i (i 1))) (= (s0 i64) (l.add i (i 0))) (= (s1 i64) (l.add i (i 1))) (= (k0 b1) (l.ult s0 sl)) (br k0 m1 oob))\\n\"\n"
+    "       \"    (block m1 () (= (k1 b1) (l.ult s1 sl)) (br k1 m2 oob)) (block m2 () (= (k2 b1) (l.ult i dl)) (br k2 m3 oob)) (block m3 () (= (k3 b1) (l.ult i1 dl)) (br k3 m3b oob))\\n\"\n"
+    "       \"    (block m3b () (= (k4 b1) (l.ult i dl2)) (br k4 m3c oob)) (block m3c () (= (k5 b1) (l.ult i1 dl2)) (br k5 m4 oob))\\n\"\n"
+    "       \"    (block m4 () (= (x0 f64) (l.loadx (type f64) s s0 (i 8) (i 11))) (= (x1 f64) (l.loadx (type f64) s s1 (i 8) (i 11)))\\n\"\n"
+    "       (xa-l1t-mk-fch 0 0 16 \"x0\" nil) (xa-l1t-mk-fch 1 0 16 \"x1\" nil)\n"
+    "       \"      (l.storex (type f64) dv i (i 8) (i 11) t0_15) (l.storex (type f64) dv i1 (i 8) (i 11) t1_15) (l.storex (type f64) dv2 i (i 8) (i 11) t0_15) (l.storex (type f64) dv2 i1 (i 8) (i 11) t1_15) (jump (hdr i2 dv dv2)))\\n\"\n"
+    "       \"    (block rem () (= (rc b1) (l.lt i n)) (br rc r1 done)) (block r1 () (= (rl i64) (l.load (type i64) s (i 3))) (= (rk b1) (l.ult i rl)) (br rk r2 oob))\\n\"\n"
+    "       \"    (block r2 () (= (y f64) (l.loadx (type f64) s i (i 8) (i 11))) (= (rd i64) (l.load (type i64) dv (i 3))) (= (rk2 b1) (l.ult i rd)) (br rk2 r3 oob))\\n\"\n"
+    "       \"    (block r3 () (l.storex (type f64) dv i (i 8) (i 11) y) (= (rd2 i64) (l.load (type i64) dv2 (i 3))) (= (rk3 b1) (l.ult i rd2)) (br rk3 r4 oob))\\n\"\n"
+    "       \"    (block r4 () (l.storex (type f64) dv2 i (i 8) (i 11) y) (= (i3 i64) (l.add i (i 1))) (jump (hdr i3 dv dv2)))\\n\"\n"
+    "       \"    (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret dv))))\\n\")))\n"
+    "(def- xa-l1t-mk-ssa-rej () (cat \"(air-module m_ssa_rej (attrs privileged)\\n  (func lv_ssa_rej ((d val ((kind f64-vec))) (s val ((kind f64-vec))) (j i64) (n i64)) -> (val)\\n\"\n"
+    "  \"    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\\n\"\n"
+    "  \"    (block entry ((d val ((kind f64-vec))) (s val ((kind f64-vec))) (j i64) (n i64)) (jump (hdr (i 0) d)))\\n\"\n"
+    "  \"    (block hdr ((i i64) (dv val ((kind f64-vec)))) (attrs loop-header) (= (i2 i64) (l.add i (i 2))) (= (c b1) (l.le i2 n)) (br c mw rem))\\n\"\n"
+    "  \"    (block mw () (= (db i64) (l.val.bits dv)) (= (dp i64) (l.sub db (i 5))) (= (w i64) (call.rt (sym rt_w1d_vec_writable) dp)) (= (wc b1) (l.ne w (i 0))) (br wc mb oob))\\n\"\n"
+    "  \"    (block mb () (= (fc f64) (l.bitcast (type f64) (i 0))) (= (z0 i64) (l.bitcast (type i64) fc)) (= (sl i64) (l.load (type i64) s (i 3))) (= (dl i64) (l.load (type i64) dv (i 3))) (= (i1 i64) (l.add i (i 1))) (= (s0 i64) (l.add i z0)) (= (s1 i64) (l.add s0 (i 1))) (= (k0 b1) (l.ult s0 sl)) (br k0 m1 oob))\\n\"\n"
+    "  \"    (block m1 () (= (k1 b1) (l.ult s1 sl)) (br k1 m2 oob)) (block m2 () (= (k2 b1) (l.ult i dl)) (br k2 m3 oob)) (block m3 () (= (k3 b1) (l.ult i1 dl)) (br k3 m4 oob))\\n\"\n"
+    "  \"    (block m4 () (= (x0 f64) (l.loadx (type f64) s s0 (i 8) (i 11))) (= (x1 f64) (l.loadx (type f64) s s1 (i 8) (i 11))) (= (q0 f64) (l.fsqrt x0)) (= (y0 f64) (l.fdiv q0 x0)) (= (q1 f64) (l.fsqrt x1)) (= (y1 f64) (l.fdiv q1 x1)) (l.storex (type f64) dv i (i 8) (i 11) y0) (l.storex (type f64) dv i1 (i 8) (i 11) y1) (jump (hdr i2 dv)))\\n\"\n"
+    "  \"    (block rem () (= (rc b1) (l.lt i n)) (br rc r1 done)) (block r1 () (= (rl i64) (l.load (type i64) s (i 3))) (= (rk b1) (l.ult i rl)) (br rk r2 oob))\\n\"\n"
+    "  \"    (block r2 () (= (y f64) (l.loadx (type f64) s i (i 8) (i 11))) (= (rd i64) (l.load (type i64) dv (i 3))) (= (rk2 b1) (l.ult i rd)) (br rk2 r3 oob))\\n\"\n"
+    "  \"    (block r3 () (l.storex (type f64) dv i (i 8) (i 11) y) (= (i3 i64) (l.add i (i 1))) (jump (hdr i3 dv)))\\n\"\n"
+    "  \"    (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret dv))))\\n\"))\n"
+    "(def- xa-l1t-mk-bw (hnm mnm pad-p slow-p) (cat \"(air-module m_bw\\n  (func fbw ((v val ((kind i64-vec))) (k i64) (flag i64)) -> (i64) (attrs (effects 511) loop-opt)\\n\"\n"
+    "  \"    (block entry ((v val ((kind i64-vec))) (k i64) (flag i64)) (= (n i64) (l.load (type i64) v (i 3))) (= (e0 b1) (l.eq flag (i 99))) (br e0 \" (if pad-p \"pad\" \"done\") \" \" hnm \"))\\n\"\n"
+    "  (if pad-p \"    (block pad () (jump done))\\n\" \"\")\n"
+    "  \"    (block \" hnm \" () (= (c0 b1) (l.ult k n)) (br c0 b1 oob))\\n\"\n"
+    "  \"    (block b1 () (= (x i64) (l.add k (i 1))) (= (c1 b1) (l.ult x n)) (br c1 b2 oob))\\n\"\n"
+    "  \"    (block b2 () (= (i2 i64) (l.add x (i 1))) (= (c2 b1) (l.ult i2 n)) (br c2 \" mnm \" oob))\\n\"\n"
+    "  (if slow-p (cat \"    (block \" mnm \" () (= (z b1) (l.eq flag (i 0))) (br z done slow))\\n    (block slow () (attrs cold) (jump b2))\\n\") (cat \"    (block \" mnm \" () (jump done))\\n\"))\n"
+    "  \"    (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret k))))\\n\"))\n"
+    "(def- xa-l1t-mk-licm (mix-p) (let ((nm (if mix-p \"licm_mixed\" \"licm_fconst_only\")) (ps (cat (if mix-p \"(v val ((kind f64-vec))) \" \"\") \"(x f64) (n i64)\")))\n"
+    "  (cat \"(air-module m_\" nm \"\\n  (func \" nm \" (\" ps \") -> (f64) (attrs (effects read div) loop-opt)\\n\"\n"
+    "       \"    (block entry (\" ps \") (jump (hdr (i 0) x x x x x x x x x x x x x x x\" (if mix-p \" (i 0) (i 1) (i 2) (i 3) (i 4) (i 5) (i 6) (i 7) (i 8) (i 9)\" \"\") \")))\\n\"\n"
+    "       \"    (block hdr ((i i64) (p0 f64) (p1 f64) (p2 f64) (p3 f64) (p4 f64) (p5 f64) (p6 f64) (p7 f64) (p8 f64) (p9 f64) (p10 f64) (p11 f64) (p12 f64) (p13 f64) (p14 f64)\" (if mix-p \" (g0 i64) (g1 i64) (g2 i64) (g3 i64) (g4 i64) (g5 i64) (g6 i64) (g7 i64) (g8 i64) (g9 i64)\" \"\") \") (attrs loop-header) (= (c b1) (l.lt i n)) (br c b1 done))\\n\"\n"
+    "       \"    (block b1 () (= (k0 f64) (l.bitcast (type f64) (i 4607182418800017408))) (= (k1 f64) (l.bitcast (type f64) (i 4611686018427387904))) (= (k2 f64) (l.bitcast (type f64) (i 4613937818241073152))) (= (q0 f64) (l.fadd p0 k0)) (= (q1 f64) (l.fadd p1 k1)) (= (q2 f64) (l.fadd p2 k2)) (= (q3 f64) (l.fadd p3 q0)) (= (q4 f64) (l.fadd p4 q1)) (= (q5 f64) (l.fadd p5 q2)) (= (q6 f64) (l.fadd p6 q3)) (= (q7 f64) (l.fadd p7 q4)) (= (q8 f64) (l.fadd p8 q5)) (= (q9 f64) (l.fadd p9 q6)) (= (q10 f64) (l.fadd p10 q7)) (= (q11 f64) (l.fadd p11 q8)) (= (q12 f64) (l.fadd p12 q9)) (= (q13 f64) (l.fadd p13 q10)) (= (q14 f64) (l.fadd p14 q11))\"\n"
+    "       (if mix-p \" (= (vl i64) (l.load (type i64) v (i 3))) (= (h0 i64) (l.add g0 vl)) (= (h1 i64) (l.add g1 h0)) (= (h2 i64) (l.add g2 h1)) (= (h3 i64) (l.add g3 h2)) (= (h4 i64) (l.add g4 h3)) (= (h5 i64) (l.add g5 h4)) (= (h6 i64) (l.add g6 h5)) (= (h7 i64) (l.add g7 h6)) (= (h8 i64) (l.add g8 h7)) (= (h9 i64) (l.add g9 h8))\" \"\")\n"
+    "       \" (= (i1 i64) (l.add i (i 1))) (jump (hdr i1 q0 q1 q2 q3 q4 q5 q6 q7 q8 q9 q10 q11 q12 q13 q14\" (if mix-p \" h0 h1 h2 h3 h4 h5 h6 h7 h8 h9\" \"\") \")))\\n\"\n"
+    "       \"    (block done () \" (if mix-p \"(= (lg f64) (l.cvt.f64.i64 g9)) (= (out f64) (l.fadd p14 lg)) (ret out)\" \"(ret p14)\") \")))\\n\")))\n"))
+
+;; Emit real Layer-1 compiled probe code (R6-H1 ret-SROA diamond + negative control, R6-M3 + R7-M1 real pass decision fixtures).
+(def- l1t-probe-code ((p-ret-w str) (p-real-w str) (p-bw-rec-w str) (p-bw-diff-w str)) -> str
+  (cat
+    (l1t-decision-helpers)
+    "(def- xa-l1t-mk ((i i64) (n i64) s l)\n"
+    "  (if (fx>= i n) (cons s l) (xa-l1t-mk (fx+ i 1) n (cons (map) s) (cons (put (map) (cat \"v\" (str i)) (put (map) 'i64-vec \"proof_killed:op=call\")) l))))\n"
+    "(def- xa-l1t-has-ev (evs ps kd cd) (cond ((null evs) nil) ((and (eq (vec-ref (car evs) 0) 'N) (equal (vec-ref (car evs) 2) ps) (equal (vec-ref (car evs) 3) kd) (equal (vec-ref (car evs) 4) cd)) t) (t (xa-l1t-has-ev (cdr evs) ps kd cd))))\n"
+    "(def- xa-l1t-cnt-op-ins (ins i ni op acc) (if (fx>= i ni) acc (xa-l1t-cnt-op-ins ins (fx+ i 1) ni op (if (equal (str (xa-air-inst-op (vec-ref ins i))) op) (fx+ acc 1) acc))))\n"
+    "(def- xa-l1t-cnt-op (fn op) (let* ((bs (xa-air-fn-blocks fn)) (nb (vec-len bs))) (xa-l1t-cnt-op-b bs 0 nb op 0)))\n"
+    "(def- xa-l1t-cnt-op-b (bs i nb op acc) (if (fx>= i nb) acc (let ((ins (xa-air-blk-insts (vec-ref bs i)))) (xa-l1t-cnt-op-b bs (fx+ i 1) nb op (xa-l1t-cnt-op-ins ins 0 (vec-len ins) op acc)))))\n"
+    "(def- xa-l1t-mk-fx-fns (i n acc) (if (fx>= i n) (bytes-concat (reverse acc)) (xa-l1t-mk-fx-fns (fx+ i 1) n (cons (cat \"  (func fx_\" (str i) \" ((x val) (y val)) -> (val) (attrs (effects trap) loop-opt) (block entry ((x val) (y val)) (= (cx val) (h.check (kind fix) x)) (= (cy val) (h.check (kind fix) y)) (ret cx)))\\n\") acc))))\n"
+    "(def- xa-l1t-mk-fx-calls (i n acc) (if (fx>= i n) (bytes-concat (reverse acc)) (xa-l1t-mk-fx-calls (fx+ i 1) n (cons (cat \"    (= (r\" (str i) \" val) (call (sym fx_\" (str i) \") a b))\\n\") acc))))\n"
+    "(def- xa-l1t-mk-fps (k n acc) (if (fx>= k n) (bytes-concat (reverse acc)) (xa-l1t-mk-fps (fx+ k 1) n (cons (cat \" (f\" (str k) \" f64)\") acc))))\n"
+    "(def- xa-l1t-mk-fch (ln k n prev acc) (if (fx>= k n) (bytes-concat (reverse acc)) (let ((nm (cat \"t\" (str ln) \"_\" (str k)))) (xa-l1t-mk-fch ln (fx+ k 1) n nm (cons (cat \"      (= (\" nm \" f64) (l.fadd \" prev \" f\" (str k) \"))\\n\") acc)))))\n"
+    "(def- xa-l1t-find-clone (fns orig) (cond ((null fns) nil) ((and (string-eq-at (xa-air-fn-name (car fns)) 0 \"__ipa_ret_\") (equal (xa-air-ipa-origin-name (car fns)) orig)) (xa-air-fn-name (car fns))) (t (xa-l1t-find-clone (cdr fns) orig))))\n"
+    "(def- xa-l1t-mk-2latch (nm extra-ps s1-expr body) (cat \"(air-module m_\" nm \" (attrs privileged)\\n  (func \" nm \" ((d val ((kind f64-vec))) (s val ((kind f64-vec))) (j i64) (n i64)\" extra-ps \") -> (val)\\n\"\n"
+    "  \"    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\\n\"\n"
+    "  \"    (block entry ((d val ((kind f64-vec))) (s val ((kind f64-vec))) (j i64) (n i64)\" extra-ps \") (jump (hdr (i 0) d)))\\n\"\n"
+    "  \"    (block hdr ((i i64) (dv val ((kind f64-vec)))) (attrs loop-header) (= (i2 i64) (l.add i (i 2))) (= (c b1) (l.le i2 n)) (br c mw rem))\\n\"\n"
+    "  \"    (block mw () (= (db i64) (l.val.bits dv)) (= (dp i64) (l.sub db (i 5))) (= (w i64) (call.rt (sym rt_w1d_vec_writable) dp)) (= (wc b1) (l.ne w (i 0))) (br wc mb oob))\\n\"\n"
+    "  \"    (block mb () (= (sl i64) (l.load (type i64) s (i 3))) (= (dl i64) (l.load (type i64) dv (i 3))) (= (i1 i64) (l.add i (i 1))) (= (s0 i64) (l.add i (i 0))) (= (s1 i64) \" s1-expr \") (= (k0 b1) (l.ult s0 sl)) (br k0 m1 oob))\\n\"\n"
+    "  \"    (block m1 () (= (k1 b1) (l.ult s1 sl)) (br k1 m2 oob))\\n\"\n"
+    "  \"    (block m2 () (= (k2 b1) (l.ult i dl)) (br k2 m3 oob))\\n\"\n"
+    "  \"    (block m3 () (= (k3 b1) (l.ult i1 dl)) (br k3 m4 oob))\\n\"\n"
+    "  \"    (block m4 ()\\n\" body \"      (jump (hdr i2 dv)))\\n\"\n"
+    "  \"    (block rem () (= (rc b1) (l.lt i n)) (br rc r1 done))\\n\"\n"
+    "  \"    (block r1 () (= (rl i64) (l.load (type i64) s (i 3))) (= (rk b1) (l.ult i rl)) (br rk r2 oob))\\n\"\n"
+    "  \"    (block r2 () (= (y f64) (l.loadx (type f64) s i (i 8) (i 11))) (= (rd i64) (l.load (type i64) dv (i 3))) (= (rk2 b1) (l.ult i rd)) (br rk2 r3 oob))\\n\"\n"
+    "  \"    (block r3 () (l.storex (type f64) dv i (i 8) (i 11) y) (= (i3 i64) (l.add i (i 1))) (jump (hdr i3 dv)))\\n\"\n"
+    "  \"    (block oob () (attrs cold) (trap (sym bounds)))\\n\"\n"
+    "  \"    (block done () (ret dv))))\\n\"))\n"
+    "(def xa-l1t-run () (!io !jit !fs !try)\n"
+    "  ;; 1. R4-H4 + R5-M3: linear sparse PWF join (1k/4k < 40 ms) + dynamic-proof differential vs xa-air-pwf-join\n"
+    "  (let* ((s1 (xa-l1t-mk 0 1000 nil nil)) (r1 (xa-on-pwf-join-sparse (car s1) (cdr s1) 1000 0 nil 0 (map)))\n"
+    "         (s4 (xa-l1t-mk 0 4000 nil nil)) (t0 (sys-time-ns)) (r4 (xa-on-pwf-join-sparse (car s4) (cdr s4) 4000 0 nil 0 (map))) (ms (/ (- (sys-time-ns) t0) 1000000))\n"
+    "         (d-j (xa-on-pwf-join-sparse (list (put (map) \"j\" (cons 'i64-vec t)) (map)) (list (map) (map)) 2 2 nil 2 (put (map) \"j\" 9)))\n"
+    "         (d-x (xa-on-pwf-xfer-both (vec (xa-air-mk-inst nil \"call\" (list (list 'imm-sym \"impure\")) nil nil nil)) 0 1 (car d-j) (cdr d-j) (map)))\n"
+    "         (d-loss (let ((jm (get (cdr d-x) \"j\"))) (if (mapp jm) (get jm 'i64-vec) nil))))\n"
+    "    (if (or (not (fx= (map-len (car r1)) 0)) (not (fx= (map-len (cdr r4)) 0)) (fx> ms 40)) (error (cat \"R4-H4 sparse PWF failed: \" (str ms))) nil)\n"
+    "    (if (or (null (get (car d-j) \"j\")) (not (equal d-loss \"proof_killed:op=call,callee=impure\"))) (error \"R5-M3 PWF dynamic join/kill mismatch\") nil))\n"
+    "  ;; 2. Neon H1/H2: x64 wide-SIMD real RA encodings (\"xmm0\", '(simd-slot 0), \"rax\") + fast-bridge valtbl vmap\n"
+    "  (let* ((vt (put (put (map) \"z\" (list 1 '(vec f64 8))) \"y\" (list 2 '(vec f64 4))))\n"
+    "         (fn (xa-air-mk-fn \"f\" nil '(\"i64\") 0 0 (vec) vt (list \"z\" \"y\") (map) nil))\n"
+    "         (r-sp (xa-be-x64-wide-unlowered-reason fn vt (put (put (map) 1 \"xmm0\") 2 '(simd-slot 0))))\n"
+    "         (r-nv (xa-be-x64-wide-unlowered-reason fn (put (put (map) \"z\" 1) \"y\" 2) (put (put (map) 1 \"xmm0\") 2 \"rax\"))))\n"
+    "    (if (or (not (equal r-sp (list \"x64_wide_vec_unallocated\" \"spill\" \"ymm\"))) (not (equal r-nv (list \"x64_wide_vec_unallocated\" \"non_vec\" \"ymm\")))) (error \"Neon H1 x64 wide-reason mismatch\") nil))\n"
+    "  ;; 3. R6-H1: REAL verified Return-SROA forwarding diamond (left->joined->leaf, right->joined->leaf, use_left, use_right, cold_sib) + post-IPA AIR-L negative control (late_b -> use_right)!\n"
+    "  (let* ((lo \"    (attrs (effects read write alloc move hp trap div) loop-opt)\\n\")\n"
+    "         (src (cat \"(air-module m_ret\\n\"\n"
+    "                   \"  (func leaf ((a f64) (b f64)) -> (val val)\\n\" lo \"    (block entry ((a f64) (b f64)) (jump lp a b (i 2)))\\n\"\n"
+    "                   \"    (block lp ((x f64) (y f64) (k i64)) (attrs loop-header) (= (z b1) (l.eq k (i 0))) (br z dn bd))\\n\"\n"
+    "                   \"    (block bd () (= (x1 f64) (l.fadd x y)) (= (k1 i64) (l.sub k (i 1))) (jump lp x1 y k1))\\n\"\n"
+    "                   \"    (block dn () (= (bx val) (h.f64.box x) (facts (kind f64))) (= (by val) (h.f64.box y) (facts (kind f64))) (ret bx by)))\\n\"\n"
+    "                   \"  (func joined ((a f64) (b f64)) -> (val val)\\n\" lo \"    (block entry ((a f64) (b f64)) (tailcall (sym leaf) a b)))\\n\"\n"
+    "                   \"  (func left ((a f64) (b f64)) -> (val val)\\n\" lo \"    (block entry ((a f64) (b f64)) (tailcall (sym joined) a b)))\\n\"\n"
+    "                   \"  (func right ((a f64) (b f64)) -> (val val)\\n\" lo \"    (block entry ((a f64) (b f64)) (tailcall (sym joined) a b)))\\n\"\n"
+    "                   \"  (func use_left ((a f64) (b f64)) -> (f64)\\n\" lo \"    (block entry ((a f64) (b f64)) (= ((p val) (q val)) (call (sym left) a b) (attr mv-exact t)) (= (u f64) (h.f64.unbox p)) (= (w f64) (h.f64.unbox q)) (= (s f64) (l.fadd u w)) (ret s)))\\n\"\n"
+    "                   \"  (func use_right ((a f64) (b f64)) -> (f64)\\n\" lo \"    (block entry ((a f64) (b f64)) (= ((p val) (q val)) (call (sym right) a b) (attr mv-exact t)) (= (u f64) (h.f64.unbox p)) (= (w f64) (h.f64.unbox q)) (= (s f64) (l.fadd u w)) (ret s)))\\n\"\n"
+    "                   \"  (func cold_sib ((a f64)) -> (f64)\\n\" lo \"    (block entry ((a f64)) (ret a)))\\n\"\n"
+    "                   \"  (func late_b ((a f64)) -> (f64)\\n\" lo \"    (block entry ((a f64)) (ret a))))\\n\"))\n"
+    "         (m0 (cdr (xa-air-parse-str src))) (rr (xa-air-ipa-ret-sroa-on (xa-air-mod-funcs m0) (map) t))\n"
+    "         (f1 (car rr)) (m1 (xa-air-mk-mod \"m_ret\" nil f1 (xa-air-mod-attrs m0))) (lcl (xa-l1t-find-clone f1 \"leaf\"))\n"
+    "         (ev1 (cons (xa-on-ev-n lcl \"pwf\" \"fallback\" \"proof_killed\" \"b0\" \"op=call\" nil) (cons (vec 'I \"late_b\" \"use_right\") (cdr rr))))\n"
+    "         (w-ret (xa-on-finalize-wire '((def leaf () 1) (def joined () 2) (def left () 3) (def right () 4) (def use_left () 5) (def use_right () 6) (def cold_sib () 7) (def late_b () 8)) nil nil f1 ev1 \"O2\" \"x86-64-linux\" \"m4b\")))\n"
+    "    (if (or (null (car (xa-air-verify-mod-opts m0 t))) (null (car (xa-air-verify-mod-opts m1 t))) (not (stringp lcl))) (error \"R6-H1 diamond AIR verifier failed\") nil)\n"
+    "    (write-file \"" p-ret-w "\" w-ret))\n"
+    "  ;; 4. REAL compiler `-on` pass calls across ALL 8 passes (ZERO handwritten pass events!!)\n"
+    "  (let* ((f-sroa (car (xa-air-mod-funcs (cdr (xa-air-parse-str \"(air-module m1 (func fs ((a f64)) -> (f64) (attrs (effects read write alloc move hp trap div) loop-opt) (block entry ((a f64)) (= (s val) (h.const (sym __struct_v2))) (= (p ptr) (l.alloc (i 32) (i 8312))) (l.store (type val) p (i 8) s) (l.store (type f64) p (i 16) a) (l.store (type f64) p (i 24) a) (= (r val) (l.tag p (i 5))) (= (x f64) (l.load (type f64) r (i 11))) (ret x))))\\n\")))))\n"
+    "         (r-sr0 (xa-air-sroa-fn-loop-on f-sroa 0 nil t)) (r-sr8 (xa-air-sroa-fn-loop-on f-sroa 8 nil t))\n"
+    "         (m-fx65 (cdr (xa-air-parse-str (cat \"(air-module mfx (attrs privileged)\\n\" (xa-l1t-mk-fx-fns 0 65 nil) \"  (func caller ((a val (fix)) (b val (fix))) -> (val) (attrs (effects trap) loop-opt) (block entry ((a val (fix)) (b val (fix)))\\n\" (xa-l1t-mk-fx-calls 0 65 nil) \"    (ret r64))))\\n\"))))\n"
+    "         (r-fx65 (xa-air-ipa-spec-fixnum-on (xa-air-mod-funcs m-fx65) t))\n"
+    "         (m-fx2 (cdr (xa-air-parse-str (cat \"(air-module mfx2 (attrs privileged)\\n\" (xa-l1t-mk-fx-fns 0 2 nil) \"  (func caller ((a val (fix)) (b val (fix))) -> (val) (attrs (effects trap) loop-opt) (block entry ((a val (fix)) (b val (fix)))\\n\" (xa-l1t-mk-fx-calls 0 2 nil) \"    (ret r1))))\\n\"))))\n"
+    "         (r-fx2 (xa-air-ipa-spec-fixnum-on (xa-air-mod-funcs m-fx2) t))\n"
+    "         (f-wc  (car (xa-air-mod-funcs (cdr (xa-air-parse-str \"(air-module m2 (func fwc ((a i64)) -> (i64) (attrs wasm-compact loop-opt) (block entry ((a i64)) (ret a))))\\n\")))))\n"
+    "         (r-iwc (xa-air-ipa-ret-sroa-on (list f-wc) (map) t))\n"
+    "         (m-wd (cdr (xa-air-parse-str (xa-l1t-mk-2latch \"lv_wdiv2\" \"\" \"(l.add i (i 1))\" \"      (= (x0 f64) (l.loadx (type f64) s s0 (i 8) (i 11))) (= (x1 f64) (l.loadx (type f64) s s1 (i 8) (i 11))) (= (q0 f64) (l.fsqrt x0)) (= (y0 f64) (l.fdiv q0 x0)) (= (q1 f64) (l.fsqrt x1)) (= (y1 f64) (l.fdiv q1 x1)) (l.storex (type f64) dv i (i 8) (i 11) y0) (l.storex (type f64) dv i1 (i 8) (i 11) y1)\\n\"))))\n"
+    "         (r-wd (xa-air-opt-loop-fn-on (car (xa-air-mod-funcs m-wd)) t))\n"
+    "         (r-bwc (xa-air-opt-bw-fn-on (car (xa-air-mod-funcs m-wd)) t))\n"
+    "         (m-sc (cdr (xa-air-parse-str (xa-l1t-mk-2latch \"lv_sc2\" \"\" \"(l.add i (i 3))\" \"      (= (x0 f64) (l.loadx (type f64) s s0 (i 8) (i 11))) (= (x1 f64) (l.loadx (type f64) s s1 (i 8) (i 11))) (l.storex (type f64) dv i (i 8) (i 11) x0) (l.storex (type f64) dv i1 (i 8) (i 11) x1)\\n\"))))\n"
+    "         (r-sc (xa-air-opt-loop-fn-on (car (xa-air-mod-funcs m-sc)) t))\n"
+    "         (m-pr (cdr (xa-air-parse-str (xa-l1t-mk-2latch \"lv_press\" (xa-l1t-mk-fps 0 16 nil) \"(l.add i (i 1))\" (cat \"      (= (x0 f64) (l.loadx (type f64) s s0 (i 8) (i 11))) (= (x1 f64) (l.loadx (type f64) s s1 (i 8) (i 11)))\\n\" (xa-l1t-mk-fch 0 0 16 \"x0\" nil) (xa-l1t-mk-fch 1 0 16 \"x1\" nil) \"      (l.storex (type f64) dv i (i 8) (i 11) t0_15) (l.storex (type f64) dv i1 (i 8) (i 11) t1_15)\\n\")))))\n"
+    "         (r-pr (xa-air-opt-loop-fn-on (car (xa-air-mod-funcs m-pr)) t))\n"
+    "         (m-pm (cdr (xa-air-parse-str (xa-l1t-mk-slp-multi)))) (f-pm (car (xa-air-mod-funcs m-pm))) (r-pm (xa-air-opt-loop-fn-on f-pm t))\n"
+    "         (m-sr (cdr (xa-air-parse-str (xa-l1t-mk-ssa-rej)))) (f-sr (car (xa-air-mod-funcs m-sr))) (r-sr (xa-air-opt-loop-fn-on f-sr t))\n"
+    "         (m-bwr (cdr (xa-air-parse-str (xa-l1t-mk-bw \"h\" \"m\" nil t)))) (f-bwr (car (xa-air-mod-funcs m-bwr))) (r-bwr (xa-air-opt-bw-fn-on f-bwr t))\n"
+    "         (m-bwo (cdr (xa-air-parse-str (xa-l1t-mk-bw \"h\" \"m\" t nil)))) (f-bwo (car (xa-air-mod-funcs m-bwo))) (r-bwo (xa-air-opt-bw-fn-on f-bwo t))\n"
+    "         (m-bwd (cdr (xa-air-parse-str (xa-l1t-mk-bw \"h\" \"m2\" nil nil)))) (f-bwd (car (xa-air-mod-funcs m-bwd))) (r-bwd (xa-air-opt-bw-fn-on f-bwd t))\n"
+    "         (m-lfc (cdr (xa-air-parse-str (xa-l1t-mk-licm nil)))) (f-lfc (car (xa-air-mod-funcs m-lfc))) (r-lfc (xa-air-opt-licm-fn-on f-lfc t))\n"
+    "         (m-lmx (cdr (xa-air-parse-str (xa-l1t-mk-licm t)))) (f-lmx (car (xa-air-mod-funcs m-lmx))) (r-lmx (xa-air-opt-licm-fn-on f-lmx t))\n"
+    "         (f-os  (car (xa-air-mod-funcs (cdr (xa-air-parse-str \"(air-module m3 (func fos ((a i64)) -> (i64) (attrs no-loop-vec loop-opt) (block entry ((a i64)) (jump lp a)) (block lp ((k i64)) (attrs loop-header) (= (z b1) (l.eq k (i 0))) (br z dn bd)) (block bd () (= (k1 i64) (l.sub k (i 1))) (jump lp k1)) (block dn () (ret (i 0)))))\\n\")))))\n"
+    "         (r-lv  (xa-air-opt-loop-vec-phase-all-on f-os (map) 0 0 t)) (r-lv2 (xa-air-opt-loop-fn-on f-os t))\n"
+    "         (f-hd  (car (xa-air-mod-funcs (cdr (xa-air-parse-str \"(air-module m4 (func fhd ((a i64)) -> (i64) (attrs loop-opt) (block entry ((a i64)) (jump lp a)) (block lp ((k i64)) (attrs loop-header) (= (z b1) (l.eq k (i 0))) (br z dn c1)) (block c1 () (= (u1 b1) (l.ult k (i 10))) (br u1 c2 tr1)) (block c2 () (= (u2 b1) (l.ult k (i 20))) (br u2 bd tr1)) (block bd () (= (k1 i64) (l.sub k (i 1))) (jump lp k1)) (block tr1 () (trap (i 1))) (block dn () (ret (i 0))) (block h ((e val)) (attrs handler) (ret (i 0)))))\\n\")))))\n"
+    "         (r-li  (xa-air-opt-licm-fn-on f-hd t)) (r-bw  (xa-air-opt-bw-fn-on f-hd t))\n"
+    "         (f-cl  (car (xa-air-mod-funcs (cdr (xa-air-parse-str \"(air-module m5 (func fcl ((a i64)) -> (i64) (attrs loop-opt) (block entry ((a i64)) (ret a))))\\n\")))))\n"
+    "         (r-pw  (xa-air-pwf-run-on f-cl (xa-air-fn-blocks f-cl) 1 (map) t))\n"
+    "         (f-w2  (car (xa-air-mod-funcs (cdr (xa-air-parse-str \"(air-module m6 (func fw ((a i64)) -> (i64) (attrs loop-opt) (block entry ((a i64)) (attrs lv-avx2) (= (z b1) (l.eq a (i 0))) (br z b1 b2)) (block b1 () (ret a)) (block b2 () (ret a))))\\n\")))))\n"
+    "         (r-x64 (xa-be-x64-ra-remat-ipra-on f-w2 t nil (xa-air-ra-target-x64) (map) (map) (map) t))\n"
+    "         (r-a64 (xa-be-a64-neon-w256-fn-on f-w2 t)) (r-was (xa-be-wasm-w256-fn-on f-w2 (map) t))\n"
+    "         (all-ev (xa-on-cat (cdr r-sr0) (xa-on-cat (cdr r-iwc) (xa-on-cat (cdr r-fx65) (xa-on-cat (cdr r-pr) (xa-on-cat (cdr r-pm) (xa-on-cat (cdr r-sr) (xa-on-cat (cdr r-bwr) (xa-on-cat (cdr r-lfc) (xa-on-cat (cdr r-lmx) (xa-on-cat (cdr r-sc) (xa-on-cat (nth 3 r-lv) (xa-on-cat (cdr r-li) (xa-on-cat (cdr r-bw) (xa-on-cat (cdr r-pw) (xa-on-cat (nth 3 r-x64) (xa-on-cat (cdr r-a64) (cdr r-was)))))))))))))))))))\n"
+    "    (if (or (not (xa-l1t-has-ev (cdr r-sr0) \"sroa\" \"fallback\" \"sroa_fuel_exhausted\")) (xa-l1t-has-ev (cdr r-sr8) \"sroa\" \"fallback\" \"sroa_fuel_exhausted\")) (error \"real SROA fuel=0/8 failed\") nil)\n"
+    "    (if (or (not (fx= (xa-list-len (car r-fx65)) 130)) (not (car (xa-air-verify-mod-opts (xa-air-mk-mod \"mfx\" nil (car r-fx65) (xa-air-mod-attrs m-fx65)) t))) (not (xa-l1t-has-ev (cdr r-fx65) \"ipa\" \"fallback\" \"fixnum_clone_budget\"))) (error \"real IPA fixnum admission-to-cap 65 failed\") nil)\n"
+    "    (if (or (not (fx= (xa-list-len (car r-fx2)) 5)) (xa-l1t-has-ev (cdr r-fx2) \"ipa\" \"fallback\" \"fixnum_clone_budget\")) (error \"real IPA fixnum clean control failed\") nil)\n"
+    "    (if (not (xa-l1t-has-ev (cdr r-iwc) \"ipa\" \"info\" \"wasm_compact_disabled\")) (error \"real IPA wasm-compact missed info\") nil)\n"
+    "    (if (or (not (car (xa-air-verify-mod-opts (xa-air-mk-mod \"m_lv_wdiv2\" nil (list (car r-wd)) (xa-air-mod-attrs m-wd)) t))) (not (fx= (xa-l1t-cnt-op (car r-wd) \"v.store\") 2)) (xa-l1t-has-ev (cdr r-wd) \"loop_slp\" \"fallback\" \"wide_arm_build_failed\")) (error \"real SLP dual SIMD commit failed\") nil)\n"
+    "    (if (or (not (car (xa-air-verify-mod-opts (xa-air-mk-mod \"m_lv_sc2\" nil (list (car r-sc)) (xa-air-mod-attrs m-sc)) t))) (not (fx= (xa-l1t-cnt-op (car r-sc) \"v.store\") 0)) (fx<= (vec-len (xa-air-fn-blocks (car r-sc))) 14) (not (xa-l1t-has-ev (cdr r-sc) \"loop_slp\" \"info\" \"slp_plan_failed\"))) (error \"real SLP scalar-trace commit failed\") nil)\n"
+    "    (if (or (not (car (xa-air-verify-mod-opts (xa-air-mk-mod \"m_lv_press\" nil (list (car r-pr)) (xa-air-mod-attrs m-pr)) t))) (not (fx= (xa-l1t-cnt-op (car r-pr) \"v.store\") 1)) (not (xa-l1t-has-ev (cdr r-pr) \"loop_slp\" \"fallback\" \"wide_arm_build_failed\"))) (error \"real SLP wide_arm_build_failed fallback failed\") nil)\n"
+    "    (if (or (not (car (xa-air-verify-mod-opts m-pm t))) (not (car (xa-air-verify-mod-opts (xa-air-mk-mod \"m_slp_pm\" nil (list (car r-pm)) (xa-air-mod-attrs m-pm)) t))) (not (fx= (xa-l1t-cnt-op (car r-pm) \"v.store\") 0)) (fx<= (vec-len (xa-air-fn-blocks (car r-pm))) (vec-len (xa-air-fn-blocks f-pm))) (not (xa-l1t-has-ev-det (cdr r-pm) \"loop_slp\" \"fallback\" \"reg_pressure_exceeded\" \"mode=multi,fell_back=scalar_trace\")) (xa-l1t-has-ev (cdr r-pm) \"loop_slp\" \"fallback\" \"wide_arm_build_failed\")) (error \"R7-M1 real SLP reg_pressure_exceeded -> scalar_trace commit failed\") nil)\n"
+    "    (if (or (not (car (xa-air-verify-mod-opts m-sr t))) (not (car (xa-air-verify-mod-opts (xa-air-mk-mod \"m_ssa_rej\" nil (list (car r-sr)) (xa-air-mod-attrs m-sr)) t))) (not (fx= (xa-l1t-cnt-op (car r-sr) \"v.store\") 0)) (not (xa-l1t-has-ev (cdr r-sr) \"loop_vec\" \"fallback\" \"post_ssa_verify_rejected\")) (xa-l1t-has-pass (cdr r-sr) \"loop_slp\")) (error \"R7-M1 real terminal loop_vec post_ssa_verify_rejected rollback failed\") nil)\n"
+    "    (if (or (not (car (xa-air-verify-mod-opts m-bwr t))) (not (eq (car r-bwr) f-bwr)) (not (xa-l1t-has-ev (cdr r-bwr) \"bw\" \"fallback\" \"ssa_dom_recheck_failed\"))) (error \"R7-M1 real BW ssa_dom_recheck_failed rollback failed\") nil)\n"
+    "    (if (or (not (car (xa-air-verify-mod-opts m-bwo t))) (not (car (xa-air-verify-mod-opts (xa-air-mk-mod \"m_bw\" nil (list (car r-bwo)) (xa-air-mod-attrs m-bwo)) t))) (eq (car r-bwo) f-bwo) (not (car (xa-air-verify-mod-opts m-bwd t))) (eq (car r-bwd) f-bwd)) (error \"R7-M1 real BW same-window & diff-window recovery commits failed\") nil)\n"
+    "    (if (or (not (car (xa-air-verify-mod-opts (xa-air-mk-mod \"mbw\" nil (list (car r-bwc)) (xa-air-mod-attrs m-wd)) t))) (fx<= (xa-l1t-cnt-op (car r-bwc) \"l.ult\") 6) (not (xa-l1t-has-ev (cdr r-bw) \"bw\" \"info\" \"has_handler\"))) (error \"real BW coalesce + handler failed\") nil)\n"
+    "    (if (or (not (xa-l1t-has-ev (nth 3 r-lv) \"loop_vec\" \"info\" \"phase_budget_cap_reached\")) (not (xa-l1t-has-ev (cdr r-lv2) \"loop_vec\" \"info\" \"no_loop_vec_attr\"))) (error \"real loop_vec info failed\") nil)\n"
+    "    (if (or (not (xa-l1t-has-ev (cdr r-li) \"licm\" \"info\" \"has_handler\")) (not (xa-l1t-has-ev (cdr r-pw) \"pwf\" \"info\" \"no_writable_site_matched\"))) (error \"real LICM/PWF info failed\") nil)\n"
+    "    (if (or (not (car (xa-air-verify-mod-opts m-lfc t))) (not (car (xa-air-verify-mod-opts (xa-air-mk-mod \"m_lfc\" nil (list (car r-lfc)) (xa-air-mod-attrs m-lfc)) t))) (xa-l1t-has-ev (cdr r-lfc) \"licm\" \"fallback\" \"reg_pressure_cap\") (not (xa-l1t-has-ev (cdr r-lfc) \"licm\" \"info\" \"hot_call_const_dropped\"))) (error \"R9-H1 LICM fconst-only misclassified as reg_pressure_cap\") nil)\n"
+    "    (if (or (not (car (xa-air-verify-mod-opts m-lmx t))) (not (car (xa-air-verify-mod-opts (xa-air-mk-mod \"m_lmx\" nil (list (car r-lmx)) (xa-air-mod-attrs m-lmx)) t))) (not (xa-l1t-has-ev-det (cdr r-lmx) \"licm\" \"fallback\" \"reg_pressure_cap\" \"dropped=1,op=l.load,dst=vl,gp_over=4,fp_over=4\")) (not (xa-l1t-has-ev (cdr r-lmx) \"licm\" \"info\" \"hot_call_const_dropped\"))) (error \"R9-H1 LICM mixed fconst+load dropped count mismatch\") nil)\n"
+    "    (if (or (not (xa-l1t-has-ev (nth 3 r-x64) \"wide_simd\" \"fallback\" \"x64_wide_fast_ra_stripped\")) (not (xa-l1t-has-ev (cdr r-a64) \"wide_simd\" \"fallback\" \"a64_w256_malformed_select\")) (not (xa-l1t-has-ev (cdr r-was) \"wide_simd\" \"fallback\" \"wasm_w256_malformed_select\"))) (error \"real wide_simd x64/a64/wasm fallbacks failed\") nil)\n"
+    "    (write-file \"" p-real-w "\" (xa-on-finalize-wire '((def fs () 1) (def fwc () 1) (def caller () 1) (def lv_press () 1) (def lv_press_multi () 1) (def lv_ssa_rej () 1) (def fbw () 1) (def licm_fconst_only () 1) (def licm_mixed () 1) (def lv_sc2 () 1) (def fos () 1) (def fhd () 1) (def fcl () 1) (def fw () 1)) nil nil (list (cons \"fs\" nil) (cons \"fwc\" nil) (cons \"caller\" nil) (cons \"lv_press\" nil) (cons \"lv_press_multi\" nil) (cons \"lv_ssa_rej\" nil) (cons \"fbw\" nil) (cons \"licm_fconst_only\" nil) (cons \"licm_mixed\" nil) (cons \"lv_sc2\" nil) (cons \"fos\" nil) (cons \"fhd\" nil) (cons \"fcl\" nil) (cons \"fw\" nil)) all-ev \"O2\" \"x86-64-linux\" \"m4b\"))\n"
+    "    (write-file \"" p-bw-rec-w "\" (xa-on-finalize-wire '((def fbw () 1)) nil nil (list (cons \"fbw\" nil)) (xa-on-cat (cdr r-bwr) (cdr r-bwo)) \"O2\" \"x86-64-linux\" \"m4b\"))\n"
+    "    (write-file \"" p-bw-diff-w "\" (xa-on-finalize-wire '((def fbw () 1)) nil nil (list (cons \"fbw\" nil)) (xa-on-cat (cdr r-bwr) (cdr r-bwd)) \"O2\" \"x86-64-linux\" \"m4b\")))\n"
+    "  0)\n"))
+
+;; 14. Direct Layer-1 compiled pass & reducer harness (compiled against src/xa_compiler_all.aln):
+;; exercises REAL compiler `-on` passes (ZERO handwritten pass events!) + R6-H1 diamond + R7-M1 SLP/SSA/BW decision fixtures!
+(def- test-layer1-pass-matrix ((td str)) -> bool (!io !fs !exec !try)
+  (let* ((d14 (cat td "/l1"))
+         (p-src (cat d14 "/l1_probe.aln"))
+         (p-man (cat d14 "/l1_probe.man"))
+         (p-bin (cat d14 "/l1_probe"))
+         (p-ret-w (cat d14 "/ret_fwd.wire"))
+         (p-real-w (cat d14 "/real_passes.wire"))
+         (p-bw-rec-w (cat d14 "/bw_rec.wire"))
+         (p-bw-diff-w (cat d14 "/bw_diff.wire")))
+    (on-sh (cat "mkdir -p '" d14 "'"))
+    (write-file p-src (l1t-probe-code p-ret-w p-real-w p-bw-rec-w p-bw-diff-w))
+    (write-file p-man (cat "src/xa_compiler_all.aln\n" p-src "\n"))
+    (let* ((rc (on-exec (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-manifest" p-man "--out-elf" p-bin)))
+           (rr (if (fx= (nth 0 rc) 0) (on-exec (list p-bin "--call" "xa-l1t-run")) rc))
+           (v-src (cat d14 "/v_l2.aln"))
+           (cli-drv (read-file "tools/xa_cli.aln")) (mi (string-find cli-drv "(def xa-cli-main" 0))
+           (drv-pre (if (fx> mi 0) (sub cli-drv 0 mi) cli-drv)))
+      (on-assert (fx= (nth 0 rc) 0) (cat "Layer-1 probe compile failed: " (nth 2 rc)))
+      (on-assert (fx= (nth 0 rr) 0) (cat "Layer-1 probe run failed: " (nth 1 rr) " " (nth 2 rr)))
+      (write-file v-src (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_freestanding.aln") "\n"
+                             (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_opt_notes.aln") "\n"
+                             (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n"
+                             (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"
+                             (read-file "tools/alien_cli/xa_cli_verify.aln") "\n" drv-pre "\n"
+                             "(def- same-u-ep-p ((us list) (ep i64)) -> bool (cond ((null us) t) ((not (fx= (at (car us) 2) ep)) nil) (t (same-u-ep-p (cdr us) ep))))\n"
+                             "(def- eval-cnt ((fr vec) (nm str)) -> i64 (let ((e (xac-on-eval-report fr (put (put (map) \"opt-notes\" t) \"opt-notes-fn-rev\" (list nm)) nil (map)))) (if (car e) (at (cdr e) 10) -1)))\n"
+                             "(def xa-cli-main () -> i64 (!io !fs !try)\n"
+                             "  (let* ((pr1 (xac-on-parse-frame (read-file \"" p-ret-w "\") \"O2\" \"x86-64-linux\" \"m4b\"))\n"
+                             "         (fr1 (if (car pr1) (cdr pr1) (error \"R6-H1 ret-SROA diamond wire parse failed\")))\n"
+                             "         (us1 (at fr1 6))\n"
+                             "         (pr2 (xac-on-parse-frame (read-file \"" p-real-w "\") \"O2\" \"x86-64-linux\" \"m4b\"))\n"
+                             "         (fr2 (if (car pr2) (cdr pr2) (error \"real-pass wire parse failed\")))\n"
+                             "         (ev2 (xac-on-eval-report fr2 (put (put (map) \"opt-notes\" t) \"fail-on-opt-fallback\" t) nil (map)))\n"
+                             "         (j2  (if (car ev2) (xac-on-render-json (cdr ev2)) \"\"))\n"
+                             "         (prb1 (xac-on-parse-frame (read-file \"" p-bw-rec-w "\") \"O2\" \"x86-64-linux\" \"m4b\"))\n"
+                             "         (prb2 (xac-on-parse-frame (read-file \"" p-bw-diff-w "\") \"O2\" \"x86-64-linux\" \"m4b\")))\n"
+                             "    (if (or (null us1) (not (same-u-ep-p us1 (at (car us1) 2)))) (error \"R6-H1 ret-SROA diamond U edges do not share commit epoch\") nil)\n"
+                             "    (if (not (fx= (eval-cnt fr1 \"left\") 1)) (error \"R6-H1 left missed leaf clone\") nil)\n"
+                             "    (if (not (fx= (eval-cnt fr1 \"right\") 1)) (error \"R6-H1 right arm missed leaf clone\") nil)\n"
+                             "    (if (not (fx= (eval-cnt fr1 \"use_left\") 1)) (error \"R6-H1 use_left missed leaf clone\") nil)\n"
+                             "    (if (not (fx= (eval-cnt fr1 \"use_right\") 1)) (error \"R6-H1 use_right missed leaf clone\") nil)\n"
+                             "    (if (not (fx= (eval-cnt fr1 \"cold_sib\") 0)) (error \"R6-H1 cold_sib falsely heated\") nil)\n"
+                             "    (if (not (fx= (eval-cnt fr1 \"late_b\") 0)) (error \"R6-H1 negative control failed: post-IPA AIR-L inline walked backward into IPA U\") nil)\n"
+                             "    (if (or (null (car pr2)) (null (car ev2)) (not (fx= (at (cdr ev2) 8) 10)) (not (fx= (eval-cnt fr2 \"licm_fconst_only\") 0)) (not (fx= (eval-cnt fr2 \"licm_mixed\") 1)) (not (fx= (eval-cnt fr2 \"lv_press_multi\") 1)) (not (fx= (eval-cnt fr2 \"lv_ssa_rej\") 1)) (not (fx= (eval-cnt fr2 \"fbw\") 1)) (fx< (string-find j2 \"\\\"detail\\\":\\\"dropped=1,op=l.load,dst=vl,gp_over=4,fp_over=4\\\"\" 0) 0) (fx< (string-find j2 \"\\\"reason_code\\\":\\\"reg_pressure_exceeded\\\"\" 0) 0) (fx< (string-find j2 \"\\\"detail\\\":\\\"mode=multi,fell_back=scalar_trace\\\"\" 0) 0) (fx< (string-find j2 \"\\\"reason_code\\\":\\\"post_ssa_verify_rejected\\\"\" 0) 0) (fx< (string-find j2 \"\\\"reason_code\\\":\\\"ssa_dom_recheck_failed\\\"\" 0) 0) (fx< (string-find j2 \"\\\"reason_code\\\":\\\"wide_arm_build_failed\\\"\" 0) 0) (fx< (string-find j2 \"\\\"detail\\\":\\\"dropped=w256\\\"\" 0) 0) (fx< (string-find j2 \"\\\"reason_code\\\":\\\"fixnum_clone_budget\\\"\" 0) 0) (fx< (string-find j2 \"\\\"detail\\\":\\\"callee=fx_64,cap=64\\\"\" 0) 0) (fx< (string-find j2 \"\\\"reason_code\\\":\\\"sroa_fuel_exhausted\\\"\" 0) 0) (fx< (string-find j2 \"\\\"reason_code\\\":\\\"x64_wide_fast_ra_stripped\\\"\" 0) 0) (fx< (string-find j2 \"\\\"reason_code\\\":\\\"a64_w256_malformed_select\\\"\" 0) 0) (fx< (string-find j2 \"\\\"reason_code\\\":\\\"wasm_w256_malformed_select\\\"\" 0) 0)) (error (cat \"real-pass all-8 + R7-M1 + R9-H1 wire round-trip failed: \" j2)) nil)\n"
+                             "    (if (or (null (car prb1)) (not (fx= (eval-cnt (cdr prb1) \"fbw\") 0))) (error \"R7-M1 BW same-window recovery failed to retire ssa_dom_recheck_failed\") nil)\n"
+                             "    (if (or (null (car prb2)) (not (fx= (eval-cnt (cdr prb2) \"fbw\") 1))) (error \"R7-M1 BW different-window recovery falsely retired ssa_dom_recheck_failed\") nil)\n"
+                             "    0))\n"))
+      (let ((rv (on-exec (list "./build/alien-run" v-src))))
+        (on-assert (fx= (nth 0 rv) 0) (cat "Layer-2 ret-SROA diamond & real-pass validation failed: " (nth 2 rv)))
+        (print "[PASS] 14. Layer-1 real compiler pass harness (R6-H1 diamond + neg control, R7-M1 SLP scalar-after-pressure, loop_vec post_ssa_verify_rejected, BW rollback+same/diff recovery, 65-fn fixnum cap, SROA, wide_simd, PWF)")
+        t))))
+
+;; Run all 14 H3 --opt-notes test suites in an isolated temp workspace.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((td (on-mktemp))
+         (tr (xa-try (lambda ()
+                       (progn
+                         (test-core-and-provenance td)
+                         (test-fallback-gate-exit2 td)
+                         (test-5route-parity td)
+                         (test-validation-and-edge-cases td)
+                         (test-publication-barrier td)
+                         (test-compiler-flag-guards td)
+                         (test-bar-cache-and-tools td)
+                         (test-dwarf-run-and-matrix td)
+                         (test-provenance-origins-and-barrier td)
+                         (test-passes-wire-and-scale td)
+                         (test-round2-regressions td)
+                         (test-round3-regressions td)
+                         (test-round4-barrier-and-graph td)
+                         (test-layer1-pass-matrix td)
+                         0)))))
+    (on-rmrf td)
+    (if (eq (at tr 0) 'ok)
+      (progn (print "[OK] opt_notes_test: ALL 14 suites PASSED") 0)
+      (progn (print (cat "[FAIL] opt_notes_test exception: " (str (at tr 1)))) 1))))

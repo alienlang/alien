@@ -1,0 +1,2989 @@
+;;; tools/alien_cli/xa_cli_opt_notes.aln -- Structured optimization-bailout diagnostics (--opt-notes, Layer 2)
+;;; Shard of tools/xa_cli.aln (concatenated via Makefile CLI_MODULES right after xa_cli_warn_unreach.aln).
+;;; Design inspiration credit: anthropics/rattle (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+;;; 100% clean-room pure Alien implementation.
+
+;;; ============================================================================
+;;; 1. CLI Flag Parsing, Normalization & Pre-Dispatch Conflict Validation
+;;; ============================================================================
+
+;; Print `--opt-notes*` and `--fail-on-opt-fallback` usage lines (called by `xac-print-help`).
+(def xac-on-print-help () !io
+  (progn
+    (print "  --opt-notes               Emit structured per-function optimization-bailout diagnostics (stderr or --json)")
+    (print "  --opt-notes-out <path>    Write standalone deterministic optimization-bailout report to <path>")
+    (print "  --opt-notes-fn <spec>     Filter/target hot function(s) (comma-separated or bar-quoted |...|; repeatable)")
+    (print "  --opt-notes-pass <list>   Filter notes to pass(es): sroa,ipa,licm,loop_vec,loop_slp,bw,pwf,wide_simd")
+    (print "  --fail-on-opt-fallback    Exit 2 (publishing zero build outputs) if any hot target hits a fallback (-O2)")))
+
+;; True when any `--opt-notes*` or `--fail-on-opt-fallback` option is active.
+(def xac-on-active-p ((opts xac-Opts)) -> bool
+  (or (not (null (get opts "opt-notes")))
+      (not (null (get opts "opt-notes-out")))
+      (not (null (get opts "opt-notes-fn-rev")))
+      (not (null (get opts "opt-notes-pass-rev")))
+      (not (null (get opts "fail-on-opt-fallback")))))
+
+;; Return pass integer rank 0..7 for closed pass enum, or -1 if unknown.
+(def xac-on-pass-rank ((p str)) -> i64
+  (cond
+    ((equal p "sroa") 0)
+    ((equal p "ipa") 1)
+    ((equal p "licm") 2)
+    ((equal p "loop_vec") 3)
+    ((equal p "loop_slp") 4)
+    ((equal p "bw") 5)
+    ((equal p "pwf") 6)
+    ((equal p "wide_simd") 7)
+    (t -1)))
+
+;; ASCII-fold uppercase A..Z to lowercase a..z preserving all non-ASCII raw bytes untouched (matches One-Reader).
+(def- xac-on-ascii-lower-loop ((s str) (i i64) (n i64) (acc xac-StrList)) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let* ((c (at s i))
+           (lc (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c)))
+      (xac-on-ascii-lower-loop s (fx+ i 1) n (cons (bytes-byte lc) acc)))))
+
+;; Lowercase ASCII letters A-Z in string `s` without altering non-ASCII bytes.
+(def xac-on-ascii-lower ((s str)) -> str
+  (xac-on-ascii-lower-loop s 0 (len s) nil))
+
+;; True when `s` contains any raw ASCII control byte (<= 0x1F or 0x7F).
+(def- xac-on-has-ctrl-p ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((let ((c (at s i))) (or (fx<= c 31) (fx= c 127))) t)
+    (t (xac-on-has-ctrl-p s (fx+ i 1) n))))
+
+;; Parse comma-separated unquoted `--opt-notes-fn` specs into reversed list, or `(cons nil err)`.
+(def- xac-on-split-fn-csv ((s str) (i i64) (n i64) (acc xac-StrList)) -> (xac-Result any)
+  (let* ((j (string-find s "," i))
+         (e (if (fx< j 0) n j))
+         (part (sub s i e)))
+    (cond
+      ((fx= (len part) 0) (cons nil "--opt-notes-fn: empty function name"))
+      ((xac-on-has-ctrl-p part 0 (len part)) (cons nil "--opt-notes-fn: control byte in function name"))
+      ((fx< j 0) (cons t (cons (xac-on-ascii-lower part) acc)))
+      (t (xac-on-split-fn-csv s (fx+ j 1) n (cons (xac-on-ascii-lower part) acc))))))
+
+;; Parse one `--opt-notes-fn <spec>` value: either One-Reader bar-quoted `|...|` OR comma-separated unquoted names.
+(def xac-on-parse-fn-spec ((spec str) (prev xac-StrList)) -> (xac-Result any)
+  (let ((n (len spec)))
+    (cond
+      ((fx= n 0) (cons nil "--opt-notes-fn: empty function selector"))
+      ((fx= (at spec 0) 124)
+       (if (xac-on-has-ctrl-p spec 0 n)
+         (cons nil "--opt-notes-fn: raw control byte in bar-quoted symbol")
+         (let ((r (xac-wu-read-bar spec 1 n 1 0 nil)))
+           (cond
+             ((null r) (cons nil "--opt-notes-fn: unterminated bar-quoted symbol"))
+             ((not (fx= (at r 0) n)) (cons nil "--opt-notes-fn: trailing text after closing '|'"))
+             ((fx= (len (at r 3)) 0) (cons nil "--opt-notes-fn: empty bar-quoted symbol"))
+             (t (cons t (cons (xac-on-ascii-lower (at r 3)) prev)))))))
+      (t (xac-on-split-fn-csv spec 0 n prev)))))
+
+;; Parse repeatable `--opt-notes-pass <pass[,pass...]>` into reversed list of validated pass names.
+(def- xac-on-split-pass-csv ((s str) (i i64) (n i64) (acc xac-StrList)) -> (xac-Result any)
+  (let* ((j (string-find s "," i))
+         (e (if (fx< j 0) n j))
+         (part (xac-on-ascii-lower (sub s i e))))
+    (cond
+      ((fx= (len part) 0) (cons nil "--opt-notes-pass: empty pass name"))
+      ((fx< (xac-on-pass-rank part) 0)
+       (cons nil (cat "--opt-notes-pass: unknown pass '" part "' (expected sroa, ipa, licm, loop_vec, loop_slp, bw, pwf, wide_simd)")))
+      ((fx< j 0) (cons t (cons part acc)))
+      (t (xac-on-split-pass-csv s (fx+ j 1) n (cons part acc))))))
+
+;; CLI parser handler for `--opt-notes-fn`, `--opt-notes-pass`, `--opt-notes-out`, `--opt-notes`, `--fail-on-opt-fallback`.
+;; Returns `(cons 'handled res)` or nil if `a` is not an opt-notes flag.
+(def xac-on-try-parse-flag ((a str) (rest xac-StrList) (opts xac-Opts)) -> any
+  (cond
+    ((equal a "--opt-notes")
+     (cons 'handled (xac-parse-args-loop rest (put opts "opt-notes" t))))
+    ((equal a "--fail-on-opt-fallback")
+     (cons 'handled (xac-parse-args-loop rest (put (put opts "opt-notes" t) "fail-on-opt-fallback" t))))
+    ((equal a "--opt-notes-out")
+     (if (or (null rest) (fx= (len (car rest)) 0))
+       (cons 'handled (cons nil "missing value for --opt-notes-out"))
+       (cons 'handled (xac-parse-args-loop (cdr rest) (put (put opts "opt-notes" t) "opt-notes-out" (car rest))))))
+    ((xac-starts-with-p a "--opt-notes-out=")
+     (let ((v (sub a 16 (len a))))
+       (if (fx= (len v) 0)
+         (cons 'handled (cons nil "missing value for --opt-notes-out"))
+         (cons 'handled (xac-parse-args-loop rest (put (put opts "opt-notes" t) "opt-notes-out" v))))))
+    ((equal a "--opt-notes-fn")
+     (if (null rest)
+       (cons 'handled (cons nil "missing value for --opt-notes-fn"))
+       (let ((r (xac-on-parse-fn-spec (car rest) (get opts "opt-notes-fn-rev"))))
+         (cons 'handled (if (car r) (xac-parse-args-loop (cdr rest) (put (put opts "opt-notes" t) "opt-notes-fn-rev" (cdr r))) r)))))
+    ((xac-starts-with-p a "--opt-notes-fn=")
+     (let ((r (xac-on-parse-fn-spec (sub a 15 (len a)) (get opts "opt-notes-fn-rev"))))
+       (cons 'handled (if (car r) (xac-parse-args-loop rest (put (put opts "opt-notes" t) "opt-notes-fn-rev" (cdr r))) r))))
+    ((equal a "--opt-notes-pass")
+     (if (null rest)
+       (cons 'handled (cons nil "missing value for --opt-notes-pass"))
+       (let ((r (xac-on-split-pass-csv (car rest) 0 (len (car rest)) (get opts "opt-notes-pass-rev"))))
+         (cons 'handled (if (car r) (xac-parse-args-loop (cdr rest) (put (put opts "opt-notes" t) "opt-notes-pass-rev" (cdr r))) r)))))
+    ((xac-starts-with-p a "--opt-notes-pass=")
+     (let* ((v (sub a 17 (len a)))
+            (r (xac-on-split-pass-csv v 0 (len v) (get opts "opt-notes-pass-rev"))))
+       (cons 'handled (if (car r) (xac-parse-args-loop rest (put (put opts "opt-notes" t) "opt-notes-pass-rev" (cdr r))) r))))
+    (t nil)))
+
+;; Effective optimization level string (`"O0"`, `"O1"`, `"Os"`, `"O2"`) matching Layer 1 `M.opt_level`.
+(def xac-on-eff-opt-level ((opts xac-Opts)) -> str
+  (cond
+    ((get opts "o0") "O0")
+    ((get opts "opt-size") "Os")
+    ((get opts "o2") "O2")
+    (t "O1")))
+
+;; True when `opts` represents an executing build (`will-run` per `xa_cli_compile.aln:1864`).
+(def xac-on-will-run-p ((opts xac-Opts)) -> bool
+  (let ((dest (or (get opts "bin") (get opts "out-obj") (get opts "link-exe") (get opts "link-shared") (get opts "link-staticlib"))))
+    (or (not (null (get opts "run")))
+        (and (not (null (get opts "acr"))) (null dest)))))
+
+;; Pre-dispatch conflict validation for `--opt-notes*` / `--fail-on-opt-fallback` (runs BEFORE `--assemble`!).
+(def xac-on-conflict-err ((opts xac-Opts)) -> any
+  (if (not (xac-on-active-p opts))
+    nil
+    (let ((nc (xac-active-non-compile-flag opts))
+          (will-run (xac-on-will-run-p opts)))
+      (cond
+        ((not (null (get opts "assemble")))
+         "--opt-notes cannot be combined with --assemble")
+        ((not (null nc))
+         (cat "--opt-notes cannot be combined with " nc))
+        ((get opts "emit-lib-rt")
+         "--opt-notes cannot be combined with --emit-lib-rt")
+        ((or (not (null (get opts "xao-cache"))) (not (null (get opts "auto-xao"))))
+         "--opt-notes cannot be combined with --xao-cache or --auto-xao")
+        ((xac-freestanding-target-p opts)
+         "--opt-notes is unsupported on bare-metal *-none targets")
+        ((and (xac-windows-target-p opts)
+              (or (not (null (get opts "link-exe"))) (not (null (get opts "link-shared")))))
+         "--opt-notes does not support Windows COFF host-linked (--link-exe/--link-shared) builds; use --out-obj or --link-staticlib")
+        ((and (not (null (get opts "fail-on-opt-fallback"))) (not (equal (xac-on-eff-opt-level opts) "O2")))
+         "--fail-on-opt-fallback requires effective -O2")
+        ((and (not (null (get opts "fail-on-opt-fallback"))) will-run)
+         "--fail-on-opt-fallback cannot be combined with --run or standalone executing builds")
+        ((and (get opts "json") will-run (null (get opts "opt-notes-out")))
+         "--opt-notes --json on an executing build requires --opt-notes-out <path>")
+        ((and (null (get opts "file")) (null (get opts "manifest")))
+         "--opt-notes requires --file <path> or --aln-manifest <path>")
+        (t nil)))))
+
+;;; ============================================================================
+;;; 2. Comment-Span `;; @opt-hot` Annotation Scanner
+;;; ============================================================================
+
+;; True when comment text `txt` (starting at `;`, CR stripped at CRLF) matches `^[ \t]*;+[ \t]*@opt-hot([ \t]+.*)?$`.
+(def- xac-on-hot-cmt-p ((txt str)) -> bool
+  (let* ((n (len txt))
+         (i0 (xac-on-skip-semis txt 0 n))
+         (i1 (xac-on-skip-hws txt i0 n)))
+    (and (fx<= (fx+ i1 8) n)
+         (equal (sub txt i1 (fx+ i1 8)) "@opt-hot")
+         (or (fx= (fx+ i1 8) n)
+             (let ((c (at txt (fx+ i1 8)))) (or (fx= c 32) (fx= c 9)))))))
+
+;; Advance index `i` past leading semicolon bytes (`;`) in comment text `s`.
+(def- xac-on-skip-semis ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx= (at s i) 59)) (xac-on-skip-semis s (fx+ i 1) n) i))
+
+;; Advance index `i` past ASCII space and tab bytes in `s`.
+(def- xac-on-skip-hws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (or (fx= (at s i) 32) (fx= (at s i) 9))) (xac-on-skip-hws s (fx+ i 1) n) i))
+
+;; True when `s[ls..i)` contains only horizontal whitespace (confirming `;` starts a whole comment line).
+(def- xac-on-whole-line-cmt-p ((s str) (start i64)) -> bool
+  (xac-on-whole-line-back s (fx- start 1)))
+
+;; True when only horizontal whitespace precedes comment start `j` back to BOL.
+(def- xac-on-whole-line-back ((s str) (j i64)) -> bool
+  (cond
+    ((fx< j 0) t)
+    ((fx= (at s j) 10) t)
+    ((or (fx= (at s j) 32) (fx= (at s j) 9)) (xac-on-whole-line-back s (fx- j 1)))
+    (t nil)))
+
+;; Extract canonical lowercased function name if spanned form `nd` is `(def|def-|defun|defun-local <name|(<name> ...)> ...)`.
+(def- xac-on-span-def-name ((nd vec)) -> any
+  (if (not (eq (at nd 0) 'list))
+    nil
+    (let ((xs (at nd 1)))
+      (if (not (and (pairp xs) (pairp (cdr xs))))
+        nil
+        (let* ((h (car xs))
+               (hk (at h 0))
+               (hn (if (or (eq hk 'sym) (eq hk 'bsym)) (xac-on-ascii-lower (at h 1)) "")))
+          (if (not (or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local")))
+            nil
+            (let* ((n1 (car (cdr xs))) (k1 (at n1 0)))
+              (cond
+                ((or (eq k1 'sym) (eq k1 'bsym)) (xac-on-ascii-lower (at n1 1)))
+                ((eq k1 'list)
+                 (let ((gxs (at n1 1)))
+                   (if (and (pairp gxs) (or (eq (at (car gxs) 0) 'sym) (eq (at (car gxs) 0) 'bsym)))
+                     (xac-on-ascii-lower (at (car gxs) 1))
+                     nil)))
+                (t nil)))))))))
+
+;; True when spanned form `nd` is a top-level `(module <m> ...)`, returning `(cons mod-name body-forms)` or nil.
+(def- xac-on-span-module-info ((nd vec)) -> any
+  (if (not (eq (at nd 0) 'list))
+    nil
+    (let ((xs (at nd 1)))
+      (if (not (and (pairp xs) (pairp (cdr xs))))
+        nil
+        (let* ((h (car xs)) (hk (at h 0))
+               (hn (if (or (eq hk 'sym) (eq hk 'bsym)) (xac-on-ascii-lower (at h 1)) "")))
+          (if (not (equal hn "module"))
+            nil
+            (let* ((m1 (car (cdr xs))) (mk (at m1 0)))
+              (if (or (eq mk 'sym) (eq mk 'bsym))
+                (cons (xac-on-ascii-lower (at m1 1)) (cdr (cdr xs)))
+                nil))))))))
+
+;; Index top-level `(module <m> ...)` forms by start offset (`par-off -> (cons mod-name body-forms)`) in `O(|tops|)`.
+(def- xac-on-index-mod-scopes ((tops (list vec)) (acc map)) -> map
+  (if (null tops)
+    acc
+    (let* ((f (car tops))
+           (mi (xac-on-span-module-info f)))
+      (xac-on-index-mod-scopes (cdr tops) (if (null mi) acc (put acc (at f 4) mi))))))
+
+;; Advance sorted form cursor `forms` to the first form with start offset `>= pos`, returning the remaining list tail.
+(def- xac-on-advance-forms ((forms (list vec)) (pos i64)) -> (list vec)
+  (cond
+    ((null forms) nil)
+    ((fx>= (at (car forms) 4) pos) forms)
+    (t (xac-on-advance-forms (cdr forms) pos))))
+
+;; Collect every concrete/generic top-level and single-level-module def name from `forms` into `acc` (map `name -> t`).
+(def- xac-on-collect-scanned-defs ((forms (list vec)) (mpfx any) (acc map)) -> map
+  (if (null forms)
+    acc
+    (let* ((f (car forms))
+           (dn (xac-on-span-def-name f))
+           (mi (if (and (null mpfx) (null dn)) (xac-on-span-module-info f) nil)))
+      (cond
+        ((stringp dn)
+         (let ((q (if (stringp mpfx) (cat mpfx "/" dn) dn)))
+           (xac-on-collect-scanned-defs (cdr forms) mpfx (put acc q t))))
+        ((not (null mi))
+         (xac-on-collect-scanned-defs (cdr forms) mpfx
+           (xac-on-collect-scanned-defs (cdr mi) (car mi) acc)))
+        (t (xac-on-collect-scanned-defs (cdr forms) mpfx acc))))))
+
+;; Two-pointer `O(|tops| + |cmts|)` attachment of sorted `@opt-hot` comments to immediately following defs.
+(def- xac-on-attach-cmts-cur ((s str) (path str) (tops-cur (list vec)) (mod-curs map) (cmts (list vec)) (acc xac-StrList)) -> (xac-Result any)
+  (if (null cmts)
+    (cons t (reverse acc))
+    (let* ((cm (car cmts))
+           (txt (at cm 1))
+           (ln (at cm 2))
+           (cstart (at cm 4))
+           (cend (at cm 5))
+           (is-top (at cm 6))
+           (par-off (at cm 7)))
+      (cond
+        ((not (and (xac-on-whole-line-cmt-p s cstart) (xac-on-hot-cmt-p txt)))
+         (xac-on-attach-cmts-cur s path tops-cur mod-curs (cdr cmts) acc))
+        (is-top
+         (let ((t1 (xac-on-advance-forms tops-cur cend)))
+           (if (null t1)
+             (cons nil (cat path ":" (str ln) ": dangling @opt-hot annotation before EOF"))
+             (let ((dn (xac-on-span-def-name (car t1))))
+               (if (null dn)
+                 (cons nil (cat path ":" (str ln) ": @opt-hot must immediately precede a def/def-/defun/defun-local form"))
+                 (xac-on-attach-cmts-cur s path t1 mod-curs (cdr cmts) (cons dn acc)))))))
+        (t
+         (let ((mi (get mod-curs par-off)))
+           (if (null mi)
+             (cons nil (cat path ":" (str ln) ": @opt-hot is only valid at top level or direct body of a single-level (module ...)"))
+             (let ((m1 (xac-on-advance-forms (cdr mi) cend)))
+               (if (null m1)
+                 (cons nil (cat path ":" (str ln) ": dangling @opt-hot annotation before module close ')'"))
+                 (let ((dn (xac-on-span-def-name (car m1))))
+                   (if (null dn)
+                     (cons nil (cat path ":" (str ln) ": @opt-hot must immediately precede a def/def-/defun/defun-local form"))
+                     (xac-on-attach-cmts-cur s path tops-cur (put mod-curs par-off (cons (car mi) m1)) (cdr cmts)
+                       (cons (cat (car mi) "/" dn) acc)))))))))))))
+
+;; Scan one source text `s` (logical path `path`), returning `(cons t (cons hot-names scanned-defs-map))` or `(cons nil err)`.
+(def xac-on-scan-hot-file ((s str) (path str) (defs-acc map)) -> (xac-Result any)
+  (let ((sc (xac-wu-scan-with-comments s)))
+    (if (null sc)
+      (cons t (cons nil defs-acc))
+      (let* ((tops (car sc))
+             (cmts (cdr sc))
+             (mcurs (xac-on-index-mod-scopes tops (map)))
+             (ar (xac-on-attach-cmts-cur s path tops mcurs cmts nil)))
+        (if (null (car ar))
+          ar
+          (cons t (cons (cdr ar) (xac-on-collect-scanned-defs tops nil defs-acc))))))))
+
+;;; ============================================================================
+;;; 3. Wire-Frame Parser & Strict Validator (M .. E)
+;;; ============================================================================
+
+;; Decode one ASCII hex digit byte into `0..15`, or `-1` if invalid.
+(def- xac-on-hex-val ((c i64)) -> i64
+  (cond
+    ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+    (t -1)))
+
+;; Strictly decode a percent-encoded wire field, rejecting unescaped reserved bytes (`<= 0x20` or `>= 0x7F`) or bad `%XX`.
+(def- xac-on-pct-dec-loop ((s str) (i i64) (n i64) (strict bool) (acc xac-StrList)) -> any
+  (if (fx>= i n)
+    (cons 'ok (bytes-concat (reverse acc)))
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 37)
+         (if (fx> (fx+ i 3) n) nil
+           (let ((hi (xac-on-hex-val (at s (fx+ i 1))))
+                 (lo (xac-on-hex-val (at s (fx+ i 2)))))
+             (if (or (fx< hi 0) (fx< lo 0)) nil
+               (xac-on-pct-dec-loop s (fx+ i 3) n strict (cons (bytes-byte (fxor (fx* hi 16) lo)) acc))))))
+        ((and strict (or (fx<= c 32) (fx>= c 127))) nil)
+        (t (xac-on-pct-dec-loop s (fx+ i 1) n strict (cons (bytes-byte c) acc)))))))
+
+;; Strictly decode a percent-encoded wire field (rejecting raw spaces, control bytes, or non-ASCII).
+(def- xac-on-pct-dec-wire ((s str)) -> any
+  (xac-on-pct-dec-loop s 0 (len s) t nil))
+
+;; Return uppercase hex digit for nibble `v` (`0..15`).
+(def- xac-on-hex-dig ((v i64)) -> str
+  (sub "0123456789ABCDEF" v (fx+ v 1)))
+
+;; Percent-encode bytes <= 0x20, '%', >= 0x7F (used for `--opt-notes-debug-map` and `F` origins).
+(def- xac-on-pct-enc-loop ((s str) (i i64) (n i64) (acc xac-StrList)) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((c (at s i)))
+      (if (or (fx<= c 32) (fx= c 37) (fx>= c 127))
+        (xac-on-pct-enc-loop s (fx+ i 1) n
+          (cons (xac-on-hex-dig (fxand c 15)) (cons (xac-on-hex-dig (fxand (fxshr c 4) 15)) (cons "%" acc))))
+        (xac-on-pct-enc-loop s (fx+ i 1) n (cons (bytes-byte c) acc))))))
+
+;; Percent-encode string `s` for wire/debug-map fields.
+(def xac-on-pct-enc ((s str)) -> str
+  (xac-on-pct-enc-loop s 0 (len s) nil))
+
+;; Split a wire record line on tab bytes (`\t`).
+(def- xac-on-split-tabs-loop ((s str) (i i64) (n i64) (acc xac-StrList)) -> xac-StrList
+  (let ((j (string-find s "\t" i)))
+    (if (fx< j 0)
+      (reverse (cons (sub s i n) acc))
+      (xac-on-split-tabs-loop s (fx+ j 1) n (cons (sub s i j) acc)))))
+
+;; Strictly decode every wire field in `fs`, returning `(cons 'ok decoded)` or `nil`.
+(def- xac-on-dec-fields ((fs xac-StrList) (acc xac-StrList)) -> any
+  (if (null fs)
+    (cons 'ok (reverse acc))
+    (let ((d (xac-on-pct-dec-wire (car fs))))
+      (if (null d) nil (xac-on-dec-fields (cdr fs) (cons (cdr d) acc))))))
+
+;; Parse unsigned decimal integer strictly within signed 63-bit fixnum range (`<= 4611686018427387903`), returning `-1` on invalid or overflow.
+(def- xac-on-parse-uint ((s str)) -> i64
+  (let ((n (len s)))
+    (if (fx= n 0) -1 (xac-on-parse-uint-loop s 0 n 0))))
+
+;; Overflow-checked digit accumulator loop for `xac-on-parse-uint` (bounded below 61-bit Alien fixnum max `1152921504606846975`).
+(def- xac-on-parse-uint-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((c (at s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (let ((d (fx- c 48)))
+          (if (or (fx> acc 115292150460684697) (and (fx= acc 115292150460684697) (fx> d 5)))
+            -1
+            (xac-on-parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))
+        -1))))
+
+;; Split wire text strictly on LF (0x0A) preserving exact trailing-byte detection.
+(def- xac-on-split-lf ((s str) (i i64) (n i64) (acc xac-StrList)) -> xac-StrList
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((j (string-find s "\n" i)))
+      (if (fx< j 0)
+        (reverse (cons (sub s i n) acc))
+        (xac-on-split-lf s (fx+ j 1) n (cons (sub s i j) acc))))))
+
+;; Return exact space-delimited closed Design §4 reason-code whitelist for `(pass, kind)`, or `""` when none.
+(def- xac-on-allowed-codes ((pass str) (kind str)) -> str
+  (cond
+    ((equal kind "fallback")
+     (cond
+       ((equal pass "sroa") " sroa_fuel_exhausted closure_fuel_exhausted closure_rewrite_rolled_back ")
+       ((equal pass "ipa") " hof_clone_budget fixnum_clone_budget ret_sroa_clone_budget ")
+       ((equal pass "licm") " reg_pressure_cap ")
+       ((equal pass "loop_vec") " post_ssa_verify_rejected phase_budget_exhausted ")
+       ((equal pass "loop_slp") " reg_pressure_exceeded wide_arm_guard_mismatch wide_arm_build_failed ")
+       ((equal pass "bw") " ssa_dom_recheck_failed ")
+       ((equal pass "pwf") " proof_killed ")
+       ((equal pass "wide_simd")
+        " x64_wide_fast_ra_stripped x64_wide_vec_unallocated x64_wide_inst_unlowered a64_w256_unsupported_op a64_w256_malformed_select a64_w256_split_failed wasm_w256_unsupported_op wasm_w256_malformed_select wasm_w256_split_failed ")
+       (t "")))
+    ((equal kind "info")
+     (cond
+       ((equal pass "sroa") " sroa_fuel_cap_reached alloc_layout_ineligible aggregate_escapes closure_lambda_ineligible closure_escapes ")
+       ((equal pass "ipa") " hof_callee_ineligible fixnum_callee_ineligible ret_sroa_size_limit ret_sroa_ineligible wasm_compact_disabled opt_size_disabled inline_size_guard_1pct ")
+       ((equal pass "licm") " oversized_loop_budget_skip hot_call_const_dropped has_handler has_hcase no_preheader summary_unsafe ")
+       ((equal pass "loop_vec") " phase_budget_cap_reached block_count_limit opt_size_disabled no_loop_vec_attr acr_preempt_disabled non_canonical_iv non_pure_header non_closed_exits loop_shape_unrecognized unsupported_body_pattern ")
+       ((equal pass "loop_slp") " wide_arm_op_unsupported non_invariant_header_param slp_plan_failed ")
+       ((equal pass "bw") " probe_budget_exhausted no_coalesceable_window round_or_growth_cap block_count_limit has_handler ")
+       ((equal pass "pwf") " proof_cleared_at_loop_header no_writable_site_matched opt_size_chain_skipped ")
+       (t "")))
+    (t "")))
+;; True when `(pass, kind, code)` is an exact closed member of the Design §4 reason-code specification.
+(def- xac-on-valid-n-p ((pass str) (kind str) (code str)) -> bool
+  (let ((al (xac-on-allowed-codes pass kind)))
+    (and (fx> (len al) 0) (fx> (len code) 0) (fx< (string-find code " " 0) 0)
+         (fx>= (string-find al (cat " " code " ") 0) 0))))
+;; Parse and validate complete framed wire payload `raw` against expected `(exp-opt exp-tgt exp-route)`.
+;; Returns `(cons t (vec meta s-list d-list o-list i-list f-list u-list a-list n-list))` or `(cons nil err)`.
+(def- xac-on-parse-body ((lines xac-StrList) (meta any) (s-r list) (d-r list) (o-r list) (i-r list)
+                         (f-r list) (u-r list) (a-r list) (n-r list)
+                         (ns i64) (nd i64) (no i64) (ni i64) (nf i64) (nu i64) (na i64) (nn i64)) -> (xac-Result any)
+  (if (null lines)
+    (cons nil "opt-notes: truncated wire frame (missing terminal E record)")
+    (let* ((ln (car lines))
+           (rest (cdr lines))
+           (raw-fs (xac-on-split-tabs-loop ln 0 (len ln) nil))
+           (tag (if (pairp raw-fs) (car raw-fs) ""))
+           (df (if (pairp raw-fs) (xac-on-dec-fields (cdr raw-fs) nil) nil)))
+      (if (null df)
+        (cons nil "opt-notes: invalid percent-escape in wire frame")
+        (let* ((fs (cdr df))
+               (nfld (len fs)))
+          (cond
+            ((equal tag "M") (cons nil "opt-notes: duplicate M header record"))
+            ((equal tag "E")
+             (cond
+               ((not (null rest)) (cons nil "opt-notes: trailing bytes/records after terminal E record"))
+               ((not (fx= nfld 9)) (cons nil "opt-notes: malformed terminal E record"))
+               ((not (and (fx= (xac-on-parse-uint (nth 0 fs)) 1)
+                          (fx= (xac-on-parse-uint (nth 1 fs)) ns)
+                          (fx= (xac-on-parse-uint (nth 2 fs)) nd)
+                          (fx= (xac-on-parse-uint (nth 3 fs)) no)
+                          (fx= (xac-on-parse-uint (nth 4 fs)) ni)
+                          (fx= (xac-on-parse-uint (nth 5 fs)) nf)
+                          (fx= (xac-on-parse-uint (nth 6 fs)) nu)
+                          (fx= (xac-on-parse-uint (nth 7 fs)) na)
+                          (fx= (xac-on-parse-uint (nth 8 fs)) nn)))
+                (cons nil "opt-notes: wire frame count mismatch in terminal E record"))
+               (t (cons t (vec meta (reverse s-r) (reverse d-r) (reverse o-r) (reverse i-r)
+                               (reverse f-r) (reverse u-r) (reverse a-r) (reverse n-r))))))
+            ((equal tag "S")
+             (if (not (and (fx= nfld 3)
+                           (or (equal (nth 1 fs) "u") (equal (nth 1 fs) "l"))
+                           (or (equal (nth 2 fs) "fn") (equal (nth 2 fs) "gen"))))
+               (cons nil "opt-notes: malformed S record")
+               (xac-on-parse-body rest meta (cons fs s-r) d-r o-r i-r f-r u-r a-r n-r
+                 (fx+ ns 1) nd no ni nf nu na nn)))
+            ((equal tag "D")
+             (if (not (fx= nfld 1))
+               (cons nil "opt-notes: malformed D record")
+               (xac-on-parse-body rest meta s-r (cons (nth 0 fs) d-r) o-r i-r f-r u-r a-r n-r
+                 ns (fx+ nd 1) no ni nf nu na nn)))
+            ((equal tag "O")
+             (let ((id (if (fx= nfld 4) (xac-on-parse-uint (nth 0 fs)) -1))
+                   (ep (if (fx= nfld 4) (xac-on-parse-uint (nth 3 fs)) -1)))
+               (if (or (fx< id 0) (fx< ep 0))
+                 (cons nil "opt-notes: malformed O record")
+                 ;; Design §2 wire order: O <inc_id> <air_fn> <owner> <birth_epoch>; internal vec stores (id owner air_fn ep).
+                 (xac-on-parse-body rest meta s-r d-r (cons (vec id (nth 2 fs) (nth 1 fs) ep) o-r) i-r f-r u-r a-r n-r
+                   ns nd (fx+ no 1) ni nf nu na nn))))
+            ((equal tag "I")
+             (let ((cid (if (fx= nfld 5) (xac-on-parse-uint (nth 0 fs)) -1))
+                   (sep (if (fx= nfld 5) (xac-on-parse-uint (nth 1 fs)) -1))
+                   (hid (if (fx= nfld 5) (xac-on-parse-uint (nth 2 fs)) -1))
+                   (dep (if (fx= nfld 5) (xac-on-parse-uint (nth 3 fs)) -1))
+                   (st (if (fx= nfld 5) (nth 4 fs) "")))
+               (if (or (fx< cid 0) (fx< sep 0) (fx< hid 0) (fx< dep 0) (fx< dep sep)
+                       (not (or (equal st "dropped") (equal st "kept"))))
+                 (cons nil "opt-notes: malformed I record")
+                 (xac-on-parse-body rest meta s-r d-r o-r (cons (vec cid sep hid dep st) i-r) f-r u-r a-r n-r
+                   ns nd no (fx+ ni 1) nf nu na nn))))
+            ((equal tag "F")
+             (let ((id (if (fx= nfld 4) (xac-on-parse-uint (nth 0 fs)) -1)))
+               (if (or (fx< id 0) (not (or (equal (nth 3 fs) "u") (equal (nth 3 fs) "l"))))
+                 (cons nil "opt-notes: malformed F record")
+                 (xac-on-parse-body rest meta s-r d-r o-r i-r (cons (vec id (nth 1 fs) (nth 2 fs) (nth 3 fs)) f-r) u-r a-r n-r
+                   ns nd no ni (fx+ nf 1) nu na nn))))
+            ((equal tag "U")
+             (let ((clid (if (fx= nfld 3) (xac-on-parse-uint (nth 0 fs)) -1))
+                   (caid (if (fx= nfld 3) (xac-on-parse-uint (nth 1 fs)) -1))
+                   (ep (if (fx= nfld 3) (xac-on-parse-uint (nth 2 fs)) -1)))
+               (if (or (fx< clid 0) (fx< caid 0) (fx< ep 0))
+                 (cons nil "opt-notes: malformed U record")
+                 (xac-on-parse-body rest meta s-r d-r o-r i-r f-r (cons (vec clid caid ep) u-r) a-r n-r
+                   ns nd no ni nf (fx+ nu 1) na nn))))
+            ((equal tag "A")
+             (if (not (fx= nfld 2))
+               (cons nil "opt-notes: malformed A record")
+               (xac-on-parse-body rest meta s-r d-r o-r i-r f-r u-r (cons fs a-r) n-r
+                 ns nd no ni nf nu (fx+ na 1) nn)))
+            ((equal tag "N")
+             (let ((id (if (fx= nfld 8) (xac-on-parse-uint (nth 0 fs)) -1)))
+               (if (or (fx< id 0) (fx< (xac-on-pass-rank (nth 3 fs)) 0)
+                       (not (xac-on-valid-n-p (nth 3 fs) (nth 4 fs) (nth 5 fs))))
+                 (cons nil "opt-notes: malformed N record")
+                 (xac-on-parse-body rest meta s-r d-r o-r i-r f-r u-r a-r
+                   (cons (vec id (nth 1 fs) (nth 2 fs) (nth 3 fs) (nth 4 fs) (nth 5 fs) (nth 6 fs) (nth 7 fs)) n-r)
+                   ns nd no ni nf nu na (fx+ nn 1)))))
+            (t (cons nil (cat "opt-notes: unknown wire record tag '" tag "'")))))))))
+
+;; Verify cross-table uniqueness and referential integrity across parsed `S`, `O`, `I`, `F`, `U`, and `N` tables.
+(def- xac-on-chk-uniq-s ((ss list) (seen map)) -> any
+  (if (null ss) nil
+    (let* ((r (car ss)) (k (cat (nth 0 r) "\t" (nth 2 r))))
+      (if (has seen k) "opt-notes: duplicate S record in wire frame" (xac-on-chk-uniq-s (cdr ss) (put seen k t))))))
+
+;; Build unique `O` map (`id -> o-vec`), failing closed on duplicate `inc_id`.
+(def- xac-on-chk-uniq-o ((os list) (om map)) -> (xac-Result any)
+  (if (null os) (cons t om)
+    (let* ((r (car os)) (id (at r 0)))
+      (if (or (fx<= id 0) (has om id))
+        (cons nil "opt-notes: duplicate or invalid O inc_id in wire frame")
+        (xac-on-chk-uniq-o (cdr os) (put om id r))))))
+
+;; Verify `F` records have unique `inc_id`s present in `O` with consistent `(owner, air_fn)`; returns `(cons t f-ids)` or `(cons nil err)`.
+(def- xac-on-chk-f-refs ((fs list) (om map) (seen map)) -> (xac-Result any)
+  (if (null fs) (cons t seen)
+    (let* ((fv (car fs)) (id (at fv 0)) (ov (get om id)))
+      (cond
+        ((has seen id) (cons nil "opt-notes: duplicate F inc_id in wire frame"))
+        ((null ov) (cons nil "opt-notes: F record references undefined O inc_id"))
+        ((not (and (equal (at fv 1) (at ov 1)) (equal (at fv 2) (at ov 2))))
+         (cons nil "opt-notes: F record owner/air_fn mismatches O record"))
+        (t (xac-on-chk-f-refs (cdr fs) om (put seen id t)))))))
+
+;; Verify `I` records reference valid `O` `inc_id`s, `birth_ep <= edge_ep`, forward same-epoch order, and exact `kept`/`dropped` vs `F`.
+(def- xac-on-chk-i-refs ((is list) (om map) (f-ids map)) -> any
+  (if (null is) nil
+    (let* ((e (car is)) (cid (at e 0)) (sep (at e 1)) (hid (at e 2)) (dep (at e 3)) (st (at e 4))
+           (co (get om cid)) (ho (get om hid)) (exp-st (if (has f-ids cid) "kept" "dropped")))
+      (cond
+        ((or (null co) (null ho)) "opt-notes: I record references undefined O inc_id")
+        ((or (fx< sep (at co 3)) (fx< dep (at ho 3))) "opt-notes: I edge precedes incarnation birth epoch")
+        ((and (fx= sep dep) (fx>= cid hid)) "opt-notes: non-forward same-epoch I edge")
+        ((not (equal st exp-st)) "opt-notes: I record kept/dropped status disagrees with surviving F table")
+        (t (xac-on-chk-i-refs (cdr is) om f-ids))))))
+
+;; Verify `U` records reference valid `O` `inc_id`s with `ep >= caller_birth_ep` and `ep >= clone_birth_ep`.
+(def- xac-on-chk-u-refs ((us list) (om map)) -> any
+  (if (null us) nil
+    (let* ((e (car us)) (clid (at e 0)) (caid (at e 1)) (ep (at e 2))
+           (co (get om clid)) (ho (get om caid)))
+      (cond
+        ((or (null co) (null ho)) "opt-notes: U record references undefined O inc_id")
+        ((or (fx< ep (at ho 3)) (fx< ep (at co 3))) "opt-notes: U edge precedes incarnation birth epoch")
+        (t (xac-on-chk-u-refs (cdr us) om))))))
+
+;; Collect valid owner names across `S` and `O` tables for `A` referential validation.
+(def- xac-on-valid-a-owners ((ss list) (os list) (m map)) -> map
+  (cond
+    ((pairp ss) (xac-on-valid-a-owners (cdr ss) os (put m (at (car ss) 0) t)))
+    ((pairp os) (xac-on-valid-a-owners nil (cdr os) (put m (at (car os) 1) t)))
+    (t m)))
+
+;; Verify `A` affected-owner records carry the permitted module reason `inline_size_guard_1pct` and a real owner in `S`/`O`.
+(def- xac-on-chk-a-refs ((as list) (vown map)) -> any
+  (if (null as) nil
+    (let* ((a (car as)) (code (nth 0 a)) (own (nth 1 a)))
+      (cond
+        ((not (equal code "inline_size_guard_1pct")) "opt-notes: A record carries unrecognized module reason")
+        ((or (fx= (len own) 0) (not (has vown own))) "opt-notes: A record references unknown affected owner")
+        (t (xac-on-chk-a-refs (cdr as) vown))))))
+
+;; Verify `N` records reference valid `O` `inc_id`s (or explicit module info sentinel `id=0`, `ipa/info/inline_size_guard_1pct`).
+(def- xac-on-chk-n-refs ((ns list) (om map)) -> any
+  (if (null ns) nil
+    (let* ((nv (car ns)) (id (at nv 0)) (own (at nv 1)) (afn (at nv 2))
+           (pass (at nv 3)) (kind (at nv 4)) (code (at nv 5)))
+      (cond
+        ((fx= id 0)
+         (if (and (equal own "module") (equal afn "module")
+                  (equal pass "ipa") (equal kind "info") (equal code "inline_size_guard_1pct"))
+           (xac-on-chk-n-refs (cdr ns) om)
+           "opt-notes: N record uses id=0 for invalid non-module or non-info note"))
+        (t (let ((ov (get om id)))
+             (cond
+               ((null ov) "opt-notes: N record references undefined O inc_id")
+               ((not (and (equal own (at ov 1)) (equal afn (at ov 2))))
+                "opt-notes: N record owner/air_fn mismatches O record")
+               (t (xac-on-chk-n-refs (cdr ns) om)))))))))
+
+;; Run full cross-table integrity checks on parsed frame vector `fr`.
+(def- xac-on-validate-frame ((fr vec)) -> (xac-Result any)
+  (let ((es (xac-on-chk-uniq-s (at fr 1) (map))))
+    (if (not (null es))
+      (cons nil es)
+      (let ((or1 (xac-on-chk-uniq-o (at fr 3) (map))))
+        (if (null (car or1))
+          or1
+          (let* ((om (cdr or1))
+                 (fr1 (xac-on-chk-f-refs (at fr 5) om (map))))
+            (if (null (car fr1))
+              fr1
+              (let ((err (or (xac-on-chk-i-refs (at fr 4) om (cdr fr1))
+                             (xac-on-chk-u-refs (at fr 6) om)
+                             (xac-on-chk-a-refs (at fr 7) (xac-on-valid-a-owners (at fr 1) (at fr 3) (map)))
+                             (xac-on-chk-n-refs (at fr 8) om))))
+                (if (not (null err)) (cons nil err) (cons t fr))))))))))
+
+;; Parse and validate a complete framed wire payload `raw` against expected `(exp-opt exp-tgt exp-route)`.
+(def xac-on-parse-frame ((raw str) (exp-opt str) (exp-tgt str) (exp-route str)) -> (xac-Result any)
+  (let ((n (len raw)))
+    (cond
+      ((or (fx= n 0) (not (fx= (at raw (fx- n 1)) 10)))
+       (cons nil "opt-notes: empty or unterminated wire frame"))
+      (t
+       (let* ((lines (xac-on-split-lf raw 0 n nil))
+              (ln0 (car lines))
+              (fs0 (xac-on-split-tabs-loop ln0 0 (len ln0) nil))
+              (df0 (if (and (pairp fs0) (equal (car fs0) "M")) (xac-on-dec-fields (cdr fs0) nil) nil)))
+         (if (or (null df0) (not (fx= (len (cdr df0)) 3)))
+           (cons nil "opt-notes: missing or malformed leading M header record")
+           (let* ((m (cdr df0))
+                  (mo (nth 0 m)) (mt (nth 1 m)) (mr (nth 2 m)))
+             (cond
+               ((not (equal mo exp-opt))
+                (cons nil (cat "opt-notes: wire M.opt_level '" mo "' does not match expected '" exp-opt "'")))
+               ((not (equal mt exp-tgt))
+                (cons nil (cat "opt-notes: wire M.target '" mt "' does not match expected '" exp-tgt "'")))
+               ((not (equal mr exp-route))
+                (cons nil (cat "opt-notes: wire M.route '" mr "' does not match expected '" exp-route "'")))
+               (t (let ((br (xac-on-parse-body (cdr lines) m nil nil nil nil nil nil nil nil 0 0 0 0 0 0 0 0)))
+                    (if (null (car br)) br (xac-on-validate-frame (cdr br)))))))))))))
+
+;;; ============================================================================
+;;; 4. Actionable Cause Catalog, Raw-Byte Merge Sort & UTF-8-Aware JSON Encoder
+;;; ============================================================================
+
+;; Map every closed pass reason_code to a concise, actionable cause string.
+(def xac-on-cause-for ((code str)) -> str
+  (cond
+    ((equal code "sroa_fuel_exhausted") "Aggregate SROA hit its 6-round cap with promotable non-escaping roots remaining; flatten deeply nested temporary structs.")
+    ((equal code "sroa_fuel_cap_reached") "Aggregate SROA reached its 6-round cap; remaining roots escaped.")
+    ((equal code "alloc_layout_ineligible") "Aggregate allocation layout was ineligible for scalar replacement.")
+    ((equal code "aggregate_escapes") "Aggregate allocation escaped its defining function and could not be scalar-replaced.")
+    ((equal code "closure_fuel_exhausted") "Local closure devirtualization hit its 8-step cap with promotable closures remaining; split chained closure helpers.")
+    ((equal code "closure_rewrite_rolled_back") "Local closure devirtualization rolled back due to callee/tail gate or remaining unpacked references; keep local lambdas small and non-escaping.")
+    ((equal code "closure_lambda_ineligible") "Local closure lambda body was ineligible for capture unpacking.")
+    ((equal code "closure_escapes") "Local closure escaped its defining function and could not be devirtualized.")
+    ((equal code "hof_clone_budget") "HOF closure specialization exceeded clone budget (4 per callee or 24 per module); reduce distinct closure shapes or factor shared helpers.")
+    ((equal code "hof_callee_ineligible") "HOF callee or closure capture environment was ineligible for specialization.")
+    ((equal code "fixnum_clone_budget") "Fixnum specialization exceeded the 64-clone per-module budget; reduce distinct fixnum-specialized callees or add explicit i64 types.")
+    ((equal code "fixnum_callee_ineligible") "Callee was ineligible for fixnum-guard specialization.")
+    ((equal code "ret_sroa_clone_budget") "Return-SROA exceeded clone budget (64 clones or 24000 instructions); simplify multi-value return wrappers.")
+    ((equal code "ret_sroa_size_limit") "Callee exceeded the return-SROA instruction size limit.")
+    ((equal code "ret_sroa_ineligible") "Callee return shape was ineligible for return-value scalar replacement.")
+    ((equal code "wasm_compact_disabled") "Optimization pass disabled under --wasm-compact size mode.")
+    ((equal code "inline_size_guard_1pct") "M4b private AIR-H inline batch exceeded the 1% size guard and was declined.")
+    ((equal code "reg_pressure_cap") "LICM dropped non-constant invariant hoist(s) to stay within GP (<=9) / FP (<=8) register pressure; reduce live values across the loop.")
+    ((equal code "oversized_loop_budget_skip") "LICM skipped optional hoists on an oversized loop body.")
+    ((equal code "hot_call_const_dropped") "LICM kept extra constant materializations inside a call-containing loop.")
+    ((equal code "has_handler") "Optimization skipped because function contains an exception handler.")
+    ((equal code "has_hcase") "Optimization skipped because function contains an h.case dispatch.")
+    ((equal code "no_preheader") "LICM skipped loop lacking a dedicated preheader block.")
+    ((equal code "summary_unsafe") "LICM skipped loop whose body summary was not speculation-safe.")
+    ((equal code "post_ssa_verify_rejected") "Matched SIMD or trace loop rewrite failed post-rewrite SSA dominance verification and rolled back.")
+    ((equal code "phase_budget_exhausted") "Loop vectorization hit its 4-iteration budget with an eligible SIMD loop remaining; split the function into smaller kernels.")
+    ((equal code "phase_budget_cap_reached") "Loop vectorization reached its 4-iteration budget with no further SIMD candidate.")
+    ((equal code "block_count_limit") "Optimization skipped because function exceeded its block-count limit.")
+    ((equal code "opt_size_disabled") "Optimization disabled under -Os / wasm-compact size mode.")
+    ((equal code "no_loop_vec_attr") "Loop vectorization disabled by no-loop-vec attribute.")
+    ((equal code "acr_preempt_disabled") "Two-latch loop vectorization disabled under preemptive ACR polling.")
+    ((equal code "non_canonical_iv") "Loop induction variable was not in canonical counted form.")
+    ((equal code "non_pure_header") "Loop header was not pure and could not be vectorized.")
+    ((equal code "non_closed_exits") "Loop exits were not single-closed for SIMD vectorization.")
+    ((equal code "loop_shape_unrecognized") "Loop control-flow shape was not recognized for SIMD vectorization.")
+    ((equal code "unsupported_body_pattern") "Loop body contained an operation or access pattern unsupported by SIMD vectorization.")
+    ((equal code "reg_pressure_exceeded") "SLP vector body exceeded register-pressure budget (XMM > 14 or GPR > 11); split independent accumulators or reduce live values across the loop.")
+    ((equal code "wide_arm_guard_mismatch") "Wider 256/512-bit SLP arm failed guard/overflow subsumption and fell back to a narrower SIMD width.")
+    ((equal code "wide_arm_build_failed") "Wider 256/512-bit SLP arm failed dual-width construction and fell back to a narrower SIMD width.")
+    ((equal code "wide_arm_op_unsupported") "Wider 256/512-bit SLP arm declined because a vector operation is unsupported at that width.")
+    ((equal code "non_invariant_header_param") "Two-latch SLP skipped because a non-IV header parameter was not loop-invariant.")
+    ((equal code "slp_plan_failed") "Two-latch SLP could not form a valid vector lane plan for the loop body.")
+    ((equal code "ssa_dom_recheck_failed") "Bounds-check window coalescing failed original-region SSA dominance recheck and rolled back.")
+    ((equal code "probe_budget_exhausted") "Bounds-check window coalescing reached its 256-head probe budget.")
+    ((equal code "no_coalesceable_window") "No adjacent straight-line bounds-check window qualified for coalescing.")
+    ((equal code "round_or_growth_cap") "Bounds-check window coalescing stopped at its round or block-growth cap.")
+    ((equal code "proof_killed") "Proven-writable FBIP ownership proof was killed by an intervening heap write or non-read-only call; reorder read-only work or split mutations.")
+    ((equal code "proof_cleared_at_loop_header") "Proven-writable FBIP proof was reset at a loop-header cycle barrier.")
+    ((equal code "no_writable_site_matched") "No FBIP writable-probe site matched the ownership-elision pattern.")
+    ((equal code "opt_size_chain_skipped") "FBIP store-chain fusion skipped under -Os / wasm-compact.")
+    ((equal code "x64_wide_fast_ra_stripped") "x86-64 fast register allocator stripped wide AVX-512/AVX2 arm(s); reduce function complexity to avoid fast RA.")
+    ((equal code "x64_wide_vec_unallocated") "Wide AVX-512/AVX2 vector operand spilled or missed vector register allocation, stripping the wide arm; reduce live vector values.")
+    ((equal code "x64_wide_inst_unlowered") "Wide AVX-512/AVX2 instruction failed backend legalization and stripped the wide arm.")
+    ((equal code "a64_w256_unsupported_op") "AArch64 2x128-bit NEON wide-arm legalization encountered an unsupported wide op and stripped the 256-bit arm.")
+    ((equal code "a64_w256_malformed_select") "AArch64 2x128-bit NEON wide-arm legalization rejected a malformed wide select and stripped the 256-bit arm.")
+    ((equal code "a64_w256_split_failed") "AArch64 2x128-bit NEON wide-arm legalization failed splitting wide ops and stripped the 256-bit arm.")
+    ((equal code "wasm_w256_unsupported_op") "Wasm32 2x128-bit SIMD128 wide-arm legalization encountered an unsupported wide op and stripped the 256-bit arm.")
+    ((equal code "wasm_w256_malformed_select") "Wasm32 2x128-bit SIMD128 wide-arm legalization rejected a malformed wide select and stripped the 256-bit arm.")
+    ((equal code "wasm_w256_split_failed") "Wasm32 2x128-bit SIMD128 wide-arm legalization failed splitting wide ops and stripped the 256-bit arm.")
+    (t "Optimization pass declined or rolled back a transformation.")))
+
+;; Lexicographic raw-byte comparison of strings `a` and `b`: -1, 0, or 1.
+(def- xac-on-str-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
+  (cond
+    ((and (fx>= i na) (fx>= i nb)) 0)
+    ((fx>= i na) -1)
+    ((fx>= i nb) 1)
+    (t (let ((ca (at a i)) (cb (at b i)))
+         (cond ((fx< ca cb) -1) ((fx> ca cb) 1) (t (xac-on-str-cmp-loop a b (fx+ i 1) na nb)))))))
+
+;; Lexicographically compare raw byte strings `a` and `b` (-1, 0, or 1).
+(def xac-on-str-cmp ((a str) (b str)) -> i64
+  (xac-on-str-cmp-loop a b 0 (len a) (len b)))
+
+;; Bottom-up O(K log K) merge sort using comparator `cmp` (`(cmp x y) <= 0`).
+(def- xac-on-ms-merge ((a list) (b list) (cmp any) (acc list)) -> list
+  (cond
+    ((null a) (xac-on-rev-app acc b))
+    ((null b) (xac-on-rev-app acc a))
+    ((fx<= (cmp (car a) (car b)) 0) (xac-on-ms-merge (cdr a) b cmp (cons (car a) acc)))
+    (t (xac-on-ms-merge a (cdr b) cmp (cons (car b) acc)))))
+
+;; Prepend reversed list `rev` onto `tail` in linear time.
+(def- xac-on-rev-app ((rev list) (tail list)) -> list
+  (if (null rev) tail (xac-on-rev-app (cdr rev) (cons (car rev) tail))))
+
+;; Wrap each element of `xs` into a singleton run for bottom-up merge sort.
+(def- xac-on-ms-runs ((xs list) (acc list)) -> list
+  (if (null xs) (reverse acc) (xac-on-ms-runs (cdr xs) (cons (list (car xs)) acc))))
+
+;; Merge adjacent sorted runs in `runs` using comparator `cmp`.
+(def- xac-on-ms-pass ((runs list) (cmp any) (acc list)) -> list
+  (cond
+    ((null runs) (reverse acc))
+    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    (t (xac-on-ms-pass (cdr (cdr runs)) cmp (cons (xac-on-ms-merge (car runs) (car (cdr runs)) cmp nil) acc)))))
+
+;; Repeatedly merge runs until at most one sorted list remains.
+(def- xac-on-ms-loop ((runs list) (cmp any)) -> list
+  (cond
+    ((null runs) nil)
+    ((null (cdr runs)) (car runs))
+    (t (xac-on-ms-loop (xac-on-ms-pass runs cmp nil) cmp))))
+
+;; Deterministic bottom-up `O(n log n)` merge sort using comparator `cmp`.
+(def xac-on-merge-sort ((xs list) (cmp any)) -> list
+  (if (or (null xs) (null (cdr xs))) xs (xac-on-ms-loop (xac-on-ms-runs xs nil) cmp)))
+
+;; Linear deduplication over sorted raw string list.
+(def- xac-on-dedup-strs ((xs xac-StrList) (prev any) (acc xac-StrList)) -> xac-StrList
+  (cond
+    ((null xs) (reverse acc))
+    ((and (stringp prev) (equal (car xs) prev)) (xac-on-dedup-strs (cdr xs) prev acc))
+    (t (xac-on-dedup-strs (cdr xs) (car xs) (cons (car xs) acc)))))
+
+;; Return sorted, deduplicated raw-byte list of strings from `xs`.
+(def xac-on-sort-uniq-strs ((xs xac-StrList)) -> xac-StrList
+  (xac-on-dedup-strs (xac-on-merge-sort xs (lambda ((a str) (b str)) -> i64 (xac-on-str-cmp a b))) nil nil))
+
+;; True when `s` is strictly valid UTF-8 (RFC 3629: no overlongs, no surrogates, no > U+10FFFF).
+(def- xac-on-utf8-cont-p ((s str) (i i64) (n i64)) -> bool
+  (and (fx< i n) (fx= (fxand (at s i) 192) 128)))
+
+;; Validate strict UTF-8 byte sequences in `s[i..n)`.
+(def- xac-on-valid-utf8-loop ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b0 (at s i)))
+      (cond
+        ((fx< b0 128) (xac-on-valid-utf8-loop s (fx+ i 1) n))
+        ((and (fx>= b0 194) (fx<= b0 223))
+         (if (xac-on-utf8-cont-p s (fx+ i 1) n) (xac-on-valid-utf8-loop s (fx+ i 2) n) nil))
+        ((and (fx>= b0 224) (fx<= b0 239))
+         (if (and (xac-on-utf8-cont-p s (fx+ i 1) n) (xac-on-utf8-cont-p s (fx+ i 2) n))
+           (let ((b1 (at s (fx+ i 1))))
+             (if (or (and (fx= b0 224) (fx< b1 160)) (and (fx= b0 237) (fx>= b1 160)))
+               nil (xac-on-valid-utf8-loop s (fx+ i 3) n)))
+           nil))
+        ((and (fx>= b0 240) (fx<= b0 244))
+         (if (and (xac-on-utf8-cont-p s (fx+ i 1) n) (xac-on-utf8-cont-p s (fx+ i 2) n) (xac-on-utf8-cont-p s (fx+ i 3) n))
+           (let ((b1 (at s (fx+ i 1))))
+             (if (or (and (fx= b0 240) (fx< b1 144)) (and (fx= b0 244) (fx>= b1 144)))
+               nil (xac-on-valid-utf8-loop s (fx+ i 4) n)))
+           nil))
+        (t nil)))))
+
+;; True when byte string `s` is strictly valid UTF-8.
+(def xac-on-valid-utf8-p ((s str)) -> bool
+  (xac-on-valid-utf8-loop s 0 (len s)))
+
+;; Lowercase hex encoding of raw bytes `s` (empty string `""` when valid UTF-8 for `"symbols[].bytes_hex"`).
+(def- xac-on-lhex-dig ((v i64)) -> str (sub "0123456789abcdef" v (fx+ v 1)))
+
+;; Format raw bytes of `s[i..n)` as lowercase hex pairs into `acc`.
+(def- xac-on-bytes-hex-loop ((s str) (i i64) (n i64) (acc xac-StrList)) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (let ((c (at s i)))
+      (xac-on-bytes-hex-loop s (fx+ i 1) n
+        (cons (xac-on-lhex-dig (fxand c 15)) (cons (xac-on-lhex-dig (fxand (fxshr c 4) 15)) acc))))))
+
+;; Return `""` for valid UTF-8 symbol `s`, or lowercase hex bytes for non-UTF-8.
+(def xac-on-sym-bytes-hex ((s str)) -> str
+  (if (xac-on-valid-utf8-p s) "" (xac-on-bytes-hex-loop s 0 (len s) nil)))
+
+;; UTF-8-aware JSON string escaper: preserves valid UTF-8 multibyte sequences verbatim (e.g. C3 BF -> 'ÿ'),
+;; escapes lone non-UTF-8 bytes (e.g. 0xFF -> "\u00ff") and standard JSON control/quote/backslash chars.
+(def- xac-on-json-esc-loop ((s str) (i i64) (n i64) (utf8-ok bool) (acc xac-StrList)) -> str
+  (if (fx>= i n)
+    (cat "\"" (bytes-concat (reverse acc)) "\"")
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 34) (xac-on-json-esc-loop s (fx+ i 1) n utf8-ok (cons "\\\"" acc)))
+        ((fx= c 92) (xac-on-json-esc-loop s (fx+ i 1) n utf8-ok (cons "\\\\" acc)))
+        ((fx= c 8)  (xac-on-json-esc-loop s (fx+ i 1) n utf8-ok (cons "\\b" acc)))
+        ((fx= c 12) (xac-on-json-esc-loop s (fx+ i 1) n utf8-ok (cons "\\f" acc)))
+        ((fx= c 10) (xac-on-json-esc-loop s (fx+ i 1) n utf8-ok (cons "\\n" acc)))
+        ((fx= c 13) (xac-on-json-esc-loop s (fx+ i 1) n utf8-ok (cons "\\r" acc)))
+        ((fx= c 9)  (xac-on-json-esc-loop s (fx+ i 1) n utf8-ok (cons "\\t" acc)))
+        ((or (fx< c 32) (and (not utf8-ok) (fx>= c 127)))
+         (xac-on-json-esc-loop s (fx+ i 1) n utf8-ok
+           (cons (cat "\\u00" (xac-on-lhex-dig (fxand (fxshr c 4) 15)) (xac-on-lhex-dig (fxand c 15))) acc)))
+        (t (xac-on-json-esc-loop s (fx+ i 1) n utf8-ok (cons (bytes-byte c) acc)))))))
+
+;; Encode byte string `s` as a valid JSON string literal (replacing invalid UTF-8 with U+FFFD).
+(def xac-on-json-str ((s str)) -> str
+  (xac-on-json-esc-loop s 0 (len s) (xac-on-valid-utf8-p s) nil))
+
+;;; ============================================================================
+;;; 5. Incarnation-Exact Epoch Graph, Source-Reserved Seeding & Sink-Split Shards
+;;; ============================================================================
+
+;; Node key string `"<inc_id>@<epoch>"`.
+(def- xac-on-nk ((id i64) (ep i64)) -> str (cat (str id) "@" (str ep)))
+
+;; Find global max epoch across `O`, `I`, and `U` records.
+(def- xac-on-max-ep-o ((os list) (m i64)) -> i64
+  (if (null os) m (let ((e (at (car os) 3))) (xac-on-max-ep-o (cdr os) (if (fx> e m) e m)))))
+;; Compute maximum epoch referenced across inline `I` edges.
+(def- xac-on-max-ep-i ((is list) (m i64)) -> i64
+  (if (null is) m
+    (let* ((e1 (at (car is) 1)) (e2 (at (car is) 3)) (mx (if (fx> e1 e2) e1 e2)))
+      (xac-on-max-ep-i (cdr is) (if (fx> mx m) mx m)))))
+;; Compute maximum epoch referenced across clone-use `U` edges.
+(def- xac-on-max-ep-u ((us list) (m i64)) -> i64
+  (if (null us) m (let ((e (at (car us) 2))) (xac-on-max-ep-u (cdr us) (if (fx> e m) e m)))))
+
+;; Build incarnation maps from `O` records (`O\t<id>\t<owner>\t<air_fn>\t<ep>`): `#(by-id by-owner by-afn)`.
+(def- xac-on-index-o ((os list) (by-id map) (by-own map) (by-afn map)) -> vec
+  (if (null os)
+    (vec by-id by-own by-afn)
+    (let* ((r (car os)) (id (at r 0)) (own (at r 1)) (afn (at r 2)))
+      (xac-on-index-o (cdr os) (put by-id id r)
+        (put by-own own (cons id (get by-own own)))
+        (put by-afn afn (cons id (get by-afn afn)))))))
+
+;; Build `S` map (`name -> (cons origin fn|gen)`), `D` set (`name -> t`), and `F` map (`inc_id -> f-vec`).
+(def- xac-on-index-s ((ss list) (m map)) -> map
+  (if (null ss) m (xac-on-index-s (cdr ss) (put m (nth 0 (car ss)) (cons (nth 1 (car ss)) (nth 2 (car ss)))))))
+;; Index dead-shaken `D` names into map `m`.
+(def- xac-on-index-d ((ds xac-StrList) (m map)) -> map
+  (if (null ds) m (xac-on-index-d (cdr ds) (put m (car ds) t))))
+;; Index surviving `F` records by `inc_id` into map `m`.
+(def- xac-on-index-f ((fs list) (m map)) -> map
+  (if (null fs) m (xac-on-index-f (cdr fs) (put m (at (car fs) 0) (car fs)))))
+
+;; Add directed edge `u -> v` into adjacency map `adj`.
+(def- xac-on-add-edge ((adj map) (u str) (v str)) -> map
+  (put adj u (cons v (get adj u))))
+
+;; Append `(id . ep)` reference pair into flat list `acc` (counting total references in `O(1)`).
+(def- xac-on-ep-push-o ((os list) (acc list)) -> list
+  (if (null os) acc (let ((r (car os))) (xac-on-ep-push-o (cdr os) (cons (cons (at r 0) (at r 3)) acc)))))
+
+;; Collect `(id . ep)` pairs from `I` inline edges.
+(def- xac-on-ep-push-i ((is list) (acc list)) -> list
+  (if (null is) acc
+    (let ((e (car is))) (xac-on-ep-push-i (cdr is) (cons (cons (at e 2) (at e 3)) (cons (cons (at e 0) (at e 1)) acc))))))
+
+;; Collect BOTH `(clone_id . u_ep)` and `(caller_id . u_ep)` from `U` clone-use edges so same-epoch forward reuse stays strictly non-retroactive.
+(def- xac-on-ep-push-u ((us list) (acc list)) -> list
+  (if (null us) acc
+    (let ((e (car us)))
+      (xac-on-ep-push-u (cdr us) (cons (cons (at e 0) (at e 2)) (cons (cons (at e 1) (at e 2)) acc))))))
+
+;; Collect `(id . emax)` pairs from surviving `F` records.
+(def- xac-on-ep-push-f ((fs list) (emax i64) (acc list)) -> list
+  (if (null fs) acc (xac-on-ep-push-f (cdr fs) emax (cons (cons (at (car fs) 0) emax) acc))))
+
+;; Scatter `(id . ep)` pairs into bucket vector `b[0..emax]` in `O(|pairs|)`.
+(def- xac-on-ep-scatter ((ps list) (b vec)) -> vec
+  (if (null ps) b
+    (let* ((p (car ps)) (ep (cdr p)))
+      (xac-on-ep-scatter (cdr ps) (vec-set b ep (cons (car p) (at b ep)))))))
+
+;; Drain bucket `ids` at epoch `ep` (called from `emax` down to `0`) prepending deduplicated ascending epochs into `by-id`.
+(def- xac-on-ep-drain-one ((ids (list i64)) (ep i64) (by-id map)) -> map
+  (if (null ids) by-id
+    (let* ((id (car ids)) (cur (get by-id id))
+           (m1 (if (and (pairp cur) (fx= (car cur) ep)) by-id (put by-id id (cons ep cur)))))
+      (xac-on-ep-drain-one (cdr ids) ep m1))))
+
+;; Sweep buckets `ep = emax..0` in `O(emax + |pairs|)` building strictly ascending per-incarnation epoch lists with ZERO comparison sort!
+(def- xac-on-ep-sweep-desc ((b vec) (ep i64) (by-id map)) -> map
+  (if (fx< ep 0) by-id
+    (let ((xs (at b ep)))
+      (xac-on-ep-sweep-desc b (fx- ep 1) (if (null xs) by-id (xac-on-ep-drain-one xs ep by-id))))))
+
+;; One 8-bit LSD radix pass over `(id . ep)` pairs at bit shift `sh` (`O(|ps| + 256)`).
+(def- xac-on-radix-scatter ((ps list) (sh i64) (b vec)) -> vec
+  (if (null ps) b
+    (let* ((p (car ps)) (k (fxand (fxshr (cdr p) sh) 255)))
+      (xac-on-radix-scatter (cdr ps) sh (vec-set b k (cons p (at b k)))))))
+
+;; Reverse-prepend arbitrary list `xs` onto `acc`.
+(def- xac-on-rev-prepend-any ((xs list) (acc list)) -> list
+  (if (null xs) acc (xac-on-rev-prepend-any (cdr xs) (cons (car xs) acc))))
+
+;; Concatenate radix buckets `255..0` reversing each bucket into `acc` (preserves LSD stability in `O(|ps| + 256)`).
+(def- xac-on-radix-gather ((b vec) (k i64) (acc list)) -> list
+  (if (fx< k 0) acc
+    (xac-on-radix-gather b (fx- k 1) (xac-on-rev-prepend-any (at b k) acc))))
+
+;; 8-pass byte LSD radix sort on `(id . ep)` pairs (`O(|ps|)` linear time for arbitrary 64-bit sparse epochs!).
+(def- xac-on-radix-sort-eps ((ps list) (sh i64)) -> list
+  (if (fx>= sh 64) ps
+    (xac-on-radix-sort-eps (xac-on-radix-gather (xac-on-radix-scatter ps sh (vec-make 256 nil)) 255 nil) (fx+ sh 8))))
+
+;; Group descending `(id . ep)` pairs (from reversed radix output) into deduplicated ascending per-id lists in `O(|ps|)`.
+(def- xac-on-ep-group-desc ((ps list) (by-id map)) -> map
+  (if (null ps) by-id
+    (let* ((p (car ps)) (id (car p)) (ep (cdr p)) (cur (get by-id id))
+           (m1 (if (and (pairp cur) (fx= (car cur) ep)) by-id (put by-id id (cons ep cur)))))
+      (xac-on-ep-group-desc (cdr ps) m1))))
+
+;; Build strictly ascending per-incarnation epoch map in guaranteed `O(|V| + |E|)` linear time (counting bucket or LSD radix, ZERO comparison sort!).
+(def- xac-on-build-ep-lists ((o-list list) (i-list list) (u-list list) (f-list list) (emax i64)) -> map
+  (let* ((ps (xac-on-ep-push-f f-list emax (xac-on-ep-push-u u-list (xac-on-ep-push-i i-list (xac-on-ep-push-o o-list nil)))))
+         (n (len ps)))
+    (if (fx<= emax (fx+ (fx* n 4) 1024))
+      (xac-on-ep-sweep-desc (xac-on-ep-scatter ps (vec-make (fx+ emax 1) nil)) emax (map))
+      (xac-on-ep-group-desc (reverse (xac-on-radix-sort-eps ps 0)) (map)))))
+
+;; Chain strictly ascending referenced epochs `eps` for incarnation `id` in `O(|eps|)`.
+(def- xac-on-chain-eps ((id i64) (eps (list i64)) (fwd map) (rev map)) -> (pair map map)
+  (if (or (null eps) (null (cdr eps)))
+    (cons fwd rev)
+    (let ((u (xac-on-nk id (car eps))) (v (xac-on-nk id (car (cdr eps)))))
+      (xac-on-chain-eps id (cdr eps) (xac-on-add-edge fwd u v) (xac-on-add-edge rev v u)))))
+
+;; Build sparse Layer-2 forward identity carries for every incarnation in `ids` in `O(|V| + |E|)`.
+(def- xac-on-add-sparse-carries ((ids (list i64)) (epm map) (fwd map) (rev map)) -> (pair map map)
+  (if (null ids)
+    (cons fwd rev)
+    (let* ((id (car ids)) (pr (xac-on-chain-eps id (get epm id) fwd rev)))
+      (xac-on-add-sparse-carries (cdr ids) epm (car pr) (cdr pr)))))
+
+;; Populate `(I union carry)` forward/reverse maps.
+(def- xac-on-add-i-edges ((is list) (fwd map) (rev map)) -> (pair map map)
+  (if (null is)
+    (cons fwd rev)
+    (let* ((e (car is)) (u (xac-on-nk (at e 0) (at e 1))) (v (xac-on-nk (at e 2) (at e 3))))
+      (xac-on-add-i-edges (cdr is) (xac-on-add-edge fwd u v) (xac-on-add-edge rev v u)))))
+
+;; Populate `(I union carry union U)` forward map connecting `(caller_id, u_ep) -> (clone_id, u_ep)` (strictly forward, never walking backward to birth!).
+(def- xac-on-add-u-edges ((us list) (_by-id map) (fwd map)) -> map
+  (if (null us) fwd
+    (let* ((e (car us)) (u (xac-on-nk (at e 1) (at e 2))) (v (xac-on-nk (at e 0) (at e 2))))
+      (xac-on-add-u-edges (cdr us) _by-id (xac-on-add-edge fwd u v)))))
+
+;; Cycle-safe O(|V| + |E|) visited-set BFS from initial queue `q` over adjacency map `adj`, returning `seen` map.
+(def- xac-on-bfs-push ((nbs xac-StrList) (seen map) (q xac-StrList)) -> (pair map xac-StrList)
+  (if (null nbs)
+    (cons seen q)
+    (let ((v (car nbs)))
+      (if (has seen v)
+        (xac-on-bfs-push (cdr nbs) seen q)
+        (xac-on-bfs-push (cdr nbs) (put seen v t) (cons v q))))))
+
+;; Two-stack FIFO queue loop for cycle-safe `O(|V|+|E|)` BFS.
+(def- xac-on-bfs-loop ((q xac-StrList) (next-q xac-StrList) (adj map) (seen map)) -> map
+  (cond
+    ((and (null q) (null next-q)) seen)
+    ((null q) (xac-on-bfs-loop (reverse next-q) nil adj seen))
+    (t (let* ((u (car q))
+              (pr (xac-on-bfs-push (get adj u) seen next-q)))
+         (xac-on-bfs-loop (cdr q) (cdr pr) adj (car pr))))))
+
+;; Run cycle-safe `O(|V|+|E|)` BFS from `seeds` over adjacency map `adj`.
+(def xac-on-bfs ((seeds xac-StrList) (adj map)) -> map
+  (let ((pr (xac-on-bfs-push seeds (map) nil)))
+    (xac-on-bfs-loop (reverse (cdr pr)) nil adj (car pr))))
+
+;; Build birth-epoch seed node keys `"<id>@<birth_ep>"` for a list of `inc_id`s.
+(def- xac-on-ids-birth-nks ((ids list) (by-id map) (acc xac-StrList)) -> xac-StrList
+  (if (null ids) acc
+    (let* ((id (car ids)) (r (get by-id id)))
+      (xac-on-ids-birth-nks (cdr ids) by-id (if (null r) acc (cons (xac-on-nk id (at r 3)) acc))))))
+
+;; Three-step source-reserved target lookup (`O` owner -> `S` dead-shaken/gen reservation -> exact concrete `air_fn`).
+;; Returns `(cons 'ok inc-ids)` or `(cons 'err msg)`.
+(def- xac-on-resolve-one-target ((tname str) (by-own map) (by-afn map) (s-m map) (d-m map) (scan-m map)) -> (pair sym any)
+  (let ((oids (get by-own tname)))
+    (cond
+      ((pairp oids) (cons 'ok oids))
+      ((or (has s-m tname) (has scan-m tname))
+       (let ((se (get s-m tname)))
+         (cond
+           ((and (pairp se) (equal (cdr se) "gen"))
+            (cons 'err (cat "target generic function '" tname "' was never instantiated with concrete type arguments")))
+           ((has d-m tname)
+            (cons 'err (cat "target function '" tname "' was eliminated as dead after shaking and never reached codegen")))
+           (t (cons 'err (cat "target function '" tname "' was dead-shaken before optimization (export/call it or pass --no-shake)"))))))
+      ((pairp (get by-afn tname)) (cons 'ok (get by-afn tname)))
+      ((has d-m tname)
+       (cons 'err (cat "target function '" tname "' was eliminated as dead after shaking and never reached codegen")))
+      (t (cons 'err (cat "unknown target function: '" tname "'"))))))
+
+;; Sink-split per-shard direction-selected reachability on pruned inline subgraph `G'`:
+;; Computes `(cons into-by-target via-by-host)` where each map holds raw deduplicated lists of surviving host/target names,
+;; requiring `>= 1` real splice `I` edge (excluding pure self-identity carries).
+(def- xac-on-real-i-src-set ((is list) (m map)) -> map
+  (if (null is) m
+    (let ((e (car is)))
+      (xac-on-real-i-src-set (cdr is) (put m (cat (xac-on-nk (at e 0) (at e 1)) ">" (xac-on-nk (at e 2) (at e 3))) t)))))
+
+;; Two-state BFS (`(nk . used-real-i)`) over pruned `adj` (optionally restricted to `allow-m`), counting every scanned candidate edge in `ec`.
+(def- xac-on-real-bfs-push ((u str) (used bool) (nbs xac-StrList) (real-m map) (allow-m any) (seen0 map) (seen1 map) (q list) (ec i64)) -> vec
+  (if (null nbs)
+    (vec seen0 seen1 q ec)
+    (let* ((v (car nbs))
+           (ec1 (fx+ ec 1))
+           (ok (or (null allow-m) (has allow-m v)))
+           (nu (or used (has real-m (cat u ">" v)))))
+      (cond
+        ((not ok) (xac-on-real-bfs-push u used (cdr nbs) real-m allow-m seen0 seen1 q ec1))
+        ((and nu (not (has seen1 v)))
+         (xac-on-real-bfs-push u used (cdr nbs) real-m allow-m seen0 (put seen1 v t) (cons (cons v t) q) ec1))
+        ((and (not nu) (not (has seen0 v)) (not (has seen1 v)))
+         (xac-on-real-bfs-push u used (cdr nbs) real-m allow-m (put seen0 v t) seen1 (cons (cons v nil) q) ec1))
+        (t (xac-on-real-bfs-push u used (cdr nbs) real-m allow-m seen0 seen1 q ec1))))))
+
+;; Two-state BFS loop tracking nodes reached via `>= 1` real splice edge plus scanned candidate-edge count `ec`.
+(def- xac-on-real-bfs-loop ((q list) (nq list) (adj map) (real-m map) (allow-m any) (seen0 map) (seen1 map) (ec i64)) -> (pair map i64)
+  (cond
+    ((and (null q) (null nq)) (cons seen1 ec))
+    ((null q) (xac-on-real-bfs-loop (reverse nq) nil adj real-m allow-m seen0 seen1 ec))
+    (t (let* ((it (car q))
+              (r (xac-on-real-bfs-push (car it) (cdr it) (get adj (car it)) real-m allow-m seen0 seen1 nq ec)))
+         (xac-on-real-bfs-loop (cdr q) (at r 2) adj real-m allow-m (at r 0) (at r 1) (at r 3))))))
+
+;; Seed initial `(node . nil)` queue entries for two-state reachability BFS.
+(def- xac-on-seed-real-bfs ((seeds xac-StrList) (seen0 map) (q list)) -> (pair map list)
+  (if (null seeds) (cons seen0 q)
+    (let ((s (car seeds)))
+      (if (has seen0 s) (xac-on-seed-real-bfs (cdr seeds) seen0 q)
+        (xac-on-seed-real-bfs (cdr seeds) (put seen0 s t) (cons (cons s nil) q))))))
+
+;; Prune adjacency maps to nodes present in `keep-m`.
+(def- xac-on-prune-nbs ((nbs xac-StrList) (keep-m map) (acc xac-StrList)) -> xac-StrList
+  (if (null nbs) acc
+    (xac-on-prune-nbs (cdr nbs) keep-m (if (has keep-m (car nbs)) (cons (car nbs) acc) acc))))
+
+;; Restrict adjacency map `adj` strictly to nodes present in `keep-m`.
+(def- xac-on-prune-adj ((ks xac-StrList) (adj map) (keep-m map) (acc map)) -> map
+  (if (null ks) acc
+    (let* ((u (car ks)) (ps (xac-on-prune-nbs (get adj u) keep-m nil)))
+      (xac-on-prune-adj (cdr ks) adj keep-m (if (null ps) acc (put acc u ps))))))
+
+;; Partition non-sink nodes of `G'` into weakly connected shards, attaching each out-degree-0 survivor sink via its incoming edges.
+(def- xac-on-build-undir-nonsink ((ks xac-StrList) (fwd map) (sinks map) (uadj map)) -> map
+  (if (null ks) uadj
+    (let ((u (car ks)))
+      (if (has sinks u)
+        (xac-on-build-undir-nonsink (cdr ks) fwd sinks uadj)
+        (xac-on-build-undir-nonsink (cdr ks) fwd sinks (xac-on-undir-nbs u (get fwd u) sinks uadj))))))
+
+;; Add undirected edges between non-sink node `u` and non-sink neighbors `nbs`.
+(def- xac-on-undir-nbs ((u str) (nbs xac-StrList) (sinks map) (uadj map)) -> map
+  (if (null nbs) uadj
+    (let ((v (car nbs)))
+      (if (has sinks v) (xac-on-undir-nbs u (cdr nbs) sinks uadj)
+        (xac-on-undir-nbs u (cdr nbs) sinks (xac-on-add-edge (xac-on-add-edge uadj u v) v u))))))
+
+;; Iterative Kosaraju/Tarjan `O(|V'| + |E'|)` SCC condensation on pruned subgraph `G'`:
+;; Pass 1 iterative DFS computes reverse finish order on `pfwd`; Pass 2 iterative BFS on `prev` assigns SCC rep `rep[u]`.
+(def- xac-on-dfs-post-step ((stk list) (pfwd map) (vis map) (ord xac-StrList)) -> (pair map xac-StrList)
+  (if (null stk)
+    (cons vis ord)
+    (let* ((top (car stk)) (rem (cdr stk)) (u (car top)) (nbs (cdr top)))
+      (if (null nbs)
+        (xac-on-dfs-post-step rem pfwd vis (cons u ord))
+        (let ((v (car nbs)) (r1 (cons (cons u (cdr nbs)) rem)))
+          (if (has vis v)
+            (xac-on-dfs-post-step r1 pfwd vis ord)
+            (xac-on-dfs-post-step (cons (cons v (get pfwd v)) r1) pfwd (put vis v t) ord)))))))
+
+;; Compute topological post-order of all nodes in `ks` over `pfwd` (`O(|V'| + |E'|)`).
+(def- xac-on-dfs-post-all ((ks xac-StrList) (pfwd map) (vis map) (ord xac-StrList)) -> xac-StrList
+  (if (null ks)
+    ord
+    (let ((u (car ks)))
+      (if (has vis u)
+        (xac-on-dfs-post-all (cdr ks) pfwd vis ord)
+        (let ((r (xac-on-dfs-post-step (list (cons u (get pfwd u))) pfwd (put vis u t) ord)))
+          (xac-on-dfs-post-all (cdr ks) pfwd (car r) (cdr r)))))))
+
+;; Assign SCC rep `cid` to every node reachable from `q` in `prev` not yet in `rep-m`.
+(def- xac-on-scc-rev-bfs ((q xac-StrList) (nq xac-StrList) (cid str) (prev map) (rep-m map)) -> map
+  (cond
+    ((and (null q) (null nq)) rep-m)
+    ((null q) (xac-on-scc-rev-bfs (reverse nq) nil cid prev rep-m))
+    (t (let ((pr (xac-on-scc-rev-push (get prev (car q)) cid rep-m nq)))
+         (xac-on-scc-rev-bfs (cdr q) (cdr pr) cid prev (car pr))))))
+
+;; Push unvisited predecessors onto reverse SCC BFS queue.
+(def- xac-on-scc-rev-push ((nbs xac-StrList) (cid str) (rep-m map) (nq xac-StrList)) -> (pair map xac-StrList)
+  (if (null nbs) (cons rep-m nq)
+    (let ((v (car nbs)))
+      (if (has rep-m v)
+        (xac-on-scc-rev-push (cdr nbs) cid rep-m nq)
+        (xac-on-scc-rev-push (cdr nbs) cid (put rep-m v cid) (cons v nq))))))
+
+;; Assign SCC representatives for all nodes in reverse finish order `ord` (`O(|V'| + |E'|)`).
+(def- xac-on-scc-assign ((ord xac-StrList) (prev map) (rep-m map) (reps xac-StrList)) -> (pair map xac-StrList)
+  (if (null ord)
+    (cons rep-m reps)
+    (let ((u (car ord)))
+      (if (has rep-m u)
+        (xac-on-scc-assign (cdr ord) prev rep-m reps)
+        (xac-on-scc-assign (cdr ord) prev (xac-on-scc-rev-bfs (list u) nil u prev (put rep-m u u)) (cons u reps))))))
+
+;; Contract out-degree-1 non-target, non-survivor transit chains in `O(|V'| + |E'|)` preserving real-I edge bit!
+;; Returns `#(c-nodes c-fwd c-rev c-real c-rreal c-tat c-surv)`.
+(def- xac-on-contract-graph ((nodes xac-StrList) (pfwd map) (prev map) (real-m map) (t-at map) (surv-nk map)) -> vec
+  (let* ((ord (xac-on-dfs-post-all nodes pfwd (map) nil))
+         (sc (xac-on-scc-assign ord prev (map) nil))
+         (rep-m (car sc))
+         (reps (cdr sc))
+         (cr (xac-on-condense-edges nodes pfwd rep-m real-m (map) (map) (map) (map) (map)))
+         (ctat (xac-on-remap-tat nodes rep-m t-at (map)))
+         (csurv (xac-on-remap-surv nodes rep-m surv-nk (map)))
+         (c1 (xac-on-contract-transit reps (at cr 0) (at cr 1) (at cr 2) (at cr 3) ctat csurv)))
+    c1))
+
+;; Rebuild condensed DAG adjacency maps and real-edge sets (`O(|V'| + |E'|)`).
+(def- xac-on-condense-edges ((ks xac-StrList) (pfwd map) (rep-m map) (real-m map) (cfwd map) (crev map) (creal map) (crreal map) (seen map)) -> vec
+  (if (null ks)
+    (vec cfwd crev creal crreal)
+    (let* ((u (car ks)) (ru (get rep-m u))
+           (r (xac-on-condense-nbs u ru (get pfwd u) rep-m real-m cfwd crev creal crreal seen)))
+      (xac-on-condense-edges (cdr ks) pfwd rep-m real-m (at r 0) (at r 1) (at r 2) (at r 3) (at r 4)))))
+
+;; Inner neighbor loop for `xac-on-condense-edges` (preserving self-loop real-I edges inside non-trivial SCCs).
+(def- xac-on-condense-nbs ((u str) (ru str) (nbs xac-StrList) (rep-m map) (real-m map) (cfwd map) (crev map) (creal map) (crreal map) (seen map)) -> vec
+  (if (null nbs)
+    (vec cfwd crev creal crreal seen)
+    (let* ((v (car nbs)) (rv (get rep-m v))
+           (is-r (has real-m (cat u ">" v)))
+           (ek (cat ru ">" rv)) (rek (cat rv ">" ru))
+           (keep (or (not (equal ru rv)) is-r))
+           (add-e (and keep (not (has seen ek)))))
+      (xac-on-condense-nbs u ru (cdr nbs) rep-m real-m
+        (if add-e (xac-on-add-edge cfwd ru rv) cfwd)
+        (if add-e (xac-on-add-edge crev rv ru) crev)
+        (if (and keep is-r) (put creal ek t) creal)
+        (if (and keep is-r) (put crreal rek t) crreal)
+        (if add-e (put seen ek t) seen)))))
+
+;; Remap `t-at` target seeds onto SCC reps (`O(|V'|)`).
+(def- xac-on-remap-tat ((ks xac-StrList) (rep-m map) (t-at map) (acc map)) -> map
+  (if (null ks) acc
+    (let* ((u (car ks)) (ts (get t-at u)))
+      (if (null ts) (xac-on-remap-tat (cdr ks) rep-m t-at acc)
+        (let ((ru (get rep-m u)))
+          (xac-on-remap-tat (cdr ks) rep-m t-at (put acc ru (xac-on-rev-prepend-s ts (get acc ru)))))))))
+
+;; Remap `surv-nk` surviving hosts onto SCC reps (`rep -> list of f-ids`, `O(|V'|)`).
+(def- xac-on-remap-surv ((ks xac-StrList) (rep-m map) (surv-nk map) (acc map)) -> map
+  (if (null ks) acc
+    (let* ((u (car ks)) (fid (get surv-nk u)))
+      (if (null fid) (xac-on-remap-surv (cdr ks) rep-m surv-nk acc)
+        (let ((ru (get rep-m u)))
+          (xac-on-remap-surv (cdr ks) rep-m surv-nk (put acc ru (cons fid (get acc ru)))))))))
+
+;; Find transit-chain terminal `(dst . saw-real)` starting from out-degree-1 transit node `w` (memoized in `jump-m`).
+;; Backfill memoized transit-chain jumps `(node . edge-real-p)` onto `jump-m` in reverse (tail-recursive `O(1)` stack).
+(def- xac-on-transit-backfill ((stk list) (end-node str) (has-real bool) (jump-m map)) -> (pair map (pair str bool))
+  (if (null stk)
+    (cons jump-m (cons end-node has-real))
+    (let* ((it (car stk)) (hr1 (or has-real (cdr it))) (ans (cons end-node hr1)))
+      (xac-on-transit-backfill (cdr stk) end-node hr1 (put jump-m (car it) ans)))))
+
+;; Iterative tail-recursive transit-chain walk (`O(1)` call stack on arbitrary `L = 50,000+` Graph A chains!).
+(def- xac-on-transit-walk ((w str) (cfwd map) (creal map) (transit map) (jump-m map) (stk list)) -> (pair map (pair str bool))
+  (cond
+    ((has jump-m w)
+     (let ((pr (get jump-m w))) (xac-on-transit-backfill stk (car pr) (cdr pr) jump-m)))
+    ((not (has transit w))
+     (xac-on-transit-backfill stk w nil jump-m))
+    (t (let* ((nxt (car (get cfwd w))) (is-r (has creal (cat w ">" nxt))))
+         (if (equal nxt w)
+           (xac-on-transit-backfill (cons (cons w is-r) stk) w nil jump-m)
+           (xac-on-transit-walk nxt cfwd creal transit jump-m (cons (cons w is-r) stk)))))))
+
+;; Resolve transit chain starting at `w` with memoization in `jump-m` (strictly iterative `O(1)` stack depth).
+(def- xac-on-transit-resolve ((w str) (cfwd map) (creal map) (transit map) (jump-m map)) -> (pair map (pair str bool))
+  (xac-on-transit-walk w cfwd creal transit jump-m nil))
+
+;; Mark out-degree-1 non-target, non-survivor nodes eligible for transit-chain contraction.
+(def- xac-on-mark-transit ((reps xac-StrList) (cfwd map) (ctat map) (csurv map) (acc map)) -> map
+  (if (null reps) acc
+    (let* ((u (car reps)) (nbs (get cfwd u))
+           (ok (and (not (has ctat u)) (not (has csurv u)) (pairp nbs) (null (cdr nbs)) (not (equal (car nbs) u)))))
+      (xac-on-mark-transit (cdr reps) cfwd ctat csurv (if ok (put acc u t) acc)))))
+
+;; Contract all transit chains across `reps` in `O(|V'| + |E'|)`, returning `#(kept-nodes fwd rev real rreal ctat csurv)`.
+(def- xac-on-contract-transit ((reps xac-StrList) (cfwd map) (crev map) (creal map) (crreal map) (ctat map) (csurv map)) -> vec
+  (let* ((transit (xac-on-mark-transit reps cfwd ctat csurv (map)))
+         (kept (xac-on-filter-nontransit reps transit nil))
+         (r (xac-on-rebuild-contracted kept cfwd creal transit (map) (map) (map) (map) (map) (map))))
+    (vec kept (at r 0) (at r 1) (at r 2) (at r 3) ctat csurv)))
+
+;; Filter out transit nodes from `reps`.
+(def- xac-on-filter-nontransit ((reps xac-StrList) (transit map) (acc xac-StrList)) -> xac-StrList
+  (if (null reps) (reverse acc)
+    (xac-on-filter-nontransit (cdr reps) transit (if (has transit (car reps)) acc (cons (car reps) acc)))))
+
+;; Rebuild contracted graph edges by collapsing transit hops (`O(|V'| + |E'|)`).
+(def- xac-on-rebuild-contracted ((ks xac-StrList) (cfwd map) (creal map) (transit map) (jm map)
+                                 (nfwd map) (nrev map) (nreal map) (nrreal map) (seen map)) -> vec
+  (if (null ks)
+    (vec nfwd nrev nreal nrreal)
+    (let* ((u (car ks))
+           (r (xac-on-rebuild-c-nbs u (get cfwd u) cfwd creal transit jm nfwd nrev nreal nrreal seen)))
+      (xac-on-rebuild-contracted (cdr ks) cfwd creal transit (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) (at r 5)))))
+
+;; Inner neighbor loop for `xac-on-rebuild-contracted`.
+(def- xac-on-rebuild-c-nbs ((u str) (nbs xac-StrList) (cfwd map) (creal map) (transit map) (jm map)
+                            (nfwd map) (nrev map) (nreal map) (nrreal map) (seen map)) -> vec
+  (if (null nbs)
+    (vec jm nfwd nrev nreal nrreal seen)
+    (let* ((v0 (car nbs))
+           (r0 (has creal (cat u ">" v0)))
+           (tr (if (has transit v0) (xac-on-transit-resolve v0 cfwd creal transit jm) (cons jm (cons v0 nil))))
+           (jm1 (car tr)) (v (car (cdr tr))) (is-r (or r0 (cdr (cdr tr))))
+           (ek (cat u ">" v)) (rek (cat v ">" u))
+           (add-e (not (has seen ek))))
+      (xac-on-rebuild-c-nbs u (cdr nbs) cfwd creal transit jm1
+        (if add-e (xac-on-add-edge nfwd u v) nfwd)
+        (if add-e (xac-on-add-edge nrev v u) nrev)
+        (if is-r (put nreal ek t) nreal)
+        (if is-r (put nrreal rek t) nrreal)
+        (if add-e (put seen ek t) seen)))))
+
+;; Assign non-sink shard IDs (`node -> comp-id`) and build per-shard node lists (`comp-id -> nodes`) in `O(|V'| + |E'|)`.
+(def- xac-on-partition-shards ((ks xac-StrList) (uadj map) (sinks map) (cid i64) (node-cid map) (shards list)) -> (pair map list)
+  (if (null ks)
+    (cons node-cid shards)
+    (let ((u (car ks)))
+      (if (or (has node-cid u) (has sinks u))
+        (xac-on-partition-shards (cdr ks) uadj sinks cid node-cid shards)
+        (let* ((comp (xac-on-bfs (list u) uadj))
+               (cns (map-keys comp))
+               (nc1 (xac-on-mark-cid cns cid node-cid)))
+          (xac-on-partition-shards (cdr ks) uadj sinks (fx+ cid 1) nc1 (cons (list cid cns comp) shards)))))))
+
+;; Mark every node in `ks` with shard ID `cid` in map `m`.
+(def- xac-on-mark-cid ((ks xac-StrList) (cid i64) (m map)) -> map
+  (if (null ks) m (xac-on-mark-cid (cdr ks) cid (put m (car ks) cid))))
+
+;; Build shard-local reverse adjacency for shared sinks in ONE linear `O(|E'|)` pass!
+;; Maps `cid -> (sink -> shard-local non-sink preds)` so Graph D reverse BFS scans ONLY shard-local edges (`O(|V_k| + |E_k|)`!).
+(def- xac-on-build-shard-sink-rev ((ks xac-StrList) (fwd map) (sinks map) (node-cid map) (acc map)) -> map
+  (if (null ks)
+    acc
+    (let* ((u (car ks)) (cid (get node-cid u)))
+      (if (null cid)
+        (xac-on-build-shard-sink-rev (cdr ks) fwd sinks node-cid acc)
+        (xac-on-build-shard-sink-rev (cdr ks) fwd sinks node-cid
+          (xac-on-bssr-nbs u cid (get fwd u) sinks acc))))))
+
+;; Bucket outgoing edges from shard node `u` (`cid`) to any sink `v` into `acc[cid][v]`.
+(def- xac-on-bssr-nbs ((u str) (cid i64) (nbs xac-StrList) (sinks map) (acc map)) -> map
+  (if (null nbs)
+    acc
+    (let ((v (car nbs)))
+      (if (not (has sinks v))
+        (xac-on-bssr-nbs u cid (cdr nbs) sinks acc)
+        (let* ((sm0 (get acc cid))
+               (sm (if (mapp sm0) sm0 (map)))
+               (sm1 (put sm v (cons u (get sm v)))))
+          (xac-on-bssr-nbs u cid (cdr nbs) sinks (put acc cid sm1)))))))
+
+;; Collect grouped `(target-name -> seed-node-list)` for a shard (multi-seed dedup per target label!).
+(def- xac-on-shard-target-groups ((ns xac-StrList) (t-at map) (grp map)) -> map
+  (if (null ns) grp
+    (xac-on-shard-target-groups (cdr ns) t-at (xac-on-stg-add (get t-at (car ns)) (car ns) grp))))
+
+;; Add shard node `nk` under every target label in `tnms`.
+(def- xac-on-stg-add ((tnms xac-StrList) (nk str) (grp map)) -> map
+  (if (null tnms) grp
+    (let ((t1 (car tnms)))
+      (xac-on-stg-add (cdr tnms) nk (put grp t1 (cons nk (get grp t1)))))))
+
+;; Collect per-shard `(target-name, host-air-fn)` pairs + scanned candidate-edge count using direction selection & shard-local `srev`.
+(def- xac-on-collect-shard-pairs ((cid i64) (shard-nodes xac-StrList) (shard-set map) (fwd map) (rev map) (sink-rev map)
+                                  (sinks map) (real-m map) (rev-real-m map) (t-at map) (csurv map) (f-m map) (acc (pair list i64))) -> (pair list i64)
+  (let* ((tgrp (xac-on-shard-target-groups shard-nodes t-at (map)))
+         (tks (map-keys tgrp))
+         (ss (xac-on-shard-sinks shard-nodes fwd csurv (map) nil)))
+    (cond
+      ((or (null tks) (null ss)) acc)
+      ((fx<= (len tks) (len ss))
+       (xac-on-shard-fwd-grp-loop tks tgrp fwd real-m csurv f-m acc))
+      (t (let ((srev (or (get sink-rev cid) (map))))
+           (xac-on-shard-rev-local-loop ss shard-set rev srev sinks rev-real-m t-at csurv f-m acc))))))
+
+;; Collect surviving nodes reachable from `shard-nodes` (including `shard-nodes` themselves and direct sink neighbors).
+(def- xac-on-shard-sinks ((ns xac-StrList) (fwd map) (csurv map) (seen map) (acc xac-StrList)) -> xac-StrList
+  (if (null ns) acc
+    (let* ((u (car ns))
+           (pr0 (if (and (has csurv u) (not (has seen u))) (cons (put seen u t) (cons u acc)) (cons seen acc)))
+           (pr1 (xac-on-add-surv-nbs (get fwd u) csurv (car pr0) (cdr pr0))))
+      (xac-on-shard-sinks (cdr ns) fwd csurv (car pr1) (cdr pr1)))))
+
+;; Add surviving neighbors in `nbs` to `seen` / `acc`.
+(def- xac-on-add-surv-nbs ((nbs xac-StrList) (csurv map) (seen map) (acc xac-StrList)) -> (pair map xac-StrList)
+  (if (null nbs) (cons seen acc)
+    (let ((v (car nbs)))
+      (if (and (has csurv v) (not (has seen v)))
+        (xac-on-add-surv-nbs (cdr nbs) csurv (put seen v t) (cons v acc))
+        (xac-on-add-surv-nbs (cdr nbs) csurv seen acc)))))
+
+;; Multi-seed forward BFS per unique target label in `tks` (tracking cumulative candidate-edge count in `(cdr acc)`).
+(def- xac-on-shard-fwd-grp-loop ((tks xac-StrList) (tgrp map) (fwd map) (real-m map) (csurv map) (f-m map) (acc (pair list i64))) -> (pair list i64)
+  (if (null tks) acc
+    (let* ((tnm (car tks))
+           (sd (xac-on-seed-real-bfs (get tgrp tnm) (map) nil))
+           (r1 (xac-on-real-bfs-loop (cdr sd) nil fwd real-m nil (car sd) (map) (cdr acc))))
+      (xac-on-shard-fwd-grp-loop (cdr tks) tgrp fwd real-m csurv f-m
+        (cons (xac-on-emit-fwd-hits (map-keys (car r1)) tnm csurv f-m (car acc)) (cdr r1))))))
+
+;; Emit `(tnm . host-air-fn)` for every surviving host ID attached to reached condensed nodes `ks`.
+(def- xac-on-emit-fwd-hits ((ks xac-StrList) (tnm str) (csurv map) (f-m map) (pairs list)) -> list
+  (if (null ks) pairs
+    (let ((fids (get csurv (car ks))))
+      (xac-on-emit-fwd-hits (cdr ks) tnm csurv f-m (xac-on-emit-fids-t fids tnm f-m pairs)))))
+
+;; Helper emitting `(tnm . air-fn)` for every `fid` in `fids`.
+(def- xac-on-emit-fids-t ((fids (list i64)) (tnm str) (f-m map) (pairs list)) -> list
+  (if (null fids) pairs
+    (let ((fv (get f-m (car fids))))
+      (xac-on-emit-fids-t (cdr fids) tnm f-m (if (null fv) pairs (cons (cons tnm (at fv 2)) pairs))))))
+
+;; Reverse two-state BFS using shard-local sink adjacency `srev` (`O(|V_k| + |E_k|)` on Graph D, tracking scanned candidate edges in `ec`).
+(def- xac-on-rev-local-bfs ((q list) (nq list) (rev map) (srev map) (sinks map) (rev-real-m map) (shard-set map) (seen0 map) (seen1 map) (ec i64)) -> (pair map i64)
+  (cond
+    ((and (null q) (null nq)) (cons seen1 ec))
+    ((null q) (xac-on-rev-local-bfs (reverse nq) nil rev srev sinks rev-real-m shard-set seen0 seen1 ec))
+    (t (let* ((it (car q)) (u (car it))
+              (nbs (if (has sinks u) (get srev u) (get rev u)))
+              (r (xac-on-real-bfs-push u (cdr it) nbs rev-real-m shard-set seen0 seen1 nq ec)))
+         (xac-on-rev-local-bfs (cdr q) (at r 2) rev srev sinks rev-real-m shard-set (at r 0) (at r 1) (at r 3))))))
+
+;; Reverse BFS loop over shard surviving sinks `snks` using shard-local `srev`, accumulating `(pairs . edge-count)`.
+(def- xac-on-shard-rev-local-loop ((snks xac-StrList) (shard-set map) (rev map) (srev map) (sinks map) (rev-real-m map)
+                                   (t-at map) (csurv map) (f-m map) (acc (pair list i64))) -> (pair list i64)
+  (if (null snks) acc
+    (let* ((snk (car snks))
+           (fids (get csurv snk))
+           (sd (xac-on-seed-real-bfs (list snk) (map) nil))
+           (r1 (xac-on-rev-local-bfs (cdr sd) nil rev srev sinks rev-real-m shard-set (car sd) (map) (cdr acc))))
+      (xac-on-shard-rev-local-loop (cdr snks) shard-set rev srev sinks rev-real-m t-at csurv f-m
+        (cons (xac-on-emit-rev-fids fids (map-keys (car r1)) t-at f-m (car acc)) (cdr r1))))))
+
+;; Emit `(target . host-air-fn)` for every surviving `fid` at `snk` against reached target nodes `rks`.
+(def- xac-on-emit-rev-fids ((fids (list i64)) (rks xac-StrList) (t-at map) (f-m map) (pairs list)) -> list
+  (if (null fids) pairs
+    (let ((fv (get f-m (car fids))))
+      (xac-on-emit-rev-fids (cdr fids) rks t-at f-m
+        (if (null fv) pairs (xac-on-emit-rev-hits rks (at fv 2) t-at pairs))))))
+
+;; Emit reverse-BFS hits for host `hafn`.
+(def- xac-on-emit-rev-hits ((ks xac-StrList) (hafn str) (t-at map) (pairs list)) -> list
+  (if (null ks) pairs
+    (xac-on-emit-rev-hits (cdr ks) hafn t-at (xac-on-emit-rev-ts (get t-at (car ks)) hafn pairs))))
+
+;; Emit `(t . hafn)` pairs for target labels `ts`.
+(def- xac-on-emit-rev-ts ((ts xac-StrList) (hafn str) (pairs list)) -> list
+  (if (null ts) pairs (xac-on-emit-rev-ts (cdr ts) hafn (cons (cons (car ts) hafn) pairs))))
+
+;; Process every partitioned shard in `shards` with pre-bucketed shard-local `sink-rev`, returning `(raw-pairs . candidate-edge-count)`.
+(def- xac-on-run-shards ((shards list) (fwd map) (rev map) (sink-rev map) (sinks map) (real-m map) (rev-real-m map)
+                         (t-at map) (csurv map) (f-m map) (acc (pair list i64))) -> (pair list i64)
+  (if (null shards)
+    acc
+    (let* ((sh (car shards)) (cid (nth 0 sh)) (cns (nth 1 sh)) (comp (nth 2 sh))
+           (p1 (xac-on-collect-shard-pairs cid cns comp fwd rev sink-rev sinks real-m rev-real-m t-at csurv f-m acc)))
+      (xac-on-run-shards (cdr shards) fwd rev sink-rev sinks real-m rev-real-m t-at csurv f-m p1))))
+
+;; Mark every string key in `ks` as `t` in map `m`.
+(def- xac-on-mark-all ((ks xac-StrList) (m map)) -> map
+  (if (null ks) m (xac-on-mark-all (cdr ks) (put m (car ks) t))))
+
+;; Build reverse real-I edge key set (`"dst>src" -> t`).
+(def- xac-on-rev-real-m ((is list) (m map)) -> map
+  (if (null is) m
+    (let ((e (car is)))
+      (xac-on-rev-real-m (cdr is) (put m (cat (xac-on-nk (at e 2) (at e 3)) ">" (xac-on-nk (at e 0) (at e 1))) t)))))
+
+;;; ============================================================================
+;;; 6. Complete Report Builder (Rules 1-3, Linear O(S+R) Bucket Ordering & Rendering)
+;;; ============================================================================
+
+;; True two-pass O(S + R) counting-bucket ordering over canonical dense symbol IDs `0..S-1`:
+;; Pass 1 distributes pairs into `b-by-r[rid]` and `b-by-l[lid]`, Pass 2 scans `S-1..0` once for `by-left` and once for `by-right`
+;; producing strictly ascending deduplicated integer-ID lists with O(1) lookup per target and per note!
+(def- xac-on-bucket-fill ((pairs list) (sym-id map) (b-by-r map) (b-by-l map)) -> (pair map map)
+  (if (null pairs)
+    (cons b-by-r b-by-l)
+    (let* ((pr (car pairs))
+           (lid (get sym-id (car pr)))
+           (rid (get sym-id (cdr pr))))
+      (if (and (numberp lid) (numberp rid))
+        (xac-on-bucket-fill (cdr pairs) sym-id
+          (put b-by-r rid (cons lid (get b-by-r rid)))
+          (put b-by-l lid (cons rid (get b-by-l lid))))
+        (xac-on-bucket-fill (cdr pairs) sym-id b-by-r b-by-l)))))
+
+;; Prepend dense symbol ID `val` onto each key in `ks`, skipping consecutive duplicates.
+(def- xac-on-bucket-push-uniq ((ks (list i64)) (val i64) (acc map)) -> map
+  (if (null ks) acc
+    (let* ((k (car ks)) (cur (get acc k)))
+      (xac-on-bucket-push-uniq (cdr ks) val
+        (if (and (pairp cur) (fx= (car cur) val)) acc (put acc k (cons val cur)))))))
+
+;; Drain counting buckets `i..0` in descending order to produce ascending ID lists.
+(def- xac-on-bucket-drain ((i i64) (buckets map) (acc map)) -> map
+  (if (fx< i 0) acc
+    (let ((ks (get buckets i)))
+      (xac-on-bucket-drain (fx- i 1) buckets (if (null ks) acc (xac-on-bucket-push-uniq ks i acc))))))
+
+;; Two-pass `O(S + R)` counting-bucket ordering for `(target-id, host-id)` reachability pairs.
+(def- xac-on-bucket-pairs-sr ((pairs list) (sym-id map) (sym-cnt i64)) -> (pair map map)
+  (let* ((bf (xac-on-bucket-fill pairs sym-id (map) (map)))
+         (by-left (xac-on-bucket-drain (fx- sym-cnt 1) (car bf) (map)))
+         (by-right (xac-on-bucket-drain (fx- sym-cnt 1) (cdr bf) (map))))
+    (cons by-left by-right)))
+
+;; Compare two emitted note vectors `#(fn afn hot via-ids kind pass code site detail)` over raw byte strings.
+(def- xac-on-cmp-int-lists ((a (list i64)) (b (list i64))) -> i64
+  (cond
+    ((and (null a) (null b)) 0)
+    ((null a) -1)
+    ((null b) 1)
+    ((fx< (car a) (car b)) -1)
+    ((fx> (car a) (car b)) 1)
+    (t (xac-on-cmp-int-lists (cdr a) (cdr b)))))
+
+;; Deterministic total-order comparator over emitted opt-note vectors.
+(def- xac-on-note-cmp ((a vec) (b vec)) -> i64
+  (let ((c0 (xac-on-str-cmp (at a 0) (at b 0))))
+    (if (not (fx= c0 0)) c0
+      (let ((c1 (xac-on-str-cmp (at a 1) (at b 1))))
+        (if (not (fx= c1 0)) c1
+          (let ((c2 (fx- (xac-on-pass-rank (at a 5)) (xac-on-pass-rank (at b 5)))))
+            (if (not (fx= c2 0)) c2
+              (let ((c3 (fx- (if (equal (at a 4) "fallback") 0 1) (if (equal (at b 4) "fallback") 0 1))))
+                (if (not (fx= c3 0)) c3
+                  (let ((c4 (xac-on-str-cmp (at a 6) (at b 6))))
+                    (if (not (fx= c4 0)) c4
+                      (let ((c5 (xac-on-str-cmp (at a 7) (at b 7))))
+                        (if (not (fx= c5 0)) c5
+                          (let ((c6 (xac-on-str-cmp (at a 8) (at b 8))))
+                            (if (not (fx= c6 0)) c6
+                              (xac-on-cmp-int-lists (at a 3) (at b 3)))))))))))))))))
+
+;; Remove consecutive duplicate note vectors from a sorted note list.
+(def- xac-on-dedup-notes ((ns (list vec)) (prev any) (acc (list vec))) -> (list vec)
+  (cond
+    ((null ns) (reverse acc))
+    ((and (vecp prev) (fx= (xac-on-note-cmp (car ns) prev) 0)) (xac-on-dedup-notes (cdr ns) prev acc))
+    (t (xac-on-dedup-notes (cdr ns) (car ns) (cons (car ns) acc)))))
+
+;; Evaluate framed wire payload `frame` with CLI options `opts`, scanned `@opt-hot` targets `hot-ann`, and scanned user defs `scan-m`.
+;; Returns `(cons t report-vec)` or `(cons nil err)` where `report-vec` holds all fields needed for JSON + human rendering + gate check.
+(def xac-on-eval-report ((frame vec) (opts xac-Opts) (hot-ann xac-StrList) (scan-m map)) -> (xac-Result any)
+  (let* ((meta (at frame 0)) (s-list (at frame 1)) (d-list (at frame 2)) (o-list (at frame 3))
+         (i-list (at frame 4)) (f-list (at frame 5)) (u-list (at frame 6)) (a-list (at frame 7)) (n-list (at frame 8))
+         (oi (xac-on-index-o o-list (map) (map) (map)))
+         (by-id (at oi 0)) (by-own (at oi 1)) (by-afn (at oi 2))
+         (s-m (xac-on-index-s s-list (map)))
+         (d-m (xac-on-index-d d-list (map)))
+         (f-m (xac-on-index-f f-list (map)))
+         (emax (xac-on-max-ep-u u-list (xac-on-max-ep-i i-list (xac-on-max-ep-o o-list 0))))
+         (epm (xac-on-build-ep-lists o-list i-list u-list f-list emax))
+         (cp (xac-on-add-sparse-carries (map-keys epm) epm (map) (map)))
+         (ip (xac-on-add-i-edges i-list (car cp) (cdr cp)))
+         (i-fwd (car ip)) (i-rev (cdr ip))
+         (iu-fwd (xac-on-add-u-edges u-list by-id i-fwd))
+         (fn-cli (xac-on-sort-uniq-strs (reverse (get opts "opt-notes-fn-rev"))))
+         (ann-uniq (xac-on-sort-uniq-strs hot-ann))
+         (rule (cond ((pairp fn-cli) 1) ((pairp ann-uniq) 2) (t 3)))
+         (user-owners (xac-on-user-owners f-list (map)))
+         (targets (cond ((fx= rule 1) fn-cli) ((fx= rule 2) ann-uniq) (t (xac-on-sort-uniq-strs (map-keys user-owners)))))
+         (t-res (if (fx= rule 3)
+                  (cons t (xac-on-rule3-seeds f-list by-id (map)))
+                  (xac-on-resolve-all-targets targets by-own by-afn s-m d-m scan-m (map)))))
+    (if (null (car t-res))
+      t-res
+      (let* ((t-seed-map (cdr t-res))
+             (direct-ids (xac-on-collect-direct-ids targets t-seed-map (map)))
+             (all-seeds (xac-on-collect-all-seeds targets t-seed-map by-id nil))
+             (hot-seen (xac-on-bfs all-seeds iu-fwd))
+             (hot-ids (xac-on-seen-f-ids f-list emax hot-seen (map)))
+             (surv-nk (xac-on-surv-nk-map f-list emax (map)))
+             (can-reach-surv (xac-on-bfs (map-keys surv-nk) i-rev))
+             (from-t-i (xac-on-bfs all-seeds i-fwd))
+             (keep-m (xac-on-inter-maps can-reach-surv from-t-i (map)))
+             (pfwd0 (xac-on-prune-adj (map-keys keep-m) i-fwd keep-m (map)))
+             (prev0 (xac-on-prune-adj (map-keys keep-m) i-rev keep-m (map)))
+             (t-at0 (xac-on-build-t-at targets t-seed-map by-id (map)))
+             (real-m0 (xac-on-real-i-src-set i-list (map)))
+             (cg (xac-on-contract-graph (map-keys keep-m) pfwd0 prev0 real-m0 t-at0 surv-nk))
+             (cnodes (at cg 0)) (pfwd (at cg 1)) (prev (at cg 2)) (real-m (at cg 3))
+             (rev-real-m (at cg 4)) (t-at (at cg 5)) (csurv (at cg 6))
+             (sinks (xac-on-sink-map cnodes pfwd csurv (map)))
+             (uadj (xac-on-build-undir-nonsink cnodes pfwd sinks (map)))
+             (part (xac-on-partition-shards cnodes uadj sinks 0 (map) nil))
+             (sink-rev (xac-on-build-shard-sink-rev cnodes pfwd sinks (car part) (map)))
+             (sh-res (xac-on-run-shards (cdr part) pfwd prev sink-rev sinks real-m rev-real-m t-at csurv f-m (cons nil 0)))
+             (raw-pairs (car sh-res))
+             (pair-lefts (xac-on-pair-left-set raw-pairs (map)))
+             (val-r (if (fx= rule 3) (cons t nil) (xac-on-validate-target-statuses targets t-seed-map f-m pair-lefts d-m s-m scan-m nil))))
+        (if (null (car val-r))
+          val-r
+          (xac-on-finish-report meta rule targets (cdr val-r) f-list a-list n-list hot-ids direct-ids raw-pairs opts user-owners (cdr sh-res)))))))
+
+;; Collect all directly seeded incarnation IDs across `targets` into map `m` (used to clear `via_inlined` on direct targets).
+(def- xac-on-collect-direct-ids ((ts xac-StrList) (t-seed-map map) (m map)) -> map
+  (if (null ts) m
+    (xac-on-collect-direct-ids (cdr ts) t-seed-map (xac-on-mark-id-list (get t-seed-map (car ts)) m))))
+
+;; Mark every integer ID in `ids` as `t` in map `m`.
+(def- xac-on-mark-id-list ((ids (list i64)) (m map)) -> map
+  (if (null ids) m (xac-on-mark-id-list (cdr ids) (put m (car ids) t))))
+
+;; Collect distinct surviving user-origin (`"u"`) owner names from `F` records.
+(def- xac-on-user-owners ((fs list) (m map)) -> map
+  (if (null fs) m
+    (let ((fv (car fs)))
+      (xac-on-user-owners (cdr fs) (if (equal (at fv 3) "u") (put m (at fv 1) t) m)))))
+
+;; Map each Rule-3 user owner to its surviving user-origin incarnation IDs.
+(def- xac-on-rule3-seeds ((fs list) (by-id map) (m map)) -> map
+  (if (null fs) m
+    (let ((fv (car fs)))
+      (xac-on-rule3-seeds (cdr fs) by-id
+        (if (equal (at fv 3) "u") (put m (at fv 1) (cons (at fv 0) (get m (at fv 1)))) m)))))
+
+;; Resolve every target selector in `ts` via three-step source-reserved lookup.
+(def- xac-on-resolve-all-targets ((ts xac-StrList) (by-own map) (by-afn map) (s-m map) (d-m map) (scan-m map) (acc map)) -> (xac-Result any)
+  (if (null ts) (cons t acc)
+    (let* ((tname (car ts)) (r (xac-on-resolve-one-target tname by-own by-afn s-m d-m scan-m)))
+      (if (eq (car r) 'err) (cons nil (cdr r))
+        (xac-on-resolve-all-targets (cdr ts) by-own by-afn s-m d-m scan-m (put acc tname (cdr r)))))))
+
+;; Collect birth-epoch node keys for every resolved target in `ts`.
+(def- xac-on-collect-all-seeds ((ts xac-StrList) (t-seed-map map) (by-id map) (acc xac-StrList)) -> xac-StrList
+  (if (null ts) acc
+    (xac-on-collect-all-seeds (cdr ts) t-seed-map by-id (xac-on-ids-birth-nks (get t-seed-map (car ts)) by-id acc))))
+
+;; Collect surviving `F` incarnation IDs reached at `emax` in `seen`.
+(def- xac-on-seen-f-ids ((fs list) (emax i64) (seen map) (acc map)) -> map
+  (if (null fs) acc
+    (let ((id (at (car fs) 0)))
+      (xac-on-seen-f-ids (cdr fs) emax seen (if (has seen (xac-on-nk id emax)) (put acc id t) acc)))))
+
+;; Map final-epoch surviving node keys `"<id>@<emax>"` to `inc_id`.
+(def- xac-on-surv-nk-map ((fs list) (emax i64) (acc map)) -> map
+  (if (null fs) acc
+    (let ((id (at (car fs) 0)))
+      (xac-on-surv-nk-map (cdr fs) emax (put acc (xac-on-nk id emax) id)))))
+
+;; Compute key intersection of maps `a` and `b`.
+(def- xac-on-inter-maps ((a map) (b map) (acc map)) -> map
+  (xac-on-inter-ks (map-keys a) b acc))
+;; Key-loop helper inserting keys from `ks` present in `b` into `acc`.
+(def- xac-on-inter-ks ((ks xac-StrList) (b map) (acc map)) -> map
+  (if (null ks) acc (xac-on-inter-ks (cdr ks) b (if (has b (car ks)) (put acc (car ks) t) acc))))
+
+;; Identify out-degree-0 surviving sink nodes in pruned/condensed graph `pfwd`.
+(def- xac-on-sink-map ((ks xac-StrList) (pfwd map) (surv-nk map) (acc map)) -> map
+  (if (null ks) acc
+    (let ((u (car ks)))
+      (xac-on-sink-map (cdr ks) pfwd surv-nk (if (and (has surv-nk u) (null (get pfwd u))) (put acc u t) acc)))))
+
+;; Map each target birth node key to the list of target names seeded there.
+(def- xac-on-build-t-at ((ts xac-StrList) (t-seed-map map) (by-id map) (acc map)) -> map
+  (if (null ts) acc
+    (let ((tnm (car ts)))
+      (xac-on-build-t-at (cdr ts) t-seed-map by-id
+        (xac-on-add-tnm-nks (xac-on-ids-birth-nks (get t-seed-map tnm) by-id nil) tnm acc)))))
+
+;; Attach target name `tnm` to each birth node key in `nks`.
+(def- xac-on-add-tnm-nks ((nks xac-StrList) (tnm str) (acc map)) -> map
+  (if (null nks) acc (xac-on-add-tnm-nks (cdr nks) tnm (put acc (car nks) (cons tnm (get acc (car nks)))))))
+
+;; True when any incarnation ID in `ids` survived in `F` (`f-m`).
+(def- xac-on-any-id-in-f ((ids list) (f-m map)) -> bool
+  (cond ((null ids) nil) ((has f-m (car ids)) t) (t (xac-on-any-id-in-f (cdr ids) f-m))))
+
+;; Collect distinct left-hand target names present in reachability `pairs`.
+(def- xac-on-pair-left-set ((pairs list) (m map)) -> map
+  (if (null pairs) m (xac-on-pair-left-set (cdr pairs) (put m (car (car pairs)) t))))
+
+;; Classify each Rule 1/2 target as `active` or `inlined`, failing closed if dead-shaken.
+(def- xac-on-validate-target-statuses ((ts xac-StrList) (t-seed-map map) (f-m map) (pair-lefts map) (d-m map) (s-m map) (scan-m map) (acc list)) -> (xac-Result any)
+  (if (null ts) (cons t (reverse acc))
+    (let* ((tnm (car ts))
+           (ids (get t-seed-map tnm))
+           (act (xac-on-any-id-in-f ids f-m))
+           (inl (has pair-lefts tnm)))
+      (cond
+        (act (xac-on-validate-target-statuses (cdr ts) t-seed-map f-m pair-lefts d-m s-m scan-m (cons (cons tnm "active") acc)))
+        (inl (xac-on-validate-target-statuses (cdr ts) t-seed-map f-m pair-lefts d-m s-m scan-m (cons (cons tnm "inlined") acc)))
+        ((has d-m tnm)
+         (cons nil (cat "target function '" tnm "' was eliminated as dead after shaking and never reached codegen")))
+        ((or (has s-m tnm) (has scan-m tnm))
+         (cons nil (cat "target function '" tnm "' was dead-shaken before optimization (export/call it or pass --no-shake)")))
+        (t (cons nil (cat "unknown target function: '" tnm "'")))))))
+
+;; Injective length-prefixed composite key for raw note deduplication (immune to embedded tabs/newlines/delimiters).
+(def- xac-on-lpk ((xs xac-StrList) (acc xac-StrList)) -> str
+  (if (null xs) (bytes-concat (reverse acc))
+    (let ((s (car xs))) (xac-on-lpk (cdr xs) (cons (cat (str (len s)) ":" s ";") acc)))))
+
+;; Filter raw notes according to Rules 1-3 (Rule 3 strictly keeps `"hot": true` notes only, including module notes!)
+;; and hash-deduplicate raw notes BEFORE materializing `via_inlined` (`O(K)` with injective length-prefixed keys).
+(def- xac-on-keep-notes ((ns list) (rule i64) (hot-ids map) (aff-hot map) (pfilt any) (f-m map) (seen map) (acc list)) -> list
+  (if (null ns)
+    (reverse acc)
+    (let* ((nv (car ns)) (id (at nv 0)) (own (at nv 1)) (afn (at nv 2)) (pass (at nv 3)) (kind (at nv 4)) (code (at nv 5))
+           (site (at nv 6)) (det (at nv 7))
+           (pass-ok (or (null pfilt) (has pfilt pass)))
+           (is-mod (fx= id 0))
+           (mod-hot (and is-mod (has aff-hot code)))
+           (is-hot (or (has hot-ids id) mod-hot))
+           (fv (get f-m id))
+           (is-user (and (not (null fv)) (equal (at fv 3) "u")))
+           (keep (and pass-ok (cond ((fx= rule 1) is-hot) ((fx= rule 2) (or is-hot is-user)) (t is-hot))))
+           (rk (if keep (xac-on-lpk (list (str id) own afn pass kind code site det) nil) ""))
+           (uniq (and keep (not (has seen rk)))))
+      (xac-on-keep-notes (cdr ns) rule hot-ids aff-hot pfilt f-m
+        (if uniq (put seen rk t) seen)
+        (if uniq (cons (cons nv is-hot) acc) acc)))))
+
+;; Hash-deduplicate referenced symbol names in `O(R + K)` BEFORE `O(S log S)` canonical sorting.
+(def- xac-on-gather-kept-syms-set ((ts xac-StrList) (pairs list) (kept list) (tset map) (hset map)) -> xac-StrList
+  (->> (xac-on-mark-all ts (map))
+    (xac-on-gather-syms-pf-m pairs tset hset)
+    (xac-on-gather-syms-k-m kept)
+    map-keys))
+
+;; Add unique endpoints of referenced reachability pairs into hash set `m`.
+(def- xac-on-gather-syms-pf-m ((ps list) (tset map) (hset map) (m map)) -> map
+  (if (null ps) m
+    (let ((p (car ps)))
+      (xac-on-gather-syms-pf-m (cdr ps) tset hset
+        (if (or (has tset (car p)) (has hset (cdr p))) (put (put m (car p) t) (cdr p) t) m)))))
+
+;; Add unique `(owner, air_fn)` strings of kept notes into hash set `m`.
+(def- xac-on-gather-syms-k-m ((ks list) (m map)) -> map
+  (if (null ks) m
+    (let ((nv (car (car ks)))) (xac-on-gather-syms-k-m (cdr ks) (put (put m (at nv 1) t) (at nv 2) t)))))
+
+;; Collect surviving host `air_fn` names for hot kept notes that are NOT directly targeted.
+(def- xac-on-kept-host-set ((ks list) (direct-ids map) (m map)) -> map
+  (if (null ks) m
+    (let* ((it (car ks)) (nv (car it)) (id (at nv 0)))
+      (xac-on-kept-host-set (cdr ks) direct-ids
+        (if (and (cdr it) (not (has direct-ids id))) (put m (at nv 2) t) m)))))
+
+;; Collect owners of all hot-reached surviving incarnations (merged into `tset` for `A` affected-owner matching).
+(def- xac-on-hot-owners ((fs list) (hot-ids map) (m map)) -> map
+  (if (null fs) m
+    (let ((fv (car fs)))
+      (xac-on-hot-owners (cdr fs) hot-ids (if (has hot-ids (at fv 0)) (put m (at fv 1) t) m)))))
+
+;; Finalize canonical symbol table, O(S+R) bucketed `into_ids`/`via_inlined_ids`, filtered/sorted notes, counters, and shard edge count.
+(def- xac-on-finish-report ((meta xac-StrList) (rule i64) (targets xac-StrList) (st-pairs list) (f-list list)
+                            (a-list list) (n-list list) (hot-ids map) (direct-ids map) (raw-pairs list) (opts xac-Opts) (user-owners map) (shard-edges i64)) -> (xac-Result any)
+  (let* ((pfilt-l (get opts "opt-notes-pass-rev"))
+         (pfilt (if (null pfilt-l) nil (xac-on-mark-all pfilt-l (map))))
+         (tset (xac-on-mark-all targets (map)))
+         (aff-hot (xac-on-aff-hot-reasons a-list (xac-on-hot-owners f-list hot-ids tset) (map)))
+         (f-u-cnt (xac-on-count-user-air f-list 0))
+         (f-m (xac-on-index-f f-list (map)))
+         (kept (xac-on-keep-notes n-list rule hot-ids aff-hot pfilt f-m (map) nil))
+         (hset (xac-on-kept-host-set kept direct-ids (map)))
+         (uniq-syms (xac-on-gather-kept-syms-set targets raw-pairs kept tset hset))
+         (syms (xac-on-merge-sort uniq-syms (lambda ((a str) (b str)) -> i64 (xac-on-str-cmp a b))))
+         (sym-id (xac-on-sym-id-map syms 0 (map)))
+         (sym-vec (xac-on-id-sym-map syms 0 (map)))
+         (sym-cnt (len syms))
+         (bpr (xac-on-bucket-pairs-sr raw-pairs sym-id sym-cnt))
+         (by-t (car bpr)) (by-h (cdr bpr))
+         (emitted0 (xac-on-materialize-notes kept sym-id by-h direct-ids nil))
+         (emitted (xac-on-dedup-notes (xac-on-merge-sort emitted0 (lambda ((a vec) (b vec)) -> i64 (xac-on-note-cmp a b))) nil nil))
+         (cnts (xac-on-count-notes emitted 0 0 0 (map)))
+         (tstatus (if (fx= rule 3)
+                    (xac-on-rule3-tstatus targets sym-id by-t sym-vec nil)
+                    (xac-on-build-tstatus st-pairs sym-id by-t sym-vec nil))))
+    (cons t (vec meta syms sym-id sym-vec targets tstatus (map-len user-owners) f-u-cnt
+                 (at cnts 0) (at cnts 1) (at cnts 2) (at cnts 3) emitted (not (null (get opts "fail-on-opt-fallback"))) shard-edges))))
+
+;; Collect module-level reason codes whose affected owners intersect `tset`.
+(def- xac-on-aff-hot-reasons ((as list) (tset map) (acc map)) -> map
+  (if (null as) acc
+    (let ((a (car as)))
+      (xac-on-aff-hot-reasons (cdr as) tset (if (has tset (nth 1 a)) (put acc (nth 0 a) t) acc)))))
+
+;; Count surviving user-origin AIR functions in `fs`.
+(def- xac-on-count-user-air ((fs list) (n i64)) -> i64
+  (if (null fs) n (xac-on-count-user-air (cdr fs) (if (equal (at (car fs) 3) "u") (fx+ n 1) n))))
+
+;; Map canonical symbol string -> integer ID (`0..S-1`).
+(def- xac-on-sym-id-map ((syms xac-StrList) (i i64) (m map)) -> map
+  (if (null syms) m (xac-on-sym-id-map (cdr syms) (fx+ i 1) (put m (car syms) i))))
+
+;; Map integer ID (`0..S-1`) -> canonical symbol string.
+(def- xac-on-id-sym-map ((syms xac-StrList) (i i64) (m map)) -> map
+  (if (null syms) m (xac-on-id-sym-map (cdr syms) (fx+ i 1) (put m i (car syms)))))
+
+;; Materialize emitted note vectors; `via_inlined` is strictly `[]` when host `id` is directly targeted (and excludes self `hid`).
+(def- xac-on-materialize-notes ((ks list) (sym-id map) (by-h map) (direct-ids map) (acc (list vec))) -> (list vec)
+  (if (null ks)
+    acc
+    (let* ((it (car ks)) (nv (car it)) (is-hot (cdr it)) (id (at nv 0))
+           (own (at nv 1)) (afn (at nv 2)) (pass (at nv 3))
+           (kind (at nv 4)) (code (at nv 5)) (site (at nv 6)) (det (at nv 7))
+           (is-direct (has direct-ids id))
+           (hid (get sym-id afn))
+           (vids0 (if (and is-hot (not is-direct) (numberp hid)) (or (get by-h hid) nil) nil))
+           (vids (if (numberp hid) (xac-on-drop-id vids0 hid nil) vids0)))
+      (xac-on-materialize-notes (cdr ks) sym-id by-h direct-ids
+        (cons (vec own afn is-hot vids kind pass code site det) acc)))))
+
+;; Remove symbol ID `skip` from ascending integer list `ids`.
+(def- xac-on-drop-id ((ids (list i64)) (skip i64) (acc (list i64))) -> (list i64)
+  (if (null ids) (reverse acc)
+    (xac-on-drop-id (cdr ids) skip (if (fx= (car ids) skip) acc (cons (car ids) acc)))))
+
+;; Tally fallback count, info count, target fallback count, and per-pass fallback counts.
+(def- xac-on-count-notes ((ns (list vec)) (bc i64) (ic i64) (tbc i64) (bp map)) -> vec
+  (if (null ns)
+    (vec bc ic tbc bp)
+    (let* ((nv (car ns)) (fb (equal (at nv 4) "fallback")) (ht (at nv 2)) (p (at nv 5)))
+      (xac-on-count-notes (cdr ns)
+        (if fb (fx+ bc 1) bc)
+        (if fb ic (fx+ ic 1))
+        (if (and fb ht) (fx+ tbc 1) tbc)
+        (if fb (put bp p (fx+ (let ((c (get bp p))) (if (numberp c) c 0)) 1)) bp)))))
+
+;; Map dense symbol IDs `ids` back to display names via `svec`.
+(def- xac-on-ids-to-names ((ids (list i64)) (svec map) (acc xac-StrList)) -> xac-StrList
+  (if (null ids) (reverse acc) (xac-on-ids-to-names (cdr ids) svec (cons (get svec (car ids)) acc))))
+
+;; Build `target_status` rows for Rule-3 user targets.
+(def- xac-on-rule3-tstatus ((ts xac-StrList) (sym-id map) (by-t map) (svec map) (acc list)) -> list
+  (if (null ts) (reverse acc)
+    (let* ((tnm (car ts)) (tid (get sym-id tnm))
+           (iids (xac-on-drop-id (or (get by-t tid) nil) tid nil)))
+      (xac-on-rule3-tstatus (cdr ts) sym-id by-t svec
+        (cons (vec tnm tid "active" (xac-on-ids-to-names iids svec nil) iids) acc)))))
+
+;; Build `target_status` rows for Rule-1/2 targets with sorted `into_ids`.
+(def- xac-on-build-tstatus ((ps list) (sym-id map) (by-t map) (svec map) (acc list)) -> list
+  (if (null ps) (reverse acc)
+    (let* ((p (car ps)) (tnm (car p)) (tid (get sym-id tnm))
+           (iids (xac-on-drop-id (or (get by-t tid) nil) tid nil)))
+      (xac-on-build-tstatus (cdr ps) sym-id by-t svec
+        (cons (vec tnm tid (cdr p) (xac-on-ids-to-names iids svec nil) iids) acc)))))
+
+;;; ============================================================================
+;;; 7. Deterministic Schema-v1 JSON & Human-Readable Renderers
+;;; ============================================================================
+
+;; Serialize a string list as a JSON array of escaped string literals.
+(def- xac-on-json-str-arr ((xs xac-StrList) (first bool) (acc xac-StrList)) -> str
+  (if (null xs) (cat "[" (bytes-concat (reverse acc)) "]")
+    (xac-on-json-str-arr (cdr xs) nil
+      (cons (xac-on-json-str (car xs)) (if first acc (cons "," acc))))))
+
+;; Serialize an integer list as a JSON array of numbers.
+(def- xac-on-json-int-arr ((xs (list i64)) (first bool) (acc xac-StrList)) -> str
+  (if (null xs) (cat "[" (bytes-concat (reverse acc)) "]")
+    (xac-on-json-int-arr (cdr xs) nil
+      (cons (str (car xs)) (if first acc (cons "," acc))))))
+
+;; Serialize canonical `"symbols"` table entries with `id`, `name`, and `bytes_hex`.
+(def- xac-on-json-syms ((syms xac-StrList) (i i64) (acc xac-StrList)) -> str
+  (if (null syms) (cat "[" (bytes-concat (reverse acc)) "]")
+    (let* ((s (car syms))
+           (row (cat "{\"id\":" (str i) ",\"name\":" (xac-on-json-str s)
+                     ",\"bytes_hex\":" (xac-on-json-str (xac-on-sym-bytes-hex s)) "}")))
+      (xac-on-json-syms (cdr syms) (fx+ i 1) (cons row (if (fx= i 0) acc (cons "," acc)))))))
+
+;; Serialize `"target_status"` array entries as JSON.
+(def- xac-on-json-tstatus ((ts list) (first bool) (acc xac-StrList)) -> str
+  (if (null ts) (cat "[" (bytes-concat (reverse acc)) "]")
+    (let* ((t0 (car ts))
+           (row (cat "{\"function\":" (xac-on-json-str (at t0 0))
+                     ",\"function_id\":" (str (at t0 1))
+                     ",\"status\":" (xac-on-json-str (at t0 2))
+                     ",\"into\":" (xac-on-json-str-arr (at t0 3) t nil)
+                     ",\"into_ids\":" (xac-on-json-int-arr (at t0 4) t nil) "}")))
+      (xac-on-json-tstatus (cdr ts) nil (cons row (if first acc (cons "," acc)))))))
+
+;; Serialize `"by_pass"` object mapping pass names to fallback counts.
+(def- xac-on-json-bypass ((ps xac-StrList) (bp map) (first bool) (acc xac-StrList)) -> str
+  (if (null ps) (cat "{" (bytes-concat (reverse acc)) "}")
+    (let* ((p (car ps)) (c (get bp p)))
+      (if (and (numberp c) (fx> c 0))
+        (xac-on-json-bypass (cdr ps) bp nil (cons (cat (xac-on-json-str p) ":" (str c)) (if first acc (cons "," acc))))
+        (xac-on-json-bypass (cdr ps) bp first acc)))))
+
+;; Serialize emitted `"notes"` array entries with actionable causes as JSON.
+(def- xac-on-json-notes ((ns (list vec)) (sym-id map) (svec map) (first bool) (acc xac-StrList)) -> str
+  (if (null ns) (cat "[" (bytes-concat (reverse acc)) "]")
+    (let* ((nv (car ns)) (vids (at nv 3)) (vnms (xac-on-ids-to-names vids svec nil))
+           (row (bytes-concat
+                  (list "{\"function\":" (xac-on-json-str (at nv 0))
+                        ",\"function_id\":" (str (get sym-id (at nv 0)))
+                        ",\"air_function\":" (xac-on-json-str (at nv 1))
+                        ",\"air_function_id\":" (str (get sym-id (at nv 1)))
+                        ",\"hot\":" (if (at nv 2) "true" "false")
+                        ",\"via_inlined\":" (xac-on-json-str-arr vnms t nil)
+                        ",\"via_inlined_ids\":" (xac-on-json-int-arr vids t nil)
+                        ",\"kind\":" (xac-on-json-str (at nv 4))
+                        ",\"pass\":" (xac-on-json-str (at nv 5))
+                        ",\"reason_code\":" (xac-on-json-str (at nv 6))
+                        ",\"site\":" (xac-on-json-str (at nv 7))
+                        ",\"detail\":" (xac-on-json-str (at nv 8))
+                        ",\"cause\":" (xac-on-json-str (xac-on-cause-for (at nv 6))) "}"))))
+      (xac-on-json-notes (cdr ns) sym-id svec nil (cons row (if first acc (cons "," acc)))))))
+
+;; Map target name list `ts` to canonical dense symbol IDs.
+(def- xac-on-target-ids ((ts xac-StrList) (sym-id map) (acc (list i64))) -> (list i64)
+  (if (null ts) (reverse acc) (xac-on-target-ids (cdr ts) sym-id (cons (get sym-id (car ts)) acc))))
+
+;; Render deterministic single-line JSON object (`schema_version: 1`, zero timestamps/PIDs/temp paths).
+(def xac-on-render-json ((rep vec)) -> str
+  (let* ((meta (at rep 0)) (syms (at rep 1)) (sym-id (at rep 2)) (svec (at rep 3))
+         (ts (at rep 4)) (tstatus (at rep 5))
+         (pass-ord (list "sroa" "ipa" "licm" "loop_vec" "loop_slp" "bw" "pwf" "wide_simd")))
+    (bytes-concat
+      (list "{\"schema_version\":1"
+            ",\"opt_level\":" (xac-on-json-str (nth 0 meta))
+            ",\"target\":" (xac-on-json-str (nth 1 meta))
+            ",\"route\":" (xac-on-json-str (nth 2 meta))
+            ",\"fail_on_fallback\":" (if (at rep 13) "true" "false")
+            ",\"symbols\":" (xac-on-json-syms syms 0 nil)
+            ",\"targets\":" (xac-on-json-str-arr ts t nil)
+            ",\"target_ids\":" (xac-on-json-int-arr (xac-on-target-ids ts sym-id nil) t nil)
+            ",\"target_status\":" (xac-on-json-tstatus tstatus t nil)
+            ",\"checked_functions\":" (str (at rep 6))
+            ",\"air_functions_checked\":" (str (at rep 7))
+            ",\"bailout_count\":" (str (at rep 8))
+            ",\"info_count\":" (str (at rep 9))
+            ",\"target_bailout_count\":" (str (at rep 10))
+            ",\"by_pass\":" (xac-on-json-bypass pass-ord (at rep 11) t nil)
+            ",\"notes\":" (xac-on-json-notes (at rep 12) sym-id svec t nil)
+            "}"))))
+
+;; Render concise human-readable report lines (displaying `[air=<air_fn>]` whenever `air_fn != fn` so clones print distinctly).
+(def- xac-on-render-human-lines ((ns (list vec)) (acc xac-StrList)) -> str
+  (if (null ns) (bytes-concat (reverse acc))
+    (let* ((nv (car ns))
+           (fn (at nv 0)) (afn (at nv 1))
+           (air-tag (if (equal fn afn) "" (cat " [air=" afn "]")))
+           (det (at nv 8))
+           (loc (if (fx> (len det) 0) (cat "(" (at nv 7) ", " det ")") (cat "(" (at nv 7) ")")))
+           (line (cat "  " fn air-tag (if (at nv 2) " [hot]" "") " [" (at nv 4) "] [" (at nv 5) "] "
+                      (at nv 6) " " loc ": " (xac-on-cause-for (at nv 6)) "\n")))
+      (xac-on-render-human-lines (cdr ns) (cons line acc)))))
+
+;; Render concise deterministic human-readable opt-notes summary for stderr or file output.
+(def xac-on-render-human ((rep vec)) -> str
+  (let* ((meta (at rep 0)) (bc (at rep 8)) (ic (at rep 9)) (cf (at rep 6)))
+    (if (and (fx= bc 0) (fx= ic 0))
+      (cat "opt-notes: 0 optimization fallbacks (opt=" (nth 0 meta) ", target=" (nth 1 meta)
+           ", route=" (nth 2 meta) ", functions=" (str cf) ")\n")
+      (cat "opt-notes: " (str bc) " fallback(s), " (str ic) " info across " (str cf)
+           " function(s) (opt=" (nth 0 meta) ", target=" (nth 1 meta) ", route=" (nth 2 meta) ")\n"
+           (xac-on-render-human-lines (at rep 12) nil)))))
+
+;; Atomically publish `--opt-notes-out <path>` via temp file in `(xac-dirname path)` + `sys-rename`.
+(def xac-on-write-report-atomic ((out-p str) (content str)) -> (xac-Result str) (!fs !exec !try)
+  (let ((sf (xac-alloc-staging-file (xac-dirname out-p) ".on")))
+    (if (not (and (pairp sf) (eq (car sf) 'file)))
+      (cons nil (cat "could not create staging file next to --opt-notes-out: " out-p))
+      (let* ((tmp (cdr sf))
+             (wr (xa-try (lambda () (write-file tmp content)))))
+        (cond
+          ((not (eq (at wr 0) 'ok))
+           (progn (xac-safe-unlink tmp) (cons nil (cat "could not write --opt-notes-out: " out-p))))
+          ((sys-rename tmp out-p) (cons t out-p))
+          (t
+           (progn (xac-safe-unlink tmp) (cons nil (cat "could not publish --opt-notes-out: " out-p)))))))))
+
+;;; ============================================================================
+;;; 8. Phase A/B Authoritative Protection, Thin-Archive Expansion & Symlink Walk
+;;; ============================================================================
+
+;; Validate Apple `<out>.dSYM` bundle path: allows clean pre-existing directory while rejecting regular-file/unsafe paths.
+(def xac-validate-dsym-path ((p str)) -> any (!fs-ro !try)
+  (cond
+    ((or (fx= (len p) 0) (xac-has-bad-path-ctrl-p p) (equal p "/") (equal p ".") (equal p ".."))
+     (cat "invalid dSYM bundle path: " p))
+    (t (let ((st (xac-try-lstat p)))
+         (if (and (not (null st)) (not (fx= (fxand (nth 2 st) 61440) 16384)))
+           (cat "refusing non-directory dSYM path: " p)
+           nil)))))
+;; Resolve running `alien` binary path IN-PROCESS (`/proc/self/exe` via `sys-readlink`, else `argv[0]` via `xac-realpath` / `$PATH`).
+(def xac-on-self-exe () -> any (!io !fs-ro !exec !try)
+  (let ((r (xa-try (lambda () (sys-readlink "/proc/self/exe")))))
+    (if (and (eq (at r 0) 'ok) (stringp (at r 1)) (xac-abs-path-p (at r 1)))
+      (at r 1)
+      (let* ((av (sys-argv))
+             (a0 (if (pairp av) (car av) "")))
+        (cond
+          ((not (and (stringp a0) (fx> (len a0) 0))) nil)
+          ((fx>= (string-find a0 "/" 0) 0) (xac-realpath a0))
+          (t (xac-on-find-in-path a0 (or (xac-getenv "PATH") ""))))))))
+;; Search colon-separated `path-env` for executable `name`, returning canonical path or `nil`.
+(def- xac-on-find-in-path ((name str) (path-env str)) -> any (!fs-ro !try)
+  (xac-on-find-in-path-loop name path-env 0 (len path-env)))
+;; Loop helper scanning `$PATH` entries for `name`.
+(def- xac-on-find-in-path-loop ((name str) (pe str) (i i64) (n i64)) -> any (!fs-ro !try)
+  (if (fx> i n)
+    nil
+    (let* ((j (string-find pe ":" i))
+           (e (if (fx< j 0) n j))
+           (dir (if (fx= e i) "." (sub pe i e)))
+           (cand (xac-path-join dir name)))
+      (cond
+        ((xac-executable-p cand) (or (xac-realpath cand) cand))
+        ((fx< j 0) nil)
+        (t (xac-on-find-in-path-loop name pe (fx+ j 1) n))))))
+;; Canonical normalized path key for existing OR non-existent `p` via in-process `xac-realpath-missing` (zero forks!).
+(def- xac-on-canon-path ((p str)) -> str (!fs-ro !try)
+  (or (xac-realpath-missing p) p))
+;; Build stat collision bucket key `"<size>:<mtime>:<mode>"` for existing file `p`, or `nil` when absent.
+(def- xac-on-stat-bucket ((p str)) -> any (!fs-ro !try)
+  (let ((st (xac-try-stat p)))
+    (if (and (pairp st) (numberp (nth 0 st)) (numberp (nth 1 st)) (numberp (nth 2 st)))
+      (cat (str (nth 0 st)) ":" (str (nth 1 st)) ":" (str (nth 2 st)))
+      nil)))
+;; Normalize path string for equality/prefix checks (case-folding on macOS/APFS so case aliases cannot slip past `.dSYM`/alias checks).
+(def- xac-on-path-key ((p str)) -> str (!fs-ro !try)
+  (if (xac-host-is-macos-p) (string-downcase p) p))
+;; True when canonical path `p` equals `dir-c` or lies strictly inside `dir-c/` (case-aware on macOS).
+(def- xac-on-path-under-p ((p str) (dir-c str)) -> bool (!fs-ro !try)
+  (let ((pk (xac-on-path-key p)) (dk (xac-on-path-key dir-c)))
+    (or (equal pk dk)
+        (and (fx> (len pk) (len dk))
+             (string-eq-at pk 0 dk)
+             (fx= (at pk (len dk)) 47)))))
+;; OS-portable IN-PROCESS hop-by-hop symlink-safe ancestry walk (`sys-lstat` + `sys-readlink`, max 40 hops, zero forks!):
+;; Inspects EVERY prefix component, EVERY intermediate directory symlink target, and EVERY `..` BEFORE collapsing against `dir-c`.
+;; Fails closed (`t`) on ELOOP (> 40 hops) or unreadable symlink so bundle replacement can NEVER traverse/unlink consumed paths!
+(def- xac-on-walk-ancestry ((cur str) (segs xac-StrList) (hops i64) (dir-c str)) -> bool (!fs-ro !try)
+  (cond
+    ((fx> hops 40) t)
+    ((xac-on-path-under-p cur dir-c) t)
+    ((null segs) nil)
+    (t
+     (let ((seg (car segs))
+           (rem (cdr segs)))
+       (cond
+         ((or (fx= (len seg) 0) (equal seg "."))
+          (xac-on-walk-ancestry cur rem hops dir-c))
+         ((equal seg "..")
+          (let ((up (xac-path-parent cur)))
+            (if (xac-on-path-under-p up dir-c) t (xac-on-walk-ancestry up rem hops dir-c))))
+         (t
+          (let ((nxt (if (equal cur "/") (cat "/" seg) (cat cur "/" seg))))
+            (cond
+              ((xac-on-path-under-p nxt dir-c) t)
+              ((xac-lstat-symlink-p nxt)
+               (let ((rr (xa-try (lambda () (sys-readlink nxt)))))
+                 (if (not (and (eq (at rr 0) 'ok) (stringp (at rr 1))))
+                   t
+                   (let* ((tgt (at rr 1))
+                          (base (if (xac-abs-path-p tgt) "/" cur))
+                          (tsegs (xac-split-path-segs tgt)))
+                     (xac-on-walk-ancestry base (append tsegs rem) (fx+ hops 1) dir-c)))))
+              (t (xac-on-walk-ancestry nxt rem hops dir-c))))))))))
+;; OS-portable check whether `in-p` (or any intermediate symlink / `..` / resolved target) enters `.dSYM` directory `dsym-p`.
+(def xac-on-input-in-dir-p ((in-p str) (dsym-p str)) -> bool (!fs-ro !try)
+  (let* ((dir-c (xac-on-canon-path dsym-p))
+         (cwd (or (let ((r (xa-try (lambda () (sys-getcwd))))) (if (eq (at r 0) 'ok) (at r 1) nil)) "/"))
+         (abs-in (if (xac-abs-path-p in-p) in-p (xac-path-join cwd in-p)))
+         (segs (xac-split-path-segs abs-in)))
+    (or (xac-on-path-under-p (xac-on-canon-path in-p) dir-c)
+        (xac-on-walk-ancestry "/" segs 0 dir-c))))
+;; Index `inputs` into `#(canon-map bucket-map unique-inputs)` in `O(|inputs|)` (case-normalized on macOS).
+(def- xac-on-index-inputs ((ins xac-StrList) (cm map) (bm map) (uniq xac-StrList)) -> vec (!fs-ro !try)
+  (if (null ins)
+    (vec cm bm (reverse uniq))
+    (let* ((p (car ins)) (cp (xac-on-path-key (xac-on-canon-path p))))
+      (if (has cm cp)
+        (xac-on-index-inputs (cdr ins) cm bm uniq)
+        (let* ((bk (xac-on-stat-bucket p))
+               (bm1 (if (stringp bk) (put bm bk (cons p (get bm bk))) bm)))
+          (xac-on-index-inputs (cdr ins) (put cm cp p) bm1 (cons p uniq)))))))
+;; Check whether output `out-p` (bucket `bk`) hardlink-aliases any path in bucket list `cands` (`test -ef` only on bucket collision!).
+(def- xac-on-chk-hardlink-bucket ((out-p str) (cands xac-StrList)) -> any (!fs-ro !exec !try)
+  (if (null cands) nil
+    (let ((p (car cands)))
+      (if (fx= (car (sys-exec (list "/bin/sh" "-c" "test \"$1\" -ef \"$2\"" "_" out-p p) "")) 0)
+        p
+        (xac-on-chk-hardlink-bucket out-p (cdr cands))))))
+;; Check all `inputs` against one `.dSYM` directory output `dsym-p` via in-process ancestry walk.
+(def- xac-on-chk-dsym-vs-ins ((dsym-p str) (ins xac-StrList)) -> any (!fs-ro !try)
+  (cond
+    ((null ins) nil)
+    ((xac-on-input-in-dir-p (car ins) dsym-p)
+     (cat "refusing dSYM replacement '" dsym-p "' containing or traversed by consumed input '" (car ins) "'"))
+    (t (xac-on-chk-dsym-vs-ins dsym-p (cdr ins)))))
+;; Check pairwise output-vs-output aliasing in `O(|outs|)` using case-aware canonical paths + stat buckets + `.dSYM` ancestry.
+(def- xac-on-chk-outs-vs-outs ((outs list) (ocm map) (obm map) (prev list)) -> any (!fs-ro !exec !try)
+  (if (null outs)
+    nil
+    (let* ((o1 (car outs)) (p1 (car o1)) (d1 (cdr o1))
+           (cp1 (xac-on-path-key (xac-on-canon-path p1)))
+           (hit-c (get ocm cp1))
+           (bk1 (xac-on-stat-bucket p1))
+           (hit-h (if (and (null hit-c) (stringp bk1)) (xac-on-chk-hardlink-bucket p1 (get obm bk1)) nil))
+           (derr (if (and (null hit-c) (null hit-h)) (xac-on-chk-out-dsym-prev p1 d1 prev) nil)))
+      (cond
+        ((stringp hit-c) (cat "conflicting output paths: '" hit-c "' and '" p1 "'"))
+        ((stringp hit-h) (cat "conflicting output paths: '" hit-h "' and '" p1 "'"))
+        ((not (null derr)) derr)
+        (t (xac-on-chk-outs-vs-outs (cdr outs) (put ocm cp1 p1)
+             (if (stringp bk1) (put obm bk1 (cons p1 (get obm bk1))) obm)
+             (cons o1 prev)))))))
+;; Check output `(p1, d1)` against previously seen outputs `prev` for `.dSYM` containment.
+(def- xac-on-chk-out-dsym-prev ((p1 str) (d1 bool) (prev list)) -> any (!fs-ro !try)
+  (if (null prev) nil
+    (let* ((o2 (car prev)) (p2 (car o2)) (d2 (cdr o2)))
+      (cond
+        ((and d1 (xac-on-input-in-dir-p p2 p1)) (cat "output '" p2 "' lies inside dSYM bundle '" p1 "'"))
+        ((and d2 (xac-on-input-in-dir-p p1 p2)) (cat "output '" p1 "' lies inside dSYM bundle '" p2 "'"))
+        (t (xac-on-chk-out-dsym-prev p1 d1 (cdr prev)))))))
+;; Check all `(path . is-dsym)` output descriptors `outs` against `inputs` and each other in `O(|outs| + |inputs|)`.
+;; Deduplicates canonical identities ONLY for equality/hardlink checks; passes ALL raw spellings to `.dSYM` hop ancestry!
+(def xac-on-check-all-aliases ((outs list) (inputs xac-StrList)) -> any (!fs-ro !exec !try)
+  (let ((e0 (xac-on-chk-outs-vs-outs outs (map) (map) nil)))
+    (if (not (null e0))
+      e0
+      (let ((idx (xac-on-index-inputs inputs (map) (map) nil)))
+        (xac-on-chk-outs-ins-fast outs (at idx 0) (at idx 1) inputs)))))
+;; Loop checking each output in `outs` against indexed input maps `cm`, `bm`, and ALL raw input spellings `raw-ins`.
+(def- xac-on-chk-outs-ins-fast ((outs list) (cm map) (bm map) (raw-ins xac-StrList)) -> any (!fs-ro !exec !try)
+  (if (null outs)
+    nil
+    (let* ((o (car outs)) (out-p (car o)) (is-dsym (cdr o))
+           (cp (xac-on-path-key (xac-on-canon-path out-p)))
+           (hit-c (get cm cp))
+           (bk (if (null hit-c) (xac-on-stat-bucket out-p) nil))
+           (hit-h (if (stringp bk) (xac-on-chk-hardlink-bucket out-p (get bm bk)) nil)))
+      (cond
+        ((stringp hit-c) (cat "refusing output '" out-p "' that aliases consumed input '" hit-c "'"))
+        ((stringp hit-h) (cat "refusing output '" out-p "' that aliases consumed input '" hit-h "'"))
+        (is-dsym (let ((de (xac-on-chk-dsym-vs-ins out-p raw-ins))) (if (not (null de)) de (xac-on-chk-outs-ins-fast (cdr outs) cm bm raw-ins))))
+        (t (xac-on-chk-outs-ins-fast (cdr outs) cm bm raw-ins))))))
+;; Read ONLY the first 8 bytes of `path` via `fd-open` + `fd-pread` + `fd-close` (`O(1)` per dependency, zero `libc.a` full reads!).
+;; Returns `(cons 'ok head8)` or `(cons 'err msg)`.
+(def- xac-on-read-magic8 ((path str)) -> (pair sym str) (!fs !try)
+  (let ((r (xa-try (lambda ()
+                     (let ((fd (fd-open path 0 0)))
+                       (if (fx< fd 0)
+                         (cons 'err (cat "cannot open dependency: " path))
+                         (let ((hd (fd-pread fd 8 0)))
+                           (fd-close fd)
+                           (cons 'ok (if (stringp hd) hd "")))))))))
+    (if (eq (at r 0) 'ok) (at r 1) (cons 'err (cat "cannot open dependency: " path)))))
+;; Expand GNU `!<thin>\n` thin-archive member paths in `O(k + B)` keying visited state by `(canon-arch, resolve-dir)` so
+;; symlinked spellings in different directories expand their own relative member paths! Fails closed on malformed/unreadable archives.
+(def- xac-on-parse-thin-ar ((path str) (seen map) (acc xac-StrList)) -> (xac-Result any) (!fs !try)
+  (let* ((cp (xac-on-canon-path path))
+         (dir (xac-dirname path))
+         (vkey (cat (str (len cp)) ":" cp "|" (xac-on-canon-path dir))))
+    (if (has seen vkey)
+      (cons t (cons seen acc))
+      (let ((mr (xac-on-read-magic8 path)))
+        (cond
+          ((eq (car mr) 'err) (cons nil (cat "opt-notes: unreadable linker dependency: " path)))
+          ((not (equal (cdr mr) "!<thin>\n"))
+           (cons t (cons (put seen vkey t) acc)))
+          (t
+           (let ((rr (xa-try (lambda () (read-file path)))))
+             (if (not (and (eq (at rr 0) 'ok) (stringp (at rr 1))))
+               (cons nil (cat "opt-notes: cannot read GNU thin archive: " path))
+               (let ((b (at rr 1)))
+                 (xac-on-thin-ar-walk b 8 (len b) dir "" (put seen vkey t) acc))))))))))
+;; Trim trailing ASCII spaces and `/` from fixed-width ar header field.
+(def- xac-on-trim-right-ws ((s str) (e i64)) -> str
+  (if (and (fx> e 0) (or (fx= (at s (fx- e 1)) 32) (fx= (at s (fx- e 1)) 47)))
+    (xac-on-trim-right-ws s (fx- e 1))
+    (sub s 0 e)))
+;; Extract bounded filename from GNU `//` string table `st` at offset `off`, strictly enforcing `/\n` GNU ar boundaries (never truncating at bare LF!).
+(def- xac-on-thin-strtab-at ((st str) (off i64)) -> any
+  (let ((n (len st)))
+    (if (or (fx< off 0) (fx>= off n)
+            (and (fx> off 0) (not (and (fx>= off 2) (fx= (at st (fx- off 2)) 47) (fx= (at st (fx- off 1)) 10)))))
+      nil
+      (let ((e (string-find st "/\n" off)))
+        (if (fx<= e off) nil (sub st off e))))))
+;; Walk GNU thin-archive entries strictly validating bounds, `//` table, and `/offset[:member-offset]` backing file size!
+(def- xac-on-thin-ar-walk ((b str) (pos i64) (n i64) (dir str) (strtab str) (seen map) (acc xac-StrList)) -> (xac-Result any) (!fs !try)
+  (cond
+    ((fx>= pos n) (cons t (cons seen acc)))
+    ((fx> (fx+ pos 60) n) (cons nil "opt-notes: truncated GNU thin archive header"))
+    (t
+     (let* ((magic (sub b (fx+ pos 58) (fx+ pos 60)))
+            (nm-raw (sub b pos (fx+ pos 16)))
+            (sz-str (xac-on-trim-right-ws (sub b (fx+ pos 48) (fx+ pos 58)) 10))
+            (sz (xac-on-parse-uint sz-str))
+            (body (fx+ pos 60))
+            (is-symtab (or (equal (sub nm-raw 0 2) "/ ") (equal (sub nm-raw 0 3) "/SY")))
+            (is-strtab (equal (sub nm-raw 0 2) "//")))
+       (cond
+         ((or (not (equal magic "`\n")) (fx< sz 0))
+          (cons nil "opt-notes: malformed GNU thin archive header"))
+         (is-symtab
+          (let ((nxt (fx+ body (if (fx= (fxand sz 1) 1) (fx+ sz 1) sz))))
+            (if (fx> (fx+ body sz) n)
+              (cons nil "opt-notes: truncated GNU thin archive symbol table")
+              (xac-on-thin-ar-walk b nxt n dir strtab seen acc))))
+         (is-strtab
+          (if (fx> (fx+ body sz) n)
+            (cons nil "opt-notes: truncated GNU thin archive string table")
+            (let* ((st (sub b body (fx+ body sz)))
+                   (nxt (fx+ body (if (fx= (fxand sz 1) 1) (fx+ sz 1) sz))))
+              (xac-on-thin-ar-walk b nxt n dir st seen acc))))
+         (t
+          (let* ((is-ext (fx= (at nm-raw 0) 47))
+                 (t0 (if is-ext (xac-on-trim-right-ws (sub nm-raw 1 16) 15) ""))
+                 (col (if is-ext (string-find t0 ":" 0) -1))
+                 (moff (if (fx>= col 0) (xac-on-parse-uint (sub t0 (fx+ col 1) (len t0))) -2))
+                 (mname0
+                   (if is-ext
+                     (let ((off (xac-on-parse-uint (if (fx>= col 0) (sub t0 0 col) t0))))
+                       (if (and (fx>= off 0) (or (fx< col 0) (fx>= moff 0))) (xac-on-thin-strtab-at strtab off) nil))
+                     (let ((nm1 (xac-on-trim-right-ws nm-raw 16)))
+                       (if (fx> (len nm1) 0) nm1 nil)))))
+            (if (not (stringp mname0))
+              (cons nil "opt-notes: malformed or empty member name in GNU thin archive")
+              (let* ((full (if (xac-abs-path-p mname0) mname0 (xac-path-join dir mname0)))
+                     (moff-bad (and (fx>= col 0)
+                                    (let ((st (xac-try-stat full)))
+                                      (or (null st) (not (pairp st)) (not (numberp (nth 0 st)))
+                                          (fx< (nth 0 st) 60) (fx> moff (fx- (nth 0 st) 60)))))))
+                (if moff-bad
+                  (cons nil (cat "opt-notes: thin archive member-offset exceeds backing archive size: " full))
+                  (let ((rsub (xac-on-parse-thin-ar full seen (cons full acc))))
+                    (if (null (car rsub))
+                      rsub
+                      (xac-on-thin-ar-walk b body n dir strtab (car (cdr rsub)) (cdr (cdr rsub)))))))))))))))
+;; Strip at most ONE standard Make/GNU-ld line indent (`"  "` or `"\t"`), preserving literal leading spaces in filenames like `" leading.o"`.
+(def- xac-on-dep-strip-indent ((s str)) -> str
+  (let ((n (len s)))
+    (cond
+      ((and (fx>= n 2) (fx= (at s 0) 32) (fx= (at s 1) 32)) (sub s 2 n))
+      ((and (fx>= n 1) (fx= (at s 0) 9)) (sub s 1 n))
+      (t s))))
+;; Unescape Make-escaped characters (`\ `, `\\`, `\#`, `$$`) in a GNU depfile path token.
+(def- xac-on-dep-unescape ((s str) (i i64) (n i64) (acc xac-StrList)) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((c (at s i)))
+      (cond
+        ((and (fx= c 92) (fx< (fx+ i 1) n))
+         (xac-on-dep-unescape s (fx+ i 2) n (cons (bytes-byte (at s (fx+ i 1))) acc)))
+        ((and (fx= c 36) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 36))
+         (xac-on-dep-unescape s (fx+ i 2) n (cons "$" acc)))
+        (t (xac-on-dep-unescape s (fx+ i 1) n (cons (bytes-byte c) acc)))))))
+;; Strip single indent + exact GNU ld continuation suffix `" \"` (preserving literal leading/trailing spaces & trailing CR).
+(def- xac-on-dep-clean-line ((ln str)) -> (pair str bool)
+  (let* ((n0 (len ln))
+         (cont (and (fx>= n0 2) (fx= (at ln (fx- n0 1)) 92) (fx= (at ln (fx- n0 2)) 32)))
+         (n1 (if cont (fx- n0 2) n0))
+         (s0 (xac-on-dep-strip-indent (sub ln 0 n1))))
+    (cons s0 cont)))
+;; Add candidate `p` to `(seen . acc)` when not yet present.
+(def- xac-on-dep-add-cand ((p str) (seen map) (acc xac-StrList)) -> (pair map xac-StrList)
+  (if (has seen p) (cons seen acc) (cons (put seen p t) (cons p acc))))
+;; Validate and record one literal GNU depfile path token `raw` (checking exact `raw` and Make-unescaped `unesc` without trimming spaces).
+(def- xac-on-dep-accept-tok ((raw str) (seen map) (acc xac-StrList)) -> (xac-Result any) (!fs-ro !try)
+  (let* ((unesc (xac-on-dep-unescape raw 0 (len raw) nil))
+         (raw-ok (not (null (xac-try-stat raw))))
+         (unesc-ok (and (not (equal unesc raw)) (not (null (xac-try-stat unesc))))))
+    (if (and (not raw-ok) (not unesc-ok))
+      (cons nil (cat "opt-notes: unresolvable or ambiguous path in host linker dependency file: " raw))
+      (let* ((p1 (if raw-ok (xac-on-dep-add-cand raw seen acc) (cons seen acc)))
+             (p2 (if unesc-ok (xac-on-dep-add-cand unesc (car p1) (cdr p1)) p1)))
+        (cons t p2)))))
+;; Extract end index of the final dependency in GNU ld Rule 1 (handles embedded LF/double-LF, trailing CR/space/backslash).
+(def- xac-on-gnu-last-end ((txt str) (pos i64) (first-dep any) (crlf bool)) -> i64
+  (let* ((n (len txt))
+         (e2 (if (stringp first-dep)
+               (string-find txt (cat (if crlf "\r\n\r\n" "\n\n") first-dep (if crlf ":\r\n" ":\n")) pos)
+               -1))
+         (e1 (if (fx>= e2 0) e2 (string-find txt (if crlf "\r\n\r\n" "\n\n") pos)))
+         (e0
+           (cond
+             ((fx>= e1 0) e1)
+             ((and crlf (fx>= n (fx+ pos 2)) (fx= (at txt (fx- n 2)) 13) (fx= (at txt (fx- n 1)) 10))
+              (fx- n 2))
+             ((and (fx> n pos) (fx= (at txt (fx- n 1)) 10)) (fx- n 1))
+             (t n))))
+    e0))
+;; Scan GNU ld multi-line Rule 1 delimited strictly by `" \\\n  "` (or CRLF), preserving arbitrary literal filename bytes.
+(def- xac-on-parse-gnu-delim ((txt str) (pos i64) (sep str) (crlf bool) (first-dep any) (seen map) (acc xac-StrList)) -> (xac-Result any) (!fs-ro !try)
+  (let ((idx (string-find txt sep pos)))
+    (if (fx>= idx 0)
+      (let* ((raw (sub txt pos idx))
+             (ar (xac-on-dep-accept-tok raw seen acc)))
+        (if (null (car ar)) ar
+          (xac-on-parse-gnu-delim txt (fx+ idx (len sep)) sep crlf (if (null first-dep) raw first-dep)
+            (car (cdr ar)) (cdr (cdr ar)))))
+      (let* ((end (xac-on-gnu-last-end txt pos first-dep crlf))
+             (raw (sub txt pos end)))
+        (if (fx= (len raw) 0)
+          (cons t (reverse acc))
+          (let ((ar (xac-on-dep-accept-tok raw seen acc)))
+            (if (null (car ar)) ar (cons t (reverse (cdr (cdr ar)))))))))))
+;; Fallback line-oriented GNU depfile Rule 1 parser for single-line / non-`" \\\n  "` formats (never strips trailing or extra leading spaces).
+(def- xac-on-parse-gnu-rule-lines ((lines xac-StrList) (seen map) (acc xac-StrList)) -> (xac-Result any) (!fs-ro !try)
+  (if (null lines)
+    (cons t (reverse acc))
+    (let* ((ln (car lines))
+           (cl (xac-on-dep-clean-line ln))
+           (raw (car cl))
+           (cont (cdr cl)))
+      (if (fx= (len raw) 0)
+        (cons t (reverse acc))
+        (let ((ar (xac-on-dep-accept-tok raw seen acc)))
+          (cond
+            ((null (car ar)) ar)
+            (cont
+             (xac-on-parse-gnu-rule-lines (cdr lines) (car (cdr ar)) (cdr (cdr ar))))
+            (t (cons t (reverse (cdr (cdr ar)))))))))))
+;; Parse GNU ld `--dependency-file` text strictly matching `<staged-out>:` (handles leading/trailing spaces, CR, embedded LF, and colons).
+(def xac-on-parse-gnu-depfile ((dep-path str) (staged-out str) (staged-obj str)) -> (xac-Result any) (!fs !try)
+  (let ((rr (xa-try (lambda () (read-file dep-path)))))
+    (if (not (and (eq (at rr 0) 'ok) (stringp (at rr 1))))
+      (cons nil "opt-notes: host linker did not produce dependency file")
+      (let* ((txt (at rr 1))
+             (pfx1 (cat staged-out ":"))
+             (pfx2 (cat (xac-on-dep-escape-colon staged-out) ":"))
+             (off (cond
+                    ((xac-starts-with-p txt pfx1) (len pfx1))
+                    ((xac-starts-with-p txt pfx2) (len pfx2))
+                    (t -1))))
+        (if (fx< off 0)
+          (cons nil "opt-notes: host linker dependency file header did not match staged output path")
+          (let* ((pr (cond
+                       ((string-eq-at txt off " \\\n  ")
+                        (xac-on-parse-gnu-delim txt (fx+ off 5) " \\\n  " nil nil (map) nil))
+                       ((string-eq-at txt off " \\\r\n  ")
+                        (xac-on-parse-gnu-delim txt (fx+ off 6) " \\\r\n  " t nil (map) nil))
+                       (t
+                        (let* ((lines (xac-on-split-lf txt off (len txt) nil))
+                               (a0 (if (pairp lines) (car lines) ""))
+                               (c0 (xac-on-dep-clean-line a0))
+                               (rem (if (fx> (len (car c0)) 0) (cons a0 (cdr lines)) (cdr lines))))
+                          (xac-on-parse-gnu-rule-lines rem (map) nil))))))
+            (if (null (car pr))
+              pr
+              (let ((deps (cdr pr)))
+                (if (not (xac-str-list-contains-p deps staged-obj))
+                  (cons nil "opt-notes: host linker dependency file omitted staged object")
+                  (xac-on-expand-all-thins deps (map) deps))))))))))
+;; Escape spaces for matching GNU ld rule-target paths if escaped.
+(def- xac-on-dep-escape-colon ((s str)) -> str
+  (xac-on-dep-esc-loop s 0 (len s) nil))
+;; Helper escaping spaces with backslash in `s`.
+(def- xac-on-dep-esc-loop ((s str) (i i64) (n i64) (acc xac-StrList)) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (let ((c (at s i)))
+      (xac-on-dep-esc-loop s (fx+ i 1) n (if (fx= c 32) (cons "\\ " acc) (cons (bytes-byte c) acc))))))
+;; Expand all GNU thin archives in `ps` sharing `seen` across all roots and sibling references (`O(k + B)`).
+(def- xac-on-expand-all-thins ((ps xac-StrList) (seen map) (acc xac-StrList)) -> (xac-Result any) (!fs !try)
+  (if (null ps) (cons t acc)
+    (let ((r (xac-on-parse-thin-ar (car ps) seen acc)))
+      (if (null (car r)) r (xac-on-expand-all-thins (cdr ps) (car (cdr r)) (cdr (cdr r)))))))
+;; Find next NUL byte (0x00) in binary buffer `b` from index `i`.
+(def- xac-on-find-nul ((b str) (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) -1) ((fx= (at b i) 0) i) (t (xac-on-find-nul b (fx+ i 1) n))))
+;; True when `s[i..n)` contains any ASCII control byte (`< 32` or `127`).
+(def- xac-on-apple-ctrl-p ((s str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) nil) ((let ((c (at s i))) (or (fx< c 32) (fx= c 127))) t) (t (xac-on-apple-ctrl-p s (fx+ i 1) n))))
+;; Strictly parse Apple ld64 `-dependency_info` binary stream:
+;; Requires opcode `0x00` (version >= 2 printable chars) FIRST and UNIQUE, and non-empty paths on `0x10`, `0x11`, and `0x40`.
+(def- xac-on-parse-apple-dep-loop ((b str) (i i64) (n i64) (is-first bool) (acc xac-StrList)) -> (xac-Result any)
+  (if (fx>= i n)
+    (if is-first (cons nil "opt-notes: empty Apple ld64 dependency_info file") (cons t (reverse acc)))
+    (let* ((op (at b i)) (z (xac-on-find-nul b (fx+ i 1) n)))
+      (if (fx< z 0)
+        (cons nil "opt-notes: truncated Apple ld64 dependency_info record")
+        (let ((s (sub b (fx+ i 1) z)))
+          (cond
+            (is-first
+             (if (and (fx= op 0) (fx>= (len s) 2) (not (xac-on-apple-ctrl-p s 0 (len s))))
+               (xac-on-parse-apple-dep-loop b (fx+ z 1) n nil acc)
+               (cons nil "opt-notes: Apple ld64 dependency_info must start with valid printable version header (0x00)")))
+            ((fx= op 0) (cons nil "opt-notes: duplicate Apple ld64 version record (0x00)"))
+            ((fx= op 16)
+             (if (fx= (len s) 0)
+               (cons nil "opt-notes: empty input path in Apple ld64 dependency_info")
+               (xac-on-parse-apple-dep-loop b (fx+ z 1) n nil (cons s acc))))
+            ((or (fx= op 17) (fx= op 64))
+             (if (fx= (len s) 0)
+               (cons nil "opt-notes: empty path record in Apple ld64 dependency_info")
+               (xac-on-parse-apple-dep-loop b (fx+ z 1) n nil acc)))
+            (t (cons nil (cat "opt-notes: unknown Apple ld64 dependency_info opcode: " (str op))))))))))
+;; Parse and validate Apple ld64 `-dependency_info` binary file `dep-path`, verifying `staged-obj` appears in an `0x10` input record.
+(def xac-on-parse-apple-depinfo ((dep-path str) (staged-obj str)) -> (xac-Result any) (!fs-ro !try)
+  (let ((rr (xa-try (lambda () (read-file dep-path)))))
+    (if (not (and (eq (at rr 0) 'ok) (stringp (at rr 1))))
+      (cons nil "opt-notes: Apple ld64 did not produce -dependency_info file")
+      (let ((pr (xac-on-parse-apple-dep-loop (at rr 1) 0 (len (at rr 1)) t nil)))
+        (cond
+          ((null (car pr)) pr)
+          ((not (xac-str-list-contains-p (cdr pr) staged-obj))
+           (cons nil "opt-notes: Apple ld64 dependency_info omitted staged object"))
+          (t pr))))))
+;; Verify host ELF linker is genuine GNU ld (>= 2.35 supporting `--dependency-file`), rejecting `mold`, `LLD`, and `gold`!
+(def xac-on-verify-gnu-ld ((cc str)) -> bool !exec
+  (let* ((ex (sys-exec (list cc "-Xlinker" "--version") ""))
+         (out (cat (cadr ex) "\n" (nth 2 ex)))
+         (lines (xac-on-split-lf out 0 (len out) nil))
+         (l0 (if (pairp lines) (car lines) ""))
+         (bad (or (fx>= (string-find out "mold" 0) 0)
+                  (fx>= (string-find out "LLD" 0) 0)
+                  (fx>= (string-find out "GNU gold" 0) 0)))
+         (is-gnu (and (fx= (car ex) 0) (not bad) (xac-starts-with-p l0 "GNU ld "))))
+    (if (not is-gnu)
+      nil
+      (let ((hx (sys-exec (list cc "-Xlinker" "--help") "")))
+        (and (fx= (car hx) 0)
+             (or (fx>= (string-find (cadr hx) "--dependency-file" 0) 0)
+                 (fx>= (string-find (nth 2 hx) "--dependency-file" 0) 0)))))))
+;; Search `out` from `pos` for a line beginning with exact Apple linker banner prefix `pfx`.
+(def- xac-on-line-pfx-at ((out str) (pfx str) (pos i64)) -> bool
+  (let ((i (string-find out pfx pos)))
+    (cond
+      ((fx< i 0) nil)
+      ((or (fx= i 0) (fx= (at out (fx- i 1)) 10)) t)
+      (t (xac-on-line-pfx-at out pfx (fx+ i 1))))))
+;; True when any line of `out` begins with exact Apple linker banner prefix `pfx`.
+(def- xac-on-line-pfx-p ((out str) (pfx str)) -> bool
+  (xac-on-line-pfx-at out pfx 0))
+;; Verify Apple host linker is genuine Apple `ld64` / `ld-prime` (requires exit 0 AND line-anchored `@(#)PROGRAM:ld` signature!).
+(def- xac-on-verify-apple-ld ((cc str)) -> bool !exec
+  (let* ((ex (sys-exec (list cc "-Xlinker" "-v") ""))
+         (out (cat (cadr ex) "\n" (nth 2 ex))))
+    (and (fx= (car ex) 0)
+         (not (fx>= (string-find out "mold" 0) 0))
+         (not (fx>= (string-find out "LLD" 0) 0))
+         (not (fx>= (string-find out "GNU ld" 0) 0))
+         (or (xac-on-line-pfx-p out "@(#)PROGRAM:ld  PROJECT:ld64-")
+             (xac-on-line-pfx-p out "@(#)PROGRAM:ld  PROJECT:dyld-")
+             (xac-on-line-pfx-p out "@(#)PROGRAM:ld  PROJECT:ld-")
+             (xac-on-line-pfx-p out "@(#)PROGRAM:ld PROJECT:ld-")))))
+;; Append comma-safe `-Xlinker` dependency-file flags onto host link argv `lcmd`, returning `(cons t (cons new-cmd dep-path))` or `(cons nil err)`.
+(def xac-on-attach-link-depfile ((opts xac-Opts) (link-tool str) (lcmd xac-StrList) (tmp-dir str)) -> (xac-Result any) !exec
+  (cond
+    ((not (null (get opts "link-staticlib"))) (cons t (cons lcmd nil)))
+    ((xac-apple-target-p opts)
+     (if (not (xac-on-verify-apple-ld link-tool))
+       (cons nil "opt-notes: Apple host linker must be verified ld64/ld-prime supporting -dependency_info")
+       (let ((dp (xac-path-join tmp-dir "link.dep")))
+         (cons t (cons (append lcmd (list "-Xlinker" "-dependency_info" "-Xlinker" dp)) dp)))))
+    ((xac-windows-target-p opts)
+     (cons nil "opt-notes: Windows COFF host-linked builds are unsupported"))
+    ((not (xac-on-verify-gnu-ld link-tool))
+     (cons nil "opt-notes: host ELF linker must be GNU ld (>= 2.35) supporting --dependency-file (mold, ld.lld, gold, and legacy linkers are rejected fail-closed)"))
+    (t
+     (let ((dp (xac-path-join tmp-dir "link.dep")))
+       (cons t (cons (append lcmd (list "-Xlinker" (cat "--dependency-file=" dp))) dp))))))
+;; Resolve explicit `--link-dir` + `--link-lib` / `-l:<exact>` arguments for Phase A protection (covers `--link-staticlib` too).
+(def- xac-on-explicit-link-libs ((opts xac-Opts) (acc xac-StrList)) -> xac-StrList (!fs-ro !try)
+  (let ((dirs (reverse (or (get opts "link-dirs-rev") nil)))
+        (libs (reverse (or (get opts "link-libs-rev") nil))))
+    (xac-on-ell-libs libs dirs acc)))
+;; Probe candidate library filenames for each `--link-lib` across `--link-dir` search paths.
+(def- xac-on-ell-libs ((libs xac-StrList) (dirs xac-StrList) (acc xac-StrList)) -> xac-StrList (!fs-ro !try)
+  (if (null libs) acc
+    (let ((lb (car libs)))
+      (xac-on-ell-libs (cdr libs) dirs
+        (cond
+          ((xac-starts-with-p lb ":") (xac-on-ell-dirs dirs (list (sub lb 1 (len lb))) acc))
+          ((fx>= (string-find lb "/" 0) 0) (if (xac-regular-file-p lb) (cons lb acc) acc))
+          (t (xac-on-ell-dirs dirs (list (cat "lib" lb ".a") (cat "lib" lb ".so") (cat "lib" lb ".dylib")) acc)))))))
+;; Search `dirs` for any existing candidate filename in `names`.
+(def- xac-on-ell-dirs ((dirs xac-StrList) (names xac-StrList) (acc xac-StrList)) -> xac-StrList (!fs-ro !try)
+  (if (null dirs) acc
+    (xac-on-ell-dirs (cdr dirs) names (xac-on-ell-names (car dirs) names acc))))
+;; Check each filename in `names` inside directory `dir`.
+(def- xac-on-ell-names ((dir str) (names xac-StrList) (acc xac-StrList)) -> xac-StrList (!fs-ro !try)
+  (if (null names) acc
+    (let ((cand (xac-path-join dir (car names))))
+      (xac-on-ell-names dir (cdr names) (if (xac-regular-file-p cand) (cons cand acc) acc)))))
+;; Collect Phase A known consumed inputs (entry, manifest, imports, `-g` runtime sources, `--opt-laws`, explicit link libs, direct tools).
+;; True iff this route invokes `alien-opt` (`--opt` on a `--file` route; `--aln-manifest` never invokes `alien-opt`).
+(def xac-on-uses-egraph-opt-p ((opts xac-Opts)) -> bool
+  (and (not (null (get opts "opt")))
+       (let ((fp (or (get opts "orig-file") (get opts "file"))))
+         (and (stringp fp) (fx> (len fp) 0)))))
+;; Collect Phase A known consumed inputs (entry, manifest, imports, `-g` runtime sources, `--opt-laws`, explicit link libs, direct tools).
+(def xac-on-phase-a-inputs ((opts xac-Opts) (compiler str) (self-dir str) (link-tool any) (dsym-tool any)) -> xac-StrList (!io !fs-ro !exec !try)
+  (let* ((acc0 (list compiler))
+         (self-exe (xac-on-self-exe))
+         (acc1 (if (stringp self-exe) (cons self-exe acc0) acc0))
+         (acc2 (if (stringp link-tool) (cons link-tool acc1) acc1))
+         (acc3 (if (stringp dsym-tool) (cons dsym-tool acc2) acc2))
+         (f0 (or (get opts "orig-file") (get opts "file")))
+         (acc4 (if (and (stringp f0) (fx> (len f0) 0)) (cons f0 acc3) acc3))
+         (man (or (get opts "orig-manifest") (get opts "manifest")))
+         (acc5 (if (and (stringp man) (fx> (len man) 0)) (cons man acc4) acc4))
+         (use-opt (xac-on-uses-egraph-opt-p opts))
+         (laws (if use-opt (or (get opts "orig-opt-laws") (get opts "opt-laws")) nil))
+         (acc6 (if (and (stringp laws) (fx> (len laws) 0)) (cons laws acc5) acc5))
+         (ob (if use-opt (xac-resolve-opt-bin opts self-dir) (cons nil "")))
+         (acc7 (if (and (car ob) (stringp (cdr ob))) (cons (cdr ob) acc6) acc6))
+         (rt-srcs (if (get opts "debug-info")
+                    (let* ((cwd (or (let ((r (xa-try (lambda () (sys-getcwd))))) (if (eq (at r 0) 'ok) (at r 1) nil)) "."))
+                           (rs (xac-debug-rt-sources cwd compiler (not (null (get opts "acr"))))))
+                      (if (and (pairp rs) (pairp (cdr rs))) (cdr rs) nil))
+                    nil))
+         (acc8 (if (pairp rt-srcs) (append rt-srcs acc7) acc7))
+         (acc9 (xac-on-explicit-link-libs opts acc8))
+         (imps (get opts "_on-resolved-inputs"))
+         (acc10 (if (pairp imps) (append imps acc9) acc9)))
+    acc10))
+;; Collect all active output destination descriptors `(path . is-dsym)` for `opts`.
+(def xac-on-collect-outputs ((opts xac-Opts)) -> list
+  (let* ((o0 nil)
+         (p-bin (or (get opts "bin") (get opts "out-obj") (get opts "link-exe") (get opts "link-shared") (get opts "link-staticlib")))
+         (o1 (if (and (stringp p-bin) (fx> (len p-bin) 0)) (cons (cons p-bin nil) o0) o0))
+         (hdr (get opts "emit-header"))
+         (o2 (if (and (stringp hdr) (fx> (len hdr) 0)) (cons (cons hdr nil) o1) o1))
+         (mm (get opts "emit-modulemap"))
+         (o3 (if (and (stringp mm) (fx> (len mm) 0)) (cons (cons mm nil) o2) o2))
+         (rep (get opts "opt-notes-out"))
+         (o4 (if (and (stringp rep) (fx> (len rep) 0)) (cons (cons rep nil) o3) o3))
+         (o5 (if (and (xac-apple-debug-link-p opts) (stringp p-bin) (fx> (len p-bin) 0))
+               (cons (cons (cat p-bin ".dSYM") t) o4) o4)))
+    o5))
+;; Emit exit-2 gate-trip JSON or human report on stderr (and atomic `--opt-notes-out`), returning exit code 2 (or 1 on report I/O error).
+(def xac-on-emit-gate-trip ((opts xac-Opts) (rep vec) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (let* ((rjson (xac-on-render-json rep))
+         (rhum (xac-on-render-human rep))
+         (out-p (get opts "opt-notes-out"))
+         (wr (if (and (stringp out-p) (fx> (len out-p) 0))
+               (xac-on-write-report-atomic out-p (if (get opts "json") (cat rjson "\n") rhum))
+               (cons t ""))))
+    (if (null (car wr))
+      (xac-err-opts opts "opt-notes" (cdr wr) 1 t0)
+      (progn
+        (if (get opts "json")
+          (let ((ms (xac-format-ms (- (sys-time-ns) t0)))
+                (msg (cat "optimization fallback gate tripped (" (str (at rep 10)) " fallback(s) in hot target(s))")))
+            (print (bytes-concat
+                     (list "{\"ok\":false,\"stage\":\"opt-notes\",\"kind\":\"opt-fallback\",\"error\":"
+                           (xac-on-json-str msg) ",\"rc\":2,\"opt_notes\":" rjson ",\"ms\":" ms "}"))))
+          (xac-write-stderr rhum))
+        2))))
+;; Publish `--opt-notes-out` (if set) and print human report to stderr when non-JSON, returning `(cons t rjson)` or `(cons nil err)`.
+(def xac-on-deliver-pass ((opts xac-Opts) (rep vec)) -> (xac-Result str) (!io !fs !exec !try)
+  (let* ((rjson (xac-on-render-json rep))
+         (rhum (xac-on-render-human rep))
+         (out-p (get opts "opt-notes-out"))
+         (wr (if (and (stringp out-p) (fx> (len out-p) 0))
+               (xac-on-write-report-atomic out-p (if (get opts "json") (cat rjson "\n") rhum))
+               (cons t ""))))
+    (if (null (car wr))
+      wr
+      (progn
+        (if (null (get opts "json")) (xac-write-stderr rhum) nil)
+        (cons t rjson)))))
+
+;;; ============================================================================
+;;; 9. Compile-Time Context Setup, Sidecar Staging & Post-Compile/Link Gate
+;;; ============================================================================
+
+;; Read manifest member paths splitting on CR (13) or LF (10); `dir-fb-p` enables descriptor-dir fallback (dup/DWARF) vs CWD-only (compiler).
+(def- xac-on-manifest-members-ex ((man-p str) (literal-p bool) (dir-fb-p bool)) -> xac-StrList (!fs-ro !try)
+  (let ((rr (xa-try (lambda () (read-file man-p)))))
+    (if (not (and (eq (at rr 0) 'ok) (stringp (at rr 1))))
+      nil
+      (xac-on-man-lines (at rr 1) 0 (len (at rr 1)) literal-p (if dir-fb-p (xac-dirname man-p) "") nil))))
+;; Split manifest text `s` matching consumer rules: `lit-p` (object compiler `xa-obj-split-lines-loop`) splits on CR|LF literally;
+;; `lit-p = nil` (ELF `rt_cli_aln_manifest_val`/`xacm-manifest-paths` & dup/DWARF `xac-manifest-dup-paths`) splits ONLY on LF (`10`), preserving interior CR!
+(def- xac-on-man-lines ((s str) (i i64) (n i64) (lit-p bool) (man-dir str) (acc xac-StrList)) -> xac-StrList (!fs-ro !try)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((j (if lit-p (xac-on-find-crlf s i n)
+                (let ((nl (string-find s "\n" i))) (if (fx< nl 0) n nl))))
+           (raw (sub s i j))
+           (entry0 (if lit-p raw (xac-trim raw)))
+           (nxt (if (and lit-p (fx< (fx+ j 1) n) (fx= (at s j) 13) (fx= (at s (fx+ j 1)) 10)) (fx+ j 2) (fx+ j 1)))
+           (keep (and (fx> (len entry0) 0) (or lit-p (not (fx= (at entry0 0) 35)))))
+           (entry (if (and keep (fx> (len man-dir) 0) (not (xac-abs-path-p entry0)) (not (xac-regular-file-p entry0))
+                           (xac-regular-file-p (xac-path-join man-dir entry0)))
+                    (xac-path-join man-dir entry0)
+                    entry0)))
+      (xac-on-man-lines s nxt n lit-p man-dir (if keep (cons entry acc) acc)))))
+;; Find first CR (13) or LF (10) byte index in `s[i..n)`, returning `n` if none.
+(def- xac-on-find-crlf ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((or (fx= (at s i) 10) (fx= (at s i) 13)) i)
+    (t (xac-on-find-crlf s (fx+ i 1) n))))
+;; Reverse-prepend helper for `xac-StrList`.
+(def- xac-on-rev-prepend-s ((xs xac-StrList) (acc xac-StrList)) -> xac-StrList
+  (if (null xs) acc (xac-on-rev-prepend-s (cdr xs) (cons (car xs) acc))))
+;; Scan `(snap . orig)` manifest pairs for `;; @opt-hot` annotations (reading immutable `snap`, reporting `orig` path, skipping `--lib-dir`).
+(def- xac-on-scan-files-loop ((pairs list) (lib-dir any) (hot-rev xac-StrList) (defs-acc map)) -> (xac-Result any) (!fs-ro !try)
+  (if (null pairs)
+    (cons t (cons (reverse hot-rev) defs-acc))
+    (let* ((pr (car pairs)) (sp (car pr)) (op (cdr pr)) (rop (or (xac-realpath op) op))
+           (is-lib (xac-on-under-dir-p rop lib-dir)))
+      (if is-lib
+        (xac-on-scan-files-loop (cdr pairs) lib-dir hot-rev defs-acc)
+        (let ((rr (xa-try (lambda () (read-file sp)))))
+          (if (not (and (eq (at rr 0) 'ok) (stringp (at rr 1))))
+            (xac-on-scan-files-loop (cdr pairs) lib-dir hot-rev defs-acc)
+            (let ((sr (xac-on-scan-hot-file (at rr 1) op defs-acc)))
+              (if (null (car sr))
+                sr
+                (xac-on-scan-files-loop (cdr pairs) lib-dir (xac-on-rev-prepend-s (car (cdr sr)) hot-rev) (cdr (cdr sr)))))))))))
+;; Repeat line `tok\n` `n` times.
+(def- xac-on-repeat-lines ((tok str) (n i64) (acc xac-StrList)) -> str
+  (if (fx<= n 0) (bytes-concat acc) (xac-on-repeat-lines tok (fx- n 1) (cons (cat tok "\n") acc))))
+;; True when canonical path `p` lies under directory `dir`.
+(def- xac-on-under-dir-p ((p str) (dir any)) -> bool
+  (and (stringp dir) (fx> (len dir) 0)
+       (or (xac-starts-with-p p (cat dir "/")) (equal p dir))))
+;; Build pure per-form `u`/`l` origins text from `(orig-path . src)` pairs (entry `--file` is last and always `"u"`; imports under `--lib-dir` are `"l"`).
+(def xac-on-build-pair-origs ((pairs list) (lib-dir any) (acc xac-StrList)) -> str (!fs-ro !try)
+  (if (null pairs)
+    (bytes-concat (reverse acc))
+    (let* ((pr (car pairs)) (p (car pr)) (rp (or (xac-realpath p) p)) (src (cdr pr))
+           (tok (if (and (not (null (cdr pairs))) (xac-on-under-dir-p rp lib-dir)) "l" "u"))
+           (sc (xac-wu-scan-with-comments src))
+           (chunk (if (null sc) "" (xac-on-repeat-lines tok (len (car sc)) nil))))
+      (xac-on-build-pair-origs (cdr pairs) lib-dir (cons chunk acc)))))
+;; Rebind cached 0-based input-form ordinals `ords-txt` against live input-form origins `in-orig-txt`, failing closed on mismatch!
+(def xac-on-rebind-ords ((in-orig-txt str) (ords-txt str)) -> (xac-Result str)
+  (let* ((in-ls (xac-on-nonempty-lines (xac-on-split-lf in-orig-txt 0 (len in-orig-txt) nil) nil))
+         (nv (len in-ls))
+         (om (xac-on-id-sym-map in-ls 0 (map)))
+         (ol (xac-on-nonempty-lines (xac-on-split-lf ords-txt 0 (len ords-txt) nil) nil)))
+    (xac-on-rebind-ords-loop ol om nv nil)))
+;; Filter empty lines from `xs` preserving order.
+(def- xac-on-nonempty-lines ((xs xac-StrList) (acc xac-StrList)) -> xac-StrList
+  (if (null xs) (reverse acc)
+    (xac-on-nonempty-lines (cdr xs) (if (fx> (len (car xs)) 0) (cons (car xs) acc) acc))))
+;; Map each decimal ordinal string in `ol` through `om[0..nv)` (`-1` -> `"l"`), failing closed on invalid/out-of-range ordinal.
+(def- xac-on-rebind-ords-loop ((ol xac-StrList) (om map) (nv i64) (acc xac-StrList)) -> (xac-Result str)
+  (if (null ol)
+    (cons t (bytes-concat (reverse acc)))
+    (let ((s (car ol)))
+      (if (equal s "-1")
+        (xac-on-rebind-ords-loop (cdr ol) om nv (cons "l\n" acc))
+        (let ((k (xac-on-parse-uint s)))
+          (if (or (fx< k 0) (fx>= k nv))
+            (cons nil (cat "opt-notes: out-of-range macro cache origin ordinal: " s))
+            (xac-on-rebind-ords-loop (cdr ol) om nv (cons (cat (get om k) "\n") acc))))))))
+;; Build pure per-form `u`/`l` origins text from `(snap . orig)` file pairs (reading bytes from `snap`, classifying `u`/`l` from `orig`).
+(def- xac-on-build-snap-origins ((pairs list) (lib-dir any) (acc xac-StrList)) -> any (!fs-ro !try)
+  (if (null pairs)
+    (bytes-concat (reverse acc))
+    (let* ((pr (car pairs)) (sp (car pr)) (op (cdr pr)) (rop (or (xac-realpath op) op))
+           (rr (xa-try (lambda () (read-file sp)))))
+      (if (not (and (eq (at rr 0) 'ok) (stringp (at rr 1))))
+        nil
+        (let ((sc (xac-wu-scan-with-comments (at rr 1))))
+          (if (null sc)
+            nil
+            (let ((tok (if (xac-on-under-dir-p rop lib-dir) "l" "u")))
+              (xac-on-build-snap-origins (cdr pairs) lib-dir (cons (xac-on-repeat-lines tok (len (car sc)) nil) acc)))))))))
+;; Unlink any uncommitted staged sidecar files (`--emit-header-out` / `--emit-modulemap-out`).
+(def xac-on-cleanup-sidecars ((opts xac-Opts)) (!fs !try)
+  (let ((hs (get opts "_on-hdr-stage"))
+        (ms (get opts "_on-mm-stage")))
+    (if (stringp hs) (xac-safe-unlink hs) nil)
+    (if (stringp ms) (xac-safe-unlink ms) nil)))
+;; Scan immutable `(orig-path . src)` pairs for resolved paths, `@opt-hot`, user defs, and pure per-form `u`/`l` origins!
+(def- xac-on-scan-dep-pairs ((pairs list) (lib-dir any) (paths-acc xac-StrList) (hot-rev xac-StrList) (defs-acc map)
+                             (orig-acc xac-StrList)) -> (xac-Result any) (!fs-ro !exec !try)
+  (if (null pairs)
+    (cons t (vec (reverse paths-acc) (reverse hot-rev) defs-acc (bytes-concat (reverse orig-acc))))
+    (let* ((pr (car pairs)) (p (car pr)) (rp (or (xac-realpath p) p)) (src (cdr pr))
+           (is-lib (and (not (null (cdr pairs))) (xac-on-under-dir-p rp lib-dir)))
+           (sc (xac-wu-scan-with-comments src)))
+      (if (null sc)
+        (xac-on-scan-dep-pairs (cdr pairs) lib-dir (cons p paths-acc) hot-rev defs-acc orig-acc)
+        (let* ((tok (if is-lib "l" "u"))
+               (otxt (xac-on-repeat-lines tok (len (car sc)) nil))
+               (sr (if is-lib (cons t (cons nil defs-acc)) (xac-on-scan-hot-file src p defs-acc))))
+          (if (null (car sr))
+            sr
+            (xac-on-scan-dep-pairs (cdr pairs) lib-dir (cons p paths-acc)
+              (xac-on-rev-prepend-s (car (cdr sr)) hot-rev) (cdr (cdr sr)) (cons otxt orig-acc))))))))
+;; Populate `_on-resolved-inputs`, `_on-dep-hot`, `_on-dep-defs`, and `_on-dep-orig-txt` from immutable `(path . src)` pairs.
+(def xac-on-attach-dep-pairs ((opts xac-Opts) (pairs list)) -> (xac-Result any) (!fs-ro !exec !try)
+  (if (or (not (xac-on-active-p opts)) (null pairs))
+    (cons t opts)
+    (let* ((ld0 (or (get opts "lib-dir") "lib"))
+           (ld (or (xac-realpath ld0) ld0))
+           (r (xac-on-scan-dep-pairs pairs ld nil nil (map) nil)))
+      (if (null (car r))
+        r
+        (let ((v (cdr r)))
+          (cons t (put (put (put (put opts "_on-resolved-inputs" (at v 0))
+                                 "_on-dep-hot" (at v 1))
+                            "_on-dep-defs" (at v 2))
+                       "_on-dep-orig-txt" (at v 3))))))))
+;; Run early Phase A validation (aliases, `.dSYM`, direct tools including `--opt-bin` and self-exe) BEFORE any guard or tool runs!
+;; Shared Phase A output-path & alias validation returning `(cons t inputs)` or `(cons nil err)` reusing cached `_on-man-*` inventories.
+(def- xac-on-phase-a-validate ((opts xac-Opts) (compiler str) (self-dir str) (link-tool any) (dsym-tool any)) -> (xac-Result any) (!io !fs-ro !exec !try)
+  (let* ((rep-out (get opts "opt-notes-out"))
+         (rep-err (if (and (stringp rep-out) (fx> (len rep-out) 0)) (xac-validate-out-path opts "--opt-notes-out" rep-out compiler) nil))
+         (p-bin (or (get opts "bin") (get opts "out-obj") (get opts "link-exe") (get opts "link-shared") (get opts "link-staticlib")))
+         (dsym-err (if (and (xac-apple-debug-link-p opts) (stringp p-bin) (fx> (len p-bin) 0))
+                     (xac-validate-dsym-path (cat p-bin ".dSYM")) nil)))
+    (cond
+      ((not (null rep-err)) (cons nil rep-err))
+      ((not (null dsym-err)) (cons nil dsym-err))
+      (t
+       (let* ((man (or (get opts "orig-manifest") (get opts "manifest")))
+              (lit-p (xac-obj-mode-p opts))
+              (has-m (and (stringp man) (fx> (len man) 0)))
+              (parsed (get opts "_on-man-parsed"))
+              (cmems (cond (parsed (get opts "_on-man-cmems")) (has-m (xac-on-manifest-members-ex man lit-p nil)) (t nil)))
+              (dmems (cond (parsed (get opts "_on-man-dmems")) (has-m (xac-on-manifest-members-ex man nil t)) (t nil)))
+              (inputs (append cmems (append dmems (xac-on-phase-a-inputs opts compiler self-dir link-tool dsym-tool))))
+              (aerr (xac-on-check-all-aliases (xac-on-collect-outputs opts) inputs)))
+         (if (not (null aerr)) (cons nil aerr) (cons t inputs)))))))
+;; Early Phase A alias & output-path check before ANY source snapshotting or early guards run.
+(def xac-on-early-phase-a-check ((opts xac-Opts) (compiler str) (self-dir str)) -> (xac-Result any) (!io !fs-ro !exec !try)
+  (if (not (xac-on-active-p opts)) (cons t opts)
+    (let ((vr (xac-on-phase-a-validate opts compiler self-dir nil nil)))
+      (if (null (car vr)) vr (cons t opts)))))
+;; Lexically normalize absolute path `p` (matching `xa-dw-norm-path` for exact `--debug-prefix-map` parity).
+(def- xac-on-norm-abs ((p str)) -> str
+  (if (or (fx= (len p) 0) (not (fx= (at p 0) 47))) p
+    (let ((segs (xac-on-norm-segs p 1 (len p) nil)))
+      (if (null segs) "/" (bytes-concat (xac-on-norm-join (reverse segs) nil))))))
+;; Split and collapse `.`/`..`/empty segments of `p[i..n)` into reversed segment stack.
+(def- xac-on-norm-segs ((p str) (i i64) (n i64) (acc xac-StrList)) -> xac-StrList
+  (if (fx>= i n) acc
+    (let* ((j (string-find p "/" i)) (e (if (fx< j 0) n j)) (seg (sub p i e)))
+      (xac-on-norm-segs p (fx+ e 1) n
+        (cond ((or (fx= (len seg) 0) (equal seg ".")) acc)
+              ((equal seg "..") (if (null acc) acc (cdr acc)))
+              (t (cons seg acc)))))))
+;; Join normalized path segments with leading `"/"`.
+(def- xac-on-norm-join ((segs xac-StrList) (acc xac-StrList)) -> xac-StrList
+  (if (null segs) (reverse acc) (xac-on-norm-join (cdr segs) (cons (car segs) (cons "/" acc)))))
+;; Pre-apply user `--debug-prefix-map` `(old . new)` rules (resolving relative `old` against `cwd` just like `xa-dw-display`)!
+(def- xac-on-apply-pfx-maps ((p0 str) (cwd str) (maps list)) -> str
+  (let ((p (xac-on-norm-abs p0)))
+    (xac-on-apply-pfx-loop p cwd maps)))
+;; First-match prefix replacement matching `xa-dw-map-path` byte-for-byte.
+(def- xac-on-apply-pfx-loop ((p str) (cwd str) (maps list)) -> str
+  (if (null maps) p
+    (let* ((m (car maps)) (old0 (car m)) (nw (cdr m))
+           (old (xac-on-norm-abs (if (and (fx> (len old0) 0) (fx= (at old0 0) 47)) old0 (cat cwd "/" old0))))
+           (ol (len old)))
+      (if (and (fx> ol 0) (string-eq-at p 0 old)
+               (or (fx= ol (len p)) (fx= (at old (fx- ol 1)) 47) (fx= (at p ol) 47)))
+        (let* ((r0 (sub p ol (len p)))
+               (rest (if (and (fx> (len r0) 0) (not (fx= (at r0 0) 47))) (cat "/" r0) r0))
+               (nn (len nw))
+               (nw2 (if (and (fx> nn 0) (fx= (at nw (fx- nn 1)) 47) (fx> (len rest) 0)) (sub nw 0 (fx- nn 1)) nw)))
+          (cat nw2 rest))
+        (xac-on-apply-pfx-loop p cwd (cdr maps))))))
+;; Copy each file in `paths` into immutable `snap-dir/<pfx><i>.aln` sharing `cache` (`orig -> dst`) so shared members open ONLY ONCE!
+(def- xac-on-snapshot-files-ex ((paths xac-StrList) (snap-dir str) (pfx str) (idx i64) (allow-miss bool) (cwd str)
+                                (cache map) (snaps xac-StrList) (pairs list)) -> (xac-Result any) (!fs !try)
+  (if (null paths)
+    (cons t (list (reverse snaps) (reverse pairs) cache))
+    (let* ((orig (car paths))
+           (hit (get cache orig)))
+      (if (stringp hit)
+        (xac-on-snapshot-files-ex (cdr paths) snap-dir pfx (fx+ idx 1) allow-miss cwd cache
+          (cons hit snaps) (cons (cons hit (xac-caller-path cwd orig)) pairs))
+        (let ((rr (xa-try (lambda () (read-file orig)))))
+          (if (not (and (eq (at rr 0) 'ok) (stringp (at rr 1))))
+            (if allow-miss
+              (xac-on-snapshot-files-ex (cdr paths) snap-dir pfx (fx+ idx 1) allow-miss cwd cache (cons orig snaps) pairs)
+              (cons nil (cat "opt-notes: cannot snapshot input file: " orig)))
+            (let* ((dst (xac-path-join snap-dir (cat pfx (str idx) ".aln")))
+                   (wr (xa-try (lambda () (write-file dst (at rr 1))))))
+              (if (not (eq (at wr 0) 'ok))
+                (cons nil (cat "opt-notes: cannot write snapshot copy: " dst))
+                (xac-on-snapshot-files-ex (cdr paths) snap-dir pfx (fx+ idx 1) allow-miss cwd (put cache orig dst)
+                  (cons dst snaps) (cons (cons dst (xac-caller-path cwd orig)) pairs))))))))))
+;; Return `xs` without its final element, preserving forward order (`(imp1 imp2 entry) -> (imp1 imp2)`).
+(def- xac-on-drop-last ((xs xac-StrList) (acc xac-StrList)) -> xac-StrList
+  (if (or (null xs) (null (cdr xs))) (reverse acc) (xac-on-drop-last (cdr xs) (cons (car xs) acc))))
+;; Write immutable in-memory `(orig-path . src)` pairs into `snap-dir/m<i>.aln` for `-g` DWARF snapshot parity.
+(def- xac-on-snapshot-mem-pairs ((mpairs list) (snap-dir str) (idx i64) (cwd str) (snaps xac-StrList) (pairs list)) -> (xac-Result any) (!fs !try)
+  (if (null mpairs)
+    (cons t (cons (reverse snaps) (reverse pairs)))
+    (let* ((pr (car mpairs)) (orig (car pr)) (src (cdr pr))
+           (dst (xac-path-join snap-dir (cat "m" (str idx) ".aln")))
+           (wr (xa-try (lambda () (write-file dst src)))))
+      (if (not (eq (at wr 0) 'ok))
+        (cons nil (cat "opt-notes: cannot write snapshot copy: " dst))
+        (xac-on-snapshot-mem-pairs (cdr mpairs) snap-dir (fx+ idx 1) cwd
+          (cons dst snaps) (cons (cons dst (xac-caller-path cwd orig)) pairs))))))
+;; Build `P\t<pct-snap>\t<pct-mapped-orig>\n` rows from `(snap . orig)` pairs applying user `--debug-prefix-map` rules first!
+(def- xac-on-dbg-prog-rows ((pairs list) (cwd str) (umaps list) (acc xac-StrList)) -> xac-StrList
+  (if (null pairs) acc
+    (let* ((pr (car pairs)) (sp (car pr)) (op (xac-on-apply-pfx-maps (cdr pr) cwd umaps)))
+      (xac-on-dbg-prog-rows (cdr pairs) cwd umaps
+        (if (equal sp op) acc (cons (cat "P\t" (xac-on-pct-enc sp) "\t" (xac-on-pct-enc op) "\n") acc))))))
+;; Build `R\t<pct-snap-rt>\t<pct-orig-rt>\n` rows from snapshotted checkout runtime pairs `(snap-rt . orig-rt)`.
+(def- xac-on-dbg-rt-rows ((pairs list) (acc xac-StrList)) -> xac-StrList
+  (if (null pairs) acc
+    (let ((pr (car pairs)))
+      (xac-on-dbg-rt-rows (cdr pairs) (cons (cat "R\t" (xac-on-pct-enc (car pr)) "\t" (xac-on-pct-enc (cdr pr)) "\n") acc)))))
+;; Build ONE immutable session-wide snapshot inventory BEFORE all early guards (`run-shadow`, `manifest-dup`, `warn-unreach`, `actor-free`,
+;; bundling, `--opt-laws`, `-g` runtime sources). Caller cleans up `_on-snap-dir` on exit.
+(def xac-on-init-session-snap ((opts xac-Opts) (compiler str) (self-dir str)) -> (xac-Result any) (!io !fs !exec !try)
+  (if (not (xac-on-active-p opts))
+    (cons t opts)
+    (let* ((file-p (get opts "file")) (man-p (get opts "manifest"))
+           (cwd (or (let ((r (xa-try (lambda () (sys-getcwd))))) (if (eq (at r 0) 'ok) (at r 1) nil)) "."))
+           ;; Resolve entry + imports ONCE into memory (`xac-resolve-entry-deps-info`) so Phase A, bundling, & snapshot share exact immutable bytes!
+           (dep-res (if (and (stringp file-p) (fx> (len file-p) 0))
+                      (let ((dr (xac-resolve-entry-deps-info opts file-p t)))
+                        (cond ((eq (car dr) 'err) (cons nil (cdr dr)))
+                              ((eq (car dr) 'mods) (cons t (cons (cdr dr) (xac-dep-source-pairs (cdr dr) nil))))
+                              ((eq (car dr) 'direct) (cons t (cons nil (list (cdr dr)))))
+                              (t (cons nil (cat "input file not found: " file-p)))))
+                      (cons t (cons nil nil)))))
+      (if (null (car dep-res))
+        dep-res
+        (let* ((s-resolved (car (cdr dep-res)))
+               (mpairs (cdr (cdr dep-res)))
+               ;; Read `--aln-manifest` descriptor ONCE up front so Phase A & snapshot share exact immutable membership!
+               (man-rd (if (and (stringp man-p) (fx> (len man-p) 0))
+                         (let ((rr (xa-try (lambda () (read-file man-p)))))
+                           (if (and (eq (at rr 0) 'ok) (stringp (at rr 1)))
+                             (let* ((mtxt (at rr 1)) (mdir (xac-dirname man-p)) (lit-p (xac-obj-mode-p opts))
+                                    (cm (xac-on-man-lines mtxt 0 (len mtxt) lit-p "" nil))
+                                    (dm (xac-on-man-lines mtxt 0 (len mtxt) nil mdir nil)))
+                               (cons t (put (put (put opts "_on-man-parsed" t) "_on-man-cmems" cm) "_on-man-dmems" dm)))
+                             (cons nil (cat "manifest file not found: " man-p))))
+                         (cons t opts))))
+          (if (null (car man-rd))
+            man-rd
+            (let ((att (if (pairp mpairs) (xac-on-attach-dep-pairs (cdr man-rd) mpairs) man-rd)))
+              (if (null (car att))
+                att
+                (let ((ea (xac-on-early-phase-a-check (cdr att) compiler self-dir)))
+                  (if (null (car ea))
+                    ea
+                    (let* ((o0 (cdr ea))
+                           (sdir-r (xac-mktemp-dir "xa_cli_on_snap")))
+                      (if (null (car sdir-r))
+                        sdir-r
+                        (let* ((sdir (cdr sdir-r))
+                               (o1 (put o0 "_on-snap-dir" sdir))
+                               ;; Snapshot --opt-laws ONLY when this route actually invokes alien-opt (`--file` + `--opt`)
+                               (laws0 (if (xac-on-uses-egraph-opt-p o1) (get o1 "opt-laws") nil))
+                               (lr (if (and (stringp laws0) (fx> (len laws0) 0))
+                                     (xac-on-snapshot-files-ex (list laws0) sdir "laws" 0 nil cwd (map) nil nil)
+                                     (cons t (list nil nil (map))))))
+                          (if (null (car lr))
+                            (progn (xac-rm-temp-dir sdir) lr)
+                            (let* ((o2 (if (pairp (nth 0 (cdr lr)))
+                                         (put (put o1 "orig-opt-laws" laws0) "opt-laws" (car (nth 0 (cdr lr)))) o1))
+                                   ;; Snapshot -g checkout runtime sources ONCE
+                                   (rt-srcs (if (get o2 "debug-info")
+                                              (let ((rs (xac-debug-rt-sources cwd compiler (not (null (get o2 "acr"))))))
+                                                (if (and (pairp rs) (pairp (cdr rs))) (cdr rs) nil))
+                                              nil))
+                                   (rrt (if (pairp rt-srcs) (xac-on-snapshot-files-ex rt-srcs sdir "rt" 0 nil cwd (map) nil nil) (cons t (list nil nil (map))))))
+                              (if (null (car rrt))
+                                (progn (xac-rm-temp-dir sdir) rrt)
+                                (let ((o3 (if (pairp (nth 1 (cdr rrt))) (put o2 "_on-snap-rt" (nth 1 (cdr rrt))) o2)))
+                                  (cond
+                                    ((and (stringp man-p) (fx> (len man-p) 0))
+                                     (xac-on-snap-manifest o3 man-p sdir cwd))
+                                    ((pairp mpairs)
+                                     (let ((ms (xac-on-snapshot-mem-pairs mpairs sdir 0 cwd nil nil)))
+                                       (if (null (car ms))
+                                         (progn (xac-rm-temp-dir sdir) ms)
+                                         (let* ((snaps (car (cdr ms))) (ppairs (cdr (cdr ms)))
+                                                (entry-snap (car (reverse snaps)))
+                                                (is-multi (pairp (cdr mpairs)))
+                                                (o4 (put (put (put (put (put o3 "orig-file" file-p) "file" entry-snap)
+                                                                     "_on-entry-src" (cdr (car (reverse mpairs))))
+                                                           "_on-snap-prog" (cons entry-snap (xac-on-drop-last snaps nil)))
+                                                      "_on-snap-prog-pairs" ppairs))
+                                                (o5 (if is-multi (put (put o4 "_on-snap-pairs" mpairs) "_on-snap-resolved" s-resolved) o4)))
+                                           (cons t o5)))))
+                                    (t (cons t o3))))))))))))))))))))
+;; Consumer-faithful manifest snapshotting: reuses already-parsed `_on-man-cmems`/`_on-man-dmems` and shared cache so descriptor & members open ONLY ONCE!
+(def- xac-on-snap-manifest ((opts xac-Opts) (man-p str) (sdir str) (cwd str)) -> (xac-Result any) (!fs !exec !try)
+  (let* ((cmems (or (get opts "_on-man-cmems") nil))
+         (dmems (or (get opts "_on-man-dmems") nil))
+         (cs (xac-on-snapshot-files-ex cmems sdir "cm" 0 t cwd (map) nil nil))
+         (ds (if (car cs) (xac-on-snapshot-files-ex dmems sdir "dm" 0 t cwd (nth 2 (cdr cs)) nil nil) cs)))
+    (if (null (car ds))
+      (progn (xac-rm-temp-dir sdir) ds)
+      (let* ((c-snaps (nth 0 (cdr cs))) (c-pairs (nth 1 (cdr cs)))
+             (d-snaps (nth 0 (cdr ds))) (d-pairs (nth 1 (cdr ds)))
+             (cman (xac-path-join sdir "comp.manifest"))
+             (dman (xac-path-join sdir "dup.manifest"))
+             (w1 (xa-try (lambda () (write-file cman (bytes-concat (xac-on-lines-lf c-snaps nil))))))
+             (w2 (xa-try (lambda () (write-file dman (bytes-concat (xac-on-lines-lf d-snaps nil)))))))
+        (if (not (and (eq (at w1 0) 'ok) (eq (at w2 0) 'ok)))
+          (progn (xac-rm-temp-dir sdir) (cons nil "opt-notes: cannot write snapshotted manifests"))
+          (let* ((ld0 (or (get opts "lib-dir") "lib")) (ld (or (xac-realpath ld0) ld0))
+                 (sr (xac-on-scan-files-loop c-pairs ld nil (map))))
+            (if (null (car sr))
+              (progn (xac-rm-temp-dir sdir) sr)
+              (let* ((otxt (xac-on-build-snap-origins c-pairs ld nil))
+                     (o1 (put (put (put (put (put opts "orig-manifest" man-p) "manifest" cman)
+                                        "_on-dup-manifest" dman)
+                                   "_on-snap-prog" d-snaps)
+                              "_on-snap-prog-pairs" (append c-pairs d-pairs)))
+                     (o2 (put (put (put o1 "_on-dep-hot" (car (cdr sr))) "_on-dep-defs" (cdr (cdr sr)))
+                              "_on-dep-orig-txt" (if (stringp otxt) otxt ""))))
+                (cons t o2)))))))))
+;; Write structured `--opt-notes-debug-map` (`P`/`R` rows) using the already-snapshotted session inventory (`-g` parity).
+(def- xac-on-write-dbg-map ((opts xac-Opts) (tmp-dir str)) -> (xac-Result any) (!fs !try)
+  (if (null (get opts "debug-info"))
+    (cons t nil)
+    (let* ((cwd (or (let ((r (xa-try (lambda () (sys-getcwd))))) (if (eq (at r 0) 'ok) (at r 1) nil)) "."))
+           (umaps (xac-debug-maps (get opts "debug-prefix-map-rev") nil))
+           (f0 (or (get opts "orig-file") (get opts "file")))
+           (wf (get opts "file"))
+           (pp0 (or (get opts "_on-snap-prog-pairs") nil))
+           (pp (if (and (stringp wf) (stringp f0) (not (equal wf f0))) (cons (cons wf (xac-caller-path cwd f0)) pp0) pp0))
+           (rows0 (xac-on-dbg-prog-rows pp cwd umaps nil))
+           (rt-pairs (or (get opts "_on-snap-rt") nil))
+           (rows (xac-on-dbg-rt-rows rt-pairs rows0)))
+      (if (null rows)
+        (cons t nil)
+        (let* ((mp (xac-path-join tmp-dir "opt_notes.dbgmap"))
+               (wr (xa-try (lambda () (write-file mp (bytes-concat (reverse rows)))))))
+          (if (eq (at wr 0) 'ok) (cons t mp) (cons nil "opt-notes: cannot write --opt-notes-debug-map")))))))
+;; Pre-compile Phase A setup: validate paths + Phase A alias/ancestry checks (including resolved `link-tool`/`dsym-tool`),
+;; write per-form `--opt-notes-origins` & `--opt-notes-debug-map`, stage sidecars, and allocate `--opt-notes-raw`.
+(def xac-on-pre-compile ((opts xac-Opts) (compiler str) (self-dir str) (link-tool any) (dsym-tool any) (tmp-dir str)) -> (xac-Result any) (!io !fs !exec !try)
+  (if (not (xac-on-active-p opts))
+    (cons t opts)
+    (let ((vr (xac-on-phase-a-validate opts compiler self-dir link-tool dsym-tool)))
+      (if (null (car vr))
+        vr
+        (let* ((inputs (cdr vr))
+               (dmr (xac-on-write-dbg-map opts tmp-dir)))
+          (if (null (car dmr))
+            dmr
+            (let* ((dbg-map (cdr dmr))
+                   (raw-p (xac-path-join tmp-dir "opt_notes.raw"))
+                   (dep-otxt (get opts "_on-dep-orig-txt"))
+                   (orig-p (cond
+                             ((and (stringp dep-otxt) (fx> (len dep-otxt) 0))
+                              (let* ((op (xac-path-join tmp-dir "opt_notes.origins"))
+                                     (wr (xa-try (lambda () (write-file op dep-otxt)))))
+                                (if (eq (at wr 0) 'ok) op nil)))
+                             (t (get opts "_on-origins"))))
+                   (hdr (get opts "emit-header"))
+                   (mm (get opts "emit-modulemap"))
+                   (hs-r (if (and (stringp hdr) (fx> (len hdr) 0)) (xac-alloc-staging-file (xac-dirname hdr) ".hdr") nil))
+                   (ms-r (if (and (stringp mm) (fx> (len mm) 0)) (xac-alloc-staging-file (xac-dirname mm) ".mm") nil)))
+              (cond
+                ((and (stringp hdr) (fx> (len hdr) 0) (not (and (pairp hs-r) (eq (car hs-r) 'file))))
+                 (cons nil (cat "could not stage --emit-header next to: " hdr)))
+                ((and (stringp mm) (fx> (len mm) 0) (not (and (pairp ms-r) (eq (car ms-r) 'file))))
+                 (if (and (pairp hs-r) (eq (car hs-r) 'file)) (xac-safe-unlink (cdr hs-r)) nil)
+                 (cons nil (cat "could not stage --emit-modulemap next to: " mm)))
+                (t
+                 (let* ((o1 (put (put (put (put (put opts "_on-raw" raw-p)
+                                                "_on-hot-ann" (or (get opts "_on-dep-hot") nil))
+                                           "_on-scan-defs" (or (get opts "_on-dep-defs") (map)))
+                                      "_on-inputs" inputs)
+                                 "_on-origins" orig-p))
+                        (o1c (if (stringp dbg-map) (put o1 "_on-dbg-map" dbg-map) o1))
+                        (o2 (if (and (pairp hs-r) (eq (car hs-r) 'file)) (put o1c "_on-hdr-stage" (cdr hs-r)) o1c))
+                        (o3 (if (and (pairp ms-r) (eq (car ms-r) 'file)) (put o2 "_on-mm-stage" (cdr ms-r)) o2)))
+                   (cons t o3)))))))))))
+;; Append `"\n"` after each string in `xs` preserving order.
+(def- xac-on-lines-lf ((xs xac-StrList) (acc xac-StrList)) -> xac-StrList
+  (if (null xs) (reverse acc) (xac-on-lines-lf (cdr xs) (cons (cat (car xs) "\n") acc))))
+;; Compute exact expected `M.route` string from resolved dispatch `opts` and backend label `bname`.
+(def xac-on-expected-route ((opts xac-Opts) (bname str)) -> str
+  (cond
+    ((equal bname "acr") "acr-x64")
+    ((equal bname "acr-a64") "acr-a64")
+    ((equal bname "aarch64") "a64-elf")
+    ((xac-obj-mode-p opts)
+     (if (and (get opts "acr") (xac-acr-obj-target-p opts))
+       (if (or (equal (xac-target-name opts) "x86-64-linux-android") (equal (xac-target-name opts) "x86-64-linux"))
+         "acr-x64" "acr-a64")
+       "obj"))
+    (t "m4b")))
+;; Post-compile (and post-link Phase B) gate evaluation & sidecar commit!
+;; Returns `(cons 'ok opts-with-json)`, `(cons 'gate 2)`, or `(cons 'err msg)`.
+(def xac-on-post-compile ((opts xac-Opts) (exp-route str) (extra-inputs xac-StrList) (t0 i64)) -> (pair sym any) (!io !fs !exec !try)
+  (if (not (xac-on-active-p opts))
+    (cons 'ok opts)
+    (let* ((aerr (if (pairp extra-inputs)
+                   (xac-on-check-all-aliases (xac-on-collect-outputs opts) extra-inputs)
+                   nil)))
+      (if (not (null aerr))
+        (cons 'err aerr)
+        (let* ((raw-p (get opts "_on-raw"))
+               (rr (if (stringp raw-p) (xa-try (lambda () (read-file raw-p))) (vec 'err "missing raw path"))))
+          (if (not (and (eq (at rr 0) 'ok) (stringp (at rr 1))))
+            (cons 'err "opt-notes: compiler did not produce raw diagnostics wire file")
+            (let ((fr (xac-on-parse-frame (at rr 1) (xac-on-eff-opt-level opts) (xac-target-name opts) exp-route)))
+              (if (null (car fr))
+                (cons 'err (cdr fr))
+                (let ((ev (xac-on-eval-report (cdr fr) opts (or (get opts "_on-hot-ann") nil) (or (get opts "_on-scan-defs") (map)))))
+                  (if (null (car ev))
+                    (cons 'err (cdr ev))
+                    (let ((rep (cdr ev)))
+                      (if (and (not (null (get opts "fail-on-opt-fallback"))) (fx> (at rep 10) 0))
+                        (cons 'gate (xac-on-emit-gate-trip opts rep t0))
+                        (let ((dr (xac-on-deliver-pass opts rep)))
+                          (if (null (car dr))
+                            (cons 'err (cdr dr))
+                            (let* ((hs (get opts "_on-hdr-stage"))
+                                   (hl (get opts "emit-header"))
+                                   (ms (get opts "_on-mm-stage"))
+                                   (ml (get opts "emit-modulemap"))
+                                   (hok (if (and (stringp hs) (stringp hl)) (sys-rename hs hl) t))
+                                   (mok (if (and hok (stringp ms) (stringp ml)) (sys-rename ms ml) hok)))
+                              (cond
+                                ((not hok) (cons 'err (cat "could not publish --emit-header: " hl)))
+                                ((not mok) (cons 'err (cat "could not publish --emit-modulemap: " ml)))
+                                (t (cons 'ok (put opts "_on-json" (cdr dr))))))))))))))))))))

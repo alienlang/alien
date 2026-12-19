@@ -1266,7 +1266,10 @@
          (leaf (if rt-p (xa-be-wasm-media-leaf-rec (xa-air-fn-name fn00) ns) nil)))
     (if (not (null leaf))
       (cons leaf mc)
-      (let* ((fn0 (if ns (xa-air-opt-lv-avx2-strip-fn fn00) (xa-be-wasm-w256-fn fn00 mc)))
+      (let* ((on-p (and (mapp mc) (not (null (get mc "__on_p")))))
+             (wr (if ns (xa-on-ret (xa-air-opt-lv-avx2-strip-fn fn00) nil on-p) (xa-be-wasm-w256-fn-on fn00 mc on-p)))
+             (fn0 (xa-on-v wr on-p))
+             (wev (xa-on-e wr on-p))
              (fn1 (if ns (xa-be-wasm-nosimd-fn fn0) fn0))
              (fn (xa-be-wasm-prune-fn fn1))
              (nm (xa-air-fn-name fn))
@@ -1281,7 +1284,8 @@
                                      (xa-air-v-in-list-p 123 (get fx "ltypes"))))
                        (error (cat "unsupported on wasm32 with --wasm-no-simd: v128 value in " (str nm))) t))
                   (r (xa-be-wasm-emit-body fn fx mc))
-                  (mc1 (xa-obj-wasm-rec-dbg-vmap (cdr r) rt-p nm fn fx pv))
+                  (mc1a (xa-obj-wasm-rec-dbg-vmap (cdr r) rt-p nm fn fx pv))
+                  (mc1 (if (and on-p (not (null wev))) (put mc1a "__on_ev" (xa-on-cat (get mc1a "__on_ev") wev)) mc1a))
                   (nspec (xa-be-wasm-nat-patch-spec fx mc1)))
              (cons (if (null nspec)
                      (list nm pv (get fx "res") (reverse (get fx "ltypes")) (car r))
@@ -2766,8 +2770,10 @@
       (if (or (equal s "i64") (equal s "int") (equal s "u64")) t (xa-be-wasm-ps-has-64-p (cdr ps))))))
 ;; True when any `export-c` descriptor in `exps` takes a 64-bit integer param (`i64`/`int`/`u64`) needing range checks.
 (def xa-be-wasm-exps-has-64-p (exps)
-  (if (null exps) nil
-    (if (xa-be-wasm-ps-has-64-p (xa-ffi-exp-params (car exps))) t (xa-be-wasm-exps-has-64-p (cdr exps)))))
+  (cond
+    ((null exps) nil)
+    ((xa-be-wasm-ps-has-64-p (xa-ffi-exp-params (car exps))) t)
+    (t (xa-be-wasm-exps-has-64-p (cdr exps)))))
 ;; True when an `mcu-nogc` `--lib` module has zero init code and zero linear-memory ops across all reachable exports.
 (def xa-be-wasm-mcu-pure-p (mc)
   (and (not (null (get mc "mcu-nogc"))) (not (get mc "has-init")) (eq (get mc "mem-used") 'no)))

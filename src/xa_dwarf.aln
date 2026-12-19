@@ -624,7 +624,9 @@
 (def xa-dw-scan-rt-sources (paths file m a64) (!fs-ro !try)
   (if (null paths)
     m
-    (let* ((r (xa-try (lambda () (read-file (car paths)))))
+    (let* ((ent (car paths))
+           (rp (if (pairp ent) (car ent) ent))
+           (r (xa-try (lambda () (read-file rp))))
            (txt (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) nil)))
       (xa-dw-scan-rt-sources (cdr paths) (fx+ file 1) (if (null txt) m (xa-dw-scan-rt-source txt file m a64)) a64))))
 ;; ---------------------------------------------------------------------------
@@ -703,6 +705,10 @@
            (r (if (stringp root) (string-append root "/") nil)))
       (xa-dw-rel-all root (cdr ps)
         (cons (if (and r (xa-dw-prefix-p p r)) (substring p (string-length r) (string-length p)) p) acc)))))
+;; Extract displayed runtime source paths from `(snap-path . orig-path)` pairs or bare path strings.
+(def- xa-dw-rt-disp-paths (ps acc)
+  (if (null ps) (reverse acc)
+    (let ((p (car ps))) (xa-dw-rt-disp-paths (cdr ps) (cons (if (pairp p) (cdr p) p) acc)))))
 ;; Displayed names of the `-g` source description `(comp-dir programs runtimes maps runtime-root)`:
 ;; `#(comp-dir programs runtime-comp-dir runtimes)`, normalized and mapped (relative map prefixes resolved against
 ;; comp-dir). The runtime compilation directory is the mapped checkout root when a map covers it, else "." (runtime
@@ -714,7 +720,7 @@
     (vec (xa-dw-map-path maps cdir)
          (xa-dw-map-all maps (xa-dw-norm-all (nth 1 dbg) nil) nil)
          (if (and (stringp root) (xa-dw-map-find maps root)) (xa-dw-map-path maps root) ".")
-         (xa-dw-rel-all (nth 4 dbg) (nth 2 dbg) nil))))
+         (xa-dw-rel-all (nth 4 dbg) (xa-dw-rt-disp-paths (nth 2 dbg) nil) nil))))
 ;; ---------------------------------------------------------------------------
 ;; DWARF 4 sections: .debug_abbrev, .debug_info, .debug_ranges, .debug_aranges, .debug_line
 ;; ---------------------------------------------------------------------------
@@ -1490,11 +1496,14 @@
 ;; module flagged `:dbg` gets `#(xa-dwarf-capture layout funs ftypes dbg-ctx)` instead, carrying the finisher's
 ;; layout, function table, type table, and `:dbg` metadata up to `xa-compile-air-m4b-elf-dbg`.
 (def xa-dwarf-finish-elf (cmod sst rtdata udata note-desc)
-  (if (null (xa-cmod-xcmdbg cmod))
-    (xa-stream-finish-elf-opts sst rtdata udata 0 note-desc)
-    (vec 'xa-dwarf-capture (xa-stream-finish-elf-parts sst rtdata udata 0 note-desc) (xa-cmod-xcmfuns cmod)
-         (let ((tt (xa-cmod-typtbl cmod))) (if (pairp tt) (car tt) nil))
-         (xa-cmod-xcmdbg cmod))))
+  (let ((out (if (null (xa-cmod-xcmdbg cmod))
+               (xa-stream-finish-elf-opts sst rtdata udata 0 note-desc)
+               (vec 'xa-dwarf-capture (xa-stream-finish-elf-parts sst rtdata udata 0 note-desc) (xa-cmod-xcmfuns cmod)
+                    (let ((tt (xa-cmod-typtbl cmod))) (if (pairp tt) (car tt) nil))
+                    (xa-cmod-xcmdbg cmod)))))
+    (if (xa-on-cmod-on-p cmod)
+      (vec 'xa-on-elf out (xa-on-cmod-get-fns cmod) (xa-on-cmod-get-ev cmod))
+      out)))
 ;; The user-code records (`want` t) or the other records (`want` nil), in order.
 (def xa-dw-filter-user (fs want acc)
   (if (null fs)
@@ -1887,10 +1896,10 @@
 ;; `-g` twin of `xa-compile-air-m4b-elf-full-prof`: compiles exactly as it does, with the module flagged `:dbg`,
 ;; then appends DWARF 4 debug info, CFI and a symbol table to the unchanged image. `dbg` is the source description
 ;; of `xa-dwarf-elf-from-capture`; the result is the finished ELF as one byte string.
-(def xa-compile-air-m4b-elf-dbg (forms caps-str shk prof pure o2 contracts trace-fn dbg) (!jit !io !fs-ro !try)
-  (let* ((hd (xa-air-prep-cmod-head-otel forms caps-str shk prof pure o2 contracts trace-fn t (xa-air-cli-tc-mode) nil nil nil (xa-cli-otel-p)))
-         (mod1c (xa-cmod-upd (at hd 0) :dbg (xa-dws-ctx (nth 1 dbg))))
-         (cap (xa-air-m4b-elf-from-prep mod1c (at hd 1) o2 prof)))
-    (if (and (vecp cap) (eq (at cap 0) 'xa-dwarf-capture))
-      (xa-dwarf-elf-from-capture cap dbg nil)
-      (error "-g: internal error: the M4b pipeline dropped the debug-info request"))))
+(def xa-compile-air-m4b-elf-dbg (forms caps-str shk prof pure o2 contracts trace-fn dbg) (!jit !io !fs !try)
+  (let* ((on-p (xa-on-cli-raw-path))
+         (hd (xa-air-prep-cmod-head-otel forms caps-str shk prof pure o2 contracts trace-fn t (xa-air-cli-tc-mode) nil nil nil (xa-cli-otel-p)))
+         (mod1c0 (xa-cmod-upd (at hd 0) :dbg (xa-dws-ctx (nth 1 dbg))))
+         (mod1c (if (null on-p) mod1c0 (xa-on-cmod-enable mod1c0)))
+         (res (xa-air-m4b-elf-from-prep mod1c (at hd 1) o2 prof)))
+    (xa-on-finish-dbg-cap on-p forms (xa-on-cli-origins-path) res dbg nil (xa-on-opt-str o2) "x86-64-linux" "m4b")))

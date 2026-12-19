@@ -1062,10 +1062,8 @@
 ;; Module-system expander with optional sibling type and module metadata for XAO builds.
 (def xa-expand-modules-if (forms ifm) (xa-expand-modules-if-opt forms ifm nil))
 
-;; Flatten modules with outer types and pre-seeded sibling interfaces, rejecting unqualified imports (and module-body
-;; bindings, `xa-mod-chk-scope-traits`) that collide with trait methods in `forms` or `tr-ifm`; returns
-;; `(expanded-forms . top-unqual)` for macro-wave and XAO checks.
-(def xa-expand-modules-with-mods-ext (forms outer-types seed-mods tr-ifm partial)
+;; Flatten modules with outer types and pre-seeded sibling interfaces (`ords-p` tracks 0-based input-form ordinals).
+(def- xa-expand-modules-with-mods-core (forms outer-types seed-mods tr-ifm partial ords-p)
   (let* ((global-types (xa-mod-prescan-types forms outer-types))
          (global-decls (xa-mod-put-tdecls (xa-avl-keys-stk (list global-types) nil) global-types nil))
          (seed-exptyps (if (null seed-mods) nil (xa-mod-seed-exptyps (xa-avl-keys-stk (list seed-mods) nil) seed-mods nil)))
@@ -1077,9 +1075,11 @@
          (topdefs (xa-mod-top-decl-defs forms modmap global-decls (nth 1 col)))
          (topmfl (if (null modmap) (cons nil nil) (xa-mfl-module forms modmap)))
          (env0 (list nil topdefs toptypes topadt nil nil modmap nil (cdr topmfl) (car topmfl) nil nil toptypes topadt nil))
-         (rwp (xa-mod-rw-top-list-u global-decls partial forms env0 nil nil))
-         (rws (car rwp))
-         (top-unqual (cdr rwp))
+         (rwp (if ords-p (xa-mod-rw-top-ords global-decls partial forms env0 0 nil nil)
+                (xa-mod-rw-top-list-u global-decls partial forms env0 nil nil)))
+         (rws (if ords-p (nth 0 rwp) (car rwp)))
+         (ords (if ords-p (nth 1 rwp) nil))
+         (top-unqual (if ords-p (nth 2 rwp) (cdr rwp)))
          (_tic (xa-tr-chk-unqual-imports forms tr-ifm top-unqual))
          (_msc (xa-mod-chk-scope-traits forms tr-ifm modmap))
          (out (if (null modmap)
@@ -1087,12 +1087,39 @@
                 (let ((privmap (xa-mod-build-privmap-loop (xa-avl-keys-stk (list modmap) nil) modmap nil))
                       (authcounts (xa-mod-build-authcounts global-decls rws nil)))
                   (cons (list '__xa_mod_priv_meta privmap authcounts) rws)))))
-    (cons out top-unqual)))
+    (if ords-p (list out top-unqual (if (null modmap) ords (cons -1 ords))) (cons out top-unqual))))
+
+;; Flatten modules with outer types and pre-seeded sibling interfaces; returns `(expanded-forms . top-unqual)`.
+(def xa-expand-modules-with-mods-ext (forms outer-types seed-mods tr-ifm partial)
+  (xa-expand-modules-with-mods-core forms outer-types seed-mods tr-ifm partial nil))
 
 ;; Flatten modules with outer types and pre-seeded sibling module interfaces available; `partial` defers unknown
 ;; sibling imports and local/import collisions only during isolated Phase-1 XIF discovery before sibling metas arrive.
 (def xa-expand-modules-with-mods-opt (forms outer-types seed-mods partial)
   (car (xa-expand-modules-with-mods-ext forms outer-types seed-mods nil partial)))
+
+;; Repeat integer ordinal `ord` `n` times onto reversed accumulator `oacc`.
+(def- xa-mod-push-n-ords ((n i64) (ord i64) oacc)
+  (if (fx<= n 0) oacc (xa-mod-push-n-ords (fx- n 1) ord (cons ord oacc))))
+
+;; Rewrite top-level forms `forms` tracking exact 0-based input-form ordinal `idx` for every emitted form (`(rws ords unqual)`).
+(def- xa-mod-rw-top-ords (global-decls partial forms env (idx i64) facc oacc)
+  (if (null forms)
+    (list (reverse facc) (reverse oacc) (nth 4 env))
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "import"))
+        (let* ((res (xa-mod-process-import f nil (nth 1 env) (nth 4 env) (nth 5 env) (nth 6 env) partial))
+               (nenv (list nil (nth 1 env) (nth 2 env) (nth 3 env) (car res) (cdr res) (nth 6 env) nil
+                       (nth 8 env) (nth 9 env) (nth 10 env) (xa-nth-safe 11 env) (xa-nth-safe 12 env) (xa-nth-safe 13 env)
+                       (xa-nth-safe 14 env))))
+          (xa-mod-rw-top-ords global-decls partial (cdr forms) nenv (fx+ idx 1) facc oacc))
+        (let* ((one (car (xa-mod-rw-top-list-u global-decls partial (list f) env nil nil))))
+          (xa-mod-rw-top-ords global-decls partial (cdr forms) env (fx+ idx 1)
+            (xa-rev-prepend one facc) (xa-mod-push-n-ords (xa-list-len one) idx oacc)))))))
+
+;; Flatten modules returning `(list expanded-forms top-unqual ordinals)` for transform-threaded `--opt-notes` origin tracking.
+(def xa-expand-modules-if-ords (forms ifm)
+  (xa-expand-modules-with-mods-core forms (xa-mod-ifm-types ifm nil) (xa-mod-ifm-mods ifm nil) ifm nil t))
 
 ;; Standalone module expansion has no sibling XIF metadata.
 (def xa-expand-modules (forms) (xa-expand-modules-if forms nil))

@@ -1130,11 +1130,17 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Build the `-g` source description list from parsed `xa-compile-air-obj-cli` options, or nil when `-g` is off.
-(def xa-dwarf-obj-cli-dbg (opts)
+;; When `--opt-notes-debug-map` is set, prepends percent-decoded `(snapshot . display)` program mappings and
+;; substitutes `(rt_snapshot . rt_orig)` pairs for checkout runtime sources.
+(def xa-dwarf-obj-cli-dbg (opts) (!fs-ro !try)
   (if (null (get opts "debug-comp-dir"))
     nil
-    (list (get opts "debug-comp-dir") (reverse (get opts "debug-src")) (reverse (get opts "debug-rt"))
-          (reverse (get opts "debug-map")) (get opts "debug-rt-root"))))
+    (let* ((dm-p (get opts "opt-notes-debug-map"))
+           (dm (if (and (stringp dm-p) (fx> (len dm-p) 0)) (xa-on-read-dbg-map dm-p) nil))
+           (umaps (reverse (get opts "debug-map")))
+           (maps (if (null dm) umaps (xa-append-fast (car dm) umaps)))
+           (rts (if (and (not (null dm)) (pairp (cdr dm))) (cdr dm) (reverse (get opts "debug-rt")))))
+      (list (get opts "debug-comp-dir") (reverse (get opts "debug-src")) rts maps (get opts "debug-rt-root")))))
 
 ;; True for an Apple Mach-O 64 target triple supported by `-g`.
 (def- xa-dwo-apple-target-p (tgt)

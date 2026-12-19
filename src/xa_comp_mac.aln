@@ -126,7 +126,7 @@
 
 ;; Reports whether `-O2` optimization mode is enabled, handling both bare boolean, `'size` (`-Os`), and tuple `xcmo2` forms.
 (def xa-cmod-o2-p (mod)
-  (let ((o2 (xa-cmod-xcmo2 mod))) (if (pairp o2) (car o2) (not (null o2)))))
+  (let ((o2 (xa-cmod-xcmo2 mod))) (if (pairp o2) (car o2) o2)))
 
 ;; Reports whether `-Os` size-aware optimization mode (`'size`) is enabled on `mod`.
 (def xa-cmod-opt-size-p (mod)
