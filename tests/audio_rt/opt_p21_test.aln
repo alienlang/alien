@@ -2,12 +2,16 @@
 ;;; positive + adversarial negative counterexample coverage. Pure (--caps none --strict-types).
 (import result :as res)
 (import audio_rt.ir :as ir)
+(import audio_rt.eval :as ev)
 (import audio_rt.f32_exact :as fe)
 (import audio_rt.sched :as sc)
 (import audio_rt.opt_licm :as opt)
 (import audio_rt.regalloc_common :as rc)
 (import audio_rt.a64_regalloc :as ra)
 (import audio_rt.x64_regalloc :as xra)
+(import audio_rt.x64_enc :as xenc)
+(import audio_rt.x64_dec :as xdec)
+(import audio_rt.x64_audit :as xau)
 (import audio_rt.emit_common :as ecom)
 (import audio_rt.emit_x64_ops :as xops)
 (import audio_rt.emit_x64_fold :as xfold)
@@ -977,6 +981,162 @@
                    "crossfade target xf_state must be excluded from prog-finite-regions")))
     0))
 
+;; Build depth-`d` shared `denan(prev, 0.0f)` DAG of type `ty` (`TF32` or `TF32x4`; 3^d paths if bit-eq is unbounded).
+(def- mk-shared-denan-dag ((d i64) (ty ir/Ty) (base ir/Expr)) -> ir/Expr
+  (if (fx<= d 0) base
+    (let ((p (mk-shared-denan-dag (fx- d 1) ty base))
+          (z (if (equal ty (ir/TF32)) (ir/XF32 0) (ir/XSplat ty (ir/XF32 0)))))
+      (ir/XSelect ty (ir/XFCmp (ir/FEq) ty p p) p z))))
+
+;; Build depth-`d` shared `i32` clamp DAG `min(max(prev, 0), 10)` (4^d paths if bit-eq is unbounded).
+(def- mk-shared-i32-clamp-dag ((d i64) (base ir/Expr)) -> ir/Expr
+  (if (fx<= d 0) base
+    (let* ((i32 (ir/TI32))
+           (p (mk-shared-i32-clamp-dag (fx- d 1) base))
+           (lo (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 p (ir/XInt i32 0)) (ir/XInt i32 0) p)))
+      (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XInt i32 10) lo) (ir/XInt i32 10) lo))))
+
+;; Build linear `n`-step `FAdd` chain (`> 64` AST nodes for `n = 35`) to test >64-node `expr-o1-bit-eq-p` fallback parity.
+(def- mk-fadd-chain ((n i64) (acc ir/Expr)) -> ir/Expr
+  (if (fx<= n 0) acc (mk-fadd-chain (fx- n 1) (ir/XFBin (ir/FAdd) (ir/TF32) acc (ir/XF32 1065353216)))))
+
+;; Walk decoded x86-64 instructions returning `(last-store-width . last-store-disp)`.
+(def- last-store-info ((bs str) (off i64) (n i64) (lw i64) (ld i64)) -> (pair i64 i64)
+  (if (fx>= off n) (cons lw ld)
+    (match (xdec/decode-one bs off n (xdec/MODE-DIRECT))
+      ((res/Err _) (cons -1 -1))
+      ((res/Ok ins)
+       (let ((nx (fx+ off (xdec/decinsn-len ins))))
+         (if (xdec/decinsn-mem-write ins)
+           (last-store-info bs nx n (xdec/decinsn-width ins) (xdec/decinsn-mem-disp ins))
+           (last-store-info bs nx n lw ld)))))))
+
+;; Build `n` constant `ev/Val` f32 items for minimal `ConstInit`.
+(def- mk-f32-vals ((n i64) (acc (list ev/Val))) -> (list ev/Val)
+  (if (fx<= n 0) acc (mk-f32-vals (fx- n 1) (cons (ev/VF 1.0) acc))))
+
+;; Build one scalar LUT lane for `try-emit-lut8` remat regression test.
+(def- mk-lut8-lane ((ln i64)) -> (list ir/Stmt)
+  (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
+        (s (cat "s" (str ln))) (ik (cat "i" (str ln))) (fk (cat "f" (str ln))) (v (cat "v" (str ln))))
+    (list
+      (ir/SLet s f32 (ir/XExtract v4 ln (ir/XVar "vs")))
+      (ir/SLet ik i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar s)))
+      (ir/SLet fk f32 (ir/XFBin (ir/FSub) f32 (ir/XVar s) (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar ik))))
+      (ir/SLet v f32 (ir/XLoad f32 "tbl" (ir/IMask 4 (ir/IVar ik)))))))
+
+;; Pack 4 `XVar` names into `TF32x4`.
+(def- mk-pack4-vars ((a str) (b str) (c str) (d str)) -> ir/Expr
+  (let ((v4 (ir/TF32x4)))
+    (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (ir/XSplat v4 (ir/XF32 0))
+      (ir/XVar a)) (ir/XVar b)) (ir/XVar c)) (ir/XVar d))))
+
+;; Regression test: `try-emit-lut8` remat slab slot, `try-emit-floor4` 4B scalar spill width, and O(1) 64-node bit-eq
+;; across `prog-finite-regions`, `denan-match-bound`, `expr-nonnan-f32-p`, `expr-i32-bounds`, `emit-x64`, and `emit-wasm`.
+(def- test-x64-soc-peephole-and-o1-eq () -> i64
+  (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
+         ;; 1. `try-emit-lut8` with remat slab `LocSlot(nil, -65, TF32x4)` MUST emit `[RBX + 64]` (base=3, disp=64, width=32), NEVER red-zone `[RSP - 1824]`!
+         (r-tbl (ir/make-region "tbl" (ir/EF32) 16 16 (ir/KConst) ""))
+         (st-l (ir/make-step "n" (ir/SKFrame) 0 1 (list (ir/SOut 0 (ir/XF32 0)))))
+         (k-l (ir/make-kernel "rt_lut8_rm" 16 0 1 (list 48000) 4 4 4 t 100000 (list r-tbl) (list st-l)))
+         (p-l (sc/program-build k-l 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil
+                                (list (sc/make-constinit "tbl" (mk-f32-vals 16 nil))) nil))
+         (ss-l (append (mk-lut8-lane 0) (append (mk-lut8-lane 1) (append (mk-lut8-lane 2) (append (mk-lut8-lane 3)
+                 (append (list (ir/SLet "vflo" v4 (mk-pack4-vars "f0" "f1" "f2" "f3"))
+                               (ir/SLet "vlo" v4 (mk-pack4-vars "v0" "v1" "v2" "v3")))
+                   (append (mk-lut8-lane 4) (append (mk-lut8-lane 5) (append (mk-lut8-lane 6) (append (mk-lut8-lane 7)
+                     (list (ir/SLet "vfhi" v4 (mk-pack4-vars "f4" "f5" "f6" "f7"))
+                           (ir/SLet "vf" v4 (ir/XInsert v4 4 (ir/XVar "vflo") (ir/XVar "vfhi")))
+                           (ir/SLet "vhi" v4 (mk-pack4-vars "v4" "v5" "v6" "v7"))
+                           (ir/SLet "vo" v4 (ir/XInsert v4 4 (ir/XVar "vlo") (ir/XVar "vhi"))))))))))))))
+         (ph-l (xfold/try-emit-peephole (xenc/buf-new) p-l (map) 256 32 t nil (map) (map) (xra/lp-new)
+                                        (map-put (map) "vs" (xra/make-locslot nil -65 v4)) (map)
+                                        (map-put (map-put (map) "vs" t) "__i32_vs" t) ss-l 0 t 10 4 (xra/compute-last-use ss-l) (map)))
+         (remat-ok (if (null ph-l) nil
+                     (let ((bs (car (xenc/buf-finish (car ph-l) 0))))
+                       (match (xdec/decode-one bs 0 (len bs) (xdec/MODE-DIRECT))
+                         ((res/Err _) nil)
+                         ((res/Ok ins)
+                          (and (fx= (xdec/decinsn-mem-base ins) 3) (fx= (xdec/decinsn-mem-disp ins) 64)
+                               (fx= (xdec/decinsn-width ins) 32)))))))
+         (_1 (need remat-ok "try-emit-lut8 with remat slab LocSlot must load [RBX+64] (never red-zone [RSP-1824])"))
+         ;; 2. `try-emit-floor4` with `ymm-p=t` and spilled scalar `sl-rf` MUST emit 4-byte `vmovss` (NOT 32-byte YMM `vmovups`)!
+         (ss-f (list
+                 (ir/SLet "kt" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "x")))
+                 (ir/SLet "ktf" f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "kt")))
+                 (ir/SLet "kf" i32 (ir/XSelect i32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "x") (ir/XVar "ktf"))
+                                     (ir/XIBin (ir/ISubW) i32 (ir/XVar "kt") (ir/XInt i32 1))
+                                     (ir/XVar "kt")))
+                 (ir/SLet "__fin_z" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "x")
+                                          (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "kf"))))))
+         (fl-r (xfold/try-emit-floor4 (xenc/buf-new) 160 16 t (xra/lp-new)
+                                      (map-put (map) "x" (xra/make-locslot t 4 f32)) (map)
+                                      (map-put (map-put (map) "x" t) "__s14_x" t) ss-f 0 t 0 0 (xra/compute-last-use ss-f) (map)))
+         (fl-ok (if (null fl-r) nil
+                  (let* ((bs (car (xenc/buf-finish (car fl-r) 0)))
+                         (si (last-store-info bs 0 (len bs) 0 0))
+                         (nn-out (car (cdr (cdr (cdr (cdr fl-r)))))))
+                    (and (fx= (car si) 4) (fx= (cdr si) 176)
+                         (not (or (map-get nn-out "__unit___fin_z") nil))))))
+         (_2 (need fl-ok "try-emit-floor4 spilled scalar sl-rf must emit 4B vmovss and respect reserved-ib-name-p"))
+         ;; 3. Depth-24 shared `denan` DAG & depth-20 `i32` clamp DAG MUST finish in O(1) without exponential blowup!
+         (dag24 (mk-shared-denan-dag 24 f32 (ir/XIn 0)))
+         (dag24-v4 (mk-shared-denan-dag 24 v4 (ir/XLoad v4 "st" (ir/IVar "i"))))
+         (cl24 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 dag24 (ir/XF32 0)) (ir/XF32 1065353216)))
+         (r-st (ir/make-region "st" (ir/EF32) 2 16 (ir/KState) "n"))
+         (st-d (ir/make-step "n" (ir/SKFrame) 1 1 (list (ir/SStore f32 "st" (ir/IConst 0) cl24) (ir/SOut 0 (ir/XLoad f32 "st" (ir/IConst 0))))))
+         (k-d (ir/make-kernel "rt_dag24" 16 1 1 (list 48000) 4 4 4 t 500000 (list r-st) (list st-d)))
+         (p-d (sc/program-build k-d 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (dn-bad (ir/XFBin (ir/FAdd) f32 dag24 (ir/XIn 0)))
+         (dn-wrap (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 dn-bad dn-bad) dn-bad (ir/XF32 0)))
+         (idag20 (mk-shared-i32-clamp-dag 20 (ir/XVar "x")))
+         (ic1 (mk-shared-i32-clamp-dag 1 (ir/XVar "x")))
+         (ic1-rev (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32
+                    (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XInt i32 10) (ir/XVar "x")) (ir/XInt i32 10) (ir/XVar "x"))
+                    (ir/XInt i32 0))
+                    (ir/XInt i32 0)
+                    (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XInt i32 10) (ir/XVar "x")) (ir/XInt i32 10) (ir/XVar "x"))))
+         (ixc-dag (xfold/update-rdi-ixc p-d (map) (map) (map) (map) (map) nil (ir/SLet "dv" v4 dag24-v4)))
+         (_3 (need (and (not (or (map-get (ecom/prog-finite-regions p-d) "st") nil))
+                        (null (ecom/denan-match-bound f32 dag24 (ir/XF32 0)))
+                        (not (null (ecom/denan-match-bound f32 (mk-shared-denan-dag 1 f32 (ir/XIn 0)) (ir/XF32 0))))
+                        (not (opt/expr-nonnan-f32-p (map) dn-wrap))
+                        (opt/expr-nonnan-f32-p (map) (mk-shared-denan-dag 1 f32 (ir/XIn 0)))
+                        (equal (xops/expr-i32-bounds (map) idag20) (cons 0 10))
+                        (equal (xops/expr-i32-bounds (map) ic1) (cons 0 10))
+                        (equal (xops/expr-i32-bounds (map) ic1-rev) (cons 0 10))
+                        (fx= (len ixc-dag) 0))
+                   "O(1) budgeted bit-eq must prevent DAG blowup while preserving small denan/i32-clamp recognition"))
+         ;; 4. >64-node linear `denan` containing `XIn 0` + `KConst` load MUST pass `emit-x64-elf` + `audit-x64-elf` AND `emit-wasm`,
+         ;;    AND emit un-fused fallback (emitting the 35-op chain >1x vs fused `SLet be`, so >= 200B larger on both x86-64 & Wasm32!).
+         (big-e (mk-fadd-chain 35 (ir/XFBin (ir/FAdd) f32 (ir/XIn 0) (ir/XLoad f32 "tbl" (ir/IConst 0)))))
+         (big-dn (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 big-e big-e) big-e (ir/XF32 0)))
+         (st-b (ir/make-step "n" (ir/SKFrame) 1 1 (list (ir/SOut 0 big-dn))))
+         (k-bf (ir/make-kernel "rt_bigdn_f" 16 1 1 (list 48000) 4 4 4 t 500000 (list r-tbl) (list st-b)))
+         (p-bf (sc/program-build k-bf 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil
+                                 (list (sc/make-constinit "tbl" (mk-f32-vals 16 nil))) nil))
+         (k-bs (ir/make-kernel "rt_bigdn_s" 16 1 1 (list 48000) 4 4 4 nil 500000 (list r-tbl) (list st-b)))
+         (p-bs (sc/program-build k-bs 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil
+                                 (list (sc/make-constinit "tbl" (mk-f32-vals 16 nil))) nil))
+         (st-sm (ir/make-step "n" (ir/SKFrame) 1 1
+                  (list (ir/SLet "be" f32 big-e)
+                        (ir/SOut 0 (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 (ir/XVar "be") (ir/XVar "be")) (ir/XVar "be") (ir/XF32 0))))))
+         (p-smf (sc/program-build (ir/make-kernel "rt_bigdn_f" 16 1 1 (list 48000) 4 4 4 t 500000 (list r-tbl) (list st-sm))
+                                  0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil
+                                  (list (sc/make-constinit "tbl" (mk-f32-vals 16 nil))) nil))
+         (p-sms (sc/program-build (ir/make-kernel "rt_bigdn_s" 16 1 1 (list 48000) 4 4 4 nil 500000 (list r-tbl) (list st-sm))
+                                  0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil
+                                  (list (sc/make-constinit "tbl" (mk-f32-vals 16 nil))) nil))
+         (x64-bs (match (ex/emit-x64-elf p-bf) ((res/Ok bs) bs) ((res/Err _) "")))
+         (x64-sm (match (ex/emit-x64-elf p-smf) ((res/Ok bs) bs) ((res/Err _) "")))
+         (wasm-bs (match (ew/emit-wasm p-bs nil) ((res/Ok bs) bs) ((res/Err _) "")))
+         (wasm-sm (match (ew/emit-wasm p-sms nil) ((res/Ok bs) bs) ((res/Err _) "")))
+         (_4 (need (and (fx> (len x64-bs) 0) (null (xau/audit-x64-elf p-bf x64-bs))
+                        (fx> (len x64-bs) (fx+ (len x64-sm) 200))
+                        (fx> (len wasm-bs) 0) (fx> (len wasm-bs) (fx+ (len wasm-sm) 200)))
+                   ">64-node denan fallback must stay in sync across emit-x64, x64_audit, and emit-wasm")))
+    0))
+
 (def main () -> i64
   (let* ((_1 (test-positives))
          (_2 (test-neg-biased-seed))
@@ -997,5 +1157,6 @@
          (_17 (test-x64-linear-passes))
          (_18 (test-x64-gowners-soundness))
          (_19 (test-x64-soc-passes))
-         (_20 (test-x64-soc-audit-regressions)))
+         (_20 (test-x64-soc-audit-regressions))
+         (_21 (test-x64-soc-peephole-and-o1-eq)))
     0))

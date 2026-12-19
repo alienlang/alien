@@ -1053,7 +1053,7 @@
                            (scratch-free-leaf-p b)
                            (match m
                              ((ir/XFCmp op cty ca cb)
-                              (and (equal op (ir/FEq)) (equal cty ty) (ec/expr-bit-eq-p ca cb) (ec/expr-bit-eq-p ca a)))
+                              (and (equal op (ir/FEq)) (equal cty ty) (ec/expr-o1-bit-eq-p ca cb) (ec/expr-o1-bit-eq-p ca a)))
                              (_ nil)))))
            (cond
              (is-dn (emit-denan! sb p wml pl ty a b))

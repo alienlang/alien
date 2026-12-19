@@ -923,7 +923,7 @@
             (if (ir/ty-float-p ty)
               (match m
                 ((ir/XFCmp (ir/FEq) mty x1 x2)
-                 (and (equal mty ty) (ec/expr-bit-eq-p x1 x2) (ec/expr-bit-eq-p x1 a)))
+                 (and (equal mty ty) (ec/expr-o1-bit-eq-p x1 x2) (ec/expr-o1-bit-eq-p x1 a)))
                 (_ nil))
               nil))
           (xmm-mask-sl

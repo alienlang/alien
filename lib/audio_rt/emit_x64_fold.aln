@@ -87,7 +87,7 @@
        (if (not (fp-vec-ty-p ty)) nil
          (let ((is-dn (match m
                         ((ir/XFCmp (ir/FEq) mty x1 x2)
-                         (and (equal mty ty) (opt/expr-bit-eq-p x1 x2) (opt/expr-bit-eq-p x1 a)))
+                         (and (equal mty ty) (ec/expr-o1-bit-eq-p x1 x2) (ec/expr-o1-bit-eq-p x1 a)))
                         (_ nil))))
            (if (and is-dn (expr-rdi-clean-p env b)) (expr-single-fp-load env a) nil))))
       (_ nil)))
@@ -827,7 +827,7 @@
                                (b3 (enc/x-vfp-rr (enc/x-vfp-rr b2 0 87 3 3 3) 2 88 2 2 3))
                                (b4 (if (ra/LocSlot-is-reg sl-rf)
                                      (enc/x-vfp-rr b3 2 92 (ra/LocSlot-idx sl-rf) rx 2)
-                                     (store-slot-raw (enc/x-vfp-rr b3 2 92 0 rx 2) sl-rf 0 loc-base stride ymm-p)))
+                                     (store-slot-raw (enc/x-vfp-rr b3 2 92 0 rx 2) sl-rf 0 loc-base stride nil)))
                                (pf1 (ops/sched-free (ops/sched-free pf lu2 sl-kf) lu3 sl-rf))
                                (lp3 (free-4-at lp2 pf1 idx))
                                (env1 (map-put (map-put env kf sl-kf) rf sl-rf))
@@ -836,13 +836,12 @@
                                (e2 (match s2 ((ir/SLet _ _ e) e) (_ (ir/XVar x))))
                                (e3 (match s3 ((ir/SLet _ _ e) e) (_ (ir/XVar x))))
                                (go1 (ra/gowners-after-slet gowners lp env env1 kf e2))
-                               (nn1 (map-put
+                               (nn0 (ops/nn-update-var
                                       (ops/nn-update-var
-                                        (ops/nn-update-var
-                                          (ops/nn-update-var (ops/nn-update-var nn kt e0) ktf e1)
-                                          kf e2)
-                                        rf e3)
-                                      (cat "__unit_" rf) t)))
+                                        (ops/nn-update-var (ops/nn-update-var nn kt e0) ktf e1)
+                                        kf e2)
+                                      rf e3))
+                               (nn1 (if (ops/reserved-ib-name-p rf) nn0 (map-put nn0 (cat "__unit_" rf) t))))
                           (cons b4 (cons lp3 (cons env1 (cons go1 (cons nn1 (cons pf1 tail)))))))
                         nil)))
                    (_ nil)))
@@ -1252,8 +1251,7 @@
                                                                             (LutTab-mbits (car tabs-out))))
                                                    (let* ((sl-vs (or (map-get env vs-nm) (error "emit_x64_fold: missing vs")))
                                                           (b0 (if (ra/LocSlot-is-reg sl-vs) b
-                                                                (enc/x-vmov256-rm b 16 0 (enc/RSP)
-                                                                                  (fx+ loc-base (fx* (ra/LocSlot-idx sl-vs) stride)))))
+                                                                (load-slot-raw b sl-vs 0 loc-base stride t)))
                                                           (rvs (if (ra/LocSlot-is-reg sl-vs) (ra/LocSlot-idx sl-vs) 0))
                                                           (b1 (enc/x-vcvtdq2ps256-rr (enc/x-vcvttps2dq256-rr b0 2 rvs) 3 2))
                                                           (apf (ra/lp-alloc-caps lp (ir/TF32x4) vcap gcap))
