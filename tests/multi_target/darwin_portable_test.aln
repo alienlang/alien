@@ -192,6 +192,83 @@
        "                 nof (fx>= sfd 0) sr scl e-tr e-fl e-dir))\n"
        "    0))\n"))
 
+;; Verify Darwin ACR dirty-IO fd offload end to end: contended blocking fd-flock across two descriptors,
+;; deferred fd-reuse (st_dev, st_ino) identity mismatch (-9 = -EBADF), fd-fdatasync, and fd-fsync-dir.
+(def- dpt-fd-io-acr-src ((work str)) -> str
+  (cat ";; Hold LOCK_EX on fd-h for 350 ms so the waiter must park on the dirty-IO slow lane.\n"
+       "(def- dpt-acr-holder ((parent pid) (fd-h i64)) (!actors !fs)\n"
+       "  (let* ((lk (fd-flock fd-h 2))\n"
+       "         (_s (send parent (list 'locked lk)))\n"
+       "         (_w (recv-match ((:after 350) t)))\n"
+       "         (unlk (fd-flock fd-h 8)))\n"
+       "    (send parent (list 'holder lk unlk))))\n"
+       ";; Wait on contended LOCK_EX, then verify fd-fdatasync and fd-fsync-dir (dir/file/missing) in a green actor.\n"
+       "(def- dpt-acr-waiter ((parent pid) (fd-w i64) (dir str) (p str) (miss str) (t0 i64)) (!io !actors !fs)\n"
+       "  (let* ((rc-fl (fd-flock fd-w 2))\n"
+       "         (dt-ms (/ (- (sys-time-ns) t0) 1000000))\n"
+       "         (rc-ds (fd-fdatasync fd-w))\n"
+       "         (rc-un (fd-flock fd-w 8))\n"
+       "         (sd-dir (fd-fsync-dir dir))\n"
+       "         (sd-file (fd-fsync-dir p))\n"
+       "         (sd-miss (fd-fsync-dir miss)))\n"
+       "    (send parent (list 'waiter rc-fl (fx>= dt-ms 250) rc-ds rc-un sd-dir sd-file sd-miss))))\n"
+       ";; Hold LOCK_EX on fh2 until parent signals release so reuse-waiter stays deferred across fd reuse.\n"
+       "(def- dpt-acr-reuse-holder ((parent pid) (fh2 i64)) (!actors !fs)\n"
+       "  (let* ((lk (fd-flock fh2 2))\n"
+       "         (_s (send parent (list 'locked2 lk)))\n"
+       "         (_w (recv-match ('release2 t) ((:after 5000) nil)))\n"
+       "         (_u (fd-flock fh2 8)))\n"
+       "    (send parent 'holder2-done)))\n"
+       ";; Enter deferred blocking fd-flock on fw2; closing fw2 and reopening a different file must yield -9 (-EBADF).\n"
+       "(def- dpt-acr-reuse-waiter ((parent pid) (fw2 i64)) (!actors !fs)\n"
+       "  (send parent 'waiter2-go)\n"
+       "  (send parent (list 'reuse (fd-flock fw2 2))))\n"
+       ";; Run both Darwin ACR dirty-IO fd-offload scenarios inside the supplied scratch directory.\n"
+       "(def xa-cli-main () -> i64 (!io !fs !actors)\n"
+       "  (let* ((dir " (format-sexp work) ")\n"
+       "         (p (cat dir \"/dpt_acr_flock.bin\"))\n"
+       "         (p2 (cat dir \"/dpt_acr_other.bin\"))\n"
+       "         (miss (cat dir \"/dpt_acr_no_such_dir\"))\n"
+       "         (fd0 (fd-open p 86 420))\n"
+       "         (_w0 (fd-pwrite fd0 \"ok\" 0))\n"
+       "         (_c0 (fd-close fd0))\n"
+       "         (fd1 (fd-open p2 86 420))\n"
+       "         (_w1 (fd-pwrite fd1 \"other\" 0))\n"
+       "         (_c1 (fd-close fd1))\n"
+       "         (me (self))\n"
+       "         (fd-h (fd-open p 2 0))\n"
+       "         (fd-w (fd-open p 2 0))\n"
+       "         (_ph (spawn dpt-acr-holder (list me fd-h)))\n"
+       "         (_lk1 (recv-match ((list 'locked x) x) ((:after 5000) -1)))\n"
+       "         (t0 (sys-time-ns))\n"
+       "         (_pw (spawn dpt-acr-waiter (list me fd-w dir p miss t0)))\n"
+       "         (hr (recv-match ((list 'holder a b) (list a b)) ((:after 10000) (list -1 -1))))\n"
+       "         (wr (recv-match ((list 'waiter a b c d e f g) (list a b c d e f g))\n"
+       "                         ((:after 10000) (list -1 nil -1 -1 -1 -1 -1))))\n"
+       "         (_ch (fd-close fd-h))\n"
+       "         (_cw (fd-close fd-w))\n"
+       "         (fh2 (fd-open p 2 0))\n"
+       "         (fw2 (fd-open p 2 0))\n"
+       "         (h2 (spawn dpt-acr-reuse-holder (list me fh2)))\n"
+       "         (_lk2 (recv-match ((list 'locked2 x) x) ((:after 5000) -1)))\n"
+       "         (_pw2 (spawn dpt-acr-reuse-waiter (list me fw2)))\n"
+       "         (_go2 (recv-match ('waiter2-go t) ((:after 5000) nil)))\n"
+       "         (_dly (recv-match ((:after 150) t)))\n"
+       "         (_cfw (fd-close fw2))\n"
+       "         (fw2-new (fd-open p2 2 0))\n"
+       "         (reused (fx= fw2-new fw2))\n"
+       "         (rc-reuse (recv-match ((list 'reuse rc) rc) ((:after 5000) -1)))\n"
+       "         (_rel (send h2 'release2))\n"
+       "         (_hd2 (recv-match ('holder2-done t) ((:after 5000) nil)))\n"
+       "         (_cfh2 (fd-close fh2))\n"
+       "         (_cfwn (if (fx>= fw2-new 0) (fd-close fw2-new) 0))\n"
+       "         (_u1 (sys-unlink p))\n"
+       "         (_u2 (sys-unlink p2)))\n"
+       "    (print (list (fx= (nth 0 hr) 0) (fx= (nth 1 hr) 0)\n"
+       "                 (nth 0 wr) (nth 1 wr) (nth 2 wr) (nth 3 wr)\n"
+       "                 (nth 4 wr) (nth 5 wr) (nth 6 wr) reused rc-reuse))\n"
+       "    0))\n"))
+
 ;; Check nested generic matching and module-private helpers in native object builds.
 (def- dpt-generics-src () -> str
   (dpt-main
@@ -310,8 +387,10 @@
                     "(t 11 5 11 \"hello ALIEN\" \"ALIEN\" 0 0 0 0 5 \"hello\" 2 \"HI\" 0 0 0 -40 t \"hello\" 0 -9 -9 -20)"
                     "" nil)
                   0))
+            (p2 (dpt-parity cli compiler work "fd-io-acr" (dpt-fd-io-acr-src work)
+                  "(t t 0 t 0 0 0 -20 -2 t -9)" "" t))
             (_rm (sys-unlink sym)))
-       (fx+ p0 (fx+ c-ln p1))))
+       (fx+ p0 (fx+ c-ln (fx+ p1 p2)))))
     ((equal phase "18") (dpt-parity cli compiler work "generics" (dpt-generics-src) "(0 42 -1)" "" nil))
     ((equal phase "19") (dpt-parity cli compiler work "numeric" (dpt-numeric-src) "((t t nil) 22)" "" nil))
     ((equal phase "21") (dpt-parity cli compiler work "macros" (dpt-macro-src)
@@ -345,6 +424,7 @@
          (src-ok (and (fx> (len (dpt-runtime-src)) 0) (fx> (len (dpt-collections-src)) 0)
                       (fx> (len (dpt-opt-src)) 0) (fx> (len (dpt-typed-src)) 0)
                       (fx> (len (dpt-stdlib-src)) 0) (fx> (len (dpt-fd-io-src "/tmp")) 0)
+                      (fx> (len (dpt-fd-io-acr-src "/tmp")) 0)
                       (fx> (len (dpt-generics-src)) 0)
                       (fx> (len (dpt-numeric-src)) 0) (fx> (len (dpt-macro-src)) 0)
                       (fx> (len (dpt-actor-src)) 0)))

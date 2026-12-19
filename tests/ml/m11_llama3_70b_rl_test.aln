@@ -695,21 +695,72 @@
                    (not (f64< (nth 4 meta) -0.0001))))
       (check-live-ranks! dir 0 4 8))))
 
-;; Runs pure unit checks for rl70-grpo-advantages and rl70-pack-rollout-batch.
-(def- test-pure-utils! () -> bool !io
-  (let ((adv (rl70/rl70-grpo-advantages (list 0.0 0.0 1.0 1.0 0.5 0.5 0.5 0.5) 4))
-        (bad (rl70/rl70-grpo-advantages (list 1.0 2.0) 0))
-        (pk (rl70/rl70-pack-rollout-batch (list (list 10 11 12)) (list (list 20 21 99) (list 30 99)) 2 6 0)))
+;; True iff thunk raises an error whose message contains sub-s.
+(def- raises-with-p ((f (fn () any)) (sub-s str)) -> bool !try
+  (let ((r (xa-try (lambda () (funcall f)))))
+    (and (not (eq (at r 0) 'ok)) (fx>= (string-find (str (at r 1)) sub-s 0) 0))))
+
+;; Fills affine !f32-vec from list of f64 values.
+(def- fill-f32-ls ((xs (list f64)) (v !f32-vec) (i i64)) -> f32-vec
+  (if (null xs) v (fill-f32-ls (cdr xs) (put v i (car xs)) (fx+ i 1))))
+
+;; Runs pure unit checks for rl70-grpo-advantages (including overflow/NaN safety),
+;; rl70-dpo-pair-weights (parity & fail-closed validation), and rl70-pack-rollout-batch.
+(def- test-pure-utils! () -> bool (!io !try)
+  (let* ((adv (rl70/rl70-grpo-advantages (list 0.0 0.0 1.0 1.0 0.5 0.5 0.5 0.5) 4))
+         (bad (rl70/rl70-grpo-advantages (list 1.0 2.0) 0))
+         (a-huge (rl70/rl70-grpo-advantages (list 1e200 -1e200) 2))
+         (a-dmax (rl70/rl70-grpo-advantages (list 1e308 1e308) 2))
+         (a-dmix (rl70/rl70-grpo-advantages (list 1.7e308 -1.7e308 -1.7e308) 3))
+         (a-nan (rl70/rl70-grpo-advantages (list 1.0 (f64/ 0.0 0.0) 2.0 3.0) 2))
+         (a-inf (rl70/rl70-grpo-advantages (list 1.0 (f64/ 1.0 0.0) 2.0 3.0) 2))
+         (v-pt (fill-f32-ls (list -9.0 -0.5 -0.3 -9.0 -1.2 -0.8) (f32-vec-make 6 0.0) 0))
+         (v-pr (fill-f32-ls (list -9.0 -0.9 -0.6 -9.0 -1.0 -0.7) (f32-vec-make 6 0.0) 0))
+         (v-short (fill-f32-ls (list -9.0 -0.5 -0.3 -9.0 -1.2) (f32-vec-make 5 0.0) 0))
+         (tgts (list -100 5 6 -100 7 8))
+         (tgts-short (list -100 5 6 -100 7))
+         (dpo-ok (rl70/rl70-dpo-pair-weights v-pt v-pr tgts 3 1 0.2))
+         (dpo-b0 (rl70/rl70-dpo-pair-weights v-pt v-pr tgts 3 1 0.0))
+         (wv (nth 5 dpo-ok))
+         (wv0 (nth 5 dpo-b0))
+         (pk (rl70/rl70-pack-rollout-batch (list (list 10 11 12)) (list (list 20 21 99) (list 30 99)) 2 6 0)))
     (check! "rl70-grpo-advantages g<=0 safety, zero-mean unit-std & zero-var safety"
             (and (null bad)
                  (f64< (num/f64-abs (f64+ (nth 0 adv) 1.0)) 0.001)
                  (f64< (num/f64-abs (f64- (nth 2 adv) 1.0)) 0.001)
                  (f64< (num/f64-abs (nth 4 adv)) 0.00001)))
+    (check! "rl70-grpo-advantages 1e200/-1e200 overflow-safe"
+            (and (f64< (num/f64-abs (f64- (nth 0 a-huge) 1.0)) 1e-9)
+                 (f64< (num/f64-abs (f64+ (nth 1 a-huge) 1.0)) 1e-9)))
+    (check! "rl70-grpo-advantages 1e308/1e308 sum-overflow-safe"
+            (and (f64= (nth 0 a-dmax) 0.0) (f64= (nth 1 a-dmax) 0.0)))
+    (check! "rl70-grpo-advantages 1.7e308/-1.7e308/-1.7e308 overflow-safe"
+            (and (f64< (num/f64-abs (f64- (nth 0 a-dmix) (f64sqrt 2.0))) 1e-12)
+                 (f64< (num/f64-abs (f64+ (nth 1 a-dmix) (f64/ 1.0 (f64sqrt 2.0)))) 1e-12)))
+    (check! "rl70-grpo-advantages NaN/Inf propagate"
+            (and (not (num/f64-finite-p (nth 0 a-nan))) (num/f64-finite-p (nth 2 a-nan))
+                 (not (num/f64-finite-p (nth 0 a-inf))) (num/f64-finite-p (nth 2 a-inf))))
+    (check! "rl70-dpo-pair-weights valid parity, beta=0 boundary & fail-closed validation"
+            (and (num/f64-finite-p (nth 0 dpo-ok))
+                 (f64= (f64 (at wv 0)) 0.0) (f64> (f64 (at wv 1)) 0.0) (f64< (f64 (at wv 4)) 0.0)
+                 (f64< (num/f64-abs (f64- (nth 0 dpo-b0) 0.6931471805599453)) 1e-12)
+                 (f64= (nth 1 dpo-b0) 0.0) (f64= (nth 2 dpo-b0) 0.0)
+                 (f64= (nth 3 dpo-b0) 0.0) (f64= (nth 4 dpo-b0) 0.0)
+                 (f64= (f64 (at wv0 1)) 0.0) (f64= (f64 (at wv0 4)) 0.0)
+                 (raises-with-p (lambda () (rl70/rl70-dpo-pair-weights v-pt v-pr tgts 3 0 0.2)) "dpo-pair-weights:")
+                 (raises-with-p (lambda () (rl70/rl70-dpo-pair-weights v-pt v-pr tgts 0 1 0.2)) "dpo-pair-weights:")
+                 (raises-with-p (lambda () (rl70/rl70-dpo-pair-weights v-pt v-pr tgts 3 1 -0.1)) "dpo-pair-weights:")
+                 (raises-with-p (lambda () (rl70/rl70-dpo-pair-weights v-pt v-pr tgts 3 1 (f64/ 0.0 0.0))) "dpo-pair-weights:")
+                 (raises-with-p (lambda () (rl70/rl70-dpo-pair-weights v-pt v-pr tgts 3 1 (f64/ 1.0 0.0))) "dpo-pair-weights:")
+                 (raises-with-p (lambda () (rl70/rl70-dpo-pair-weights v-pt v-pr tgts 1073741824 1073741824 0.2)) "overflow")
+                 (raises-with-p (lambda () (rl70/rl70-dpo-pair-weights v-short v-pr tgts 3 1 0.2)) "smaller than")
+                 (raises-with-p (lambda () (rl70/rl70-dpo-pair-weights v-pt v-short tgts 3 1 0.2)) "smaller than")
+                 (raises-with-p (lambda () (rl70/rl70-dpo-pair-weights v-pt v-pr tgts-short 3 1 0.2)) "smaller than")))
     (check! "rl70-pack-rollout-batch prompt & post-completion -100 masking"
-            (let ((tgts (cdr pk)))
-              (and (fx= (nth 0 tgts) -100) (fx= (nth 1 tgts) -100) (fx= (nth 2 tgts) 20)
-                   (fx= (nth 4 tgts) 99) (fx= (nth 5 tgts) -100)
-                   (fx= (nth 6 tgts) -100) (fx= (nth 8 tgts) 30) (fx= (nth 10 tgts) -100))))))
+            (let ((tgts2 (cdr pk)))
+              (and (fx= (nth 0 tgts2) -100) (fx= (nth 1 tgts2) -100) (fx= (nth 2 tgts2) 20)
+                   (fx= (nth 4 tgts2) 99) (fx= (nth 5 tgts2) -100)
+                   (fx= (nth 6 tgts2) -100) (fx= (nth 8 tgts2) 30) (fx= (nth 10 tgts2) -100))))))
 
 ;; CLI entrypoint supporting coordinator and spawned worker roles.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)

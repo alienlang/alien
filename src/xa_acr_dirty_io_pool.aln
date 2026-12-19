@@ -1021,7 +1021,9 @@ sig 0)(and(shr status 8)255)(+ 128 sig)))($x3(i64->ptr job)56 code 88 0))))))"))
 ;; Emit the cancellable lock wait and filesystem sync operations for fd jobs.
 (def- xa-acr-dio-pool-fd ()
   (xa-std-parse-lisp
-"(routine\"rt_acr_dio_flock_identity\"(($x7 job fd capture))i64(impl(apple(ret -9))(portable(let((st ptr
+"(routine\"rt_acr_dio_flock_identity\"(($x7 job fd capture))i64(impl(apple(let((st ptr(alloca 48)))($x12(call\"rt_pal_fstat\"fd(ptr->i64 st))(ret -9))($x9(dev(load
+i64 st 40)ino(load i64 st 32))($x12 capture(progn($x3(i64->ptr job)40 dev 48 ino))($x14(or(!= dev($x6 job
+40))(!= ino($x6 job 48)))-9))(ret 0))))(portable(let((st ptr
 (alloca 144)))($x12(sys fstat fd(ptr->i64 st))(ret -9))($x9(dev(load i64 st 0)ino(load i64 st 8))($x12
 capture(progn($x3(i64->ptr job)40 dev 48 ino))($x14(or(!= dev($x6 job 40))(!= ino($x6 job 48)))-9))(ret 0)
 )))))(routine\"rt_acr_dio_flock_wait\"(($x7 job fd op))i64(let((rc i64 -4))(while(== rc -4)($x14(!=(call
