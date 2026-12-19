@@ -1,0 +1,921 @@
+#!/usr/bin/env alien-run
+;;; examples/touch_kit_showcase/render_showcase_gif.aln -- Live-executed Pure-Alien
+;;; GIF89a renderer and fail-closed --check freshness gate for docs/assets/touch-kit-showcase.gif.
+;;; Composes and compiles examples/touch_kit_showcase/app.aln + all 8 lib/touch_kit/mob/tk_*.aln
+;;; fragments via touch_kit.bundle + touch.inc_compile, executes real AM_EV_* turns and a real
+;;; digest-verified AMDP v1 live reload on ext/touch/core (AM_PROFILE_UI_V1, AM_SLAB_FEED), and
+;;; rasterizes every frame directly from the committed laid-out AmTreeHdr/AmTNode tree at 640x480.
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import image :as img)
+(import image_codec :as codec)
+(import gif :as gdec)
+(import gif_encode :as gif)
+(import ttf :as ttf)
+(import raster_scan :as rs)
+(import browser.bitmap_types :as pt)
+(import browser.web_paint_v11 :as wp)
+(import touch_kit.bundle :as tkb)
+(import touch.fe_sexpr :as sx)
+(import touch.inc_compile :as inc)
+
+;; Canonical output width in pixels (AGENTS rule 14: 640x360..800x500).
+(def- gif-w () -> i64 640)
+;; Canonical output height in pixels.
+(def- gif-h () -> i64 480)
+;; Maximum permitted GIF byte size (< 500 KiB).
+(def- gif-max-bytes () -> i64 512000)
+;; Required number of live-executed showcase frames.
+(def- gif-frame-count () -> i64 12)
+;; Left pixel origin of the embedded app viewport inside the 640x480 frame.
+(def- vp-x0 () -> i64 8)
+;; Top pixel origin of the embedded app viewport inside the 640x480 frame.
+(def- vp-y0 () -> i64 8)
+;; Embedded app viewport width in pixels.
+(def- vp-w () -> i64 384)
+;; Embedded app viewport height in pixels.
+(def- vp-h () -> i64 464)
+
+;; Canonical ordered list of all 8 MIR-Mob TouchKit fragments.
+(def- mob-frag-names () -> (list str)
+  (list "tk_theme.aln" "tk_icons.aln" "tk_nav.aln" "tk_sheet.aln"
+        "tk_forms.aln" "tk_list.aln" "tk_media.aln" "tk_device.aln"))
+
+;; Read little-endian unsigned 16-bit integer at byte offset off of b.
+(def- u16le ((b str) (off i64)) -> i64
+  (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
+
+;; Abort with diagnostic message when ok is false.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "render_showcase_gif: " msg))))
+
+;; Read a required repo-relative file, failing closed with a clear diagnostic when missing.
+(def- read-req-file ((dir str) (rel str)) -> str (!fs-ro !try)
+  (let ((full (cat dir "/" rel)))
+    (need (sh/file-p full) (cat "missing required freshness input: " rel))
+    (read-file full)))
+
+;; Load all 8 MIR-Mob TouchKit fragments as (name . source) pairs, failing closed if any is missing.
+(def- load-mob-frags ((root str) (names (list str)) (acc (list (pair str str))))
+    -> (list (pair str str)) (!fs-ro !try)
+  (if (null names) (reverse acc)
+    (let* ((nm (car names))
+           (src (read-req-file (cat root "/lib/touch_kit/mob") nm)))
+      (load-mob-frags root (cdr names) (cons (cons nm src) acc)))))
+
+;; Concatenate all fragment sources deterministically for the freshness hash.
+(def- join-frag-srcs ((frags (list (pair str str))) (sb !strbuf)) -> str
+  (if (null frags) (strbuf-to-str sb)
+    (let* (((s1 !strbuf) (strbuf-push-str! sb (car (car frags))))
+           ((s2 !strbuf) (strbuf-push-byte! s1 0))
+           ((s3 !strbuf) (strbuf-push-str! s2 (cdr (car frags))))
+           ((s4 !strbuf) (strbuf-push-byte! s3 0)))
+      (join-frag-srcs (cdr frags) s4))))
+
+;; Single canonical manifest of compiled C11 core runtime sources under ext/touch/core/ (shared by cc build & freshness hash).
+(def- core-c-sources () -> (list str)
+  (list "am_ambp_stream.c" "am_codec.c" "am_layout.c" "am_layout_v2.c"
+        "am_primitives.c" "am_reconcile.c" "am_reload.c" "am_runtime.c" "am_vm.c"))
+
+;; Remaining C/H headers and companion files under ext/touch/core/ hashed into the freshness signature.
+(def- core-extra-files () -> (list str)
+  (list "am_ambp_stream.h" "am_anim.c" "am_anim.h" "am_aot_rt.h" "am_arena.h"
+        "am_bc_spec.h" "am_layout_v2.h" "am_mem.h" "am_native_service_val.h"
+        "am_primitives.h" "am_protocol.h" "am_rt_gc.h" "am_rt_slab.h"
+        "am_runtime.h" "am_val.h"))
+
+;; Exact 3 TrueType font assets loaded by load-paint-fonts and pinned in the freshness signature.
+(def- font-input-files () -> (list str)
+  (list "examples/alien_browser/web/fonts/sans.ttf"
+        "examples/alien_browser/web/fonts/bold.ttf"
+        "examples/alien_browser/web/fonts/mono.ttf"))
+
+;; Strip an optional leading POSIX '#!' shebang line before One-Reader S-expression parsing.
+(def- strip-shebang ((src str)) -> str
+  (if (and (fx>= (len src) 2) (fx= (byte src 0) 35) (fx= (byte src 1) 33))
+    (let ((nl (bytes-find-byte src 0 10)))
+      (if (fx< nl 0) "" (sub src (fx+ nl 1) (len src))))
+    src))
+
+;; Convert dotted Alien module name (e.g. browser.web_paint_v11) to repo-relative lib/ path.
+(def- mod-to-lib-loop ((mod str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str (strbuf-push-str! sb ".aln"))
+    (let ((b (byte mod i)))
+      (mod-to-lib-loop mod (fx+ i 1) n (strbuf-push-byte! sb (if (fx= b 46) 47 b))))))
+
+;; Map a dotted module identifier to lib/<path>.aln.
+(def- mod-to-lib-path ((mod str)) -> str
+  (mod-to-lib-loop mod 0 (len mod) (strbuf-push-str! (strbuf-new (fx+ (len mod) 8)) "lib/")))
+
+;; Collect inline (module <name> ...) declarations and (import <mod> ...) targets in one file (including nested module bodies).
+(def- collect-file-mods-imports ((forms (list sx/SExpr)) (lmods (map str bool)) (imps (list str)))
+    -> (pair (map str bool) (list str))
+  (if (null forms) (cons lmods imps)
+    (let ((f (car forms))
+          (rest (cdr forms)))
+      (match f
+        ((sx/SList items)
+         (if (null items)
+           (collect-file-mods-imports rest lmods imps)
+           (match (car items)
+             ((sx/SSym head)
+              (let ((h (sx/ascii-lower head)))
+                (cond
+                  ((equal h "import")
+                   (if (null (cdr items))
+                     (collect-file-mods-imports rest lmods imps)
+                     (match (car (cdr items))
+                       ((sx/SSym mod) (collect-file-mods-imports rest lmods (cons mod imps)))
+                       (_ (collect-file-mods-imports rest lmods imps)))))
+                  ((equal h "module")
+                   (if (null (cdr items))
+                     (collect-file-mods-imports rest lmods imps)
+                     (let* ((lmods1 (match (car (cdr items))
+                                      ((sx/SSym mod) (put lmods (sx/ascii-lower mod) t))
+                                      (_ lmods)))
+                            (inner (collect-file-mods-imports (cdr (cdr items)) lmods1 imps)))
+                       (collect-file-mods-imports rest (car inner) (cdr inner)))))
+                  (t (collect-file-mods-imports rest lmods imps)))))
+             (_ (collect-file-mods-imports rest lmods imps)))))
+        (_ (collect-file-mods-imports rest lmods imps))))))
+
+;; Resolve external (import <mod> ...) names to lib/<path>.aln while skipping same-file inline modules.
+(def- resolve-ext-imports ((imps (list str)) (lmods (map str bool)) (acc (list str))) -> (list str)
+  (if (null imps) acc
+    (let ((mod (car imps)))
+      (if (has lmods (sx/ascii-lower mod))
+        (resolve-ext-imports (cdr imps) lmods acc)
+        (resolve-ext-imports (cdr imps) lmods (cons (mod-to-lib-path mod) acc))))))
+
+;; Collect external lib/<path>.aln import targets from parsed One-Reader S-expression forms, ignoring same-file inline modules.
+(def- extract-imports-forms ((forms (list sx/SExpr))) -> (list str)
+  (let ((mi (collect-file-mods-imports forms (map) nil)))
+    (resolve-ext-imports (cdr mi) (car mi) nil)))
+
+;; Push newly discovered unvisited lib/*.aln paths onto the DFS stack and visited map.
+(def- push-unseen ((deps (list str)) (stack (list str)) (seen (map str bool)) (acc (list str)))
+    -> (pair (list str) (pair (map str bool) (list str)))
+  (if (null deps) (cons stack (cons seen acc))
+    (let ((p (car deps)))
+      (if (has seen p)
+        (push-unseen (cdr deps) stack seen acc)
+        (push-unseen (cdr deps) (cons p stack) (put seen p t) (cons p acc))))))
+
+;; Recursively discover all transitive local lib/**/*.aln imports via One-Reader S-expr parsing (fail-closed).
+(def- discover-lib-dfs ((root str) (stack (list str)) (seen (map str bool)) (acc (list str)))
+    -> (list str) (!fs-ro !try)
+  (if (null stack) (s/sort-strings acc)
+    (let* ((rel (car stack))
+           (src (strip-shebang (read-req-file root rel))))
+      (match (sx/parse-source-forms src)
+        ((res/Err e) (error (cat "render_showcase_gif: parse-source-forms failed on " rel ": " e)))
+        ((res/Ok forms)
+         (let* ((deps (extract-imports-forms forms))
+                (st (push-unseen deps (cdr stack) seen acc)))
+           (discover-lib-dfs root (car st) (car (cdr st)) (cdr (cdr st)))))))))
+
+;; Prefix each filename in names with dir + "/" for building the C11 compile command from the single manifest.
+(def- prefix-dir-paths ((dir str) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names) (reverse acc)
+    (prefix-dir-paths dir (cdr names) (cons (cat dir "/" (car names)) acc))))
+
+;; Concatenate a list of required files under dir deterministically with name + NUL framing for hashing.
+(def- join-dir-files ((dir str) (names (list str)) (sb !strbuf)) -> str (!fs-ro !try)
+  (if (null names) (strbuf-to-str sb)
+    (let* ((nm (car names))
+           (src (read-req-file dir nm))
+           ((s1 !strbuf) (strbuf-push-str! sb nm))
+           ((s2 !strbuf) (strbuf-push-byte! s1 0))
+           ((s3 !strbuf) (strbuf-push-str! s2 src))
+           ((s4 !strbuf) (strbuf-push-byte! s3 0)))
+      (join-dir-files dir (cdr names) s4))))
+
+;; Compute deterministic freshness signature pinned to app.aln, all 8 tk_*.aln fragments, renderer, all 3 fonts, all transitive lib/**/*.aln imports, and all 24 ext/touch/core/*.{c,h}.
+(def- expected-sig ((root str)) -> str (!fs-ro !try)
+  (let* ((app-bytes (read-req-file root "examples/touch_kit_showcase/app.aln"))
+         (frags (load-mob-frags root (mob-frag-names) nil))
+         (mob-bytes (join-frag-srcs frags (strbuf-new 65536)))
+         (ren-rel "examples/touch_kit_showcase/render_showcase_gif.aln")
+         (ren-bytes (read-req-file root ren-rel))
+         (fnt-bytes (join-dir-files root (font-input-files) (strbuf-new 262144)))
+         (lib-paths (discover-lib-dfs root (list ren-rel) (map) nil))
+         (_lp (need (fx>= (len lib-paths) 10) "transitive lib import discovery returned too few files"))
+         (lib-bytes (join-dir-files root lib-paths (strbuf-new 1048576)))
+         (core-all (append (core-c-sources) (core-extra-files)))
+         (core-bytes (join-dir-files (cat root "/ext/touch/core") core-all (strbuf-new 524288)))
+         (ah12 (sub (s/bytes-to-hex (sha256 app-bytes)) 0 12))
+         (mh12 (sub (s/bytes-to-hex (sha256 mob-bytes)) 0 12))
+         (rh12 (sub (s/bytes-to-hex (sha256 ren-bytes)) 0 12))
+         (fh12 (sub (s/bytes-to-hex (sha256 fnt-bytes)) 0 12))
+         (lh12 (sub (s/bytes-to-hex (sha256 lib-bytes)) 0 12))
+         (ch12 (sub (s/bytes-to-hex (sha256 core-bytes)) 0 12)))
+    (cat "TOUCHKIT_SIG:app=" ah12 ";mob=" mh12 ";ren=" rh12 ";fnt=" fh12 ";lib=" lh12 ";core=" ch12
+         ";w=" (str (gif-w)) ";h=" (str (gif-h)) ";frames=" (str (gif-frame-count)))))
+
+;; Skip a chain of GIF sub-blocks starting at pos, returning the byte index after the 0x00 terminator.
+(def- skip-sub-blocks ((b str) (pos i64) (n i64)) -> i64
+  (if (fx>= pos n) -1
+    (let ((sz (byte b pos)))
+      (cond
+        ((fx= sz 0) (fx+ pos 1))
+        ((fx> (fx+ (fx+ pos 1) sz) n) -1)
+        (t (skip-sub-blocks b (fx+ (fx+ pos 1) sz) n))))))
+
+;; True when b[pos..] holds an exact 19-byte NETSCAPE2.0 infinite-loop (count=0) Application Extension.
+(def- netscape-loop-at? ((b str) (pos i64) (n i64)) -> bool
+  (and (fx<= (fx+ pos 19) n)
+       (fx= (byte b pos) 33) (fx= (byte b (fx+ pos 1)) 255) (fx= (byte b (fx+ pos 2)) 11)
+       (string-eq-at b (fx+ pos 3) "NETSCAPE2.0")
+       (fx= (byte b (fx+ pos 14)) 3) (fx= (byte b (fx+ pos 15)) 1)
+       (fx= (byte b (fx+ pos 16)) 0) (fx= (byte b (fx+ pos 17)) 0) (fx= (byte b (fx+ pos 18)) 0)))
+
+;; Walk GIF89a block stream enforcing per-frame GCE, descriptor bounds, NETSCAPE2.0 loop, and EOF 0x3B.
+(def- scan-gif-blocks ((b str) (pos i64) (n i64) (w i64) (h i64)
+                       (acc i64) (inf bool) (gce bool)) -> (pair i64 bool)
+  (if (fx>= pos n) (cons -1 nil)
+    (let ((tag (byte b pos)))
+      (cond
+        ((fx= tag 59) (if (fx= pos (fx- n 1)) (cons acc inf) (cons -1 nil)))
+        ((fx= tag 33)
+         (if (fx>= (fx+ pos 2) n) (cons -1 nil)
+           (let* ((ext (byte b (fx+ pos 1)))
+                  (nxt (skip-sub-blocks b (fx+ pos 2) n))
+                  (inf1 (or inf (netscape-loop-at? b pos n)))
+                  (gce1 (cond
+                          ((fx= ext 249)
+                           (and (fx<= (fx+ pos 8) n) (fx= (byte b (fx+ pos 2)) 4)
+                                (let ((d (u16le b (fx+ pos 4)))) (and (fx>= d 10) (fx<= d 300)))))
+                          ((fx= ext 1) nil)
+                          (t gce))))
+             (if (fx< nxt 0) (cons -1 nil) (scan-gif-blocks b nxt n w h acc inf1 gce1)))))
+        ((fx= tag 44)
+         (if (or (not gce) (fx> (fx+ pos 10) n)) (cons -1 nil)
+           (let* ((ix (u16le b (fx+ pos 1))) (iy (u16le b (fx+ pos 3)))
+                  (iw (u16le b (fx+ pos 5))) (ih (u16le b (fx+ pos 7)))
+                  (pf (byte b (fx+ pos 9)))
+                  (lct (if (fx= (fxand pf 128) 128) (fx* 3 (fxshl 1 (fx+ (fxand pf 7) 1))) 0))
+                  (lzw (fx+ (fx+ pos 10) lct)))
+             (if (or (fx<= iw 0) (fx<= ih 0) (fx> (fx+ ix iw) w) (fx> (fx+ iy ih) h)
+                     (fx>= (fx+ lzw 1) n))
+               (cons -1 nil)
+               (let ((nxt (skip-sub-blocks b (fx+ lzw 1) n)))
+                 (if (fx< nxt 0) (cons -1 nil) (scan-gif-blocks b nxt n w h (fx+ acc 1) inf nil)))))))
+        (t (cons -1 nil))))))
+
+;; Verify every LZW-decoded frame has exact 640x480 dimensions and valid delay.
+(def- check-decoded-frames ((fs (list gdec/GifFrame))) -> bool
+  (if (null fs) t
+    (let* ((f (car fs)) (im (gdec/gifframe-image f)) (d (gdec/gifframe-delay f)))
+      (and (fx= (img/image-width im) (gif-w)) (fx= (img/image-height im) (gif-h))
+           (fx>= d 10) (fx<= d 300) (check-decoded-frames (cdr fs))))))
+
+;; Fail-closed --check gate: magic, dims, frame count, size cap, freshness sig, and full LZW decode.
+(def- check-gif-file ((root str) (path str)) -> i64 (!io !fs-ro !try)
+  (let* ((_ex (need (sh/file-p path) (cat "missing GIF: " path)))
+         (raw (read-file path))
+         (n (len raw))
+         (sig (expected-sig root)))
+    (need (fx>= n 64) (cat "file too small: " path))
+    (need (equal (sub raw 0 6) "GIF89a") "missing GIF89a header")
+    (need (fx= (byte raw (fx- n 1)) 59) "missing 0x3B GIF trailer")
+    (let* ((w (u16le raw 6)) (h (u16le raw 8)) (pf (byte raw 10))
+           (gct (if (fx= (fxand pf 128) 128) (fx* 3 (fxshl 1 (fx+ (fxand pf 7) 1))) 0))
+           (scan (scan-gif-blocks raw (fx+ 13 gct) n w h 0 nil nil))
+           (frames (car scan)) (inf-loop (cdr scan)))
+      (need (and (fx= w (gif-w)) (fx= h (gif-h))) (cat "expected 640x480, got " (str w) "x" (str h)))
+      (need (fx= frames (gif-frame-count)) (cat "expected 12 frames, got " (str frames)))
+      (need inf-loop "missing NETSCAPE2.0 infinite-loop extension")
+      (need (fx<= n (gif-max-bytes)) (cat "GIF exceeds 500 KiB cap: " (str n)))
+      (need (s/contains raw sig) (cat "stale or missing freshness signature: expected " sig))
+      (match (gdec/gif-decode-frames raw)
+        ((res/Err e) (need nil (cat "full LZW GIF decode failed: " e)))
+        ((res/Ok anim)
+         (let ((dfs (gdec/gifanimation-frames anim)))
+           (need (fx= (len dfs) frames) "decoded frame count mismatch")
+           (need (fx= (gdec/gifanimation-loop-count anim) 0) "decoded loop-count != 0")
+           (need (check-decoded-frames dfs) "decoded frame dimensions or delay out of bounds"))))
+      (print (cat "[PASS] render_showcase_gif --check: " path " (" (str w) "x" (str h)
+                  ", " (str frames) " frames, " (str n) " B, sig=" sig ", full LZW decoded)"))
+      0)))
+
+;; Inject a standard GIF89a Comment Extension (0x21 0xFE) carrying sig immediately before EOF 0x3B.
+(def- inject-gif-comment ((raw str) (sig str)) -> str
+  (let* ((n (len raw))
+         (slen (len sig)))
+    (need (and (fx> n 16) (fx= (byte raw (fx- n 1)) 59) (fx> slen 0) (fx<= slen 255))
+          "invalid GIF bytes or comment length for signature injection")
+    (cat (sub raw 0 (fx- n 1))
+         (bytes-byte 33) (bytes-byte 254) (bytes-byte slen) sig (bytes-byte 0)
+         (bytes-byte 59))))
+
+;; ---------------------------------------------------------------------------
+;; Live C11 ext/touch/core driver: executes real showcase.ambc + AMDP v1 delta
+;; and dumps exact committed AmTreeHdr / AmTNode / AmTPresent layout trees.
+;; ---------------------------------------------------------------------------
+
+;; C11 live runner Part 1: includes, helpers, realistic text measurer, and turn stepper.
+(def- c11-runner-part1 () -> str
+  (cat "#define _POSIX_C_SOURCE 200809L\n"
+       "#include \"am_runtime.h\"\n"
+       "#include <stdio.h>\n"
+       "#include <stdlib.h>\n"
+       "#include <string.h>\n"
+       "#include <time.h>\n\n"
+       "static void need(int ok, const char *m) { if (!ok) { fprintf(stderr, \"LIVE RUN FAIL: %s\\n\", m); exit(1); } }\n"
+       "static uint8_t *slurp(const char *p, size_t *out_n) {\n"
+       "  FILE *f = fopen(p, \"rb\"); need(f != NULL, p);\n"
+       "  fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);\n"
+       "  uint8_t *b = (uint8_t *)malloc((size_t)sz); need(b != NULL, \"oom\");\n"
+       "  need(fread(b, 1, (size_t)sz, f) == (size_t)sz, \"fread\"); fclose(f); *out_n = (size_t)sz; return b;\n"
+       "}\n"
+       "static void answer_measures(AmApp *app, AmPatchEnvelope *pe, AmMeasureEnvelope *me, int *rc) {\n"
+       "  while (*rc == AM_STATUS_MEASURE_PENDING) {\n"
+       "    uint32_t cnt = 0; memcpy(&cnt, me->ammq_bytes + 20, 4);\n"
+       "    uint8_t ammr[16384];\n"
+       "    int mh = am_ammr_write_header(ammr, sizeof(ammr), (uint16_t)me->round, me->pending_token, me->measure_env_gen, cnt);\n"
+       "    size_t pos = AM_AMMQ_HDR_SIZE, out = (size_t)mh;\n"
+       "    for (uint32_t i = 0; i < cnt; ++i) {\n"
+       "      uint32_t rid = 0; int32_t fsz = 256, maxw = 6144; uint16_t tl = 0;\n"
+       "      memcpy(&rid, me->ammq_bytes + pos, 4);\n"
+       "      memcpy(&fsz, me->ammq_bytes + pos + 8, 4);\n"
+       "      memcpy(&maxw, me->ammq_bytes + pos + 12, 4);\n"
+       "      memcpy(&tl, me->ammq_bytes + pos + 18, 2);\n"
+       "      pos += 20U + tl;\n"
+       "      if (fsz <= 0) fsz = 224;\n"
+       "      int64_t cw = (int64_t)fsz * 58 / 100;\n"
+       "      int64_t raw_w = (int64_t)tl * cw + 64;\n"
+       "      int32_t w = (maxw > 0 && raw_w > maxw) ? maxw : (int32_t)raw_w;\n"
+       "      int32_t lines = (maxw > 0 && raw_w > maxw && w > 0) ? (int32_t)((raw_w + maxw - 1) / maxw) : 1;\n"
+       "      if (lines > 3) lines = 3;\n"
+       "      int32_t ht = lines * (fsz * 130 / 100);\n"
+       "      memcpy(ammr + out, &rid, 4); memcpy(ammr + out + 4, &w, 4); memcpy(ammr + out + 8, &ht, 4); out += 12;\n"
+       "    }\n"
+       "    uint64_t tok = me->pending_token; memset(pe, 0, sizeof(*pe)); memset(me, 0, sizeof(*me));\n"
+       "    *rc = am_app_provide_measures(app, tok, ammr, out, pe, me);\n"
+       "  }\n"
+       "}\n"
+       "static void step_ev(AmApp *app, const AmEvRec *rec) {\n"
+       "  uint32_t ve = am_app_committed_view_epoch(app), fs = am_app_committed_frame_seq(app);\n"
+       "  uint8_t amev[512]; int h = am_amev_write_header(amev, sizeof(amev), 0, ve, fs, 1U);\n"
+       "  int r = am_amev_write_record(amev + h, sizeof(amev) - (size_t)h, rec);\n"
+       "  AmPatchEnvelope pe; AmMeasureEnvelope me; memset(&pe, 0, sizeof(pe)); memset(&me, 0, sizeof(me));\n"
+       "  int rc = am_app_step(app, amev, (size_t)(h + r), &pe, &me);\n"
+       "  answer_measures(app, &pe, &me, &rc);\n"
+       "  if (rc != AM_STATUS_PATCH_PENDING) { fprintf(stderr, \"step_ev failed rc=%d kind=%u hid=%u\\n\", rc, rec->kind, rec->handler_id); exit(1); }\n"
+       "  need(am_app_commit(app, pe.pending_token) >= 0, \"commit\");\n"
+       "  const uint8_t *ef = NULL; uint32_t efl = 0;\n"
+       "  if (am_app_read_effects(app, &ef, &efl) == AM_OK && efl > AM_AMEF_HDR_SIZE) {\n"
+       "    am_app_ack_effects(app);\n"
+       "  }\n"
+       "}\n"))
+
+;; C11 live runner Part 2: binding lookup and recursive committed AmTNode layout tree dumper.
+(def- c11-runner-part2 () -> str
+  (cat "static uint32_t find_bind(AmApp *app, uint8_t kind, uint32_t hid) {\n"
+       "  uint8_t *tb = app->tree_buf[app->tree_active];\n"
+       "  AmTreeHdr *th = am_tree_hdr(tb); AmTNode *ns = am_tree_nodes(tb);\n"
+       "  for (int i = (int)th->node_count - 1; i >= 0; --i) {\n"
+       "    AmTBind *bs = am_tree_binds(tb, &ns[i]);\n"
+       "    for (uint16_t j = 0; j < ns[i].bind_count; ++j) {\n"
+       "      if (bs[j].ev_kind == kind && bs[j].handler_id == hid) return ns[i].node_id;\n"
+       "    }\n"
+       "  }\n"
+       "  return 0;\n"
+       "}\n"
+       "static void tap_hid(AmApp *app, uint32_t hid) {\n"
+       "  uint32_t nid = find_bind(app, AM_EV_TAP, hid);\n"
+       "  if (!nid) { fprintf(stderr, \"missing tap bind hid=%u\\n\", hid); exit(1); }\n"
+       "  uint32_t ve = am_app_committed_view_epoch(app);\n"
+       "  AmEvRec r; memset(&r, 0, sizeof(r)); r.kind = AM_EV_TAP; r.target_node_id = nid; r.handler_id = hid; r.arg3 = (int32_t)ve; r.arg3_u = ve;\n"
+       "  step_ev(app, &r);\n"
+       "}\n"
+       "static void toggle_hid(AmApp *app, uint32_t hid, int32_t val) {\n"
+       "  uint32_t nid = find_bind(app, AM_EV_TOGGLE, hid);\n"
+       "  if (!nid) { fprintf(stderr, \"missing toggle bind hid=%u\\n\", hid); exit(1); }\n"
+       "  uint32_t ve = am_app_committed_view_epoch(app);\n"
+       "  AmEvRec r; memset(&r, 0, sizeof(r)); r.kind = AM_EV_TOGGLE; r.target_node_id = nid; r.handler_id = hid; r.arg1 = val; r.arg1_u = (uint32_t)val; r.arg3 = (int32_t)ve; r.arg3_u = ve;\n"
+       "  step_ev(app, &r);\n"
+       "}\n"
+       "static void pinch_hid(AmApp *app, uint32_t hid, int64_t scale_q8) {\n"
+       "  uint32_t nid = find_bind(app, AM_EV_PINCH, hid);\n"
+       "  if (!nid) { fprintf(stderr, \"missing pinch bind hid=%u\\n\", hid); exit(1); }\n"
+       "  uint32_t ve = am_app_committed_view_epoch(app);\n"
+       "  AmEvRec r; memset(&r, 0, sizeof(r)); r.kind = AM_EV_PINCH; r.target_node_id = nid; r.handler_id = hid; r.arg0 = scale_q8; r.arg3 = (int32_t)ve; r.arg3_u = ve;\n"
+       "  step_ev(app, &r);\n"
+       "}\n"
+       "static void print_san(FILE *f, const uint8_t *s, uint32_t n) {\n"
+       "  for (uint32_t i = 0; i < n; ++i) { unsigned char c = s[i]; fputc((c < 32 || c > 126) ? ' ' : (int)c, f); }\n"
+       "}\n"
+       "static int imax_i(int a, int b) { return a > b ? a : b; }\n"
+       "static int imin_i(int a, int b) { return a < b ? a : b; }\n"
+       "static void dump_subtree(FILE *f, uint8_t *tb, uint32_t idx, int layer, int px, int py, int cx0, int cy0, int cx1, int cy1) {\n"
+       "  AmTNode *ns = am_tree_nodes(tb); AmTNode *n = &ns[idx];\n"
+       "  int ax = px + (n->x >> 4), ay = py + (n->y >> 4), aw = n->w >> 4, ah = n->h >> 4;\n"
+       "  uint32_t bg = 0, fg = 0, bdr = 0; int fsz = 13, fwt = 400, rad = 0, bw = 0, chk = -1, scq8 = 256;\n"
+       "  const uint8_t *txt = NULL, *ph = NULL, *role = NULL, *asset = NULL, *uri = NULL;\n"
+       "  uint32_t txtl = 0, phl = 0, rolel = 0, assetl = 0, uril = 0;\n"
+       "  AmTProp *ps = am_tree_props(tb, n);\n"
+       "  for (uint16_t i = 0; i < n->prop_count; ++i) {\n"
+       "    if (!ps[i].is_str) {\n"
+       "      switch (ps[i].prop_id) {\n"
+       "        case AM_PROP_BG_RGBA: bg = (uint32_t)ps[i].i32; break;\n"
+       "        case AM_PROP_FG_RGBA: fg = (uint32_t)ps[i].i32; break;\n"
+       "        case AM_PROP_FONT_SIZE_Q4: fsz = ps[i].i32 >> 4; break;\n"
+       "        case AM_PROP_FONT_WEIGHT: fwt = ps[i].i32; break;\n"
+       "        case AM_PROP_RADIUS_Q4: rad = ps[i].i32 >> 4; break;\n"
+       "        case AM_PROP_BORDER_W_Q4: bw = (ps[i].i32 + 15) >> 4; break;\n"
+       "        case AM_PROP_BORDER_RGBA: bdr = (uint32_t)ps[i].i32; break;\n"
+       "        case AM_PROP_CHECKED: chk = ps[i].i32; break;\n"
+       "        case AM_PROP_SCALE_Q8: scq8 = ps[i].i32; break;\n"
+       "        default: break;\n"
+       "      }\n"
+       "    } else {\n"
+       "      const uint8_t *sp = tb + ps[i].str_off; uint32_t sl = ps[i].str_len;\n"
+       "      switch (ps[i].prop_id) {\n"
+       "        case AM_PROP_TEXT: txt = sp; txtl = sl; break;\n"
+       "        case AM_PROP_PLACEHOLDER: ph = sp; phl = sl; break;\n"
+       "        case AM_PROP_A11Y_ROLE: role = sp; rolel = sl; break;\n"
+       "        case AM_PROP_ASSET_ID: asset = sp; assetl = sl; break;\n"
+       "        case AM_PROP_IMAGE_URI: uri = sp; uril = sl; break;\n"
+       "        default: break;\n"
+       "      }\n"
+       "    }\n"
+       "  }\n"
+       "  if (txtl == 0 && phl > 0) { txt = ph; txtl = phl; }\n"
+       "  fprintf(f, \"N\\t%d\\t%u\\t%d\\t%d\\t%d\\t%d\\t%d\\t%d\\t%d\\t%d\\t%u\\t%u\\t%d\\t%d\\t%d\\t%d\\t%u\\t%d\\t%d\\t\", layer, (unsigned)n->kind, ax, ay, aw, ah, cx0, cy0, cx1, cy1, bg, fg, fsz, fwt, rad, bw, bdr, chk, scq8);\n"
+       "  print_san(f, role, rolel); fputc('\\t', f); print_san(f, asset, assetl); fputc('\\t', f);\n"
+       "  print_san(f, uri, uril); fputc('\\t', f); print_san(f, txt, txtl); fputc('\\n', f);\n"
+       "  int ncx0 = cx0, ncy0 = cy0, ncx1 = cx1, ncy1 = cy1, cy_off = ay;\n"
+       "  if (n->kind == AM_VIEW_SCROLL_VIEW || n->kind == AM_VIEW_LAZY_LIST) {\n"
+       "    ncx0 = imax_i(cx0, ax); ncy0 = imax_i(cy0, ay); ncx1 = imin_i(cx1, ax + aw); ncy1 = imin_i(cy1, ay + ah);\n"
+       "    cy_off = ay - (int)(n->eff_scroll >> 4);\n"
+       "  }\n"
+       "  for (uint32_t i = 0; i < n->child_count; ++i) {\n"
+       "    dump_subtree(f, tb, n->first_child + i, layer, ax, cy_off, ncx0, ncy0, ncx1, ncy1);\n"
+       "  }\n"
+       "}\n"))
+
+;; C11 live runner Part 3: frame dumper, assertions, and 12-turn real showcase execution + AMDP v1 live reload.
+(def- c11-runner-part3 () -> str
+  (cat "static int tree_has_text(AmApp *app, const char *needle) {\n"
+       "  uint8_t *tb = app->tree_buf[app->tree_active]; AmTreeHdr *th = am_tree_hdr(tb); AmTNode *ns = am_tree_nodes(tb);\n"
+       "  size_t nl = strlen(needle);\n"
+       "  for (uint32_t i = 0; i < th->node_count; ++i) {\n"
+       "    AmTProp *ps = am_tree_props(tb, &ns[i]);\n"
+       "    for (uint16_t j = 0; j < ns[i].prop_count; ++j) {\n"
+       "      if (ps[j].is_str && ps[j].prop_id == AM_PROP_TEXT && ps[j].str_len == nl && memcmp(tb + ps[j].str_off, needle, nl) == 0) return 1;\n"
+       "    }\n"
+       "  }\n"
+       "  return 0;\n"
+       "}\n"
+       "static void dump_frame(FILE *f, AmApp *app, int fidx, const char *label, size_t amdp_len, long apply_us) {\n"
+       "  uint8_t *tb = app->tree_buf[app->tree_active]; AmTreeHdr *th = am_tree_hdr(tb);\n"
+       "  fprintf(f, \"F\\t%d\\t%s\\t%u\\t%u\\t%u\\t%u\\t%u\\t%zu\\t%ld\\n\", fidx, label, am_app_committed_code_epoch(app),\n"
+       "          am_app_committed_view_epoch(app), am_app_committed_frame_seq(app), th->node_count, th->present_count, amdp_len, apply_us);\n"
+       "  if (th->main_root > 0) dump_subtree(f, tb, th->main_root - 1, 0, 0, 0, 0, 0, 384, 464);\n"
+       "  if (th->present_count > 0 && th->present_off > 0) {\n"
+       "    AmTPresent *prs = (AmTPresent *)(void *)(tb + th->present_off);\n"
+       "    for (uint32_t i = 0; i < th->present_count; ++i) {\n"
+       "      fprintf(f, \"S\\t%u\\t%u\\n\", (unsigned)prs[i].pres_kind, prs[i].screen_id);\n"
+       "      int oy = (prs[i].pres_kind == 2) ? 140 : (prs[i].pres_kind == 3 ? 130 : 0);\n"
+       "      int ox = (prs[i].pres_kind == 3) ? 24 : 0;\n"
+       "      if (prs[i].root > 0) dump_subtree(f, tb, prs[i].root - 1, (int)prs[i].pres_kind, ox, oy, 0, 0, 384, 464);\n"
+       "    }\n"
+       "  }\n"
+       "  fprintf(f, \"E\\n\");\n"
+       "}\n"
+       "int main(int argc, char **argv) {\n"
+       "  need(argc == 4, \"usage: runner ambc amdp out.txt\");\n"
+       "  size_t bcn = 0, dn = 0; uint8_t *bc = slurp(argv[1], &bcn); uint8_t *amdp = slurp(argv[2], &dn);\n"
+       "  FILE *out = fopen(argv[3], \"wb\"); need(out != NULL, \"fopen out\");\n"
+       "  AmApp *app = am_app_create_with_config_profile(AM_PROFILE_UI_V1, AM_CAP_NATIVE | AM_CAP_HAPTIC | AM_CAP_TIMER, &AM_SLAB_FEED);\n"
+       "  need(app != NULL && am_app_load_bytecode(app, bc, bcn) == AM_OK, \"load showcase ambc\");\n"
+       "  AmEvRec vp; memset(&vp, 0, sizeof(vp)); vp.kind = AM_EV_VIEWPORT; vp.arg0 = 16; vp.arg1 = 384*16; vp.arg2 = 464*16; vp.arg1_u = 384U*16U; vp.aux_seq = 1;\n"
+       "  step_ev(app, &vp);\n"
+       "  need(tree_has_text(app, \"TouchKit\") && tree_has_text(app, \"1000 Cards\"), \"init frame text\");\n"
+       "  dump_frame(out, app, 0, \"Init: Feed (Light)\", dn, 0);\n"
+       "  tap_hid(app, 15); need(tree_has_text(app, \"1040 Cards\"), \"load +40\");\n"
+       "  dump_frame(out, app, 1, \"AM_EV_TAP: Load +40\", dn, 0);\n"
+       "  tap_hid(app, 1); need(tree_has_text(app, \"Dark\"), \"dark theme\");\n"
+       "  dump_frame(out, app, 2, \"AM_EV_TAP: Dark Theme\", dn, 0);\n"
+       "  tap_hid(app, 10000); need(tree_has_text(app, \"Zoom 256/256\"), \"detail push\");\n"
+       "  dump_frame(out, app, 3, \"PresentStack: NAV Detail\", dn, 0);\n"
+       "  pinch_hid(app, 98, 640); need(tree_has_text(app, \"Zoom 640/256\"), \"pinch zoom 2.5x\");\n"
+       "  dump_frame(out, app, 4, \"AM_EV_PINCH: 2.5x Zoom\", dn, 0);\n"
+       "  tap_hid(app, 50001); tap_hid(app, 11); need(tree_has_text(app, \"Buttons & Badges\"), \"gallery tab\");\n"
+       "  dump_frame(out, app, 5, \"Tab 2: Widget Gallery\", dn, 0);\n"
+       "  toggle_hid(app, 91, 1); tap_hid(app, 21); tap_hid(app, 25); tap_hid(app, 36);\n"
+       "  need(tree_has_text(app, \"Saved toast\") && tree_has_text(app, \"Val=56 caps=0\"), \"toggle+chip+slider+toast\");\n"
+       "  dump_frame(out, app, 6, \"Toggle ON + Slider + Toast\", dn, 0);\n"
+       "  tap_hid(app, 31); need(tree_has_text(app, \"Sheet Detent 1\"), \"sheet push\");\n"
+       "  dump_frame(out, app, 7, \"PresentStack: Sheet M\", dn, 0);\n"
+       "  tap_hid(app, 34); need(tree_has_text(app, \"SHEET -> ALERT\"), \"sheet->alert replace\");\n"
+       "  dump_frame(out, app, 8, \"Replace: Sheet -> Alert\", dn, 0);\n"
+       "  tap_hid(app, 35); tap_hid(app, 37); tap_hid(app, 12); tap_hid(app, 64); tap_hid(app, 71);\n"
+       "  need(tree_has_text(app, \"MATCH @nova\"), \"services + deep link\");\n"
+       "  dump_frame(out, app, 9, \"Tab 3: Services + 27 Icons\", dn, 0);\n"
+       "  tap_hid(app, 10); tap_hid(app, 1); need(tree_has_text(app, \"HC Light\"), \"hc light\");\n"
+       "  dump_frame(out, app, 10, \"Theme: High-Contrast Light\", dn, 0);\n"
+       "  tap_hid(app, 1); need(tree_has_text(app, \"HC Dark\"), \"hc dark\");\n"
+       "  uint8_t *bc2 = (uint8_t *)malloc(bcn + dn + 4096U); need(bc2 != NULL, \"oom bc2\");\n"
+       "  size_t bc2n = 0;\n"
+       "  struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);\n"
+       "  need(am_bc_apply_delta(bc, bcn, amdp, dn, bc2, bcn + dn + 4096U, &bc2n) == AM_OK, \"am_bc_apply_delta\");\n"
+       "  AmPatchEnvelope rpe; AmMeasureEnvelope rme; AmLiveReloadReport rep;\n"
+       "  memset(&rpe, 0, sizeof(rpe)); memset(&rme, 0, sizeof(rme)); memset(&rep, 0, sizeof(rep));\n"
+       "  int rrc = am_app_hot_reload_live(app, bc2, bc2n, NULL, 0, AM_RELOAD_FLAG_DIFF | AM_RELOAD_FLAG_AUTO_MIGRATE, &rpe, &rme, &rep);\n"
+       "  answer_measures(app, &rpe, &rme, &rrc);\n"
+       "  need(rrc == AM_STATUS_PATCH_PENDING && am_app_commit(app, rpe.pending_token) >= 0, \"live reload commit\");\n"
+       "  clock_gettime(CLOCK_MONOTONIC, &t1);\n"
+       "  long us = (long)((t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_nsec - t0.tv_nsec) / 1000L);\n"
+       "  need(am_app_committed_code_epoch(app) == 2U, \"code_epoch == 2\");\n"
+       "  need(tree_has_text(app, \"TouchKit Live\") && tree_has_text(app, \"1040 Cards\"), \"live reload preserved state\");\n"
+       "  dump_frame(out, app, 11, \"AMDP v1 Live Reload (ep=2)\", dn, us);\n"
+       "  fclose(out); am_app_destroy(app); free(bc); free(amdp); free(bc2); return 0;\n"
+       "}\n"))
+
+;; ---------------------------------------------------------------------------
+;; Pure-Alien LayoutBox tree parser & 640x480 RGBA rasterizer (zero mockups!)
+;; ---------------------------------------------------------------------------
+
+;; Parsed committed layout node directly from AmTreeHdr/AmTNode.
+(struct LNode
+  (layer i64) (kind i64) (x i64) (y i64) (w i64) (h i64)
+  (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64)
+  (bg i64) (fg i64) (fsz i64) (fwt i64) (rad i64) (bw i64) (bdr i64)
+  (chk i64) (scq8 i64) (role str) (asset str) (uri str) (text str))
+
+;; One rendered frame record holding real AmApp telemetry and laid-out node list.
+(struct LFrame
+  (idx i64) (label str) (code-ep i64) (view-ep i64) (fseq i64)
+  (node-cnt i64) (pres-cnt i64) (amdp-bytes i64) (apply-us i64)
+  (items (list (pair i64 LNode))))
+
+;; Parse an ASCII integer string safely (returns 0 on empty/invalid).
+(def- parse-i64 ((s0 str)) -> i64
+  (let ((n (len s0)))
+    (if (fx= n 0)
+      0
+      (let* ((neg (fx= (byte s0 0) 45))
+             (st (if neg 1 0))
+             (v (parse-i64-loop s0 st n 0)))
+        (if neg (fx- 0 v) v)))))
+
+;; Accumulate decimal digits of s[i..n).
+(def- parse-i64-loop ((s0 str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((b (byte s0 i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (parse-i64-loop s0 (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+        acc))))
+
+;; Split string s on single-byte delimiter ch into a list of substrings.
+(def- split-byte ((s0 str) (ch i64) (i i64) (st i64) (n i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse (cons (sub s0 st n) acc)))
+    ((fx= (byte s0 i) ch) (split-byte s0 ch (fx+ i 1) (fx+ i 1) n (cons (sub s0 st i) acc)))
+    (t (split-byte s0 ch (fx+ i 1) st n acc))))
+
+;; Convert one pipe-delimited N|... line into an LNode record.
+(def- parse-node-line ((fs (list str))) -> LNode
+  (let ((v (apply vec fs)))
+    (make-lnode
+      (parse-i64 (at v 1)) (parse-i64 (at v 2)) (parse-i64 (at v 3)) (parse-i64 (at v 4))
+      (parse-i64 (at v 5)) (parse-i64 (at v 6)) (parse-i64 (at v 7)) (parse-i64 (at v 8))
+      (parse-i64 (at v 9)) (parse-i64 (at v 10)) (parse-i64 (at v 11)) (parse-i64 (at v 12))
+      (parse-i64 (at v 13)) (parse-i64 (at v 14)) (parse-i64 (at v 15)) (parse-i64 (at v 16))
+      (parse-i64 (at v 17)) (parse-i64 (at v 18)) (parse-i64 (at v 19))
+      (at v 20) (at v 21) (at v 22) (if (fx> (len v) 23) (at v 23) ""))))
+
+;; Parse all frame blocks from the C11 runner's committed tree dump.
+(def- parse-frames-loop ((lines (list str)) (cur (? LFrame)) (items (list (pair i64 LNode))) (acc (list LFrame))) -> (list LFrame)
+  (if (null lines) (reverse acc)
+    (let* ((ln (car lines))
+           (rest (cdr lines)))
+      (cond
+        ((fx= (len ln) 0) (parse-frames-loop rest cur items acc))
+        ((fx= (byte ln 0) 70)
+         (let* ((v (apply vec (split-byte ln 9 0 0 (len ln) nil)))
+                (fr (make-lframe (parse-i64 (at v 1)) (at v 2) (parse-i64 (at v 3))
+                                 (parse-i64 (at v 4)) (parse-i64 (at v 5)) (parse-i64 (at v 6))
+                                 (parse-i64 (at v 7)) (parse-i64 (at v 8)) (parse-i64 (at v 9)) nil)))
+           (parse-frames-loop rest fr nil acc)))
+        ((fx= (byte ln 0) 83)
+         (let* ((v (apply vec (split-byte ln 9 0 0 (len ln) nil)))
+                (pk (parse-i64 (at v 1)))
+                (dummy (make-lnode pk 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 -1 256 "" "" "" "")))
+           (parse-frames-loop rest cur (cons (cons pk dummy) items) acc)))
+        ((fx= (byte ln 0) 78)
+         (let ((nd (parse-node-line (split-byte ln 9 0 0 (len ln) nil))))
+           (parse-frames-loop rest cur (cons (cons 0 nd) items) acc)))
+        ((fx= (byte ln 0) 69)
+         (if (null cur) (parse-frames-loop rest nil nil acc)
+           (let ((done (make-lframe (lframe-idx cur) (lframe-label cur) (lframe-code-ep cur)
+                                    (lframe-view-ep cur) (lframe-fseq cur) (lframe-node-cnt cur)
+                                    (lframe-pres-cnt cur) (lframe-amdp-bytes cur) (lframe-apply-us cur)
+                                    (reverse items))))
+             (parse-frames-loop rest nil nil (cons done acc)))))
+        (t (parse-frames-loop rest cur items acc))))))
+
+;; Load sans/bold/mono bundled TrueType fonts into wp/PaintFonts.
+(def- load-paint-fonts ((root str)) -> wp/PaintFonts (!fs-ro !try)
+  (let* ((fdir (cat root "/examples/alien_browser/web/fonts"))
+         (f0 (match (ttf/ttf-parse (read-file (cat fdir "/sans.ttf"))) ((res/Ok f) f) ((res/Err e) (error e))))
+         (f1 (match (ttf/ttf-parse (read-file (cat fdir "/bold.ttf"))) ((res/Ok f) f) ((res/Err e) (error e))))
+         (f2 (match (ttf/ttf-parse (read-file (cat fdir "/mono.ttf"))) ((res/Ok f) f) ((res/Err e) (error e)))))
+    (wp/make-paintfonts-adv f0 nil f1 nil f2 nil)))
+
+;; Pre-warm glyph atlases for every visible string in a frame plus inspector labels.
+(def- warm-frame-items ((pf wp/PaintFonts) (items (list (pair i64 LNode)))) -> wp/PaintFonts
+  (if (null items) pf
+    (let* ((pr (car items))
+           (nd (cdr pr))
+           (txt (lnode-text nd)))
+      (if (or (not (fx= (car pr) 0)) (fx= (len txt) 0))
+        (warm-frame-items pf (cdr items))
+        (let* ((px (let ((p (lnode-fsz nd))) (cond ((fx< p 10) 10) ((fx> p 24) 24) (t p))))
+               (slot (if (fx>= (lnode-fwt nd) 600) 1 0)))
+          (warm-frame-items (wp/warm-slot pf slot px txt) (cdr items)))))))
+
+;; Warm inspector strings in sans/bold/mono across sizes 11, 12, 13, 15.
+(def- warm-inspector ((pf wp/PaintFonts) (fr LFrame)) -> wp/PaintFonts
+  (let* ((s-all (cat "AlienTouch Kit LIVE RUNTIME Frame /12 0123456789 AM_PROFILE_UI_V1 AM_SLAB_FEED "
+                     "CodeViewEpochSeqNodesPresentStackAMDPv1deltaHostapplyusModeINC-MODE-FAST(1fn)B "
+                     (lframe-label fr)))
+         (p1 (wp/warm-slot pf 1 15 s-all))
+         (p2 (wp/warm-slot p1 1 12 s-all))
+         (p3 (wp/warm-slot p2 0 11 s-all))
+         (p4 (wp/warm-slot p3 2 11 s-all)))
+    (wp/warm-slot p4 1 11 "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-+*#")))
+
+;; Extract card index 0..5 from "bundle://card_<k>", or -1.
+(def- card-idx-of ((uri str)) -> i64
+  (if (and (fx>= (len uri) 15) (string-eq-at uri 0 "bundle://card_"))
+    (let ((d (fx- (byte uri 14) 48)))
+      (if (and (fx>= d 0) (fx<= d 5)) d -1))
+    -1))
+
+;; Return RGB start/end tuple (r0,g0,b0,r1,g1,b1) matching build_web.aln's card_0..card_5 PNGs.
+(def- card-rgb ((idx i64)) -> (vec i64)
+  (case idx
+    (0 (vec 15 118 110 56 189 248))
+    (1 (vec 30 64 175 129 140 248))
+    (2 (vec 124 45 18 251 146 60))
+    (3 (vec 6 95 70 52 211 153))
+    (4 (vec 131 24 67 244 114 182))
+    (t (vec 146 64 14 250 204 21))))
+
+;; Paint a crisp gradient thumbnail inside (x0,y0)-(x1,y1) clipped to clip, showing zoom ring if scq8 > 256.
+(def- paint-card-grad-row! ((buf !u8-vec) (w i64) (y i64) (x i64) (x0 i64) (x1 i64)
+                             (y0 i64) (bw i64) (bh i64) (pal (vec i64)) (scq8 i64)) -> !u8-vec
+  (if (fx>= x x1) buf
+    (let* ((tx (fx/ (fx* (fx- x x0) 255) (if (fx> bw 1) (fx- bw 1) 1)))
+           (ty (fx/ (fx* (fx- y y0) 255) (if (fx> bh 1) (fx- bh 1) 1)))
+           (t0 (let ((raw (fx/ (fx+ tx ty) 2)))
+                 (if (fx> scq8 256) (fxand (fx* raw 2) 255) raw)))
+           (r0 (at pal 0)) (g0 (at pal 1)) (b0 (at pal 2))
+           (r1 (at pal 3)) (g1 (at pal 4)) (b1 (at pal 5))
+           (rr (fx+ r0 (fx/ (fx* (fx- r1 r0) t0) 255)))
+           (gg (fx+ g0 (fx/ (fx* (fx- g1 g0) t0) 255)))
+           (bb (fx+ b0 (fx/ (fx* (fx- b1 b0) t0) 255)))
+           (o (fx* (fx+ (fx* y w) x) 4))
+           ((b1v !u8-vec) (u8-vec-set buf o rr))
+           ((b2v !u8-vec) (u8-vec-set b1v (fx+ o 1) gg))
+           ((b3v !u8-vec) (u8-vec-set b2v (fx+ o 2) bb))
+           ((b4v !u8-vec) (u8-vec-set b3v (fx+ o 3) 255)))
+      (paint-card-grad-row! b4v w y (fx+ x 1) x0 x1 y0 bw bh pal scq8))))
+
+;; Paint all rows of a card thumbnail inside clipped bounds.
+(def- paint-card-grad! ((buf !u8-vec) (w i64) (y i64) (y1 i64) (x0 i64) (x1 i64)
+                         (y0 i64) (bw i64) (bh i64) (pal (vec i64)) (scq8 i64)) -> !u8-vec
+  (if (fx>= y y1) buf
+    (let (((b1 !u8-vec) (paint-card-grad-row! buf w y x0 x0 x1 y0 bw bh pal scq8)))
+      (paint-card-grad! b1 w (fx+ y 1) y1 x0 x1 y0 bw bh pal scq8))))
+
+;; Paint one committed AmTNode box at its exact viewport-relative LayoutBox coordinates.
+(def- paint-node! ((buf !u8-vec) (pf wp/PaintFonts) (nd LNode)) -> !u8-vec
+  (let* ((w (gif-w)) (h (gif-h))
+         (ox (vp-x0)) (oy (vp-y0))
+         (x0 (fx+ ox (lnode-x nd))) (y0 (fx+ oy (lnode-y nd)))
+         (nw (lnode-w nd)) (nh (lnode-h nd))
+         (x1 (fx+ x0 nw)) (y1 (fx+ y0 nh))
+         (cx0 (fx+ ox (lnode-cx0 nd))) (cy0 (fx+ oy (lnode-cy0 nd)))
+         (cx1 (fx+ ox (lnode-cx1 nd))) (cy1 (fx+ oy (lnode-cy1 nd)))
+         (clip (rs/make-cliprect cx0 cy0 cx1 cy1))
+         (kind (lnode-kind nd))
+         (bg (lnode-bg nd)) (fg (lnode-fg nd))
+         (rad (let ((r (lnode-rad nd))) (if (fx> r 16) 16 r)))
+         (bw (lnode-bw nd)) (bdr (lnode-bdr nd)))
+    (if (or (fx<= nw 0) (fx<= nh 0) (fx>= x0 cx1) (fx>= y0 cy1) (fx<= x1 cx0) (fx<= y1 cy0))
+      buf
+      (let* (((b1 !u8-vec)
+              (if (or (not (fx= (fxand bg 255) 0)) (fx> bw 0))
+                (if (and (fx> rad 0) (fx>= x0 cx0) (fx>= y0 cy0) (fx<= x1 cx1) (fx<= y1 cy1))
+                  (wp/surface! buf w h x0 y0 x1 y1 rad bg bdr bw)
+                  (let* (((s0 !u8-vec) (if (not (fx= (fxand bg 255) 0))
+                                         (wp/fill-rect-clip! buf w h x0 y0 x1 y1 bg clip) buf)))
+                    (if (fx> bw 0)
+                      (let* (((e0 !u8-vec) (wp/fill-rect-clip! s0 w h x0 y0 x1 (fx+ y0 bw) bdr clip))
+                             ((e1 !u8-vec) (wp/fill-rect-clip! e0 w h x0 (fx- y1 bw) x1 y1 bdr clip))
+                             ((e2 !u8-vec) (wp/fill-rect-clip! e1 w h x0 y0 (fx+ x0 bw) y1 bdr clip)))
+                        (wp/fill-rect-clip! e2 w h (fx- x1 bw) y0 x1 y1 bdr clip))
+                      s0)))
+                buf))
+             ;; Images (bundle://card_0..5 or icon:<name>)
+             ((b2 !u8-vec)
+              (if (fx= kind 7)
+                (let ((cidx (card-idx-of (lnode-uri nd))))
+                  (if (fx>= cidx 0)
+                    (let* ((gx0 (if (fx> x0 cx0) x0 cx0)) (gy0 (if (fx> y0 cy0) y0 cy0))
+                           (gx1 (if (fx< x1 cx1) x1 cx1)) (gy1 (if (fx< y1 cy1) y1 cy1))
+                           ((g0 !u8-vec) (paint-card-grad! b1 w gy0 gy1 gx0 gx1 y0 nw nh (card-rgb cidx) (lnode-scq8 nd))))
+                      (if (fx> (lnode-scq8 nd) 256)
+                        (wp/draw-text! g0 w h pf 1 12 "2.5x ZOOM" (fx+ x0 8) (fx+ y0 8) 18 4294967295 clip)
+                        g0))
+                    (let* ((as (lnode-asset nd))
+                           (ic (if (fx> (len as) 5) (sub as 5 6) "*"))
+                           (ic-fg (if (fx= (fxand fg 255) 0) 1618083839 fg))
+                           (ic-bg (fxor (fxand ic-fg -256) 44))
+                           ((i0 !u8-vec) (wp/fill-rect-clip! b1 w h (fx+ x0 2) (fx+ y0 2) (fx- x1 2) (fx- y1 2) ic-bg clip)))
+                      (wp/draw-text! i0 w h pf 1 11 ic (fx+ x0 5) y0 nh ic-fg clip))))
+                b1))
+             ;; Toggles (AM_VIEW_TOGGLE = 10, drawn directly from AM_PROP_CHECKED)
+             ((b3 !u8-vec)
+              (if (fx= kind 10)
+                (let* ((on? (fx= (lnode-chk nd) 1))
+                       (ty (fx+ y0 (fx/ (fx- nh 20) 2)))
+                       (tw 36) (th 20)
+                       (tx0 (fx+ x0 2))
+                       (tbg (if on? 579779583 1196985087))
+                       (kx (if on? (fx+ tx0 18) (fx+ tx0 3)))
+                       ((t0 !u8-vec) (wp/fill-rect-clip! b2 w h tx0 ty (fx+ tx0 tw) (fx+ ty th) tbg clip)))
+                  (wp/fill-rect-clip! t0 w h kx (fx+ ty 3) (fx+ kx 14) (fx+ ty 17) 4294967295 clip))
+                b2))
+             ;; Text / Button / TextField label drawn directly at real LayoutBox bounds
+             (txt (lnode-text nd)))
+        (if (fx= (len txt) 0)
+          b3
+          (let* ((px (let ((p (lnode-fsz nd))) (cond ((fx< p 10) 10) ((fx> p 22) 22) (t p))))
+                 (slot (if (or (fx>= (lnode-fwt nd) 600) (fx= kind 5)) 1 0))
+                 (tc (if (fx= (fxand fg 255) 0) 253176575 fg))
+                 (pad-x (if (or (fx= kind 5) (fx= kind 6)) 6 2))
+                 (tclip (rs/make-cliprect (if (fx> x0 cx0) x0 cx0) (if (fx> y0 cy0) y0 cy0)
+                                          (if (fx< x1 cx1) x1 cx1) (if (fx< y1 cy1) y1 cy1))))
+            (wp/draw-text! b3 w h pf slot px txt (fx+ x0 pad-x) y0 nh tc tclip)))))))
+
+;; Paint all committed nodes and PresentStack scrim overlays for one frame.
+(def- paint-frame-items! ((buf !u8-vec) (pf wp/PaintFonts) (items (list (pair i64 LNode)))) -> !u8-vec
+  (if (null items) buf
+    (let* ((pr (car items))
+           (tag (car pr))
+           (nd (cdr pr)))
+      (if (fx= tag 0)
+        (paint-frame-items! (paint-node! buf pf nd) pf (cdr items))
+        ;; Dimmed backdrop scrim before SHEET (2) or ALERT (3) PresentEntry overlay.
+        (let (((b1 !u8-vec)
+               (if (or (fx= tag 2) (fx= tag 3))
+                 (wp/fill-rect! buf (gif-w) (gif-h) (vp-x0) (vp-y0) (fx+ (vp-x0) (vp-w)) (fx+ (vp-y0) (vp-h)) 156)
+                 buf)))
+          (paint-frame-items! b1 pf (cdr items)))))))
+
+;; Draw one key-value metric row inside the right-hand Live Runtime Inspector pane.
+(def- paint-kv! ((buf !u8-vec) (pf wp/PaintFonts) (y i64) (k str) (v str) (vc i64) (clip rs/ClipRect)) -> !u8-vec
+  (let* (((b1 !u8-vec) (wp/draw-text! buf (gif-w) (gif-h) pf 0 11 k 414 y 18 2493757695 clip)))
+    (wp/draw-text! b1 (gif-w) (gif-h) pf 2 11 v 514 y 18 vc clip)))
+
+;; Paint the right-hand Live Runtime Inspector panel using strictly live AmApp & AMDP v1 metrics.
+(def- paint-inspector! ((buf !u8-vec) (pf wp/PaintFonts) (fr LFrame)) -> !u8-vec
+  (let* ((w (gif-w)) (h (gif-h))
+         (clip (rs/make-cliprect 402 8 632 472))
+         (is-live (fx>= (lframe-code-ep fr) 2))
+         (acc (if is-live 280592895 627305471))
+         ((b0 !u8-vec) (wp/surface! buf w h 402 8 632 472 10 253176575 859919871 1))
+         ((b1 !u8-vec) (wp/draw-text! b0 w h pf 1 15 "AlienTouch Kit" 414 20 22 4177231103 clip))
+         ((b2 !u8-vec) (wp/surface! b1 w h 414 48 620 72 6 acc 0 0))
+         ((b3 !u8-vec) (wp/draw-text! b2 w h pf 1 11 (cat "LIVE RUNTIME  " (str (fx+ (lframe-idx fr) 1)) "/12") 422 51 18 4294967295 clip))
+         ((b4 !u8-vec) (wp/draw-text! b3 w h pf 1 12 (lframe-label fr) 414 84 20 4177231103 clip))
+         ((b5 !u8-vec) (wp/fill-rect! b4 w h 414 112 620 113 859919871))
+         ((b6 !u8-vec) (paint-kv! b5 pf 124 "Profile" "UI_V1" 3806916863 clip))
+         ((b7 !u8-vec) (paint-kv! b6 pf 148 "Slab" "SLAB_FEED" 3806916863 clip))
+         ((b8 !u8-vec) (paint-kv! b7 pf 172 "Code epoch" (str (lframe-code-ep fr)) (if is-live 886282751 3806916863) clip))
+         ((b9 !u8-vec) (paint-kv! b8 pf 196 "View epoch" (str (lframe-view-ep fr)) 3806916863 clip))
+         ((b10 !u8-vec) (paint-kv! b9 pf 220 "Frame seq" (str (lframe-fseq fr)) 3806916863 clip))
+         ((b11 !u8-vec) (paint-kv! b10 pf 244 "Layout boxes" (str (lframe-node-cnt fr)) 3806916863 clip))
+         ((b12 !u8-vec) (paint-kv! b11 pf 268 "PresentStack" (str (lframe-pres-cnt fr)) 3806916863 clip))
+         ((b13 !u8-vec) (wp/fill-rect! b12 w h 414 298 620 299 859919871))
+         ((b14 !u8-vec) (wp/draw-text! b13 w h pf 1 12 "AMDP v1 Live Delta" 414 310 20 (if is-live 886282751 4177231103) clip))
+         ((b15 !u8-vec) (paint-kv! b14 pf 336 "Patch size" (cat (str (lframe-amdp-bytes fr)) " B") 3806916863 clip))
+         ((b16 !u8-vec) (paint-kv! b15 pf 360 "Mode" "FAST (1 fn)" 3806916863 clip))
+         ((b17 !u8-vec) (paint-kv! b16 pf 384 "Host apply"
+                          (if (fx> (lframe-apply-us fr) 0) (cat (str (lframe-apply-us fr)) " us") "ready")
+                          (if is-live 886282751 2493757695) clip))
+         ;; Bottom step progress bar (1..12).
+         (pw (fx/ (fx* (fx+ (lframe-idx fr) 1) 206) 12))
+         ((b18 !u8-vec) (wp/surface! b17 w h 414 446 620 454 4 506018815 0 0)))
+    (wp/surface! b18 w h 414 446 (fx+ 414 pw) 454 4 acc 0 0)))
+
+;; Rasterize one live-executed LFrame into a 640x480 RGB8 Image paired with updated PaintFonts.
+(def- rasterize-frame ((pf0 wp/PaintFonts) (fr LFrame)) -> (pair img/Image wp/PaintFonts)
+  (let* ((w (gif-w)) (h (gif-h))
+         (pf1 (warm-inspector (warm-frame-items pf0 (lframe-items fr)) fr))
+         ((b0 !u8-vec) (pt/buf-make w h))
+         ((b1 !u8-vec) (wp/fill-rect! b0 w h 0 0 w h 151921407))
+         ((b2 !u8-vec) (wp/surface! b1 w h 6 6 394 474 8 253176575 860053759 2))
+         ((b3 !u8-vec) (paint-frame-items! b2 pf1 (lframe-items fr)))
+         ((b4 !u8-vec) (paint-inspector! b3 pf1 fr))
+         (im (match (img/image-make w h 4 8 b4)
+               ((res/Err e) (error (cat "image-make failed: " e)))
+               ((res/Ok v) v)))
+         (rgb (match (img/image-to-rgb im)
+                ((res/Err e) (error (cat "image-to-rgb failed: " e)))
+                ((res/Ok r) r))))
+    (cons rgb pf1)))
+
+;; Rasterize all parsed LFrames in sequence.
+(def- rasterize-all ((pf wp/PaintFonts) (frs (list LFrame)) (acc (list img/Image))) -> (list img/Image)
+  (if (null frs) (reverse acc)
+    (let ((pr (rasterize-frame pf (car frs))))
+      (rasterize-all (cdr pr) (cdr frs) (cons (car pr) acc)))))
+
+;; Compile and run the C11 ext/touch/core live runner inside a private temp dir, returning the raw frame dump.
+(def- run-live-core-dump ((cc-bin str) (root str) (ambc str) (amdp str)) -> str (!fs-ro !fs !exec !try)
+  (sh/with-temp-dir "tk_gif_live"
+    (lambda ((tmp str)) -> str
+      (let* ((bc-p (cat tmp "/showcase.ambc"))
+             (dp-p (cat tmp "/showcase_live.amdp"))
+             (c-p (cat tmp "/live_runner.c"))
+             (bin-p (cat tmp "/live_runner"))
+             (dump-p (cat tmp "/frames.txt"))
+             (_w1 (need (sh/write-atomic bc-p ambc 420) "write ambc failed"))
+             (_w2 (need (sh/write-atomic dp-p amdp 420) "write amdp failed"))
+             (_w3 (need (sh/write-atomic c-p (cat (c11-runner-part1) (c11-runner-part2) (c11-runner-part3)) 420)
+                        "write runner.c failed"))
+             (core (cat root "/ext/touch/core"))
+             (cc-argv (append (list cc-bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" core) c-p)
+                              (append (prefix-dir-paths core (core-c-sources) nil) (list "-o" bin-p))))
+             (cc-r (sh/exec-cmd cc-argv ""))
+             (_ccok (need (= (at cc-r 0) 0) (cat "C11 live runner compile failed:\n" (at cc-r 2))))
+             (run-r (sh/exec-cmd (list bin-p bc-p dp-p dump-p) ""))
+             (_rnok (need (= (at run-r 0) 0) (cat "C11 live runner exec failed:\n" (at run-r 2)))))
+        (read-file dump-p)))))
+
+;; Compile real showcase.ambc + AMDP v1 delta, execute 12 live turns in ext/touch/core, and encode GIF89a.
+(def- generate-gif ((root str) (out-path str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((cc-opt (let ((c (sh/sys-which "clang"))) (if (null c) (sh/sys-which "cc") c)))
+         (_cc (need (not (null cc-opt)) "C11 compiler (clang/cc) required to execute live ext/touch/core runtime"))
+         (cc-bin (if (stringp cc-opt) cc-opt ""))
+         (app-src (read-file (cat root "/examples/touch_kit_showcase/app.aln")))
+         (frags (load-mob-frags root (mob-frag-names) nil))
+         (mods (match (tkb/kit-compose-mob-modules app-src frags)
+                 ((res/Err e) (error (cat "kit-compose-mob-modules failed: " (tkb/bundleerr-msg e))))
+                 ((res/Ok m) m)))
+         (pos (s/index-of app-src "\"TouchKit\""))
+         (_p (need (>= pos 0) "pinned literal \"TouchKit\" not found in app.aln"))
+         (app-live (cat (sub app-src 0 pos) "\"TouchKit Live\"" (sub app-src (+ pos 10) (len app-src))))
+         (mods-live (cons (cons "app.aln" app-live) (cdr mods))))
+    (match (inc/inc-compile-modules mods)
+      ((inc/IncErr c m) (error (cat "inc-compile-modules failed (" (str c) "): " m)))
+      ((inc/IncOk sess ambc _ _)
+       (match (inc/inc-update-modules sess mods-live)
+         ((inc/IncErr c m) (error (cat "inc-update-modules failed (" (str c) "): " m)))
+         ((inc/IncOk _ _ amdp st)
+          (need (= (inc/incstats-mode st) (inc/INC-MODE-FAST)) "expected INC-MODE-FAST on live edit")
+          (need (= (inc/incstats-recompiled-fns st) 1) "expected 1 recompiled fn on live edit")
+          (let* ((raw-dump (run-live-core-dump cc-bin root ambc amdp))
+                 (frs (parse-frames-loop (split-byte raw-dump 10 0 0 (len raw-dump) nil) nil nil nil))
+                 (_fc (need (fx= (len frs) (gif-frame-count))
+                            (cat "expected 12 live frames, got " (str (len frs)))))
+                 (pf (load-paint-fonts root))
+                 (imgs (rasterize-all pf frs nil))
+                 (delays (list 110 95 95 100 110 100 110 105 110 110 100 150))
+                 (raw0 (match (gif/encode imgs delays 0 nil (codec/codec-default-limits))
+                         ((res/Err e) (error (cat "gif/encode failed: " e)))
+                         ((res/Ok b) b)))
+                 (sig (expected-sig root))
+                 (final-bytes (inject-gif-comment raw0 sig)))
+            (need (sh/mkdir-p (sh/dirname out-path)) "mkdir docs/assets failed")
+            (need (sh/write-atomic out-path final-bytes 420) (cat "write GIF failed: " out-path))
+            (check-gif-file root out-path))))))))
+
+;; Check whether flag appears in argv.
+(def- has-flag? ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag? (cdr args) flag))))
+
+;; Extract CLI flag value or return fallback.
+(def- arg-val ((args (list str)) (flag str) (fallback str)) -> str
+  (cond
+    ((null args) fallback)
+    ((and (equal (car args) flag) (not (null (cdr args)))) (car (cdr args)))
+    (t (arg-val (cdr args) flag fallback))))
+
+;; CLI entrypoint supporting default live render and fail-closed --check verification.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
+         (root (if (equal script "") "." (sh/dirname (sh/dirname (sh/dirname (sh/abs-path script))))))
+         (out-path (arg-val args "--out" (cat root "/docs/assets/touch-kit-showcase.gif"))))
+    (if (has-flag? args "--check")
+      (check-gif-file root out-path)
+      (generate-gif root out-path))))

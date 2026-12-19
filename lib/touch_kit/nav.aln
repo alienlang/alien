@@ -1,0 +1,331 @@
+;;; lib/touch_kit/nav.aln -- Unified PresentStack, deep-link router, navigation chrome, and collapse wrappers.
+;;; 100% pure (--strict-types --caps none), delegates all scalar state-machine math to touch_kit.kernel.
+
+(module touch_kit.nav
+  (import touch.proto_ids :as p)
+  (import touch.ui :as ui)
+  (import touch_kit.kernel :as k)
+  (import touch_kit.theme :as th)
+  (import touch_kit.icons :as ic)
+  (import result :as res)
+  (export NavPresentEntry make-navpresententry navpresententry-p
+          navpresententry-screen-id navpresententry-pres-kind navpresententry-route-tag
+          navpresententry-param-id navpresententry-title navpresententry-sheet-detent
+          PresentStack make-presentstack presentstack-p
+          presentstack-entries presentstack-next-screen-id presentstack-stack-rev
+          PresentErr PresentDepthExceeded PresentDuplicateScreenId PresentZOrderDenied
+          PresentIdExhausted PresentEmptyStack PresentTopMismatch PresentInvalidKind PresentInvalidDetent
+          present-init present-depth present-top present-push-nav present-push-sheet present-push-alert
+          present-pop-by-id present-replace-top present-pop-to-root present-handle-pop-event
+          RoutePattern make-routepattern routepattern-p routepattern-pattern routepattern-route-tag
+          RouteMatch make-routematch routematch-p routematch-route-tag routematch-param-id routematch-param-slug
+          DeepLinkErr DlInvalidPath DlTooManyPatterns DlOverlapPattern DlNoMatch
+          DeepLinkRouter make-deeplinkrouter deeplinkrouter-p
+          deep-link-router-build deep-link-router-match match-deep-link
+          TabItem make-tabitem tabitem-p tabitem-key tabitem-icon tabitem-label tabitem-active tabitem-tap-hid
+          kit-app-bar kit-tab-bar kit-screen
+          collapse-header-init collapse-header-step collapse-header-rebound
+          collapse-header-sync-jump collapse-header-expand collapse-header-from-scroll-y)
+
+  ;; Logical presentation entry stored inside PresentStack (screen-id in 1..4294967295).
+  (struct NavPresentEntry
+    (screen-id i64) (pres-kind i64) (route-tag str) (param-id i64) (title str) (sheet-detent i64))
+
+  ;; Unified presentation stack storing active entries top-first with monotonic screen-id allocation.
+  (struct PresentStack (entries (list NavPresentEntry)) (next-screen-id i64) (stack-rev i64))
+
+  ;; Fail-closed error variants for PresentStack mutations.
+  (data PresentErr (PresentDepthExceeded) (PresentDuplicateScreenId) (PresentZOrderDenied)
+        (PresentIdExhausted) (PresentEmptyStack) (PresentTopMismatch) (PresentInvalidKind) (PresentInvalidDetent))
+
+  ;; Initialize an empty PresentStack starting screen-id allocation at 1.
+  (def present-init () -> PresentStack (make-presentstack nil 1 0))
+
+  ;; Return the current presentation stack depth in [0, 8].
+  (def present-depth ((st PresentStack)) -> i64 (len (presentstack-entries st)))
+
+  ;; Return Some top entry or None when the stack is empty.
+  (def present-top ((st PresentStack)) -> (res/Option NavPresentEntry)
+    (let ((es (presentstack-entries st))) (if (null es) (res/None) (res/Some (car es)))))
+
+  ;; Check whether any entry in es already carries screen-id sid.
+  (def- has-screen-id? ((es (list NavPresentEntry)) (sid i64)) -> bool
+    (cond ((null es) nil) ((fx= (navpresententry-screen-id (car es)) sid) t) (t (has-screen-id? (cdr es) sid))))
+
+  ;; Push a presentation entry enforcing monotonic u32 IDs, depth < 8, no duplicates, and z-order via kernel.
+  (def- push-checked ((st PresentStack) (kind i64) (route-tag str)
+                      (param-id i64) (title str) (detent i64)) -> (res/Result PresentStack PresentErr)
+    (let* ((sid (presentstack-next-screen-id st)) (es (presentstack-entries st)) (depth (len es))
+           (top-k (if (null es) 0 (navpresententry-pres-kind (car es)))) (dup (has-screen-id? es sid))
+           (det-ok (or (fx= detent (p/AM-SHEET-DETENT-LARGE)) (fx= detent (p/AM-SHEET-DETENT-MEDIUM))
+                       (fx= detent (p/AM-SHEET-DETENT-MEDIUM-AND-LARGE)))))
+      (cond
+        ((not (k/present-id-valid? sid)) (res/Err (PresentIdExhausted)))
+        ((not det-ok) (res/Err (PresentInvalidDetent)))
+        ((not (or (fx= kind (p/AM-PRES-NAV)) (fx= kind (p/AM-PRES-SHEET)) (fx= kind (p/AM-PRES-ALERT))))
+         (res/Err (PresentInvalidKind)))
+        ((fx>= depth (p/AM-MAX-PRESENT-DEPTH)) (res/Err (PresentDepthExceeded)))
+        (dup (res/Err (PresentDuplicateScreenId)))
+        ((not (k/present-can-push? depth top-k kind dup)) (res/Err (PresentZOrderDenied)))
+        (t (res/Ok (make-presentstack (cons (make-navpresententry sid kind route-tag param-id title detent) es)
+                                      (fx+ sid 1) (fx+ (presentstack-stack-rev st) 1)))))))
+
+  ;; Push a navigation screen (AM_PRES_NAV) onto the presentation stack.
+  (def present-push-nav ((st PresentStack) (route-tag str) (param-id i64) (title str)) -> (res/Result PresentStack PresentErr)
+    (push-checked st (p/AM-PRES-NAV) route-tag param-id title (p/AM-SHEET-DETENT-LARGE)))
+
+  ;; Push a modal sheet (AM_PRES_SHEET) with explicit detent onto the presentation stack.
+  (def present-push-sheet ((st PresentStack) (route-tag str) (param-id i64) (title str) (detent i64))
+      -> (res/Result PresentStack PresentErr)
+    (push-checked st (p/AM-PRES-SHEET) route-tag param-id title detent))
+
+  ;; Push an alert dialog (AM_PRES_ALERT) onto the presentation stack.
+  (def present-push-alert ((st PresentStack) (route-tag str) (param-id i64) (title str)) -> (res/Result PresentStack PresentErr)
+    (push-checked st (p/AM-PRES-ALERT) route-tag param-id title (p/AM-SHEET-DETENT-LARGE)))
+
+  ;; Pop the top presentation entry only when its screen-id matches expected-screen-id.
+  (def present-pop-by-id ((st PresentStack) (expected-screen-id i64)) -> (res/Result PresentStack PresentErr)
+    (let ((es (presentstack-entries st)))
+      (cond
+        ((null es) (res/Err (PresentEmptyStack)))
+        ((not (fx= (navpresententry-screen-id (car es)) expected-screen-id)) (res/Err (PresentTopMismatch)))
+        (t (res/Ok (make-presentstack (cdr es) (presentstack-next-screen-id st) (fx+ (presentstack-stack-rev st) 1)))))))
+
+  ;; Atomically replace the top presentation entry with a fresh monotonic screen-id (supports SHEET -> ALERT).
+  (def present-replace-top ((st PresentStack) (kind i64) (route-tag str) (param-id i64)
+                            (title str) (detent i64)) -> (res/Result PresentStack PresentErr)
+    (let ((es (presentstack-entries st)))
+      (if (null es) (res/Err (PresentEmptyStack))
+        (push-checked (make-presentstack (cdr es) (presentstack-next-screen-id st) (presentstack-stack-rev st))
+                      kind route-tag param-id title detent))))
+
+  ;; Empty the presentation stack back to depth 0 (ViewTree.root) via kernel/present-pop-to-root-depth.
+  (def present-pop-to-root ((st PresentStack)) -> PresentStack
+    (let ((es (presentstack-entries st)))
+      (if (and (fx= (k/present-pop-to-root-depth (len es)) 0) (not (null es)))
+        (make-presentstack nil (presentstack-next-screen-id st) (fx+ (presentstack-stack-rev st) 1))
+        st)))
+
+  ;; Drop the first k top entries from es in O(k) time.
+  (def- drop-entries ((es (list NavPresentEntry)) (k i64)) -> (list NavPresentEntry)
+    (if (or (fx<= k 0) (null es)) es (drop-entries (cdr es) (fx- k 1))))
+
+  ;; Reconcile a host AM_EV_NAV_POP event by shrinking depth to kernel/present-pop-depth.
+  (def present-handle-pop-event ((st PresentStack) (host-resulting-depth i64)) -> PresentStack
+    (let* ((es (presentstack-entries st)) (cur (len es))
+           (target (k/present-pop-depth cur host-resulting-depth)))
+      (if (fx>= target cur) st
+        (make-presentstack (drop-entries es (fx- cur target))
+                           (presentstack-next-screen-id st) (fx+ (presentstack-stack-rev st) 1)))))
+
+  ;; Deep-link pattern mapping a path template (literals, :id, :slug) to a route-tag.
+  (struct RoutePattern (pattern str) (route-tag str))
+
+  ;; Successful deep-link match carrying matched route-tag and extracted :id / :slug parameters.
+  (struct RouteMatch (route-tag str) (param-id i64) (param-slug str))
+
+  ;; Fail-closed error variants for deep-link route compilation and matching.
+  (data DeepLinkErr (DlInvalidPath) (DlTooManyPatterns) (DlOverlapPattern) (DlNoMatch))
+
+  ;; Pre-parsed pattern entry storing validated segments, precomputed precedence ranks, and tag.
+  (struct CompiledRoute (segs (list str)) (ranks (list i64)) (route-tag str))
+
+  ;; Pre-compiled deep-link router indexing validated patterns by segment count in descending rank order.
+  (struct DeepLinkRouter (buckets (map i64 (list CompiledRoute))))
+
+  ;; True iff byte b conforms to core am_codec.c canonical route segment grammar [A-Za-z0-9_-].
+  (def- route-seg-byte? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95)))
+
+  ;; Verify s[i..end) is non-empty and contains only [A-Za-z0-9_-] bytes.
+  (def- route-seg-ok? ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end) t (and (route-seg-byte? (byte s i)) (route-seg-ok? s (fx+ i 1) end))))
+
+  ;; Split a validated slash-prefixed route or pattern into non-empty segments in O(|s|).
+  (def- split-route-loop ((s str) (start i64) (n i64) (pat? bool) (acc (list str))) -> (res/Option (list str))
+    (let* ((sl (bytes-find-byte s start 47))
+           (end (if (fx< sl 0) n sl))
+           (seg-len (fx- end start)))
+      (if (fx= seg-len 0) (res/None)
+        (let* ((seg (sub s start end))
+               (ok (or (route-seg-ok? s start end)
+                       (and pat? (or (equal seg ":id") (equal seg ":slug"))))))
+          (if (not ok) (res/None)
+            (let ((next-acc (cons seg acc)))
+              (if (fx< sl 0) (res/Some (reverse next-acc))
+                (split-route-loop s (fx+ sl 1) n pat? next-acc))))))))
+
+  ;; Parse a slash-prefixed core-grammar route or pattern (<= 1024 B, no trailing '/', no dots/'%').
+  (def- split-route ((s str) (pat? bool)) -> (res/Option (list str))
+    (let ((n (len s)))
+      (cond
+        ((or (fx= n 0) (fx> n 1024) (not (fx= (byte s 0) 47))) (res/None))
+        ((fx= n 1) (res/Some nil))
+        ((fx= (byte s (fx- n 1)) 47) (res/None))
+        (t (split-route-loop s 1 n pat? nil)))))
+
+  ;; Precompute per-segment precedence rank list (literal=3 > :id=2 > :slug=1).
+  (def- pat-ranks ((segs (list str)) (acc (list i64))) -> (list i64)
+    (if (null segs) (reverse acc)
+      (let ((seg (car segs)))
+        (pat-ranks (cdr segs) (cons (cond ((equal seg ":id") 2) ((equal seg ":slug") 1) (t 3)) acc)))))
+
+  ;; Canonicalize pattern segments into an overlap-detection signature key.
+  (def- pat-sig-key ((segs (list str)) (sb !strbuf)) -> str
+    (if (null segs) (strbuf-to-str sb)
+      (let* ((seg (car segs))
+             (tok (cond ((equal seg ":id") "#I") ((equal seg ":slug") "#S") (t (cat "=" seg)))))
+        (pat-sig-key (cdr segs) (strbuf-push-str! (strbuf-push-byte! sb 47) tok)))))
+
+  ;; Compare two equal-length precedence rank lists lexicographically (literal=3 > :id=2 > :slug=1).
+  (def- ranks-gt? ((a (list i64)) (b (list i64))) -> bool
+    (cond
+      ((or (null a) (null b)) nil)
+      ((fx> (car a) (car b)) t)
+      ((fx< (car a) (car b)) nil)
+      (t (ranks-gt? (cdr a) (cdr b)))))
+
+  ;; Insert compiled route into a bucket sorted in descending precedence order (bucket size <= 32).
+  (def- insert-compiled ((cr CompiledRoute) (xs (list CompiledRoute))) -> (list CompiledRoute)
+    (cond ((null xs) (list cr))
+          ((ranks-gt? (compiledroute-ranks cr) (compiledroute-ranks (car xs))) (cons cr xs))
+          (t (cons (car xs) (insert-compiled cr (cdr xs))))))
+
+  ;; Compile <= 32 RoutePatterns once, rejecting invalid patterns and equal-signature overlaps.
+  (def- build-router-loop ((pats (list RoutePattern)) (seen (map str bool))
+                           (buckets (map i64 (list CompiledRoute)))) -> (res/Result DeepLinkRouter DeepLinkErr)
+    (if (null pats) (res/Ok (make-deeplinkrouter buckets))
+      (let ((rp (car pats)))
+        (match (split-route (routepattern-pattern rp) t)
+          ((res/None) (res/Err (DlInvalidPath)))
+          ((res/Some psegs)
+           (let ((sig (pat-sig-key psegs (strbuf-new 32))))
+             (if (has seen sig) (res/Err (DlOverlapPattern))
+               (let* ((k (len psegs))
+                      (cr (make-compiledroute psegs (pat-ranks psegs nil) (routepattern-route-tag rp)))
+                      (cur (get buckets k))
+                      (b1 (insert-compiled cr (if (null cur) nil cur))))
+                 (build-router-loop (cdr pats) (put seen sig t) (put buckets k b1))))))))))
+
+  ;; Build a pre-compiled DeepLinkRouter from <= 32 RoutePatterns (validates & indexes patterns once).
+  (def deep-link-router-build ((patterns (list RoutePattern))) -> (res/Result DeepLinkRouter DeepLinkErr)
+    (if (fx> (len patterns) 32) (res/Err (DlTooManyPatterns))
+      (build-router-loop patterns (map) (map))))
+
+  ;; Match pre-validated pattern segments against core-validated path segments.
+  (def- match-segs ((psegs (list str)) (rsegs (list str)) (pid i64) (slug str)) -> (res/Option (pair i64 str))
+    (cond
+      ((and (null psegs) (null rsegs)) (res/Some (cons pid slug)))
+      ((or (null psegs) (null rsegs)) (res/None))
+      (t (let ((ps (car psegs)) (rs (car rsegs)))
+           (cond
+             ((equal ps ":id")
+              (let ((v (k/deep-link-parse-pos-id rs)))
+                (if (fx< v 1) (res/None) (match-segs (cdr psegs) (cdr rsegs) v slug))))
+             ((equal ps ":slug")
+              (if (or (fx= (len rs) 0) (fx> (len rs) 128)) (res/None)
+                (match-segs (cdr psegs) (cdr rsegs) pid rs)))
+             ((equal ps rs) (match-segs (cdr psegs) (cdr rsegs) pid slug))
+             (t (res/None)))))))
+
+  ;; Scan pre-sorted bucket for segment count k; first match is guaranteed highest precedence.
+  (def- match-bucket ((rs (list CompiledRoute)) (rsegs (list str))) -> (res/Result RouteMatch DeepLinkErr)
+    (if (null rs) (res/Err (DlNoMatch))
+      (let ((cr (car rs)))
+        (match (match-segs (compiledroute-segs cr) rsegs 0 "")
+          ((res/None) (match-bucket (cdr rs) rsegs))
+          ((res/Some pr) (res/Ok (make-routematch (compiledroute-route-tag cr) (car pr) (cdr pr))))))))
+
+  ;; Match raw core-grammar deep-link path against a pre-compiled DeepLinkRouter in O(|path|).
+  (def deep-link-router-match ((router DeepLinkRouter) (path str)) -> (res/Result RouteMatch DeepLinkErr)
+    (match (split-route path nil)
+      ((res/None) (res/Err (DlInvalidPath)))
+      ((res/Some rsegs)
+       (let ((b (get (deeplinkrouter-buckets router) (len rsegs))))
+         (if (null b) (res/Err (DlNoMatch)) (match-bucket b rsegs))))))
+
+  ;; Match raw deep-link path against <= 32 RoutePatterns (literal > :id > :slug, rejecting overlaps).
+  (def match-deep-link ((path str) (patterns (list RoutePattern))) -> (res/Result RouteMatch DeepLinkErr)
+    (match (deep-link-router-build patterns)
+      ((res/Err e) (res/Err e))
+      ((res/Ok router) (deep-link-router-match router path))))
+
+  ;; Tab bar item descriptor pairing key, icon, label, active state, and AM_EV_TAP handler id.
+  (struct TabItem (key i64) (icon ic/IconId) (label str) (active bool) (tap-hid i64))
+
+  ;; Build a native top navigation bar carrying chrome:nav and AM_EV_TAP back/action buttons.
+  (def kit-app-bar ((key i64) (th th/ThemeTokens) (title str) (back-hid i64)
+                    (action-icon (res/Option ic/IconId)) (action-hid i64)) -> ui/VNode
+    (let* ((bar-st (ui/style-with-align (ui/style-with-justify
+                     (ui/style-with-pad (ui/style-with-size (ui/default-style) -1 832) 96 192 96 192)
+                     (p/AM-JUSTIFY-BETWEEN)) (p/AM-ALIGN-CENTER)))
+           (btn-st (ui/style-with-align (ui/style-with-justify (ui/style-with-size (ui/default-style) 704 704)
+                     (p/AM-JUSTIFY-CENTER)) (p/AM-ALIGN-CENTER)))
+           (back-n (if (fx= back-hid 0) (ui/v-box (fx+ key 1) (ui/style-with-size (ui/default-style) 704 16) nil)
+                     (ui/vnode-set-str (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/v-button (fx+ key 1) btn-st "Back" back-hid)
+                       (p/AM-PROP-BG-RGBA) (th/themetokens-chip th)) (p/AM-PROP-FG-RGBA) (th/themetokens-fg th))
+                       (p/AM-PROP-A11Y-ROLE) (th/CHROME-ACTION-BTN))))
+           (act-n (match action-icon
+                    ((res/None) (ui/v-box (fx+ key 3) (ui/style-with-size (ui/default-style) 704 16) nil))
+                    ((res/Some ico)
+                     (ui/vnode-bind (ui/vnode-set-str (ui/vnode-set-i32
+                       (ui/v-box (fx+ key 3) btn-st (list (ic/kit-icon (fx+ key 4) ico 320 (th/themetokens-fg th) "")))
+                       (p/AM-PROP-BG-RGBA) (th/themetokens-chip th)) (p/AM-PROP-A11Y-ROLE) (th/CHROME-ACTION-BTN))
+                       (p/AM-EV-TAP) action-hid)))))
+      (ui/vnode-set-str (ui/vnode-set-i32
+        (ui/v-hstack key bar-st (list back-n (th/kit-text-title (fx+ key 2) th title) act-n))
+        (p/AM-PROP-BG-RGBA) (th/themetokens-surface th)) (p/AM-PROP-A11Y-ROLE) (th/CHROME-NAV))))
+
+  ;; Render TabItem descriptors into VNodes using chrome:tab_active on the selected tab.
+  (def- render-tabs ((th th/ThemeTokens) (items (list TabItem)) (acc (list ui/VNode))) -> (list ui/VNode)
+    (if (null items) (reverse acc)
+      (let* ((it (car items)) (act (tabitem-active it)) (k0 (tabitem-key it))
+             (fg (if act (th/themetokens-fg th) (th/themetokens-fg-muted th)))
+             (pst (ui/style-with-align (ui/style-with-justify (ui/style-with-size (ui/default-style) 896 448)
+                    (p/AM-JUSTIFY-CENTER)) (p/AM-ALIGN-CENTER)))
+             (p0 (ui/v-box (fx+ k0 1) pst (list (ic/kit-icon (fx+ k0 2) (tabitem-icon it) 320 fg ""))))
+             (pill (if act (ui/vnode-set-str (ui/vnode-set-i32 p0 (p/AM-PROP-RADIUS-Q4) 224)
+                                             (p/AM-PROP-A11Y-ROLE) (th/CHROME-TAB-ACTIVE)) p0))
+             (lbl (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/vnode-set-i32
+                    (ui/v-text (fx+ k0 3) (ui/default-style) (tabitem-label it)) (p/AM-PROP-FG-RGBA) fg)
+                    (p/AM-PROP-FONT-SIZE-Q4) (th/themetokens-font-caption-q4 th))
+                    (p/AM-PROP-FONT-WEIGHT) (if act 700 500)))
+             (node (ui/vnode-bind (ui/v-vstack k0 (ui/style-with-align (ui/style-with-gap (ui/default-style) 48)
+                                                                       (p/AM-ALIGN-CENTER)) (list pill lbl))
+                                  (p/AM-EV-TAP) (tabitem-tap-hid it))))
+        (render-tabs th (cdr items) (cons node acc)))))
+
+  ;; Build a native bottom tab bar carrying chrome:tabbar and chrome:tab_active on the selected tab.
+  (def kit-tab-bar ((key i64) (th th/ThemeTokens) (items (list TabItem))) -> ui/VNode
+    (let ((st (ui/style-with-align (ui/style-with-justify
+                (ui/style-with-pad (ui/style-with-size (ui/default-style) -1 1024) 96 160 96 160)
+                (p/AM-JUSTIFY-AROUND)) (p/AM-ALIGN-CENTER))))
+      (ui/vnode-set-str (ui/vnode-set-i32 (ui/v-hstack key st (render-tabs th items nil))
+        (p/AM-PROP-BG-RGBA) (th/themetokens-surface th)) (p/AM-PROP-A11Y-ROLE) (th/CHROME-TABBAR))))
+
+  ;; Build a screen container setting AM_PROP_NAV_TRANSITION (clamped 0..2) and themed chrome:root.
+  (def kit-screen ((key i64) (th th/ThemeTokens) (transition i64) (children (list ui/VNode))) -> ui/VNode
+    (ui/vnode-set-i32 (th/kit-root-box key th children) (p/AM-PROP-NAV-TRANSITION) (p/am-clamp-i64 transition 0 2)))
+
+  ;; Construct a bounded CollapseState via touch_kit.kernel/collapse-rebound.
+  (def collapse-header-init ((exp-h i64) (col-h i64) (max-feed i64)) -> k/CollapseState
+    (k/collapse-rebound (k/make-collapsestate 0 0 0 0 0 0 0) exp-h col-h max-feed))
+
+  ;; Step single-consumer collapsing header state directly via touch_kit.kernel/collapse-step.
+  (def collapse-header-step ((st k/CollapseState) (delta-q4 i64)) -> k/CollapseStep (k/collapse-step st delta-q4))
+
+  ;; Rebound collapsing header geometry directly via touch_kit.kernel/collapse-rebound.
+  (def collapse-header-rebound ((st k/CollapseState) (exp-h i64) (col-h i64) (max-feed i64)) -> k/CollapseState
+    (k/collapse-rebound st exp-h col-h max-feed))
+
+  ;; Sync collapsing header state after a programmatic jump via touch_kit.kernel/collapse-sync-jump.
+  (def collapse-header-sync-jump ((st k/CollapseState) (target-y i64) (expand bool)) -> k/CollapseState
+    (k/collapse-sync-jump st target-y expand))
+
+  ;; Expand collapsing header explicitly via touch_kit.kernel/collapse-expand-explicit.
+  (def collapse-header-expand ((st k/CollapseState)) -> k/CollapseState (k/collapse-expand-explicit st))
+
+  ;; Derive Mode-1 collapsing header offset from host scroll_y via touch_kit.kernel/collapse-from-scroll-y.
+  (def collapse-header-from-scroll-y ((st k/CollapseState) (scroll-y i64)) -> k/CollapseState
+    (k/collapse-from-scroll-y st scroll-y)))

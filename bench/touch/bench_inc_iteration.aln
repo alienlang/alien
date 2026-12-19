@@ -10,6 +10,8 @@
 
 (import sh :as sh)
 (import touch.inc_compile :as ic)
+(import touch_kit.bundle :as bun)
+(import result :as res)
 
 (def- gen-helper-fn ((idx i64) (seed i64)) -> str
   (let ((n (str idx))
@@ -105,6 +107,17 @@
   (let ((s (sort-i64 xs nil)))
     (nth-i64 s (/ (len s) 2))))
 
+;; Return true iff every sample in xs is non-negative and the list has exact length want.
+(def- all-nonneg? ((xs (list i64))) -> bool
+  (cond
+    ((null xs) t)
+    ((< (car xs) 0) nil)
+    (t (all-nonneg? (cdr xs)))))
+
+;; Fail-closed sample validator rejecting any negative error sentinel or truncated run.
+(def- samples-ok? ((xs (list i64)) (want i64)) -> bool
+  (and (= (len xs) want) (all-nonneg? xs)))
+
 (def- bench-cold-loop ((src str) (k i64) (acc (list i64))) -> (list i64) !io
   (if (<= k 0)
     acc
@@ -168,43 +181,48 @@
       ((ic/IncErr c m)
        (progn (print-err (cat "[FAIL] tier " label " init err " (str c) ": " m)) ""))
       ((ic/IncOk sess0 ambc0 _ _)
-       (let* ((cold-med (median-i64 (bench-cold-loop src0 5 nil)))
+       (let* ((cold-xs (bench-cold-loop src0 5 nil))
               (inc-pr (bench-inc-loop sess0 src0 src1 15 nil 0))
-              (inc-med (median-i64 (car inc-pr)))
+              (inc-xs (car inc-pr))
               (amdp-bytes (cdr inc-pr))
-              (noop-med (median-i64 (bench-noop-loop sess0 src-ws 15 nil)))
-              (upd1 (ic/inc-update sess0 src1))
-              (sch1 (ic/inc-update sess0 src-sch))
-              (speedup-x10 (/ (* cold-med 10) (if (> inc-med 0) inc-med 1))))
-         (match upd1
-           ((ic/IncOk _ ambc1 amdp1 _)
-            (progn
-              (if (not (equal dump-dir ""))
+              (noop-xs (bench-noop-loop sess0 src-ws 15 nil)))
+         (if (not (and (samples-ok? cold-xs 5) (samples-ok? inc-xs 15) (samples-ok? noop-xs 15)))
+           (progn (print-err (cat "[FAIL] tier " label " sample failure (partial or negative sentinel)")) "")
+           (let* ((cold-med (median-i64 cold-xs))
+                  (inc-med (median-i64 inc-xs))
+                  (noop-med (median-i64 noop-xs))
+                  (upd1 (ic/inc-update sess0 src1))
+                  (sch1 (ic/inc-update sess0 src-sch))
+                  (speedup-x10 (/ (* cold-med 10) (if (> inc-med 0) inc-med 1))))
+             (match upd1
+               ((ic/IncOk _ ambc1 amdp1 _)
                 (progn
-                  (write-file (cat dump-dir "/" label "_base.ambc") ambc0)
-                  (write-file (cat dump-dir "/" label "_target.ambc") ambc1)
-                  (write-file (cat dump-dir "/" label "_delta.amdp") amdp1)
-                  (match sch1
-                    ((ic/IncOk _ ambc-sch _ _)
-                     (write-file (cat dump-dir "/" label "_schema.ambc") ambc-sch))
-                    (_ nil)))
-                nil)
-              (print (cat "[" label "] loc=" (str lines) " fns=" (str (+ n-fns 3))
-                          " cold=" (fmt-ms3 cold-med) "ms inc=" (fmt-ms3 inc-med) "ms ("
-                          (str (/ speedup-x10 10)) "." (str (mod speedup-x10 10)) "x)"
-                          " noop=" (fmt-ms3 noop-med) "ms ambc=" (str (len ambc0)) "B amdp=" (str amdp-bytes) "B"))
-              (cat "    \"" label "\": {\n"
-                   "      \"loc\": " (str lines) ",\n"
-                   "      \"functions\": " (str (+ n-fns 3)) ",\n"
-                   "      \"cold_compile_ms\": " (fmt-ms3 cold-med) ",\n"
-                   "      \"inc_1fn_compile_ms\": " (fmt-ms3 inc-med) ",\n"
-                   "      \"noop_compile_ms\": " (fmt-ms3 noop-med) ",\n"
-                   "      \"speedup_vs_cold\": " (str (/ speedup-x10 10)) "." (str (mod speedup-x10 10)) ",\n"
-                   "      \"full_ambc_bytes\": " (str (len ambc0)) ",\n"
-                   "      \"amdp_delta_bytes\": " (str amdp-bytes) "\n"
-                   "    }")))
-           ((ic/IncErr c m)
-            (progn (print-err (cat "[FAIL] tier " label " inc err " (str c) ": " m)) ""))))))))
+                  (if (not (equal dump-dir ""))
+                    (progn
+                      (write-file (cat dump-dir "/" label "_base.ambc") ambc0)
+                      (write-file (cat dump-dir "/" label "_target.ambc") ambc1)
+                      (write-file (cat dump-dir "/" label "_delta.amdp") amdp1)
+                      (match sch1
+                        ((ic/IncOk _ ambc-sch _ _)
+                         (write-file (cat dump-dir "/" label "_schema.ambc") ambc-sch))
+                        (_ nil)))
+                    nil)
+                  (print (cat "[" label "] loc=" (str lines) " fns=" (str (+ n-fns 3))
+                              " cold=" (fmt-ms3 cold-med) "ms inc=" (fmt-ms3 inc-med) "ms ("
+                              (str (/ speedup-x10 10)) "." (str (mod speedup-x10 10)) "x)"
+                              " noop=" (fmt-ms3 noop-med) "ms ambc=" (str (len ambc0)) "B amdp=" (str amdp-bytes) "B"))
+                  (cat "    \"" label "\": {\n"
+                       "      \"loc\": " (str lines) ",\n"
+                       "      \"functions\": " (str (+ n-fns 3)) ",\n"
+                       "      \"cold_compile_ms\": " (fmt-ms3 cold-med) ",\n"
+                       "      \"inc_1fn_compile_ms\": " (fmt-ms3 inc-med) ",\n"
+                       "      \"noop_compile_ms\": " (fmt-ms3 noop-med) ",\n"
+                       "      \"speedup_vs_cold\": " (str (/ speedup-x10 10)) "." (str (mod speedup-x10 10)) ",\n"
+                       "      \"full_ambc_bytes\": " (str (len ambc0)) ",\n"
+                       "      \"amdp_delta_bytes\": " (str amdp-bytes) "\n"
+                       "    }")))
+               ((ic/IncErr c m)
+                (progn (print-err (cat "[FAIL] tier " label " inc err " (str c) ": " m)) ""))))))))))
 
 (def- replace-once ((hay str) (needle str) (repl str) (i i64)) -> str
   (let ((nh (len hay)) (nn (len needle)))
@@ -224,37 +242,217 @@
       ((ic/IncErr c m)
        (progn (print-err (cat "[FAIL] alienpic init err " (str c) ": " m)) ""))
       ((ic/IncOk sess0 ambc0 _ _)
-       (let* ((cold-med (median-i64 (bench-cold-loop src0 7 nil)))
+       (let* ((cold-xs (bench-cold-loop src0 7 nil))
               (inc-pr (bench-inc-loop sess0 src0 src1 15 nil 0))
-              (inc-med (median-i64 (car inc-pr)))
+              (inc-xs (car inc-pr))
               (amdp-bytes (cdr inc-pr))
-              (noop-med (median-i64 (bench-noop-loop sess0 src-ws 15 nil)))
-              (upd1 (ic/inc-update sess0 src1))
-              (speedup-x10 (/ (* cold-med 10) (if (> inc-med 0) inc-med 1))))
-         (match upd1
-           ((ic/IncOk _ ambc1 amdp1 _)
-            (progn
-              (if (not (equal dump-dir ""))
+              (noop-xs (bench-noop-loop sess0 src-ws 15 nil)))
+         (if (not (and (samples-ok? cold-xs 7) (samples-ok? inc-xs 15) (samples-ok? noop-xs 15)))
+           (progn (print-err "[FAIL] alienpic sample failure (partial or negative sentinel)") "")
+           (let* ((cold-med (median-i64 cold-xs))
+                  (inc-med (median-i64 inc-xs))
+                  (noop-med (median-i64 noop-xs))
+                  (upd1 (ic/inc-update sess0 src1))
+                  (speedup-x10 (/ (* cold-med 10) (if (> inc-med 0) inc-med 1))))
+             (match upd1
+               ((ic/IncOk _ ambc1 amdp1 _)
                 (progn
-                  (write-file (cat dump-dir "/alienpic_base.ambc") ambc0)
-                  (write-file (cat dump-dir "/alienpic_target.ambc") ambc1)
-                  (write-file (cat dump-dir "/alienpic_delta.amdp") amdp1))
-                nil)
-              (print (cat "[alienpic] loc=" (str lines)
-                          " cold=" (fmt-ms3 cold-med) "ms inc=" (fmt-ms3 inc-med) "ms ("
-                          (str (/ speedup-x10 10)) "." (str (mod speedup-x10 10)) "x)"
-                          " noop=" (fmt-ms3 noop-med) "ms ambc=" (str (len ambc0)) "B amdp=" (str amdp-bytes) "B"))
-              (cat "    \"alienpic\": {\n"
-                   "      \"loc\": " (str lines) ",\n"
-                   "      \"cold_compile_ms\": " (fmt-ms3 cold-med) ",\n"
-                   "      \"inc_1fn_compile_ms\": " (fmt-ms3 inc-med) ",\n"
-                   "      \"noop_compile_ms\": " (fmt-ms3 noop-med) ",\n"
-                   "      \"speedup_vs_cold\": " (str (/ speedup-x10 10)) "." (str (mod speedup-x10 10)) ",\n"
-                   "      \"full_ambc_bytes\": " (str (len ambc0)) ",\n"
-                   "      \"amdp_delta_bytes\": " (str amdp-bytes) "\n"
-                   "    }")))
-           ((ic/IncErr c m)
-            (progn (print-err (cat "[FAIL] alienpic inc err " (str c) ": " m)) ""))))))))
+                  (if (not (equal dump-dir ""))
+                    (progn
+                      (write-file (cat dump-dir "/alienpic_base.ambc") ambc0)
+                      (write-file (cat dump-dir "/alienpic_target.ambc") ambc1)
+                      (write-file (cat dump-dir "/alienpic_delta.amdp") amdp1))
+                    nil)
+                  (print (cat "[alienpic] loc=" (str lines)
+                              " cold=" (fmt-ms3 cold-med) "ms inc=" (fmt-ms3 inc-med) "ms ("
+                              (str (/ speedup-x10 10)) "." (str (mod speedup-x10 10)) "x)"
+                              " noop=" (fmt-ms3 noop-med) "ms ambc=" (str (len ambc0)) "B amdp=" (str amdp-bytes) "B"))
+                  (cat "    \"alienpic\": {\n"
+                       "      \"loc\": " (str lines) ",\n"
+                       "      \"cold_compile_ms\": " (fmt-ms3 cold-med) ",\n"
+                       "      \"inc_1fn_compile_ms\": " (fmt-ms3 inc-med) ",\n"
+                       "      \"noop_compile_ms\": " (fmt-ms3 noop-med) ",\n"
+                       "      \"speedup_vs_cold\": " (str (/ speedup-x10 10)) "." (str (mod speedup-x10 10)) ",\n"
+                       "      \"full_ambc_bytes\": " (str (len ambc0)) ",\n"
+                       "      \"amdp_delta_bytes\": " (str amdp-bytes) "\n"
+                       "    }")))
+               ((ic/IncErr c m)
+                (progn (print-err (cat "[FAIL] alienpic inc err " (str c) ": " m)) ""))))))))))
+
+;; Benchmark cold compilation of a multi-module MIR-Mob bundle k times.
+(def- bench-mods-cold-loop ((mods (list (pair str str))) (k i64) (acc (list i64))) -> (list i64) !io
+  (if (<= k 0)
+    acc
+    (let* ((t0 (sys-time-ns))
+           (r (ic/inc-compile-modules mods))
+           (dt (- (sys-time-ns) t0)))
+      (match r
+        ((ic/IncOk _ _ _ _) (bench-mods-cold-loop mods (- k 1) (cons dt acc)))
+        ((ic/IncErr _ _) (cons -1 acc))))))
+
+;; Accumulator tracking exact sample counts for all four INC-MODE-* compiler modes.
+(struct ModeCounts (n-noop i64) (n-fast i64) (n-full i64) (n-schema i64))
+
+;; Increment the counter matching compiler mode m.
+(def- bump-mode ((mc ModeCounts) (m i64)) -> ModeCounts
+  (cond
+    ((= m (ic/INC-MODE-NOOP))
+     (make-modecounts (+ (modecounts-n-noop mc) 1) (modecounts-n-fast mc)
+                      (modecounts-n-full mc) (modecounts-n-schema mc)))
+    ((= m (ic/INC-MODE-FAST))
+     (make-modecounts (modecounts-n-noop mc) (+ (modecounts-n-fast mc) 1)
+                      (modecounts-n-full mc) (modecounts-n-schema mc)))
+    ((= m (ic/INC-MODE-FULL))
+     (make-modecounts (modecounts-n-noop mc) (modecounts-n-fast mc)
+                      (+ (modecounts-n-full mc) 1) (modecounts-n-schema mc)))
+    (t
+     (make-modecounts (modecounts-n-noop mc) (modecounts-n-fast mc)
+                      (modecounts-n-full mc) (+ (modecounts-n-schema mc) 1)))))
+
+;; Benchmark incremental 1-fn edit across an 8-fragment touch_kit bundle, recording exact INC-MODE counts.
+(def- bench-mods-inc-loop ((sess ic/IncSession) (mods-a (list (pair str str)))
+                           (mods-b (list (pair str str))) (k i64) (acc (list i64))
+                           (last-amdp-len i64) (mc ModeCounts))
+    -> (pair (list i64) (pair i64 ModeCounts)) !io
+  (if (<= k 0)
+    (cons acc (cons last-amdp-len mc))
+    (let* ((nxt (if (= (mod k 2) 1) mods-b mods-a))
+           (t0 (sys-time-ns))
+           (r (ic/inc-update-modules sess nxt))
+           (dt (- (sys-time-ns) t0)))
+      (match r
+        ((ic/IncOk s2 _ amdp st)
+         (let* ((m (ic/incstats-mode st))
+                (mc1 (bump-mode mc m)))
+           (if (= m (ic/INC-MODE-FAST))
+             (bench-mods-inc-loop s2 mods-a mods-b (- k 1) (cons dt acc) (len amdp) mc1)
+             (cons (cons -2 acc) (cons 0 mc1)))))
+        ((ic/IncErr _ _) (cons (cons -3 acc) (cons 0 mc)))))))
+
+;; Benchmark comment-only no-op incremental updates across a multi-module bundle.
+(def- bench-mods-noop-loop ((sess ic/IncSession) (mods-ws (list (pair str str)))
+                            (k i64) (acc (list i64)) (mc ModeCounts)) -> (pair (list i64) ModeCounts) !io
+  (if (<= k 0)
+    (cons acc mc)
+    (let* ((t0 (sys-time-ns))
+           (r (ic/inc-update-modules sess mods-ws))
+           (dt (- (sys-time-ns) t0)))
+      (match r
+        ((ic/IncOk _ _ _ st)
+         (let* ((m (ic/incstats-mode st))
+                (mc1 (bump-mode mc m)))
+           (if (= m (ic/INC-MODE-NOOP))
+             (bench-mods-noop-loop sess mods-ws (- k 1) (cons dt acc) mc1)
+             (cons (cons -4 acc) mc1))))
+        ((ic/IncErr _ _) (cons (cons -5 acc) mc))))))
+
+;; Sum line counts across all (name . src) pairs in mods.
+(def- count-mods-lines ((mods (list (pair str str))) (acc i64)) -> i64
+  (if (null mods)
+    acc
+    (let ((src (cdr (car mods))))
+      (count-mods-lines (cdr mods) (+ acc (count-lines-loop src 0 (len src) 0))))))
+
+;; Load the 8 canonical MIR-Mob kit fragments for the pinned AMDP v1 scaling row.
+(def- load-tk-frags () -> (list (pair str str)) !fs-ro
+  (list
+    (cons "tk_theme.aln" (read-file "lib/touch_kit/mob/tk_theme.aln"))
+    (cons "tk_icons.aln" (read-file "lib/touch_kit/mob/tk_icons.aln"))
+    (cons "tk_nav.aln" (read-file "lib/touch_kit/mob/tk_nav.aln"))
+    (cons "tk_sheet.aln" (read-file "lib/touch_kit/mob/tk_sheet.aln"))
+    (cons "tk_forms.aln" (read-file "lib/touch_kit/mob/tk_forms.aln"))
+    (cons "tk_list.aln" (read-file "lib/touch_kit/mob/tk_list.aln"))
+    (cons "tk_media.aln" (read-file "lib/touch_kit/mob/tk_media.aln"))
+    (cons "tk_device.aln" (read-file "lib/touch_kit/mob/tk_device.aln"))))
+
+;; Benchmark the pinned 8-fragment touch_kit showcase ("TouchKit" -> "TouchKit Live" in showcase-header-view
+;; on AM_SLAB_FEED), reporting exact INC-MODE-{NOOP,FAST,FULL,SCHEMA} counts.
+(def- bench-touch-kit-8frag ((dump-dir str)) -> str (!io !fs !fs-ro)
+  (let* ((app0 (read-file "examples/touch_kit_showcase/app.aln"))
+         (app1 (replace-once app0 "\"TouchKit\"" "\"TouchKit Live\"" 0))
+         (app-ws (cat "; live comment\n" app0))
+         (frags (load-tk-frags))
+         (c0 (bun/kit-compose-mob-modules app0 frags))
+         (c1 (bun/kit-compose-mob-modules app1 frags))
+         (cw (bun/kit-compose-mob-modules app-ws frags)))
+    (match c0
+      ((res/Err e) (progn (print-err (cat "[FAIL] touch_kit_8frag compose0: " (bun/bundleerr-msg e))) ""))
+      ((res/Ok mods0)
+       (match c1
+         ((res/Err e) (progn (print-err (cat "[FAIL] touch_kit_8frag compose1: " (bun/bundleerr-msg e))) ""))
+         ((res/Ok mods1)
+          (match cw
+            ((res/Err e) (progn (print-err (cat "[FAIL] touch_kit_8frag composew: " (bun/bundleerr-msg e))) ""))
+            ((res/Ok mods-ws)
+             (let ((lines (count-mods-lines mods0 0))
+                   (init-r (ic/inc-compile-modules mods0)))
+               (match init-r
+                 ((ic/IncErr c m)
+                  (progn (print-err (cat "[FAIL] touch_kit_8frag init err " (str c) ": " m)) ""))
+                 ((ic/IncOk sess0 ambc0 _ _)
+                  (let* ((cold-xs (bench-mods-cold-loop mods0 5 nil))
+                         (inc-r (bench-mods-inc-loop sess0 mods0 mods1 15 nil 0 (make-modecounts 0 0 0 0)))
+                         (inc-xs (car inc-r))
+                         (amdp-bytes (car (cdr inc-r)))
+                         (mc-inc (cdr (cdr inc-r)))
+                         (noop-r (bench-mods-noop-loop sess0 mods-ws 15 nil (make-modecounts 0 0 0 0)))
+                         (noop-xs (car noop-r))
+                         (mc-noop (cdr noop-r)))
+                    (if (not (and (samples-ok? cold-xs 5) (samples-ok? inc-xs 15) (samples-ok? noop-xs 15)
+                                  (= (modecounts-n-fast mc-inc) 15) (= (modecounts-n-noop mc-noop) 15)))
+                      (progn (print-err "[FAIL] touch_kit_8frag sample or mode-count failure") "")
+                      (let* ((cold-med (median-i64 cold-xs))
+                             (inc-med (median-i64 inc-xs))
+                             (noop-med (median-i64 noop-xs))
+                             (upd1 (ic/inc-update-modules sess0 mods1))
+                             (speedup-x10 (/ (* cold-med 10) (if (> inc-med 0) inc-med 1))))
+                        (match upd1
+                          ((ic/IncOk _ ambc1 amdp1 _)
+                         (let ((fwd-amdp-bytes (len amdp1)))
+                           (if (not (equal dump-dir ""))
+                             (progn
+                               (write-file (cat dump-dir "/touch_kit_8frag_base.ambc") ambc0)
+                               (write-file (cat dump-dir "/touch_kit_8frag_target.ambc") ambc1)
+                               (write-file (cat dump-dir "/touch_kit_8frag_delta.amdp") amdp1))
+                             nil)
+                           (print (cat "[touch_kit_8frag] slab=AM_SLAB_FEED frags=8 loc=" (str lines)
+                                       " cold=" (fmt-ms3 cold-med) "ms inc=" (fmt-ms3 inc-med) "ms ("
+                                       (str (/ speedup-x10 10)) "." (str (mod speedup-x10 10)) "x)"
+                                       " noop=" (fmt-ms3 noop-med) "ms ambc=" (str (len ambc0)) "B amdp=" (str fwd-amdp-bytes) "B"
+                                       " modes(inc)={NOOP:" (str (modecounts-n-noop mc-inc))
+                                       ",FAST:" (str (modecounts-n-fast mc-inc))
+                                       ",FULL:" (str (modecounts-n-full mc-inc))
+                                       ",SCHEMA:" (str (modecounts-n-schema mc-inc)) "}"
+                                       " modes(noop)={NOOP:" (str (modecounts-n-noop mc-noop))
+                                       ",FAST:" (str (modecounts-n-fast mc-noop))
+                                       ",FULL:" (str (modecounts-n-full mc-noop))
+                                       ",SCHEMA:" (str (modecounts-n-schema mc-noop)) "}"))
+                           (cat "    \"touch_kit_8frag\": {\n"
+                                "      \"slab\": \"AM_SLAB_FEED\",\n"
+                                "      \"fragments\": 8,\n"
+                                "      \"edit\": \"showcase-header-view: TouchKit -> TouchKit Live\",\n"
+                                "      \"loc\": " (str lines) ",\n"
+                                "      \"cold_compile_ms\": " (fmt-ms3 cold-med) ",\n"
+                                "      \"inc_1fn_compile_ms\": " (fmt-ms3 inc-med) ",\n"
+                                "      \"noop_compile_ms\": " (fmt-ms3 noop-med) ",\n"
+                                "      \"speedup_vs_cold\": " (str (/ speedup-x10 10)) "." (str (mod speedup-x10 10)) ",\n"
+                                "      \"full_ambc_bytes\": " (str (len ambc0)) ",\n"
+                                "      \"amdp_delta_bytes\": " (str fwd-amdp-bytes) ",\n"
+                                "      \"inc_mode_counts\": {\n"
+                                "        \"INC_MODE_NOOP\": " (str (modecounts-n-noop mc-inc)) ",\n"
+                                "        \"INC_MODE_FAST\": " (str (modecounts-n-fast mc-inc)) ",\n"
+                                "        \"INC_MODE_FULL\": " (str (modecounts-n-full mc-inc)) ",\n"
+                                "        \"INC_MODE_SCHEMA\": " (str (modecounts-n-schema mc-inc)) "\n"
+                                "      },\n"
+                                "      \"noop_mode_counts\": {\n"
+                                "        \"INC_MODE_NOOP\": " (str (modecounts-n-noop mc-noop)) ",\n"
+                                "        \"INC_MODE_FAST\": " (str (modecounts-n-fast mc-noop)) ",\n"
+                                "        \"INC_MODE_FULL\": " (str (modecounts-n-full mc-noop)) ",\n"
+                                "        \"INC_MODE_SCHEMA\": " (str (modecounts-n-schema mc-noop)) "\n"
+                                "      }\n"
+                                "    }")))
+                          ((ic/IncErr c m)
+                           (progn (print-err (cat "[FAIL] touch_kit_8frag inc err " (str c) ": " m)) "")))))))))))))))))
 
 (def- parse-arg ((argv (list str)) (flag str) (default str)) -> str
   (cond
@@ -267,14 +465,15 @@
          (out-json (parse-arg argv "--out" ""))
          (dump-dir (parse-arg argv "--dump-dir" ""))
          (j-ap (bench-alienpic dump-dir))
+         (j-tk (bench-touch-kit-8frag dump-dir))
          (j-1k (bench-tier "1k_loc" 22 dump-dir))
          (j-5k (bench-tier "5k_loc" 108 dump-dir))
          (j-10k (bench-tier "10k_loc" 216 dump-dir))
          (j-25k (bench-tier "25k_loc" 540 dump-dir)))
-    (if (or (equal j-ap "") (equal j-1k "") (equal j-5k "") (equal j-10k "") (equal j-25k ""))
+    (if (or (equal j-ap "") (equal j-tk "") (equal j-1k "") (equal j-5k "") (equal j-10k "") (equal j-25k ""))
       1
       (let ((doc (cat "{\n  \"schema\": \"alientouch.in_the_zone_iteration.v1\",\n  \"tiers\": {\n"
-                      j-ap ",\n" j-1k ",\n" j-5k ",\n" j-10k ",\n" j-25k "\n  }\n}\n")))
+                      j-ap ",\n" j-tk ",\n" j-1k ",\n" j-5k ",\n" j-10k ",\n" j-25k "\n  }\n}\n")))
         (if (not (equal out-json ""))
           (write-file out-json doc)
           nil)

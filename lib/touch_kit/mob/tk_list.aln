@@ -1,0 +1,114 @@
+;;; lib/touch_kit/mob/tk_list.aln -- Self-contained MIR-Mob virtualized grid and one-shot FeedState.
+
+;; One-shot atomic pagination state keeping next-cursor internal and guarding stale replies.
+(struct TkFeedState
+  (phase i64) (req-active bool) (gen i64) (req-tok i64) (sort-dir i64)
+  (next-cursor str) (has-more bool) (item-count i64) (last-item-id i64)
+  (has-last-id bool) (error-msg str) (last-caps-epoch i64))
+
+;; Outcome of applying a terminal page or error reply to TkFeedState.
+(struct TkFeedApply (accepted bool) (order-ok bool) (state TkFeedState))
+
+;; Shared compact TkFeedState constructor keeping 12-field struct slot emission in one function.
+(def- tk-fd-mk ((ph i64) (act bool) (gen i64) (tok i64) (sd i64) (cur str)
+                (more bool) (cnt i64) (lid i64) (hid bool) (err str) (ep i64)) -> TkFeedState
+  (make-TkFeedState ph act gen tok sd cur more cnt lid hid err ep))
+
+;; Update request phase/active/gen/tok/cursor/error while preserving loaded feed items and metadata.
+(def- tk-fd-req ((st TkFeedState) (ph i64) (act bool) (dgen i64) (dtok i64) (cur str) (err str)) -> TkFeedState
+  (tk-fd-mk ph act (+ (TkFeedState-gen st) dgen) (+ (TkFeedState-req-tok st) dtok) (TkFeedState-sort-dir st) cur
+    (TkFeedState-has-more st) (TkFeedState-item-count st) (TkFeedState-last-item-id st) (TkFeedState-has-last-id st)
+    err (TkFeedState-last-caps-epoch st)))
+
+;; Transition TkFeedState into consumed error phase (phase = 3, req-active = false) preserving feed contents.
+(def- tk-fd-fail ((st TkFeedState) (msg str)) -> TkFeedState
+  (tk-fd-req st 3 false 0 0 (TkFeedState-next-cursor st) msg))
+
+;; Compute logical grid row count for 1..6 columns matching touch_kit.kernel/grid-row-count.
+(def tk-grid-row-count ((total-items i64) (cols i64)) -> i64
+  (if (or (<= total-items 0) (< cols 1) (> cols 6) (> total-items 16777216))
+    0 (/ (+ total-items (- cols 1)) cols)))
+
+;; Clamp materialized window size matching touch_kit.kernel/list-window-clamp.
+(def tk-list-window-clamp ((total-rows i64) (max-window i64)) -> i64
+  (mob-min (mob-clamp total-rows 0 16777216) (mob-clamp max-window 0 256)))
+
+;; Build a virtualized 1..6 column AM_VIEW_LAZY_LIST using bounded overscan.
+(def tk-virtual-grid ((key i64) (list-id i64) (total-items i64) (cols i64) (row-h-q4 i64)
+                      (jump-y-q4 i64) (jump-seq i64) (scroll-hid i64)) -> VNode
+  (let* ((sc (mob-clamp cols 1 6)) (sh (mob-clamp row-h-q4 16 65536)) (rows (tk-grid-row-count total-items sc))
+         (st (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 1 1 0 3 0 255)))
+    (v-lazy-list key st (mob-clamp list-id 1 4294967295) rows sh 2 4
+                 (mob-max jump-y-q4 0) (mob-clamp jump-seq 0 4294967295) scroll-hid)))
+
+;; Initialize an empty TkFeedState (sort-dir 0 = ascending, 1 = descending).
+(def tk-feed-init ((sort-dir i64)) -> TkFeedState
+  (tk-fd-mk 0 false 0 0 (if (= sort-dir 1) 1 0) "" t 0 0 false "" 0))
+
+;; Begin refresh from any phase, incrementing gen and req-tok to invalidate older requests.
+(def tk-feed-begin-refresh ((st TkFeedState)) -> TkFeedState
+  (tk-fd-req st 1 t 1 1 "" ""))
+
+;; Begin loading next page only when idle and has-more is true.
+(def tk-feed-begin-more ((st TkFeedState)) -> TkFeedState
+  (if (or (TkFeedState-req-active st) (not (TkFeedState-has-more st))) st
+    (tk-fd-req st 2 t 0 1 (TkFeedState-next-cursor st) "")))
+
+;; One-shot terminal consumption guard matching touch_kit.kernel/page-can-consume?.
+(def tk-page-can-consume? ((st TkFeedState) (req-gen i64) (req-tok i64)) -> bool
+  (and (TkFeedState-req-active st) (= req-gen (TkFeedState-gen st)) (= req-tok (TkFeedState-req-tok st))))
+
+;; Pre-validated-provider summary page entry point: checks count, endpoints, and boundary order (use tk-feed-apply-page-ids for raw ID vectors).
+(def tk-feed-apply-page ((st TkFeedState) (req-gen i64) (req-tok i64) (page-count i64)
+                         (first-id i64) (last-id i64) (next-cursor str) (has-more bool)) -> TkFeedApply
+  (if (not (tk-page-can-consume? st req-gen req-tok))
+    (make-TkFeedApply false t st)
+    (let* ((is-ref (= (TkFeedState-phase st) 1)) (sd (TkFeedState-sort-dir st))
+           (next-cnt (if is-ref page-count (+ (TkFeedState-item-count st) page-count)))
+           (cnt-ok (and (>= page-count 0) (<= page-count 16777216) (<= next-cnt 16777216)))
+           (intra-ok (cond ((= page-count 0) t) ((= page-count 1) (= first-id last-id)) ((= sd 1) (> first-id last-id)) (t (< first-id last-id))))
+           (bound-ok (or (= page-count 0) is-ref (not (TkFeedState-has-last-id st))
+                         (if (= sd 1) (< first-id (TkFeedState-last-item-id st)) (> first-id (TkFeedState-last-item-id st))))))
+      (if (not (and cnt-ok intra-ok bound-ok))
+        (make-TkFeedApply t false (tk-fd-fail st "page order violation"))
+        (let ((has-id (or (> page-count 0) (and (not is-ref) (TkFeedState-has-last-id st))))
+              (lid (cond ((> page-count 0) last-id) (is-ref 0) (t (TkFeedState-last-item-id st)))))
+          (make-TkFeedApply t t
+            (tk-fd-mk 0 false (TkFeedState-gen st) (TkFeedState-req-tok st) sd next-cursor has-more next-cnt lid has-id ""
+              (TkFeedState-last-caps-epoch st))))))))
+
+;; Verify every adjacent pair in ids is strictly monotonic in O(k) (sort-dir 0 = asc, 1 = desc).
+(def- tk-ids-ordered? ((ids (vec i64)) (sd i64) (i i64) (n i64) (prev i64)) -> bool
+  (if (>= i n) t
+    (let ((cur (vec-get ids i)))
+      (if (if (= sd 1) (< cur prev) (> cur prev)) (tk-ids-ordered? ids sd (+ i 1) n cur) false))))
+
+;; Full-vector page entry point validating EVERY adjacent ID pair in O(k) and consuming req-active on violation.
+(def tk-feed-apply-page-ids ((st TkFeedState) (req-gen i64) (req-tok i64) (ids (vec i64))
+                             (next-cursor str) (has-more bool)) -> TkFeedApply
+  (if (not (tk-page-can-consume? st req-gen req-tok))
+    (make-TkFeedApply false t st)
+    (let ((n (vec-len ids)) (sd (TkFeedState-sort-dir st)))
+      (cond
+        ((= n 0) (tk-feed-apply-page st req-gen req-tok 0 0 0 next-cursor has-more))
+        ((tk-ids-ordered? ids sd 1 n (vec-get ids 0))
+         (tk-feed-apply-page st req-gen req-tok n (vec-get ids 0) (vec-get ids (- n 1)) next-cursor has-more))
+        (t (make-TkFeedApply t false (tk-fd-fail st "page order violation")))))))
+
+;; Apply a terminal error reply clearing req-active on matching generation and token.
+(def tk-feed-apply-error ((st TkFeedState) (req-gen i64) (req-tok i64) (msg str)) -> TkFeedApply
+  (if (not (tk-page-can-consume? st req-gen req-tok)) (make-TkFeedApply false t st)
+    (make-TkFeedApply t t (tk-fd-fail st msg))))
+
+;; Epoch-keyed reload recovery clearing stranded in-flight pagination only on epoch advance.
+(def tk-feed-recover ((st TkFeedState) (ev-epoch i64)) -> TkFeedState
+  (let ((lep (TkFeedState-last-caps-epoch st)))
+    (cond
+      ((<= ev-epoch 0) st)
+      ((or (= lep 0) (> ev-epoch lep))
+       (let* ((adv (> lep 0)) (ph (TkFeedState-phase st)) (busy (and adv (or (= ph 1) (= ph 2)))))
+         (tk-fd-mk (if busy 0 ph) (if adv false (TkFeedState-req-active st)) (TkFeedState-gen st)
+           (+ (TkFeedState-req-tok st) (if adv 1 0)) (TkFeedState-sort-dir st) (TkFeedState-next-cursor st)
+           (TkFeedState-has-more st) (TkFeedState-item-count st) (TkFeedState-last-item-id st)
+           (TkFeedState-has-last-id st) (TkFeedState-error-msg st) ev-epoch)))
+      (t st))))

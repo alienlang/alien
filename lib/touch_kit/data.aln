@@ -1,0 +1,260 @@
+;;; lib/touch_kit/data.aln -- Pure scoped QueryState and O(1) indexed OutboxState with DbTxn staging.
+;;; 100% pure (--strict-types --caps none); zero db.storage import (durability lives in outer shell).
+
+(module touch_kit.data
+  (import result :as res)
+  (import touch.proto_ids :as p)
+  (import touch.bridges :as br)
+  (import touch_kit.kernel :as k)
+  (import db.types :as dbt)
+  (import db.store :as st)
+  (export
+    QUERY-IDLE QUERY-LOADING QUERY-READY QUERY-ERROR
+    QueryState make-querystate querystate-p querystate-store-id querystate-query-id querystate-req-seq
+    querystate-req-active querystate-last-applied-tx-seq querystate-status querystate-data querystate-error
+    query-init query-begin query-apply-result query-apply-error query-recover-after-reload query-bridge-spec
+    OUTBOX-MAX-PENDING OUTBOX-MAX-DEDUP-HISTORY OUTBOX-TABLE-ID CURSOR-TABLE-ID ACKED-TABLE-ID
+    OutboxOp make-outboxop outboxop-p outboxop-seq outboxop-client-op-id outboxop-table-id outboxop-pk outboxop-op-kind outboxop-payload
+    PendNode make-pendnode pendnode-p pendnode-op pendnode-prev pendnode-next
+    OutboxState make-outboxstate outboxstate-p outboxstate-pending-by-id outboxstate-pend-nodes outboxstate-pend-head outboxstate-pend-tail
+    outboxstate-next-seq outboxstate-max-pending outboxstate-acked-dedup outboxstate-acked-order outboxstate-ack-head outboxstate-ack-tail outboxstate-max-dedup-history
+    OutboxRes OutboxOk OutboxAckOk OutboxDup OutboxFull OutboxNotFound OutboxErr
+    outbox-op-id-valid? outbox-init outbox-init-caps outbox-enqueue outbox-ack outbox-drain
+    outbox-pending-count outbox-acked-count outbox-has-pending? outbox-is-acked? outbox-get-pending
+    outbox-table-schema cursor-table-schema acked-table-schema outbox-init-tables
+    outbox-stage-txn outbox-stage-ack-txn outbox-load-from-snap)
+
+  ;; Query status codes, outbox capacity limits, and canonical AlienDB table IDs.
+  (def QUERY-IDLE () -> i64 0)
+  (def QUERY-LOADING () -> i64 1)
+  (def QUERY-READY () -> i64 2)
+  (def QUERY-ERROR () -> i64 3)
+  (def OUTBOX-MAX-PENDING () -> i64 256)
+  (def OUTBOX-MAX-DEDUP-HISTORY () -> i64 1024)
+  (def OUTBOX-TABLE-ID () -> i64 101)
+  (def CURSOR-TABLE-ID () -> i64 102)
+  (def ACKED-TABLE-ID () -> i64 103)
+
+  ;; Scoped reactive query state with one-shot terminal consumption and monotonic tx_seq guard.
+  (struct QueryState (store-id str) (query-id str) (req-seq i64) (req-active bool) (last-applied-tx-seq i64) (status i64) (data str) (error str))
+
+  ;; Queued offline mutation keyed by caller-supplied client_op_id (1..64 B), and FIFO node.
+  (struct OutboxOp (seq i64) (client-op-id str) (table-id i64) (pk i64) (op-kind str) (payload str))
+  (struct PendNode (op OutboxOp) (prev i64) (next i64))
+
+  ;; O(1) amortized enqueue, O(1) keyed ack, O(k) live drain, and O(1) 1024-entry FIFO dedup ring.
+  (struct OutboxState (pending-by-id (map str i64)) (pend-nodes (map i64 PendNode)) (pend-head i64) (pend-tail i64)
+    (next-seq i64) (max-pending i64) (acked-dedup (map str i64)) (acked-order (map i64 str))
+    (ack-head i64) (ack-tail i64) (max-dedup-history i64))
+
+  ;; Typed result for pure OutboxState transitions.
+  (data OutboxRes (OutboxOk (state OutboxState) (op OutboxOp)) (OutboxAckOk (state OutboxState) (op OutboxOp))
+    (OutboxDup (state OutboxState)) (OutboxFull (state OutboxState))
+    (OutboxNotFound (state OutboxState)) (OutboxErr (state OutboxState) (msg str)))
+
+  ;; Initialize an idle QueryState, start an in-flight request, or build a validated DbBridgeCfg spec.
+  (def query-init ((store-id str) (query-id str)) -> QueryState
+    (make-querystate store-id query-id 0 nil 0 (QUERY-IDLE) "" ""))
+  (def query-begin ((q QueryState)) -> QueryState
+    (make-querystate (querystate-store-id q) (querystate-query-id q)
+      (fx+ (querystate-req-seq q) 1) t (querystate-last-applied-tx-seq q) (QUERY-LOADING) (querystate-data q) ""))
+  (def query-bridge-spec ((q QueryState) (query-mode str)) -> br/BridgeResult
+    (br/bridge-db-spec (br/make-dbbridgecfg (querystate-store-id q) query-mode (querystate-query-id q))))
+
+  ;; Apply a query result via kernel/page-consume-terminal, enforcing tx_seq >= last_applied_tx_seq.
+  (def query-apply-result ((q QueryState) (req-seq i64) (tx-seq i64) (payload str)) -> QueryState
+    (let ((cr (k/page-consume-terminal (querystate-req-active q) 1 (querystate-req-seq q) 1 req-seq)))
+      (if (not (k/pageconsumeresult-accepted cr)) q
+        (let ((last-tx (querystate-last-applied-tx-seq q)) (next-act (k/pageconsumeresult-next-req-active cr)))
+          (if (fx< tx-seq last-tx)
+            (make-querystate (querystate-store-id q) (querystate-query-id q) (querystate-req-seq q) next-act
+              last-tx (if (fx> last-tx 0) (QUERY-READY) (QUERY-IDLE)) (querystate-data q) (querystate-error q))
+            (make-querystate (querystate-store-id q) (querystate-query-id q) (querystate-req-seq q) next-act
+              tx-seq (QUERY-READY) payload ""))))))
+
+  ;; Apply a query error or recover from hot reload without losing committed data.
+  (def query-apply-error ((q QueryState) (req-seq i64) (err-msg str)) -> QueryState
+    (let ((cr (k/page-consume-terminal (querystate-req-active q) 1 (querystate-req-seq q) 1 req-seq)))
+      (if (not (k/pageconsumeresult-accepted cr)) q
+        (make-querystate (querystate-store-id q) (querystate-query-id q) (querystate-req-seq q)
+          (k/pageconsumeresult-next-req-active cr) (querystate-last-applied-tx-seq q) (QUERY-ERROR) (querystate-data q) err-msg))))
+  (def query-recover-after-reload ((q QueryState)) -> QueryState
+    (let* ((last-tx (querystate-last-applied-tx-seq q))
+           (st (if (fx= (querystate-status q) (QUERY-LOADING))
+                 (if (fx> last-tx 0) (QUERY-READY) (QUERY-IDLE)) (querystate-status q))))
+      (make-querystate (querystate-store-id q) (querystate-query-id q) (fx+ (querystate-req-seq q) 1)
+        nil last-tx st (querystate-data q) (querystate-error q))))
+
+  ;; Validate client_op_id (1..64 B with no NUL, < 0x20 controls, or 0x7F).
+  (def- op-id-clean? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t (let ((b (byte s i))) (if (or (fx< b 32) (fx= b 127)) nil (op-id-clean? s (fx+ i 1) n)))))
+  (def outbox-op-id-valid? ((s str)) -> bool
+    (let ((n (len s))) (and (fx>= n 1) (fx<= n 64) (op-id-clean? s 0 n))))
+
+  ;; Initialize an empty OutboxState with custom or default (256 pending, 1024 dedup) limits.
+  (def outbox-init-caps ((max-pend i64) (max-dedup i64)) -> OutboxState
+    (make-outboxstate (map) (map) 0 0 1 (p/am-clamp-i64 max-pend 1 (OUTBOX-MAX-PENDING))
+      (map) (map) 1 1 (p/am-clamp-i64 max-dedup 1 (OUTBOX-MAX-DEDUP-HISTORY))))
+  (def outbox-init () -> OutboxState (outbox-init-caps (OUTBOX-MAX-PENDING) (OUTBOX-MAX-DEDUP-HISTORY)))
+
+  ;; O(1) pending/acked counts, membership checks, and pending op lookup.
+  (def outbox-pending-count ((ob OutboxState)) -> i64 (len (outboxstate-pending-by-id ob)))
+  (def outbox-acked-count ((ob OutboxState)) -> i64 (len (outboxstate-acked-dedup ob)))
+  (def outbox-has-pending? ((ob OutboxState) (op-id str)) -> bool (has (outboxstate-pending-by-id ob) op-id))
+  (def outbox-is-acked? ((ob OutboxState) (op-id str)) -> bool (has (outboxstate-acked-dedup ob) op-id))
+  (def outbox-get-pending ((ob OutboxState) (op-id str)) -> (? OutboxOp)
+    (let ((seq (get (outboxstate-pending-by-id ob) op-id)))
+      (if (null seq) nil (let ((nd (get (outboxstate-pend-nodes ob) seq))) (if (null nd) nil (pendnode-op nd))))))
+
+  ;; Append op at tail of the intrusive doubly-linked pend-nodes HAMT in O(1) worst-case.
+  (def- append-pend ((ob OutboxState) (op OutboxOp)) -> OutboxState
+    (let* ((seq (outboxop-seq op))
+           (tail (outboxstate-pend-tail ob))
+           (n0 (put (outboxstate-pend-nodes ob) seq (make-pendnode op tail 0)))
+           (n1 (if (fx= tail 0) n0
+                 (let ((tn (get n0 tail)))
+                   (if (null tn) n0 (put n0 tail (make-pendnode (pendnode-op tn) (pendnode-prev tn) seq))))))
+           (hd (if (fx= tail 0) seq (outboxstate-pend-head ob))))
+      (make-outboxstate (put (outboxstate-pending-by-id ob) (outboxop-client-op-id op) seq)
+        n1 hd seq (fx+ seq 1) (outboxstate-max-pending ob)
+        (outboxstate-acked-dedup ob) (outboxstate-acked-order ob)
+        (outboxstate-ack-head ob) (outboxstate-ack-tail ob) (outboxstate-max-dedup-history ob))))
+
+  ;; O(1) enqueue with caller-required client_op_id deduplication against pending and last 1024 acks.
+  (def outbox-enqueue ((ob OutboxState) (op-id str) (table-id i64) (pk i64) (op-kind str) (payload str)) -> OutboxRes
+    (cond
+      ((not (outbox-op-id-valid? op-id)) (OutboxErr ob "invalid client_op_id"))
+      ((not (or (equal op-kind "put") (equal op-kind "del"))) (OutboxErr ob "invalid op_kind"))
+      ((or (has (outboxstate-pending-by-id ob) op-id) (has (outboxstate-acked-dedup ob) op-id)) (OutboxDup ob))
+      ((fx>= (len (outboxstate-pending-by-id ob)) (outboxstate-max-pending ob)) (OutboxFull ob))
+      (t (let ((op (make-outboxop (outboxstate-next-seq ob) op-id table-id pk op-kind payload)))
+           (OutboxOk (append-pend ob op) op)))))
+
+  ;; Push op-id into the bounded FIFO acked dedup ring in O(1), evicting oldest when full.
+  (def- push-acked ((ob OutboxState) (op-id str)) -> OutboxState
+    (let* ((ad0 (outboxstate-acked-dedup ob)) (ao0 (outboxstate-acked-order ob))
+           (ah0 (outboxstate-ack-head ob)) (at0 (outboxstate-ack-tail ob))
+           (ev? (fx>= (len ad0) (outboxstate-max-dedup-history ob)))
+           (old (if ev? (get ao0 ah0) nil))
+           (ad1 (if (null old) ad0 (del ad0 old))) (ao1 (if ev? (del ao0 ah0) ao0))
+           (ah1 (if ev? (fx+ ah0 1) ah0)))
+      (make-outboxstate (outboxstate-pending-by-id ob) (outboxstate-pend-nodes ob)
+        (outboxstate-pend-head ob) (outboxstate-pend-tail ob) (outboxstate-next-seq ob)
+        (outboxstate-max-pending ob) (put ad1 op-id at0) (put ao1 at0 op-id)
+        ah1 (fx+ at0 1) (outboxstate-max-dedup-history ob))))
+
+  ;; Unlink seq from pend-nodes in O(1) and push op-id into the bounded FIFO acked dedup ring in O(1).
+  (def- unlink-and-record-ack ((ob OutboxState) (op-id str) (seq i64) (nd PendNode)) -> OutboxState
+    (let* ((pr (pendnode-prev nd)) (nx (pendnode-next nd)) (n0 (del (outboxstate-pend-nodes ob) seq))
+           (n1 (if (fx= pr 0) n0 (let ((pn (get n0 pr)))
+                 (if (null pn) n0 (put n0 pr (make-pendnode (pendnode-op pn) (pendnode-prev pn) nx))))))
+           (n2 (if (fx= nx 0) n1 (let ((nn (get n1 nx)))
+                 (if (null nn) n1 (put n1 nx (make-pendnode (pendnode-op nn) pr (pendnode-next nn)))))))
+           (hd (if (fx= pr 0) nx (outboxstate-pend-head ob))) (tl (if (fx= nx 0) pr (outboxstate-pend-tail ob))))
+      (push-acked
+        (make-outboxstate (del (outboxstate-pending-by-id ob) op-id) n2 hd tl (outboxstate-next-seq ob)
+          (outboxstate-max-pending ob) (outboxstate-acked-dedup ob) (outboxstate-acked-order ob)
+          (outboxstate-ack-head ob) (outboxstate-ack-tail ob) (outboxstate-max-dedup-history ob))
+        op-id)))
+
+  ;; O(1) keyed acknowledgement moving op-id from pending into the 1024-entry FIFO dedup ring.
+  (def outbox-ack ((ob OutboxState) (op-id str)) -> OutboxRes
+    (if (has (outboxstate-acked-dedup ob) op-id) (OutboxDup ob)
+      (let ((seq (get (outboxstate-pending-by-id ob) op-id)))
+        (if (null seq) (OutboxNotFound ob)
+          (let ((nd (get (outboxstate-pend-nodes ob) seq)))
+            (if (null nd) (OutboxNotFound ob) (OutboxAckOk (unlink-and-record-ack ob op-id seq nd) (pendnode-op nd))))))))
+
+  ;; Traverse live pend-nodes from pend-head in exact FIFO order in O(k) time (0 history scans).
+  (def- drain-loop ((nodes (map i64 PendNode)) (cur i64) (rem i64) (acc (list OutboxOp))) -> (list OutboxOp)
+    (if (or (fx= cur 0) (fx<= rem 0)) (reverse acc)
+      (let ((nd (get nodes cur)))
+        (if (null nd) (reverse acc) (drain-loop nodes (pendnode-next nd) (fx- rem 1) (cons (pendnode-op nd) acc))))))
+  (def outbox-drain ((ob OutboxState)) -> (list OutboxOp)
+    (drain-loop (outboxstate-pend-nodes ob) (outboxstate-pend-head ob) (len (outboxstate-pending-by-id ob)) nil))
+
+  ;; Canonical schemas for persisted outbox (101), monotonic sync cursor (102), and bounded acked dedup (103).
+  (def outbox-table-schema () -> dbt/TableSchema
+    (dbt/make-tableschema (OUTBOX-TABLE-ID) "tk_outbox" 1 "pk"
+      (list (dbt/make-coldef "pk" 'i64 nil "") (dbt/make-coldef "op_id" 'str nil "")
+            (dbt/make-coldef "target_tid" 'i64 nil "") (dbt/make-coldef "target_pk" 'i64 nil "")
+            (dbt/make-coldef "op_kind" 'str nil "") (dbt/make-coldef "payload" 'str nil "")) nil 'sync))
+  (def cursor-table-schema () -> dbt/TableSchema
+    (dbt/make-tableschema (CURSOR-TABLE-ID) "tk_sync_cursor" 1 "pk"
+      (list (dbt/make-coldef "pk" 'i64 nil "") (dbt/make-coldef "cursor" 'str nil "")
+            (dbt/make-coldef "last_seq" 'i64 nil "") (dbt/make-coldef "ack_seq" 'i64 nil "")) nil 'sync))
+  (def acked-table-schema () -> dbt/TableSchema
+    (dbt/make-tableschema (ACKED-TABLE-ID) "tk_acked" 1 "pk"
+      (list (dbt/make-coldef "pk" 'i64 nil "") (dbt/make-coldef "op_id" 'str nil "")) nil 'sync))
+
+  ;; Stage creation of outbox, sync-cursor, and bounded acked-dedup tables atomically in one pure DbTxn.
+  (def outbox-init-tables ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+    (match (st/db-txn-create-table tx (outbox-table-schema))
+      ((res/Err e) (dbt/db-err e ""))
+      ((res/Ok tx1)
+       (match (st/db-txn-create-table tx1 (cursor-table-schema))
+         ((res/Err e) (dbt/db-err e ""))
+         ((res/Ok tx2) (st/db-txn-create-table tx2 (acked-table-schema)))))))
+
+  ;; Extract string/i64 from DbVal, build cursor row (pk=1), and read existing (last_seq . ack_seq) in tx.
+  (def- val-str ((v dbt/DbVal)) -> str (match v ((dbt/DbText s) s) (_ "")))
+  (def- val-i64 ((v dbt/DbVal)) -> i64 (match v ((dbt/DbInt n) n) (_ 0)))
+  (def- cursor-row ((sync-cursor str) (last-seq i64) (ack-seq i64)) -> dbt/DbRow
+    (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText sync-cursor) (dbt/DbInt last-seq) (dbt/DbInt ack-seq))))
+  (def- read-cursor-meta ((tx st/DbTxn)) -> (pair st/DbTxn (pair i64 i64))
+    (match (st/db-txn-get tx (CURSOR-TABLE-ID) 1)
+      ((res/Err _) (cons tx (cons 0 0)))
+      ((res/Ok pr) (let ((vs (dbt/dbrow-vals (cdr pr)))) (cons (car pr) (cons (val-i64 (at vs 2)) (val-i64 (at vs 3))))))))
+
+  ;; Stage outbox row + strictly monotonic last_seq cursor update atomically into one pure DbTxn.
+  (def outbox-stage-txn ((tx st/DbTxn) (op OutboxOp) (sync-cursor str)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let* ((seq (outboxop-seq op)) (cm (read-cursor-meta tx))
+           (lseq (if (fx> seq (car (cdr cm))) seq (car (cdr cm))))
+           (row (dbt/make-dbrow seq (vec (dbt/DbInt seq) (dbt/DbText (outboxop-client-op-id op))
+                  (dbt/DbInt (outboxop-table-id op)) (dbt/DbInt (outboxop-pk op))
+                  (dbt/DbText (outboxop-op-kind op)) (dbt/DbText (outboxop-payload op))))))
+      (match (st/db-txn-put (car cm) (OUTBOX-TABLE-ID) row)
+        ((res/Err e) (dbt/db-err e ""))
+        ((res/Ok tx1) (st/db-txn-put tx1 (CURSOR-TABLE-ID) (cursor-row sync-cursor lseq (cdr (cdr cm))))))))
+
+  ;; Stage acked outbox delete + bounded tk_acked row (<=1024) + monotonic last_seq cursor in one pure DbTxn.
+  (def outbox-stage-ack-txn ((tx st/DbTxn) (op OutboxOp) (sync-cursor str)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let* ((seq (outboxop-seq op)) (cm (read-cursor-meta tx))
+           (lseq (if (fx> seq (car (cdr cm))) seq (car (cdr cm))))
+           (nack (fx+ (cdr (cdr cm)) 1)))
+      (match (st/db-txn-del (car cm) (OUTBOX-TABLE-ID) seq)
+        ((res/Err e) (dbt/db-err e ""))
+        ((res/Ok tx1)
+         (match (st/db-txn-put tx1 (ACKED-TABLE-ID)
+                  (dbt/make-dbrow nack (vec (dbt/DbInt nack) (dbt/DbText (outboxop-client-op-id op)))))
+           ((res/Err e) (dbt/db-err e ""))
+           ((res/Ok tx2)
+            (let ((tx3 (if (fx<= nack (OUTBOX-MAX-DEDUP-HISTORY)) tx2
+                         (match (st/db-txn-del tx2 (ACKED-TABLE-ID) (fx- nack (OUTBOX-MAX-DEDUP-HISTORY)))
+                           ((res/Ok txe) txe) ((res/Err _) tx2)))))
+              (st/db-txn-put tx3 (CURSOR-TABLE-ID) (cursor-row sync-cursor lseq nack)))))))))
+
+  ;; Rebuild pending queue and bounded acked dedup ring from ascending-PK snapshot rows in O(k).
+  (def- load-rows-loop ((rows (list dbt/DbRow)) (ob OutboxState)) -> OutboxState
+    (if (null rows) ob
+      (let* ((vs (dbt/dbrow-vals (car rows)))
+             (op (make-outboxop (val-i64 (at vs 0)) (val-str (at vs 1)) (val-i64 (at vs 2))
+                                (val-i64 (at vs 3)) (val-str (at vs 4)) (val-str (at vs 5)))))
+        (load-rows-loop (cdr rows) (append-pend ob op)))))
+  (def- load-acked-loop ((rows (list dbt/DbRow)) (ob OutboxState)) -> OutboxState
+    (if (null rows) ob (load-acked-loop (cdr rows) (push-acked ob (val-str (at (dbt/dbrow-vals (car rows)) 1))))))
+
+  ;; Reconstruct (OutboxState . sync-cursor) purely from a recovered db.store/DbSnap (monotonic next_seq + acked dedup).
+  (def outbox-load-from-snap ((snap st/DbSnap)) -> (pair OutboxState str)
+    (let* ((ob0 (load-rows-loop (st/db-snap-all-rows snap (OUTBOX-TABLE-ID)) (outbox-init)))
+           (ob1 (load-acked-loop (st/db-snap-all-rows snap (ACKED-TABLE-ID)) ob0)))
+      (match (st/db-snap-get snap (CURSOR-TABLE-ID) 1)
+        ((res/Err _) (cons ob1 ""))
+        ((res/Ok crow)
+         (let* ((vs (dbt/dbrow-vals crow)) (cstr (val-str (at vs 1))) (lseq (val-i64 (at vs 2)))
+                (nseq (if (fx>= lseq (outboxstate-next-seq ob1)) (fx+ lseq 1) (outboxstate-next-seq ob1))))
+           (cons (make-outboxstate (outboxstate-pending-by-id ob1) (outboxstate-pend-nodes ob1)
+                   (outboxstate-pend-head ob1) (outboxstate-pend-tail ob1) nseq (outboxstate-max-pending ob1)
+                   (outboxstate-acked-dedup ob1) (outboxstate-acked-order ob1)
+                   (outboxstate-ack-head ob1) (outboxstate-ack-tail ob1) (outboxstate-max-dedup-history ob1))
+                 cstr)))))))

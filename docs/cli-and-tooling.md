@@ -80,7 +80,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make test-web`:** Runs the AlienWeb test suite (`tests/web/run_web_tests.aln $(WEB_TEST_ARGS)`).
 - **`make test-mvc` / `test-mvc-fast`:** Runs the AlienMVC core, full-stack, and `alien-mvc` CLI test suites (`tests/mvc/run_mvc_tests.aln`; `test-mvc-fast` runs the parallel `--fast` tier).
 - **`make test-db` / `test-dw` / `test-dw-stream`:** Runs the parallel AlienDB suites (`tests/db/run_all_db_tests.aln`), the AlienDW warehouse suite (`tests/run_pkg_test.aln dw`), or the C11 `rt_dw_stream` host test (`test-dw-stream`).
-- **`make test-touch` / `test-browser` / `test-ml-cpu`:** Runs the consolidated AlienTouch (`tests/touch/run_touch_tests.aln`), AlienBrowser (`tests/browser/run_browser_tests.aln`), or parallel Alien-ML CPU fast (`tests/ml/run_ml_tests.aln --fast cpu`) regression suites.
+- **`make test-touch` / `test-touch-kit` / `test-browser` / `test-ml-cpu`:** Runs the consolidated AlienTouch (`tests/touch/run_touch_tests.aln`), opt-in AlienTouch Kit (`tests/touch_kit/run_touch_kit_tests.aln`), AlienBrowser (`tests/browser/run_browser_tests.aln`), or parallel Alien-ML CPU fast (`tests/ml/run_ml_tests.aln --fast cpu`) regression suites.
 - **`make ml-runtime`:** Builds the native Alien-ML host-device runtime (`alien-ml-rt` and `libalien_ml_rt.so`).
   - **PTX packing:** `make ml-runtime` runs [`tools/scripts/pack-ptx.aln`](../tools/scripts/pack-ptx.aln) through `build/alien-run` and compiles both binaries from a generated overlay (`ext/ml/build/ptx_z/`, with `MANIFEST.txt` and the `rt_ptxz_pool.h` blob registry) in which every large embedded PTX literal is an LZMA blob; [`ext/ml/rt_ptx_codec.h`](../ext/ml/rt_ptx_codec.h) decodes a registered blob only when its module is loaded (about 12 ms per decoded MB, once per module) and frees it right after `cuModuleLoadDataEx`, so each binary is about 10 MB instead of about 47 MB. The `ext/ml` sources stay unchanged; `ML_RT_PACK_PTX=0` builds them directly as plain C without the Alien toolchain, and toggling it rebuilds both binaries.
 - **`make ml-mobile-runtime`:** Builds the [on-device ML runtime](ALIEN-ML-MOBILE-DESIGN.md)'s C11 executor objects (`build/ml_mobile/libampk.a`, the `full` profile: text + speech + vision sharing `ampk_ops_full_attn.c`, with `-DAMPK_SPEECH_STRONG=1 -DAMPK_VISION_STRONG=1` on the cold units) with contraction/fast-math off and no LTO. AArch64 hosts pin baseline ARMv8-A for every unit and `-march=armv8.2-a+dotprod` for DotProd (`-mcpu=generic` on Apple).
@@ -1174,7 +1174,10 @@ All major subsystem and formal-verification runners support parallel execution a
   - **Runner / Behavior:** [Native ALDW streaming C ABI](ALIEN-DW-GUIDE.md#live-aldw-batch-streaming): CPU validation and live CUDA parity and throughput on supported devices
   - **Parallelism & Tier Knobs:** `CC`
 - **`make test-touch`:**
-  - **Runner / Behavior:** `tests/touch/run_touch_tests.aln` (consolidated mobile VM/AOT/Wasm32/MVC suite)
+  - **Runner / Behavior:** `tests/touch/run_touch_tests.aln` (consolidated mobile VM/AOT/Wasm32/MVC suite) plus `make test-touch-kit`
+  - **Parallelism & Tier Knobs:** none
+- **`make test-touch-kit`:**
+  - **Runner / Behavior:** `tests/touch_kit/run_touch_kit_tests.aln` (AlienTouch Kit opt-in UI & App Services unit, parity, zero-bloat, and Web companion adapter suite)
   - **Parallelism & Tier Knobs:** none
 - **`make test-touch-native-codegen`:**
   - **Runner / Behavior:** `tests/touch/test_native_codegen_parity.aln` (4-engine `ATOB v2` semantic parity across `AMBC v1`, `C11 AOT`, `swiftc` Swift 6, and `kotlinc`/JVM 21 Kotlin, compiled-C constant drift check, multi-unit coexistence, binary `.class` checks, and atomic eject/asset containment security tests)

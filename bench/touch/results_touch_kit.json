@@ -1,0 +1,135 @@
+{
+  "schema": "alientouch.touch_kit.results.v1",
+  "host": "linux-x86_64",
+  "kit_loc": {
+    "std_files": 11,
+    "std_loc": 2506,
+    "mob_files": 8,
+    "mob_loc": 922,
+    "mob_loc_budget": 950,
+    "total_kit_files": 19,
+    "total_kit_loc": 3428,
+    "total_kit_loc_budget": 3440
+  },
+  "amdp_v1_showcase_8frag": {
+    "slab": "AM_SLAB_FEED",
+    "fragments": 8,
+    "edit": "showcase-header-view: TouchKit -> TouchKit Live",
+    "loc": 1337,
+    "compiler_cold_ms": 5.210,
+    "compiler_inc_1fn_ms": 0.130,
+    "amdp_compile_median_ms": 0.130,
+    "compiler_noop_ms": 0.065,
+    "speedup_vs_cold": 39.9,
+    "full_ambc_bytes": 48862,
+    "amdp_delta_bytes": 337,
+    "amdp_reverse_delta_bytes": 308,
+    "inc_mode_counts": {
+      "INC_MODE_NOOP": 0,
+      "INC_MODE_FAST": 15,
+      "INC_MODE_FULL": 0,
+      "INC_MODE_SCHEMA": 0
+    },
+    "noop_mode_counts": {
+      "INC_MODE_NOOP": 15,
+      "INC_MODE_FAST": 0,
+      "INC_MODE_FULL": 0,
+      "INC_MODE_SCHEMA": 0
+    },
+    "host_apply_delta_ms": 0.712,
+    "host_reload_commit_ms": 0.569,
+    "host_apply_total_ms": 1.280,
+    "amdp_host_apply_median_ms": 1.280,
+    "native_compile_plus_host_apply_ms": 1.410,
+    "scope_note": "compiler_inc_1fn_ms measures native x86-64 AMDP v1 compiler delta generation only; host_apply_total_ms measures am_bc_apply_delta + am_app_hot_reload_live + am_app_commit separately (excluding platform display paint)."
+  },
+  "wasm32_aot_ladder": {
+    "demo_assets_excluded": true,
+    "showcase_aot_wasm_raw_bytes": 49092,
+    "showcase_aot_wasm_gz9_bytes": 17957,
+    "theme_only": {
+      "raw_bytes": 3233,
+      "gz9_bytes": 1771,
+      "budget_raw_bytes": 8192,
+      "budget_gz9_bytes": 4096,
+      "within_budget": true
+    },
+    "nav_forms_list": {
+      "raw_bytes": 8654,
+      "gz9_bytes": 4015,
+      "budget_raw_bytes": 28672,
+      "budget_gz9_bytes": 12288,
+      "within_budget": true
+    },
+    "showcase_8frag": {
+      "raw_bytes": 49092,
+      "gz9_bytes": 17957,
+      "budget_raw_bytes": 49152,
+      "budget_gz9_bytes": 18432,
+      "within_budget": true
+    }
+  },
+  "web_runtime_layers": {
+    "demo_assets_excluded": true,
+    "web_adapter_core_raw_bytes": 29320,
+    "web_adapter_core_gz9_bytes": 10211,
+    "web_adapter_scroll_raw_bytes": 10183,
+    "web_adapter_scroll_gz9_bytes": 2773,
+    "alien_touch_core_wasm": {
+      "raw_bytes": 68014,
+      "gz9_bytes": 31288
+    },
+    "core_web_js_split_7": {
+      "raw_bytes": 54840,
+      "gz9_bytes": 23489
+    },
+    "companion_core": {
+      "files": [
+        "ext/touch_kit/web/touch_kit_web.mjs",
+        "ext/touch_kit/web/touch_kit.css"
+      ],
+      "touch_kit_web_mjs_raw_bytes": 28064,
+      "touch_kit_web_mjs_gz9_bytes": 9688,
+      "touch_kit_css_raw_bytes": 1256,
+      "touch_kit_css_gz9_bytes": 523,
+      "raw_bytes": 29320,
+      "gz9_bytes": 10211,
+      "budget_raw_bytes": 30720,
+      "budget_gz9_bytes": 10240,
+      "static_scroll_import": false,
+      "within_budget": true
+    },
+    "companion_scroll_opt_in": {
+      "files": [
+        "ext/touch_kit/web/touch_kit_scroll.mjs"
+      ],
+      "raw_bytes": 10183,
+      "gz9_bytes": 2773,
+      "budget_raw_bytes": 12288,
+      "budget_gz9_bytes": 3584,
+      "within_budget": true
+    }
+  },
+  "showcase_gif": {
+    "path": "docs/assets/touch-kit-showcase.gif",
+    "width": 640,
+    "height": 480,
+    "frames": 12,
+    "bytes": 246217,
+    "max_bytes": 512000,
+    "live_executed": true
+  },
+  "lean_proofs": {
+    "extracted_roots": 18,
+    "public_theorems": 22,
+    "total_theorems": 96,
+    "wcag_contrast_error_lt_4_proved": true,
+    "sorry_count": 0,
+    "axiom_count": 0
+  },
+  "mobile_safari_ios_simulator": {
+    "status": "PASS",
+    "device": "iPhone 17 Pro (iOS 26.2 Simulator, 1206x2622 portrait)",
+    "verified": "All Wasm32 + ESM + bundled PNG card assets loaded 200 OK, clean Light theme virtual grid, buttons, circular avatars, and SVG bottom tab bar rendered with zero horizontal overflow or clipping."
+  }
+}
