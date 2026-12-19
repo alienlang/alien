@@ -31,100 +31,100 @@ C and Rust arms are not defined for MIME and cron. The smaller fixture grammar i
 
 ## Measured results
 
-Median end-to-end wall time in milliseconds on one pinned AMD EPYC Genoa logical CPU, nine interleaved rounds. Start/end one-minute load averages were 42.65 and 34.96 on a 192-vCPU host. [Raw results](results.json) include all wall, CPU, peak RSS and Alien allocation samples. The two measured Alien ELF files were byte-identical after rebasing onto `c68ca4fc2`.
+Median end-to-end wall time in milliseconds on pinned logical CPU `136`, nine interleaved rounds, GCC 15.2.1, `rustc 1.99.1`, Go 1.27.3, Node v24.19.0, Python 3.12.15, and Clang 21.1.0 C ASan+UBSan+LSan clean (all compiled and Python arms `med/min <= 1.114`; Node `cron` `1.365` without affecting rank). Start/end one-minute load averages were `14.68` and `13.10`. [Raw results](results.json) include all wall, CPU, peak RSS, and Alien allocation samples, comparing pre-`#1036` (`alien-before`) against `#1036` (`alien-after`).
 
-- **Dijkstra:**
-  - **Alien before:** 67.9
-  - **Alien after:** 61.6
-  - **Wall change:** -9.3%
-  - **C:** 19.1
-  - **Rust:** 19.1
-  - **Go:** 18.8
-  - **Node:** 87.5
-  - **Python:** 262.5
-- **BFS:**
-  - **Alien before:** 50.8
-  - **Alien after:** 45.9
-  - **Wall change:** -9.6%
-  - **C:** 10.6
-  - **Rust:** 11.8
-  - **Go:** 9.4
-  - **Node:** 71.2
-  - **Python:** 195.0
-- **Tarjan SCC:**
-  - **Alien before:** 57.2
-  - **Alien after:** 52.0
-  - **Wall change:** -9.1%
-  - **C:** 10.0
-  - **Rust:** 12.6
-  - **Go:** 9.8
-  - **Node:** 83.0
-  - **Python:** 303.3
-- **Topological sort:**
-  - **Alien before:** 30.8
-  - **Alien after:** 28.1
-  - **Wall change:** -8.8%
-  - **C:** 8.9
-  - **Rust:** 11.1
-  - **Go:** 10.3
-  - **Node:** 81.6
-  - **Python:** 174.9
-- **Kruskal MST:**
-  - **Alien before:** 205.4
-  - **Alien after:** 87.7
-  - **Wall change:** -57.3%
-  - **C:** 69.9
-  - **Rust:** 13.2
-  - **Go:** 39.0
-  - **Node:** 173.8
-  - **Python:** 426.2
-- **Dinic max flow:**
-  - **Alien before:** 551.7
-  - **Alien after:** 385.3
-  - **Wall change:** -30.2%
-  - **C:** 106.3
-  - **Rust:** 277.1
-  - **Go:** 240.9
-  - **Node:** 283.9
-  - **Python:** 3865.7
-- **URI:**
-  - **Alien before:** 249.8
-  - **Alien after:** 229.0
-  - **Wall change:** -8.3%
-  - **C:** 52.6
-  - **Rust:** 73.3
-  - **Go:** 239.5
-  - **Node:** 1023.9
-  - **Python:** 5740.5
-- **CIDR:**
-  - **Alien before:** 113.4
-  - **Alien after:** 87.8
-  - **Wall change:** -22.6%
-  - **C:** 26.0
-  - **Rust:** 43.3
-  - **Go:** 39.8
-  - **Node:** 566.1
-  - **Python:** 2791.0
-- **MIME:**
-  - **Alien before:** 86.6
-  - **Alien after:** 80.5
-  - **Wall change:** -7.1%
+- **Dijkstra (`#1` overall):**
+  - **Alien before:** 21.85
+  - **Alien after:** **14.29** (**1.16x** C, **1.44x** Go, **1.56x** Rust)
+  - **Wall change:** -34.6%
+  - **C:** 16.60
+  - **Rust:** 22.24
+  - **Go:** 20.51
+  - **Node:** 85.57
+  - **Python:** 244.51
+- **BFS (`#1` overall):**
+  - **Alien before:** 12.39
+  - **Alien after:** **7.82** (**1.45x** C, **1.54x** Go, **1.70x** Rust)
+  - **Wall change:** -36.9%
+  - **C:** 11.32
+  - **Rust:** 13.30
+  - **Go:** 12.07
+  - **Node:** 69.33
+  - **Python:** 174.19
+- **Tarjan SCC (`#1` overall):**
+  - **Alien before:** 11.98
+  - **Alien after:** **7.22** (**1.52x** C, **1.62x** Go, **1.87x** Rust)
+  - **Wall change:** -39.7%
+  - **C:** 10.97
+  - **Rust:** 13.49
+  - **Go:** 11.69
+  - **Node:** 78.22
+  - **Python:** 271.24
+- **Topological sort (`#1` overall):**
+  - **Alien before:** 10.64
+  - **Alien after:** **8.03** (**1.10x** C, **1.41x** Go, **1.47x** Rust)
+  - **Wall change:** -24.5%
+  - **C:** 8.84
+  - **Rust:** 11.82
+  - **Go:** 11.32
+  - **Node:** 81.00
+  - **Python:** 163.85
+- **Kruskal MST (`#1` overall):**
+  - **Alien before:** 16.13
+  - **Alien after:** **15.61** (**1.05x** Rust, **2.48x** Go, **4.59x** C)
+  - **Wall change:** -3.3%
+  - **C:** 71.61
+  - **Rust:** 16.45
+  - **Go:** 38.74
+  - **Node:** 183.12
+  - **Python:** 445.27
+- **Dinic max flow (`#1` overall):**
+  - **Alien before:** 87.09
+  - **Alien after:** **40.68** (**2.09x** C, **5.56x** Go, **5.78x** Rust)
+  - **Wall change:** -53.3%
+  - **C:** 85.19
+  - **Rust:** 234.93
+  - **Go:** 226.17
+  - **Node:** 272.18
+  - **Python:** 2,709.77
+- **URI (`#1` overall):**
+  - **Alien before:** 108.26
+  - **Alien after:** **70.26** (**1.03x** C, **1.25x** Rust, **3.91x** Go)
+  - **Wall change:** -35.1%
+  - **C:** 72.56
+  - **Rust:** 88.06
+  - **Go:** 275.04
+  - **Node:** 1,101.00
+  - **Python:** 3,698.77
+- **CIDR (`+1.3%` near-tie vs C; beats Go `1.74x` and Rust `1.86x`):**
+  - **Alien before:** 38.73
+  - **Alien after:** 27.19
+  - **Wall change:** -29.8%
+  - **C:** 26.85
+  - **Rust:** 50.44
+  - **Go:** 47.19
+  - **Node:** 663.65
+  - **Python:** 2,402.89
+- **MIME (`#1` overall):**
+  - **Alien before:** 74.58
+  - **Alien after:** **73.62** (**1.85x** Go, **4.01x** Node)
+  - **Wall change:** -1.3%
   - **C:** n/a
   - **Rust:** n/a
-  - **Go:** 116.1
-  - **Node:** 266.1
-  - **Python:** 27005.3
-- **Cron:**
-  - **Alien before:** 61.3
-  - **Alien after:** 8.1
-  - **Wall change:** -86.8%
+  - **Go:** 136.09
+  - **Node:** 295.36
+  - **Python:** 22,370.34
+- **Cron (`#1` overall):**
+  - **Alien before:** 3.58
+  - **Alien after:** **3.63** (**1.12x** Go, **25.62x** Node)
+  - **Wall change:** +1.4%
   - **C:** n/a
   - **Rust:** n/a
-  - **Go:** 3.5
-  - **Node:** 85.9
-  - **Python:** 147.8
+  - **Go:** 4.05
+  - **Node:** 92.95
+  - **Python:** 150.46
 
-All 66 workload/arm pairs matched the canonical SHA-256, and all 594 timed runs returned the expected output signature. URI and CIDR cumulative managed allocations dropped 42.5% and 24.4%, respectively; none of the Alien peak RSS medians moved materially. MIME had the lowest median of its applicable arms. URI's 4.4% median lead over Go is within Go's sample dispersion. The native graph, CIDR and cron gaps are still substantial.
+All 66 workload/arm pairs matched the canonical SHA-256, and all 594 timed runs returned the expected output signature. Alien leads 9 of 10 workloads overall (`dijkstra`, `bfs`, `scc`, `topo`, `mst`, `flow`, `uri`, `mime`, `cron`), with `cidr` sitting within `+1.3%` of C (`27.19` vs `26.85 ms`, beating Rust `50.44` and Go `47.19 ms`).
 
 ## What changed in Alien
 
