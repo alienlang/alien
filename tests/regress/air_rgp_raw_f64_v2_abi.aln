@@ -1,0 +1,63 @@
+;; regress: modes=o1,o2,gc64k,a64,eval
+;; Verify recursive guard peeling (RGP) skips non-legacy ABI functions (`raw-f64-v2`
+;; Tier-1 9-f64 and Tier-2 16-f64 workers) so wrapper tailcalls never drop `(abi ...)`
+;; or leak raw f64 bits into GC-scanned `tc->extra_args`, while still handling legacy-ABI
+;; recursive list Takeuchi cleanly.
+
+;; Build a countdown list of length `n`.
+(def- make-list ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (make-list (fx- n 1) (cons n acc))))
+
+;; Return true when list `x` is strictly shorter than list `y`.
+(def- shorter-than ((x (list i64)) (y (list i64))) -> bool
+  (cond
+    ((null y) nil)
+    ((null x) t)
+    (t (shorter-than (cdr x) (cdr y)))))
+
+;; Legacy-ABI recursive list Takeuchi (remains eligible for RGP).
+(def- list-tak ((x (list i64)) (y (list i64)) (z (list i64))) -> (list i64)
+  (if (shorter-than y x)
+    (list-tak (list-tak (cdr x) y z)
+              (list-tak (cdr y) z x)
+              (list-tak (cdr z) x y))
+    z))
+
+;; Tier-1 `raw-f64-v2` (9 raw f64 params) recursive guard-peeling candidate.
+(def- tak9 ((x (list i64)) (y (list i64)) (z (list i64))
+            (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64)
+            (a5 f64) (a6 f64) (a7 f64) (a8 f64)) -> f64
+  (if (shorter-than y x)
+    (f64+ (tak9 (cdr x) y z a1 a2 a3 a4 a5 a6 a7 a8 a0)
+          (tak9 (cdr y) z x a8 a0 a1 a2 a3 a4 a5 a6 a7))
+    a8))
+
+;; Tier-2 `raw-f64-v2` (16 raw f64 params, stack-passed arg #16) recursive guard-peeling candidate.
+(def- tak16 ((x (list i64)) (y (list i64)) (z (list i64))
+             (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64)
+             (a5 f64) (a6 f64) (a7 f64) (a8 f64) (a9 f64)
+             (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64)) -> f64
+  (if (shorter-than y x)
+    (f64+ (tak16 (cdr x) y z a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a0)
+          (tak16 (cdr y) z x a15 a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14))
+    a15))
+
+;; Allocate enough short-lived lists to trigger minor GC cycles (especially under gc64k).
+(def- gc-churn ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let ((xs (make-list 256 (list))))
+      (gc-churn (fx- n 1) (fx+ acc (car xs))))))
+
+;; Main test entrypoint returning deterministic results across all modes.
+(def main ()
+  (let* ((lx (make-list 4 (list)))
+         (ly (make-list 2 (list)))
+         (lz (make-list 1 (list)))
+         ;; IEEE-754 bits 0x3ff0000000000001 (low tag bits 001 = pair pointer tag if mis-scanned as a root).
+         (tag1-f64 (f64+ 1.0 2.220446049250313e-16))
+         (r-list (length (list-tak (make-list 6 (list)) (make-list 4 (list)) (make-list 2 (list)))))
+         (r9 (tak9 lx ly lz 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 tag1-f64))
+         (gc1 (gc-churn 40 0))
+         (r16 (tak16 lx ly lz 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 1600.0))
+         (gc2 (gc-churn 40 0)))
+    (list r-list r9 gc1 r16 gc2)))
