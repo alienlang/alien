@@ -3,7 +3,7 @@
 
 (module fsm_layout
   (export
-    VOCAB_MAGIC GRAM_MAGIC MATCHER_MAGIC ABI_VERSION
+    VOCAB_MAGIC GRAM_MAGIC MATCHER_MAGIC MATCHER_MAGIC_LO MATCHER_MAGIC_HI ABI_VERSION
     MAX_VOCAB MAX_EOS MAX_RULES MAX_STATES MAX_CLASSES MAX_STACK_DEPTH BASE_PUSH_CAP
     MAX_PMAX MAX_UNDO MAX_SAVED_FRAMES MAX_TREE_NODES CACHE_SLOTS CACHE_POOL_CAP
     MAX_SPARSE_BASE MAX_DELTA_CACHE_LEN MAX_TOTAL_UNCERTAIN MAX_DFA_STATES
@@ -29,18 +29,22 @@
     GH_OFF_STATE_DESC GH_OFF_SPARSE_POOL GH_OFF_DENSE_POOL GH_OFF_UNC_POOL
     GH_LEN_SPARSE_POOL GH_LEN_DENSE_POOL GH_LEN_UNC_POOL
     GH_HDR_SIZE STATE_DESC_SIZE
-    ;; Matcher header offsets
-    MH_MAGIC MH_VERSION MH_TOTAL_BYTES MH_VOCAB_PTR MH_GRAM_PTR MH_GRAM_CAP
-    MH_MAX_DEPTH MH_CUR_RULE MH_CUR_STATE MH_SP MH_TERMINATED
-    MH_UNDO_HEAD MH_UNDO_TAIL MH_UNDO_COUNT MH_FRAME_HEAD MH_FRAME_TAIL MH_FRAME_USED
-    MH_POOL_TOP MH_POOL_EPOCH MH_VOCAB_SIZE MH_MASK_WORDS_U64 MH_MASK_WORDS_U32
+    ;; Matcher header offsets (cache-line packed i32 scalars + resolved pointers)
+    MH_MAGIC MH_MAGIC_HI MH_VERSION MH_TOTAL_BYTES
+    MH_CUR_RS MH_CUR_ST MH_CUR_G MH_MAX_DEPTH
+    MH_VOCAB_SIZE MH_MASK_WORDS_U64 MH_MASK_WORDS_U32 MH_NUM_EOS
+    MH_NUM_CLASSES MH_FUEL_LIM MH_POOL_TOP MH_POOL_EPOCH
+    MH_M_END MH_VOCAB_PTR MH_V_END MH_GRAM_PTR MH_G_END
+    MH_P_SDESC MH_P_SPPOOL MH_P_DNPOOL
+    MH_P_EOFOK MH_P_EOSIDS MH_P_STK MH_P_CSLOTS MH_P_CPOOL MH_P_ZROW
     MH_CACHE_HITS MH_CACHE_MISSES
-    MH_OFF_STACK MH_OFF_EOF_OK MH_OFF_STAGE MH_OFF_UNDO_LOG MH_OFF_SAVED_FRAMES
-    MH_OFF_TREE_UNDO MH_OFF_TREE_FRAMES MH_OFF_TREE_SCRATCH
-    MH_OFF_CACHE_SLOTS MH_OFF_CACHE_POOL MH_OFF_STAGING_ROW MH_OFF_ZERO_ROW
-    MH_P_B2C MH_P_CTRANS MH_P_RBASE MH_P_RSTART MH_P_ISACC MH_P_SDESC
-    MH_P_SPPOOL MH_P_DNPOOL MH_P_UNPOOL MH_P_TOFF MH_P_TBYTES MH_P_ISEOS
-    MH_P_SPEC MH_P_EOSIDS MH_NUM_EOS MH_NUM_CLASSES MH_FUEL_LIM
+    MH_P_ISEOS MH_P_SPEC MH_P_TOFF MH_P_TBYTES MH_P_B2C MH_P_CTRANS MH_P_RBASE MH_P_RSTART
+    MH_P_ISACC MH_P_STG MH_P_ULOG MH_P_RING
+    MH_UNDO_HEAD MH_UNDO_TAIL MH_UNDO_COUNT MH_FRAME_HEAD MH_FRAME_TAIL MH_FRAME_USED
+    MH_P_UNPOOL
+    MH_P_TUND MH_P_TFRM MH_P_TSCR MH_P_ROW MH_GRAM_CAP
+    MH_O_EOFOK MH_O_STG MH_O_TUND MH_O_TFRM MH_O_TSCR
+    MH_ENV_LO MH_ENV_HI MH_O_ULOG
     MH_HDR_SIZE UNDO_ENTRY_SIZE CACHE_SLOT_SIZE
     ;; Helpers
     align8 align64 mask-words-u64 mask-words-u32
@@ -55,6 +59,8 @@
   (def VOCAB_MAGIC () -> i64 18362819472619057)
   (def GRAM_MAGIC () -> i64 18362819472619058)
   (def MATCHER_MAGIC () -> i64 18362819472619059)
+  (def MATCHER_MAGIC_LO () -> i64 331183667)
+  (def MATCHER_MAGIC_HI () -> i64 4275427)
   (def ABI_VERSION () -> i64 1)
 
   ;; Hard architectural limits (Section 2.1, 3.2, 5.1, 6.2)
@@ -174,61 +180,79 @@
   ;; +28: reserved1
   (def STATE_DESC_SIZE () -> i64 32)
 
-  ;; Matcher header (40 x 8 = 320 bytes, aligned to 64 bytes)
+  ;; Matcher header (448 bytes, 64-byte aligned, cache-line packed for hot decode paths)
+  ;; Cache line 0 (0..63): validation + packed DPDA cursor + hot i32 scalars
   (def MH_MAGIC () -> i64 0)
+  (def MH_MAGIC_HI () -> i64 4)
   (def MH_VERSION () -> i64 8)
-  (def MH_TOTAL_BYTES () -> i64 16)
-  (def MH_VOCAB_PTR () -> i64 24)
-  (def MH_GRAM_PTR () -> i64 32)
-  (def MH_GRAM_CAP () -> i64 40)
-  (def MH_MAX_DEPTH () -> i64 48)
-  (def MH_CUR_RULE () -> i64 56)
-  (def MH_CUR_STATE () -> i64 64)
-  (def MH_SP () -> i64 72)
-  (def MH_TERMINATED () -> i64 80)
-  (def MH_UNDO_HEAD () -> i64 88)
-  (def MH_UNDO_TAIL () -> i64 96)
-  (def MH_UNDO_COUNT () -> i64 104)
-  (def MH_FRAME_HEAD () -> i64 112)
-  (def MH_FRAME_TAIL () -> i64 120)
-  (def MH_FRAME_USED () -> i64 128)
-  (def MH_POOL_TOP () -> i64 136)
-  (def MH_POOL_EPOCH () -> i64 144)
-  (def MH_VOCAB_SIZE () -> i64 152)
-  (def MH_MASK_WORDS_U64 () -> i64 160)
-  (def MH_MASK_WORDS_U32 () -> i64 168)
+  (def MH_TOTAL_BYTES () -> i64 12)
+  (def MH_CUR_RS () -> i64 16)
+  (def MH_CUR_ST () -> i64 20)
+  (def MH_CUR_G () -> i64 24)
+  (def MH_MAX_DEPTH () -> i64 28)
+  (def MH_VOCAB_SIZE () -> i64 32)
+  (def MH_MASK_WORDS_U64 () -> i64 36)
+  (def MH_MASK_WORDS_U32 () -> i64 40)
+  (def MH_NUM_EOS () -> i64 44)
+  (def MH_NUM_CLASSES () -> i64 48)
+  (def MH_FUEL_LIM () -> i64 52)
+  (def MH_POOL_TOP () -> i64 56)
+  (def MH_POOL_EPOCH () -> i64 60)
+  ;; Cache line 1 (64..127): precomputed disjointness bounds + base-mask pointers
+  (def MH_M_END () -> i64 64)
+  (def MH_VOCAB_PTR () -> i64 72)
+  (def MH_V_END () -> i64 80)
+  (def MH_GRAM_PTR () -> i64 88)
+  (def MH_G_END () -> i64 96)
+  (def MH_P_SDESC () -> i64 104)
+  (def MH_P_SPPOOL () -> i64 112)
+  (def MH_P_DNPOOL () -> i64 120)
+  ;; Cache line 2 (128..191): delta-cache + EOS + telemetry
+  (def MH_P_EOFOK () -> i64 128)
+  (def MH_P_EOSIDS () -> i64 136)
+  (def MH_P_STK () -> i64 144)
+  (def MH_P_CSLOTS () -> i64 152)
+  (def MH_P_CPOOL () -> i64 160)
+  (def MH_P_ZROW () -> i64 168)
   (def MH_CACHE_HITS () -> i64 176)
   (def MH_CACHE_MISSES () -> i64 184)
-  (def MH_OFF_STACK () -> i64 192)
-  (def MH_OFF_EOF_OK () -> i64 200)
-  (def MH_OFF_STAGE () -> i64 208)
-  (def MH_OFF_UNDO_LOG () -> i64 216)
-  (def MH_OFF_SAVED_FRAMES () -> i64 224)
-  (def MH_OFF_TREE_UNDO () -> i64 232)
-  (def MH_OFF_TREE_FRAMES () -> i64 240)
-  (def MH_OFF_TREE_SCRATCH () -> i64 248)
-  (def MH_OFF_CACHE_SLOTS () -> i64 256)
-  (def MH_OFF_CACHE_POOL () -> i64 264)
-  (def MH_OFF_STAGING_ROW () -> i64 272)
-  (def MH_OFF_ZERO_ROW () -> i64 280)
-  ;; Cached resolved pointers (eliminates 15+ header loads/adds per hot call!)
-  (def MH_P_B2C () -> i64 288)
-  (def MH_P_CTRANS () -> i64 296)
-  (def MH_P_RBASE () -> i64 304)
-  (def MH_P_RSTART () -> i64 312)
-  (def MH_P_ISACC () -> i64 320)
-  (def MH_P_SDESC () -> i64 328)
-  (def MH_P_SPPOOL () -> i64 336)
-  (def MH_P_DNPOOL () -> i64 344)
-  (def MH_P_UNPOOL () -> i64 352)
-  (def MH_P_TOFF () -> i64 360)
-  (def MH_P_TBYTES () -> i64 368)
-  (def MH_P_ISEOS () -> i64 376)
-  (def MH_P_SPEC () -> i64 384)
-  (def MH_P_EOSIDS () -> i64 392)
-  (def MH_NUM_EOS () -> i64 400)
-  (def MH_NUM_CLASSES () -> i64 408)
-  (def MH_FUEL_LIM () -> i64 416)
+  ;; Cache line 3 (192..255): accept_token & byte-step pointers
+  (def MH_P_ISEOS () -> i64 192)
+  (def MH_P_SPEC () -> i64 200)
+  (def MH_P_TOFF () -> i64 208)
+  (def MH_P_TBYTES () -> i64 216)
+  (def MH_P_B2C () -> i64 224)
+  (def MH_P_CTRANS () -> i64 232)
+  (def MH_P_RBASE () -> i64 240)
+  (def MH_P_RSTART () -> i64 248)
+  ;; Cache line 4 (256..319): undo ring + staging + uncertain pool
+  (def MH_P_ISACC () -> i64 256)
+  (def MH_P_STG () -> i64 264)
+  (def MH_P_ULOG () -> i64 272)
+  (def MH_P_RING () -> i64 280)
+  (def MH_UNDO_HEAD () -> i64 288)
+  (def MH_UNDO_TAIL () -> i64 292)
+  (def MH_UNDO_COUNT () -> i64 296)
+  (def MH_FRAME_HEAD () -> i64 300)
+  (def MH_FRAME_TAIL () -> i64 304)
+  (def MH_FRAME_USED () -> i64 308)
+  (def MH_P_UNPOOL () -> i64 312)
+  ;; Cache line 5 (320..383): tree scratch + staging row + gram cap
+  (def MH_P_TUND () -> i64 320)
+  (def MH_P_TFRM () -> i64 328)
+  (def MH_P_TSCR () -> i64 336)
+  (def MH_P_ROW () -> i64 344)
+  (def MH_GRAM_CAP () -> i64 352)
+  ;; Compact i32 byte offsets of m-internal sub-arenas (eliminates read-ptr56 + null checks in leaf clones!)
+  (def MH_O_EOFOK () -> i64 360)
+  (def MH_O_STG () -> i64 364)
+  (def MH_O_TUND () -> i64 368)
+  (def MH_O_TFRM () -> i64 372)
+  (def MH_O_TSCR () -> i64 376)
+  ;; Bounding envelope [min(m,v,g), max(m_end,v_end,g_end)) for 1-check O(1) disjointness fast path!
+  (def MH_ENV_LO () -> i64 384)
+  (def MH_ENV_HI () -> i64 392)
+  (def MH_O_ULOG () -> i64 400)
   (def MH_HDR_SIZE () -> i64 448)
 
   ;; UndoEntry: 16 bytes:
