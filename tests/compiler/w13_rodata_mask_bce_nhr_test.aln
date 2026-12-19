@@ -1,0 +1,245 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/w13_rodata_mask_bce_nhr_test.aln -- Wave 13 compiler regression gate:
+;;;   1. Static .rodata `vec-ref` and `at` masked BCE (`xa-air-h2l-mask-inb-p` / `xa-air-h2l-cvi-inb-p`):
+;;;      - AIR-L check: proven masks `0 <= m < vlen` (direct, commuted, non-pow2, and `u8`/`l.and`) emit
+;;;        zero `rt_b_vec_ref`, zero LUT vec-len `(i 3)` load, and zero bounds `(trap` on the LUT access,
+;;;        while negative-control `lut-unmasked` emits both `rt_b_vec_ref` and a vec-len load;
+;;;      - Soundness & parity at -O1, -O2, -O2 --verify-ir: negative masks, `m == vlen`, empty `#()`,
+;;;        negative-index `-1`, BigInt/float/string/nil indices, and mutated vector copies behave identically
+;;;        and trap cleanly across -O1 and -O2.
+;;;   2. NHR (`%r12`/`%r13` callee-saved GPR) allowance for the 4 pure u8 copy/move helpers
+;;;      (`rt_w1f_u8_copy_fast`, `rt_w1d_u8_move`, `rt_x64_u8_copy_fast`, `rt_x64_u8_copy_avx512`):
+;;;      - objdump check: high-register-pressure NHR fn calling `u8-vec-copy` (small, large AVX2/AVX-512,
+;;;        and overlapping move) and `u8-vec-copy-str` uses `%r12`/`%r13` + `0x5a5a5a` NHR tag, and all 4
+;;;        helper bodies are present in the ELF with 0 `%r12`/`%r13` touches and 0 `call` instructions;
+;;;      - runtime parity across -O1, -O2, and `--gc-size 65536` GC stress;
+;;;      - required `alien-ir-verify --file` PASS on both `x86-64` and `aarch64`.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Returns environment variable `name` if non-empty, else `fallback`.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Prints a `[PASS]`/`[FAIL]` diagnostic line and returns 0 on pass or 1 on failure.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Joins a list of source lines with trailing newlines.
+(def- join-lines ((xs (list str))) -> str
+  (if (null xs) "" (cat (car xs) (cat "\n" (join-lines (cdr xs))))))
+
+;; Extracts the AIR-L `(func <name> ...)` definition slice from `air`, or `""` if absent.
+(def- func-text ((air str) (name str)) -> str
+  (let ((i (string-find air (cat "(func " (cat name " ")) 0)))
+    (if (fx< i 0)
+      ""
+      (let ((j (string-find air "\n  (func " (fx+ i 1))))
+        (sub air i (if (fx< j 0) (len air) j))))))
+
+;; Counts non-overlapping occurrences of `pat` in `text` starting at offset `i`.
+(def- count-sub ((text str) (pat str) (i i64) (n i64)) -> i64
+  (let ((j (string-find text pat i)))
+    (if (fx< j 0) n (count-sub text pat (fx+ j (len pat)) (fx+ n 1)))))
+
+;; Returns Alien source probing static `.rodata` masked-index BCE, negative control, and edge traps.
+(def- bce-probe-src () -> str
+  (join-lines
+    (list
+      "(def lut-direct ((x i64)) -> i64"
+      "  (let ((t #(10 20 30 40 50 60 70 80)))"
+      "    (vec-ref t (fxand x 7))))"
+      "(def lut-commuted ((x i64)) -> i64"
+      "  (let ((t #(11 22 33 44 55 66 77 88)))"
+      "    (at t (fxand 7 x))))"
+      "(def lut-nonpow2 ((x i64)) -> i64"
+      "  (let ((t #(101 102 103 104 105 106)))"
+      "    (vec-ref t (fxand x 5))))"
+      "(def lut-u8-mask ((s str) (i i64)) -> i64"
+      "  (let ((t #(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)))"
+      "    (vec-ref t (fxand (byte s i) 15))))"
+      "(def lut-unmasked ((x i64)) -> i64"
+      "  (let ((t #(10 20 30 40 50 60 70 80)))"
+      "    (vec-ref t x)))"
+      "(def- bad-mask-eq ((x i64)) -> i64"
+      "  (let ((t #(1 2 3 4 5 6)))"
+      "    (vec-ref t (fxand x 6))))"
+      "(def- bad-mask-neg ((x i64)) -> i64"
+      "  (let ((t #(1 2 3 4)))"
+      "    (vec-ref t (fxand x -1))))"
+      "(def- bad-empty ((x i64)) -> i64"
+      "  (let ((t #()))"
+      "    (vec-ref t (fxand x 0))))"
+      "(def- bad-dyn (x)"
+      "  (let ((t #(10 20 30 40)))"
+      "    (vec-ref t (fxand x 3))))"
+      "(def- neg-idx-check () -> i64"
+      "  (let ((t #(10 20 30 40)))"
+      "    (vec-ref t -1)))"
+      "(def- mutated-copy-check ((x i64)) -> i64"
+      "  (let* ((t #(10 20 30 40))"
+      "         (t2 (vec-set t 2 999)))"
+      "    (fx+ (vec-ref t (fxand x 3)) (vec-ref t2 (fxand x 3)))))"
+      "(def- run-all () (!try)"
+      "  (let* ((ok1 (and (fx= (lut-direct -1) 80) (fx= (lut-direct 0) 10) (fx= (lut-direct 13) 60)))"
+      "         (ok2 (and (fx= (lut-commuted -2) 77) (fx= (lut-commuted 3) 44)))"
+      "         (ok3 (and (fx= (lut-nonpow2 -1) 106) (fx= (lut-nonpow2 2) 101) (fx= (lut-nonpow2 7) 106)))"
+      "         (ok4 (fx= (lut-u8-mask \"A\" 0) 1))"
+      "         (ok5 (and (fx= (lut-unmasked 3) 40) (fx= (neg-idx-check) 40)))"
+      "         (ok6 (and (fx= (mutated-copy-check 2) 1029) (fx= (mutated-copy-check 1) 40)))"
+      "         (t1 (eq (vec-ref (xa-try (lambda () (bad-mask-eq 6))) 0) 'err))"
+      "         (t2 (eq (vec-ref (xa-try (lambda () (bad-mask-neg -5))) 0) 'err))"
+      "         (t3 (eq (vec-ref (xa-try (lambda () (bad-empty 0))) 0) 'err))"
+      "         (t4 (eq (vec-ref (xa-try (lambda () (bad-dyn 999999999999999999999999))) 0) 'err))"
+      "         (t5 (eq (vec-ref (xa-try (lambda () (bad-dyn 1.5))) 0) 'err))"
+      "         (t6 (eq (vec-ref (xa-try (lambda () (bad-dyn \"x\"))) 0) 'err))"
+      "         (t7 (eq (vec-ref (xa-try (lambda () (bad-dyn nil))) 0) 'err)))"
+      "    (if (and ok1 ok2 ok3 ok4 ok5 ok6 t1 t2 t3 t4 t5 t6 t7) \"BCE_OK\" \"BCE_FAIL\")))"
+      "(def main () (!io !try) (print (run-all)))")))
+
+;; Returns Alien source exercising high-register-pressure NHR loops across all 4 pure u8 copy/move helpers.
+(def- nhr-probe-src () -> str
+  (join-lines
+    (list
+      ";; High-register-pressure PWF-hoisted loop invoking pure u8 copy/move helpers (small, large, overlap, str copy)."
+      "(def nhr-u8-copy-work ((n i64) (dst !u8-vec) (src u8-vec) (a i64) (b i64) (c i64) (d i64) (e i64) (acc i64)) -> i64"
+      "  (if (fx<= n 0) acc"
+      "    (let* ((k1 (fx+ a b)) (k2 (fx+ b c)) (k3 (fx+ c d)) (k4 (fx+ d e)) (k5 (fx+ e a))"
+      "           ((d1 !u8-vec) (u8-vec-copy dst 0 src 0 32))"
+      "           ((d2 !u8-vec) (u8-vec-copy d1 32 src 0 1024))"
+      "           ((d3 !u8-vec) (u8-vec-copy d2 64 d2 32 512))"
+      "           (v (fx+ (fx+ (fx+ k1 k2) (fx+ k3 k4))"
+      "                   (fx+ k5 (fx+ (u8-vec-ref d3 0) (fx+ (u8-vec-ref d3 64) (u8-vec-ref d3 512)))))))"
+      "      (nhr-u8-copy-work (fx- n 1) d3 src (fx+ a 1) (fx+ b 2) (fx+ c 3) (fx+ d 4) (fx+ e 5) (fx+ acc v)))))"
+      "(def- churn ((n i64) (acc i64)) -> i64"
+      "  (if (fx<= n 0) acc (let ((xs (list n (fx+ n 1) (fx+ n 2)))) (churn (fx- n 1) (fx+ acc (car xs))))))"
+      "(def main () (!io)"
+      "  (let* ((src (u8-vec-copy-str (u8-vec-fill (u8-vec-make 1024 0) 0 1024 65) 0 \"0123456789abcdef0123456789abcdef\"))"
+      "         ((dst !u8-vec) (u8-vec-make 2048 0))"
+      "         (r1 (nhr-u8-copy-work 20 dst src 1 2 3 4 5 0))"
+      "         (c1 (churn 2000 0)))"
+      "    (print (cat (str r1) (cat \":\" (str c1))))))")))
+
+;; Verifies AIR-L of `fn` has zero LUT bounds checks (`rt_b_vec_ref`, vec-len load `(l.load (type i64) v...`),
+;; exact expected `(trap (sym bounds))` count (`exp-btraps`, 0 for direct masks or 1 for `byte` + masked LUT), and `l.loadx`.
+(def- check-bce-airl ((air str) (fn str) (exp-btraps i64)) -> i64 !io
+  (let* ((ft (func-text air fn))
+         (nb (count-sub ft "rt_b_vec_ref" 0 0))
+         (nvl (count-sub ft "(l.load (type i64) v" 0 0))
+         (nt (count-sub ft "(trap (sym bounds))" 0 0))
+         (nlx (count-sub ft "(l.loadx (type val)" 0 0)))
+    (report (and (fx> (len ft) 0) (fx= nb 0) (fx= nvl 0) (fx= nt exp-btraps) (fx>= nlx 1))
+            (cat "AIR-L BCE zero-check: " fn)
+            (cat "len=" (str (len ft)) " rt_b_vec_ref=" (str nb) " vlen=" (str nvl) " btrap=" (str nt) " loadx=" (str nlx)))))
+
+;; Verifies negative control `lut-unmasked` still emits both a vec-len load and `rt_b_vec_ref` fallback.
+(def- check-bce-neg-control ((air str) (fn str)) -> i64 !io
+  (let* ((ft (func-text air fn))
+         (nb (count-sub ft "rt_b_vec_ref" 0 0))
+         (nvl (count-sub ft "(l.load (type i64) v" 0 0)))
+    (report (and (fx> (len ft) 0) (fx>= nb 1) (fx>= nvl 1))
+            (cat "AIR-L BCE negative control retains guard: " fn)
+            (cat "len=" (str (len ft)) " rt_b_vec_ref=" (str nb) " vlen=" (str nvl)))))
+
+;; Mechanically verifies that pure copy/move helper `sym` IS present in `od-txt` with 0 `%r12`/`%r13` and 0 `call` insns.
+(def- chk-nhr-helper ((od-txt str) (sym str)) -> i64 !io
+  (let ((p (string-find od-txt (cat "<" (cat sym ">:")) 0)))
+    (if (fx< p 0)
+      (report nil (cat "helper NHR-clean (present + 0 r12/r13/call): " sym) "symbol missing from objdump")
+      (let* ((e0 (string-find od-txt "\n\n" p))
+             (body (sub od-txt p (if (fx< e0 0) (len od-txt) e0)))
+             (bad (or (fx>= (string-find body "%r12" 0) 0)
+                      (fx>= (string-find body "%r13" 0) 0)
+                      (fx>= (string-find body "\tcall" 0) 0))))
+        (report (not bad) (cat "helper NHR-clean (present + 0 r12/r13/call): " sym)
+                (s/trunc body 200 "..."))))))
+
+;; True when any symbol starting with `pfx` in `od-txt` uses NHR (`5a5a5a` + `%r12`/`%r13`) across a pure u8 copy/move call.
+(def- has-nhr-copy-fn ((od-txt str) (pfx str) (pos i64)) -> bool
+  (let ((p (string-find od-txt pfx pos)))
+    (if (fx< p 0) nil
+      (let* ((e0 (string-find od-txt "\n\n" p))
+             (e (if (fx< e0 0) (len od-txt) e0))
+             (body (sub od-txt p e)))
+        (if (and (fx>= (string-find body "5a5a5a" 0) 0)
+                 (or (fx>= (string-find body "%r12" 0) 0)
+                     (fx>= (string-find body "%r13" 0) 0))
+                 (or (fx>= (string-find body "<rt_x64_u8_copy_fast>" 0) 0)
+                     (fx>= (string-find body "<rt_w1d_u8_move>" 0) 0)))
+          t
+          (has-nhr-copy-fn od-txt pfx e))))))
+
+;; CLI entry point running all Wave 13 static `.rodata` BCE and NHR copy/move verification gates.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (work (if (pairp args) (car args) "build/w13_rodata_mask_bce_nhr_test"))
+         (alien (env-or "ALIEN" "build/alien"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (_m (sh/mkdir-p work))
+         (bce-aln (cat work "/bce_probe.aln"))
+         (nhr-aln (cat work "/nhr_probe.aln"))
+         (bce-air (cat work "/bce_probe.o2.airl"))
+         (bce-o1 (cat work "/bce_o1.elf"))
+         (bce-o2 (cat work "/bce_o2.elf"))
+         (nhr-o1 (cat work "/nhr_o1.elf"))
+         (nhr-o2 (cat work "/nhr_o2.elf"))
+         (_w1 (write-file bce-aln (bce-probe-src)))
+         (_w2 (write-file nhr-aln (nhr-probe-src)))
+         (r-air (sh/exec-cmd (list "timeout" "180" alien "-O2" "--emit-air-l" "--file" bce-aln "--out" bce-air) ""))
+         (air (if (fx= (at r-air 0) 0) (read-file bce-air) ""))
+         (f0 (fx+ (report (fx= (at r-air 0) 0) "emit-air-l bce_probe" (at r-air 2))
+                  (fx+ (check-bce-airl air "lut-direct" 0)
+                       (fx+ (check-bce-airl air "lut-commuted" 0)
+                            (fx+ (check-bce-airl air "lut-nonpow2" 0)
+                                 (fx+ (check-bce-airl air "lut-u8-mask" 1)
+                                      (check-bce-neg-control air "lut-unmasked")))))))
+         (rb1 (sh/exec-cmd (list "timeout" "180" alien "-O1" "--verify-ir" "--file" bce-aln "--out-elf" bce-o1) ""))
+         (rb2 (sh/exec-cmd (list "timeout" "180" alien "-O2" "--verify-ir" "--file" bce-aln "--out-elf" bce-o2) ""))
+         (eb1 (if (fx= (at rb1 0) 0) (sh/exec-cmd (list bce-o1 "--call" "main") "") (vec 1 "" "build fail")))
+         (eb2 (if (fx= (at rb2 0) 0) (sh/exec-cmd (list bce-o2 "--call" "main") "") (vec 1 "" "build fail")))
+         (f1 (fx+ (report (and (fx= (at rb1 0) 0) (fx= (at eb1 0) 0) (fx>= (string-find (at eb1 1) "BCE_OK" 0) 0))
+                          "bce_probe -O1 --verify-ir" (cat (at rb1 2) (at eb1 1) (at eb1 2)))
+                  (report (and (fx= (at rb2 0) 0) (fx= (at eb2 0) 0) (fx>= (string-find (at eb2 1) "BCE_OK" 0) 0))
+                          "bce_probe -O2 --verify-ir" (cat (at rb2 2) (at eb2 1) (at eb2 2)))))
+         (rn1 (sh/exec-cmd (list "timeout" "180" alien "-O1" "--verify-ir" "--file" nhr-aln "--out-elf" nhr-o1) ""))
+         (rn2 (sh/exec-cmd (list "timeout" "180" alien "-O2" "-g" "--verify-ir" "--file" nhr-aln "--out-elf" nhr-o2) ""))
+         (en1 (if (fx= (at rn1 0) 0) (sh/exec-cmd (list nhr-o1 "--call" "main") "") (vec 1 "" "build fail")))
+         (en2 (if (fx= (at rn2 0) 0) (sh/exec-cmd (list nhr-o2 "--call" "main") "") (vec 1 "" "build fail")))
+         (egc (if (fx= (at rn2 0) 0)
+                (sh/exec-cmd (list nhr-o2 "--gc-size" "65536" "--call" "main") "")
+                (vec 1 "" "build fail")))
+         (f2 (fx+ (report (and (fx= (at rn1 0) 0) (fx= (at en1 0) 0) (fx= (at rn2 0) 0) (fx= (at en2 0) 0)
+                               (equal (at en1 1) (at en2 1)))
+                          "nhr_probe -O1/-O2 parity" (cat (at en1 1) " vs " (at en2 1) " " (at rn2 2)))
+                  (report (and (fx= (at egc 0) 0) (equal (at en2 1) (at egc 1)))
+                          "nhr_probe --gc-size 65536 parity" (cat (at egc 1) " " (at egc 2)))))
+         (od-bin (sh/which "objdump"))
+         (f3 (if (not (null od-bin))
+               (let* ((od (sh/exec-cmd (list od-bin "-d" nhr-o2) ""))
+                      (od-txt (if (fx= (at od 0) 0) (at od 1) "")))
+                 (fx+ (report (has-nhr-copy-fn od-txt "<nhr-u8-copy-work" 0)
+                              "objdump nhr-u8-copy-work uses NHR 0x5a5a5a + r12/r13 across u8 copy/move"
+                              "no NHR copy worker found")
+                      (fx+ (chk-nhr-helper od-txt "rt_x64_u8_copy_fast")
+                           (fx+ (chk-nhr-helper od-txt "rt_x64_u8_copy_avx512")
+                                (fx+ (chk-nhr-helper od-txt "rt_w1f_u8_copy_fast")
+                                     (chk-nhr-helper od-txt "rt_w1d_u8_move"))))))
+               (progn (print "[SKIP] objdump not found (disassembly check skipped)") 0)))
+         (f4 (if (sh/exec-p irv)
+               (let ((vx1 (sh/exec-cmd (list "timeout" "300" irv "--file" bce-aln "--arch" "x86-64") ""))
+                     (va1 (sh/exec-cmd (list "timeout" "300" irv "--file" bce-aln "--arch" "aarch64") ""))
+                     (vx2 (sh/exec-cmd (list "timeout" "300" irv "--file" nhr-aln "--arch" "x86-64") ""))
+                     (va2 (sh/exec-cmd (list "timeout" "300" irv "--file" nhr-aln "--arch" "aarch64") "")))
+                 (fx+ (report (fx= (at vx1 0) 0) "alien-ir-verify bce_probe x86-64" (s/trunc (cat (at vx1 1) (at vx1 2)) 400 "..."))
+                      (fx+ (report (fx= (at va1 0) 0) "alien-ir-verify bce_probe aarch64" (s/trunc (cat (at va1 1) (at va1 2)) 400 "..."))
+                           (fx+ (report (fx= (at vx2 0) 0) "alien-ir-verify nhr_probe x86-64" (s/trunc (cat (at vx2 1) (at vx2 2)) 400 "..."))
+                                (report (fx= (at va2 0) 0) "alien-ir-verify nhr_probe aarch64" (s/trunc (cat (at va2 1) (at va2 2)) 400 "..."))))))
+               (report nil "alien-ir-verify executable present" (cat "missing: " irv))))
+         (fails (fx+ (fx+ f0 f1) (fx+ (fx+ f2 f3) f4))))
+    (if (fx= fails 0)
+      (progn (print "w13_rodata_mask_bce_nhr_test: PASS") 0)
+      (progn (print (cat "w13_rodata_mask_bce_nhr_test: FAIL (" (cat (str fails) " check(s))"))) 1))))

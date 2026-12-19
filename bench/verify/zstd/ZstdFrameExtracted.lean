@@ -226,25 +226,31 @@ structure ZstdSeqFramework where
 structure ZstdSeqFrame where
   src : List UInt8
   dict : List UInt8
+  dict_start : Int
+  dict_u8 : List Int
   window : Int
   open_v : AVal
   work : AVal
   deriving Repr, DecidableEq
 
-@[simp] def zstd_seq_make_frame (__xal_var_src : AVal) (__xal_var_dict : AVal) (__xal_var_window : AVal) (__xal_var_open : AVal) (__xal_var_work : AVal) : AVal := (aGuardTy (aIsStr __xal_var_src) __xal_var_src (aGuardTy (aIsStr __xal_var_dict) __xal_var_dict (aGuard (aIn61 __xal_var_window) (aGuardUnmodelled "guard-fn" __xal_var_open (aGuardTy (aIsOpt (aIsRawStruct 0 "__struct_zstd_seq/framework" 2) __xal_var_work) __xal_var_work (AVal.vec [AVal.sym "__struct_zstd_seq/frame", __xal_var_src, __xal_var_dict, __xal_var_window, __xal_var_open, __xal_var_work]))))))
+@[simp] def zstd_seq_make_frame (__xal_var_src : AVal) (__xal_var_dict : AVal) (__xal_var_dict_45_start : AVal) (__xal_var_dict_45_u8 : AVal) (__xal_var_window : AVal) (__xal_var_open : AVal) (__xal_var_work : AVal) : AVal := (aGuardTy (aIsStr __xal_var_src) __xal_var_src (aGuardTy (aIsStr __xal_var_dict) __xal_var_dict (aGuard (aIn61 __xal_var_dict_45_start) (aGuardTy (aIsU8Vec __xal_var_dict_45_u8) __xal_var_dict_45_u8 (aGuard (aIn61 __xal_var_window) (aGuardUnmodelled "guard-fn" __xal_var_open (aGuardTy (aIsOpt (aIsRawStruct 0 "__struct_zstd_seq/framework" 2) __xal_var_work) __xal_var_work (AVal.vec [AVal.sym "__struct_zstd_seq/frame", __xal_var_src, __xal_var_dict, __xal_var_dict_45_start, __xal_var_dict_45_u8, __xal_var_window, __xal_var_open, __xal_var_work]))))))))
 @[simp] def zstd_seq_frame_p : AVal -> AVal
-  | AVal.vec [AVal.sym "__struct_zstd_seq/frame", _, _, _, _, _] => aTrue
+  | AVal.vec [AVal.sym "__struct_zstd_seq/frame", _, _, _, _, _, _, _] => aTrue
   | _ => AVal.nil
-@[simp] def zstd_seq_frame_src (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 5) v) v (let __xal_ret := (aVecRef v (AVal.int 1)); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret))
-@[simp] def zstd_seq_frame_with_src (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 5) v) v (aGuardTy (aIsStr nv) nv (aVecSet v (AVal.int 1) nv))
-@[simp] def zstd_seq_frame_dict (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 2) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 5) v) v (let __xal_ret := (aVecRef v (AVal.int 2)); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret))
-@[simp] def zstd_seq_frame_with_dict (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 5) v) v (aGuardTy (aIsStr nv) nv (aVecSet v (AVal.int 2) nv))
-@[simp] def zstd_seq_frame_window (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 3) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 5) v) v (aRet61 (aVecRef v (AVal.int 3)))
-@[simp] def zstd_seq_frame_with_window (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 5) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 3) nv))
-@[simp] def zstd_seq_frame_open (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 4) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 5) v) v (let __xal_ret := (aVecRef v (AVal.int 4)); (aGuardUnmodelled "guard-fn" __xal_ret __xal_ret))
-@[simp] def zstd_seq_frame_with_open (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 5) v) v (aGuardUnmodelled "guard-fn" nv (aVecSet v (AVal.int 4) nv))
-@[simp] def zstd_seq_frame_work (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 5) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 5) v) v (let __xal_ret := (aVecRef v (AVal.int 5)); (aGuardTy (aIsOpt (aIsRawStruct 0 "__struct_zstd_seq/framework" 2) __xal_ret) __xal_ret __xal_ret))
-@[simp] def zstd_seq_frame_with_work (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 5) v) v (aGuardTy (aIsOpt (aIsRawStruct 0 "__struct_zstd_seq/framework" 2) nv) nv (aVecSet v (AVal.int 5) nv))
+@[simp] def zstd_seq_frame_src (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 7) v) v (let __xal_ret := (aVecRef v (AVal.int 1)); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret))
+@[simp] def zstd_seq_frame_with_src (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 7) v) v (aGuardTy (aIsStr nv) nv (aVecSet v (AVal.int 1) nv))
+@[simp] def zstd_seq_frame_dict (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 2) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 7) v) v (let __xal_ret := (aVecRef v (AVal.int 2)); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret))
+@[simp] def zstd_seq_frame_with_dict (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 7) v) v (aGuardTy (aIsStr nv) nv (aVecSet v (AVal.int 2) nv))
+@[simp] def zstd_seq_frame_dict_start (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 3) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 7) v) v (aRet61 (aVecRef v (AVal.int 3)))
+@[simp] def zstd_seq_frame_with_dict_start (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 7) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 3) nv))
+@[simp] def zstd_seq_frame_dict_u8 (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 4) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 7) v) v (let __xal_ret := (aVecRef v (AVal.int 4)); (aGuardTy (aIsU8Vec __xal_ret) __xal_ret __xal_ret))
+@[simp] def zstd_seq_frame_with_dict_u8 (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 7) v) v (aGuardTy (aIsU8Vec nv) nv (aVecSet v (AVal.int 4) nv))
+@[simp] def zstd_seq_frame_window (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 5) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 7) v) v (aRet61 (aVecRef v (AVal.int 5)))
+@[simp] def zstd_seq_frame_with_window (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 7) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 5) nv))
+@[simp] def zstd_seq_frame_open (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 6) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 7) v) v (let __xal_ret := (aVecRef v (AVal.int 6)); (aGuardUnmodelled "guard-fn" __xal_ret __xal_ret))
+@[simp] def zstd_seq_frame_with_open (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 7) v) v (aGuardUnmodelled "guard-fn" nv (aVecSet v (AVal.int 6) nv))
+@[simp] def zstd_seq_frame_work (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 7) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 7) v) v (let __xal_ret := (aVecRef v (AVal.int 7)); (aGuardTy (aIsOpt (aIsRawStruct 0 "__struct_zstd_seq/framework" 2) __xal_ret) __xal_ret __xal_ret))
+@[simp] def zstd_seq_frame_with_work (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 7) v) v (aGuardTy (aIsOpt (aIsRawStruct 0 "__struct_zstd_seq/framework" 2) nv) nv (aVecSet v (AVal.int 7) nv))
 
 structure ZstdSeqRunctx where
   fr : ZstdSeqFrame
@@ -258,12 +264,12 @@ structure ZstdSeqRunctx where
   dn : Int
   deriving Repr, DecidableEq
 
-@[simp] def zstd_seq_make_runctx (__xal_var_fr : AVal) (__xal_var_cursor : AVal) (__xal_var_sb : AVal) (__xal_var_end : AVal) (__xal_var_floor : AVal) (__xal_var_lend : AVal) (__xal_var_cap : AVal) (__xal_var_win : AVal) (__xal_var_dn : AVal) : AVal := (aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 5) __xal_var_fr) __xal_var_fr (aGuardTy ((fun __xal_v => aIsDataTag "__data_15:zstd_seq/cursor:zstd_seq/atblock" __xal_v || aIsDataTag "__data_15:zstd_seq/cursor:zstd_seq/atsequence" __xal_v || aIsDataTag "__data_15:zstd_seq/cursor:zstd_seq/finish" __xal_v) __xal_var_cursor) __xal_var_cursor (aGuardTy (aIsOpt (aIsBoxedStruct "__struct_zstd_seq/seqblock" 15) __xal_var_sb) __xal_var_sb (aGuard (aIn61 __xal_var_end) (aGuard (aIn61 __xal_var_floor) (aGuard (aIn61 __xal_var_lend) (aGuard (aIn61 __xal_var_cap) (aGuard (aIn61 __xal_var_win) (aGuard (aIn61 __xal_var_dn) (AVal.vec [AVal.sym "__struct_zstd_seq/runctx", __xal_var_fr, __xal_var_cursor, __xal_var_sb, __xal_var_end, __xal_var_floor, __xal_var_lend, __xal_var_cap, __xal_var_win, __xal_var_dn]))))))))))
+@[simp] def zstd_seq_make_runctx (__xal_var_fr : AVal) (__xal_var_cursor : AVal) (__xal_var_sb : AVal) (__xal_var_end : AVal) (__xal_var_floor : AVal) (__xal_var_lend : AVal) (__xal_var_cap : AVal) (__xal_var_win : AVal) (__xal_var_dn : AVal) : AVal := (aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 7) __xal_var_fr) __xal_var_fr (aGuardTy ((fun __xal_v => aIsDataTag "__data_15:zstd_seq/cursor:zstd_seq/atblock" __xal_v || aIsDataTag "__data_15:zstd_seq/cursor:zstd_seq/atsequence" __xal_v || aIsDataTag "__data_15:zstd_seq/cursor:zstd_seq/finish" __xal_v) __xal_var_cursor) __xal_var_cursor (aGuardTy (aIsOpt (aIsBoxedStruct "__struct_zstd_seq/seqblock" 15) __xal_var_sb) __xal_var_sb (aGuard (aIn61 __xal_var_end) (aGuard (aIn61 __xal_var_floor) (aGuard (aIn61 __xal_var_lend) (aGuard (aIn61 __xal_var_cap) (aGuard (aIn61 __xal_var_win) (aGuard (aIn61 __xal_var_dn) (AVal.vec [AVal.sym "__struct_zstd_seq/runctx", __xal_var_fr, __xal_var_cursor, __xal_var_sb, __xal_var_end, __xal_var_floor, __xal_var_lend, __xal_var_cap, __xal_var_win, __xal_var_dn]))))))))))
 @[simp] def zstd_seq_runctx_p : AVal -> AVal
   | AVal.vec [AVal.sym "__struct_zstd_seq/runctx", _, _, _, _, _, _, _, _, _] => aTrue
   | _ => AVal.nil
-@[simp] def zstd_seq_runctx_fr (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/runctx" 9) v) v (let __xal_ret := (aVecRef v (AVal.int 1)); (aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 5) __xal_ret) __xal_ret __xal_ret))
-@[simp] def zstd_seq_runctx_with_fr (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/runctx" 9) v) v (aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 5) nv) nv (aVecSet v (AVal.int 1) nv))
+@[simp] def zstd_seq_runctx_fr (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/runctx" 9) v) v (let __xal_ret := (aVecRef v (AVal.int 1)); (aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 7) __xal_ret) __xal_ret __xal_ret))
+@[simp] def zstd_seq_runctx_with_fr (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/runctx" 9) v) v (aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/frame" 7) nv) nv (aVecSet v (AVal.int 1) nv))
 @[simp] def zstd_seq_runctx_cursor (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 2) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/runctx" 9) v) v (let __xal_ret := (aVecRef v (AVal.int 2)); (aGuardTy ((fun __xal_v => aIsDataTag "__data_15:zstd_seq/cursor:zstd_seq/atblock" __xal_v || aIsDataTag "__data_15:zstd_seq/cursor:zstd_seq/atsequence" __xal_v || aIsDataTag "__data_15:zstd_seq/cursor:zstd_seq/finish" __xal_v) __xal_ret) __xal_ret __xal_ret))
 @[simp] def zstd_seq_runctx_with_cursor (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/runctx" 9) v) v (aGuardTy ((fun __xal_v => aIsDataTag "__data_15:zstd_seq/cursor:zstd_seq/atblock" __xal_v || aIsDataTag "__data_15:zstd_seq/cursor:zstd_seq/atsequence" __xal_v || aIsDataTag "__data_15:zstd_seq/cursor:zstd_seq/finish" __xal_v) nv) nv (aVecSet v (AVal.int 2) nv))
 @[simp] def zstd_seq_runctx_sb (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 3) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/runctx" 9) v) v (let __xal_ret := (aVecRef v (AVal.int 3)); (aGuardTy (aIsOpt (aIsBoxedStruct "__struct_zstd_seq/seqblock" 15) __xal_ret) __xal_ret __xal_ret))
@@ -284,19 +290,25 @@ structure ZstdSeqRunctx where
 structure ZstdDictionary where
   dict_id : Int
   content : List UInt8
+  content_start : Int
+  content_u8 : List Int
   entropy : ZstdSeqEntropy
   deriving Repr, DecidableEq
 
-@[simp] def zstd_make_dictionary (__xal_var_dict_45_id : AVal) (__xal_var_content : AVal) (__xal_var_entropy : AVal) : AVal := (aGuard (aIn61 __xal_var_dict_45_id) (aGuardTy (aIsStr __xal_var_content) __xal_var_content (aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/entropy" 8) __xal_var_entropy) __xal_var_entropy (AVal.vec [AVal.sym "__struct_zstd/dictionary", __xal_var_dict_45_id, __xal_var_content, __xal_var_entropy]))))
+@[simp] def zstd_make_dictionary (__xal_var_dict_45_id : AVal) (__xal_var_content : AVal) (__xal_var_content_45_start : AVal) (__xal_var_content_45_u8 : AVal) (__xal_var_entropy : AVal) : AVal := (aGuard (aIn61 __xal_var_dict_45_id) (aGuardTy (aIsStr __xal_var_content) __xal_var_content (aGuard (aIn61 __xal_var_content_45_start) (aGuardTy (aIsU8Vec __xal_var_content_45_u8) __xal_var_content_45_u8 (aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/entropy" 8) __xal_var_entropy) __xal_var_entropy (AVal.vec [AVal.sym "__struct_zstd/dictionary", __xal_var_dict_45_id, __xal_var_content, __xal_var_content_45_start, __xal_var_content_45_u8, __xal_var_entropy]))))))
 @[simp] def zstd_dictionary_p : AVal -> AVal
-  | AVal.vec [AVal.sym "__struct_zstd/dictionary", _, _, _] => aTrue
+  | AVal.vec [AVal.sym "__struct_zstd/dictionary", _, _, _, _, _] => aTrue
   | _ => AVal.nil
-@[simp] def zstd_dictionary_dict_id (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 3) v) v (aRet61 (aVecRef v (AVal.int 1)))
-@[simp] def zstd_dictionary_with_dict_id (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 3) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 1) nv))
-@[simp] def zstd_dictionary_content (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 2) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 3) v) v (let __xal_ret := (aVecRef v (AVal.int 2)); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret))
-@[simp] def zstd_dictionary_with_content (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 3) v) v (aGuardTy (aIsStr nv) nv (aVecSet v (AVal.int 2) nv))
-@[simp] def zstd_dictionary_entropy (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 3) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 3) v) v (let __xal_ret := (aVecRef v (AVal.int 3)); (aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/entropy" 8) __xal_ret) __xal_ret __xal_ret))
-@[simp] def zstd_dictionary_with_entropy (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 3) v) v (aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/entropy" 8) nv) nv (aVecSet v (AVal.int 3) nv))
+@[simp] def zstd_dictionary_dict_id (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 1) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (aRet61 (aVecRef v (AVal.int 1)))
+@[simp] def zstd_dictionary_with_dict_id (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 1) nv))
+@[simp] def zstd_dictionary_content (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 2) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (let __xal_ret := (aVecRef v (AVal.int 2)); (aGuardTy (aIsStr __xal_ret) __xal_ret __xal_ret))
+@[simp] def zstd_dictionary_with_content (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (aGuardTy (aIsStr nv) nv (aVecSet v (AVal.int 2) nv))
+@[simp] def zstd_dictionary_content_start (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 3) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (aRet61 (aVecRef v (AVal.int 3)))
+@[simp] def zstd_dictionary_with_content_start (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (aGuard (aIn61 nv) (aVecSet v (AVal.int 3) nv))
+@[simp] def zstd_dictionary_content_u8 (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 4) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (let __xal_ret := (aVecRef v (AVal.int 4)); (aGuardTy (aIsU8Vec __xal_ret) __xal_ret __xal_ret))
+@[simp] def zstd_dictionary_with_content_u8 (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (aGuardTy (aIsU8Vec nv) nv (aVecSet v (AVal.int 4) nv))
+@[simp] def zstd_dictionary_entropy (v : AVal) : AVal := match v with | AVal.err _ => aVecRef v (AVal.int 5) | _ => aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (let __xal_ret := (aVecRef v (AVal.int 5)); (aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/entropy" 8) __xal_ret) __xal_ret __xal_ret))
+@[simp] def zstd_dictionary_with_entropy (v : AVal) (nv : AVal) : AVal := aGuardTy ((aIsBoxedStruct "__struct_zstd/dictionary" 5) v) v (aGuardTy ((aIsBoxedStruct "__struct_zstd_seq/entropy" 8) nv) nv (aVecSet v (AVal.int 5) nv))
 
 structure ZstdHeader where
   window : Int
@@ -420,6 +432,13 @@ def zstd_seq_next_u8_cap_int (__xal_var_usable : Int) (__xal_var_req : Int) : In
 @[simp] def zstd_seq_next_u8_cap_typed (__xal_var_usable : Int) (__xal_var_req : Int) : Int :=
   (let __xal_var_dbl := (aFxShlInt (if _h : (aFxWrap __xal_var_usable) < (aFxWrap 64) then 64 else __xal_var_usable) 1); (let __xal_var_capped := (if _h : (aFxWrap __xal_var_dbl) > (aFxWrap 67239936) then 67239936 else __xal_var_dbl); (if _h : (aFxWrap __xal_var_req) > (aFxWrap __xal_var_capped) then __xal_var_req else __xal_var_capped)))
 
+/-- Alien type: (kind : Int) -> (n : Int) -> (max : Int) -> (cmax : Int) -> (end_v : Int) -> (send : Int) -> Int -/
+def zstd_seq_validate_block_header (__xal_var_kind : AVal) (__xal_var_n : AVal) (__xal_var_max : AVal) (__xal_var_cmax : AVal) (__xal_var_end : AVal) (__xal_var_send : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_kind) (aGuard (aIn61 __xal_var_n) (aGuard (aIn61 __xal_var_max) (aGuard (aIn61 __xal_var_cmax) (aGuard (aIn61 __xal_var_end) (aGuard (aIn61 __xal_var_send) (aRet61 (if aTruth (aFxEq __xal_var_kind (AVal.int 3)) then (AVal.int 1) else (if aTruth (let __xal_or := (aFxGt __xal_var_n (if aTruth (aFxEq __xal_var_kind (AVal.int 2)) then __xal_var_cmax else __xal_var_max)); if aTruth __xal_or then __xal_or else (aFxGt __xal_var_end __xal_var_send)) then (AVal.int 2) else (AVal.int 0))))))))))
+
+@[simp] def zstd_seq_validate_block_header_typed (__xal_var_kind : Int) (__xal_var_n : Int) (__xal_var_max : Int) (__xal_var_cmax : Int) (__xal_var_end : Int) (__xal_var_send : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_kind) = (aFxWrap 3) then 1 else (if _h : ((decide ((aFxWrap __xal_var_n) > (aFxWrap (if _h : (aFxWrap __xal_var_kind) = (aFxWrap 2) then __xal_var_cmax else __xal_var_max)))) || (decide ((aFxWrap __xal_var_end) > (aFxWrap __xal_var_send)))) then 2 else 0))
+
 /-- Alien type: (count : Int) -> (bit : Int) -> (end8 : Int) -> (a : Int) -> (c : Int) -> (d : Int) -> (base : Int) -> (cap : Int) -> Bool -/
 def zstd_seq_can_enter_leaf_p (__xal_var_count : AVal) (__xal_var_bit : AVal) (__xal_var_end8 : AVal) (__xal_var_a : AVal) (__xal_var_c : AVal) (__xal_var_d : AVal) (__xal_var_base : AVal) (__xal_var_cap : AVal) : AVal :=
   (aGuard (aIn61 __xal_var_count) (aGuard (aIn61 __xal_var_bit) (aGuard (aIn61 __xal_var_end8) (aGuard (aIn61 __xal_var_a) (aGuard (aIn61 __xal_var_c) (aGuard (aIn61 __xal_var_d) (aGuard (aIn61 __xal_var_base) (aGuard (aIn61 __xal_var_cap) (if aTruth (aFxGt __xal_var_count (AVal.int 1)) then (if aTruth (aFxLe __xal_var_bit __xal_var_end8) then (if aTruth (aFxGe __xal_var_a (AVal.int 0)) then (if aTruth (aFxLt __xal_var_a (AVal.int 268435456)) then (if aTruth (aFxGe __xal_var_c (AVal.int 0)) then (if aTruth (aFxLt __xal_var_c (AVal.int 268435456)) then (if aTruth (aFxGe __xal_var_d (AVal.int 0)) then (if aTruth (aFxLt __xal_var_d (AVal.int 268435456)) then (aFxLt (aFxAdd __xal_var_base __xal_var_cap) (AVal.int 268435456)) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil)))))))))
@@ -436,10 +455,10 @@ def zstd_after_block (__xal_var_last : AVal) (__xal_var_end : AVal) (__xal_var_e
 
 /-- Alien type: (kind : Int) -> (n : Int) -> (max : Int) -> (cmax : Int) -> (end_v : Int) -> (send : Int) -> Int -/
 def zstd_validate_block_header (__xal_var_kind : AVal) (__xal_var_n : AVal) (__xal_var_max : AVal) (__xal_var_cmax : AVal) (__xal_var_end : AVal) (__xal_var_send : AVal) : AVal :=
-  (aGuard (aIn61 __xal_var_kind) (aGuard (aIn61 __xal_var_n) (aGuard (aIn61 __xal_var_max) (aGuard (aIn61 __xal_var_cmax) (aGuard (aIn61 __xal_var_end) (aGuard (aIn61 __xal_var_send) (aRet61 (if aTruth (aFxEq __xal_var_kind (AVal.int 3)) then (AVal.int 1) else (if aTruth (let __xal_or := (aFxGt __xal_var_n (if aTruth (aFxEq __xal_var_kind (AVal.int 2)) then __xal_var_cmax else __xal_var_max)); if aTruth __xal_or then __xal_or else (aFxGt __xal_var_end __xal_var_send)) then (AVal.int 2) else (AVal.int 0))))))))))
+  (aGuard (aIn61 __xal_var_kind) (aGuard (aIn61 __xal_var_n) (aGuard (aIn61 __xal_var_max) (aGuard (aIn61 __xal_var_cmax) (aGuard (aIn61 __xal_var_end) (aGuard (aIn61 __xal_var_send) (aRet61 (zstd_seq_validate_block_header __xal_var_kind __xal_var_n __xal_var_max __xal_var_cmax __xal_var_end __xal_var_send))))))))
 
 @[simp] def zstd_validate_block_header_typed (__xal_var_kind : Int) (__xal_var_n : Int) (__xal_var_max : Int) (__xal_var_cmax : Int) (__xal_var_end : Int) (__xal_var_send : Int) : Int :=
-  (if _h : (aFxWrap __xal_var_kind) = (aFxWrap 3) then 1 else (if _h : ((decide ((aFxWrap __xal_var_n) > (aFxWrap (if _h : (aFxWrap __xal_var_kind) = (aFxWrap 2) then __xal_var_cmax else __xal_var_max)))) || (decide ((aFxWrap __xal_var_end) > (aFxWrap __xal_var_send)))) then 2 else 0))
+  (zstd_seq_validate_block_header_typed __xal_var_kind __xal_var_n __xal_var_max __xal_var_cmax __xal_var_end __xal_var_send)
 
 /-- Alien type: (wd : Int) -> Int -/
 def zstd_window_size (__xal_var_wd : AVal) : AVal :=
