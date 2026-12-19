@@ -12,13 +12,16 @@ import http.server
 import json
 import os
 import platform
+import socket
 import socketserver
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zlib
 from pathlib import Path
 
 
@@ -27,32 +30,103 @@ def load_fixtures(path: Path):
         return json.load(f)
 
 
-def start_fixture_server(fixtures, web_dir: Path | None):
+def start_fixture_server(fixtures, web_dir: Path | None, phase: str = "cold"):
     by_path = {f"/{fx['id']}.html": fx["html"].encode("utf-8") for fx in fixtures}
     req_log = []
+    phase_lock = threading.Lock()
+    phase_state = {"phase": phase, "inflight": 0, "active_handlers": 0, "closing": False}
+    active_conns = set()
+    do_get_conns = set()
 
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
+            self._cur_status = 0
+            self._cur_len = 0
+            self._bytes_sent = 0
             super().__init__(*args, directory=str(web_dir) if web_dir else os.getcwd(), **kwargs)
+
+        def setup(self):
+            self.request.settimeout(2.0)
+            super().setup()
 
         def log_message(self, fmt, *args):
             pass
 
+        def send_response(self, code, message=None):
+            self._cur_status = int(code)
+            super().send_response(code, message)
+
+        def send_header(self, keyword, value):
+            if keyword.lower() == "content-length":
+                try:
+                    self._cur_len = int(value)
+                except ValueError:
+                    pass
+            super().send_header(keyword, value)
+
+        def copyfile(self, source, outputfile):
+            while True:
+                buf = source.read(65536)
+                if not buf:
+                    break
+                outputfile.write(buf)
+                self._bytes_sent += len(buf)
+
         def do_GET(self):
-            req_log.append(self.path)
+            self._cur_status = 0
+            self._cur_len = 0
+            self._bytes_sent = 0
             clean = self.path.split("?", 1)[0]
-            if clean in by_path:
-                data = by_path[clean]
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-                return
-            if web_dir is not None:
-                return super().do_GET()
-            self.send_error(404)
+            with phase_lock:
+                if phase_state["closing"]:
+                    self.close_connection = True
+                    return
+                entry = {
+                    "path": self.path,
+                    "phase": phase_state["phase"],
+                    "completed": False,
+                    "status": 0,
+                    "content_length": 0,
+                    "bytes_sent": 0,
+                }
+                req_log.append(entry)
+                phase_state["inflight"] += 1
+                do_get_conns.add(self.request)
+            try:
+                if clean == "/favicon.ico":
+                    self.send_response(204)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if clean in by_path:
+                    data = by_path[clean]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    self._bytes_sent = len(data)
+                    return
+                if web_dir is not None:
+                    super().do_GET()
+                    return
+                self.send_error(404)
+            finally:
+                with phase_lock:
+                    entry["status"] = self._cur_status
+                    entry["content_length"] = self._cur_len
+                    entry["bytes_sent"] = self._bytes_sent
+                    entry["completed"] = True
+                    do_get_conns.discard(self.request)
+                    phase_state["inflight"] -= 1
+
+        def guess_type(self, path):
+            if path.endswith(".wasm"):
+                return "application/wasm"
+            if path.endswith(".mjs"):
+                return "application/javascript"
+            return super().guess_type(path)
 
         def end_headers(self):
             self.send_header("Cache-Control", "no-store")
@@ -60,12 +134,78 @@ def start_fixture_server(fixtures, web_dir: Path | None):
 
     class ReusableServer(socketserver.ThreadingTCPServer):
         allow_reuse_address = True
+        daemon_threads = True
+        block_on_close = False
+
+        def process_request(self, request, client_address):
+            with phase_lock:
+                if phase_state["closing"]:
+                    try:
+                        request.close()
+                    except OSError:
+                        pass
+                    return
+                phase_state["active_handlers"] += 1
+                active_conns.add(request)
+            super().process_request(request, client_address)
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                with phase_lock:
+                    active_conns.discard(request)
+                    do_get_conns.discard(request)
+                    phase_state["active_handlers"] -= 1
 
     srv = ReusableServer(("127.0.0.1", 0), Handler)
+    srv._phase_lock = phase_lock
+    srv._phase_state = phase_state
+    srv._active_conns = active_conns
+    srv._do_get_conns = do_get_conns
     port = srv.server_address[1]
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
     return srv, port, req_log
+
+
+def _close_and_drain_server(srv, timeout_s: float = 5.0) -> bool:
+    """Close listening socket, terminate idle accepted connections, and drain active GET handlers."""
+    with srv._phase_lock:
+        srv._phase_state["closing"] = True
+    srv.shutdown()
+    srv.server_close()
+    with srv._phase_lock:
+        idle_socks = [s for s in srv._active_conns if s not in srv._do_get_conns]
+    for s in idle_socks:
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            s.close()
+        except OSError:
+            pass
+    deadline = time.monotonic() + timeout_s
+    while True:
+        with srv._phase_lock:
+            done = (srv._phase_state["active_handlers"] == 0 and srv._phase_state["inflight"] == 0)
+        if done:
+            return True
+        if time.monotonic() >= deadline:
+            with srv._phase_lock:
+                rem = list(srv._active_conns)
+            for s in rem:
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            return False
+        time.sleep(0.05)
 
 
 WK_HARNESS_M = r"""
@@ -310,32 +450,250 @@ int main(int argc, const char *argv[]) {
 """
 
 
-def run_safari_sim_smoke(web_dir: Path, out_png: Path, wait_secs: float = 12.0):
-    srv, port, req_log = start_fixture_server([], web_dir)
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+def _png_decode_rgb(png_path: Path):
+    """Stdlib PNG decoder (8-bit RGB/RGBA with full scanline unfiltering) returning (width, height, rgb_bytes)."""
+    data = png_path.read_bytes()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return 0, 0, b""
+    pos, w, h, bit_depth, color_type, idat = 8, 0, 0, 0, 0, bytearray()
+    while pos + 8 <= len(data):
+        ln, ctype = struct.unpack(">I4s", data[pos:pos + 8])
+        chunk = data[pos + 8:pos + 8 + ln]
+        pos += 12 + ln
+        if ctype == b"IHDR" and len(chunk) >= 13:
+            w, h, bit_depth, color_type = struct.unpack(">IIBB", chunk[:10])
+        elif ctype == b"IDAT":
+            idat.extend(chunk)
+        elif ctype == b"IEND":
+            break
+    bpp = 4 if color_type == 6 else (3 if color_type == 2 else 0)
+    if w <= 0 or h <= 0 or bit_depth != 8 or bpp == 0:
+        return 0, 0, b""
     try:
-        url = f"http://127.0.0.1:{port}/index.html?v=18.0"
+        raw = zlib.decompress(bytes(idat))
+    except zlib.error:
+        return 0, 0, b""
+    stride = w * bpp
+    if len(raw) < h * (stride + 1):
+        return 0, 0, b""
+    out = bytearray(h * stride)
+    prev = bytes(stride)
+    idx = 0
+    for y in range(h):
+        flt = raw[idx]
+        idx += 1
+        row = bytearray(raw[idx:idx + stride])
+        idx += stride
+        if flt == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif flt == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif flt == 3:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif flt == 4:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + _paeth(a, b, c)) & 0xFF
+        out[y * stride:(y + 1) * stride] = row
+        prev = row
+    return w, h, bytes(out)
+
+
+def _count_hero_teal(rgb: bytes, stride_bpp: int) -> int:
+    """Count deep emerald-teal hero-card pixels rendered by `aml://home` (0 on 'Starting AlienBrowser...')."""
+    n_px = len(rgb) // max(1, stride_bpp)
+    st = max(1, n_px // 40000)
+    hits = 0
+    for idx in range(0, n_px, st):
+        o = idx * stride_bpp
+        if rgb[o] <= 45 and 70 <= rgb[o + 1] <= 160 and 80 <= rgb[o + 2] <= 170:
+            hits += st
+    return hits
+
+
+def _count_ready_mint(rgb: bytes, stride_bpp: int) -> int:
+    """Count emerald-mint `.ready` (`#d1fae5`) pixels rendered after lazy JS-DOM setTimeout executes."""
+    n_px = len(rgb) // max(1, stride_bpp)
+    st = max(1, n_px // 40000)
+    hits = 0
+    for idx in range(0, n_px, st):
+        o = idx * stride_bpp
+        if abs(rgb[o] - 209) <= 6 and abs(rgb[o + 1] - 250) <= 6 and abs(rgb[o + 2] - 229) <= 6:
+            hits += st
+    return hits
+
+
+def run_safari_sim_smoke(web_dir: Path, out_png: Path, wait_secs: float = 12.0, asset_ver: str = "18.1"):
+    # Use two isolated ephemeral HTTP origins (`cold_port` vs `nav_port`) so every request is
+    # attributed to its initiating page by origin regardless of timing or missing `Referer` headers.
+    cold_srv, cold_port, cold_log = start_fixture_server([], web_dir, phase="cold")
+    nav_srv, nav_port, nav_log = start_fixture_server([], web_dir, phase="nav")
+    servers_closed = False
+    wasm_disk_bytes = (web_dir / "alien_browser_web.wasm").stat().st_size if (web_dir / "alien_browser_web.wasm").exists() else 0
+    js_disk_bytes = (web_dir / "alien_browser_js.wasm").stat().st_size if (web_dir / "alien_browser_js.wasm").exists() else 0
+    try:
+        url = f"http://127.0.0.1:{cold_port}/index.html?v={asset_ver}"
         subprocess.run(["xcrun", "simctl", "openurl", "booted", url], check=True)
-        time.sleep(wait_secs)
-        subprocess.run(["xcrun", "simctl", "io", "booted", "screenshot", str(out_png)], check=True)
+        deadline = time.time() + max(wait_secs, 30.0)
+        retried = False
+        while time.time() < deadline:
+            with cold_srv._phase_lock:
+                mono_seen = any("/fonts/mono.ttf" in r["path"] for r in cold_log)
+                n_cold = len(cold_log)
+            if mono_seen:
+                break
+            if not retried and n_cold == 0 and time.time() > deadline - 20.0:
+                retried = True
+                subprocess.run(["xcrun", "simctl", "openurl", "booted", url], check=True)
+            time.sleep(0.5)
+        # Poll simulator screenshot until `aml://home` actually paints its emerald-teal hero card
+        # (positively rejecting any pre-paint "Starting AlienBrowser..." capture on cold simulator boot).
+        paint_deadline = time.time() + 28.0
+        w1 = h1 = home_hero_teal_px = 0
+        rgb1 = b""
+        while True:
+            subprocess.run(["xcrun", "simctl", "io", "booted", "screenshot", str(out_png)], check=True)
+            w1, h1, rgb1 = _png_decode_rgb(out_png)
+            bpp1 = len(rgb1) // (w1 * h1) if (w1 > 0 and h1 > 0 and len(rgb1) > 0) else 4
+            home_hero_teal_px = _count_hero_teal(rgb1, bpp1) if rgb1 else 0
+            if home_hero_teal_px >= 250000 or time.time() >= paint_deadline:
+                break
+            time.sleep(1.5)
+        # Keep `cold_srv` running throughout the deep-link nav phase on its separate `nav_port` origin
+        # so any late cold fetch (even without `Referer` or arriving during nav) still lands in `cold_log`.
+        nav_png = out_png.with_name(out_png.stem + "_nav.png")
+        nav_url = f"http://127.0.0.1:{nav_port}/index.html?v={asset_ver}&url=aml%3A%2F%2Fhtml-js-demo"
+        nav_open_ok = False
+        for _ in range(2):
+            r_nav = subprocess.run(["xcrun", "simctl", "openurl", "booted", nav_url], check=False)
+            if r_nav.returncode == 0:
+                nav_open_ok = True
+                break
+            time.sleep(2.0)
+        ndeadline = time.time() + 30.0
+        while nav_open_ok and time.time() < ndeadline:
+            with nav_srv._phase_lock:
+                js_done = any(
+                    r["completed"] and "alien_browser_js.wasm" in r["path"] and r["status"] == 200
+                    for r in nav_log
+                )
+            if js_done:
+                break
+            time.sleep(0.5)
+        nav_paint_deadline = time.time() + 28.0
+        w2 = h2 = nav_ready_mint_px = 0
+        rgb2 = b""
+        while True:
+            subprocess.run(["xcrun", "simctl", "io", "booted", "screenshot", str(nav_png)], check=True)
+            w2, h2, rgb2 = _png_decode_rgb(nav_png)
+            bpp2 = len(rgb2) // (w2 * h2) if (w2 > 0 and h2 > 0 and len(rgb2) > 0) else 4
+            nav_ready_mint_px = _count_ready_mint(rgb2, bpp2) if rgb2 else 0
+            if nav_ready_mint_px >= 4000 or time.time() >= nav_paint_deadline:
+                break
+            time.sleep(1.5)
+        # Close intake on both origins, terminate idle accepted sockets, and drain active GET handlers
+        # before taking the final snapshot; fail verification if either drain expires.
+        cold_drained = _close_and_drain_server(cold_srv, timeout_s=5.0)
+        nav_drained = _close_and_drain_server(nav_srv, timeout_s=5.0)
+        servers_closed = True
+        with cold_srv._phase_lock:
+            cold_reqs = [dict(r) for r in cold_log]
+        with nav_srv._phase_lock:
+            nav_reqs = [dict(r) for r in nav_log]
         cold_forbidden = [
-            p for p in req_log
-            if any(k in p for k in ("imgdec.wasm", "_js.wasm", "_media.wasm", "reader_ai", "alien_browser.wasm"))
+            r for r in cold_reqs
+            if any(k in r["path"] for k in ("imgdec.wasm", "_js.wasm", "_media.wasm", "reader_ai", "alien_browser.wasm"))
         ]
-        saw_cold_wasm = any("/alien_browser_web.wasm?v=18.0" in p for p in req_log)
-        saw_index = any("/index.html?v=18.0" in p for p in req_log)
+        cold_errors = [r for r in cold_reqs if (not r["completed"]) or r["status"] not in (200, 204)]
+        wasm_200 = [
+            r for r in cold_reqs
+            if f"/alien_browser_web.wasm?v={asset_ver}" in r["path"]
+            and r["completed"]
+            and r["status"] == 200
+            and wasm_disk_bytes > 0
+            and r["bytes_sent"] == wasm_disk_bytes
+        ]
+        index_200 = [r for r in cold_reqs if f"/index.html?v={asset_ver}" in r["path"] and r["completed"] and r["status"] == 200 and r["bytes_sent"] > 1000]
+        font_200 = [r for r in cold_reqs if "/fonts/sans.ttf" in r["path"] and r["completed"] and r["status"] == 200 and r["bytes_sent"] > 1000]
+        nav_errors = [r for r in nav_reqs if (not r["completed"]) or r["status"] not in (200, 204)]
+        nav_doc_200 = [r for r in nav_reqs if "url=aml%3A%2F%2Fhtml-js-demo" in r["path"] and r["completed"] and r["status"] == 200 and r["bytes_sent"] > 1000]
+        nav_js_200 = [
+            r for r in nav_reqs
+            if "alien_browser_js.wasm" in r["path"]
+            and r["completed"]
+            and r["status"] == 200
+            and js_disk_bytes > 0
+            and r["bytes_sent"] == js_disk_bytes
+        ]
+        bpp = len(rgb1) // (w1 * h1) if (w1 > 0 and h1 > 0 and len(rgb1) > 0) else 4
+        npix = min(len(rgb1), len(rgb2)) // max(1, bpp)
+        step = max(1, npix // 20000) if npix else 1
+        samples = npix // step if npix else 0
+        diff_samples = sum(
+            1 for i in range(0, samples * step, step)
+            if rgb1[i * bpp:i * bpp + 3] != rgb2[i * bpp:i * bpp + 3]
+        ) if samples else 0
+        nav_diff_ratio = round(diff_samples / samples, 4) if samples else 0.0
+        home_ready_mint_px = _count_ready_mint(rgb1, bpp) if rgb1 else 0
+        cold_home_rendered_ok = (home_hero_teal_px >= 250000 and home_ready_mint_px < 1000)
+        nav_js_ready_ok = (nav_ready_mint_px >= 4000 and home_ready_mint_px < 1000)
+        saw_cold_wasm = len(wasm_200) > 0
+        saw_index = len(index_200) > 0
+        saw_font = len(font_200) > 0
+        nav_loaded = nav_open_ok and len(nav_doc_200) > 0 and len(nav_js_200) > 0 and len(nav_errors) == 0
+        deep_link_ok = (nav_loaded and nav_js_ready_ok and w1 > 0 and h1 > 0 and w1 == w2 and h1 == h2 and nav_diff_ratio >= 0.05)
         return {
             "url": url,
+            "nav_url": nav_url,
             "screenshot": str(out_png),
             "screenshot_bytes": out_png.stat().st_size if out_png.exists() else 0,
-            "http_requests": len(req_log),
-            "requests": req_log,
+            "nav_screenshot": str(nav_png),
+            "nav_screenshot_bytes": nav_png.stat().st_size if nav_png.exists() else 0,
+            "viewport_px": [w1, h1],
+            "nav_rgb_diff_ratio": nav_diff_ratio,
+            "home_hero_teal_px": home_hero_teal_px,
+            "cold_home_rendered_verified": cold_home_rendered_ok,
+            "home_ready_mint_px": home_ready_mint_px,
+            "nav_ready_mint_px": nav_ready_mint_px,
+            "http_requests": len(cold_reqs),
+            "http_errors": cold_errors,
+            "requests": cold_reqs,
+            "nav_requests": nav_reqs,
+            "nav_errors": nav_errors,
+            "cold_wasm_module_bytes": wasm_disk_bytes,
+            "cold_wasm_http_responses": len(wasm_200),
+            "lazy_js_wasm_module_bytes": js_disk_bytes,
             "cold_wasm_loaded": saw_cold_wasm,
             "index_loaded": saw_index,
+            "font_loaded": saw_font,
+            "nav_open_ok": nav_open_ok,
+            "nav_doc_loaded": len(nav_doc_200) > 0,
+            "nav_lazy_js_loaded": len(nav_js_200) > 0,
+            "nav_js_ready_verified": nav_js_ready_ok,
+            "deep_link_js_boot_verified": deep_link_ok,
+            "cold_server_drained": cold_drained,
+            "nav_server_drained": nav_drained,
             "cold_forbidden_fetches": cold_forbidden,
-            "zero_cold_lazy_fetches": saw_cold_wasm and saw_index and len(cold_forbidden) == 0,
+            "zero_cold_lazy_fetches": saw_cold_wasm and saw_index and saw_font and cold_home_rendered_ok and deep_link_ok and cold_drained and nav_drained and len(cold_errors) == 0 and len(cold_forbidden) == 0,
         }
     finally:
-        srv.shutdown()
+        if not servers_closed:
+            _close_and_drain_server(cold_srv, timeout_s=2.0)
+            _close_and_drain_server(nav_srv, timeout_s=2.0)
 
 
 def main():

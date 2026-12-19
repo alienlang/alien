@@ -6,7 +6,7 @@
     htmllimits-output html-default-limits html-limits html-parse html-parse-opts
     html-parse-fragment html-parse-fragment-opts html-serialize html-serialize-opts html-inner-html html-outer-html
     html-document html-root-element html-node? html-node-kind html-tag-name html-namespace html-attr html-attrs
-    html-attr-names html-children html-element-children html-descendants html-parent html-text html-text-content
+    html-attr-names html-children html-element-children html-descendants html-parent html-prev-sibling html-next-sibling html-text html-text-content
     html-elements html-node-count html-doc-mem html-doc-src html-doc-strs html-doc-names html-doc-order
     html-doc-order-raw html-doc-order-len
     html-class-bits html-id-bits html-tag-bit
@@ -1695,16 +1695,17 @@
   ;; Returns the parent of a node, or -1.
   (def html-parent ((doc HtmlDoc) (id int)) -> i64
     (let ((n (node-id doc id))) (if (fx>= n 0) (d/nd-get (htmldoc-mem doc) n parent) -1)))
-
+  ;; Previous sibling of a node in O(1) without allocating a child list, or -1.
+  (def html-prev-sibling ((doc HtmlDoc) (id int)) -> i64 (let ((n (node-id doc id))) (if (fx>= n 0) (d/nd-get (htmldoc-mem doc) n prev) -1)))
+  ;; Next sibling of a node in O(1) without allocating a child list, or -1.
+  (def html-next-sibling ((doc HtmlDoc) (id int)) -> i64 (let ((n (node-id doc id))) (if (fx>= n 0) (d/nd-get (htmldoc-mem doc) n next) -1)))
   ;; Collects the children from c onward (reverse accumulation), keeping elements only when elems? holds.
   (def- kids ((m i64-vec) (c i64) (elems? bool) (acc (list i64))) -> (list i64)
     (if (fx< c 0) (reverse acc)
       (kids m (d/nd-get m c next) elems? (if (or (not elems?) (fx= (d/nd-kind m c) 1)) (cons c acc) acc))))
-
   ;; Returns the child nodes of a node in order.
   (def html-children ((doc HtmlDoc) (id int)) -> (list i64)
     (let ((n (node-id doc id))) (if (fx>= n 0) (let ((m (htmldoc-mem doc))) (if (fx<= (d/nd-kind m n) 1) (kids m (d/nd-get m n first) nil nil) nil)) nil)))
-
   ;; Returns the element children of a node in order.
   (def html-element-children ((doc HtmlDoc) (id int)) -> (list i64)
     (let ((n (node-id doc id))) (if (fx>= n 0) (let ((m (htmldoc-mem doc))) (if (fx<= (d/nd-kind m n) 1) (kids m (d/nd-get m n first) t nil) nil)) nil)))

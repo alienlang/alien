@@ -3993,7 +3993,7 @@
   (ws/make-sty (ws/sty-s st) (ws/sty-has-box st) vs (ws/sty-href st) (ws/sty-click st) (ws/sty-anc st)
                (ws/sty-anc-cls st) (ws/sty-anc-tag st) (ws/sty-depth st)
                (ws/sty-fg st) (ws/sty-fs st) (ws/sty-lh st) (ws/sty-disp st)
-               (ws/sty-align st) (ws/sty-flags st) (ws/sty-list-ty st) (ws/sty-op st)))
+               (ws/sty-align st) (ws/sty-flags st) (ws/sty-list-ty st) (ws/sty-op st) (ws/sty-sh-s st)))
 
 ;; Regression guards for CSS escaped selectors/important/orientation/hsl, WHATWG quoted/CI selectors and MQ4,
 ;; CSS Grid negative/reversed/span-end lines and clamped gap math, transform units/rejects, and Canvas2D quad-to.

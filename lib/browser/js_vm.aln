@@ -14,7 +14,7 @@
           jsrealm-fuel-used jsrealm-heap-bytes jsrealm-dom-mutations jsrealm-listeners
           JFn JEl JNative JBudgetNative js-realm-new js-realm-new-web js-realm-with-origin
           js-realm-with-csp-connect js-realm-with-fetch-cache  js-realm-origin
-          js-exec-source js-exec-source-no-flush js-flush-timers js-drain-async js-drain-due-timers-v15 js-penalize-err
+          js-exec-source js-exec-source-no-flush js-call-raf-callbacks js-flush-timers js-drain-async js-drain-due-timers-v15 js-penalize-err
           js-dispatch-event js-dispatch-event-v12 js-event-default-prevented? js-add-listener
           js-bind-event-v12 js-unbind-event-v12 js-handler-v12? js-exec-handler-v12 js-exec-handler-v12-ex
           js-listeners-for js-query-selector js-query-selector-all js-val-to-str js-to-num js-to-num-work js-val-bytes-deep
@@ -1439,4 +1439,12 @@
       (match (dispatch-path-go path evt-name r0 lims) ((res/Err e) (res/Err e)) ((res/Ok r1) (drain-async-loop (js-unbind-event-v12 r1) lims 0 0)))))
   (def js-dispatch-event ((realm JsRealm) (node-id str) (evt-name str) (limits lim/BrowserLimits)) -> (res/Result JsRealm str) (js-dispatch-event-v12 realm node-id evt-name "" "" limits))
   (def js-apply-storage-effects ((realm JsRealm) (st bstor/BrowserStorage) (top-site u/Origin) (frame-origin u/Origin) (cap-mask i64) (quota i64)) -> (res/Result bstor/BrowserStorage str) (d11/apply-storage-effects-go (jsrealm-effects realm) st top-site frame-origin cap-mask quota))
+  ;; Invoke queued `requestAnimationFrame` callback vector `cbs[i..lim)` with timestamp `ts`.
+  (def- raf-call-go ((cbs (vec JsVal)) (i i64) (lim i64) (ts JsVal) (fired i64) (r JsRealm) (lims lim/BrowserLimits)) -> (res/Result (pair i64 JsRealm) str)
+    (if (fx>= i lim) (res/Ok (cons fired r)) (let ((fv (at cbs i))) (if (not (callable? fv)) (raf-call-go cbs (fx+ i 1) lim ts fired r lims)
+      (match (call-fn fv (JArr (vec ts)) r lims 0) ((StepOk _ _ r1) (raf-call-go cbs (fx+ i 1) lim ts (fx+ fired 1) r1 lims))
+        ((StepCtl m r1) (if (equal m "ret") (raf-call-go cbs (fx+ i 1) lim ts (fx+ fired 1) r1 lims) (res/Err "SyntaxError: illegal break/continue")))
+        ((StepThrow msg _r1) (res/Err (cat "Uncaught: " msg))) ((StepFatal err _) (res/Err err)))))))
+  ;; Drain and execute scheduled `requestAnimationFrame` callbacks for frame timestamp `ts-ms`.
+  (def js-call-raf-callbacks ((cbs (vec JsVal)) (ts-ms i64) (realm JsRealm) (limits lim/BrowserLimits)) -> (res/Result (pair i64 JsRealm) str) (raf-call-go cbs 0 (if (fx> (len cbs) 8) 8 (len cbs)) (JNum (f64 ts-ms)) 0 (realm-put realm " __pcnt" (JNum 0.0)) (lim/browser-clamp-limits limits)))
   (def js-exec-source ((src str) (realm JsRealm) (limits lim/BrowserLimits)) -> (res/Result (pair JsVal JsRealm) str) (exec-src-core src realm (lim/browser-clamp-limits limits) t)))
