@@ -52,7 +52,7 @@
         "fe" "bc_emit" "inc_compile" "aot_c11_emit" "aot_c11"
         "aot_arm64_enc" "aot_arm64_emit" "aot_arm64_mir" "aot_arm64_opt" "aot_arm64_stubs" "aot_arm64"
         "aot_wasm32_enc" "aot_wasm32_opt" "aot_wasm32_eq" "aot_wasm32_link" "aot_wasm32_stubs" "aot_wasm32"
-        "aot_native_common" "aot_native_features" "aot_swift_rt" "aot_swift_wire" "aot_swift_ui_min" "aot_swift_ui" "aot_swift_views" "aot_swift"
+        "aot_native_common" "aot_native_features" "aot_direct_native" "aot_swift_rt" "aot_swift_wire" "aot_swift_ui_min" "aot_swift_ui" "aot_swift_views" "aot_swift"
         "aot_kotlin_rt" "aot_kotlin_wire" "aot_kotlin_ui_min" "aot_kotlin_ui" "aot_kotlin_compose" "aot_kotlin" "native_project"
         "mvc" "verify_touch" "dev_server" "offline_sync" "bridges" "anim" "primitives" "layout_v2" "ambp_stream" "devtools"
         "web_bundle_lex" "web_bundle"))

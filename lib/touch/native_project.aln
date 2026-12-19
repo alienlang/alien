@@ -123,15 +123,28 @@
          "  <key>CFBundleVersion</key><string>1</string>\n" "  <key>UIApplicationSceneManifest</key>\n"
          "  <dict>\n" "    <key>UIApplicationSupportsMultipleScenes</key><false/>\n"
          "  </dict>\n" "  <key>UILaunchScreen</key><dict/>\n" "</dict>\n" "</plist>\n"))
-  ;; Build SwiftUI @main App wrapper for standalone ejected iOS apps.
-  (def- swift-app-entry ((app-name str)) -> str
-    (cat "#if canImport(SwiftUI)\n" "import SwiftUI\n" "#if canImport(Foundation)\n" "import Foundation\n"
-         "#endif\n\n" "@main\n"
-         "public struct " app-name "App: App {\n" "  #if SWIFT_PACKAGE && canImport(Foundation)\n"
-         "  private let store = " app-name "Store(resourceBundle: Bundle.module)\n" "  #else\n"
-         "  private let store = " app-name "Store()\n" "  #endif\n\n"
-         "  public init() {}\n\n" "  public var body: some Scene {\n"
-         "    WindowGroup {\n" "      " app-name "RootView(store: store)\n" "    }\n" "  }\n" "}\n" "#endif\n"))
+  ;; Return true iff substring pat starts at byte index i in txt.
+  (def- has-pat-at? ((txt str) (pat str) (i i64) (j i64) (pn i64)) -> bool
+    (cond ((fx>= j pn) t) ((not (fx= (byte txt (fx+ i j)) (byte pat j))) nil)
+          (t (has-pat-at? txt pat i (fx+ j 1) pn))))
+  ;; Return true iff substring pat occurs anywhere in txt.
+  (def- str-contains-loop ((txt str) (pat str) (i i64) (n i64) (pn i64)) -> bool
+    (cond ((fx> (fx+ i pn) n) nil) ((has-pat-at? txt pat i 0 pn) t) (t (str-contains-loop txt pat (fx+ i 1) n pn))))
+  ;; Pure substring search helper (avoids non-strict stdlib str import).
+  (def- str-contains? ((txt str) (pat str)) -> bool (str-contains-loop txt pat 0 (len txt) (len pat)))
+  ;; Build SwiftUI @main App wrapper for standalone ejected iOS apps (direct-native omits Store).
+  (def- swift-app-entry ((app-name str) (direct? bool)) -> str
+    (if direct?
+      (cat "#if canImport(SwiftUI)\nimport SwiftUI\n\n@main\n"
+           "public struct " app-name "App: App {\n  public init() {}\n\n  public var body: some Scene {\n"
+           "    WindowGroup {\n      " app-name "DirectView()\n    }\n  }\n}\n#endif\n")
+      (cat "#if canImport(SwiftUI)\n" "import SwiftUI\n" "#if canImport(Foundation)\n" "import Foundation\n"
+           "#endif\n\n" "@main\n"
+           "public struct " app-name "App: App {\n" "  #if SWIFT_PACKAGE && canImport(Foundation)\n"
+           "  private let store = " app-name "Store(resourceBundle: Bundle.module)\n" "  #else\n"
+           "  private let store = " app-name "Store()\n" "  #endif\n\n"
+           "  public init() {}\n\n" "  public var body: some Scene {\n"
+           "    WindowGroup {\n" "      " app-name "RootView(store: store)\n" "    }\n" "  }\n" "}\n" "#endif\n")))
   ;; Build README for ejected standalone SwiftUI project.
   (def- swift-eject-readme ((app-name str)) -> str
     (cat "# " app-name " (Standalone Swift 6 + SwiftUI)\n\n"
@@ -153,11 +166,13 @@
                         (make-projectfile (cat "Sources/" app-name "/Resources/assets/.keep") "")
                         (make-projectfile "Package.swift" (swift-package-manifest app-name headless))))))
          (if (or (not eject) headless) (ProjOk (sort-proj-files base nil))
-           (let ((extra (list (make-projectfile (cat "Sources/" app-name "/" app-name "App.swift")
-                                                (swift-app-entry app-name))
-                              (make-projectfile "project.yml" (swift-xcodegen-yml app-name bundle-id release))
-                              (make-projectfile "Resources/Info.plist" (swift-info-plist app-name bundle-id))
-                              (make-projectfile "README.md" (swift-eject-readme app-name)))))
+           (let* ((sw-direct (and (str-contains? swift-src (cat "public struct " app-name "DirectView: View"))
+                                  (not (str-contains? swift-src (cat "public final class " app-name "Store:")))))
+                  (extra (list (make-projectfile (cat "Sources/" app-name "/" app-name "App.swift")
+                                                 (swift-app-entry app-name sw-direct))
+                               (make-projectfile "project.yml" (swift-xcodegen-yml app-name bundle-id release))
+                               (make-projectfile "Resources/Info.plist" (swift-info-plist app-name bundle-id))
+                               (make-projectfile "README.md" (swift-eject-readme app-name)))))
              (ProjOk (sort-proj-files (append base extra) nil))))))))
   ;; Build Android Gradle settings.gradle.kts for ejected Compose apps.
   (def- kotlin-settings-gradle ((app-name str)) -> str
@@ -206,14 +221,41 @@
          "        <action android:name=\"android.intent.action.MAIN\" />\n"
          "        <category android:name=\"android.intent.category.LAUNCHER\" />\n" "      </intent-filter>\n"
          "    </activity>\n" "  </application>\n" "</manifest>\n"))
-  ;; Build standalone MainActivity.kt mounting <AppName>AppEntry with M3 theme.
-  (def- kotlin-main-activity ((app-name str) (pkg str)) -> str
-    (cat "package " pkg "\n\n" "import android.os.Bundle\n"
-         "import androidx.activity.ComponentActivity\n" "import androidx.activity.compose.setContent\n"
-         "import androidx.compose.material3.MaterialTheme\n\n" "class MainActivity : ComponentActivity() {\n"
-         "  override fun onCreate(savedInstanceState: Bundle?) {\n" "    super.onCreate(savedInstanceState)\n"
-         "    setContent {\n" "      MaterialTheme {\n" "        " app-name "AppEntry()\n" "      }\n"
-         "    }\n" "  }\n" "}\n"))
+  ;; Return true iff emitted <AppName>Ui.kt defines a DirectView composable.
+  (def- kt-has-direct-view? ((files (list ProjectFile)) (app-name str)) -> bool
+    (if (null files) nil
+      (let ((f (car files)))
+        (if (equal (projectfile-path f) (cat app-name "Ui.kt"))
+          (str-contains? (projectfile-content f) (cat "public fun " app-name "DirectView()"))
+          (kt-has-direct-view? (cdr files) app-name)))))
+  ;; Build standalone MainActivity.kt mounting DirectView (with native SDK 35 insets) or AppEntry.
+  (def- kotlin-main-activity ((app-name str) (pkg str) (direct? bool)) -> str
+    (if direct?
+      (cat "package " pkg "\n\n" "import android.os.Build\n" "import android.os.Bundle\n"
+           "import android.view.View\n" "import android.view.WindowInsets\n"
+           "import androidx.activity.ComponentActivity\n" "import androidx.activity.compose.setContent\n"
+           "import androidx.compose.material3.MaterialTheme\n\n" "class MainActivity : ComponentActivity() {\n"
+           "  override fun onCreate(savedInstanceState: Bundle?) {\n" "    super.onCreate(savedInstanceState)\n"
+           "    setContent {\n" "      MaterialTheme {\n" "        " app-name "DirectView()\n" "      }\n" "    }\n"
+           "    val root = findViewById<View>(android.R.id.content)\n"
+           "    root.setOnApplyWindowInsetsListener { v, wi ->\n"
+           "      if (Build.VERSION.SDK_INT >= 30) {\n"
+           "        val i = wi.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())\n"
+           "        v.setPadding(i.left, i.top, i.right, i.bottom)\n"
+           "      } else {\n"
+           "        @Suppress(\"DEPRECATION\")\n"
+           "        v.setPadding(wi.systemWindowInsetLeft, wi.systemWindowInsetTop, wi.systemWindowInsetRight, wi.systemWindowInsetBottom)\n"
+           "      }\n"
+           "      wi\n"
+           "    }\n"
+           "    root.requestApplyInsets()\n"
+           "  }\n" "}\n")
+      (cat "package " pkg "\n\n" "import android.os.Bundle\n"
+           "import androidx.activity.ComponentActivity\n" "import androidx.activity.compose.setContent\n"
+           "import androidx.compose.material3.MaterialTheme\n\n" "class MainActivity : ComponentActivity() {\n"
+           "  override fun onCreate(savedInstanceState: Bundle?) {\n" "    super.onCreate(savedInstanceState)\n"
+           "    setContent {\n" "      MaterialTheme {\n" "        " app-name "AppEntry()\n" "      }\n"
+           "    }\n" "  }\n" "}\n")))
   ;; Build README for ejected standalone Compose project.
   (def- kotlin-eject-readme ((app-name str) (pkg str)) -> str
     (cat "# " app-name " (Standalone Kotlin + Jetpack Compose)\n\n"
@@ -242,13 +284,14 @@
             (match (prefix-kt-files src-prefix kt-files nil) ((ProjErr c m) (ProjErr c m))
               ((ProjOk placed)
                (if (or (not eject) headless) (ProjOk (sort-proj-files placed nil))
-                 (let ((extra (list (make-projectfile "settings.gradle.kts" (kotlin-settings-gradle app-name))
-                                    (make-projectfile "build.gradle.kts" (kotlin-root-gradle))
-                                    (make-projectfile "gradle.properties" (kotlin-gradle-props))
-                                    (make-projectfile "app/build.gradle.kts" (kotlin-app-gradle pkg release))
-                                    (make-projectfile "app/proguard-rules.pro" (kotlin-proguard pkg))
-                                    (make-projectfile "app/src/main/AndroidManifest.xml" (kotlin-manifest app-name))
-                                    (make-projectfile (cat src-prefix "/MainActivity.kt")
-                                                      (kotlin-main-activity app-name pkg))
-                                    (make-projectfile "README.md" (kotlin-eject-readme app-name pkg)))))
+                 (let* ((kt-direct (kt-has-direct-view? kt-files app-name))
+                        (extra (list (make-projectfile "settings.gradle.kts" (kotlin-settings-gradle app-name))
+                                     (make-projectfile "build.gradle.kts" (kotlin-root-gradle))
+                                     (make-projectfile "gradle.properties" (kotlin-gradle-props))
+                                     (make-projectfile "app/build.gradle.kts" (kotlin-app-gradle pkg release))
+                                     (make-projectfile "app/proguard-rules.pro" (kotlin-proguard pkg))
+                                     (make-projectfile "app/src/main/AndroidManifest.xml" (kotlin-manifest app-name))
+                                     (make-projectfile (cat src-prefix "/MainActivity.kt")
+                                                       (kotlin-main-activity app-name pkg kt-direct))
+                                     (make-projectfile "README.md" (kotlin-eject-readme app-name pkg)))))
                    (ProjOk (sort-proj-files (append placed extra) nil)))))))))))))
