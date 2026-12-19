@@ -71,9 +71,48 @@
   (if (or (fx= i 51200) (not (trial i seed lim pipe soil))) i
     (campaign (fx+ i 1) (fxand 2147483647 (fx+ 12345 (fx* 1103515245 seed))) lim pipe soil)))
 
+;; Builds a chain of m identical high-resistance laminar Darcy pipes for subnormal Schur-pivot verification.
+(def- mk-darcy-chain ((i i64) (m i64) (l f64) (out (!vec p/HydroPipe))) -> (vec p/HydroPipe)
+  (if (fx>= i m) out
+    (mk-darcy-chain (fx+ i 1) m l (put out i (ok (p/hydro-pipe i (fx+ i 1) 'darcy l 1.0 0.0 nil))))))
+
+;; Verifies Richards cancellation/g1^2-overflow/boundary-conductance fallback and GGA subnormal-pivot exact-division fallback.
+(def- solver-stability-checks ((lim p/HydroLimits)) -> bool
+  (let* ((s-sat (ok (s/hydro-soil 0.05 0.45 1.0 5.0 1.0e-3)))
+         (p-sat (fv (-1.0e-6 -2.01e-6)))
+         (r-sat (s/hydro-richards-1d p-sat s-sat 1.0e-6 1.0 'flux 0.0 'flux 0.0 1.0e-9 lim))
+         (s-ovf (ok (s/hydro-soil 0.05 0.45 1.0 2.0 1.0e156)))
+         (p-ovf (fv (-1.0 -2.0 -3.00001)))
+         (r-ovf (s/hydro-richards-1d p-ovf s-ovf 1.0 1.0 'head -0.5 'head -3.5 1.0e-6 lim))
+         ;; Near-hydrostatic saturated (cv=0) with ks=1e156 forces fwd-loop-safe; single head BC pins both g0 (lo) and gn (hi).
+         (p-lo (fv (3.501 2.5 1.5)))
+         (r-bc-lo (s/hydro-richards-1d p-lo s-ovf 1.0 1.0 'head 4.0 'flux 0.0 1.0e-6 lim))
+         (p-hi (fv (3.5 2.5 1.501)))
+         (r-bc-hi (s/hydro-richards-1d p-hi s-ovf 1.0 1.0 'flux 0.0 'head 1.0 1.0e-6 lim))
+         ;; Barely unsaturated cell 0 + saturated cells 1..2 (r0 << g1) kills cancelling nq recurrence in fwd-loop-safe.
+         (s-canc (ok (s/hydro-soil 0.05 0.45 1.0 5.0 1.0e6)))
+         (p-canc (fv (-1.0e-4 1.0e-6 1.0e-6)))
+         (r-canc (s/hydro-richards-1d p-canc s-canc 1.0e-5 1.0e-3 'flux 0.0 'flux 0.0 1.0e-9 lim))
+         (p0 (ok (p/hydro-pipe 0 1 'darcy 2.0e156 1.0 0.0 nil)))
+         (links22 (mk-darcy-chain 0 22 2.0e156 (vec-make 22 p0)))
+         (r-sub22 (p/hydro-gga-solve links22 (f64-vec-set (f64-vec-make 23 0.0) 22 1.0e-308)
+                    (f64-vec-make 23 10.0) (i32-vec-set (i32-vec-make 23 0) 0 1) 1.0e150 1.0e-9 lim))
+         (links30 (mk-darcy-chain 0 30 2.0e156 (vec-make 30 p0)))
+         (r-sub30 (p/hydro-gga-solve links30 (f64-vec-set (f64-vec-make 31 0.0) 30 1.0e-308)
+                    (f64-vec-make 31 10.0) (i32-vec-set (i32-vec-make 31 0) 0 1) 1.0e150 1.0e-9 lim))
+         ;; 3-node network combining g0=1e-6 (pipe 0->1) and subnormal g1=1.2e-308 (pipe 1->2) with O(1) demand at node 1:
+         ;; triggers exact-division fallback and fails convergence if back-loop receives pre-fallback inv0=t instead of inv?=nil.
+         (pa (ok (p/hydro-pipe 0 1 'darcy 2.4e-145 1.0 0.0 nil)))
+         (pb (ok (p/hydro-pipe 1 2 'darcy 2.0e157 1.0 0.0 nil)))
+         (r-back (p/hydro-gga-solve (vec pa pb) (fv (0.0 1.0 0.0)) (fv (10.0 10.0 10.0))
+                   (i32-vec-set (i32-vec-make 3 0) 0 1) 1.0e150 1.0e-9 lim)))
+    (and (r/ok-p r-sat) (r/ok-p r-ovf) (r/ok-p r-bc-lo) (r/ok-p r-bc-hi) (r/ok-p r-canc)
+         (r/ok-p r-sub22) (r/ok-p r-sub30) (r/ok-p r-back))))
+
 ;; The marker proves all accepted values were finite and all malformed trials returned Err.
 (def main () -> str
   (let* ((lim (p/hydro-default-limits)) (pipe (ok (p/hydro-pipe 0 1 'darcy 100.0 0.2 0.0 nil)))
          (soil (ok (s/hydro-soil 0.08 0.4 2.0 1.8 0.001))) (n (campaign 0 48271 lim pipe soil)))
-    (if (fx= n 51200) "HYDRO_EDGE_OK trials=51200 finite-ok=6400 rejected=44800 raises=0 nonfinite-ok=0"
+    (if (and (fx= n 51200) (solver-stability-checks lim))
+      "HYDRO_EDGE_OK trials=51200 finite-ok=6400 rejected=44800 raises=0 nonfinite-ok=0"
       (error (cat "hydro edge trial failed: " (str n))))))

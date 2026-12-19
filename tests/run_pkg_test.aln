@@ -2512,8 +2512,8 @@
     (run-modes repo-dir alien "msgpack native scale and bomb rejection" "tests/msgpack_scale_test.aln"
       (list "--strict-types" "--caps" "io") "MSGPACK_SCALE_OK" (list 'o2))))
 
-;; Section xml: run pure conformance, hard ceilings, and a native parse-only clock gate.
-(def run-xml ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+;; Section xml: run pure conformance, Wasm32 compact stack safety, hard ceilings, and a native parse-only clock gate.
+(def run-xml ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (->> tally
     (run-marker-check repo-dir "xml compiles with --caps none --strict-types -O2"
       (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/xml.aln"
@@ -2524,6 +2524,7 @@
       (list "--strict-types" "--caps" "none") "XML_R50_OK" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "xml" "tests/xml_test.aln")
     (run-pure-a64 repo-dir alien tmp-dir "xml_r50" "tests/xml_r50_regress_test.aln")
+    (run-pure-wasm32-compact repo-dir alien tmp-dir "xml" "tests/xml_test.aln")
     (run-modes-call repo-dir alien "xml hard allocation ceilings" "tests/xml_test.aln"
       (list "--strict-types" "--caps" "none") "main-caps" nil "XML_CAPS_OK" (list 'o2))
     (run-modes repo-dir alien "xml 100k elements in <100 ms" "tests/xml_scale_test.aln"
