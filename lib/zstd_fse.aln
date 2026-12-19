@@ -251,25 +251,24 @@
         (if (fx>= j clen) tab
           (spread-1280 counts clen j (i32-vec-ref counts j) pos step mask top off tab)))))
 
-  ;; Zero-alloc PWF-hoisted leaf transition builder for literal-length FSE (kind=0) into packed 1280 table:
-  ;; single static .rodata load replaces the 20-way case jump table and per-slot ew/bl/ew-mask recomputation.
-  (def- transitions-ll-1280 ((tab (!i64-vec 1280)) (off i64) (pos i64) (size i64) (lg63 i64) (next (!i32-vec 64))) -> (!i64-vec 1280)
+  ;; Zero-alloc PWF-hoisted leaf transition builder for LL (lut-off=0) and ML (lut-off=64) FSE into packed 1280 table:
+  ;; single masked static .rodata vec-ref (0 <= (sym|lut-off)&127 < 128) eliminates bounds checks and jump tables.
+  (def- transitions-len-1280 ((tab (!i64-vec 1280)) (off i64) (pos i64) (size i64) (lg63 i64) (lut-off i64) (next (!i32-vec 64))) -> (!i64-vec 1280)
     (if (fx= pos size) tab
       (let* ((idx (fx+ off pos)) (sym0 (u64-and (u64 (i64-vec-ref tab idx)) 63)) (sym (if (fixnump sym0) sym0 0)) (n (i32-vec-ref next sym))
              (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
-             (val (fxor (at #(0 262144 524288 786432 1048576 1310720 1572864 1835008 2097152 2359296 2621440 2883584 3145728 3407872 3670016 3932160 34363940864 34364465152 34364989440 34365513728 103085522944 103086571520 240526581760 240528678912 515408691200 2164680343552 4363720384512 8761800458240 17557960597504 35150280867840 70334921400320 140704202457088 281442764562432 562919888764928 1125874137161728 2251782633947136 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) sym)
+             (lut #(0 262144 524288 786432 1048576 1310720 1572864 1835008 2097152 2359296 2621440 2883584 3145728 3407872 3670016 3932160
+                    34363940864 34364465152 34364989440 34365513728 103085522944 103086571520 240526581760 240528678912 515408691200 2164680343552
+                    4363720384512 8761800458240 17557960597504 35150280867840 70334921400320 140704202457088 281442764562432 562919888764928
+                    1125874137161728 2251782633947136 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+                    786432 1048576 1310720 1572864 1835008 2097152 2359296 2621440 2883584 3145728 3407872 3670016 3932160 4194304 4456448 4718592
+                    4980736 5242880 5505024 5767168 6029312 6291456 6553600 6815744 7077888 7340032 7602176 7864320 8126464 8388608 8650752 8912896
+                    34368921600 34369445888 34369970176 34370494464 103090503680 103091552256 240531562496 240533659648 515413671936 515417866240
+                    1065177882624 4363721170944 8761801244672 17557961383936 35150281654272 70334922186752 140704203243520 281442765348864
+                    562919889551360 1125874137948160 2251782634733568 0 0 0 0 0 0 0 0 0 0 0))
+             (val (fxor (vec-ref lut (fxand (fxor sym lut-off) 127))
                         (fxor width (fxor (fxshl base 4) (fxshl (fx- (fxshl 1 width) 1) 51))))))
-        (transitions-ll-1280 (i64-vec-set tab idx val) off (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
-
-  ;; Zero-alloc PWF-hoisted leaf transition builder for match-length FSE (kind=2) into packed 1280 table:
-  ;; single static .rodata load replaces the 21-way case jump table and per-slot ew/bl/ew-mask recomputation.
-  (def- transitions-ml-1280 ((tab (!i64-vec 1280)) (off i64) (pos i64) (size i64) (lg63 i64) (next (!i32-vec 64))) -> (!i64-vec 1280)
-    (if (fx= pos size) tab
-      (let* ((idx (fx+ off pos)) (sym0 (u64-and (u64 (i64-vec-ref tab idx)) 63)) (sym (if (fixnump sym0) sym0 0)) (n (i32-vec-ref next sym))
-             (width (fx+ lg63 (i64-clz n))) (base (fx- (fxshl n width) size))
-             (val (fxor (at #(786432 1048576 1310720 1572864 1835008 2097152 2359296 2621440 2883584 3145728 3407872 3670016 3932160 4194304 4456448 4718592 4980736 5242880 5505024 5767168 6029312 6291456 6553600 6815744 7077888 7340032 7602176 7864320 8126464 8388608 8650752 8912896 34368921600 34369445888 34369970176 34370494464 103090503680 103091552256 240531562496 240533659648 515413671936 515417866240 1065177882624 4363721170944 8761801244672 17557961383936 35150281654272 70334922186752 140704203243520 281442765348864 562919889551360 1125874137948160 2251782634733568 0 0 0 0 0 0 0 0 0 0 0) sym)
-                        (fxor width (fxor (fxshl base 4) (fxshl (fx- (fxshl 1 width) 1) 51))))))
-        (transitions-ml-1280 (i64-vec-set tab idx val) off (fx+ pos 1) size lg63 (i32-vec-set next sym (fx+ n 1))))))
+        (transitions-len-1280 (i64-vec-set tab idx val) off (fx+ pos 1) size lg63 lut-off (i32-vec-set next sym (fx+ n 1))))))
 
   ;; Zero-call PWF-hoisted leaf transition builder for offset FSE (kind=1) into packed 1280 table.
   (def- transitions-off-1280 ((tab (!i64-vec 1280)) (off i64) (pos i64) (size i64) (lg63 i64) (next (!i32-vec 64))) -> (!i64-vec 1280)
@@ -296,9 +295,9 @@
                                       (spread-1280 counts clen 0 (i32-vec-ref counts 0) 0 stride mask top off tab)))
            ((cur (!i32-vec 64)) (start-cursors-64 counts clen 0 (i32-vec-make 64 0)))
            (lg63 (fx- lg 63)))
-      (cond ((fx= kind 0) (transitions-ll-1280 slots off 0 size lg63 cur))
+      (cond ((fx= kind 0) (transitions-len-1280 slots off 0 size lg63 0 cur))
             ((fx= kind 1) (transitions-off-1280 slots off 0 size lg63 cur))
-            (t (transitions-ml-1280 slots off 0 size lg63 cur)))))
+            (t (transitions-len-1280 slots off 0 size lg63 64 cur)))))
 
   ;; Builds a sequence FSE table directly into caller-owned dst[off..off+2^lg) with zero intermediate table allocation.
   (def- build-into ((counts i32-vec) (lg i64) (kind i64) (off i64) (dst !i64-vec)) -> !i64-vec

@@ -466,7 +466,7 @@ theorem extracted_validate_block_header_sound (kind n max cmax endPos send : Int
     · simp only [h2, ↓reduceIte]; exact hwc
     · simp only [h2, ↓reduceIte]; exact hwm
   dsimp only
-  unfold zstd_validate_block_header_typed
+  unfold zstd_validate_block_header_typed zstd_seq_validate_block_header_typed
   rw [hwk, hwn, hwe, hws, hw2, hw3]
   have hlim_eq : (if _h : kind = 2 then cmax else max) = (if kind = 2 then cmax else max) := by
     by_cases h2 : kind = 2 <;> simp [h2]
