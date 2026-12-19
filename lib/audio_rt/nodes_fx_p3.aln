@@ -244,76 +244,84 @@
           (ev/VF (fe/f32-round -0.09403330))
           (ev/VF (fe/f32-round  0.31406662))))
 
-  ;; Emit symmetric 8-pair FIR dot product over a 16-sample ring `buf` starting at `wp`:
-  ;; `sum_{k=0..7} (scale * h[2k]) * (buf[(wp - k) & 15] + buf[(wp - (15 - k)) & 15])`, stored into `out-var`.
-  (def- emit-hb-poly8 ((fused bool) (buf str) (scale f64) (pfx str) (out-var str)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32))
+  ;; Emit symmetric 8-pair stereo `TF32x4` FIR dot product over 16x4 ring `buf` starting at `wp`:
+  ;; `sum_{k=0..7} (scale * h[2k]) * (buf[4*((wp - k) & 15)] + buf[4*((wp - (15 - k)) & 15)])`, stored into `out-var`.
+  (def- emit-hb-poly8-v4 ((fused bool) (buf str) (scale f64) (pfx str) (out-var str)) -> (list ir/Stmt)
+    (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
            (loop-v (cat pfx "_k"))
            (acc-v (cat pfx "_acc"))
-           (ix-a (ir/IMask 4 (ir/IAdd (ir/IVar "wp") (ir/IAdd (ir/IConst 16) (ir/IMulc -1 (ir/IVar loop-v))))))
-           (ix-b (ir/IMask 4 (ir/IAdd (ir/IVar "wp") (ir/IAdd (ir/IConst 1) (ir/IVar loop-v)))))
+           (ix-a (ir/IMulc 4 (ir/IMask 4 (ir/IAdd (ir/IVar "wp") (ir/IAdd (ir/IConst 16) (ir/IMulc -1 (ir/IVar loop-v)))))))
+           (ix-b (ir/IMulc 4 (ir/IMask 4 (ir/IAdd (ir/IVar "wp") (ir/IAdd (ir/IConst 1) (ir/IVar loop-v))))))
            (loop-body
              (list
-               (ir/SLet (cat pfx "_c") f32 (ir/XLoad f32 "hb_c" (ir/IVar loop-v)))
-               (ir/SLet (cat pfx "_s") f32
-                 (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 buf ix-a) (ir/XLoad f32 buf ix-b)))
-               (ir/SSet acc-v (fmac fused (ir/XVar (cat pfx "_c")) (ir/XVar (cat pfx "_s")) (ir/XVar acc-v))))))
+               (ir/SLet (cat pfx "_c") v4 (ir/XSplat v4 (ir/XLoad f32 "hb_c" (ir/IVar loop-v))))
+               (ir/SLet (cat pfx "_s") v4
+                 (ir/XFBin (ir/FAdd) v4 (ir/XLoad v4 buf ix-a) (ir/XLoad v4 buf ix-b)))
+               (ir/SSet acc-v (fmac4 fused (ir/XVar (cat pfx "_c")) (ir/XVar (cat pfx "_s")) (ir/XVar acc-v))))))
       (list
-        (ir/SLet acc-v f32 (kf32 0.0))
+        (ir/SLet acc-v v4 (kf32x4 0.0))
         (ir/SFor loop-v 8 loop-body)
-        (ir/SLet out-var f32 (if (f64= scale 1.0) (ir/XVar acc-v)
-                               (ir/XFBin (ir/FMul) f32 (ir/XVar acc-v) (kf32 scale)))))))
+        (ir/SLet out-var v4 (if (f64= scale 1.0) (ir/XVar acc-v)
+                               (ir/XFBin (ir/FMul) v4 (ir/XVar acc-v) (kf32x4 scale)))))))
 
-  ;; Emit stereo channel `c` (`0` or `1`) of 2x oversampled tape saturation (exact `15`-sample group delay).
-  (def- emit-tape-chan ((fused bool) (c i64)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (p (cat "t" (str c)))
-           (up-b (if (fx= c 0) "tp_up_l" "tp_up_r"))
-           (se-b (if (fx= c 0) "tp_se_l" "tp_se_r"))
-           (so-b (if (fx= c 0) "tp_so_l" "tp_so_r"))
-           (dc-b (fx* c 2))
-           (wp-ix (ir/IMask 4 (ir/IVar "wp")))
-           ;; x[n-7] at (wp + 9) & 15; x[n-15] (15-sample dry delay) at (wp + 1) & 15; s_odd[n-8] at (wp + 8) & 15.
-           (ix-m7 (ir/IMask 4 (ir/IAdd (ir/IVar "wp") (ir/IConst 9))))
-           (ix-m8 (ir/IMask 4 (ir/IAdd (ir/IVar "wp") (ir/IConst 8))))
-           (ix-m15 (ir/IMask 4 (ir/IAdd (ir/IVar "wp") (ir/IConst 1))))
+  ;; Pack 4 scalar `TF32` expressions into a `TF32x4` vector.
+  (def- pack4-f ((e0 ir/Expr) (e1 ir/Expr) (e2 ir/Expr) (e3 ir/Expr)) -> ir/Expr
+    (let ((v4 (ir/TF32x4)))
+      (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (kf32x4 0.0) e0) e1) e2) e3)))
+
+  ;; Pack 2 scalar `TF32` expressions into lanes 0..1 of a zero-padded `TF32x4` vector.
+  (def- pack2-f ((e0 ir/Expr) (e1 ir/Expr)) -> ir/Expr
+    (let ((v4 (ir/TF32x4))) (ir/XInsert v4 1 (ir/XInsert v4 0 (kf32x4 0.0) e0) e1)))
+
+  ;; Emit stereo `TF32x4` 2x oversampled tape saturation (exact `15`-sample group delay, 0-ULP identical to scalar).
+  (def- emit-tape-stereo-v4 ((fused bool)) -> (list ir/Stmt)
+    (let* ((v4 (ir/TF32x4))
+           (wp4 (ir/IMulc 4 (ir/IMask 4 (ir/IVar "wp"))))
+           (ix-m7 (ir/IMulc 4 (ir/IMask 4 (ir/IAdd (ir/IVar "wp") (ir/IConst 9)))))
+           (ix-m8 (ir/IMulc 4 (ir/IMask 4 (ir/IAdd (ir/IVar "wp") (ir/IConst 8)))))
+           (ix-m15 (ir/IMulc 4 (ir/IMask 4 (ir/IAdd (ir/IVar "wp") (ir/IConst 1)))))
            (pre
              (list
-               (ir/SLet (cat p "_x") f32 (safe-f (clamp-f (ir/XIn c) -4.0 4.0 0.0)))
-               ;; Read dry sample x[n-15] BEFORE writing x[n] to up_b[wp]? No: up_b[(wp+1)&15] is strictly distinct from wp!
-               (ir/SStore f32 up-b wp-ix (ir/XVar (cat p "_x")))
-               (ir/SLet (cat p "_dry") f32 (ir/XLoad f32 up-b ix-m15))
-               (ir/SLet (cat p "_uo") f32 (ir/XLoad f32 up-b ix-m7))))
-           (up-e (emit-hb-poly8 fused up-b 2.0 (cat p "_up") (cat p "_ue")))
-           (ws-e (emit-tanh-rat fused (fmac fused (ir/XVar "drv") (ir/XVar (cat p "_ue")) (ir/XVar "bias"))
-                                (cat p "_wse") (cat p "_te")))
-           (ws-o (emit-tanh-rat fused (fmac fused (ir/XVar "drv") (ir/XVar (cat p "_uo")) (ir/XVar "bias"))
-                                (cat p "_wso") (cat p "_to")))
+               (ir/SLet "tp_x" v4 (safe-v4 (clamp-v4 (pack2-f (ir/XIn 0) (ir/XIn 1)) -4.0 4.0 0.0)))
+               (ir/SStore v4 "tp_up" wp4 (ir/XVar "tp_x"))
+               (ir/SLet "tp_dry" v4 (ir/XLoad v4 "tp_up" ix-m15))
+               (ir/SLet "tp_uo" v4 (ir/XLoad v4 "tp_up" ix-m7))))
+           (up-e (emit-hb-poly8-v4 fused "tp_up" 2.0 "tp_up" "tp_ue"))
+           (u4-pack
+             (list
+               (ir/SLet "tp_u4" v4
+                 (pack4-f (ir/XExtract v4 0 (ir/XVar "tp_ue")) (ir/XExtract v4 0 (ir/XVar "tp_uo"))
+                          (ir/XExtract v4 1 (ir/XVar "tp_ue")) (ir/XExtract v4 1 (ir/XVar "tp_uo"))))))
+           ;; Evaluate all 4 waveshapers `[L_even, L_odd, R_even, R_odd]` + bias removal + `safe32` in one SIMD pass!
+           (ws4 (emit-tanh-rat-v4 fused (fmac4 fused (ir/XVar "vdrv") (ir/XVar "tp_u4") (ir/XVar "vbias")) "tp_ws" "tp_t4"))
            (st-s
              (list
-               (ir/SStore f32 se-b wp-ix (safe-f (ir/XFBin (ir/FSub) f32 (ir/XVar (cat p "_te")) (ir/XVar "boff"))))
-               (ir/SStore f32 so-b wp-ix (safe-f (ir/XFBin (ir/FSub) f32 (ir/XVar (cat p "_to")) (ir/XVar "boff"))))))
-           (dn-e (emit-hb-poly8 fused se-b 1.0 (cat p "_dn") (cat p "_de")))
+               (ir/SLet "tp_te" v4 (pack2-f (ir/XExtract v4 0 (ir/XVar "tp_t4")) (ir/XExtract v4 2 (ir/XVar "tp_t4"))))
+               (ir/SLet "tp_to" v4 (pack2-f (ir/XExtract v4 1 (ir/XVar "tp_t4")) (ir/XExtract v4 3 (ir/XVar "tp_t4"))))
+               (ir/SStore v4 "tp_se" wp4 (safe-v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "tp_te") (ir/XVar "vboff"))))
+               (ir/SStore v4 "tp_so" wp4 (safe-v4 (ir/XFBin (ir/FSub) v4 (ir/XVar "tp_to") (ir/XVar "vboff"))))))
+           (dn-e (emit-hb-poly8-v4 fused "tp_se" 1.0 "tp_dn" "tp_de"))
            (post
              (list
-               (ir/SLet (cat p "_yd") f32
-                 (fmac fused (kf32 0.5) (ir/XLoad f32 so-b ix-m8) (ir/XVar (cat p "_de"))))
-               ;; 1-pole DC blocker: y[n] = x[n] - x[n-1] + 0.995 * y[n-1]
-               (ir/SLet (cat p "_x1") f32 (ir/XLoad f32 "tp_dc" (ir/IConst dc-b)))
-               (ir/SLet (cat p "_y1") f32 (ir/XLoad f32 "tp_dc" (ir/IConst (fx+ dc-b 1))))
-               (ir/SLet (cat p "_dcy") f32
-                 (safe-f (fmac fused (kf32 0.995) (ir/XVar (cat p "_y1"))
-                               (ir/XFBin (ir/FSub) f32 (ir/XVar (cat p "_yd")) (ir/XVar (cat p "_x1"))))))
-               (ir/SStore f32 "tp_dc" (ir/IConst dc-b) (safe-f (ir/XVar (cat p "_yd"))))
-               (ir/SStore f32 "tp_dc" (ir/IConst (fx+ dc-b 1)) (ir/XVar (cat p "_dcy")))
-               (ir/SOut c
-                 (safe-f (fmac fused (ir/XVar "mix") (ir/XFBin (ir/FMul) f32 (ir/XVar (cat p "_dcy")) (ir/XVar "ogain"))
-                               (ir/XFBin (ir/FMul) f32 (ir/XVar "om_mix") (ir/XVar (cat p "_dry")))))))))
-      (append pre (append up-e (append ws-e (append ws-o (append st-s (append dn-e post))))))))
+               (ir/SLet "tp_yd" v4 (fmac4 fused (kf32x4 0.5) (ir/XLoad v4 "tp_so" ix-m8) (ir/XVar "tp_de")))
+               (ir/SLet "tp_x1" v4 (ir/XLoad v4 "tp_dc" (ir/IConst 0)))
+               (ir/SLet "tp_y1" v4 (ir/XLoad v4 "tp_dc" (ir/IConst 4)))
+               (ir/SLet "tp_dcy" v4
+                 (safe-v4 (fmac4 fused (kf32x4 0.995) (ir/XVar "tp_y1")
+                                 (ir/XFBin (ir/FSub) v4 (ir/XVar "tp_yd") (ir/XVar "tp_x1")))))
+               (ir/SStore v4 "tp_dc" (ir/IConst 0) (safe-v4 (ir/XVar "tp_yd")))
+               (ir/SStore v4 "tp_dc" (ir/IConst 4) (ir/XVar "tp_dcy"))
+               (ir/SLet "tp_out" v4
+                 (safe-v4 (fmac4 fused (ir/XVar "vmix") (ir/XFBin (ir/FMul) v4 (ir/XVar "tp_dcy") (ir/XVar "vogain"))
+                                 (ir/XFBin (ir/FMul) v4 (ir/XVar "vom_mix") (ir/XVar "tp_dry")))))
+               (ir/SOut 0 (ir/XExtract v4 0 (ir/XVar "tp_out")))
+               (ir/SOut 1 (ir/XExtract v4 1 (ir/XVar "tp_out"))))))
+      (append pre (append up-e (append u4-pack (append ws4 (append st-s (append dn-e post))))))))
 
   ;; Build certified stereo 2x oversampled asymmetric tape saturation Program
   ;; (`adsp_tape_sat`, 2 -> 2, 48 kHz, 128 fr, exact `latency_frames = 15`).
   (def tape-sat-program ((fused bool)) -> sc/Program
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
            (ps (list
                  (sc/make-paramspec 0 "drive" "g_params" 0 0.5 8.0 2.0 t 0.0)
                  (sc/make-paramspec 1 "bias" "g_params" 1 -0.5 0.5 0.15 t 0.0)
@@ -323,21 +331,20 @@
              (append (list (ir/make-region "g_params" (ir/EF32) 8 16 (ir/KParam) ""))
              (append (list (ir/make-region "tp_wp" (ir/EI32) 4 16 (ir/KState) "tape"))
              (fc/make-regions (ir/EF32) 16 (ir/KState) "tape" (list
-                 (cons "tp_up_l" 16) (cons "tp_up_r" 16) (cons "tp_se_l" 16) (cons "tp_se_r" 16)
-                 (cons "tp_so_l" 16) (cons "tp_so_r" 16) (cons "tp_dc" 4)))))))
+                 (cons "tp_up" 64) (cons "tp_se" 64) (cons "tp_so" 64) (cons "tp_dc" 8)))))))
            (head
              (append
                (list
-                 (ir/SLet "drv" f32 (clamp-f (ld-param 0) 0.5 8.0 2.0))
-                 (ir/SLet "bias" f32 (clamp-f (ld-param 1) -0.5 0.5 0.15))
-                 (ir/SLet "mix" f32 (clamp-f (ld-param 2) 0.0 1.0 1.0))
-                 (ir/SLet "ogain" f32 (clamp-f (ld-param 3) 0.1 2.0 1.0))
-                 (ir/SLet "om_mix" f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "mix")))
-                 (ir/SLet "wp" i32 (ir/XIBin (ir/IAnd) i32 (ir/XLoad i32 "tp_wp" (ir/IConst 0)) (ir/XInt i32 15))))
-               (emit-tanh-rat fused (ir/XVar "bias") "bo" "boff")))
+                 (ir/SLet "vdrv" v4 (ir/XSplat v4 (clamp-f (ld-param 0) 0.5 8.0 2.0)))
+                 (ir/SLet "vbias" v4 (ir/XSplat v4 (clamp-f (ld-param 1) -0.5 0.5 0.15)))
+                 (ir/SLet "vmix" v4 (ir/XSplat v4 (clamp-f (ld-param 2) 0.0 1.0 1.0)))
+                 (ir/SLet "vogain" v4 (ir/XSplat v4 (clamp-f (ld-param 3) 0.1 2.0 1.0)))
+                 (ir/SLet "vom_mix" v4 (ir/XFBin (ir/FSub) v4 (kf32x4 1.0) (ir/XVar "vmix"))))
+               (append (emit-tanh-rat-v4 fused (ir/XVar "vbias") "bo" "vboff")
+                 (list (ir/SLet "wp" i32 (ir/XIBin (ir/IAnd) i32 (ir/XLoad i32 "tp_wp" (ir/IConst 0)) (ir/XInt i32 15)))))))
            (adv (list (ir/SStore i32 "tp_wp" (ir/IConst 0)
                         (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "wp") (ir/XInt i32 1)) (ir/XInt i32 15)))))
-           (body (append head (append (emit-tape-chan fused 0) (append (emit-tape-chan fused 1) adv))))
+           (body (append head (append (emit-tape-stereo-v4 fused) adv)))
            (st0 (ir/make-step "tape" (ir/SKFrame) 2 2 body))
            (kern (ir/make-kernel "adsp_tape_sat" 128 2 2 (list 48000) 6 16 8 fused 524288 regs (list st0)))
            (consts (list (sc/make-constinit "hb_c" (hb31-poly8-vals)))))

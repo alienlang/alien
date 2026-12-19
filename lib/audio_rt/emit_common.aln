@@ -7,6 +7,7 @@
     cnt-step-kind find-reset-init reset-val-bits count-reset-run
     bit-eq-flit-p expr-bit-eq-p denan-match-bound zero-guard-f32-p
     precompute-step-safe-outs safe-in-ports-for-wires collect-xf-steps
+    prog-finite-regions prog-finite-delays
     reserved-ib-name-p promo-delays-ok-p prune-ixc-map build-reg-cap-map const-two-p remove-str)
 
   (import audio_rt.ir :as ir)
@@ -226,4 +227,195 @@
   ;; Remove all occurrences of `nm` from string list `xs`.
   (def remove-str ((xs (list str)) (nm str) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc)
-      (remove-str (cdr xs) nm (if (equal (car xs) nm) acc (cons (car xs) acc))))))
+      (remove-str (cdr xs) nm (if (equal (car xs) nm) acc (cons (car xs) acc)))))
+
+  ;; True when 32-bit float bit pattern `bits` is finite (exponent != 0xFF).
+  (def- f32-bits-finite-p ((bits i64)) -> bool (not (fx= (fxand bits 2139095040) 2139095040)))
+
+  ;; True when every `ev/Val` in `vs` is a finite f32 value.
+  (def- vals-f32-finite-p ((vs (list ev/Val))) -> bool
+    (cond
+      ((null vs) t)
+      (t (match (car vs)
+           ((ev/VF x) (and (f32-bits-finite-p (fe/f32-bits x)) (vals-f32-finite-p (cdr vs))))
+           (_ nil)))))
+
+  ;; True when `e` is a finite f32/f32x4 constant literal (`XF32` or splat of `XF32`).
+  (def- f32-const-finite-p ((e ir/Expr)) -> bool
+    (match e
+      ((ir/XF32 bits) (f32-bits-finite-p bits))
+      ((ir/XSplat _ (ir/XF32 bits)) (f32-bits-finite-p bits))
+      (_ nil)))
+
+  ;; True when `e` is `denan(x, fb)` with finite `fb` (`XSelect (XFCmp FEq x x) x fb`).
+  (def- denan-finite-fb-p ((e ir/Expr)) -> bool
+    (match e
+      ((ir/XSelect ty (ir/XFCmp (ir/FEq) cty a b) s fb)
+       (and (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))) (equal cty ty)
+            (expr-bit-eq-p a b) (expr-bit-eq-p a s) (f32-const-finite-p fb)))
+      (_ nil)))
+
+  ;; True when `e` is `FPmax(denan-or-fin, lo)` with finite `lo` (or commuted).
+  (def- clamp-lo-ok-p ((fv (map str bool)) (e ir/Expr)) -> bool
+    (match e
+      ((ir/XFBin (ir/FPmax) ty a b)
+       (and (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4)))
+            (or (and (or (denan-finite-fb-p a) (expr-syn-finite-p fv a)) (f32-const-finite-p b))
+                (and (or (denan-finite-fb-p b) (expr-syn-finite-p fv b)) (f32-const-finite-p a)))))
+      (_ nil)))
+
+  ;; Sound 1-pass check: true only when `TF32`/`TF32x4` expression `e` is guaranteed finite (never NaN or Inf).
+  (def- expr-syn-finite-p ((fv (map str bool)) (e ir/Expr)) -> bool
+    (match e
+      ((ir/XF32 bits) (f32-bits-finite-p bits))
+      ((ir/XSplat ty a) (and (equal ty (ir/TF32x4)) (expr-syn-finite-p fv a)))
+      ((ir/XVar nm) (or (map-get fv nm) nil))
+      ((ir/XGuard ty _ r) (and (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))) (expr-syn-finite-p fv r)))
+      ((ir/XFUn op ty a)
+       (and (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4)))
+            (or (equal op (ir/FFlush)) (equal op (ir/FAbs)) (equal op (ir/FNeg)) (equal op (ir/FCanon)))
+            (expr-syn-finite-p fv a)))
+      ((ir/XSelect ty _ a b)
+       (and (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4)))
+            (expr-syn-finite-p fv a) (expr-syn-finite-p fv b)))
+      ((ir/XFBin op ty a b)
+       (cond
+         ((not (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4)))) nil)
+         ((equal op (ir/FPmin))
+          (or (and (expr-syn-finite-p fv a) (expr-syn-finite-p fv b))
+              (and (clamp-lo-ok-p fv a) (f32-const-finite-p b))
+              (and (clamp-lo-ok-p fv b) (f32-const-finite-p a))))
+         ((equal op (ir/FPmax)) (and (expr-syn-finite-p fv a) (expr-syn-finite-p fv b)))
+         (t nil)))
+      ((ir/XExtract _ _ a) (expr-syn-finite-p fv a))
+      ((ir/XInsert ty _ a v) (and (equal ty (ir/TF32x4)) (expr-syn-finite-p fv a) (expr-syn-finite-p fv v)))
+      (_ nil)))
+
+  ;; Scan `ss` recording any region/delay receiving a non-syntactically-finite store/write into `(bad-r . bad-d)`.
+  (def- scan-fin-writes ((ss (list ir/Stmt)) (mut (map str bool)) (fv (map str bool))
+                         (bad-r (map str bool)) (bad-d (map str bool))) -> (pair (map str bool) (map str bool))
+    (if (null ss) (cons bad-r bad-d)
+      (match (car ss)
+        ((ir/SLet nm _ e)
+         (let ((fv1 (if (and (not (or (map-get mut nm) nil)) (expr-syn-finite-p fv e)) (map-put fv nm t) (map-del fv nm))))
+           (scan-fin-writes (cdr ss) mut fv1 bad-r bad-d)))
+        ((ir/SStore _ rn _ v)
+         (let ((br1 (if (expr-syn-finite-p fv v) bad-r (map-put bad-r rn t))))
+           (scan-fin-writes (cdr ss) mut fv br1 bad-d)))
+        ((ir/SDelayWrite ln v)
+         (let ((bd1 (if (expr-syn-finite-p fv v) bad-d (map-put bad-d ln t))))
+           (scan-fin-writes (cdr ss) mut fv bad-r bd1)))
+        ((ir/SIf _ th el)
+         (let* ((p1 (scan-fin-writes th mut fv bad-r bad-d))
+                (p2 (scan-fin-writes el mut fv (car p1) (cdr p1))))
+           (scan-fin-writes (cdr ss) mut fv (car p2) (cdr p2))))
+        ((ir/SFor _ _ body)
+         (let ((p1 (scan-fin-writes body mut fv bad-r bad-d)))
+           (scan-fin-writes (cdr ss) mut fv (car p1) (cdr p1))))
+        ((ir/SLoopExit _ _ _ body)
+         (let ((p1 (scan-fin-writes body mut fv bad-r bad-d)))
+           (scan-fin-writes (cdr ss) mut fv (car p1) (cdr p1))))
+        (_ (scan-fin-writes (cdr ss) mut fv bad-r bad-d)))))
+
+  ;; Walk all steps in `sts` collecting regions and delay lines that receive any non-proven-finite write.
+  (def- scan-steps-fin-writes ((sts (list ir/Step)) (bad-r (map str bool)) (bad-d (map str bool)))
+      -> (pair (map str bool) (map str bool))
+    (if (null sts) (cons bad-r bad-d)
+      (let* ((bd (ir/step-body (car sts)))
+             (mut (opt/mutated-vars-map bd (map)))
+             (pr (scan-fin-writes bd mut (map) bad-r bad-d)))
+        (scan-steps-fin-writes (cdr sts) (car pr) (cdr pr)))))
+
+  ;; Add all region names from `ps` into `acc`.
+  (def- add-param-rns ((ps (list sc/ParamSpec)) (acc (map str bool))) -> (map str bool)
+    (if (null ps) acc (add-param-rns (cdr ps) (map-put acc (sc/paramspec-region (car ps)) t))))
+
+  ;; Add all region names from `ts` into `acc`.
+  (def- add-table-rns ((ts (list sc/TableSpec)) (acc (map str bool))) -> (map str bool)
+    (if (null ts) acc (add-table-rns (cdr ts) (map-put acc (sc/tablespec-region (car ts)) t))))
+
+  ;; Add all region names from `bs` (`active`/`target`/`pending`/`stage`) into `acc`.
+  (def- add-bank-rns ((bs (list sc/BankSpec)) (acc (map str bool))) -> (map str bool)
+    (if (null bs) acc
+      (let ((bk (car bs)))
+        (add-bank-rns (cdr bs)
+          (map-put (map-put (map-put (map-put acc (sc/bankspec-active bk) t)
+                                     (sc/bankspec-target bk) t)
+                            (sc/bankspec-pending bk) t)
+                   (sc/bankspec-stage bk) t)))))
+
+  ;; Add all region names from `ds` into `acc`.
+  (def- add-delay-rns ((ds (list sc/DelaySpec)) (acc (map str bool))) -> (map str bool)
+    (if (null ds) acc (add-delay-rns (cdr ds) (map-put acc (sc/delayspec-region (car ds)) t))))
+
+  ;; Add all strings in `xs` into boolean map `acc`.
+  (def- add-str-rns ((xs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null xs) acc (add-str-rns (cdr xs) (map-put acc (car xs) t))))
+
+  ;; Add all region names from `bbs` into `acc`.
+  (def- add-bb-rns ((bbs (list (pair i64 (list str)))) (acc (map str bool))) -> (map str bool)
+    (if (null bbs) acc (add-bb-rns (cdr bbs) (add-str-rns (cdr (car bbs)) acc))))
+
+  ;; Collect names of all regions written externally or reserved by scheduler/ABI (`params`/`tables`/`banks`/`delays`/`block-bufs`/etc.).
+  (def- collect-ext-rns ((p sc/Program)) -> (map str bool)
+    (let* ((m1 (map-put (map-put (map-put (map-put (map-put (map-put (map) (sc/program-io-in p) t)
+                                                            (sc/program-io-out p) t)
+                                                   (sc/program-ring p) t)
+                                          (sc/program-event-stage p) t)
+                                 (sc/program-stats p) t)
+                        (sc/program-sched p) t)))
+      (add-bb-rns (sc/program-block-bufs p)
+        (add-delay-rns (sc/program-delays p)
+          (add-bank-rns (sc/program-banks p)
+            (add-table-rns (sc/program-tables p)
+              (add-param-rns (sc/program-params p) m1)))))))
+
+  ;; Lookup `ConstInit` entry for region `rn`, or nil when absent.
+  (def- find-const-init ((cs (list sc/ConstInit)) (rn str)) -> (? sc/ConstInit)
+    (cond ((null cs) nil) ((equal (sc/constinit-region (car cs)) rn) (car cs)) (t (find-const-init (cdr cs) rn))))
+
+  ;; Filter `rs` for `KState`/`KConst` `EF32` regions statically guaranteed to hold only finite binary32 floats.
+  (def- collect-fin-regs ((p sc/Program) (rs (list ir/Region)) (ext (map str bool)) (bad-r (map str bool))
+                          (acc (map str bool))) -> (map str bool)
+    (if (null rs)
+      acc
+      (let* ((r (car rs))
+             (rn (ir/region-name r))
+             (rk (ir/region-kind r))
+             (acc1
+               (if (and (equal (ir/region-elem r) (ir/EF32))
+                        (or (equal rk (ir/KState)) (equal rk (ir/KConst)))
+                        (not (or (map-get ext rn) nil))
+                        (not (or (map-get bad-r rn) nil)))
+                 (let* ((ci (find-const-init (sc/program-consts p) rn))
+                        (ri (find-reset-init (sc/program-resets p) rn))
+                        (c-ok
+                          (if-some (x ci)
+                            (vals-f32-finite-p (sc/constinit-values x))
+                            t))
+                        (r-ok
+                          (if-some (x ri)
+                            (vals-f32-finite-p (sc/resetinit-values x))
+                            t)))
+                   (if (and c-ok r-ok) (map-put acc rn t) acc))
+                 acc)))
+        (collect-fin-regs p (cdr rs) ext bad-r acc1))))
+
+  ;; Return `KState`/`KConst` `EF32` regions statically guaranteed to contain only finite binary32 floats.
+  (def prog-finite-regions ((p sc/Program)) -> (map str bool)
+    (let* ((k (sc/program-kernel p))
+           (ext (collect-ext-rns p))
+           (bad-r (car (scan-steps-fin-writes (ir/kernel-steps k) (map) (map)))))
+      (collect-fin-regs p (ir/kernel-regions k) ext bad-r (map))))
+
+  ;; Filter `ds` for delay-line regions statically guaranteed to hold only finite binary32 floats.
+  (def- collect-fin-dls ((ds (list sc/DelaySpec)) (bad-d (map str bool)) (acc (map str bool))) -> (map str bool)
+    (if (null ds) acc
+      (let ((rn (sc/delayspec-region (car ds))))
+        (collect-fin-dls (cdr ds) bad-d (if (or (map-get bad-d rn) nil) acc (map-put acc rn t))))))
+
+  ;; Return delay-line region names statically guaranteed to contain only finite binary32 floats.
+  (def prog-finite-delays ((p sc/Program)) -> (map str bool)
+    (let* ((k (sc/program-kernel p))
+           (bad-d (cdr (scan-steps-fin-writes (ir/kernel-steps k) (map) (map)))))
+      (collect-fin-dls (sc/program-delays p) bad-d (map)))))
