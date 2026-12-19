@@ -21,10 +21,10 @@ PATH="$PWD/build:$PATH" ./bench/html5/run.aln /tmp/html5-bench [cpu] [rounds]
 - Before timing, the runner writes every arm's DOM serialization, query results (match counts and document-order element indices) and sanitized output, and aborts unless all five SHA-256 digests agree for each workload. The C arm is also built with `-fsanitize=address,undefined` and run on all three workloads with leak detection (`[SKIP]` when no compiler links a sanitizer build).
 - Each round runs every arm pinned to one CPU with `taskset`, rotating the arm order; each arm reports milliseconds per operation after a warmup (5 repetitions for parse and sanitize, 3 for query; Python runs fewer). The table reports the median over rounds, and the runner prints the load average at the start and end.
 
-## Verified Results (`results.json`, CPU 118, 5 Interleaved Rounds, 3/3 `#1` Clean Sweep)
+## Verified Results (`results.json`, CPU 127, 7 Interleaved Rounds, 2/3 `#1` + 1 Active WIP)
 
-Pinned CPU 118 medians (5 interleaved rounds on `0ea307e1e6`, GCC 15.2.1 `-O3`, Go 1.27.3, Node v24.19.0, Python 3.12.15, C ASan+UBSan+LSan PASS on 3/3 workloads [`c_sanitizers: "pass"`], 14/15 arms `med/min <= 1.144` with Go `query` GC variance `1.248` without affecting rankings, exact 5/5 SHA-256 parity):
+Pinned CPU 127 medians (7 interleaved rounds, GCC 15.2.1 `-O3`, Go 1.27.3, Node v24.19.0, Python 3.12.15, Clang 21.1.0 C ASan+UBSan+LSan PASS on 3/3 workloads [`c_sanitizers: "pass"`], all 15 arms `med/min <= 1.110`, exact 5/5 SHA-256 parity, `1.59x` equal-suite geomean vs best native):
 
-- **Parse 2 MiB HTML5 document (`#1`):** Alien `-O2` **`5.73 ms`** beats C `-O3` (`6.39 ms`, **1.11x**), Go (`15.50 ms`, **2.70x**), Node V8 (`57.61 ms`, **10.05x**), and Python 3 (`564.28 ms`, **98.41x**).
-- **200 `querySelectorAll` queries (`#1`):** Alien `-O2` **`89.40 ms`** beats C `-O3` (`97.93 ms`, **1.10x**), Go (`238.60 ms`, **2.67x**), Node V8 (`282.41 ms`, **3.16x**), and Python 3 (`5,316.79 ms`, **59.47x**).
-- **Allowlist sanitize + serialize (`#1`):** Alien `-O2` **`8.82 ms`** beats C `-O3` (`14.31 ms`, **1.62x**), Go (`23.21 ms`, **2.63x**), Node V8 (`115.39 ms`, **13.08x**), and Python 3 (`680.92 ms`, **77.19x**).
+- **200 `querySelectorAll` queries (`#1`):** Alien `-O2` **`55.23 ms`** beats C `-O3` (`94.13 ms`, **1.70x**), Go (`205.30 ms`, **3.72x**), Node V8 (`283.62 ms`, **5.14x**), and Python 3 (`5,340.11 ms`, **96.69x**).
+- **Allowlist sanitize + serialize (`#1`):** Alien `-O2` **`5.71 ms`** beats C `-O3` (`14.17 ms`, **2.48x**), Go (`24.75 ms`, **4.33x**), Node V8 (`117.47 ms`, **20.56x**), and Python 3 (`681.47 ms`, **119.26x**).
+- **Parse 2 MiB HTML5 document (`Active WIP`):** Alien `-O2` **`6.64 ms`** beats Go (`17.64 ms`, **2.66x**), Node V8 (`56.89 ms`, **8.57x**), and Python 3 (`550.04 ms`, **82.90x**) while trailing C `-O3` (`6.30 ms`, `0.95x`, `+5.4%`; Active WIP).

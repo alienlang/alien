@@ -9,32 +9,32 @@
   <text x="16.0" y="89.0" font-size="14.5" font-weight="700" fill="#1f2328">Alien (-O2)</text>
   <text x="370.0" y="89.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1.00x</text>
   <rect x="16.0" y="96.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="96.0" width="59.2" height="11.0" rx="4" fill="#0f766e"/>
+  <rect x="16.0" y="96.0" width="58.1" height="11.0" rx="4" fill="#0f766e"/>
   <text x="16.0" y="127.0" font-size="14.5" font-weight="600" fill="#57606a">C Codecs (jpeg/png/webp)</text>
   <text x="370.0" y="127.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">1.43x</text>
   <rect x="16.0" y="134.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="134.0" width="84.7" height="11.0" rx="4" fill="#7c3aed"/>
+  <rect x="16.0" y="134.0" width="83.2" height="11.0" rx="4" fill="#7c3aed"/>
   <text x="16.0" y="165.0" font-size="14.5" font-weight="600" fill="#57606a">C (-O3) · 143 suites</text>
-  <text x="370.0" y="165.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">1.77x</text>
+  <text x="370.0" y="165.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">1.80x</text>
   <rect x="16.0" y="172.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="172.0" width="104.5" height="11.0" rx="4" fill="#475569"/>
+  <rect x="16.0" y="172.0" width="104.7" height="11.0" rx="4" fill="#475569"/>
   <text x="16.0" y="203.0" font-size="14.5" font-weight="600" fill="#57606a">Rust (-O) · 125 suites</text>
-  <text x="370.0" y="203.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">1.86x</text>
+  <text x="370.0" y="203.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">1.90x</text>
   <rect x="16.0" y="210.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="210.0" width="110.0" height="11.0" rx="4" fill="#b45309"/>
+  <rect x="16.0" y="210.0" width="110.3" height="11.0" rx="4" fill="#b45309"/>
   <text x="16.0" y="241.0" font-size="14.5" font-weight="600" fill="#57606a">OpenSSL 3.5 · 27 ops</text>
   <text x="370.0" y="241.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">1.56x</text>
   <rect x="16.0" y="248.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="248.0" width="92.3" height="11.0" rx="4" fill="#be123c"/>
+  <rect x="16.0" y="248.0" width="90.6" height="11.0" rx="4" fill="#be123c"/>
   <text x="16.0" y="279.0" font-size="14.5" font-weight="600" fill="#57606a">Go (1.27) · 141 suites</text>
-  <text x="370.0" y="279.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">2.90x</text>
+  <text x="370.0" y="279.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">2.97x</text>
   <rect x="16.0" y="286.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
-  <rect x="16.0" y="286.0" width="171.9" height="11.0" rx="4" fill="#0284c7"/>
+  <rect x="16.0" y="286.0" width="172.2" height="11.0" rx="4" fill="#0284c7"/>
   <text x="16.0" y="317.0" font-size="14.5" font-weight="600" fill="#57606a">Node.js (V8) · 139 suites</text>
-  <text x="370.0" y="317.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">5.98x</text>
+  <text x="370.0" y="317.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">6.10x</text>
   <rect x="16.0" y="324.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
   <rect x="16.0" y="324.0" width="354.0" height="11.0" rx="4" fill="#16a34a"/>
   <rect x="16.0" y="369.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="193.0" y="388.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Best C/Rust/Go: 1.66x · JUCE/ICU: 1.7-2.4x</text>
-  <text x="193.0" y="406.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Python/NumPy/SciPy: 28.0x (144 suites)</text>
+  <text x="193.0" y="388.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Best C/Rust/Go: 1.69x · JUCE/ICU: 1.7-2.4x</text>
+  <text x="193.0" y="406.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Python/NumPy/SciPy: 28.6x (144 suites)</text>
 </svg>
