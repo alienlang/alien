@@ -91,7 +91,38 @@ int main(void) {
     EXPECT_EQ("reject_head_dim_64", vlm_validate_config(&bad), 0);
     bad = q0; bad.window_size = 56u;
     EXPECT_EQ("reject_window_size_56", vlm_validate_config(&bad), 0);
+    bad = q0; bad.window_size = 0u;
+    EXPECT_EQ("reject_window_size_0", vlm_validate_config(&bad), 0);
+    bad = q0; bad.tie_word_emb = 2u;
+    EXPECT_EQ("reject_tie_word_emb_2", vlm_validate_config(&bad), 0);
+    {
+        VlmModelConfig q3b = q0;
+        VlmArenaPlan p3b;
+        q3b.llm_layers = 36u; q3b.llm_heads = 16u; q3b.llm_kv_heads = 2u; q3b.llm_hidden = 2048u;
+        q3b.llm_inter = 11008u; q3b.vocab_size = 151936u; q3b.tie_word_emb = 1u;
+        EXPECT_EQ("accept_qwen3b_tied", vlm_compute_arena_plan(&q3b, &p3b), 1);
+    }
+    bad = q0; bad.min_pixels = 0u;
+    EXPECT_EQ("reject_min_pixels_0", vlm_validate_config(&bad), 0);
+    bad = q0; bad.min_pixels = 3136u; bad.max_pixels = 3136u;
+    EXPECT_EQ("accept_qwen_eq_pixels", vlm_validate_config(&bad), 1);
+    bad = q0; bad.min_pixels = 9999u; bad.max_pixels = 1u;
+    EXPECT_EQ("reject_min_gt_max_pixels", vlm_validate_config(&bad), 0);
+    bad = sg; bad.min_pixels = 0u;
+    EXPECT_EQ("reject_siglip_min_pixels_0", vlm_validate_config(&bad), 0);
+    bad = sg; bad.min_pixels = 384u * 384u + 1u; bad.max_pixels = 384u * 384u;
+    EXPECT_EQ("reject_siglip_min_gt_max", vlm_validate_config(&bad), 0);
+    bad = q0; bad.precision = 3u;
+    EXPECT_EQ("reject_prec_3", vlm_validate_config(&bad), 0);
+    {
+        uint64_t o = 0ULL;
+        EXPECT_EQ("align256_max_ok", vlm_align256_u64(UINT64_MAX - 255ULL, &o) == 1 && o == UINT64_MAX - 255ULL, 1);
+        EXPECT_EQ("align256_max_ovf", vlm_align256_u64(UINT64_MAX - 254ULL, &o), 0);
+        EXPECT_EQ("add_u64_ovf", vlm_add_u64(UINT64_MAX, 1ULL, &o), 0);
+        EXPECT_EQ("mul_u64_ovf", vlm_mul_u64(1ULL << 33, 1ULL << 32, &o), 0);
+        EXPECT_EQ("plan_eq_null", vlm_arena_plan_eq(&p0, NULL) == 0 && vlm_arena_plan_eq(NULL, &p0) == 0, 1);
+    }
 
-    printf("[OK] AlienVLM live C11 conformance: 42/42 checks PASSED (vlm_arena_manifest.h == Lean 4 == Pure Alien)\n");
+    printf("[OK] AlienVLM live C11 conformance: 56/56 checks PASSED (vlm_arena_manifest.h == Lean 4 == Pure Alien)\n");
     return 0;
 }

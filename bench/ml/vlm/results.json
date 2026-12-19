@@ -14,7 +14,7 @@
         "bench/verify/vlm/VlmGeometryProofs.lean (15 theorems, Init-only, 0 sorry, 0 axiom)",
         "bench/verify/vlm/diff_planner_check.lean (25 theorems, Init-only)"
       ],
-      "three_way_conformance_checks": "42/42 Pure-Alien + 42/42 live C11 PASS + vlm_ffi.aln ELF .o all 10 C-ABI imports verified (Lean 4 == Pure Alien == C11)"
+      "three_way_conformance_checks": "75/75 Pure-Alien + 56/56 live C11 + 101/101 GPU-free C++ CUDA-host whitebox + live vlm_ffi.aln C-ABI (10/10 imports, 0 raises, 0 leaks) + gate_z_preload MT/NULL-next PASS (Lean 4 == Pure Alien == C11)"
     },
     "gate_s_ptxas_zero_spill": {
       "status": "PASS",
