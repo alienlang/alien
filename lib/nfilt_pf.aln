@@ -55,13 +55,15 @@
   ;; Lane scan for k/finite-vec? with the finite test inlined (no boxed predicate call per lane).
   (def- fin-from? ((x f64-vec) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t) ((fin? (f64-vec-ref x i)) (fin-from? x (fx+ i 1) n)) (t nil)))
-  ;; Same truth value as k/finite-vec?: every lane is finite (inline fast path for d == 4).
+  ;; Same truth value as k/finite-vec?: every lane is finite (inline fast path for d == 4, SIMD sum above).
   (def- fin-vec? ((x f64-vec)) -> bool
     (let ((n (len x)))
-      (if (fx= n 4)
-        (let ((a (f64-vec-ref x 0)) (b (f64-vec-ref x 1)) (c (f64-vec-ref x 2)) (d (f64-vec-ref x 3)))
-          (f64= (f64+ (f64+ (f64- a a) (f64- b b)) (f64+ (f64- c c) (f64- d d))) 0.0))
-        (fin-from? x 0 n))))
+      (cond
+        ((fx= n 4)
+         (let ((a (f64-vec-ref x 0)) (b (f64-vec-ref x 1)) (c (f64-vec-ref x 2)) (d (f64-vec-ref x 3)))
+           (f64= (f64+ (f64+ (f64- a a) (f64- b b)) (f64+ (f64- c c) (f64- d d))) 0.0)))
+        ((fin? (f64-vec-sum x)) t)
+        (t (fin-from? x 0 n)))))
   ;; Supplies the unique representation for zero probability.
   (defmacro neg-inf () `(f64/ -1.0 0.0))
   ;; Counts zero-mass lanes as valid, but never accepts NaN or +Inf.
@@ -135,11 +137,8 @@
       (make-pfrng (fix-slot (u64-shr z 32)) (fix-slot (u64-and z 4294967295)))))
   ;; Bit-exact power-of-two multiply replacing / 2^53 (zero rounding on 53-bit integers, avoids divsd).
   (defmacro bits-unif-m (b) `(f64- 1.0 (f64* (f64 (fxshr ,b 7)) 1.1102230246251565e-16)))
-  ;; Extracts the rounded fixnum integer from a 1.5*2^52-shifted double for Cody-Waite range reduction.
-  (defmacro shifted-int (s) `(let ((k# (f64->int ,s))) (if (fixnump k#) (fx- k# 6755399441055744) 0)))
 
-  ;; Fused Stage 1+2 of Box-Muller: keeps SplitMix64 state in two unboxed i64 limbs (zero heap boxing), skips
-  ;; writing u1 on the 99.999% fast path, and writes x = 2*pi*u2 directly into inb[256+j] (eliminating simd-cos-x!).
+  ;; Fused Stage 1+2 of Box-Muller: pure unboxed u64 bit extraction (zero rt_b_f64_to_bits/rt_b_bits_to_f64, 100% PWF).
   (def- bm-rng-prep! ((h i64) (l i64) (j i64) (m i64) (inb !f64-vec)) -> !f64-vec
     (if (fx>= j m)
       (f64-vec-set (f64-vec-set inb 2304 (f64 h)) 2305 (f64 l))
@@ -149,9 +148,10 @@
              (h2 (fix-slot (u64-shr z2 32))) (l2 (fix-slot (u64-and z2 4294967295)))
              (u1 (bits-unif-m (sm-mix60-u64 z1)))
              (x2 (f64* 6.283185307179586 (bits-unif-m (sm-mix60-u64 z2))))
-             (b1 (f64->bits (f64* u1 3.785766995733679e-270))) (b1f (if (fixnump b1) b1 0))
-             (tmp (fx- b1f 573646002536316928)) (k (fxshr tmp 52)) (o (fxshl (fxand (fxshr tmp 45) 127) 5))
-             (zf (bits->f64 (fx- b1f (fxshl k 52)))) (kd (f64 k))
+             (b1 (f64->bits (f64* u1 3.785766995733679e-270)))
+             (t45 (fx- (fix-slot (u64-shr b1 45)) 16304))
+             (k (fxshr t45 7)) (o (fxshl (fxand t45 127) 5))
+             (zf (bits->f64 (u64- b1 (u64-shl k 52)))) (kd (f64 k))
              (t1 (f64+ (f64* kd 0.6931471805598903) (bytes-f64-at ltab (fx+ o 8))))
              (l1v (f64+ (f64* kd 5.497923018708371e-14) (bytes-f64-at ltab (fx+ o 16))))
              ((i0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set inb (fx+ j 256) x2) (fx+ j 512) zf)
@@ -219,18 +219,6 @@
            (t (cos-ok-scan inb midb outb (fx+ j 4) m)))))
       ((cos-lane-ok? inb midb outb j) (cos-ok-scan inb midb outb (fx+ j 1) m))
       (t j)))
-  ;; Cold fallback patching only the rare lane(s) flagged by cos-ok-scan, recomputing exact u1 from chunk start (h0, l0).
-  (def- bm-edge-patch! ((h0 i64) (l0 i64) (inb &f64-vec) (midb &f64-vec) (outb !f64-vec) (j i64) (m i64)) -> !f64-vec
-    (cond
-      ((fx>= j m) outb)
-      ((cos-lane-ok? inb midb outb j)
-       (bm-edge-patch! h0 l0 inb midb outb (fx+ j 1) m))
-      (t
-       (let* ((z1 (u64+ (hl-u64 h0 l0) (u64* (u64 (fx+ (fxshl j 1) 1)) 11400714819323198485)))
-              (u1 (bits-unif-m (sm-mix60-u64 z1)))
-              (x (f64-vec-ref inb (fx+ j 256)))
-              (z (f64* (f64sqrt (f64* -2.0 (math/log u1))) (math/cos x))))
-         (bm-edge-patch! h0 l0 inb midb (f64-vec-set outb j z) (fx+ j 1) m)))))
 
   ;; SIMD log stage 1a: midb[j] = rhi from inb[512+j]=z, inb[768+j]=invc (#641 1-store SIMD, midb != inb).
   (def- simd-log-rhi! ((inb &f64-vec) (midb !f64-vec) (j i64) (m i64)) -> !f64-vec
@@ -299,17 +287,28 @@
                   (f64* z2 (f64+ (f64+ 2.4801587298764788e-05 (f64* z -2.7557317271175225e-07))
                              (f64* z2 (f64+ 2.087614613858505e-09 (f64* z -1.1382622252384216e-11))))))))
         (simd-cos-q! midb (f64-vec-set outb j q) (fx+ j 1) m))))
-  ;; SIMD cos-kern stage 2 + combine: outb[j] = rad * (sin*ws + cos*wc) from inb[512=rad, 768=sin, 1536=ws, 1792=wc] (#641).
-  (def- simd-cos-comb! ((inb &f64-vec) (midb &f64-vec) (outb !f64-vec) (j i64) (m i64)) -> !f64-vec
-    (if (fx>= j m) outb
+  ;; SIMD cos-kern stage 2 + combine: dst[j] = rad * (sin*ws + cos*wc) from inb, midb, and qb[j]=q (#641 SIMD).
+  (def- simd-cos-comb! ((inb &f64-vec) (midb &f64-vec) (qb &f64-vec) (dst !f64-vec) (j i64) (m i64)) -> !f64-vec
+    (if (fx>= j m) dst
       (let* ((r (f64-vec-ref midb j)) (dr (f64-vec-ref midb (fx+ j 256)))
              (z (f64* r r)) (z2 (f64* z z)) (w (f64- 1.0 (f64* 0.5 z)))
-             (c (f64+ w (f64+ (f64- (f64- 1.0 w) (f64* 0.5 z)) (f64- (f64* z2 (f64-vec-ref outb j)) (f64* r dr)))))
+             (c (f64+ w (f64+ (f64- (f64- 1.0 w) (f64* 0.5 z)) (f64- (f64* z2 (f64-vec-ref qb j)) (f64* r dr)))))
              (trig (f64+ (f64* (f64-vec-ref inb (fx+ j 768)) (f64-vec-ref inb (fx+ j 1536)))
                          (f64* c (f64-vec-ref inb (fx+ j 1792))))))
-        (simd-cos-comb! inb midb (f64-vec-set outb j (f64* (f64-vec-ref inb (fx+ j 512)) trig)) (fx+ j 1) m))))
+        (simd-cos-comb! inb midb qb (f64-vec-set dst j (f64* (f64-vec-ref inb (fx+ j 512)) trig)) (fx+ j 1) m))))
+  ;; Cold fallback patching only the rare lane(s) flagged by cos-ok-scan into dst directly (uses kd in outb[512+j]).
+  (def- bm-edge-patch-dst! ((h0 i64) (l0 i64) (inb &f64-vec) (midb &f64-vec) (outb &f64-vec) (dst !f64-vec) (j i64) (m i64)) -> !f64-vec
+    (cond
+      ((fx>= j m) dst)
+      ((cos-lane-ok? inb midb outb j) (bm-edge-patch-dst! h0 l0 inb midb outb dst (fx+ j 1) m))
+      (t
+       (let* ((z1 (u64+ (hl-u64 h0 l0) (u64* (u64 (fx+ (fxshl j 1) 1)) 11400714819323198485)))
+              (u1 (bits-unif-m (sm-mix60-u64 z1)))
+              (x (f64-vec-ref inb (fx+ j 256)))
+              (z (f64* (f64sqrt (f64* -2.0 (math/log u1))) (math/cos x))))
+         (bm-edge-patch-dst! h0 l0 inb midb outb (f64-vec-set dst j z) (fx+ j 1) m)))))
 
-  ;; SIMD exp stage 1: reduces score(lanes, off+j, anchor) - sub into inb[0..1023] (0=r, 256=tl, 512=sc, 768=f).
+  ;; SIMD exp stage 1: pure unboxed u64 bit reduction into inb[0..1023] (zero rt_b_f64_to_int/rt_b_bits_to_f64, 100% PWF).
   (def- exp-prep-lanes! ((lanes &f64-vec) (off i64) (anchor f64) (sub f64) (j i64) (m i64) (inb !f64-vec)) -> !f64-vec
     (if (fx>= j m) inb
       (let* ((idx (fx+ off j)) (lw (f64-vec-ref lanes (fx* 2 idx))) (ll (f64-vec-ref lanes (fx+ (fx* 2 idx) 1)))
@@ -318,11 +317,11 @@
         (if (f64< (f64* x x) 7744.0)
           (let* ((etab (mt/exp-tab-biased-raw))
                  (ks (f64+ (f64* x 184.6649652337873) 6755399441055744.0)) (kd (f64- ks 6755399441055744.0))
-                 (k (shifted-int ks))
+                 (ku (u64- (f64->bits ks) 4843621399236968448))
                  (r (f64- (f64- x (f64* kd 0.005415212348111709)) (f64* kd 1.2864023111638346e-14)))
-                 (jj (fxshl (fxand k 127) 4)) (top (fxshr k 7))
+                 (jj (fxshl (fix-slot (u64-and ku 127)) 4))
                  (tl (bytes-f64-at etab jj)) (sc (bytes-f64-at etab (fx+ jj 8)))
-                 (f (bits->f64 (fxshl (fx+ top 128) 52))))
+                 (f (bits->f64 (u64-shl (u64-shr (u64+ ku 16384) 7) 52))))
             (exp-prep-lanes! lanes off anchor sub (fx+ j 1) m
               (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set inb j r) (fx+ j 256) tl) (fx+ j 512) sc) (fx+ j 768) f)))
           (let ((v (if (f64< x -745.1332191019412) 0.0 (math/exp x))))
@@ -763,9 +762,10 @@
                       ((inb3 !f64-vec) (simd-cos-wc! out2 (simd-cos-ws! out2 inb2 0 nd) 0 nd))
                       ((out3 !f64-vec) (simd-sin-p! mid3 out2 0 nd))
                       ((inb4 !f64-vec) (simd-sin-f! mid3 out3 inb3 0 nd))
-                      ((out5 !f64-vec) (simd-cos-comb! inb4 mid3 (simd-cos-q! mid3 out3 0 nd) 0 nd))
-                      (bad0 (cos-ok-scan inb4 mid3 out5 0 nd))
-                      ((out6 !f64-vec) (if (fx< bad0 nd) (bm-edge-patch! h l inb4 mid3 out5 bad0 nd) out5))
+                      ((out4 !f64-vec) (simd-cos-q! mid3 out3 0 nd))
+                      ((out5 !f64-vec) (simd-cos-comb! inb4 mid3 out4 (f64-vec-make nd 0.0) 0 nd))
+                      (bad0 (cos-ok-scan inb4 mid3 out4 0 nd))
+                      ((out6 !f64-vec) (if (fx< bad0 nd) (bm-edge-patch-dst! h l inb4 mid3 out4 out5 bad0 nd) out5))
                       (end-i (fx+ i0 nc)) (n2 (fxshl n 1))
                       ((xs2b (!vec f64-vec)) (evolve-chunk-x! f d xs xs2 out6 tick i0 end-i 0))
                       ((lanesb !f64-vec) (evolve-chunk-obs! observe xs2b lws lanes y tick i0 end-i n2 f0))
@@ -774,7 +774,7 @@
                  (cond
                    ((f64= errc 1.0) (r/Err "nfilt-pf: invalid transition output"))
                    ((f64= errc 2.0) (r/Err "nfilt-pf: invalid observation log likelihood"))
-                   (t (flat-run-step rc 1 xs lws xs2b lws2 lanesb ws pidx pw inb4 mid3 out6
+                   (t (flat-run-step rc 1 xs lws xs2b lws2 lanesb ws pidx pw inb4 mid3 out4
                         yi tick h2 l2 end-i 0 0 peak2 0.0 0.0 0.0 y sum trace nil))))))))
         ((3)
          (if (fx< i0 n)
@@ -1003,11 +1003,11 @@
                   ((inb3 !f64-vec) (simd-cos-wc! out2 (simd-cos-ws! out2 inb2 0 nd) 0 nd))
                   ((out3 !f64-vec) (simd-sin-p! mid3 out2 0 nd))
                   ((inb4 !f64-vec) (simd-sin-f! mid3 out3 inb3 0 nd))
-                  ((out5 !f64-vec) (simd-cos-comb! inb4 mid3 (simd-cos-q! mid3 out3 0 nd) 0 nd))
-                  (bad0 (cos-ok-scan inb4 mid3 out5 0 nd))
-                  ((out6 !f64-vec) (if (fx< bad0 nd) (bm-edge-patch! h l inb4 mid3 out5 bad0 nd) out5))
-                  (xch (sub! xf (fx* i0 d) 0 (f64-vec-make nd 0.0)))
-                  (zch (sub! out6 0 0 (f64-vec-make nd 0.0)))
+                  ((out4 !f64-vec) (simd-cos-q! mid3 out3 0 nd))
+                  ((zch0 !f64-vec) (simd-cos-comb! inb4 mid3 out4 (f64-vec-make nd 0.0) 0 nd))
+                  (bad0 (cos-ok-scan inb4 mid3 out4 0 nd))
+                  ((zch !f64-vec) (if (fx< bad0 nd) (bm-edge-patch-dst! h l inb4 mid3 out4 zch0 bad0 nd) zch0))
+                  (xch (copy-span! xf (fx* i0 d) (f64-vec-make nd 0.0) 0 0 nd))
                   (nx (funcall f tick nc xch zch)))
              (if (not (and (fx= (len nx) nd) (fin-vec? nx)))
                (r/Err "nfilt-pf: invalid transition output")
@@ -1021,7 +1021,7 @@
                           (errc (f64-vec-ref lanesb (fx+ n2 1))))
                      (if (f64= errc 2.0)
                        (r/Err "nfilt-pf: invalid observation log likelihood")
-                       (batch-run-step rc 1 xf lws xf2b lws2 lanesb ws pidx pw inb4 mid3 out6
+                       (batch-run-step rc 1 xf lws xf2b lws2 lanesb ws pidx pw inb4 mid3 out4
                          yi tick h2 l2 (fx+ i0 nc) 0 0 peak2 0.0 0.0 0.0 y sum trace nil)))))))))
         ((3)
          (if (fx< i0 n)
