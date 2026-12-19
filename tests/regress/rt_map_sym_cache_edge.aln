@@ -20,18 +20,27 @@
          (c (get m2 'msk_19)))
     (list a b c (get m2 'msk_71))))
 
-;; Verify map-cache invalidation across nested with-arena unwind and exit.
-(def- check-arena-cache ((r i64) (acc i64)) -> i64
+;; Verify map-cache invalidation across nested with-arena exit (fixnum, pair, map evac) and xa-try unwind.
+(def- check-arena-cache ((r i64) (acc i64)) -> i64 !try
   (if (fx>= r 6)
     acc
-    (let ((v (with-arena
-               (let* ((m (fill-smap 0 64 (fx* r 100) (make-map)))
-                      (v1 (get m 'msk_11))
-                      (v2 (with-arena
-                            (let ((m2 (fill-smap 0 64 (fx+ (fx* r 100) 50) (make-map))))
-                              (get m2 'msk_11)))))
-                 (fx+ v1 v2)))))
-      (check-arena-cache (fx+ r 1) (fx+ acc v)))))
+    (let* ((v (with-arena
+                (let* ((m (fill-smap 0 64 (fx* r 100) (make-map)))
+                       (v1 (get m 'msk_11))
+                       (p2 (with-arena
+                             (let ((m2 (fill-smap 0 64 (fx+ (fx* r 100) 50) (make-map))))
+                               (cons (cat "a" (str r)) (get m2 'msk_11))))))
+                  (fx+ v1 (cdr p2)))))
+           (_u (xa-try (lambda ()
+                         (with-arena
+                           (let* ((mu (fill-smap 0 64 99999 (make-map)))
+                                  (_vu (get mu 'msk_11)))
+                             (error "unwind"))))))
+           (me (with-arena
+                 (let* ((m3 (fill-smap 0 64 (fx+ (fx* r 100) 25) (make-map)))
+                        (_v3 (get m3 'msk_11)))
+                   m3))))
+      (check-arena-cache (fx+ r 1) (fx+ acc (fx+ v (get me 'msk_11)))))))
 
 ;; Verify bytes-scan-atom on every delimiter, backtick, UTF-8 high bytes, and near-end strings.
 (def- check-scan-atom ()
@@ -74,13 +83,97 @@
 (def- mk-iota ((i i64) acc)
   (if (fx< i 0) acc (mk-iota (fx- i 1) (cons i acc))))
 
-;; Exercise small pmap followed by large pmap (verifies non-THP growth ceiling is not permanently capped).
-(def- check-pmap-grow () !actors
-  (let* ((r1 (pmap (lambda (x) (fx* x x)) '(1 2 3)))
-         (r2 (pmap (lambda (x) (fx+ x 1)) (mk-iota 23 nil))))
-    (list r1 (length r2) (car r2) (nth 23 r2))))
+;; Parse first non-negative decimal integer after skipping ASCII spaces/tabs at offset `i` in `s`.
+(def- parse-dec-at ((s str) (i i64) (n i64) (acc i64) (started bool)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (parse-dec-at s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
+        ((and (not started) (or (fx= c 32) (fx= c 9))) (parse-dec-at s (fx+ i 1) n acc nil))
+        (t acc)))))
 
-(def main () (!try !actors)
+;; Extract integer field `key` (e.g. "Threads:" or "VmRSS:") from `/proc/self/status`, or -1 when unavailable.
+(def- proc-status-int ((key str)) -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/status")))))
+    (if (not (eq (at r 0) 'ok))
+      -1
+      (let* ((s (at r 1))
+             (pos (string-find s key 0)))
+        (if (fx< pos 0) -1 (parse-dec-at s (fx+ pos (len key)) (len s) 0 nil))))))
+
+;; Popcount hex digits on the `Cpus_allowed:` line of `/proc/self/status`, or 0 when unavailable.
+(def- hex-popcount ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (byte s i)))
+      (cond
+        ((fx= c 10) acc)
+        ((and (fx>= c 48) (fx<= c 57))
+         (let ((v (fx- c 48)))
+           (hex-popcount s (fx+ i 1) n (fx+ acc (fx+ (fxand v 1) (fx+ (fxand (fxshr v 1) 1) (fx+ (fxand (fxshr v 2) 1) (fxand (fxshr v 3) 1))))))))
+        ((and (fx>= c 97) (fx<= c 102))
+         (let ((v (fx+ 10 (fx- c 97))))
+           (hex-popcount s (fx+ i 1) n (fx+ acc (fx+ (fxand v 1) (fx+ (fxand (fxshr v 1) 1) (fx+ (fxand (fxshr v 2) 1) (fxand (fxshr v 3) 1))))))))
+        ((and (fx>= c 65) (fx<= c 70))
+         (let ((v (fx+ 10 (fx- c 65))))
+           (hex-popcount s (fx+ i 1) n (fx+ acc (fx+ (fxand v 1) (fx+ (fxand (fxshr v 1) 1) (fx+ (fxand (fxshr v 2) 1) (fxand (fxshr v 3) 1))))))))
+        (t (hex-popcount s (fx+ i 1) n acc))))))
+
+;; Count affinity-allowed CPUs from `/proc/self/status`, or 0 when unavailable.
+(def- proc-cpus-allowed () -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/status")))))
+    (if (not (eq (at r 0) 'ok))
+      0
+      (let* ((s (at r 1))
+             (pos (string-find s "Cpus_allowed:" 0)))
+        (if (fx< pos 0) 0 (hex-popcount s (fx+ pos 13) (len s) 0))))))
+
+;; Read `ALIEN_POOL_MAX_WORKERS` from `/proc/self/environ` (returns 0 when unset/unavailable).
+(def- proc-env-max-workers () -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/environ")))))
+    (if (not (eq (at r 0) 'ok))
+      0
+      (let* ((s (at r 1))
+             (needle "ALIEN_POOL_MAX_WORKERS=")
+             (pos (string-find s needle 0)))
+        (if (fx< pos 0) 0 (parse-dec-at s (fx+ pos (len needle)) (len s) 0 nil))))))
+
+;; Allocate transient 64 KiB u8 vectors inside a worker's 16 MiB nursery without triggering GC (keeps deferred old-gen os==0).
+(def- churn-nursery ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((v (u8-vec-make 65536 (fxand i 255))))
+      (churn-nursery (fx+ i 1) n (fx+ acc (fx+ (at v 0) (at v 65535)))))))
+
+;; Exercise small pmap -> future pool growth (real Threads: check) and idle worker nursery MADV_DONTNEED trim (real VmRSS: check).
+(def- check-pmap-grow () (!actors !fs-ro !try)
+  (let* ((r1 (pmap (lambda (x) (fx* x x)) '(1 2)))
+         (t1 (proc-status-int "Threads:"))
+         (f1 (future (fx+ 10 1)))
+         (f2 (future (fx+ 20 2)))
+         (f3 (future (fx+ 30 3)))
+         (f4 (future (fx+ 40 4)))
+         (fsum (fx+ (force f1) (fx+ (force f2) (fx+ (force f3) (force f4)))))
+         (t2 (proc-status-int "Threads:"))
+         (cpus (proc-cpus-allowed))
+         (emax (proc-env-max-workers))
+         (cap-ok (and (fx>= cpus 3) (or (fx= emax 0) (fx>= emax 3))))
+         (grow-ok (if (and (fx= t1 2) cap-ok) (fx>= t2 3) t))
+         (r2 (pmap (lambda (x) (fx+ x 1)) (mk-iota 23 nil)))
+         ;; Idle worker nursery trim behavioral check: fault in worker nurseries with no-GC churn, idle 400 ms, check VmRSS drop.
+         (rss0 (proc-status-int "VmRSS:"))
+         (_c1 (pmap (lambda (k) (churn-nursery 0 160 k)) '(1 2 3 4 5 6 7)))
+         (_c2 (pmap (lambda (k) (churn-nursery 0 160 k)) '(1 2 3 4 5 6 7)))
+         (rss1 (proc-status-int "VmRSS:"))
+         (_nap (recv-match ((:after 400) t)))
+         (rss2 (proc-status-int "VmRSS:"))
+         (grown (if (and (fx> rss0 0) (fx> rss1 rss0)) (fx- rss1 rss0) 0))
+         (dropped (if (and (fx> rss1 0) (fx> rss2 0)) (fx- rss1 rss2) 0))
+         (trim-ok (if (and (fx>= t2 2) (fx>= grown 16000)) (fx>= dropped (fx/ grown 3)) t)))
+    (list r1 fsum grow-ok trim-ok (length r2) (car r2) (nth 23 r2))))
+
+(def main () (!try !actors !fs-ro)
   (list (check-fbip-cache)
         (check-arena-cache 0 0)
         (check-scan-atom)
