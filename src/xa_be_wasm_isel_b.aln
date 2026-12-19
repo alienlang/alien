@@ -48,7 +48,7 @@
            (t a1)))))))
 ;; True when runtime callee `nm` is a fixed-message fatal error leaf (bounded one-shot exit, safe for `noframe-nat`).
 (def xa-be-wasm-nf-fatal-rt-p (nm)
-  (xa-set-has nm " rt_err_i64_val rt_err_not_num rt_err_type rt_err_match_arity rt_err_match_fail rt_err_pair rt_wasm_error_str rt_b_error_str rt_prim_oob rt_prim_oob_val rt_div_zero rt_err_i32_rng rt_err_u8_rng rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_len_type rt_err_str_big rt_err_vsz rt_err_type_val rt_err_pair_val rt_err_not_num_val rt_err_i64raw_ovf rt_err_f64_int rt_err_arena_depth rt_fatal_str rt_sb_cap_err "))
+  (xa-set-has nm " rt_err_i64_val rt_err_not_num rt_err_type rt_err_match_arity rt_err_match_fail rt_err_pair rt_wasm_error_str rt_b_error_str rt_prim_oob rt_prim_oob_val rt_div_zero rt_err_i32_rng rt_err_u8_rng rt_err_not_str rt_err_not_str_val rt_w1d_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_len_type rt_err_str_big rt_err_str_big_val rt_err_vsz rt_err_type_val rt_err_pair_val rt_err_not_num_val rt_err_i64raw_ovf rt_err_f64_int rt_err_arena_depth rt_fatal_str rt_sb_cap_err rt_ffi_trap_msg rt_gc_oom rt_ffi_sb_cap_val rt_ffi_sb_cap_i64 "))
 ;; Scan instructions of one block for acyclic bounded-depth `noframe-nat` analysis: tracks `(all-bad all-cs hot-bad hot-cs)`.
 (def- xa-be-wasm-nf-scan-insts (insts i n cold-p known nogc rts ab ac hb hc)
   (if (fx>= i n) (list ab ac hb hc)
@@ -1031,7 +1031,10 @@
          (ilb (if (null scfg) nil (nth 4 scfg)))
          (srm (xa-be-wasm-slot-res-map-opt (car sl) across rskip0 uses blks ilb fn-cmp))
          (w-unck (and rt-p (or (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-unchecked")
-                               (equal (xa-air-fn-name fn) "rt_w1s_gc_scan_obj_2gen"))))
+                               (equal (xa-air-fn-name fn) "rt_w1s_gc_scan_obj_2gen")
+                               (and (xa-be-wasm-o mc "o2")
+                                    (xa-set-has (xa-air-fn-name fn)
+                                      " rt_str_alloc rt_w1n_fmt_u64 rt_b_number_to_string rt_ffi_val_to_cstr_buf rt_ffi_cleanup_pop_one rt_ffi_cleanup_free_node rt_w1d_hash_bytes_raw rt_val_hash rt_w1d_hnode_put rt_w1d_hnode_replace_kv rt_w1d_map_find_slow_eq rt_w1d_map_put_h rt_b_vecx_push rt_w1d_vecx_push_slow rt_w1d_strbuf_reserve rt_w1d_strbuf_copy_long rt_w1d_strbuf_to_str_slow rt_w1d_str_fill_long rt_ryu_format rt_ryu_emit_digits rt_ryu_shorten_slow rt_w1n_ryu_shorten rt_w1n_ryu_emit_d17 ")))))
          (vpair (if (or w-unck (xa-be-wasm-o mc "no-simd")
                         (and (not (xa-be-wasm-has-v128-local-p (nth 3 al)))
                              (not (xa-be-wasm-has-v128-local-p (xa-be-wasm-param-vts (xa-air-fn-params fn) nil)))))
