@@ -13,7 +13,7 @@
   (export SpecVerifyHandle make-specverifyhandle specverifyhandle-p
           spec-verify-init! spec-verify-free! spec-verify-run!
           spec-propose-batch! spec-propose-feed! spec-blocks-safe-p spec-pre-reserve-eligible-p
-          spec-bounds-ok-p spec-fast-eligible-p spec-run-in-daemon! spec-run-in-daemon-checked!
+          spec-pre-reserve-geom-p spec-bounds-ok-p spec-fast-eligible-p spec-run-in-daemon! spec-run-in-daemon-checked!
           spec-target-only-run! fused-decode-step! decode-step!
           drop-i64 take-i64 last-i64 i64-list-to-set iota-list add-owned-handles any-handle-in-set-p)
 
@@ -472,6 +472,25 @@
       (let ((ri (rt/rt-info sess)))
         (and (pairp ri) (eq (car ri) 'ok) (equal (map-get-or (cdr ri) "cpu_avx512" "0") "1")))))
 
+  ;; O(1) pure geometry & mode pre-check (avoids building descriptor lists twice before spec-run-core!).
+  (def spec-pre-reserve-geom-p ((sess rt/RtSession)
+                                (d-mw mdl/ModelWeights) (d-kp (list i64)) (d-vp (list i64)) (d-pref (list i64))
+                                (t-mw mdl/ModelWeights) (t-kp (list i64)) (t-vp (list i64))
+                                (t-pref (list i64)) (eos-ids (list i64)) (k-draft i64) (max-new i64)) -> bool
+    (let* ((d-cfg (mdl/modelweights-cfg d-mw))
+           (t-cfg (mdl/modelweights-cfg t-mw))
+           (nl (mdl/infermodelconfig-n-layers t-cfg)))
+      (and (equal (rt/rtsession-backend sess) "cpu")
+           (eq (mdl/modelweights-arch d-mw) 'llama)
+           (eq (mdl/modelweights-arch t-mw) 'llama)
+           (fx> (draft-mode-code (mdl/modelweights-quant-mode d-mw)) 0)
+           (eq (mdl/modelweights-quant-mode t-mw) 'none)
+           (spec-cfgs-match-p d-cfg t-cfg)
+           (fx>= k-draft 1) (fx<= k-draft 15) (fx>= max-new 2) (fx<= max-new 65536)
+           (fx<= (length d-pref) 64) (fx<= (length t-pref) 1) (fx<= (length eos-ids) 64)
+           (fx= (length d-kp) nl) (fx= (length d-vp) nl)
+           (fx= (length t-kp) nl) (fx= (length t-vp) nl))))
+
   ;; Checks cheap daemon, ISA, geometry, and descriptor eligibility BEFORE reserving KV blocks.
   (def spec-pre-reserve-eligible-p ((sess rt/RtSession)
                                     (d-mw mdl/ModelWeights) (d-plan mdl/FwdPlan) (d-kp (list i64)) (d-vp (list i64)) (d-bs i64)
@@ -479,18 +498,10 @@
                                     (t-mw mdl/ModelWeights) (t-plan mdl/FwdPlan) (t-kp (list i64)) (t-vp (list i64)) (t-bs i64)
                                     (t-pref (list i64)) (eos-ids (list i64)) (k-draft i64) (max-new i64))
     -> bool (!io !net !try)
-    (let* ((d-cfg (mdl/modelweights-cfg d-mw))
-           (t-cfg (mdl/modelweights-cfg t-mw))
-           (nl (mdl/infermodelconfig-n-layers t-cfg)))
-      (and (equal (rt/rtsession-backend sess) "cpu")
-           (spec-cfgs-match-p d-cfg t-cfg)
-           (fx>= k-draft 1) (fx<= k-draft 15) (fx>= max-new 2) (fx<= max-new 65536)
-           (fx<= (length d-pref) 64) (fx<= (length t-pref) 1) (fx<= (length eos-ids) 64)
-           (fx= (length d-kp) nl) (fx= (length d-vp) nl)
-           (fx= (length t-kp) nl) (fx= (length t-vp) nl)
-           (spec-draft-isa-ok! sess d-mw)
-           (not (null (build-draft-desc d-mw d-plan 1 d-bs)))
-           (not (null (build-target-desc t-mw t-plan 1 t-bs))))))
+    (and (spec-pre-reserve-geom-p sess d-mw d-kp d-vp d-pref t-mw t-kp t-vp t-pref eos-ids k-draft max-new)
+         (spec-draft-isa-ok! sess d-mw)
+         (not (null (build-draft-desc d-mw d-plan 1 d-bs)))
+         (not (null (build-target-desc t-mw t-plan 1 t-bs)))))
 
   ;; Pure O(1) post-reservation bounds check using cached block-table widths and prefill lengths.
   (def spec-bounds-ok-p ((d-plan mdl/FwdPlan) (d-w i64) (d-bs i64) (d-base i64) (d-plen i64)
