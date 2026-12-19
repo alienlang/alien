@@ -13,8 +13,7 @@
 (def- xa-raw-type-has-param-loop (stk)
   (if (null stk)
     nil
-    (let* ((x (car stk))
-           (rem (cdr stk)))
+    (let* ((x (car stk)) (rem (cdr stk)))
       (cond
         ((and (pairp x) (symbolp (car x)))
          (let ((hs (string-downcase (str (car x)))))
@@ -139,12 +138,10 @@
 (def- xa-scan-pre-has-typed-p (stk)
   (if (null stk)
     nil
-    (let ((e (car stk))
-          (rem (cdr stk)))
+    (let ((e (car stk)) (rem (cdr stk)))
       (if (null (pairp e))
         (xa-scan-pre-has-typed-p rem)
-        (let ((hd (car e))
-              (args (cdr e)))
+        (let ((hd (car e)) (args (cdr e)))
           (if (null (symbolp hd))
             (xa-scan-pre-has-typed-p (xa-rev-prepend e rem))
             (let ((hn (xa-bi-name (str hd))))
@@ -167,8 +164,7 @@
 (def- xa-scan-pre-ho-sc (args lex stop-t rem)
   (if (null (pairp args))
     (cons nil rem)
-    (let ((a (car args))
-          (tl (cdr args)))
+    (let ((a (car args)) (tl (cdr args)))
       (if (if stop-t (and (equal a 't) (null (xa-sb-has-p "t" lex))) (null a))
         (if (and (pairp tl) (xa-asm-proper-list-p tl) (xa-scan-pre-has-typed-p tl)) (cons t nil) (cons nil rem))
         (xa-scan-pre-ho-sc tl lex stop-t (cons (cons a lex) rem))))))
@@ -180,14 +176,10 @@
 (def- xa-scan-pre-ho-loop (stk best refp)
   (if (null stk)
     best
-    (let* ((it (car stk))
-           (rem (cdr stk))
-           (e (car it))
-           (lex (cdr it)))
+    (let* ((it (car stk)) (rem (cdr stk)) (e (car it)) (lex (cdr it)))
       (if (null (pairp e))
         (xa-scan-pre-ho-loop rem best refp)
-        (let ((hd (car e))
-              (args (cdr e)))
+        (let ((hd (car e)) (args (cdr e)))
           (if (null (symbolp hd))
             (let ((nb
                     (cond
@@ -259,8 +251,7 @@
 (def- xa-scan-pre-add-syms (ps lex)
   (if (null (pairp ps))
     lex
-    (let* ((p (car ps))
-           (s (if (pairp p) (car p) p)))
+    (let* ((p (car ps)) (s (if (pairp p) (car p) p)))
       (xa-scan-pre-add-syms (cdr ps) (if (symbolp s) (xa-avl-put (str s) t lex) lex)))))
 
 ;; Pushes `case` clause bodies (skipping key datums) onto the higher-order pre-scan stack.
@@ -461,8 +452,7 @@
 
 ;; Returns `cflags` with slot 8 (`strict-tc`) cleared, preserving slots 0..7 and slots 9..11 (`mt-opts`, `acr-preempt`, fp-contract key).
 (def xa-cflags-drop-strict (cf)
-  (let ((mt (xa-nth-safe 9 cf))
-        (acr (xa-nth-safe 10 cf)))
+  (let ((mt (xa-nth-safe 9 cf)) (acr (xa-nth-safe 10 cf)))
     (xa-cflags-keep11
      (cond
       ((not (null acr))
@@ -503,8 +493,7 @@
     (let ((rw (xa-scan-cb-rewrite-top (car forms))))
       (if (not (null (cdr rw)))
         (xa-scan-top-raw (cons (car rw) (cdr forms)) (xa-scan-cb-note (cdr rw) mod))
-    (let* ((f (car forms))
-           (rem (cdr forms)))
+    (let* ((f (car forms)) (rem (cdr forms)))
       (cond
         ((and (pairp f) (or (equal (car f) '__xa_struct_meta) (equal (car f) '__xa_type_meta) (equal (car f) '__xa_mod_priv_meta) (equal (car f) '__xa_std_begin) (equal (car f) '__xa_std_end) (equal (car f) '__xa_newtype_meta)))
          (xa-scan-top-raw rem mod))
@@ -525,16 +514,14 @@
 ;; Zero-allocation spine-walking step for `xa-scan-has-ffi-cb-p`, pushing only nested compound subforms.
 (def- xa-scan-ffi-cb-spine (e stk)
   (if (pairp e)
-    (let ((a (car e)))
-      (xa-scan-ffi-cb-spine (cdr e) (if (pairp a) (cons a stk) stk)))
+    (let ((a (car e))) (xa-scan-ffi-cb-spine (cdr e) (if (pairp a) (cons a stk) stk)))
     (xa-scan-has-ffi-cb-p stk)))
 
 ;; Fast explicit-stack predicate testing whether any raw `(ffi-callback ...)` form occurs outside quoted data.
 (def- xa-scan-has-ffi-cb-p (stk)
   (if (null stk)
     nil
-    (let ((e (car stk))
-          (rem (cdr stk)))
+    (let ((e (car stk)) (rem (cdr stk)))
       (if (null (pairp e))
         (xa-scan-has-ffi-cb-p rem)
         (let ((hd (car e)))
@@ -544,8 +531,7 @@
                ((or (eq hd 'quote) (eq hd '__xa_vec_lit)) (xa-scan-has-ffi-cb-p rem))
                ((eq hd 'ffi-callback) t)
                (t
-                (let* ((s (str hd))
-                       (n (len s)))
+                (let* ((s (str hd)) (n (len s)))
                   (if (and (fx> n 0) (xa-str-has-upper-p s 0 n))
                     (let ((low (string-downcase s)))
                       (cond
@@ -726,8 +712,7 @@
 (def- xa-scan-record-fntparams (fname fntparams mod)
   (if (null fntparams)
     mod
-    (let* ((tt (xa-cmod-typtbl mod))
-           (ft (if (null tt) nil (car tt))))
+    (let* ((tt (xa-cmod-typtbl mod)) (ft (if (null tt) nil (car tt))))
       (->> (if (null tt) nil (car (cdr tt)))
         (xa-sb-put (cat " ?gfntp:" fname) fntparams)
         (xa-sb-put " ?has_gen" t)
@@ -741,8 +726,7 @@
     (cons (reverse uacc) hasu)
     (let ((p (car ps)))
       (if (and (pairp p) (pairp (cdr p)))
-        (let* ((rawt (nth 1 p))
-               (slot (xa-bor-param-slot rawt)))
+        (let* ((rawt (nth 1 p)) (slot (xa-bor-param-slot rawt)))
           (xa-parse-param-uniques (cdr ps) (cons slot uacc) (or hasu (not (null slot)))))
         (xa-parse-param-uniques (cdr ps) (cons nil uacc) hasu)))))
 
@@ -770,11 +754,9 @@
 (def xa-validate-fn-type-effs (stk effset)
   (if (null stk)
     t
-    (let ((x (car stk))
-          (rem (cdr stk)))
+    (let ((x (car stk)) (rem (cdr stk)))
       (if (and (pairp x) (xa-asm-proper-list-p x) (symbolp (car x)))
-        (let ((hs (string-downcase (str (car x))))
-              (args (cdr x)))
+        (let ((hs (string-downcase (str (car x)))) (args (cdr x)))
           (cond
             ((and (equal hs "fn") (equal (xa-list-len args) 3) (xa-asm-proper-list-p (car args)))
              (let ((_eok (xa-parse-fn-type-eff (nth 2 args) effset t)))
@@ -782,8 +764,7 @@
             ((and (equal hs "fn") (equal (xa-list-len args) 2) (xa-asm-proper-list-p (car args)))
              (xa-validate-fn-type-effs (xa-rev-prepend (car args) (cons (nth 1 args) rem)) effset))
             ((xa-eff-list-targ-p x)
-             (let ((_eok (xa-parse-fn-type-eff x effset t)))
-               (xa-validate-fn-type-effs rem effset)))
+             (let ((_eok (xa-parse-fn-type-eff x effset t))) (xa-validate-fn-type-effs rem effset)))
             (t (xa-validate-fn-type-effs (xa-rev-prepend args rem) effset))))
         (let ((ev (xa-eff-token-name x)))
           (if (and (stringp ev) (or (null effset) (null (xa-sb-has-p ev effset))))
@@ -808,8 +789,7 @@
 
 ;; Records raw parameter and return type annotations under `" ?ffi_raw:<name>"` in `stypes` for exact `export-c` checking.
 (def- xa-scan-record-ffi-raw-fntype (fname rawptypes rawrtype hasret mod)
-  (let* ((tt (xa-cmod-typtbl mod))
-         (ft (if (null tt) nil (car tt))))
+  (let* ((tt (xa-cmod-typtbl mod)) (ft (if (null tt) nil (car tt))))
     (->> (if (null tt) nil (car (cdr tt)))
       (xa-sb-put (cat " ?ffi_raw:" fname) (cons rawptypes (if hasret rawrtype nil)))
       (list ft)
@@ -882,8 +862,7 @@
 (def- xa-wrap-pending-contracts-loop (names pend counts declarations state funs)
   (if (null names)
     funs
-    (let* ((fname (car names))
-           (spec (xa-sb-get-val fname pend)))
+    (let* ((fname (car names)) (spec (xa-sb-get-val fname pend)))
       (if (null spec)
         (xa-wrap-pending-contracts-loop (cdr names) pend counts declarations state funs)
         (let* ((frec (xa-sb-get-val fname funs))
@@ -903,9 +882,7 @@
 
 ;; Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7 and preserving slot 8 (`strict-tc`) and slot 11.
 (def- xa-scan-finish-pending-contracts (mod)
-  (let* ((cf (xa-cmod-cflags mod))
-         (pend (xa-nth-safe 7 cf))
-         (strict (xa-nth-safe 8 cf)))
+  (let* ((cf (xa-cmod-cflags mod)) (pend (xa-nth-safe 7 cf)) (strict (xa-nth-safe 8 cf)))
     (if (null pend)
       mod
       (let* ((funs (xa-cmod-xcmfuns mod))
@@ -1051,9 +1028,7 @@
 
 ;; Updates an already-registered function's arity, params, and body in place while preserving its assigned function id.
 (def- xa-scan-defun-update (fname oldrec arity params body rem mod)
-  (let* ((fid (car oldrec))
-         (rec (list fid arity params body))
-         (v (cdr (cdr (cdr mod)))))
+  (let* ((fid (car oldrec)) (rec (list fid arity params body)) (v (cdr (cdr (cdr mod)))))
     (->> 0 (at v) (xa-sb-put fname rec) (put v 0) (xa-cmod-with-v mod) (xa-scan-top-raw rem))))
 
 ;; Rejects `defvar` during top-level scanning because Alien enforces strict purity.
@@ -1075,17 +1050,14 @@
 (def xa-push-let-rhss (bnds bnd stk)
   (if (null bnds)
     stk
-    (let* ((b (car bnds))
-           (item (cons (nth 1 b) bnd)))
+    (let* ((b (car bnds)) (item (cons (nth 1 b) bnd)))
       (xa-push-let-rhss (cdr bnds) bnd (cons item stk)))))
 
 ;; Pushes `let*` initializer RHSs with incrementally extended lexical scope and returns `(final-bnd . stack)`.
 (def- xa-push-letstar (bnds bnd stk)
   (if (null bnds)
     (cons bnd stk)
-    (let* ((b (car bnds))
-           (item (cons (nth 1 b) bnd))
-           (nbnd (xa-avl-put (str (car b)) t bnd)))
+    (let* ((b (car bnds)) (item (cons (nth 1 b) bnd)) (nbnd (xa-avl-put (str (car b)) t bnd)))
       (xa-push-letstar (cdr bnds) nbnd (cons item stk)))))
 
 ;; Pushes all test and body expressions of `cond` clauses onto an analysis stack under `bnd`.
@@ -1096,16 +1068,12 @@
 (def xa-free-vars-loop (stk outer fset forder)
   (if (null stk)
     (cons fset (reverse forder))
-    (let* ((top (car stk))
-           (rem (cdr stk))
-           (expr (car top))
-           (bnd (cdr top)))
+    (let* ((top (car stk)) (rem (cdr stk)) (expr (car top)) (bnd (cdr top)))
       (cond
         ((symbolp expr) (xa-free-var-sym (str expr) bnd rem outer fset forder))
         ((null (pairp expr)) (xa-free-vars-loop rem outer fset forder))
         (t
-         (let* ((hd (car expr))
-                (args (cdr expr)))
+         (let* ((hd (car expr)) (args (cdr expr)))
            (if (symbolp hd)
              (xa-free-var-form (str hd) args bnd rem outer fset forder)
              (let ((s1 (xa-push-exprs-with bnd rem expr)))
@@ -1198,24 +1166,17 @@
 
 ;; Free-variable step for `__xa_setq`: treats both target variable and RHS expression as variable references.
 (def- xa-free-var-setq (args bnd rem outer fset forder)
-  (let* ((v (car args))
-         (rhs (nth 1 args))
-         (s1 (cons (cons rhs bnd) rem))
-         (s2 (cons (cons v bnd) s1)))
+  (let* ((v (car args)) (rhs (nth 1 args)) (s1 (cons (cons rhs bnd) rem)) (s2 (cons (cons v bnd) s1)))
     (xa-free-vars-loop s2 outer fset forder)))
 
 ;; Explicit-stack scan collecting mutated (`__xa_setq`) and closure-captured variable sets within a function body.
 (def- xa-scan-mutcap-loop (stk mset cset)
   (if (null stk)
     (cons mset cset)
-    (let* ((top (car stk))
-           (rem (cdr stk))
-           (expr (car top))
-           (outer (cdr top)))
+    (let* ((top (car stk)) (rem (cdr stk)) (expr (car top)) (outer (cdr top)))
       (if (null (pairp expr))
         (xa-scan-mutcap-loop rem mset cset)
-        (let* ((hd (car expr))
-               (args (cdr expr)))
+        (let* ((hd (car expr)) (args (cdr expr)))
           (if (null (symbolp hd))
             (xa-scan-mutcap-loop (xa-push-exprs-with outer rem expr) mset cset)
             (case hd
@@ -1246,14 +1207,12 @@
 (def- xa-scan-mc-case-cls (cls outer rem mset cset)
   (if (null cls)
     (xa-scan-mutcap-loop rem mset cset)
-    (let* ((cl (car cls))
-           (s1 (xa-push-exprs-with outer rem (cdr cl))))
+    (let* ((cl (car cls)) (s1 (xa-push-exprs-with outer rem (cdr cl))))
       (xa-scan-mc-case-cls (cdr cls) outer s1 mset cset))))
 
 ;; Records an `__xa_setq` target variable in the mutated-variables set and queues its RHS.
 (def- xa-scan-mc-setq (args outer rem mset cset)
-  (let* ((vname (str (car args)))
-         (nmset (xa-avl-put vname t mset)))
+  (let* ((vname (str (car args))) (nmset (xa-avl-put vname t mset)))
     (xa-scan-mutcap-loop (cons (cons (nth 1 args) outer) rem) nmset cset)))
 
 ;; Records a nested `lambda`'s outer free variables in the captured set and continues scanning its body.
@@ -1278,9 +1237,7 @@
 
 ;; Mutated/captured scan step for `let*` extending outer scope sequentially across bindings.
 (def- xa-scan-mc-letstar (args outer rem mset cset)
-  (let* ((bnds (car args))
-         (body (cdr args))
-         (res (xa-push-letstar bnds outer rem)))
+  (let* ((bnds (car args)) (body (cdr args)) (res (xa-push-letstar bnds outer rem)))
     (xa-scan-mutcap-loop (xa-push-exprs-with (car res) (cdr res) body) mset cset)))
 
 ;; Pushes all binding RHS expressions of a well-formed `let` onto a flat analysis stack.
@@ -1291,16 +1248,14 @@
 (def xa-push-mc-rhss-safe (bnds stk)
   (if (null (pairp bnds))
     stk
-    (let* ((b (car bnds))
-           (ns (if (and (pairp b) (pairp (cdr b))) (cons (nth 1 b) stk) stk)))
+    (let* ((b (car bnds)) (ns (if (and (pairp b) (pairp (cdr b))) (cons (nth 1 b) stk) stk)))
       (xa-push-mc-rhss-safe (cdr bnds) ns))))
 
 ;; Queues all expressions in `cond` clauses onto the mutated/captured scan stack.
 (def- xa-scan-mc-cond (cls outer rem mset cset)
   (if (null cls)
     (xa-scan-mutcap-loop rem mset cset)
-    (let* ((cl (car cls))
-           (s1 (xa-push-exprs-with outer rem cl)))
+    (let* ((cl (car cls)) (s1 (xa-push-exprs-with outer rem cl)))
       (xa-scan-mc-cond (cdr cls) outer s1 mset cset))))
 
 ;; Computes the AVL intersection of a key list against a second AVL set (used to detect mutated captures).
@@ -1316,8 +1271,7 @@
 (def xa-avl-keys-stk (stk acc)
   (if (null stk)
     acc
-    (let* ((tr (car stk))
-           (rem (cdr stk)))
+    (let* ((tr (car stk)) (rem (cdr stk)))
       (if (null tr) (xa-avl-keys-stk rem acc) (xa-avl-keys-stk rem (xa-rev-prepend (map-keys tr) acc))))))
 
 ;; Analyzes a function body for mutations and captures, rejecting any mutated-and-captured variable
@@ -1329,16 +1283,12 @@
          (cset (cdr res)))
     (if (or (null mset) (null cset))
       (list nil cset mset)
-      (let* ((ckeys (map-keys cset))
-             (boxed (xa-intersect-sets ckeys mset nil)))
+      (let* ((ckeys (map-keys cset)) (boxed (xa-intersect-sets ckeys mset nil)))
         (if (null boxed) (list nil cset mset) (error "Pure error: TAG_CELL mutable closure box is not supported"))))))
 
 ;; Linear string membership test used by capability allowlists and stdlib shadow detection.
 (def xa-str-in-list-p ((s str) (xs xa-comp-ana-str-list)) -> bool
-  (cond
-    ((null xs) nil)
-    ((equal s (car xs)) t)
-    (t (xa-str-in-list-p s (cdr xs)))))
+  (cond ((null xs) nil) ((equal s (car xs)) t) (t (xa-str-in-list-p s (cdr xs)))))
 
 ;; Maps a builtin (or `__xa_b_` alias) to its required static capability (`io`, `fs-ro`, `fs-rw`, `net`,
 ;; `exec`, `actors`, `jit`, `try`).
@@ -1351,8 +1301,7 @@
     (84 "trace") (73 "trace+io") (69 "trace+io+exec") (65 "trace+actors") (else nil)))
 
 (def xa-op-required-cap (hname0)
-  (let* ((nm (xa-bi-name hname0))
-         (n (len nm)))
+  (let* ((nm (xa-bi-name hname0)) (n (len nm)))
     (if (fx< n 4)
       nil
       (case (at nm 0)
@@ -1364,10 +1313,7 @@
           (case (at nm 1)
             (102
               (let ((c (xa-kv-code nm " ffi-ptr-add:f ffi-read-bytes:f ffi-write-bytes:f ffi-read-str:f ffi-read-cstr:f ffi-read-i64:f ffi-read-i64-fx:f ffi-write-i64:f ffi-read-i32:f ffi-read-u32:f ffi-write-i32:f ffi-read-u16:f ffi-write-u16:f ffi-read-u64:f ffi-write-u64:f ffi-read-ptr:f ffi-write-ptr:f ffi-read-f64:f ffi-write-f64:f ffi-read-f32:f ffi-write-f32:f ffi-read-u32-be:f ffi-write-u32-be:f ffi-read-u64-be:f ffi-write-u64-be:f ffi-alloc-buf:f ffi-free-buf:f ffi-read-u8:f ffi-state-get:f ffi-state-set:f ffi-handle-new:f ffi-handle-get:f ffi-handle-set:f ffi-handle-take:f ffi-handle-put:f ffi-handle-poison:f ffi-handle-free:f ffi-handle-valid-p:f ffi-ext-bytes-wrap:f ffi-secret-alloc:f ffi-zeroize!:f ffi-write-u8:f ffi-memcpy:f ffi-copy-at:f ffi-memset:f ffi-find-json-special:f ffi-skip-json-ws:f ffi-span-eq:f ffi-memeq:f ffi-scan-copy-json-str:f ffi-parse-i64-to:f ffi-parse-f64-to:f ffi-read-leb128-to:f ffi-read-zigzag-to:f ffi-read-zigzag-array:f ffi-write-leb128:f ffi-write-zigzag:f ffi-write-zigzag-from:f ffi-write-zigzag-array:f ffi-write-i64-dec:f ffi-read-f64-vec:f ffi-read-f64-vec-into!:f ffi-write-f64-vec:f ffi-read-i64-vec:f ffi-write-i64-vec:f ffi-read-i32-vec:f ffi-read-i32-vec-into!:f ffi-write-i32-vec:f ffi-read-bytes-into!:f ffi-crc32:f ffi-crc32c:f ffi-xxh64:f ffi-find-byte:f ffi-f64-dot-ptr:f ffi-f64-dot-norm-ptr:f ")))
-                (cond
-                  ((fx> c 0) (xa-cap-decode c))
-                  ((fx> (xa-word-zc-ffi-code nm) 0) "ffi")
-                  (t nil))))
+                (cond ((fx> c 0) (xa-cap-decode c)) ((fx> (xa-word-zc-ffi-code nm) 0) "ffi") (t nil))))
             (100 (xa-cap-decode (xa-kv-code nm " fd-pread:r fd-pread-u8:r fd-size:r fd-mmap-ro:r fd-munmap:r fd-mmap-len:r fd-mmap-read-u8:r fd-mmap-read-i64:r fd-mmap-read-i64-vec:r fd-mmap-read-f64-vec:r fd-mmap-read-i32-vec:r fd-mmap-read-f32-vec:r fd-open:w fd-close:w fd-pwrite:w fd-write-append:w fd-pwrite-u8:w fd-pwrite-u8-slice:w fd-fdatasync:w fd-ftruncate:w fd-fallocate:w fd-fallocate-keep-size:w fd-fsync-dir:w fd-flock:w ")))
             (else nil)))
         (109 (xa-cap-decode (xa-kv-code nm " mmap-file:r make-pid:n monitor:a ")))
@@ -1384,16 +1330,8 @@
         (117 (xa-cap-decode (xa-kv-code nm " unix-listen:n unix-accept:n unix-connect:n unix-read-line:n unix-read-line-bounded:n unix-write:n unix-write-bounded:n unix-close:n uring-probe:r uring-batch-pread-u8:r uring-open:r uring-close:r uring-ring-pread-u8:r uring-batch-pwrite-sync:w uring-ring-pwrite-sync:w ")))
         (119
           (case (at nm 1)
-            (114
-              (cond
-                ((equal nm "write-file") "fs-rw")
-                ((equal nm "write-stdout") "io")
-                (t nil)))
-            (105
-              (cond
-                ((equal nm "with-span") "trace")
-                ((equal nm "with-span-kind") "trace")
-                (t nil)))
+            (114 (cond ((equal nm "write-file") "fs-rw") ((equal nm "write-stdout") "io") (t nil)))
+            (105 (cond ((equal nm "with-span") "trace") ((equal nm "with-span-kind") "trace") (t nil)))
             (else nil)))
         (120 (xa-cap-decode (xa-kv-code nm " xa-try:t xa-write-elf-raw:w xa-jit-call:j xa-jit-sandbox:j xa-jit-sandbox-stats:j xa-jit-sandbox-isolated:j ")))
         (else nil)))))
@@ -1450,8 +1388,7 @@
   (cond
     ((>= i n) (let ((part (sub s start n))) (if (> (len part) 0) (reverse (cons part acc)) (reverse acc))))
     ((fx= (at s i) 44)
-     (let* ((part (sub s start i))
-            (nacc (if (> (len part) 0) (cons part acc) acc)))
+     (let* ((part (sub s start i)) (nacc (if (> (len part) 0) (cons part acc) acc)))
        (xa-split-comma-loop s n (+ i 1) (+ i 1) nacc)))
     (t (xa-split-comma-loop s n start (+ i 1) acc))))
 
@@ -1462,9 +1399,7 @@
 (def- xa-caps-to-strs (xs (acc xa-comp-ana-str-list)) -> xa-comp-ana-str-list
   (if (null xs)
     (reverse acc)
-    (let* ((x (car xs))
-           (s (if (stringp x) x (str x))))
-      (xa-caps-to-strs (cdr xs) (cons s acc)))))
+    (let* ((x (car xs)) (s (if (stringp x) x (str x)))) (xa-caps-to-strs (cdr xs) (cons s acc)))))
 
 ;; Parses a `--caps` flag (`all`/`*` -> nil unchecked, `none`/`""` -> `(t)`, or allowlist `(t . caps)`).
 (def xa-parse-caps-spec (caps)
@@ -1516,9 +1451,7 @@
 (def xa-cap-push-letstar (bnds bnd stk)
   (if (null bnds)
     (cons bnd stk)
-    (let* ((b (car bnds))
-           (item (cons (nth 1 b) bnd))
-           (nbnd (xa-avl-put (str (xa-mac-bnd-var b)) t bnd)))
+    (let* ((b (car bnds)) (item (cons (nth 1 b) bnd)) (nbnd (xa-avl-put (str (xa-mac-bnd-var b)) t bnd)))
       (xa-cap-push-letstar (cdr bnds) nbnd (cons item stk)))))
 
 ;; True when symbol `nm` is shadowed by a lexical binding, module function, or `extern-c` declaration.
@@ -1622,10 +1555,7 @@
 (def- xa-cap-check-loop (stk allowed exts funs fnname)
   (if (null stk)
     t
-    (let* ((top (car stk))
-           (rem (cdr stk))
-           (expr (car top))
-           (bnd (cdr top)))
+    (let* ((top (car stk)) (rem (cdr stk)) (expr (car top)) (bnd (cdr top)))
       (cond
         ((symbolp expr)
          (let ((nm (str expr)))
@@ -1637,8 +1567,7 @@
              (xa-cap-check-loop rem allowed exts funs fnname))))
         ((null (pairp expr)) (xa-cap-check-loop rem allowed exts funs fnname))
         (t
-         (let* ((hd (car expr))
-                (args (cdr expr)))
+         (let* ((hd (car expr)) (args (cdr expr)))
            (if (symbolp hd)
              (xa-cap-check-form hd (str hd) args bnd rem allowed exts funs fnname)
              (xa-cap-check-loop (xa-push-exprs-with bnd rem expr) allowed exts funs fnname))))))))
@@ -1647,8 +1576,7 @@
 (def- xa-cap-check-funs (names funs allowed exts)
   (if (null names)
     t
-    (let* ((fname (car names))
-           (hit (xa-sb-get fname funs)))
+    (let* ((fname (car names)) (hit (xa-sb-get fname funs)))
       (if (null hit)
         (xa-cap-check-funs (cdr names) funs allowed exts)
         (let* ((frec (cdr hit))
@@ -1713,14 +1641,12 @@
 (def- xa-ref-scan-loop (stk funs vis work)
   (if (null stk)
     (cons vis work)
-    (let* ((expr (car stk))
-           (rem (cdr stk)))
+    (let* ((expr (car stk)) (rem (cdr stk)))
       (cond
         ((symbolp expr) (xa-ref-scan-sym (str expr) rem funs vis work))
         ((null (pairp expr)) (xa-ref-scan-loop rem funs vis work))
         (t
-         (let* ((hd (car expr))
-                (args (cdr expr)))
+         (let* ((hd (car expr)) (args (cdr expr)))
            (if (null (symbolp hd))
              (xa-ref-scan-loop (xa-rev-prepend expr rem) funs vis work)
              (let ((hname (str hd)))
@@ -1741,9 +1667,7 @@
 
 ;; Queues `let`/`let*` RHSs and body forms during tree-shaking reference scanning.
 (def- xa-ref-scan-let (args rem funs vis work)
-  (let* ((bnds (car args))
-         (body (cdr args))
-         (s1 (xa-push-mc-rhss bnds rem)))
+  (let* ((bnds (car args)) (body (cdr args)) (s1 (xa-push-mc-rhss bnds rem)))
     (xa-ref-scan-loop (xa-rev-prepend body s1) funs vis work)))
 
 ;; Marks a referenced defined function visited and enqueues it onto the tree-shaking BFS worklist.
@@ -1757,13 +1681,10 @@
 (def- xa-shake-bfs-loop (work funs vis)
   (if (null work)
     vis
-    (let* ((fname (car work))
-           (rem (cdr work))
-           (frec (xa-sb-get-val fname funs)))
+    (let* ((fname (car work)) (rem (cdr work)) (frec (xa-sb-get-val fname funs)))
       (if (null frec)
         (xa-shake-bfs-loop rem funs vis)
-        (let* ((body (nth 3 frec))
-               (res (xa-ref-scan-loop body funs vis rem)))
+        (let* ((body (nth 3 frec)) (res (xa-ref-scan-loop body funs vis rem)))
           (xa-shake-bfs-loop (cdr res) funs (car res)))))))
 
 ;; Seeds the tree-shaking visited set and BFS queue with root function names present in `funs`.
@@ -1780,8 +1701,7 @@
 (def xa-shake-collect-pub (names locs acc)
   (if (null names)
     (reverse acc)
-    (let* ((nm (car names))
-           (hit (xa-sb-get nm locs)))
+    (let* ((nm (car names)) (hit (xa-sb-get nm locs)))
       (if (and (null (null hit)) (cdr hit))
         (xa-shake-collect-pub (cdr names) locs acc)
         (xa-shake-collect-pub (cdr names) locs (cons nm acc))))))
@@ -1881,8 +1801,7 @@
     (let ((fn (car names)))
       (if (null (xa-fp-can-seed-p fn mod hasexps expset))
         (xa-fp-seed-locals (cdr names) mod hasexps expset tbl)
-        (let* ((frec (xa-sb-get-val fn (xa-cmod-xcmfuns mod)))
-               (arity (nth 1 frec)))
+        (let* ((frec (xa-sb-get-val fn (xa-cmod-xcmfuns mod))) (arity (nth 1 frec)))
           (if (equal arity 0)
             (xa-fp-seed-locals (cdr names) mod hasexps expset tbl)
             (let* ((body (nth 3 frec))
@@ -1919,8 +1838,7 @@
     (let ((flg (car flags)))
       (if (equal flg 0)
         (xa-fp-merge-args (cdr args) (cdr pnames) (cdr flags) isself pfix funs (cons 0 acc))
-        (let* ((a0 (car args))
-               (pn (car pnames)))
+        (let* ((a0 (car args)) (pn (car pnames)))
           (cond
             ((and isself (symbolp a0) (equal (str a0) pn))
              (xa-fp-merge-args (cdr args) (cdr pnames) (cdr flags) isself pfix funs (cons 1 acc)))
@@ -1941,8 +1859,7 @@
       ((null ent) tbl)
       ((equal (nth 1 ent) 1) tbl)
       (t
-       (let* ((funs (xa-cmod-xcmfuns mod))
-              (frec (xa-sb-get-val hname funs)))
+       (let* ((funs (xa-cmod-xcmfuns mod)) (frec (xa-sb-get-val hname funs)))
          (if (not (equal (xa-list-len args) (nth 1 frec)))
            (xa-fp-mark-escape hname tbl)
            (let* ((pnames (xa-be-leaf-sp-ty-list (nth 2 frec) nil))
@@ -1965,9 +1882,7 @@
 (def- xa-fp-let-body-pfix (bnds outerpfix mset funs npfix)
   (if (null bnds)
     npfix
-    (let* ((b (car bnds))
-           (vn (str (car b)))
-           (rhs (nth 1 b)))
+    (let* ((b (car bnds)) (vn (str (car b))) (rhs (nth 1 b)))
       (if (and (null (xa-sb-has-p vn mset)) (xa-fp-arg-fix-p rhs outerpfix funs))
         (xa-fp-let-body-pfix (cdr bnds) outerpfix mset funs (xa-avl-put vn t npfix))
         (xa-fp-let-body-pfix (cdr bnds) outerpfix mset funs (xa-avl-put vn nil npfix))))))
@@ -1996,18 +1911,14 @@
 (def- xa-fp-scan-loop (stk curfn mset mod tbl)
   (if (null stk)
     tbl
-    (let* ((top (car stk))
-           (rem (cdr stk))
-           (expr (car top))
-           (pfix (cdr top)))
+    (let* ((top (car stk)) (rem (cdr stk)) (expr (car top)) (pfix (cdr top)))
       (cond
         ((symbolp expr)
          (let ((nm (str expr)))
            (xa-fp-scan-loop rem curfn mset mod (if (xa-sb-has-p nm tbl) (xa-fp-mark-escape nm tbl) tbl))))
         ((null (pairp expr)) (xa-fp-scan-loop rem curfn mset mod tbl))
         (t
-         (let* ((hd (car expr))
-                (args (cdr expr)))
+         (let* ((hd (car expr)) (args (cdr expr)))
            (if (null (symbolp hd))
              (xa-fp-scan-loop (xa-fp-push-exprs-tbl pfix tbl rem expr) curfn mset mod tbl)
              (case hd
@@ -2071,9 +1982,7 @@
 (def- xa-fp-prepare-defuns-with (names funs raw0 mres-tbl acc)
   (if (null names)
     (reverse acc)
-    (let* ((fn (car names))
-           (frec (xa-sb-get-val fn funs))
-           (body (nth 3 frec)))
+    (let* ((fn (car names)) (frec (xa-sb-get-val fn funs)) (body (nth 3 frec)))
       (if (or (null body) (null (xa-o2-body-mentions-tbl-loop body raw0)))
         (xa-fp-prepare-defuns-with (cdr names) funs raw0 mres-tbl acc)
         (let* ((params (nth 2 frec))
@@ -2098,8 +2007,7 @@
 (def- xa-fp-finalize (names rawtbl out)
   (if (null names)
     out
-    (let* ((fn (car names))
-           (ent (xa-sb-get-val fn rawtbl)))
+    (let* ((fn (car names)) (ent (xa-sb-get-val fn rawtbl)))
       (cond
         ((null ent) (xa-fp-finalize (cdr names) rawtbl out))
         ((and (equal (car ent) 1) (equal (nth 1 ent) 0))

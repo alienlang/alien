@@ -15,14 +15,10 @@
 
 ;; Raw packed position of a plain fixnum `src` or an inlined `#(inl pos chain)` vector.
 (def- xa-dws-src-pos (src)
-  (cond
-    ((numberp src) src)
-    ((and (vecp src) (eq (at src 0) 'inl)) (at src 1))
-    (t 0)))
+  (cond ((numberp src) src) ((and (vecp src) (eq (at src 0) 'inl)) (at src 1)) (t 0)))
 
 ;; Outermost-to-innermost inline chain `((callee . call-pos) ...)` of `src`, or nil when not inlined.
-(def xa-dws-src-chain (src)
-  (if (and (vecp src) (eq (at src 0) 'inl)) (at src 2) nil))
+(def xa-dws-src-chain (src) (if (and (vecp src) (eq (at src 0) 'inl)) (at src 2) nil))
 
 ;; File index of a source position.
 (def xa-dws-src-file (src) (fxshr (xa-dws-src-pos src) 24))
@@ -90,8 +86,7 @@
 ;; True when forms `a` and `b` are structurally equal, compared level by level (the atoms of a list before its
 ;; sublists, so unrelated deep chains differ at once) with an explicit worklist and at most 4096 compared nodes
 ;; (nil beyond that: such a form keeps the enclosing position). Never recurses on the depth of the forms.
-(def- xa-dws-same-p (a b)
-  (xa-dws-same-loop (list (cons a b)) 4096))
+(def- xa-dws-same-p (a b) (xa-dws-same-loop (list (cons a b)) 4096))
 
 ;; Compare the pairs of the worklist `wl` within `budget` nodes.
 (def- xa-dws-same-loop (wl budget)
@@ -99,8 +94,7 @@
     ((null wl) t)
     ((fx<= budget 0) nil)
     (t
-     (let* ((x (car (car wl)))
-            (y (cdr (car wl))))
+     (let* ((x (car (car wl))) (y (cdr (car wl))))
        (cond
          ((eq x y) (xa-dws-same-loop (cdr wl) (fx- budget 1)))
          ((and (pairp x) (pairp y))
@@ -116,8 +110,7 @@
   (cond
     ((fx< budget 0) nil)
     ((and (pairp x) (pairp y))
-     (let ((a (car x))
-           (b (car y)))
+     (let ((a (car x)) (b (car y)))
        (cond
          ((and (pairp a) (pairp b)) (xa-dws-same-level (cdr x) (cdr y) (cons (cons a b) wl) (fx- budget 1)))
          ((or (pairp a) (pairp b) (vecp a) (vecp b)) (if (and (vecp a) (vecp b) (equal a b))
@@ -135,16 +128,12 @@
     (if (or (fx< nl 0) (fx>= nl to)) line (xa-dws-line-at s (fx+ nl 1) to (fx+ line 1)))))
 
 ;; Lowercased name of a symbol, or nil.
-(def- xa-dws-sym-name (x)
-  (if (symbolp x) (string-downcase (symbol-to-string x)) nil))
+(def- xa-dws-sym-name (x) (if (symbolp x) (string-downcase (symbol-to-string x)) nil))
 
 ;; The defined name of a `def`-like form: its plain symbol, or the first symbol of a generic header list.
 (def- xa-dws-def-name (form)
   (let ((h (if (pairp (cdr form)) (cadr form) nil)))
-    (cond
-      ((symbolp h) (xa-dws-sym-name h))
-      ((pairp h) (xa-dws-sym-name (car h)))
-      (t nil))))
+    (cond ((symbolp h) (xa-dws-sym-name h)) ((pairp h) (xa-dws-sym-name (car h))) (t nil))))
 
 ;; Context for the elements of list form `form` met in context `ctx`: inside a function (a name string) everything
 ;; stays in it; at top level, or in a module or impl body (`#(mod pfx)` / `#(impl tr ty)`), a definition opens its
@@ -164,8 +153,7 @@
       ((and (equal hd "module") (null ctx))
        (let ((m (xa-dws-def-name form))) (if (null m) nil (vec 'mod (string-append m "/")))))
       ((and (equal hd "impl") (pairp (cdr form)) (pairp (cadr form)) (pairp (cdr (cadr form))))
-       (let ((tr (xa-dws-sym-name (car (cadr form))))
-             (ty (xa-dws-sym-name (cadr (cadr form)))))
+       (let ((tr (xa-dws-sym-name (car (cadr form)))) (ty (xa-dws-sym-name (cadr (cadr form)))))
          (if (and tr ty) (vec 'impl tr ty) nil)))
       (t nil))))
 
@@ -186,8 +174,7 @@
       nil
       (let ((c (char-code-at s q)))
         (cond
-          ((not (pairp form))
-           (xa-dws-step s n fi (xa-dw-skip-datum s q n 0) stk lp ln acc))
+          ((not (pairp form)) (xa-dws-step s n fi (xa-dw-skip-datum s q n 0) stk lp ln acc))
           ((fx= c 40)
            (let* ((ln2 (xa-dws-line-at s lp q ln))
                   (src (xa-dws-src fi ln2))
@@ -212,8 +199,7 @@
     (let ((fr (car stk)))
       (if (fx= (at fr 0) 1)
         (xa-dws-step s n fi p (cdr stk) lp ln acc)
-        (let ((rest (at fr 1))
-              (q (xa-dw-skip-ws s p n)))
+        (let ((rest (at fr 1)) (q (xa-dw-skip-ws s p n)))
           (cond
             ((fx>= q n) nil)
             ((xa-dws-bare-dot-p s q n)
@@ -247,9 +233,7 @@
   (let* ((n (string-length s))
          (start (if (and (fx>= n 2) (string-eq-at s 0 "#!")) (xa-std-tok-comment s 2 n) 0))
          (pr (xa-std-parse-lisp-try s)))
-    (if (not (eq (vec-ref pr 0) 'ok))
-      nil
-      (xa-dws-walk-top (vec-ref pr 1) s n fi start 0 1 nil))))
+    (if (not (eq (vec-ref pr 0) 'ok)) nil (xa-dws-walk-top (vec-ref pr 1) s n fi start 0 1 nil))))
 
 ;; Add the records `recs` (latest first) to the tables `tb`: a def record sets the function's def position (the
 ;; earliest record wins, i.e. the later definition, as the compiler keeps it), a form record joins its bucket.
@@ -267,8 +251,7 @@
         (put tb owner
           (if (null form)
             (vec (if (null dsrc) src dsrc) km)
-            (let ((k (xa-dws-key form)))
-              (vec dsrc (put km k (cons (cons form src) (get km k)))))))))))
+            (let ((k (xa-dws-key form))) (vec dsrc (put km k (cons (cons form src) (get km k)))))))))))
 
 ;; Read every program source of `paths` (file indices from 1) into the function -> `#(def-src keymap)` tables.
 (def- xa-dws-tables (paths fi tb) (!fs-ro !try)
@@ -290,9 +273,7 @@
 
 ;; Initialize a worker chunk's `:dbg` vector with a disjoint `inl-ctx` id range starting at `base-id + 1`.
 (def xa-dws-dbg-worker (d base-id)
-  (if (not (vecp d))
-    d
-    (vec (at d 0) (at d 1) nil (vec (fx+ base-id 1) (map) (map)) (map))))
+  (if (not (vecp d)) d (vec (at d 0) (at d 1) nil (vec (fx+ base-id 1) (map) (map)) (map))))
 
 ;; Merge map `src` into map `dst` (nil-safe).
 (def- xa-dws-merge-map (src dst)
@@ -301,8 +282,7 @@
     (xa-air-r2m-merge-map (map-keys src) src (if (mapp dst) dst (map)))))
 
 ;; True when `d` is a genuine `'xa-dwarf` `:dbg` metadata vector.
-(def- xa-dws-dbg-vec-p (d)
-  (and (vecp d) (fx> (vec-len d) 0) (eq (at d 0) 'xa-dwarf)))
+(def- xa-dws-dbg-vec-p (d) (and (vecp d) (fx> (vec-len d) 0) (eq (at d 0) 'xa-dwarf)))
 
 ;; Merge worker `:dbg` vector `d2` (slots 3 `id->chain` and 4 `fn-locals`) into master `:dbg` vector `d1`.
 (def xa-dws-merge-dbg (d1 d2)
@@ -321,8 +301,7 @@
 
 ;; Merge worker `cmod`'s `:dbg` into master `mod` (no-op when `-g` is off).
 (def xa-dws-merge-dbg-cm (mod cm)
-  (let ((d1 (xa-cmod-xcmdbg mod))
-        (d2 (xa-cmod-xcmdbg cm)))
+  (let ((d1 (xa-cmod-xcmdbg mod)) (d2 (xa-cmod-xcmdbg cm)))
     (if (or (not (xa-dws-dbg-vec-p d1)) (not (xa-dws-dbg-vec-p d2)))
       mod
       (xa-cmod-upd mod :dbg (xa-dws-merge-dbg d1 d2)))))
@@ -367,9 +346,7 @@
 (def- xa-dws-h2l-remap-locs (locs f64map acc)
   (if (null locs)
     (reverse acc)
-    (let* ((it (car locs))
-           (v (at it 2))
-           (hit (get f64map v)))
+    (let* ((it (car locs)) (v (at it 2)) (hit (get f64map v)))
       (xa-dws-h2l-remap-locs (cdr locs) f64map
         (cons (if (stringp hit) (vec (at it 0) (at it 1) hit "f64") it) acc)))))
 
@@ -393,8 +370,7 @@
 (def- xa-dws-l-dedup-locals (xs seen acc)
   (if (null xs)
     (reverse acc)
-    (let* ((it (car xs))
-           (k (cons (at it 0) (at it 2))))
+    (let* ((it (car xs)) (k (cons (at it 0) (at it 2))))
       (if (has seen k)
         (xa-dws-l-dedup-locals (cdr xs) seen acc)
         (xa-dws-l-dedup-locals (cdr xs) (put seen k t) (cons it acc))))))
@@ -421,8 +397,7 @@
   (let ((d (xa-cmod-xcmdbg cmod)))
     (if (not (vecp d))
       nil
-      (let ((hit (get (at d 1) fname)))
-        (if (null hit) (get (at d 1) (xa-dw-line-key fname)) hit)))))
+      (let ((hit (get (at d 1) fname))) (if (null hit) (get (at d 1) (xa-dw-line-key fname)) hit)))))
 
 ;; Definition record `def` with field 13 set to the `-g` debug info of `fname` (unchanged when there is none).
 (def xa-dws-def-with-info (def fname cmod)
@@ -431,10 +406,7 @@
 
 ;; Rebuilt definition record `nd` with the debug field 13 of the original record `d` carried over (fields up to 12
 ;; padded with nil), for the passes that keep only the first fields.
-(def xa-dws-def-keep (d nd)
-  (if (fx> (xa-list-len d) 13)
-    (xa-dws-pad13 nd 0 (nth 13 d) nil)
-    nd))
+(def xa-dws-def-keep (d nd) (if (fx> (xa-list-len d) 13) (xa-dws-pad13 nd 0 (nth 13 d) nil) nd))
 
 ;; The first 13 fields of `xs` (nil-padded) followed by `info`.
 (def xa-dws-pad13 (xs i info acc)
@@ -463,8 +435,7 @@
 
 ;; `-g` twin of the list arm of `xa-air-l-eval`: lower `expr` at its own line when it has one.
 (def xa-dws-l-eval-call (expr env in-tail want-mv kstk st)
-  (let* ((d (xa-air-l-st-dbg st))
-         (s (xa-dws-l-src expr d)))
+  (let* ((d (xa-air-l-st-dbg st)) (s (xa-dws-l-src expr d)))
     (if (null s)
       (xa-air-l-eval-call expr env in-tail want-mv kstk st)
       (xa-air-l-eval-call expr env in-tail want-mv (xa-cl2 'dbg-src (at d 0) kstk)
@@ -472,8 +443,7 @@
 
 ;; `-g` twin of `xa-air-l-eval-cond`: lower a branch condition at its own line when it has one.
 (def xa-dws-l-eval-cond (test env true-blk false-blk allow-t allow-f kstk st)
-  (let* ((d (xa-air-l-st-dbg st))
-         (s (if (pairp test) (xa-dws-l-src test d) nil)))
+  (let* ((d (xa-air-l-st-dbg st)) (s (if (pairp test) (xa-dws-l-src test d) nil)))
     (if (null s)
       (xa-air-l-eval-cond-at test env true-blk false-blk allow-t allow-f kstk st)
       (xa-air-l-eval-cond-at test env true-blk false-blk allow-t allow-f (xa-cl2 'dbg-src (at d 0) kstk)
@@ -556,8 +526,7 @@
 (def- xa-dws-x64-bucket (rev m)
   (if (null rev)
     m
-    (let ((ins (car (car rev))))
-      (xa-dws-x64-bucket (cdr rev) (put m ins (cons (car rev) (get m ins)))))))
+    (let ((ins (car (car rev)))) (xa-dws-x64-bucket (cdr rev) (put m ins (cons (car rev) (get m ins)))))))
 
 ;; The content -> `(object . (src . dst-names))` map of one function's freshly lowered IR `st3`, or nil without `-g`.
 (def xa-dws-x64-map (st3)
@@ -640,9 +609,7 @@
 (def- xa-dws-airl-remap-locs (locs ubm acc chg)
   (if (null locs)
     (cons (reverse acc) chg)
-    (let* ((it (car locs))
-           (v (at it 2))
-           (hit (get ubm v)))
+    (let* ((it (car locs)) (v (at it 2)) (hit (get ubm v)))
       (if (and (pairp hit) (stringp (car hit)) (not (equal (car hit) v)))
         (let* ((u (car hit))
                (uty (cadr hit))
@@ -668,9 +635,7 @@
 (def- xa-dws-h-subst-locs (locs ret-subst acc chg)
   (if (null locs)
     (cons (reverse acc) chg)
-    (let* ((it (car locs))
-           (v (at it 2))
-           (nv (xa-dws-h-subst-one v ret-subst 8)))
+    (let* ((it (car locs)) (v (at it 2)) (nv (xa-dws-h-subst-one v ret-subst 8)))
       (if (equal nv v)
         (xa-dws-h-subst-locs (cdr locs) ret-subst (cons it acc) chg)
         (xa-dws-h-subst-locs (cdr locs) ret-subst (cons (vec (at it 0) (at it 1) nv (at it 3)) acc) t)))))
@@ -703,8 +668,7 @@
 ;; Preserve `-g` `"dbg-locals"` bindings across AIR-L DCE by recording unboxed `f64`/`i64` and tagged-fixnum aliases
 ;; before dead `l.tag`/`l.fix.word` instructions are removed; O(1) no-op when `-g` is off.
 (def xa-dws-airl-unbox-locals (fn)
-  (let* ((attrs (xa-air-fn-attrs fn))
-         (dl (if (null attrs) nil (xa-air-v-get-attr attrs "dbg-locals"))))
+  (let* ((attrs (xa-air-fn-attrs fn)) (dl (if (null attrs) nil (xa-air-v-get-attr attrs "dbg-locals"))))
     (if (or (null dl) (not (pairp (cdr dl))))
       fn
       (let* ((ubm (xa-dws-unbox-scan fn))
@@ -718,11 +682,7 @@
 
 ;; True when AIR type string `ty` is a supported DWARF base type (`val`, `i64`, `f64`, `b1`).
 (def- xa-dws-dwarf-type (ty)
-  (cond
-    ((equal ty "i64") "i64")
-    ((equal ty "f64") "f64")
-    ((equal ty "b1") "b1")
-    (t "val")))
+  (cond ((equal ty "i64") "i64") ((equal ty "f64") "f64") ((equal ty "b1") "b1") (t "val")))
 
 ;; Resolve one SSA variable `vname` of DWARF type `vty` to a backend location `xloc`, or nil when ineligible.
 (def- xa-dws-resolve-one-xloc (vname vty loc-map vmap fr a64 skip-cs-p skip-raw-p)
@@ -821,8 +781,7 @@
 (def- xa-dws-a64-dst-reg (ins)
   (if (or (not (pairp ins)) (not (pairp (cdr ins))) (not (numberp (nth 1 ins))))
     nil
-    (let ((op (car ins))
-          (rd (nth 1 ins)))
+    (let ((op (car ins)) (rd (nth 1 ins)))
       (cond
         ((or (eq op 'ldur-d) (eq op 'ldr-d) (eq op 'ldr-d-rx) (eq op 'ldr-d-sx)
              (eq op 'fmov-dd) (eq op 'fmov-dx) (eq op 'fadd-d) (eq op 'fsub-d) (eq op 'fmul-d) (eq op 'fdiv-d)
@@ -845,14 +804,12 @@
 (def- xa-dws-x64-dst-loc (ins)
   (if (or (not (pairp ins)) (not (numberp (car ins))) (not (pairp (cdr ins))))
     nil
-    (let ((op (car ins))
-          (a1 (nth 1 ins)))
+    (let ((op (car ins)) (a1 (nth 1 ins)))
       (cond
         ((and (or (fx= op 3) (fx= op 96) (fx= op 115) (fx= op 136) (fx= op 142))
               (numberp a1) (fx= a1 5) (pairp (cddr ins)) (numberp (nth 2 ins)))
          (cons 'mem (nth 2 ins)))
-        ((and (fx= op 76) (pairp (cddr ins)) (numberp (nth 2 ins)))
-         (cons 'gpr (nth 2 ins)))
+        ((and (fx= op 76) (pairp (cddr ins)) (numberp (nth 2 ins))) (cons 'gpr (nth 2 ins)))
         ((not (numberp a1)) nil)
         ((or (fx= op 79) (fx= op 86) (fx= op 87) (fx= op 88) (fx= op 89) (fx= op 90)
              (fx= op 92) (fx= op 94) (fx= op 95) (fx= op 114) (fx= op 116) (fx= op 117)
@@ -868,8 +825,7 @@
         (t nil)))))
 
 ;; Return target-appropriate destination location key for `ins` (`a64` selects AArch64 vs x86-64).
-(def- xa-dws-dst-key (ins a64)
-  (if a64 (xa-dws-a64-dst-reg ins) (xa-dws-x64-dst-loc ins)))
+(def- xa-dws-dst-key (ins a64) (if a64 (xa-dws-a64-dst-reg ins) (xa-dws-x64-dst-loc ins)))
 
 ;; Build `vname -> xloc` map from resolved local records `rlocs` (including slot-7 fallbacks) so fused-def recovery
 ;; only matches instructions writing a variable's actual resolved home (`(mem . off)` / `(gpr . r)` / `(fpr|xmm . r)`).
@@ -888,8 +844,7 @@
     acc
     (let ((v (car dnames)))
       (xa-dws-a64-miss-dnames (cdr dnames) src vm last-def vloc-m rk
-        (if (and (has vm v) (not (has last-def v))
-                 (or (null vloc-m) (equal (get vloc-m v) rk)))
+        (if (and (has vm v) (not (has last-def v)) (or (null vloc-m) (equal (get vloc-m v) rk)))
           (cons (cons src v) acc)
           acc)))))
 
@@ -908,9 +863,7 @@
 (def- xa-dws-a64-rem-by-reg (ks rem-dm vm last-def vloc-m a64 m)
   (if (null ks)
     m
-    (let* ((ins (car ks))
-           (es (get rem-dm ins))
-           (rk (if (pairp es) (xa-dws-dst-key ins a64) nil)))
+    (let* ((ins (car ks)) (es (get rem-dm ins)) (rk (if (pairp es) (xa-dws-dst-key ins a64) nil)))
       (if (not (null rk))
         (let ((ms (xa-dws-a64-rem-bucket es vm last-def vloc-m rk nil)))
           (xa-dws-a64-rem-by-reg (cdr ks) rem-dm vm last-def vloc-m a64
@@ -991,8 +944,7 @@
 (def- xa-dws-seq-vars (vnames vm last-def m)
   (if (null vnames)
     m
-    (let* ((v (car vnames))
-           (s (get last-def v)))
+    (let* ((v (car vnames)) (s (get last-def v)))
       (xa-dws-seq-vars (cdr vnames) vm last-def
         (if (null s) m (put m s (append (get vm v) (get m s))))))))
 
@@ -1000,7 +952,7 @@
 (def- xa-dws-emit-vs-lbls (idxs fl a64 acc)
   (if (null idxs)
     acc
-    (let ((lbl (xa-dw-join (list "xdbg_vs_" fl "_" (number-to-string (car idxs))))))
+    (let ((lbl (xa-dw-j4 "xdbg_vs_" fl "_" (number-to-string (car idxs)))))
       (xa-dws-emit-vs-lbls (cdr idxs) fl a64 (cons (if a64 (list 'lbl lbl) (list 0 lbl)) acc)))))
 
 ;; Build a statement or inline-site label name for `src`, updating `inl-ctx`: `(label-name . new-inl-ctx)`.
@@ -1062,7 +1014,7 @@
              (flm0 (if (fx> (vec-len d) 4) (at d 4) (map)))
              (flm1 (if (null rlocs) flm0 (put flm0 fl rlocs)))
              (cmod1 (xa-cmod-upd cmod :dbg (vec (at d 0) (at d 1) nil (cdr er) flm1))))
-        (cons (cons (car ir) (xa-cl2 0 (xa-dw-join (list "xdbg_" fl "_m")) (car er))) cmod1)))))
+        (cons (cons (car ir) (xa-cl2 0 (xa-dw-j3 "xdbg_" fl "_m") (car er))) cmod1)))))
 
 ;; Final AArch64 IR labeling & `-g` metadata capture for one function (twin of `xa-dws-x64-finish-fn`).
 (def xa-dws-a64-finish-fn (ir dm-cmod fn-lbl air-l-fn loc-map vmap fr skip-cs-p skip-raw-p cmod ev-p)
@@ -1195,9 +1147,7 @@
 ;; post-peephole pass can attach `xdbg_*` labels without changing `xa-be-a64-emit-fn-body-ex`'s return shape.
 (def xa-dws-a64-save-map (cmod dm)
   (let ((d (xa-cmod-xcmdbg cmod)))
-    (if (not (vecp d))
-      cmod
-      (xa-cmod-upd cmod :dbg (xa-dws-dbg-with-ckpts d dm)))))
+    (if (not (vecp d)) cmod (xa-cmod-upd cmod :dbg (xa-dws-dbg-with-ckpts d dm)))))
 
 ;; True for an AArch64 IR entry that is a label, alignment directive or inline data word rather than an instruction.
 (def- xa-dws-a64-non-ins-p (ins)
@@ -1233,15 +1183,11 @@
     (let ((u (xa-dws-last-us l (fx- (string-length l) 1))))
       (if (fx<= u 8)
         nil
-        (let ((idx (xa-dw-digits l (fx+ u 1))))
-          (if (null idx) nil (cons (substring l 8 u) idx)))))))
+        (let ((idx (xa-dw-digits l (fx+ u 1)))) (if (null idx) nil (cons (substring l 8 u) idx)))))))
 
 ;; Index of the last `_` at or before `i`, or -1.
 (def- xa-dws-last-us (s i)
-  (cond
-    ((fx< i 0) -1)
-    ((fx= (char-code-at s i) 95) i)
-    (t (xa-dws-last-us s (fx- i 1)))))
+  (cond ((fx< i 0) -1) ((fx= (char-code-at s i) 95) i) (t (xa-dws-last-us s (fx- i 1)))))
 
 ;; Address -> `#(k src inl-id)` map of the `xdbg_*` statement labels of `lbls` in `[lo, hi)`; at one address the
 ;; label with the larger k (the later one, which the following bytes belong to) wins.
@@ -1272,9 +1218,7 @@
            (vs (xa-dws-parse-vs-label l))
            (a (if (null vs) nil (xa-dw-lbl-addr (get tbl l)))))
       (if (and (numberp a) (fx>= a lo) (fx< a hi))
-        (let* ((fn (car vs))
-               (sub (get m fn))
-               (sub1 (put (if (mapp sub) sub (map)) (cdr vs) a)))
+        (let* ((fn (car vs)) (sub (get m fn)) (sub1 (put (if (mapp sub) sub (map)) (cdr vs) a)))
           (xa-dws-var-starts (cdr lbls) tbl lo hi (put m fn sub1)))
         (xa-dws-var-starts (cdr lbls) tbl lo hi m)))))
 
@@ -1283,8 +1227,7 @@
 (def xa-dws-inline-spans (tbl inl-map ufs lo hi)
   (if (or (null inl-map) (fx= (map-len inl-map) 0))
     (map)
-    (let* ((m (xa-dws-label-map (map-keys tbl) tbl lo hi (map)))
-           (as (xa-dwc-isort (map-keys m))))
+    (let* ((m (xa-dws-label-map (map-keys tbl) tbl lo hi (map))) (as (xa-dwc-isort (map-keys m))))
       (xa-dws-inl-fns ufs as m inl-map (map)))))
 
 ;; Build inline span trees for each user function record `fs`, advancing through ascending label addresses `as`.
@@ -1307,8 +1250,7 @@
            (nxt (if (and (pairp (cdr as)) (fx< (cadr as) fhi)) (cadr as) fhi))
            (id (at (get m a) 2))
            (ch (if (fx> id 0) (get inl-map id) nil)))
-      (xa-dws-fn-inl-segs (cdr as) fhi m inl-map
-        (if (fx< a nxt) (cons (vec a nxt ch) acc) acc)))))
+      (xa-dws-fn-inl-segs (cdr as) fhi m inl-map (if (fx< a nxt) (cons (vec a nxt ch) acc) acc)))))
 
 ;; Build nested inline children at `depth` (capped at depth 8 so nesting always terminates cleanly).
 (def- xa-dws-inl-build-kids (gsegs depth)
@@ -1318,9 +1260,7 @@
 (def xa-dws-inl-build-level (segs depth acc)
   (if (null segs)
     (reverse acc)
-    (let* ((s (car segs))
-           (ch (at s 2))
-           (frame (xa-dws-nth-or-nil ch depth)))
+    (let* ((s (car segs)) (ch (at s 2)) (frame (xa-dws-nth-or-nil ch depth)))
       (if (null frame)
         (xa-dws-inl-build-level (cdr segs) depth acc)
         (let* ((grp (xa-dws-take-same-frame segs depth frame nil))
@@ -1337,10 +1277,7 @@
 
 ;; Element `n` of list `xs`, or nil if out of range.
 (def- xa-dws-nth-or-nil (xs n)
-  (cond
-    ((null xs) nil)
-    ((fx= n 0) (car xs))
-    (t (xa-dws-nth-or-nil (cdr xs) (fx- n 1)))))
+  (cond ((null xs) nil) ((fx= n 0) (car xs)) (t (xa-dws-nth-or-nil (cdr xs) (fx- n 1)))))
 
 ;; Take leading contiguous segments in `segs` whose frame at `depth` equals `frame`: `(taken . remaining)`.
 (def- xa-dws-take-same-frame (segs depth frame acc)

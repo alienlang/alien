@@ -2,8 +2,7 @@
 ;;; Stage-0 compliant, pure Alien, zero external assembler/linker dependencies.
 
 ;; Return byte length of a raw section payload (list of byte ints or binary string).
-(def- xa-obj-coff-payload-len (payload)
-  (if (stringp payload) (len payload) (xa-list-len payload)))
+(def- xa-obj-coff-payload-len (payload) (if (stringp payload) (len payload) (xa-list-len payload)))
 
 ;; Record a little-endian 32-bit inline relocation patch into byte patch-map m at offset off.
 (def- xa-obj-coff-patch-u32 (m off val)
@@ -43,17 +42,14 @@
 
 ;; Push an 8-byte NUL-padded ASCII section or short symbol name onto reversed byte accumulator.
 (def- xa-obj-coff-push-name8 (s acc)
-  (let* ((n (len s))
-         (k (if (fx> n 8) 8 n))
-         (a1 (xa-obj-unpack-str s 0 k acc)))
+  (let* ((n (len s)) (k (if (fx> n 8) 8 n)) (a1 (xa-obj-unpack-str s 0 k acc)))
     (xa-gcd-zeros (fx- 8 k) a1)))
 
 ;; Intern symbol name into COFF string table if len > 8, returning (inline-p off str-rev str-off).
 (def- xa-obj-coff-intern-str (name str-rev str-off)
   (if (fx<= (len name) 8)
     (list t 0 str-rev str-off)
-    (let* ((n (len name))
-           (s1 (cons 0 (xa-obj-unpack-str name 0 n str-rev))))
+    (let* ((n (len name)) (s1 (cons 0 (xa-obj-unpack-str name 0 n str-rev))))
       (list nil str-off s1 (fx+ str-off (fx+ n 1))))))
 
 ;; Push one 18-byte COFF symbol table entry onto reversed byte accumulator.
@@ -88,9 +84,7 @@
 
 ;; Push one 10-byte COFF relocation entry (VirtualAddress:u32, SymbolTableIndex:u32, Type:u16).
 (def- xa-obj-coff-push-reloc (vaddr sym-idx rtype acc)
-  (xa-obj-elf-push-u16 rtype
-    (xa-obj-elf-push-u32 sym-idx
-      (xa-obj-elf-push-u32 vaddr acc))))
+  (xa-obj-elf-push-u16 rtype (xa-obj-elf-push-u32 sym-idx (xa-obj-elf-push-u32 vaddr acc))))
 
 ;; Push a 20-byte COFF File Header (IMAGE_FILE_MACHINE_AMD64 = 0x8664, TimeDateStamp = 0).
 (def- xa-obj-coff-push-fhdr (nsec sym-off nsyms acc)
@@ -141,22 +135,15 @@
 
 ;; Determine (frame-reg . frame-off) for a function's UNWIND_INFO header.
 (def- xa-obj-coff-pick-fpreg (ops-asc)
-  (if (xa-obj-coff-has-post-fp-rsp-p ops-asc nil)
-    (cons 0 0)
-    (xa-obj-coff-pick-fpreg-loop ops-asc)))
+  (if (xa-obj-coff-has-post-fp-rsp-p ops-asc nil) (cons 0 0) (xa-obj-coff-pick-fpreg-loop ops-asc)))
 
 ;; Encode one prologue op into reversed 16-bit UNWIND_CODE slot list (in execution-order slots, to be reversed).
 (def xa-obj-coff-encode-uop (op use-fp-p slots-rev)
-  (let ((kind (nth 0 op))
-        (off (fxand (nth 1 op) 255)))
+  (let ((kind (nth 0 op)) (off (fxand (nth 1 op) 255)))
     (cond
       ((eq kind 'push-nonvol)
-       (let ((reg (fxand (nth 2 op) 15)))
-         (cons (fxor off (fxshl (fxor 0 (fxshl reg 4)) 8)) slots-rev)))
-      ((eq kind 'set-fpreg)
-       (if use-fp-p
-         (cons (fxor off (fxshl 3 8)) slots-rev)
-         slots-rev))
+       (let ((reg (fxand (nth 2 op) 15))) (cons (fxor off (fxshl (fxor 0 (fxshl reg 4)) 8)) slots-rev)))
+      ((eq kind 'set-fpreg) (if use-fp-p (cons (fxor off (fxshl 3 8)) slots-rev) slots-rev))
       ((eq kind 'alloc)
        (let ((sz (nth 2 op)))
          (cond
@@ -166,23 +153,19 @@
             (let ((info (fx- (fxshr sz 3) 1)))
               (cons (fxor off (fxshl (fxor 2 (fxshl info 4)) 8)) slots-rev)))
            ((fx<= sz 524280)
-            (let ((s0 (fxor off (fxshl 1 8)))
-                  (s1 (fxshr sz 3)))
-              (cons s1 (cons s0 slots-rev))))
+            (let ((s0 (fxor off (fxshl 1 8))) (s1 (fxshr sz 3))) (cons s1 (cons s0 slots-rev))))
            (t
             (let ((s0 (fxor off (fxshl (fxor 1 (fxshl 1 4)) 8)))
                   (s1 (fxand sz 65535))
                   (s2 (fxand (fxshr sz 16) 65535)))
               (cons s2 (cons s1 (cons s0 slots-rev))))))))
       ((eq kind 'save-xmm128)
-       (let* ((xmm (fxand (nth 2 op) 15))
-              (disp (nth 3 op)))
+       (let* ((xmm (fxand (nth 2 op) 15)) (disp (nth 3 op)))
          (if (not (and (numberp disp) (not (f64p disp)) (>= disp 0) (<= disp 4294967280) (fx= (fxand disp 15) 0)))
            (error (cat "xa-obj-coff-emit: invalid Win64 unwind save-xmm128 offset: " (str disp)))
            (let ((scaled (fxshr disp 4)))
              (if (fx<= scaled 65535)
-               (let ((s0 (fxor off (fxshl (fxor 8 (fxshl xmm 4)) 8))))
-                 (cons scaled (cons s0 slots-rev)))
+               (let ((s0 (fxor off (fxshl (fxor 8 (fxshl xmm 4)) 8)))) (cons scaled (cons s0 slots-rev)))
                (let ((s0 (fxor off (fxshl (fxor 9 (fxshl xmm 4)) 8)))
                      (s1 (fxand disp 65535))
                      (s2 (fxand (fxshr disp 16) 65535)))
@@ -198,9 +181,7 @@
 
 ;; Push a list of 16-bit UNWIND_CODE slots onto reversed byte accumulator.
 (def- xa-obj-coff-push-u16-list (xs acc)
-  (if (null xs)
-    acc
-    (xa-obj-coff-push-u16-list (cdr xs) (xa-obj-elf-push-u16 (car xs) acc))))
+  (if (null xs) acc (xa-obj-coff-push-u16-list (cdr xs) (xa-obj-elf-push-u16 (car xs) acc))))
 
 ;; True when every prologue op of `ops` sits at an offset inside the prolog `[0, pro-sz]` (an UNWIND_CODE offset byte).
 (def- xa-obj-coff-uop-offs-ok-p (ops pro-sz)
@@ -259,11 +240,7 @@
                  (xa-obj-elf-push-u32 xoff))))
       (->> prel-rev
         (xa-cl3 poff 0 3) (xa-cl3 (fx+ poff 4) 0 3) (xa-cl3 (fx+ poff 8) 8 3)
-        (xa-obj-coff-build-unwind-loop (cdr entries)
-          x2
-          (fx+ xoff uinfo-sz)
-          p1
-          (fx+ poff 12))))))
+        (xa-obj-coff-build-unwind-loop (cdr entries) x2 (fx+ xoff uinfo-sz) p1 (fx+ poff 12))))))
 
 ;; Map logical section symbol (text/rodata/data/bss) to COFF section number (1=.text, 2=.rdata, 3=.data, 4=.bss).
 (def- xa-obj-coff-sec-num (sec)
@@ -306,8 +283,7 @@
          (error "xa-obj-coff-emit: symbol name must be non-empty and contain no NUL bytes"))
         ((and (xa-obj-rodata-sec-p (xa-obj-sym-sec s)) (fx<= ro-sz 0))
          (error (cat "xa-obj-coff-emit: rodata symbol without .rdata payload: " nm)))
-        ((and dup-p (has seen nm))
-         (error (cat "xa-obj-coff-emit: duplicate global symbol: " nm)))
+        ((and dup-p (has seen nm)) (error (cat "xa-obj-coff-emit: duplicate global symbol: " nm)))
         ((or (not (numberp off)) (f64p off) (< off 0) (> off lim)
              (not (numberp sz)) (f64p sz) (< sz 0) (> (+ off sz) lim))
          (error (cat "xa-obj-coff-emit: symbol out of section bounds: " nm)))
@@ -327,8 +303,7 @@
 (def- xa-obj-coff-filter-locals (locals gset acc)
   (if (null locals)
     (reverse acc)
-    (let* ((s (car locals))
-           (nm (xa-obj-sym-name s)))
+    (let* ((s (car locals)) (nm (xa-obj-sym-name s)))
       (if (or (xa-obj-dot-lbl-p nm) (has gset nm))
         (xa-obj-coff-filter-locals (cdr locals) gset acc)
         (xa-obj-coff-filter-locals (cdr locals) gset (cons s acc))))))
@@ -392,8 +367,7 @@
              (let ((hit (get local-m sname)))
                (if (null hit)
                  (error (cat "xa-obj-coff-emit: undefined local symbol: " sname))
-                 (let ((sidx (car hit))
-                       (want (xa-obj-coff-sec-sym-idx skind)))
+                 (let ((sidx (car hit)) (want (xa-obj-coff-sec-sym-idx skind)))
                    (if (not (fx= sidx want))
                      (error (cat "xa-obj-coff-emit: section mismatch for local symbol: " sname))
                      (let* ((inl (xa-obj-coff-chk-rel32 (+ (cdr hit) addend) sname))
@@ -424,12 +398,10 @@
          (let ((hit (get local-m sname)))
            (if (null hit)
              (error (cat "xa-obj-coff-emit: undefined local .data symbol: " sname))
-             (let ((sidx (car hit))
-                   (want (xa-obj-coff-sec-sym-idx skind)))
+             (let ((sidx (car hit)) (want (xa-obj-coff-sec-sym-idx skind)))
                (if (not (fx= sidx want))
                  (error (cat "xa-obj-coff-emit: section mismatch for local .data symbol: " sname))
-                 (let* ((inl (+ (cdr hit) addend))
-                        (pm1 (xa-obj-coff-patch-u64 patch-m off inl)))
+                 (let* ((inl (+ (cdr hit) addend)) (pm1 (xa-obj-coff-patch-u64 patch-m off inl)))
                    (xa-obj-coff-proc-drelocs (cdr drelocs) data-sz local-m ext-m pm1
                      (xa-cl3 off sidx 1 acc))))))))))))
 
@@ -443,16 +415,12 @@
 
 ;; Emit a full COFF section relocation table with NRELOC_OVFL support.
 (def- xa-obj-coff-push-reloc-tbl (rels nrels acc)
-  (let ((a1 (if (fx>= nrels 65535)
-              (xa-obj-coff-push-reloc (fx+ nrels 1) 0 0 acc)
-              acc)))
+  (let ((a1 (if (fx>= nrels 65535) (xa-obj-coff-push-reloc (fx+ nrels 1) 0 0 acc) acc)))
     (xa-obj-coff-push-relocs-loop rels a1)))
 
 ;; Return total byte size of a COFF relocation table (including optional NRELOC_OVFL sentinel).
 (def- xa-obj-coff-reloc-tbl-sz (nrels)
-  (if (fx= nrels 0)
-    0
-    (fx* (if (fx>= nrels 65535) (fx+ nrels 1) nrels) 10)))
+  (if (fx= nrels 0) 0 (fx* (if (fx>= nrels 65535) (fx+ nrels 1) nrels) 10)))
 
 ;; Emit a complete PE/COFF AMD64 .obj byte list from an already-pruned/split x86-64 ObjBundle, read-only `.rdata`
 ;; payload `ro-str`, and optional DWARF 4 section list `dsecs`. Keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`,
@@ -621,8 +589,7 @@
   (let* ((qmod0 (cons nil (cons nil (cdr (cdr cmod)))))
          (sq (if (xa-cmod-sandbox-p qmod0) nil (xa-qs-static-quos (reverse (xa-cmod-xcmquos qmod0)) nil))))
     (if (null sq)
-      (let ((ipr (xa-obj-x64-init-program-ir-opts cmod top-fn tc-r15-p)))
-        (list (car ipr) (cdr ipr) nil))
+      (let ((ipr (xa-obj-x64-init-program-ir-opts cmod top-fn tc-r15-p))) (list (car ipr) (cdr ipr) nil))
       (let* ((st0 (vec qmod0 (map) nil 0 (map) nil 0 (map) (map) nil 0))
              (ir (xa-qs-images-loop sq nil st0))
              (st1 (at ir 1))
@@ -639,8 +606,7 @@
 ;;; ============================================================================
 
 ;; Convert a section payload (binary string or list of byte ints) to a binary string.
-(def- xa-obj-coff-as-str (payload)
-  (if (stringp payload) payload (xa-dwc-bytes (reverse payload))))
+(def- xa-obj-coff-as-str (payload) (if (stringp payload) payload (xa-dwc-bytes (reverse payload))))
 
 ;; Map logical DWARF relocation target symbol to its COFF section symbol table index (sections 7..14 = syms 12..26).
 (def- xa-obj-coff-dw-target-sym (k)
@@ -776,8 +742,7 @@
 (def- xa-obj-coff-push-dw-bodies (dsecs lays acc)
   (if (null dsecs)
     acc
-    (let* ((ds (car dsecs))
-           (l (car lays)))
+    (let* ((ds (car dsecs)) (l (car lays)))
       (->> acc
         (xa-gcd-zeros (nth 4 l))
         (xa-obj-coff-push-payload-patched (nth 1 ds) (nth 2 ds))
@@ -810,13 +775,11 @@
 (def xa-be-leaf-count-regs (params ng nf)
   (cond
     ((null params) (cons ng nf))
-    ((equal (xa-be-x64-param-fty (car params)) "f64")
-     (xa-be-leaf-count-regs (cdr params) ng (fx+ nf 1)))
+    ((equal (xa-be-x64-param-fty (car params)) "f64") (xa-be-leaf-count-regs (cdr params) ng (fx+ nf 1)))
     (t (xa-be-leaf-count-regs (cdr params) (fx+ ng 1) nf))))
 
 ;; True when AIR operand `o` is `(imm-type ty)`.
-(def xa-be-leaf-op-ty-p (o ty)
-  (and (pairp o) (eq (car o) 'imm-type) (equal (str (nth 1 o)) ty)))
+(def xa-be-leaf-op-ty-p (o ty) (and (pairp o) (eq (car o) 'imm-type) (equal (str (nth 1 o)) ty)))
 
 ;; SysV x86-64 volatile-only RA target for compiling register-only leaf clones (zero callee-saved registers).
 (def xa-be-x64-leaf-ra-tgt-sysv ()
@@ -943,13 +906,11 @@
     (let ((fty (xa-be-x64-param-fty (car params))))
       (if (equal fty "f64")
         (xa-be-x64-leaf-chk-nn-loop (cdr params) gi seen acc)
-        (let* ((reg (nth gi '(7 6 2 1 8 9)))
-               (a1 (if seen (xa-cl3 25 0 reg acc) (xa-cl3 1 0 reg acc))))
+        (let* ((reg (nth gi '(7 6 2 1 8 9))) (a1 (if seen (xa-cl3 25 0 reg acc) (xa-cl3 1 0 reg acc))))
           (xa-be-x64-leaf-chk-nn-loop (cdr params) (fx+ gi 1) t a1))))))
 
 ;; Emit fast non-negative 60-bit filter `(a0 | a1 | ...) >>> 60` into `rax` and OR into `r11` onto `acc`.
-(def xa-be-x64-leaf-chk-nn-args (params acc)
-  (xa-be-x64-leaf-chk-nn-loop params 0 nil acc))
+(def xa-be-x64-leaf-chk-nn-args (params acc) (xa-be-x64-leaf-chk-nn-loop params 0 nil acc))
 
 ;; Emit `(a0 | a1 | ...) >>> 60` into `rax` (sets ZF iff all integer params are in `[0, 2^60-1]`).
 (def xa-be-x64-leaf-nn-test-rax (params gi seen acc)
@@ -958,8 +919,7 @@
     (let ((fty (xa-be-x64-param-fty (car params))))
       (if (equal fty "f64")
         (xa-be-x64-leaf-nn-test-rax (cdr params) gi seen acc)
-        (let* ((reg (nth gi '(7 6 2 1 8 9)))
-               (a1 (if seen (xa-cl3 25 0 reg acc) (xa-cl3 1 0 reg acc))))
+        (let* ((reg (nth gi '(7 6 2 1 8 9))) (a1 (if seen (xa-cl3 25 0 reg acc) (xa-cl3 1 0 reg acc))))
           (xa-be-x64-leaf-nn-test-rax (cdr params) (fx+ gi 1) t a1))))))
 
 ;; Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`:
@@ -998,10 +958,8 @@
                      ((equal fty "leaf-rawu32") (xa-cl3 56 reg reg a0))
                      ((equal fty "leaf-rawbool")
                       (->> a0 (xa-cl2 141 reg) (xa-cl3 28 reg reg) (xa-cl3 140 "ne" reg) (xa-cl2 141 reg)))
-                     ((equal fty "i32")
-                      (xa-cl3 34 reg 3 (xa-cl4 145 32 reg reg a0)))
-                     ((equal fty "u32")
-                      (xa-cl3 34 reg 3 (xa-cl3 56 reg reg a0)))
+                     ((equal fty "i32") (xa-cl3 34 reg 3 (xa-cl4 145 32 reg reg a0)))
+                     ((equal fty "u32") (xa-cl3 34 reg 3 (xa-cl3 56 reg reg a0)))
                      ((equal fty "bool")
                       (->> a0
                         (xa-cl2 141 reg) (xa-cl3 28 reg reg) (xa-cl3 4 11 7)
@@ -1028,9 +986,7 @@
          (slow0 (if win64-p
                   (xa-be-x64-emit-export-c-tramp-win64-err-otel c-sym alien-fn params ret-ty on-err otel-p)
                   (xa-be-x64-emit-export-c-tramp-sysv-v2-opt-otel c-sym alien-fn params ret-ty tc-r15-p on-err nil otel-p)))
-         (g0 (->> (list (list 0 c-sym))
-               (xa-cl3 16 11 "rt_lib_leaf_gate")
-               (xa-cl3 33 11 1)))
+         (g0 (->> (list (list 0 c-sym)) (xa-cl3 16 11 "rt_lib_leaf_gate") (xa-cl3 33 11 1)))
          (g1 (xa-cl3 5 "ne" l-slow (xa-be-x64-leaf-chk-args-td eps win64-p g0)))
          (g2 (xa-be-x64-leaf-tag-args-td eps 0 0 0 win64-p g1)))
     (if (equal (car slow0) (list 0 c-sym))
@@ -1075,13 +1031,11 @@
       (cons (xa-be-x64-leaf-emit-tramp3 (xa-ffi-exp-c-sym d) flbl (xa-ffi-exp-params d) (str (xa-ffi-exp-ret d))
               (xa-ffi-exp-on-error d) u td (vec-ref u 4))
         (cons t (vec-ref u 4)))
-      (let ((zc (xa-be-x64-leaf-zc-tramp-try d flbl idx td)))
-        (if (null zc) nil (cons zc nil))))))
+      (let ((zc (xa-be-x64-leaf-zc-tramp-try d flbl idx td))) (if (null zc) nil (cons zc nil))))))
 
 ;; Build the leaf-entry trampoline of export d (target label flbl) from idx for target td, or nil when proofs decline.
 (def xa-be-x64-leaf-tramp-try (d flbl idx td)
-  (let ((r (xa-be-x64-leaf-tramp-try-tags d flbl idx td)))
-    (if (null r) nil (car r))))
+  (let ((r (xa-be-x64-leaf-tramp-try-tags d flbl idx td))) (if (null r) nil (car r))))
 
 ;; Compile a unified AIR-L clone with MIR `ret-conv = nil` (the converted value is already in rax/xmm0) and the
 ;; tagged-argument registers taken from the representation tags.
@@ -1121,8 +1075,7 @@
 (def- xa-be-x64-leaf-r11-dead-wl (wl r tails seen)
   (if (null wl)
     t
-    (let ((xs (car wl))
-          (rest (cdr wl)))
+    (let ((xs (car wl)) (rest (cdr wl)))
       (cond
         ((null xs) (xa-be-x64-leaf-r11-dead-wl rest r tails seen))
         ((not (pairp (car xs))) nil)
@@ -1151,8 +1104,7 @@
         (t (xa-be-x64-leaf-r11-dead-wl (cons (cdr xs) rest) r tails seen))))))
 
 ;; Prove GPR `r` (specifically `r11` after a dropped entry stack guard) is never read before being defined on any path.
-(def xa-be-x64-leaf-r11-dead-p (xs r tails seen)
-  (xa-be-x64-leaf-r11-dead-wl (list xs) r tails seen))
+(def xa-be-x64-leaf-r11-dead-p (xs r tails seen) (xa-be-x64-leaf-r11-dead-wl (list xs) r tails seen))
 
 ;; Compile an unboxed, untagged, or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
 ;; When `untag-p` is true, parameter registers hold raw untagged `i64` values, so `fixr` MUST be `nil` (never strip user `test r, 7`).
@@ -1162,9 +1114,7 @@
          (cr (xa-be-x64-compile-fn-ra-sv-td-nhr lfn fm (map) (xa-cmod-new) nil t ra-tgt (map) td nil nil)))
     (if (xa-air-err-p cr)
       nil
-      (let* ((pl (cdr cr))
-             (ir (nth 0 pl))
-             (cm-out (nth 1 pl)))
+      (let* ((pl (cdr cr)) (ir (nth 0 pl)) (cm-out (nth 1 pl)))
         (if (not (null (xa-cmod-xcmdata cm-out)))
           nil
           (xa-be-x64-leaf-clone-ir-opts ir flbl (cat ".Lleaf_" c-sym) (cat ".Llf_" (cat c-sym "_"))
@@ -1179,8 +1129,7 @@
 (def xa-be-a64-leaf-ra-tgt ()
   (xa-air-ra-mk-target
     "aarch64" nil nil
-    (list "x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7"
-          "x8" "x9" "x10" "x11" "x12" "x13" "x14" "x15")
+    (list "x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7" "x8" "x9" "x10" "x11" "x12" "x13" "x14" "x15")
     (list "d0" "d1" "d2" "d3" "d4" "d5" "d6" "d7"
           "d16" "d17" "d18" "d19" "d20" "d21" "d22"
           "d23" "d24" "d25" "d26" "d27" "d28" "d29")
@@ -1198,10 +1147,7 @@
          (cr (xa-be-a64-compile-fn-with-tgt-sv-nhr lfn fm (map) (xa-cmod-new) nil t (xa-be-a64-leaf-ra-tgt) (map) nil)))
     (if (xa-air-err-p cr)
       nil
-      (let* ((pl (cdr cr))
-             (ir (nth 0 pl))
-             (cm-out (nth 1 pl))
-             (rc (xa-be-leaf-count-regs ps 0 0)))
+      (let* ((pl (cdr cr)) (ir (nth 0 pl)) (cm-out (nth 1 pl)) (rc (xa-be-leaf-count-regs ps 0 0)))
         (if (not (null (xa-cmod-xcmdata cm-out)))
           nil
           (xa-be-a64-leaf-clone-fp ir flbl c-sym (if untag-p nil (xa-be-a64-leaf-fix-regs ps 0 nil)) (car rc) (cdr rc) rt))))))
@@ -1231,8 +1177,7 @@
 ;; Divide tagged multiple-of-8 integer constant `k` by 8 if `k` is a multiple of 8 and `k/8` fits in signed 60 bits.
 (def- xa-be-leaf-ut-div8 (k)
   (if (and (numberp k) (not (f64p k)) (= (mod k 8) 0))
-    (let ((q (/ k 8)))
-      (if (and (>= q -1152921504606846976) (<= q 1152921504606846975)) q nil))
+    (let ((q (/ k 8))) (if (and (>= q -1152921504606846976) (<= q 1152921504606846975)) q nil))
     nil))
 
 ;; Peel linear single-pred entry fixnum guards from `bid`; returns `(list body-bid rev-alias-pairs)`.
@@ -1251,9 +1196,7 @@
 
 ;; Collect target block IDs from terminator `tm` onto `wl`.
 (def- xa-be-leaf-ut-term-succs (tm blkidx wl)
-  (if (null tm)
-    wl
-    (xa-be-leaf-ut-ops-succs (xa-air-term-args tm) blkidx wl)))
+  (if (null tm) wl (xa-be-leaf-ut-ops-succs (xa-air-term-args tm) blkidx wl)))
 
 (def- xa-be-leaf-ut-ops-succs (ops blkidx wl)
   (if (null ops)
@@ -1351,8 +1294,7 @@
   (let ((ci (get fdef cn)))
     (if (null ci)
       nil
-      (let* ((op (str (xa-air-inst-op ci)))
-             (as (xa-air-inst-args ci)))
+      (let* ((op (str (xa-air-inst-op ci))) (as (xa-air-inst-args ci)))
         (if (not (and (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)))
           nil
           (let ((q (xa-be-leaf-ut-div8 (xa-air-v-op-arg1 (nth 1 as))))
@@ -1403,21 +1345,16 @@
   (if (null ord)
     t
     (let ((v (car ord)))
-      (if (equal (get uc v) (get iuc v))
-        (xa-be-leaf-ut-dag-closed-p (cdr ord) uc iuc)
-        nil))))
+      (if (equal (get uc v) (get iuc v)) (xa-be-leaf-ut-dag-closed-p (cdr ord) uc iuc) nil))))
 
 ;; Evaluate exact intervals `[lo, hi]` across `insts[i..n-1]` for DAG nodes in `seen` (order matches SSA def order!).
 (def- xa-be-leaf-ut-iv-op (o rx xlo xhi ivm fdef p-al)
   (let ((tg (xa-air-v-op-tag o)))
     (cond
-      ((eq tg 'imm-i)
-       (let ((q (xa-be-leaf-ut-div8 (xa-air-v-op-arg1 o)))) (if (null q) nil (cons q q))))
+      ((eq tg 'imm-i) (let ((q (xa-be-leaf-ut-div8 (xa-air-v-op-arg1 o)))) (if (null q) nil (cons q q))))
       ((eq tg 'var)
        (let ((vn (xa-air-v-op-arg1 o)))
-         (if (equal (xa-be-leaf-ut-root vn fdef p-al 12) rx)
-           (cons xlo xhi)
-           (get ivm vn))))
+         (if (equal (xa-be-leaf-ut-root vn fdef p-al 12) rx) (cons xlo xhi) (get ivm vn))))
       (t nil))))
 
 ;; Absolute value of integer `x` for Stage-0 interval product bounds.
@@ -1464,8 +1401,7 @@
                      (mx1 (if (> p1 p2) p1 p2)) (mx2 (if (> p3 p4) p3 p4)))
                 (cons (if (< mn1 mn2) mn1 mn2) (if (> mx1 mx2) mx1 mx2))))))))))
 
-(def- xa-be-leaf-ut-iv-ok (lo hi)
-  (and (>= lo -1000000000000000) (<= hi 1000000000000000)))
+(def- xa-be-leaf-ut-iv-ok (lo hi) (and (>= lo -1000000000000000) (<= hi 1000000000000000)))
 
 (def- xa-be-leaf-ut-dag-eval (insts i n seen rx xlo xhi fdef p-al ivm)
   (if (fx>= i n)
@@ -1502,8 +1438,7 @@
                             (sh (xa-air-v-op-arg1 (nth 1 as))))
                         (if (or (null a) (< sh 1) (> sh 16))
                           nil
-                          (let ((d (fxshl 1 sh)))
-                            (cons (- (/ (car a) d) 1) (+ (/ (cdr a) d) 1))))))
+                          (let ((d (fxshl 1 sh))) (cons (- (/ (car a) d) 1) (+ (/ (cdr a) d) 1))))))
                      ((and (equal op "l.and") (equal (nth 1 as) (list 'imm-i -8)))
                       (let* ((sv (xa-air-v-op-arg1 (nth 0 as))) (si (get fdef sv)))
                         (if (and (not (null si)) (equal (str (xa-air-inst-op si)) "l.sar"))
@@ -1943,10 +1878,7 @@
 
 ;; True when every root name in `rks` belongs to entry parameter map `pm` (rejects non-param `select`/`fxxor`/imm leaves).
 (def xa-be-leaf-nnz-roots-in-pm-p (rks pm)
-  (cond
-    ((null rks) t)
-    ((has pm (car rks)) (xa-be-leaf-nnz-roots-in-pm-p (cdr rks) pm))
-    (t nil)))
+  (cond ((null rks) t) ((has pm (car rks)) (xa-be-leaf-nnz-roots-in-pm-p (cdr rks) pm)) (t nil)))
 
 ;; Find a conjunction `b1` var `cn` in `ks` of shape `(l.ge or_tree (i 0))` whose `l.or` leaves are EXACTLY the entry params `fps`.
 (def- xa-be-leaf-nnz-find-ge0 (ks fps pm bdef)
@@ -2023,8 +1955,7 @@
            (dn (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
            (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)) (src (xa-air-inst-src ins)))
       (cond
-        ((and (not (null dn)) (has trues dn))
-         (xa-be-leaf-nnz-rw-insts insts (fx+ i 1) n trues sub-m acc))
+        ((and (not (null dn)) (has trues dn)) (xa-be-leaf-nnz-rw-insts insts (fx+ i 1) n trues sub-m acc))
         ((and (not (null dn)) (not (null sub-m)) (equal dn (nth 1 sub-m)))
          (xa-be-leaf-nnz-rw-insts insts (fx+ i 1) n trues sub-m
            (cons (xa-air-mki2 ds "l.add" (list 'var (nth 4 sub-m)) (list 'var (nth 5 sub-m)) nil src nil) acc)))

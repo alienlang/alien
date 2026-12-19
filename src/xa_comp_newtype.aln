@@ -18,14 +18,11 @@
 ;;; ---------------------------------------------------------------------------
 
 ;; Raises a newtype declaration diagnostic with the exact `Macro expansion error:` prefix the old macro produced.
-(def- xa-nt-err (msg)
-  (error (cat "Macro expansion error: newtype: " msg)))
+(def- xa-nt-err (msg) (error (cat "Macro expansion error: newtype: " msg)))
 
 ;; Lowercased name of a form's head symbol, or nil when the form is not a symbol-headed list.
 (def- xa-nt-head-name (f)
-  (if (and (pairp f) (symbolp (car f)) (not (null (car f))))
-    (string-downcase (str (car f)))
-    nil))
+  (if (and (pairp f) (symbolp (car f)) (not (null (car f)))) (string-downcase (str (car f))) nil))
 
 ;; True when `hn` spells the newtype declaration head in a scope whose `macros` aliases are `als`.
 (def- xa-nt-head-p (hn als)
@@ -75,9 +72,7 @@
 ;; A declaration nested anywhere else raises message 9.
 (def xa-nt-desugar-forms (forms)
   (let ((_n (xa-nt-chk-nested (xa-nt-nested-roots forms nil) nil)))
-    (if (null (xa-nt-any-p forms))
-      forms
-      (xa-nt-ds-list forms (xa-nt-import-aliases forms nil) nil))))
+    (if (null (xa-nt-any-p forms)) forms (xa-nt-ds-list forms (xa-nt-import-aliases forms nil) nil))))
 
 ;; Sub-forms of the declaration positions (top level and module bodies) that may not hold a newtype declaration.
 (def- xa-nt-nested-roots (forms acc)
@@ -100,8 +95,7 @@
 ;; (`case`, `quote`, `module`, `newtype`, `quasiquote` or `<alias>/newtype`), else nil, so most forms skip the downcase.
 (def- xa-nt-head-cand (f)
   (if (and (pairp f) (symbolp (car f)) (not (null (car f))))
-    (let* ((s (str (car f)))
-           (n (len s)))
+    (let* ((s (str (car f))) (n (len s)))
       (if (or (and (>= n 4) (<= n 7)) (equal n 10) (and (> n 8) (equal (at s (- n 8)) 47)))
         (string-downcase s)
         nil))
@@ -114,9 +108,7 @@
     ((not (pairp cur)) (if (null stk) t (xa-nt-chk-nested (car stk) (cdr stk))))
     ((not (pairp (car cur))) (xa-nt-chk-nested (cdr cur) stk))
     (t
-     (let* ((e (car cur))
-            (hn (xa-nt-head-cand e))
-            (stk2 (if (null (cdr cur)) stk (cons (cdr cur) stk))))
+     (let* ((e (car cur)) (hn (xa-nt-head-cand e)) (stk2 (if (null (cdr cur)) stk (cons (cdr cur) stk))))
        (cond
          ((xa-str-in hn "quote" "quasiquote") (xa-nt-chk-nested (cdr cur) stk))
          ((and (equal hn "case") (pairp (cdr e)) (xa-asm-proper-list-p e))
@@ -149,8 +141,7 @@
 (def- xa-nt-valid-sym-p (s)
   (if (or (null (symbolp s)) (null s) (eq s t))
     nil
-    (let* ((low (string-downcase (str s)))
-           (n (len low)))
+    (let* ((low (string-downcase (str s))) (n (len low)))
       (cond
         ((equal n 0) nil)
         ((xa-str-in low "nil" "t" "&rest" "quote" "quasiquote" "unquote" "unquote-splicing") nil)
@@ -162,8 +153,7 @@
         (t t)))))
 
 ;; Old macro `valid-binder-p`: a valid symbol with no module qualifier.
-(def- xa-nt-valid-binder-p (s)
-  (and (xa-nt-valid-sym-p s) (< (string-find (str s) "/" 0) 0)))
+(def- xa-nt-valid-binder-p (s) (and (xa-nt-valid-sym-p s) (< (string-find (str s) "/" 0) 0)))
 
 ;; Old macro `valid-type-ident-p`: a binder that is a bar-quoted name or not a builtin type or form name.
 (def- xa-nt-valid-type-ident-p (s)
@@ -188,8 +178,7 @@
 ;; Old macro `valid-type-sym-p`: base symbols including qualified types and `!`-prefixed linear types, never `_`.
 (def- xa-nt-valid-type-sym-p (s)
   (and (symbolp s) (not (null s))
-    (let* ((low (string-downcase (str s)))
-           (n (len low)))
+    (let* ((low (string-downcase (str s))) (n (len low)))
       (and (> n 0) (not (equal low "_"))
         (not (equal (at low 0) 47)) (not (equal (at low (- n 1)) 47))
         (if (equal (at low 0) 33)
@@ -300,8 +289,7 @@
 ;; the desugared `newtype` it came from (writing it by hand declares the same newtype).
 (def xa-nt-decl-args (hn args)
   (if (and (xa-str-in hn "struct" "defstruct") (xa-nt-carrier-p (cons 'struct args)))
-    (let ((sp (nth 1 args)))
-      (list (car args) (cons (car sp) (cons (nth 1 (nth 1 sp)) (cdr (cdr sp))))))
+    (let ((sp (nth 1 args))) (list (car args) (cons (car sp) (cons (nth 1 (nth 1 sp)) (cdr (cdr sp))))))
     args))
 
 ;; A unit's `(forms . privmap)` for the XAO compile paths (`.xme` privacy restored first), newtypes desugared.
@@ -322,8 +310,7 @@
   (and (pairp t0) (symbolp (car t0)) (equal (str (car t0)) "__xa_ntbase") (pairp (cdr t0)) (null (cdr (cdr t0)))))
 
 ;; A field type with the carrier marker removed (`(__xa_ntbase B)` -> `B`).
-(def xa-nt-strip-marker (t0)
-  (if (xa-nt-marker-p t0) (nth 1 t0) t0))
+(def xa-nt-strip-marker (t0) (if (xa-nt-marker-p t0) (nth 1 t0) t0))
 
 ;; The single field spec of a carrier struct form, or nil when the form is not a newtype carrier.
 (def- xa-nt-carrier-spec (f)
@@ -334,8 +321,7 @@
     nil))
 
 ;; True when a top-level form is a newtype carrier struct.
-(def xa-nt-carrier-p (f)
-  (not (null (xa-nt-carrier-spec f))))
+(def xa-nt-carrier-p (f) (not (null (xa-nt-carrier-spec f))))
 
 ;; Validates a carrier's base and field name like the declaration it stands for (its header may be
 ;; module-qualified by now); returns it.
@@ -427,10 +413,7 @@
 ;; Representation class of an erased raw base: `"f"` for `f64`, `"i"` for `i64`, else `"o"`.
 (def- xa-nt-code-rk (raw)
   (let ((s (if (and (symbolp raw) (not (null raw))) (string-downcase (str raw)) "")))
-    (cond
-      ((xa-str-in s "f64" "float") "f")
-      ((xa-str-in s "i64" "fixnum") "i")
-      (t "o"))))
+    (cond ((xa-str-in s "f64" "float") "f") ((xa-str-in s "i64" "fixnum") "i") (t "o"))))
 
 ;; True when an erased raw base is an FBIP unique form (`!vec`, `(!vec i64)`), making the newtype affine.
 (def- xa-nt-affine-raw-p (raw)
@@ -461,8 +444,7 @@
   (let ((names (xa-nt-names forms nil)))
     (if (null names)
       tbl
-      (let ((t1 (xa-sb-put " ?nt" t (xa-nt-collect-metas forms tbl))))
-        (xa-nt-seed-reps names t1)))))
+      (let ((t1 (xa-sb-put " ?nt" t (xa-nt-collect-metas forms tbl)))) (xa-nt-seed-reps names t1)))))
 
 ;; Header, newtype and body collection in one call, the shared entry of the macro and interface front ends.
 (def xa-nt-collect-all (forms stbl alltp)
@@ -470,8 +452,7 @@
 
 ;; Struct and ADT body collection over forms whose `!N` / `&N` / affine field types are rewritten first, so a field
 ;; type naming an affine newtype normalizes like its wrapper (and `!UserId` raises message 14).
-(def xa-nt-collect-bodies (forms tbl)
-  (xa-mac-collect-bodies (xa-nt-rw-forms forms tbl) tbl))
+(def xa-nt-collect-bodies (forms tbl) (xa-mac-collect-bodies (xa-nt-rw-forms forms tbl) tbl))
 
 ;; Unwraps a module-flattened `(__xa_mod_top owner form)` to its form.
 (def- xa-nt-unwrap-top (f)
@@ -561,8 +542,7 @@
 (def- xa-nt-chk-helper-redefs (forms st pend own hm defs instd)
   (if (null (pairp forms))
     (if (null hm) t (xa-nt-chk-helper-hits (reverse defs) hm))
-    (let* ((f (xa-nt-unwrap-top (car forms)))
-           (dn (if instd nil (xa-nt-defun-name f))))
+    (let* ((f (xa-nt-unwrap-top (car forms))) (dn (if instd nil (xa-nt-defun-name f))))
       (cond
         ((and (pairp f) (equal (car f) '__xa_std_begin)) (xa-nt-chk-helper-redefs (cdr forms) st nil nil hm defs t))
         ((and (pairp f) (equal (car f) '__xa_std_end)) (xa-nt-chk-helper-redefs (cdr forms) st nil nil hm defs nil))
@@ -589,13 +569,11 @@
 
 ;; Number of generated helper defuns following a newtype record (three for an affine newtype, which has no `-p`).
 (def xa-nt-genfn-count (f mod)
-  (let* ((tt (xa-cmod-typtbl mod))
-         (rep (xa-nt-rep (nth 1 f) (if (null tt) nil (car (cdr tt))))))
+  (let* ((tt (xa-cmod-typtbl mod)) (rep (xa-nt-rep (nth 1 f) (if (null tt) nil (car (cdr tt))))))
     (if (and (pairp rep) (nth 2 rep)) 3 4)))
 
 ;; ` ?ntrep:<n>` record of a newtype name, or nil.
-(def xa-nt-rep (n tbl)
-  (if (or (null tbl) (null (stringp n))) nil (xa-sb-get-val (cat " ?ntrep:" n) tbl)))
+(def xa-nt-rep (n tbl) (if (or (null tbl) (null (stringp n))) nil (xa-sb-get-val (cat " ?ntrep:" n) tbl)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Section 3: generated helpers
@@ -608,11 +586,8 @@
   (let ((ig (if (null tbl) nil (xa-inline-type-guard-base v code tbl))))
     (if ig
       ig
-      (let* ((nm (sub code 7 (len code)))
-             (nom (if (null tbl) nil (xa-mpat-tt-nominal nm v tbl 0))))
-        (if nom
-          (car nom)
-          (list (sym (cat nm "-p")) v))))))
+      (let* ((nm (sub code 7 (len code))) (nom (if (null tbl) nil (xa-mpat-tt-nominal nm v tbl 0))))
+        (if nom (car nom) (list (sym (cat nm "-p")) v))))))
 
 ;; Representation test of the erased base on variable `v`: the AIR entry guard for primitives, a shadow-proof
 ;; inline header test for a struct or ADT base, `t` when the base erases to `any`.
@@ -630,16 +605,14 @@
 ;; Raw struct slot read `(refop __xa_sv idx)`, wrapped back into the nominal type when field spec `sp` of a raw
 ;; struct names a newtype, so accessors, updaters and `match` projections agree with the nominal field type.
 (def xa-nt-raw-read (refop idx sp stbl)
-  (let ((rd (list refop '__xa_sv idx))
-        (ft (if (and (pairp sp) (pairp (cdr sp))) (nth 1 sp) nil)))
+  (let ((rd (list refop '__xa_sv idx)) (ft (if (and (pairp sp) (pairp (cdr sp))) (nth 1 sp) nil)))
     (if (and (symbolp refop) (xa-str-in (str refop) "__xa_raw_f64_ref" "__xa_raw_i64_ref")
           (not (null ft)) (not (null (xa-nt-step-name ft stbl))))
       (list '__xa_ntwrap (list 'quote ft) rd)
       rd)))
 
 ;; Generic header parameters as `(Name a ...)` symbols for helper headers, or nil for a plain header.
-(def- xa-nt-tpsyms (hdr)
-  (if (pairp hdr) (cdr hdr) nil))
+(def- xa-nt-tpsyms (hdr) (if (pairp hdr) (cdr hdr) nil))
 
 ;; Constructor `make-<n>`: wraps its (possibly refined) parameter into the nominal type with a cast.
 (def- xa-nt-mk-fn (nstr hdr sp)
@@ -693,8 +666,7 @@
 
 ;; Nominal code `"nt:<n>:<rk>"` of a declared newtype name, or nil when `s` names none in `tbl`.
 (def- xa-nt-code (s tbl)
-  (let ((rep (xa-nt-rep s tbl)))
-    (if (null rep) nil (xa-cat4 "nt:" s ":" (nth 1 rep)))))
+  (let ((rep (xa-nt-rep s tbl))) (if (null rep) nil (xa-cat4 "nt:" s ":" (nth 1 rep)))))
 
 ;; Nominal code of a raw type head (symbol or application), or nil.
 (def xa-nt-code-of-raw (typ tbl)
@@ -712,26 +684,20 @@
     (xa-nt-code-of-raw typ tbl)))
 
 ;; True for a nominal newtype code string.
-(def xa-nt-code-p (c)
-  (and (stringp c) (> (len c) 5) (string-eq-at c 0 "nt:")))
+(def xa-nt-code-p (c) (and (stringp c) (> (len c) 5) (string-eq-at c 0 "nt:")))
 
 ;; Newtype name inside a nominal code.
-(def xa-nt-code-name (c)
-  (let ((e (- (len c) 2)))
-    (sub c 3 e)))
+(def xa-nt-code-name (c) (let ((e (- (len c) 2))) (sub c 3 e)))
 
 ;; Representation class letter of a nominal code.
-(def xa-nt-code-cls (c)
-  (sub c (- (len c) 1) (len c)))
+(def xa-nt-code-cls (c) (sub c (- (len c) 1) (len c)))
 
 ;; True for the two internal casts.
-(def xa-nt-cast-head-p (hn)
-  (or (equal hn "__xa_ntwrap") (equal hn "__xa_ntunwrap")))
+(def xa-nt-cast-head-p (hn) (or (equal hn "__xa_ntwrap") (equal hn "__xa_ntunwrap")))
 
 ;; Raw type quoted in a cast's first argument.
 (def- xa-nt-cast-type (args)
-  (let ((a (car args)))
-    (if (and (pairp a) (symbolp (car a)) (equal (str (car a)) "quote")) (nth 1 a) a)))
+  (let ((a (car args))) (if (and (pairp a) (symbolp (car a)) (equal (str (car a)) "quote")) (nth 1 a) a)))
 
 ;; Nominal (or base) code a cast evaluates to, normalized through stypes `st` in the scope of the enclosing generated
 ;; helper `fn`: its own header parameters erase to `any` even where a declared nullary type shares one's name.
@@ -803,14 +769,12 @@
       (error (xa-cat3 (xa-cat5 "Type error: " n "-p cannot distinguish " n " from ") (xa-typ-name (xa-nt-disp bad)) "; newtypes are erased to their base representation, so test a tagged data type instead")))))
 
 ;; Displayable code: a nominal code prints as its newtype name.
-(def- xa-nt-disp (c)
-  (if (xa-nt-code-p c) (xa-nt-code-name c) c))
+(def- xa-nt-disp (c) (if (xa-nt-code-p c) (xa-nt-code-name c) c))
 
 ;; Newtype name when `hn` is a `<n>-p` predicate of a non-affine newtype in `st`, else nil.
 (def- xa-nt-pred-name (hn st)
   (if (and (stringp hn) (> (len hn) 2) (string-eq-at hn (- (len hn) 2) "-p") (xa-sb-has-p " ?nt" st))
-    (let* ((n (sub hn 0 (- (len hn) 2)))
-           (rep (xa-nt-rep n st)))
+    (let* ((n (sub hn 0 (- (len hn) 2))) (rep (xa-nt-rep n st)))
       (if (and (pairp rep) (null (nth 2 rep))) n nil))
     nil))
 
@@ -852,10 +816,7 @@
 
 ;; True when the member lists share a member.
 (def- xa-nt-common-p (m1 m2)
-  (cond
-    ((null m1) nil)
-    ((xa-nt-member-in-p (car m1) m2) t)
-    (t (xa-nt-common-p (cdr m1) m2))))
+  (cond ((null m1) nil) ((xa-nt-member-in-p (car m1) m2) t) (t (xa-nt-common-p (cdr m1) m2))))
 
 ;; Display name of a mono code for messages 13 and 19: nominal codes print as their newtype name.
 (def- xa-nt-code-disp (c)
@@ -885,8 +846,7 @@
 ;; Message 13 for an equality builtin between two fully known static types with a newtype among them and no
 ;; member in common (two different identities, `(or UserId str)` against `OrderId`, a newtype against its base).
 (def- xa-nt-chk-eq-call (op t1 t2)
-  (let ((m1 (xa-nt-members t1))
-        (m2 (xa-nt-members t2)))
+  (let ((m1 (xa-nt-members t1)) (m2 (xa-nt-members t2)))
     (if (and (or (xa-nt-list-has-nt-p m1) (xa-nt-list-has-nt-p m2))
           (xa-nt-all-known-p m1) (xa-nt-all-known-p m2) (null (xa-nt-common-p m1 m2)))
       (xa-nt-eq-err op (xa-nt-code-disp t1) (xa-nt-code-disp t2))
@@ -959,14 +919,12 @@
 (def- xa-nt-chk-coll-call (op targ st)
   (let ((n (xa-nt-ident targ)))
     (if (and (not (null n)) (equal n targ))
-      (let* ((nm (xa-nt-code-name n))
-             (m (xa-sb-get-val (cat " ?ntmeta:" nm) st)))
+      (let* ((nm (xa-nt-code-name n)) (m (xa-sb-get-val (cat " ?ntmeta:" nm) st)))
         (error (xa-cat5 (xa-cat5 "Type error: " op " cannot take newtype " nm "; unwrap it with ") nm "-" (if (pairp m) (nth 4 m) "val") " first")))
       t)))
 
 ;; True for the equality builtins message 13 covers.
-(def- xa-nt-eq-op-p (hn)
-  (xa-str-in hn "equal" "eq" "=" "/=" "__xa_b_equal" "__xa_b_eq" "__xa_b_num_eq"))
+(def- xa-nt-eq-op-p (hn) (xa-str-in hn "equal" "eq" "=" "/=" "__xa_b_equal" "__xa_b_eq" "__xa_b_num_eq"))
 
 ;; True when newtype `n` is refined in `st`: its own record or a newtype it is declared over carries a predicate.
 (def- xa-nt-refined-name-p (n st seen)
@@ -999,11 +957,7 @@
     (t (let* ((tv (xa-sb-get-val " ?tvar" st))
               (vs (if (null tv) nil (xa-sb-get-val name tv)))
               (v (xa-nth-safe idx vs)))
-         (cond
-           ((eq v 'cov) 'cov)
-           ((eq v 'contra) 'contra)
-           ((eq v 'none) 'none)
-           (t 'inv))))))
+         (cond ((eq v 'cov) 'cov) ((eq v 'contra) 'contra) ((eq v 'none) 'none) (t 'inv))))))
 
 ;; Pushes the arguments `args` of a `("g"/"m" name args)` term onto a polarity worklist of `(term . positive-p)` items
 ;; read in polarity `pos`, by each position's variance: an invariant one both ways, a contravariant one flipped, a
@@ -1011,8 +965,7 @@
 (def- xa-nt-gref-push-g (name args idx pos st rem)
   (if (null (pairp args))
     rem
-    (let ((v (xa-nt-gref-var name idx st))
-          (a (car args)))
+    (let ((v (xa-nt-gref-var name idx st)) (a (car args)))
       (xa-nt-gref-push-g name (cdr args) (+ idx 1) pos st
         (cond
           ((eq v 'cov) (cons (cons a pos) rem))
@@ -1032,9 +985,7 @@
 (def- xa-nt-gref-pol (stk subst st n)
   (if (or (null stk) (> n (xa-gtyp-size-lim)))
     nil
-    (let* ((d (xa-gtyp-deref (car (car stk)) subst))
-           (pos (cdr (car stk)))
-           (rem (cdr stk)))
+    (let* ((d (xa-gtyp-deref (car (car stk)) subst)) (pos (cdr (car stk))) (rem (cdr stk)))
       (cond
         ((and pos (xa-nt-code-p d) (xa-nt-refined-name-p (xa-nt-code-name d) st nil)) (xa-nt-code-name d))
         ((null (pairp d)) (xa-nt-gref-pol rem subst st (+ n 1)))
@@ -1052,13 +1003,11 @@
 
 ;; Refined newtype read at a positive position of term `t0` (an unknown value flowing into `t0` would be read there as a
 ;; refined one), or nil.
-(def- xa-nt-gref-pos (t0 subst st)
-  (xa-nt-gref-pol (list (cons t0 t)) subst st 0))
+(def- xa-nt-gref-pos (t0 subst st) (xa-nt-gref-pol (list (cons t0 t)) subst st 0))
 
 ;; Refined newtype a function held inside term `t0` expects as an argument (once `t0` is widened to `any`, a bare
 ;; container or a bare `fn`, any value could be passed there), or nil.
-(def- xa-nt-gref-neg (t0 subst st)
-  (xa-nt-gref-pol (list (cons t0 nil)) subst st 0))
+(def- xa-nt-gref-neg (t0 subst st) (xa-nt-gref-pol (list (cons t0 nil)) subst st 0))
 
 ;; True for a bare container or `fn` name, a type that stands for every instance of its shape (its positions unknown).
 (def- xa-nt-gref-bare-name-p (d)
@@ -1100,9 +1049,7 @@
     (let* ((da (xa-gtyp-deref (car (car stk)) subst))
            (dk (xa-gtyp-deref (cdr (car stk)) subst))
            (hit (xa-nt-gref-leaf da dk subst st)))
-      (if (null hit)
-        (xa-nt-gref-hole (xa-nt-gref-step da dk subst st (cdr stk)) subst st (+ n 1))
-        hit))))
+      (if (null hit) (xa-nt-gref-hole (xa-nt-gref-step da dk subst st (cdr stk)) subst st (+ n 1)) hit))))
 
 ;; Worklist step of `xa-nt-gref-hole` for known terms `da` (actual) and `dk` (expected): pushes the `(actual . expected)`
 ;; pairs of the positions they share in the direction values flow. A function parameter and a contravariant generic
@@ -1201,8 +1148,7 @@
 ;; Message 18 in the generic checker: an actual term `ta` flowing into expected term `tk` lets a value of static type
 ;; `any` reach a refined newtype (`xa-nt-gref-hole`: directly, at a position the terms share, or through the parameter
 ;; of a function widened to `any`, a bare `fn` or an `any` parameter); returns t when admissible.
-(def xa-nt-gchk-refined (ta tk state dyn)
-  (xa-nt-gchk-refined-in ta tk (vec-ref state 3) (car dyn)))
+(def xa-nt-gchk-refined (ta tk state dyn) (xa-nt-gchk-refined-in ta tk (vec-ref state 3) (car dyn)))
 
 ;; `xa-nt-gchk-refined` over symbol table `st` and substitution `subst` (the typed-match analysis holds no state).
 (def xa-nt-gchk-refined-in (ta tk st subst)
@@ -1332,8 +1278,7 @@
   (let ((d (xa-gtyp-deref t0 (car dyn))))
     (if (and (xa-gtyp-tag-p d "g") (stringp (nth 1 d)) (pairp (cdr (cdr d))) (pairp (nth 2 d))
           (not (null (xa-nt-rep (nth 1 d) st))))
-      (let ((f (xa-gtyp-fmt-eval d (car dyn) nil))
-            (c (xa-nt-code (nth 1 d) st)))
+      (let ((f (xa-gtyp-fmt-eval d (car dyn) nil)) (c (xa-nt-code (nth 1 d) st)))
         (if (or (>= (string-find f "?" 0) 0) (>= (string-find f "any" 0) 0)) c
           (xa-cat3 "nt:" (xa-nt-strip-struct-pfx f "") (sub c (- (len c) 2) (len c)))))
       (xa-nt-gcode t0 dyn st))))
@@ -1346,8 +1291,7 @@
 ;; Generic term of a cast's quoted raw type, in the scope of the enclosing generated helper: its own header
 ;; parameters read as their rigid skolems even where a declared nullary type shares one's name.
 (def xa-nt-gcast-term (args state)
-  (let* ((st0 (vec-ref state 3))
-         (tps (xa-nt-fn-plain-tps (vec-ref state 0) st0)))
+  (let* ((st0 (vec-ref state 3)) (tps (xa-nt-fn-plain-tps (vec-ref state 0) st0)))
     (xa-gtyp-raw-eval (xa-nt-cast-type args) (if (null tps) nil (xa-gtyp-skolem-tmap tps nil)) st0 nil)))
 
 ;;; ---------------------------------------------------------------------------
@@ -1366,15 +1310,13 @@
 
 ;; The `&` spelling of an FBIP `!` base (`(!vec i64)` -> `(&vec i64)`, `!strbuf` -> `&strbuf`).
 (def- xa-nt-amp-of (b)
-  (let* ((h (if (pairp b) (car b) b))
-         (a (sym (cat "&" (sub (str h) 1 (len (str h)))))))
+  (let* ((h (if (pairp b) (car b) b)) (a (sym (cat "&" (sub (str h) 1 (len (str h)))))))
     (if (pairp b) (cons a (cdr b)) a)))
 
 ;; Rewrites one newtype reference `raw` (symbol or application of newtype `n`) under prefix `pfx`
 ;; (`""`, `"!"` or `"&"`), raising messages 14 and 15 for a newtype whose base has no unique form.
 (def- xa-nt-rw-ref (n raw pfx stbl)
-  (let* ((rep (xa-nt-rep n stbl))
-         (aff (and (pairp rep) (nth 2 rep))))
+  (let* ((rep (xa-nt-rep n stbl)) (aff (and (pairp rep) (nth 2 rep))))
     (cond
       ((and (equal pfx "!") (null aff))
        (error (xa-cat3 (xa-cat5 "Type error: !" n " is not a unique type: newtype " n " erases to ") (format-sexp (car rep)) ", which has no unique form")))
@@ -1455,8 +1397,7 @@
     ((null bs) (reverse acc))
     ((null (pairp bs)) (xa-rev-prepend acc bs))
     ((xa-nt-typed-bind-p (car bs))
-     (let* ((b (car bs))
-            (lhs (car b)))
+     (let* ((b (car bs)) (lhs (car b)))
        (xa-nt-rw-binds (cdr bs) stbl
          (cons (cons (cons (car lhs) (cons (xa-nt-rw-type (nth 1 lhs) stbl) (xa-nt-rw-list (cdr (cdr lhs)) stbl nil)))
                  (xa-nt-rw-list (cdr b) stbl nil))
@@ -1558,9 +1499,7 @@
 (def- xa-nt-affine-acc-name (hn ns st)
   (cond
     ((null ns) nil)
-    ((let* ((n (car ns))
-            (m (xa-sb-get-val (cat " ?ntmeta:" n) st))
-            (rep (xa-nt-rep n st)))
+    ((let* ((n (car ns)) (m (xa-sb-get-val (cat " ?ntmeta:" n) st)) (rep (xa-nt-rep n st)))
        (and (pairp rep) (pairp m) (equal hn (xa-cat3 n "-" (nth 4 m)))
          (or (nth 2 rep) (not (null (xa-nt-amp-base (car rep)))))))
      (car ns))
@@ -1570,8 +1509,7 @@
 ;; its head is not lexically shadowed in `vars`.
 (def- xa-nt-proj-step-p (a st vars)
   (and (pairp a) (symbolp (car a)) (not (null (car a))) (pairp (cdr a)) (null (cdr (cdr a)))
-    (let* ((s (str (car a)))
-           (low (string-downcase s)))
+    (let* ((s (str (car a))) (low (string-downcase s)))
       (and (null (xa-sb-has-p s vars))
         (null (xa-sb-has-p low vars))
         (not (null (xa-nt-affine-acc-name low (xa-sb-get-val " ?nt_names" st) st)))))))
@@ -1586,8 +1524,7 @@
 
 ;; True when `a` is a chain of unshadowed borrowable newtype field accessors over one variable: in a borrow position
 ;; (a read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
-(def- xa-nt-proj-call-p (a st vars)
-  (not (null (xa-nt-proj-root a st vars))))
+(def- xa-nt-proj-call-p (a st vars) (not (null (xa-nt-proj-root a st vars))))
 
 ;; Read-only builtin operands with unshadowed borrow-projecting accessor calls replaced by the variable they project.
 (def xa-nt-unproj-args (args st vars acc)
@@ -1620,8 +1557,7 @@
          (q (if (or (xa-sb-has-p low tpset)
                     (xa-type-fbip-base-p rlow)
                     (equal rlow "record")
-                    (and (or (xa-str-in rlow "rest" "open" "pure")
-                             (xa-cap-name-valid-p rlow))
+                    (and (or (xa-str-in rlow "rest" "open" "pure") (xa-cap-name-valid-p rlow))
                          (null (xa-nt-mod-newtype-p rlow env))))
               nil
               (xa-mod-rw-sym (sym rest) tpset t env))))

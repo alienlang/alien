@@ -1737,11 +1737,11 @@
     ((and (pairp (car os)) (eq (car (car os)) 'blk-ref))
      (let ((b (xa-be-leaf-rw-blk ref (nth 1 (car os)))))
        (xa-be-leaf-rw-cm-eops ref cm bm (cdr os) kind
-         (cons (list 'blk-ref (nth 1 (car os)) (xa-be-leaf-rw-cm-eargs ref cm bm (nth 2 (car os)) (xa-be-leaf-rb-params b) kind nil)) acc))))
+         (xa-cl3 'blk-ref (nth 1 (car os)) (xa-be-leaf-rw-cm-eargs ref cm bm (nth 2 (car os)) (xa-be-leaf-rb-params b) kind nil) acc))))
     ((and (not (eq kind 'r5u64a)) (pairp (car os)) (eq (car (car os)) 'sw-arm) (pairp (nth 2 (car os))) (eq (car (nth 2 (car os))) 'blk-ref))
      (let* ((br (nth 2 (car os))) (b (xa-be-leaf-rw-blk ref (nth 1 br))))
        (xa-be-leaf-rw-cm-eops ref cm bm (cdr os) kind
-         (cons (list 'sw-arm (nth 1 (car os)) (list 'blk-ref (nth 1 br) (xa-be-leaf-rw-cm-eargs ref cm bm (nth 2 br) (xa-be-leaf-rb-params b) kind nil))) acc))))
+         (xa-cl3 'sw-arm (nth 1 (car os)) (list 'blk-ref (nth 1 br) (xa-be-leaf-rw-cm-eargs ref cm bm (nth 2 br) (xa-be-leaf-rb-params b) kind nil)) acc))))
     (t (xa-be-leaf-rw-cm-eops ref cm bm (cdr os) kind (cons (car os) acc)))))
 ;; Rewrite one `blk-ref` argument list `as` in lockstep with target params `ps` for `cm` carrier promotion.
 (def- xa-be-leaf-rw-cm-eargs (ref cm bm as ps kind acc)
@@ -2260,7 +2260,7 @@
     (if (null mk) 'fail
       (let ((wit (car mk)))
         (list (put edits bn (put (if bm bm (map)) dn (cdr mk)))
-              (put nzm dn (if wit wit 'none)) (cons (list 'R9 dn (if wit (car wit) 'none)) log))))))
+              (put nzm dn (if wit wit 'none)) (xa-cl3 'R9 dn (if wit (car wit) 'none) log))))))
 (def- xa-be-leaf-rw-r9-map-is (bn is bm dm acc)
   (if (null is)
     (cons (reverse acc) dm)

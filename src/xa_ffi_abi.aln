@@ -35,10 +35,7 @@
 (def- xa-ffi-c-ident-cont-p (c) (or (xa-ffi-c-ident-start-p c) (and (fx>= c 48) (fx<= c 57))))
 ;; Tail-recursively verify every character in `s` from index `i` to `n` is a valid C identifier continuation.
 (def- xa-ffi-c-ident-loop (s i n)
-  (cond
-    ((fx>= i n) t)
-    ((xa-ffi-c-ident-cont-p (at s i)) (xa-ffi-c-ident-loop s (fx+ i 1) n))
-    (t nil)))
+  (cond ((fx>= i n) t) ((xa-ffi-c-ident-cont-p (at s i)) (xa-ffi-c-ident-loop s (fx+ i 1) n)) (t nil)))
 ;; Return true when `s` is a non-empty string matching `^[A-Za-z_][A-Za-z0-9_]*$`.
 (def- xa-ffi-c-ident-p (s)
   (cond
@@ -133,9 +130,7 @@
 (def- xa-ffi-parse-c-fn-type (raw ctx)
   (if (or (null (pairp raw)) (not (fx= (xa-ffi-list-len raw) 4)))
     (error (cat "FFI error in " (cat ctx ": c-fn type requires (c-fn ((p0 ty0) ...) -> ret-ty)")))
-    (let ((raw-ps (nth 1 raw))
-          (arrow (nth 2 raw))
-          (raw-ret (nth 3 raw)))
+    (let ((raw-ps (nth 1 raw)) (arrow (nth 2 raw)) (raw-ret (nth 3 raw)))
       (cond
         ((fx< (xa-ffi-list-len raw-ps) 0)
          (error (cat "FFI error in " (cat ctx ": c-fn parameter list must be a proper list"))))
@@ -161,8 +156,7 @@
     (let ((p (car ps)))
       (if (or (null (pairp p)) (not (fx= (xa-ffi-list-len p) 2)) (null (symbolp (car p))))
         (error (cat "FFI error in " (cat ctx ": parameter must be (name type)")))
-        (let* ((pnm (str (car p)))
-               (raw-ty (nth 1 p)))
+        (let* ((pnm (str (car p))) (raw-ty (nth 1 p)))
           (cond
             ((xa-air-dual-str-mem-p pnm seen)
              (error (cat "FFI error in " (cat ctx (cat ": duplicate parameter name " pnm)))))
@@ -252,8 +246,7 @@
     (t 0)))
 ;; Validate the optional trailing `:on-error <const-int>` clause of an 8-element `export-c` form.
 (def- xa-ffi-parse-export-on-error (form ctx rty)
-  (let ((kw (nth 6 form))
-        (val (nth 7 form)))
+  (let ((kw (nth 6 form)) (val (nth 7 form)))
     (cond
       ((or (null (symbolp kw)) (not (equal (string-downcase (str kw)) ":on-error")))
        (error (cat "FFI error in " (cat ctx (cat ": unknown export-c option " (cat (str kw) " (expected :on-error <const-int>)"))))))
@@ -311,10 +304,7 @@
 (def xa-ffi-parse-callback (form)
   (if (or (null (pairp form)) (not (fx= (xa-ffi-list-len form) 5)))
     (error "FFI error: ffi-callback requires (ffi-callback alien-fn ((p0 ty0) ...) -> ret-ty)")
-    (let* ((afn-sym (nth 1 form))
-           (raw-ps (nth 2 form))
-           (arrow (nth 3 form))
-           (raw-ret (nth 4 form)))
+    (let* ((afn-sym (nth 1 form)) (raw-ps (nth 2 form)) (arrow (nth 3 form)) (raw-ret (nth 4 form)))
       (cond
         ((and (pairp afn-sym) (symbolp (car afn-sym)) (equal (string-downcase (str (car afn-sym))) "lambda"))
          (error "FFI error: ffi-callback target must be a top-level def function (lambdas/closures are not allowed)"))
@@ -434,8 +424,7 @@
 (def- xa-ffi-seed-sym-map (names sym-pfx tag tbl)
   (if (null names)
     tbl
-    (let* ((nsym (xa-ffi-norm-sym sym-pfx (car names)))
-           (hit (xa-sb-get-val nsym tbl)))
+    (let* ((nsym (xa-ffi-norm-sym sym-pfx (car names))) (hit (xa-sb-get-val nsym tbl)))
       (if (not (null hit))
         (error (cat "FFI error: linker symbol collision on " nsym))
         (xa-ffi-seed-sym-map (cdr names) sym-pfx tag (xa-sb-put nsym (cons tag (car names)) tbl))))))
@@ -480,8 +469,7 @@
 (def- xa-ffi-cli-strict-c-abi-after-dd-p (argv)
   (if (not (pairp argv))
     nil
-    (let ((a (car argv))
-          (rest (cdr argv)))
+    (let ((a (car argv)) (rest (cdr argv)))
       (cond
         ((equal a "--strict-c-abi") t)
         ((xa-ffi-cli-obj-val-flag-p a) (if (pairp rest) (xa-ffi-cli-strict-c-abi-after-dd-p (cdr rest)) nil))
@@ -560,8 +548,7 @@
             ((or (not (null (xa-sb-get-val (cat " ?gfntp:" afn) stypes)))
                  (not (null (xa-sb-get-val (cat " ?gfneff:" afn) stypes))))
              (error (cat "FFI error in export-c " (cat csym (cat ": target function " (cat afn " cannot be generic"))))))
-            ((let ((rc (xa-cmod-declared-retcnt afn mod)))
-               (and (numberp rc) (not (fx= rc 1))))
+            ((let ((rc (xa-cmod-declared-retcnt afn mod))) (and (numberp rc) (not (fx= rc 1))))
              (error (cat "FFI error in export-c " (cat csym (cat ": target function " (cat afn " cannot return multiple values"))))))
             ((not (fx= (nth 1 frec) (xa-ffi-list-len ps)))
              (error (cat "FFI error in export-c " (cat csym (cat ": arity mismatch for " (cat afn (cat " (expected " (cat (str (nth 1 frec)) (cat ", got " (cat (str (xa-ffi-list-len ps)) ")"))))))))))
@@ -644,9 +631,7 @@
     (t (xa-ffi-cb-zip-loop (cdr names) (cdr tys) (cons (cons (car names) (car tys)) acc)))))
 ;; Decode a canonical `(__xa_ffi_cb ...)` form back into the parsed `(ffi-callback afn params rty)` shape.
 (def xa-ffi-cb-decode (e)
-  (let* ((afn (nth 1 e))
-         (sig (nth 3 e))
-         (ai (string-find sig "->" 0)))
+  (let* ((afn (nth 1 e)) (sig (nth 3 e)) (ai (string-find sig "->" 0)))
     (if (or (null ai) (fx< ai 0))
       (error "FFI error: malformed internal ffi-callback signature")
       (let* ((tys (xa-ffi-split (sub sig 0 ai) 44))
@@ -657,16 +642,12 @@
           (list 'ffi-callback afn ps rty))))))
 ;; Push every element (including an improper dotted tail) of `xs` onto worklist `stk`.
 (def xa-ffi-push-any (xs stk)
-  (cond
-    ((null xs) stk)
-    ((pairp xs) (xa-ffi-push-any (cdr xs) (cons (car xs) stk)))
-    (t (cons xs stk))))
+  (cond ((null xs) stk) ((pairp xs) (xa-ffi-push-any (cdr xs) (cons (car xs) stk))) (t (cons xs stk))))
 ;; Iteratively test whether any raw `(ffi-callback ...)` form occurs outside quoted data in worklist `stk`.
 (def- xa-ffi-cb-has-p (stk)
   (if (null stk)
     nil
-    (let ((e (car stk))
-          (rem (cdr stk)))
+    (let ((e (car stk)) (rem (cdr stk)))
       (cond
         ((null (pairp e)) (xa-ffi-cb-has-p rem))
         ((or (xa-ffi-head-is-p e 'quote) (xa-ffi-head-is-p e '__xa_vec_lit)) (xa-ffi-cb-has-p rem))
@@ -679,8 +660,7 @@
     ((null (pairp e)) (cons e afns))
     ((or (xa-ffi-head-is-p e 'quote) (xa-ffi-head-is-p e '__xa_vec_lit)) (cons e afns))
     ((xa-ffi-head-is-p e 'ffi-callback)
-     (let ((cb (xa-ffi-parse-callback e)))
-       (cons (xa-ffi-cb-encode cb) (cons (nth 1 cb) afns))))
+     (let ((cb (xa-ffi-parse-callback e))) (cons (xa-ffi-cb-encode cb) (cons (nth 1 cb) afns))))
     ((and (or (xa-ffi-head-is-p e 'let) (xa-ffi-head-is-p e 'let*)) (pairp (cdr e)))
      (let* ((rb (xa-ffi-cb-rw-bnds (nth 1 e) nil afns))
             (rr (xa-ffi-cb-rw-list (cdr (cdr e)) nil (cdr rb))))
@@ -693,8 +673,7 @@
             (rc (xa-ffi-cb-rw-clauses (cdr (cdr e)) t nil (cdr rk))))
        (cons (cons (car e) (cons (car (car rk)) (car rc))) (cdr rc))))
     ((xa-ffi-head-is-p e 'cond)
-     (let ((rc (xa-ffi-cb-rw-clauses (cdr e) nil nil afns)))
-       (cons (cons (car e) (car rc)) (cdr rc))))
+     (let ((rc (xa-ffi-cb-rw-clauses (cdr e) nil nil afns))) (cons (cons (car e) (car rc)) (cdr rc))))
     (t (xa-ffi-cb-rw-list e nil afns))))
 ;; Rewrite `let`/`let*` bindings: binder names and type annotations are kept, only each binding's RHS is rewritten.
 (def- xa-ffi-cb-rw-bnds (bnds out afns)
@@ -704,8 +683,7 @@
     (t
      (let ((b (car bnds)))
        (if (and (pairp b) (pairp (cdr b)) (fx>= (xa-ffi-list-len b) 2))
-         (let* ((rb (reverse b))
-                (rr (xa-ffi-cb-rw-expr (car rb) afns)))
+         (let* ((rb (reverse b)) (rr (xa-ffi-cb-rw-expr (car rb) afns)))
            (xa-ffi-cb-rw-bnds (cdr bnds) (cons (reverse (cons (car rr) (cdr rb))) out) (cdr rr)))
          (xa-ffi-cb-rw-bnds (cdr bnds) (cons b out) afns))))))
 ;; Rewrite `case` (`keep-head` t: clause keys kept) or `cond` (every clause element is an expression) clauses.
@@ -738,8 +716,7 @@
 (def- xa-ffi-collect-cbs-loop (stk seen idx acc)
   (if (null stk)
     (cons (reverse acc) seen)
-    (let ((e (car stk))
-          (rem (cdr stk)))
+    (let ((e (car stk)) (rem (cdr stk)))
       (cond
         ((null (pairp e)) (xa-ffi-collect-cbs-loop rem seen idx acc))
         ((or (xa-ffi-head-is-p e 'quote) (xa-ffi-head-is-p e '__xa_vec_lit))
@@ -828,8 +805,7 @@
         ((or (not (null (xa-sb-get-val (cat " ?gfntp:" afn) stypes)))
              (not (null (xa-sb-get-val (cat " ?gfneff:" afn) stypes))))
          (error (cat "FFI error in ffi-callback: target function " (cat afn " cannot be generic"))))
-        ((let ((rc (xa-cmod-declared-retcnt afn mod)))
-           (and (numberp rc) (not (fx= rc 1))))
+        ((let ((rc (xa-cmod-declared-retcnt afn mod))) (and (numberp rc) (not (fx= rc 1))))
          (error (cat "FFI error in ffi-callback: target function " (cat afn " cannot return multiple values"))))
         ((not (fx= (nth 1 frec) (xa-ffi-list-len ps)))
          (error (cat "FFI error in ffi-callback: arity mismatch for " (cat afn (cat " (expected " (cat (str (nth 1 frec)) (cat ", got " (cat (str (xa-ffi-list-len ps)) ")"))))))))
@@ -872,9 +848,7 @@
 (def- xa-ffi-cb-cond-results (cls env acc)
   (if (or (null cls) (not (pairp (car cls))))
     nil
-    (let* ((cl (car cls))
-           (res (xa-ffi-last-elem cl))
-           (out (cons res acc)))
+    (let* ((cl (car cls)) (res (xa-ffi-last-elem cl)) (out (cons res acc)))
       (if (null (cdr cls))
         (if (and (eq (car cl) t) (not (has env "t"))) out nil)
         (xa-ffi-cb-cond-results (cdr cls) env out)))))
@@ -903,8 +877,7 @@
 (def- xa-ffi-check-ext-call-args (ext-name args params idx cb-env)
   (if (or (null args) (null params))
     t
-    (let ((arg (car args))
-          (fty (cdr (car params))))
+    (let ((arg (car args)) (fty (cdr (car params))))
       (if (xa-ffi-c-fn-ty-p fty)
         (let* ((exp-ps (xa-ffi-c-fn-params fty))
                (exp-rty (xa-ffi-c-fn-ret fty))
@@ -943,8 +916,7 @@
     ((null ps) env)
     ((symbolp ps) (put env (str ps) t))
     ((pairp ps)
-     (let* ((p (car ps))
-            (nm (cond ((symbolp p) p) ((and (pairp p) (symbolp (car p))) (car p)) (t nil))))
+     (let* ((p (car ps)) (nm (cond ((symbolp p) p) ((and (pairp p) (symbolp (car p))) (car p)) (t nil))))
        (xa-ffi-cb-env-unbind-params (cdr ps) (if (null nm) env (put env (str nm) t)))))
     (t env)))
 ;; Push `(expr . cb-env)` items for a list of expressions onto the call-site checker worklist.
@@ -964,16 +936,12 @@
 (def- xa-ffi-check-cb-calls-loop (stk ext-map)
   (if (null stk)
     t
-    (let* ((item (car stk))
-           (e (car item))
-           (cb-env (cdr item))
-           (rem (cdr stk)))
+    (let* ((item (car stk)) (e (car item)) (cb-env (cdr item)) (rem (cdr stk)))
       (if (null (pairp e))
         (if (and (symbolp e) (not (null e)) (has ext-map (str e)) (not (has cb-env (str e))))
           (xa-ffi-first-class-extern-err (str e) (get ext-map (str e)))
           (xa-ffi-check-cb-calls-loop rem ext-map))
-        (let ((hd (car e))
-              (args (cdr e)))
+        (let ((hd (car e)) (args (cdr e)))
           (if (or (null (symbolp hd)) (null hd))
             (xa-ffi-check-cb-calls-loop (xa-ffi-push-env-exprs e cb-env rem) ext-map)
             (let ((hn (string-downcase (str hd))))
@@ -1099,8 +1067,7 @@
 (def- xa-ffi-collect-decls-loop (forms exts exps)
   (if (null forms)
     (cons (reverse exts) (reverse exps))
-    (let ((f (car forms))
-          (rem (cdr forms)))
+    (let ((f (car forms)) (rem (cdr forms)))
       (if (and (pairp f) (symbolp (car f)))
         (let ((hn (string-downcase (str (car f)))))
           (cond
@@ -1147,8 +1114,7 @@
 (def- xa-ffi-sanitize-param-loop (s i n acc)
   (if (fx>= i n)
     acc
-    (let* ((c (at s i))
-           (ch (if (xa-ffi-c-ident-cont-p c) (sub s i (fx+ i 1)) "_")))
+    (let* ((c (at s i)) (ch (if (xa-ffi-c-ident-cont-p c) (sub s i (fx+ i 1)) "_")))
       (xa-ffi-sanitize-param-loop s (fx+ i 1) n (cat acc ch)))))
 ;; Produce a valid, non-keyword C99/C++ parameter identifier from an Alien parameter name and index.
 (def- xa-ffi-c-param-name (raw idx)
@@ -1369,8 +1335,7 @@
     ((xa-ffi-c-fn-ty-p p) p)
     ((stringp p) p)
     ((pairp p)
-     (let* ((d (cdr p))
-            (ty (if (and (pairp d) (null (cdr d)) (null (xa-ffi-c-fn-ty-p d))) (car d) d)))
+     (let* ((d (cdr p)) (ty (if (and (pairp d) (null (cdr d)) (null (xa-ffi-c-fn-ty-p d))) (car d) d)))
        (if (symbolp ty) (str ty) ty)))
     (t (str p))))
 ;; Return the natural C ABI scalar byte size for an FFI boundary type (`bool`=1, `i32`/`u32`/`f32`=4, 64-bit/ptr/`c-fn`=8).
@@ -1387,8 +1352,7 @@
 (def- xa-ffi-classify-win64-at (ps idx pos acc)
   (if (null ps)
     (reverse acc)
-    (let* ((ty (xa-ffi-param-ty-of (car ps)))
-           (sz (xa-ffi-type-size ty)))
+    (let* ((ty (xa-ffi-param-ty-of (car ps))) (sz (xa-ffi-type-size ty)))
       (if (or (equal ty "c-bytes") (equal ty "c-bytes-view") (equal ty "c-mut-bytes"))
         (let* ((p-cls (if (fx< pos 4) "gpr" "stack"))
                (p-slot (if (fx< pos 4) pos (fx+ 32 (fx* (fx- pos 4) 8))))
@@ -1567,17 +1531,14 @@
          (nrem (xa-list-len rem)))
     (cond
       ((and (or (equal op "l.load") (equal op "l.load.zext")) (fx= nrem 2))
-       (let ((b (nth 0 rem))
-             (d (xa-ffi-cstr-op-immi (nth 1 rem))))
+       (let ((b (nth 0 rem)) (d (xa-ffi-cstr-op-immi (nth 1 rem))))
          (cond
            ((and (equal op "l.load") (equal mty "i64") (equal d 6) (not (null (xa-ffi-cstr-op-var b)))) (cons 'len b))
            ((and (equal mty "i8") (numberp d) (fx>= d 14) (not (null (xa-ffi-cstr-op-var b)))) (cons 'byte b))
            ((and raw-ok-p (equal mty "i8") (equal d 0) (not (null (xa-ffi-cstr-op-var b)))) (cons 'raw-byte nil))
            (t nil))))
       ((and (or (equal op "l.loadx") (equal op "l.loadx.zext")) (fx= nrem 4))
-       (let ((b (nth 0 rem))
-             (sc (xa-ffi-cstr-op-immi (nth 2 rem)))
-             (d (xa-ffi-cstr-op-immi (nth 3 rem))))
+       (let ((b (nth 0 rem)) (sc (xa-ffi-cstr-op-immi (nth 2 rem))) (d (xa-ffi-cstr-op-immi (nth 3 rem))))
          (cond
            ((and (equal mty "i8") (equal sc 1) (numberp d) (fx>= d 14) (not (null (xa-ffi-cstr-op-var b))))
             (cons 'bytex b))
@@ -1888,8 +1849,7 @@
 ;; Build initial `(list bs-mask str-mask fix-mask)` for root export `params` (both `c-str` and `c-bytes` are borrowed).
 (def- xa-ffi-cstr-root-masks (params bacc facc)
   (if (null params)
-    (let ((bm (reverse bacc)))
-      (list bm bm (reverse facc)))
+    (let ((bm (reverse bacc))) (list bm bm (reverse facc)))
     (let ((fty (xa-be-x64-param-fty (car params))))
       (xa-ffi-cstr-root-masks (cdr params)
         (cons (or (equal fty "c-str") (equal fty "c-bytes")) bacc)
@@ -2078,13 +2038,11 @@
 ;;; ============================================================================
 
 ;; Report whether GPR `r` is a SysV callee-saved register allowed in a framed prologue save list (excluding rbp/rsp).
-(def- xa-ffi-cstr-csave-reg-p (r)
-  (and (numberp r) (xa-be-x64-leaf-in-p r '(3 12 13 14 15))))
+(def- xa-ffi-cstr-csave-reg-p (r) (and (numberp r) (xa-be-x64-leaf-in-p r '(3 12 13 14 15))))
 
 ;; Report whether GPR `r` is volatile or saved by the function's own prologue.
 (def- xa-ffi-cstr-reg-ok-p (r allowed)
-  (and (numberp r)
-       (or (xa-be-x64-leaf-reg-ok-p r) (xa-be-x64-leaf-in-p r allowed))))
+  (and (numberp r) (or (xa-be-x64-leaf-reg-ok-p r) (xa-be-x64-leaf-in-p r allowed))))
 
 ;; Parse optional counted/NHR frame prologue right after entry label & stripped stack guard.
 ;; Returns `(list framed-p saved-pairs pro-ir rest)` or `'fail`.
@@ -2113,8 +2071,7 @@
 ;; Parse optional standard Alien frame prologue from `xs`; returns `(list framed-p saved-pairs pro-ir rest)` or `'fail`.
 (def- xa-ffi-cstr-parse-prologue (xs)
   (cond
-    ((not (and (pairp xs) (equal (car xs) (list 18 5))))
-     (list nil nil nil xs))
+    ((not (and (pairp xs) (equal (car xs) (list 18 5)))) (list nil nil nil xs))
     ((not (and (pairp (cdr xs)) (equal (nth 1 xs) (list 1 5 4))
                (pairp (cddr xs)) (pairp (nth 2 xs)) (equal (car (nth 2 xs)) 20)))
      'fail)
@@ -2148,8 +2105,7 @@
 
 ;; Map MIR call/tail-jump target `tgt` to either a whitelisted `rt_lib_cstr_*` helper or a cloned user label in `cl-map`.
 (def- xa-ffi-cstr-map-callee (tgt cl-map)
-  (let ((rt (xa-ffi-cstr-rt-map tgt)))
-    (if (not (null rt)) rt (get cl-map tgt))))
+  (let ((rt (xa-ffi-cstr-rt-map tgt))) (if (not (null rt)) rt (get cl-map tgt))))
 
 ;; Report whether flags in `live` are dead starting at `xs` (supporting frame/string loads and calls).
 (def- xa-ffi-cstr-flags-dead-p (xs live tails seen)
@@ -2213,17 +2169,14 @@
 (def- xa-ffi-cstr-reg-dead-wl (wl r tails seen)
   (if (null wl)
     t
-    (let ((xs (car wl))
-          (rest (cdr wl)))
+    (let ((xs (car wl)) (rest (cdr wl)))
       (cond
         ((or (null xs) (not (pairp (car xs)))) nil)
         ((and (or (equal r 0) (equal r 10) (equal r 11)) (xa-ffi-cstr-mir-bail-blk-p xs))
          (xa-ffi-cstr-reg-dead-wl rest r tails seen))
         ((equal (car (car xs)) 21) (if (equal r 0) nil (xa-ffi-cstr-reg-dead-wl rest r tails seen)))
         ((equal (car (car xs)) 9)
-         (if (or (equal r 10) (equal r 11) (equal r 0))
-           (xa-ffi-cstr-reg-dead-wl rest r tails seen)
-           nil))
+         (if (or (equal r 10) (equal r 11) (equal r 0)) (xa-ffi-cstr-reg-dead-wl rest r tails seen) nil))
         ((equal (car (car xs)) 0)
          (let ((l (nth 1 (car xs))))
            (if (has seen l) (xa-ffi-cstr-reg-dead-wl rest r tails seen)
@@ -2236,8 +2189,7 @@
              ((or (equal r 0) (equal r 10) (equal r 11)) (xa-ffi-cstr-reg-dead-wl rest r tails seen))
              (t nil))))
         ((xa-be-x64-leaf-in-p (car (car xs)) '(5 6))
-         (let* ((tg (nth 2 (car xs)))
-                (wl1 (cons (cdr xs) rest)))
+         (let* ((tg (nth 2 (car xs))) (wl1 (cons (cdr xs) rest)))
            (cond
              ((has seen tg) (xa-ffi-cstr-reg-dead-wl wl1 r tails seen))
              ((has tails tg) (xa-ffi-cstr-reg-dead-wl (cons (get tails tg) wl1) r tails (put seen tg t)))
@@ -2254,8 +2206,7 @@
           (equal (car (car xs)) 14) (xa-be-x64-leaf-in-p (nth 2 (car xs)) cregs) (equal (nth 3 (car xs)) -2)
           (equal (car (nth 1 xs)) 13) (equal (nth 1 (nth 1 xs)) (nth 1 (car xs))) (equal (nth 2 (nth 1 xs)) 7)
           (xa-be-x64-leaf-in-p (car (nth 2 xs)) '(5 6)) (equal (nth 1 (nth 2 xs)) "ne"))
-     (let ((tmp (nth 1 (car xs)))
-           (rest (cdr (cddr xs))))
+     (let ((tmp (nth 1 (car xs))) (rest (cdr (cddr xs))))
        (if (and (not (xa-be-x64-leaf-in-p tmp cregs))
                 (xa-ffi-cstr-flags-dead-p rest (xa-be-x64-leaf-all-flags) tails (map))
                 (xa-ffi-cstr-reg-dead-wl (list rest) tmp tails (map)))
@@ -2273,9 +2224,7 @@
 (def- xa-ffi-cstr-ef-insts-ok-p (xs cl-map)
   (if (null xs)
     t
-    (let* ((ins (car xs))
-           (rest (cdr xs))
-           (op (if (pairp ins) (car ins) nil)))
+    (let* ((ins (car xs)) (rest (cdr xs)) (op (if (pairp ins) (car ins) nil)))
       (cond
         ((and (equal op 9) (not (null (xa-ffi-cstr-map-callee (nth 1 ins) cl-map)))
               (pairp rest) (equal (car rest) (list 1 4 5))
@@ -2303,14 +2252,12 @@
 (def- xa-ffi-cstr-hoist-split (xs r cur last-pre last-post)
   (if (null xs)
     (cons last-pre last-post)
-    (let* ((ins (car xs))
-           (op (if (pairp ins) (car ins) nil)))
+    (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil)))
       (cond
         ((or (not (numberp op)) (xa-be-x64-leaf-in-p op '(5 6 7 8 9 21 38 40)) (xa-ffi-cstr-writes-reg-p ins r))
          (cons last-pre last-post))
         ((and (equal op 2) (equal (nth 2 ins) r) (equal (nth 3 ins) 6))
-         (let ((cur1 (cons ins cur)))
-           (xa-ffi-cstr-hoist-split (cdr xs) r cur1 (reverse cur1) (cdr xs))))
+         (let ((cur1 (cons ins cur))) (xa-ffi-cstr-hoist-split (cdr xs) r cur1 (reverse cur1) (cdr xs))))
         (t (xa-ffi-cstr-hoist-split (cdr xs) r (cons ins cur) last-pre last-post))))))
 
 ;; Check whether instructions `xs` use `r` strictly as `base` of `38`/`40` (`disp >= 14`, never written, no calls/ext-tails).
@@ -2318,8 +2265,7 @@
 (def- xa-ffi-cstr-hoist-tail-ok (xs r lm saw)
   (if (null xs)
     (cons t saw)
-    (let* ((ins (car xs))
-           (op (if (pairp ins) (car ins) nil)))
+    (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil)))
       (cond
         ((equal op 9) (cons nil nil))
         ((and (or (equal op 7) (equal op 8)) (not (has lm (nth 1 ins)))) (cons nil nil))
@@ -2388,8 +2334,7 @@
     ((null xs) (cons acc t))
     ((xa-ffi-cstr-mir-bail-blk-p xs) (cons acc nil))
     (t
-     (let* ((ins (car xs))
-            (op (if (pairp ins) (car ins) nil)))
+     (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil)))
        (cond
          ((equal op 21) (cons acc nil))
          ((or (equal op 7) (equal op 8))
@@ -2434,8 +2379,7 @@
 (def- xa-ffi-cstr-mark-bail-blks-pass2 (blks entry bm)
   (if (null blks)
     bm
-    (let* ((b (car blks))
-           (lbl (car b)))
+    (let* ((b (car blks)) (lbl (car b)))
       (xa-ffi-cstr-mark-bail-blks-pass2 (cdr blks) entry
         (if (and (not (equal lbl entry)) (not (get bm lbl)) (xa-ffi-cstr-mir-jmp-bail-p (cdr b) bm))
           (put bm lbl t)
@@ -2443,13 +2387,11 @@
 
 ;; Mark every non-entry MIR block that unconditionally calls/jumps to a bailout routine.
 (def- xa-ffi-cstr-mark-bail-blks (blks entry bm)
-  (xa-ffi-cstr-mark-bail-blks-pass2 blks entry
-    (xa-ffi-cstr-mark-bail-blks-p1 blks entry bm)))
+  (xa-ffi-cstr-mark-bail-blks-pass2 blks entry (xa-ffi-cstr-mark-bail-blks-p1 blks entry bm)))
 (def- xa-ffi-cstr-mark-bail-blks-p1 (blks entry bm)
   (if (null blks)
     bm
-    (let* ((b (car blks))
-           (lbl (car b)))
+    (let* ((b (car blks)) (lbl (car b)))
       (xa-ffi-cstr-mark-bail-blks-p1 (cdr blks) entry
         (if (and (not (equal lbl entry)) (xa-ffi-cstr-mir-bail-blk-p (cdr b))) (put bm lbl t) bm)))))
 
@@ -2495,8 +2437,7 @@
         (dead
          (xa-ffi-cstr-emit-insts rest fall cfg cnt ub t
            (if (or (equal ins (list 51)) (equal ins (list 191)) (equal ins (list 267))) (cons ins acc) acc)))
-        ((xa-ffi-cstr-mir-bail-blk-p xs)
-         (list (xa-cl2 7 l-bail acc) cnt t))
+        ((xa-ffi-cstr-mir-bail-blk-p xs) (list (xa-cl2 7 l-bail acc) cnt t))
         ((and drop-fr (equal op 9) (pairp rest) (equal (car rest) (list 1 4 5))
               (pairp (cdr rest)) (equal (nth 1 rest) (list 19 5))
               (pairp (cddr rest)) (equal (nth 2 rest) (list 21)))

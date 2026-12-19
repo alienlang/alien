@@ -278,7 +278,7 @@
                     (if (and (has (get ref0 "blk") bn) (not (has nblks bn))) (put odel bn t) odel)
                     (del (nth 9 ap) bn) (del (nth 10 ap) bn) (nth 11 ap) (nth 12 ap) st3 exp2
                     (xa-be-leaf-ub-r0-add-succ-pc (del (nth 13 ap) bn) db out-cnt))
-                  (cons (list 'R0 bn names) log))))))))))
+                  (xa-cl3 'R0 bn names log))))))))))
 (def- xa-be-leaf-ub-r0-multi-flush (ref0 init-ids bs log)
   (let ((splices (nth 7 bs)) (stats (nth 13 bs))) (if (fx= (map-len splices) 0) (cons ref0 stats)
       (let* ((cblks (nth 0 bs)) (edits (nth 6 bs)) (odel (nth 8 bs)) (nblks (nth 9 bs)) (inm (nth 11 bs))
@@ -299,7 +299,7 @@
     (let ((fl (xa-be-leaf-ub-r0-multi-flush ref0 init-ids bs log))) (list (car fl) sc app rem (cdr fl)))
     (let* ((bn (car xs)) (st (xa-be-leaf-ub-r0-batch-step ref0 init-ids entry tset bn bs log))) (if (eq (car st) 'ok)
         (xa-be-leaf-ub-try-r0-loop ref0 init-ids entry tset rnd (cdr xs) (nth 1 st) (nth 2 st)
-          (cons (list rnd 'R0 bn) sc) t (fx- rem 1))
+          (xa-cl3 rnd 'R0 bn sc) t (fx- rem 1))
         (xa-be-leaf-ub-try-r0-loop ref0 init-ids entry tset rnd (cdr xs) (nth 1 st) log sc app (fx- rem 1))))))
 (def xa-be-leaf-ub-try-r0-stats (s rnd xs)
   (if (or (null xs) (fx<= (nth 3 s) 0)) (list (nth 0 s) (nth 1 s) (nth 2 s) (nth 3 s) '(0 0 0 0))
@@ -396,7 +396,7 @@
             (if (eq pv 'fail) (list 'fail trefs1 pseen1 ds1)
               (let ((bp (xa-be-leaf-ub-r10s-bind-pairs (nth 3 pv) ds1 pns)))
                 (list 'ok (put clrs bn pbn) (car bp) (cdr bp) (nth 0 pv) (nth 1 pv) (nth 2 pv)
-                  trefs1 pseen1 (cons (list 'R10s bn) log))))))))))
+                  trefs1 pseen1 (xa-cl2 'R10s bn log))))))))))
 (def- xa-be-leaf-ub-try-r10s-loop (ref0 entry rnd xs clrs ds pns rp vb vb-chg trefs pseen log sc app rem)
   (if (or (null xs) (fx<= rem 0)) (list (xa-be-leaf-ub-r10s-multi-flush ref0 clrs ds pns rp vb vb-chg log) sc app rem)
     (let* ((bn (car xs)) (st (xa-be-leaf-ub-r10s-batch-step ref0 entry bn clrs ds pns rp vb vb-chg trefs pseen log)))
@@ -404,7 +404,7 @@
           (nth 1 st) (nth 2 st) log sc app (fx- rem 1))
         (xa-be-leaf-ub-try-r10s-loop ref0 entry rnd (cdr xs) (nth 1 st) (nth 2 st) (nth 3 st)
           (nth 4 st) (nth 5 st) (nth 6 st) (nth 7 st) (nth 8 st) (nth 9 st)
-          (cons (list rnd 'R10s bn) sc) t (fx- rem 1))))))
+          (xa-cl3 rnd 'R10s bn sc) t (fx- rem 1))))))
 (def- xa-be-leaf-ub-try-r10s (s rnd xs)
   (if (or (null xs) (fx<= (nth 3 s) 0)) s
     (let ((orig (nth 0 s))) (if (fx< rnd (get orig "round"))
@@ -423,7 +423,7 @@
     (let* ((dn (car xs)) (st (xa-be-leaf-rw-r9-batch-step ref1 an wm dn edits nzm log)))
       (if (eq st 'fail) (xa-be-leaf-ub-try-r9-loop ref1 an wm rnd (cdr xs) edits nzm log sc app (fx- rem 1))
         (xa-be-leaf-ub-try-r9-loop ref1 an wm rnd (cdr xs) (nth 0 st) (nth 1 st) (nth 2 st)
-          (cons (list rnd 'R9 dn) sc) t (fx- rem 1))))))
+          (xa-cl3 rnd 'R9 dn sc) t (fx- rem 1))))))
 ;; Batch same-round `R10` dead-code deletions (delegates to `xa-be-leaf-ub-dce-wl` with `seen = nil`).
 (def- xa-be-leaf-ub-try-r10-loop (ref1 rnd xs delm dm uc ub log sc app rem)
   (xa-be-leaf-ub-dce-wl ref1 rnd xs nil delm dm uc ub log sc app rem))
@@ -668,7 +668,7 @@
         (let* ((du (nth 1 dr)) (enq (xa-be-leaf-ub-dps-enq-zeros ref0 entry defm (nth 3 du) ppos seen (cdr wl))))
           (xa-be-leaf-ub-try-dps-wl ref0 entry defm rnd (nth 2 enq) (nth 1 enq) (nth 0 enq) (nth 0 dr)
             (nth 0 du) (nth 2 dr) (nth 1 du) (nth 2 du)
-            (cons (list 'R10p bn (nth 3 dr)) log) (cons (list rnd 'R10p bn (nth 4 dr)) sc) t (fx- rem 1)))))))
+            (xa-cl3 'R10p bn (nth 3 dr) log) (xa-cl4 rnd 'R10p bn (nth 4 dr) sc) t (fx- rem 1)))))))
 (def xa-be-leaf-ub-try-dps (s rnd dps)
   (if (or (null dps) (fx<= (nth 3 s) 0)) s
     (let ((orig (nth 0 s))) (if (fx< rnd (get orig "round"))
@@ -713,7 +713,7 @@
         (let* ((dm1 (nth 1 st)) (uc1 (nth 2 st))
                (sw (if (mapp seen) (xa-be-leaf-ub-dce-enq (xa-air-inst-args (nth 5 st)) dm1 uc1 seen (cdr wl)) (cons nil (cdr wl)))))
           (xa-be-leaf-ub-dce-wl ref1 rnd (cdr sw) (car sw) (nth 0 st) dm1 uc1 (nth 3 st) (nth 4 st)
-            (cons (list rnd 'R10 nm) sc) t (fx- rem 1)))))))
+            (xa-cl3 rnd 'R10 nm sc) t (fx- rem 1)))))))
 (def xa-be-leaf-ub-dce (s rnd)
   (let* ((orig (nth 0 s))
          (wl (if (or (fx<= (nth 3 s) 0) (fx< rnd (get orig "round"))) nil (xa-be-leaf-ub-dead-dsts orig))))
@@ -891,7 +891,7 @@
       (if (or (eq res 'fail) (eq (car res) 'fail))
         (xa-be-leaf-ub-r10m-loop ref sc chg (fx- bud 1) rnd (cdr cs) dead chunks orig
           (if (pairp res) (nth 1 res) repl) ext)
-        (xa-be-leaf-ub-r10m-loop (nth 0 res) (cons (list rnd 'R10m pn) sc) t (fx- bud 1) rnd (cdr cs)
+        (xa-be-leaf-ub-r10m-loop (nth 0 res) (xa-cl3 rnd 'R10m pn sc) t (fx- bud 1) rnd (cdr cs)
           (nth 2 res) (nth 3 res) (nth 4 res) (nth 5 res) (nth 6 res))))))
 
 ;; Collapse single-predecessor straight-line jump chains to a fixpoint (only runs when block count > 96).
@@ -965,7 +965,7 @@
          (over-bail (fx>= (xa-be-leaf-ub-count-bails ref2 (get ref2 "order") 0) 96))
          (stalled (and (fx>= r 3) (fx> cur-ir maxb)
                        (fx< (fx* 4 (fx- prev-ir cur-ir)) (fx- prev-ir maxb)))))
-    (cond ((or over-bail stalled) (cons (list ref2 (nth 1 s2) (nth 2 s2) 0) r))
+    (cond ((or over-bail stalled) (xa-cl4 ref2 (nth 1 s2) (nth 2 s2) 0 r))
       ((or (not (nth 2 s2)) (fx>= r cap) (fx<= (nth 3 s2) 0)) (cons s2 r))
       (t (xa-be-leaf-ub-rounds s2 (fx+ r 1) cap cur-ir)))))
 
@@ -977,7 +977,7 @@
   (if (xa-be-leaf-ub-over-cap-p (nth 0 s)) s
     (let ((r0 (xa-be-leaf-rw-r18cse (nth 0 s)))) (if (eq r0 'fail)
         s
-        (let ((s1 (list r0 (cons (list f 'R18cse) (nth 1 s)) t (nth 3 s)))) (if (or (not (get r0 "r18-xblk"))
+        (let ((s1 (list r0 (xa-cl2 f 'R18cse (nth 1 s)) t (nth 3 s)))) (if (or (not (get r0 "r18-xblk"))
                   (xa-be-leaf-ub-finish-ok-p s1 used-nc))
             s1 s))))))
 
@@ -1215,7 +1215,7 @@
       (if (eq (car st) 'fail)
         (xa-be-leaf-ub-try-r16-loop orig (cdr st) had-usm rnd (cdr xs) subs delm modb log sc app (fx- rem 1) cnt)
         (xa-be-leaf-ub-try-r16-loop orig (nth 0 st) had-usm rnd (cdr xs) (nth 1 st) (nth 2 st) (nth 3 st) (nth 4 st)
-          (cons (list rnd 'R16 w) sc) t (fx- rem 1) (fx+ cnt 1))))))
+          (xa-cl3 rnd 'R16 w sc) t (fx- rem 1) (fx+ cnt 1))))))
 ;; Entry point for batched same-round `R16` search (`O(B + E + P + I)` across independent and chained candidates).
 (def- xa-be-leaf-ub-try-r16 (s rnd xs)
   (let ((orig (nth 0 s)))
@@ -1837,7 +1837,7 @@
         (let ((du (nth 1 dr)))
           (xa-be-leaf-ub-replay-r10p-loop ref0 entry rnd0 (cdr steps) (if (fx> n 0) (fx- n 1) n)
             (nth 0 dr) (nth 0 du) (nth 2 dr) (nth 1 du) (nth 2 du)
-            (cons (list 'R10p bn (nth 3 dr)) log) (fx+ cnt 1)))))))
+            (xa-cl3 'R10p bn (nth 3 dr) log) (fx+ cnt 1)))))))
 (def- xa-be-leaf-ub-replay-r10p (ref steps n)
   (let* ((rnd0 (nth 0 (car steps))) (ref0 (xa-be-leaf-ub-replay-prep ref rnd0)))
     (if (eq ref0 'fail) 'fail

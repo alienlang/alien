@@ -22,15 +22,14 @@
 
 ;; Emit newfstatat mode/ino/dev decode into out_i (shared by android and portable fallback).
 (def- xa-acr-rn-lstat-store ()
-  '(let* ((st_dev i64 (load i64 buf 0))
-          (maj i64 (or (and (shr st_dev 8) 4095) (and (shr st_dev 32) 4294963200)))
-          (min i64 (or (and st_dev 255) (and (shr st_dev 12) 4294967040)))
-          (mode i64 (if (== (arch-id) 0)
+  '(let*
+    ((st_dev i64 (load i64 buf 0)) (maj i64 (or (and (shr st_dev 8) 4095) (and (shr st_dev 32) 4294963200)))
+      (min i64 (or (and st_dev 255) (and (shr st_dev 12) 4294967040)))
+      (mode i64 (if (== (arch-id) 0)
                       (and (zext i64 (load i32 buf 24)) 4294967295)
                       (and (zext i64 (load i32 buf 16)) 4294967295))))
-     (store i64 (i64->ptr out_i) 0 mode) (store i64 (i64->ptr out_i) 24 (load i64 buf 8))
-     (store i64 (i64->ptr out_i) 32 (or (shl maj 32) min))
-     (ret 0)))
+    (store i64 (i64->ptr out_i) 0 mode) (store i64 (i64->ptr out_i) 24 (load i64 buf 8))
+    (store i64 (i64->ptr out_i) 32 (or (shl maj 32) min)) (ret 0)))
 
 ;; Emit unlink-if-same-socket check used on error/publish-failure paths in unix_listen.
 (def- xa-acr-rn-ux-unlink-same ()
@@ -44,10 +43,8 @@
 ;; Emit apple/portable SO_ERROR getsockopt verification.
 (def- xa-acr-rn-so-err-chk (fd-sym err-i64 opt-i64 err-load fail-form)
   (xa-air-rt-tmpl-subst '(impl
-     (apple (if (or (< (call "rt_pal_getsockopt" $__0 1 4 $__1 $__2) 0) (!= (zext i64 $__3) 0)) $__4))
-     (portable
-       (if (or (< (sys getsockopt $__0 1 4 $__1 $__2) 0) (!= (zext i64 $__3) 0))
-         $__4))) '($__0 $__1 $__2 $__3 $__4) (list fd-sym err-i64 opt-i64 err-load fail-form)))
+                  (apple (if (or (< (call "rt_pal_getsockopt" $__0 1 4 $__1 $__2) 0) (!= (zext i64 $__3) 0)) $__4))
+                  (portable (if (or (< (sys getsockopt $__0 1 4 $__1 $__2) 0) (!= (zext i64 $__3) 0)) $__4))) '($__0 $__1 $__2 $__3 $__4) (list fd-sym err-i64 opt-i64 err-load fail-form)))
 
 ;; Emit Unix-domain optional millisecond deadline setup with custom on-err cleanup.
 (def- xa-acr-rn-ux-deadline (on-err)
@@ -59,15 +56,13 @@
 ;; Emit Unix-domain EAGAIN reactor wait with optional deadline.
 (def- xa-acr-rn-ux-eagain-wait (ev-mask fail-var fail-val)
   (xa-air-rt-tmpl-s3 '(let ((wms i64 -1))
-     (if (>= deadline 0)
-       (let ((left i64 (- deadline (call "rt_acr_now_ns"))))
-         (if (<= left 0) (progn (set! $__0 $__1) (break)))
-         (set! wms (sdiv (+ left 999999) 1000000))
-         (if (< wms 1) (set! wms 1))))
-     (let ((ev i64 (call "rt_acr_reactor_wait_fd_key" fd $__2 wms (or (shl 1 62) (+ (sar hw 3) 1)))))
-       (if (> ev 0) (continue))
-       (set! $__0 $__1)
-       (break))) '($__0 $__1 $__2) fail-var fail-val ev-mask))
+                  (if (>= deadline 0)
+                    (let ((left i64 (- deadline (call "rt_acr_now_ns"))))
+                      (if (<= left 0) (progn (set! $__0 $__1) (break)))
+                      (set! wms (sdiv (+ left 999999) 1000000)) (if (< wms 1) (set! wms 1))))
+                  (let
+                    ((ev i64 (call "rt_acr_reactor_wait_fd_key" fd $__2 wms (or (shl 1 62) (+ (sar hw 3) 1)))))
+                    (if (> ev 0) (continue)) (set! $__0 $__1) (break))) '($__0 $__1 $__2) fail-var fail-val ev-mask))
 
 ;; Emit TC+88/TC+312 cleanup and munmap for Unix-domain line reader buffer.
 (def- xa-acr-rn-ux-unmap-buf ()
@@ -103,26 +98,18 @@
                    nil))
          (addr-set (if v6 '(if (!= loopback 0) (store i8 (i64->ptr sa_i) 23 (trunc i8 1)))
                           '(store i32 (i64->ptr sa_i) 4 (trunc i32 bind_ip)))))
-    (xa-air-rt-tmpl-subst '(routine $__0 ((port_val val)) -> (val)
-       (call-void "rt_w1s_chk_cap" 8)
-       (let ((pw i64 (val->i64 port_val)))
-         $__1
-         (let* ((raw_p i64 (sar pw 3)) $__2 (port i64 (if (< raw_p 0) (- 0 raw_p) raw_p)))
-           (if (or (< port 0) (> port 65535)) (ret (nil)))
-           (let ((lfd i64 (sys socket $__3 526337 0)))
-             (if (< lfd 0) (ret (nil)))
-             (let ((one_i i64 (ptr->i64 (alloca 8)))
-                   (sa_i i64 (ptr->i64 (alloca $__4))))
-               (store i32 (i64->ptr one_i) 0 (trunc i32 1))
-               (sys-void setsockopt lfd 1 2 one_i 4)
-               ($@ $__5)
-               (memset (i64->ptr sa_i) 0 $__6)
-               (store i16 (i64->ptr sa_i) 0 (trunc i16 $__3))
-               ($@ $__7)
-               $__8
-               (if (< (sys bind lfd sa_i $__6) 0) (progn (sys-void close lfd) (ret (nil))))
-               (if (< (sys listen lfd 4096) 0) (progn (sys-void close lfd) (ret (nil))))
-               (tailcall "rt_acr_tcp_listen_publish" lfd $__6)))))) '($__0 $__1 $__2 $__3 $__4 $__5 $__6 $__7 $__8) (list name (xa-acr-rn-chk-tag '(pw) 0 "rt_err_not_num" '(ret (nil))) bind-var af sa-alloc rp-chk salen (xa-acr-rn-sa-port 'sa_i) addr-set))))
+    (xa-air-rt-tmpl-subst '(routine $__0 ((port_val val)) -> (val) (call-void "rt_w1s_chk_cap" 8)
+                  (let ((pw i64 (val->i64 port_val))) $__1
+                    (let* ((raw_p i64 (sar pw 3)) $__2 (port i64 (if (< raw_p 0) (- 0 raw_p) raw_p)))
+                      (if (or (< port 0) (> port 65535)) (ret (nil)))
+                      (let ((lfd i64 (sys socket $__3 526337 0))) (if (< lfd 0) (ret (nil)))
+                        (let ((one_i i64 (ptr->i64 (alloca 8))) (sa_i i64 (ptr->i64 (alloca $__4))))
+                          (store i32 (i64->ptr one_i) 0 (trunc i32 1)) (sys-void setsockopt lfd 1 2 one_i 4)
+                          ($@ $__5) (memset (i64->ptr sa_i) 0 $__6)
+                          (store i16 (i64->ptr sa_i) 0 (trunc i16 $__3)) ($@ $__7) $__8
+                          (if (< (sys bind lfd sa_i $__6) 0) (progn (sys-void close lfd) (ret (nil))))
+                          (if (< (sys listen lfd 4096) 0) (progn (sys-void close lfd) (ret (nil))))
+                          (tailcall "rt_acr_tcp_listen_publish" lfd $__6)))))) '($__0 $__1 $__2 $__3 $__4 $__5 $__6 $__7 $__8) (list name (xa-acr-rn-chk-tag '(pw) 0 "rt_err_not_num" '(ret (nil))) bind-var af sa-alloc rp-chk salen (xa-acr-rn-sa-port 'sa_i) addr-set))))
 
 ;; Emit shared non-blocking TCP connect deadline + connect/wait/publish tail.
 (def- xa-acr-rn-tcp-connect-tail (salen)
@@ -146,31 +133,21 @@
 (def- xa-acr-rn-tcp-connect-routine (name v6)
   (let ((inner
           (if v6
-            (xa-air-rt-tmpl-s2 '(let ((sa_i i64 (ptr->i64 (alloca 32))))
-               (memset (i64->ptr sa_i) 0 28)
-               (if (== (call "rt_acr_parse_ipv6" (+ ho 16) hlen (+ sa_i 8)) 0) (ret (nil)))
-               (let ((fd i64 (sys socket 10 526337 0)))
-                 (if (< fd 0) (ret (nil)))
-                 (let ((one_i i64 (ptr->i64 (alloca 8))) (deadline i64 -1))
-                   (store i32 (i64->ptr one_i) 0 (trunc i32 1))
-                   (sys-void setsockopt fd 6 1 one_i 4)
-                   (store i16 (i64->ptr sa_i) 0 (trunc i16 10))
-                   ($@ $__0)
-                   ($@ $__1)))) '($__0 $__1) (xa-acr-rn-sa-port 'sa_i) (xa-acr-rn-tcp-connect-tail 28))
-            (xa-air-rt-tmpl-s2 '(let ((ip i64 (call "rt_w2p_parse_ipv4" (+ ho 16) hlen)))
-               (if (< ip 0) (ret (nil)))
-               (let ((fd i64 (sys socket 2 526337 0)))
-                 (if (< fd 0) (ret (nil)))
-                 (let ((one_i i64 (ptr->i64 (alloca 8)))
+            (xa-air-rt-tmpl-s2 '(let ((sa_i i64 (ptr->i64 (alloca 32)))) (memset (i64->ptr sa_i) 0 28)
+                  (if (== (call "rt_acr_parse_ipv6" (+ ho 16) hlen (+ sa_i 8)) 0) (ret (nil)))
+                  (let ((fd i64 (sys socket 10 526337 0))) (if (< fd 0) (ret (nil)))
+                    (let ((one_i i64 (ptr->i64 (alloca 8))) (deadline i64 -1))
+                      (store i32 (i64->ptr one_i) 0 (trunc i32 1)) (sys-void setsockopt fd 6 1 one_i 4)
+                      (store i16 (i64->ptr sa_i) 0 (trunc i16 10)) ($@ $__0) ($@ $__1)))) '($__0 $__1) (xa-acr-rn-sa-port 'sa_i) (xa-acr-rn-tcp-connect-tail 28))
+            (xa-air-rt-tmpl-s2 '(let ((ip i64 (call "rt_w2p_parse_ipv4" (+ ho 16) hlen))) (if (< ip 0) (ret (nil)))
+                  (let ((fd i64 (sys socket 2 526337 0))) (if (< fd 0) (ret (nil)))
+                    (let
+                      ((one_i i64 (ptr->i64 (alloca 8)))
                        (sa_i i64 (ptr->i64 (alloca 16)))
                        (deadline i64 -1))
-                   (store i32 (i64->ptr one_i) 0 (trunc i32 1))
-                   (sys-void setsockopt fd 6 1 one_i 4)
-                   (memset (i64->ptr sa_i) 0 16)
-                   (store i16 (i64->ptr sa_i) 0 (trunc i16 2))
-                   ($@ $__0)
-                   (store i32 (i64->ptr sa_i) 4 (trunc i32 ip))
-                   ($@ $__1)))) '($__0 $__1) (xa-acr-rn-sa-port 'sa_i) (xa-acr-rn-tcp-connect-tail 16)))))
+                      (store i32 (i64->ptr one_i) 0 (trunc i32 1)) (sys-void setsockopt fd 6 1 one_i 4)
+                      (memset (i64->ptr sa_i) 0 16) (store i16 (i64->ptr sa_i) 0 (trunc i16 2)) ($@ $__0)
+                      (store i32 (i64->ptr sa_i) 4 (trunc i32 ip)) ($@ $__1)))) '($__0 $__1) (xa-acr-rn-sa-port 'sa_i) (xa-acr-rn-tcp-connect-tail 16)))))
     (xa-air-rt-tmpl-s4 '(routine $__0 ((host_str val) (port_val val) (timeout_ms_val val)) -> (val)
        (call-void "rt_w1s_chk_cap" 8)
        (let ((hw i64 (val->i64 host_str)) (pw i64 (val->i64 port_val)) (tw i64 (val->i64 timeout_ms_val)))
@@ -183,12 +160,11 @@
 
 ;; Emit EAGAIN reactor wait shared by sendfile prefix and file transfer loops.
 (def- xa-acr-rn-xfer-eagain-wait ()
-  '(progn
-     (if (== tmo_ms 0) (progn (set! ok 0) (break)))
-     (let-mv ((wr i64) (d2 i64)) (call "rt_acr_reactor_wait_op" fd 4 deadline tmo_ms (+ th 1) 0)
+  '(progn (if (== tmo_ms 0) (progn (set! ok 0) (break)))
+    (let-mv ((wr i64) (d2 i64)) (call "rt_acr_reactor_wait_op" fd 4 deadline tmo_ms (+ th 1) 0)
        (set! deadline d2)
        (if (<= wr 0) (progn (set! ok 0) (break))))
-     (continue)))
+    (continue)))
 
 ;; Emit IPv4 sockaddr_in fill for UDP helpers (optionally setting af).
 (def- xa-acr-rn-udp-sa-v4 (ip-expr with-af)
@@ -205,11 +181,8 @@
 ;; Emit IPv4-then-IPv6 literal parse into sa_i with salen (and optional af) set.
 (def- xa-acr-rn-parse-udp-sa (err-ret with-af)
   (xa-air-rt-tmpl-s3 '(let ((ip4 i64 (call "rt_w2p_parse_ipv4" (+ ho 16) hlen)))
-     (if (>= ip4 0)
-       $__0
-       (if (!= (call "rt_acr_parse_ipv6" (+ ho 16) hlen (+ sa_i 8)) 0)
-         $__1
-         $__2))) '($__0 $__1 $__2) (xa-acr-rn-udp-sa-v4 'ip4 with-af) (xa-acr-rn-udp-sa-v6 with-af) err-ret))
+                  (if (>= ip4 0) $__0
+                    (if (!= (call "rt_acr_parse_ipv6" (+ ho 16) hlen (+ sa_i 8)) 0) $__1 $__2))) '($__0 $__1 $__2) (xa-acr-rn-udp-sa-v4 'ip4 with-af) (xa-acr-rn-udp-sa-v6 with-af) err-ret))
 
 ;; Emit msghdr msg_name/msg_namelen/msg_iov/msg_iovlen stores.
 (def- xa-acr-rn-mhdr-stores (mh sa salen iov)
@@ -246,37 +219,30 @@
 ;; Emit the nofollow lstat helper and Unix-domain listen.
 (def- xa-acr-reactor-unix-listen-routines ()
   (xa-air-rt-tmpl-subst '(
-    ;; Portable nofollow lstat helper taking i64 out_i (mode@0, ino@24, dev@32) with statx -> newfstatat fallback.
-    (routine "rt_acr_ux_lstat" ((cpath i64) (out_i i64)) -> (i64)
-      (attrs noguard)
-      ;; Android: newfstatat only (the API 26-29 app seccomp filter kills the process with SIGSYS on statx).
-      (impl
-        (android
-          (let ((buf ptr (alloca 256)))
-            (memset buf 0 256)
-            (let ((rc i64 (sys newfstatat -100 cpath (ptr->i64 buf) 256)))
+                  ;; Portable nofollow lstat helper taking i64 out_i (mode@0, ino@24, dev@32) with statx -> newfstatat fallback.
+                  (routine "rt_acr_ux_lstat" ((cpath i64) (out_i i64)) -> (i64) (attrs noguard)
+                    ;; Android: newfstatat only (the API 26-29 app seccomp filter kills the process with SIGSYS on statx).
+                    (impl
+                      (android
+                        (let ((buf ptr (alloca 256))) (memset buf 0 256)
+                          (let ((rc i64 (sys newfstatat -100 cpath (ptr->i64 buf) 256)))
               (if (!= rc 0) (ret rc))
               $__0)))
-        (portable
-          (let ((buf ptr (alloca 256)))
-            (memset buf 0 256)
-            (let ((rc i64 (sys statx -100 cpath 2304 2047 (ptr->i64 buf))))
-              (if (== rc 0)
-                (progn
-                  (store i64 (i64->ptr out_i) 0 (and (zext i64 (load i16 buf 28)) 65535))
-                  (store i64 (i64->ptr out_i) 24 (load i64 buf 32))
-                  (store i64 (i64->ptr out_i) 32
+                      (portable
+                        (let ((buf ptr (alloca 256))) (memset buf 0 256)
+                          (let ((rc i64 (sys statx -100 cpath 2304 2047 (ptr->i64 buf))))
+                            (if (== rc 0)
+                              (progn (store i64 (i64->ptr out_i) 0 (and (zext i64 (load i16 buf 28)) 65535))
+                                (store i64 (i64->ptr out_i) 24 (load i64 buf 32))
+                                (store i64 (i64->ptr out_i) 32
                     (or (shl (zext i64 (load i32 buf 136)) 32) (and (zext i64 (load i32 buf 140)) 4294967295)))
-                  (ret 0)))
-              (if (or (== rc -38) (== rc -1))
-                (progn
-                  (memset buf 0 256)
-                  (set! rc (sys newfstatat -100 cpath (ptr->i64 buf) 256))
-                  (if (== rc 0) $__1)))
-              (ret rc))))))
-
-    ;; Non-blocking green-actor wrapper for (unix-listen path).
-    (routine "rt_acr_unix_listen" ((path val)) -> (val)
+                                (ret 0)))
+                            (if (or (== rc -38) (== rc -1))
+                              (progn (memset buf 0 256)
+                                (set! rc (sys newfstatat -100 cpath (ptr->i64 buf) 256)) (if (== rc 0) $__1)))
+                            (ret rc))))))
+                  ;; Non-blocking green-actor wrapper for (unix-listen path).
+                  (routine "rt_acr_unix_listen" ((path val)) -> (val)
       (call-void "rt_w1s_ux_sb_chk")
       (let ((w i64 (val->i64 path)))
         $__2
@@ -304,67 +270,50 @@
                   (let ((pub val (call "rt_w1s_ux_fd_publish" sfd)))
                     (if (== (val->i64 pub) 7) $__4)
                     (ret pub)))))))))
-    ) '($__0 $__1 $__2 $__3 $__4) (list (xa-acr-rn-lstat-store) (xa-acr-rn-lstat-store) (xa-acr-rn-chk-tag '(w) 2 "rt_err_not_str" '(ret (nil))) (xa-acr-rn-ux-unlink-same) (xa-acr-rn-ux-unlink-same))))
+                  ) '($__0 $__1 $__2 $__3 $__4) (list (xa-acr-rn-lstat-store) (xa-acr-rn-lstat-store) (xa-acr-rn-chk-tag '(w) 2 "rt_err_not_str" '(ret (nil))) (xa-acr-rn-ux-unlink-same) (xa-acr-rn-ux-unlink-same))))
 
 ;; Emit Unix-domain connect and accept.
 (def- xa-acr-reactor-unix-connect-routines ()
   (xa-air-rt-tmpl-s3 '(
-    ;; Non-blocking green-actor wrapper for (unix-connect path).
-    (routine "rt_acr_unix_connect" ((path val)) -> (val)
-      (call-void "rt_w1s_ux_sb_chk")
-      (let ((w i64 (val->i64 path)))
-        $__0
-        (let ((slen i64 (load i64 (i64->ptr (- w 2)) 8)))
-          (if (or (< slen 1) (> slen 107)) (ret (nil)))
-          (call-void "rt_w1s_str_check_no_nul" path)
-          (let ((sfd i64 (sys socket 1 526337 0)))
-            (if (< sfd 0) (ret (nil)))
-            (if (u>= sfd 4096) (progn (sys-void close sfd) (ret (nil))))
-            (let ((sa i64 (ptr->i64 (alloca 112))) (retries i64 0))
-              (call-void "rt_w1s_fill_sockaddr" sa path)
-              (while (== 1 1)
-                (let ((rc i64 (sys connect sfd sa 110)))
-                  (if (== rc 0) (break))
-                  (if (== rc -4) (continue))
-                  (if (== rc -115)
-                    (let ((ev i64 (call "rt_acr_reactor_wait_fd" sfd 4 -1)))
-                      (if (<= ev 0) (progn (sys-void close sfd) (ret (nil))))
-                      (let ((so_err ptr (alloca 8)) (optlen ptr (alloca 8)))
-                        (store i32 so_err 0 (trunc i32 0)) (store i32 optlen 0 (trunc i32 4))
-                        $__1
-                        (break))))
-                  (if (== rc -11)
-                    (progn
-                      (set! retries (+ retries 1))
-                      (if (> retries 500) (progn (sys-void close sfd) (ret (nil))))
-                      (call "rt_acr_reactor_wait_fd" sfd 4 10)
-                      (continue)))
-                  (sys-void close sfd)
-                  (ret (nil))))
-              (tailcall "rt_w1s_ux_fd_publish" sfd))))))
-
-    ;; Non-blocking green-actor wrapper for (unix-accept h).
-    (routine "rt_acr_unix_accept" ((h val)) -> (val)
-      (call-void "rt_w1s_ux_sb_chk")
-      (let ((hw i64 (val->i64 h)))
-        $__2
-        (let ((lfd i64 (call "rt_w1s_ux_fd_get" (sar hw 3) 0)))
-          (if (< lfd 0) (ret (nil)))
-          (let ((cfd i64 -1))
-            (while (== 1 1)
-              (set! cfd (sys accept4 lfd 0 0 526336))
-              (if (== cfd -4) (continue))
-              (if (== cfd -11)
-                (let ((ev i64 (call "rt_acr_reactor_wait_fd_key" lfd 1 -1 (or (shl 1 62) (+ (sar hw 3) 1)))))
-                  (if (> ev 0) (continue))
-                  (set! cfd -1)
-                  (break)))
-              (break))
-            (call-void "rt_acr_reactor_del_fd" lfd 1)
-            (sys-void close lfd)
-            (if (< cfd 0) (ret (nil)))
-            (tailcall "rt_w1s_ux_fd_publish" cfd)))))
-    ) '($__0 $__1 $__2) (xa-acr-rn-chk-tag '(w) 2 "rt_err_not_str" '(ret (nil))) (xa-acr-rn-so-err-chk 'sfd '(ptr->i64 so_err) '(ptr->i64 optlen)
+                  ;; Non-blocking green-actor wrapper for (unix-connect path).
+                  (routine "rt_acr_unix_connect" ((path val)) -> (val) (call-void "rt_w1s_ux_sb_chk")
+                    (let ((w i64 (val->i64 path))) $__0
+                      (let ((slen i64 (load i64 (i64->ptr (- w 2)) 8)))
+                        (if (or (< slen 1) (> slen 107)) (ret (nil)))
+                        (call-void "rt_w1s_str_check_no_nul" path)
+                        (let ((sfd i64 (sys socket 1 526337 0))) (if (< sfd 0) (ret (nil)))
+                          (if (u>= sfd 4096) (progn (sys-void close sfd) (ret (nil))))
+                          (let ((sa i64 (ptr->i64 (alloca 112))) (retries i64 0))
+                            (call-void "rt_w1s_fill_sockaddr" sa path)
+                            (while (== 1 1)
+                              (let ((rc i64 (sys connect sfd sa 110))) (if (== rc 0) (break))
+                                (if (== rc -4) (continue))
+                                (if (== rc -115)
+                                  (let ((ev i64 (call "rt_acr_reactor_wait_fd" sfd 4 -1)))
+                                    (if (<= ev 0) (progn (sys-void close sfd) (ret (nil))))
+                                    (let ((so_err ptr (alloca 8)) (optlen ptr (alloca 8)))
+                                      (store i32 so_err 0 (trunc i32 0)) (store i32 optlen 0 (trunc i32 4))
+                                      $__1 (break))))
+                                (if (== rc -11)
+                                  (progn (set! retries (+ retries 1))
+                                    (if (> retries 500) (progn (sys-void close sfd) (ret (nil))))
+                                    (call "rt_acr_reactor_wait_fd" sfd 4 10) (continue)))
+                                (sys-void close sfd) (ret (nil))))
+                            (tailcall "rt_w1s_ux_fd_publish" sfd))))))
+                  ;; Non-blocking green-actor wrapper for (unix-accept h).
+                  (routine "rt_acr_unix_accept" ((h val)) -> (val) (call-void "rt_w1s_ux_sb_chk")
+                    (let ((hw i64 (val->i64 h))) $__2
+                      (let ((lfd i64 (call "rt_w1s_ux_fd_get" (sar hw 3) 0))) (if (< lfd 0) (ret (nil)))
+                        (let ((cfd i64 -1))
+                          (while (== 1 1) (set! cfd (sys accept4 lfd 0 0 526336))
+                            (if (== cfd -4) (continue))
+                            (if (== cfd -11)
+                              (let
+                                ((ev i64 (call "rt_acr_reactor_wait_fd_key" lfd 1 -1 (or (shl 1 62) (+ (sar hw 3) 1)))))
+                                (if (> ev 0) (continue)) (set! cfd -1) (break)))
+                            (break))
+                          (call-void "rt_acr_reactor_del_fd" lfd 1) (sys-void close lfd)
+                          (if (< cfd 0) (ret (nil))) (tailcall "rt_w1s_ux_fd_publish" cfd)))))) '($__0 $__1 $__2) (xa-acr-rn-chk-tag '(w) 2 "rt_err_not_str" '(ret (nil))) (xa-acr-rn-so-err-chk 'sfd '(ptr->i64 so_err) '(ptr->i64 optlen)
                            '(load i32 so_err 0) '(progn (sys-void close sfd) (ret (nil)))) (xa-acr-rn-chk-tag '(hw) 0 "rt_err_not_num" '(ret (nil)))))
 
 ;; Emit the shared non-blocking Unix-domain line reader.
@@ -432,69 +381,54 @@
 ;; Emit the line-read entry points, the shared writer, write entry points and close.
 (def- xa-acr-reactor-unix-write-routines ()
   (xa-air-rt-tmpl-subst '(
-    ;; Non-blocking green-actor wrapper for (unix-read-line h).
-    (routine "rt_acr_unix_read_line" ((h val)) -> (val) (tailcall "rt_acr_ux_read_line_impl" h 16777216 -1))
-
-    ;; Non-blocking green-actor wrapper for (unix-read-line-bounded h max-bytes timeout-ms).
-    (routine "rt_acr_unix_read_line_bounded" ((h val) (max_bytes val) (timeout_ms val)) -> (val)
-      (call-void "rt_w1s_ux_sb_chk")
-      (let ((mw i64 (val->i64 max_bytes)) (tw i64 (val->i64 timeout_ms)))
-        $__0
-        (let ((mb i64 (sar mw 3)) (tm i64 (sar tw 3)))
+                  ;; Non-blocking green-actor wrapper for (unix-read-line h).
+                  (routine "rt_acr_unix_read_line" ((h val)) -> (val) (tailcall "rt_acr_ux_read_line_impl" h 16777216 -1))
+                  ;; Non-blocking green-actor wrapper for (unix-read-line-bounded h max-bytes timeout-ms).
+                  (routine "rt_acr_unix_read_line_bounded" ((h val) (max_bytes val) (timeout_ms val)) ->
+                    (val) (call-void "rt_w1s_ux_sb_chk")
+                    (let ((mw i64 (val->i64 max_bytes)) (tw i64 (val->i64 timeout_ms))) $__0
+                      (let ((mb i64 (sar mw 3)) (tm i64 (sar tw 3)))
           (if (or (< mb 1) (> mb 16777216) (< tm 1) (> tm 60000)) (progn (call-void "rt_prim_oob") (ret (nil))))
           (tailcall "rt_acr_ux_read_line_impl" h mb tm))))
-
-    ;; Shared non-blocking green-actor writer for unix-write and unix-write-bounded.
-    (routine "rt_acr_ux_write_impl" ((h val) (s val) (tmo_ms i64)) -> (val)
-      (let ((hw i64 (val->i64 h)) (sw i64 (val->i64 s)))
-        $__1
-        $__2
-        (let ((fd i64 (call "rt_w1s_ux_fd_get" (sar hw 3) 0)))
-          (if (< fd 0) (ret (nil)))
-          (let ((deadline i64 -1))
-            $__3
-            (let* ((slen i64 (load i64 (i64->ptr (- (val->i64 s) 2)) 8))
-                   (off i64 0) (ok i64 1))
-              (while (< off slen)
-                (if (>= deadline 0) (if (<= (- deadline (call "rt_acr_now_ns")) 0) (progn (set! ok 0) (break))))
-                ;; MSG_NOSIGNAL(16384) | MSG_DONTWAIT(64) = 16448; recompute buf from rooted val s.
-                (let* ((p i64 (+ (+ (- (val->i64 s) 2) 16) off))
+                  ;; Shared non-blocking green-actor writer for unix-write and unix-write-bounded.
+                  (routine "rt_acr_ux_write_impl" ((h val) (s val) (tmo_ms i64)) -> (val)
+                    (let ((hw i64 (val->i64 h)) (sw i64 (val->i64 s))) $__1 $__2
+                      (let ((fd i64 (call "rt_w1s_ux_fd_get" (sar hw 3) 0))) (if (< fd 0) (ret (nil)))
+                        (let ((deadline i64 -1)) $__3
+                          (let*
+                            ((slen i64 (load i64 (i64->ptr (- (val->i64 s) 2)) 8)) (off i64 0) (ok i64 1))
+                            (while (< off slen)
+                              (if (>= deadline 0) (if (<= (- deadline (call "rt_acr_now_ns")) 0) (progn (set! ok 0) (break))))
+                              ;; MSG_NOSIGNAL(16384) | MSG_DONTWAIT(64) = 16448; recompute buf from rooted val s.
+                              (let*
+                                ((p i64 (+ (+ (- (val->i64 s) 2) 16) off))
                        (rc i64 (sys sendto fd p (- slen off) 16448 0 0)))
-                  (if (== rc -4) (continue))
-                  (if (== rc -11) $__4)
-                  (if (<= rc 0) (progn (set! ok 0) (break)))
-                  (set! off (+ off rc))))
-              (call-void "rt_acr_reactor_del_fd" fd 1)
-              (sys-void close fd)
-              (ret (if (!= ok 0) (true) (nil))))))))
-
-    ;; Non-blocking green-actor wrapper for (unix-write h s).
-    (routine "rt_acr_unix_write" ((h val) (s val)) -> (val)
+                                (if (== rc -4) (continue)) (if (== rc -11) $__4)
+                                (if (<= rc 0) (progn (set! ok 0) (break))) (set! off (+ off rc))))
+                            (call-void "rt_acr_reactor_del_fd" fd 1) (sys-void close fd)
+                            (ret (if (!= ok 0) (true) (nil))))
+                          )
+                        )
+                      )
+                    )
+                  ;; Non-blocking green-actor wrapper for (unix-write h s).
+                  (routine "rt_acr_unix_write" ((h val) (s val)) -> (val)
       (call-void "rt_w1s_ux_sb_chk")
       (tailcall "rt_acr_ux_write_impl" h s -1))
-
-    ;; Non-blocking green-actor wrapper for (unix-write-bounded h s timeout-ms).
-    (routine "rt_acr_unix_write_bounded" ((h val) (s val) (timeout_ms val)) -> (val)
-      (call-void "rt_w1s_ux_sb_chk")
-      (let ((tw i64 (val->i64 timeout_ms)))
-        $__5
-        (let ((tm i64 (sar tw 3)))
+                  ;; Non-blocking green-actor wrapper for (unix-write-bounded h s timeout-ms).
+                  (routine "rt_acr_unix_write_bounded" ((h val) (s val) (timeout_ms val)) -> (val)
+                    (call-void "rt_w1s_ux_sb_chk")
+                    (let ((tw i64 (val->i64 timeout_ms))) $__5
+                      (let ((tm i64 (sar tw 3)))
           (if (or (< tm 1) (> tm 60000)) (progn (call-void "rt_prim_oob") (ret (nil))))
           (tailcall "rt_acr_ux_write_impl" h s tm))))
-
-    ;; Non-blocking green-actor wrapper for (unix-close h).
-    (routine "rt_acr_unix_close" ((h val)) -> (val)
-      (call-void "rt_w1s_ux_sb_chk")
-      (let ((hw i64 (val->i64 h)))
-        $__6
-        (let* ((uh i64 (sar hw 3))
-               (fd i64 (call "rt_w1s_ux_fd_get" uh 1)))
-          (if (< fd 0) (ret (nil)))
-          (sys-void shutdown fd 2)
-          (call-void "rt_acr_reactor_cancel_key" (or (shl 1 62) (+ uh 1))) (call-void "rt_acr_reactor_del_fd" fd 1)
-          (sys-void close fd)
-          (ret (true)))))
-    ) '($__0 $__1 $__2 $__3 $__4 $__5 $__6) (list (xa-acr-rn-chk-tag '(mw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-chk-tag '(hw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-chk-tag '(sw) 2 "rt_err_not_str" '(ret (nil))) (xa-acr-rn-ux-deadline '(progn (sys-void close fd) (ret (nil)))) (xa-acr-rn-ux-eagain-wait 4 'ok 0) (xa-acr-rn-chk-tag '(tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-chk-tag '(hw) 0 "rt_err_not_num" '(ret (nil))))))
+                  ;; Non-blocking green-actor wrapper for (unix-close h).
+                  (routine "rt_acr_unix_close" ((h val)) -> (val) (call-void "rt_w1s_ux_sb_chk")
+                    (let ((hw i64 (val->i64 h))) $__6
+                      (let* ((uh i64 (sar hw 3)) (fd i64 (call "rt_w1s_ux_fd_get" uh 1)))
+                        (if (< fd 0) (ret (nil))) (sys-void shutdown fd 2)
+                        (call-void "rt_acr_reactor_cancel_key" (or (shl 1 62) (+ uh 1)))
+                        (call-void "rt_acr_reactor_del_fd" fd 1) (sys-void close fd) (ret (true)))))) '($__0 $__1 $__2 $__3 $__4 $__5 $__6) (list (xa-acr-rn-chk-tag '(mw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-chk-tag '(hw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-chk-tag '(sw) 2 "rt_err_not_str" '(ret (nil))) (xa-acr-rn-ux-deadline '(progn (sys-void close fd) (ret (nil)))) (xa-acr-rn-ux-eagain-wait 4 'ok 0) (xa-acr-rn-chk-tag '(tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-chk-tag '(hw) 0 "rt_err_not_num" '(ret (nil))))))
 
 ;; Return Alien-S v2 routines for all 8 non-blocking green-actor unix-* builtins.
 (def xa-acr-reactor-unix-routines ()
@@ -509,57 +443,49 @@
 ;; Emit the owned handle table lock, publication, slot lookup and liveness checks.
 (def- xa-acr-reactor-tcp-table-routines ()
   (xa-air-rt-tmpl-s2 '(
-    ;; Owned TCP/UDP handle table: 1,048,576 cache-line-separated slots (64 MiB MAP_NORESERVE, demand-paged,
-    ;; MADV_NOHUGEPAGE), lazily mapped at acr_tcp_fd_tbl.
-    ;;   +0  generation of the slot's newest handle (0 = never published), bumped by every publish
-    ;;   +8  state: bits 0..20 fd + 1 (0 = free slot, fd < 1048576), bit 21 CLOSING, bit 22 PINNED_EVER,
-    ;;              bits 23..50 in-flight reference count (28b), bits 51..53 borrow count (3b),
-    ;;              bits 54..62 single-owner worker id + 1 (9b, 1..256), bit 63 always 0
-    ;;   +48 original owner epoch (nonnegative), retired (-1), or duplex TX epoch (<= -2), tagged
-    ;;   +56 duplex RX epoch, tagged; both owner words are zeroed by every publish
-    ;; A handle is slot | (generation << 20) with generation 1..2^40-1, a fixnum below 2^60: a closed handle
-    ;; cannot alias a newer socket that reused its slot until 2^40 - 1 later publishes of that slot, and close
-    ;; keys (h + 1 <= 2^60) never collide with the bit-62-tagged Unix socket keys. Steady-state borrow/release
-    ;; uses lock-free CAS on +8 (with post-CAS +0 generation re-check) and 64-stripe cache-line locks only for
-    ;; slot publish, CLOSING publication, and final close.
-    ;; Return the striped lock address for handle or slot index h. Adjacent socket slots use distinct
-    ;; cache lines, removing global table contention and false sharing from TCP/UDP reference operations.
-    (routine "rt_acr_tcp_fd_lock_ptr" ((h i64)) -> (i64)
+                  ;; Owned TCP/UDP handle table: 1,048,576 cache-line-separated slots (64 MiB MAP_NORESERVE, demand-paged,
+                  ;; MADV_NOHUGEPAGE), lazily mapped at acr_tcp_fd_tbl.
+                  ;;   +0  generation of the slot's newest handle (0 = never published), bumped by every publish
+                  ;;   +8  state: bits 0..20 fd + 1 (0 = free slot, fd < 1048576), bit 21 CLOSING, bit 22 PINNED_EVER,
+                  ;;              bits 23..50 in-flight reference count (28b), bits 51..53 borrow count (3b),
+                  ;;              bits 54..62 single-owner worker id + 1 (9b, 1..256), bit 63 always 0
+                  ;;   +48 original owner epoch (nonnegative), retired (-1), or duplex TX epoch (<= -2), tagged
+                  ;;   +56 duplex RX epoch, tagged; both owner words are zeroed by every publish
+                  ;; A handle is slot | (generation << 20) with generation 1..2^40-1, a fixnum below 2^60: a closed handle
+                  ;; cannot alias a newer socket that reused its slot until 2^40 - 1 later publishes of that slot, and close
+                  ;; keys (h + 1 <= 2^60) never collide with the bit-62-tagged Unix socket keys. Steady-state borrow/release
+                  ;; uses lock-free CAS on +8 (with post-CAS +0 generation re-check) and 64-stripe cache-line locks only for
+                  ;; slot publish, CLOSING publication, and final close.
+                  ;; Return the striped lock address for handle or slot index h. Adjacent socket slots use distinct
+                  ;; cache lines, removing global table contention and false sharing from TCP/UDP reference operations.
+                  (routine "rt_acr_tcp_fd_lock_ptr" ((h i64)) -> (i64)
       (attrs noguard)
       (ret (+ (sym-addr "acr_tcp_fd_locks") (shl (and h 63) 6))))
-    ;; Register an owned TCP listener socket fd in a free slot.
-    (routine "rt_acr_tcp_fd_publish" ((fd i64)) -> (val) (attrs noguard) (tailcall "rt_acr_tcp_fd_publish_kind" fd 0))
-
-    ;; Register an owned connected stream socket fd: only these may take rt_acr_tcp_read drain tokens (a datagram
-    ;; socket stays readable after a short read).
-    (routine "rt_acr_tcp_fd_publish_stream" ((fd i64)) -> (val)
+                  ;; Register an owned TCP listener socket fd in a free slot.
+                  (routine "rt_acr_tcp_fd_publish" ((fd i64)) -> (val) (attrs noguard) (tailcall "rt_acr_tcp_fd_publish_kind" fd 0))
+                  ;; Register an owned connected stream socket fd: only these may take rt_acr_tcp_read drain tokens (a datagram
+                  ;; socket stays readable after a short read).
+                  (routine "rt_acr_tcp_fd_publish_stream" ((fd i64)) -> (val)
       (attrs noguard)
       (tailcall "rt_acr_tcp_fd_publish_kind" fd 1))
-
-    ;; Register an owned socket fd in a free slot (bumping that slot's generation), recording kind at +24 (0 = listener,
-    ;; 1 = connected stream, 2 = datagram). Returns the fixnum handle, or nil (closing fd) if the table is full or allocation fails.
-    (routine "rt_acr_tcp_fd_publish_kind" ((fd i64) (kind i64)) -> (val)
-      (attrs noguard)
-      (if (or (< fd 0) (u>= fd 1048576)) (progn (if (>= fd 0) (sys-void close fd)) (ret (nil))))
-      (let* ((tp i64 (sym-addr "acr_tcp_fd_tbl"))
-             (tbl i64 (load-acq i64 (i64->ptr tp) 0)))
-        (if (== tbl 0)
-          (let ((init_lk i64 (sym-addr "acr_tcp_fd_lock")))
-            ;; Only lazy table creation remains globally serialized. Slot publication uses its stripe.
-            (call-void "rt_spin_lock" init_lk) (set! tbl (load i64 (i64->ptr tp) 0))
-            (if (== tbl 0)
-              (progn
-                (set! tbl (sys mmap 0 67108864 3 16418 -1 0))
-                (if (or (<= tbl 0) (u> tbl -4096))
+                  ;; Register an owned socket fd in a free slot (bumping that slot's generation), recording kind at +24 (0 = listener,
+                  ;; 1 = connected stream, 2 = datagram). Returns the fixnum handle, or nil (closing fd) if the table is full or allocation fails.
+                  (routine "rt_acr_tcp_fd_publish_kind" ((fd i64) (kind i64)) -> (val) (attrs noguard)
+                    (if (or (< fd 0) (u>= fd 1048576)) (progn (if (>= fd 0) (sys-void close fd)) (ret (nil))))
+                    (let* ((tp i64 (sym-addr "acr_tcp_fd_tbl")) (tbl i64 (load-acq i64 (i64->ptr tp) 0)))
+                      (if (== tbl 0)
+                        (let ((init_lk i64 (sym-addr "acr_tcp_fd_lock")))
+                          ;; Only lazy table creation remains globally serialized. Slot publication uses its stripe.
+                          (call-void "rt_spin_lock" init_lk) (set! tbl (load i64 (i64->ptr tp) 0))
+                          (if (== tbl 0)
+                            (progn (set! tbl (sys mmap 0 67108864 3 16418 -1 0))
+                              (if (or (<= tbl 0) (u> tbl -4096))
                   (progn (call-void "rt_spin_unlock" init_lk) (sys-void close fd) (ret (nil))))
-                (impl (linux-kernel (call "rt_acr_madvise" tbl 67108864 15)) (portable (progn)))
-                ;; Register Linux PRIVATE_EXPEDITED membarrier once before publishing tbl so every thread that
-                ;; observes tbl via load-acq also observes the immutable per-worker hazard-pin table.
-                (impl
-                  (apple (progn))
-                  (android (progn))
-                  (windows (progn))
-                  (portable
+                              (impl (linux-kernel (call "rt_acr_madvise" tbl 67108864 15)) (portable (progn)))
+                              ;; Register Linux PRIVATE_EXPEDITED membarrier once before publishing tbl so every thread that
+                              ;; observes tbl via load-acq also observes the immutable per-worker hazard-pin table.
+                              (impl (apple (progn)) (android (progn)) (windows (progn))
+                                (portable
                     (if (and (== (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0) (!= (tc-load sandbox) 2)
                              (== (call "rt_acr_sys_membarrier" 16 0) 0))
                       (let ((pins i64 (sys mmap 0 16384 3 34 -1 0)))
@@ -567,15 +493,15 @@
                           (progn
                             (store-rel i64 (i64->ptr (sym-addr "acr_tcp_fd_pins_raw")) 0 pins)
                             (store-rel i64 (i64->ptr (sym-addr "acr_tcp_fd_pins")) 0 pins)))))))
-                (store-rel i64 (i64->ptr tp) 0 tbl)))
-            (call-void "rt_spin_unlock" init_lk)))
-        (let ((start i64 (and fd 1048575))
-              (step i64 0)
-              (h i64 -1))
-            ;; Probe directly at fd & 1048575 first (OS fds are unique) with an unlocked empty precheck so concurrent
-            ;; acceptors spread across distinct stripes in O(1) without contending on occupied slots.
-            (while (< step 1048576)
-              (let* ((i i64 (and (+ start step) 1048575))
+                              (store-rel i64 (i64->ptr tp) 0 tbl))
+                            )
+                          (call-void "rt_spin_unlock" init_lk))
+                        )
+                      (let ((start i64 (and fd 1048575)) (step i64 0) (h i64 -1))
+                        ;; Probe directly at fd & 1048575 first (OS fds are unique) with an unlocked empty precheck so concurrent
+                        ;; acceptors spread across distinct stripes in O(1) without contending on occupied slots.
+                        (while (< step 1048576)
+                          (let* ((i i64 (and (+ start step) 1048575))
                      (ep i64 (+ tbl (shl i 6))))
                 (if (== (load-acq i64 (i64->ptr ep) 8) 0)
                   (let ((lk i64 (call "rt_acr_tcp_fd_lock_ptr" i)))
@@ -601,35 +527,27 @@
                         (store-rel i64 (i64->ptr ep) 8 (+ fd 1))
                         (set! h (or i (shl gen 20)))))
                     (call-void "rt_spin_unlock" lk))))
-              (if (>= h 0) (break))
-              (set! step (+ step 1)))
-            (if (< h 0) (progn (sys-void close fd) (ret (nil))))
-            (ret (fix-word (shl h 3))))))
-
-    ;; Return the address of handle h's slot when h names the live (not CLOSING) generation in it, else 0.
-    ;; Caller MUST hold h's rt_acr_tcp_fd_lock_ptr stripe.
-    (routine "rt_acr_tcp_fd_slot_locked" ((h i64)) -> (i64)
-      (attrs noguard)
-      (if $__0 (ret 0))
-      (let ((tbl i64 (load i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0)))
-        (if (== tbl 0) (ret 0))
-        (let* ((ep i64 (+ tbl (shl (and h 1048575) 6)))
-               (st i64 (load i64 (i64->ptr ep) 8)))
-          (if (or (== (and st 2097151) 0) (!= (and st 2097152) 0) (!= (load i64 (i64->ptr ep) 0) (shr h 20))) (ret 0))
-          (ret ep))))
-
-    ;; Return 1 iff handle h is open and not CLOSING. The acquire snapshots are sufficient because a
-    ;; close racing after this check must take the fd's shard lock before it can cancel the new waiter.
-    (routine "rt_acr_tcp_fd_live_p" ((h i64)) -> (i64)
-      (attrs noguard)
-      (if $__1 (ret 0))
-      (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0)))
+                          (if (>= h 0) (break)) (set! step (+ step 1)))
+                        (if (< h 0) (progn (sys-void close fd) (ret (nil)))) (ret (fix-word (shl h 3))))
+                      )
+                    )
+                  ;; Return the address of handle h's slot when h names the live (not CLOSING) generation in it, else 0.
+                  ;; Caller MUST hold h's rt_acr_tcp_fd_lock_ptr stripe.
+                  (routine "rt_acr_tcp_fd_slot_locked" ((h i64)) -> (i64) (attrs noguard) (if $__0 (ret 0))
+                    (let ((tbl i64 (load i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0)))
+                      (if (== tbl 0) (ret 0))
+                      (let* ((ep i64 (+ tbl (shl (and h 1048575) 6))) (st i64 (load i64 (i64->ptr ep) 8)))
+                        (if (or (== (and st 2097151) 0) (!= (and st 2097152) 0) (!= (load i64 (i64->ptr ep) 0) (shr h 20))) (ret 0))
+                        (ret ep))))
+                  ;; Return 1 iff handle h is open and not CLOSING. The acquire snapshots are sufficient because a
+                  ;; close racing after this check must take the fd's shard lock before it can cancel the new waiter.
+                  (routine "rt_acr_tcp_fd_live_p" ((h i64)) -> (i64) (attrs noguard) (if $__1 (ret 0))
+                    (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0)))
         (if (== tbl 0) (ret 0))
         (let* ((ep i64 (+ tbl (shl (and h 1048575) 6)))
                (st i64 (load-acq i64 (i64->ptr ep) 8))
                (gen i64 (load-acq i64 (i64->ptr ep) 0)))
-          (ret (if (and (!= (and st 2097151) 0) (== (and st 2097152) 0) (== gen (shr h 20))) 1 0)))))
-    ) '($__0 $__1) (xa-acr-rn-h-bad-p 'h) (xa-acr-rn-h-bad-p 'h)))
+          (ret (if (and (!= (and st 2097151) 0) (== (and st 2097152) 0) (== gen (shr h 20))) 1 0)))))) '($__0 $__1) (xa-acr-rn-h-bad-p 'h) (xa-acr-rn-h-bad-p 'h)))
 
 ;; Emit asymmetric-barrier per-worker hazard unpin helper.
 (def- xa-acr-reactor-tcp-pin-routines ()
@@ -641,14 +559,12 @@ shl($x6 cw 72)6))0 0))))))"))
 ;; Emit handle reference get and take routines.
 (def- xa-acr-reactor-tcp-ref-routines ()
   (xa-air-rt-tmpl-s1 '(
-    ;; Borrow live handle h's OS fd for one operation. A CAS reference increment on +8 keeps the slot
-    ;; and fd stable without taking a contended lock; post-CAS +0 re-check eliminates any 40-bit ABA window.
-    ;; The caller MUST drop the reference with rt_acr_tcp_fd_put. Returns -1 for invalid/stale handles.
-    ;; Cap at 268435454 (not 268435455) so one ref is always reserved for the closer's rt_acr_tcp_fd_take.
-    (routine "rt_acr_tcp_fd_get" ((h i64)) -> (i64)
-      (attrs noguard)
-      (if $__0 (ret -1))
-      (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0)))
+                  ;; Borrow live handle h's OS fd for one operation. A CAS reference increment on +8 keeps the slot
+                  ;; and fd stable without taking a contended lock; post-CAS +0 re-check eliminates any 40-bit ABA window.
+                  ;; The caller MUST drop the reference with rt_acr_tcp_fd_put. Returns -1 for invalid/stale handles.
+                  ;; Cap at 268435454 (not 268435455) so one ref is always reserved for the closer's rt_acr_tcp_fd_take.
+                  (routine "rt_acr_tcp_fd_get" ((h i64)) -> (i64) (attrs noguard) (if $__0 (ret -1))
+                    (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0)))
         (if (== tbl 0) (ret -1))
         (let ((ep i64 (+ tbl (shl (and h 1048575) 6)))
               (want_gen i64 (shr h 20))
@@ -686,20 +602,15 @@ shl($x6 cw 72)6))0 0))))))"))
                       (if (== g2 want_gen)
                         (progn (set! fd_res (- (and st 2097151) 1)) (set! done 1))
                         (progn (call-void "rt_acr_tcp_fd_put" (or (and h 1048575) (shl g2 20))) (ret -1)))))))))
-          (ret fd_res))))
-
-    ;; Mark live handle h CLOSING (new borrows fail), take the closer's reference, and (only if PINNED_EVER bit 22
-    ;; was ever promoted on this generation) run PRIVATE_EXPEDITED membarrier and drain worker hazard pins before
-    ;; returning the OS fd (-1 if not live). Unpromoted short-lived handles, listeners and UDP skip membarrier.
-    (routine "rt_acr_tcp_fd_take" ((h i64)) -> (i64)
-      (attrs noguard)
-      (let ((lk i64 (call "rt_acr_tcp_fd_lock_ptr" h)))
-        (call-void "rt_spin_lock" lk)
-        (let ((ep i64 0)
-              (fd_res i64 -1)
-              (was_pinned i64 0)
-              (done i64 0))
-          (while (== done 0)
+          (ret fd_res)))
+                    )
+                  ;; Mark live handle h CLOSING (new borrows fail), take the closer's reference, and (only if PINNED_EVER bit 22
+                  ;; was ever promoted on this generation) run PRIVATE_EXPEDITED membarrier and drain worker hazard pins before
+                  ;; returning the OS fd (-1 if not live). Unpromoted short-lived handles, listeners and UDP skip membarrier.
+                  (routine "rt_acr_tcp_fd_take" ((h i64)) -> (i64) (attrs noguard)
+                    (let ((lk i64 (call "rt_acr_tcp_fd_lock_ptr" h))) (call-void "rt_spin_lock" lk)
+                      (let ((ep i64 0) (fd_res i64 -1) (was_pinned i64 0) (done i64 0))
+                        (while (== done 0)
             (set! ep (call "rt_acr_tcp_fd_slot_locked" h))
             (if (== ep 0) (progn (call-void "rt_spin_unlock" lk) (ret -1)))
             (let ((st i64 (load-acq i64 (i64->ptr ep) 8)))
@@ -712,11 +623,11 @@ shl($x6 cw 72)6))0 0))))))"))
                     (set! was_pinned (if (!= (and st 4194304) 0) (and (shr st 54) 511) 0))
                     (set! fd_res (- (and st 2097151) 1))
                     (set! done 1))))))
-          (call-void "rt_spin_unlock" lk)
-          ;; Only the single promoted owner worker (was_pinned == wid+1) can ever hold a hazard pin for h.
-          ;; When closing on that exact worker thread, no concurrent pinned read/write is possible (0 membarrier);
-          ;; cross-worker or main-thread closes run PRIVATE_EXPEDITED membarrier and drain only that owner's pin slot.
-          (if (and (> was_pinned 0) (<= was_pinned 256))
+                        (call-void "rt_spin_unlock" lk)
+                        ;; Only the single promoted owner worker (was_pinned == wid+1) can ever hold a hazard pin for h.
+                        ;; When closing on that exact worker thread, no concurrent pinned read/write is possible (0 membarrier);
+                        ;; cross-worker or main-thread closes run PRIVATE_EXPEDITED membarrier and drain only that owner's pin slot.
+                        (if (and (> was_pinned 0) (<= was_pinned 256))
             (let* ((cw_c i64 (load i64 (i64->ptr (+ (tc-load base) 122896)) 0))
                    (my_ow i64 (if (!= cw_c 0) (+ (load i64 (i64->ptr cw_c) 72) 1) 0)))
               (if (!= was_pinned my_ow)
@@ -735,15 +646,17 @@ shl($x6 cw 72)6))0 0))))))"))
                         (while (== (load-acq i64 (i64->ptr ps) 0) h)
                           (set! sp (+ sp 1))
                           (if (>= sp 1024) (progn (sys-void sched_yield) (set! sp 0)) (spin-hint))))))))))
-          (ret fd_res))))
-    ) '$__0 (xa-acr-rn-h-bad-p 'h)))
+                        (ret fd_res))
+                      )
+                    )
+                  ) '$__0 (xa-acr-rn-h-bad-p 'h)))
 
 ;; Emit handle reference release (split cold closing path from fast register-only CAS) and deadline helper.
 (def- xa-acr-reactor-tcp-put-routines ()
   (xa-air-rt-tmpl-s1 '(
-    ;; Cold closing path for rt_acr_tcp_fd_put when CLOSING is set and refs == 1: takes the stripe lock to
-    ;; exclude slot reuse while clearing +8, dropping any retired-ring spill, deleting from epoll and closing fd.
-    (routine "rt_acr_tcp_fd_put_close" ((h i64)) -> ()
+                  ;; Cold closing path for rt_acr_tcp_fd_put when CLOSING is set and refs == 1: takes the stripe lock to
+                  ;; exclude slot reuse while clearing +8, dropping any retired-ring spill, deleting from epoll and closing fd.
+                  (routine "rt_acr_tcp_fd_put_close" ((h i64)) -> ()
       (attrs noguard)
       (let* ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0))
              (ep i64 (+ tbl (shl (and h 1048575) 6)))
@@ -772,36 +685,28 @@ shl($x6 cw 72)6))0 0))))))"))
                 ;; Only a datagram close waits for its ring release: TCP shuts the socket down first.
                 (call-void "rt_acr_reactor_del_fd" cfd dgram)
                 (sys-void close cfd)))))))
-
-    ;; Drop one reference with a lock-free register-only CAS on steady-state operations; tailcall the cold
-    ;; stripe-locked close routine only when releasing the final reference of a CLOSING handle.
-    (routine "rt_acr_tcp_fd_put" ((h i64)) -> ()
-      (attrs noguard)
-      (if $__0 (ret))
-      (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0)))
-        (if (== tbl 0) (ret))
-        (let ((ep i64 (+ tbl (shl (and h 1048575) 6)))
-              (want_gen i64 (shr h 20)))
-          (while (== 1 1)
+                  ;; Drop one reference with a lock-free register-only CAS on steady-state operations; tailcall the cold
+                  ;; stripe-locked close routine only when releasing the final reference of a CLOSING handle.
+                  (routine "rt_acr_tcp_fd_put" ((h i64)) -> () (attrs noguard) (if $__0 (ret))
+                    (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0)))
+                      (if (== tbl 0) (ret))
+                      (let ((ep i64 (+ tbl (shl (and h 1048575) 6))) (want_gen i64 (shr h 20)))
+                        (while (== 1 1)
             (let* ((st i64 (load-acq i64 (i64->ptr ep) 8))
                    (refs i64 (and (shr st 23) 268435455)))
               (if (or (== (and st 2097151) 0) (== refs 0) (!= (load-acq i64 (i64->ptr ep) 0) want_gen)) (ret))
               (if (and (!= (and st 2097152) 0) (== refs 1)) (tailcall "rt_acr_tcp_fd_put_close" h))
               (let-mv ((seen i64) (ok b1)) (cas i64 (i64->ptr ep) 8 st (- st 8388608)) (if ok (ret))))))))
-
-    ;; Compute the absolute reactor deadline for one EAGAIN wait under a timeout_ms > 0 operation:
-    ;; deadline (lazily set from the first EAGAIN, so fast paths never read the clock) is returned with
-    ;; the wait deadline rounded up to whole milliseconds, or (-1 -1) once the operation has timed out.
-    (routine "rt_acr_net_wait_dl" ((deadline i64) (tmo_ms i64)) -> (i64 i64)
-      (attrs noguard)
-      (let ((now i64 (call "rt_acr_now_ns")))
-        (if (< now 0) (ret -1 -1))
-        (let ((dl0 i64 (if (< deadline 0) (+ now (* (if (> tmo_ms 86400000) 86400000 tmo_ms) 1000000)) deadline)))
+                  ;; Compute the absolute reactor deadline for one EAGAIN wait under a timeout_ms > 0 operation:
+                  ;; deadline (lazily set from the first EAGAIN, so fast paths never read the clock) is returned with
+                  ;; the wait deadline rounded up to whole milliseconds, or (-1 -1) once the operation has timed out.
+                  (routine "rt_acr_net_wait_dl" ((deadline i64) (tmo_ms i64)) -> (i64 i64) (attrs noguard)
+                    (let ((now i64 (call "rt_acr_now_ns"))) (if (< now 0) (ret -1 -1))
+                      (let ((dl0 i64 (if (< deadline 0) (+ now (* (if (> tmo_ms 86400000) 86400000 tmo_ms) 1000000)) deadline)))
           (let ((left i64 (- dl0 now)))
             (if (<= left 0) (ret -1 -1))
             (let ((wms i64 (sdiv (+ left 999999) 1000000)))
-              (ret dl0 (+ now (* (if (< wms 1) 1 wms) 1000000))))))))
-    ) '$__0 (xa-acr-rn-h-bad-p 'h)))
+              (ret dl0 (+ now (* (if (< wms 1) 1 wms) 1000000))))))))) '$__0 (xa-acr-rn-h-bad-p 'h)))
 
 ;; Emit the owner-epoch CAS that lib/acr_tls.aln uses to reject stale or handed-off TLS connection states.
 (def- xa-acr-reactor-tcp-owner-routines ()
@@ -819,80 +724,60 @@ ok(true)(nil))))))))"))
 ;; Emit the connect wait and IPv4 listen variants.
 (def- xa-acr-reactor-tcp-listen-routines ()
   (xa-air-rt-tmpl-s3 '(
-    ;; Wait for a non-blocking connect on raw fd to finish, bounded by deadline (tmo_ms > 0) or not at
-    ;; all (tmo_ms < 0). Readiness counts only when SO_ERROR is clear and a zero-timeout ppoll reports
-    ;; POLLOUT without POLLERR/POLLHUP, so a stale batch event for a recycled fd number cannot pass off a
-    ;; still-connecting socket as connected. Returns 1 when connected, 0 on error or timeout.
-    (routine "rt_acr_connect_wait" ((fd i64) (tmo_ms i64) (deadline i64)) -> (i64)
-      (attrs noguard)
-      (if (== tmo_ms 0) (ret 0))
-      (let ((so_err i64 (ptr->i64 (alloca 8)))
-            (optlen i64 (ptr->i64 (alloca 8)))
-            (pfd i64 (ptr->i64 (alloca 8)))
-            (ts i64 (ptr->i64 (alloca 16))))
-        (store i32 (i64->ptr pfd) 0 (trunc i32 fd)) (store i16 (i64->ptr pfd) 4 (trunc i16 4))
-        (store i64 (i64->ptr ts) 0 0) (store i64 (i64->ptr ts) 8 0)
-        (while (== 1 1)
-          (store i16 (i64->ptr pfd) 6 (trunc i16 0))
-          (if (> (sys ppoll pfd 1 ts 0 8) 0)
-            (let ((rev i64 (zext i64 (load i16 (i64->ptr pfd) 6))))
-              (if (!= (and rev 24) 0) (ret 0))
-              (if (!= (and rev 4) 0)
-                (progn
-                  (store i32 (i64->ptr so_err) 0 (trunc i32 0)) (store i32 (i64->ptr optlen) 0 (trunc i32 4))
-                  $__0
-                  (ret 1)))))
-          (let ((wms i64 -1))
-            (if (> tmo_ms 0)
-              (let ((left i64 (- deadline (call "rt_acr_now_ns"))))
-                (if (<= left 0) (ret 0))
-                (set! wms (sdiv (+ left 999999) 1000000))
-                (if (< wms 1) (set! wms 1))))
-            (if (<= (call "rt_acr_reactor_wait_fd" fd 4 wms) 0) (ret 0))))
-        (ret 0)))
-
-    ;; Publish listening socket lfd as (cons handle_fixnum port_fixnum), reading its bound port via getsockname.
-    (routine "rt_acr_tcp_listen_publish" ((lfd i64) (salen i64)) -> (val)
-      (let ((sa_out_i i64 (ptr->i64 (alloca 32)))
-            (alen_i i64 (ptr->i64 (alloca 8))))
-        (memset (i64->ptr sa_out_i) 0 32)
-        (store i32 (i64->ptr alen_i) 0 (trunc i32 salen))
-        (if (< (call "rt_acr_sys_getsockname" lfd sa_out_i alen_i) 0) (progn (sys-void close lfd) (ret (nil))))
-        (let* ((hi i64 (zext i64 (load i8 (i64->ptr sa_out_i) 2)))
+                  ;; Wait for a non-blocking connect on raw fd to finish, bounded by deadline (tmo_ms > 0) or not at
+                  ;; all (tmo_ms < 0). Readiness counts only when SO_ERROR is clear and a zero-timeout ppoll reports
+                  ;; POLLOUT without POLLERR/POLLHUP, so a stale batch event for a recycled fd number cannot pass off a
+                  ;; still-connecting socket as connected. Returns 1 when connected, 0 on error or timeout.
+                  (routine "rt_acr_connect_wait" ((fd i64) (tmo_ms i64) (deadline i64)) -> (i64)
+                    (attrs noguard) (if (== tmo_ms 0) (ret 0))
+                    (let
+                      ((so_err i64 (ptr->i64 (alloca 8))) (optlen i64 (ptr->i64 (alloca 8)))
+                        (pfd i64 (ptr->i64 (alloca 8))) (ts i64 (ptr->i64 (alloca 16))))
+                      (store i32 (i64->ptr pfd) 0 (trunc i32 fd)) (store i16 (i64->ptr pfd) 4 (trunc i16 4))
+                      (store i64 (i64->ptr ts) 0 0) (store i64 (i64->ptr ts) 8 0)
+                      (while (== 1 1) (store i16 (i64->ptr pfd) 6 (trunc i16 0))
+                        (if (> (sys ppoll pfd 1 ts 0 8) 0)
+                          (let ((rev i64 (zext i64 (load i16 (i64->ptr pfd) 6))))
+                            (if (!= (and rev 24) 0) (ret 0))
+                            (if (!= (and rev 4) 0)
+                              (progn (store i32 (i64->ptr so_err) 0 (trunc i32 0))
+                                (store i32 (i64->ptr optlen) 0 (trunc i32 4)) $__0 (ret 1)))))
+                        (let ((wms i64 -1))
+                          (if (> tmo_ms 0)
+                            (let ((left i64 (- deadline (call "rt_acr_now_ns")))) (if (<= left 0) (ret 0))
+                              (set! wms (sdiv (+ left 999999) 1000000)) (if (< wms 1) (set! wms 1))))
+                          (if (<= (call "rt_acr_reactor_wait_fd" fd 4 wms) 0) (ret 0))))
+                      (ret 0)))
+                  ;; Publish listening socket lfd as (cons handle_fixnum port_fixnum), reading its bound port via getsockname.
+                  (routine "rt_acr_tcp_listen_publish" ((lfd i64) (salen i64)) -> (val)
+                    (let ((sa_out_i i64 (ptr->i64 (alloca 32))) (alen_i i64 (ptr->i64 (alloca 8))))
+                      (memset (i64->ptr sa_out_i) 0 32) (store i32 (i64->ptr alen_i) 0 (trunc i32 salen))
+                      (if (< (call "rt_acr_sys_getsockname" lfd sa_out_i alen_i) 0) (progn (sys-void close lfd) (ret (nil))))
+                      (let* ((hi i64 (zext i64 (load i8 (i64->ptr sa_out_i) 2)))
                (lo i64 (zext i64 (load i8 (i64->ptr sa_out_i) 3)))
                (bport i64 (or (shl hi 8) lo))
                (pub val (call "rt_acr_tcp_fd_publish" lfd)))
           (if (== (val->i64 pub) 7) (ret (nil)))
           (tailcall "rt_b_cons" pub (fix-word (shl bport 3))))))
-
-    $__1
-    $__2
-    ) '($__0 $__1 $__2) (xa-acr-rn-so-err-chk 'fd 'so_err 'optlen '(load i32 (i64->ptr so_err) 0) '(ret 0)) (xa-acr-rn-tcp-listen-routine "rt_acr_tcp_listen" nil nil) (xa-acr-rn-tcp-listen-routine "rt_acr_tcp_listen_reuseport" nil t)))
+                  $__1 $__2) '($__0 $__1 $__2) (xa-acr-rn-so-err-chk 'fd 'so_err 'optlen '(load i32 (i64->ptr so_err) 0) '(ret 0)) (xa-acr-rn-tcp-listen-routine "rt_acr_tcp_listen" nil nil) (xa-acr-rn-tcp-listen-routine "rt_acr_tcp_listen_reuseport" nil t)))
 
 ;; Emit IPv6 reuseport listen, accept, connect and the read entry point.
 (def- xa-acr-reactor-tcp-accept-routines ()
-  (xa-air-rt-tmpl-s3 '(
-    $__0
-
-    ;; Non-blocking IPv4 TCP accept with optional timeout_ms (<0 = infinite).
-    (routine "rt_acr_tcp_accept" ((lfd_val val) (timeout_ms_val val)) -> (val)
-      (call-void "rt_w1s_chk_cap" 8)
-      (let ((lw i64 (val->i64 lfd_val)) (tw i64 (val->i64 timeout_ms_val)))
-        $__1
-        (let* ((lh i64 (sar lw 3))
-               (lfd i64 (call "rt_acr_tcp_fd_get" lh))
-               (tmo_ms i64 (sar tw 3))
-               (dp i64 (ptr->i64 (alloca 8))))
-          (if (< lfd 0) (ret (nil)))
-          (store i64 (i64->ptr dp) 0 -1)
-          (let ((cfd i64 (call "rt_acr_upb_accept" lh lfd tmo_ms dp)))
-            (if (== cfd -1000) (set! cfd (call "rt_acr_tcp_accept_poll" lh lfd tmo_ms (load i64 (i64->ptr dp) 0))))
-            (call-void "rt_acr_tcp_fd_put" lh)
-            (if (< cfd 0) (ret (nil)))
-            (tailcall "rt_acr_tcp_accept_publish" cfd)))))
-
-    ;; Preserve accept4 and readiness waits, draining any retired FIFO first.
-    (routine "rt_acr_tcp_accept_poll" ((lh i64) (lfd i64) (tmo_ms i64) (dl i64)) -> (i64)
+  (xa-air-rt-tmpl-s3 '($__0
+                  ;; Non-blocking IPv4 TCP accept with optional timeout_ms (<0 = infinite).
+                  (routine "rt_acr_tcp_accept" ((lfd_val val) (timeout_ms_val val)) -> (val)
+                    (call-void "rt_w1s_chk_cap" 8)
+                    (let ((lw i64 (val->i64 lfd_val)) (tw i64 (val->i64 timeout_ms_val))) $__1
+                      (let*
+                        ((lh i64 (sar lw 3)) (lfd i64 (call "rt_acr_tcp_fd_get" lh)) (tmo_ms i64 (sar tw 3))
+                          (dp i64 (ptr->i64 (alloca 8))))
+                        (if (< lfd 0) (ret (nil))) (store i64 (i64->ptr dp) 0 -1)
+                        (let ((cfd i64 (call "rt_acr_upb_accept" lh lfd tmo_ms dp)))
+                          (if (== cfd -1000) (set! cfd (call "rt_acr_tcp_accept_poll" lh lfd tmo_ms (load i64 (i64->ptr dp) 0))))
+                          (call-void "rt_acr_tcp_fd_put" lh) (if (< cfd 0) (ret (nil)))
+                          (tailcall "rt_acr_tcp_accept_publish" cfd)))))
+                  ;; Preserve accept4 and readiness waits, draining any retired FIFO first.
+                  (routine "rt_acr_tcp_accept_poll" ((lh i64) (lfd i64) (tmo_ms i64) (dl i64)) -> (i64)
       (attrs noguard)
       (let ((deadline i64 dl) (act i64 (load i64 (i64->ptr (+ (tc-load base) 122888)) 0)))
         (while (== 1 1)
@@ -916,17 +801,11 @@ ok(true)(nil))))))))"))
             (if (or (and (> tmo_ms 0) (< wdl 0))
                     (<= (call "rt_acr_reactor_wait_fd_tok" lfd 1 wdl (+ lh 1) tok) 0)) (ret -11))))
         (ret -11)))
-
-    ;; Apply TCP_NODELAY and publish ownership identically for the two accept backends.
-    (routine "rt_acr_tcp_accept_publish" ((cfd i64)) -> (val)
-      (attrs noguard)
-      (let ((one_i i64 (ptr->i64 (alloca 8))))
-        (store i32 (i64->ptr one_i) 0 (trunc i32 1))
-        (sys-void setsockopt cfd 6 1 one_i 4)
-        (tailcall "rt_acr_tcp_fd_publish_stream" cfd)))
-
-    $__2
-    ) '($__0 $__1 $__2) (xa-acr-rn-tcp-listen-routine "rt_acr_tcp6_listen_reuseport" t t) (xa-acr-rn-chk-tag '(lw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-tcp-connect-routine "rt_acr_tcp_connect" nil)))
+                  ;; Apply TCP_NODELAY and publish ownership identically for the two accept backends.
+                  (routine "rt_acr_tcp_accept_publish" ((cfd i64)) -> (val) (attrs noguard)
+                    (let ((one_i i64 (ptr->i64 (alloca 8)))) (store i32 (i64->ptr one_i) 0 (trunc i32 1))
+                      (sys-void setsockopt cfd 6 1 one_i 4) (tailcall "rt_acr_tcp_fd_publish_stream" cfd)))
+                  $__2) '($__0 $__1 $__2) (xa-acr-rn-tcp-listen-routine "rt_acr_tcp6_listen_reuseport" t t) (xa-acr-rn-chk-tag '(lw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-tcp-connect-routine "rt_acr_tcp_connect" nil)))
 
 ;; Emit the TCP read entry point with direct worker-pinned fast dispatch.
 (def- xa-acr-reactor-tcp-read-entry-routines ()
@@ -945,8 +824,8 @@ tbl_p 0))($x9(st0(load-acq i64(i64->ptr(+ tbl_p(shl(and th 1048575)6)))8))($x11(
 ;; Emit TCP write, sendfile entry and transfer liveness and deadline helpers.
 (def- xa-acr-reactor-tcp-write-routines ()
   (xa-air-rt-tmpl-s3 '(
-    ;; Slow/general TCP write loop taking a full CAS reference across EAGAIN parks and io_uring writes.
-    (routine "rt_acr_tcp_write_slow" ((th i64) (data_str val) (tmo_ms i64) (off0 i64)) -> (val)
+                  ;; Slow/general TCP write loop taking a full CAS reference across EAGAIN parks and io_uring writes.
+                  (routine "rt_acr_tcp_write_slow" ((th i64) (data_str val) (tmo_ms i64) (off0 i64)) -> (val)
       (let* ((fd i64 (call "rt_acr_tcp_fd_get" th))
              (slen i64 (load i64 (i64->ptr (- (val->i64 data_str) 2)) 8))
              (deadline i64 -1) (off i64 off0) (ok i64 1))
@@ -962,10 +841,9 @@ tbl_p 0))($x9(st0(load-acq i64(i64->ptr(+ tbl_p(shl(and th 1048575)6)))8))($x11(
             (set! off (+ off rc))))
         (call-void "rt_acr_tcp_fd_put" th)
         (ret (if (!= ok 0) (fix-word (shl off 3)) (nil)))))
-
-    ;; Frameless pinned single-shot TCP write fast path (zero calls, zero GC frame, zero atomic RMWs).
-    ;; Preserves the exact single-owner membarrier hazard-pin protocol; tailcalls rt_acr_tcp_write_slow on EAGAIN/partial/unpinned.
-    (routine "rt_acr_tcp_write_pinned" ((th i64) (data_str val) (tmo_ms i64) (pins i64) (cw i64)) -> (val)
+                  ;; Frameless pinned single-shot TCP write fast path (zero calls, zero GC frame, zero atomic RMWs).
+                  ;; Preserves the exact single-owner membarrier hazard-pin protocol; tailcalls rt_acr_tcp_write_slow on EAGAIN/partial/unpinned.
+                  (routine "rt_acr_tcp_write_pinned" ((th i64) (data_str val) (tmo_ms i64) (pins i64) (cw i64)) -> (val)
       (attrs noguard)
       (let ((tbl i64 (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0)))
         (if (== tbl 0) (ret (nil)))
@@ -989,17 +867,13 @@ tbl_p 0))($x9(st0(load-acq i64(i64->ptr(+ tbl_p(shl(and th 1048575)6)))8))($x11(
                   (if (> rc 0) (tailcall "rt_acr_tcp_write_slow" th data_str tmo_ms rc))
                   (ret (nil))))
               (progn (store-rel i64 (i64->ptr ps) 0 0) (tailcall "rt_acr_tcp_write_slow" th data_str tmo_ms 0)))))))
-
-    ;; Cold error trap for rt_acr_tcp_write so the hot entry stays a frameless leaf tailcall dispatcher.
-    (routine "rt_acr_tcp_write_err" ((kind i64)) -> (val)
-      (attrs noguard)
-      (if (== kind 0) (call-void "rt_err_not_num") (call-void "rt_err_not_str"))
-      (ret (nil)))
-
-    ;; Non-blocking IPv4 TCP write loop with MSG_NOSIGNAL|MSG_DONTWAIT (never raises SIGPIPE).
-    ;; Returns bytes written fixnum or nil on error/timeout. On a worker with membarrier pins active and
-    ;; io_uring off, dispatches straight to leaf-split rt_acr_tcp_write_pinned.
-    (routine "rt_acr_tcp_write" ((fd_val val) (data_str val) (timeout_ms_val val)) -> (val)
+                  ;; Cold error trap for rt_acr_tcp_write so the hot entry stays a frameless leaf tailcall dispatcher.
+                  (routine "rt_acr_tcp_write_err" ((kind i64)) -> (val) (attrs noguard)
+                    (if (== kind 0) (call-void "rt_err_not_num") (call-void "rt_err_not_str")) (ret (nil)))
+                  ;; Non-blocking IPv4 TCP write loop with MSG_NOSIGNAL|MSG_DONTWAIT (never raises SIGPIPE).
+                  ;; Returns bytes written fixnum or nil on error/timeout. On a worker with membarrier pins active and
+                  ;; io_uring off, dispatches straight to leaf-split rt_acr_tcp_write_pinned.
+                  (routine "rt_acr_tcp_write" ((fd_val val) (data_str val) (timeout_ms_val val)) -> (val)
       (attrs noguard)
       (if (and (== (tc-load sandbox) 2) (== (and (tc-load caps-mask) 8) 0)) (tailcall "rt_w2p_sb_cap_err_val"))
       (let ((fw i64 (val->i64 fd_val))
@@ -1021,85 +895,72 @@ tbl_p 0))($x9(st0(load-acq i64(i64->ptr(+ tbl_p(shl(and th 1048575)6)))8))($x11(
                                 (== (and (load-acq i64 (i64->ptr (sym-addr "acr_uring_p3_ok")) 0) 4) 0)))))
             (tailcall "rt_acr_tcp_write_pinned" th data_str tmo_ms pins cw))
           (tailcall "rt_acr_tcp_write_slow" th data_str tmo_ms 0))))
-
-    ;; Zero-copy file transfer hook (!io + !fs-ro) onto owned TCP handle fd_val: spec is the 5-slot vector
-    ;; #(1 path off cnt prefix) described at rt_acr_tcp_xfer. Returns the bytes written as a fixnum, -1 when
-    ;; path is not a regular file holding the requested bytes (nothing written), or nil on a bad handle,
-    ;; socket error, timeout or forced exit.
-    (routine "rt_acr_tcp_sendfile" ((fd_val val) (spec val) (timeout_ms_val val)) -> (val)
-      (call-void "rt_w1s_chk_cap" 8) (call-void "rt_w1s_chk_cap" 2)
-      (let ((fw i64 (val->i64 fd_val)) (sw i64 (val->i64 spec)) (tw i64 (val->i64 timeout_ms_val)))
-        $__1
-        $__2
-        (tailcall "rt_acr_tcp_xfer" fd_val spec timeout_ms_val 1)))
-
-    ;; Return 0 once the transfer of the current actor act must stop (a forced exit is pending, or the
-    ;; absolute deadline, >= 0 when set, has passed), else 1. Called between bounded transfer chunks.
-    (routine "rt_acr_xfer_live" ((act i64) (deadline i64)) -> (i64)
-      (attrs noguard)
-      (if (== (load-acq i64 (i64->ptr act) 192) 2) (ret 0))
-      (if (< deadline 0) (ret 1))
-      (let ((now i64 (call "rt_acr_now_ns")))
-        (ret (if (or (< now 0) (>= now deadline)) 0 1))))
-
-    ;; Absolute monotonic deadline of a whole transfer with timeout tmo_ms, fixed before its first syscall:
-    ;; -1 when tmo_ms <= 0 (none, or never wait), else now + tmo_ms (capped at one day), or 0 (already
-    ;; expired) if the clock cannot be read.
-    (routine "rt_acr_xfer_deadline" ((tmo_ms i64)) -> (i64)
-      (attrs noguard)
-      (if (<= tmo_ms 0) (ret -1))
-      (let ((now i64 (call "rt_acr_now_ns")))
+                  ;; Zero-copy file transfer hook (!io + !fs-ro) onto owned TCP handle fd_val: spec is the 5-slot vector
+                  ;; #(1 path off cnt prefix) described at rt_acr_tcp_xfer. Returns the bytes written as a fixnum, -1 when
+                  ;; path is not a regular file holding the requested bytes (nothing written), or nil on a bad handle,
+                  ;; socket error, timeout or forced exit.
+                  (routine "rt_acr_tcp_sendfile" ((fd_val val) (spec val) (timeout_ms_val val)) -> (val)
+                    (call-void "rt_w1s_chk_cap" 8) (call-void "rt_w1s_chk_cap" 2)
+                    (let
+                      ((fw i64 (val->i64 fd_val)) (sw i64 (val->i64 spec)) (tw i64 (val->i64 timeout_ms_val)))
+                      $__1 $__2 (tailcall "rt_acr_tcp_xfer" fd_val spec timeout_ms_val 1)))
+                  ;; Return 0 once the transfer of the current actor act must stop (a forced exit is pending, or the
+                  ;; absolute deadline, >= 0 when set, has passed), else 1. Called between bounded transfer chunks.
+                  (routine "rt_acr_xfer_live" ((act i64) (deadline i64)) -> (i64) (attrs noguard)
+                    (if (== (load-acq i64 (i64->ptr act) 192) 2) (ret 0)) (if (< deadline 0) (ret 1))
+                    (let ((now i64 (call "rt_acr_now_ns"))) (ret (if (or (< now 0) (>= now deadline)) 0 1))))
+                  ;; Absolute monotonic deadline of a whole transfer with timeout tmo_ms, fixed before its first syscall:
+                  ;; -1 when tmo_ms <= 0 (none, or never wait), else now + tmo_ms (capped at one day), or 0 (already
+                  ;; expired) if the clock cannot be read.
+                  (routine "rt_acr_xfer_deadline" ((tmo_ms i64)) -> (i64) (attrs noguard)
+                    (if (<= tmo_ms 0) (ret -1))
+                    (let ((now i64 (call "rt_acr_now_ns")))
         (if (< now 0) (ret 0))
-        (ret (+ now (* (if (> tmo_ms 86400000) 86400000 tmo_ms) 1000000)))))
-    ) '($__0 $__1 $__2) (xa-acr-rn-net-wait-dl-body 4 '(progn (set! ok 0) (break))) (xa-acr-rn-chk-tag '(fw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-chk-tag '(sw) 5 "rt_err_not_str" '(ret (nil)))))
+        (ret (+ now (* (if (> tmo_ms 86400000) 86400000 tmo_ms) 1000000)))))) '($__0 $__1 $__2) (xa-acr-rn-net-wait-dl-body 4 '(progn (set! ok 0) (break))) (xa-acr-rn-chk-tag '(fw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-chk-tag '(sw) 5 "rt_err_not_str" '(ret (nil)))))
 
 ;; Emit the shared non-blocking transfer loop.
 (def- xa-acr-reactor-tcp-xfer-routines ()
   (xa-air-rt-tmpl-s1 '(
-    ;; Zero-copy transfer onto owned TCP handle fd_val. spec is a generic 5-slot vector #(op path a b prefix);
-    ;; allow_file is 1 only from the !fs-ro rt_acr_tcp_sendfile hook. op 1 (file hook only) opens regular file
-    ;; path non-blocking, checks that b bytes (b < 0 = all) exist from byte offset a, and only then writes
-    ;; prefix (corked with MSG_MORE) and sendfile(2)s the b file bytes in bounded chunks; op 2 splice(2)s up to
-    ;; b bytes (b < 0 = until EOF) from owned TCP handle a through a kernel pipe; op 3 probes io_uring
-    ;; setup, op 4 counts active ring shards, op 5 queries multishot test counters, and op 6 half-closes
-    ;; the handle for writing (shutdown SHUT_WR; reads stay open).
-    ;; timeout_ms_val bounds the whole transfer from entry
-    ;; (< 0 none, 0 never wait), and every chunk
-    ;; rechecks it and a pending forced exit. Returns the bytes written to the socket (op 3: 1 or the negative
-    ;; errno of io_uring_setup) as a fixnum, -1 for an op 1 open/stat/type/size failure (nothing written), or
-    ;; nil on a malformed spec, op not allowed here, bad handle, socket error, timeout or forced exit.
-    (routine "rt_acr_tcp_xfer" ((fd_val val) (spec val) (timeout_ms_val val) (allow_file i64)) -> (val)
-      (let* ((fw i64 (val->i64 fd_val))
-             (sw i64 (val->i64 spec))
-             (tw i64 (val->i64 timeout_ms_val))
-             (so i64 (- sw 5)))
-        (if (or (!= (and (load i64 (i64->ptr so) 0) 248) 104) (!= (load i64 (i64->ptr so) 8) 5))
+                  ;; Zero-copy transfer onto owned TCP handle fd_val. spec is a generic 5-slot vector #(op path a b prefix);
+                  ;; allow_file is 1 only from the !fs-ro rt_acr_tcp_sendfile hook. op 1 (file hook only) opens regular file
+                  ;; path non-blocking, checks that b bytes (b < 0 = all) exist from byte offset a, and only then writes
+                  ;; prefix (corked with MSG_MORE) and sendfile(2)s the b file bytes in bounded chunks; op 2 splice(2)s up to
+                  ;; b bytes (b < 0 = until EOF) from owned TCP handle a through a kernel pipe; op 3 probes io_uring
+                  ;; setup, op 4 counts active ring shards, op 5 queries multishot test counters, and op 6 half-closes
+                  ;; the handle for writing (shutdown SHUT_WR; reads stay open).
+                  ;; timeout_ms_val bounds the whole transfer from entry
+                  ;; (< 0 none, 0 never wait), and every chunk
+                  ;; rechecks it and a pending forced exit. Returns the bytes written to the socket (op 3: 1 or the negative
+                  ;; errno of io_uring_setup) as a fixnum, -1 for an op 1 open/stat/type/size failure (nothing written), or
+                  ;; nil on a malformed spec, op not allowed here, bad handle, socket error, timeout or forced exit.
+                  (routine "rt_acr_tcp_xfer" ((fd_val val) (spec val) (timeout_ms_val val) (allow_file i64))
+                    -> (val)
+                    (let*
+                      ((fw i64 (val->i64 fd_val)) (sw i64 (val->i64 spec))
+                        (tw i64 (val->i64 timeout_ms_val)) (so i64 (- sw 5)))
+                      (if (or (!= (and (load i64 (i64->ptr so) 0) 248) 104) (!= (load i64 (i64->ptr so) 8) 5))
           (progn (call-void "rt_err_not_str") (ret (nil))))
-        (let ((e0 i64 (load i64 (i64->ptr so) 16))
-              (e1 i64 (load i64 (i64->ptr so) 24))
-              (e2 i64 (load i64 (i64->ptr so) 32))
-              (e3 i64 (load i64 (i64->ptr so) 40))
-              (e4 i64 (load i64 (i64->ptr so) 48)))
-          (if (or (!= (and e0 7) 0) (!= (and e1 7) 2) (!= (and e2 7) 0) (!= (and e3 7) 0) (!= (and e4 7) 2))
+                      (let
+                        ((e0 i64 (load i64 (i64->ptr so) 16)) (e1 i64 (load i64 (i64->ptr so) 24))
+                          (e2 i64 (load i64 (i64->ptr so) 32)) (e3 i64 (load i64 (i64->ptr so) 40))
+                          (e4 i64 (load i64 (i64->ptr so) 48)))
+                        (if (or (!= (and e0 7) 0) (!= (and e1 7) 2) (!= (and e2 7) 0) (!= (and e3 7) 0) (!= (and e4 7) 2))
             (progn (call-void "rt_err_not_num") (ret (nil))))
-          (let ((op i64 (sar e0 3))
-                (th i64 (sar fw 3))
-                (tmo_ms i64 (sar tw 3))
-                (a i64 (sar e2 3))
-                (b i64 (sar e3 3)))
-            ;; Files only through the file hook; socket ops only through the plain write hook.
-            (if (!= (if (== op 1) 1 0) allow_file) (ret (nil)))
-            (if (== op 3) (ret (fix-word (shl (call "rt_acr_uring_probe") 3))))
-            (if (== op 4) (ret (fix-word (shl (call "rt_acr_uring_shards") 3))))
-            (if (== op 5) (ret (fix-word (shl (call "rt_acr_upb_test_stat" a) 3))))
-            ;; op 6 half-closes owned handle th for writing (SHUT_WR) and keeps it readable.
-            (if (== op 6)
-              (let ((fd i64 (call "rt_acr_tcp_fd_get" th)))
-                (if (< fd 0) (ret (nil)))
-                (let ((rc i64 (sys shutdown fd 1)))
+                        (let
+                          ((op i64 (sar e0 3)) (th i64 (sar fw 3)) (tmo_ms i64 (sar tw 3))
+                            (a i64 (sar e2 3)) (b i64 (sar e3 3)))
+                          ;; Files only through the file hook; socket ops only through the plain write hook.
+                          (if (!= (if (== op 1) 1 0) allow_file) (ret (nil)))
+                          (if (== op 3) (ret (fix-word (shl (call "rt_acr_uring_probe") 3))))
+                          (if (== op 4) (ret (fix-word (shl (call "rt_acr_uring_shards") 3))))
+                          (if (== op 5) (ret (fix-word (shl (call "rt_acr_upb_test_stat" a) 3))))
+                          ;; op 6 half-closes owned handle th for writing (SHUT_WR) and keeps it readable.
+                          (if (== op 6)
+                            (let ((fd i64 (call "rt_acr_tcp_fd_get" th))) (if (< fd 0) (ret (nil)))
+                              (let ((rc i64 (sys shutdown fd 1)))
                   (call-void "rt_acr_tcp_fd_put" th)
                   (ret (if (< rc 0) (nil) (fix-word 0))))))
-            (if (== op 1)
+                          (if (== op 1)
               (progn
                 (call-void "rt_w1s_chk_cap" 2)
                 ;; Re-read heap words from the rooted spec after every call, never from stale raw copies.
@@ -1144,25 +1005,27 @@ tbl_p 0))($x9(st0(load-acq i64(i64->ptr(+ tbl_p(shl(and th 1048575)6)))8))($x11(
                                 (sys-void close ffd)
                                 (call-void "rt_acr_tcp_fd_put" th)
                                 (ret (if (< sent 0) (nil) (fix-word (shl (+ off sent) 3))))))))))))))
-            (if (== op 2)
-              (let ((fd i64 (call "rt_acr_tcp_fd_get" th)))
-                (if (< fd 0) (ret (nil)))
-                (let ((sfd i64 (if (== a th) -1 (call "rt_acr_tcp_fd_get" a))))
+                          (if (== op 2)
+                            (let ((fd i64 (call "rt_acr_tcp_fd_get" th))) (if (< fd 0) (ret (nil)))
+                              (let ((sfd i64 (if (== a th) -1 (call "rt_acr_tcp_fd_get" a))))
                   (if (< sfd 0) (progn (call-void "rt_acr_tcp_fd_put" th) (ret (nil))))
                   (let ((tot i64 (call "rt_acr_tcp_splice_impl" th fd a sfd b tmo_ms)))
                     (call-void "rt_acr_tcp_fd_put" a) (call-void "rt_acr_tcp_fd_put" th)
                     (ret (if (< tot 0) (nil) (fix-word (shl tot 3))))))))
-            (ret (nil))))))
-    ) '$__0 (xa-acr-rn-xfer-eagain-wait)))
+                          (ret (nil)))
+                        )
+                      )
+                    )
+                  ) '$__0 (xa-acr-rn-xfer-eagain-wait)))
 
 ;; Emit sendfile file opening and transfer, the ring probe and TCP close.
 (def- xa-acr-reactor-tcp-sendfile-routines ()
   (xa-air-rt-tmpl-s2 '(
-    ;; Open NUL-terminated cpath read-only and non-blocking for rt_acr_tcp_xfer op 1 (O_NOFOLLOW in a
-    ;; sandbox), so a FIFO with no writer or a device can never park the worker thread in openat, and check
-    ;; the opened inode is a regular file holding cnt bytes from offset off (cnt < 0 = everything past off)
-    ;; with a size below 2^60. Returns (fd, bytes to send), or (-1, 0) after closing it on any failure.
-    (routine "rt_acr_tcp_file_open" ((cpath i64) (off i64) (cnt i64)) -> (i64 i64)
+                  ;; Open NUL-terminated cpath read-only and non-blocking for rt_acr_tcp_xfer op 1 (O_NOFOLLOW in a
+                  ;; sandbox), so a FIFO with no writer or a device can never park the worker thread in openat, and check
+                  ;; the opened inode is a regular file holding cnt bytes from offset off (cnt < 0 = everything past off)
+                  ;; with a size below 2^60. Returns (fd, bytes to send), or (-1, 0) after closing it on any failure.
+                  (routine "rt_acr_tcp_file_open" ((cpath i64) (off i64) (cnt i64)) -> (i64 i64)
       (attrs noguard)
       ;; O_RDONLY | O_NONBLOCK (2048 on both ABIs) | O_CLOEXEC (524288), plus O_NOFOLLOW in a sandbox.
       (let* ((nofollow i64 (if (== (arch-id) 0) 131072 32768))
@@ -1177,66 +1040,47 @@ tbl_p 0))($x9(st0(load-acq i64(i64->ptr(+ tbl_p(shl(and th 1048575)6)))8))($x11(
                   (> off fsize) (and (>= cnt 0) (> cnt (- fsize off))))
             (progn (sys-void close ffd) (ret -1 0)))
           (ret ffd (if (< cnt 0) (- fsize off) cnt)))))
-
-    ;; sendfile(2) loop for rt_acr_tcp_xfer op 1: sends rem0 bytes of file ffd onto socket fd from the file
-    ;; offset at stp+0 in chunks of at most 1 MiB, so even an always-writable socket rechecks the whole-transfer
-    ;; deadline at stp+8 (< 0 = none) and a pending forced exit between chunks; EAGAIN parks under the same
-    ;; deadline (tmo_ms 0 = never wait). Returns the bytes sent (fewer only when the file shrank meanwhile)
-    ;; or -1 on error, timeout or forced exit.
-    (routine "rt_acr_tcp_sendfile_impl" ((th i64) (fd i64) (ffd i64) (rem0 i64) (tmo_ms i64) (stp i64)) -> (i64)
-      (attrs noguard)
-      (let ((offp i64 stp)
-            (act i64 (call "rt_acr_current_actor"))
-            (rem i64 rem0)
-            (tot i64 0)
-            (deadline i64 (load i64 (i64->ptr stp) 8))
-            (ok i64 1))
-        (while (> rem 0)
-          (if (== (call "rt_acr_xfer_live" act deadline) 0) (progn (set! ok 0) (break)))
-          (let ((rc i64 (call "rt_acr_sys_sendfile" fd ffd offp (if (> rem 1048576) 1048576 rem))))
-            (if (== rc -4) (continue))
-            (if (== rc -11) $__0)
-            (if (== rc 0) (break))
-            (if (< rc 0) (progn (set! ok 0) (break)))
-            (set! tot (+ tot rc))
-            (set! rem (- rem rc))))
-        (if (and (!= ok 0) (== (call "rt_acr_xfer_live" act deadline) 0)) (set! ok 0))
-        (ret (if (!= ok 0) tot -1))))
-
-    ;; Probe native io_uring support with a throwaway 4-entry ring (io_uring_setup, then close). Returns 1
-    ;; when the kernel grants a ring, else its negative errno (-ENOSYS, -EPERM under a sysctl or seccomp
-    ;; policy, ...; always -ENOSYS on Android). This does not initialize reactors or report the backend actually selected.
-    (routine "rt_acr_uring_probe" () -> (i64)
-      (attrs noguard)
-      ;; Android: never issue io_uring_setup (app seccomp policy kills the process with SIGSYS); report -ENOSYS.
-      (impl
-        (android (ret -38))
-        (portable
-          (let ((params i64 (ptr->i64 (alloca 128)))
-                (i i64 0))
-            (while (< i 128) (store i64 (i64->ptr (+ params i)) 0 0) (set! i (+ i 8)))
-            (let ((rfd i64 (call "rt_acr_sys_io_uring_setup" 4 params)))
-              (if (< rfd 0) (ret rfd))
-              (sys-void close rfd)
-              (ret (or 1 (if (== (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0) 0
+                  ;; sendfile(2) loop for rt_acr_tcp_xfer op 1: sends rem0 bytes of file ffd onto socket fd from the file
+                  ;; offset at stp+0 in chunks of at most 1 MiB, so even an always-writable socket rechecks the whole-transfer
+                  ;; deadline at stp+8 (< 0 = none) and a pending forced exit between chunks; EAGAIN parks under the same
+                  ;; deadline (tmo_ms 0 = never wait). Returns the bytes sent (fewer only when the file shrank meanwhile)
+                  ;; or -1 on error, timeout or forced exit.
+                  (routine "rt_acr_tcp_sendfile_impl"
+                    ((th i64) (fd i64) (ffd i64) (rem0 i64) (tmo_ms i64) (stp i64)) -> (i64) (attrs noguard)
+                    (let
+                      ((offp i64 stp) (act i64 (call "rt_acr_current_actor")) (rem i64 rem0) (tot i64 0)
+                        (deadline i64 (load i64 (i64->ptr stp) 8)) (ok i64 1))
+                      (while (> rem 0)
+                        (if (== (call "rt_acr_xfer_live" act deadline) 0) (progn (set! ok 0) (break)))
+                        (let
+                          ((rc i64 (call "rt_acr_sys_sendfile" fd ffd offp (if (> rem 1048576) 1048576 rem))))
+                          (if (== rc -4) (continue)) (if (== rc -11) $__0) (if (== rc 0) (break))
+                          (if (< rc 0) (progn (set! ok 0) (break))) (set! tot (+ tot rc))
+                          (set! rem (- rem rc))))
+                      (if (and (!= ok 0) (== (call "rt_acr_xfer_live" act deadline) 0)) (set! ok 0))
+                      (ret (if (!= ok 0) tot -1))))
+                  ;; Probe native io_uring support with a throwaway 4-entry ring (io_uring_setup, then close). Returns 1
+                  ;; when the kernel grants a ring, else its negative errno (-ENOSYS, -EPERM under a sysctl or seccomp
+                  ;; policy, ...; always -ENOSYS on Android). This does not initialize reactors or report the backend actually selected.
+                  (routine "rt_acr_uring_probe" () -> (i64) (attrs noguard)
+                    ;; Android: never issue io_uring_setup (app seccomp policy kills the process with SIGSYS); report -ENOSYS.
+                    (impl (android (ret -38))
+                      (portable
+                        (let ((params i64 (ptr->i64 (alloca 128))) (i i64 0))
+                          (while (< i 128) (store i64 (i64->ptr (+ params i)) 0 0) (set! i (+ i 8)))
+                          (let ((rfd i64 (call "rt_acr_sys_io_uring_setup" 4 params)))
+                            (if (< rfd 0) (ret rfd)) (sys-void close rfd)
+                            (ret (or 1 (if (== (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0) 0
                             (load-acq i64 (i64->ptr (sym-addr "acr_uring_p3_ok")) 0)))))))))
-
-    ;; Close an owned TCP/UDP handle: mark it CLOSING, wake reactor waiters parked under it, and shut
-    ;; the socket down so every in-flight syscall on it completes (EOF/EPIPE/EINVAL); whoever drops the
-    ;; last reference (this call or the last in-flight operation) deletes the fd from epoll and closes it.
-    (routine "rt_acr_tcp_close" ((fd_val val)) -> (val)
-      (call-void "rt_w1s_chk_cap" 8)
-      (let ((fw i64 (val->i64 fd_val)))
-        $__1
-        (let* ((th i64 (sar fw 3))
-               (fd i64 (call "rt_acr_tcp_fd_take" th)))
-          (if (< fd 0) (ret (nil)))
-          (call-void "rt_acr_reactor_cancel_key_fd" (+ th 1) fd)
-          (if (!= (call "rt_acr_upb_accept_close" th fd) 0) (ret (true)))
-          (sys-void shutdown fd 2)
-          (call-void "rt_acr_tcp_fd_put" th)
-          (ret (true)))))
-    ) '($__0 $__1) (xa-acr-rn-xfer-eagain-wait) (xa-acr-rn-chk-tag '(fw) 0 "rt_err_not_num" '(ret (nil)))))
+                  ;; Close an owned TCP/UDP handle: mark it CLOSING, wake reactor waiters parked under it, and shut
+                  ;; the socket down so every in-flight syscall on it completes (EOF/EPIPE/EINVAL); whoever drops the
+                  ;; last reference (this call or the last in-flight operation) deletes the fd from epoll and closes it.
+                  (routine "rt_acr_tcp_close" ((fd_val val)) -> (val) (call-void "rt_w1s_chk_cap" 8)
+                    (let ((fw i64 (val->i64 fd_val))) $__1
+                      (let* ((th i64 (sar fw 3)) (fd i64 (call "rt_acr_tcp_fd_take" th)))
+                        (if (< fd 0) (ret (nil))) (call-void "rt_acr_reactor_cancel_key_fd" (+ th 1) fd)
+                        (if (!= (call "rt_acr_upb_accept_close" th fd) 0) (ret (true)))
+                        (sys-void shutdown fd 2) (call-void "rt_acr_tcp_fd_put" th) (ret (true)))))) '($__0 $__1) (xa-acr-rn-xfer-eagain-wait) (xa-acr-rn-chk-tag '(fw) 0 "rt_err_not_num" '(ret (nil)))))
 
 ;; Return Alien-S v2 routines for the owned TCP handle table and all 6 non-blocking IPv4 TCP primitives.
 (def xa-acr-reactor-tcp-routines ()
@@ -1280,119 +1124,95 @@ i)(load i8(i64->ptr groups)(+ head_b i)))($x23 i 1))(ret 1))))))"))
 ;; Emit IPv4/IPv6 address formatting and IPv6 TCP listen.
 (def- xa-acr-reactor-v6-fmt-routines ()
   (xa-air-rt-tmpl-s1 '(
-    ;; Format 4 network-order IPv4 bytes at ip_ptr into an Alien dotted-decimal string.
-    (routine "rt_acr_fmt_ipv4" ((ip_ptr i64)) -> (val)
-      (let ((buf i64 (ptr->i64 (alloca 24)))
-            (pos i64 0)
-            (oct i64 0))
-        (while (< oct 4)
-          (if (> oct 0) (progn (store i8 (i64->ptr buf) pos (trunc i8 46)) (set! pos (+ pos 1))))
-          (let ((v i64 (zext i64 (load i8 (i64->ptr ip_ptr) oct))))
-            (if (>= v 100)
-              (let* ((d0 i64 (sdiv v 100))
-                     (r0 i64 (- v (* d0 100)))
-                     (d1 i64 (sdiv r0 10))
-                     (d2 i64 (- r0 (* d1 10))))
-                (store i8 (i64->ptr buf) pos (trunc i8 (+ 48 d0)))
-                (store i8 (i64->ptr buf) (+ pos 1) (trunc i8 (+ 48 d1)))
-                (store i8 (i64->ptr buf) (+ pos 2) (trunc i8 (+ 48 d2)))
-                (set! pos (+ pos 3)))
-              (if (>= v 10)
-                (let* ((d1 i64 (sdiv v 10))
-                       (d2 i64 (- v (* d1 10))))
-                  (store i8 (i64->ptr buf) pos (trunc i8 (+ 48 d1)))
-                  (store i8 (i64->ptr buf) (+ pos 1) (trunc i8 (+ 48 d2)))
-                  (set! pos (+ pos 2)))
-                (progn (store i8 (i64->ptr buf) pos (trunc i8 (+ 48 v))) (set! pos (+ pos 1))))))
-          (set! oct (+ oct 1)))
-        (ret (call "rt_w1s_str_from_buf" buf pos))))
-
-    ;; Format 16 network-order IPv6 bytes at addr16 into a canonical RFC 5952 lowercase Alien string.
-    (routine "rt_acr_fmt_ipv6" ((addr16 i64)) -> (val)
-      (let ((ws i64 (ptr->i64 (alloca 64)))
-            (buf i64 (ptr->i64 (alloca 48)))
-            (i i64 0)
-            (best_pos i64 -1)
-            (best_len i64 0)
-            (cur_pos i64 -1)
-            (cur_len i64 0))
-        (while (< i 8)
-          (let* ((hi i64 (zext i64 (load i8 (i64->ptr addr16) (* i 2))))
+                  ;; Format 4 network-order IPv4 bytes at ip_ptr into an Alien dotted-decimal string.
+                  (routine "rt_acr_fmt_ipv4" ((ip_ptr i64)) -> (val)
+                    (let ((buf i64 (ptr->i64 (alloca 24))) (pos i64 0) (oct i64 0))
+                      (while (< oct 4)
+                        (if (> oct 0) (progn (store i8 (i64->ptr buf) pos (trunc i8 46)) (set! pos (+ pos 1))))
+                        (let ((v i64 (zext i64 (load i8 (i64->ptr ip_ptr) oct))))
+                          (if (>= v 100)
+                            (let*
+                              ((d0 i64 (sdiv v 100)) (r0 i64 (- v (* d0 100))) (d1 i64 (sdiv r0 10))
+                                (d2 i64 (- r0 (* d1 10))))
+                              (store i8 (i64->ptr buf) pos (trunc i8 (+ 48 d0)))
+                              (store i8 (i64->ptr buf) (+ pos 1) (trunc i8 (+ 48 d1)))
+                              (store i8 (i64->ptr buf) (+ pos 2) (trunc i8 (+ 48 d2))) (set! pos (+ pos 3)))
+                            (if (>= v 10)
+                              (let* ((d1 i64 (sdiv v 10)) (d2 i64 (- v (* d1 10))))
+                                (store i8 (i64->ptr buf) pos (trunc i8 (+ 48 d1)))
+                                (store i8 (i64->ptr buf) (+ pos 1) (trunc i8 (+ 48 d2)))
+                                (set! pos (+ pos 2)))
+                              (progn (store i8 (i64->ptr buf) pos (trunc i8 (+ 48 v))) (set! pos (+ pos 1))))))
+                        (set! oct (+ oct 1)))
+                      (ret (call "rt_w1s_str_from_buf" buf pos))))
+                  ;; Format 16 network-order IPv6 bytes at addr16 into a canonical RFC 5952 lowercase Alien string.
+                  (routine "rt_acr_fmt_ipv6" ((addr16 i64)) -> (val)
+                    (let
+                      ((ws i64 (ptr->i64 (alloca 64))) (buf i64 (ptr->i64 (alloca 48))) (i i64 0)
+                        (best_pos i64 -1) (best_len i64 0) (cur_pos i64 -1) (cur_len i64 0))
+                      (while (< i 8)
+                        (let*
+                          ((hi i64 (zext i64 (load i8 (i64->ptr addr16) (* i 2))))
                  (lo i64 (zext i64 (load i8 (i64->ptr addr16) (+ (* i 2) 1))))
                  (w i64 (or (shl hi 8) lo)))
-            (store i64 (i64->ptr ws) (* i 8) w)
-            (if (== w 0)
-              (progn
-                (if (< cur_pos 0) (set! cur_pos i))
-                (set! cur_len (+ cur_len 1))
-                (if (and (>= cur_len 2) (> cur_len best_len))
+                          (store i64 (i64->ptr ws) (* i 8) w)
+                          (if (== w 0)
+                            (progn (if (< cur_pos 0) (set! cur_pos i)) (set! cur_len (+ cur_len 1))
+                              (if (and (>= cur_len 2) (> cur_len best_len))
                   (progn (set! best_pos cur_pos) (set! best_len cur_len))))
-              (progn (set! cur_pos -1) (set! cur_len 0))))
-          (set! i (+ i 1)))
-        (let ((pos i64 0))
-          (set! i 0)
-          (while (< i 8)
-            (if (and (>= best_len 2) (== i best_pos))
-              (progn
-                (store i8 (i64->ptr buf) pos (trunc i8 58)) (store i8 (i64->ptr buf) (+ pos 1) (trunc i8 58))
-                (set! pos (+ pos 2)) (set! i (+ i best_len))
-                (continue)))
-            (if (and (> i 0) (not (and (>= best_len 2) (== i (+ best_pos best_len)))))
+                            (progn (set! cur_pos -1) (set! cur_len 0))))
+                        (set! i (+ i 1)))
+                      (let ((pos i64 0)) (set! i 0)
+                        (while (< i 8)
+                          (if (and (>= best_len 2) (== i best_pos))
+                            (progn (store i8 (i64->ptr buf) pos (trunc i8 58))
+                              (store i8 (i64->ptr buf) (+ pos 1) (trunc i8 58)) (set! pos (+ pos 2))
+                              (set! i (+ i best_len)) (continue)))
+                          (if (and (> i 0) (not (and (>= best_len 2) (== i (+ best_pos best_len)))))
               (progn (store i8 (i64->ptr buf) pos (trunc i8 58)) (set! pos (+ pos 1))))
-            (let ((w i64 (load i64 (i64->ptr ws) (* i 8)))
-                  (started i64 0)
-                  (sh i64 12))
-              (while (>= sh 0)
+                          (let ((w i64 (load i64 (i64->ptr ws) (* i 8))) (started i64 0) (sh i64 12))
+                            (while (>= sh 0)
                 (let ((nib i64 (and (shr w sh) 15)))
                   (if (or (!= nib 0) (!= started 0) (== sh 0))
                     (let ((ch i64 (if (< nib 10) (+ 48 nib) (+ 87 nib))))
                       (store i8 (i64->ptr buf) pos (trunc i8 ch)) (set! pos (+ pos 1))
                       (set! started 1))))
                 (set! sh (- sh 4))))
-            (set! i (+ i 1)))
-          (ret (call "rt_w1s_str_from_buf" buf pos)))))
-
-    $__0
-    ) '$__0 (xa-acr-rn-tcp-listen-routine "rt_acr_tcp6_listen" t nil)))
+                          (set! i (+ i 1)))
+                        (ret (call "rt_w1s_str_from_buf" buf pos)))))
+                  $__0) '$__0 (xa-acr-rn-tcp-listen-routine "rt_acr_tcp6_listen" t nil)))
 
 ;; Emit IPv6 TCP connect and UDP bind.
 (def- xa-acr-reactor-v6-udp-bind-routines ()
-  (xa-air-rt-tmpl-subst '(
-    $__0
-
-    ;; Bind non-blocking IPv4 or IPv6 UDP socket on host_str:port_val ("" -> 0.0.0.0; port 0 -> ephemeral).
-    (routine "rt_acr_udp_bind" ((host_str val) (port_val val)) -> (val)
-      (call-void "rt_w1s_chk_cap" 8)
-      (let ((hw i64 (val->i64 host_str)) (pw i64 (val->i64 port_val)))
-        $__1
-        $__2
-        (let* ((ho i64 (- hw 2))
-               (hlen i64 (load i64 (i64->ptr ho) 8))
-               (port i64 (sar pw 3)))
-          (if (or (< port 0) (> port 65535)) (ret (nil)))
-          (let ((sa_i i64 (ptr->i64 (alloca 32)))
-                (sa_out_i i64 (ptr->i64 (alloca 32)))
-                (alen_i i64 (ptr->i64 (alloca 8)))
-                (af i64 0) (salen i64 0))
-            (memset (i64->ptr sa_i) 0 28)
-            (if (== hlen 0) $__3 $__4)
-            ;; SOCK_DGRAM(2)|SOCK_NONBLOCK(2048)|SOCK_CLOEXEC(524288) = 526338
-            ;; No SO_REUSEADDR: on UDP it lets the kernel's port-0 autobind hand out a port another live
-            ;; SO_REUSEADDR socket already owns (and lets any local socket join an explicit port), so
-            ;; datagrams such as DNS replies would be delivered to the wrong socket.
-            (let ((fd i64 (sys socket af 526338 0)))
-              (if (< fd 0) (ret (nil)))
-              (if (< (sys bind fd sa_i salen) 0) (progn (sys-void close fd) (ret (nil))))
-              (memset (i64->ptr sa_out_i) 0 28)
-              (store i32 (i64->ptr alen_i) 0 (trunc i32 28))
-              (if (< (call "rt_acr_sys_getsockname" fd sa_out_i alen_i) 0) (progn (sys-void close fd) (ret (nil))))
-              (let* ((hi i64 (zext i64 (load i8 (i64->ptr sa_out_i) 2)))
+  (xa-air-rt-tmpl-subst '($__0
+                  ;; Bind non-blocking IPv4 or IPv6 UDP socket on host_str:port_val ("" -> 0.0.0.0; port 0 -> ephemeral).
+                  (routine "rt_acr_udp_bind" ((host_str val) (port_val val)) -> (val)
+                    (call-void "rt_w1s_chk_cap" 8)
+                    (let ((hw i64 (val->i64 host_str)) (pw i64 (val->i64 port_val))) $__1 $__2
+                      (let* ((ho i64 (- hw 2)) (hlen i64 (load i64 (i64->ptr ho) 8)) (port i64 (sar pw 3)))
+                        (if (or (< port 0) (> port 65535)) (ret (nil)))
+                        (let
+                          ((sa_i i64 (ptr->i64 (alloca 32))) (sa_out_i i64 (ptr->i64 (alloca 32)))
+                            (alen_i i64 (ptr->i64 (alloca 8))) (af i64 0) (salen i64 0))
+                          (memset (i64->ptr sa_i) 0 28) (if (== hlen 0) $__3 $__4)
+                          ;; SOCK_DGRAM(2)|SOCK_NONBLOCK(2048)|SOCK_CLOEXEC(524288) = 526338
+                          ;; No SO_REUSEADDR: on UDP it lets the kernel's port-0 autobind hand out a port another live
+                          ;; SO_REUSEADDR socket already owns (and lets any local socket join an explicit port), so
+                          ;; datagrams such as DNS replies would be delivered to the wrong socket.
+                          (let ((fd i64 (sys socket af 526338 0))) (if (< fd 0) (ret (nil)))
+                            (if (< (sys bind fd sa_i salen) 0) (progn (sys-void close fd) (ret (nil))))
+                            (memset (i64->ptr sa_out_i) 0 28) (store i32 (i64->ptr alen_i) 0 (trunc i32 28))
+                            (if (< (call "rt_acr_sys_getsockname" fd sa_out_i alen_i) 0) (progn (sys-void close fd) (ret (nil))))
+                            (let* ((hi i64 (zext i64 (load i8 (i64->ptr sa_out_i) 2)))
                      (lo i64 (zext i64 (load i8 (i64->ptr sa_out_i) 3)))
                      (bport i64 (or (shl hi 8) lo))
                      (pub val (call "rt_acr_tcp_fd_publish_kind" fd 2)))
                 (if (== (val->i64 pub) 7) (ret (nil)))
-                (tailcall "rt_b_cons" pub (fix-word (shl bport 3)))))))))
-    ) '($__0 $__1 $__2 $__3 $__4) (list (xa-acr-rn-tcp-connect-routine "rt_acr_tcp6_connect" t) (xa-acr-rn-chk-tag '(hw) 2 "rt_err_not_str" '(ret (nil))) (xa-acr-rn-chk-tag '(pw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-udp-sa-v4 0 t) (xa-acr-rn-parse-udp-sa '(ret (nil)) t))))
+                (tailcall "rt_b_cons" pub (fix-word (shl bport 3))))))
+                        )
+                      )
+                    )
+                  ) '($__0 $__1 $__2 $__3 $__4) (list (xa-acr-rn-tcp-connect-routine "rt_acr_tcp6_connect" t) (xa-acr-rn-chk-tag '(hw) 2 "rt_err_not_str" '(ret (nil))) (xa-acr-rn-chk-tag '(pw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-udp-sa-v4 0 t) (xa-acr-rn-parse-udp-sa '(ret (nil)) t))))
 
 ;; Emit the UDP FIFO copy, drain and page reclaim shared by recvfrom and recvmmsg.
 ;; Fill one batch destination from validated recvmsg_out, clipping to the caller's byte limit.
@@ -1418,9 +1238,9 @@ head 63)69632))))(p ptr(i64->ptr(+ mvec(shl i 6)))))(call-void\"rt_acr_udp_copy_
 ;; Emit UDP multishot receive routing, parking and retirement handoff.
 (def xa-acr-reactor-udp-mshot-routines ()
   (xa-air-rt-tmpl-s1 '(
-    ;; Select a backend under the shard lock. Return datagram count, -errno or a
-    ;; readiness handoff (-1000), together with the original absolute deadline.
-    (routine "rt_acr_udp_mshot_recv" ((th i64) (fd i64) (mvec i64) (cnt i64) (maxb i64) (tmo i64)) -> (i64 i64)
+                  ;; Select a backend under the shard lock. Return datagram count, -errno or a
+                  ;; readiness handoff (-1000), together with the original absolute deadline.
+                  (routine "rt_acr_udp_mshot_recv" ((th i64) (fd i64) (mvec i64) (cnt i64) (maxb i64) (tmo i64)) -> (i64 i64)
       (attrs noguard)
       (let ((ep i64 (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 1048575) 6))))
         (if (!= (load i64 (i64->ptr ep) 24) 2) (ret -1000 -1))
@@ -1482,45 +1302,36 @@ head 63)69632))))(p ptr(i64->ptr(+ mvec(shl i 6)))))(call-void\"rt_acr_udp_copy_
                   (if (> filled 0) (ret filled deadline))
                   (if (and (<= rc 0) (!= rc -1000)) (ret rc deadline))))))
           (ret -11 deadline))))
-
-    ;; Drain a retired ring's FIFO under the handle stripe before returning readiness.
-    (routine "rt_acr_udp_spill_take" ((th i64) (ep i64) (mvec i64) (cnt i64) (maxb i64)) -> (i64)
-      (attrs noguard)
-      (if (== (load-acq i64 (i64->ptr ep) 32) 0) (ret -1000))
-      (let* ((lk i64 (call "rt_acr_tcp_fd_lock_ptr" th)) (n i64 0))
-        (call-void "rt_spin_lock" lk)
-        (let ((a i64 (load i64 (i64->ptr ep) 32)))
+                  ;; Drain a retired ring's FIFO under the handle stripe before returning readiness.
+                  (routine "rt_acr_udp_spill_take" ((th i64) (ep i64) (mvec i64) (cnt i64) (maxb i64)) ->
+                    (i64) (attrs noguard) (if (== (load-acq i64 (i64->ptr ep) 32) 0) (ret -1000))
+                    (let* ((lk i64 (call "rt_acr_tcp_fd_lock_ptr" th)) (n i64 0))
+                      (call-void "rt_spin_lock" lk)
+                      (let ((a i64 (load i64 (i64->ptr ep) 32)))
           (if (!= a 0) (set! n (call "rt_acr_udp_pop" a mvec cnt maxb))))
-        (call-void "rt_spin_unlock" lk)
-        (ret (if (== n 0) -1000 n))))
-
-    ;; Queue one arm per socket generation; a foreign caller only publishes logical work.
-    (routine "rt_acr_udp_arm" ((sb i64) (r i64) (a i64) (fd i64)) -> (i64)
-      (attrs noguard)
-      (if (!= (load i64 (i64->ptr a) 24) 0) (ret 1))
-      (let ((id i64 (call "rt_acr_upb_token_locked" r fd 1)))
-        (if (== id 0) (ret 0))
-        (if (== (call "rt_acr_uring_enqueue_locked" r id 0) 0) (ret 0))
-        (store i64 (i64->ptr a) 24 id)
-        (if (== (call "rt_acr_uring_local_p" sb) 0) (call-void "rt_acr_uring_kick" sb))
-        (ret 1)))
-
-    ;; Represent the single receive as a one-element batch and return its byte count.
-    (routine "rt_acr_udp_mshot_one" ((th i64) (fd i64) (buf i64) (sa i64) (maxb i64) (tmo i64)) -> (i64 i64)
-      (attrs noguard)
-      (let ((m i64 (ptr->i64 (alloca 64))) (iov i64 (ptr->i64 (alloca 16))))
-        (memset (i64->ptr m) 0 64)
-        ($@ $__0)
-        (store i64 (i64->ptr iov) 0 buf) (store i64 (i64->ptr iov) 8 maxb)
-        (let-mv ((rc i64) (dl i64)) (call "rt_acr_udp_mshot_recv" th fd m 1 maxb tmo)
-          (ret (if (> rc 0) (zext i64 (load i32 (i64->ptr m) 56)) (if (== rc 0) -11 rc)) dl))))
-    ) '$__0 (xa-acr-rn-mhdr-stores 'm 'sa 32 'iov)))
+                      (call-void "rt_spin_unlock" lk) (ret (if (== n 0) -1000 n))))
+                  ;; Queue one arm per socket generation; a foreign caller only publishes logical work.
+                  (routine "rt_acr_udp_arm" ((sb i64) (r i64) (a i64) (fd i64)) -> (i64) (attrs noguard)
+                    (if (!= (load i64 (i64->ptr a) 24) 0) (ret 1))
+                    (let ((id i64 (call "rt_acr_upb_token_locked" r fd 1))) (if (== id 0) (ret 0))
+                      (if (== (call "rt_acr_uring_enqueue_locked" r id 0) 0) (ret 0))
+                      (store i64 (i64->ptr a) 24 id)
+                      (if (== (call "rt_acr_uring_local_p" sb) 0) (call-void "rt_acr_uring_kick" sb))
+                      (ret 1)))
+                  ;; Represent the single receive as a one-element batch and return its byte count.
+                  (routine "rt_acr_udp_mshot_one"
+                    ((th i64) (fd i64) (buf i64) (sa i64) (maxb i64) (tmo i64)) -> (i64 i64) (attrs noguard)
+                    (let ((m i64 (ptr->i64 (alloca 64))) (iov i64 (ptr->i64 (alloca 16))))
+                      (memset (i64->ptr m) 0 64) ($@ $__0) (store i64 (i64->ptr iov) 0 buf)
+                      (store i64 (i64->ptr iov) 8 maxb)
+                      (let-mv ((rc i64) (dl i64)) (call "rt_acr_udp_mshot_recv" th fd m 1 maxb tmo)
+          (ret (if (> rc 0) (zext i64 (load i32 (i64->ptr m) 56)) (if (== rc 0) -11 rc)) dl))))) '$__0 (xa-acr-rn-mhdr-stores 'm 'sa 32 'iov)))
 
 ;; Emit UDP send, receive and close.
 (def- xa-acr-reactor-v6-udp-io-routines ()
   (xa-air-rt-tmpl-subst '(
-    ;; Non-blocking UDP sendto with MSG_NOSIGNAL|MSG_DONTWAIT, retrying EAGAIN via epoll EPOLLOUT.
-    (routine "rt_acr_udp_send_to" ((fd_val val) (host_str val) (port_val val) (data_str val) (timeout_ms_val val)) -> (val)
+                  ;; Non-blocking UDP sendto with MSG_NOSIGNAL|MSG_DONTWAIT, retrying EAGAIN via epoll EPOLLOUT.
+                  (routine "rt_acr_udp_send_to" ((fd_val val) (host_str val) (port_val val) (data_str val) (timeout_ms_val val)) -> (val)
       (call-void "rt_w1s_chk_cap" 8)
       (let ((fw i64 (val->i64 fd_val)) (hw i64 (val->i64 host_str))
             (pw i64 (val->i64 port_val)) (dw i64 (val->i64 data_str))
@@ -1547,9 +1358,8 @@ head 63)69632))))(p ptr(i64->ptr(+ mvec(shl i 6)))))(call-void\"rt_acr_udp_copy_
                 $__3)
               (call-void "rt_acr_tcp_fd_put" th)
               (ret (if (< rc 0) (nil) (fix-word (shl rc 3)))))))))
-
-    ;; Non-blocking UDP recvfrom retrying EAGAIN via epoll EPOLLIN.
-    (routine "rt_acr_udp_recv_from" ((fd_val val) (max_bytes_val val) (timeout_ms_val val)) -> (val)
+                  ;; Non-blocking UDP recvfrom retrying EAGAIN via epoll EPOLLIN.
+                  (routine "rt_acr_udp_recv_from" ((fd_val val) (max_bytes_val val) (timeout_ms_val val)) -> (val)
       (call-void "rt_w1s_chk_cap" 8)
       (let ((fw i64 (val->i64 fd_val)) (mw i64 (val->i64 max_bytes_val)) (tw i64 (val->i64 timeout_ms_val)))
         $__4
@@ -1589,72 +1399,64 @@ head 63)69632))))(p ptr(i64->ptr(+ mvec(shl i 6)))))(call-void\"rt_acr_udp_copy_
                        (l2 val (call "rt_b_cons" (fix-word (shl pport 3)) (nil)))
                        (l1 val (call "rt_b_cons" peer_ip l2)))
                   (tailcall "rt_b_cons" payload l1))))))))
-
-    ;; Remove owned UDP handle from table, wake reactor waiters, and close it.
-    (routine "rt_acr_udp_close" ((fd_val val)) -> (val) (tailcall "rt_acr_tcp_close" fd_val))
-    ) '($__0 $__1 $__2 $__3 $__4 $__5 $__6) (list (xa-acr-rn-chk-tag '(fw pw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-chk-tag '(hw dw) 2 "rt_err_not_str" '(ret (nil))) (xa-acr-rn-parse-udp-sa '(ret (nil)) nil) (xa-acr-rn-net-wait-dl 4 '(break)) (xa-acr-rn-chk-tag '(fw mw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-net-wait-dl 1 '(break)) (xa-acr-rn-peer-ip 'sa_i))))
+                  ;; Remove owned UDP handle from table, wake reactor waiters, and close it.
+                  (routine "rt_acr_udp_close" ((fd_val val)) -> (val) (tailcall "rt_acr_tcp_close" fd_val))) '($__0 $__1 $__2 $__3 $__4 $__5 $__6) (list (xa-acr-rn-chk-tag '(fw pw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-chk-tag '(hw dw) 2 "rt_err_not_str" '(ret (nil))) (xa-acr-rn-parse-udp-sa '(ret (nil)) nil) (xa-acr-rn-net-wait-dl 4 '(break)) (xa-acr-rn-chk-tag '(fw mw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-net-wait-dl 1 '(break)) (xa-acr-rn-peer-ip 'sa_i))))
 
 ;; Emit batched UDP receive routine using Linux recvmmsg(2) with non-blocking recvfrom fallback.
 (def- xa-acr-reactor-v6-udp-recv-batch-routine ()
   (xa-air-rt-tmpl-subst '(
-    (routine "rt_acr_udp_recv_batch" ((fd_val val) (max_bytes_val val) (max_count_val val) (timeout_ms_val val)) -> (val)
-      (call-void "rt_w1s_chk_cap" 8)
-      (let ((fw i64 (val->i64 fd_val)) (mw i64 (val->i64 max_bytes_val))
+                  (routine "rt_acr_udp_recv_batch"
+                    ((fd_val val) (max_bytes_val val) (max_count_val val) (timeout_ms_val val)) -> (val)
+                    (call-void "rt_w1s_chk_cap" 8)
+                    (let
+                      ((fw i64 (val->i64 fd_val)) (mw i64 (val->i64 max_bytes_val))
             (cw i64 (val->i64 max_count_val)) (tw i64 (val->i64 timeout_ms_val)))
-        $__0
-        (let ((max_b i64 (sar mw 3)) (cnt i64 (sar cw 3)) (tmo_ms i64 (sar tw 3)))
-          (if (or (< max_b 0) (> max_b 65536) (<= cnt 0)) (ret (nil)))
-          (if (> cnt 64) (set! cnt 64))
-          (let* ((th i64 (sar fw 3)) (fd i64 (call "rt_acr_tcp_fd_get" th)))
-            (if (< fd 0) (ret (nil)))
-            (let* ((stride i64 (and (+ max_b 7) -8))
-                   (mvec_sz i64 (shl cnt 6)) (iov_sz i64 (shl cnt 4)) (sa_sz i64 (shl cnt 5))
-                   (tot i64 (+ (+ (+ mvec_sz iov_sz) sa_sz) (* cnt (if (> stride 0) stride 8))))
-                   (cap i64 (if (<= tot 69632) 69632 (and (+ tot 4095) -4096)))
-                   (slab i64 0))
-              (if (== cap 69632) (let ((cbase i64 (sym-addr "acr_udp_batch_cache")) (s i64 0)) $__1))
-              (if (== slab 0) (set! slab (sys mmap 0 cap 3 34 -1 0)))
-              (if (or (<= slab 0) (u> slab -4096)) (progn (call-void "rt_acr_tcp_fd_put" th) (ret (nil))))
-              (let ((mvec i64 slab) (iovs i64 (+ slab mvec_sz))
-                    (sas i64 (+ (+ slab mvec_sz) iov_sz))
-                    (bufs i64 (+ (+ (+ slab mvec_sz) iov_sz) sa_sz))
-                    (bstride i64 (if (> stride 0) stride 8))
-                    (alen_i i64 (ptr->i64 (alloca 8)))
-                    (deadline i64 -1) (rc i64 -1) (i i64 0) (try_mshot i64 1))
-                (while (== 1 1)
-                  (memset (i64->ptr mvec) 0 mvec_sz)
-                  (memset (i64->ptr sas) 0 sa_sz)
-                  (set! i 0)
-                  (while (< i cnt)
+                      $__0
+                      (let ((max_b i64 (sar mw 3)) (cnt i64 (sar cw 3)) (tmo_ms i64 (sar tw 3)))
+                        (if (or (< max_b 0) (> max_b 65536) (<= cnt 0)) (ret (nil)))
+                        (if (> cnt 64) (set! cnt 64))
+                        (let* ((th i64 (sar fw 3)) (fd i64 (call "rt_acr_tcp_fd_get" th)))
+                          (if (< fd 0) (ret (nil)))
+                          (let*
+                            ((stride i64 (and (+ max_b 7) -8)) (mvec_sz i64 (shl cnt 6))
+                              (iov_sz i64 (shl cnt 4)) (sa_sz i64 (shl cnt 5))
+                              (tot i64 (+ (+ (+ mvec_sz iov_sz) sa_sz) (* cnt (if (> stride 0) stride 8))))
+                              (cap i64 (if (<= tot 69632) 69632 (and (+ tot 4095) -4096))) (slab i64 0))
+                            (if (== cap 69632) (let ((cbase i64 (sym-addr "acr_udp_batch_cache")) (s i64 0)) $__1))
+                            (if (== slab 0) (set! slab (sys mmap 0 cap 3 34 -1 0)))
+                            (if (or (<= slab 0) (u> slab -4096)) (progn (call-void "rt_acr_tcp_fd_put" th) (ret (nil))))
+                            (let
+                              ((mvec i64 slab) (iovs i64 (+ slab mvec_sz))
+                                (sas i64 (+ (+ slab mvec_sz) iov_sz))
+                                (bufs i64 (+ (+ (+ slab mvec_sz) iov_sz) sa_sz))
+                                (bstride i64 (if (> stride 0) stride 8)) (alen_i i64 (ptr->i64 (alloca 8)))
+                                (deadline i64 -1) (rc i64 -1) (i i64 0) (try_mshot i64 1))
+                              (while (== 1 1) (memset (i64->ptr mvec) 0 mvec_sz)
+                                (memset (i64->ptr sas) 0 sa_sz) (set! i 0)
+                                (while (< i cnt)
                     (let ((mp i64 (+ mvec (shl i 6))) (ip i64 (+ iovs (shl i 4))))
                       (store i64 (i64->ptr ip) 0 (+ bufs (* i bstride))) (store i64 (i64->ptr ip) 8 max_b)
                       ($@ $__2))
                     (set! i (+ i 1)))
-                  (if (!= try_mshot 0)
-                    (progn
-                      (set! try_mshot 0)
-                      (let-mv ((nr i64) (dl i64)) (call "rt_acr_udp_mshot_recv" th fd mvec cnt max_b tmo_ms)
+                                (if (!= try_mshot 0)
+                                  (progn (set! try_mshot 0)
+                                    (let-mv ((nr i64) (dl i64)) (call "rt_acr_udp_mshot_recv" th fd mvec cnt max_b tmo_ms)
                         (set! rc nr) (set! deadline dl))
-                      (if (!= rc -1000) (break))))
-                  (set! rc (call "rt_acr_sys_recvmmsg" fd mvec cnt 64 0))
-                  (if (== rc -38)
-                    (let ((k i64 0))
-                      (set! rc 0)
-                      (while (< k cnt)
-                        (store i32 (i64->ptr alen_i) 0 (trunc i32 32))
-                        (let ((r i64 (sys recvfrom fd (+ bufs (* k bstride)) max_b 64 (+ sas (shl k 5)) alen_i)))
+                                    (if (!= rc -1000) (break))))
+                                (set! rc (call "rt_acr_sys_recvmmsg" fd mvec cnt 64 0))
+                                (if (== rc -38)
+                                  (let ((k i64 0)) (set! rc 0)
+                                    (while (< k cnt) (store i32 (i64->ptr alen_i) 0 (trunc i32 32))
+                                      (let ((r i64 (sys recvfrom fd (+ bufs (* k bstride)) max_b 64 (+ sas (shl k 5)) alen_i)))
                           (if (== r -4) (continue))
                           (if (< r 0) (progn (if (== k 0) (set! rc r)) (break)))
                           (store i32 (i64->ptr (+ mvec (shl k 6))) 56 (trunc i32 r))
                           (set! k (+ k 1)) (set! rc k)))))
-                  (if (== rc -4) (continue))
-                  (if (!= rc -11) (break))
-                  (if (== tmo_ms 0) (break))
-                  $__3)
-                (call-void "rt_acr_tcp_fd_put" th)
-                (if (<= rc 0) (progn $__4 (ret (nil))))
-                (let ((acc val (nil)) (j i64 (- rc 1)))
-                  (while (>= j 0)
+                                (if (== rc -4) (continue)) (if (!= rc -11) (break))
+                                (if (== tmo_ms 0) (break)) $__3)
+                              (call-void "rt_acr_tcp_fd_put" th) (if (<= rc 0) (progn $__4 (ret (nil))))
+                              (let ((acc val (nil)) (j i64 (- rc 1)))
+                                (while (>= j 0)
                     (let* ((n i64 (zext i64 (load i32 (i64->ptr (+ mvec (shl j 6))) 56)))
                            (payload val (if (== n 0) (data "acr_d_reactor_empty")
                                           (call "rt_w1s_str_from_buf" (+ bufs (* j bstride)) n)))
@@ -1668,33 +1470,32 @@ head 63)69632))))(p ptr(i64->ptr(+ mvec(shl i 6)))))(call-void\"rt_acr_udp_copy_
                            (item val (call "rt_b_cons" payload l1)))
                       (set! acc (call "rt_b_cons" item acc)))
                     (set! j (- j 1)))
-                  $__6
-                  (ret acc))))))))
-    ) '($__0 $__1 $__2 $__3 $__4 $__5 $__6) (list (xa-acr-rn-chk-tag '(fw mw cw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-udp-slab-pop-loop) (xa-acr-rn-mhdr-stores 'mp '(+ sas (shl i 5)) 32 'ip) (xa-acr-rn-net-wait-dl 1 '(break)) (xa-acr-rn-udp-slab-release 'cap 's nil) (xa-acr-rn-peer-ip 'sa) (xa-acr-rn-udp-slab-release 'cap 's nil))))
+                                $__6 (ret acc))))))))) '($__0 $__1 $__2 $__3 $__4 $__5 $__6) (list (xa-acr-rn-chk-tag '(fw mw cw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-udp-slab-pop-loop) (xa-acr-rn-mhdr-stores 'mp '(+ sas (shl i 5)) 32 'ip) (xa-acr-rn-net-wait-dl 1 '(break)) (xa-acr-rn-udp-slab-release 'cap 's nil) (xa-acr-rn-peer-ip 'sa) (xa-acr-rn-udp-slab-release 'cap 's nil))))
 
 ;; Emit batched UDP send routine using Linux sendmmsg(2) with non-blocking sendto fallback.
 (def- xa-acr-reactor-v6-udp-send-batch-routine ()
   (xa-air-rt-tmpl-subst '(
-    (routine "rt_acr_udp_send_batch" ((fd_val val) (host_str val) (port_val val) (pkts_val val) (timeout_ms_val val)) -> (val)
-      (call-void "rt_w1s_chk_cap" 8)
-      (let ((fw i64 (val->i64 fd_val)) (hw i64 (val->i64 host_str))
+                  (routine "rt_acr_udp_send_batch"
+                    ((fd_val val) (host_str val) (port_val val) (pkts_val val) (timeout_ms_val val)) ->
+                    (val) (call-void "rt_w1s_chk_cap" 8)
+                    (let
+                      ((fw i64 (val->i64 fd_val)) (hw i64 (val->i64 host_str))
             (pw i64 (val->i64 port_val)) (tw i64 (val->i64 timeout_ms_val)))
-        $__0
-        $__1
-        (let* ((ho i64 (- hw 2)) (hlen i64 (load i64 (i64->ptr ho) 8))
+                      $__0 $__1
+                      (let*
+                        ((ho i64 (- hw 2)) (hlen i64 (load i64 (i64->ptr ho) 8))
                (port i64 (sar pw 3)) (tmo_ms i64 (sar tw 3)))
-          (if (or (< port 1) (> port 65535)) (ret (fix-word (shl -1 3))))
-          (let ((sa_i i64 (ptr->i64 (alloca 32))) (salen i64 0))
-            (memset (i64->ptr sa_i) 0 28)
-            $__2
-            (let* ((th i64 (sar fw 3)) (fd i64 (call "rt_acr_tcp_fd_get" th)))
-              (if (< fd 0) (ret (fix-word (shl -1 3))))
-              (let ((mvec i64 (ptr->i64 (alloca 2048))) (iovs i64 (ptr->i64 (alloca 512)))
+                        (if (or (< port 1) (> port 65535)) (ret (fix-word (shl -1 3))))
+                        (let ((sa_i i64 (ptr->i64 (alloca 32))) (salen i64 0)) (memset (i64->ptr sa_i) 0 28)
+                          $__2
+                          (let* ((th i64 (sar fw 3)) (fd i64 (call "rt_acr_tcp_fd_get" th)))
+                            (if (< fd 0) (ret (fix-word (shl -1 3))))
+                            (let
+                              ((mvec i64 (ptr->i64 (alloca 2048))) (iovs i64 (ptr->i64 (alloca 512)))
                     (cur val pkts_val) (total i64 0) (deadline i64 -1))
-                (while (== (and (val->i64 cur) 7) 1)
-                  (let ((scan val cur) (cnt i64 0))
-                    (memset (i64->ptr mvec) 0 2048)
-                    (while (and (< cnt 32) (== (and (val->i64 scan) 7) 1))
+                              (while (== (and (val->i64 cur) 7) 1)
+                                (let ((scan val cur) (cnt i64 0)) (memset (i64->ptr mvec) 0 2048)
+                                  (while (and (< cnt 32) (== (and (val->i64 scan) 7) 1))
                       (let* ((cell i64 (- (val->i64 scan) 1))
                              (hd val (load val (i64->ptr cell) 8))
                              (hw2 i64 (val->i64 hd)))
@@ -1706,67 +1507,63 @@ head 63)69632))))(p ptr(i64->ptr(+ mvec(shl i 6)))))(call-void\"rt_acr_udp_copy_
                           ($@ $__3))
                         (set! scan (load val (i64->ptr cell) 16))
                         (set! cnt (+ cnt 1))))
-                    (if (== cnt 0) (break))
-                    (let ((rc i64 (call "rt_acr_sys_sendmmsg" fd mvec cnt 16448)))
-                      (if (== rc -38)
-                        (let ((k i64 0))
-                          (set! rc 0)
-                          (while (< k cnt)
+                                  (if (== cnt 0) (break))
+                                  (let ((rc i64 (call "rt_acr_sys_sendmmsg" fd mvec cnt 16448)))
+                                    (if (== rc -38)
+                                      (let ((k i64 0)) (set! rc 0)
+                                        (while (< k cnt)
                             (let* ((ip i64 (+ iovs (shl k 4)))
                                    (r i64 (sys sendto fd (load i64 (i64->ptr ip) 0) (load i64 (i64->ptr ip) 8) 16448 sa_i salen)))
                               (if (== r -4) (continue))
                               (if (< r 0) (progn (if (== k 0) (set! rc r)) (break)))
                               (set! k (+ k 1)) (set! rc k)))))
-                      (if (== rc -4) (continue))
-                      (if (== rc -11) (progn (if (== tmo_ms 0) (break)) $__4 (continue)))
-                      (if (<= rc 0) (break))
-                      (set! total (+ total rc))
-                      (let ((adv i64 0))
+                                    (if (== rc -4) (continue))
+                                    (if (== rc -11) (progn (if (== tmo_ms 0) (break)) $__4 (continue)))
+                                    (if (<= rc 0) (break)) (set! total (+ total rc))
+                                    (let ((adv i64 0))
                         (while (< adv rc)
                           (set! cur (load val (i64->ptr (- (val->i64 cur) 1)) 16))
                           (set! adv (+ adv 1)))))))
-                (call-void "rt_acr_tcp_fd_put" th)
-                (ret (fix-word (shl total 3)))))))))
-    ) '($__0 $__1 $__2 $__3 $__4) (list (xa-acr-rn-chk-tag '(fw pw tw) 0 "rt_err_not_num" '(ret (fix-word (shl -1 3)))) (xa-acr-rn-chk-tag '(hw) 2 "rt_err_not_str" '(ret (fix-word (shl -1 3)))) (xa-acr-rn-parse-udp-sa '(ret (fix-word (shl -1 3))) nil) (xa-acr-rn-mhdr-stores 'mp 'sa_i 'salen 'ip) (xa-acr-rn-net-wait-dl 4 '(break)))))
+                              (call-void "rt_acr_tcp_fd_put" th) (ret (fix-word (shl total 3)))))))))) '($__0 $__1 $__2 $__3 $__4) (list (xa-acr-rn-chk-tag '(fw pw tw) 0 "rt_err_not_num" '(ret (fix-word (shl -1 3)))) (xa-acr-rn-chk-tag '(hw) 2 "rt_err_not_str" '(ret (fix-word (shl -1 3)))) (xa-acr-rn-parse-udp-sa '(ret (fix-word (shl -1 3))) nil) (xa-acr-rn-mhdr-stores 'mp 'sa_i 'salen 'ip) (xa-acr-rn-net-wait-dl 4 '(break)))))
 
 ;; Emit Linux UDP_GRO setsockopt and UDP_SEGMENT (GSO) sendmsg routines with negative-errno fallback.
 (def- xa-acr-reactor-v6-udp-gso-routines ()
   (xa-air-rt-tmpl-subst '(
-    ;; Enable or disable Linux UDP_GRO (SOL_UDP=17, UDP_GRO=104) on a UDP socket handle.
-    (routine "rt_acr_udp_set_gro" ((fd_val val) (enable_val val)) -> (val)
-      (call-void "rt_w1s_chk_cap" 8)
-      (let ((fw i64 (val->i64 fd_val)))
-        $__0
-        (let* ((th i64 (sar fw 3)) (fd i64 (call "rt_acr_tcp_fd_get" th)))
+                  ;; Enable or disable Linux UDP_GRO (SOL_UDP=17, UDP_GRO=104) on a UDP socket handle.
+                  (routine "rt_acr_udp_set_gro" ((fd_val val) (enable_val val)) -> (val)
+                    (call-void "rt_w1s_chk_cap" 8)
+                    (let ((fw i64 (val->i64 fd_val))) $__0
+                      (let* ((th i64 (sar fw 3)) (fd i64 (call "rt_acr_tcp_fd_get" th)))
           (if (< fd 0) (ret (nil)))
           (let ((opt_i i64 (ptr->i64 (alloca 8))))
             (store i32 (i64->ptr opt_i) 0 (trunc i32 (if (== (val->i64 enable_val) 7) 0 1)))
             (let ((rc i64 (sys setsockopt fd 17 104 opt_i 4)))
               (call-void "rt_acr_tcp_fd_put" th)
               (ret (if (== rc 0) (true) (nil))))))))
-
-    ;; Send a coalesced UDP GSO payload via sendmsg(2) with SOL_UDP=17 / UDP_SEGMENT=103 cmsg.
-    ;; Returns bytes sent (>= 0) on success, or a negative errno fixnum (e.g. -92 ENOPROTOOPT, -5 EIO, -22 EINVAL,
-    ;; -38 ENOSYS, -11 EAGAIN, -9 EBADF, -1 bad arg, or other negative sendmsg errnos).
-    (routine "rt_acr_udp_send_gso" ((fd_val val) (host_str val) (port_val val) (data_str val) (seg_val val) (timeout_ms_val val)) -> (val)
-      (call-void "rt_w1s_chk_cap" 8)
-      (let ((fw i64 (val->i64 fd_val)) (hw i64 (val->i64 host_str))
+                  ;; Send a coalesced UDP GSO payload via sendmsg(2) with SOL_UDP=17 / UDP_SEGMENT=103 cmsg.
+                  ;; Returns bytes sent (>= 0) on success, or a negative errno fixnum (e.g. -92 ENOPROTOOPT, -5 EIO, -22 EINVAL,
+                  ;; -38 ENOSYS, -11 EAGAIN, -9 EBADF, -1 bad arg, or other negative sendmsg errnos).
+                  (routine "rt_acr_udp_send_gso"
+                    ((fd_val val) (host_str val) (port_val val) (data_str val) (seg_val val) (timeout_ms_val val))
+                    -> (val) (call-void "rt_w1s_chk_cap" 8)
+                    (let
+                      ((fw i64 (val->i64 fd_val)) (hw i64 (val->i64 host_str))
             (pw i64 (val->i64 port_val)) (dw i64 (val->i64 data_str))
             (sw i64 (val->i64 seg_val)) (tw i64 (val->i64 timeout_ms_val)))
-        $__1
-        $__2
-        (let* ((ho i64 (- hw 2)) (hlen i64 (load i64 (i64->ptr ho) 8))
+                      $__1 $__2
+                      (let*
+                        ((ho i64 (- hw 2)) (hlen i64 (load i64 (i64->ptr ho) 8))
                (port i64 (sar pw 3)) (seg_sz i64 (sar sw 3)) (tmo_ms i64 (sar tw 3)))
-          (if (or (< port 1) (> port 65535) (< seg_sz 1) (> seg_sz 65507)) (ret (fix-word (shl -22 3))))
-          (let ((sa_i i64 (ptr->i64 (alloca 32))) (salen i64 0))
-            (memset (i64->ptr sa_i) 0 28)
-            $__3
-            (let* ((th i64 (sar fw 3)) (fd i64 (call "rt_acr_tcp_fd_get" th)))
-              (if (< fd 0) (ret (fix-word (shl -9 3))))
-              (let ((mh i64 (ptr->i64 (alloca 64))) (iov i64 (ptr->i64 (alloca 16)))
+                        (if (or (< port 1) (> port 65535) (< seg_sz 1) (> seg_sz 65507)) (ret (fix-word (shl -22 3))))
+                        (let ((sa_i i64 (ptr->i64 (alloca 32))) (salen i64 0)) (memset (i64->ptr sa_i) 0 28)
+                          $__3
+                          (let* ((th i64 (sar fw 3)) (fd i64 (call "rt_acr_tcp_fd_get" th)))
+                            (if (< fd 0) (ret (fix-word (shl -9 3))))
+                            (let
+                              ((mh i64 (ptr->i64 (alloca 64))) (iov i64 (ptr->i64 (alloca 16)))
                     (cmsg i64 (ptr->i64 (alloca 32))) (deadline i64 -1) (rc i64 -1))
-                (while (== 1 1)
-                  (let* ((doff i64 (- (val->i64 data_str) 2))
+                              (while (== 1 1)
+                                (let* ((doff i64 (- (val->i64 data_str) 2))
                          (dlen i64 (load i64 (i64->ptr doff) 8)))
                     (if (<= dlen 0) (progn (set! rc 0) (break)))
                     (memset (i64->ptr mh) 0 56)
@@ -1777,19 +1574,15 @@ head 63)69632))))(p ptr(i64->ptr(+ mvec(shl i 6)))))(call-void\"rt_acr_udp_copy_
                     ($@ $__4)
                     (store i64 (i64->ptr mh) 32 cmsg) (store i64 (i64->ptr mh) 40 24)
                     (set! rc (call "rt_acr_sys_sendmsg" fd mh 16448)))
-                  (if (== rc -4) (continue))
-                  (if (!= rc -11) (break))
-                  (if (== tmo_ms 0) (break))
-                  $__5)
-                (call-void "rt_acr_tcp_fd_put" th)
-                (ret (fix-word (shl rc 3)))))))))
-    ) '($__0 $__1 $__2 $__3 $__4 $__5) (list (xa-acr-rn-chk-tag '(fw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-chk-tag '(fw pw sw tw) 0 "rt_err_not_num" '(ret (fix-word (shl -1 3)))) (xa-acr-rn-chk-tag '(hw dw) 2 "rt_err_not_str" '(ret (fix-word (shl -1 3)))) (xa-acr-rn-parse-udp-sa '(ret (fix-word (shl -22 3))) nil) (xa-acr-rn-mhdr-stores 'mh 'sa_i 'salen 'iov) (xa-acr-rn-net-wait-dl 4 '(break)))))
+                                (if (== rc -4) (continue)) (if (!= rc -11) (break))
+                                (if (== tmo_ms 0) (break)) $__5)
+                              (call-void "rt_acr_tcp_fd_put" th) (ret (fix-word (shl rc 3)))))))))) '($__0 $__1 $__2 $__3 $__4 $__5) (list (xa-acr-rn-chk-tag '(fw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-chk-tag '(fw pw sw tw) 0 "rt_err_not_num" '(ret (fix-word (shl -1 3)))) (xa-acr-rn-chk-tag '(hw dw) 2 "rt_err_not_str" '(ret (fix-word (shl -1 3)))) (xa-acr-rn-parse-udp-sa '(ret (fix-word (shl -22 3))) nil) (xa-acr-rn-mhdr-stores 'mh 'sa_i 'salen 'iov) (xa-acr-rn-net-wait-dl 4 '(break)))))
 
 ;; Emit Linux UDP_GRO recvmsg routine and segment-splitting helper sharing the 64 KiB slab cache.
 (def- xa-acr-reactor-v6-udp-gro-routines ()
   (xa-air-rt-tmpl-subst '(
-    ;; Split a received UDP_GRO buffer [buf..buf+n) into (list (list payload peer_ip peer_port) ...).
-    (routine "rt_acr_udp_gro_split" ((buf i64) (n i64) (gso i64) (sa i64)) -> (val)
+                  ;; Split a received UDP_GRO buffer [buf..buf+n) into (list (list payload peer_ip peer_port) ...).
+                  (routine "rt_acr_udp_gro_split" ((buf i64) (n i64) (gso i64) (sa i64)) -> (val)
       (let* ((fam i64 (and (zext i64 (load i16 (i64->ptr sa) 0)) 65535))
              (pport i64 (or (shl (zext i64 (load i8 (i64->ptr sa) 2)) 8) (zext i64 (load i8 (i64->ptr sa) 3))))
              (peer_ip val $__0)
@@ -1806,43 +1599,38 @@ head 63)69632))))(p ptr(i64->ptr(+ mvec(shl i 6)))))(call-void\"rt_acr_udp_copy_
             (set! acc (call "rt_b_cons" item acc)))
           (set! idx (- idx 1)))
         (ret acc)))
-
-    ;; Receive one UDP datagram (or coalesced UDP_GRO super-datagram) via recvmsg(2).
-    (routine "rt_acr_udp_recv_gro" ((fd_val val) (max_bytes_val val) (timeout_ms_val val)) -> (val)
-      (call-void "rt_w1s_chk_cap" 8)
-      (let ((fw i64 (val->i64 fd_val)) (mw i64 (val->i64 max_bytes_val)) (tw i64 (val->i64 timeout_ms_val)))
-        $__1
-        (let ((max_b i64 (sar mw 3)) (tmo_ms i64 (sar tw 3)))
-          (if (or (<= max_b 0) (> max_b 65535)) (set! max_b (if (<= max_b 0) 0 65535)))
-          (if (== max_b 0) (ret (nil)))
-          (let* ((th i64 (sar fw 3)) (fd i64 (call "rt_acr_tcp_fd_get" th)))
-            (if (< fd 0) (ret (nil)))
-            (let ((slab i64 0) (cbase i64 (sym-addr "acr_udp_batch_cache")) (s i64 0))
-              $__2
-              (if (== slab 0) (set! slab (sys mmap 0 69632 3 34 -1 0)))
-              (if (or (<= slab 0) (u> slab -4096)) (progn (call-void "rt_acr_tcp_fd_put" th) (ret (nil))))
-              (let ((mh i64 slab) (iov i64 (+ slab 64)) (sa i64 (+ slab 80))
+                  ;; Receive one UDP datagram (or coalesced UDP_GRO super-datagram) via recvmsg(2).
+                  (routine "rt_acr_udp_recv_gro" ((fd_val val) (max_bytes_val val) (timeout_ms_val val)) ->
+                    (val) (call-void "rt_w1s_chk_cap" 8)
+                    (let
+                      ((fw i64 (val->i64 fd_val)) (mw i64 (val->i64 max_bytes_val)) (tw i64 (val->i64 timeout_ms_val)))
+                      $__1
+                      (let ((max_b i64 (sar mw 3)) (tmo_ms i64 (sar tw 3)))
+                        (if (or (<= max_b 0) (> max_b 65535)) (set! max_b (if (<= max_b 0) 0 65535)))
+                        (if (== max_b 0) (ret (nil)))
+                        (let* ((th i64 (sar fw 3)) (fd i64 (call "rt_acr_tcp_fd_get" th)))
+                          (if (< fd 0) (ret (nil)))
+                          (let ((slab i64 0) (cbase i64 (sym-addr "acr_udp_batch_cache")) (s i64 0)) $__2
+                            (if (== slab 0) (set! slab (sys mmap 0 69632 3 34 -1 0)))
+                            (if (or (<= slab 0) (u> slab -4096)) (progn (call-void "rt_acr_tcp_fd_put" th) (ret (nil))))
+                            (let
+                              ((mh i64 slab) (iov i64 (+ slab 64)) (sa i64 (+ slab 80))
                     (cmsg i64 (+ slab 112)) (buf i64 (+ slab 256))
                     (alen_i i64 (ptr->i64 (alloca 8))) (deadline i64 -1) (rc i64 -1))
-                (while (== 1 1)
-                  (memset (i64->ptr mh) 0 56)
-                  (memset (i64->ptr sa) 0 32)
-                  (memset (i64->ptr cmsg) 0 128)
-                  (store i64 (i64->ptr iov) 0 buf) (store i64 (i64->ptr iov) 8 max_b)
-                  ($@ $__3)
-                  (store i64 (i64->ptr mh) 32 cmsg) (store i64 (i64->ptr mh) 40 128)
-                  (set! rc (call "rt_acr_sys_recvmsg" fd mh 64))
-                  (if (== rc -38)
+                              (while (== 1 1) (memset (i64->ptr mh) 0 56) (memset (i64->ptr sa) 0 32)
+                                (memset (i64->ptr cmsg) 0 128) (store i64 (i64->ptr iov) 0 buf)
+                                (store i64 (i64->ptr iov) 8 max_b) ($@ $__3)
+                                (store i64 (i64->ptr mh) 32 cmsg) (store i64 (i64->ptr mh) 40 128)
+                                (set! rc (call "rt_acr_sys_recvmsg" fd mh 64))
+                                (if (== rc -38)
                     (progn
                       (store i32 (i64->ptr alen_i) 0 (trunc i32 32)) (store i64 (i64->ptr mh) 40 0)
                       (set! rc (sys recvfrom fd buf max_b 64 sa alen_i))))
-                  (if (== rc -4) (continue))
-                  (if (!= rc -11) (break))
-                  (if (== tmo_ms 0) (break))
-                  $__4)
-                (call-void "rt_acr_tcp_fd_put" th)
-                (let ((res val (nil)))
-                  (if (> rc 0)
+                                (if (== rc -4) (continue)) (if (!= rc -11) (break))
+                                (if (== tmo_ms 0) (break)) $__4)
+                              (call-void "rt_acr_tcp_fd_put" th)
+                              (let ((res val (nil)))
+                                (if (> rc 0)
                     (let ((clen i64 (load i64 (i64->ptr mh) 40))
                           (mflags i64 (zext i64 (load i32 (i64->ptr mh) 48)))
                           (pos i64 0) (gso i64 0) (eff_rc i64 rc))
@@ -1857,9 +1645,7 @@ head 63)69632))))(p ptr(i64->ptr(+ mvec(shl i 6)))))(call-void\"rt_acr_udp_copy_
                           (set! pos (+ pos (and (+ cl 7) -8)))))
                       (if (!= (and mflags 32) 0) (set! eff_rc (if (> gso 0) (* (sdiv rc gso) gso) 0)))
                       (if (> eff_rc 0) (set! res (call "rt_acr_udp_gro_split" buf eff_rc gso sa)))))
-                  $__5
-                  (ret res))))))))
-    ) '($__0 $__1 $__2 $__3 $__4 $__5) (list (xa-acr-rn-peer-ip 'sa) (xa-acr-rn-chk-tag '(fw mw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-udp-slab-pop-loop) (xa-acr-rn-mhdr-stores 'mh 'sa 32 'iov) (xa-acr-rn-net-wait-dl 1 '(break)) (xa-acr-rn-udp-slab-release 69632 'k t))))
+                                $__5 (ret res))))))))) '($__0 $__1 $__2 $__3 $__4 $__5) (list (xa-acr-rn-peer-ip 'sa) (xa-acr-rn-chk-tag '(fw mw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-udp-slab-pop-loop) (xa-acr-rn-mhdr-stores 'mh 'sa 32 'iov) (xa-acr-rn-net-wait-dl 1 '(break)) (xa-acr-rn-udp-slab-release 69632 'k t))))
 
 ;; Return Alien-S v2 routines for IPv6 parsing/formatting, IPv6 TCP, and non-blocking UDP.
 (def xa-acr-reactor-v6-udp-routines ()

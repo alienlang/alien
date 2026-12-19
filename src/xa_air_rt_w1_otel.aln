@@ -2292,7 +2292,7 @@
 (def xa-air-l-eval-otel-span-enter (in-tail want-mv kstk st)
   (let* ((st1 (xa-air-l-st-add-cap st 1024))
          (r (xa-air-l-emit1-facts "ot" "val" "call.rt" (list (list 'imm-sym "rt_otel_span_enter")) '("fix") st1)))
-    (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
+    (xa-air-l-ret2 'ok (car r) in-tail want-mv kstk (cdr r))))
 
 ;; Dispatch `--otel` special lowering forms (`__xa_otel_end` and `__xa_otel_span_enter`).
 (def xa-air-l-eval-otel-special (hd args env in-tail want-mv kstk st)
@@ -2310,7 +2310,7 @@
          (bmv (if in-tail (xa-air-l-retcnt-capacity (xa-air-l-st-retcnt st)) want-mv)))
     (cond
       ((not (stringp tokv))
-       (xa-air-l-cont (list 'err "air-lower: __xa_otel_end requires SSA token binding") kstk st))
+       (xa-air-l-cont2 'err "air-lower: __xa_otel_end requires SSA token binding" kstk st))
       ((fx= kind 2)
        (let* ((mkeys (xa-air-l-st-mutkeys st))
               (pre-mv (xa-air-l-st-mutvals st))

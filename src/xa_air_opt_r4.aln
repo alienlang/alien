@@ -26,11 +26,9 @@
            ((eq tg 'sw-arm) (xa-air-r4-collect-vars-wl (list (nth 2 a)) (cons (cdr ops) wl) acc))
            (t (xa-air-r4-collect-vars-wl (cdr ops) wl acc)))))))
 
-(def xa-air-r4-collect-vars-ops (ops acc)
-  (xa-air-r4-collect-vars-wl ops nil acc))
+(def xa-air-r4-collect-vars-ops (ops acc) (xa-air-r4-collect-vars-wl ops nil acc))
 
-(def xa-air-r4-inst-vars (ins acc)
-  (xa-air-r4-collect-vars-ops (xa-air-inst-args ins) acc))
+(def xa-air-r4-inst-vars (ins acc) (xa-air-r4-collect-vars-ops (xa-air-inst-args ins) acc))
 
 ;; ============================================================================
 ;; R4-1A: Entry-block non-cond pure load+cmp sink (avoids materializing `setcc` across `br`)
@@ -44,8 +42,7 @@
   (cond
     ((null ps) (cons nil -1))
     ((equal (xa-air-v-param-name (car ps)) vnm)
-     (if (fx< (xa-list-len (car ps)) 3) (cons nil -1)
-       (xa-air-r4-pvec-facts (nth 2 (car ps)) nil -1)))
+     (if (fx< (xa-list-len (car ps)) 3) (cons nil -1) (xa-air-r4-pvec-facts (nth 2 (car ps)) nil -1)))
     (t (xa-air-r4-param-i32vec-info (cdr ps) vnm))))
 
 (def xa-air-r4-pvec-facts (fs is-iv (lv i64))
@@ -118,8 +115,7 @@
 
 (def- xa-air-r4sb0-dsts-map (is m)
   (if (null is) m
-    (let ((d (xa-air-sroa-dst1 (car is))))
-      (xa-air-r4sb0-dsts-map (cdr is) (if (null d) m (put m d t))))))
+    (let ((d (xa-air-sroa-dst1 (car is)))) (xa-air-r4sb0-dsts-map (cdr is) (if (null d) m (put m d t))))))
 
 (def- xa-air-r4sb0-clone-insts (is dren vren acc)
   (if (null is) (reverse acc)
@@ -239,8 +235,7 @@
 (def- xa-air-r4d2-find-backedge ((blocks vec) (b i64) (nb i64) hnm (pidx i64) l0-nm (step i64) found)
   (if (fx>= b nb)
     found
-    (let* ((blk (vec-ref blocks b))
-           (tm (xa-air-blk-term blk)))
+    (let* ((blk (vec-ref blocks b)) (tm (xa-air-blk-term blk)))
       (if (and (not (null tm)) (equal (str (xa-air-term-op tm)) "jump"))
         (let ((bref (car (xa-air-term-args tm))))
           (cond
@@ -258,8 +253,7 @@
         (xa-air-r4d2-find-backedge blocks (fx+ b 1) nb hnm pidx l0-nm step found)))))
 
 (def- xa-air-r4d2-is-fix-sub-p ((iv vec) vnm l0-nm (step i64))
-  (let* ((def-m (xa-air-r4d2-iv-defs iv 0 (vec-len iv) (map)))
-         (fi (get def-m vnm)))
+  (let* ((def-m (xa-air-r4d2-iv-defs iv 0 (vec-len iv) (map))) (fi (get def-m vnm)))
     (if (and (not (null fi)) (equal (str (xa-air-inst-op fi)) "l.fix.word")
              (fx= (xa-list-len (xa-air-inst-args fi)) 1)
              (eq (xa-air-v-op-tag (car (xa-air-inst-args fi))) 'var))
@@ -496,13 +490,11 @@
               (xa-air-r4d2-mod-loop (cdr fns) (put (put fn-names d2nm t) d3nm t)
                 (cons f-d3 (cons f-d2 (cons fn1 acc)))))))))))
 
-(def- xa-air-opt-r4-spec-rec-d2-fns (fns)
-  (xa-air-r4d2-mod-loop fns (xa-air-r4d2-fn-names fns (map)) nil))
+(def- xa-air-opt-r4-spec-rec-d2-fns (fns) (xa-air-r4d2-mod-loop fns (xa-air-r4d2-fn-names fns (map)) nil))
 
 ;; Fail-closed barrier check: true for any call, store, alloc, GC, atomic, volatile, or unknown instruction.
 (def- xa-air-r4sd-store-p (ins)
-  (let* ((op (str (xa-air-inst-op ins)))
-         (info (xa-air-op-info op)))
+  (let* ((op (str (xa-air-inst-op ins))) (info (xa-air-op-info op)))
     (or (null info) (xa-air-v-any-call-op-p op) (not (fx= (fxand (nth 4 info) 222) 0)))))
 
 ;; ============================================================================
@@ -799,8 +791,7 @@
   (if (fx>= i n) (list t lds sts bad-m)
     (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
       (cond
-        ((xa-air-r4sp-pure-op-p op)
-         (xa-air-r4sp-scan-lset-insts iv (fx+ i 1) n vt lds sts bad-m))
+        ((xa-air-r4sp-pure-op-p op) (xa-air-r4sp-scan-lset-insts iv (fx+ i 1) n vt lds sts bad-m))
         ((or (equal op "l.loadx") (equal op "l.storex"))
          (xa-air-r4sp-scan-lset-insts iv (fx+ i 1) n vt lds sts bad-m))
         ((and (equal op "l.load") (fx= (xa-list-len as) 3)
@@ -871,8 +862,7 @@
                   (ib (or (and (equal op "l.load") (fx= o2 3) (fx= sz2 8))
                           (xa-air-r4-i32vec-range-inbounds-p fn base o2 (fx+ o2 sz2)))))
              (if (and (fx> sz2 0) (fx>= o2 0) (fx<= o2 1048576) ib
-                      (or (and (equal ty "i32") (fx= o2 k))
-                          (fx<= (fx+ o2 sz2) k) (fx<= (fx+ k 4) o2)))
+                      (or (and (equal ty "i32") (fx= o2 k)) (fx<= (fx+ o2 sz2) k) (fx<= (fx+ k 4) o2)))
                (xa-air-r4sp-slot-disj-insts fn iv (fx+ i 1) n base k iv-info) nil))
            nil))
         ((or (equal op "l.loadx") (equal op "l.storex"))
@@ -964,8 +954,7 @@
 
 (def- xa-air-r4sp-build-pnames (bids vt taken acc)
   (if (null bids) (cons acc taken)
-    (let* ((b (car bids))
-           (vnm (xa-air-opt-loop-fresh-blk "_r4sp_" "" b vt taken)))
+    (let* ((b (car bids)) (vnm (xa-air-opt-loop-fresh-blk "_r4sp_" "" b vt taken)))
       (xa-air-r4sp-build-pnames (cdr bids) vt (put taken vnm t) (put acc b vnm)))))
 
 (def- xa-air-r4sp-rw-all-loop (bids (blocks vec) bi vt lset base (off i64) pnm-m v-init edits sub-m taken vtaken extra)
@@ -1112,8 +1101,7 @@
              (cond
                (u0 t)
                ((null tm) nil)
-               (t
-                (has (xa-air-r4-collect-vars-ops (xa-air-term-args tm) (map)) v)))))
+               (t (has (xa-air-r4-collect-vars-ops (xa-air-term-args tm) (map)) v)))))
       (if u1 t (xa-air-r4jp-uses-in-p (cdr bids) blocks v)))))
 
 (def xa-air-r4jp-iv-uses ((iv vec) (i i64) (n i64) v)
@@ -1127,8 +1115,7 @@
     ((fx>= b nb) t)
     ((or (fx= b jid) (has tset b) (not (xa-air-r4jp-uses-in-p (list b) blocks v)))
      (xa-air-r4jp-uses-dom-by-m blocks (fx+ b 1) nb jid mid tset idom v))
-    ((xa-air-r1-dom-p mid b idom nb)
-     (xa-air-r4jp-uses-dom-by-m blocks (fx+ b 1) nb jid mid tset idom v))
+    ((xa-air-r1-dom-p mid b idom nb) (xa-air-r4jp-uses-dom-by-m blocks (fx+ b 1) nb jid mid tset idom v))
     (t nil)))
 
 (def- xa-air-r4jp-pick-param (fn jps (blocks vec) (nb i64) (jid i64) (mid i64) tset tbids trap-bids idom iv)
@@ -1187,8 +1174,7 @@
 (def- xa-air-r4jp-uses-outside-p ((blocks vec) (b i64) (nb i64) (jid i64) tset v)
   (cond
     ((fx>= b nb) nil)
-    ((or (fx= b jid) (has tset b))
-     (xa-air-r4jp-uses-outside-p blocks (fx+ b 1) nb jid tset v))
+    ((or (fx= b jid) (has tset b)) (xa-air-r4jp-uses-outside-p blocks (fx+ b 1) nb jid tset v))
     ((xa-air-r4jp-uses-in-p (list b) blocks v) t)
     (t (xa-air-r4jp-uses-outside-p blocks (fx+ b 1) nb jid tset v))))
 
@@ -1753,8 +1739,7 @@
          (let ((tid (get bi (str (xa-air-v-op-arg1 a)))))
            (xa-air-r4s3-prop-ops (cdr ops) blocks bi bw
              (if (null tid) pm (xa-air-r4s3-prop-edge (xa-air-blk-params (vec-ref blocks tid)) (xa-air-v-op-arg2 a) bw pm)))))
-        ((eq tg 'sw-arm)
-         (xa-air-r4s3-prop-ops (cons (nth 2 a) (cdr ops)) blocks bi bw pm))
+        ((eq tg 'sw-arm) (xa-air-r4s3-prop-ops (cons (nth 2 a) (cdr ops)) blocks bi bw pm))
         (t (xa-air-r4s3-prop-ops (cdr ops) blocks bi bw pm))))))
 
 (def- xa-air-r4s3-merge-blk-ps (ps pm bw)
@@ -1788,9 +1773,7 @@
                     (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)
                     (equal (xa-air-v-op-arg1 (nth 1 as)) 3)))
         (xa-air-r4s3-rw-insts iv (fx+ i 1) n bw sh-m as-m vt taken (cons ins acc) chg)
-        (let* ((x (xa-air-v-op-arg1 (nth 0 as)))
-               (sh (get sh-m x))
-               (a3 (get as-m x)))
+        (let* ((x (xa-air-v-op-arg1 (nth 0 as))) (sh (get sh-m x)) (a3 (get as-m x)))
           (cond
             ;; Case 1: `(l.sar (l.shl y 3) 3)` -> `(l.add y 0)` when `w(y) <= 58`!
             ((and (not (null sh)) (fx= (cdr sh) 3) (let ((wy (get bw (car sh)))) (and (not (null wy)) (fx<= wy 58))))
@@ -1814,11 +1797,7 @@
                       (p1 (nth 2 a3))
                       (vop (cond ((and (eq (xa-air-v-op-tag p0) 'var) (eq (xa-air-v-op-tag p1) 'imm-i)) p0)
                                  ((and (eq (xa-air-v-op-tag p1) 'var) (eq (xa-air-v-op-tag p0) 'imm-i)) p1) (t nil)))
-                      (iop
-                        (cond
-                          ((null vop) nil)
-                          ((eq vop p0) p1)
-                          (t p0)))
+                      (iop (cond ((null vop) nil) ((eq vop p0) p1) (t p0)))
                       (sv (if (null vop) nil (get sh-m (xa-air-v-op-arg1 vop))))
                       (cv (if (null iop) 1 (xa-air-v-op-arg1 iop))))
                  (and (not (null sv)) (fx>= (cdr sv) 4) (fx<= (cdr sv) 28)
@@ -1862,8 +1841,7 @@
 
 ;; Scan all blocks for `p=(l.alloc 24 6152)`, `(l.store val p 8 a)`, `(l.store val p 16 b)`, `v=(l.tag p 1)`
 ;; plus collect use counts (`uc-m`) and store-bases (`sb-m`) to verify `p` never escapes and `v` is never mutated.
-(def xa-air-r4sc-count-ops (ops m)
-  (xa-air-r4sc-count-wl ops nil m))
+(def xa-air-r4sc-count-ops (ops m) (xa-air-r4sc-count-wl ops nil m))
 
 (def- xa-air-r4sc-count-wl (ops wl m)
   (cond
@@ -2186,8 +2164,7 @@
 (def- xa-air-r4dp-callers-arity-ok (fns nm (np i64) (req-var-idx i64) skip-nm)
   (if (null fns)
     t
-    (let* ((fn (car fns))
-           (blks (xa-air-fn-blocks fn)))
+    (let* ((fn (car fns)) (blks (xa-air-fn-blocks fn)))
       (cond
         ((and (not (null skip-nm)) (equal (str (xa-air-fn-name fn)) skip-nm))
          (xa-air-r4dp-callers-arity-ok (cdr fns) nm np req-var-idx skip-nm))
@@ -2326,16 +2303,14 @@
   (let* ((ptw-m (xa-air-r3-ptw-twins-map fns))
          (bad-m (xa-air-r4dp-collect-bad fns (map)))
          (dp-m (xa-air-r4dp-collect fns fns ptw-m bad-m (map))))
-    (if (fx= (map-len dp-m) 0) fns
-      (xa-air-r4dp-map-fns fns dp-m nil))))
+    (if (fx= (map-len dp-m) 0) fns (xa-air-r4dp-map-fns fns dp-m nil))))
 
 ;; ============================================================================
 ;; Public R4 post-pass driver
 ;; ============================================================================
 
 (def- xa-air-opt-r4-rec-tree-peel-fn (fn)
-  (let ((f1 (xa-air-opt-l-rec-tree-peel-fn fn)))
-    (if (eq f1 fn) fn (xa-air-opt-l-fn-core f1))))
+  (let ((f1 (xa-air-opt-l-rec-tree-peel-fn fn))) (if (eq f1 fn) fn (xa-air-opt-l-fn-core f1))))
 
 (def xa-air-opt-r4-post-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn))
@@ -2409,8 +2384,7 @@
             (not (xa-air-r4uf-sar-r203-ok-p blks 0 nb 0 (nth 2 a-res)))
             (not (xa-air-r2u-facts-clean-p fn blks (nth 2 a-res)))
             (not (xa-air-r2u-facts-clean-p fn blks (nth 1 a-res)))) nil
-      (let* ((add-m (nth 1 a-res))
-             (f-res (xa-air-r4uf-scan-adds blks 0 nb add-m (map) (map) t)))
+      (let* ((add-m (nth 1 a-res)) (f-res (xa-air-r4uf-scan-adds blks 0 nb add-m (map) (map) t)))
         (if (not (nth 0 f-res)) nil
           (let ((fw-m (nth 1 f-res)) (asar-m (nth 2 f-res)))
             (if (and (xa-air-r4uf-scan-fws blks 0 nb fname pidx fw-m)
@@ -2460,8 +2434,7 @@
     (t
      (let* ((a (car ops)) (tg (xa-air-v-op-tag a)))
        (cond
-         ((eq tg 'var)
-          (if (has m (xa-air-v-op-arg1 a)) t (xa-air-r4uf-ops-in-m-wl (cdr ops) wl m)))
+         ((eq tg 'var) (if (has m (xa-air-v-op-arg1 a)) t (xa-air-r4uf-ops-in-m-wl (cdr ops) wl m)))
          ((eq tg 'blk-ref)
           (xa-air-r4uf-ops-in-m-wl (xa-air-v-op-arg2 a) (if (null (cdr ops)) wl (cons (cdr ops) wl)) m))
          ((eq tg 'sw-arm)
@@ -2498,11 +2471,9 @@
 (def- xa-air-r4uf-scan-fws ((blks vec) (b i64) (nb i64) fname (pidx i64) fw-m)
   (if (fx>= b nb)
     t
-    (let* ((blk (vec-ref blks b))
-           (tm (xa-air-blk-term blk)))
+    (let* ((blk (vec-ref blks b)) (tm (xa-air-blk-term blk)))
       (cond
-        ((and (not (null tm)) (xa-air-r4uf-ops-in-m-p (xa-air-term-args tm) fw-m))
-         nil)
+        ((and (not (null tm)) (xa-air-r4uf-ops-in-m-p (xa-air-term-args tm) fw-m)) nil)
         ((xa-air-r4uf-scan-fws-iv (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) fname pidx fw-m)
          (xa-air-r4uf-scan-fws blks (fx+ b 1) nb fname pidx fw-m))
         (t nil)))))
@@ -2773,8 +2744,7 @@
               (xa-air-r7bm-rounds (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn nblks)) (fx- rem 1)))))))))
 
 (def xa-air-opt-r7-fuse-bitmask-or-fn (fn)
-  (if (not (xa-air-opt-loop-enabled-p fn)) fn
-    (xa-air-r7bm-rounds fn 4)))
+  (if (not (xa-air-opt-loop-enabled-p fn)) fn (xa-air-r7bm-rounds fn 4)))
 
 ;; ============================================================================
 ;; R8-1: Shared-base affine offset distribution + synthetic base `l.sar 3` hoisting

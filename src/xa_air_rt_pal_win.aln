@@ -226,45 +226,31 @@
 ;; Wrap Windows path operations and descriptor flags; stub unsupported calls.
 (def- xa-air-rt-pal-win-paths-and-flags ()
   '(
-    (routine "rt_pal_mkdir" (($x7 path mode))
-      i64
+    (routine "rt_pal_mkdir" (($x7 path mode)) i64
       ($x9
         (ok (zext i64 (trunc i32 (call-ext-raw "CreateDirectoryA" 0 path 0))))
         (if (== ok 0) (ret (call "rt_pal_neg_errno")) (ret 0))))
-    (routine "rt_pal_unlink" ((path i64))
-      i64
+    (routine "rt_pal_unlink" ((path i64)) i64
       ($x9
         (ok (zext i64 (trunc i32 (call-ext-raw "DeleteFileA" 0 path))))
         (if (== ok 0) (ret (call "rt_pal_neg_errno")) (ret 0))))
-    (routine "rt_pal_rename" (($x7 src dst))
-      i64
+    (routine "rt_pal_rename" (($x7 src dst)) i64
       ($x9
         (ok (zext i64 (trunc i32 (call-ext-raw "MoveFileExA" 0 src dst 1))))
         (if (== ok 0) (ret (call "rt_pal_neg_errno")) (ret 0))))
-    (routine "rt_pal_getcwd" (($x7 buf buflen))
-      i64
-      ($x9
-        (n (zext i64 (trunc i32 (call-ext-raw "GetCurrentDirectoryA" 0 buflen buf))))
-        ($x14 (== n 0) (call "rt_pal_neg_errno"))
-        (if (>= n buflen) (ret -34))
-        (ret (+ n 1))))
-    (routine "rt_pal_self_exe" (($x7 buf buflen))
-      i64
-      ($x9
-        (n (zext i64 (trunc i32 (call-ext-raw "GetModuleFileNameA" 0 0 buf buflen))))
-        ($x14 (== n 0) (call "rt_pal_neg_errno"))
-        (if (>= n buflen) (ret -34))
-        (ret n)))
+    (routine "rt_pal_getcwd" (($x7 buf buflen)) i64
+      ($x9 (n (zext i64 (trunc i32 (call-ext-raw "GetCurrentDirectoryA" 0 buflen buf))))
+        ($x14 (== n 0) (call "rt_pal_neg_errno")) (if (>= n buflen) (ret -34)) (ret (+ n 1))))
+    (routine "rt_pal_self_exe" (($x7 buf buflen)) i64
+      ($x9 (n (zext i64 (trunc i32 (call-ext-raw "GetModuleFileNameA" 0 0 buf buflen))))
+        ($x14 (== n 0) (call "rt_pal_neg_errno")) (if (>= n buflen) (ret -34)) (ret n)))
     (routine "rt_pal_readlink" (($x7 path buf buflen)) i64 (ret -38))
     (routine "rt_pal_chmod" (($x7 path mode)) i64 (ret -38))
     (routine "rt_pal_fcntl_cloexec" ((fd i64)) i64 (ret 0))
     (routine "rt_pal_pipe" ((fds_ptr i64)) i64 (ret -38))
     (routine "rt_pal_posix_spawn" (($x7 pid_out path file_actions attrp argv envp)) i64 (ret -38))
-    (routine "rt_pal_fcntl_nonblock" (($x7 fd on))
-      i64
-      (if (!= (call "rt_win_fd_kind" fd) 2) (ret -38))
-      (let ((argp ptr (alloca 8)))
-        (store i64 argp 0 (if (!= on 0) 1 0))
+    (routine "rt_pal_fcntl_nonblock" (($x7 fd on)) i64 (if (!= (call "rt_win_fd_kind" fd) 2) (ret -38))
+      (let ((argp ptr (alloca 8))) (store i64 argp 0 (if (!= on 0) 1 0))
         ($x9
           (rc
             (sext i64
@@ -325,12 +311,9 @@
 
 ;; Provide Win32 futex waits and wakes using SRW locks and condition variables.
 (def- xa-air-rt-pal-win-futex ()
-  '(
-    (routine "rt_pal_futex_table_init" () -> (i64) (attrs noguard no-tc) (ret 0))
+  '((routine "rt_pal_futex_table_init" () -> (i64) (attrs noguard no-tc) (ret 0))
     (routine "rt_pal_futex_table_destroy" () -> () (attrs noguard no-tc) (ret))
-    (routine "rt_pal_futex_wait" (($x7 addr expected timeout_ns))
-      i64
-      (if (< timeout_ns -1) (ret -22))
+    (routine "rt_pal_futex_wait" (($x7 addr expected timeout_ns)) i64 (if (< timeout_ns -1) (ret -22))
       (let*
         (($x2 tbl (sym-addr "rt_pal_futex_table") b (and (xor (shr addr 3) (shr addr 11)) 63) srw (+ tbl (* b 8)) cv ($x40 tbl 512 (* b 8)))
           (wc ptr (i64->ptr ($x40 tbl 2048 (* b 8)))))
@@ -343,29 +326,20 @@
           (if (> timeout_ns 0)
             (if (> timeout_ns 4294967294000000) ($x10 tms 4294967294 tms (sdiv (+ timeout_ns 999999) 1000000))))
           (store i64 wc 0 (+ (load i64 wc 0) 1))
-          ($x9
-            (ok (zext i64 (trunc i32 (call-ext-raw "SleepConditionVariableSRW" 0 cv srw tms 0))))
+          ($x9 (ok (zext i64 (trunc i32 (call-ext-raw "SleepConditionVariableSRW" 0 cv srw tms 0))))
             ($x13 ok
-              ($x9
-                (e (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0))))
-                (store i64 wc 0 (- (load i64 wc 0) 1))
-                (call-ext-raw-void "ReleaseSRWLockExclusive" 0 srw)
-                ($x14 (== e 1460) -110)
-                (ret (- 0 (call "rt_pal_map_os_errno" e)))))
-            (store i64 wc 0 (- (load i64 wc 0) 1))
-            (call-ext-raw-void "ReleaseSRWLockExclusive" 0 srw)
+              ($x9 (e (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0))))
+                (store i64 wc 0 (- (load i64 wc 0) 1)) (call-ext-raw-void "ReleaseSRWLockExclusive" 0 srw)
+                ($x14 (== e 1460) -110) (ret (- 0 (call "rt_pal_map_os_errno" e)))))
+            (store i64 wc 0 (- (load i64 wc 0) 1)) (call-ext-raw-void "ReleaseSRWLockExclusive" 0 srw)
             (ret 0)))))
-    (routine "rt_pal_futex_wake" (($x7 addr count))
-      i64
-      (if (<= count 0) (ret 0))
+    (routine "rt_pal_futex_wake" (($x7 addr count)) i64 (if (<= count 0) (ret 0))
       (let*
         (($x2 tbl (sym-addr "rt_pal_futex_table") b (and (xor (shr addr 3) (shr addr 11)) 63) srw (+ tbl (* b 8)) cv ($x40 tbl 512 (* b 8)))
           (wc ptr (i64->ptr ($x40 tbl 2048 (* b 8)))))
         (call-ext-raw-void "AcquireSRWLockExclusive" 0 srw)
-        ($x9 (w (load i64 wc 0))
-          (if (> w 0) (call-ext-raw-void "WakeAllConditionVariable" 0 cv))
-          (call-ext-raw-void "ReleaseSRWLockExclusive" 0 srw)
-          (if (< w count) (ret w) (ret count)))))))
+        ($x9 (w (load i64 wc 0)) (if (> w 0) (call-ext-raw-void "WakeAllConditionVariable" 0 cv))
+          (call-ext-raw-void "ReleaseSRWLockExclusive" 0 srw) (if (< w count) (ret w) (ret count)))))))
 
 ;; Initialize Winsock and translate PAL socket handles, addresses, and flags.
 (def- xa-air-rt-pal-win-socket-helpers ()
@@ -424,82 +398,54 @@
 ;; Provide Winsock connection setup and datagram I/O.
 (def- xa-air-rt-pal-win-socket-io ()
   '(
-    (routine "rt_pal_socket" (($x7 domain stype proto))
-      i64
-      (call-void "rt_win_wsa_ensure")
-      ($x8
-        (wd (if (== domain 10) 23 domain) s (call-ext-raw "socket" 0 wd (and stype 15) proto))
-        ($x14 (== s -1) (call "rt_win_wsa_neg_errno"))
-        (call-void "rt_win_sock_flags" s stype)
+    (routine "rt_pal_socket" (($x7 domain stype proto)) i64 (call-void "rt_win_wsa_ensure")
+      ($x8 (wd (if (== domain 10) 23 domain) s (call-ext-raw "socket" 0 wd (and stype 15) proto))
+        ($x14 (== s -1) (call "rt_win_wsa_neg_errno")) (call-void "rt_win_sock_flags" s stype)
         ($x9 (fd (call "rt_win_fd_alloc" s 2)) (if (< fd 0) (call-ext-raw-void "closesocket" 0 s)) (ret fd))))
-    (routine "rt_pal_bind" (($x7 fd addr addrlen))
-      i64
-      (let
-        ((s i64 (call "rt_win_sock_of" fd)) (tmp ptr (alloca 128)))
-        ($x14 (== s -1) -88)
+    (routine "rt_pal_bind" (($x7 fd addr addrlen)) i64
+      (let ((s i64 (call "rt_win_sock_of" fd)) (tmp ptr (alloca 128))) ($x14 (== s -1) -88)
         ($x9
           (rc
             (sext i64 (trunc i32 (call-ext-raw "bind" 0 s (call "rt_win_sa_in" addr addrlen (ptr->i64 tmp)) addrlen))))
           (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret 0)))))
-    (routine "rt_pal_listen" (($x7 fd backlog))
-      i64
-      ($x9 (s (call "rt_win_sock_of" fd))
-        ($x14 (== s -1) -88)
+    (routine "rt_pal_listen" (($x7 fd backlog)) i64
+      ($x9 (s (call "rt_win_sock_of" fd)) ($x14 (== s -1) -88)
         ($x9
           (rc (sext i64 (trunc i32 (call-ext-raw "listen" 0 s backlog))))
           (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret 0)))))
-    (routine "rt_pal_accept" (($x7 fd addr addrlen_ptr flags))
-      i64
-      ($x9 (ls (call "rt_win_sock_of" fd))
-        ($x14 (== ls -1) -88)
-        ($x9
-          (s (call-ext-raw "accept" 0 ls addr addrlen_ptr))
-          ($x14 (== s -1) (call "rt_win_wsa_neg_errno"))
-          (call-void "rt_win_sa_out" addr)
+    (routine "rt_pal_accept" (($x7 fd addr addrlen_ptr flags)) i64
+      ($x9 (ls (call "rt_win_sock_of" fd)) ($x14 (== ls -1) -88)
+        ($x9 (s (call-ext-raw "accept" 0 ls addr addrlen_ptr))
+          ($x14 (== s -1) (call "rt_win_wsa_neg_errno")) (call-void "rt_win_sa_out" addr)
           (call-void "rt_win_sock_flags" s flags)
           ($x9 (nfd (call "rt_win_fd_alloc" s 2)) (if (< nfd 0) (call-ext-raw-void "closesocket" 0 s)) (ret nfd)))))
-    (routine "rt_pal_connect" (($x7 fd addr addrlen))
-      i64
-      (let
-        ((s i64 (call "rt_win_sock_of" fd)) (tmp ptr (alloca 128)))
-        ($x14 (== s -1) -88)
+    (routine "rt_pal_connect" (($x7 fd addr addrlen)) i64
+      (let ((s i64 (call "rt_win_sock_of" fd)) (tmp ptr (alloca 128))) ($x14 (== s -1) -88)
         ($x9
           (rc
             (sext i64
               (trunc i32 (call-ext-raw "connect" 0 s (call "rt_win_sa_in" addr addrlen (ptr->i64 tmp)) addrlen))))
           (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret 0)))))
-    (routine "rt_pal_sendto" (($x7 fd buf n flags addr addrlen))
-      i64
-      (if (< n 0) (ret -22))
-      (let
-        ((s i64 (call "rt_win_sock_of" fd)) (tmp ptr (alloca 128)) (cnt i64 n))
-        ($x14 (== s -1) -88)
+    (routine "rt_pal_sendto" (($x7 fd buf n flags addr addrlen)) i64 (if (< n 0) (ret -22))
+      (let ((s i64 (call "rt_win_sock_of" fd)) (tmp ptr (alloca 128)) (cnt i64 n)) ($x14 (== s -1) -88)
         ($x15 (> cnt 2147483647) cnt 2147483647)
         ($x12 (and flags 64) ($x13 (call "rt_win_sock_ready" s 16) (ret -11)))
         ($x9
           (rc
             (sext i64
               (trunc i32
-                (call-ext-raw "sendto" 0 s buf
-                  cnt
-                  (call "rt_win_msg_flags" flags)
-                  (call "rt_win_sa_in" addr addrlen (ptr->i64 tmp))
-                  addrlen))))
+                (call-ext-raw "sendto" 0 s buf cnt (call "rt_win_msg_flags" flags)
+                  (call "rt_win_sa_in" addr addrlen (ptr->i64 tmp)) addrlen))))
           (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret rc)))))
-    (routine "rt_pal_recvfrom" (($x7 fd buf n flags addr addrlen_ptr))
-      i64
-      (if (< n 0) (ret -22))
-      ($x9 (s (call "rt_win_sock_of" fd) cnt n)
-        ($x14 (== s -1) -88)
+    (routine "rt_pal_recvfrom" (($x7 fd buf n flags addr addrlen_ptr)) i64 (if (< n 0) (ret -22))
+      ($x9 (s (call "rt_win_sock_of" fd) cnt n) ($x14 (== s -1) -88)
         ($x15 (> cnt 2147483647) cnt 2147483647)
         ($x12 (and flags 64) ($x13 (call "rt_win_sock_ready" s 256) (ret -11)))
         ($x9
           (rc
             (sext i64
               (trunc i32 (call-ext-raw "recvfrom" 0 s buf cnt (call "rt_win_msg_flags" flags) addr addrlen_ptr))))
-          ($x14 (< rc 0) (call "rt_win_wsa_neg_errno"))
-          (call-void "rt_win_sa_out" addr)
-          (ret rc))))))
+          ($x14 (< rc 0) (call "rt_win_wsa_neg_errno")) (call-void "rt_win_sa_out" addr) (ret rc))))))
 
 ;; Translate socket options and provide option access and shutdown.
 (def- xa-air-rt-pal-win-socket-options ()
@@ -654,111 +600,70 @@
 ;; Initialize library TLS and attach caller threads under the lifecycle lock.
 (def- xa-air-rt-pal-win-init-and-attach ()
   '(
-    (routine "rt_lib_ensure_init_locked" ()
-      ->
-      (i64)
-      (attrs noguard no-tc)
-      (let
-        ((st i64 (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0)))
-        (if (== st 1) (ret 0))
+    (routine "rt_lib_ensure_init_locked" () -> (i64) (attrs noguard no-tc)
+      (let ((st i64 (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0))) (if (== st 1) (ret 0))
         (if (!= st 0) (ret -1)))
-      (let
-        ((frc i64 (call "rt_pal_futex_table_init")))
+      (let ((frc i64 (call "rt_pal_futex_table_init")))
         ($x11 (!= frc 0)
           (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_init_fail")) 2) 16))
-          (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -1)
-          (ret -1)))
-      (let
-        ((itc i64 (call "rt_lib_alloc_tc_raw" 1)))
-        ($x11 (== itc 0)
-          (call-void "rt_pal_futex_table_destroy")
+          (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -1) (ret -1)))
+      (let ((itc i64 (call "rt_lib_alloc_tc_raw" 1)))
+        ($x11 (== itc 0) (call-void "rt_pal_futex_table_destroy")
           (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_init_fail")) 2) 16))
-          (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -1)
-          (ret -1))
-        (let
-          ((irc i64 (call "rt_lib_run_init_on_tc" itc)))
+          (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -1) (ret -1))
+        (let ((irc i64 (call "rt_lib_run_init_on_tc" itc)))
           ($x12 irc
             (progn
-              (if
-                (!= (zext i64 (load i8 (i64->ptr (+ itc 65536)) 0)) 0)
+              (if (!= (zext i64 (load i8 (i64->ptr (+ itc 65536)) 0)) 0)
                 (call-void "rt_lib_set_init_err" (+ itc 65536))
                 (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_init_fail")) 2) 16)))
               (call-void "rt_lib_tc_free" itc)
-              (let
-                ((sb i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)))
+              (let ((sb i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)))
                 (if (!= sb 0)
                   (progn
                     (store i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0 0)
                     (call-void "rt_pal_munmap_raw" sb 532480))))
-              (call-void "rt_lib_free_perm_slabs")
-              (call-void "rt_pal_futex_table_destroy")
-              (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -1)
-              (ret -1))))
+              (call-void "rt_lib_free_perm_slabs") (call-void "rt_pal_futex_table_destroy")
+              (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -1) (ret -1))))
         (call-void "rt_lib_tc_free" itc))
-      ($x9
-        (tidx (zext i64 (trunc i32 (call-ext-raw "TlsAlloc" 0))))
+      ($x9 (tidx (zext i64 (trunc i32 (call-ext-raw "TlsAlloc" 0))))
         ($x11 (== tidx 4294967295)
-          (let
-            ((sb i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)))
+          (let ((sb i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)))
             (if (!= sb 0)
               (progn (store i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0 0) (call-void "rt_pal_munmap_raw" sb 532480))))
-          (call-void "rt_pal_futex_table_destroy")
-          (call-void "rt_lib_free_perm_slabs")
+          (call-void "rt_pal_futex_table_destroy") (call-void "rt_lib_free_perm_slabs")
           (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_init_fail")) 2) 16))
-          (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -1)
-          (ret -1))
+          (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -1) (ret -1))
         (store i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0 tidx))
       (store-rel i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 1)
       (store-rel i64 (i64->ptr (sym-addr "rt_multicore_active")) 0 1)
       (store i64 (i64->ptr (sym-addr "rt_lib_init_errbuf")) 0 0)
-      (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 1)
-      (call-void "rt_lib_leaf_gate_upd" -4 1)
+      (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 1) (call-void "rt_lib_leaf_gate_upd" -4 1)
       (ret 0))
-    (routine "rt_lib_init" ()
-      ->
-      (i64)
-      (attrs noguard no-tc)
-      (call-void "rt_lib_lock_acquire")
+    (routine "rt_lib_init" () -> (i64) (attrs noguard no-tc) (call-void "rt_lib_lock_acquire")
       ($x9 (rc (call "rt_lib_ensure_init_locked")) (call-void "rt_lib_lock_release") (ret rc)))
-    (routine "rt_lib_attach_tc_slow" ()
-      ->
-      (i64)
-      (attrs noguard no-tc)
-      (call-void "rt_lib_lock_acquire")
-      (let
-        ((st i64 (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0)))
+    (routine "rt_lib_attach_tc_slow" () -> (i64) (attrs noguard no-tc) (call-void "rt_lib_lock_acquire")
+      (let ((st i64 (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0)))
         ($x13 st
           ($x9 (irc (call "rt_lib_ensure_init_locked")) ($x12 irc (progn (call-void "rt_lib_lock_release") (ret 0))))
           ($x11 (!= st 1)
             (if (== st -2) (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_shutdown_msg")) 2) 16)))
-            (call-void "rt_lib_lock_release")
-            (ret 0))))
-      ($x8
-        (key (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0) tc0 (call-ext-raw "TlsGetValue" 0 key))
+            (call-void "rt_lib_lock_release") (ret 0))))
+      ($x8 (key (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0) tc0 (call-ext-raw "TlsGetValue" 0 key))
         (if (!= tc0 0) (progn (call-void "rt_lib_lock_release") (ret tc0)))
-        (let
-          ((tc i64 (call "rt_lib_alloc_tc_raw" 1)))
+        (let ((tc i64 (call "rt_lib_alloc_tc_raw" 1)))
           (if (== tc 0)
-            (progn
-              (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_attach_fail")) 2) 16))
-              (call-void "rt_lib_lock_release")
-              (ret 0)))
-          ($x9
-            (ok (zext i64 (trunc i32 (call-ext-raw "TlsSetValue" 0 key tc))))
+            (progn (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_attach_fail")) 2) 16))
+              (call-void "rt_lib_lock_release") (ret 0)))
+          ($x9 (ok (zext i64 (trunc i32 (call-ext-raw "TlsSetValue" 0 key tc))))
             (if (== ok 0)
               (progn (call-void "rt_lib_tc_free" tc)
                 (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_attach_fail")) 2) 16))
-                (call-void "rt_lib_lock_release")
-                (ret 0))))
+                (call-void "rt_lib_lock_release") (ret 0))))
           (let ((cp ptr (i64->ptr (sym-addr "rt_lib_tc_count")))) (store i64 cp 0 (+ (load i64 cp 0) 1)))
-          (call-void "rt_lib_lock_release")
-          (ret tc))))
-    (routine "rt_lib_attach_tc" ()
-      ->
-      (i64)
-      (attrs noguard no-tc)
-      (if
-        (== (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
+          (call-void "rt_lib_lock_release") (ret tc))))
+    (routine "rt_lib_attach_tc" () -> (i64) (attrs noguard no-tc)
+      (if (== (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
         ($x8
           (key (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0) tc (call-ext-raw "TlsGetValue" 0 key))
           (if (!= tc 0) (ret tc))))
@@ -767,16 +672,11 @@
 ;; Detach threads, tear down library TLS, and report the last error.
 (def- xa-air-rt-pal-win-shutdown-and-error ()
   '(
-    (routine "rt_lib_thread_detach" ()
-      ->
-      (i64)
-      (attrs noguard no-tc)
-      (call-void "rt_lib_lock_acquire")
+    (routine "rt_lib_thread_detach" () -> (i64) (attrs noguard no-tc) (call-void "rt_lib_lock_acquire")
       (if
         (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
         (progn (call-void "rt_lib_lock_release") (ret 0)))
-      ($x8
-        (key (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0) tc (call-ext-raw "TlsGetValue" 0 key))
+      ($x8 (key (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0) tc (call-ext-raw "TlsGetValue" 0 key))
         (if (== tc 0) (progn (call-void "rt_lib_lock_release") (ret 0)))
         (if
           (or (!= (load i64 (i64->ptr (+ tc 70040)) 0) 0) (!= (load i64 (i64->ptr (+ tc 70072)) 0) 0))
@@ -784,45 +684,28 @@
         ($x9
           (ok (zext i64 (trunc i32 (call-ext-raw "TlsSetValue" 0 key 0))))
           (if (== ok 0) (progn (call-void "rt_lib_lock_release") (ret -1))))
-        (call-void "rt_lib_lock_release")
-        (call-void "rt_lib_tc_free" tc)
-        (call-void "rt_lib_lock_acquire")
+        (call-void "rt_lib_lock_release") (call-void "rt_lib_tc_free" tc) (call-void "rt_lib_lock_acquire")
         (let*
           ((cp ptr (i64->ptr (sym-addr "rt_lib_tc_count"))) (c i64 (load i64 cp 0)))
           (if (> c 0) (store i64 cp 0 (- c 1))))
-        (call-void "rt_lib_lock_release")
-        (ret 0)))
-    (routine "rt_lib_thread_trim" ()
-      ->
-      (i64)
-      (attrs noguard no-tc)
+        (call-void "rt_lib_lock_release") (ret 0)))
+    (routine "rt_lib_thread_trim" () -> (i64) (attrs noguard no-tc)
       (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1) (ret -1))
       (call-void "rt_lib_lock_acquire")
       ($x9 (res -1)
-        (if
-          (== (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
-          ($x9
-            (tc (call-ext-raw "TlsGetValue" 0 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0)))
+        (if (== (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
+          ($x9 (tc (call-ext-raw "TlsGetValue" 0 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0)))
             ($x15
               (or (== tc 0)
                 (and (== (load i64 (i64->ptr (+ tc 70040)) 0) 0) (== (load i64 (i64->ptr (+ tc 70072)) 0) 0)))
-              res
-              0)))
-        (call-void "rt_lib_lock_release")
-        (ret res)))
-    (routine "rt_lib_shutdown" ()
-      ->
-      (i64)
-      (attrs noguard no-tc)
-      (call-void "rt_lib_lock_acquire")
-      (let
-        ((st i64 (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0)))
+              res 0)))
+        (call-void "rt_lib_lock_release") (ret res)))
+    (routine "rt_lib_shutdown" () -> (i64) (attrs noguard no-tc) (call-void "rt_lib_lock_acquire")
+      (let ((st i64 (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0)))
         (if (== st -2) (progn (call-void "rt_lib_lock_release") (ret 0)))
         (if (!= st 1)
-          (progn
-            (call-void "rt_lib_leaf_gate_upd" -2 0)
-            (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -2)
-            (call-void "rt_lib_lock_release")
+          (progn (call-void "rt_lib_leaf_gate_upd" -2 0)
+            (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -2) (call-void "rt_lib_lock_release")
             (ret 0)))
         (if
           (!= (load i64 (i64->ptr (sym-addr "rt_lib_tc_count")) 0) 0)
@@ -830,30 +713,19 @@
         (call-void "rt_lib_leaf_gate_upd" -2 0)
         (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -2)
         (let ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0))) (call-ext-raw-void "TlsFree" 0 key))
-        (let
-          ((sb i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)))
+        (let ((sb i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)))
           (if (!= sb 0)
             (progn (store i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0 0) (call-void "rt_pal_munmap_raw" sb 532480))))
-        (store-rel i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 0)
-        (call-void "rt_lib_free_perm_slabs")
-        (call-void "rt_ffi_slab_shutdown")
-        (call-void "rt_pal_futex_table_destroy")
-        (call-void "rt_lib_lock_release")
-        (ret 0)))
-    (routine "rt_lib_last_error" ()
-      ->
-      (i64)
-      (attrs noguard no-tc)
+        (store-rel i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 0) (call-void "rt_lib_free_perm_slabs")
+        (call-void "rt_ffi_slab_shutdown") (call-void "rt_pal_futex_table_destroy")
+        (call-void "rt_lib_lock_release") (ret 0)))
+    (routine "rt_lib_last_error" () -> (i64) (attrs noguard no-tc)
       ;; Lock-free TLS fast path when library is initialized and current thread has a TC.
       (if (== (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
-        ($x8
-          (key (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0)
-           tc (call-ext-raw "TlsGetValue" 0 key))
-          (if (!= tc 0)
-            (ret (if (!= (load i64 (i64->ptr (+ tc 70048)) 0) 0) (+ tc 65536) 0)))))
+        ($x8 (key (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0) tc (call-ext-raw "TlsGetValue" 0 key))
+          (if (!= tc 0) (ret (if (!= (load i64 (i64->ptr (+ tc 70048)) 0) 0) (+ tc 65536) 0)))))
       (call-void "rt_lib_lock_acquire")
-      ($x9
-        (st (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) res 0)
+      ($x9 (st (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) res 0)
         ($x13 st (set! res 0)
           (if (!= st 1)
             (let
@@ -866,8 +738,8 @@
                   ((eb i64 (sym-addr "rt_lib_init_errbuf")))
                   (if (!= (zext i64 (load i8 (i64->ptr eb) 0)) 0) (set! res eb)))
                 (if (!= (load i64 (i64->ptr (+ tc 70048)) 0) 0) (set! res (+ tc 65536)))))))
-        (call-void "rt_lib_lock_release")
-        (ret res)))))
+        (call-void "rt_lib_lock_release") (ret res)))
+    ))
 
 ;; Return Win32 PAL (routine ...) overrides for x86-64-pc-windows-msvc.
 ;; Raw compacted Windows PAL routine overrides.
@@ -903,28 +775,20 @@
 (def xa-air-rt-pal-darwin-reuse-routines ()
   '(
     ;; Inward-align `[lo, hi)` to 64 KiB and advise unused pages (`MADV_DONTNEED` Linux/Android, `MADV_FREE` Apple).
-    (routine "rt_pal_madvise_dontneed_inward" ((lo i64) (hi i64)) -> (i64)
-      (attrs noguard no-tc)
-      (impl
-        (windows (ret 0)) (wasm32 (ret 0))
+    (routine "rt_pal_madvise_dontneed_inward" ((lo i64) (hi i64)) -> (i64) (attrs noguard no-tc)
+      (impl (windows (ret 0)) (wasm32 (ret 0))
         (apple
           (let* ((a i64 (and (+ lo 65535) -65536)) (b i64 (and hi -65536)))
             (if (or (u< a lo) (u<= b a)) (ret 0))
-            (let ((n i64 (- b a)))
-              (if (== (trunc i32 (call-ext-raw "madvise" 0 a n 5)) 0) (ret n) (ret 0)))))
-        (portable
-          (if (!= (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0) (ret 0))
+            (let ((n i64 (- b a))) (if (== (trunc i32 (call-ext-raw "madvise" 0 a n 5)) 0) (ret n) (ret 0)))))
+        (portable (if (!= (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0) (ret 0))
           (let* ((a i64 (and (+ lo 65535) -65536)) (b i64 (and hi -65536)))
             (if (or (u< a lo) (u<= b a)) (ret 0))
-            (let ((n i64 (- b a)))
-              (if (== (sys madvise a n 4) 0) (ret n) (ret 0)))))))
-
+            (let ((n i64 (- b a))) (if (== (sys madvise a n 4) 0) (ret n) (ret 0)))))))
     ;; Region-tracked inward trim: Apple `slot_off!=0` tries `MADV_FREE_REUSABLE (7)` + records low addr in `TC+slot_off`
     ;; for paired `MADV_FREE_REUSE (8)` on reuse, falling back to `MADV_FREE (5)`.
-    (routine "rt_pal_trim_region" ((tc i64) (slot_off i64) (lo i64) (hi i64)) -> (i64)
-      (attrs noguard no-tc)
-      (impl
-        (windows (ret 0)) (wasm32 (ret 0))
+    (routine "rt_pal_trim_region" ((tc i64) (slot_off i64) (lo i64) (hi i64)) -> (i64) (attrs noguard no-tc)
+      (impl (windows (ret 0)) (wasm32 (ret 0))
         (apple
           (let* ((a i64 (and (+ lo 65535) -65536)) (b i64 (and hi -65536)))
             (if (or (u< a lo) (u<= b a)) (ret 0))
@@ -935,24 +799,20 @@
                   (ret n)))
               (if (== (trunc i32 (call-ext-raw "madvise" 0 a n 5)) 0) (ret n) (ret 0)))))
         (portable (tailcall "rt_pal_madvise_dontneed_inward" lo hi))))
-
     ;; Apple XNU fail-closed paired `MADV_FREE_REUSE (8)` for `TC+slot_off`: clears slot ONLY after `madvise` returns 0.
     (routine "rt_pal_darwin_reuse_slot" ((tc i64) (slot_off i64) (base i64) (end i64)) -> (i64)
       (attrs noguard no-tc)
       (impl
         (apple
-          (let* ((sp ptr (i64->ptr (+ tc slot_off))) (rlo i64 (load i64 sp 0)))
-            (if (== rlo 0) (ret 0))
+          (let* ((sp ptr (i64->ptr (+ tc slot_off))) (rlo i64 (load i64 sp 0))) (if (== rlo 0) (ret 0))
             (let ((b i64 (and end -65536)))
               (if (and (!= base 0) (u>= rlo base) (u< rlo b))
                 (if (== (trunc i32 (call-ext-raw "madvise" 0 rlo (- b rlo) 8)) 0)
                   (progn (store i64 sp 0 0) (ret 0)))))
             (ret -1)))
         (portable (ret 0))))
-
     ;; Restore Darwin nursery `TC+73776` via `MADV_FREE_REUSE (8)` and lift `hl` back to `nursery-end` on success.
-    (routine "rt_pal_darwin_reuse_nur" () -> (i64)
-      (attrs noguard)
+    (routine "rt_pal_darwin_reuse_nur" () -> (i64) (attrs noguard)
       (impl
         (apple
           (let* ((tc i64 (tc-load base)) (rlo i64 (load i64 (i64->ptr (+ tc 73776)) 0)))
@@ -962,10 +822,8 @@
               (if (== (hl-get) rlo) (hl-set ne)))
             (ret 0)))
         (portable (ret 0))))
-
     ;; Restore Darwin old-gen tail `TC+73784` via `MADV_FREE_REUSE (8)` before advancing `old-bump`.
-    (routine "rt_pal_darwin_reuse_old" () -> (i64)
-      (attrs noguard)
+    (routine "rt_pal_darwin_reuse_old" () -> (i64) (attrs noguard)
       (impl
         (apple
           (let ((tc i64 (tc-load base)))
@@ -973,10 +831,8 @@
               (ret (call "rt_pal_darwin_reuse_slot" tc 73784 (tc-load old-start) (tc-load old-end))))
             (ret 0)))
         (portable (ret 0))))
-
     ;; Restore all tracked Darwin `MADV_FREE_REUSABLE` spans (`nursery`, `old`, `old-alt`); returns 0 iff all succeed.
-    (routine "rt_pal_darwin_reuse_all" () -> (i64)
-      (attrs noguard)
+    (routine "rt_pal_darwin_reuse_all" () -> (i64) (attrs noguard)
       (impl
         (apple
           (let ((tc i64 (tc-load base)) (err i64 0))

@@ -57,18 +57,18 @@
 (def- xa-be-x64-leaf-md-restores (xs acc)
   (cond
     ((and (pairp xs) (equal (car (car xs)) 2) (equal (nth 2 (car xs)) 5))
-     (xa-be-x64-leaf-md-restores (cdr xs) (cons (list 'g (nth 1 (car xs)) (nth 3 (car xs))) acc)))
+     (xa-be-x64-leaf-md-restores (cdr xs) (xa-cl3 'g (nth 1 (car xs)) (nth 3 (car xs)) acc)))
     ((and (pairp xs) (equal (car (car xs)) 95) (equal (nth 2 (car xs)) 5))
-     (xa-be-x64-leaf-md-restores (cdr xs) (cons (list 'f (nth 1 (car xs)) (nth 3 (car xs))) acc)))
+     (xa-be-x64-leaf-md-restores (cdr xs) (xa-cl3 'f (nth 1 (car xs)) (nth 3 (car xs)) acc)))
     (t (reverse acc))))
 
 ;; AArch64 save slots read from the bailout stub's `ldur-x` / `ldur-d` restores via x29.
 (def- xa-be-a64-leaf-md-restores (xs acc)
   (cond
     ((and (pairp xs) (eq (car (car xs)) 'ldur-x) (equal (nth 2 (car xs)) 29))
-     (xa-be-a64-leaf-md-restores (cdr xs) (cons (list 'g (nth 1 (car xs)) (nth 3 (car xs))) acc)))
+     (xa-be-a64-leaf-md-restores (cdr xs) (xa-cl3 'g (nth 1 (car xs)) (nth 3 (car xs)) acc)))
     ((and (pairp xs) (eq (car (car xs)) 'ldur-d) (equal (nth 2 (car xs)) 29))
-     (xa-be-a64-leaf-md-restores (cdr xs) (cons (list 'f (nth 1 (car xs)) (nth 3 (car xs))) acc)))
+     (xa-be-a64-leaf-md-restores (cdr xs) (xa-cl3 'f (nth 1 (car xs)) (nth 3 (car xs)) acc)))
     (t (reverse acc))))
 
 ;; x86-64 pushes after `push rbp; mov rbp, rsp` (callee-saved set in push order).
@@ -164,7 +164,7 @@
            (m (xa-be-leaf-md-epi-n d)))
       (if (and (or ret-p bail-p) (fx>= i m))
         (xa-be-leaf-md-epis code ends (fx+ i 1) d slow
-          (cons (list (if ret-p 0 1) (if (fx> (fx- i m) 0) (vec-ref ends (fx- (fx- i m) 1)) 0) (xa-air-w13b-vec-to-list ends (fx- i m) (fx+ i 1) nil)) acc))
+          (xa-cl3 (if ret-p 0 1) (if (fx> (fx- i m) 0) (vec-ref ends (fx- (fx- i m) 1)) 0) (xa-air-w13b-vec-to-list ends (fx- i m) (fx+ i 1) nil) acc))
         (xa-be-leaf-md-epis code ends (fx+ i 1) d slow acc)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -367,7 +367,7 @@
   (if (fx<= n 0) (reverse acc)
     (let ((o (xa-be-leaf-md-rd s (fx+ p 2) 2)))
       (xa-be-leaf-md-dec-saves s (fx+ p 4) (fx- n 1)
-        (cons (list (if (fx= (char-code-at s p) 0) 'g 'f) (char-code-at s (fx+ p 1)) (if (fx>= o 32768) (fx- o 65536) o)) acc)))))
+        (xa-cl3 (if (fx= (char-code-at s p) 0) 'g 'f) (char-code-at s (fx+ p 1)) (if (fx>= o 32768) (fx- o 65536) o) acc)))))
 (def- xa-be-leaf-md-dec-epis (s p n sz acc)
   (cond
     ((fx<= n 0) (cons (reverse acc) p))
@@ -378,7 +378,7 @@
        (if (fx> nxt sz)
          'bad
          (xa-be-leaf-md-dec-epis s nxt (fx- n 1) sz
-           (cons (list (char-code-at s p) (xa-be-leaf-md-rd s (fx+ p 2) 2) (xa-be-leaf-md-dec-u16s s (fx+ p 4) m nil)) acc)))))))
+           (xa-cl3 (char-code-at s p) (xa-be-leaf-md-rd s (fx+ p 2) 2) (xa-be-leaf-md-dec-u16s s (fx+ p 4) m nil) acc)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; 5. Descriptor-driven DWARF CFI (Section 3.6)

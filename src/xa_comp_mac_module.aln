@@ -4,9 +4,7 @@
 
 ;; Merges local module type arities with unqualified imported exported types into one lookup map.
 (def xa-mod-all-types-env (env)
-  (let* ((typmap (nth 2 env))
-         (unqual (nth 4 env))
-         (modmap (nth 6 env)))
+  (let* ((typmap (nth 2 env)) (unqual (nth 4 env)) (modmap (nth 6 env)))
     (xa-mod-collect-typs-unqual (xa-avl-keys-stk (list unqual) nil) unqual modmap typmap)))
 
 ;; Populates an AVL map with generic arities of all unqualified imported exported types.
@@ -25,22 +23,16 @@
 (def xa-mod-type-arity (t0 env)
   (if (null (symbolp t0))
     nil
-    (let* ((nm (string-downcase (str t0)))
-           (sl (xa-mod-last-slash nm 0 -1)))
+    (let* ((nm (string-downcase (str t0))) (sl (xa-mod-last-slash nm 0 -1)))
       (if (< sl 0)
-        (let* ((typmap (xa-mod-all-types-env env))
-               (thit (xa-avl-get nm typmap)))
+        (let* ((typmap (xa-mod-all-types-env env)) (thit (xa-avl-get nm typmap)))
           (if (not (null thit))
             (cdr thit)
-            (let ((tophit (xa-avl-get nm (xa-nth-safe 12 env))))
-              (if (null tophit) nil (cdr tophit)))))
-        (let* ((pfx (sub nm 0 sl))
-               (mem (sub nm (+ sl 1) (len nm)))
-               (ahit (xa-avl-get pfx (nth 5 env))))
+            (let ((tophit (xa-avl-get nm (xa-nth-safe 12 env)))) (if (null tophit) nil (cdr tophit)))))
+        (let* ((pfx (sub nm 0 sl)) (mem (sub nm (+ sl 1) (len nm))) (ahit (xa-avl-get pfx (nth 5 env))))
           (if (null ahit)
             nil
-            (let* ((rec (cdr ahit))
-                   (tm (nth 0 rec)))
+            (let* ((rec (cdr ahit)) (tm (nth 0 rec)))
               (if (or (null (xa-sb-has-p mem (nth 2 rec))) (null (xa-sb-has-p mem (nth 1 rec))))
                 nil
                 (xa-mod-exported-type-arity tm mem (nth 6 env))))))))))
@@ -55,8 +47,7 @@
 ;; (funcall lim p)))`, and a container whose element types reach a spec (`xa-mod-ctr-spec-p`) is that type even when the
 ;; spec reads `result`: as a predicate, `(i64 p (> p (len result)))` had its binder `p` qualified like a module helper.
 (def xa-mod-rw-ret-sig (rawret lex env)
-  (let ((typmap (xa-mod-all-types-env env))
-        (fntps (xa-nth-safe 11 env)))
+  (let ((typmap (xa-mod-all-types-env env)) (fntps (xa-nth-safe 11 env)))
     (if (and (pairp rawret) (xa-asm-proper-list-p rawret) (pairp (cdr rawret)) (null (cdr (cdr rawret))))
       (let* ((t0 (car rawret))
              (p0 (nth 1 rawret))
@@ -126,8 +117,7 @@
      (let ((v (car vars)))
        (cond
          ((symbolp v)
-          (let* ((vn (string-downcase (str v)))
-                 (nv (if (null curmod) v (sym (cat curmod (cat "/" vn))))))
+          (let* ((vn (string-downcase (str v))) (nv (if (null curmod) v (sym (cat curmod (cat "/" vn))))))
             (xa-mod-rw-data-vars (cdr vars) curmod alltyps tpset env (cons nv acc))))
          ((pairp v)
           (let* ((vn (string-downcase (str (car v))))
@@ -231,9 +221,7 @@
 (def xa-mod-put-tdecls (ks typmap stbl)
   (if (null ks)
     stbl
-    (let* ((k (car ks))
-           (thit (xa-avl-get k typmap))
-           (ar (if (null thit) 0 (cdr thit))))
+    (let* ((k (car ks)) (thit (xa-avl-get k typmap)) (ar (if (null thit) 0 (cdr thit))))
       (xa-mod-put-tdecls (cdr ks) typmap (xa-avl-put (cat "__typ_decl:" k) (list t ar nil) stbl)))))
 
 ;; Collects `defmacro` parameter names (including dotted rest args, ignoring `&rest`) into the macro's lexical scope.
@@ -257,8 +245,7 @@
 (def- xa-mfl-copyset (forms fv acc)
   (if (null (pairp forms))
     acc
-    (let* ((f (car forms))
-           (fn0 (if (and (pairp f) (pairp (cdr f))) (xa-def-hdr-name (nth 1 f)) nil)))
+    (let* ((f (car forms)) (fn0 (if (and (pairp f) (pairp (cdr f))) (xa-def-hdr-name (nth 1 f)) nil)))
       (xa-mfl-copyset (cdr forms) fv
         (if (and (pairp f) (symbolp (car f)) (not (null fn0)) (pairp (cdr (cdr f)))
                  (let ((hn (string-downcase (str (car f)))))
@@ -525,8 +512,7 @@
       (cons (reverse acc) (nth 4 env))
       (let ((top (car stk)))
         (xa-mod-rw-top-list-u global-decls partial (cdr top) (car top) (cdr stk) acc)))
-    (let* ((f (car forms))
-           (curmod (nth 0 env)))
+    (let* ((f (car forms)) (curmod (nth 0 env)))
       (if (and (pairp f) (symbolp (car f)))
         (let ((hn (string-downcase (str (car f)))))
           (cond
@@ -620,8 +606,7 @@
 
 ;; Increments the authorized definition count for a module-qualified `fn:`/`mac:`/`typ:` key.
 (def xa-mod-ac-inc (key acc)
-  (let ((hit (xa-avl-get key acc)))
-    (xa-avl-put key (if (null hit) 1 (+ (cdr hit) 1)) acc)))
+  (let ((hit (xa-avl-get key acc))) (xa-avl-put key (if (null hit) 1 (+ (cdr hit) 1)) acc)))
 
 ;; Increments authorized definition counts for a list of generated symbol keys.
 (def- xa-mod-ac-inc-list (keys acc)
@@ -673,8 +658,7 @@
 
 ;; Associates a module-qualified struct/data type with its expansion-authorized `fn:` keys under `"exp:<tname>"`.
 (def- xa-mod-put-exp-keys (tname gkeys acc)
-  (let* ((ehit (xa-avl-get (cat "exp:" tname) acc))
-         (prev (if (null ehit) nil (cdr ehit))))
+  (let* ((ehit (xa-avl-get (cat "exp:" tname) acc)) (prev (if (null ehit) nil (cdr ehit))))
     (xa-avl-put (cat "exp:" tname) (xa-append-fast gkeys prev) acc)))
 
 ;; Tallies every legitimate module-qualified function, macro, struct, ADT, trait (`trt:<name>`) and impl (`imp:<module>`,
@@ -706,8 +690,7 @@
                  (xa-mod-build-authcounts stbl (cdr forms) (xa-mod-ac-inc (cat "mac:" low) acc))
                  (xa-mod-build-authcounts stbl (cdr forms) acc))))
             ((or (equal hn "struct") (equal hn "defstruct"))
-             (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Struct error"))
-                    (sname (nth 0 hinfo)))
+             (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Struct error")) (sname (nth 0 hinfo)))
                (if (>= (string-find sname "/" 0) 0)
                  (let* ((tpset (xa-str-list-to-avl (nth 2 hinfo) nil))
                         (fields (xa-mac-struct-fields-in-with f stbl tpset))
@@ -718,8 +701,7 @@
                      (xa-mod-build-authcounts stbl (cdr forms))))
                  (xa-mod-build-authcounts stbl (cdr forms) acc))))
             ((equal hn "data")
-             (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Data error"))
-                    (tname (nth 0 hinfo)))
+             (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Data error")) (tname (nth 0 hinfo)))
                (if (>= (string-find tname "/" 0) 0)
                  (let ((gkeys (xa-mod-data-gen-keys tname (cdr (cdr f)))))
                    (->> acc
@@ -728,8 +710,7 @@
                      (xa-mod-build-authcounts stbl (cdr forms))))
                  (xa-mod-build-authcounts stbl (cdr forms) acc))))
             ((equal hn "type")
-             (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Type error"))
-                    (tname (nth 0 hinfo)))
+             (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Type error")) (tname (nth 0 hinfo)))
                (if (>= (string-find tname "/" 0) 0)
                  (xa-mod-build-authcounts stbl (cdr forms) (xa-mod-ac-inc (cat "typ:" tname) acc))
                  (xa-mod-build-authcounts stbl (cdr forms) acc))))
@@ -766,8 +747,7 @@
     stbl
     (let ((k (car ks)))
       (if (and (not (null (xa-sb-has-p k expmap))) (or (null hasonly) (not (null (xa-sb-has-p k onlyset)))))
-        (let* ((thit (xa-avl-get k typmap))
-               (ar (if (null thit) 0 (cdr thit))))
+        (let* ((thit (xa-avl-get k typmap)) (ar (if (null thit) 0 (cdr thit))))
           (xa-mod-imp-add-types (cdr ks) expmap typmap hasonly onlyset
             (xa-avl-put (cat "__typ_decl:" k) (list t ar nil) stbl)))
         (xa-mod-imp-add-types (cdr ks) expmap typmap hasonly onlyset stbl)))))
@@ -782,8 +762,7 @@
         (let ((opts (xa-mod-imp-unqual-opts (cdr (cdr impform)) nil nil)))
           (if (null opts)
             stbl
-            (let* ((mrec (cdr mhit))
-                   (typmap (nth 2 mrec)))
+            (let* ((mrec (cdr mhit)) (typmap (nth 2 mrec)))
               (xa-mod-imp-add-types (xa-avl-keys-stk (list typmap) nil)
                 (nth 0 mrec) typmap (nth 1 opts) (nth 2 opts) stbl))))))))
 
@@ -930,8 +909,7 @@
     (let ((f (car forms)))
       (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "module")
                (pairp (cdr f)) (symbolp (nth 1 f)))
-        (let* ((mname (string-downcase (str (nth 1 f))))
-               (mhit (xa-avl-get mname modmap)))
+        (let* ((mname (string-downcase (str (nth 1 f)))) (mhit (xa-avl-get mname modmap)))
           (if (null mhit)
             (xa-mod-extract-metas-loop (cdr forms) modmap macc nacc)
             (xa-mod-extract-metas-loop (cdr forms) modmap
@@ -993,8 +971,7 @@
 (def- xa-mod-any-vmeta-pub-p (vmeta pub-set pub-keys)
   (if (null vmeta)
     nil
-    (let* ((vname (string-downcase (car (car vmeta))))
-           (vpfx (cat vname "-")))
+    (let* ((vname (string-downcase (car (car vmeta)))) (vpfx (cat vname "-")))
       (if (or (not (null (xa-sb-has-p vname pub-set))) (not (null (xa-sb-has-p (cat vname "-p") pub-set)))
               (xa-mod-any-key-prefix-p pub-keys vpfx (len vpfx)))
         t
@@ -1040,8 +1017,7 @@
 (def xa-mod-ifm-types (ifm acc)
   (if (null ifm)
     acc
-    (let* ((m (car ifm))
-           (hn (if (and (pairp m) (symbolp (car m))) (car m) nil)))
+    (let* ((m (car ifm)) (hn (if (and (pairp m) (symbolp (car m))) (car m) nil)))
       (if (or (null hn) (equal hn '__xa_mod_meta) (equal hn '__xa_data_base))
         (xa-mod-ifm-types (cdr ifm) acc)
         (let* ((nm (string-downcase (nth 1 m)))
@@ -1189,12 +1165,10 @@
 (def- xa-mod-chk-expr-loop (stk)
   (if (null stk)
     t
-    (let* ((e (car stk))
-           (rem (cdr stk)))
+    (let* ((e (car stk)) (rem (cdr stk)))
       (if (null (pairp e))
         (xa-mod-chk-expr-loop rem)
-        (let* ((hd (car e))
-               (args (cdr e)))
+        (let* ((hd (car e)) (args (cdr e)))
           (if (null (symbolp hd))
             (xa-mod-chk-expr-loop (xa-mod-push-pairs e rem))
             (case hd
@@ -1229,8 +1203,7 @@
                  (xa-mod-chk-expr-loop rem)))
               (recv-match (xa-mod-chk-expr-loop (xa-mod-push-clause-bodies args rem)))
               (else
-               (let* ((raw (str hd))
-                      (n (len raw)))
+               (let* ((raw (str hd)) (n (len raw)))
                  (if (and (fx> n 0) (not (fx= (at raw 0) 95)) (null (xa-str-has-upper-p raw 0 n)))
                    (xa-mod-chk-expr-loop (xa-mod-push-pairs args rem))
                    (xa-mod-chk-expr-slow (string-downcase raw) args rem)))))))))))
@@ -1264,17 +1237,13 @@
 
 ;; Extracts the owning module name before the final `/` of a qualified function name (or nil if top-level).
 (def xa-mod-priv-of-fn (fnm)
-  (let* ((low (string-downcase fnm))
-         (sl (xa-mod-last-slash low 0 -1)))
-    (if (< sl 0) nil (sub low 0 sl))))
+  (let* ((low (string-downcase fnm)) (sl (xa-mod-last-slash low 0 -1))) (if (< sl 0) nil (sub low 0 sl))))
 
 ;; Walks quoted/quasiquoted data to ensure macro expansions cannot smuggle private `mod/sym` references across modules.
 (def xa-mod-chk-priv-quote (stk privmap ownmod)
   (if (null stk)
     t
-    (let* ((stk0 (if (pairp stk) stk (list stk)))
-           (q (car stk0))
-           (rem (cdr stk0)))
+    (let* ((stk0 (if (pairp stk) stk (list stk))) (q (car stk0)) (rem (cdr stk0)))
       (cond
         ((symbolp q)
          (let ((_ok (xa-mod-priv-fail (string-downcase (str q)) privmap ownmod)))
@@ -1303,17 +1272,14 @@
 (def xa-mod-chk-priv-loop-ex (stk privmap ownmod chk-types-p)
   (if (or (null privmap) (null stk))
     t
-    (let* ((stk0 (if (pairp stk) stk (list stk)))
-           (e (car stk0))
-           (rem (cdr stk0)))
+    (let* ((stk0 (if (pairp stk) stk (list stk))) (e (car stk0)) (rem (cdr stk0)))
       (cond
         ((symbolp e)
          (let ((_ok (xa-mod-priv-fail (string-downcase (str e)) privmap ownmod)))
            (xa-mod-chk-priv-loop-ex rem privmap ownmod chk-types-p)))
         ((null (pairp e)) (xa-mod-chk-priv-loop-ex rem privmap ownmod chk-types-p))
         (t
-         (let* ((hd (car e))
-                (args (cdr e)))
+         (let* ((hd (car e)) (args (cdr e)))
            (if (symbolp hd)
              (let ((hn (string-downcase (str hd))))
                (cond
@@ -1630,9 +1596,7 @@
 (def- xa-mod-gen-units (stk acc)
   (if (null stk)
     (reverse acc)
-    (let* ((u (car stk))
-           (f (cdr u))
-           (hn (xa-mod-gen-head f)))
+    (let* ((u (car stk)) (f (cdr u)) (hn (xa-mod-gen-head f)))
       (cond
         ((and (equal hn "__xa_mod_top") (pairp (cdr (cdr f))))
          (xa-mod-gen-units (cons (cons (nth 1 f) (nth 2 f)) (cdr stk)) acc))
@@ -1758,8 +1722,7 @@
 ;; `decls`, `xa-mod-gen-sfields`) and variant field must be `/`-free under any type name, and every variant too under an
 ;; unqualified type; a module's own flattened `(data m/T m/V ...)` keeps each variant under its type's prefix `m/`.
 (def- xa-mod-chk-decl-members (hn f decls)
-  (let* ((nm (xa-mod-gen-hdr-str f))
-         (sl (xa-mod-last-slash nm 0 -1)))
+  (let* ((nm (xa-mod-gen-hdr-str f)) (sl (xa-mod-last-slash nm 0 -1)))
     (if (equal hn "data")
       (xa-mod-chk-variant-members (cdr (cdr f)) (if (< sl 0) "" (sub nm 0 (+ sl 1))))
       (xa-mod-chk-no-slash-names (xa-mod-gen-sfields (nth 1 f) (cdr (cdr f)) decls)))))
@@ -1831,8 +1794,7 @@
 (def- xa-mod-gen-canon (stk acc idmap nid pins)
   (if (null stk)
     acc
-    (let ((x (car stk))
-          (rem (cdr stk)))
+    (let ((x (car stk)) (rem (cdr stk)))
       (cond
         ((null x) (xa-mod-gen-canon rem (cons (cons "n" nil) acc) idmap nid pins))
         ((symbolp x)
@@ -1857,8 +1819,7 @@
 (def- xa-mod-gen-pins (units acc decls)
   (if (null units)
     acc
-    (let* ((f (cdr (car units)))
-           (hn (xa-mod-gen-head f)))
+    (let* ((f (cdr (car units))) (hn (xa-mod-gen-head f)))
       (xa-mod-gen-pins (cdr units)
         (cond
           ((xa-str-in hn "def" "def-" "defun" "defun-local")
@@ -2001,9 +1962,7 @@
       (and (equal (xa-list-len m) 6) (or (eq (nth 5 m) t) (xa-ref-mark-shape-p (nth 5 m)))))
     (symbolp (car m))
     (equal (string-downcase (str (car m))) "__xa_type_meta")
-    (let ((nm (nth 1 m))
-          (ar (nth 2 m))
-          (tps (nth 3 m)))
+    (let ((nm (nth 1 m)) (ar (nth 2 m)) (tps (nth 3 m)))
       (and (stringp nm) (> (len nm) 0) (not (equal (at nm 0) 33)) (null (xa-builtin-type-name-p (string-downcase nm)))
         (numberp ar) (xa-fixnum-fits ar) (>= ar 0) (xa-ta-valid-tparams-p tps nil) (equal (xa-list-len tps) ar)))))
 
@@ -2067,16 +2026,14 @@
 ;; struct/data names inside alias bodies as `(struct Name)`), cycle detection, and a work bound: `steps0` starts at
 ;; minus the budget and every visited node (plus every alias application) counts one step until it passes 0.
 (def- xa-ta-exp-eval (texpr submap vis sdmap tamap kstk steps0)
-  (let ((steps (+ steps0 1)))
-    (xa-ta-exp-eval-at texpr submap vis sdmap tamap kstk steps)))
+  (let ((steps (+ steps0 1))) (xa-ta-exp-eval-at texpr submap vis sdmap tamap kstk steps)))
 
 ;; Dispatch body of `xa-ta-exp-eval` for one node once its visit has been charged to `steps`.
 (def- xa-ta-exp-eval-at (texpr submap vis sdmap tamap kstk steps)
   (cond
     ((> steps 0) (error "Type error: type alias expansion limit exceeded"))
     ((symbolp texpr)
-     (let* ((low (string-downcase (str texpr)))
-            (shit (xa-avl-get low submap)))
+     (let* ((low (string-downcase (str texpr))) (shit (xa-avl-get low submap)))
        (if (not (null shit))
          (xa-ta-exp-cont (cdr shit) sdmap tamap kstk steps)
          (let ((ent (xa-sb-get-val low tamap)))
@@ -2085,18 +2042,14 @@
                (if (equal arity 0)
                  (xa-ta-exp-cont (list 'struct texpr) sdmap tamap kstk steps)
                  (xa-ta-exp-cont texpr sdmap tamap kstk steps)))
-             (let* ((_fr (xa-ta-chk-foreign-refined low ent))
-                    (ar (car ent))
-                    (tgt (nth 2 ent)))
+             (let* ((_fr (xa-ta-chk-foreign-refined low ent)) (ar (car ent)) (tgt (nth 2 ent)))
                (cond
                  ((> ar 0)
                   (error (cat "Type error: Type alias " (cat low (cat " expects " (cat (str ar) (if (equal ar 1) " type argument, got 0" " type arguments, got 0")))))))
                  ((not (null (xa-sb-has-p low vis))) (error (cat "Type error: cyclic type alias " low)))
                  (t (xa-ta-exp-eval tgt nil (xa-avl-put low t vis) sdmap tamap kstk (+ steps 1))))))))))
     ((and (pairp texpr) (xa-asm-proper-list-p texpr) (symbolp (car texpr)))
-     (let* ((hd (car texpr))
-            (hs (string-downcase (str hd)))
-            (args (cdr texpr)))
+     (let* ((hd (car texpr)) (hs (string-downcase (str hd))) (args (cdr texpr)))
        (cond
          ((or (equal hs "struct") (equal hs "quote")) (xa-ta-exp-cont texpr sdmap tamap kstk steps))
          ((equal hs "fn")
@@ -2136,19 +2089,15 @@
 (def- xa-ta-exp-cont (val sdmap tamap kstk steps)
   (if (null kstk)
     val
-    (let* ((fr (car kstk))
-           (rem (cdr kstk))
-           (kind (car fr)))
+    (let* ((fr (car kstk)) (rem (cdr kstk)) (kind (car fr)))
       (cond
         ((equal kind 0)
-         (let ((ndone (cons val (nth 2 fr)))
-               (todo (nth 3 fr)))
+         (let ((ndone (cons val (nth 2 fr))) (todo (nth 3 fr)))
            (if (null todo)
              (xa-ta-exp-cont (cons (nth 1 fr) (reverse ndone)) sdmap tamap rem steps)
              (xa-ta-exp-eval (car todo) (nth 4 fr) (nth 5 fr) sdmap tamap (cons (list 0 (nth 1 fr) ndone (cdr todo) (nth 4 fr) (nth 5 fr)) rem) steps))))
         ((equal kind 1)
-         (let ((ndone (cons val (nth 2 fr)))
-               (todo (nth 3 fr)))
+         (let ((ndone (cons val (nth 2 fr))) (todo (nth 3 fr)))
            (if (null todo)
              (xa-ta-exp-eval (nth 4 fr) (nth 5 fr) (nth 6 fr) sdmap tamap (cons (list 2 (nth 1 fr) (reverse ndone) (nth 7 fr) (nth 8 fr)) rem) steps)
              (xa-ta-exp-eval (car todo) (nth 5 fr) (nth 6 fr) sdmap tamap (cons (list 1 (nth 1 fr) ndone (cdr todo) (nth 4 fr) (nth 5 fr) (nth 6 fr) (nth 7 fr) (nth 8 fr)) rem) steps))))
@@ -2158,8 +2107,7 @@
            (xa-ta-exp-cont (list (nth 1 fr) (nth 2 fr) val) sdmap tamap rem steps)))
         ((equal kind 4) (cons val steps))
         (t
-         (let ((ndone (cons val (nth 4 fr)))
-               (todo (nth 5 fr)))
+         (let ((ndone (cons val (nth 4 fr))) (todo (nth 5 fr)))
            (if (null todo)
              (let ((sub1 (xa-ta-bind-submap (nth 2 fr) (reverse ndone) nil)))
                (xa-ta-exp-eval (nth 3 fr) sub1 (xa-avl-put (nth 1 fr) t (nth 7 fr)) sdmap tamap rem (+ steps 1)))
@@ -2331,8 +2279,7 @@
 ;; (symbols are interned case-folded); every form that can carry a type (typed binders, `lambda`, `mv-let`, `bind`,
 ;; `recv-match`) counts as needing the rewrite.
 (def xa-ta-rw-need-expr (x kind rest stk)
-  (let ((hd (car x))
-        (args (cdr x)))
+  (let ((hd (car x)) (args (cdr x)))
     (if (null (symbolp hd))
       (xa-rw-need-loop 0 x (xa-rw-need-push kind rest stk) 1)
       (case hd
@@ -2370,8 +2317,7 @@
 (def- xa-ta-rw-expr-eval (expr submap sdmap tamap tlim kstk)
   (if (null (pairp expr))
     (xa-ta-rw-expr-cont expr submap sdmap tamap tlim kstk)
-    (let* ((hd (car expr))
-           (args (cdr expr)))
+    (let* ((hd (car expr)) (args (cdr expr)))
       (if (null (symbolp hd))
         (xa-ta-rw-expr-list expr submap sdmap tamap tlim kstk)
         (let ((hn (string-downcase (str hd))))
@@ -2380,12 +2326,10 @@
              (xa-ta-rw-expr-cont expr submap sdmap tamap tlim kstk))
             ((or (equal hn "let") (equal hn "let*")
                  (and (equal hn "par-let") (pairp args) (xa-mod-bnds-pair-list-p (car args))))
-             (let ((bnds (car args))
-                   (body (cdr args)))
+             (let ((bnds (car args)) (body (cdr args)))
                (if (null bnds)
                  (xa-ta-rw-expr-list body submap sdmap tamap tlim (cons (list 1 (list hd nil)) kstk))
-                 (let* ((b0 (car bnds))
-                        (nlhs (xa-ta-rw-bnd-lhs b0 submap sdmap tamap tlim)))
+                 (let* ((b0 (car bnds)) (nlhs (xa-ta-rw-bnd-lhs b0 submap sdmap tamap tlim)))
                    (xa-ta-rw-expr-eval (nth 1 b0) submap sdmap tamap tlim (cons (list 2 hd nil (cdr bnds) body nlhs) kstk))))))
             ((equal hn "lambda")
              (if (pairp args)
@@ -2427,13 +2371,10 @@
 (def- xa-ta-rw-expr-cont (val submap sdmap tamap tlim kstk)
   (if (null kstk)
     val
-    (let* ((fr (car kstk))
-           (rem (cdr kstk))
-           (kind (car fr)))
+    (let* ((fr (car kstk)) (rem (cdr kstk)) (kind (car fr)))
       (cond
         ((equal kind 0)
-         (let ((ndone (cons val (nth 1 fr)))
-               (todo (nth 2 fr)))
+         (let ((ndone (cons val (nth 1 fr))) (todo (nth 2 fr)))
            (if (null todo)
              (xa-ta-rw-expr-cont (reverse ndone) submap sdmap tamap tlim rem)
              (xa-ta-rw-expr-eval (car todo) submap sdmap tamap tlim (cons (list 0 ndone (cdr todo)) rem)))))
@@ -2445,19 +2386,15 @@
                (body (nth 4 fr)))
            (if (null btodo)
              (xa-ta-rw-expr-list body submap sdmap tamap tlim (cons (list 1 (list hd (reverse ndone))) rem))
-             (let* ((bn (car btodo))
-                    (nlhs (xa-ta-rw-bnd-lhs bn submap sdmap tamap tlim)))
+             (let* ((bn (car btodo)) (nlhs (xa-ta-rw-bnd-lhs bn submap sdmap tamap tlim)))
                (xa-ta-rw-expr-eval (nth 1 bn) submap sdmap tamap tlim (cons (list 2 hd ndone (cdr btodo) body nlhs) rem))))))
         ((equal kind 3)
-         (let ((ndone (cons val (nth 1 fr)))
-               (todo (nth 2 fr)))
+         (let ((ndone (cons val (nth 1 fr))) (todo (nth 2 fr)))
            (if (null todo)
              (xa-ta-rw-expr-cont (reverse ndone) submap sdmap tamap tlim rem)
              (xa-ta-rw-expr-list (car todo) submap sdmap tamap tlim (cons (list 3 ndone (cdr todo)) rem)))))
         ((equal kind 4)
-         (let ((ndone (cons (cons (nth 3 fr) val) (nth 1 fr)))
-               (todo (nth 2 fr))
-               (isrecv (nth 4 fr)))
+         (let ((ndone (cons (cons (nth 3 fr) val) (nth 1 fr))) (todo (nth 2 fr)) (isrecv (nth 4 fr)))
            (if (null todo)
              (xa-ta-rw-expr-cont (reverse ndone) submap sdmap tamap tlim rem)
              (let ((nxt (car todo)))
@@ -2480,8 +2417,7 @@
     (t
      (let ((p (car ps)))
        (if (and (pairp p) (pairp (cdr p)))
-         (let ((nt (xa-ta-rw-type (nth 1 p) submap sdmap tamap tlim))
-               (tl (cdr (cdr p))))
+         (let ((nt (xa-ta-rw-type (nth 1 p) submap sdmap tamap tlim)) (tl (cdr (cdr p))))
            (xa-ta-rw-params (cdr ps) submap sdmap tamap tlim
              (cons (if (pairp tl)
                      (cons (car p) (cons nt (cons (xa-ta-rw-expr-eval (car tl) submap sdmap tamap tlim nil) (cdr tl))))
@@ -2543,9 +2479,7 @@
     ((null ks) stbl)
     ((equal (car ks) " ?nts") (xa-ta-put-decls (cdr ks) src ista stbl))
     (t
-     (let* ((k (car ks))
-            (v (cdr (xa-avl-get k src)))
-            (ar (if ista (nth 0 v) v)))
+     (let* ((k (car ks)) (v (cdr (xa-avl-get k src))) (ar (if ista (nth 0 v) v)))
        (xa-ta-put-decls (cdr ks) src ista (xa-avl-put (cat "__typ_decl:" k) (list t ar nil) stbl))))))
 
 ;; Top-level type-alias expansion driver: strips `(type ...)` forms and expands aliases in all type positions.

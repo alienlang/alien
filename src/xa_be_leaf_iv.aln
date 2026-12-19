@@ -492,10 +492,10 @@
 ;; Walk operands `os` from slot `k`, collecting blk-refs directly or one level inside a switch arm.
 (def xa-be-leaf-iv-brefs (os k acc)
   (cond ((null os) (reverse acc)) ((and (pairp (car os)) (eq (car (car os)) 'blk-ref))
-     (xa-be-leaf-iv-brefs (cdr os) (fx+ k 1) (cons (list k (nth 1 (car os)) (nth 2 (car os))) acc)))
+     (xa-be-leaf-iv-brefs (cdr os) (fx+ k 1) (xa-cl3 k (nth 1 (car os)) (nth 2 (car os)) acc)))
     ((and (pairp (car os)) (eq (car (car os)) 'sw-arm) (pairp (cdr (cdr (car os))))
           (pairp (nth 2 (car os))) (eq (car (nth 2 (car os))) 'blk-ref)) (let ((r (nth 2 (car os))))
-       (xa-be-leaf-iv-brefs (cdr os) (fx+ k 1) (cons (list k (nth 1 r) (nth 2 r)) acc))))
+       (xa-be-leaf-iv-brefs (cdr os) (fx+ k 1) (xa-cl3 k (nth 1 r) (nth 2 r) acc))))
     (t (xa-be-leaf-iv-brefs (cdr os) k acc))))
 
 ;; Index block names, instruction defs, SSA types, sparse `sh3`/`addk` tables, and direct/indirect use sites in 1 pass.
@@ -614,7 +614,7 @@
                        (cons d0 aks) aks))
                (xis1 (if (or (equal op "l.select") (equal op "l.add") (equal op "l.sub") (equal op "l.cvt.i64.f64")
                              (xa-be-leaf-iv-cmp-op-p op))
-                       (cons (list b op ins) xis) xis)))
+                       (xa-cl3 b op ins xis) xis)))
           (xa-be-leaf-iv-cfg-insts-als insts (fx+ i 1) n b (car r) (cdr r) um1 als1 s3s1 aks1 xis1))))))
 ;; Build membership map for block-index list `bs`.
 (def- xa-be-leaf-iv-bset (bs m) (if (null bs) m (xa-be-leaf-iv-bset (cdr bs) (put m (car bs) t))))
@@ -700,8 +700,8 @@
   (if (null refs) (cons (if (has sm b) sm (put sm b nil)) pm) (let* ((r (car refs))
            (tgt (if (has bi (nth 1 r)) (get bi (nth 1 r)) nil))) (if (null tgt) 'fail
         (xa-be-leaf-iv-cfg-edges (cdr refs) b bi
-          (put sm b (cons (list (nth 0 r) tgt (nth 2 r)) (if (has sm b) (get sm b) nil)))
-          (put pm tgt (cons (list b (nth 0 r) (nth 2 r)) (if (has pm tgt) (get pm tgt) nil))))))))
+          (put sm b (xa-cl3 (nth 0 r) tgt (nth 2 r) (if (has sm b) (get sm b) nil)))
+          (put pm tgt (xa-cl3 b (nth 0 r) (nth 2 r) (if (has pm tgt) (get pm tgt) nil))))))))
 
 ;; Deterministic O(B + |E_unique|) topology-only CFG `(succ, pred)` from `preds` + `order` (radix-sorted by block index,
 ;; zero switch-arm walks, invariant under randomized `rt_hash_seed`).
@@ -709,11 +709,11 @@
   (if (null ns) sm (let ((pm (if (has preds (car ns)) (get preds (car ns)) nil)))
       (xa-be-leaf-iv-le-s (cdr ns) (fx+ ti 1) preds bi (if (null pm) sm (map-fold (lambda (m pn _c)
                       (if (not (has bi pn)) m
-                        (let ((pi (get bi pn))) (put m pi (cons (list 0 ti nil) (if (has m pi) (get m pi) nil))))))
+                        (let ((pi (get bi pn))) (put m pi (xa-cl3 0 ti nil (if (has m pi) (get m pi) nil))))))
             sm pm))))))
 (def- xa-be-leaf-iv-le-pe (pi es pm)
   (if (null es) pm (let ((ti (nth 1 (car es))))
-      (xa-be-leaf-iv-le-pe pi (cdr es) (put pm ti (cons (list pi 0 nil) (if (has pm ti) (get pm ti) nil)))))))
+      (xa-be-leaf-iv-le-pe pi (cdr es) (put pm ti (xa-cl3 pi 0 nil (if (has pm ti) (get pm ti) nil)))))))
 (def- xa-be-leaf-iv-le-p (pi n sm pm)
   (if (fx>= pi n) pm (xa-be-leaf-iv-le-p (fx+ pi 1) n sm (if (has sm pi) (xa-be-leaf-iv-le-pe pi (get sm pi) pm) pm))))
 (def xa-be-leaf-iv-lean-edges (order preds bi)
@@ -1718,7 +1718,7 @@
 ;; Convert each backedge ref `(lb slot args-list)` to `(lb slot args-vec)` once for O(1) parameter indexing.
 (def- xa-be-leaf-iv-bvecs (backs acc)
   (if (null backs) (reverse acc) (let ((bk (car backs)))
-      (xa-be-leaf-iv-bvecs (cdr backs) (cons (list (nth 0 bk) (nth 1 bk) (xa-air-list-to-vec (nth 2 bk))) acc)))))
+      (xa-be-leaf-iv-bvecs (cdr backs) (xa-cl3 (nth 0 bk) (nth 1 bk) (xa-air-list-to-vec (nth 2 bk)) acc)))))
 
 ;; True when every backedge ref passes `(var pn)` itself at parameter position j (a pass-through parameter).
 (def- xa-be-leaf-iv-pass-p (bvecs j pn)
@@ -1850,7 +1850,7 @@
            (ok (and (not (fx= j phi-j)) (not (xa-be-leaf-iv-in-pass-p pn pass)) (or valp (equal pty "i64"))))
            (qr (if ok (xa-be-leaf-iv-qstep cfg idom dt h pass bvecs j (xa-be-leaf-iv-ckey cfg pn) valp nil nil gcache) (cons nil gcache)))
            (sp (car qr)) (gc1 (cdr qr))) (xa-be-leaf-iv-gparams cfg idom dt h pass (cdr ps) bvecs (fx+ j 1) phi-j gc1
-        (if (null sp) acc (cons (list j pn sp valp) acc))))))
+        (if (null sp) acc (xa-cl4 j pn sp valp acc))))))
 
 ;; Swap an ordered compare opcode when flipping operand order (`B op X` -> `X op' B`).
 (def- xa-be-leaf-iv-flip-cmp (op)
@@ -1958,13 +1958,13 @@
   (if (null ps) (reverse acc) (let* ((r (car ps)) (p (nth 0 r)) (slot (nth 1 r)) (e (if (not (has reach p)) 'bot
                 (let ((ee (if (has eem p) (get eem p) nil))) (cond ((null ee) (xa-be-leaf-iv-edge-env st p slot))
                     ((pairp (cdr ee)) (if (fx= slot 1) (car ee) (cadr ee))) (t (car ee)))))))
-      (xa-be-leaf-iv-feasible-cached st (cdr ps) reach eem (if (eq e 'bot) acc (cons (list p slot (nth 2 r) e) acc))))))
+      (xa-be-leaf-iv-feasible-cached st (cdr ps) reach eem (if (eq e 'bot) acc (xa-cl4 p slot (nth 2 r) e acc))))))
 
 ;; Feasible incoming refs of block b: `(p slot args env)` for every reached predecessor whose edge is not 'bot.
 (def xa-be-leaf-iv-feasible (st ps acc)
   (if (null ps) (reverse acc) (let* ((r (car ps))
            (e (if (has (get st "reach") (nth 0 r)) (xa-be-leaf-iv-edge-env st (nth 0 r) (nth 1 r)) 'bot)))
-      (xa-be-leaf-iv-feasible st (cdr ps) (if (eq e 'bot) acc (cons (list (nth 0 r) (nth 1 r) (nth 2 r) e) acc))))))
+      (xa-be-leaf-iv-feasible st (cdr ps) (if (eq e 'bot) acc (xa-cl4 (nth 0 r) (nth 1 r) (nth 2 r) e acc))))))
 
 ;; Contribution of argument a (to a parameter of type pty) evaluated at the end of its predecessor under env e.
 (def- xa-be-leaf-iv-contrib (st pty a e)
@@ -1974,7 +1974,7 @@
 (def- xa-be-leaf-iv-refs-vecs (rs acc)
   (cond ((null rs) (reverse acc)) ((and (null acc) (vecp (nth 2 (car rs)))) rs) (t (let ((r (car rs)))
              (xa-be-leaf-iv-refs-vecs (cdr rs)
-               (cons (list (nth 0 r) (nth 1 r) (if (vecp (nth 2 r)) (nth 2 r) (xa-air-list-to-vec (nth 2 r))) (nth 3 r)) acc))))))
+               (xa-cl4 (nth 0 r) (nth 1 r) (if (vecp (nth 2 r)) (nth 2 r) (xa-air-list-to-vec (nth 2 r))) (nth 3 r) acc))))))
 
 ;; Contributions at parameter position j from refs rs (O(1) per ref when args are vectorized; bounds-guarded).
 (def- xa-be-leaf-iv-contribs (st rs j pty acc)
@@ -2129,7 +2129,7 @@
            (gok (or (not gsp) (and (not (eq qh 'bot)) (>= (xa-be-leaf-iv-lo qh) (nth 2 sp)))))
            (cg (if (or (null cav) (eq qh 'bot) (not gok)) nil (xa-be-leaf-iv-closed-g qh cav (nth 3 g) (car (get lp "steps")) fr))))
       (xa-be-leaf-iv-gvals st b ents env ps lp fr (cdr gl)
-        (if (null cg) acc (cons (list (nth 0 g) (nth 1 g) (car cg) (cdr cg)) acc))))))
+        (if (null cg) acc (xa-cl4 (nth 0 g) (nth 1 g) (car cg) (cdr cg) acc))))))
 
 ;; Add each rule (g) continuation fact to refinement map m.
 (def- xa-be-leaf-iv-gfacts (cfg gs m)
@@ -2148,7 +2148,7 @@
                  (list 'join (xa-be-leaf-iv-hull (xa-be-leaf-iv-pcontribs-p st b ents j p) 'bot)))
                 (lp (list 'widen (xa-be-leaf-iv-hull (xa-be-leaf-iv-pcontribs-p st b frs j p) 'bot)))
                 (t (list 'join (xa-be-leaf-iv-hull (xa-be-leaf-iv-pcontribs-p st b frs j p) 'bot))))))
-      (xa-be-leaf-iv-plist st b frs ents aps (cdr ps) (fx+ j 1) lp fr gm (cons (list pn pty (nth 0 r) (nth 1 r)) acc)))))
+      (xa-be-leaf-iv-plist st b frs ents aps (cdr ps) (fx+ j 1) lp fr gm (xa-cl4 pn pty (nth 0 r) (nth 1 r) acc)))))
 
 ;; Update best threshold candidate `best` against integer `c` for direction `up-p` and target `tgt`.
 (def- xa-be-leaf-iv-thr-upd (c tgt up-p best)

@@ -238,7 +238,7 @@
         ((equal ret-ty "void") acc)
         ((or (equal ret-ty "f64") (equal ret-ty "f32")) (cons '(168 0 0) acc))
         ((= v 0) (cons '(27 0 0) acc))
-        (t (cons (list 4 0 v) acc)))
+        (t (xa-cl3 4 0 v acc)))
       (cons (if win64-p '(11 4 40) '(19 5)))
       (cons '(21)))))
 
@@ -255,12 +255,12 @@
           (cond
             ((eq rk 's61)
              (xa-lrt-x64-range-chks (cdr ps) (cdr tags) (fx+ pos 1) (fx+ gi 1) win64-p ovf-lbl
-               (->> acc (cons (list 1 11 reg)) (xa-rev-prepend '((34 11 3) (36 11 3)))
-                 (cons (list 22 11 reg)) (cons (list 5 "ne" ovf-lbl)))))
+               (->> acc (xa-cl3 1 11 reg) (xa-rev-prepend '((34 11 3) (36 11 3)))
+                 (xa-cl3 22 11 reg) (xa-cl3 5 "ne" ovf-lbl))))
             ((eq rk 'u60)
              (xa-lrt-x64-range-chks (cdr ps) (cdr tags) (fx+ pos 1) (fx+ gi 1) win64-p ovf-lbl
-               (->> acc (cons (list 1 11 reg)) (xa-rev-prepend '((35 11 60) (28 11 11)))
-                 (cons (list 5 "ne" ovf-lbl)))))
+               (->> acc (xa-cl3 1 11 reg) (xa-rev-prepend '((35 11 60) (28 11 11)))
+                 (xa-cl3 5 "ne" ovf-lbl))))
             (t (xa-lrt-x64-range-chks (cdr ps) (cdr tags) (fx+ pos 1) (fx+ gi 1) win64-p ovf-lbl acc))))))))
 
 ;; Emit tiny x86-64 zero-GC `xa_lf_slow_<c_sym>` handler preserving the 3-symbol layout and exact C-ABI semantics.
@@ -270,19 +270,19 @@
          (tags (get tags-m c-sym))
          (has-rng (xa-lrt-has-64-range-chk-p d tags-m)) (tag-tail (xa-lrt-entry-tag-tail entry-body slow-lbl))
          (a0 (if win64-p (list '(12 4 40) (list 0 slow-lbl)) (list '(1 5 4) '(18 5) (list 0 slow-lbl))))
-         (a1 (->> a0 (xa-rev-prepend '((9 "rt_leaf_slow_enter") (28 0 0))) (cons (list 5 "ne" err-lbl))))
+         (a1 (->> a0 (xa-rev-prepend '((9 "rt_leaf_slow_enter") (28 0 0))) (xa-cl3 5 "ne" err-lbl)))
          (a2 (if has-rng (xa-lrt-x64-range-chks (xa-ffi-exp-params d) tags 0 0 win64-p ovf-lbl a1) a1))
-         (a4 (cons (list 9 fast-lbl) (xa-rev-prepend tag-tail a2))) (a5 (cons '(21) (cons (if win64-p '(11 4 40) '(19 5)) a4)))
-         (a6 (if has-rng (->> a5 (cons (list 0 ovf-lbl)) (cons '(9 "rt_pl_set_ovf_err"))) a5)))
-    (reverse (xa-lrt-x64-ret-err (xa-ffi-exp-ret d) (xa-ffi-exp-on-error d) win64-p (cons (list 0 err-lbl) a6)))))
+         (a4 (xa-cl2 9 fast-lbl (xa-rev-prepend tag-tail a2))) (a5 (cons '(21) (cons (if win64-p '(11 4 40) '(19 5)) a4)))
+         (a6 (if has-rng (->> a5 (xa-cl2 0 ovf-lbl) (cons '(9 "rt_pl_set_ovf_err"))) a5)))
+    (reverse (xa-lrt-x64-ret-err (xa-ffi-exp-ret d) (xa-ffi-exp-on-error d) win64-p (xa-cl2 0 err-lbl a6)))))
 
 ;; Rewrite x86-64 exports in O(E) using pre-indexed `exp-map` and `tags-m`: keep `c_sym` and `xa_lf_fast_*`, shrink `xa_lf_slow_*`.
 (def- xa-lrt-x64-rewrite-exps (exps exp-map tags-m win64-p acc)
   (if (null exps) (xa-obj-flatten-irs-rev (reverse acc) nil) (let* ((d (car exps)) (c-sym (xa-ffi-exp-c-sym d))
            (fast-lbl (xa-be-leaf-fast-lbl c-sym)) (entry-body (get exp-map c-sym)) (fast-body (get exp-map fast-lbl))
            (slow-body (xa-lrt-x64-leaf-slow d entry-body tags-m win64-p))
-           (one (xa-append-fast (cons (list 51) (cons (list 0 c-sym) entry-body))
-                  (xa-append-fast (cons (list 0 fast-lbl) fast-body) slow-body))))
+           (one (xa-append-fast (cons (list 51) (xa-cl2 0 c-sym entry-body))
+                  (xa-append-fast (xa-cl2 0 fast-lbl fast-body) slow-body))))
       (xa-lrt-x64-rewrite-exps (cdr exps) exp-map tags-m win64-p (cons one acc)))))
 
 ;; Canonical R2 ext-bytes lifecycle export suffixes that succeed as no-ops (return 0) on a zero-ext-bytes pure-leaf unit.
@@ -298,7 +298,7 @@
 ;; Emit a shared-body x86-64 stub for every label in `names` followed by `body`.
 (def- xa-lrt-x64-eb-stubs-loop (names pfx body acc)
   (if (null names) (xa-append-fast (reverse acc) body)
-    (xa-lrt-x64-eb-stubs-loop (cdr names) pfx body (cons (list 0 (cat pfx (car names))) acc))))
+    (xa-lrt-x64-eb-stubs-loop (cdr names) pfx body (xa-cl2 0 (cat pfx (car names)) acc))))
 
 ;; Emit ABI-faithful x86-64 `<pfx>alien_ext_bytes_*` exports when `eb-p` is active for `--emit-header` parity.
 (def- xa-lrt-x64-leaf-eb-stubs (pfx win64-p)
@@ -459,10 +459,10 @@
           (cond
             ((eq rk 's61)
              (xa-lrt-a64-range-chks (cdr ps) (cdr tags) (fx+ gi 1) ovf-lbl
-               (->> acc (cons (list 'sbfm 9 gi 0 60)) (cons (list 'cmp-r 9 gi)) (cons (list 'bcond "ne" ovf-lbl)))))
+               (->> acc (xa-cl5 'sbfm 9 gi 0 60) (xa-cl3 'cmp-r 9 gi) (xa-cl3 'bcond "ne" ovf-lbl))))
             ((eq rk 'u60)
              (xa-lrt-a64-range-chks (cdr ps) (cdr tags) (fx+ gi 1) ovf-lbl
-               (->> acc (cons (list 'ubfm 9 gi 60 63)) (cons (list 'cbnz 9 ovf-lbl)))))
+               (->> acc (xa-cl5 'ubfm 9 gi 60 63) (xa-cl3 'cbnz 9 ovf-lbl))))
             (t (xa-lrt-a64-range-chks (cdr ps) (cdr tags) (fx+ gi 1) ovf-lbl acc))))))))
 
 ;; Emit tiny AArch64 zero-GC `xa_lf_slow_<c_sym>` handler preserving the 3-symbol layout and exact C-ABI semantics.
@@ -476,15 +476,15 @@
          (has-rng (xa-lrt-has-64-range-chk-p d tags-m))
          (tag-tail (xa-lrt-entry-tag-tail entry-body slow-lbl))
          (a0 (list '(mov-rr 29 31) '(stp-pre 29 30 31 -2) (list 'lbl slow-lbl)))
-         (a1 (->> a0 (cons '(bl "rt_leaf_slow_enter")) (cons (list 'cbnz 9 err-lbl))))
+         (a1 (->> a0 (cons '(bl "rt_leaf_slow_enter")) (xa-cl3 'cbnz 9 err-lbl)))
          (a2 (if has-rng (xa-lrt-a64-range-chks (xa-ffi-exp-params d) tags 0 ovf-lbl a1) a1))
          (a3 (xa-rev-prepend tag-tail a2))
-         (a4 (->> a3 (cons (list 'bl fast-lbl)) (cons '(ldp-post 29 30 31 2)) (cons '(ret)))))
+         (a4 (->> a3 (xa-cl2 'bl fast-lbl) (cons '(ldp-post 29 30 31 2)) (cons '(ret)))))
     (->>
       (if has-rng
-        (->> a4 (cons (list 'lbl ovf-lbl)) (cons '(bl "rt_pl_set_ovf_err")))
+        (->> a4 (xa-cl2 'lbl ovf-lbl) (cons '(bl "rt_pl_set_ovf_err")))
         a4)
-      (cons (list 'lbl err-lbl))
+      (xa-cl2 'lbl err-lbl)
       (xa-lrt-a64-ret-err (xa-ffi-exp-ret d) (xa-ffi-exp-on-error d))
       reverse)))
 
@@ -492,18 +492,18 @@
 (def- xa-lrt-a64-rewrite-exps (exps exp-map tags-m acc)
   (if (null exps) (xa-obj-flatten-irs-rev (reverse acc) nil) (let* ((d (car exps)) (c-sym (xa-ffi-exp-c-sym d))
            (fast-lbl (xa-be-leaf-fast-lbl c-sym)) (entry-body (get exp-map c-sym)) (fast-body (get exp-map fast-lbl))
-           (slow-body (xa-lrt-a64-leaf-slow d entry-body tags-m)) (one (xa-append-fast (cons (list 'lbl c-sym) entry-body)
-                  (xa-append-fast (cons (list 'lbl fast-lbl) fast-body) slow-body))))
+           (slow-body (xa-lrt-a64-leaf-slow d entry-body tags-m)) (one (xa-append-fast (xa-cl2 'lbl c-sym entry-body)
+                  (xa-append-fast (xa-cl2 'lbl fast-lbl fast-body) slow-body))))
       (xa-lrt-a64-rewrite-exps (cdr exps) exp-map tags-m (cons one acc)))))
 
 ;; Emit a shared-body AArch64 stub for every label in `names` followed by `body`.
 (def- xa-lrt-a64-eb-stubs-loop (names pfx body acc)
   (if (null names) (xa-append-fast (reverse acc) body)
-    (xa-lrt-a64-eb-stubs-loop (cdr names) pfx body (cons (list 'lbl (cat pfx (car names))) acc))))
+    (xa-lrt-a64-eb-stubs-loop (cdr names) pfx body (xa-cl2 'lbl (cat pfx (car names)) acc))))
 
 ;; Emit ABI-faithful AArch64 `<pfx>alien_ext_bytes_*` exports when `eb-p` is active for `--emit-header` parity.
 (def- xa-lrt-a64-leaf-eb-stubs (pfx)
-  (let* ((reg-init (cons (list 'lbl (cat pfx "alien_ext_bytes_registry_init")) (xa-append-fast
+  (let* ((reg-init (xa-cl2 'lbl (cat pfx "alien_ext_bytes_registry_init") (xa-append-fast
                '((cbz 0 ".Lpl_a64_eb_fail") (cmp-i 1 128) (bcond "ne" ".Lpl_a64_eb_fail")
                  (ubfm 2 2 0 31) (cmp-i 2 1) (bcond "ne" ".Lpl_a64_eb_fail")
                  (adr-ldr-x 10 "rt_pl_eb_magic") (ldr-x 11 0 0) (cmp-r 11 10) (bcond "eq" ".Lpl_a64_eb_e2")
@@ -511,8 +511,7 @@
                  (cbnz 11 ".Lpl_a64_eb_z") (movz 11 1 0) (movk 11 128 2) (str-x 11 0 8)
                  (movz 11 1 0) (str-x 11 0 24) (str-x 11 0 32) (str-x 11 0 80) (movz 11 8192 1) (str-x 11 0 40)
                  (stlr-x 10 0) (movz 0 0 0) (ret) (lbl ".Lpl_a64_eb_e2") (movn 0 1 0) (ret))
-               (cons (list 'lbl (cat pfx "alien_ext_bytes_bind_registry"))
-                 '((cbz 0 ".Lpl_a64_eb_fail") (adr-ldr-x 10 "rt_pl_eb_magic") (ldr-x 11 0 0)
+               (xa-cl2 'lbl (cat pfx "alien_ext_bytes_bind_registry") '((cbz 0 ".Lpl_a64_eb_fail") (adr-ldr-x 10 "rt_pl_eb_magic") (ldr-x 11 0 0)
                    (cmp-r 11 10) (bcond "ne" ".Lpl_a64_eb_fail") (movz 0 0 0) (ret))))))
          (ok-ir (xa-lrt-a64-eb-stubs-loop (xa-lrt-eb-ok-names) pfx '((movz 0 0 0) (ret)) nil))
          (fail-ir (xa-lrt-a64-eb-stubs-loop (xa-lrt-eb-fail-names) pfx '((lbl ".Lpl_a64_eb_fail") (movn 0 0 0) (ret)) nil)))
@@ -582,17 +581,15 @@
   (let ((pfx (if (stringp lib-pfx) lib-pfx ""))) (xa-append-fast (if eb-p (xa-lrt-a64-leaf-eb-stubs pfx) nil) (xa-append-fast
         (list (list 'lbl (cat pfx "alien_abi_version")) '(movz 0 1 0) '(ret) (list 'lbl (cat pfx "alien_lib_thread_detach")))
         (xa-append-fast (if has-rng '((b ".Lpl_a64_clear_thr_err")) '((movz 0 0 0) (ret))) (xa-append-fast
-            (cons (list 'lbl (cat pfx "alien_lib_thread_trim")) (xa-append-fast
+            (xa-cl2 'lbl (cat pfx "alien_lib_thread_trim") (xa-append-fast
                 '((adr-lbl 9 "rt_lib_init_state") (ldar-x 10 9) (cmp-i 10 1) (bcond "eq" ".Lpl_a64_trim_ok")
-                  (movn 0 0 0) (ret) (lbl ".Lpl_a64_trim_ok") (movz 0 0 0) (ret)) (cons (list 'lbl (cat pfx "alien_last_error"))
-                  '((adr-lbl 9 "rt_pl_shut_err") (ldar-x 10 9) (cmp-i 10 1) (bcond "eq" ".Lpl_a64_le_shut")
+                  (movn 0 0 0) (ret) (lbl ".Lpl_a64_trim_ok") (movz 0 0 0) (ret)) (xa-cl2 'lbl (cat pfx "alien_last_error") '((adr-lbl 9 "rt_pl_shut_err") (ldar-x 10 9) (cmp-i 10 1) (bcond "eq" ".Lpl_a64_le_shut")
                     (cmp-i 10 2) (bcond "eq" ".Lpl_a64_le_tls"))))) (xa-append-fast (if has-rng
                 '((stp-pre 29 30 31 -2) (mov-rr 29 31) (bl ".Lpl_a64_get_thr_err") (ldp-post 29 30 31 2)
                   (cmp-i 0 2) (bcond "eq" ".Lpl_a64_le_ovf") (movz 0 0 0) (ret)
                   (lbl ".Lpl_a64_le_ovf") (adr-lbl 0 "rt_pl_msg_ovf") (ret)) '((movz 0 0 0) (ret))) (xa-append-fast (xa-append-fast
                   '((lbl ".Lpl_a64_le_shut") (adr-lbl 0 "rt_pl_msg_shut") (ret)
-                    (lbl ".Lpl_a64_le_tls") (adr-lbl 0 "rt_pl_msg_tls") (ret)) (cons (list 'lbl (cat pfx "alien_lib_shutdown"))
-                    '((adr-lbl 9 "rt_lib_init_state") (lbl ".Lpl_a64_sh_lp") (ldaxr-x 10 9)
+                    (lbl ".Lpl_a64_le_tls") (adr-lbl 0 "rt_pl_msg_tls") (ret)) (xa-cl2 'lbl (cat pfx "alien_lib_shutdown") '((adr-lbl 9 "rt_lib_init_state") (lbl ".Lpl_a64_sh_lp") (ldaxr-x 10 9)
                       (cmn-i 10 2) (bcond "eq" ".Lpl_a64_sh_ok") (cmp-i 10 2) (bcond "eq" ".Lpl_a64_sh_spin")
                       (cmn-i 10 3) (bcond "eq" ".Lpl_a64_sh_spin") (movn 11 2 0) (stlxr-x 12 11 9) (cbnz 12 ".Lpl_a64_sh_lp"))))
                 (xa-append-fast (if has-rng
@@ -607,8 +604,7 @@
                         (adr-lbl 9 "rt_lib_err_active") (movz 11 0 0) (stlr-x 11 9) (adr-lbl 9 "rt_pl_shut_err") (stlr-x 11 9)
                         (adr-lbl 9 "rt_lib_init_state") (movn 11 1 0) (stlr-x 11 9)
                         (lbl ".Lpl_a64_sh_ok") (movz 0 0 0) (ret) (lbl ".Lpl_a64_sh_spin") (yield) (b ".Lpl_a64_sh_lp"))
-                      (cons (list 'lbl (cat pfx "alien_lib_init"))
-                        '((lbl ".Lpl_a64_init_lp") (adr-lbl 9 "rt_lib_init_state") (ldaxr-x 10 9)
+                      (xa-cl2 'lbl (cat pfx "alien_lib_init") '((lbl ".Lpl_a64_init_lp") (adr-lbl 9 "rt_lib_init_state") (ldaxr-x 10 9)
                           (cmp-i 10 1) (bcond "eq" ".Lpl_a64_init_idemp") (cmp-i 10 2) (bcond "eq" ".Lpl_a64_init_spin")
                           (cmn-i 10 3) (bcond "eq" ".Lpl_a64_init_spin") (cbnz 10 ".Lpl_a64_init_fail")))) (xa-append-fast (if has-rng
                         '((movz 11 2 0) (stlxr-x 12 11 9) (cbnz 12 ".Lpl_a64_init_lp")
@@ -1055,7 +1051,7 @@
                (nins (if (fx= op 8) (list 7 lbl) (list 5 (nth 1 ins) tlbl)))
                (add-p (and (not (fx= op 8)) (null (get seen lbl))))
                (seen1 (if add-p (put seen lbl t) seen))
-               (th1 (if add-p (cons (list 7 lbl) (cons (list 0 tlbl) thunks)) thunks)))
+               (th1 (if add-p (xa-cl2 7 lbl (xa-cl2 0 tlbl thunks)) thunks)))
           (xa-lrt-x64-fix-ext-jcc-split (cdr insts) def-m seen1 (cons nins acc) th1))
         (xa-lrt-x64-fix-ext-jcc-split (cdr insts) def-m seen (cons ins acc) thunks)))))
 
@@ -1365,7 +1361,7 @@
 ;; Emit AArch64 shared-mod `ext_bytes` delegation thunks over suffixes in `xs`.
 (def- xa-lrt-a64-shared-eb-loop (pfx xs acc)
   (if (null xs) (reverse acc) (let ((s (car xs))) (xa-lrt-a64-shared-eb-loop pfx (cdr xs)
-        (cons (list 'b (cat "rt_lib_ext_bytes_" s)) (cons (list 'lbl (cat pfx "alien_ext_bytes_" s)) acc))))))
+        (xa-cl2 'b (cat "rt_lib_ext_bytes_" s) (xa-cl2 'lbl (cat pfx "alien_ext_bytes_" s) acc))))))
 
 ;; Emit AArch64 `--lib-shared-rt` per-module lifecycle exports + 2-insn `rt_lib_attach_tc` thunk delegating atomically to platform-tagged `rt_lib_shared_attach_tc_<os>(desc)`.
 (def- xa-lrt-a64-shared-mod-entry (lib-pfx eb-p tgt-desc otel-sym)
@@ -1402,7 +1398,7 @@
                       ((cbz cbz-far) (list 'cbnz (nth 1 f) sk)) ((cbnz cbnz-far) (list 'cbz (nth 1 f) sk))
                       ((tbz tbz-far) (list 'tbnz (nth 1 f) (nth 2 f) sk)) (else (list 'tbz (nth 1 f) (nth 2 f) sk)))))
           (xa-lrt-a64-fix-ext-br (cdr forms) def-m (fx+ n 1)
-            (if (null inv) (cons (list 'b lbl) acc) (cons (list 'lbl sk) (cons (list 'b lbl) (cons inv acc))))))
+            (if (null inv) (xa-cl2 'b lbl acc) (xa-cl2 'lbl sk (xa-cl2 'b lbl (cons inv acc))))))
         (xa-lrt-a64-fix-ext-br (cdr forms) def-m n (cons f acc))))))
 
 ;; Collect undefined external symbol names from AArch64 code and data forms against `def-m`.
@@ -1463,7 +1459,7 @@
                     (cat "0 " enter-sym ";18 7;15 10 rt_lib_key_readers;4 11 1;72 10 0 11;16 0 rt_lib_init_state;10 0 1;5 ne .Lsre_gs_unp;16 7 rt_lib_tc_key;9 pthread_getspecific;15 10 rt_lib_key_readers;4 11 -1;72 10 0 11;28 0 0;5 e .Lsre_gs_slow;2 11 4 0;2 11 11 48;10 11 2;5 ne .Lsre_gs_slow;0 .Lsre_gs_got;16 11 rt_has_fsgsbase;28 11 11;5 e .Lsre_gs_prctl;177 2;22 0 2;5 e .Lsre_gs_dn;178 0;0 .Lsre_gs_dn;11 4 8;21;0 .Lsre_gs_unp;15 10 rt_lib_key_readers;4 11 -1;72 10 0 11;0 .Lsre_gs_slow;2 7 4 0;9 rt_lib_shared_attach_tc;28 0 0;5 ne .Lsre_gs_got;163 2 2;11 4 8;21;0 .Lsre_gs_prctl;1 8 0;12 4 16;4 0 158;4 7 4100;1 6 4;53;28 0 0;5 ne .Lsre_gs_prfl;2 2 4 0;22 8 2;5 e .Lsre_gs_prdn;4 0 158;4 7 4097;1 6 8;53;28 0 0;5 ne .Lsre_gs_prfl;2 2 4 0;0 .Lsre_gs_prdn;1 0 8;11 4 24;21;0 .Lsre_gs_prfl;163 0 0;163 2 2;11 4 24;21")))
          (enter-ir (reverse (xa-be-x64-tramp-emit-const enter-s nil)))
          (mod-init (if tc-r15-p (xa-lrt-x64-mod-init-r15-ir) (xa-lrt-x64-mod-init-sysv-ir)))) (xa-append-fast enter-ir
-      (xa-append-fast (cons (list 0 "xa_init_program") (cons (list 21) (cons (list 0 "rt_lib_run_init_on_tc") init-tc))) mod-init))))
+      (xa-append-fast (xa-cl2 0 "xa_init_program" (cons (list 21) (xa-cl2 0 "rt_lib_run_init_on_tc" init-tc))) mod-init))))
 
 ;; Emit x86-64 SysV `rt_lib_run_mod_init_on_tc(rdi=tc, rsi=desc) -> 0/-1` (saves desc at [rsp+16] outside GC frame).
 (def- xa-lrt-x64-mod-init-sysv-ir ()

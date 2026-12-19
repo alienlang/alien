@@ -4,8 +4,7 @@
 (def- xa-be-x64-stub-body (xs k acc)
   (if (null xs)
     nil
-    (let* ((ins (car xs))
-           (op (car ins)))
+    (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((and (fx= op 7) (fx> k 0)) (cons (reverse acc) (nth 1 ins)))
         ((or (fx>= k 4) (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8)
@@ -36,8 +35,7 @@
 (def- xa-be-x64-stub-collect (cands ref-cnt fall-m bad-m drop-m redir-m splice-m used-m)
   (if (null cands)
     (list drop-m redir-m splice-m)
-    (let* ((entry (car cands)) (ls (car entry)) (sb (cdr entry)) (lt (cdr sb))
-           (sc (get ref-cnt ls)))
+    (let* ((entry (car cands)) (ls (car entry)) (sb (cdr entry)) (lt (cdr sb)) (sc (get ref-cnt ls)))
       (if (and (not (null sc)) (fx>= sc 1) (equal (get ref-cnt lt) 1)
                (not (has fall-m ls)) (not (has bad-m ls)) (not (has used-m ls))
                (not (has fall-m lt)) (not (has bad-m lt)) (not (has used-m lt)))
@@ -101,9 +99,7 @@
 (def- xa-be-x64-ddb-index-bs (xs after-term all-m (sb !i64-vec) (lo i64) (hi i64) addr-m dead tramps)
   (if (null xs)
     (list all-m addr-m dead tramps sb)
-    (let* ((ins (car xs))
-           (rest (cdr xs))
-           (op (car ins)))
+    (let* ((ins (car xs)) (rest (cdr xs)) (op (car ins)))
       (case op
         (0
          (let ((l (nth 1 ins)))
@@ -228,8 +224,7 @@
 (def- xa-be-x64-ddb-apply-tramps (xs tramp-m chg acc)
   (if (null xs)
     (cons (reverse acc) chg)
-    (let* ((ins (car xs))
-           (op (car ins)))
+    (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((and (or (fx= op 5) (fx= op 6)) (has tramp-m (nth 2 ins)))
          (let ((nt (xa-be-x64-ddb-resolve (nth 2 ins) tramp-m 8)))
@@ -276,9 +271,7 @@
             (let* ((blks (xa-air-list-to-vec blks-raw))
                    (nb (vec-len blks))
                    (reach (xa-be-x64-ddb-seed blks 0 nb (nth 1 idx) l2b nil (map))))
-              (if (fx= (map-len reach) nb)
-                ir1
-                (xa-be-x64-ddb-emit blks 0 nb reach nil)))))))))
+              (if (fx= (map-len reach) nb) ir1 (xa-be-x64-ddb-emit blks 0 nb reach nil)))))))))
 
 ;; Hoist single-predecessor cold edge stubs into their unique target blocks and collapse exposed fallthrough branches.
 (def xa-be-x64-post-lv-br-clean (ir ref0 cold-first counted-p)
@@ -318,8 +311,7 @@
 (def xa-be-x64-dss-scan-ex (xs gc-floor safe-slot-min used-m)
   (if (null xs)
     used-m
-    (let* ((ins (car xs))
-           (op (car ins)))
+    (let* ((ins (car xs)) (op (car ins)))
       (case op
         (20 (xa-be-x64-dss-scan-ex (cdr xs) gc-floor safe-slot-min (xa-be-x64-dss-nhr-mark (nth 1 ins) used-m)))
         ((2 38 135 143 245 261 388)
@@ -387,8 +379,7 @@
 (def xa-be-x64-dss-filter (xs gc-floor safe-slot-min used-m acc)
   (if (null xs)
     (reverse acc)
-    (let* ((ins (car xs))
-           (op (car ins)))
+    (let* ((ins (car xs)) (op (car ins)))
       (if (and (or (fx= op 3) (fx= op 142))
                (fx= (nth 1 ins) 5)
                (let ((off (nth 2 ins)))
@@ -444,8 +435,7 @@
            (if (and (fx= (nth 1 ins) 5) (has dead-m (nth 2 ins))) (del dead-m (nth 2 ins)) dead-m) (cons ins acc) chg))
         ((0 5 6 7 8 9 15 20 21 51 53 54 55 59 60 63 64 65 66 67 68 71 72 73 74 75 186 191 267 238 243 244)
          (xa-be-x64-dss-intra-rev rest gc-floor safe-slot-min pin-m (if (fx= (map-len dead-m) 0) dead-m (map)) (cons ins acc) chg))
-        (else
-         (xa-be-x64-dss-intra-rev rest gc-floor safe-slot-min pin-m dead-m (cons ins acc) chg))))))
+        (else (xa-be-x64-dss-intra-rev rest gc-floor safe-slot-min pin-m dead-m (cons ins acc) chg))))))
 
 ;; ============================================================================
 ;; Cross-Block Backward Spill-Slot Liveness DSE (`xa-be-x64-dss-cfg`)
@@ -535,8 +525,7 @@
 
 ;; Union live-in masks of successor block ids `sbs`.
 (def- xa-be-x64-dss-succ-live (sbs lin (acc i64)) -> i64
-  (if (null sbs) acc
-    (xa-be-x64-dss-succ-live (cdr sbs) lin (fxor acc (i64-vec-ref lin (car sbs))))))
+  (if (null sbs) acc (xa-be-x64-dss-succ-live (cdr sbs) lin (fxor acc (i64-vec-ref lin (car sbs))))))
 
 ;; One backward liveness sweep over `nb-1..0`; returns `(cons lin chg)`.
 (def- xa-be-x64-dss-fp-sweep ((sum vec) (b i64) (all-m i64) lin chg)
@@ -566,8 +555,7 @@
            (if (fx= (fxand live bm) 0)
              (xa-be-x64-dss-filt-blk (cdr rins) sm all-m live acc t)
              (xa-be-x64-dss-filt-blk (cdr rins) sm all-m (fxand live (fxxor all-m bm)) (cons ins acc) chg))))
-        ((not (fx= rm 0))
-         (xa-be-x64-dss-filt-blk (cdr rins) sm all-m (fxor live rm) (cons ins acc) chg))
+        ((not (fx= rm 0)) (xa-be-x64-dss-filt-blk (cdr rins) sm all-m (fxor live rm) (cons ins acc) chg))
         (t (xa-be-x64-dss-filt-blk (cdr rins) sm all-m live (cons ins acc) chg))))))
 
 (def- xa-be-x64-dss-rebuild ((blks vec) (sum vec) (b i64) sm (all-m i64) lin acc chg)
@@ -647,8 +635,7 @@
 (def- xa-be-x64-dss-any-dead-p (xs gc-floor safe-slot-min used-m)
   (cond
     ((null xs) nil)
-    ((let* ((ins (car xs))
-            (op (car ins)))
+    ((let* ((ins (car xs)) (op (car ins)))
        (and (or (fx= op 3) (fx= op 142))
             (fx= (nth 1 ins) 5)
             (let ((off (nth 2 ins)))
@@ -763,9 +750,7 @@
     ((null xs) nil)
     ((let ((ins (car xs)))
        (and (fx= (car ins) 2) (fx= (nth 1 ins) r) (fx= (nth 2 ins) 5) (fx= (nth 3 ins) off)))
-     (if (xa-be-x64-nts-after-dead-p off (cdr xs) 64)
-       (cons (reverse rev-mid) (cdr xs))
-       nil))
+     (if (xa-be-x64-nts-after-dead-p off (cdr xs) 64) (cons (reverse rev-mid) (cdr xs)) nil))
     ((or (fx<= rem 0) (not (xa-be-x64-nts-mid-ok-p (car xs) off r))) nil)
     (t (xa-be-x64-nts-match (cdr xs) off r (fx- rem 1) (cons (car xs) rev-mid)))))
 
@@ -776,8 +761,7 @@
       ((1 2 4 11 12 14 15 16 19 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70 77 78
         80 84 93 120 132 135 137 138 139 141 143 148 163 183 187 189 207 245 246 247 261 266 271 272)
        (let ((d (nth 1 ins))) (if (and (numberp d) (fx>= d 0) (fx<= d 15)) (fxshl 1 d) 0)))
-      ((76 140 145)
-       (let ((d (nth 2 ins))) (if (and (numberp d) (fx>= d 0) (fx<= d 15)) (fxshl 1 d) 0)))
+      ((76 140 145) (let ((d (nth 2 ins))) (if (and (numberp d) (fx>= d 0) (fx<= d 15)) (fxshl 1 d) 0)))
       ((9 59) 1)
       (else 0))))
 
@@ -806,9 +790,7 @@
 ;; never modifies `r` (e.g. after peephole forwarding + liveness DCE deleted all scratch writes to `r`), so dead
 ;; uninitialized caller-saved GPRs are never falsely kept live-on-entry.
 (def xa-be-x64-drop-noop-tmpsave (ir fr safe-slot-min has-fp-get-p)
-  (let ((gc-floor (if (xa-be-x64-fr-counted-p fr)
-                    (fx- -8 (fx* 8 (xa-be-x64-fr-n-tot fr)))
-                    -8)))
+  (let ((gc-floor (if (xa-be-x64-fr-counted-p fr) (fx- -8 (fx* 8 (xa-be-x64-fr-n-tot fr))) -8)))
     (if (or (null ir) has-fp-get-p (xa-be-x64-fr-frameless-p fr)
             (fx>= safe-slot-min gc-floor)
             (fx>= (fx- 0 (xa-be-x64-fr-tot-bytes fr)) gc-floor))
@@ -820,9 +802,7 @@
         (if (fx= (map-len m3) 0)
           ir
           (let ((safe-m (xa-be-x64-nts-scan ir gc-floor m3 (map))))
-            (if (fx= (map-len safe-m) 0)
-              ir
-              (xa-be-x64-nts-rw ir safe-m 0 nil))))))))
+            (if (fx= (map-len safe-m) 0) ir (xa-be-x64-nts-rw ir safe-m 0 nil))))))))
 
 ;; Drop every lea fact `(d . (s . disp))` of alist `lm` that defines or reads register `r`.
 (def- xa-be-x64-lcse-kill (lm r acc)
@@ -837,8 +817,7 @@
 (def xa-be-x64-ll-prescan (xs n a16 jm)
   (if (null xs)
     (list a16 (fx<= n 0) jm)
-    (let* ((ins (car xs))
-           (op (car ins)))
+    (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((fx= op 7) (xa-be-x64-ll-prescan (cdr xs) n a16 (put jm (nth 1 ins) t)))
         ((or (fx= op 51) (fx= op 191) (fx= op 267)) (xa-be-x64-ll-prescan (cdr xs) n t jm))
@@ -853,9 +832,7 @@
 (def xa-be-x64-lea-cse (xs ref lm acc)
   (if (null xs)
     (reverse acc)
-    (let* ((ins (car xs))
-           (op (car ins))
-           (r1 (cdr xs)))
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
       (cond
         ((or (fx= op 1) (fx= op 2) (fx= op 4))
          (xa-be-x64-lea-cse r1 ref (if (null lm) lm (xa-be-x64-lcse-kill lm (nth 1 ins) nil)) (cons ins acc)))
@@ -905,9 +882,7 @@
 ;; True for straight-line ops a moved or duplicated loop test or return block may contain: anything but a label,
 ;; branch, call, return, pause, syscall, data or alignment directive.
 (def- xa-be-x64-rot-plain-op-p (op)
-  (case op
-    ((0 5 6 7 8 9 21 46 47 48 49 50 51 191 267 53 59 60 75 186) nil)
-    (else t)))
+  (case op ((0 5 6 7 8 9 21 46 47 48 49 50 51 191 267 53 59 60 75 186) nil) (else t)))
 
 ;; Parse a loop-header test right after its label: 1..12 straight-line instructions, one `(5 cc E)` exit with an
 ;; invertible integer cc to a local label, then the body's local label `(0 B1)`. Returns
@@ -915,8 +890,7 @@
 (def- xa-be-x64-rot-hdr (xs k acc)
   (if (or (null xs) (fx> k 12))
     nil
-    (let* ((ins (car xs))
-           (op (car ins)))
+    (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((and (fx= op 5) (fx> k 0) (xa-be-x64-invertible-cc-p (nth 1 ins))
               (xa-be-x64-peep-local-lbl-p (nth 2 ins))
@@ -932,8 +906,7 @@
 (def- xa-be-x64-rot-last-back (xs h cold-first i calls best)
   (if (or (null xs) (and (pairp cold-first) (eq (car (car xs)) (car cold-first)) (equal (car xs) cold-first)))
     best
-    (let* ((ins (car xs))
-           (op (car ins)))
+    (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((and (fx= op 7) (equal (nth 1 ins) h))
          (xa-be-x64-rot-last-back (cdr xs) h cold-first (fx+ i 1) calls (list i calls)))
@@ -943,10 +916,7 @@
 
 ;; True when the last emitted instruction `(car acc)` can fall through into what follows it.
 (def- xa-be-x64-rot-falls-p (acc)
-  (if (null acc)
-    t
-    (let ((op (car (car acc))))
-      (not (or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60))))))
+  (if (null acc) t (let ((op (car (car acc)))) (not (or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60))))))
 
 ;; Turn the reversed loop body `rev` into forward order, replacing every other latch `(7 h)` by the inverted test copy
 ;; `test; j!cc B1; jmp E` (`rtest` is the reversed test code), so no iteration pays a jump to the bottom test plus the
@@ -980,8 +950,7 @@
         ((and (not (null lb)) (fx> (nth 1 lb) 0))
          ;; The loop calls out: drop its alignment padding and keep the layout.
          (xa-be-x64-rotate-loops (cdr xs) ref cold-first acc))
-        ((or (null hdr) (null lb))
-         (xa-be-x64-rotate-loops (cdr xs) ref cold-first (cons (car xs) acc)))
+        ((or (null hdr) (null lb)) (xa-be-x64-rotate-loops (cdr xs) ref cold-first (cons (car xs) acc)))
         (t
          (let* ((cc (nth 1 hdr))
                 (e-lbl (nth 2 hdr))
@@ -1002,10 +971,7 @@
 
 ;; True when list `xs` has more than `n` elements (stops after n + 1).
 (def xa-be-x64-list-longer-p (xs n)
-  (cond
-    ((null xs) nil)
-    ((fx<= n 0) t)
-    (t (xa-be-x64-list-longer-p (cdr xs) (fx- n 1)))))
+  (cond ((null xs) nil) ((fx<= n 0) t) (t (xa-be-x64-list-longer-p (cdr xs) (fx- n 1)))))
 
 ;; True when inverted loop body starting at `xs` reaches back-edge `(7 h)` within `k` ops without calls or indirect jumps.
 (def- xa-be-x64-tight-b1-p (xs h k)
@@ -1105,8 +1071,7 @@
 (def xa-be-x64-collect-ref-lbls (xs (m !map)) -> !map
   (if (null xs)
     m
-    (let* ((ins (car xs))
-           (op (car ins)))
+    (let* ((ins (car xs)) (op (car ins)))
       (case op
         ((5 6 15 16 180)
          (let ((lbl (nth 2 ins)))
@@ -1150,9 +1115,7 @@
          ;; The duplicated tests end in `jmp E`, so their exits become jump targets too; the survey already holds
          ;; every local label's return block, so the grown target set only reselects among those.
          (jm2 (if no-hdr jm (xa-be-x64-hdr-exits (map-keys hdrs) hdrs jm)))
-         (rets (if (fx= (map-len jm2) 0)
-                 jm2
-                 (xa-be-x64-rets-for-tgts (map-keys rets0) rets0 jm2 (map)))))
+         (rets (if (fx= (map-len jm2) 0) jm2 (xa-be-x64-rets-for-tgts (map-keys rets0) rets0 jm2 (map)))))
     (if (fx= (map-len rets) 0)
       dup
       (cons (xa-be-x64-dup-ret-jumps (car dup) rets cold-first nil nil) (cdr dup)))))
@@ -1210,8 +1173,7 @@
     ((and (pairp xs) (pairp (car xs)) (fx= (car (car xs)) 3)
           (fx= (nth 1 (car xs)) 5) (fx< (nth 2 (car xs)) -8)
           (let ((r (nth 3 (car xs))))
-            (and (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15))
-                 (not (has seen r)))))
+            (and (or (fx= r 3) (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)) (not (has seen r)))))
      (let ((off (nth 2 (car xs))) (r (nth 3 (car xs))))
        (xa-be-x64-fcs-match-saves (cdr xs) (put seen r t) (cons (cons off r) saves) (cons (car xs) acc))))
     ((null saves) nil)
@@ -1407,8 +1369,7 @@
     acc
     (let* ((ins (car rev-ent)) (op (car ins)))
       (cond
-        ((and (fx= op 1) (has dup-m (nth 1 ins)))
-         (xa-be-x64-fcs-drop-dup-entry (cdr rev-ent) dup-m acc))
+        ((and (fx= op 1) (has dup-m (nth 1 ins))) (xa-be-x64-fcs-drop-dup-entry (cdr rev-ent) dup-m acc))
         ((fx= op 1)
          (xa-be-x64-fcs-drop-dup-entry (cdr rev-ent) dup-m
            (cons (list 1 (nth 1 ins) (xa-be-x64-fcs-subst-reg (nth 2 ins) dup-m)) acc)))
@@ -1455,16 +1416,13 @@
         (t (xa-be-x64-pp-tight-loop-p lbl (cdr xs) (fx- fuel 1)))))))
 
 ;; Bit contribution of a GPR read of `r` for CRF `cs -> r11` analysis: bit 0 = reads `cs`, bit 3 = reads `r11`.
-(def- xa-be-x64-crf-rd (r cs)
-  (cond ((fx= r cs) 1) ((fx= r 11) 8) (t 0)))
+(def- xa-be-x64-crf-rd (r cs) (cond ((fx= r cs) 1) ((fx= r 11) 8) (t 0)))
 
 ;; Bit contribution of an unconditional 64-bit write of `r` (write + kill): bits 1..2 for `cs`, bits 4..5 for `r11`.
-(def- xa-be-x64-crf-wk (r cs)
-  (cond ((fx= r cs) 6) ((fx= r 11) 48) (t 0)))
+(def- xa-be-x64-crf-wk (r cs) (cond ((fx= r cs) 6) ((fx= r 11) 48) (t 0)))
 
 ;; Bit contribution of a partial or conditional write of `r` (write, no kill): bit 1 for `cs`, bit 4 for `r11`.
-(def- xa-be-x64-crf-wr (r cs)
-  (cond ((fx= r cs) 2) ((fx= r 11) 16) (t 0)))
+(def- xa-be-x64-crf-wr (r cs) (cond ((fx= r cs) 2) ((fx= r 11) 16) (t 0)))
 
 ;; Classify `ins` with respect to `(cs, r11)` for CRF demotion: bits 0..2 = read/write/kill `cs`,
 ;; bits 3..5 = read/write/kill `r11`, bit 6 = returning call, or `-1` on any unmodeled or disallowed op.
@@ -1526,9 +1484,7 @@
     (let ((ins (vec-ref v i)))
       (if (fx= (car ins) 0)
         (let ((lbl (nth 1 ins)))
-          (if (has lbl-m lbl)
-            nil
-            (xa-be-x64-crf-lbl-idx v (fx+ i 1) n (put lbl-m lbl i))))
+          (if (has lbl-m lbl) nil (xa-be-x64-crf-lbl-idx v (fx+ i 1) n (put lbl-m lbl i))))
         (xa-be-x64-crf-lbl-idx v (fx+ i 1) n lbl-m)))))
 
 ;; Populate per-instruction `(cs, r11)` rw masks in `rw`; returns nil on any unmodeled op or same-ins `cs`+`r11` touch.
@@ -1677,8 +1633,7 @@
 (def xa-be-x64-crf-demote-loop (ir kept lt-m acc-kept)
   (if (null kept)
     (cons ir (reverse acc-kept))
-    (let* ((sv (car kept))
-           (dem (xa-be-x64-crf-demote-one ir (cdr sv) (car sv) lt-m nil)))
+    (let* ((sv (car kept)) (dem (xa-be-x64-crf-demote-one ir (cdr sv) (car sv) lt-m nil)))
       (if (null dem)
         (xa-be-x64-crf-demote-loop ir (cdr kept) lt-m (cons sv acc-kept))
         (xa-be-x64-crf-demote-loop dem (cdr kept) lt-m acc-kept)))))
@@ -1735,8 +1690,7 @@
       (xa-be-x64-pp-const-ret-p r tail 12 single-ret-p))))
 
 ;; True when GPR `r` is a caller-saved scratch register never used as a SysV argument (only rax=0, r10=10, r11=11).
-(def- xa-be-x64-pp-non-arg-p (r)
-  (or (fx= r 0) (fx= r 10) (fx= r 11)))
+(def- xa-be-x64-pp-non-arg-p (r) (or (fx= r 0) (fx= r 10) (fx= r 11)))
 
 ;; Walk up to `fuel` instructions at a target checking that `r` is never read before `ret` or an overwrite of `r`.
 (def xa-be-x64-pp-const-ret-p (r xs (fuel i64) single-ret-p)
@@ -1761,8 +1715,7 @@
         (t nil)))))
 
 ;; True when the first non-label instruction at label `lbl` in `lt-m` immediately overwrites GPR `a` without reading it.
-(def xa-be-x64-pp-lbl-overwrites-p (a lbl lt-m)
-  (xa-be-x64-pp-first-ow-p a (get lt-m lbl) 4))
+(def xa-be-x64-pp-lbl-overwrites-p (a lbl lt-m) (xa-be-x64-pp-first-ow-p a (get lt-m lbl) 4))
 
 ;; Walk up to `fuel` leading labels/NOPs checking if the first real instruction overwrites `a` without reading `a`.
 ;; Single-base `[base+disp]` ops (`2, 14, 135`) check `base=(nth 2)`; indexed ops (`40, 42, 44, 120, 148, 187`) check both `base` and `idx`.
@@ -1855,8 +1808,7 @@
 (def- xa-be-x64-find-fp-pool-lbl (xs lo hi pfx lim)
   (if (or (null xs) (fx<= lim 0))
     nil
-    (let ((d0 (car xs))
-          (r1 (cdr xs)))
+    (let ((d0 (car xs)) (r1 (cdr xs)))
       (if (and (pairp d0) (eq (car d0) 46) (equal (cadr d0) hi)
                (pairp r1) (pairp (car r1)) (eq (car (car r1)) 46) (equal (cadr (car r1)) lo))
         (let ((r2 (cdr r1)))
@@ -1926,8 +1878,7 @@
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
       (cond
         ((or (fx= op 60) (fx= op 46)) nil)
-        ((fx= op 0)
-         (xa-be-x64-dcl-scan r1 cold-first (put seen-m (cadr ins) t) bad-m cjmp-m cand-m))
+        ((fx= op 0) (xa-be-x64-dcl-scan r1 cold-first (put seen-m (cadr ins) t) bad-m cjmp-m cand-m))
         ((fx= op 7)
          (let ((tgt (cadr ins)))
            (if (and (xa-be-x64-peep-local-lbl-p tgt) (has seen-m tgt))
@@ -1962,8 +1913,7 @@
 (def- xa-be-x64-dcl-keep (ks bad-m cjmp-m cand-m keep-m)
   (if (null ks)
     keep-m
-    (let* ((lbl (car ks))
-           (cnt (if (has cjmp-m lbl) (get cjmp-m lbl) 0)))
+    (let* ((lbl (car ks)) (cnt (if (has cjmp-m lbl) (get cjmp-m lbl) 0)))
       (if (and (not (has bad-m lbl)) (fx>= cnt 1) (fx<= cnt 2))
         (xa-be-x64-dcl-keep (cdr ks) bad-m cjmp-m cand-m
           (put keep-m lbl (cons (get cand-m lbl) (cat ".Ldcl_" (str lbl)))))
@@ -1979,18 +1929,14 @@
         ((and (fx= op 0) (has keep-m (cadr ins)) (pairp r1)
               (equal (car r1) (car (get keep-m (cadr ins)))))
          (let ((ent (get keep-m (cadr ins))))
-           (xa-be-x64-dcl-rw (cdr r1) keep-m
-             (cons (list 0 (cdr ent)) (cons (car ent) acc)))))
+           (xa-be-x64-dcl-rw (cdr r1) keep-m (cons (list 0 (cdr ent)) (cons (car ent) acc)))))
         ((and (fx= op 7) (has keep-m (cadr ins)))
          (let ((ent (get keep-m (cadr ins))))
-           (xa-be-x64-dcl-rw r1 keep-m
-             (cons (list 7 (cdr ent)) (cons (car ent) acc)))))
-        ((and (or (fx= op 5) (fx= op 6)) (has keep-m (nth 2 ins))
-              (pairp r1) (fx= (car (car r1)) 7))
+           (xa-be-x64-dcl-rw r1 keep-m (cons (list 7 (cdr ent)) (cons (car ent) acc)))))
+        ((and (or (fx= op 5) (fx= op 6)) (has keep-m (nth 2 ins)) (pairp r1) (fx= (car (car r1)) 7))
          (let* ((ent (get keep-m (nth 2 ins)))
                 (inv (list 5 (xa-be-x64-invert-cc (nth 1 ins)) (cadr (car r1)))))
-           (xa-be-x64-dcl-rw (cdr r1) keep-m
-             (cons (list 7 (cdr ent)) (cons (car ent) (cons inv acc))))))
+           (xa-be-x64-dcl-rw (cdr r1) keep-m (cons (list 7 (cdr ent)) (cons (car ent) (cons inv acc))))))
         ((fx= op 6) (xa-be-x64-dcl-rw r1 keep-m (cons (list 5 (nth 1 ins) (nth 2 ins)) acc)))
         ((fx= op 8) (xa-be-x64-dcl-rw r1 keep-m (cons (list 7 (cadr ins)) acc)))
         (t (xa-be-x64-dcl-rw r1 keep-m (cons ins acc)))))))
@@ -2027,8 +1973,7 @@
                     (vec-ref sc 2) (map))))
           (if (fx= (map-len km) 0)
             (cons ir-list ref-m)
-            (cons (xa-be-x64-dcl-rw ir-list km nil)
-                  (xa-be-x64-dcl-refs (map-keys km) km ref-m))))))))
+            (cons (xa-be-x64-dcl-rw ir-list km nil) (xa-be-x64-dcl-refs (map-keys km) km ref-m))))))))
 
 ;; Return `(gc-lo . init-bad-m)` from the function prologue (`push rbp; mov rbp, rsp; push N`), seeding `init-bad-m`
 ;; with NHR `r12`/`r13` save slots for `0x5A5A5A__` headers, or nil (fail-closed) when no canonical prologue is found.
@@ -2039,17 +1984,14 @@
           (pairp (cdr (cdr xs))) (fx= (car (nth 2 xs)) 20) (numberp (cadr (nth 2 xs))))
      (let ((n (cadr (nth 2 xs))))
        (cond
-         ((and (fx>= n 1515870720) (fx<= n 1515870975))
-          (cons -8 (xa-be-x64-dss-nhr-mark n (map))))
-         ((and (fx>= n 0) (fx<= n 100000))
-          (cons (fx- -8 (fx* 8 n)) (map)))
+         ((and (fx>= n 1515870720) (fx<= n 1515870975)) (cons -8 (xa-be-x64-dss-nhr-mark n (map))))
+         ((and (fx>= n 0) (fx<= n 100000)) (cons (fx- -8 (fx* 8 n)) (map)))
          (t nil))))
     (t (xa-be-x64-lv-pro-gc-lo (cdr xs) (fx- lim 1)))))
 
 ;; Mark every 8-byte aligned offset overlapping `[off, off + w - 1]` in `bad-m`.
 (def- xa-be-x64-lv-mark-bad-span (off w bad-m)
-  (let* ((lo (fxand off -8))
-         (hi (fxand (fx+ off (fx- w 1)) -8)))
+  (let* ((lo (fxand off -8)) (hi (fxand (fx+ off (fx- w 1)) -8)))
     (xa-be-x64-lv-mark-bad-loop lo hi bad-m)))
 
 ;; Tail-recursive range-fill helper for `xa-be-x64-lv-mark-bad-span`.
@@ -2063,9 +2005,7 @@
 (def- xa-be-x64-lv-ls-scan (xs gc-lo safe-min (defd-m !map) (read-m !map) bad-m)
   (if (null xs)
     (xa-be-x64-lv-ls-filter (map-keys read-m) bad-m (map))
-    (let* ((ins (car xs))
-           (op (car ins))
-           (r1 (cdr xs)))
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
       (case op
         ((0 5 6 7 8 9 21 59 60) (xa-be-x64-lv-ls-scan r1 gc-lo safe-min (map) read-m bad-m))
         ((18 19 20 51 52 54 55 75 186 191 243 244 267) (xa-be-x64-lv-ls-scan r1 gc-lo safe-min defd-m read-m bad-m))
@@ -2402,8 +2342,7 @@
 (def- xa-be-x64-lv-shl-mid-ok-p (x r1-bit)
   (let ((op (car x)))
     (and (case op ((1 2 4 11 12 14 15 16 23 24 25 26 27 31 32 33 34 35 36 37 38 40 42 44 56 120 135 143 145 148 163 187 189 245 246 247 261) t) (else nil))
-         (let ((rw (xa-be-x64-lv-emg-rw-mask x 1)))
-           (and (fx>= rw 0) (fx= (fxand rw r1-bit) 0))))))
+         (let ((rw (xa-be-x64-lv-emg-rw-mask x 1))) (and (fx>= rw 0) (fx= (fxand rw r1-bit) 0))))))
 
 ;; Scan up to `steps` non-flag-reading ops past `(34 r1 k)` for `(34 r2 k); (25/26/27 d s)` combining `r1` and `r2`.
 (def- xa-be-x64-lv-shl-dist-scan (r1 k r1-bit xs ls steps mid-rev)
@@ -2467,9 +2406,7 @@
                              (list op1 (nth 1 o1) (nth 2 o1) s))))
                         (t nil)))
                     nil)))
-      (if (and (not (null st-rw))
-               (fx= (fxand l1 (fxshl 1 r)) 0)
-               (fx= (fxand l1 (fxshl 1 s)) 0))
+      (if (and (not (null st-rw)) (fx= (fxand l1 (fxshl 1 r)) 0) (fx= (fxand l1 (fxshl 1 s)) 0))
         (let* ((no0 (cons o0-op (cons s (cdr (cdr o0)))))
                (res (xa-be-x64-lv-prepend-rewritten (list st-rw no0) l1 (cdr (cdr out)) (cdr (cdr out-lives))
                       lbl-to-bid live-in-m call-arity-m ret-mask)))
@@ -2483,8 +2420,7 @@
       ;; `(140 cc r); (141 r); (31 r 1)` with flags dead -> drop `(31 r 1)`.
       ((and (pairp (cdr out))
             (let ((o1 (nth 1 out)) (l1 (nth 1 out-lives)))
-              (and (fx= (car o1) 31) (fx= (nth 1 o1) r) (equal (nth 2 o1) 1)
-                   (fx= (fxand l1 65536) 0))))
+              (and (fx= (car o1) 31) (fx= (nth 1 o1) r) (equal (nth 2 o1) 1) (fx= (fxand l1 65536) 0))))
        (let* ((l1 (nth 1 out-lives))
               (lzx (xa-be-x64-lv-step o0 l1 lbl-to-bid live-in-m call-arity-m ret-mask))
               (nlive (fxor (fxand l1 (fxxor 131071 (fxshl 1 r))) 65536)))

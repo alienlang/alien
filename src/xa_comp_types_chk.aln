@@ -7,19 +7,15 @@
   (cond
     ((null expr) (xa-gtyp-cont "nil" env kstk state dyn))
     ((f64p expr) (xa-gtyp-cont "f64" env kstk state dyn))
-    ((numberp expr)
-     (xa-gtyp-cont (xa-gtyp-int-lit-type expr) env kstk state dyn))
+    ((numberp expr) (xa-gtyp-cont (xa-gtyp-int-lit-type expr) env kstk state dyn))
     ((stringp expr) (xa-gtyp-cont "str" env kstk state dyn))
     ((symbolp expr)
-     (let ((sr (xa-gtyp-eval-sym expr env state dyn)))
-       (xa-gtyp-cont (car sr) env kstk state (cdr sr))))
+     (let ((sr (xa-gtyp-eval-sym expr env state dyn))) (xa-gtyp-cont (car sr) env kstk state (cdr sr))))
     ((null (pairp expr)) (xa-gtyp-cont nil env kstk state dyn))
     (t
-     (let* ((hd (car expr))
-            (args (cdr expr)))
+     (let* ((hd (car expr)) (args (cdr expr)))
        (cond
-         ((null (symbolp hd))
-          (xa-gtyp-eval hd env (cons (vec 0 "" expr nil args env) kstk) state dyn))
+         ((null (symbolp hd)) (xa-gtyp-eval hd env (cons (vec 0 "" expr nil args env) kstk) state dyn))
          ((equal (str hd) "__xa_otel_end")
           (let ((seq (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil)))
             (cond
@@ -34,13 +30,11 @@
             ((progn with-arena)
                (cond
                  ((null args) (xa-gtyp-cont nil env kstk state dyn))
-                 ((null (cdr args))
-                  (xa-gtyp-eval (car args) env kstk state dyn))
+                 ((null (cdr args)) (xa-gtyp-eval (car args) env kstk state dyn))
                  (t
                   (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) t nil) kstk) state dyn))))
             ((let let*)
-             (let* ((bnds (car args))
-                    (body (cdr args)))
+             (let* ((bnds (car args)) (body (cdr args)))
                (if (null body)
                  (xa-gtyp-cont nil env kstk state dyn)
                  (let ((bprog (xa-mac-mk-progn body)))
@@ -93,8 +87,7 @@
             (and
              (cond
                ((null args) (xa-gtyp-cont "bool" env kstk state dyn))
-               ((null (cdr args))
-                (xa-gtyp-eval (car args) env (cons (vec 9 env nil) kstk) state dyn))
+               ((null (cdr args)) (xa-gtyp-eval (car args) env (cons (vec 9 env nil) kstk) state dyn))
                (t
                 (let* ((_lchk (if (and (pairp (car args)) (symbolp (car (car args)))
                                        (equal (str (car (car args))) "__xa_plain_vec_p"))
@@ -107,19 +100,16 @@
                (xa-gtyp-cont "nil" env kstk state dyn)
                (let ((items (xa-gtyp-short-circuit-items args nil env state dyn nil)))
                  (xa-gtyp-eval (car args) env (cons (vec 1 "__err__" (cdr items) 'or) kstk) state dyn))))
-            ((catch-return return-val)
-             (xa-gtyp-eval-escape (str hd) args env kstk state dyn))
+            ((catch-return return-val) (xa-gtyp-eval-escape (str hd) args env kstk state dyn))
             (else (xa-gtyp-eval-else-arm hd args expr env kstk state dyn)))))))))
 
 ;; `xa-gtyp-eval` symbol case helper: resolves a variable reference against the lexical env (instantiating a bound
 ;; generic type), returns `bool` for `t`, and otherwise looks up a function reference.
 (def- xa-gtyp-eval-sym (expr env state dyn)
-  (let* ((nm (str expr))
-         (bh (xa-avl-get nm (car env))))
+  (let* ((nm (str expr)) (bh (xa-avl-get nm (car env))))
     (cond
       ((not (null bh))
-       (let ((typ (cdr bh)))
-         (if (null typ) (cons nil dyn) (xa-gtyp-env-lookup-inst typ dyn))))
+       (let ((typ (cdr bh))) (if (null typ) (cons nil dyn) (xa-gtyp-env-lookup-inst typ dyn))))
       ((eq expr t) (cons "bool" dyn))
       (t (let ((_n (xa-nt-chk-pred-value nm (vec-ref state 3)))) (xa-gtyp-fn-ref-type nm state dyn))))))
 
@@ -190,8 +180,7 @@
       ((and (pairp args) (null (vec-ref state 8)) (fx>= (len hn) 5)
             (let ((c0 (at hn 0))) (or (fx= c0 109) (fx= c0 112) (fx= c0 95)))
             (xa-str-in hn "map-fold" "__xa_b_map-fold" "pfold" "__xa_b_pfold"))
-       (let* ((pr (xa-gtyp-fold-memo-prep hn args expr env state dyn))
-              (mr (car pr)) (dyn1 (cdr pr)))
+       (let* ((pr (xa-gtyp-fold-memo-prep hn args expr env state dyn)) (mr (car pr)) (dyn1 (cdr pr)))
          (if (and (pairp mr) (eq (car mr) 'hit))
            (xa-gtyp-cont (cdr mr) env kstk state dyn1)
            (xa-gtyp-eval-fold-atoms hn args env
@@ -210,24 +199,17 @@
 ;; continuation stack; the first non-atom argument becomes the next eval target (tail-call `xa-gtyp-eval`), else the
 ;; fully folded call fires (tail-call `xa-gtyp-apply-call`) so the explicit-stack CEK evaluator stays O(1) native stack.
 (def- xa-gtyp-eval-fold-atoms (hn args env kstk state dyn)
-  (let* ((lex (car env))
-         (a0 (car args))
-         (r1 (cdr args))
-         (v0 (xa-gtyp-try-atom-val a0 lex)))
+  (let* ((lex (car env)) (a0 (car args)) (r1 (cdr args)) (v0 (xa-gtyp-try-atom-val a0 lex)))
     (cond
       ((null v0) (xa-gtyp-eval a0 env (cons (vec 0 hn args nil r1 env) kstk) state dyn))
       ((null r1) (xa-gtyp-apply-call hn args (list (cdr v0)) env kstk state dyn))
       (t
-       (let* ((a1 (car r1))
-              (r2 (cdr r1))
-              (v1 (xa-gtyp-try-atom-val a1 lex)))
+       (let* ((a1 (car r1)) (r2 (cdr r1)) (v1 (xa-gtyp-try-atom-val a1 lex)))
          (cond
            ((null v1) (xa-gtyp-eval a1 env (cons (vec 0 hn args (list (cdr v0)) r2 env) kstk) state dyn))
            ((null r2) (xa-gtyp-apply-call hn args (list (cdr v0) (cdr v1)) env kstk state dyn))
            (t
-            (let* ((a2 (car r2))
-                   (r3 (cdr r2))
-                   (v2 (xa-gtyp-try-atom-val a2 lex)))
+            (let* ((a2 (car r2)) (r3 (cdr r2)) (v2 (xa-gtyp-try-atom-val a2 lex)))
               (cond
                 ((null v2) (xa-gtyp-eval a2 env (cons (vec 0 hn args (list (cdr v1) (cdr v0)) r3 env) kstk) state dyn))
                 ((null r3) (xa-gtyp-apply-call hn args (list (cdr v0) (cdr v1) (cdr v2)) env kstk state dyn))
@@ -243,9 +225,7 @@
 ;; kind-12 frame `(vec 12 type env hn)` takes a value that escapes into `any` (an `xa-try` thunk, the value a
 ;; `catch-return` or `return-val` hands over), checks it as an `any` argument of `hn` and continues with `type`.
 (def xa-gtyp-cont-at (val env kstk (state vec) dyn)
-  (if (null kstk)
-    (cons val dyn)
-    (xa-gtyp-cont-at-fr val env (car kstk) (cdr kstk) state dyn)))
+  (if (null kstk) (cons val dyn) (xa-gtyp-cont-at-fr val env (car kstk) (cdr kstk) state dyn)))
 
 ;; Typed-frame worker of `xa-gtyp-cont-at` dispatching on continuation vector frame `fr`.
 (def- xa-gtyp-cont-at-fr (val env (fr vec) rem (state vec) dyn)
@@ -268,9 +248,7 @@
         (2 (xa-gtyp-cont-at-2 val fr rem state dyn))
         (3 (xa-gtyp-cont-at-3 val fr rem state dyn))
         (4
-         (let* ((todo (vec-ref fr 1))
-                (keep (vec-ref fr 2))
-                (after (vec-ref fr 3)))
+         (let* ((todo (vec-ref fr 1)) (keep (vec-ref fr 2)) (after (vec-ref fr 3)))
            (if (null todo)
              (if (not (null after))
                (xa-gtyp-cont val env (cons after rem) state dyn)
@@ -292,9 +270,7 @@
                 (eenv (if no (xa-gtyp-if-else-env c0 (cdr no) state dyn) nil)))
            (cond
              ((null yes)
-              (if no
-                (xa-gtyp-eval e2 eenv rem state dyn)
-                (xa-gtyp-cont "__err__" env rem state dyn)))
+              (if no (xa-gtyp-eval e2 eenv rem state dyn) (xa-gtyp-cont "__err__" env rem state dyn)))
              ((null no) (xa-gtyp-eval e1 tenv rem state dyn))
              (t (xa-gtyp-eval e1 tenv (cons (vec 1 "__err__" (list (cons e2 eenv)) (if snil 'if2 t)) rem) state dyn)))))
         (6
@@ -336,8 +312,7 @@
                              (cat (xa-gtyp-fmt-eval vexp (car dyn) nil)
                                (cat ", got " (xa-gtyp-fmt-eval val (car dyn) nil))))))))))))))
         (11 (xa-gtyp-cont-at-11 val fr rem state dyn))
-        (12
-         (xa-gtyp-cont-at-12 val fr rem state dyn))
+        (12 (xa-gtyp-cont-at-12 val fr rem state dyn))
         (13
          (let ((ndone (cons (xa-gtyp-primary-type val (car dyn)) (vec-ref fr 1)))
                (todo (vec-ref fr 2))
@@ -357,16 +332,13 @@
              (xa-gtyp-eval (xa-mac-mk-progn body) nenv rem state dyn1))))
         (15
          (xa-gtyp-cont (list "g" "future" (list (xa-gtyp-primary-type val (car dyn)))) (vec-ref fr 1) rem state dyn))
-        (16
-         (xa-gtyp-cont val (vec-ref fr 4) rem state (xa-gtyp-fold-memo-store val fr dyn)))
+        (16 (xa-gtyp-cont val (vec-ref fr 4) rem state (xa-gtyp-fold-memo-store val fr dyn)))
         (else
-         (let ((dval (xa-gtyp-deref-raw val (car dyn)))
-               (multi (vec-ref fr 2)))
+         (let ((dval (xa-gtyp-deref-raw val (car dyn))) (multi (vec-ref fr 2)))
            (cond
              ((or (equal dval "bool") (equal dval "nil"))
               (xa-gtyp-cont "bool" (vec-ref fr 1) rem state dyn))
-             ((and multi (xa-gtyp-ea-p dval))
-              (xa-gtyp-cont (list "ea") (vec-ref fr 1) rem state dyn))
+             ((and multi (xa-gtyp-ea-p dval)) (xa-gtyp-cont (list "ea") (vec-ref fr 1) rem state dyn))
              ((and multi (xa-gtyp-ja-p dval))
               (xa-gtyp-cont (xa-gtyp-mk-ja (list dval "nil")) (vec-ref fr 1) rem state dyn))
              ((and multi (not (null dval)) (not (equal dval "__err__")))
@@ -388,9 +360,7 @@
                  ((xa-gtyp-tag-p dv "?") (nth 1 dv))
                  (t val)))
              val))
-         (strict-p (or (vec-ref state 10)
-                     (eq keep 'if2)
-                     (and (eq keep 'or) (null todo))))
+         (strict-p (or (vec-ref state 10) (eq keep 'if2) (and (eq keep 'or) (null todo))))
          (jr (xa-gtyp-join2-strict (vec-ref fr 1) jval dyn strict-p))
          (nacc (car jr))
          (dyn1 (cdr jr)))
@@ -405,8 +375,7 @@
 (def- xa-gtyp-alias-copy-p (rhs0 pval env)
   (and (symbolp rhs0) (not (null rhs0))
        (not (xa-gtyp-tag-p pval "fn")) (not (xa-gtyp-tag-p pval "uv"))
-       (let ((oh (xa-avl-get (str rhs0) (car env))))
-         (and (not (null oh)) (eq (cdr oh) pval)))))
+       (let ((oh (xa-avl-get (str rhs0) (car env)))) (and (not (null oh)) (eq (cdr oh) pval)))))
 
 ;; `cont-at` kind-2 frame (`let` binding): computes the binding's type from the just-evaluated rhs, extends `cenv`
 ;; via `xa-gtyp-env-put-alias`, and either evaluates the body or steps to the next binding under `oenv`.
@@ -425,9 +394,7 @@
                  (xa-gtyp-env-put-alias vn btyp rhs0 oenv mset cenv))))
     (if (null btodo)
       (xa-gtyp-eval bprog nenv rem state dyn)
-      (let* ((bn (car btodo))
-             (nvn (str (xa-mac-bnd-var bn)))
-             (nrhs (nth 1 bn)))
+      (let* ((bn (car btodo)) (nvn (str (xa-mac-bnd-var bn))) (nrhs (nth 1 bn)))
         (xa-gtyp-eval nrhs oenv (cons (vec 2 nvn (cdr btodo) bprog oenv nenv (cdr dyn) nrhs) rem) state dyn)))))
 
 ;; `cont-at` kind-3 frame (`let*` binding): like kind 2 but each next rhs is evaluated under the extended `nenv`.
@@ -445,9 +412,7 @@
                  (xa-gtyp-env-put-alias vn btyp rhs0 cenv mset cenv))))
     (if (null btodo)
       (xa-gtyp-eval bprog nenv rem state dyn)
-      (let* ((bn (car btodo))
-             (nvn (str (xa-mac-bnd-var bn)))
-             (nrhs (nth 1 bn)))
+      (let* ((bn (car btodo)) (nvn (str (xa-mac-bnd-var bn))) (nrhs (nth 1 bn)))
         (xa-gtyp-eval nrhs nenv (cons (vec 3 nvn (cdr btodo) bprog nenv (cdr dyn) nrhs) rem) state dyn)))))
 
 ;; `cont-at` kind-7 frame (`cond` arm continuation): joins the just-finished test's result into `tacc` (preserving
@@ -474,8 +439,7 @@
            (cond
              (isdef "bool")
              ((xa-gtyp-ja-p dt) (xa-gtyp-ja-strip-nil dt))
-             ((and (xa-gtyp-tag-p dt "?") (pairp (cdr dt)))
-              (xa-gtyp-deref-raw (nth 1 dt) (car dyn)))
+             ((and (xa-gtyp-tag-p dt "?") (pairp (cdr dt))) (xa-gtyp-deref-raw (nth 1 dt) (car dyn)))
              (t dt)))
          (jr
            (if (or (null tonly) (and (not isdef) (equal vt0 "nil")))
@@ -492,9 +456,7 @@
 ;; `cont-at` kind-11 frame (typed `let` binder): checks the rhs type against the declared type `declt`, trying literal
 ;; fit on mismatch; mismatches raise either a capability (`!e` subtyping) or a type error.
 (def- xa-gtyp-cont-at-11 (val (fr vec) rem (state vec) dyn)
-  (let* ((declt (vec-ref fr 1))
-         (oenv (vec-ref fr 2))
-         (cval (xa-gtyp-primary-type val (car dyn))))
+  (let* ((declt (vec-ref fr 1)) (oenv (vec-ref fr 2)) (cval (xa-gtyp-primary-type val (car dyn))))
     (cond
       ((or (null declt) (xa-gtyp-ea-p declt))
        (xa-gtyp-cont (if (and (xa-gtyp-ea-p declt) (null (xa-gtyp-deref-raw cval (car dyn)))) declt cval) oenv rem state dyn))
@@ -511,8 +473,7 @@
                  (xa-gtyp-resolve-eval cval (car dyn1) nil)
                  (xa-gtyp-resolve-eval declt (car dyn1) nil))
                oenv rem state dyn1))
-           (let ((da (xa-gtyp-deref cval (car dyn)))
-                 (dk (xa-gtyp-deref declt (car dyn))))
+           (let ((da (xa-gtyp-deref cval (car dyn))) (dk (xa-gtyp-deref declt (car dyn))))
              (if (and (xa-gtyp-tag-p da "fn")
                    (xa-gtyp-tag-p dk "fn")
                    (equal (xa-list-len (nth 1 da)) (xa-list-len (nth 1 dk)))
@@ -580,8 +541,7 @@
     ((null exprs) stk)
     ((null (cdr exprs)) (cons (list (car exprs) env exp) stk))
     ((symbolp (car exprs)) (xa-gtyp-chk-push-seq (cdr exprs) env exp stk))
-    (t
-     (xa-gtyp-chk-push-seq (cdr exprs) env exp (cons (list (car exprs) env nil) stk)))))
+    (t (xa-gtyp-chk-push-seq (cdr exprs) env exp (cons (list (car exprs) env nil) stk)))))
 
 ;; Evaluates `let`/`let*` initializers in the generic typechecker and extends `cenv` with inferred/generalized types.
 (def- xa-gtyp-chk-let-bnds (bnds isstar oenv cenv exp state dyn)
@@ -667,28 +627,21 @@
 
 ;; Pushes every expression in `xs` onto the generic typecheck stack with expected type `nil` (`any`).
 (def xa-gtyp-chk-push-any-list (xs env stk)
-  (if (null xs)
-    stk
-    (xa-gtyp-chk-push-any-list (cdr xs) env (cons (list (car xs) env nil) stk))))
+  (if (null xs) stk (xa-gtyp-chk-push-any-list (cdr xs) env (cons (list (car xs) env nil) stk))))
 
 ;; Explicit-stack bidirectional generic typechecker enforcing polymorphic argument, `let*`, `mv-let`, `lambda`,
 ;; `(tuple ...)`, `case`, `cond`, `if`, and return constraints.
 (def xa-gtyp-chk-loop (stk state dyn)
   (if (null stk)
     dyn
-    (let* ((item (car stk))
-           (rem (cdr stk))
-           (expr (car item))
-           (env (nth 1 item))
-           (exp (nth 2 item)))
+    (let* ((item (car stk)) (rem (cdr stk)) (expr (car item)) (env (nth 1 item)) (exp (nth 2 item)))
       (if (null (pairp expr))
         ;; A variable is typed even with nothing expected: one owing a negative effect obligation must not be
         ;; returned as `any` (`xa-gtyp-chk-ret`), as in `(def (launder A) ((x A)) -> any x)` instantiated with one.
         (if (and (null exp) (null (vec-ref state 8)) (null (symbolp expr)))
           (xa-gtyp-chk-loop rem state dyn)
           (xa-gtyp-chk-loop rem state (xa-gtyp-chk-ret expr env exp state dyn)))
-        (let* ((hd (car expr))
-               (args (cdr expr)))
+        (let* ((hd (car expr)) (args (cdr expr)))
           (if (null (symbolp hd))
             (xa-gtyp-chk-loop rem state (xa-gtyp-chk-ret expr env exp state dyn))
             (case hd
@@ -729,8 +682,7 @@
                (if (and (null (xa-sb-has-p "error" (car env))) (null (xa-sb-get "error" (vec-ref state 1))))
                  (xa-gtyp-chk-loop rem state (cdr (xa-gtyp-eval expr env nil state dyn)))
                  (xa-gtyp-chk-loop rem state (xa-gtyp-chk-ret expr env exp state dyn))))
-              ((progn with-arena)
-               (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq args env exp rem) state dyn))
+              ((progn with-arena) (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq args env exp rem) state dyn))
               ((let let*)
                (let ((lr (xa-gtyp-chk-let-bnds (car args) (eq hd 'let*) env env exp state dyn)))
                  (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq (cdr args) (car lr) exp rem) state (cdr lr))))
@@ -821,8 +773,7 @@
           (null (xa-sb-get "vec" (vec-ref state 1)))
           (let ((dexp (xa-gtyp-unwrap-opt exp (car dyn))))
             (and (xa-gtyp-tag-p dexp "g") (equal (nth 1 dexp) "tuple"))))
-     (let* ((dexp (xa-gtyp-unwrap-opt exp (car dyn)))
-            (es (nth 2 dexp)))
+     (let* ((dexp (xa-gtyp-unwrap-opt exp (car dyn))) (es (nth 2 dexp)))
        (if (equal (xa-list-len args) (xa-list-len es))
          (cons (xa-gtyp-chk-push-tuple-elems args es env rem) dyn)
          (error
@@ -841,19 +792,15 @@
          (no (if (pairp args) (xa-gtyp-f64-test-env (car args) nil env state (car dyn1)) (cons t env)))
          (tenv
            (cond
-             ((and yes (pairp args))
-              (xa-gtyp-if-then-env (car args) (cdr yes) state dyn1))
+             ((and yes (pairp args)) (xa-gtyp-if-then-env (car args) (cdr yes) state dyn1))
              (yes (cdr yes))
              (t env)))
          (eenv
            (cond
-             ((and no (pairp args))
-              (xa-gtyp-if-else-env (car args) (cdr no) state dyn1))
+             ((and no (pairp args)) (xa-gtyp-if-else-env (car args) (cdr no) state dyn1))
              (no (cdr no))
              (t env)))
-         (s1 (if no
-               (cons (list (if (pairp (cdr (cdr args))) (nth 2 args) nil) eenv exp) rem)
-               rem))
+         (s1 (if no (cons (list (if (pairp (cdr (cdr args))) (nth 2 args) nil) eenv exp) rem) rem))
          (s2 (if (and yes (pairp (cdr args))) (cons (list (nth 1 args) tenv exp) s1) s1)))
     (cons s2 dyn1)))
 
@@ -883,9 +830,7 @@
       (cons rem (xa-gtyp-chk-ret expr env exp state dyn)))))
 
 ;; Tests whether the expectation is a function type for bidirectional checking of short-circuit operands.
-(def- xa-gtyp-fn-exp-p (exp dyn)
-  (let ((d (xa-gtyp-deref exp (car dyn))))
-    (xa-gtyp-tag-p d "fn")))
+(def- xa-gtyp-fn-exp-p (exp dyn) (let ((d (xa-gtyp-deref exp (car dyn)))) (xa-gtyp-tag-p d "fn")))
 
 ;; Pushes `or` operands onto the check stack when expecting a function type `exp`: non-last operands may
 ;; produce `nil` (checked against `(? exp)`), while the final operand must satisfy `exp` directly.
@@ -898,24 +843,17 @@
 
 ;; Sentinel `grtbl` entry for a function whose inferred return type a later round contradicted: it reads as `any`
 ;; everywhere and is sticky, so polymorphic recursion can neither keep the stale round-1 type nor oscillate back to it.
-(def xa-gtyp-widened-p (gr)
-  (equal gr "__any__"))
+(def xa-gtyp-widened-p (gr) (equal gr "__any__"))
 
 ;; Explicit-stack structural equality of two inferred types up to a consistent bijective renaming of `"uv"` variables
 ;; (fresh ids differ between inference rounds), used to detect the fixed point of `xa-gtyp-infer-fix`.
 (def- xa-gtyp-alpha-eq-loop (stk m1 m2)
   (if (null stk)
     t
-    (let* ((pr (car stk))
-           (a (car pr))
-           (b (cdr pr))
-           (rem (cdr stk)))
+    (let* ((pr (car stk)) (a (car pr)) (b (cdr pr)) (rem (cdr stk)))
       (cond
         ((and (pairp a) (pairp b) (equal (car a) "uv") (equal (car b) "uv") (pairp (cdr a)) (pairp (cdr b)))
-         (let* ((ka (str (nth 1 a)))
-                (kb (str (nth 1 b)))
-                (ha (xa-avl-get ka m1))
-                (hb (xa-avl-get kb m2)))
+         (let* ((ka (str (nth 1 a))) (kb (str (nth 1 b))) (ha (xa-avl-get ka m1)) (hb (xa-avl-get kb m2)))
            (cond
              ((and (null ha) (null hb))
               (xa-gtyp-alpha-eq-loop rem (xa-avl-put ka kb m1) (xa-avl-put kb ka m2)))
@@ -1059,8 +997,7 @@
 (def- xa-gtyp-infer-round (names funs ft2 st0 has-gen msets selfs grtbl wlim w chg full deps clk itm ctm fset snap-ok snaps)
   (if (null names)
     (list grtbl w chg clk itm ctm snaps)
-    (let* ((fn (car names))
-           (old (xa-sb-get-val fn grtbl)))
+    (let* ((fn (car names)) (old (xa-sb-get-val fn grtbl)))
       (if (or (xa-gtyp-widened-p old) (and (null full) (null (xa-gtyp-stale-p (get deps fn) ctm (get itm fn)))))
         (xa-gtyp-infer-round (cdr names) funs ft2 st0 has-gen msets selfs grtbl wlim w chg full deps clk itm ctm fset snap-ok snaps)
         (let* ((frec (get funs fn))
@@ -1164,8 +1101,7 @@
     (let* ((fn (car names))
            (body (nth 3 (get funs fn)))
            (rawret (if (null gidx) nil (cdr (get gidx fn)))))
-      (xa-gtyp-infer-names-idx (cdr names) funs gidx
-        (if (and body (null rawret)) (cons fn acc) acc)))))
+      (xa-gtyp-infer-names-idx (cdr names) funs gidx (if (and body (null rawret)) (cons fn acc) acc)))))
 
 ;; Builds a lowercased name map for `d-ext`, returning `nil` if any name collides with `nset` or internally.
 (def- xa-gtyp-build-dext-nset (xs nset (acc !map))
@@ -1180,9 +1116,7 @@
 (def- xa-gtyp-seed-dext-syms (xs (nsym !map)) -> !map
   (if (null xs)
     nsym
-    (let* ((fn (car xs))
-           (low (string-downcase (str fn)))
-           ((a1 !map) (put nsym (sym fn) 'dext)))
+    (let* ((fn (car xs)) (low (string-downcase (str fn))) ((a1 !map) (put nsym (sym fn) 'dext)))
       (xa-gtyp-seed-dext-syms (cdr xs) (if (equal low fn) a1 (put a1 (sym low) 'dext))))))
 
 ;; Finalizes one function in `xa-gtyp-cg-walk` and advances to the next function via `xa-gtyp-cg-next`.
@@ -1197,8 +1131,7 @@
 (def- xa-gtyp-cg-next (ns nset funs (fid i64) dext-nset (nsym !map) (seen !map) (deps !map) (selfs !map) (dment !map))
   (if (null ns)
     (vec deps selfs dment)
-    (let* ((fn (car ns))
-           (body (nth 3 (get funs fn))))
+    (let* ((fn (car ns)) (body (nth 3 (get funs fn))))
       (if (null body)
         (xa-gtyp-cg-next (cdr ns) nset funs fid dext-nset nsym seen deps selfs dment)
         (let ((low (string-downcase fn)))
@@ -1209,9 +1142,7 @@
 ;; module (eliminating repeated `str`/`xa-str-has-upper-p` scans), flags exact/uppercase self-mentions and optional
 ;; `d-ext` mentions in `flags`, and reuses one epoch-stamped `!map` `seen`.
 (def- xa-gtyp-cg-walk (x stk info (fid i64) acc (flags i64) (nsym !map) (seen !map) (deps !map) (selfs !map) (dment !map))
-  (let* ((has-tail (pairp x))
-         (hd (if has-tail (car x) x))
-         (tl (if has-tail (cdr x) nil)))
+  (let* ((has-tail (pairp x)) (hd (if has-tail (car x) x)) (tl (if has-tail (cdr x) nil)))
     (cond
       ((and has-tail (pairp hd))
        (xa-gtyp-cg-walk hd (if (null tl) stk (cons tl stk)) info fid acc flags nsym seen deps selfs dment))
@@ -1238,15 +1169,13 @@
                    ((null stk) (xa-gtyp-cg-done info fid acc f1 nsym seen deps selfs dment))
                    (t (xa-gtyp-cg-walk (car stk) (cdr stk) info fid acc f1 nsym seen deps selfs dment)))))
               ((not (null r0))
-               (let* ((add (not (equal (get seen r0) fid)))
-                      (a1 (if add (cons r0 acc) acc)))
+               (let* ((add (not (equal (get seen r0) fid))) (a1 (if add (cons r0 acc) acc)))
                  (cond
                    (tl (xa-gtyp-cg-walk tl stk info fid a1 flags nsym (if add (put seen r0 fid) seen) deps selfs dment))
                    ((null stk) (xa-gtyp-cg-done info fid a1 flags nsym (if add (put seen r0 fid) seen) deps selfs dment))
                    (t (xa-gtyp-cg-walk (car stk) (cdr stk) info fid a1 flags nsym (if add (put seen r0 fid) seen) deps selfs dment)))))
               (t
-               (let* ((s (str hd))
-                      (slen (len s)))
+               (let* ((s (str hd)) (slen (len s)))
                  (cond
                    ((xa-str-has-upper-p s 0 slen)
                     (let* ((k (string-downcase s))
@@ -1291,10 +1220,7 @@
 (def- xa-gtyp-topo-loop (todo stk deps (seen !map) active acc)
   (cond
     ((pairp stk)
-     (let* ((fr (car stk))
-            (fn (car fr))
-            (rem (cdr fr))
-            (rest (cdr stk)))
+     (let* ((fr (car stk)) (fn (car fr)) (rem (cdr fr)) (rest (cdr stk)))
        (cond
          ((null rem)
           (xa-gtyp-topo-loop todo rest deps seen active (if (or (null active) (has active fn)) (cons fn acc) acc)))
@@ -1365,10 +1291,7 @@
 (def- xa-gtyp-chk-defuns-idx (names funs ft2 st0 has-gen gidx midx tpidx efidx fnidx msets grtbl wlim w)
   (if (null names)
     w
-    (let* ((fn (car names))
-           (frec (get funs fn))
-           (params (nth 2 frec))
-           (body (nth 3 frec)))
+    (let* ((fn (car names)) (frec (get funs fn)) (params (nth 2 frec)) (body (nth 3 frec)))
       (if (null body)
         (xa-gtyp-chk-defuns-idx (cdr names) funs ft2 st0 has-gen gidx midx tpidx efidx fnidx msets grtbl wlim w)
         (let* ((mono (if (null midx) nil (get midx fn)))
@@ -1414,8 +1337,7 @@
 (def- xa-gtyp-index-all (keys st0 gidx tpidx efidx has-ustd has-sd)
   (if (null keys)
     (list gidx tpidx efidx has-ustd has-sd)
-    (let* ((k (car keys))
-           (n (len k)))
+    (let* ((k (car keys)) (n (len k)))
       (cond
         ((and (fx>= n 6) (string-eq-at k 0 " ?gfn:"))
          (xa-gtyp-index-all (cdr keys) st0 (put gidx (sub k 6 n) (get st0 k)) tpidx efidx has-ustd has-sd))
@@ -1434,10 +1356,7 @@
 (def- xa-gtyp-build-mono (ks gidx tpidx efidx alltp st0 acc)
   (if (null ks)
     acc
-    (let* ((fn (car ks))
-           (ghit (get gidx fn))
-           (rawps (car ghit))
-           (rawret (cdr ghit)))
+    (let* ((fn (car ks)) (ghit (get gidx fn)) (rawps (car ghit)) (rawret (cdr ghit)))
       (cond
         ((or (and tpidx (has tpidx fn)) (and efidx (has efidx fn)))
          (xa-gtyp-build-mono (cdr ks) gidx tpidx efidx alltp st0 acc))
@@ -1454,8 +1373,7 @@
                 (bigret (and hasret (pairp iret) (> (xa-gtyp-size-n (list iret) nil 0 (xa-gtyp-size-lim)) (xa-gtyp-size-lim)))))
            (if bigret
              (xa-gtyp-build-mono (cdr ks) gidx tpidx efidx alltp st0 acc)
-             (let ((hasc (xa-gtyp-list-has-pair-p iptypes))
-                   (allnil (xa-gtyp-all-any-p iptypes)))
+             (let ((hasc (xa-gtyp-list-has-pair-p iptypes)) (allnil (xa-gtyp-all-any-p iptypes)))
                (xa-gtyp-build-mono (cdr ks) gidx tpidx efidx alltp st0
                  (put acc fn (vec (xa-list-len rawps) iptypes hasret iret hasc allnil)))))))))))
 
@@ -1495,10 +1413,7 @@
 
 ;; Verifies every worker chunk in `res-vec` returned non-nil.
 (def- xa-typ-chk-all-ok-p (rv i n)
-  (cond
-    ((fx>= i n) t)
-    ((null (at rv i)) nil)
-    (t (xa-typ-chk-all-ok-p rv (fx+ i 1) n))))
+  (cond ((fx>= i n) t) ((null (at rv i)) nil) (t (xa-typ-chk-all-ok-p rv (fx+ i 1) n))))
 
 ;; Runs gradual typechecking over `names`, parallelizing via `pmap-vec` only for large non-sandbox modules (>=1024 defs).
 (def- xa-typ-chk-defuns-par (names funs ftypes stypes msets sb)
@@ -1515,10 +1430,7 @@
 (def- xa-typ-chk-defuns (names funs ftypes stypes msets)
   (if (null names)
     t
-    (let* ((fn (car names))
-           (frec (xa-sb-get-val fn funs))
-           (params (nth 2 frec))
-           (body (nth 3 frec)))
+    (let* ((fn (car names)) (frec (xa-sb-get-val fn funs)) (params (nth 2 frec)) (body (nth 3 frec)))
       (if (null body)
         (xa-typ-chk-defuns (cdr names) funs ftypes stypes msets)
         (let* ((fhit (xa-sb-get-val fn ftypes))
@@ -1543,9 +1455,7 @@
 
 ;; Fast-path check testing whether both `ftypes` and `stypes` have no type/generic metadata (ignoring HO pre-scan flags).
 (def xa-typ-table-empty-p (tt)
-  (or (null tt)
-    (and (null (car tt))
-      (xa-typ-st-has-only-ho-p (car (cdr tt))))))
+  (or (null tt) (and (null (car tt)) (xa-typ-st-has-only-ho-p (car (cdr tt))))))
 
 ;; Builds a shadow-proof `__xa_b_*` boolean predicate AST validating non-nullable runtime value `vsym` against `pt`
 ;; (matching `defun` guards on 61-bit fixnum `i64`, `pvec` invariants, plain subtag-104 tuples/boxed structs/ADTs,
@@ -1561,14 +1471,8 @@
        (list '__xa_b_>= vsym -1152921504606846976)
        (list '__xa_b_<= vsym 1152921504606846975)))
     ((equal pt "f64") (list '__xa_b_f64p vsym))
-    ((equal pt "int")
-     (list 'and
-       (list '__xa_b_numberp vsym)
-       (list '__xa_b_not (list '__xa_b_f64p vsym))))
-    ((equal pt "num")
-     (list 'or
-       (list '__xa_b_numberp vsym)
-       (list '__xa_b_f64p vsym)))
+    ((equal pt "int") (list 'and (list '__xa_b_numberp vsym) (list '__xa_b_not (list '__xa_b_f64p vsym))))
+    ((equal pt "num") (list 'or (list '__xa_b_numberp vsym) (list '__xa_b_f64p vsym)))
     ((equal pt "str") (list '__xa_b_stringp vsym))
     ((equal pt "sym") (list '__xa_b_symbolp vsym))
     ((xa-sym-lit-p pt) (xa-sym-guard-ast vsym (xa-sym-lit-name pt)))
@@ -1617,8 +1521,7 @@
              (list '__xa_b_null '__xa_pv_r)
              (list 'and (list '__xa_plain_vec_p '__xa_pv_r) (list '__xa_b_fx= (list '__xa_b_vec-len '__xa_pv_r) 32)))))))
     ((xa-typ-is-vecn-p pt)
-     (let ((k (xa-typ-vecn-kind pt))
-           (n (xa-typ-vecn-len pt)))
+     (let ((k (xa-typ-vecn-kind pt)) (n (xa-typ-vecn-len pt)))
        (cond
          ((equal k "vec")
           (xa-vecn-guard-and-len (list '__xa_plain_vec_p vsym) (list '__xa_b_vec-len vsym) n))
@@ -1630,8 +1533,7 @@
           (xa-vecn-guard-and-len (list '__xa_b_f32-vecp vsym) (list '__xa_b_f32-vec-len vsym) n))
          ((equal k "i32-vec")
           (xa-vecn-guard-and-len (list '__xa_b_i32-vecp vsym) (list '__xa_b_i32-vec-len vsym) n))
-         (t
-          (xa-vecn-guard-and-len (list '__xa_b_u8-vecp vsym) (list '__xa_b_u8-vec-len vsym) n)))))
+         (t (xa-vecn-guard-and-len (list '__xa_b_u8-vecp vsym) (list '__xa_b_u8-vec-len vsym) n)))))
     ((xa-typ-is-tup-p pt)
      (let ((n (xa-parse-uint-str (sub pt 4 (len pt)) 0 0)))
        (list 'and (list '__xa_plain_vec_p vsym) (list '__xa_b_fx= (list '__xa_b_vec-len vsym) n))))
@@ -1655,9 +1557,7 @@
                  (list '__xa_b_fx= (list '__xa_b_vec-len vsym) (+ (car srec) 1))
                  (list '__xa_b_eq (list '__xa_b_vec-ref vsym 0) (list 'quote tsym)))))))
          ((and (numberp (car srec)) (equal (car srec) -1) (pairp (cdr srec)))
-          (let* ((drec (cdr srec))
-                 (base (car drec))
-                 (nvars (xa-list-len (nth 1 drec))))
+          (let* ((drec (cdr srec)) (base (car drec)) (nvars (xa-list-len (nth 1 drec))))
             (list 'and
               (list '__xa_plain_vec_p vsym)
               (list '__xa_b_>= (list '__xa_b_vec-len vsym) 1)
@@ -1692,16 +1592,12 @@
 
 ;; Normalizes a raw surface type inside a `lambda` parameter or return annotation for runtime guard emission
 ;; (passing `isstypes = t` for `st0` and treating function type parameters in `tpset` as erased `0`).
-(def- xa-inline-norm-lam-type (rawt st0 tpset)
-  (xa-norm-type-in rawt st0 t tpset t))
+(def- xa-inline-norm-lam-type (rawt st0 tpset) (xa-norm-type-in rawt st0 t tpset t))
 
 ;; Builds a guard statement `(if <pred> nil (__xa_b_error msg))` for `vsym` against `rawt`, or `nil` if unconstrained.
 (def- xa-inline-type-guard-stmt (vsym rawt msg st0 tpset)
-  (let* ((pt (xa-inline-norm-lam-type rawt st0 tpset))
-         (pred (xa-inline-type-guard-core vsym pt st0)))
-    (if (null pred)
-      nil
-      (list 'if pred nil (list '__xa_b_error msg)))))
+  (let* ((pt (xa-inline-norm-lam-type rawt st0 tpset)) (pred (xa-inline-type-guard-core vsym pt st0)))
+    (if (null pred) nil (list 'if pred nil (list '__xa_b_error msg)))))
 
 ;; Collects inline runtime parameter guard statements for all typed parameters `(x T)` of a `lambda`.
 (def- xa-wrap-lam-param-guards (rawps st0 tpset acc)
@@ -1741,8 +1637,7 @@
 ;; Wraps a single-value (or 1-slot `(values T)`) lambda return, selecting O(1)-stack AIR `rt_tail_guard`
 ;; via `(cons gk body)` for `any`/bool/type-param/scalar/built-in types and an inline guard for composite types.
 (def- xa-wrap-lam-single-ret-guard (body rawt st0 tpset)
-  (let* ((pt (xa-inline-norm-lam-type rawt st0 tpset))
-         (tgk (xa-lam-rt-tail-guard-kind pt)))
+  (let* ((pt (xa-inline-norm-lam-type rawt st0 tpset)) (tgk (xa-lam-rt-tail-guard-kind pt)))
     (if (not (null tgk))
       (cons tgk body)
       (let ((pred (xa-inline-type-guard-core '__xa_lr pt st0)))
@@ -1792,22 +1687,19 @@
 (def- xa-strip-la-eval (expr kstk st0 tpset)
   (if (null (pairp expr))
     (xa-strip-la-cont expr kstk st0 tpset)
-    (let* ((hd (car expr))
-           (args (cdr expr)))
+    (let* ((hd (car expr)) (args (cdr expr)))
       (if (null (symbolp hd))
         (xa-strip-la-list expr kstk st0 tpset)
         (let ((hn (str hd)))
           (cond
-            ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
-             (xa-strip-la-cont expr kstk st0 tpset))
+            ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-strip-la-cont expr kstk st0 tpset))
             ((equal hn "__xa_uniq")
              (cond
                ((null (pairp (cdr args))) (xa-strip-la-cont expr kstk st0 tpset))
                ((or (null (car args)) (xa-cc-borrow-read-p (nth 1 args))) (xa-strip-la-eval (nth 1 args) kstk st0 tpset))
                (t (xa-strip-la-eval (nth 1 args) (cons (list 5 hd (car args)) kstk) st0 tpset))))
             ((or (equal hn "let") (equal hn "let*"))
-             (let* ((bnds (car args))
-                    (body (cdr args)))
+             (let* ((bnds (car args)) (body (cdr args)))
                (if (null bnds)
                  (xa-strip-la-list body (cons (list 1 (list hd nil)) kstk) st0 tpset)
                  (let ((b0 (car bnds)))
@@ -1845,18 +1737,14 @@
 (def- xa-strip-la-cont (val kstk st0 tpset)
   (if (null kstk)
     val
-    (let* ((fr (car kstk))
-           (rem (cdr kstk))
-           (kind (car fr)))
+    (let* ((fr (car kstk)) (rem (cdr kstk)) (kind (car fr)))
       (cond
         ((equal kind 0)
-         (let* ((ndone (cons val (nth 1 fr)))
-                (todo (nth 2 fr)))
+         (let* ((ndone (cons val (nth 1 fr))) (todo (nth 2 fr)))
            (if (null todo)
              (xa-strip-la-cont (reverse ndone) rem st0 tpset)
              (xa-strip-la-eval (car todo) (cons (list 0 ndone (cdr todo)) rem) st0 tpset))))
-        ((equal kind 1)
-         (xa-strip-la-cont (xa-append-fast (nth 1 fr) val) rem st0 tpset))
+        ((equal kind 1) (xa-strip-la-cont (xa-append-fast (nth 1 fr) val) rem st0 tpset))
         ((equal kind 2)
          (let* ((hd (nth 1 fr))
                 (ndone (cons (list (nth 5 fr) val) (nth 2 fr)))
@@ -1867,21 +1755,17 @@
              (let ((bn (car btodo)))
                (xa-strip-la-eval (nth 1 bn) (cons (list 2 hd ndone (cdr btodo) body (car bn)) rem) st0 tpset)))))
         ((equal kind 3)
-         (let* ((ndone (cons val (nth 1 fr)))
-                (todo (nth 2 fr)))
+         (let* ((ndone (cons val (nth 1 fr))) (todo (nth 2 fr)))
            (if (null todo)
              (xa-strip-la-cont (reverse ndone) rem st0 tpset)
              (xa-strip-la-list (car todo) (cons (list 3 ndone (cdr todo)) rem) st0 tpset))))
         ((equal kind 4)
-         (let* ((ncl (cons (nth 3 fr) val))
-                (ndone (cons ncl (nth 1 fr)))
-                (todo (nth 2 fr)))
+         (let* ((ncl (cons (nth 3 fr) val)) (ndone (cons ncl (nth 1 fr))) (todo (nth 2 fr)))
            (if (null todo)
              (xa-strip-la-cont (reverse ndone) rem st0 tpset)
              (let ((nxt (car todo)))
                (xa-strip-la-list (cdr nxt) (cons (list 4 ndone (cdr todo) (car nxt)) rem) st0 tpset)))))
-        ((equal kind 5)
-         (xa-strip-la-cont (list (nth 1 fr) (nth 2 fr) val) rem st0 tpset))
+        ((equal kind 5) (xa-strip-la-cont (list (nth 1 fr) (nth 2 fr) val) rem st0 tpset))
         ((equal kind 6)
          (xa-strip-la-clauses (nth 2 fr) (cons (list 1 (list (nth 1 fr) val)) rem) st0 tpset))
         ((equal kind 7)
@@ -1908,14 +1792,10 @@
 (def xa-rw-need-loop (kind xs stk mode)
   (cond
     ((null xs)
-     (if (null stk)
-       nil
-       (let ((fr (car stk)))
-         (xa-rw-need-loop (car fr) (cdr fr) (cdr stk) mode))))
+     (if (null stk) nil (let ((fr (car stk))) (xa-rw-need-loop (car fr) (cdr fr) (cdr stk) mode))))
     ((null (pairp xs)) t)
     (t
-     (let ((x (car xs))
-           (rest (cdr xs)))
+     (let ((x (car xs)) (rest (cdr xs)))
        (cond
          ((equal kind 1) (xa-rw-need-step (car (cdr x)) 1 rest stk mode))
          ((equal kind 2)
@@ -1929,8 +1809,7 @@
          (t (xa-rw-need-step x 0 rest stk mode)))))))
 
 ;; Suspends the remaining items `rest` of `kind` on `stk` (an exhausted list needs no frame).
-(def xa-rw-need-push (kind rest stk)
-  (if (null rest) stk (cons (cons kind rest) stk)))
+(def xa-rw-need-push (kind rest stk) (if (null rest) stk (cons (cons kind rest) stk)))
 
 ;; Examines one expression `x` for `xa-rw-need-loop`, then resumes with the remaining items `rest` of `kind`.
 (def- xa-rw-need-step (x kind rest stk mode)
@@ -1942,8 +1821,7 @@
 ;; Compound-expression step of `xa-rw-need-loop` mode 0, dispatching on the head exactly as `xa-strip-la-eval` does
 ;; (symbols are interned case-folded, so `case` keys match its name comparisons).
 (def- xa-strip-la-need-expr (x kind rest stk)
-  (let ((hd (car x))
-        (args (cdr x)))
+  (let ((hd (car x)) (args (cdr x)))
     (if (null (symbolp hd))
       (xa-rw-need-loop 0 x (xa-rw-need-push kind rest stk) 0)
       (case hd
@@ -1971,8 +1849,7 @@
 (def- xa-strip-la-defuns (names funs st0)
   (if (null names)
     funs
-    (let* ((fn (car names))
-           (frec (xa-sb-get-val fn funs)))
+    (let* ((fn (car names)) (frec (xa-sb-get-val fn funs)))
       (if (or (null frec)
               (null (nth 3 frec))
               (and (null (cdr (cdr (cdr (cdr frec))))) (null (xa-rw-need-loop 0 (nth 3 frec) nil 0))))
@@ -1985,8 +1862,7 @@
 
 ;; Strips typed-let/bind/lambda annotation wrappers from `mod` when `" ?has_let_ann"` is set, emitting lambda runtime guards.
 (def xa-strip-let-ann-mod (mod)
-  (let* ((tt (xa-cmod-typtbl mod))
-         (st (if (null tt) nil (car (cdr tt)))))
+  (let* ((tt (xa-cmod-typtbl mod)) (st (if (null tt) nil (car (cdr tt)))))
     (if (or (null st) (null (xa-sb-get-val " ?has_let_ann" st)))
       mod
       (let* ((names (if (xa-sb-has-p " ?let_ann_fns" st)
@@ -2005,8 +1881,7 @@
 (def- xa-strict-check-raw-type-loop (stk st0 ctx what)
   (if (null stk)
     t
-    (let ((t0 (car stk))
-          (rem (cdr stk)))
+    (let ((t0 (car stk)) (rem (cdr stk)))
       (cond
         ((null t0) (xa-strict-check-raw-type-loop rem st0 ctx what))
         ((xa-bor-type-p t0) (xa-strict-check-raw-type-loop (cons (xa-bor-erase t0) rem) st0 ctx what))
@@ -2028,8 +1903,7 @@
         ((and (pairp t0) (symbolp (car t0)))
          (let ((hs (string-downcase (str (car t0)))))
            (cond
-             ((equal hs "quote")
-              (xa-strict-check-raw-type-loop rem st0 ctx what))
+             ((equal hs "quote") (xa-strict-check-raw-type-loop rem st0 ctx what))
              ((equal hs "fn")
               (let* ((args (cdr t0))
                      (fps (if (pairp args) (car args) nil))
@@ -2041,8 +1915,7 @@
               (xa-strict-check-raw-type-loop
                 (if (xa-asm-proper-list-p (cdr t0)) (xa-rev-prepend (cdr t0) rem) (cons (cdr t0) rem))
                 st0 ctx what)))))
-        ((pairp t0)
-         (xa-strict-check-raw-type-loop (cons (car t0) (cons (cdr t0) rem)) st0 ctx what))
+        ((pairp t0) (xa-strict-check-raw-type-loop (cons (car t0) (cons (cdr t0) rem)) st0 ctx what))
         (t (xa-strict-check-raw-type-loop rem st0 ctx what))))))
 
 ;; Pushes `case` clause bodies (skipping key datums like `quote`) onto the `--strict-types` body walk stack.
@@ -2050,33 +1923,28 @@
   (if (null (pairp cls))
     rem
     (let ((cl (car cls)))
-      (xa-strict-push-case-cls (cdr cls)
-        (if (pairp cl) (xa-rev-prepend (cdr cl) rem) rem)))))
+      (xa-strict-push-case-cls (cdr cls) (if (pairp cl) (xa-rev-prepend (cdr cl) rem) rem)))))
 
 ;; Pushes all `cond` clause test and body expressions onto the `--strict-types` body walk stack.
 (def- xa-strict-push-cond-cls (cls rem)
   (if (null (pairp cls))
     rem
     (let ((cl (car cls)))
-      (xa-strict-push-cond-cls (cdr cls)
-        (if (pairp cl) (xa-rev-prepend cl rem) rem)))))
+      (xa-strict-push-cond-cls (cdr cls) (if (pairp cl) (xa-rev-prepend cl rem) rem)))))
 
 ;; Validates all inline surface type annotations inside `exprs` (`let`, `lambda`, `mv-let`/`bind`) under `--strict-types`.
 (def- xa-strict-check-body-loop (stk st0 fn)
   (if (null stk)
     t
-    (let ((e (car stk))
-          (rem (cdr stk)))
+    (let ((e (car stk)) (rem (cdr stk)))
       (if (null (pairp e))
         (xa-strict-check-body-loop rem st0 fn)
-        (let ((hd (car e))
-              (args (cdr e)))
+        (let ((hd (car e)) (args (cdr e)))
           (if (null (symbolp hd))
             (xa-strict-check-body-loop (xa-rev-prepend e rem) st0 fn)
             (let ((hn (str hd)))
               (cond
-                ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
-                 (xa-strict-check-body-loop rem st0 fn))
+                ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-strict-check-body-loop rem st0 fn))
                 ((and (equal hn "__xa_uniq") (pairp (cdr args)) (pairp (cdr (cdr args)))
                       (pairp (nth 2 args)) (equal (car (nth 2 args)) 'quote) (pairp (cdr (nth 2 args))))
                  (let ((_ok (if (or (eq (car args) '__xa_oattrs) (eq (car args) '__xa_okv))
@@ -2095,8 +1963,7 @@
                  (xa-strict-check-body-loop (xa-rev-prepend (cdr args) (xa-mod-push-param-types (car args) rem)) st0 fn))
                 ((and (equal hn "case") (pairp args))
                  (xa-strict-check-body-loop (cons (car args) (xa-strict-push-case-cls (cdr args) rem)) st0 fn))
-                ((equal hn "cond")
-                 (xa-strict-check-body-loop (xa-strict-push-cond-cls args rem) st0 fn))
+                ((equal hn "cond") (xa-strict-check-body-loop (xa-strict-push-cond-cls args rem) st0 fn))
                 (t (xa-strict-check-body-loop (xa-rev-prepend args rem) st0 fn))))))))))
 
 ;; Checks every explicitly typed binder `(x T)` in a `lambda` or `mv-let` binder list under `--strict-types`; the
@@ -2114,8 +1981,7 @@
 (def- xa-strict-check-fn-params (fn params rawps st0)
   (if (null params)
     t
-    (let ((p (car params))
-          (rt (if (pairp rawps) (car rawps) nil)))
+    (let ((p (car params)) (rt (if (pairp rawps) (car rawps) nil)))
       (cond
         ((xa-rest-marker-p p)
          (xa-strict-check-fn-params fn (cdr params) (if (pairp rawps) (cdr rawps) nil) st0))
@@ -2139,8 +2005,7 @@
 (def- xa-strict-check-data-vars (vars st0 ctx)
   (if (null vars)
     t
-    (let* ((v (car vars))
-           (_ok (if (pairp v) (xa-strict-check-fields (cdr v) st0 ctx) t)))
+    (let* ((v (car vars)) (_ok (if (pairp v) (xa-strict-check-fields (cdr v) st0 ctx) t)))
       (xa-strict-check-data-vars (cdr vars) st0 ctx))))
 
 ;; Checks all user `struct` and `data` definitions recorded under `" ?user_types"` for `--strict-types` (the
@@ -2148,8 +2013,7 @@
 (def- xa-strict-check-user-types (names st0)
   (if (null names)
     t
-    (let* ((nm (car names))
-           (tm (xa-sb-get-val (cat " ?typmeta:" nm) st0)))
+    (let* ((nm (car names)) (tm (xa-sb-get-val (cat " ?typmeta:" nm) st0)))
       (if (or (null tm) (xa-trdyn-name-p nm))
         (xa-strict-check-user-types (cdr names) st0)
         (let ((_ok (if (nth 3 tm)
@@ -2293,12 +2157,9 @@
 (def- xa-typ-copy-ft (names src dst)
   (if (null names)
     dst
-    (let* ((fn (car names))
-           (hit (xa-sb-get-val fn src)))
+    (let* ((fn (car names)) (hit (xa-sb-get-val fn src)))
       (xa-typ-copy-ft (cdr names) src
-        (if (or (null hit) (eq hit (xa-sb-get-val fn dst)))
-          dst
-          (xa-sb-put fn hit dst))))))
+        (if (or (null hit) (eq hit (xa-sb-get-val fn dst))) dst (xa-sb-put fn hit dst))))))
 
 ;; `xa-infer-types-mod-opts` returning `(module . deferred-check)`: with `defer`, the generic checker is handed back as
 ;; a `(gtyp ...)` or `(gtyp-pair ...)` check (see `xa-typ-gtyp-run-or-defer`) for the caller to run, else the check
@@ -2413,8 +2274,7 @@
 
 ;; Top-level gradual/generic type inference and checking pass syncing fixparams, running 2 infer rounds,
 ;; checking, and attaching `$f64` ABI.
-(def xa-infer-types-mod (mod)
-  (xa-infer-types-mod-opts mod t t))
+(def xa-infer-types-mod (mod) (xa-infer-types-mod-opts mod t t))
 
 ;;; Extern (sibling-module) function types recorded by the linker interface live
 ;;; under " ?extft" in the struct table. They only feed the static type check (so
@@ -2431,8 +2291,7 @@
 ;; Augments the static checker's `ft` map with cross-module extern signatures from `" ?extft"` while keeping
 ;; codegen `ftypes` clean.
 (def- xa-xif-merge-extft (ft st)
-  (let ((h (xa-sb-get " ?extft" st)))
-    (if (null h) ft (xa-xif-merge-extft-loop (cdr h) ft))))
+  (let ((h (xa-sb-get " ?extft" st))) (if (null h) ft (xa-xif-merge-extft-loop (cdr h) ft))))
 
 ;; Inserts every element of `xs` that is also in `s` into `acc`.
 (def- xa-gtyp-set-inter-list (xs s acc)
@@ -2459,8 +2318,7 @@
     ((null cs)
      (if (null ns)
        acc
-       (let ((u0 (car ns)))
-         (xa-gtyp-flip-seeds (cdr ns) u0 (get deps u0) deps pk pd acc))))
+       (let ((u0 (car ns))) (xa-gtyp-flip-seeds (cdr ns) u0 (get deps u0) deps pk pd acc))))
     (t
      (let ((v (car cs)))
        (if (equal u v)
