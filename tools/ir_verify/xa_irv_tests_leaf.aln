@@ -2825,3 +2825,84 @@
           (mov-rr 0 28) (mov-rr 1 9) (bl "rt_otel_catch_unwind")
           (ldp-off 6 7 31 6) (ldp-off 4 5 31 4) (ldp-off 2 3 31 2) (ldp-post 0 1 31 8)))
       "forbidden store escaping TC/frame/stack pointer to memory")))
+
+;;; ---- FFI fixnum-return parity and strict-noalloc NHR boundary fixtures (x86-64 & AArch64) ----
+
+;; All 27 strictly 61-bit fixnum-returning `rt_ffi_*` helpers proven by `xav-rt-ffi-fx-ret-p`.
+(def xav-ffi-fx-ret-27-names () -> list
+  '("rt_ffi_copy_at" "rt_ffi_crc32" "rt_ffi_crc32c" "rt_ffi_find_byte" "rt_ffi_find_json_special"
+    "rt_ffi_memcpy" "rt_ffi_memset" "rt_ffi_parse_f64_to" "rt_ffi_parse_i64_to" "rt_ffi_read_i32"
+    "rt_ffi_read_i64_fx" "rt_ffi_read_leb128_to" "rt_ffi_read_u16" "rt_ffi_read_u32" "rt_ffi_read_u32_be"
+    "rt_ffi_read_u8" "rt_ffi_read_zigzag_array" "rt_ffi_read_zigzag_to" "rt_ffi_scan_copy_json_str"
+    "rt_ffi_skip_json_ws" "rt_ffi_write_bytes" "rt_ffi_write_i32_vec" "rt_ffi_write_i64_dec"
+    "rt_ffi_write_leb128" "rt_ffi_write_zigzag" "rt_ffi_write_zigzag_array" "rt_ffi_write_zigzag_from"))
+
+;; Non-fixnum `rt_ffi_*` helpers across every character bucket (`c`/`f`/`m`/`p`/`r`/`s`/`w`/else) that must stay excluded.
+(def xav-ffi-non-fx-14-names () -> list
+  '("rt_ffi_read_u64" "rt_ffi_read_ptr" "rt_ffi_read_i64" "rt_ffi_read_u64_be" "rt_ffi_xxh64"
+    "rt_ffi_ptr_add" "rt_ffi_memeq" "rt_ffi_span_eq" "rt_ffi_write_i64" "rt_ffi_read_bytes"
+    "rt_ffi_u64_to_val" "rt_ffi_handle_get" "rt_ffi_cstr_to_val" "rt_ffi_f64_dot_ptr_u"))
+
+;; Build an x86-64 MIR fixture that calls `rt-nm`, multiplies `rax` by 3, and holds it in `rbx` across `rt_b_cons`.
+(def- xav-ffi-x64-fx-dump ((fname str) (rt-nm str)) -> list
+  (list 'xa-air-mir-dump "v1pol" nil nil
+    (list (list fname 1 80 t
+            (list (list 0 fname) '(18 5) '(1 5 4) '(20 1) '(18 3) '(12 4 8)
+                  '(4 7 0) '(4 6 0) '(4 2 0) '(4 1 0) '(4 8 0) '(4 9 0)
+                  (list 9 rt-nm) '(4 1 3) '(37 0 1) '(1 3 0)
+                  '(4 7 7) '(4 6 7) '(9 "rt_b_cons") '(2 3 5 -16) '(1 4 5) '(19 5) '(21))))))
+
+;; Build an x86-64 NHR fixture borrowing `r12` (`push-i 1515870752`) across a call to `rt-nm`.
+(def- xav-ffi-x64-nhr-dump ((fname str) (rt-nm str)) -> list
+  (list 'xa-air-mir-dump "v1pol" nil nil
+    (list (list fname 0 48 t
+            (list (list 0 fname) '(18 5) '(1 5 4) '(20 1515870752) '(12 4 24)
+                  '(3 5 -16 12) '(4 12 16) '(4 7 0) '(4 6 0) '(4 2 0)
+                  (list 9 rt-nm) '(2 12 5 -16) '(4 0 7) '(1 4 5) '(19 5) '(21))))))
+
+;; Build an AArch64 fixture modifying `x19` without a counted GC slot across `(bl rt-nm)` (pins `xav-rt-strict-noalloc-set`).
+(def- xav-ffi-a64-noalloc-dump ((fname str) (rt-nm str)) -> list
+  (xav-a64-csp-t-dump fname 0
+    (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 16)
+          '(movz 16 0 0) '(stp-off 19 16 29 -2) '(movz 19 8 0) (list 'bl rt-nm)
+          '(ldur-x 19 29 -16) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
+
+;; Positive x86-64 fixtures: all 27 `xav-rt-ffi-fx-ret-p` helpers preserve `aux.fx`, and `rt_ffi_write_bytes` is NHR-safe.
+(def xav-pol-pos-ffi-fx-nhr-cases () -> list
+  (cons (list "ffi-pos-nhr-write-bytes" nil (xav-ffi-x64-nhr-dump "xfn_ffp_wb" "rt_ffi_write_bytes"))
+    (xav-a64-csp-lmap
+      (lambda (nm) (list (cat "ffi-pos-fx-" nm) nil (xav-ffi-x64-fx-dump (cat "xfn_ffp_" nm) nm)))
+      (xav-ffi-fx-ret-27-names))))
+
+;; Negative x86-64 fixtures: all 14 non-fixnum `rt_ffi_*` helpers reject `imul` into `rbx`, and allocating `rt_ffi_read_bytes` rejects NHR.
+(def xav-pol-neg-ffi-fx-nhr-cases () -> list
+  (let ((fx-msg "R1 violation: raw unboxed value in callee-saved GC root reg at call rt_b_cons")
+        (nhr-msg "R4 violation: no-heap-regs frame header push-i 1515870752 outside no-heap-regs function"))
+    (cons (list "ffi-neg-nhr-read-bytes" nil (xav-ffi-x64-nhr-dump "xfn_ffn_rb" "rt_ffi_read_bytes") nhr-msg)
+      (xav-a64-csp-lmap
+        (lambda (nm) (list (cat "ffi-neg-fx-" nm) nil (xav-ffi-x64-fx-dump (cat "xfn_ffn_" nm) nm) fx-msg))
+        (xav-ffi-non-fx-14-names)))))
+
+;; Positive AArch64 fixtures: all 27 `xav-rt-ffi-fx-ret-p` helpers return fixnums, and `rt_ffi_write_bytes` is strict-noalloc.
+(def xav-a64-csp-pos-ffi-fx-cases () -> list
+  (cons (list "a64-r14-pos-noalloc-write-bytes" nil (xav-ffi-a64-noalloc-dump "xfn_a64_wb" "rt_ffi_write_bytes"))
+    (xav-a64-csp-lmap
+      (lambda (nm) (list (cat "a64-r14-pos-ffi-fx-" nm) nil (xav-a64-csp-fx-cmp-dump (cat "xfn_afp_" nm) nm)))
+      (xav-ffi-fx-ret-27-names))))
+
+;; Negative AArch64 fixtures: all 14 non-fixnum `rt_ffi_*` helpers reject `add-i 0 0 8` in GC slot, and `rt_ffi_read_bytes` rejects noalloc.
+(def xav-a64-csp-neg-ffi-fx-cases () -> list
+  (let ((fx-msg "R1 violation: raw/uninit value live in GC-root slot [x29-24] at call rt_b_cons")
+        (na-msg "R4 violation: modified callee-saved GC root reg x19 not saved in counted GC slot at call rt_ffi_read_bytes"))
+    (cons (list "a64-r14-neg-noalloc-read-bytes" nil (xav-ffi-a64-noalloc-dump "xfn_a64_rb" "rt_ffi_read_bytes") na-msg)
+      (xav-a64-csp-lmap
+        (lambda (nm) (list (cat "a64-r14-neg-ffi-not-fixnum-" nm) nil (xav-a64-csp-fx-cmp-dump (cat "xfn_afn_" nm) nm) fx-msg))
+        (xav-ffi-non-fx-14-names)))))
+
+;; Real-dump AArch64 -O2 kernel exercising 12-byte nogc `ffi-memeq`/`ffi-crc32` and `ffi-write-bytes` under [A-CSP].
+(def xav-a64-csp-ffi-nogc-src () -> str
+  (cat "(def p-ffi-nogc ((p int) (s str)) -> i64 (!ffi)\n"
+       "  (let ((n (ffi-write-bytes p 16 s)))\n"
+       "    (if (ffi-memeq p 0 p 0 8) (+ n (+ (ffi-crc32 p 8 0) (ffi-crc32c p 8))) n)))\n"
+       "(def main () -> i64 (!ffi) (let* ((p (ffi-alloc-buf 32)) (r (p-ffi-nogc p \"abcd\"))) (ffi-free-buf p 32) r))\n"
+       "(main)\n"))
