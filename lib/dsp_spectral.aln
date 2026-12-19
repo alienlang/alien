@@ -921,9 +921,10 @@
       (if (and (f64> f f0) (f64< f f2))
         (let* ((lower (if (f64> f1 f0) (f64/ (f64- f f0) (f64- f1 f0)) 1.0))
                (upper (if (f64> f2 f1) (f64/ (f64- f2 f) (f64- f2 f1)) 1.0))
-               (v (dc/dsp-fmax 0.0 (dc/dsp-fmin lower upper))))
+               (m (if (f64< lower upper) lower upper))
+               (v (if (f64> 0.0 m) 0.0 m)))
           (if (and slaney (f64> v 0.0))
-            (if (dc/dsp-finite-p area) (f64* v area) (f64/ (f64* 2.0 v) (f64- f2 f0)))
+            (if (f64= (f64- area area) 0.0) (f64* v area) (f64/ (f64* 2.0 v) (f64- f2 f0)))
             v))
         0.0)))
 

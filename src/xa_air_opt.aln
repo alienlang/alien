@@ -2099,12 +2099,13 @@
             (xa-air-opt-sar3-cancel-fn
               (xa-air-opt-dce-fn (xa-air-opt-rebuild-fn fn (xa-air-opt-l-append-blks merged 0 nb extra nil))))))))))
 
-;; Pure zero-alloc zero-fuel read-only runtime callees safe inside read-only PWF/PTW helpers (`ro-fns`).
+;; Pure zero-alloc read-only runtime callees (fuel charged only under sandbox == 2, never while a proof is live)
+;; safe inside read-only PWF/PTW helpers (`ro-fns`).
 (def- xa-air-pwf-ro-rt-ok-p (rtn)
   (and (stringp rtn)
        (or (string-eq-at rtn 0 "rt_err_") (string-eq-at rtn 0 "rt_prim_oob")
            (string-eq-at rtn 0 "rt_w1d_err_") (equal rtn "rt_sb_stack_err")
-           (xa-set-has rtn " rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_u8_vec_msb16_mask rt_b_u8_vec_eq16_mask rt_b_f64_to_f32_bits rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_u8_vec_len rt_b_i32_vec_len rt_b_i64_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "))))
+           (xa-set-has rtn " rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_u8_vec_msb16_mask rt_b_u8_vec_eq16_mask rt_b_f64_to_f32_bits rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_u8_vec_len rt_b_i32_vec_len rt_b_i64_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_skip_ws rt_b_bytes_find_non_ascii rt_b_str_eq rt_b_string_eq_at rt_b_i64_popcnt rt_b_i64_ctz rt_b_i64_clz "))))
 
 ;; True when `insts[i..n)` contains an `l.mul` (high-latency multiply or multi-LEA chain).
 (def- xa-air-opt-l-ic-has-mul-p (insts i n)
@@ -2154,7 +2155,7 @@
         ((xa-air-pwf-ro-op-p op) (xa-air-pwf-ro-scan-insts insts (fx+ i 1) n cs))
         ((and (equal op "call.rt") (pairp args) (xa-air-pwf-ro-rt-ok-p (xa-air-v-callee-name args)))
          (xa-air-pwf-ro-scan-insts insts (fx+ i 1) n cs))
-        ((and (equal op "call") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+        ((and (or (equal op "call") (equal op "call.u")) (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
          (xa-air-pwf-ro-scan-insts insts (fx+ i 1) n (cons (str (xa-air-v-op-arg1 (car args))) cs)))
         (t (cons nil nil))))))
 
@@ -2174,43 +2175,69 @@
             ((or (equal top "jump") (equal top "br") (equal top "switch")
                  (equal top "ret") (equal top "trap") (equal top "unreachable"))
              (xa-air-pwf-ro-scan-blks blocks (fx+ b 1) nb (cdr ir)))
-            ((and (equal top "tailcall") (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
+            ((and (or (equal top "tailcall") (equal top "tailcall.u")) (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
              (xa-air-pwf-ro-scan-blks blocks (fx+ b 1) nb (cons (str (xa-air-v-op-arg1 (car targs))) (cdr ir))))
             (t (cons nil nil))))))))
 
-;; Collect candidate read-only functions mapping `name -> callee-list` (excluding `"acr-preempt"`).
-(def- xa-air-pwf-ro-cands (fns acc)
+;; Collect local read-only candidates into `(cand-set . ((name . callees) ...))` (excluding `"acr-preempt"`).
+(def- xa-air-pwf-ro-cands (fns m lst)
   (if (null fns)
-    acc
+    (cons m lst)
     (let* ((fn (car fns))
            (blks (xa-air-fn-blocks fn))
            (nb (if (vecp blks) (vec-len blks) 0))
            (ok0 (and (fx> nb 0) (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "acr-preempt"))))
            (sr (if ok0 (xa-air-pwf-ro-scan-blks blks 0 nb nil) (cons nil nil))))
-      (xa-air-pwf-ro-cands (cdr fns) (if (car sr) (put acc (str (xa-air-fn-name fn)) (cdr sr)) acc)))))
+      (if (car sr)
+        (let ((nm (str (xa-air-fn-name fn))))
+          (xa-air-pwf-ro-cands (cdr fns) (put m nm t) (cons (cons nm (cdr sr)) lst)))
+        (xa-air-pwf-ro-cands (cdr fns) m lst)))))
 
 ;; True when every callee name in `cs` is present in candidate map `m`.
 (def xa-air-pwf-ro-cs-in-p (cs m)
   (cond ((null cs) t) ((not (has m (car cs))) nil) (t (xa-air-pwf-ro-cs-in-p (cdr cs) m))))
 
-;; Single pruning round of the read-only callee greatest fixed point; returns `(m1 . changed)`.
-(def- xa-air-pwf-ro-prune (ks m chg)
-  (if (null ks)
-    (cons m chg)
-    (let ((nm (car ks)))
-      (if (xa-air-pwf-ro-cs-in-p (get m nm) m)
-        (xa-air-pwf-ro-prune (cdr ks) m chg)
-        (xa-air-pwf-ro-prune (cdr ks) (del m nm) t)))))
+;; Record reverse call edges `callee -> nm` for `cs`; returns `(ok . rev1)` (`ok = nil` if any callee is not in `m`).
+(def- xa-air-pwf-ro-rev-edges (nm cs m rev)
+  (if (null cs)
+    (cons t rev)
+    (let ((c (car cs)))
+      (cond
+        ((not (has m c)) (cons nil rev))
+        ((equal c nm) (xa-air-pwf-ro-rev-edges nm (cdr cs) m rev))
+        (t (let ((prev (get rev c)))
+             (xa-air-pwf-ro-rev-edges nm (cdr cs) m
+               (if (and (pairp prev) (equal (car prev) nm)) rev (put rev c (cons nm prev))))))))))
 
-;; Compute the transitive greatest fixed point of strictly read-only zero-alloc zero-store functions.
-(def xa-air-pwf-ro-fns-gfp (fns) (xa-air-pwf-ro-gfp-loop (xa-air-pwf-ro-cands fns (map)) 16))
+;; Build reverse edges over candidates `lst` and seed rejection worklist `wl` with callers of non-candidate callees.
+(def- xa-air-pwf-ro-seed (lst m rev wl)
+  (if (null lst)
+    (xa-air-pwf-ro-prop nil wl rev m)
+    (let* ((e (car lst)) (nm (car e)))
+      (if (not (has m nm))
+        (xa-air-pwf-ro-seed (cdr lst) m rev wl)
+        (let ((rr (xa-air-pwf-ro-rev-edges nm (cdr e) m rev)))
+          (if (car rr)
+            (xa-air-pwf-ro-seed (cdr lst) m (cdr rr) wl)
+            (xa-air-pwf-ro-seed (cdr lst) (del m nm) (cdr rr) (cons nm wl))))))))
 
-;; Iterate read-only candidate pruning until convergence (bounded to `rounds`, dropping all if unclosed).
-(def- xa-air-pwf-ro-gfp-loop (m rounds)
-  (if (fx<= rounds 0)
-    (map)
-    (let ((pr (xa-air-pwf-ro-prune (map-keys m) m nil)))
-      (if (cdr pr) (xa-air-pwf-ro-gfp-loop (car pr) (fx- rounds 1)) (car pr)))))
+;; Propagate read-only rejections across reverse call edges `rev` in linear `O(V + E)` time without sorting.
+(def- xa-air-pwf-ro-prop (callers wl rev m)
+  (cond
+    ((pairp callers)
+     (let ((caller (car callers)))
+       (if (has m caller)
+         (xa-air-pwf-ro-prop (cdr callers) (cons caller wl) rev (del m caller))
+         (xa-air-pwf-ro-prop (cdr callers) wl rev m))))
+    ((pairp wl) (xa-air-pwf-ro-prop (get rev (car wl)) (cdr wl) rev m))
+    (t m)))
+
+;; Compute the transitive greatest fixed point of strictly read-only zero-alloc zero-store functions in `O(V + E)`.
+(def xa-air-pwf-ro-fns-gfp (fns)
+  (let ((cr (xa-air-pwf-ro-cands fns (map) nil)))
+    (if (fx= (map-len (car cr)) 0)
+      (car cr)
+      (xa-air-pwf-ro-seed (cdr cr) (car cr) (map) nil))))
 
 ;; Filter `vps` in original parameter order to entries whose index is present in `used`.
 (def xa-air-ptw-filter-vps (vps used acc)

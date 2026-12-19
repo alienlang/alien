@@ -908,6 +908,8 @@
                    (t (xa-air-m4b-kd-scan-only (car wcr) mod-data))))
          (on-p (xa-on-cmod-on-p cmod0))
          (ptw (if (and o2-p (null prof)) (xa-air-pwf-ptw-par-prep-on (car wcr) data-kinds mod-data fn-lbl-map0 on-p) (list (car wcr) nil nil nil)))
+         (kd-ctx (if (and o2-p (not (null (nth 1 ptw))) (pairp kd-ctx))
+                   (cons (put (car kd-ctx) '__ro_fns__ (xa-air-pwf-ro-fns (nth 1 ptw) (map))) (cdr kd-ctx)) kd-ctx))
          (reg-fns (if (null (nth 2 ptw)) hfuncs0 (xa-append-fast hfuncs0 (nth 2 ptw))))
          (fn-lbl-map1 (xa-air-reg-lifted-lams-loop reg-fns fn-lbl-map0 0))
          (cmod0b0 (xa-air-emit-lam-clos reg-fns fn-lbl-map1 top-fn cmod0))
@@ -2256,7 +2258,7 @@
 (def- xa-air-pwf-ptw-h-cs-insts (insts i n acc)
   (if (fx>= i n) acc
     (let* ((ins (xa-air-v-inst-at insts i)) (op (xa-air-pwf-op ins)) (args (xa-air-inst-args ins))
-           (cn (if (and (equal op "call") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+           (cn (if (and (or (equal op "call") (equal op "call.u")) (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
                  (str (xa-air-v-op-arg1 (car args))) nil)))
       (xa-air-pwf-ptw-h-cs-insts insts (fx+ i 1) n (if (null cn) acc (cons cn acc))))))
 ;; Collect direct `call`/`tailcall` targets across all blocks of AIR-H function `fn`.
@@ -2266,7 +2268,7 @@
            (a1 (xa-air-pwf-ptw-h-cs-insts ins 0 (xa-air-v-ninsts ins) acc))
            (term (xa-air-blk-term blk)) (top (if (null term) "" (str (xa-air-term-op term))))
            (targs (if (null term) nil (xa-air-term-args term)))
-           (cn (if (and (equal top "tailcall") (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
+           (cn (if (and (or (equal top "tailcall") (equal top "tailcall.u")) (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
                  (str (xa-air-v-op-arg1 (car targs))) nil)))
       (xa-air-pwf-ptw-h-cs-blks blks (fx+ b 1) nb (if (null cn) a1 (cons cn a1))))))
 ;; True when AIR-H block instructions have no obvious allocation/mutation ops.
@@ -2284,24 +2286,28 @@
       (if (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
               (not (xa-air-pwf-ptw-h-ro-insts-p ins 0 (xa-air-v-ninsts ins))))
         nil (xa-air-pwf-ptw-h-ro-blks-p blks (fx+ b 1) nb)))))
-;; Forward BFS adding pure read-only AIR-H callees to `sel` so PTW `ro-fns` sees them.
-(def- xa-air-pwf-ptw-fwd-bfs (wl fmap sel budget)
+;; Forward BFS adding pure read-only AIR-H callees to `sel` (memoizing checked/rejected names in `seen`) so PTW `ro-fns` sees them.
+(def- xa-air-pwf-ptw-fwd-bfs (wl fmap sel seen budget)
   (if (or (null wl) (fx<= budget 0)) sel
     (let* ((fn (get fmap (car wl))))
-      (if (null fn) (xa-air-pwf-ptw-fwd-bfs (cdr wl) fmap sel budget)
+      (if (null fn) (xa-air-pwf-ptw-fwd-bfs (cdr wl) fmap sel seen budget)
         (let* ((blks (xa-air-fn-blocks fn)) (cs (xa-air-pwf-ptw-h-cs-blks blks 0 (vec-len blks) nil)))
-          (xa-air-pwf-ptw-fwd-push cs (cdr wl) fmap sel budget))))))
-;; Enqueue unseen read-only candidate callees from `cs` into `sel` and `wl`.
-(def- xa-air-pwf-ptw-fwd-push (cs wl fmap sel budget)
+          (xa-air-pwf-ptw-fwd-push cs (cdr wl) fmap sel seen budget))))))
+;; Enqueue unseen read-only candidate callees from `cs` into `sel` and `wl`, memoizing every checked name in `seen`.
+(def- xa-air-pwf-ptw-fwd-push (cs wl fmap sel seen budget)
   (if (or (null cs) (fx<= budget 0))
-    (xa-air-pwf-ptw-fwd-bfs wl fmap sel budget)
-    (let* ((c (car cs)) (cfn (if (has sel c) nil (get fmap c)))
-           (ok (and (not (null cfn)) (not (xa-air-v-has-attr-p (xa-air-fn-attrs cfn) "acr-preempt"))
-                    (let ((bs (xa-air-fn-blocks cfn)))
-                      (and (vecp bs) (fx> (vec-len bs) 0) (xa-air-pwf-ptw-h-ro-blks-p bs 0 (vec-len bs)))))))
-      (if ok
-        (xa-air-pwf-ptw-fwd-push (cdr cs) (cons c wl) fmap (put sel c t) (fx- budget 1))
-        (xa-air-pwf-ptw-fwd-push (cdr cs) wl fmap sel budget)))))
+    (xa-air-pwf-ptw-fwd-bfs wl fmap sel seen budget)
+    (let ((c (car cs)))
+      (if (has seen c)
+        (xa-air-pwf-ptw-fwd-push (cdr cs) wl fmap sel seen budget)
+        (let* ((seen1 (put seen c t))
+               (cfn (get fmap c))
+               (ok (and (not (null cfn)) (not (xa-air-v-has-attr-p (xa-air-fn-attrs cfn) "acr-preempt"))
+                        (let ((bs (xa-air-fn-blocks cfn)))
+                          (and (vecp bs) (fx> (vec-len bs) 0) (xa-air-pwf-ptw-h-ro-blks-p bs 0 (vec-len bs)))))))
+          (if ok
+            (xa-air-pwf-ptw-fwd-push (cdr cs) (cons c wl) fmap (put sel c t) seen1 (fx- budget 1))
+            (xa-air-pwf-ptw-fwd-push (cdr cs) wl fmap sel seen1 budget)))))))
 ;; Selective module-wide PTW pre-pass for parallel M4b `-O2` builds with optional inline opt-notes (`on-p`), returning `(list rem-hfns ptw-lfns kept-twins ev)`.
 (def xa-air-pwf-ptw-par-prep-on (hfuncs data-kinds mod-data flm0 on-p)
   (let* ((sc (xa-air-pwf-ptw-scan-all hfuncs (map) (map) nil)) (seeds (nth 2 sc)))
@@ -2309,7 +2315,7 @@
       (let* ((all-m (nth 0 sc))
              (sel0 (xa-air-pwf-ptw-bfs seeds (nth 1 sc) all-m flm0 (map)))
              (sel (if (fx= (map-len sel0) 0) sel0
-                    (xa-air-pwf-ptw-fwd-bfs (map-keys sel0) (xa-air-wproof-fn-map-add hfuncs (map)) sel0 64))))
+                    (xa-air-pwf-ptw-fwd-bfs (map-keys sel0) (xa-air-wproof-fn-map-add hfuncs (map)) sel0 sel0 256))))
         (if (fx= (map-len sel) 0) (list hfuncs nil nil nil)
           (let* ((pt (xa-air-pwf-ptw-part hfuncs sel nil nil))
                  (esc0 (xa-air-pwf-ptw-esc-data mod-data (map)))

@@ -1,0 +1,277 @@
+#!/usr/bin/env alien-run
+;;; tests/opt_notes_hot_kernels_test.aln -- Fail-closed --fail-on-opt-fallback regression gates on hot kernels
+;;; Locks in zero optimization bailouts across verified DSP, FFT, Opus, DB pager, RegCSV, Wasm, Havlak,
+;;; AlienFS, Control, HNSW, FVM Euler, and Parquet hot kernels (including imported library bodies),
+;;; plus targeted PWF/BW, >=64-fn M4b parallel ro-fns, GPT M1/M2, negative, and -O1/-O2/GC64K parity controls.
+
+(import sh :as sh)
+(import sjson :as j)
+
+;; Abort the gate with a clear diagnostic message.
+(def- hk-fail ((msg str)) -> i64
+  (error (cat "[FAIL] opt_notes_hot_kernels_test: " msg)))
+
+;; Assert boolean predicate `ok`, failing with `msg` when false.
+(def- hk-assert ((ok bool) (msg str)) -> bool
+  (if ok t (progn (hk-fail msg) nil)))
+
+;; Return true when substring `needle` appears in `hay`.
+(def- hk-has ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Preflight check verifying `./build/alien` exists and is executable before running gates.
+(def- hk-preflight () -> bool !exec
+  (let ((r (sys-exec (list "test" "-x" "./build/alien") "")))
+    (hk-assert (fx= (nth 0 r) 0) "./build/alien not found or not executable; run `make build/alien` first")))
+
+;; Build a `--check-only --fail-on-opt-fallback --json` argv for one hot-kernel gate spec `(name file extra-args)`.
+(def- hk-build-cmd ((spec (list any))) -> (list str)
+  (let ((file (nth 1 spec))
+        (extra (nth 2 spec)))
+    (append (list "./build/alien" "--lib-dir" "lib" "--file" file "-O2" "--check-only" "--fail-on-opt-fallback" "--json")
+            extra)))
+
+;; Map gate specs to 5-element `sh/run-parallel` job vectors `#(id argv env cwd timeout-secs)`.
+(def- hk-make-jobs ((specs (list (list any))) (acc (list any))) -> (list any)
+  (if (null specs)
+    (reverse acc)
+    (hk-make-jobs (cdr specs) (cons (vec (nth 0 (car specs)) (hk-build-cmd (car specs)) nil nil 90) acc))))
+
+;; Verify every parallel gate result `#(id rc stdout stderr ms)` exited 0 with valid JSON and zero bailouts.
+(def- hk-check-results ((specs (list (list any))) (results (list any)) (passed i64)) -> i64 !io
+  (if (or (null specs) (null results))
+    passed
+    (let* ((name (nth 0 (car specs)))
+           (file (nth 1 (car specs)))
+           (res (car results))
+           (rc (at res 1))
+           (out (at res 2))
+           (err (at res 3))
+           (parsed (j/decode out)))
+      (hk-assert (fx= rc 0)
+                 (cat name " (" file ") failed --fail-on-opt-fallback with rc=" (str rc) " out=" out " err=" err))
+      (hk-assert (and (pairp parsed) (eq (car parsed) 'ok)) (cat name ": invalid JSON envelope"))
+      (hk-assert (hk-has out "\"target_bailout_count\":0") (cat name ": expected target_bailout_count=0"))
+      (hk-assert (hk-has out "\"bailout_count\":0") (cat name ": expected bailout_count=0"))
+      (print (cat "[PASS] gate: " name " (" file ") -> 0 fallbacks"))
+      (hk-check-results (cdr specs) (cdr results) (fx+ passed 1)))))
+
+;; Hot-kernel regression gate matrix locking in verified PWF and BW root-cause fixes, including imported library bodies.
+(def- hk-hot-specs () -> (list (list any))
+  (list
+    (list "dsp-lib-all" "bench/dsp/alien_arm.aln"
+          (list "--opt-notes-fn" "dsp_spectral/mel-sparse-spans,dsp_spectral/mel-sparse-fill,ml.math_pure/sin,ml.math_pure/pow"))
+    (list "linalg-fft-lib-all" "bench/linalg_fft/alien_arm.aln"
+          (list "--opt-notes-fn" "fft/fft-with-plan,fft/rfft-with-plan,linalg/mat-mul,linalg/lu-solve,linalg/chol,linalg/qr"))
+    (list "audio-opus-lib-all" "bench/audio_rt/bench_opus.aln"
+          (list "--opt-notes-fn" "audio_rt.opus/opus-decode-packet,audio_rt.opus/opus-encode-packet,audio_rt.opus_celt_dec/celt-decode-frame"))
+    (list "perf-guard-domain-pwf" "bench/perf_guard/domain.aln"
+          (list "--opt-notes-fn" "fft/fft-real,png/png-encode,png/png-decode-image,jpeg/jpeg-decode-image,jpeg_enc/jpeg-encode"
+                "--opt-notes-pass" "pwf"))
+    (list "db-pager-lib-all" "bench/db/bench_pager_alndb.aln"
+          (list "--opt-notes-fn" "db.pager/pager-get,db.pager/pager-put,db.pager_gap/lb-find-ix,db.pager_gap/dir-find-ix,db.pager_gap/gap-insert,db.pager_gap/entry-insert"))
+    (list "regcsv-lib-pwf" "bench/regcsv/driver.aln"
+          (list "--opt-notes-fn" "csv/parse-flat-bytes,regex/regex-find-all,regex/regex-replace-all"
+                "--opt-notes-pass" "pwf"))
+    (list "wasm-lib-all" "bench/wasm/driver.aln"
+          (list "--opt-notes-fn" "wasm/compile-module,wasm_comp/compile-module-raw"))
+    (list "awfy-havlak-all" "bench/awfy/aln/Havlak.aln" nil)
+    (list "alienfs-bw" "bench/alien_os/alienfs_bench.aln"
+          (list "--opt-notes-fn" "acc-core-vec" "--opt-notes-pass" "bw"))
+    (list "control-lib-all" "bench/control/alien_arm.aln"
+          (list "--opt-notes-fn" "control_lqr/ctrl-dare,control_mpc/ctrl-mpc-step"))
+    (list "hnsw-pwf-ro" "bench/search/hnsw_alien.aln"
+          (list "--opt-notes-fn" "hnsw_core/sample-l2-vecs!,pack-f32v!,read-f32v,ml.bin_codec/bits-to-f32"
+                "--opt-notes-pass" "pwf"))
+    (list "fvm-euler-powk-pwf" "bench/fvm_euler/alien.aln"
+          (list "--opt-notes-fn" "vortex-seed" "--opt-notes-pass" "pwf"))
+    (list "parquet-lib-bw" "bench/parquet/driver.aln"
+          (list "--opt-notes-fn" "parquet/read-selected,parquet/fused-unpack-i64,parquet/fused-unpack-f64,parquet_bits/unpack-w12,parquet_bits/unpack-groups"
+                "--opt-notes-pass" "bw"))))
+
+;; Generate a 20-hop invalid call chain `bad-c0 -> ... -> bad-c19 -> bad-alloc` to stress-test linear GFP pruning.
+(def- hk-gen-bad-chain ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let* ((body (if (fx= (fx+ i 1) n)
+                   (cat "(bad-alloc (fx+ x " (str i) "))")
+                   (cat "(bad-c" (str (fx+ i 1)) " (fx+ x " (str i) "))")))
+           (line (cat "(def bad-c" (str i) " ((x i64)) -> (vec i64) " body ")\n")))
+      (hk-gen-bad-chain (fx+ i 1) n (cons line acc)))))
+
+;; Generate `n` small exported padding functions so a synthetic module exceeds the 64-function parallel M4b threshold.
+(def- hk-gen-pad-fns ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (hk-gen-pad-fns (fx+ i 1) n (cons (cat "(def pad-fn-" (str i) " ((x i64)) -> i64 (fx+ x " (str i) "))\n") acc))))
+
+;; Compile `src-p` to `bin-p` with extra flags `flags`, run `--call main`, and return stdout (failing on non-zero exit).
+(def- hk-build-and-run ((src-p str) (bin-p str) (flags (list str)) (label str)) -> str !exec
+  (let* ((cmd (append (list "./build/alien" "--lib-dir" "lib" "--file" src-p "--bin" bin-p) flags))
+         (rc0 (sys-exec cmd "")))
+    (hk-assert (fx= (nth 0 rc0) 0) (cat label " compile failed rc=" (str (nth 0 rc0)) " err=" (nth 2 rc0)))
+    (let ((rc1 (sys-exec (list bin-p "--call" "main") "")))
+      (hk-assert (fx= (nth 0 rc1) 0) (cat label " run failed rc=" (str (nth 0 rc1)) " err=" (nth 2 rc1)))
+      (nth 1 rc1))))
+
+;; Run targeted synthetic PWF (`bytes-find-byte` + non-inlinable recursive `f64` leaf + 20-hop bad chain),
+;; 20-check BW chunking (`(block bw` verified in AIR-L), `-O1 == -O2 == GC64K` parity, and negative control.
+(def- hk-test-synthetic ((td str)) -> bool (!io !fs !exec)
+  (let* ((p-pos (cat td "/pos_pwf_bw.aln"))
+         (p-neg (cat td "/neg_pwf_kill.aln"))
+         (pos-code
+           (cat
+             "(def- bad-alloc ((x i64)) -> (vec i64) (vec x (fx+ x 1)))\n"
+             (hk-gen-bad-chain 0 20 nil)
+             "(def- leaf-f64 ((x f64) (k i64)) -> f64\n"
+             "  (if (fx<= k 0) x (leaf-f64 (f64+ (f64* x 1.0001) 0.25) (fx- k 1))))\n"
+             ";; @opt-hot\n"
+             "(def sum20 ((v (vec i64))) -> i64\n"
+             "  (fx+ (at v 0) (fx+ (at v 1) (fx+ (at v 2) (fx+ (at v 3) (fx+ (at v 4)\n"
+             "  (fx+ (at v 5) (fx+ (at v 6) (fx+ (at v 7) (fx+ (at v 8) (fx+ (at v 9)\n"
+             "  (fx+ (at v 10) (fx+ (at v 11) (fx+ (at v 12) (fx+ (at v 13) (fx+ (at v 14)\n"
+             "  (fx+ (at v 15) (fx+ (at v 16) (fx+ (at v 17) (fx+ (at v 18) (at v 19)))))))))))))))))))))\n"
+             ";; @opt-hot\n"
+             "(def hot-loop ((s str) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+             "  (if (fx>= i n) dst\n"
+             "    (let* ((p (bytes-find-byte s i 44))\n"
+             "           (w (leaf-f64 (f64 (if (fx< p 0) i p)) (fx+ (fxand i 3) 1))))\n"
+             "      (hot-loop s (f64-vec-set dst i w) (fx+ i 1) n))))\n"
+             "(def main () -> i64\n"
+             "  (let* (((v !f64-vec) (hot-loop \"a,b,c,d,e,f,g,h\" (f64-vec-make 8 0.0) 0 8))\n"
+             "         (xs (vec 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20))\n"
+             "         (bc (bad-c0 1)))\n"
+             "    (fx+ (fx+ (f64->int (f64-vec-ref v 3)) (sum20 xs)) (at bc 0))))\n"))
+         (neg-code
+           (cat
+             "(def- alloc-noise ((x i64)) -> (vec i64) (vec x (fx+ x 1)))\n"
+             ";; @opt-hot\n"
+             "(def hot-kill ((v !i64-vec) (n i64)) -> !i64-vec\n"
+             "  (let* (((v1 !i64-vec) (i64-vec-set v 0 11))\n"
+             "         (tmp (alloc-noise n))\n"
+             "         ((v2 !i64-vec) (i64-vec-set v1 1 (at tmp 0))))\n"
+             "    v2))\n"
+             "(def main () -> i64 (i64-vec-ref (hot-kill (i64-vec-make 4 0) 9) 1))\n")))
+    (write-file p-pos pos-code)
+    (write-file p-neg neg-code)
+    (let* ((r-pos (sys-exec (list "./build/alien" "--file" p-pos "-O2" "--check-only" "--fail-on-opt-fallback" "--json") ""))
+           (r-air (sys-exec (list "./build/alien" "--file" p-pos "-O2" "--emit-air-l") ""))
+           (r-neg (sys-exec (list "./build/alien" "--file" p-neg "-O2" "--check-only" "--fail-on-opt-fallback" "--opt-notes-pass" "pwf" "--json") ""))
+           (o1 (hk-build-and-run p-pos (cat td "/pos_o1") (list "-O1") "pos -O1"))
+           (o2 (hk-build-and-run p-pos (cat td "/pos_o2") (list "-O2") "pos -O2"))
+           (ogc (hk-build-and-run p-pos (cat td "/pos_gc64k") (list "-O2" "--gc-size" "65536") "pos GC64K")))
+      (hk-assert (fx= (nth 0 r-pos) 0)
+                 (cat "synthetic positive PWF+BW gate failed rc=" (str (nth 0 r-pos)) " out=" (nth 1 r-pos)))
+      (hk-assert (hk-has (nth 1 r-pos) "\"target_bailout_count\":0") "synthetic positive expected target_bailout_count=0")
+      (hk-assert (hk-has (nth 1 r-pos) "\"bailout_count\":0") "synthetic positive expected bailout_count=0")
+      (hk-assert (fx= (nth 0 r-air) 0) (cat "synthetic positive --emit-air-l failed rc=" (str (nth 0 r-air))))
+      (hk-assert (hk-has (nth 1 r-air) "(block bw") "synthetic positive sum20 must commit BW rewrite (`(block bw`)")
+      (hk-assert (hk-has (nth 1 r-air) "(sym leaf-f64)") "synthetic positive leaf-f64 must survive as a direct call in AIR-L")
+      (hk-assert (and (equal o1 o2) (equal o2 ogc) (fx> (len o1) 0))
+                 (cat "synthetic positive -O1/-O2/GC64K parity mismatch: o1=" o1 " o2=" o2 " gc64k=" ogc))
+      (hk-assert (fx= (nth 0 r-neg) 2)
+                 (cat "synthetic negative control must exit 2, got rc=" (str (nth 0 r-neg)) " out=" (nth 1 r-neg)))
+      (hk-assert (hk-has (nth 1 r-neg) "\"reason_code\":\"proof_killed\"")
+                 "synthetic negative control must report pwf:proof_killed")
+      (print "[PASS] synthetic: PWF (bytes-find-byte + non-inlinable leaf-f64 + 20-hop chain) + BW `(block bw` + -O1/-O2/GC64K parity & negative (rc=2)")
+      t)))
+
+;; Run fused >=64-fn parallel M4b synthetic tests proving `ro-fns` preserves writability across a surviving read-only
+;; callee (even beside a 20-hop invalid chain) and rejects an allocating callee (`pwf:proof_killed`, rc=2).
+(def- hk-test-m4b64 ((td str)) -> bool (!io !fs !exec)
+  (let* ((p-pos (cat td "/m4b64_pos.aln"))
+         (p-neg (cat td "/m4b64_neg.aln"))
+         (common (cat "(def- bad-alloc ((x i64)) -> (vec i64) (vec x (fx+ x 1)))\n"
+                      (hk-gen-bad-chain 0 20 nil)
+                      (hk-gen-pad-fns 0 48 nil)))
+         (pos-code
+           (cat
+             common
+             "(def- leaf-ro-u ((x f64) (k i64)) -> f64\n"
+             "  (if (fx<= k 0) x (leaf-ro-u (f64+ (f64* x 1.0001) 0.125) (fx- k 1))))\n"
+             ";; @opt-hot\n"
+             "(def hot-m4b-ro ((dst !f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+             "  (if (fx>= i n) dst\n"
+             "    (let* (((d1 !f64-vec) (f64-vec-set dst i (f64 i)))\n"
+             "           (w (leaf-ro-u (f64 i) (fx+ (fxand i 3) 1))))\n"
+             "      (hot-m4b-ro (f64-vec-set d1 i w) (fx+ i 1) n))))\n"
+             "(def main () -> i64\n"
+             "  (let* (((v !f64-vec) (hot-m4b-ro (f64-vec-make 8 0.0) 0 8))\n"
+             "         (bc (bad-c0 3)))\n"
+             "    (fx+ (fx+ (f64->int (f64-vec-ref v 3)) (at bc 0)) (pad-fn-47 1))))\n"))
+         (neg-code
+           (cat
+             common
+             "(def- alloc-leaf ((x i64) (k i64)) -> (vec i64)\n"
+             "  (if (fx<= k 0) (vec x (fx+ x 1)) (alloc-leaf (fx+ x 1) (fx- k 1))))\n"
+             ";; @opt-hot\n"
+             "(def hot-m4b-kill ((dst !f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+             "  (if (fx>= i n) dst\n"
+             "    (let* (((d1 !f64-vec) (f64-vec-set dst i (f64 i)))\n"
+             "           (tmp (alloc-leaf i (fx+ (fxand i 3) 1))))\n"
+             "      (hot-m4b-kill (f64-vec-set d1 i (f64 (at tmp 0))) (fx+ i 1) n))))\n"
+             "(def main () -> i64\n"
+             "  (let (((v !f64-vec) (hot-m4b-kill (f64-vec-make 8 0.0) 0 8)))\n"
+             "    (fx+ (f64->int (f64-vec-ref v 3)) (pad-fn-47 1))))\n")))
+    (write-file p-pos pos-code)
+    (write-file p-neg neg-code)
+    (let* ((r-pos (sys-exec (list "./build/alien" "--file" p-pos "-O2" "--check-only" "--fail-on-opt-fallback" "--json") ""))
+           (r-air (sys-exec (list "./build/alien" "--file" p-pos "-O2" "--emit-air-l") ""))
+           (r-neg (sys-exec (list "./build/alien" "--file" p-neg "-O2" "--check-only" "--fail-on-opt-fallback" "--opt-notes-pass" "pwf" "--json") "")))
+      (hk-assert (fx= (nth 0 r-pos) 0)
+                 (cat "m4b >=64-fn positive failed rc=" (str (nth 0 r-pos)) " out=" (nth 1 r-pos)))
+      (hk-assert (hk-has (nth 1 r-pos) "\"target_bailout_count\":0") "m4b >=64-fn positive expected target_bailout_count=0")
+      (hk-assert (hk-has (nth 1 r-pos) "\"bailout_count\":0") "m4b >=64-fn positive expected bailout_count=0")
+      (hk-assert (fx= (nth 0 r-air) 0) (cat "m4b >=64-fn --emit-air-l failed rc=" (str (nth 0 r-air))))
+      (hk-assert (hk-has (nth 1 r-air) "(sym leaf-ro-u)") "m4b >=64-fn leaf-ro-u must survive as a direct call in AIR-L")
+      (hk-assert (fx= (nth 0 r-neg) 2)
+                 (cat "m4b >=64-fn negative control must exit 2, got rc=" (str (nth 0 r-neg)) " out=" (nth 1 r-neg)))
+      (hk-assert (hk-has (nth 1 r-neg) "\"reason_code\":\"proof_killed\"")
+                 "m4b >=64-fn negative control must report pwf:proof_killed")
+      (print "[PASS] m4b >=64-fn fused parallel ro-fns: positive (72 fns, 20-hop bad chain, rc=0) & allocating negative (rc=2)")
+      t)))
+
+;; Verify GPT M1 fix: `db.pager_gap/lb-find-ix` returns 0 when `q <= k0` even if `k_last` is non-fixnum (`2^60`).
+(def- hk-test-pager-gap-m1 ((td str)) -> bool (!io !fs !exec)
+  (let* ((p-m1 (cat td "/pager_gap_m1.aln"))
+         (code
+           (cat
+             "(import db.pager_gap :as g)\n"
+             "(def main () -> i64 !io\n"
+             "  (let* ((v (i64-vec-from-list '(0 0 1 0 2 0 3 0 4 0 5 0 6 0 1152921504606846976 0)))\n"
+             "         (r0 (g/lb-find-ix v 0 8 0))\n"
+             "         (v2 (i64-vec-from-list '(0 0 1 0 2 0 3 0 4 0 5 0 6 0 7 0)))\n"
+             "         (r3 (g/lb-find-ix v2 0 8 3)))\n"
+             "    (print (cat (str r0) \",\" (str r3)))\n"
+             "    0))\n")))
+    (write-file p-m1 code)
+    (let ((o1 (hk-build-and-run p-m1 (cat td "/m1_o1") (list "-O1") "pager_gap m1 -O1"))
+          (o2 (hk-build-and-run p-m1 (cat td "/m1_o2") (list "-O2") "pager_gap m1 -O2"))
+          (ogc (hk-build-and-run p-m1 (cat td "/m1_gc64k") (list "-O2" "--gc-size" "65536") "pager_gap m1 GC64K")))
+      (hk-assert (and (equal o1 "0,3\n0\n") (equal o2 "0,3\n0\n") (equal ogc "0,3\n0\n"))
+                 (cat "pager_gap m1 expected 0,3\\n0\\n across -O1/-O2/GC64K, got o1=" o1 " o2=" o2 " gc64k=" ogc))
+      (print "[PASS] pager_gap M1: lb-find-ix with non-fixnum k_last returns 0 across -O1/-O2/GC64K")
+      t)))
+
+;; Run all synthetic, M4b >=64-fn, and pager_gap M1 controls inside temporary directory `td`.
+(def- hk-run-controls ((td str)) -> bool (!io !fs !exec)
+  (and (hk-test-synthetic td)
+       (hk-test-m4b64 td)
+       (hk-test-pager-gap-m1 td)))
+
+;; Run all hot-kernel regression gates in parallel and verify synthetic, M4b >=64-fn, and pager_gap M1 controls.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((tr (xa-try
+              (lambda ()
+                (hk-preflight)
+                (let* ((specs (hk-hot-specs))
+                       (jobs (hk-make-jobs specs nil))
+                       (results (sh/run-parallel 6 jobs))
+                       (n (hk-check-results specs results 0))
+                       (ok (sh/with-temp-dir "opt_notes_hk" hk-run-controls)))
+                  (hk-assert ok "synthetic/m4b64/m1 controls")
+                  (print (cat "[OK] opt_notes_hot_kernels_test: ALL " (str n) " hot-kernel gates + synthetic/M4b/M1 controls PASSED"))
+                  0)))))
+    (if (eq (at tr 0) 'ok)
+      (at tr 1)
+      (progn (print (cat "[FAIL] opt_notes_hot_kernels_test: " (str (at tr 1)))) 1))))

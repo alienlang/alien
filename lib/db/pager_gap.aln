@@ -23,6 +23,9 @@
   ;; Read state word i (a borrow of the affine state).
   (defmacro rd (st i) `(i64-vec-ref ,st ,i))
 
+  ;; Read a proven-fixnum state word i without cold BigInt-boxing fallback (keeps read-only lookup helpers in PWF ro-fns).
+  (defmacro rd-fx (st i) `(fx+ (i64-vec-ref ,st ,i) 0))
+
   ;; Store word v at state index i (an in-place update of the affine state).
   (defmacro wr (st i v) `(i64-vec-set ,st ,i ,v))
 
@@ -256,12 +259,12 @@
     (let ((v (rd st (fx+ b (fx* h 2)))))
       (cond
         ((fx= v 0) -1)
-        ((fx= v key) (rd st (fx+ b (fx+ (fx* h 2) 1))))
+        ((fx= v key) (rd-fx st (fx+ b (fx+ (fx* h 2) 1))))
         (t (dir-find-loop st b mask (fxand (fx+ h 1) mask) key)))))
 
   ;; Look pid up in the directory, returning its frame index (or -1) directly in a register.
   (def dir-find-ix ((st &i64-vec) (pid i64)) -> i64
-    (let ((mask (rd st (hx mask))) (b (rd st (hx dirb))))
+    (let ((mask (rd-fx st (hx mask))) (b (rd-fx st (hx dirb))))
       (dir-find-loop st b mask (dir-home pid mask) (fx+ pid 1))))
 
   ;; Look pid up in the directory, leaving its frame (or -1) in r2.
@@ -356,15 +359,17 @@
   (def- find-lb ((st &i64-vec) (eb i64) (n i64) (key i64)) -> i64
     (if (fx< n 8)
       (lb-loop st eb 0 n key)
-      (let ((k0 (rd st eb)) (kl (rd st (fx+ eb (fx* (fx- n 1) 2)))))
-        (cond
-          ((fx<= key k0) 0)
-          ((fx> key kl) n)
-          ((or (fx< k0 -288230376151711744) (fx> kl 288230376151711744) (fx> (fx- kl k0) 1125899906842624))
-           (lb-loop st eb 0 n key))
-          (t
-           (let ((g (fx/ (fx* (fx- key k0) (fx- n 1)) (fx- kl k0))))
-             (lb-near st eb n key (if (fx> g (fx- n 1)) (fx- n 1) g))))))))
+      (let ((k0 (rd-fx st eb)))
+        (if (fx<= key k0)
+          0
+          (let ((kl (rd-fx st (fx+ eb (fx* (fx- n 1) 2)))))
+            (cond
+              ((fx> key kl) n)
+              ((or (fx< k0 -288230376151711744) (fx> kl 288230376151711744) (fx> (fx- kl k0) 1125899906842624))
+               (lb-loop st eb 0 n key))
+              (t
+               (let ((g (fx/ (fx* (fx- key k0) (fx- n 1)) (fx- kl k0))))
+                 (lb-near st eb n key (if (fx> g (fx- n 1)) (fx- n 1) g))))))))))
 
   ;; Upper bound (first index whose key is > key) over the n sorted entries at eb, into r2: the lower bound of key + 1
   ;; for integer keys, or n for the largest fixnum key.
