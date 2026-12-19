@@ -1,6 +1,5 @@
 ;;; xa_air.aln: AIR records, opcode tables, and shared verifier/CFG helpers
 ;;; Pure vanilla Stage-0 ALIEN Lisp (100% tail-recursive, xa-air- namespace)
-
 ;;; ============================================================================
 ;;; 0. Type Aliases & Small Helpers (Stage-0, tail-recursive)
 ;;; ============================================================================
@@ -142,7 +141,6 @@
       (if (null nxt) (xa-join-rev (cons (car xs) acc)) (xa-air-join-sp-loop nxt (cons " " (cons (car xs) acc)))))))
 ;; Joins a list of string tokens with single spaces for canonical AIR rendering.
 (def xa-air-join-sp ((xs xa-air-str-list)) -> str (if (null xs) "" (xa-air-join-sp-loop xs nil)))
-
 ;;; ============================================================================
 ;;; 1. Record Constructors & Accessors (plain lists)
 ;;; ============================================================================
@@ -283,7 +281,6 @@
     ((vecp tm) (vec-ref tm 4))
     ((pairp tm) (let ((t1 (cdr tm))) (if (pairp t1) (nth 3 t1) nil)))
     (t nil)))
-
 ;;; ============================================================================
 ;;; 2. Types, Constants, Effects, Capabilities, Traps, Orderings
 ;;; ============================================================================
@@ -526,7 +523,6 @@
 (def xa-air-ord-valid-p (name) -> bool
   (or (equal name "rlx") (equal name "acq") (equal name "rel") (equal name "acqrel") (equal name "sc")
       (xa-air-io-ord-p name)))
-
 ;;; ============================================================================
 ;;; 3. Header Kinds (Appendix A), TC Slots (Appendix B), Facts
 ;;; ============================================================================
@@ -571,7 +567,6 @@
 ;; Returns (list off scanned-p) or nil
 (def- xa-air-tc-slot-decode ((code i64))
   (if (fx< code 0) nil (list (fxand code -2) (if (fx= (fxand code 1) 1) t nil))))
-
 ;; Dispatches thread-context (TC) slot metadata lookup by first character across three partitions.
 (def xa-air-tc-slot-info (name)
   (if (or (not (stringp name)) (fx= (len name) 0))
@@ -658,7 +653,6 @@
     ((or (equal (car f) "len-is") (equal (car f) "len-class") (equal (car f) "len-lin")) nil)
     ((equal (car f) "shape") t)
     (t t)))
-
 ;;; ============================================================================
 ;;; 4. Operation Table: (list level cat min-args max-args eff-mask flags)
 ;;;    eff bits: read=1, write=2, alloc=4, move=8, hp=16, trap=32, div=64,
@@ -968,7 +962,6 @@
         ((fx= c0 118) (xa-air-op-info-v op))
         ((fx= c0 99)  (xa-air-op-info-call op))
         (t (xa-air-op-info-term op))))))
-
 ;;; ============================================================================
 ;;; Section 1: Error Formatting, BigInt-Safe Helpers, List, Map, Attr & Fact Helpers
 ;;; ============================================================================
@@ -1179,7 +1172,6 @@
       vo
       (let ((blocks (xa-air-fn-blocks fn)))
         (xa-air-v-collect-all-vars-blks blocks 0 (xa-air-v-nblks blocks) nil nil)))))
-
 ;;; ============================================================================
 ;;; Section 2: Operand, Type, Refine-Chain & Op-Info Helpers
 ;;; ============================================================================
@@ -1695,7 +1687,6 @@
         nil
         (let ((d (xa-air-rot-comb (xa-air-v-inst-at insts (fx+ i 2)) (nth 3 h0) (nth 3 h1))))
           (if (null d) nil (list (nth 1 h0) (nth 2 (if (eq (car h0) 'shl) h0 h1)) d (nth 3 h0) (nth 3 h1))))))))
-
 ;;; ============================================================================
 ;;; Section 4: CFG Edges, RPO, CHK Dominators, Handler Checks & Unique Edges
 ;;; ============================================================================
@@ -1896,11 +1887,11 @@
 (def xa-air-v-compute-idom-loop (rpo preds-m idom rpo-num)
   (let ((res (xa-air-v-chk-pass rpo preds-m idom rpo-num nil)))
     (if (null (cdr res)) (car res) (xa-air-v-compute-idom-loop rpo preds-m (car res) rpo-num))))
-;; Populates dominator-tree children adjacency lists `kids[p]` for blocks `k..nb-1` from `idom`.
+;; Populates dominator-tree children adjacency lists `kids[p]` for blocks `k..nb-1` from `idom` (`i64-vec` or map).
 (def- xa-air-v-dom-kids (idom (k i64) (nb i64) (kids !vec)) -> !vec
   (if (fx>= k nb)
     kids
-    (let ((p (xa-sb-get-val k idom)))
+    (let ((p (if (i64-vecp idom) (i64-vec-ref idom k) (xa-sb-get-val k idom))))
       (xa-air-v-dom-kids idom (fx+ k 1) nb
         (if (and (numberp p) (fx>= p 0) (fx< p nb) (not (fx= p k)))
           (vec-set kids p (cons k (vec-ref kids p)))
@@ -1924,7 +1915,7 @@
 (def xa-air-v-dom-euler (idom (nb i64))
   (let ((kids (xa-air-v-dom-kids idom 1 nb (xa-air-mk-vec-fill nb nil))))
     (xa-air-v-dom-dfs (list 0) kids (i64-vec-make nb -1) (i64-vec-make nb -1) 0)))
-;; Tests whether block a dominates block b in O(1) via Euler `(tin . tout)` or by walking `idom` links toward entry.
+;; Tests whether block a dominates block b in O(1) via Euler `(tin . tout)` or by walking `idom` (`i64-vec` or map).
 (def xa-air-v-dom-p (a b idom)
   (cond
     ((fx= a b) t)
@@ -1938,6 +1929,9 @@
          (let ((ta (i64-vec-ref tin a))
                (tb (i64-vec-ref tin b)))
            (and (fx>= ta 0) (fx>= tb 0) (fx<= ta tb) (fx< tb (i64-vec-ref tout a)))))))
+    ((i64-vecp idom)
+     (let ((p (if (and (fx>= b 0) (fx< b (i64-vec-len idom))) (i64-vec-ref idom b) -1)))
+       (if (or (fx< p 0) (fx= p b)) nil (xa-air-v-dom-p a p idom))))
     (t (let ((p (xa-sb-get-val b idom))) (cond ((null p) nil) ((fx= p b) nil) (t (xa-air-v-dom-p a p idom)))))))
 ;; Verifies that every SSA variable used at (b, idx) is strictly dominated by its defining site.
 (def- xa-air-v-check-var-dom (vars b idx reachable-p valtbl idom fn-name blk-name src errs)
@@ -2195,7 +2189,6 @@
               ((and (equal sdir "w") (equal (nth 1 sinfo) "ro"))
                (xa-air-v-push-err e4 fn-name blk-name src (cat "l.isa cannot write read-only sysreg " sname)))
               (t e4))))))))
-
 ;;; ============================================================================
 ;;; 6. Dense Bitset Rule P1 Verifier Engine (58 bits/word, single-word i64 fast path)
 ;;; ============================================================================
@@ -2529,7 +2522,6 @@
 (def- xa-air-rep-val ((n i64) v acc) -> list (if (fx<= n 0) acc (xa-air-rep-val (fx- n 1) v (cons v acc))))
 ;; Allocates a fresh unique `n`-element vector filled with `v` (Stage-0 safe alternative to `vec-make`).
 (def xa-air-mk-vec-fill ((n i64) v) -> !vec (apply vec (xa-air-rep-val n v nil)))
-
 ;;; ============================================================================
 ;;; AIR-L sbpos Prescan & Edge/Branch Refinement Helpers
 ;;; ============================================================================
@@ -2621,11 +2613,9 @@
      (let ((nis (vec-ref (vec-ref blocks (car rpo)) 4)))
        (xa-air-opt-l-sbpos-prescan-u (cdr rpo) blocks nis 0 (vec-len nis) has-cand has-sb
          zero-m vb-m a7-m fix-m nfix-m gt0-m bg-m)))))
-
 ;; Prescans all reachable blocks in RPO order using in-place `!map`s so every SSA def is seen before its uses.
 (def xa-air-opt-l-sbpos-prescan-rpo (rpo blocks has-cand zero-m vb-m a7-m fix-m nfix-m gt0-m)
   (xa-air-opt-l-sbpos-prescan-u rpo blocks nil 0 0 has-cand nil (map) (map) (map) (map) (map) (map) (map)))
-
 ;; Simultaneously bind block params `params` from incoming `eargs` for a single boolean fact set `old-s` (optionally
 ;; also seeding `(facts fix)` params when `fix-fact-p` is true), clearing unmatched params so backedges stay sound.
 (def- xa-air-opt-l-sbpos-bind-set-loop (params eargs old-s cur-s fix-fact-p)
@@ -2638,7 +2628,6 @@
                    (xa-air-opt-l-sbpos-op-is-fix-p (car eargs) pt old-s)))
            (ns (if ok (xa-air-opt-l-sbpos-set-put cur-s pn) (xa-air-opt-l-sbpos-set-del cur-s pn))))
       (xa-air-opt-l-sbpos-bind-set-loop (cdr params) (cdr eargs) old-s ns fix-fact-p))))
-
 ;; Applies incoming edge argument list `eargs` to target block parameters `bparams` on 7-slot vector state `st`.
 (def xa-air-opt-l-sbpos-with-edge-params ((st vec) bparams eargs) -> vec
   (if (null bparams)
@@ -2661,7 +2650,6 @@
       (if (and (eq n4 o4) (eq n5 o5) (eq n6 o6))
         st
         (vec (vec-ref st 0) (vec-ref st 1) (vec-ref st 2) (vec-ref st 3) n4 n5 n6)))))
-
 ;; Refines a `br` predecessor's exit state for its true (`is-true-p=t`) or false arm when `bt != bf`, propagating
 ;; `sandbox != 2`, positive pointer facts, `fix`, `int` (`fix || bigint`), and deduced `bigint` (`int && !fix`).
 (def xa-air-opt-l-sbpos-br-arm-state (out-pair c-op is-true-p bt bf (info vec)) -> vec
@@ -2702,3 +2690,76 @@
             (if (and (eq pos1 pos-m) (eq pv1 pos-v) (eq nz1 nz-v) (eq fx1 fix-v) (eq in1 int-v) (eq bg1 bg-v))
               st
               (vec sb pos1 pv1 nz1 fx1 in1 bg1))))))))
+;; Read predecessor list of block `b` from dense `vec` or HAMT map `pm`.
+(def xa-air-opt-dp-preds-at (pm (b i64)) (if (vecp pm) (vec-ref pm b) (get pm b)))
+;; Read incoming edge count of block `b` from dense `i64-vec` or HAMT map `pc`.
+(def xa-air-opt-dp-pc-at (pc (b i64)) (if (i64-vecp pc) (i64-vec-ref pc b) (get pc b)))
+;; Read immediate dominator of block `b` from dense `i64-vec` or HAMT map `idom` (`nil` if unreachable/OOB).
+(def xa-air-opt-dp-idom-at (idom (b i64))
+  (if (i64-vecp idom)
+    (if (or (fx< b 0) (fx>= b (i64-vec-len idom))) nil (let ((p (i64-vec-ref idom b))) (if (fx< p 0) nil p)))
+    (get idom b)))
+;; Increment incoming edge counts in dense `!i64-vec` `ic` for every `blk-ref`/`sw-arm` target in `ops`.
+(def xa-air-opt-l-fd-incnt-ops-v (ops blkidx (ic !i64-vec)) -> !i64-vec
+  (if (not (pairp ops)) ic
+    (let* ((o (car ops)) (tg (if (pairp o) (car o) nil))
+           (bref (if (and (eq tg 'sw-arm) (pairp (cdr o))) (cadr (cdr o)) o))
+           (tid (if (and (pairp bref) (eq (car bref) 'blk-ref)) (get blkidx (cadr bref)) nil)))
+      (xa-air-opt-l-fd-incnt-ops-v (cdr ops) blkidx (if (null tid) ic (i64-vec-set ic tid (fx+ (i64-vec-ref ic tid) 1)))))))
+;; Dense `!i64-vec` incoming edge counter for blocks `b..nb-1` (always scans `h.case`/`h.catch.enter`; `has-hnd` pins handlers).
+(def- xa-air-opt-dp-pcv-loop ((blocks vec) (b i64) (nb i64) (is vec) (i i64) (ni i64) blkidx has-hnd (pv !i64-vec)) -> !i64-vec
+  (cond
+    ((fx< i ni)
+     (let* ((ins (vec-ref is i)) (op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0))))
+       (xa-air-opt-dp-pcv-loop blocks b nb is (fx+ i 1) ni blkidx has-hnd
+         (if (and (fx> (len op) 1) (fx= (char-code-at op 0) 104) (or (equal op "h.case") (equal op "h.catch.enter")))
+           (xa-air-opt-l-fd-incnt-ops-v (vec-ref ins 3) blkidx pv) pv))))
+    ((fx>= b nb) pv)
+    (t (let* ((blk (vec-ref blocks b)) (nis (vec-ref blk 4)) (tm (vec-ref blk 5))
+              ((pv0 !i64-vec) (if (or (fx= b 0) (and has-hnd (xa-air-opt-tags-has-p (vec-ref blk 6) "handler"))) (i64-vec-set pv b 2) pv))
+              ((pv1 !i64-vec) (if (null tm) pv0 (xa-air-opt-l-fd-incnt-ops-v (vec-ref tm 2) blkidx pv0))))
+         (xa-air-opt-dp-pcv-loop blocks (fx+ b 1) nb nis 0 (vec-len nis) blkidx has-hnd pv1)))))
+;; Compute incoming CFG edge counts as dense `!i64-vec` up to `dense-cap`, else HAMT map fallback.
+(def xa-air-opt-l-dp-pred-counts-v ((blocks vec) (nb i64) blkidx has-hnd)
+  (if (fx> nb (xa-air-opt-dense-cap)) (xa-air-opt-l-dp-pred-counts blocks 0 nb blkidx (map))
+    (xa-air-opt-dp-pcv-loop blocks 0 nb (vec) 0 0 blkidx has-hnd (i64-vec-make nb 0))))
+;; Dense-vector `blks-pri`: returns `(list pv rpo idom-v rn)` with zero HAMT allocations up to `dense-cap`.
+(def xa-air-opt-blks-pri-v (blocks blkidx)
+  (let ((nb (vec-len blocks)))
+    (if (fx> nb (xa-air-opt-dense-cap))
+      (let ((cr (xa-air-opt-blks-cfg-rpo blocks blkidx))) (list (nth 2 (nth 0 cr)) (nth 1 cr) (nth 3 cr) (nth 2 cr)))
+      (let* ((has-hnd (xa-air-opt-has-handler-p blocks 0 nb))
+             (sp (xa-air-opt-pri-loop-v blocks (fx- nb 1) blkidx has-hnd nil (xa-air-mk-vec-fill nb nil)))
+             (pv (cdr sp)) (rpo (xa-air-opt-rpo-dense blocks blkidx has-hnd (car sp)))
+             (rn (xa-air-opt-rpo-rank rpo nb)))
+        (list pv rpo (xa-air-opt-idom-dense-pv-v rpo pv nb rn) rn)))))
+;; Fast `(cons rpo idom-v)` builder skipping BOTH `pv-to-map` and `idom-d-tomap`.
+(def xa-air-opt-blks-rpo-idom (blocks blkidx)
+  (let ((p (xa-air-opt-blks-pri-v blocks blkidx))) (cons (nth 1 p) (nth 2 p))))
+;; Variant of `blks-pri` returning `(list preds-m rpo idom-v)` with dense `!i64-vec` `idom-v` (zero `idom-d-tomap`).
+(def xa-air-opt-blks-pri-iv (blocks blkidx)
+  (let* ((p (xa-air-opt-blks-pri-v blocks blkidx)) (pv (nth 0 p)))
+    (list (if (vecp pv) (xa-air-opt-pv-to-map pv 0 (vec-len blocks) (map)) pv) (nth 1 p) (nth 2 p))))
+;; Fast RPO-only builder skipping predecessor collection and dominator tree construction completely.
+(def xa-air-opt-blks-rpo-only (blocks blkidx)
+  (let ((nb (vec-len blocks)))
+    (if (fx> nb (xa-air-opt-dense-cap)) (nth 1 (xa-air-opt-blks-cfg-rpo blocks blkidx))
+      (xa-air-opt-rpo-dense blocks blkidx (xa-air-opt-has-handler-p blocks 0 nb) nil))))
+;; In-place `!map` SSA use-counter over an operand worklist (zero HAMT COW allocation).
+(def xa-air-opt-count-uses-ops-u ((wl list) (uses-m !map)) -> !map
+  (if (null wl) uses-m
+    (let* ((op (car wl)) (rem (cdr wl)) (tag (if (pairp op) (car op) nil)))
+      (cond
+        ((eq tag 'var) (let* ((v (cadr op)) (c0 (get uses-m v))) (xa-air-opt-count-uses-ops-u rem (put uses-m v (if (null c0) 1 (fx+ c0 1))))))
+        ((eq tag 'blk-ref) (let ((as (nth 2 op))) (xa-air-opt-count-uses-ops-u (if (null rem) as (xa-rev-prepend as rem)) uses-m)))
+        ((and (eq tag 'sw-arm) (pairp (nth 2 op)) (eq (car (nth 2 op)) 'blk-ref))
+         (let ((as (nth 2 (nth 2 op)))) (xa-air-opt-count-uses-ops-u (if (null rem) as (xa-rev-prepend as rem)) uses-m)))
+        (t (xa-air-opt-count-uses-ops-u rem uses-m))))))
+;; In-place `!map` whole-function SSA use-counter over instructions and terminators.
+(def xa-air-opt-count-uses-blks-u ((blocks vec) (b i64) (nb i64) (insts vec) (i i64) (ni i64) (uses-m !map)) -> !map
+  (cond
+    ((fx< i ni) (xa-air-opt-count-uses-blks-u blocks b nb insts (fx+ i 1) ni (xa-air-opt-count-uses-ops-u (vec-ref (vec-ref insts i) 3) uses-m)))
+    ((fx>= b nb) uses-m)
+    (t (let* ((blk (vec-ref blocks b)) (is (vec-ref blk 4)) (tm (vec-ref blk 5))
+              ((u1 !map) (if (null tm) uses-m (xa-air-opt-count-uses-ops-u (vec-ref tm 2) uses-m))))
+         (xa-air-opt-count-uses-blks-u blocks (fx+ b 1) nb is 0 (vec-len is) u1)))))

@@ -842,7 +842,8 @@
 
 ;; Counts one use of variable `vn` in slot `vid` of `cv`, or flags slot `nv` for a name without a vreg id.
 (def- xa-be-x64-ucnt-one (vn vmap (nv i64) (cv !i64-vec)) -> !i64-vec
-  (let ((vid (xa-air-ra-vmap-get vmap vn)))
+  (let* ((v0 (get vmap vn))
+         (vid (if (pairp v0) (car v0) v0)))
     (if (and (numberp vid) (fx>= vid 0) (fx< vid nv))
       (i64-vec-set cv vid (fx+ (i64-vec-ref cv vid) 1))
       (i64-vec-set cv nv 1))))
@@ -853,7 +854,7 @@
     cv
     (let ((op (car ops)))
       (if (eq (xa-air-v-op-tag op) 'var)
-        (xa-be-x64-ucnt-bargs (cdr ops) vmap nv (xa-be-x64-ucnt-one (xa-air-v-op-arg1 op) vmap nv cv))
+        (xa-be-x64-ucnt-bargs (cdr ops) vmap nv (xa-be-x64-ucnt-one (cadr op) vmap nv cv))
         (xa-be-x64-ucnt-bargs (cdr ops) vmap nv cv)))))
 
 ;; xa-be-x64-count-ops-wl over vreg-id slots.
@@ -862,26 +863,27 @@
     cv
     (let* ((op (car wl))
            (rest (cdr wl))
-           (tag (xa-air-v-op-tag op)))
+           (tag (if (pairp op) (car op) nil)))
       (cond
-        ((eq tag 'var) (xa-be-x64-ucnt-ops rest vmap nv (xa-be-x64-ucnt-one (xa-air-v-op-arg1 op) vmap nv cv)))
+        ((eq tag 'var) (xa-be-x64-ucnt-ops rest vmap nv (xa-be-x64-ucnt-one (cadr op) vmap nv cv)))
         ((eq tag 'blk-ref)
-         (let ((bargs (xa-air-v-op-arg2 op)))
+         (let ((bargs (if (pairp (cdr op)) (cadr (cdr op)) nil)))
            (xa-be-x64-ucnt-ops rest vmap nv (if (null bargs) cv (xa-be-x64-ucnt-bargs bargs vmap nv cv)))))
         ((eq tag 'sw-arm)
-         (let ((bargs (xa-air-v-op-arg2 (xa-air-v-op-arg2 op))))
+         (let* ((br (if (pairp (cdr op)) (cadr (cdr op)) nil))
+                (bargs (if (and (pairp br) (pairp (cdr br))) (cadr (cdr br)) nil)))
            (xa-be-x64-ucnt-ops rest vmap nv (if (null bargs) cv (xa-be-x64-ucnt-bargs bargs vmap nv cv)))))
         (t (xa-be-x64-ucnt-ops rest vmap nv cv))))))
 
 ;; xa-be-x64-count-insts-uses over vreg-id slots.
-(def- xa-be-x64-ucnt-insts (insts i n vmap (nv i64) (cv !i64-vec)) -> !i64-vec
+(def- xa-be-x64-ucnt-insts ((insts vec) (i i64) (n i64) vmap (nv i64) (cv !i64-vec)) -> !i64-vec
   (if (fx>= i n)
     cv
     (let ((ins (xa-air-v-inst-at insts i)))
       (xa-be-x64-ucnt-insts insts (fx+ i 1) n vmap nv (xa-be-x64-ucnt-ops (xa-air-inst-args ins) vmap nv cv)))))
 
 ;; xa-be-x64-count-fn-uses-blks over vreg-id slots.
-(def- xa-be-x64-ucnt-blks (blks i n vmap (nv i64) (cv !i64-vec)) -> !i64-vec
+(def- xa-be-x64-ucnt-blks ((blks vec) (i i64) (n i64) vmap (nv i64) (cv !i64-vec)) -> !i64-vec
   (if (fx>= i n)
     cv
     (let* ((blk (xa-air-v-blk-at blks i))
@@ -890,7 +892,7 @@
            (tm (xa-air-blk-term blk)))
       (if (null tm)
         (xa-be-x64-ucnt-blks blks (fx+ i 1) n vmap nv cv1)
-        (xa-be-x64-ucnt-blks blks (fx+ i 1) n vmap nv (xa-be-x64-ucnt-ops (xa-air-term-args tm) vmap nv cv1))))))
+        (xa-be-x64-ucnt-blks blks (fx+ i 1) n vmap nv (xa-be-x64-ucnt-ops (vec-ref tm 2) vmap nv cv1))))))
 
 ;; Use counts of a function's AIR variables for xa-be-x64-use-cnt: one slot per vreg id of an `nv + 1` slot i64-vec
 ;; filled in place (no allocation, so it stays young) when it fits the dense-table cap and every used name has a vreg

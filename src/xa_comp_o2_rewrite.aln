@@ -2372,7 +2372,7 @@
     ((xa-air-r1-dom-p a b idom nb) a)
     ((xa-air-r1-dom-p b a idom nb) b)
     ((fx<= a 0) 0)
-    (t (let ((p (get idom a)))
+    (t (let ((p (xa-air-opt-dp-idom-at (if (pairp idom) (cdr idom) idom) a)))
          (if (or (null p) (fx= p a)) 0 (xa-air-r1-lca2 p b idom nb))))))
 
 ;; True when no block strictly below `top` up to and including `cur` carries `loop-header`.
@@ -2380,7 +2380,7 @@
   (cond
     ((fx= cur top) t)
     ((or (fx<= fuel 0) (fx<= cur 0) (has lh-m cur)) nil)
-    (t (let ((p (get idom cur)))
+    (t (let ((p (xa-air-opt-dp-idom-at (if (pairp idom) (cdr idom) idom) cur)))
          (if (or (null p) (fx= p cur)) nil (xa-air-r1-no-lh-path-p p top idom lh-m (fx- fuel 1)))))))
 
 (def- xa-air-r1-lca-mark (v (b i64) lm idom (nb i64))
@@ -2485,7 +2485,8 @@
 (def- xa-air-opt-r1-sink-br-once (fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (blkidx (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn)))
     (if (fx< nb 3) fn
-      (let* ((pri (xa-air-opt-blks-pri blocks blkidx)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
+      (let* ((pri (xa-air-opt-blks-pri-v blocks blkidx)) (rpo (nth 1 pri)) (idv (nth 2 pri))
+             (idom (if (and (i64-vecp idv) (fx> nb 4)) (cons (xa-air-v-dom-euler idv nb) idv) idv)))
         (if (not (fx= (xa-list-len rpo) nb)) fn
           (let* ((lh-m (xa-air-r1-lh-set blocks 0 nb (map)))
                  (lm (xa-air-r1-lca-blks blocks 0 nb (map) idom))
@@ -2634,7 +2635,7 @@
     (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (blkidx (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
            (len-m (xa-air-bp-objlen-def-blk blocks 0 nb vt (map))))
       (if (or (fx< nb 2) (fx= (map-len len-m) 0)) fn
-        (let* ((pri (xa-air-opt-blks-pri blocks blkidx)) (idom (nth 2 pri))
+        (let* ((idom (cdr (xa-air-opt-blks-rpo-idom blocks blkidx)))
                (def-m (xa-air-r1-defm-blks blocks 0 nb (map)))
                (in-m (xa-air-r1-collect-in blocks 0 nb blkidx (map)))
                (p1 (xa-air-r1-prop-blks blocks 0 nb (map) (map) vt))
@@ -2735,7 +2736,7 @@
   (if (fx<= rounds 0) fn
     (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (blkidx (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn)))
       (if (fx< nb 3) fn
-        (let* ((pri (xa-air-opt-blks-pri blocks blkidx)) (idom (nth 2 pri))
+        (let* ((idom (cdr (xa-air-opt-blks-rpo-idom blocks blkidx)))
                (sc (xa-air-r1-scan-blks blocks 0 nb (map) (map) (map) (map)))
                (in-m (xa-air-r1-collect-in blocks 0 nb blkidx (map)))
                (p1 (xa-air-r1-prop-blks blocks 0 nb (map) (map) vt))

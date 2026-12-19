@@ -1005,18 +1005,18 @@
       (xa-air-opt-pv-to-map pv (fx+ b 1) nb (if (null ps) m (put m b ps))))))
 
 ;; Dense `!vec` successor + predecessor builder for `xa-air-opt-blks-pri` (zero per-edge HAMT hashing).
-(def- xa-air-opt-pri-loop-v (blocks (b i64) blkidx has-hnd succ-acc (pv !vec))
+(def xa-air-opt-pri-loop-v (blocks (b i64) blkidx has-hnd succ-acc (pv !vec))
   (if (fx< b 0)
     (cons (xa-air-list-to-vec succ-acc) pv)
     (let* ((blk (vec-ref blocks b))
-           (term (xa-air-blk-term blk))
-           (s2 (if (or has-hnd (null term)) 'slow (xa-air-opt-blk-succs-2 (xa-air-term-args term) blkidx nil nil)))
+           (term (vec-ref blk 5))
+           (s2 (if (or has-hnd (null term)) 'slow (xa-air-opt-blk-succs-2 (vec-ref term 2) blkidx nil nil)))
            (succs (if (not (eq s2 'slow))
                     s2
-                    (let* ((tedges (if (null term) nil (xa-air-v-term-edges-loop (xa-air-term-args term) blkidx nil)))
+                    (let* ((tedges (if (null term) nil (xa-air-v-term-edges-loop (vec-ref term 2) blkidx nil)))
                            (alledges (if has-hnd
-                                       (let* ((insts (xa-air-blk-insts blk))
-                                              (cres (xa-air-v-catch-edges-insts insts 0 (xa-air-v-ninsts insts) blkidx nil nil)))
+                                       (let* ((insts (vec-ref blk 4))
+                                              (cres (xa-air-v-catch-edges-insts insts 0 (vec-len insts) blkidx nil nil)))
                                          (if (null cres) tedges (xa-append-fast tedges (car cres))))
                                        tedges)))
                       (xa-air-v-edges-to-succs alledges nil)))))
@@ -1025,17 +1025,10 @@
 ;; `(preds-m rpo idom)` of xa-air-opt-blks-cfg-rpo (its `(nth 2 (nth 0 r))`, `(nth 1 r)` and `(nth 3 r)`), without the
 ;; edge, incoming-edge and handler-target tables, and with dense `!vec` predecessor/idom tables up to the dense cap.
 (def xa-air-opt-blks-pri (blocks blkidx)
-  (let ((nb (vec-len blocks)))
-    (if (fx> nb (xa-air-opt-dense-cap))
-      (let ((cr (xa-air-opt-blks-cfg-rpo blocks blkidx)))
-        (list (nth 2 (nth 0 cr)) (nth 1 cr) (nth 3 cr)))
-      (let* ((has-hnd (xa-air-opt-has-handler-p blocks 0 nb))
-             (sp (xa-air-opt-pri-loop-v blocks (fx- nb 1) blkidx has-hnd nil (xa-air-mk-vec-fill nb nil)))
-             (pv (cdr sp))
-             (rpo (xa-air-opt-rpo-dense blocks blkidx has-hnd (car sp)))
-             (idom (xa-air-opt-idom-dense-pv rpo pv nb (xa-air-opt-rpo-rank rpo nb)))
-             (preds-m (xa-air-opt-pv-to-map pv 0 nb (map))))
-        (list preds-m rpo idom)))))
+  (let* ((p (xa-air-opt-blks-pri-v blocks blkidx)) (pv (nth 0 p)) (rpo (nth 1 p)) (idv (nth 2 p)) (nb (vec-len blocks))
+         (pm (if (vecp pv) (xa-air-opt-pv-to-map pv 0 nb (map)) pv))
+         (dm (if (i64-vecp idv) (xa-air-opt-idom-d-tomap rpo idv (map)) idv)))
+    (list pm rpo dm)))
 
 ;; Remaps an RPO list of old block IDs through an old-to-new ID table (a map, or the dense table of
 ;; xa-air-opt-idm-fill), dropping omitted blocks in O(B).
@@ -1194,48 +1187,13 @@
     ((has uses-m (xa-air-v-dst-name (car dsts))) nil)
     (t (xa-air-opt-all-dsts-unused-p (cdr dsts) uses-m))))
 
-;; Counts uses directly from a worklist, without projecting a second list of SSA names.
-(def xa-air-opt-count-uses-ops ((wl list) (uses-m xa-air-opt-use-map)) -> xa-air-opt-use-map
-  (if (null wl)
-    uses-m
-    (let* ((op (car wl))
-           (rem (cdr wl)))
-      (if (not (pairp op))
-        (xa-air-opt-count-uses-ops rem uses-m)
-        (let ((tag (car op)))
-          (cond
-            ((eq tag 'var)
-             (let* ((v (cadr op))
-                    (c0 (get uses-m v)))
-               (xa-air-opt-count-uses-ops rem (put uses-m v (if (null c0) 1 (fx+ c0 1))))))
-            ((eq tag 'blk-ref)
-             (let ((args (nth 2 op)))
-               (xa-air-opt-count-uses-ops (if (null rem) args (xa-rev-prepend args rem)) uses-m)))
-            ((eq tag 'sw-arm)
-             (let ((bref (nth 2 op)))
-               (if (and (pairp bref) (eq (car bref) 'blk-ref))
-                 (let ((args (nth 2 bref)))
-                   (xa-air-opt-count-uses-ops (if (null rem) args (xa-rev-prepend args rem)) uses-m))
-                 (xa-air-opt-count-uses-ops rem uses-m))))
-            (t (xa-air-opt-count-uses-ops rem uses-m))))))))
-
-;; Accumulates SSA variable use counts across all instructions in a basic block without intermediate list allocation.
-(def- xa-air-opt-count-uses-insts ((insts vec) (i i64) (n i64) (uses-m xa-air-opt-use-map)) -> xa-air-opt-use-map
-  (if (fx>= i n)
-    uses-m
-    (xa-air-opt-count-uses-insts insts (fx+ i 1) n
-      (xa-air-opt-count-uses-ops (xa-air-inst-args (vec-ref insts i)) uses-m))))
-
+;; Copy keys `ks` from `src` into fresh `!map` `dst` for non-empty `xa-air-opt-count-uses-blks` seeds.
+(def- xa-air-opt-copy-umap (ks src (dst !map)) -> !map
+  (if (null ks) dst (xa-air-opt-copy-umap (cdr ks) src (put dst (car ks) (get src (car ks))))))
 ;; Computes whole-function SSA variable use counts across all instructions and terminators.
 (def xa-air-opt-count-uses-blks ((blocks vec) (b i64) (nb i64) (uses-m xa-air-opt-use-map)) -> xa-air-opt-use-map
-  (if (fx>= b nb)
-    uses-m
-    (let* ((blk (vec-ref blocks b))
-           (insts (xa-air-blk-insts blk))
-           (term (xa-air-blk-term blk))
-           (u1 (xa-air-opt-count-uses-insts insts 0 (vec-len insts) uses-m))
-           (u2 (if (null term) u1 (xa-air-opt-count-uses-ops (xa-air-term-args term) u1))))
-      (xa-air-opt-count-uses-blks blocks (fx+ b 1) nb u2))))
+  (xa-air-opt-count-uses-blks-u blocks b nb (vec) 0 0
+    (if (fx= (map-len uses-m) 0) (map) (xa-air-opt-copy-umap (map-keys uses-m) uses-m (map)))))
 
 ;; Decrements SSA variable use counts directly from an operand worklist (descending into blk-ref and sw-arm args)
 ;; without allocating an intermediate var list, deleting entries that hit zero to expose upstream dead ops immediately.

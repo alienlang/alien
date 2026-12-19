@@ -1788,6 +1788,27 @@
       (t nil))))
 
 ;; Late post-peephole local rewrites: `(movn 16 0 0); (sub-r d 16 s) -> (mvn-r d s)` and post-reload `add-i12`/`sub-i12` page-base sharing.
+;; Fold `(add-i r b off)` (`0 < off <= 32760`, 8B-aligned) into following 0-offset load/store/1-op RMW when `r` dead.
+(def- xa-be-a64-peep-fold-add-mem (ins ins1 rest)
+  (let ((r (nth 1 ins)) (b (nth 2 ins)) (off (nth 3 ins)) (op1 (car ins1)))
+    (if (not (and (numberp r) (fx>= r 0) (fx< r 29) (numberp b) (fx>= b 0) (fx< b 31)
+                  (numberp off) (fx> off 0) (fx<= off 32760) (fx= (fxand off 7) 0)
+                  (equal (nth 2 ins1) r) (equal (nth 3 ins1) 0))) nil
+      (let ((tail (cdr rest)) (rt (nth 1 ins1)))
+        (cond
+          ((or (eq op1 'ldr-x) (eq op1 'ldur-x))
+           (cond
+             ((or (equal rt r) (xa-be-a64-peep-gpr-dead-in-p tail r 8)) (cons (list 'ldr-x rt b off) tail))
+             ((and (not (equal rt b)) (fx< rt 29) (pairp tail) (pairp (cdr tail))
+                   (let* ((i2 (car tail)) (i3 (cadr tail)) (op2 (car i2)) (op3 (car i3)))
+                     (and (or (eq op2 'add-i) (eq op2 'sub-i)) (equal (nth 1 i2) rt) (equal (nth 2 i2) rt)
+                          (or (eq op3 'str-x) (eq op3 'stur-x)) (equal (nth 1 i3) rt) (equal (nth 2 i3) r) (equal (nth 3 i3) 0)
+                          (xa-be-a64-peep-gpr-dead-in-p (cddr tail) r 8))))
+              (cons (list 'ldr-x rt b off) (cons (car tail) (cons (list 'str-x rt b off) (cddr tail))))) (t nil)))
+          ((and (or (eq op1 'str-x) (eq op1 'stur-x)) (not (equal rt r)) (xa-be-a64-peep-gpr-dead-in-p tail r 8))
+           (cons (list 'str-x rt b off) tail))
+          (t nil))))))
+
 (def xa-be-a64-peep-post-rw (ins ins1 rest)
   (let ((op (car ins)))
     (cond
@@ -1795,6 +1816,10 @@
             (equal (nth 2 ins1) 16) (fx< (nth 3 ins1) 31) (not (equal (nth 3 ins1) 16))
             (or (equal (nth 1 ins1) 16) (xa-be-a64-peep-gpr-dead-in-p (cdr rest) 16 8)))
        (cons (list 'mvn-r (nth 1 ins1) (nth 3 ins1)) (cdr rest)))
+      ((and (or (eq op 'movz) (eq op 'movn) (eq op 'orr-bm)) (eq (car ins1) 'cmp-r))
+       (xa-be-a64-peep-fold-imm-clamp ins rest))
+      ((and (eq op 'add-i) (or (eq (car ins1) 'ldr-x) (eq (car ins1) 'ldur-x) (eq (car ins1) 'str-x) (eq (car ins1) 'stur-x)))
+       (xa-be-a64-peep-fold-add-mem ins ins1 rest))
       ((or (eq op 'add-i12) (eq op 'sub-i12))
        (let ((a12 (xa-be-a64-peep-add12-cse op ins rest nil)))
          (if (null a12) nil (cdr a12))))

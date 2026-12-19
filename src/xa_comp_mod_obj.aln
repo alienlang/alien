@@ -1298,30 +1298,20 @@
   (if (and pthread-p (xa-sb-has-p "rt_pal_pthread_trampoline" names-m))
     (cons (xa-obj-a64-drop-rform rforms "rt_pal_pthread_trampoline" nil) (xa-air-rt-pal-a64-pthread-tramp-ir))
     (cons rforms nil)))
+;; Shared parallel worker lowering one raw AArch64 runtime slice with optional `no-sb2-p` and `"sv-nomv-a64"` tagging.
+(def- xa-obj-a64-par-rt-chunk-ex (task no-sb2-p no-mv-p)
+  (let* ((cmodw (xa-be-a64-cmod-chunk-init (nth 6 task) (nth 0 task)))
+         (f0 (xa-air-rt-lower-routines (nth 1 task) (nth 2 task) (nth 3 task)))
+         (f1 (if no-sb2-p (xa-air-opt-no-sb2-fns f0 nil) f0))
+         (fns (if no-mv-p (xa-be-a64-tag-rt-sv-nomv f1 (nth 4 task) nil nil) f1))
+         (rr (xa-obj-a64-compile-fns fns (nth 4 task) (nth 5 task) cmodw (xa-air-ra-target-a64) nil)))
+    (list (cdr rr) (car rr))))
 ;; Fused parallel worker: lower one raw runtime slice for `tgt-desc` and compile it to AArch64 IR lists.
-(def- xa-obj-a64-par-rt-chunk (task)
-  (let* ((base-id (nth 0 task))
-         (rforms (nth 1 task))
-         (tgt-desc (nth 2 task))
-         (sigs (nth 3 task))
-         (rt-lbl-map (nth 4 task))
-         (rt-dm (nth 5 task))
-         (cmodw (xa-be-a64-cmod-chunk-init (nth 6 task) base-id))
-         (fns (xa-air-rt-lower-routines rforms tgt-desc sigs))
-         (rr (xa-obj-a64-compile-fns fns rt-lbl-map rt-dm cmodw (xa-air-ra-target-a64) nil)))
-    (list (cdr rr) (car rr))))
+(def- xa-obj-a64-par-rt-chunk (task) (xa-obj-a64-par-rt-chunk-ex task nil nil))
 ;; Parallel worker lowering one AArch64 RT chunk with unreachable `sandbox == 2` branches folded away.
-(def- xa-obj-a64-par-rt-chunk-nosb2 (task)
-  (let* ((base-id (nth 0 task))
-         (rforms (nth 1 task))
-         (tgt-desc (nth 2 task))
-         (sigs (nth 3 task))
-         (rt-lbl-map (nth 4 task))
-         (rt-dm (nth 5 task))
-         (cmodw (xa-be-a64-cmod-chunk-init (nth 6 task) base-id))
-         (fns (xa-air-opt-no-sb2-fns (xa-air-rt-lower-routines rforms tgt-desc sigs) nil))
-         (rr (xa-obj-a64-compile-fns fns rt-lbl-map rt-dm cmodw (xa-air-ra-target-a64) nil)))
-    (list (cdr rr) (car rr))))
+(def- xa-obj-a64-par-rt-chunk-nosb2 (task) (xa-obj-a64-par-rt-chunk-ex task t nil))
+;; Parallel worker lowering one AArch64 RT chunk with `sandbox == 2` folded and closed-world `"sv-nomv-a64"` tagging.
+(def- xa-obj-a64-par-rt-chunk-nosb2-nomv (task) (xa-obj-a64-par-rt-chunk-ex task t t))
 ;; Merge parallel AArch64 runtime IR chunks and cmod intern pools in deterministic worker order.
 (def- xa-obj-a64-merge-rt-res (res-vec idx n cmod new-id irs-acc syms symord strs strord bigs bigord quos data)
   (if (fx>= idx n)
@@ -1338,8 +1328,8 @@
         (xa-be-a64-par-merge-intern cbigord bigs) (xa-append-fast cbigord bigord)
         (xa-append-fast (xa-cmod-xcmquos cm) quos)
         (xa-append-fast (xa-cmod-xcmdata cm) data)))))
-;; Lower and compile shaken AArch64 runtime `rforms` in fused parallel waves (4 workers for <120, 8 for >=120).
-(def xa-obj-a64-compile-rt-rforms (rforms tgt-desc sigs rt-lbl-map rt-dm cmod ra-tgt no-sb2-p)
+;; Lower and compile shaken AArch64 runtime `rforms` in fused parallel waves with optional `no-sb2-p` and `no-mv-p`.
+(def xa-obj-a64-compile-rt-rforms-opts (rforms tgt-desc sigs rt-lbl-map rt-dm cmod ra-tgt no-sb2-p no-mv-p)
   (let ((n (xa-list-len rforms)))
     (if (and (fx>= n 48) (null (xa-cmod-sandbox-p cmod)))
       (let* ((nworkers (if (fx>= n 120) 8 4))
@@ -1347,7 +1337,10 @@
              (id-step 10000000)
              (bmap (xa-air-rr-deal-loop rforms 0 nworkers (map)))
              (tasks (xa-air-rr-build-chunks-loop bmap 0 nworkers id0 id-step tgt-desc sigs rt-lbl-map rt-dm cmod nil))
-             (res-vec (pmap-vec (if no-sb2-p xa-obj-a64-par-rt-chunk-nosb2 xa-obj-a64-par-rt-chunk) tasks))
+             (wfn (cond ((and no-sb2-p no-mv-p) xa-obj-a64-par-rt-chunk-nosb2-nomv)
+                        (no-sb2-p xa-obj-a64-par-rt-chunk-nosb2)
+                        (t xa-obj-a64-par-rt-chunk)))
+             (res-vec (pmap-vec wfn tasks))
              (new-id (+ id0 (* (+ nworkers 1) id-step))))
         (xa-obj-a64-merge-rt-res res-vec 0 nworkers cmod new-id nil
           (xa-cmod-xcmsyms cmod) (xa-cmod-xcmsymord cmod)
@@ -1355,8 +1348,12 @@
           (xa-cmod-xcmbigs cmod) (xa-cmod-xcmbigord cmod)
           (xa-cmod-xcmquos cmod) (xa-cmod-xcmdata cmod)))
       (let* ((fns0 (xa-air-rt-lower-routines rforms tgt-desc sigs))
-             (fns (if no-sb2-p (xa-air-opt-no-sb2-fns fns0 nil) fns0)))
+             (fns1 (if no-sb2-p (xa-air-opt-no-sb2-fns fns0 nil) fns0))
+             (fns (if no-mv-p (xa-be-a64-tag-rt-sv-nomv fns1 rt-lbl-map nil nil) fns1)))
         (xa-obj-a64-compile-fns fns rt-lbl-map rt-dm cmod ra-tgt nil)))))
+;; Lower and compile shaken AArch64 runtime `rforms` in fused parallel waves (4 workers for <120, 8 for >=120).
+(def xa-obj-a64-compile-rt-rforms (rforms tgt-desc sigs rt-lbl-map rt-dm cmod ra-tgt no-sb2-p)
+  (xa-obj-a64-compile-rt-rforms-opts rforms tgt-desc sigs rt-lbl-map rt-dm cmod ra-tgt no-sb2-p nil))
 ;; Emit AArch64 compact forwarding stubs using O(1) kept-routine map `names-m`.
 (def xa-obj-a64-compact-stubs-live-m (alts names-m ref-m seen acc)
   (if (null alts)
@@ -1460,8 +1457,9 @@
          (cmod2p (xa-air-preintern-data-loop rt-mod-data cmod2))
          ;; Apple and Android start runtime threads with pthread_create through the machine-level trampoline.
          (pswap (xa-obj-a64-apple-pthread-swap-rforms (or apple-p (xa-tgt-android-p tgt-desc)) rt-rforms0 rt-names-m))
-         (rr (xa-obj-a64-compile-rt-rforms (car pswap) tgt-desc1 rt-sigs rt-lbl-map rt-dm cmod2p ra-tgt
-               (and (not uses-jit-p) (null (xa-cmod-sandbox-p cmod2p)))))
+         (rr (xa-obj-a64-compile-rt-rforms-opts (car pswap) tgt-desc1 rt-sigs rt-lbl-map rt-dm cmod2p ra-tgt
+               (and (not uses-jit-p) (null (xa-cmod-sandbox-p cmod2p)))
+               (and (not uses-jit-p) (not (xa-be-a64-fns-has-mv-p (xa-air-mod-funcs lmod1))))))
          (cmod3 (car rr))
          (rt-irs (cdr rr))
          (t-refs (if uses-jit-p nil (xa-obj-a64-irs-collect-ref-lbls rt-irs (xa-obj-a64-irs-collect-ref-lbls u-irs (map)))))
@@ -1501,9 +1499,10 @@
          (cstubs (if uses-jit-p nil (xa-obj-a64-compact-stubs-live-m obj-alts rt-names-m stub-refs (map) nil)))
          (tramp-ir (xa-append-fast tramp-base cstubs))
          (epi-res (if (and (xa-obj-lmod-opt-size-p lmod1) (null (xa-cmod-xcmdbg cmod0)))
-                    (xa-be-a64-outline-epilogues-pair rt-irs u-irs
-                      (xa-be-a64-epi-isr-lbls (xa-air-mod-funcs lmod1) fn-lbl-map (map))
-                      "__xa_a64_epi_")
+                    (xa-be-a64-outline-epilogues-pair
+                      (if lib-p (xa-be-a64-fold-lib-os-traps rt-irs nil) rt-irs)
+                      (if lib-p (xa-be-a64-fold-lib-os-traps u-irs nil) u-irs)
+                      (xa-be-a64-epi-isr-lbls (xa-air-mod-funcs lmod1) fn-lbl-map (map)) "__xa_a64_epi_")
                     (list rt-irs u-irs nil)))
          (code-all (xa-obj-flatten-irs-rev
                      (list entry-ir exp-ir cb-ir tramp-ir pthr-ir
