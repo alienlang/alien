@@ -66,23 +66,29 @@
               (parse-merges-go (cdr lines) rank acc)
               (let* ((a (str-sub ln 0 sp))
                      (b (str-sub ln (fx+ sp 1) (len ln)))
-                     (key (cat a (cat "\0" b))))
-                (parse-merges-go (cdr lines) (fx+ rank 1) (map-put acc key rank)))))))))
+                     (key (cat a (cat "\0" b)))
+                     (acc2 (if (map-has acc key) acc (map-put acc key rank))))
+                (parse-merges-go (cdr lines) (fx+ rank 1) acc2))))))))
 
-  ;; Convert raw JSON map str->any into typed (map str i64)
-  (def- json-to-vocab-go ((ks (list str)) (obj (map str any)) (acc (map str i64))) -> (map str i64)
-    (if (null ks) acc
-      (let ((k (car ks)))
-        (json-to-vocab-go (cdr ks) obj (map-put acc k (js/get-int obj k 0))))))
+  ;; Convert raw JSON map str->any into typed (map str i64), failing closed on non-integer/negative IDs
+  (def- json-to-vocab-go ((ks (list str)) (obj (map str any)) (acc (map str i64))) -> (pair bool (map str i64))
+    (if (null ks) (cons t acc)
+      (let* ((k (car ks))
+             (v (map-get obj k)))
+        (if (and (fixnump v) (fx>= v 0))
+          (json-to-vocab-go (cdr ks) obj (map-put acc k v))
+          (cons nil (map))))))
 
   (def clip-load-from-strings ((vocab-json str) (merges-txt str)) -> (pair bool ClipTokenizer)
     (let ((parsed (js/parse vocab-json)))
-      (if (not (car parsed))
+      (if (or (not (car parsed)) (not (mapp (cdr parsed))))
         (cons nil (make-cliptokenizer (map) (map)))
         (let* ((obj (cdr parsed))
-               (vocab (json-to-vocab-go (map-keys obj) obj (map)))
-               (ranks (parse-merges-go (s/split-char merges-txt "\n") 0 (map))))
-          (cons t (make-cliptokenizer vocab ranks))))))
+               (vres (json-to-vocab-go (map-keys obj) obj (map))))
+          (if (not (car vres))
+            (cons nil (make-cliptokenizer (map) (map)))
+            (let ((ranks (parse-merges-go (s/split-char merges-txt "\n") 0 (map))))
+              (cons t (make-cliptokenizer (cdr vres) ranks))))))))
 
   (def clip-load-from-model-dir ((model-dir str)) -> (pair bool ClipTokenizer) !ffi
     (let* ((rv (ffi/ad-read-model-file model-dir "tokenizer" "vocab.json" 16777216))
@@ -96,13 +102,6 @@
   ;;   <|startoftext|>|<|endoftext|>|'s|'t|'re|'ve|'m|'ll|'d|[\p{L}]+|[\p{N}]|[^\s\p{L}\p{N}]+
   (def- is-ws ((c i64)) -> bool
     (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 12) (fx= c 11)))
-
-  (def- utf8-len ((b i64)) -> i64
-    (cond
-      ((fx< b 128) 1)
-      ((fx< b 224) 2)
-      ((fx< b 240) 3)
-      (t 4)))
 
   (def- utf8-cp ((s str) (i i64) (n i64)) -> i64
     (u/uni-utf8-cp s i n))
@@ -123,8 +122,7 @@
   (def- ws-span ((tstr str) (i i64) (n i64)) -> i64
     (let ((cp (u/uni-utf8-cp tstr i n)))
       (if (u/uni-is-space cp)
-        (let ((cl (u/uni-utf8-len (byte tstr i))))
-          (if (fx> (fx+ i cl) n) (fx- n i) cl))
+        (fx- (u/uni-utf8-next tstr i n) i)
         0)))
 
   (def- norm-text-go ((tstr str) (i i64) (n i64) (prev-ws bool) (sb strbuf)) -> str
@@ -135,8 +133,7 @@
             (norm-text-go tstr (fx+ i w) n t sb)
             (norm-text-go tstr (fx+ i w) n t (strbuf-push-byte! sb 32)))
           (let* ((cp (u/uni-utf8-cp tstr i n))
-                 (cl (u/uni-utf8-len (byte tstr i)))
-                 (nxt (if (fx> (fx+ i cl) n) n (fx+ i cl)))
+                 (nxt (u/uni-utf8-next tstr i n))
                  (sb1 (u/uni-push-lower! sb cp tstr i nxt)))
             (norm-text-go tstr nxt n nil sb1))))))
 
@@ -147,8 +144,7 @@
 
   ;; Exact CLIP pre-tokenization word splitter (Unicode codepoint category aware + atomic special tokens!)
   (def- step-cp ((tstr str) (i i64) (n i64)) -> i64
-    (let ((nxt (fx+ i (utf8-len (byte tstr i)))))
-      (if (fx> nxt n) n nxt)))
+    (u/uni-utf8-next tstr i n))
 
   (def- scan-run ((tstr str) (i i64) (n i64) (mode i64)) -> i64
     (if (fx>= i n) i
@@ -256,10 +252,10 @@
 
   ;; O(target) linear-time pad/truncate using tail-recursive cons + reverse
   (def- pad-to-go ((xs (list i64)) (rem i64) (pad-id i64) (acc (list i64))) -> (list i64)
-    (if (fx<= rem 0) (reverse acc)
-      (if (null xs)
-        (pad-to-go nil (fx- rem 1) pad-id (cons pad-id acc))
-        (pad-to-go (cdr xs) (fx- rem 1) pad-id (cons (car xs) acc)))))
+    (cond
+      ((fx<= rem 0) (reverse acc))
+      ((null xs) (pad-to-go nil (fx- rem 1) pad-id (cons pad-id acc)))
+      (t (pad-to-go (cdr xs) (fx- rem 1) pad-id (cons (car xs) acc)))))
 
   (def- pad-to ((xs (list i64)) (target i64) (pad-id i64)) -> (list i64)
     (pad-to-go xs target pad-id nil))

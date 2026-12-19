@@ -68,21 +68,64 @@ $(HOST_BUILD_DIR)/test_aln_wave1.o: test_aln_wave1.aln diff_slab.aln diff_schedu
 $(HOST_BUILD_DIR)/test_aln_wave1: $(HOST_BUILD_DIR)/test_aln_wave1.o
 	cc -O2 $< -lm -lpthread -o $@
 
-$(HOST_BUILD_DIR)/test_aln_wave3.o: test_aln_wave3.aln diff_unicode_tables.aln diff_tokenizer_clip.aln diff_tokenizer_t5.aln diff_ffi.aln | $(HOST_BUILD_DIR)
+$(HOST_BUILD_DIR)/test_ffi_stub.o: test_ffi_stub.c alien_diffusion_cuda.h | $(HOST_BUILD_DIR)
+	cc -O2 -Wall -Wextra -I. -c test_ffi_stub.c -o $@
+
+$(HOST_BUILD_DIR)/test_aln_wave3.o: test_aln_wave3.aln diff_unicode_tables.aln diff_tokenizer_clip.aln diff_tokenizer_t5.aln diff_ffi.aln diff_scheduler.aln diff_slab.aln | $(HOST_BUILD_DIR)
 	$(ALIEN) --acr -O2 --lib-dir $(ALIEN_LIB) --file test_aln_wave3.aln --out-obj $@
 
-$(HOST_BUILD_DIR)/test_aln_wave3: $(HOST_BUILD_DIR)/test_aln_wave3.o
-	cc -O2 $< -Wl,--allow-shlib-undefined -lm -lpthread -o $@
+$(HOST_BUILD_DIR)/test_aln_wave3: $(HOST_BUILD_DIR)/test_aln_wave3.o $(HOST_BUILD_DIR)/test_ffi_stub.o
+	cc -O2 $(HOST_BUILD_DIR)/test_aln_wave3.o $(HOST_BUILD_DIR)/test_ffi_stub.o -lm -lpthread -o $@
+
+$(HOST_BUILD_DIR)/diff_cli_host.o: $(ALN_SRCS) | $(HOST_BUILD_DIR)
+	$(ALIEN) --acr -O2 --lib-dir $(ALIEN_LIB) --file diff_cli.aln --out-obj $@
+
+$(HOST_BUILD_DIR)/diff_cli_host: $(HOST_BUILD_DIR)/diff_cli_host.o $(HOST_BUILD_DIR)/test_ffi_stub.o
+	cc -O2 $(HOST_BUILD_DIR)/diff_cli_host.o $(HOST_BUILD_DIR)/test_ffi_stub.o -lm -lpthread -o $@
 
 $(HOST_BUILD_DIR)/libad_malloc_interpose.so: ad_malloc_interpose.c | $(HOST_BUILD_DIR)
 	cc -O2 -shared -fPIC $< -ldl -o $@
 
-test-aln: $(HOST_BUILD_DIR)/test_aln_wave1 $(HOST_BUILD_DIR)/test_aln_wave3
+$(HOST_BUILD_DIR)/test_interpose: test_interpose.c ad_malloc_interpose.c | $(HOST_BUILD_DIR)
+	cc -O2 -Wall -Wextra -I. test_interpose.c -ldl -o $@
+
+test-aln: $(HOST_BUILD_DIR)/test_aln_wave1 $(HOST_BUILD_DIR)/test_aln_wave3 $(HOST_BUILD_DIR)/diff_cli_host
 	$(HOST_BUILD_DIR)/test_aln_wave1 verify
 	$(HOST_BUILD_DIR)/test_aln_wave3
+	@set -eu; cli="$(HOST_BUILD_DIR)/diff_cli_host"; \
+	"$$cli" --help >/dev/null; \
+	chk_err() { want="$$1"; shift; rc=0; out=$$("$$cli" "$$@" 2>&1) || rc=$$?; \
+	  [ "$$rc" -eq 1 ] && printf '%s\n' "$$out" | grep -Fq "$$want" || { echo "[FAIL] cli $$*: rc=$$rc out=$$out want=$$want" >&2; exit 1; }; }; \
+	chk_err "ERROR: --arch must be flux or dit" --model /tmp --arch bogus; \
+	chk_err "ERROR: --scheduler must be euler, ddim, or dpm2m" --model /tmp --scheduler bogus; \
+	chk_err "ERROR: --cfg and --guidance must be valid numbers" --model /tmp --cfg 3.-5; \
+	chk_err "ERROR: --cfg and --guidance must be valid numbers" --model /tmp --guidance abc.def; \
+	chk_err "ERROR: --cfg and --guidance must be valid numbers" --model /tmp --cfg .; \
+	chk_err "ERROR: --cfg and --guidance must be valid numbers" --model /tmp --guidance -.; \
+	chk_err "ERROR: --cfg and --guidance must be valid numbers" --model /tmp --cfg -; \
+	chk_err "ERROR: --cfg and --guidance must be valid numbers" --model /tmp --guidance +; \
+	chk_err "ERROR: --cfg and --guidance must be valid numbers" --model /tmp --cfg; \
+	chk_err "ERROR: --cfg and --guidance must be valid numbers" --model /tmp --guidance; \
+	chk_err "ERROR: --steps must be in [1, 256]" --model /tmp --cfg +.5 --steps 0; \
+	chk_err "ERROR: --steps must be in [1, 256]" --model /tmp --guidance -.5 --steps 0; \
+	chk_err "ERROR: --steps must be in [1, 256]" --model /tmp --steps abc; \
+	chk_err "ERROR: --batch must be in [1, 16]" --model /tmp --batch 2x; \
+	chk_err "ERROR: integer flags must be valid integers" --model /tmp --height 1e3; \
+	chk_err "ERROR: integer flags must be valid integers" --model /tmp --seed 12abc; \
+	chk_err "ERROR: integer flags must be valid integers" --model /tmp --txt-len bad; \
+	chk_err "ERROR: integer flags must be valid integers" --model /tmp --class-id bad; \
+	chk_err "ERROR: missing value for flag" --model /tmp --arch; \
+	chk_err "ERROR: --warmup must be >= 0 and --iters must be >= 1" --model /tmp --bench --iters 0; \
+	chk_err "ERROR: --warmup must be >= 0 and --iters must be >= 1" --model /tmp --bench --warmup -1; \
+	chk_err "ERROR: --warmup must be >= 0 and --iters must be >= 1" --model /tmp --bench --warmup abc; \
+	chk_err "ERROR: --warmup must be >= 0 and --iters must be >= 1" --model /tmp --bench --iters abc; \
+	chk_err "ERROR ad_ffi_get_model_config:" --model @stub-mc-fail; \
+	echo "[OK] diff_cli argument validation tests PASSED!"
 
-test-interpose: $(HOST_BUILD_DIR)/libad_malloc_interpose.so
-	@echo "[OK] Built $<"
+test-interpose: $(HOST_BUILD_DIR)/libad_malloc_interpose.so $(HOST_BUILD_DIR)/test_interpose
+	timeout 30 $(HOST_BUILD_DIR)/test_interpose
+	timeout 30 env LD_PRELOAD="$(CURDIR)/$(HOST_BUILD_DIR)/libad_malloc_interpose.so" $(HOST_BUILD_DIR)/test_interpose
+	@echo "[OK] Built & verified $(HOST_BUILD_DIR)/libad_malloc_interpose.so"
 
 # GPU targets (invoked on NVIDIA A100/H100 host)
 $(BUILD_DIR)/alien_diffusion_cuda.o: alien_diffusion_cuda.cu $(CUDA_HEADERS) | $(BUILD_DIR)
