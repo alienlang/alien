@@ -1,0 +1,53 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Verify -O2 hot-formatter selector handles dotted pairs inside __xa_vec_lit and excludes cold/small str patterns
+;; while supporting non-tail recursive and hot large-integer formatting.
+
+;; Vector literal carrying improper dotted pairs must compile cleanly at -O2 without crashing the selector.
+(def- tbl () #(1 2 (3 . 4)))
+
+;; Nested dotted datums inside a constant vector literal.
+(def- nested-tbl () #((a . b) (1 . (2 . 3))))
+
+;; Conditional binding format: str runs only on the base case, never on recursive iterations.
+(def- cond-bind-fmt ((n i64) (x i64)) -> any
+  (let ((s (if (fx= n 0) (str x) nil)))
+    (if (fx= n 0) s (cond-bind-fmt (fx- n 1) (fx+ x 100000000)))))
+
+;; Small masked format in loop paired with an unrelated large base-case constant.
+(def- small-mask-fmt ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    123456789
+    (let ((s (str (fxand n 7))))
+      (small-mask-fmt (fx- n 1) (fx+ acc (len s))))))
+
+;; Non-tail recursive hot large-integer format (self-call in let alongside unconditional large str).
+(def- nontail-hot-fmt ((n i64)) -> i64
+  (if (fx<= n 0)
+    0
+    (let ((s (str (fx* n 100000000)))
+          (r (nontail-hot-fmt (fx- n 1))))
+      (fx+ (len s) r))))
+
+;; Tail-recursive hot large-integer format loop.
+(def- tail-hot-fmt ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((v (fx+ 1000000000000 (fx* i 1234567)))
+           (s (str v)))
+      (tail-hot-fmt (fx+ i 1) n (fx+ acc (len s))))))
+
+;; Non-tail `if` with mutually exclusive recursive arm and large base-case constant (must not merge arms).
+(def- nontail-if-base-large ((n i64)) -> i64
+  (let ((s (str n)))
+    (fx+ (len s) (if (fx> n 0) (nontail-if-base-large (fx- n 1)) 123456789))))
+
+;; Run `-O2` hot-formatter selector and dotted vector-literal regression checks.
+(def main ()
+  (list
+    (tbl)
+    (nested-tbl)
+    (cond-bind-fmt 5 1)
+    (small-mask-fmt 32 0)
+    (nontail-hot-fmt 12)
+    (tail-hot-fmt 0 50 0)
+    (nontail-if-base-large 5)))
