@@ -400,11 +400,11 @@
                  (cons (list 'cond-after-test thn-b els-b body rem env in-tail want-mv jblk jcnt) kstk)
                  st1)))))))))
 
-;; Return t when `rt-name` is one of the 16 scalar FFI builtins lowered inline to AIR-L.
+;; Return t when `rt-name` is one of the 19 scalar FFI builtins lowered inline to AIR-L.
 (def- xa-air-l-ffi-inline-p (rt-name)
   (and (stringp rt-name) (fx>= (len rt-name) 14) (string-eq-at rt-name 0 "rt_ffi_")
        (xa-set-has rt-name
-         " rt_ffi_ptr_add rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_u64 rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be ")))
+         " rt_ffi_ptr_add rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_u64 rt_ffi_write_u64 rt_ffi_read_ptr rt_ffi_write_ptr rt_ffi_write_i64 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_write_i32 rt_ffi_read_u16 rt_ffi_write_u16 rt_ffi_read_u8 rt_ffi_write_u8 rt_ffi_read_u32_be rt_ffi_write_u32_be rt_ffi_read_u64_be rt_ffi_write_u64_be ")))
 
 ;; Shared helper: wrap pre-untagged `base` as `ptr` (`(l.i64.to.ptr base)`) and untag signed byte offset `wo`.
 (def xa-air-l-emit-ffi-base-off (base wo st)
@@ -506,17 +506,18 @@
              (stf (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car fwr))))) nil nil) (cdr fwr))))
         (xa-air-l-emit-ffi-cold-join rt-name vnames b-cold b-join stf)))))
 
-;; Lower unsigned 64-bit FFI ops (`rt_ffi_read_u64`, `rt_ffi_read_u64_be`, `rt_ffi_write_u64_be`) to inline AIR-L.
+;; Lower unsigned 64-bit FFI ops (`rt_ffi_read/write_u64`, `rt_ffi_read/write_ptr`, `rt_ffi_read/write_u64_be`) to inline AIR-L.
 (def- xa-air-l-emit-ffi-u64-be (rt-name wp base offv vnames b-cold b-join st0)
-  (if (equal rt-name "rt_ffi_write_u64_be")
-    (let* ((gr (xa-air-l-emit-ffi-addr-guard wp base offv nil b-cold st0))
+  (if (or (equal rt-name "rt_ffi_write_u64") (equal rt-name "rt_ffi_write_u64_be") (equal rt-name "rt_ffi_write_ptr"))
+    (let* ((be-p (equal rt-name "rt_ffi_write_u64_be"))
+           (gr (xa-air-l-emit-ffi-addr-guard wp base offv nil b-cold st0))
            (vr (xa-air-l-emit-ffi-val-guard (nth 2 vnames) nil b-cold (nth 3 gr)))
            (ok (xa-air-l-emit1 "ffq" "b1" "l.ge" (list (list 'var (car vr)) (xa-air-iop 0)) (cdr vr)))
            (bok (xa-air-l-fresh-blk "ffok_" (cdr ok)))
            (st1 (xa-air-l-close-blk (xa-air-mk-term "br" (list (list 'var (car ok)) (list 'blk-ref (car bok) nil) (list 'blk-ref b-cold nil)) nil nil) (cdr bok)))
            (bo (xa-air-l-emit-ffi-base-off (nth 1 gr) (nth 2 gr) (xa-air-l-open-blk (car bok) nil nil st1)))
            (iv (xa-air-l-emit1 "ffi" "i64" "l.shr" (list (list 'var (car vr)) (xa-air-iop 3)) (nth 2 bo)))
-           (sw (xa-air-l-emit1 "ffbs" "i64" "l.bswap" (list (list 'var (car iv))) (cdr iv)))
+           (sw (if be-p (xa-air-l-emit1 "ffbs" "i64" "l.bswap" (list (list 'var (car iv))) (cdr iv)) iv))
            (sts (xa-air-l-emit-0 "l.storex"
                   (list (list 'imm-type "i64") (list 'var (nth 0 bo)) (list 'var (nth 1 bo))
                         (xa-air-iop 1) (xa-air-iop 0) (list 'var (car sw))) (cdr sw)))
@@ -538,7 +539,7 @@
            (stf (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref b-join (list (list 'var (car fwr))))) nil nil) (cdr fwr))))
       (xa-air-l-emit-ffi-cold-join rt-name vnames b-cold b-join stf))))
 
-;; Lower scalar integer FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read-i64-fx`, `ffi-read-u64`, `ffi-read/write-i32/u32/u16`, `ffi-read/write-u32/u64-be`, `ffi-read/write-u8`) to inline AIR-L fast paths,
+;; Lower scalar integer FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64/u64/ptr`, `ffi-read-i64-fx`, `ffi-read/write-i32/u32/u16`, `ffi-read/write-u32/u64-be`, `ffi-read/write-u8`) to inline AIR-L fast paths,
 ;; using `call.rt rt_ffi_*` on edge cases and, for memory accesses, in a Tier-1 sandbox (its entry gate refuses).
 (def xa-air-l-emit-ffi-scalar (rt-name vnames st)
   (let* ((bc (xa-air-l-fresh-blk "ffcl_" st)) (bj (xa-air-l-fresh-blk "ffjn_" (cdr bc)))
@@ -552,7 +553,9 @@
            (equal rt-name "rt_ffi_read_i32") (equal rt-name "rt_ffi_read_u32") (equal rt-name "rt_ffi_write_i32")
            (equal rt-name "rt_ffi_read_u32_be") (equal rt-name "rt_ffi_write_u32_be"))
        (xa-air-l-emit-ffi-i32 rt-name wp base offv vnames b-cold b-join st0))
-      ((or (equal rt-name "rt_ffi_read_u64") (equal rt-name "rt_ffi_read_u64_be") (equal rt-name "rt_ffi_write_u64_be"))
+      ((or (equal rt-name "rt_ffi_read_u64") (equal rt-name "rt_ffi_write_u64")
+           (equal rt-name "rt_ffi_read_ptr") (equal rt-name "rt_ffi_write_ptr")
+           (equal rt-name "rt_ffi_read_u64_be") (equal rt-name "rt_ffi_write_u64_be"))
        (xa-air-l-emit-ffi-u64-be rt-name wp base offv vnames b-cold b-join st0))
       (ptr-add-p
        (let* ((gr (xa-air-l-emit-ffi-addr-guard wp nil offv t b-cold st0))
@@ -836,7 +839,10 @@
       (let ((r (xa-air-l-emit-mv "r" eff-mv "call.rt" call-args attrs st1)))
         (xa-air-l-return (list 'mv (car r) nil "call") in-tail want-mv kstk (cdr r))))
      ((and (xa-air-l-ffi-inline-p rt-name)
-           (not (and (equal rt-name "rt_ffi_ptr_add") (xa-sb-has-p " ?wasm" (xa-air-l-st-fnsigs st1)))))
+           (not (and (or (equal rt-name "rt_ffi_ptr_add")
+                         (equal rt-name "rt_ffi_read_ptr")
+                         (equal rt-name "rt_ffi_write_ptr"))
+                     (xa-sb-has-p " ?wasm" (xa-air-l-st-fnsigs st1)))))
       (let ((r (xa-air-l-emit-ffi-scalar rt-name vnames st1)))
         (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
      (t
