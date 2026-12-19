@@ -1,0 +1,629 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/leaf_t2_crc32_user_fuse_test.aln -- End-to-end pure-OSS regression suite pinning:
+;;;   1. Bottom-tested spliced Leaf C-ABI loops with IPA-UB/KB mask elision (zero Tier-2 hot bailout)
+;;;      and hoisted right-shift non-negativity (`fxshr r 26`) from spliced helpers.
+;;;   2. CRC32 tagged mask + compare without untag->mask->retag roundtrip on x86-64 and AArch64.
+;;;   3. User-mode streaming x86-64 assembler fusions on `--lib --out-obj` user object streams
+;;;      (3B andl, 1B leave, fused gs:0x1f8 stack guard, cmp [mem], imm, -O2 == -O2 -g byte identity,
+;;;       exact ELF64 relocations, and `--lib-shared-rt` user streaming).
+
+(import sh :as sh)
+(import str :as s)
+
+;; Run argv with a 180s timeout; returns (rc stdout stderr).
+(def- run-cmd ((argv (list str))) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-timeout 180 nil argv ""))
+
+;; Print PASS or FAIL for one check and return 0 (pass) or 1 (fail).
+(def- chk ((name str) (ok bool) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) 0)
+    (progn (print (cat "  [FAIL] " name ": " detail)) 1)))
+
+;; Find a host tool via env override, PATH search, or fallback paths.
+(def- find-tool ((env str) (names (list str)) (fbs (list str))) -> (? str) (!fs-ro !exec)
+  (let ((v (sh/getenv env)))
+    (if (and (stringp v) (sh/file-p v)) v (find-tool-scan names fbs))))
+
+;; Scan PATH (`sh/which`) then fallback paths for a host tool executable.
+(def- find-tool-scan ((names (list str)) (fbs (list str))) -> (? str) (!fs-ro !exec)
+  (cond
+    ((pairp names)
+     (let ((p (sh/which (car names))))
+       (if (and (stringp p) (fx> (len p) 0)) p (find-tool-scan (cdr names) fbs))))
+    ((pairp fbs)
+     (if (sh/file-p (car fbs)) (car fbs) (find-tool-scan nil (cdr fbs))))
+    (t nil)))
+
+;; Target 1 source: bottom-tested spliced loop with IPA-UB/KB mask elision + hoisted `fxshr r 26` helper.
+(def- t1-source () -> str
+  (cat
+    "(def- code-in-band? ((v i64)) -> bool (and (fx>= v 12) (fx< v 36) (not (fx= v 31))))\n"
+    "(def- code-default? ((v i64)) -> bool (fx= v 13))\n"
+    "(def- mask-bit-set? ((mask i64) (v i64)) -> bool\n"
+    "  (if (or (fx< v 0) (fx>= v 36)) nil (fx= (fxand (fxshr mask v) 1) 1)))\n"
+    "(def- should-step? ((use-mask bool) (mask i64) (v i64)) -> bool\n"
+    "  (if (not (code-in-band? v)) nil (if (not use-mask) (code-default? v) (mask-bit-set? mask v))))\n"
+    "(def- next-index ((idx i64) (n i64) (lim i64) (cnt i64) (go bool) (off bool)) -> i64\n"
+    "  (if (or off (not go) (fx<= n 0) (fx>= (fx+ idx 1) n) (and (fx> lim 0) (fx>= cnt lim))) -1 (fx+ idx 1)))\n"
+    "(def- write-pair ((out int) (a i64) (b i64) (c i64) (d i64) (e i64)) -> int !ffi\n"
+    "  (let* ((_0 (ffi-write-i64 out 0 a)) (_1 (ffi-write-i64 out 8 b))) 0))\n"
+    "(def- scan-general ((ptr int) (n i64) (cfg i64) (excl i64) (ml-b i64) (h-t i64)) -> (values i64 i64) !ffi\n"
+    "  (let* ((idx (fxand h-t 65535)) (cnt (fxshr h-t 16)) (v (ffi-read-i32 ptr (fxshl idx 2))))\n"
+    "    (if (and (fx>= v 0) (fx< v 12))\n"
+    "      (values (if (fx= idx 0) 0 (fxor idx (fxor (fxshl cnt 12) 33554432))) v)\n"
+    "      (let* ((did (if (fx> idx 0) 1 0)) (lim (fxand ml-b 65535)) (bud (fx- (fxshr ml-b 16) 1))\n"
+    "             (cm (not (fx= (fxand cfg 68719476736) 0))) (off (not (fx= (fxand cfg 137438953472) 0)))\n"
+    "             (go (should-step? cm cfg v)) (cnt2 (if go (fx+ cnt 1) cnt))\n"
+    "             (nxt (next-index idx n lim cnt2 go off)))\n"
+    "        (if (fx< nxt 0)\n"
+    "          (let ((fl (fxor did (if (and (code-in-band? v) (or (fx= did 1) (and go (not off)))) 2 0))))\n"
+    "            (values (fxor idx (fxor (fxshl cnt2 12) (fxshl fl 25))) v))\n"
+    "          (scan-general ptr n cfg excl (fxor lim (fxshl (fx+ bud 1) 16)) (fxor nxt (fxshl cnt2 16))))))))\n"
+    "(def- scan-fast ((ptr int) (n i64) (w i64) (lim i64) (idx i64) (tt i64) (out int)) -> int !ffi\n"
+    "  (let ((v (ffi-read-i32 ptr (fxshl (fxand idx 4095) 2))))\n"
+    "    (if (and (fx>= v 0) (fx< v 12))\n"
+    "      (write-pair out idx v (fxshr tt 24) (if (fx= idx 0) 0 1) 0)\n"
+    "      (let* ((go (mask-bit-set? w v))\n"
+    "             (tt2 (if go (fx+ tt (fxand (fxshr w v) 16777216)) tt))\n"
+    "             (nxt (next-index idx n lim (fxshr tt2 24) go nil)))\n"
+    "        (if (fx< nxt 0)\n"
+    "          (write-pair out idx v (fxshr tt2 24) (if (fx> idx 0) 1 0)\n"
+    "                      (if (and (code-in-band? v) (or (fx> idx 0) go)) 1 0))\n"
+    "          (scan-fast ptr n w lim nxt tt2 out))))))\n"
+    "(def oss-t2-hot-bailout-v1 ((flag int) (mask int) (ptr int) (n int) (lim int) (out int)) -> int !ffi\n"
+    "  (if (or (= out 0) (= ptr 0) (not (fixnump flag)) (not (fixnump n)) (not (fixnump mask))\n"
+    "          (not (fixnump lim)) (fx<= n 0) (fx> n 4096))\n"
+    "    -1\n"
+    "    (let* ((use-fast (fx= flag 1)) (ml (if (or (fx<= lim 0) (fx>= lim n)) 0 lim)))\n"
+    "      (if use-fast\n"
+    "        (scan-fast ptr n mask ml 0 0 out)\n"
+    "        (bind ((htf i64) (fv i64)) (scan-general ptr n mask 0 ml 0)\n"
+    "          (write-pair out (fxand htf 4095) fv (fxand (fxshr htf 12) 8191)\n"
+    "                      (fxand (fxshr htf 25) 1) (fxand (fxshr htf 26) 1)))))))\n"
+    "(def- find-bottom ((ptr int) (n i64) (i i64) (acc i64)) -> i64 !ffi\n"
+    "  (let ((v (ffi-read-i32 ptr (fxshl i 2))))\n"
+    "    (if (fx= v 0)\n"
+    "      (fxor (fxand acc 67108863) (fxshl i 26))\n"
+    "      (let ((nxt (fx+ i 1)))\n"
+    "        (if (fx>= nxt n) -1 (find-bottom ptr n nxt (fx+ acc v)))))))\n"
+    "(def- caller-bottom ((ptr int) (tbl int) (n int)) -> int !ffi\n"
+    "  (if (or (= ptr 0) (= tbl 0) (not (fixnump n)) (fx<= n 0) (fx> n 4096))\n"
+    "    -1\n"
+    "    (let* ((r (find-bottom ptr n 0 0)) (ti (fxshr r 26)))\n"
+    "      (if (fx< r 0) ti (ffi-read-i32 tbl (fxshl ti 2))))))\n"
+    "(export-c \"oss_t2_hot_bailout_v1\" oss-t2-hot-bailout-v1\n"
+    "  ((flag int) (mask int) (ptr c-ptr) (n int) (lim int) (out c-ptr)) -> int :on-error -1)\n"
+    "(export-c \"oss_bottom_shr26\" caller-bottom\n"
+    "  ((ptr c-ptr) (tbl c-ptr) (n int)) -> int :on-error -1)\n"))
+
+;; Target 2 source: CRC32 tagged mask + compare + Newton-Raphson mod31 fallback.
+(def- t2-source () -> str
+  (cat
+    "(def- nr-step ((y int) (d int)) -> int\n"
+    "  (let ((z (u64- (u64 2147483648) (u64-shr (u64* d y) 31)))) (u64-shr (u64* y z) 30)))\n"
+    "(def- u64->fx ((x int)) -> i64 (if (fixnump x) x 0))\n"
+    "(def- mod31-u64 ((c i64) (n i64)) -> i64\n"
+    "  (let* ((l (fx- 64 (i64-clz n))) (un (u64 n)) (d (u64-shl un (fx- 31 l))) (k (fx+ 28 l))\n"
+    "         (y0 (u64- (u64 757935405) (u64-shr (u64* d (u64 505290270)) 31)))\n"
+    "         (y1 (nr-step y0 d)) (y2 (nr-step y1 d))\n"
+    "         (r1 (u64- (u64 c) (u64* (u64-shr (u64* (u64 c) y2) k) un)))\n"
+    "         (r2 (u64- r1 (u64* (u64-shr (u64* r1 y2) k) un))))\n"
+    "    (u64->fx (u64-and (if (u64>= r2 un) (u64- r2 un) r2) 2147483647))))\n"
+    "(def- oss-crc32-mod-v1 ((ptr int) (len int) (n int)) -> int !ffi\n"
+    "  (if (or (not (fixnump n)) (fx<= n 0) (fx> n 4294967295)\n"
+    "          (not (fixnump len)) (fx< len 0) (fx> len 16777216) (and (fx> len 0) (= ptr 0)))\n"
+    "    -1\n"
+    "    (if (fx= len 0) 0\n"
+    "      (let ((c (fxand (ffi-crc32 ptr len 0) 2147483647)))\n"
+    "        (if (fx< c n) c (mod31-u64 c n))))))\n"
+    "(export-c \"oss_crc32_mod_v1\" oss-crc32-mod-v1\n"
+    "  ((ptr c-ptr) (len int) (n int)) -> int :on-error -1)\n"))
+
+;; Target 3 source: user functions in `--lib --out-obj` exercising user-mode streaming fusions,
+;; RIP-relative `.rodata` string refs (zero symbol addend, no `lea-tag` fusion), and external PLT32 calls.
+(def- t3-source () -> str
+  (cat
+    "(extern-c oss-host-bump \"oss_host_bump\" ((x i64)) -> i64)\n"
+    "(def- sum-list ((xs (list i64)) (acc i64)) -> i64\n"
+    "  (if (pairp xs)\n"
+    "    (sum-list (cdr xs) (fx+ acc (car xs)))\n"
+    "    acc))\n"
+    "(def- str-byte ((s str) (i i64)) -> i64\n"
+    "  (char-code-at s i))\n"
+    "(def oss-user-fuse-v1 ((n int)) -> int !ffi\n"
+    "  (if (or (not (fixnump n)) (fx< n 0) (fx> n 64))\n"
+    "    -1\n"
+    "    (fx+ (oss-host-bump (sum-list (list n (fx+ n 1) (fx+ n 2)) 0))\n"
+    "         (str-byte (if (fx= (fxand n 1) 0) \"alpha012\" \"beta3456\") (fxand n 7)))))\n"
+    "(export-c \"oss_user_fuse_v1\" oss-user-fuse-v1 ((n int)) -> int :on-error -1)\n"))
+
+;; C host verifying runtime outputs for Target 1 and Target 2.
+(def- host-t1-c () -> str
+  (cat
+    "#include <stdint.h>\n#include <stdio.h>\n"
+    "extern int64_t oss_alien_lib_init(void);\n"
+    "extern int64_t oss_t2_hot_bailout_v1(int64_t, int64_t, const void*, int64_t, int64_t, void*);\n"
+    "extern int64_t oss_bottom_shr26(const void*, const void*, int64_t);\n"
+    "int main(void) {\n"
+    "  if (oss_alien_lib_init() != 0) return 10;\n"
+    "  int32_t buf[16]; for (int i = 0; i < 15; i++) buf[i] = 13; buf[15] = 5;\n"
+    "  int64_t out[2] = {0, 0}; int64_t mask = (1LL << 13) | (1LL << 24);\n"
+    "  if (oss_t2_hot_bailout_v1(1, mask, buf, 16, 0, out) != 0) return 11;\n"
+    "  if (out[0] != 15 || out[1] != 5) return 12;\n"
+    "  if (oss_t2_hot_bailout_v1(0, mask, buf, 16, 0, out) != 0) return 13;\n"
+    "  if (out[0] != 15 || out[1] != 5) return 14;\n"
+    "  if (oss_t2_hot_bailout_v1(1, mask, buf, 0, 0, out) != -1) return 15;\n"
+    "  if (oss_t2_hot_bailout_v1(1, mask, buf, 4097, 0, out) != -1) return 16;\n"
+    "  int32_t sbuf[6] = {7, 9, 11, 0, 1, 2}; int32_t tbl[6] = {100, 200, 300, 4242, 500, 600};\n"
+    "  if (oss_bottom_shr26(sbuf, tbl, 6) != 4242) return 17;\n"
+    "  int32_t nbuf[4] = {1, 2, 3, 4};\n"
+    "  if (oss_bottom_shr26(nbuf, tbl, 4) != -1) return 18;\n"
+    "  return 0;\n}\n"))
+
+;; C host verifying runtime outputs for Target 2.
+(def- host-t2-c () -> str
+  (cat
+    "#include <stdint.h>\n#include <string.h>\n"
+    "extern int64_t oss_alien_lib_init(void);\n"
+    "extern int64_t oss_crc32_mod_v1(const void*, int64_t, int64_t);\n"
+    "int main(void) {\n"
+    "  if (oss_alien_lib_init() != 0) return 20;\n"
+    "  const char *msg = \"hello world 12345678\";\n"
+    "  int64_t len = (int64_t)strlen(msg);\n"
+    "  int64_t c = oss_crc32_mod_v1(msg, len, 2147483647LL);\n"
+    "  if (c != 1527570071LL) return 21;\n"
+    "  int64_t m = oss_crc32_mod_v1(msg, len, 1000LL);\n"
+    "  if (m != 1572690511LL) return 22;\n"
+    "  if (oss_crc32_mod_v1(msg, 0, 1000LL) != 0) return 23;\n"
+    "  if (oss_crc32_mod_v1(0, 4, 1000LL) != -1) return 24;\n"
+    "  if (oss_crc32_mod_v1(msg, len, 0) != -1) return 25;\n"
+    "  return 0;\n}\n"))
+
+;; C host verifying runtime outputs for Target 3.
+(def- host-t3-c () -> str
+  (cat
+    "#include <stdint.h>\n"
+    "extern int64_t oss_alien_lib_init(void);\n"
+    "extern int64_t oss_user_fuse_v1(int64_t);\n"
+    "int64_t oss_host_bump(int64_t x) { return x + 7; }\n"
+    "int main(void) {\n"
+    "  if (oss_alien_lib_init() != 0) return 30;\n"
+    "  if (oss_user_fuse_v1(10) != 152) return 31;\n"
+    "  if (oss_user_fuse_v1(1) != 114) return 32;\n"
+    "  if (oss_user_fuse_v1(0) != 107) return 33;\n"
+    "  if (oss_user_fuse_v1(-1) != -1) return 34;\n"
+    "  return 0;\n}\n"))
+
+;; Extract section hex dump via readelf for byte-identity checks.
+(def- sec-hex ((readelf str) (sec str) (obj str)) -> str (!fs-ro !exec)
+  (let ((r (run-cmd (list readelf "-x" sec obj))))
+    (if (fx= (at r 0) 0) (at r 1) "")))
+
+;; Disassemble one symbol cleanly via llvm-objdump.
+(def- disasm-sym ((objdump str) (sym str) (obj str)) -> (tuple i64 str str) (!fs-ro !exec)
+  (run-cmd (list objdump "-d" (cat "--disassemble-symbols=" sym) obj)))
+
+;; Parse non-empty hexadecimal string `h` (optional 0x prefix) into a non-negative i64, or -1 if malformed.
+(def- parse-hex-loop ((h str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((c (byte h i))
+           (d (cond
+                ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                (t -1))))
+      (if (fx< d 0) -1 (parse-hex-loop h (fx+ i 1) n (fx+ (fxshl acc 4) d))))))
+
+;; Parse non-empty hexadecimal string `h` (with or without 0x prefix) into i64, or -1 on error.
+(def- parse-hex ((h str)) -> i64
+  (let* ((n (len h))
+         (st (if (and (fx>= n 2) (fx= (byte h 0) 48) (or (fx= (byte h 1) 120) (fx= (byte h 1) 88))) 2 0)))
+    (if (fx>= st n) -1 (parse-hex-loop h st n 0))))
+
+;; Parse decimal or 0x-prefixed hex symbol size from `readelf -sW`, returning -1 on error.
+(def- parse-sym-sz ((tok str)) -> i64
+  (if (or (s/starts-with tok "0x") (s/starts-with tok "0X"))
+    (parse-hex tok)
+    (let ((v (s/parse-uint tok)))
+      (if (null v) -1 v))))
+
+;; Find the streamed user `xfn_*` FUNC symbol in `readelf -sW` lines; returns `(list name st_value st_size)` or nil.
+(def- find-xfn-sym ((lines (list str))) -> (? (list any))
+  (if (null lines)
+    nil
+    (let ((ts (s/split-ws (car lines))))
+      (if (and (fx>= (len ts) 8)
+               (equal (nth 3 ts) "FUNC")
+               (s/starts-with (nth 7 ts) "xfn_"))
+        (let ((val (parse-hex (nth 1 ts)))
+              (sz (parse-sym-sz (nth 2 ts))))
+          (if (and (fx>= val 0) (fx> sz 0))
+            (list (nth 7 ts) val sz)
+            (find-xfn-sym (cdr lines))))
+        (find-xfn-sym (cdr lines))))))
+
+;; Find the ELF section header index string (e.g. `"2"` for `.data`) from `readelf -SW` lines.
+(def- find-sec-ndx ((lines (list str)) (sec str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (car lines))
+           (lb (string-find ln "[" 0))
+           (rb (if (fx>= lb 0) (string-find ln "]" (fx+ lb 1)) -1)))
+      (if (and (fx>= lb 0) (fx> rb lb))
+        (let* ((ndx (s/trim (substring ln (fx+ lb 1) rb)))
+               (rest (s/split-ws (substring ln (fx+ rb 1) (len ln)))))
+          (if (and (pairp rest) (equal (car rest) sec))
+            ndx
+            (find-sec-ndx (cdr lines) sec)))
+        (find-sec-ndx (cdr lines) sec)))))
+
+;; Collect distinct `st_value` offsets of all `OBJECT` symbols in section index `ndx` from `readelf -sW` lines.
+(def- collect-sec-obj-offs ((lines (list str)) (ndx str) (acc (list i64))) -> (list i64)
+  (if (or (null lines) (fx= (len ndx) 0))
+    acc
+    (let ((ts (s/split-ws (car lines))))
+      (if (and (fx>= (len ts) 8)
+               (equal (nth 3 ts) "OBJECT")
+               (equal (nth 6 ts) ndx))
+        (let ((val (parse-hex (nth 1 ts))))
+          (collect-sec-obj-offs (cdr lines) ndx
+            (if (and (fx>= val 0) (not (i64-mem-p val acc))) (cons val acc) acc)))
+        (collect-sec-obj-offs (cdr lines) ndx acc)))))
+
+;; Collect `(list sym-name st_value)` records for all `xstr_*` `OBJECT` symbols in `.rodata`.
+(def- collect-xstr-syms ((lines (list str)) (ro-ndx str) (acc (list (list any)))) -> (list (list any))
+  (if (null lines)
+    (reverse acc)
+    (let ((ts (s/split-ws (car lines))))
+      (if (and (fx>= (len ts) 8)
+               (equal (nth 3 ts) "OBJECT")
+               (if (fx> (len ro-ndx) 0) (equal (nth 6 ts) ro-ndx) (not (equal (nth 6 ts) "UND")))
+               (s/starts-with (nth 7 ts) "xstr_"))
+        (let ((val (parse-hex (nth 1 ts))))
+          (collect-xstr-syms (cdr lines) ro-ndx
+            (if (fx>= val 0) (cons (list (nth 7 ts) val) acc) acc)))
+        (collect-xstr-syms (cdr lines) ro-ndx acc)))))
+
+;; Extract distinct `st_value` offsets from `(list sym-name st_value)` records.
+(def- xstr-sym-offs ((xs (list (list any))) (acc (list i64))) -> (list i64)
+  (if (null xs)
+    (reverse acc)
+    (let ((off (nth 1 (car xs))))
+      (xstr-sym-offs (cdr xs) (if (i64-mem-p off acc) acc (cons off acc))))))
+
+;; Look up `st_value` for symbol name `nm` in `(list sym-name st_value)` records, or `-1`.
+(def- find-xstr-off ((nm str) (xs (list (list any)))) -> i64
+  (cond
+    ((null xs) -1)
+    ((equal (nth 0 (car xs)) nm) (nth 1 (car xs)))
+    (t (find-xstr-off nm (cdr xs)))))
+
+;; Resolve each expected `xstr_*` symbol name from `want-syms` to its `st_value` offset in `target-syms`.
+(def- resolve-xstr-offs
+  ((want-syms (list (list any))) (target-syms (list (list any))) (acc (list i64))) -> (list i64)
+  (if (null want-syms)
+    (reverse acc)
+    (let ((off (find-xstr-off (nth 0 (car want-syms)) target-syms)))
+      (resolve-xstr-offs (cdr want-syms) target-syms
+        (if (and (fx>= off 0) (not (i64-mem-p off acc))) (cons off acc) acc)))))
+
+;; True when integer `x` appears in list `xs`.
+(def- i64-mem-p ((x i64) (xs (list i64))) -> bool
+  (cond
+    ((null xs) nil)
+    ((fx= x (car xs)) t)
+    (t (i64-mem-p x (cdr xs)))))
+
+;; True when every expected offset in `want` appears individually in `got`.
+(def- all-offs-in-p ((want (list i64)) (got (list i64))) -> bool
+  (cond
+    ((null want) t)
+    ((not (i64-mem-p (car want) got)) nil)
+    (t (all-offs-in-p (cdr want) got))))
+
+;; Parse `.rela.text` entries from `readelf -rW` lines into `(list off rtype sym addend)` records.
+(def- parse-rela-text ((lines (list str)) (in-sec bool) (acc (list (list any)))) -> (list (list any))
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (cond
+        ((s/starts-with ln "Relocation section '.rela.text'")
+         (parse-rela-text (cdr lines) t acc))
+        ((s/starts-with ln "Relocation section '")
+         (parse-rela-text (cdr lines) nil acc))
+        ((not in-sec)
+         (parse-rela-text (cdr lines) nil acc))
+        (t
+         (let ((ts (s/split-ws ln)))
+           (if (and (fx>= (len ts) 5) (s/starts-with (nth 2 ts) "R_X86_64_"))
+             (let* ((off (parse-hex (nth 0 ts)))
+                    (rtype (nth 2 ts))
+                    (sym (nth 4 ts))
+                    (add (if (fx>= (len ts) 7)
+                           (let ((sg (nth 5 ts)) (mag (parse-hex (nth 6 ts))))
+                             (cond
+                               ((fx< mag 0) 999999)
+                               ((equal sg "-") (fx- 0 mag))
+                               ((equal sg "+") mag)
+                               (t 999999)))
+                           0)))
+               (parse-rela-text (cdr lines) t
+                 (if (fx>= off 0) (cons (list off rtype sym add) acc) acc)))
+             (parse-rela-text (cdr lines) t acc))))))))
+
+;; Filter parsed relocation records strictly to `[lo, hi)`.
+(def- rels-in-range ((rels (list (list any))) (lo i64) (hi i64) (acc (list (list any)))) -> (list (list any))
+  (if (null rels)
+    (reverse acc)
+    (let* ((r (car rels)) (off (nth 0 r)))
+      (rels-in-range (cdr rels) lo hi (if (and (fx>= off lo) (fx< off hi)) (cons r acc) acc)))))
+
+;; Count relocations matching `(rtype, sym, addend)` in `rels`.
+(def- count-rel-exact ((rels (list (list any))) (rtype str) (sym str) (add i64) (n i64)) -> i64
+  (if (null rels)
+    n
+    (let ((r (car rels)))
+      (count-rel-exact (cdr rels) rtype sym add
+        (if (and (equal (nth 1 r) rtype) (equal (nth 2 r) sym) (fx= (nth 3 r) add)) (fx+ n 1) n)))))
+
+;; True when every relocation in `rels` has valid exact addend and target:
+;; - every `R_X86_64_PLT32` targets a named symbol with exact addend `- 4`;
+;; - every named-symbol `R_X86_64_PC32` has exact addend `- 4`;
+;; - every `.rodata` `R_X86_64_PC32` has exact addend `xstr_st_value - 4` (zero symbol addend, never +1/+2);
+;; - every `.data` / `.bss` `R_X86_64_PC32` has exact addend `sym_st_value - 4`;
+;; - any other relocation type, section, or addend fails closed (returns nil).
+(def- all-user-rels-addend-ok-p
+  ((rels (list (list any))) (xstr-offs (list i64)) (data-offs (list i64)) (bss-offs (list i64))) -> bool
+  (if (null rels)
+    t
+    (let* ((r (car rels))
+           (rtype (nth 1 r))
+           (sym (nth 2 r))
+           (add (nth 3 r))
+           (ok (cond
+                 ((and (equal rtype "R_X86_64_PLT32") (not (s/starts-with sym ".")))
+                  (fx= add -4))
+                 ((and (equal rtype "R_X86_64_PC32") (equal sym ".rodata"))
+                  (i64-mem-p (fx+ add 4) xstr-offs))
+                 ((and (equal rtype "R_X86_64_PC32") (equal sym ".data"))
+                  (i64-mem-p (fx+ add 4) data-offs))
+                 ((and (equal rtype "R_X86_64_PC32") (equal sym ".bss"))
+                  (i64-mem-p (fx+ add 4) bss-offs))
+                 ((and (equal rtype "R_X86_64_PC32") (not (s/starts-with sym ".")))
+                  (fx= add -4))
+                 (t nil))))
+      (if ok (all-user-rels-addend-ok-p (cdr rels) xstr-offs data-offs bss-offs) nil))))
+
+;; Collect distinct matched `xstr_*` `.rodata` offsets `(addend + 4)` referenced by `R_X86_64_PC32` relocs in `rels`.
+(def- distinct-rodata-xstr-offs
+  ((rels (list (list any))) (xstr-offs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null rels)
+    (reverse acc)
+    (let* ((r (car rels))
+           (off (fx+ (nth 3 r) 4))
+           (hit (and (equal (nth 1 r) "R_X86_64_PC32")
+                     (equal (nth 2 r) ".rodata")
+                     (i64-mem-p off xstr-offs)
+                     (not (i64-mem-p off acc)))))
+      (distinct-rodata-xstr-offs (cdr rels) xstr-offs (if hit (cons off acc) acc)))))
+
+;; Count `R_X86_64_PC32` relocations in `rels` targeting section `sec` whose `(addend + 4)` hits `sec-offs`.
+(def- count-sec-pc32-rels
+  ((rels (list (list any))) (sec str) (sec-offs (list i64)) (n i64)) -> i64
+  (if (null rels)
+    n
+    (let ((r (car rels)))
+      (count-sec-pc32-rels (cdr rels) sec sec-offs
+        (if (and (equal (nth 1 r) "R_X86_64_PC32")
+                 (equal (nth 2 r) sec)
+                 (i64-mem-p (fx+ (nth 3 r) 4) sec-offs))
+          (fx+ n 1)
+          n)))))
+
+;; Inspect one ELF64 object file via `readelf -SW/-sW/-rW`, returning `(list xfn xstr-syms data-offs bss-offs rels)`.
+(def- inspect-user-obj ((readelf str) (obj str)) -> (list any) (!fs-ro !exec)
+  (let* ((shr (run-cmd (list readelf "-SW" obj)))
+         (shl (if (fx= (at shr 0) 0) (s/split-lines (at shr 1)) nil))
+         (data-ndx (find-sec-ndx shl ".data"))
+         (bss-ndx (find-sec-ndx shl ".bss"))
+         (ro-ndx (find-sec-ndx shl ".rodata"))
+         (sr (run-cmd (list readelf "-sW" obj)))
+         (sl (if (fx= (at sr 0) 0) (s/split-lines (at sr 1)) nil))
+         (xf (find-xfn-sym sl))
+         (xsyms (collect-xstr-syms sl ro-ndx nil))
+         (ds (collect-sec-obj-offs sl data-ndx nil))
+         (bs (collect-sec-obj-offs sl bss-ndx nil))
+         (rr (run-cmd (list readelf "-rW" obj)))
+         (rels (if (and (fx= (at rr 0) 0) (not (null xf)))
+                 (rels-in-range (parse-rela-text (s/split-lines (at rr 1)) nil nil)
+                   (nth 1 xf) (fx+ (nth 1 xf) (nth 2 xf)) nil)
+                 nil)))
+    (list xf xsyms ds bs rels)))
+
+;; Negative checks proving duplicate `xstr_*` targets, bad `.data`/`.bss`/`.rodata`/named addends, and
+;; unknown relocation types or sections all fail closed.
+(def- neg-reloc-checks-ok-p ((xss (list i64)) (ds0 (list i64)) (bs0 (list i64))) -> bool
+  (let ((dup-xstr (if (pairp xss)
+                    (list (list 0 "R_X86_64_PC32" ".rodata" (fx- (car xss) 4))
+                          (list 16 "R_X86_64_PC32" ".rodata" (fx- (car xss) 4)))
+                    nil))
+        (bad-d-add (if (pairp ds0) (fx- (car ds0) 3) -3))
+        (bad-b-add (if (pairp bs0) (fx- (car bs0) 3) -3)))
+    (and (pairp xss)
+         (pairp (cdr xss))
+         (not (all-offs-in-p xss (distinct-rodata-xstr-offs dup-xstr xss nil)))
+         (not (all-user-rels-addend-ok-p (list (list 0 "R_X86_64_PLT32" "oss_host_bump" -3)) xss ds0 bs0))
+         (not (all-user-rels-addend-ok-p (list (list 0 "R_X86_64_PC32" "rt_has_fsgsbase" -2)) xss ds0 bs0))
+         (not (all-user-rels-addend-ok-p (list (list 0 "R_X86_64_PC32" ".rodata" 1)) xss ds0 bs0))
+         (not (all-user-rels-addend-ok-p (list (list 0 "R_X86_64_PC32" ".rodata" 2)) xss ds0 bs0))
+         (not (all-user-rels-addend-ok-p (list (list 0 "R_X86_64_PC32" ".data" bad-d-add)) xss ds0 bs0))
+         (not (all-user-rels-addend-ok-p (list (list 0 "R_X86_64_PC32" ".bss" bad-b-add)) xss ds0 bs0))
+         (not (all-user-rels-addend-ok-p (list (list 0 "R_X86_64_64" ".data" 0)) xss ds0 bs0))
+         (not (all-user-rels-addend-ok-p (list (list 0 "R_X86_64_PC32" ".text" -4)) xss ds0 bs0)))))
+
+;; Verify Target 1 disassembly and live C execution.
+(def- run-target1 ((dir str) (alien str) (objdump str) (cc str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat dir "/t1.aln"))
+         (obj (cat dir "/t1.o"))
+         (hc (cat dir "/t1_host.c"))
+         (hb (cat dir "/t1_host"))
+         (_w1 (write-file src (t1-source)))
+         (_w2 (write-file hc (host-t1-c)))
+         (cr (run-cmd (list alien "--target" "x86-64-linux" "--out-obj" obj
+                            "--lib" "--lib-prefix" "oss_" "--strict-c-abi" "--strict-types"
+                            "--caps" "ffi" "-O2" "--file" src)))
+         (f0 (chk "T1 compiles --lib -O2" (fx= (at cr 0) 0) (at cr 2)))
+         (d1 (disasm-sym objdump "xa_lf_fast_oss_t2_hot_bailout_v1" obj))
+         (dis1 (at d1 1))
+         (f1 (fx+ f0 (chk "T1 xa_lf_fast_oss_t2_hot_bailout_v1 has 0 hot bailouts (Tier-1)"
+                       (and (fx= (at d1 0) 0)
+                            (s/contains dis1 "<xa_lf_fast_oss_t2_hot_bailout_v1>:")
+                            (not (s/contains dis1 "xa_lf_slow_"))
+                            (not (s/contains dis1 "rt_ffi_read"))
+                            (not (s/contains dis1 "$0x7ff8, %rcx")))
+                       dis1)))
+         (d2 (disasm-sym objdump "xa_lf_fast_oss_bottom_shr26" obj))
+         (dis2 (at d2 1))
+         (f2 (fx+ f1 (chk "T1 companion xa_lf_fast_oss_bottom_shr26 Tier-1 (0 bailouts)"
+                       (and (fx= (at d2 0) 0)
+                            (s/contains dis2 "<xa_lf_fast_oss_bottom_shr26>:")
+                            (not (s/contains dis2 "xa_lf_slow_"))
+                            (not (s/contains dis2 "rt_ffi_read")))
+                       dis2)))
+         (lr (run-cmd (list cc "-O2" hc obj "-lpthread" "-lm" "-ldl" "-o" hb)))
+         (rr (if (fx= (at lr 0) 0) (run-cmd (list hb)) lr)))
+    (fx+ f2 (chk "T1 live C host parity" (and (fx= (at lr 0) 0) (fx= (at rr 0) 0)) (cat (at lr 2) (at rr 2))))))
+
+;; Verify Target 2 disassembly (x86-64 + AArch64) and live C execution.
+(def- run-target2 ((dir str) (alien str) (objdump str) (cc str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat dir "/t2.aln"))
+         (objx (cat dir "/t2_x64.o"))
+         (obja (cat dir "/t2_a64.o"))
+         (hc (cat dir "/t2_host.c"))
+         (hb (cat dir "/t2_host"))
+         (_w1 (write-file src (t2-source)))
+         (_w2 (write-file hc (host-t2-c)))
+         (cx (run-cmd (list alien "--target" "x86-64-linux" "--out-obj" objx
+                            "--lib" "--lib-prefix" "oss_" "--strict-c-abi" "--strict-types"
+                            "--caps" "ffi" "-O2" "--file" src)))
+         (ca (run-cmd (list alien "--target" "aarch64-linux" "--out-obj" obja
+                            "--lib" "--lib-prefix" "oss_" "--strict-c-abi" "--strict-types"
+                            "--caps" "ffi" "-O2" "--file" src)))
+         (f0 (chk "T2 compiles x86-64 and AArch64 --lib -O2" (and (fx= (at cx 0) 0) (fx= (at ca 0) 0))
+               (cat (at cx 2) (at ca 2))))
+         (dx (disasm-sym objdump "xa_cz_oss_crc32_mod_v1_0" objx))
+         (disx (at dx 1))
+         (f1 (fx+ f0 (chk "T2 x86-64 tight 3-insn tagged mask (no untag->mask->retag)"
+                       (and (fx= (at dx 0) 0)
+                            (s/contains disx "$0x3fffffff8")
+                            (not (s/contains disx "0x7fffffff, %rax\n")))
+                       disx)))
+         (da (run-cmd (list objdump "-d" obja)))
+         (disa (at da 1))
+         (f2 (fx+ f1 (chk "T2 AArch64 tight 2-insn tagged mask (no ubfx+lsl roundtrip)"
+                       (and (fx= (at da 0) 0)
+                            (s/contains disa "#0x3fffffff8")
+                            (not (s/contains disa "ubfx\tx0, x0, #3, #31")))
+                       "missing #0x3fffffff8 or unexpected ubfx")))
+         (lr (run-cmd (list cc "-O2" hc objx "-lpthread" "-lm" "-ldl" "-o" hb)))
+         (rr (if (fx= (at lr 0) 0) (run-cmd (list hb)) lr)))
+    (fx+ f2 (chk "T2 live C host parity" (and (fx= (at lr 0) 0) (fx= (at rr 0) 0)) (cat (at lr 2) (at rr 2))))))
+
+;; Verify Target 3 user-mode fusions on `--lib --out-obj`, `-g` byte-identity, exact user-fn relocs, and `--lib-shared-rt`.
+(def- run-target3 ((dir str) (alien str) (objdump str) (readelf str) (cc str)) -> i64 (!io !fs !exec)
+  (let* ((src (cat dir "/t3.aln"))
+         (obj (cat dir "/t3.o"))
+         (objg (cat dir "/t3_g.o"))
+         (objs (cat dir "/t3_srt.o"))
+         (hc (cat dir "/t3_host.c"))
+         (hb (cat dir "/t3_host"))
+         (_w1 (write-file src (t3-source)))
+         (_w2 (write-file hc (host-t3-c)))
+         (c0 (run-cmd (list alien "--target" "x86-64-linux" "--out-obj" obj
+                            "--lib" "--lib-prefix" "oss_" "--strict-c-abi" "--strict-types"
+                            "--caps" "ffi" "-O2" "--file" src)))
+         (cg (run-cmd (list alien "--target" "x86-64-linux" "--out-obj" objg
+                            "--lib" "--lib-prefix" "oss_" "--strict-c-abi" "--strict-types"
+                            "--caps" "ffi" "-O2" "-g" "--file" src)))
+         (cs (run-cmd (list alien "--target" "x86-64-linux" "--out-obj" objs
+                            "--lib" "--lib-shared-rt" "--lib-prefix" "oss_" "--strict-c-abi"
+                            "--strict-types" "--caps" "ffi" "-O2" "--file" src)))
+         (f0 (chk "T3 compiles --lib -O2, -O2 -g, and --lib-shared-rt"
+               (and (fx= (at c0 0) 0) (fx= (at cg 0) 0) (fx= (at cs 0) 0))
+               (cat (at c0 2) (at cg 2) (at cs 2))))
+         (m0 (inspect-user-obj readelf obj))
+         (xf0 (nth 0 m0))
+         (xsyms0 (nth 1 m0))
+         (xs0 (xstr-sym-offs xsyms0 nil))
+         (ds0 (nth 2 m0))
+         (bs0 (nth 3 m0))
+         (rels0 (nth 4 m0))
+         (ms (inspect-user-obj readelf objs))
+         (xfs (nth 0 ms))
+         (xsymss (nth 1 ms))
+         (xss (xstr-sym-offs xsymss nil))
+         (dss (nth 2 ms))
+         (bss (nth 3 ms))
+         (relss (nth 4 ms))
+         (exp-xs0 (resolve-xstr-offs xsymss xsyms0 nil))
+         (matched0 (distinct-rodata-xstr-offs rels0 xs0 nil))
+         (matcheds (distinct-rodata-xstr-offs relss xss nil))
+         (d0 (if (null xf0) #(1 "" "missing xfn sym") (disasm-sym objdump (nth 0 xf0) obj)))
+         (dis (at d0 1))
+         (f1 (fx+ f0 (chk "T3 streamed user fn has 3B andl + 1B leave + fused gs:0x1f8 cmpq"
+                       (and (fx= (at d0 0) 0)
+                            (s/contains dis "leave")
+                            (s/contains dis "cmpq\t%gs:0x1f8, %rsp")
+                            (s/contains dis ": 83 e"))
+                       "missing expected user-mode fusions in streamed user function")))
+         (t0 (sec-hex readelf ".text" obj))
+         (tg (sec-hex readelf ".text" objg))
+         (n0 (sec-hex readelf ".note.alien.leaf" obj))
+         (ng (sec-hex readelf ".note.alien.leaf" objg))
+         (f2 (fx+ f1 (chk "T3 -O2 and -O2 -g have byte-identical .text and .note.alien.leaf"
+                       (and (fx> (len t0) 0) (equal t0 tg) (fx> (len n0) 0) (equal n0 ng))
+                       "section mismatch between -O2 and -O2 -g")))
+         (f3 (fx+ f2 (chk "T3 --lib streamed user fn exact R_X86_64_PLT32/PC32 relocs & -4 addends"
+                       (and (not (null xf0))
+                            (fx= (count-rel-exact rels0 "R_X86_64_PLT32" "oss_host_bump" -4 0) 1)
+                            (fx>= (count-sec-pc32-rels rels0 ".data" ds0 0) 1)
+                            (fx= (len exp-xs0) 2)
+                            (all-offs-in-p exp-xs0 matched0)
+                            (fx= (len matched0) (len exp-xs0))
+                            (all-user-rels-addend-ok-p rels0 xs0 ds0 bs0))
+                       (str rels0))))
+         (f4 (fx+ f3 (chk "T3 --lib-shared-rt streamed user fn exact PC32/PLT32 relocs & -4 addends"
+                       (and (not (null xfs))
+                            (fx>= (count-rel-exact relss "R_X86_64_PC32" "rt_has_fsgsbase" -4 0) 1)
+                            (fx>= (count-rel-exact relss "R_X86_64_PC32" ".rodata" -4 0) 1)
+                            (fx= (len xss) 2)
+                            (all-offs-in-p xss matcheds)
+                            (fx= (len matcheds) (len xss))
+                            (fx= (count-rel-exact relss "R_X86_64_PLT32" "oss_host_bump" -4 0) 1)
+                            (fx>= (count-rel-exact relss "R_X86_64_PLT32" "rt_alloc" -4 0) 1)
+                            (all-user-rels-addend-ok-p relss xss dss bss)
+                            (neg-reloc-checks-ok-p xss ds0 bs0))
+                       (str relss))))
+         (lr (run-cmd (list cc "-O2" hc obj "-lpthread" "-lm" "-ldl" "-o" hb)))
+         (er (if (fx= (at lr 0) 0) (run-cmd (list hb)) lr)))
+    (fx+ f4 (chk "T3 live C host parity" (and (fx= (at lr 0) 0) (fx= (at er 0) 0)) (cat (at lr 2) (at er 2))))))
+
+;; CLI entry point running all three regression targets in an isolated temp directory.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (if (sh/file-p "build/alien") "build/alien" "./build/alien"))
+         (objdump (find-tool "LLVM_OBJDUMP" (list "llvm-objdump") (list "/opt/llvm/bin/llvm-objdump" "/usr/bin/llvm-objdump")))
+         (readelf (find-tool "READELF" (list "readelf" "llvm-readelf") (list "/usr/bin/readelf" "/opt/llvm/bin/llvm-readelf" "/usr/bin/llvm-readelf")))
+         (cc (find-tool "CC" (list "gcc" "clang" "cc") (list "/usr/bin/gcc" "/usr/bin/clang"))))
+    (if (or (null objdump) (null readelf) (null cc))
+      (progn (print "[SKIP] missing llvm-objdump, readelf, or cc") 0)
+      (sh/with-temp-dir "leaf_t2_crc32_user_fuse"
+        (lambda ((dir str)) -> i64
+          (let* ((f1 (run-target1 dir alien objdump cc))
+                 (f2 (run-target2 dir alien objdump cc))
+                 (f3 (run-target3 dir alien objdump readelf cc))
+                 (tot (fx+ f1 (fx+ f2 f3))))
+            (if (fx= tot 0)
+              (progn (print "ALL PASSED (leaf_t2_crc32_user_fuse_test)") 0)
+              (progn (print-err (cat "FAILED count=" (str tot))) 1))))))))
