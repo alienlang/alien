@@ -2365,12 +2365,31 @@
         (if (xa-be-leaf-rw-excl-missing-p (nth 0 (nth 0 res)) (get (nth 0 (nth 0 res)) "r8ncro-excl")) nil res)))))
 
 ;; Search-only profitability gate for `R8nc`-assisted clones: rejects degenerate error-only stubs that ONLY return
-;; negative error constants/phis with zero return-reaching foreign memory ops and zero non-negative fast-path returns.
+;; negative error constants/phis (even if an error branch writes an output-length pointer before returning `-2`).
 (def- xa-be-leaf-ub-r8nc-profitable-p (ref)
-  (or (xa-be-leaf-ub-has-ret-mem-op-p ref (get ref "order")) (let* ((ra (xa-be-leaf-rw-an ref)) (an (cdr ra)))
-        (and (not (eq an 'fail)) (xa-be-leaf-ub-has-good-ret-p (car ra) an (get ref "order") nil)))))
+  (let ((cret (get ref "cret")) (ns0 (get ref "order")))
+    (if (and (or (equal cret "void") (equal cret "f64")) (xa-be-leaf-ub-has-ret-mem-op-p ref ns0)) t
+      (let* ((ra (xa-be-leaf-rw-an ref)) (an (cdr ra)) (r1 (car ra)) (ns (get r1 "order")))
+        (and (not (eq an 'fail))
+             (or (and (xa-be-leaf-ub-has-nonneg-ret-p r1 an ns) (xa-be-leaf-ub-has-ret-mem-op-p r1 ns))
+                 (xa-be-leaf-ub-has-good-ret-p r1 an ns nil)))))))
+;; True when `ref` returns `void`/`f64`, or at least one `ret` block can return a non-negative integer (`hi >= 0`).
+(def- xa-be-leaf-ub-has-nonneg-ret-p (ref an ns)
+  (let ((cret (get ref "cret")))
+    (if (or (equal cret "void") (equal cret "f64")) t (xa-be-leaf-ub-nonneg-ret-scan ref an ns))))
+;; Scan `ns` for a `ret` block whose returned interval upper bound or immediate is non-negative.
+(def- xa-be-leaf-ub-nonneg-ret-scan (ref an ns)
+  (if (null ns) nil
+    (let* ((bn (car ns)) (b (xa-be-leaf-rw-blk ref bn))
+           (ta (if (equal (xa-be-leaf-rw-top b) "ret") (xa-air-term-args (xa-be-leaf-rb-term b)) nil))
+           (o (if (pairp ta) (car ta) nil)))
+      (cond ((null o) (xa-be-leaf-ub-nonneg-ret-scan ref an (cdr ns)))
+            ((and (pairp o) (eq (car o) 'var) (>= (xa-be-leaf-iv-hi (xa-be-leaf-rw-av an bn o)) 0)) t)
+            ((and (pairp o) (eq (car o) 'imm-i) (numberp (nth 1 o)) (>= (nth 1 o) 0)) t)
+            (t (xa-be-leaf-ub-nonneg-ret-scan ref an (cdr ns)))))))
 ;; True when at least one `ret` block is reachable in the CFG from block `bn` (rejects dead-load-then-always-bail stubs).
 (def xa-be-leaf-ub-can-ret-p (ref bn) (xa-be-leaf-ub-can-ret-wl ref (list bn) (put (map) bn t)))
+;; Worklist DFS checking CFG reachability of any `ret` block from `wl`.
 (def- xa-be-leaf-ub-can-ret-wl (ref wl vis)
   (if (null wl) nil (let* ((bn (car wl)) (b (xa-be-leaf-rw-blk ref bn)))
       (cond ((null b) (xa-be-leaf-ub-can-ret-wl ref (cdr wl) vis))
@@ -2381,10 +2400,23 @@
   (if (null rs) (cons wl vis) (let ((t1 (nth 1 (car rs))))
       (xa-be-leaf-ub-can-ret-enq (cdr rs) (if (has vis t1) wl (cons t1 wl)) (put vis t1 t)))))
 
+;; Collect all `ret` block names in `ns` as `(wl . vis)` seeds for reverse reachability (`O(B)`).
+(def- xa-be-leaf-ub-ret-seeds (ref ns wl vis)
+  (if (null ns) (cons wl vis)
+    (let* ((bn (car ns)) (b (xa-be-leaf-rw-blk ref bn))
+           (is-r (and b (equal (xa-be-leaf-rw-top b) "ret"))))
+      (xa-be-leaf-ub-ret-seeds ref (cdr ns) (if is-r (cons bn wl) wl) (if is-r (put vis bn t) vis)))))
+;; True when any block in `ns` that can reach a `ret` block (`ret-vis`) contains a memory op (`O(B + I)`).
+(def- xa-be-leaf-ub-ret-mem-scan (ref ns ret-vis)
+  (cond ((null ns) nil)
+        ((and (has ret-vis (car ns))
+              (xa-be-leaf-ub-is-mem-p (xa-be-leaf-rb-insts (xa-be-leaf-rw-blk ref (car ns))))) t)
+        (t (xa-be-leaf-ub-ret-mem-scan ref (cdr ns) ret-vis))))
+;; True when any memory-bearing block in `ns` can reach a `ret` block via one `O(B + E + I)` reverse BFS.
 (def xa-be-leaf-ub-has-ret-mem-op-p (ref ns)
-  (cond ((null ns) nil) ((and (xa-be-leaf-ub-is-mem-p (xa-be-leaf-rb-insts (xa-be-leaf-rw-blk ref (car ns))))
-              (xa-be-leaf-ub-can-ret-p ref (car ns))) t)
-        (t (xa-be-leaf-ub-has-ret-mem-op-p ref (cdr ns)))))
+  (let* ((rs (xa-be-leaf-ub-ret-seeds ref ns nil (map)))
+         (vis (if (null (car rs)) nil (xa-be-leaf-ub-rev-bfs ref (car rs) (cdr rs)))))
+    (if (null vis) nil (xa-be-leaf-ub-ret-mem-scan ref ns vis))))
 (def xa-be-leaf-ub-has-mem-op-p (ref ns)
   (cond ((null ns) nil) ((xa-be-leaf-ub-is-mem-p (xa-be-leaf-rb-insts (xa-be-leaf-rw-blk ref (car ns)))) t)
         (t (xa-be-leaf-ub-has-mem-op-p ref (cdr ns)))))
@@ -2392,17 +2424,25 @@
   (cond ((null is) nil)
         ((let ((o (xa-be-leaf-rw-op (car is)))) (xa-set-has o " l.load l.loadx l.store l.storex l.memcpy ")) t)
         (t (xa-be-leaf-ub-is-mem-p (cdr is)))))
-(def- xa-be-leaf-ub-has-good-ret-p (ref an ns seen-nonneg)
-  (if (null ns) (fx>= (xa-list-len seen-nonneg) 2)
-    (let* ((bn (car ns)) (b (xa-be-leaf-rw-blk ref bn))
+;; True when `ns` has a `ret` returning a non-negative `var` interval (`hi >= 0`) or `>= 2` distinct non-negative immediates (`O(B)`).
+(def- xa-be-leaf-ub-has-good-ret-p (ref an ns first-nonneg)
+  (if (null ns)
+    nil
+    (let* ((bn (car ns))
+           (b (xa-be-leaf-rw-blk ref bn))
            (ta (if (equal (xa-be-leaf-rw-top b) "ret") (xa-air-term-args (xa-be-leaf-rb-term b)) nil))
            (o (if (pairp ta) (car ta) nil)))
-      (cond ((null o) (xa-be-leaf-ub-has-good-ret-p ref an (cdr ns) seen-nonneg))
+      (cond
+        ((null o) (xa-be-leaf-ub-has-good-ret-p ref an (cdr ns) first-nonneg))
         ((and (pairp o) (eq (car o) 'var)) (if (>= (xa-be-leaf-iv-hi (xa-be-leaf-rw-av an bn o)) 0) t
-           (xa-be-leaf-ub-has-good-ret-p ref an (cdr ns) seen-nonneg)))
+           (xa-be-leaf-ub-has-good-ret-p ref an (cdr ns) first-nonneg)))
         ((and (pairp o) (eq (car o) 'imm-i) (numberp (nth 1 o)) (>= (nth 1 o) 0))
-         (xa-be-leaf-ub-has-good-ret-p ref an (cdr ns) (if (member (nth 1 o) seen-nonneg) seen-nonneg (cons (nth 1 o) seen-nonneg))))
-        (t (xa-be-leaf-ub-has-good-ret-p ref an (cdr ns) seen-nonneg))))))
+         (cond
+           ((null first-nonneg)
+            (xa-be-leaf-ub-has-good-ret-p ref an (cdr ns) (nth 1 o)))
+           ((not (equal (nth 1 o) first-nonneg)) t)
+           (t (xa-be-leaf-ub-has-good-ret-p ref an (cdr ns) first-nonneg))))
+        (t (xa-be-leaf-ub-has-good-ret-p ref an (cdr ns) first-nonneg))))))
 
 ;; Run the unboxer search on fn-pre with optional packed module data `mdata`: `(lfn-unpriv script ref)` or nil.
 (def xa-be-leaf-ub-search-data (fn-pre cps cret mdata) (xa-be-leaf-ub-search-data-opt fn-pre cps cret mdata t))

@@ -1501,18 +1501,30 @@
   (let ((a0 (xa-simd-zclmul (xa-simd-zclmul (xa-simd-zclmul (xa-simd-zclmul acc lo a h 0) dst a h 17) mid a h 1) t a h 16)))
     (xa-simd-gcm-zreduce (xa-simd-zxor a0 mid mid t) lo dst mid t)))
 
+;; Compute H power quads Q0..Q3 (H^16'..H^1') into zmm8, zmm4, zmm2, zmm0 from H^1'..H^4' at `[rsp + 320..383]`,
+;; storing Qk0..Qk3 into `[base + 448..703]` and (when `store-q-p`) Q0..Q3 into `[base + 960..1215]`.
+(def xa-aead-gcm-zhpow16-to (acc base store-q-p)
+  (let* ((a0 (xa-simd-evm (xa-simd-evm (xa-simd-evm (xa-simd-zbcast acc 0 4 368) 2 1 3 0 0 56 0 4 352 16 1) 2 1 3 0 0 56 0 4 336 16 2) 2 1 3 0 0 56 0 4 320 16 3))
+         (a1 (xa-simd-gcm-zmulr (xa-simd-zbcast a0 1 4 368) 2 0 1 3 5 6))
+         (a2 (xa-simd-gcm-zmulr (xa-simd-gcm-zmulr (xa-simd-zshuf64 a1 3 2 2 0) 4 0 3 5 6 7) 8 2 3 9 12 14)))
+    (if store-q-p
+      (xa-simd-zst-q-qk (xa-simd-zst-q-qk (xa-simd-zst-q-qk (xa-simd-zst-q-qk a2 base 960 448 8) base 1024 512 4)
+                          base 1088 576 2) base 1152 640 0)
+      (xa-simd-zst-qk (xa-simd-zst-qk (xa-simd-zst-qk (xa-simd-zst-qk a2 base 448 8) base 512 4)
+                        base 576 2) base 640 0))))
+
+;; Store only the Karatsuba middle `vpshufd(r, 0x4E) ^ r` into `[base + qko]` (clobbers zmm11).
+(def- xa-simd-zst-qk (acc base qko r)
+  (xa-simd-zst (xa-simd-zxor (xa-simd-zpshufd acc 11 r 78) 11 11 r) base qko 11))
+
 ;; Compute H power quads Q0..Q7 (H^16'..H^1', H^32'..H^17') and their Karatsuba middles Qk0..Qk7 into `[base + 448..1471]`,
 ;; reading H^1'..H^4' from `[rsp + 320..383]` and the broadcast reduction poly from `[rsp + 1472]`. Leaves Q0..Q3 in
 ;; zmm8, zmm4, zmm2, zmm0.
 (def xa-aead-gcm-zhpow-to (acc base)
-  (let* ((a0 (xa-simd-evm (xa-simd-evm (xa-simd-evm (xa-simd-zbcast acc 0 4 368) 2 1 3 0 0 56 0 4 352 16 1) 2 1 3 0 0 56 0 4 336 16 2) 2 1 3 0 0 56 0 4 320 16 3))
-         (a1 (xa-simd-gcm-zmulr (xa-simd-zbcast a0 1 4 368) 2 0 1 3 5 6))
-         (a2 (xa-simd-gcm-zmulr (xa-simd-gcm-zmulr (xa-simd-zshuf64 a1 3 2 2 0) 4 0 3 5 6 7) 8 2 3 9 12 14))
+  (let* ((a2 (xa-aead-gcm-zhpow16-to acc base t))
          (a3 (xa-simd-gcm-zmulr (xa-simd-gcm-zmulr (xa-simd-zshuf64 a2 15 8 8 0) 1 8 15 3 5 6) 7 4 15 9 12 14))
-         (a4 (xa-simd-gcm-zmulr (xa-simd-gcm-zmulr a3 3 2 15 5 6 9) 5 0 15 6 12 14))
-         (a5 (xa-simd-zst-q-qk (xa-simd-zst-q-qk (xa-simd-zst-q-qk (xa-simd-zst-q-qk a4 base 960 448 8) base 1024 512 4)
-                                 base 1088 576 2) base 1152 640 0)))
-    (xa-simd-zst-q-qk (xa-simd-zst-q-qk (xa-simd-zst-q-qk (xa-simd-zst-q-qk a5 base 1216 704 1) base 1280 768 7)
+         (a4 (xa-simd-gcm-zmulr (xa-simd-gcm-zmulr a3 3 2 15 5 6 9) 5 0 15 6 12 14)))
+    (xa-simd-zst-q-qk (xa-simd-zst-q-qk (xa-simd-zst-q-qk (xa-simd-zst-q-qk a4 base 1216 704 1) base 1280 768 7)
                         base 1344 832 3) base 1408 896 5)))
 
 ;; Emit `vpclmulqdq zmm_dst, zmm_src, h, imm` where `h` is either a zmm register (`reg >= 0`) or `[r10 + off]` (`reg < 0`).
@@ -2552,22 +2564,27 @@
     (xa-asm acc (movdqu-xm 15 base 64) (pxor-xx 0 15) (pxor-xx 1 15) (pxor-xx 2 15) (pxor-xx 3 15))
     base 80 (+ 64 (* nr 16))))
 
-;; Emit `rt_aead_aes256_ecb_hw(rdi=ctx) -> 0`: ctx = {key_ptr, in_ptr, out_ptr, cache_ptr, cache_mode}.
-;; cache_mode: 0 uncached, 1 populate+enc, 2 frameless 16B HIT, 3 init-only, 6 frameless 5B QUIC HP mask HIT.
+;; Emit `rt_aead_aes256_ecb_hw(rdi=ctx) -> 0` (or low 8B ciphertext u64 when `cache_mode=7`): ctx = {key_ptr, in_ptr, out_ptr, cache_ptr, cache_mode}.
+;; cache_mode: 0 uncached, 1 populate+enc, 2 frameless 16B HIT, 3 init-only, 6 frameless 5B QUIC HP mask HIT,
+;; 7 frameless 8B word HIT returning low 64 bits of ciphertext directly in rax (ignores out_ptr).
 (def- xa-rt-aead-aes256-ecb-onto (acc)
   (let* ((a0 (xa-asm acc
                (label "rt_aead_aes256_ecb_hw")
                (mov-rr 8 7) (mov-rm 0 8 32) (cmp-ri 0 2) (jcc "e" ".Le256_hit")
-               (cmp-ri 0 6) (jcc "ne" ".Le256_slow")
+               (cmp-ri 0 6) (jcc "e" ".Le256_hit")
+               (cmp-ri 0 7) (jcc "ne" ".Le256_slow")
                (label ".Le256_hit")
                (mov-rm 10 8 24) (mov-rm 6 8 8) (mov-rm 2 8 16)
                (movdqu-xm 3 6 0)))
          (a1 (xa-asm (xa-simd-enc1-base a0 10 3 14)
                (cmp-ri 0 6) (jcc "e" ".Le256_hp5")
+               (cmp-ri 0 7) (jcc "e" ".Le256_w64")
                (movdqu-mx 2 0 3) (pxor-xx 3 3) (pxor-xx 15 15) (xor-rr 0 0) (ret)
                (label ".Le256_hp5")
                (movq-rx 0 3) (mov-mr32 2 0 0) (shr-ri 0 32) (mov-mr8 2 4 0)
                (pxor-xx 3 3) (pxor-xx 15 15) (xor-rr 0 0) (ret)
+               (label ".Le256_w64")
+               (movq-rx 0 3) (pxor-xx 3 3) (pxor-xx 15 15) (ret)
                (label ".Le256_slow") (sub-ri 4 248) (mov-rm 6 8 0)))
          (a2 (xa-asm (xa-simd-aes256-expand a1 6 0) (mov-rm 0 8 32) (test-ri 0 1) (jcc "e" ".Le256_enc") (mov-rm 10 8 24)))
          (a3 (xa-asm (xa-aead-gcm-copy16 a2 10 64 4 0 15) (cmp-ri 0 3) (jcc "e" ".Le256_wipe")
