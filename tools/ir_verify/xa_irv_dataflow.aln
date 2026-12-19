@@ -342,13 +342,14 @@
            ((and (eq (xav-fpm-tc-kind fpm base) 'ctop) (equal disp 0))
             (put f0 (fx+ d 16) (cons 'cprev 0)))
            (t (xav-fpm-load-dst f0 fpm d base disp 8)))))
-      ((38 135 143 245)
-       (let ((d (xav-i1 ins))
-             (w (case op (38 1) ((143 245) 2) (else 4)))
-             (f0 (xav-fpm-del-reg fpm (xav-i1 ins))))
-         (if (or (fx= d 4) (fx= d 5))
-           f0
-           (xav-fpm-load-dst f0 fpm d (xav-i2 ins) (xav-i3 ins) w))))
+      ((38 135 143 245 391)
+       (let ((d (xav-i1 ins)) (w (case op (38 1) ((143 245) 2) (else 4))) (f0 (xav-fpm-del-reg fpm (xav-i1 ins))))
+         (cond
+           ((or (fx= d 4) (fx= d 5)) f0)
+           ((not (fx= op 391)) (xav-fpm-load-dst f0 fpm d (xav-i2 ins) (xav-i3 ins) w))
+           (t (let* ((f1 (xav-fpm-load-dst f0 fpm d (xav-i2 ins) (xav-i3 ins) 4))
+                     (f2 (if (has fpm d) (put f1 d 'raw) f1)))
+                (if (has fpm (fx+ d 16)) (put f2 (fx+ d 16) 'raw) f2))))))
       ;; Signed 32->64 load `op 261` (`movsxd-rm32`) fails closed on frame/TC provenance (like `op 120`):
       ;; never carries zero-extended TCB/handler provenance; marks dst `'raw` when base has TC provenance.
       (261
