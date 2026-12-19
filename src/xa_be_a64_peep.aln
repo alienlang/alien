@@ -96,7 +96,6 @@
   (let* ((a1 (xa-air-v-op-arg1 op))
          (bits (if (eq (xa-air-v-op-tag op) 'imm-f) (xa-be-a64-imm-f-bits a1) a1)))
     (xa-be-a64-emit-f64-bits-fpr bits (xa-be-a64-op-fpr-id xloc) 16 st)))
-
 ;;; ============================================================================
 ;;; 2. No-Heap-Regs (NHR) Call Facts
 ;;; ============================================================================
@@ -237,7 +236,6 @@
                (not (and (pairp attrs) (xa-air-v-has-attr-p attrs "safepoint"))))
         (put mi 4 (fx- (xa-air-ra-minst-flags mi) 1))
         mi))))
-
 ;;; ============================================================================
 ;;; 3. Post-RA Peepholes
 ;;; ============================================================================
@@ -439,13 +437,37 @@
           (let ((k (fxshr (nth 3 i2) 3)) (tail (cdr (cdr (cdr rest)))))
             (if (fx= k 0) (cons ins tail) (cons ins (cons (list (car i2) d d k) tail))))
           nil)))))
-
 ;; Demote `(ldrsw-x|ldursw-x|ldrsw-rx d ...)` before `(rev32 d d)` to `ldr-w|ldur-w|ldr-rw` (rev32 overwrites hi32).
 (def- xa-be-a64-peep-demote-ldrsw-rev32 (ins ins1)
   (let ((op (car ins)))
     (if (and (or (eq op 'ldrsw-x) (eq op 'ldursw-x) (eq op 'ldrsw-rx)) (pairp ins1) (eq (car ins1) 'rev32)
              (equal (nth 1 ins1) (nth 1 ins)) (equal (nth 2 ins1) (nth 1 ins)))
       (cons (cond ((eq op 'ldrsw-x) 'ldr-w) ((eq op 'ldursw-x) 'ldur-w) (t 'ldr-rw)) (cdr ins)) nil)))
+;; Replace up to `rem` consecutive `str-x`/`stur-x`/`stp-off` storing `x16` (base != `x16`) with `xzr` (`31`) if `x16` dead.
+(def- xa-be-a64-peep-xzr-stores (xs rem acc)
+  (if (or (null xs) (fx<= rem 0))
+    (if (and (pairp acc) (xa-be-a64-peep-gpr-dead-in-p xs 16 8)) (cons (reverse acc) xs) nil)
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (or (eq op 'str-x) (eq op 'stur-x)) (equal (nth 1 ins) 16) (not (equal (nth 2 ins) 16)))
+         (xa-be-a64-peep-xzr-stores (cdr xs) (fx- rem 1) (cons (list op 31 (nth 2 ins) (nth 3 ins)) acc)))
+        ((and (eq op 'stp-off) (not (equal (nth 3 ins) 16)) (or (equal (nth 1 ins) 16) (equal (nth 2 ins) 16)))
+         (xa-be-a64-peep-xzr-stores (cdr xs) (fx- rem 1)
+           (cons (list 'stp-off (if (equal (nth 1 ins) 16) 31 (nth 1 ins)) (if (equal (nth 2 ins) 16) 31 (nth 2 ins)) (nth 3 ins) (nth 4 ins)) acc)))
+        (t (if (and (pairp acc) (xa-be-a64-peep-gpr-dead-in-p xs 16 8)) (cons (reverse acc) xs) nil))))))
+;; Fold `(movz|movn|orr-bm r ...); (cmp-r d r | r d); (bcond cc L); (<same imm into d>); (lbl L)` into branchless `csel`.
+(def xa-be-a64-peep-fold-imm-clamp (ins rest)
+  (let ((op (car ins)))
+    (if (not (and (or (eq op 'movz) (eq op 'movn) (and (eq op 'orr-bm) (equal (nth 2 ins) 31)))
+                  (pairp rest) (pairp (cdr rest)) (pairp (cddr rest)) (pairp (cdr (cddr rest))))) nil
+      (let* ((r (nth 1 ins)) (i1 (nth 0 rest)) (i2 (nth 1 rest)) (i3 (nth 2 rest)) (tail (cdr (cddr rest))) (d (nth 1 i3)))
+        (if (and (numberp r) (fx>= r 0) (fx< r 29) (eq (car i1) 'cmp-r)
+                 (eq (car i2) 'bcond) (fx< (xa-be-a64-cc-code (nth 1 i2)) 14)
+                 (eq (car i3) op) (equal (cdr (cdr i3)) (cdr (cdr ins)))
+                 (numberp d) (fx>= d 0) (fx< d 29) (not (fx= d r))
+                 (or (and (equal (nth 1 i1) d) (equal (nth 2 i1) r)) (and (equal (nth 1 i1) r) (equal (nth 2 i1) d)))
+                 (xa-be-a64-peep-leading-lbl-p tail (nth 2 i2)))
+          (cons ins (cons i1 (cons (list 'csel d d r (nth 1 i2)) tail))) nil)))))
 ;; Forward post-RA rewrite loop over final IR: unref-label drop, copy-redundant/self/dead/folded moves, 1-step retarget,
 ;; frame reload forwarding, branch inversion, `cbz`/`cbnz`/`tbz`/`tbnz`, range/swidth/select/adds/mul-add/shift-ALU.
 (def- xa-be-a64-peep-post-loop-ex (xs ref-m flag-m back-m x16-ok-p copy-m acc chg)
@@ -479,12 +501,12 @@
            (xa-be-a64-peep-post-loop-ex (cons fmo (cdr rest)) ref-m flag-m back-m x16-ok-p copy-m acc t)))
         ((null ins1)
          (xa-be-a64-peep-post-loop-ex rest ref-m flag-m back-m x16-ok-p (xa-be-a64-peep-post-cp-step ins copy-m) (cons ins acc) chg))
-        ((and (eq op 'movz) (equal (nth 1 ins) 16) (equal (nth 2 ins) 0) (equal (nth 3 ins) 0)
-              (or (eq (car ins1) 'str-x) (eq (car ins1) 'stur-x))
-              (equal (nth 1 ins1) 16) (not (equal (nth 2 ins1) 16))
-              (xa-be-a64-peep-gpr-dead-in-p (cdr rest) 16 8))
-         (xa-be-a64-peep-post-loop-ex (cons (list (car ins1) 31 (nth 2 ins1) (nth 3 ins1)) (cdr rest))
-           ref-m flag-m back-m x16-ok-p copy-m acc t))
+        ((and (eq op 'movz) (equal (nth 1 ins) 16) (equal (nth 2 ins) 0) (equal (nth 3 ins) 0))
+         (let ((zs (xa-be-a64-peep-xzr-stores rest 4 nil)))
+           (if (null zs)
+             (xa-be-a64-peep-post-loop-ex rest ref-m flag-m back-m x16-ok-p (xa-be-a64-peep-post-cp-step ins copy-m) (cons ins acc) chg)
+             (xa-be-a64-peep-post-loop-ex (xa-append-fast (car zs) (cdr zs))
+               ref-m flag-m back-m x16-ok-p copy-m acc t))))
         ((and (or (eq op 'orr-bm) (eq op 'movn)) (not (null flag-m))
               (not (null (xa-be-a64-peep-fold-swidth-range ins rest flag-m x16-ok-p nil))))
          (xa-be-a64-peep-post-loop-ex (xa-be-a64-peep-fold-swidth-range ins rest flag-m x16-ok-p nil)
@@ -629,8 +651,10 @@
        (cond
          ((eq op 'mov-rr) t)
          ((and (eq op 'movz) (equal (nth 1 ins) 16) (equal (nth 2 ins) 0) (equal (nth 3 ins) 0)
-               (or (eq (car ins1) 'str-x) (eq (car ins1) 'stur-x)))
+               (or (eq (car ins1) 'str-x) (eq (car ins1) 'stur-x) (eq (car ins1) 'stp-off)))
           t)
+         ((and (or (eq op 'movz) (eq op 'movn) (eq op 'orr-bm)) (eq (car ins1) 'cmp-r)) t)
+         ((and (eq op 'add-i) (or (eq (car ins1) 'ldr-x) (eq (car ins1) 'ldur-x) (eq (car ins1) 'str-x) (eq (car ins1) 'stur-x))) t)
          ((or (eq op 'str-x) (eq op 'stur-x)) (not (null (xa-be-a64-peep-st-ld-rep ins ins1))))
          ((eq op 'mul) (or (eq (car ins1) 'add-r) (eq (car ins1) 'sub-r)))
          ((and (eq op 'csel) (equal (nth 2 ins) (nth 3 ins))) t)
@@ -790,7 +814,6 @@
   (if (and no-tc-p noguard-p (not counted-p) (not has-fp) (not (xa-be-a64-tier2-in-p ir)) (xa-be-a64-pure-leaf-scan ir 0))
     (xa-be-a64-pure-leaf-strip ir nil)
     ir))
-
 ;;; ============================================================================
 ;;; 4. AArch64 Pre-RA Call-Free Natural-Loop Constant Hoisting
 ;;; ============================================================================
@@ -810,7 +833,6 @@
      (let ((m (fx- 1 c)))
        (fx= (fxand m (fx- m 1)) 0)))
     (t nil)))
-
 (def- xa-be-a64-hc-imm-weight (op idx c) -> i64
   (cond
     ((or (not (numberp c)) (f64p c)) 0)
@@ -837,14 +859,12 @@
        ((or (< c 0) (> c 65535)) 6)
        (t 2)))
     (t 0)))
-
 (def- xa-be-a64-hc-add-cnt (c (w i64) cnt-m ks)
   (if (fx<= w 0)
     (cons cnt-m ks)
     (let* ((prev (if (has cnt-m c) (get cnt-m c) 0))
            (nks (if (fx= prev 0) (cons c ks) ks)))
       (cons (put cnt-m c (fx+ prev w)) nks))))
-
 (def- xa-be-a64-hc-count-insts ((insts vec) (i i64) (n i64) valtbl cnt-m ks)
   (if (fx>= i n)
     (cons cnt-m ks)
@@ -870,14 +890,12 @@
                      (xa-be-a64-hc-add-cnt (xa-air-v-op-arg1 a1) (xa-be-a64-hc-imm-weight op 1 (xa-air-v-op-arg1 a1)) (car r0) (cdr r0))
                      r0)))
           (xa-be-a64-hc-count-insts insts (fx+ i 1) n valtbl (car r1) (cdr r1)))))))
-
 (def- xa-be-a64-hc-count-blks (bids bm valtbl cnt-m ks)
   (if (null bids)
     (cons cnt-m ks)
     (let* ((iv (get bm (car bids)))
            (r (xa-be-a64-hc-count-insts iv 0 (vec-len iv) valtbl cnt-m ks)))
       (xa-be-a64-hc-count-blks (cdr bids) bm valtbl (car r) (cdr r)))))
-
 (def- xa-be-a64-hc-pick-n (ks cnt-m valtbl (rem i64) (id i64) km ins-acc)
   (if (fx<= rem 0)
     (list km (reverse ins-acc) id)
@@ -888,7 +906,6 @@
                (vn (car fr))
                (mi (xa-air-mk-inst (list (list vn "i64")) "l.add" (list (list 'imm-i bk) (list 'imm-i 0)) nil nil nil)))
           (xa-be-a64-hc-pick-n ks cnt-m valtbl (fx- rem 1) (cdr fr) (put km bk vn) (cons mi ins-acc)))))))
-
 (def- xa-be-a64-hc-rw-insts ((insts vec) (i i64) (n i64) valtbl km acc chg)
   (if (fx>= i n)
     (if chg (xa-air-list-to-vec (reverse acc)) nil)
@@ -918,7 +935,6 @@
                            (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
               (xa-be-a64-hc-rw-insts insts (fx+ i 1) n valtbl km (cons nins acc) t))
             (xa-be-a64-hc-rw-insts insts (fx+ i 1) n valtbl km (cons ins acc) chg)))))))
-
 (def- xa-be-a64-hc-rw-blks (bids bm valtbl km)
   (if (null bids)
     bm
@@ -941,7 +957,6 @@
     (if keep-last
       (xa-air-opt-licm-vec-append pv 0 (fx- n 1) (xa-append-fast pins (list last)) nil)
       (xa-air-opt-licm-vec-append pv 0 n pins nil))))
-
 (def- xa-be-a64-hc-loops (hdrs hm preds-m rn rpo blocks blkidx valtbl bm entry-ins (id i64) chg)
   (if (null hdrs)
     (list bm entry-ins id chg)
@@ -1027,7 +1042,6 @@
               (let* ((blks (xa-air-opt-licm-blks-from-bm blocks 0 nb (nth 0 res) nil))
                      (blks2 (if (null (nth 1 res)) blks (xa-air-opt-licm-entry-pre blks (nth 1 res) blkidx valtbl))))
                 (xa-air-opt-rebuild-fn fn (xa-air-list-to-vec blks2))))))))))
-
 ;;; ============================================================================
 ;;; 5. W13-A dump evidence: AIR-bound csp-v1 binding (imap, def, calls, site)
 ;;; ============================================================================

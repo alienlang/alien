@@ -604,10 +604,13 @@
 (def- xa-be-x64-dss-cfg (ir gc-floor safe-slot-min used-m pin-m)
   (let* ((sb (xa-be-x64-dss-slot-bits (map-keys used-m) gc-floor safe-slot-min pin-m 0 (map)))
          (k (car sb)) (sm (cdr sb)))
-    (if (fx<= k 0)
-      (let ((r (xa-be-x64-dss-intra-rev (reverse ir) gc-floor safe-slot-min pin-m (map) nil nil)))
-        (if (cdr r) (car r) ir))
-      (let* ((all-m (fx- (fxshl 1 k) 1))
+    (cond
+      ((fx= k 0) ir)
+      ((fx< k 0)
+       (let ((r (xa-be-x64-dss-intra-rev (reverse ir) gc-floor safe-slot-min pin-m (map) nil nil)))
+         (if (cdr r) (car r) ir)))
+      (t
+       (let* ((all-m (fx- (fxshl 1 k) 1))
              (sp (xa-be-x64-dss-split ir 0 nil (map) nil))
              (blks (car sp)) (lbl-m (cdr sp)) (nb (vec-len blks)))
         (if (xa-be-x64-dss-has-addr-lbl-p ir lbl-m)
@@ -619,7 +622,7 @@
               (let ((r (xa-be-x64-dss-intra-rev (reverse ir) gc-floor safe-slot-min pin-m (map) nil nil)))
                 (if (cdr r) (car r) ir))
               (let ((res (xa-be-x64-dss-rebuild blks sum (fx- nb 1) sm all-m lin nil nil)))
-                (if (cdr res) (car res) ir)))))))))
+                (if (cdr res) (car res) ir))))))))))
 
 ;; Eliminate dead stores to non-GC raw/scratch stack slots (`off < gc-floor`, `off >= safe-slot-min`):
 ;; globally unread slots + cross-block backward liveness DSE (fallback: intra-block when > 58 spill slots or catch/addr label).
@@ -2000,9 +2003,22 @@
       (xa-be-x64-dcl-refs (cdr ks) keep-m (put (del ref-m lbl) (cdr (get keep-m lbl)) t)))))
 
 ;; Duplicate a single hot-path SIB load into 1..2 cold stub return edges so hot `(1 r s); (0 L); ld(r)` fuses to `ld(s)`.
+;; Zero-alloc linear prescan: true when `xs` has any `(1 r s); (0 L); <sib-load>` candidate for `xa-be-x64-lv-dup-cold-load`.
+(def- xa-be-x64-dcl-has-cand-p (xs cold-first) -> bool
+  (if (null xs) nil
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((or (fx= op 60) (fx= op 46)) nil)
+        ((and (fx= op 1) (pairp r1) (fx= (car (car r1)) 0) (pairp (cdr r1))
+              (let ((r (nth 1 ins)) (s (nth 2 ins)) (lbl (cadr (car r1))))
+                (and (not (fx= r s)) (not (fx= r 4)) (not (fx= r 5)) (not (fx= s 4)) (not (fx= s 5))
+                     (xa-be-x64-peep-local-lbl-p lbl) (not (equal (car r1) cold-first)) (not (equal lbl cold-first))
+                     (xa-be-x64-dcl-sib-load-p (cadr r1) r)))) t)
+        (t (xa-be-x64-dcl-has-cand-p r1 cold-first))))))
+
 ;; Returns `(new-ir . new-ref-m)`.
 (def xa-be-x64-lv-dup-cold-load (ir-list ref-m cold-first)
-  (if (or (null ir-list) (null ref-m))
+  (if (or (null ir-list) (null ref-m) (not (xa-be-x64-dcl-has-cand-p ir-list cold-first)))
     (cons ir-list ref-m)
     (let ((sc (xa-be-x64-dcl-scan ir-list cold-first (map) (map) (map) (map))))
       (if (or (null sc) (fx= (map-len (vec-ref sc 2)) 0))
@@ -2672,9 +2688,15 @@
         (xa-be-x64-ssc-annotate r1 km lbl-to-bid live-in-m)))))
 
 ;; Sink `setcc; movzx; [mov [rbp+off], r;] jcc L_tgt` into `jcc L_tgt; mov r, 0/1` (or `movq $0/1, [rbp+off]`
+;; Zero-alloc linear prescan: true when `xs` contains any `(140 ...)` (`setcc`) instruction before a `jmp-r`/`data-lbl`.
+(def- xa-be-x64-ssc-has-140-p (xs) -> bool
+  (if (null xs) nil
+    (let ((op (car (car xs))))
+      (cond ((or (fx= op 60) (fx= op 46)) nil) ((fx= op 140) t) (t (xa-be-x64-ssc-has-140-p (cdr xs)))))))
+
 ;; when `r` is proved dead) + target counterpart, enabling `cmp + jcc` macro-fusion on the hot path.
 (def xa-be-x64-lv-sink-setcc-cold (ir-list cold-first lbl-to-bid live-in-m)
-  (if (null ir-list) ir-list
+  (if (or (null ir-list) (not (xa-be-x64-ssc-has-140-p ir-list))) ir-list
     (let ((sc (xa-be-x64-ssc-scan ir-list 0 nil (map) (map) (map) (map) (map))))
       (if (or (null sc) (fx= (map-len (vec-ref sc 4)) 0)) ir-list
         (let ((km0 (xa-be-x64-ssc-keep (map-keys (vec-ref sc 4)) (vec-ref sc 0) (vec-ref sc 1) (vec-ref sc 2) (vec-ref sc 3) (vec-ref sc 4) (map))))

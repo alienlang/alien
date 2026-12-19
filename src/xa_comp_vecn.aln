@@ -953,7 +953,7 @@
            (b0n (str (xa-air-blk-name (vec-ref blks 0)))) (nm (str (xa-air-fn-name fn)))
            (idom (nth 1 pi)) (it (nth 3 pi)) (bi (xa-air-fn-blkidx fn))
            (bad (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler") (has it bn)))
-           (d (if (and (fx> b 0) (not bad)) (get idom b) nil))
+           (d (if (and (fx> b 0) (not bad)) (xa-air-opt-dp-idom-at idom b) nil))
            (u0 (cond (bad (map))
                      ((fx= b 0) (if (has cands nm)
                                   (let* ((bps (xa-air-blk-params blk)) (bpv (xa-air-list-to-vec bps)))
@@ -1734,7 +1734,7 @@
 ;; True when `hdr` dominates `b` along `idom`.
 (def- xa-air-dsb-doms-p ((hdr i64) (b i64) idom (fuel i64)) -> bool
   (cond ((fx= b hdr) t) ((or (fx<= b 0) (fx<= fuel 0)) nil)
-        (t (let ((p (get idom b))) (if (or (null p) (fx= p b)) nil (xa-air-dsb-doms-p hdr p idom (fx- fuel 1)))))))
+        (t (let ((p (xa-air-opt-dp-idom-at idom b))) (if (or (null p) (fx= p b)) nil (xa-air-dsb-doms-p hdr p idom (fx- fuel 1)))))))
 
 ;; Extract `(t . edge-arg-list)` from block `pid` targeting block name `bn` (handles 0-arg jumps via `cons t`).
 (def- xa-air-dsb-pred-eargs ((pid i64) (bn str) (blks vec))
@@ -1776,7 +1776,7 @@
 (def- xa-air-dsb-dom-ge0-p (raw (b i64) (hdr i64) (blks vec) idom pc def-m (fuel i64) lo40-ok) -> bool
   (if (or (fx= b hdr) (fx<= b 0) (fx<= fuel 0))
     nil
-    (let* ((p (get idom b))
+    (let* ((p (xa-air-opt-dp-idom-at idom b))
            (pblk (if (null p) nil (vec-ref blks p)))
            (tm (if (null pblk) nil (xa-air-blk-term pblk)))
            (bn (str (xa-air-blk-name (vec-ref blks b))))
@@ -1838,7 +1838,7 @@
 ;; True when `b` is dominated by a single-pred (`pc[b]==1`) span/length check on `(l.sar vb 3)` or `(l.sar (l.add/l.sub vb C) 3)`.
 (def- xa-air-dsb-dom-span-p (vb (b i64) (hdr i64) (blks vec) preds-m idom pc def-m len-m (fuel i64) (md i64)) -> bool
   (if (or (fx= b hdr) (fx<= b 0) (fx<= fuel 0)) nil
-    (let* ((p (get idom b)) (pblk (if (null p) nil (vec-ref blks p))) (tm (if (null pblk) nil (xa-air-blk-term pblk)))
+    (let* ((p (xa-air-opt-dp-idom-at idom b)) (pblk (if (null p) nil (vec-ref blks p))) (tm (if (null pblk) nil (xa-air-blk-term pblk)))
            (bn (str (xa-air-blk-name (vec-ref blks b))))
            (hit (and (equal (get pc b) 1) (not (null tm)) (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "br")
                      (fx= (xa-list-len (xa-air-term-args tm)) 3) (eq (xa-air-v-op-tag (car (xa-air-term-args tm))) 'var)
@@ -1869,7 +1869,7 @@
 (def- xa-air-dsb-dom-ubt-p (raw lv (k i64) tagged-p (b i64) (hdr i64) (blks vec) idom pc def-m span-m (fuel i64)) -> bool
   (if (or (fx= b hdr) (fx<= b 0) (fx<= fuel 0))
     nil
-    (let* ((p (get idom b))
+    (let* ((p (xa-air-opt-dp-idom-at idom b))
            (pblk (if (null p) nil (vec-ref blks p)))
            (tm (if (null pblk) nil (xa-air-blk-term pblk)))
            (bn (str (xa-air-blk-name (vec-ref blks b))))
@@ -2101,7 +2101,7 @@
 (def- xa-air-uiv2-dom-guard-p (raw (b i64) (hdr i64) (blocks vec) idom pc valtbl fn chk-ub (fuel i64)) -> bool
   (if (or (fx= b hdr) (fx<= b 0) (fx<= fuel 0))
     nil
-    (let* ((p (get idom b))
+    (let* ((p (xa-air-opt-dp-idom-at idom b))
            (pblk (if (null p) nil (vec-ref blocks p)))
            (tm (if (null pblk) nil (xa-air-blk-term pblk)))
            (bn (str (xa-air-blk-name (vec-ref blocks b))))
@@ -2453,7 +2453,7 @@
             (xa-air-opt-has-handler-p blocks 0 nb)) fn
       (let ((ex-m (xa-air-exrem-exits blocks 0 nb (map))))
         (if (or (fx= (map-len ex-m) 0) (not (xa-air-exrem-has-shl3-p blocks 0 nb ex-m))) fn
-          (let* ((pri (xa-air-opt-blks-pri blocks bi)) (idom (nth 2 pri)) (vt (xa-air-fn-valtbl fn))
+          (let* ((pri (xa-air-opt-blks-pri-iv blocks bi)) (idom (nth 2 pri)) (vt (xa-air-fn-valtbl fn))
                  (ur (xa-air-exrem-blks blocks 0 nb (map) (map)))
                  (frefs (xa-air-uiv-fact-refs fn blocks 0 nb (map)))
                  (r (xa-air-exrem-walk blocks 0 nb idom ex-m vt (car ur) (cdr ur) frefs (map) (map) (map) (map))))
