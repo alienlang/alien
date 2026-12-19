@@ -399,6 +399,15 @@
       (let ((nx (car todo)))
         (xa-gtyp-eval (car nx) (cdr nx) (cons (vec 1 nacc (cdr todo) keep) rem) state dyn1)))))
 
+;; True when binding RHS `rhs0` is a plain symbol copying an already-bound non-fn/non-uv local whose type in `env`
+;; is identical (`eq`) to `pval`, so re-running `xa-gtyp-resolve-eval` is a no-op (avoids 4096-node false rejections
+;; on generated accessor `ensures` bindings `(let ((v result)) ...)` over large declared union fields).
+(def- xa-gtyp-alias-copy-p (rhs0 pval env)
+  (and (symbolp rhs0) (not (null rhs0))
+       (not (xa-gtyp-tag-p pval "fn")) (not (xa-gtyp-tag-p pval "uv"))
+       (let ((oh (xa-avl-get (str rhs0) (car env))))
+         (and (not (null oh)) (eq (cdr oh) pval)))))
+
 ;; `cont-at` kind-2 frame (`let` binding): computes the binding's type from the just-evaluated rhs, extends `cenv`
 ;; via `xa-gtyp-env-put-alias`, and either evaluates the body or steps to the next binding under `oenv`.
 (def- xa-gtyp-cont-at-2 (val (fr vec) rem (state vec) dyn)
@@ -411,7 +420,7 @@
          (rhs0 (vec-ref fr 7))
          (mset (vec-ref state 4))
          (pval (xa-gtyp-primary-type val (car dyn)))
-         (btyp (xa-gtyp-bind-val-type vn pval bgid mset (car dyn) state))
+         (btyp (if (xa-gtyp-alias-copy-p rhs0 pval oenv) pval (xa-gtyp-bind-val-type vn pval bgid mset (car dyn) state)))
          (nenv (xa-vlu-env-bind-len vn rhs0 oenv mset state (car dyn)
                  (xa-gtyp-env-put-alias vn btyp rhs0 oenv mset cenv))))
     (if (null btodo)
@@ -431,7 +440,7 @@
          (rhs0 (vec-ref fr 6))
          (mset (vec-ref state 4))
          (pval (xa-gtyp-primary-type val (car dyn)))
-         (btyp (xa-gtyp-bind-val-type vn pval bgid mset (car dyn) state))
+         (btyp (if (xa-gtyp-alias-copy-p rhs0 pval cenv) pval (xa-gtyp-bind-val-type vn pval bgid mset (car dyn) state)))
          (nenv (xa-vlu-env-bind-len vn rhs0 cenv mset state (car dyn)
                  (xa-gtyp-env-put-alias vn btyp rhs0 cenv mset cenv))))
     (if (null btodo)
@@ -575,7 +584,7 @@
      (xa-gtyp-chk-push-seq (cdr exprs) env exp (cons (list (car exprs) env nil) stk)))))
 
 ;; Evaluates `let`/`let*` initializers in the generic typechecker and extends `cenv` with inferred/generalized types.
-(def- xa-gtyp-chk-let-bnds (bnds isstar oenv cenv state dyn)
+(def- xa-gtyp-chk-let-bnds (bnds isstar oenv cenv exp state dyn)
   (if (null bnds)
     (cons cenv dyn)
     (let* ((b (car bnds))
@@ -585,10 +594,12 @@
            (er (xa-gtyp-eval (nth 1 b) evalenv nil state dyn))
            (tb (xa-gtyp-primary-type (car er) (car (cdr er))))
            (dyn1 (cdr er))
-           (tbind (xa-gtyp-bind-val-type vn tb bgid (vec-ref state 4) (car dyn1) state))
+           (tbind (if (and (equal vn "result") (not (null exp)) (equal tb exp))
+                    exp
+                    (xa-gtyp-bind-val-type vn tb bgid (vec-ref state 4) (car dyn1) state)))
            (nenv (xa-vlu-env-bind-len vn (nth 1 b) evalenv (vec-ref state 4) state (car dyn1)
                    (xa-gtyp-env-put-alias vn tbind (nth 1 b) evalenv (vec-ref state 4) cenv))))
-      (xa-gtyp-chk-let-bnds (cdr bnds) isstar oenv nenv state dyn1))))
+      (xa-gtyp-chk-let-bnds (cdr bnds) isstar oenv nenv exp state dyn1))))
 
 ;; Checks the value of a reachable test-only `cond` clause, which is its truthy test (`t` for a catch-all keyword): the
 ;; test's generic type `tt` without a `(? T)` wrapper must fit `exp` (message 18 included, so an `any` test never
@@ -721,7 +732,7 @@
               ((progn with-arena)
                (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq args env exp rem) state dyn))
               ((let let*)
-               (let ((lr (xa-gtyp-chk-let-bnds (car args) (eq hd 'let*) env env state dyn)))
+               (let ((lr (xa-gtyp-chk-let-bnds (car args) (eq hd 'let*) env env exp state dyn)))
                  (xa-gtyp-chk-loop (xa-gtyp-chk-push-seq (cdr args) (car lr) exp rem) state (cdr lr))))
               (mv-let
                (let* ((pr (xa-gtyp-eval (nth 1 args) env nil state dyn))

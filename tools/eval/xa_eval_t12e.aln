@@ -721,7 +721,236 @@
               (xae-t15-rec-refine-preds texpr smap tpset to))
              (t (xae-t12e-ctr-preds-for texpr smap tpset to seen)))))))))
 
-;; Builds the `__xae_b_ref_all` predicate list for a container type or container-alias name bound to `to`, or nil.
+;; Compound type kind (`'pair`, `'tuple`, `'or`) whose member types may carry refinements, or nil.
+(def- xae-t12e-comp-kind (u smap)
+  (if (not (and (pairp u) (xae-case-proper-p u) (symbolp (car u)) (not (null (car u)))))
+    nil
+    (let ((h (string-downcase (str (car u))))
+          (n (xae-proper-list-len-loop u 0)))
+      (cond
+        ((not (null (xae-lookup-tdecl-arity h smap))) nil)
+        ((and (fx= n 3) (equal h "pair")) 'pair)
+        ((and (fx>= n 2) (equal h "tuple")) 'tuple)
+        ((and (fx>= n 2) (equal h "or")) 'or)
+        (t nil)))))
+
+;; Builds `(has-ref . lambda-exprs)` for `(tuple T0 ...)` slot types `ts`.
+(def- xae-t12e-tuple-lams (ts smap tpset seen has-ref acc)
+  (if (null ts)
+    (cons has-ref (reverse acc))
+    (let* ((ps (xae-t12e-el-preds (car ts) smap tpset '__xa_re seen))
+           (lm (if (null ps) nil (list 'lambda (list '__xa_re) (xae-t12-conj ps)))))
+      (xae-t12e-tuple-lams (cdr ts) smap tpset seen (or has-ref (not (null lm))) (cons lm acc)))))
+
+;; Builds deep member lambdas for `(tuple T0 ...)` inside an `(or ...)` union.
+(def- xae-t12e-deep-tuple-lams (ts smap tpset seen (depth i64) (hops i64) acc)
+  (if (null ts)
+    (reverse acc)
+    (let* ((dp (xae-t12e-deep-mem-pred (car ts) smap tpset '__xa_re seen (fx+ depth 1) hops))
+           (lm (if (eq dp 'open) nil (list 'lambda (list '__xa_re) dp))))
+      (xae-t12e-deep-tuple-lams (cdr ts) smap tpset seen depth hops (cons lm acc)))))
+
+;; Extracts the nominal struct/ADT descriptor `(name . __dtype:name)` (or nested union) for member `texpr`, or 0.
+(def- xae-t12e-nom-pt (texpr smap tpset)
+  (let* ((u (xae-t12-unwrap-opt texpr))
+         (pt0 (xae-norm-type u tpset smap))
+         (pt (if (xae-opt-pt-p pt0) (cdr pt0) pt0)))
+    (cond
+      ((and (pairp pt) (symbolp (car pt)) (symbolp (cdr pt))
+            (not (xae-or-pt-p pt)) (not (xae-opt-pt-p pt)) (not (xae-t21-ret-pt-p pt)))
+       pt)
+      ((xae-or-pt-p pt) pt)
+      (t 0))))
+
+;; Builds deep member `(open-p pts lams)` for nested `(or ...)` members inside an `(or ...)` union.
+(def- xae-t12e-deep-or-lams (ms smap tpset seen (depth i64) (hops i64) pacc acc)
+  (if (null ms)
+    (list nil (reverse pacc) (reverse acc))
+    (let* ((m (car ms))
+           (dp (xae-t12e-deep-mem-pred m smap tpset '__xa_re seen (fx+ depth 1) hops)))
+      (if (eq dp 'open)
+        (list t nil nil)
+        (xae-t12e-deep-or-lams (cdr ms) smap tpset seen depth hops
+          (cons (xae-t12e-nom-pt m smap tpset) pacc) (cons (list 'lambda (list '__xa_re) dp) acc))))))
+
+;; Deep field check predicates for `(record ...)` items inside an `(or ...)` union over symbol `to`.
+(def- xae-t12e-deep-rec-items (items smap tpset to seen (depth i64) (hops i64) acc)
+  (if (not (pairp items))
+    (reverse acc)
+    (let ((it (car items)))
+      (cond
+        ((not (and (pairp it) (xae-case-proper-p it) (fx>= (xae-proper-list-len-loop it 0) 2)))
+         (xae-t12e-deep-rec-items (cdr items) smap tpset to seen depth hops acc))
+        (t
+         (let* ((k (car it))
+                (n (xae-proper-list-len-loop it 0))
+                (opt (and (fx= n 3) (symbolp (cadr it)) (equal (string-downcase (str (cadr it))) ":opt")))
+                (ft (if opt (nth 2 it) (cadr it)))
+                (dp (xae-t12e-deep-mem-pred ft smap tpset '__xa_re seen (fx+ depth 1) hops)))
+           (if (eq dp 'open)
+             (xae-t12e-deep-rec-items (cdr items) smap tpset to seen depth hops acc)
+             (let* ((qk (list 'quote k))
+                    (rd (list 'let (list (list '__xa_re (list '__xae_b_map-get to qk))) dp))
+                    (chk (if opt (list 'if (list '__xae_b_map-has to qk) rd t) rd)))
+               (xae-t12e-deep-rec-items (cdr items) smap tpset to seen depth hops (cons chk acc))))))))))
+
+;; Replaces caller type-parameter symbols in `tpset` inside type expression `x` with `any` (skipping `quote` and
+;; refinement predicate code) so top-level alias bodies expand under lexical scoping without dynamic capture.
+(def- xae-t12e-mask-tpset (x smap tpset)
+  (cond
+    ((fx= (len tpset) 0) x)
+    ((and (symbolp x) (not (null x))) (if (has tpset (string-downcase (str x))) 'any x))
+    ((not (pairp x)) x)
+    ((and (symbolp (car x)) (not (null (car x)))
+          (let ((h (string-downcase (str (car x)))))
+            (or (equal h "quote") (equal h "quasiquote") (equal h "__xa_vec_lit"))))
+     x)
+    ((xae-t12-refine-p x smap tpset) (cons (xae-t12e-mask-tpset (car x) smap tpset) (cdr x)))
+    (t (xae-t12e-mask-tpset-list x smap tpset nil))))
+
+;; Maps `xae-t12e-mask-tpset` over list `xs`.
+(def- xae-t12e-mask-tpset-list (xs smap tpset acc)
+  (if (not (pairp xs))
+    (xae-rev-onto acc (xae-t12e-mask-tpset xs smap tpset))
+    (xae-t12e-mask-tpset-list (cdr xs) smap tpset (cons (xae-t12e-mask-tpset (car xs) smap tpset) acc))))
+
+;; Deep runtime membership + refinement predicate AST for a single member type `texpr` over `to`, or `'open`.
+;; Fails closed past structural depth 256 (resetting `depth` at alias boundaries like compiled helpers, bounded by `hops`).
+(def- xae-t12e-deep-mem-pred (texpr smap tpset to seen (depth i64) (hops i64))
+  (cond
+    ((or (fx>= depth 256) (fx>= hops 1024)) (error "Type error: refinement union type too deeply nested"))
+    ((null texpr) (list '__xae_b_null to))
+    ((xae-t12-opt-type-p texpr)
+     (let ((in (xae-t12e-deep-mem-pred (cadr texpr) smap tpset to seen depth hops)))
+       (if (eq in 'open) 'open (list 'if (list '__xae_b_null to) t in))))
+    ((and (symbolp texpr) (not (null texpr)) (not (xae-sym-bang-p texpr)))
+     (let ((nm (string-downcase (str texpr))))
+       (cond
+         ((or (has tpset nm) (has seen nm)) 'open)
+         ((not (null (xae-t12-refine-of texpr smap tpset)))
+          (let* ((pt (xae-norm-type texpr tpset smap))
+                 (rp (xae-t12-conj (xae-t12-preds-for texpr smap tpset to))))
+            (if (eq pt 0) rp (list 'and (list '__xae_b_ref_all (list 'quote 'type-ok) to (list 'quote pt)) rp))))
+         (t
+          (let ((arec (xae-lookup-alias nm smap)))
+            (cond
+              ((and (not (null arec)) (null (at arec 0)))
+               (xae-t12e-deep-mem-pred (at arec 1) smap (map) to (put seen nm t) 0 (fx+ hops 1)))
+              ((or (equal nm "bool") (equal nm "boolean"))
+               (list 'or (list '__xae_b_eq to (list 'quote t)) (list '__xae_b_null to)))
+              (t
+               (let ((pt (xae-norm-type texpr tpset smap)))
+                 (if (eq pt 0) 'open (list '__xae_b_ref_all (list 'quote 'type-ok) to (list 'quote pt)))))))))))
+    ((xae-t12-refine-p texpr smap tpset)
+     (let* ((pt (xae-norm-type (car texpr) tpset smap))
+            (rp (xae-t12-conj (xae-t12-preds-for texpr smap tpset to))))
+       (if (eq pt 0) rp (list 'and (list '__xae_b_ref_all (list 'quote 'type-ok) to (list 'quote pt)) rp))))
+    ((xae-t15-record-form-p texpr)
+     (let* ((pt (xae-norm-type texpr tpset smap))
+            (hdr (list '__xae_b_ref_all (list 'quote 'type-ok) to (list 'quote pt)))
+            (fcs (xae-t12e-deep-rec-items (cdr texpr) smap tpset to seen depth hops nil)))
+       (if (null fcs) hdr (list 'and hdr (xae-t12-conj fcs)))))
+    ((not (null (xae-t12e-ctr-parts texpr smap)))
+     (let* ((parts (xae-t12e-ctr-parts texpr smap))
+            (kind (at parts 0))
+            (kt (at parts 1))
+            (vt (at parts 2))
+            (pt (xae-norm-type texpr tpset smap)))
+       (cond
+         ((eq kind 'uniq) 'open)
+         ((or (eq kind 'list) (eq kind 'vec) (eq kind 'pvec))
+          (let ((pe (xae-t12e-deep-mem-pred vt smap tpset '__xa_re seen (fx+ depth 1) hops)))
+            (cond
+              ((eq pe 'open) (if (eq pt 0) 'open (list '__xae_b_ref_all (list 'quote 'type-ok) to (list 'quote pt))))
+              ((eq kind 'vec)
+               (list 'and (list '__xae_b_ref_all (list 'quote 'type-ok) to (list 'quote pt))
+                 (list '__xae_b_ref_all (list 'quote 'dvec) to nil (list 'lambda (list '__xa_re) pe))))
+              (t (list '__xae_b_ref_all (list 'quote kind) to nil (list 'lambda (list '__xa_re) pe))))))
+         (t
+          (let ((pk (xae-t12e-deep-mem-pred kt smap tpset '__xa_re seen (fx+ depth 1) hops))
+                (pv (xae-t12e-deep-mem-pred vt smap tpset '__xa_re seen (fx+ depth 1) hops)))
+            (if (and (eq pk 'open) (eq pv 'open))
+              (list '__xae_b_ref_all (list 'quote 'type-ok) to (list 'quote pt))
+              (list '__xae_b_ref_all (list 'quote 'map) to
+                (if (eq pk 'open) nil (list 'lambda (list '__xa_re) pk))
+                (if (eq pv 'open) nil (list 'lambda (list '__xa_re) pv)))))))))
+    ((not (null (xae-t12e-comp-kind texpr smap)))
+     (let ((ck (xae-t12e-comp-kind texpr smap)))
+       (cond
+         ((eq ck 'pair)
+          (let ((pa (xae-t12e-deep-mem-pred (cadr texpr) smap tpset '__xa_re seen (fx+ depth 1) hops))
+                (pb (xae-t12e-deep-mem-pred (nth 2 texpr) smap tpset '__xa_re seen (fx+ depth 1) hops)))
+            (list '__xae_b_ref_all (list 'quote 'pair) to
+              (if (eq pa 'open) nil (list 'lambda (list '__xa_re) pa))
+              (if (eq pb 'open) nil (list 'lambda (list '__xa_re) pb)))))
+         ((eq ck 'tuple)
+          (let ((ls (xae-t12e-deep-tuple-lams (cdr texpr) smap tpset seen depth hops nil)))
+            (cons '__xae_b_ref_all (cons (list 'quote 'tuple) (cons to (cons nil ls))))))
+         (t
+          (let ((ol (xae-t12e-deep-or-lams (cdr texpr) smap tpset seen depth hops nil nil)))
+            (if (nth 0 ol)
+              'open
+              (cons '__xae_b_ref_all (cons (list 'quote 'or)
+                (cons to (cons (list 'quote (nth 1 ol)) (nth 2 ol)))))))))))
+    (t
+     (let* ((pa (if (and (pairp texpr) (symbolp (car texpr)) (not (null (car texpr))) (xae-case-proper-p texpr))
+                  (let* ((nm (string-downcase (str (car texpr))))
+                         (arec (if (has tpset nm) nil (xae-lookup-alias nm smap))))
+                    (if (and (not (null arec)) (pairp (at arec 0)))
+                      (xae-t12s-subst (at arec 1)
+                        (xae-t12s-sub-map (at arec 0) (xae-t12e-mask-tpset-list (cdr texpr) smap tpset nil) (map)))
+                      nil))
+                  nil)))
+       (if (not (null pa))
+         (xae-t12e-deep-mem-pred pa smap (map) to seen 0 (fx+ hops 1))
+         (let ((pt (xae-norm-type texpr tpset smap)))
+           (if (eq pt 0) 'open (list '__xae_b_ref_all (list 'quote 'type-ok) to (list 'quote pt)))))))))
+
+;; True when any member of `(or T0 ...)` carries a refinement predicate.
+(def- xae-t12e-or-has-ref-p (ms smap tpset seen)
+  (cond
+    ((null ms) nil)
+    ((not (null (xae-t12e-el-preds (car ms) smap tpset '__xa_re seen))) t)
+    (t (xae-t12e-or-has-ref-p (cdr ms) smap tpset seen))))
+
+;; Builds `(has-ref pts lams)` for `(or T0 ...)` members `ms`; aborts (`(list nil nil nil)`) if any member is open.
+(def- xae-t12e-or-lams (ms smap tpset seen pacc lacc)
+  (if (null ms)
+    (list t (reverse pacc) (reverse lacc))
+    (let* ((m (car ms))
+           (dp (xae-t12e-deep-mem-pred m smap tpset '__xa_re seen 0 0)))
+      (if (eq dp 'open)
+        (list nil nil nil)
+        (xae-t12e-or-lams (cdr ms) smap tpset seen
+          (cons (xae-t12e-nom-pt m smap tpset) pacc) (cons (list 'lambda (list '__xa_re) dp) lacc))))))
+
+;; Builds the `__xae_b_ref_all` predicate list for `(pair ...)`, `(tuple ...)`, or `(or ...)` bound to `to`, or nil.
+(def- xae-t12e-comp-preds-for (texpr smap tpset to seen)
+  (let ((ck (xae-t12e-comp-kind texpr smap)))
+    (cond
+      ((eq ck 'pair)
+       (let ((kps (xae-t12e-el-preds (cadr texpr) smap tpset '__xa_re seen))
+             (vps (xae-t12e-el-preds (nth 2 texpr) smap tpset '__xa_re seen)))
+         (if (and (null kps) (null vps))
+           nil
+           (list (list '__xae_b_ref_all (list 'quote 'pair) to
+                   (if (null kps) nil (list 'lambda (list '__xa_re) (xae-t12-conj kps)))
+                   (if (null vps) nil (list 'lambda (list '__xa_re) (xae-t12-conj vps))))))))
+      ((eq ck 'tuple)
+       (let ((tl (xae-t12e-tuple-lams (cdr texpr) smap tpset seen nil nil)))
+         (if (null (car tl))
+           nil
+           (list (cons '__xae_b_ref_all (cons (list 'quote 'tuple) (cons to (cons nil (cdr tl)))))))))
+      ((eq ck 'or)
+       (if (not (xae-t12e-or-has-ref-p (cdr texpr) smap tpset seen))
+         nil
+         (let ((ol (xae-t12e-or-lams (cdr texpr) smap tpset seen nil nil)))
+           (if (null (car ol))
+             nil
+             (list (cons '__xae_b_ref_all (cons (list 'quote 'or) (cons to (cons (list 'quote (nth 1 ol)) (nth 2 ol))))))))))
+      (t nil))))
+
+;; Builds the `__xae_b_ref_all` predicate list for a container/compound type or alias name bound to `to`, or nil.
 (def xae-t12e-ctr-preds-for (texpr smap tpset to seen)
   (cond
     ((and (symbolp texpr) (not (null texpr)) (not (xae-sym-bang-p texpr)))
@@ -742,7 +971,7 @@
     (t
      (let ((parts (xae-t12e-ctr-parts texpr smap)))
        (if (null parts)
-         nil
+         (xae-t12e-comp-preds-for texpr smap tpset to seen)
          (let* ((kind (at parts 0))
                 (kt (at parts 1))
                 (vt (at parts 2))
@@ -812,6 +1041,54 @@
               (values nil ng2)
               (xae-t12e-all-pairs-d (cdr ps) kf vf ng2 d))))))))
 
+;; Tail-recursive per-slot refinement loop for `(tuple T0 ...)` over vector `v`.
+(def- xae-t12e-all-tuple-d (v lfs (i i64) genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (if (not (pairp lfs))
+    (values t genv)
+    (let ((lf (car lfs)))
+      (if (null lf)
+        (xae-t12e-all-tuple-d v (cdr lfs) (fx+ i 1) genv d)
+        (bind (r ng) (xae-apply-tail-d lf (list (at v i)) genv d)
+          (if (xae-single r)
+            (xae-t12e-all-tuple-d v (cdr lfs) (fx+ i 1) ng d)
+            (values nil ng)))))))
+
+;; True when `pt` is a registered struct/ADT nominal descriptor (or nested union containing one) matching `v`.
+(def- xae-t12e-nom-match-p (pt v smap) -> bool
+  (cond
+    ((equal pt 0) nil)
+    ((xae-opt-pt-p pt) (xae-t12e-nom-match-p (cdr pt) v smap))
+    ((xae-or-pt-p pt) (xae-t12e-or-has-nom-p v (cdr pt) smap))
+    ((and (pairp pt) (symbolp (car pt)) (symbolp (cdr pt))
+          (or (not (null (get smap (car pt)))) (not (null (get smap (cdr pt))))))
+     (xae-type-ok-p pt v smap))
+    (t nil)))
+
+;; True when value `v` matches any registered nominal struct/ADT descriptor in union list `pts`.
+(def- xae-t12e-or-has-nom-p (v pts smap) -> bool
+  (cond
+    ((not (pairp pts)) nil)
+    ((xae-t12e-nom-match-p (car pts) v smap) t)
+    (t (xae-t12e-or-has-nom-p v (cdr pts) smap))))
+
+;; Tail-recursive union-member refinement loop for `(or T0 ...)` over value `v`.
+;; When `nom-only` is true, only members whose nominal struct/ADT descriptor matches `v` are tried.
+(def- xae-t12e-all-or-d (v pts lfs (nom-only bool) genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (if (or (not (pairp pts)) (not (pairp lfs)))
+    (values nil genv)
+    (let ((pt (car pts))
+          (lf (car lfs))
+          (smap (xae-genv-structs genv)))
+      (cond
+        ((and nom-only (not (xae-t12e-nom-match-p pt v smap)))
+         (xae-t12e-all-or-d v (cdr pts) (cdr lfs) nom-only genv d))
+        ((null lf) (values t genv))
+        (t
+         (bind (r ng) (xae-apply-tail-d lf (list v) genv d)
+           (if (xae-single r)
+             (values t ng)
+             (xae-t12e-all-or-d v (cdr pts) (cdr lfs) nom-only ng d))))))))
+
 ;; Evaluates internal `(__xae_b_ref_all kind container key-fn val-fn)` shadow-proof element checks (failing closed on wrong-kind containers).
 (def xae-t12e-eval-ref-all-d (args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (bind (vals ng) (xae-eval-args-d args lenv genv d)
@@ -826,7 +1103,30 @@
            (let ((u (xae-vec-unwrap ctr)))
              (xae-t12e-all-vec-d u vf 0 (len u) ng d))
            (values nil ng)))
+        ((eq kind 'dvec)
+         (if (xae-plain-vec-p ctr)
+           (xae-t12e-all-vec-d ctr vf 0 (len ctr) ng d)
+           (values nil ng)))
         ((eq kind 'pvec) (if (xa-pvec-ok-p ctr) (xae-t12e-all-pvec-d ctr vf 0 (xa-pvec-len ctr) ng d) (values nil ng)))
+        ((eq kind 'pair)
+         (if (not (pairp ctr))
+           (values nil ng)
+           (bind (kok ng1)
+             (if (null kf) (values t ng) (xae-apply-tail-d kf (list (car ctr)) ng d))
+             (cond
+               ((not (xae-single kok)) (values nil ng1))
+               ((null vf) (values t ng1))
+               (t (xae-apply-tail-d vf (list (cdr ctr)) ng1 d))))))
+        ((eq kind 'tuple)
+         (let ((lfs (cdr (cdr (cdr vals)))))
+           (if (xae-plain-vec-p ctr)
+             (if (fx= (len ctr) (xae-proper-list-len-loop lfs 0))
+               (xae-t12e-all-tuple-d ctr lfs 0 ng d)
+               (values nil ng))
+             (values nil ng))))
+        ((eq kind 'or)
+         (xae-t12e-all-or-d ctr kf (cdr (cdr (cdr vals))) (xae-t12e-or-has-nom-p ctr kf (xae-genv-structs ng)) ng d))
+        ((eq kind 'type-ok) (values (xae-type-ok-p kf ctr (xae-genv-structs ng)) ng))
         ((eq kind 'map)
          (cond
            ((xae-nan-map-p ctr)
@@ -1025,13 +1325,6 @@
         ((xae-t15-record-form-p u)
          (xae-t12e-wr-any-ref-walk (xae-t12e-wr-push-fields (at (xae-t15-parse-record u) 1) seen rem)
            smap tpset (fx+ n 1)))
-        ((xae-t15-maybe-rec-p u smap tpset)
-         (let ((et (xae-t12-unwrap-opt (xae-expand-type u smap tpset (map) (map)))))
-           (if (xae-t15-record-form-p et)
-             (let ((sn (if (and (symbolp u) (not (null u))) (put seen (string-downcase (str u)) t) seen)))
-               (xae-t12e-wr-any-ref-walk (xae-t12e-wr-push-fields (at (xae-t15-parse-record et) 1) sn rem)
-                 smap tpset (fx+ n 1)))
-             (xae-t12e-wr-any-ref-walk rem smap tpset (fx+ n 1)))))
         ((and (symbolp u) (not (null u)) (not (xae-sym-bang-p u)))
          (let ((nm (string-downcase (str u))))
            (if (has tpset nm)
@@ -1040,17 +1333,31 @@
                (if (and (not (null arec)) (null (at arec 0)))
                  (xae-t12e-wr-any-ref-walk (cons (cons (at arec 1) (put seen nm t)) rem) smap tpset (fx+ n 1))
                  (xae-t12e-wr-any-ref-walk rem smap tpset (fx+ n 1)))))))
+        ((xae-t15-maybe-rec-p u smap tpset)
+         (let ((et (xae-t12-unwrap-opt (xae-expand-type u smap tpset (map) (map)))))
+           (if (xae-t15-record-form-p et)
+             (xae-t12e-wr-any-ref-walk (xae-t12e-wr-push-fields (at (xae-t15-parse-record et) 1) seen rem)
+               smap tpset (fx+ n 1))
+             (xae-t12e-wr-any-ref-walk rem smap tpset (fx+ n 1)))))
         (t
-         (let ((cp (xae-t12e-ctr-parts u smap)))
-           (if (null cp)
-             (xae-t12e-wr-any-ref-walk rem smap tpset (fx+ n 1))
-             (let ((k (at cp 0)) (kt (at cp 1)) (vt (at cp 2)))
-               (if (eq k 'uniq)
-                 (let ((_u (xae-t12e-ctr-preds-for u smap tpset '__xa_rv seen)))
-                   (xae-t12e-wr-any-ref-walk rem smap tpset (fx+ n 1)))
-                 (let* ((s1 (if (null vt) rem (cons (cons vt seen) rem)))
-                        (s2 (if (null kt) s1 (cons (cons kt seen) s1))))
-                   (xae-t12e-wr-any-ref-walk s2 smap tpset (fx+ n 1))))))))))))
+         (let ((cp (xae-t12e-ctr-parts u smap))
+               (ck (if (null (xae-t12e-ctr-parts u smap)) (xae-t12e-comp-kind u smap) nil)))
+           (cond
+             ((not (null cp))
+              (let ((k (at cp 0)) (kt (at cp 1)) (vt (at cp 2)))
+                (if (eq k 'uniq)
+                  (let ((_u (xae-t12e-ctr-preds-for u smap tpset '__xa_rv seen)))
+                    (xae-t12e-wr-any-ref-walk rem smap tpset (fx+ n 1)))
+                  (let* ((s1 (if (null vt) rem (cons (cons vt seen) rem)))
+                         (s2 (if (null kt) s1 (cons (cons kt seen) s1))))
+                    (xae-t12e-wr-any-ref-walk s2 smap tpset (fx+ n 1))))))
+             ((not (null ck))
+              (xae-t12e-wr-any-ref-walk (xae-t12e-wr-push-list (cdr u) seen rem) smap tpset (fx+ n 1)))
+             (t (xae-t12e-wr-any-ref-walk rem smap tpset (fx+ n 1))))))))))
+
+;; Pushes each type in `xs` paired with `seen` onto worklist `stk`.
+(def- xae-t12e-wr-push-list (xs seen stk)
+  (if (null xs) stk (xae-t12e-wr-push-list (cdr xs) seen (cons (cons (car xs) seen) stk))))
 
 ;; Returns a copy of write-check context `cx` with its memoized type cache updated to `cache`.
 (def- xae-t12e-wr-cx-cache (cx cache)

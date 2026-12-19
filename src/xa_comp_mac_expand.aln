@@ -195,6 +195,12 @@
             ((equal hn "__xa_setq") (xa-mac-rw-list (cdr args) (cons (list 1 (list hd (car args))) kstk) stbl gid))
             ((equal hn "case") (xa-mac-rw-eval (car args) (cons (list 5 hd (cdr args)) kstk) stbl gid))
             ((equal hn "match") (xa-mac-rw-eval (car args) (cons (list 6 (cdr args)) kstk) stbl gid))
+            ((and (equal hn "__xa_ref_nom_p") (pairp args) (pairp (cdr args))
+                  (or (null (cdr (cdr args))) (null (cdr (cdr (cdr args))))) (symbolp (car args)))
+             (let ((r (xa-mpat-tt-nominal (string-downcase (str (car args))) (nth 1 args) stbl gid)))
+               (if (null r)
+                 (xa-mac-rw-cont (if (pairp (cdr (cdr args))) (nth 2 args) t) kstk stbl gid)
+                 (xa-mac-rw-cont (car r) kstk stbl (cdr r)))))
             ((xa-str-in hn "if-some" "when-some" "if-match" "when-match")
              (let ((bf (xa-mpat-binding-form hn args gid)))
                (xa-mac-rw-eval (car bf) kstk stbl (cdr bf))))
@@ -565,7 +571,7 @@
     "__xa_contract_assert" "__xa_contract_check"
     "__xa_str_range_eq" "__xa_str_range_to_str" "__xa_slice_chk" "__xa_struct_meta"
     "__xa_data_meta" "__xa_type_meta" "__xa_par_run" "__xa_future" "__xa_par_vec" "__xa_par_ref"
-    "__xa_ffi_cb" "__xa_ntbase" "__xa_ntu" "__xa_ntb" "__xa_ntwrap" "__xa_ntunwrap" "__xa_newtype_meta"))
+    "__xa_ffi_cb" "__xa_ntbase" "__xa_ntu" "__xa_ntb" "__xa_ntwrap" "__xa_ntunwrap" "__xa_newtype_meta" "__xa_ref_nom_p"))
 
 ;; Tests whether an identifier uses the `__xa_licm_` prefix exempted for compiler-hoisted LICM bindings.
 (def- xa-chk-licm-pfx-p (s)

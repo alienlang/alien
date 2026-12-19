@@ -3,7 +3,7 @@
 ;;; --- Container-element refinements ---
 
 ;; True for a length index of `(vec E N)`: integer literal, symbol, or `+`/`-`/`*` expression.
-(def xa-ref-len-idx-p (x)
+(def- xa-ref-len-idx-p (x)
   (or (and (numberp x) (not (f64p x)))
     (and (symbolp x) (not (null x)))
     (and (pairp x) (xa-asm-proper-list-p x) (symbolp (car x)) (not (null (car x)))
@@ -24,15 +24,653 @@
         (t nil)))
     nil))
 
-;; True for an alias target the container-alias table follows: non-borrow container, `(? T)`, or alias name.
-(def xa-ref-talias-target-p (tgt tnames)
+;; Inserts each `(k . v)` pair with non-nil `v` into map `m` (tail-recursive, avoids inlining `xa-ref-avl-opt`).
+(def- xa-ref-put-pairs (ps m)
+  (cond
+    ((null ps) m)
+    ((null (cdr (car ps))) (xa-ref-put-pairs (cdr ps) m))
+    (t (xa-ref-put-pairs (cdr ps) (put (if (null m) (map) m) (car (car ps)) (cdr (car ps)))))))
+
+;; Builds and fills `cx` `#(rtab tnames tpset ctx ctab ratab rbase rnoms cah carmap pfinfo)` (self-recursive, never inlined).
+;; `rtab` stores `ext = #(rbase rnoms cah carmap pfinfo)` under internal key `" "`.
+(def- xa-ref-fill-cx (i ext rtab tnames tpset ctx em v)
+  (cond
+    ((null v)
+     (xa-ref-fill-cx 4 (xa-sb-get-val " " rtab) rtab nil nil nil em
+       (vec (if (null rtab) em rtab) (if (null tnames) em tnames) (if (null tpset) em tpset) ctx em em em em em em em)))
+    ((fx>= i 11) v)
+    (t
+     (let ((val (cond ((fx= i 4) (xa-sb-get-val " ?ctralias" rtab))
+                      ((fx= i 5) (xa-sb-get-val " ?recalias" rtab))
+                      ((vecp ext) (at ext (fx- i 6)))
+                      (t nil))))
+       (xa-ref-fill-cx (fx+ i 1) ext rtab nil nil nil em (vec-set v i (or val em)))))))
+
+;; Packs refinement lookup tables into `#(rtab tnames tpset ctx ctab ratab rbase rnoms cah carmap pfinfo)`.
+(def xa-ref-mk-cx (rtab tnames tpset ctx)
+  (xa-ref-fill-cx 0 nil rtab tnames tpset ctx (map) nil))
+
+;; Right-folds reversed disjuncts `rxs` into binary `(or ...)` (or nil when empty; self-recursive, never inlined).
+(def- xa-ref-mk-or (rxs acc)
+  (if (null rxs) acc (xa-ref-mk-or (cdr rxs) (if (null acc) (car rxs) (list 'or (car rxs) acc)))))
+
+;; True for a proper list headed by a non-nil symbol.
+(def- xa-ref-sym-list-p (u) (and (pairp u) (xa-asm-proper-list-p u) (symbolp (car u)) (not (null (car u)))))
+
+;; True when pair `x` is headed by `quote`, `quasiquote`, or `__xa_vec_lit` (opaque data in type walks).
+(def- xa-ref-quote-head-p (x)
+  (and (symbolp (car x)) (xa-set-has (xa-ref-low (car x)) " quote quasiquote __xa_vec_lit ")))
+
+;; Shared pair-node classifier for the type walkers (`xa-ref-intern-go`, `xa-ref-mask-tpset-go`,
+;; `xa-ref-has-palias-in-p`, `xa-ref-pf-deps`, `xa-ref-pa-collect-ty`, `xa-ref-cah-order`):
+;; 1 = opaque data (`quote`/`quasiquote`/`__xa_vec_lit`), 2 = inline refinement spec (`tnames != 'none`;
+;; also skips `fn` parameter lists of matching shape consistently across walkers), 3 = unary `pfmap` chain,
+;; 4 = unshadowed parameterized alias app in `ratab`, 0 = plain compound list.
+(def- xa-ref-type-node-kind (x tnames tps ratab pfmap)
+  (cond
+    ((xa-ref-quote-head-p x) 1)
+    ((and (not (eq tnames 'none)) (fx= (xa-ref-spec-kind x tnames tps) 2)) 2)
+    ((and (mapp pfmap) (xa-ref-sym-list-p x) (fx= (xa-list-len x) 2) (has pfmap (xa-ref-low (car x)))) 3)
+    ((and (not (null ratab)) (not (null (xa-ref-palias-entry x ratab)))
+          (null (xa-sb-has-p (xa-ref-low (car x)) tps))) 4)
+    (t 0)))
+
+;; Wraps an untyped deep/helper check expression under `__xa_many`, attaching optional dead-code leaf type-checks `tcs`.
+(def xa-ref-wrap-many (expr tcs)
+  (let ((many (list '__xa_uniq nil expr nil (list 'quote (list '__xa_many)))))
+    (if (null tcs) many (list 'progn (list 'if nil (cons 'progn tcs) nil) many))))
+
+;; Looks up a `?cahelp` entry for lowercased name `low` in `rtab` (or nil).
+(def- xa-ref-cah-get (low rtab)
+  (let ((ext (xa-sb-get-val " " rtab)))
+    (if (and (vecp ext) (mapp (at ext 2))) (get (at ext 2) low) nil)))
+
+;; Looks up a memoized `ca-sym` for 0-arity record alias symbol `rawt`: returns `ca-sym`, `'none` (unrefined), or nil.
+(def xa-ref-rec-ca-hit (rawt rtab tpset)
+  (if (and (symbolp rawt) (not (null rawt)) (not (xa-sb-has-p (xa-ref-low rawt) tpset)))
+    (let ((ch (xa-ref-cah-get (xa-ref-low rawt) rtab)))
+      (cond ((not (pairp ch)) nil) ((null (nth 0 ch)) 'none) (t (nth 0 ch))))
+    nil))
+
+;; Dispatches a `?cahelp` deep entry `ch` over `v`: returns nil (fallback), `'open`, `'deep` (or error if `ctx`), or call.
+(def- xa-ref-cah-cd (ch v ctx)
+  (let ((cd (if (pairp ch) (nth 1 ch) nil)))
+    (cond
+      ((null cd) nil)
+      ((eq cd 'open) 'open)
+      ((eq cd 'deep) (if (null ctx) 'deep (error (cat "Type error: refinement union type too deeply nested in " ctx))))
+      (t (list cd v)))))
+
+;; True when `?cahelp` entry `ch` has a real emitted `ca` or `cd` helper.
+(def- xa-ref-cah-emitted-p (ch)
+  (and (pairp ch)
+       (or (not (null (nth 0 ch)))
+           (and (symbolp (nth 1 ch)) (not (null (nth 1 ch)))
+                (not (eq (nth 1 ch) 'open)) (not (eq (nth 1 ch) 'deep))))))
+
+;; Compound type kind (`"pair"`, `"tuple"`, or `"or"`) whose member types may carry refinements, or nil.
+(def xa-ref-comp-kind (rawt tnames)
+  (if (xa-ref-sym-list-p rawt)
+    (let ((h (xa-ref-low (car rawt))) (n (xa-list-len rawt)))
+      (cond
+        ((xa-sb-has-p h tnames) nil)
+        ((and (equal h "pair") (fx= n 3)) "pair")
+        ((and (fx>= n 2) (or (equal h "tuple") (equal h "or"))) h)
+        (t nil)))
+    nil))
+
+;; Single pass collecting `(list rbase rnoms defs)`: 0-arity alias/newtype bases (omitting pruned cyclic aliases
+;; in `ctab0 \ ctab`), non-newtype struct/data nominals, and existing top-level `__xa_ref_all_*` definitions.
+(def- xa-ref-collect-meta (forms tnames ctab0 ctab bacc nacc dacc)
+  (if (null forms)
+    (list bacc nacc dacc)
+    (let ((f (car forms)))
+      (if (not (and (pairp f) (symbolp (car f)) (pairp (cdr f))))
+        (xa-ref-collect-meta (cdr forms) tnames ctab0 ctab bacc nacc dacc)
+        (let* ((hn (xa-ref-low (car f))) (h1 (nth 1 f))
+               (d1 (if (symbolp h1)
+                     (let ((s (str h1)))
+                       (if (and (>= (len s) 13) (equal (sub s 0 13) "__xa_ref_all_")) (xa-avl-put s t dacc) dacc))
+                     dacc))
+               (p3 (and (xa-asm-proper-list-p f) (fx= (xa-list-len f) 3)))
+               (f2 (if p3 (nth 2 f) nil))
+               (is-nt (and (pairp f2) (xa-asm-proper-list-p f2) (fx= (xa-list-len f2) 2) (xa-nt-marker-p (nth 1 f2))))
+               (b1 (cond
+                     ((and p3 (equal hn "type") (symbolp h1) (not (null h1)))
+                      (let ((low (xa-ref-low h1)))
+                        (if (and (not (null ctab0)) (xa-sb-has-p low ctab0) (not (xa-sb-has-p low ctab))) bacc
+                          (put bacc low (if (fx= (xa-ref-spec-kind f2 tnames nil) 2) (car f2) f2)))))
+                     ((and is-nt (or (equal hn "struct") (equal hn "defstruct")) (symbolp h1) (not (null h1)))
+                      (put bacc (xa-ref-low h1) (nth 1 (nth 1 f2))))
+                     (t bacc)))
+               (n1 (if (and (not is-nt) (xa-str-in hn "struct" "defstruct" "data"))
+                     (put nacc (nth 0 (xa-parse-type-hdr h1 "Type error")) t) nacc)))
+          (xa-ref-collect-meta (cdr forms) tnames ctab0 ctab b1 n1 d1))))))
+
+;; Shadow-proof runtime test for builtin type name `nm` over symbol `v`, or `'open`/`nil` (tail-recursive, never inlined).
+(def- xa-ref-prim-rt-test (nm v)
+  (let ((al (assoc nm '(("integer" . "int") ("number" . "num") ("float" . "f64") ("string" . "str")
+                         ("symbol" . "sym") ("function" . "fn") ("vector" . "vec") ("tuple" . "vec")))))
+    (cond
+      ((not (null al)) (xa-ref-prim-rt-test (cdr al) v))
+      ((equal nm "any") 'open)
+      ((xa-set-has nm " bool boolean ") (list 'or (list '__xa_b_eq v (list 'quote t)) (list '__xa_b_null v)))
+      ((xa-set-has nm " i64 fixnum ") (xa-inline-type-guard-base v 1 nil))
+      ((xa-prim-type-name-p nm) (xa-inline-type-guard-base v nm nil))
+      (t nil))))
+
+;; Returns the `" ?palias"` entry of `ratab` when proper list `u` is a matching-arity application, else nil.
+(def xa-ref-palias-entry (u ratab)
+  (if (and (not (null ratab)) (xa-ref-sym-list-p u))
+    (let ((e (get ratab (xa-ref-low (car u)))))
+      (if (and (xa-rec-palias-p e) (fx= (xa-list-len (nth 1 e)) (xa-list-len (cdr u)))) e nil))
+    nil))
+
+;; Worklist symbol scanner over s-expression `stk`:
+;; - `(stringp arg)`: true when lowercased symbol `arg` occurs anywhere in `stk` (`sym-occurs-p`).
+;; - `(vecp arg)`: true when NO symbol in `stk` shadows a known type via `tpset` in `cx` (`tpset-safe-walk`).
+;; - otherwise: true when `stk` mentions `!vec`/`!map` or any alias marked `'uniq` in `arg` (`has-uniq-p`).
+(def- xa-ref-scan-syms (stk arg)
+  (cond
+    ((null stk) (vecp arg))
+    ((pairp (car stk)) (xa-ref-scan-syms (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) arg))
+    ((and (symbolp (car stk)) (not (null (car stk))))
+     (let ((s (xa-ref-low (car stk))))
+       (cond
+         ((stringp arg) (if (equal s arg) t (xa-ref-scan-syms (cdr stk) arg)))
+         ((vecp arg)
+          (if (and (has (at arg 2) s)
+                   (or (has (at arg 0) s) (has (at arg 4) s) (has (at arg 5) s)
+                       (has (at arg 6) s) (has (at arg 7) s)
+                       (not (null (xa-ref-prim-rt-test s '__xa_rt))) (fx>= (string-find s "/" 0) 0)))
+            nil
+            (xa-ref-scan-syms (cdr stk) arg)))
+         ((or (equal s "!vec") (equal s "!map") (eq (xa-sb-get-val s arg) 'uniq)) t)
+         (t (xa-ref-scan-syms (cdr stk) arg)))))
+    (t (xa-ref-scan-syms (cdr stk) arg))))
+
+;; O(|u|) bottom-up structural interner (`nid >= 0`: returns `(id rewritten itbl nid pmap)`; `nid < 0`: read-only lookup
+;; returning interned integer ID or nil). Tag 0 visits type nodes (rewriting allowed), tag 3 walks list tails without
+;; misreading tails as quotes/specs/applications, tag 2 computes keys only (inside quotes, predicates, and lookup).
+(def- xa-ref-intern-go (stk vals itbl nid ratab pfmap pmap tnames)
+  (if (null stk)
+    (if (fx< nid 0) (car (car vals)) (list (car (car vals)) (cdr (car vals)) itbl nid pmap))
+    (let ((fr (car stk)) (rem (cdr stk)))
+      (if (not (fx= (car fr) 1))
+        (let ((x (cdr fr)) (tag (car fr)))
+          (cond
+            ((and (pairp x) (eq (car x) '__xa_lr))
+             (xa-ref-intern-go rem (cons (cons (cdr x) x) vals) itbl nid ratab pfmap pmap tnames))
+            ((pairp x)
+             (let* ((k (if (fx= tag 0) (xa-ref-type-node-kind x tnames nil nil nil) 0))
+                    (ta (if (or (fx= tag 2) (fx= k 1)) 2 0))
+                    (tb (if (or (fx= tag 2) (fx= k 1) (fx= k 2)) 2 3))
+                    (r1 (and (fx= tag 0) (fx= k 0))))
+               (xa-ref-intern-go (cons (cons ta (car x)) (cons (cons tb (cdr x)) (cons (cons 1 r1) rem)))
+                 vals itbl nid ratab pfmap pmap tnames)))
+            (t
+             (let* ((k (cond
+                         ((null x) "n")
+                         ((symbolp x) (cat "y" (str x)))
+                         ((stringp x) (cat "s" x))
+                         ((f64p x) (cat "f" (str x)))
+                         ((numberp x) (cat "i" (str x)))
+                         (t (cat "o" (format-sexp x)))))
+                    (hit (get itbl k)))
+               (if (and (null hit) (fx< nid 0))
+                 nil
+                 (let ((id (if (null hit) nid hit)))
+                   (xa-ref-intern-go rem (cons (cons id x) vals)
+                     (if (null hit) (put itbl k id) itbl) (if (null hit) (fx+ nid 1) nid) ratab pfmap pmap tnames)))))))
+        (let* ((vb (car vals)) (va (nth 1 vals)) (vrem (cdr (cdr vals)))
+               (k (cat "p" (cat (str (car va)) (cat ":" (str (car vb))))))
+               (hit (get itbl k)))
+          (if (and (null hit) (fx< nid 0))
+            nil
+            (let* ((id (if (null hit) nid hit))
+                   (itbl1 (if (null hit) (put itbl k id) itbl))
+                   (nid1 (if (null hit) (fx+ nid 1) nid))
+                   (u1 (if (fx< nid 0) nil (cons (cdr va) (cdr vb))))
+                   (is-pa (and (cdr fr) (not (null (xa-ref-palias-entry u1 ratab)))
+                               (not (and (mapp pfmap) (has pfmap (xa-ref-low (car u1))))))))
+              (xa-ref-intern-go rem
+                (cons (cons id (if is-pa (cons '__xa_lr id) u1)) vrem)
+                itbl1 nid1 ratab pfmap
+                (if (and is-pa (not (has pmap id))) (put pmap id (cons u1 nil)) pmap) tnames))))))))
+
+;; Interns compound/container/record/generic arguments of a non-`pfmap` palias application as structural
+;; `(__xa_lr . id)` handles so argument-doubling aliases (`(H_i a b) = (H_{i-1} (pair a a) b)`) compile in O(N).
+(def- xa-ref-intern-args (args itbl nid ratab pfmap pmap tnames acc)
+  (if (not (pairp args))
+    (list (reverse acc) itbl nid pmap)
+    (let ((a (car args)))
+      (if (or (not (pairp a))
+              (eq (car a) '__xa_lr)
+              (fx> (xa-ref-type-node-kind a tnames nil nil nil) 0))
+        (xa-ref-intern-args (cdr args) itbl nid ratab pfmap pmap tnames (cons a acc))
+        (let* ((ir (xa-ref-intern-go (list (cons 0 a)) nil itbl nid ratab pfmap pmap tnames))
+               (aid (nth 0 ir)) (arew (nth 1 ir))
+               (pm1 (nth 4 ir))
+               (pm2 (if (has pm1 aid) pm1 (put pm1 aid (cons nil arew)))))
+          (xa-ref-intern-args (cdr args) (nth 2 ir) (nth 3 ir) ratab pfmap pm2 tnames
+            (cons (cons '__xa_lr aid) acc)))))))
+
+;; Peels consecutive unary `pfmap` applications `(F1 (F2 ... leaf))` (not shadowed in `tpset`) into `(rle . leaf)`.
+;; When `pfmap` is nil, reverses `(fid . cnt)` pairs in `tpset` into flat `(fid1 cnt1 ...)` inside `acc`.
+(def- xa-ref-pf-peel (u tpset pfmap acc)
+  (cond
+    ((null pfmap)
+     (if (null tpset) (cons acc u)
+       (xa-ref-pf-peel u (cdr tpset) nil (cons (car (car tpset)) (cons (cdr (car tpset)) acc)))))
+    ((and (xa-ref-sym-list-p u) (fx= (xa-list-len u) 2))
+     (let ((low (xa-ref-low (car u))))
+       (if (and (not (has tpset low)) (has pfmap low))
+         (let* ((fid (nth 0 (get pfmap low)))
+                (acc1 (if (and (pairp acc) (fx= (car (car acc)) fid))
+                        (cons (cons fid (fx+ (cdr (car acc)) 1)) (cdr acc))
+                        (cons (cons fid 1) acc))))
+           (xa-ref-pf-peel (nth 1 u) tpset pfmap acc1))
+         (xa-ref-pf-peel u acc nil nil))))
+    (t (xa-ref-pf-peel u acc nil nil))))
+
+;; Follows `rbase` past chained refined aliases to the underlying unrefined base type (bounded by 32 hops).
+(def- xa-ref-unrefined-base (u rtab rbase depth)
+  (if (or (fx>= depth 32) (not (and (symbolp u) (not (null u)))))
+    u
+    (let ((low (xa-ref-low u)))
+      (if (not (has rtab low))
+        u
+        (let ((rb (get rbase low)))
+          (if (null rb) u (xa-ref-unrefined-base rb rtab rbase (fx+ depth 1))))))))
+
+;; Deep runtime check for parsed record fields `fs` and `open-p` over `v`, returning the full `mapp` check (`st = (acc . cnt)`).
+(def- xa-ref-deep-rec-fields (fs open-p v cx depth st)
+  (if (null fs)
+    (let ((body (xa-ref-conj (car st) (if open-p nil (list '__xa_b_fx= (list '__xa_b_map-len v) (cdr st))))))
+      (if (null body) (list '__xa_b_mapp v) (list 'and (list '__xa_b_mapp v) body)))
+    (let* ((f (car fs)) (qk (list 'quote (string-to-symbol (car f)))) (req (nth 1 f))
+           (el (string-to-symbol (cat "__xa_rf" (str depth))))
+           (fp (xa-ref-deep-pred (nth 2 f) el cx (fx+ depth 1))))
+      (if (eq fp 'deep)
+        'deep
+        (let* ((rd (if (eq fp 'open) nil (list 'let (list (list el (list '__xa_b_map-get v qk))) fp)))
+               (chk (cond (req (if (null rd) (list '__xa_b_map-has v qk) (list 'and (list '__xa_b_map-has v qk) rd)))
+                          ((null rd) nil)
+                          (t (list 'if (list '__xa_b_map-has v qk) rd t))))
+               (c0 (cdr st))
+               (c1 (cond (open-p c0)
+                         (req (if (numberp c0) (fx+ c0 1) (list '__xa_b_fx+ c0 1)))
+                         (t (list '__xa_b_fx+ c0 (list 'if (list '__xa_b_map-has v qk) 1 0))))))
+          (xa-ref-deep-rec-fields (cdr fs) open-p v cx depth (cons (xa-ref-conj (car st) chk) c1)))))))
+
+;; Slot checks for `(pair A B)` (`i = -2`) or `(tuple T0 ...)` (`i = 0`) over `v` (`depth >= 0`: deep; `depth < 0`: shallow).
+(def- xa-ref-deep-slots (ts i v cx depth acc)
+  (if (null ts)
+    acc
+    (let ((rd (cond ((fx>= i 0) (list '__xa_b_vec-ref v i)) ((fx= i -2) (list '__xa_b_car v)) (t (list '__xa_b_cdr v)))))
+      (if (fx< depth 0)
+        (let ((r (xa-ref-type-pred (car ts) (xa-ref-el-var) (at cx 0) (at cx 1) (at cx 2) (at cx 3))))
+          (xa-ref-deep-slots (cdr ts) (fx+ i 1) v cx depth
+            (xa-ref-conj acc (if (null r) nil (list 'let (list (list (xa-ref-el-var) rd)) (cdr r))))))
+        (let* ((el (string-to-symbol (cat "__xa_rf" (str depth))))
+               (p (xa-ref-deep-pred (car ts) el cx (fx+ depth 1))))
+          (if (eq p 'deep)
+            'deep
+            (xa-ref-deep-slots (cdr ts) (fx+ i 1) v cx depth
+              (xa-ref-conj acc (if (eq p 'open) nil (list 'let (list (list el rd)) p))))))))))
+
+;; Deep runtime membership + refinement check for `rawt` over `v` under `cx`.
+;; Fails closed past depth 256 when `ctx` is non-nil (returns `'deep` when `ctx` is nil during `xa-ref-build-cah`).
+(def- xa-ref-deep-pred (rawt v cx depth)
+  (if (fx>= depth 256)
+    (let ((ctx (at cx 3)))
+      (if (null ctx) 'deep (error (cat "Type error: refinement union type too deeply nested in " ctx))))
+    (let* ((uw (xa-ref-unwrap-opt rawt 0))
+           (inner (xa-ref-deep-core (car uw) v cx depth)))
+      (cond
+        ((or (eq inner 'open) (eq inner 'deep)) inner)
+        ((fx> (cdr uw) 0) (list 'if (list '__xa_b_null v) t inner))
+        (t inner)))))
+
+;; Explicit-stack worker replacing caller `tpset` symbols with `any` (leaving `quote` and refinement predicates untouched;
+;; tag 3 walks list tails so tails like `(i64 str (vec Pos))` are never misread as refinement specs).
+(def- xa-ref-mask-tpset-go (stk vals tpset tnames)
+  (if (null stk)
+    (car vals)
+    (let ((fr (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((or (fx= (car fr) 0) (fx= (car fr) 3))
+         (let ((x (cdr fr)))
+           (cond
+             ((and (symbolp x) (not (null x)))
+              (xa-ref-mask-tpset-go rem (cons (if (has tpset (xa-ref-low x)) 'any x) vals) tpset tnames))
+             ((not (pairp x)) (xa-ref-mask-tpset-go rem (cons x vals) tpset tnames))
+             (t
+              (let ((k (if (fx= (car fr) 0) (xa-ref-type-node-kind x tnames tpset nil nil) 0)))
+                (cond
+                  ((fx= k 1) (xa-ref-mask-tpset-go rem (cons x vals) tpset tnames))
+                  ((fx= k 2) (xa-ref-mask-tpset-go (cons (cons 0 (car x)) (cons (cons 2 (cdr x)) rem)) vals tpset tnames))
+                  (t (xa-ref-mask-tpset-go (cons (cons 0 (car x)) (cons (cons 3 (cdr x)) (cons (cons 1 nil) rem))) vals tpset tnames))))))))
+        ((fx= (car fr) 2)
+         (xa-ref-mask-tpset-go rem (cons (cons (car vals) (cdr fr)) (cdr vals)) tpset tnames))
+        (t
+         (xa-ref-mask-tpset-go rem (cons (cons (nth 1 vals) (car vals)) (cdr (cdr vals))) tpset tnames))))))
+
+;; Guards leaf refinement `rp` over `v` by the deep check of its unrefined base `rb` (same structural depth).
+(def- xa-ref-deep-guard (rb rp v cx depth)
+  (let ((bt (if (null rb) 'open (xa-ref-deep-pred (xa-ref-unrefined-base rb (at cx 0) (at cx 6) 0) v cx depth))))
+    (cond ((eq bt 'deep) 'deep) ((eq bt 'open) rp) (t (xa-ref-conj bt rp)))))
+
+;; Shared fallback for nominal, primitive, or module-qualified type name `low` / `sym` over `v`.
+(def- xa-ref-deep-nom-or-prim (low sym v cx)
+  (cond
+    ((has (at cx 7) low) (list '__xa_ref_nom_p (string-to-symbol low) v))
+    (t (or (xa-ref-prim-rt-test low v) (if (fx>= (string-find low "/" 0) 0) (list '__xa_ref_nom_p sym v) 'open)))))
+
+;; Core of `xa-ref-deep-pred` with outer `(? ...)` already peeled (mutually recursive with `xa-ref-deep-pred`).
+(def- xa-ref-deep-core (u v cx depth)
+  (let ((rtab (at cx 0))
+        (tnames (at cx 1))
+        (tpset (at cx 2))
+        (ctx (at cx 3)))
+    (cond
+      ((null u) (list '__xa_b_null v))
+      ((and (pairp u) (eq (car u) '__xa_lr))
+       (or (xa-ref-cah-cd (get (at cx 8) (cdr u)) v ctx) 'open))
+      ((symbolp u)
+       (if (eq u '__xa_fp_x)
+         (list (at (at cx 10) 0) v '__xa_sx '__xa_nn '__xa_rk '__xa_sv)
+         (let* ((low (xa-ref-low u))
+                (rb (get (at cx 6) low)) (ca-ra (or (get (at cx 4) low) (get (at cx 5) low)))
+                (rp (xa-ref-alias-pred-tp low v rtab tpset)))
+           (cond
+             ((has tpset low) 'open)
+             ((not (null rp)) (xa-ref-deep-guard rb rp v cx depth))
+             ((not (null ca-ra))
+              (or (xa-ref-cah-cd (get (at cx 8) low) v ctx) (xa-ref-deep-pred ca-ra v cx (fx+ depth 1))))
+             ((not (null rb)) (xa-ref-deep-pred rb v cx (fx+ depth 1)))
+             (t (xa-ref-deep-nom-or-prim low u v cx))))))
+      ((not (xa-ref-sym-list-p u)) 'open)
+      (t
+       (let ((h (xa-ref-low (car u)))
+             (n (xa-list-len u))
+             (cp (xa-ref-ctr-parts u tnames)))
+         (cond
+           ((and (equal h "quote") (fx= n 2)) (list '__xa_b_eq v u))
+           ((xa-rec-type-p u)
+            (let ((pr (xa-rec-parse u))) (xa-ref-deep-rec-fields (nth 0 pr) (nth 1 pr) v cx (fx+ depth 1) (cons nil 0))))
+           ((or (and (equal h "pair") (fx= n 3)) (and (equal h "tuple") (fx>= n 2)))
+            (let* ((pp (equal h "pair"))
+                   (hdr (if pp (list '__xa_b_pairp v)
+                          (list 'and (list '__xa_plain_vec_p v) (list '__xa_b_fx= (list '__xa_b_vec-len v) (fx- n 1)))))
+                   (body (xa-ref-deep-slots (cdr u) (if pp -2 0) v cx depth nil)))
+              (cond ((eq body 'deep) 'deep) ((null body) hdr) (t (list 'and hdr body)))))
+           ((equal h "or") (xa-ref-deep-or (cdr u) v cx (fx+ depth 1) (vec (map) (map) (map)) (vec nil nil nil)))
+           ((not (null cp))
+            (let ((kind (nth 0 cp)) (vt (nth 2 cp)))
+              (cond
+                ((equal kind "uniq") 'open)
+                ((equal kind "map")
+                 (let ((pk (xa-ref-deep-pred (nth 1 cp) '__xa_re cx (fx+ depth 1)))
+                       (pv (xa-ref-deep-pred vt '__xa_re cx (fx+ depth 1))))
+                   (cond
+                     ((or (eq pk 'deep) (eq pv 'deep)) 'deep)
+                     ((and (eq pk 'open) (eq pv 'open)) (list '__xa_b_mapp v))
+                     (t (list 'if (list '__xa_b_mapp v)
+                          (list '__xa_ref_all_map v (list '__xa_b_map-keys v)
+                            (if (eq pk 'open) nil (list 'lambda (list '__xa_re) pk))
+                            (if (eq pv 'open) nil (list 'lambda (list '__xa_re) pv))) nil)))))
+                (t
+                 (let* ((pe (xa-ref-deep-pred vt '__xa_re cx (fx+ depth 1)))
+                        (lam (if (or (eq pe 'open) (eq pe 'deep)) nil (list 'lambda (list '__xa_re) pe))))
+                   (cond
+                     ((eq pe 'deep) 'deep)
+                     ((or (equal kind "list") (equal kind "pvec"))
+                      (if (null lam) (xa-inline-type-guard-base v kind nil)
+                        (list (if (equal kind "list") '__xa_ref_all_list '__xa_ref_all_pvec) v lam)))
+                     (t
+                      (let* ((lchk (if (and (fx= n 3) (numberp (nth 2 u)) (not (f64p (nth 2 u))))
+                                     (list '__xa_b_fx= (list '__xa_b_vec-len v) (nth 2 u)) nil))
+                             (hdr (xa-ref-conj (list '__xa_plain_vec_p v) lchk)))
+                        (if (null lam) hdr (list 'and hdr (list '__xa_ref_all_vec v lam 0 (list '__xa_b_vec-len v))))))))))))
+           ((fx= (xa-ref-spec-kind u tnames tpset) 2)
+            (let* ((base (car u))
+                   (rp (xa-ref-conj (if (symbolp base) (xa-ref-alias-pred-tp (xa-ref-low base) v rtab tpset) nil)
+                         (xa-ref-bind-pred (xa-vecn-conj-list (cdr (cdr u))) (nth 1 u) v))))
+              (xa-ref-deep-guard base rp v cx depth)))
+           (t
+            (let* ((pfi (at cx 10))
+                   (pfmap (if (vecp pfi) (at pfi 1) nil)))
+              (if (and (fx= n 2) (not (has tpset h)) (mapp pfmap) (has pfmap h))
+                (let* ((pl (xa-ref-pf-peel u tpset pfmap nil))
+                       (rle (car pl)) (leaf (cdr pl))
+                       (ldp (xa-ref-deep-pred leaf '__xa_re cx (fx+ depth 1))))
+                  (if (eq ldp 'deep)
+                    'deep
+                    (list (at pfi 0) v (car rle) (nth 1 rle)
+                      (if (null (cdr (cdr rle))) nil (list 'quote (cdr (cdr rle))))
+                      (list 'lambda (list '__xa_re) (if (eq ldp 'open) t ldp)))))
+                (let ((e (if (has tpset h) nil (xa-ref-palias-entry u (at cx 5)))))
+                  (if (not (null e))
+                    (let* ((itbl (if (vecp pfi) (at pfi 2) nil))
+                           (hit (if (and (mapp itbl)
+                                         (or (fx= (map-len tpset) 0) (xa-ref-scan-syms (list u) cx)))
+                                  (let ((id (xa-ref-intern-go (list (cons 2 u)) nil itbl -1 nil nil nil nil)))
+                                    (if (null id) nil (xa-ref-cah-cd (get (at cx 8) id) v ctx)))
+                                  nil)))
+                      (or hit
+                        (let ((margs (if (fx= (map-len tpset) 0) (cdr u)
+                                       (xa-ref-mask-tpset-go (list (cons 3 (cdr u))) nil tpset tnames))))
+                          (xa-ref-deep-pred (xa-rec-palias-app e margs) v (vec-set cx 2 (map)) (fx+ depth 1)))))
+                    (xa-ref-deep-nom-or-prim h (car u) v cx))))))))))))
+
+;; Collects top-level nominal tag symbols tested on `v` in generated deep predicate AST `stk` (including `rmap` helpers).
+;; When `acc` is `#(nseen nhs has-n)`, records distinct `(__xa_ref_nom_p sym v nil)` guards and sets slot 2 to `t`.
+(def- xa-ref-scan-noms (stk v rmap acc)
+  (if (null stk)
+    acc
+    (let ((x (car stk)) (rem (cdr stk)))
+      (cond
+        ((or (not (pairp x)) (eq (car x) 'quote) (eq (car x) 'lambda)) (xa-ref-scan-noms rem v rmap acc))
+        ((and (eq (car x) '__xa_ref_nom_p) (pairp (cdr x)) (pairp (cdr (cdr x))) (eq (nth 2 x) v))
+         (if (vecp acc)
+           (xa-ref-scan-noms (cons (cons '__xa_fp_x (nth 1 x)) rem) v rmap acc)
+           (xa-ref-scan-noms rem v rmap (cons (nth 1 x) acc))))
+        ((and (symbolp (car x)) (pairp (cdr x)) (null (cdr (cdr x))) (eq (nth 1 x) v) (has rmap (str (car x))))
+         (let ((ns (nth 3 (get rmap (str (car x))))))
+           (if (vecp acc)
+             (xa-ref-scan-noms (xa-ref-push-flag ns '__xa_fp_x t rem) v rmap acc)
+             (xa-ref-scan-noms rem v rmap (xa-append-fast ns acc)))))
+        ((eq (car x) '__xa_fp_x)
+         (let* ((sym (cdr x)) (k (str sym)) (ns (at acc 0)) (nhs (at acc 1)))
+           (xa-ref-scan-noms rem v rmap
+             (if (has ns k) (vec ns nhs t) (vec (put ns k t) (cons (list '__xa_ref_nom_p sym v nil) nhs) t)))))
+        (t (xa-ref-scan-noms (cons (car x) (cons (cdr x) rem)) v rmap acc))))))
+
+;; Disjunction of `xa-ref-deep-pred` over union members `ms` with nominal-first dispatch and member/test deduplication.
+;; `seens = #(mseen tseen nseen)`, `accs = #(acc nhs nts)`.
+(def- xa-ref-deep-or (ms v cx depth seens accs)
+  (if (null ms)
+    (let ((acc (xa-ref-mk-or (at accs 0) nil))
+          (nhs (xa-ref-mk-or (at accs 1) nil)))
+      (if (null nhs) acc (list 'if nhs (xa-ref-mk-or (at accs 2) nil) acc)))
+    (let* ((m (car ms)) (mk (format-sexp m)) (mseen (at seens 0)) (tseen (at seens 1)) (nseen (at seens 2)))
+      (if (has mseen mk)
+        (xa-ref-deep-or (cdr ms) v cx depth seens accs)
+        (let ((t1 (xa-ref-deep-pred m v cx depth)))
+          (if (or (eq t1 'open) (eq t1 'deep))
+            t1
+            (let ((tk (format-sexp t1)) (ms1 (put mseen mk t)))
+              (if (has tseen tk)
+                (xa-ref-deep-or (cdr ms) v cx depth (vec ms1 tseen nseen) accs)
+                (let ((np (xa-ref-scan-noms (list t1) v (at cx 9) (vec nseen (at accs 1) nil))))
+                  (xa-ref-deep-or (cdr ms) v cx depth
+                    (vec ms1 (put tseen tk t) (at np 0))
+                    (vec (cons t1 (at accs 0)) (at np 1) (if (at np 2) (cons t1 (at accs 2)) (at accs 2)))))))))))))
+
+;; True when any member of `(or ...)` carries a refinement predicate (deduplicating repeated members).
+(def- xa-ref-or-has-ref-p (ms v cx seen)
+  (if (null ms)
+    nil
+    (let* ((m (car ms)) (mk (format-sexp m)))
+      (cond
+        ((has seen mk) (xa-ref-or-has-ref-p (cdr ms) v cx seen))
+        ((not (null (xa-ref-type-pred-base (car (xa-ref-unwrap-opt m 0)) v (at cx 0) (at cx 1) (at cx 2) (at cx 3)))) t)
+        (t (xa-ref-or-has-ref-p (cdr ms) v cx (put seen mk t)))))))
+
+;; Shared O(V+E) worklist over reachable refinement predicates (`tc-p = t`: dead-code leaf type-check lambdas;
+;; `tc-p = nil`: conjoined hygiene predicate). Fails closed past 65,536 steps.
+(def xa-ref-walk-preds (stk cx seen acc n tc-p)
+  (cond
+    ((null stk) (if tc-p (reverse acc) acc))
+    ((fx> n 65536)
+     (error (if tc-p (cat "Type error: refinement type too large" (cat " " (at cx 3)))
+              "Type error: refinement type too large")))
+    (t
+     (let* ((rtab (at cx 0))
+            (tnames (at cx 1))
+            (tpset (at cx 2))
+            (v (if tc-p '__xa_rv '__xa_re))
+            (u (car (xa-ref-unwrap-opt (car stk) 0)))
+            (rem (cdr stk)))
+       (cond
+         ((and (pairp u) (eq (car u) '__xa_fp_x))
+          (let ((rle (cdr u)))
+            (if (not (and (pairp rle) (pairp (cdr rle))))
+              (xa-ref-walk-preds rem cx seen acc (fx+ n 1) tc-p)
+              (let* ((fid (car rle)) (fk (cat " " (str fid))) (rrem (cdr (cdr rle)))
+                     (nxt (if (null rrem) rem (cons (cons '__xa_fp_x rrem) rem)))
+                     (pe (if (has seen fk) nil (get (at (at cx 10) 4) fid))))
+                (xa-ref-walk-preds
+                  (if (null pe) nxt
+                    (cons (xa-rec-palias-app (list " ?palias" (list (nth 1 pe)) (nth 2 pe)) (list 'i64)) nxt))
+                  cx (if (null pe) seen (put seen fk t)) acc (fx+ n 1) tc-p)))))
+         ((and (pairp u) (eq (car u) '__xa_lr))
+          (let* ((cid (cdr u)) (pfi (at cx 10)) (pmap (if (vecp pfi) (at pfi 3) nil))
+                 (skip (and tc-p (xa-ref-cah-emitted-p (get (at cx 8) cid))))
+                 (pa (if (or skip (has seen cid) (not (mapp pmap))) nil (cdr (get pmap cid)))))
+            (xa-ref-walk-preds (if (null pa) rem (cons pa rem)) cx (put seen cid t) acc (fx+ n 1) tc-p)))
+         ((and (symbolp u) (not (null u)))
+          (let ((low (xa-ref-low u)))
+            (if (or (has tpset low) (has seen low))
+              (xa-ref-walk-preds rem cx seen acc (fx+ n 1) tc-p)
+              (let* ((rp (xa-ref-alias-pred-tp low v rtab tpset))
+                     (skip-ch (and tc-p (xa-ref-cah-emitted-p (get (at cx 8) low))))
+                     (ct-rb (or (get (at cx 4) low) (if tc-p (get (at cx 6) low) nil)))
+                     (rt (if (null ct-rb) (xa-rec-refine-target u (at cx 5)) nil)))
+                (xa-ref-walk-preds
+                  (cond ((or (and tc-p (not (null rp))) skip-ch) rem)
+                        ((not (null ct-rb)) (cons ct-rb rem))
+                        ((not (null rt)) (xa-append-fast (xa-ref-rec-leaves (list rt) nil) rem))
+                        (t rem))
+                  cx (put seen low t)
+                  (cond ((and tc-p (not (null rp))) (cons (list 'lambda (list (list v u)) rp) acc))
+                        ((not tc-p) (xa-ref-conj acc rp))
+                        (t acc))
+                  (fx+ n 1) tc-p)))))
+         ((not (xa-ref-sym-list-p u)) (xa-ref-walk-preds rem cx seen acc (fx+ n 1) tc-p))
+         ((xa-rec-type-p u)
+          (xa-ref-walk-preds (xa-append-fast (xa-ref-rec-leaves (list u) nil) rem) cx seen acc (fx+ n 1) tc-p))
+         (t
+          (let ((ce (xa-ref-ctr-elems u tnames)))
+            (cond
+              ((not (null ce)) (xa-ref-walk-preds (xa-append-fast ce rem) cx seen acc (fx+ n 1) tc-p))
+              ((fx= (xa-ref-spec-kind u tnames tpset) 2)
+               (let* ((base (car u))
+                      (pred (xa-ref-conj (if (symbolp base) (xa-ref-alias-pred-tp (xa-ref-low base) v rtab tpset) nil)
+                              (xa-ref-bind-pred (xa-vecn-conj-list (cdr (cdr u))) (nth 1 u) v))))
+                 (xa-ref-walk-preds rem cx seen
+                   (if tc-p (cons (list 'lambda (list (list v (xa-rec-strip-ref base tnames tpset))) pred) acc)
+                     (xa-ref-conj acc pred)) (fx+ n 1) tc-p)))
+              (t
+               (let* ((h (xa-ref-low (car u)))
+                      (pfi (at cx 10))
+                      (pfmap (if (vecp pfi) (at pfi 1) nil)))
+                 (if (and (fx= (xa-list-len u) 2) (not (has tpset h)) (mapp pfmap) (has pfmap h))
+                   (let ((pl (xa-ref-pf-peel u tpset pfmap nil)))
+                     (xa-ref-walk-preds (cons (cdr pl) (cons (cons '__xa_fp_x (car pl)) rem)) cx seen acc (fx+ n 1) tc-p))
+                   (let ((e (if (has tpset h) nil (xa-ref-palias-entry u (at cx 5))))
+                         (rt (if tc-p nil (xa-rec-refine-target u (at cx 5)))))
+                     (cond
+                       ((not (null e))
+                        (let* ((itbl (if (vecp pfi) (at pfi 2) nil))
+                               (pmap (if (vecp pfi) (at pfi 3) nil))
+                               (id (if (and (mapp itbl)
+                                            (or (fx= (map-len tpset) 0) (xa-ref-scan-syms (list u) cx)))
+                                     (xa-ref-intern-go (list (cons 2 u)) nil itbl -1 nil nil nil nil) nil))
+                               (skip (and tc-p (not (null id)) (xa-ref-cah-emitted-p (get (at cx 8) id))))
+                               (sk (if (not (null id)) id (format-sexp u)))
+                               (ns (if (or skip (has seen sk)) rem
+                                     (let ((pa (if (and (not (null id)) (mapp pmap) (pairp (get pmap id))) (cdr (get pmap id)) nil)))
+                                       (cons (if (not (null pa)) pa (xa-rec-palias-app e (cdr u))) rem)))))
+                          (xa-ref-walk-preds ns cx (put seen sk t) acc (fx+ n 1) tc-p)))
+                       ((not (null rt))
+                        (xa-ref-walk-preds (xa-append-fast (xa-ref-rec-leaves (list rt) nil) rem) cx seen acc (fx+ n 1) tc-p))
+                       (t (xa-ref-walk-preds rem cx seen acc (fx+ n 1) tc-p)))))))))))))))
+
+;; True when any type node in `stk` is an unshadowed parameterized alias application in `ratab`.
+(def xa-ref-has-palias-in-p (stk ratab tpset tnames)
+  (if (or (null stk) (null ratab))
+    nil
+    (let ((x (car stk)) (rem (cdr stk)))
+      (if (not (pairp x))
+        (xa-ref-has-palias-in-p rem ratab tpset tnames)
+        (let ((k (xa-ref-type-node-kind x tnames tpset ratab nil)))
+          (cond
+            ((fx= k 4) t)
+            ((fx= k 1) (xa-ref-has-palias-in-p rem ratab tpset tnames))
+            ((fx= k 2) (xa-ref-has-palias-in-p (cons (car x) rem) ratab tpset tnames))
+            (t (xa-ref-has-palias-in-p (xa-ref-push-list (xa-ref-push-list x nil) rem) ratab tpset tnames))))))))
+
+;; Deep runtime check for a record field whose type reaches a parameterized alias application, or nil when unrefined.
+(def xa-ref-rec-palias-field-pred (ftype to rtab tnames tpset ctx)
+  (let ((cx (xa-ref-mk-cx rtab tnames tpset ctx)))
+    (if (null (xa-ref-walk-preds (list ftype) cx (map) nil 0 nil))
+      nil
+      (let* ((symp (and (symbolp to) (not (null to))))
+             (v (if symp to '__xa_rt))
+             (dp (xa-ref-deep-pred ftype v cx 0)))
+        (if (or (null dp) (eq dp 'open))
+          nil
+          (let ((chk (xa-ref-wrap-many dp (xa-ref-walk-preds (list ftype) cx (map) nil 0 t))))
+            (if symp chk (list 'let (list (list '__xa_rt to)) chk))))))))
+
+;; `(base . pred)` for a `(pair ...)`, `(tuple ...)`, or `(or ...)` annotation with refined members, or nil.
+(def xa-ref-comp-type-pred (rawt to rtab tnames tpset ctx)
+  (let* ((k (xa-ref-comp-kind rawt tnames))
+         (symp (and (symbolp to) (not (null to))))
+         (v (if symp to '__xa_rt))
+         (p (cond
+              ((null k) nil)
+              ((equal k "or")
+               (let ((cx (xa-ref-mk-cx rtab tnames tpset ctx)) (ms (cdr rawt)))
+                 (if (not (xa-ref-or-has-ref-p ms '__xa_rv cx (map)))
+                   nil
+                   (let ((body (xa-ref-deep-or ms '__xa_rv cx 0 (vec (map) (map) (map)) (vec nil nil nil))))
+                     (if (or (null body) (eq body 'open))
+                       nil
+                       (xa-ref-wrap-many (list 'let (list (list '__xa_rv v)) body) (xa-ref-walk-preds ms cx (map) nil 0 t)))))))
+              (t
+               (let* ((pp (equal k "pair"))
+                      (body (xa-ref-deep-slots (cdr rawt) (if pp -2 0) v (vec rtab tnames tpset ctx) -1 nil)))
+                 (if (null body)
+                   nil
+                   (list 'if (if pp (list '__xa_b_pairp v)
+                               (list 'and (list '__xa_b_vecp v) (list '__xa_b_fx= (list '__xa_b_len v) (xa-list-len (cdr rawt)))))
+                     body nil)))))))
+    (if (null p) nil (cons (xa-rec-strip-ref rawt tnames tpset) (if symp p (list 'let (list (list '__xa_rt to)) p))))))
+
+;; True for an alias target the container-alias table follows: non-borrow container, compound, `(? T)`, or alias name.
+(def- xa-ref-talias-target-p (tgt tnames)
   (and (null (xa-bor-type-p tgt))
     (or (not (null (xa-ref-ctr-parts tgt tnames)))
+      (not (null (xa-ref-comp-kind tgt tnames)))
       (and (symbolp tgt) (not (null tgt)) (not (eq tgt t)))
       (and (pairp tgt) (xa-asm-proper-list-p tgt) (equal (xa-list-len tgt) 2) (xa-rec-sym-is-p (car tgt) "?")))))
 
 ;; Collects 0-arity container-valued `(type Name T)` aliases into an AVL table.
-(def xa-ref-collect-ctr-aliases (forms tnames acc)
+(def- xa-ref-collect-ctr-aliases (forms tnames acc)
   (if (null forms)
     acc
     (let ((f (car forms)))
@@ -51,9 +689,10 @@
     ((equal (car (car stk)) 1) (xa-ref-ctr-acyc-walk (cdr stk) ctab ratab tnames (xa-avl-put (cdr (car stk)) 2 st) (+ n 1)))
     (t (xa-ref-ctr-acyc-type (car (xa-ref-unwrap-opt (cdr (car stk)) 0)) (cdr stk) ctab ratab tnames st (+ n 1)))))
 
-;; Handles one tag-0 item of `xa-ref-ctr-acyc-walk`, entering container/record aliases or pushing child types.
+;; Handles one tag-0 item of `xa-ref-ctr-acyc-walk`, entering container/record/parameterized aliases or pushing child types.
 (def- xa-ref-ctr-acyc-type (u rem ctab ratab tnames st n)
   (let* ((nm (if (and (symbolp u) (not (null u))) (xa-ref-low u) ""))
+         (pe (if (equal nm "") (xa-ref-palias-entry u ratab) nil))
          (tgt (cond
                 ((equal nm "") nil)
                 ((not (null (xa-sb-get-val nm ctab))) (xa-sb-get-val nm ctab))
@@ -64,6 +703,14 @@
       ((equal s 2) (xa-ref-ctr-acyc-walk rem ctab ratab tnames st n))
       ((not (null tgt))
        (xa-ref-ctr-acyc-walk (cons (cons 0 tgt) (cons (cons 1 nm) rem)) ctab ratab tnames (xa-avl-put nm 1 st) n))
+      ((not (null pe))
+       (let* ((h (xa-ref-low (car u))) (sp (xa-sb-get-val h st))
+              (s1 (xa-ref-ctr-acyc-push (cdr u) rem)))
+         (cond
+           ((equal sp 1) nil)
+           ((equal sp 2) (xa-ref-ctr-acyc-walk s1 ctab ratab tnames st n))
+           (t (xa-ref-ctr-acyc-walk (cons (cons 0 (nth 2 pe)) (cons (cons 1 h) s1))
+                ctab ratab tnames (xa-avl-put h 1 st) n)))))
       (t (xa-ref-ctr-acyc-walk (xa-ref-ctr-acyc-push (xa-ref-type-kids u tnames) rem) ctab ratab tnames st n)))))
 
 ;; Pushes each type of `ts` onto the acyclicity worklist as a tag-0 item.
@@ -142,12 +789,16 @@
         (if (null p) nil (cons (xa-rec-strip-ref rawt tnames tpset) p))))))
 
 ;; `(Name . pred)` for an alias name in the container-alias table, or nil.
+;; Uses a memoized `__xa_ref_all_ca_*` helper call for DAG-shaped compound/container aliases.
 (def xa-ref-ctr-alias-pred (rawt to rtab tnames tpset ctx)
-  (let ((tgt (xa-sb-get-val (xa-ref-low rawt) (xa-sb-get-val " ?ctralias" rtab))))
-    (if (null tgt)
-      nil
-      (let ((r (xa-ref-type-pred tgt to rtab tnames tpset ctx)))
-        (if (null r) nil (cons rawt (cdr r)))))))
+  (let* ((low (xa-ref-low rawt))
+         (ch (xa-ref-cah-get low rtab)))
+    (if (pairp ch)
+      (if (null (nth 0 ch)) nil (cons rawt (xa-ref-wrap-many (list (nth 0 ch) to) nil)))
+      (let ((tgt (xa-sb-get-val low (xa-sb-get-val " ?ctralias" rtab))))
+        (if (null tgt) nil
+          (let ((r (xa-ref-type-pred tgt to rtab tnames tpset ctx)))
+            (if (null r) nil (cons rawt (cdr r)))))))))
 
 ;; Final non-alias target of a container-alias chain from `t0` (peeling `(? ...)`, bounded by 32 hops).
 (def- xa-ref-ctab-final (t0 rtab n)
@@ -171,14 +822,23 @@
 (def xa-ref-ctr-scan-p (typ)
   (xa-ref-ctr-scan-loop (list (cons typ nil)) 0))
 
+;; Pushes every element of `xs` paired with `fl` (`tag-p = nil`: `(elem . fl)`; `tag-p = t`: `(fl . elem)`) onto `stk`.
+(def- xa-ref-push-flag (xs fl tag-p stk)
+  (if (not (pairp xs))
+    stk
+    (xa-ref-push-flag (cdr xs) fl tag-p (cons (if tag-p (cons fl (car xs)) (cons (car xs) fl)) stk))))
+
 ;; Worklist worker of `xa-ref-ctr-scan-p` over `(type . inside-element-p)` items.
 (def- xa-ref-ctr-scan-loop (stk n)
   (if (or (null stk) (> n 4096))
     nil
-    (let* ((x (car (car stk))) (inel (cdr (car stk))) (rem (cdr stk)) (parts (xa-ref-ctr-parts x nil)))
+    (let* ((x (car (car stk))) (inel (cdr (car stk))) (rem (cdr stk))
+           (parts (xa-ref-ctr-parts x nil))
+           (ce (if (and (null parts) (not (null (xa-ref-comp-kind x nil)))) (cdr x) nil)))
       (cond
         ((not (null parts))
          (xa-ref-ctr-scan-loop (cons (cons (nth 2 parts) t) (cons (cons (nth 1 parts) t) rem)) (+ n 1)))
+        ((not (null ce)) (xa-ref-ctr-scan-loop (xa-ref-push-flag ce t nil rem) (+ n 1)))
         ((null (and (pairp x) (xa-asm-proper-list-p x))) (xa-ref-ctr-scan-loop rem (+ n 1)))
         ((and (equal (xa-list-len x) 2) (xa-rec-sym-is-p (car x) "?"))
          (xa-ref-ctr-scan-loop (cons (cons (nth 1 x) inel) rem) (+ n 1)))
@@ -211,7 +871,7 @@
     (t (xa-ref-ctr-used (cdr stk) acc))))
 
 ;; Generated tail-recursive, shadow-proof all-elements loop for one container kind.
-(def xa-ref-ctr-helper (nm)
+(def- xa-ref-ctr-helper (nm)
   (cond
     ((equal nm "__xa_ref_all_list")
      '(def- __xa_ref_all_list (xs f)
@@ -240,15 +900,117 @@
     ((and (pairp (car forms)) (pairp (cdr (car forms))) (symbolp (nth 1 (car forms))) (equal (str (nth 1 (car forms))) nm)) t)
     (t (xa-ref-defines-p (cdr forms) nm))))
 
-;; Appends generated all-elements loops referenced by `forms` and not yet defined.
-(def xa-ref-ctr-add-helpers (forms)
-  (let ((used (xa-ref-ctr-used forms nil)))
-    (if (null used)
+;; Returns the first index `>= idx` whose `__xa_ref_all_a*` / `d*` / `p*` names are absent from `defs`.
+(def- xa-ref-fresh-idx (idx defs)
+  (let ((si (str idx)))
+    (if (or (xa-sb-has-p (cat "__xa_ref_all_" (cat "a" si)) defs)
+            (xa-sb-has-p (cat "__xa_ref_all_" (cat "d" si)) defs)
+            (xa-sb-has-p (cat "__xa_ref_all_" (cat "p" si)) defs))
+      (xa-ref-fresh-idx (+ idx 1) defs)
+      idx)))
+
+;; Emits referenced `__xa_ref_all_ca_*` / `__xa_ref_all_cd_*` helpers transitively, tracking emitted names in `done`
+;; (`xa-ref-fresh-idx` allocates fresh indices past existing top-level `__xa_ref_all_*` definitions across passes).
+(def- xa-ref-ca-emit (work used done rmap cx acc)
+  (if (null work)
+    (list used done (reverse acc))
+    (let ((hn (car work)) (e (get rmap (car work))))
+      (cond
+        ((has done hn) (xa-ref-ca-emit (cdr work) used done rmap cx acc))
+        ((null e) (xa-ref-ca-emit (cdr work) used (put done hn t) rmap cx acc))
+        (t
+         (let* ((is-deep (nth 0 e)) (nm (nth 1 e)) (tgt (nth 2 e)) (dp0 (nth 4 e))
+                (rtab (at cx 0)) (tnames (at cx 1)) (cctx (cat "type " nm))
+                (cx1 (vec-set cx 3 cctx))
+                (need-tc (or is-deep (not (equal (xa-ref-comp-kind (car (xa-ref-unwrap-opt tgt 0)) tnames) "or"))))
+                (tcs (if need-tc (xa-ref-walk-preds (list tgt) cx1 (map) nil 0 t) nil))
+                (body (if is-deep
+                        (xa-ref-wrap-many (if (not (null dp0)) dp0 (xa-ref-deep-pred tgt '__xa_rt cx1 0)) tcs)
+                        (let ((b0 (list 'if (cdr (xa-ref-type-pred tgt '__xa_rt rtab tnames nil cctx)) t nil)))
+                          (if (null tcs) b0 (list 'progn (list 'if nil (cons 'progn tcs) nil) b0)))))
+                (df (list 'def- (string-to-symbol hn) (list '__xa_rt) body)))
+           (xa-ref-ca-emit (xa-append-fast (xa-ref-avl-ks (xa-ref-ctr-used (list df) nil)) (cdr work))
+             (xa-ref-ctr-used (list df) used) (put done hn t) rmap cx (cons df acc))))))))
+
+;; Scans AST worklist `stk` for `fid`s referenced in `(pf-sym _ fid0 _ rk _)` calls (and even-length RLE tails).
+(def- xa-ref-pf-scan-fids (stk pf-sym acc)
+  (if (null stk)
+    acc
+    (let ((x (car stk)) (rem (cdr stk)))
+      (cond
+        ((not (pairp x)) (xa-ref-pf-scan-fids rem pf-sym acc))
+        ((eq (car x) '__xa_fp_x)
+         (let ((xs (cdr x)))
+           (if (and (pairp xs) (pairp (cdr xs)))
+             (xa-ref-pf-scan-fids (cons (cons '__xa_fp_x (cdr (cdr xs))) rem) pf-sym
+               (if (numberp (car xs)) (cons (car xs) acc) acc))
+             (xa-ref-pf-scan-fids rem pf-sym acc))))
+        ((and (eq (car x) pf-sym) (pairp (cdr x)) (pairp (cdr (cdr x))) (numberp (nth 2 x)))
+         (let* ((rk (if (and (pairp (cdr (cdr (cdr x)))) (pairp (cdr (cdr (cdr (cdr x)))))) (nth 4 x) nil))
+                (qxs (if (and (pairp rk) (eq (car rk) 'quote) (pairp (cdr rk))) (nth 1 rk) nil)))
+           (xa-ref-pf-scan-fids
+             (if (null qxs) (xa-append-fast (cdr x) rem) (cons (cons '__xa_fp_x qxs) (xa-append-fast (cdr x) rem)))
+             pf-sym (cons (nth 2 x) acc))))
+        ((eq (car x) 'quote) (xa-ref-pf-scan-fids rem pf-sym acc))
+        (t (xa-ref-pf-scan-fids (cons (car x) (cons (cdr x) rem)) pf-sym acc))))))
+
+;; Lazily builds referenced unary-chain `cond` arms for `pf-sym` closed transitively with `ca`/`cd` helpers.
+(def- xa-ref-pf-emit-loop (fwork fdone pf-sym pfbyid used done rmap cx arms tcs cdefs)
+  (if (null fwork)
+    (list used arms tcs cdefs)
+    (let ((fid (car fwork)) (frem (cdr fwork)))
+      (if (or (has fdone fid) (not (has pfbyid fid)))
+        (xa-ref-pf-emit-loop frem fdone pf-sym pfbyid used done rmap cx arms tcs cdefs)
+        (let* ((pe (get pfbyid fid)) (nm (nth 0 pe)) (pl (list " ?palias" (list (nth 1 pe)) (nth 2 pe)))
+               (cx1 (vec-set cx 3 (cat "type " nm)))
+               (dp (xa-ref-deep-pred (xa-rec-palias-app pl (list '__xa_fp_x)) '__xa_rt cx1 0))
+               (tc1 (xa-ref-walk-preds (list (xa-rec-palias-app pl (list 'i64))) cx1 (map) nil 0 t))
+               (arm (list (list '__xa_b_fx= '__xa_sx fid) dp))
+               (arm-u (xa-ref-ctr-used (list arm) nil))
+               (used1 (xa-ref-ctr-used (list arm) used))
+               (ca1 (if (or (null rmap) (null arm-u)) (list used1 done nil)
+                      (xa-ref-ca-emit (xa-ref-avl-ks arm-u) used1 done rmap cx nil)))
+               (nfids (xa-ref-pf-scan-fids (cons arm (nth 2 ca1)) pf-sym frem)))
+          (xa-ref-pf-emit-loop nfids (put fdone fid t) pf-sym pfbyid (nth 0 ca1) (nth 1 ca1) rmap cx
+            (cons arm arms) (xa-append-fast tc1 tcs) (xa-append-fast (nth 2 ca1) cdefs)))))))
+
+;; Appends generated all-elements loops and memoized compound/record/generic helpers referenced by `forms` and not yet defined.
+(def xa-ref-ctr-add-helpers (forms rtab tnames)
+  (let ((used0 (xa-ref-ctr-used forms nil)))
+    (if (null used0)
       forms
-      (xa-append-fast forms
-        (xa-ref-ctr-helpers-for
-          (list "__xa_ref_all_list" "__xa_ref_all_vec" "__xa_ref_all_pvec" "__xa_ref_all_pvec_l" "__xa_ref_all_map")
-          used forms nil)))))
+      (let* ((ext (xa-sb-get-val " " rtab))
+             (rmap (if (vecp ext) (at ext 3) nil))
+             (cx (xa-ref-mk-cx rtab tnames nil nil))
+             (ca-res (if (null rmap) (list used0 (map) nil)
+                       (xa-ref-ca-emit (xa-ref-avl-ks used0) used0 (map) rmap cx nil)))
+             (pfi (at cx 10))
+             (pf-sym (if (vecp pfi) (at pfi 0) nil))
+             (need-pf (and (not (null pf-sym)) (not (null (xa-sb-has-p (str pf-sym) (nth 0 ca-res))))
+                           (null (xa-ref-defines-p forms (str pf-sym)))))
+             (pf-res (if (not need-pf) (list (nth 0 ca-res) nil nil nil)
+                       (xa-ref-pf-emit-loop
+                         (xa-ref-pf-scan-fids (xa-append-fast forms (nth 2 ca-res)) pf-sym nil)
+                         (map) pf-sym (at pfi 4) (nth 0 ca-res) (nth 1 ca-res) rmap cx nil nil nil)))
+             (pf-defs (if (and need-pf (not (null (nth 1 pf-res))))
+                        (let* ((disp (cons 'cond (xa-append-fast (reverse (nth 1 pf-res)) (list (list t nil)))))
+                               (body (xa-ref-wrap-many
+                                       (list 'cond
+                                         (list (list '__xa_b_fx<= '__xa_rc 0)
+                                           (list 'if (list '__xa_b_null '__xa_rk)
+                                             (list '__xa_b_funcall '__xa_sv '__xa_rt)
+                                             (list pf-sym '__xa_rt (list '__xa_b_car '__xa_rk)
+                                               (list '__xa_b_car (list '__xa_b_cdr '__xa_rk))
+                                               (list '__xa_b_cdr (list '__xa_b_cdr '__xa_rk)) '__xa_sv)))
+                                         (list t (list 'let (list (list '__xa_nn (list '__xa_b_fx- '__xa_rc 1))) disp)))
+                                       (nth 2 pf-res))))
+                          (list (list 'def- pf-sym (list '__xa_rt '__xa_sx '__xa_rc '__xa_rk '__xa_sv) body)))
+                        nil))
+             (all-defs (xa-append-fast (nth 2 ca-res) (xa-append-fast (nth 3 pf-res) pf-defs)))
+             (base (xa-ref-ctr-helpers-for
+                     (list "__xa_ref_all_list" "__xa_ref_all_vec" "__xa_ref_all_pvec" "__xa_ref_all_pvec_l" "__xa_ref_all_map")
+                     (nth 0 pf-res) forms nil)))
+        (xa-append-fast forms (xa-append-fast base all-defs))))))
 
 ;; Builds missing helper definitions for used loop names in `nms`.
 (def- xa-ref-ctr-helpers-for (nms used forms acc)
@@ -335,26 +1097,36 @@
            (hit (if (null wm) nil (get wm nm)))
            (in-tp (and symp (not (null (xa-sb-has-p nm tpset)))))
            (in-rt (and symp (not in-tp) (not (null (xa-sb-get-val nm rtab)))))
-           (ct (if (and symp (null hit) (not in-tp) (not in-rt) (< d 32))
+           (ct (if (and symp (not in-tp) (not in-rt) (< d 32))
                  (xa-sb-get-val nm (xa-sb-get-val " ?ctralias" rtab)) nil))
+           (cah (if symp (xa-ref-cah-get nm rtab) nil))
            (res
              (cond
                ((or (null u) in-tp) rem)
-               ((not (null hit)) (if (eq hit 'none) rem 'hit))
+               ((not (null hit))
+                (if (eq hit 'none)
+                  (cond
+                    ((and (pairp cah) (not (null (nth 0 cah)))) 'hit)
+                    ((and (not (pairp cah)) (not (null ct))) (cons (cons ct (+ d 1)) rem))
+                    (t rem))
+                  'hit))
                (in-rt 'hit)
+               ((pairp cah) (if (null (nth 0 cah)) rem 'hit))
                ((not (null ct)) (cons (cons ct (+ d 1)) rem))
                (t
                 (let ((rt (xa-ref-recal-tgt u (xa-ref-ratab rtab tnames) tpset)))
                   (if (not (null rt))
                     (let ((_d (xa-rec-chk-depth (+ d 1))))
                       (xa-ref-wr-push-fields (xa-rec-p-fields (xa-rec-parse rt)) (+ d 1) rem))
-                    (let ((cp (if symp nil (xa-ref-ctr-parts u tnames))))
+                    (let ((cp (if symp nil (xa-ref-ctr-parts u tnames)))
+                          (ce (if (or symp (null (xa-ref-comp-kind u tnames))) nil (cdr u))))
                       (cond
                         ((not (null cp))
                          (if (equal (nth 0 cp) "uniq")
                            (let ((_u (xa-ref-ctr-pred cp '__xa_rv rtab tnames tpset (at cx 3)))) rem)
                            (let ((s1 (if (null (nth 2 cp)) rem (cons (cons (nth 2 cp) d) rem))))
                              (if (null (nth 1 cp)) s1 (cons (cons (nth 1 cp) d) s1)))))
+                        ((not (null ce)) (xa-ref-push-flag ce d nil rem))
                         (symp rem)
                         (t
                          (let* ((sk (xa-ref-spec-kind u tnames tpset)) (_c (xa-ref-chk-spec sk u (at cx 3))))
@@ -1090,11 +1862,12 @@
      (let ((_t (xa-ref-chk-type-mark (list (nth 1 mark)) nm 0))) mark))
     (t (xa-ref-mark-err nm))))
 
-;; True for the top of a `(ctr T)` mark: non-borrow container, `(? container)`/`(? Name)`, or record form.
+;; True for the top of a `(ctr T)` mark: non-borrow container, compound, `(? container)`/`(? Name)`, or record form.
 (def- xa-ref-mark-top-type-p (x)
   (let* ((uw (xa-ref-unwrap-opt x 0)) (t0 (car uw)))
     (and (null (xa-bor-type-p t0))
       (or (xa-rec-type-p t0)
+        (not (null (xa-ref-comp-kind t0 nil)))
         (and (> (cdr uw) 0) (symbolp t0) (not (null t0)) (not (eq t0 t)))
         (and (not (null (xa-ref-ctr-parts t0 nil))) (not (equal (car (xa-ref-ctr-parts t0 nil)) "uniq")))))))
 
@@ -1104,12 +1877,15 @@
     t
     (let* ((x (car stk)) (rem (cdr stk))
            (cp (if (and (pairp x) (xa-asm-proper-list-p x)) (xa-ref-ctr-parts x nil) nil))
+           (ck (if (and (null cp) (pairp x) (xa-asm-proper-list-p x)) (xa-ref-comp-kind x nil) nil))
            (nstk
              (cond
                ((or (> n 4096) (xa-bor-type-p x)) (xa-ref-mark-err nm))
                ((or (symbolp x) (xa-ref-len-idx-p x)) rem)
                ((null (and (pairp x) (xa-asm-proper-list-p x))) (xa-ref-mark-err nm))
                ((not (null cp)) (if (equal (car cp) "uniq") (xa-ref-mark-err nm) (xa-append-fast (cdr x) rem)))
+               ((not (null ck)) (xa-append-fast (cdr x) rem))
+               ((and (equal (xa-list-len x) 2) (xa-rec-sym-is-p (car x) "quote")) rem)
                ((and (equal (xa-list-len x) 2) (xa-rec-sym-is-p (car x) "?")) (cons (nth 1 x) rem))
                ((xa-rec-type-p x) (xa-rec-ref-scan-items (cdr x) rem))
                ((equal (xa-ref-spec-kind x nil nil) 2)
@@ -1194,6 +1970,300 @@
                    (if rec-p isrec (and (null isrec) (xa-ref-talias-target-p tg tnames))))))
       (xa-ref-foreign-split (cdr names) ct rec-p tnames (if take (xa-avl-put (car names) tg acc) acc)))))
 
+;; Pushes all parameterized alias dependencies of `nm` reachable from `stk` (`(node . tps)` items, following 0-arity
+;; aliases in `rbase` under empty lexical `tps`) onto `acc`, rejecting cycles immediately (`env = #(ratab rbase tnames nm st)`).
+(def- xa-ref-pf-deps (stk env seen acc)
+  (if (null stk)
+    acc
+    (let* ((it (car stk)) (x (car it)) (tps (cdr it)) (rem (cdr stk))
+           (ratab (at env 0)) (rbase (at env 1)) (tnames (at env 2)) (nm (at env 3)) (st (at env 4)))
+      (cond
+        ((pairp x)
+         (let* ((k (xa-ref-type-node-kind x tnames tps ratab nil))
+                (acc1 (if (fx= k 4)
+                        (let* ((d (xa-ref-low (car x))) (sd (get st d)))
+                          (cond
+                            ((or (equal sd 1) (equal d nm)) (error (cat "Type error: cyclic type alias " d)))
+                            ((equal sd 2) acc)
+                            (t (cons (cons 0 d) acc))))
+                        acc))
+                (ns (cond ((fx= k 1) rem) ((fx= k 2) (cons (cons (car x) tps) rem))
+                          (t (xa-ref-push-flag (xa-ref-push-list x nil) tps nil rem)))))
+           (xa-ref-pf-deps ns env seen acc1)))
+        ((and (symbolp x) (not (null x)))
+         (let* ((low (xa-ref-low x))
+                (rb (if (or (not (null (xa-sb-has-p low tps))) (has seen low)) nil (get rbase low))))
+           (xa-ref-pf-deps (if (null rb) rem (cons (cons rb nil) rem)) env
+             (if (null rb) seen (put seen low t)) acc)))
+        (t (xa-ref-pf-deps rem env seen acc))))))
+
+;; Topological post-order over all parameterized aliases (all arities) in `ratab`, raising `"Type error: cyclic type alias"`
+;; immediately if any alias is cyclic or polymorphically recursive.
+(def- xa-ref-pf-topo (stk ratab rbase tnames st post)
+  (if (null stk)
+    (reverse post)
+    (let* ((it (car stk)) (tag (car it)) (nm (cdr it)) (rem (cdr stk)))
+      (cond
+        ((fx= tag 1)
+         (xa-ref-pf-topo rem ratab rbase tnames (put st nm 2) (cons nm post)))
+        ((has st nm) (xa-ref-pf-topo rem ratab rbase tnames st post))
+        (t
+         (let* ((e (get ratab nm))
+                (stk1 (if (xa-rec-palias-p e)
+                        (xa-ref-pf-deps (list (cons (nth 2 e) (xa-str-list-to-avl (nth 1 e) nil)))
+                          (vec ratab rbase tnames nm st) (map) (cons (cons 1 nm) rem))
+                        (cons (cons 1 nm) rem))))
+           (xa-ref-pf-topo stk1 ratab rbase tnames (put st nm 1) post)))))))
+
+;; True when 1-arg palias body `stk` (`(node . wrapped)`) is safely parametric in `param` with no top-level nominals
+;; (`env = #(ratab tnames ctab rnoms rbase)`, `pfmap` holds already-eligible unary aliases).
+(def- xa-ref-pf-body-ok-p (stk param env pfmap saw)
+  (if (null stk)
+    saw
+    (let* ((it (car stk)) (x (car it)) (wr (cdr it)) (rem (cdr stk))
+           (ratab (at env 0)) (tnames (at env 1)) (ctab (at env 2)) (rnoms (at env 3)) (rbase (at env 4)))
+      (cond
+        ((or (null x) (not (pairp x)))
+         (if (and (symbolp x) (not (null x)))
+           (let ((low (xa-ref-low x)))
+             (cond
+               ((equal low param) (if (not wr) nil (xa-ref-pf-body-ok-p rem param env pfmap t)))
+               ((or (equal low "!vec") (equal low "!map")) nil)
+               ((and (not wr) (or (has rnoms low) (has rbase low) (has ctab low) (has ratab low) (fx>= (string-find low "/" 0) 0))) nil)
+               (t (xa-ref-pf-body-ok-p rem param env pfmap saw))))
+           (xa-ref-pf-body-ok-p rem param env pfmap saw)))
+        ((not (xa-ref-sym-list-p x)) nil)
+        (t
+         (let* ((h (xa-ref-low (car x))) (n (xa-list-len x)) (cp (xa-ref-ctr-parts x tnames))
+                (ns (cond
+                      ((xa-rec-type-p x) (xa-ref-push-flag (xa-ref-rec-leaves (list x) nil) t nil rem))
+                      ((and (equal h "?") (fx= n 2)) (cons (cons (nth 1 x) wr) rem))
+                      ((equal h "or") (xa-ref-push-flag (cdr x) nil nil rem))
+                      ((not (null cp))
+                       (if (equal (nth 0 cp) "uniq") 'none
+                         (let ((s1 (cons (cons (nth 2 cp) t) rem)))
+                           (if (null (nth 1 cp)) s1 (cons (cons (nth 1 cp) t) s1)))))
+                      ((or (and (equal h "pair") (fx= n 3)) (and (equal h "tuple") (fx>= n 2)))
+                       (xa-ref-push-flag (cdr x) t nil rem))
+                      ((and (fx= n 2) (has pfmap h)) (cons (cons (nth 1 x) t) rem))
+                      ((xa-ref-scan-syms (list x) param) 'none)
+                      (t (cons (cons (car x) wr) rem)))))
+           (if (eq ns 'none) nil (xa-ref-pf-body-ok-p ns param env pfmap saw))))))))
+
+;; Builds `(list pfmap pfbyid body-seeds)` for eligible acyclic 1-arg structural generic aliases (`env = #(ratab tnames ctab rnoms rbase)`).
+(def- xa-ref-pf-build-loop (nms env pfmap pfbyid bseeds fid)
+  (if (null nms)
+    (list pfmap pfbyid bseeds)
+    (let* ((nm (car nms)) (e (get (at env 0) nm)))
+      (if (and (xa-rec-palias-p e) (fx= (xa-list-len (nth 1 e)) 1)
+               (xa-ref-pf-body-ok-p (list (cons (nth 2 e) nil)) (car (nth 1 e)) env pfmap nil))
+        (let ((par (car (nth 1 e))) (bdy (nth 2 e)))
+          (xa-ref-pf-build-loop (cdr nms) env
+            (put pfmap nm (list fid par bdy))
+            (put pfbyid fid (list nm par bdy))
+            (cons (cons 2 (xa-rec-palias-app (list " ?palias" (list par) bdy) (list 'i64))) bseeds) (fx+ fid 1)))
+        (xa-ref-pf-build-loop (cdr nms) env pfmap pfbyid bseeds fid)))))
+
+;; Pushes type annotations of a binder list `ps` (`(name T [pred])` or `((name T) init)` when `let-p`) onto `stk`.
+(def- xa-ref-pa-push-bnds (ps let-p stk)
+  (if (not (pairp ps))
+    stk
+    (let ((p (car ps)))
+      (xa-ref-pa-push-bnds (cdr ps) let-p
+        (cond
+          ((and let-p (pairp p) (pairp (car p)) (pairp (cdr (car p)))) (cons (nth 1 (car p)) stk))
+          ((and (not let-p) (pairp p) (pairp (cdr p)))
+           (let ((t0 (nth 1 p))) (cons (if (xa-nt-marker-p t0) (nth 1 t0) t0) stk)))
+          (t stk))))))
+
+;; Walks type-position expressions `stk` collecting non-`pfmap` palias seeds (peeling `pfmap` chains to their leaves).
+(def- xa-ref-pa-collect-ty (stk ratab pfmap acc)
+  (if (null stk)
+    acc
+    (let ((x (car stk)) (rem (cdr stk)))
+      (if (not (pairp x))
+        (xa-ref-pa-collect-ty rem ratab pfmap acc)
+        (let ((k (xa-ref-type-node-kind x 'none nil ratab pfmap)))
+          (cond
+            ((fx= k 1) (xa-ref-pa-collect-ty rem ratab pfmap acc))
+            ((fx= k 3) (xa-ref-pa-collect-ty (cons (cdr (xa-ref-pf-peel x (map) pfmap nil)) rem) ratab pfmap acc))
+            ((fx= k 4) (xa-ref-pa-collect-ty rem ratab pfmap (cons (cons 3 x) acc)))
+            (t (xa-ref-pa-collect-ty (xa-ref-push-list (xa-ref-push-list x nil) rem) ratab pfmap acc))))))))
+
+;; Walks expression-position AST `stk` extracting ONLY nested `lambda`/`let`/`bind`/`if-some` type annotations
+;; so ordinary function calls sharing a generic alias name are never treated as type alias seeds.
+(def- xa-ref-pa-collect-expr (stk ratab pfmap acc)
+  (if (null stk)
+    acc
+    (let ((x (car stk)) (rem (cdr stk)))
+      (cond
+        ((not (pairp x)) (xa-ref-pa-collect-expr rem ratab pfmap acc))
+        ((not (and (symbolp (car x)) (not (null (car x)))))
+         (xa-ref-pa-collect-expr (cons (car x) (cons (cdr x) rem)) ratab pfmap acc))
+        (t
+         (let ((hn (xa-ref-low (car x))))
+           (cond
+             ((xa-ref-quote-head-p x) (xa-ref-pa-collect-expr rem ratab pfmap acc))
+             ((not (and (pairp (cdr x)) (pairp (cdr (cdr x)))))
+              (xa-ref-pa-collect-expr (xa-append-fast (cdr x) rem) ratab pfmap acc))
+             ((equal hn "lambda")
+              (let ((sig (xa-split-defun-sig (cdr (cdr x)))))
+                (xa-ref-pa-collect-expr (xa-append-fast (nth 4 sig) rem) ratab pfmap
+                  (xa-ref-pa-collect-ty (xa-ref-pa-push-bnds (nth 1 x) nil (if (nth 0 sig) (list (nth 1 sig)) nil)) ratab pfmap acc))))
+             ((xa-set-has hn " let let* par-let if-some when-some ")
+              (let* ((bs (nth 1 x))
+                     (bs1 (if (and (xa-set-has hn " if-some when-some ") (pairp bs) (pairp (car bs))
+                                   (symbolp (car (car bs))) (pairp (cdr (car bs))) (null (cdr (cdr (car bs)))))
+                            (list bs) bs)))
+                (xa-ref-pa-collect-expr (cons bs (xa-append-fast (cdr (cdr x)) rem)) ratab pfmap
+                  (xa-ref-pa-collect-ty (xa-ref-pa-push-bnds bs1 t nil) ratab pfmap acc))))
+             ((xa-set-has hn " bind mv-let ")
+              (xa-ref-pa-collect-expr (xa-append-fast (cdr (cdr x)) rem) ratab pfmap
+                (xa-ref-pa-collect-ty (xa-ref-pa-push-bnds (nth 1 x) nil nil) ratab pfmap acc)))
+             (t (xa-ref-pa-collect-expr (xa-append-fast (cdr x) rem) ratab pfmap acc)))))))))
+
+;; Collects type-position generic alias seeds from top-level forms `forms` (descending into `progn`/`module`/`trait`/`impl`).
+(def- xa-ref-pa-collect-top (forms ratab pfmap acc)
+  (if (null (pairp forms))
+    acc
+    (let ((f (car forms)) (rem (cdr forms)))
+      (if (not (and (pairp f) (symbolp (car f)) (pairp (cdr f))))
+        (xa-ref-pa-collect-top rem ratab pfmap acc)
+        (let ((hn (xa-ref-low (car f))))
+          (cond
+            ((xa-set-has hn " progn module trait impl ")
+             (xa-ref-pa-collect-top (xa-append-fast (if (equal hn "progn") (cdr f) (cdr (cdr f))) rem) ratab pfmap acc))
+            ((and (equal hn "__xa_mod_top") (pairp (cdr (cdr f))))
+             (xa-ref-pa-collect-top (cons (nth 2 f) rem) ratab pfmap acc))
+            ((equal hn "data")
+             (xa-ref-pa-collect-top (xa-ref-push-flag (cdr (cdr f)) 'struct t rem) ratab pfmap acc))
+            ((and (xa-ref-def-head-p hn) (pairp (cdr (cdr f))))
+             (let* ((sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
+                    (ts (xa-ref-pa-push-bnds (nth 2 f) nil (if (nth 0 sig) (list (nth 1 sig)) nil))))
+               (xa-ref-pa-collect-top rem ratab pfmap (xa-ref-pa-collect-expr (nth 4 sig) ratab pfmap (xa-ref-pa-collect-ty ts ratab pfmap acc)))))
+            (t
+             (let ((ts (cond
+                         ((and (equal hn "type") (pairp (cdr (cdr f))) (symbolp (nth 1 f))) (list (nth 2 f)))
+                         ((or (equal hn "struct") (equal hn "defstruct"))
+                          (let ((r2 (cdr (cdr f))))
+                            (xa-ref-pa-push-bnds (if (and (pairp r2) (null (cdr r2)) (pairp (car r2)) (pairp (car (car r2)))) (car r2) r2) nil nil)))
+                         ((and (pairp (cdr (cdr f))) (symbolp (nth 2 f)) (equal (xa-ref-low (nth 2 f)) "->")
+                               (pairp (cdr (cdr (cdr f)))))
+                          (xa-ref-pa-push-bnds (nth 1 f) nil (list (nth 3 f))))
+                         (t nil))))
+               (xa-ref-pa-collect-top rem ratab pfmap (if (null ts) acc (xa-ref-pa-collect-ty ts ratab pfmap acc)))))))))))
+
+;; Partitions `cks` and `rks` into `(pf-seeds . cah-seeds)` in one pass.
+(def- xa-ref-cah-seeds (cks rks ratab pacc cacc)
+  (cond
+    ((not (null cks)) (xa-ref-cah-seeds (cdr cks) rks ratab pacc (cons (cons 0 (car cks)) cacc)))
+    ((null rks) (cons pacc cacc))
+    ((xa-rec-palias-p (xa-sb-get-val (car rks) ratab))
+     (xa-ref-cah-seeds nil (cdr rks) ratab (cons (cons 0 (car rks)) pacc) cacc))
+    (t (xa-ref-cah-seeds nil (cdr rks) ratab pacc (cons (cons 0 (car rks)) cacc)))))
+
+;; Unified bottom-up post-order DFS over acyclic `ctab` aliases, 0-arity `ratab` record aliases, and interned
+;; non-`pfmap` parameterized alias apps and structural arg handles (`tabs = #(ctab ratab pfmap tnames)`, `res = #(pmap itbl nid post)`).
+(def- xa-ref-cah-order (stk tabs st res n)
+  (if (null stk)
+    (list (reverse (at res 3)) (at res 0) (at res 1))
+    (let* ((it (car stk)) (tag (car it)) (x (cdr it)) (rem (cdr stk))
+           (ctab (at tabs 0)) (ratab (at tabs 1)) (pfmap (at tabs 2)) (tnames (at tabs 3))
+           (pmap (at res 0)) (itbl (at res 1)) (nid (at res 2)) (post (at res 3)))
+      (cond
+        ((or (fx= tag 1) (fx= tag 4))
+         (xa-ref-cah-order rem tabs (put st x 2) (vec pmap itbl nid (cons (cons (fx= tag 4) x) post)) (fx+ n 1)))
+        ((and (fx= tag 0) (not (has st x)))
+         (let* ((e (or (get ctab x) (get ratab x))) (tgt (if (xa-rec-palias-p e) nil e)))
+           (xa-ref-cah-order (if (null tgt) (cons (cons 1 x) rem) (cons (cons 2 tgt) (cons (cons 1 x) rem)))
+             tabs (put st x 1) res (fx+ n 1))))
+        ((fx= tag 3)
+         (let* ((ir (if (and (pairp x) (eq (car x) '__xa_lr)) (list (cdr x) x itbl nid pmap)
+                      (xa-ref-intern-go (list (cons 0 x)) nil itbl nid ratab pfmap pmap tnames)))
+                (pk (nth 0 ir)) (itbl1 (nth 2 ir)) (nid1 (nth 3 ir)) (pmap1 (nth 4 ir))
+                (res1 (vec pmap1 itbl1 nid1 post)) (s (get st pk)))
+           (cond
+             ((or (equal s 1) (equal s 2)) (xa-ref-cah-order rem tabs st res1 (fx+ n 1)))
+             ((fx> n 1048576) (error "Type error: refinement type too large"))
+             (t
+              (let ((pe (get pmap1 pk)))
+                (if (and (pairp pe) (null (car pe)))
+                  (let ((pa (cdr pe)))
+                    (xa-ref-cah-order (if (null pa) rem (cons (cons 2 pa) (cons (cons 4 pk) rem)))
+                      tabs (if (null pa) st (put st pk 1)) res1 (fx+ n 1)))
+                  (let* ((u1 (if (pairp pe) (car pe) x)) (e (xa-ref-palias-entry u1 ratab)))
+                    (if (null e)
+                      (xa-ref-cah-order rem tabs st res1 (fx+ n 1))
+                      (let* ((iar (xa-ref-intern-args (cdr u1) itbl1 nid1 ratab pfmap pmap1 tnames nil))
+                             (ir2 (xa-ref-intern-go (list (cons 0 (xa-rec-palias-app e (nth 0 iar)))) nil
+                                    (nth 1 iar) (nth 2 iar) ratab pfmap (nth 3 iar) tnames))
+                             (pa (nth 1 ir2)))
+                        (xa-ref-cah-order (cons (cons 2 pa) (cons (cons 4 pk) rem))
+                          tabs (put st pk 1) (vec (put (nth 4 ir2) pk (cons u1 pa)) (nth 2 ir2) (nth 3 ir2) post) (fx+ n 1)))))))))))
+        ((and (fx= tag 2) (pairp x))
+         (let ((ns (if (eq (car x) '__xa_lr)
+                     (if (has st (cdr x)) rem (cons (cons 3 x) rem))
+                     (let ((k (xa-ref-type-node-kind x tnames nil ratab pfmap)))
+                       (cond
+                         ((fx= k 1) rem)
+                         ((fx= k 2) (cons (cons 2 (car x)) rem))
+                         ((fx= k 3) (cons (cons 2 (cdr (xa-ref-pf-peel x (map) pfmap nil))) rem))
+                         ((fx= k 4) (cons (cons 3 x) rem))
+                         (t (xa-ref-push-flag (xa-ref-push-list x nil) 2 t rem)))))))
+           (xa-ref-cah-order ns tabs st res (fx+ n 1))))
+        ((and (fx= tag 2) (symbolp x) (not (null x)))
+         (let* ((nm (xa-ref-low x)) (ra (get ratab nm)))
+           (xa-ref-cah-order
+             (if (and (not (has st nm)) (or (has ctab nm) (and (not (null ra)) (not (xa-rec-palias-p ra)))))
+               (cons (cons 0 nm) rem) rem)
+             tabs st res (fx+ n 1))))
+        (t (xa-ref-cah-order rem tabs st res (fx+ n 1)))))))
+
+;; Assigns memoized `(ca-sym cd-sym)` helpers and reverse `rmap` bottom-up (`bx = #(ctab ratab rtab-pre tnames pmap defs ext0)`, `st = (cah . rmap)`).
+(def- xa-ref-build-cah (items bx idx st)
+  (if (null items)
+    st
+    (let* ((it (car items)) (is-pa (car it)) (nm (cdr it))
+           (ctab (at bx 0)) (ratab (at bx 1)) (rtab-pre (at bx 2)) (tnames (at bx 3))
+           (pmap (at bx 4)) (defs (at bx 5)) (ext0 (at bx 6))
+           (acc (car st)) (rmap (cdr st)) (i0 (xa-ref-fresh-idx idx defs))
+           (cd-s (cat "__xa_ref_all_" (cat "d" (str i0))))
+           (rt-cur (put rtab-pre " " (vec-set (vec-set ext0 2 acc) 3 rmap)))
+           (cx0 (xa-ref-mk-cx rt-cur tnames nil nil)))
+      (if is-pa
+        (let* ((pa (cdr (get pmap nm)))
+               (dp (xa-ref-deep-pred pa '__xa_rt cx0 0)))
+          (cond
+            ((or (eq dp 'open) (eq dp 'deep))
+             (xa-ref-build-cah (cdr items) bx i0 (cons (put acc nm (list nil dp)) rmap)))
+            ((and (pairp dp) (symbolp (car dp)) (pairp (cdr dp)) (null (cdr (cdr dp)))
+                  (eq (nth 1 dp) '__xa_rt) (has rmap (str (car dp))))
+             (xa-ref-build-cah (cdr items) bx i0 (cons (put acc nm (list nil (car dp))) rmap)))
+            (t
+             (xa-ref-build-cah (cdr items) bx (fx+ i0 1)
+               (cons (put acc nm (list nil (string-to-symbol cd-s)))
+                     (put rmap cd-s (list t (cat "p" (str nm)) pa (xa-ref-scan-noms (list dp) '__xa_rt rmap nil) dp)))))))
+        (let* ((is-ct (has ctab nm))
+               (tgt (if is-ct (get ctab nm) (get ratab nm))))
+          (cond
+            ((or (null tgt) (xa-rec-palias-p tgt) (fx>= (string-find nm "/" 0) 0))
+             (xa-ref-build-cah (cdr items) bx i0 st))
+            ((xa-ref-scan-syms (list tgt) acc)
+             (xa-ref-build-cah (cdr items) bx i0 (cons (put acc nm 'uniq) rmap)))
+            (t
+             (let* ((pr (xa-ref-type-pred tgt '__xa_rt rt-cur tnames nil (cat "type " nm)))
+                    (ca-str (if (null pr) nil (cat "__xa_ref_all_" (cat "a" (str i0)))))
+                    (is-rec (and (not is-ct) (xa-rec-type-p (car (xa-ref-unwrap-opt tgt 0)))))
+                    (dp (if is-rec nil (xa-ref-deep-pred tgt '__xa_rt cx0 0)))
+                    (cd-v (cond (is-rec cd-s) ((or (eq dp 'open) (eq dp 'deep)) dp)
+                                ((or (not (null pr)) (pairp tgt)) cd-s) (t nil)))
+                    (r1 (if (null ca-str) rmap (put rmap ca-str (list nil nm tgt nil nil))))
+                    (r2 (if (stringp cd-v)
+                          (put r1 cd-v (list t nm tgt (if is-rec nil (xa-ref-scan-noms (list dp) '__xa_rt rmap nil)) dp)) r1)))
+               (xa-ref-build-cah (cdr items) bx (if (or (not (null ca-str)) (stringp cd-v)) (fx+ i0 1) i0)
+                 (cons (put acc nm (list (if (null ca-str) nil (string-to-symbol ca-str))
+                                         (if (stringp cd-v) (string-to-symbol cd-v) cd-v))) r2))))))))))
+
 ;; Builds `(rtab tnames rtabl tnr raw)` for a unit seeded with foreign tables `ft` and foreign type names `ftn`.
 (def xa-ref-build-tabs (forms ft ftn)
   (let* ((tnames (xa-ref-collect-vars forms (xa-ref-collect-tnames forms ftn)))
@@ -1212,34 +2282,63 @@
                   (xa-str-list-to-avl cks (xa-str-list-to-avl (xa-ref-avl-ks rset) rtab0))))
          (_rself (xa-ref-chk-rec-self forms (xa-ref-ctr-rec-set cks ctab0 rset ratab tnames) tnames))
          (_cself (xa-ref-chk-ctr-self forms ctab0 (xa-str-list-to-avl cks rset) tnames))
+         (_rcyc (xa-ref-chk-rec-cycles forms ratab ctab0 tnames))
          (rtab1 (xa-ref-lower-lams (xa-append-fast (nth 2 col) (xa-ref-avl-ks lt)) rtab0 tnames rtab0))
          (ctabl (if (null ctab) nil (xa-ref-lower-ctab (xa-ref-avl-ks ctab) ctab rtab1 tnames nil)))
+         (rtabc (xa-ref-avl-opt " ?ctralias" ctabl rtab1))
+         (ratabl (if (null ratab) nil (xa-ref-lower-ratab (xa-ref-avl-ks ratab) ratab rtabc tnames nil)))
          (opm (xa-ref-wr-mk-opm (xa-ref-wr-op-alist) (map)))
-         (rtab4 (xa-ref-avl-opt " ?wrredef" (xa-ref-wr-redef-loop forms opm nil)
-                  (xa-avl-put " ?wropm" opm (xa-ref-avl-opt " ?ctralias" ctab (xa-ref-avl-opt " ?recalias" ratab rtab1)))))
-         (raw (xa-ref-avl-opt " ?ctralias" ctab (xa-ref-avl-opt " ?recalias" ratab rtab0)))
-         (tnr (xa-ref-avl-opt " ?ctralias" ctab (xa-ref-avl-opt " ?recalias" ratab tnames)))
-         (_rcyc (xa-ref-chk-rec-cycles forms ratab ctab0 tnames))
+         (meta (xa-ref-collect-meta forms tnames ctab0 ctab (map) (map) (map)))
+         (rbase (nth 0 meta))
+         (rnoms (nth 1 meta))
+         (ct-m (if (null ctabl) (map) ctabl)) (ra-m (if (null ratabl) (map) ratabl))
+         (rks (xa-ref-avl-ks ratab))
+         (sd-pr (xa-ref-cah-seeds (xa-ref-avl-ks ctab) rks ra-m nil nil))
+         (pf-seeds (car sd-pr))
+         (has-pa (not (null pf-seeds)))
+         (defs (nth 2 meta))
+         (pf-res (if (not has-pa) (list nil nil nil)
+                   (let ((ord (xa-ref-pf-topo pf-seeds ra-m rbase tnames (map) nil)))
+                     (if (null ord) (list nil nil nil)
+                       (xa-ref-pf-build-loop ord (vec ra-m tnames ct-m rnoms rbase) (map) (map) nil 0)))))
+         (pfmap (nth 0 pf-res)) (pfbyid (nth 1 pf-res))
+         (pf-sym (if (and (mapp pfmap) (fx> (map-len pfmap) 0))
+                   (string-to-symbol (cat "__xa_ref_all_" (cat "p" (str (xa-ref-fresh-idx 0 defs))))) nil))
+         (cah-seeds1 (xa-append-fast (nth 2 pf-res) (cdr sd-pr)))
+         (cah-seeds (if has-pa (xa-ref-pa-collect-top forms ra-m pfmap cah-seeds1) cah-seeds1))
+         (cah-res (if (null cah-seeds) nil
+                    (xa-ref-cah-order cah-seeds (vec ct-m ra-m pfmap tnames) (map) (vec (map) (map) 1 nil) 0)))
+         (pmap (if (null cah-res) (map) (nth 1 cah-res)))
+         (itbl (if (null cah-res) (map) (nth 2 cah-res)))
+         (pfinfo (if (or (not (null pf-sym)) (fx> (map-len itbl) 0)) (vec pf-sym pfmap itbl pmap pfbyid) nil))
+         (ext0 (vec rbase rnoms nil nil pfinfo))
+         (rtab-pre (xa-ref-put-pairs (list (cons " " ext0) (cons " ?recalias" ratabl) (cons " ?ctralias" ctabl)) rtab1))
+         (cah-pr (if (null cah-res) (cons nil nil)
+                   (xa-ref-build-cah (nth 0 cah-res)
+                     (vec ct-m ra-m rtab-pre tnames pmap defs ext0)
+                     0 (cons (map) (map)))))
+         (ext (vec rbase rnoms (car cah-pr) (cdr cah-pr) pfinfo))
+         (eps (list (cons " " ext) (cons " ?recalias" ratab) (cons " ?ctralias" ctab)))
+         (rtab4 (xa-ref-put-pairs (cons (cons " ?wrredef" (xa-ref-wr-redef-loop forms opm nil)) (cons (cons " ?wropm" opm) eps)) rtab1))
+         (raw (xa-ref-put-pairs eps rtab0))
+         (tnr (xa-ref-put-pairs (cdr eps) tnames))
          (_tfv (xa-ref-fv-chk-type-forms forms tnames))
          (_dec (xa-ref-chk-rec-decls forms rtab4 tnames))
          (_exp (xa-ref-chk-exported forms (nth 2 col) rtab4 tnames))
          (rtab (xa-ref-avl-opt " ?wrmod" (xa-ref-wr-build-mod-cache forms rtab4 tnames) rtab4))
-         (rtabc (xa-ref-avl-opt " ?ctralias" ctabl rtab1))
          (rtabl0 (xa-ref-avl-opt " ?ctralias" ctabl rtab))
-         (rtabl (if (null ratab)
-                  rtabl0
-                  (xa-avl-put " ?recalias" (xa-ref-lower-ratab (xa-ref-avl-ks ratab) ratab rtabc tnames nil) rtabl0))))
+         (rtabl (if (null ratabl) rtabl0 (xa-avl-put " ?recalias" ratabl rtabl0))))
     (list rtab tnames rtabl tnr raw)))
 
 ;; Lowers inline element specs of every container alias target under `rtab1`.
-(def xa-ref-lower-ctab (ks ctab rtab1 tnames acc)
+(def- xa-ref-lower-ctab (ks ctab rtab1 tnames acc)
   (if (null ks)
     acc
     (xa-ref-lower-ctab (cdr ks) ctab rtab1 tnames
       (xa-avl-put (car ks) (xa-ref-lower-rec (xa-sb-get-val (car ks) ctab) rtab1 tnames nil) acc))))
 
 ;; Extends `rset` with every container alias whose expansion reaches a record alias.
-(def xa-ref-ctr-rec-set (ks ctab rset ratab tnames)
+(def- xa-ref-ctr-rec-set (ks ctab rset ratab tnames)
   (cond
     ((null ks) rset)
     ((xa-ref-ctr-reaches-p (list (xa-sb-get-val (car ks) ctab)) ctab ratab tnames nil 0)
@@ -1247,7 +2346,7 @@
     (t (xa-ref-ctr-rec-set (cdr ks) ctab rset ratab tnames))))
 
 ;; True when any type on `stk` reaches a record alias within 4096 steps.
-(def xa-ref-ctr-reaches-p (stk ctab ratab tnames seen n)
+(def- xa-ref-ctr-reaches-p (stk ctab ratab tnames seen n)
   (if (or (null stk) (> n 4096))
     nil
     (let* ((u (car (xa-ref-unwrap-opt (car stk) 0)))
@@ -1259,7 +2358,7 @@
         (t (xa-ref-ctr-reaches-p (xa-append-fast (xa-ref-type-kids u tnames) (cdr stk)) ctab ratab tnames seen (+ n 1)))))))
 
 ;; Rejects container aliases whose inline element specs name any banned container or record alias.
-(def xa-ref-chk-ctr-self (forms ctab ban tn)
+(def- xa-ref-chk-ctr-self (forms ctab ban tn)
   (cond
     ((or (null forms) (null ctab)) t)
     ((and (pairp (car forms)) (symbolp (car (car forms))) (equal (xa-ref-low2 (car (car forms))) "type")
@@ -1273,7 +2372,7 @@
     (t (xa-ref-chk-ctr-self (cdr forms) ctab ban tn))))
 
 ;; Checks free variables inside inline refinement specs nested in compound `(type Name T)` declarations.
-(def xa-ref-fv-chk-type-forms (forms tnames)
+(def- xa-ref-fv-chk-type-forms (forms tnames)
   (cond
     ((null forms) t)
     ((and (pairp (car forms)) (symbolp (car (car forms))) (equal (xa-ref-low (car (car forms))) "type")
@@ -1291,7 +2390,8 @@
            (nstk
              (cond
                ((null (and (pairp x) (xa-asm-proper-list-p x))) rem)
-               ((not (null (xa-ref-ctr-parts x tnames))) (xa-append-fast (cdr x) rem))
+               ((or (not (null (xa-ref-ctr-parts x tnames))) (not (null (xa-ref-comp-kind x tnames))))
+                (xa-append-fast (cdr x) rem))
                ((and (equal (xa-list-len x) 2) (xa-rec-sym-is-p (car x) "?")) (cons (nth 1 x) rem))
                ((xa-rec-type-p x) (xa-rec-ref-scan-items (cdr x) rem))
                ((equal (xa-ref-spec-kind x tnames nil) 2)
@@ -1307,7 +2407,9 @@
          (rtgt (xa-rec-refine-target (string-to-symbol nm) (xa-sb-get-val " ?recalias" rtab))))
     (cond
       ((not (null lvs)) (cons 'refine lvs))
-      ((and (not (null cfin)) (not (equal (car (xa-ref-ctr-parts (car (xa-ref-unwrap-opt cfin 0)) tnames)) "uniq"))
+      ((and (not (null cfin))
+            (let ((cp (xa-ref-ctr-parts (car (xa-ref-unwrap-opt cfin 0)) tnames)))
+              (or (null cp) (not (equal (car cp) "uniq"))))
             (not (null (xa-ref-type-pred cfin '__xa_re rtab tnames nil (cat "type " nm)))))
        (list 'ctr cfin))
       ((and (not (null rtgt)) (not (null (xa-rec-refine-pred rtgt '__xa_re rtab tnames nil (cat "type " nm)
@@ -1321,7 +2423,7 @@
          (opt (xa-ref-ctab-opt-p tgt rtab 0)))
     (cond
       ((and opt (symbolp fin) (not (null fin))) (list '? fin))
-      ((null (xa-ref-ctr-parts fin nil)) nil)
+      ((and (null (xa-ref-ctr-parts fin nil)) (null (xa-ref-comp-kind fin nil))) nil)
       (opt (list '? fin))
       (t fin))))
 
