@@ -1239,7 +1239,7 @@ Dual-serve `.amlb` / `.aml` / safe HTML5 from one **AlienWeb** or **AlienMVC** h
 On a machine with a prebuilt `build/alien-compiler` (or run `make bootstrap` once on a fresh Linux x86-64 or macOS Apple Silicon host):
 
 ```bash
-make all          # Build self-hosted alien-compiler (Stage-2 == Stage-3 fixed point) + all 16 native tools
+make all          # Build self-hosted alien-compiler (Stage-2 == Stage-3 fixed point) + all 17 native tools
 make examples     # Compile & run the 6 core examples
 make test         # Run all 24 test phases + tool self-tests (zero Python)
 make check        # Full gate: test + examples + formal proof verification
@@ -1271,6 +1271,7 @@ make check        # Full gate: test + examples + formal proof verification
 - **[AlienBrowser](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & HTML5/CSS4 browser ([Design](docs/ALIEN-BROWSER-DESIGN.md)).
 
 **Verification, Security & Internals**
+- **[Translation Validation (`--verify-compile`)](docs/TRANSLATION-VALIDATION.md):** Per-compile Lean 4.36.0 compiler-refinement certificates for x86-64, AArch64, and Wasm32 (`build/alien-tv`, `make verify-tv`, `make test-tv`; **134** public / **321** total Init-only theorems, `0 sorry`).
 - **[Verification & Security](docs/verification-and-security.md):** Plain-English formal verification, caught bugs, `--verify-native`, Lean 4 extraction, and sandboxes.
 - **[Verified Privacy](docs/ALIEN-PRIVACY-GUIDE.md):** Progressive L0-L4 privacy policies, durable erasure, and Lean 4 certificates.
 - **[Cryptography](docs/CRYPTOGRAPHY.md):** FIPS 203/204/205 PQC, TLS 1.3, `SecretSlot`, and `crypto_safe` (*not externally audited or FIPS 140-3 validated; [Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)*).
@@ -1284,8 +1285,8 @@ make check        # Full gate: test + examples + formal proof verification
 
 - [`src/`](src/): 243 Stage-0 compiler sources (`223` core + `20` ACR `xa_acr_*.aln`) + assembled [`xa_compiler_all.aln`](src/xa_compiler_all.aln).
   - Frontend, AIR, Alien-S runtime/PAL, object writers, x86-64/AArch64/`wasm32` backends, and stdlib.
-- [`tools/`](tools/): 16 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`).
-  - Plus `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`.
+- [`tools/`](tools/): 17 self-hosted native tools (`alien`, `alien-link`, `alien-opt`, `alien-lean`, `alien-verify`, `alien-fmt`, `alien-ir-verify`, `alien-render`).
+  - Plus `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`, `alien-tv`.
   - Also holds [`tools/scripts/`](tools/scripts/), [`tools/aln/`](tools/aln/README.md), sharded tool sources, [`tools/ci/`](tools/ci/), and the C11 bootstrapper ([`tools/bootstrap/`](tools/bootstrap/)).
 - [`lib/`](lib/): Core libraries ([`macros.aln`](lib/macros.aln), [`result.aln`](lib/result.aln), [`result_io.aln`](lib/result_io.aln)) and 60 ACR modules (`lib/acr_*.aln`).
   - [`lib/`](lib/README.md) (`2,000+` `.aln` modules): [`db/`](lib/db/), [`db_mobile/`](lib/db_mobile/), [`web/`](lib/web/), [`mvc/`](lib/mvc/), [`touch/`](lib/touch/), [`ml/`](lib/ml/), [`ml_mobile/`](lib/ml_mobile/), [`audio_rt/`](lib/audio_rt/), [`game/`](lib/game/), [`dw/`](lib/dw/), [`browser/`](lib/browser/), [`privacy/`](lib/privacy/), [`otel/`](lib/otel/).
