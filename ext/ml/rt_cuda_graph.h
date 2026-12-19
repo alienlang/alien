@@ -632,6 +632,12 @@ static bool rt_cu_aux_rebind_cublas(RtState *st, CUstream target) {
 /* Best-effort join and stream restoration on capture abort or teardown. */
 static void rt_cu_aux_force_join(RtState *st) {
     if (!st || !st->cu.aux_forked) return;
+    /* Never inject an event join across a caller-owned external capture on aux or saved stream. */
+    if (!st->cu.is_capturing &&
+        ((st->cu.aux_stream && rt_cuda_stream_capture_state(st, st->cu.aux_stream) > 0) ||
+         (st->cu.aux_saved_stream && rt_cuda_stream_capture_state(st, st->cu.aux_saved_stream) > 0))) {
+        return;
+    }
     if (st->cu.aux_stream && st->cu.aux_ev_join && st->cu.aux_saved_stream &&
         st->cu.cuEventRecord && st->cu.cuStreamWaitEvent) {
         (void)st->cu.cuEventRecord(st->cu.aux_ev_join, st->cu.aux_stream);
@@ -797,7 +803,7 @@ static bool rt_cgraph_begin_decl(RtState *st, int pg_id, char *errcode, char *er
         if (pg_id >= 0) rt_dist_graph_note_begin_fail(pg_id);
         return rt_cgraph_fail(errcode, errbuf, errsz, "ERR_OOM", "CUDA Graph table or id space exhausted");
     }
-    if (!rt_streams_drain_all(st, false)) {
+    if (!rt_cuda_drain_async_dma(st) || !rt_streams_drain_all(st, false)) {
         if (pg_id >= 0) rt_dist_graph_note_begin_fail(pg_id);
         return rt_cgraph_fail(errcode, errbuf, errsz, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT",
                               "CUDA sync before graph capture failed");

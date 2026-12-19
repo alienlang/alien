@@ -775,6 +775,8 @@ typedef struct {
     bool aux_forked;
     bool is_capturing;
     bool capture_stuck;
+    bool async_dma_pending;
+    CUstream async_dma_stream;
     CUstream cap_origin_stream;
     int cap_origin_sid;
     uint64_t cap_origin_id;
@@ -1662,12 +1664,13 @@ RT_MAYBE_UNUSED static RtDistSyncCommFn g_rt_dist_sync_comm_fn = NULL;
 
 /* Queries active CUDA stream capture state: 0 = not capturing, 1 = capturing, -1 = driver query fault.
  * Maps CUDA_ERROR_STREAM_CAPTURE_IMPLICIT (906) to capturing (1) so legacy stream 0 is not poisoned. */
-static inline int rt_cuda_capture_state(const RtState *st) {
+/* Checks capture status of an explicit CUDA stream (runtime-owned OR external/caller-owned). */
+static inline int rt_cuda_stream_capture_state(const RtState *st, CUstream stream) {
     if (!st || !st->is_cuda) return 0;
     if (st->cu.is_capturing || st->cu.capture_stuck) return 1;
     if (st->cu.cuStreamIsCapturing) {
         int cap_status = 0;
-        CUresult cr = st->cu.cuStreamIsCapturing(st->cu.stream, &cap_status);
+        CUresult cr = st->cu.cuStreamIsCapturing(stream, &cap_status);
         if (cr == (CUresult)906) return 1; /* CUDA_ERROR_STREAM_CAPTURE_IMPLICIT */
         if (cr != CUDA_SUCCESS) return -1;
         if (cap_status != 0) return 1;
@@ -1675,9 +1678,49 @@ static inline int rt_cuda_capture_state(const RtState *st) {
     return 0;
 }
 
+static inline int rt_cuda_capture_state(const RtState *st) {
+    if (!st || !st->is_cuda) return 0;
+    return rt_cuda_stream_capture_state(st, st->cu.stream);
+}
+
+/* Returns capture status covering BOTH the current active stream and saved async DMA stream. */
+static inline int rt_cuda_async_dma_capture_state(const RtState *st) {
+    if (!st || !st->is_cuda || !st->cu.async_dma_pending) return 0;
+    int c0 = rt_cuda_stream_capture_state(st, st->cu.stream);
+    if (c0 != 0) return c0;
+    if (st->cu.async_dma_stream != st->cu.stream) {
+        return rt_cuda_stream_capture_state(st, st->cu.async_dma_stream);
+    }
+    return 0;
+}
+
 /* Returns true iff st's active CUDA stream is confirmed capturing (runtime-owned OR caller-owned). */
 static inline bool rt_cuda_any_capturing(const RtState *st) {
     return rt_cuda_capture_state(st) > 0;
+}
+
+/* Drains any pending async DMA submitted on st->cu.async_dma_stream (even across later stream switches). */
+static inline bool rt_cuda_drain_async_dma(RtState *st) {
+    if (!st || !st->is_cuda || !st->cu.async_dma_pending) return true;
+    if (!st->cu.loaded || !st->cu.cuStreamSynchronize) {
+        st->cu.async_dma_pending = false;
+        st->cu.async_dma_stream = NULL;
+        return true;
+    }
+    int cap_st = rt_cuda_async_dma_capture_state(st);
+    if (cap_st > 0) return false;
+    if (cap_st < 0) {
+        st->poisoned = true;
+        return false;
+    }
+    CUresult cr = st->cu.cuStreamSynchronize(st->cu.async_dma_stream);
+    if (cr != CUDA_SUCCESS) {
+        st->poisoned = true;
+        return false;
+    }
+    st->cu.async_dma_pending = false;
+    st->cu.async_dma_stream = NULL;
+    return true;
 }
 
 /* A failed synchronization may leave queued writes or a faulted CUDA context.
@@ -1700,6 +1743,10 @@ static inline CUresult rt_cuda_sync(RtState *st) {
     }
     CUresult r = st->cu.cuStreamSynchronize(st->cu.stream);
     if (r == CUDA_SUCCESS) {
+        if (st->cu.async_dma_pending && st->cu.async_dma_stream == st->cu.stream) {
+            st->cu.async_dma_pending = false;
+            st->cu.async_dma_stream = NULL;
+        }
         st->cuda_syncs++;
         if (!st->has_user_streams) {
             uint64_t ep = st->comp_epoch ? st->comp_epoch : 1u;

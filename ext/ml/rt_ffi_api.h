@@ -344,6 +344,16 @@ RT_FFI_API int32_t alien_ml_ffi_cgraph_free(RtFfiState *st, int32_t graph_id);
 /* Zero-IPC direct in-place upload into an existing GPU or CPU tensor slot (nbytes must match slot size). */
 RT_FFI_API int32_t alien_ml_ffi_upload_direct(RtFfiState *st, uint64_t handle, const void *host_ptr, uint64_t nbytes);
 
+/* Non-blocking stream-ordered H2D/D2H transfers on the session's default single compute stream (no trailing sync).
+ * Host-buffer contract: for true non-blocking DMA, host_ptr / dst must span page-locked (pinned) CUDA host
+ * memory (e.g. from alien_ml_ffi_pinned_alloc); pageable buffers are memory-safe but CUDA may stage or
+ * synchronize them. Caller must keep upload host_ptr live and unmodified, and must not read or write
+ * download dst, until alien_ml_ffi_cuda_sync() completes. Rejected while CUDA Graph capture, user/aux streams,
+ * or an adopted DLPack stream is active. Falls back to synchronous host-ordered copies on CPU or without async symbols. */
+RT_FFI_API int32_t alien_ml_ffi_upload_async(RtFfiState *st, uint64_t handle, const void *host_ptr, uint64_t nbytes);
+RT_FFI_API int32_t alien_ml_ffi_download_async(RtFfiState *st, uint64_t handle, void *dst, uint64_t dst_cap,
+                                               uint64_t *out_nbytes);
+
 /* Batched multi-tensor allocate + upload in one lock and one CUDA context bind.
  * On any error, all handles allocated in this call are rolled back (0 leaks). */
 RT_FFI_API int32_t alien_ml_ffi_upload_multi(RtFfiState *st, int32_t count, const int32_t *dtypes,

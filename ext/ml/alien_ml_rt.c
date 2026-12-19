@@ -670,6 +670,19 @@ static void rt_free_slot_idx(RtState *st, int slot) {
     if (slot <= 0 || slot >= RT_MAX_SLOTS) return;
     RtSlot *s = &st->slots[slot];
     if (!s->in_use) return;
+    if (s->is_cuda && st->cu.async_dma_pending) {
+        int cap_st = rt_cuda_async_dma_capture_state(st);
+        bool drained = (cap_st == 0) && rt_cuda_drain_async_dma(st);
+        if (cap_st < 0) st->poisoned = true;
+        if (!drained) {
+            /* Quarantine device/external allocation when DMA completion cannot be confirmed
+             * (never recycle to pool or run external deleter while DMA may still touch memory,
+             * and never poison healthy capture when cap_st > 0). */
+            s->dev_ptr = 0;
+            s->ext_free_fn = NULL;
+            s->ext_free_ctx = NULL;
+        }
+    }
     rt_emb_hist_reset_handle(st, rt_make_handle(slot, s->gen), true);
     if (s->dl_pin) rt_dl_detach(st, s);
     if (st->active_bytes >= s->nbytes) st->active_bytes -= s->nbytes;
@@ -4686,8 +4699,14 @@ static bool handle_line(RtState *st, int fd, char *line) {
                     send_ok(fd, req_id, NULL);
                     return true;
                 }
-                if (!rt_lookup_handle(st, h)) {
+                RtSlot *fs = rt_lookup_handle(st, h);
+                if (!fs) {
                     send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "stale handle");
+                    return true;
+                }
+                if (fs->is_cuda && st->cu.async_dma_pending && rt_cuda_async_dma_capture_state(st) > 0) {
+                    send_err(fd, req_id, 0, "ERR_CAPTURE",
+                             "FREE cannot drain pending async DMA while stream capture is active");
                     return true;
                 }
                 rt_free_slot_idx(st, rt_handle_slot(h));
@@ -4935,6 +4954,35 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         int cur_epoch = st->epoch_depth;
+        if (st->cu.async_dma_pending && rt_cuda_async_dma_capture_state(st) > 0) {
+            uint8_t *kept_bits = (uint8_t *)calloc((size_t)(st->last_new_slot + 1), 1u);
+            bool has_cuda_to_free = false;
+            if (!kept_bits) {
+                has_cuda_to_free = true; /* fail closed on OOM */
+            } else {
+                for (uint64_t k = 0; k < nkeep; ++k) {
+                    RtSlot *ks = rt_lookup_handle(st, keep_h[k]);
+                    if (ks) {
+                        int idx = (int)(ks - st->slots);
+                        if (idx > 0 && idx <= st->last_new_slot) kept_bits[idx] = 1u;
+                    }
+                }
+                for (int i = 1; i <= st->last_new_slot; ++i) {
+                    if (st->slots[i].in_use && st->slots[i].is_cuda &&
+                        st->slots[i].epoch >= cur_epoch && !kept_bits[i]) {
+                        has_cuda_to_free = true;
+                        break;
+                    }
+                }
+                free(kept_bits);
+            }
+            if (has_cuda_to_free) {
+                if (free_keep) free(keep_h);
+                send_err(fd, req_id, 0, "ERR_CAPTURE",
+                         "EPOCH_POP cannot drain pending async DMA while stream capture is active");
+                return true;
+            }
+        }
         st->epoch_depth--;
         for (uint64_t i = 0; i < nkeep; ++i) {
             RtSlot *s = rt_lookup_handle(st, keep_h[i]);
