@@ -1931,7 +1931,8 @@
 ;; Positive controls for MIR-verified `fxpar` (GPR + TC extra-arg `gs:[512+8*k]`), below-`gc-lo` `'fx` spill
 ;; preservation, transitive GFP forwarding, self-recursion, disjoint `gs:`/stack writes, CFG merges, and ALU transfers.
 (def xav-pol-pos-fxpar-cases () -> list
-  (list
+  (append (xav-pol-pos-ffi-fx-nhr-cases)
+    (list
     ;; 1. Closed internal callee receives proven fixnums in `r8` and `gs:[512]`, spills strictly below `gc-lo`
     ;;    (`meta-ngc=4` -> `gc-lo=-40`, slots `-48`/`-56`), crosses GC call, reloads, and feeds `lea [rsi-1]`.
     (list "fxpar-pos-gpr-efx-uncounted-spill" nil
@@ -1995,7 +1996,7 @@
           (4 7 8) (4 6 16) (9 "rt_b_fx_add") (1 8 0) (9 "xfn_fxpp6_cal") (1 4 5) (19 5) (21))))
     ;; 7. Positive AIR+MIR (`xa-air-mir-dump-v2`) control: internal AIR function `f_ok` with no escape attributes
     ;;    receives proven fixnum `rdi=16` from `drv` and must NOT be spuriously marked as an AIR entry.
-    (list "fxpar-pos-v2-air-mir" nil (xav-fxp-air-dump "f_ok" "xfn_f_ok" nil))))
+    (list "fxpar-pos-v2-air-mir" nil (xav-fxp-air-dump "f_ok" "xfn_f_ok" nil)))))
 
 ;; Negative controls (part 1): caller-side `fxpar` soundness (non-fixnums, address laundering, address-taken,
 ;; `quad-label`, static closure, `$u` entry, unrooted cycles, dead-block bootstrapping, tail jumps, AIR export).
@@ -2975,9 +2976,9 @@
         "non-user-callable runtime routine: rt_otel_span_enter:0 rt_otel_span_commit"))
     (xav-pol-neg-otel-catch-cases)))
 
-;; Combined negative controls for `fxpar`, `efx`, `gc-lo`, and OTel MIR policy.
+;; Combined negative controls for `fxpar`, `efx`, `gc-lo`, OTel MIR policy, and FFI fixnum/NHR parity.
 (def xav-pol-neg-fxpar-cases () -> list
-  (append (xav-pol-neg-otel-cases)
+  (append (append (xav-pol-neg-otel-cases) (xav-pol-neg-ffi-fx-nhr-cases))
     (append (xav-pol-neg-fxpar-caller-cases)
       (append (xav-pol-neg-fxpar-callee-cases)
         (append (xav-pol-neg-fxpar-extra-cases)
