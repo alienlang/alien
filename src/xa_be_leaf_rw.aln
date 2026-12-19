@@ -1711,7 +1711,7 @@
 ;; remain strict `R8` under Theorem 2 Test #5, never outlined by `R8ncro`).
 (def- xa-be-leaf-rw-scalar-ffi-fb-p (rs)
   (and (fx> (len rs) 11) (string-eq-at rs 0 "rt_ffi_") (xa-set-has rs
-         " rt_ffi_read_u8 rt_ffi_read_u16 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_u64 rt_ffi_read_u64_be rt_ffi_read_f32 rt_ffi_read_f64 rt_ffi_read_f32_u rt_ffi_read_f64_u rt_ffi_write_u8 rt_ffi_write_u16 rt_ffi_write_i32 rt_ffi_write_u32_be rt_ffi_write_i64 rt_ffi_write_u64_be rt_ffi_write_f32 rt_ffi_write_f64 rt_ffi_write_f32_u rt_ffi_write_f64_u rt_ffi_ptr_add ")))
+         " rt_ffi_read_u8 rt_ffi_read_u16 rt_ffi_read_i32 rt_ffi_read_u32 rt_ffi_read_u32_be rt_ffi_read_i64 rt_ffi_read_i64_fx rt_ffi_read_u64 rt_ffi_read_ptr rt_ffi_read_u64_be rt_ffi_read_f32 rt_ffi_read_f64 rt_ffi_read_f32_u rt_ffi_read_f64_u rt_ffi_write_u8 rt_ffi_write_u16 rt_ffi_write_i32 rt_ffi_write_u32_be rt_ffi_write_i64 rt_ffi_write_u64 rt_ffi_write_ptr rt_ffi_write_u64_be rt_ffi_write_f32 rt_ffi_write_f64 rt_ffi_write_f32_u rt_ffi_write_f64_u rt_ffi_ptr_add ")))
 ;; True when decoded runtime callee name `rs` is `rt_div_zero` or a scalar FFI fallback.
 (def- xa-be-leaf-rw-excl-rt-p (rs) (and (stringp rs) (or (equal rs "rt_div_zero") (xa-be-leaf-rw-scalar-ffi-fb-p rs))))
 ;; True when instruction list `is` contains a scalar FFI fallback call or `rt_div_zero` (any `xa-air-v-callee-name` encoding).
