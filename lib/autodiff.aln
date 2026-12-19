@@ -21,7 +21,8 @@
           ad-jet-init-var
           ad-jet4-with-slot ad-jet4-store5
           ad-jet4-add ad-jet4-mul ad-jet4-scale ad-jet4-sq ad-jet4-rsub-const ad-jet4-exp ad-exp-tab
-          ad-jvp ad-fwd-eval ad-fwd-grad ad-fwd-jacobian ad-hessian ad-hvp)
+          ad-jvp ad-fwd-eval ad-fwd-grad ad-fwd-jacobian ad-hessian ad-hvp
+          hu-pack-words hu-pack-u32s hu-trig-tab hu-twoopi-tab hu-add-err hu-pow2i hu-ph-reduce hu-sincos-cold)
   (import result :as res)
   (import autodiff_rules :as r)
   (import ml.math_pure :as math)
@@ -1091,15 +1092,13 @@
 
   ;; === Unboxed 4-f64 Hyper-Dual Arithmetic (zero struct allocation) ===
 
-  ;; Unboxed hyper-dual addition returning (v, d1, d2, d12) in registers.
-  (def hyper-u-add ((av f64) (a1 f64) (a2 f64) (a12 f64)
-                    (bv f64) (b1 f64) (b2 f64) (b12 f64)) -> (values f64 f64 f64 f64)
-    (values (f64+ av bv) (f64+ a1 b1) (f64+ a2 b2) (f64+ a12 b12)))
+  ;; Unboxed hyper-dual addition macro returning (v, d1, d2, d12) in registers.
+  (defmacro hyper-u-add (av a1 a2 a12 bv b1 b2 b12)
+    `(values (f64+ ,av ,bv) (f64+ ,a1 ,b1) (f64+ ,a2 ,b2) (f64+ ,a12 ,b12)))
 
-  ;; Unboxed hyper-dual subtraction returning (v, d1, d2, d12) in registers.
-  (def hyper-u-sub ((av f64) (a1 f64) (a2 f64) (a12 f64)
-                    (bv f64) (b1 f64) (b2 f64) (b12 f64)) -> (values f64 f64 f64 f64)
-    (values (f64- av bv) (f64- a1 b1) (f64- a2 b2) (f64- a12 b12)))
+  ;; Unboxed hyper-dual subtraction macro returning (v, d1, d2, d12) in registers.
+  (defmacro hyper-u-sub (av a1 a2 a12 bv b1 b2 b12)
+    `(values (f64- ,av ,bv) (f64- ,a1 ,b1) (f64- ,a2 ,b2) (f64- ,a12 ,b12)))
 
   ;; Unboxed hyper-dual multiplication returning (v, d1, d2, d12) in registers.
   (def hyper-u-mul ((a f64) (u f64) (v f64) (w1 f64)
@@ -1107,54 +1106,189 @@
     (values (f64* a b) (f64+ (f64* u b) (f64* a s)) (f64+ (f64* v b) (f64* a t0))
       (f64+ (f64+ (f64* w1 b) (f64* a w2)) (f64+ (f64* u t0) (f64* v s)))))
 
-  ;; Unboxed hyper-dual squaring returning (v, d1, d2, d12) in registers with exact hyper-sq overflow parity.
-  (def hyper-u-sq ((a f64) (u f64) (v f64) (w f64)) -> (values f64 f64 f64 f64)
-    (let ((au (f64* a u)) (av (f64* a v)) (aw (f64* a w)) (uv (f64* u v)))
-      (values (f64* a a) (f64+ au au) (f64+ av av) (f64+ (f64+ aw aw) (f64+ uv uv)))))
+  ;; Unboxed hyper-dual squaring macro returning (v, d1, d2, d12) in registers with exact hyper-sq overflow parity.
+  (defmacro hyper-u-sq (a u v w)
+    `(let* ((a# ,a) (u# ,u) (v# ,v) (w# ,w)
+            (au# (f64* a# u#)) (av# (f64* a# v#)) (aw# (f64* a# w#)) (uv# (f64* u# v#)))
+       (values (f64* a# a#) (f64+ au# au#) (f64+ av# av#) (f64+ (f64+ aw# aw#) (f64+ uv# uv#)))))
 
-  ;; Unboxed hyper-dual scalar scaling returning (v, d1, d2, d12) in registers.
-  (def hyper-u-scale ((s f64) (a f64) (u f64) (v f64) (w f64)) -> (values f64 f64 f64 f64)
-    (values (f64* s a) (f64* s u) (f64* s v) (f64* s w)))
+  ;; Unboxed hyper-dual scalar scaling macro returning (v, d1, d2, d12) in registers.
+  (defmacro hyper-u-scale (s a u v w)
+    `(let ((s# ,s))
+       (values (f64* s# ,a) (f64* s# ,u) (f64* s# ,v) (f64* s# ,w))))
 
-  ;; Unboxed hyper-dual c - x returning (v, d1, d2, d12) in registers.
-  (def hyper-u-rsub-const ((c f64) (a f64) (u f64) (v f64) (w f64)) -> (values f64 f64 f64 f64)
-    (values (f64- c a) (f64- 0.0 u) (f64- 0.0 v) (f64- 0.0 w)))
+  ;; Unboxed hyper-dual c - x macro returning (v, d1, d2, d12) in registers.
+  (defmacro hyper-u-rsub-const (c a u v w)
+    `(values (f64- ,c ,a) (f64- 0.0 ,u) (f64- 0.0 ,v) (f64- 0.0 ,w)))
 
-  ;; Unboxed hyper-dual sine macro using inline <= 1 ULP minimax polynomial (hygienic gensyms; skips cos when tangents are 0).
+  ;; Packs compile-time f64/u64 words into one little-endian byte-string literal for call-free hyper-u-sin.
+  (defmacro hu-pack-words (&rest ws)
+    (let ((pack (lambda (self ws acc)
+                  (if (null ws)
+                    (bytes-concat (reverse acc))
+                    (self self (cdr ws) (cons (bytes-u64 (if (f64p (car ws)) (f64->bits (car ws)) (car ws))) acc))))))
+      (pack pack ws nil)))
+
+  ;; Packs compile-time u32 words into one little-endian byte-string literal for call-free Payne-Hanek.
+  (defmacro hu-pack-u32s (&rest ws)
+    (let ((pack (lambda (self ws acc)
+                  (if (null ws)
+                    (bytes-concat (reverse acc))
+                    (self self (cdr ws) (cons (bytes-u32 (car ws)) acc))))))
+      (pack pack ws nil)))
+
+  ;; Quadrant weights + Estrin sin/cos minimax and Cody-Waite constants for call-free hyper-u-sin.
+  (defmacro hu-trig-tab ()
+    `(hu-pack-words 1.0 0.0 0.0 1.0 -1.0 0.0 0.0 -1.0 0.008333333333333331 -0.00019841269841265063
+       2.755731921933705e-06 -2.505210623165715e-08 1.6058531486513813e-10 -7.586688955864934e-13
+       -0.16666666666666666 1.0 0.5 0.041666666666666664 -0.0013888888888887398 2.4801587298764788e-05
+       -2.7557317271175225e-07 2.087614613858505e-09 -1.1382622252384216e-11 1.5707963267341256
+       6.077100506506192e-11 1.0e-7))
+
+  ;; 2/pi in 24-bit chunks (+ trailing zero word for 64-bit loads) for call-free Payne-Hanek >= 2^20.
+  (defmacro hu-twoopi-tab ()
+    `(hu-pack-u32s 0 0 10680707 7228996 1387004 2578385 16069853 12639074 9804092 4427841 16666979 11263675
+       12935607 2387514 4345298 14681673 3074569 13734428 16653803 1880361 10960616 8533493 3062596 8710556
+       7349940 6258241 3772886 3769171 3798172 8675211 12450088 3874808 9961438 366607 15675153 9132554
+       7151469 3571407 2607881 12013382 4155038 6285869 7677882 13102053 15825725 473591 9065106 15363067
+       6271263 9264392 5636912 4652155 7056368 13614112 10155062 1944035 9527646 15080200 0))
+
+  ;; Inline Knuth TwoSum rounding error without FMA.
+  (defmacro hu-add-err (a b s)
+    `(f64+ (f64- ,a (f64- ,s (f64- ,s ,a))) (f64- ,b (f64- ,s ,a))))
+
+  ;; Inline exact 2^e for e in [-1074, 1023].
+  (defmacro hu-pow2i (e)
+    `(let ((e# ,e))
+       (if (fx>= e# -1022)
+         (bits->f64 (u64-shl (u64+ e# 1023) 52))
+         (f64* (bits->f64 (u64-shl (u64+ e# 1075) 52)) 2.220446049250313e-16))))
+
+  ;; Call-free Payne-Hanek range reduction for |x| >= 2^20 returning (values q r dr neg-sin) with zero f64-fma.
+  (defmacro hu-ph-reduce (x)
+    `(let* ((neg# (f64< ,x 0.0)) (ax# (if neg# (f64* -1.0 ,x) ,x)) (bx# (f64->bits ax#))
+            (mu# (u64-and bx# 4503599627370495)) (eu# (u64-shr bx# 52))
+            (m# (fxor (if (fixnump mu#) mu# 0) 4503599627370496))
+            (e# (fx- (if (fixnump eu#) eu# 0) 1075))
+            (ptab# (autodiff/hu-twoopi-tab)) (idx# (fx/ (fx+ e# 46) 24)) (o# (fxshl idx# 2))
+            (mh# (fxshr m# 24)) (ml# (fxand m# 16777215))
+            (w0# (bytes-u64-at ptab# o#)) (w1# (bytes-u64-at ptab# (fx+ o# 8)))
+            (w2# (bytes-u64-at ptab# (fx+ o# 16))) (w3# (bytes-u64-at ptab# (fx+ o# 24)))
+            (w4# (bytes-u64-at ptab# (fx+ o# 32)))
+            (g0# (let ((u# (u64-and w0# 4294967295))) (if (fixnump u#) u# 0)))
+            (g1# (let ((u# (u64-shr w0# 32))) (if (fixnump u#) u# 0)))
+            (g2# (let ((u# (u64-and w1# 4294967295))) (if (fixnump u#) u# 0)))
+            (g3# (let ((u# (u64-shr w1# 32))) (if (fixnump u#) u# 0)))
+            (g4# (let ((u# (u64-and w2# 4294967295))) (if (fixnump u#) u# 0)))
+            (g5# (let ((u# (u64-shr w2# 32))) (if (fixnump u#) u# 0)))
+            (g6# (let ((u# (u64-and w3# 4294967295))) (if (fixnump u#) u# 0)))
+            (g7# (let ((u# (u64-shr w3# 32))) (if (fixnump u#) u# 0)))
+            (g8# (let ((u# (u64-and w4# 4294967295))) (if (fixnump u#) u# 0)))
+            (g9# (let ((u# (u64-shr w4# 32))) (if (fixnump u#) u# 0)))
+            (a0# (fx+ (fx* ml# g8#) (fx* mh# g9#)))
+            (a1# (fx+ (fx+ (fx* ml# g7#) (fx* mh# g8#)) (fxshr a0# 24)))
+            (a2# (fx+ (fx+ (fx* ml# g6#) (fx* mh# g7#)) (fxshr a1# 24)))
+            (a3# (fx+ (fx+ (fx* ml# g5#) (fx* mh# g6#)) (fxshr a2# 24)))
+            (a4# (fx+ (fx+ (fx* ml# g4#) (fx* mh# g5#)) (fxshr a3# 24)))
+            (a5# (fx+ (fx+ (fx* ml# g3#) (fx* mh# g4#)) (fxshr a4# 24)))
+            (a6# (fx+ (fx+ (fx* ml# g2#) (fx* mh# g3#)) (fxshr a5# 24)))
+            (a7# (fx+ (fx+ (fx* ml# g1#) (fx* mh# g2#)) (fxshr a6# 24)))
+            (a8# (fx+ (fx+ (fx* ml# g0#) (fx* mh# g1#)) (fxshr a7# 24)))
+            (l9# (fx+ (fx* mh# g0#) (fxshr a8# 24)))
+            (l2# (fxand a2# 16777215)) (l3# (fxand a3# 16777215)) (l4# (fxand a4# 16777215))
+            (l5# (fxand a5# 16777215)) (l6# (fxand a6# 16777215)) (l7# (fxand a7# 16777215)) (l8# (fxand a8# 16777215))
+            (dd# (fx- (fx- (fx+ (fx* 24 idx#) 168) e#) 52))
+            (q0# (fx/ dd# 24)) (r0# (fx- dd# (fx* 24 q0#))) (p5# (fx= q0# 5))
+            (la# (if p5# l5# l6#)) (lb# (if p5# l6# l7#)) (lc# (if p5# l7# l8#)) (ld# (if p5# l8# l9#))
+            (lm1# (if p5# l4# l5#)) (lm2# (if p5# l3# l4#)) (lm3# (if p5# l2# l3#))
+            (tt# (fxor (fxor (fxshr la# r0#) (fxshl lb# (fx- 24 r0#)))
+                   (fxor (fxshl (fxand lc# (fx- (fxshl 1 (fx+ r0# 6)) 1)) (fx- 48 r0#))
+                     (if (fx> r0# 18) (fxshl (fxand ld# (fx- (fxshl 1 (fx- r0# 18)) 1)) (fx- 72 r0#)) 0))))
+            (t1# (f64+ (f64* (f64 (fxand la# (fx- (fxshl 1 r0#) 1))) (autodiff/hu-pow2i (fx- 0 r0#)))
+                   (f64* (f64 lm1#) (autodiff/hu-pow2i (fx- -24 r0#)))))
+            (s2# (f64+ (f64* (f64 lm2#) (autodiff/hu-pow2i (fx- -48 r0#)))
+                   (f64* (f64 lm3#) (autodiff/hu-pow2i (fx- -72 r0#)))))
+            (s1# (f64- t1# 0.0)) (kq# (fxshr (fx+ tt# 2251799813685248) 52))
+            (fh# (f64 (fx- tt# (fxshl kq# 52))))
+            (lh# (f64+ t1# s2#)) (ll# (autodiff/hu-add-err s1# s2# lh#))
+            (gh# (f64+ fh# lh#)) (gl# (f64+ (autodiff/hu-add-err fh# lh# gh#) ll#))
+            (a# (f64* gh# 2.220446049250313e-16)) (b# (f64* gl# 2.220446049250313e-16))
+            (pi2# 1.5707963267948966) (p# (f64* a# pi2#))
+            (ca# (f64* a# 134217729.0)) (ah# (f64- ca# (f64- ca# a#))) (al# (f64- a# ah#))
+            (cb# (f64* pi2# 134217729.0)) (bh# (f64- cb# (f64- cb# pi2#))) (bl# (f64- pi2# bh#))
+            (merr# (f64+ (f64+ (f64+ (f64- (f64* ah# bh#) p#) (f64* ah# bl#)) (f64* al# bh#)) (f64* al# bl#)))
+            (lo# (f64+ merr# (f64+ (f64* a# 6.123233995736766e-17) (f64* b# pi2#))))
+            (rh# (f64+ p# lo#)))
+       (values kq# rh# (f64+ (f64- p# rh#) lo#) (if neg# 1 0))))
+
+  ;; 100% call-free |x| >= pi/4 sincos kernel returning (values sin(x) cos(x)) so caller loops have ZERO caller-saved XMM spills!
+  (defmacro hu-sincos-cold (x)
+    `(let ((tab# (autodiff/hu-trig-tab)))
+       (bind ((q# i64) (r# f64) (dr# f64) (ns# i64))
+         (if (and (f64< ,x 1048576.0) (f64> ,x -1048576.0))
+           (let* ((ks# (f64+ (f64* ,x 0.6366197723675814) 6755399441055744.0))
+                  (kd# (f64- ks# 6755399441055744.0))
+                  (t0# (f64- ,x (f64* (bytes-f64-at tab# 184) kd#)))
+                  (w# (f64* (bytes-f64-at tab# 192) kd#))
+                  (y# (f64- t0# w#))
+                  (tt# (f64* (bytes-f64-at tab# 200) kd#))
+                  (ku# (u64-and (f64->bits ks#) 3))
+                  (qq# (fxand (if (fixnump ku#) ku# 0) 3)))
+             (if (f64> (f64* (f64- y# tt#) (f64+ y# tt#)) 0.0)
+               (values qq# y# (f64- (f64- t0# y#) w#) 0)
+               (let* ((u0# (f64- t0# 0.0)) (w2# (f64* kd# -6.077100506303966e-11))
+                      (y0# (f64+ u0# w2#)) (e0# (autodiff/hu-add-err u0# w2# y0#))
+                      (w3# (f64* kd# -2.0222662487111665e-21)) (y1# (f64+ y0# w3#))
+                      (lo# (f64- (f64+ e0# (autodiff/hu-add-err y0# w3# y1#)) (f64* kd# 8.4784276603689e-32)))
+                      (rh# (f64+ y1# lo#)))
+                 (values qq# rh# (f64+ (f64- y1# rh#) lo#) 0))))
+           (autodiff/hu-ph-reduce ,x))
+         (let* ((o0# (fxshl (fxand q# 3) 4)) (o1# (fxshl (fxand (fx+ q# 1) 3) 4))
+                (z# (f64* r# r#)) (v# (f64* z# r#)) (z2# (f64* z# z#))
+                (p# (f64+ (f64+ (bytes-f64-at tab# 64) (f64* (bytes-f64-at tab# 72) z#))
+                      (f64* (f64+ (f64+ (bytes-f64-at tab# 80) (f64* (bytes-f64-at tab# 88) z#))
+                              (f64* (f64+ (bytes-f64-at tab# 96) (f64* (bytes-f64-at tab# 104) z#)) z2#)) z2#)))
+                (sn# (f64+ r# (f64+ (f64* (bytes-f64-at tab# 112) v#)
+                                (f64+ (f64* (f64* v# z#) p#)
+                                  (f64* dr# (f64- (bytes-f64-at tab# 120) (f64* (bytes-f64-at tab# 128) z#)))))))
+                (qk# (f64+ (f64+ (bytes-f64-at tab# 136) (f64* (bytes-f64-at tab# 144) z#))
+                       (f64* (f64+ (f64+ (bytes-f64-at tab# 152) (f64* (bytes-f64-at tab# 160) z#))
+                               (f64* (f64+ (bytes-f64-at tab# 168) (f64* (bytes-f64-at tab# 176) z#)) z2#)) z2#)))
+                (hz# (f64* (bytes-f64-at tab# 128) z#)) (w# (f64- (bytes-f64-at tab# 120) hz#))
+                (cs# (f64+ w# (f64+ (f64- (f64- (bytes-f64-at tab# 120) w#) hz#) (f64- (f64* qk# z2#) (f64* r# dr#)))))
+                (sv0# (f64+ (f64* sn# (bytes-f64-at tab# o0#)) (f64* cs# (bytes-f64-at tab# (fx+ o0# 8)))))
+                (sv# (if (fx= ns# 0) sv0# (f64* -1.0 sv0#)))
+                (cv# (f64+ (f64* sn# (bytes-f64-at tab# o1#)) (f64* cs# (bytes-f64-at tab# (fx+ o1# 8))))))
+           (values sv# cv#)))))
+
+  ;; Unboxed hyper-dual sine macro: 100% call-free <= 0.78 ULP minimax + single shared sin fast path & call-free cold path.
   (defmacro hyper-u-sin (v a b ab)
     `(let* ((v# ,v) (a# ,a) (b# ,b) (ab# ,ab) (z# (f64* v# v#)))
-       (if (and (f64= a# 0.0) (f64= b# 0.0) (f64= ab# 0.0))
-         (if (f64< z# 0.616850275068085)
-           (let* ((vv# (f64* z# v#)) (z2# (f64* z# z#))
-                  (p# (f64+ (f64+ 0.008333333333333331 (f64* z# -0.00019841269841265063))
-                        (f64* z2# (f64+ (f64+ 2.755731921933705e-06 (f64* z# -2.505210623165715e-08))
-                                    (f64* z2# (f64+ 1.6058531486513813e-10 (f64* z# -7.586688955864934e-13)))))))
-                  (s# (f64+ v# (f64+ (f64* v# (f64- 0.0 (f64* z# 0.16666666666666666))) (f64* (f64* vv# z#) p#)))))
-             (values s# 0.0 0.0 0.0))
-           (if (f64= (f64- v# v#) 0.0)
-             (values (math/sin v#) 0.0 0.0 0.0)
-             (values (bits->f64 9221120237041090560) 0.0 0.0 0.0)))
+       (if (f64< z# 0.616850275068085)
+         (let* ((vv# (f64* z# v#)) (z2# (f64* z# z#))
+                (p# (f64+ (f64+ 0.008333333333333331 (f64* z# -0.00019841269841265063))
+                      (f64* z2# (f64+ (f64+ 2.755731921933705e-06 (f64* z# -2.505210623165715e-08))
+                                  (f64* z2# (f64+ 1.6058531486513813e-10 (f64* z# -7.586688955864934e-13)))))))
+                (s# (f64+ v# (f64+ (f64* v# (f64- 0.0 (f64* z# 0.16666666666666666))) (f64* (f64* vv# z#) p#)))))
+           (if (and (f64= a# 0.0) (f64= b# 0.0) (f64= ab# 0.0))
+             (values s# 0.0 0.0 0.0)
+             (if (not (f64= (f64+ (f64- a# a#) (f64+ (f64- b# b#) (f64- ab# ab#))) 0.0))
+               (values (bits->f64 (u64-shl (u64 4095) 51)) 0.0 0.0 0.0)
+               (let* ((q# (f64+ (f64+ 0.041666666666666664 (f64* -0.0013888888888887398 z#))
+                            (f64* (f64+ (f64+ 2.4801587298764788e-05 (f64* -2.7557317271175225e-07 z#))
+                                    (f64* (f64+ 2.087614613858505e-09 (f64* -1.1382622252384216e-11 z#)) z2#))
+                              z2#)))
+                      (hz# (f64* 0.5 z#)) (w# (f64- 1.0 hz#))
+                      (c# (f64+ w# (f64+ (f64- (f64- 1.0 w#) hz#) (f64* q# z2#)))))
+                 (values s# (if (f64= a# 0.0) 0.0 (f64* c# a#)) (if (f64= b# 0.0) 0.0 (f64* c# b#))
+                   (f64+ (if (f64= ab# 0.0) 0.0 (f64* c# ab#))
+                     (if (or (f64= s# 0.0) (f64= a# 0.0) (f64= b# 0.0)) 0.0 (f64* (f64* (f64- 0.0 s#) a#) b#))))))))
          (if (not (f64= (f64+ (f64+ (f64- v# v#) (f64- a# a#)) (f64+ (f64- b# b#) (f64- ab# ab#))) 0.0))
-           (values (bits->f64 9221120237041090560) 0.0 0.0 0.0)
-           (if (f64< z# 0.616850275068085)
-             (let* ((vv# (f64* z# v#)) (z2# (f64* z# z#))
-                    (p# (f64+ (f64+ 0.008333333333333331 (f64* z# -0.00019841269841265063))
-                          (f64* z2# (f64+ (f64+ 2.755731921933705e-06 (f64* z# -2.505210623165715e-08))
-                                      (f64* z2# (f64+ 1.6058531486513813e-10 (f64* z# -7.586688955864934e-13)))))))
-                    (s# (f64+ v# (f64+ (f64* v# (f64- 0.0 (f64* z# 0.16666666666666666))) (f64* (f64* vv# z#) p#))))
-                    (q# (f64+ (f64+ 0.041666666666666664 (f64* -0.0013888888888887398 z#))
-                          (f64* (f64+ (f64+ 2.4801587298764788e-05 (f64* -2.7557317271175225e-07 z#))
-                                  (f64* (f64+ 2.087614613858505e-09 (f64* -1.1382622252384216e-11 z#)) z2#))
-                            z2#)))
-                    (hz# (f64* 0.5 z#)) (w# (f64- 1.0 hz#))
-                    (c# (f64+ w# (f64+ (f64- (f64- 1.0 w#) hz#) (f64* q# z2#)))))
-               (values s# (if (f64= a# 0.0) 0.0 (f64* c# a#)) (if (f64= b# 0.0) 0.0 (f64* c# b#))
-                 (f64+ (if (f64= ab# 0.0) 0.0 (f64* c# ab#))
-                   (if (or (f64= s# 0.0) (f64= a# 0.0) (f64= b# 0.0)) 0.0 (f64* (f64* (f64- 0.0 s#) a#) b#)))))
-             (let ((s# (math/sin v#)) (c# (math/cos v#)))
-               (values s# (if (f64= a# 0.0) 0.0 (f64* c# a#)) (if (f64= b# 0.0) 0.0 (f64* c# b#))
-                 (f64+ (if (f64= ab# 0.0) 0.0 (f64* c# ab#))
-                   (if (or (f64= s# 0.0) (f64= a# 0.0) (f64= b# 0.0)) 0.0 (f64* (f64* (f64- 0.0 s#) a#) b#))))))))))
+           (values (bits->f64 (u64-shl (u64 4095) 51)) 0.0 0.0 0.0)
+           (bind ((s# f64) (c# f64)) (autodiff/hu-sincos-cold v#)
+             (values s# (if (f64= a# 0.0) 0.0 (f64* c# a#)) (if (f64= b# 0.0) 0.0 (f64* c# b#))
+               (f64+ (if (f64= ab# 0.0) 0.0 (f64* c# ab#))
+                 (if (or (f64= s# 0.0) (f64= a# 0.0) (f64= b# 0.0)) 0.0 (f64* (f64* (f64- 0.0 s#) a#) b#)))))))))
 
   ;; Unboxed hyper-dual cosine using fused <= 1 ULP minimax sincos-u.
   (def hyper-u-cos ((v f64) (a f64) (b f64) (ab f64)) -> (values f64 f64 f64 f64)
@@ -1418,7 +1552,7 @@
                                                     (f64* (bytes-f64-at tab# 2072) _r)) _r2))
                                   (f64* (f64* _r2 _r2) (f64+ (bytes-f64-at tab# 2080) (f64* c5# _r))))))
                  (f64+ _s (f64* _tmp _s)))))
-           (cold-cond `(not (and (f64> ex0# -670.0) (f64< ex0# 670.0)))))
+           (cold-cond `(not (f64< (f64* ex0# ex0#) 448900.0))))
       (cond
         ((and same-da (pairp ws))
          `(autodiff/ad-jet4-with-slot ,ws ,a j4ws# ex0# ex1# ex2# ex3# ex4#
