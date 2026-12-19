@@ -8,7 +8,7 @@
     html-document html-root-element html-node? html-node-kind html-tag-name html-namespace html-attr html-attrs
     html-attr-names html-children html-element-children html-descendants html-parent html-prev-sibling html-next-sibling html-text html-text-content
     html-elements html-node-count html-doc-mem html-doc-src html-doc-strs html-doc-names html-doc-order
-    html-doc-order-raw html-doc-order-len
+    html-doc-order-raw html-doc-order-len html-doc-tidx
     html-class-bits html-id-bits html-tag-bit
     html-tag-id-of HtmlRawFrag htmlrawfrag-src htmlrawfrag-mem htmlrawfrag-strs htmlrawfrag-root
     html-parse-fragment-raw html-esc-end html-limits-i64)
@@ -24,10 +24,9 @@
   ;; Parser and serializer budgets, clamped to the runtime ceilings (64 MiB strings, 33,554,432-element vectors).
   (struct HtmlLimits (bytes i64) (depth i64) (nodes i64) (attrs i64) (output i64))
 
-  ;; A parsed document or fragment: the normalized source, the frozen arena, the string table and the name index.
-  ;; root is the Document node, or for a fragment the html element whose children are the fragment.
+  ;; A parsed document or fragment: normalized source, frozen arena, string table, name index, order and tag index.
   (struct HtmlDoc (src str) (mem i64-vec) (strs (pvec str)) (names (map str i64)) (root i64) (frag bool)
-    (quirks i64) (order i64-vec) (order-len i64))
+    (quirks i64) (order i64-vec) (order-len i64) (tidx i32-vec))
 
   ;; Unindexed parsed fragment arena strictly for html5_sanitize (distinct type so it cannot reach selector APIs).
   (struct HtmlRawFrag (src str) (mem i64-vec) (strs (pvec str)) (root i64))
@@ -513,7 +512,7 @@
   ;; and id bloom signature, walking the tree iteratively from root; leaves the node and element counts in tmp0 and tmp1.
   (def- number-nodes ((m !i64-vec) (s str) (strs (pvec str)) (root i64) (cur i64) (k i64) (ne i64)) -> !i64-vec
     (if (fx< cur 0) (d/set-reg (d/set-reg m tmp0 k) tmp1 ne)
-      (let* (((m1 !i64-vec) (d/nd-set m cur idx k))
+      (let* (((m1 !i64-vec) (if (fx= (fxand (at m cur) 64) 0) (d/nd-set m cur idx k) m))
              (knd (d/nd-kind m1 cur))
              (elem? (fx= knd 1))
              (par (d/nd-get m1 cur parent))
@@ -639,8 +638,9 @@
   (def- finish-pack ((s str) (m i64-vec) (strs (pvec str)) (names (map str i64)) (root i64) (frag bool) (q i64) (ecnt i64))
     -> HtmlDoc
     (let* ((n (if (fx= (d/nd-kind m root) 1) (fx- ecnt 1) ecnt))
-           (n3 (fx* 3 n)))
-      (make-htmldoc s m strs names root frag q (fill-order m root (d/nd-get m root first) 0 (i64-vec-make n3 -1)) n3)))
+           (n3 (fx* 3 n))
+           (ord (fill-order m root (d/nd-get m root first) 0 (i64-vec-make n3 -1))))
+      (make-htmldoc s m strs names root frag q ord n3 (d/fp-build-tidx ord n3))))
 
   ;; Fills order with one [id<<20|tag, cls, anc] triple per element below root so 40k elements stay inside 1 MiB L2.
   (def- fill-order ((m i64-vec) (root i64) (cur i64) (k i64) (order !i64-vec)) -> !i64-vec
@@ -1030,13 +1030,14 @@
                                                        (t 0)))
                                              (nx (fx+ vr 1)) (nc1 (fxor cls hc)))
                                         (if (and (fx< nx n) (fx= (byte s nx) 62))
-                                          (d/fp-put-attr-ret2 m p (d/attr-pack-span j k) (d/attr-pack-span va vr) (fxor (fx+ nx 1) (fxshl (fx+ cnt 1) 25)) nc1)
+                                          (d/set-reg (d/set-reg (put (put m (fx+ p 2) (d/attr-pack-span va vr)) (fx+ p 1) (d/attr-pack-span j k))
+                                                                tmp0 (fxor (fx+ nx 1) (fxshl (fx+ cnt 1) 25))) tmp2 nc1)
                                           (fp-attrs-clean (put (put m (fx+ p 2) (d/attr-pack-span va vr)) (fx+ p 1) (d/attr-pack-span j k))
                                                           s nx blk0 nc1 (fxor (fx+ cfg 67108864) (fxshl 1 (fx+ 32 (fx- c1 97)))))))))))))))))))))
-            ((fx= c0 62) (d/fp-ret2 m (fxor (fx+ i 1) (fxshl cnt 25)) cls))
+            ((fx= c0 62) (d/set-reg (d/set-reg m tmp0 (fxor (fx+ i 1) (fxshl cnt 25))) tmp2 cls))
             (t (fp-attr-fail m)))))))
 
-  ;; Resets precomputed idx/esib/nelem/cls/z fields on every node (Document nelem + element fields, never past 7-word text).
+  ;; Resets precomputed idx/esib/nelem/cls/z fields on every node (Document nelem + element fields, never past 5-word text).
   (def- fp-reset-tree ((m !i64-vec) (root i64) (cur i64)) -> !i64-vec
     (if (fx< cur 0) m
       (let* ((k (d/nd-kind m cur))
@@ -1044,6 +1045,7 @@
               (cond
                 ((fx= k 1) (put (put (put (put (put m (fx+ cur 6) 0) (fx+ cur 10) 0) (fx+ cur 11) 0) (fx+ cur 12) 0) (fx+ cur 13) 0))
                 ((fx= k 0) (put (put m (fx+ cur 6) 0) (fx+ cur 12) 0))
+                ((fx= (fxand (at m cur) 64) 64) m)
                 (t (put m (fx+ cur 6) 0))))
              (f (if (fx<= k 1) (d/nd-get m1 cur first) -1))
              (nx (if (fx>= f 0) f (next-up m1 root cur))))
@@ -1150,17 +1152,15 @@
                (nx (if is-cmt (fx+ gt 1) (fx+ pos 15)))
                (tws (and is-cmt (or (fx= mode 6) (fx= mode 14)) (fx<= (fx+ nx 2) n)
                          (let ((w2 (bytes-u16-at s nx))) (or (fx= w2 15370) (fx= w2 15392)))
-                         (fx<= (fx+ heap 21) (len m)) (fx< (fx+ nodes 2) (d/reg m lim-nodes)) (fx< (fx+ heap 14) 16777000)))
+                         (fx<= (fx+ heap 19) (len m)) (fx< (fx+ nodes 2) (d/reg m lim-nodes)) (fx< (fx+ heap 14) 16777000)))
                ((m1 !i64-vec)
-                (put (put (put (put (put (put (put (put (put (put m heap hdr) (fx+ heap 10) db) (fx+ heap 1) 0) (fx+ heap 2) cur)
-                                                 (fx+ heap 4) lst) (fx+ heap 5) -1) (fx+ heap 6) nodes)
-                                       (fx+ heap 7) da) lnk heap) (fx+ cur 9) heap)))
+                (put (put (put (put (put (put (put (put (put m heap hdr) (fx+ heap 10) db) (fx+ heap 1) 0) (fx+ heap 2) cur)
+                                            (fx+ heap 4) lst) (fx+ heap 5) -1) (fx+ heap 6) nodes)
+                                  (fx+ heap 7) da) lnk heap)))
           (if tws
             (let ((h1 (fx+ heap 14)))
-              (d/set-reg (put (put (put (put (put (put (put m1 h1 (fx+ (d/node-magic) 66)) (fx+ h1 6) (fx+ nodes 1))
-                                                  (fx+ h1 2) cur) (fx+ h1 4) heap)
-                                             (fx+ h1 5) (d/attr-pack-span nx (fx+ nx 1)))
-                                   (fx+ cur 9) h1) (fx+ heap 3) h1)
+              (d/set-reg (put (put (put (put (put m1 h1 (fx+ (d/node-magic) 66)) (fx+ h1 1) (d/attr-pack-span nx (fx+ nx 1)))
+                                        (fx+ h1 2) cur) (fx+ h1 4) heap) (fx+ heap 3) h1)
                          tmp0 (fxor (fx+ nx 1) 67108864)))
             (d/set-reg m1 tmp0 (if is-cmt nx (fxor nx 33554432))))))))
 
@@ -1177,8 +1177,9 @@
                (nodes (fxand no 2097151)) (ok (fxshr no 21))
                (plen (u8-vec-u32-at pool 0))
                (strs (if (fx> plen 8) (pvec-push (strs0) (bytes-from-tvec pool 0 plen)) (strs0)))
-               ((m1 !i64-vec) (d/set-reg (d/set-reg (d/set-reg m heap heap) nodes nodes) quirks 0)))
-          (res/Ok (make-htmldoc s m1 strs (make-map) docid nil 0 ord ok)))
+               ((m1 !i64-vec) (d/set-reg (d/set-reg (d/set-reg m heap heap) nodes nodes) quirks 0))
+               (ord-ro ord))
+          (res/Ok (make-htmldoc s m1 strs (make-map) docid nil 0 ord-ro ok (d/fp-build-tidx ord-ro ok))))
         (fp-bail s m pool pos cc heap (fxand no 2097151) st))))
 
   ;; Cold rawtext/RCDATA leaf emitter (used only by fp-raw-emit & kind==4 `<title>` with entities!).
@@ -1190,15 +1191,14 @@
            (nh (fx+ h (fx+ 14 (fx+ (fxshl acnt 1) acnt)))) (y (if (fx> acnt 0) (fx+ h 14) -1))
            (has-txt (fx>= ab 0)) (ch (if has-txt nh -1))
            ((m1 !i64-vec)
-            (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put m
+            (put (put (put (put (put (put (put (put (put (put (put (put (put (put m
               h (fx+ (d/node-magic) 1)) (fx+ h 13) cls) (fx+ h 1) tid) (fx+ h 2) cur) (fx+ h 4) clast)
               (fx+ h 5) acnt) (fx+ h 6) nodes) (fx+ h 7) y) (fx+ h 8) ch) (fx+ h 9) ch) (fx+ h 10) anc)
-              (fx+ h 11) nch) (fx+ cur 9) h) (fx+ cur 12) nch) lnk h)))
+              (fx+ h 11) nch) (fx+ cur 12) nch) lnk h)))
       (if (not has-txt) m1
         (let ((a (fxand ab 33554431)) (b (fxand (fxshr ab 25) 33554431))
-              (src (if (fx>= ab 1125899906842624) 2 -1)))
-          (put (put (put (put (put m1 nh (fx+ (d/node-magic) 66)) (fx+ nh 6) (fx+ nodes 1))
-            (fx+ nh 1) src) (fx+ nh 2) h) (fx+ nh 5) (d/attr-pack-span a b))))))
+              (hdr (fx+ (d/node-magic) (if (fx>= ab 1125899906842624) 194 66))))
+          (put (put (put m1 nh hdr) (fx+ nh 1) (d/attr-pack-span a b)) (fx+ nh 2) h)))))
 
   ;; Non-recursive helper: writes decoded entity-attr pool range (3-word stride) and resumes fp-attrs-clean.
   (def- fp-resume-ent-attr ((ma !i64-vec) (s str) (blk0 i64) (acfg i64) (ep0 i64) (ep1 i64)) -> !i64-vec
@@ -1219,7 +1219,7 @@
               (d/fp-ret3 (fp-leaf-emit m1 cls anc hc ctan -1) rnx (fxor nh 33554432) st0)
               (let ((j0 (if (fx= cat 17) (let ((a (bytes-find-byte-in s nx0 te 38))) (if (fx< a 0) te a)) te)))
                 (if (fx>= j0 te)
-                  (d/fp-ret3 (fp-leaf-emit m1 cls anc hc ctan (fxor nx0 (fxshl te 25))) rnx (fxor (fx+ nh 7) 67108864) st0)
+                  (d/fp-ret3 (fp-leaf-emit m1 cls anc hc ctan (fxor nx0 (fxshl te 25))) rnx (fxor (fx+ nh 5) 67108864) st0)
                   (d/set-reg (d/fp-ret3 m1 -3 (fxor nx0 (fxshl te 25)) (fxor rnx (fxshl j0 25))) ra st0)))))))))
 
   ;; Single-site cold fallback for start-tag planning (non-acyclic keeps html-fp-start-plan OUT of fp-loop!).
@@ -1270,8 +1270,16 @@
             (fp-pk-tag (fx+ ,pos 8) 2 article))
            (t (fp-scan-tag ,s (fx+ ,pos 1) ,n))))))
 
-  ;; Unified ZERO-CALL inline-emit start-tag step: ONE shared PWF-fused 13-put element header, single-pass
-  ;; html-decode-until-lt (ZERO bytes-find-byte(..., 60)!), and ZERO re-scan on <p>...<em> & <span class="author">by <a!
+  ;; Cold helper for kind==4 rawtext/RCDATA/script elements with entity decoding (runs ~3 times/doc; keeps fp-loop L1i-small!).
+  (def- fp-do-raw-ent ((pool !u8-vec) (s str) (nl i64) (rj i64)) -> !u8-vec
+    (ent/html-decode-into-u8 pool s (fxand nl 33554431) (fxshr nl 25) (fxshr rj 25) nil))
+
+  ;; Cold helper growing m or ord when capacity is reached (0 calls on normal docs; keeps fp-loop L1i-small!).
+  (def- fp-grow-m ((m !i64-vec) (heap i64)) -> !i64-vec
+    (let ((nc (fx* (len m) 2)))
+      (if (fx> nc (heap-cap)) (d/set-reg m tmp0 -1) (d/set-reg (d/fp-resize-i64 m heap nc -1) tmp0 0))))
+
+  ;; Unified ZERO-CALL inline-emit start-tag step: compact L1i-fit (<20 KiB fp-loop) with single-site nonws? check.
   (defmacro fp-start-step! (s n m pool ord pos cc cur cur-anc heap no nodes ok st sp mode ct tid cat fb cpr pl)
     `(let* ((kind (fxshr ,pl 24)) (nm (fxand (fxshr ,pl 16) 255)) (nf (fxand ,pl 65535))
             (vb0 (if (fx>= ,cpr 0) (fxshr ,cpr 10) -1))
@@ -1281,12 +1289,11 @@
             ((ma !i64-vec)
              (if (fx> skip-k 0) ,m
                (let* ((blk0 (fx+ ,heap 14))
-                      (acfg acfg0)
                       ((m0 !i64-vec)
                        (if (fx>= vb0 0)
                          (put (put ,m (fx+ ,heap 16) (d/attr-pack-span (fx+ ,fb 8) vb0)) (fx+ ,heap 15) (d/attr-pack-span (fx+ ,fb 1) (fx+ ,fb 6)))
                          ,m)))
-                 (fp-attrs-clean m0 ,s (if (fx>= vb0 0) (fx+ vb0 1) ,fb) blk0 (if (fx>= vb0 0) cls0 0) acfg))))
+                 (fp-attrs-clean m0 ,s (if (fx>= vb0 0) (fx+ vb0 1) ,fb) blk0 (if (fx>= vb0 0) cls0 0) acfg0))))
             (sr0 (if (fx> skip-k 0) (if (fx= skip-k 1) (fx+ ,fb 1) (fxor (fx+ vb0 2) 33554432)) (d/reg ma tmp0)))
             (ent? (fx= sr0 -2))
             (ep0 (if ent? (u8-vec-u32-at ,pool 0) 0))
@@ -1296,16 +1303,14 @@
                  (ent/html-decode-into-u8 ,pool ,s (d/attr-va ma p) (d/attr-vb ma p) -1 t))
                ,pool))
             ((m1 !i64-vec)
-             (if ent?
-               (fp-resume-ent-attr ma ,s (fx+ ,heap 14) acfg0 ep0 (u8-vec-u32-at pool1 0))
-               ma))
+             (if ent? (fp-resume-ent-attr ma ,s (fx+ ,heap 14) acfg0 ep0 (u8-vec-u32-at pool1 0)) ma))
             (sr1 (if ent? (d/reg m1 tmp0) sr0)))
        (if (fx< sr1 0) (fp-bail ,s m1 pool1 ,pos ,cc ,heap ,nodes ,st)
          (let* ((nx0 (fxand sr1 33554431)) (acnt (fxshr sr1 25))
                 (cls (if (fx> skip-k 0) (if (fx= skip-k 1) 0 cls0) (d/reg m1 tmp2)))
                 (nh (fx+ ,heap (fx+ 14 (fx+ (fxshl acnt 1) acnt))))
                 (ncc (fxor ,cur (fxshl (fx+ ,heap 1) 25)))
-                ((ord1 !i64-vec) (d/fp-put-ord ,ord ,ok (fxor (fxshl ,heap 20) ,tid) cls ,cur-anc)))
+                ((ord1 !i64-vec) (put (put (put ,ord (fx+ ,ok 2) ,cur-anc) (fx+ ,ok 1) cls) ,ok (fxor (fxshl ,heap 20) ,tid))))
            (if (fx= kind 4)
              (let* ((hc (fxor ,heap (fxshl ,cur 25)))
                     (ctan (fxor (fxor (fxshr ,cc 25) (fxshl ,tid 24)) (fxor (fxshl acnt 36) (fxshl ,nodes 39))))
@@ -1320,23 +1325,22 @@
                   (let ((ht (d/reg mr tmp1)) (st0 (d/reg mr tmp2)))
                     (fp-loop ,s mr pool1 ord1 rnx ncc ,cur-anc (fxand ht 33554431) (fx+ ,no (fx+ 6291456 (fxshr ht 25))) st0)))
                  ((fx= rnx -3)
-                  (let* ((nl (d/reg mr tmp1)) (rj (d/reg mr tmp2)) (st0 (d/reg mr ra))
-                         (p0 (u8-vec-u32-at pool1 0))
-                         ((pool2 !u8-vec) (ent/html-decode-into-u8 pool1 ,s (fxand nl 33554431) (fxshr nl 25) (fxshr rj 25) nil))
+                  (let* ((p0 (u8-vec-u32-at pool1 0)) (nl (d/reg mr tmp1)) (rj (d/reg mr tmp2)) (st0 (d/reg mr ra))
+                         ((pool2 !u8-vec) (fp-do-raw-ent pool1 ,s nl rj))
                          (p1b (u8-vec-u32-at pool2 0)))
                     (if (fx>= p1b 33554432) (fp-bail ,s mr pool2 ,pos ,cc ,heap ,nodes ,st)
                       (fp-loop ,s (fp-leaf-emit mr cls ,cur-anc hc ctan (fxor (fxor p0 (fxshl p1b 25)) 1125899906842624))
-                               pool2 ord1 (fxand rj 33554431) ncc ,cur-anc (fx+ nh 7) (fx+ ,no 6291458) st0))))
+                               pool2 ord1 (fxand rj 33554431) ncc ,cur-anc (fx+ nh 5) (fx+ ,no 6291458) st0))))
                  (t (fp-bail ,s mr pool1 ,pos ,cc ,heap ,nodes ,st))))
              (let* ((clast (fx- (fxshr ,cc 25) 1))
                     (nch (fx+ (at m1 (fx+ ,cur 12)) 1))
                     (lnk (if (fx< clast 0) (fx+ ,cur 8) (fx+ clast 3)))
                     (y (if (fx> acnt 0) (fx+ ,heap 14) -1))
                     ((me !i64-vec)
-                     (put (put (put (put (put (put (put (put (put (put (put (put (put m1
-                       ,heap (fx+ (d/node-magic) 1)) (fx+ ,heap 13) cls) (fx+ ,heap 1) ,tid) (fx+ ,heap 2) ,cur)
+                     (put (put (put (put (put (put (put (put (put (put (put (put m1
+                       (fx+ ,heap 13) cls) ,heap (fx+ (d/node-magic) 1)) (fx+ ,heap 1) ,tid) (fx+ ,heap 2) ,cur)
                        (fx+ ,heap 4) clast) (fx+ ,heap 5) acnt) (fx+ ,heap 6) ,nodes) (fx+ ,heap 7) y)
-                       (fx+ ,heap 10) ,cur-anc) (fx+ ,heap 11) nch) (fx+ ,cur 9) ,heap) (fx+ ,cur 12) nch) lnk ,heap))
+                       (fx+ ,heap 10) ,cur-anc) (fx+ ,heap 11) nch) (fx+ ,cur 12) nch) lnk ,heap))
                     ((mc !i64-vec)
                      (if (fx= skip-k 2)
                        (put (put me (fx+ ,heap 16) (d/attr-pack-span (fx+ ,fb 8) vb0)) (fx+ ,heap 15) (d/attr-pack-span (fx+ ,fb 1) (fx+ ,fb 6)))
@@ -1349,7 +1353,7 @@
                               (fp-scan-text-leaf! ,s nx0 ,n)
                               -99999999)))
                     (if (or (fx= tr -99999999) (fx= tr nx0))
-                      (let ((clx (if (fx= tr nx0) (fp-match-close! ,s ,n nx0 ,tid) -1)))
+                      (let ((clx (if (fx= tr nx0) (fp-match-close-long ,s ,n nx0 ,tid) -1)))
                         (if (fx>= clx 0)
                           (fp-loop ,s mc pool1 ord1 clx ncc ,cur-anc nh (fx+ ,no 6291457)
                                    (fxand ,st (if (or (fx= ,cat 5) (fx= ,cat 13)) 4503599610593279 4503599627370495)))
@@ -1362,19 +1366,18 @@
                              (lt (if is-ent (u8-vec-u32-at pool2 4) tr))
                              (spn (if is-ent (d/attr-pack-span p0 (u8-vec-u32-at pool2 0)) (d/attr-pack-span nx0 tr)))
                              (clx (if (fx< lt ,n) (fp-match-close! ,s ,n lt ,tid) -1))
-                             ((mt0 !i64-vec)
-                              (put (put (put (put (put (put mc nh (fx+ (d/node-magic) 66)) (fx+ nh 6) (fx+ ,nodes 1))
-                                                   (fx+ nh 2) ,heap) (fx+ nh 5) spn) (fx+ ,heap 8) nh) (fx+ ,heap 9) nh))
-                             ((mt !i64-vec) (if is-ent (put mt0 (fx+ nh 1) 2) mt0)))
+                             (clr-fsok (and (fx= (fxand nf 1) 1) (or is-ent (not (tok/tok-ws-only? ,s nx0 lt)))))
+                             ((mt !i64-vec)
+                              (put (put (put (put mc (fx+ nh 2) ,heap) nh (fx+ (d/node-magic) (if is-ent 194 66)))
+                                             (fx+ nh 1) spn) (fx+ ,heap 8) nh)))
                         (if (fx>= clx 0)
                           (let* ((st0 (fxand ,st (if (or (fx= ,cat 5) (fx= ,cat 13)) 4503599610593279 4503599627370495)))
-                                 (st1 (if (and (fx= (fxand (fxshr st0 24) 1) 1) (or is-ent (not (tok/tok-ws-only? ,s nx0 lt))))
-                                        (fxand st0 (fxxor -1 (fxshl 1 24))) st0)))
-                            (fp-loop ,s mt pool2 ord1 clx ncc ,cur-anc (fx+ nh 7) (fx+ ,no 6291458) st1))
-                          (let ((nf1 (if (and (fx= (fxand nf 1) 1) (or is-ent (not (tok/tok-ws-only? ,s nx0 lt)))) (fxand nf -2) nf)))
+                                 (st1 (if clr-fsok (fxand st0 (fxxor -1 (fxshl 1 24))) st0)))
+                            (fp-loop ,s mt pool2 ord1 clx ncc ,cur-anc (fx+ nh 5) (fx+ ,no 6291458) st1))
+                          (let ((nf1 (if clr-fsok (fxand nf -2) nf)))
                             (fp-loop ,s (put (put mt (fx+ ,heap 12) 0) (fx+ 1088 ,sp) (fxor ,heap (fxshl ,tid 25)))
                                      pool2 ord1 lt (fxor ,heap (fxshl (fx+ nh 1) 25)) (fxor ,cur-anc (fxor cls (html-tag-bit ,tid)))
-                                     (fx+ nh 7) (fx+ ,no 6291458) (fxor (fp-pack-st (fx+ ,sp 1) nm nf1 ,tid) 4503599627370496))))))))
+                                     (fx+ nh 5) (fx+ ,no 6291458) (fxor (fp-pack-st (fx+ ,sp 1) nm nf1 ,tid) 4503599627370496))))))))
                  ((fx= kind 2)
                   (fp-loop ,s mc pool1 ord1 nx0 ncc ,cur-anc nh (fx+ ,no 6291457) (fp-pack-st ,sp nm nf ,ct)))
                  (t
@@ -1404,9 +1407,9 @@
                     (cond
                       ((fx>= heap 16777000) (fp-bail s m pool pos cc heap nodes st))
                       ((fx> (fx+ heap 50) (len m))
-                       (let ((nc (fx* (len m) 2)))
-                         (if (fx> nc (heap-cap)) (fp-bail s m pool pos cc heap nodes st)
-                           (fp-loop s (d/fp-resize-i64 m heap nc -1) pool ord pos cc cur-anc heap no st))))
+                       (let (((mg !i64-vec) (fp-grow-m m heap)))
+                         (if (fx< (d/reg mg tmp0) 0) (fp-bail s mg pool pos cc heap nodes st)
+                           (fp-loop s mg pool ord pos cc cur-anc heap no st))))
                       (t (let ((nolen (fx* (len ord) 2)))
                            (fp-loop s m pool (d/fp-resize-i64 ord ok nolen 0) pos cc cur-anc heap no st)))))
                    (t
@@ -1439,16 +1442,17 @@
                                    (pw (if (fx> sp1 0) (at m (fx+ 1087 sp1)) (d/reg m doc)))
                                    (par (fxand pw 33554431)) (pt (fxshr pw 25)) (panc (at m (fx+ cur 10)))
                                    (nst (fp-pack-st sp1 em (fxand ep 65535) pt))
-                                   ((m1 !i64-vec) (if (fx= ccat 12) (d/set-reg m form -1) m)))
+                                   ((m1 !i64-vec)
+                                    (cond ((fx= ccat 12) (d/set-reg m form -1))
+                                          ((fx= ccat 21) (let ((cl (fx- (fxshr cc 25) 1))) (if (fx>= cl 0) (put m (fx+ cur 9) cl) m)))
+                                          (t m))))
                               (if (and (or (fx= em 6) (fx= em 14)) (fx<= (fx+ nx 2) n)
                                        (let ((w2 (bytes-u16-at s nx))) (or (fx= w2 15370) (fx= w2 15392)))
                                        (fx<= (fx+ heap 14) (len m1)) (fx< (fx+ (fxand no 2097151) 1) (d/reg m1 lim-nodes)) (fx< heap 16777000))
-                                (fp-loop s (put (put (put (put (put (put (put m1 heap (fx+ (d/node-magic) 66))
-                                                                         (fx+ heap 6) (fxand no 2097151))
-                                                                    (fx+ heap 2) par) (fx+ heap 4) cur)
-                                                               (fx+ heap 5) (d/attr-pack-span nx (fx+ nx 1)))
-                                                     (fx+ par 9) heap) (fx+ cur 3) heap)
-                                         pool ord (fx+ nx 1) (fxor par (fxshl (fx+ heap 1) 25)) panc (fx+ heap 7)
+                                (fp-loop s (put (put (put (put (put m1 (fx+ heap 4) cur) heap (fx+ (d/node-magic) 66))
+                                                               (fx+ heap 1) (d/attr-pack-span nx (fx+ nx 1)))
+                                                          (fx+ heap 2) par) (fx+ cur 3) heap)
+                                         pool ord (fx+ nx 1) (fxor par (fxshl (fx+ heap 1) 25)) panc (fx+ heap 5)
                                          (fx+ no 1) (fxor nst 4503599627370496))
                                 (fp-loop s m1 pool ord nx (fxor par (fxshl (fx+ cur 1) 25)) panc heap no nst))))))))
                    ((and (fx= mode 6) (fx= sp 2) (fx= ct (tg/tag body)) (fx<= (fx+ pos 7) n)
@@ -1465,7 +1469,7 @@
                  (cond
                    ((fx< rv 0) (fp-bail s m1 pool pos cc heap nodes st))
                    ((fx>= rv 67108864)
-                    (fp-loop s m1 pool ord (fxand rv 33554431) (fxor cur (fxshl (fx+ heap 15) 25)) cur-anc (fx+ heap 21) (fx+ no 2)
+                    (fp-loop s m1 pool ord (fxand rv 33554431) (fxor cur (fxshl (fx+ heap 15) 25)) cur-anc (fx+ heap 19) (fx+ no 2)
                              (fxor st 4503599627370496)))
                    (t (fp-loop s m1 pool ord (fxand rv 33554431) (fxor cur (fxshl (fx+ heap 1) 25)) cur-anc (fx+ heap 14) (fx+ no 1)
                                (if (fx< rv 33554432) (fxand st 4503599627370495) (fxor (fxand st 4503599610658815) (fxshl 1 16))))))))
@@ -1489,19 +1493,17 @@
                                        (fxand st (fxxor -1 (fxshl 1 24))) st) 4503599627370496))
                           (clast (fx- (fxshr cc 25) 1))
                           (lnk (if (fx< clast 0) (fx+ cur 8) (fx+ clast 3)))
-                          ((mt0 !i64-vec)
-                           (put (put (put (put (put (put (put m heap (fx+ (d/node-magic) 66)) (fx+ heap 6) nodes)
-                                                    (fx+ heap 2) cur) (fx+ heap 4) clast) (fx+ heap 5) spn)
-                                          (fx+ cur 9) heap) lnk heap))
-                          ((mt !i64-vec) (if is-ent (put mt0 (fx+ heap 1) 2) mt0)))
-                     (fp-loop s mt pool1 ord lt (fxor cur (fxshl (fx+ heap 1) 25)) cur-anc (fx+ heap 7) (fx+ no 1) st1))))
+                          ((mt !i64-vec)
+                           (put (put (put (put (put m (fx+ heap 4) clast) heap (fx+ (d/node-magic) (if is-ent 194 66)))
+                                               (fx+ heap 1) spn) (fx+ heap 2) cur) lnk heap)))
+                     (fp-loop s mt pool1 ord lt (fxor cur (fxshl (fx+ heap 1) 25)) cur-anc (fx+ heap 5) (fx+ no 1) st1))))
                 ((fx< tr 0) (fp-bail s m pool pos cc heap nodes st))
                 (t
                  (let* (((mn !i64-vec) (d/fp-nonbody-text m s pos tr (fxor heap (fxshl cur 25)) (fx- (fxshr cc 25) 1) nodes st (fx- lnc 2)))
                         (rc (d/reg mn tmp0)))
                    (cond
                      ((fx= rc 0) (fp-loop s mn pool ord tr cc cur-anc heap no st))
-                     ((fx= rc 1) (fp-loop s mn pool ord tr (fxor cur (fxshl (fx+ heap 1) 25)) cur-anc (fx+ heap 7) (fx+ no 1) (fxor st 4503599627370496)))
+                     ((fx= rc 1) (fp-loop s mn pool ord tr (fxor cur (fxshl (fx+ heap 1) 25)) cur-anc (fx+ heap 5) (fx+ no 1) (fxor st 4503599627370496)))
                      (t (fp-bail s mn pool pos cc heap nodes st))))))))))))
 
   ;; Expands to a string literal of 1,024 U+FFFD replacement characters.
@@ -1516,12 +1518,18 @@
   (def- strs0 () -> (pvec str)
     (pvec-push (pvec-push (pvec-empty) (cat (bytes-byte 239) (cat (bytes-byte 191) (bytes-byte 189)))) (make-fffd-chunk)))
 
-  ;; Compact fast-path launcher: enters 10-arg ZERO-CALL inline-emit fp-loop with zero-copy `ord` and !u8-vec pool.
-  (def- html-parse-opts-fast ((s str) (n i64) (m2 !i64-vec) (docid i64)) -> (res/Result HtmlDoc str)
-    (let* ((heap0 (d/reg m2 heap))
-           (oest (let ((e (fx* (fx+ (fx/ (len m2) 28) 64) 3))) (if (fx< e 768) 768 e)))
-           (pest (let ((p (fx+ (fx/ n 5) 4096))) (if (fx> p 2097152) 2097152 p))))
-      (fp-loop s m2 (u8-vec-set-u32 (u8-vec-make pest 0) 0 8) (i64-vec-make oest 0) 0 docid 0 heap0 1 (fxshl 1 24))))
+  ;; Compact fast-path launcher: allocates small pool/ord BEFORE arena m so m stays young in the nursery.
+  (def- html-parse-opts-fast ((s str) (n i64) (ld i64) (ln i64) (la i64)) -> (res/Result HtmlDoc str)
+    (let* ((est (tok/tok-arena-estimate s ln 13))
+           (oest (let ((e (fx* (fx+ (fx/ est 24) 64) 3))) (if (fx< e 768) 768 e)))
+           (pest (let ((p (fx+ (fx/ n 5) 4096))) (if (fx> p 2097152) 2097152 p)))
+           ((pool !u8-vec) (u8-vec-set-u32 (u8-vec-make pest 0) 0 8))
+           ((ord !i64-vec) (i64-vec-make oest 0))
+           ((m !i64-vec) (d/mem-new est ld ln la (heap-cap)))
+           ((m1 !i64-vec) (d/node-new m 0 0 0)) (docid (d/reg m1 tmp0))
+           ((m2 !i64-vec) (d/set-reg m1 doc docid))
+           (heap0 (d/reg m2 heap)))
+      (fp-loop s m2 pool ord 0 docid 0 heap0 1 (fxshl 1 24))))
 
   ;; Parses a complete document under limits (single-pass fast path with seamless WHATWG fallback).
   (def html-parse-opts ((src str) (lim HtmlLimits)) -> (res/Result HtmlDoc str)
@@ -1529,14 +1537,14 @@
       (let* ((s (tok/tok-normalize src)) (n (len s))
              (ld (htmllimits-depth lim)) (ln (htmllimits-nodes lim)) (la (htmllimits-attrs lim))
              (fast? (and (fx>= n 15) (fx< n 33554000) (fx= (byte s 0) 60) (fx= (byte s 1) 33)
-                         (fx>= ln 8) (fx>= ld 4) (fx< (bytes-find-byte s 0 0) 0)))
-             ((m !i64-vec) (d/mem-new (tok/tok-arena-estimate s ln (if fast? 15 24)) ld ln la (heap-cap)))
-             ((m1 !i64-vec) (d/node-new m 0 0 0)) (docid (d/reg m1 tmp0))
-             ((m2 !i64-vec) (d/set-reg m1 doc docid)))
-        (if fast? (html-parse-opts-fast s n m2 docid)
-          (match (step s n m2 (strs0) (make-map) 0 nil)
-            ((res/Err e) (res/Err e))
-            ((res/Ok out) (match out ((OutDoc d) (res/Ok d)) ((OutRaw _) (res/Err "html5: internal parse error")))))))))
+                         (fx>= ln 8) (fx>= ld 4) (fx< (bytes-find-byte s 0 0) 0))))
+        (if fast? (html-parse-opts-fast s n ld ln la)
+          (let* (((m !i64-vec) (d/mem-new (tok/tok-arena-estimate s ln 24) ld ln la (heap-cap)))
+                 ((m1 !i64-vec) (d/node-new m 0 0 0)) (docid (d/reg m1 tmp0))
+                 ((m2 !i64-vec) (d/set-reg m1 doc docid)))
+            (match (step s n m2 (strs0) (make-map) 0 nil)
+              ((res/Err e) (res/Err e))
+              ((res/Ok out) (match out ((OutDoc d) (res/Ok d)) ((OutRaw _) (res/Err "html5: internal parse error"))))))))))
 
   ;; Parses a complete document under the default limits.
   (def (html-parse a) ((src a)) -> (res/Result HtmlDoc str)
@@ -1544,26 +1552,17 @@
 
   ;; Tokenizer state for a fragment context tag (13.4 step 4), with scripting disabled.
   (def- context-tstate ((t0 i64)) -> i64
-    (tg/tag-case t0
-      ((title textarea) 1)
-      ((style xmp iframe noembed noframes) 2)
-      ((script) 3)
-      ((plaintext) 4)
-      (else 0)))
+    (tg/tag-case t0 ((title textarea) 1) ((style xmp iframe noembed noframes) 2) ((script) 3) ((plaintext) 4) (else 0)))
 
   ;; Shared fragment parser driver returning ParseOut (OutDoc or OutRaw).
   (def- parse-fragment-impl ((src str) (ctx str) (lim HtmlLimits) (raw? bool)) -> (res/Result ParseOut str)
     (if (fx> (len src) (htmllimits-bytes lim)) (res/Err "html5: input exceeds max-bytes")
-      (let* ((s (tok/tok-normalize src)) (n (len s))
-             (lc (bytes-ascii-downcase ctx))
-             (t0 (tg/html-tag-id-i64 lc 0 (len lc)))
-             (cns (cond ((fx= t0 (tg/tag svg)) 1) ((fx= t0 (tg/tag math)) 2) (t 0)))
+      (let* ((s (tok/tok-normalize src)) (n (len s)) (lc (bytes-ascii-downcase ctx))
+             (t0 (tg/html-tag-id-i64 lc 0 (len lc))) (cns (cond ((fx= t0 (tg/tag svg)) 1) ((fx= t0 (tg/tag math)) 2) (t 0)))
              ((m !i64-vec) (d/mem-new (tok/tok-arena-estimate s (htmllimits-nodes lim) 28) (htmllimits-depth lim) (htmllimits-nodes lim) (htmllimits-attrs lim) (heap-cap)))
              ((m1 !i64-vec) (d/node-new m 0 0 0)) (docid (d/reg m1 tmp0))
              ((m2 !i64-vec) (d/create-element (d/set-reg m1 doc docid) "" (pvec-empty) (if (fx> t0 0) t0 (tg/tag body)) cns nil))
-             (ce (d/reg m2 tmp0))
-             ((m3 !i64-vec) (d/create-element m2 "" (pvec-empty) (tg/tag html) 0 nil))
-             (root (d/reg m3 tmp0))
+             (ce (d/reg m2 tmp0)) ((m3 !i64-vec) (d/create-element m2 "" (pvec-empty) (tg/tag html) 0 nil)) (root (d/reg m3 tmp0))
              ((m4 !i64-vec) (d/push-open (d/append-child m3 docid root) root))
              ((m5 !i64-vec) (d/set-reg (d/set-reg (d/set-reg (d/set-reg m4 frag 1) ctx ce) root root) last 0))
              ((m6 !i64-vec) (d/set-reg m5 tstate (if (fx= cns 0) (context-tstate t0) 0)))
@@ -1610,6 +1609,8 @@
 
   ;; Returns the valid word count (3 * element count) of html-doc-order-raw.
   (def html-doc-order-len ((doc HtmlDoc)) -> i64 (htmldoc-order-len doc))
+  ;; Returns the compact reverse per-tag index (0..159 heads, 160..319 counts, 320+ei prev).
+  (def html-doc-tidx ((doc HtmlDoc)) -> i32-vec (htmldoc-tidx doc))
 
   ;; Returns the id a tag name has in doc (known or interned), or -1 when no element of doc can have it.
   (def html-tag-id-of ((doc HtmlDoc) (name str)) -> i64
@@ -1751,7 +1752,7 @@
         (let* ((m (htmldoc-mem doc)) (k (d/nd-kind m n)) (s (htmldoc-src doc)) (st (htmldoc-strs doc)))
           (cond ((fx= k 2)
                  (if (fx= (fxand (at m n) 64) 64)
-                   (d/ref-str s st (d/nd-tag m n) (d/text1-a m n) (d/text1-b m n))
+                   (d/ref-str s st (d/text1-src m n) (d/text1-a m n) (d/text1-b m n))
                    (strbuf-to-str (push-pieces m s st (d/nd-get m n x) (strbuf-new (fx+ (d/nd-get m n z) 1))))))
                 ((fx= k 3) (d/ref-str s st (d/nd-get m n x) (d/nd-get m n y) (d/nd-get m n z)))
                 (t ""))))))
@@ -1764,7 +1765,7 @@
              ((sb1 !strbuf)
               (if (fx= k 2)
                 (if (fx= (fxand (at m cur) 64) 64)
-                  (let ((src (d/nd-tag m cur)) (a (d/text1-a m cur)) (b (d/text1-b m cur)))
+                  (let ((src (d/text1-src m cur)) (a (d/text1-a m cur)) (b (d/text1-b m cur)))
                     (if (fx< src 0) (strbuf-push-slice! sb s a b) (strbuf-push-slice! sb (pvec-ref st src) a b)))
                   (push-pieces m s st (d/nd-get m cur x) sb))
                 sb)))
@@ -1927,8 +1928,8 @@
           ((fx= k 2)
            (let ((raw? (raw-parent? m (d/nd-get m n parent))))
              (if (fx= (fxand (at m n) 64) 64)
-               (if raw? (push-ref sb s st (d/nd-tag m n) (d/text1-a m n) (d/text1-b m n) cap)
-                 (push-ref-esc sb s st (d/nd-tag m n) (d/text1-a m n) (d/text1-b m n) 1 cap))
+               (if raw? (push-ref sb s st (d/text1-src m n) (d/text1-a m n) (d/text1-b m n) cap)
+                 (push-ref-esc sb s st (d/text1-src m n) (d/text1-a m n) (d/text1-b m n) 1 cap))
                (push-text sb m s st (d/nd-get m n x) raw? cap))))
           ((fx= k 3) (push-str-cap (push-ref (push-str-cap sb "<!--" cap) s st (d/nd-get m n x) (d/nd-get m n y) (d/nd-get m n z) cap) "-->" cap))
           ((fx= k 4) (push-byte-cap (push-ref (push-str-cap sb "<!DOCTYPE " cap) s st (d/nd-get m n x) (d/nd-get m n y) (d/nd-get m n z) cap) 62 cap))
@@ -1959,24 +1960,16 @@
 
   ;; Serializes the children of node (or the node itself when outer? holds) under an output byte cap.
   (def- serialize-node ((doc HtmlDoc) (node i64) (outer? bool) (cap i64)) -> (res/Result str str)
-    (if (not (html-node? doc node))
-      (res/Err "html5: invalid node handle")
+    (if (not (html-node? doc node)) (res/Err "html5: invalid node handle")
       (let* ((m (htmldoc-mem doc))
-             (init-cap
-               (if (fx= node (htmldoc-root doc))
-                 (let ((est (fx+ (len (htmldoc-src doc)) 256)))
-                   (cond
-                     ((fx< est cap) (if (fx< est 1024) 1024 est))
-                     ((fx< cap 67108848) (fx+ cap 16))
-                     (t 67108864)))
-                 1024))
+             (init-cap (if (fx= node (htmldoc-root doc))
+                         (let ((est (fx+ (len (htmldoc-src doc)) 256)))
+                           (cond ((fx< est cap) (if (fx< est 1024) 1024 est)) ((fx< cap 67108848) (fx+ cap 16)) (t 67108864)))
+                         1024))
              ((sb !strbuf) (strbuf-new init-cap))
-             ((sb2 !strbuf)
-               (cond
-                 (outer? (ser-outer sb doc m node cap))
-                 ((fx<= (d/nd-kind m node) 1)
-                  (ser-walk sb doc m node (d/nd-get m node first) cap nil))
-                 (t sb))))
+             ((sb2 !strbuf) (cond (outer? (ser-outer sb doc m node cap))
+                                  ((fx<= (d/nd-kind m node) 1) (ser-walk sb doc m node (d/nd-get m node first) cap nil))
+                                  (t sb))))
         (if (fx> (strbuf-len sb2) cap) (res/Err "html5: output exceeds max-output bytes") (res/Ok (strbuf-to-str sb2))))))
 
   ;; Serializes node itself and its subtree.
