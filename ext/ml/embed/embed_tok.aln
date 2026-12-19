@@ -8,6 +8,7 @@
 
 (module embed_tok
   (export QwenTok make-qwentok qwentok-model qwentok-eos-id
+          decode-cp-at
           qwen-tok-load qwen-tok-encode qwen-tok-encode-batch
           qwen-tok-encode-with-eos qwen-tok-encode-batch-packed qwen-tok-encode-vec-serial)
   (import result :as res)
@@ -43,15 +44,28 @@
       ((fx< b 240) 3)
       (t 4)))
 
-  (def- decode-cp-at ((s str) (i i64) (n i64)) -> i64
+  ;; Decode one valid 1..3-byte RFC 3629 UTF-8 code point at byte index `i`
+  ;; (rejects overlong 2/3-byte sequences and UTF-16 surrogates; 4-byte sequences return 0).
+  (def decode-cp-at ((s str) (i i64) (n i64)) -> i64
     (let ((b0 (byte s i)))
       (cond
         ((fx< b0 128) b0)
-        ((and (fx< b0 224) (fx< (fx+ i 1) n))
-         (fxor (fxshl (fxand b0 31) 6) (fxand (byte s (fx+ i 1)) 63)))
-        ((and (fx< b0 240) (fx< (fx+ i 2) n))
-         (fxor (fxshl (fxand b0 15) 12)
-               (fxor (fxshl (fxand (byte s (fx+ i 1)) 63) 6) (fxand (byte s (fx+ i 2)) 63))))
+        ((and (fx>= b0 194) (fx< b0 224) (fx< (fx+ i 1) n))
+         (let ((b1 (byte s (fx+ i 1))))
+           (if (fx= (fxand b1 192) 128)
+             (fxor (fxshl (fxand b0 31) 6) (fxand b1 63))
+             0)))
+        ((and (fx>= b0 224) (fx< b0 240) (fx< (fx+ i 2) n))
+         (let* ((b1 (byte s (fx+ i 1)))
+                (b2 (byte s (fx+ i 2)))
+                (b1-ok (cond
+                         ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191)))
+                         ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159)))
+                         (t (fx= (fxand b1 192) 128)))))
+           (if (and b1-ok (fx= (fxand b2 192) 128))
+             (fxor (fxshl (fxand b0 15) 12)
+                   (fxor (fxshl (fxand b1 63) 6) (fxand b2 63)))
+             0)))
         (t 0))))
 
   (def- scan-ascii-letters ((s str) (n i64) (i i64)) -> i64
@@ -104,12 +118,14 @@
 
   ;; Truncate packed LE u32 bytes to (max-len - 1) tokens and append eos-id as 4 LE bytes!
   (def- append-eos-packed ((raw str) (eos-id i64) (max-len i64)) -> str
-    (let* ((cnt0 (fxshr (len raw) 2))
-           (lim (fx- max-len 1))
-           (cnt (if (fx> cnt0 lim) lim cnt0))
-           (keep (if (fx< cnt cnt0) (sub raw 0 (fxshl cnt 2)) raw)))
-      (strbuf-to-str
-        (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ (len keep) 4)) keep) eos-id))))
+    (if (fx<= max-len 0)
+      ""
+      (let* ((cnt0 (fxshr (len raw) 2))
+             (lim (fx- max-len 1))
+             (cnt (if (fx> cnt0 lim) lim cnt0))
+             (keep (if (fx< cnt cnt0) (sub raw 0 (fxshl cnt 2)) raw)))
+        (strbuf-to-str
+          (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ (len keep) 4)) keep) eos-id)))))
 
   ;; Encode a slice [start, end) of texts sharing ONE piece memo across the whole chunk!
   (def- encode-chunk-packed ((m bpe/BpeModel) (eos-id i64) (max-len i64)

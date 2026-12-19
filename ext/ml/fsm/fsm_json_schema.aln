@@ -32,41 +32,132 @@
           (skip-ws s (fx+ i 1) n)
           i))))
 
-  (def- parse-jstr-loop ((s str) (i i64) (n i64) (acc str)) -> JRes
+  ;; Parse one ASCII hex digit into 0..15, or -1 if invalid.
+  (def- hex-digit ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 65) (fx<= c 70)) (fx+ (fx- c 65) 10))
+      ((and (fx>= c 97) (fx<= c 102)) (fx+ (fx- c 97) 10))
+      (t -1)))
+
+  ;; Parse 4 ASCII hex digits starting at `i` into a 16-bit code unit, or -1 if invalid.
+  (def- parse-hex4 ((s str) (i i64) (n i64)) -> i64
+    (if (fx> (fx+ i 4) n)
+      -1
+      (let* ((d0 (hex-digit (byte s i)))
+             (d1 (hex-digit (byte s (fx+ i 1))))
+             (d2 (hex-digit (byte s (fx+ i 2))))
+             (d3 (hex-digit (byte s (fx+ i 3)))))
+        (if (or (fx< d0 0) (fx< d1 0) (fx< d2 0) (fx< d3 0))
+          -1
+          (fxor (fxshl d0 12) (fxor (fxshl d1 8) (fxor (fxshl d2 4) d3)))))))
+
+  ;; Append RFC 3629 UTF-8 bytes for any valid Unicode scalar `cp` (0..0x10FFFF) to `sb`.
+  (def- push-utf8-scalar! ((sb !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((fx< cp 128) (strbuf-push-byte! sb cp))
+      ((fx< cp 2048)
+       (strbuf-push-byte! (strbuf-push-byte! sb (fxor 192 (fxshr cp 6)))
+                          (fxor 128 (fxand cp 63))))
+      ((fx< cp 65536)
+       (strbuf-push-byte!
+         (strbuf-push-byte! (strbuf-push-byte! sb (fxor 224 (fxshr cp 12)))
+                            (fxor 128 (fxand (fxshr cp 6) 63)))
+         (fxor 128 (fxand cp 63))))
+      (t
+       (strbuf-push-byte!
+         (strbuf-push-byte!
+           (strbuf-push-byte! (strbuf-push-byte! sb (fxor 240 (fxshr cp 18)))
+                              (fxor 128 (fxand (fxshr cp 12) 63)))
+           (fxor 128 (fxand (fxshr cp 6) 63)))
+         (fxor 128 (fxand cp 63))))))
+
+  ;; Validate one RFC 3629 multi-byte UTF-8 sequence starting at `i` (lead >= 128); returns byte length (2..4) or -1.
+  (def- valid-utf8-len ((s str) (i i64) (n i64)) -> i64
+    (let ((b0 (byte s i)))
+      (cond
+        ((and (fx>= b0 194) (fx<= b0 223))
+         (if (fx>= (fx+ i 1) n) -1
+           (let ((b1 (byte s (fx+ i 1))))
+             (if (and (fx>= b1 128) (fx<= b1 191)) 2 -1))))
+        ((and (fx>= b0 224) (fx<= b0 239))
+         (if (fx>= (fx+ i 2) n) -1
+           (let* ((b1 (byte s (fx+ i 1)))
+                  (b2 (byte s (fx+ i 2)))
+                  (b1-ok (cond
+                           ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191)))
+                           ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159)))
+                           (t (and (fx>= b1 128) (fx<= b1 191))))))
+             (if (and b1-ok (fx>= b2 128) (fx<= b2 191)) 3 -1))))
+        ((and (fx>= b0 240) (fx<= b0 244))
+         (if (fx>= (fx+ i 3) n) -1
+           (let* ((b1 (byte s (fx+ i 1)))
+                  (b2 (byte s (fx+ i 2)))
+                  (b3 (byte s (fx+ i 3)))
+                  (b1-ok (cond
+                           ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191)))
+                           ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
+                           (t (and (fx>= b1 128) (fx<= b1 191))))))
+             (if (and b1-ok (fx>= b2 128) (fx<= b2 191) (fx>= b3 128) (fx<= b3 191)) 4 -1))))
+        (t -1))))
+
+  ;; Parse RFC 8259 JSON string body (strict escapes, UTF-16 surrogate pairs, and raw UTF-8 validation).
+  (def- parse-jstr-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> JRes
     (if (fx>= i n)
       (make-jres (JErr) i)
       (let ((c (byte s i)))
         (cond
-          ((fx= c 34) (make-jres (JStr acc) (fx+ i 1)))
+          ((fx= c 34) (make-jres (JStr (strbuf-to-str sb)) (fx+ i 1)))
           ((fx< c 32) (make-jres (JErr) i))
           ((fx= c 92)
            (if (fx>= (fx+ i 1) n)
              (make-jres (JErr) i)
              (let ((e (byte s (fx+ i 1))))
                (cond
-                 ((fx= e 34) (parse-jstr-loop s (fx+ i 2) n (cat acc "\"")))
-                 ((fx= e 92) (parse-jstr-loop s (fx+ i 2) n (cat acc "\\")))
-                 ((fx= e 47) (parse-jstr-loop s (fx+ i 2) n (cat acc "/")))
-                 ((fx= e 110) (parse-jstr-loop s (fx+ i 2) n (cat acc "\n")))
-                 ((fx= e 114) (parse-jstr-loop s (fx+ i 2) n (cat acc "\r")))
-                 ((fx= e 116) (parse-jstr-loop s (fx+ i 2) n (cat acc "\t")))
-                 ((fx= e 98)  (parse-jstr-loop s (fx+ i 2) n (cat acc "\b")))
-                 ((fx= e 102) (parse-jstr-loop s (fx+ i 2) n (cat acc "\f")))
+                 ((fx= e 34) (parse-jstr-loop s (fx+ i 2) n (strbuf-push-byte! sb 34)))
+                 ((fx= e 92) (parse-jstr-loop s (fx+ i 2) n (strbuf-push-byte! sb 92)))
+                 ((fx= e 47) (parse-jstr-loop s (fx+ i 2) n (strbuf-push-byte! sb 47)))
+                 ((fx= e 110) (parse-jstr-loop s (fx+ i 2) n (strbuf-push-byte! sb 10)))
+                 ((fx= e 114) (parse-jstr-loop s (fx+ i 2) n (strbuf-push-byte! sb 13)))
+                 ((fx= e 116) (parse-jstr-loop s (fx+ i 2) n (strbuf-push-byte! sb 9)))
+                 ((fx= e 98)  (parse-jstr-loop s (fx+ i 2) n (strbuf-push-byte! sb 8)))
+                 ((fx= e 102) (parse-jstr-loop s (fx+ i 2) n (strbuf-push-byte! sb 12)))
                  ((fx= e 117)
-                  (if (fx> (fx+ i 6) n)
-                    (make-jres (JErr) i)
-                    (parse-jstr-loop s (fx+ i 6) n (cat acc (sub s i (fx+ i 6))))))
+                  (let ((cp (parse-hex4 s (fx+ i 2) n)))
+                    (cond
+                      ((fx< cp 0) (make-jres (JErr) i))
+                      ((and (fx>= cp 55296) (fx<= cp 56319))
+                       ;; Valid UTF-16 high surrogate: must be immediately followed by \uDC00..\uDFFF.
+                       (if (or (fx> (fx+ i 12) n)
+                               (not (fx= (byte s (fx+ i 6)) 92))
+                               (not (fx= (byte s (fx+ i 7)) 117)))
+                         (make-jres (JErr) i)
+                         (let ((lo (parse-hex4 s (fx+ i 8) n)))
+                           (if (or (fx< lo 56320) (fx> lo 57343))
+                             (make-jres (JErr) i)
+                             (let ((sc (fx+ 65536 (fxor (fxshl (fx- cp 55296) 10) (fx- lo 56320)))))
+                               (parse-jstr-loop s (fx+ i 12) n (push-utf8-scalar! sb sc)))))))
+                      ((and (fx>= cp 56320) (fx<= cp 57343))
+                       (make-jres (JErr) i))
+                      (t
+                       (parse-jstr-loop s (fx+ i 6) n (push-utf8-scalar! sb cp))))))
                  (t (make-jres (JErr) i))))))
+          ((fx>= c 128)
+           (let ((ulen (valid-utf8-len s i n)))
+             (if (fx< ulen 0)
+               (make-jres (JErr) i)
+               (parse-jstr-loop s (fx+ i ulen) n (strbuf-push-str! sb (sub s i (fx+ i ulen)))))))
           (t
-           ;; Scan maximal safe ASCII/UTF-8 run for O(n) speed
+           ;; Scan maximal safe ASCII run for O(n) speed
            (let ((end (scan-plain-str s (fx+ i 1) n)))
-             (parse-jstr-loop s end n (cat acc (sub s i end)))))))))
+             (parse-jstr-loop s end n (strbuf-push-str! sb (sub s i end)))))))))
 
+  ;; Scan maximal unescaped printable ASCII run inside a JSON string.
   (def- scan-plain-str ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       i
       (let ((c (byte s i)))
-        (if (or (fx= c 34) (fx= c 92) (fx< c 32))
+        (if (or (fx= c 34) (fx= c 92) (fx< c 32) (fx>= c 128))
           i
           (scan-plain-str s (fx+ i 1) n)))))
 
@@ -78,6 +169,43 @@
                 (fx= c 45) (fx= c 43) (fx= c 46) (fx= c 101) (fx= c 69))
           (parse-jnum-end s (fx+ i 1) n)
           i))))
+
+  ;; Scan consecutive ASCII digits starting at `i` up to `end`.
+  (def- scan-digits ((s str) (i i64) (end i64)) -> i64
+    (if (fx>= i end)
+      i
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (scan-digits s (fx+ i 1) end)
+          i))))
+
+  ;; Strict RFC 8259 JSON number grammar check: -? (0 | [1-9][0-9]*) (\.[0-9]+)? ([eE][+-]?[0-9]+)?
+  (def- valid-json-num? ((s str) (i i64) (end i64)) -> bool
+    (let* ((p0 (if (and (fx< i end) (fx= (byte s i) 45)) (fx+ i 1) i)))
+      (if (fx>= p0 end)
+        nil
+        (let* ((c0 (byte s p0))
+               (p1 (cond
+                     ((fx= c0 48) (fx+ p0 1))
+                     ((and (fx>= c0 49) (fx<= c0 57)) (scan-digits s (fx+ p0 1) end))
+                     (t -1))))
+          (if (fx< p1 0)
+            nil
+            (let* ((p2 (if (and (fx< p1 end) (fx= (byte s p1) 46))
+                         (let ((q (scan-digits s (fx+ p1 1) end)))
+                           (if (fx= q (fx+ p1 1)) -1 q))
+                         p1)))
+              (if (fx< p2 0)
+                nil
+                (let* ((p3 (if (and (fx< p2 end) (or (fx= (byte s p2) 101) (fx= (byte s p2) 69)))
+                             (let* ((e0 (fx+ p2 1))
+                                    (e1 (if (and (fx< e0 end)
+                                                 (or (fx= (byte s e0) 43) (fx= (byte s e0) 45)))
+                                          (fx+ e0 1) e0))
+                                    (e2 (scan-digits s e1 end)))
+                               (if (fx= e2 e1) -1 e2))
+                             p2)))
+                  (fx= p3 end)))))))))
 
   (def- is-int-digits? ((s str) (i i64) (end i64)) -> bool
     (if (fx>= i end)
@@ -94,11 +222,11 @@
 
   (def- parse-jnum ((s str) (i i64) (n i64)) -> JRes
     (let* ((end (parse-jnum-end s i n))
-           (raw (sub s i end))
            (rlen (fx- end i)))
-      (if (fx<= rlen 0)
+      (if (or (fx<= rlen 0) (not (valid-json-num? s i end)))
         (make-jres (JErr) i)
-        (let* ((neg (fx= (byte s i) 45))
+        (let* ((raw (sub s i end))
+               (neg (fx= (byte s i) 45))
                (dstart (if neg (fx+ i 1) i))
                (dlen (fx- end dstart)))
           (if (and (fx> dlen 0) (fx<= dlen 16) (is-int-digits? s dstart end))
@@ -125,7 +253,9 @@
                     ((fx= (byte s k) 93) (make-jres (JArr (apply vec (reverse acc1))) (fx+ k 1)))
                     (t (make-jres (JErr) k)))))))))))
 
-  (def- parse-jobj-loop ((s str) (i i64) (n i64) (ks (list str)) (vs (list JVal)) (depth i64)) -> JRes
+  ;; Parse JSON object key-value entries, rejecting any duplicate key fail-closed.
+  (def- parse-jobj-loop ((s str) (i i64) (n i64) (ks (list str)) (vs (list JVal))
+                         (seen (map str i64)) (depth i64)) -> JRes
     (let ((j (skip-ws s i n)))
       (cond
         ((fx>= j n) (make-jres (JErr) j))
@@ -133,12 +263,12 @@
          (make-jres (JObj (apply vec (reverse ks)) (apply vec (reverse vs))) (fx+ j 1)))
         ((not (fx= (byte s j) 34)) (make-jres (JErr) j))
         (t
-         (let* ((kr (parse-jstr-loop s (fx+ j 1) n ""))
+         (let* ((kr (parse-jstr-loop s (fx+ j 1) n (strbuf-new 32)))
                 (kv (jres-val kr))
                 (k1 (skip-ws s (jres-pos kr) n)))
            (match kv
              ((JStr key)
-              (if (or (fx>= k1 n) (not (fx= (byte s k1) 58)))
+              (if (or (map-has seen key) (fx>= k1 n) (not (fx= (byte s k1) 58)))
                 (make-jres (JErr) k1)
                 (let* ((vr (parse-jval s (fx+ k1 1) n (fx+ depth 1)))
                        (vv (jres-val vr))
@@ -146,14 +276,16 @@
                   (match vv
                     ((JErr) vr)
                     (_ (let ((ks1 (cons key ks))
-                             (vs1 (cons vv vs)))
+                             (vs1 (cons vv vs))
+                             (seen1 (map-put seen key 1)))
                          (cond
                            ((fx>= k2 n) (make-jres (JErr) k2))
-                           ((fx= (byte s k2) 44) (parse-jobj-loop s (fx+ k2 1) n ks1 vs1 depth))
+                           ((fx= (byte s k2) 44) (parse-jobj-loop s (fx+ k2 1) n ks1 vs1 seen1 depth))
                            ((fx= (byte s k2) 125) (make-jres (JObj (apply vec (reverse ks1)) (apply vec (reverse vs1))) (fx+ k2 1)))
                            (t (make-jres (JErr) k2)))))))))
              (_ (make-jres (JErr) j))))))))
 
+  ;; Parse one RFC 8259 JSON value with nesting depth cap <= 64.
   (def- parse-jval ((s str) (i i64) (n i64) (depth i64)) -> JRes
     (if (fx> depth 64)
       (make-jres (JErr) i)
@@ -162,30 +294,41 @@
           (make-jres (JErr) j)
           (let ((c (byte s j)))
             (cond
-              ((fx= c 123) (parse-jobj-loop s (fx+ j 1) n nil nil depth))
+              ((fx= c 123) (parse-jobj-loop s (fx+ j 1) n nil nil (map) depth))
               ((fx= c 91)  (parse-jarr-loop s (fx+ j 1) n nil depth))
-              ((fx= c 34)  (parse-jstr-loop s (fx+ j 1) n ""))
+              ((fx= c 34)  (parse-jstr-loop s (fx+ j 1) n (strbuf-new 32)))
               ((and (fx<= (fx+ j 4) n)  (equal (sub s j (fx+ j 4)) "null")) (make-jres (JNull) (fx+ j 4)))
               ((and (fx<= (fx+ j 4) n)  (equal (sub s j (fx+ j 4)) "true")) (make-jres (JBool t) (fx+ j 4)))
               ((and (fx<= (fx+ j 5) n)  (equal (sub s j (fx+ j 5)) "false")) (make-jres (JBool nil) (fx+ j 5)))
               ((or (fx= c 45) (and (fx>= c 48) (fx<= c 57))) (parse-jnum s j n))
               (t (make-jres (JErr) j))))))))
 
-  ;; Canonical JSON serialization of JVal (for const/enum literals and quoted keys)
-  (def- quote-json-str-loop ((s str) (i i64) (n i64) (acc str)) -> str
+  ;; Format one nibble 0..15 as lowercase ASCII hex byte.
+  (def- hex-ch ((n i64)) -> i64
+    (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+  ;; Canonical JSON serialization of JVal (for const/enum literals and quoted keys; O(n) via strbuf!)
+  (def- quote-json-str-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
-      (cat acc "\"")
+      (strbuf-to-str (strbuf-push-byte! sb 34))
       (let ((c (byte s i)))
         (cond
-          ((fx= c 34) (quote-json-str-loop s (fx+ i 1) n (cat acc "\\\"")))
-          ((fx= c 92) (quote-json-str-loop s (fx+ i 1) n (cat acc "\\\\")))
-          ((fx= c 10) (quote-json-str-loop s (fx+ i 1) n (cat acc "\\n")))
-          ((fx= c 13) (quote-json-str-loop s (fx+ i 1) n (cat acc "\\r")))
-          ((fx= c 9)  (quote-json-str-loop s (fx+ i 1) n (cat acc "\\t")))
-          (t (quote-json-str-loop s (fx+ i 1) n (cat acc (sub s i (fx+ i 1)))))))))
+          ((fx= c 34) (quote-json-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((fx= c 92) (quote-json-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((fx= c 8)  (quote-json-str-loop s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb 92) 98)))
+          ((fx= c 12) (quote-json-str-loop s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb 92) 102)))
+          ((fx= c 10) (quote-json-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((fx= c 13) (quote-json-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((fx= c 9)  (quote-json-str-loop s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((fx< c 32)
+           (quote-json-str-loop s (fx+ i 1) n
+             (strbuf-push-byte!
+               (strbuf-push-byte! (strbuf-push-str! sb "\\u00") (hex-ch (fxshr c 4)))
+               (hex-ch (fxand c 15)))))
+          (t (quote-json-str-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))))))
 
   (def- quote-json-str ((s str)) -> str
-    (quote-json-str-loop s 0 (len s) "\""))
+    (quote-json-str-loop s 0 (len s) (strbuf-push-byte! (strbuf-new (fx+ (len s) 8)) 34)))
 
   (def- jval-to-json ((v JVal)) -> str
     (match v
@@ -232,7 +375,8 @@
   ;; ---------------------------------------------------------------------------
   (def- MAX_CALLS () -> i64 4096)
 
-  (struct JsCtx (b int) (calls int) (mdata int) (flags i64) (defs (map str i64)) (root-rule i64))
+  (struct JsCtx (b int) (calls int) (mdata int) (flags i64)
+                (defs (map str i64)) (definitions (map str i64)) (root-rule i64))
 
   (def- ctx-err ((c JsCtx)) -> i64 !ffi (ffi-read-i64-fx (jsctx-mdata c) 8))
 
@@ -520,41 +664,19 @@
       ( (equal fmt "uri") "^[A-Za-z][A-Za-z0-9+.-]*://[A-Za-z0-9._~:/?#\\[\\]@!$&'()*+,;=-]+$")
       (t "")))
 
-  (def- alloc-n-states ((b int) (r i64) (rem i64) (idx i64) (first i64)) -> i64 !ffi
-    (if (fx<= rem 0) first
-      (let ((s (D/dpda-add-state b r)))
-        (if (fx< s 0) s (alloc-n-states b r (fx- rem 1) (fx+ idx 1) (if (fx= idx 0) s first))))))
-
-  (def- copy-inlined-dfa-bytes ((b int) (src-r i64) (src-base i64) (d i64) (dst-r i64) (s-base i64) (bv i64)) -> i64 !ffi
-    (if (fx>= bv 256) 0
-      (let ((act (D/dpda-get-trans b src-r (fx+ src-base d) bv)))
-        (if (fx= (L/act-op act) (L/ACT_SHIFT))
-          (D/dpda-set-trans b dst-r (fx+ s-base d) bv (L/pack-act-shift (fx+ s-base (fx- (L/act-state act) src-base)))) 0)
-        (copy-inlined-dfa-bytes b src-r src-base d dst-r s-base (fx+ bv 1)))))
-
-  (def- copy-inlined-dfa ((b int) (src-r i64) (src-base i64) (cnt i64) (dst-r i64) (s-base i64) (s-end i64) (d i64)) -> i64 !ffi
-    (if (fx>= d cnt) 0
-      (let ((acc (ffi-read-u8 b (fx+ (ffi-read-i64-fx b 64) (fx+ src-base d)))))
-        (copy-inlined-dfa-bytes b src-r src-base d dst-r s-base 0)
-        (if (fx= acc 1) (D/dpda-set-trans b dst-r (fx+ s-base d) 34 (L/pack-act-shift s-end)) 0)
-        (copy-inlined-dfa b src-r src-base cnt dst-r s-base s-end (fx+ d 1)))))
-
+  ;; Compile a quoted JSON string pattern directly into rule `r` (zero per-pattern DpdaBuilder allocation).
   (def- compile-quoted-regex-into ((c JsCtx) (r i64) (pat str)) -> i64 !ffi
     (let* ((b (jsctx-b c))
-           (inner-r (compile-str-regex-rule b pat 1)))
-      (if (fx< inner-r 0) (ctx-fail c inner-r)
-        (let* ((inner-base (D/dpda-rule-base b inner-r))
-               (inner-cnt (D/dpda-rule-count b inner-r))
-               (inner-start (fx- (D/dpda-rule-start b inner-r) inner-base))
-               (s-end (D/dpda-add-state b r)))
-          (if (fx< s-end 0) (ctx-fail c s-end)
-            (let ((s-base (alloc-n-states b r inner-cnt 0 -1)))
-              (if (fx< s-base 0) (ctx-fail c s-base)
-                (progn
-                  (D/dpda-set-trans b r (D/dpda-rule-start b r) 34 (L/pack-act-shift (fx+ s-base inner-start)))
-                  (D/dpda-set-accept b r s-end 1)
-                  (copy-inlined-dfa b inner-r inner-base inner-cnt r s-base s-end 0)
-                  0))))))))
+           (n (len pat))
+           (sz (if (fx> n 0) n 1))
+           (buf (ffi-alloc-buf sz)))
+      (if (ffi-ptr-null? buf)
+        (ctx-fail c (L/ERR_LIMIT))
+        (progn
+          (if (fx> n 0) (ffi-write-bytes buf n pat) 0)
+          (let ((rc (R/compile-quoted-regex-into-existing-rule b r buf n)))
+            (ffi-free-buf buf sz)
+            (if (fx< rc 0) (ctx-fail c rc) 0))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Keyword Allowlist & Fail-Closed Validation
@@ -562,7 +684,7 @@
   (def- keyword-allowed? ((k str) (is-root bool)) -> bool
     (or  (equal k "type")  (equal k "properties")  (equal k "required")  (equal k "additionalProperties")
          (equal k "items")  (equal k "prefixItems")  (equal k "minItems")  (equal k "maxItems")
-         (equal k "enum")  (equal k "const")  (equal k "anyOf")  (equal k "oneOf")  (equal k "allOf")
+         (equal k "enum")  (equal k "const")  (equal k "anyOf")  (equal k "oneOf")
          (equal k "$defs")  (equal k "definitions")  (equal k "$ref")
          (equal k "minLength")  (equal k "maxLength")  (equal k "pattern")  (equal k "format")
          (equal k "minimum")  (equal k "maximum")  (equal k "exclusiveMinimum")  (equal k "exclusiveMaximum")
@@ -588,19 +710,50 @@
           (has-non-mdata-sibling-vec? ks (fx+ i 1) n skip-k)
           t))))
 
+  ;; Reject unsupported sibling validation keywords alongside const/enum
+  (def- is-lit-allowed-key? ((k str) (assert-fmt bool)) -> bool
+    (or (is-metadata-key? k)
+        (equal k "const") (equal k "enum") (equal k "type")
+        (equal k "minimum") (equal k "maximum")
+        (equal k "exclusiveMinimum") (equal k "exclusiveMaximum")
+        (and (not assert-fmt) (equal k "format"))))
+
+  ;; True if `ks` contains any validation keyword disallowed alongside const/enum.
+  (def- has-unsupported-lit-key? ((ks (vec str)) (i i64) (n i64) (assert-fmt bool)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((is-lit-allowed-key? (vec-ref ks i) assert-fmt)
+       (has-unsupported-lit-key? ks (fx+ i 1) n assert-fmt))
+      (t t)))
+
+  ;; Reject untyped schemas that carry validation keywords (only {} or metadata-only schemas accept any JSON)
+  (def- has-untyped-val-key? ((ks (vec str)) (i i64) (n i64) (assert-fmt bool)) -> bool
+    (if (fx>= i n) nil
+      (let ((k (vec-ref ks i)))
+        (if (or (is-metadata-key? k) (and (not assert-fmt) (equal k "format")))
+          (has-untyped-val-key? ks (fx+ i 1) n assert-fmt)
+          t))))
+
   (def- jval-type-name ((v JVal)) -> str
     (match v
       ((JNull) "null") ((JBool _) "boolean") ((JInt _) "integer") ((JFloat _) "number")
       ((JStr _) "string") ((JArr _) "array") ((JObj _ _) "object") ((JErr) "err")))
 
+  ;; True if `sch` contains any numeric range bound keyword.
+  (def- schema-has-num-bound? ((sch JVal)) -> bool
+    (or (jobj-has? sch "minimum") (jobj-has? sch "maximum")
+        (jobj-has? sch "exclusiveMinimum") (jobj-has? sch "exclusiveMaximum")))
+
+  ;; True if literal `v` satisfies `type` and numeric bound siblings of `sch` (fail-closed for non-JInt with bounds).
   (def- lit-matches-schema? ((v JVal) (sch JVal)) -> bool
     (let* ((t-ok (if (jobj-has? sch "type")
                    (match (jobj-get sch "type")
                      ((JStr ty)
                       (let ((vt (jval-type-name v)))
-                        (or  (equal ty vt) (and  (equal ty "number")  (equal vt "integer")))))
+                        (or (equal ty vt) (and (equal ty "number") (equal vt "integer")))))
                      (_ nil))
                    t))
+           (has-bnd (schema-has-num-bound? sch))
            (iv-ok (match v
                     ((JInt iv)
                      (and (if (jobj-has? sch "minimum")
@@ -611,7 +764,7 @@
                             (match (jobj-get sch "exclusiveMinimum") ((JInt m) (fx> iv m)) (_ nil)) t)
                           (if (jobj-has? sch "exclusiveMaximum")
                             (match (jobj-get sch "exclusiveMaximum") ((JInt m) (fx< iv m)) (_ nil)) t)))
-                    (_ t))))
+                    (_ (not has-bnd)))))
       (and t-ok iv-ok)))
 
   (def- enum-has-jval? ((xs (vec JVal)) (i i64) (n i64) (target str)) -> bool
@@ -644,48 +797,58 @@
            (r-obj (D/dpda-add-rule b 1)))
       (if (or (fx< r-str 0) (fx< r-num 0) (fx< r-arr 0) (fx< r-obj 0))
         (ctx-fail c (L/ERR_LIMIT))
-        (progn
-          (compile-string-default-into b r-str)
-          (compile-number-into b r-num)
-          (let* ((a-open (D/dpda-add-state b r-arr)) (a-after (D/dpda-add-state b r-arr))
-                 (a-comma (D/dpda-add-state b r-arr)) (a-end (D/dpda-add-state b r-arr)))
-            (D/dpda-set-trans b r-arr (D/dpda-rule-start b r-arr) 91 (L/pack-act-shift a-open))
-            (wire-ws-self b r-arr a-open)
-            (D/dpda-set-trans b r-arr a-open 93 (L/pack-act-shift a-end))
-            (add-call-edge c r-arr a-open r a-after)
-            (wire-ws-self b r-arr a-after)
-            (D/dpda-set-trans b r-arr a-after 93 (L/pack-act-shift a-end))
-            (D/dpda-set-trans b r-arr a-after 44 (L/pack-act-shift a-comma))
-            (wire-ws-self b r-arr a-comma)
-            (add-call-edge c r-arr a-comma r a-after)
-            (D/dpda-set-accept b r-arr a-end 1))
-          (let* ((o-open (D/dpda-add-state b r-obj)) (o-akey (D/dpda-add-state b r-obj))
-                 (o-col (D/dpda-add-state b r-obj)) (o-aval (D/dpda-add-state b r-obj))
-                 (o-comma (D/dpda-add-state b r-obj)) (o-end (D/dpda-add-state b r-obj)))
-            (D/dpda-set-trans b r-obj (D/dpda-rule-start b r-obj) 123 (L/pack-act-shift o-open))
-            (wire-ws-self b r-obj o-open)
-            (D/dpda-set-trans b r-obj o-open 125 (L/pack-act-shift o-end))
-            (add-call-edge c r-obj o-open r-str o-akey)
-            (wire-ws-self b r-obj o-akey)
-            (D/dpda-set-trans b r-obj o-akey 58 (L/pack-act-shift o-col))
-            (wire-ws-self b r-obj o-col)
-            (add-call-edge c r-obj o-col r o-aval)
-            (wire-ws-self b r-obj o-aval)
-            (D/dpda-set-trans b r-obj o-aval 125 (L/pack-act-shift o-end))
-            (D/dpda-set-trans b r-obj o-aval 44 (L/pack-act-shift o-comma))
-            (wire-ws-self b r-obj o-comma)
-            (add-call-edge c r-obj o-comma r-str o-akey)
-            (D/dpda-set-accept b r-obj o-end 1))
-          (let ((s-done (D/dpda-add-state b r))
-                (s0 (D/dpda-rule-start b r)))
-            (compile-null-into b r)
-            (compile-bool-into b r)
-            (D/dpda-set-accept b r s-done 1)
-            (add-call-edge c r s0 r-str s-done)
-            (add-call-edge c r s0 r-num s-done)
-            (add-call-edge c r s0 r-arr s-done)
-            (add-call-edge c r s0 r-obj s-done)
-            0)))))
+        (let* ((rc-s (compile-string-default-into b r-str))
+               (rc-n (if (fx< rc-s 0) rc-s (compile-number-into b r-num)))
+               (a-open (if (fx< rc-n 0) rc-n (D/dpda-add-state b r-arr)))
+               (a-after (if (fx< a-open 0) a-open (D/dpda-add-state b r-arr)))
+               (a-comma (if (fx< a-after 0) a-after (D/dpda-add-state b r-arr)))
+               (a-end (if (fx< a-comma 0) a-comma (D/dpda-add-state b r-arr)))
+               (o-open (if (fx< a-end 0) a-end (D/dpda-add-state b r-obj)))
+               (o-akey (if (fx< o-open 0) o-open (D/dpda-add-state b r-obj)))
+               (o-col (if (fx< o-akey 0) o-akey (D/dpda-add-state b r-obj)))
+               (o-aval (if (fx< o-col 0) o-col (D/dpda-add-state b r-obj)))
+               (o-comma (if (fx< o-aval 0) o-aval (D/dpda-add-state b r-obj)))
+               (o-end (if (fx< o-comma 0) o-comma (D/dpda-add-state b r-obj)))
+               (s-done (if (fx< o-end 0) o-end (D/dpda-add-state b r))))
+          (if (fx< s-done 0)
+            (ctx-fail c s-done)
+            (progn
+              (D/dpda-set-trans b r-arr (D/dpda-rule-start b r-arr) 91 (L/pack-act-shift a-open))
+              (wire-ws-self b r-arr a-open)
+              (D/dpda-set-trans b r-arr a-open 93 (L/pack-act-shift a-end))
+              (add-call-edge c r-arr a-open r a-after)
+              (wire-ws-self b r-arr a-after)
+              (D/dpda-set-trans b r-arr a-after 93 (L/pack-act-shift a-end))
+              (D/dpda-set-trans b r-arr a-after 44 (L/pack-act-shift a-comma))
+              (wire-ws-self b r-arr a-comma)
+              (add-call-edge c r-arr a-comma r a-after)
+              (D/dpda-set-accept b r-arr a-end 1)
+              (D/dpda-set-trans b r-obj (D/dpda-rule-start b r-obj) 123 (L/pack-act-shift o-open))
+              (wire-ws-self b r-obj o-open)
+              (D/dpda-set-trans b r-obj o-open 125 (L/pack-act-shift o-end))
+              (add-call-edge c r-obj o-open r-str o-akey)
+              (wire-ws-self b r-obj o-akey)
+              (D/dpda-set-trans b r-obj o-akey 58 (L/pack-act-shift o-col))
+              (wire-ws-self b r-obj o-col)
+              (add-call-edge c r-obj o-col r o-aval)
+              (wire-ws-self b r-obj o-aval)
+              (D/dpda-set-trans b r-obj o-aval 125 (L/pack-act-shift o-end))
+              (D/dpda-set-trans b r-obj o-aval 44 (L/pack-act-shift o-comma))
+              (wire-ws-self b r-obj o-comma)
+              (add-call-edge c r-obj o-comma r-str o-akey)
+              (D/dpda-set-accept b r-obj o-end 1)
+              (let* ((s0 (D/dpda-rule-start b r))
+                     (rc-nl (compile-null-into b r))
+                     (rc-bl (if (fx< rc-nl 0) rc-nl (compile-bool-into b r))))
+                (if (fx< rc-bl 0)
+                  (ctx-fail c rc-bl)
+                  (progn
+                    (D/dpda-set-accept b r s-done 1)
+                    (add-call-edge c r s0 r-str s-done)
+                    (add-call-edge c r s0 r-num s-done)
+                    (add-call-edge c r s0 r-arr s-done)
+                    (add-call-edge c r s0 r-obj s-done)
+                    0)))))))))
 
   ;; Array Compiler
   (def- compile-array-into ((c JsCtx) (r i64) (sch JVal)) -> i64 !ffi
@@ -693,7 +856,7 @@
            (min-it (if (jobj-has? sch "minItems")
                      (match (jobj-get sch "minItems") ((JInt v) v) (_ -1)) 0))
            (max-it (if (jobj-has? sch "maxItems")
-                     (match (jobj-get sch "maxItems") ((JInt v) v) (_ -2)) -1))
+                     (match (jobj-get sch "maxItems") ((JInt v) (if (fx< v 0) -2 v)) (_ -2)) -1))
            (pref-xs (if (jobj-has? sch "prefixItems")
                       (match (jobj-get sch "prefixItems") ((JArr xs) xs) (_ (vec (JErr)))) (vec)))
            (n-pref (len pref-xs))
@@ -768,6 +931,21 @@
       ((fx>= i n) nil)
       ((equal (vec-ref xs i) k) t)
       (t (vec-str-contains? xs (fx+ i 1) n k))))
+
+  ;; True if every element of JSON array `xs` is a string.
+  (def- jarr-all-str? ((xs (vec JVal)) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (match (vec-ref xs i)
+        ((JStr _) (jarr-all-str? xs (fx+ i 1) n))
+        (_ nil))))
+
+  ;; True if any i64 element in `xs` is negative.
+  (def- vec-i64-has-neg? ((xs (vec i64)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx< (vec-ref xs i) 0) t)
+      (t (vec-i64-has-neg? xs (fx+ i 1) n))))
 
   (def- jarr-to-str-vec ((xs (vec JVal)) (i i64) (n i64) (acc (list str))) -> (vec str)
     (if (fx>= i n) (apply vec (reverse acc))
@@ -887,34 +1065,53 @@
 
   (def- compile-object-into ((c JsCtx) (r i64) (sch JVal)) -> i64 !ffi
     (let* ((b (jsctx-b c))
+           (props-bad (and (jobj-has? sch "properties")
+                           (match (jobj-get sch "properties") ((JObj _ _) nil) (_ t))))
            (props (if (jobj-has? sch "properties") (jobj-get sch "properties") (JObj (vec) (vec))))
            (prop-ks (match props ((JObj ks _vs) ks) (_ (vec))))
+           (req-bad (and (jobj-has? sch "required")
+                         (match (jobj-get sch "required")
+                           ((JArr xs) (not (jarr-all-str? xs 0 (len xs))))
+                           (_ t))))
            (reqs-vec-in (if (jobj-has? sch "required")
                           (match (jobj-get sch "required") ((JArr xs) (jarr-to-str-vec xs 0 (len xs) nil)) (_ (vec)))
                           (vec)))
+           (addl-bad (and (jobj-has? sch "additionalProperties")
+                          (match (jobj-get sch "additionalProperties")
+                            ((JBool _) nil) ((JObj _ _) nil) (_ t))))
            (addl-v (if (jobj-has? sch "additionalProperties") (jobj-get sch "additionalProperties") (JBool t)))
            (addl-false? (match addl-v ((JBool bv) (not bv)) (_ nil)))
            (missing-reqs (collect-missing-reqs reqs-vec-in 0 (len reqs-vec-in) prop-ks nil)))
-      (if (and addl-false? (fx> (len missing-reqs) 0))
-        (ctx-fail c (L/ERR_SYNTAX))
-        (let* ((keys-vec (append-str-vecs prop-ks missing-reqs 0 (len missing-reqs)))
-               (n-props (len keys-vec)))
-          (if (fx> n-props 64)
-            (ctx-fail c (L/ERR_LIMIT))
-            (let* ((reqs-vec (build-req-vec keys-vec 0 n-props reqs-vec-in nil))
-                   (addl-sch (match addl-v ((JObj _ _) addl-v) (_ (JObj (vec) (vec)))))
-                   (val-rs (compile-prop-rules-loop c keys-vec 0 n-props props addl-sch nil))
-                   (addl-r (if addl-false? -1
-                             (match addl-v
-                               ((JObj _ _) (compile-subschema-new-rule c addl-v))
-                               (_ (let ((nr (D/dpda-add-rule b 1))) (if (fx< nr 0) nr (progn (compile-any-json-value c nr) nr)))))))
-                   (addl-key-r (if (and (not addl-false?) (fx= n-props 0)) (compile-addl-key-rule c) -1))
-                   (s-open (D/dpda-add-state b r))
-                   (s-end (D/dpda-add-state b r))
-                   (after-states (alloc-after-states b r 0 n-props nil)))
-              (if (or (fx< (ctx-err c) 0) (fx< s-end 0))
-                (ctx-err c)
-                (progn
+      (cond
+        ((or props-bad req-bad addl-bad)
+         (ctx-fail c (L/ERR_SYNTAX)))
+        ((and addl-false? (fx> (len missing-reqs) 0))
+         (ctx-fail c (L/ERR_SYNTAX)))
+        (t
+         (let* ((keys-vec (append-str-vecs prop-ks missing-reqs 0 (len missing-reqs)))
+                (n-props (len keys-vec)))
+           (if (fx> n-props 64)
+             (ctx-fail c (L/ERR_LIMIT))
+             (let* ((reqs-vec (build-req-vec keys-vec 0 n-props reqs-vec-in nil))
+                    (addl-sch (match addl-v ((JObj _ _) addl-v) (_ (JObj (vec) (vec)))))
+                    (val-rs (compile-prop-rules-loop c keys-vec 0 n-props props addl-sch nil))
+                    (addl-r (if addl-false? -1
+                              (match addl-v
+                                ((JObj _ _) (compile-subschema-new-rule c addl-v))
+                                (_ (let ((nr (D/dpda-add-rule b 1))) (if (fx< nr 0) nr (progn (compile-any-json-value c nr) nr)))))))
+                    (addl-key-r (if (and (not addl-false?) (fx= n-props 0)) (compile-addl-key-rule c) -1))
+                    (s-open (D/dpda-add-state b r))
+                    (s-end (D/dpda-add-state b r))
+                    (after-states (alloc-after-states b r 0 n-props nil)))
+               (cond
+                 ((fx< (ctx-err c) 0) (ctx-err c))
+                 ((or (vec-i64-has-neg? val-rs 0 n-props)
+                      (and (not addl-false?) (fx< addl-r 0))
+                      (and (not addl-false?) (fx= n-props 0) (fx< addl-key-r 0))
+                      (fx< s-open 0) (fx< s-end 0)
+                      (vec-i64-has-neg? after-states 0 n-props))
+                  (ctx-fail c (L/ERR_LIMIT)))
+                 (t
                   (D/dpda-set-trans b r (D/dpda-rule-start b r) 123 (L/pack-act-shift s-open))
                   (wire-ws-self b r s-open)
                   (D/dpda-set-accept b r s-end 1)
@@ -928,7 +1125,7 @@
                               (wire-addl-suffix c r s-open s-end addl-key-r addl-r) 0))
                           0)
                         (wire-after-states-loop c r 0 n-props s-end keys-vec reqs-vec val-rs after-states
-                                                (if (fx>= addl-key-r 0) addl-r -1) addl-key-r))))))))))))
+                                                (if (fx>= addl-key-r 0) addl-r -1) addl-key-r)))))))))))))
 
   ;; Discriminated Union (`oneOf` / `anyOf`) Compiler (S2_tool_call_40!)
   (def- branch-disc-const ((br JVal) (pname str)) -> str
@@ -966,37 +1163,97 @@
       (let ((x (vec-ref xs i)))
         (remove-str-vec xs (fx+ i 1) n target (if  (equal x target) acc (cons x acc))))))
 
+  ;; True if every key in a discriminator property subschema is const, type, or metadata.
+  (def- disc-prop-keys-ok? ((ks (vec str)) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((k (vec-ref ks i)))
+        (if (or (equal k "const") (equal k "type") (is-metadata-key? k))
+          (disc-prop-keys-ok? ks (fx+ i 1) n)
+          nil))))
+
+  ;; Strict schema check for a discriminator property subschema (only string const, optional "type":"string", and metadata).
+  (def- disc-prop-valid? ((pdef JVal)) -> bool
+    (match pdef
+      ((JObj ks _vs)
+       (and (check-schema-keys-vec ks 0 (len ks) nil)
+            (disc-prop-keys-ok? ks 0 (len ks))
+            (jobj-has? pdef "const")
+            (match (jobj-get pdef "const")
+              ((JStr s) (not (equal s "")))
+              (_ nil))
+            (if (jobj-has? pdef "type")
+              (match (jobj-get pdef "type") ((JStr ty) (equal ty "string")) (_ nil))
+              t)))
+      (_ nil)))
+
+  ;; Strict schema check for each discriminated oneOf/anyOf object branch (including discriminator property subschema).
+  (def- disc-branch-valid? ((br JVal) (pname str)) -> bool
+    (match br
+      ((JObj ks _vs)
+       (and (check-schema-keys-vec ks 0 (len ks) nil)
+            (not (jobj-has? br "$ref")) (not (jobj-has? br "oneOf")) (not (jobj-has? br "anyOf"))
+            (not (jobj-has? br "const")) (not (jobj-has? br "enum"))
+            (if (jobj-has? br "type")
+              (match (jobj-get br "type") ((JStr ty) (equal ty "object")) (_ nil))
+              t)
+            (match (jobj-get br "properties")
+              ((JObj _pks _pvs) (and (jobj-has? (jobj-get br "properties") pname)
+                                     (disc-prop-valid? (jobj-get (jobj-get br "properties") pname))))
+              (_ nil))
+            (match (jobj-get br "required")
+              ((JArr xs) (jarr-all-str? xs 0 (len xs)))
+              (_ nil))
+            (if (jobj-has? br "additionalProperties")
+              (match (jobj-get br "additionalProperties") ((JBool _) t) ((JObj _ _) t) (_ nil))
+              t)))
+      (_ nil)))
+
   (def- compile-disc-union-branches ((c JsCtx) (r i64) (s-val-in i64) (s-end i64) (pname str)
                                      (brs (vec JVal)) (i i64) (n i64)) -> i64 !ffi
     (if (fx>= i n) 0
       (let* ((b (jsctx-b c))
-             (br (vec-ref brs i))
-             (cv (branch-disc-const br pname))
-             (s-after-disc (wire-literal b r s-val-in (quote-json-str cv))))
-        (if (fx< s-after-disc 0) (ctx-fail c s-after-disc)
-          (let* ((props (jobj-get br "properties"))
-                 (prop-ks (match props ((JObj ks _vs) ks) (_ (vec))))
-                 (req-v (match (jobj-get br "required") ((JArr xs) (jarr-to-str-vec xs 0 (len xs) nil)) (_ (vec))))
-                 (keys-vec (remove-str-vec prop-ks 0 (len prop-ks) pname nil))
-                 (reqs-in (remove-str-vec req-v 0 (len req-v) pname nil))
-                 (n-oth (len keys-vec))
-                 (reqs-vec (build-req-vec keys-vec 0 n-oth reqs-in nil))
-                 (val-rs (compile-prop-rules-loop c keys-vec 0 n-oth props (JObj (vec) (vec)) nil))
-                 (after-states (alloc-after-states b r 0 n-oth nil)))
-            (if (fx< (ctx-err c) 0) (ctx-err c)
-              (progn
-                (wire-ws-self b r s-after-disc)
-                (if (fx= n-oth 0)
-                  (D/dpda-set-trans b r s-after-disc 125 (L/pack-act-shift s-end))
-                  (let* ((s-cm (D/dpda-add-state b r))
-                         (can-close (wire-object-dispatch c r s-cm 0 n-oth keys-vec reqs-vec val-rs after-states)))
-                    (if (fx< can-close 0) (ctx-fail c can-close)
-                      (progn
-                        (wire-ws-self b r s-cm)
-                        (D/dpda-set-trans b r s-after-disc 44 (L/pack-act-shift s-cm))
-                        (if (fx= can-close 1) (D/dpda-set-trans b r s-after-disc 125 (L/pack-act-shift s-end)) 0)
-                        (wire-after-states-loop c r 0 n-oth s-end keys-vec reqs-vec val-rs after-states -1 -1)))))
-                (compile-disc-union-branches c r s-val-in s-end pname brs (fx+ i 1) n))))))))
+             (br (vec-ref brs i)))
+        (if (not (disc-branch-valid? br pname))
+          (ctx-fail c (L/ERR_SYNTAX))
+          (let* ((cv (branch-disc-const br pname))
+                 (s-after-disc (wire-literal b r s-val-in (quote-json-str cv))))
+            (if (fx< s-after-disc 0) (ctx-fail c s-after-disc)
+              (let* ((props (jobj-get br "properties"))
+                     (prop-ks (match props ((JObj ks _vs) ks) (_ (vec))))
+                     (req-v (match (jobj-get br "required") ((JArr xs) (jarr-to-str-vec xs 0 (len xs) nil)) (_ (vec))))
+                     (missing (collect-missing-reqs req-v 0 (len req-v) prop-ks nil)))
+                (if (fx> (len missing) 0)
+                  (ctx-fail c (L/ERR_SYNTAX))
+                  (let* ((keys-vec (remove-str-vec prop-ks 0 (len prop-ks) pname nil))
+                         (reqs-in (remove-str-vec req-v 0 (len req-v) pname nil))
+                         (n-oth (len keys-vec))
+                         (reqs-vec (build-req-vec keys-vec 0 n-oth reqs-in nil))
+                         (val-rs (compile-prop-rules-loop c keys-vec 0 n-oth props (JObj (vec) (vec)) nil))
+                         (after-states (alloc-after-states b r 0 n-oth nil)))
+                    (cond
+                      ((fx< (ctx-err c) 0) (ctx-err c))
+                      ((or (fx> n-oth 64)
+                           (vec-i64-has-neg? val-rs 0 n-oth)
+                           (vec-i64-has-neg? after-states 0 n-oth))
+                       (ctx-fail c (L/ERR_LIMIT)))
+                      (t
+                       (wire-ws-self b r s-after-disc)
+                       (if (fx= n-oth 0)
+                         (progn
+                           (D/dpda-set-trans b r s-after-disc 125 (L/pack-act-shift s-end))
+                           (compile-disc-union-branches c r s-val-in s-end pname brs (fx+ i 1) n))
+                         (let ((s-cm (D/dpda-add-state b r)))
+                           (if (fx< s-cm 0) (ctx-fail c s-cm)
+                             (let ((can-close (wire-object-dispatch c r s-cm 0 n-oth keys-vec reqs-vec val-rs after-states)))
+                               (if (fx< can-close 0) (ctx-fail c can-close)
+                                 (progn
+                                   (wire-ws-self b r s-cm)
+                                   (D/dpda-set-trans b r s-after-disc 44 (L/pack-act-shift s-cm))
+                                   (if (fx= can-close 1) (D/dpda-set-trans b r s-after-disc 125 (L/pack-act-shift s-end)) 0)
+                                   (let ((rcw (wire-after-states-loop c r 0 n-oth s-end keys-vec reqs-vec val-rs after-states -1 -1)))
+                                     (if (fx< rcw 0) (ctx-fail c rcw)
+                                       (compile-disc-union-branches c r s-val-in s-end pname brs (fx+ i 1) n))))))))))))))))))))
 
   (def- oneof-types-disjoint? ((brs (vec JVal)) (i i64) (n i64) (seen (list str))) -> bool
     (if (fx>= i n) t
@@ -1031,20 +1288,26 @@
              (cond
                ((not  (equal disc ""))
                 (let* ((s-open (D/dpda-add-state b r))
-                       (s-end (D/dpda-add-state b r)))
-                  (D/dpda-set-trans b r (D/dpda-rule-start b r) 123 (L/pack-act-shift s-open))
-                  (wire-ws-self b r s-open)
-                  (D/dpda-set-accept b r s-end 1)
-                  (let* ((s-ak (wire-literal b r s-open (quote-json-str disc)))
-                         (s-col (D/dpda-add-state b r)))
-                    (wire-ws-self b r s-ak)
-                    (D/dpda-set-trans b r s-ak 58 (L/pack-act-shift s-col))
-                    (wire-ws-self b r s-col)
-                    (compile-disc-union-branches c r s-col s-end disc brs 0 n))))
+                       (s-end (if (fx< s-open 0) s-open (D/dpda-add-state b r))))
+                  (if (fx< s-end 0) (ctx-fail c s-end)
+                    (progn
+                      (D/dpda-set-trans b r (D/dpda-rule-start b r) 123 (L/pack-act-shift s-open))
+                      (wire-ws-self b r s-open)
+                      (D/dpda-set-accept b r s-end 1)
+                      (let* ((s-ak (wire-literal b r s-open (quote-json-str disc)))
+                             (s-col (if (fx< s-ak 0) s-ak (D/dpda-add-state b r))))
+                        (if (fx< s-col 0) (ctx-fail c s-col)
+                          (progn
+                            (wire-ws-self b r s-ak)
+                            (D/dpda-set-trans b r s-ak 58 (L/pack-act-shift s-col))
+                            (wire-ws-self b r s-col)
+                            (compile-disc-union-branches c r s-col s-end disc brs 0 n))))))))
                ((oneof-types-disjoint? brs 0 n nil)
                 (let ((s-done (D/dpda-add-state b r)))
-                  (D/dpda-set-accept b r s-done 1)
-                  (compile-type-union-branches c r s-done brs 0 n)))
+                  (if (fx< s-done 0) (ctx-fail c s-done)
+                    (progn
+                      (D/dpda-set-accept b r s-done 1)
+                      (compile-type-union-branches c r s-done brs 0 n)))))
                (t (ctx-fail c (L/ERR_SYNTAX))))))))
       (_ (ctx-fail c (L/ERR_SYNTAX)))))
 
@@ -1105,34 +1368,100 @@
                (if (fx< rc 0) rc r))))))
       (_ (ctx-fail c (L/ERR_SYNTAX)))))
 
-  (def- resolve-ref-name ((ref-s str)) -> str
-    (cond
-      ( (equal ref-s "#") "#")
-      ((and (fx> (len ref-s) 8)  (equal (sub ref-s 0 8) "#/$defs/")) (sub ref-s 8 (len ref-s)))
-      ((and (fx> (len ref-s) 14)  (equal (sub ref-s 0 14) "#/definitions/")) (sub ref-s 14 (len ref-s)))
-      (t "")))
+  ;; Percent-decode URI fragment `%XX` escapes; returns `(t . decoded)` or `(nil . "")` on malformed escape.
+  (def- pct-decode-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair bool str)
+    (if (fx>= i n)
+      (cons t (strbuf-to-str sb))
+      (let ((c (byte s i)))
+        (if (fx= c 37)
+          (if (fx> (fx+ i 3) n)
+            (cons nil "")
+            (let ((h1 (hex-digit (byte s (fx+ i 1))))
+                  (h2 (hex-digit (byte s (fx+ i 2)))))
+              (if (or (fx< h1 0) (fx< h2 0))
+                (cons nil "")
+                (pct-decode-loop s (fx+ i 3) n (strbuf-push-byte! sb (fxor (fxshl h1 4) h2))))))
+          (pct-decode-loop s (fx+ i 1) n (strbuf-push-byte! sb c))))))
 
+  ;; Unescape one RFC 6901 JSON Pointer segment (`~1` -> `/`, `~0` -> `~`); rejects raw `/` and bad `~`.
+  (def- unescape-jptr-seg ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair bool str)
+    (if (fx>= i n)
+      (cons t (strbuf-to-str sb))
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 47) (cons nil ""))
+          ((fx= c 126)
+           (if (fx>= (fx+ i 1) n)
+             (cons nil "")
+             (let ((nx (byte s (fx+ i 1))))
+               (cond
+                 ((fx= nx 48) (unescape-jptr-seg s (fx+ i 2) n (strbuf-push-byte! sb 126)))
+                 ((fx= nx 49) (unescape-jptr-seg s (fx+ i 2) n (strbuf-push-byte! sb 47)))
+                 (t (cons nil ""))))))
+          (t (unescape-jptr-seg s (fx+ i 1) n (strbuf-push-byte! sb c)))))))
+
+  ;; Resolve local `#/$defs/<name>` strictly against `defs` and `#/definitions/<name>` strictly against `definitions`.
+  (def- resolve-ref-target ((ref-s str) (defs (map str i64)) (definitions (map str i64))) -> i64
+    (if (or (fx<= (len ref-s) 1) (not (fx= (byte ref-s 0) 35)))
+      -1
+      (let ((dp (pct-decode-loop ref-s 1 (len ref-s) (strbuf-new (len ref-s)))))
+        (if (not (car dp))
+          -1
+          (let* ((dec (cdr dp))
+                 (dn (len dec)))
+            (cond
+              ((and (fx> dn 7) (equal (sub dec 0 7) "/$defs/"))
+               (let* ((seg (sub dec 7 dn))
+                      (up (unescape-jptr-seg seg 0 (len seg) (strbuf-new (len seg)))))
+                 (if (and (car up) (map-has defs (cdr up))) (map-get defs (cdr up)) -1)))
+              ((and (fx> dn 13) (equal (sub dec 0 13) "/definitions/"))
+               (let* ((seg (sub dec 13 dn))
+                      (up (unescape-jptr-seg seg 0 (len seg) (strbuf-new (len seg)))))
+                 (if (and (car up) (map-has definitions (cdr up))) (map-get definitions (cdr up)) -1)))
+              (t -1)))))))
+
+  ;; True if optional numeric bound `k` is absent or a safe-range JInt literal.
+  (def- int-bound-valid? ((sch JVal) (k str)) -> bool
+    (if (not (jobj-has? sch k))
+      t
+      (match (jobj-get sch k)
+        ((JInt v) (and (fx>= v (SAFE_INT_MIN)) (fx<= v (SAFE_INT_MAX))))
+        (_ nil))))
+
+  ;; Compile an integer schema with fail-closed validation of all present numeric bounds.
   (def- compile-integer-schema ((c JsCtx) (r i64) (sch JVal)) -> i64 !ffi
-    (let* ((hmin (jobj-has? sch "minimum")) (hmax (jobj-has? sch "maximum"))
-           (hemin (jobj-has? sch "exclusiveMinimum")) (hemax (jobj-has? sch "exclusiveMaximum")))
-      (if (not (or hmin hmax hemin hemax))
-        (compile-integer-unbounded-into (jsctx-b c) r)
-        (let* ((vmin (if hmin (match (jobj-get sch "minimum") ((JInt v) v) (_ -9999999999999999)) (SAFE_INT_MIN)))
-               (vmax (if hmax (match (jobj-get sch "maximum") ((JInt v) v) (_ 9999999999999999)) (SAFE_INT_MAX)))
-               (vemin (if hemin (match (jobj-get sch "exclusiveMinimum") ((JInt v) (fx+ v 1)) (_ -9999999999999999)) (SAFE_INT_MIN)))
-               (vemax (if hemax (match (jobj-get sch "exclusiveMaximum") ((JInt v) (fx- v 1)) (_ 9999999999999999)) (SAFE_INT_MAX)))
-               (lo (if (fx> vemin vmin) vemin vmin))
-               (hi (if (fx< vemax vmax) vemax vmax)))
-          (if (or (fx> lo hi) (fx< lo (SAFE_INT_MIN)) (fx> hi (SAFE_INT_MAX)))
-            (ctx-fail c (L/ERR_SYNTAX))
-            (let* ((re (range-signed-re lo hi))
-                   (b (jsctx-b c))
-                   (ir (compile-str-regex-rule b re 0)))
-              (if (fx< ir 0) (ctx-fail c ir)
-                (let ((s-done (D/dpda-add-state b r)))
-                  (D/dpda-set-accept b r s-done 1)
-                  (add-call-edge c r (D/dpda-rule-start b r) ir s-done)))))))))
+    (let* ((hmin (jobj-has? sch "minimum"))
+           (hmax (jobj-has? sch "maximum"))
+           (hemin (jobj-has? sch "exclusiveMinimum"))
+           (hemax (jobj-has? sch "exclusiveMaximum")))
+      (cond
+        ((not (or hmin hmax hemin hemax))
+         (compile-integer-unbounded-into (jsctx-b c) r))
+        ((not (and (int-bound-valid? sch "minimum")
+                   (int-bound-valid? sch "maximum")
+                   (int-bound-valid? sch "exclusiveMinimum")
+                   (int-bound-valid? sch "exclusiveMaximum")))
+         (ctx-fail c (L/ERR_SYNTAX)))
+        (t
+         (let* ((vmin (if hmin (match (jobj-get sch "minimum") ((JInt v) v) (_ (SAFE_INT_MIN))) (SAFE_INT_MIN)))
+                (vmax (if hmax (match (jobj-get sch "maximum") ((JInt v) v) (_ (SAFE_INT_MAX))) (SAFE_INT_MAX)))
+                (vemin (if hemin (match (jobj-get sch "exclusiveMinimum") ((JInt v) (fx+ v 1)) (_ (SAFE_INT_MIN))) (SAFE_INT_MIN)))
+                (vemax (if hemax (match (jobj-get sch "exclusiveMaximum") ((JInt v) (fx- v 1)) (_ (SAFE_INT_MAX))) (SAFE_INT_MAX)))
+                (lo (if (fx> vemin vmin) vemin vmin))
+                (hi (if (fx< vemax vmax) vemax vmax)))
+           (if (or (fx> lo hi) (fx< lo (SAFE_INT_MIN)) (fx> hi (SAFE_INT_MAX)))
+             (ctx-fail c (L/ERR_SYNTAX))
+             (let* ((re (range-signed-re lo hi))
+                    (b (jsctx-b c))
+                    (ir (compile-str-regex-rule b re 0)))
+               (if (fx< ir 0) (ctx-fail c ir)
+                 (let ((s-done (D/dpda-add-state b r)))
+                   (if (fx< s-done 0) (ctx-fail c s-done)
+                     (progn
+                       (D/dpda-set-accept b r s-done 1)
+                       (add-call-edge c r (D/dpda-rule-start b r) ir s-done))))))))))))
 
+  ;; Compile a string schema (`pattern`, `format`, `minLength`/`maxLength`, or general JSON string).
   (def- compile-string-schema ((c JsCtx) (r i64) (sch JVal)) -> i64 !ffi
     (let* ((b (jsctx-b c))
            (has-pat (jobj-has? sch "pattern"))
@@ -1142,22 +1471,24 @@
            (has-maxl (jobj-has? sch "maxLength")))
       (cond
         ((and has-pat (or has-fmt has-minl has-maxl)) (ctx-fail c (L/ERR_SYNTAX)))
+        ((and has-fmt (or has-minl has-maxl)) (ctx-fail c (L/ERR_SYNTAX)))
         (has-pat
          (match (jobj-get sch "pattern") ((JStr p) (compile-quoted-regex-into c r p)) (_ (ctx-fail c (L/ERR_SYNTAX)))))
         (has-fmt
          (match (jobj-get sch "format")
            ((JStr f)
             (let ((fre (format-regex f)))
-              (if  (equal fre "") (ctx-fail c (L/ERR_SYNTAX)) (compile-quoted-regex-into c r fre))))
+              (if (equal fre "") (ctx-fail c (L/ERR_SYNTAX)) (compile-quoted-regex-into c r fre))))
            (_ (ctx-fail c (L/ERR_SYNTAX)))))
         ((or has-minl has-maxl)
          (let* ((mn (if has-minl (match (jobj-get sch "minLength") ((JInt v) v) (_ -1)) 0))
-                (mx (if has-maxl (match (jobj-get sch "maxLength") ((JInt v) v) (_ -2)) -1)))
+                (mx (if has-maxl (match (jobj-get sch "maxLength") ((JInt v) (if (fx< v 0) -2 v)) (_ -2)) -1)))
            (if (or (fx< mn 0) (fx< mx -1) (and (fx>= mx 0) (fx< mx mn)) (fx> mn 64) (fx> mx 64))
              (ctx-fail c (L/ERR_SYNTAX))
              (compile-string-len-into b r mn mx))))
         (t (compile-string-default-into b r)))))
 
+  ;; Compile one JSON Schema object into rule `r` (enforcing keyword allowlist and fail-closed checks).
   (def- compile-subschema-into ((c JsCtx) (r i64) (sch JVal) (is-root bool)) -> i64 !ffi
     (match sch
       ((JObj ks _vs)
@@ -1168,15 +1499,15 @@
              (ctx-fail c (L/ERR_SYNTAX))
              (match (jobj-get sch "$ref")
                ((JStr rs)
-                (let* ((rn (resolve-ref-name rs))
-                       (tgt (cond
-                              ( (equal rn "#") (jsctx-root-rule c))
-                              ((and (not  (equal rn "")) (map-has (jsctx-defs c) rn)) (map-get (jsctx-defs c) rn))
-                              (t -1))))
+                (let ((tgt (if (equal rs "#")
+                             (jsctx-root-rule c)
+                             (resolve-ref-target rs (jsctx-defs c) (jsctx-definitions c)))))
                   (if (fx< tgt 1) (ctx-fail c (L/ERR_SYNTAX))
                     (let ((s-done (D/dpda-add-state (jsctx-b c) r)))
-                      (D/dpda-set-accept (jsctx-b c) r s-done 1)
-                      (add-call-edge c r (D/dpda-rule-start (jsctx-b c) r) tgt s-done)))))
+                      (if (fx< s-done 0) (ctx-fail c s-done)
+                        (progn
+                          (D/dpda-set-accept (jsctx-b c) r s-done 1)
+                          (add-call-edge c r (D/dpda-rule-start (jsctx-b c) r) tgt s-done)))))))
                (_ (ctx-fail c (L/ERR_SYNTAX))))))
           ((jobj-has? sch "oneOf")
            (if (has-non-mdata-sibling-vec? ks 0 (len ks) "oneOf") (ctx-fail c (L/ERR_SYNTAX))
@@ -1185,9 +1516,12 @@
            (if (has-non-mdata-sibling-vec? ks 0 (len ks) "anyOf") (ctx-fail c (L/ERR_SYNTAX))
              (compile-union-into c r (jobj-get sch "anyOf"))))
           ((jobj-has? sch "const")
-           (let* ((cv (jobj-get sch "const"))
+           (let* ((assert-fmt (not (fx= (fxand (jsctx-flags c) (L/FLAG_ASSERT_FORMAT)) 0)))
+                  (cv (jobj-get sch "const"))
                   (cs (jval-to-json cv)))
              (cond
+               ((has-unsupported-lit-key? ks 0 (len ks) assert-fmt)
+                (ctx-fail c (L/ERR_SYNTAX)))
                ((not (lit-matches-schema? cv sch))
                 (ctx-fail c (L/ERR_SYNTAX)))
                ((jobj-has? sch "enum")
@@ -1202,10 +1536,13 @@
                 (let ((e (wire-literal (jsctx-b c) r (D/dpda-rule-start (jsctx-b c) r) cs)))
                   (if (fx< e 0) e (progn (D/dpda-set-accept (jsctx-b c) r e 1) 0)))))))
           ((jobj-has? sch "enum")
-           (match (jobj-get sch "enum")
-             ((JArr xs)
-              (if (fx> (len xs) 0) (compile-enum-vals-loop (jsctx-b c) r xs 0 (len xs) sch 0) (ctx-fail c (L/ERR_SYNTAX))))
-             (_ (ctx-fail c (L/ERR_SYNTAX)))))
+           (let ((assert-fmt (not (fx= (fxand (jsctx-flags c) (L/FLAG_ASSERT_FORMAT)) 0))))
+             (if (has-unsupported-lit-key? ks 0 (len ks) assert-fmt)
+               (ctx-fail c (L/ERR_SYNTAX))
+               (match (jobj-get sch "enum")
+                 ((JArr xs)
+                  (if (fx> (len xs) 0) (compile-enum-vals-loop (jsctx-b c) r xs 0 (len xs) sch 0) (ctx-fail c (L/ERR_SYNTAX))))
+                 (_ (ctx-fail c (L/ERR_SYNTAX)))))))
           ((jobj-has? sch "type")
            (match (jobj-get sch "type")
              ((JStr ty)
@@ -1223,7 +1560,11 @@
                 ( (equal ty "object") (compile-object-into c r sch))
                 (t (ctx-fail c (L/ERR_SYNTAX)))))
              (_ (ctx-fail c (L/ERR_SYNTAX)))))
-          (t (compile-any-json-value c r))))
+          (t
+           (let ((assert-fmt (not (fx= (fxand (jsctx-flags c) (L/FLAG_ASSERT_FORMAT)) 0))))
+             (if (has-untyped-val-key? ks 0 (len ks) assert-fmt)
+               (ctx-fail c (L/ERR_SYNTAX))
+               (compile-any-json-value c r))))))
       (_ (ctx-fail c (L/ERR_SYNTAX)))))
 
   ;; Pass 2: FIRST(r) fixed point & ACT_PUSH emission
@@ -1256,11 +1597,28 @@
           (prop-first-calls b calls (fx+ i 1) nc first (prop-first-one first cr tr 0 ch))
           (prop-first-calls b calls (fx+ i 1) nc first ch)))))
 
-  (def- first-fixpoint ((b int) (calls int) (nc i64) (first int) (iter i64)) -> i64 !ffi
-    (if (fx>= iter 128) 0
+  ;; Propagate FIRST(r) across call edges until convergence (bounded by nr + 1 passes).
+  (def- first-fixpoint ((b int) (calls int) (nc i64) (first int) (nr i64) (iter i64)) -> i64 !ffi
+    (if (fx> iter nr)
+      (L/ERR_LIMIT)
       (let ((ch (prop-first-calls b calls 0 nc first 0)))
-        (if (fx= ch 0) 0 (first-fixpoint b calls nc first (fx+ iter 1))))))
+        (if (fx= ch 0) 0 (first-fixpoint b calls nc first nr (fx+ iter 1))))))
 
+  ;; True if rule `r` has at least one byte set in `FIRST(r)`.
+  (def- rule-has-first? ((first int) (r i64) (bv i64)) -> bool !ffi
+    (cond
+      ((fx>= bv 256) nil)
+      ((fx= (ffi-read-u8 first (fx+ (fxshl r 8) bv)) 1) t)
+      (t (rule-has-first? first r (fx+ bv 1)))))
+
+  ;; Reject empty-language / cyclic rules (`1 <= r < nr`) whose FIRST set is empty.
+  (def- check-all-nonempty-first ((first int) (r i64) (nr i64)) -> i64 !ffi
+    (cond
+      ((fx>= r nr) 0)
+      ((rule-has-first? first r 0) (check-all-nonempty-first first (fx+ r 1) nr))
+      (t (L/ERR_SYNTAX))))
+
+  ;; Emit ACT_PUSH for every byte in FIRST(tr), rejecting any conflict fail-closed.
   (def- emit-push-for-call ((b int) (cr i64) (fls i64) (tr i64) (rls i64) (first int) (bv i64)) -> i64 !ffi
     (cond
       ((fx>= bv 256) 0)
@@ -1283,16 +1641,39 @@
              (rc (emit-push-for-call b cr fls tr rls first 0)))
         (if (fx< rc 0) rc (emit-all-pushes b calls (fx+ i 1) nc first)))))
 
-  (def- prealloc-defs-vec ((b int) (ks (vec str)) (i i64) (n i64) (acc (map str i64))) -> (map str i64) !ffi
-    (if (fx>= i n) acc
+  ;; Pre-allocate one DPDA rule ID for every $defs / definitions entry.
+  (def- prealloc-defs-vec ((b int) (ks (vec str)) (i i64) (n i64) (acc (map str i64))) -> (pair i64 (map str i64)) !ffi
+    (if (fx>= i n) (cons 0 acc)
       (let ((r (D/dpda-add-rule b 1)))
-        (prealloc-defs-vec b ks (fx+ i 1) n (map-put acc (vec-ref ks i) r)))))
+        (if (fx< r 0)
+          (cons r acc)
+          (prealloc-defs-vec b ks (fx+ i 1) n (map-put acc (vec-ref ks i) r))))))
 
-  (def- compile-defs-vec ((c JsCtx) (ks (vec str)) (vs (vec JVal)) (i i64) (n i64)) -> i64 !ffi
+  ;; Compile each entry of one definition container (`$defs` or `definitions`) into its preallocated rule.
+  (def- compile-defs-map-vec ((c JsCtx) (dmap (map str i64)) (ks (vec str)) (vs (vec JVal)) (i i64) (n i64)) -> i64 !ffi
     (if (fx>= i n) 0
-      (let* ((r (map-get (jsctx-defs c) (vec-ref ks i)))
+      (let* ((r (map-get dmap (vec-ref ks i)))
              (rc (compile-subschema-into c r (vec-ref vs i) nil)))
-        (if (fx< rc 0) rc (compile-defs-vec c ks vs (fx+ i 1) n)))))
+        (if (fx< rc 0) rc (compile-defs-map-vec c dmap ks vs (fx+ i 1) n)))))
+
+  ;; Finalize FIRST(r), rule productivity, and ACT_PUSH tables, then emit binary DPDA buffer.
+  (def- finalize-json-dpda ((b int) (calls int) (mdata int) (vmem int) (gmem int) (gcap i64)) -> i64 !ffi
+    (let* ((nr (D/dpda-num-rules b))
+           (nc (ffi-read-i64-fx mdata 0))
+           (first-sz (fxshl nr 8))
+           (first (ffi-alloc-buf first-sz)))
+      (if (ffi-ptr-null? first)
+        (L/ERR_LIMIT)
+        (let* ((_zf (ffi-zeroize! first first-sz))
+               (_f1 (init-first-from-trans b 0 nr first))
+               (f2-rc (first-fixpoint b calls nc first nr 0))
+               (ne-rc (if (fx< f2-rc 0) f2-rc (check-all-nonempty-first first 1 nr)))
+               (pr-rc (if (fx< ne-rc 0) ne-rc (D/dpda-check-all-productive b calls nc)))
+               (rc3 (if (fx< pr-rc 0) pr-rc (emit-all-pushes b calls 0 nc first)))
+               (_ff (ffi-free-buf first first-sz)))
+          (if (fx< rc3 0)
+            rc3
+            (D/dpda-finalize-and-emit b vmem gmem gcap))))))
 
   ;; Public `alien_fsm_compile_json_schema` entry point
   (def compile-json-schema-grammar ((vmem int) (sch-ptr int) (sch-len i64) (flags i64)
@@ -1310,42 +1691,51 @@
            (L/ERR_SYNTAX)
            (match root-sch
              ((JObj _rks _rvs)
-              (let* ((b (D/dpda-new 256 (L/MAX_DFA_STATES)))
-                     (calls (ffi-alloc-buf (fxshl (MAX_CALLS) 4)))
-                     (mdata (ffi-alloc-buf 64))
-                     (_z (ffi-zeroize! mdata 64))
-                     (r0 (D/dpda-add-rule b 2))
-                     (r1 (D/dpda-add-rule b 1))
-                     (defs-v (cond
-                               ((jobj-has? root-sch "$defs") (jobj-get root-sch "$defs"))
-                               ((jobj-has? root-sch "definitions") (jobj-get root-sch "definitions"))
-                               (t (JObj (vec) (vec)))))
-                     (dks (match defs-v ((JObj ks _vs) ks) (_ (vec))))
-                     (dvs (match defs-v ((JObj _ks vs) vs) (_ (vec))))
-                     (defs-map (prealloc-defs-vec b dks 0 (len dks) (map)))
-                     (ctx (make-jsctx b calls mdata flags defs-map r1)))
-                (wire-ws-self b r0 0)
-                (wire-ws-self b r0 1)
-                (D/dpda-set-accept b r0 1 1)
-                (add-call-edge ctx r0 0 r1 1)
-                (let* ((rc1 (compile-defs-vec ctx dks dvs 0 (len dks)))
-                       (rc2 (if (fx< rc1 0) rc1 (compile-subschema-into ctx r1 root-sch t))))
-                  (if (fx< rc2 0)
-                    (progn (ffi-free-buf calls (fxshl (MAX_CALLS) 4)) (ffi-free-buf mdata 64) (D/dpda-free b) rc2)
-                    (let* ((nr (D/dpda-num-rules b))
-                           (nc (ffi-read-i64-fx mdata 0))
-                           (first-sz (fxshl nr 8))
-                           (first (ffi-alloc-buf first-sz))
-                           (_zf (ffi-zeroize! first first-sz))
-                           (_f1 (init-first-from-trans b 0 nr first))
-                           (_f2 (first-fixpoint b calls nc first 0))
-                           (rc3 (emit-all-pushes b calls 0 nc first))
-                           (_ff (ffi-free-buf first first-sz))
-                           (_fc (ffi-free-buf calls (fxshl (MAX_CALLS) 4)))
-                           (_fm (ffi-free-buf mdata 64)))
-                      (if (fx< rc3 0)
-                        (progn (D/dpda-free b) rc3)
-                        (let ((res (D/dpda-finalize-and-emit b vmem gmem gcap)))
-                          (D/dpda-free b)
-                          res)))))))
+              (let* ((has-d1 (jobj-has? root-sch "$defs"))
+                     (has-d2 (jobj-has? root-sch "definitions"))
+                     (d1-v (if has-d1 (jobj-get root-sch "$defs") (JObj (vec) (vec))))
+                     (d2-v (if has-d2 (jobj-get root-sch "definitions") (JObj (vec) (vec))))
+                     (d1-bad (and has-d1 (match d1-v ((JObj _ _) nil) (_ t))))
+                     (d2-bad (and has-d2 (match d2-v ((JObj _ _) nil) (_ t)))))
+                (if (or d1-bad d2-bad)
+                  (L/ERR_SYNTAX)
+                  (let* ((b (D/dpda-new 256 (L/MAX_DFA_STATES)))
+                         (calls-sz (fxshl (MAX_CALLS) 4))
+                         (calls (ffi-alloc-buf calls-sz))
+                         (mdata (ffi-alloc-buf 64)))
+                    (if (or (ffi-ptr-null? b) (ffi-ptr-null? calls) (ffi-ptr-null? mdata))
+                      (progn
+                        (if (ffi-ptr-null? mdata) 0 (ffi-free-buf mdata 64))
+                        (if (ffi-ptr-null? calls) 0 (ffi-free-buf calls calls-sz))
+                        (D/dpda-free b)
+                        (L/ERR_LIMIT))
+                      (let* ((_z (ffi-zeroize! mdata 64))
+                             (r0 (D/dpda-add-rule b 2))
+                             (r1 (D/dpda-add-rule b 1))
+                             (d1-ks (match d1-v ((JObj ks _vs) ks) (_ (vec))))
+                             (d1-vs (match d1-v ((JObj _ks vs) vs) (_ (vec))))
+                             (d2-ks (match d2-v ((JObj ks _vs) ks) (_ (vec))))
+                             (d2-vs (match d2-v ((JObj _ks vs) vs) (_ (vec))))
+                             (d1-pr (prealloc-defs-vec b d1-ks 0 (len d1-ks) (map)))
+                             (d2-pr (if (fx< (car d1-pr) 0) d1-pr (prealloc-defs-vec b d2-ks 0 (len d2-ks) (map))))
+                             (ctx (make-jsctx b calls mdata flags (cdr d1-pr) (cdr d2-pr) r1)))
+                        (if (or (fx< (car d1-pr) 0) (fx< (car d2-pr) 0))
+                          (progn
+                            (ffi-free-buf calls calls-sz)
+                            (ffi-free-buf mdata 64)
+                            (D/dpda-free b)
+                            (if (fx< (car d1-pr) 0) (car d1-pr) (car d2-pr)))
+                          (progn
+                            (wire-ws-self b r0 0)
+                            (wire-ws-self b r0 1)
+                            (D/dpda-set-accept b r0 1 1)
+                            (add-call-edge ctx r0 0 r1 1)
+                            (let* ((rc1 (compile-defs-map-vec ctx (cdr d1-pr) d1-ks d1-vs 0 (len d1-ks)))
+                                   (rc1b (if (fx< rc1 0) rc1 (compile-defs-map-vec ctx (cdr d2-pr) d2-ks d2-vs 0 (len d2-ks))))
+                                   (rc2 (if (fx< rc1b 0) rc1b (compile-subschema-into ctx r1 root-sch t)))
+                                   (res (if (fx< rc2 0) rc2 (finalize-json-dpda b calls mdata vmem gmem gcap))))
+                              (ffi-free-buf calls calls-sz)
+                              (ffi-free-buf mdata 64)
+                              (D/dpda-free b)
+                              res)))))))))
              (_ (L/ERR_SYNTAX)))))))))

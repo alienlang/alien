@@ -485,29 +485,44 @@ extern "C" int32_t ae_engine_create(
         ae_set_err(err, AE_ERR_INVALID_ARG, "unsupported or unimplemented profile");
         return AE_ERR_INVALID_ARG;
     }
-    if (opts->max_seqs == 0u || cfg->out_dim_max == 0u) {
-        ae_set_err(err, AE_ERR_INVALID_ARG, "max_seqs and out_dim_max must be > 0");
+    if (opts->max_seqs == 0u || cfg->out_dim_max == 0u ||
+        cfg->min_allowed_dim == 0u || cfg->min_allowed_dim > cfg->out_dim_max ||
+        (cfg->precision != AE_PREC_BF16 && cfg->precision != AE_PREC_W8A8) ||
+        cfg->pool_mode > AE_POOL_SIGLIP_MAP ||
+        !isfinite(cfg->rms_eps) || cfg->rms_eps <= 0.0f) {
+        ae_set_err(err, AE_ERR_INVALID_ARG, "invalid engine options, precision, pool_mode, or eps");
         return AE_ERR_INVALID_ARG;
     }
     if (cfg->profile != AE_PROFILE_SIGLIP2_VIT) {
-        if (cfg->num_layers == 0u || cfg->hidden_size == 0u || cfg->num_heads == 0u ||
-            cfg->num_kv_heads == 0u || (cfg->num_heads % cfg->num_kv_heads) != 0u ||
+        if (cfg->num_layers == 0u || cfg->hidden_size == 0u || cfg->intermediate_size == 0u ||
+            cfg->num_heads == 0u || cfg->num_kv_heads == 0u || (cfg->num_heads % cfg->num_kv_heads) != 0u ||
             (cfg->head_dim != 64u && cfg->head_dim != 128u) ||
             cfg->vocab_size == 0u || cfg->max_ctx == 0u || opts->max_tokens == 0u ||
-            cfg->out_dim_max < cfg->hidden_size || cfg->v_num_ds_layers > 3u) {
+            cfg->out_dim_max < cfg->hidden_size || cfg->v_num_ds_layers > 3u ||
+            !isfinite(cfg->rope_theta) || cfg->rope_theta <= 0.0f) {
             ae_set_err(err, AE_ERR_INVALID_ARG, "invalid LM model geometry");
             return AE_ERR_INVALID_ARG;
         }
-        if (cfg->profile == AE_PROFILE_QWEN3_VL_EMBED &&
-            (cfg->v_head_dim != 72u || cfg->v_head_dim_pad != 80u || cfg->v_depth == 0u ||
-             cfg->v_hidden_size == 0u || cfg->v_num_heads == 0u ||
-             cfg->v_hidden_size != cfg->v_num_heads * cfg->v_head_dim ||
-             cfg->v_patch_size != 16u || cfg->v_temporal_patch != 2u || cfg->v_spatial_merge != 2u ||
-             cfg->v_pos_grid_side == 0u)) {
-            ae_set_err(err, AE_ERR_INVALID_ARG, "unsupported Qwen3-VL vision geometry");
-            return AE_ERR_INVALID_ARG;
+        if (cfg->profile == AE_PROFILE_QWEN3_VL_EMBED) {
+            bool vl_ok = (cfg->v_head_dim == 72u && cfg->v_head_dim_pad == 80u && cfg->v_depth > 0u &&
+                          cfg->v_hidden_size > 0u && cfg->v_intermediate_size > 0u && cfg->v_num_heads > 0u &&
+                          cfg->v_hidden_size == cfg->v_num_heads * cfg->v_head_dim &&
+                          cfg->v_patch_size == 16u && cfg->v_temporal_patch == 2u && cfg->v_spatial_merge == 2u &&
+                          cfg->v_pos_grid_side > 0u);
+            for (uint32_t k = 0u; k < cfg->v_num_ds_layers; ++k) {
+                if (cfg->v_ds_layers[k] >= cfg->v_depth) vl_ok = false;
+            }
+            for (int c_i = 0; c_i < 3; ++c_i) {
+                if (!isfinite(cfg->img_mean[c_i]) || !isfinite(cfg->img_std[c_i]) || cfg->img_std[c_i] <= 0.0f)
+                    vl_ok = false;
+            }
+            if (!vl_ok) {
+                ae_set_err(err, AE_ERR_INVALID_ARG, "unsupported Qwen3-VL vision geometry");
+                return AE_ERR_INVALID_ARG;
+            }
         }
-    } else if (opts->max_images == 0u || cfg->v_hidden_size == 0u || cfg->out_dim_max < cfg->v_hidden_size ||
+    } else if (opts->max_images == 0u || cfg->v_hidden_size == 0u || cfg->v_intermediate_size == 0u ||
+               cfg->out_dim_max < cfg->v_hidden_size ||
                cfg->v_num_heads == 0u || cfg->v_hidden_size != cfg->v_num_heads * cfg->v_head_dim ||
                cfg->v_head_dim != 72u || cfg->v_head_dim_pad != 80u || cfg->v_patch_size != 14u ||
                cfg->v_temporal_patch != 1u || cfg->v_pos_grid_side != 27u ||
@@ -550,11 +565,82 @@ extern "C" int32_t ae_engine_create(
     return AE_OK;
 }
 
+/* Free any loaded or partially-allocated model weights and reset weight fields so a failed load can be retried cleanly. */
+static void ae_free_weights(AeEngine *eng) {
+    if (!eng) return;
+    if (eng->d_tok_emb) { cudaFree(eng->d_tok_emb); eng->d_tok_emb = nullptr; }
+    if (eng->d_final_norm) { cudaFree(eng->d_final_norm); eng->d_final_norm = nullptr; }
+    for (auto &lw : eng->lm_layers) {
+        if (lw.attn_norm) cudaFree(lw.attn_norm);
+        if (lw.attn_norm_b) cudaFree(lw.attn_norm_b);
+        if (lw.w_qkv) cudaFree(lw.w_qkv);
+        if (lw.b_qkv) cudaFree(lw.b_qkv);
+        if (lw.q_norm) cudaFree(lw.q_norm);
+        if (lw.k_norm) cudaFree(lw.k_norm);
+        if (lw.w_o) cudaFree(lw.w_o);
+        if (lw.b_o) cudaFree(lw.b_o);
+        if (lw.mlp_norm) cudaFree(lw.mlp_norm);
+        if (lw.mlp_norm_b) cudaFree(lw.mlp_norm_b);
+        if (lw.w_gate_up) cudaFree(lw.w_gate_up);
+        if (lw.b_gate_up) cudaFree(lw.b_gate_up);
+        if (lw.w_down) cudaFree(lw.w_down);
+        if (lw.b_down) cudaFree(lw.b_down);
+        if (lw.wq_qkv) cudaFree(lw.wq_qkv); if (lw.ws_qkv) cudaFree(lw.ws_qkv);
+        if (lw.wq_o) cudaFree(lw.wq_o);     if (lw.ws_o) cudaFree(lw.ws_o);
+        if (lw.wq_gate_up) cudaFree(lw.wq_gate_up); if (lw.ws_gate_up) cudaFree(lw.ws_gate_up);
+        if (lw.wq_down) cudaFree(lw.wq_down); if (lw.ws_down) cudaFree(lw.ws_down);
+    }
+    eng->lm_layers.clear();
+    if (eng->d_v_patch_w) { cudaFree(eng->d_v_patch_w); eng->d_v_patch_w = nullptr; }
+    if (eng->d_v_patch_b) { cudaFree(eng->d_v_patch_b); eng->d_v_patch_b = nullptr; }
+    if (eng->d_v_pos_emb) { cudaFree(eng->d_v_pos_emb); eng->d_v_pos_emb = nullptr; }
+    if (eng->d_v_post_ln_w) { cudaFree(eng->d_v_post_ln_w); eng->d_v_post_ln_w = nullptr; }
+    if (eng->d_v_post_ln_b) { cudaFree(eng->d_v_post_ln_b); eng->d_v_post_ln_b = nullptr; }
+    auto free_merger = [](AeVitMergerW &m) {
+        if (m.ln_w) cudaFree(m.ln_w);   if (m.ln_b) cudaFree(m.ln_b);
+        if (m.fc1_w) cudaFree(m.fc1_w); if (m.fc1_b) cudaFree(m.fc1_b);
+        if (m.fc2_w) cudaFree(m.fc2_w); if (m.fc2_b) cudaFree(m.fc2_b);
+        m = AeVitMergerW{};
+    };
+    free_merger(eng->v_main_merger);
+    for (int k = 0; k < 3; ++k) free_merger(eng->v_ds_mergers[k]);
+    for (auto &vw : eng->vit_layers) {
+        if (vw.ln1_w) cudaFree(vw.ln1_w); if (vw.ln1_b) cudaFree(vw.ln1_b);
+        if (vw.w_qkv) cudaFree(vw.w_qkv); if (vw.b_qkv) cudaFree(vw.b_qkv);
+        if (vw.w_o) cudaFree(vw.w_o);     if (vw.b_o) cudaFree(vw.b_o);
+        if (vw.ln2_w) cudaFree(vw.ln2_w); if (vw.ln2_b) cudaFree(vw.ln2_b);
+        if (vw.w_fc1) cudaFree(vw.w_fc1); if (vw.b_fc1) cudaFree(vw.b_fc1);
+        if (vw.w_fc2) cudaFree(vw.w_fc2); if (vw.b_fc2) cudaFree(vw.b_fc2);
+    }
+    eng->vit_layers.clear();
+    if (eng->v_map_head.probe) cudaFree(eng->v_map_head.probe);
+    /* Note: w_q/w_k/w_v share one contiguous 3*D*D allocation rooted at w_q (and b_q/b_k/b_v at b_q). */
+    if (eng->v_map_head.w_q) cudaFree(eng->v_map_head.w_q);
+    if (eng->v_map_head.b_q) cudaFree(eng->v_map_head.b_q);
+    if (eng->v_map_head.w_o) cudaFree(eng->v_map_head.w_o);
+    if (eng->v_map_head.b_o) cudaFree(eng->v_map_head.b_o);
+    if (eng->v_map_head.ln_w) cudaFree(eng->v_map_head.ln_w);
+    if (eng->v_map_head.ln_b) cudaFree(eng->v_map_head.ln_b);
+    if (eng->v_map_head.fc1_w) cudaFree(eng->v_map_head.fc1_w);
+    if (eng->v_map_head.fc1_b) cudaFree(eng->v_map_head.fc1_b);
+    if (eng->v_map_head.fc2_w) cudaFree(eng->v_map_head.fc2_w);
+    if (eng->v_map_head.fc2_b) cudaFree(eng->v_map_head.fc2_b);
+    eng->v_map_head = AeSigLipMapHeadW{};
+    eng->weights_bytes = 0;
+}
+
 extern "C" int32_t ae_engine_load_safetensors(AeEngine *eng, const char *dir_path, AeError *err) {
     if (!eng || !dir_path) { ae_set_err(err, AE_ERR_INVALID_ARG, "null argument"); return AE_ERR_INVALID_ARG; }
     AeDeviceGuard dguard((int)eng->opts.device_id);
     std::lock_guard<std::mutex> lk(eng->mu);
     if (eng->loaded) { ae_set_err(err, AE_ERR_INVALID_ARG, "weights already loaded"); return AE_ERR_INVALID_ARG; }
+
+    if (eng->cfg.profile != AE_PROFILE_QWEN3_EMBED &&
+        eng->cfg.profile != AE_PROFILE_SIGLIP2_VIT &&
+        eng->cfg.profile != AE_PROFILE_QWEN3_VL_EMBED) {
+        ae_set_err(err, AE_ERR_INVALID_ARG, "unsupported profile for safetensors load");
+        return AE_ERR_INVALID_ARG;
+    }
 
     AeStArchive ar;
     std::string emsg;
@@ -566,14 +652,15 @@ extern "C" int32_t ae_engine_load_safetensors(AeEngine *eng, const char *dir_pat
         rc = ae_load_qwen3_lm_weights(eng, ar, pfx, emsg);
     } else if (eng->cfg.profile == AE_PROFILE_SIGLIP2_VIT) {
         rc = ae_load_siglip2_weights(eng, ar, emsg);
-    } else if (eng->cfg.profile == AE_PROFILE_QWEN3_VL_EMBED) {
-        rc = ae_load_qwen3_vl_weights(eng, ar, emsg);
     } else {
-        ae_set_err(err, AE_ERR_INVALID_ARG, "unsupported profile for safetensors load");
-        return AE_ERR_INVALID_ARG;
+        rc = ae_load_qwen3_vl_weights(eng, ar, emsg);
     }
 
-    if (rc != AE_OK) { ae_set_err(err, rc, emsg.c_str()); return rc; }
+    if (rc != AE_OK) {
+        ae_free_weights(eng);
+        ae_set_err(err, rc, emsg.c_str());
+        return rc;
+    }
     eng->loaded = true;
     eng->is_synthetic = false;
     ae_set_err(err, AE_OK, "");
@@ -597,7 +684,11 @@ extern "C" int32_t ae_engine_load_synthetic_test_only(AeEngine *eng, uint64_t se
         uint32_t Dqkv = HqD + 2u * HkvD, FFN = c.intermediate_size;
         eng->d_tok_emb = ae_alloc_bf16(eng, (size_t)c.vocab_size * D);
         eng->d_final_norm = ae_alloc_bf16(eng, D);
-        if (!eng->d_tok_emb || !eng->d_final_norm) { ae_set_err(err, AE_ERR_OOM, "OOM"); return AE_ERR_OOM; }
+        if (!eng->d_tok_emb || !eng->d_final_norm) {
+            ae_free_weights(eng);
+            ae_set_err(err, AE_ERR_OOM, "OOM");
+            return AE_ERR_OOM;
+        }
         ae_fill_synth_bf16(eng->d_tok_emb, (size_t)c.vocab_size * D, rng, 0.02f);
         ae_fill_ones_bf16(eng->d_final_norm, D);
         eng->lm_layers.resize(c.num_layers);
@@ -609,8 +700,11 @@ extern "C" int32_t ae_engine_load_synthetic_test_only(AeEngine *eng, uint64_t se
             lw.w_o = ae_alloc_bf16(eng, (size_t)D * HqD);
             lw.w_gate_up = ae_alloc_bf16(eng, (size_t)2u * FFN * D);
             lw.w_down = ae_alloc_bf16(eng, (size_t)D * FFN);
-            if (!lw.attn_norm || !lw.mlp_norm || !lw.w_qkv || !lw.w_o || !lw.w_gate_up || !lw.w_down)
+            if (!lw.attn_norm || !lw.mlp_norm || !lw.w_qkv || !lw.w_o || !lw.w_gate_up || !lw.w_down) {
+                ae_free_weights(eng);
+                ae_set_err(err, AE_ERR_OOM, "OOM");
                 return AE_ERR_OOM;
+            }
             ae_fill_ones_bf16(lw.attn_norm, D);
             ae_fill_ones_bf16(lw.mlp_norm, D);
             ae_fill_synth_bf16(lw.w_qkv, (size_t)Dqkv * D, rng, 0.02f);
@@ -620,7 +714,11 @@ extern "C" int32_t ae_engine_load_synthetic_test_only(AeEngine *eng, uint64_t se
             if (c.qk_norm) {
                 lw.q_norm = ae_alloc_bf16(eng, c.head_dim);
                 lw.k_norm = ae_alloc_bf16(eng, c.head_dim);
-                if (!lw.q_norm || !lw.k_norm) return AE_ERR_OOM;
+                if (!lw.q_norm || !lw.k_norm) {
+                    ae_free_weights(eng);
+                    ae_set_err(err, AE_ERR_OOM, "OOM");
+                    return AE_ERR_OOM;
+                }
                 ae_fill_ones_bf16(lw.q_norm, c.head_dim);
                 ae_fill_ones_bf16(lw.k_norm, c.head_dim);
             }
@@ -1294,60 +1392,7 @@ extern "C" void ae_engine_destroy(AeEngine *eng) {
     eng->vit_rope_cache.clear();
     eng->d_vit_cos_2d = nullptr;
     eng->d_vit_sin_2d = nullptr;
-    if (eng->d_tok_emb) cudaFree(eng->d_tok_emb);
-    if (eng->d_final_norm) cudaFree(eng->d_final_norm);
-    for (auto &lw : eng->lm_layers) {
-        if (lw.attn_norm) cudaFree(lw.attn_norm);
-        if (lw.attn_norm_b) cudaFree(lw.attn_norm_b);
-        if (lw.w_qkv) cudaFree(lw.w_qkv);
-        if (lw.b_qkv) cudaFree(lw.b_qkv);
-        if (lw.q_norm) cudaFree(lw.q_norm);
-        if (lw.k_norm) cudaFree(lw.k_norm);
-        if (lw.w_o) cudaFree(lw.w_o);
-        if (lw.b_o) cudaFree(lw.b_o);
-        if (lw.mlp_norm) cudaFree(lw.mlp_norm);
-        if (lw.mlp_norm_b) cudaFree(lw.mlp_norm_b);
-        if (lw.w_gate_up) cudaFree(lw.w_gate_up);
-        if (lw.b_gate_up) cudaFree(lw.b_gate_up);
-        if (lw.w_down) cudaFree(lw.w_down);
-        if (lw.b_down) cudaFree(lw.b_down);
-        if (lw.wq_qkv) cudaFree(lw.wq_qkv); if (lw.ws_qkv) cudaFree(lw.ws_qkv);
-        if (lw.wq_o) cudaFree(lw.wq_o);     if (lw.ws_o) cudaFree(lw.ws_o);
-        if (lw.wq_gate_up) cudaFree(lw.wq_gate_up); if (lw.ws_gate_up) cudaFree(lw.ws_gate_up);
-        if (lw.wq_down) cudaFree(lw.wq_down); if (lw.ws_down) cudaFree(lw.ws_down);
-    }
-    if (eng->d_v_patch_w) cudaFree(eng->d_v_patch_w);
-    if (eng->d_v_patch_b) cudaFree(eng->d_v_patch_b);
-    if (eng->d_v_pos_emb) cudaFree(eng->d_v_pos_emb);
-    if (eng->d_v_post_ln_w) cudaFree(eng->d_v_post_ln_w);
-    if (eng->d_v_post_ln_b) cudaFree(eng->d_v_post_ln_b);
-    auto free_merger = [](AeVitMergerW &m) {
-        if (m.ln_w) cudaFree(m.ln_w);   if (m.ln_b) cudaFree(m.ln_b);
-        if (m.fc1_w) cudaFree(m.fc1_w); if (m.fc1_b) cudaFree(m.fc1_b);
-        if (m.fc2_w) cudaFree(m.fc2_w); if (m.fc2_b) cudaFree(m.fc2_b);
-    };
-    free_merger(eng->v_main_merger);
-    for (int k = 0; k < 3; ++k) free_merger(eng->v_ds_mergers[k]);
-    for (auto &vw : eng->vit_layers) {
-        if (vw.ln1_w) cudaFree(vw.ln1_w); if (vw.ln1_b) cudaFree(vw.ln1_b);
-        if (vw.w_qkv) cudaFree(vw.w_qkv); if (vw.b_qkv) cudaFree(vw.b_qkv);
-        if (vw.w_o) cudaFree(vw.w_o);     if (vw.b_o) cudaFree(vw.b_o);
-        if (vw.ln2_w) cudaFree(vw.ln2_w); if (vw.ln2_b) cudaFree(vw.ln2_b);
-        if (vw.w_fc1) cudaFree(vw.w_fc1); if (vw.b_fc1) cudaFree(vw.b_fc1);
-        if (vw.w_fc2) cudaFree(vw.w_fc2); if (vw.b_fc2) cudaFree(vw.b_fc2);
-    }
-    if (eng->v_map_head.probe) cudaFree(eng->v_map_head.probe);
-    /* Note: w_q/w_k/w_v share one contiguous 3*D*D allocation rooted at w_q (and b_q/b_k/b_v at b_q). */
-    if (eng->v_map_head.w_q) cudaFree(eng->v_map_head.w_q);
-    if (eng->v_map_head.b_q) cudaFree(eng->v_map_head.b_q);
-    if (eng->v_map_head.w_o) cudaFree(eng->v_map_head.w_o);
-    if (eng->v_map_head.b_o) cudaFree(eng->v_map_head.b_o);
-    if (eng->v_map_head.ln_w) cudaFree(eng->v_map_head.ln_w);
-    if (eng->v_map_head.ln_b) cudaFree(eng->v_map_head.ln_b);
-    if (eng->v_map_head.fc1_w) cudaFree(eng->v_map_head.fc1_w);
-    if (eng->v_map_head.fc1_b) cudaFree(eng->v_map_head.fc1_b);
-    if (eng->v_map_head.fc2_w) cudaFree(eng->v_map_head.fc2_w);
-    if (eng->v_map_head.fc2_b) cudaFree(eng->v_map_head.fc2_b);
+    ae_free_weights(eng);
 
     eng->blas.destroy();
     if (eng->s_h2d) cudaStreamDestroy(eng->s_h2d);
