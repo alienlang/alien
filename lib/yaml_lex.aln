@@ -4,12 +4,12 @@
   (export ascii-plain-body? check-line-end comment-start-at? consume-nl digit-byte? doc-marker-at? end-or-ws-or-flow?
           end-or-ws? err-snippet fast-plain-start? fast-plain-str-byte? flow-ind-byte? has-bom? hex-val hspace-byte? line-has-block-map-colon?
           make-pctx pctx-src pctx-len pctx-opts pctx-no-cr pctx-tag-handles pctx-with-tag-handles PCtx
-          make-panc panc-count panc-anchors panc-active panc-with-count panc-with-anchors panc-with-active PAnc
+          make-panc panc-count panc-anchors panc-active PAnc
           make-ystate ystate-pos ystate-ls ystate-rn ystate-en ystate-eb ystate-anc YState
           nl-byte? oct-byte? parse-directives-loop parse-props-loop push-json-str!
-          scan-anchor-end scan-block-scalar scan-digits scan-dquote scan-map-val-fast scan-plain-block scan-plain-flow
+          scan-anchor-end scan-block-scalar scan-digits scan-dquote scan-plain-block scan-plain-flow
           scan-plain-line scan-squote skip-blanks-and-comments skip-flow-ws skip-hspace-idx skip-spaces-idx
-          skip-to-eol-idx validate-source-checked)
+          validate-source-checked)
   (import json_scan :as jscan)
 
   ;; Broadcasts an 8-bit byte constant across all four lanes of a 32-bit SWAR mask at compile time.
@@ -134,45 +134,33 @@
     `(let ((sh# (u64->i64 (u64-shr ,m 7))))
        (fxshr (i64-ctz (if (fixnump sh#) sh# 1)) 3)))
 
-  ;; Computes the borrow-free 8-byte u64 bad-byte mask for YAML 1.2 printable ASCII (32..126) or LF (10).
-  (defmacro yaml-bad-u64 (w)
-    `(let* ((yb--w ,w)
-            (yb--lo (u64-and yb--w (swar8-u64 127)))
-            (yb--t0 (u64+ yb--lo (swar8-u64 96)))
-            (yb--t1 (u64+ (u64-xor yb--lo (swar8-u64 127)) (swar8-u64 127)))
-            (yb--t2 (u64-not (u64+ (u64-xor yb--lo (swar8-u64 10)) (swar8-u64 127))))
-            (yb--ok (u64-or (u64-and yb--t0 yb--t1) yb--t2)))
-       (u64-and (u64-or yb--w (u64-not yb--ok)) (swar8-u64 128))))
+  ;; Borrow-free 6-op 8-byte u64 check (unmasked): bit 7 of lane k is set iff byte k is NOT in [32..126] U {10}.
+  (defmacro yaml-bad-raw (w)
+    `(let ((yb--w ,w))
+       (u64-or yb--w
+         (u64-or (u64+ yb--w (swar8-u64 1))
+           (u64-and (u64-not (u64+ yb--w (swar8-u64 96)))
+                    (u64+ (u64-xor yb--w (swar8-u64 10)) (swar8-u64 127)))))))
 
-  ;; Single-pass 8/16-byte untagged u64 SWAR validator tracking CR presence (eliminates separate 2nd bytes-find-byte-in pass!).
-  (def- validate-swar ((s str) (i i64) (n i64) (no-cr? bool)) -> (values str bool)
+  ;; Compact 16-byte (2x u64) leaf 6-op SWAR ASCII+LF fast-scanner (3 params, 1 return, 0 spills, compact Wasm32).
+  (def- validate-clean-lf-swar ((s str) (i i64) (n i64)) -> i64
     (cond
-      ((fx>= i n) (values "" no-cr?))
       ((fx<= (fx+ i 16) n)
-       (let ((m0 (yaml-bad-u64 (bytes-u64-at s i)))
-             (m1 (yaml-bad-u64 (bytes-u64-at s (fx+ i 8)))))
-         (if (u64= (u64-or m0 m1) (u64 0))
-           (validate-swar s (fx+ i 16) n no-cr?)
-           (let* ((hit (if (not (u64= m0 (u64 0))) (fx+ i (swar8-hit m0)) (fx+ (fx+ i 8) (swar8-hit m1))))
-                  (b (byte s hit)))
-             (cond
-               ((fx= b 9) (validate-swar s (fx+ hit 1) n no-cr?))
-               ((fx= b 13) (validate-swar s (fx+ hit 1) n nil))
-               ;; Non-ASCII: validate a 32-byte window in one scalar pass so dense UTF-8 text is not rescanned per char.
-               (t (bind (err ni nc2) (validate-step s hit (if (fx>= b 128) (fx+ hit 32) (fx+ hit 1)) n no-cr?)
-                    (if (fx> (len err) 0) (values err nil) (validate-swar s ni n nc2)))))))))
-      ((fx<= (fx+ i 8) n)
-       (let ((m0 (yaml-bad-u64 (bytes-u64-at s i))))
-         (if (u64= m0 (u64 0))
-           (validate-swar s (fx+ i 8) n no-cr?)
-           (let* ((hit (fx+ i (swar8-hit m0)))
-                  (b (byte s hit)))
-             (cond
-               ((fx= b 9) (validate-swar s (fx+ hit 1) n no-cr?))
-               ((fx= b 13) (validate-swar s (fx+ hit 1) n nil))
-               (t (bind (err ni nc2) (validate-step s hit (if (fx>= b 128) (fx+ hit 32) (fx+ hit 1)) n no-cr?)
-                    (if (fx> (len err) 0) (values err nil) (validate-swar s ni n nc2)))))))))
-      (t (bind (err _ni nc2) (validate-step s i n n no-cr?) (values err nc2)))))
+       (let ((acc (u64-or (yaml-bad-raw (bytes-u64-at s i))
+                          (yaml-bad-raw (bytes-u64-at s (fx+ i 8))))))
+         (if (u64= (u64-and acc (swar8-u64 128)) (u64 0))
+           (validate-clean-lf-swar s (fx+ i 16) n)
+           i)))
+      ((fx< i n) i)
+      (t -1)))
+
+  ;; Single-pass YAML 1.2 validator tracking CR presence: 16B leaf fast scan first, scalar fallback on rare tab/CR/UTF-8.
+  (def- validate-swar ((s str) (i i64) (n i64) (no-cr? bool)) -> (values str bool)
+    (let ((hit (validate-clean-lf-swar s i n)))
+      (if (fx< hit 0)
+        (values "" no-cr?)
+        (bind (err ni nc2) (validate-step s hit (if (fx<= (fx+ hit 16) n) (fx+ hit 16) n) n no-cr?)
+          (if (fx> (len err) 0) (values err nil) (validate-swar s ni n nc2))))))
 
   ;; Scalar validation over [i, lim) for tabs, line breaks, and non-ASCII UTF-8 / C1 / non-character rules.
   (def- validate-step ((s str) (i i64) (lim i64) (n i64) (no-cr? bool)) -> (values str i64 bool)
@@ -1379,7 +1367,8 @@
                            (t (push-json-esc! s (fx+ j ul) n (strbuf-push-slice! s1 s j (fx+ j ul)) (fx- rem1 ul))))))
                   ((or (fx= b 34) (fx= b 92) (fx= b 8) (fx= b 12) (fx= b 10) (fx= b 13) (fx= b 9))
                    (if (fx< rem1 2) (strbuf-clear! s1)
-                     (let ((e (case b (34 "\\\"") (92 "\\\\") (10 "\\n") (13 "\\r") (9 "\\t") (8 "\\b") (else "\\f"))))
+                     (let ((e (cond ((fx= b 34) "\\\"") ((fx= b 92) "\\\\") ((fx= b 10) "\\n") ((fx= b 13) "\\r")
+                                    ((fx= b 9) "\\t") ((fx= b 8) "\\b") (t "\\f"))))
                        (push-json-esc! s (fx+ j 1) n (strbuf-push-str! s1 e) (fx- rem1 2)))))
                   ((fx< rem1 6) (strbuf-clear! s1))
                   (t (let* (((s2 !strbuf) (strbuf-push-str! s1 "\\u00"))
