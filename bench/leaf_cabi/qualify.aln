@@ -41,7 +41,7 @@
   (let ((o (q-read path)))
     (if (null o)
       (q-chk st (cat tag ": object parses") nil)
-      (let* ((dm (q-meta-decode (q-o-meta o) (q-o-tsz o))) (recs (car dm))
+      (let* ((dm (q-meta-decode-obj o)) (recs (car dm))
              (s0 (q-chk st (cat tag ": metadata payload shape (magic, version, exact size, names, sorted ranges, tier rules)"
                              (if (null (cdr dm)) "" (cat " (" (cdr dm) ")")))
                    (null (cdr dm))))
@@ -172,7 +172,7 @@
   (let ((o (q-read path)))
     (if (null o)
       (progn (print "unreadable object") 1)
-      (let ((dm (q-meta-decode (q-o-meta o) (q-o-tsz o))))
+      (let ((dm (q-meta-decode-obj o)))
         (if (null (car dm))
           (progn (print (cat "malformed: " (str (cdr dm)))) 1)
           (progn (q-print-recs (car dm)) 0))))))
@@ -395,7 +395,7 @@
 ;; bodies within the sizes they have without R16 (Section 7.13).
 (def- q-w4e-pins (st od target path) (!io !fs-ro !exec)
   (let* ((o (q-read path)) (dis (if (null o) nil (q-disasm od path)))
-         (recs (if (null o) nil (car (q-meta-decode (q-o-meta o) (q-o-tsz o)))))
+         (recs (if (null o) nil (car (q-meta-decode-obj o))))
          (w64 (equal target "x86-64-pc-windows-msvc")) (x64 (s/starts-with target "x86-64")))
     (q-w4e-pin-cap (q-w4e-pin-cap st target dis recs "w4e_r16_a4" 40)
       target dis recs "w4e_r16_stretch" (cond (w64 136) (x64 116) (t 77)))))
@@ -440,7 +440,7 @@
 ;; tagged forms 456 and 384).
 (def- q-w4g-pins (st od target path) (!io !fs-ro !exec)
   (let* ((o (q-read path)) (dis (if (null o) nil (q-disasm od path)))
-         (recs (if (null o) nil (car (q-meta-decode (q-o-meta o) (q-o-tsz o))))))
+         (recs (if (null o) nil (car (q-meta-decode-obj o)))))
     (if (or (null dis) (null recs))
       (q-chk st (cat target ": W4G untag pins: object, metadata and disassembly available") nil)
       (->> st
@@ -756,7 +756,7 @@
 (def- q-sym-named (ys nm) (cond ((null ys) nil) ((equal (q-s-name (car ys)) nm) (car ys)) (t (q-sym-named (cdr ys) nm))))
 
 ;; Bytes of o with the text byte at text offset x set to v (count bytes).
-(def- q-text-patch (o x v n) (q-patch (q-o-bytes o) (fx+ (q-o-toff o) x) v n))
+(def- q-text-patch (o x v n) (q-patch (q-o-bytes o) (q-o-foff-span o x n) v n))
 
 ;; x86-64 / AArch64 code negatives: a disconnected fast body (the guard's last conditional branch to slow made
 ;; unconditional), non-fill bytes in the fill after the export's last range, a hidden ret in the guard of a Tier-1
@@ -968,9 +968,12 @@
   (cond ((null insts) nil) ((has seen (vec-ref (car insts) 0)) insts) (t (q-skip-unseen-run (cdr insts) seen))))
 
 ;; Patch bytes `[p, e)` of object o with `xorl %eax, %eax` (0x31 0xc0) followed by 1-byte NOPs (0x90): decodes cleanly
-;; with zero traps or calls so ONLY the byte-exact `q-fill-p` check rejects it.
+;; with zero traps or calls so ONLY the byte-exact `q-fill-p` check rejects it. Rejects intervals shorter than 2 bytes.
 (def- q-patch-x64-plain-fill (o p e)
-  (q-patch-nops-loop (q-patch (q-o-bytes o) (fx+ (q-o-toff o) p) 49201 2) (fx+ (q-o-toff o) (fx+ p 2)) (fx+ (q-o-toff o) e)))
+  (if (fx< (fx- e p) 2)
+    (error (cat "qualify: q-patch-x64-plain-fill requires at least 2 bytes, got " (str (fx- e p))))
+    (let ((fp (q-o-foff-span o p (fx- e p))))
+      (q-patch-nops-loop (q-patch (q-o-bytes o) fp 49201 2) (fx+ fp 2) (fx+ fp (fx- e p))))))
 (def- q-patch-nops-loop (b cur end)
   (if (fx>= cur end) b (q-patch-nops-loop (q-patch b cur 144 1) (fx+ cur 1) end)))
 
@@ -1027,8 +1030,28 @@
                          (not (q-fill-p (cat (q-bytes '(0)) n16) "aarch64" 1 16 nil)) (not (q-fill-p n16 "aarch64" 4 12 nil))
                          (not (q-fill-p n16 "aarch64" 4 8 nil)) (not (q-fill-p n16 "aarch64" 4 8 t))
                          (not (q-fill-p n16 "aarch64" 0 8 nil))
-                         (not (q-fill-p n16 "aarch64" 0 16 nil)) (not (q-fill-p bad16 "aarch64" 4 16 nil))))))
-        (q-chk s11 "self-test fill: Mach-O q-roots-ex honors verified pad-ends and stays conservative on unannotated or forged NOPs"
+                         (not (q-fill-p n16 "aarch64" 0 16 nil)) (not (q-fill-p bad16 "aarch64" 4 16 nil)))))
+             (n28 (cat n16 nw nw nw))
+             (s11b (q-chk s11 "self-test fill: q-tail-fill-p verifies exact original-layout origin (accepts orig=16 [36,64); rejects impossible orig=64 [84,112), orig=0, equal/decreasing align)"
+                     (and (q-tail-fill-p (cat rw rw rw rw rw n28) "aarch64" 20 48 16 48 16 32 1 nil)
+                          (q-tail-fill-p (cat rw rw rw rw rw n28) "aarch64" 20 48 16 48 16 64 1 nil)
+                          (not (q-tail-fill-p (cat rw rw rw rw rw n28) "aarch64" 20 48 64 48 16 32 1 nil))
+                          (not (q-tail-fill-p (cat rw rw rw rw rw n28) "aarch64" 20 48 64 48 16 64 1 nil))
+                          (not (q-tail-fill-p (cat rw rw rw rw rw n28) "aarch64" 20 48 0 48 16 32 0 nil))
+                          (not (q-tail-fill-p (cat rw rw rw rw rw n28) "aarch64" 20 48 0 48 16 64 0 nil))
+                          (not (q-tail-fill-p (cat rw rw rw rw rw n28) "aarch64" 20 48 16 48 16 16 1 nil))
+                          (not (q-tail-fill-p (cat rw rw rw rw rw n28) "aarch64" 20 48 32 48 32 16 1 nil))
+                          (not (q-tail-fill-p (cat (q-nops 16) (q-bytes '(144))) "x86-64" 16 17 16 17 16 16 1 nil)))))
+             (sol-txt (cat rw rw rw rw rw rw rw rw rw rw rw rw rw n28 rw rw rw rw))
+             (sol-ok-txt (cat rw rw rw rw rw rw rw rw rw n28 rw rw rw rw))
+             (sol-o-bad (vec "elf" "aarch64" sol-txt nil nil nil 0 96 nil nil nil
+                          (vec (vec 0 0 16 16 0) (vec 16 16 64 16 16) (vec 80 80 16 16 80))))
+             (sol-o-ok (vec "elf" "aarch64" sol-ok-txt nil nil nil 0 80 nil nil nil
+                         (vec (vec 0 0 16 16 0) (vec 16 16 48 16 16) (vec 64 64 16 64 64))))
+             (s11c (q-chk s11b "self-test fill: q-o-fill-p checks exact original coordinates only (rejects Sol R8 [52,80) at orig=16; accepts [36,64) at orig=16)"
+                     (and (not (q-o-fill-p sol-o-bad sol-txt "aarch64" 52 80 nil))
+                          (q-o-fill-p sol-o-ok sol-ok-txt "aarch64" 36 64 nil)))))
+        (q-chk s11c "self-test fill: Mach-O q-roots-ex honors verified pad-ends and stays conservative on unannotated or forged NOPs"
           (and (equal (vec-ref (q-roots pt-ok '(0 16) (map)) 0) '(0))
                (equal (vec-ref (q-roots-ex pt-ok '(0 16) (map) (put (map) 16 12)) 0) '(0 16))
                (equal (vec-ref (q-roots-ex pt-ok '(0 16) (map) (put (map) 16 8)) 0) '(0))
