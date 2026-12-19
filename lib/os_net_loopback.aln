@@ -36,7 +36,7 @@
     loopback-prov-join-8scalar loopback-publish-event loopback-enqueue-and-publish
     ;; Zero-alloc affine loopback provenance ring (real payload copy + full 8-scalar HWM + NS7/NS8)
     loopback-ring-init loopback-ring-admit loopback-ring-commit! loopback-ring-step!
-    loopback-ring-step-packed! loopback-ring-step-fast!)
+    loopback-ring-step-packed! loopback-ring-step-fast! loopback-ring-step-req!)
 
   (import os_net_abi :as abi)
   (import os_net_access :as acc)
@@ -689,6 +689,32 @@
               (fxor (fxshl (fxand (fxshr key56 24) 255) 24) (fxshl (fxand (fxshr key56 32) 255) 40)))
         (fxor (fxand (fxshr key56 40) 255) (fxshl (fxand (fxshr key56 48) 255) 24))
         plen sample-ms)))
+
+  ;; Cold helper for loopback-ring-step-req!: keeps req[0..1] boxing off the hot path so step-req! shrink-wraps frameless.
+  (def- loopback-ring-step-req-cold! ((v !i64-vec) (req &i64-vec) (plen i64)) -> !i64-vec
+    (loopback-ring-step-key56-cold! v (i64-vec-ref req 0) plen (i64-vec-ref req 1)))
+
+  ;; 3-register-arg zero-alloc DATA loopback ring step reading raw unboxed (key56, sample_ms) from req[0..1].
+  ;; Shrink-wrapped frameless 2-stage general steady-state check (all valid fixed-point p0 and qb + plen <= 65536).
+  (def loopback-ring-step-req! ((v !i64-vec) (req &i64-vec) (plen i64)) -> !i64-vec
+    (if (or (fx< (len v) 8) (fx< (len req) 2))
+      (error "loopback-ring-step!: slot too small")
+      (let* ((p0 (i64-vec-ref v 0))
+             (s16 (u64-shr p0 16))
+             (pbad (u64-or (u64-xor (u64-and p0 -236524605697) 34360262704)
+                           (u64-and (u64-xor p0 s16) (u64-or (u64-and p0 4096) 4129536)))))
+        (if (not (u64= pbad 0))
+          (loopback-ring-step-req-cold! v req plen)
+          (let* ((qb (i64-vec-ref v 1))
+                 (prev (i64-vec-ref v 6))
+                 (ndel (u64+ prev plen))
+                 (qrem (u64- 65536 (u64+ qb plen)))
+                 (rng (u64-or (u64-or (u64- plen 1) qrem)
+                              (u64-or qb (u64-or prev ndel)))))
+            (if (not (u64= (u64-or (u64-or (u64-shr rng 60) (u64-shr (i64-vec-ref req 1) 52))
+                                   (u64-xor (i64-vec-ref req 0) (i64-vec-ref v 7))) 0))
+              (error "loopback-ring-step!: admission rejected")
+              (i64-vec-set v 6 (u64->i64 ndel))))))))
 
   ;; 4-register-arg zero-alloc DATA loopback ring step using single non-colliding 56-bit key (v[7], valid iff wide_key==0):
   ;; shrink-wrapped frameless zero-spill 2-stage check (p0 mask -236524605697 / want 34360262704; 64 KiB/61-bit/ts/key56).

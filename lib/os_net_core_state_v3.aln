@@ -36,7 +36,12 @@
     ;; Bounded hop-charged ZeroTtlClaims
     v3-zero-ttl-insert v3-zero-ttl-consume v3-zero-ttl-reclaim-for-hop v3-zero-ttl-reclaim-for-op
     ;; Loopback bind lookup
-    v3-find-loopback-bind)
+    v3-find-loopback-bind
+    ;; Shared stateless HTTP/string/list utilities (used by os_net_core_state)
+    v3-ascii-lower v3-reserved-header-name-p v3-serialize-headers-loop v3-str-has-byte-p
+    v3-dec-digits v3-sum-caller-hdr-len v3-resp-head-budget-ok-p v3-int-member-p
+    v3-has-non-kernel-dma-p v3-str-has-prefix-p v3-pad8-loop v3-url-err-code
+    v3-sanitized-result-for-milestone v3-append-chunk v3-http-method-allowed-p)
 
   (import os_net_abi :as abi)
   (import os_net_access :as acc)
@@ -454,4 +459,79 @@
   ;; Find the certified LoopbackBindSpec matching (client_dom, server_dom, family_bit, port), or nil.
   (def v3-find-loopback-bind ((ext NetBrokerV3Ext) (client-dom i64) (server-dom i64)
                               (family-bit i64) (port i64)) -> (? v6/LoopbackBindSpec)
-    (find-lb-loop (netbrokerv3ext-loopback-binds ext) client-dom server-dom family-bit port)))
+    (find-lb-loop (netbrokerv3ext-loopback-binds ext) client-dom server-dom family-bit port))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Shared Stateless HTTP, String & List Utilities (used by os_net_core_state)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff s starts with prefix pfx.
+  (def v3-str-has-prefix-p ((s str) (pfx str)) -> bool
+    (let ((pl (len pfx))) (and (fx>= (len s) pl) (equal (sub s 0 pl) pfx))))
+  ;; Pad hop-word list with zeros to length n (K9).
+  (def v3-pad8-loop ((xs (list i64)) (n i64) (acc-rev (list i64))) -> (list i64)
+    (cond ((fx<= n 0) (reverse acc-rev))
+          ((null xs) (v3-pad8-loop nil (fx- n 1) (cons 0 acc-rev)))
+          (t (v3-pad8-loop (cdr xs) (fx- n 1) (cons (car xs) acc-rev)))))
+  ;; Extract canonical error code prefix ("ERR_RIGHTS", "ERR_NOSYS", or "ERR_ARG") from os-net-url-parse Err.
+  (def v3-url-err-code ((e str)) -> str
+    (cond ((and (fx>= (len e) 10) (equal (sub e 0 10) "ERR_RIGHTS")) "ERR_RIGHTS")
+          ((and (fx>= (len e) 9) (equal (sub e 0 9) "ERR_NOSYS")) "ERR_NOSYS")
+          (t "ERR_ARG")))
+  ;; Choose milestone-based sanitized NetResult when source authority was lost before publication.
+  (def v3-sanitized-result-for-milestone ((ms i64)) -> abi/NetResult
+    (cond ((fx<= ms 0) (abi/NetErrClean)) ((fx= ms 1) (abi/NetErrReset)) (t (abi/NetErrIndeterminate))))
+  ;; Append chunk to the end of a list of published RX chunks (FIFO order, O(1) stack).
+  (def v3-append-chunk ((xs (list str)) (c str)) -> (list str)
+    (if (null xs) (list c) (reverse (cons c (reverse xs)))))
+  ;; True iff method is in the exact Section 6.4 allowlist (GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS).
+  (def v3-http-method-allowed-p ((method str)) -> bool
+    (or (equal method "GET") (equal method "HEAD") (equal method "POST")
+        (equal method "PUT") (equal method "DELETE") (equal method "PATCH") (equal method "OPTIONS")))
+  ;; Convert ASCII uppercase letters A..Z in s to lowercase a..z for case-insensitive header checks.
+  (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let* ((b (byte s i)) (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+        (ascii-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb lb)))))
+  ;; Return lowercase ASCII copy of s.
+  (def v3-ascii-lower ((s str)) -> str (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+  ;; True iff lowercase header name is reserved or forbidden for caller supply (exact Section 6.4 set).
+  (def v3-reserved-header-name-p ((lc str)) -> bool
+    (or (equal lc "host") (equal lc "content-length") (equal lc "transfer-encoding")
+        (equal lc "connection") (equal lc "keep-alive") (equal lc "te")
+        (equal lc "trailer") (equal lc "upgrade") (equal lc "expect") (equal lc "accept-encoding")
+        (and (fx>= (len lc) 6) (equal (sub lc 0 6) "proxy-"))))
+  ;; Append caller headers as "Name: Value\r\n" lines directly onto !strbuf (zero intermediate string).
+  (def v3-serialize-headers-loop ((hs (list (pair str str))) (sb !strbuf)) -> !strbuf
+    (if (null hs) sb
+      (let* ((p (car hs))
+             ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb (car p)) ": ") (cdr p)) "\r\n")))
+        (v3-serialize-headers-loop (cdr hs) sb1))))
+  ;; True iff string s contains ASCII byte target in s[i..n).
+  (def- str-has-byte-loop ((s str) (i i64) (n i64) (target i64)) -> bool
+    (cond ((fx>= i n) nil) ((fx= (byte s i) target) t) (t (str-has-byte-loop s (fx+ i 1) n target))))
+  ;; True iff string s contains ASCII byte target.
+  (def v3-str-has-byte-p ((s str) (target i64)) -> bool (str-has-byte-loop s 0 (len s) target))
+  ;; Count decimal digits of a non-negative integer without allocating a string.
+  (def- dec-digits-loop ((v i64) (acc i64)) -> i64
+    (if (fx< v 10) (fx+ acc 1) (dec-digits-loop (fx/ v 10) (fx+ acc 1))))
+  ;; Return decimal digit count of non-negative integer v.
+  (def v3-dec-digits ((v i64)) -> i64 (dec-digits-loop v 0))
+  ;; Sum serialized byte length of caller headers ("Name: Value\r\n") without allocating a string.
+  (def v3-sum-caller-hdr-len ((hs (list (pair str str))) (acc i64)) -> i64
+    (if (null hs) acc
+      (let ((p (car hs))) (v3-sum-caller-hdr-len (cdr hs) (fx+ acc (fx+ (fx+ (len (car p)) (len (cdr p))) 4))))))
+  ;; Accumulate packed NetResponseHead size (4 B offset + name + value per field) and field count.
+  (def- resp-head-budget-loop ((hs (list (pair str str))) (cnt i64) (packed i64) (max-f i64) (max-b i64)) -> bool
+    (cond ((or (fx> cnt max-f) (fx> packed max-b)) nil) ((null hs) t)
+          (t (let ((p (car hs)))
+               (resp-head-budget-loop (cdr hs) (fx+ cnt 1) (fx+ packed (fx+ (fx+ (len (car p)) (len (cdr p))) 4)) max-f max-b)))))
+  ;; True iff hd fits within max-f fields and max-b packed bytes.
+  (def v3-resp-head-budget-ok-p ((hd abi/NetResponseHead) (max-f i64) (max-b i64)) -> bool
+    (resp-head-budget-loop (abi/netresponsehead-headers hd) 0 8 max-f max-b))
+  ;; True iff integer x appears in list xs.
+  (def v3-int-member-p ((x i64) (xs (list i64))) -> bool
+    (cond ((null xs) nil) ((fx= x (car xs)) t) (t (v3-int-member-p x (cdr xs)))))
+  ;; True iff dma-doms contains any domain ID other than kernel-dom (interim K18 rule, Section 2.5).
+  (def v3-has-non-kernel-dma-p ((xs (list i64)) (kernel-dom i64)) -> bool
+    (cond ((null xs) nil) ((not (fx= (car xs) kernel-dom)) t) (t (v3-has-non-kernel-dma-p (cdr xs) kernel-dom)))))
