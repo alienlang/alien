@@ -1999,7 +1999,11 @@
     (xrt-mk-job 'temp-cmd "u8-vec-fbip-freeze-copy" ""
       (vec repo need-cd "u8fbip" (xrt-aln-script repo "tests/compiler/u8_vec_fbip_freeze_copy_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "ipa-ub-bmi2-select" ""
-      (vec repo need-cd "w10snd" (xrt-aln-script repo "tests/compiler/ipa_ub_bmi2_select_test.aln" nil) env-s))
+      (vec repo need-cd "w10snd" (xrt-aln-script repo "tests/compiler/ipa_ub_bmi2_select_test.aln" nil) env-s)))))
+
+;; Build Wave 1 tail compiler hardening and microarchitecture verification jobs in deterministic order.
+(def- xrt-wave1-core-tail-jobs (repo need-cd env-s)
+  (list
     (xrt-mk-job 'temp-cmd "w13-rodata-mask-bce-nhr" ""
       (vec repo need-cd "w13bce" (xrt-aln-script repo "tests/compiler/w13_rodata_mask_bce_nhr_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "bytes-find-html-special" ""
@@ -2007,11 +2011,7 @@
     (xrt-mk-job 'temp-cmd "p3-par-o2-a64-xao" ""
       (vec repo need-cd "p3t4" (xrt-aln-script repo "tests/compiler/p3_par_o2_a64_xao_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p4-modcache-macho" ""
-      (vec repo need-cd "p4t3" (xrt-aln-script repo "tests/compiler/p4_modcache_macho_test.aln" nil) env-s)))))
-
-;; Build Wave 1 tail compiler hardening and microarchitecture verification jobs in deterministic order.
-(def- xrt-wave1-core-tail-jobs (repo need-cd env-s)
-  (list
+      (vec repo need-cd "p4t3" (xrt-aln-script repo "tests/compiler/p4_modcache_macho_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p5-diag-macro-link" ""
       (vec repo need-cd "p5t4" (xrt-aln-script repo "tests/compiler/p5_diag_macro_link_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p6-warn-zero-waiver-xao-dbg" ""
