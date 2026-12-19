@@ -9,7 +9,9 @@
           Matrix matrix-p make-matrix matrix-a matrix-b matrix-c matrix-d matrix-e matrix-f
           mat-id mat-translate mat-scale mat-rotate mat-rotate-deg mat-skew-x mat-skew-y
           mat-mul mat-apply-x mat-apply-y mat-invert mat-finite? mat-max-scale
-          parse-f64-scan)
+          parse-f64-scan
+          all-opq-i32 init-iota! build-cp-lut
+          walk-edge-safe-rows!)
 
   ;; Mathematical constant pi.
   (def pi () -> f64
@@ -490,4 +492,180 @@
                  (let ((v (f64 (sub s pos fin))))
                    (if (f64-finite? v)
                      (values t v fin)
-                     (values nil 0.0 fin))))))))))))
+                     (values nil 0.0 fin)))))))))))
+
+  ;; ============================================================
+  ;; Early-Exit Opacity Check & Shared Scanline Helpers
+  ;; ============================================================
+
+  ;; Bitwise-AND reduction over px[i..end) (16-wide SIMD vectorized) checking that every pixel has alpha == 255.
+  (def- all-opq-chunk ((px &i32-vec) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc (all-opq-chunk px (fx+ i 1) end (fxand acc (i32-vec-ref px i)))))
+
+  ;; Checks whether every pixel in px[i..n) has alpha == 255 (signed i32 >> 24 == -1): exits in O(1) at px[i] on
+  ;; transparent canvases, then scans in 4096-pixel vectorized chunks with early exit on the first non-opaque chunk.
+  (def all-opq-i32 ((px &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i n) acc)
+      ((not (fx= (fxshr (i32-vec-ref px i) 24) -1)) 0)
+      (t (let* ((e0 (fx+ i 4096))
+                (end (if (fx< e0 n) e0 n))
+                (r (all-opq-chunk px i end acc)))
+           (if (not (fx= (fxshr r 24) -1)) 0 (all-opq-i32 px end n r))))))
+
+  ;; Initializes iota[i..n) = (f64 i) once per fill-ops batch for 8-wide zmm radial distance evaluation.
+  (def init-iota! ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) v (init-iota! (f64-vec-set v i (f64 i)) (fx+ i 1) n)))
+
+  ;; Fills fused 513-lane gradient table: cpl[0..255] = packed rb32|ga32<<32 for KB-LUT-BCE zero-bounds-check gathers,
+  ;; cpl[256..511] = SWAR blend words, cpl[512] = uniform inv in [1..254] (0 if all opaque, -1 if varying alpha).
+  (def- cp-lut-loop ((out !i64-vec) (lut i64-vec) (i i64) (ua i64)) -> i64-vec
+    (cond
+      ((fx>= i 256)
+       (i64-vec-set out 512 (cond ((fx= ua 255) 0) ((and (fx> ua 0) (fx< ua 255)) (fx- 255 ua)) (t -1))))
+      ((not (fixnump (i64-vec-ref lut i))) (i64-vec-make 0 0))
+      (t (let* ((pw (i64-vec-ref lut i))
+                (sr (fxand pw 255)) (sg (fxand (fxshr pw 8) 255))
+                (sb (fxand (fxshr pw 16) 255)) (sa (fxand (fxshr pw 24) 255))
+                (ua1 (cond ((fx= i 0) sa) ((fx= ua sa) ua) (t -1)))
+                (rb32 (fxor (fx+ (fx* sr sa) 128) (fxshl (fx+ (fx* sb sa) 128) 16)))
+                (g16 (fx+ (fx* sg sa) 128))
+                (cw (fxor rb32 (fxor (fxshl g16 32) (fxshl (fx- 255 sa) 48))))
+                (ga32 (fxor g16 (fxshl (fx+ (fx* 255 sa) 128) 16)))
+                ((o1 !i64-vec) (i64-vec-set out i (u64->i64 (u64-or rb32 (u64-shl ga32 32)))))
+                ((o2 !i64-vec) (i64-vec-set o1 (fx+ i 256) cw)))
+           (cp-lut-loop o2 lut (fx+ i 1) ua1)))))
+
+  ;; Builds fused 513-lane gradient blend+gather table in one pass (integer-only signature, zero f64 thunk overhead).
+  (def build-cp-lut ((lut i64-vec)) -> i64-vec
+    (if (fx< (i64-vec-len lut) 256) (i64-vec-make 0 0) (cp-lut-loop (i64-vec-make 513 0) lut 0 0)))
+
+  ;; Clamped unboxed integer floor for cold extreme-slope edge fallback.
+  (def- safe-floor-i ((x f64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((not (f64> x (f64 lo))) lo)
+      ((not (f64< x (f64 hi))) hi)
+      (t (let* ((ti0 (f64->int (f64* x 1.0)))
+                (ti (if (fixnump ti0) (fx+ ti0 0) 0))
+                (fi (if (f64< x (f64 ti)) (fx- ti 1) ti)))
+           (cond ((fx< fi lo) lo) ((fx> fi hi) hi) (t fi))))))
+
+  ;; Walks horizontal pixel columns [cx, ex) across one scanline (cold extreme-slope fallback).
+  (def- walk-cols! ((delta !f64-vec) (row-off i64) (bx0 i64) (bx1 i64)
+                    (cx f64) (ex f64) (ix i64) (sh-per-x f64)) -> !f64-vec
+    (if (or (not (f64< cx ex)) (fx>= ix bx1))
+      delta
+      (let ((nx0 (f64 (fx+ ix 1)))
+            (idx (fx+ row-off (fx- ix bx0))))
+        (if (f64< ex nx0)
+          (let* ((sub-h (f64* (f64- ex cx) sh-per-x))
+                 (fx (f64- (f64* 0.5 (f64+ cx ex)) (f64 ix)))
+                 (a-in (f64* sub-h (f64- 1.0 fx)))
+                 ((delta !f64-vec) (f64-vec-set delta idx (f64+ (f64-vec-ref delta idx) a-in))))
+            (f64-vec-set delta (fx+ idx 1) (f64+ (f64-vec-ref delta (fx+ idx 1)) (f64- sub-h a-in))))
+          (let* ((sub-h (f64* (f64- nx0 cx) sh-per-x))
+                 (fx (f64- (f64* 0.5 (f64+ cx nx0)) (f64 ix)))
+                 (a-in (f64* sub-h (f64- 1.0 fx)))
+                 ((delta !f64-vec) (f64-vec-set delta idx (f64+ (f64-vec-ref delta idx) a-in)))
+                 ((delta !f64-vec) (f64-vec-set delta (fx+ idx 1) (f64+ (f64-vec-ref delta (fx+ idx 1)) (f64- sub-h a-in)))))
+            (walk-cols! delta row-off bx0 bx1 nx0 ex (fx+ ix 1) sh-per-x))))))
+
+  ;; Cold overflow-safe ordered scanline deposit for extreme-slope edges.
+  (def- accum-row-ord! ((delta !f64-vec) (row-off i64) (bx0 i64) (bx1 i64)
+                         (fbx0 f64) (fbx1 f64) (lx f64) (rx f64) (sh f64)) -> !f64-vec
+    (cond
+      ((or (not (f64= (f64- lx lx) 0.0)) (not (f64= (f64- rx rx) 0.0)) (not (f64= (f64- sh sh) 0.0))) delta)
+      ((not (f64> rx fbx0)) (f64-vec-set delta row-off (f64+ (f64-vec-ref delta row-off) sh)))
+      ((not (f64< lx fbx1)) delta)
+      (t
+       (let ((span (f64- rx lx)))
+         (cond
+           ((not (f64= (f64- span span) 0.0))
+            (let* ((hspan (f64- (f64* rx 0.5) (f64* lx 0.5)))
+                   (fleft (if (f64> hspan 0.0) (f64/ (f64- (f64* fbx0 0.5) (f64* lx 0.5)) hspan) 0.0)))
+              (if (and (f64> fleft 0.0) (f64< fleft 1.0))
+                (f64-vec-set delta row-off (f64+ (f64-vec-ref delta row-off) (f64* sh fleft)))
+                delta)))
+           ((f64< span 1.0e-9)
+            (let ((mid (f64* 0.5 (f64+ lx rx))))
+              (cond
+                ((f64< mid fbx0) (f64-vec-set delta row-off (f64+ (f64-vec-ref delta row-off) sh)))
+                ((not (f64< mid fbx1)) delta)
+                (t (let* ((ix (safe-floor-i mid bx0 (fx- bx1 1)))
+                          (fx0 (f64- mid (f64 ix)))
+                          (idx (fx+ row-off (fx- ix bx0))))
+                     (cond
+                       ((not (f64> fx0 0.0)) (f64-vec-set delta idx (f64+ (f64-vec-ref delta idx) sh)))
+                       ((not (f64< fx0 1.0)) (f64-vec-set delta (fx+ idx 1) (f64+ (f64-vec-ref delta (fx+ idx 1)) sh)))
+                       (t (let* ((a-in (f64* sh (f64- 1.0 fx0)))
+                                 ((delta !f64-vec) (f64-vec-set delta idx (f64+ (f64-vec-ref delta idx) a-in))))
+                            (f64-vec-set delta (fx+ idx 1)
+                                         (f64+ (f64-vec-ref delta (fx+ idx 1)) (f64- sh a-in)))))))))))
+           (t
+            (let* ((ix0 (safe-floor-i lx (fx- bx0 1) bx1))
+                   (ix1 (safe-floor-i rx (fx- bx0 1) bx1)))
+              (if (and (fx= ix0 ix1) (fx>= ix0 bx0) (fx< ix0 bx1))
+                (let* ((mid (f64* 0.5 (f64+ lx rx)))
+                       (fx0 (f64- mid (f64 ix0)))
+                       (idx (fx+ row-off (fx- ix0 bx0)))
+                       (a-in (f64* sh (f64- 1.0 fx0)))
+                       ((delta !f64-vec) (f64-vec-set delta idx (f64+ (f64-vec-ref delta idx) a-in))))
+                  (f64-vec-set delta (fx+ idx 1) (f64+ (f64-vec-ref delta (fx+ idx 1)) (f64- sh a-in))))
+                (let ((sh-per-x (f64/ sh span)))
+                  (cond
+                    ((not (f64= (f64- sh-per-x sh-per-x) 0.0)) delta)
+                    ((f64< lx fbx0)
+                     (let* ((lsh (f64* (f64- fbx0 lx) sh-per-x))
+                            ((delta !f64-vec)
+                             (if (f64= (f64- lsh lsh) 0.0)
+                               (f64-vec-set delta row-off (f64+ (f64-vec-ref delta row-off) lsh))
+                               delta)))
+                       (if (f64> rx fbx1)
+                         (walk-cols! delta row-off bx0 bx1 fbx0 fbx1 bx0 sh-per-x)
+                         (walk-cols! delta row-off bx0 bx1 fbx0 rx bx0 sh-per-x))))
+                    (t
+                     (let ((six (safe-floor-i lx bx0 (fx- bx1 1))))
+                       (if (f64> rx fbx1)
+                         (walk-cols! delta row-off bx0 bx1 lx fbx1 six sh-per-x)
+                         (walk-cols! delta row-off bx0 bx1 lx rx six sh-per-x))))))))))))))
+
+  ;; Overflow-free convex x interpolation along edge (ax0, ay0) -> (bx0p, by0p) at y, clamped to [fbx0-1, fbx1+1].
+  (def- safe-edge-x ((ax0 f64) (ay0 f64) (bx0p f64) (by0p f64) (y f64) (fbx0 f64) (fbx1 f64)) -> f64
+    (let* ((dy (f64- by0p ay0))
+           (t0 (if (and (f64= (f64- dy dy) 0.0) (f64> dy 0.0))
+                 (f64/ (f64- y ay0) dy)
+                 (let ((hdy (f64- (f64* by0p 0.5) (f64* ay0 0.5))))
+                   (if (f64> hdy 0.0) (f64/ (f64- (f64* y 0.5) (f64* ay0 0.5)) hdy) 0.0))))
+           (t1 (cond ((not (f64> t0 0.0)) 0.0) ((not (f64< t0 1.0)) 1.0) (t t0)))
+           (xv (f64+ (f64* ax0 (f64- 1.0 t1)) (f64* bx0p t1)))
+           (lo (f64- fbx0 1.0))
+           (hi (f64+ fbx1 1.0)))
+      (cond
+        ((not (f64= (f64- xv xv) 0.0)) (if (f64> xv 0.0) hi lo))
+        ((f64< xv lo) lo)
+        ((f64> xv hi) hi)
+        (t xv))))
+
+  ;; Row-by-row overflow-free edge walker for extreme-slope or extreme-coordinate edges (|dx/dy| >= 1e12).
+  (def walk-edge-safe-rows! ((delta !f64-vec) (stride i64) (sy0 i64) (bx0 i64) (bx1 i64)
+                             (fbx0 f64) (fbx1 f64) (ax0 f64) (ay0 f64) (bx0p f64) (by0p f64)
+                             (ay f64) (by f64) (dir f64) (y i64) (y1 i64)) -> !f64-vec
+    (if (fx>= y y1)
+      delta
+      (let* ((fy (f64 y)) (fy1 (f64 (fx+ y 1)))
+             (ry0 (if (f64> fy ay) fy ay))
+             (ry1 (if (f64< fy1 by) fy1 by))
+             (h (f64- ry1 ry0)))
+        (if (not (f64> h 0.0))
+          (walk-edge-safe-rows! delta stride sy0 bx0 bx1 fbx0 fbx1 ax0 ay0 bx0p by0p ay by dir (fx+ y 1) y1)
+          (let* ((sx0 (safe-edge-x ax0 ay0 bx0p by0p ry0 fbx0 fbx1))
+                 (sx1 (safe-edge-x ax0 ay0 bx0p by0p ry1 fbx0 fbx1))
+                 (roff (fx+ (fx* (fx- y sy0) stride) 2))
+                 (sh (f64* dir h))
+                 ((delta !f64-vec) (f64-vec-set delta (fx- roff 2) (f64 (fx- bx1 bx0))))
+                 ((delta !f64-vec) (f64-vec-set delta (fx- roff 1) fbx1))
+                 ((delta !f64-vec)
+                  (if (f64< sx0 sx1)
+                    (accum-row-ord! delta roff bx0 bx1 fbx0 fbx1 sx0 sx1 sh)
+                    (accum-row-ord! delta roff bx0 bx1 fbx0 fbx1 sx1 sx0 sh))))
+            (walk-edge-safe-rows! delta stride sy0 bx0 bx1 fbx0 fbx1 ax0 ay0 bx0p by0p ay by dir (fx+ y 1) y1)))))))
