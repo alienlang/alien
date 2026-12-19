@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 390 400" width="390" height="400" role="img" aria-label="AlienTrain-GPU H100 (sm_90a): 5/5 #1 vs PyTorch">
+  <style>
+    .t{font:700 13.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}
+    .sub{font:400 10px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}
+    .s{font:600 11px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}
+    .l{font:500 10.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}
+    .v{font:600 10px ui-monospace,SFMono-Regular,Menlo,monospace}
+    .p{font:700 9.5px ui-monospace,SFMono-Regular,Menlo,monospace}
+    .n{font:400 9.2px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}
+  </style>
+  <rect x="0.5" y="0.5" width="389" height="399" rx="10" fill="#ffffff" stroke="#d0d7de"/>
+  <text x="16" y="24" class="t" fill="#1f2328">AlienTrain-GPU H100 (sm_90a): 5/5 #1 vs PyTorch</text>
+  <text x="16" y="39" class="sub" fill="#59636e">BF16+FP32 master, ABBA/BAAB vs PyTorch 2.17 + torch.compile (higher = better)</text>
+  <line x1="16" y1="48" x2="374" y2="48" stroke="#d0d7de" stroke-width="1"/>
+  <text x="16" y="68" class="s" fill="#1f2328">W1: 1B Pretrain (no ckpt)</text>
+  <text x="16" y="80" class="n" fill="#59636e">Cold start 60.8x faster  |  -9.19 GiB VRAM</text>
+  <rect x="308" y="58" width="66" height="16" rx="8" fill="#dafbe1"/>
+  <text x="341" y="69" text-anchor="middle" class="p" fill="#116329">1.005x</text>
+  <text x="16" y="96" class="l" fill="#1f2328">AlienTrain</text>
+  <rect x="84" y="86" width="184" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="84" y="86" width="184" height="12" rx="3" fill="#1a7f37"/>
+  <text x="374" y="96" text-anchor="end" class="v" fill="#1a7f37">53,971 tok/s</text>
+  <text x="16" y="113" class="l" fill="#59636e">PyTorch TC</text>
+  <rect x="84" y="103" width="184" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="84" y="103" width="183" height="12" rx="3" fill="#0969da"/>
+  <text x="374" y="113" text-anchor="end" class="v" fill="#59636e">53,696 tok/s</text>
+  <text x="16" y="132" class="s" fill="#1f2328">W1: 1B Pretrain (full ckpt)</text>
+  <text x="16" y="144" class="n" fill="#59636e">Cold start 68.1x faster  |  -5.47 GiB VRAM</text>
+  <rect x="308" y="122" width="66" height="16" rx="8" fill="#dafbe1"/>
+  <text x="341" y="133" text-anchor="middle" class="p" fill="#116329">1.028x</text>
+  <text x="16" y="160" class="l" fill="#1f2328">AlienTrain</text>
+  <rect x="84" y="150" width="184" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="84" y="150" width="184" height="12" rx="3" fill="#1a7f37"/>
+  <text x="374" y="160" text-anchor="end" class="v" fill="#1a7f37">46,276 tok/s</text>
+  <text x="16" y="177" class="l" fill="#59636e">PyTorch TC</text>
+  <rect x="84" y="167" width="184" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="84" y="167" width="179" height="12" rx="3" fill="#0969da"/>
+  <text x="374" y="177" text-anchor="end" class="v" fill="#59636e">45,023 tok/s</text>
+  <text x="16" y="196" class="s" fill="#1f2328">W2: 3B Pretrain (full ckpt)</text>
+  <text x="16" y="208" class="n" fill="#59636e">Cold start 85.8x faster  |  +0.91 GiB VRAM</text>
+  <rect x="308" y="186" width="66" height="16" rx="8" fill="#dafbe1"/>
+  <text x="341" y="197" text-anchor="middle" class="p" fill="#116329">1.067x</text>
+  <text x="16" y="224" class="l" fill="#1f2328">AlienTrain</text>
+  <rect x="84" y="214" width="184" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="84" y="214" width="184" height="12" rx="3" fill="#1a7f37"/>
+  <text x="374" y="224" text-anchor="end" class="v" fill="#1a7f37">16,151 tok/s</text>
+  <text x="16" y="241" class="l" fill="#59636e">PyTorch TC</text>
+  <rect x="84" y="231" width="184" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="84" y="231" width="172" height="12" rx="3" fill="#0969da"/>
+  <text x="374" y="241" text-anchor="end" class="v" fill="#59636e">15,131 tok/s</text>
+  <text x="16" y="260" class="s" fill="#1f2328">W3: 8B LoRA Fine-Tune</text>
+  <text x="16" y="272" class="n" fill="#59636e">Cold start 24.3x faster  |  -13.76 GiB VRAM</text>
+  <rect x="308" y="250" width="66" height="16" rx="8" fill="#dafbe1"/>
+  <text x="341" y="261" text-anchor="middle" class="p" fill="#116329">1.096x</text>
+  <text x="16" y="288" class="l" fill="#1f2328">AlienTrain</text>
+  <rect x="84" y="278" width="184" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="84" y="278" width="184" height="12" rx="3" fill="#1a7f37"/>
+  <text x="374" y="288" text-anchor="end" class="v" fill="#1a7f37">11,175 tok/s</text>
+  <text x="16" y="305" class="l" fill="#59636e">PyTorch TC</text>
+  <rect x="84" y="295" width="184" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="84" y="295" width="168" height="12" rx="3" fill="#0969da"/>
+  <text x="374" y="305" text-anchor="end" class="v" fill="#59636e">10,195 tok/s</text>
+  <text x="16" y="324" class="s" fill="#1f2328">W4: 8B GRPO RL Step</text>
+  <text x="16" y="336" class="n" fill="#59636e">Cold start 12.5x faster  |  -14.44 GiB VRAM</text>
+  <rect x="308" y="314" width="66" height="16" rx="8" fill="#dafbe1"/>
+  <text x="341" y="325" text-anchor="middle" class="p" fill="#116329">1.096x</text>
+  <text x="16" y="352" class="l" fill="#1f2328">AlienTrain</text>
+  <rect x="84" y="342" width="184" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="84" y="342" width="184" height="12" rx="3" fill="#1a7f37"/>
+  <text x="374" y="352" text-anchor="end" class="v" fill="#1a7f37">9,171 tok/s</text>
+  <text x="16" y="369" class="l" fill="#59636e">PyTorch TC</text>
+  <rect x="84" y="359" width="184" height="12" rx="3" fill="#eaeef2"/>
+  <rect x="84" y="359" width="168" height="12" rx="3" fill="#0969da"/>
+  <text x="374" y="369" text-anchor="end" class="v" fill="#59636e">8,369 tok/s</text>
+  <text x="16" y="388" class="n" fill="#59636e">Source: bench/ml/train/results_h100.json | 63/63 Lean 4 proofs | 92/92 0-spill kernels</text>
+</svg>
