@@ -2978,5 +2978,6 @@
          (m6b (xa-air-mk-mod "m6" nil fs6 nil))
          (ok6 (and (car (xa-air-verify-mod-opts m6b nil))
                    (xa-be-wasm-sw-verify-ssa-fn (nth 1 fs6))))
-         (ok7 (xa-be-wasm-st-sw-guard-checks)))
-    (and ok1 ok2 ok3 ok4 ok5 ok6 ok7)))
+         (ok7 (xa-be-wasm-st-sw-guard-checks))
+         (ok8 (xa-be-wasm-st-sw-hardening-checks)))
+    (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8)))
