@@ -1831,12 +1831,12 @@
       (let (((sb !strbuf) (strbuf-new 3)))
         (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fx+ 48 sid)) 58) (fx+ 48 oid))))
       (cat (str sid) ":" (str oid))))
-  ;; Single-pass 52-bit counter fold callbacks for non-delta Space checks (zero key-list allocation).
+  ;; Single-pass 52-bit unsigned [0..2^52-1] counter fold callbacks (rejects negatives and >= 2^52 in one shift).
   (def- entry-ctr-ok-f ((ok bool) (k i64) (om ObjectMeta)) -> bool
-    (and ok (fx<= (objectmeta-policy-epoch om) 4503599627370495) (fx<= (objectmeta-rev om) 4503599627370495)
-            (fx<= (objectmeta-created-ms om) 4503599627370495) (fx<= (objectmeta-updated-ms om) 4503599627370495)))
+    (and ok (fx= (fxshr (fxor (fxor (objectmeta-policy-epoch om) (objectmeta-rev om))
+                              (fxor (objectmeta-created-ms om) (objectmeta-updated-ms om))) 52) 0)))
   (def- floor-ctr-ok-f ((ok bool) (k i64) (pf PolicyFloor)) -> bool
-    (and ok (fx<= (policyfloor-max-policy-epoch pf) 4503599627370495)))
+    (and ok (fx= (fxshr (policyfloor-max-policy-epoch pf) 52) 0)))
   ;; O(|oids|) 52-bit counter check over touched oids in entries & policy-floors.
   (def- oids-ctrs-ok-p ((oids (list i64)) (es (map i64 ObjectMeta)) (fls (map i64 PolicyFloor))) -> bool
     (if (null oids) t
@@ -1848,8 +1848,8 @@
   (def- space-ctrs-ok-one ((k i64) (v SpaceState) (psp (? SpaceState)) (dsid i64) (doids (list i64))) -> bool
     (if (and (not (null psp)) (eq v psp)) t
       (let ((es (spacestate-entries v)) (fls (spacestate-policy-floors v)))
-        (and (fx<= (spacestate-space-gen v) 4503599627370495) (fx<= (spacestate-snap-op-seq v) 4503599627370495)
-             (fx<= (spacestate-next-obj-id v) 4503599627370495) (fx<= (spacestate-obj-epoch v) 4503599627370495)
+        (and (fx= (fxshr (fxor (fxor (spacestate-space-gen v) (spacestate-snap-op-seq v))
+                               (fxor (spacestate-next-obj-id v) (spacestate-obj-epoch v))) 52) 0)
              (if (and (not (null psp)) (fx= k dsid) (not (null doids))
                       (fx< (fx* (len doids) 2) (fx+ (len es) (len fls))))
                (oids-ctrs-ok-p doids es fls)
@@ -1859,7 +1859,8 @@
   (def os-fs-pub-counters-ok-p-delta ((sb-seq i64) (next-seq i64) (n-recs i64) (new-nsid i64)
                                       (new-spaces (map i64 SpaceState)) (prev (? (map i64 SpaceState)))
                                       (dsid i64) (doids (list i64))) -> bool
-    (and (fx< sb-seq 4503599627370495) (fx<= (fx+ next-seq n-recs) 4503599627370495) (fx<= new-nsid 4503599627370495)
+    (and (fx= (fxshr (fxor (fxor sb-seq next-seq) (fxor n-recs new-nsid)) 52) 0)
+         (fx< sb-seq 4503599627370495) (fx<= (fx+ next-seq n-recs) 4503599627370495)
          (if (and (fx= (len new-spaces) 1) (fx> dsid 0))
            (let ((v (get-or new-spaces dsid nil)))
              (if (not (null v))
