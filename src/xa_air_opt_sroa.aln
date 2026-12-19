@@ -2367,7 +2367,7 @@
          (sel-pos (nth 0 sm)) (sel-nm (nth 1 sm)) (shl-by-p (nth 2 sm)) (prep (nth 3 sm)) (f60-1 (nth 4 sm))
          (er (xa-air-uiv2-rw-edges blocks 0 nb hname sel-pos sel-nm valtbl idom 0 (map) (map)))
          (add-m0 (nth 0 er)) (tm-m (nth 1 er)) (tid0 (nth 2 er))
-         (pre-b (get idom hbid)) (hblk (vec-ref blocks hbid)) (hiv (xa-air-blk-insts hblk))
+         (pre-b (xa-air-opt-dp-idom-at idom hbid)) (hblk (vec-ref blocks hbid)) (hiv (xa-air-blk-insts hblk))
          (hr (if (and (not (null body-ks)) (not (null pre-b)) (not (fx= pre-b hbid)))
                (xa-air-uiv2-hoist-inv-fix hiv 0 (vec-len hiv) pre-b hbid valtbl idom shl-by-p
                  (xa-air-uiv2-collect-fix-ops hiv 0 (vec-len hiv) (map)) tid0 nil (map) (map))
@@ -2563,7 +2563,7 @@
     (if (or (fx<= rem 0) (fx< nb 3) (not (xa-air-opt-loop-enabled-p fn)) (xa-air-opt-has-handler-p blocks 0 nb)
             (and (numberp caps) (not (fx= (fxand caps 512) 0)) (xa-air-uiv2-has-r3-ffi-p blocks 0 nb)))
       (cons fn f60-m)
-      (let* ((blkidx (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri blocks blkidx))
+      (let* ((blkidx (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri-iv blocks blkidx))
              (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
         (if (xa-air-opt-rpo-has-hcase-p rpo blocks) (cons fn f60-m)
           (let* ((be-m (xa-air-cs-back-edges rpo blocks blkidx idom (map)))
@@ -2823,7 +2823,7 @@
 ;; Build `idom` child-list map `parent -> (child ...)` in O(B) for O(1) Euler-tour dominance queries.
 (def- xa-air-r2bs-dom-ch ((b i64) (nb i64) idom ch-m)
   (if (fx>= b nb) ch-m
-    (let ((p (get idom b)))
+    (let ((p (xa-air-opt-dp-idom-at idom b)))
       (xa-air-r2bs-dom-ch (fx+ b 1) nb idom
         (if (and (numberp p) (not (fx= p b))) (put ch-m p (cons b (get ch-m p))) ch-m)))))
 

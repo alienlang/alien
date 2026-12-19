@@ -2308,25 +2308,44 @@
          (privs (xa-air-l-rcc-name-set (xa-air-m4b-inline-private names (xa-cmod-xcmlocals cmod) exports nil) nil)))
     (if (null names) (map) (xa-air-m4b-o1-leaf-ast-loop names (xa-cmod-xcmfuns cmod) (xa-cmod-utbl cmod) privs (map)))))
 
-;; True when every instruction in `insts` is strictly trap-free (never traps at runtime, so `-O1` backtraces never drop
-;; a frame): pure arithmetic/compare on proven params, `h.const`, `h.f64.box`/`unbox`, and compiler struct `l.load`.
-(def- xa-air-m4b-o1-trapfree-insts-p (insts i n vt)
+;; True when every operand in `args` is proven `i64`/`fix` (or `f64`/`imm-f` when `allow-f64`) via `vt`.
+(def- xa-air-m4b-o1-args-num-p (args vt allow-f64)
+  (if (null args) t
+    (let* ((a (car args)) (tg (if (pairp a) (car a) nil))
+           (ok (cond ((eq tg 'imm-i) t) ((and allow-f64 (eq tg 'imm-f)) t)
+                 ((eq tg 'var)
+                  (let* ((ve (get vt (cadr a))) (ty (if (null ve) "" (str (nth 1 ve)))) (fs (if (null ve) nil (nth 2 ve))))
+                    (or (equal ty "i64") (xa-air-v-has-fact-p fs "fix")
+                        (and allow-f64 (or (equal ty "f64") (xa-air-opt-h-facts-satisfy-p fs "f64")))))) (t nil))))
+      (if ok (xa-air-m4b-o1-args-num-p (cdr args) vt allow-f64) nil))))
+
+;; True when every instruction in `insts` is strictly trap-free (never traps at runtime, preserving `-O1` backtraces).
+(def- xa-air-m4b-o1-trapfree-insts-p (insts i n vt blocks)
   (if (fx>= i n) t
     (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins))
            (ok (cond
-                 ((xa-set-has op " h.const h.f64.box h.null? h.truthy? h.eq h.fx.add h.fx.sub h.fx.mul h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.fx.lt h.fx.le h.fx.gt h.fx.ge h.fx.eq ")
-                  t)
+                 ((xa-set-has op " h.const h.f64.box h.null? h.truthy? h.not h.eq h.pair? h.vec? h.num? h.fix? h.sym? h.str? h.map? h.bool? h.f64? h.i64-vec? h.f64-vec? h.i32-vec? h.f32-vec? h.u8-vec? h.clo? ") t)
+                 ((xa-set-has op " h.fx.add h.fx.sub h.fx.mul h.fx.and h.fx.or h.fx.xor h.fx.shl h.fx.shr h.fx.lt h.fx.le h.fx.gt h.fx.ge h.fx.eq ")
+                  (xa-air-m4b-o1-args-num-p args vt nil))
                  ((and (equal op "h.f64.unbox") (pairp args) (eq (xa-air-v-op-tag (car args)) 'var))
-                  (let* ((v (xa-air-v-op-arg1 (car args))) (ve (get vt v)) (dop (if (null ve) "" (nth 5 ve))))
-                    (or (equal dop "h.f64.box") (equal dop "call.rt")
-                        (xa-air-opt-h-facts-satisfy-p (if (null ve) nil (nth 2 ve)) "f64"))))
-                 ((and (equal op "l.load") (fx= (xa-list-len args) 3) (eq (xa-air-v-op-tag (nth 1 args)) 'var)
-                       (equal (xa-air-v-op-arg1 (nth 1 args)) "__xa_sv"))
-                  t)
+                  (let* ((ve (get vt (xa-air-v-op-arg1 (car args)))) (dop (if (null ve) "" (nth 5 ve))))
+                    (or (equal dop "h.f64.box") (xa-air-opt-h-facts-satisfy-p (if (null ve) nil (nth 2 ve)) "f64")
+                        (and (equal dop "call.rt")
+                             (let ((bi (nth 3 ve)) (ii (nth 4 ve)))
+                               (and (numberp bi) (fx>= bi 0) (fx< bi (vec-len blocks)) (numberp ii) (fx>= ii 0)
+                                    (let ((iv (xa-air-blk-insts (vec-ref blocks bi))))
+                                      (and (fx< ii (vec-len iv))
+                                           (let ((as (xa-air-inst-args (vec-ref iv ii))))
+                                             (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
+                                                  (xa-set-has (str (xa-air-v-op-arg1 (car as))) " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc ")))))))))))
+                 ((and (equal op "l.load") (fx= (xa-list-len args) 3) (eq (xa-air-v-op-tag (nth 1 args)) 'var) (equal (xa-air-v-op-arg1 (nth 1 args)) "__xa_sv")) t)
                  ((and (equal op "call.rt") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
-                  (xa-set-has (str (xa-air-v-op-arg1 (car args))) " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_null rt_b_eq "))
+                  (let ((cn (str (xa-air-v-op-arg1 (car args)))))
+                    (or (equal cn "rt_b_null") (equal cn "rt_b_eq")
+                        (and (xa-set-has cn " rt_b_f64_add rt_b_f64_sub rt_b_f64_mul rt_b_f64_div rt_b_f64_sqrt rt_b_f64_floor rt_b_f64_ceil rt_b_f64_trunc rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq ")
+                             (xa-air-m4b-o1-args-num-p (cdr args) vt t)))))
                  (t nil))))
-      (if ok (xa-air-m4b-o1-trapfree-insts-p insts (fx+ i 1) n vt) nil))))
+      (if ok (xa-air-m4b-o1-trapfree-insts-p insts (fx+ i 1) n vt blocks) nil))))
 
 ;; True when all blocks of `fn` use only strictly trap-free ops and non-trapping terminators.
 (def- xa-air-m4b-o1-leaf-blks-p (blocks b nb vt)
@@ -2334,17 +2353,18 @@
     (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (term (xa-air-blk-term blk))
            (top (if (null term) "" (str (xa-air-term-op term)))))
       (if (and (or (equal top "ret") (equal top "jump") (equal top "br") (equal top "switch"))
-               (xa-air-m4b-o1-trapfree-insts-p iv 0 (vec-len iv) vt))
+               (xa-air-m4b-o1-trapfree-insts-p iv 0 (vec-len iv) vt blocks))
         (xa-air-m4b-o1-leaf-blks-p blocks (fx+ b 1) nb vt)
         nil))))
 
-;; True when every parameter of a trap-free `-O1` leaf has a statically proven scalar/struct type (never trapping on entry).
+;; True when every parameter of a trap-free `-O1` leaf has either an unguarded `val` type or a statically proven
+;; scalar/struct type (never trapping on entry).
 (def- xa-air-m4b-o1-trapfree-params-p (ps)
   (cond
     ((null ps) t) ((not (pairp (car ps))) nil)
     ((let ((nm (xa-air-v-param-name (car ps))) (ty (str (xa-air-v-param-type (car ps))))
            (fs (xa-air-v-param-facts (car ps))))
-       (or (equal ty "f64") (equal ty "i64") (equal ty "b1")
+       (or (and (equal ty "val") (null fs)) (equal ty "f64") (equal ty "i64") (equal ty "b1")
            (xa-air-v-has-fact-p fs "fix") (xa-air-opt-h-facts-satisfy-p fs "f64")
            (and (equal nm "__xa_sv")
                 (or (xa-air-opt-h-facts-satisfy-p fs "vec") (xa-air-opt-h-facts-satisfy-p fs "raw-f64-struct")
@@ -2353,13 +2373,12 @@
     (t nil)))
 
 ;; Filter normalized AIR-H inline candidates `cands` into `(all . micro)` for `-O1`: strictly trap-free single-return
-;; leaves (`nb <= 2`, private `ni <= 10`, exported `ni <= 6`; `micro` holds size-neutral `ni <= 6` leaves).
+;; leaves (`nb <= 2`, `ni <= 10/6`).
 (def xa-air-m4b-o1-leaf-cands (names cands plan all micro)
   (if (null names) (cons all micro)
     (let* ((nm (car names)) (fn (get cands nm)) (pv (get plan nm)) (priv-p (and (numberp pv) (fx>= pv 0)))
            (bs (xa-air-fn-blocks fn)) (nb (vec-len bs)) (ni (xa-air-opt-h-inline-count-insts-blks bs 0 nb 0))
-           (nrets (xa-list-len (xa-air-fn-rets fn)))
-           (ok (and (fx= nrets 1) (fx<= nb 2) (fx<= ni (if priv-p 10 6))
+           (ok (and (fx<= nb 2) (fx<= ni (if priv-p 10 6)) (fx= (xa-list-len (xa-air-fn-rets fn)) 1)
                     (xa-air-m4b-o1-trapfree-params-p (xa-air-fn-params fn))
                     (xa-air-m4b-o1-leaf-blks-p bs 0 nb (xa-air-fn-valtbl fn))))
            (mic-p (and ok (fx<= ni 6))))
@@ -2500,9 +2519,9 @@
         (if (and (stringp w) (not (has rmv-excl w))) (put acc k w) acc)))))
 
 ;; Prepare `-O1` parallel fused-chunk metadata on the parent: lower only tiny trap-free leaf defs (with `base-did = 0`)
-;; and co-locate each independent `_rmv` connected component across balanced LPT buckets with its own `allow` set.
+;; and optionally (`do-rmv-p`) co-locate each independent `_rmv` connected component across balanced LPT buckets.
 ;; Returns `(list u-chunks has-rmv-chunks o1-leaves o1-micro leaf-data u-allows)`.
-(def xa-air-m4b-o1-par-prep (cmod0 fn-sigs defs top-defs top-fn pure-clo nchunks)
+(def xa-air-m4b-o1-par-prep-opts (cmod0 fn-sigs defs top-defs top-fn pure-clo nchunks do-rmv-p)
   (let* ((plan0 (xa-air-m4b-o1-inline-plan cmod0))
          (plan (if (fx= (map-len plan0) 0) plan0 (xa-air-m4b-inline-plan-duals (map-keys plan0) fn-sigs plan0)))
          (ldefs (if (fx= (map-len plan) 0) nil (xa-air-m4b-filter-defs defs plan nil)))
@@ -2515,7 +2534,7 @@
                             (cp (if (fx= (map-len c0) 0) (cons (map) (map))
                                   (xa-air-m4b-o1-leaf-cands (map-keys c0) c0 plan (map) (map)))))
                        (list (car cp) (cdr cp) (if (fx= (map-len (car cp)) 0) nil ldata)))))))
-         (rmv-w (xa-air-m4b-rmv-def-workers defs (map)))
+         (rmv-w (if do-rmv-p (xa-air-m4b-rmv-def-workers defs (map)) (map)))
          (omap (if (fx= (map-len rmv-w) 0) (map) (xa-air-m4b-rmv-owner-map (map-keys fn-sigs) fn-sigs rmv-w (map))))
          (rmv-excl (if (fx= (map-len omap) 0) (map) (xa-air-m4b-top-rmv-excl top-defs omap (map))))
          (omap-ok (cond ((fx= (map-len omap) 0) (map)) ((fx= (map-len rmv-excl) 0) omap)
@@ -2530,11 +2549,16 @@
          (chunks (if use-rc (car cr) (xa-air-lpt-partition (xa-air-weight-defs-loop defs nil) nchunks))))
     (list chunks use-rc (nth 0 lres) (nth 1 lres) (nth 2 lres) (if use-rc (cdr cr) nil))))
 
+;; Backwards-compatible wrapper running both `-O1` leaf prep and `_rmv` co-location.
+(def xa-air-m4b-o1-par-prep (cmod0 fn-sigs defs top-defs top-fn pure-clo nchunks)
+  (xa-air-m4b-o1-par-prep-opts cmod0 fn-sigs defs top-defs top-fn pure-clo nchunks t))
+
 ;; Run per-chunk `-O1` bounded trap-free tiny leaf inlining and connected-component closed-world `_rmv` unboxing in parallel.
 (def- xa-air-m4b-o1-chunk-opt (hfuncs o1-ctx data-kinds)
   (let* ((leaves (nth 0 o1-ctx)) (micro (nth 1 o1-ctx)) (rmv-p (nth 3 o1-ctx)) (rmv-allow (nth 4 o1-ctx))
+         (pct (if (and (not rmv-p) (fx> (xa-list-len o1-ctx) 5) (nth 5 o1-ctx)) 4 15))
          (h1 (if (fx= (map-len leaves) 0) hfuncs
-               (let* ((room (fx/ (fx* 15 (fx+ (xa-air-m4b-fns-insts hfuncs 0) 200)) 1000))
+               (let* ((room (fx/ (fx* pct (fx+ (xa-air-m4b-fns-insts hfuncs 0) 200)) 1000))
                       (p1 (xa-air-m4b-thin-pass hfuncs leaves (xa-obj-x64-str-set (map-keys leaves) (map)) t room nil nil))
                       (p2 (if (fx= (map-len micro) 0) p1
                             (xa-air-m4b-thin-pass (nth 0 p1) micro (xa-obj-x64-str-set (map-keys micro) (map))

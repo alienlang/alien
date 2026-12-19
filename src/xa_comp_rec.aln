@@ -1247,10 +1247,10 @@
 (def- xa-air-brs-ucnt-ops (ops want-m uses-m)
   (if (null ops)
     uses-m
-    (let* ((op (car ops)) (tg (xa-air-v-op-tag op)))
+    (let* ((op (car ops)) (tg (if (pairp op) (car op) nil)))
       (cond
         ((eq tg 'var)
-         (let ((vn (xa-air-v-op-arg1 op)))
+         (let ((vn (cadr op)))
            (xa-air-brs-ucnt-ops (cdr ops) want-m
              (if (has want-m vn) (let ((c (get uses-m vn))) (put uses-m vn (if (null c) 1 (fx+ c 1)))) uses-m))))
         ((eq tg 'blk-ref) (xa-air-brs-ucnt-ops (xa-append-fast (nth 2 op) (cdr ops)) want-m uses-m))
@@ -1267,17 +1267,17 @@
     (t
      (let* ((blk (vec-ref blocks b)) (nis (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)))
        (xa-air-brs-count-uses-blks blocks (fx+ b 1) nb nis 0 (xa-air-v-ninsts nis) want-m
-         (if (null tm) uses-m (xa-air-brs-ucnt-ops (xa-air-term-args tm) want-m uses-m)))))))
+         (if (null tm) uses-m (xa-air-brs-ucnt-ops (vec-ref tm 2) want-m uses-m)))))))
 
 ;; Collect dst names of 0-param 1-inst hoistable `h.const` jump blocks into `acc` (only names `uses-m` queries).
-(def- xa-air-brs-const-dsts (blocks (i i64) (nb i64) acc)
+(def- xa-air-brs-const-dsts ((blocks vec) (i i64) (nb i64) acc)
   (if (fx>= i nb) acc
-    (let* ((b (vec-ref blocks i)) (tm (xa-air-blk-term b)) (insv (xa-air-blk-insts b))
-           (hit (and (null (xa-air-blk-params b)) (not (null tm))
-                     (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "jump")
+    (let* ((b (vec-ref blocks i)) (tm (vec-ref b 5)) (insv (vec-ref b 4))
+           (hit (and (null (vec-ref b 3)) (not (null tm))
+                     (equal (xa-air-opt-licm-opstr (vec-ref tm 1)) "jump")
                      (fx= (xa-air-v-ninsts insv) 1) (xa-air-brs-simple-const-p (xa-air-v-inst-at insv 0)))))
       (xa-air-brs-const-dsts blocks (fx+ i 1) nb
-        (if hit (put acc (xa-air-v-dst-name (car (xa-air-inst-dsts (xa-air-v-inst-at insv 0)))) t) acc)))))
+        (if hit (put acc (car (car (vec-ref (vec-ref insv 0) 1))) t) acc)))))
 
 ;; Bounded fixpoint driver collapsing cascading same-target and 1-const-diamond branches to `l.select` + `jump`.
 (def- xa-air-opt-br-select-loop (fn0 (blocks vec) bidx taken (rem i64) any-chg)

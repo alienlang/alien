@@ -178,7 +178,7 @@
     (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
       (if (or (fx< nb 1) (not (xa-air-r4-no-reg-p blks 0 nb))) fn
         (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
-               (pri (xa-air-opt-blks-pri blks bi)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
+               (pri (xa-air-opt-blks-rpo-idom blks bi)) (rpo (car pri)) (idom (cdr pri)))
           (if (not (fx= (xa-list-len rpo) nb)) fn
             (let* ((sc (xa-air-r5ca-scan-rpo rpo blks vt (map) (map) (map) (map) (map)))
                    (ab-m (xa-air-r5ca-scan-addb rpo blks (map)))
@@ -547,7 +547,7 @@
 
 (def- xa-air-r5ua-dom-nonneg-p ((b i64) (blocks vec) idom pc it ult-d dnm (fuel i64))
   (if (or (fx<= b 0) (fx<= fuel 0)) nil
-    (let ((p (if (vecp idom) (vec-ref idom b) (get idom b))))
+    (let ((p (xa-air-opt-dp-idom-at idom b)))
       (if (or (null p) (fx< p 0) (fx= p b)) nil
         (let* ((pblk (vec-ref blocks p)) (ptm (xa-air-blk-term pblk))
                (bnm (str (xa-air-blk-name (vec-ref blocks b))))
@@ -944,7 +944,7 @@
 
 (def- xa-air-r5sb-dom-covered-p ((b i64) (blocks vec) idom pc it ul-m s (c2 i64) (lv i64) (m i64) (fuel i64))
   (if (or (fx<= b 0) (fx<= fuel 0)) nil
-    (let ((p (if (vecp idom) (vec-ref idom b) (get idom b))))
+    (let ((p (xa-air-opt-dp-idom-at idom b)))
       (if (or (null p) (fx< p 0) (fx= p b)) nil
         (let* ((pblk (vec-ref blocks p)) (ptm (xa-air-blk-term pblk))
                (bnm (str (xa-air-blk-name (vec-ref blocks b))))
@@ -973,7 +973,7 @@
 ;; True when a dominating single-pred branch proves `s != kval`!
 (def- xa-air-r5sb-dom-ne-p ((b i64) (blocks vec) idom pc it eq-m s (kval i64) (fuel i64))
   (if (or (fx<= b 0) (fx<= fuel 0)) nil
-    (let ((p (if (vecp idom) (vec-ref idom b) (get idom b))))
+    (let ((p (xa-air-opt-dp-idom-at idom b)))
       (if (or (null p) (fx< p 0) (fx= p b)) nil
         (let* ((pblk (vec-ref blocks p)) (ptm (xa-air-blk-term pblk))
                (bnm (str (xa-air-blk-name (vec-ref blocks b))))
@@ -1027,7 +1027,7 @@
     (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
       (if (or (fx< nb 3) (not (xa-air-r4-no-reg-p blks 0 nb))) fn
         (let* ((bi (xa-air-fn-blkidx fn))
-               (pri (xa-air-opt-blks-pri blks bi)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
+               (pri (xa-air-opt-blks-rpo-idom blks bi)) (rpo (car pri)) (idom (cdr pri)))
           (if (not (fx= (xa-list-len rpo) nb)) fn
             (let* ((pc (xa-air-opt-l-dp-pred-counts blks 0 nb bi (map)))
                    (it (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))
@@ -1353,7 +1353,7 @@
     (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
       (if (or (fx< nb 2) (not (xa-air-r5-has-lh-p blks 0 nb)) (not (xa-air-r4-no-reg-p blks 0 nb))) fn
         (let* ((bi (xa-air-fn-blkidx fn))
-               (pri (xa-air-opt-blks-pri blks bi)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
+               (pri (xa-air-opt-blks-rpo-idom blks bi)) (rpo (car pri)) (idom (cdr pri)))
           (if (not (fx= (xa-list-len rpo) nb)) fn
             (let* ((it (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))
                    (uc-m (xa-air-r5-uc-blks blks 0 nb (map)))
@@ -1757,7 +1757,7 @@
     (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
       (if (or (fx< nb 3) (not (xa-air-r5-has-lh-p blks 0 nb)) (not (xa-air-r4-no-reg-p blks 0 nb))) fn
         (let* ((bi (xa-air-fn-blkidx fn))
-               (pri (xa-air-opt-blks-pri blks bi)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
+               (pri (xa-air-opt-blks-rpo-idom blks bi)) (rpo (car pri)) (idom (cdr pri)))
           (if (not (fx= (xa-list-len rpo) nb)) fn
             (let* ((it (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))
                    (pc (xa-air-opt-l-dp-pred-counts blks 0 nb bi (map)))
@@ -1818,7 +1818,7 @@
     (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
       (if (or (fx< nb 2) (not (xa-air-r5-has-lh-p blks 1 nb)) (not (xa-air-r4-no-reg-p blks 0 nb))) fn
         (let* ((bi (xa-air-fn-blkidx fn))
-               (pri (xa-air-opt-blks-pri blks bi)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
+               (pri (xa-air-opt-blks-rpo-idom blks bi)) (rpo (car pri)) (idom (cdr pri)))
           (if (not (fx= (xa-list-len rpo) nb)) fn
             (let* ((it (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))
                    (db-m (xa-air-r5ca-def-blks blks 0 nb (map)))
@@ -2026,7 +2026,7 @@
     (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
       (if (or (fx< nb 2) (not (xa-air-r4-no-reg-p blks 0 nb))) fn
         (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
-               (pri (xa-air-opt-blks-pri blks bi)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
+               (pri (xa-air-opt-blks-rpo-idom blks bi)) (rpo (car pri)) (idom (cdr pri)))
           (if (not (fx= (xa-list-len rpo) nb)) fn
             (let* ((ub-m (xa-air-r5scu-use-blks blks 0 nb (map)))
                    (r (xa-air-r5scu-rpo rpo blks nb idom ub-m fn (map) (map) nil)))
@@ -2159,7 +2159,7 @@
               (not (xa-air-r3lp-fn-hdr-safe-p fn blks nb lp-m)))
         fn
         (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
-               (pri (xa-air-opt-blks-pri blks bi)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
+               (pri (xa-air-opt-blks-rpo-idom blks bi)) (rpo (car pri)) (idom (cdr pri)))
           (if (not (fx= (xa-list-len rpo) nb)) fn
             (let ((r (xa-air-r6vl-scan-rpo rpo blks nb vt fn idom (map) (map) (map))))
               (if (fx= (map-len (cdr r)) 0) fn
@@ -2284,7 +2284,7 @@
     (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)))
       (if (or (fx< nb 1) (not (xa-air-r4-no-reg-p blks 0 nb))) fn
         (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
-               (pri (xa-air-opt-blks-pri blks bi)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
+               (pri (xa-air-opt-blks-rpo-idom blks bi)) (rpo (car pri)) (idom (cdr pri)))
           (if (not (fx= (xa-list-len rpo) nb)) fn
             (let* ((db-m (xa-air-r5ca-def-blks blks 0 nb (map)))
                    (sc (xa-air-r6us-scan-rpo rpo blks vt (map) (map) (map) (map) (map) (map)))
@@ -2669,7 +2669,7 @@
 ;; `(br (l.ult x len(base)) b other)` (`other != b`), proving `0 <= x < len(base)` on every exit of `b`!
 (def- xa-air-r6-r3lp-sole-pred-ult ((b i64) (blks vec) idom pc def-m vt)
   (if (or (fx<= b 0) (not (equal (get pc b) 1))) nil
-    (let ((p (if (vecp idom) (vec-ref idom b) (get idom b))))
+    (let ((p (xa-air-opt-dp-idom-at idom b)))
       (if (or (null p) (fx< p 0) (fx= p b)) nil
         (let* ((ptm (xa-air-blk-term (vec-ref blks p)))
                (bnm (str (xa-air-blk-name (vec-ref blks b)))))
@@ -2693,7 +2693,7 @@
 
 (def- xa-air-r6-r3lp-sole-pred-cult ((b i64) (blks vec) idom pc def-m)
   (if (or (fx<= b 0) (not (equal (get pc b) 1))) nil
-    (let ((p (if (vecp idom) (vec-ref idom b) (get idom b))))
+    (let ((p (xa-air-opt-dp-idom-at idom b)))
       (if (or (null p) (fx< p 0) (fx= p b)) nil
         (let* ((ptm (xa-air-blk-term (vec-ref blks p))) (bnm (str (xa-air-blk-name (vec-ref blks b)))))
           (if (or (null ptm) (not (equal (str (xa-air-term-op ptm)) "br"))) nil

@@ -2150,7 +2150,7 @@
       (t nil))))
 ;; True when a strict dominator of block `b` proved tag/subtag fact `(want-tag, want-sub)` on `vn` along a sole-pred chain.
 (def- xa-air-licm-dom-guard-p (vn (want-tag i64) (want-sub i64) (b i64) blocks blkidx preds-m idom valtbl (n i64))
-  (let* ((p (if (null idom) nil (get idom b)))
+  (let* ((p (if (null idom) nil (xa-air-opt-dp-idom-at idom b)))
          (tm (if (or (null p) (fx= p b) (fx<= n 0)) nil (xa-air-blk-term (vec-ref blocks p))))
          (as (if (null tm) nil (xa-air-term-args tm))))
     (cond
@@ -2391,7 +2391,7 @@
     (if (or (fx<= nb 2) (null blkidx) (not (xa-air-opt-licm-has-retreat-p blocks 0 nb blkidx))
             (xa-air-opt-has-handler-p blocks 0 nb) (not (xa-air-vsum-any-p blocks 0 nb 0)))
       fn
-      (let* ((pri (xa-air-opt-blks-pri blocks blkidx))
+      (let* ((pri (xa-air-opt-blks-pri-iv blocks blkidx))
              (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri))
              (hm (xa-air-opt-licm-backedges rpo blocks blkidx idom (map))))
         (if (fx= (map-len hm) 0) fn
@@ -2712,7 +2712,7 @@
       (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
         (if (fx< nb 3) fn
           (let* ((blkidx (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
-                 (idom (nth 2 (xa-air-opt-blks-pri blocks blkidx)))
+                 (idom (cdr (xa-air-opt-blks-rpo-idom blocks blkidx)))
                  (preds-m (xa-air-r2u-preds blocks 0 nb blkidx (map)))
                  (inst-tgts (xa-air-dbp-inst-tgts-blks blocks 0 nb (map)))
                  (def-m (xa-air-r4d3-all-defs blocks 0 nb (map)))

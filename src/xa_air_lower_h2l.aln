@@ -2003,12 +2003,18 @@
   (let (((v1 !i64-vec) (xa-air-opt-idom-d-step rpo pv nb (i64-vec-set idv nb 0) rnv)))
     (if (fx= (i64-vec-ref v1 nb) 0) v1 (xa-air-opt-idom-d-fix rpo pv nb v1 rnv))))
 ;; Materializes converged dense `idv` into a `!map` (`b -> idom(b)`) once at the end of dominator computation.
-(def- xa-air-opt-idom-d-tomap (rpo idv (m !map)) -> !map
+(def xa-air-opt-idom-d-tomap (rpo idv (m !map)) -> !map
   (if (null rpo)
     m
     (let* ((b (car rpo))
            (d (i64-vec-ref idv b)))
       (xa-air-opt-idom-d-tomap (cdr rpo) idv (if (fx>= d 0) (put m b d) m)))))
+;; Computes the exact CHK immediate-dominator table directly as a dense `!i64-vec` (`idv[b] = idom(b)` or `-1`).
+(def xa-air-opt-idom-dense-pv-v (rpo (pv vec) (nb i64) rnv) -> !i64-vec
+  (cond
+    ((null rpo) (i64-vec-make (fx+ nb 2) -1))
+    ((and (null (cdr rpo)) (fx= (car rpo) 0)) (i64-vec-set (i64-vec-make (fx+ nb 2) -1) 0 0))
+    (t (xa-air-opt-idom-d-fix rpo pv nb (i64-vec-set (i64-vec-make (fx+ nb 2) -1) 0 0) rnv))))
 ;; Computes the exact CHK immediate-dominator map directly from dense predecessor vector `pv` (zero `preds-m` copy).
 (def xa-air-opt-idom-dense-pv (rpo (pv vec) (nb i64) rnv) -> !map
   (cond
@@ -2676,7 +2682,7 @@
     (let* ((b (car rpo)) (blk (vec-ref blocks b))
            (is-h (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
                      (has inst-tgts (str (xa-air-blk-name blk)))))
-           (pid (if (or (fx= b 0) is-h) nil (get idom b)))
+           (pid (if (or (fx= b 0) is-h) nil (xa-air-opt-dp-idom-at idom b)))
            (pst (if (null pid) (list (map) (map) (map)) (let ((s (get ex-m pid))) (if (null s) (list (map) (map) (map)) s))))
            (st0 (cond
                   ((and (not (null pid)) (equal (get pred-cnt b) 1))
@@ -2698,7 +2704,7 @@
     (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
       (if (fx< nb 2) fn
         (let* ((blkidx (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
-               (pri (xa-air-opt-blks-pri blocks blkidx))
+               (pri (xa-air-opt-blks-pri-iv blocks blkidx))
                (len-m (xa-air-bp-objlen-def-blk blocks 0 nb vt (map)))
                (sc (xa-air-r1-scan-blks blocks 0 nb (map) (map) (map) (map)))
                (pred-cnt (xa-air-opt-l-dp-pred-counts blocks 0 nb blkidx (map)))
@@ -2727,7 +2733,7 @@
 
 (def- xa-air-r2-ch-scan ((blocks vec) (b i64) (nb i64) idom pre-m edits app-m chg)
   (if (fx>= b nb) (list edits app-m chg)
-    (let* ((pid (get idom b)) (pre (if (null pid) nil (get pre-m pid))))
+    (let* ((pid (xa-air-opt-dp-idom-at idom b)) (pre (if (null pid) nil (get pre-m pid))))
       (if (null pre) (xa-air-r2-ch-scan blocks (fx+ b 1) nb idom pre-m edits app-m chg)
         (let* ((blk (vec-ref blocks b)) (r (xa-air-r2-ch-strip (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) nil nil)))
           (if (null (cdr r))
@@ -2742,7 +2748,7 @@
            (ok (and (fx> b 0) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header")
                     (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
                     (not (has inst-tgts bn))))
-           (pb (if ok (get idom b) nil))
+           (pb (if ok (xa-air-opt-dp-idom-at idom b) nil))
            (ptm (if (null pb) nil (xa-air-blk-term (vec-ref blocks pb))))
            (p-ok (and (not (null ptm)) (equal (str (xa-air-term-op ptm)) "jump")
                       (pairp (xa-air-term-args ptm))
@@ -2754,7 +2760,7 @@
     (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
       (if (fx< nb 3) fn
         (let* ((blkidx (xa-air-fn-blkidx fn))
-               (idom (nth 2 (xa-air-opt-blks-pri blocks blkidx)))
+               (idom (cdr (xa-air-opt-blks-rpo-idom blocks blkidx)))
                (pre-m (xa-air-r2-ch-pre-map blocks 1 nb idom (xa-air-dbp-inst-tgts-blks blocks 0 nb (map)) (map))))
           (if (fx= (map-len pre-m) 0) fn
             (let ((r (xa-air-r2-ch-scan blocks 1 nb idom pre-m (map) (map) nil)))

@@ -453,7 +453,7 @@
       (if (null g)
         fm
         (let ((nid (nth 1 g)))
-          (if (or (fx= nid 0) (not (fx= (get ic nid) 1)))
+          (if (or (fx= nid 0) (not (fx= (xa-air-opt-dp-pc-at ic nid) 1)))
             fm
             (xa-air-opt-l-sl-entry-fix-walk nid blks blkidx ic (put seen bid t) (fx- left 1) (put fm (nth 0 g) t))))))))
 
@@ -494,7 +494,7 @@
 ;; and each peeled guard block has strictly 3 pure ALU ops (0 calls), so every call in `fn` is strictly dominated by all peeled guards.
 (def- xa-air-opt-l-sl-caller-fix-map (fn blks nb)
   (let* ((bi (xa-air-fn-blkidx fn))
-         (ic (xa-air-opt-l-ic-incnts blks 0 nb bi (map))))
+         (ic (xa-air-opt-l-dp-pred-counts-v blks nb bi nil)))
     (->>
       (if (and (fx> nb 0) (not (xa-air-opt-has-handler-p blks 0 nb)))
         (xa-air-opt-l-sl-entry-fix-walk 0 blks bi ic (map) 8 (map))
@@ -1689,7 +1689,7 @@
 (def- xa-air-opt-l-ic-valid-arm-p (blk bid p-id ic dead mod-m)
   (and (not (fx= bid p-id)) (not (fx= bid 0))
        (not (has dead bid)) (not (has mod-m bid))
-       (equal (get ic bid) 1)
+       (equal (xa-air-opt-dp-pc-at ic bid) 1)
        (null (xa-air-blk-params blk))
        (xa-air-opt-l-fd-plain-blk-p blk)
        (let ((ni (vec-len (xa-air-blk-insts blk))))
@@ -1910,7 +1910,7 @@
       fn
       (let* ((blkidx (xa-air-fn-blkidx fn))
              (valtbl (xa-air-fn-valtbl fn))
-             (ic (xa-air-opt-l-ic-incnts blocks 0 nb blkidx (map)))
+             (ic (xa-air-opt-l-dp-pred-counts-v blocks nb blkidx nil))
              (r (xa-air-opt-l-ic-scan blocks 0 nb blkidx valtbl ic (map) (map) 0 (map) nil)))
         (if (null (cdr r))
           fn
@@ -2578,7 +2578,7 @@
   (if (not (null (nth 2 nref)))
     nil
     (let ((nid (get blkidx (nth 1 nref))))
-      (if (or (null nid) (fx= nid b) (fx= nid 0) (has dead nid) (not (fx= (get ic nid) 1)))
+      (if (or (null nid) (fx= nid b) (fx= nid 0) (has dead nid) (not (fx= (xa-air-opt-dp-pc-at ic nid) 1)))
         nil
         (let* ((nb (vec-ref blks nid)) (ninsts (xa-air-blk-insts nb)) (ntm (xa-air-blk-term nb))
                (ntop (if (null ntm) "" (str (xa-air-term-op ntm)))) (nta (if (null ntm) nil (xa-air-term-args ntm))))
@@ -2622,7 +2622,7 @@
       nil
       (let* ((cn1 (xa-air-v-op-arg1 (nth 0 ta))) (nref (nth 1 ta)) (fref (nth 2 ta))
              (ci1 (get fdef cn1)) (nid (get blkidx (nth 1 nref))))
-        (if (or (null ci1) (null nid) (fx= nid b) (fx= nid 0) (has dead nid) (not (fx= (get ic nid) 1)))
+        (if (or (null ci1) (null nid) (fx= nid b) (fx= nid 0) (has dead nid) (not (fx= (xa-air-opt-dp-pc-at ic nid) 1)))
           nil
           (let* ((op1 (str (xa-air-inst-op ci1))) (as1 (xa-air-inst-args ci1))
                  (x (cond
@@ -2688,7 +2688,7 @@
     (if (or (fx<= left 0) (fx< nb 3))
       fn
       (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
-             (ic (xa-air-opt-l-ic-incnts blks 0 nb bi (map)))
+             (ic (xa-air-opt-l-dp-pred-counts-v blks nb bi nil))
              (ub (xa-air-opt-l-af-var-ublk blks 0 nb (map)))
              (fdef (xa-air-opt-l-af-fdef-blks blks 0 nb (map)))
              (r (xa-air-opt-l-af-btbr-scan blks 0 nb bi ic ub fdef vt (map) (map) 0 (map) nil)))
@@ -2728,7 +2728,7 @@
 ;; Walk linear `l.eq` chain from `nid` collecting `(arms-rev chain-ids-map default-ref)`.
 (def- xa-air-opt-l-af-eq-walk (nid scrut blks blkidx ic fdef valtbl ublk keys arms cids)
   (let ((blk (vec-ref blks nid)))
-    (if (or (fx= nid 0) (has cids nid) (not (fx= (get ic nid) 1)) (not (null (xa-air-blk-params blk))))
+    (if (or (fx= nid 0) (has cids nid) (not (fx= (xa-air-opt-dp-pc-at ic nid) 1)) (not (null (xa-air-blk-params blk))))
       (list arms cids (xa-air-bref (xa-air-blk-name blk) nil))
       (let ((eb (xa-air-opt-l-af-eq-br blk nid fdef valtbl ublk t)))
         (if (or (null eb) (not (equal (nth 0 eb) scrut)) (has keys (nth 1 eb))
@@ -2848,7 +2848,7 @@
     (if (or (fx<= left 0) (fx< nb 4))
       fn
       (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
-             (ic (xa-air-opt-l-ic-incnts blks 0 nb bi (map)))
+             (ic (xa-air-opt-l-dp-pred-counts-v blks nb bi nil))
              (fdef (xa-air-opt-l-af-fdef-blks blks 0 nb (map)))
              (ub (xa-air-opt-l-af-var-ublk blks 0 nb (map)))
              (hit (xa-air-opt-l-af-bsearch-scan blks 0 nb bi ic fdef vt ub)))

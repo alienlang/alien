@@ -1144,7 +1144,7 @@
   (cond
     ((fx= cur src) t)
     ((or (fx<= cur 0) (fx> hops 2) (fx> icnt 16)) nil)
-    (t (let ((p (get idom cur)))
+    (t (let ((p (xa-air-opt-dp-idom-at (if (pairp idom) (cdr idom) idom) cur)))
          (if (or (null p) (fx= p cur)) nil
            (let ((piv (if (fx= p src) nil (xa-air-blk-insts (vec-ref blocks p)))))
              (if (and (not (null piv)) (xa-air-sink-has-store-is piv 0 (vec-len piv))) nil
@@ -1435,14 +1435,14 @@
 (def- xa-air-ra-sp-lca ((a i64) (b i64) idom rnv (fuel i64)) -> i64
   (cond ((or (fx= a b) (fx<= fuel 0)) a)
         ((fx> (i64-vec-ref rnv a) (i64-vec-ref rnv b))
-         (let ((na (get idom a))) (if (or (null na) (fx= na a)) a (xa-air-ra-sp-lca na b idom rnv (fx- fuel 1)))))
-        (t (let ((nb (get idom b))) (if (or (null nb) (fx= nb b)) b (xa-air-ra-sp-lca a nb idom rnv (fx- fuel 1)))))))
+         (let ((na (xa-air-opt-dp-idom-at idom a))) (if (or (null na) (fx= na a)) a (xa-air-ra-sp-lca na b idom rnv (fx- fuel 1)))))
+        (t (let ((nb (xa-air-opt-dp-idom-at idom b))) (if (or (null nb) (fx= nb b)) b (xa-air-ra-sp-lca a nb idom rnv (fx- fuel 1)))))))
 
 ;; Mark `sp[cur] = 2` along dominator spine from `cur` up to header `h` (inclusive).
 (def- xa-air-ra-sp-mark ((cur i64) (h i64) idom (fuel i64) (sp !i64-vec)) -> !i64-vec
   (let (((sp1 !i64-vec) (if (and (fx>= cur 0) (fx< cur (i64-vec-len sp))) (i64-vec-set sp cur 2) sp)))
     (if (or (fx= cur h) (fx<= fuel 0)) sp1
-      (let ((p (get idom cur)))
+      (let ((p (xa-air-opt-dp-idom-at idom cur)))
         (if (or (null p) (fx= p cur)) sp1 (xa-air-ra-sp-mark p h idom (fx- fuel 1) sp1))))))
 
 ;; Intersect all latches for header `h` in sorted `hl` and mark their common dominator spine (`2`) up to `h`.
@@ -1708,7 +1708,7 @@
 ;; Dominator-tree RPO walk for `xa-air-opt-dom-span-bce-fn`.
 (def- xa-air-dsb-rpo (rpo (blks vec) blkidx preds-m idom pc def-m len-m fit-m vt t0-m vb-m st-m em ed)
   (if (null rpo) ed
-    (let* ((b (car rpo)) (blk (vec-ref blks b)) (d (if (fx> b 0) (get idom b) nil))
+    (let* ((b (car rpo)) (blk (vec-ref blks b)) (d (if (fx> b 0) (xa-air-opt-dp-idom-at idom b) nil))
            (inh0 (cond ((has em b) (get em b)) ((not (null d)) (get st-m d)) (t (cons (map) (map)))))
            (sp0 (cond ((or (has em b) (null d)) (car inh0))
                       ((xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header") (xa-air-dsb-lh-seed b d blks preds-m idom pc def-m len-m vb-m (car inh0)))
@@ -1735,7 +1735,7 @@
       (let* ((vt (xa-air-fn-valtbl fn))
              (sc (xa-air-dsb-scan-blks blks 0 nb vt (map) (map) (map) (map))))
         (if (fx= (map-len (nth 1 sc)) 0) fn
-          (let* ((bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri blks bi))
+          (let* ((bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri-iv blks bi))
                  (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri))
                  (pc (xa-air-opt-l-dp-pred-counts blks 0 nb bi (map)))
                  (sd (xa-air-dsb-seed-entry fn blks (nth 0 sc) (nth 1 sc)))
@@ -1977,7 +1977,7 @@
   (if (null rpo)
     (cons ed sub-m)
     (let* ((b (car rpo)) (blk (vec-ref blks b)) (at (xa-air-blk-attrs blk))
-           (d (if (fx> b 0) (get idom b) nil))
+           (d (if (fx> b 0) (xa-air-opt-dp-idom-at idom b) nil))
            (nn0 (cond ((has nn-em b) (get nn-em b)) ((not (null d)) (get nn-st d)) (t (map))))
            (fr (xa-air-dlf-fwd-iv (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) 0 vt nil nn0 (map) nil nil))
            (ed1 (if (nth 3 fr)
@@ -2006,7 +2006,7 @@
       (let* ((vt (xa-air-fn-valtbl fn))
              (sc (xa-air-dlf-scan-blks blks 0 nb vt nil nil (map) (map) (map) (map))))
         (if (or (nth 0 sc) (not (nth 1 sc))) fn
-          (let* ((bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri blks bi))
+          (let* ((bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri-iv blks bi))
                  (rpo (nth 1 pri)) (idom (nth 2 pri))
                  (pc (xa-air-opt-l-dp-pred-counts blks 0 nb bi (map)))
                  (rr (xa-air-dlf-rpo rpo blks bi idom pc (nth 2 sc) (nth 5 sc) vt (map) (map) (map) (map)))
@@ -2102,7 +2102,7 @@
 ;; Dominator-tree RPO walk for `xa-air-opt-dom-stride-bce-fn`.
 (def- xa-air-dsbce-rpo (rpo (blks vec) bi idom pc vt def-m shl-m add-m len-m st-m em ed)
   (if (null rpo) ed
-    (let* ((b (car rpo)) (blk (vec-ref blks b)) (d (if (fx> b 0) (get idom b) nil))
+    (let* ((b (car rpo)) (blk (vec-ref blks b)) (d (if (fx> b 0) (xa-air-opt-dp-idom-at idom b) nil))
            (kb (cond ((has em b) (get em b)) ((not (null d)) (get st-m d)) (t (map))))
            (rw (xa-air-dsbce-rw-iv (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) vt shl-m add-m kb nil nil))
            (ed1 (if (cdr rw)
@@ -2128,7 +2128,7 @@
       (let* ((vt (xa-air-fn-valtbl fn))
              (sc (xa-air-dlf-scan-blks blks 0 nb vt nil nil (map) (map) (map) (map))))
         (if (fx= (map-len (nth 2 sc)) 0) fn
-          (let* ((bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri blks bi))
+          (let* ((bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri-iv blks bi))
                  (rpo (nth 1 pri)) (idom (nth 2 pri))
                  (pc (xa-air-opt-l-dp-pred-counts blks 0 nb bi (map)))
                  (ed (xa-air-dsbce-rpo rpo blks bi idom pc vt (nth 2 sc) (nth 3 sc) (nth 4 sc) (nth 5 sc) (map) (map) (map))))
