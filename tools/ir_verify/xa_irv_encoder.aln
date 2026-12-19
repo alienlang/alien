@@ -372,10 +372,11 @@
       (xav-gen-cross 337 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 1 7 31)))
       (xav-gen-cross 338 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 1 7 31)))
       (xav-gen-zmm-int-ops)
-      ;; 64-bit BMI2 shlx / shrx / sarx r64, r64, r64 (384, 385, 386) across VEX ~R / ~vvvv / ~B boundaries:
+      ;; 64-bit BMI2 shlx / shrx / sarx / bzhi r64, r64, r64 (384, 385, 386, 392) across VEX ~R / ~vvvv / ~B boundaries:
       (xav-gen-cross 384 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
       (xav-gen-cross 385 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
       (xav-gen-cross 386 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
+      (xav-gen-cross 392 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
       ;; 256-bit AVX2 vpshufb-yyy (opcode 387):
       (xav-gen-cross 387 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
       ;; 64-bit cmp-rm (opcode 388) across REX.R/B, SIB rsp/r12, rbp/r13, and disp0/8/32 boundaries:

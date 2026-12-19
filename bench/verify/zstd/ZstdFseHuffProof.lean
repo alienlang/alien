@@ -1427,4 +1427,254 @@ theorem extracted_bits_at_zero_returns_zero (fuel : Nat) (bs : List UInt8) (endv
   rw [h1, h2, h3, h4]
   simp only [aGuardTy, aGuard, h5, ↓reduceIte, h6]
 
+/-- Production `zstd_fse_pack_len_1280_typed` packs all five 40-bit `bzhi` sequence-length fields
+    disjointly inside `[0, 2^40)`: `[0..4]=width+ew`, `[5..8]=width`, `[9..13]=ew`,
+    `[14..22]=base`, and `[23..39]=bl`. -/
+theorem pack_len_1280_exact (width base bl ew : Nat)
+    (hw : width ≤ 9) (hb : base < 512) (hbl : bl < 131072) (hew : ew ≤ 16) :
+    let code : Int := ((bl * 32 + ew : Nat) : Int)
+    let packed := zstd_fse_pack_len_1280_typed (width : Int) (base : Int) code
+    0 ≤ packed ∧ packed < 2 ^ 40 ∧
+    packed.toNat % 32 = width + ew ∧
+    (packed.toNat / 2 ^ 5) % 16 = width ∧
+    (packed.toNat / 2 ^ 9) % 32 = ew ∧
+    (packed.toNat / 2 ^ 14) % 512 = base ∧
+    (packed.toNat / 2 ^ 23) = bl := by
+  intro code packed
+  have hcode_lt : bl * 32 + ew < 2 ^ 60 := by omega
+  have hew_eq : aFxAndInt code 31 = (ew : Int) := by
+    change aFxAndInt ((bl * 32 + ew : Nat) : Int) ((31 : Nat) : Int) = (ew : Int)
+    rw [aFxAndInt_nat _ _ hcode_lt (by omega)]
+    have : (bl * 32 + ew) &&& 31 = ew := by
+      have hm := Nat.and_two_pow_sub_one_eq_mod (bl * 32 + ew) 5
+      change (bl * 32 + ew) &&& (2 ^ 5 - 1) = ew
+      rw [hm]; omega
+    exact congrArg Nat.cast this
+  have hbl_eq : aFxShrInt code 5 = (bl : Int) := by
+    change aFxShrInt ((bl * 32 + ew : Nat) : Int) ((5 : Nat) : Int) = (bl : Int)
+    rw [aFxShrInt_nat _ _ hcode_lt (by omega)]
+    have : (bl * 32 + ew) >>> 5 = bl := by rw [Nat.shiftRight_eq_div_pow]; omega
+    exact congrArg Nat.cast this
+  have hwe : aFxAddInt (width : Int) (ew : Int) = ((width + ew : Nat) : Int) := by
+    unfold aFxAddInt
+    rw [aFxWrap_eq_self (width : Int) (by omega) (by omega),
+        aFxWrap_eq_self (ew : Int) (by omega) (by omega)]
+    have hc : (width : Int) + (ew : Int) = ((width + ew : Nat) : Int) := by omega
+    rw [hc]
+    exact aFxWrap_eq_self ((width + ew : Nat) : Int) (by omega) (by omega)
+  have hsh23 : aFxShlInt (bl : Int) ((23 : Nat) : Int) = ((bl <<< 23 : Nat) : Int) :=
+    aFxShlInt_nat bl 23 (by omega) (by omega) (by omega)
+  have hsh14 : aFxShlInt (base : Int) ((14 : Nat) : Int) = ((base <<< 14 : Nat) : Int) :=
+    aFxShlInt_nat base 14 (by omega) (by omega) (by omega)
+  have hsh9 : aFxShlInt (ew : Int) ((9 : Nat) : Int) = ((ew <<< 9 : Nat) : Int) :=
+    aFxShlInt_nat ew 9 (by omega) (by omega) (by omega)
+  have hsh5 : aFxShlInt (width : Int) ((5 : Nat) : Int) = ((width <<< 5 : Nat) : Int) :=
+    aFxShlInt_nat width 5 (by omega) (by omega) (by omega)
+  have hbl_v : bl <<< 23 = bl * 2 ^ 23 := Nat.shiftLeft_eq _ _
+  have hbase_v : base <<< 14 = base * 2 ^ 14 := Nat.shiftLeft_eq _ _
+  have hew_v : ew <<< 9 = ew * 2 ^ 9 := Nat.shiftLeft_eq _ _
+  have hw_v : width <<< 5 = width * 2 ^ 5 := Nat.shiftLeft_eq _ _
+  have ho1 : (base <<< 14) ||| (bl <<< 23) = base * 2 ^ 14 + bl * 2 ^ 23 := by
+    rw [pack_or_add _ _ 23 (by rw [hbase_v]; omega), hbase_v]
+  have ho2 : (ew <<< 9) ||| (base * 2 ^ 14 + bl * 2 ^ 23) =
+      ew * 2 ^ 9 + base * 2 ^ 14 + bl * 2 ^ 23 := by
+    have hf : base * 2 ^ 14 + bl * 2 ^ 23 = (base + bl * 2 ^ 9) <<< 14 := by
+      rw [Nat.shiftLeft_eq, Nat.add_mul, Nat.mul_assoc, ← Nat.pow_add]
+    rw [hf, pack_or_add _ _ 14 (by rw [hew_v]; omega), hew_v, Nat.add_mul, Nat.mul_assoc, ← Nat.pow_add, Nat.add_assoc]
+  have ho3 : (width <<< 5) ||| (ew * 2 ^ 9 + base * 2 ^ 14 + bl * 2 ^ 23) =
+      width * 2 ^ 5 + ew * 2 ^ 9 + base * 2 ^ 14 + bl * 2 ^ 23 := by
+    have hf : ew * 2 ^ 9 + base * 2 ^ 14 + bl * 2 ^ 23 =
+        (ew + base * 2 ^ 5 + bl * 2 ^ 14) <<< 9 := by
+      rw [Nat.shiftLeft_eq, Nat.add_mul, Nat.add_mul, Nat.mul_assoc, Nat.mul_assoc, ← Nat.pow_add, ← Nat.pow_add]
+    rw [hf, pack_or_add _ _ 9 (by rw [hw_v]; omega), hw_v, Nat.add_mul, Nat.add_mul,
+        Nat.mul_assoc, Nat.mul_assoc, ← Nat.pow_add, ← Nat.pow_add, ← Nat.add_assoc, ← Nat.add_assoc]
+  have ho4 : (width + ew) ||| (width * 2 ^ 5 + ew * 2 ^ 9 + base * 2 ^ 14 + bl * 2 ^ 23) =
+      (width + ew) + width * 2 ^ 5 + ew * 2 ^ 9 + base * 2 ^ 14 + bl * 2 ^ 23 := by
+    have hf : width * 2 ^ 5 + ew * 2 ^ 9 + base * 2 ^ 14 + bl * 2 ^ 23 =
+        (width + ew * 2 ^ 4 + base * 2 ^ 9 + bl * 2 ^ 18) <<< 5 := by
+      rw [Nat.shiftLeft_eq, Nat.add_mul, Nat.add_mul, Nat.add_mul,
+          Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc, ← Nat.pow_add, ← Nat.pow_add, ← Nat.pow_add]
+    rw [hf, pack_or_add _ _ 5 (by omega), Nat.add_mul, Nat.add_mul, Nat.add_mul,
+        Nat.mul_assoc, Nat.mul_assoc, Nat.mul_assoc, ← Nat.pow_add, ← Nat.pow_add, ← Nat.pow_add,
+        ← Nat.add_assoc, ← Nat.add_assoc, ← Nat.add_assoc]
+  have hraw : packed = (((width + ew) + width * 2 ^ 5 + ew * 2 ^ 9 + base * 2 ^ 14 + bl * 2 ^ 23 : Nat) : Int) := by
+    change zstd_fse_pack_len_1280_typed (width : Int) (base : Int) code = _
+    unfold zstd_fse_pack_len_1280_typed
+    dsimp only
+    rw [hew_eq, hbl_eq, hwe]
+    change aFxOrInt ((width + ew : Nat) : Int)
+             (aFxOrInt (aFxShlInt (width : Int) ((5 : Nat) : Int))
+               (aFxOrInt (aFxShlInt (ew : Int) ((9 : Nat) : Int))
+                 (aFxOrInt (aFxShlInt (base : Int) ((14 : Nat) : Int))
+                   (aFxShlInt (bl : Int) ((23 : Nat) : Int))))) = _
+    rw [hsh23, hsh14, hsh9, hsh5,
+        aFxOrInt_nat _ _ (by rw [hbase_v]; omega) (by rw [hbl_v]; omega), ho1,
+        aFxOrInt_nat _ _ (by rw [hew_v]; omega) (by omega), ho2,
+        aFxOrInt_nat _ _ (by rw [hw_v]; omega) (by omega), ho3,
+        aFxOrInt_nat _ _ (by omega) (by omega), ho4]
+  rw [hraw, Int.toNat_natCast]
+  clear hew_eq hbl_eq hwe hsh23 hsh14 hsh9 hsh5 hbl_v hbase_v hew_v hw_v ho1 ho2 ho3 ho4 hraw
+  simp only [Nat.reducePow]
+  have hd5 : (width + ew + width * 32 + ew * 512 + base * 16384 + bl * 8388608) / 32 =
+      width + ew * 16 + base * 512 + bl * 262144 := by omega
+  have hd9 : (width + ew + width * 32 + ew * 512 + base * 16384 + bl * 8388608) / 512 =
+      ew + base * 32 + bl * 16384 := by omega
+  have hd14 : (width + ew + width * 32 + ew * 512 + base * 16384 + bl * 8388608) / 16384 =
+      base + bl * 512 := by omega
+  refine ⟨by omega, by omega, by omega, by rw [hd5]; omega, by rw [hd9]; omega, by rw [hd14]; omega, by omega⟩
+
+private def checkPow2 (f g : Nat → AVal) (n : Nat) : Nat → Nat → Bool
+  | lo, 0 => if lo < n then decide (f lo = g lo) else true
+  | lo, d + 1 => checkPow2 f g n lo d && checkPow2 f g n (lo + 2 ^ d) d
+
+private theorem checkPow2_sound (f g : Nat → AVal) (n d lo : Nat)
+    (h : checkPow2 f g n lo d = true) : ∀ k, lo ≤ k → k < lo + 2 ^ d → k < n → f k = g k := by
+  induction d generalizing lo with
+  | zero =>
+    intro k h1 h2 hlt
+    have hk : k = lo := by omega
+    subst hk
+    simp only [checkPow2, hlt, ↓reduceIte] at h
+    exact of_decide_eq_true h
+  | succ d ih =>
+    intro k h1 h2 hlt
+    simp only [checkPow2, Bool.and_eq_true] at h
+    have hp : 2 ^ (d + 1) = 2 ^ d + 2 ^ d := by rw [Nat.pow_succ]; omega
+    by_cases hmid : k < lo + 2 ^ d
+    · exact ih lo h.1 k h1 hmid hlt
+    · exact ih (lo + 2 ^ d) h.2 k (by omega) (by omega) hlt
+
+private theorem fin_all_eq {n : Nat} (f g : Nat → AVal)
+    (hn : n ≤ 64) (h : checkPow2 f g n 0 6 = true) : ∀ i : Fin n, f i.val = g i.val :=
+  fun ⟨k, hk⟩ => checkPow2_sound f g n 6 0 h k (Nat.zero_le k) (by omega) hk
+
+/-- Every single one of the 89 live entries in extracted production `zstd_fse_len_code_1280_vec`
+    (36 LL entries at `0..35` and 53 ML entries at `64..116`) matches both `zstd_fse_pack_len_1280`
+    and the RFC 8878 cumulative recurrence `(ew) | (ew << 9) | (bl << 23)`. -/
+theorem extracted_len_code_1280_lut_exact :
+    (∀ c : Fin 36,
+      aVecRef zstd_fse_len_code_1280_vec (AVal.int (c.val : Int)) =
+        zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_literal_code (AVal.int (c.val : Int))) ∧
+      aVecRef zstd_fse_len_code_1280_vec (AVal.int (c.val : Int)) =
+        AVal.int ((rfcLitExtra c.val + rfcLitExtra c.val * 512 + rfcLitBase c.val * 8388608 : Nat) : Int)) ∧
+    (∀ c : Fin 53,
+      aVecRef zstd_fse_len_code_1280_vec (AVal.int ((c.val + 64 : Nat) : Int)) =
+        zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_match_code (AVal.int (c.val : Int))) ∧
+      aVecRef zstd_fse_len_code_1280_vec (AVal.int ((c.val + 64 : Nat) : Int)) =
+        AVal.int ((rfcMatchExtra c.val + rfcMatchExtra c.val * 512 + rfcMatchBase c.val * 8388608 : Nat) : Int)) := by
+  have hll1 : ∀ c : Fin 36,
+      aVecRef zstd_fse_len_code_1280_vec (AVal.int (c.val : Int)) =
+        zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_literal_code (AVal.int (c.val : Int))) :=
+    fin_all_eq (fun k => aVecRef zstd_fse_len_code_1280_vec (AVal.int (k : Int)))
+      (fun k => zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_literal_code (AVal.int (k : Int))))
+      (by omega) rfl
+  have hll2 : ∀ c : Fin 36,
+      aVecRef zstd_fse_len_code_1280_vec (AVal.int (c.val : Int)) =
+        AVal.int ((rfcLitExtra c.val + rfcLitExtra c.val * 512 + rfcLitBase c.val * 8388608 : Nat) : Int) :=
+    fin_all_eq (fun k => aVecRef zstd_fse_len_code_1280_vec (AVal.int (k : Int)))
+      (fun k => AVal.int ((rfcLitExtra k + rfcLitExtra k * 512 + rfcLitBase k * 8388608 : Nat) : Int))
+      (by omega) rfl
+  have hml1 : ∀ c : Fin 53,
+      aVecRef zstd_fse_len_code_1280_vec (AVal.int ((c.val + 64 : Nat) : Int)) =
+        zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_match_code (AVal.int (c.val : Int))) :=
+    fin_all_eq (fun k => aVecRef zstd_fse_len_code_1280_vec (AVal.int ((k + 64 : Nat) : Int)))
+      (fun k => zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_match_code (AVal.int (k : Int))))
+      (by omega) rfl
+  have hml2 : ∀ c : Fin 53,
+      aVecRef zstd_fse_len_code_1280_vec (AVal.int ((c.val + 64 : Nat) : Int)) =
+        AVal.int ((rfcMatchExtra c.val + rfcMatchExtra c.val * 512 + rfcMatchBase c.val * 8388608 : Nat) : Int) :=
+    fin_all_eq (fun k => aVecRef zstd_fse_len_code_1280_vec (AVal.int ((k + 64 : Nat) : Int)))
+      (fun k => AVal.int ((rfcMatchExtra k + rfcMatchExtra k * 512 + rfcMatchBase k * 8388608 : Nat) : Int))
+      (by omega) rfl
+  exact ⟨fun c => ⟨hll1 c, hll2 c⟩, fun c => ⟨hml1 c, hml2 c⟩⟩
+
+/-- Every single one of the 160 live Appendix-A default entries in extracted production
+    `zstd_fse_default_lut_1280_vec` (64 LL at `0..63`, 32 OF at `64..95`, 64 ML at `128..191`)
+    equals the live 40/50-bit packing of `zstd_fse_default_raw_vec`. -/
+theorem extracted_default_lut_1280_exact :
+    (∀ i : Fin 64,
+      let raw := aVecRef (zstd_fse_default_raw_vec (AVal.int 0)) (AVal.int (i.val : Int))
+      aVecRef zstd_fse_default_lut_1280_vec (AVal.int (i.val : Int)) =
+        zstd_fse_pack_len_1280 (zstd_fse_fse_width raw) (zstd_fse_fse_base raw)
+          (zstd_fse_literal_code (zstd_fse_fse_symbol raw))) ∧
+    (∀ i : Fin 32,
+      let raw := aVecRef (zstd_fse_default_raw_vec (AVal.int 1)) (AVal.int (i.val : Int))
+      aVecRef zstd_fse_default_lut_1280_vec (AVal.int ((i.val + 64 : Nat) : Int)) =
+        zstd_fse_pack_off_1280 (zstd_fse_fse_symbol raw) (zstd_fse_fse_width raw) (zstd_fse_fse_base raw)) ∧
+    (∀ i : Fin 64,
+      let raw := aVecRef (zstd_fse_default_raw_vec (AVal.int 2)) (AVal.int (i.val : Int))
+      aVecRef zstd_fse_default_lut_1280_vec (AVal.int ((i.val + 128 : Nat) : Int)) =
+        zstd_fse_pack_len_1280 (zstd_fse_fse_width raw) (zstd_fse_fse_base raw)
+          (zstd_fse_match_code (zstd_fse_fse_symbol raw))) := by
+  have h0 : ∀ i : Fin 64,
+      let raw := aVecRef (zstd_fse_default_raw_vec (AVal.int 0)) (AVal.int (i.val : Int))
+      aVecRef zstd_fse_default_lut_1280_vec (AVal.int (i.val : Int)) =
+        zstd_fse_pack_len_1280 (zstd_fse_fse_width raw) (zstd_fse_fse_base raw)
+          (zstd_fse_literal_code (zstd_fse_fse_symbol raw)) :=
+    fin_all_eq (fun k => aVecRef zstd_fse_default_lut_1280_vec (AVal.int (k : Int)))
+      (fun k =>
+        let raw := aVecRef (zstd_fse_default_raw_vec (AVal.int 0)) (AVal.int (k : Int))
+        zstd_fse_pack_len_1280 (zstd_fse_fse_width raw) (zstd_fse_fse_base raw)
+          (zstd_fse_literal_code (zstd_fse_fse_symbol raw))) (by omega) rfl
+  have h1 : ∀ i : Fin 32,
+      let raw := aVecRef (zstd_fse_default_raw_vec (AVal.int 1)) (AVal.int (i.val : Int))
+      aVecRef zstd_fse_default_lut_1280_vec (AVal.int ((i.val + 64 : Nat) : Int)) =
+        zstd_fse_pack_off_1280 (zstd_fse_fse_symbol raw) (zstd_fse_fse_width raw) (zstd_fse_fse_base raw) :=
+    fin_all_eq (fun k => aVecRef zstd_fse_default_lut_1280_vec (AVal.int ((k + 64 : Nat) : Int)))
+      (fun k =>
+        let raw := aVecRef (zstd_fse_default_raw_vec (AVal.int 1)) (AVal.int (k : Int))
+        zstd_fse_pack_off_1280 (zstd_fse_fse_symbol raw) (zstd_fse_fse_width raw) (zstd_fse_fse_base raw)) (by omega) rfl
+  have h2 : ∀ i : Fin 64,
+      let raw := aVecRef (zstd_fse_default_raw_vec (AVal.int 2)) (AVal.int (i.val : Int))
+      aVecRef zstd_fse_default_lut_1280_vec (AVal.int ((i.val + 128 : Nat) : Int)) =
+        zstd_fse_pack_len_1280 (zstd_fse_fse_width raw) (zstd_fse_fse_base raw)
+          (zstd_fse_match_code (zstd_fse_fse_symbol raw)) :=
+    fin_all_eq (fun k => aVecRef zstd_fse_default_lut_1280_vec (AVal.int ((k + 128 : Nat) : Int)))
+      (fun k =>
+        let raw := aVecRef (zstd_fse_default_raw_vec (AVal.int 2)) (AVal.int (k : Int))
+        zstd_fse_pack_len_1280 (zstd_fse_fse_width raw) (zstd_fse_fse_base raw)
+          (zstd_fse_match_code (zstd_fse_fse_symbol raw))) (by omega) rfl
+  exact ⟨h0, h1, h2⟩
+
+/-- Production `zstd_fse_decorate_entry_1280` matches `pack_len_1280`/`pack_off_1280` at `(width=0, base=0)`
+    for every valid symbol of all three sequence kinds (36 LL, 32 OF, 53 ML), and returns `0` out-of-range. -/
+theorem extracted_decorate_entry_1280_exact :
+    (∀ s : Fin 36,
+      zstd_fse_decorate_entry_1280 (AVal.int (s.val : Int)) (AVal.int 0) =
+        zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_literal_code (AVal.int (s.val : Int)))) ∧
+    (∀ s : Fin 32,
+      zstd_fse_decorate_entry_1280 (AVal.int (s.val : Int)) (AVal.int 1) =
+        zstd_fse_pack_off_1280 (AVal.int (s.val : Int)) (AVal.int 0) (AVal.int 0) ∧
+      zstd_fse_pack_off_1280 (AVal.int (s.val : Int)) (AVal.int 0) (AVal.int 0) =
+        AVal.int ((s.val + 2 ^ (s.val + 18) : Nat) : Int)) ∧
+    (∀ s : Fin 53,
+      zstd_fse_decorate_entry_1280 (AVal.int (s.val : Int)) (AVal.int 2) =
+        zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_match_code (AVal.int (s.val : Int)))) ∧
+    zstd_fse_decorate_entry_1280 (AVal.int 36) (AVal.int 0) = AVal.int 0 ∧
+    zstd_fse_decorate_entry_1280 (AVal.int 32) (AVal.int 1) = AVal.int 0 ∧
+    zstd_fse_decorate_entry_1280 (AVal.int 53) (AVal.int 2) = AVal.int 0 := by
+  have hll : ∀ s : Fin 36,
+      zstd_fse_decorate_entry_1280 (AVal.int (s.val : Int)) (AVal.int 0) =
+        zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_literal_code (AVal.int (s.val : Int))) :=
+    fin_all_eq (fun k => zstd_fse_decorate_entry_1280 (AVal.int (k : Int)) (AVal.int 0))
+      (fun k => zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_literal_code (AVal.int (k : Int))))
+      (by omega) rfl
+  have hof1 : ∀ s : Fin 32,
+      zstd_fse_decorate_entry_1280 (AVal.int (s.val : Int)) (AVal.int 1) =
+        zstd_fse_pack_off_1280 (AVal.int (s.val : Int)) (AVal.int 0) (AVal.int 0) :=
+    fin_all_eq (fun k => zstd_fse_decorate_entry_1280 (AVal.int (k : Int)) (AVal.int 1))
+      (fun k => zstd_fse_pack_off_1280 (AVal.int (k : Int)) (AVal.int 0) (AVal.int 0)) (by omega) rfl
+  have hof2 : ∀ s : Fin 32,
+      zstd_fse_pack_off_1280 (AVal.int (s.val : Int)) (AVal.int 0) (AVal.int 0) =
+        AVal.int ((s.val + 2 ^ (s.val + 18) : Nat) : Int) :=
+    fin_all_eq (fun k => zstd_fse_pack_off_1280 (AVal.int (k : Int)) (AVal.int 0) (AVal.int 0))
+      (fun k => AVal.int ((k + 2 ^ (k + 18) : Nat) : Int)) (by omega) rfl
+  have hml : ∀ s : Fin 53,
+      zstd_fse_decorate_entry_1280 (AVal.int (s.val : Int)) (AVal.int 2) =
+        zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_match_code (AVal.int (s.val : Int))) :=
+    fin_all_eq (fun k => zstd_fse_decorate_entry_1280 (AVal.int (k : Int)) (AVal.int 2))
+      (fun k => zstd_fse_pack_len_1280 (AVal.int 0) (AVal.int 0) (zstd_fse_match_code (AVal.int (k : Int))))
+      (by omega) rfl
+  exact ⟨hll, fun s => ⟨hof1 s, hof2 s⟩, hml, rfl, rfl, rfl⟩
+
 end ZstdFseHuffProof

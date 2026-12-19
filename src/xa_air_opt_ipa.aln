@@ -2136,7 +2136,7 @@
       ((or (fx= op 57) (fx= op 58) (fx= op 63) (fx= op 64) (fx= op 65) (fx= op 66) (fx= op 67) (fx= op 80)
            (fx= op 84) (fx= op 93) (fx= op 137) (fx= op 138) (fx= op 183) (fx= op 207) (fx= op 238) (fx= op 271) (fx= op 272))
        (not (fx= (nth 1 ins) 5)))
-      ((or (fx= op 384) (fx= op 385) (fx= op 386))
+      ((or (fx= op 384) (fx= op 385) (fx= op 386) (fx= op 392))
        (and (not (fx= (nth 1 ins) 5)) (not (fx= (nth 2 ins) 5)) (not (fx= (nth 3 ins) 5))))
       (t nil))))
 ;; Straight-line scan folding caller `(2 11 5 off); (71 tc-off 11)+` directly into `(150 tc-off imm)+` when `[rbp+off]` holds `imm`.
@@ -2259,7 +2259,7 @@
          (not (fx= (nth 2 ins) 5)))
         ((or (fx= op 29) (fx= op 30) (fx= op 69) (fx= op 78) (fx= op 139) (fx= op 189))
          (and (not (fx= (nth 1 ins) 5)) (not (fx= (nth 2 ins) 5))))
-        ((or (fx= op 384) (fx= op 385) (fx= op 386))
+        ((or (fx= op 384) (fx= op 385) (fx= op 386) (fx= op 392))
          (and (not (fx= (nth 1 ins) 5)) (not (fx= (nth 2 ins) 5)) (not (fx= (nth 3 ins) 5))))
         (t nil)))))
 ;; Build CFG adjacency map `lbl -> succ-lbls` for local labels in `ir` to prove true acyclicity (cold-to-epilogue jumps ok).

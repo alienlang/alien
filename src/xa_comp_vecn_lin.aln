@@ -1495,9 +1495,108 @@
              (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 256) (numberp w1) (fx<= (fx+ c (cdr hl)) w1)))
            nil))))))
 
-;; True when `span-m` proves span mask `(l.ge (l.or idx (l.sub hi idx)) 0)` via `0 <= idx <= hi` or an identical dominating mask.
-(def- xa-air-dsb-mask-proved-p (idx hi def-m len-m fit-m span-m) -> bool
+;; Resolve tagged upper bound for `a` via `ubt|a` or `a = (l.shl u 3)` with `idx-ge0(u)` and `ub|u`.
+(def- xa-air-dsb-sub-ubt (a def-m len-m fit-m span-m)
+  (let ((u0 (xa-air-dsb-get-ubt-or-shl a def-m span-m)))
+    (if (pairp u0) u0
+      (let ((da (get def-m a)))
+        (if (and (pairp da) (equal (car da) "l.shl") (fx= (xa-list-len (cdr da)) 2)
+                 (eq (xa-air-v-op-tag (nth 1 da)) 'var) (equal (nth 2 da) '(imm-i 3)))
+          (let ((u (xa-air-v-op-arg1 (nth 1 da))))
+            (if (xa-air-dsb-idx-ge0-p u def-m len-m fit-m span-m) (xa-air-dsb-ub-get u def-m len-m span-m) nil))
+          nil)))))
+
+;; True when `base` is `(l.sar (l.sub a b) 3)`, `(l.sar (l.add (l.sub a b) C8) 3)`, `(l.sar (l.sub (l.add a C8) b) 3)`,
+;; `(l.sar (l.sub (l.shl (l.add u C) 3) b) 3)`, or unboxed `(l.sub a b)` where `sub-m` proves `0 < b <= a` (signed
+;; witness `"s|a|b"`, or unsigned `l.ult` witness with proven `a >= 0` plus `tag0` alignment when tagged) and
+;; `span-m` proves `a <= lv - W1` (`ubt|a` or `ub|a`) with `W1 >= c + C + w`.
+(def- xa-air-dsb-sub-pair-ok-p (a b (c i64) lv (w i64) def-m len-m fit-m span-m sub-m vt t0-m tagged-p) -> bool
+  (if tagged-p
+    (let ((ua (xa-air-dsb-sub-ubt a def-m len-m fit-m span-m)))
+      (and (pairp ua) (equal (car ua) lv) (fx>= (cdr ua) (fx+ c w))
+           (or (has sub-m (cat "s|" (cat a (cat "|" b))))
+               (let ((du (get sub-m (cat "@" (cat a (cat "|" b))))))
+                 (and (stringp du) (xa-air-dsb-idx-ge0-p du def-m len-m fit-m span-m)
+                      (xa-air-dsb-tag0-p a def-m vt t0-m 3) (xa-air-dsb-tag0-p b def-m vt t0-m 3))))))
+    (let ((ua (xa-air-dsb-ub-get a def-m len-m span-m)))
+      (and (pairp ua) (equal (car ua) lv) (fx>= (cdr ua) (fx+ c w))
+           (or (has sub-m (cat "s|" (cat a (cat "|" b))))
+               (and (has sub-m (cat a (cat "|" b))) (xa-air-dsb-idx-ge0-p a def-m len-m fit-m span-m)))))))
+
+;; Match `a = (l.shl (l.add u C) 3)` or `a = (l.shl u 3)` with `0 < b <= (u << 3)` in `sub-m` (`@shl|u|b`).
+(def- xa-air-dsb-sub-shl-ok-p (a b (c i64) lv (w i64) def-m len-m fit-m span-m sub-m) -> bool
+  (let ((da (get def-m a)))
+    (if (not (and (pairp da) (equal (car da) "l.shl") (fx= (xa-list-len (cdr da)) 2)
+                  (eq (xa-air-v-op-tag (nth 1 da)) 'var) (equal (nth 2 da) '(imm-i 3))))
+      nil
+      (let* ((u0 (xa-air-v-op-arg1 (nth 1 da))) (du0 (get def-m u0))
+             (pr (if (and (pairp du0) (equal (car du0) "l.add") (fx= (xa-list-len (cdr du0)) 2)
+                          (eq (xa-air-v-op-tag (nth 1 du0)) 'var) (eq (xa-air-v-op-tag (nth 2 du0)) 'imm-i))
+                   (let ((cc (xa-air-v-op-arg1 (nth 2 du0))))
+                     (if (and (xa-air-s3-fixnum-p cc) (fx>= cc 0) (fx<= cc 256))
+                       (cons (xa-air-v-op-arg1 (nth 1 du0)) (fx+ c cc)) nil))
+                   (cons u0 c))))
+        (if (null pr) nil
+          (let* ((u (car pr)) (ct (cdr pr)) (ub (xa-air-dsb-ub-get u def-m len-m span-m)))
+            (and (has sub-m (cat "@shl|" (cat u (cat "|" b))))
+                 (xa-air-dsb-idx-ge0-p u def-m len-m fit-m span-m)
+                 (pairp ub) (equal (car ub) lv) (fx>= (cdr ub) (fx+ ct w)))))))))
+
+;; Match tagged difference `x = (l.sub a b)`, `(l.add (l.sub a b) C8)`, or `(l.sub (l.add a C8) b)` for `xa-air-dsb-sub-proved-p`.
+(def- xa-air-dsb-sub-tagged-ok-p (x (c i64) lv (w i64) def-m len-m fit-m span-m sub-m vt t0-m) -> bool
+  (let ((dx (get def-m x)))
+    (cond
+      ((not (and (pairp dx) (fx= (xa-list-len (cdr dx)) 2) (eq (xa-air-v-op-tag (nth 1 dx)) 'var))) nil)
+      ((and (equal (car dx) "l.sub") (eq (xa-air-v-op-tag (nth 2 dx)) 'var))
+       (let ((a (xa-air-v-op-arg1 (nth 1 dx))) (b (xa-air-v-op-arg1 (nth 2 dx))))
+         (or (xa-air-dsb-sub-pair-ok-p a b c lv w def-m len-m fit-m span-m sub-m vt t0-m t)
+             (xa-air-dsb-sub-shl-ok-p a b c lv w def-m len-m fit-m span-m sub-m)
+             (let ((da (get def-m a)))
+               (and (pairp da) (equal (car da) "l.add") (fx= (xa-list-len (cdr da)) 2)
+                    (eq (xa-air-v-op-tag (nth 1 da)) 'var) (eq (xa-air-v-op-tag (nth 2 da)) 'imm-i)
+                    (let ((c8 (xa-air-v-op-arg1 (nth 2 da))))
+                      (and (xa-air-s3-fixnum-p c8) (fx>= c8 0) (fx<= c8 2048) (fx= (fxand c8 7) 0)
+                           (xa-air-dsb-sub-pair-ok-p (xa-air-v-op-arg1 (nth 1 da)) b (fx+ c (fxshr c8 3)) lv w def-m len-m fit-m span-m sub-m vt t0-m t))))))))
+      ((and (equal (car dx) "l.add") (eq (xa-air-v-op-tag (nth 2 dx)) 'imm-i))
+       (let ((c8 (xa-air-v-op-arg1 (nth 2 dx))) (da (get def-m (xa-air-v-op-arg1 (nth 1 dx)))))
+         (and (xa-air-s3-fixnum-p c8) (fx>= c8 0) (fx<= c8 2048) (fx= (fxand c8 7) 0)
+              (pairp da) (equal (car da) "l.sub") (fx= (xa-list-len (cdr da)) 2)
+              (eq (xa-air-v-op-tag (nth 1 da)) 'var) (eq (xa-air-v-op-tag (nth 2 da)) 'var)
+              (xa-air-dsb-sub-pair-ok-p (xa-air-v-op-arg1 (nth 1 da)) (xa-air-v-op-arg1 (nth 2 da))
+                                        (fx+ c (fxshr c8 3)) lv w def-m len-m fit-m span-m sub-m vt t0-m t))))
+      (t nil))))
+
+;; Check whether `base + c` (`0 <= c <= 256`) is a proven in-bounds `(dst - dist)` sub-span of `lv - w`.
+(def- xa-air-dsb-sub-base-ok-p (base (c i64) lv (w i64) def-m len-m fit-m span-m sub-m vt t0-m) -> bool
+  (let ((db (get def-m base)))
+    (cond
+      ((not (pairp db)) nil)
+      ((and (equal (car db) "l.sar") (fx= (xa-list-len (cdr db)) 2)
+            (eq (xa-air-v-op-tag (nth 1 db)) 'var) (equal (nth 2 db) '(imm-i 3)))
+       (xa-air-dsb-sub-tagged-ok-p (xa-air-v-op-arg1 (nth 1 db)) c lv w def-m len-m fit-m span-m sub-m vt t0-m))
+      ((and (equal (car db) "l.sub") (fx= (xa-list-len (cdr db)) 2)
+            (eq (xa-air-v-op-tag (nth 1 db)) 'var) (eq (xa-air-v-op-tag (nth 2 db)) 'var))
+       (xa-air-dsb-sub-pair-ok-p (xa-air-v-op-arg1 (nth 1 db)) (xa-air-v-op-arg1 (nth 2 db)) c lv w def-m len-m fit-m span-m sub-m vt t0-m nil))
+      (t nil))))
+
+;; True when single-span index `idx` is proven `0 <= idx <= hi` via dominating `0 < dist <= dst <= lv - W1`.
+(def- xa-air-dsb-sub-proved-p (idx hi def-m len-m fit-m span-m sub-m vt t0-m) -> bool
+  (let ((hl (xa-air-dsb-hi-len hi def-m len-m)))
+    (if (not (pairp hl)) nil
+      (let ((lv (car hl)) (w (cdr hl)))
+        (or (xa-air-dsb-sub-base-ok-p idx 0 lv w def-m len-m fit-m span-m sub-m vt t0-m)
+            (let ((di (get def-m idx)))
+              (if (and (pairp di) (equal (car di) "l.add") (fx= (xa-list-len (cdr di)) 2)
+                       (eq (xa-air-v-op-tag (nth 1 di)) 'var) (eq (xa-air-v-op-tag (nth 2 di)) 'imm-i))
+                (let ((c (xa-air-v-op-arg1 (nth 2 di))))
+                  (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 256)
+                       (xa-air-dsb-sub-base-ok-p (xa-air-v-op-arg1 (nth 1 di)) c lv w def-m len-m fit-m span-m sub-m vt t0-m)))
+                nil)))))))
+
+;; True when `span-m`/`sub-m` proves span mask `(l.ge (l.or idx (l.sub hi idx)) 0)` via `0 <= idx <= hi`, `dst - dist`, or an identical dominating mask.
+(def- xa-air-dsb-mask-proved-p (idx hi def-m len-m fit-m span-m sub-m vt t0-m) -> bool
   (or (xa-air-dsb-proved-p idx hi def-m len-m fit-m span-m)
+      (xa-air-dsb-sub-proved-p idx hi def-m len-m fit-m span-m sub-m vt t0-m)
       (has span-m (cat "mk|" (cat idx (cat "|" hi))))
       (let ((hl (xa-air-dsb-hi-len hi def-m len-m)))
         (and (pairp hl) (has span-m (cat "mk@" (cat idx (cat "@" (cat (car hl) (cat ":" (str (cdr hl))))))))))))
@@ -1595,7 +1694,12 @@
                         (let* ((ix (xa-air-v-op-arg1 (car as))) (bl (xa-air-dsb-bpl-len (xa-air-v-op-arg1 (cadr as)) def-m len-m))
                                (ub (if (pairp bl) (xa-air-dsb-ub-get ix def-m len-m span-m) nil)))
                           (and (pairp bl) (pairp ub) (equal (car ub) (car bl)) (fx>= (cdr ub) (fx+ (cdr bl) 1))))))
-           (ult-hit (and ult-ub (xa-air-dsb-idx-ge0-p (xa-air-v-op-arg1 (car as)) def-m len-m fit-m span-m)))
+           (ult-hit (or (and ult-ub (xa-air-dsb-idx-ge0-p (xa-air-v-op-arg1 (car as)) def-m len-m fit-m span-m))
+                        (and (null srw) (equal op "l.ult") (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins))
+                             (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'var)
+                             (let ((bl (xa-air-dsb-bpl-len (xa-air-v-op-arg1 (cadr as)) def-m len-m)))
+                               (and (pairp bl)
+                                    (xa-air-dsb-sub-base-ok-p (xa-air-v-op-arg1 (car as)) 0 (car bl) (fx+ (cdr bl) 1) def-m len-m fit-m span-m sub-m vt t0-m))))))
            (le-hit (and (null srw) (not ult-ub) (or (equal op "l.le") (equal op "l.ule")) (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins))
                         (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'var)
                         (xa-air-dsb-proved-p (xa-air-v-op-arg1 (car as)) (xa-air-v-op-arg1 (cadr as)) def-m len-m fit-m span-m)))
@@ -1610,7 +1714,7 @@
         ((not hit) (xa-air-dsb-rw-iv iv (fx+ i 1) n def-m len-m fit-m span-m sub-m vt t0-m (cons ins acc) chg))
         (t (let* ((mv (xa-air-v-op-arg1 (car as))) (sp (xa-air-dsb-match-span mv def-m)))
              (cond
-               ((and (pairp sp) (xa-air-dsb-mask-proved-p (car sp) (cdr sp) def-m len-m fit-m span-m))
+               ((and (pairp sp) (xa-air-dsb-mask-proved-p (car sp) (cdr sp) def-m len-m fit-m span-m sub-m vt t0-m))
                 (xa-air-dsb-rw-iv iv (fx+ i 1) n def-m len-m fit-m span-m sub-m vt t0-m
                   (cons (xa-air-mk-inst (xa-air-inst-dsts ins) "l.eq" '((imm-i 0) (imm-i 0)) nil (xa-air-inst-src ins) nil) acc) t))
                ((and (pairp sp)
@@ -1633,9 +1737,9 @@
                     (xa-air-dsb-rw-iv iv (fx+ i 1) n def-m len-m fit-m span-m sub-m vt t0-m (cons ins acc) chg)
                     (let* ((m1 (xa-air-v-op-arg1 (nth 1 md))) (m2 (xa-air-v-op-arg1 (nth 2 md)))
                            (sp1 (xa-air-dsb-match-span m1 def-m)) (sp2 (xa-air-dsb-match-span m2 def-m))
-                           (p1 (and (pairp sp1) (xa-air-dsb-mask-proved-p (car sp1) (cdr sp1) def-m len-m fit-m span-m)))
+                           (p1 (and (pairp sp1) (xa-air-dsb-mask-proved-p (car sp1) (cdr sp1) def-m len-m fit-m span-m sub-m vt t0-m)))
                            (p2 (and (pairp sp2)
-                                    (or (xa-air-dsb-mask-proved-p (car sp2) (cdr sp2) def-m len-m fit-m span-m)
+                                    (or (xa-air-dsb-mask-proved-p (car sp2) (cdr sp2) def-m len-m fit-m span-m sub-m vt t0-m)
                                         (and (pairp sp1) (equal (cdr sp1) (cdr sp2))
                                              (xa-air-dsb-sub-implied-p (car sp1) (car sp2) (cdr sp1) def-m len-m fit-m span-m sub-m vt t0-m))))))
                       (cond

@@ -364,7 +364,7 @@
         (17
          (let* ((v (nth 2 ins)) (v0 (xa-be-x64-peep-copy-root v copy-m 4)) (v1 (if (fx= v0 11) v v0)))
            (if (fx= v1 v) ins (list 17 (nth 1 ins) v1))))
-        ((384 385 386)
+        ((384 385 386 392)
          (let* ((s (nth 2 ins)) (c (nth 3 ins))
                 (s1 (xa-be-x64-peep-copy-root s copy-m 4))
                 (c1 (xa-be-x64-peep-copy-root c copy-m 4)))
@@ -1094,7 +1094,7 @@
            (am1 (if (null and-m) nil (xa-be-x64-peep-al-del-and d and-m nil)))
            (sm1 (xa-be-x64-peep-al-xfer-slot-reg d copy-m slot-m))
            (km1 (if (null const-m) nil (xa-be-x64-peep-al-del-slot-off d const-m nil))))
-      (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 (xa-be-x64-peep-flags-on-def last-flags d) back-m edge-cm (cons ins acc)))))
+      (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 (if (fx= op 392) nil (xa-be-x64-peep-flags-on-def last-flags d)) back-m edge-cm (cons ins acc)))))
 
 ;; `(24 d s)` sub-rr arm: record `('cmp-rr a s)` flags when `d` was copied from an unmodified peer `a != d`.
 (def- xa-be-x64-peep-arm-24 (ins r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m back-m edge-cm acc)
@@ -1274,7 +1274,7 @@
                    (cons (cons d 0) km0)
                    km0)))
        (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 nil back-m edge-cm (cons ins acc))))
-    ((384 385 386 388)
+    ((384 385 386 388 392)
      (xa-be-x64-peep-arm-bmi2-cmprm ins op r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc))
     (9
      (let* ((tgt (cadr ins))
@@ -2228,7 +2228,7 @@
     nil
     (let ((op (car (car xs))))
       (case op
-        ((9 21 61 266 279 280 281 282 388 390 391) t)
+        ((9 21 61 266 279 280 281 282 388 390 391 392) t)
         ((34 35 36 285 286)
          (let ((k (nth 2 (car xs))))
            (if (and (numberp k) (fx>= k 1) (fx<= k (if (or (fx= op 285) (fx= op 286)) 31 63))) t
