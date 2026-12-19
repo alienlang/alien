@@ -30,49 +30,31 @@
   (def- quadratic ((x f64-vec) (info f64-vec) (rows i64) (cols i64)) -> f64-vec
     (d/mat-t-mul x (d/mat-mul info x rows rows cols) cols rows cols))
 
-  ;; True when any off-diagonal pair violates 2x2 Cauchy-Schwarz (c[i,j]^2 > c[i,i]*c[j,j], proving non-PSD).
-  (def- cs-fail-vec? ((cov f64-vec) (n i64) (i i64) (j i64)) -> bool
-    (cond
-      ((fx>= i n) nil)
-      ((fx>= j n) (cs-fail-vec? cov n (fx+ i 1) (fx+ i 2)))
-      (t (let ((cij (f64-vec-ref cov (fx+ (fx* i n) j)))
-               (cii (f64-vec-ref cov (fx* i (fx+ n 1))))
-               (cjj (f64-vec-ref cov (fx* j (fx+ n 1)))))
-           (if (f64> (f64* cij cij) (f64* cii cjj)) t
-             (cs-fail-vec? cov n i (fx+ j 1)))))))
-
-  ;; Workspace variant of cs-fail-vec? for an n x n block at offset cov.
+  ;; True when any off-diagonal pair of n x n block at w[cov..] violates 2x2 Cauchy-Schwarz PSD (overflow/underflow-safe).
   (def- cs-fail-ws? ((w &f64-vec) (cov i64) (n i64) (i i64) (j i64)) -> bool
     (cond
       ((fx>= i n) nil)
       ((fx>= j n) (cs-fail-ws? w cov n (fx+ i 1) (fx+ i 2)))
-      (t (let ((cij (f64-vec-ref w (fx+ cov (fx+ (fx* i n) j))))
-               (cii (f64-vec-ref w (fx+ cov (fx* i (fx+ n 1)))))
-               (cjj (f64-vec-ref w (fx+ cov (fx* j (fx+ n 1))))))
-           (if (f64> (f64* cij cij) (f64* cii cjj)) t
-             (cs-fail-ws? w cov n i (fx+ j 1)))))))
+      (t (let* ((cij (f64-vec-ref w (fx+ cov (fx+ (fx* i n) j))))
+                (cii (f64-vec-ref w (fx+ cov (fx* i (fx+ n 1)))))
+                (cjj (f64-vec-ref w (fx+ cov (fx* j (fx+ n 1)))))
+                (p (f64* cii cjj))
+                (bad (if (and (f64> p 0.0) (f64= (f64- p p) 0.0))
+                       (f64> (f64* cij cij) p)
+                       (f64> (d/ctrl-abs cij) (f64* (f64sqrt cii) (f64sqrt cjj))))))
+           (if bad t (cs-fail-ws? w cov n i (fx+ j 1)))))))
 
-  ;; True when a symmetric covariance has a negative diagonal, exceeds its reference diagonal, loses >= 7 digits
-  ;; of variance, or loses >= 2 digits and violates 2x2 Cauchy-Schwarz PSD.
-  (def- cov-degraded-vec? ((ref f64-vec) (cov f64-vec) (n i64) (j i64) (mild bool)) -> bool
-    (if (fx>= j n) (and mild (cs-fail-vec? cov n 0 1))
-      (let* ((d (fx* j (fx+ n 1))) (cv (f64-vec-ref cov d)) (vv (f64-vec-ref ref d)))
+  ;; Unified degradation predicate for vec, ws, and ZMM covariances (rs = ref diag stride, cs = cov diag stride).
+  ;; Triggers on negative diag, > filtered diag, >= 7 digits variance loss, or >= 2 digits loss with CS PSD violation.
+  (def- cov-degraded? ((ref &f64-vec) (ro i64) (rs i64) (cov &f64-vec) (co i64) (cs i64) (n i64) (j i64) (mild bool)) -> bool
+    (if (fx>= j n) (and mild (cs-fail-ws? cov co n 0 1))
+      (let ((vv (f64-vec-ref ref (fx+ ro (fx* j rs))))
+            (cv (f64-vec-ref cov (fx+ co (fx* j cs)))))
         (if (or (f64< cv 0.0)
                 (and (f64> vv 0.0) (or (f64< cv (f64* 1.0e-7 vv)) (f64> cv (f64* 1.000000001 vv))))
                 (and (f64= vv 0.0) (f64> cv 0.0)))
           t
-          (cov-degraded-vec? ref cov n (fx+ j 1)
-            (or mild (and (f64> vv 0.0) (f64< cv (f64* 0.02 vv)))))))))
-
-  ;; Workspace variant of cov-degraded-vec? checking block cov against filtered variance block vb.
-  (def- cov-degraded-ws? ((w &f64-vec) (vb i64) (cov i64) (n i64) (j i64) (mild bool)) -> bool
-    (if (fx>= j n) (and mild (cs-fail-ws? w cov n 0 1))
-      (let* ((d (fx* j (fx+ n 1))) (cv (f64-vec-ref w (fx+ cov d))) (vv (f64-vec-ref w (fx+ vb d))))
-        (if (or (f64< cv 0.0)
-                (and (f64> vv 0.0) (or (f64< cv (f64* 1.0e-7 vv)) (f64> cv (f64* 1.000000001 vv))))
-                (and (f64= vv 0.0) (f64> cv 0.0)))
-          t
-          (cov-degraded-ws? w vb cov n (fx+ j 1)
+          (cov-degraded? ref ro rs cov co cs n (fx+ j 1)
             (or mild (and (f64> vv 0.0) (f64< cv (f64* 0.02 vv)))))))))
 
   ;; Builds correlation matrix of a symmetric positive-diagonal matrix for scale-invariant Cholesky factoring.
@@ -151,7 +133,7 @@
              (mean0 (if (fx= i last) b (f64-vec-add b (d/mat-t-vec fv score n n))))
              (cov0 (if (fx= i last) v (d/mat-symmetrize (d/mat-sub v (quadratic fv info n n)) n)))
              (lag0 (if (fx= i last) (f64-vec-make 0 0.0) (d/mat-mul left fv n n n)))
-             (fix (if (and (fx< i last) (cov-degraded-vec? v cov0 n 0 nil))
+             (fix (if (and (fx< i last) (cov-degraded? v 0 (fx+ n 1) cov0 0 (fx+ n 1) n 0 nil))
                     (let* ((noff (fx* (fx+ i 1) width))
                            (anext (slice-lanes tape noff n)) (pnext (slice-lanes tape (fx+ noff n) nn))
                            (xnext (slice-lanes means (fx* (fx+ i 1) n) n))
@@ -256,38 +238,26 @@
       (let ((z (f64+ (f64-vec-ref ext (fx+ xoff i)) (f64-vec-ref w (fx+ y i)))))
         (vadd-ext (f64-vec-set w (fx+ out i) z) ext xoff y out (fx+ i 1) n))))
 
-  ;; Transposes an 8x8 block directly from external tape[aoff..] into workspace w[c..], eliminating 64-double copy.
-  (def- vtrans-ext-8 ((w !f64-vec) (ext f64-vec) (aoff i64) (c i64) (r i64)) -> !f64-vec
-    (if (fx>= r 8) w
-      (let* ((ar (fx+ aoff (fx* r 8))) (cr (fx+ c r))
-             (x0 (f64-vec-ref ext ar)) (x1 (f64-vec-ref ext (fx+ ar 1)))
-             (x2 (f64-vec-ref ext (fx+ ar 2))) (x3 (f64-vec-ref ext (fx+ ar 3)))
-             (x4 (f64-vec-ref ext (fx+ ar 4))) (x5 (f64-vec-ref ext (fx+ ar 5)))
-             (x6 (f64-vec-ref ext (fx+ ar 6))) (x7 (f64-vec-ref ext (fx+ ar 7)))
-             ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w cr x0)
-                              (fx+ cr 8) x1) (fx+ cr 16) x2) (fx+ cr 24) x3)))
-        (vtrans-ext-8 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 (fx+ cr 32) x4)
-                        (fx+ cr 40) x5) (fx+ cr 48) x6) (fx+ cr 56) x7) ext aoff c (fx+ r 1)))))
+  ;; Compact 4x4 transpose directly from external tape[aoff..] into workspace w[c..] (4-row loop, zero inner calls).
+  (def- vtrans-ext-4 ((w !f64-vec) (ext f64-vec) (aoff i64) (c i64) (r i64)) -> !f64-vec
+    (if (fx>= r 4) w
+      (let* ((ar (fx+ aoff (fxshl r 2))) (cr (fx+ c r))
+             (x3 (f64-vec-ref ext (fx+ ar 3))) (x2 (f64-vec-ref ext (fx+ ar 2)))
+             (x1 (f64-vec-ref ext (fx+ ar 1))) (x0 (f64-vec-ref ext ar)))
+        (vtrans-ext-4 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w (fx+ cr 12) x3) (fx+ cr 8) x2)
+                        (fx+ cr 4) x1) cr x0) ext aoff c (fx+ r 1)))))
 
-  ;; Transposes a 6x6 block directly from external tape[aoff..] into workspace w[c..].
-  (def- vtrans-ext-6 ((w !f64-vec) (ext f64-vec) (aoff i64) (c i64) (r i64)) -> !f64-vec
-    (if (fx>= r 6) w
-      (let* ((ar (fx+ aoff (fx* r 6))) (cr (fx+ c r))
-             (x0 (f64-vec-ref ext ar)) (x1 (f64-vec-ref ext (fx+ ar 1))) (x2 (f64-vec-ref ext (fx+ ar 2)))
-             (x3 (f64-vec-ref ext (fx+ ar 3))) (x4 (f64-vec-ref ext (fx+ ar 4))) (x5 (f64-vec-ref ext (fx+ ar 5)))
-             ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set w cr x0) (fx+ cr 6) x1) (fx+ cr 12) x2)))
-        (vtrans-ext-6 (f64-vec-set (f64-vec-set (f64-vec-set w1 (fx+ cr 18) x3) (fx+ cr 24) x4) (fx+ cr 30) x5)
-          ext aoff c (fx+ r 1)))))
+  ;; Zero-imul inner row loop for vtrans-ext.
+  (def- vtrans-ext-row ((w !f64-vec) (ext f64-vec) (ar i64) (cr i64) (n i64) (j i64)) -> !f64-vec
+    (if (fx>= j n) w
+      (vtrans-ext-row (f64-vec-set w cr (f64-vec-ref ext (fx+ ar j))) ext ar (fx+ cr n) n (fx+ j 1))))
 
-  ;; General fallback transpose directly from external tape[aoff..] into workspace w[c..].
-  (def- vtrans-ext ((w !f64-vec) (ext f64-vec) (aoff i64) (c i64) (n i64) (r i64) (j i64)) -> !f64-vec
+  ;; General fallback transpose directly from external tape[aoff..] into workspace w[c..], zero inner-loop imul.
+  (def- vtrans-ext ((w !f64-vec) (ext f64-vec) (aoff i64) (c i64) (n i64) (r i64) (_j i64)) -> !f64-vec
     (cond
-      ((and (fx= n 8) (fx= r 0) (fx= j 0)) (vtrans-ext-8 w ext aoff c 0))
-      ((and (fx= n 6) (fx= r 0) (fx= j 0)) (vtrans-ext-6 w ext aoff c 0))
-      ((fx= r n) w)
-      ((fx= j n) (vtrans-ext w ext aoff c n (fx+ r 1) 0))
-      (t (let ((x (f64-vec-ref ext (fx+ aoff (fx+ (fx* r n) j)))))
-           (vtrans-ext (f64-vec-set w (fx+ c (fx+ (fx* j n) r)) x) ext aoff c n r (fx+ j 1))))))
+      ((and (fx= n 4) (fx= r 0)) (vtrans-ext-4 w ext aoff c 0))
+      ((fx>= r n) w)
+      (t (vtrans-ext (vtrans-ext-row w ext (fx+ aoff (fx* r n)) (fx+ c r) n 0) ext aoff c n (fx+ r 1) 0))))
 
   ;; One backward step of the r,N recursion reading L, g, u directly from tape (cutting vload copy volume in half)
   ;; and using branchless #505-BCE symmetrization.
@@ -321,7 +291,7 @@
               (sc/ssm-span-finite? w1 (if (fx= nxt 0) (blk s0 nn) (blk s1 nn)) 0 n)
               (sc/ssm-span-finite? w1 (if (fx= nxt 0) (blk i0 nn) (blk i1 nn)) 0 nn)
               (sc/ssm-span-finite? w1 (if (fx= nxt 0) (blk l0 nn) (blk l1 nn)) 0 nn))
-          (if (and (not fin) (cov-degraded-ws? w1 vb cov n 0 nil))
+          (if (and (not fin) (cov-degraded? w1 vb (fx+ n 1) w1 cov (fx+ n 1) n 0 nil))
             (let* ((noff (fx* (fx+ i 1) width))
                    (fix (joseph-rts-step (at m 2) (at m 4)
                           (slice-lanes tape (fx+ tbase nn) n) (slice-lanes tape (fx+ tbase (fx+ nn n)) nn)
@@ -361,15 +331,126 @@
              (f64-vec-make (fx* t0 n) 0.0) (f64-vec-make (fx* t0 nn) 0.0)
              (f64-vec-make (fx* (if (fx> t0 0) last 0) nn) 0.0)))))))
 
-  ;; Returns the RTS posterior using the equivalent De Jong-Koopman r,N recursion (the allocation-free backward pass
-  ;; whenever its workspace fits the lane policy).
+  ;; Named offsets inside ZMM smoother workspace w (320 lanes); s0+i0 and s1+i1 are contiguous 72-lane (r, N) pairs.
+  (defmacro sw (name)
+    (case name ((f) 0) ((s0) 64) ((i0) 72) ((s1) 136) ((i1) 144) ((q1) 208) (t 320)))
+
+  ;; Named offsets inside ZMM smoother workspace d (256 lanes).
+  (defmacro sd (name)
+    (case name ((t1) 0) ((fv) 64) ((tmp) 128) ((mt) 136) (t 256)))
+
+  ;; Slices a tight n x n matrix out of a stride-8 compact tape block (only called on rare cov-degraded fallback).
+  (def- unpack-s8 ((src &f64-vec) (off i64) (n i64)) -> f64-vec
+    (if (fx= n 8) (sc/ssm-vcopy (f64-vec-make 64 0.0) src 0 off 64)
+      (sc/ssm-pack-s8-to-tight (f64-vec-make 36 0.0) src 0 off 6 6 0)))
+
+  ;; 512-bit ZMM De Jong-Koopman backward pass reading compact stride-8 tape directly and writing means/covs/lags in place.
+  ;; Uses the exact identity lag_t = (I - P_{t+1} N_{t+1}) F V_t = F V_t - P_{t+1} (N_{t+1} F V_t), saving 1 matmul/frame.
+  (def- zmm-smooth-loop ((m k/SsmData) (tape &f64-vec) (cwidth i64) (n i64) (i i64) (last i64) (ll f64) (cur i64)
+                         (w !f64-vec) (d !f64-vec) (t0 !f64-vec) (means !f64-vec) (covs !f64-vec) (lags !f64-vec)) -> (r/Result SsmSmooth str)
+    (if (fx< i 0)
+      (let (((z SsmSmooth) (vec ll means covs lags))) (r/Ok z))
+      (let* ((lanes (fxshl n 3))
+             (nn (fx* n n))
+             (n8 (fx= n 8))
+             (nxt (fx- 1 cur))
+             (sc (if (fx= cur 0) (sw s0) (sw s1)))
+             (nsc (if (fx= cur 0) (sw s1) (sw s0)))
+             (inf (if (fx= cur 0) (sw i0) (sw i1)))
+             (ninf (if (fx= cur 0) (sw i1) (sw i0)))
+             (tbase (fx* i cwidth))
+             (boff (fx+ tbase (fx+ 8 lanes)))
+             (voff (fx+ boff 8))
+             (loff (fx+ voff lanes))
+             (goff (fx+ loff lanes))
+             (uoff (fx+ goff 8))
+             ((d1 !f64-vec) (sc/ssm-row-s8 d w tape (sd tmp) sc loff n))
+             ((w1 !f64-vec) (sc/ssm-vadd8 w tape d1 nsc goff (sd tmp)))
+             ((d2 !f64-vec) (sc/ssm-mm-at-s8 d1 tape w1 (sd t1) loff inf n))
+             ((w2 !f64-vec) (sc/ssm-mm-s8 w1 d2 tape (sw q1) (sd t1) loff n))
+             ((t1 !f64-vec) (sc/ssm-vadd t0 tape w2 0 uoff (sw q1) lanes))
+             ((d3 !f64-vec) (sc/ssm-trans-s8 d2 t1 (sd mt) 0 n))
+             ((w3 !f64-vec) (sc/ssm-sym-avg w2 t1 d3 ninf 0 (sd mt) lanes))
+             ((d4 !f64-vec) (sc/ssm-mm-s8 d3 w3 tape (sd fv) (sw f) voff n)))
+        (if (fx= i last)
+          (let* (((m1 !f64-vec) (sc/ssm-vcopy means tape (fx* i n) boff n))
+                 ((c1 !f64-vec) (if n8 (sc/ssm-vcopy covs tape (fx* i 64) voff 64)
+                                  (sc/ssm-pack-s8-to-tight covs tape (fx* i 36) voff 6 6 0))))
+            (if (and (sc/ssm-span-finite? w3 nsc 0 (fx+ 8 lanes))
+                     (sc/ssm-span-finite? m1 (fx* i n) 0 n) (sc/ssm-span-finite? c1 (fx* i nn) 0 nn))
+              (zmm-smooth-loop m tape cwidth n (fx- i 1) last ll nxt w3 d4 t1 m1 c1 lags)
+              (r/Err "ssm: state smoother overflow")))
+          (let* ((pnext (fx+ (fx+ tbase cwidth) 8))
+                 ((t2 !f64-vec) (sc/ssm-row-s8 t1 w3 d4 0 sc (sd fv) n))
+                 ((m1 !f64-vec) (if n8 (sc/ssm-vadd8 means tape t2 (fx* i 8) boff 0)
+                                  (sc/ssm-vadd means tape t2 (fx* i 6) boff 0 6)))
+                 ((t3 !f64-vec) (sc/ssm-mm-s8 t2 w3 d4 0 inf (sd fv) n))
+                 ((w4 !f64-vec) (sc/ssm-mm-at-s8 w3 d4 t3 (sw q1) (sd fv) 0 n))
+                 ((d5 !f64-vec) (sc/ssm-mm-s8 d4 tape t3 (sd t1) pnext 0 n))
+                 ((t4 !f64-vec) (sc/ssm-vsub t3 tape w4 0 voff (sw q1) lanes))
+                 ((d6 !f64-vec) (sc/ssm-trans-s8 d5 t4 (sd mt) 0 n))
+                 ((w5 !f64-vec) (if n8 w4 (sc/ssm-sym-avg w4 t4 d6 (sw q1) 0 (sd mt) 48)))
+                 ((c1 !f64-vec) (if n8 (sc/ssm-sym-avg covs t4 d6 (fx* i 64) 0 (sd mt) 64)
+                                  (sc/ssm-pack-s8-to-tight covs w5 (fx* i 36) (sw q1) 6 6 0)))
+                 ((t5 !f64-vec) (if n8 t4 (sc/ssm-vsub t4 d6 d6 0 (sd fv) (sd t1) 48)))
+                 ((g1 !f64-vec) (if n8 (sc/ssm-vsub lags d6 d6 (fx* i 64) (sd fv) (sd t1) 64)
+                                  (sc/ssm-pack-s8-to-tight lags t5 (fx* i 36) 0 6 6 0))))
+            (cond
+              ((not (and (sc/ssm-span-finite? w5 nsc 0 (fx+ 8 lanes))
+                         (sc/ssm-span-finite? m1 (fx* i n) 0 n) (sc/ssm-span-finite? c1 (fx* i nn) 0 nn)
+                         (sc/ssm-span-finite? g1 (fx* i nn) 0 nn)))
+               (r/Err "ssm: state smoother overflow"))
+              ((cov-degraded? tape voff 9 c1 (fx* i nn) (fx+ n 1) n 0 nil)
+               (match (joseph-rts-step (at m 2) (at m 4)
+                        (sc/ssm-vcopy (f64-vec-make n 0.0) tape 0 boff n) (unpack-s8 tape voff n)
+                        (sc/ssm-vcopy (f64-vec-make n 0.0) tape 0 (fx+ tbase cwidth) n)
+                        (unpack-s8 tape pnext n)
+                        (slice-lanes m1 (fx* (fx+ i 1) n) n) (slice-lanes c1 (fx* (fx+ i 1) nn) nn) n)
+                 ((r/Some jr)
+                  (zmm-smooth-loop m tape cwidth n (fx- i 1) last ll nxt w5 d6 t5
+                    (copy m1 (at jr 0) (fx* i n) 0 n) (copy c1 (at jr 1) (fx* i nn) 0 nn) (copy g1 (at jr 2) (fx* i nn) 0 nn)))
+                 ((r/None) (zmm-smooth-loop m tape cwidth n (fx- i 1) last ll nxt w5 d6 t5 m1 c1 g1))))
+              (t
+               (zmm-smooth-loop m tape cwidth n (fx- i 1) last ll nxt w5 d6 t5 m1 c1 g1))))))))
+
+  ;; Runs the compact ZMM forward filter + ZMM De Jong-Koopman backward pass for p=4, n in {6, 8}.
+  (def- zmm-rts-smooth ((m k/SsmData) (y f64-vec) (mask u8-vec) (t0 i64)) -> (r/Result SsmSmooth str)
+    (let* ((n (at m 0)) (nn (fx* n n)) (lanes (fxshl n 3)) (cwidth (fx+ 24 (fx* 4 lanes)))
+           (tape (sc/ssm-zmm-filter-tape! n (at m 2) (at m 3) (at m 4) (at m 5) (at m 6) (at m 7)
+                   y mask cwidth t0 (f64-vec-make (fx+ (fx* t0 cwidth) 2) 0.0)))
+           (st (f64-vec-ref tape (fx* t0 cwidth))))
+      (if (not (f64= st 0.0))
+        (r/Err (sc/ssm-err-msg (cond ((f64= st 1.0) 1) ((f64= st 2.0) 2) ((f64= st 3.0) 3) (t 4))))
+        (let* ((ll (f64-vec-ref tape (fx+ (fx* t0 cwidth) 1)))
+               ((w0 !f64-vec) (if (fx= n 8) (sc/ssm-vcopy (f64-vec-make 320 0.0) (at m 2) (sw f) 0 64)
+                                (sc/ssm-load-tight-to-s8 (f64-vec-make 320 0.0) (at m 2) (sw f) 0 6 6 0)))
+               ((d0 !f64-vec) (f64-vec-make 256 0.0))
+               ((sc0 !f64-vec) (f64-vec-make 64 0.0)))
+          (zmm-smooth-loop m tape cwidth n (fx- t0 1) (fx- t0 1) ll 0 w0 d0 sc0
+            (f64-vec-make (fx* t0 n) 0.0) (f64-vec-make (fx* t0 nn) 0.0) (f64-vec-make (fx* (fx- t0 1) nn) 0.0))))))
+
+  ;; Returns the RTS posterior using the equivalent De Jong-Koopman r,N recursion (the ZMM compact-tape path for
+  ;; p=4, n in {6,8}, or the allocation-free backward pass whenever its workspace fits the lane policy).
   (def (ssm-rts-smooth m l) ((model m) (y f64-vec) (mask u8-vec) (steps int) (limits l)) -> (r/Result SsmSmooth str)
-    (match (k/ssm-kalman-filter model y mask steps limits)
+    (match (k/ssm-model-data model limits)
       ((r/Err e) (r/Err e))
-      ((r/Ok f)
-       (match (k/ssm-model-data model limits)
+      ((r/Ok md)
+       (match (k/ssm-budget limits)
          ((r/Err e) (r/Err e))
-         ((r/Ok m) (rts-smooth-from-filter m (at f 0) (at f 1) (d/ctrl-lane steps) limits))))))
+         ((r/Ok b)
+          (let* ((n (at md 0)) (p (at md 1)) (cap (at b 0)) (t0 (d/ctrl-lane steps))
+                 (fwidth (tape-width n p)) (cwidth (fx+ 24 (fx* 4 (fxshl n 3)))))
+            (cond
+              ((not (sc/ssm-series-valid? y mask steps p fwidth cap (at b 2)))
+               (r/Err "ssm: invalid series or packed filter exceeds lane limit"))
+              ((and (fx> t0 0) (fx= p 4) (or (fx= n 8) (fx= n 6))
+                    (not (sc/ssm-zero-noise? (at md 5) 4 0)) (fx>= (d/ctrl-checked-mul 24 (fx* n n) cap) 0)
+                    (fx>= (d/ctrl-checked-mul 1 2560 cap) 0)
+                    (let ((cl (d/ctrl-checked-mul t0 cwidth cap))) (and (fx>= cl 0) (fx<= (fx+ cl 2) cap))))
+               (zmm-rts-smooth md y mask t0))
+              (t (match (k/ssm-kalman-filter model y mask steps limits)
+                   ((r/Err e) (r/Err e))
+                   ((r/Ok f) (rts-smooth-from-filter md (at f 0) (at f 1) t0 limits)))))))))))
 
   ;; True when all p channels at frame i are observed in mask.
   (def- frame-observed? ((mask u8-vec) (off i64) (j i64) (p i64)) -> bool
@@ -412,7 +493,7 @@
              (wc-cur (slice-lanes wc (fx* i nn) nn))
              (vc-cur (slice-lanes vc (fx* i pp) pp))
              ((wc1 !f64-vec)
-              (if (and (fx< (fx+ i 1) t0) (cov-degraded-vec? q wc-cur n 0 nil))
+              (if (and (fx< (fx+ i 1) t0) (cov-degraded? q 0 (fx+ n 1) wc-cur 0 (fx+ n 1) n 0 nil))
                 (let* ((vfilt (slice-lanes tape (fx+ (fx* i width) (fx+ (fx* 2 n) nn)) nn))
                        (pnext (slice-lanes tape (fx+ (fx* (fx+ i 1) width) n) nn))
                        (vnext (slice-lanes sm-covs (fx* (fx+ i 1) nn) nn)))
@@ -421,7 +502,7 @@
                     ((r/None) wc)))
                 wc))
              ((vc1 !f64-vec)
-              (if (and (frame-observed? mask (fx* i p) 0 p) (cov-degraded-vec? rr vc-cur p 0 nil))
+              (if (and (frame-observed? mask (fx* i p) 0 p) (cov-degraded? rr 0 (fx+ p 1) vc-cur 0 (fx+ p 1) p 0 nil))
                 (let ((cand (d/mat-symmetrize (cong h vt p n) p)))
                   (if (and (d/ctrl-vec-finite? cand) (nonneg-diags? cand p 0))
                     (copy vc cand (fx* i pp) 0 pp) vc))
@@ -448,7 +529,8 @@
              (vx (d/mat-mul rr (d/mat-sub (d/mat-t-mul kp (d/mat-mul info fv n n n) p n n)
                                                   (d/mat-trans (slice-lanes tape koff (fx* n p)) n p)) p p n))
              (r0 (f64-vec-add g (d/mat-t-vec l score n n))) (n0 (d/mat-symmetrize (f64-vec-add u (quadratic l info n n)) n))
-             (deg1 (or degraded (cov-degraded-vec? q vw n 0 nil) (cov-degraded-vec? rr vv p 0 nil))))
+             (deg1 (or degraded (cov-degraded? q 0 (fx+ n 1) vw 0 (fx+ n 1) n 0 nil)
+                     (cov-degraded? rr 0 (fx+ p 1) vv 0 (fx+ p 1) p 0 nil))))
         (if (and (d/ctrl-vec-finite? wt) (d/ctrl-vec-finite? vw) (d/ctrl-vec-finite? vt) (d/ctrl-vec-finite? vv)
               (d/ctrl-vec-finite? vx) (d/ctrl-vec-finite? r0) (d/ctrl-vec-finite? n0))
           (shocks m tape width (fx- i 1) r0 n0 (copy wm wt (fx* i n) 0 n) (copy wc vw (fx* i nn) 0 nn)
