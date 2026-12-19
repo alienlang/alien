@@ -1,0 +1,15 @@
+build/
+*.o
+*.so
+*.ptx
+*.cubin
+test_memcheck
+test_safetensors_dbg
+test_safetensors_rel
+test_embed_aln
+alien-embed-serve
+alien-embed-vision
+alien-embed-text
+alien-embed-serve-host
+alien-embed-vision-host
+alien-embed-text-host

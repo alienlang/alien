@@ -6,7 +6,7 @@ NVCC ?= nvcc
 
 ALN_SRCS := fsm_layout.aln fsm_vocab.aln fsm_dpda.aln fsm_regex.aln fsm_json_schema.aln fsm_ebnf.aln fsm_matcher.aln
 
-.PHONY: all lib clean test fuzz cuda
+.PHONY: all lib clean test test-adversarial fuzz cuda
 
 all: lib
 
@@ -25,6 +25,10 @@ $(BUILD_DIR)/libalien_fsm.so: $(ALN_SRCS) | $(BUILD_DIR)
 
 test: lib
 	ALIEN_FSM_LIB=$(CURDIR)/$(BUILD_DIR)/libalien_fsm.so python3 tests/test_smoke.py
+
+test-adversarial: lib
+	$(ALIEN) --lib-dir tests --file tests/test_adversarial.aln --link-exe $(BUILD_DIR)/test_adversarial --link-lib alien_fsm --link-dir $(BUILD_DIR)
+	LD_LIBRARY_PATH="$(CURDIR)/$(BUILD_DIR):$$LD_LIBRARY_PATH" ./$(BUILD_DIR)/test_adversarial
 
 fuzz: lib
 	ALIEN_FSM_LIB=$(CURDIR)/$(BUILD_DIR)/libalien_fsm.so python3 tests/fuzz_100k.py
