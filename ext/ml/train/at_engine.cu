@@ -577,6 +577,10 @@ int32_t at_engine_create(const AtConfig *cfg, const AtArenaPlan *plan, AtEngine 
     int32_t rc = at_compute_plan_impl(cfg, &canonical);
     if (rc != AT_OK) return rc;
 
+    /* Explicit ABI version + struct size validation before full-struct comparison */
+    if (plan->abi_version != AT_ABI_VERSION || plan->struct_size != (uint32_t)sizeof(AtArenaPlan)) {
+        return AT_ERR_ABI_MISMATCH;
+    }
     /* Exact byte-for-byte canonical plan verification */
     if (std::memcmp(plan, &canonical, sizeof(AtArenaPlan)) != 0) {
         return AT_ERR_PLAN_INVALID;
@@ -617,6 +621,9 @@ int32_t at_engine_create(const AtConfig *cfg, const AtArenaPlan *plan, AtEngine 
     eng->sm_arch = prop.major * 10 + prop.minor;
     eng->sm_count = prop.multiProcessorCount;
     eng->use_sm90_fa3 = 0;
+    if (cfg->use_fp8 && eng->sm_arch != 90) {
+        return AT_ERR_UNSUPPORTED;
+    }
     size_t free_before = 0, total_dev = 0;
     if (cudaMemGetInfo(&free_before, &total_dev) != cudaSuccess) return AT_ERR_CUDA;
 
@@ -695,6 +702,12 @@ int32_t at_engine_create(const AtConfig *cfg, const AtArenaPlan *plan, AtEngine 
     }
     if (reset_train_state_zero(eng) != AT_OK) {
         return AT_ERR_CUDA;
+    }
+    if (cfg->use_fp8) {
+        at_refresh_fp8_weights(eng, eng->s_compute);
+        if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(eng->s_compute) != cudaSuccess) {
+            return AT_ERR_CUDA;
+        }
     }
 
     /* Warmup & cuBLASLt plan setup (before weights are loaded) */
@@ -918,6 +931,13 @@ int32_t at_engine_init_weights(AtEngine *eng, uint64_t seed) {
             eng->w_master_f32(), eng->w_train_bf16(), eng->plan.n_train_elems);
     }
 
+    if (c.use_fp8) {
+        at_refresh_fp8_weights(eng, eng->s_compute);
+        if (cudaGetLastError() != cudaSuccess) {
+            poison_and_drain(eng);
+            return AT_ERR_CUDA;
+        }
+    }
     if (reset_train_state_zero(eng) != AT_OK) {
         poison_and_drain(eng);
         return AT_ERR_CUDA;
@@ -944,6 +964,13 @@ int32_t at_engine_load_weights_f32(AtEngine *eng, const float *flat_params, size
         eng, eng->base_tensors, eng->logical_base_elems, eng->plan.n_train_elems,
         flat_params, num_elems, eng->w_master_f32(), eng->w_train_bf16());
     if (rc != AT_OK) return rc;
+    if (eng->cfg.use_fp8) {
+        at_refresh_fp8_weights(eng, eng->s_compute);
+        if (cudaGetLastError() != cudaSuccess) {
+            poison_and_drain(eng);
+            return AT_ERR_CUDA;
+        }
+    }
     if (reset_train_state_zero(eng) != AT_OK) {
         poison_and_drain(eng);
         return AT_ERR_CUDA;
@@ -995,8 +1022,14 @@ int32_t at_engine_load_base_bf16(AtEngine *eng, const uint16_t *base_bf16, size_
     }
 
     if (cudaStreamSynchronize(eng->s_compute) != cudaSuccess ||
-        cudaMemcpyAsync(eng->w_model_bf16(), h_pad.data(), h_pad.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, eng->s_compute) != cudaSuccess ||
-        cudaStreamSynchronize(eng->s_compute) != cudaSuccess) {
+        cudaMemcpyAsync(eng->w_model_bf16(), h_pad.data(), h_pad.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, eng->s_compute) != cudaSuccess) {
+        poison_and_drain(eng);
+        return AT_ERR_CUDA;
+    }
+    if (eng->cfg.use_fp8) {
+        at_refresh_fp8_weights(eng, eng->s_compute);
+    }
+    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(eng->s_compute) != cudaSuccess) {
         poison_and_drain(eng);
         return AT_ERR_CUDA;
     }

@@ -96,6 +96,14 @@ typedef struct AtModelOffsets {
     uint64_t qkv_dim;
     uint64_t v_pad;
     uint64_t chunk_rows;
+
+    /* Per-layer FP8 256B-aligned weight byte offsets and activation staging stride (0 when !use_fp8) */
+    uint64_t fp8_qkv_off;
+    uint64_t fp8_o_off;
+    uint64_t fp8_gu_off;
+    uint64_t fp8_down_off;
+    uint64_t fp8_layer_stride;
+    uint64_t fp8_act_buf_bytes;
 } AtModelOffsets;
 
 /* Sub-layout inside A_persist (byte offsets relative to plan->off_persist) */
@@ -205,6 +213,13 @@ static inline int32_t at_validate_config(const AtConfig *cfg) {
     if (cfg->ckpt_mode != AT_CKPT_NONE && cfg->ckpt_mode != AT_CKPT_FULL_LAYER) return AT_ERR_INVALID_ARG;
     if (cfg->use_cuda_graph != 0 && cfg->use_cuda_graph != 1) return AT_ERR_INVALID_ARG;
     if (cfg->deterministic != 0 && cfg->deterministic != 1) return AT_ERR_INVALID_ARG;
+    if (cfg->use_fp8 != 0 && cfg->use_fp8 != 1) return AT_ERR_INVALID_ARG;
+    if (cfg->use_fp8) {
+        if ((cfg->hidden_size % 16) != 0 || (cfg->intermediate_size % 16) != 0 ||
+            (M % 16u) != 0u || (qd_chk % 16u) != 0u || (kvd_chk % 16u) != 0u) {
+            return AT_ERR_UNSUPPORTED;
+        }
+    }
     if (cfg->rope_scale_type != AT_ROPE_NEOX && cfg->rope_scale_type != AT_ROPE_LLAMA3_SMOOTH) {
         return AT_ERR_UNSUPPORTED;
     }
@@ -304,6 +319,28 @@ static inline int32_t at_compute_sublayouts(
     mo->qkv_dim = qkv_dim;
     mo->v_pad = v_pad;
     mo->chunk_rows = C;
+
+    if (cfg->use_fp8) {
+        uint64_t b_qkv = 0, b_o = 0, b_gu = 0, b_down = 0, fp8_cur = 0, fp8_tmp = 0;
+        if (!at_mul_u64(qkv_dim, H, &fp8_tmp) || !at_align256_u64(fp8_tmp, &b_qkv)) return AT_ERR_BOUNDS;
+        if (!at_mul_u64(H, q_dim, &fp8_tmp) || !at_align256_u64(fp8_tmp, &b_o)) return AT_ERR_BOUNDS;
+        if (!at_mul_u64(2u * I, H, &fp8_tmp) || !at_align256_u64(fp8_tmp, &b_gu)) return AT_ERR_BOUNDS;
+        if (!at_mul_u64(H, I, &fp8_tmp) || !at_align256_u64(fp8_tmp, &b_down)) return AT_ERR_BOUNDS;
+        mo->fp8_qkv_off = fp8_cur;
+        if (!at_add_u64(fp8_cur, b_qkv, &fp8_cur)) return AT_ERR_BOUNDS;
+        mo->fp8_o_off = fp8_cur;
+        if (!at_add_u64(fp8_cur, b_o, &fp8_cur)) return AT_ERR_BOUNDS;
+        mo->fp8_gu_off = fp8_cur;
+        if (!at_add_u64(fp8_cur, b_gu, &fp8_cur)) return AT_ERR_BOUNDS;
+        mo->fp8_down_off = fp8_cur;
+        if (!at_add_u64(fp8_cur, b_down, &fp8_cur)) return AT_ERR_BOUNDS;
+        mo->fp8_layer_stride = fp8_cur;
+
+        uint64_t max_d = H;
+        if (qkv_dim > max_d) max_d = qkv_dim;
+        if (2u * I > max_d) max_d = 2u * I;
+        if (!at_mul_u64(M, max_d, &fp8_tmp) || !at_align256_u64(fp8_tmp, &mo->fp8_act_buf_bytes)) return AT_ERR_BOUNDS;
+    }
 
     /* Base model tensor counts (128-element padded) */
     uint64_t e_emb = 0, e_qkv = 0, e_o = 0, e_gu = 0, e_down = 0;
@@ -648,6 +685,25 @@ static inline int32_t at_compute_plan_impl(const AtConfig *cfg, AtArenaPlan *out
 
     uint64_t work_raw = (lcur >= hcur) ? lcur : hcur;
     if (!at_carve_u64(&cur, work_raw, &out_plan->off_work, &out_plan->sz_work)) return AT_ERR_BOUNDS;
+
+    /* 7. Optional Hopper FP8 static regions (zero-sized when !use_fp8) */
+    if (cfg->use_fp8) {
+        uint64_t w_fp8_raw = 0, sc_raw = 0, fp8_w_raw = 0;
+        const uint64_t n_fp8_bufs = (cfg->mode == AT_MODE_PRETRAIN) ? 3u : 1u;
+        if (!at_mul_u64(L, mo.fp8_layer_stride, &w_fp8_raw)) return AT_ERR_BOUNDS;
+        if (!at_carve_u64(&cur, w_fp8_raw, &out_plan->off_w_fp8, &out_plan->sz_w_fp8)) return AT_ERR_BOUNDS;
+        if (!at_carve_u64(&cur, w_fp8_raw, &out_plan->off_w_fp8_t, &out_plan->sz_w_fp8_t)) return AT_ERR_BOUNDS;
+        if (!at_mul_u64(8u * L + 64u, 4u, &sc_raw)) return AT_ERR_BOUNDS;
+        if (!at_carve_u64(&cur, sc_raw, &out_plan->off_fp8_scales, &out_plan->sz_fp8_scales)) return AT_ERR_BOUNDS;
+        if (!at_mul_u64(n_fp8_bufs, mo.fp8_act_buf_bytes, &fp8_w_raw)) return AT_ERR_BOUNDS;
+        if (!at_carve_u64(&cur, fp8_w_raw, &out_plan->off_fp8_work, &out_plan->sz_fp8_work)) return AT_ERR_BOUNDS;
+    } else {
+        out_plan->off_w_fp8 = cur;      out_plan->sz_w_fp8 = 0;
+        out_plan->off_w_fp8_t = cur;    out_plan->sz_w_fp8_t = 0;
+        out_plan->off_fp8_scales = cur; out_plan->sz_fp8_scales = 0;
+        out_plan->off_fp8_work = cur;   out_plan->sz_fp8_work = 0;
+    }
+
     out_plan->total_slab_bytes = cur;
 
     return AT_OK;

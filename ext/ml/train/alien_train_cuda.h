@@ -8,8 +8,8 @@
 extern "C" {
 #endif
 
-/* Public C-ABI v1 constants */
-#define AT_ABI_VERSION              1u
+/* Public C-ABI v2 constants (v2 adds optional Hopper FP8 config & 4 static FP8 slab regions) */
+#define AT_ABI_VERSION              2u
 #define AT_ALIGN_BYTES              256u
 #define AT_ALIGN_ELEMS              128u
 #define AT_LAYER_WORK_BUFS          32u
@@ -154,6 +154,7 @@ typedef struct AtConfig {
     int32_t  ckpt_mode;
     int32_t  use_cuda_graph;
     int32_t  deterministic;
+    int32_t  use_fp8;
     int32_t  rope_scale_type;
     int32_t  rope_orig_max_pos;
     float    lora_alpha;
@@ -215,6 +216,14 @@ typedef struct AtArenaPlan {
     uint64_t  sz_work;
     AtBufSpan layer_bufs[AT_LAYER_WORK_BUFS];
     AtBufSpan head_bufs[AT_HEAD_WORK_BUFS];
+    uint64_t  off_w_fp8;
+    uint64_t  sz_w_fp8;
+    uint64_t  off_w_fp8_t;
+    uint64_t  sz_w_fp8_t;
+    uint64_t  off_fp8_scales;
+    uint64_t  sz_fp8_scales;
+    uint64_t  off_fp8_work;
+    uint64_t  sz_fp8_work;
     uint64_t  total_slab_bytes;
 } AtArenaPlan;
 
@@ -326,6 +335,18 @@ int64_t at_ffi_create_preset(
     int64_t ckpt_mode,
     int64_t use_graph,
     int64_t det
+);
+int64_t at_ffi_create_preset_fp8(
+    int64_t preset_id,
+    int64_t mode,
+    int64_t B,
+    int64_t T,
+    int64_t K,
+    int64_t lora_r,
+    int64_t ckpt_mode,
+    int64_t use_graph,
+    int64_t det,
+    int64_t use_fp8
 );
 int64_t at_ffi_destroy(int64_t h);
 int64_t at_ffi_window_acquire(int64_t h);
