@@ -305,8 +305,7 @@ public fun " app-name "AppEntry() {
            (if has-bg "import androidx.compose.foundation.background\nimport androidx.compose.foundation.border\n" "")
            "import androidx.compose.foundation.layout.Box\n"
            (if has-sp "import androidx.compose.foundation.layout.Spacer\n" "")
-           "import androidx.compose.foundation.layout.WindowInsets\nimport androidx.compose.foundation.layout.absolutePadding\nimport androidx.compose.foundation.layout.displayCutout\nimport androidx.compose.foundation.layout.fillMaxSize\n"
-           (if has-ll "import androidx.compose.foundation.layout.fillMaxWidth\n" "")
+           "import androidx.compose.foundation.layout.WindowInsets\nimport androidx.compose.foundation.layout.absolutePadding\nimport androidx.compose.foundation.layout.displayCutout\nimport androidx.compose.foundation.layout.fillMaxHeight\nimport androidx.compose.foundation.layout.fillMaxSize\nimport androidx.compose.foundation.layout.fillMaxWidth\n"
            "import androidx.compose.foundation.layout.height\nimport androidx.compose.foundation.layout.heightIn\nimport androidx.compose.foundation.layout.systemBars\nimport androidx.compose.foundation.layout.union\nimport androidx.compose.foundation.layout.width\nimport androidx.compose.foundation.layout.widthIn\nimport androidx.compose.foundation.layout.windowInsetsPadding\n"
            (if has-ll "import androidx.compose.foundation.lazy.LazyColumn\nimport androidx.compose.foundation.lazy.rememberLazyListState\n" "")
            (if has-bg "import androidx.compose.foundation.shape.RoundedCornerShape\n" "")
