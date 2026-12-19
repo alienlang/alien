@@ -2432,7 +2432,7 @@
                        (put slot-m disp (get reg-m src))
                        slot-m)))
            (xa-be-x64-tc-ovf-find-slots (cdr xs) ref-lbls wr-cnt bad-slot reg-m sm1)))
-        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 10) (fx= op 22) (fx= op 28)
+        ((or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 10) (fx= op 22) (fx= op 28) (fx= op 388)
              (fx= op 150) (fx= op 71) (fx= op 18) (fx= op 20) (fx= op 142) (fx= op 3))
          (xa-be-x64-tc-ovf-find-slots (cdr xs) ref-lbls wr-cnt bad-slot reg-m slot-m))
         ((or (fx= op 2) (fx= op 4) (fx= op 11) (fx= op 12) (fx= op 16) (fx= op 70)

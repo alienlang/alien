@@ -379,6 +379,11 @@
       (xav-gen-cross 386 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
       ;; 256-bit AVX2 vpshufb-yyy (opcode 387):
       (xav-gen-cross 387 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
+      ;; 64-bit cmp-rm (opcode 388) across REX.R/B, SIB rsp/r12, rbp/r13, and disp0/8/32 boundaries:
+      (xav-gen-cross 388 (list (list 0 7 8 15) (list 0 4 5 8 12 13) (list 0 -8 127 128 -256)))
+      ;; 16-bit SIB scale-1 store mov-xr16 (opcode 389) across REX.R/X/B, rbp/r13 base, disp0/8/32 (with & without disp):
+      (xav-gen-cross 389 (list (list 0 5 8 12 13) (list 0 1 8 12 15) (list 0 7 8 15)))
+      (xav-gen-cross 389 (list (list 0 5 8 12 13) (list 0 1 8 12 15) (list 0 7 8 15) (list 0 11 -8 128 -256)))
       (xav-gen-rr-ops (list 214) (list (cons 0 1) (cons 0 7) (cons 7 8) (cons 8 12) (cons 12 15) (cons 15 0) (cons 9 9)))
       (xav-gen-fpx-ops)
       ;; FSGSBASE opcodes 177..178 (rdgsbase/wrgsbase across all 16 GPRs)

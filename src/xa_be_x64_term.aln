@@ -625,7 +625,7 @@
 
 ;; Scans a block backwards for the definition of `nm` (see xa-be-x64-switch-masked-p). Narrow results are kept
 ;; sign-extended in their 64-bit register, so the mask must also clear the type's sign bit (i8 needs a mask below
-;; 128; i16/i32/i64 are covered by span <= 256); other result types never qualify.
+;; 128; i16/i32/i64 are covered by span <= 512); other result types never qualify.
 (def- xa-be-x64-switch-masked-loop (insts i nm span)
   (if (fx< i 0)
     nil
@@ -2267,8 +2267,8 @@
     (let ((op (car ins)))
       (cond
         ((not (numberp op)) (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (fx< op 0) (fx> op 387) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..387 at #" (str idx)) errs))
+        ((or (fx< op 0) (fx> op 389) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+         (cons (cat "opcode out of range 0..389 at #" (str idx)) errs))
         ((or (fx= op 191) (fx= op 267))
          (if (or (null (cdr ins))
                  (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)
@@ -2363,6 +2363,9 @@
               (numberp (nth 3 ins)) (not (f64p (nth 3 ins))) (>= (nth 3 ins) 0) (<= (nth 3 ins) 255))
        errs (cons (cat "invalid xxi imm8 operand at #" (str idx)) errs)))
     (261 (if (and (xa-asm-proper-list-p ins) (fx= (xa-list-len ins) 4) (not (f64p (nth 1 ins))) (xa-be-x64-chk-reg-p (nth 1 ins)) (not (f64p (nth 2 ins))) (xa-be-x64-chk-reg-p (nth 2 ins)) (numberp (nth 3 ins)) (not (f64p (nth 3 ins))) (xa-be-x64-i32-fits (nth 3 ins))) errs (cons (cat "invalid movsxd-rm32 operand at #" (str idx)) errs)))
+    (388 (if (and (xa-asm-proper-list-p ins) (fx= (xa-list-len ins) 4) (not (f64p (nth 1 ins))) (xa-be-x64-chk-reg-p (nth 1 ins))
+                  (not (f64p (nth 2 ins))) (xa-be-x64-chk-reg-p (nth 2 ins)) (numberp (nth 3 ins)) (not (f64p (nth 3 ins))) (xa-be-x64-i32-fits (nth 3 ins)))
+           errs (cons (cat "invalid cmp-rm operand at #" (str idx)) errs)))
     ((2 14 38 81 95 97 106 111 114 121 126 127 134 135 143 245 171 288 291 294 306 309 326 339 342 344 373)
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (numberp (nth 3 ins))) errs
        (cons (cat "invalid mem load operand at #" (str idx)) errs)))
@@ -2387,14 +2390,15 @@
              (t errs))))
     (150 (if (and (numberp (nth 1 ins)) (xa-be-x64-i32-fits (nth 1 ins)) (numberp (nth 2 ins)) (xa-be-x64-i32-fits (nth 2 ins)))
            errs (cons (cat "invalid mov-gsi64 operand at #" (str idx)) errs)))
-    ((40 41 42 43 44 187 45 188 120 246 247 248)
-     (let ((idx-r (if (or (fx= op 41) (fx= op 43) (fx= op 45) (fx= op 188) (fx= op 248)) (nth 2 ins) (nth 3 ins)))
+    ((40 41 42 43 44 187 45 188 120 246 247 248 389)
+     (let ((idx-r (if (or (fx= op 41) (fx= op 43) (fx= op 45) (fx= op 188) (fx= op 248) (fx= op 389)) (nth 2 ins) (nth 3 ins)))
            (t4 (cdr (cdr (cdr (cdr ins))))))
        (cond
          ((not (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)) (xa-be-x64-chk-reg-p (nth 3 ins))))
           (cons (cat "invalid SIB reg at #" (str idx)) errs))
          ((fx= idx-r 4) (cons (cat "illegal rsp SIB index at #" (str idx)) errs))
-         ((and (pairp t4) (not (and (numberp (car t4)) (xa-be-x64-i32-fits (car t4))))) (cons (cat "invalid SIB disp at #" (str idx)) errs))
+         ((and (not (null t4)) (not (and (pairp t4) (null (cdr t4)) (numberp (car t4)) (not (f64p (car t4))) (xa-be-x64-i32-fits (car t4)))))
+          (cons (cat "invalid SIB disp at #" (str idx)) errs))
          (t errs))))
     ((196 197)
      (cond
@@ -2442,7 +2446,7 @@
   (if (not (pairp ins))
     nil
     (case (car ins)
-      ((2 14 38 81 95 97 106 111 114 121 126 127 134 135 143 245 261 171 291 294 306 309 326 339 342 344 373)
+      ((2 14 38 81 95 97 106 111 114 121 126 127 134 135 143 245 261 171 291 294 306 309 326 339 342 344 373 388)
        (and (equal (nth 2 ins) 5) (numberp (nth 3 ins)) (fx< (nth 3 ins) 0)))
       ((3 39 72 73 74 96 98 107 115 122 128 136 142 144 151 292 307 327 340)
        (and (equal (nth 1 ins) 5) (numberp (nth 2 ins)) (fx< (nth 2 ins) 0)))
@@ -2450,7 +2454,7 @@
       ((40 42 44 187 196 197 210 120 246 247)
        (let ((t4 (cdr (cdr (cdr (cdr ins))))))
          (and (equal (nth 2 ins) 5) (pairp t4) (numberp (car t4)) (fx< (car t4) 0))))
-      ((41 43 45 188 190 211 248)
+      ((41 43 45 188 190 211 248 389)
        (let ((t4 (cdr (cdr (cdr (cdr ins))))))
          (and (equal (nth 1 ins) 5) (pairp t4) (numberp (car t4)) (fx< (car t4) 0))))
       (else nil))))
@@ -2570,7 +2574,7 @@
          (let ((d (nth 2 x)))
            (cond ((fx= d off) t) ((or (fx= d -8) (and (fx>= d (fx- off 7)) (fx<= d (fx+ off 7)))) nil)
                  (t (xa-be-x64-up-dead-rbp-st-p off (cdr xs) (fx- fuel 1))))))
-        ((or (fx= op 2) (fx= op 38) (fx= op 135) (fx= op 143) (fx= op 245) (fx= op 261))
+        ((or (fx= op 2) (fx= op 38) (fx= op 135) (fx= op 143) (fx= op 245) (fx= op 261) (fx= op 388))
          (let ((rd (nth 1 x)) (b (nth 2 x)) (d (nth 3 x)))
            (if (or (fx= rd 4) (fx= rd 5) (fx= b 4) (and (fx= b 5) (fx>= d (fx- off 7)) (fx<= d (fx+ off 7)))) nil
              (xa-be-x64-up-dead-rbp-st-p off (cdr xs) (fx- fuel 1)))))
@@ -2609,7 +2613,7 @@
 ;; Single GPR destination of a frame-preserving op (not writing `rbp` or frame memory), -1 if pure/no-GPR-write, -2 else.
 (def- xa-be-x64-up-safe-def (ins op)
   (case op
-    ((5 6 10 13 22 28 263 50 51 191 267 150) -1)
+    ((5 6 10 13 22 28 263 50 51 191 267 150 388) -1)
     ((1 2 4 11 12 15 16 23 24 25 26 27 31 32 33 34 35 36 37 38 56 61 62 69 70 77 78 135 137 138 139 141 143 163 183 189 207 245 261)
      (let ((d (nth 1 ins))) (if (fx= d 5) -2 d)))
     (14 (let ((d (nth 1 ins))) (if (or (fx= d 5) (fx= (nth 2 ins) 5)) -2 d)))
@@ -2856,3 +2860,60 @@
                        ((and (fx< esc-lim 0) (not (xa-be-x64-up-esc-rbp-p ir esc-lim))) esc-lim)
                        (t 0))))
       (xa-be-x64-up-walk ir smin nil nil nil))))
+
+;; Recognize complete arithmetic flag overwrites and AIR ABI calls/returns/indirect tailcalls, which pass no flags.
+;; Return true if `op` overwrites RFLAGS without reading it (O(1) jump-table dispatch).
+(def- xa-be-x64-peep-flag-sink-p (op)
+  (if (fx<= op 33)
+    (case op ((9 10 11 12 13 21 22 23 24 25 26 27 28 31 32 33) t) (else nil))
+    (case op ((59 60 69 91 163 266 279 280 281 282) t) (else nil))))
+
+;; Allow straight-line copies and address calculations between a zero and its flag overwrite.
+(def- xa-be-x64-peep-flag-transp-p (op)
+  (cond
+    ((fx<= op 56)
+     (case op ((0 1 2 3 4 14 15 16 17 18 19 20 34 35 36 38 39 40 41 42 43 44 45 51 56) t) (else nil)))
+    ((fx>= op 289) (and (fx<= op 389) (not (fx= op 388))))
+    ((fx>= op 192)
+     (if (fx<= op 226)
+       (not (fx= op 207))
+       (case op ((245 246 247 248 261 267 285 286 287 288) t) (else nil))))
+    (t (case op
+         ((70 71 79 80 81 92 93 94 95 96 97 98 114 115 120 135 136 141 142 143 144 145 148 150 151 152 168 180 181 187 188 191) t)
+         (else nil)))))
+
+;; Look through a bounded run of transparent instructions or to a separately proven jump target or non-local tailcall.
+(def xa-be-x64-peep-flags-dead-next-p (rest flag-m fuel)
+  (if (or (null rest) (fx<= fuel 0))
+    nil
+    (let* ((ins (car rest))
+           (op (car ins)))
+      (cond
+        ;; The assembler can delete ALU identities such as OR reg, 0.
+        ((xa-be-x64-peep-flag-sink-p op) (not (xa-peep-nop-p ins)))
+        ((or (fx= op 7) (fx= op 8))
+         (let ((tgt (nth 1 ins)))
+           (or (not (xa-be-x64-peep-local-lbl-p tgt)) (and (not (null flag-m)) (has flag-m tgt)))))
+        ((xa-be-x64-peep-flag-transp-p op) (xa-be-x64-peep-flags-dead-next-p (cdr rest) flag-m (fx- fuel 1)))
+        (t nil)))))
+
+;; Check whether target-lbl appears among consecutive leading labels or align16 NOPs of xs.
+(def xa-be-x64-peep-leading-lbl-p (xs target-lbl)
+  (if (null xs)
+    nil
+    (let* ((ins (car xs))
+           (op (car ins)))
+      (cond
+        ((fx= op 0) (if (equal (nth 1 ins) target-lbl) t (xa-be-x64-peep-leading-lbl-p (cdr xs) target-lbl)))
+        ((or (fx= op 51) (fx= op 191) (fx= op 267)) (xa-be-x64-peep-leading-lbl-p (cdr xs) target-lbl))
+        (t nil)))))
+
+;; Return true if `op` defines a single destination GPR in operand slot 1 (O(1) jump-table dispatch).
+(def xa-be-x64-peep-single-gpr-def-p (op)
+  (if (fx<= op 78)
+    (case op
+      ((1 2 4 11 12 14 15 16 23 24 25 26 27 29 30 31 32 33 34 35 36 37 38 40 42 44 56 57 58 61 62 67 69 70 77 78) t)
+      (else nil))
+    (case op
+      ((80 84 93 120 132 135 137 138 139 141 143 148 183 187 189 207 245 246 247 261 266 271 272 279 280 281 282 283 284 285 286 287 288 383 384 385 386) t)
+      (else nil))))
