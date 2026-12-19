@@ -12,24 +12,20 @@
 
 ;; Returns the Ryu compressed 128-bit positive power-of-5 base table (26 u64 words) for f64 formatting.
 (def xa-air-rt-w1n-ryu-bsp-list ()
-  '(0 1152921504606846976 0 1490116119384765625
-    1032610780636961552 1925929944387235853 7910200175544436838 1244603055572228341
-    16941905809032713930 1608611746708759036 13024893955298202172 2079081953128979843
-    6607496772837067824 1343575221513417750 17332926989895652603 1736530273035216783
-    13037379183483547984 2244412773384604712 1605989338741628675 1450417759929778918
-    9630225068416591280 1874621017369538693 665883850346957067 1211445438634777304
-    14931890668723713708 1565756531257009982))
+  '(0 1152921504606846976 0 1490116119384765625 1032610780636961552 1925929944387235853 7910200175544436838
+    1244603055572228341 16941905809032713930 1608611746708759036 13024893955298202172 2079081953128979843
+    6607496772837067824 1343575221513417750 17332926989895652603 1736530273035216783 13037379183483547984
+    2244412773384604712 1605989338741628675 1450417759929778918 9630225068416591280 1874621017369538693
+    665883850346957067 1211445438634777304 14931890668723713708 1565756531257009982))
 
 ;; Returns the Ryu compressed 128-bit inverse power-of-5 base table (30 u64 words) for f64 formatting.
 (def xa-air-rt-w1n-ryu-binv-list ()
-  '(1 2305843009213693952 5955668970331000884 1784059615882449851
-    8982663654677661702 1380349269358112757 7286864317269821294 2135987035920910082
-    7005857020398200553 1652639921975621497 17965325103354776697 1278668206209430417
-    8928596168509315048 1978643211784836272 10075671573058298858 1530901034580419511
-    597001226353042382 1184477304306571148 1527430471115325346 1832889850782397517
-    12533209867169019542 1418129833677084982 5577825024675947042 2194449627517475473
-    11006974540203867551 1697873161311732311 10313493231639821582 1313665730009899186
-    12701016819766672773 2032799256770390445))
+  '(1 2305843009213693952 5955668970331000884 1784059615882449851 8982663654677661702 1380349269358112757
+    7286864317269821294 2135987035920910082 7005857020398200553 1652639921975621497 17965325103354776697
+    1278668206209430417 8928596168509315048 1978643211784836272 10075671573058298858 1530901034580419511
+    597001226353042382 1184477304306571148 1527430471115325346 1832889850782397517 12533209867169019542
+    1418129833677084982 5577825024675947042 2194449627517475473 11006974540203867551 1697873161311732311
+    10313493231639821582 1313665730009899186 12701016819766672773 2032799256770390445))
 
 ;; Returns the Ryu carry/correction words used to reconstruct full-precision positive power-of-5 factors.
 (def xa-air-rt-w1n-ryu-csp-list ()
@@ -45,9 +41,7 @@
 
 ;; Generates exact 64-bit powers of 5 (5^0..5^(n-1)) for Ryu scaling and Eisel-Lemire decimal parsing.
 (def xa-air-rt-w1n-p5-list-loop (n cur acc)
-  (if (<= n 0)
-    (reverse acc)
-    (xa-air-rt-w1n-p5-list-loop (- n 1) (* cur 5) (cons cur acc))))
+  (if (<= n 0) (reverse acc) (xa-air-rt-w1n-p5-list-loop (- n 1) (* cur 5) (cons cur acc))))
 
 ;; Cache the first 64 exact Ryu factors per direction. e is the leading power of two in 5^q.
 ;; Larger exponents still use the compact tables; both paths return the same 125-bit factor.
@@ -72,11 +66,10 @@
 
 ;; Returns IEEE-754 bit patterns for exact f64 powers of 10 (10^0..10^22) for fast float conversion.
 (def xa-air-rt-w1n-f64-pow10-list ()
-  '(4607182418800017408 4621819117588971520 4636737291354636288 4652007308841189376
-    4666723172467343360 4681608360884174848 4696837146684686336 4711630319722168320
-    4726483295884279808 4741671816366391296 4756540486875873280 4771362005757984768
-    4786511204640096256 4801453603149578240 4816244402031689728 4831355200913801216
-    4846369599423283200 4861130398305394688 4876203697187506176 4891288408196988160
+  '(4607182418800017408 4621819117588971520 4636737291354636288 4652007308841189376 4666723172467343360
+    4681608360884174848 4696837146684686336 4711630319722168320 4726483295884279808 4741671816366391296
+    4756540486875873280 4771362005757984768 4786511204640096256 4801453603149578240 4816244402031689728
+    4831355200913801216 4846369599423283200 4861130398305394688 4876203697187506176 4891288408196988160
     4906019910204099648 4921056587992461136 4936209963552724370))
 
 ;; Returns the 20 unsigned 64-bit powers of ten (10^0..10^19) emitted into `rt_d_ryu_pow10_u64`: Ryu digit counts,
@@ -136,69 +129,42 @@
 
 ;; Scan a bounded byte span once (with 8-byte SWAR chunks for long fixnums). A non-fixnum result encodes the first digit's offset and the minus flag.
 (def xa-air-rt-w1n-parse-fixnum-fast-routine ()
-  '(routine "rt_w1n_parse_fixnum_fast" ((buf i64) (n i64)) -> (i64)
-     (attrs noguard)
-     (if (<= n 0) (ret 0))
-     (let* ((end i64 (+ buf n))
-            (p i64 buf)
-            (c i64 (zext i64 (load i8 (i64->ptr p) 0)))
-            (mask i64 0))
-       (if (u<= c 32)
-         (while (u< p end)
-           (set! c (zext i64 (load i8 (i64->ptr p) 0)))
-           (if (u> c 32) (break))
-           (if (and (!= c 32) (!= c 10) (!= c 9) (!= c 13)) (break))
-           (set! p (+ p 1))))
-       (if (u>= p end) (ret 0))
-       (if (== c 45)
-         (progn (set! mask -1) (set! p (+ p 1)))
-         (if (== c 43) (set! p (+ p 1))))
-       (if (u> (- end p) 18)
-         (ret (or (shl (- p buf) 2) (select (== mask 0) 1 3))))
-       (let ((acc i64 0))
-         (while (u<= (+ p 8) end)
-           (let ((v0 i64 (xor (load i64 (i64->ptr p) 0) 3472328296227680304)))
-             (if (!= (and (or v0 (+ v0 434041037028460038)) -1085102592571150096) 0)
-               (break))
-             (let* ((v1 i64 (and (shr (* v0 2561) 8) 71777214294589695))
+  '(routine "rt_w1n_parse_fixnum_fast" ((buf i64) (n i64)) -> (i64) (attrs noguard) (if (<= n 0) (ret 0))
+    (let* ((end i64 (+ buf n)) (p i64 buf) (c i64 (zext i64 (load i8 (i64->ptr p) 0))) (mask i64 0))
+      (if (u<= c 32)
+        (while (u< p end) (set! c (zext i64 (load i8 (i64->ptr p) 0))) (if (u> c 32) (break))
+          (if (and (!= c 32) (!= c 10) (!= c 9) (!= c 13)) (break)) (set! p (+ p 1))))
+      (if (u>= p end) (ret 0))
+      (if (== c 45) (progn (set! mask -1) (set! p (+ p 1))) (if (== c 43) (set! p (+ p 1))))
+      (if (u> (- end p) 18) (ret (or (shl (- p buf) 2) (select (== mask 0) 1 3))))
+      (let ((acc i64 0))
+        (while (u<= (+ p 8) end)
+          (let ((v0 i64 (xor (load i64 (i64->ptr p) 0) 3472328296227680304)))
+            (if (!= (and (or v0 (+ v0 434041037028460038)) -1085102592571150096) 0) (break))
+            (let* ((v1 i64 (and (shr (* v0 2561) 8) 71777214294589695))
                     (v2 i64 (and (shr (* v1 6553601) 16) 281470681808895))
                     (d8 i64 (shr (* v2 42949672960001) 32)))
                (set! acc (+ (* acc 100000000) d8))
                (set! p (+ p 8)))))
-         (while (u< p end)
-           (let ((d i64 (- (zext i64 (load i8 (i64->ptr p) 0)) 48)))
-             (if (u> d 9) (break))
-             (set! acc (+ (* acc 10) d))
-             (set! p (+ p 1))))
-         (ret (shl (- (xor acc mask) mask) 3))))))
+        (while (u< p end)
+          (let ((d i64 (- (zext i64 (load i8 (i64->ptr p) 0)) 48))) (if (u> d 9) (break))
+            (set! acc (+ (* acc 10) d)) (set! p (+ p 1))))
+        (ret (shl (- (xor acc mask) mask) 3))))))
 
 ;; Typed Alien-S decimal exponent scanner leaf (`(slice u8) pos -> i64`, `noguard`, checked `at` proven in bounds).
 ;; Shared by `rt_el_scan` and `rt_f64_parse_exact`; parses `e`/`E`, optional sign, and digits clamped once `e_val > 10^14`.
 (def xa-air-rt-w1n-scan-dec-exp-routine ()
   (xa-air-rt-s-expand
     '(def rt_w1n_scan_dec_exp ((s (slice u8)) (pos i64)) -> i64
-       (let* ((n i64 (len s))
-              (i i64 pos)
-              (e_val i64 0)
-              (e_neg i64 0))
-         (if (or (< i 0) (>= i n)) (return 0))
-         (let* ((ce i64 (at s i)))
-           (if (and (!= ce 101) (!= ce 69)) (return 0))
-           (set! i (+ i 1))
-           (if (< i n)
-             (let* ((ce1 i64 (at s i)))
-               (if (= ce1 45)
-                 (progn (set! e_neg 1) (set! i (+ i 1)))
-                 (if (= ce1 43)
-                   (set! i (+ i 1))))))
-           (while (< i n)
-             (let* ((d i64 (- (at s i) 48)))
-               (if (u> d 9)
-                 (return (if (!= e_neg 0) (- 0 e_val) e_val)))
-               (if (<= e_val 100000000000000)
-                 (set! e_val (+ (* e_val 10) d)))
-               (set! i (+ i 1))))
-           (return (if (!= e_neg 0) (- 0 e_val) e_val)))))))
+      (let* ((n i64 (len s)) (i i64 pos) (e_val i64 0) (e_neg i64 0)) (if (or (< i 0) (>= i n)) (return 0))
+        (let* ((ce i64 (at s i))) (if (and (!= ce 101) (!= ce 69)) (return 0)) (set! i (+ i 1))
+          (if (< i n)
+            (let* ((ce1 i64 (at s i)))
+              (if (= ce1 45) (progn (set! e_neg 1) (set! i (+ i 1))) (if (= ce1 43) (set! i (+ i 1))))))
+          (while (< i n)
+            (let* ((d i64 (- (at s i) 48))) (if (u> d 9) (return (if (!= e_neg 0) (- 0 e_val) e_val)))
+              (if (<= e_val 100000000000000) (set! e_val (+ (* e_val 10) d))) (set! i (+ i 1))))
+          (return (if (!= e_neg 0) (- 0 e_val) e_val)))))))
 
 ;; Alien-S let* bindings converting r (< 10^8) into its eight ASCII digits as the i64 `out`, first digit in the low byte,
 ;; with no table loads: 4+4 digits into 32-bit lanes, 2+2 into 16-bit lanes, then tens/ones bytes plus '0'. Lane
@@ -242,17 +208,11 @@
 
 ;; Populate an O(1) hash map from a numeric template alist.
 (def- xa-air-rt-w1n-fill-nmap (tbl m)
-  (if (null tbl)
-    m
-    (let ((e (car tbl)))
-      (xa-air-rt-w1n-fill-nmap (cdr tbl) (put m (car e) (cdr e))))))
+  (if (null tbl) m (let ((e (car tbl))) (xa-air-rt-w1n-fill-nmap (cdr tbl) (put m (car e) (cdr e))))))
 
 ;; Look up an integer template id in the O(1) numeric template map (fail-closed on unknown id).
 (def- xa-air-rt-w1n-num-lookup (tid nmap)
-  (let ((e (get nmap tid)))
-    (if (null e)
-      (error "xa-air-rt-w1n: unknown numeric template")
-      e)))
+  (let ((e (get nmap tid))) (if (null e) (error "xa-air-rt-w1n: unknown numeric template") e)))
 
 ;; Build the combined O(1) symbol dispatch map (built-in $x* -> fixnum tag, stbl -> (keys body)).
 (def- xa-air-rt-w1n-make-smap (stbl)
@@ -263,17 +223,14 @@
 
 ;; Prepend reversed acc onto tail in tail position.
 (def- xa-air-rt-w1n-rev-prepend (acc tail)
-  (if (null acc)
-    tail
-    (xa-air-rt-w1n-rev-prepend (cdr acc) (cons (car acc) tail))))
+  (if (null acc) tail (xa-air-rt-w1n-rev-prepend (cdr acc) (cons (car acc) tail))))
 
 ;; Expand ($x2 k1 v1 ...) -> ((k1 i64 v1) ...) prepended onto rest (tail-recursive, fail-closed on odd args).
 (def- xa-air-rt-w1n-exp-i64-binds (xs acc rest)
   (cond
     ((null xs) (xa-air-rt-w1n-rev-prepend acc rest))
     ((null (cdr xs)) (error "xa-air-rt-w1n-exp-i64-binds: odd arg count"))
-    (t (xa-air-rt-w1n-exp-i64-binds (cdr (cdr xs))
-         (cons (list (car xs) 'i64 (car (cdr xs))) acc) rest))))
+    (t (xa-air-rt-w1n-exp-i64-binds (cdr (cdr xs)) (xa-cl3 (car xs) 'i64 (car (cdr xs)) acc) rest))))
 
 ;; Expand ($x3 pa o1 v1 ...) -> ((store i64 pa o1 v1) ...) prepended onto rest (tail-recursive, fail-closed on odd args).
 (def- xa-air-rt-w1n-exp-stores (pa xs acc rest)
@@ -281,21 +238,20 @@
     ((null xs) (xa-air-rt-w1n-rev-prepend acc rest))
     ((null (cdr xs)) (error "xa-air-rt-w1n-exp-stores: odd arg count"))
     (t (xa-air-rt-w1n-exp-stores pa (cdr (cdr xs))
-         (cons (list 'store 'i64 pa (car xs) (car (cdr xs))) acc) rest))))
+         (xa-cl5 'store 'i64 pa (car xs) (car (cdr xs)) acc) rest))))
 
 ;; Expand ($x7 x1 x2 ...) -> ((x1 i64) (x2 i64) ...) prepended onto rest (tail-recursive).
 (def- xa-air-rt-w1n-exp-params (xs acc rest)
   (if (null xs)
     (xa-air-rt-w1n-rev-prepend acc rest)
-    (xa-air-rt-w1n-exp-params (cdr xs) (cons (list (car xs) 'i64) acc) rest)))
+    (xa-air-rt-w1n-exp-params (cdr xs) (xa-cl2 (car xs) 'i64 acc) rest)))
 
 ;; Expand ($x10 k1 v1 ...) -> ((set! k1 v1) ...) prepended onto rest (tail-recursive, fail-closed on odd args).
 (def- xa-air-rt-w1n-exp-sets (xs acc rest)
   (cond
     ((null xs) (xa-air-rt-w1n-rev-prepend acc rest))
     ((null (cdr xs)) (error "xa-air-rt-w1n-exp-sets: odd arg count"))
-    (t (xa-air-rt-w1n-exp-sets (cdr (cdr xs))
-         (cons (list 'set! (car xs) (car (cdr xs))) acc) rest))))
+    (t (xa-air-rt-w1n-exp-sets (cdr (cdr xs)) (xa-cl3 'set! (car xs) (car (cdr xs)) acc) rest))))
 
 ;; Splice rows through numeric template (keys body) onto rest (tail-recursive).
 (def- xa-air-rt-w1n-exp-rows (keys body rows acc rest)
@@ -317,8 +273,7 @@
   (cond
     ((null args) (xa-air-rt-w1n-rev-prepend acc rest))
     ((null keys) (error "xa-air-rt-w1n-exp-chunks: zero-arity splice with args"))
-    (t (let* ((p (xa-air-rt-w1n-take-zip keys args nil))
-              (sub (xa-air-rt-pal-ffi-sub body (car p))))
+    (t (let* ((p (xa-air-rt-w1n-take-zip keys args nil)) (sub (xa-air-rt-pal-ffi-sub body (car p))))
          (xa-air-rt-w1n-exp-chunks keys body (cdr p) (xa-air-rt-w1n-rev-prepend sub acc) rest)))))
 
 ;; Built-in compact AIR shorthands (reusing already-interned $x* symbols):
@@ -360,10 +315,10 @@
     ((fx= hit 8) (cons (cons 'let* (cons (list (cons '$x2 (car args))) (cdr args))) pend))
     ((fx= hit 9) (cons (cons 'let (cons (list (cons '$x2 (car args))) (cdr args))) pend))
     ((fx= hit 10) (xa-air-rt-w1n-exp-sets args nil pend))
-    ((fx= hit 11) (cons (list 'if (car args) (cons 'progn (cdr args))) pend))
-    ((fx= hit 12) (cons (cons 'if (cons (list '!= (car args) 0) (cdr args))) pend))
-    ((fx= hit 13) (cons (cons 'if (cons (list '== (car args) 0) (cdr args))) pend))
-    (t (cons (list 'if (car args) (cons 'tailcall (cdr args))) pend))))
+    ((fx= hit 11) (xa-cl3 'if (car args) (cons 'progn (cdr args)) pend))
+    ((fx= hit 12) (cons (cons 'if (xa-cl3 '!= (car args) 0 (cdr args))) pend))
+    ((fx= hit 13) (cons (cons 'if (xa-cl3 '== (car args) 0 (cdr args))) pend))
+    (t (xa-cl3 'if (car args) (cons 'tailcall (cdr args)) pend))))
 
 ;; Iterative tail-recursive S-expression walker expanding w1n template shorthands (O(1) dispatch).
 (def- xa-air-rt-w1n-walk (pend done stk nvec smap)
@@ -371,8 +326,7 @@
     (let ((res (reverse done)))
       (if (null stk)
         res
-        (let ((fr (car stk)))
-          (xa-air-rt-w1n-walk (car fr) (cons res (cdr fr)) (cdr stk) nvec smap))))
+        (let ((fr (car stk))) (xa-air-rt-w1n-walk (car fr) (cons res (cdr fr)) (cdr stk) nvec smap))))
     (let ((el (car pend)) (rest (cdr pend)))
       (if (pairp el)
         (let ((hd (car el)))
@@ -396,8 +350,7 @@
         (cons '-> (cons (list (car r3)) (cons '(attrs noguard) (cdr r3))))))))))
 
 ;; Evaluate a `(parse-s nm ps rets attrs src)` spec (or bare routine string) into an AIR `(routine ...)` form.
-(def xa-air-rt-parse-s-eval (it)
-  (car (xa-std-parse-lisp (if (stringp it) it (nth 5 it)))))
+(def xa-air-rt-parse-s-eval (it) (car (xa-std-parse-lisp (if (stringp it) it (nth 5 it)))))
 
 ;; Expand one compact routine entry (full, numeric-template, or compact noguard) into full AIR.
 (def- xa-air-rt-w1n-expand-one (it nvec smap)
@@ -423,8 +376,7 @@
 
 ;; Public helper expanding a list of compact routine entries onto acc (reversed) in tail position.
 (def xa-air-rt-w1n-expand-list (rs ntbl stbl acc)
-  (let ((nvec (xa-air-rt-w1n-fill-nmap ntbl (map)))
-        (smap (xa-air-rt-w1n-make-smap stbl)))
+  (let ((nvec (xa-air-rt-w1n-fill-nmap ntbl (map))) (smap (xa-air-rt-w1n-make-smap stbl)))
     (xa-air-rt-w1n-expand-loop rs nvec smap acc)))
 
 ;; Return t if any element of parameter list `ps` is a `($x7 ...)` shorthand (zero allocation).
@@ -432,9 +384,7 @@
   (if (null ps)
     nil
     (let ((p (car ps)))
-      (if (and (pairp p) (eq (car p) '$x7))
-        t
-        (xa-air-rt-w1n-params-has-x7-p (cdr ps))))))
+      (if (and (pairp p) (eq (car p) '$x7)) t (xa-air-rt-w1n-params-has-x7-p (cdr ps))))))
 
 ;; Expand any ($x7 x...) shorthand inside a routine parameter list without walking the body.
 (def- xa-air-rt-w1n-exp-param-list (ps acc)
@@ -452,18 +402,14 @@
     (let* ((p0 (nth 2 it))
            (ps (if (xa-air-rt-w1n-params-has-x7-p p0) (xa-air-rt-w1n-exp-param-list p0 nil) p0)))
       (xa-air-rt-w1n-make-shell (nth 1 it) ps (nth 3 it) (nth 4 it) kind (nth 5 it)))
-  (let* ((nm (car (cdr it)))
-         (a2 (car (cdr (cdr it))))
-         (a3 (cdr (cdr (cdr it)))))
+  (let* ((nm (car (cdr it))) (a2 (car (cdr (cdr it)))) (a3 (cdr (cdr (cdr it)))))
     (if (and (pairp a3) (eq (car a3) '->))
       (let* ((rets (car (cdr a3)))
              (r5 (cdr (cdr a3)))
              (at (if (and (pairp r5) (pairp (car r5)) (eq (car (car r5)) 'attrs)) (car r5) nil))
              (ps (if (xa-air-rt-w1n-params-has-x7-p a2) (xa-air-rt-w1n-exp-param-list a2 nil) a2))
              (ltag (list 'xa-lazy-rt kind it)))
-        (if (null at)
-          (list 'routine nm ps '-> rets ltag)
-          (list 'routine nm ps '-> rets at ltag)))
+        (if (null at) (list 'routine nm ps '-> rets ltag) (list 'routine nm ps '-> rets at ltag)))
       (let* ((hdr3 (if (numberp a2)
                      (let* ((e (xa-air-rt-w1n-num-lookup a2 (if (null nvec) (map) nvec)))
                             (b (car (cdr e)))
@@ -481,16 +427,13 @@
              (rets (car (cdr hdr3)))
              (at (car (cdr (cdr hdr3))))
              (ltag (list 'xa-lazy-rt kind it)))
-        (if (null at)
-          (list 'routine nm ps '-> rets ltag)
-          (list 'routine nm ps '-> rets at ltag)))))))
+        (if (null at) (list 'routine nm ps '-> rets ltag) (list 'routine nm ps '-> rets at ltag)))))))
 
 ;; Wrap a list of compact routine entries as zero-body-walk lazy AIR routine forms (tail-recursive).
 (def- xa-air-rt-w1n-lazy-loop (rs kind nvec acc)
   (if (null rs)
     (reverse acc)
-    (xa-air-rt-w1n-lazy-loop (cdr rs) kind nvec
-      (cons (xa-air-rt-w1n-lazy-one (car rs) kind nvec) acc))))
+    (xa-air-rt-w1n-lazy-loop (cdr rs) kind nvec (cons (xa-air-rt-w1n-lazy-one (car rs) kind nvec) acc))))
 
 ;; Public helper wrapping compact routine entries as lazy AIR forms using O(1) nmap header lookup.
 (def xa-air-rt-w1n-lazy-list (rs kind ntbl acc)
@@ -499,9 +442,7 @@
 
 ;; Index an alist of `(key ...)` template entries into an expected O(1) symbol-keyed map.
 (def xa-air-rt-w1n-index-tmpls (xs m)
-  (if (null xs)
-    m
-    (xa-air-rt-w1n-index-tmpls (cdr xs) (put m (car (car xs)) (car xs)))))
+  (if (null xs) m (xa-air-rt-w1n-index-tmpls (cdr xs) (put m (car (car xs)) (car xs)))))
 
 ;; Build a lazy routine shell preserving exact `params`, `rets`, and optional `(attrs ...)`.
 (def- xa-air-rt-w1n-make-shell (nm params rets attrs kind it)
@@ -562,23 +503,19 @@
       ((or (eq kind 'w2p) (eq kind 'ffi))
        (let ((v0 (get cm1 "emp")))
          (if (null v0)
-           (let ((v1 (map)))
-             (cons (xa-air-rt-w1n-expand-one src v1 smap1) (put cm1 "emp" v1)))
+           (let ((v1 (map))) (cons (xa-air-rt-w1n-expand-one src v1 smap1) (put cm1 "emp" v1)))
            (cons (xa-air-rt-w1n-expand-one src v0 smap1) cm1))))
       (t (error "xa-air-rt-w1n: unknown lazy routine kind")))))
 
 ;; Expand a single (xa-lazy-rt kind it) marker with an immutable map cache.
 ;; Returns `(expanded-form . updated-cache)`, indexing each lookup table at most once (zero throwaway pairs on hits).
 (def xa-air-rt-w1n-expand-lazy-tag-cached (ltag cache)
-  (let* ((kind (car (cdr ltag)))
-         (it (car (cdr (cdr ltag))))
-         (cm (if (null cache) (map) cache)))
+  (let* ((kind (car (cdr ltag))) (it (car (cdr (cdr ltag)))) (cm (if (null cache) (map) cache)))
     (cond
       ((eq kind 'w1f)
        (let ((v0 (get cm "w1f")))
          (if (null v0)
-           (let ((v1 (xa-air-rt-w1f-tmpls)))
-             (cons (xa-air-rt-w1f-expand-one it v1) (put cm "w1f" v1)))
+           (let ((v1 (xa-air-rt-w1f-tmpls))) (cons (xa-air-rt-w1f-expand-one it v1) (put cm "w1f" v1)))
            (cons (xa-air-rt-w1f-expand-one it v0) cm))))
       ((or (eq kind 'hamt-a) (eq kind 'hamt-a3))
        (let ((v0 (get cm "hamt-a")) (p3 (eq kind 'hamt-a3)))
@@ -598,15 +535,12 @@
            (let ((v1 (xa-air-rt-w1d-pvec-tmpls)))
              (cons (xa-air-rt-w1d-pvec-expand-one it v1) (put cm "pvec" v1)))
            (cons (xa-air-rt-w1d-pvec-expand-one it v0) cm))))
-      ((eq kind 'parse-one)
-       (cons (car (xa-std-parse-lisp it)) cm))
-      ((eq kind 'x64-ew)
-       (cons (xa-air-rt-w1d-x64-ew-expand-one it) cm))
+      ((eq kind 'parse-one) (cons (car (xa-std-parse-lisp it)) cm))
+      ((eq kind 'x64-ew) (cons (xa-air-rt-w1d-x64-ew-expand-one it) cm))
       (t (xa-air-rt-w1n-expand-x-cached kind it cm)))))
 
 ;; Expand a single (xa-lazy-rt kind it) marker into its full AIR routine form.
-(def xa-air-rt-w1n-expand-lazy-tag (ltag)
-  (car (xa-air-rt-w1n-expand-lazy-tag-cached ltag nil)))
+(def xa-air-rt-w1n-expand-lazy-tag (ltag) (car (xa-air-rt-w1n-expand-lazy-tag-cached ltag nil)))
 
 ;; Public helper extracting the lazy tag (xa-lazy-rt kind it) from a routine form, or nil if already expanded.
 (def xa-air-rt-w1n-form-lazy-tag (f)
@@ -635,23 +569,20 @@
     (cons b cache)))
 
 ;; If raw routine body `b` is a lazy marker `((xa-lazy-rt kind it))`, expand and return its full AIR body list.
-(def xa-air-rt-w1n-expand-lazy-body (b)
-  (car (xa-air-rt-w1n-expand-lazy-body-cached b nil)))
+(def xa-air-rt-w1n-expand-lazy-body (b) (car (xa-air-rt-w1n-expand-lazy-body-cached b nil)))
 
 ;; Tail loop expanding lazy routine forms in `fs` while building smap and nvecs at most once on demand.
 (def- xa-air-rt-w1n-expand-lazy-forms-loop (fs acc cache)
   (if (null fs)
     (reverse acc)
-    (let* ((f (car fs))
-           (lt (xa-air-rt-w1n-form-lazy-tag f)))
+    (let* ((f (car fs)) (lt (xa-air-rt-w1n-form-lazy-tag f)))
       (if (null lt)
         (xa-air-rt-w1n-expand-lazy-forms-loop (cdr fs) (cons f acc) cache)
         (let ((res (xa-air-rt-w1n-expand-lazy-tag-cached lt cache)))
           (xa-air-rt-w1n-expand-lazy-forms-loop (cdr fs) (cons (car res) acc) (cdr res)))))))
 
 ;; Expand any lazy routine forms in `fs` onto `acc` (reversed) in tail position.
-(def xa-air-rt-w1n-expand-lazy-forms (fs acc)
-  (xa-air-rt-w1n-expand-lazy-forms-loop fs acc nil))
+(def xa-air-rt-w1n-expand-lazy-forms (fs acc) (xa-air-rt-w1n-expand-lazy-forms-loop fs acc nil))
 
 ;; Numeric AIR routine/sub-form templates (part 1).
 (def- xa-air-rt-w1n-ntmpl-1 ()
@@ -685,10 +616,8 @@
         ($x9 (ws (val->i64 s) wi (val->i64 idx))
           ($x11 (!= (and wi 7) 0) (call-void "rt_err_not_num") (ret (nil)))
           ($x11 (!= (and ws 7) 5) (call-void "rt_err_type") (ret (nil)))
-          ($x9 (hdr ($x6 (- ws 5) 0))
-            ($x11 (!= (and hdr 248) __TG__) (call-void "rt_err_type") (ret (nil)))
-            ($x8 (i (sar wi 3) n (shr (- (shr hdr 8) 8) 3))
-              ($x15 (< i 0) i (+ i n))
+          ($x9 (hdr ($x6 (- ws 5) 0)) ($x11 (!= (and hdr 248) __TG__) (call-void "rt_err_type") (ret (nil)))
+            ($x8 (i (sar wi 3) n (shr (- (shr hdr 8) 8) 3)) ($x15 (< i 0) i (+ i n))
               ($x11 (or (< i 0) (>= i n)) (call-void "rt_prim_oob") (ret (nil)))
               ($x13 i (ret (load val (i64->ptr (- ws 5)) 8)))
               (let ((__V__ __TY__ (load __TY__ (i64->ptr (- ws 5)) (+ 8 (* i 8))))) (tailcall __FN__ __V__)))))))
@@ -697,32 +626,24 @@
         (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ __N__ 1)))
         ($x9 (has_avx ($x6 (sym-addr "rt_has_avx2_fma") 0))
           ($x16 (< __N__ 16384) __FN__ ($x1 25 __A__) 0 __N__ has_avx)
-          (let* ((ch i64 (and (shr __N__ 2) -8))
-                 (c0 f64 (call __FN__ ($x1 25 __A__) 0 ch has_avx))
-                 (c1 f64 (call __FN__ ($x1 25 __A__) ch ch has_avx))
-                 (c2 f64 (call __FN__ ($x1 25 __A__) (* ch 2) ch has_avx))
-                 (s3 i64 (* ch 3))
-                 (c3 f64 (call __FN__ ($x1 25 __A__) s3 (- __N__ s3) has_avx)))
+          (let*
+            ((ch i64 (and (shr __N__ 2) -8)) (c0 f64 (call __FN__ ($x1 25 __A__) 0 ch has_avx))
+              (c1 f64 (call __FN__ ($x1 25 __A__) ch ch has_avx))
+              (c2 f64 (call __FN__ ($x1 25 __A__) (* ch 2) ch has_avx)) (s3 i64 (* ch 3))
+              (c3 f64 (call __FN__ ($x1 25 __A__) s3 (- __N__ s3) has_avx)))
             (ret (fadd (fadd c0 c1) (fadd c2 c3)))))))
     (8 (__NAME__ __A__ __B__ __C0__)
-      (routine __NAME__ (($x7 w0 q)) i64
-        ($x1 25 __A__)
-        ($x8 (lz (clz w0) w (shl w0 lz) exp2_base 0 elo 0 ehi 0)
-          (if (>= q 0) __B__ __C0__)
+      (routine __NAME__ (($x7 w0 q)) i64 ($x1 25 __A__)
+        ($x8 (lz (clz w0) w (shl w0 lz) exp2_base 0 elo 0 ehi 0) (if (>= q 0) __B__ __C0__)
           ($x8
-            (hi_w ($x28 ehi 3 (shr elo 61)) lo_w (shl elo 3)
-             p0_hi (umulh w lo_w) p1_lo (* w hi_w) p1_hi (umulh w hi_w)
-             mid_sum (+ p1_lo p0_hi) carry ($x25 (u< mid_sum p1_lo))
-             upper (+ p1_hi carry) u_low9 (and upper 511))
-            ($x14 (and (== u_low9 511) (u>= mid_sum -16)) -1)
-            ($x14 (and (== u_low9 0) (u< mid_sum 16)) -1)
-            ($x8 (msb (shr upper 63) bexp ($x40 exp2_base msb 1075))
-              ($x14 (<= bexp 0) -1)
-              ($x8 (mant (shr upper (+ 9 msb)) half_bit (and mant 1))
-                (set! mant (shr (+ mant half_bit) 1))
+            (hi_w ($x28 ehi 3 (shr elo 61)) lo_w (shl elo 3) p0_hi (umulh w lo_w) p1_lo (* w hi_w) p1_hi
+              (umulh w hi_w) mid_sum (+ p1_lo p0_hi) carry ($x25 (u< mid_sum p1_lo)) upper (+ p1_hi carry)
+              u_low9 (and upper 511))
+            ($x14 (and (== u_low9 511) (u>= mid_sum -16)) -1) ($x14 (and (== u_low9 0) (u< mid_sum 16)) -1)
+            ($x8 (msb (shr upper 63) bexp ($x40 exp2_base msb 1075)) ($x14 (<= bexp 0) -1)
+              ($x8 (mant (shr upper (+ 9 msb)) half_bit (and mant 1)) (set! mant (shr (+ mant half_bit) 1))
                 ($x11 (!= (shr mant 53) 0) (set! mant (shr mant 1)) ($x23 bexp 1))
-                ($x14 (>= bexp 2047) 9218868437227405312)
-                (ret ($x28 bexp 52 (and mant 4503599627370495)))))))))
+                ($x14 (>= bexp 2047) 9218868437227405312) (ret ($x28 bexp 52 (and mant 4503599627370495)))))))))
     (9 (__NAME__ __PARAMS__ __TY__ __A__ __RET__)
       (routine __NAME__ __PARAMS__ -> (__TY__) (attrs noguard noreturn) __A__ (ret __RET__)))
     (10 (__NAME__ __PARAMS__ __N__ __A__ __BODY__)
@@ -741,8 +662,7 @@
          (if (and (== (and __W__ 7) 5) (== ($x42 __W__) 216))
            (set! __F__ (load f64 (i64->ptr (- __W__ 5)) 8))
            (tailcall __SLOW__ a b)))))
-    (21 (__OP__) ($x27 (__OP__ fa fb)))
-    (22 (__OP__) (ret (if (__OP__ fa fb) (true) (nil))))
+    (21 (__OP__) ($x27 (__OP__ fa fb))) (22 (__OP__) (ret (if (__OP__ fa fb) (true) (nil))))
     (23 (__A__ __N__ __MODE__)
       ((__A__
          (ret (bits->f64 (call "rt_fmx_soft_core" (f64->bits a) (f64->bits b) (f64->bits c) 52 __N__ __MODE__))))))
@@ -753,12 +673,11 @@
                   (zext i64 (f32->bits c)) 23 __N__ __MODE__)))))))
     (25 (__V__) (__V__))
     (26 (__A__ __R1__ __R2__ __R3__ __P1__ __P2__ __V__)
-      (($x2 __R1__ ($x19 __A__ 109951163 40)
-         __R2__ ($x20 __R1__ ($x18 __A__ __R1__ 10000) 32)
-         __R3__ (and ($x19 __R2__ 10486 20) 545460846719)
-         __P1__ (+ (shl __R2__ 16) (* __R3__ -6553599))
-         __P2__ (and ($x19 __P1__ 103 10) 4222189076152335)
-         __V__ ($x40 (shl __P1__ 8) (* __P2__ -2559) 3472328296227680304))))
+      (
+        ($x2 __R1__ ($x19 __A__ 109951163 40) __R2__ ($x20 __R1__ ($x18 __A__ __R1__ 10000) 32) __R3__
+          (and ($x19 __R2__ 10486 20) 545460846719) __P1__ (+ (shl __R2__ 16) (* __R3__ -6553599)) __P2__
+          (and ($x19 __P1__ 103 10) 4222189076152335) __V__
+          ($x40 (shl __P1__ 8) (* __P2__ -2559) 3472328296227680304))))
     (27 (__A__ __V__) (($x1 26 ((__A__ sw_h sw_v sw_t sw_w sw_d __V__)))))
     (33 (__W__ __FN__) (($x16 (or (!= (and __W__ 7) 5) (!= ($x42 __W__) 56)) __FN__ __W__)))
     (36 (__A__ __R2__ __R1__ __R__)
@@ -776,29 +695,23 @@
 
 ;; Symbol shorthand AIR templates (part 1).
 (def- xa-air-rt-w1n-stmpl-1 ()
-  '(
-    ($x4 (__DP__ __N__ __V__) (store i8 __DP__ __N__ (trunc i8 __V__)))
+  '(($x4 (__DP__ __N__ __V__) (store i8 __DP__ __N__ (trunc i8 __V__)))
     ($x5 (__P__ __A__) (zext i64 (load i8 __P__ __A__)))
-    ($x6 (__P__ __A__) (load i64 (i64->ptr __P__) __A__))
-    ($x14 (__A__ __B__) (if __A__ (ret __B__)))
+    ($x6 (__P__ __A__) (load i64 (i64->ptr __P__) __A__)) ($x14 (__A__ __B__) (if __A__ (ret __B__)))
     ($x15 (__A__ __B__ __C0__) (if __A__ (set! __B__ __C0__)))
     ($x17 (__A__ __B__ __C0__) (shr (umulh __A__ __B__) __C0__))
     ($x18 (__A__ __B__ __C0__) (- __A__ (* __B__ __C0__)))
     ($x19 (__A__ __B__ __C0__) (shr (* __A__ __B__) __C0__))
     ($x20 (__A__ __B__ __C0__) (or __A__ (shl __B__ __C0__)))
     ($x21 (__A__ __B__ __C0__) (and (shr __A__ __B__) __C0__))
-    ($x22 (__A__ __B__ __C0__) (+ (* __A__ __B__) __C0__))
-    ($x23 (__V__ __A__) (set! __V__ (+ __V__ __A__)))
-    ($x24 (__V__ __A__) (set! __V__ (- __V__ __A__)))
-    ($x25 (__A__) (select __A__ 1 0))
-    ($x27 (__A__) (tailcall "rt_f64_box" __A__))
-    ($x28 (__A__ __B__ __C0__) (or (shl __A__ __B__) __C0__))
+    ($x22 (__A__ __B__ __C0__) (+ (* __A__ __B__) __C0__)) ($x23 (__V__ __A__) (set! __V__ (+ __V__ __A__)))
+    ($x24 (__V__ __A__) (set! __V__ (- __V__ __A__))) ($x25 (__A__) (select __A__ 1 0))
+    ($x27 (__A__) (tailcall "rt_f64_box" __A__)) ($x28 (__A__ __B__ __C0__) (or (shl __A__ __B__) __C0__))
     ($x29 (__P__ __A__) (zext i64 (load i32 __P__ __A__)))
     ($x30 (__A__) (load i16 (i64->ptr (+ tbl_i (shl __A__ 1))) 0))
     ($x31 (__A__ __DP__ __N__) (let* (($x1 27 ((__A__ d8_w)))) (store i64 __DP__ __N__ d8_w)))
     ($x32 (__A__ __DP__)
-      (if (u< __A__ 100)
-        (if (u< __A__ 10) ($x4 __DP__ 0 (+ __A__ 48)) (store i16 __DP__ 0 ($x30 __A__)))
+      (if (u< __A__ 100) (if (u< __A__ 10) ($x4 __DP__ 0 (+ __A__ 48)) (store i16 __DP__ 0 ($x30 __A__)))
         ($x8 (d4_h ($x19 __A__ 5243 19) d4_l ($x18 __A__ d4_h 100))
           (if (u< d4_h 10)
             (progn ($x4 __DP__ 0 (+ d4_h 48)) (store i16 __DP__ 1 ($x30 d4_l)))
@@ -813,13 +726,9 @@
       (while (or (> __V__ 0) (== __W__ 24))
         ($x9 (q ($x17 __V__ m10 3)) ($x24 __W__ 1) ($x4 digs __W__ (+ ($x18 __V__ q 10) 48)) (set! __V__ q))))
     ($x39 (__FN__ __N__ __BODY__)
-      ($x8 (cur (hp-get) nxt (+ cur totb))
-        (if (or (u< nxt cur) (u> nxt (hl-get))) __FN__)
-        (hp-set nxt)
-        ($x3 (i64->ptr cur) 0 ($x28 totb 8 56) 8 __N__)
-        ($x1 25 __BODY__)))
-    ($x40 (__A__ __B__ __C0__) (+ (+ __A__ __B__) __C0__))
-    ($x42 (__W__) (and ($x6 (- __W__ 5) 0) 248))
+      ($x8 (cur (hp-get) nxt (+ cur totb)) (if (or (u< nxt cur) (u> nxt (hl-get))) __FN__) (hp-set nxt)
+        ($x3 (i64->ptr cur) 0 ($x28 totb 8 56) 8 __N__) ($x1 25 __BODY__)))
+    ($x40 (__A__ __B__ __C0__) (+ (+ __A__ __B__) __C0__)) ($x42 (__W__) (and ($x6 (- __W__ 5) 0) 248))
     ($x45 (__P__ __A__ __V__) (store i64 (i64->ptr __P__) __A__ __V__))
     ($x48 (__P__ __A__ __V__) (store-rel i64 (i64->ptr __P__) __A__ __V__))
     ($x50 (__P__ __A__ __V__) (store val (i64->ptr __P__) __A__ __V__))
@@ -828,8 +737,7 @@
 
 ;; Compact f64 ops and u64 format routines (part 1).
 (def- xa-air-rt-w1n-grpa-1 ()
-  '(
-    (routine "rt_b_f64_add" 0 "rt_w1n_f64_add_slow" ($x0 21 fadd))
+  '((routine "rt_b_f64_add" 0 "rt_w1n_f64_add_slow" ($x0 21 fadd))
     (routine "rt_w1n_f64_add_slow" 1 ($x0 21 fadd))
     (routine "rt_b_f64_sub" 0 "rt_w1n_f64_sub_slow" ($x0 21 fsub))
     (routine "rt_w1n_f64_sub_slow" 1 ($x0 21 fsub))
@@ -837,15 +745,12 @@
     (routine "rt_w1n_f64_mul_slow" 1 ($x0 21 fmul))
     (routine "rt_b_f64_div" 0 "rt_w1n_f64_div_slow" ($x0 21 fdiv))
     (routine "rt_w1n_f64_div_slow" 1 ($x0 21 fdiv))
-    (routine "rt_b_f64_lt" 0 "rt_w1n_f64_lt_slow" ($x0 22 f<))
-    (routine "rt_w1n_f64_lt_slow" 1 ($x0 22 f<))
-    (routine "rt_b_f64_gt" 0 "rt_w1n_f64_gt_slow" ($x0 22 f>))
-    (routine "rt_w1n_f64_gt_slow" 1 ($x0 22 f>))
+    (routine "rt_b_f64_lt" 0 "rt_w1n_f64_lt_slow" ($x0 22 f<)) (routine "rt_w1n_f64_lt_slow" 1 ($x0 22 f<))
+    (routine "rt_b_f64_gt" 0 "rt_w1n_f64_gt_slow" ($x0 22 f>)) (routine "rt_w1n_f64_gt_slow" 1 ($x0 22 f>))
     (routine "rt_b_f64_eq" 0 "rt_w1n_f64_eq_slow" ($x0 22 f==))
     (routine "rt_w1n_f64_eq_slow" 1 ($x0 22 f==))
     (routine "rt_b_f64_vec_sum_u" ((v val)) f64
-      (let ((w i64 (val->i64 v)))
-        ($x1 33 ((w "rt_w1n_err_not_f64v_f64")))
+      (let ((w i64 (val->i64 v))) ($x1 33 ((w "rt_w1n_err_not_f64v_f64")))
         (let ((n i64 (load i64 (i64->ptr (- w 5)) 8)))
           ($x16 (or (>= n 16384) (== (tc-load sandbox) 2)) "rt_w1n_f64_sum_u_big" v n)
           (tailcall "rt_w1d_f64_sum_chunk" v 0 n (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0)))))
@@ -864,12 +769,10 @@
     (routine "rt_b_f64_vec_axpy_u" ((sc f64) (x val) (y val)) val
       ($x9 (wx (val->i64 x) wy (val->i64 y))
         ($x1 33 ((wx "rt_w1d_err_not_f64v_val") (wy "rt_w1d_err_not_f64v_val")))
-        ($x9 (nx (load i64 (i64->ptr (- wx 5)) 8))
-          ($x16 (!= nx ($x6 (- wy 5) 8)) "rt_prim_oob_val")
+        ($x9 (nx (load i64 (i64->ptr (- wx 5)) 8)) ($x16 (!= nx ($x6 (- wy 5) 8)) "rt_prim_oob_val")
           ($x16 (== (tc-load sandbox) 2) "rt_w1n_f64_vec_axpy_u_slow" sc x y nx)
           ($x8 (totb (+ 16 (shl nx 3)) cur (hp-get) nxt (+ cur totb))
-            ($x16 (or (u< nxt cur) (u> nxt (hl-get))) "rt_w1n_f64_vec_axpy_u_slow" sc x y nx)
-            (hp-set nxt)
+            ($x16 (or (u< nxt cur) (u> nxt (hl-get))) "rt_w1n_f64_vec_axpy_u_slow" sc x y nx) (hp-set nxt)
             ($x3 (i64->ptr cur) 0 (or (shl totb 8) 56) 8 nx)
             (let ((has_avx i64 (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0)))
               (tailcall "rt_w1d_f64_axpy_lanes" (+ cur 16) (+ wx 11) (+ wy 11)
@@ -897,8 +800,7 @@
             (tailcall "rt_w1d_f64_axpy_lanes" (+ wy 11) (+ wx 11) (+ wy 11)
               (if (!= has_avx 0) (shr nx 2) 0) (if (!= has_avx 0) (and nx 3) nx) sc y)))))
     (routine "rt_b_f64_vec_scale_u" ((v val) (sc f64)) -> (val)
-      (let ((wv i64 (val->i64 v)))
-        ($x1 33 ((wv "rt_w1d_err_not_f64v_val")))
+      (let ((wv i64 (val->i64 v))) ($x1 33 ((wv "rt_w1d_err_not_f64v_val")))
         ($x8 (n (load i64 (i64->ptr (- wv 5)) 8) totb (+ 16 (shl n 3)))
           ($x16 (== (tc-load sandbox) 2) "rt_w1n_f64_vec_scale_u_slow" v sc n)
           ($x39 (tailcall "rt_w1n_f64_vec_scale_u_slow" v sc n) n
@@ -1048,13 +950,11 @@
 (def- xa-air-rt-w1n-grpc-1 ()
   '(
     (routine "rt_f64_unbox" ((x val)) f64
-      ($x8 (w (val->i64 x) tg (and w 7))
-        (if (== tg 0) (ret (i64->f64 (sar w 3))))
+      ($x8 (w (val->i64 x) tg (and w 7)) (if (== tg 0) (ret (i64->f64 (sar w 3))))
         (if (== tg 5) (if (== (and (load i64 (i64->ptr (- w 5)) 0) 248) 216) (ret (load f64 (i64->ptr (- w 5)) 8))))
         (tailcall "rt_w1n_f64_unbox_slow" x)))
     (routine "rt_w1n_f64_unbox_slow" ((x val)) f64
-      (let ((w i64 (val->i64 x)))
-        ($x11 (!= (and w 7) 6) (call-void "rt_err_not_num") (ret (bits->f64 0)))
+      (let ((w i64 (val->i64 x))) ($x11 (!= (and w 7) 6) (call-void "rt_err_not_num") (ret (bits->f64 0)))
         (let*
           (($x2 obj (- w 6) sign (load i64 (i64->ptr obj) 8) nl (load i64 (i64->ptr obj) 16))
            (lp ptr (i64->ptr (+ obj 24))))
@@ -1080,9 +980,7 @@
       (let ((w i64 (val->i64 x)))
         (if (!= (and w 7) 5) (ret (nil)))
         (if (== (and (load i64 (i64->ptr (- w 5)) 0) 248) 216) (ret (true)) (ret (nil)))))
-    (routine "rt_b_f64_sqrt" 2 fsqrt)
-    (routine "rt_b_f64_floor" 2 ffloor)
-    (routine "rt_b_f64_ceil" 2 fceil)
+    (routine "rt_b_f64_sqrt" 2 fsqrt) (routine "rt_b_f64_floor" 2 ffloor) (routine "rt_b_f64_ceil" 2 fceil)
     (routine "rt_b_f64_trunc" 2 ftrunc)
     (routine "rt_b_f64_to_int" ((x val)) -> (val)
       (let* ((f f64 (call "rt_f64_unbox" x)) ($x2 bits (f64->bits f) abs_bits (and bits 9223372036854775807)))
@@ -1093,39 +991,30 @@
     (routine "rt_f64_pow10" ((e i64)) f64
       ($x14 (u<= e 22) (loadx f64 (i64->ptr (val->i64 (data "rt_d_f64_pow10"))) e 8 0))
       (let ((res f64 (bits->f64 4607182418800017408)) (cur f64 (bits->f64 4621819117588971520)) (n i64 e))
-        (while (> n 0)
-          ($x15 (!= (and n 1) 0) res (fmul res cur))
-          (set! n (shr n 1))
+        (while (> n 0) ($x15 (!= (and n 1) 0) res (fmul res cur)) (set! n (shr n 1))
           ($x15 (> n 0) cur (fmul cur cur)))
         (ret res)))
     (routine "rt_b_f64" ((x val)) val
-      ($x8 (w (val->i64 x) tg (and w 7))
-        (if (== tg 0) (tailcall "rt_f64_box" (i64->f64 (sar w 3))))
+      ($x8 (w (val->i64 x) tg (and w 7)) (if (== tg 0) (tailcall "rt_f64_box" (i64->f64 (sar w 3))))
         (if (== tg 5)
           (progn
             (if (!= (and (load i64 (i64->ptr (- w 5)) 0) 248) 216) (progn (call-void "rt_err_not_num") (ret (nil))))
             (ret x)))
         (if (== tg 6) (let ((f f64 (call "rt_w1d_big_to_f64" x))) (tailcall "rt_f64_box" f)))
-        ($x16 (== tg 2) "rt_f64_parse_str" x)
-        (call-void "rt_err_not_num")
-        (ret (nil))))
+        ($x16 (== tg 2) "rt_f64_parse_str" x) (call-void "rt_err_not_num") (ret (nil))))
     (routine "rt_f64_from_i64_u" ((x val)) f64
-      ($x8 (w (val->i64 x) tg (and w 7))
-        (if (== tg 0) (ret (i64->f64 (sar w 3))))
+      ($x8 (w (val->i64 x) tg (and w 7)) (if (== tg 0) (ret (i64->f64 (sar w 3))))
         (if (== tg 6) (tailcall "rt_w1d_big_to_f64" x))
         (if (== tg 5) (if (== (and (load i64 (i64->ptr (- w 5)) 0) 248) 216) (ret (load f64 (i64->ptr (- w 5)) 8))))
-        (call-void "rt_err_not_num")
-        (ret (bits->f64 0))))
+        (call-void "rt_err_not_num") (ret (bits->f64 0))))
     (routine "rt_b_f64_i64" ((x val)) val
-      ($x8 (w (val->i64 x) tg (and w 7))
-        (if (== tg 0) (tailcall "rt_f64_box" (i64->f64 (sar w 3))))
+      ($x8 (w (val->i64 x) tg (and w 7)) (if (== tg 0) (tailcall "rt_f64_box" (i64->f64 (sar w 3))))
         (if (== tg 6) (let ((f f64 (call "rt_w1d_big_to_f64" x))) (tailcall "rt_f64_box" f)))
         (if (== tg 5)
           (progn
             (if (!= (and (load i64 (i64->ptr (- w 5)) 0) 248) 216) (progn (call-void "rt_err_not_num") (ret (nil))))
             (ret x)))
-        (call-void "rt_err_not_num")
-        (ret (nil))))
+        (call-void "rt_err_not_num") (ret (nil))))
     (routine "rt_ryu_ent_mv" (($x7 q is_inv)) -> (i64 i64) (attrs noguard)
       (if (u< q 64)
         (let*
@@ -1372,24 +1261,20 @@
               ($x9 (d0 (- (zext i64 (load i8 p i)) 48))
                 (if (and (u< d0 10) (< (+ i 1) slen) (== (zext i64 (load i8 p (+ i 1))) 46))
                   (progn ($x10 saw_digit 1 w d0 sig (select (!= d0 0) 1 0)) (set! i (+ i 2)) (set! in_frac 1))
-                  (progn (while (and (< i slen) (== (zext i64 (load i8 p i)) 48)) (set! saw_digit 1) (set! i (+ i 1)))
+                  (progn
+                    (while (and (< i slen) (== (zext i64 (load i8 p i)) 48)) (set! saw_digit 1) (set! i (+ i 1)))
                     (while (and (<= (+ i 8) slen) (<= sig 11))
                       ($x9 (v0 (xor (load i64 p i) 3472328296227680304))
                         (if (!= (and (or v0 (+ v0 434041037028460038)) -1085102592571150096) 0) (break))
-                        ($x8 (v1 (and (shr (* v0 2561) 8) 71777214294589695)
+                        ($x8
+                          (v1 (and (shr (* v0 2561) 8) 71777214294589695)
                              v2 (and (shr (* v1 6553601) 16) 281470681808895)
                              d8 (shr (* v2 42949672960001) 32))
-                          ($x10 saw_digit 1 w ($x22 w 100000000 d8))
-                          ($x23 sig 8)
-                          (set! i (+ i 8)))))
+                          ($x10 saw_digit 1 w ($x22 w 100000000 d8)) ($x23 sig 8) (set! i (+ i 8)))))
                     (while (< i slen)
-                      ($x9 (d (- (zext i64 (load i8 p i)) 48))
-                        (if (u>= d 10) (break))
-                        (set! saw_digit 1)
-                        (if (>= sig 19) (tailcall "rt_w1n_f64_parse_general" s slen))
-                        (set! w ($x22 w 10 d))
-                        (set! sig (+ sig 1))
-                        (set! i (+ i 1))))
+                      ($x9 (d (- (zext i64 (load i8 p i)) 48)) (if (u>= d 10) (break)) (set! saw_digit 1)
+                        (if (>= sig 19) (tailcall "rt_w1n_f64_parse_general" s slen)) (set! w ($x22 w 10 d))
+                        (set! sig (+ sig 1)) (set! i (+ i 1))))
                     ($x11 (and (< i slen) (== (zext i64 (load i8 p i)) 46)) (set! i (+ i 1)) (set! in_frac 1)))))
               ($x12 in_frac
                 ($x9 (frac_start i)
@@ -1399,43 +1284,33 @@
                     (while (and (<= (+ i 8) slen) (>= sig_rem 8))
                       ($x9 (v0 (xor (load i64 p i) 3472328296227680304))
                         (if (!= (and (or v0 (+ v0 434041037028460038)) -1085102592571150096) 0) (break))
-                        ($x8 (v1 (and (shr (* v0 2561) 8) 71777214294589695)
+                        ($x8
+                          (v1 (and (shr (* v0 2561) 8) 71777214294589695)
                              v2 (and (shr (* v1 6553601) 16) 281470681808895)
                              d8 (shr (* v2 42949672960001) 32))
-                          ($x10 saw_digit 1 w ($x22 w 100000000 d8))
-                          (set! i (+ i 8))
-                          ($x24 sig_rem 8))))
+                          ($x10 saw_digit 1 w ($x22 w 100000000 d8)) (set! i (+ i 8)) ($x24 sig_rem 8))))
                     (if (and (<= (+ i 4) slen) (>= sig_rem 4))
                       ($x8 (ch4 ($x29 p i) mask4 4042322160 ascii4 808464432)
                         ($x13 (or (xor (and ch4 mask4) ascii4) (xor (and (+ ch4 101058054) mask4) ascii4))
-                          ($x8 (v0 (and ch4 252645135) v1 ($x22 (and v0 16711935) 10 ($x21 v0 8 16711935))
+                          ($x8
+                            (v0 (and ch4 252645135) v1 ($x22 (and v0 16711935) 10 ($x21 v0 8 16711935))
                                d4 ($x22 (and v1 65535) 100 (shr v1 16)))
-                            ($x10 saw_digit 1 w ($x22 w 10000 d4))
-                            (set! i (+ i 4))
-                            ($x24 sig_rem 4)))))
+                            ($x10 saw_digit 1 w ($x22 w 10000 d4)) (set! i (+ i 4)) ($x24 sig_rem 4)))))
                     (while (< i slen)
-                      ($x9 (d (- (zext i64 (load i8 p i)) 48))
-                        (if (u>= d 10) (break))
-                        (set! saw_digit 1)
+                      ($x9 (d (- (zext i64 (load i8 p i)) 48)) (if (u>= d 10) (break)) (set! saw_digit 1)
                         (if (<= sig_rem 0) (tailcall "rt_w1n_f64_parse_general" s slen))
-                        (set! w ($x22 w 10 d))
-                        (set! i (+ i 1))
-                        ($x24 sig_rem 1)))
+                        (set! w ($x22 w 10 d)) (set! i (+ i 1)) ($x24 sig_rem 1)))
                     (set! exp (- frac_start i)))))
               (if (< i slen)
                 (if (== (or (zext i64 (load i8 p i)) 32) 101)
-                  ($x9 (e_neg 0 e_val 0 e_dig 0)
-                    (set! i (+ i 1))
+                  ($x9 (e_neg 0 e_val 0 e_dig 0) (set! i (+ i 1))
                     (if (< i slen)
                       ($x9 (ce1 (zext i64 (load i8 p i)))
                         (if (== ce1 45) (progn (set! e_neg 1) (set! i (+ i 1))) (if (== ce1 43) (set! i (+ i 1))))))
                     (while (< i slen)
-                      ($x9 (d (- (zext i64 (load i8 p i)) 48))
-                        (if (u>= d 10) (break))
+                      ($x9 (d (- (zext i64 (load i8 p i)) 48)) (if (u>= d 10) (break))
                         (if (>= e_dig 4) (tailcall "rt_w1n_f64_parse_general" s slen))
-                        (set! e_val (+ (* e_val 10) d))
-                        ($x23 e_dig 1)
-                        (set! i (+ i 1))))
+                        (set! e_val (+ (* e_val 10) d)) ($x23 e_dig 1) (set! i (+ i 1))))
                     ($x13 e_dig
                       (tailcall "rt_w1n_f64_parse_general" s slen)
                       ($x23 exp (select (!= e_neg 0) (- 0 e_val) e_val))))))
@@ -1475,9 +1350,7 @@
                   (bits->f64 (if (!= neg 0) (xor 9218868437227405312 -9223372036854775808) 9218868437227405312)))))))
         ($x9 (mant 0 sig_cnt 0 dec_exp 0 trunc_f 0)
           (while (< i slen)
-            (let ((d i64 (- (zext i64 (load i8 sp i)) 48)))
-              (if (u>= d 10) (break))
-              (set! saw_digit 1)
+            (let ((d i64 (- (zext i64 (load i8 sp i)) 48))) (if (u>= d 10) (break)) (set! saw_digit 1)
               (if (or (!= sig_cnt 0) (!= d 0))
                 (if (< sig_cnt 19)
                   (progn (set! mant ($x22 mant 10 d)) ($x23 sig_cnt 1))
@@ -1485,9 +1358,7 @@
               (set! i (+ i 1))))
           ($x11 (and (< i slen) (== (zext i64 (load i8 sp i)) 46)) (set! i (+ i 1))
             (while (< i slen)
-              (let ((d i64 (- (zext i64 (load i8 sp i)) 48)))
-                (if (u>= d 10) (break))
-                (set! saw_digit 1)
+              (let ((d i64 (- (zext i64 (load i8 sp i)) 48))) (if (u>= d 10) (break)) (set! saw_digit 1)
                 (if (or (!= sig_cnt 0) (!= d 0))
                   (if (< sig_cnt 19)
                     (progn (set! mant ($x22 mant 10 d)) ($x23 sig_cnt 1) ($x24 dec_exp 1))
@@ -1497,18 +1368,14 @@
           (if (< i slen)
             ($x9 (ce (zext i64 (load i8 sp i)))
               (if (or (== ce 101) (== ce 69))
-                ($x9 (e_neg 0 e_val 0)
-                  (set! i (+ i 1))
+                ($x9 (e_neg 0 e_val 0) (set! i (+ i 1))
                   (if (< i slen)
                     ($x9 (ce1 (zext i64 (load i8 sp i)))
                       (if (== ce1 45) (progn (set! e_neg 1) (set! i (+ i 1))) (if (== ce1 43) (set! i (+ i 1))))))
                   (while (< i slen)
-                    (let ((d i64 (- (zext i64 (load i8 sp i)) 48)))
-                      (if (u>= d 10) (break))
-                      (if (<= e_val 100000000000000) (set! e_val (+ (* e_val 10) d)))
-                      (set! i (+ i 1))))
-                  ($x15 (!= e_neg 0) e_val (- 0 e_val))
-                  ($x23 dec_exp e_val)))))
+                    (let ((d i64 (- (zext i64 (load i8 sp i)) 48))) (if (u>= d 10) (break))
+                      (if (<= e_val 100000000000000) (set! e_val (+ (* e_val 10) d))) (set! i (+ i 1))))
+                  ($x15 (!= e_neg 0) e_val (- 0 e_val)) ($x23 dec_exp e_val)))))
           ($x13 mant
             ($x9 (z_neg (if (and (!= neg 0) (!= saw_digit 0)) 1 0))
               ($x27 (bits->f64 ($x12 z_neg -9223372036854775808 0)))))
@@ -1522,12 +1389,10 @@
             "rt_f64_box"
             (bits->f64 (if (!= neg 0) (xor 9218868437227405312 -9223372036854775808) 9218868437227405312)))
           ($x16 (< dec_exp -342) "rt_f64_box" (bits->f64 (if (!= neg 0) -9223372036854775808 0)))
-          ($x9 (res (call "rt_el_core" mant dec_exp))
-            ($x16 (== res -1) "rt_f64_parse_exact" s)
+          ($x9 (res (call "rt_el_core" mant dec_exp)) ($x16 (== res -1) "rt_f64_parse_exact" s)
             ($x12 trunc_f
               ($x9 (res2 (call "rt_el_core" (+ mant 1) dec_exp)) ($x16 (!= res res2) "rt_f64_parse_exact" s)))
-            ($x15 (!= neg 0) res (xor res -9223372036854775808))
-            ($x27 (bits->f64 res))))))))
+            ($x15 (!= neg 0) res (xor res -9223372036854775808)) ($x27 (bits->f64 res))))))))
 
 ;; Compact float, vector reduction, BLAS, and diet routines (part 9).
 (def- xa-air-rt-w1n-grpc-9 ()
@@ -1744,25 +1609,18 @@
   \"rt_w1n_ryu_diet_emit\"vr(+ e10 removed)sign buf)))))")))
 
 ;; Combined numeric template table for w1_num routines (shared with lazy on-demand expansion).
-(def- xa-air-rt-w1n-ntbl ()
-  (append (xa-air-rt-w1n-ntmpl-1)
-    (xa-air-rt-w1n-ntmpl-2)))
+(def- xa-air-rt-w1n-ntbl () (append (xa-air-rt-w1n-ntmpl-1) (xa-air-rt-w1n-ntmpl-2)))
 
 ;; Public shared symbol shorthand AIR template table reused across w1_num and w1_data_bytes.
-(def xa-air-rt-w1n-stmpl ()
-  (xa-air-rt-w1n-stmpl-1))
+(def xa-air-rt-w1n-stmpl () (xa-air-rt-w1n-stmpl-1))
 
 ;; Raw compact f64 ops and u64 format routine group for w1_num.
 (def- xa-air-rt-w1n-grpa-all ()
-  (append (xa-air-rt-w1n-grpa-1)
-    (append (xa-air-rt-w1n-grpa-2)
-      (xa-air-rt-w1n-grpa-3))))
+  (append (xa-air-rt-w1n-grpa-1) (append (xa-air-rt-w1n-grpa-2) (xa-air-rt-w1n-grpa-3))))
 
 ;; Raw compact Ryu formatting routine group for w1_num.
 (def- xa-air-rt-w1n-grpb-all ()
-  (append (xa-air-rt-w1n-grpb-1)
-    (append (xa-air-rt-w1n-grpb-2)
-      (xa-air-rt-w1n-grpb-3))))
+  (append (xa-air-rt-w1n-grpb-1) (append (xa-air-rt-w1n-grpb-2) (xa-air-rt-w1n-grpb-3))))
 
 ;; Raw compact float, vector reduction, BLAS, and diet routine group for w1_num.
 (def- xa-air-rt-w1n-grpc-all ()
@@ -1777,8 +1635,7 @@
                   (append (xa-air-rt-w1n-grpc-9)
                     (append (xa-air-rt-w1n-grpc-10)
                       (append (xa-air-rt-w1n-grpc-11)
-                        (append (xa-air-rt-w1n-grpc-12)
-                          (xa-air-rt-w1n-grpc-13))))))))))))))
+                        (append (xa-air-rt-w1n-grpc-12) (xa-air-rt-w1n-grpc-13))))))))))))))
 
 ;; Public export returning Wave 1 Numerics Alien-S v2 routines (eagerly expanded).
 (def xa-air-rt-w1n-routines ()

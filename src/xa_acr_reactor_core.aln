@@ -338,38 +338,29 @@ call-void\"rt_spin_unlock\"sb)($x12 wake(call-void\"rt_acr_reactor_wake_list\"wa
   '(
     ;; Allocate integrated shards except in simulator mode or with dedicated oneshot rings.
     ;; Apple keeps the dedicated kqueue reactor threads (no worker-integrated shards or eventfd kicks).
-    (impl
-      (apple
-        (progn))
+    (impl (apple (progn))
       (portable
         (if (and (== sim_on 0) (== (load i64 (i64->ptr shards) 40) 0))
-          (let* ((nw0 i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0))
-                 (ncpu_r i64 (if (> nw0 0) nw0 (call "rt_w2p_count_online_cpus")))
-                 (def_wr i64 (if (<= ncpu_r 0) 1 (if (> ncpu_r 4) 4 ncpu_r)))
-                 (nw_sh i64 (if (> nw0 0) nw0
+          (let*
+            ((nw0 i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0))
+              (ncpu_r i64 (if (> nw0 0) nw0 (call "rt_w2p_count_online_cpus")))
+              (def_wr i64 (if (<= ncpu_r 0) 1 (if (> ncpu_r 4) 4 ncpu_r)))
+              (nw_sh i64 (if (> nw0 0) nw0
                               (call "rt_acr_parse_env_u64"
                                 (val->i64 (data "acr_d_r_env_workers")) 18 def_wr 1 256)))
-                 (wbytes i64 (and (+ (shl nw_sh 7) 4095) -4096))
-                 (wshs i64 (sys mmap 0 wbytes 3 34 -1 0)))
+              (wbytes i64 (and (+ (shl nw_sh 7) 4095) -4096)) (wshs i64 (sys mmap 0 wbytes 3 34 -1 0)))
             (if (and (> wshs 0) (u<= wshs -4096))
-              (let ((wi i64 0)
-                    (ok_w i64 1))
+              (let ((wi i64 0) (ok_w i64 1))
                 (while (< wi nw_sh)
-                  (let* ((wsh i64 (+ wshs (shl wi 7)))
+                  (let*
+                    ((wsh i64 (+ wshs (shl wi 7)))
                          (wep i64 (call "rt_acr_sys_epoll_create1" 524288))
                          (wev i64 (if (>= wep 0) (call "rt_acr_sys_eventfd2" 0 526336) -1)))
                     (if (or (< wep 0) (< wev 0))
-                      (progn
-                        (if (>= wep 0) (sys-void close wep))
-                        (set! ok_w 0)
-                        (break)))
+                      (progn (if (>= wep 0) (sys-void close wep)) (set! ok_w 0) (break)))
                     (call-void "rt_acr_reactor_pack_ev" ev_i 1 0)
                     (if (< (call "rt_acr_sys_epoll_ctl" wep 1 wev ev_i) 0)
-                      (progn
-                        (sys-void close wev)
-                        (sys-void close wep)
-                        (set! ok_w 0)
-                        (break)))
+                      (progn (sys-void close wev) (sys-void close wep) (set! ok_w 0) (break)))
                     (store i64 (i64->ptr wsh) 8 wep) (store i64 (i64->ptr wsh) 16 wev)
                     (store i64 (i64->ptr wsh) 64 (+ wi 1)))
                   (set! wi (+ wi 1)))
@@ -389,8 +380,7 @@ call-void\"rt_spin_unlock\"sb)($x12 wake(call-void\"rt_acr_reactor_wake_list\"wa
                         (sys-void close (load i64 (i64->ptr wsh) 16))
                         (sys-void close (load i64 (i64->ptr wsh) 8)))
                       (set! ci (+ ci 1)))
-                    (sys-void munmap wshs wbytes)))))))))
-    ))
+                    (sys-void munmap wshs wbytes)))))))))))
 
 ;; Emit the ensure steps that create each fallback shard's epoll and eventfd, then spawn its reactor thread.
 (def- xa-acr-reactor-ensure-thread-forms ()
@@ -398,17 +388,15 @@ call-void\"rt_spin_unlock\"sb)($x12 wake(call-void\"rt_acr_reactor_wake_list\"wa
     (while (< si nshards)
       (impl
         (apple
-          (let* ((sb i64 (+ shards (shl si 7)))
-                 (epfd i64 (call "rt_acr_sys_epoll_create1" 524288)))
+          (let* ((sb i64 (+ shards (shl si 7))) (epfd i64 (call "rt_acr_sys_epoll_create1" 524288)))
             ;; Apple: the epoll_create1 shim returns a kqueue with its EVFILT_USER wake (no eventfd, +16 = -1).
             (if (< epfd 0)
               (progn (call-void "rt_spin_unlock" lk)
                      (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
-            (store i64 (i64->ptr sb) 8 epfd)
-            (store i64 (i64->ptr sb) 16 -1)))
+            (store i64 (i64->ptr sb) 8 epfd) (store i64 (i64->ptr sb) 16 -1))
+          )
         (portable
-          (let* ((sb i64 (+ shards (shl si 7)))
-                 (epfd i64 (call "rt_acr_sys_epoll_create1" 524288)))
+          (let* ((sb i64 (+ shards (shl si 7))) (epfd i64 (call "rt_acr_sys_epoll_create1" 524288)))
             (if (< epfd 0)
               (progn (call-void "rt_spin_unlock" lk)
                      (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
@@ -421,16 +409,12 @@ call-void\"rt_spin_unlock\"sb)($x12 wake(call-void\"rt_acr_reactor_wake_list\"wa
                 (progn (sys-void close evfd) (sys-void close epfd)
                        (call-void "rt_spin_unlock" lk)
                        (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
-              (store i64 (i64->ptr sb) 8 epfd)
-              (store i64 (i64->ptr sb) 16 evfd)))))
+              (store i64 (i64->ptr sb) 8 epfd) (store i64 (i64->ptr sb) 16 evfd)))))
       (set! si (+ si 1)))
     ;; io_uring is Linux-only; Apple shards always run the kqueue reactor.
-    (impl
-      (apple
-        (progn))
+    (impl (apple (progn))
       ;; Android: app seccomp policy kills io_uring_setup (SIGSYS), so Android shards always run epoll.
-      (android
-        (progn))
+      (android (progn))
       (portable
         (if (and (!= uring_req 0) (== inline_ring 0))
           (call-void "rt_acr_uring_init_shards" shards nshards))))
@@ -463,8 +447,7 @@ call-void\"rt_spin_unlock\"sb)($x12 wake(call-void\"rt_acr_reactor_wake_list\"wa
                      (call-void "rt_spin_unlock" lk)
                      (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))))
         (portable
-          (let ((sb i64 (+ shards (shl si 7)))
-                (stk i64 (sys mmap 0 524288 3 34 -1 0)))
+          (let ((sb i64 (+ shards (shl si 7))) (stk i64 (sys mmap 0 524288 3 34 -1 0)))
             (if (or (<= stk 0) (u> stk -4096))
               (progn (call-void "rt_spin_unlock" lk)
                      (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
