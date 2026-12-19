@@ -179,6 +179,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **Zero-Cost OpenTelemetry ([Guide](docs/ALIEN-OTEL-GUIDE.md) · [Design](docs/ALIEN-OTEL-DESIGN.md) · [Benchmarks](bench/otel/README.md)):**
     - Built-in `!trace` capability with `--otel` / `--no-otel` compile-time erasure (`0` instructions / `0` bytes overhead when disabled) and CFG LIFO scope verification
     - Pure-Alien `lib/otel/` OTLP v1.3.2 SDK supporting HTTP/Unix and OTLP/gRPC over HTTP/2 exporters, pillar adapters, and **214** public (**249** total) Lean 4 proofs (`make verify-otel`)
+    - **Benchmarks ([`bench/otel/results.json`](bench/otel/results.json)):** `#1` vs C++ and Go on disabled hot path (**1.79 ns/op**, `0 B` delta), active spans (**7.27 ns/span**, `0 B` heap), saturated ring (**76.8 ns/span**, **1.17x** C++ / **2.24x** Go), and 100%-traced HTTP (**407.2k req/s**, **1.20x** C++ / **1.97x** Go)
   - **Scientific Computing, Solvers & Networking ([`lib/`](lib/README.md) · [`bench/`](bench/)):**
     - Over 100 numerical, simulation, solver, and protocol packages (FFT/linalg, sparse direct, ODE/PDE/FEM, autodiff, physics, Datalog, CDCL SAT, DNS, ASN.1, HTTP/2, Raft, ropes/CRDTs)
     - Leads **NumPy/OpenBLAS/PocketFFT** on `fft_64k`, `fft_1m`, `fft2_512`, `lu_solve_256`, and `chol_256` ([`bench/linalg_fft/`](bench/linalg_fft/README.md)), **SciPy PocketFFT** on DSP (`1.13x-3.73x`), and C/Rust/Go across Datalog, 3D physics, CDCL SAT, DNS/ASN.1/HTTP, and pure-immutable RGA CRDTs (**1,722** public ACR/protocol Lean 4 proofs)
@@ -343,7 +344,10 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
     - **`0.221-0.521 us`** native mask fill (`V = 151,936`), beating `xgrammar 0.2.9` (**3.5x-9.4x**), `llguidance 1.11.0` (**4.3x-187x**), and `outlines-core` (trails hand-tuned C++20 `0.160-0.211 us`, `Active WIP (optimization in progress)`)
     - **`1.74-1.80 us`** A100 CUDA Graph (`0` measurable decode overhead in 8B fp16)
   - **On-Device Mobile ML (`ml_mobile` AMPK, [`real_model_m4pro_vm_measurements.json`](bench/ml_mobile/real_model_m4pro_vm_measurements.json), non-headline diagnostic on virtualized Apple M4 Pro `VirtualMac2,1`, `device.physical=false`; `models.json` remains `status=proposed` pending bare-metal physical Apple Silicon qualification):** **< 200 KB** stripped full runtime (**196.9 KB** macOS / **197.9 KB** iOS / **194.4 KB** Linux AArch64 / **149.4 KB** Wasm32 SIMD128; **55.98 KB** stripped `w7_lib.wasm`), sweeping `llama.cpp` across all Qwen2.5-0.5B Q8_0 decode threads (`+2.4%` to `+30.7%`), all Llama-3.2-1B Q4_K_M prefill threads + `t=4/8` decode, and Metal across all models, plus portable NEON `whisper.cpp` (`-16.3%` to `-37.0%`) and Apple AMX at `t=8` (`-30.0%`), with live `-ffp-contract=off` vs `fast` ceiling proofs and `62` pinned Lean 4 proofs.
-- **Multi-GPU Training & RL (vs PyTorch + NCCL):**
+- **Single- & Multi-GPU Training & RL (vs PyTorch `torch.compile` + NCCL):**
+  - **`AlienTrain-GPU` Dual-Arch ([Design](docs/ALIEN-TRAIN-GPU-DESIGN.md), `92/92` zero-spill kernels, `63/63` Lean 4 proofs via `make verify-train`):**
+    - **NVIDIA H100 (`sm_90a`, 95.1 GiB, `5/5 #1` vs `PyTorch 2.17 + torch.compile`, [`results_h100.json`](bench/ml/train/results_h100.json)):** **1.006x-1.096x** faster across 1B/3B pre-training (**53,971** / **46,276** / **16,151 tok/s**), 8B LoRA (**11,175 tok/s**, **-13.76 GiB** VRAM), and 8B GRPO (**9,171 tok/s**, **-14.44 GiB** VRAM), with **12.5x-85.8x** faster cold start (`0.58-3.63 s` vs `35.6-76.0 s`)
+    - **NVIDIA A100 (`sm_80`, 80.0 GiB, [`results.json`](bench/ml/train/results.json)):** **1.009x-1.085x** faster across 1B/3B full-ckpt, 8B LoRA (**-14.25 GiB** NVML VRAM), and 8B GRPO (**-14.91 GiB** VRAM), plus `0.997x` parity on 1B no-ckpt (`-7.20 GiB`, **59.3x** faster cold start)
   - **4xB300 Blackwell:** **1.09x-1.81x** faster 8B DP4/CP4 training (`54,210 tok/s` DP4, `122,161 tok/s` CP4 `128K`) with lower peak VRAM than PyTorch (`-0.61` to `-59.3 GiB`)
   - **2xH100 & 8xA100:** **1.04x-1.22x** 2xH100 FSDP2, **1.42x** 8xA100 FSDP8 ([results](bench/ml/results_8gpu_train_oss.json)), **2.40x** `16K-128K` Ring Attention, and **1.65x-1.67x** EP=8 Sparse MoE
   - **4xA100 70B RL & real-corpus training:**
@@ -365,32 +369,17 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - **3.06x** faster MiniGPT training and **2.34x** faster GPT-2 decode on CPU than PyTorch
 - **Direct GPU Backends & Machine-Checked Safety:**
   - Pure `nn`, higher-order `autograd`, `.safetensors`, LoRA/QLoRA, DDP/FSDP/TP, Metal/Vulkan compute, and **1,380** built-in plus **31** pure-Alien Conv/SDPA/RoPE/Pad zero-spill direct PTX kernels with zero `torch.compile` warmup overhead
-  - **Pure-Alien A100 Conv / SDPA / RoPE / Pad & `LT_GEMM_ACC` ([24-cell results](bench/ml/results_a100_pr1_ops.json), matched `K=10` CUDA Graphs vs PyTorch `2.8.0+cu128` `torch.compile max-autotune-no-cudagraphs`):**
-    - **1.252x** geomean speedup vs PyTorch best
-    - **1.694x** geomean speedup vs PyTorch eager CUDA Graphs
-    - **5.043x** peak speedup on `conv2d_patch_bf16`
-    - **16/24** wins under the 3% tie rule (`>= 1.03x`)
-    - **8/24** ties under the 3% tie rule (`0.97x-1.03x`)
-    - **1.007x** on `lt_acc_grad_f32` (tie within the 3% threshold)
-    - **0/24** active WIP cells
-    - **24/24** win-or-tie cells
-    - **20/24** cells raw faster than PyTorch best
-    - **0.988x** on strict IEEE FP32 `sdpa_causal_f32` (`0` `.approx`/`.ftz`/`.tf32`)
-    - **24/24** strict float64 parity
-    - **0** leaked runtime handles (`active_handles == 0`)
-    - **155/155** 5-arch `ptxas -v` builds pass
-    - **0** register spills across all 155 builds
-    - **0** bytes stack frame usage across all 155 builds
-    - **0** `ptxas` warnings across all 155 builds
-    - **3/3** `compute-sanitizer` (`0/0/0`)
-    - **29/29** live GPU 0 edge repros
-  - **660** public Lean 4 GPU/ML/FSM proofs (`0 sorry`, zero skipped proof steps inside Lean: **209** compiler-extracted from `.aln` + **416** hand-written ML models under [`bench/verify/ml/`](bench/verify/ml/) + **35** public / **15** core `AlienFSM` abstract-model proofs under [`bench/verify/fsm/`](bench/verify/fsm/); [Verification](docs/ML-INTERNALS.md#full-stack-verifiability-and-turnkey-proof-certificates))
+  - **Pure-Alien A100 Conv / SDPA / RoPE / Pad & `LT_GEMM_ACC` ([24-cell results](bench/ml/results_a100_pr1_ops.json), vs PyTorch `2.8` `torch.compile max-autotune`):** **1.252x** geomean faster (**1.694x** vs eager, up to **5.043x** on `conv2d_patch_bf16`, `24/24` win-or-tie under 3% threshold, `24/24` float64 parity)
+    - Verified across `155/155` 5-arch `ptxas -v` builds (`0` register spills, `0` stack bytes, `0` warnings), `3/3` `compute-sanitizer` (`0/0/0`), `0` leaked handles, and `29/29` GPU edge repros
+  - **723** public Lean 4 GPU/ML/FSM/Train proofs (`0 sorry`, zero skipped proof steps inside Lean: **209** compiler-extracted from `.aln` + **416** ML models under [`bench/verify/ml/`](bench/verify/ml/) + **63** `AlienTrain-GPU` proofs under [`bench/verify/train/`](bench/verify/train/) + **35** `AlienFSM` proofs under [`bench/verify/fsm/`](bench/verify/fsm/); [Verification](docs/ML-INTERNALS.md#full-stack-verifiability-and-turnkey-proof-certificates))
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-1-light.svg"><img src="docs/assets/bench/ml-a100-1-light.svg" alt="Alien-ML A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-2-light.svg"><img src="docs/assets/bench/ml-a100-2-light.svg" alt="Alien-ML A100-80GB: Prefill S=512 (ms)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-3-light.svg"><img src="docs/assets/bench/ml-a100-3-light.svg" alt="Alien-ML A100-80GB: Batched Decode B=8 (ms/step)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-4-light.svg"><img src="docs/assets/bench/ml-a100-4-light.svg" alt="Alien-ML 4xA100: Multi-GPU TP and FSDP Training (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-train-h100-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-train-h100-light.svg"><img src="docs/assets/bench/ml-train-h100-light.svg" alt="AlienTrain-GPU H100 (sm_90a): 5/5 #1 Throughput vs PyTorch" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-train-a100-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-train-a100-light.svg"><img src="docs/assets/bench/ml-train-a100-light.svg" alt="AlienTrain-GPU A100 (sm_80): Training and RL vs PyTorch" width="390"></picture>
 </p>
 
 **Start here:** **[Alien-ML User Guide](docs/ML-GUIDE.md)** · **[AlienServe](docs/ALIEN-SERVE.md)** · **[AlienEmbed](docs/ALIEN-EMBED.md)** · **[AlienFSM](docs/ALIEN-FSM.md)** · **[Alien-ML RecSys Guide](docs/RECSYS.md)**
