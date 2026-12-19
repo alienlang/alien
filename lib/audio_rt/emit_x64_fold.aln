@@ -439,22 +439,24 @@
              (vreg-p (enc/x-vmov-rm b (ops/ty-vmov-kind ty t) dst (enc/RSP) off))
              (t (enc/x-mov-rm b (if (equal ty (ir/TI32)) 0 1) dst (enc/RSP) off))))))))
 
-  ;; Store register `src` into `LocSlot` `sl`.
+  ;; Store register `src` into `LocSlot` `sl` (fail-closed on read-only remat slab slots `idx < 0`).
   (def store-slot-raw ((b enc/X64Buf) (sl ra/LocSlot) (src i64) (loc-base i64) (stride i64) (wide bool)) -> enc/X64Buf
-    (let ((ty (ra/LocSlot-ty sl))
+    (let ((ty (ra/LocSlot-ty sl)) (idx (ra/LocSlot-idx sl))
           (vreg-p (or (ir/ty-float-p (ra/LocSlot-ty sl)) (ir/ty-vector-p (ra/LocSlot-ty sl)))))
-      (if (ra/LocSlot-is-reg sl)
-        (let ((dst (ra/LocSlot-idx sl)))
-          (cond
-            ((fx= dst src) b)
-            (wide (enc/x-vmov256-rr b dst src))
-            (vreg-p (enc/x-vmov-rr b dst src))
-            (t (enc/x-mov-rr b (if (equal ty (ir/TI32)) 0 1) dst src))))
-        (let ((off (fx+ loc-base (fx* (ra/LocSlot-idx sl) stride))))
-          (cond
-            (wide (enc/x-vmov256-mr b 16 (enc/RSP) off src))
-            (vreg-p (enc/x-vmov-mr b (ops/ty-vmov-kind ty t) (enc/RSP) off src))
-            (t (enc/x-mov-mr b (if (equal ty (ir/TI32)) 0 1) (enc/RSP) off src)))))))
+      (cond
+        ((ra/LocSlot-is-reg sl)
+         (cond
+           ((fx= idx src) b)
+           (wide (enc/x-vmov256-rr b idx src))
+           (vreg-p (enc/x-vmov-rr b idx src))
+           (t (enc/x-mov-rr b (if (equal ty (ir/TI32)) 0 1) idx src))))
+        ((fx< idx 0) (error "emit_x64_fold: cannot store to read-only remat slot"))
+        (t
+         (let ((off (fx+ loc-base (fx* idx stride))))
+           (cond
+             (wide (enc/x-vmov256-mr b 16 (enc/RSP) off src))
+             (vreg-p (enc/x-vmov-mr b (ops/ty-vmov-kind ty t) (enc/RSP) off src))
+             (t (enc/x-mov-mr b (if (equal ty (ir/TI32)) 0 1) (enc/RSP) off src))))))))
 
   ;; Emit 0-ULP ordered `lo128` then `hi128` accumulation of a widened YMM reduction `e` into `_adsp_io_out[pt][r15]`.
   (def emit-sout-accum-ymm ((b enc/X64Buf) (env (map str ra/LocSlot)) (loc-base i64) (stride i64)
@@ -827,7 +829,7 @@
                                (b3 (enc/x-vfp-rr (enc/x-vfp-rr b2 0 87 3 3 3) 2 88 2 2 3))
                                (b4 (if (ra/LocSlot-is-reg sl-rf)
                                      (enc/x-vfp-rr b3 2 92 (ra/LocSlot-idx sl-rf) rx 2)
-                                     (store-slot-raw (enc/x-vfp-rr b3 2 92 0 rx 2) sl-rf 0 loc-base stride ymm-p)))
+                                     (store-slot-raw (enc/x-vfp-rr b3 2 92 0 rx 2) sl-rf 0 loc-base stride nil)))
                                (pf1 (ops/sched-free (ops/sched-free pf lu2 sl-kf) lu3 sl-rf))
                                (lp3 (free-4-at lp2 pf1 idx))
                                (env1 (map-put (map-put env kf sl-kf) rf sl-rf))
@@ -836,13 +838,12 @@
                                (e2 (match s2 ((ir/SLet _ _ e) e) (_ (ir/XVar x))))
                                (e3 (match s3 ((ir/SLet _ _ e) e) (_ (ir/XVar x))))
                                (go1 (ra/gowners-after-slet gowners lp env env1 kf e2))
-                               (nn1 (map-put
+                               (nn0 (ops/nn-update-var
                                       (ops/nn-update-var
-                                        (ops/nn-update-var
-                                          (ops/nn-update-var (ops/nn-update-var nn kt e0) ktf e1)
-                                          kf e2)
-                                        rf e3)
-                                      (cat "__unit_" rf) t)))
+                                        (ops/nn-update-var (ops/nn-update-var nn kt e0) ktf e1)
+                                        kf e2)
+                                      rf e3))
+                               (nn1 (if (ops/reserved-ib-name-p rf) nn0 (map-put nn0 (cat "__unit_" rf) t))))
                           (cons b4 (cons lp3 (cons env1 (cons go1 (cons nn1 (cons pf1 tail)))))))
                         nil)))
                    (_ nil)))
@@ -1252,8 +1253,7 @@
                                                                             (LutTab-mbits (car tabs-out))))
                                                    (let* ((sl-vs (or (map-get env vs-nm) (error "emit_x64_fold: missing vs")))
                                                           (b0 (if (ra/LocSlot-is-reg sl-vs) b
-                                                                (enc/x-vmov256-rm b 16 0 (enc/RSP)
-                                                                                  (fx+ loc-base (fx* (ra/LocSlot-idx sl-vs) stride)))))
+                                                                (load-slot-raw b sl-vs 0 loc-base stride t)))
                                                           (rvs (if (ra/LocSlot-is-reg sl-vs) (ra/LocSlot-idx sl-vs) 0))
                                                           (b1 (enc/x-vcvtdq2ps256-rr (enc/x-vcvttps2dq256-rr b0 2 rvs) 3 2))
                                                           (apf (ra/lp-alloc-caps lp (ir/TF32x4) vcap gcap))
