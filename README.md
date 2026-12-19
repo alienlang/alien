@@ -31,7 +31,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#1-language">1. Language</a></strong> (<a href="docs/language-intro.md">Intro</a> · <a href="docs/language-guide.md">Guide</a> · <a href="docs/WHY-ALIEN-IS-FAST.md">Why It's Fast</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A pure, zero-libc native language for fast, formally verified code across 10 targets.<br>
-      • <strong>61.8 ms</strong> compiles (<strong>1.36x</strong> Go, <strong>13.7x</strong> C, <strong>40.9x</strong> Rust), <strong>1.41x-1.46x</strong> Clang / <strong>1.21x-1.32x</strong> GCC on 11/14 AWFY, <strong>1.43x-2.51x</strong> stdlib vs C/Rust/OpenSSL/Go, <strong>0</strong> static hazards (<strong>5.1x</strong> less Lean LOC).
+      • <strong>65.0 ms</strong> <code>-O1</code> / <strong>196.9 ms</strong> <code>-O2</code> compiles (<strong>16.5x</strong> C <code>-O2</code>, <strong>39.4x</strong> Rust; warm-cache Go <code>53.3 ms</code>, WIP), <strong>1.41x-1.46x</strong> Clang / <strong>1.21x-1.32x</strong> GCC on 11/14 AWFY, <strong>1.43x-2.51x</strong> stdlib vs C/Rust/OpenSSL/Go, <strong>0</strong> static hazards (<strong>5.1x</strong> less Lean LOC).
     </td>
   </tr>
   <tr>
@@ -134,11 +134,11 @@ Alien is a pure, zero-libc native language compiling S-expression ASTs through *
 Green actors, gradual-to-strict types, machine-checked proofs, and 9-language rendering come built in.
 
 - **Fast Compilation & Native Speed:**
-  - **61.8 ms** cold `-O1` compile (**#1**: **1.36x** faster than Go `83.9 ms`, **2.94x** C `-O0`, **13.7x** C `-O2`, **40.9x** Rust `-O`); **189.0 ms** `-O2` (**4.47x** C `-O2`, **13.4x** Rust `-O`)
-  - **Leads all 7 languages on every [Mini-Alien](docs/benchmarks.md#3-runtime-comparison) workload (`5/5 #1`):**
-    - Steady-state runtime: **1.12x-1.61x** C `-O2`, **2.22x-3.53x** Rust `-O`, and **1.08x-2.41x** Go
-    - Managed/dynamic runtimes: **1.81x-9.12x** Node.js, **6.76x-16.9x** Erlang, and **20.4x-63.9x** CPython 3.9
-    - `live-codegen` JIT: **42.9 ms** (**1.17x** Node V8)
+  - **65.0 ms** cold `-O1` compile (**2.98x** faster than C `-O0` `193.7 ms`, **16.5x** C `-O2` `1,071.9 ms`, **39.4x** Rust `-O` `2,562.1 ms`; warm-cache Go `53.3 ms`, `Active WIP`); **196.9 ms** `-O2` (**5.44x** C `-O2`, **13.0x** Rust `-O`)
+  - **Lowest median across all 4 [Mini-Alien](docs/benchmarks.md#3-runtime-comparison) steady-state runtime workloads (`parse-audit` `1.04x` vs Go, below the `1.05x` clear-win threshold; `>= 1.18x` on the other 3):**
+    - Steady-state runtime: **1.15x-1.57x** C `-O2`, **2.06x-3.05x** Rust `-O`, and **1.04x-1.68x** Go
+    - Managed/dynamic runtimes: **1.85x-9.05x** Node.js, **6.87x-16.6x** Erlang, and **21.0x-64.2x** CPython 3.9
+    - `live-codegen` JIT: **44.4 ms** (**1.18x** Node V8)
   - **[Are We Fast Yet](bench/awfy/README.md) (`11/14` promoted + [14/14 fairness harness](bench/awfy/run_fairness.aln) & [`fairness_results.json`](bench/awfy/fairness_results.json)):**
     - Checked-in 8-runtime matrix: **1.46x** C (`clang 23.1 -O3`), **1.53x** C++, **1.86x** Rust, **2.21x** Go, **2.54x** OCaml 5.5, **3.11x** V8, and **3.39x** Bun
     - Fresh Genoa C-compiler matrix: **1.39x-1.41x** `clang 23 -O3` (`9/11`), **1.21x** `gcc 11 -O3` (`7/11`), and **1.29x-1.32x** `gcc 15 -O3` across 10 kernels excluding standalone GCC 15 IPA-CP compile-time folding of `Permute(6)` to `0.039 ms` (`0.77x` including folded `Permute`)
@@ -151,13 +151,13 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **1.4x-1.7x fewer LLM tokens** (**13.0k** vs 18.3k-22.5k) than Go, Rust, and C (within **1.05x** of Python's `12.3k`)
   - **2.0x-2.5x fewer LOC** than Go, Rust, and C
 - **Lock-Free Parallelism & Green Actors (`--acr` · [ACR](docs/ACR.md) · [Concurrency](bench/acr/conc_bench/README.md) · [Protocols](bench/acr/proto_bench/README.md)):**
-  - **479.9k req/s** HTTP/1.1 keep-alive in a shared 16-CPU benchmark (**1.12x** Rust `std`, **2.72x** Go, near-tie `-0.1%` vs C `epoll` `480.4k`)
-  - **0.64 KiB/actor** at 50k concurrent actors (**4.34x** less peak RAM than Go)
-  - **31.55 ms** 50k-actor fan-out (**2.84x** faster than Go)
+  - **519.4k req/s** HTTP/1.1 keep-alive in a shared 16-CPU benchmark (**#1**: **1.17x** C `epoll` `442.8k`, **1.30x** Rust `std` `400.7k`, **2.97x** Go `174.7k`; narrow `+2.7%` median lead on `http_ka_varied`, **9/9 #1** `proto_bench`)
+  - **0.64 KiB/actor** at 50k concurrent actors (**4.38x** less peak RAM than Go)
+  - **38.48 ms** 50k-actor fan-out (**2.77x** faster than Go)
 - **Compact Standalone Native Binaries:**
-  - Emits **302.4-315.3 KB** static zero-libc ELF64 executables with no VM or runtime dependencies ([binary footprint](docs/benchmarks.md#72-code--compiled-binary-footprint)).
+  - Emits **301.3-314.2 KB** static zero-libc ELF64 executables with no VM or runtime dependencies ([binary footprint](docs/benchmarks.md#72-code--compiled-binary-footprint)).
   - **18.7x** smaller than Go (`5.65 MB`)
-  - **35.7x** smaller than Rust (`10.78 MB`), second only to dynamic C (`65.7 KB`)
+  - **35.8x** smaller than Rust (`10.78 MB`), second only to dynamic C (`68.9 KB`)
 - **Machine-Checked Safety & Self-Hosting:**
   - **0** static verification hazards (vs **146** Rust, **342** Go, **968** C11), cutting Lean 4 proof effort by **5.1x** fewer handwritten lines and **53x** fewer manual hypotheses than C11 ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification))
   - **241-module** compiler (**221** core + **20** ACR) targeting **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
@@ -167,7 +167,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
     - **1.56x** geomean faster than **OpenSSL `3.5.9`** across 27 core PQC/ECC/AEAD/hash and TLS 1.3/QUIC workloads (**22.6x** faster `AES-256-GCM-SIV`) and **2.00x** faster than Go `1.27`
     - **1,446** public Lean 4 proofs (`32` files, `make verify-crypto`), non-moving `SecretSlot` slabs, and constant-time machine-code checks (*not externally audited or FIPS 140-3 validated; [Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)*)
   - **Media & Image Codecs ([Guide](docs/MEDIA-GUIDE.md) · [Live Media Studio](https://alienlang.github.io/alien/media/)):**
-    - Pure PNG, WebP (VP8/VP8L/ANIM, `I4x4` VP8 beating `libwebp -m 4` on equal-PSNR BD-rate), 48 MP Baseline/Progressive JPEG, GIF, BMP, EXIF auto-orient, AVX2/NEON/Wasm32 SIMD128 NV12/NV21/gray/downscale camera stages, and 3D LUT grading in a **193.1 KiB** gzipped zero-import Wasm32 decoder (**82** public / **169** total Lean 4 proofs)
+    - Pure PNG, WebP (VP8/VP8L/ANIM, `I4x4` VP8 beating `libwebp -m 4` on equal-PSNR BD-rate), 48 MP Baseline/Progressive JPEG, GIF, BMP, EXIF auto-orient, AVX2/NEON/Wasm32 SIMD128 NV12/NV21/gray/downscale camera stages, and 3D LUT grading in a **192.8 KiB** gzipped zero-import Wasm32 decoder (**128** public / **234** total Lean 4 proofs)
     - **Image codecs (`23/23 #1`):** **1.42x** geomean vs fastest C/asm library (**1.88x** **`libpng 1.6`**, **1.45x** **`libwebp 1.6`**, **1.23x** **`libjpeg-turbo 3.1`** AVX2, **1.43x** **`Wuffs`**)
     - **1080p camera stages (`5/5 #1` vs `libyuv`):** **1.24x** geomean (`nv21-rgba` `0.38 ms` reused / `0.37 ms` fresh, `bilinear-720p` `0.41 ms`, `box-480x270` `0.20 ms`, `rgba-gray` `0.17 ms`)
   - **Real-Time Audio DSP ([Guide](docs/AUDIO-DSP.md) · [Live DSP Studio](https://alienlang.github.io/alien/audio/)):**
@@ -176,9 +176,9 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **Codecs, Unicode, Search & Analytics ([`bench/xlang/`](bench/xlang/README.md) · [`bench/search/`](bench/search/README.md) · [`bench/parquet/`](bench/parquet/README.md)):**
     - Beats C `-O3` and Go on JSON, Regex, CSV, DEFLATE, YAML/TOML/XML, Protobuf/CBOR, and Bzip2/XZ, plus **2.35x** geomean faster than C **`libicu`** on Unicode 16.0
     - Beats **`PyArrow`** (`1.50x-2.23x` 8-core Parquet), **`SQLite3 FTS5`** (`151x` BM25 query), **`libarchive`** (`1.89x` TAR, `3.62x` ZIP), and C/Rust on HNSW vector search (**1.55x-2.35x**)
-  - **Zero-Cost OpenTelemetry ([Design & Architecture](docs/ALIEN-OTEL-DESIGN.md)):**
+  - **Zero-Cost OpenTelemetry ([Guide](docs/ALIEN-OTEL-GUIDE.md) · [Design](docs/ALIEN-OTEL-DESIGN.md) · [Benchmarks](bench/otel/README.md)):**
     - Built-in `!trace` capability with `--otel` / `--no-otel` compile-time erasure (`0` instructions / `0` bytes overhead when disabled) and CFG LIFO scope verification
-    - Pure-Alien `lib/otel/` OTLP v1.3.2 SDK supporting HTTP/Unix and OTLP/gRPC over HTTP/2 exporters, pillar adapters, and machine-checked Lean 4 proofs
+    - Pure-Alien `lib/otel/` OTLP v1.3.2 SDK supporting HTTP/Unix and OTLP/gRPC over HTTP/2 exporters, pillar adapters, and **214** public (**249** total) Lean 4 proofs (`make verify-otel`)
   - **Scientific Computing, Solvers & Networking ([`lib/`](lib/README.md) · [`bench/`](bench/)):**
     - Over 100 numerical, simulation, solver, and protocol packages (FFT/linalg, sparse direct, ODE/PDE/FEM, autodiff, physics, Datalog, CDCL SAT, DNS, ASN.1, HTTP/2, Raft, ropes/CRDTs)
     - Leads **NumPy/OpenBLAS/PocketFFT** on `fft_64k`, `fft_1m`, `fft2_512`, `lu_solve_256`, and `chol_256` ([`bench/linalg_fft/`](bench/linalg_fft/README.md)), **SciPy PocketFFT** on DSP (`1.13x-3.73x`), and C/Rust/Go across Datalog, 3D physics, CDCL SAT, DNS/ASN.1/HTTP, and pure-immutable RGA CRDTs (**1,722** public ACR/protocol Lean 4 proofs)
@@ -217,20 +217,20 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 <summary>Full 7-language headline breakdown</summary>
 
 <!-- BENCH:HEADLINE_TABLE:START -->
-- **Cold Compile:** **Alien -O1 / -O2 61.8 / 189.0 ms**
-  - C -O0 / -O2: 182.0 / 844.1 ms · Rust -O0 / -O: 599.5 / 2,526.7 ms · Go (go1.27.3): 83.9 ms · Erlang (BEAM OTP 26): 949.5 ms
-- **Runtime: parse-audit (4.60M nodes):** **Alien -O1 / -O2 577.5 / 314.4 ms**
-  - C: 818.1 / 353.4 ms · Rust: 3,072.8 / 750.6 ms · Go: 338.8 ms · Node.js (v24): 569.8 ms · Erlang: 2,125.3 ms · Python (CPython 3.9): 6,427.5 ms
-- **Runtime: eval-symbolic (50k TCO + HAMT):** **Alien -O1 / -O2 11.9 / 11.2 ms**
-  - C: 30.9 / 17.5 ms · Rust: 85.8 / 24.8 ms · Go: 27.0 ms · Node.js: 102.1 ms · Erlang: 188.6 ms · Python: 714.7 ms
-- **Runtime: parallel-batch (72 files, 6.13M nodes):** **Alien -O1 / -O2 57.5 / 46.4 ms**
-  - C: 226.1 / 74.6 ms · Rust: 598.6 / 163.6 ms · Go: 91.5 ms · Node.js: 260.5 ms · Erlang: 493.6 ms · Python: 1,445.0 ms
-- **Runtime: live-codegen (20 fns x 50k)<sup>1</sup>:** **Alien 42.9 ms** *(1-shot 62.8 ms)*
-  - C: 784.1 / 784.3 ms · Rust: 3,534.8 / 3,440.5 ms · Go: 7,453.8 ms · Node.js: 50.2 ms · Erlang: 322.2 ms · Python: 163.6 ms
+- **Cold Compile:** **Alien -O1 / -O2 65.0 / 196.9 ms**
+  - C -O0 / -O2: 193.7 / 1,071.9 ms · Rust -O0 / -O: 584.7 / 2,562.1 ms · Go (go1.27.3): 53.3 ms · Erlang (BEAM OTP 26): 940.6 ms
+- **Runtime: parse-audit (4.68M nodes):** **Alien -O1 / -O2 576.8 / 314.3 ms**
+  - C: 821.7 / 360.8 ms · Rust: 3,115.2 / 773.8 ms · Go: 327.6 ms · Node.js (v24): 583.0 ms · Erlang: 2,158.8 ms · Python (CPython 3.9): 6,587.2 ms
+- **Runtime: eval-symbolic (50k TCO + HAMT):** **Alien -O1 / -O2 11.7 / 11.2 ms**
+  - C: 38.6 / 17.6 ms · Rust: 86.7 / 23.1 ms · Go: 18.8 ms · Node.js: 101.5 ms · Erlang: 185.8 ms · Python: 720.4 ms
+- **Runtime: parallel-batch (72 files, 6.13M nodes):** **Alien -O1 / -O2 63.2 / 51.9 ms**
+  - C: 219.6 / 77.0 ms · Rust: 588.4 / 158.6 ms · Go: 81.5 ms · Node.js: 257.4 ms · Erlang: 488.5 ms · Python: 1,423.4 ms
+- **Runtime: live-codegen (20 fns x 50k)<sup>1</sup>:** **Alien 44.4 ms** *(1-shot 234.9 ms)*
+  - C: 848.6 / 852.7 ms · Rust: 2,904.9 / 2,955.8 ms · Go: 6,671.3 ms · Node.js: 52.4 ms · Erlang: 333.2 ms · Python: 164.2 ms
 - **Lean 4 Verify (7 thms / hyps / hazards):** **Alien 103 LOC / 1 / 0**
   - C: 524 LOC / 53 / 968 · Rust: manual / 146 · Go: no verifier / 342 · Node.js: no verifier / 526 · Erlang: no verifier / 2 · Python: no verifier / 106
-- **Code Tokens / LOC / Binary:** **Alien 13.0k tok / 1,254 LOC / 302–315 KB static ELF64** *(compact native vs Go/Rust; 2nd only to C+libc)*
-  - C: 22.5k tok / 2,558 LOC / 66 KB (dynamic libc) · Rust: 22.1k tok / 2,327 LOC / 10.78 MB · Go: 18.3k tok / 2,969 LOC / 5.65 MB · Node.js: 17.5k tok / 1,754 LOC · Erlang: 15.5k tok / 1,498 LOC / 38 KB (.beam + BEAM VM) · Python: 12.3k tok / 1,356 LOC
+- **Code Tokens / LOC / Binary:** **Alien 13.0k tok / 1,254 LOC / 301–314 KB static ELF64** *(compact native vs Go/Rust; 2nd only to C+libc)*
+  - C: 22.5k tok / 2,558 LOC / 69 KB (dynamic libc) · Rust: 22.1k tok / 2,327 LOC / 10.78 MB · Go: 18.3k tok / 2,969 LOC / 5.65 MB · Node.js: 17.5k tok / 1,754 LOC · Erlang: 15.5k tok / 1,498 LOC / 38 KB (.beam + BEAM VM) · Python: 12.3k tok / 1,356 LOC
 <!-- BENCH:HEADLINE_TABLE:END -->
 
 <sup>1</sup> *`live-codegen` measures dynamic-codegen latency rather than AOT compiler throughput: Alien uses its W^X JIT, Erlang `compile:forms`, Node `new Function`, Python `exec`, and C/Rust/Go fork external compilers.*
@@ -1261,6 +1261,7 @@ make check        # Full gate: test + examples + formal proof verification
 - **[Agent Skills Playbook (`skills/alien/SKILL.md`)](skills/alien/SKILL.md):** Ready-to-load open-standard playbook for external AI coding agents covering `.aln` idioms, low-GC FBIP, Big-O discipline, formal verification, and benchmarking.
 - **[CLI & Tooling](docs/cli-and-tooling.md):** CLI flags, warm daemon, `.xao` linker, 9-language `alien-render`, `alien-fmt`, LSP, and flamegraph.
 - **[Concurrency & ACR](docs/concurrency-guide.md):** Pure fork-join (`par-let`, `pmap`, `pfold`), actors, and `--acr` green actors ([ACR Reference](docs/ACR.md)).
+- **[OpenTelemetry (`--otel` & `lib/otel/`)](docs/ALIEN-OTEL-GUIDE.md):** Zero-cost compile-time tracing (`!trace`), pure W3C context/baggage, OTLP/HTTP & OTLP/gRPC exporters, and 214 public Lean 4 proofs ([Design](docs/ALIEN-OTEL-DESIGN.md)).
 
 **Stack Pillars**
 - **[Alien-ML](docs/ML-GUIDE.md)**, **[AlienServe](docs/ALIEN-SERVE.md)**, **[AlienEmbed](docs/ALIEN-EMBED.md)**, **[AlienFSM](docs/ALIEN-FSM.md)** & **[RecSys](docs/RECSYS.md):** Autodiff, direct PTX 7.x GPU kernels, distributed training, zero-KV embeddings, constrained decoding, and LLM serving.
@@ -1297,8 +1298,8 @@ make check        # Full gate: test + examples + formal proof verification
   - Plus AlienBrowser ([`examples/alien_browser/`](examples/alien_browser/README.md)) and [`AlienPic`](examples/alienpic/README.md) (`examples/alienpic/`).
 - [`docs/`](docs/): Stack guides, references, architecture specs, benchmark SVG/GIF assets ([`docs/assets/`](docs/assets/)), and curated rendered example views ([`docs/rendered/`](docs/rendered/README.md)).
 - [`bench/`](bench/): 7-language Mini-Alien (`make bench`), 6-language ACR concurrency ([`bench/acr/`](bench/acr/)), and proof suites ([`bench/verify/`](bench/verify/)).
-  - Stack suites: [`bench/db/`](bench/db/), [`bench/db_mobile/`](bench/db_mobile/), `bench/web/`, `bench/touch/`, [`bench/media/`](bench/media/README.md), [`bench/ml/`](bench/ml/), [`bench/ml_mobile/`](bench/ml_mobile/), [`bench/dw/`](bench/dw/), `bench/alien_os/`, [`bench/browser/`](bench/browser/README.md), [`bench/audio_rt/`](bench/audio_rt/README.md), [`bench/games/`](bench/games/).
+  - Stack suites: [`bench/db/`](bench/db/), [`bench/db_mobile/`](bench/db_mobile/), `bench/web/`, `bench/touch/`, [`bench/media/`](bench/media/README.md), [`bench/ml/`](bench/ml/), [`bench/ml_mobile/`](bench/ml_mobile/), [`bench/dw/`](bench/dw/), `bench/alien_os/`, [`bench/browser/`](bench/browser/README.md), [`bench/audio_rt/`](bench/audio_rt/README.md), [`bench/games/`](bench/games/), [`bench/otel/`](bench/otel/README.md).
 - [`tests/`](tests/): 24-phase compiler/runtime suite ([`tests/regress/`](tests/regress/)) and per-pillar test, fuzz, and chaos suites.
-  - Subsystem suites including `tests/{acr,audio_rt,browser,compiler,crypto,db,db_mobile,dw,game,media,ml,ml_mobile,multi_target,mvc,touch,web}/`.
+  - Subsystem suites including `tests/{acr,audio_rt,browser,compiler,crypto,db,db_mobile,dw,game,media,ml,ml_mobile,multi_target,mvc,otel,touch,web}/`.
 - [`skills/`](skills/): Standard Agent Skills playbook ([`skills/alien/SKILL.md`](skills/alien/SKILL.md)) for external coding agents authoring `.aln` code.
 - [`AGENTS.md`](AGENTS.md): Compiler invariants, coding best practices, file/function size caps, documentation routing, and review policy.
