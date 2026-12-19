@@ -1,0 +1,86 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Verify >= 4 KiB f64-vec-make alignment padding across bump and rt_alloc slow paths (and GC64K/max-heap parity),
+;; plus deep HAMT depth >= 2 iterative FBIP (fixnum/symbol/bool/nil keys) and old-gen Map wrapper re-homing.
+
+;; Hide dynamic inputs so runtime slow/fast paths execute directly.
+(def- dyn (x) x)
+
+;; Verify every lane in `v[i..n)` equals `want` exactly.
+(def- f64-vec-all-eq ((v f64-vec) (i i64) (n i64) (want f64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((f64= (f64-vec-ref v i) want) (f64-vec-all-eq v (fx+ i 1) n want))
+    (t nil)))
+
+;; Allocate >= 4 KiB f64-vecs across all mod-64 heap offsets and verify zero, f64, fixnum, BigInt, and large fills independently.
+(def- f64-align-loop ((junk i64) (ok bool) (s0 f64) (s1 f64) (sfx f64) (s3 f64)) -> (list any)
+  (if (fx> junk 56)
+    (list ok s0 s1 sfx s3)
+    (let* ((_p0 (u8-vec-make junk 1))
+           (v0 (f64-vec-make 512 0.0))
+           (_p1 (u8-vec-make (fx+ junk 3) 2))
+           (v1 (f64-vec-make 513 1.5))
+           (_p2 (u8-vec-make (fx+ junk 5) 3))
+           (vfx (f64-vec-make 512 (dyn 3)))
+           (_p3 (u8-vec-make (fx+ junk 1) 4))
+           (v2 (f64-vec-make 1024 (dyn 1180591620717411303424)))
+           (v2b (f64-vec-make 1024 (dyn 100000000000000000000)))
+           (v3 (f64-vec-make 4096 0.25))
+           (z0 (f64-vec-sum v0))
+           (z1 (f64-vec-sum v1))
+           (zfx (f64-vec-sum vfx))
+           (z2 (f64-vec-sum v2))
+           (z3 (f64-vec-sum v3))
+           (b0 (f64-vec-ref v2 0))
+           (step-ok (and (f64= z0 0.0) (f64= (f64-vec-ref v0 0) 0.0) (f64= (f64-vec-ref v0 511) 0.0)
+                         (f64= z1 769.5) (f64= (f64-vec-ref v1 0) 1.5) (f64= (f64-vec-ref v1 512) 1.5)
+                         (f64= zfx 1536.0) (f64= (f64-vec-ref vfx 0) 3.0) (f64= (f64-vec-ref vfx 511) 3.0)
+                         (f64= b0 1180591620717411303424.0) (f64= (f64-vec-ref v2 1023) b0)
+                         (f64= z2 (f64* 1024.0 b0))
+                         (fx= (f64-vec-len v2b) 1024)
+                         (f64-vec-all-eq v2b 0 1024 100000000000000000000.0)
+                         (f64= z3 1024.0) (f64= (f64-vec-ref v3 0) 0.25) (f64= (f64-vec-ref v3 4095) 0.25))))
+      (f64-align-loop (fx+ junk 7) (and ok step-ok) (f64+ s0 z0) (f64+ s1 z1) (f64+ sfx zfx) (f64+ s3 z3)))))
+
+;; Build a deep HAMT (> 2500 integer keys -> depth >= 3) via unique FBIP updates.
+(def- build-deep-fx ((m !map) (i i64) (n i64)) -> !map
+  (if (fx>= i n) m (build-deep-fx (map-put m (fx* i 17) (fx+ i 1)) (fx+ i 1) n)))
+
+;; Update existing keys at depth >= 2 in place via FBIP.
+(def- update-deep-fx ((m !map) (i i64) (n i64)) -> !map
+  (if (fx>= i n) m (update-deep-fx (map-put m (fx* i 17) (fx+ i 1000)) (fx+ i 1) n)))
+
+;; Sum values across keys `0..n-1` scaled by 17.
+(def- sum-deep-fx ((m &map) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-deep-fx m (fx+ i 1) n (fx+ acc (map-get-or m (fx* i 17) 0)))))
+
+;; Force nursery promotion to move a map wrapper into old space before FBIP re-homing.
+(def- churn-gc ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let ((b (u8-vec-make 4096 (fxand n 255))))
+      (churn-gc (fx- n 1) (fx+ acc (u8-vec-ref b 0))))))
+
+;; Verify old-gen Map wrapper re-homing preserves COW snapshots and supports nil/bool/symbol keys.
+(def- test-hamt-rehome () -> (list any)
+  (let* (((m0 !map) (build-deep-fx (map) 0 1200))
+         (snap (map-put m0 'keep 777))
+         (_gc (churn-gc 60 0))
+         ((m1 !map) (build-deep-fx (map-put (map-put (map-put (map) nil 10) t 20) 'sym 30) 0 2600))
+         (_gc2 (churn-gc 60 0))
+         ((m2 !map) (update-deep-fx m1 0 2600)))
+    (list
+      (map-len snap)
+      (map-get-or snap 'keep 0)
+      (map-get-or snap 0 0)
+      (map-len m2)
+      (map-get-or m2 nil 0)
+      (map-get-or m2 t 0)
+      (map-get-or m2 'sym 0)
+      (sum-deep-fx m2 0 2600 0))))
+
+;; Run `>= 4 KiB` `f64-vec` alignment and deep HAMT FBIP/re-homing regression checks.
+(def main ()
+  (list
+    (f64-align-loop 1 t 0.0 0.0 0.0 0.0)
+    (test-hamt-rehome)))
