@@ -47,8 +47,23 @@
 ;;; ============================================================================
 
 ;; Flatten a list of Alien-S v2 form groups preserving declaration order.
-(def- xa-acr-rt-concat (groups)
+(def xa-acr-rt-concat (groups)
   (reverse (xa-air-rt-w2p-concat-rev groups nil)))
+
+;; Prepend `n` zero `(quad-data 0)` items onto `acc` in tail-recursive order.
+(def xa-acr-emit-qzeros (n acc)
+  (if (fx<= n 0) acc (xa-acr-emit-qzeros (fx- n 1) (xa-asm acc (quad-data 0)))))
+
+;; Emit compact static `.data` quad specs `(label val ...)` / `(label zero n)` onto `acc` in reverse.
+(def xa-acr-emit-qspecs (specs acc)
+  (if (null specs)
+    acc
+    (let ((s (car specs)))
+      (xa-acr-emit-qspecs (cdr specs)
+        (cond
+          ((stringp s) (xa-asm acc (label s) (quad-data 0)))
+          ((pairp s) (xa-asm acc (label (car s)) (quad-data (cdr s))))
+          (t (xa-acr-emit-qzeros s acc)))))))
 
 ;;; ============================================================================
 ;;; 2. Static .data Globals, Locks, Config Vars & Builtin Closures
@@ -56,177 +71,47 @@
 
 ;; Emit scheduler configuration, allocator state, and the pooled TC globals.
 (def- xa-acr-rt-data-config-ir (acc)
-  (xa-asm acc
-    (align8) (label "acr_inited") (quad-data 0) (label "acr_sched_lock") (quad-data 0) (label "acr_nworkers")
-    (quad-data 0) (label "acr_allowed_cpus") (quad-data 0) (label "acr_slice_budget") (quad-data 2000)
-    (label "acr_stack_bytes") (quad-data 262144)
-    ;; Largest stack claim of any compiled user function (patched per program by acr-compile) and the resulting
-    ;; green-stack guard margin (computed by rt_acr_ensure_sched).
-    (label "acr_max_frame") (quad-data 0) (label "acr_guard_bytes") (quad-data 36864) (label "acr_max_live")
-    (quad-data 100000) (label "acr_max_mbox") (quad-data 1000000) (label "acr_workers_ptr") (quad-data 0)
-    (label "acr_tbl_lock") (quad-data 0) (label "acr_tbl_ptr") (quad-data 0) (label "acr_desc_lock") (quad-data 0)
-    (label "acr_desc_ptr") (quad-data 0) (label "acr_desc_end") (quad-data 0) (label "acr_desc_free") (quad-data 0)
-    (label "acr_rr_seed") (quad-data 0)
-    ;; The --acr --lib joinable thread table and chunk ledger (rt_acr_lib_*) reuse this line's padding.
-    (label "acr_lib_thr_lock") (quad-data 0) (label "acr_lib_thr_tab") (quad-data 0)
-    (label "acr_lib_thr_n") (quad-data 0) (label "acr_lib_map_tab") (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0)
-    (label "acr_main_lock") (quad-data 0) (label "acr_main_act") (quad-data 0) (label "acr_use_fsgsbase")
-    (quad-data 0)
-    ;; Kernel page size of every ACR page drop and page move (rt_acr_pagesz: 0 unprobed, -1 probed but unknown).
-    (label "acr_tc_pgsz") (quad-data 0) (label "acr_pool_cap") (quad-data 64) (label "acr_steal_enabled")
-    (quad-data 1)
-    ;; Actor-region slab configuration and allocator state. A slab slot has a stack, compact TC state,
-    ;; nursery and remset; its full TC comes from a separate pool.
-    (label "acr_slab_enabled") (quad-data 1) (label "acr_nursery_bytes") (quad-data 16384) (label "acr_nursery_max")
-    (quad-data 0) (label "acr_slab_free") (quad-data 0) (label "acr_slab_lock") (quad-data 0) (label "acr_slab_cur")
-    (quad-data 0) (label "acr_slab_end") (quad-data 0)
-    ;; Compact spawn-argument blocks (256 B each) and their freelist.
-    (label "acr_sarg_lock") (quad-data 0) (label "acr_sarg_free") (quad-data 0) (label "acr_sarg_ptr") (quad-data 0)
-    (label "acr_sarg_end") (quad-data 0)
-    ;; Global stacks of 32-node magazine batches (descriptors under acr_desc_lock, blocks under acr_sarg_lock).
-    (label "acr_desc_batches") (quad-data 0) (label "acr_sarg_batches") (quad-data 0) (label "acr_slab_batches")
-    (quad-data 0)
-    ;; Pooled 128 KiB TCs for slab actors: locked freelist and batch stack, atomic chunk cursor (base | slot),
-    ;; the number of TCs attached to green actors, and the attached-TC count above which recv-parked actors
-    ;; detach their TC into their compact in-slot block (ALIEN_ACR_TC_CACHE).
-    (label "acr_tcp_lock") (quad-data 0) (label "acr_tcp_free") (quad-data 0) (label "acr_tcp_cur") (quad-data 0)
-    (label "acr_tcp_batches") (quad-data 0) (label "acr_tc_cache") (quad-data 1024)
-    ;; Effective attached-TC detach threshold: equals acr_tc_cache normally, tightens to max(64, 2*nw) when acr_live_actors > acr_tc_cache.
-    (label "acr_tc_eff_cap") (quad-data 1024)
-    ;; Nonzero once any green actor has armed its lock-free fan-in lane (act+152 bit 1); zero keeps 1:1 paths overhead-free.
-    (label "acr_glane_any")
-    (quad-data 0)))
+  (xa-acr-emit-qspecs
+    '("acr_inited" "acr_sched_lock" "acr_nworkers" "acr_allowed_cpus" ("acr_slice_budget" . 2000)
+      ("acr_stack_bytes" . 262144) "acr_max_frame" ("acr_guard_bytes" . 36864) ("acr_max_live" . 100000)
+      ("acr_max_mbox" . 1000000) "acr_workers_ptr" "acr_tbl_lock" "acr_tbl_ptr" "acr_desc_lock"
+      "acr_desc_ptr" "acr_desc_end" "acr_desc_free" "acr_rr_seed" "acr_lib_thr_lock" "acr_lib_thr_tab"
+      "acr_lib_thr_n" "acr_lib_map_tab" 3 "acr_main_lock" "acr_main_act" "acr_use_fsgsbase"
+      "acr_tc_pgsz" ("acr_pool_cap" . 64) ("acr_steal_enabled" . 1) ("acr_slab_enabled" . 1)
+      ("acr_nursery_bytes" . 16384) "acr_nursery_max" "acr_slab_free" "acr_slab_lock" "acr_slab_cur"
+      "acr_slab_end" "acr_sarg_lock" "acr_sarg_free" "acr_sarg_ptr" "acr_sarg_end" "acr_desc_batches"
+      "acr_sarg_batches" "acr_slab_batches" "acr_tcp_lock" "acr_tcp_free" "acr_tcp_cur" "acr_tcp_batches"
+      ("acr_tc_cache" . 1024) ("acr_tc_eff_cap" . 1024) "acr_glane_any")
+    (xa-asm acc (align8))))
 
 ;; Emit the remaining shared state and counters in their original cache-line layout.
 (def- xa-acr-rt-data-shared-ir (acc)
-  (xa-asm acc
-    ;; Compact parked-actor blocks (32 classes of (cls + 1) * 64 bytes): per-class freelists and 32-node batch
-    ;; stacks under acr_cblk_lock (worker magazines at sched TC+124128 + cls*16, worker bump chunk at +124640).
-    (label "acr_cblk_lock") (quad-data 0) (label "acr_cblk_ptr") (quad-data 0) (label "acr_cblk_end") (quad-data 0)
-    (label "acr_cblk_free")
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (label "acr_cblk_batches")
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    ;; ACR-dedicated page-size-aware message-slab cache (default 16 MiB: 4,096 x 4 KiB on x86-64,
-    ;; 1,024 x 16 KiB on AArch64; overridable via ALIEN_ACR_MSG_POOL_CAP) to avoid 256-node munmap churn.
-    (label "acr_msg_lock") (quad-data 0) (label "acr_msg_head") (quad-data 0) (label "acr_msg_cnt") (quad-data 0)
-    (label "acr_msg_cap") (quad-data 0)
-    ;; 32-node batches spilled by worker magazines (head +8 links batches), the global activity counter bumped under
-    ;; acr_msg_lock, and the idle-trim hysteresis stamp [activity seen, CLOCK_MONOTONIC ns].
-    (label "acr_msg_batches") (quad-data 0) (label "acr_msg_gact") (quad-data 0) (label "acr_msg_trim_act")
-    (quad-data 0) (label "acr_msg_trim_ns") (quad-data 0)
-    ;; Seeded simulator state is scheduler-worker local after startup.
-    (label "acr_sim_seed") (quad-data 0) (label "acr_sim_rng") (quad-data 0) (label "acr_sim_started") (quad-data 0)
-    (label "acr_sim_tc_oom") (quad-data 0) (label "acr_rmon_lock") (quad-data 0) (label "acr_rmon_head") (quad-data 0)
-    (label "acr_rmon_next_ref") (quad-data 1) (label "acr_next_ref") (quad-data 1) (label "acr_rmon_fl_lock")
-    (quad-data 0) (label "acr_rmon_fl_head") (quad-data 0) (label "acr_rwatch_lock") (quad-data 0)
-    (label "acr_rwatch_head") (quad-data 0) (label "acr_rwatch_cnt") (quad-data 0) (label "acr_rwatch_fl_lock")
-    (quad-data 0) (label "acr_rwatch_fl_head") (quad-data 0) (label "acr_conn_fl_lock") (quad-data 0)
-    (label "acr_conn_fl_head") (quad-data 0)
-    ;; Cached permanent symbols (tag 3) for fast recv-timeout and local-down reconstruction.
-    (label "acr_sym_ok") (quad-data 0) (label "acr_sym_down") (quad-data 0) (label "acr_sym_normal") (quad-data 0)
-    (label "acr_sym_error") (quad-data 0)
-    ;; Page moves left that may split nursery or ring-region VMAs for good (rt_acr_mv_pin_ok).
-    (label "acr_mv_pin_budget") (quad-data 4096)
-    ;; Hot cross-worker atomic counters. Keep each on its own 64-byte cache line away from read-mostly flags.
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (label "acr_tc_attached") (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (label "acr_live_actors") (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (label "acr_w_asleep") (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    ;; Idle-reclaimed slab slot base addresses (4 KiB pages of 510 MADV_DONTNEED'd slot bases under acr_slab_lock).
-    (label "acr_slab_cold_pages") (quad-data 0)
-    ;; Count both spilled batches and singles under acr_slab_lock; idle checks the hint without locking.
-    (label "acr_slab_warm_count") (quad-data 0)
-    ;; Worker-integrated sharded epoll table (initialized by rt_acr_reactor_ensure when sim_seed == 0).
-    (label "acr_reactor_wshards") (quad-data 0)
-    (label "acr_reactor_nwshards") (quad-data 0)
-    ;; Workers in an unbounded idle sleep (not napping on a peer backlog); a producer leaving a shallow stealable
-    ;; runq wakes one of them only when this is nonzero.
-    (label "acr_idle_sleepers") (quad-data 0)
-    ;; Idle workers in the probing role (napping 250 us or 2 ms between peer probes, from their first nap until they
-    ;; run an actor or sleep without bound). A runnext handoff reads both counts together (one cache line) and wakes
-    ;; an unbounded sleeper only while this is zero.
-    (label "acr_idle_nappers") (quad-data 0)
-    ;; The one worker in its post-run spin (0 = none); a newly idle worker swaps itself in, superseding the old one.
-    (label "acr_idle_spinner") (quad-data 0)
-    ;; --acr --lib shutdown stop flag (rt_acr_lib_stop_threads), read only on idle paths.
-    (label "acr_lib_stopping") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    ;; Pooled small closure-capture blocks (4 KiB x86-64 / 16 KiB AArch64) for zero-mmap spawn/reap.
-    (label "acr_cap_lock") (quad-data 0)
-    (label "acr_cap_free") (quad-data 0)
-    (label "acr_cap_cnt") (quad-data 0)
-    ;; Byte-capped power-of-2 ACR old-gen slab pool (6 buckets: 64K, 128K, 256K, 512K, 1M, 2M; default cap 64 MiB).
-    (label "acr_old_pool_lock") (quad-data 0)
-    (label "acr_old_pool_free") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (label "acr_old_pool_cnt") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (label "acr_old_pool_cap") (quad-data 0)
-    (label "acr_old_pool_bytes") (quad-data 0)
-    (label "acr_old_pool_hits") (quad-data 0)
-    (label "acr_old_pool_misses") (quad-data 0)
-    ;; Whether MADV_DONTNEED zeroes pages (rt_acr_old_dn_zero): 0 unprobed, 1 yes, 2 no.
-    (label "acr_old_pool_dnz") (quad-data 0)
-    ;; Per-bucket idle-trim hysteresis of the old-gen pool (rt_acr_old_bkt_idle): allocations requested per bucket
-    ;; (rt_acr_old_alloc), the count each bucket's last trim check saw, and the CLOCK_MONOTONIC ns it last moved.
-    (label "acr_old_bkt_act") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (label "acr_old_bkt_seen") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (label "acr_old_bkt_ns") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    ;; Bytes of GC-grown (external) slab-actor nurseries now mapped (rt_acr_nursery_grow adds them; unspill and actor
-    ;; exit subtract them) and their budget under the automatic policy (rt_acr_ensure_sched: 4 MiB per worker, at
-    ;; least 32 MiB and at most 256 MiB), which also decides whether a recv park keeps a grown nursery warm.
-    (label "acr_nur_grown") (quad-data 0)
-    (label "acr_nur_budget") (quad-data 0)
-    ;; Wake-restore diagnostics (ALIEN_ACR_WAKE_STATS=1): probe state (0 unread, 1 off, 2 on), then the direct_ok,
-    ;; direct_pair, direct_root and fallback_gc counts kept by rt_acr_park_heap_direct, and the delta_img, delta_wake
-    ;; and lane_push counts of template-delta parked images and native main's fan-in lane.
-    (label "acr_wake_stats") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0)
-    ;; Linux vDSO clock_gettime entry point and static 2-arg closure record for ABI-safe indirect calls.
-    (label "acr_vdso_clock_fn") (quad-data 0)
-    (label "acr_vdso_clock_clo") (quad-data 8224) (quad-data 0) (quad-data 2) (quad-data 0)))
+  (xa-asm
+    (xa-acr-emit-qspecs
+      '("acr_cblk_lock" "acr_cblk_ptr" "acr_cblk_end" "acr_cblk_free" 31 "acr_cblk_batches" 31
+        "acr_msg_lock" "acr_msg_head" "acr_msg_cnt" "acr_msg_cap" "acr_msg_batches" "acr_msg_gact"
+        "acr_msg_trim_act" "acr_msg_trim_ns" "acr_sim_seed" "acr_sim_rng" "acr_sim_started" "acr_sim_tc_oom"
+        "acr_rmon_lock" "acr_rmon_head" ("acr_rmon_next_ref" . 1) ("acr_next_ref" . 1) "acr_rmon_fl_lock"
+        "acr_rmon_fl_head" "acr_rwatch_lock" "acr_rwatch_head" "acr_rwatch_cnt" "acr_rwatch_fl_lock"
+        "acr_rwatch_fl_head" "acr_conn_fl_lock" "acr_conn_fl_head" "acr_sym_ok" "acr_sym_down"
+        "acr_sym_normal" "acr_sym_error" ("acr_mv_pin_budget" . 4096) 7 "acr_tc_attached" 7
+        "acr_live_actors" 7 "acr_w_asleep" 7 "acr_slab_cold_pages" "acr_slab_warm_count"
+        "acr_reactor_wshards" "acr_reactor_nwshards" "acr_idle_sleepers" "acr_idle_nappers"
+        "acr_idle_spinner" "acr_lib_stopping" 5 "acr_cap_lock" "acr_cap_free" "acr_cap_cnt"
+        "acr_old_pool_lock" "acr_old_pool_free" 5 "acr_old_pool_cnt" 5 "acr_old_pool_cap"
+        "acr_old_pool_bytes" "acr_old_pool_hits" "acr_old_pool_misses" "acr_old_pool_dnz"
+        "acr_old_bkt_act" 5 "acr_old_bkt_seen" 5 "acr_old_bkt_ns" 5 "acr_nur_grown" "acr_nur_budget"
+        "acr_wake_stats" 7 "acr_vdso_clock_fn" ("acr_vdso_clock_clo" . 8224))
+      acc)
+    (quad-data 0) (quad-data 2) (quad-data 0)))
 
 ;; Emit the Wave 12D parked-image template arena and class hints and native main's fan-in lane state.
 (def- xa-acr-rt-data-w12d-ir (acc)
-  (xa-asm acc
-    ;; Parked-image template arena (rt_acr_stpl_alloc): lock, bump [ptr, end) and the bytes mapped so far.
-    (label "acr_stpl_lock") (quad-data 0)
-    (label "acr_stpl_ptr") (quad-data 0)
-    (label "acr_stpl_end") (quad-data 0)
-    (label "acr_stpl_bytes") (quad-data 0)
-    ;; Parked-block class hints (rt_acr_dimg_hint): 64 words of shape key << 8 | class + 1.
-    (label "acr_dimg_hints")
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    ;; Native main's fan-in lane (rt_acr_mlane_push): the Treiber head and the shared node free stack each get a cache
-    ;; line of their own; the overflow chain and main's private batch are touched only under main's lock or by main.
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (label "acr_mlane_head") (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (label "acr_mlane_free") (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (label "acr_mlane_ovf") (quad-data 0)
-    (label "acr_mlane_pfirst") (quad-data 0)
-    (label "acr_mlane_pcur") (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    ;; Native-main adaptive spin tracker on its own cache line away from acr_mlane_ovf.
-    (label "acr_main_spin_ns") (quad-data 0)
-    (label "acr_main_spin_streak") (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)))
+  (xa-acr-emit-qspecs
+    '("acr_stpl_lock" "acr_stpl_ptr" "acr_stpl_end" "acr_stpl_bytes" "acr_dimg_hints" 63
+      8 "acr_mlane_head" 8 "acr_mlane_free" 8 "acr_mlane_ovf" "acr_mlane_pfirst" "acr_mlane_pcur"
+      8 "acr_main_spin_ns" "acr_main_spin_streak" 8)
+    acc))
 
 ;; Emit forward x86-64 .data IR, ending with the apply-list and actor builtin closures.
 (def xa-acr-rt-data-ir ()

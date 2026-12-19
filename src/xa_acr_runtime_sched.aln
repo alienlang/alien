@@ -2277,13 +2277,7 @@
 
 ;; Emit the 4x64-bit cache-line-separated sleeping-worker bitset (256 workers max) into static .data.
 (def xa-acr-rt-data-sleep-ir (acc)
-  (xa-asm acc
-    ;; Four cache-line-separated 64-bit words (workers 0..63, 64..127, 128..191, 192..255).
-    (label "acr_sleep_bits")
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)))
+  (xa-acr-emit-qspecs '("acr_sleep_bits" 31) acc))
 
 ;; Emit the 4x64-bit sleeping-worker bitset update and O(1)/O(4) ctz peer-wake scanner.
 (def- xa-acr-rt-sched-sleep-bits ()
