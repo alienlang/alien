@@ -2240,9 +2240,7 @@
          ;; slot directly (`v[-1]` of a length-4 vector is `v[3]`).
          (ck (if (null ck0) (xa-air-h2l-vs-negk dst st0) ck0))
          (nn (xa-air-h2l-idx-nonneg-p (nth 1 args) ck valtbl))
-         (cvi-inb (and (not (null cvi))
-                       (or (and (not (null ck)) (fx< ck (car cvi)))
-                           (and (xa-air-h2l-str-byte-idx-p (nth 1 args) valtbl) (fx>= (car cvi) 256)))))
+         (cvi-inb (and (not (null cvi)) (xa-air-h2l-cvi-inb-p (nth 1 args) ck (car cvi) valtbl blocks)))
          (cvi-fix (and (not (null cvi)) (cdr cvi))))
     (xa-air-h2l-emit-vec-ref (nth 0 args) (nth 1 args) is-i64 kfix1 nn kvn kv ck cvi-inb cvi-fix dst st0)))
 
@@ -2391,9 +2389,7 @@
       (kv
        (let* ((cvi (xa-air-h2l-const-vec-info a0 valtbl blocks st0))
               (kvn1 (or kvn (not (null cvi))))
-              (cvi-inb (and (not (null cvi))
-                            (or (and (not (null ck)) (fx< ck (car cvi)))
-                                (and (xa-air-h2l-str-byte-idx-p a1 valtbl) (fx>= (car cvi) 256)))))
+              (cvi-inb (and (not (null cvi)) (xa-air-h2l-cvi-inb-p a1 ck (car cvi) valtbl blocks)))
               (cvi-fix (and (not (null cvi)) (cdr cvi))))
          (xa-air-h2l-emit-vec-ref a0 a1 nil kf2 (xa-air-h2l-idx-nonneg-p a1 ck valtbl) kvn1 t ck cvi-inb cvi-fix dst st0)))
       ((and (not (xa-air-h2l-st-sz-p st0)) (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'var) (not (null dst))
