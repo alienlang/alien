@@ -199,7 +199,8 @@
 ;; -g checks
 ;; ---------------------------------------------------------------------------
 
-;; Strip a leading binutils readelf form tag like `(string) ` (binutils 2.42) or `(indirect string, offset: ...): `.
+;; Strip leading binutils readelf form/offset tags like `(string) `, `(indirect string, offset: ...): `,
+;; or binutils 2.42+ chained `(strp) (offset: 0x34): `.
 (def- strip-dw-form-tag ((s str)) -> str
   (if (not (s/starts-with s "("))
     s
@@ -208,8 +209,8 @@
         s
         (let ((after (sub s (fx+ rp 1) (len s))))
           (cond
-            ((s/starts-with after ": ") (s/trim (sub after 2 (len after))))
-            ((s/starts-with after " ") (s/trim (sub after 1 (len after))))
+            ((s/starts-with after ": ") (strip-dw-form-tag (s/trim (sub after 2 (len after)))))
+            ((s/starts-with after " ") (strip-dw-form-tag (s/trim (sub after 1 (len after)))))
             (t s)))))))
 
 ;; True when `ln` is a readelf `DW_AT_name` attribute line whose value equals `want`
@@ -355,7 +356,7 @@
       (let* ((syms (readelf ctx (list "--syms") bin))
              (addr (sym-func-addr (s/split-lines syms) "rt_acr_sys_eventfd2"))
              (line (src-needle-line (reactor-src-path (at ctx 1))
-                     (if (equal tag "a64") "(list 'lbl \"rt_acr_sys_eventfd2\"" "(label \"rt_acr_sys_eventfd2\"")))
+                     (if (equal tag "a64") "(lbl \\\"rt_acr_sys_eventfd2\\\"" "(label \"rt_acr_sys_eventfd2\"")))
              (rows (s/split-lines (readelf ctx (list "--debug-dump=decodedline") bin))))
         (chk tly label
           (and (fx> line 0) (decodedline-row-p rows "xa_acr_reactor.aln" addr line))
