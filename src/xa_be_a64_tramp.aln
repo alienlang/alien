@@ -1410,7 +1410,7 @@
         (if (and (null (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-xcmdbg cmod0))
                  (null exps) (null exts) (null cbs)
                  (null (xa-cmod-xcmprof cmod0)) (null (xa-cmod-trace-fn cmod0)) (fx>= n-f0 2048))
-          (cons 'ok (xa-be-a64-obj-fused-compile-on cmod0 td minos sdk nursery-bytes on-p))
+          (cons 'ok (xa-be-a64-obj-fused-compile-on (if on-p (xa-on-cmod-enable cmod0) cmod0) td minos sdk nursery-bytes on-p))
           (cons 'cmod cmod0))))))
 ;; Fused parallel AArch64 object build (wrapper over `xa-be-a64-obj-try-fused-on`).
 (def xa-be-a64-obj-try-fused (forms td lib-p has-hdr-p pfx minos sdk caps-str shk o2 contracts tc-mode nursery-bytes allow-stash check-p fp-contract) (!io !fs-ro !try !jit)

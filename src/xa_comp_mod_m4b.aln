@@ -1764,16 +1764,19 @@
              (data-kinds (if (null leaf-data) dk0 (xa-air-h2l-build-data-kinds leaf-data dk0)))
              ;; Keep generic inlining out of the fused worker: general cloning increases final
              ;; compiler size. Specialize known closures at -O2 or apply bounded -O1 leaf/rmv opts.
-             (hfuncs1 (cond
-                        (inline-p (xa-air-opt-h-known-clo-local hfuncs0))
-                        ((not (null o1-ctx)) (xa-air-m4b-o1-chunk-opt hfuncs0 o1-ctx data-kinds))
-                        (t hfuncs0)))
+             (on-p (xa-on-cmod-on-p cmodp))
+             (rh1 (cond
+                    (inline-p (xa-on-ret (xa-air-opt-h-known-clo-local hfuncs0) nil on-p))
+                    ((not (null o1-ctx)) (xa-air-m4b-o1-chunk-opt-on hfuncs0 o1-ctx data-kinds on-p))
+                    (t (xa-on-ret hfuncs0 nil on-p))))
+             (hfuncs1 (xa-on-v rh1 on-p))
              (objpfx (xa-cat3 "_c" (str k) "_"))
              (fn-lbl-map (xa-air-reg-lifted-lams-pfx-loop hfuncs1 fn-lbl-map0 objpfx 0))
-             (m0 (xa-cmod-upd cmodp :code nil :cold nil :id base-id :lams nil
-                   :symord nil :strord nil :bigord nil :quos nil
-                   :data (xa-air-emit-lam-clos-loop hfuncs1 fn-lbl-map top-fn fn-lbl-map0 nil)
-                   :dbg (xa-dws-dbg-worker (xa-cmod-xcmdbg cmodp) base-id)))
+             (m0a (xa-cmod-upd cmodp :code nil :cold nil :id base-id :lams nil
+                    :symord nil :strord nil :bigord nil :quos nil
+                    :data (xa-air-emit-lam-clos-loop hfuncs1 fn-lbl-map top-fn fn-lbl-map0 nil)
+                    :dbg (xa-dws-dbg-worker (xa-cmod-xcmdbg cmodp) base-id)))
+             (m0 (if on-p (xa-on-cmod-add-ev m0a (xa-on-e rh1 on-p)) m0a))
              (bclo-tbl (cond (init-jit-p (map)) ((not (null hoist-bclo)) hoist-bclo) (t (xa-air-rt-bclo-table))))
              (target (if (null hoist-tgt) (xa-air-ra-target-x64) hoist-tgt))
              (pctx (if (null prof) nil (cons (xa-cmod-xcmfuns m0) top-fn)))
@@ -2583,19 +2586,6 @@
 ;; Backwards-compatible wrapper running both `-O1` leaf prep and `_rmv` co-location.
 (def xa-air-m4b-o1-par-prep (cmod0 fn-sigs defs top-defs top-fn pure-clo nchunks)
   (xa-air-m4b-o1-par-prep-opts cmod0 fn-sigs defs top-defs top-fn pure-clo nchunks t))
-
-;; Run per-chunk `-O1` bounded trap-free tiny leaf inlining and connected-component closed-world `_rmv` unboxing in parallel.
-(def- xa-air-m4b-o1-chunk-opt (hfuncs o1-ctx data-kinds)
-  (let* ((leaves (nth 0 o1-ctx)) (micro (nth 1 o1-ctx)) (rmv-p (nth 3 o1-ctx)) (rmv-allow (nth 4 o1-ctx))
-         (pct (if (and (not rmv-p) (fx> (xa-list-len o1-ctx) 5) (nth 5 o1-ctx)) 4 15))
-         (h1 (if (fx= (map-len leaves) 0) hfuncs
-               (let* ((room (fx/ (fx* pct (fx+ (xa-air-m4b-fns-insts hfuncs 0) 200)) 1000))
-                      (p1 (xa-air-m4b-thin-pass hfuncs leaves (xa-obj-x64-str-set (map-keys leaves) (map)) t room nil nil))
-                      (p2 (if (fx= (map-len micro) 0) p1
-                            (xa-air-m4b-thin-pass (nth 0 p1) micro (xa-obj-x64-str-set (map-keys micro) (map))
-                              nil (nth 1 p1) (nth 2 p1) nil))))
-                 (if (nth 2 p2) (xa-air-m4b-f64-clean-changed hfuncs (nth 0 p2) data-kinds nil) hfuncs)))))
-    (if rmv-p (xa-air-m4b-o1-unbox-rmv-fns-allow h1 data-kinds rmv-allow) h1)))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Raw `rt_clo_*` Worker Scanning & Prescanned Bit-Identical M4b AIR-L Driver
