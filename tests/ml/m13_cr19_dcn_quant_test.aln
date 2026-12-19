@@ -6,6 +6,7 @@
 ;;;   ./build/alien-run --lib-dir lib tests/ml/m13_cr19_dcn_quant_test.aln
 
 (import ml.cuda_dcn_quant :as dcn)
+(import ml.cuda_attn_util :as au)
 (import ml.bin_codec :as bc)
 (import ml.runtime :as rt)
 (import sh :as sh)
@@ -871,12 +872,45 @@
     (print "[OK] cr19_dcn_quant_ptx_guard_emu (6/6 kernels x 16 semantic cases = 96/96: 6x NULL traps + flags=0/xl==x0 controls + alias/align/len/grid/wrap)")
     t))
 
+;; Build list of k distinct PTX parameter names ("p_0".."p_<k-1>") in tail-recursive order.
+(def- mk-pnames ((i i64) (acc (list str))) -> (list str)
+  (if (fx<= i 0) acc (mk-pnames (fx- i 1) (cons (cat "p_" (str (fx- i 1))) acc))))
+
+;; Verify cuda_attn_util guard-nonnull-ptrs and or-ptrs exact PTX order and O(1)-stack tail recursion
+;; at 150,000 elements (deep enough to overflow the default stack on non-tail-recursive code).
+(def- gate-attn-util-ptrs! () -> bool !io
+  (let* ((ps (list "p_a" "p_b" "p_c"))
+         (gn (au/guard-nonnull-ptrs ps "%p0" "%rd27"))
+         (op (au/or-ptrs ps "%rd24" "%rd25" t))
+         (big (mk-pnames 150000 nil))
+         (gn-big (au/guard-nonnull-ptrs big "%p0" "%rd27"))
+         (op-big (au/or-ptrs big "%rd24" "%rd25" t)))
+    (check "guard-nonnull-ptrs exact 3-ptr order"
+           (equal gn (list "  ld.param.u64 %rd27, [p_a];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+                           "  ld.param.u64 %rd27, [p_b];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;"
+                           "  ld.param.u64 %rd27, [p_c];" "  setp.eq.u64 %p0, %rd27, 0;" "  @%p0 trap;")))
+    (check "or-ptrs exact 3-ptr order"
+           (equal op (list "  ld.param.u64 %rd24, [p_a];"
+                           "  ld.param.u64 %rd25, [p_b];" "  or.b64 %rd24, %rd24, %rd25;"
+                           "  ld.param.u64 %rd25, [p_c];" "  or.b64 %rd24, %rd24, %rd25;")))
+    (check "guard-nonnull-ptrs empty" (null (au/guard-nonnull-ptrs nil "%p0" "%rd27")))
+    (check "or-ptrs empty" (null (au/or-ptrs nil "%rd24" "%rd25" t)))
+    (check "guard-nonnull-ptrs 150000 O(1)-stack tail-recursive"
+           (and (fx= (length gn-big) 450000)
+                (equal (car gn-big) "  ld.param.u64 %rd27, [p_0];")))
+    (check "or-ptrs 150000 O(1)-stack tail-recursive O(N)"
+           (and (fx= (length op-big) 299999)
+                (equal (car op-big) "  ld.param.u64 %rd24, [p_0];")))
+    (print "[OK] cr19_attn_util_ptrs (exact 3-ptr order + empty + 150000-element O(1)-stack tail recursion)")
+    t))
+
 ;; Main test entrypoint with sh/with-temp-dir cleanup.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (sh/with-temp-dir "cr19_dcn_quant"
     (lambda ((dir str))
       (gate-caps! dir)
       (gate-contracts!)
+      (gate-attn-util-ptrs!)
       (gate-ptx-guard-emu!)
       (gate-ptx-matrix! dir)
       (if (cuda-enabled-p)

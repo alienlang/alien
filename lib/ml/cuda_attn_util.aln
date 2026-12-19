@@ -258,22 +258,30 @@
   (def guard-align ((pname str) (mask i64) (pt str) (tmp-rd str)) -> (list str)
     (guard-align-ps pname mask pt "%p14" tmp-rd))
 
-  ;; Traps fail-closed if any pointer parameter in pnames is NULL (0).
-  (def guard-nonnull-ptrs ((pnames (list str)) (ps str) (tmp-rd str)) -> (list str)
-    (if (null pnames) nil
-      (cons (_cu/ins (cat "ld.param.u64 " tmp-rd ", [" (car pnames) "]"))
-            (cons (_cu/ins (cat "setp.eq.u64 " ps ", " tmp-rd ", 0"))
-                  (cons (_cu/ins (cat "@" ps " trap"))
-                        (guard-nonnull-ptrs (cdr pnames) ps tmp-rd))))))
+  ;; Tail-recursive helper for guard-nonnull-ptrs.
+  (def- guard-nonnull-ptrs-go ((pnames (list str)) (ps str) (tmp-rd str) (acc (list str))) -> (list str)
+    (if (null pnames) (reverse acc)
+      (guard-nonnull-ptrs-go (cdr pnames) ps tmp-rd
+        (cons (_cu/ins (cat "@" ps " trap"))
+          (cons (_cu/ins (cat "setp.eq.u64 " ps ", " tmp-rd ", 0"))
+            (cons (_cu/ins (cat "ld.param.u64 " tmp-rd ", [" (car pnames) "]")) acc))))))
 
-  ;; Bitwise-ORs pointer parameters pnames into acc-rd using tmp-rd.
+  ;; Traps fail-closed if any pointer parameter in pnames is NULL (0) in O(N) time and O(1) stack.
+  (def guard-nonnull-ptrs ((pnames (list str)) (ps str) (tmp-rd str)) -> (list str)
+    (guard-nonnull-ptrs-go pnames ps tmp-rd nil))
+
+  ;; Tail-recursive helper for or-ptrs.
+  (def- or-ptrs-go ((pnames (list str)) (acc-rd str) (tmp-rd str) (first bool) (acc (list str))) -> (list str)
+    (if (null pnames) (reverse acc)
+      (or-ptrs-go (cdr pnames) acc-rd tmp-rd nil
+        (if first
+          (cons (_cu/ins (cat "ld.param.u64 " acc-rd ", [" (car pnames) "]")) acc)
+          (cons (_cu/ins (cat "or.b64 " acc-rd ", " acc-rd ", " tmp-rd))
+            (cons (_cu/ins (cat "ld.param.u64 " tmp-rd ", [" (car pnames) "]")) acc))))))
+
+  ;; Bitwise-ORs pointer parameters pnames into acc-rd using tmp-rd in O(N) time and O(1) stack.
   (def or-ptrs ((pnames (list str)) (acc-rd str) (tmp-rd str) (first bool)) -> (list str)
-    (if (null pnames) nil
-      (append (if first
-                (list (_cu/ins (cat "ld.param.u64 " acc-rd ", [" (car pnames) "]")))
-                (list (_cu/ins (cat "ld.param.u64 " tmp-rd ", [" (car pnames) "]"))
-                      (_cu/ins (cat "or.b64 " acc-rd ", " acc-rd ", " tmp-rd))))
-              (or-ptrs (cdr pnames) acc-rd tmp-rd nil))))
+    (or-ptrs-go pnames acc-rd tmp-rd first nil))
 
   ;; ---------------------------------------------------------------------------
   ;; TensorCore, Half-Precision & Warp-Reduction PTX Primitives
