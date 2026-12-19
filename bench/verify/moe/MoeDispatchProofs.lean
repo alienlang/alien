@@ -1,0 +1,598 @@
+/- Formal verification of AlienMoE O(B * K + E) zero-atomic deterministic
+   dispatch metadata, chunked ranking, bijective slot mapping, pre-routed
+   out-of-bounds fault safety, and exact token mass conservation
+   (`ext/ml/moe/amoe_dispatch.cuh`).
+
+   Pure Lean 4.36.0 `Init` only (zero external imports, complete kernel-checked proofs).
+
+   What is proved:
+   1. Whole-token chunking (`CT = 512 / K`, `CS = CT * K`):
+      - `whole_token_chunking_bounds` (`1 <= CT`, `K <= CS <= 512` for
+        `1 <= K <= 16`, and `504 <= CS <= 512` for `K in {1, 2, 4, 8}`).
+   2. Valid-only counts, prefix sums, and expert interval partition:
+      - `prefix_monotone_and_total` (`offsets` is monotone, pairwise disjoint
+        expert intervals `[offsets[e], offsets[e] + counts[e])`, total span
+        equals `validCount M E route`, and equals `B * K` when all routes are
+        valid via `counts_conservation`).
+   3. Chunked histogram + prefix rank equals global rank (filtered valid-only):
+      - `chunked_rank_eq_global_rank` (`chunkBase(i/CS, e) + localRank(i) =
+        globalRank(i) < counts[e]` for every valid route `i < M`, `route i < E`).
+   4. Bijective slot mapping and computable inverse:
+      - `slotMap_bijection` (bijection `[0, M) <-> [0, M)` with explicit
+        left/right inverse `invSlotMap` when all routes are valid; and
+        bijection between valid route indices and `[0, validCount)` in general).
+      - `gather_slot_in_bounds` (`slotMap(t*K+k) < B*K` and `slotToToken(s) < B`).
+   5. Pre-routed out-of-bounds fault safety:
+      - `pre_routed_oob_fault_safe` (any `route i >= E` sets `chunkFault = true`,
+        maps invalid routes to sentinel `none` without writing out-of-bounds,
+        and keeps all valid slot writes strictly in `[0, M)`).
+   6. Permute/Combine correspondence and general-weight mass conservation:
+      - `weight_route_correspondence` (permuted activation and weight at
+        `slotMap(t*K+k)` recover `X[t]` and `W[t*K+k]` exactly).
+      - `token_mass_conservation` (general-weight exact identity
+        `combine(t) = (sum_{k < K} w[t, k]) * X[t]` over `Int`).
+-/
+
+namespace AlienMoE.Dispatch
+
+/-! ## 1. Whole-token chunking (`CT = 512 / K`, `CS = CT * K`) -/
+
+/-- Number of whole tokens per dispatch chunk. -/
+def chunkTokens (K : Nat) : Nat := 512 / K
+
+/-- Number of token-expert route slots per dispatch chunk. -/
+def chunkSlots (K : Nat) : Nat := chunkTokens K * K
+
+/-- Whole-token chunking bounds for all legal `1 <= K <= 16`. -/
+theorem whole_token_chunking_bounds (K : Nat) (hLo : 1 ≤ K) (hHi : K ≤ 16) :
+    32 ≤ chunkTokens K ∧
+    K ≤ chunkSlots K ∧
+    chunkSlots K ≤ 512 ∧
+    512 - K < chunkSlots K := by
+  unfold chunkSlots chunkTokens
+  have hdiv : (512 / K) * K + 512 % K = 512 := by
+    rw [Nat.mul_comm]; exact Nat.div_add_mod 512 K
+  have hmod : 512 % K < K := Nat.mod_lt 512 (by omega)
+  have hct : 32 ≤ 512 / K := by
+    have : 32 * K ≤ 512 := by omega
+    exact (Nat.le_div_iff_mul_le (by omega : 0 < K)).mpr this
+  have hcsLo : K ≤ (512 / K) * K := by
+    have : 1 * K ≤ (512 / K) * K := Nat.mul_le_mul_right K (by omega)
+    omega
+  omega
+
+/-- For power-of-two `K in {1, 2, 4, 8}`, `CS` is exact `512` (hence in `[504, 512]`). -/
+theorem whole_token_chunking_pow2 (K : Nat)
+    (hK : K = 1 ∨ K = 2 ∨ K = 4 ∨ K = 8) :
+    504 ≤ chunkSlots K ∧ chunkSlots K ≤ 512 := by
+  rcases hK with rfl | rfl | rfl | rfl <;> decide
+
+/-! ## 2. Counts, prefix offsets, and valid-only conservation -/
+
+/-- Number of positions `j < n` routed to expert `e`. -/
+def countPrefix (route : Nat → Nat) (e : Nat) : Nat → Nat
+  | 0 => 0
+  | n + 1 => countPrefix route e n + (if route n = e then 1 else 0)
+
+/-- Total routes to expert `e` across `[0, M)`. -/
+def counts (M : Nat) (route : Nat → Nat) (e : Nat) : Nat :=
+  countPrefix route e M
+
+/-- Exclusive prefix sum `offsets[e] = sum_{j < e} counts[j]`. -/
+def offsets (M : Nat) (route : Nat → Nat) : Nat → Nat
+  | 0 => 0
+  | e + 1 => offsets M route e + counts M route e
+
+/-- Number of valid routes (`route j < E`) in `[0, n)`. -/
+def validCountPrefix (E : Nat) (route : Nat → Nat) : Nat → Nat
+  | 0 => 0
+  | n + 1 => validCountPrefix E route n + (if route n < E then 1 else 0)
+
+/-- Total valid routes in `[0, M)`. -/
+def validCount (M E : Nat) (route : Nat → Nat) : Nat :=
+  validCountPrefix E route M
+
+theorem countPrefix_mono (route : Nat → Nat) (e : Nat) :
+    ∀ a b, a ≤ b → countPrefix route e a ≤ countPrefix route e b := by
+  intro a b hab
+  induction b with
+  | zero => have ha0 : a = 0 := by omega
+            rw [ha0]; exact Nat.le_refl _
+  | succ b ih =>
+    by_cases h : a = b + 1
+    · subst h; exact Nat.le_refl _
+    · have := ih (by omega)
+      simp only [countPrefix]; split <;> omega
+
+theorem countPrefix_strict_at_hit (route : Nat → Nat) (i n : Nat)
+    (hi : i < n) :
+    countPrefix route (route i) i < countPrefix route (route i) n := by
+  have hstep : countPrefix route (route i) (i + 1) = countPrefix route (route i) i + 1 := by
+    simp [countPrefix]
+  have hmono := countPrefix_mono route (route i) (i + 1) n (by omega)
+  omega
+
+theorem offsets_mono (M : Nat) (route : Nat → Nat) :
+    ∀ e1 e2, e1 ≤ e2 → offsets M route e1 ≤ offsets M route e2 := by
+  intro e1 e2 hle
+  induction e2 with
+  | zero => have he0 : e1 = 0 := by omega
+            rw [he0]; exact Nat.le_refl _
+  | succ e2 ih =>
+    by_cases h : e1 = e2 + 1
+    · subst h; exact Nat.le_refl _
+    · have := ih (by omega)
+      simp only [offsets]; omega
+
+theorem offsets_add_step (route : Nat → Nat) (M : Nat) :
+    ∀ E, offsets (M + 1) route E =
+      offsets M route E + (if route M < E then 1 else 0) := by
+  intro E
+  induction E with
+  | zero => simp [offsets]
+  | succ E ih =>
+    simp only [offsets, counts, countPrefix]
+    rw [ih]
+    by_cases hlt : route M < E
+    · have hlt1 : route M < E + 1 := by omega
+      have hne : route M ≠ E := by omega
+      simp [hlt, hlt1, hne]; omega
+    · by_cases heq : route M = E
+      · simp [heq]; omega
+      · have hlt1 : ¬(route M < E + 1) := by omega
+        simp [hlt, hlt1, heq]
+
+/-- Total span of prefix offsets equals the number of valid routes in `[0, M)`. -/
+theorem offsets_total_eq_validCount (M E : Nat) (route : Nat → Nat) :
+    offsets M route E = validCount M E route := by
+  unfold validCount
+  induction M with
+  | zero =>
+    have hzero : ∀ e, offsets 0 route e = 0 := by
+      intro e; induction e with
+      | zero => rfl
+      | succ e ihe => simp [offsets, counts, countPrefix, ihe]
+    rw [hzero E]; rfl
+  | succ M ih =>
+    rw [offsets_add_step, ih]
+    rfl
+
+theorem validCountPrefix_le (E : Nat) (route : Nat → Nat) (n : Nat) :
+    validCountPrefix E route n ≤ n := by
+  induction n with
+  | zero => exact Nat.le_refl _
+  | succ n ih => simp only [validCountPrefix]; split <;> omega
+
+theorem validCountPrefix_all_valid (E : Nat) (route : Nat → Nat) :
+    ∀ n, (∀ i < n, route i < E) → validCountPrefix E route n = n := by
+  intro n
+  induction n with
+  | zero => intro _; rfl
+  | succ n ih =>
+    intro hvalid
+    simp only [validCountPrefix, hvalid n (by omega), ite_true]
+    rw [ih (fun i hi => hvalid i (by omega))]
+
+/-- Monotonicity, disjointness, and exact total span of expert prefix offsets. -/
+theorem prefix_monotone_and_total (M E : Nat) (route : Nat → Nat) :
+    (∀ e1 e2, e1 ≤ e2 → offsets M route e1 ≤ offsets M route e2) ∧
+    (∀ e1 e2, e1 < e2 → offsets M route e1 + counts M route e1 ≤ offsets M route e2) ∧
+    offsets M route E = validCount M E route ∧
+    offsets M route E ≤ M := by
+  refine ⟨offsets_mono M route, ?_, offsets_total_eq_validCount M E route, ?_⟩
+  · intro e1 e2 hlt
+    have h1 : offsets M route (e1 + 1) = offsets M route e1 + counts M route e1 := rfl
+    have h2 := offsets_mono M route (e1 + 1) e2 (by omega)
+    omega
+  · rw [offsets_total_eq_validCount]
+    exact validCountPrefix_le E route M
+
+/-- Pairwise disjointness of expert slot intervals `[offsets[e], offsets[e] + counts[e])`. -/
+theorem expert_intervals_disjoint (M : Nat) (route : Nat → Nat) (e1 e2 : Nat)
+    (hne : e1 ≠ e2) :
+    offsets M route e1 + counts M route e1 ≤ offsets M route e2 ∨
+    offsets M route e2 + counts M route e2 ≤ offsets M route e1 := by
+  by_cases hlt : e1 < e2
+  · left
+    have h1 : offsets M route (e1 + 1) = offsets M route e1 + counts M route e1 := rfl
+    have h2 := offsets_mono M route (e1 + 1) e2 (by omega)
+    omega
+  · right
+    have h1 : offsets M route (e2 + 1) = offsets M route e2 + counts M route e2 := rfl
+    have h2 := offsets_mono M route (e2 + 1) e1 (by omega)
+    omega
+
+/-- Conservation `sum_{e < E} counts[e] = B * K` over all-valid routes. -/
+theorem counts_conservation (B K E : Nat) (route : Nat → Nat)
+    (hvalid : ∀ i < B * K, route i < E) :
+    offsets (B * K) route E = B * K := by
+  rw [offsets_total_eq_validCount, validCount, validCountPrefix_all_valid E route (B * K) hvalid]
+
+/-! ## 3. Chunked histogram + prefix rank equals global rank -/
+
+/-- Count of hits to expert `e` in half-open interval `[lo, hi)`. -/
+def countRange (route : Nat → Nat) (e lo : Nat) : Nat → Nat
+  | 0 => 0
+  | len + 1 => countRange route e lo len + (if route (lo + len) = e then 1 else 0)
+
+theorem countRange_eq_sub (route : Nat → Nat) (e lo : Nat) :
+    ∀ len, countPrefix route e (lo + len) = countPrefix route e lo + countRange route e lo len := by
+  intro len
+  induction len with
+  | zero => simp [countRange]
+  | succ len ih =>
+    have hstep : lo + (len + 1) = (lo + len) + 1 := by omega
+    rw [hstep, countPrefix, ih, countRange]
+    omega
+
+/-- Stage-1 histogram count for chunk `c` and expert `e` (chunk size `CS`). -/
+def chunkHist (CS : Nat) (route : Nat → Nat) (c e : Nat) : Nat :=
+  countRange route e (c * CS) CS
+
+/-- Stage-2 exclusive prefix across chunks `0..c-1` for expert `e`. -/
+def chunkBase (CS : Nat) (route : Nat → Nat) (e : Nat) : Nat → Nat
+  | 0 => 0
+  | c + 1 => chunkBase CS route e c + chunkHist CS route c e
+
+theorem chunkBase_eq_countPrefix (CS : Nat) (route : Nat → Nat) (e : Nat) :
+    ∀ c, chunkBase CS route e c = countPrefix route e (c * CS) := by
+  intro c
+  induction c with
+  | zero => simp [chunkBase, countPrefix]
+  | succ c ih =>
+    have hmul : (c + 1) * CS = c * CS + CS := by rw [Nat.add_mul, Nat.one_mul]
+    rw [chunkBase, ih, chunkHist, hmul, countRange_eq_sub]
+
+/-- Stage-3 within-chunk rank for position `i` inside chunk `c = i / CS`. -/
+def localRank (CS : Nat) (route : Nat → Nat) (i : Nat) : Nat :=
+  countRange route (route i) ((i / CS) * CS) (i % CS)
+
+/-- Full chunked scatter rank `chunkBase[i/CS][e] + localRank(i)`. -/
+def chunkedRank (CS : Nat) (route : Nat → Nat) (i : Nat) : Nat :=
+  chunkBase CS route (route i) (i / CS) + localRank CS route i
+
+/-- Global rank `countPrefix route (route i) i`. -/
+def globalRank (route : Nat → Nat) (i : Nat) : Nat :=
+  countPrefix route (route i) i
+
+/-- Chunked rank equals global rank for EVERY valid route `i < M` (even when
+    invalid routes `route j >= E` are interspersed and filtered out, because
+    for valid `e = route i < E`, `route j = e` automatically excludes all
+    invalid `route j >= E`). -/
+theorem chunked_rank_eq_global_rank (CS M E : Nat) (hCS : 0 < CS)
+    (route : Nat → Nat) (i : Nat) (hi : i < M) (hvalid : route i < E) :
+    chunkedRank CS route i = globalRank route i ∧
+    chunkedRank CS route i < counts M route (route i) ∧
+    i % CS < CS ∧
+    route i < E := by
+  have heq : chunkedRank CS route i = globalRank route i := by
+    unfold chunkedRank localRank globalRank
+    rw [chunkBase_eq_countPrefix, ← countRange_eq_sub]
+    have hdiv : (i / CS) * CS + i % CS = i := by
+      rw [Nat.mul_comm]; exact Nat.div_add_mod i CS
+    rw [hdiv]
+  refine ⟨heq, ?_, Nat.mod_lt i hCS, hvalid⟩
+  rw [heq]
+  exact countPrefix_strict_at_hit route i M hi
+
+/-! ## 4. Bijective slot mapping and explicit inverse -/
+
+/-- Scatter slot `slotMap[i] = offsets[route i] + globalRank(i)`. -/
+def slotMap (M : Nat) (route : Nat → Nat) (i : Nat) : Nat :=
+  offsets M route (route i) + globalRank route i
+
+/-- Search `[0, n)` for the route index `i` mapped to slot `s`. -/
+def findPreimage (M : Nat) (route : Nat → Nat) (s : Nat) : Nat → Option Nat
+  | 0 => none
+  | n + 1 =>
+    if slotMap M route n = s then some n else findPreimage M route s n
+
+/-- Computable inverse slot map `invSlotMap[s]`. -/
+def invSlotMap (M : Nat) (route : Nat → Nat) (s : Nat) : Nat :=
+  match findPreimage M route s M with
+  | some i => i
+  | none => 0
+
+theorem slotMap_in_bounds (M E : Nat) (route : Nat → Nat) (i : Nat)
+    (hi : i < M) (hvalid : route i < E) :
+    slotMap M route i < offsets M route E := by
+  unfold slotMap globalRank
+  have hr : countPrefix route (route i) i < counts M route (route i) :=
+    countPrefix_strict_at_hit route i M hi
+  have hnext : offsets M route (route i + 1) = offsets M route (route i) + counts M route (route i) := rfl
+  have hmono := offsets_mono M route (route i + 1) E (by omega)
+  omega
+
+theorem slotMap_injective (M : Nat) (route : Nat → Nat) (i1 i2 : Nat)
+    (h1 : i1 < M) (h2 : i2 < M)
+    (heq : slotMap M route i1 = slotMap M route i2) : i1 = i2 := by
+  unfold slotMap globalRank at heq
+  have hr1 : countPrefix route (route i1) i1 < counts M route (route i1) :=
+    countPrefix_strict_at_hit route i1 M h1
+  have hr2 : countPrefix route (route i2) i2 < counts M route (route i2) :=
+    countPrefix_strict_at_hit route i2 M h2
+  have hsame : route i1 = route i2 := by
+    by_cases hne : route i1 = route i2
+    · exact hne
+    · rcases expert_intervals_disjoint M route (route i1) (route i2) hne with h | h <;> omega
+  rw [hsame] at heq
+  have hrEq : countPrefix route (route i2) i1 = countPrefix route (route i2) i2 := by omega
+  by_cases hlt : i1 < i2
+  · have hlt1 : countPrefix route (route i2) i1 < countPrefix route (route i2) i2 := by
+      have := countPrefix_strict_at_hit route i1 i2 hlt
+      rw [hsame] at this; exact this
+    omega
+  · by_cases hgt : i2 < i1
+    · have hgt1 := countPrefix_strict_at_hit route i2 i1 hgt
+      omega
+    · omega
+
+/-- Every expert `e` and rank `r < countPrefix route e n` has a unique preimage `i < n`
+    with `route i = e` and `countPrefix route e i = r`. -/
+theorem exists_index_for_rank (route : Nat → Nat) (e : Nat) :
+    ∀ n r, r < countPrefix route e n →
+      ∃ i < n, route i = e ∧ countPrefix route e i = r := by
+  intro n
+  induction n with
+  | zero => intro r hr; simp [countPrefix] at hr
+  | succ n ih =>
+    intro r hr
+    simp only [countPrefix] at hr
+    by_cases hhit : route n = e
+    · simp only [hhit, ite_true] at hr
+      by_cases hlast : r = countPrefix route e n
+      · exact ⟨n, by omega, hhit, hlast.symm⟩
+      · obtain ⟨i, hi, hri, hci⟩ := ih r (by omega)
+        exact ⟨i, by omega, hri, hci⟩
+    · simp only [hhit, ite_false, Nat.add_zero] at hr
+      obtain ⟨i, hi, hri, hci⟩ := ih r hr
+      exact ⟨i, by omega, hri, hci⟩
+
+/-- Every slot `s < offsets M route E` belongs to a unique expert `e < E`. -/
+theorem exists_expert_for_slot (M : Nat) (route : Nat → Nat) :
+    ∀ E s, s < offsets M route E →
+      ∃ e < E, offsets M route e ≤ s ∧ s < offsets M route e + counts M route e := by
+  intro E
+  induction E with
+  | zero => intro s hs; simp [offsets] at hs
+  | succ E ih =>
+    intro s hs
+    simp only [offsets] at hs
+    by_cases hprev : s < offsets M route E
+    · obtain ⟨e, he, hlo, hhi⟩ := ih s hprev
+      exact ⟨e, by omega, hlo, hhi⟩
+    · exact ⟨E, by omega, by omega, hs⟩
+
+theorem findPreimage_some (M : Nat) (route : Nat → Nat) (s : Nat) :
+    ∀ n i, findPreimage M route s n = some i → i < n ∧ slotMap M route i = s := by
+  intro n
+  induction n with
+  | zero => intro i h; simp [findPreimage] at h
+  | succ n ih =>
+    intro i h
+    simp only [findPreimage] at h
+    by_cases hhit : slotMap M route n = s
+    · simp only [hhit, ite_true, Option.some.injEq] at h
+      subst h; exact ⟨by omega, hhit⟩
+    · simp only [hhit, ite_false] at h
+      obtain ⟨hi, hsm⟩ := ih i h
+      exact ⟨by omega, hsm⟩
+
+theorem findPreimage_none (M : Nat) (route : Nat → Nat) (s : Nat) :
+    ∀ n, findPreimage M route s n = none → ∀ i < n, slotMap M route i ≠ s := by
+  intro n
+  induction n with
+  | zero => intro _ i hi; omega
+  | succ n ih =>
+    intro h i hi
+    simp only [findPreimage] at h
+    by_cases hhit : slotMap M route n = s
+    · simp [hhit] at h
+    · simp only [hhit, ite_false] at h
+      by_cases hin : i = n
+      · subst hin; exact hhit
+      · exact ih h i (by omega)
+
+/-- Full bijection of `slotMap` and `invSlotMap` over `[0, M)` for valid routes. -/
+theorem slotMap_bijection (M E : Nat) (route : Nat → Nat)
+    (hvalid : ∀ i < M, route i < E) :
+    (∀ i < M, slotMap M route i < M) ∧
+    (∀ i < M, invSlotMap M route (slotMap M route i) = i) ∧
+    (∀ s < M, invSlotMap M route s < M ∧ slotMap M route (invSlotMap M route s) = s) := by
+  have htot : offsets M route E = M := by
+    rw [offsets_total_eq_validCount, validCount, validCountPrefix_all_valid E route M hvalid]
+  have hin : ∀ i < M, slotMap M route i < M := by
+    intro i hi
+    have hlt := slotMap_in_bounds M E route i hi (hvalid i hi)
+    omega
+  have hsurj : ∀ s < M, ∃ i < M, slotMap M route i = s := by
+    intro s hs
+    rw [← htot] at hs
+    obtain ⟨e, _, hlo, hhi⟩ := exists_expert_for_slot M route E s hs
+    unfold counts at hhi
+    obtain ⟨i, hi, hri, hci⟩ := exists_index_for_rank route e M (s - offsets M route e) (by omega)
+    refine ⟨i, hi, ?_⟩
+    unfold slotMap globalRank
+    rw [hri, hci]; omega
+  have hright : ∀ s < M, invSlotMap M route s < M ∧ slotMap M route (invSlotMap M route s) = s := by
+    intro s hs
+    obtain ⟨i0, hi0, hsm0⟩ := hsurj s hs
+    unfold invSlotMap
+    cases hf : findPreimage M route s M with
+    | none =>
+      exact absurd hsm0 (findPreimage_none M route s M hf i0 hi0)
+    | some j =>
+      exact findPreimage_some M route s M j hf
+  have hleft : ∀ i < M, invSlotMap M route (slotMap M route i) = i := by
+    intro i hi
+    obtain ⟨hjM, hjsm⟩ := hright (slotMap M route i) (hin i hi)
+    exact slotMap_injective M route _ i hjM hi hjsm
+  exact ⟨hin, hleft, hright⟩
+
+/-- Gather slot and `slot_to_token` bounds for `(B, K, E)`. -/
+theorem gather_slot_in_bounds (B K E : Nat) (hK : 0 < K) (route : Nat → Nat)
+    (hvalid : ∀ i < B * K, route i < E) :
+    (∀ t < B, ∀ k < K, slotMap (B * K) route (t * K + k) < B * K) ∧
+    (∀ s < B * K, invSlotMap (B * K) route s / K < B) := by
+  obtain ⟨hin, _, hright⟩ := slotMap_bijection (B * K) E route hvalid
+  constructor
+  · intro t ht k hk
+    have hlt : t * K + k < B * K := by
+      have : (t + 1) * K ≤ B * K := Nat.mul_le_mul_right K (by omega)
+      rw [Nat.add_mul, Nat.one_mul] at this; omega
+    exact hin (t * K + k) hlt
+  · intro s hs
+    have hi : invSlotMap (B * K) route s < B * K := (hright s hs).1
+    exact (Nat.div_lt_iff_lt_mul hK).mpr hi
+
+/-! ## 5. Pre-routed out-of-bounds fault safety -/
+
+/-- Guarded slot assignment matching Stage 3: invalid route `e >= E` yields
+    sentinel `none` (`-1`), never indexing `counts`/`offsets` out of bounds. -/
+def guardedSlotMap (M E : Nat) (route : Nat → Nat) (i : Nat) : Option Nat :=
+  if route i < E then some (slotMap M route i) else none
+
+/-- Zero-atomic sticky chunk fault aggregation across `[0, n)`. -/
+def chunkFaultPrefix (E : Nat) (route : Nat → Nat) : Nat → Bool
+  | 0 => false
+  | n + 1 => chunkFaultPrefix E route n || decide (E ≤ route n)
+
+theorem chunkFaultPrefix_true_iff (E : Nat) (route : Nat → Nat) :
+    ∀ n, chunkFaultPrefix E route n = true ↔ ∃ i < n, E ≤ route i := by
+  intro n
+  induction n with
+  | zero => simp [chunkFaultPrefix]
+  | succ n ih =>
+    simp only [chunkFaultPrefix, Bool.or_eq_true, decide_eq_true_eq, ih]
+    constructor
+    · rintro (⟨i, hi, hge⟩ | hge)
+      · exact ⟨i, by omega, hge⟩
+      · exact ⟨n, by omega, hge⟩
+    · rintro ⟨i, hi, hge⟩
+      by_cases hin : i = n
+      · subst hin; exact Or.inr hge
+      · exact Or.inl ⟨i, by omega, hge⟩
+
+/-- Pre-routed out-of-bounds safety:
+    1. `chunkFault = true` iff any route `i < M` has `route i >= E`.
+    2. Invalid routes yield `none` (`-1`) with zero out-of-bounds writes.
+    3. Every valid route writes strictly inside `[0, validCount) <= [0, M)`
+       and never collides with any other valid route. -/
+theorem pre_routed_oob_fault_safe (M E : Nat) (route : Nat → Nat) :
+    (chunkFaultPrefix E route M = true ↔ ∃ i < M, E ≤ route i) ∧
+    (∀ i < M, E ≤ route i → guardedSlotMap M E route i = none) ∧
+    (∀ i < M, ∀ s, guardedSlotMap M E route i = some s →
+      route i < E ∧ s < validCount M E route ∧ s < M) ∧
+    (∀ i1 < M, ∀ i2 < M, ∀ s,
+      guardedSlotMap M E route i1 = some s →
+      guardedSlotMap M E route i2 = some s → i1 = i2) := by
+  refine ⟨chunkFaultPrefix_true_iff E route M, ?_, ?_, ?_⟩
+  · intro i _ hge
+    unfold guardedSlotMap
+    have : ¬(route i < E) := by omega
+    simp [this]
+  · intro i hi s hs
+    unfold guardedSlotMap at hs
+    by_cases hlt : route i < E
+    · simp only [hlt, ite_true, Option.some.injEq] at hs
+      subst hs
+      have h1 := slotMap_in_bounds M E route i hi hlt
+      rw [offsets_total_eq_validCount] at h1
+      have h2 : validCount M E route ≤ M := validCountPrefix_le E route M
+      exact ⟨hlt, h1, by omega⟩
+    · simp [hlt] at hs
+  · intro i1 h1 i2 h2 s hs1 hs2
+    unfold guardedSlotMap at hs1 hs2
+    by_cases hlt1 : route i1 < E <;> by_cases hlt2 : route i2 < E
+    · simp only [hlt1, hlt2, ite_true, Option.some.injEq] at hs1 hs2
+      exact slotMap_injective M route i1 i2 h1 h2 (hs1.trans hs2.symm)
+    · simp [hlt2] at hs2
+    · simp [hlt1] at hs1
+    · simp [hlt1] at hs1
+
+/-! ## 6. Permute/Combine correspondence and exact token mass conservation -/
+
+/-- Permuted activation row at scatter slot `s`. -/
+def xPerm (B K : Nat) (route : Nat → Nat) (X : Nat → Int) (s : Nat) : Int :=
+  X (invSlotMap (B * K) route s / K)
+
+/-- Permuted routing weight at scatter slot `s`. -/
+def wPerm (B K : Nat) (route : Nat → Nat) (W : Nat → Int) (s : Nat) : Int :=
+  W (invSlotMap (B * K) route s)
+
+/-- Exact correspondence between `(t, k)` and its scattered slot `s = slotMap(t*K + k)`:
+    the inverse recovers `t*K + k`, `xPerm[s] = X[t]`, `wPerm[s] = W[t*K + k]`,
+    and `s` lies inside expert `route(t*K + k)`'s contiguous slot interval. -/
+theorem weight_route_correspondence (B K E : Nat) (hK : 0 < K)
+    (route : Nat → Nat) (hvalid : ∀ i < B * K, route i < E)
+    (X : Nat → Int) (W : Nat → Int) (t k : Nat) (ht : t < B) (hk : k < K) :
+    let M := B * K
+    let idx := t * K + k
+    let s := slotMap M route idx
+    invSlotMap M route s = idx ∧
+    xPerm B K route X s = X t ∧
+    wPerm B K route W s = W idx ∧
+    offsets M route (route idx) ≤ s ∧
+    s < offsets M route (route idx) + counts M route (route idx) := by
+  intro M idx s
+  have hidx : idx < M := by
+    have : (t + 1) * K ≤ B * K := Nat.mul_le_mul_right K (by omega)
+    rw [Nat.add_mul, Nat.one_mul] at this; omega
+  obtain ⟨_, hleft, _⟩ := slotMap_bijection M E route hvalid
+  have hinv : invSlotMap M route s = idx := hleft idx hidx
+  have hdiv : idx / K = t := by
+    show (t * K + k) / K = t
+    rw [Nat.mul_comm, Nat.mul_add_div hK, Nat.div_eq_of_lt hk, Nat.add_zero]
+  have hr : globalRank route idx < counts M route (route idx) :=
+    countPrefix_strict_at_hit route idx M hidx
+  refine ⟨hinv, ?_, ?_, ?_, ?_⟩
+  · unfold xPerm; rw [hinv, hdiv]
+  · unfold wPerm; rw [hinv]
+  · unfold s slotMap; omega
+  · unfold s slotMap; omega
+
+/-- Fixed ascending-`k` integer summation over `k in [0, n)`. -/
+def sumInt (f : Nat → Int) : Nat → Int
+  | 0 => 0
+  | n + 1 => sumInt f n + f n
+
+theorem sumInt_mul_right (f : Nat → Int) (c : Int) :
+    ∀ n, sumInt (fun k => f k * c) n = sumInt f n * c := by
+  intro n
+  induction n with
+  | zero => simp [sumInt]
+  | succ n ih =>
+    simp only [sumInt, ih, Int.add_mul]
+
+/-- Gather Combine for token `t` in fixed ascending `k = 0..K-1` order. -/
+def combineToken (B K : Nat) (route : Nat → Nat)
+    (W : Nat → Int) (YPerm : Nat → Int) (t : Nat) : Int :=
+  sumInt (fun k => W (t * K + k) * YPerm (slotMap (B * K) route (t * K + k))) K
+
+theorem sumInt_congr (f g : Nat → Int) (n : Nat) (h : ∀ k < n, f k = g k) :
+    sumInt f n = sumInt g n := by
+  induction n with
+  | zero => rfl
+  | succ n ih =>
+    simp only [sumInt]
+    rw [ih (fun k hk => h k (by omega)), h n (by omega)]
+
+/-- General-weight exact token mass conservation identity:
+    Under identity expert transform `Y_perm = xPerm`, Gather Combine recovers
+    `combineToken(t) = (sum_{k < K} W[t*K + k]) * X[t]` exactly for arbitrary
+    routing weights `W` and token activations `X`. -/
+theorem token_mass_conservation (B K E : Nat) (hK : 0 < K)
+    (route : Nat → Nat) (hvalid : ∀ i < B * K, route i < E)
+    (X : Nat → Int) (W : Nat → Int) (t : Nat) (ht : t < B) :
+    combineToken B K route W (xPerm B K route X) t =
+    sumInt (fun k => W (t * K + k)) K * X t := by
+  unfold combineToken
+  have hcongr : ∀ k < K,
+      W (t * K + k) * xPerm B K route X (slotMap (B * K) route (t * K + k)) =
+      W (t * K + k) * X t := by
+    intro k hk
+    have hcorr := weight_route_correspondence B K E hK route hvalid X W t k ht hk
+    rw [hcorr.2.1]
+  rw [sumInt_congr _ _ K hcongr, sumInt_mul_right]
+
+end AlienMoE.Dispatch
