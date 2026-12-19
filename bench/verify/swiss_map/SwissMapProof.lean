@@ -1,30 +1,48 @@
 /-
   SwissMapProof: Mechanically checked Lean 4.36.0 (Init-only, 0 sorry, 0 sorryAx)
-  formal proofs for the clean-room 16-byte SWAR SwissTable integer map
+  formal proofs for the clean-room 16-byte SIMD SwissTable integer map
   (`lib/swiss_map.aln`, mechanically extracted into `SwissMapExtracted.lean`).
 
   Attribution: Clean-room design inspired by `anthropics/rattle`
   (`https://github.com/anthropics/rattle`, Anthropic PBC, Apache-2.0) and Abseil
   SwissTable 16-byte control-byte group probing.
 
-  Verified public theorems (all bridged directly to `SwissMapExtracted.*_typed`, covering all 26 extracted roots):
+  Scope & Trust Boundary:
+  - All 29 pure single-source constants, offset formulas, bitmath helpers, 16-bit mask
+    combinators, triangular probe transitions, and capacity/rehash rules in `lib/swiss_map.aln`
+    are mechanically extracted via `alien-lean` into `SwissMapExtracted.lean` and proved directly
+    here against `SwissMapExtracted.*_typed`.
+  - The compiler/runtime SIMD16 primitives `u8-vec-eq16-mask` and `u8-vec-msb16-mask` are
+    trusted primitives (NOT mechanically extracted from x86-64/AArch64/Wasm32 backend lowering);
+    their target lowering parity is covered empirically by `tests/regress/u8_vec_mask16_simd.aln`.
+    `simdEq16Mask` and `simdMsb16Mask` below specify their abstract 16-lane model, and the
+    extracted mask combinators (`swiss-mask16-deleted`, `swiss-mask16-full`,
+    `swiss-mask16-clear-lsb`) are proved exact relative to that model.
+  - Stateful affine `!u8-vec` table operations (`get-or`, `put!`, `del!`, `rehash-loop`, `clear!`)
+    are verified by runtime invariant, Dual-Body oracle, collider, and fail-closed trap suites in
+    `tests/swiss_map_test.aln` while sharing the exact verified single-source macros/constants.
+
+  Verified public theorems (all bridged directly to `SwissMapExtracted.*_typed`, covering all 29 extracted roots):
   1.  `swiss_hash_bijective`: full bijection (injectivity, surjectivity, range preservation, and explicit two-sided inverse) of `swiss-hash` on the 61-bit signed fixnum domain `[-2^60, 2^60)`.
-  2.  `h2_disjoint_from_sentinels`: `0 <= h2(h) <= 127`, disjoint from `CTRL-EMPTY (128)` and `CTRL-DELETED (254)`.
-  3.  `ctrl_states_disjoint_partition`: exact partition of valid control bytes into FULL (0..127), EMPTY (128), DELETED (254).
-  4.  `h1_in_group_bounds`: `0 <= swiss-h1(h, 2^m - 1) < 2^m` for all power-of-two group counts `2^m <= 2^59`.
-  5.  `swar_match_exact`: exact bit-for-bit equivalence between `swiss-swar-match4(w, tag)` and bytewise equality across all 4 lanes and all `2^32 * 2^8` inputs (zero inter-lane carry/borrow false positives).
-  6.  `swar_empty_exact`: unconditional exact bit-for-bit equivalence between `swiss-swar-empty4(w)` and `byte_j(w) == 0x80` across all 4 lanes.
-  7.  `swar_empty_valid_exact`: exact equivalence of the fast 3-op `swiss-swar-empty4-valid(w)` and `swiss-swar-empty4(w)` on every valid SwissTable control word.
-  8.  `swar_avail_valid_exact`: exact equivalence of the 1-op `swiss-swar-avail4(w)` and `(byte_j(w) == 0x80 || byte_j(w) == 0xFE)` on every valid control word.
-  9.  `pack16_lane16_exact`: exact bit-position bijection of `swiss-pack16` and `swiss-lane16-of-tz` across all 16 slots of a 16-byte group, with non-slot bits `{4..7, 12..15, 20..23}` and `>= 28` proven 0 (`(p.toNat &&& 252645135) = p.toNat`).
-  10. `pack_cm16_exact`: exact equivalence of the production 1-XOR `swiss-pack-cm16(swar-nm4 w0 pat, ..., swar-nm4 w3 pat)` formula with `swiss-pack16(swar-match4 w0 tag, ...)` and lane-exact 16-byte equality across all 16 slots.
-  11. `triangular_probe_step_closed_form`: iterating `swiss-next-group` matches `(g0 + k*(k+1)/2) mod 2^m` for every step `k`.
-  12. `triangular_probe_bijection`: `k -> (g0 + k*(k+1)/2) mod 2^m` is both injective and surjective (a bijection on `Fin (2^m)`) for every `m` and `g0`.
-  13. `load_factor_leaves_empty`: `0 < swiss-max-load(cap) <= cap - 2 < cap` for all `cap >= 16` (leaving `>= cap/8 >= 2` EMPTY slots so every probe terminates).
-  14. `pow2_cap_valid`: `swiss-pow2-cap(need)` yields a power-of-two capacity in `[16, MAX-CAP]` accommodating `need <= 7340032` with strictly positive empty slack, and returns fail-closed `0` for `7340032 < need < 2^60`.
-  15. `rehash_cap_leaves_growth`: `swiss-rehash-cap(len, cap)` preserves power-of-two capacity and strictly increases headroom `len < swiss-max-load(ncap) < ncap` for all `4 <= m <= 23` (including `m = 23` `MAX-CAP` tombstone compaction when `len < 7340032`), and signals `ncap > MAX-CAP` when `cap = MAX-CAP` and `len = 7340032`.
-  16. `ctrl_group_in_bounds`: for every valid power-of-two capacity `cap = 2^m` (`4 <= m <= 23`) and group index `g < cap / 16`, `base = swiss-group-base(g) = g * 16` is 16-byte aligned and satisfies `0 <= base` and `base + 15 < cap` (mirror-free control region).
-  17. `i64_u32_roundtrip`: lossless 2x32-bit little-endian round-trip for every 61-bit signed fixnum `x in [-2^60, 2^60 - 1]`.
+  2.  `ctrl_sentinels_pinned`: pins single-source `CTRL-EMPTY = 128`, `CTRL-DELETED = 254`, and exact predicate agreement with `swiss-ctrl-empty?` and `swiss-ctrl-deleted?`.
+  3.  `h2_disjoint_from_sentinels`: `0 <= h2(h) <= 127`, disjoint from `CTRL-EMPTY (128)` and `CTRL-DELETED (254)`.
+  4.  `ctrl_states_disjoint_partition`: exact partition of valid control bytes into FULL (0..127), EMPTY (128), DELETED (254).
+  5.  `ctrl_msb_iff_avail`: exact equivalence `swiss-ctrl-msb?(b) <-> (b == CTRL-EMPTY || b == CTRL-DELETED)` (bit 7 == 1 iff available) on every valid SwissTable control byte.
+  6.  `h1_in_group_bounds`: `0 <= swiss-h1(h, 2^m - 1) < 2^m` for all power-of-two group counts `2^m <= 2^59`.
+  7.  `simd16_eq_mask_exact`: 16-lane specification property of abstract model `simdEq16Mask` for trusted primitive `u8-vec-eq16-mask`: bit `j in 0..15` is 1 iff `ctrl[base+j] == (tag & 255)`, bits `>= 16` are 0, and `mask != 0 <-> exists j < 16, ctrl[base+j] == (tag & 255)`.
+  8.  `simd16_msb_mask_exact`: 16-lane specification property of abstract model `simdMsb16Mask` for trusted primitive `u8-vec-msb16-mask`: on valid control bytes, bit `j in 0..15` is 1 iff `ctrl[base+j]` is `EMPTY (128)` or `DELETED (254)` (bit 7 == 1), and bits `>= 16` are 0.
+  9.  `simd16_deleted_mask_exact`: exact equivalence of extracted `swiss-mask16-deleted (msb16, eq16 CTRL-EMPTY)` with `ctrl[base+j] == CTRL-DELETED (254)` across all 16 lanes (with bits `>= 16` equal to 0).
+  10. `simd16_full_mask_exact`: exact equivalence of extracted `swiss-mask16-full (msb16)` with `swiss-ctrl-full? ctrl[base+j]` across all 16 lanes (with bits `>= 16` equal to 0).
+  11. `mask16_clear_lsb_exact`: exact bit-level specification of extracted `swiss-mask16-clear-lsb(m)` on every nonzero 16-bit mask `0 < m < 65536`: clears ONLY `j0 = ctz16(m) < 16`, preserves every other bit `j != j0`, strictly decreases `0 <= m' < m`, so lane iteration visits every set bit in ascending order and terminates in `<= 16` steps.
+  12. `h2s_pack_roundtrip_and_inc`: exact bit-packing round-trip and carry-free step increment for `swiss-h2s-{pack,h2,step,inc}` across all `0 <= h2 <= 127` and `0 <= step <= 524288`.
+  13. `triangular_probe_step_closed_form`: iterating `swiss-next-group` matches `(g0 + k*(k+1)/2) mod 2^m` for every step `k`.
+  14. `triangular_probe_bijection`: `k -> (g0 + k*(k+1)/2) mod 2^m` is both injective and surjective (a bijection on `Fin (2^m)`) for every `m` and `g0`.
+  15. `load_factor_leaves_empty`: `0 < swiss-max-load(cap) <= cap - 2 < cap` for all `cap >= 16` (leaving `>= cap/8 >= 2` EMPTY slots so every probe terminates).
+  16. `pow2_cap_valid`: `swiss-pow2-cap(need)` yields a power-of-two capacity in `[16, MAX-CAP]` accommodating `need <= 7340032` with strictly positive empty slack, and returns fail-closed `0` for `7340032 < need < 2^60`.
+  17. `rehash_cap_leaves_growth`: `swiss-rehash-cap(len, cap)` preserves power-of-two capacity and strictly increases headroom `len < swiss-max-load(ncap) < ncap` for all `4 <= m <= 23` (including `m = 23` `MAX-CAP` tombstone compaction when `len < 7340032`), and signals `ncap > MAX-CAP` when `cap = MAX-CAP` and `len = 7340032`.
+  18. `ctrl_group_in_bounds`: for every valid power-of-two capacity `cap = 2^m` (`4 <= m <= 23`) and group index `g < cap / 16`, `base = swiss-group-base(g) = g * 16` and `co = swiss-ctrl-off(base) = 16 + base` keep the 16-byte control group `[co .. co + 15]` strictly inside `[16, 16 + cap)`.
+  19. `kv_off_in_bounds`: for every valid power-of-two capacity `cap = 2^m` (`4 <= m <= 23`), `gmask = cap / 16 - 1`, and `0 <= slot < cap`, `off = swiss-kv-off(gmask, slot) = 16 + cap + 16 * slot` and `voff = swiss-val-off(gmask, slot) = off + 8` stay strictly inside `[16 + cap, 16 + 17 * cap)`, and `swiss-kv-off(gmask, cap) = 16 + 17 * cap`.
+  20. `i64_u32_roundtrip`: lossless 2x32-bit little-endian round-trip for every 61-bit signed fixnum `x in [-2^60, 2^60 - 1]`.
 -/
 
 import AlienPrelude
@@ -93,14 +111,13 @@ private theorem fxAdd_nat {a b : Nat} (hab : a + b < 1152921504606846976) :
   rw [hcast]
   exact fxWrap_nat hab
 
-private theorem fxMul_nat {a b : Nat} (ha : a < 1152921504606846976)
-    (hb : b < 1152921504606846976) (hab : a * b < 1152921504606846976) :
-    aFxMulInt (a : Int) (b : Int) = ((a * b : Nat) : Int) := by
-  simp only [aFxMulInt]
-  rw [fxWrap_nat ha, fxWrap_nat hb]
-  have hcast : (a : Int) * (b : Int) = ((a * b : Nat) : Int) := by exact (Int.natCast_mul a b).symm
+private theorem fxSub_nat {a b : Nat} (hle : b ≤ a) (ha : a < 1152921504606846976) :
+    aFxSubInt (a : Int) (b : Int) = ((a - b : Nat) : Int) := by
+  simp only [aFxSubInt]
+  rw [fxWrap_nat ha, fxWrap_nat (by omega)]
+  have hcast : (a : Int) - (b : Int) = ((a - b : Nat) : Int) := by omega
   rw [hcast]
-  exact fxWrap_nat hab
+  exact fxWrap_nat (by omega)
 
 private theorem int_fdiv_eq_ediv_pos (a : Int) (b : Int) (hb : 0 < b) :
     Int.fdiv a b = a / b := by
@@ -169,58 +186,6 @@ private theorem testBit_add_pow2 (a b m k : Nat) (ha : a < 2 ^ m) :
     have hdiv_k : (a + 2 ^ m * b) / 2 ^ k = b / 2 ^ (k - m) := by
       rw [hpow_eq, ← Nat.div_div_eq_div_mul, hdiv_m]
     simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, hdiv_k]
-
-private theorem testBit_add_256 (a b k : Nat) (ha : a < 256) :
-    (a + 256 * b).testBit k = if k < 8 then a.testBit k else b.testBit (k - 8) :=
-  testBit_add_pow2 a b 8 k ha
-
-private theorem xor_add_256 (a b c d : Nat) (ha : a < 256) (hc : c < 256) :
-    (a + 256 * b) ^^^ (c + 256 * d) = (a ^^^ c) + 256 * (b ^^^ d) := by
-  have hx : a ^^^ c < 256 := Nat.xor_lt_two_pow (n := 8) ha hc
-  apply Nat.eq_of_testBit_eq; intro k
-  rw [Nat.testBit_xor, testBit_add_256 a b k ha, testBit_add_256 c d k hc, testBit_add_256 (a ^^^ c) (b ^^^ d) k hx]
-  by_cases hk : k < 8 <;> simp [hk, Nat.testBit_xor]
-
-private theorem and_add_256 (a b c d : Nat) (ha : a < 256) (hc : c < 256) :
-    (a + 256 * b) &&& (c + 256 * d) = (a &&& c) + 256 * (b &&& d) := by
-  have hx : a &&& c < 256 := Nat.lt_of_le_of_lt Nat.and_le_left ha
-  apply Nat.eq_of_testBit_eq; intro k
-  rw [Nat.testBit_and, testBit_add_256 a b k ha, testBit_add_256 c d k hc, testBit_add_256 (a &&& c) (b &&& d) k hx]
-  by_cases hk : k < 8 <;> simp [hk, Nat.testBit_and]
-
-private theorem or_add_256 (a b c d : Nat) (ha : a < 256) (hc : c < 256) :
-    (a + 256 * b) ||| (c + 256 * d) = (a ||| c) + 256 * (b ||| d) := by
-  have hx : a ||| c < 256 := Nat.or_lt_two_pow (n := 8) ha hc
-  apply Nat.eq_of_testBit_eq; intro k
-  rw [Nat.testBit_or, testBit_add_256 a b k ha, testBit_add_256 c d k hc, testBit_add_256 (a ||| c) (b ||| d) k hx]
-  by_cases hk : k < 8 <;> simp [hk, Nat.testBit_or]
-
-private theorem split4_bytes (w : Nat) (hw : w < 4294967296) :
-    w = (w % 256) + 256 * (((w / 256) % 256) + 256 * (((w / 65536) % 256) + 256 * ((w / 16777216) % 256))) := by
-  omega
-
-/-- Extract byte lane `j` (`0..3`) of unsigned 32-bit word `w`. -/
-def byteLane (w j : Nat) : Nat := (w >>> (8 * j)) &&& 255
-
-private theorem byteLane_pack4 (b0 b1 b2 b3 : Nat)
-    (h0 : b0 < 256) (h1 : b1 < 256) (h2 : b2 < 256) (h3 : b3 < 256) :
-    byteLane (b0 + 256 * (b1 + 256 * (b2 + 256 * b3))) 0 = b0 ∧
-    byteLane (b0 + 256 * (b1 + 256 * (b2 + 256 * b3))) 1 = b1 ∧
-    byteLane (b0 + 256 * (b1 + 256 * (b2 + 256 * b3))) 2 = b2 ∧
-    byteLane (b0 + 256 * (b1 + 256 * (b2 + 256 * b3))) 3 = b3 := by
-  unfold byteLane
-  simp only [Nat.shiftRight_eq_div_pow, Nat.and_two_pow_sub_one_eq_mod (n := 8)]
-  refine ⟨by omega, by omega, by omega, by omega⟩
-
-private theorem msb_bit_pack4 (d0 d1 d2 d3 : Nat)
-    (h0 : d0 = 0 ∨ d0 = 128) (h1 : d1 = 0 ∨ d1 = 128)
-    (h2 : d2 = 0 ∨ d2 = 128) (h3 : d3 = 0 ∨ d3 = 128) :
-    (((d0 + 256 * (d1 + 256 * (d2 + 256 * d3))) >>> 7) &&& 1 = 1 ↔ d0 = 128) ∧
-    (((d0 + 256 * (d1 + 256 * (d2 + 256 * d3))) >>> 15) &&& 1 = 1 ↔ d1 = 128) ∧
-    (((d0 + 256 * (d1 + 256 * (d2 + 256 * d3))) >>> 23) &&& 1 = 1 ↔ d2 = 128) ∧
-    (((d0 + 256 * (d1 + 256 * (d2 + 256 * d3))) >>> 31) &&& 1 = 1 ↔ d3 = 128) := by
-  rcases h0 with rfl | rfl <;> rcases h1 with rfl | rfl <;>
-  rcases h2 with rfl | rfl <;> rcases h3 with rfl | rfl <;> decide
 
 /-! ## Section 2: 61-Bit SplitMix61 Permutation Bijection -/
 
@@ -412,50 +377,55 @@ theorem swiss_hash_bijective :
     (∀ x y : Int, -aFxHalf ≤ x → x < aFxHalf → -aFxHalf ≤ y → y < aFxHalf →
       swiss_map_swiss_hash_typed x = swiss_map_swiss_hash_typed y → x = y) := by
   have hto_hash : ∀ x : Int,
-      let u := toU61 x
-      let u1 := u ^^^ (u >>> 31)
+      let u1 := toU61 x ^^^ (toU61 x >>> 31)
       let u2 := (u1 * 861740826845236827) % 2305843009213693952
       toU61 (swiss_map_swiss_hash_typed x) = u2 ^^^ (u2 >>> 30) := by
     intro x; dsimp only; unfold swiss_map_swiss_hash_typed; dsimp only
     rw [toU61_aFxXorInt, toU61_shr30_mask, toU61_aFxMulInt, toU61_aFxXorInt, toU61_shr31_mask]
-    have hc : toU61 861740826845236827 = 861740826845236827 := by decide
-    rw [hc]
+    have hm : toU61 861740826845236827 = 861740826845236827 := by decide
+    rw [hm]
   have hrange : ∀ x : Int, -aFxHalf ≤ swiss_map_swiss_hash_typed x ∧ swiss_map_swiss_hash_typed x < aFxHalf := by
     intro x; unfold swiss_map_swiss_hash_typed; dsimp only; unfold aFxXorInt; exact aFxWrap_bounds _
   have hleft : ∀ x : Int, -aFxHalf ≤ x → x < aFxHalf → swissHashInv (swiss_map_swiss_hash_typed x) = x := by
     intro x hx0 hx1
-    unfold swissHashInv
-    dsimp only
+    unfold swissHashInv; dsimp only
     rw [hto_hash x]
-    have hu : toU61 x < 2305843009213693952 := toU61_lt x
-    have hu1 : toU61 x ^^^ (toU61 x >>> 31) < 2305843009213693952 :=
-      Nat.xor_lt_two_pow (n := 61) hu (by rw [Nat.shiftRight_eq_div_pow]; omega)
-    have hu2 : ((toU61 x ^^^ (toU61 x >>> 31)) * 861740826845236827) % 2305843009213693952 < 2305843009213693952 :=
+    have hu1_lt : toU61 x ^^^ (toU61 x >>> 31) < 2305843009213693952 :=
+      Nat.xor_lt_two_pow (n := 61) (toU61_lt x) (Nat.lt_of_le_of_lt (by rw [Nat.shiftRight_eq_div_pow]; exact Nat.div_le_self _ _) (toU61_lt x))
+    have hu2_lt : ((toU61 x ^^^ (toU61 x >>> 31)) * 861740826845236827) % 2305843009213693952 < 2305843009213693952 :=
       Nat.mod_lt _ (by omega)
-    rw [xor_shr30_left_inv _ hu2, mul_mod61_inv_left _ hu1, xor_shr31_invol _ hu]
+    have hstep1 := xor_shr30_left_inv _ hu2_lt
+    dsimp only at hstep1
+    rw [hstep1, mul_mod61_inv_left _ hu1_lt, xor_shr31_invol _ (toU61_lt x)]
     exact aFxWrap_toU61 hx0 hx1
   have hright : ∀ y : Int, -aFxHalf ≤ y → y < aFxHalf →
       -aFxHalf ≤ swissHashInv y ∧ swissHashInv y < aFxHalf ∧ swiss_map_swiss_hash_typed (swissHashInv y) = y := by
     intro y hy0 hy1
-    refine ⟨(aFxWrap_bounds _).1, (aFxWrap_bounds _).2, ?_⟩
-    have hhi := hrange (swissHashInv y)
+    have hinv_b : -aFxHalf ≤ swissHashInv y ∧ swissHashInv y < aFxHalf := aFxWrap_bounds _
+    refine ⟨hinv_b.1, hinv_b.2, ?_⟩
     have hto : toU61 (swiss_map_swiss_hash_typed (swissHashInv y)) = toU61 y := by
       rw [hto_hash (swissHashInv y)]
-      unfold swissHashInv; dsimp only
-      rw [toU61_aFxWrap, toU61_nat_mod]
-      have hyu : toU61 y < 2305843009213693952 := toU61_lt y
-      have hzu : toU61 y ^^^ (toU61 y >>> 30) < 2305843009213693952 :=
-        Nat.xor_lt_two_pow (n := 61) hyu (by rw [Nat.shiftRight_eq_div_pow]; omega)
-      have hu2 : (toU61 y ^^^ (toU61 y >>> 30)) ^^^ ((toU61 y ^^^ (toU61 y >>> 30)) >>> 60) < 2305843009213693952 :=
-        Nat.xor_lt_two_pow (n := 61) hzu (by rw [Nat.shiftRight_eq_div_pow]; omega)
-      have hu1 : (((toU61 y ^^^ (toU61 y >>> 30)) ^^^ ((toU61 y ^^^ (toU61 y >>> 30)) >>> 60)) * 341911336640623059) %
-          2305843009213693952 < 2305843009213693952 := Nat.mod_lt _ (by omega)
-      have hu : ((((toU61 y ^^^ (toU61 y >>> 30)) ^^^ ((toU61 y ^^^ (toU61 y >>> 30)) >>> 60)) * 341911336640623059) %
-          2305843009213693952) ^^^
-          (((((toU61 y ^^^ (toU61 y >>> 30)) ^^^ ((toU61 y ^^^ (toU61 y >>> 30)) >>> 60)) * 341911336640623059) %
-          2305843009213693952) >>> 31) < 2305843009213693952 :=
-        Nat.xor_lt_two_pow (n := 61) hu1 (by rw [Nat.shiftRight_eq_div_pow]; omega)
-      rw [Nat.mod_eq_of_lt hu, xor_shr31_invol _ hu1, mul_mod61_inv_right _ hu2, xor_shr30_right_inv _ hyu]
+      have hinv_u : toU61 (swissHashInv y) =
+          let u3 := toU61 y; let z := u3 ^^^ (u3 >>> 30); let u2 := z ^^^ (z >>> 60)
+          let u1 := (u2 * 341911336640623059) % 2305843009213693952
+          u1 ^^^ (u1 >>> 31) := by
+        unfold swissHashInv; dsimp only; rw [toU61_aFxWrap, toU61_nat_mod]
+        have hu1_lt : (((toU61 y ^^^ (toU61 y >>> 30)) ^^^ ((toU61 y ^^^ (toU61 y >>> 30)) >>> 60)) * 341911336640623059) % 2305843009213693952 < 2305843009213693952 :=
+          Nat.mod_lt _ (by omega)
+        let u1 := (((toU61 y ^^^ (toU61 y >>> 30)) ^^^ ((toU61 y ^^^ (toU61 y >>> 30)) >>> 60)) * 341911336640623059) % 2305843009213693952
+        have hlt : u1 ^^^ (u1 >>> 31) < 2305843009213693952 :=
+          Nat.xor_lt_two_pow (n := 61) hu1_lt (Nat.lt_of_le_of_lt (by rw [Nat.shiftRight_eq_div_pow]; exact Nat.div_le_self _ _) hu1_lt)
+        exact Nat.mod_eq_of_lt hlt
+      rw [hinv_u]; dsimp only
+      have hu1_lt : (((toU61 y ^^^ (toU61 y >>> 30)) ^^^ ((toU61 y ^^^ (toU61 y >>> 30)) >>> 60)) * 341911336640623059) % 2305843009213693952 < 2305843009213693952 :=
+        Nat.mod_lt _ (by omega)
+      have hz_lt : toU61 y ^^^ (toU61 y >>> 30) < 2305843009213693952 :=
+        Nat.xor_lt_two_pow (n := 61) (toU61_lt y) (Nat.lt_of_le_of_lt (by rw [Nat.shiftRight_eq_div_pow]; exact Nat.div_le_self _ _) (toU61_lt y))
+      have hu2_lt : (toU61 y ^^^ (toU61 y >>> 30)) ^^^ ((toU61 y ^^^ (toU61 y >>> 30)) >>> 60) < 2305843009213693952 :=
+        Nat.xor_lt_two_pow (n := 61) hz_lt (Nat.lt_of_le_of_lt (by rw [Nat.shiftRight_eq_div_pow]; exact Nat.div_le_self _ _) hz_lt)
+      rw [xor_shr31_invol _ hu1_lt, mul_mod61_inv_right _ hu2_lt]
+      exact xor_shr30_right_inv _ (toU61_lt y)
+    have hhi := hrange (swissHashInv y)
     calc swiss_map_swiss_hash_typed (swissHashInv y)
       _ = aFxWrap ((toU61 (swiss_map_swiss_hash_typed (swissHashInv y)) : Nat) : Int) := (aFxWrap_toU61 hhi.1 hhi.2).symm
       _ = aFxWrap ((toU61 y : Nat) : Int) := by rw [hto]
@@ -468,9 +438,33 @@ theorem swiss_hash_bijective :
          _ = y := hleft y hy0 hy1
   exact ⟨hrange, hleft, hright, hinj⟩
 
-/-! ## Section 3: H2 Sentinel Disjointness, Control Partition & H1 Group Bounds -/
+/-! ## Section 3: Sentinel Tag Pinning, H2 Disjointness, Control Partition, MSB & H1 Group Bounds -/
 
-/-- Theorem 1: 7-bit H2 fingerprint always lies in `[0, 127]` and never collides with EMPTY (128) or DELETED (254). -/
+/-- Theorem 2 (Exact Sentinel Tag Pinning): `CTRL-EMPTY` is pinned to `128 (0x80)` and
+    `CTRL-DELETED` is pinned to `254 (0xFE)`, agreeing with `swiss-ctrl-empty?` and
+    `swiss-ctrl-deleted?` (all expanding single-source `sw-empty-tag-expr` / `sw-deleted-tag-expr`). -/
+theorem ctrl_sentinels_pinned :
+    swiss_map_ctrl_empty_typed = 128 ∧
+    swiss_map_ctrl_deleted_typed = 254 ∧
+    swiss_map_swiss_ctrl_empty_p_typed swiss_map_ctrl_empty_typed = true ∧
+    swiss_map_swiss_ctrl_deleted_p_typed swiss_map_ctrl_deleted_typed = true ∧
+    (∀ b : Int, -aFxHalf ≤ b → b < aFxHalf →
+      (swiss_map_swiss_ctrl_empty_p_typed b = true ↔ b = 128)) ∧
+    (∀ b : Int, -aFxHalf ≤ b → b < aFxHalf →
+      (swiss_map_swiss_ctrl_deleted_p_typed b = true ↔ b = 254)) := by
+  refine ⟨rfl, rfl, by decide, by decide, ?_, ?_⟩
+  · intro b hb0 hb1
+    unfold swiss_map_swiss_ctrl_empty_p_typed
+    rw [fxWrap_eq_self hb0 hb1,
+        fxWrap_eq_self (n := 128) (by simp [aFxHalf]) (by simp [aFxHalf]),
+        decide_eq_true_eq]
+  · intro b hb0 hb1
+    unfold swiss_map_swiss_ctrl_deleted_p_typed
+    rw [fxWrap_eq_self hb0 hb1,
+        fxWrap_eq_self (n := 254) (by simp [aFxHalf]) (by simp [aFxHalf]),
+        decide_eq_true_eq]
+
+/-- Theorem 3: 7-bit H2 fingerprint always lies in `[0, 127]` and never collides with EMPTY (128) or DELETED (254). -/
 theorem h2_disjoint_from_sentinels (h : Int) :
     0 ≤ swiss_map_swiss_h2_typed h ∧
     swiss_map_swiss_h2_typed h ≤ 127 ∧
@@ -487,7 +481,7 @@ theorem h2_disjoint_from_sentinels (h : Int) :
 /-- Valid SwissTable control byte predicate: FULL (0..127), EMPTY (128), or DELETED (254). -/
 def IsValidCtrlByte (b : Nat) : Prop := b < 128 ∨ b = 128 ∨ b = 254
 
-/-- Theorem 2: Valid SwissTable control bytes partition cleanly into FULL, EMPTY, and DELETED. -/
+/-- Theorem 4: Valid SwissTable control bytes partition cleanly into FULL, EMPTY, and DELETED. -/
 theorem ctrl_states_disjoint_partition (b : Nat) (hv : IsValidCtrlByte b) :
     (swiss_map_swiss_ctrl_full_p_typed (b : Int) = true ∨
      swiss_map_swiss_ctrl_empty_p_typed (b : Int) = true ∨
@@ -507,7 +501,49 @@ theorem ctrl_states_disjoint_partition (b : Nat) (hv : IsValidCtrlByte b) :
       fxWrap_eq_self (n := 254) (by simp [aFxHalf]) (by simp [aFxHalf])]
   rcases hv with h | rfl | rfl <;> omega
 
-/-- Theorem 3: Initial group index `swiss-h1(h, 2^m - 1)` always lies in `[0, 2^m)`. -/
+/-- Theorem 5 (`EMPTY | DELETED <-> bit 7 == 1`): on every valid control byte `b`,
+    `swiss-ctrl-msb?(b)` holds iff bit 7 of `b` is 1, iff `b` is EMPTY (128) or DELETED (254),
+    and iff `¬ swiss-ctrl-full?(b)`. -/
+theorem ctrl_msb_iff_avail (b : Nat) (hv : IsValidCtrlByte b) :
+    (swiss_map_swiss_ctrl_msb_p_typed (b : Int) = true ↔ b.testBit 7 = true) ∧
+    (swiss_map_swiss_ctrl_msb_p_typed (b : Int) = true ↔
+      swiss_map_swiss_ctrl_empty_p_typed (b : Int) = true ∨
+      swiss_map_swiss_ctrl_deleted_p_typed (b : Int) = true) ∧
+    (swiss_map_swiss_ctrl_msb_p_typed (b : Int) = false ↔
+      swiss_map_swiss_ctrl_full_p_typed (b : Int) = true) := by
+  have hb256 : b < 256 := by rcases hv with h | rfl | rfl <;> omega
+  have hand : aFxAndInt (b : Int) 255 = (b : Int) := by
+    have h := fxAnd_nat (a := b) (b := 255) (by omega) (by omega)
+    rw [Nat.and_two_pow_sub_one_eq_mod (n := 8), Nat.mod_eq_of_lt hb256] at h
+    exact h
+  have hbit7 : b.testBit 7 = true ↔ 128 ≤ b := by
+    simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, Nat.one_and_eq_mod_two]
+    have h128 : 2 ^ 7 = 128 := by decide
+    rw [h128]
+    by_cases hge : 128 ≤ b
+    · have hd : b / 128 = 1 := by omega
+      rw [hd]; simp [hge]
+    · have hd : b / 128 = 0 := by omega
+      rw [hd]; simp [hge]
+  simp only [swiss_map_swiss_ctrl_msb_p_typed, swiss_map_swiss_ctrl_empty_p_typed,
+             swiss_map_swiss_ctrl_deleted_p_typed, swiss_map_swiss_ctrl_full_p_typed,
+             Bool.and_eq_true, decide_eq_true_eq, decide_eq_false_iff_not]
+  rw [hand, fxWrap_nat (by omega),
+      fxWrap_eq_self (n := 0) (by simp [aFxHalf]) (by simp [aFxHalf]),
+      fxWrap_eq_self (n := 128) (by simp [aFxHalf]) (by simp [aFxHalf]),
+      fxWrap_eq_self (n := 254) (by simp [aFxHalf]) (by simp [aFxHalf])]
+  rcases hv with h | rfl | rfl
+  · refine ⟨⟨fun hc => by omega, fun hb => by have := hbit7.mp hb; omega⟩,
+            ⟨fun hc => by omega, fun hc => by omega⟩,
+            ⟨fun _ => by omega, fun _ => by omega⟩⟩
+  · refine ⟨⟨fun _ => by decide, fun _ => by omega⟩,
+            ⟨fun _ => Or.inl rfl, fun _ => by omega⟩,
+            ⟨fun hc => by omega, fun hc => by omega⟩⟩
+  · refine ⟨⟨fun _ => by decide, fun _ => by omega⟩,
+            ⟨fun _ => Or.inr rfl, fun _ => by omega⟩,
+            ⟨fun hc => by omega, fun hc => by omega⟩⟩
+
+/-- Theorem 6: Initial group index `swiss-h1(h, 2^m - 1)` always lies in `[0, 2^m)`. -/
 theorem h1_in_group_bounds (h : Int) (m : Nat) (hm : m ≤ 59) :
     0 ≤ swiss_map_swiss_h1_typed h ((2 ^ m - 1 : Nat) : Int) ∧
     swiss_map_swiss_h1_typed h ((2 ^ m - 1 : Nat) : Int) < ((2 ^ m : Nat) : Int) := by
@@ -520,751 +556,496 @@ theorem h1_in_group_bounds (h : Int) (m : Nat) (hm : m ≤ 59) :
   rw [fxWrap_nat (by omega)]
   omega
 
-/-! ## Section 3: Exact Borrow-Free 4-Byte SWAR Match, Empty & Available Masks -/
+/-! ## Section 4: Trusted SIMD16 Primitive Spec Models & Extracted Mask Combinator Proofs -/
 
-private def swarByteMatch (x : Nat) : Nat :=
-  ((((x &&& 127) + 127) ||| x) &&& 128) ^^^ 128
+/-- Abstract 16-lane specification model for trusted compiler/runtime SIMD16 primitive
+    `(u8-vec-eq16-mask ctrl base tag)` (not mechanically extracted from backend lowering;
+    cross-target lowering parity is tested by `tests/regress/u8_vec_mask16_simd.aln`). -/
+def simdEq16MaskGo (ctrl : Nat → Nat) (base tag : Nat) : Nat → Nat
+  | 0 => 0
+  | k + 1 =>
+    let rest := simdEq16MaskGo ctrl base tag k
+    if ctrl (base + k) % 256 = tag % 256 then rest ||| (1 <<< k) else rest
 
-private theorem swarByteMatch_exact (x : Nat) (hx : x < 256) :
-    swarByteMatch x = if x = 0 then 128 else 0 := by
-  unfold swarByteMatch
-  by_cases h0 : x = 0
-  · subst h0; decide
-  · simp only [h0, ↓reduceIte]
-    have hlo : x &&& 127 = x % 128 := Nat.and_two_pow_sub_one_eq_mod x 7
-    rw [hlo]
-    have hbit7 : ((((x % 128) + 127) ||| x) &&& 128) = 128 := by
-      have hsub : ((((x % 128) + 127) ||| x) &&& 128) < 256 :=
-        Nat.lt_of_le_of_lt Nat.and_le_right (by omega)
-      apply Nat.eq_of_testBit_eq; intro k
-      rw [Nat.testBit_and, Nat.testBit_or]
-      by_cases hk : k = 7
-      · subst hk
-        have h128 : (128 : Nat).testBit 7 = true := by decide
-        rw [h128, Bool.and_true]
-        by_cases h128lt : x < 128
-        · have hm : x % 128 = x := Nat.mod_eq_of_lt h128lt
-          rw [hm]
-          have ht : (x + 127).testBit 7 = true := by
-            simp only [Nat.testBit, Nat.shiftRight_eq_div_pow]
-            have : (x + 127) / 2 ^ 7 = 1 := by omega
-            rw [this]; decide
-          rw [ht, Bool.true_or]
-        · have ht : x.testBit 7 = true := by
-            simp only [Nat.testBit, Nat.shiftRight_eq_div_pow]
-            have : x / 2 ^ 7 = 1 := by omega
-            rw [this]; decide
-          rw [ht, Bool.or_true]
-      · have h128f : (128 : Nat).testBit k = false := by
-          have : (128 : Nat) = 2 ^ 7 := by decide
-          rw [this, Nat.testBit_two_pow]
-          exact decide_eq_false (Ne.symm hk)
-        rw [h128f, Bool.and_false]
-    rw [hbit7]; decide
+/-- 16-bit equality bitmask model for control group `ctrl[base .. base + 15]` against byte `tag & 255`. -/
+def simdEq16Mask (ctrl : Nat → Nat) (base tag : Nat) : Nat :=
+  simdEq16MaskGo ctrl base tag 16
 
-private theorem nat_xor_eq_zero_iff (a b : Nat) : a ^^^ b = 0 ↔ a = b := by
-  constructor
-  · intro h
-    apply Nat.eq_of_testBit_eq; intro k
-    have hk := congrArg (fun n => n.testBit k) h
-    rw [Nat.testBit_xor, Nat.zero_testBit] at hk
-    cases ha : a.testBit k <;> cases hb : b.testBit k <;> simp [ha, hb] at hk ⊢
-  · intro h; subst h
-    apply Nat.eq_of_testBit_eq; intro k
-    rw [Nat.testBit_xor, Nat.zero_testBit]; cases (a.testBit k) <;> rfl
+/-- Abstract 16-lane specification model for trusted compiler/runtime SIMD16 primitive
+    `(u8-vec-msb16-mask ctrl base)`, bridged through extracted `swiss-ctrl-msb?`
+    (cross-target lowering parity is tested by `tests/regress/u8_vec_mask16_simd.aln`). -/
+def simdMsb16MaskGo (ctrl : Nat → Nat) (base : Nat) : Nat → Nat
+  | 0 => 0
+  | k + 1 =>
+    let rest := simdMsb16MaskGo ctrl base k
+    if swiss_map_swiss_ctrl_msb_p_typed ((ctrl (base + k) % 256 : Nat) : Int) then rest ||| (1 <<< k) else rest
 
-private theorem pack4_lt_u32 {a b c d : Nat} (ha : a < 256) (hb : b < 256) (hc : c < 256) (hd : d < 256) :
-    a + 256 * (b + 256 * (c + 256 * d)) < 4294967296 := by omega
+/-- 16-bit MSB (bit 7 == 1) bitmask for control group `ctrl[base .. base + 15]`. -/
+def simdMsb16Mask (ctrl : Nat → Nat) (base : Nat) : Nat :=
+  simdMsb16MaskGo ctrl base 16
 
-private theorem pack4_lt_fx61 {a b c d : Nat} (ha : a < 256) (hb : b < 256) (hc : c < 256) (hd : d < 256) :
-    a + 256 * (b + 256 * (c + 256 * d)) < 1152921504606846976 := by omega
+private theorem testBit_one_shl (k j : Nat) : (1 <<< k).testBit j = decide (k = j) := by
+  have h1 : (1 <<< k : Nat) = 2 ^ k := by rw [Nat.shiftLeft_eq, Nat.one_mul]
+  rw [h1, Nat.testBit_two_pow]
 
-/-- Theorem 5 (Master SWAR Match Equivalence): for every 32-bit word `w`, every byte `tag < 256`,
-    and every lane `j < 4`, bit `(8*j + 7)` of `swiss-swar-match4(w, tag)` is 1 iff `byte_j(w) = tag`,
-    and all non-MSB lane bits are 0. -/
-theorem swar_match_exact (w tag : Nat) (hw : w < 4294967296) (ht : tag < 256) :
-    let m := swiss_map_swiss_swar_match4_typed (w : Int) (tag : Int)
-    0 ≤ m ∧ m < 4294967296 ∧
-    (m.toNat &&& 2139062143) = 0 ∧
-    (∀ j : Nat, j < 4 → (((m.toNat >>> (8 * j + 7)) &&& 1 = 1) ↔ byteLane w j = tag)) := by
-  have swar_match4_nat_form : ∀ (b0 b1 b2 b3 t : Nat),
-      b0 < 256 → b1 < 256 → b2 < 256 → b3 < 256 → t < 256 →
-      swiss_map_swiss_swar_match4_typed (((b0 + 256 * (b1 + 256 * (b2 + 256 * b3))) : Nat) : Int) (t : Int) =
-      (((swarByteMatch (b0 ^^^ t) + 256 * (swarByteMatch (b1 ^^^ t) +
-         256 * (swarByteMatch (b2 ^^^ t) + 256 * swarByteMatch (b3 ^^^ t)))) : Nat) : Int) := by
-    intro b0 b1 b2 b3 t h0 h1 h2 h3 ht
-    have hw : b0 + 256 * (b1 + 256 * (b2 + 256 * b3)) < 4294967296 := by omega
-    have hpat_eq : t * 16843009 = t + 256 * (t + 256 * (t + 256 * t)) := by omega
-    have hpat_lt : t * 16843009 < 4294967296 := by omega
-    have ht255 : t &&& 255 = t := by
-      rw [Nat.and_two_pow_sub_one_eq_mod (n := 8)]; exact Nat.mod_eq_of_lt ht
-    have hx0 : b0 ^^^ t < 256 := Nat.xor_lt_two_pow (n := 8) h0 ht
-    have hx1 : b1 ^^^ t < 256 := Nat.xor_lt_two_pow (n := 8) h1 ht
-    have hx2 : b2 ^^^ t < 256 := Nat.xor_lt_two_pow (n := 8) h2 ht
-    have hx3 : b3 ^^^ t < 256 := Nat.xor_lt_two_pow (n := 8) h3 ht
-    have ha0 : (b0 ^^^ t) &&& 127 < 128 := Nat.lt_of_le_of_lt Nat.and_le_right (by omega)
-    have ha1 : (b1 ^^^ t) &&& 127 < 128 := Nat.lt_of_le_of_lt Nat.and_le_right (by omega)
-    have ha2 : (b2 ^^^ t) &&& 127 < 128 := Nat.lt_of_le_of_lt Nat.and_le_right (by omega)
-    have ha3 : (b3 ^^^ t) &&& 127 < 128 := Nat.lt_of_le_of_lt Nat.and_le_right (by omega)
-    have hs0 : ((b0 ^^^ t) &&& 127) + 127 < 256 := by omega
-    have hs1 : ((b1 ^^^ t) &&& 127) + 127 < 256 := by omega
-    have hs2 : ((b2 ^^^ t) &&& 127) + 127 < 256 := by omega
-    have hs3 : ((b3 ^^^ t) &&& 127) + 127 < 256 := by omega
-    have ho0 : (((b0 ^^^ t) &&& 127) + 127) ||| (b0 ^^^ t) < 256 := Nat.or_lt_two_pow (n := 8) hs0 hx0
-    have ho1 : (((b1 ^^^ t) &&& 127) + 127) ||| (b1 ^^^ t) < 256 := Nat.or_lt_two_pow (n := 8) hs1 hx1
-    have ho2 : (((b2 ^^^ t) &&& 127) + 127) ||| (b2 ^^^ t) < 256 := Nat.or_lt_two_pow (n := 8) hs2 hx2
-    have ho3 : (((b3 ^^^ t) &&& 127) + 127) ||| (b3 ^^^ t) < 256 := Nat.or_lt_two_pow (n := 8) hs3 hx3
-    have hm0 : ((((b0 ^^^ t) &&& 127) + 127) ||| (b0 ^^^ t)) &&& 128 < 256 := Nat.lt_of_le_of_lt Nat.and_le_right (by omega)
-    have hm1 : ((((b1 ^^^ t) &&& 127) + 127) ||| (b1 ^^^ t)) &&& 128 < 256 := Nat.lt_of_le_of_lt Nat.and_le_right (by omega)
-    have hm2 : ((((b2 ^^^ t) &&& 127) + 127) ||| (b2 ^^^ t)) &&& 128 < 256 := Nat.lt_of_le_of_lt Nat.and_le_right (by omega)
-    have hm3 : ((((b3 ^^^ t) &&& 127) + 127) ||| (b3 ^^^ t)) &&& 128 < 256 := Nat.lt_of_le_of_lt Nat.and_le_right (by omega)
-    have hlo7_const : (2139062143 : Nat) = 127 + 256 * (127 + 256 * (127 + 256 * 127)) := by decide
-    have hhi8_const : (2155905152 : Nat) = 128 + 256 * (128 + 256 * (128 + 256 * 128)) := by decide
-    have hstep1 : aFxMulInt (aFxAndInt (t : Int) 255) 16843009 = ((t * 16843009 : Nat) : Int) := by
-      have h1 : aFxAndInt (t : Int) 255 = (t : Int) := by
-        have ha := fxAnd_nat (a := t) (b := 255) (by omega) (by omega)
-        rw [ht255] at ha; exact ha
-      rw [h1]
-      exact fxMul_nat (a := t) (b := 16843009) (by omega) (by omega) (by omega)
-    have hstep2 : aFxXorInt (((b0 + 256 * (b1 + 256 * (b2 + 256 * b3))) : Nat) : Int) ((t * 16843009 : Nat) : Int) =
-        (((b0 ^^^ t) + 256 * ((b1 ^^^ t) + 256 * ((b2 ^^^ t) + 256 * (b3 ^^^ t))) : Nat) : Int) := by
-      rw [fxXor_nat hw hpat_lt, hpat_eq,
-          xor_add_256 b0 _ t _ h0 ht, xor_add_256 b1 _ t _ h1 ht, xor_add_256 b2 _ t _ h2 ht]
-    generalize hx0_eq : b0 ^^^ t = x0 at hx0 ha0 hs0 ho0 hm0 hstep2 ⊢
-    generalize hx1_eq : b1 ^^^ t = x1 at hx1 ha1 hs1 ho1 hm1 hstep2 ⊢
-    generalize hx2_eq : b2 ^^^ t = x2 at hx2 ha2 hs2 ho2 hm2 hstep2 ⊢
-    generalize hx3_eq : b3 ^^^ t = x3 at hx3 ha3 hs3 ho3 hm3 hstep2 ⊢
-    have hxw_lt : x0 + 256 * (x1 + 256 * (x2 + 256 * x3)) < 4294967296 := by omega
-    have hstep3 : aFxAndInt (((x0 + 256 * (x1 + 256 * (x2 + 256 * x3))) : Nat) : Int) 2139062143 =
-        ((((x0 &&& 127) + 256 * ((x1 &&& 127) + 256 * ((x2 &&& 127) + 256 * (x3 &&& 127)))) : Nat) : Int) := by
-      have hfx : aFxAndInt (((x0 + 256 * (x1 + 256 * (x2 + 256 * x3))) : Nat) : Int) 2139062143 =
-          ((((x0 + 256 * (x1 + 256 * (x2 + 256 * x3))) &&& 2139062143) : Nat) : Int) :=
-        fxAnd_nat (a := x0 + 256 * (x1 + 256 * (x2 + 256 * x3))) (b := 2139062143) (by omega) (by omega)
-      rw [hfx, hlo7_const, and_add_256 x0 _ 127 _ hx0 (by omega), and_add_256 x1 _ 127 _ hx1 (by omega),
-          and_add_256 x2 _ 127 _ hx2 (by omega)]
-    have hstep4 : aFxAddInt ((((x0 &&& 127) + 256 * ((x1 &&& 127) + 256 * ((x2 &&& 127) + 256 * (x3 &&& 127)))) : Nat) : Int) 2139062143 =
-        (((((x0 &&& 127) + 127) + 256 * (((x1 &&& 127) + 127) + 256 * (((x2 &&& 127) + 127) + 256 * ((x3 &&& 127) + 127)))) : Nat) : Int) := by
-      have hfx : aFxAddInt ((((x0 &&& 127) + 256 * ((x1 &&& 127) + 256 * ((x2 &&& 127) + 256 * (x3 &&& 127)))) : Nat) : Int) 2139062143 =
-          (((((x0 &&& 127) + 256 * ((x1 &&& 127) + 256 * ((x2 &&& 127) + 256 * (x3 &&& 127)))) + 2139062143) : Nat) : Int) :=
-        fxAdd_nat (a := (x0 &&& 127) + 256 * ((x1 &&& 127) + 256 * ((x2 &&& 127) + 256 * (x3 &&& 127)))) (b := 2139062143) (by omega)
-      rw [hfx]; apply congrArg (fun n : Nat => (n : Int)); omega
-    have hstep5 : aFxOrInt (((((x0 &&& 127) + 127) + 256 * (((x1 &&& 127) + 127) + 256 * (((x2 &&& 127) + 127) + 256 * ((x3 &&& 127) + 127)))) : Nat) : Int)
-        (((x0 + 256 * (x1 + 256 * (x2 + 256 * x3))) : Nat) : Int) =
-        ((((((x0 &&& 127) + 127) ||| x0) + 256 * ((((x1 &&& 127) + 127) ||| x1) +
-           256 * ((((x2 &&& 127) + 127) ||| x2) + 256 * (((x3 &&& 127) + 127) ||| x3)))) : Nat) : Int) := by
-      rw [fxOr_nat (by omega) hxw_lt,
-          or_add_256 _ _ x0 _ hs0 hx0, or_add_256 _ _ x1 _ hs1 hx1, or_add_256 _ _ x2 _ hs2 hx2]
-    have hstep6 : aFxAndInt ((((((x0 &&& 127) + 127) ||| x0) + 256 * ((((x1 &&& 127) + 127) ||| x1) +
-           256 * ((((x2 &&& 127) + 127) ||| x2) + 256 * (((x3 &&& 127) + 127) ||| x3)))) : Nat) : Int) 2155905152 =
-        (((((((x0 &&& 127) + 127) ||| x0) &&& 128) + 256 * (((((x1 &&& 127) + 127) ||| x1) &&& 128) +
-           256 * (((((x2 &&& 127) + 127) ||| x2) &&& 128) + 256 * ((((x3 &&& 127) + 127) ||| x3) &&& 128)))) : Nat) : Int) := by
-      have hfx : aFxAndInt ((((((x0 &&& 127) + 127) ||| x0) + 256 * ((((x1 &&& 127) + 127) ||| x1) +
-           256 * ((((x2 &&& 127) + 127) ||| x2) + 256 * (((x3 &&& 127) + 127) ||| x3)))) : Nat) : Int) 2155905152 =
-          (((((((x0 &&& 127) + 127) ||| x0) + 256 * ((((x1 &&& 127) + 127) ||| x1) +
-           256 * ((((x2 &&& 127) + 127) ||| x2) + 256 * (((x3 &&& 127) + 127) ||| x3)))) &&& 2155905152) : Nat) : Int) :=
-        fxAnd_nat (b := 2155905152) (pack4_lt_fx61 ho0 ho1 ho2 ho3) (by omega)
-      rw [hfx, hhi8_const,
-          and_add_256 _ _ 128 _ ho0 (by omega), and_add_256 _ _ 128 _ ho1 (by omega),
-          and_add_256 _ _ 128 _ ho2 (by omega)]
-    have hstep7 : aFxXorInt (((((((x0 &&& 127) + 127) ||| x0) &&& 128) + 256 * (((((x1 &&& 127) + 127) ||| x1) &&& 128) +
-           256 * (((((x2 &&& 127) + 127) ||| x2) &&& 128) + 256 * ((((x3 &&& 127) + 127) ||| x3) &&& 128)))) : Nat) : Int) 2155905152 =
-        (((swarByteMatch x0 + 256 * (swarByteMatch x1 + 256 * (swarByteMatch x2 + 256 * swarByteMatch x3))) : Nat) : Int) := by
-      have hfx : aFxXorInt (((((((x0 &&& 127) + 127) ||| x0) &&& 128) + 256 * (((((x1 &&& 127) + 127) ||| x1) &&& 128) +
-           256 * (((((x2 &&& 127) + 127) ||| x2) &&& 128) + 256 * ((((x3 &&& 127) + 127) ||| x3) &&& 128)))) : Nat) : Int) 2155905152 =
-          ((((((((x0 &&& 127) + 127) ||| x0) &&& 128) + 256 * (((((x1 &&& 127) + 127) ||| x1) &&& 128) +
-           256 * (((((x2 &&& 127) + 127) ||| x2) &&& 128) + 256 * ((((x3 &&& 127) + 127) ||| x3) &&& 128)))) ^^^ 2155905152) : Nat) : Int) :=
-        fxXor_nat (b := 2155905152) (pack4_lt_u32 hm0 hm1 hm2 hm3) (by omega)
-      rw [hfx, hhi8_const,
-          xor_add_256 _ _ 128 _ hm0 (by omega), xor_add_256 _ _ 128 _ hm1 (by omega),
-          xor_add_256 _ _ 128 _ hm2 (by omega)]
-      rfl
-    unfold swiss_map_swiss_swar_match4_typed swiss_map_swiss_swar_nm4_typed
-    dsimp only
-    rw [hstep1, hstep2, hstep3, hstep4, hstep5, hstep6, hstep7]
-  let b0 := w % 256
-  let b1 := (w / 256) % 256
-  let b2 := (w / 65536) % 256
-  let b3 := (w / 16777216) % 256
-  have h0 : b0 < 256 := Nat.mod_lt _ (by omega)
-  have h1 : b1 < 256 := Nat.mod_lt _ (by omega)
-  have h2 : b2 < 256 := Nat.mod_lt _ (by omega)
-  have h3 : b3 < 256 := Nat.mod_lt _ (by omega)
-  have hw_eq : w = b0 + 256 * (b1 + 256 * (b2 + 256 * b3)) := split4_bytes w hw
-  have hm := swar_match4_nat_form b0 b1 b2 b3 tag h0 h1 h2 h3 ht
-  rw [← hw_eq] at hm
-  have hx0 : b0 ^^^ tag < 256 := Nat.xor_lt_two_pow (n := 8) h0 ht
-  have hx1 : b1 ^^^ tag < 256 := Nat.xor_lt_two_pow (n := 8) h1 ht
-  have hx2 : b2 ^^^ tag < 256 := Nat.xor_lt_two_pow (n := 8) h2 ht
-  have hx3 : b3 ^^^ tag < 256 := Nat.xor_lt_two_pow (n := 8) h3 ht
-  have hd0 : swarByteMatch (b0 ^^^ tag) = if b0 = tag then 128 else 0 := by
-    rw [swarByteMatch_exact _ hx0]; by_cases he : b0 = tag <;> simp [he, nat_xor_eq_zero_iff]
-  have hd1 : swarByteMatch (b1 ^^^ tag) = if b1 = tag then 128 else 0 := by
-    rw [swarByteMatch_exact _ hx1]; by_cases he : b1 = tag <;> simp [he, nat_xor_eq_zero_iff]
-  have hd2 : swarByteMatch (b2 ^^^ tag) = if b2 = tag then 128 else 0 := by
-    rw [swarByteMatch_exact _ hx2]; by_cases he : b2 = tag <;> simp [he, nat_xor_eq_zero_iff]
-  have hd3 : swarByteMatch (b3 ^^^ tag) = if b3 = tag then 128 else 0 := by
-    rw [swarByteMatch_exact _ hx3]; by_cases he : b3 = tag <;> simp [he, nat_xor_eq_zero_iff]
-  let d0 := swarByteMatch (b0 ^^^ tag)
-  let d1 := swarByteMatch (b1 ^^^ tag)
-  let d2 := swarByteMatch (b2 ^^^ tag)
-  let d3 := swarByteMatch (b3 ^^^ tag)
-  have hd0c : d0 = 0 ∨ d0 = 128 := by dsimp only [d0]; rw [hd0]; split <;> simp
-  have hd1c : d1 = 0 ∨ d1 = 128 := by dsimp only [d1]; rw [hd1]; split <;> simp
-  have hd2c : d2 = 0 ∨ d2 = 128 := by dsimp only [d2]; rw [hd2]; split <;> simp
-  have hd3c : d3 = 0 ∨ d3 = 128 := by dsimp only [d3]; rw [hd3]; split <;> simp
-  dsimp only
-  rw [hm]
-  refine ⟨by omega, ?_, ?_, ?_⟩
-  · rcases hd0c with h | h <;> rcases hd1c with h' | h' <;>
-    rcases hd2c with h'' | h'' <;> rcases hd3c with h''' | h''' <;>
-    dsimp only [d0, d1, d2, d3] at h h' h'' h''' <;> omega
-  · simp only [Int.toNat_natCast]
-    rcases hd0c with h | h <;> rcases hd1c with h' | h' <;>
-    rcases hd2c with h'' | h'' <;> rcases hd3c with h''' | h''' <;>
-    dsimp only [d0, d1, d2, d3] at h h' h'' h''' <;>
-    rw [h, h', h'', h'''] <;> decide
-  · intro j hj
-    simp only [Int.toNat_natCast]
-    have hbl := byteLane_pack4 b0 b1 b2 b3 h0 h1 h2 h3
-    rw [← hw_eq] at hbl
-    have hmb := msb_bit_pack4 d0 d1 d2 d3 hd0c hd1c hd2c hd3c
-    have hiff0 : d0 = 128 ↔ b0 = tag := by dsimp only [d0]; rw [hd0]; split <;> simp [*]
-    have hiff1 : d1 = 128 ↔ b1 = tag := by dsimp only [d1]; rw [hd1]; split <;> simp [*]
-    have hiff2 : d2 = 128 ↔ b2 = tag := by dsimp only [d2]; rw [hd2]; split <;> simp [*]
-    have hiff3 : d3 = 128 ↔ b3 = tag := by dsimp only [d3]; rw [hd3]; split <;> simp [*]
-    match j with
-    | 0 => rw [hbl.1]; exact hmb.1.trans hiff0
-    | 1 => rw [hbl.2.1]; exact hmb.2.1.trans hiff1
-    | 2 => rw [hbl.2.2.1]; exact hmb.2.2.1.trans hiff2
-    | 3 => rw [hbl.2.2.2]; exact hmb.2.2.2.trans hiff3
-    | j + 4 => omega
-
-/-- Theorem 5 (Unconditional SWAR Empty Mask): `swiss-swar-empty4(w)` is bit-for-bit exact
-    for `byte_j(w) == 0x80` (128) on all 4 lanes of any 32-bit word `w`. -/
-theorem swar_empty_exact (w : Nat) (hw : w < 4294967296) :
-    let m := swiss_map_swiss_swar_empty4_typed (w : Int)
-    0 ≤ m ∧ m < 4294967296 ∧
-    (m.toNat &&& 2139062143) = 0 ∧
-    (∀ j : Nat, j < 4 → (((m.toNat >>> (8 * j + 7)) &&& 1 = 1) ↔ byteLane w j = 128)) := by
-  exact swar_match_exact w 128 hw (by omega)
-
-/-- Valid 4-byte SwissTable control word predicate: every byte is FULL (0..127), EMPTY (128), or DELETED (254). -/
-def IsValidCtrlWord4 (w : Nat) : Prop :=
-  w < 4294967296 ∧ ∀ j : Nat, j < 4 → IsValidCtrlByte (byteLane w j)
-
-private theorem valid_ctrl_bit7_bit6 (b : Nat) (hv : IsValidCtrlByte b) :
-    (b.testBit 7 && !(b.testBit 6)) = decide (b = 128) := by
-  rcases hv with h | rfl | rfl
-  · have h7 : b.testBit 7 = false := Nat.testBit_lt_two_pow h
-    have hne : b ≠ 128 := by omega
-    simp [h7, hne]
-  · decide
-  · decide
-
-private theorem valid_ctrl_bit7 (b : Nat) (hv : IsValidCtrlByte b) :
-    b.testBit 7 = decide (b = 128 ∨ b = 254) := by
-  rcases hv with h | rfl | rfl
-  · have h7 : b.testBit 7 = false := Nat.testBit_lt_two_pow h
-    have hne : ¬ (b = 128 ∨ b = 254) := by omega
-    simp [h7, hne]
-  · decide
-  · decide
-
-/-- Theorem 6 (Fast Hot-Path Empty Equivalence): on every valid 4-byte SwissTable control word,
-    the 3-op hot-path `swiss-swar-empty4-valid(w)` equals the exact `swiss-swar-empty4(w)`. -/
-theorem swar_empty_valid_exact (w : Nat) (hv : IsValidCtrlWord4 w) :
-    swiss_map_swiss_swar_empty4_valid_typed (w : Int) =
-    swiss_map_swiss_swar_empty4_typed (w : Int) := by
-  have hw := hv.1
-  have hvalid := hv.2
-  have hm := swar_empty_exact w hw
-  have hshl_lt : w <<< 1 < 1152921504606846976 := by
-    have h2 : 2 ^ 1 = 2 := by decide
-    rw [Nat.shiftLeft_eq, h2]; omega
-  have hshl : aFxShlInt (w : Int) 1 = ((w <<< 1 : Nat) : Int) :=
-    fxShl_nat (a := w) (s := 1) (by omega) (by omega) hshl_lt
-  have hneg1 : (Int.emod (-1 : Int) aFxModVal).toNat = 2305843009213693951 := by decide
-  have hlhs_nat : swiss_map_swiss_swar_empty4_valid_typed (w : Int) =
-      (((w &&& ((w <<< 1) ^^^ 2305843009213693951)) &&& 2155905152 : Nat) : Int) := by
-    unfold swiss_map_swiss_swar_empty4_valid_typed
-    rw [hshl]
-    have hxor : aFxXorInt ((w <<< 1 : Nat) : Int) (-1) =
-        aFxWrap (((w <<< 1) ^^^ 2305843009213693951 : Nat) : Int) := by
-      simp only [aFxXorInt, Int.ofNat_eq_natCast]
-      rw [emod_nat_lt (by omega), hneg1]
-    rw [hxor]
-    have hlt61 : (w <<< 1) ^^^ 2305843009213693951 < 2305843009213693952 :=
-      Nat.xor_lt_two_pow (n := 61) (by omega) (by decide)
-    have hmod_xor : (Int.emod (aFxWrap (((w <<< 1) ^^^ 2305843009213693951 : Nat) : Int)) aFxModVal).toNat =
-        (w <<< 1) ^^^ 2305843009213693951 := by
-      let u := (w <<< 1) ^^^ 2305843009213693951
-      have hu : u < 2305843009213693952 := hlt61
-      change (Int.emod (aFxWrap (u : Int)) aFxModVal).toNat = u
-      simp only [aFxWrap, aFxModVal, aFxHalf]
-      have hme : Int.emod (u : Int) 2305843009213693952 = (u : Int) := Int.emod_eq_of_lt (by omega) (by omega)
-      rw [hme]
-      by_cases hge : (1152921504606846976 : Int) ≤ (u : Int)
-      · simp only [hge, ↓reduceIte]
-        have hsub : Int.emod ((u : Int) - 2305843009213693952) 2305843009213693952 = (u : Int) := by
-          change ((u : Int) - 2305843009213693952) % 2305843009213693952 = (u : Int)
-          omega
-        rw [hsub, Int.toNat_natCast]
-      · simp only [hge, ↓reduceIte, hme, Int.toNat_natCast]
-    have hand1 : aFxAndInt (w : Int) (aFxWrap (((w <<< 1) ^^^ 2305843009213693951 : Nat) : Int)) =
-        ((w &&& ((w <<< 1) ^^^ 2305843009213693951) : Nat) : Int) := by
-      simp only [aFxAndInt, Int.ofNat_eq_natCast]
-      rw [emod_nat_lt (by omega), hmod_xor]
-      exact fxWrap_nat (Nat.lt_of_le_of_lt Nat.and_le_left (by omega))
-    rw [hand1]
-    have hc80 : (2155905152 : Int) = ((2155905152 : Nat) : Int) := rfl
-    rw [hc80]
-    exact fxAnd_nat (Nat.lt_of_le_of_lt Nat.and_le_left (by omega)) (by omega)
-  rw [hlhs_nat]
-  have hrhs_eq : swiss_map_swiss_swar_empty4_typed (w : Int) =
-      ((swiss_map_swiss_swar_empty4_typed (w : Int)).toNat : Int) := by
-    have h0 := hm.1
-    omega
-  rw [hrhs_eq]
-  apply congrArg (fun n : Nat => (n : Int))
-  apply Nat.eq_of_testBit_eq
-  intro k
-  rw [Nat.testBit_and, Nat.testBit_and, Nat.testBit_xor, Nat.testBit_shiftLeft]
-  by_cases hmask : (2155905152 : Nat).testBit k = true
-  · have hklt : k < 32 := by
-      by_cases h32 : k < 32
-      · exact h32
-      · exfalso
-        have hf : (2155905152 : Nat).testBit k = false :=
-          Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by decide : 2155905152 < 2 ^ 32)
-            (Nat.pow_le_pow_right (by omega) (by omega)))
-        rw [hf] at hmask; cases hmask
-    have hk_cases : k = 7 ∨ k = 15 ∨ k = 23 ∨ k = 31 := by
-      have hfin : ∀ i : Fin 32, (2155905152 : Nat).testBit i.val = true →
-          i.val = 7 ∨ i.val = 15 ∨ i.val = 23 ∨ i.val = 31 := by decide
-      exact hfin ⟨k, hklt⟩ hmask
-    have hbit_rhs : ∀ j : Nat, j < 4 →
-        (swiss_map_swiss_swar_empty4_typed (w : Int)).toNat.testBit (8 * j + 7) =
-        decide (byteLane w j = 128) := by
-      intro j hj
-      have hiff := hm.2.2.2 j hj
-      have htb : (swiss_map_swiss_swar_empty4_typed (w : Int)).toNat.testBit (8 * j + 7) = true ↔
-          (((swiss_map_swiss_swar_empty4_typed (w : Int)).toNat >>> (8 * j + 7)) &&& 1 = 1) := by
-        rw [Nat.testBit, Nat.one_and_eq_mod_two, Nat.and_one_is_mod]
-        have hlt2 : ((swiss_map_swiss_swar_empty4_typed (w : Int)).toNat >>> (8 * j + 7)) % 2 < 2 := Nat.mod_lt _ (by omega)
-        cases hrem : ((swiss_map_swiss_swar_empty4_typed (w : Int)).toNat >>> (8 * j + 7)) % 2 with
-        | zero => decide
-        | succ m =>
-          have hm0 : m = 0 := by omega
-          subst hm0; decide
-      cases hb : (swiss_map_swiss_swar_empty4_typed (w : Int)).toNat.testBit (8 * j + 7)
-      · symm; rw [decide_eq_false_iff_not]; intro heq
-        have ht1 := hiff.mpr heq
-        have ht2 := htb.mpr ht1
-        rw [hb] at ht2; cases ht2
-      · symm; rw [decide_eq_true_eq]; exact hiff.mp (htb.mp hb)
-    have hbyte_bit : ∀ j p : Nat, p < 8 → (byteLane w j).testBit p = w.testBit (8 * j + p) := by
-      intro j p hp
-      unfold byteLane
-      rw [Nat.testBit_and, Nat.testBit_shiftRight]
-      have h255 : (255 : Nat).testBit p = true := by
-        have hfin : ∀ q : Fin 8, (255 : Nat).testBit q.val = true := by decide
-        exact hfin ⟨p, hp⟩
-      rw [h255, Bool.and_true]
-    rcases hk_cases with rfl | rfl | rfl | rfl
-    · have h7 := hbit_rhs 0 (by omega); simp only [Nat.mul_zero, Nat.zero_add] at h7
-      have hv0 := valid_ctrl_bit7_bit6 (byteLane w 0) (hvalid 0 (by omega))
-      rw [hbyte_bit 0 7 (by omega), hbyte_bit 0 6 (by omega)] at hv0
-      have h61 : (2305843009213693951 : Nat).testBit 7 = true := by decide
-      rw [h7, ← hv0, hmask, h61]; cases (w.testBit 7) <;> cases (w.testBit 6) <;> rfl
-    · have h15 := hbit_rhs 1 (by omega)
-      have hv1 := valid_ctrl_bit7_bit6 (byteLane w 1) (hvalid 1 (by omega))
-      rw [hbyte_bit 1 7 (by omega), hbyte_bit 1 6 (by omega)] at hv1
-      have h61 : (2305843009213693951 : Nat).testBit 15 = true := by decide
-      rw [h15, ← hv1, hmask, h61]; cases (w.testBit 15) <;> cases (w.testBit 14) <;> rfl
-    · have h23 := hbit_rhs 2 (by omega)
-      have hv2 := valid_ctrl_bit7_bit6 (byteLane w 2) (hvalid 2 (by omega))
-      rw [hbyte_bit 2 7 (by omega), hbyte_bit 2 6 (by omega)] at hv2
-      have h61 : (2305843009213693951 : Nat).testBit 23 = true := by decide
-      rw [h23, ← hv2, hmask, h61]; cases (w.testBit 23) <;> cases (w.testBit 22) <;> rfl
-    · have h31 := hbit_rhs 3 (by omega)
-      have hv3 := valid_ctrl_bit7_bit6 (byteLane w 3) (hvalid 3 (by omega))
-      rw [hbyte_bit 3 7 (by omega), hbyte_bit 3 6 (by omega)] at hv3
-      have h61 : (2305843009213693951 : Nat).testBit 31 = true := by decide
-      rw [h31, ← hv3, hmask, h61]; cases (w.testBit 31) <;> cases (w.testBit 30) <;> rfl
-  · have hm0 : (2155905152 : Nat).testBit k = false := by
-      cases hc : (2155905152 : Nat).testBit k
-      · rfl
-      · exfalso; exact hmask hc
-    rw [hm0, Bool.and_false]
-    symm
-    by_cases hk32 : k < 32
-    · have h7f : (2139062143 : Nat).testBit k = true := by
-        have hfin : ∀ i : Fin 32, (2155905152 : Nat).testBit i.val = false → (2139062143 : Nat).testBit i.val = true := by decide
-        exact hfin ⟨k, hk32⟩ hm0
-      have hz := congrArg (fun n => n.testBit k) hm.2.2.1
-      rw [Nat.testBit_and, h7f, Bool.and_true, Nat.zero_testBit] at hz
-      exact hz
-    · have hlt32 : (swiss_map_swiss_swar_empty4_typed (w : Int)).toNat < 2 ^ 32 := by
-        have h0 := hm.1; have h1 := hm.2.1; omega
-      exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hlt32 (Nat.pow_le_pow_right (by omega) (by omega)))
-
-/-- Theorem 7 (Available-Slot Mask): on every valid control word, `swiss-swar-avail4(w)` marks
-    exactly EMPTY (128) or DELETED (254) lanes at bit `8*j + 7`. -/
-theorem swar_avail_valid_exact (w : Nat) (hv : IsValidCtrlWord4 w) :
-    let m := swiss_map_swiss_swar_avail4_typed (w : Int)
-    0 ≤ m ∧ m < 4294967296 ∧
-    (∀ j : Nat, j < 4 →
-      (((m.toNat >>> (8 * j + 7)) &&& 1 = 1) ↔ (byteLane w j = 128 ∨ byteLane w j = 254))) := by
-  have hw := hv.1
-  have hm : swiss_map_swiss_swar_avail4_typed (w : Int) = ((w &&& 2155905152 : Nat) : Int) := by
-    unfold swiss_map_swiss_swar_avail4_typed
-    have hc80 : (2155905152 : Int) = ((2155905152 : Nat) : Int) := rfl
-    rw [hc80]
-    exact fxAnd_nat (by omega) (by omega)
-  have hlt : w &&& 2155905152 < 4294967296 := Nat.lt_of_le_of_lt Nat.and_le_left hw
-  dsimp only
-  rw [hm]
-  refine ⟨by omega, by omega, ?_⟩
-  intro j hj
-  simp only [Int.toNat_natCast]
-  have hbit : (((w &&& 2155905152) >>> (8 * j + 7)) &&& 1 = 1) ↔ (w &&& 2155905152).testBit (8 * j + 7) = true := by
-    rw [Nat.testBit, Nat.one_and_eq_mod_two, Nat.and_one_is_mod]
-    have hlt2 : ((w &&& 2155905152) >>> (8 * j + 7)) % 2 < 2 := Nat.mod_lt _ (by omega)
-    cases hrem : ((w &&& 2155905152) >>> (8 * j + 7)) % 2 with
-    | zero => decide
-    | succ m =>
-      have hm0 : m = 0 := by omega
-      subst hm0; decide
-  rw [hbit, Nat.testBit_and]
-  have hhi : (2155905152 : Nat).testBit (8 * j + 7) = true := by
-    match j with | 0 => decide | 1 => decide | 2 => decide | 3 => decide | j + 4 => omega
-  rw [hhi, Bool.and_true]
-  have hbl7 : (byteLane w j).testBit 7 = w.testBit (8 * j + 7) := by
-    unfold byteLane; rw [Nat.testBit_and, Nat.testBit_shiftRight]
-    have h255 : (255 : Nat).testBit 7 = true := by decide
-    rw [h255, Bool.and_true]
-  rw [← hbl7, valid_ctrl_bit7 (byteLane w j) (hv.2 j hj), decide_eq_true_eq]
-
-/-! ## Section 4: 16-Lane Pack & Trailing-Zero Lane Bijection -/
-
-/-- Packed bit position in `swiss-pack16` for 16-byte group slot `s in 0..15`. -/
-def packBitPos (s : Nat) : Nat := 8 * (s % 4) + (s / 4)
-
-/-- Theorem 9: `swiss-pack16` maps every 16-byte group slot `s in 0..15` to a distinct bit position
-    `packBitPos s`, zeroes all non-slot bits (`(p.toNat &&& 252645135) = p.toNat`), and
-    `swiss-lane16-of-tz (packBitPos s) = s` is its exact left inverse. -/
-theorem pack16_lane16_exact (m0 m1 m2 m3 : Nat)
-    (h0 : m0 < 4294967296) (h1 : m1 < 4294967296) (h2 : m2 < 4294967296) (h3 : m3 < 4294967296) :
-    let p := swiss_map_swiss_pack16_typed (m0 : Int) (m1 : Int) (m2 : Int) (m3 : Int)
-    0 ≤ p ∧ p < 268435456 ∧
-    (p.toNat &&& 252645135) = p.toNat ∧
-    (∀ s : Nat, s < 16 →
-      swiss_map_swiss_lane16_of_tz_typed ((packBitPos s : Nat) : Int) = (s : Int) ∧
-      p.toNat.testBit (packBitPos s) =
-        (match s / 4 with
-         | 0 => m0.testBit (8 * (s % 4) + 7)
-         | 1 => m1.testBit (8 * (s % 4) + 7)
-         | 2 => m2.testBit (8 * (s % 4) + 7)
-         | _ => m3.testBit (8 * (s % 4) + 7))) := by
-  have hsh0 : aFxShrInt (m0 : Int) 7 = ((m0 >>> 7 : Nat) : Int) := fxShr_nat (a := m0) (s := 7) (by omega) (by omega)
-  have hsh1 : aFxShrInt (m1 : Int) 6 = ((m1 >>> 6 : Nat) : Int) := fxShr_nat (a := m1) (s := 6) (by omega) (by omega)
-  have hsh2 : aFxShrInt (m2 : Int) 5 = ((m2 >>> 5 : Nat) : Int) := fxShr_nat (a := m2) (s := 5) (by omega) (by omega)
-  have hsh3 : aFxShrInt (m3 : Int) 4 = ((m3 >>> 4 : Nat) : Int) := fxShr_nat (a := m3) (s := 4) (by omega) (by omega)
-  have ha0 : aFxAndInt ((m0 >>> 7 : Nat) : Int) 16843009 = (((m0 >>> 7) &&& 16843009 : Nat) : Int) :=
-    fxAnd_nat (a := m0 >>> 7) (b := 16843009) (by rw [Nat.shiftRight_eq_div_pow]; omega) (by omega)
-  have ha1 : aFxAndInt ((m1 >>> 6 : Nat) : Int) 33686018 = (((m1 >>> 6) &&& 33686018 : Nat) : Int) :=
-    fxAnd_nat (a := m1 >>> 6) (b := 33686018) (by rw [Nat.shiftRight_eq_div_pow]; omega) (by omega)
-  have ha2 : aFxAndInt ((m2 >>> 5 : Nat) : Int) 67372036 = (((m2 >>> 5) &&& 67372036 : Nat) : Int) :=
-    fxAnd_nat (a := m2 >>> 5) (b := 67372036) (by rw [Nat.shiftRight_eq_div_pow]; omega) (by omega)
-  have ha3 : aFxAndInt ((m3 >>> 4 : Nat) : Int) 134744072 = (((m3 >>> 4) &&& 134744072 : Nat) : Int) :=
-    fxAnd_nat (a := m3 >>> 4) (b := 134744072) (by rw [Nat.shiftRight_eq_div_pow]; omega) (by omega)
-  have hb0 : (m0 >>> 7) &&& 16843009 < 268435456 := Nat.lt_of_le_of_lt Nat.and_le_right (by omega)
-  have hb1 : (m1 >>> 6) &&& 33686018 < 268435456 := Nat.lt_of_le_of_lt Nat.and_le_right (by omega)
-  have hb2 : (m2 >>> 5) &&& 67372036 < 268435456 := Nat.lt_of_le_of_lt Nat.and_le_right (by omega)
-  have hb3 : (m3 >>> 4) &&& 134744072 < 268435456 := Nat.lt_of_le_of_lt Nat.and_le_right (by omega)
-  have hp : swiss_map_swiss_pack16_typed (m0 : Int) (m1 : Int) (m2 : Int) (m3 : Int) =
-      ((((((m0 >>> 7) &&& 16843009) ||| ((m1 >>> 6) &&& 33686018)) |||
-        ((m2 >>> 5) &&& 67372036)) ||| ((m3 >>> 4) &&& 134744072) : Nat) : Int) := by
-    unfold swiss_map_swiss_pack16_typed
-    have hb01 : ((m0 >>> 7) &&& 16843009) ||| ((m1 >>> 6) &&& 33686018) < 268435456 :=
-      Nat.or_lt_two_pow (n := 28) hb0 hb1
-    have hb012 : (((m0 >>> 7) &&& 16843009) ||| ((m1 >>> 6) &&& 33686018)) ||| ((m2 >>> 5) &&& 67372036) < 268435456 :=
-      Nat.or_lt_two_pow (n := 28) hb01 hb2
-    rw [hsh0, hsh1, hsh2, hsh3, ha0, ha1, ha2, ha3,
-        fxOr_nat (by omega) (by omega), fxOr_nat (by omega) (by omega), fxOr_nat (by omega) (by omega)]
-  dsimp only
-  rw [hp]
-  have hb01 : ((m0 >>> 7) &&& 16843009) ||| ((m1 >>> 6) &&& 33686018) < 268435456 :=
-    Nat.or_lt_two_pow (n := 28) hb0 hb1
-  have hb012 : (((m0 >>> 7) &&& 16843009) ||| ((m1 >>> 6) &&& 33686018)) ||| ((m2 >>> 5) &&& 67372036) < 268435456 :=
-    Nat.or_lt_two_pow (n := 28) hb01 hb2
-  have hlt28 : (((((m0 >>> 7) &&& 16843009) ||| ((m1 >>> 6) &&& 33686018)) |||
-                ((m2 >>> 5) &&& 67372036)) ||| ((m3 >>> 4) &&& 134744072)) < 268435456 :=
-    Nat.or_lt_two_pow (n := 28) hb012 hb3
-  refine ⟨by omega, by omega, ?_, ?_⟩
-  · simp only [Int.toNat_natCast]
-    apply Nat.eq_of_testBit_eq; intro k
-    simp only [Nat.testBit_and, Nat.testBit_or]
-    by_cases hk28 : k < 28
-    · have hsub : ∀ i : Fin 28, (252645135 : Nat).testBit i.val = false →
-          (16843009 : Nat).testBit i.val = false ∧
-          (33686018 : Nat).testBit i.val = false ∧
-          (67372036 : Nat).testBit i.val = false ∧
-          (134744072 : Nat).testBit i.val = false := by decide
-      cases hm : (252645135 : Nat).testBit k
-      · have hs := hsub ⟨k, hk28⟩ hm
-        rw [hs.1, hs.2.1, hs.2.2.1, hs.2.2.2]; simp
-      · simp
-    · have hlt : (252645135 : Nat) < 2 ^ k :=
-        Nat.lt_of_lt_of_le (by decide : 252645135 < 2 ^ 28) (Nat.pow_le_pow_right (by omega) (by omega))
-      have h0' : (16843009 : Nat).testBit k = false :=
-        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by decide : 16843009 < 2 ^ 28) (Nat.pow_le_pow_right (by omega) (by omega)))
-      have h1' : (33686018 : Nat).testBit k = false :=
-        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by decide : 33686018 < 2 ^ 28) (Nat.pow_le_pow_right (by omega) (by omega)))
-      have h2' : (67372036 : Nat).testBit k = false :=
-        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by decide : 67372036 < 2 ^ 28) (Nat.pow_le_pow_right (by omega) (by omega)))
-      have h3' : (134744072 : Nat).testBit k = false :=
-        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by decide : 134744072 < 2 ^ 28) (Nat.pow_le_pow_right (by omega) (by omega)))
-      rw [h0', h1', h2', h3']; simp
-  · intro s hs
+private theorem simdEq16MaskGo_spec (ctrl : Nat → Nat) (base tag : Nat) :
+    ∀ n : Nat,
+      simdEq16MaskGo ctrl base tag n < 2 ^ n ∧
+      (∀ j : Nat, (simdEq16MaskGo ctrl base tag n).testBit j =
+        (decide (j < n) && decide (ctrl (base + j) % 256 = tag % 256))) := by
+  intro n
+  induction n with
+  | zero =>
+    refine ⟨by simp [simdEq16MaskGo], fun j => by simp [simdEq16MaskGo]⟩
+  | succ k ih =>
+    rcases ih with ⟨hlt, htb⟩
+    have hlt1 : simdEq16MaskGo ctrl base tag k < 2 ^ (k + 1) :=
+      Nat.lt_of_lt_of_le hlt (Nat.pow_le_pow_right (by omega) (by omega))
+    have hsh : 1 <<< k < 2 ^ (k + 1) := by
+      rw [Nat.shiftLeft_eq, Nat.one_mul, Nat.pow_succ]; omega
     constructor
-    · unfold swiss_map_swiss_lane16_of_tz_typed packBitPos
-      have hbp : 8 * (s % 4) + s / 4 < 32 := by omega
-      have hmod4 : (8 * (s % 4) + s / 4) &&& 3 = s / 4 := by
-        have h3 : (8 * (s % 4) + s / 4) &&& 3 = (8 * (s % 4) + s / 4) % 4 :=
-          Nat.and_two_pow_sub_one_eq_mod (8 * (s % 4) + s / 4) 2
-        rw [h3]; omega
-      have hdiv8 : (8 * (s % 4) + s / 4) >>> 3 = s % 4 := by
-        have h8 : 2 ^ 3 = 8 := by decide
-        rw [Nat.shiftRight_eq_div_pow, h8]; omega
-      have ha3' : aFxAndInt ((8 * (s % 4) + s / 4 : Nat) : Int) 3 = ((s / 4 : Nat) : Int) := by
-        have h := fxAnd_nat (a := 8 * (s % 4) + s / 4) (b := 3) (by omega) (by omega)
-        rw [hmod4] at h; exact h
-      have hsh2' : aFxShlInt ((s / 4 : Nat) : Int) 2 = (((s / 4) * 4 : Nat) : Int) := by
-        have h4 : 2 ^ 2 = 4 := by decide
-        have h := fxShl_nat (a := s / 4) (s := 2) (by omega) (by omega) (by rw [Nat.shiftLeft_eq, h4]; omega)
-        rw [Nat.shiftLeft_eq, h4] at h; exact h
-      have hsr3' : aFxShrInt ((8 * (s % 4) + s / 4 : Nat) : Int) 3 = ((s % 4 : Nat) : Int) := by
-        have h := fxShr_nat (a := 8 * (s % 4) + s / 4) (s := 3) (by omega) (by omega)
-        rw [hdiv8] at h; exact h
-      rw [ha3', hsh2', hsr3', fxAdd_nat (by omega)]
-      apply congrArg (fun n : Nat => (n : Int))
-      omega
-    · simp only [Int.toNat_natCast, Nat.testBit_or, Nat.testBit_and, Nat.testBit_shiftRight]
-      have hfin : ∀ i : Fin 16,
-          ((16843009 : Nat).testBit (packBitPos i.val) = decide (i.val / 4 = 0)) ∧
-          ((33686018 : Nat).testBit (packBitPos i.val) = decide (i.val / 4 = 1)) ∧
-          ((67372036 : Nat).testBit (packBitPos i.val) = decide (i.val / 4 = 2)) ∧
-          ((134744072 : Nat).testBit (packBitPos i.val) = decide (i.val / 4 = 3)) := by decide
-      have hc := hfin ⟨s, hs⟩
-      rw [hc.1, hc.2.1, hc.2.2.1, hc.2.2.2]
-      have hs4 : s / 4 = 0 ∨ s / 4 = 1 ∨ s / 4 = 2 ∨ s / 4 = 3 := by omega
-      unfold packBitPos
-      rcases hs4 with hq | hq | hq | hq
-      · rw [hq]
-        have h0 : decide (0 = 0) = true := by decide
-        have h1 : decide (0 = 1) = false := by decide
-        have h2 : decide (0 = 2) = false := by decide
-        have h3 : decide (0 = 3) = false := by decide
-        rw [h0, h1, h2, h3]; simp only [Bool.and_true, Bool.and_false, Bool.or_false, Bool.false_or]
-        apply congrArg m0.testBit; omega
-      · rw [hq]
-        have h0 : decide (1 = 0) = false := by decide
-        have h1 : decide (1 = 1) = true := by decide
-        have h2 : decide (1 = 2) = false := by decide
-        have h3 : decide (1 = 3) = false := by decide
-        rw [h0, h1, h2, h3]; simp only [Bool.and_true, Bool.and_false, Bool.or_false, Bool.false_or]
-        apply congrArg m1.testBit; omega
-      · rw [hq]
-        have h0 : decide (2 = 0) = false := by decide
-        have h1 : decide (2 = 1) = false := by decide
-        have h2 : decide (2 = 2) = true := by decide
-        have h3 : decide (2 = 3) = false := by decide
-        rw [h0, h1, h2, h3]; simp only [Bool.and_true, Bool.and_false, Bool.or_false, Bool.false_or]
-        apply congrArg m2.testBit; omega
-      · rw [hq]
-        have h0 : decide (3 = 0) = false := by decide
-        have h1 : decide (3 = 1) = false := by decide
-        have h2 : decide (3 = 2) = false := by decide
-        have h3 : decide (3 = 3) = true := by decide
-        rw [h0, h1, h2, h3]; simp only [Bool.and_true, Bool.and_false, Bool.or_false, Bool.false_or]
-        apply congrArg m3.testBit; omega
+    · simp only [simdEq16MaskGo]
+      split
+      · exact Nat.or_lt_two_pow hlt1 hsh
+      · exact hlt1
+    · intro j
+      simp only [simdEq16MaskGo]
+      by_cases heq : ctrl (base + k) % 256 = tag % 256
+      · simp only [heq, ↓reduceIte, Nat.testBit_or, htb, testBit_one_shl]
+        by_cases hjk : j = k
+        · subst hjk; simp [heq]
+        · have hne : k ≠ j := Ne.symm hjk
+          have hlt_iff : decide (j < k) = decide (j < k + 1) := by
+            by_cases h1 : j < k <;> simp [h1, show j < k + 1 ↔ j < k by omega]
+          simp [hne, hlt_iff]
+      · simp only [heq, ↓reduceIte, htb]
+        by_cases hjk : j = k
+        · subst hjk; simp [heq]
+        · have hlt_iff : decide (j < k) = decide (j < k + 1) := by
+            by_cases h1 : j < k <;> simp [h1, show j < k + 1 ↔ j < k by omega]
+          simp [hlt_iff]
 
-/-- Theorem 10 (Production 1-XOR 16-Byte Match Mask): the exact production `sw-pack-cm16` formula
-    over four `sw-nm4` non-match words equals `swiss-pack16` over four exact `swar-match4` words,
-    keeps all non-slot bits 0 (`(cm.toNat &&& 252645135) = cm.toNat`), and sets bit `packBitPos s`
-    iff control byte `s` of the 16-byte group equals `tag`. -/
-theorem pack_cm16_exact (w0 w1 w2 w3 tag : Nat)
-    (h0 : w0 < 4294967296) (h1 : w1 < 4294967296) (h2 : w2 < 4294967296) (h3 : w3 < 4294967296)
-    (ht : tag < 256) :
-    let pat := ((tag * 16843009 : Nat) : Int)
-    let cm := swiss_map_swiss_pack_cm16_typed
-      (swiss_map_swiss_swar_nm4_typed (w0 : Int) pat)
-      (swiss_map_swiss_swar_nm4_typed (w1 : Int) pat)
-      (swiss_map_swiss_swar_nm4_typed (w2 : Int) pat)
-      (swiss_map_swiss_swar_nm4_typed (w3 : Int) pat)
-    let p := swiss_map_swiss_pack16_typed
-      (swiss_map_swiss_swar_match4_typed (w0 : Int) (tag : Int))
-      (swiss_map_swiss_swar_match4_typed (w1 : Int) (tag : Int))
-      (swiss_map_swiss_swar_match4_typed (w2 : Int) (tag : Int))
-      (swiss_map_swiss_swar_match4_typed (w3 : Int) (tag : Int))
-    cm = p ∧
-    0 ≤ cm ∧ cm < 268435456 ∧
-    (cm.toNat &&& 252645135) = cm.toNat ∧
-    (∀ s : Nat, s < 16 →
-      (cm.toNat.testBit (packBitPos s) = true ↔
-        (match s / 4 with
-         | 0 => byteLane w0 (s % 4)
-         | 1 => byteLane w1 (s % 4)
-         | 2 => byteLane w2 (s % 4)
-         | _ => byteLane w3 (s % 4)) = tag)) := by
-  have swar_nm4_lt_u32 : ∀ (w t : Nat), w < 4294967296 → t < 256 →
-      let pat := t * 16843009
-      let nm := swiss_map_swiss_swar_nm4_typed (w : Int) (pat : Int)
-      0 ≤ nm ∧ nm < 4294967296 ∧
-      (∀ j : Nat, j < 4 →
-        nm.toNat.testBit (8 * j + 7) = !(swiss_map_swiss_swar_match4_typed (w : Int) (t : Int)).toNat.testBit (8 * j + 7)) := by
-    intro w t hw ht
-    have hpat_lt : t * 16843009 < 4294967296 := by omega
-    have hpat_fx : aFxMulInt (aFxAndInt (t : Int) 255) 16843009 = ((t * 16843009 : Nat) : Int) := by
-      have ht255 : t &&& 255 = t := by
-        rw [Nat.and_two_pow_sub_one_eq_mod (n := 8)]; exact Nat.mod_eq_of_lt ht
-      have h1 : aFxAndInt (t : Int) 255 = (t : Int) := by
-        have h := fxAnd_nat (a := t) (b := 255) (by omega) (by omega)
-        rw [ht255] at h; exact h
-      rw [h1]
-      exact fxMul_nat (a := t) (b := 16843009) (by omega) (by omega) (by omega)
-    have hnm_nat : ∃ u : Nat, u < 4294967296 ∧ swiss_map_swiss_swar_nm4_typed (w : Int) ((t * 16843009 : Nat) : Int) = (u : Int) := by
-      unfold swiss_map_swiss_swar_nm4_typed; dsimp only
-      rw [fxXor_nat hw hpat_lt]
-      have hx_lt : w ^^^ (t * 16843009) < 4294967296 := Nat.xor_lt_two_pow (n := 32) hw hpat_lt
-      have hc7f : (2139062143 : Int) = ((2139062143 : Nat) : Int) := rfl
-      rw [hc7f, fxAnd_nat (a := w ^^^ (t * 16843009)) (b := 2139062143) (by omega) (by omega)]
-      have ha_le : (w ^^^ (t * 16843009)) &&& 2139062143 ≤ 2139062143 := Nat.and_le_right
-      rw [fxAdd_nat (a := (w ^^^ (t * 16843009)) &&& 2139062143) (b := 2139062143) (by omega)]
-      have hs_lt : ((w ^^^ (t * 16843009)) &&& 2139062143) + 2139062143 < 4294967296 := by omega
-      rw [fxOr_nat hs_lt hx_lt]
-      exact ⟨_, Nat.or_lt_two_pow (n := 32) hs_lt hx_lt, rfl⟩
-    rcases hnm_nat with ⟨u, hu_lt, hu_eq⟩
-    dsimp only
-    rw [hu_eq]
-    refine ⟨by omega, by omega, ?_⟩
+private theorem simdMsb16MaskGo_spec (ctrl : Nat → Nat) (base : Nat) :
+    ∀ n : Nat,
+      simdMsb16MaskGo ctrl base n < 2 ^ n ∧
+      (∀ j : Nat, (simdMsb16MaskGo ctrl base n).testBit j =
+        (decide (j < n) && swiss_map_swiss_ctrl_msb_p_typed ((ctrl (base + j) % 256 : Nat) : Int))) := by
+  intro n
+  induction n with
+  | zero =>
+    refine ⟨by simp [simdMsb16MaskGo], fun j => by simp [simdMsb16MaskGo]⟩
+  | succ k ih =>
+    rcases ih with ⟨hlt, htb⟩
+    have hlt1 : simdMsb16MaskGo ctrl base k < 2 ^ (k + 1) :=
+      Nat.lt_of_lt_of_le hlt (Nat.pow_le_pow_right (by omega) (by omega))
+    have hsh : 1 <<< k < 2 ^ (k + 1) := by
+      rw [Nat.shiftLeft_eq, Nat.one_mul, Nat.pow_succ]; omega
+    constructor
+    · simp only [simdMsb16MaskGo]
+      split
+      · exact Nat.or_lt_two_pow hlt1 hsh
+      · exact hlt1
+    · intro j
+      simp only [simdMsb16MaskGo]
+      cases hmsb : swiss_map_swiss_ctrl_msb_p_typed ((ctrl (base + k) % 256 : Nat) : Int)
+      · simp only [Bool.false_eq_true, ↓reduceIte, htb]
+        by_cases hjk : j = k
+        · subst hjk
+          simp only [Nat.lt_irrefl, decide_false, Bool.false_and, Nat.lt_succ_self, decide_true,
+                     Bool.true_and, hmsb]
+        · have hlt_iff : decide (j < k) = decide (j < k + 1) := by
+            by_cases h1 : j < k <;> simp [h1, show j < k + 1 ↔ j < k by omega]
+          rw [hlt_iff]
+      · simp only [↓reduceIte, Nat.testBit_or, htb, testBit_one_shl]
+        by_cases hjk : j = k
+        · subst hjk
+          simp only [Nat.lt_irrefl, decide_false, Bool.false_and, decide_true, Bool.false_or,
+                     Nat.lt_succ_self, Bool.true_and, hmsb]
+        · have hne : decide (k = j) = false := decide_eq_false (Ne.symm hjk)
+          have hlt_iff : decide (j < k) = decide (j < k + 1) := by
+            by_cases h1 : j < k <;> simp [h1, show j < k + 1 ↔ j < k by omega]
+          rw [hne, Bool.or_false, hlt_iff]
+
+private theorem exists_testBit_of_pos_pow :
+    ∀ (n m : Nat), 0 < m → m < 2 ^ n → ∃ j : Nat, j < n ∧ m.testBit j = true := by
+  intro n
+  induction n with
+  | zero => intro m hm0 hlt; simp at hlt; omega
+  | succ k ih =>
+    intro m hm0 hlt
+    by_cases hodd : m % 2 = 1
+    · refine ⟨0, Nat.zero_lt_succ k, ?_⟩
+      simp only [Nat.testBit, Nat.shiftRight_zero, Nat.one_and_eq_mod_two, hodd]; decide
+    · have hdiv_pos : 0 < m / 2 := by omega
+      have hdiv_lt : m / 2 < 2 ^ k := by rw [Nat.pow_succ] at hlt; omega
+      rcases ih (m / 2) hdiv_pos hdiv_lt with ⟨j, hj, htb⟩
+      refine ⟨j + 1, Nat.succ_lt_succ hj, ?_⟩
+      rw [Nat.testBit_succ]; exact htb
+
+private theorem exists_testBit_of_pos {m : Nat} (hm0 : 0 < m) (hm16 : m < 65536) :
+    ∃ j : Nat, j < 16 ∧ m.testBit j = true := by
+  have h216 : 2 ^ 16 = 65536 := by decide
+  exact exists_testBit_of_pos_pow 16 m hm0 (by rw [h216]; exact hm16)
+
+/-- Theorem 7 (Abstract `u8-vec-eq16-mask` Model Spec): bit `j in 0..15` is 1 iff
+    `ctrl[base + j] % 256 = tag % 256`, bits `>= 16` are 0, and `mask != 0` iff some lane matches. -/
+theorem simd16_eq_mask_exact (ctrl : Nat → Nat) (base tag : Nat) :
+    let m := simdEq16Mask ctrl base tag
+    m < 65536 ∧
+    (∀ j : Nat, j < 16 → (m.testBit j = true ↔ ctrl (base + j) % 256 = tag % 256)) ∧
+    (∀ j : Nat, 16 ≤ j → m.testBit j = false) ∧
+    (m ≠ 0 ↔ ∃ j : Nat, j < 16 ∧ ctrl (base + j) % 256 = tag % 256) := by
+  have hsp := simdEq16MaskGo_spec ctrl base tag 16
+  have h216 : 2 ^ 16 = 65536 := by decide
+  dsimp only [simdEq16Mask]
+  refine ⟨by rw [← h216]; exact hsp.1, ?_, ?_, ?_⟩
+  · intro j hj
+    rw [hsp.2 j]; simp [hj]
+  · intro j hj
+    rw [hsp.2 j]; have hnot : decide (j < 16) = false := decide_eq_false (by omega); rw [hnot]; rfl
+  · constructor
+    · intro hne
+      have hpos : 0 < simdEq16MaskGo ctrl base tag 16 := Nat.pos_of_ne_zero hne
+      rcases exists_testBit_of_pos hpos (by rw [← h216]; exact hsp.1) with ⟨j, hj, htb⟩
+      refine ⟨j, hj, ?_⟩
+      rw [hsp.2 j] at htb; simp [hj] at htb; exact htb
+    · rintro ⟨j, hj, heq⟩ h0
+      have htb := hsp.2 j
+      rw [h0, Nat.zero_testBit] at htb
+      simp [hj, heq] at htb
+
+/-- All 16 bytes of control group `ctrl[base .. base + 15]` are valid SwissTable control bytes. -/
+def ValidCtrlGroup16 (ctrl : Nat → Nat) (base : Nat) : Prop :=
+  ∀ j : Nat, j < 16 → IsValidCtrlByte (ctrl (base + j))
+
+/-- Theorem 8 (Abstract `u8-vec-msb16-mask` Model Spec): on every valid 16-byte control group,
+    `simdMsb16Mask ctrl base < 65536`, bit `j < 16` is 1 iff `ctrl[base + j]` is EMPTY (128) or
+    DELETED (254) (bit 7 == 1), and bits `>= 16` are 0. -/
+theorem simd16_msb_mask_exact (ctrl : Nat → Nat) (base : Nat) (hv : ValidCtrlGroup16 ctrl base) :
+    let av := simdMsb16Mask ctrl base
+    av < 65536 ∧
+    (∀ j : Nat, j < 16 →
+      (av.testBit j = true ↔
+        swiss_map_swiss_ctrl_empty_p_typed (ctrl (base + j) : Int) = true ∨
+        swiss_map_swiss_ctrl_deleted_p_typed (ctrl (base + j) : Int) = true)) ∧
+    (∀ j : Nat, 16 ≤ j → av.testBit j = false) := by
+  have hsp := simdMsb16MaskGo_spec ctrl base 16
+  have h216 : 2 ^ 16 = 65536 := by decide
+  dsimp only [simdMsb16Mask]
+  refine ⟨by rw [← h216]; exact hsp.1, ?_, ?_⟩
+  · intro j hj
+    have hvj := hv j hj
+    have hlt256 : ctrl (base + j) < 256 := by rcases hvj with h | h | h <;> omega
+    rw [hsp.2 j, Nat.mod_eq_of_lt hlt256]
+    simp only [hj, decide_true, Bool.true_and]
+    exact (ctrl_msb_iff_avail (ctrl (base + j)) hvj).2.1
+  · intro j hj
+    rw [hsp.2 j]; have hnot : decide (j < 16) = false := decide_eq_false (by omega); rw [hnot]; rfl
+
+/-- Theorem 9 (Extracted DELETED Mask Combinator Exactness): on every valid 16-byte control group,
+    extracted `swiss-mask16-deleted (msb16, eq16 CTRL-EMPTY)` has bit `j < 16` set iff
+    `ctrl[base + j] == CTRL-DELETED (254)`, and all bits `>= 16` are 0. -/
+theorem simd16_deleted_mask_exact (ctrl : Nat → Nat) (base : Nat) (hv : ValidCtrlGroup16 ctrl base) :
+    let av := simdMsb16Mask ctrl base
+    let em := simdEq16Mask ctrl base swiss_map_ctrl_empty_typed.toNat
+    let dm := swiss_map_swiss_mask16_deleted_typed (av : Int) (em : Int)
+    0 ≤ dm ∧ dm < 65536 ∧
+    (∀ j : Nat, j < 16 →
+      (dm.toNat.testBit j = true ↔ swiss_map_swiss_ctrl_deleted_p_typed (ctrl (base + j) : Int) = true)) ∧
+    (∀ j : Nat, 16 ≤ j → dm.toNat.testBit j = false) := by
+  have hem_tag : swiss_map_ctrl_empty_typed.toNat = 128 := rfl
+  have hav := simd16_msb_mask_exact ctrl base hv
+  have hem := simd16_eq_mask_exact ctrl base 128
+  dsimp only
+  rw [hem_tag]
+  unfold swiss_map_swiss_mask16_deleted_typed
+  rw [fxXor_nat (by omega) (by omega)]
+  have hlt16 : simdMsb16Mask ctrl base ^^^ simdEq16Mask ctrl base 128 < 65536 :=
+    Nat.xor_lt_two_pow (n := 16) hav.1 hem.1
+  refine ⟨by omega, by omega, ?_, ?_⟩
+  · intro j hj
+    rw [Int.toNat_natCast, Nat.testBit_xor]
+    have hvj := hv j hj
+    have hlt256 : ctrl (base + j) < 256 := by rcases hvj with h | h | h <;> omega
+    have hav_j := hav.2.1 j hj
+    have hem_j := hem.2.1 j hj
+    have hpart := ctrl_states_disjoint_partition (ctrl (base + j)) hvj
+    have hem_iff : (simdEq16Mask ctrl base 128).testBit j = true ↔
+        swiss_map_swiss_ctrl_empty_p_typed (ctrl (base + j) : Int) = true := by
+      rw [hem_j, Nat.mod_eq_of_lt hlt256]
+      unfold swiss_map_swiss_ctrl_empty_p_typed
+      rw [fxWrap_nat (by omega), fxWrap_eq_self (n := 128) (by simp [aFxHalf]) (by simp [aFxHalf]),
+          decide_eq_true_eq]
+      have h128 : 128 % 256 = 128 := by decide
+      rw [h128]; omega
+    cases hb1 : (simdMsb16Mask ctrl base).testBit j <;>
+    cases hb2 : (simdEq16Mask ctrl base 128).testBit j
+    · simp only [Bool.false_xor, Bool.false_eq_true, false_iff]
+      intro hd; have := hav_j.mpr (Or.inr hd); rw [hb1] at this; exact Bool.false_ne_true this
+    · exfalso
+      have he := hem_iff.mp hb2
+      have := hav_j.mpr (Or.inl he); rw [hb1] at this; exact Bool.false_ne_true this
+    · simp only [Bool.true_xor, Bool.not_false, true_iff]
+      rcases hav_j.mp hb1 with he | hd
+      · exfalso; have := hem_iff.mpr he; rw [hb2] at this; exact Bool.false_ne_true this
+      · exact hd
+    · simp only [Bool.true_xor, Bool.not_true, Bool.false_eq_true, false_iff]
+      intro hd; have he := hem_iff.mp hb2; exact hpart.2.2.2 ⟨he, hd⟩
+  · intro j hj
+    rw [Int.toNat_natCast, Nat.testBit_xor, hav.2.2 j hj, hem.2.2.1 j hj]; rfl
+
+/-- Theorem 10 (Extracted FULL Mask Combinator Exactness): on every valid 16-byte control group,
+    extracted `swiss-mask16-full (msb16)` has bit `j < 16` set iff
+    `swiss-ctrl-full?(ctrl[base + j])`, and all bits `>= 16` are 0. -/
+theorem simd16_full_mask_exact (ctrl : Nat → Nat) (base : Nat) (hv : ValidCtrlGroup16 ctrl base) :
+    let av := simdMsb16Mask ctrl base
+    let fm := swiss_map_swiss_mask16_full_typed (av : Int)
+    0 ≤ fm ∧ fm < 65536 ∧
+    (∀ j : Nat, j < 16 →
+      (fm.toNat.testBit j = true ↔ swiss_map_swiss_ctrl_full_p_typed (ctrl (base + j) : Int) = true)) ∧
+    (∀ j : Nat, 16 ≤ j → fm.toNat.testBit j = false) := by
+  have hav := simd16_msb_mask_exact ctrl base hv
+  dsimp only
+  unfold swiss_map_swiss_mask16_full_typed
+  have hxor : aFxXorInt (simdMsb16Mask ctrl base : Int) 65535 =
+      ((simdMsb16Mask ctrl base ^^^ 65535 : Nat) : Int) :=
+    fxXor_nat (a := simdMsb16Mask ctrl base) (b := 65535) (by omega) (by omega)
+  rw [hxor]
+  have hlt16 : simdMsb16Mask ctrl base ^^^ 65535 < 65536 :=
+    Nat.xor_lt_two_pow (n := 16) hav.1 (by omega)
+  have h65535_lt : ∀ j : Nat, j < 16 → (65535 : Nat).testBit j = true := by
     intro j hj
-    simp only [Int.toNat_natCast]
-    have hm_eq : swiss_map_swiss_swar_match4_typed (w : Int) (t : Int) = (((u &&& 2155905152) ^^^ 2155905152 : Nat) : Int) := by
-      unfold swiss_map_swiss_swar_match4_typed; dsimp only
-      rw [hpat_fx, hu_eq]
-      have hc80 : (2155905152 : Int) = ((2155905152 : Nat) : Int) := rfl
-      rw [hc80, fxAnd_nat (by omega) (by omega)]
-      exact fxXor_nat (Nat.lt_of_le_of_lt Nat.and_le_left hu_lt) (by omega)
-    rw [hm_eq, Int.toNat_natCast, Nat.testBit_xor, Nat.testBit_and]
-    have h80 : (2155905152 : Nat).testBit (8 * j + 7) = true := by
-      match j with | 0 => decide | 1 => decide | 2 => decide | 3 => decide | j + 4 => omega
-    rw [h80, Bool.and_true]
-    cases (u.testBit (8 * j + 7)) <;> rfl
-  have hn0 := swar_nm4_lt_u32 w0 tag h0 ht
-  have hn1 := swar_nm4_lt_u32 w1 tag h1 ht
-  have hn2 := swar_nm4_lt_u32 w2 tag h2 ht
-  have hn3 := swar_nm4_lt_u32 w3 tag h3 ht
-  have hm0 := swar_match_exact w0 tag h0 ht
-  have hm1 := swar_match_exact w1 tag h1 ht
-  have hm2 := swar_match_exact w2 tag h2 ht
-  have hm3 := swar_match_exact w3 tag h3 ht
-  dsimp only at hn0 hn1 hn2 hn3 hm0 hm1 hm2 hm3 ⊢
-  let n0 := (swiss_map_swiss_swar_nm4_typed (w0 : Int) ((tag * 16843009 : Nat) : Int)).toNat
-  let n1 := (swiss_map_swiss_swar_nm4_typed (w1 : Int) ((tag * 16843009 : Nat) : Int)).toNat
-  let n2 := (swiss_map_swiss_swar_nm4_typed (w2 : Int) ((tag * 16843009 : Nat) : Int)).toNat
-  let n3 := (swiss_map_swiss_swar_nm4_typed (w3 : Int) ((tag * 16843009 : Nat) : Int)).toNat
-  let m0 := (swiss_map_swiss_swar_match4_typed (w0 : Int) (tag : Int)).toNat
-  let m1 := (swiss_map_swiss_swar_match4_typed (w1 : Int) (tag : Int)).toNat
-  let m2 := (swiss_map_swiss_swar_match4_typed (w2 : Int) (tag : Int)).toNat
-  let m3 := (swiss_map_swiss_swar_match4_typed (w3 : Int) (tag : Int)).toNat
-  have hen0 : swiss_map_swiss_swar_nm4_typed (w0 : Int) ((tag * 16843009 : Nat) : Int) = (n0 : Int) := by dsimp only [n0]; omega
-  have hen1 : swiss_map_swiss_swar_nm4_typed (w1 : Int) ((tag * 16843009 : Nat) : Int) = (n1 : Int) := by dsimp only [n1]; omega
-  have hen2 : swiss_map_swiss_swar_nm4_typed (w2 : Int) ((tag * 16843009 : Nat) : Int) = (n2 : Int) := by dsimp only [n2]; omega
-  have hen3 : swiss_map_swiss_swar_nm4_typed (w3 : Int) ((tag * 16843009 : Nat) : Int) = (n3 : Int) := by dsimp only [n3]; omega
-  have hem0 : swiss_map_swiss_swar_match4_typed (w0 : Int) (tag : Int) = (m0 : Int) := by dsimp only [m0]; omega
-  have hem1 : swiss_map_swiss_swar_match4_typed (w1 : Int) (tag : Int) = (m1 : Int) := by dsimp only [m1]; omega
-  have hem2 : swiss_map_swiss_swar_match4_typed (w2 : Int) (tag : Int) = (m2 : Int) := by dsimp only [m2]; omega
-  have hem3 : swiss_map_swiss_swar_match4_typed (w3 : Int) (tag : Int) = (m3 : Int) := by dsimp only [m3]; omega
-  have hp_nm := pack16_lane16_exact n0 n1 n2 n3 (by dsimp only [n0]; omega) (by dsimp only [n1]; omega)
-    (by dsimp only [n2]; omega) (by dsimp only [n3]; omega)
-  have hp_m := pack16_lane16_exact m0 m1 m2 m3 (by dsimp only [m0]; omega) (by dsimp only [m1]; omega)
-    (by dsimp only [m2]; omega) (by dsimp only [m3]; omega)
-  dsimp only at hp_nm hp_m
-  have hcm_eq : swiss_map_swiss_pack_cm16_typed (n0 : Int) (n1 : Int) (n2 : Int) (n3 : Int) =
-      (((swiss_map_swiss_pack16_typed (n0 : Int) (n1 : Int) (n2 : Int) (n3 : Int)).toNat ^^^ 252645135 : Nat) : Int) := by
-    have hdef : swiss_map_swiss_pack_cm16_typed (n0 : Int) (n1 : Int) (n2 : Int) (n3 : Int) =
-        aFxXorInt (swiss_map_swiss_pack16_typed (n0 : Int) (n1 : Int) (n2 : Int) (n3 : Int)) 252645135 := rfl
-    rw [hdef]
-    have hpn : swiss_map_swiss_pack16_typed (n0 : Int) (n1 : Int) (n2 : Int) (n3 : Int) =
-        ((swiss_map_swiss_pack16_typed (n0 : Int) (n1 : Int) (n2 : Int) (n3 : Int)).toNat : Int) := by omega
-    rw [hpn]
-    have hc : (252645135 : Int) = ((252645135 : Nat) : Int) := rfl
-    rw [hc]
-    exact fxXor_nat (by omega) (by omega)
-  have heq_cm_p : swiss_map_swiss_pack_cm16_typed (n0 : Int) (n1 : Int) (n2 : Int) (n3 : Int) =
-      swiss_map_swiss_pack16_typed (m0 : Int) (m1 : Int) (m2 : Int) (m3 : Int) := by
-    rw [hcm_eq]
-    have hpm_cast : swiss_map_swiss_pack16_typed (m0 : Int) (m1 : Int) (m2 : Int) (m3 : Int) =
-        ((swiss_map_swiss_pack16_typed (m0 : Int) (m1 : Int) (m2 : Int) (m3 : Int)).toNat : Int) := by omega
-    rw [hpm_cast]
-    apply congrArg (fun n : Nat => (n : Int))
+    have : (65535 : Nat) = 2 ^ 16 - 1 := by decide
+    rw [this, Nat.testBit_two_pow_sub_one]; exact decide_eq_true hj
+  have h65535_ge : ∀ j : Nat, 16 ≤ j → (65535 : Nat).testBit j = false := by
+    intro j hj
+    have hpow : 65536 ≤ 2 ^ j := by
+      have h16 : (65536 : Nat) = 2 ^ 16 := by decide
+      rw [h16]; exact Nat.pow_le_pow_right (by omega) hj
+    exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by omega) hpow)
+  refine ⟨by omega, by omega, ?_, ?_⟩
+  · intro j hj
+    rw [Int.toNat_natCast, Nat.testBit_xor, h65535_lt j hj]
+    have hvj := hv j hj
+    have hpart := ctrl_states_disjoint_partition (ctrl (base + j)) hvj
+    have hav_j := hav.2.1 j hj
+    cases hb : (simdMsb16Mask ctrl base).testBit j
+    · simp only [Bool.false_xor, true_iff]
+      rcases hpart.1 with hf | he | hd
+      · exact hf
+      · exfalso; have := hav_j.mpr (Or.inl he); rw [hb] at this; exact Bool.false_ne_true this
+      · exfalso; have := hav_j.mpr (Or.inr hd); rw [hb] at this; exact Bool.false_ne_true this
+    · simp only [Bool.true_xor, Bool.not_true, Bool.false_eq_true, false_iff]
+      intro hf
+      rcases hav_j.mp hb with he | hd
+      · exact hpart.2.1 ⟨hf, he⟩
+      · exact hpart.2.2.1 ⟨hf, hd⟩
+  · intro j hj
+    rw [Int.toNat_natCast, Nat.testBit_xor, hav.2.2 j hj, h65535_ge j hj]; rfl
+
+/-- Exact trailing-zero lane index `0..15` (returns `16` when no bit `< 16` is set). -/
+def ctz16From (m i : Nat) : Nat :=
+  if i ≥ 16 then 16
+  else if m.testBit i then i
+  else ctz16From m (i + 1)
+termination_by 16 - i
+
+/-- Exact `i64-ctz` lane specification on nonzero 16-bit SIMD masks. -/
+def ctz16 (m : Nat) : Nat := ctz16From m 0
+
+private theorem ctz16From_spec (m : Nat) :
+    ∀ i : Nat,
+      (∀ j : Nat, j < i → m.testBit j = false) →
+      (∃ j : Nat, i ≤ j ∧ j < 16 ∧ m.testBit j = true) →
+      let k := ctz16From m i
+      i ≤ k ∧ k < 16 ∧ m.testBit k = true ∧ (∀ j : Nat, j < k → m.testBit j = false) := by
+  intro i
+  induction hn : (16 - i) generalizing i with
+  | zero =>
+    intro _ ⟨j, hij, hj16, _⟩; omega
+  | succ d ih =>
+    intro hlow ⟨j, hij, hj16, htb⟩
+    dsimp only
+    rw [ctz16From]
+    have hnot : ¬ (i ≥ 16) := by omega
+    simp only [hnot, ↓reduceIte]
+    cases hi : m.testBit i
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      have hlow' : ∀ t : Nat, t < i + 1 → m.testBit t = false := by
+        intro t ht
+        by_cases hti : t = i
+        · subst hti; exact hi
+        · exact hlow t (by omega)
+      have hex' : ∃ t : Nat, i + 1 ≤ t ∧ t < 16 ∧ m.testBit t = true := by
+        refine ⟨j, ?_, hj16, htb⟩
+        by_cases hji : j = i
+        · subst hji; rw [hi] at htb; exact False.elim (Bool.false_ne_true htb)
+        · omega
+      have hrec := ih (i + 1) (by omega) hlow' hex'
+      exact ⟨by omega, hrec.2.1, hrec.2.2.1, hrec.2.2.2⟩
+    · simp only [↓reduceIte]
+      exact ⟨Nat.le_refl i, by omega, hi, hlow⟩
+
+private theorem testBit_sub_one_of_ctz (m k : Nat) (hk_set : m.testBit k = true)
+    (hk_low : ∀ j : Nat, j < k → m.testBit j = false) :
+    ∀ j : Nat, (m - 1).testBit j =
+      if j < k then true else if j = k then false else m.testBit j := by
+  have hm_ge : 2 ^ k ≤ m := by
+    have hne : m / 2 ^ k ≠ 0 := by
+      intro h0
+      simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, h0] at hk_set
+      exact Bool.false_ne_true hk_set
+    have hpos : 0 < m / 2 ^ k := Nat.pos_of_ne_zero hne
+    have hdiv := Nat.div_add_mod m (2 ^ k)
+    have hmul : 2 ^ k * 1 ≤ 2 ^ k * (m / 2 ^ k) := Nat.mul_le_mul_left (2 ^ k) hpos
+    omega
+  have hdvd : m % 2 ^ k = 0 := by
+    apply Nat.eq_of_testBit_eq; intro t
+    rw [Nat.testBit_mod_two_pow, Nat.zero_testBit]
+    by_cases ht : t < k
+    · simp [ht, hk_low t ht]
+    · simp [ht]
+  have hodd : (m / 2 ^ k) % 2 = 1 := by
+    simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, Nat.one_and_eq_mod_two] at hk_set
+    have hlt2 : (m / 2 ^ k) % 2 < 2 := Nat.mod_lt _ (by omega)
+    cases hrem : (m / 2 ^ k) % 2 with
+    | zero => rw [hrem] at hk_set; exact False.elim (Bool.false_ne_true hk_set)
+    | succ r => rw [hrem] at hlt2; omega
+  let q := m / 2 ^ k
+  have hq_ge1 : 1 ≤ q := by
+    dsimp only [q]
+    have hne : m / 2 ^ k ≠ 0 := fun h => by rw [h] at hodd; exact absurd hodd (by decide)
+    exact Nat.pos_of_ne_zero hne
+  have hm_eq : m = 2 ^ k * q := by
+    have h1 := Nat.div_add_mod m (2 ^ k); dsimp only [q]; omega
+  have hsub_eq : m - 1 = (2 ^ k - 1) + 2 ^ k * (q - 1) := by
+    have hp : 1 ≤ 2 ^ k := Nat.one_le_two_pow
+    have hmul : 2 ^ k * q = 2 ^ k + 2 ^ k * (q - 1) := by
+      have : q = 1 + (q - 1) := by omega
+      conv => lhs; rw [this, Nat.mul_add, Nat.mul_one]
+    omega
+  intro j
+  rw [hsub_eq, testBit_add_pow2 (2 ^ k - 1) (q - 1) k j (by have := Nat.two_pow_pos k; omega)]
+  by_cases hjk : j < k
+  · simp only [hjk, ↓reduceIte, Nat.testBit_two_pow_sub_one, decide_true]
+  · simp only [hjk, ↓reduceIte]
+    by_cases hjeq : j = k
+    · subst hjeq
+      simp only [Nat.sub_self, ↓reduceIte, Nat.testBit, Nat.shiftRight_zero, Nat.one_and_eq_mod_two]
+      have : (q - 1) % 2 = 0 := by dsimp only [q]; omega
+      simp [this]
+    · simp only [hjeq, ↓reduceIte]
+      have hpos_j : 1 ≤ j - k := by omega
+      have hq_div : (q - 1) / 2 ^ (j - k) = q / 2 ^ (j - k) := by
+        have h2dvd : 2 ∣ 2 ^ (j - k) := by
+          refine ⟨2 ^ (j - k - 1), ?_⟩
+          have : j - k = (j - k - 1) + 1 := by omega
+          conv => lhs; rw [this, Nat.pow_succ, Nat.mul_comm]
+        rcases h2dvd with ⟨c, hc⟩
+        have hqmod : q % 2 ^ (j - k) ≥ 1 := by
+          by_cases h0 : q % 2 ^ (j - k) = 0
+          · exfalso
+            have hd2 : 2 ∣ q := Nat.dvd_trans ⟨c, hc⟩ (Nat.dvd_of_mod_eq_zero h0)
+            rcases hd2 with ⟨r, hr⟩
+            dsimp only [q] at hr hodd; omega
+          · omega
+        have hdm := Nat.div_add_mod q (2 ^ (j - k))
+        have hdm1 : q - 1 = 2 ^ (j - k) * (q / 2 ^ (j - k)) + (q % 2 ^ (j - k) - 1) := by omega
+        have hlt_r : q % 2 ^ (j - k) - 1 < 2 ^ (j - k) := by
+          have := Nat.mod_lt q (Nat.two_pow_pos (j - k)); omega
+        rw [hdm1, Nat.add_comm, Nat.add_mul_div_left _ _ (Nat.two_pow_pos (j - k)),
+            Nat.div_eq_of_lt hlt_r, Nat.zero_add]
+      have hm_tb : m.testBit j = q.testBit (j - k) := by
+        rw [hm_eq]
+        have h0 : 2 ^ k * q = 0 + 2 ^ k * q := by omega
+        rw [h0, testBit_add_pow2 0 q k j (Nat.two_pow_pos k)]
+        simp [hjk]
+      rw [hm_tb]
+      simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, hq_div]
+
+/-- Theorem 11 (Extracted `swiss-mask16-clear-lsb` Exactness): on every nonzero 16-bit SIMD mask
+    `0 < m < 65536`, `j0 = ctz16 m < 16` is the lowest set lane, and `m' = swiss-mask16-clear-lsb(m)`
+    strictly decreases (`0 <= m' < m < 65536`), clears ONLY bit `j0`, and preserves every bit `j != j0`. -/
+theorem mask16_clear_lsb_exact (m : Nat) (hm0 : 0 < m) (hm16 : m < 65536) :
+    let j0 := ctz16 m
+    let m' := swiss_map_swiss_mask16_clear_lsb_typed (m : Int)
+    j0 < 16 ∧
+    m.testBit j0 = true ∧
+    (∀ j : Nat, j < j0 → m.testBit j = false) ∧
+    0 ≤ m' ∧ m' < (m : Int) ∧ m' < 65536 ∧
+    m'.toNat.testBit j0 = false ∧
+    (∀ j : Nat, j ≠ j0 → m'.toNat.testBit j = m.testBit j) := by
+  have hex := exists_testBit_of_pos hm0 hm16
+  have hctz := ctz16From_spec m 0 (fun j hj => by omega) (by rcases hex with ⟨j, hj, hb⟩; exact ⟨j, by omega, hj, hb⟩)
+  dsimp only [ctz16] at hctz ⊢
+  unfold swiss_map_swiss_mask16_clear_lsb_typed
+  dsimp only
+  have hsub1 : aFxSubInt (m : Int) 1 = ((m - 1 : Nat) : Int) :=
+    fxSub_nat (a := m) (b := 1) (by omega) (by omega)
+  have hand1 : aFxAndInt (m : Int) ((m - 1 : Nat) : Int) = ((m &&& (m - 1) : Nat) : Int) :=
+    fxAnd_nat (a := m) (b := m - 1) (by omega) (by omega)
+  rw [hsub1, hand1]
+  have hlt_m : m &&& (m - 1) < m := by
+    have hle : m &&& (m - 1) ≤ m - 1 := Nat.and_le_right
+    omega
+  have hsub := testBit_sub_one_of_ctz m (ctz16From m 0) hctz.2.2.1 hctz.2.2.2
+  refine ⟨hctz.2.1, hctz.2.2.1, hctz.2.2.2, by omega, by omega, by omega, ?_, ?_⟩
+  · rw [Int.toNat_natCast, Nat.testBit_and, hsub (ctz16From m 0)]
+    simp
+  · intro j hne
+    rw [Int.toNat_natCast, Nat.testBit_and, hsub j]
+    by_cases hlt : j < ctz16From m 0
+    · simp [hlt, hctz.2.2.2 j hlt]
+    · simp [hlt, hne]
+
+/-- Theorem 12 (Packed `(h2, step)` Register Word Soundness): for all `0 <= h2 <= 127` and
+    `0 <= step <= 524288`, `swiss-h2s-{pack,h2,step,inc}` preserve exact `h2` and `step` round-trip
+    and carry-free step increment `inc(pack(h2, step)) = pack(h2, step + 1)`. -/
+theorem h2s_pack_roundtrip_and_inc (h2 step : Nat) (hh2 : h2 < 128) (hstep : step ≤ 524288) :
+    let w := swiss_map_swiss_h2s_pack_typed (h2 : Int) (step : Int)
+    0 ≤ w ∧
+    swiss_map_swiss_h2s_h2_typed w = (h2 : Int) ∧
+    swiss_map_swiss_h2s_step_typed w = (step : Int) ∧
+    swiss_map_swiss_h2s_inc_typed w = swiss_map_swiss_h2s_pack_typed (h2 : Int) ((step + 1 : Nat) : Int) := by
+  have h27 : 2 ^ 7 = 128 := by decide
+  have hpack_eq : ∀ s : Nat, s ≤ 524289 →
+      swiss_map_swiss_h2s_pack_typed (h2 : Int) (s : Int) = ((h2 + 128 * s : Nat) : Int) := by
+    intro s hs
+    unfold swiss_map_swiss_h2s_pack_typed
+    have hsh : aFxShlInt (s : Int) 7 = ((s <<< 7 : Nat) : Int) :=
+      fxShl_nat (a := s) (s := 7) (by omega) (by omega) (by rw [Nat.shiftLeft_eq, h27]; omega)
+    rw [hsh, fxOr_nat (by omega) (by rw [Nat.shiftLeft_eq, h27]; omega)]
+    congr 1
     apply Nat.eq_of_testBit_eq; intro k
-    rw [Nat.testBit_xor]
-    by_cases hslot : (252645135 : Nat).testBit k = true
-    · have hk28 : k < 28 := by
-        by_cases h28 : k < 28
-        · exact h28
-        · exfalso
-          have hf : (252645135 : Nat).testBit k = false :=
-            Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (by decide : 252645135 < 2 ^ 28) (Nat.pow_le_pow_right (by omega) (by omega)))
-          rw [hf] at hslot; cases hslot
-      have hfind : ∃ s : Fin 16, packBitPos s.val = k := by
-        have hfin : ∀ i : Fin 28, (252645135 : Nat).testBit i.val = true →
-            packBitPos ((i.val % 4) * 4 + i.val / 8) = i.val ∧ (i.val % 4) * 4 + i.val / 8 < 16 := by decide
-        have hf := hfin ⟨k, hk28⟩ hslot
-        exact ⟨⟨(k % 4) * 4 + k / 8, hf.2⟩, hf.1⟩
-      rcases hfind with ⟨⟨s, hs⟩, rfl⟩
-      rw [hslot, (hp_nm.2.2.2 s hs).2, (hp_m.2.2.2 s hs).2]
-      have hs4 : s / 4 = 0 ∨ s / 4 = 1 ∨ s / 4 = 2 ∨ s / 4 = 3 := by omega
-      have hsm4 : s % 4 < 4 := Nat.mod_lt s (by omega)
-      rcases hs4 with hq | hq | hq | hq <;> rw [hq]
-      · rw [hn0.2.2 (s % 4) hsm4]; cases (m0.testBit (8 * (s % 4) + 7)) <;> rfl
-      · rw [hn1.2.2 (s % 4) hsm4]; cases (m1.testBit (8 * (s % 4) + 7)) <;> rfl
-      · rw [hn2.2.2 (s % 4) hsm4]; cases (m2.testBit (8 * (s % 4) + 7)) <;> rfl
-      · rw [hn3.2.2 (s % 4) hsm4]; cases (m3.testBit (8 * (s % 4) + 7)) <;> rfl
-    · have hsf : (252645135 : Nat).testBit k = false := by
-        cases hc : (252645135 : Nat).testBit k
-        · rfl
-        · exfalso; exact hslot hc
-      have hz1 : (swiss_map_swiss_pack16_typed (n0 : Int) (n1 : Int) (n2 : Int) (n3 : Int)).toNat.testBit k = false := by
-        have h := congrArg (fun x => x.testBit k) hp_nm.2.2.1
-        rw [Nat.testBit_and, hsf, Bool.and_false] at h; exact h.symm
-      have hz2 : (swiss_map_swiss_pack16_typed (m0 : Int) (m1 : Int) (m2 : Int) (m3 : Int)).toNat.testBit k = false := by
-        have h := congrArg (fun x => x.testBit k) hp_m.2.2.1
-        rw [Nat.testBit_and, hsf, Bool.and_false] at h; exact h.symm
-      rw [hz1, hz2, hsf]; rfl
-  rw [hen0, hen1, hen2, hen3, hem0, hem1, hem2, hem3, heq_cm_p]
-  refine ⟨rfl, hp_m.1, hp_m.2.1, hp_m.2.2.1, ?_⟩
-  intro s hs
-  rw [(hp_m.2.2.2 s hs).2]
-  have hbit_iff : ∀ (v : Nat) (k : Nat), v.testBit k = true ↔ ((v >>> k) &&& 1 = 1) := by
-    intro v k
-    rw [Nat.testBit, Nat.one_and_eq_mod_two, Nat.and_one_is_mod]
-    have hlt2 : (v >>> k) % 2 < 2 := Nat.mod_lt _ (by omega)
-    cases hrem : (v >>> k) % 2 with
-    | zero => decide
-    | succ r =>
-      have hr0 : r = 0 := by omega
-      subst hr0; decide
-  have hs4 : s / 4 = 0 ∨ s / 4 = 1 ∨ s / 4 = 2 ∨ s / 4 = 3 := by omega
-  have hsm4 : s % 4 < 4 := Nat.mod_lt s (by omega)
-  rcases hs4 with hq | hq | hq | hq
-  · rw [hq]; simp only; rw [hbit_iff]; exact hm0.2.2.2 (s % 4) hsm4
-  · rw [hq]; simp only; rw [hbit_iff]; exact hm1.2.2.2 (s % 4) hsm4
-  · rw [hq]; simp only; rw [hbit_iff]; exact hm2.2.2.2 (s % 4) hsm4
-  · rw [hq]; simp only; rw [hbit_iff]; exact hm3.2.2.2 (s % 4) hsm4
+    have hsh_eq : s <<< 7 = 2 ^ 7 * s := by rw [Nat.shiftLeft_eq, Nat.mul_comm]
+    rw [Nat.testBit_or, ← h27, testBit_add_pow2 h2 s 7 k (by omega), hsh_eq]
+    have h0 : 2 ^ 7 * s = 0 + 2 ^ 7 * s := by omega
+    rw [h0, testBit_add_pow2 0 s 7 k (by omega)]
+    by_cases hk : k < 7
+    · simp [hk]
+    · have h0h : h2.testBit k = false := by
+        have hpow : 128 ≤ 2 ^ k := by rw [← h27]; exact Nat.pow_le_pow_right (by omega) (by omega)
+        exact Nat.testBit_lt_two_pow (by omega)
+      simp [hk, h0h]
+  dsimp only
+  rw [hpack_eq step (by omega), hpack_eq (step + 1) (by omega)]
+  refine ⟨by omega, ?_, ?_, ?_⟩
+  · unfold swiss_map_swiss_h2s_h2_typed
+    have h : aFxAndInt ((h2 + 128 * step : Nat) : Int) 127 = (((h2 + 128 * step) &&& 127 : Nat) : Int) :=
+      fxAnd_nat (a := h2 + 128 * step) (b := 127) (by omega) (by omega)
+    rw [h, Nat.and_two_pow_sub_one_eq_mod (n := 7), h27]
+    congr 1; omega
+  · unfold swiss_map_swiss_h2s_step_typed
+    have h : aFxShrInt ((h2 + 128 * step : Nat) : Int) 7 = (((h2 + 128 * step) >>> 7 : Nat) : Int) :=
+      fxShr_nat (a := h2 + 128 * step) (s := 7) (by omega) (by omega)
+    rw [h, Nat.shiftRight_eq_div_pow, h27]
+    congr 1; omega
+  · unfold swiss_map_swiss_h2s_inc_typed
+    have h : aFxAddInt ((h2 + 128 * step : Nat) : Int) 128 = (((h2 + 128 * step) + 128 : Nat) : Int) :=
+      fxAdd_nat (a := h2 + 128 * step) (b := 128) (by omega)
+    rw [h]
+    have heq : (h2 + 128 * step) + 128 = h2 + 128 * (step + 1) := by omega
+    rw [heq]
 
 /-! ## Section 5: Triangular Probing Closed-Form & Bijection on `Fin (2^m)` -/
 
@@ -1301,7 +1082,7 @@ def probeSeq (g0 gmask : Int) : Nat → Int
   | 0 => g0
   | k + 1 => swiss_map_swiss_next_group_typed (probeSeq g0 gmask k) ((k + 1 : Nat) : Int) gmask
 
-/-- Theorem 9: Iterating the extracted `swiss-next-group` matches `(g0 + k*(k+1)/2) mod 2^m`. -/
+/-- Theorem 13: Iterating the extracted `swiss-next-group` matches `(g0 + k*(k+1)/2) mod 2^m`. -/
 theorem triangular_probe_step_closed_form (m : Nat) (hm : m ≤ 58) (g0 : Nat) (hg0 : g0 < 2 ^ m) :
     ∀ k : Nat, k < 2 ^ m →
       probeSeq (g0 : Int) ((2 ^ m - 1 : Nat) : Int) k = (((g0 + tri k) % 2 ^ m : Nat) : Int) := by
@@ -1484,7 +1265,7 @@ private theorem fin_surj_of_inj : ∀ (n : Nat) (f : Fin n → Fin n),
       have hval : (g' x).val = z.val := congrArg Fin.val hx
       exact swapFin_inj (f last) last (Fin.ext hval)
 
-/-- Theorem 10 (Triangular Probing Bijection): for every power-of-two `G = 2^m` and every
+/-- Theorem 14 (Triangular Probing Bijection): for every power-of-two `G = 2^m` and every
     initial group `g0`, `k -> (g0 + k*(k+1)/2) mod G` is a bijection on `Fin G` (both injective
     and surjective), guaranteeing every group is visited once before cycling. -/
 theorem triangular_probe_bijection (m g0 : Nat) :
@@ -1494,9 +1275,9 @@ theorem triangular_probe_bijection (m g0 : Nat) :
   have hinj := tri_mod_pow2_inj m g0
   exact ⟨hinj, fin_surj_of_inj (2 ^ m) _ hinj⟩
 
-/-! ## Section 6: Load Factor, Capacity Doubling, Rehash & Mirror Bounds -/
+/-! ## Section 6: Load Factor, Capacity Doubling, Rehash & Arena Bounds -/
 
-/-- Theorem 11 (Search Termination Guarantee): `0 < swiss-max-load(cap) <= cap - 2 < cap` for all
+/-- Theorem 15 (Search Termination Guarantee): `0 < swiss-max-load(cap) <= cap - 2 < cap` for all
     `cap >= 16`, guaranteeing at least `cap / 8 >= 2` EMPTY slots in every table. -/
 theorem load_factor_leaves_empty (cap : Int) (hcap : 16 ≤ cap) :
     0 < swiss_map_swiss_max_load_typed cap ∧
@@ -1510,7 +1291,7 @@ theorem load_factor_leaves_empty (cap : Int) (hcap : 16 ≤ cap) :
 /-- Power-of-two predicate for table capacities. -/
 def IsPow2Cap (cap : Int) : Prop := ∃ m : Nat, 4 ≤ m ∧ m ≤ 23 ∧ cap = ((2 ^ m : Nat) : Int)
 
-/-- Theorem 14 (`swiss-pow2-cap` Soundness & Fail-Closed Ceiling): for every 61-bit signed fixnum `need`,
+/-- Theorem 16 (`swiss-pow2-cap` Soundness & Fail-Closed Ceiling): for every 61-bit signed fixnum `need`,
     if `need <= 7340032` then `swiss-pow2-cap(need)` returns a power-of-two capacity in `[16, MAX-CAP]`
     with `need <= max_load(cap) < cap`; if `need > 7340032` then `swiss-pow2-cap(need) = 0` (fail-closed). -/
 theorem pow2_cap_valid (need : Int) (hn0 : -aFxHalf ≤ need) (hn1 : need < aFxHalf) :
@@ -1602,7 +1383,7 @@ theorem pow2_cap_valid (need : Int) (hn0 : -aFxHalf ≤ need) (hn1 : need < aFxH
     have hgt' : need > 7340032 := by omega
     simp only [hgt', ↓reduceDIte]
 
-/-- Theorem 15 (`swiss-rehash-cap` Soundness incl. `m = 23` MAX-CAP Compaction):
+/-- Theorem 17 (`swiss-rehash-cap` Soundness incl. `m = 23` MAX-CAP Compaction):
     For all `4 <= m <= 23` and `cap = 2^m`:
     - When `m <= 22` and `nlen <= max_load(cap)`, or `m = 23` and `nlen < 7340032` (`max_load(MAX-CAP)`),
       `ncap = swiss-rehash-cap(nlen, cap)` stays power-of-two in `[16, MAX-CAP]` and guarantees
@@ -1687,19 +1468,23 @@ theorem rehash_cap_leaves_growth (nlen : Int) (m : Nat)
   · rintro ⟨rfl, rfl⟩
     decide
 
-/-- Theorem 16 (Mirror-Free Control Group Bounds): for every power-of-two capacity `cap = 2^m`
-    (`4 <= m <= 23`) and aligned group index `0 <= g < cap / 16`, `base = swiss-group-base(g)` equals
-    `g * 16`, is 16-byte aligned, and keeps the entire 16-byte control group `[base .. base + 15]`
-    strictly inside `[0, cap)` (no 16-byte mirror needed). -/
+/-- Theorem 18 (Mirror-Free Control Group & Header Offset Bounds): for every power-of-two capacity
+    `cap = 2^m` (`4 <= m <= 23`) and aligned group index `0 <= g < cap / 16`, `base = swiss-group-base(g)`
+    equals `g * 16`, `co = swiss-ctrl-off(base)` equals `16 + base`, and the 16-byte control group
+    `[co .. co + 15]` stays strictly inside `[16, 16 + cap)` (no 16-byte mirror needed). -/
 theorem ctrl_group_in_bounds (m : Nat) (hm4 : 4 ≤ m) (hm23 : m ≤ 23) (g : Int)
     (hg0 : 0 ≤ g) (hg1 : g < ((2 ^ (m - 4) : Nat) : Int)) :
     let cap := ((2 ^ m : Nat) : Int)
     let base := swiss_map_swiss_group_base_typed g
+    let co := swiss_map_swiss_ctrl_off_typed base
     cap ≤ swiss_map_max_cap_typed ∧
     0 ≤ base ∧
     base = g * 16 ∧
     base % 16 = 0 ∧
-    base + 15 < cap := by
+    base + 15 < cap ∧
+    co = 16 + base ∧
+    16 ≤ co ∧
+    co + 15 < 16 + cap := by
   have hpow_split : 2 ^ m = 2 ^ (m - 4) * 16 := by
     have h16 : 2 ^ 4 = 16 := by decide
     rw [← h16, ← Nat.pow_add]; congr 1; omega
@@ -1713,14 +1498,67 @@ theorem ctrl_group_in_bounds (m : Nat) (hm4 : 4 ≤ m) (hm23 : m ≤ 23) (g : In
     have h16 : 2 ^ 4 = 16 := by decide
     have h := fxShl_nat (a := g.toNat) (s := 4) (by omega) (by omega) (by rw [Nat.shiftLeft_eq, h16]; omega)
     rw [Nat.shiftLeft_eq, h16] at h; exact h
+  have hco : swiss_map_swiss_ctrl_off_typed ((g.toNat * 16 : Nat) : Int) = ((16 + g.toNat * 16 : Nat) : Int) := by
+    unfold swiss_map_swiss_ctrl_off_typed
+    exact fxAdd_nat (a := 16) (b := g.toNat * 16) (by omega)
   have hmc : swiss_map_max_cap_typed = 8388608 := rfl
   dsimp only
-  rw [hshl, hmc]
-  refine ⟨by omega, by omega, by omega, by omega, by omega⟩
+  rw [hshl, hco, hmc]
+  refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩
+
+/-- Theorem 19 (Interleaved KV & Value Offset Exactness + Arena Bounds): for every power-of-two capacity
+    `cap = 2^m` (`4 <= m <= 23`), `gmask = cap / 16 - 1`, and `0 <= slot < cap`,
+    `off = swiss-kv-off(gmask, slot)` equals `16 + cap + 16 * slot`, `voff = swiss-val-off(gmask, slot)`
+    equals `off + 8`, both stay strictly inside `[16 + cap, 16 + 17 * cap)`, and `swiss-kv-off(gmask, cap)`
+    equals the exact arena size `16 + 17 * cap`. -/
+theorem kv_off_in_bounds (m : Nat) (hm4 : 4 ≤ m) (hm23 : m ≤ 23) (slot : Nat)
+    (hslot : slot < 2 ^ m) :
+    let cap := ((2 ^ m : Nat) : Int)
+    let gmask := ((2 ^ (m - 4) - 1 : Nat) : Int)
+    let off := swiss_map_swiss_kv_off_typed gmask (slot : Int)
+    let voff := swiss_map_swiss_val_off_typed gmask (slot : Int)
+    off = 16 + cap + 16 * (slot : Int) ∧
+    off % 16 = 0 ∧
+    16 + cap ≤ off ∧
+    off + 15 < 16 + 17 * cap ∧
+    voff = off + 8 ∧
+    voff + 7 < 16 + 17 * cap ∧
+    swiss_map_swiss_kv_off_typed gmask cap = 16 + 17 * cap := by
+  have h16 : 2 ^ 4 = 16 := by decide
+  have h23 : 2 ^ 23 = 8388608 := by decide
+  have hpow_split : 2 ^ m = 2 ^ (m - 4) * 16 := by
+    rw [← h16, ← Nat.pow_add]; congr 1; omega
+  have hpow_pos : 1 ≤ 2 ^ (m - 4) := Nat.one_le_two_pow
+  have hpow_le23 : 2 ^ m ≤ 8388608 := by
+    have := Nat.pow_le_pow_right (by omega : 0 < 2) hm23; omega
+  have hkv_eval : ∀ s : Nat, s ≤ 2 ^ m →
+      swiss_map_swiss_kv_off_typed ((2 ^ (m - 4) - 1 : Nat) : Int) (s : Int) =
+        (((((2 ^ (m - 4) - 1) + 2) + s) * 16 : Nat) : Int) := by
+    intro s hs
+    unfold swiss_map_swiss_kv_off_typed
+    have ha1 : aFxAddInt ((2 ^ (m - 4) - 1 : Nat) : Int) 2 = (((2 ^ (m - 4) - 1) + 2 : Nat) : Int) :=
+      fxAdd_nat (a := 2 ^ (m - 4) - 1) (b := 2) (by omega)
+    have ha2 : aFxAddInt (((2 ^ (m - 4) - 1) + 2 : Nat) : Int) (s : Int) =
+        ((((2 ^ (m - 4) - 1) + 2) + s : Nat) : Int) :=
+      fxAdd_nat (a := (2 ^ (m - 4) - 1) + 2) (b := s) (by omega)
+    have hs4 : aFxShlInt ((((2 ^ (m - 4) - 1) + 2) + s : Nat) : Int) 4 =
+        (((((2 ^ (m - 4) - 1) + 2) + s) <<< 4 : Nat) : Int) :=
+      fxShl_nat (a := ((2 ^ (m - 4) - 1) + 2) + s) (s := 4) (by omega) (by omega) (by rw [Nat.shiftLeft_eq, h16]; omega)
+    rw [ha1, ha2, hs4, Nat.shiftLeft_eq, h16]
+  have hval_eval : swiss_map_swiss_val_off_typed ((2 ^ (m - 4) - 1 : Nat) : Int) (slot : Int) =
+      ((((((2 ^ (m - 4) - 1) + 2) + slot) * 16 + 8 : Nat) : Int)) := by
+    unfold swiss_map_swiss_val_off_typed
+    have hkv := hkv_eval slot (by omega)
+    unfold swiss_map_swiss_kv_off_typed at hkv
+    rw [hkv]
+    exact fxAdd_nat (a := (((2 ^ (m - 4) - 1) + 2) + slot) * 16) (b := 8) (by omega)
+  dsimp only
+  rw [hkv_eval slot (by omega), hkv_eval (2 ^ m) (Nat.le_refl _), hval_eval]
+  refine ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩
 
 /-! ## Section 7: Lossless 61-Bit Fixnum 2x32-Bit Little-Endian Round-Trip -/
 
-/-- Theorem 15 (Lossless i64 Encoding): `(lo32, hi32)` reconstructs every 61-bit signed Alien `i64`
+/-- Theorem 20 (Lossless i64 Encoding): `(lo32, hi32)` reconstructs every 61-bit signed Alien `i64`
     (including `0`, `-1`, `-2^60`, `2^60 - 1`) identically. -/
 theorem i64_u32_roundtrip (x : Int) (hx0 : -aFxHalf ≤ x) (hx1 : x < aFxHalf) :
     swiss_map_swiss_i64_from_u32s_typed
@@ -1810,21 +1648,24 @@ theorem i64_u32_roundtrip (x : Int) (hx0 : -aFxHalf ≤ x) (hx1 : x < aFxHalf) :
 /-! ## Section 8: Kernel Axiom Audit (0 sorry, 0 custom axioms) -/
 
 #print axioms swiss_hash_bijective
+#print axioms ctrl_sentinels_pinned
 #print axioms h2_disjoint_from_sentinels
 #print axioms ctrl_states_disjoint_partition
+#print axioms ctrl_msb_iff_avail
 #print axioms h1_in_group_bounds
-#print axioms swar_match_exact
-#print axioms swar_empty_exact
-#print axioms swar_empty_valid_exact
-#print axioms swar_avail_valid_exact
-#print axioms pack16_lane16_exact
-#print axioms pack_cm16_exact
+#print axioms simd16_eq_mask_exact
+#print axioms simd16_msb_mask_exact
+#print axioms simd16_deleted_mask_exact
+#print axioms simd16_full_mask_exact
+#print axioms mask16_clear_lsb_exact
+#print axioms h2s_pack_roundtrip_and_inc
 #print axioms triangular_probe_step_closed_form
 #print axioms triangular_probe_bijection
 #print axioms load_factor_leaves_empty
 #print axioms pow2_cap_valid
 #print axioms rehash_cap_leaves_growth
 #print axioms ctrl_group_in_bounds
+#print axioms kv_off_in_bounds
 #print axioms i64_u32_roundtrip
 
 end SwissMapProof

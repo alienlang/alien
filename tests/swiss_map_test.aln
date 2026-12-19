@@ -93,17 +93,41 @@
       (assert-eq (sm/swiss-i64-from-u32s (sm/swiss-i64-lo32 x) (sm/swiss-i64-hi32 x)) x "i64 u32 roundtrip")
       (check-u32-roundtrip-list (cdr xs)))))
 
-;; Verify pure SWAR helpers, capacity sizing, MAX-CAP rehash-cap, with-capacity edges, and empty del!.
-(def- test-swar-and-caps () -> i64
-  ;; Borrow-free SWAR match, empty, empty-valid, avail, and 1-XOR pack-cm16.
-  (assert-eq (sm/swiss-swar-match4 1029 5) 128 "SWAR borrow-free exact match on [5,4,0,0]")
-  (assert-eq (sm/swiss-swar-match4 16843009 1) 2155905152 "SWAR all-4 match")
-  (assert-eq (sm/swiss-swar-empty4 2155905152) 2155905152 "SWAR all-4 empty")
-  (assert-eq (sm/swiss-swar-empty4-valid 4278124286) 0 "SWAR empty-valid rejects DELETED 0xFE")
-  (assert-eq (sm/swiss-swar-empty4-valid 2155905152) 2155905152 "SWAR empty-valid matches 0x80")
-  (assert-eq (sm/swiss-swar-avail4 4278124286) 2155905152 "SWAR avail matches DELETED 0xFE")
-  (assert-eq (sm/swiss-pack-cm16 0 0 0 0) 252645135 "pack-cm16 all-zero nm -> all-16 match mask")
-  (assert-eq (sm/swiss-pack-cm16 2155905152 2155905152 2155905152 2155905152) 0 "pack-cm16 all-MSB nm -> 0")
+;; Verify pure SIMD16 mask/offset/packing helpers, capacity sizing, MAX-CAP rehash-cap, with-capacity edges, and empty del!.
+(def- test-simd-and-caps () -> i64
+  ;; SIMD16 control-byte MSB, clear-lsb, deleted/full masks, packed (h2, step), and kv-off algebra.
+  (assert-true (not (sm/swiss-ctrl-msb? 0)) "ctrl-msb? false for FULL 0")
+  (assert-true (not (sm/swiss-ctrl-msb? 127)) "ctrl-msb? false for FULL 127")
+  (assert-true (sm/swiss-ctrl-msb? 128) "ctrl-msb? true for EMPTY 128")
+  (assert-true (sm/swiss-ctrl-msb? 254) "ctrl-msb? true for DELETED 254")
+  (assert-eq (sm/swiss-mask16-clear-lsb 0) 0 "clear-lsb 0 -> 0")
+  (assert-eq (sm/swiss-mask16-clear-lsb 1) 0 "clear-lsb 1 -> 0")
+  (assert-eq (sm/swiss-mask16-clear-lsb 40) 32 "clear-lsb 0b101000 -> 0b100000")
+  (assert-eq (sm/swiss-mask16-clear-lsb 65535) 65534 "clear-lsb 0xFFFF -> 0xFFFE")
+  (assert-eq (sm/swiss-mask16-deleted 65535 21845) 43690 "mask16-deleted isolates DELETED lanes")
+  (assert-eq (sm/swiss-mask16-full 0) 65535 "mask16-full 0 -> all 16 lanes")
+  (assert-eq (sm/swiss-mask16-full 65535) 0 "mask16-full 0xFFFF -> 0")
+  (assert-eq (sm/swiss-mask16-full 43690) 21845 "mask16-full complements avail lanes")
+  (let ((w0 (sm/swiss-h2s-pack 127 524287)))
+    (assert-eq (sm/swiss-h2s-h2 w0) 127 "h2s-h2 roundtrip at h2=127")
+    (assert-eq (sm/swiss-h2s-step w0) 524287 "h2s-step roundtrip at step=524287")
+    (assert-eq (sm/swiss-h2s-h2 (sm/swiss-h2s-inc w0)) 127 "h2s-inc preserves h2 without carry")
+    (assert-eq (sm/swiss-h2s-step (sm/swiss-h2s-inc w0)) 524288 "h2s-inc increments step by 1"))
+  (assert-eq (sm/swiss-ctrl-off 0) 16 "ctrl-off slot=0 -> 16")
+  (assert-eq (sm/swiss-ctrl-off 15) 31 "ctrl-off slot=15 -> 31")
+  (assert-eq (sm/swiss-kv-off 0 0) 32 "kv-off cap=16 slot=0 -> 32")
+  (assert-eq (sm/swiss-kv-off 0 15) 272 "kv-off cap=16 slot=15 -> 272")
+  (assert-eq (sm/swiss-kv-off 524287 8388607) 142606336 "kv-off MAX-CAP last slot exact")
+  (assert-eq (sm/swiss-val-off 0 0) 40 "val-off cap=16 slot=0 -> 40")
+  (assert-eq (sm/swiss-val-off 524287 8388607) 142606344 "val-off MAX-CAP last slot exact")
+  ;; Live hardware SIMD16 control-mask builtins vs scalar expectations.
+  (let* (((cv !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make 16 128) 3 42) 11 254))
+         (cm (u8-vec-eq16-mask cv 0 42))
+         (em (u8-vec-eq16-mask cv 0 128))
+         (av (u8-vec-msb16-mask cv 0)))
+    (assert-eq cm 8 "eq16-mask matches lane 3")
+    (assert-eq (sm/swiss-mask16-deleted av em) 2048 "deleted mask matches lane 11 (254)")
+    (assert-eq (sm/swiss-mask16-full av) 8 "full mask matches lane 3 (42)"))
   ;; Capacity sizing, fail-closed > 7340032 ceiling, and MAX-CAP rehash-cap boundaries.
   (assert-eq (sm/swiss-pow2-cap -5) 16 "pow2-cap -5 -> 16")
   (assert-eq (sm/swiss-pow2-cap 0) 16 "pow2-cap 0 -> 16")
@@ -255,7 +279,30 @@
       (check-key m k t (fx+ (fx* i 13) 5))
       (verify-colliders m (fx+ i 1) n grp))))
 
-;; Test DELETED slot reuse at growth_left == 0 (no spurious rehash) AND 4,096 same-home-group collider rehash.
+;; Synthesize key i whose hash has exact h1 == grp AND exact h2 == tag (100% H1 + H2 collision!).
+(def- h1h2-collider-key ((i i64) (grp i64) (tag i64)) -> i64
+  (swiss-hash-inv (fxor (fxor (fxshl i 16) (fxshl grp 7)) (fxand tag 127))))
+
+;; Insert same-(h1,h2) collider keys [i..n) into m.
+(def- insert-h1h2 ((m sm/SwissMapI64) (i i64) (n i64) (grp i64) (tag i64)) -> sm/SwissMapI64
+  (if (fx>= i n)
+    m
+    (insert-h1h2 (sm/put! m (h1h2-collider-key i grp tag) (fx+ (fx* i 19) 3)) (fx+ i 1) n grp tag)))
+
+;; Verify all same-(h1,h2) collider keys [i..n) match expected values via Dual-Body check-key.
+(def- verify-h1h2 ((m &sm/SwissMapI64) (i i64) (n i64) (grp i64) (tag i64)) -> i64
+  (if (fx>= i n)
+    0
+    (progn
+      (check-key m (h1h2-collider-key i grp tag) t (fx+ (fx* i 19) 3))
+      (verify-h1h2 m (fx+ i 1) n grp tag))))
+
+;; Delete same-(h1,h2) collider keys [i..n) from m.
+(def- del-h1h2 ((m sm/SwissMapI64) (i i64) (n i64) (grp i64) (tag i64)) -> sm/SwissMapI64
+  (if (fx>= i n) m (del-h1h2 (sm/del! m (h1h2-collider-key i grp tag)) (fx+ i 1) n grp tag)))
+
+;; Test DELETED slot reuse at growth_left == 0 (no spurious rehash), 512 exact same-(h1,h2) colliders,
+;; and 4,096 same-home-group collider rehashes.
 (def- test-deleted-reuse-and-colliders () -> i64
   ;; 1. DELETED reuse at growth_left == 0: fill group 0 (16 keys) + 12 group-1 keys in cap-32 -> gl == 0.
   (let* (((m0 sm/SwissMapI64) (sm/with-capacity 28))
@@ -282,13 +329,64 @@
          (_ (check-key m4 knew t 77777))
          (_ (verify-colliders m4 1 16 0))
          (_ (verify-colliders m4 16 28 1))
-         ;; 2. 4,096 same-home-group colliders forcing repeated cursor-accelerated O(cap) rehashes 16 -> 8192!
+         ;; 2. 512 exact same-(h1,h2) colliders exercising multi-H2 collision & O(1) stack on --wasm-no-tail-call!
+         ((h0 sm/SwissMapI64) (insert-h1h2 (sm/new) 0 512 0 77))
+         (_ (check-invariants h0))
+         (_ (assert-eq (sm/sm-len h0) 512 "512 same-(h1,h2) colliders inserted"))
+         (_ (verify-h1h2 h0 0 512 0 77))
+         (_ (check-key h0 (h1h2-collider-key 9999 0 77) nil 0))
+         ((h1 sm/SwissMapI64) (del-h1h2 h0 0 256 0 77))
+         (_ (check-invariants h1))
+         (_ (assert-eq (sm/sm-len h1) 256 "256 same-(h1,h2) colliders remain after delete"))
+         (_ (verify-h1h2 h1 256 512 0 77))
+         (_ (check-key h1 (h1h2-collider-key 0 0 77) nil 0))
+         (_ (check-key h1 (h1h2-collider-key 255 0 77) nil 0))
+         ;; 3. 4,096 same-home-group colliders forcing repeated cursor-accelerated O(cap) rehashes 16 -> 8192!
          ((c0 sm/SwissMapI64) (insert-colliders (sm/new) 0 4096 0))
          (_ (check-invariants c0))
          (_ (assert-eq (sm/sm-len c0) 4096 "4096 colliders inserted"))
          (_ (assert-eq (sm/sm-cap c0) 8192 "4096 colliders fit in cap 8192"))
          (_ (verify-colliders c0 0 4096 0)))
     (sm/sm-len c0)))
+
+;; Regression test for del-slow!: insert 20 same-(h1=0, h2=77) colliders into (with-capacity 28)
+;; (filling all 16 lanes of group 0 and overflowing 4 into group 1), delete non-lowest lane 3 via
+;; del-slow! (assert ctrl[3] == 254 DELETED, growth_left unchanged, all 19 remaining keys found),
+;; then delete overflow key 17 via del-slow! (assert ctrl[17] == 128 EMPTY, growth_left + 1),
+;; and finally delete an absent same-(h1=0, h2=77) key via del-slow! (assert no-op).
+(def- test-del-slow-regression () -> i64
+  (let* (((m0 sm/SwissMapI64) (insert-h1h2 (sm/with-capacity 28) 0 20 0 77))
+         (_ (assert-eq (sm/sm-cap m0) 32 "del-slow! setup cap == 32"))
+         (_ (assert-eq (sm/sm-len m0) 20 "del-slow! setup len == 20"))
+         (_ (check-invariants m0))
+         (gl0 (sm/sm-growth-left m0))
+         (_ (assert-eq gl0 8 "del-slow! setup growth_left == 8"))
+         (_ (assert-eq (sm/ctrl-at m0 3) 77 "lane 3 holds collider 3 before delete"))
+         ;; Collider 3 is a non-lowest lane in full group 0 (cm == 0xFFFF, lane 0 != key 3) -> enters del-slow!.
+         ((m1 sm/SwissMapI64) (sm/del! m0 (h1h2-collider-key 3 0 77)))
+         (_ (check-invariants m1))
+         (_ (assert-eq (sm/ctrl-at m1 3) 254 "del-slow! writes DELETED (254) in full group 0"))
+         (_ (assert-eq (sm/sm-growth-left m1) gl0 "del-slow! in full group 0 leaves growth_left unchanged"))
+         (_ (assert-eq (sm/sm-len m1) 19 "del-slow! drops len to 19"))
+         (_ (check-key m1 (h1h2-collider-key 3 0 77) nil 0))
+         (_ (verify-h1h2 m1 0 3 0 77))
+         (_ (verify-h1h2 m1 4 20 0 77))
+         ;; Collider 17 sits in non-full overflow group 1 -> del-slow! reclaims EMPTY (128) and increments growth_left.
+         ((m2 sm/SwissMapI64) (sm/del! m1 (h1h2-collider-key 17 0 77)))
+         (_ (check-invariants m2))
+         (_ (assert-eq (sm/ctrl-at m2 17) 128 "del-slow! writes EMPTY (128) in non-full group 1"))
+         (_ (assert-eq (sm/sm-growth-left m2) (fx+ gl0 1) "del-slow! in non-full group 1 increments growth_left"))
+         (_ (assert-eq (sm/sm-len m2) 18 "del-slow! drops len to 18"))
+         (_ (check-key m2 (h1h2-collider-key 17 0 77) nil 0))
+         (_ (verify-h1h2 m2 0 3 0 77))
+         (_ (verify-h1h2 m2 4 17 0 77))
+         (_ (verify-h1h2 m2 18 20 0 77))
+         ;; Absent key with matching (h1=0, h2=77) enters del-slow! and leaves map unchanged.
+         ((m3 sm/SwissMapI64) (sm/del! m2 (h1h2-collider-key 999 0 77)))
+         (_ (check-invariants m3))
+         (_ (assert-eq (sm/sm-len m3) 18 "del-slow! miss preserves len"))
+         (_ (assert-eq (sm/sm-growth-left m3) (fx+ gl0 1) "del-slow! miss preserves growth_left")))
+    (sm/sm-len m3)))
 
 ;; Run k deletion-storm rounds: delete old [base..base+800), insert fresh [base+1000..base+1800).
 (def- storm-loop ((m sm/SwissMapI64) (rnd i64) (max-rnd i64) (base i64)) -> sm/SwissMapI64
@@ -437,12 +535,13 @@
 
 ;; Pure test entry point following tests/run_pkg_test.aln convention (no top-level call).
 (def main () -> str
-  (let* ((c0 (test-swar-and-caps))
+  (let* ((c0 (test-simd-and-caps))
          (c1 (test-unit-edges))
          (c2 (test-rehash-boundaries))
          (c3 (test-deleted-reuse-and-colliders))
+         (c3d (test-del-slow-regression))
          (c4 (test-deletion-storm))
          (dsum (diff-loop (sm/new) (make-map) 0 20000 31415926535 0 0 0 0 0 0 0)))
     (cat "ALL_TESTS_PASSED swiss_map hash_pairs=" (str c0)
          " unit=" (str c1) " cap=" (str c2) " colliders=" (str c3)
-         " storm_cap=" (str c4) " " dsum)))
+         " del_slow=" (str c3d) " storm_cap=" (str c4) " " dsum)))
