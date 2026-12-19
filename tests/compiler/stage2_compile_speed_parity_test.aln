@@ -27,6 +27,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import testkit :as tk)
 
 ;; Print PASS/FAIL for one check and return updated failure count.
 (def- chk ((ok bool) (msg str) (detail str) (fail i64)) -> i64 !io
@@ -969,6 +970,21 @@
       (chk-err (list alien "-O1" "--no-shake" "--file" spd "--bin" b)
         "Type error in dead-bad:" "" "--no-shake partial dead-reuse dment re-walk rejects dead-bad"))))
 
+;; Run direct compiler-selftest regressions for GVN legacy 3/4-slot `has-pred` preservation and RA `loc-v` vid bounds.
+(def- run-selftest-guard-checks ((fail0 i64)) -> i64 (!io !fs !exec)
+  (let* ((st (tk/resolve-selftest-compiler))
+         (r1 (sh/exec-cmd (list st "--call" "xa-air-opt-selftest") ""))
+         (o1 (s/trim (at r1 1)))
+         (f1 (chk (and (fx= (at r1 0) 0) (s/starts-with o1 "(t "))
+               "xa-air-opt-selftest (GVN legacy 3/4-slot has-pred preservation)"
+               (cat o1 " " (at r1 2)) fail0))
+         (r2 (sh/exec-cmd (list st "--call" "xa-air-ra-vid-bounds-selftest") ""))
+         (o2 (s/trim (at r2 1)))
+         (f2 (chk (and (fx= (at r2 0) 0) (s/starts-with o2 "(t "))
+               "xa-air-ra-vid-bounds-selftest (RA dense loc-v rejects negative/non-int/OOB vreg ids)"
+               (cat o2 " " (at r2 2)) f1)))
+    f2))
+
 ;; Run all parity and soundness checks.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (sys-argv))
@@ -982,6 +998,7 @@
          (f5 (run-extra-ordering-checks alien tmp f4))
          (f6 (run-dead-reuse-checks alien tmp f5))
          (f7 (run-fastcall-soundness-checks alien tmp f6))
-         (f8 (run-probe-and-partial-checks alien tmp f7)))
+         (f8 (run-probe-and-partial-checks alien tmp f7))
+         (f9 (run-selftest-guard-checks f8)))
     (if own-tmp (sh/rm-rf tmp) nil)
-    (if (fx= f8 0) 0 1)))
+    (if (fx= f9 0) 0 1)))
