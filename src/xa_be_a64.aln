@@ -1416,7 +1416,7 @@
          (xa-be-a64-encode-loop-ex (cdr forms) (+ pos 8) vbase lbls code-p (xa-push-u64-raw (nth 1 form) acc)))
         (u32
          (let ((n (nth 1 form)))
-           (if (and (>= n 0) (<= n 4294967295))
+           (if (and (numberp n) (>= n 0) (<= n 4294967295))
              (xa-be-a64-encode-loop-ex (cdr forms) (+ pos 4) vbase lbls code-p (cons (xa-pk-u32 n) acc))
              (error (cat "A64 data u32 out of range: " (str n))))))
         (rel32-lbl
