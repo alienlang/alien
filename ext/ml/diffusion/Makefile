@@ -35,11 +35,13 @@ CUDA_LIB_DIR ?= $(CUDA_HOME)/lib64
 CUBLAS_LIB_DIR ?= $(CUDA_HOME)/lib64
 NVCC_FLAGS := -O3 -std=c++17 -Xcompiler -fPIC $(NVCC_INC) \
               -gencode arch=compute_80,code=sm_80 \
+              -gencode arch=compute_80,code=compute_80 \
               -gencode arch=compute_90a,code=sm_90a \
               -Xptxas=-v
 
 CUDA_HEADERS := alien_diffusion_cuda.h ad_safetensors.cuh ad_kernels.cuh \
-                ad_flash_attn.cuh ad_vae_kernels.cuh ad_text_kernels.cuh \
+                ad_dit_kernels.cuh ad_flash_attn.cuh ad_flash_attn_sm90.cuh \
+                ad_vae_kernels.cuh ad_text_kernels.cuh \
                 ad_cublaslt.cuh ad_weights.cuh ad_engine_state.cuh \
                 ad_forward_dit.cuh ad_forward_vae_text.cuh ad_graphs_io.cuh \
                 ad_c_api_core.cuh ad_c_api_exec.cuh
@@ -145,7 +147,7 @@ $(BUILD_DIR)/alien-diffusion: $(BUILD_DIR)/diff_cli.o $(BUILD_DIR)/libalien_diff
 	   -lalien_diffusion_cuda -lm -lpthread -o $@
 
 $(BUILD_DIR)/test_gpu_gates: test_gpu_gates.cu $(CUDA_HEADERS) | $(BUILD_DIR)
-	$(NVCC) -O3 -std=c++17 -arch=sm_80 $(NVCC_INC) -c test_gpu_gates.cu -o $(BUILD_DIR)/test_gpu_gates.o
+	$(NVCC) -O3 -std=c++17 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_80,code=compute_80 -gencode arch=compute_90a,code=sm_90a $(NVCC_INC) -c test_gpu_gates.cu -o $(BUILD_DIR)/test_gpu_gates.o
 	g++ -O3 $(BUILD_DIR)/test_gpu_gates.o -L$(CUBLAS_LIB_DIR) -L$(CUDA_LIB_DIR) \
 	    -Wl,-rpath,$(CUBLAS_LIB_DIR) -Wl,-rpath,$(CUDA_LIB_DIR) \
 	    -lcublasLt -lcudart -lpthread -ldl -lm -o $@

@@ -233,16 +233,16 @@ struct LtPlanCache {
                 cublasLtMatmulPreferenceCreate(&pref);
                 cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_cap, sizeof(ws_cap));
 
-                const int kMaxAlgo = (deterministic_plan == 1 || is_capturing) ? 8 : 32;
-                cublasLtMatmulHeuristicResult_t results[32];
+                const int kMaxAlgo = (deterministic_plan == 1 || is_capturing) ? 8 : 64;
+                cublasLtMatmulHeuristicResult_t results[64];
                 int returned = 0;
                 st = cublasLtMatmulAlgoGetHeuristic(lt, opDesc, aDesc, bDesc, cDesc, dDesc, pref, kMaxAlgo, results, &returned);
                 cublasLtMatmulPreferenceDestroy(pref);
 
                 if (st == CUBLAS_STATUS_SUCCESS && returned > 0) {
-                    int valid_indices[32];
+                    int valid_indices[64];
                     int num_valid = 0;
-                    for (int i = 0; i < returned && num_valid < 32; ++i) {
+                    for (int i = 0; i < returned && num_valid < 64; ++i) {
                         if (results[i].state != CUBLAS_STATUS_SUCCESS) continue;
                         if (results[i].workspaceSize > ws_cap) continue;
                         cublasLtMatmulHeuristicResult_t chk {};

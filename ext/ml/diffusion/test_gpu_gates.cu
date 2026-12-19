@@ -13,7 +13,9 @@
  */
 
 #include "ad_cublaslt.cuh"
+#include "ad_dit_kernels.cuh"
 #include "ad_flash_attn.cuh"
+#include "ad_flash_attn_sm90.cuh"
 #include "ad_graphs_io.cuh"
 #include "ad_kernels.cuh"
 #include "ad_vae_kernels.cuh"
@@ -511,6 +513,342 @@ static void test_fp32_split_proj_and_dit_eps() {
     std::printf("[OK] Exact FP32 split proj_out (2^-9 preserved) & DiT eps (1e-6=%.3f vs 1e-5=%.3f) PASS\n", v1, v2);
 }
 
+/* 9. Wave 2: Hopper sm_90a WGMMA FA3 (isolated-buffer tail S=35, multi-tile S=195 with WG0+WG1,
+ *    full-tile S=256 <true>, large equal-logit softmax witness, strided 3*D D=72 on both FA2 & FA3),
+ *    per-call stream sm_90a cubin probe, DiT fused mod chain, and batched B=4 VAE im2col */
+static void test_wave2_hopper_and_dit_and_batch_vae() {
+    int dev = 0, maj = 8, min = 0;
+    check_cuda(cudaGetDevice(&dev), "w2_dev");
+    check_cuda(cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev), "w2_maj");
+    check_cuda(cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev), "w2_min");
+
+    /* 9a. Runtime sm_90a WGMMA cubin probe (per-call flag on non-blocking stream, immediate launch check) */
+    cudaStream_t probe_s = nullptr;
+    check_cuda(cudaStreamCreateWithFlags(&probe_s, cudaStreamNonBlocking), "w2_probe_stream");
+    int32_t* d_flag = nullptr;
+    check_cuda(cudaMalloc(&d_flag, sizeof(int32_t)), "w2_probe_alloc");
+    check_cuda(cudaMemsetAsync(d_flag, 0, sizeof(int32_t), probe_s), "w2_probe_zero");
+    ad_sm90_wgmma_probe_kernel<<<1, 1, 0, probe_s>>>(d_flag);
+    check_cuda(cudaGetLastError(), "w2_probe_launch");
+    int32_t sm90_flag = 0;
+    check_cuda(cudaMemcpyAsync(&sm90_flag, d_flag, sizeof(int32_t), cudaMemcpyDeviceToHost, probe_s), "w2_probe_d2h");
+    check_cuda(cudaStreamSynchronize(probe_s), "w2_probe_sync");
+    cudaFree(d_flag);
+    cudaStreamDestroy(probe_s);
+    if (maj == 9 && min == 0 && sm90_flag != 1) {
+        std::fprintf(stderr, "[FAIL] Running on Hopper sm_90 (9.0) but sm90_wgmma_avail=%d (expected 1)\n", sm90_flag);
+        std::exit(1);
+    }
+    std::printf("[OK] sm_90a WGMMA runtime probe: sm=%d.%d sm90_wgmma_avail=%d\n", maj, min, sm90_flag);
+
+    /* 9b. DiT Wave-2 fused modulation chain (gemv_silu -> time_lin2_add_class_silu -> small_m<2>) */
+    {
+        const int M = 2, K = 1152, N = 256, K1 = 256;
+        std::vector<__nv_bfloat16> h_ts(K1), h_w1(K * K1), h_b1(K), h_w2(K * K), h_b2(K);
+        std::vector<__nv_bfloat16> h_cw(8 * K), h_wm(N * K), h_bm(N);
+        std::vector<int32_t> h_cids = {3, 7};
+        for (int i = 0; i < K1; ++i) h_ts[i] = __float2bfloat16_rn(std::sin(0.11f * i) * 0.4f);
+        for (int i = 0; i < K * K1; ++i) h_w1[i] = __float2bfloat16_rn((((i * 17) % 97) - 48) * 0.004f);
+        for (int i = 0; i < K; ++i) { h_b1[i] = __float2bfloat16_rn(0.02f); h_b2[i] = __float2bfloat16_rn(-0.01f); }
+        for (int i = 0; i < K * K; ++i) h_w2[i] = __float2bfloat16_rn((((i * 29) % 89) - 44) * 0.002f);
+        for (int i = 0; i < 8 * K; ++i) h_cw[i] = __float2bfloat16_rn((((i * 13) % 73) - 36) * 0.01f);
+        for (int i = 0; i < N * K; ++i) h_wm[i] = __float2bfloat16_rn((((i * 23) % 83) - 41) * 0.002f);
+        for (int i = 0; i < N; ++i) h_bm[i] = __float2bfloat16_rn(0.01f);
+        __nv_bfloat16 *d_ts, *d_w1, *d_b1, *d_t1, *d_w2, *d_b2, *d_cw, *d_emb, *d_wm, *d_bm, *d_y;
+        int32_t* d_cids;
+        check_cuda(cudaMalloc(&d_ts, K1 * 2), "m"); check_cuda(cudaMalloc(&d_w1, K * K1 * 2), "m");
+        check_cuda(cudaMalloc(&d_b1, K * 2), "m"); check_cuda(cudaMalloc(&d_t1, K * 2), "m");
+        check_cuda(cudaMalloc(&d_w2, K * K * 2), "m"); check_cuda(cudaMalloc(&d_b2, K * 2), "m");
+        check_cuda(cudaMalloc(&d_cw, 8 * K * 2), "m"); check_cuda(cudaMalloc(&d_emb, M * K * 2), "m");
+        check_cuda(cudaMalloc(&d_wm, N * K * 2), "m"); check_cuda(cudaMalloc(&d_bm, N * 2), "m");
+        check_cuda(cudaMalloc(&d_y, M * N * 2), "m"); check_cuda(cudaMalloc(&d_cids, M * 4), "m");
+        check_cuda(cudaMemcpy(d_ts, h_ts.data(), K1 * 2, cudaMemcpyHostToDevice), "cp");
+        check_cuda(cudaMemcpy(d_w1, h_w1.data(), K * K1 * 2, cudaMemcpyHostToDevice), "cp");
+        check_cuda(cudaMemcpy(d_b1, h_b1.data(), K * 2, cudaMemcpyHostToDevice), "cp");
+        check_cuda(cudaMemcpy(d_w2, h_w2.data(), K * K * 2, cudaMemcpyHostToDevice), "cp");
+        check_cuda(cudaMemcpy(d_b2, h_b2.data(), K * 2, cudaMemcpyHostToDevice), "cp");
+        check_cuda(cudaMemcpy(d_cw, h_cw.data(), 8 * K * 2, cudaMemcpyHostToDevice), "cp");
+        check_cuda(cudaMemcpy(d_wm, h_wm.data(), N * K * 2, cudaMemcpyHostToDevice), "cp");
+        check_cuda(cudaMemcpy(d_bm, h_bm.data(), N * 2, cudaMemcpyHostToDevice), "cp");
+        check_cuda(cudaMemcpy(d_cids, h_cids.data(), M * 4, cudaMemcpyHostToDevice), "cp");
+        ad_gemv_bf16_bias_silu_kernel<<<(K + 7) / 8, 256, K1 * sizeof(float)>>>(d_ts, d_w1, d_b1, d_t1, K, K1);
+        ad_dit_time_lin2_add_class_silu_kernel<<<(K + 7) / 8, 256, K * sizeof(float)>>>(d_t1, d_w2, d_b2, d_cw, d_cids, d_emb, M, K);
+        ad_small_m_gemm_bf16_bias_kernel<2><<<(N + 7) / 8, 256, M * K * 2>>>(d_emb, d_wm, d_bm, d_y, M, N, K);
+        check_cuda(cudaDeviceSynchronize(), "w2_dit_mod");
+        std::vector<__nv_bfloat16> h_y(M * N);
+        check_cuda(cudaMemcpy(h_y.data(), d_y, M * N * 2, cudaMemcpyDeviceToHost), "cp_y");
+        cudaFree(d_ts); cudaFree(d_w1); cudaFree(d_b1); cudaFree(d_t1); cudaFree(d_w2); cudaFree(d_b2);
+        cudaFree(d_cw); cudaFree(d_emb); cudaFree(d_wm); cudaFree(d_bm); cudaFree(d_y); cudaFree(d_cids);
+        auto rsilu = [](float x) { return x / (1.0f + std::exp(-x)); };
+        std::vector<float> t1(K), emb(M * K);
+        for (int n = 0; n < K; ++n) {
+            float a = 0.0f; for (int k = 0; k < K1; ++k) a += __bfloat162float(h_w1[n * K1 + k]) * __bfloat162float(h_ts[k]);
+            t1[n] = __bfloat162float(__float2bfloat16_rn(rsilu(__bfloat162float(__float2bfloat16_rn(a + __bfloat162float(h_b1[n]))))));
+        }
+        for (int n = 0; n < K; ++n) {
+            float a = 0.0f; for (int k = 0; k < K; ++k) a += __bfloat162float(h_w2[n * K + k]) * t1[k];
+            float t2 = __bfloat162float(__float2bfloat16_rn(a + __bfloat162float(h_b2[n])));
+            for (int m = 0; m < M; ++m) {
+                float s = __bfloat162float(__float2bfloat16_rn(t2 + __bfloat162float(h_cw[h_cids[m] * K + n])));
+                emb[m * K + n] = __bfloat162float(__float2bfloat16_rn(rsilu(s)));
+            }
+        }
+        double me = 0.0;
+        for (int m = 0; m < M; ++m) for (int n = 0; n < N; ++n) {
+            float a = 0.0f; for (int k = 0; k < K; ++k) a += __bfloat162float(h_wm[n * K + k]) * emb[m * K + k];
+            float ref = __bfloat162float(__float2bfloat16_rn(a + __bfloat162float(h_bm[n])));
+            float got = __bfloat162float(h_y[m * N + n]);
+            if (!std::isfinite(got) || !std::isfinite(ref)) { std::fprintf(stderr, "[FAIL] DiT Wave-2 mod non-finite\n"); std::exit(1); }
+            me = std::max(me, std::fabs((double)got - (double)ref));
+        }
+        if (me > 1e-3) { std::fprintf(stderr, "[FAIL] DiT Wave-2 mod max_err=%.6f\n", me); std::exit(1); }
+        std::printf("[OK] DiT Wave-2 fused modulation chain PASS (max_err=%.6f)\n", me);
+    }
+
+    /* 9c. Batched B=4 VAE 3x3 im2col isolated-buffer boundary check */
+    {
+        const int B = 4, H = 4, W = 4, C = 8;
+        std::vector<__nv_bfloat16> h_in(B * H * W * C);
+        for (int b = 0; b < B; ++b)
+            for (int i = 0; i < H * W * C; ++i)
+                h_in[b * H * W * C + i] = __float2bfloat16_rn(static_cast<float>(b + 1));
+        __nv_bfloat16 *d_in, *d_col;
+        check_cuda(cudaMalloc(&d_in, h_in.size() * 2), "d_in");
+        check_cuda(cudaMalloc(&d_col, B * H * W * 9 * C * 2), "d_col");
+        check_cuda(cudaMemcpy(d_in, h_in.data(), h_in.size() * 2, cudaMemcpyHostToDevice), "cp");
+        ad_nhwc_im2col_3x3_strip_kernel<false><<<16, 256>>>(d_in, d_col, H, W, C, 0, H, B);
+        check_cuda(cudaDeviceSynchronize(), "batch_im2col");
+        std::vector<__nv_bfloat16> h_col(B * H * W * 9 * C);
+        check_cuda(cudaMemcpy(h_col.data(), d_col, h_col.size() * 2, cudaMemcpyDeviceToHost), "cp_col");
+        cudaFree(d_in); cudaFree(d_col);
+        for (int b = 0; b < B; ++b) {
+            float csum = 0.0f, isum = 0.0f;
+            for (int t = 0; t < 9; ++t) {
+                csum += __bfloat162float(h_col[(b * H * W + 0) * 9 * C + t * C]);
+                isum += __bfloat162float(h_col[(b * H * W + (1 * W + 1)) * 9 * C + t * C]);
+            }
+            if (!std::isfinite(csum) || !std::isfinite(isum) ||
+                std::fabs(csum - 4.0f * (b + 1)) > 1e-3f || std::fabs(isum - 9.0f * (b + 1)) > 1e-3f) {
+                std::fprintf(stderr, "[FAIL] Batched VAE im2col b=%d corner=%.1f interior=%.1f\n", b, csum, isum);
+                std::exit(1);
+            }
+        }
+        std::printf("[OK] Batched B=4 VAE im2col isolated-buffer boundary check PASS\n");
+    }
+
+    /* 9d-ampere. Ampere FA2 D=72 strided 3*D multi-tile parity (runs on BOTH A100 and H100!) */
+    {
+        const int B = 2, H = 2, S = 195, Dh = 72, D = H * Dh;
+        std::vector<__nv_bfloat16> hQKV((size_t)B * S * 3 * D), hO((size_t)B * S * D);
+        for (size_t i = 0; i < hQKV.size(); ++i)
+            hQKV[i] = __float2bfloat16_rn(0.25f * (float)((int)((i * 7 + i / 97) % 13) - 6));
+        __nv_bfloat16 *dQKV, *dO;
+        check_cuda(cudaMalloc(&dQKV, hQKV.size() * 2), "dQKV_fa2");
+        check_cuda(cudaMalloc(&dO, hO.size() * 2), "dO_fa2");
+        check_cuda(cudaMemcpy(dQKV, hQKV.data(), hQKV.size() * 2, cudaMemcpyHostToDevice), "cp");
+        const size_t smem = (size_t)(4 * 64) * (80 + 8) * sizeof(__nv_bfloat16);
+        float scale = 1.0f / std::sqrt((float)Dh);
+        const int total_work = B * H * ((S + 63) / 64);
+        ad_flash_attn_bf16_kernel<72, 80, 64, 64><<<total_work, 128, smem>>>(
+            dQKV, dQKV + D, dQKV + 2 * D, dO, nullptr, nullptr, B, H, S, S, D, scale, 0, 3 * D);
+        check_cuda(cudaGetLastError(), "fa2_d72_strided_launch");
+        check_cuda(cudaDeviceSynchronize(), "fa2_d72_strided");
+        check_cuda(cudaMemcpy(hO.data(), dO, hO.size() * 2, cudaMemcpyDeviceToHost), "cp_o");
+        cudaFree(dQKV); cudaFree(dO);
+        for (size_t i = 0; i < hO.size(); ++i) {
+            if (!std::isfinite(__bfloat162float(hO[i]))) { std::fprintf(stderr, "[FAIL] FA2 D=72 strided non-finite at %zu\n", i); std::exit(1); }
+        }
+        double me = 0.0, max_vs_unif = 0.0;
+        for (int b = 0; b < B; ++b) for (int h = 0; h < H; ++h) for (int qi : {0, 63, 64, 130, 194}) {
+            std::vector<double> sc(S); double mx = -1e30;
+            for (int ki = 0; ki < S; ++ki) {
+                double dot = 0.0;
+                for (int d = 0; d < Dh; ++d)
+                    dot += (double)__bfloat162float(hQKV[((size_t)b * S + qi) * 3 * D + h * Dh + d]) *
+                           (double)__bfloat162float(hQKV[((size_t)b * S + ki) * 3 * D + D + h * Dh + d]);
+                sc[ki] = dot * scale; if (sc[ki] > mx) mx = sc[ki];
+            }
+            double sum = 0.0; for (int ki = 0; ki < S; ++ki) { sc[ki] = std::exp(sc[ki] - mx); sum += sc[ki]; }
+            for (int d = 0; d < Dh; ++d) {
+                double ref = 0.0, unif = 0.0;
+                for (int ki = 0; ki < S; ++ki) {
+                    double vv = (double)__bfloat162float(hQKV[((size_t)b * S + ki) * 3 * D + 2 * D + h * Dh + d]);
+                    ref += (sc[ki] / sum) * vv;
+                    unif += vv / S;
+                }
+                float got = __bfloat162float(hO[((size_t)b * S + qi) * D + h * Dh + d]);
+                me = std::max(me, std::fabs((double)got - ref));
+                max_vs_unif = std::max(max_vs_unif, std::fabs(ref - unif));
+            }
+        }
+        if (me > 1.5e-2 || max_vs_unif < 0.05) {
+            std::fprintf(stderr, "[FAIL] FA2 D=72 strided S=195 max_err=%.6f vs_unif=%.6f\n", me, max_vs_unif);
+            std::exit(1);
+        }
+        std::printf("[OK] FA2 D=72 strided 3*D B=2 S=195 multi-tile parity PASS (max_err=%.6f vs_unif=%.4f)\n", me, max_vs_unif);
+    }
+
+    /* 9d. Hopper sm_90a WGMMA FA3 comprehensive multi-tile, tail, full-tile & large-logit gates */
+    if (sm90_flag != 1) {
+        std::printf("[SKIP] FA3 WGMMA gates: sm=%d.%d has no sm_90a WGMMA cubin\n", maj, min);
+        return;
+    }
+
+    constexpr size_t sm90 = 96u * 1024u;
+    check_cuda(cudaFuncSetAttribute(ad_fa3_wgmma_d128_bhsd_bf16_kernel<false>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm90), "attr_d128_f");
+    check_cuda(cudaFuncSetAttribute(ad_fa3_wgmma_d128_bhsd_bf16_kernel<true>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm90), "attr_d128_t");
+    check_cuda(cudaFuncSetAttribute(ad_fa3_wgmma_d72_bf16_kernel,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm90), "attr_d72");
+
+    auto run_fa3_d128 = [&](int B, int H, int S, bool full_kv, const char* tag) {
+        const int Dh = 128, D = H * Dh;
+        const size_t n = (size_t)B * H * S * Dh;
+        std::vector<__nv_bfloat16> hQ(n), hK(n), hV(n), hO(n);
+        for (size_t i = 0; i < n; ++i) {
+            hQ[i] = __float2bfloat16_rn(0.25f * (float)((int)((i * 7 + i / 97) % 13) - 6));
+            hK[i] = __float2bfloat16_rn(0.25f * (float)((int)((i * 11 + i / 83) % 13) - 6));
+            hV[i] = __float2bfloat16_rn(0.20f * (float)((int)((i * 5 + i / 71) % 13) - 6));
+        }
+        __nv_bfloat16 *dQ, *dK, *dV, *dO;
+        check_cuda(cudaMalloc(&dQ, n * 2), "dQ"); check_cuda(cudaMalloc(&dK, n * 2), "dK");
+        check_cuda(cudaMalloc(&dV, n * 2), "dV"); check_cuda(cudaMalloc(&dO, n * 2), "dO");
+        check_cuda(cudaMemcpy(dQ, hQ.data(), n * 2, cudaMemcpyHostToDevice), "cp");
+        check_cuda(cudaMemcpy(dK, hK.data(), n * 2, cudaMemcpyHostToDevice), "cp");
+        check_cuda(cudaMemcpy(dV, hV.data(), n * 2, cudaMemcpyHostToDevice), "cp");
+        float scale = 1.0f / std::sqrt((float)Dh);
+        dim3 grid((S + 127) / 128, H, B);
+        if (full_kv) {
+            ad_fa3_wgmma_d128_bhsd_bf16_kernel<true><<<grid, 256, sm90>>>(dQ, dK, dV, dO, B, H, S, S, D, scale);
+        } else {
+            ad_fa3_wgmma_d128_bhsd_bf16_kernel<false><<<grid, 256, sm90>>>(dQ, dK, dV, dO, B, H, S, S, D, scale);
+        }
+        check_cuda(cudaGetLastError(), tag);
+        check_cuda(cudaDeviceSynchronize(), tag);
+        check_cuda(cudaMemcpy(hO.data(), dO, n * 2, cudaMemcpyDeviceToHost), "cp_o");
+        cudaFree(dQ); cudaFree(dK); cudaFree(dV); cudaFree(dO);
+        for (size_t i = 0; i < hO.size(); ++i) {
+            if (!std::isfinite(__bfloat162float(hO[i]))) { std::fprintf(stderr, "[FAIL] %s non-finite at %zu\n", tag, i); std::exit(1); }
+        }
+        std::vector<int> qrows = {0, S / 2, S - 1};
+        if (S > 128) { qrows.push_back(63); qrows.push_back(64); qrows.push_back(127); qrows.push_back(128); }
+        double me = 0.0, max_vs_unif = 0.0;
+        for (int b = 0; b < B; ++b) for (int h = 0; h < H; ++h) for (int qi : qrows) {
+            std::vector<double> sc(S); double mx = -1e30;
+            for (int ki = 0; ki < S; ++ki) {
+                double dot = 0.0;
+                for (int d = 0; d < Dh; ++d)
+                    dot += (double)__bfloat162float(hQ[(((size_t)b * H + h) * S + qi) * Dh + d]) *
+                           (double)__bfloat162float(hK[(((size_t)b * H + h) * S + ki) * Dh + d]);
+                sc[ki] = dot * scale; if (sc[ki] > mx) mx = sc[ki];
+            }
+            double sum = 0.0; for (int ki = 0; ki < S; ++ki) { sc[ki] = std::exp(sc[ki] - mx); sum += sc[ki]; }
+            for (int d = 0; d < Dh; ++d) {
+                double ref = 0.0, unif = 0.0;
+                for (int ki = 0; ki < S; ++ki) {
+                    double vv = (double)__bfloat162float(hV[(((size_t)b * H + h) * S + ki) * Dh + d]);
+                    ref += (sc[ki] / sum) * vv;
+                    unif += vv / S;
+                }
+                float got = __bfloat162float(hO[((size_t)b * S + qi) * D + h * Dh + d]);
+                me = std::max(me, std::fabs((double)got - ref));
+                max_vs_unif = std::max(max_vs_unif, std::fabs(ref - unif));
+            }
+        }
+        if (me > 1.5e-2 || max_vs_unif < 0.05) {
+            std::fprintf(stderr, "[FAIL] %s max_err=%.6f vs_unif=%.6f\n", tag, me, max_vs_unif);
+            std::exit(1);
+        }
+        std::printf("[OK] %s parity PASS (max_err=%.6f vs_unif=%.4f)\n", tag, me, max_vs_unif);
+    };
+
+    run_fa3_d128(1, 2, 35,  false, "FA3 WGMMA D=128 <false> S=35 isolated-buffer");
+    run_fa3_d128(2, 2, 195, false, "FA3 WGMMA D=128 <false> B=2 S=195 multi-tile WG0+WG1");
+    run_fa3_d128(1, 2, 256, true,  "FA3 WGMMA D=128 <true>  B=1 S=256 full-tile");
+
+    /* Large equal-logit softmax witness: Q=K=24576 BF16, V=1.0 -> exact 1.0 (zero underflow/NaN!) */
+    {
+        const int B = 1, H = 1, S = 64, Dh = 128;
+        const size_t n = (size_t)B * H * S * Dh;
+        std::vector<__nv_bfloat16> hQ(n, __float2bfloat16_rn(24576.0f)), hV(n, __float2bfloat16_rn(1.0f)), hO(n);
+        __nv_bfloat16 *dQ, *dK, *dV, *dO;
+        check_cuda(cudaMalloc(&dQ, n * 2), "dQ_lg"); check_cuda(cudaMalloc(&dK, n * 2), "dK_lg");
+        check_cuda(cudaMalloc(&dV, n * 2), "dV_lg"); check_cuda(cudaMalloc(&dO, n * 2), "dO_lg");
+        check_cuda(cudaMemcpy(dQ, hQ.data(), n * 2, cudaMemcpyHostToDevice), "cp");
+        check_cuda(cudaMemcpy(dK, hQ.data(), n * 2, cudaMemcpyHostToDevice), "cp");
+        check_cuda(cudaMemcpy(dV, hV.data(), n * 2, cudaMemcpyHostToDevice), "cp");
+        float scale = 1.0f / std::sqrt((float)Dh);
+        ad_fa3_wgmma_d128_bhsd_bf16_kernel<true><<<dim3(1, 1, 1), 256, sm90>>>(dQ, dK, dV, dO, B, H, S, S, Dh, scale);
+        check_cuda(cudaDeviceSynchronize(), "fa3_large_logit");
+        check_cuda(cudaMemcpy(hO.data(), dO, n * 2, cudaMemcpyDeviceToHost), "cp_o");
+        cudaFree(dQ); cudaFree(dK); cudaFree(dV); cudaFree(dO);
+        for (size_t i = 0; i < n; ++i) {
+            float got = __bfloat162float(hO[i]);
+            if (!std::isfinite(got) || got != 1.0f) {
+                std::fprintf(stderr, "[FAIL] FA3 D=128 large equal-logit witness got=%.6f at %zu\n", got, i);
+                std::exit(1);
+            }
+        }
+        std::printf("[OK] FA3 WGMMA D=128 large equal-logit softmax witness PASS (exact 1.0)\n");
+    }
+
+    auto run_fa3_d72 = [&](int B, int H, int S, const char* tag) {
+        const int Dh = 72, D = H * Dh;
+        std::vector<__nv_bfloat16> hQKV((size_t)B * S * 3 * D), hO((size_t)B * S * D);
+        for (size_t i = 0; i < hQKV.size(); ++i)
+            hQKV[i] = __float2bfloat16_rn(0.25f * (float)((int)((i * 7 + i / 97) % 13) - 6));
+        __nv_bfloat16 *dQKV, *dO;
+        check_cuda(cudaMalloc(&dQKV, hQKV.size() * 2), "dQKV");
+        check_cuda(cudaMalloc(&dO, hO.size() * 2), "dO");
+        check_cuda(cudaMemcpy(dQKV, hQKV.data(), hQKV.size() * 2, cudaMemcpyHostToDevice), "cp");
+        float scale = 1.0f / std::sqrt((float)Dh);
+        dim3 grid((S + 127) / 128, H, B);
+        ad_fa3_wgmma_d72_bf16_kernel<<<grid, 256, sm90>>>(dQKV, dQKV + D, dQKV + 2 * D, dO, B, H, S, S, 3 * D, D, scale);
+        check_cuda(cudaGetLastError(), tag);
+        check_cuda(cudaDeviceSynchronize(), tag);
+        check_cuda(cudaMemcpy(hO.data(), dO, hO.size() * 2, cudaMemcpyDeviceToHost), "cp_o");
+        cudaFree(dQKV); cudaFree(dO);
+        for (size_t i = 0; i < hO.size(); ++i) {
+            if (!std::isfinite(__bfloat162float(hO[i]))) { std::fprintf(stderr, "[FAIL] %s non-finite at %zu\n", tag, i); std::exit(1); }
+        }
+        std::vector<int> qrows = {0, S / 2, S - 1};
+        if (S > 128) { qrows.push_back(63); qrows.push_back(64); qrows.push_back(127); qrows.push_back(128); }
+        double me = 0.0, max_vs_unif = 0.0;
+        for (int b = 0; b < B; ++b) for (int h = 0; h < H; ++h) for (int qi : qrows) {
+            std::vector<double> sc(S); double mx = -1e30;
+            for (int ki = 0; ki < S; ++ki) {
+                double dot = 0.0;
+                for (int d = 0; d < Dh; ++d)
+                    dot += (double)__bfloat162float(hQKV[((size_t)b * S + qi) * 3 * D + h * Dh + d]) *
+                           (double)__bfloat162float(hQKV[((size_t)b * S + ki) * 3 * D + D + h * Dh + d]);
+                sc[ki] = dot * scale; if (sc[ki] > mx) mx = sc[ki];
+            }
+            double sum = 0.0; for (int ki = 0; ki < S; ++ki) { sc[ki] = std::exp(sc[ki] - mx); sum += sc[ki]; }
+            for (int d = 0; d < Dh; ++d) {
+                double ref = 0.0, unif = 0.0;
+                for (int ki = 0; ki < S; ++ki) {
+                    double vv = (double)__bfloat162float(hQKV[((size_t)b * S + ki) * 3 * D + 2 * D + h * Dh + d]);
+                    ref += (sc[ki] / sum) * vv;
+                    unif += vv / S;
+                }
+                float got = __bfloat162float(hO[((size_t)b * S + qi) * D + h * Dh + d]);
+                me = std::max(me, std::fabs((double)got - ref));
+                max_vs_unif = std::max(max_vs_unif, std::fabs(ref - unif));
+            }
+        }
+        if (me > 1.5e-2 || max_vs_unif < 0.05) {
+            std::fprintf(stderr, "[FAIL] %s max_err=%.6f vs_unif=%.6f\n", tag, me, max_vs_unif);
+            std::exit(1);
+        }
+        std::printf("[OK] %s parity PASS (max_err=%.6f vs_unif=%.4f)\n", tag, me, max_vs_unif);
+    };
+
+    run_fa3_d72(1, 2, 35,  "FA3 WGMMA D=72 strided 3*D S=35 isolated-buffer");
+    run_fa3_d72(2, 2, 195, "FA3 WGMMA D=72 strided 3*D B=2 S=195 multi-tile WG0+WG1");
+    run_fa3_d72(2, 2, 256, "FA3 WGMMA D=72 strided 3*D B=2 S=256 full-tile");
+}
+
 int main() {
     test_fa2_d128_mw32_s35();
     test_fa2_d128_bhsd_full_s256();
@@ -525,6 +863,7 @@ int main() {
     test_flow_euler_bf16_rounding();
     test_welford_gn_stability();
     test_fp32_split_proj_and_dit_eps();
+    test_wave2_hopper_and_dit_and_batch_vae();
     std::printf("[OK] ALL GPU SANITIZER & GATE TESTS PASSED!\n");
     return 0;
 }

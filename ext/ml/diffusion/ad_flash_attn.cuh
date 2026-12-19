@@ -142,7 +142,8 @@ ad_flash_attn_bf16_kernel(
     int32_t S_kv,
     int32_t ld_o,
     float softmax_scale,
-    int32_t causal) {
+    int32_t causal,
+    int32_t row_stride_qkv_arg = 0) {
 
     constexpr int NTHREADS = (BR / 16) * 32;
     constexpr bool USE_SWIZZLE = ((D_PAD & 63) == 0);
@@ -181,7 +182,9 @@ ad_flash_attn_bf16_kernel(
     const bool has_bias = (rel_bias_w != nullptr && bucket_lut != nullptr);
     const int32_t num_q_blocks = (S_q + BR - 1) / BR;
     const int64_t total_work = static_cast<int64_t>(B) * H * num_q_blocks;
-    const int64_t row_stride_qkv = static_cast<int64_t>(H) * D_REAL;
+    const int64_t row_stride_qkv = (row_stride_qkv_arg > 0)
+        ? static_cast<int64_t>(row_stride_qkv_arg)
+        : static_cast<int64_t>(H) * D_REAL;
 
     for (int64_t work_id = blockIdx.x; work_id < total_work; work_id += gridDim.x) {
         const int32_t q_blk = static_cast<int32_t>(work_id % num_q_blocks);

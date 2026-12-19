@@ -477,13 +477,14 @@ __global__ void ad_gn_apply_kernel(
 
 template <bool FUSED_UPSAMPLE>
 __global__ void ad_nhwc_im2col_3x3_strip_kernel(
-    const __nv_bfloat16* __restrict__ src_b, /* [H_in, W_in, C_in] for one batch item b */
-    __nv_bfloat16* __restrict__ col_out,     /* [strip_h * W_out, 9 * C_in] */
+    const __nv_bfloat16* __restrict__ src_b, /* [b_count, H_in, W_in, C_in] */
+    __nv_bfloat16* __restrict__ col_out,     /* [b_count * strip_h * W_out, 9 * C_in] */
     int32_t H_in,
     int32_t W_in,
     int32_t C_in,
     int32_t y0,
-    int32_t strip_h) {
+    int32_t strip_h,
+    int32_t b_count = 1) {
     const int32_t H_out = FUSED_UPSAMPLE ? (H_in << 1) : H_in;
     const int32_t W_out = FUSED_UPSAMPLE ? (W_in << 1) : W_in;
     const int32_t C_vec = C_in >> 3;
@@ -495,8 +496,10 @@ __global__ void ad_nhwc_im2col_3x3_strip_kernel(
         const int32_t cv = static_cast<int32_t>(threadIdx.x) & c_mask;
         const int32_t p_in_blk = static_cast<int32_t>(threadIdx.x) >> c_shift;
         const int32_t p_per_blk = static_cast<int32_t>(blockDim.x) >> c_shift;
-        const int64_t total_pix = static_cast<int64_t>(strip_h) * W_out;
+        const int64_t img_pix = static_cast<int64_t>(strip_h) * W_out;
+        const int64_t total_pix = static_cast<int64_t>(b_count) * img_pix;
         const int64_t pix_stride = static_cast<int64_t>(gridDim.x) * p_per_blk;
+        const int64_t src_img_v = static_cast<int64_t>(H_in) * W_in * C_vec;
         const int32_t K_vec = 9 * C_vec;
         const uint4* src_v = reinterpret_cast<const uint4*>(src_b);
         uint4* dst_v = reinterpret_cast<uint4*>(col_out);
@@ -504,9 +507,12 @@ __global__ void ad_nhwc_im2col_3x3_strip_kernel(
 
         for (int64_t pix = static_cast<int64_t>(blockIdx.x) * p_per_blk + p_in_blk;
              pix < total_pix; pix += pix_stride) {
-            int32_t dy = static_cast<int32_t>(pix / W_out);
-            int32_t ox = static_cast<int32_t>(pix - static_cast<int64_t>(dy) * W_out);
+            int32_t bi = (b_count == 1) ? 0 : static_cast<int32_t>(pix / img_pix);
+            int64_t lp = (b_count == 1) ? pix : (pix - static_cast<int64_t>(bi) * img_pix);
+            int32_t dy = static_cast<int32_t>(lp / W_out);
+            int32_t ox = static_cast<int32_t>(lp - static_cast<int64_t>(dy) * W_out);
             int32_t oy = y0 + dy;
+            const uint4* src_bi = src_v + static_cast<int64_t>(bi) * src_img_v;
             uint4* out_row = dst_v + pix * K_vec + cv;
 
             #pragma unroll
@@ -521,7 +527,7 @@ __global__ void ad_nhwc_im2col_3x3_strip_kernel(
                     uint4 val = z4;
                     if (y_ok && ux >= 0 && ux < W_out) {
                         int32_t sx = FUSED_UPSAMPLE ? (ux >> 1) : ux;
-                        val = src_v[(row_off + sx) * C_vec + cv];
+                        val = src_bi[(row_off + sx) * C_vec + cv];
                     }
                     out_row[(ky * 3 + kx) * C_vec] = val;
                 }
@@ -531,13 +537,17 @@ __global__ void ad_nhwc_im2col_3x3_strip_kernel(
     }
 
     const int32_t K = 9 * C_in;
-    const int64_t total = static_cast<int64_t>(strip_h) * W_out * K;
+    const int64_t img_pix = static_cast<int64_t>(strip_h) * W_out;
+    const int64_t total = static_cast<int64_t>(b_count) * img_pix * K;
     const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const int64_t src_img_el = static_cast<int64_t>(H_in) * W_in * C_in;
     for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride) {
         int32_t kcol = static_cast<int32_t>(idx % K);
         int64_t pix  = idx / K;
-        int32_t ox   = static_cast<int32_t>(pix % W_out);
-        int32_t oy   = y0 + static_cast<int32_t>(pix / W_out);
+        int32_t bi   = (b_count == 1) ? 0 : static_cast<int32_t>(pix / img_pix);
+        int64_t lp   = (b_count == 1) ? pix : (pix - static_cast<int64_t>(bi) * img_pix);
+        int32_t ox   = static_cast<int32_t>(lp % W_out);
+        int32_t oy   = y0 + static_cast<int32_t>(lp / W_out);
         int32_t tap  = kcol / C_in;
         int32_t c    = kcol - tap * C_in;
         int32_t ky   = tap / 3;
@@ -549,7 +559,7 @@ __global__ void ad_nhwc_im2col_3x3_strip_kernel(
         if (uy >= 0 && uy < H_out && ux >= 0 && ux < W_out) {
             int32_t sy = FUSED_UPSAMPLE ? (uy >> 1) : uy;
             int32_t sx = FUSED_UPSAMPLE ? (ux >> 1) : ux;
-            val = src_b[(static_cast<int64_t>(sy) * W_in + sx) * C_in + c];
+            val = src_b[static_cast<int64_t>(bi) * src_img_el + (static_cast<int64_t>(sy) * W_in + sx) * C_in + c];
         }
         col_out[idx] = val;
     }

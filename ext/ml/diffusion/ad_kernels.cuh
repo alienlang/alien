@@ -81,10 +81,76 @@ __global__ void ad_adaln_layernorm_bf16_kernel(
         const __nv_bfloat16* sh = shift + b * mod_stride;
         const __nv_bfloat16* sc = scale + b * mod_stride;
 
-        /* Pass 1: mean */
-        float sum = 0.0f;
+        /* Fast register-cached single-pass path for D <= 4096 (vec_d <= 512, <= 2 uint4/thread for blockDim=256):
+         * Reads x ONCE from HBM instead of 3 times! */
         int32_t vec_d = D >> 3;
         const uint4* xv = reinterpret_cast<const uint4*>(xr);
+        if (vec_d <= 2 * static_cast<int32_t>(blockDim.x)) {
+            uint4 rx[2];
+            int32_t i0 = threadIdx.x;
+            int32_t i1 = threadIdx.x + static_cast<int32_t>(blockDim.x);
+            float sum = 0.0f;
+            if (i0 < vec_d) {
+                uint4 v = xv[i0]; rx[0] = v;
+                const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(&v);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) sum += bf16_to_f32(p[k]);
+            }
+            if (i1 < vec_d) {
+                uint4 v = xv[i1]; rx[1] = v;
+                const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(&v);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) sum += bf16_to_f32(p[k]);
+            }
+            float mean = block_reduce_sum(sum, smem) / static_cast<float>(D);
+
+            float vsum = 0.0f;
+            if (i0 < vec_d) {
+                const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(&rx[0]);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) { float d = bf16_to_f32(p[k]) - mean; vsum = fmaf(d, d, vsum); }
+            }
+            if (i1 < vec_d) {
+                const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(&rx[1]);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) { float d = bf16_to_f32(p[k]) - mean; vsum = fmaf(d, d, vsum); }
+            }
+            float inv_std = rsqrtf(block_reduce_sum(vsum, smem) / static_cast<float>(D) + eps);
+
+            uint4* yv = reinterpret_cast<uint4*>(yr);
+            const uint4* shv = reinterpret_cast<const uint4*>(sh);
+            const uint4* scv = reinterpret_cast<const uint4*>(sc);
+            if (i0 < vec_d) {
+                uint4 vsh = shv[i0], vsc = scv[i0], vo;
+                const __nv_bfloat16* px  = reinterpret_cast<const __nv_bfloat16*>(&rx[0]);
+                const __nv_bfloat16* psh = reinterpret_cast<const __nv_bfloat16*>(&vsh);
+                const __nv_bfloat16* psc = reinterpret_cast<const __nv_bfloat16*>(&vsc);
+                __nv_bfloat16* po = reinterpret_cast<__nv_bfloat16*>(&vo);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    float xn = (bf16_to_f32(px[k]) - mean) * inv_std;
+                    po[k] = f32_to_bf16(fmaf(xn, 1.0f + bf16_to_f32(psc[k]), bf16_to_f32(psh[k])));
+                }
+                yv[i0] = vo;
+            }
+            if (i1 < vec_d) {
+                uint4 vsh = shv[i1], vsc = scv[i1], vo;
+                const __nv_bfloat16* px  = reinterpret_cast<const __nv_bfloat16*>(&rx[1]);
+                const __nv_bfloat16* psh = reinterpret_cast<const __nv_bfloat16*>(&vsh);
+                const __nv_bfloat16* psc = reinterpret_cast<const __nv_bfloat16*>(&vsc);
+                __nv_bfloat16* po = reinterpret_cast<__nv_bfloat16*>(&vo);
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    float xn = (bf16_to_f32(px[k]) - mean) * inv_std;
+                    po[k] = f32_to_bf16(fmaf(xn, 1.0f + bf16_to_f32(psc[k]), bf16_to_f32(psh[k])));
+                }
+                yv[i1] = vo;
+            }
+            continue;
+        }
+
+        /* Generic fallback for D > 4096 */
+        float sum = 0.0f;
         for (int32_t i = threadIdx.x; i < vec_d; i += blockDim.x) {
             uint4 v = xv[i];
             const __nv_bfloat16* p = reinterpret_cast<const __nv_bfloat16*>(&v);
@@ -133,6 +199,7 @@ __global__ void ad_adaln_layernorm_bf16_kernel(
 /* Fused gated residual + next AdaLN-Zero LayerNorm in ONE HBM pass:
  *   x[row, d] = x[row, d] + gate[b, d] * sub[row, d]
  *   y[row, d] = AdaLN(x[row, d], shift2[b, d], scale2[b, d])
+ * next_mod_stride (< 0 defaults to mod_stride) allows fusing DiT block 27 (6*D) with final norm_out (2*D).
  */
 __global__ void ad_gated_residual_adaln_bf16_kernel(
     __nv_bfloat16* __restrict__ x,
@@ -145,16 +212,18 @@ __global__ void ad_gated_residual_adaln_bf16_kernel(
     int32_t S,
     int32_t D,
     int64_t mod_stride,
-    float eps) {
+    float eps,
+    int64_t next_mod_stride = -1) {
     __shared__ float smem[32];
+    const int64_t n_stride = (next_mod_stride >= 0) ? next_mod_stride : mod_stride;
     for (int64_t row = blockIdx.x; row < total_rows; row += gridDim.x) {
         int64_t b = row / S;
         __nv_bfloat16* xr = x + row * D;
         const __nv_bfloat16* sr = sub + row * D;
         __nv_bfloat16* yr = y + row * D;
         const __nv_bfloat16* gt  = gate + b * mod_stride;
-        const __nv_bfloat16* sh2 = shift2 + b * mod_stride;
-        const __nv_bfloat16* sc2 = scale2 + b * mod_stride;
+        const __nv_bfloat16* sh2 = shift2 + b * n_stride;
+        const __nv_bfloat16* sc2 = scale2 + b * n_stride;
 
         int32_t vec_d = D >> 3;
         uint4* xv = reinterpret_cast<uint4*>(xr);
