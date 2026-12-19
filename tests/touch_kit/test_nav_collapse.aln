@@ -1,0 +1,244 @@
+#!/usr/bin/env alien-run
+;;; tests/touch_kit/test_nav_collapse.aln -- Overflow-free collapsing scroll (I_MOB_MIN & 2^40),
+;;; unified PresentStack z-order/exhaustion/convergence, and deep-link precedence & overflow checks.
+
+(import result :as res)
+(import touch.proto_ids :as p)
+(import touch_kit.kernel :as k)
+(import touch_kit.nav :as nav)
+
+;; Assert condition ok holds, printing a diagnostic failure line on mismatch.
+(def- chk ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] test_nav_collapse: " msg)) 1)))
+
+;; Verify exact conservation (h + f + deferred + discarded == delta), mutual exclusion, and bounds.
+(def- verify-step ((label str) (st k/CollapseState) (delta i64) (want-consumer i64)) -> i64 !io
+  (let* ((r (k/collapse-step st delta))
+         (ns (k/collapsestep-state r))
+         (hd (k/collapsestep-header-delta-q4 r))
+         (fd (k/collapsestep-feed-delta-q4 r))
+         (df (k/collapsestep-deferred-remainder-q4 r))
+         (ds (k/collapsestep-discarded-q4 r))
+         (span (fx- (k/collapsestate-expanded-h-q4 ns) (k/collapsestate-collapsed-h-q4 ns)))
+         (ho (k/collapsestate-header-offset-q4 ns))
+         (fs (k/collapsestate-feed-scroll-q4 ns))
+         (fm (k/collapsestate-max-feed-scroll-q4 ns))
+         (cons-ok (fx= (fx+ (fx+ hd fd) (fx+ df ds)) delta))
+         (excl-ok (or (fx= hd 0) (fx= fd 0)))
+         (bnds-ok (and (fx>= ho 0) (fx<= ho span) (fx>= fs 0) (fx<= fs fm))))
+    (fx+ (chk cons-ok (cat label ": conservation failed"))
+         (fx+ (chk excl-ok (cat label ": mutual exclusion failed"))
+              (fx+ (chk bnds-ok (cat label ": bounds violated"))
+                   (chk (fx= (k/collapsestep-consumer r) want-consumer)
+                        (cat label ": consumer mismatch")))))))
+
+;; Test I_MOB_MIN (-2^58), I_MOB_MAX, 2^40 logical feed rebase, rebound/sync-jump/expand-explicit.
+(def- test-collapse-kernel () -> i64 !io
+  (let* ((imin (p/AM-I-MOB-MIN))
+         (imax (p/AM-I-MOB-MAX))
+         (max-feed (k/tk-lazy-scroll-max-q4))
+         (st0 (nav/collapse-header-init 1920 896 max-feed)) ;; span = 1024 Q4, fmax = 2^40
+         (f0 (chk (fx= max-feed 1099511627776) "tk-lazy-scroll-max-q4 == 2^40"))
+         ;; Downward: header first, remainder deferred
+         (r1 (k/collapse-step st0 1500))
+         (f1 (fx+ (verify-step "down-header-partial" st0 1500 (k/CONSUME-HEADER))
+                  (chk (and (fx= (k/collapsestep-header-delta-q4 r1) 1024)
+                            (fx= (k/collapsestep-deferred-remainder-q4 r1) 476)) "downward header remainder")))
+         ;; Downward after collapsed: feed scrolls
+         (st1 (k/collapsestep-state r1))
+         (r2 (k/collapse-step st1 5000))
+         (f2 (fx+ (verify-step "down-feed" st1 5000 (k/CONSUME-FEED))
+                  (chk (fx= (k/collapsestate-feed-scroll-q4 (k/collapsestep-state r2)) 5000) "feed scrolled")))
+         ;; Upward mid-feed NEVER resurfaces header
+         (st2 (k/collapsestep-state r2))
+         (r3 (k/collapse-step st2 -7000))
+         (f3 (fx+ (verify-step "up-mid-feed" st2 -7000 (k/CONSUME-FEED))
+                  (chk (and (fx= (k/collapsestate-header-offset-q4 (k/collapsestep-state r3)) 1024)
+                            (fx= (k/collapsestate-feed-scroll-q4 (k/collapsestep-state r3)) 0)
+                            (fx= (k/collapsestep-deferred-remainder-q4 r3) -2000))
+                       "upward mid-feed keeps header collapsed and defers remainder")))
+         ;; Upward at feed_scroll == 0 resurfaces header
+         (st3 (k/collapsestep-state r3))
+         (r4 (k/collapse-step st3 -2000))
+         (f4 (fx+ (verify-step "up-at-top-header" st3 -2000 (k/CONSUME-HEADER))
+                  (chk (and (fx= (k/collapsestate-header-offset-q4 (k/collapsestep-state r4)) 0)
+                            (fx= (k/collapsestep-discarded-q4 r4) -976)) "upward top resurfaces header")))
+         ;; Overflow-free I_MOB_MIN (-2^58) at mid-feed, at top with collapsed header, and at fully expanded
+         (f5 (fx+ (verify-step "I_MOB_MIN mid-feed" st2 imin (k/CONSUME-FEED))
+                  (fx+ (verify-step "I_MOB_MIN collapsed-top" st3 imin (k/CONSUME-HEADER))
+                       (verify-step "I_MOB_MIN fully-expanded" st0 imin (k/CONSUME-NONE)))))
+         ;; 2^40 logical feed rebase + step at 2^40 boundary + I_MOB_MAX
+         (st-top (nav/collapse-header-sync-jump st1 (fx- max-feed 512) nil))
+         (r-max (k/collapse-step st-top 1000))
+         (f6 (fx+ (verify-step "2^40 boundary +1000" st-top 1000 (k/CONSUME-FEED))
+                  (fx+ (chk (and (fx= (k/collapsestep-feed-delta-q4 r-max) 512)
+                                 (fx= (k/collapsestep-discarded-q4 r-max) 488)) "2^40 exact clamp")
+                       (fx+ (verify-step "2^40 saturated I_MOB_MAX" (k/collapsestep-state r-max) imax (k/CONSUME-NONE))
+                            (verify-step "2^40 I_MOB_MIN from 2^40" (k/collapsestep-state r-max) imin (k/CONSUME-FEED))))))
+         ;; Rebound, sync-jump, expand-explicit, from-scroll-y
+         (st-reb (nav/collapse-header-rebound (k/collapsestep-state r-max) 1400 1000 100000))
+         (st-jmp (nav/collapse-header-sync-jump st-reb 50000 t))
+         (st-exp (nav/collapse-header-expand st2))
+         (st-m1 (nav/collapse-header-from-scroll-y st0 600))
+         (f7 (chk (and (fx= (k/collapsestate-header-offset-q4 st-reb) 400)
+                       (fx= (k/collapsestate-feed-scroll-q4 st-reb) 100000)
+                       (fx= (k/collapsestate-geom-gen st-reb) (fx+ (k/collapsestate-geom-gen st-top) 1))
+                       (fx= (k/collapsestate-header-offset-q4 st-jmp) 0)
+                       (fx= (k/collapsestate-feed-scroll-q4 st-jmp) 50000)
+                       (fx= (k/collapsestate-jump-gen st-jmp) (fx+ (k/collapsestate-jump-gen st-reb) 1))
+                       (fx= (k/collapsestate-header-offset-q4 st-exp) 0)
+                       (fx= (k/collapsestate-feed-scroll-q4 st-exp) 5000)
+                       (fx= (k/collapsestate-header-offset-q4 st-m1) 600))
+                  "rebound/sync-jump/expand-explicit/from-scroll-y")))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 f7)))))))))
+
+;; Helper returning true iff Result is Err matching predicate pred.
+(def- is-pres-err? ((r (res/Result nav/PresentStack nav/PresentErr)) (want i64)) -> bool
+  (match r
+    ((res/Ok _) nil)
+    ((res/Err e)
+     (match e
+       ((nav/PresentDepthExceeded) (fx= want 1))
+       ((nav/PresentDuplicateScreenId) (fx= want 2))
+       ((nav/PresentZOrderDenied) (fx= want 3))
+       ((nav/PresentIdExhausted) (fx= want 4))
+       ((nav/PresentEmptyStack) (fx= want 5))
+       ((nav/PresentTopMismatch) (fx= want 6))
+       ((nav/PresentInvalidKind) (fx= want 7))
+       ((nav/PresentInvalidDetent) (fx= want 8))))))
+
+;; Push n NAV screens onto st, returning final stack.
+(def- push-n-navs ((st nav/PresentStack) (n i64)) -> nav/PresentStack
+  (if (fx<= n 0) st
+    (match (nav/present-push-nav st "detail" n (cat "S" (str n)))
+      ((res/Ok st1) (push-n-navs st1 (fx- n 1)))
+      ((res/Err _) st))))
+
+;; Test PresentStack z-order, SHEET->ALERT replace, pop-to-root, stale pop, and allocator exhaustion.
+(def- test-present-stack () -> i64 !io
+  (let* ((s0 (nav/present-init))
+         (s1 (match (nav/present-push-nav s0 "feed" 1 "Feed") ((res/Ok x) x) ((res/Err _) s0)))
+         (s2 (match (nav/present-push-sheet s1 "filter" 2 "Filter" (p/AM-SHEET-DETENT-MEDIUM))
+               ((res/Ok x) x) ((res/Err _) s1)))
+         ;; Reject ANY push above SHEET
+         (f1 (chk (and (is-pres-err? (nav/present-push-nav s2 "x" 3 "X") 3)
+                       (is-pres-err? (nav/present-push-sheet s2 "x" 3 "X" 0) 3)
+                       (is-pres-err? (nav/present-push-alert s2 "x" 3 "X") 3))
+                  "reject push above SHEET"))
+         ;; Atomic SHEET -> ALERT replace acquires fresh monotonic screen-id (3)
+         (s3 (match (nav/present-replace-top s2 (p/AM-PRES-ALERT) "confirm" 2 "Confirm" (p/AM-SHEET-DETENT-LARGE))
+               ((res/Ok x) x) ((res/Err _) s2)))
+         (top3 (nav/present-top s3))
+         (f2 (chk (match top3
+                    ((res/Some e) (and (fx= (nav/navpresententry-screen-id e) 3)
+                                       (fx= (nav/navpresententry-pres-kind e) (p/AM-PRES-ALERT))))
+                    ((res/None) nil))
+                  "SHEET -> ALERT replace with monotonic screen-id=3"))
+         ;; Reject ANY push above ALERT
+         (f3 (chk (and (is-pres-err? (nav/present-push-nav s3 "x" 4 "X") 3)
+                       (is-pres-err? (nav/present-push-alert s3 "x" 4 "X") 3))
+                  "reject push above ALERT"))
+         ;; Push-then-stale-pop convergence: stale pop of old sheet id=2 rejected, id=3 succeeds
+         (f4 (chk (and (is-pres-err? (nav/present-pop-by-id s3 2) 6)
+                       (match (nav/present-pop-by-id s3 3)
+                         ((res/Ok s3p) (fx= (nav/present-depth s3p) 1))
+                         ((res/Err _) nil)))
+                  "push-then-stale-pop rejects old screen-id and pops matching top"))
+         ;; Host AM_EV_NAV_POP convergence (stale host depth >= cur is no-op; lower depth trims)
+         (s-full (push-n-navs s0 8))
+         (f5 (chk (and (fx= (nav/present-depth s-full) 8)
+                       (is-pres-err? (nav/present-push-nav s-full "over" 9 "Over") 1)
+                       (fx= (nav/present-depth (nav/present-handle-pop-event s-full 5)) 5)
+                       (fx= (nav/present-depth (nav/present-handle-pop-event s3 7)) 2)
+                       (fx= (nav/present-depth (nav/present-pop-to-root s-full)) 0))
+                  "depth cap 8, host pop convergence, pop-to-root == 0"))
+         ;; Allocator exhaustion above 4294967295
+         (s-max (nav/make-presentstack nil 4294967295 0))
+         (s-at-max (match (nav/present-push-nav s-max "last" 1 "Last") ((res/Ok x) x) ((res/Err _) s-max)))
+         (f6 (chk (and (fx= (nav/present-depth s-at-max) 1)
+                       (fx= (nav/presentstack-next-screen-id s-at-max) 4294967296)
+                       (is-pres-err? (nav/present-push-nav s-at-max "boom" 2 "Boom") 4)
+                       (is-pres-err? (nav/present-push-sheet s0 "bad" 1 "Bad" 99) 8))
+                  "allocator exhaustion above 4294967295 and invalid detent")))
+    (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 f6)))))))
+
+;; Helper checking DeepLinkErr variant.
+(def- is-dl-err? ((r (res/Result nav/RouteMatch nav/DeepLinkErr)) (want i64)) -> bool
+  (match r
+    ((res/Ok _) nil)
+    ((res/Err e)
+     (match e
+       ((nav/DlInvalidPath) (fx= want 1))
+       ((nav/DlTooManyPatterns) (fx= want 2))
+       ((nav/DlOverlapPattern) (fx= want 3))
+       ((nav/DlNoMatch) (fx= want 4))))))
+
+;; Build n distinct dummy RoutePatterns to test the 32-pattern cap.
+(def- make-many-pats ((i i64) (n i64) (acc (list nav/RoutePattern))) -> (list nav/RoutePattern)
+  (if (fx>= i n) acc
+    (make-many-pats (fx+ i 1) n (cons (nav/make-routepattern (cat "/p" (str i)) (cat "t" (str i))) acc))))
+
+;; Test deep-link precedence (literal > :id > :slug), core grammar rejection, overlap, and 1..18-digit overflow checks.
+(def- test-deep-link () -> i64 !io
+  (let* ((pats (list (nav/make-routepattern "/items/:slug" "by-slug")
+                     (nav/make-routepattern "/items/:id" "by-id")
+                     (nav/make-routepattern "/items/featured" "featured")
+                     (nav/make-routepattern "/items/42" "lit-42")
+                     (nav/make-routepattern "/u/:slug" "user-slug")
+                     (nav/make-routepattern "/item/:id" "item-id")))
+         (m1 (nav/match-deep-link "/items/42" pats))
+         (m2 (nav/match-deep-link "/items/99" pats))
+         (m3 (nav/match-deep-link "/items/featured" pats))
+         (m4 (nav/match-deep-link "/items/my-item_1" pats))
+         (r-ok (match (nav/deep-link-router-build pats)
+                 ((res/Ok rt)
+                  (and (match (nav/deep-link-router-match rt "/items/42")
+                         ((res/Ok rm) (equal (nav/routematch-route-tag rm) "lit-42")) (_ nil))
+                       (match (nav/deep-link-router-match rt "/u/alice_1-ok")
+                         ((res/Ok rm) (and (equal (nav/routematch-route-tag rm) "user-slug")
+                                           (equal (nav/routematch-param-slug rm) "alice_1-ok"))) (_ nil))
+                       (is-dl-err? (nav/deep-link-router-match rt "/u/a?x=1#y") 1)
+                       (is-dl-err? (nav/deep-link-router-match rt "/item/42/") 1)
+                       (is-dl-err? (nav/deep-link-router-match rt "/u/a.b") 1)))
+                 ((res/Err _) nil)))
+         (f1 (chk (and (match m1 ((res/Ok rm) (equal (nav/routematch-route-tag rm) "lit-42")) (_ nil))
+                       (match m2 ((res/Ok rm) (and (equal (nav/routematch-route-tag rm) "by-id")
+                                                   (fx= (nav/routematch-param-id rm) 99))) (_ nil))
+                       (match m3 ((res/Ok rm) (equal (nav/routematch-route-tag rm) "featured")) (_ nil))
+                       (match m4 ((res/Ok rm) (and (equal (nav/routematch-route-tag rm) "by-slug")
+                                                   (equal (nav/routematch-param-slug rm) "my-item_1"))) (_ nil))
+                       r-ok)
+                  "deep-link precedence literal > :id > :slug + pre-compiled DeepLinkRouter"))
+         ;; Overlap rejection (same signature), >32 patterns, and core-grammar invalid paths
+         (ov-pats (list (nav/make-routepattern "/u/:id" "a") (nav/make-routepattern "/u/:id" "b")))
+         (f2 (chk (and (is-dl-err? (nav/match-deep-link "/u/5" ov-pats) 3)
+                       (is-dl-err? (nav/match-deep-link "/p0" (make-many-pats 0 33 nil)) 2)
+                       (is-dl-err? (nav/match-deep-link "/a//b" pats) 1)
+                       (is-dl-err? (nav/match-deep-link "/a/../b" pats) 1)
+                       (is-dl-err? (nav/match-deep-link "/u/.." pats) 1)
+                       (is-dl-err? (nav/match-deep-link "/u/a..b" pats) 1)
+                       (is-dl-err? (nav/match-deep-link "/u/a.b" pats) 1)
+                       (is-dl-err? (nav/match-deep-link "/item/42/" pats) 1)
+                       (is-dl-err? (nav/match-deep-link "/u/a?x=1#y" pats) 1)
+                       (is-dl-err? (nav/match-deep-link "/items/1?x=1" pats) 1)
+                       (is-dl-err? (nav/match-deep-link "no-slash" pats) 1))
+                  "overlap, >32 patterns, and invalid path rejection (/u/a?x=1#y, /item/42/, /u/a.b, ..)"))
+         ;; 1..18-digit positive ID overflow boundary checks against I_MOB_MAX = 288230376151711743
+         (f3 (chk (and (fx= (k/deep-link-parse-pos-id "1") 1)
+                       (fx= (k/deep-link-parse-pos-id "288230376151711743") 288230376151711743)
+                       (fx= (k/deep-link-parse-pos-id "288230376151711744") -1)
+                       (fx= (k/deep-link-parse-pos-id "999999999999999999") -1)
+                       (fx= (k/deep-link-parse-pos-id "1000000000000000000") -1)
+                       (fx= (k/deep-link-parse-pos-id "0") -1)
+                       (fx= (k/deep-link-parse-pos-id "01") -1)
+                       (fx= (k/deep-link-parse-pos-id "") -1)
+                       (fx= (k/deep-link-parse-pos-id "12a") -1))
+                  "deep-link-parse-pos-id 1..18 digit overflow checks")))
+    (fx+ f1 (fx+ f2 f3))))
+
+;; Entrypoint executing collapsing scroll, PresentStack, and deep-link tests.
+(def xa-cli-main () -> i64 !io
+  (let ((fails (fx+ (test-collapse-kernel) (fx+ (test-present-stack) (test-deep-link)))))
+    (if (fx= fails 0)
+      (progn (print "[PASS] test_nav_collapse (I_MOB_MIN + 2^40 + PresentStack + deep-link)") 0)
+      (progn (print-err (cat "[FAIL] test_nav_collapse: " (str fails) " failures")) 1))))

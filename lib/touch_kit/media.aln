@@ -1,0 +1,115 @@
+;;; lib/touch_kit/media.aln -- Safe async image, plain avatar, media card, and pinch-zoomable image.
+;;; 100% pure (--strict-types --caps none); validates URIs via touch_kit.kernel and pinch math via touch.dsl.
+
+(module touch_kit.media
+  (import touch.proto_ids :as p)
+  (import touch.ui :as ui)
+  (import touch.dsl :as dsl)
+  (import touch_kit.kernel :as k)
+  (import touch_kit.theme :as th)
+  (import touch_kit.icons :as ic)
+  (export ZoomState make-zoomstate zoomstate-p
+          zoomstate-scale-q8 zoomstate-tx-q4 zoomstate-ty-q4 zoomstate-rot-q4
+          zoomstate-min-scale-q8 zoomstate-max-scale-q8
+          zoom-state-init zoom-state-reset zoom-state-apply-pinch
+          kit-async-image kit-avatar kit-media-card kit-zoomable-image)
+
+  ;; Compositor zoom/pan transform state for pinch-zoomable images (scale in Q8, translation in Q4).
+  (struct ZoomState
+    (scale-q8 i64)
+    (tx-q4 i64)
+    (ty-q4 i64)
+    (rot-q4 i64)
+    (min-scale-q8 i64)
+    (max-scale-q8 i64))
+
+  ;; Initialize a ZoomState at 1.0x (256 Q8) with clamped [min-q8, max-q8] scale bounds.
+  (def zoom-state-init ((min-q8 i64) (max-q8 i64)) -> ZoomState
+    (let* ((lo (p/am-clamp-i64 min-q8 16 4096))
+           (hi0 (p/am-clamp-i64 max-q8 16 4096))
+           (hi (if (fx< hi0 lo) lo hi0)))
+      (make-zoomstate (p/am-clamp-i64 256 lo hi) 0 0 0 lo hi)))
+
+  ;; Reset zoom scale to 1.0x (clamped to bounds) and clear translation/rotation offsets.
+  (def zoom-state-reset ((zs ZoomState)) -> ZoomState
+    (let ((lo (zoomstate-min-scale-q8 zs))
+          (hi (zoomstate-max-scale-q8 zs)))
+      (make-zoomstate (p/am-clamp-i64 256 lo hi) 0 0 0 lo hi)))
+
+  ;; Apply an AM_EV_PINCH gesture using touch.dsl/pinch-translate-delta fixed-point anchor math.
+  (def zoom-state-apply-pinch ((zs ZoomState) (scale-q8 i64) (f0x i64) (f0y i64)
+                               (dfx i64) (dfy i64) (w-q4 i64) (h-q4 i64)) -> ZoomState
+    (let ((pr (dsl/pinch-translate-delta
+                (zoomstate-tx-q4 zs) (zoomstate-ty-q4 zs)
+                (zoomstate-scale-q8 zs) (zoomstate-rot-q4 zs)
+                scale-q8 (zoomstate-min-scale-q8 zs) (zoomstate-max-scale-q8 zs)
+                f0x f0y dfx dfy w-q4 h-q4)))
+      (make-zoomstate (dsl/pinchresult-s-eff pr) (dsl/pinchresult-tx-q4 pr)
+                      (dsl/pinchresult-ty-q4 pr) (zoomstate-rot-q4 zs)
+                      (zoomstate-min-scale-q8 zs) (zoomstate-max-scale-q8 zs))))
+
+  ;; Build an AM_VIEW_IMAGE validating uri via kernel/kit-image-uri-valid? without clobbering URI with icon:* in asset-id.
+  (def kit-async-image ((key i64) (style ui/Style) (uri str) (placeholder-asset str)
+                        (fit i64) (aspect-q4 i64) (a11y-label str)) -> ui/VNode
+    (let* ((safe-ph (if (fx> (len placeholder-asset) 0) placeholder-asset (ic/icon-asset-id (ic/IconSparkles))))
+           (valid-uri (k/kit-image-uri-valid? uri))
+           (n0 (ui/v-image key style (if valid-uri "" safe-ph)))
+           (n1 (if valid-uri (ui/vnode-set-str n0 (p/AM-PROP-IMAGE-URI) uri) n0))
+           (n2 (ui/vnode-set-str n1 (p/AM-PROP-IMAGE-PLACEHOLDER) safe-ph))
+           (n3 (ui/vnode-set-i32
+                 (ui/vnode-set-i32
+                   (ui/vnode-set-i32 n2 (p/AM-PROP-IMAGE-FIT) (p/am-clamp-i64 fit 0 2))
+                   (p/AM-PROP-IMAGE-ASPECT-Q4) (p/am-clamp-i64 aspect-q4 0 256))
+                 (p/AM-PROP-CLIP) 1)))
+      (if (fx> (len a11y-label) 0)
+        (ui/vnode-set-str n3 (p/AM-PROP-A11Y-LABEL) a11y-label)
+        n3)))
+
+  ;; Build a circular avatar as plain AM_VIEW_IMAGE or AM_VIEW_BOX with zero chrome:* role.
+  (def kit-avatar ((key i64) (th th/ThemeTokens) (uri str) (initials str)
+                   (size-q4 i64) (a11y-label str)) -> ui/VNode
+    (let* ((sz (p/am-clamp-i64 size-q4 256 (p/AM-Q4-COORD-MAX)))
+           (rad (fx/ sz 2))
+           (st (ui/style-with-align
+                 (ui/style-with-justify (ui/style-with-size (ui/default-style) sz sz) (p/AM-JUSTIFY-CENTER))
+                 (p/AM-ALIGN-CENTER))))
+      (if (k/kit-image-uri-valid? uri)
+        (ui/vnode-set-i32 (kit-async-image key st uri "" 1 16 a11y-label) (p/AM-PROP-RADIUS-Q4) rad)
+        (let* ((lbl (ui/vnode-set-i32
+                      (ui/vnode-set-i32
+                        (ui/v-text (fx+ key 1) (ui/default-style) initials)
+                        (p/AM-PROP-FG-RGBA) (th/themetokens-accent-fg th))
+                      (p/AM-PROP-FONT-WEIGHT) 700))
+               (box0 (ui/vnode-set-i32
+                       (ui/vnode-set-i32
+                         (ui/vnode-set-i32 (ui/v-box key st (list lbl))
+                                           (p/AM-PROP-BG-RGBA) (th/themetokens-accent th))
+                         (p/AM-PROP-RADIUS-Q4) rad)
+                       (p/AM-PROP-CLIP) 1)))
+          (if (fx> (len a11y-label) 0)
+            (ui/vnode-set-str box0 (p/AM-PROP-A11Y-LABEL) a11y-label)
+            box0)))))
+
+  ;; Build a themed media card carrying chrome:card with an embedded image and title/subtitle caption.
+  (def kit-media-card ((key i64) (th th/ThemeTokens) (image-node ui/VNode)
+                       (title str) (subtitle str) (tap-hid i64)) -> ui/VNode
+    (let* ((meta (if (fx> (len subtitle) 0)
+                   (list image-node (th/kit-text-title (fx+ key 1) th title)
+                         (th/kit-text-caption (fx+ key 2) th subtitle))
+                   (list image-node (th/kit-text-title (fx+ key 1) th title))))
+           (card (th/kit-card key th meta)))
+      (if (fx= tap-hid 0) card (ui/vnode-bind card (p/AM-EV-TAP) tap-hid))))
+
+  ;; Build a pinch-zoomable async image applying ZoomState transforms and binding AM_EV_PINCH/DOUBLE_TAP.
+  (def kit-zoomable-image ((key i64) (style ui/Style) (uri str) (placeholder-asset str)
+                           (zs ZoomState) (pinch-hid i64) (double-tap-hid i64)) -> ui/VNode
+    (let* ((img0 (kit-async-image key style uri placeholder-asset 0 0 ""))
+           (img1 (ui/vnode-set-i32
+                   (ui/vnode-set-i32
+                     (ui/vnode-set-i32
+                       (ui/vnode-set-i32 img0 (p/AM-PROP-SCALE-Q8) (zoomstate-scale-q8 zs))
+                       (p/AM-PROP-TRANSLATE-X-Q4) (zoomstate-tx-q4 zs))
+                     (p/AM-PROP-TRANSLATE-Y-Q4) (zoomstate-ty-q4 zs))
+                   (p/AM-PROP-ROTATE-Q4) (zoomstate-rot-q4 zs)))
+           (img2 (if (fx= pinch-hid 0) img1 (ui/vnode-bind img1 (p/AM-EV-PINCH) pinch-hid))))
+      (if (fx= double-tap-hid 0) img2 (ui/vnode-bind img2 (p/AM-EV-DOUBLE-TAP) double-tap-hid)))))

@@ -1,0 +1,253 @@
+;;; lib/touch_kit/list.aln -- Virtualized grid, one-shot atomic FeedState pagination, and list UI states.
+;;; 100% pure (--strict-types --caps none), delegates virtualization/pagination math to touch_kit.kernel.
+
+(module touch_kit.list
+  (import touch.proto_ids :as p)
+  (import touch.ui :as ui)
+  (import touch_kit.kernel :as k)
+  (import touch_kit.theme :as th)
+  (import result :as res)
+  (export FEED-IDLE FEED-REFRESHING FEED-LOADING-MORE FEED-ERROR
+          SORT-ASC SORT-DESC
+          FeedItem make-feeditem feeditem-p feeditem-id feeditem-title feeditem-subtitle
+          FeedState make-feedstate feedstate-p
+          feedstate-phase feedstate-req-active feedstate-gen feedstate-req-tok
+          feedstate-sort-dir feedstate-next-cursor feedstate-has-more
+          feedstate-items feedstate-last-item-id feedstate-has-last-id
+          feedstate-error-msg feedstate-last-caps-epoch
+          FeedPageErr PageStaleIgnored PageOrderViolation
+          kit-virtual-grid kit-grid-row-bounds kit-grid-row
+          feed-init feed-item-count feed-item-at list-begin-refresh list-begin-load-more
+          list-apply-page list-apply-error list-recover-after-reload
+          kit-empty-state kit-error-banner kit-skeleton-row kit-section-header)
+
+  ;; FeedState idle phase (no in-flight request).
+  (def FEED-IDLE () -> i64 0)
+  ;; FeedState pull-to-refresh phase (replaces items on completion).
+  (def FEED-REFRESHING () -> i64 1)
+  ;; FeedState append-next-page phase (appends items on completion).
+  (def FEED-LOADING-MORE () -> i64 2)
+  ;; FeedState error phase retaining error-msg until retry/refresh.
+  (def FEED-ERROR () -> i64 3)
+
+  ;; Ascending monotonic item-id sort order.
+  (def SORT-ASC () -> i64 0)
+  ;; Descending monotonic item-id sort order.
+  (def SORT-DESC () -> i64 1)
+
+  ;; Minimal virtualized feed item carrying a monotonic provider id.
+  (struct FeedItem (id i64) (title str) (subtitle str))
+
+  ;; One-shot atomic pagination state machine keeping items in an O(1)-append/index persistent vector.
+  (struct FeedState
+    (phase i64)
+    (req-active bool)
+    (gen i64)
+    (req-tok i64)
+    (sort-dir i64)
+    (next-cursor str)
+    (has-more bool)
+    (items (pvec FeedItem))
+    (last-item-id i64)
+    (has-last-id bool)
+    (error-msg str)
+    (last-caps-epoch i64))
+
+  ;; Fail-closed error variants for FeedState page/error application (PageOrderViolation carries consumed inactive state).
+  (data FeedPageErr (PageStaleIgnored) (PageOrderViolation (state FeedState)))
+
+  ;; Build a virtualized 1..6 column LazyList grid using kernel/grid-row-count and am-lazy-max-rows windowing.
+  (def kit-virtual-grid ((key i64) (style ui/Style) (list-id i64) (total-items i64) (cols i64)
+                         (row-h-q4 i64) (display-scale-q4 i64) (jump-y-q4 i64) (jump-seq i64)
+                         (scroll-hid i64)) -> ui/VNode
+    (let* ((safe-cols (p/am-clamp-i64 cols 1 6))
+           (safe-h (p/am-clamp-i64 row-h-q4 (p/AM-LAZY-ITEM-H-MIN) (p/AM-LAZY-ITEM-H-MAX)))
+           (rows (k/grid-row-count total-items safe-cols))
+           (max-win (p/am-lazy-max-rows (p/am-clamp-i64 display-scale-q4 (p/AM-SCALE-Q4-MIN) (p/AM-SCALE-Q4-MAX)) safe-h))
+           (win (k/list-window-clamp rows max-win))
+           (base-ov (if (fx>= win 4) 2 0))
+           (max-ov (if (fx>= win 8) 4 base-ov)))
+      (ui/v-lazy-list key style (p/am-clamp-i64 list-id 1 4294967295) rows safe-h
+                      base-ov max-ov (if (fx< jump-y-q4 0) 0 jump-y-q4)
+                      (p/am-clamp-i64 jump-seq 0 4294967295) scroll-hid)))
+
+  ;; Return (start-item-idx . cell-count) for logical grid row row-idx, guarding bounds before multiplication.
+  (def kit-grid-row-bounds ((row-idx i64) (cols i64) (total-items i64)) -> (pair i64 i64)
+    (let* ((c (p/am-clamp-i64 cols 1 6))
+           (rows (k/grid-row-count total-items c)))
+      (if (or (fx< row-idx 0) (fx>= row-idx rows))
+        (cons 0 0)
+        (let* ((start (fx* row-idx c))
+               (rem (fx- total-items start)))
+          (cons start (if (fx< rem c) rem c))))))
+
+  ;; Wrap row cell VNodes in an equal-spacing horizontal grid row container.
+  (def kit-grid-row ((key i64) (th th/ThemeTokens) (cells (list ui/VNode))) -> ui/VNode
+    (let ((st (ui/style-with-gap (ui/default-style) (th/themetokens-space-sm-q4 th))))
+      (ui/v-hstack key st cells)))
+
+  ;; Return an empty typed persistent vector of FeedItems.
+  (def- empty-feed-items () -> (pvec FeedItem) (pvec-empty))
+
+  ;; Initialize an empty FeedState with ascending (0) or descending (1) provider ID order.
+  (def feed-init ((sort-dir i64)) -> FeedState
+    (let ((sd (if (fx= sort-dir (SORT-DESC)) (SORT-DESC) (SORT-ASC))))
+      (make-feedstate (FEED-IDLE) nil 0 0 sd "" t (empty-feed-items) 0 nil "" 0)))
+
+  ;; Return the number of loaded items in FeedState in O(1) time.
+  (def feed-item-count ((st FeedState)) -> i64 (pvec-len (feedstate-items st)))
+
+  ;; Return Some item at 0-based index idx in O(1) time, or None when out of bounds.
+  (def feed-item-at ((st FeedState) (idx i64)) -> (res/Option FeedItem)
+    (let ((pv (feedstate-items st)))
+      (if (or (fx< idx 0) (fx>= idx (pvec-len pv))) (res/None) (res/Some (pvec-ref pv idx)))))
+
+  ;; Begin a refresh from any phase, bumping gen and req-tok to invalidate any prior in-flight request.
+  (def list-begin-refresh ((st FeedState)) -> FeedState
+    (make-feedstate (FEED-REFRESHING) t (fx+ (feedstate-gen st) 1) (fx+ (feedstate-req-tok st) 1)
+                    (feedstate-sort-dir st) "" (feedstate-has-more st) (feedstate-items st)
+                    (feedstate-last-item-id st) (feedstate-has-last-id st) ""
+                    (feedstate-last-caps-epoch st)))
+
+  ;; Begin loading the next page only when idle (not req-active) and has-more is true.
+  (def list-begin-load-more ((st FeedState)) -> (res/Option FeedState)
+    (if (or (feedstate-req-active st) (not (feedstate-has-more st)))
+      (res/None)
+      (res/Some
+        (make-feedstate (FEED-LOADING-MORE) t (feedstate-gen st) (fx+ (feedstate-req-tok st) 1)
+                        (feedstate-sort-dir st) (feedstate-next-cursor st) (feedstate-has-more st)
+                        (feedstate-items st) (feedstate-last-item-id st) (feedstate-has-last-id st) ""
+                        (feedstate-last-caps-epoch st)))))
+
+  ;; Verify strictly monotonic provider IDs across page-items and return (ok . (has-last . last-id)).
+  (def- check-order-loop ((xs (list FeedItem)) (sort-dir i64) (has-prev bool) (prev-id i64))
+      -> (pair bool (pair bool i64))
+    (if (null xs)
+      (cons t (cons has-prev prev-id))
+      (let* ((id (feeditem-id (car xs)))
+             (ok (or (not has-prev)
+                     (if (fx= sort-dir (SORT-DESC)) (fx< id prev-id) (fx> id prev-id)))))
+        (if ok
+          (check-order-loop (cdr xs) sort-dir t id)
+          (cons nil (cons has-prev prev-id))))))
+
+  ;; Push incoming page items onto persistent vector pv in O(1) amortized per item (O(k) per page).
+  (def- push-page-items ((pv (pvec FeedItem)) (xs (list FeedItem))) -> (pvec FeedItem)
+    (if (null xs) pv (push-page-items (pvec-push pv (car xs)) (cdr xs))))
+
+  ;; Apply a page response via kernel/page-consume-terminal, consuming req-active even on PageOrderViolation.
+  (def list-apply-page ((st FeedState) (req-gen i64) (req-tok i64) (page-items (list FeedItem))
+                        (next-cursor str) (has-more bool)) -> (res/Result FeedState FeedPageErr)
+    (let ((cr (k/page-consume-terminal (feedstate-req-active st) (feedstate-gen st) (feedstate-req-tok st)
+                                       req-gen req-tok)))
+      (if (not (k/pageconsumeresult-accepted cr))
+        (res/Err (PageStaleIgnored))
+        (let* ((is-refresh (fx= (feedstate-phase st) (FEED-REFRESHING)))
+               (has-prev (if is-refresh nil (feedstate-has-last-id st)))
+               (prev-id (if is-refresh 0 (feedstate-last-item-id st)))
+               (ord (check-order-loop page-items (feedstate-sort-dir st) has-prev prev-id))
+               (base-items (if is-refresh (empty-feed-items) (feedstate-items st)))
+               (next-act (k/pageconsumeresult-next-req-active cr))
+               (cnt-ok (fx<= (fx+ (pvec-len base-items) (len page-items)) (p/AM-MAX-LAZY-TOTAL))))
+          (if (or (not (car ord)) (not cnt-ok))
+            (res/Err
+              (PageOrderViolation
+                (make-feedstate (FEED-ERROR) next-act (feedstate-gen st) (feedstate-req-tok st)
+                                (feedstate-sort-dir st) (feedstate-next-cursor st) (feedstate-has-more st)
+                                (feedstate-items st) (feedstate-last-item-id st) (feedstate-has-last-id st)
+                                "page order violation" (feedstate-last-caps-epoch st))))
+            (let ((tail-info (cdr ord)))
+              (res/Ok
+                (make-feedstate (FEED-IDLE) next-act
+                                (feedstate-gen st) (feedstate-req-tok st) (feedstate-sort-dir st)
+                                next-cursor has-more (push-page-items base-items page-items)
+                                (cdr tail-info) (car tail-info) ""
+                                (feedstate-last-caps-epoch st)))))))))
+
+  ;; Apply a terminal error reply via kernel/page-consume-terminal, clearing req-active on match.
+  (def list-apply-error ((st FeedState) (req-gen i64) (req-tok i64) (msg str)) -> (res/Result FeedState FeedPageErr)
+    (let ((cr (k/page-consume-terminal (feedstate-req-active st) (feedstate-gen st) (feedstate-req-tok st)
+                                       req-gen req-tok)))
+      (if (not (k/pageconsumeresult-accepted cr))
+        (res/Err (PageStaleIgnored))
+        (res/Ok
+          (make-feedstate (FEED-ERROR) (k/pageconsumeresult-next-req-active cr)
+                          (feedstate-gen st) (feedstate-req-tok st) (feedstate-sort-dir st)
+                          (feedstate-next-cursor st) (feedstate-has-more st) (feedstate-items st)
+                          (feedstate-last-item-id st) (feedstate-has-last-id st) msg
+                          (feedstate-last-caps-epoch st))))))
+
+  ;; Epoch-keyed reload recovery: records boot epoch, cancels stranded in-flight request only on epoch advance.
+  (def list-recover-after-reload ((st FeedState) (ev-epoch i64)) -> FeedState
+    (let ((last-ep (feedstate-last-caps-epoch st)))
+      (cond
+        ((fx<= ev-epoch 0) st)
+        ((fx= last-ep 0)
+         (make-feedstate (feedstate-phase st) (feedstate-req-active st) (feedstate-gen st)
+                         (feedstate-req-tok st) (feedstate-sort-dir st) (feedstate-next-cursor st)
+                         (feedstate-has-more st) (feedstate-items st) (feedstate-last-item-id st)
+                         (feedstate-has-last-id st) (feedstate-error-msg st) ev-epoch))
+        ((fx> ev-epoch last-ep)
+         (let ((was-busy (or (fx= (feedstate-phase st) (FEED-REFRESHING))
+                             (fx= (feedstate-phase st) (FEED-LOADING-MORE)))))
+           (make-feedstate (if was-busy (FEED-IDLE) (feedstate-phase st)) nil
+                           (feedstate-gen st) (fx+ (feedstate-req-tok st) 1) (feedstate-sort-dir st)
+                           (feedstate-next-cursor st) (feedstate-has-more st) (feedstate-items st)
+                           (feedstate-last-item-id st) (feedstate-has-last-id st) (feedstate-error-msg st)
+                           ev-epoch)))
+        (t st))))
+
+  ;; Build a centered empty-state placeholder with optional primary action button.
+  (def kit-empty-state ((key i64) (th th/ThemeTokens) (title str) (subtitle str)
+                        (action-label str) (action-hid i64)) -> ui/VNode
+    (let* ((pad (th/themetokens-space-lg-q4 th))
+           (st (ui/style-with-align
+                 (ui/style-with-gap (ui/style-with-pad (ui/default-style) pad pad pad pad) 128)
+                 (p/AM-ALIGN-CENTER)))
+           (base (list (th/kit-text-title (fx+ key 1) th title)
+                       (th/kit-text-caption (fx+ key 2) th subtitle)))
+           (cs (if (and (fx> (len action-label) 0) (not (fx= action-hid 0)))
+                 (append base
+                         (list (ui/vnode-set-i32
+                                 (ui/vnode-set-i32
+                                   (ui/v-button (fx+ key 3) (ui/style-with-min (ui/default-style) 704 704)
+                                                action-label action-hid)
+                                   (p/AM-PROP-BG-RGBA) (th/themetokens-accent th))
+                                 (p/AM-PROP-FG-RGBA) (th/themetokens-accent-fg th))))
+                 base)))
+      (ui/v-vstack key st cs)))
+
+  ;; Build an inline error banner with a retry button bound to AM_EV_TAP.
+  (def kit-error-banner ((key i64) (th th/ThemeTokens) (message str) (retry-hid i64)) -> ui/VNode
+    (let* ((st (ui/style-with-align
+                 (ui/style-with-justify
+                   (ui/style-with-pad (ui/default-style) 128 192 128 192) (p/AM-JUSTIFY-BETWEEN))
+                 (p/AM-ALIGN-CENTER)))
+           (txt (ui/vnode-set-i32 (ui/v-text (fx+ key 1) (ui/default-style) message)
+                                  (p/AM-PROP-FG-RGBA) (th/themetokens-danger-fg th)))
+           (btn (ui/vnode-set-i32
+                  (ui/v-button (fx+ key 2) (ui/style-with-size (ui/default-style) 704 704) "Retry" retry-hid)
+                  (p/AM-PROP-FG-RGBA) (th/themetokens-danger-fg th))))
+      (ui/vnode-set-i32
+        (ui/vnode-set-i32 (ui/v-hstack key st (list txt btn)) (p/AM-PROP-BG-RGBA) (th/themetokens-danger th))
+        (p/AM-PROP-RADIUS-Q4) (th/themetokens-radius-sm-q4 th))))
+
+  ;; Build a placeholder skeleton row box with rounded chip surface fill.
+  (def kit-skeleton-row ((key i64) (th th/ThemeTokens) (height-q4 i64)) -> ui/VNode
+    (let ((h (p/am-clamp-i64 height-q4 160 (p/AM-Q4-COORD-MAX))))
+      (ui/vnode-set-i32
+        (ui/vnode-set-i32 (ui/v-box key (ui/style-with-size (ui/default-style) -1 h) nil)
+                          (p/AM-PROP-BG-RGBA) (th/themetokens-chip th))
+        (p/AM-PROP-RADIUS-Q4) (th/themetokens-radius-sm-q4 th))))
+
+  ;; Build a section header row displaying a bold title and optional trailing caption.
+  (def kit-section-header ((key i64) (th th/ThemeTokens) (title str) (trailing str)) -> ui/VNode
+    (let* ((st (ui/style-with-align
+                 (ui/style-with-justify
+                   (ui/style-with-pad (ui/default-style) 128 192 96 192) (p/AM-JUSTIFY-BETWEEN))
+                 (p/AM-ALIGN-CENTER)))
+           (t-node (ui/vnode-set-i32 (th/kit-text-title (fx+ key 1) th title) (p/AM-PROP-A11Y-TRAITS) 1))
+           (cs (if (fx> (len trailing) 0)
+                 (list t-node (th/kit-text-caption (fx+ key 2) th trailing))
+                 (list t-node))))
+      (ui/v-hstack key st cs))))

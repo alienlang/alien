@@ -1,0 +1,143 @@
+;;; lib/touch_kit/mob/tk_device.aln -- MIR-Mob ASCII-guarded device service fragment.
+;;; Zero (module)/(import)/(caps)/#!; length checked before str-codepoints; zero O(n^2) 1-byte str-cat.
+
+;; Cooperative capability masks checked before emitting native device effects.
+(struct TkCapSet (am-mask i64) (kit-mask i64))
+;; Error categories for MIR-Mob device service admission and escaping.
+(data TkDevErrKind (TkDevCapDenied) (TkDevInvalid) (TkDevTooLarge) (TkDevNeedsStdEscaper))
+;; Outcome of constructing a MIR-Mob device service effect descriptor.
+(data TkDevRes (TkDevOk (eff-kind i64) (payload str)) (TkDevErr (kind TkDevErrKind) (code i64)))
+;; Outcome of scanning and JSON-escaping one ASCII service field.
+(data TkPrepRes (TkPrepOk (val str)) (TkPrepErr (kind TkDevErrKind) (code i64)))
+
+;; Return true iff both core AM and cooperative KitCapSet masks include all required bits.
+(def tk-cap-allowed? ((caps TkCapSet) (req-am i64) (req-kit i64)) -> bool
+  (and (= (bit-and (TkCapSet-am-mask caps) req-am) req-am) (= (bit-and (TkCapSet-kit-mask caps) req-kit) req-kit)))
+;; Convert a TkDevRes outcome into a 0- or 1-element Effect list for update().
+(def tk-dev-effects ((r TkDevRes)) -> (list Effect)
+  (match r ((TkDevOk k p) (cons (make-effect k p) nil)) ((TkDevErr _ _) nil)))
+
+;; Zero-allocation 10-way constant-literal str-eq matcher for ASCII character classification.
+(def- tk-dev-eq10? ((c str) (a str) (b str) (d str) (e str) (f str) (g str) (h str) (i str) (j str) (k str)) -> bool
+  (cond ((str-eq c a) t) ((str-eq c b) t) ((str-eq c d) t) ((str-eq c e) t) ((str-eq c f) t)
+        ((str-eq c g) t) ((str-eq c h) t) ((str-eq c i) t) ((str-eq c j) t) (t (str-eq c k))))
+;; Zero-allocation ASCII byte classifier: 1=[0-9], 2=[a-f], 3=[g-z], 4=[A-F], 5=[G-Z], 6=-._, 7=URL-punct, 8=safe-punct, 0=other.
+(def- tk-dev-cls ((c str)) -> i64
+  (cond
+    ((str-eq c " ") 8)
+    ((let ((f "f")) (tk-dev-eq10? c "e" "a" "c" "d" "b" f f f f f)) 2)
+    ((tk-dev-eq10? c "t" "i" "o" "n" "s" "r" "l" "u" "h" "m") 3)
+    ((tk-dev-eq10? c "p" "g" "w" "y" "v" "k" "x" "j" "q" "z") 3)
+    ((tk-dev-eq10? c "0" "1" "2" "3" "4" "5" "6" "7" "8" "9") 1)
+    ((let ((f "F")) (tk-dev-eq10? c "A" "E" "C" "D" "B" f f f f f)) 4)
+    ((tk-dev-eq10? c "I" "O" "U" "T" "S" "R" "N" "L" "M" "P") 5)
+    ((tk-dev-eq10? c "G" "H" "W" "Y" "V" "K" "X" "J" "Q" "Z") 5)
+    ((str-eq c "-") 6) ((str-eq c ".") 6) ((str-eq c "_") 6)
+    ((tk-dev-eq10? c "/" ":" "?" "=" "&" "#" "+" "," ";" "@") 7)
+    ((let ((t0 "~")) (tk-dev-eq10? c t0 "!" "$" "'" "(" ")" "*" t0 t0 t0)) 7)
+    ((tk-dev-eq10? c "%" "<" ">" "[" "]" "^" "`" "{" "|" "}") 8)
+    (t 0)))
+;; Reverse a chunk list in O(k) for balanced pairwise JSON string joining.
+(def- tk-rev-str ((xs (list str)) (acc (list str))) -> (list str) (if (null xs) acc (tk-rev-str (cdr xs) (cons (car xs) acc))))
+;; Concatenate adjacent chunk pairs in one linear pass.
+(def- tk-pair-pass ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (let ((a (car xs)) (r (cdr xs))) (if (null r) (cons a acc) (tk-pair-pass (cdr r) (cons (str-cat a (car r)) acc))))))
+;; Join string chunks in O(n log k) via balanced pairwise merging (zero O(n^2) str-cat).
+(def- tk-join-chunks ((xs (list str))) -> str
+  (cond ((null xs) "") ((null (cdr xs)) (car xs)) (t (tk-join-chunks (tk-rev-str (tk-pair-pass xs nil) nil)))))
+;; Shared byte-slice wrapper keeping inline Wasm32 str-slice-bytes lowering to one site.
+(def- tk-dev-sl ((s str) (a i64) (b i64)) -> str (str-slice-bytes s a b))
+;; Map escapable ASCII byte to its JSON escape sequence, or "" if not escapable.
+(def- tk-esc-seq ((c str) (multi bool)) -> str
+  (cond ((str-eq c "\"") "\\\"") ((str-eq c "\\") "\\\\") ((not multi) "") ((str-eq c "\n") "\\n") ((str-eq c "\r") "\\r") ((str-eq c "\t") "\\t") (t "")))
+;; Scan maximal unescaped runs in O(1) stack, tracking escaped length (<= 256 B).
+(def- tk-scan-field ((s str) (i i64) (n i64) (run i64) (multi bool) (esc? bool) (out-len i64) (acc (list str)) (first str)) -> TkPrepRes
+  (cond
+    ((and esc? (> out-len 256)) (TkPrepErr (TkDevNeedsStdEscaper) -1))
+    ((>= i n) (if (not esc?) (TkPrepOk s) (TkPrepOk (tk-join-chunks (tk-rev-str (if (< run n) (cons (tk-dev-sl s run n) acc) acc) nil)))))
+    (t (let* ((c (tk-dev-sl s i (+ i 1))) (per (- i run)))
+         (if (or (and (> per 0) (str-eq c first)) (> (tk-dev-cls c) 0))
+           (tk-scan-field s (+ i 1) n run multi esc? (+ out-len 1) acc (if (= per 0) c first))
+           (let ((e (tk-esc-seq c multi)))
+             (if (str-eq e "") (TkPrepErr (TkDevInvalid) -1)
+               (tk-scan-field s (+ i 1) n (+ i 1) multi t (+ out-len 2) (cons e (if (< run i) (cons (tk-dev-sl s run i) acc) acc)) ""))))))))
+;; Check byte length BEFORE str-codepoints, reject non-ASCII with NeedsStdEscaper, and scan/escape.
+(def- tk-prep-field ((s str) (cap i64) (multi bool)) -> TkPrepRes
+  (let ((n (str-byte-len s)))
+    (cond ((> n cap) (TkPrepErr (TkDevTooLarge) -27)) ((not (= n (str-codepoints s))) (TkPrepErr (TkDevNeedsStdEscaper) -1)) (t (tk-scan-field s 0 n 0 multi nil 0 nil "")))))
+;; Verify all bytes of secure_store key s[i..n) match [A-Za-z0-9._-] in O(1) call stack.
+(def- tk-key-loop? ((s str) (i i64) (n i64)) -> bool
+  (if (>= i n) t (let ((k (tk-dev-cls (tk-dev-sl s i (+ i 1))))) (if (and (>= k 1) (<= k 6)) (tk-key-loop? s (+ i 1) n) nil))))
+;; Validate secure_store key matching [A-Za-z0-9._-]{1,64}.
+(def- tk-key-valid? ((s str)) -> bool
+  (let ((n (str-byte-len s))) (and (>= n 1) (<= n 64) (= n (str-codepoints s)) (tk-key-loop? s 0 n))))
+;; Return true iff 1-byte string c is an ASCII hexadecimal digit [0-9A-Fa-f].
+(def- tk-hex? ((c str)) -> bool (let ((k (tk-dev-cls c))) (or (= k 1) (= k 2) (= k 4))))
+;; Validate RFC 3986 percent-encoded HTTPS URL tail bytes in O(1) call stack with prev fast-path.
+(def- tk-url-tail? ((s str) (i i64) (n i64) (prev str)) -> bool
+  (if (>= i n) t
+    (let* ((i1 (+ i 1)) (c (tk-dev-sl s i i1)))
+      (cond ((str-eq c prev) (tk-url-tail? s i1 n prev))
+            ((str-eq c "%") (if (and (< (+ i 2) n) (tk-hex? (tk-dev-sl s i1 (+ i 2))) (tk-hex? (tk-dev-sl s (+ i 2) (+ i 3)))) (tk-url-tail? s (+ i 3) n prev) nil))
+            (t (let ((k (tk-dev-cls c))) (if (and (>= k 1) (<= k 7)) (tk-url-tail? s i1 n c) nil)))))))
+;; Validate lowercase LDH https:// host (>= 2 labels, alphabetic TLD lead, no xn-- A-labels, <= 253 B) in O(1) stack.
+(def- tk-url-host? ((s str) (i i64) (n i64) (dots i64) (lbl i64) (tld bool) (hy bool)) -> bool
+  (let ((done (and (> lbl 0) (> dots 0) tld (not hy) (<= (- i 8) 253))))
+    (if (>= i n) done
+      (let* ((i1 (+ i 1)) (c (tk-dev-sl s i i1)) (k (tk-dev-cls c)))
+        (cond ((and (= lbl 0) (<= (+ i 4) n) (str-eq (tk-dev-sl s i (+ i 4)) "xn--")) nil)
+              ((or (str-eq c "/") (str-eq c "?") (str-eq c "#")) (and done (tk-url-tail? s i1 n "")))
+              ((str-eq c ".") (and (> lbl 0) (not hy) (tk-url-host? s i1 n (+ dots 1) 0 nil nil)))
+              ((and (>= k 1) (<= k 3)) (and (< lbl 63) (tk-url-host? s i1 n dots (+ lbl 1) (if (= lbl 0) (> k 1) tld) nil)))
+              ((and (> lbl 0) (< lbl 63) (str-eq c "-")) (tk-url-host? s i1 n dots (+ lbl 1) tld t))
+              (t nil))))))
+;; Validate strict https:// URL <= 256 B (length checked before str-codepoints).
+(def- tk-url-valid? ((s str)) -> bool
+  (let ((n (str-byte-len s))) (and (>= n 11) (<= n 256) (= n (str-codepoints s)) (str-eq (tk-dev-sl s 0 8) "https://") (tk-url-host? s 8 n 0 0 nil nil))))
+;; Check post-escape JSON body <= 8192 B before returning AM_EFF_NATIVE (6) descriptor.
+(def- tk-emit-native ((svc str) (body str)) -> TkDevRes
+  (if (> (str-byte-len body) 8192) (TkDevErr (TkDevTooLarge) -27) (TkDevOk 6 (str-cat svc "\n" body))))
+;; Construct AM_ERR_CAP_DENIED (-23) or AM_ERR_INVALID (-1) device error outcome.
+(def- tk-dev-err ((c i64)) -> TkDevRes (TkDevErr (if (= c -23) (TkDevCapDenied) (TkDevInvalid)) c))
+;; Shared cap/validity check + optional field escaping wrapper for single-field native services.
+(def- tk-dev-wrap ((caps TkCapSet) (kit i64) (ok bool) (svc str) (pre str) (fld str) (cap i64) (suf str)) -> TkDevRes
+  (cond ((not (tk-cap-allowed? caps 32 kit)) (tk-dev-err -23)) ((not ok) (tk-dev-err -1)) ((< cap 0) (tk-emit-native svc (str-cat pre fld suf)))
+        (t (match (tk-prep-field fld cap t) ((TkPrepErr k c) (TkDevErr k c)) ((TkPrepOk ex) (tk-emit-native svc (str-cat pre ex suf)))))))
+;; Format an optional JSON string field with optional leading comma for compact native payloads.
+(def- tk-jf ((on bool) (sep bool) (k str) (v str)) -> str (if on (str-cat (if sep "," "") "\"" k "\":\"" v "\"") ""))
+;; Shared 2-field cap/validity + JSON escape helper for native.share and touch_kit.notify.
+(def- tk-dev-wrap2 ((caps TkCapSet) (kit i64) (ok bool) (svc str) (k1 str) (f1 str) (c1 i64) (k2 str) (f2 str) (c2 i64) (k3 str) (f3 str)) -> TkDevRes
+  (cond ((not (tk-cap-allowed? caps 32 kit)) (tk-dev-err -23)) ((not ok) (tk-dev-err -1))
+        (t (match (tk-prep-field f1 c1 nil) ((TkPrepErr k c) (TkDevErr k c))
+             ((TkPrepOk e1) (match (tk-prep-field f2 c2 t) ((TkPrepErr k c) (TkDevErr k c))
+                              ((TkPrepOk e2) (let ((h1 (> (str-byte-len f1) 0)) (h2 (> (str-byte-len f2) 0)) (h3 (> (str-byte-len f3) 0)))
+                                               (tk-emit-native svc (str-cat "{" (tk-jf h1 nil k1 e1) (tk-jf h2 h1 k2 e2) (tk-jf h3 (or h1 h2) k3 f3) "}"))))))))))
+;; Build AM_EFF_HAPTIC (3) descriptor for light/medium/heavy/selection feedback.
+(def tk-device-haptic ((caps TkCapSet) (style str)) -> TkDevRes
+  (cond ((not (tk-cap-allowed? caps 4 1)) (tk-dev-err -23))
+        ((let ((s0 "selection")) (tk-dev-eq10? style "light" "medium" "heavy" s0 s0 s0 s0 s0 s0 s0)) (TkDevOk 3 style))
+        (t (tk-dev-err -1))))
+;; Build native.share descriptor requiring text (<= 256 B) or valid https:// url (<= 256 B), title <= 64 B.
+(def tk-device-share ((caps TkCapSet) (title str) (text str) (url str)) -> TkDevRes
+  (let ((hx (> (str-byte-len text) 0)) (hu (> (str-byte-len url) 0)))
+    (tk-dev-wrap2 caps 2 (and (or hx hu) (or (not hu) (tk-url-valid? url))) "native.share" "title" title 64 "text" text 256 "url" url)))
+;; Build write-only native.clipboard descriptor with escaped ASCII text <= 256 B.
+(def tk-device-clipboard-write ((caps TkCapSet) (text str)) -> TkDevRes
+  (tk-dev-wrap caps 4 (> (str-byte-len text) 0) "native.clipboard" "{\"text\":\"" text 256 "\"}"))
+;; Build native.open_url descriptor for a strict https:// URL <= 256 B.
+(def tk-device-open-url ((caps TkCapSet) (url str)) -> TkDevRes
+  (tk-dev-wrap caps 8 (tk-url-valid? url) "native.open_url" "{\"url\":\"" url -1 "\"}"))
+;; Build touch_kit.notify local notification descriptor with delay-s in [0, 86400].
+(def tk-device-notify ((caps TkCapSet) (title str) (body str) (delay-s i64)) -> TkDevRes
+  (tk-dev-wrap2 caps 32 (and (> (str-byte-len title) 0) (> (str-byte-len body) 0) (>= delay-s 0) (<= delay-s 86400))
+    "touch_kit.notify" "title" title 64 "body" body 256 "delay_s" (int->str delay-s)))
+;; Shared wrapper for touch_kit.secure_store operations keeping Wasm32 code compact.
+(def- tk-sec-op ((caps TkCapSet) (op str) (key str) (val str) (cap i64)) -> TkDevRes
+  (tk-dev-wrap caps 16 (and (tk-key-valid? key) (or (< cap 0) (> (str-byte-len val) 0))) "touch_kit.secure_store"
+    (str-cat "{\"op\":\"" op "\",\"key\":\"" (if (< cap 0) "" (str-cat key "\",\"val\":\""))) (if (< cap 0) key val) cap "\"}"))
+;; Build write-only touch_kit.secure_store set descriptor for validated key and ASCII val.
+(def tk-device-secure-set ((caps TkCapSet) (key str) (val str)) -> TkDevRes (tk-sec-op caps "set" key val 256))
+;; Build touch_kit.secure_store exists probe descriptor (returns "0"/"1" only, never secret bytes).
+(def tk-device-secure-exists ((caps TkCapSet) (key str)) -> TkDevRes (tk-sec-op caps "exists" key "" -1))
+;; Build touch_kit.secure_store delete descriptor for key.
+(def tk-device-secure-delete ((caps TkCapSet) (key str)) -> TkDevRes (tk-sec-op caps "delete" key "" -1))

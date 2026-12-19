@@ -1,0 +1,335 @@
+#!/usr/bin/env alien-run
+;;; tests/touch_kit/test_constants_assets.aln -- Protocol constants, 27 IconIds, 11 chrome:* roles,
+;;; slider nearest-tick counterexamples, and IEEE-754 WCAG 2.1 Q8 contrast accuracy (< 4 Q8).
+
+(import sh :as sh)
+(import str :as s)
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch_kit.kernel :as k)
+(import touch_kit.icons :as ic)
+(import touch_kit.theme :as th)
+
+;; Assert condition ok holds, printing a diagnostic failure line on mismatch.
+(def- chk ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] test_constants_assets: " msg)) 1)))
+
+;; Parse an integer token (optional leading '-', decimal digits, ignoring trailing U/L/LL) starting at pos.
+(def- parse-c-int-digits ((txt str) (i i64) (n i64) (acc i64) (any bool)) -> (pair bool i64)
+  (if (fx>= i n) (cons any acc)
+    (let ((b (byte txt i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (parse-c-int-digits txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) t)
+        (cons any acc)))))
+
+;; Skip horizontal ASCII spaces and tabs starting at i.
+(def- skip-ws ((txt str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) i
+    (let ((b (byte txt i)))
+      (if (or (fx= b 32) (fx= b 9)) (skip-ws txt (fx+ i 1) n) i))))
+
+;; Find the value token start for `NAME<ws>=<ws>` or `#define NAME<ws>` inside header text.
+(def- find-c-const-pos ((hdr str) (cname str) (start i64)) -> i64
+  (let ((n (len hdr))
+        (clen (len cname))
+        (pos (string-find hdr cname start)))
+    (if (fx< pos 0) -1
+      (let* ((prev-ok (or (fx= pos 0) (let ((pb (byte hdr (fx- pos 1))))
+                                        (or (fx= pb 32) (fx= pb 9) (fx= pb 10)))))
+             (after (fx+ pos clen))
+             (i0 (skip-ws hdr after n)))
+        (cond
+          ((not prev-ok) (find-c-const-pos hdr cname (fx+ pos 1)))
+          ((and (fx< i0 n) (fx= (byte hdr i0) 61)) (skip-ws hdr (fx+ i0 1) n))
+          ((and (fx>= pos 8) (string-eq-at hdr (fx- pos 8) "#define ")) i0)
+          (t (find-c-const-pos hdr cname (fx+ pos 1))))))))
+
+;; Extract a signed decimal constant from `NAME = VAL` or `#define NAME VAL` inside am_protocol.h.
+(def- check-c-const ((hdr str) (cname str) (want i64)) -> i64 !io
+  (let ((pos (find-c-const-pos hdr cname 0)))
+    (if (fx< pos 0)
+      (chk nil (cat "am_protocol.h missing constant " cname))
+      (let* ((n (len hdr))
+             (i0 (skip-ws hdr pos n))
+             (i0b (if (and (fx< i0 n) (fx= (byte hdr i0) 40)) (skip-ws hdr (fx+ i0 1) n) i0))
+             (neg (and (fx< i0b n) (fx= (byte hdr i0b) 45)))
+             (i1 (if neg (fx+ i0b 1) i0b))
+             (pr (parse-c-int-digits hdr i1 n 0 nil))
+             (val (if neg (fx- 0 (cdr pr)) (cdr pr))))
+        (chk (and (car pr) (fx= val want))
+             (cat "am_protocol.h mismatch " cname ": got=" (str val) " want=" (str want)))))))
+
+;; Cross-check core protocol constants across touch.proto_ids and ext/touch/core/am_protocol.h.
+(def- test-protocol-constants () -> i64 (!io !fs-ro)
+  (let* ((hdr (read-file "ext/touch/core/am_protocol.h"))
+         (checks
+           (list
+             (cons "AM_OK" (p/AM-OK))
+             (cons "AM_ERR_INVALID" (p/AM-ERR-INVALID))
+             (cons "AM_ERR_CAP_DENIED" (p/AM-ERR-CAP-DENIED))
+             (cons "AM_ERR_POLICY_DENIED" (p/AM-ERR-POLICY-DENIED))
+             (cons "AM_ERR_DISPATCH_FAILED" (p/AM-ERR-DISPATCH-FAILED))
+             (cons "AM_ERR_PAYLOAD_TOO_LARGE" (p/AM-ERR-PAYLOAD-TOO-LARGE))
+             (cons "AM_Q4_COORD_MAX" (p/AM-Q4-COORD-MAX))
+             (cons "AM_MAX_PRESENT_DEPTH" (p/AM-MAX-PRESENT-DEPTH))
+             (cons "AM_MAX_LAZY_TOTAL" (p/AM-MAX-LAZY-TOTAL))
+             (cons "AM_MAX_LAZY_ROWS" (p/AM-MAX-LAZY-ROWS))
+             (cons "AM_LAZY_ITEM_H_MIN" (p/AM-LAZY-ITEM-H-MIN))
+             (cons "AM_LAZY_ITEM_H_MAX" (p/AM-LAZY-ITEM-H-MAX))
+             (cons "AM_NATIVE_EFF_BODY_MAX" (p/AM-NATIVE-EFF-BODY-MAX))
+             (cons "AM_NATIVE_EVENT_STR_MAX" (p/AM-NATIVE-EVENT-STR-MAX))
+             (cons "AM_PRES_NAV" (p/AM-PRES-NAV))
+             (cons "AM_PRES_SHEET" (p/AM-PRES-SHEET))
+             (cons "AM_PRES_ALERT" (p/AM-PRES-ALERT))
+             (cons "AM_SHEET_DETENT_LARGE" (p/AM-SHEET-DETENT-LARGE))
+             (cons "AM_SHEET_DETENT_MEDIUM" (p/AM-SHEET-DETENT-MEDIUM))
+             (cons "AM_SHEET_DETENT_MEDIUM_AND_LARGE" (p/AM-SHEET-DETENT-MEDIUM-AND-LARGE))
+             (cons "AM_VIEW_BOX" (p/AM-VIEW-BOX))
+             (cons "AM_VIEW_VSTACK" (p/AM-VIEW-VSTACK))
+             (cons "AM_VIEW_HSTACK" (p/AM-VIEW-HSTACK))
+             (cons "AM_VIEW_TEXT" (p/AM-VIEW-TEXT))
+             (cons "AM_VIEW_BUTTON" (p/AM-VIEW-BUTTON))
+             (cons "AM_VIEW_TEXT_FIELD" (p/AM-VIEW-TEXT-FIELD))
+             (cons "AM_VIEW_IMAGE" (p/AM-VIEW-IMAGE))
+             (cons "AM_VIEW_LAZY_LIST" (p/AM-VIEW-LAZY-LIST))
+             (cons "AM_VIEW_TOGGLE" (p/AM-VIEW-TOGGLE))
+             (cons "AM_VIEW_NATIVE" (p/AM-VIEW-NATIVE))
+             (cons "AM_EV_TAP" (p/AM-EV-TAP))
+             (cons "AM_EV_TEXT_CHANGE" (p/AM-EV-TEXT-CHANGE))
+             (cons "AM_EV_TOGGLE" (p/AM-EV-TOGGLE))
+             (cons "AM_EV_NAV_POP" (p/AM-EV-NAV-POP))
+             (cons "AM_EV_TIMER" (p/AM-EV-TIMER))
+             (cons "AM_EV_PINCH" (p/AM-EV-PINCH))
+             (cons "AM_EV_DOUBLE_TAP" (p/AM-EV-DOUBLE-TAP))
+             (cons "AM_EV_NATIVE_EVENT" (p/AM-EV-NATIVE-EVENT))
+             (cons "AM_EFF_TIMER" (p/AM-EFF-TIMER))
+             (cons "AM_EFF_HAPTIC" (p/AM-EFF-HAPTIC))
+             (cons "AM_EFF_NATIVE" (p/AM-EFF-NATIVE))
+             (cons "AM_CAP_TIMER" (p/AM-CAP-TIMER))
+             (cons "AM_CAP_HAPTIC" (p/AM-CAP-HAPTIC))
+             (cons "AM_CAP_NATIVE" (p/AM-CAP-NATIVE))
+             (cons "AM_PROP_BG_RGBA" (p/AM-PROP-BG-RGBA))
+             (cons "AM_PROP_FG_RGBA" (p/AM-PROP-FG-RGBA))
+             (cons "AM_PROP_TEXT_REV" (p/AM-PROP-TEXT-REV))
+             (cons "AM_PROP_FIELD_ID" (p/AM-PROP-FIELD-ID))
+             (cons "AM_PROP_ASSET_ID" (p/AM-PROP-ASSET-ID))
+             (cons "AM_PROP_A11Y_ROLE" (p/AM-PROP-A11Y-ROLE))
+             (cons "AM_PROP_IMAGE_URI" (p/AM-PROP-IMAGE-URI))
+             (cons "AM_PROP_NATIVE_KIND" (p/AM-PROP-NATIVE-KIND))
+             (cons "AM_PROP_NATIVE_CONFIG" (p/AM-PROP-NATIVE-CONFIG))
+             (cons "AM_PROP_SHEET_DETENT" (p/AM-PROP-SHEET-DETENT))
+             (cons "AM_PROP_NAV_TRANSITION" (p/AM-PROP-NAV-TRANSITION))))
+         (mem-hdr (read-file "ext/touch/core/am_mem.h")))
+    (fx+ (check-c-const-loop hdr checks 0)
+         (fx+ (chk (s/contains mem-hdr "AM_I_MOB_MIN (-INT64_C(288230376151711744))")
+                   "am_mem.h defines AM_I_MOB_MIN == -2^58")
+              (fx+ (chk (s/contains mem-hdr "AM_I_MOB_MAX ( INT64_C(288230376151711743))")
+                        "am_mem.h defines AM_I_MOB_MAX == 2^58 - 1")
+                   (fx+ (chk (fx= (p/AM-I-MOB-MIN) -288230376151711744) "AM-I-MOB-MIN == -2^58")
+                        (chk (fx= (p/AM-I-MOB-MAX) 288230376151711743) "AM-I-MOB-MAX == 2^58 - 1")))))))
+
+;; Fold check-c-const over a list of (cname . expected-value) pairs.
+(def- check-c-const-loop ((hdr str) (xs (list (pair str i64))) (fails i64)) -> i64 !io
+  (if (null xs) fails
+    (check-c-const-loop hdr (cdr xs) (fx+ fails (check-c-const hdr (car (car xs)) (cdr (car xs)))))))
+
+;; Replace '.' with '_' to form Android drawable XML filenames (e.g. heart.fill -> ic_heart_fill.xml).
+(def- icon-to-drawable ((name str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (cat "ext/touch/android/sdk/res/drawable/ic_" (strbuf-to-str sb) ".xml")
+    (let ((b (byte name i)))
+      (icon-to-drawable name (fx+ i 1) n (strbuf-push-byte! sb (if (fx= b 46) 95 b))))))
+
+;; Return all 27 IconId ADT constructors paired with their expected tier (1 = Tier A, 2 = Tier B).
+(def- all-icon-ids () -> (list (pair ic/IconId i64))
+  (list
+    (cons (ic/IconAlbums) 1) (cons (ic/IconBookmark) 1) (cons (ic/IconCamera) 1) (cons (ic/IconExpand) 1)
+    (cons (ic/IconFeed) 1) (cons (ic/IconHeart) 1) (cons (ic/IconHeartFill) 1) (cons (ic/IconMoon) 1)
+    (cons (ic/IconPin) 1) (cons (ic/IconRefresh) 1) (cons (ic/IconShare) 1) (cons (ic/IconSparkles) 1)
+    (cons (ic/IconStudio) 1) (cons (ic/IconSun) 1) (cons (ic/IconVerified) 1) (cons (ic/IconWorlds) 1)
+    (cons (ic/IconAdd) 2) (cons (ic/IconAlbumsFill) 2) (cons (ic/IconBell) 2) (cons (ic/IconBookmarkFill) 2)
+    (cons (ic/IconComment) 2) (cons (ic/IconHome) 2) (cons (ic/IconHomeFill) 2) (cons (ic/IconMore) 2)
+    (cons (ic/IconSearch) 2) (cons (ic/IconSend) 2) (cons (ic/IconWorldsFill) 2)))
+
+;; Check every IconId against iOS AMUIKitHostChrome.h, Android drawable directory, and VNode asset emission.
+(def- check-icons-loop ((ios-hdr str) (xs (list (pair ic/IconId i64))) (fails i64)) -> i64 (!io !fs-ro)
+  (if (null xs) fails
+    (let* ((id (car (car xs)))
+           (tier (cdr (car xs)))
+           (nm (ic/icon-name id))
+           (asset (ic/icon-asset-id id))
+           (ios-tok (cat "@\"" nm "\":"))
+           (drw (icon-to-drawable nm 0 (len nm) (strbuf-new 24)))
+           (drw-ok (if (fx= tier 1) (sh/file-p drw) (not (sh/file-p drw))))
+           (vn (ic/kit-icon 10 id 320 (k/rgba-pack 255 255 255 255) nm))
+           (got-asset (ui/vnode-get-str vn (p/AM-PROP-ASSET-ID)))
+           (f1 (chk (fx= (ic/icon-tier id) tier) (cat "icon-tier mismatch for " nm)))
+           (f2 (chk (ic/icon-name-valid? nm) (cat "icon-name-valid? false for " nm)))
+           (f3 (chk (s/contains ios-hdr ios-tok) (cat "AMUIKitHostChrome.h missing " ios-tok)))
+           (f4 (chk drw-ok (cat "Android drawable mismatch for " nm " (" drw ")")))
+           (f5 (chk (equal got-asset asset) (cat "kit-icon asset mismatch for " nm))))
+      (check-icons-loop ios-hdr (cdr xs) (fx+ fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))))
+
+;; Verify all 27 IconIds, tier counts (16 + 11), and invalid-icon fallback behavior.
+(def- test-icons-cross-check () -> i64 (!io !fs-ro)
+  (let* ((ios-hdr (read-file "ext/touch/ios/AMUIKitHostChrome.h"))
+         (all (all-icon-ids))
+         (f0 (chk (fx= (len all) 27) "27 total IconId constructors"))
+         (f1 (chk (fx= (len (ic/icon-tier-a-names)) 16) "16 Tier A icon names"))
+         (f2 (chk (fx= (len (ic/icon-tier-b-names)) 11) "11 Tier B icon names"))
+         (f3 (chk (fx= (len (ic/icon-all-names)) 27) "27 icon-all-names"))
+         (f4 (chk (not (ic/icon-name-valid? "not_an_icon")) "reject unknown icon"))
+         (f5 (chk (equal (ui/vnode-get-str (ic/kit-icon-by-name 9 "bad.icon" 320 0 "") (p/AM-PROP-ASSET-ID))
+                         "icon:sparkles") "invalid icon falls back to icon:sparkles")))
+    (fx+ (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))
+         (check-icons-loop ios-hdr all 0))))
+
+;; Verify all 11 chrome:* roles exist in both iOS and Android stock hosts and pass chrome-role-valid?.
+(def- check-chrome-loop ((ios-hdr str) (and-src str) (roles (list str)) (fails i64)) -> i64 !io
+  (if (null roles) fails
+    (let* ((r (car roles))
+           (f1 (chk (th/chrome-role-valid? r) (cat "chrome-role-valid? false for " r)))
+           (f2 (chk (s/contains ios-hdr r) (cat "iOS host missing chrome role " r)))
+           (f3 (chk (s/contains and-src r) (cat "Android host missing chrome role " r))))
+      (check-chrome-loop ios-hdr and-src (cdr roles) (fx+ fails (fx+ f1 (fx+ f2 f3)))))))
+
+;; Cross-check the exact 11 verified chrome:* tokens and verify rejection of invented roles.
+(def- test-chrome-roles () -> i64 (!io !fs-ro)
+  (let* ((ios-hdr (cat (read-file "ext/touch/ios/AMUIKitHostChrome.h")
+                       (read-file "ext/touch/ios/AMUIKitHost.m")))
+         (and-src (read-file "ext/touch/android/sdk/java/com/alien/touch/sdk/AndroidViewChromeStyle.java"))
+         (roles (list (th/CHROME-ROOT) (th/CHROME-NAV) (th/CHROME-TABBAR) (th/CHROME-TAB-ACTIVE)
+                      (th/CHROME-CARD) (th/CHROME-CHIP) (th/CHROME-CHIP-ACTIVE) (th/CHROME-ACTION-BTN)
+                      (th/CHROME-FAB) (th/CHROME-GLASS-PILL) (th/CHROME-HEART-BURST)))
+         (f0 (chk (fx= (len roles) 11) "exact 11 chrome roles"))
+         (f1 (chk (not (th/chrome-role-valid? "chrome:avatar")) "reject chrome:avatar"))
+         (f2 (chk (not (th/chrome-role-valid? "chrome:badge")) "reject chrome:badge"))
+         (f3 (chk (not (th/chrome-role-valid? "chrome:divider")) "reject chrome:divider"))
+         (f4 (chk (equal (ui/vnode-get-str (th/kit-divider 1 (th/theme-light)) (p/AM-PROP-A11Y-ROLE)) "")
+                  "kit-divider has zero chrome:* role"))
+         (f5 (chk (equal (ui/vnode-get-str (th/kit-badge 1 (th/theme-light) "NEW" nil) (p/AM-PROP-A11Y-ROLE)) "")
+                  "kit-badge has zero chrome:* role")))
+    (fx+ (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))
+         (check-chrome-loop ios-hdr and-src roles 0))))
+
+;; Verify monotonicity and idempotence of slider-snap-q4 across [lo-10, hi+10].
+(def- check-slider-mono ((lo i64) (hi i64) (step i64) (v i64) (prev i64) (fails i64)) -> i64 !io
+  (if (fx> v (fx+ hi 10)) fails
+    (let* ((s1 (k/slider-snap-q4 v lo hi step))
+           (s2 (k/slider-snap-q4 s1 lo hi step))
+           (f1 (chk (and (fx>= s1 lo) (fx<= s1 hi)) "slider bounds"))
+           (f2 (chk (fx= s1 s2) "slider idempotence"))
+           (f3 (chk (fx>= s1 prev) "slider monotonicity")))
+      (check-slider-mono lo hi step (fx+ v 1) s1 (fx+ fails (fx+ f1 (fx+ f2 f3)))))))
+
+;; Verify required slider nearest-tick counterexamples and odd/even midpoint ties.
+(def- test-slider-snap () -> i64 !io
+  (let* ((f1 (chk (fx= (k/slider-snap-q4 14 0 17 10) 17) "0/17/10/14 -> 17"))
+         (f2 (chk (fx= (k/slider-snap-q4 13 0 17 10) 10) "0/17/10/13 -> 10"))
+         (f3 (chk (fx= (k/slider-snap-q4 8 0 10 6) 10) "0/10/6/8 -> 10 (even tail midpoint tie)"))
+         (f4 (chk (fx= (k/slider-snap-q4 7 0 10 6) 6) "0/10/6/7 -> 6"))
+         (f5 (chk (fx= (k/slider-snap-q4 9 0 10 7) 10) "0/10/7/9 -> 10"))
+         (f6 (chk (fx= (k/slider-snap-q4 8 0 10 7) 7) "0/10/7/8 -> 7"))
+         ;; Odd step midpoint behavior (step=5: 2 < 2.5 -> 0, 3 > 2.5 -> 5)
+         (f7 (chk (and (fx= (k/slider-snap-q4 2 0 20 5) 0) (fx= (k/slider-snap-q4 3 0 20 5) 5)
+                       (fx= (k/slider-snap-q4 7 0 20 5) 5) (fx= (k/slider-snap-q4 8 0 20 5) 10))
+                  "odd step=5 rounding"))
+         ;; Even step exact midpoint ties round half up (step=4: 2 -> 4, 6 -> 8; step=6: 3 -> 6)
+         (f8 (chk (and (fx= (k/slider-snap-q4 1 0 20 4) 0) (fx= (k/slider-snap-q4 2 0 20 4) 4)
+                       (fx= (k/slider-snap-q4 6 0 20 4) 8) (fx= (k/slider-snap-q4 3 0 18 6) 6))
+                  "even step midpoint ties round up"))
+         ;; Invalid step and negative bounds
+         (f9 (chk (and (fx= (k/slider-snap-q4 5 0 10 0) 0)
+                       (fx= (k/slider-snap-q4 -15 -20 20 10) -10)
+                       (fx= (k/slider-snap-q4 -999 -20 20 10) -20)
+                       (fx= (k/slider-snap-q4 999 -20 20 10) 20))
+                  "invalid step and negative bounds"))
+         (fm (fx+ (check-slider-mono 0 17 10 -10 -1000 0)
+                  (fx+ (check-slider-mono 0 10 6 -10 -1000 0)
+                       (check-slider-mono 0 10 7 -10 -1000 0)))))
+    (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 fm)))))))))))
+
+;; Newton-Raphson fifth root y = x^(1/5) for x > 0 to full IEEE-754 53-bit precision.
+(def- f64-fifth-root-loop ((x f64) (y f64) (k i64)) -> f64
+  (if (fx<= k 0) y
+    (let* ((y2 (f64* y y))
+           (y4 (f64* y2 y2))
+           (yn (f64* 0.2 (f64+ (f64* 4.0 y) (f64/ x y4)))))
+      (f64-fifth-root-loop x yn (fx- k 1)))))
+
+;; Compute exact IEEE-754 WCAG 2.1 sRGB channel linearization for c in [0, 255] (x^2.4 = x^2 * (x^(1/5))^2).
+(def- ieee-srgb-lin ((c i64)) -> f64
+  (let ((cs (f64/ (f64 c) 255.0)))
+    (if (not (f64> cs 0.03928))
+      (f64/ cs 12.92)
+      (let* ((base (f64/ (f64+ cs 0.055) 1.055))
+             (r5 (f64-fifth-root-loop base 0.5 24)))
+        (f64* (f64* base base) (f64* r5 r5))))))
+
+;; Compute exact IEEE-754 WCAG 2.1 relative luminance for packed RGBA.
+(def- ieee-wcag-lum ((rgba i64)) -> f64
+  (f64+ (f64+ (f64* 0.2126 (ieee-srgb-lin (k/rgba-r rgba)))
+              (f64* 0.7152 (ieee-srgb-lin (k/rgba-g rgba))))
+        (f64* 0.0722 (ieee-srgb-lin (k/rgba-b rgba)))))
+
+;; Compute exact IEEE-754 WCAG 2.1 contrast ratio scaled to Q8 (rounded to nearest int).
+(def- ieee-wcag-contrast-q8 ((c1 i64) (c2 i64)) -> i64
+  (let* ((l1 (ieee-wcag-lum c1))
+         (l2 (ieee-wcag-lum c2))
+         (hi (if (f64< l1 l2) l2 l1))
+         (lo (if (f64< l1 l2) l1 l2))
+         (q8 (f64* 256.0 (f64/ (f64+ hi 0.05) (f64+ lo 0.05)))))
+    (f64->int (f64+ q8 0.5))))
+
+;; Assert kernel wcag-contrast-q8 is symmetric and within < 4 Q8 of exact IEEE-754 reference.
+(def- check-wcag-pair ((label str) (c1 i64) (c2 i64)) -> i64 !io
+  (let* ((got (k/wcag-contrast-q8 c1 c2))
+         (sym (k/wcag-contrast-q8 c2 c1))
+         (ref (ieee-wcag-contrast-q8 c1 c2))
+         (diff (if (fx>= got ref) (fx- got ref) (fx- ref got))))
+    (fx+ (chk (fx= got sym) (cat "wcag symmetry failed for " label))
+         (chk (fx< diff 4)
+              (cat "wcag Q8 err >= 4 for " label ": got=" (str got) " ref=" (str ref) " diff=" (str diff))))))
+
+;; Check all ThemeTokens foreground/background pairs against IEEE-754 WCAG 2.1 reference.
+(def- check-theme-wcag ((name str) (tkn th/ThemeTokens)) -> i64 !io
+  (fx+ (chk (th/theme-contrast-ok? tkn) (cat "theme-contrast-ok? failed for " name))
+       (fx+ (check-wcag-pair (cat name "/fg-bg") (th/themetokens-fg tkn) (th/themetokens-bg tkn))
+            (fx+ (check-wcag-pair (cat name "/fg-card") (th/themetokens-fg tkn) (th/themetokens-card tkn))
+                 (fx+ (check-wcag-pair (cat name "/muted-bg") (th/themetokens-fg-muted tkn) (th/themetokens-bg tkn))
+                      (fx+ (check-wcag-pair (cat name "/accent") (th/themetokens-accent-fg tkn) (th/themetokens-accent tkn))
+                           (check-wcag-pair (cat name "/danger") (th/themetokens-danger-fg tkn) (th/themetokens-danger tkn))))))))
+
+;; Verify WCAG Q8 contrast accuracy (< 4 Q8) across #07050F vs #FFFFFF, dark/light pairs, and blend-rgba-over.
+(def- test-wcag-and-themes () -> i64 !io
+  (let* ((deep-bg (k/rgba-pack 7 5 15 255))     ;; #07050F
+         (white (k/rgba-pack 255 255 255 255))  ;; #FFFFFF
+         (black (k/rgba-pack 0 0 0 255))
+         (mid-g (k/rgba-pack 118 118 118 255))
+         (amber (k/rgba-pack 245 158 11 255))
+         (indigo (k/rgba-pack 30 27 75 255))
+         (trans (k/rgba-pack 255 255 255 128))
+         (blended (k/blend-rgba-over trans black)))
+    (fx+ (check-wcag-pair "#07050F vs #FFFFFF" deep-bg white)
+         (fx+ (check-wcag-pair "#000000 vs #FFFFFF" black white)
+              (fx+ (check-wcag-pair "#000000 vs #000000" black black)
+                   (fx+ (check-wcag-pair "#767676 vs #FFFFFF" mid-g white)
+                        (fx+ (check-wcag-pair "#F59E0B vs #1E1B4B" amber indigo)
+                             (fx+ (chk (fx= (k/wcag-contrast-q8 black white) 5376) "black/white == 5376 Q8")
+                                  (fx+ (chk (fx= (k/wcag-contrast-q8 white white) 256) "same color == 256 Q8")
+                                       (fx+ (chk (fx= (k/wcag-contrast-q8 trans black) 0) "non-opaque -> 0")
+                                            (fx+ (chk (and (fx= (k/rgba-a blended) 255)
+                                                           (fx= (k/rgba-r blended) 128)) "blend-rgba-over 50%")
+                                                 (fx+ (check-theme-wcag "light" (th/theme-light))
+                                                      (fx+ (check-theme-wcag "dark" (th/theme-dark))
+                                                           (fx+ (check-theme-wcag "hc-light" (th/theme-high-contrast-light))
+                                                                (check-theme-wcag "hc-dark" (th/theme-high-contrast-dark))))))))))))))))
+
+;; Entrypoint executing all protocol, icon, chrome, slider, and WCAG checks.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let ((fails (fx+ (test-protocol-constants)
+                    (fx+ (test-icons-cross-check)
+                         (fx+ (test-chrome-roles)
+                              (fx+ (test-slider-snap) (test-wcag-and-themes)))))))
+    (if (fx= fails 0)
+      (progn (print "[PASS] test_constants_assets (protocol + 27 icons + 11 chrome + slider + WCAG Q8)") 0)
+      (progn (print-err (cat "[FAIL] test_constants_assets: " (str fails) " failures")) 1))))

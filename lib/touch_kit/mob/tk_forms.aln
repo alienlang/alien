@@ -1,0 +1,148 @@
+;;; lib/touch_kit/mob/tk_forms.aln -- Self-contained MIR-Mob forms, slider snap, and native-view controls.
+
+;; Controlled text field state (field-id in 1..4294967295; last-host-rev is diagnostic only).
+(struct TkFormField (field-id i64) (value str) (placeholder str) (input-type i64) (last-host-rev i64))
+
+;; Compact shared style helper for MIR-Mob form controls (min-h matches h, max bounds Q4-MAX).
+(def- tk-fm-st ((w i64) (h i64) (mw i64) (pv i64) (ph i64) (g i64) (al i64) (ju i64)) -> Style
+  (make-style w h mw 536870911 h 536870911 pv ph pv ph g 0 1 -1 al ju 255))
+;; Build optional 1-element bind vector when handler ID is nonzero.
+(def- tk-fm-bd ((ev i64) (hid i64)) (if (= hid 0) nil (vec (make-bind ev hid))))
+;; Format shared native-view JSON header prefix {"bind_id":...,"seq":...}.
+(def- tk-fm-hdr ((hid i64) (seq i64) (tail str)) -> str
+  (str-cat "{\"bind_id\":" (int->str hid) ",\"seq\":" (int->str seq) tail))
+;; Build an AM_VIEW_NATIVE control node carrying name, JSON config, and native-view bind.
+(def- tk-fm-nat ((key i64) (name str) (cfg str) (hid i64)) -> VNode
+  (v-node 12 key (vec (make-prop 108 name) (make-prop 109 cfg))
+          (vec (make-bind 18 hid)) nil (tk-fm-st -1 704 0 0 0 0 0 0) nil))
+
+;; Exact nearest-tick slider quantization matching touch_kit.kernel/slider-snap-q4.
+(def tk-slider-snap-q4 ((val i64) (lo i64) (hi i64) (step i64)) -> i64
+  (if (or (< lo -536870911) (> hi 536870911) (> lo hi) (< step 1) (> step 536870911))
+    lo
+    (let* ((cl (mob-clamp val lo hi)) (lt (+ lo (* (/ (- hi lo) step) step))))
+      (cond
+        ((<= cl lt)
+         (let* ((rem (% (- cl lo) step)) (base (- cl rem)))
+           (if (>= (* rem 2) step) (+ base step) base)))
+        ((>= (- cl lt) (- hi cl)) hi)
+        (t lt)))))
+
+;; Build a controlled AM_VIEW_TEXT_FIELD (never emits AM_PROP_TEXT_REV).
+(def tk-text-field ((key i64) (f TkFormField) (bg i64) (fg i64) (bdr i64) (change-hid i64)) -> VNode
+  (v-node 6 key
+          (vec (make-prop 1 bg) (make-prop 2 fg) (make-prop 5 96) (make-prop 6 16) (make-prop 7 bdr)
+               (make-prop 16 (mob-clamp (TkFormField-field-id f) 1 4294967295))
+               (make-prop 30 (mob-clamp (TkFormField-input-type f) 0 4))
+               (make-prop 100 (TkFormField-value f)) (make-prop 101 (TkFormField-placeholder f)))
+          (tk-fm-bd 4 change-hid) nil (tk-fm-st -1 704 704 144 192 0 1 0) nil))
+
+;; Build a touch button meeting the >= 704 Q4 (44 pt) height floor bound to AM_EV_TAP (2).
+(def tk-button ((key i64) (label str) (bg i64) (fg i64) (enabled bool) (tap-hid i64)) -> VNode
+  (v-node 5 key
+          (vec (make-prop 1 bg) (make-prop 2 fg) (make-prop 5 96) (make-prop 11 (if enabled 1 0)) (make-prop 100 label))
+          (if enabled (tk-fm-bd 2 tap-hid) nil) nil (tk-fm-st -1 704 704 144 256 0 1 1) nil))
+
+;; Build a native AM_VIEW_TOGGLE (10) setting AM_PROP_CHECKED (10) and AM_PROP_A11Y_TRAITS (22).
+(def tk-toggle ((key i64) (checked bool) (a11y-label str) (toggle-hid i64)) -> VNode
+  (v-node 10 key (vec (make-prop 10 (if checked 1 0)) (make-prop 22 (if checked 2 0)) (make-prop 103 a11y-label))
+          (tk-fm-bd 5 toggle-hid) nil (tk-fm-st -1 704 704 0 0 0 1 0) nil))
+
+;; Build a filter chip carrying chrome:chip or chrome:chip_active and AM_EV_TAP (2).
+(def tk-chip ((key i64) (label str) (bg i64) (fg i64) (active bool) (tap-hid i64)) -> VNode
+  (v-node 0 key (vec (make-prop 1 bg) (make-prop 5 320) (make-prop 104 (if active "chrome:chip_active" "chrome:chip")))
+          (tk-fm-bd 2 tap-hid)
+          (vec (v-node 4 (+ key 1) (vec (make-prop 2 fg) (make-prop 100 label)) nil nil (default-style) nil))
+          (tk-fm-st -1 704 704 96 192 0 1 1) nil))
+
+;; Build the zero-size AM_VIEW_NATIVE "touch_kit.caps" probe reporting host_native_views_mask and epoch.
+(def tk-caps-probe ((key i64) (probe-hid i64)) -> VNode
+  (v-node 12 key (vec (make-prop 108 "touch_kit.caps") (make-prop 109 "{}"))
+          (tk-fm-bd 18 probe-hid) nil (tk-fm-st 0 0 0 0 0 0 0 0) nil))
+
+;; Build a pure fallback slider stepper when host_native_views_mask bit 0 is clear.
+(def tk-slider-stepper ((key i64) (val-q4 i64) (lo i64) (hi i64) (step i64)
+                        (bg i64) (fg i64) (dec-hid i64) (inc-hid i64)) -> VNode
+  (let ((sn (tk-slider-snap-q4 val-q4 lo hi step)))
+    (v-node 2 key nil nil
+            (vec (tk-button (+ key 1) "-" bg fg (> sn lo) dec-hid)
+                 (v-node 4 (+ key 2) (vec (make-prop 2 fg) (make-prop 100 (int->str sn))) nil nil (default-style) nil)
+                 (tk-button (+ key 3) "+" bg fg (< sn hi) inc-hid))
+            (tk-fm-st -1 704 0 0 0 128 1 0) nil)))
+
+;; Host-negotiated slider emitting AM_VIEW_NATIVE "touch_kit.slider" with bind_id/seq or pure stepper fallback.
+(def tk-slider ((key i64) (host-mask i64) (val-q4 i64) (lo i64) (hi i64) (step i64)
+                (seq i64) (bg i64) (fg i64) (native-hid i64) (dec-hid i64) (inc-hid i64)) -> VNode
+  (let* ((sn (tk-slider-snap-q4 val-q4 lo hi step))
+         (cfg (if (and (not (= (bit-and host-mask 1) 0)) (not (= native-hid 0)))
+                (tk-fm-hdr native-hid seq (str-cat ",\"val\":" (int->str sn) ",\"min\":" (int->str lo)
+                                                   ",\"max\":" (int->str hi) ",\"step\":" (int->str step) "}"))
+                "")))
+    (if (and (> (str-byte-len cfg) 0) (<= (str-byte-len cfg) 256))
+      (tk-fm-nat key "touch_kit.slider" cfg native-hid)
+      (tk-slider-stepper key sn lo hi step bg fg dec-hid inc-hid))))
+
+;; Zero-allocation 15-way constant-literal str-eq matcher for printable ASCII predicates.
+(def- tk-fm-eq15? ((c str) (a str) (b str) (d str) (e str) (f str) (g str) (h str) (i str)
+                   (j str) (k str) (l str) (m str) (n str) (o str) (p str)) -> bool
+  (cond ((str-eq c a) t) ((str-eq c b) t) ((str-eq c d) t) ((str-eq c e) t) ((str-eq c f) t)
+        ((str-eq c g) t) ((str-eq c h) t) ((str-eq c i) t) ((str-eq c j) t) ((str-eq c k) t)
+        ((str-eq c l) t) ((str-eq c m) t) ((str-eq c n) t) ((str-eq c o) t) ((str-eq c p) t) (t false)))
+
+;; Zero-allocation printable ASCII predicate (0x20..0x7E excluding '"' and '\'), ordered by frequency.
+(def- tk-fm-safe? ((c str)) -> bool
+  (cond ((tk-fm-eq15? c "e" "a" "t" "i" "o" "n" "s" "r" "l" "c" "d" "u" "h" " " "-") t)
+        ((tk-fm-eq15? c "m" "p" "b" "g" "f" "w" "y" "v" "k" "x" "j" "q" "z" "_" ".") t)
+        ((tk-fm-eq15? c "0" "1" "2" "3" "4" "5" "6" "7" "8" "9" "A" "E" "I" "O" "U") t)
+        ((tk-fm-eq15? c "T" "S" "R" "N" "L" "C" "D" "M" "P" "B" "G" "H" "F" "W" "Y") t)
+        ((tk-fm-eq15? c "V" "K" "X" "J" "Q" "Z" "/" ":" "," "(" ")" "+" "=" "?" "!") t)
+        ((tk-fm-eq15? c "~" "$" "&" "'" "*" ";" "@" "#" "%" "<" ">" "[" "]" "^" "`") t)
+        ((str-eq c "{") t) ((str-eq c "|") t) (t (str-eq c "}"))))
+
+;; Reverse a chunk list in O(k) for balanced pairwise JSON string joining.
+(def- tk-fm-rev ((xs (list str)) (acc (list str))) -> (list str) (if (nilp xs) acc (tk-fm-rev (cdr xs) (cons (car xs) acc))))
+;; Concatenate adjacent string chunk pairs in one linear pass.
+(def- tk-fm-pair ((xs (list str)) (acc (list str))) -> (list str)
+  (if (nilp xs) acc (let ((a (car xs)) (r (cdr xs))) (if (nilp r) (cons a acc) (tk-fm-pair (cdr r) (cons (str-cat a (car r)) acc))))))
+;; Join chunk list in O(n log k) via balanced pairwise merging (zero O(k^2) str-cat).
+(def- tk-fm-join ((xs (list str))) -> str
+  (cond ((nilp xs) "") ((nilp (cdr xs)) (car xs)) (t (tk-fm-join (tk-fm-rev (tk-fm-pair xs nil) nil)))))
+
+;; Shared byte-slice wrapper keeping inline Wasm32 str-slice-bytes lowering to one site.
+(def- tk-fm-sl ((s str) (a i64) (b i64)) -> str (str-slice-bytes s a b))
+;; Scan one ASCII picker option string escaping '"' and '\', rejecting controls/0x7F/non-ASCII or >1024 B.
+(def- tk-fm-esc-opt ((s str) (i i64) (n i64) (run i64) (used i64) (acc (list str))) -> (pair i64 (list str))
+  (cond
+    ((> used 1024) (cons -1 nil))
+    ((>= i n) (cons (+ used 1) (cons "\"" (if (< run n) (cons (tk-fm-sl s run n) acc) acc))))
+    (t (let* ((i1 (+ i 1)) (c (tk-fm-sl s i i1)) (q (str-eq c "\"")))
+         (cond
+           ((or q (str-eq c "\\"))
+            (tk-fm-esc-opt s i1 n i1 (+ used 2)
+              (cons (if q "\\\"" "\\\\") (if (< run i) (cons (tk-fm-sl s run i) acc) acc))))
+           ((tk-fm-safe? c) (tk-fm-esc-opt s i1 n run (+ used 1) acc))
+           (t (cons -1 nil)))))))
+
+;; Encode all picker options into JSON array chunks, returning "" on invalid bytes or > 1024 B total.
+(def- tk-fm-encode-opts ((opts (vec str)) (idx i64) (n i64) (used i64) (acc (list str))) -> str
+  (cond
+    ((> used 1022) "")
+    ((>= idx n) (tk-fm-join (tk-fm-rev (cons "]}" acc) nil)))
+    (t (let* ((s (vec-get opts idx)) (sn (str-byte-len s))
+              (sep-a (if (= idx 0) acc (cons "," acc))) (u0 (+ used (if (= idx 0) 1 2))))
+         (if (or (> (+ u0 sn) 1022) (not (= sn (str-codepoints s)))) ""
+           (let ((pr (tk-fm-esc-opt s 0 sn 0 u0 (cons "\"" sep-a))))
+             (if (< (car pr) 0) "" (tk-fm-encode-opts opts (+ idx 1) n (car pr) (cdr pr)))))))))
+
+;; Host-negotiated picker emitting canonical AM_VIEW_NATIVE "touch_kit.picker" schema or pure fallback button.
+(def tk-picker ((key i64) (host-mask i64) (selected i64) (opts (vec str)) (seq i64)
+                (bg i64) (fg i64) (native-hid i64) (open-hid i64)) -> VNode
+  (let* ((n (vec-len opts)) (sel (if (> n 0) (mob-clamp selected 0 (- n 1)) 0))
+         (lbl (if (> n 0) (vec-get opts sel) "Select"))
+         (cfg (if (and (not (= (bit-and host-mask 2) 0)) (not (= native-hid 0)) (>= n 1) (<= n 32))
+                (let ((hdr (tk-fm-hdr native-hid seq (str-cat ",\"selected\":" (int->str sel) ",\"options\":["))))
+                  (tk-fm-encode-opts opts 0 n (str-byte-len hdr) (cons hdr nil)))
+                "")))
+    (if (and (> (str-byte-len cfg) 0) (<= (str-byte-len cfg) 1024))
+      (tk-fm-nat key "touch_kit.picker" cfg native-hid)
+      (tk-button key lbl bg fg t open-hid))))
