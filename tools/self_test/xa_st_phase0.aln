@@ -2166,14 +2166,9 @@
                  (bad-tr (xat-audit-tail-rec forms))
                  (bad-ns (xat-append-list (xat-check-ns-loop names nil)
                                           (xat-check-type-ns-loop tnames nil)))
-                 (bor-g (xat-phase0-t21-selfcheck raw-forms))
-                 (fm-g (or (xat-phase0-forward-macro-selfcheck) (xat-phase0-forward-macro-guard-compiler raw-forms)))
-                 (t18g (or (xat-phase0-t18c-guard-selfcheck) (xat-phase0-t18c-borrow-guard raw-forms)
-                           (xat-phase0-t21a-guard raw-forms))))
+                 (src-g (xat-phase0-source-guards raw-forms)))
             (cond
-              (bor-g (cat "Phase 0 linear length source guard: " bor-g))
-              (fm-g (cat "Phase 0 forward-macro ordering guard: " fm-g))
-              (t18g (cat "Phase 0 Wave-T18 borrow source guard: " t18g))
+              (src-g src-g)
               ((not (null dup-defs))
                (cat "Phase 0 duplicate def: " (car dup-defs)))
               ((not (null dup-types))
@@ -2664,4 +2659,149 @@
        "forward-macro self-check: duplicate defmacro inside module was not caught")
       ((null (xat-fm-run-guard (xa-std-parse-lisp ok-post) (map "xa-f:xa-m" t)))
        "forward-macro self-check: stale allowlist entry was not caught")
+      (t nil))))
+
+;; Compiler functions looked up by name at runtime (`rt_w2s_*` / `rt_cli_*` via `rt_find_export`) or invoked via
+;; `--call` by the `alien` CLI driver, `alien-link` (XAO linker), `alien-ir-verify`, `alien-fuzz`, `Makefile`,
+;; object-built compiler dispatcher (`tools/cli/xa_compiler_main.aln`), and compiler subprocess workers; privatizing
+;; any of these to `def-`/`defun-local` silently breaks demand JIT, daemon eval, or CLI/linker/verifier routing.
+(def- xat-phase0-rt-export-names ()
+  (list "xa-jit-compile" "xa-jit-compile-demand" "xa-jit-compile-sandbox"
+        "xa-daemon-prefix" "xa-daemon-compile" "xa-uxd-eval-worker"
+        "xa-compile-air-obj-cli" "xa-acr-compile-a64-obj-cli" "xa-acr-compile-x64-obj-cli"
+        "xa-obj-wasm-selftest-cli" "xa-qs-min-cells" "xa-cli-verify-ir-p"
+        "xa-compile-air-m4b-elf" "xa-compile-air-m4b-elf-packed" "xa-compile-air-m4b-elf-o2"
+        "xa-compile-air-m4b-elf-o0" "xa-compile-air-m4b-elf-dbg" "xa-compile-air-m4b-elf-full-prof"
+        "xa-compile-air-elf-verified" "xa-compile-air-m4b-elf-eval"
+        "xa-compile-air-m4b-elf-contracts" "xa-compile-air-m4b-elf-contracts-o2"
+        "xa-compile-air-a64-to-elf-packed" "xa-compile-air-a64-to-elf-o2" "xa-compile-air-a64-to-elf-o0"
+        "xa-compile-air-a64-elf-dbg" "xa-compile-air-a64-to-elf-full-prof" "xa-compile-air-a64-to-elf-eval"
+        "xa-acr-compile-elf-packed" "xa-acr-compile-elf-o2-packed" "xa-acr-compile-elf-coop-packed"
+        "xa-acr-compile-elf-rt-qos-packed" "xa-acr-compile-elf-o2-rt-qos-packed"
+        "xa-acr-compile-elf-coop-rt-qos-packed" "xa-acr-compile-elf-opts"
+        "xa-acr-compile-a64-elf-packed" "xa-acr-compile-a64-elf-o2-packed" "xa-acr-compile-a64-elf-coop-packed"
+        "xa-acr-compile-a64-elf-rt-qos-packed" "xa-acr-compile-a64-elf-o2-rt-qos-packed"
+        "xa-acr-compile-a64-elf-coop-rt-qos-packed" "xa-acr-compile-a64-elf-opts"
+        "xa-expand-program-source" "xa-expand-program-source-cacheable" "xa-expand-program"
+        "xa-expand-module-private-macros-source" "xa-emit-air-text" "xa-emit-air-l-text"
+        "xa-unix-daemon-serve-air"
+        "xa-xao-macro-prelude-srcs" "xa-xao-unit-prelude-slice"
+        "xa-xao-expand-unit" "xa-xao-expand-unit-xme"
+        "xa-xao-iface" "xa-xao-iface-with" "xa-xao-iface-with-xme" "xa-xao-iface-xme"
+        "xa-xao-unpack-extforms"
+        "xa-compile-xao-air-x64" "xa-compile-xao-air-x64-xme"
+        "xa-compile-rt-xao-air-x64" "xa-compile-rt-acr-xao-air-x64" "xa-compile-stdlib-xao-air-x64"
+        "xa-compile-xao7-air-x64" "xa-compile-xao7-air-x64-xme"
+        "xa-compile-rt-xao7-air-x64" "xa-compile-rt-acr-xao7-air-x64" "xa-compile-stdlib-xao7-air-x64"
+        "xa-compile-xao-a64" "xa-compile-xao-a64-xme"
+        "xa-compile-rt-xao-a64" "xa-compile-stdlib-xao-a64"
+        "xa-compile-xao7-a64" "xa-compile-xao7-a64-xme"
+        "xa-compile-rt-xao7-a64" "xa-compile-stdlib-xao7-a64"
+        "xa-dump-air-mir-to" "xa-dump-air-m4b-mir-to" "xa-dump-air-m4b-mir-o2-to"
+        "xa-dump-air-m4b-image-to" "xa-m4b-verify-grounding" "xa-dump-air-mir-o2-to"
+        "xa-dump-air-a64-mir-to" "xa-dump-air-a64-mir-o2-to" "xa-dump-air-a64-s-mir-to"
+        "xa-check-enc-sizes" "xa-assemble-raw-ir-elf" "xa-emit-raw-ir-gas-to"
+        "xa-emit-gas" "xa-emit-elf-packed" "xa-gcd-run" "xa-be-x64-stub-hoist"
+        "xa-peephole-o2" "xa-peep-op-modifies-reg-p" "xa-air-verify-mod-opts"
+        "xa-be-x64-final-ir-err" "xa-nte-valid-meta-p"
+        "xa-be-x64-pp-sink-ld32-cmp-ex" "xa-be-x64-pp-lc-stlf" "xa-be-x64-liveness-opt-r3"
+        "xa-be-x64-pp-elim-sext32" "xa-be-x64-pp-lc-fma"
+        "xa-be-x64-switch-jtbl-pick-temp" "xa-be-x64-emit-switch-jtbl-tmp"
+        "xa-prep-shadow-names" "xa-prep-delim-p" "xa-prep-rename-sub-loop"
+        "xa-lean-inst-checks" "xa-air-rt-w1d-zc-emit-test-obj-cli" "xa-air-rt-w1d-zc-dump-mir-cli"))
+
+;; Build a lookup map of required export names so `xat-rte-collect-defs` tracks only required symbols.
+(def- xat-rte-want-map (names acc)
+  (if (null names) acc (xat-rte-want-map (cdr names) (put acc (car names) t))))
+
+;; Extract the lowercase defined symbol from a top-level def header (`sym` or generic pair `(sym tp ...)`).
+(def- xat-rte-hdr-name (s1)
+  (cond
+    ((symbolp s1) (string-downcase (str s1)))
+    ((and (pairp s1) (symbolp (car s1))) (string-downcase (str (car s1))))
+    (t nil)))
+
+;; Collect required top-level public (`def`/`defun`) names into `pub` and private (`def-`/`defun-local`) names into
+;; `priv`, filtering against `want` to avoid inserting tens of thousands of unrelated compiler definitions.
+(def- xat-rte-collect-defs (forms want pub priv)
+  (if (null forms)
+    (cons pub priv)
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
+        (let ((hd (string-downcase (str (car f)))))
+          (cond
+            ((or (equal hd "def") (equal hd "defun"))
+             (let ((nm (xat-rte-hdr-name (nth 1 f))))
+               (xat-rte-collect-defs (cdr forms) want
+                 (if (and nm (has want nm)) (put pub nm t) pub) priv)))
+            ((or (equal hd "def-") (equal hd "defun-local"))
+             (let ((nm (xat-rte-hdr-name (nth 1 f))))
+               (xat-rte-collect-defs (cdr forms) want
+                 pub (if (and nm (has want nm)) (put priv nm t) priv))))
+            (t (xat-rte-collect-defs (cdr forms) want pub priv))))
+        (xat-rte-collect-defs (cdr forms) want pub priv)))))
+
+;; Verify every required runtime/CLI export is a public `def`/`defun` and never appears in `priv` (`def-`/`defun-local`).
+(def- xat-rte-check-names (names pub priv)
+  (if (null names)
+    nil
+    (let ((nm (car names)))
+      (cond
+        ((and (has pub nm) (has priv nm))
+         (cat "required runtime/CLI export has duplicate public and private defs: " nm))
+        ((has priv nm)
+         (cat "required runtime/CLI export was privatized to def-/defun-local: " nm))
+        ((has pub nm) (xat-rte-check-names (cdr names) pub priv))
+        (t (cat "required runtime/CLI export is missing from public defs: " nm))))))
+
+;; Phase 0 static guard verifying runtime-looked-up and CLI-driver compiler symbols remain public `def` exports.
+(def xat-phase0-rt-export-guard (raw-forms)
+  (let* ((names (xat-phase0-rt-export-names))
+         (want (xat-rte-want-map names (map)))
+         (dp (xat-rte-collect-defs raw-forms want (map) (map))))
+    (xat-rte-check-names names (car dp) (cdr dp))))
+
+;; Self-check of `xat-phase0-rt-export-guard` confirming bare/generic public defs pass while `def-`, `defun-local`,
+;; missing defs, and duplicate public+private definitions are caught.
+(def xat-phase0-rt-export-selfcheck ()
+  (let* ((req-m (xat-rte-want-map (xat-phase0-rt-export-names) (map)))
+         (w1 (put (map) "xa-jit-compile-demand" t))
+         (w2 (put (map) "xa-compile-xao-air-x64" t))
+         (ok-dp (xat-rte-collect-defs (xa-std-parse-lisp "(def xa-jit-compile-demand (a b c d) a)") w1 (map) (map)))
+         (ok-gen (xat-rte-collect-defs (xa-std-parse-lisp "(def (xa-compile-xao-air-x64 a) (x) x)") w2 (map) (map)))
+         (bad-dp (xat-rte-collect-defs (xa-std-parse-lisp "(def- xa-jit-compile-demand (a b c d) a)") w1 (map) (map)))
+         (bad-loc (xat-rte-collect-defs (xa-std-parse-lisp "(defun-local xa-compile-xao-air-x64 (a b c) a)") w2 (map) (map)))
+         (bad-dup (xat-rte-collect-defs
+                    (xa-std-parse-lisp "(def xa-compile-xao-air-x64 (a b c) a) (def- xa-compile-xao-air-x64 (a b c) a)")
+                    w2 (map) (map)))
+         (bad-mis (xat-rte-collect-defs (xa-std-parse-lisp "(def other-fn () 1)") w2 (map) (map))))
+    (cond
+      ((not (has req-m "xa-compile-xao-air-x64"))
+       "rt-export self-check: xa-compile-xao-air-x64 missing from required guard list")
+      ((xat-rte-check-names (list "xa-jit-compile-demand") (car ok-dp) (cdr ok-dp))
+       "rt-export self-check: public def was falsely rejected")
+      ((xat-rte-check-names (list "xa-compile-xao-air-x64") (car ok-gen) (cdr ok-gen))
+       "rt-export self-check: generic pair-header public def was falsely rejected")
+      ((null (xat-rte-check-names (list "xa-jit-compile-demand") (car bad-dp) (cdr bad-dp)))
+       "rt-export self-check: privatized def- xa-jit-compile-demand was not caught")
+      ((null (xat-rte-check-names (list "xa-compile-xao-air-x64") (car bad-loc) (cdr bad-loc)))
+       "rt-export self-check: privatized defun-local xa-compile-xao-air-x64 was not caught")
+      ((null (xat-rte-check-names (list "xa-compile-xao-air-x64") (car bad-dup) (cdr bad-dup)))
+       "rt-export self-check: duplicate public+private def for xa-compile-xao-air-x64 was not caught")
+      ((null (xat-rte-check-names (list "xa-compile-xao-air-x64") (car bad-mis) (cdr bad-mis)))
+       "rt-export self-check: missing export xa-compile-xao-air-x64 was not caught")
+      (t nil))))
+
+;; Run all Phase 0 static source guards (linear-length, forward-macro, runtime/CLI exports, Wave-T18/T21a).
+(def- xat-phase0-source-guards (raw-forms)
+  (let ((bor-g (xat-phase0-t21-selfcheck raw-forms))
+        (fm-g (or (xat-phase0-forward-macro-selfcheck) (xat-phase0-forward-macro-guard-compiler raw-forms)))
+        (rte-g (or (xat-phase0-rt-export-selfcheck) (xat-phase0-rt-export-guard raw-forms)))
+        (t18g (or (xat-phase0-t18c-guard-selfcheck) (xat-phase0-t18c-borrow-guard raw-forms)
+                  (xat-phase0-t21a-guard raw-forms))))
+    (cond
+      (bor-g (cat "Phase 0 linear length source guard: " bor-g))
+      (fm-g (cat "Phase 0 forward-macro ordering guard: " fm-g))
+      (rte-g (cat "Phase 0 runtime/CLI export guard: " rte-g))
+      (t18g (cat "Phase 0 Wave-T18 borrow source guard: " t18g))
       (t nil))))

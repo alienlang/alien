@@ -1,0 +1,353 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/jit_export_a64_storex_lean_test.aln -- Regression suite for:
+;;;   1. Demand-JIT export (`xa-jit-compile-demand`) and all runtime/CLI `xa_exports_table` symbols,
+;;;      proving `rt_w2s_jit_cli_exec` executes demand-JIT mode (smaller package & lower GC alloc) rather
+;;;      than silently falling back to whole-program `xa-jit-compile`.
+;;;   2. AArch64 `l.storex` / `l.loadx` scratch-register soundness under `qemu-aarch64` (full-RA + fast-RA)
+;;;      across `sc=1/2/4/8/3`, positive & negative `|disp| > 4095` and `|disp| > 16777215`, `vg=-1`
+;;;      (deep spills, constants, `b1`, `i8`/`i16`/`i32`/`i64`, `f32`/`f64`), and spilled base/idx.
+;;;   3. x86-64 MIR opcodes `245` (`movzx-rm16`), `246` (`movzx-rx16`), and `247` (`mov-rx32-1`) in
+;;;      `xa-lean-inst-checks`, assembler/GAS parity, and Lean 4 `verifyRawIRStream` checking.
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; Print failure diagnostic to stderr and return non-zero exit status.
+(def- fail ((msg str)) -> i64 !io
+  (progn (print-err (cat "[FAIL] jit_export_a64_storex_lean_test: " msg)) 1))
+
+;; True iff `hay` contains `needle`.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Parse `ALLOC_BYTES=<int>` from `--gc-stats` stderr, returning -1 if missing.
+(def- parse-alloc-bytes ((err str)) -> i64
+  (let ((p (string-find err "ALLOC_BYTES=" 0)))
+    (if (fx< p 0)
+      -1
+      (let* ((tail (sub err (fx+ p 12) (len err)))
+             (sp (string-find tail " " 0))
+             (tok (if (fx< sp 0) (s/trim tail) (sub tail 0 sp)))
+             (v (s/parse-int-strict tok)))
+        (if (null v) -1 v)))))
+
+;; Parse `(tot dataoff ...)` from a printed JIT package S-expression, returning `(tot . dataoff)` or nil.
+(def- parse-pkg-sizes ((out str)) -> (? (pair i64 i64))
+  (let* ((head (if (fx> (len out) 128) (sub out 0 128) out))
+         (toks (s/split-ws (s/replace-all head "(" " "))))
+    (if (fx< (len toks) 2)
+      nil
+      (let ((t0 (s/parse-int-strict (nth 0 toks)))
+            (d0 (s/parse-int-strict (nth 1 toks))))
+        (if (and (not (null t0)) (not (null d0))) (cons t0 d0) nil)))))
+
+;; Check that every compiler symbol in `names` is exported in `comp`'s live `xa_exports_table`.
+(def- check-exports-loop ((comp str) (names (list str))) -> (? str) !exec
+  (if (null names)
+    nil
+    (let* ((nm (car names))
+           (r (sh/exec-cmd (list comp "--call" nm "--args" "()") ""))
+           (comb (cat (at r 1) (at r 2))))
+      (if (or (has-sub comb "Unknown exported function")
+              (has-sub comb "Unknown --call function")
+              (has-sub comb "is not dispatchable from an object-built compiler"))
+        (cat "compiler export missing from xa_exports_table: " nm)
+        (check-exports-loop comp (cdr names))))))
+
+;; Generate one heavy unreachable function `dead_k` with branching arithmetic to force measurable codegen work.
+(def- dead-fn-src ((k i64)) -> str
+  (let ((ks (str k)))
+    (cat "(def dead-" ks " (x y z)\n"
+         "  (let* ((a (fx+ (fx* x 3) (fx+ y " ks "))) (b (fx- (fx* y 5) (fx+ z " ks ")))\n"
+         "         (c (fx+ (fx* a b) (fx- x z))) (d (if (fx> c 10) (fx+ c (fx* a 7)) (fx- c (fx* b 9))))\n"
+         "         (e (fx+ (fx* d 11) (fx+ a b))) (f (if (fx< e 0) (fx- 0 e) (fx+ e (fx* c 13)))))\n"
+         "    (fx+ (fx+ a b) (fx+ (fx+ c d) (fx+ e f)))))\n")))
+
+;; Generate `n` unreachable helper functions for demand-JIT vs whole-program comparison.
+(def- dead-fns-loop ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "")
+    (dead-fns-loop (fx+ i 1) n (cons (dead-fn-src i) acc))))
+
+;; Verify Fix 1: runtime/CLI exports exist, `xa-jit-compile-demand` shakes unreachable code, and `--jit-aln --call`
+;; actually executes demand-JIT mode (much lower GC allocation than whole-program `--jit-aln`).
+(def- check-fix1-jit-demand ((comp str) (dir str)) -> (? str) (!exec !fs)
+  (let* ((req (list "xa-jit-compile" "xa-jit-compile-demand" "xa-jit-compile-sandbox"
+                    "xa-daemon-prefix" "xa-daemon-compile" "xa-uxd-eval-worker"
+                    "xa-compile-air-m4b-elf-packed" "xa-compile-air-m4b-elf-o2"
+                    "xa-compile-air-a64-to-elf-packed" "xa-compile-air-obj-cli"
+                    "xa-compile-xao-air-x64" "xa-compile-xao7-air-x64"
+                    "xa-acr-compile-elf-packed" "xa-expand-program"))
+         (e0 (check-exports-loop comp req)))
+    (if (not (null e0))
+      e0
+      (let* ((src-p (sh/path-join dir "demand_unit.aln"))
+             (src (cat (dead-fns-loop 0 180 nil) "(def tiny-entry () (+ 20 22))\n"))
+             (_w (bytes-write-file src src-p 420))
+             ;; Direct package-size comparison: demand vs whole-program via live compiler exports.
+             (sym-s "((\"__xa_arch_x64_air\" . 1) (\"rt_err_arity\" . 4194320) (\"rt_err_not_num\" . 4194336) (\"rt_err_type\" . 4194352) (\"rt_err_i64_val\" . 4194368) (\"rt_i64_to_val\" . 4194384) (\"rt_val_to_raw_i64\" . 4194400) (\"rt_w1d_i64_to_val\" . 4194416) (\"rt_sb_stack_err\" . 4194432) (\"rt_w2s_jit_init_freeze\" . 4194448) (\"rt_val_t\" . 4194464) (\"rt_b_fx_add\" . 4194480) (\"rt_b_fx_sub\" . 4194496) (\"rt_b_fx_mul\" . 4194512) (\"rt_b_fx_gt\" . 4194528) (\"rt_b_fx_lt\" . 4194544) (\"rt_err_not_fx\" . 4194560))")
+             (r-dem (sh/exec-cmd (list comp "--call" "xa-jit-compile-demand" "--aln-file-arg" src-p
+                                       "--args" (cat "(" sym-s " 4194304 \"tiny-entry\")")) ""))
+             (r-whl (sh/exec-cmd (list comp "--call" "xa-jit-compile" "--aln-file-arg" src-p
+                                       "--args" (cat "(" sym-s " 4194304)")) ""))
+             (sz-d (if (fx= (at r-dem 0) 0) (parse-pkg-sizes (at r-dem 1)) nil))
+             (sz-w (if (fx= (at r-whl 0) 0) (parse-pkg-sizes (at r-whl 1)) nil))
+             ;; Live CLI execution comparison via --gc-stats: --jit-aln --call uses demand-JIT, no --call uses whole-program.
+             (c-dem (sh/exec-cmd (list comp "--gc-stats" "--jit-aln" src-p "--call" "tiny-entry") ""))
+             (c-whl (sh/exec-cmd (list comp "--gc-stats" "--jit-aln" src-p) ""))
+             (a-dem (parse-alloc-bytes (at c-dem 2)))
+             (a-whl (parse-alloc-bytes (at c-whl 2))))
+        (cond
+          ((null sz-d) (cat "xa-jit-compile-demand failed: " (at r-dem 2) " " (at r-dem 1)))
+          ((null sz-w) (cat "xa-jit-compile failed: " (at r-whl 2) " " (at r-whl 1)))
+          ((not (fx< (cdr sz-d) (cdr sz-w)))
+           (cat "demand JIT codeoff not smaller than whole-program: demand=" (str (cdr sz-d)) " whole=" (str (cdr sz-w))))
+          ((not (fx< (car sz-d) (car sz-w)))
+           (cat "demand JIT total size not smaller than whole-program: demand=" (str (car sz-d)) " whole=" (str (car sz-w))))
+          ((or (not (fx= (at c-dem 0) 0)) (not (equal (s/trim (at c-dem 1)) "42")))
+           (cat "--jit-aln --call tiny-entry failed: rc=" (str (at c-dem 0)) " out=" (at c-dem 1) " err=" (at c-dem 2)))
+          ((not (fx= (at c-whl 0) 0))
+           (cat "--jit-aln whole-program failed: rc=" (str (at c-whl 0)) " err=" (at c-whl 2)))
+          ((or (fx<= a-dem 0) (fx<= a-whl 0))
+           (cat "failed to parse --gc-stats ALLOC_BYTES: dem=" (str a-dem) " whl=" (str a-whl)))
+          ((not (fx< (fx* a-dem 2) a-whl))
+           (cat "--jit-aln --call did not execute demand-JIT (ALLOC_BYTES dem=" (str a-dem) " vs whl=" (str a-whl) ")"))
+          (t nil))))))
+
+;; Generate `v0..v(n-1)` live i64 definitions to force deep-frame spilling (> 256 bytes below x29).
+(def- gen-vdefs ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "\n")
+    (gen-vdefs (fx+ i 1) n
+      (cons (cat "      (= (v" (str i) " i64) (l.add seed (i " (str (fx+ i 100)) ")))") acc))))
+
+;; Generate `ls` sum chain keeping `v0..v(n-1)` live past all `l.storex` instructions.
+(def- gen-vsums ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "\n")
+    (gen-vsums (fx+ i 1) n
+      (cons (cat "      (= (ls" (str (fx+ i 1)) " i64) (l.add ls" (str i) " v" (str i) "))") acc))))
+
+;; Build one `(l.storex ...)` + `(l.loadx ...)` + equality-check fragment for test index `k`.
+(def- gen-sx-case ((k i64) (ty str) (b str) (ix str) (sc str) (dp str) (vl str)) -> (pair str str)
+  (let* ((ks (str k))
+         (st (cat "      (l.storex (type " ty ") " b " " ix " " sc " " dp " " vl ")"))
+         (ld (cat "      (= (r" ks " " ty ") (l.loadx (type " ty ") " b " " ix " " sc " " dp "))"))
+         (cmp
+           (cond
+             ((equal ty "f64")
+              (cat "      (= (rb" ks " i64) (l.bitcast (type i64) r" ks "))\n"
+                   "      (= (vb" ks " i64) (l.bitcast (type i64) " vl "))\n"
+                   "      (= (c" ks " b1) (l.eq rb" ks " vb" ks "))"))
+             ((equal ty "f32")
+              (cat "      (= (r" ks "d f64) (l.cvt.f64.f32 r" ks "))\n"
+                   "      (= (v" ks "d f64) (l.cvt.f64.f32 " vl "))\n"
+                   "      (= (rb" ks " i64) (l.bitcast (type i64) r" ks "d))\n"
+                   "      (= (vb" ks " i64) (l.bitcast (type i64) v" ks "d))\n"
+                   "      (= (c" ks " b1) (l.eq rb" ks " vb" ks "))"))
+             ((or (equal ty "b1") (equal ty "i8") (equal ty "i16") (equal ty "i32"))
+              (cat "      (= (zr" ks " i64) (l.zext (type i64) r" ks "))\n"
+                   "      (= (zv" ks " i64) (l.zext (type i64) " vl "))\n"
+                   "      (= (c" ks " b1) (l.eq zr" ks " zv" ks "))"))
+             (t (cat "      (= (c" ks " b1) (l.eq r" ks " " vl "))"))))
+         (sel (cat "      (= (k" ks " i64) (l.select c" ks " (i 1) (i 0)))\n"
+                   "      (= (acc" (str (fx+ k 1)) " i64) (l.add acc" ks " k" ks "))")))
+    (cons st (cat ld "\n" cmp "\n" sel))))
+
+;; Build all AArch64 `l.storex` / `l.loadx` test cases (strictly disjoint displacements in +/-32 MiB buffer).
+(def- a64-sx-cases () -> (list (list str))
+  (list
+    (list "i64" "mid"  "idx"  "(i 1)"  "(i 5000)"      "v63")
+    (list "i64" "mid"  "idx"  "(i 1)"  "(i -5000)"     "v62")
+    (list "i64" "mid"  "idx"  "(i 1)"  "(i 20000000)"  "v61")
+    (list "i64" "mid"  "idx"  "(i 1)"  "(i -20000000)" "v60")
+    (list "i64" "mid"  "idx"  "(i 1)"  "(i 9000)"      "(i 11223344)")
+    (list "i64" "mid"  "idx"  "(i 1)"  "(i 20004000)"  "(i 55667788)")
+    (list "i64" "mid"  "idx"  "(i 1)"  "(i -9000)"     "(i 0)")
+    (list "b1"  "mid"  "idx"  "(i 1)"  "(i 13000)"     "bdeep")
+    (list "b1"  "mid"  "idx"  "(i 1)"  "(i 20008000)"  "bdeep")
+    (list "i8"  "mid"  "idx"  "(i 1)"  "(i 17000)"     "i8deep")
+    (list "i16" "mid"  "idx"  "(i 1)"  "(i 21000)"     "i16deep")
+    (list "i32" "mid"  "idx"  "(i 1)"  "(i 25000)"     "i32deep")
+    (list "i64" "mid2" "idx"  "(i 1)"  "(i 29000)"     "v59")
+    (list "i64" "mid2" "idx"  "(i 1)"  "(i -29000)"    "v58")
+    (list "i64" "mid2" "idx"  "(i 1)"  "(i 20012000)"  "v57")
+    (list "i64" "mid2" "idx"  "(i 1)"  "(i -20012000)" "v56")
+    (list "i64" "mid"  "idx2" "(i 1)"  "(i 33000)"     "v55")
+    (list "i64" "mid"  "idx2" "(i 1)"  "(i 20016000)"  "v54")
+    (list "i64" "mid2" "idx2" "(i 1)"  "(i 37000)"     "v53")
+    (list "i64" "mid2" "idx2" "(i 1)"  "(i 20020000)"  "v52")
+    (list "i64" "mid2" "idx2" "(i 8)"  "(i 41000)"     "v51")
+    (list "i64" "mid2" "idx2" "(i 8)"  "(i 20024000)"  "v50")
+    (list "i64" "mid2" "idx2" "(i 3)"  "(i 45000)"     "v49")
+    (list "i64" "mid2" "idx2" "(i 3)"  "(i 20028000)"  "v48")
+    (list "i64" "mid"  "idx"  "(i 2)"  "(i 49000)"     "v47")
+    (list "i64" "mid"  "idx"  "(i 4)"  "(i 53000)"     "v46")
+    (list "i64" "mid"  "idx"  "(i 1)"  "dyn_d"         "v45")
+    (list "i64" "mid2" "idx2" "dyn_sc" "dyn_d"         "v44")
+    (list "f64" "mid"  "idx"  "(i 1)"  "(i 57000)"     "f0")
+    (list "f64" "mid2" "idx2" "(i 1)"  "(i 20032000)"  "f0")
+    (list "f32" "mid"  "idx"  "(i 1)"  "(i 61000)"     "s0")
+    (list "f32" "mid2" "idx2" "(i 1)"  "(i 20036000)"  "s0")))
+
+;; Assemble the store and load-check sections for `cs`.
+(def- gen-sx-sections ((cs (list (list str))) (k i64) (sts (list str)) (lds (list str))) -> (pair str str)
+  (if (null cs)
+    (cons (string-join (reverse sts) "\n") (string-join (reverse lds) "\n"))
+    (let* ((c (car cs))
+           (pr (gen-sx-case k (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c) (nth 4 c) (nth 5 c))))
+      (gen-sx-sections (cdr cs) (fx+ k 1) (cons (car pr) sts) (cons (cdr pr) lds)))))
+
+;; Build the complete AArch64 AIR + raw `_start` fixture for `xa-be-a64-emit-air-raw-elf`.
+(def- build-a64-sx-fixture ((fast-p bool)) -> str
+  (let* ((cs (a64-sx-cases))
+         (nc (len cs))
+         (secs (gen-sx-sections cs 0 nil nil)))
+    (cat (if fast-p "(fast-ra)\n" "")
+         "(air-module qsx_fix2 (attrs privileged)\n"
+         "  (func sx_deep ((mid ptr) (idx i64) (seed i64) (fseed f64) (sseed f32)) -> (i64)\n"
+         "    (attrs (effects read write) (caps))\n"
+         "    (block entry ((mid ptr) (idx i64) (seed i64) (fseed f64) (sseed f32))\n"
+         (gen-vdefs 0 64 nil) "\n"
+         "      (= (f0 f64) (l.fadd fseed (f 1.5)))\n"
+         "      (= (s0c f32) (l.cvt.f32.f64 (f 2.25)))\n"
+         "      (= (s0 f32) (l.fadd sseed s0c))\n"
+         "      (= (mid2 ptr) (l.ptr.add mid (i 64)))\n"
+         "      (= (idx2 i64) (l.add idx (i 8)))\n"
+         "      (= (bdeep b1) (l.ne v63 (i 0)))\n"
+         "      (= (i8deep i8) (l.trunc (type i8) v62))\n"
+         "      (= (i16deep i16) (l.trunc (type i16) v61))\n"
+         "      (= (i32deep i32) (l.trunc (type i32) v60))\n"
+         "      (= (dyn_d i64) (l.add seed (i 80000)))\n"
+         "      (= (dyn_sc i64) (l.add seed (i 1)))\n"
+         (car secs) "\n"
+         "      (= (acc0 i64) (l.add (i 0) (i 0)))\n"
+         (cdr secs) "\n"
+         "      (= (ls0 i64) (l.add (i 0) (i 0)))\n"
+         (gen-vsums 0 64 nil) "\n"
+         "      (= (ls_z i64) (l.and ls64 (i 0)))\n"
+         "      (= (ok b1) (l.eq acc" (str nc) " (i " (str nc) ")))\n"
+         "      (= (res0 i64) (l.select ok (i 42) acc" (str nc) "))\n"
+         "      (= (res i64) (l.add res0 ls_z))\n"
+         "      (ret res))))\n"
+         "(label \"_start\")\n"
+         "(movz 0 0) (movz 1 1) (ubfm 1 1 38 37) (movz 2 3) (movz 3 34) (movn 4 0 0) (movz 5 0) (movz 8 222) (svc 0)\n"
+         "(movz 16 1) (ubfm 16 16 39 38) (add-r 20 0 16)\n"
+         "(sub-i 31 31 4095) (sub-i 31 31 1) (mov-rr 28 31) (str-x 31 28 504)\n"
+         "(mov-rr 0 20) (movz 1 16) (movz 2 7) (fmov-di 0 112) (fmov-di 1 112) (fcvt-sd 1 1)\n"
+         "(bl \"xfn_sx_deep\") (movz 8 93) (svc 0)\n"
+         "(label \"rt_sb_stack_err\") (movz 0 77) (movz 8 93) (svc 0)\n")))
+
+;; Compile and execute one AArch64 storex/loadx fixture under `qemu-aarch64`.
+(def- run-a64-sx-one ((st-bin str) (qemu str) (dir str) (tag str) (fast-p bool)) -> (? str) (!exec !fs)
+  (let* ((src-p (sh/path-join dir (cat "sx_" tag ".aln")))
+         (elf-p (sh/path-join dir (cat "sx_" tag ".elf")))
+         (_w (bytes-write-file (build-a64-sx-fixture fast-p) src-p 420))
+         (c (sh/exec-cmd (list st-bin "--call" "xa-be-a64-emit-air-raw-elf"
+                               "--aln-file-arg" src-p "--out-elf" elf-p) "")))
+    (if (not (fx= (at c 0) 0))
+      (cat "a64 " tag " compile failed: " (at c 2) " " (at c 1))
+      (let ((r (sh/exec-cmd (list qemu elf-p) "")))
+        (if (fx= (at r 0) 42)
+          nil
+          (cat "a64 " tag " qemu rc=" (str (at r 0)) " (expected 42): " (at r 2)))))))
+
+;; Verify Fix 2: `xa-be-a64-selftest` unit checks + `qemu-aarch64` full-RA & fast-RA execution.
+(def- check-fix2-a64-storex ((st-bin (? str)) (qemu (? str)) (dir str)) -> (? str) (!exec !fs)
+  (if (null st-bin)
+    nil
+    (let ((u (sh/exec-cmd (list st-bin "--call" "xa-be-a64-selftest") "")))
+      (cond
+        ((not (fx= (at u 0) 0)) (cat "xa-be-a64-selftest failed: " (at u 2) " " (at u 1)))
+        ((null qemu) nil)
+        (t (or (run-a64-sx-one st-bin qemu dir "fullra" nil)
+               (run-a64-sx-one st-bin qemu dir "fastra" t)))))))
+
+;; Verify one `xa-lean-inst-checks` output equals `expected`.
+(def- check-lean-one ((comp str) (ins-s str) (expected str)) -> (? str) !exec
+  (let ((r (sh/exec-cmd (list comp "--call" "xa-lean-inst-checks"
+                              "--args" (cat "(" ins-s " 0 () ())")) "")))
+    (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) expected))
+      nil
+      (cat "xa-lean-inst-checks(" ins-s ") got rc=" (str (at r 0)) " out=" (s/trim (at r 1)) " expected=" expected))))
+
+;; Verify Fix 3: `xa-lean-inst-checks` on x86-64 MIR opcodes 245/246/247, assembler/GAS parity, and Lean 4 check.
+(def- check-fix3-lean-ops ((comp str) (dir str)) -> (? str) (!exec !fs !fs-ro)
+  (let ((e1 (or (check-lean-one comp "(245 0 7 0)" "(\".regMem 245 0 7 0\")")
+                (check-lean-one comp "(245 15 12 -128)" "(\".regMem 245 15 12 (-128)\")")
+                (check-lean-one comp "(246 0 7 6)" "(\".sibOp 246 0 7 6 0 0\")")
+                (check-lean-one comp "(246 2 7 8 26)" "(\".sibOp 246 2 7 8 0 26\")")
+                (check-lean-one comp "(246 15 12 13 -8)" "(\".sibOp 246 15 12 13 0 (-8)\")")
+                (check-lean-one comp "(247 0 7 6)" "(\".sibOp 247 0 7 6 0 0\")")
+                (check-lean-one comp "(247 2 7 8 26)" "(\".sibOp 247 2 7 8 0 26\")")
+                (check-lean-one comp "(247 9 13 11 100000)" "(\".sibOp 247 9 13 11 0 100000\")")
+                (check-lean-one comp "(248 2 0 10 20)" "(\".sibOp 248 10 2 0 0 20\")")
+                (check-lean-one comp "(261 0 7 -8)" "(\".regMem 261 0 7 (-8)\")")
+                (check-lean-one comp "(263 0 1)" "(\".regReg 263 0 1\")"))))
+    (if (not (null e1))
+      e1
+      (let* ((ir-p (sh/path-join dir "ops245_247.aln"))
+             (elf-p (sh/path-join dir "ops245_247.elf"))
+             (gas-p (sh/path-join dir "ops245_247.s"))
+             (ir-src "(0 \"_start\")\n(245 0 7 0)\n(245 15 12 -128)\n(246 2 7 8 26)\n(247 9 13 11 100000)\n(21)\n")
+             (_w (bytes-write-file ir-src ir-p 420))
+             (c-elf (sh/exec-cmd (list comp "--call" "xa-assemble-raw-ir-elf" "--aln-file-arg" ir-p "--out-elf" elf-p) ""))
+             (c-gas (sh/exec-cmd (list comp "--call" "xa-emit-raw-ir-gas-to" "--aln-file-arg" ir-p "--arg" gas-p) ""))
+             (gas-txt (if (fx= (at c-gas 0) 0) (read-file gas-p) ""))
+             (lean-bin (sh/which "lean")))
+        (cond
+          ((not (fx= (at c-elf 0) 0)) (cat "xa-assemble-raw-ir-elf failed: " (at c-elf 2)))
+          ((not (fx= (at c-gas 0) 0)) (cat "xa-emit-raw-ir-gas-to failed: " (at c-gas 2)))
+          ((not (and (has-sub gas-txt "movzx rax, word ptr [rdi]")
+                     (has-sub gas-txt "movzx rdx, word ptr [rdi + r8 + 26]")
+                     (has-sub gas-txt "mov r9d, dword ptr [r13 + r11 + 100000]")))
+           (cat "unexpected GAS output for 245/246/247: " gas-txt))
+          ((or (null lean-bin) (not (sh/file-p "bench/verify/alien_compiler_proofs.lean"))) nil)
+          (t
+           (let* ((ol (sh/path-join dir "alien_compiler_proofs.olean"))
+                  (bo (sh/exec-cmd (list lean-bin "-o" ol "bench/verify/alien_compiler_proofs.lean") ""))
+                  (lf (sh/path-join dir "check_245_247.lean"))
+                  (lsrc (cat "import alien_compiler_proofs\n"
+                             "open AlienCompilerProofs\n"
+                             "theorem ops_245_246_247_valid :\n"
+                             "    verifyRawIRStream [.regMem 245 0 7 0, .regMem 245 15 12 (-128),\n"
+                             "      .sibOp 246 2 7 8 0 26, .sibOp 247 9 13 11 0 100000,\n"
+                             "      .sibOp 248 10 2 0 0 20, .regMem 261 0 7 (-8), .regReg 263 0 1] = true /\\\n"
+                             "    verifyRawIRStream [.regMem 245 16 7 0] = false /\\\n"
+                             "    verifyRawIRStream [.sibOp 246 2 7 4 0 26] = false /\\\n"
+                             "    verifyRawIRStream [.sibOp 247 2 7 4 0 0] = false /\\\n"
+                             "    verifyRawIRStream [.sibOp 248 10 2 4 0 20] = false := by\n"
+                             "  decide\n"))
+                  (_wl (bytes-write-file lsrc lf 420))
+                  (lr (if (fx= (at bo 0) 0)
+                        (sh/exec-env (list (cons "LEAN_PATH" dir)) (list lean-bin lf) "")
+                        bo)))
+             (if (fx= (at lr 0) 0)
+               nil
+               (cat "Lean 4 verification failed for 245/246/247: " (at lr 2) " " (at lr 1))))))))))
+
+;; Resolve compiler binary from `COMPILER` env var or `build/alien-compiler`.
+(def- resolve-comp () -> str !exec
+  (let ((v (sh/getenv "COMPILER")))
+    (if (or (null v) (fx= (len v) 0)) "build/alien-compiler" v)))
+
+;; Execute all three regression sections inside temporary directory `dir`.
+(def- run-in-dir ((dir str)) -> i64 (!exec !fs !fs-ro !io !try)
+  (let* ((comp (resolve-comp))
+         (st-bin (tk/resolve-selftest-compiler))
+         (qemu (sh/which "qemu-aarch64"))
+         (err (or (check-fix1-jit-demand comp dir)
+                  (check-fix2-a64-storex st-bin qemu dir)
+                  (check-fix3-lean-ops comp dir))))
+    (if (not (null err))
+      (fail err)
+      (progn
+        (print (cat "[PASS] jit_export_a64_storex_lean_test (jit-demand=PASS, a64-storex="
+                    (if (not (null qemu)) "PASS" "UNIT")
+                    ", lean-245-247=PASS)"))
+        0))))
+
+;; CLI entrypoint for the JIT export, AArch64 storex scratch, and x86-64 Lean opcode 245/246/247 suite.
+(def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
+  (sh/with-temp-dir "alien-jit-a64-lean" run-in-dir))
