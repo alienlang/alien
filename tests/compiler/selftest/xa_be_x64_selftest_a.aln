@@ -1263,15 +1263,14 @@
 ;; Comprehensive built-in self-test covering runtime ABIs, full/fast RA codegen, SIMD/FP/atomics,
 ;; arenas/catches, privileged ops, SIB addressing, branch fusion, jump tables, and frameless retry.
 ;; Main entry point of x86-64 backend selftest: parses an AIR-L test module and cascades check batches.
-(def xa-be-x64-selftest ()
-  (let*
-    (
-         (_jtbl-mask-check (xa-be-x64-jtbl-mask-selftest))
+(def xa-be-x64-selftest () (!try)
+  (let* ((_jtbl-mask-check (xa-be-x64-jtbl-mask-selftest))
          (_lsr-sw2-check (xa-be-x64-lsr-sw2-selftest))
          (_sw-live-check (xa-be-x64-sw-live-selftest))
          (_bs-scrub-check (xa-be-x64-backedge-scrub-selftest))
          (_stream-fuse-check (xa-be-x64-stream-fusions-selftest))
          (_stream-fuse-edge-check (xa-be-x64-stream-fusions-edge-selftest))
+         (_stream-obj-neg-check (xa-be-x64-stream-obj-neg-selftest))
          (_peep-sext-check (xa-be-x64-peep-sext-selftest))
          (_peep-ctz-check (xa-be-x64-peep-ctz-selftest))
          (_rotate-check (xa-be-x64-rotate-selftest))
@@ -1317,8 +1316,7 @@
          (abi-pfd (xa-be-x64-rt-abi "rt_b_pfold"))
          (abi-hmc (xa-be-x64-rt-abi "rt_b_hmac_sha256"))
          (hijack-fm (put (put (map) "__xa_b_bogus" (list "xfn_evil2" "xclo_evil2" 1))
-                      "__xa_b_car" (list "xfn_evil" "xclo_evil" 1)))
-    )
+                      "__xa_b_car" (list "xfn_evil" "xclo_evil" 1))))
     (xa-be-x64-selftest-c2 (vec _jtbl-mask-check abi-vec abi-cons abi-fxadd abi-vsum abi-auw abi-self abi-unk abi-schk abi-srstr abi-srsym abi-mgsr abi-sreq abi-nump abi-v2i abi-i2v abi-fbox abi-rst abi-rsp abi-rdl abi-rmb abi-par abi-fut abi-frc abi-spw abi-snd abi-rcv abi-rtm abi-mon abi-pmp abi-pmv abi-pfd abi-hmc hijack-fm))))
 
 ;; Continuation #1 of `xa-be-x64-selftest`: unpacks state vec and runs next batch of checks.

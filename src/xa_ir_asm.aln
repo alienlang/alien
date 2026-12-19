@@ -2428,7 +2428,7 @@
 ;; True when `(15 r lbl)` followed by `(11 r tag)` in a `'user`-mode ELF stream (never runtime templates or `.o`
 ;; bundles, whose reloc consumers require zero addend) fuses safely into `lea r, [rip + lbl + tag]`.
 (def xa-stream-lea-tag-p (mode rk ins rest)
-  (if (not (xa-stream-user-mode-p mode))
+  (if (not (or (eq mode 'user) (eq mode 'user1)))
     nil
     (let ((r1 (xa-stream-skip-xdbg rest)))
       (and (pairp r1)
@@ -2884,7 +2884,7 @@
                (cmpmi-env
                  (if (not cmp-c)
                    nil
-                   (let* ((ret-rd (cond ((null rk) 65535) ((eq mode 'user1) 61497) (t 61759)))
+                   (let* ((ret-rd (cond ((null rk) 65535) ((or (eq mode 'user1) (eq mode 'user1-obj)) 61497) (t 61759)))
                           (scan-xs (if (and (not (null elbl)) (not (at pre 3))) (cdr insts) insts))
                           (sc (xa-stream-cmpmi-scan scan-xs lbl-m rk ret-rd 0 65535 nil 0 0 (map) t t))
                           (km (xa-stream-cfg-dead-map scan-xs lbl-m rk ret-rd (at sc 1))))
