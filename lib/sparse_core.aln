@@ -554,12 +554,17 @@
       (t (let ((pi (eye-fill (i32-vec-make (fx+ n 1) 0) (i32-vec-make n 0) 0 n)))
            (res/Ok (make-csrmatrix n n (car pi) (cdr pi) (f64-vec-make n 1.0)))))))
 
-  ;; Emits all rows of the nx x ny 5-point Dirichlet Laplacian (dat pre-filled -1.0; single unified loop).
+  ;; Emits all rows of the nx x ny 5-point Dirichlet Laplacian (flat descending-BCE interior-cell fast path).
   (def- poisson-fill ((p !i32-vec) (ind !i32-vec) (dat !f64-vec) (w i64) (i i64) (j i64) (k i64) (nx i64) (ny i64))
       -> (tuple i32-vec i32-vec f64-vec)
     (cond
       ((fx>= i nx) (vec (i32-vec-set p k w) ind dat))
       ((fx>= j ny) (poisson-fill p ind dat w (fx+ i 1) 0 k nx ny))
+      ((and (fx> i 0) (fx< (fx+ i 1) nx) (fx> j 0) (fx< (fx+ j 1) ny))
+       (poisson-fill (i32-vec-set p k w)
+         (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ind (fx+ w 4) (fx+ k ny))
+           (fx+ w 3) (fx+ k 1)) (fx+ w 2) k) (fx+ w 1) (fx- k 1)) w (fx- k ny))
+         (f64-vec-set dat (fx+ w 2) 4.0) (fx+ w 5) i (fx+ j 1) (fx+ k 1) nx ny))
       (t
        (let* (((p1 !i32-vec) (i32-vec-set p k w))
               (has-n (fx> i 0))
