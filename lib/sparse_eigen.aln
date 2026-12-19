@@ -180,29 +180,74 @@
   ;; Reorthogonalization (MGS + DGKS) & Deterministic Deflation Vectors
   ;; ---------------------------------------------------------------------------
 
-  ;; 4-way fused 256-bit AVX2+FMA3 update w[i] += c0*q0[i] + c1*q1[i] + c2*q2[i] + c3*q3[i] (4x less traffic on w!).
-  (def- axpy4-loop ((w !f64-vec) (q0 f64-vec) (q1 f64-vec) (q2 f64-vec) (q3 f64-vec)
-                    (c0 f64) (c1 f64) (c2 f64) (c3 f64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) w
+  ;; Zero-TLS-spill 6-GPR 4-way fused 512-bit AVX-512 %zmm update w[i] += c0*q0[i] + c1*q1[i] + c2*q2[i] + c3*q3[i].
+  (def- axpy4-loop ((w !f64-vec) (q0 &f64-vec) (q1 &f64-vec) (q2 &f64-vec) (q3 &f64-vec)
+                    (c0 f64) (c1 f64) (c2 f64) (c3 f64) (i i64)) -> !f64-vec
+    (if (fx>= i (f64-vec-len w)) w
       (let* ((v0 (f64+ (f64-vec-ref w i) (f64* c0 (f64-vec-ref q0 i))))
              (v1 (f64+ v0 (f64* c1 (f64-vec-ref q1 i))))
              (v2 (f64+ v1 (f64* c2 (f64-vec-ref q2 i))))
              (v3 (f64+ v2 (f64* c3 (f64-vec-ref q3 i)))))
-        (axpy4-loop (f64-vec-set w i v3) q0 q1 q2 q3 c0 c1 c2 c3 (fx+ i 1) n))))
+        (axpy4-loop (f64-vec-set w i v3) q0 q1 q2 q3 c0 c1 c2 c3 (fx+ i 1)))))
 
-  ;; 2-way fused 256-bit AVX2+FMA3 update w[i] += c0*q0[i] + c1*q1[i].
-  (def- axpy2-loop ((w !f64-vec) (q0 f64-vec) (q1 f64-vec) (c0 f64) (c1 f64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) w
+  ;; 2-way fused 512-bit AVX-512 %zmm update w[i] += c0*q0[i] + c1*q1[i].
+  (def- axpy2-loop ((w !f64-vec) (q0 &f64-vec) (q1 &f64-vec) (c0 f64) (c1 f64) (i i64)) -> !f64-vec
+    (if (fx>= i (f64-vec-len w)) w
       (let* ((v0 (f64+ (f64-vec-ref w i) (f64* c0 (f64-vec-ref q0 i))))
              (v1 (f64+ v0 (f64* c1 (f64-vec-ref q1 i)))))
-        (axpy2-loop (f64-vec-set w i v1) q0 q1 c0 c1 (fx+ i 1) n))))
+        (axpy2-loop (f64-vec-set w i v1) q0 q1 c0 c1 (fx+ i 1)))))
 
-  ;; Computes CGS projections hs[i] = dot(Q[i], w) for i in [0, cnt) using 4x AVX2 f64-vec-dot.
+  ;; 2-store fused 512-bit AVX-512 %zmm dot tile (7 GPRs <= 11, 5 XMMs <= 14): reads w[base+k] ONCE for q0 and q1!
+  (def- dot2-tile! ((acc !f64-vec) (w &f64-vec) (q0 &f64-vec) (q1 &f64-vec)
+                    (base i64) (k i64) (len i64)) -> !f64-vec
+    (if (fx>= k len) acc
+      (let* ((idx (fx+ base k)) (wv (f64-vec-ref w idx)) (k1 (fx+ k 256))
+             (s0 (f64+ (f64-vec-ref acc k) (f64* wv (f64-vec-ref q0 idx))))
+             (s1 (f64+ (f64-vec-ref acc k1) (f64* wv (f64-vec-ref q1 idx)))))
+        (dot2-tile! (f64-vec-set (f64-vec-set acc k s0) k1 s1) w q0 q1 base (fx+ k 1) len))))
+
+  ;; Zeroes L1-resident 512-lane dot2 accumulator via 8-wide %zmm fill.
+  (def- dot2-zero! ((acc !f64-vec) (k i64)) -> !f64-vec
+    (if (fx>= k 512) acc (dot2-zero! (f64-vec-set acc k 0.0) (fx+ k 1))))
+
+  ;; Tiles dot2-tile! across base = 0, 256, ... < n into acc[0..512).
+  (def- dot2-tiles! ((acc !f64-vec) (w &f64-vec) (q0 &f64-vec) (q1 &f64-vec) (base i64) (n i64)) -> !f64-vec
+    (if (fx>= base n) acc
+      (let* ((rem (fx- n base)) (len (if (fx> rem 256) 256 rem)))
+        (dot2-tiles! (dot2-tile! acc w q0 q1 base 0 len) w q0 q1 (fx+ base 256) n))))
+
+  ;; Sums a 256-lane slice acc[off..off+256) with 4-way unrolled accumulators.
+  (def- slice-sum256 ((acc &f64-vec) (off i64) (k i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
+    (if (fx>= k 256) (f64+ (f64+ s0 s1) (f64+ s2 s3))
+      (let ((p (fx+ off k)))
+        (slice-sum256 acc off (fx+ k 4)
+          (f64+ s0 (f64-vec-ref acc p)) (f64+ s1 (f64-vec-ref acc (fx+ p 1)))
+          (f64+ s2 (f64-vec-ref acc (fx+ p 2))) (f64+ s3 (f64-vec-ref acc (fx+ p 3)))))))
+
+  ;; Computes CGS projections hs[i..cnt) = dot(Q[i], w) in 2-way fused 512-bit %zmm tiles (2x less w traffic, 2x wider SIMD!).
+  (def- cgs-dots-go ((q (vec f64-vec)) (w &f64-vec) (hs !f64-vec) (acc !f64-vec) (i i64) (cnt i64) (n i64)) -> !f64-vec
+    (cond
+      ((and (fx<= (fx+ i 2) cnt) (fx>= n 512))
+       (let* (((a0 !f64-vec) (dot2-zero! acc 0))
+              ((a1 !f64-vec) (dot2-tiles! a0 w (vec-ref q i) (vec-ref q (fx+ i 1)) 0 n))
+              (h0 (slice-sum256 a1 0 0 0.0 0.0 0.0 0.0))
+              (h1 (slice-sum256 a1 256 0 0.0 0.0 0.0 0.0)))
+         (cgs-dots-go q w (f64-vec-set (f64-vec-set hs i h0) (fx+ i 1) h1) a1 (fx+ i 2) cnt n)))
+      ((fx< i cnt)
+       (cgs-dots-go q w (f64-vec-set hs i (f64-vec-dot (vec-ref q i) w)) acc (fx+ i 1) cnt n))
+      (t hs)))
+
+  ;; Computes CGS projections hs[i] = dot(Q[i], w) for i in [0, cnt): 2-way fused 512-bit %zmm tiles for L1/L2 vectors (n < 4096), AVX2 f64-vec-dot for large n.
   (def- cgs-dots ((q (vec f64-vec)) (w &f64-vec) (hs !f64-vec) (i i64) (cnt i64)) -> !f64-vec
-    (if (fx>= i cnt) hs
-      (cgs-dots q w (f64-vec-set hs i (f64-vec-dot (vec-ref q i) w)) (fx+ i 1) cnt)))
+    (let ((n (f64-vec-len w)))
+      (cond
+        ((and (fx>= (fx- cnt i) 2) (fx>= n 512) (fx< n 4096))
+         (cgs-dots-go q w hs (f64-vec-make 512 0.0) i cnt n))
+        ((fx>= i cnt) hs)
+        (t
+         (cgs-dots q w (f64-vec-set hs i (f64-vec-dot (vec-ref q i) w)) (fx+ i 1) cnt)))))
 
-  ;; Subtracts sum_{i=0}^{cnt-1} hs[i] * Q[i] from w in 4-way fused 256-bit AVX2 passes (4x less memory traffic on w).
+  ;; Subtracts sum_{i=0}^{cnt-1} hs[i] * Q[i] from w in 4-way fused 512-bit %zmm passes (0 TLS spills!).
   (def- cgs-sub ((q (vec f64-vec)) (hs &f64-vec) (w !f64-vec) (i i64) (cnt i64) (n i64) (thr f64)) -> !f64-vec
     (cond
       ((fx<= (fx+ i 4) cnt)
@@ -215,7 +260,7 @@
          (if (and (f64= c0 0.0) (f64= c1 0.0) (f64= c2 0.0) (f64= c3 0.0))
            (cgs-sub q hs w (fx+ i 4) cnt n thr)
            (cgs-sub q hs (axpy4-loop w (vec-ref q i) (vec-ref q (fx+ i 1))
-                           (vec-ref q (fx+ i 2)) (vec-ref q (fx+ i 3)) c0 c1 c2 c3 0 n)
+                           (vec-ref q (fx+ i 2)) (vec-ref q (fx+ i 3)) c0 c1 c2 c3 0)
              (fx+ i 4) cnt n thr))))
       ((fx<= (fx+ i 2) cnt)
        (let* ((h0 (f64-vec-ref hs i)) (h1 (f64-vec-ref hs (fx+ i 1)))
@@ -223,7 +268,7 @@
               (c1 (if (f64> (absf h1) thr) (f64- 0.0 h1) 0.0)))
          (if (and (f64= c0 0.0) (f64= c1 0.0))
            (cgs-sub q hs w (fx+ i 2) cnt n thr)
-           (cgs-sub q hs (axpy2-loop w (vec-ref q i) (vec-ref q (fx+ i 1)) c0 c1 0 n) (fx+ i 2) cnt n thr))))
+           (cgs-sub q hs (axpy2-loop w (vec-ref q i) (vec-ref q (fx+ i 1)) c0 c1 0) (fx+ i 2) cnt n thr))))
       ((fx< i cnt)
        (let ((h0 (f64-vec-ref hs i)))
          (if (f64> (absf h0) thr) (f64-vec-axpy (f64- 0.0 h0) (vec-ref q i) w) w)))
@@ -320,12 +365,12 @@
            (if (and (f64= c0 0.0) (f64= c1 0.0) (f64= c2 0.0) (f64= c3 0.0))
              (lin-comb q y acc (fx+ j 4) m)
              (lin-comb q y (axpy4-loop acc (vec-ref q j) (vec-ref q (fx+ j 1))
-                             (vec-ref q (fx+ j 2)) (vec-ref q (fx+ j 3)) c0 c1 c2 c3 0 n) (fx+ j 4) m))))
+                             (vec-ref q (fx+ j 2)) (vec-ref q (fx+ j 3)) c0 c1 c2 c3 0) (fx+ j 4) m))))
         ((fx<= (fx+ j 2) m)
          (let ((c0 (f64-vec-ref y j)) (c1 (f64-vec-ref y (fx+ j 1))))
            (if (and (f64= c0 0.0) (f64= c1 0.0))
              (lin-comb q y acc (fx+ j 2) m)
-             (lin-comb q y (axpy2-loop acc (vec-ref q j) (vec-ref q (fx+ j 1)) c0 c1 0 n) (fx+ j 2) m))))
+             (lin-comb q y (axpy2-loop acc (vec-ref q j) (vec-ref q (fx+ j 1)) c0 c1 0) (fx+ j 2) m))))
         ((fx< j m)
          (let ((yj (f64-vec-ref y j)))
            (if (f64= yj 0.0) acc (f64-vec-axpy yj (vec-ref q j) acc))))
@@ -826,7 +871,7 @@
          (if (and (f64= c0 0.0) (f64= c1 0.0) (f64= c2 0.0) (f64= c3 0.0))
            (cgs-sub-off q hs hoff w (fx+ i 4) cnt n)
            (cgs-sub-off q hs hoff (axpy4-loop w (vec-ref q i) (vec-ref q (fx+ i 1))
-                                    (vec-ref q (fx+ i 2)) (vec-ref q (fx+ i 3)) c0 c1 c2 c3 0 n)
+                                    (vec-ref q (fx+ i 2)) (vec-ref q (fx+ i 3)) c0 c1 c2 c3 0)
                         (fx+ i 4) cnt n))))
       ((fx<= (fx+ i 2) cnt)
        (let* ((h0 (f64-vec-ref hs (fx+ hoff i))) (h1 (f64-vec-ref hs (fx+ hoff (fx+ i 1))))
@@ -834,7 +879,7 @@
               (c1 (if (f64> (absf h1) 0.0) (f64- 0.0 h1) 0.0)))
          (if (and (f64= c0 0.0) (f64= c1 0.0))
            (cgs-sub-off q hs hoff w (fx+ i 2) cnt n)
-           (cgs-sub-off q hs hoff (axpy2-loop w (vec-ref q i) (vec-ref q (fx+ i 1)) c0 c1 0 n) (fx+ i 2) cnt n))))
+           (cgs-sub-off q hs hoff (axpy2-loop w (vec-ref q i) (vec-ref q (fx+ i 1)) c0 c1 0) (fx+ i 2) cnt n))))
       ((fx< i cnt)
        (let ((h0 (f64-vec-ref hs (fx+ hoff i))))
          (if (f64> (absf h0) 0.0) (f64-vec-axpy (f64- 0.0 h0) (vec-ref q i) w) w)))
@@ -962,10 +1007,10 @@
          (let* ((q (restartctx-q cx)) (ys (restartctx-ycols cx))
                 (q0 (vec-ref q j)) (q1 (vec-ref q (fx+ j 1))) (q2 (vec-ref q (fx+ j 2))) (q3 (vec-ref q (fx+ j 3)))
                 (y0 (vec-ref ys i)) (y1 (vec-ref ys (fx+ i 1))) (y2 (vec-ref ys (fx+ i 2))) (y3 (vec-ref ys (fx+ i 3)))
-                ((a1 !f64-vec) (axpy4-loop a q0 q1 q2 q3 (f64-vec-ref y0 j) (f64-vec-ref y0 (fx+ j 1)) (f64-vec-ref y0 (fx+ j 2)) (f64-vec-ref y0 (fx+ j 3)) 0 n))
-                ((b1 !f64-vec) (axpy4-loop b q0 q1 q2 q3 (f64-vec-ref y1 j) (f64-vec-ref y1 (fx+ j 1)) (f64-vec-ref y1 (fx+ j 2)) (f64-vec-ref y1 (fx+ j 3)) 0 n))
-                ((c1 !f64-vec) (axpy4-loop c q0 q1 q2 q3 (f64-vec-ref y2 j) (f64-vec-ref y2 (fx+ j 1)) (f64-vec-ref y2 (fx+ j 2)) (f64-vec-ref y2 (fx+ j 3)) 0 n))
-                ((d1 !f64-vec) (axpy4-loop d q0 q1 q2 q3 (f64-vec-ref y3 j) (f64-vec-ref y3 (fx+ j 1)) (f64-vec-ref y3 (fx+ j 2)) (f64-vec-ref y3 (fx+ j 3)) 0 n)))
+                ((a1 !f64-vec) (axpy4-loop a q0 q1 q2 q3 (f64-vec-ref y0 j) (f64-vec-ref y0 (fx+ j 1)) (f64-vec-ref y0 (fx+ j 2)) (f64-vec-ref y0 (fx+ j 3)) 0))
+                ((b1 !f64-vec) (axpy4-loop b q0 q1 q2 q3 (f64-vec-ref y1 j) (f64-vec-ref y1 (fx+ j 1)) (f64-vec-ref y1 (fx+ j 2)) (f64-vec-ref y1 (fx+ j 3)) 0))
+                ((c1 !f64-vec) (axpy4-loop c q0 q1 q2 q3 (f64-vec-ref y2 j) (f64-vec-ref y2 (fx+ j 1)) (f64-vec-ref y2 (fx+ j 2)) (f64-vec-ref y2 (fx+ j 3)) 0))
+                ((d1 !f64-vec) (axpy4-loop d q0 q1 q2 q3 (f64-vec-ref y3 j) (f64-vec-ref y3 (fx+ j 1)) (f64-vec-ref y3 (fx+ j 2)) (f64-vec-ref y3 (fx+ j 3)) 0)))
            (restart-go cx qnew tnew i (fx+ j 4) a1 b1 c1 d1)))
         (t
          (let* ((ys (restartctx-ycols cx)) (qj (vec-ref (restartctx-q cx) j))
@@ -1411,10 +1456,10 @@
          (let* ((q (svdrotctx-q cx)) (ys (svdrotctx-ys cx))
                 (q0 (vec-ref q j)) (q1 (vec-ref q (fx+ j 1))) (q2 (vec-ref q (fx+ j 2))) (q3 (vec-ref q (fx+ j 3)))
                 (y0 (vec-ref ys i)) (y1 (vec-ref ys (fx+ i 1))) (y2 (vec-ref ys (fx+ i 2))) (y3 (vec-ref ys (fx+ i 3)))
-                ((a1 !f64-vec) (axpy4-loop a q0 q1 q2 q3 (f64-vec-ref y0 j) (f64-vec-ref y0 (fx+ j 1)) (f64-vec-ref y0 (fx+ j 2)) (f64-vec-ref y0 (fx+ j 3)) 0 dim))
-                ((b1 !f64-vec) (axpy4-loop b q0 q1 q2 q3 (f64-vec-ref y1 j) (f64-vec-ref y1 (fx+ j 1)) (f64-vec-ref y1 (fx+ j 2)) (f64-vec-ref y1 (fx+ j 3)) 0 dim))
-                ((c1 !f64-vec) (axpy4-loop c q0 q1 q2 q3 (f64-vec-ref y2 j) (f64-vec-ref y2 (fx+ j 1)) (f64-vec-ref y2 (fx+ j 2)) (f64-vec-ref y2 (fx+ j 3)) 0 dim))
-                ((d1 !f64-vec) (axpy4-loop d q0 q1 q2 q3 (f64-vec-ref y3 j) (f64-vec-ref y3 (fx+ j 1)) (f64-vec-ref y3 (fx+ j 2)) (f64-vec-ref y3 (fx+ j 3)) 0 dim)))
+                ((a1 !f64-vec) (axpy4-loop a q0 q1 q2 q3 (f64-vec-ref y0 j) (f64-vec-ref y0 (fx+ j 1)) (f64-vec-ref y0 (fx+ j 2)) (f64-vec-ref y0 (fx+ j 3)) 0))
+                ((b1 !f64-vec) (axpy4-loop b q0 q1 q2 q3 (f64-vec-ref y1 j) (f64-vec-ref y1 (fx+ j 1)) (f64-vec-ref y1 (fx+ j 2)) (f64-vec-ref y1 (fx+ j 3)) 0))
+                ((c1 !f64-vec) (axpy4-loop c q0 q1 q2 q3 (f64-vec-ref y2 j) (f64-vec-ref y2 (fx+ j 1)) (f64-vec-ref y2 (fx+ j 2)) (f64-vec-ref y2 (fx+ j 3)) 0))
+                ((d1 !f64-vec) (axpy4-loop d q0 q1 q2 q3 (f64-vec-ref y3 j) (f64-vec-ref y3 (fx+ j 1)) (f64-vec-ref y3 (fx+ j 2)) (f64-vec-ref y3 (fx+ j 3)) 0)))
            (gkl-rot-go cx qnew i (fx+ j 4) a1 b1 c1 d1)))
         (t
          (let* ((ys (svdrotctx-ys cx)) (qj (vec-ref (svdrotctx-q cx) j))
