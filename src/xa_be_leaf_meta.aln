@@ -5,9 +5,15 @@
 ;;; exactly this fixed little-endian schema, byte-identical in all three formats:
 ;;;
 ;;;   16-byte header: magic `ALNLEAF1`, u32 version 1, u32 record count n;
-;;;   n 40-byte records sorted by c_off, ten u32 fields each: name_off (into the string table), tier (0 declined,
-;;;   1, 2), text_sec_idx (1 on all three writers), reserved 0, c_off, c_len, fast_off, fast_len, slow_off, slow_len;
+;;;   n 40-byte records, ten u32 fields each: name_off (into the string table), tier (0 declined, 1, 2),
+;;;   text_sec_idx, reserved 0, c_off, c_len, fast_off, fast_len, slow_off, slow_len;
 ;;;   a string table of NUL-terminated C symbol names (no Mach-O leading underscore).
+;;;
+;;; Single-`.text` ELF64, COFF, and Mach-O objects carry `text_sec_idx = 1` with `.text`-relative offsets sorted by
+;;; `c_off`. Split ELF64 `--function-sections` objects are rewritten by `xa-obj-elf-gc-rewrite-leaf-gate`
+;;; (`src/xa_obj_elf.aln`) after verifying every input record has `text_sec_idx = 1`, `reserved = 0`, and slice-contained
+;;; ranges: each output record stores its real `.text.<sym>` ELF section header index in `text_sec_idx` and section-
+;;; relative offsets (matching `.symtab` `st_shndx`/`st_value`), preserving virtual `.text.*` order (`(text_sec_idx, c_off)`).
 ;;;
 ;;; Tier 0 records carry zero fast and slow fields; tiers 1 and 2 have all three lengths > 0. Each length ends at the
 ;;; position right after the body's last non-alignment instruction: the text bytes are decoded from the bound start

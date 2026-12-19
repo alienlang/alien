@@ -802,3 +802,35 @@
                        (bs1 (xa-be-leaf-jchain-apply bs 0 nb repl drop nil))
                        (bs2 (if (fx= (map-len sm) 0) bs1 (xa-air-opt-apply-subst-blks bs1 0 (vec-len bs1) sm nil))))
                   (xa-air-opt-rebuild-fn fn bs2))))))))))
+
+;; Shift the 4 pre-pad `.text` offsets (`c_off`, `fast_off`, `slow_off`, `slow_end`) of every record in `leaf-unw`
+;; payload `s` using `(troots . cum-pad)` after ELF64 `--function-sections` NOP prefix padding. Fails closed on malformed input.
+(def xa-be-leaf-md-shift-unw (s troots cum-pad)
+  (if (or (not (stringp s)) (fx< (string-length s) 8) (not (fx= (xa-be-leaf-md-rd s 0 4) 1)))
+    (error "xa-be-leaf-md-shift-unw: malformed leaf-unw payload header")
+    (let ((parts (xa-be-leaf-md-shift-recs s 8 (xa-be-leaf-md-rd s 4 4) troots cum-pad (list (substring s 0 8)))))
+      (if (null parts)
+        (error "xa-be-leaf-md-shift-unw: malformed leaf-unw record table")
+        (bytes-concat (reverse parts))))))
+
+(def- xa-be-leaf-md-shift-recs (s p k troots cum-pad acc)
+  (let ((sz (string-length s)))
+    (cond
+      ((fx<= k 0) (if (fx< p sz) (cons (substring s p sz) acc) acc))
+      ((fx> (fx+ p 30) sz) nil)
+      (t
+       (let* ((ncs (char-code-at s (fx+ p 24))) (nsv (char-code-at s (fx+ p 25)))
+              (npro (char-code-at s (fx+ p 26))) (nepi (char-code-at s (fx+ p 27)))
+              (nl (xa-be-leaf-md-rd s (fx+ p 28) 2))
+              (q4 (fx+ (fx+ (fx+ (fx+ (fx+ p 30) nl) ncs) (fx* 4 nsv)) (fx* 2 npro))))
+         (if (fx> q4 sz) nil
+           (let ((er (xa-be-leaf-md-dec-epis s q4 nepi sz nil)))
+             (if (eq er 'bad) nil
+               (let* ((co (xa-be-leaf-md-rd s p 4)) (fo (xa-be-leaf-md-rd s (fx+ p 4) 4))
+                      (so (xa-be-leaf-md-rd s (fx+ p 8) 4)) (se (xa-be-leaf-md-rd s (fx+ p 12) 4))
+                      (co1 (xa-obj-elf-gc-shift-off troots cum-pad co))
+                      (fo1 (xa-obj-elf-gc-shift-off troots cum-pad fo))
+                      (ds (i64-vec-ref cum-pad (xa-obj-elf-gc-idx troots so)))
+                      (hdr (bytes-concat (list (bytes-u32 co1) (bytes-u32 fo1) (bytes-u32 (fx+ so ds)) (bytes-u32 (fx+ se ds))))))
+                 (xa-be-leaf-md-shift-recs s (cdr er) (fx- k 1) troots cum-pad
+                   (cons (substring s (fx+ p 16) (cdr er)) (cons hdr acc))))))))))))
