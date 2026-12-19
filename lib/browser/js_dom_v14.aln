@@ -15,7 +15,6 @@
   (import result :as res)
   (import common_util :as _cu)
   (import browser.limits :as lim)
-  (import browser.limits :as lim)
   (import browser.js_builtins :as bi)
   (import browser.js_dom_v11 :as d11)
   (import browser.verify_sec :as vs)

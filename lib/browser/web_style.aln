@@ -14,15 +14,16 @@
           imin imax pos0 clampi vi sg sg0 sg1 svar sp sp4 sflag set-vars slot-of line-h inherit root-style
           gs gs-or hs ps ds gi hi pi iv-ref iv-set!
           ws? trim-l trim-r trim count-ws-toks words-go word-end nbsp-fix class-list has-sub? len-px len-px-vp-vh
-          skip-tag? known-tag? block-tag? inline-tag? ignored-tag? tag-in? tab-i display-code default-display heading-level
+          skip-tag? known-tag? block-tag? inline-tag? ignored-tag? tag-in? tg-in3? img-svg-cvs? media-tag? widget-tag? tab-i display-code default-display heading-level
           text-of-cap text-of text-len-cap join-css find-child rev-append-ln has-elem-child? isqrt cp-next
           utf8-len tabs-out sum-i take-i drop-i drop-s
           ua-style apply-html-attrs apply-decls style-index style-index-m
           StyleMemo empty-stylememo stylememo-zc stylememo-off stylememo-merge stylememo-with-zc
-          sel-anc-mask elem-bloom bucketize-rules resolve-elem-style resolve-elem-style-m resolve-elem-style-mvc v13-match-elem?
+          sel-anc-mask elem-bloom bucketize-rules bucketize-rules-doc resolve-elem-style resolve-elem-style-m resolve-elem-style-mvc v13-match-elem?
           select-scan select-opt-at select-options select-default-val select-label-for select-next-val)
 
   (import html5 :as h5)
+  (import html5_tags :as h5t)
   (import common_util :as _cu)
   (import browser.web_v16_sel :as w16)
   (import browser.limits :as lim)
@@ -76,9 +77,10 @@
     (has-univ bool)
     (has-tag bool)
     (has-id bool)
-    (has-cls bool))
+    (has-cls bool)
+    (cm (map i64 (pair (list css/CssRule) i64))))
   ;; Empty selector bucket index.
-  (def empty-rulebuckets () -> RuleBuckets (make-rulebuckets nil (map) (map) (map) nil nil nil nil))
+  (def empty-rulebuckets () -> RuleBuckets (make-rulebuckets nil (map) (map) (map) nil nil nil nil (map)))
   ;; Sentinel for `margin: auto`.
   (def AUTO () -> i64 -9999)
   ;; Theme colors (0xRRGGBBAA) for light / dark default page styling.
@@ -268,23 +270,32 @@
 
   (def tag-in? ((tab str) (tg str)) -> bool
     (and (fx> (len tg) 0) (fx<= (len tg) 12) (fx< (bytes-find-byte tg 0 124) 0) (fx>= (string-find tab (cat "|" tg "|") 0) 0)))
-  ;; Elements never rendered in visual flow (metadata, scripts, embedded documents and vector graphics).
-  (def skip-tag? ((tg str)) -> bool
-    (tag-in? "|style|script|source|meta|map|math|title|template|track|head|noscript|iframe|link|object|embed|video|audio|dialog|base|param|" tg))
+  ;; O(1) zero-alloc lowercase HTML tag membership test over 3x58-bit html5_tags ID masks.
+  (def tg-in3? ((tg str) (m0 i64) (m1 i64) (m2 i64)) -> bool
+    (let ((n (len tg)))
+      (if (or (fx= n 0) (_cu/has-upper? tg 0 n)) nil
+        (let ((id (h5t/html-tag-id-i64 tg 0 n)))
+          (cond ((fx<= id 0) nil)
+                ((fx< id 58) (not (fx= (fxand m0 (fxshl 1 id)) 0)))
+                ((fx< id 116) (not (fx= (fxand m1 (fxshl 1 (fx- id 58))) 0)))
+                ((fx< id 174) (not (fx= (fxand m2 (fxshl 1 (fx- id 116))) 0)))
+                (t nil))))))
+  ;; Elements never rendered in visual flow.
+  (def skip-tag? ((tg str)) -> bool (tg-in3? tg 72059827420924416 36591817311158288 35733762))
   ;; Block-level HTML elements.
-  (def block-tag? ((tg str)) -> bool
-    (tag-in? "|div|details|dl|dt|dd|p|pre|h1|h2|h3|h4|h5|h6|header|hgroup|section|summary|search|article|aside|address|footer|figure|figcaption|form|fieldset|main|menu|ul|ol|blockquote|nav|center|legend|" tg))
+  (def block-tag? ((tg str)) -> bool (tg-in3? tg 215289747592184208 3378286019354625 524296))
   ;; Inline (phrasing) HTML elements.
-  (def inline-tag? ((tg str)) -> bool
-    (tag-in? "|a|abbr|span|strong|small|sup|sub|samp|s|strike|b|big|bdi|bdo|i|ins|code|cite|em|tt|time|del|dfn|data|kbd|q|mark|u|font|label|var|output|nobr|" tg))
+  (def inline-tag? ((tg str)) -> bool (tg-in3? tg 36305996178438 234611609359095048 1450005))
   ;; True for the HTML elements this engine knows how to lay out.
   (def known-tag? ((tg str)) -> bool
-    (or (block-tag? tg) (inline-tag? tg) (skip-tag? tg)
-        (tag-in? "|td|tr|th|table|thead|tbody|tfoot|textarea|li|img|canvas|input|br|body|button|hr|html|select|svg|option|caption|col|colgroup|progress|meter|wbr|picture|#anon|" tg)))
+    (or (block-tag? tg) (inline-tag? tg) (skip-tag? tg) (equal tg "#anon") (tg-in3? tg 418906112 4504845184680134 21012192)))
   ;; True for tags counted as ignored: unknown elements and embedded content the engine does not render.
   (def ignored-tag? ((tg str)) -> bool
-    (or (fx= (len tg) 0) (not (known-tag? tg))
-        (tag-in? "|svg|video|audio|iframe|object|embed|noscript|template|" tg)))
+    (or (fx= (len tg) 0) (not (known-tag? tg)) (tg-in3? tg 2199023256064 1610612752 18874624)))
+  ;; Common replaced/widget tag predicates (shared with web_engine_core and web_grid_table).
+  (def img-svg-cvs? ((tg str)) -> bool (or (equal tg "img") (equal tg "svg") (equal tg "canvas")))
+  (def media-tag? ((tg str)) -> bool (tg-in3? tg 4194304 4504699155775552 16777216))
+  (def widget-tag? ((tg str)) -> bool (tg-in3? tg 6291456 4504699155775680 16777728))
   ;; Lookup `p` in `"|k1=v1|k2=v2|"` table (`""` if absent; rejects `|`/`=` injection), and 1- or 2-digit non-negative integer code variant (`d` if absent).
   (def- tab-val ((tab str) (p str)) -> str
     (if (or (fx= (len p) 0) (fx>= (bytes-find-byte p 0 124) 0) (fx>= (bytes-find-byte p 0 61) 0)) ""
@@ -336,7 +347,7 @@
   (def default-display ((tg str)) -> i64
     (let ((k (tab-i "|li=6|table=7|body=0|html=0|hr=0|#anon=0|" tg -1)))
       (cond ((fx= (len tg) 0) 1) ((fx>= k 0) k)
-            ((tag-in? "|button|input|img|svg|canvas|select|textarea|progress|meter|" tg) 5)
+            ((widget-tag? tg) 5)
             ((block-tag? tg) 0) ((skip-tag? tg) 2) (t 1))))
   ;; Heading level 1..6 of a tag, or 0.
   (def heading-level ((tg str)) -> i64
@@ -744,12 +755,12 @@
         ((fx= bk 4) (if (or (equal v "none") (equal v "hidden")) (sp st "bw" 0) st))
         ((fx= bk 6) (sp st "rad" (if (has-sub? v "%") 999 (clampi (len-px (first-word v) fsp 0) 0 999))))
         ((fx<= bk 9)
-         (if (or (equal v "initial") (equal v "unset") (and (not (fx= bk 8)) (equal v "none")) (and (not (fx= bk 9)) (equal v "transparent")))
-           (let ((s0 (if (fx= bk 8) st (del-var st " __v15_grad")))) (if (fx= bk 9) s0 (sp s0 "bg" 0)))
-           (if (or (fx= bk 9) (and (fx= bk 7) (or (fx>= (string-find v "gradient(" 0) 0) (fx>= (string-find v "url(" 0) 0))))
-             (let ((r (w15/v15-eval-bg-decl v (fx= bk 7)))) (if (null r) st (apply-bg-res st bk (car r) (cdr r))))
-             (if (and (fx= bk 8) (fx>= (string-find v "gradient(" 0) 0)) st
-               (let ((c (if (fx= bk 7) (css/css-bg-layer-color v) (find-color v)))) (if (or (fx>= c 0) (fx= c -2)) (let ((s1 (sp st "bg" c))) (if (fx= bk 7) (del-var s1 " __v15_grad") s1)) st))))))
+         (cond ((or (equal v "initial") (equal v "unset") (and (not (fx= bk 8)) (equal v "none")) (and (not (fx= bk 9)) (equal v "transparent")))
+                (let ((s0 (if (fx= bk 8) st (del-var st " __v15_grad")))) (if (fx= bk 9) s0 (sp s0 "bg" 0))))
+               ((or (fx= bk 9) (and (fx= bk 7) (or (fx>= (string-find v "gradient(" 0) 0) (fx>= (string-find v "url(" 0) 0))))
+                (let ((r (w15/v15-eval-bg-decl v (fx= bk 7)))) (if (null r) st (apply-bg-res st bk (car r) (cdr r)))))
+               ((and (fx= bk 8) (fx>= (string-find v "gradient(" 0) 0)) st)
+               (t (let ((c (if (fx= bk 7) (css/css-bg-layer-color v) (find-color v)))) (if (or (fx>= c 0) (fx= c -2)) (let ((s1 (sp st "bg" c))) (if (fx= bk 7) (del-var s1 " __v15_grad") s1)) st)))))
         (t (cond ((tag-in? "|none|initial|unset|" v) (sp-bit-sh st 64 0 "")) (t (apply-sh-canon st (w15/v15-canon-shadows v fs (sty-rfs st) 1280 720))))))))
 
   ;; Apply `margin*` (`k="m"`) or `padding*` (`k="p"`) physical/logical box-side declarations via suffix `suf`.
@@ -800,7 +811,7 @@
                (let* ((none? (equal v "none")) (pr (if none? (cons nil (w14/v14-identity-transform)) (w14/v14-parse-transform-ctx v (imax 1 vw) (imax 1 vh) (imax 1 fs) -1 -1))) (ok? (car pr)) (tr (cdr pr)))
                  (if (and (not none?) (not ok?)) st
                    (let* ((stx (if ok? (put-var st " __v16_xf" v) (del-var st " __v16_xf")))
-                          (tset (if (not ok?) 0 (if (fx>= (bytes-find-byte v 0 37) 0) 2 1))))
+                          (tset (cond ((not ok?) 0) ((fx>= (bytes-find-byte v 0 37) 0) 2) (t 1))))
                      (if (or ok? (sty-has-box stx))
                        (let ((m (pi (pi (pi (pi (pi (pi (pi (sty-s stx) "tr_set" tset) "tr_x" (w14/transform2d-tx tr)) "tr_y" (w14/transform2d-ty tr))
                                                     "tr_xp" (w14/transform2d-tx-pct tr)) "tr_yp" (w14/transform2d-ty-pct tr))
@@ -906,15 +917,15 @@
   (def- res-dvar-m ((dv str) (vs (map str str)) (cap i64) (sm StyleMemo)) -> (pair str StyleMemo)
     (let* ((ccap (if (fx< cap 16384) cap 16384)) (dc (stylememo-dc sm)) (sc (car dc)) (sk (car sc))
            (same? (and (eq (car sk) vs) (fx= (cdr sk) ccap))) (m0 (if same? (cdr sc) (map))) (svm (cdr dc)))
-      (if (and same? (hs m0 dv)) (cons (gs m0 dv) sm)
-        (if (and (hs-dc svm dv) (let ((e (gs-dc svm dv))) (and (fx= (dcent-cap e) ccap) (not (null (dcent-deps e))) (dc-deps-ok? (dcent-deps e) vs))))
-          (cons (dcent-rv (gs-dc svm dv)) sm)
-          (let ((rv (res-dvar dv vs cap)))
-            (if (fx< (len rv) 64) (cons rv sm)
-              (let* ((refs (w14/v14-var-refs dv)) (deps (if (null refs) nil (dc-build-deps refs vs nil)))
-                     (svm1 (if (null deps) svm (ps-dc (if (fx>= (len svm) 128) (map) svm) dv (make-dcent ccap deps rv))))
-                     (m1 (if (fx< (len m0) 64) (ps m0 dv rv) m0)))
-                (cons rv (make-stylememo (stylememo-zc sm) (stylememo-vt sm) (cons (cons (cons vs ccap) m1) svm1) (stylememo-bg sm) (stylememo-sh sm))))))))))
+      (cond ((and same? (hs m0 dv)) (cons (gs m0 dv) sm))
+            ((and (hs-dc svm dv) (let ((e (gs-dc svm dv))) (and (fx= (dcent-cap e) ccap) (not (null (dcent-deps e))) (dc-deps-ok? (dcent-deps e) vs))))
+             (cons (dcent-rv (gs-dc svm dv)) sm))
+            (t (let ((rv (res-dvar dv vs cap)))
+                 (if (fx< (len rv) 64) (cons rv sm)
+                   (let* ((refs (w14/v14-var-refs dv)) (deps (if (null refs) nil (dc-build-deps refs vs nil)))
+                          (svm1 (if (null deps) svm (ps-dc (if (fx>= (len svm) 128) (map) svm) dv (make-dcent ccap deps rv))))
+                          (m1 (if (fx< (len m0) 64) (ps m0 dv rv) m0)))
+                     (cons rv (make-stylememo (stylememo-zc sm) (stylememo-vt sm) (cons (cons (cons vs ccap) m1) svm1) (stylememo-bg sm) (stylememo-sh sm))))))))))
   ;; Parse unsigned decimal integer in `s[i..n)`.
   (def- dec-u64 ((s str) (i i64) (n i64) (acc i64)) -> i64 (if (fx>= i n) acc (dec-u64 s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
   ;; Apply encoded cached `bg` (`bk=7`: `"col|grad"` or `""`; `bk=9`: `" "` clear, `grad`, or `""`) result to `st`.
@@ -964,7 +975,7 @@
                     (bgk (if (fx> (len rv) 512) (cond ((equal p "background") 7) ((equal p "background-image") 9) (t 0)) 0))
                     (bp (cond ((equal p "box-shadow") (eval-box-shadow st par rv vw vh sm0))
                               ((equal p "font") (cons (apply-font-sh st par rv hv? vw vh) sm0))
-                              ((fx> bgk 0) (let ((vr (trim rv))) (if (fx<= (len vr) 512) (cons (apply-decl st p vr vw vh) sm0) (if (and (fx<= (len vr) 16384) (or hv? (fx> (fxand fl 16) 0))) (eval-big-bg st bgk vr sm0) (cons st sm0)))))
+                              ((fx> bgk 0) (let ((vr (trim rv))) (cond ((fx<= (len vr) 512) (cons (apply-decl st p vr vw vh) sm0)) ((and (fx<= (len vr) 16384) (or hv? (fx> (fxand fl 16) 0))) (eval-big-bg st bgk vr sm0)) (t (cons st sm0)))))
                               (t (cons (if (and (not (null par)) (if hv? (and (fx<= (len rv) 32) (equal (css/css-fast-lo (trim rv)) "inherit")) (fx= (fxand (fxshr fl 2) 3) 2))) (apply-inh st par p) (apply-decl st p rv vw vh)) sm0))))
                     (st1 (car bp)) (st2 (if (and (fx> (fxand fl 1) 0) (not (eq st1 st))) (mark-imp-dim st1 p t) st1)))
                (apply-decls-p2 st2 par vs0 (cdr ds) vw vh cap (cdr bp) zraw zvr)))))))
@@ -1123,33 +1134,24 @@
              (t (cons 0 (cons "" ""))))))
         (t (cons 0 (cons "" ""))))))
 
-  ;; Classify a compiled rule into a fast-path RuleEntry (supports 1-part, 2-part A B, and 3-part .c1 .c2 B).
-  (def- re-cplx ((sel str) (cr css/CssRule)) -> RuleEntry
-    (let ((ai (sel-anc-info sel))) (make-ruleentry (car ai) 0 "" "" (cdr ai) cr)))
-  ;; For fast-kind=0 (complex), fast-anc2 holds the rightmost required ancestor class for exact O(1) rejection.
+  ;; Classify a compiled rule into a fast-path RuleEntry (supports 1-part and 2-part A B; 3+ parts use pre-match).
+  (def- re-cplx ((cr css/CssRule)) -> RuleEntry (make-ruleentry 0 0 "" "" "" cr))
   (def- classify-rule ((cr css/CssRule)) -> RuleEntry
     (let* ((sel (trim (css/cssrule-selector cr))) (n (len sel)))
       (cond
-        ((fx= n 0) (make-ruleentry 0 0 "" "" "" cr))
-        ((has-non-desc-complex? sel 0 n) (re-cplx sel cr))
+        ((or (fx= n 0) (has-non-desc-complex? sel 0 n)) (re-cplx cr))
         (t
          (let ((parts (words-go sel 0 n nil)))
            (cond
-             ((null parts) (make-ruleentry 0 0 "" "" "" cr))
+             ((null parts) (re-cplx cr))
              ((null (cdr parts)) (let ((c (classify-compound (car parts)))) (make-ruleentry 0 (car c) (car (cdr c)) (cdr (cdr c)) "" cr)))
              ((null (cdr (cdr parts)))
               (let* ((a (classify-compound (car parts))) (b (classify-compound (car (cdr parts))))
                      (ak (car a)) (bk (car b)) (bt? (or (fx= bk 5) (fx= bk 6))) (bok? (or bt? (and (fx>= bk 1) (fx<= bk 4)))))
                 (if (and bok? (or (fx= ak 4) (fx= ak 2)))
                   (make-ruleentry (sel-anc-mask sel) (fx+ (if (fx= ak 4) 7 9) (if bt? 1 0)) (if bt? (car (cdr b)) "") (if (fx= ak 4) (cdr (cdr a)) (car (cdr a))) "" cr)
-                  (re-cplx sel cr))))
-             ((null (cdr (cdr (cdr parts))))
-              (let* ((a1 (classify-compound (car parts))) (a2 (classify-compound (car (cdr parts)))) (b (classify-compound (car (cdr (cdr parts)))))
-                     (bk (car b)) (bt? (or (fx= bk 5) (fx= bk 6))) (bok? (or bt? (and (fx>= bk 1) (fx<= bk 4)))))
-                (if (and (fx= (car a1) 4) (fx= (car a2) 4) bok?)
-                  (make-ruleentry (sel-anc-mask sel) (if bt? 12 11) (if bt? (car (cdr b)) "") (cdr (cdr a1)) (cdr (cdr a2)) cr)
-                  (re-cplx sel cr))))
-             (t (re-cplx sel cr))))))))
+                  (re-cplx cr))))
+             (t (re-cplx cr))))))))
 
   ;; Out-of-line lookup and insertion helpers on rule-bucket maps `(map str (list RuleEntry))`.
   (def- rb-get ((bm (map str (list RuleEntry))) (k str)) -> (list RuleEntry) (get-or bm k nil))
@@ -1159,25 +1161,32 @@
   (def- put-ci-bkt ((bm (map str (list RuleEntry))) (k str) (ent RuleEntry)) -> (map str (list RuleEntry))
     (let ((b1 (rb-add bm k ent)))
       (if (_cu/has-upper? k 0 (len k)) (rb-add b1 (cat (bytes-byte 0) (css/css-fast-lo k)) ent) b1)))
-  ;; Build split selector buckets from compiled rules (uncompilable rules skipped).
-  (def- bucketize-go ((crs (list css/CssRule)) (univ (list RuleEntry))
-                      (btag (map str (list RuleEntry))) (bid (map str (list RuleEntry)))
-                      (bcls (map str (list RuleEntry)))) -> RuleBuckets
+  ;; Build split selector buckets from compiled rules (complex rules pre-matched once when hdoc != nil).
+  (def- bucketize-go ((crs (list css/CssRule)) (hdoc (? h5/HtmlDoc)) (lims lim/BrowserLimits) (quirks bool)
+                      (univ (list RuleEntry)) (btag (map str (list RuleEntry))) (bid (map str (list RuleEntry)))
+                      (bcls (map str (list RuleEntry))) (cpx (list css/CssRule))) -> RuleBuckets
     (if (null crs)
-      (make-rulebuckets univ btag bid bcls (not (null univ)) (fx> (len btag) 0) (fx> (len bid) 0) (fx> (len bcls) 0))
+      (make-rulebuckets univ btag bid bcls (not (null univ)) (fx> (len btag) 0) (fx> (len bid) 0) (fx> (len bcls) 0)
+                        (if (or (null cpx) (null hdoc)) (map) (w16/css-prematch-html-rules cpx hdoc lims)))
       (let* ((cr (car crs)) (sel (css/cssrule-selector cr)))
-        (if (not (w16/v16-selector-valid? sel)) (bucketize-go (cdr crs) univ btag bid bcls)
-          (let* ((ent (classify-rule cr)) (k (css/css-rule-bucket-key sel)) (kn (len k)))
-            (cond
-              ((and (fx> kn 2) (fx= (byte k 0) 116) (fx= (byte k 1) 58))
-               (bucketize-go (cdr crs) univ (rb-add btag (sub k 2 kn) ent) bid bcls))
-              ((and (fx> kn 1) (fx= (byte k 0) 35)) (bucketize-go (cdr crs) univ btag (put-ci-bkt bid (sub k 1 kn) ent) bcls))
-              ((and (fx> kn 1) (fx= (byte k 0) 46)) (bucketize-go (cdr crs) univ btag bid (put-ci-bkt bcls (sub k 1 kn) ent)))
-              (t (bucketize-go (cdr crs) (cons ent univ) btag bid bcls))))))))
+        (if (not (w16/v16-selector-valid? sel)) (bucketize-go (cdr crs) hdoc lims quirks univ btag bid bcls cpx)
+          (let* ((ent (classify-rule cr)) (fk0 (ruleentry-fast-kind ent))
+                 (is-cpx (and (not (null hdoc)) (or (fx= fk0 0) (and quirks (or (fx= fk0 7) (fx= fk0 8)))))))
+            (if is-cpx (bucketize-go (cdr crs) hdoc lims quirks univ btag bid bcls (cons cr cpx))
+              (let* ((k (css/css-rule-bucket-key sel)) (kn (len k)))
+                (cond
+                  ((and (fx> kn 2) (fx= (byte k 0) 116) (fx= (byte k 1) 58))
+                   (bucketize-go (cdr crs) hdoc lims quirks univ (rb-add btag (sub k 2 kn) ent) bid bcls cpx))
+                  ((and (fx> kn 1) (fx= (byte k 0) 35)) (bucketize-go (cdr crs) hdoc lims quirks univ btag (put-ci-bkt bid (sub k 1 kn) ent) bcls cpx))
+                  ((and (fx> kn 1) (fx= (byte k 0) 46)) (bucketize-go (cdr crs) hdoc lims quirks univ btag bid (put-ci-bkt bcls (sub k 1 kn) ent) cpx))
+                  (t (bucketize-go (cdr crs) hdoc lims quirks (cons ent univ) btag bid bcls cpx))))))))))
 
   ;; Selector bucket index of compiled rules paired with fast-match tags and 56-bit ancestor bloom masks.
   (def bucketize-rules ((crs (list css/CssRule))) -> RuleBuckets
-    (bucketize-go crs nil (map) (map) (map)))
+    (bucketize-go crs nil (lim/browser-default-limits) nil nil (map) (map) (map) nil))
+  ;; Selector bucket index with per-document budgeted pre-matching of complex rules (shared tix + stack-memo cache).
+  (def bucketize-rules-doc ((crs (list css/CssRule)) (hdoc (? h5/HtmlDoc)) (lims lim/BrowserLimits)) -> RuleBuckets
+    (bucketize-go crs hdoc lims (if (null hdoc) nil (fx= (h5/htmldoc-quirks hdoc) 1)) nil (map) (map) (map) nil))
 
   ;; Match a bucket's RuleEntry list against (tg, anc, anc-cls, anc-tag, hdoc, nid, quirks), respecting max-work.
   (def- match-bucket ((xs (list RuleEntry)) (tg str) (anc i64) (acls (map str i64)) (atag (map str i64))
@@ -1187,7 +1196,7 @@
       (cons acc work)
       (let* ((e (car xs))
              (fk0 (ruleentry-fast-kind e))
-             (fk (if (and quirks (or (fx= fk0 7) (fx= fk0 8) (fx= fk0 11) (fx= fk0 12))) 0 fk0))
+             (fk (if (and quirks (or (fx= fk0 7) (fx= fk0 8))) 0 fk0))
              (cr (ruleentry-cr e))
              (req (ruleentry-anc-mask e))
              (hit
@@ -1198,18 +1207,13 @@
                  ((fx= fk 8) (and (fx= (fxand anc req) req) (equal tg (ruleentry-fast-tag e)) (fx> (gi acls (ruleentry-fast-sub e) 0) 0)))
                  ((fx= fk 9) (and (fx= (fxand anc req) req) (fx> (gi atag (ruleentry-fast-sub e) 0) 0)))
                  ((fx= fk 10) (and (fx= (fxand anc req) req) (equal tg (ruleentry-fast-tag e)) (fx> (gi atag (ruleentry-fast-sub e) 0) 0)))
-                 ((or (fx= fk 11) (fx= fk 12))
-                  (if (or (not (fx= (fxand anc req) req)) (and (fx= fk 12) (not (equal tg (ruleentry-fast-tag e)))))
-                    nil
-                    (let ((d1 (gi acls (ruleentry-fast-sub e) 0)) (d2 (gi acls (ruleentry-fast-anc2 e) 0)))
-                      (cond ((or (fx= d1 0) (fx= d2 0)) nil)
-                            ((fx< d1 d2) t)
-                            (t (and (not (null hdoc)) (w16/h5-matches-selector? hdoc nid (css/cssrule-selector cr))))))))
                  (t
                   (let ((rc (ruleentry-fast-anc2 e)))
                     (if (or (null hdoc) (not (fx= (fxand anc req) req)) (and (not quirks) (fx> (len rc) 0) (fx= (gi acls rc 0) 0)))
                       nil
-                      (w16/h5-matches-selector? hdoc nid (css/cssrule-selector cr))))))))
+                      (let ((cs (w16/v16-compile-selector (css/cssrule-selector cr))))
+                        (and (not (null cs))
+                             (w16/mres-ok (w16/h5-matches-compiled-ctx? hdoc (i64-vec-make 0 0) nid cs 256 (w16/empty-sibcache)))))))))))
         (match-bucket (cdr xs) tg anc acls atag hdoc nid quirks (fx+ work 1) max-work
                       (if hit (cons cr acc) acc)))))
 
@@ -1252,7 +1256,10 @@
            (r1 (if (null tb) r0 (match-bucket tb tg anc acls atag hdoc nid quirks (cdr r0) mw (car r0))))
            (r2 (if (and (rulebuckets-has-id bk) (fx> (len idv) 0)) (match-q-bkt (rulebuckets-by-id bk) (if quirks (css/css-fast-lo idv) idv) tg anc acls atag hdoc nid quirks r1 mw) r1))
            (r3 (if (and (rulebuckets-has-cls bk) (not (null cls))) (match-cls-buckets (rulebuckets-by-cls bk) cls nil tg anc acls atag hdoc nid quirks (cdr r2) mw (car r2)) r2))
-           (ms (if (fx>= (cdr r3) mw) nil (car r3))))
+           (cm (rulebuckets-cm bk))
+           (ce (if (fx> (len cm) 0) (get-or cm nid (cons nil 0)) (cons nil 0)))
+           (cms (car ce))
+           (ms (cond ((fx>= (fx+ (cdr r3) (cdr ce)) mw) nil) ((null cms) (car r3)) ((null (car r3)) cms) (t (append cms (car r3))))))
       (if (or (null ms) (null (cdr ms))) ms (css/css-sort-rules (reverse ms) (len ms)))))
 
   ;; Add element classes to ancestor class depth map at depth d.
