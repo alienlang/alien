@@ -464,6 +464,7 @@ static inline int32_t ae_load_qwen3_lm_weights(
         if (c.qk_norm) {
             lw.q_norm = ae_alloc_bf16(eng, c.head_dim);
             lw.k_norm = ae_alloc_bf16(eng, c.head_dim);
+            if (!lw.q_norm || !lw.k_norm) return AE_ERR_OOM;
         }
         if (!lw.attn_norm || !lw.w_qkv || !lw.w_o || !lw.mlp_norm || !lw.w_gate_up || !lw.w_down)
             return AE_ERR_OOM;
@@ -538,6 +539,9 @@ static inline int32_t ae_load_siglip2_weights(
         vw.ln2_w = ae_alloc_bf16(eng, D); vw.ln2_b = ae_alloc_bf16(eng, D);
         vw.w_fc1 = ae_alloc_bf16(eng, (size_t)FFN * D); vw.b_fc1 = ae_alloc_bf16(eng, FFN);
         vw.w_fc2 = ae_alloc_bf16(eng, (size_t)D * FFN); vw.b_fc2 = ae_alloc_bf16(eng, D);
+        if (!vw.ln1_w || !vw.ln1_b || !vw.w_qkv || !vw.b_qkv || !vw.w_o || !vw.b_o ||
+            !vw.ln2_w || !vw.ln2_b || !vw.w_fc1 || !vw.b_fc1 || !vw.w_fc2 || !vw.b_fc2)
+            return AE_ERR_OOM;
         if ((rc = ae_st_upload_bf16(ar, lp + "layer_norm1.weight", vw.ln1_w, D, err_msg)) != AE_OK) return rc;
         if ((rc = ae_st_upload_bf16(ar, lp + "layer_norm1.bias", vw.ln1_b, D, err_msg)) != AE_OK) return rc;
         if ((rc = ae_st_upload_concat3_bf16(
@@ -565,12 +569,19 @@ static inline int32_t ae_load_siglip2_weights(
     mh.probe = ae_alloc_bf16(eng, D);
     uint16_t *d_in_proj_w = ae_alloc_bf16(eng, (size_t)3u * D * D);
     uint16_t *d_in_proj_b = ae_alloc_bf16(eng, 3u * D);
+    if (!mh.probe || !d_in_proj_w || !d_in_proj_b) {
+        mh.w_q = d_in_proj_w;
+        mh.b_q = d_in_proj_b;
+        return AE_ERR_OOM;
+    }
     mh.w_q = d_in_proj_w; mh.w_k = d_in_proj_w + (size_t)D * D; mh.w_v = d_in_proj_w + (size_t)2u * D * D;
     mh.b_q = d_in_proj_b; mh.b_k = d_in_proj_b + D;             mh.b_v = d_in_proj_b + 2u * D;
     mh.w_o = ae_alloc_bf16(eng, (size_t)D * D); mh.b_o = ae_alloc_bf16(eng, D);
     mh.ln_w = ae_alloc_bf16(eng, D); mh.ln_b = ae_alloc_bf16(eng, D);
     mh.fc1_w = ae_alloc_bf16(eng, (size_t)FFN * D); mh.fc1_b = ae_alloc_bf16(eng, FFN);
     mh.fc2_w = ae_alloc_bf16(eng, (size_t)D * FFN); mh.fc2_b = ae_alloc_bf16(eng, D);
+    if (!mh.w_o || !mh.b_o || !mh.ln_w || !mh.ln_b || !mh.fc1_w || !mh.fc1_b || !mh.fc2_w || !mh.fc2_b)
+        return AE_ERR_OOM;
 
     std::string hp = pfx + "head.";
     if ((rc = ae_st_upload_bf16(ar, hp + "probe", mh.probe, D, err_msg)) != AE_OK) return rc;
@@ -600,6 +611,7 @@ static inline int32_t ae_load_qwen3_vl_weights(
     eng->d_v_patch_w = ae_alloc_bf16(eng, (size_t)Dv * pin);
     eng->d_v_patch_b = ae_alloc_bf16(eng, Dv);
     eng->d_v_pos_emb = ae_alloc_bf16(eng, (size_t)npos * Dv);
+    if (!eng->d_v_patch_w || !eng->d_v_patch_b || !eng->d_v_pos_emb) return AE_ERR_OOM;
     int32_t rc;
     if ((rc = ae_st_upload_bf16(ar, vpfx + "patch_embed.proj.weight", eng->d_v_patch_w, (uint64_t)Dv * pin, err_msg)) != AE_OK) return rc;
     if ((rc = ae_st_upload_bf16(ar, vpfx + "patch_embed.proj.bias", eng->d_v_patch_b, Dv, err_msg)) != AE_OK) return rc;
@@ -615,6 +627,9 @@ static inline int32_t ae_load_qwen3_vl_weights(
         vw.ln2_w = ae_alloc_bf16(eng, Dv); vw.ln2_b = ae_alloc_bf16(eng, Dv);
         vw.w_fc1 = ae_alloc_bf16(eng, (size_t)FFNv * Dv); vw.b_fc1 = ae_alloc_bf16(eng, FFNv);
         vw.w_fc2 = ae_alloc_bf16(eng, (size_t)Dv * FFNv); vw.b_fc2 = ae_alloc_bf16(eng, Dv);
+        if (!vw.ln1_w || !vw.ln1_b || !vw.w_qkv || !vw.b_qkv || !vw.w_o || !vw.b_o ||
+            !vw.ln2_w || !vw.ln2_b || !vw.w_fc1 || !vw.b_fc1 || !vw.w_fc2 || !vw.b_fc2)
+            return AE_ERR_OOM;
         if ((rc = ae_st_upload_bf16(ar, lp + "norm1.weight", vw.ln1_w, Dv, err_msg)) != AE_OK) return rc;
         if ((rc = ae_st_upload_bf16(ar, lp + "norm1.bias", vw.ln1_b, Dv, err_msg)) != AE_OK) return rc;
         if ((rc = ae_st_upload_bf16(ar, lp + "attn.qkv.weight", vw.w_qkv, (uint64_t)3u * Dv * Dv, err_msg)) != AE_OK) return rc;
@@ -637,6 +652,10 @@ static inline int32_t ae_load_qwen3_vl_weights(
     eng->v_main_merger.fc1_b = ae_alloc_bf16(eng, m_dim);
     eng->v_main_merger.fc2_w = ae_alloc_bf16(eng, (size_t)Dt * m_dim);
     eng->v_main_merger.fc2_b = ae_alloc_bf16(eng, Dt);
+    if (!eng->v_main_merger.ln_w || !eng->v_main_merger.ln_b ||
+        !eng->v_main_merger.fc1_w || !eng->v_main_merger.fc1_b ||
+        !eng->v_main_merger.fc2_w || !eng->v_main_merger.fc2_b)
+        return AE_ERR_OOM;
     if ((rc = ae_st_upload_bf16(ar, vpfx + "merger.norm.weight", eng->v_main_merger.ln_w, Dv, err_msg)) != AE_OK) return rc;
     if ((rc = ae_st_upload_bf16(ar, vpfx + "merger.norm.bias", eng->v_main_merger.ln_b, Dv, err_msg)) != AE_OK) return rc;
     if ((rc = ae_st_upload_bf16(ar, vpfx + "merger.linear_fc1.weight", eng->v_main_merger.fc1_w, (uint64_t)m_dim * m_dim, err_msg)) != AE_OK) return rc;
@@ -654,6 +673,8 @@ static inline int32_t ae_load_qwen3_vl_weights(
         dm.fc1_b = ae_alloc_bf16(eng, m_dim);
         dm.fc2_w = ae_alloc_bf16(eng, (size_t)Dt * m_dim);
         dm.fc2_b = ae_alloc_bf16(eng, Dt);
+        if (!dm.ln_w || !dm.ln_b || !dm.fc1_w || !dm.fc1_b || !dm.fc2_w || !dm.fc2_b)
+            return AE_ERR_OOM;
         if ((rc = ae_st_upload_bf16(ar, dp + "norm.weight", dm.ln_w, m_dim, err_msg)) != AE_OK) return rc;
         if ((rc = ae_st_upload_bf16(ar, dp + "norm.bias", dm.ln_b, m_dim, err_msg)) != AE_OK) return rc;
         if ((rc = ae_st_upload_bf16(ar, dp + "linear_fc1.weight", dm.fc1_w, (uint64_t)m_dim * m_dim, err_msg)) != AE_OK) return rc;

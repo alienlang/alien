@@ -50,15 +50,24 @@
     (if (fx>= i n) acc
       (sum-str-toks seqs (fx+ i 1) n (fx+ acc (fxshr (len (at seqs i)) 2)))))
 
-  ;; Bulk memcpy concatenation of already-packed LE u32 token byte strings!
+  ;; Return the maximum token count across packed LE u32 byte strings in `seqs`.
+  (def- max-str-toks ((seqs (vec str)) (i i64) (n i64) (mx i64)) -> i64
+    (if (fx>= i n) mx
+      (let ((l (fxshr (len (at seqs i)) 2)))
+        (max-str-toks seqs (fx+ i 1) n (if (fx> l mx) l mx)))))
+
+  ;; Bulk memcpy concatenation of already-packed LE u32 token byte strings (4-byte aligned)!
   (def- concat-toks-str ((seqs (vec str)) (order (vec i64)) (idx i64) (cnt i64) (sb !strbuf)) -> str
     (if (fx>= idx cnt) (strbuf-to-str sb)
-      (concat-toks-str seqs order (fx+ idx 1) cnt (strbuf-push-str! sb (at seqs (at order idx))))))
+      (let* ((s (at seqs (at order idx)))
+             (nb (fxand (len s) -4)))
+        (concat-toks-str seqs order (fx+ idx 1) cnt
+                         (strbuf-push-str! sb (if (fx= nb (len s)) s (sub s 0 nb)))))))
 
   ;; Bulk memcpy of precomputed 0..n-1 position ramp slices!
   (def- concat-pos-ramp ((seqs (vec str)) (order (vec i64)) (ramp str) (idx i64) (cnt i64) (sb !strbuf)) -> str
     (if (fx>= idx cnt) (strbuf-to-str sb)
-      (let ((nb (len (at seqs (at order idx)))))
+      (let ((nb (fxand (len (at seqs (at order idx))) -4)))
         (concat-pos-ramp seqs order ramp (fx+ idx 1) cnt (strbuf-push-str! sb (sub ramp 0 nb))))))
 
   (def- pack-cu-str ((seqs (vec str)) (order (vec i64)) (idx i64) (cnt i64) (off i64) (sb !strbuf)) -> str
@@ -75,8 +84,12 @@
   (def- pack-packed-str-with-order ((seqs (vec str)) (order (vec i64)) (out-dim i64) (ramp str)) -> PackedBatch
     (let* ((cnt (len seqs))
            (total (sum-str-toks seqs 0 cnt 0))
+           (max-t (max-str-toks seqs 0 cnt 0))
+           (use-ramp (if (fx<= (fxshl max-t 2) (len ramp))
+                       ramp
+                       (build-pos-ramp 0 max-t (strbuf-new (fxshl max-t 2)))))
            (tok-b (concat-toks-str seqs order 0 cnt (strbuf-new (fxshl total 2))))
-           (pos-b (concat-pos-ramp seqs order ramp 0 cnt (strbuf-new (fxshl total 2))))
+           (pos-b (concat-pos-ramp seqs order use-ramp 0 cnt (strbuf-new (fxshl total 2))))
            (cu-b  (pack-cu-str seqs order 0 cnt 0 (strbuf-push-u32! (strbuf-new (fxshl (fx+ cnt 1) 2)) 0)))
            (od-b  (pack-odim-loop 0 cnt out-dim (strbuf-new (fxshl cnt 2)))))
       (make-packedbatch cnt total order tok-b cu-b pos-b od-b)))
@@ -99,13 +112,17 @@
         (i32vecs->strs vs (fx+ i 1) n (cons (i32vec->str v 0 l (strbuf-new (fxshl l 2))) acc)))))
 
   (def pack-text-batch-sorted ((seqs (vec i32-vec)) (out-dim i64)) -> PackedBatch
-    (let ((ramp (build-pos-ramp 0 8192 (strbuf-new 32768))))
-      (pack-packed-str-batch-sorted (i32vecs->strs seqs 0 (len seqs) nil) out-dim ramp)))
+    (let* ((ss (i32vecs->strs seqs 0 (len seqs) nil))
+           (mx (max-str-toks ss 0 (len ss) 0))
+           (ramp (build-pos-ramp 0 mx (strbuf-new (fxshl mx 2)))))
+      (pack-packed-str-batch-sorted ss out-dim ramp)))
 
   (def pack-text-batch-nosort ((seqs (vec i32-vec)) (out-dim i64)) -> PackedBatch
     (let* ((cnt (len seqs))
-           (ramp (build-pos-ramp 0 8192 (strbuf-new 32768))))
-      (pack-packed-str-with-order (i32vecs->strs seqs 0 cnt nil) (identity-order 0 cnt nil) out-dim ramp)))
+           (ss (i32vecs->strs seqs 0 cnt nil))
+           (mx (max-str-toks ss 0 cnt 0))
+           (ramp (build-pos-ramp 0 mx (strbuf-new (fxshl mx 2)))))
+      (pack-packed-str-with-order ss (identity-order 0 cnt nil) out-dim ramp)))
 
   ;; Exact Qwen3-VL 3D MRoPE [T, 3] LE i32 builder
   (def- push-pos3-trip! ((sb !strbuf) (pt i64) (ph i64) (pw i64)) -> !strbuf

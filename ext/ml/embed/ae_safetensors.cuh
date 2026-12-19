@@ -105,7 +105,8 @@ static inline bool ae_parse_ju64(const char *s, size_t n, size_t &p, uint64_t &o
     return true;
 }
 
-static inline bool ae_skip_jval(const char *s, size_t n, size_t &p) {
+static inline bool ae_skip_jval(const char *s, size_t n, size_t &p, int depth = 0) {
+    if (depth > 64) return false;
     ae_skip_ws(s, n, p);
     if (p >= n) return false;
     if (s[p] == '"') { std::string tmp; return ae_parse_jstr(s, n, p, tmp); }
@@ -119,7 +120,7 @@ static inline bool ae_skip_jval(const char *s, size_t n, size_t &p) {
             ae_skip_ws(s, n, p);
             if (p >= n || s[p] != ':') return false;
             p++;
-            if (!ae_skip_jval(s, n, p)) return false;
+            if (!ae_skip_jval(s, n, p, depth + 1)) return false;
             ae_skip_ws(s, n, p);
             if (p < n && s[p] == ',') { p++; continue; }
             if (p < n && s[p] == '}') { p++; return true; }
@@ -132,7 +133,7 @@ static inline bool ae_skip_jval(const char *s, size_t n, size_t &p) {
         ae_skip_ws(s, n, p);
         if (p < n && s[p] == ']') { p++; return true; }
         while (p < n) {
-            if (!ae_skip_jval(s, n, p)) return false;
+            if (!ae_skip_jval(s, n, p, depth + 1)) return false;
             ae_skip_ws(s, n, p);
             if (p < n && s[p] == ',') { p++; continue; }
             if (p < n && s[p] == ']') { p++; return true; }
@@ -142,6 +143,15 @@ static inline bool ae_skip_jval(const char *s, size_t n, size_t &p) {
     }
     while (p < n && s[p] != ',' && s[p] != '}' && s[p] != ']' &&
            s[p] != ' ' && s[p] != '\t' && s[p] != '\r' && s[p] != '\n') p++;
+    return true;
+}
+
+static inline bool ae_st_safe_shard_name(const std::string &fn) {
+    if (fn.empty() || fn == "." || fn == "..") return false;
+    for (char c : fn) {
+        if (c == '/' || c == '\\' || c == '\0') return false;
+    }
+    if (fn.find("..") != std::string::npos) return false;
     return true;
 }
 
@@ -280,27 +290,101 @@ static inline int32_t ae_st_open_dir(AeStArchive &ar, const char *dir_path, std:
         std::string buf((size_t)sz, '\0');
         if (fread(&buf[0], 1, (size_t)sz, f) != (size_t)sz) { fclose(f); return AE_ERR_CHECKPOINT_IO; }
         fclose(f);
-        /* Extract unique shard filenames from weight_map values */
+        /* Parse top-level JSON object properly so decoy "weight_map" inside metadata is ignored */
         std::vector<std::string> files;
         std::unordered_map<std::string, bool> seen;
-        size_t pos = buf.find("\"weight_map\"");
-        if (pos == std::string::npos) { err_msg = "index.json missing weight_map"; return AE_ERR_CHECKPOINT_IO; }
-        pos = buf.find('{', pos);
-        if (pos == std::string::npos) return AE_ERR_CHECKPOINT_IO;
-        pos++;
-        while (pos < buf.size()) {
-            std::string k, v;
-            ae_skip_ws(buf.c_str(), buf.size(), pos);
-            if (pos < buf.size() && buf[pos] == '}') break;
-            if (!ae_parse_jstr(buf.c_str(), buf.size(), pos, k)) break;
-            ae_skip_ws(buf.c_str(), buf.size(), pos);
-            if (pos >= buf.size() || buf[pos++] != ':') break;
-            if (!ae_parse_jstr(buf.c_str(), buf.size(), pos, v)) break;
-            if (!seen[v]) { seen[v] = true; files.push_back(v); }
-            ae_skip_ws(buf.c_str(), buf.size(), pos);
-            if (pos < buf.size() && buf[pos] == ',') pos++;
+        const char *cs = buf.c_str();
+        const size_t n = buf.size();
+        size_t pos = 0;
+        ae_skip_ws(cs, n, pos);
+        if (pos >= n || cs[pos++] != '{') {
+            err_msg = "index.json must start with JSON object";
+            return AE_ERR_CHECKPOINT_IO;
         }
-        if (files.empty()) { err_msg = "index.json had 0 shards"; return AE_ERR_CHECKPOINT_IO; }
+        bool found_wm = false;
+        bool top_closed = false;
+        ae_skip_ws(cs, n, pos);
+        if (pos < n && cs[pos] == '}') {
+            pos++;
+            top_closed = true;
+        } else {
+            while (pos < n) {
+                std::string tk;
+                if (!ae_parse_jstr(cs, n, pos, tk)) {
+                    err_msg = "malformed top-level key in index.json";
+                    return AE_ERR_CHECKPOINT_IO;
+                }
+                ae_skip_ws(cs, n, pos);
+                if (pos >= n || cs[pos++] != ':') {
+                    err_msg = "expected ':' after top-level key in index.json";
+                    return AE_ERR_CHECKPOINT_IO;
+                }
+                if (tk == "weight_map") {
+                    if (found_wm) {
+                        err_msg = "duplicate weight_map in index.json";
+                        return AE_ERR_CHECKPOINT_IO;
+                    }
+                    found_wm = true;
+                    ae_skip_ws(cs, n, pos);
+                    if (pos >= n || cs[pos++] != '{') {
+                        err_msg = "index.json weight_map must be a JSON object";
+                        return AE_ERR_CHECKPOINT_IO;
+                    }
+                    ae_skip_ws(cs, n, pos);
+                    bool wm_closed = false;
+                    if (pos < n && cs[pos] == '}') {
+                        pos++;
+                        wm_closed = true;
+                    } else {
+                        while (pos < n) {
+                            std::string k, v;
+                            if (!ae_parse_jstr(cs, n, pos, k)) {
+                                err_msg = "malformed weight_map key in index.json";
+                                return AE_ERR_CHECKPOINT_IO;
+                            }
+                            ae_skip_ws(cs, n, pos);
+                            if (pos >= n || cs[pos++] != ':') {
+                                err_msg = "expected ':' in index.json weight_map";
+                                return AE_ERR_CHECKPOINT_IO;
+                            }
+                            if (!ae_parse_jstr(cs, n, pos, v)) {
+                                err_msg = "malformed weight_map value in index.json";
+                                return AE_ERR_CHECKPOINT_IO;
+                            }
+                            if (!ae_st_safe_shard_name(v)) {
+                                err_msg = "unsafe shard filename in index.json: " + v;
+                                return AE_ERR_CHECKPOINT_IO;
+                            }
+                            if (!seen[v]) { seen[v] = true; files.push_back(v); }
+                            ae_skip_ws(cs, n, pos);
+                            if (pos < n && cs[pos] == ',') { pos++; continue; }
+                            if (pos < n && cs[pos] == '}') { pos++; wm_closed = true; break; }
+                            err_msg = "malformed weight_map separator in index.json";
+                            return AE_ERR_CHECKPOINT_IO;
+                        }
+                    }
+                    if (!wm_closed) {
+                        err_msg = "unterminated weight_map in index.json";
+                        return AE_ERR_CHECKPOINT_IO;
+                    }
+                } else {
+                    if (!ae_skip_jval(cs, n, pos)) {
+                        err_msg = "malformed top-level value in index.json";
+                        return AE_ERR_CHECKPOINT_IO;
+                    }
+                }
+                ae_skip_ws(cs, n, pos);
+                if (pos < n && cs[pos] == ',') { pos++; continue; }
+                if (pos < n && cs[pos] == '}') { pos++; top_closed = true; break; }
+                err_msg = "malformed top-level separator in index.json";
+                return AE_ERR_CHECKPOINT_IO;
+            }
+        }
+        ae_skip_ws(cs, n, pos);
+        if (!top_closed || pos != n || !found_wm || files.empty()) {
+            err_msg = "index.json had malformed or empty weight_map";
+            return AE_ERR_CHECKPOINT_IO;
+        }
         for (const auto &fn : files) {
             int32_t rc = ae_st_add_shard(ar, dir + "/" + fn, err_msg);
             if (rc != AE_OK) return rc;
@@ -322,8 +406,14 @@ static inline int32_t ae_st_upload_bf16(
     }
     const AeStTensorInfo &ti = it->second;
     uint64_t numel = 1;
-    for (uint64_t d : ti.shape) numel *= d;
-    if (numel != expected_numel) {
+    for (uint64_t d : ti.shape) {
+        if (d != 0u && numel > UINT64_MAX / d) {
+            err_msg = "shape product overflow for " + name;
+            return AE_ERR_SCHEMA_MISMATCH;
+        }
+        numel *= d;
+    }
+    if (numel != expected_numel || expected_numel > UINT64_MAX / 4u) {
         err_msg = "shape mismatch for " + name + ": got " + std::to_string(numel) +
                   " expected " + std::to_string(expected_numel);
         return AE_ERR_SCHEMA_MISMATCH;
@@ -332,31 +422,44 @@ static inline int32_t ae_st_upload_bf16(
     const uint8_t *src = (const uint8_t *)sh.base + sh.data_start + ti.data_off;
 
     if (ti.dtype == AE_ST_BF16) {
-        if (ti.byte_len != expected_numel * 2u) return AE_ERR_SCHEMA_MISMATCH;
-        if (cudaMemcpy(d_dst, src, expected_numel * 2u, cudaMemcpyHostToDevice) != cudaSuccess)
+        if (ti.byte_len != expected_numel * 2u) {
+            err_msg = "byte_len mismatch for BF16 tensor: " + name;
+            return AE_ERR_SCHEMA_MISMATCH;
+        }
+        if (expected_numel > 0u &&
+            cudaMemcpy(d_dst, src, expected_numel * 2u, cudaMemcpyHostToDevice) != cudaSuccess)
             return AE_ERR_CUDA;
         return AE_OK;
     }
     std::vector<uint16_t> tmp(expected_numel);
     if (ti.dtype == AE_ST_F32) {
-        if (ti.byte_len != expected_numel * 4u) return AE_ERR_SCHEMA_MISMATCH;
-        const float *fsrc = (const float *)src;
+        if (ti.byte_len != expected_numel * 4u) {
+            err_msg = "byte_len mismatch for F32 tensor: " + name;
+            return AE_ERR_SCHEMA_MISMATCH;
+        }
         for (uint64_t i = 0; i < expected_numel; ++i) {
-            __nv_bfloat16 b = __float2bfloat16_rn(fsrc[i]);
-            memcpy(&tmp[i], &b, 2);
+            float fv = 0.0f;
+            memcpy(&fv, src + i * 4u, 4u);
+            __nv_bfloat16 b = __float2bfloat16_rn(fv);
+            memcpy(&tmp[i], &b, 2u);
         }
     } else if (ti.dtype == AE_ST_F16) {
-        if (ti.byte_len != expected_numel * 2u) return AE_ERR_SCHEMA_MISMATCH;
-        const __half *hsrc = (const __half *)src;
+        if (ti.byte_len != expected_numel * 2u) {
+            err_msg = "byte_len mismatch for F16 tensor: " + name;
+            return AE_ERR_SCHEMA_MISMATCH;
+        }
         for (uint64_t i = 0; i < expected_numel; ++i) {
-            __nv_bfloat16 b = __float2bfloat16_rn(__half2float(hsrc[i]));
-            memcpy(&tmp[i], &b, 2);
+            __half hv;
+            memcpy(&hv, src + i * 2u, 2u);
+            __nv_bfloat16 b = __float2bfloat16_rn(__half2float(hv));
+            memcpy(&tmp[i], &b, 2u);
         }
     } else {
         err_msg = "unsupported dtype for " + name;
         return AE_ERR_SCHEMA_MISMATCH;
     }
-    if (cudaMemcpy(d_dst, tmp.data(), expected_numel * 2u, cudaMemcpyHostToDevice) != cudaSuccess)
+    if (expected_numel > 0u &&
+        cudaMemcpy(d_dst, tmp.data(), expected_numel * 2u, cudaMemcpyHostToDevice) != cudaSuccess)
         return AE_ERR_CUDA;
     return AE_OK;
 }
