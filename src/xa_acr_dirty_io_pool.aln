@@ -255,37 +255,18 @@
 
 ;; Emit off-heap copy, detach, and free helpers.
 (def- xa-acr-dio-pool-buffers ()
-  '(
-    (routine "rt_acr_dio_memcpy" (($x7 dst src n)) -> () (attrs noguard) (memcpy (i64->ptr dst) (i64->ptr src) n))
-    (routine "rt_acr_dio_detach_cstr" (($x7 src slen stack_buf))
-      ->
-      (i64 i64)
-      (attrs noguard)
-      (let ((k i64 0)) (while (< k slen) ($x13 ($x5 (i64->ptr src) k) (ret 0 0)) (set! k (+ k 1))))
-      (if (< slen 4096)
-        (progn (call-void "rt_acr_dio_memcpy" stack_buf src slen) ($x4 (i64->ptr stack_buf) slen 0) (ret stack_buf 0))
-        ($x8
-          (cap (and (+ (+ slen 1) 4095) -4096) buf (sys mmap 0 cap 3 34 -1 0))
-          (if (or (<= buf 0) (u> buf -4096)) (ret 0 0))
-          (call-void "rt_acr_dio_memcpy" buf src slen)
-          ($x4 (i64->ptr buf) slen 0)
-          (ret buf cap))))
-    (routine "rt_acr_dio_detach_bytes" (($x7 src dlen stack_buf))
-      ->
-      (i64 i64)
-      (attrs noguard)
-      (if (<= dlen 4096)
-        (progn (call-void "rt_acr_dio_memcpy" stack_buf src dlen) (ret stack_buf 0))
-        ($x8
-          (cap (and (+ dlen 4095) -4096) buf (sys mmap 0 cap 3 34 -1 0))
-          (if (or (<= buf 0) (u> buf -4096)) (ret 0 0))
-          (call-void "rt_acr_dio_memcpy" buf src dlen)
-          (ret buf cap))))
-    (routine "rt_acr_dio_free_buf" (($x7 buf cap))
-      ->
-      ()
-      (attrs noguard)
-      (if (and (!= buf 0) (> cap 0)) (sys-void munmap buf cap)))))
+  (xa-std-parse-lisp
+    "(routine\"rt_acr_dio_memcpy\"(($x7 dst src n))->()(attrs noguard)(memcpy(i64->ptr dst)(i64->ptr src)n))
+  (routine\"rt_acr_dio_detach_cstr\"(($x7 src slen stack_buf))->(i64 i64)(attrs noguard)(let((k i64 0))(
+  while(< k slen)($x13($x5(i64->ptr src)k)(ret 0 0))($x23 k 1)))(if(< slen 4096)(progn(call-void
+  \"rt_acr_dio_memcpy\"stack_buf src slen)($x4(i64->ptr stack_buf)slen 0)(ret stack_buf 0))($x8(cap(and(+(+
+  slen 1)4095)-4096)buf(sys mmap 0 cap 3 34 -1 0))(if(or(<= buf 0)(u> buf -4096))(ret 0 0))(call-void
+  \"rt_acr_dio_memcpy\"buf src slen)($x4(i64->ptr buf)slen 0)(ret buf cap))))(routine
+  \"rt_acr_dio_detach_bytes\"(($x7 src dlen stack_buf))->(i64 i64)(attrs noguard)(if(<= dlen 4096)(progn(
+  call-void\"rt_acr_dio_memcpy\"stack_buf src dlen)(ret stack_buf 0))($x8(cap(and(+ dlen 4095)-4096)buf(sys
+  mmap 0 cap 3 34 -1 0))(if(or(<= buf 0)(u> buf -4096))(ret 0 0))(call-void\"rt_acr_dio_memcpy\"buf src dlen
+  )(ret buf cap))))(routine\"rt_acr_dio_free_buf\"(($x7 buf cap))->()(attrs noguard)(if(and(!= buf 0)(> cap
+  0))(sys-void munmap buf cap)))"))
 
 ;; Emit the fast and slow stream readers.
 (def- xa-acr-dio-pool-streams ()
@@ -346,196 +327,73 @@
 
 ;; Emit argv detachment and buffer growth for sys-exec.
 (def- xa-acr-dio-pool-exec-buffers ()
-  '(
-    (routine "rt_acr_dio_detach_argv" ((argv val) (stack_buf i64))
-      ->
-      (i64 i64)
-      ($x11 (!= (and (val->i64 argv) 7) 1) (call-void "rt_err_pair") (ret 0 0))
-      (let ((cur val argv) ($x2 argc 0 str_tot 0))
-        (while (== (and (val->i64 cur) 7) 1)
-          ($x11 (>= argc 1048576) (call-void "rt_fatal_str" (data "acr_d_dio_argv_big")) (ret 0 0))
-          (let
-            ((elem val (load val (i64->ptr (- (val->i64 cur) 1)) 8)))
-            (call-void "rt_w1s_str_check_no_nul" elem)
-            ($x9
-              (slen (load i64 (i64->ptr (- (val->i64 elem) 2)) 8))
-              ($x11 (and (== argc 0) (>= slen 480)) (call-void "rt_prim_oob") (ret 0 0))
-              (set! str_tot ($x40 str_tot slen 1))
-              ($x11 (> str_tot 16777216) (call-void "rt_fatal_str" (data "acr_d_dio_argv_bytes")) (ret 0 0))
-              (set! argc (+ argc 1))
-              (set! cur (load val (i64->ptr (- (val->i64 cur) 1)) 16)))))
-        ($x11 (!= (val->i64 cur) 7) (call-void "rt_err_pair") (ret 0 0))
-        ($x8
-          (hdr_bytes (shl (+ argc 1) 3) need (+ hdr_bytes str_tot) buf 0 cap 0)
-          (if (<= need 4096)
-            (set! buf stack_buf)
-            (progn
-              ($x10 cap (and (+ need 4095) -4096) buf (sys mmap 0 cap 3 34 -1 0))
-              (if (or (<= buf 0) (u> buf -4096)) (ret 0 0))))
-          (let
-            ((c2 val argv) ($x2 idx 0 off hdr_bytes))
-            (while (< idx argc)
-              (let*
-                ((el val (load val (i64->ptr (- (val->i64 c2) 1)) 8))
-                  ($x2 eo (- (val->i64 el) 2) slen ($x6 eo 8) dst (+ buf off)))
-                (call-void "rt_acr_dio_memcpy" dst (+ eo 16) slen)
-                ($x4 (i64->ptr dst) slen 0)
-                (storex i64 (i64->ptr buf) idx 8 0 dst)
-                (set! off ($x40 off slen 1)) (set! idx (+ idx 1))
-                (set! c2 (load val (i64->ptr (- (val->i64 c2) 1)) 16))))
-            (storex i64 (i64->ptr buf) argc 8 0 0)
-            (ret buf cap)))))
-    (routine "rt_acr_dio_grow_buf" (($x7 old_p used cap other_cap sb_rem))
-      i64
-      (let ((ncap i64 (shl cap 1)))
-        (if (or (<= ncap 0) (u> ncap 536870880)) (ret -1))
-        (if (>= sb_rem 0) (if (or (u> ncap sb_rem) (u> other_cap sb_rem) (u> (+ ncap other_cap) sb_rem)) (ret -2)))
-        (let
-          ((nbuf i64 (call "rt_w1s_mmap_anon" ncap 0)))
-          (if (<= nbuf 0) (ret -1))
-          (if (> used 0) (call-void "rt_acr_dio_memcpy" nbuf old_p used))
-          (sys-void munmap old_p cap)
-          (ret nbuf))))))
+  (xa-std-parse-lisp
+    "(routine\"rt_acr_dio_detach_argv\"((argv val)(stack_buf i64))->(i64 i64)($x11(!=(and(val->i64 argv)7)1)
+  (call-void\"rt_err_pair\")(ret 0 0))(let((cur val argv)($x2 argc 0 str_tot 0))(while(==(and(val->i64 cur)7
+  )1)($x11(>= argc 1048576)(call-void\"rt_fatal_str\"(data\"acr_d_dio_argv_big\"))(ret 0 0))(let((elem val(
+  load val(i64->ptr(-(val->i64 cur)1))8)))(call-void\"rt_w1s_str_check_no_nul\"elem)($x9(slen($x6(-(val->i64
+  elem)2)8))($x11(and(== argc 0)(>= slen 480))(call-void\"rt_prim_oob\")(ret 0 0))(set! str_tot($x40 str_tot
+  slen 1))($x11(> str_tot 16777216)(call-void\"rt_fatal_str\"(data\"acr_d_dio_argv_bytes\"))(ret 0 0))($x23
+  argc 1)(set! cur(load val(i64->ptr(-(val->i64 cur)1))16)))))($x11(!=(val->i64 cur)7)(call-void
+  \"rt_err_pair\")(ret 0 0))($x8(hdr_bytes(shl(+ argc 1)3)need(+ hdr_bytes str_tot)buf 0 cap 0)(if(<= need
+  4096)(set! buf stack_buf)(progn($x10 cap(and(+ need 4095)-4096)buf(sys mmap 0 cap 3 34 -1 0))(if(or(<= buf
+  0)(u> buf -4096))(ret 0 0))))(let((c2 val argv)($x2 idx 0 off hdr_bytes))(while(< idx argc)(let*((el val(
+  load val(i64->ptr(-(val->i64 c2)1))8))($x2 eo(-(val->i64 el)2)slen($x6 eo 8)dst(+ buf off)))(call-void
+  \"rt_acr_dio_memcpy\"dst(+ eo 16)slen)($x4(i64->ptr dst)slen 0)(storex i64(i64->ptr buf)idx 8 0 dst)(set!
+  off($x40 off slen 1))($x23 idx 1)(set! c2(load val(i64->ptr(-(val->i64 c2)1))16))))(storex i64(i64->ptr
+  buf)argc 8 0 0)(ret buf cap)))))(routine\"rt_acr_dio_grow_buf\"(($x7 old_p used cap other_cap sb_rem))i64(
+  let((ncap i64(shl cap 1)))($x14(or(<= ncap 0)(u> ncap 536870880))-1)(if(>= sb_rem 0)($x14(or(u> ncap
+  sb_rem)(u> other_cap sb_rem)(u>(+ ncap other_cap)sb_rem))-2))(let((nbuf i64(call\"rt_w1s_mmap_anon\"ncap 0
+  )))($x14(<= nbuf 0)-1)(if(> used 0)(call-void\"rt_acr_dio_memcpy\"nbuf old_p used))(sys-void munmap old_p
+  cap)(ret nbuf))))"))
 
 ;; Emit readiness waits, lookahead, and stdin mode probing.
 (def- xa-acr-dio-pool-line-readiness ()
-  '(
-    (routine "rt_acr_dio_wait_fd" (($x7 fd events job))
-      i64
-      ($x9
-        (pfd (ptr->i64 (alloca 8)) ts (ptr->i64 (alloca 16)) scnt (sym-addr "acr_dio_slow") blocked 0 rc 1)
-        (while (== 1 1)
-          (if (!= (call "rt_acr_dio_cancelled" job) 0) (progn (set! rc 0) (break)))
-          ($x51 pfd 0 (trunc i32 fd))
-          (store i16 (i64->ptr pfd) 4 (trunc i16 events)) (store i16 (i64->ptr pfd) 6 (trunc i16 0))
-          ($x3 (i64->ptr ts) 0 0 8 20000000)
-          (let ((prc i64 (sys ppoll pfd 1 ts 0 8)))
-            (if (> prc 0) (break))
-            (if (and (< prc 0) (!= prc -4)) (break))
-            ($x13 prc
-              (progn
-                ($x13 blocked (progn (set! blocked 1) (xadd i64 (i64->ptr scnt) 0 1)))
-                (call-void "rt_acr_dio_blocked_maybe_grow")))))
-        ($x12 blocked (xadd i64 (i64->ptr scnt) 0 -1))
-        (ret rc)))
-    (routine "rt_acr_dio_rl_lookahead" (($x7 fd job))
-      i64
-      ($x9 (bp (ptr->i64 (alloca 8)) seen_cr 0)
-        (while (== 1 1)
-          ($x9
-            (rc (if (== fd 0) (call "rt_acr_dio_stdin_read1" bp job) (sys read fd bp 1)))
-            (if (== rc -2) (ret 4))
-            (if (== rc -4) (continue))
-            ($x11 (== rc -11) ($x13 (call "rt_acr_dio_wait_fd" fd 1 job) (ret 4)) (continue))
-            (if (== rc 0) (ret (if (!= seen_cr 0) 2 1)))
-            (if (< rc 0) (ret 4))
-            (let
-              ((b i64 (zext i64 (load i8 (i64->ptr bp) 0))))
-              (if (== b 10) (ret (if (!= seen_cr 0) 2 1)))
-              (if (or (!= b 13) (!= seen_cr 0)) (ret 3))
-              (set! seen_cr 1))))
-        (ret 3)))
-    (routine "rt_acr_dio_stdin_mode" ()
-      i64
-      ($x9
-        (cell (sym-addr "acr_dio_stdin_mode") lk (sym-addr "acr_dio_init_lock") m 0)
-        (set! m (load-acq i64 (i64->ptr cell) 0))
-        (if (!= m 0) (ret m))
-        (call-void "rt_spin_lock" lk) (set! m (load-acq i64 (i64->ptr cell) 0))
-        ($x13 m
-          ($x8
-            (st_i (ptr->i64 (alloca 48))
-              src
-              (call "rt_acr_dio_stat_fd" 0 st_i)
-              fmt
-              (if (< src 0) -1 (and (load i64 (i64->ptr st_i) 0) 61440)))
-            (set! m 4)
-            ($x15 (== fmt 49152) m 3)
-            (if (or (== fmt 4096) (== fmt 8192))
-              ($x9 (fl (sys fcntl 0 3 0))
-                (if (and (>= fl 0) (!= (and fl 2048) 0))
-                  (set! m 2)
-                  ($x9
-                    (nfd (sys openat -100 (val->i64 (data "acr_d_dio_stdin_path")) 526592 0))
-                    ($x15 (> nfd 0) m ($x28 nfd 8 2))))))
-            ($x15 (and (>= fmt 0) (!= fmt 49152) (!= fmt 4096) (!= fmt 8192)) m 1)
-            ($x48 cell 0 m)))
-        (call-void "rt_spin_unlock" lk)
-        (ret m)))))
+  (xa-std-parse-lisp
+    "(routine\"rt_acr_dio_wait_fd\"(($x7 fd events job))i64($x9(pfd(ptr->i64(alloca 8))ts(ptr->i64(alloca 16
+  ))scnt(sym-addr\"acr_dio_slow\")blocked 0 rc 1)(while(== 1 1)(if(!=(call\"rt_acr_dio_cancelled\"job)0)(
+  progn(set! rc 0)(break)))($x51 pfd 0(trunc i32 fd))(store i16(i64->ptr pfd)4(trunc i16 events))(store i16(
+  i64->ptr pfd)6(trunc i16 0))($x3(i64->ptr ts)0 0 8 20000000)(let((prc i64(sys ppoll pfd 1 ts 0 8)))(if(>
+  prc 0)(break))(if(and(< prc 0)(!= prc -4))(break))($x13 prc(progn($x13 blocked(progn(set! blocked 1)(xadd
+  i64(i64->ptr scnt)0 1)))(call-void\"rt_acr_dio_blocked_maybe_grow\")))))($x12 blocked(xadd i64(i64->ptr
+  scnt)0 -1))(ret rc)))(routine\"rt_acr_dio_rl_lookahead\"(($x7 fd job))i64($x9(bp(ptr->i64(alloca 8))
+  seen_cr 0)(while(== 1 1)($x9(rc(if(== fd 0)(call\"rt_acr_dio_stdin_read1\"bp job)(sys read fd bp 1)))($x14
+  (== rc -2)4)(if(== rc -4)(continue))($x11(== rc -11)($x13(call\"rt_acr_dio_wait_fd\"fd 1 job)(ret 4))(
+  continue))($x14(== rc 0)(if(!= seen_cr 0)2 1))($x14(< rc 0)4)(let((b i64($x5(i64->ptr bp)0)))($x14(== b 10
+  )(if(!= seen_cr 0)2 1))($x14(or(!= b 13)(!= seen_cr 0))3)(set! seen_cr 1))))(ret 3)))(routine
+  \"rt_acr_dio_stdin_mode\"()i64($x9(cell(sym-addr\"acr_dio_stdin_mode\")lk(sym-addr\"acr_dio_init_lock\")m
+  0)(set! m(load-acq i64(i64->ptr cell)0))($x14(!= m 0)m)(call-void\"rt_spin_lock\"lk)(set! m(load-acq i64(
+  i64->ptr cell)0))($x13 m($x8(st_i(ptr->i64(alloca 48))src(call\"rt_acr_dio_stat_fd\"0 st_i)fmt(if(< src 0)
+  -1(and($x6 st_i 0)61440)))(set! m 4)($x15(== fmt 49152)m 3)(if(or(== fmt 4096)(== fmt 8192))($x9(fl(sys
+  fcntl 0 3 0))(if(and(>= fl 0)(!=(and fl 2048)0))(set! m 2)($x9(nfd(sys openat -100(val->i64(data
+  \"acr_d_dio_stdin_path\"))526592 0))($x15(> nfd 0)m($x28 nfd 8 2))))))($x15(and(>= fmt 0)(!= fmt 49152)(!=
+  fmt 4096)(!= fmt 8192))m 1)($x48 cell 0 m)))(call-void\"rt_spin_unlock\"lk)(ret m)))"))
 
 ;; Emit byte reads, poisoning, and line extraction.
 (def- xa-acr-dio-pool-lines ()
-  '(
-    (routine "rt_acr_dio_stdin_read1" (($x7 bp job))
-      i64
-      ($x8
-        (m (call "rt_acr_dio_stdin_mode") kind (and m 255) fd (shr m 8))
-        (while (== 1 1)
-          ($x11 (== kind 4) ($x13 (call "rt_acr_dio_wait_fd" 0 1 job) (ret -2)))
-          ($x9
-            (rc (if (== kind 3) (sys recvfrom fd bp 1 64 0 0) (sys read fd bp 1)))
-            (if (== rc -4) (continue))
-            ($x11 (== rc -11) ($x13 (call "rt_acr_dio_wait_fd" fd 1 job) (ret -2)) (continue))
-            (if (> rc 0) (ret 1))
-            (if (== rc 0) (ret 0))
-            (ret -1)))
-        (ret -1)))
-    (routine "rt_acr_dio_rl_poison" ((ctx i64))
-      ->
-      ()
-      (attrs noguard)
-      (call-void "rt_w1s_proc_lock")
-      (if (== ctx 0)
-        ($x45 (sym-addr "rt_rl_stdin_poison") 0 1)
-        (let
-          ((sp ptr (i64->ptr (+ (sym-addr "rt_proc_tab") (shl (and ctx 63) 5)))))
-          (if (== (load i64 sp 0) ctx)
-            (let ((ofd i64 (load i64 sp 24))) (if (>= ofd 0) (store i64 sp 24 (or ofd 4294967296)))))))
-      (call-void "rt_w1s_proc_unlock"))
-    (routine "rt_acr_dio_fd_read_line" (($x7 fd ctx sb_rem job))
-      ->
-      ()
-      (attrs noguard)
-      ($x11 (and (>= sb_rem 0) (u> 65536 sb_rem)) ($x45 job 88 2) (ret))
-      (let
-        ((buf i64 (call "rt_w1s_mmap_anon" 65536 0)))
-        ($x11 (<= buf 0) ($x45 job 88 1) (ret))
-        ($x9 (cap 65536 n 0 got 0 lim 0)
-          (while (== 1 1)
-            ($x11 (== n cap)
-              ($x11 (u>= cap 16777216) (set! lim (call "rt_acr_dio_rl_lookahead" fd job)) (break))
-              (let ((ncap i64 (shl cap 1)))
-                ($x11
-                  (and (>= sb_rem 0) (u> (+ cap ncap) sb_rem))
-                  (sys-void munmap buf cap)
-                  ($x45 job 88 2)
-                  (ret))
-                (let
-                  ((nbuf i64 (call "rt_w1s_mmap_anon" ncap 0)))
-                  ($x11 (<= nbuf 0) (sys-void munmap buf cap) ($x45 job 88 1) (ret))
-                  (call-void "rt_acr_dio_memcpy" nbuf buf n)
-                  (sys-void munmap buf cap)
-                  ($x10 buf nbuf cap ncap))))
-            (if (and (== (and n 4095) 0) (!= (call "rt_acr_dio_cancelled" job) 0)) (progn (set! got 0) (break)))
-            ($x9
-              (rc (if (== ctx 0) (call "rt_acr_dio_stdin_read1" (+ buf n) job) (sys read fd (+ buf n) 1)))
-              (if (== rc -2) (progn (set! got 0) (break)))
-              (if (== rc -4) (continue))
-              ($x11 (== rc -11) ($x13 (call "rt_acr_dio_wait_fd" fd 1 job) (progn (set! got 0) (break))) (continue))
-              (if (== rc 0) (break))
-              (if (< rc 0) (progn (set! got 0) (break)))
-              (set! got 1)
-              (if (== (zext i64 (load i8 (i64->ptr buf) n)) 10) (break))
-              (set! n (+ n 1))))
-          ($x11 (== lim 3)
-            (sys-void munmap buf cap)
-            (call-void "rt_acr_dio_rl_poison" ctx)
-            ($x45 job 88 3)
-            (ret))
-          (if (== lim 4) (set! got 0))
-          (if (== got 0) (progn (sys-void munmap buf cap) ($x3 (i64->ptr job) 56 0 64 0 72 0 80 0 88 0) (ret)))
-          (if (and (!= lim 2) (and (> n 0) (== (zext i64 (load i8 (i64->ptr buf) (- n 1))) 13))) (set! n (- n 1)))
-          ($x3 (i64->ptr job) 56 buf 64 n 72 cap 80 1 88 0))))))
+  (xa-std-parse-lisp
+    "(routine\"rt_acr_dio_stdin_read1\"(($x7 bp job))i64($x8(m(call\"rt_acr_dio_stdin_mode\")kind(and m 255)
+  fd(shr m 8))(while(== 1 1)($x11(== kind 4)($x13(call\"rt_acr_dio_wait_fd\"0 1 job)(ret -2)))($x9(rc(if(==
+  kind 3)(sys recvfrom fd bp 1 64 0 0)(sys read fd bp 1)))(if(== rc -4)(continue))($x11(== rc -11)($x13(call
+  \"rt_acr_dio_wait_fd\"fd 1 job)(ret -2))(continue))($x14(> rc 0)1)($x14(== rc 0)0)(ret -1)))(ret -1)))(
+  routine\"rt_acr_dio_rl_poison\"((ctx i64))->()(attrs noguard)(call-void\"rt_w1s_proc_lock\")(if(== ctx 0)(
+  $x45(sym-addr\"rt_rl_stdin_poison\")0 1)(let((sp ptr(i64->ptr(+(sym-addr\"rt_proc_tab\")(shl(and ctx 63)5)
+  ))))(if(==(load i64 sp 0)ctx)(let((ofd i64(load i64 sp 24)))(if(>= ofd 0)(store i64 sp 24(or ofd
+  4294967296)))))))(call-void\"rt_w1s_proc_unlock\"))(routine\"rt_acr_dio_fd_read_line\"(($x7 fd ctx sb_rem
+  job))->()(attrs noguard)($x11(and(>= sb_rem 0)(u> 65536 sb_rem))($x45 job 88 2)(ret))(let((buf i64(call
+  \"rt_w1s_mmap_anon\"65536 0)))($x11(<= buf 0)($x45 job 88 1)(ret))($x9(cap 65536 n 0 got 0 lim 0)(while(==
+  1 1)($x11(== n cap)($x11(u>= cap 16777216)(set! lim(call\"rt_acr_dio_rl_lookahead\"fd job))(break))(let((
+  ncap i64(shl cap 1)))($x11(and(>= sb_rem 0)(u>(+ cap ncap)sb_rem))(sys-void munmap buf cap)($x45 job 88 2)
+  (ret))(let((nbuf i64(call\"rt_w1s_mmap_anon\"ncap 0)))($x11(<= nbuf 0)(sys-void munmap buf cap)($x45 job
+  88 1)(ret))(call-void\"rt_acr_dio_memcpy\"nbuf buf n)(sys-void munmap buf cap)($x10 buf nbuf cap ncap))))(
+  if(and(==(and n 4095)0)(!=(call\"rt_acr_dio_cancelled\"job)0))(progn(set! got 0)(break)))($x9(rc(if(== ctx
+  0)(call\"rt_acr_dio_stdin_read1\"(+ buf n)job)(sys read fd(+ buf n)1)))(if(== rc -2)(progn(set! got 0)(
+  break)))(if(== rc -4)(continue))($x11(== rc -11)($x13(call\"rt_acr_dio_wait_fd\"fd 1 job)(progn(set! got 0
+  )(break)))(continue))(if(== rc 0)(break))(if(< rc 0)(progn(set! got 0)(break)))(set! got 1)(if(==($x5(
+  i64->ptr buf)n)10)(break))($x23 n 1)))($x11(== lim 3)(sys-void munmap buf cap)(call-void
+  \"rt_acr_dio_rl_poison\"ctx)($x45 job 88 3)(ret))($x15(== lim 4)got 0)(if(== got 0)(progn(sys-void munmap
+  buf cap)($x3(i64->ptr job)56 0 64 0 72 0 80 0 88 0)(ret)))(if(and(!= lim 2)(and(> n 0)(==($x5(i64->ptr buf
+  )(- n 1))13)))($x24 n 1))($x3(i64->ptr job)56 buf 64 n 72 cap 80 1 88 0))))"))
 
 ;; Emit the Darwin directory scan, which uses libSystem rather than getdents64.
 (def- xa-acr-dio-readdir-apple ()
@@ -628,28 +486,13 @@
 
 ;; Emit cleanup for macOS image-activation failure.
 (def- xa-acr-dio-pool-exec-failure ()
-  '(
-    (routine "rt_acr_dio_exec_fail_job"
-      (($x7 job cmd0 in_rd in_wr out_rd out_wr err_rd err_wr))
-      ->
-      ()
-      (attrs noguard)
-      (sys-void close in_rd)
-      (sys-void close in_wr)
-      (sys-void close out_rd)
-      (sys-void close out_wr)
-      (sys-void close err_rd)
-      (sys-void close err_wr)
-      ($x9
-        (ob (call "rt_w1s_mmap_anon" 65536 0) eb (call "rt_w1s_mmap_anon" 65536 0))
-        ($x11 (or (<= ob 0) (<= eb 0))
-          (if (> ob 0) (sys-void munmap ob 65536))
-          (if (> eb 0) (sys-void munmap eb 65536))
-          ($x45 job 88 1)
-          (ret))
-        (let
-          ((el i64 (call "rt_w1s_exec_fail_text" eb 65536 cmd0)) (jp ptr (i64->ptr job)))
-          ($x3 jp 56 127 64 ob 72 0 80 65536 96 eb 104 el 112 65536 88 0))))))
+  (xa-std-parse-lisp
+    "(routine\"rt_acr_dio_exec_fail_job\"(($x7 job cmd0 in_rd in_wr out_rd out_wr err_rd err_wr))->()(attrs
+  noguard)(sys-void close in_rd)(sys-void close in_wr)(sys-void close out_rd)(sys-void close out_wr)(
+  sys-void close err_rd)(sys-void close err_wr)($x9(ob(call\"rt_w1s_mmap_anon\"65536 0)eb(call
+  \"rt_w1s_mmap_anon\"65536 0))($x11(or(<= ob 0)(<= eb 0))(if(> ob 0)(sys-void munmap ob 65536))(if(> eb 0)(
+  sys-void munmap eb 65536))($x45 job 88 1)(ret))(let((el i64(call\"rt_w1s_exec_fail_text\"eb 65536 cmd0))(
+  jp ptr(i64->ptr job)))($x3 jp 56 127 64 ob 72 0 80 65536 96 eb 104 el 112 65536 88 0))))"))
 
 ;; Emit the parent-side pipe polling, result collection, and child reaping.
 (def- xa-acr-dio-exec-capture ()
@@ -791,63 +634,25 @@
 
 ;; Emit child PID publication, cancellation checks, and reaping.
 (def- xa-acr-dio-pool-child-state ()
-  '(
-    (routine "rt_acr_dio_publish_child" (($x7 job pid))
-      i64
-      ($x8
-        (act (load i64 (i64->ptr job) 8) mlk (+ act 64) marked 0)
-        (call-void "rt_spin_lock" mlk)
-        ($x48 job 120 pid)
-        ($x15 (== (load-acq i64 (i64->ptr act) 192) 2) marked 1)
-        (call-void "rt_spin_unlock" mlk)
-        (if (!= marked 0) (sys-void kill pid 9))
-        (ret marked)))
-    (routine "rt_acr_dio_cancelled" ((job i64))
-      i64
-      ($x9 (act (load i64 (i64->ptr job) 8))
-        (if (== act 0) (ret 0))
-        (ret (if (== (load-acq i64 (i64->ptr act) 192) 2) 1 0))))
-    (routine "rt_acr_dio_unpublish_child" ((job i64))
-      ->
-      ()
-      (attrs noguard)
-      ($x48 job 120 -1)
-      ($x9 (act (load i64 (i64->ptr job) 8))
-        (if (!= act 0) (let ((mlk i64 (+ act 64))) (call-void "rt_spin_lock" mlk) (call-void "rt_spin_unlock" mlk)))))
-    (routine "rt_acr_dio_reap_child" (($x7 job pid wst slot))
-      i64
-      ($x9 (si (ptr->i64 (alloca 128)) wrc 0)
-        (impl
-          (apple
-            ($x51 si 0 (trunc i32 0))
-            ($x51 si 12 (trunc i32 0))
-            ($x9
-              (nh (call "rt_pal_waitid_exited_nowait_nohang" pid si))
-              (if
-                (or (== nh -4) (and (== nh 0) (== (load i32 (i64->ptr si) 12) (trunc i32 0))))
-                ($x9 (scnt (sym-addr "acr_dio_slow"))
-                  (xadd i64 (i64->ptr scnt) 0 1)
-                  (call-void "rt_acr_dio_blocked_maybe_grow")
-                  (while (== (call "rt_pal_waitid_exited_nowait" pid si) -4) (set! pid pid))
-                  (xadd i64 (i64->ptr scnt) 0 -1)))))
-          (portable
-            ($x51 si 0 (trunc i32 0))
-            ($x9 (nh (sys waitid 1 pid si 16777221 0))
-              (if
-                (or (== nh -4) (and (== nh 0) (== (load i32 (i64->ptr si) 0) (trunc i32 0))))
-                ($x9 (scnt (sym-addr "acr_dio_slow"))
-                  (xadd i64 (i64->ptr scnt) 0 1)
-                  (call-void "rt_acr_dio_blocked_maybe_grow")
-                  (while (== (sys waitid 1 pid si 16777220 0) -4) (set! pid pid))
-                  (xadd i64 (i64->ptr scnt) 0 -1))))))
-        (call-void "rt_acr_dio_unpublish_child" job)
-        (if (>= slot 0)
-          ($x9
-            (ref_addr (+ (sym-addr "acr_dio_proc_refs") (shl slot 3)) ts (ptr->i64 (alloca 16)))
-            ($x3 (i64->ptr ts) 0 0 8 1000000)
-            (while (> (load-acq i64 (i64->ptr ref_addr) 0) 0) (sys-void nanosleep ts 0))))
-        (while (== 1 1) (set! wrc (sys wait4 pid wst 0 0)) (if (!= wrc -4) (break)))
-        (ret wrc)))))
+  (xa-std-parse-lisp
+    "(routine\"rt_acr_dio_publish_child\"(($x7 job pid))i64($x8(act($x6 job 8)mlk(+ act 64)marked 0)(
+  call-void\"rt_spin_lock\"mlk)($x48 job 120 pid)($x15(==(load-acq i64(i64->ptr act)192)2)marked 1)(
+  call-void\"rt_spin_unlock\"mlk)(if(!= marked 0)(sys-void kill pid 9))(ret marked)))(routine
+  \"rt_acr_dio_cancelled\"((job i64))i64($x9(act($x6 job 8))($x14(== act 0)0)(ret(if(==(load-acq i64(
+  i64->ptr act)192)2)1 0))))(routine\"rt_acr_dio_unpublish_child\"((job i64))->()(attrs noguard)($x48 job
+  120 -1)($x9(act($x6 job 8))(if(!= act 0)(let((mlk i64(+ act 64)))(call-void\"rt_spin_lock\"mlk)(call-void
+  \"rt_spin_unlock\"mlk)))))(routine\"rt_acr_dio_reap_child\"(($x7 job pid wst slot))i64($x9(si(ptr->i64(
+  alloca 128))wrc 0)(impl(apple($x51 si 0(trunc i32 0))($x51 si 12(trunc i32 0))($x9(nh(call
+  \"rt_pal_waitid_exited_nowait_nohang\"pid si))(if(or(== nh -4)(and(== nh 0)(==(load i32(i64->ptr si)12)(
+  trunc i32 0))))($x9(scnt(sym-addr\"acr_dio_slow\"))(xadd i64(i64->ptr scnt)0 1)(call-void
+  \"rt_acr_dio_blocked_maybe_grow\")(while(==(call\"rt_pal_waitid_exited_nowait\"pid si)-4)(set! pid pid))(
+  xadd i64(i64->ptr scnt)0 -1)))))(portable($x51 si 0(trunc i32 0))($x9(nh(sys waitid 1 pid si 16777221 0))(
+  if(or(== nh -4)(and(== nh 0)(==(load i32(i64->ptr si)0)(trunc i32 0))))($x9(scnt(sym-addr\"acr_dio_slow\")
+  )(xadd i64(i64->ptr scnt)0 1)(call-void\"rt_acr_dio_blocked_maybe_grow\")(while(==(sys waitid 1 pid si
+  16777220 0)-4)(set! pid pid))(xadd i64(i64->ptr scnt)0 -1))))))(call-void\"rt_acr_dio_unpublish_child\"job
+  )(if(>= slot 0)($x9(ref_addr(+(sym-addr\"acr_dio_proc_refs\")(shl slot 3))ts(ptr->i64(alloca 16)))($x3(
+  i64->ptr ts)0 0 8 1000000)(while(>(load-acq i64(i64->ptr ref_addr)0)0)(sys-void nanosleep ts 0))))(while(
+  == 1 1)(set! wrc(sys wait4 pid wst 0 0))(if(!= wrc -4)(break)))(ret wrc)))"))
 
 ;; Emit the worker-side proc-spawn operation.
 (def- xa-acr-dio-pool-proc-spawn ()
@@ -950,174 +755,55 @@
 
 ;; Emit worker operations that read and write subprocess pipes.
 (def- xa-acr-dio-pool-proc-pipes ()
-  '(
-    (routine "rt_acr_dio_exec_proc_write" ((job i64))
-      ->
-      ()
-      (attrs noguard)
-      ($x8
-        (hi ($x6 job 24)
-          dbuf
-          (load i64 (i64->ptr job) 32)
-          dlen
-          (load i64 (i64->ptr job) 40)
-          slot
-          (and hi 63)
-          sp_i
-          (+ (sym-addr "rt_proc_tab") (shl slot 5)))
-        ($x11 (< dlen 0)
-          (call-void "rt_w1s_proc_lock")
-          ($x11 (!= (load i64 (i64->ptr sp_i) 0) hi)
-            (call-void "rt_w1s_proc_unlock")
-            ($x45 job 88 5)
-            (ret))
-          ($x9 (old_fd ($x6 sp_i 16))
-            ($x45 sp_i 16 -1)
-            (call-void "rt_w1s_proc_unlock")
-            (if (>= old_fd 0) (sys-void close old_fd))
-            ($x45 job 88 0)
-            (ret)))
-        (call-void "rt_w1s_proc_lock")
-        ($x11 (!= (load i64 (i64->ptr sp_i) 0) hi)
-          (call-void "rt_w1s_proc_unlock")
-          ($x45 job 88 5)
-          (ret))
-        ($x9 (fd ($x6 sp_i 16) pid ($x6 sp_i 8))
-          ($x11 (< fd 0) (call-void "rt_w1s_proc_unlock") ($x45 job 88 1) (ret))
-          (let ((dupfd i64 (sys fcntl fd 1030 0)))
-            ($x11 (< dupfd 0) (call-void "rt_w1s_proc_unlock") ($x45 job 88 1) (ret))
-            (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot 3))) 0 1)
-            (call-void "rt_w1s_proc_unlock") (call "rt_acr_dio_publish_child" job pid)
-            ($x9
-              (rc (call "rt_acr_dio_write_all" dupfd dbuf dlen job))
-              (sys-void close dupfd)
-              (call-void "rt_acr_dio_unpublish_child" job)
-              (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot 3))) 0 -1)
-              ($x45 job 88 (if (< rc 0) 1 0))
-              ($x11 (!= (call "rt_acr_dio_cancelled" job) 0)
-                (call-void "rt_acr_dio_cancel_proc" job hi)
-                ($x3 (i64->ptr job) 56 0 88 6)))))))
-    (routine "rt_acr_dio_exec_proc_read_line" ((job i64))
-      ->
-      ()
-      (attrs noguard)
-      ($x8
-        (hi ($x6 job 24)
-          sb_rem
-          (load i64 (i64->ptr job) 32)
-          slot
-          (and hi 63)
-          sp_i
-          (+ (sym-addr "rt_proc_tab") (shl slot 5)))
-        (call-void "rt_w1s_proc_lock")
-        ($x11 (!= (load i64 (i64->ptr sp_i) 0) hi)
-          (call-void "rt_w1s_proc_unlock")
-          ($x45 job 88 5)
-          (ret))
-        ($x9 (fd ($x6 sp_i 24) pid ($x6 sp_i 8))
-          ($x11 (< fd 0) (call-void "rt_w1s_proc_unlock") ($x45 job 88 1) (ret))
-          ($x11 (!= (shr fd 32) 0) (call-void "rt_w1s_proc_unlock") ($x45 job 88 3) (ret))
-          (let ((dupfd i64 (sys fcntl fd 1030 0)))
-            ($x11 (< dupfd 0) (call-void "rt_w1s_proc_unlock") ($x45 job 88 1) (ret))
-            (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot 3))) 0 1)
-            (call-void "rt_w1s_proc_unlock") (call "rt_acr_dio_publish_child" job pid)
-            (call-void "rt_acr_dio_fd_read_line" dupfd hi sb_rem job)
-            (sys-void close dupfd)
-            (call-void "rt_acr_dio_unpublish_child" job)
-            (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot 3))) 0 -1)
-            (if (!= (call "rt_acr_dio_cancelled" job) 0)
-              (progn
-                (if (== (load i64 (i64->ptr job) 88) 0)
-                  ($x9
-                    (rbuf (load i64 (i64->ptr job) 56) rcap (load i64 (i64->ptr job) 72))
-                    (if (and (!= rbuf 0) (> rcap 0)) (sys-void munmap rbuf rcap))))
-                ($x3 (i64->ptr job) 56 0 64 0 72 0 80 0)
-                (call-void "rt_acr_dio_cancel_proc" job hi)
-                ($x45 job 88 6)))))))))
+  (xa-std-parse-lisp
+    "(routine\"rt_acr_dio_exec_proc_write\"((job i64))->()(attrs noguard)($x8(hi($x6 job 24)dbuf($x6 job 32)
+  dlen($x6 job 40)slot(and hi 63)sp_i(+(sym-addr\"rt_proc_tab\")(shl slot 5)))($x11(< dlen 0)(call-void
+  \"rt_w1s_proc_lock\")($x11(!=($x6 sp_i 0)hi)(call-void\"rt_w1s_proc_unlock\")($x45 job 88 5)(ret))($x9(
+  old_fd($x6 sp_i 16))($x45 sp_i 16 -1)(call-void\"rt_w1s_proc_unlock\")(if(>= old_fd 0)(sys-void close
+  old_fd))($x45 job 88 0)(ret)))(call-void\"rt_w1s_proc_lock\")($x11(!=($x6 sp_i 0)hi)(call-void
+  \"rt_w1s_proc_unlock\")($x45 job 88 5)(ret))($x9(fd($x6 sp_i 16)pid($x6 sp_i 8))($x11(< fd 0)(call-void
+  \"rt_w1s_proc_unlock\")($x45 job 88 1)(ret))(let((dupfd i64(sys fcntl fd 1030 0)))($x11(< dupfd 0)(
+  call-void\"rt_w1s_proc_unlock\")($x45 job 88 1)(ret))(xadd i64(i64->ptr(+(sym-addr\"acr_dio_proc_refs\")(
+  shl slot 3)))0 1)(call-void\"rt_w1s_proc_unlock\")(call\"rt_acr_dio_publish_child\"job pid)($x9(rc(call
+  \"rt_acr_dio_write_all\"dupfd dbuf dlen job))(sys-void close dupfd)(call-void
+  \"rt_acr_dio_unpublish_child\"job)(xadd i64(i64->ptr(+(sym-addr\"acr_dio_proc_refs\")(shl slot 3)))0 -1)(
+  $x45 job 88(if(< rc 0)1 0))($x11(!=(call\"rt_acr_dio_cancelled\"job)0)(call-void\"rt_acr_dio_cancel_proc\"
+  job hi)($x3(i64->ptr job)56 0 88 6)))))))(routine\"rt_acr_dio_exec_proc_read_line\"((job i64))->()(attrs
+  noguard)($x8(hi($x6 job 24)sb_rem($x6 job 32)slot(and hi 63)sp_i(+(sym-addr\"rt_proc_tab\")(shl slot 5)))(
+  call-void\"rt_w1s_proc_lock\")($x11(!=($x6 sp_i 0)hi)(call-void\"rt_w1s_proc_unlock\")($x45 job 88 5)(ret)
+  )($x9(fd($x6 sp_i 24)pid($x6 sp_i 8))($x11(< fd 0)(call-void\"rt_w1s_proc_unlock\")($x45 job 88 1)(ret))(
+  $x11(!=(shr fd 32)0)(call-void\"rt_w1s_proc_unlock\")($x45 job 88 3)(ret))(let((dupfd i64(sys fcntl fd
+  1030 0)))($x11(< dupfd 0)(call-void\"rt_w1s_proc_unlock\")($x45 job 88 1)(ret))(xadd i64(i64->ptr(+(
+  sym-addr\"acr_dio_proc_refs\")(shl slot 3)))0 1)(call-void\"rt_w1s_proc_unlock\")(call
+  \"rt_acr_dio_publish_child\"job pid)(call-void\"rt_acr_dio_fd_read_line\"dupfd hi sb_rem job)(sys-void
+  close dupfd)(call-void\"rt_acr_dio_unpublish_child\"job)(xadd i64(i64->ptr(+(sym-addr\"acr_dio_proc_refs\"
+  )(shl slot 3)))0 -1)(if(!=(call\"rt_acr_dio_cancelled\"job)0)(progn(if(==($x6 job 88)0)($x9(rbuf($x6 job
+  56)rcap($x6 job 72))(if(and(!= rbuf 0)(> rcap 0))(sys-void munmap rbuf rcap))))($x3(i64->ptr job)56 0 64 0
+  72 0 80 0)(call-void\"rt_acr_dio_cancel_proc\"job hi)($x45 job 88 6)))))))"))
 
 ;; Emit shared write helpers, termination, and the proc-wait operation.
 (def- xa-acr-dio-pool-proc-wait ()
-  '(
-    (routine "rt_acr_dio_write_nonblock" (($x7 fd buf n))
-      ->
-      (i64 i64)
-      (attrs noguard)
-      (let ((off i64 0))
-        (while (< off n)
-          (let
-            ((rc i64 (sys write fd (+ buf off) (- n off))))
-            (if (== rc -4) (continue))
-            (if (== rc -11) (ret 1 off))
-            (if (<= rc 0) (ret -1 off))
-            (set! off (+ off rc))))
-        (ret 0 off)))
-    (routine "rt_acr_dio_write_all" (($x7 fd buf n job))
-      i64
-      (let ((off i64 0))
-        (while (< off n)
-          (if (!= (call "rt_acr_dio_cancelled" job) 0) (ret -1))
-          (let
-            ((rc i64 (sys write fd (+ buf off) (- n off))))
-            (if (== rc -4) (continue))
-            ($x11 (== rc -11) ($x13 (call "rt_acr_dio_wait_fd" fd 4 job) (ret -1)) (continue))
-            (if (<= rc 0) (ret -1))
-            (set! off (+ off rc))))
-        (ret 0)))
-    (routine "rt_acr_dio_cancel_proc" (($x7 job hi))
-      ->
-      ()
-      (attrs noguard)
-      ($x9
-        (a0 ($x6 job 24) r0 (load i64 (i64->ptr job) 56) e0 (load i64 (i64->ptr job) 88))
-        ($x45 job 24 hi)
-        (call-void "rt_acr_dio_exec_proc_wait" job)
-        ($x3 (i64->ptr job) 24 a0 56 r0 88 e0)))
-    (routine "rt_acr_dio_exec_proc_wait" ((job i64))
-      ->
-      ()
-      (attrs noguard)
-      ($x8
-        (hi ($x6 job 24) slot (and hi 63) sp_i (+ (sym-addr "rt_proc_tab") (shl slot 5)))
-        (call-void "rt_w1s_proc_lock")
-        ($x11 (!= (load i64 (i64->ptr sp_i) 0) hi)
-          (call-void "rt_w1s_proc_unlock")
-          ($x45 job 88 5)
-          (ret))
-        ($x8
-          (pid ($x6 sp_i 8)
-            in_w
-            ($x6 sp_i 16)
-            out_raw
-            ($x6 sp_i 24)
-            out_r
-            (if (< out_raw 0) -1 (and out_raw 2147483647)))
-          ($x3 (i64->ptr sp_i) 0 -1 8 0 16 -1 24 -1)
-          (call-void "rt_w1s_proc_unlock") (call "rt_acr_dio_publish_child" job pid)
-          (if (>= in_w 0) (sys-void close in_w))
-          (if (>= out_r 0)
-            (let ((dbuf i64 (ptr->i64 (alloca 2048))))
-              (while (== 1 1)
-                (if (!= (call "rt_acr_dio_cancelled" job) 0) (break))
-                (let ((rc i64 (sys read out_r dbuf 2048)))
-                  (if (== rc -4) (continue))
-                  ($x11 (== rc -11) ($x13 (call "rt_acr_dio_wait_fd" out_r 1 job) (break)) (continue))
-                  (if (<= rc 0) (break))))))
-          ($x9 (wst (ptr->i64 (alloca 8)) wrc 0)
-            ($x45 wst 0 0)
-            (set! wrc (call "rt_acr_dio_reap_child" job pid wst slot))
-            (if (>= out_r 0) (sys-void close out_r))
-            (call-void "rt_w1s_proc_lock")
-            ($x45 sp_i 0 0)
-            (call-void "rt_w1s_proc_unlock")
-            ($x11 (< wrc 0) ($x45 job 88 1) (ret))
-            ($x8
-              (status
-                (and (sext i64 (load i32 (i64->ptr wst) 0)) 65535)
-                sig
-                (and status 127)
-                code
-                (if (== sig 0) (and (shr status 8) 255) (+ 128 sig)))
-              ($x3 (i64->ptr job) 56 code 88 0))))))))
+  (xa-std-parse-lisp
+    "(routine\"rt_acr_dio_write_nonblock\"(($x7 fd buf n))->(i64 i64)(attrs noguard)(let((off i64 0))(while(
+  < off n)(let((rc i64(sys write fd(+ buf off)(- n off))))(if(== rc -4)(continue))(if(== rc -11)(ret 1 off))
+  (if(<= rc 0)(ret -1 off))($x23 off rc)))(ret 0 off)))(routine\"rt_acr_dio_write_all\"(($x7 fd buf n job))
+  i64(let((off i64 0))(while(< off n)($x14(!=(call\"rt_acr_dio_cancelled\"job)0)-1)(let((rc i64(sys write fd
+  (+ buf off)(- n off))))(if(== rc -4)(continue))($x11(== rc -11)($x13(call\"rt_acr_dio_wait_fd\"fd 4 job)(
+  ret -1))(continue))($x14(<= rc 0)-1)($x23 off rc)))(ret 0)))(routine\"rt_acr_dio_cancel_proc\"(($x7 job hi
+  ))->()(attrs noguard)($x9(a0($x6 job 24)r0($x6 job 56)e0($x6 job 88))($x45 job 24 hi)(call-void
+  \"rt_acr_dio_exec_proc_wait\"job)($x3(i64->ptr job)24 a0 56 r0 88 e0)))(routine
+  \"rt_acr_dio_exec_proc_wait\"((job i64))->()(attrs noguard)($x8(hi($x6 job 24)slot(and hi 63)sp_i(+(
+  sym-addr\"rt_proc_tab\")(shl slot 5)))(call-void\"rt_w1s_proc_lock\")($x11(!=($x6 sp_i 0)hi)(call-void
+  \"rt_w1s_proc_unlock\")($x45 job 88 5)(ret))($x8(pid($x6 sp_i 8)in_w($x6 sp_i 16)out_raw($x6 sp_i 24)out_r
+  (if(< out_raw 0)-1(and out_raw 2147483647)))($x3(i64->ptr sp_i)0 -1 8 0 16 -1 24 -1)(call-void
+  \"rt_w1s_proc_unlock\")(call\"rt_acr_dio_publish_child\"job pid)(if(>= in_w 0)(sys-void close in_w))(if(>=
+  out_r 0)(let((dbuf i64(ptr->i64(alloca 2048))))(while(== 1 1)(if(!=(call\"rt_acr_dio_cancelled\"job)0)(
+  break))(let((rc i64(sys read out_r dbuf 2048)))(if(== rc -4)(continue))($x11(== rc -11)($x13(call
+  \"rt_acr_dio_wait_fd\"out_r 1 job)(break))(continue))(if(<= rc 0)(break))))))($x9(wst(ptr->i64(alloca 8))
+  wrc 0)($x45 wst 0 0)(set! wrc(call\"rt_acr_dio_reap_child\"job pid wst slot))(if(>= out_r 0)(sys-void
+  close out_r))(call-void\"rt_w1s_proc_lock\")($x45 sp_i 0 0)(call-void\"rt_w1s_proc_unlock\")($x11(< wrc 0)
+  ($x45 job 88 1)(ret))($x8(status(and(sext i64(load i32(i64->ptr wst)0))65535)sig(and status 127)code(if(==
+  sig 0)(and(shr status 8)255)(+ 128 sig)))($x3(i64->ptr job)56 code 88 0))))))"))
 
 ;; Emit slow-lane stream writes and cooperative queue yielding.
 (def- xa-acr-dio-pool-write-slow ()
@@ -1334,48 +1020,19 @@
 
 ;; Emit the cancellable lock wait and filesystem sync operations for fd jobs.
 (def- xa-acr-dio-pool-fd ()
-  '(
-    (routine "rt_acr_dio_flock_identity" (($x7 job fd capture))
-      i64
-      (impl (apple (ret -9))
-        (portable
-          (let ((st ptr (alloca 144)))
-            ($x12 (sys fstat fd (ptr->i64 st)) (ret -9))
-            ($x9
-              (dev (load i64 st 0) ino (load i64 st 8))
-              ($x12 capture
-                (progn ($x3 (i64->ptr job) 40 dev 48 ino))
-                (if (or (!= dev (load i64 (i64->ptr job) 40)) (!= ino (load i64 (i64->ptr job) 48))) (ret -9)))
-              (ret 0))))))
-    (routine "rt_acr_dio_flock_wait" (($x7 job fd op))
-      i64
-      (let ((rc i64 -4))
-        (while (== rc -4)
-          ($x14 (!= (call "rt_acr_dio_cancelled" job) 0) -125)
-          (impl (acr-lib ($x14 (!= (load-acq i64 (i64->ptr (sym-addr "acr_lib_stopping")) 0) 0) -125)))
-          ($x12 (call "rt_acr_dio_flock_identity" job fd 0) (ret -9))
-          (set! rc (sys flock fd op)))
-        (ret rc)))
-    (routine "rt_acr_dio_sync_dir" ((cpath i64))
-      i64
-      ($x9
-        (flags (if (== (arch-id) 0) 589824 540672) fd -4 rc -4)
-        (while (== fd -4) (set! fd (sys openat -100 cpath flags 0)))
-        (if (< fd 0) (ret fd))
-        (while (== rc -4) (set! rc (sys fsync fd)))
-        (sys-void close fd)
-        (ret rc)))
-    (routine "rt_acr_dio_exec_fd" (($x7 job op arg0 arg1))
-      ->
-      ()
-      (attrs noguard)
-      (let ((rc i64 -4))
-        (if (== op 23)
-          (set! rc (call "rt_acr_dio_flock_wait" job arg0 arg1))
-          (if (== op 24)
-            (while (== rc -4) (set! rc (sys fdatasync arg0)))
-            (set! rc (call "rt_acr_dio_sync_dir" arg0))))
-        ($x45 job 56 rc)))))
+  (xa-std-parse-lisp
+    "(routine\"rt_acr_dio_flock_identity\"(($x7 job fd capture))i64(impl(apple(ret -9))(portable(let((st ptr
+  (alloca 144)))($x12(sys fstat fd(ptr->i64 st))(ret -9))($x9(dev(load i64 st 0)ino(load i64 st 8))($x12
+  capture(progn($x3(i64->ptr job)40 dev 48 ino))($x14(or(!= dev($x6 job 40))(!= ino($x6 job 48)))-9))(ret 0)
+  )))))(routine\"rt_acr_dio_flock_wait\"(($x7 job fd op))i64(let((rc i64 -4))(while(== rc -4)($x14(!=(call
+  \"rt_acr_dio_cancelled\"job)0)-125)(impl(acr-lib($x14(!=(load-acq i64(i64->ptr(sym-addr
+  \"acr_lib_stopping\"))0)0)-125)))($x12(call\"rt_acr_dio_flock_identity\"job fd 0)(ret -9))(set! rc(sys
+  flock fd op)))(ret rc)))(routine\"rt_acr_dio_sync_dir\"((cpath i64))i64($x9(flags(if(==(arch-id)0)589824
+  540672)fd -4 rc -4)(while(== fd -4)(set! fd(sys openat -100 cpath flags 0)))($x14(< fd 0)fd)(while(== rc
+  -4)(set! rc(sys fsync fd)))(sys-void close fd)(ret rc)))(routine\"rt_acr_dio_exec_fd\"(($x7 job op arg0
+  arg1))->()(attrs noguard)(let((rc i64 -4))(if(== op 23)(set! rc(call\"rt_acr_dio_flock_wait\"job arg0 arg1
+  ))(if(== op 24)(while(== rc -4)(set! rc(sys fdatasync arg0)))(set! rc(call\"rt_acr_dio_sync_dir\"arg0))))(
+  $x45 job 56 rc)))"))
 
 ;; Emit worker dispatch, splicing op fragments under the same job locals.
 (def- xa-acr-dio-pool-dispatch ()
@@ -1477,191 +1134,64 @@
 
 ;; Emit constant-time FIFO link updates and the wake-free flock requeue.
 (def- xa-acr-dio-pool-queues ()
-  '(
-    (routine "rt_acr_dio_append_locked" (($x7 job head tail))
-      ->
-      ()
-      (attrs noguard)
-      ($x45 job 0 0)
-      ($x9 (prev ($x6 tail 0)) (if (== prev 0) ($x45 head 0 job) ($x45 prev 0 job)))
-      ($x45 tail 0 job))
-    (routine "rt_acr_dio_unlink_locked" (($x7 job prev head tail))
-      ->
-      ()
-      (attrs noguard)
-      ($x9 (next ($x6 job 0))
-        ($x45 job 0 0)
-        ($x45 (if (== prev 0) head prev) 0 next)
-        (if (== next 0) ($x45 tail 0 prev))))
-    (routine "rt_acr_dio_retry_head_locked" ()
-      ->
-      (i64 i64 i64)
-      (attrs noguard)
-      ($x8
-        (short_head (sym-addr "acr_dio_d_head")
-          long_head
-          (sym-addr "acr_dio_d_backoff_head")
-          short_job
-          ($x6 short_head 0)
-          long_job
-          ($x6 long_head 0))
-        (if
-          (or (== long_job 0) (and (!= short_job 0) (<= ($x6 short_job 96) ($x6 long_job 96))))
-          (ret short_job short_head (sym-addr "acr_dio_d_tail")))
-        (ret long_job long_head (sym-addr "acr_dio_d_backoff_tail"))))
-    (routine "rt_acr_dio_defer_flock" ((job i64))
-      i64
-      ($x9
-        (qlk (sym-addr "acr_dio_q_lock") dcnt (sym-addr "acr_dio_deferred"))
-        (call-void "rt_spin_lock" qlk)
-        (let ((now i64 (call "rt_acr_now_ns")))
-          (if (>= now 0)
-            ($x8
-              (n ($x6 dcnt 0) step (load i64 (i64->ptr job) 104))
-              (if (< step 4) ($x45 job 104 (+ step 1)))
-              (if (or (< step 4) (== n 0))
-                (progn
-                  ($x45 job 96 (+ now 5000000))
-                  (call-void "rt_acr_dio_append_locked" job (sym-addr "acr_dio_d_head") (sym-addr "acr_dio_d_tail")))
-                (progn
-                  ($x45 job 96 (+ now 25000000))
-                  (call-void "rt_acr_dio_append_locked" job (sym-addr "acr_dio_d_backoff_head")
-                    (sym-addr "acr_dio_d_backoff_tail"))))
-              ($x48 dcnt 0 (+ n 1))))
-          (call-void "rt_spin_unlock" qlk)
-          (ret (if (< now 0) now 0)))))))
+  (xa-std-parse-lisp
+    "(routine\"rt_acr_dio_append_locked\"(($x7 job head tail))->()(attrs noguard)($x45 job 0 0)($x9(prev($x6
+  tail 0))(if(== prev 0)($x45 head 0 job)($x45 prev 0 job)))($x45 tail 0 job))(routine
+  \"rt_acr_dio_unlink_locked\"(($x7 job prev head tail))->()(attrs noguard)($x9(next($x6 job 0))($x45 job 0
+  0)($x45(if(== prev 0)head prev)0 next)(if(== next 0)($x45 tail 0 prev))))(routine
+  \"rt_acr_dio_retry_head_locked\"()->(i64 i64 i64)(attrs noguard)($x8(short_head(sym-addr\"acr_dio_d_head\"
+  )long_head(sym-addr\"acr_dio_d_backoff_head\")short_job($x6 short_head 0)long_job($x6 long_head 0))(if(or(
+  == long_job 0)(and(!= short_job 0)(<=($x6 short_job 96)($x6 long_job 96))))(ret short_job short_head(
+  sym-addr\"acr_dio_d_tail\")))(ret long_job long_head(sym-addr\"acr_dio_d_backoff_tail\"))))(routine
+  \"rt_acr_dio_defer_flock\"((job i64))i64($x9(qlk(sym-addr\"acr_dio_q_lock\")dcnt(sym-addr
+  \"acr_dio_deferred\"))(call-void\"rt_spin_lock\"qlk)(let((now i64(call\"rt_acr_now_ns\")))(if(>= now 0)(
+  $x8(n($x6 dcnt 0)step($x6 job 104))(if(< step 4)($x45 job 104(+ step 1)))(if(or(< step 4)(== n 0))(progn(
+  $x45 job 96(+ now 5000000))(call-void\"rt_acr_dio_append_locked\"job(sym-addr\"acr_dio_d_head\")(sym-addr
+  \"acr_dio_d_tail\")))(progn($x45 job 96(+ now 25000000))(call-void\"rt_acr_dio_append_locked\"job(sym-addr
+  \"acr_dio_d_backoff_head\")(sym-addr\"acr_dio_d_backoff_tail\"))))($x48 dcnt 0(+ n 1))))(call-void
+  \"rt_spin_unlock\"qlk)(ret(if(< now 0)now 0)))))"))
 
 ;; Emit the shared worker loop, including the slow lane's exclusive retry role.
 (def- xa-acr-dio-pool-worker ()
-  '(
-    (routine "rt_acr_dio_worker_loop" (($x7 lane wid))
-      ->
-      ()
-      (attrs noguard)
-      ($x9
-        (qlk
-          ($x12 lane (sym-addr "acr_dio_fast_q_lock") (sym-addr "acr_dio_q_lock"))
-          qhd
-          ($x12 lane (sym-addr "acr_dio_fast_q_head") (sym-addr "acr_dio_q_head"))
-          qtl
-          ($x12 lane (sym-addr "acr_dio_fast_q_tail") (sym-addr "acr_dio_q_tail"))
-          qft
-          ($x12 lane (sym-addr "acr_dio_fast_q_futex") (sym-addr "acr_dio_q_futex"))
-          qcnt
-          ($x12 lane (sym-addr "acr_dio_fast_queued") (sym-addr "acr_dio_queued"))
-          rcnt
-          ($x12 lane (sym-addr "acr_dio_fast_running") (sym-addr "acr_dio_running"))
-          bcnt
-          ($x12 lane (sym-addr "acr_dio_fast_readers") (sym-addr "acr_dio_readers"))
-          bcap
-          ($x12 lane 24 56)
-          dcnt
-          (sym-addr "acr_dio_deferred")
-          owner
-          (sym-addr "acr_dio_retry_owner")
-          ts
-          (ptr->i64 (alloca 16))
-          token
-          (+ wid 1)
-          last_ready
-          0)
-        (while (== 1 1)
-          ($x9
-            (job 0 first 0 dhead
-              0
-              dtail
-              0
-              flock_ns
-              0
-              prev
-              0
-              blk
-              0
-              can_cancel
-              0
-              wait_ns
-              0
-              wake_retry
-              0
-              stopping
-              0
-              seq
-              0
-              picked_cnt
-              qcnt)
-            (call-void "rt_spin_lock" qlk)
-            ($x13 lane
-              ($x9 (who ($x6 owner 0))
-                (if
-                  (or (== who 0) (== who token) (== who (- 0 token)))
-                  ($x13 ($x6 dcnt 0)
-                    ($x12 who ($x45 owner 0 0))
-                    (let-mv
-                      ((head_job i64) (head_cell i64) (tail_cell i64))
-                      (call "rt_acr_dio_retry_head_locked")
-                      ($x10 first head_job dhead head_cell dtail tail_cell)
-                      (let ((now i64 (call "rt_acr_now_ns"))) ($x15 (>= now 0) flock_ns (- ($x6 first 96) now))))))))
-            ($x11
-              (or (== last_ready 0) (== first 0) (> flock_ns 0)) (set! job ($x6 qhd 0))
-              (while (!= job 0)
-                (set! blk (call "rt_acr_dio_job_blocking" job))
-                (if (== blk 0) (break))
-                ($x11 (!= (call "rt_acr_dio_cancelled" job) 0) (set! can_cancel 1) (break))
-                (if (< (load-acq i64 (i64->ptr bcnt) 0) bcap) (break))
-                ($x10 prev job job ($x6 job 0))))
-            ($x12 job
-              (progn (set! last_ready 1)
-                (call-void "rt_acr_dio_unlink_locked" job prev qhd qtl)
-                ($x11 (!= first 0) ($x45 owner 0 0) (set! wake_retry 1) (xadd i64 (i64->ptr qft) 0 1)))
-              (progn
-                (set! seq (load-acq i64 (i64->ptr qft) 0))
-                (impl (acr-lib (set! stopping (load-acq i64 (i64->ptr (sym-addr "acr_lib_stopping")) 0))))
-                ($x13 first ($x15 (!= prev 0) wait_ns 20000000)
-                  (if (or (!= stopping 0) (<= flock_ns 0))
-                    (progn ($x10 job first blk 0 last_ready 0)
-                      ($x45 owner 0 token)
-                      (set! picked_cnt dcnt)
-                      (call-void "rt_acr_dio_unlink_locked" job 0 dhead dtail))
-                    (progn
-                      ($x45 owner 0 (- 0 token))
-                      (set! wait_ns (if (> flock_ns 5000000) 5000000 flock_ns)))))))
-            ($x12 job
-              (progn
-                ($x48 picked_cnt 0 (- ($x6 picked_cnt 0) 1))
-                (xadd i64 (i64->ptr rcnt) 0 1)
-                (if (and (!= blk 0) (== can_cancel 0)) (xadd i64 (i64->ptr bcnt) 0 1))))
-            (call-void "rt_spin_unlock" qlk)
-            ($x12 wake_retry (sys-void futex qft 129 1 0 0 0))
-            ($x13 job
-              (progn ($x12 stopping (break))
-                (if (> wait_ns 0)
-                  (progn ($x3 (i64->ptr ts) 0 0 8 wait_ns) (sys-void futex qft 128 seq ts 0 0))
-                  (sys-void futex qft 128 seq 0 0 0))
-                (continue)))
-            ($x9 (act (load i64 (i64->ptr job) 8))
-              ($x48 job 120 -1)
-              ($x12 can_cancel (call-void "rt_acr_dio_cancel_job" job) (call-void "rt_acr_dio_exec_job" job))
-              (xadd i64 (i64->ptr rcnt) 0 -1)
-              (if (and (!= blk 0) (== can_cancel 0)) (xadd i64 (i64->ptr bcnt) 0 -1))
-              (if
-                (and (== lane 0) (== ($x6 job 16) 23) (== (load i64 (i64->ptr job) 56) -11))
-                ($x9 (rc (call "rt_acr_dio_defer_flock" job))
-                  (if (== rc 0) (continue))
-                  ($x45 job 56 rc)))
-              (xadd i64 (i64->ptr act) 208 1)
-              ($x48 job 120 1)
-              (call-void "rt_acr_wake_from_io" act)
-              (call-void "rt_acr_desc_release" act))))))))
+  (xa-std-parse-lisp
+    "(routine\"rt_acr_dio_worker_loop\"(($x7 lane wid))->()(attrs noguard)($x9(qlk($x12 lane(sym-addr
+  \"acr_dio_fast_q_lock\")(sym-addr\"acr_dio_q_lock\"))qhd($x12 lane(sym-addr\"acr_dio_fast_q_head\")(
+  sym-addr\"acr_dio_q_head\"))qtl($x12 lane(sym-addr\"acr_dio_fast_q_tail\")(sym-addr\"acr_dio_q_tail\"))qft
+  ($x12 lane(sym-addr\"acr_dio_fast_q_futex\")(sym-addr\"acr_dio_q_futex\"))qcnt($x12 lane(sym-addr
+  \"acr_dio_fast_queued\")(sym-addr\"acr_dio_queued\"))rcnt($x12 lane(sym-addr\"acr_dio_fast_running\")(
+  sym-addr\"acr_dio_running\"))bcnt($x12 lane(sym-addr\"acr_dio_fast_readers\")(sym-addr\"acr_dio_readers\")
+  )bcap($x12 lane 24 56)dcnt(sym-addr\"acr_dio_deferred\")owner(sym-addr\"acr_dio_retry_owner\")ts(ptr->i64(
+  alloca 16))token(+ wid 1)last_ready 0)(while(== 1 1)($x9(job 0 first 0 dhead 0 dtail 0 flock_ns 0 prev 0
+  blk 0 can_cancel 0 wait_ns 0 wake_retry 0 stopping 0 seq 0 picked_cnt qcnt)(call-void\"rt_spin_lock\"qlk)(
+  $x13 lane($x9(who($x6 owner 0))(if(or(== who 0)(== who token)(== who(- 0 token)))($x13($x6 dcnt 0)($x12
+  who($x45 owner 0 0))(let-mv((head_job i64)(head_cell i64)(tail_cell i64))(call
+  \"rt_acr_dio_retry_head_locked\")($x10 first head_job dhead head_cell dtail tail_cell)(let((now i64(call
+  \"rt_acr_now_ns\")))($x15(>= now 0)flock_ns(-($x6 first 96)now))))))))($x11(or(== last_ready 0)(== first 0
+  )(> flock_ns 0))(set! job($x6 qhd 0))(while(!= job 0)(set! blk(call\"rt_acr_dio_job_blocking\"job))(if(==
+  blk 0)(break))($x11(!=(call\"rt_acr_dio_cancelled\"job)0)(set! can_cancel 1)(break))(if(<(load-acq i64(
+  i64->ptr bcnt)0)bcap)(break))($x10 prev job job($x6 job 0))))($x12 job(progn(set! last_ready 1)(call-void
+  \"rt_acr_dio_unlink_locked\"job prev qhd qtl)($x11(!= first 0)($x45 owner 0 0)(set! wake_retry 1)(xadd i64
+  (i64->ptr qft)0 1)))(progn(set! seq(load-acq i64(i64->ptr qft)0))(impl(acr-lib(set! stopping(load-acq i64(
+  i64->ptr(sym-addr\"acr_lib_stopping\"))0))))($x13 first($x15(!= prev 0)wait_ns 20000000)(if(or(!= stopping
+  0)(<= flock_ns 0))(progn($x10 job first blk 0 last_ready 0)($x45 owner 0 token)(set! picked_cnt dcnt)(
+  call-void\"rt_acr_dio_unlink_locked\"job 0 dhead dtail))(progn($x45 owner 0(- 0 token))(set! wait_ns(if(>
+  flock_ns 5000000)5000000 flock_ns)))))))($x12 job(progn($x48 picked_cnt 0(-($x6 picked_cnt 0)1))(xadd i64(
+  i64->ptr rcnt)0 1)(if(and(!= blk 0)(== can_cancel 0))(xadd i64(i64->ptr bcnt)0 1))))(call-void
+  \"rt_spin_unlock\"qlk)($x12 wake_retry(sys-void futex qft 129 1 0 0 0))($x13 job(progn($x12 stopping(break
+  ))(if(> wait_ns 0)(progn($x3(i64->ptr ts)0 0 8 wait_ns)(sys-void futex qft 128 seq ts 0 0))(sys-void futex
+  qft 128 seq 0 0 0))(continue)))($x9(act($x6 job 8))($x48 job 120 -1)($x12 can_cancel(call-void
+  \"rt_acr_dio_cancel_job\"job)(call-void\"rt_acr_dio_exec_job\"job))(xadd i64(i64->ptr rcnt)0 -1)(if(and(!=
+  blk 0)(== can_cancel 0))(xadd i64(i64->ptr bcnt)0 -1))(if(and(== lane 0)(==($x6 job 16)23)(==($x6 job 56)
+  -11))($x9(rc(call\"rt_acr_dio_defer_flock\"job))(if(== rc 0)(continue))($x45 job 56 rc)))(xadd i64(
+  i64->ptr act)208 1)($x48 job 120 1)(call-void\"rt_acr_wake_from_io\"act)(call-void\"rt_acr_desc_release\"
+  act))))))"))
 
 ;; Emit the native entrypoints for the two dirty lanes.
 (def- xa-acr-dio-pool-worker-entries ()
-  '(
-    (routine "rt_acr_dio_worker_entry" ((wid i64)) -> () (attrs noguard) (tailcall "rt_acr_dio_worker_loop" 0 wid))
-    (routine "rt_acr_dio_fast_worker_entry" ((wid i64))
-      ->
-      ()
-      (attrs noguard)
-      (tailcall "rt_acr_dio_worker_loop" 1 wid))))
+  (xa-std-parse-lisp
+    "(routine\"rt_acr_dio_worker_entry\"((wid i64))->()(attrs noguard)(tailcall\"rt_acr_dio_worker_loop\"0
+  wid))(routine\"rt_acr_dio_fast_worker_entry\"((wid i64))->()(attrs noguard)(tailcall
+  \"rt_acr_dio_worker_loop\"1 wid))"))
 
 ;; Emit the per-lane lazy pool initialization routines.
 (def- xa-acr-dio-pool-init ()
@@ -1671,48 +1201,22 @@
 
 ;; Emit the job enqueue, actor park, and final completion handshake.
 (def- xa-acr-dio-pool-submit ()
-  '(
-    (routine "rt_acr_dio_enqueue" (($x7 job fast))
-      ->
-      ()
-      (attrs noguard)
-      ($x9
-        (qlk
-          (if (!= fast 0) (sym-addr "acr_dio_fast_q_lock") (sym-addr "acr_dio_q_lock"))
-          qhd
-          (if (!= fast 0) (sym-addr "acr_dio_fast_q_head") (sym-addr "acr_dio_q_head"))
-          qtl
-          (if (!= fast 0) (sym-addr "acr_dio_fast_q_tail") (sym-addr "acr_dio_q_tail"))
-          qft
-          (if (!= fast 0) (sym-addr "acr_dio_fast_q_futex") (sym-addr "acr_dio_q_futex"))
-          qcnt
-          (if (!= fast 0) (sym-addr "acr_dio_fast_queued") (sym-addr "acr_dio_queued")))
-        (call-void "rt_spin_lock" qlk) (call-void "rt_acr_dio_append_locked" job qhd qtl)
-        ($x48 qcnt 0 (+ ($x6 qcnt 0) 1))
-        (xadd i64 (i64->ptr qft) 0 1)
-        (call-void "rt_spin_unlock" qlk)
-        (sys-void futex qft 129 1 0 0 0)))
-    (routine "rt_acr_dio_submit_and_wait" (($x7 act job))
-      ->
-      ()
-      (attrs noguard)
-      ($x9
-        (fast (call "rt_acr_dio_op_is_fast" ($x6 job 16)))
-        (if (!= fast 0) (call-void "rt_acr_dio_fast_ensure") (call-void "rt_acr_dio_ensure"))
-        ($x3 (i64->ptr job) 8 act 120 0)
-        ($x48 act 216 0)
-        ($x9 (mlk (+ act 64) tc 0)
-          (call-void "rt_spin_lock" mlk) (set! tc (load i64 (i64->ptr act) 32))
-          (if (!= tc 0) ($x48 (+ tc 122984) 0 job))
-          (call-void "rt_spin_unlock" mlk))
-        (call-void "rt_acr_dio_enqueue" job fast)
-        (if (!= fast 0) (call-void "rt_acr_dio_fast_maybe_grow") (call-void "rt_acr_dio_maybe_grow"))
-        (while (!= (load-acq i64 (i64->ptr job) 120) 1) (call-void "rt_acr_park_wait_io" act))
-        ($x9 (mlk (+ act 64) tc 0)
-          (call-void "rt_spin_lock" mlk) (set! tc (load i64 (i64->ptr act) 32))
-          (if (!= tc 0)
-            (if (== (load-acq i64 (i64->ptr (+ tc 122984)) 0) job) ($x48 (+ tc 122984) 0 0)))
-          (call-void "rt_spin_unlock" mlk))))))
+  (xa-std-parse-lisp
+    "(routine\"rt_acr_dio_enqueue\"(($x7 job fast))->()(attrs noguard)($x9(qlk(if(!= fast 0)(sym-addr
+  \"acr_dio_fast_q_lock\")(sym-addr\"acr_dio_q_lock\"))qhd(if(!= fast 0)(sym-addr\"acr_dio_fast_q_head\")(
+  sym-addr\"acr_dio_q_head\"))qtl(if(!= fast 0)(sym-addr\"acr_dio_fast_q_tail\")(sym-addr\"acr_dio_q_tail\")
+  )qft(if(!= fast 0)(sym-addr\"acr_dio_fast_q_futex\")(sym-addr\"acr_dio_q_futex\"))qcnt(if(!= fast 0)(
+  sym-addr\"acr_dio_fast_queued\")(sym-addr\"acr_dio_queued\")))(call-void\"rt_spin_lock\"qlk)(call-void
+  \"rt_acr_dio_append_locked\"job qhd qtl)($x48 qcnt 0(+($x6 qcnt 0)1))(xadd i64(i64->ptr qft)0 1)(call-void
+  \"rt_spin_unlock\"qlk)(sys-void futex qft 129 1 0 0 0)))(routine\"rt_acr_dio_submit_and_wait\"(($x7 act
+  job))->()(attrs noguard)($x9(fast(call\"rt_acr_dio_op_is_fast\"($x6 job 16)))(if(!= fast 0)(call-void
+  \"rt_acr_dio_fast_ensure\")(call-void\"rt_acr_dio_ensure\"))($x3(i64->ptr job)8 act 120 0)($x48 act 216 0)
+  ($x9(mlk(+ act 64)tc 0)(call-void\"rt_spin_lock\"mlk)(set! tc($x6 act 32))(if(!= tc 0)($x48(+ tc 122984)0
+  job))(call-void\"rt_spin_unlock\"mlk))(call-void\"rt_acr_dio_enqueue\"job fast)(if(!= fast 0)(call-void
+  \"rt_acr_dio_fast_maybe_grow\")(call-void\"rt_acr_dio_maybe_grow\"))(while(!=(load-acq i64(i64->ptr job)
+  120)1)(call-void\"rt_acr_park_wait_io\"act))($x9(mlk(+ act 64)tc 0)(call-void\"rt_spin_lock\"mlk)(set! tc(
+  $x6 act 32))(if(!= tc 0)(if(==(load-acq i64(i64->ptr(+ tc 122984))0)job)($x48(+ tc 122984)0 0)))(call-void
+  \"rt_spin_unlock\"mlk))))"))
 
 ;; Collect detached-buffer, job, and worker routines in declaration order.
 (def xa-acr-dio-pool-routines ()

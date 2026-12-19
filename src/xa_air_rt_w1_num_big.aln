@@ -22,9 +22,8 @@
 
     ;; Count the leading ASCII whitespace bytes (space, LF, TAB, CR) of buf[0..n) that string->number skips.
     (parse-s "rt_w1n_ws_prefix" ((buf i64) (n i64)) (i64) (attrs noguard)
-      "(routine \"rt_w1n_ws_prefix\" ((buf i64) (n i64)) -> (i64) (attrs noguard) (let ((i i64 0)) (while
-        (< i n) (let ((c i64 (zext i64 (load i8 (i64->ptr buf) i)))) (if (and (!= c 32) (!= c 10) (!= c 9)
-        (!= c 13)) (break)) (set! i (+ i 1)))) (ret i)))")
+      "(routine\"rt_w1n_ws_prefix\"((buf i64)(n i64))->(i64)(attrs noguard)(let((i i64 0))(while(< i n)(let(
+  (c i64($x5(i64->ptr buf)i)))(if(and(!= c 32)(!= c 10)(!= c 9)(!= c 13))(break))($x23 i 1)))(ret i)))")
 
     ;; Tier-1 sandbox fuel for string->number's whitespace skip: one unit per skipped byte plus the terminating step,
     ;; so a long whitespace run cannot outrun the fuel limit. Callers invoke it only in sandbox mode 2.
@@ -33,10 +32,9 @@
       (call-void "rt_w1n_sb_charge" (+ (call "rt_w1n_ws_prefix" buf n) 1)))
 
     (parse-s "rt_w1n_sb_charge" ((cost i64)) () (attrs noguard)
-      "(routine \"rt_w1n_sb_charge\" ((cost i64)) -> () (attrs noguard) (let ((tc i64 (tc-load base))) (if
-        (== (load i64 (i64->ptr (+ tc 320)) 0) 2) (let ((cur i64 (load i64 (i64->ptr (+ tc 328)) 0))) (if
-        (< cur cost) (progn (store i64 (i64->ptr (+ tc 328)) 0 -1) (call-void \"rt_sandbox_fuel_err\")
-        (ret))) (store i64 (i64->ptr (+ tc 328)) 0 (- cur cost))))))")
+      "(routine\"rt_w1n_sb_charge\"((cost i64))->()(attrs noguard)(let((tc i64(tc-load base)))(if(==($x6(+
+  tc 320)0)2)(let((cur i64($x6(+ tc 328)0)))(if(< cur cost)(progn($x45(+ tc 328)0 -1)(call-void
+  \"rt_sandbox_fuel_err\")(ret)))($x45(+ tc 328)0(- cur cost))))))")
 
     ;; BigInt object layout (Tag 6):
     ;;   +0:  header = (totb << 8) | 48
@@ -46,71 +44,65 @@
     ;; Allocate the frequent tiny BigInts without entering the guarded allocator frame.
     ;; The cold path keeps bounds checks, sandbox accounting, and GC unchanged.
     (parse-s "rt_alloc_big" ((nlimbs i64) (sign i64)) (val) (attrs noguard)
-      "(routine \"rt_alloc_big\" ((nlimbs i64) (sign i64)) -> (val) (attrs noguard) (if (and (u<= nlimbs 4)
-        (u>= nlimbs 1) (!= (tc-load sandbox) 2)) (let* ((totb i64 (and (+ (shl nlimbs 2) 31) -8)) (p i64
-        (hp-get)) (end i64 (+ p totb))) (if (and (u>= end p) (u<= end (hl-get))) (let ((pp ptr (i64->ptr
-        p))) (hp-set end) (store i64 pp 0 (or (shl totb 8) 48)) (store i64 pp 8 sign) (store i64 pp 16
-        nlimbs) (store i64 pp 24 0) (if (u> nlimbs 2) (store i64 pp 32 0)) (ret (i64->val (or p 6)))))))
-        (tailcall \"rt_w1n_alloc_big_slow\" nlimbs sign))")
+      "(routine\"rt_alloc_big\"((nlimbs i64)(sign i64))->(val)(attrs noguard)(if(and(u<= nlimbs 4)(u>=
+  nlimbs 1)(!=(tc-load sandbox)2))(let*((totb i64(and(+(shl nlimbs 2)31)-8))(p i64(hp-get))(end i64(+ p totb
+  )))(if(and(u>= end p)(u<= end(hl-get)))(let((pp ptr(i64->ptr p)))(hp-set end)(store i64 pp 0(or(shl totb 8
+  )48))(store i64 pp 8 sign)(store i64 pp 16 nlimbs)(store i64 pp 24 0)(if(u> nlimbs 2)(store i64 pp 32 0))(
+  ret(i64->val(or p 6)))))))(tailcall\"rt_w1n_alloc_big_slow\"nlimbs sign))")
 
     ;; General BigInt allocation validates size and zeroes every limb and padding word.
     (parse-s "rt_w1n_alloc_big_slow" ((nlimbs i64) (sign i64)) (val) nil
-      "(routine \"rt_w1n_alloc_big_slow\" ((nlimbs i64) (sign i64)) -> (val) (if (or (< nlimbs 0) (> nlimbs
-        134217720)) (progn (call-void \"rt_prim_oob\") (ret (nil)))) (if (and (== (tc-load sandbox) 2) (>
-        nlimbs 4096)) (progn (call-void \"rt_w1n_fatal_sb_mem\") (ret (nil)))) (let* ((totb i64 (and (+ (shl
-        nlimbs 2) 31) -8)) (p i64 (call \"rt_alloc\" totb)) (pp ptr (i64->ptr p))) (store i64 pp 0 (or (shl
-        totb 8) 48)) (store i64 pp 8 sign) (store i64 pp 16 nlimbs) (let ((off i64 24)) (while (u< off
-        totb) (store i64 (i64->ptr (+ p off)) 0 0) (set! off (+ off 8)))) (ret (i64->val (or p 6)))))")
+      "(routine\"rt_w1n_alloc_big_slow\"((nlimbs i64)(sign i64))->(val)(if(or(< nlimbs 0)(> nlimbs 134217720
+  ))(progn(call-void\"rt_prim_oob\")(ret(nil))))(if(and(==(tc-load sandbox)2)(> nlimbs 4096))(progn(
+  call-void\"rt_w1n_fatal_sb_mem\")(ret(nil))))(let*((totb i64(and(+(shl nlimbs 2)31)-8))(p i64(call
+  \"rt_alloc\"totb))(pp ptr(i64->ptr p)))(store i64 pp 0(or(shl totb 8)48))(store i64 pp 8 sign)(store i64
+  pp 16 nlimbs)(let((off i64 24))(while(u< off totb)($x45(+ p off)0 0)($x23 off 8)))(ret(i64->val(or p 6))))
+  )")
 
     ;; BigInt allocation for writers that store every limb: zeroes only the last word (an odd count's padding), with
     ;; a frameless nursery bump. Tiny, out-of-range and sandbox-mode-2 requests go to rt_alloc_big unchanged.
     (parse-s "rt_w1n_alloc_big_raw" ((nlimbs i64) (sign i64)) (val) (attrs noguard)
-      "(routine \"rt_w1n_alloc_big_raw\" ((nlimbs i64) (sign i64)) -> (val) (attrs noguard) (if (or (u<=
-        nlimbs 4) (u> nlimbs 134217720) (== (tc-load sandbox) 2)) (tailcall \"rt_alloc_big\" nlimbs sign))
-        (let* ((totb i64 (and (+ (shl nlimbs 2) 31) -8)) (p i64 (hp-get)) (end i64 (+ p totb))) (if (and
-        (u>= end p) (u<= end (hl-get))) (let ((pp ptr (i64->ptr p))) (hp-set end) (store i64 pp 0 (or (shl
-        totb 8) 48)) (store i64 pp 8 sign) (store i64 pp 16 nlimbs) (store i64 pp (- totb 8) 0) (ret
-        (i64->val (or p 6))))) (tailcall \"rt_w1n_alloc_big_raw_slow\" totb nlimbs sign)))")
+      "(routine\"rt_w1n_alloc_big_raw\"((nlimbs i64)(sign i64))->(val)(attrs noguard)(if(or(u<= nlimbs 4)(u>
+  nlimbs 134217720)(==(tc-load sandbox)2))(tailcall\"rt_alloc_big\"nlimbs sign))(let*((totb i64(and(+(shl
+  nlimbs 2)31)-8))(p i64(hp-get))(end i64(+ p totb)))(if(and(u>= end p)(u<= end(hl-get)))(let((pp ptr(
+  i64->ptr p)))(hp-set end)(store i64 pp 0(or(shl totb 8)48))(store i64 pp 8 sign)(store i64 pp 16 nlimbs)(
+  store i64 pp(- totb 8)0)(ret(i64->val(or p 6)))))(tailcall\"rt_w1n_alloc_big_raw_slow\"totb nlimbs sign))
+  )")
 
     ;; Nursery-full path of rt_w1n_alloc_big_raw: rt_alloc (which may collect), then the same header and last word.
     (parse-s "rt_w1n_alloc_big_raw_slow" ((totb i64) (nlimbs i64) (sign i64)) (val) nil
-      "(routine \"rt_w1n_alloc_big_raw_slow\" ((totb i64) (nlimbs i64) (sign i64)) -> (val) (let* ((p i64
-        (call \"rt_alloc\" totb)) (pp ptr (i64->ptr p))) (store i64 pp 0 (or (shl totb 8) 48)) (store i64 pp
-        8 sign) (store i64 pp 16 nlimbs) (store i64 pp (- totb 8) 0) (ret (i64->val (or p 6)))))")))
+      "(routine\"rt_w1n_alloc_big_raw_slow\"((totb i64)(nlimbs i64)(sign i64))->(val)(let*((p i64(call
+  \"rt_alloc\"totb))(pp ptr(i64->ptr p)))(store i64 pp 0(or(shl totb 8)48))(store i64 pp 8 sign)(store i64
+  pp 16 nlimbs)(store i64 pp(- totb 8)0)(ret(i64->val(or p 6)))))")))
 
 ;; Wave 1 numeric routines rt_big_norm through rt_val_to_i64_checked (part 2 of 14 of xa-air-rt-w1n-big-routines).
 (def- xa-air-rt-w1n-big-part-2 ()
   '(
     (parse-s "rt_big_norm" ((x val)) (val) (attrs noguard)
-      "(routine \"rt_big_norm\" ((x val)) -> (val) (attrs noguard) (let ((w i64 (val->i64 x))) (if (== (and
-        w 7) 0) (ret x)) (let* ((obj i64 (- w 6)) (n i64 (load i64 (i64->ptr obj) 16)) (limbs_p ptr
-        (i64->ptr (+ obj 24)))) (while (> n 0) (let ((top i64 (zext i64 (load i32 limbs_p (* (- n 1)
-        4))))) (if (!= top 0) (break) (set! n (- n 1))))) (if (<= n 0) (ret (i64->val 0))) (store i64
-        (i64->ptr obj) 16 n) (if (> n 2) (ret x)) (let ((u i64 (zext i64 (load i32 limbs_p 0)))) (if (== n
-        2) (set! u (or u (shl (zext i64 (load i32 limbs_p 4)) 32)))) (let ((sign i64 (load i64 (i64->ptr
-        obj) 8))) (if (>= sign 0) (if (u<= u 1152921504606846975) (ret (i64->val (shl u 3))) (ret x)) (if
-        (u<= u 1152921504606846976) (ret (i64->val (shl (- 0 u) 3))) (ret x))))))))")
+      "(routine\"rt_big_norm\"((x val))->(val)(attrs noguard)(let((w i64(val->i64 x)))($x14(==(and w 7)0)x)(
+  let*((obj i64(- w 6))(n i64($x6 obj 16))(limbs_p ptr(i64->ptr(+ obj 24))))(while(> n 0)(let((top i64($x29
+  limbs_p(*(- n 1)4))))(if(!= top 0)(break)($x24 n 1))))($x14(<= n 0)(i64->val 0))($x45 obj 16 n)($x14(> n 2
+  )x)(let((u i64($x29 limbs_p 0)))($x15(== n 2)u(or u(shl($x29 limbs_p 4)32)))(let((sign i64($x6 obj 8)))(if
+  (>= sign 0)(if(u<= u 1152921504606846975)(ret(i64->val(shl u 3)))(ret x))(if(u<= u 1152921504606846976)(
+  ret(i64->val(shl(- 0 u)3)))(ret x))))))))")
 
     (parse-s "rt_to_big" ((x val)) (val) nil
-      "(routine \"rt_to_big\" ((x val)) -> (val) (let* ((w i64 (val->i64 x)) (tg i64 (and w 7))) (if (== tg
-        6) (ret x)) (if (!= tg 0) (progn (call-void \"rt_err_not_num\") (ret (nil)))) (let* ((v i64 (sar w
-        3)) (sign i64 (if (< v 0) -1 1)) (u i64 (if (< v 0) (- 0 v) v)) (hi i64 (shr u 32)) (nl i64 (if
-        (== hi 0) 1 2)) (b val (call \"rt_alloc_big\" nl sign)) (bo i64 (- (val->i64 b) 6)) (lp ptr
-        (i64->ptr (+ bo 24)))) (store i32 lp 0 (trunc i32 u)) (if (== nl 2) (store i32 lp 4 (trunc i32
-        hi))) (ret b))))")
+      "(routine\"rt_to_big\"((x val))->(val)(let*((w i64(val->i64 x))(tg i64(and w 7)))($x14(== tg 6)x)(if(
+  != tg 0)(progn(call-void\"rt_err_not_num\")(ret(nil))))(let*((v i64(sar w 3))(sign i64(if(< v 0)-1 1))(u
+  i64(if(< v 0)(- 0 v)v))(hi i64(shr u 32))(nl i64(if(== hi 0)1 2))(b val(call\"rt_alloc_big\"nl sign))(bo
+  i64(-(val->i64 b)6))(lp ptr(i64->ptr(+ bo 24))))(store i32 lp 0(trunc i32 u))(if(== nl 2)(store i32 lp 4(
+  trunc i32 hi)))(ret b))))")
 
     (parse-s "rt_u64_to_val" ((x i64)) (val) (attrs noguard)
-      "(routine \"rt_u64_to_val\" ((x i64)) -> (val) (attrs noguard) (if (u<= x 1152921504606846975) (ret
-        (i64->val (shl x 3)))) (let* ((b val (call \"rt_alloc_big\" 2 1)) (bo i64 (- (val->i64 b) 6)) (lp
-        ptr (i64->ptr (+ bo 24)))) (store i32 lp 0 (trunc i32 x)) (store i32 lp 4 (trunc i32 (shr x 32)))
-        (ret b)))")
+      "(routine\"rt_u64_to_val\"((x i64))->(val)(attrs noguard)($x14(u<= x 1152921504606846975)(i64->val(shl
+  x 3)))(let*((b val(call\"rt_alloc_big\"2 1))(bo i64(-(val->i64 b)6))(lp ptr(i64->ptr(+ bo 24))))(store i32
+  lp 0(trunc i32 x))(store i32 lp 4(trunc i32(shr x 32)))(ret b)))")
 
     (parse-s "rt_i64_to_val" ((x i64)) (val) (attrs noguard)
-      "(routine \"rt_i64_to_val\" ((x i64)) -> (val) (attrs noguard) (if (and (>= x -1152921504606846976)
-        (<= x 1152921504606846975)) (ret (i64->val (shl x 3)))) (if (> x 1152921504606846975) (tailcall
-        \"rt_u64_to_val\" x)) (let* ((u i64 (- 0 x)) (b val (call \"rt_alloc_big\" 2 -1)) (bo i64 (- (val->i64
-        b) 6)) (lp ptr (i64->ptr (+ bo 24)))) (store i32 lp 0 (trunc i32 u)) (store i32 lp 4 (trunc i32
-        (shr u 32))) (ret b)))")
+      "(routine\"rt_i64_to_val\"((x i64))->(val)(attrs noguard)($x14(and(>= x -1152921504606846976)(<= x
+  1152921504606846975))(i64->val(shl x 3)))(if(> x 1152921504606846975)(tailcall\"rt_u64_to_val\"x))(let*((u
+  i64(- 0 x))(b val(call\"rt_alloc_big\"2 -1))(bo i64(-(val->i64 b)6))(lp ptr(i64->ptr(+ bo 24))))(store i32
+  lp 0(trunc i32 u))(store i32 lp 4(trunc i32(shr u 32)))(ret b)))")
 
     (routine "rt_val_to_i64" ((x val)) -> (i64)
       (attrs noguard)
@@ -127,93 +119,78 @@
       (tailcall "rt_err_i64raw_ovf"))
 
     (parse-s "rt_val_to_i64_checked" ((x val) (raw i64)) (i64) (attrs noguard)
-      "(routine \"rt_val_to_i64_checked\" ((x val) (raw i64)) -> (i64) (attrs noguard) (let* ((w i64
-        (val->i64 x)) (tg i64 (and w 7))) (if (== tg 0) (ret (sar w 3))) (if (!= tg 6) (progn (call-void
-        \"rt_err_not_num\") (ret 0))) (let* ((obj i64 (- w 6)) (nl i64 (load i64 (i64->ptr obj) 16))) (if
-        (u> nl 2) (progn (call-void \"rt_val_to_i64_overflow\" raw) (ret 0))) (let ((u i64 0)) (if (> nl 0)
-        (let ((lp ptr (i64->ptr (+ obj 24)))) (set! u (zext i64 (load i32 lp 0))) (if (== nl 2) (set! u
-        (or u (shl (zext i64 (load i32 lp 4)) 32)))))) (let ((sign i64 (load i64 (i64->ptr obj) 8))) (if
-        (>= sign 0) (progn (if (u>= u -9223372036854775808) (progn (call-void \"rt_val_to_i64_overflow\"
-        raw) (ret 0))) (ret u)) (progn (if (u> u -9223372036854775808) (progn (call-void
-        \"rt_val_to_i64_overflow\" raw) (ret 0))) (ret (- 0 u)))))))))")))
+      "(routine\"rt_val_to_i64_checked\"((x val)(raw i64))->(i64)(attrs noguard)(let*((w i64(val->i64 x))(tg
+  i64(and w 7)))($x14(== tg 0)(sar w 3))(if(!= tg 6)(progn(call-void\"rt_err_not_num\")(ret 0)))(let*((obj
+  i64(- w 6))(nl i64($x6 obj 16)))(if(u> nl 2)(progn(call-void\"rt_val_to_i64_overflow\"raw)(ret 0)))(let((u
+  i64 0))(if(> nl 0)(let((lp ptr(i64->ptr(+ obj 24))))(set! u($x29 lp 0))($x15(== nl 2)u(or u(shl($x29 lp 4)
+  32)))))(let((sign i64($x6 obj 8)))(if(>= sign 0)(progn(if(u>= u -9223372036854775808)(progn(call-void
+  \"rt_val_to_i64_overflow\"raw)(ret 0)))(ret u))(progn(if(u> u -9223372036854775808)(progn(call-void
+  \"rt_val_to_i64_overflow\"raw)(ret 0)))(ret(- 0 u)))))))))")))
 
 ;; Wave 1 numeric routines rt_big_cmp_abs through rt_big_sub_abs (part 3 of 14 of xa-air-rt-w1n-big-routines).
 (def- xa-air-rt-w1n-big-part-3 ()
   '(
     ;; Compare equal lengths two limbs at a time, starting at the most significant pair.
     (parse-s "rt_big_cmp_abs" ((a val) (b val)) (i64) (attrs noguard)
-      "(routine \"rt_big_cmp_abs\" ((a val) (b val)) -> (i64) (attrs noguard) (let*
-      ((pa ptr (i64->ptr (- (val->i64 a) 6))) (pb ptr (i64->ptr (- (val->i64 b) 6))) (na i64 (load i64 pa 16))
-      (nb i64 (load i64 pb 16))) (if (u< na nb) (ret -1)) (if (u> na nb) (ret 1)) (let ((i i64 na)) (while (>= i 2)
-      (set! i (- i 2)) (let ((va i64 (loadx i64 pa i 4 24)) (vb i64 (loadx i64 pb i 4 24)))
-      (if (!= va vb) (ret (select (u< va vb) -1 1))))) (if (== i 1)
-      (let ((va i32 (load i32 pa 24)) (vb i32 (load i32 pb 24))) (if (!= va vb) (ret (select (u< va vb) -1 1)))))
-      (ret 0))))")
+      "(routine\"rt_big_cmp_abs\"((a val)(b val))->(i64)(attrs noguard)(let*((pa ptr(i64->ptr(-(val->i64 a)6
+  )))(pb ptr(i64->ptr(-(val->i64 b)6)))(na i64(load i64 pa 16))(nb i64(load i64 pb 16)))($x14(u< na nb)-1)(
+  $x14(u> na nb)1)(let((i i64 na))(while(>= i 2)($x24 i 2)(let((va i64(loadx i64 pa i 4 24))(vb i64(loadx
+  i64 pb i 4 24)))($x14(!= va vb)(select(u< va vb)-1 1))))(if(== i 1)(let((va i32(load i32 pa 24))(vb i32(
+  load i32 pb 24)))($x14(!= va vb)(select(u< va vb)-1 1))))(ret 0))))")
 
     ;; Stream the shared limbs, two at a time as 64-bit words, before the remaining high limbs and carry; every
     ;; output limb is written, so the result skips limb zeroing.
     (parse-s "rt_big_add_abs" ((a val) (b val) (sign i64)) (val) nil
-      "(routine \"rt_big_add_abs\" ((a val) (b val) (sign i64)) -> (val) (let*
-      ((na i64 (load i64 (i64->ptr (- (val->i64 a) 6)) 16)) (nb i64 (load i64 (i64->ptr (- (val->i64 b) 6)) 16))
-      (a_long b1 (u>= na nb)) (n i64 (select a_long na nb)) (k i64 (select a_long nb na)))
-      (if (== (tc-load sandbox) 2) (call-void \"rt_w1n_sb_charge\" (+ n 2))) (let*
-      ((out val (call \"rt_w1n_alloc_big_raw\" (+ n 1) sign)) (la ptr (i64->ptr (+ (val->i64 a) 18)))
-      (lb ptr (i64->ptr (+ (val->i64 b) 18))) (lo ptr (i64->ptr (+ (val->i64 out) 18))) (i i64 0) (carry i64 0))
-      (let ((kp i64 (shr k 1)) (j i64 0)) (while (u< j kp) (let*
-      ((x i64 (loadx i64 la j 8 0)) (y i64 (loadx i64 lb j 8 0)) (t i64 (+ (+ x y) carry))) (storex i64 lo j 8 0 t)
-      (set! carry (shr (or (and x y) (and (or x y) (xor t -1))) 63)) (set! j (+ j 1)))) (set! i (shl kp 1)))
-      (while (u< i k) (let ((s i64 (+ (+ (zext i64 (loadx i32 la i 4 0)) (zext i64 (loadx i32 lb i 4 0))) carry)))
-      (storex i32 lo i 4 0 (trunc i32 s)) (set! carry (shr s 32)) (set! i (+ i 1)))) (let ((rest ptr (if a_long la lb)))
-      (let ((rp ptr (ptr+ rest (shl i 2))) (op ptr (ptr+ lo (shl i 2))) (rn i64 (shr (- n i) 1)) (j i64 0))
-      (while (u< j rn) (let* ((x i64 (loadx i64 rp j 8 0)) (t i64 (+ x carry))) (storex i64 op j 8 0 t)
-      (set! carry (shr (and x (xor t -1)) 63)) (set! j (+ j 1)))) (set! i (+ i (shl rn 1)))) (while (u< i n)
-      (let ((s i64 (+ (zext i64 (loadx i32 rest i 4 0)) carry))) (storex i32 lo i 4 0 (trunc i32 s))
-      (set! carry (shr s 32)) (set! i (+ i 1))))) (storex i32 lo n 4 0 (trunc i32 carry))
-      (tailcall \"rt_big_norm\" out))))")
+      "(routine\"rt_big_add_abs\"((a val)(b val)(sign i64))->(val)(let*((na i64($x6(-(val->i64 a)6)16))(nb
+  i64($x6(-(val->i64 b)6)16))(a_long b1(u>= na nb))(n i64(select a_long na nb))(k i64(select a_long nb na)))
+  (if(==(tc-load sandbox)2)(call-void\"rt_w1n_sb_charge\"(+ n 2)))(let*((out val(call
+  \"rt_w1n_alloc_big_raw\"(+ n 1)sign))(la ptr(i64->ptr(+(val->i64 a)18)))(lb ptr(i64->ptr(+(val->i64 b)18))
+  )(lo ptr(i64->ptr(+(val->i64 out)18)))(i i64 0)(carry i64 0))(let((kp i64(shr k 1))(j i64 0))(while(u< j
+  kp)(let*((x i64(loadx i64 la j 8 0))(y i64(loadx i64 lb j 8 0))(t i64(+(+ x y)carry)))(storex i64 lo j 8 0
+  t)(set! carry(shr(or(and x y)(and(or x y)(xor t -1)))63))($x23 j 1)))(set! i(shl kp 1)))(while(u< i k)(let
+  ((s i64(+(+(zext i64(loadx i32 la i 4 0))(zext i64(loadx i32 lb i 4 0)))carry)))(storex i32 lo i 4 0(trunc
+  i32 s))(set! carry(shr s 32))($x23 i 1)))(let((rest ptr(if a_long la lb)))(let((rp ptr(ptr+ rest(shl i 2))
+  )(op ptr(ptr+ lo(shl i 2)))(rn i64(shr(- n i)1))(j i64 0))(while(u< j rn)(let*((x i64(loadx i64 rp j 8 0))
+  (t i64(+ x carry)))(storex i64 op j 8 0 t)(set! carry(shr(and x(xor t -1))63))($x23 j 1)))($x23 i(shl rn 1
+  )))(while(u< i n)(let((s i64(+(zext i64(loadx i32 rest i 4 0))carry)))(storex i32 lo i 4 0(trunc i32 s))(
+  set! carry(shr s 32))($x23 i 1))))(storex i32 lo n 4 0(trunc i32 carry))(tailcall\"rt_big_norm\"out))))")
 
     ;; Subtract the overlapping limbs (two at a time as 64-bit words), then propagate the borrow through the high
     ;; limbs; every output limb is written, so the result skips limb zeroing.
     (parse-s "rt_big_sub_abs" ((a val) (b val) (sign i64)) (val) nil
-      "(routine \"rt_big_sub_abs\" ((a val) (b val) (sign i64)) -> (val) (let*
-      ((na i64 (load i64 (i64->ptr (- (val->i64 a) 6)) 16)))
-      (if (== (tc-load sandbox) 2) (call-void \"rt_w1n_sb_charge\" (+ na 1))) (let*
-      ((out val (call \"rt_w1n_alloc_big_raw\" na sign)) (nb i64 (load i64 (i64->ptr (- (val->i64 b) 6)) 16))
-      (la ptr (i64->ptr (+ (val->i64 a) 18))) (lb ptr (i64->ptr (+ (val->i64 b) 18)))
-      (lo ptr (i64->ptr (+ (val->i64 out) 18))) (i i64 0) (borrow i64 0)) (let ((kp i64 (shr nb 1)) (j i64 0))
-      (while (u< j kp) (let* ((x i64 (loadx i64 la j 8 0)) (y i64 (loadx i64 lb j 8 0)) (t i64 (- (- x y) borrow)))
-      (storex i64 lo j 8 0 t) (set! borrow (shr (or (and (xor x -1) y) (and (xor (xor x y) -1) t)) 63))
-      (set! j (+ j 1)))) (set! i (shl kp 1))) (while (u< i nb) (let
-      ((d i64 (- (- (zext i64 (loadx i32 la i 4 0)) (zext i64 (loadx i32 lb i 4 0))) borrow)))
-      (storex i32 lo i 4 0 (trunc i32 d)) (set! borrow (shr d 63)) (set! i (+ i 1)))) (let
-      ((rp ptr (ptr+ la (shl i 2))) (op ptr (ptr+ lo (shl i 2))) (rn i64 (shr (- na i) 1)) (j i64 0)) (while (u< j rn)
-      (let* ((x i64 (loadx i64 rp j 8 0)) (t i64 (- x borrow))) (storex i64 op j 8 0 t)
-      (set! borrow (shr (and (xor x -1) t) 63)) (set! j (+ j 1)))) (set! i (+ i (shl rn 1)))) (while (u< i na)
-      (let ((d i64 (- (zext i64 (loadx i32 la i 4 0)) borrow))) (storex i32 lo i 4 0 (trunc i32 d))
-      (set! borrow (shr d 63)) (set! i (+ i 1)))) (tailcall \"rt_big_norm\" out))))")))
+      "(routine\"rt_big_sub_abs\"((a val)(b val)(sign i64))->(val)(let*((na i64($x6(-(val->i64 a)6)16)))(if(
+  ==(tc-load sandbox)2)(call-void\"rt_w1n_sb_charge\"(+ na 1)))(let*((out val(call\"rt_w1n_alloc_big_raw\"na
+  sign))(nb i64($x6(-(val->i64 b)6)16))(la ptr(i64->ptr(+(val->i64 a)18)))(lb ptr(i64->ptr(+(val->i64 b)18))
+  )(lo ptr(i64->ptr(+(val->i64 out)18)))(i i64 0)(borrow i64 0))(let((kp i64(shr nb 1))(j i64 0))(while(u< j
+  kp)(let*((x i64(loadx i64 la j 8 0))(y i64(loadx i64 lb j 8 0))(t i64(-(- x y)borrow)))(storex i64 lo j 8
+  0 t)(set! borrow(shr(or(and(xor x -1)y)(and(xor(xor x y)-1)t))63))($x23 j 1)))(set! i(shl kp 1)))(while(u<
+  i nb)(let((d i64(-(-(zext i64(loadx i32 la i 4 0))(zext i64(loadx i32 lb i 4 0)))borrow)))(storex i32 lo i
+  4 0(trunc i32 d))(set! borrow(shr d 63))($x23 i 1)))(let((rp ptr(ptr+ la(shl i 2)))(op ptr(ptr+ lo(shl i 2
+  )))(rn i64(shr(- na i)1))(j i64 0))(while(u< j rn)(let*((x i64(loadx i64 rp j 8 0))(t i64(- x borrow)))(
+  storex i64 op j 8 0 t)(set! borrow(shr(and(xor x -1)t)63))($x23 j 1)))($x23 i(shl rn 1)))(while(u< i na)(
+  let((d i64(-(zext i64(loadx i32 la i 4 0))borrow)))(storex i32 lo i 4 0(trunc i32 d))(set! borrow(shr d 63
+  ))($x23 i 1)))(tailcall\"rt_big_norm\"out))))")))
 
 ;; Wave 1 numeric routines rt_neg through rt_mul2 (part 4 of 14 of xa-air-rt-w1n-big-routines).
 (def- xa-air-rt-w1n-big-part-4 ()
   '(
     (parse-s "rt_neg" ((x val)) (val) (attrs noguard)
-      "(routine \"rt_neg\" ((x val)) -> (val) (attrs noguard) (let ((w i64 (val->i64 x)))
-      (if (== (and w 7) 0) (let-mv ((d i64) (ov b1)) (sub-ovf 0 w) (if (not ov) (ret (i64->val d))))) (let*
-      ((bx val (call \"rt_to_big\" x)) (ob0 i64 (- (val->i64 bx) 6)) (nl i64 (load i64 (i64->ptr ob0) 16))
-      (sg i64 (- 0 (load i64 (i64->ptr ob0) 8))) (out val (call \"rt_alloc_big\" nl sg))
-      (lb ptr (i64->ptr (+ (- (val->i64 bx) 6) 24))) (lo ptr (i64->ptr (+ (- (val->i64 out) 6) 24))) (i i64 0))
-      (while (u< i nl) (store i32 lo (* i 4) (load i32 lb (* i 4))) (set! i (+ i 1)))
-      (tailcall \"rt_big_norm\" out))))")
+      "(routine\"rt_neg\"((x val))->(val)(attrs noguard)(let((w i64(val->i64 x)))(if(==(and w 7)0)(let-mv((d
+  i64)(ov b1))(sub-ovf 0 w)($x14(not ov)(i64->val d))))(let*((bx val(call\"rt_to_big\"x))(ob0 i64(-(val->i64
+  bx)6))(nl i64($x6 ob0 16))(sg i64(- 0($x6 ob0 8)))(out val(call\"rt_alloc_big\"nl sg))(lb ptr(i64->ptr(+(-
+  (val->i64 bx)6)24)))(lo ptr(i64->ptr(+(-(val->i64 out)6)24)))(i i64 0))(while(u< i nl)(store i32 lo(* i 4)
+  (load i32 lb(* i 4)))($x23 i 1))(tailcall\"rt_big_norm\"out))))")
 
     ;; ---- Dynamic f64 Check & Generic Arithmetic (+, -, *, /, mod) ----
     (parse-s "rt_f64_both" ((a val) (b val)) (i64) (attrs noguard)
-      "(routine \"rt_f64_both\" ((a val) (b val)) -> (i64) (attrs noguard) (let ((wa i64 (val->i64 a)) (wb
-        i64 (val->i64 b))) (if (!= (and wa 7) 5) (ret 0)) (if (!= (and (load i64 (i64->ptr (- wa 5)) 0)
-        248) 216) (ret 0)) (if (!= (and wb 7) 5) (ret 0)) (if (!= (and (load i64 (i64->ptr (- wb 5)) 0)
-        248) 216) (ret 0)) (ret 1)))")
+      "(routine\"rt_f64_both\"((a val)(b val))->(i64)(attrs noguard)(let((wa i64(val->i64 a))(wb i64(
+  val->i64 b)))($x14(!=(and wa 7)5)0)($x14(!=(and($x6(- wa 5)0)248)216)0)($x14(!=(and wb 7)5)0)($x14(!=(and(
+  $x6(- wb 5)0)248)216)0)(ret 1)))")
 
     (parse-s "rt_add2" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_add2\" ((a val) (b val)) -> (val) (attrs noguard) (let ((wa i64 (val->i64 a)) (wb i64
-        (val->i64 b))) (if (== (and (or wa wb) 7) 0) (let-mv ((s i64) (ov b1)) (add-ovf wa wb) (if (not
-        ov) (ret (i64->val s))))) (tailcall \"rt_w1n_add_slow\" a b)))")
+      "(routine\"rt_add2\"((a val)(b val))->(val)(attrs noguard)(let((wa i64(val->i64 a))(wb i64(val->i64 b)
+  ))(if(==(and(or wa wb)7)0)(let-mv((s i64)(ov b1))(add-ovf wa wb)($x14(not ov)(i64->val s))))(tailcall
+  \"rt_w1n_add_slow\"a b)))")
 
     ;; Boxed operands and fixnum overflow do not need to burden the common entry frame. Outside sandbox mode 2 (whose
     ;; fuel follows the limb path) an overflowing fixnum pair's exact 62-bit sum is boxed directly.
@@ -225,17 +202,15 @@
 
     ;; f64 and BigInt addition: promote both operands, then add or subtract magnitudes by sign.
     (parse-s "rt_w1n_add_gen" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_w1n_add_gen\" ((a val) (b val)) -> (val) (attrs noguard) (if (== (call \"rt_f64_both\" a
-        b) 1) (tailcall \"rt_b_f64_add\" a b)) (let* ((ba val (call \"rt_to_big\" a)) (bb val (call
-        \"rt_to_big\" b)) (sa i64 (load i64 (i64->ptr (- (val->i64 ba) 6)) 8)) (sb i64 (load i64 (i64->ptr
-        (- (val->i64 bb) 6)) 8))) (if (== sa sb) (tailcall \"rt_big_add_abs\" ba bb sa)) (if (< (call
-        \"rt_big_cmp_abs\" ba bb) 0) (tailcall \"rt_big_sub_abs\" bb ba sb) (tailcall \"rt_big_sub_abs\" ba bb
-        sa))))")
+      "(routine\"rt_w1n_add_gen\"((a val)(b val))->(val)(attrs noguard)(if(==(call\"rt_f64_both\"a b)1)(
+  tailcall\"rt_b_f64_add\"a b))(let*((ba val(call\"rt_to_big\"a))(bb val(call\"rt_to_big\"b))(sa i64($x6(-(
+  val->i64 ba)6)8))(sb i64($x6(-(val->i64 bb)6)8)))(if(== sa sb)(tailcall\"rt_big_add_abs\"ba bb sa))(if(<(
+  call\"rt_big_cmp_abs\"ba bb)0)(tailcall\"rt_big_sub_abs\"bb ba sb)(tailcall\"rt_big_sub_abs\"ba bb sa))))")
 
     (parse-s "rt_sub2" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_sub2\" ((a val) (b val)) -> (val) (attrs noguard) (let ((wa i64 (val->i64 a)) (wb i64
-        (val->i64 b))) (if (== (and (or wa wb) 7) 0) (let-mv ((d i64) (ov b1)) (sub-ovf wa wb) (if (not
-        ov) (ret (i64->val d))))) (tailcall \"rt_w1n_sub_slow\" a b)))")
+      "(routine\"rt_sub2\"((a val)(b val))->(val)(attrs noguard)(let((wa i64(val->i64 a))(wb i64(val->i64 b)
+  ))(if(==(and(or wa wb)7)0)(let-mv((d i64)(ov b1))(sub-ovf wa wb)($x14(not ov)(i64->val d))))(tailcall
+  \"rt_w1n_sub_slow\"a b)))")
 
     ;; Subtract by reversing the right sign, without allocating its negated magnitude; outside sandbox mode 2 an
     ;; overflowing fixnum pair's exact difference is boxed directly.
@@ -247,91 +222,83 @@
 
     ;; Sandbox mode 2 BigInt subtraction preserving original negation/allocation order and fuel charges.
     (parse-s "rt_w1n_sub_sb" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_w1n_sub_sb\" ((a val) (b val)) -> (val) (attrs noguard) (let* ((rhs val (call \"rt_neg\"
-        b)) (ba val (call \"rt_to_big\" a)) (bb val (call \"rt_to_big\" rhs)) (sb i64 (load i64 (i64->ptr (-
-        (val->i64 bb) 6)) 8))) (tailcall \"rt_w1n_add_big_signed\" ba bb sb)))")
+      "(routine\"rt_w1n_sub_sb\"((a val)(b val))->(val)(attrs noguard)(let*((rhs val(call\"rt_neg\"b))(ba
+  val(call\"rt_to_big\"a))(bb val(call\"rt_to_big\"rhs))(sb i64($x6(-(val->i64 bb)6)8)))(tailcall
+  \"rt_w1n_add_big_signed\"ba bb sb)))")
 
     ;; f64 and BigInt subtraction (sandbox mode 2 delegates to rt_w1n_sub_sb).
     (parse-s "rt_w1n_sub_gen" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_w1n_sub_gen\" ((a val) (b val)) -> (val) (attrs noguard) (if (== (call \"rt_f64_both\" a
-        b) 1) (tailcall \"rt_b_f64_sub\" a b)) (if (== (tc-load sandbox) 2) (tailcall \"rt_w1n_sub_sb\" a b))
-        (let* ((bb val (call \"rt_to_big\" b)) (ba val (call \"rt_to_big\" a)) (bsign i64 (load i64 (i64->ptr
-        (- (val->i64 bb) 6)) 8))) (tailcall \"rt_w1n_add_big_signed\" ba bb (select (== (val->i64 b) 0)
-        bsign (- 0 bsign)))))")
+      "(routine\"rt_w1n_sub_gen\"((a val)(b val))->(val)(attrs noguard)(if(==(call\"rt_f64_both\"a b)1)(
+  tailcall\"rt_b_f64_sub\"a b))(if(==(tc-load sandbox)2)(tailcall\"rt_w1n_sub_sb\"a b))(let*((bb val(call
+  \"rt_to_big\"b))(ba val(call\"rt_to_big\"a))(bsign i64($x6(-(val->i64 bb)6)8)))(tailcall
+  \"rt_w1n_add_big_signed\"ba bb(select(==(val->i64 b)0)bsign(- 0 bsign)))))")
 
     ;; The right magnitude may have its sign reversed without a copy.
     (parse-s "rt_w1n_add_big_signed" ((ba val) (bb val) (sb i64)) (val) (attrs noguard)
-      "(routine \"rt_w1n_add_big_signed\" ((ba val) (bb val) (sb i64)) -> (val) (attrs noguard) (let ((sa
-        i64 (load i64 (i64->ptr (- (val->i64 ba) 6)) 8))) (if (== sa sb) (tailcall \"rt_big_add_abs\" ba bb
-        sa)) (if (< (call \"rt_big_cmp_abs\" ba bb) 0) (tailcall \"rt_big_sub_abs\" bb ba sb)) (tailcall
-        \"rt_big_sub_abs\" ba bb sa)))")
+      "(routine\"rt_w1n_add_big_signed\"((ba val)(bb val)(sb i64))->(val)(attrs noguard)(let((sa i64($x6(-(
+  val->i64 ba)6)8)))(if(== sa sb)(tailcall\"rt_big_add_abs\"ba bb sa))(if(<(call\"rt_big_cmp_abs\"ba bb)0)(
+  tailcall\"rt_big_sub_abs\"bb ba sb))(tailcall\"rt_big_sub_abs\"ba bb sa)))")
 
     (parse-s "rt_mul2" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_mul2\" ((a val) (b val)) -> (val) (attrs noguard) (let ((wa i64 (val->i64 a)) (wb i64
-        (val->i64 b))) (if (== (and (or wa wb) 7) 0) (let-mv ((p i64) (ov b1)) (mul-ovf (sar wa 3) wb) (if
-        (not ov) (ret (i64->val p))))) (tailcall \"rt_w1n_mul_slow\" a b)))")))
+      "(routine\"rt_mul2\"((a val)(b val))->(val)(attrs noguard)(let((wa i64(val->i64 a))(wb i64(val->i64 b)
+  ))(if(==(and(or wa wb)7)0)(let-mv((p i64)(ov b1))(mul-ovf(sar wa 3)wb)($x14(not ov)(i64->val p))))(
+  tailcall\"rt_w1n_mul_slow\"a b)))")))
 
 ;; Wave 1 numeric routines rt_w1n_mul_slow through rt_w1n_mul_big_fix (part 5 of 14 of xa-air-rt-w1n-big-routines).
 (def- xa-air-rt-w1n-big-part-5 ()
   '(
     ;; Cold tail for rt_w1n_mul_slow: handles f64*f64, BigInt size-cap OOB, and non-numeric type errors.
     (parse-s "rt_w1n_mul_cold" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_w1n_mul_cold\" ((a val) (b val)) -> (val) (attrs noguard) (if (== (call \"rt_f64_both\"
-        a b) 1) (tailcall \"rt_b_f64_mul\" a b)) (if (and (== (and (val->i64 a) 7) 6) (== (and (val->i64 b)
-        7) 6)) (progn (call-void \"rt_prim_oob\") (ret (nil)))) (tailcall \"rt_w1n_fmt_bad\"))")
+      "(routine\"rt_w1n_mul_cold\"((a val)(b val))->(val)(attrs noguard)(if(==(call\"rt_f64_both\"a b)1)(
+  tailcall\"rt_b_f64_mul\"a b))(if(and(==(and(val->i64 a)7)6)(==(and(val->i64 b)7)6))(progn(call-void
+  \"rt_prim_oob\")(ret(nil))))(tailcall\"rt_w1n_fmt_bad\"))")
 
     ;; The schoolbook multiply and both input conversions are cold for fixnum pairs. Outside sandbox mode 2 (whose
     ;; fuel and allocation sizes follow the 32-bit limb path in rt_w1n_mul_gen), overflowing fixnum pairs, BigInt x
     ;; fixnum and larger BigInt products take the 64-bit limb-pair routines and never pull in rt_w1n_mul_gen.
     (parse-s "rt_w1n_mul_slow" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_w1n_mul_slow\" ((a val) (b val)) -> (val) (attrs noguard) (if (== (tc-load sandbox) 2)
-        (tailcall \"rt_w1n_mul_gen\" a b)) (let* ((wa i64 (val->i64 a)) (wb i64 (val->i64 b)) (ta i64 (and
-        wa 7)) (tb i64 (and wb 7))) (if (== (or ta tb) 0) (tailcall \"rt_w1n_mul_fix\" (sar wa 3) (sar wb
-        3))) (if (and (== ta 6) (== tb 0)) (tailcall \"rt_w1n_mul_big_fix\" a (sar wb 3))) (if (and (== ta
-        0) (== tb 6)) (tailcall \"rt_w1n_mul_big_fix\" b (sar wa 3))) (if (and (== ta 6) (== tb 6)) (let
-        ((na i64 (load i64 (i64->ptr (- wa 6)) 16)) (nb i64 (load i64 (i64->ptr (- wb 6)) 16))) (if (and
-        (u<= na 4) (u<= nb 4)) (tailcall \"rt_w1n_mul_big_small\" a b na nb)) (if (u<= (+ na nb) 134217700)
-        (if (and (u>= na 96) (u>= nb 96)) (tailcall \"rt_w1n_mul_kara_top\" a b) (tailcall
-        \"rt_w1n_mul_big64\" a b))))) (tailcall \"rt_w1n_mul_cold\" a b)))")
+      "(routine\"rt_w1n_mul_slow\"((a val)(b val))->(val)(attrs noguard)(if(==(tc-load sandbox)2)(tailcall
+  \"rt_w1n_mul_gen\"a b))(let*((wa i64(val->i64 a))(wb i64(val->i64 b))(ta i64(and wa 7))(tb i64(and wb 7)))
+  (if(==(or ta tb)0)(tailcall\"rt_w1n_mul_fix\"(sar wa 3)(sar wb 3)))(if(and(== ta 6)(== tb 0))(tailcall
+  \"rt_w1n_mul_big_fix\"a(sar wb 3)))(if(and(== ta 0)(== tb 6))(tailcall\"rt_w1n_mul_big_fix\"b(sar wa 3)))(
+  if(and(== ta 6)(== tb 6))(let((na i64($x6(- wa 6)16))(nb i64($x6(- wb 6)16)))(if(and(u<= na 4)(u<= nb 4))(
+  tailcall\"rt_w1n_mul_big_small\"a b na nb))(if(u<=(+ na nb)134217700)(if(and(u>= na 96)(u>= nb 96))(
+  tailcall\"rt_w1n_mul_kara_top\"a b)(tailcall\"rt_w1n_mul_big64\"a b)))))(tailcall\"rt_w1n_mul_cold\"a b))
+  )")
 
     ;; f64 and 32-bit-limb BigInt multiplication (all sandbox mode 2 products, whose fuel is na * nb + 1).
     (parse-s "rt_w1n_mul_gen" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_w1n_mul_gen\" ((a val) (b val)) -> (val) (attrs noguard)
-      (if (== (call \"rt_f64_both\" a b) 1) (tailcall \"rt_b_f64_mul\" a b)) (let*
-      ((ba val (call \"rt_to_big\" a)) (bb val (call \"rt_to_big\" b)) (oa0 i64 (- (val->i64 ba) 6))
-      (ob0 i64 (- (val->i64 bb) 6)) (na i64 (load i64 (i64->ptr oa0) 16)) (nb i64 (load i64 (i64->ptr ob0) 16))
-      (sa i64 (load i64 (i64->ptr oa0) 8)) (sb i64 (load i64 (i64->ptr ob0) 8)))
-      (if (== (tc-load sandbox) 2) (call-void \"rt_w1n_sb_charge\" (+ (* na nb) 1))) (let*
-      ((out val (call \"rt_alloc_big\" (+ na nb) (* sa sb))) (pa ptr (i64->ptr (- (val->i64 ba) 6)))
-      (pb ptr (i64->ptr (- (val->i64 bb) 6))) (po ptr (i64->ptr (- (val->i64 out) 6))) (i i64 0)) (while (u< i na)
-      (let ((ai i64 (zext i64 (loadx i32 pa i 4 24))) (loi ptr (ptr+ po (+ (shl i 2) 24))) (j i64 0) (carry i64 0))
-      (while (u< j nb) (let* ((bj i64 (zext i64 (loadx i32 pb j 4 24))) (cur i64 (zext i64 (loadx i32 loi j 4 0)))
-      (prod i64 (+ (+ (* ai bj) cur) carry))) (storex i32 loi j 4 0 (trunc i32 prod)) (set! carry (shr prod 32))
-      (set! j (+ j 1)))) (storex i32 loi j 4 0 (trunc i32 carry))) (set! i (+ i 1))) (tailcall \"rt_big_norm\" out))))")
+      "(routine\"rt_w1n_mul_gen\"((a val)(b val))->(val)(attrs noguard)(if(==(call\"rt_f64_both\"a b)1)(
+  tailcall\"rt_b_f64_mul\"a b))(let*((ba val(call\"rt_to_big\"a))(bb val(call\"rt_to_big\"b))(oa0 i64(-(
+  val->i64 ba)6))(ob0 i64(-(val->i64 bb)6))(na i64($x6 oa0 16))(nb i64($x6 ob0 16))(sa i64($x6 oa0 8))(sb
+  i64($x6 ob0 8)))(if(==(tc-load sandbox)2)(call-void\"rt_w1n_sb_charge\"(+(* na nb)1)))(let*((out val(call
+  \"rt_alloc_big\"(+ na nb)(* sa sb)))(pa ptr(i64->ptr(-(val->i64 ba)6)))(pb ptr(i64->ptr(-(val->i64 bb)6)))
+  (po ptr(i64->ptr(-(val->i64 out)6)))(i i64 0))(while(u< i na)(let((ai i64(zext i64(loadx i32 pa i 4 24)))(
+  loi ptr(ptr+ po(+(shl i 2)24)))(j i64 0)(carry i64 0))(while(u< j nb)(let*((bj i64(zext i64(loadx i32 pb j
+  4 24)))(cur i64(zext i64(loadx i32 loi j 4 0)))(prod i64(+(+(* ai bj)cur)carry)))(storex i32 loi j 4 0(
+  trunc i32 prod))(set! carry(shr prod 32))($x23 j 1)))(storex i32 loi j 4 0(trunc i32 carry)))($x23 i 1))(
+  tailcall\"rt_big_norm\"out))))")
 
     ;; Overflowing fixnum product: the up-to-120-bit magnitude goes straight into a canonical 2..4-limb result.
     (parse-s "rt_w1n_mul_fix" ((x i64) (y i64)) (val) (attrs noguard)
-      "(routine \"rt_w1n_mul_fix\" ((x i64) (y i64)) -> (val) (attrs noguard) (let*
-      ((sign i64 (select (< (xor x y) 0) -1 1)) (ux i64 (select (< x 0) (- 0 x) x)) (uy i64 (select (< y 0) (- 0 y) y))
-      (lo i64 (* ux uy)) (hi i64 (umulh ux uy))) (if (== hi 0) (tailcall \"rt_w1n_signed_u64\" lo sign)) (let*
-      ((nl i64 (select (u< hi 4294967296) 3 4)) (out val (call \"rt_alloc_big\" nl sign))
-      (po ptr (i64->ptr (- (val->i64 out) 6)))) (store i64 po 24 lo)
-      (if (== nl 3) (store i32 po 32 (trunc i32 hi)) (store i64 po 32 hi)) (ret out))))")
+      "(routine\"rt_w1n_mul_fix\"((x i64)(y i64))->(val)(attrs noguard)(let*((sign i64(select(<(xor x y)0)-1
+  1))(ux i64(select(< x 0)(- 0 x)x))(uy i64(select(< y 0)(- 0 y)y))(lo i64(* ux uy))(hi i64(umulh ux uy)))(
+  if(== hi 0)(tailcall\"rt_w1n_signed_u64\"lo sign))(let*((nl i64(select(u< hi 4294967296)3 4))(out val(call
+  \"rt_alloc_big\"nl sign))(po ptr(i64->ptr(-(val->i64 out)6))))(store i64 po 24 lo)(if(== nl 3)(store i32
+  po 32(trunc i32 hi))(store i64 po 32 hi))(ret out))))")
 
     ;; BigInt x fixnum y in one pass over 64-bit limb pairs (the last limb of an odd count alone). The result's
     ;; na + 3 limbs are all written: |y| <= 2^60 adds at most two limbs, plus one spare for pair alignment.
     (parse-s "rt_w1n_mul_big_fix" ((a val) (y i64)) (val) nil
-      "(routine \"rt_w1n_mul_big_fix\" ((a val) (y i64)) -> (val) (if (== y 0) (ret (i64->val 0))) (let*
-      ((oa ptr (i64->ptr (- (val->i64 a) 6))) (na i64 (load i64 oa 16)) (sa i64 (load i64 oa 8))
-      (u i64 (select (< y 0) (- 0 y) y)) (np i64 (shr na 1))
-      (out val (call \"rt_w1n_alloc_big_raw\" (+ na 3) (select (< y 0) (- 0 sa) sa)))
-      (la ptr (i64->ptr (+ (val->i64 a) 18))) (lo ptr (i64->ptr (+ (val->i64 out) 18))) (j i64 0) (carry i64 0))
-      (while (u< j np) (let* ((x i64 (loadx i64 la j 8 0)) (pl i64 (* x u)) (ph i64 (umulh x u)) (t i64 (+ pl carry)))
-      (storex i64 lo j 8 0 t) (set! carry (+ ph (select (u< t pl) 1 0))) (set! j (+ j 1)))) (if (== (and na 1) 0)
-      (progn (storex i64 lo np 8 0 carry) (storex i32 lo (+ na 2) 4 0 (trunc i32 0))) (let*
-      ((x i64 (zext i64 (loadx i32 la (- na 1) 4 0))) (pl i64 (* x u)) (ph i64 (umulh x u)) (t i64 (+ pl carry)))
-      (storex i64 lo np 8 0 t) (storex i64 lo (+ na 1) 4 0 (+ ph (select (u< t pl) 1 0)))))
-      (tailcall \"rt_big_norm\" out)))")))
+      "(routine\"rt_w1n_mul_big_fix\"((a val)(y i64))->(val)($x14(== y 0)(i64->val 0))(let*((oa ptr(i64->ptr
+  (-(val->i64 a)6)))(na i64(load i64 oa 16))(sa i64(load i64 oa 8))(u i64(select(< y 0)(- 0 y)y))(np i64(shr
+  na 1))(out val(call\"rt_w1n_alloc_big_raw\"(+ na 3)(select(< y 0)(- 0 sa)sa)))(la ptr(i64->ptr(+(val->i64
+  a)18)))(lo ptr(i64->ptr(+(val->i64 out)18)))(j i64 0)(carry i64 0))(while(u< j np)(let*((x i64(loadx i64
+  la j 8 0))(pl i64(* x u))(ph i64(umulh x u))(t i64(+ pl carry)))(storex i64 lo j 8 0 t)(set! carry(+ ph(
+  $x25(u< t pl))))($x23 j 1)))(if(==(and na 1)0)(progn(storex i64 lo np 8 0 carry)(storex i32 lo(+ na 2)4 0(
+  trunc i32 0)))(let*((x i64(zext i64(loadx i32 la(- na 1)4 0)))(pl i64(* x u))(ph i64(umulh x u))(t i64(+
+  pl carry)))(storex i64 lo np 8 0 t)(storex i64 lo(+ na 1)4 0(+ ph($x25(u< t pl))))))(tailcall
+  \"rt_big_norm\"out)))")))
 
 ;; Wave 1 numeric routines rt_w1n_mul_big_small through rt_w1n_signed_u64 (part 6 of 14 of xa-air-rt-w1n-big-routines).
 (def- xa-air-rt-w1n-big-part-6 ()
@@ -339,23 +306,18 @@
     ;; |a| x |b| for BigInts of at most four limbs each: both magnitudes as two 64-bit words, an unrolled 2x2 word
     ;; product, and only the result's limbs written (an odd count's last limb never read past).
     (parse-s "rt_w1n_mul_big_small" ((a val) (b val) (na i64) (nb i64)) (val) nil
-      "(routine \"rt_w1n_mul_big_small\" ((a val) (b val) (na i64) (nb i64)) -> (val)
-      (if (or (== na 0) (== nb 0)) (ret (i64->val 0))) (let* ((nw i64 (shr (+ (+ na nb) 1) 1)) (out val
-      (call \"rt_w1n_alloc_big_raw\" (shl nw 1)
-      (* (load i64 (i64->ptr (- (val->i64 a) 6)) 8) (load i64 (i64->ptr (- (val->i64 b) 6)) 8))))
-      (la ptr (i64->ptr (+ (val->i64 a) 18))) (lb ptr (i64->ptr (+ (val->i64 b) 18)))
-      (lo ptr (i64->ptr (+ (val->i64 out) 18))) (x0 i64 0) (x1 i64 0) (y0 i64 0) (y1 i64 0))
-      (if (== na 1) (set! x0 (zext i64 (load i32 la 0))) (set! x0 (load i64 la 0)))
-      (if (== na 3) (set! x1 (zext i64 (load i32 la 8)))) (if (== na 4) (set! x1 (load i64 la 8)))
-      (if (== nb 1) (set! y0 (zext i64 (load i32 lb 0))) (set! y0 (load i64 lb 0)))
-      (if (== nb 3) (set! y1 (zext i64 (load i32 lb 8)))) (if (== nb 4) (set! y1 (load i64 lb 8))) (let*
-      ((p00l i64 (* x0 y0)) (p00h i64 (umulh x0 y0)) (p01l i64 (* x0 y1)) (p01h i64 (umulh x0 y1)) (p10l i64 (* x1 y0))
-      (p10h i64 (umulh x1 y0)) (p11l i64 (* x1 y1)) (p11h i64 (umulh x1 y1)) (t1 i64 (+ p00h p01l)) (r1 i64 (+ t1 p10l))
-      (c1 i64 (+ (select (u< t1 p00h) 1 0) (select (u< r1 t1) 1 0))) (t2 i64 (+ p01h p10h)) (t3 i64 (+ t2 c1))
-      (r2 i64 (+ t3 p11l))
-      (r3 i64 (+ p11h (+ (select (u< t2 p01h) 1 0) (+ (select (u< t3 t2) 1 0) (select (u< r2 t3) 1 0))))))
-      (store i64 lo 0 p00l) (if (u> nw 1) (store i64 lo 8 r1)) (if (u> nw 2) (store i64 lo 16 r2))
-      (if (u> nw 3) (store i64 lo 24 r3)) (tailcall \"rt_big_norm\" out))))")
+      "(routine\"rt_w1n_mul_big_small\"((a val)(b val)(na i64)(nb i64))->(val)($x14(or(== na 0)(== nb 0))(
+  i64->val 0))(let*((nw i64(shr(+(+ na nb)1)1))(out val(call\"rt_w1n_alloc_big_raw\"(shl nw 1)(*($x6(-(
+  val->i64 a)6)8)($x6(-(val->i64 b)6)8))))(la ptr(i64->ptr(+(val->i64 a)18)))(lb ptr(i64->ptr(+(val->i64 b)
+  18)))(lo ptr(i64->ptr(+(val->i64 out)18)))(x0 i64 0)(x1 i64 0)(y0 i64 0)(y1 i64 0))(if(== na 1)(set! x0(
+  $x29 la 0))(set! x0(load i64 la 0)))($x15(== na 3)x1($x29 la 8))($x15(== na 4)x1(load i64 la 8))(if(== nb
+  1)(set! y0($x29 lb 0))(set! y0(load i64 lb 0)))($x15(== nb 3)y1($x29 lb 8))($x15(== nb 4)y1(load i64 lb 8)
+  )(let*((p00l i64(* x0 y0))(p00h i64(umulh x0 y0))(p01l i64(* x0 y1))(p01h i64(umulh x0 y1))(p10l i64(* x1
+  y0))(p10h i64(umulh x1 y0))(p11l i64(* x1 y1))(p11h i64(umulh x1 y1))(t1 i64(+ p00h p01l))(r1 i64(+ t1
+  p10l))(c1 i64(+($x25(u< t1 p00h))($x25(u< r1 t1))))(t2 i64(+ p01h p10h))(t3 i64(+ t2 c1))(r2 i64(+ t3 p11l
+  ))(r3 i64(+ p11h(+($x25(u< t2 p01h))(+($x25(u< t3 t2))($x25(u< r2 t3)))))))(store i64 lo 0 p00l)(if(u> nw
+  1)(store i64 lo 8 r1))(if(u> nw 2)(store i64 lo 16 r2))(if(u> nw 3)(store i64 lo 24 r3))(tailcall
+  \"rt_big_norm\"out))))")
 
     ;; Schoolbook |a| x |b| over 64-bit limb pairs for min(na, nb) < 96 (max >= 5) and Karatsuba cap fallback.
     ;; Uses canonical zero-padded odd-limb half-words and delegates directly to the shared rt_w1n_u64_sb_mul leaf.
@@ -375,10 +337,9 @@
 
     ;; Allocate a canonical result for a magnitude that may exceed signed i64.
     (parse-s "rt_w1n_signed_u64" ((u i64) (sign i64)) (val) (attrs noguard)
-      "(routine \"rt_w1n_signed_u64\" ((u i64) (sign i64)) -> (val) (attrs noguard) (if (>= sign 0)
-        (tailcall \"rt_u64_to_val\" u)) (if (u<= u 1152921504606846976) (ret (i64->val (shl (- 0 u) 3))))
-        (let ((out val (call \"rt_alloc_big\" 2 -1))) (store i64 (i64->ptr (- (val->i64 out) 6)) 24 u) (ret
-        out)))")))
+      "(routine\"rt_w1n_signed_u64\"((u i64)(sign i64))->(val)(attrs noguard)(if(>= sign 0)(tailcall
+  \"rt_u64_to_val\"u))($x14(u<= u 1152921504606846976)(i64->val(shl(- 0 u)3)))(let((out val(call
+  \"rt_alloc_big\"2 -1)))($x45(-(val->i64 out)6)24 u)(ret out)))")))
 
 ;; Returns the multi-limb branch of rt_divmod_big, spliced into it: Knuth Algorithm D in base 2^32 on normalized
 ;; scratch copies, writing the quotient and, for mod, the unnormalized remainder.
@@ -581,52 +542,47 @@
   '(
     ;; Send exceptional division to the cold path so fixnum pairs need no frame.
     (parse-s "rt_div2" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_div2\" ((a val) (b val)) -> (val) (attrs noguard) (let ((wa i64 (val->i64 a)) (wb i64
-        (val->i64 b))) (if (and (== (and (or wa wb) 7) 0) (!= wb 0)) (if (not (and (== wa
-        -9223372036854775808) (== wb -8))) (let ((q i64 (sdiv wa wb))) (if (and (< (xor wa wb) 0) (!= wa
-        (* q wb))) (set! q (- q 1))) (ret (i64->val (shl q 3)))))) (if (and (== (and wa 7) 6) (== (and wb
-        7) 0) (!= wb 0) (!= (tc-load sandbox) 2)) (tailcall \"rt_w1n_div_big_fixnum\" a b))) (tailcall
-        \"rt_divmod_big\" a b 0))")
+      "(routine\"rt_div2\"((a val)(b val))->(val)(attrs noguard)(let((wa i64(val->i64 a))(wb i64(val->i64 b)
+  ))(if(and(==(and(or wa wb)7)0)(!= wb 0))(if(not(and(== wa -9223372036854775808)(== wb -8)))(let((q i64(
+  sdiv wa wb)))(if(and(<(xor wa wb)0)(!= wa(* q wb)))($x24 q 1))(ret(i64->val(shl q 3))))))(if(and(==(and wa
+  7)6)(==(and wb 7)0)(!= wb 0)(!=(tc-load sandbox)2))(tailcall\"rt_w1n_div_big_fixnum\"a b)))(tailcall
+  \"rt_divmod_big\"a b 0))")
 
     ;; BigInt / fixnum with |divisor| < 2^32 outside sandbox mode 2: one 64/32 divide per limb straight into the
     ;; quotient's limbs, floored in place (magnitude + 1) when the signs differ and the remainder is non-zero.
     (parse-s "rt_w1n_div_big_fixnum" ((a val) (b val)) (val) nil
-      "(routine \"rt_w1n_div_big_fixnum\" ((a val) (b val)) -> (val) (let*
-      ((divisor i64 (sar (val->i64 b) 3)) (d i64 (select (< divisor 0) (- 0 divisor) divisor)))
-      (if (u> d 4294967295) (tailcall \"rt_divmod_big\" a b 0)) (let*
-      ((na i64 (load i64 (i64->ptr (- (val->i64 a) 6)) 16))
-      (neg i64 (select (< (xor (load i64 (i64->ptr (- (val->i64 a) 6)) 8) divisor) 0) 1 0))
-      (out val (call \"rt_w1n_alloc_big_raw\" na (select (!= neg 0) -1 1))) (la ptr (i64->ptr (+ (val->i64 a) 18)))
-      (lq ptr (i64->ptr (+ (val->i64 out) 18))) (rem i64 0) (k i64 na)) (while (> k 0) (set! k (- k 1)) (let*
-      ((cur i64 (or (shl rem 32) (zext i64 (loadx i32 la k 4 0)))) (q i64 (udiv cur d))) (set! rem (- cur (* q d)))
-      (storex i32 lq k 4 0 (trunc i32 q)))) (if (and (!= neg 0) (!= rem 0)) (let ((i i64 0)) (while (u< i na)
-      (let ((v i64 (+ (zext i64 (loadx i32 lq i 4 0)) 1))) (storex i32 lq i 4 0 (trunc i32 v))
-      (if (u< v 4294967296) (break)) (set! i (+ i 1)))))) (tailcall \"rt_big_norm\" out))))")
+      "(routine\"rt_w1n_div_big_fixnum\"((a val)(b val))->(val)(let*((divisor i64(sar(val->i64 b)3))(d i64(
+  select(< divisor 0)(- 0 divisor)divisor)))(if(u> d 4294967295)(tailcall\"rt_divmod_big\"a b 0))(let*((na
+  i64($x6(-(val->i64 a)6)16))(neg i64($x25(<(xor($x6(-(val->i64 a)6)8)divisor)0)))(out val(call
+  \"rt_w1n_alloc_big_raw\"na(select(!= neg 0)-1 1)))(la ptr(i64->ptr(+(val->i64 a)18)))(lq ptr(i64->ptr(+(
+  val->i64 out)18)))(rem i64 0)(k i64 na))(while(> k 0)($x24 k 1)(let*((cur i64(or(shl rem 32)(zext i64(
+  loadx i32 la k 4 0))))(q i64(udiv cur d)))(set! rem(- cur(* q d)))(storex i32 lq k 4 0(trunc i32 q))))(if(
+  and(!= neg 0)(!= rem 0))(let((i i64 0))(while(u< i na)(let((v i64(+(zext i64(loadx i32 lq i 4 0))1)))(
+  storex i32 lq i 4 0(trunc i32 v))(if(u< v 4294967296)(break))($x23 i 1)))))(tailcall\"rt_big_norm\"out)))
+  )")
 
     (parse-s "rt_mod2" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_mod2\" ((a val) (b val)) -> (val) (attrs noguard) (let ((wa i64 (val->i64 a)) (wb i64
-        (val->i64 b))) (if (and (== (and (or wa wb) 7) 0) (!= wb 0)) (if (not (and (== wa
-        -9223372036854775808) (== wb -8))) (let ((r i64 (srem wa wb))) (if (and (!= r 0) (< (xor r wb) 0))
-        (set! r (+ r wb))) (ret (i64->val r))))) (if (and (== (and wa 7) 6) (== (and wb 7) 0) (!= wb 0)
-        (!= (tc-load sandbox) 2)) (tailcall \"rt_w1n_mod_big_fixnum\" a b))) (tailcall \"rt_divmod_big\" a b
-        1))")
+      "(routine\"rt_mod2\"((a val)(b val))->(val)(attrs noguard)(let((wa i64(val->i64 a))(wb i64(val->i64 b)
+  ))(if(and(==(and(or wa wb)7)0)(!= wb 0))(if(not(and(== wa -9223372036854775808)(== wb -8)))(let((r i64(
+  srem wa wb)))(if(and(!= r 0)(<(xor r wb)0))($x23 r wb))(ret(i64->val r)))))(if(and(==(and wa 7)6)(==(and
+  wb 7)0)(!= wb 0)(!=(tc-load sandbox)2))(tailcall\"rt_w1n_mod_big_fixnum\"a b)))(tailcall\"rt_divmod_big\"a
+  b 1))")
 
     ;; A fixnum divisor bounds the remainder to a fixnum. Avoid promoting the
     ;; divisor and allocating a temporary remainder when a native divide suffices.
     (parse-s "rt_w1n_mod_big_fixnum" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_w1n_mod_big_fixnum\" ((a val) (b val)) -> (val) (attrs noguard) (let*
-      ((p ptr (i64->ptr (- (val->i64 a) 6))) (n i64 (load i64 p 16)) (divisor i64 (sar (val->i64 b) 3))
-      (d i64 (select (< divisor 0) (- 0 divisor) divisor)) (r i64 0)) (if (u<= d 4294967295) (let ((k i64 n))
-      (while (> k 0) (set! k (- k 1)) (set! r (urem (or (shl r 32) (zext i64 (loadx i32 p k 4 24))) d))))
-      (if (== n 2) (set! r (urem (load i64 p 24) d)) (tailcall \"rt_divmod_big\" a b 1))) (if (!= r 0)
-      (let ((sa i64 (load i64 p 8))) (if (< (xor sa divisor) 0) (set! r (- d r))) (if (< divisor 0) (set! r (- 0 r)))))
-      (ret (i64->val (shl r 3)))))")
+      "(routine\"rt_w1n_mod_big_fixnum\"((a val)(b val))->(val)(attrs noguard)(let*((p ptr(i64->ptr(-(
+  val->i64 a)6)))(n i64(load i64 p 16))(divisor i64(sar(val->i64 b)3))(d i64(select(< divisor 0)(- 0 divisor
+  )divisor))(r i64 0))(if(u<= d 4294967295)(let((k i64 n))(while(> k 0)($x24 k 1)(set! r(urem(or(shl r 32)(
+  zext i64(loadx i32 p k 4 24)))d))))(if(== n 2)(set! r(urem(load i64 p 24)d))(tailcall\"rt_divmod_big\"a b
+  1)))(if(!= r 0)(let((sa i64(load i64 p 8)))($x15(<(xor sa divisor)0)r(- d r))($x15(< divisor 0)r(- 0 r))))
+  (ret(i64->val(shl r 3)))))")
 
     ;; ---- Comparisons (fixnum + BigInt + f64 with NaN unordered) ----
     (parse-s "rt_cmp" ((a val) (b val)) (i64) (attrs noguard)
-      "(routine \"rt_cmp\" ((a val) (b val)) -> (i64) (attrs noguard) (let ((wa i64 (val->i64 a)) (wb i64
-        (val->i64 b))) (if (== (and (or wa wb) 7) 0) (progn (if (< wa wb) (ret -1)) (if (> wa wb) (ret 1))
-        (ret 0))) (tailcall \"rt_w1n_cmp_slow\" a b)))")))
+      "(routine\"rt_cmp\"((a val)(b val))->(i64)(attrs noguard)(let((wa i64(val->i64 a))(wb i64(val->i64 b))
+  )(if(==(and(or wa wb)7)0)(progn($x14(< wa wb)-1)($x14(> wa wb)1)(ret 0)))(tailcall\"rt_w1n_cmp_slow\"a b))
+  )")))
 
 ;; Wave 1 numeric routines rt_w1n_cmp_slow through rt_b_fx_sub (part 9 of 14 of xa-air-rt-w1n-big-routines).
 (def- xa-air-rt-w1n-big-part-9 ()
@@ -639,16 +595,14 @@
 
     ;; Frameless boxed numeric comparison (swapping operands for negative BigInts avoids a frame around rt_big_cmp_abs).
     (parse-s "rt_w1n_cmp_slow" ((a val) (b val)) (i64) (attrs noguard)
-      "(routine \"rt_w1n_cmp_slow\" ((a val) (b val)) -> (i64) (attrs noguard) (let* ((wa i64 (val->i64 a))
-        (wb i64 (val->i64 b)) (ta i64 (and wa 7)) (tb i64 (and wb 7))) (if (and (== ta 5) (== tb 5) (==
-        (and (load i64 (i64->ptr (- wa 5)) 0) 248) 216) (== (and (load i64 (i64->ptr (- wb 5)) 0) 248)
-        216)) (let ((fa f64 (load f64 (i64->ptr (- wa 5)) 8)) (fb f64 (load f64 (i64->ptr (- wb 5)) 8)))
-        (if (not (f-ord fa fb)) (ret 2)) (if (f< fa fb) (ret -1)) (if (f> fa fb) (ret 1)) (ret 0))) (if
-        (and (== ta 6) (== tb 6)) (let ((sa i64 (load i64 (i64->ptr (- wa 6)) 8)) (sb i64 (load i64
-        (i64->ptr (- wb 6)) 8))) (if (!= sa sb) (ret sa)) (if (== (tc-load sandbox) 2) (tailcall
-        \"rt_w1n_cmp_sb\" a b sa)) (if (>= sa 0) (tailcall \"rt_big_cmp_abs\" a b) (tailcall \"rt_big_cmp_abs\"
-        b a)))) (if (and (== ta 0) (== tb 6)) (ret (- 0 (load i64 (i64->ptr (- wb 6)) 8)))) (if (and (==
-        ta 6) (== tb 0)) (ret (load i64 (i64->ptr (- wa 6)) 8))) (call-void \"rt_err_not_num\") (ret 0)))")
+      "(routine\"rt_w1n_cmp_slow\"((a val)(b val))->(i64)(attrs noguard)(let*((wa i64(val->i64 a))(wb i64(
+  val->i64 b))(ta i64(and wa 7))(tb i64(and wb 7)))(if(and(== ta 5)(== tb 5)(==(and($x6(- wa 5)0)248)216)(==
+  (and($x6(- wb 5)0)248)216))(let((fa f64(load f64(i64->ptr(- wa 5))8))(fb f64(load f64(i64->ptr(- wb 5))8))
+  )($x14(not(f-ord fa fb))2)($x14(f< fa fb)-1)($x14(f> fa fb)1)(ret 0)))(if(and(== ta 6)(== tb 6))(let((sa
+  i64($x6(- wa 6)8))(sb i64($x6(- wb 6)8)))($x14(!= sa sb)sa)(if(==(tc-load sandbox)2)(tailcall
+  \"rt_w1n_cmp_sb\"a b sa))(if(>= sa 0)(tailcall\"rt_big_cmp_abs\"a b)(tailcall\"rt_big_cmp_abs\"b a))))(
+  $x14(and(== ta 0)(== tb 6))(- 0($x6(- wb 6)8)))($x14(and(== ta 6)(== tb 0))($x6(- wa 6)8))(call-void
+  \"rt_err_not_num\")(ret 0)))")
 
     (routine "rt_cmp_i" ((a val) (b val)) -> (i64)
       (attrs noguard)
@@ -663,9 +617,8 @@
         (ret (if (== c -1) (true) (nil)))))
 
     (parse-s "rt_b_lt" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_b_lt\" ((a val) (b val)) -> (val) (attrs noguard) (let ((wa i64 (val->i64 a)) (wb i64
-        (val->i64 b))) (if (== (and (or wa wb) 7) 0) (ret (if (< wa wb) (true) (nil)))) (tailcall
-        \"rt_w1n_lt_slow\" a b)))")
+      "(routine\"rt_b_lt\"((a val)(b val))->(val)(attrs noguard)(let((wa i64(val->i64 a))(wb i64(val->i64 b)
+  ))($x14(==(and(or wa wb)7)0)(if(< wa wb)(true)(nil)))(tailcall\"rt_w1n_lt_slow\"a b)))")
 
     (routine "rt_w1n_gt_slow" ((a val) (b val)) -> (val)
       (attrs noguard)
@@ -673,9 +626,8 @@
         (ret (if (== c 1) (true) (nil)))))
 
     (parse-s "rt_b_gt" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_b_gt\" ((a val) (b val)) -> (val) (attrs noguard) (let ((wa i64 (val->i64 a)) (wb i64
-        (val->i64 b))) (if (== (and (or wa wb) 7) 0) (ret (if (> wa wb) (true) (nil)))) (tailcall
-        \"rt_w1n_gt_slow\" a b)))")
+      "(routine\"rt_b_gt\"((a val)(b val))->(val)(attrs noguard)(let((wa i64(val->i64 a))(wb i64(val->i64 b)
+  ))($x14(==(and(or wa wb)7)0)(if(> wa wb)(true)(nil)))(tailcall\"rt_w1n_gt_slow\"a b)))")
 
     (routine "rt_w1n_le_slow" ((a val) (b val)) -> (val)
       (attrs noguard)
@@ -683,9 +635,8 @@
         (ret (if (or (== c -1) (== c 0)) (true) (nil)))))
 
     (parse-s "rt_b_le" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_b_le\" ((a val) (b val)) -> (val) (attrs noguard) (let ((wa i64 (val->i64 a)) (wb i64
-        (val->i64 b))) (if (== (and (or wa wb) 7) 0) (ret (if (<= wa wb) (true) (nil)))) (tailcall
-        \"rt_w1n_le_slow\" a b)))")
+      "(routine\"rt_b_le\"((a val)(b val))->(val)(attrs noguard)(let((wa i64(val->i64 a))(wb i64(val->i64 b)
+  ))($x14(==(and(or wa wb)7)0)(if(<= wa wb)(true)(nil)))(tailcall\"rt_w1n_le_slow\"a b)))")
 
     (routine "rt_w1n_ge_slow" ((a val) (b val)) -> (val)
       (attrs noguard)
@@ -693,9 +644,8 @@
         (ret (if (or (== c 1) (== c 0)) (true) (nil)))))
 
     (parse-s "rt_b_ge" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_b_ge\" ((a val) (b val)) -> (val) (attrs noguard) (let ((wa i64 (val->i64 a)) (wb i64
-        (val->i64 b))) (if (== (and (or wa wb) 7) 0) (ret (if (>= wa wb) (true) (nil)))) (tailcall
-        \"rt_w1n_ge_slow\" a b)))")
+      "(routine\"rt_b_ge\"((a val)(b val))->(val)(attrs noguard)(let((wa i64(val->i64 a))(wb i64(val->i64 b)
+  ))($x14(==(and(or wa wb)7)0)(if(>= wa wb)(true)(nil)))(tailcall\"rt_w1n_ge_slow\"a b)))")
 
     (routine "rt_w1n_num_eq_slow" ((a val) (b val)) -> (val)
       (attrs noguard)
@@ -703,9 +653,8 @@
         (ret (if (== c 0) (true) (nil)))))
 
     (parse-s "rt_b_num_eq" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_b_num_eq\" ((a val) (b val)) -> (val) (attrs noguard) (let ((wa i64 (val->i64 a)) (wb
-        i64 (val->i64 b))) (if (== (and (or wa wb) 7) 0) (ret (if (== wa wb) (true) (nil)))) (tailcall
-        \"rt_w1n_num_eq_slow\" a b)))")
+      "(routine\"rt_b_num_eq\"((a val)(b val))->(val)(attrs noguard)(let((wa i64(val->i64 a))(wb i64(
+  val->i64 b)))($x14(==(and(or wa wb)7)0)(if(== wa wb)(true)(nil)))(tailcall\"rt_w1n_num_eq_slow\"a b)))")
 
     ;; Val-typed rt_div_zero so frameless fixnum div/mod routines can tail-call division-by-zero errors.
     (routine "rt_w1n_div_zero_val" () -> (val)
@@ -715,35 +664,31 @@
 
     ;; ---- Unchecked Fixnum Primitives (must NOT promote to BigInt) ----
     (parse-s "rt_b_fx_add" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_b_fx_add\" ((a val) (b val)) -> (val) (attrs noguard) (let ((wa i64 (val->i64 a)) (wb
-        i64 (val->i64 b))) (if (!= (and (or wa wb) 7) 0) (tailcall \"rt_w1n_fmt_bad\")) (ret (i64->val (+ wa
-        wb)))))")
+      "(routine\"rt_b_fx_add\"((a val)(b val))->(val)(attrs noguard)(let((wa i64(val->i64 a))(wb i64(
+  val->i64 b)))(if(!=(and(or wa wb)7)0)(tailcall\"rt_w1n_fmt_bad\"))(ret(i64->val(+ wa wb)))))")
 
     (parse-s "rt_b_fx_sub" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_b_fx_sub\" ((a val) (b val)) -> (val) (attrs noguard) (let ((wa i64 (val->i64 a)) (wb
-        i64 (val->i64 b))) (if (!= (and (or wa wb) 7) 0) (tailcall \"rt_w1n_fmt_bad\")) (ret (i64->val (- wa
-        wb)))))")))
+      "(routine\"rt_b_fx_sub\"((a val)(b val))->(val)(attrs noguard)(let((wa i64(val->i64 a))(wb i64(
+  val->i64 b)))(if(!=(and(or wa wb)7)0)(tailcall\"rt_w1n_fmt_bad\"))(ret(i64->val(- wa wb)))))")))
 
 ;; Wave 1 numeric routines rt_b_fx_mul through rt_w1n_fmt_bad (part 10 of 14 of xa-air-rt-w1n-big-routines).
 (def- xa-air-rt-w1n-big-part-10 ()
   '(
     (parse-s "rt_b_fx_mul" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_b_fx_mul\" ((a val) (b val)) -> (val) (attrs noguard) (let ((wa i64 (val->i64 a)) (wb
-        i64 (val->i64 b))) (if (!= (and (or wa wb) 7) 0) (tailcall \"rt_w1n_fmt_bad\")) (ret (i64->val (*
-        (sar wa 3) wb)))))")
+      "(routine\"rt_b_fx_mul\"((a val)(b val))->(val)(attrs noguard)(let((wa i64(val->i64 a))(wb i64(
+  val->i64 b)))(if(!=(and(or wa wb)7)0)(tailcall\"rt_w1n_fmt_bad\"))(ret(i64->val(*(sar wa 3)wb)))))")
 
     (parse-s "rt_b_fx_div" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_b_fx_div\" ((a val) (b val)) -> (val) (attrs noguard) (let ((wa i64 (val->i64 a)) (wb
-        i64 (val->i64 b))) (if (!= (and (or wa wb) 7) 0) (tailcall \"rt_w1n_fmt_bad\")) (if (== wb 0)
-        (tailcall \"rt_w1n_div_zero_val\")) (let* ((ax i64 (sar wa 3)) (bx i64 (sar wb 3)) (q i64 (sdiv ax
-        bx)) (r i64 (srem ax bx))) (if (and (!= r 0) (< (xor r bx) 0)) (set! q (- q 1))) (ret (i64->val
-        (shl q 3))))))")
+      "(routine\"rt_b_fx_div\"((a val)(b val))->(val)(attrs noguard)(let((wa i64(val->i64 a))(wb i64(
+  val->i64 b)))(if(!=(and(or wa wb)7)0)(tailcall\"rt_w1n_fmt_bad\"))(if(== wb 0)(tailcall
+  \"rt_w1n_div_zero_val\"))(let*((ax i64(sar wa 3))(bx i64(sar wb 3))(q i64(sdiv ax bx))(r i64(srem ax bx)))
+  (if(and(!= r 0)(<(xor r bx)0))($x24 q 1))(ret(i64->val(shl q 3))))))")
 
     (parse-s "rt_b_fx_mod" ((a val) (b val)) (val) (attrs noguard)
-      "(routine \"rt_b_fx_mod\" ((a val) (b val)) -> (val) (attrs noguard) (let ((wa i64 (val->i64 a)) (wb
-        i64 (val->i64 b))) (if (!= (and (or wa wb) 7) 0) (tailcall \"rt_w1n_fmt_bad\")) (if (== wb 0)
-        (tailcall \"rt_w1n_div_zero_val\")) (let* ((ax i64 (sar wa 3)) (bx i64 (sar wb 3)) (r i64 (srem ax
-        bx))) (if (and (!= r 0) (< (xor r bx) 0)) (set! r (+ r bx))) (ret (i64->val (shl r 3))))))")
+      "(routine\"rt_b_fx_mod\"((a val)(b val))->(val)(attrs noguard)(let((wa i64(val->i64 a))(wb i64(
+  val->i64 b)))(if(!=(and(or wa wb)7)0)(tailcall\"rt_w1n_fmt_bad\"))(if(== wb 0)(tailcall
+  \"rt_w1n_div_zero_val\"))(let*((ax i64(sar wa 3))(bx i64(sar wb 3))(r i64(srem ax bx)))(if(and(!= r 0)(<(
+  xor r bx)0))($x23 r bx))(ret(i64->val(shl r 3))))))")
 
     (routine "rt_b_fx_lt" ((a val) (b val)) -> (val)
       (attrs noguard)
@@ -776,31 +721,28 @@
         (ret (if (== wa wb) (true) (nil)))))
 
     (parse-s "rt_b_fx_sub_v" ((argc i64) (argv ptr)) (val) (attrs noguard)
-      "(routine \"rt_b_fx_sub_v\" ((argc i64) (argv ptr)) -> (val) (attrs noguard) (let ((av i64 (ptr->i64
-        argv))) (if (== argc 1) (let ((w0 i64 (val->i64 (loadx val (i64->ptr av) 0 8 0)))) (if (!= (and w0
-        7) 0) (progn (call-void \"rt_err_not_num\") (ret (nil)))) (ret (i64->val (- 0 w0))))) (if (== argc
-        2) (let ((w0 i64 (val->i64 (loadx val (i64->ptr av) 0 8 0))) (w1 i64 (val->i64 (loadx val
-        (i64->ptr av) 1 8 0)))) (if (!= (and (or w0 w1) 7) 0) (progn (call-void \"rt_err_not_num\") (ret
-        (nil)))) (ret (i64->val (- w0 w1))))) (call-void \"rt_err_arity\") (ret (nil))))")
+      "(routine\"rt_b_fx_sub_v\"((argc i64)(argv ptr))->(val)(attrs noguard)(let((av i64(ptr->i64 argv)))(if
+  (== argc 1)(let((w0 i64(val->i64(loadx val(i64->ptr av)0 8 0))))(if(!=(and w0 7)0)(progn(call-void
+  \"rt_err_not_num\")(ret(nil))))(ret(i64->val(- 0 w0)))))(if(== argc 2)(let((w0 i64(val->i64(loadx val(
+  i64->ptr av)0 8 0)))(w1 i64(val->i64(loadx val(i64->ptr av)1 8 0))))(if(!=(and(or w0 w1)7)0)(progn(
+  call-void\"rt_err_not_num\")(ret(nil))))(ret(i64->val(- w0 w1)))))(call-void\"rt_err_arity\")(ret(nil))))")
 
     ;; Cold initializer wrapper for the mmap-backed `"0".."99"` string cache (`rt_bss_str_cache[0..2399]`).
     ;; Falls back to `rt_w1n_fmt_u64` in the nursery heap when `mmap` is unavailable under tight VA limits.
     (parse-s "rt_w1n_i100_str_init_get" ((w i64)) (val) (attrs noguard)
-      "(routine \"rt_w1n_i100_str_init_get\" ((w i64)) -> (val) (attrs noguard) (impl (wasm32 (ret
-        (i64->val (or (+ (val->i64 (data \"rt_d_w1n_i100_strs\")) (* w 3)) 2)))) (portable (let ((tbl i64
-        (call \"rt_str_cache_ensure\"))) (if (== tbl 0) (tailcall \"rt_w1n_fmt_u64\" (shr w 3) 0)) (ret
-        (i64->val (or (+ tbl (* w 3)) 2)))))))")
+      "(routine\"rt_w1n_i100_str_init_get\"((w i64))->(val)(attrs noguard)(impl(wasm32(ret(i64->val(or(+(
+  val->i64(data\"rt_d_w1n_i100_strs\"))(* w 3))2))))(portable(let((tbl i64(call\"rt_str_cache_ensure\")))(if
+  (== tbl 0)(tailcall\"rt_w1n_fmt_u64\"(shr w 3)0))(ret(i64->val(or(+ tbl(* w 3))2)))))))")
 
     ;; ---- Number <-> String & int Conversion ----
     ;; Keep generic dispatch and cached 0..99 strings (zero nursery allocation) out of the formatting frames.
     (parse-s "rt_b_number_to_string" ((n val)) (val) (attrs noguard)
-      "(routine \"rt_b_number_to_string\" ((n val)) -> (val) (attrs noguard) (let ((w i64 (val->i64 n)))
-        (if (== (and w 7) 0) (progn (if (u<= w 792) (impl (wasm32 (let ((tbl i64 (val->i64 (data
-        \"rt_d_w1n_i100_strs\")))) (ret (i64->val (or (+ tbl (* w 3)) 2))))) (portable (let ((tbl i64
-        (load-acq i64 (i64->ptr (sym-addr \"rt_bss_str_cache\")) 0))) (if (== tbl 0) (tailcall
-        \"rt_w1n_i100_str_init_get\" w)) (ret (i64->val (or (+ tbl (* w 3)) 2))))))) (let ((mask i64 (sar w
-        63)) (x i64 (sar w 3))) (tailcall \"rt_w1n_fmt_u64\" (- (xor x mask) mask) (and mask 1))))) (if (==
-        (and w 7) 6) (tailcall \"rt_w1n_fmt_big\" n)) (tailcall \"rt_w1n_fmt_bad\")))")
+      "(routine\"rt_b_number_to_string\"((n val))->(val)(attrs noguard)(let((w i64(val->i64 n)))(if(==(and w
+  7)0)(progn(if(u<= w 792)(impl(wasm32(let((tbl i64(val->i64(data\"rt_d_w1n_i100_strs\"))))(ret(i64->val(or(
+  + tbl(* w 3))2)))))(portable(let((tbl i64(load-acq i64(i64->ptr(sym-addr\"rt_bss_str_cache\"))0)))(if(==
+  tbl 0)(tailcall\"rt_w1n_i100_str_init_get\"w))(ret(i64->val(or(+ tbl(* w 3))2)))))))(let((mask i64(sar w
+  63))(x i64(sar w 3)))(tailcall\"rt_w1n_fmt_u64\"(-(xor x mask)mask)(and mask 1)))))(if(==(and w 7)6)(
+  tailcall\"rt_w1n_fmt_big\"n))(tailcall\"rt_w1n_fmt_bad\")))")
 
     ;; Keep the error call out of the frameless fixnum dispatcher.
     (routine "rt_w1n_fmt_bad" () -> (val)
@@ -814,23 +756,19 @@
     ;; Frameless 1..4 digit integer formatter (positive and negative) via direct i16 rt_d_digits100 loads (0 spills).
     ;; Early-returns u < 10 directly (1 branch, zero table address calc) and uses branchless minus prepending for 2..4 digits.
     (parse-s "rt_w1n_fmt_u64" ((u i64) (neg i64)) (val) (attrs noguard)
-      "(routine \"rt_w1n_fmt_u64\" ((u i64) (neg i64)) -> (val) (attrs noguard) (if (u>= u 10000)
-      (if (u< u 100000000) (tailcall \"rt_w1n_fmt_u64_d8\" u neg) (tailcall \"rt_w1n_fmt_u64_long\" u neg)))
-      (if (u< u 10) (let* ((d1 i64 (+ u 48)) (d_out i64 (select (!= neg 0) (or (shl d1 8) 45) d1)) (l_out i64 (+ 1 neg))
-      (hp i64 (hp-get)) (end i64 (+ hp 24)))
-      (if (or (u< end hp) (u> end (hl-get))) (tailcall \"rt_w1n_fmt_short_slow\" d_out l_out)) (hp-set end)
-      (let ((p ptr (i64->ptr hp))) (store i64 p 0 6160) (store i64 p 8 l_out) (store i64 p 16 d_out)
-      (ret (i64->val (or hp 2)))))) (let
-      ((tbl_i i64 (+ (val->i64 (data \"rt_d_digits100\")) 14)) (digits i64 0) (len i64 0)) (if (u< u 100)
-      (progn (set! digits (zext i64 (load i16 (i64->ptr (+ tbl_i (shl u 1))) 0))) (set! len 2)) (let*
-      ((q i64 (shr (* u 5243) 19)) (r i64 (- u (* q 100)))
-      (lo i64 (zext i64 (load i16 (i64->ptr (+ tbl_i (shl r 1))) 0)))) (if (u< q 10)
-      (progn (set! digits (or (+ q 48) (shl lo 8))) (set! len 3))
-      (progn (set! digits (or (zext i64 (load i16 (i64->ptr (+ tbl_i (shl q 1))) 0)) (shl lo 16))) (set! len 4)))))
-      (let* ((d_out i64 (select (!= neg 0) (or (shl digits 8) 45) digits)) (l_out i64 (+ len neg)) (hp i64 (hp-get))
-      (end i64 (+ hp 24))) (if (or (u< end hp) (u> end (hl-get))) (tailcall \"rt_w1n_fmt_short_slow\" d_out l_out))
-      (hp-set end) (let ((p ptr (i64->ptr hp))) (store i64 p 0 6160) (store i64 p 8 l_out) (store i64 p 16 d_out)
-      (ret (i64->val (or hp 2)))))))")
+      "(routine\"rt_w1n_fmt_u64\"((u i64)(neg i64))->(val)(attrs noguard)(if(u>= u 10000)(if(u< u 100000000)
+  (tailcall\"rt_w1n_fmt_u64_d8\"u neg)(tailcall\"rt_w1n_fmt_u64_long\"u neg)))(if(u< u 10)(let*((d1 i64(+ u
+  48))(d_out i64(select(!= neg 0)(or(shl d1 8)45)d1))(l_out i64(+ 1 neg))(hp i64(hp-get))(end i64(+ hp 24)))
+  (if(or(u< end hp)(u> end(hl-get)))(tailcall\"rt_w1n_fmt_short_slow\"d_out l_out))(hp-set end)(let((p ptr(
+  i64->ptr hp)))(store i64 p 0 6160)(store i64 p 8 l_out)(store i64 p 16 d_out)(ret(i64->val(or hp 2))))))(
+  let((tbl_i i64(+(val->i64(data\"rt_d_digits100\"))14))(digits i64 0)(len i64 0))(if(u< u 100)(progn(set!
+  digits(zext i64(load i16(i64->ptr(+ tbl_i(shl u 1)))0)))(set! len 2))(let*((q i64(shr(* u 5243)19))(r i64(
+  - u(* q 100)))(lo i64(zext i64(load i16(i64->ptr(+ tbl_i(shl r 1)))0))))(if(u< q 10)(progn(set! digits(or(
+  + q 48)(shl lo 8)))(set! len 3))(progn(set! digits(or(zext i64(load i16(i64->ptr(+ tbl_i(shl q 1)))0))(shl
+  lo 16)))(set! len 4)))))(let*((d_out i64(select(!= neg 0)(or(shl digits 8)45)digits))(l_out i64(+ len neg)
+  )(hp i64(hp-get))(end i64(+ hp 24)))(if(or(u< end hp)(u> end(hl-get)))(tailcall\"rt_w1n_fmt_short_slow\"
+  d_out l_out))(hp-set end)(let((p ptr(i64->ptr hp)))(store i64 p 0 6160)(store i64 p 8 l_out)(store i64 p
+  16 d_out)(ret(i64->val(or hp 2)))))))")
 
     ;; The packed upper bytes are zero, including the terminating NUL (valid for len 1..8).
     (routine "rt_w1n_fmt_short_slow" ((digits i64) (len i64)) -> (val)
@@ -840,9 +778,8 @@
 
     ;; Nursery-full fallback for negative 8-digit integers ('-' + 8 packed ASCII digits = 9 bytes).
     (parse-s "rt_w1n_fmt_neg8_slow" ((digits i64)) (val) nil
-      "(routine \"rt_w1n_fmt_neg8_slow\" ((digits i64)) -> (val) (let* ((s val (call \"rt_str_alloc\" 9)) (p
-        ptr (i64->ptr (- (val->i64 s) 2)))) (store i8 p 16 (trunc i8 45)) (store i64 p 17 digits) (ret
-        s)))")
+      "(routine\"rt_w1n_fmt_neg8_slow\"((digits i64))->(val)(let*((s val(call\"rt_str_alloc\"9))(p ptr(
+  i64->ptr(-(val->i64 s)2))))($x4 p 16 45)(store i64 p 17 digits)(ret s)))")
 
     ;; Sandbox mode 2 BigInt formatting fuel-charging path (outlined so rt_w1n_fmt_big stays 100% frameless).
     (routine "rt_w1n_fmt_big_sb" ((n val) (nl i64) (sign i64)) -> (val)
@@ -854,34 +791,30 @@
     ;; Frameless BigInt decimal formatting dispatcher (routes <= 2 limbs to fmt_u64, >= 256 to D&C, <= 32 and
     ;; headroom-verified 33..255 to stack, else quadratic heap fallback).
     (parse-s "rt_w1n_fmt_big" ((n val)) (val) (attrs noguard)
-      "(routine \"rt_w1n_fmt_big\" ((n val)) -> (val) (attrs noguard) (let* ((obj ptr (i64->ptr (-
-        (val->i64 n) 6))) (sign i64 (load i64 obj 8)) (nl i64 (load i64 obj 16))) (if (<= nl 0) (ret (data
-        \"rt_d_zero_str\"))) (if (== (tc-load sandbox) 2) (tailcall \"rt_w1n_fmt_big_sb\" n nl sign)) (if (<=
-        nl 2) (let ((u i64 (or (zext i64 (load i32 obj 24)) (if (== nl 2) (shl (zext i64 (load i32 obj
-        28)) 32) 0)))) (if (== u 0) (ret (data \"rt_d_zero_str\"))) (tailcall \"rt_w1n_fmt_u64\" u (select (<
-        sign 0) 1 0)))) (if (u>= nl 256) (tailcall \"rt_w1n_fmt_big_dc\" n nl sign)) (if (<= nl 32)
-        (tailcall \"rt_w1n_fmt_big_stack\" n nl sign)) (let ((floor i64 (tc-load stack-limit)) (fp i64
-        (fp-get))) (if (and (!= floor 0) (u> fp floor) (u> (- fp floor) 8192)) (tailcall
-        \"rt_w1n_fmt_big_stack\" n nl sign))) (tailcall \"rt_w1n_fmt_big_quad\" n nl sign)))")
+      "(routine\"rt_w1n_fmt_big\"((n val))->(val)(attrs noguard)(let*((obj ptr(i64->ptr(-(val->i64 n)6)))(
+  sign i64(load i64 obj 8))(nl i64(load i64 obj 16)))($x14(<= nl 0)(data\"rt_d_zero_str\"))(if(==(tc-load
+  sandbox)2)(tailcall\"rt_w1n_fmt_big_sb\"n nl sign))(if(<= nl 2)(let((u i64(or($x29 obj 24)(if(== nl 2)(shl
+  ($x29 obj 28)32)0))))($x14(== u 0)(data\"rt_d_zero_str\"))(tailcall\"rt_w1n_fmt_u64\"u($x25(< sign 0)))))(
+  if(u>= nl 256)(tailcall\"rt_w1n_fmt_big_dc\"n nl sign))(if(<= nl 32)(tailcall\"rt_w1n_fmt_big_stack\"n nl
+  sign))(let((floor i64(tc-load stack-limit))(fp i64(fp-get)))(if(and(!= floor 0)(u> fp floor)(u>(- fp floor
+  )8192))(tailcall\"rt_w1n_fmt_big_stack\"n nl sign)))(tailcall\"rt_w1n_fmt_big_quad\"n nl sign)))")
 
     ;; Quadratic heap-scratch BigInt formatter for sandbox mode 2, tight stacks, or CLI-only diet builds.
     (parse-s "rt_w1n_fmt_big_quad" ((n val) (nl i64) (sign i64)) (val) nil
-      "(routine \"rt_w1n_fmt_big_quad\" ((n val) (nl i64) (sign i64)) -> (val) (let* ((wb i64 (shl nl 2))
-      (maxd i64 (+ (* nl 10) 16)) (ws val (call \"rt_str_alloc\" (+ wb maxd))) (wsp i64 (+ (val->i64 ws) 14)))
-      (call-void \"rt_w1n_copy8\" wsp (+ (val->i64 n) 18) wb) (let
-      ((wp i64 (call \"rt_w1n_fmt_big_digits\" nl sign (i64->ptr wsp) (i64->ptr (+ wsp wb)) maxd)))
-      (if (< wp 0) (ret (data \"rt_d_zero_str\"))) (let*
-      ((out_len i64 (- maxd wp)) (out val (call \"rt_str_alloc\" out_len)))
-      (call-void \"rt_w1n_copy8\" (+ (val->i64 out) 14) (+ (+ (val->i64 ws) 14) (+ wb wp)) out_len) (ret out)))))")
+      "(routine\"rt_w1n_fmt_big_quad\"((n val)(nl i64)(sign i64))->(val)(let*((wb i64(shl nl 2))(maxd i64(+(
+  * nl 10)16))(ws val(call\"rt_str_alloc\"(+ wb maxd)))(wsp i64(+(val->i64 ws)14)))(call-void
+  \"rt_w1n_copy8\"wsp(+(val->i64 n)18)wb)(let((wp i64(call\"rt_w1n_fmt_big_digits\"nl sign(i64->ptr wsp)(
+  i64->ptr(+ wsp wb))maxd)))($x14(< wp 0)(data\"rt_d_zero_str\"))(let*((out_len i64(- maxd wp))(out val(call
+  \"rt_str_alloc\"out_len)))(call-void\"rt_w1n_copy8\"(+(val->i64 out)14)(+(+(val->i64 ws)14)(+ wb wp))
+  out_len)(ret out)))))")
 
     ;; Raw scratch holds 256 u32 limbs and at most 10 digits per limb plus 16 bytes.
     (parse-s "rt_w1n_fmt_big_stack" ((n val) (nl i64) (sign i64)) (val) nil
-      "(routine \"rt_w1n_fmt_big_stack\" ((n val) (nl i64) (sign i64)) -> (val) (let* ((work i64 (ptr->i64
-        (alloca 1024))) (buf i64 (ptr->i64 (alloca 2576))) (cap i64 (+ (* nl 10) 16))) (call-void
-        \"rt_w1n_copy8\" work (+ (val->i64 n) 18) (shl nl 2)) (let ((wp i64 (call \"rt_w1n_fmt_big_digits\" nl
-        sign (i64->ptr work) (i64->ptr buf) cap))) (if (< wp 0) (ret (data \"rt_d_zero_str\"))) (let* ((len
-        i64 (- cap wp)) (out val (call \"rt_str_alloc\" len))) (call-void \"rt_w1n_copy8\" (+ (val->i64 out)
-        14) (+ buf wp) len) (ret out)))))")))
+      "(routine\"rt_w1n_fmt_big_stack\"((n val)(nl i64)(sign i64))->(val)(let*((work i64(ptr->i64(alloca
+  1024)))(buf i64(ptr->i64(alloca 2576)))(cap i64(+(* nl 10)16)))(call-void\"rt_w1n_copy8\"work(+(val->i64 n
+  )18)(shl nl 2))(let((wp i64(call\"rt_w1n_fmt_big_digits\"nl sign(i64->ptr work)(i64->ptr buf)cap)))($x14(<
+  wp 0)(data\"rt_d_zero_str\"))(let*((len i64(- cap wp))(out val(call\"rt_str_alloc\"len)))(call-void
+  \"rt_w1n_copy8\"(+(val->i64 out)14)(+ buf wp)len)(ret out)))))")))
 
 ;; Wave 1 numeric routines rt_w1n_fmt_big_digits through rt_b_int (part 12 of 15 of xa-air-rt-w1n-big-routines).
 (def- xa-air-rt-w1n-big-part-12 ()
@@ -889,71 +822,61 @@
     ;; Format caller-owned u32 limbs in work[0..nl) backwards into digits[..maxd) in base-10^9 chunks (shared by
     ;; small BigInt formatting and D&C str leaves with zero allocation or duplicated digit tables).
     (parse-s "rt_w1n_fmt_big_digits" ((nl i64) (sign i64) (work ptr) (digits ptr) (maxd i64)) (i64) (attrs noguard)
-      "(routine \"rt_w1n_fmt_big_digits\" ((nl i64) (sign i64) (work ptr) (digits ptr) (maxd i64)) -> (i64)
-      (attrs noguard) (let ((cur_n i64 nl) (wp i64 maxd) (m1e9 i64 4835703278458517) (m25 i64 2951479051793528259))
-      (while (and (> cur_n 0) (== (loadx i32 work (- cur_n 1) 4 0) 0)) (set! cur_n (- cur_n 1)))
-      (if (<= cur_n 0) (ret -1)) (while (> cur_n 0) (if (< wp 10) (progn (call-void \"rt_prim_oob\") (ret -1)))
-      (let ((rem i64 0) (di i64 cur_n)) (while (> di 0) (set! di (- di 1)) (let*
-      ((cur i64 (or (shl rem 32) (zext i64 (loadx i32 work di 4 0)))) (q i64 (shr (umulh (shr cur 9) m1e9) 9)))
-      (set! rem (- cur (* q 1000000000))) (storex i32 work di 4 0 (trunc i32 q))))
-      (while (and (> cur_n 0) (== (loadx i32 work (- cur_n 1) 4 0) 0)) (set! cur_n (- cur_n 1))) (let ((k i64 0))
-      (while (or (and (> cur_n 0) (< k 4)) (u>= rem 10)) (let*
-      ((q i64 (shr (umulh (shr rem 2) m25) 2)) (r i64 (- rem (* q 100))) (d0 i64 (shr (* r 205) 11))) (set! rem q)
-      (set! wp (- wp 2)) (store i16 digits wp (trunc i16 (or (+ d0 48) (shl (+ (- r (* d0 10)) 48) 8))))
-      (set! k (+ k 1))))
-      (if (or (> cur_n 0) (> rem 0)) (progn (set! wp (- wp 1)) (store i8 digits wp (trunc i8 (+ rem 48))))))))
-      (if (< sign 0) (progn (set! wp (- wp 1)) (store i8 digits wp (trunc i8 45)))) (ret wp)))")
+      "(routine\"rt_w1n_fmt_big_digits\"((nl i64)(sign i64)(work ptr)(digits ptr)(maxd i64))->(i64)(attrs
+  noguard)(let((cur_n i64 nl)(wp i64 maxd)(m1e9 i64 4835703278458517)(m25 i64 2951479051793528259))(while(
+  and(> cur_n 0)(==(loadx i32 work(- cur_n 1)4 0)0))($x24 cur_n 1))($x14(<= cur_n 0)-1)(while(> cur_n 0)(if(
+  < wp 10)(progn(call-void\"rt_prim_oob\")(ret -1)))(let((rem i64 0)(di i64 cur_n))(while(> di 0)($x24 di 1)
+  (let*((cur i64(or(shl rem 32)(zext i64(loadx i32 work di 4 0))))(q i64(shr(umulh(shr cur 9)m1e9)9)))(set!
+  rem(- cur(* q 1000000000)))(storex i32 work di 4 0(trunc i32 q))))(while(and(> cur_n 0)(==(loadx i32 work(
+  - cur_n 1)4 0)0))($x24 cur_n 1))(let((k i64 0))(while(or(and(> cur_n 0)(< k 4))(u>= rem 10))(let*((q i64(
+  shr(umulh(shr rem 2)m25)2))(r i64(- rem(* q 100)))(d0 i64(shr(* r 205)11)))(set! rem q)($x24 wp 2)(store
+  i16 digits wp(trunc i16(or(+ d0 48)(shl(+(- r(* d0 10))48)8))))($x23 k 1)))(if(or(> cur_n 0)(> rem 0))(
+  progn($x24 wp 1)($x4 digits wp(+ rem 48)))))))(if(< sign 0)(progn($x24 wp 1)($x4 digits wp 45)))(ret wp))
+  )")
 
     ;; Parse a C byte buffer into a fixnum or BigInt (bypasses rt_b_string_to_number so BigInt-literal-only modules shake it out).
     (parse-s "rt_cstr_to_num" ((buf i64) (n i64)) (val) nil
-      "(routine \"rt_cstr_to_num\" ((buf i64) (n i64)) -> (val) (if (== (tc-load sandbox) 2) (call-void
-        \"rt_w1n_s2n_ws_fuel\" buf n)) (let ((fast i64 (call \"rt_w1n_parse_fixnum_fast\" buf n))) (if (==
-        (and fast 7) 0) (ret (i64->val fast))) (if (> n 67108864) (progn (call-void \"rt_err_not_num\") (ret
-        (nil)))) (let* ((i i64 (shr fast 2)) (neg i64 (and (shr fast 1) 1)) (sublen i64 (- n i))) (if (and
-        (!= (tc-load sandbox) 2) (u> (- (zext i64 (load i8 (i64->ptr buf) i)) 48) 9)) (ret (i64->val 0)))
-        (let ((tmp val (call \"rt_str_alloc\" sublen))) (call-void \"rt_w1n_copy8\" (+ (- (val->i64 tmp) 2)
-        16) (+ buf i) sublen) (if (== (tc-load sandbox) 2) (tailcall \"rt_w1n_s2n_sb\" tmp 0 sublen neg))
-        (tailcall \"rt_w1n_s2n_big\" tmp 0 sublen neg)))))")
+      "(routine\"rt_cstr_to_num\"((buf i64)(n i64))->(val)(if(==(tc-load sandbox)2)(call-void
+  \"rt_w1n_s2n_ws_fuel\"buf n))(let((fast i64(call\"rt_w1n_parse_fixnum_fast\"buf n)))($x14(==(and fast 7)0)
+  (i64->val fast))(if(> n 67108864)(progn(call-void\"rt_err_not_num\")(ret(nil))))(let*((i i64(shr fast 2))(
+  neg i64(and(shr fast 1)1))(sublen i64(- n i)))($x14(and(!=(tc-load sandbox)2)(u>(-($x5(i64->ptr buf)i)48)9
+  ))(i64->val 0))(let((tmp val(call\"rt_str_alloc\"sublen)))(call-void\"rt_w1n_copy8\"(+(-(val->i64 tmp)2)16
+  )(+ buf i)sublen)(if(==(tc-load sandbox)2)(tailcall\"rt_w1n_s2n_sb\"tmp 0 sublen neg))(tailcall
+  \"rt_w1n_s2n_big\"tmp 0 sublen neg)))))")
 
     ;; Fast integer parser delegating <= 18-byte spans to rt_w1n_parse_fixnum_fast and longer spans to rt_w1n_s2n_big/sb.
     (parse-s "rt_b_string_to_number" ((s val)) (val) (attrs noguard)
-      "(routine \"rt_b_string_to_number\" ((s val)) -> (val) (attrs noguard) (let ((ws i64 (val->i64 s)))
-        (if (!= (and ws 7) 2) (progn (call-void \"rt_err_not_str\") (ret (nil)))) (let* ((os0 i64 (- ws 2))
-        (slen i64 (load i64 (i64->ptr os0) 8))) (if (== (tc-load sandbox) 2) (call-void
-        \"rt_w1n_s2n_ws_fuel\" (+ os0 16) slen)) (let ((fast i64 (call \"rt_w1n_parse_fixnum_fast\" (+ os0 16)
-        slen))) (if (== (and fast 7) 0) (ret (i64->val fast))) (let* ((i i64 (shr fast 2)) (neg i64 (and
-        (shr fast 1) 1))) (if (> (- slen i) 67108864) (progn (call-void \"rt_err_not_num\") (ret (nil))))
-        (if (== (tc-load sandbox) 2) (tailcall \"rt_w1n_s2n_sb\" s i slen neg)) (tailcall \"rt_w1n_s2n_big\" s
-        i slen neg))))))")
+      "(routine\"rt_b_string_to_number\"((s val))->(val)(attrs noguard)(let((ws i64(val->i64 s)))(if(!=(and
+  ws 7)2)(progn(call-void\"rt_err_not_str\")(ret(nil))))(let*((os0 i64(- ws 2))(slen i64($x6 os0 8)))(if(==(
+  tc-load sandbox)2)(call-void\"rt_w1n_s2n_ws_fuel\"(+ os0 16)slen))(let((fast i64(call
+  \"rt_w1n_parse_fixnum_fast\"(+ os0 16)slen)))($x14(==(and fast 7)0)(i64->val fast))(let*((i i64(shr fast 2
+  ))(neg i64(and(shr fast 1)1)))(if(>(- slen i)67108864)(progn(call-void\"rt_err_not_num\")(ret(nil))))(if(
+  ==(tc-load sandbox)2)(tailcall\"rt_w1n_s2n_sb\"s i slen neg))(tailcall\"rt_w1n_s2n_big\"s i slen neg)))))
+  )")
 
     ;; Sandbox mode 2 fallback for string->number: 18-digit chunk accumulation with exact per-chunk fuel (no table bloat).
     (parse-s "rt_w1n_s2n_sb" ((s val) (i_in i64) (slen i64) (neg i64)) (val) nil
-      "(routine \"rt_w1n_s2n_sb\" ((s val) (i_in i64) (slen i64) (neg i64)) -> (val) (let
-      ((i i64 i_in) (acc val (i64->val 0))) (while (< i slen) (call-void \"rt_w1n_sb_charge\" 2) (let*
-      ((sp ptr (i64->ptr (+ (- (val->i64 s) 2) 16))) (start i64 i) (end i64 (select (< (- slen i) 18) slen (+ i 18)))
-      (chunk i64 0)) (while (< i end) (let ((d i64 (- (zext i64 (load i8 sp i)) 48))) (if (u> d 9) (break))
-      (set! chunk (+ (* chunk 10) d)) (set! i (+ i 1)))) (if (== i start) (break)) (if (== (val->i64 acc) 0)
-      (set! acc (i64->val (shl chunk 3))) (let ((k i64 (- i start)) (power i64 1) (t i64 0))
-      (while (< t k) (set! power (* power 10)) (set! t (+ t 1))) (let
-      ((scaled val (call \"rt_mul2\" acc (i64->val (shl power 3)))))
-      (set! acc (if (!= chunk 0) (call \"rt_add2\" scaled (i64->val (shl chunk 3))) scaled))))) (if (< i end) (break))))
-      (if (and (!= neg 0) (!= (val->i64 acc) 0)) (tailcall \"rt_neg\" acc) (ret acc))))")
+      "(routine\"rt_w1n_s2n_sb\"((s val)(i_in i64)(slen i64)(neg i64))->(val)(let((i i64 i_in)(acc val(
+  i64->val 0)))(while(< i slen)(call-void\"rt_w1n_sb_charge\"2)(let*((sp ptr(i64->ptr(+(-(val->i64 s)2)16)))
+  (start i64 i)(end i64(select(<(- slen i)18)slen(+ i 18)))(chunk i64 0))(while(< i end)(let((d i64(-($x5 sp
+  i)48)))(if(u> d 9)(break))(set! chunk(+(* chunk 10)d))($x23 i 1)))(if(== i start)(break))(if(==(val->i64
+  acc)0)(set! acc(i64->val(shl chunk 3)))(let((k i64(- i start))(power i64 1)(t i64 0))(while(< t k)(set!
+  power(* power 10))($x23 t 1))(let((scaled val(call\"rt_mul2\"acc(i64->val(shl power 3)))))(set! acc(if(!=
+  chunk 0)(call\"rt_add2\"scaled(i64->val(shl chunk 3)))scaled)))))(if(< i end)(break))))(if(and(!= neg 0)(
+  !=(val->i64 acc)0))(tailcall\"rt_neg\"acc)(ret acc))))")
 
     ;; Frameless string->number of digit run starting at s[i0_in..slen): scans digit end, fast-paths 19..20-digit u64s,
     ;; routes >= 4,000 digits outside sandbox mode 2 to O(M(n) log n) D&C, else quadratic base-10^18 chunk loop.
     (parse-s "rt_w1n_s2n_big" ((s val) (i0_in i64) (slen i64) (neg i64)) (val) (attrs noguard)
-      "(routine \"rt_w1n_s2n_big\" ((s val) (i0_in i64) (slen i64) (neg i64)) -> (val) (attrs noguard) (let
-      ((sp0 ptr (i64->ptr (+ (- (val->i64 s) 2) 16))) (i0 i64 i0_in) (e i64 i0_in))
-      (while (and (< e slen) (u<= (- (zext i64 (load i8 sp0 e)) 48) 9)) (set! e (+ e 1)))
-      (while (and (< i0 e) (== (zext i64 (load i8 sp0 i0)) 48)) (set! i0 (+ i0 1))) (if (>= i0 e) (ret (i64->val 0)))
-      (let ((d i64 (- e i0))) (if (u<= d 20) (let ((lim i64 (select (== d 20) (- e 1) e)) (p i64 i0) (u i64 0))
-      (while (< p lim) (set! u (+ (* u 10) (- (zext i64 (load i8 sp0 p)) 48))) (set! p (+ p 1)))
-      (if (u<= d 18) (ret (i64->val (shl (select (!= neg 0) (- 0 u) u) 3)))) (let ((sign i64 (select (!= neg 0) -1 1)))
-      (if (== d 19) (tailcall \"rt_w1n_signed_u64\" u sign)) (let ((d19 i64 (- (zext i64 (load i8 sp0 p)) 48)))
-      (if (or (u< u 1844674407370955161) (and (== u 1844674407370955161) (u<= d19 5)))
-      (tailcall \"rt_w1n_signed_u64\" (+ (* u 10) d19) sign))))))
-      (if (and (u>= d 4000) (!= (tc-load sandbox) 2)) (tailcall \"rt_w1n_s2n_dc\" s i0 e neg))
-      (tailcall \"rt_w1n_s2n_big_loop\" s i0 e neg))))")
+      "(routine\"rt_w1n_s2n_big\"((s val)(i0_in i64)(slen i64)(neg i64))->(val)(attrs noguard)(let((sp0 ptr(
+  i64->ptr(+(-(val->i64 s)2)16)))(i0 i64 i0_in)(e i64 i0_in))(while(and(< e slen)(u<=(-($x5 sp0 e)48)9))(
+  $x23 e 1))(while(and(< i0 e)(==($x5 sp0 i0)48))($x23 i0 1))($x14(>= i0 e)(i64->val 0))(let((d i64(- e i0))
+  )(if(u<= d 20)(let((lim i64(select(== d 20)(- e 1)e))(p i64 i0)(u i64 0))(while(< p lim)(set! u(+(* u 10)(
+  -($x5 sp0 p)48)))($x23 p 1))($x14(u<= d 18)(i64->val(shl(select(!= neg 0)(- 0 u)u)3)))(let((sign i64(
+  select(!= neg 0)-1 1)))(if(== d 19)(tailcall\"rt_w1n_signed_u64\"u sign))(let((d19 i64(-($x5 sp0 p)48)))(
+  if(or(u< u 1844674407370955161)(and(== u 1844674407370955161)(u<= d19 5)))(tailcall\"rt_w1n_signed_u64\"(+
+  (* u 10)d19)sign))))))(if(and(u>= d 4000)(!=(tc-load sandbox)2))(tailcall\"rt_w1n_s2n_dc\"s i0 e neg))(
+  tailcall\"rt_w1n_s2n_big_loop\"s i0 e neg))))")
 
     ;; Quadratic 18-digit BigInt parser for < 4,000 digits (or diet CLI-only builds without user s2n).
     (routine "rt_w1n_s2n_big_loop" ((s val) (i0 i64) (e i64) (neg i64)) -> (val)
@@ -963,10 +886,9 @@
         (tailcall "rt_big_norm" out)))
 
     (parse-s "rt_b_int" ((x val)) (val) (attrs noguard)
-      "(routine \"rt_b_int\" ((x val)) -> (val) (attrs noguard) (let* ((w i64 (val->i64 x)) (tg i64 (and w
-        7))) (if (or (== tg 0) (== tg 6)) (ret x)) (if (== tg 2) (tailcall \"rt_b_string_to_number\" x)) (if
-        (and (== tg 5) (== (and (load i64 (i64->ptr (- w 5)) 0) 248) 216)) (tailcall \"rt_b_f64_to_int\" x))
-        (call-void \"rt_err_expects\" (data \"rt_d_ef_int\") w) (ret (nil))))")))
+      "(routine\"rt_b_int\"((x val))->(val)(attrs noguard)(let*((w i64(val->i64 x))(tg i64(and w 7)))($x14(
+  or(== tg 0)(== tg 6))x)(if(== tg 2)(tailcall\"rt_b_string_to_number\"x))(if(and(== tg 5)(==(and($x6(- w 5)
+  0)248)216))(tailcall\"rt_b_f64_to_int\"x))(call-void\"rt_err_expects\"(data\"rt_d_ef_int\")w)(ret(nil))))")))
 
 ;; Wave 1 numeric routines rt_w1n_copy8 through rt_w1n_mul_kara_top (part 13 of 15 of xa-air-rt-w1n-big-routines).
 (def- xa-air-rt-w1n-big-part-13 ()
@@ -980,215 +902,178 @@
 
     ;; Shift n u32 limbs left by s in [0, 31] into dst, returning the top carry u32 (Knuth D normalization helper).
     (parse-s "rt_w1n_u32_shl" ((dst i64) (src i64) (n i64) (s i64)) (i64) (attrs noguard)
-      "(routine \"rt_w1n_u32_shl\" ((dst i64) (src i64) (n i64) (s i64)) -> (i64) (attrs noguard) (if (== s
-        0) (progn (call-void \"rt_w1n_copy8\" dst src (shl n 2)) (ret 0))) (let ((dp ptr (i64->ptr dst)) (sp
-        ptr (i64->ptr src)) (rs i64 (- 32 s)) (i i64 0) (carry i64 0)) (while (u< i n) (let ((w i64 (zext
-        i64 (loadx i32 sp i 4 0)))) (storex i32 dp i 4 0 (trunc i32 (or (shl w s) carry))) (set! carry
-        (shr w rs)) (set! i (+ i 1)))) (ret carry)))")
+      "(routine\"rt_w1n_u32_shl\"((dst i64)(src i64)(n i64)(s i64))->(i64)(attrs noguard)(if(== s 0)(progn(
+  call-void\"rt_w1n_copy8\"dst src(shl n 2))(ret 0)))(let((dp ptr(i64->ptr dst))(sp ptr(i64->ptr src))(rs
+  i64(- 32 s))(i i64 0)(carry i64 0))(while(u< i n)(let((w i64(zext i64(loadx i32 sp i 4 0))))(storex i32 dp
+  i 4 0(trunc i32(or(shl w s)carry)))(set! carry(shr w rs))($x23 i 1)))(ret carry)))")
 
     ;; Unified in-place u64 word add/inc/sub: op=0 dst=a+b, op=1 dst=a+b+1, op=-1 dst=a-b (a >= b; na >= trimmed(b)).
     (parse-s "rt_w1n_u64_addsub" ((dst i64) (a i64) (na_in i64) (b i64) (nb i64) (op i64)) (i64) (attrs noguard)
-      "(routine \"rt_w1n_u64_addsub\" ((dst i64) (a i64) (na_in i64) (b i64) (nb i64) (op i64)) -> (i64) (attrs noguard)
-      (let ((ap ptr (i64->ptr a)) (bp ptr (i64->ptr b)) (dp ptr (i64->ptr dst)) (na i64 na_in) (sm i64 (sar op 63))
-      (carry i64 (and op 1)) (k i64 (select (u< nb na_in) nb na_in)) (i i64 0)) (while (u< i k) (let*
-      ((x i64 (loadx i64 ap i 8 0)) (y i64 (xor (loadx i64 bp i 8 0) sm)) (s1 i64 (+ x y)))
-      (storex i64 dp i 8 0 (+ s1 carry)) (set! carry (or (select (u< s1 x) 1 0) (and (select (== s1 -1) 1 0) carry)))
-      (set! i (+ i 1)))) (while (u< i na) (if (and (== dst a) (== carry (and sm 1))) (break)) (let*
-      ((x i64 (loadx i64 ap i 8 0)) (s1 i64 (+ x sm))) (storex i64 dp i 8 0 (+ s1 carry))
-      (set! carry (or (select (u< s1 x) 1 0) (and (select (== s1 -1) 1 0) carry))) (set! i (+ i 1))))
-      (if (and (== sm 0) (!= carry 0)) (progn (storex i64 dp na 8 0 carry) (ret (+ na 1))))
-      (while (and (> na 0) (== (loadx i64 dp (- na 1) 8 0) 0)) (set! na (- na 1))) (ret na)))")
+      "(routine\"rt_w1n_u64_addsub\"((dst i64)(a i64)(na_in i64)(b i64)(nb i64)(op i64))->(i64)(attrs
+  noguard)(let((ap ptr(i64->ptr a))(bp ptr(i64->ptr b))(dp ptr(i64->ptr dst))(na i64 na_in)(sm i64(sar op 63
+  ))(carry i64(and op 1))(k i64(select(u< nb na_in)nb na_in))(i i64 0))(while(u< i k)(let*((x i64(loadx i64
+  ap i 8 0))(y i64(xor(loadx i64 bp i 8 0)sm))(s1 i64(+ x y)))(storex i64 dp i 8 0(+ s1 carry))(set! carry(
+  or($x25(u< s1 x))(and($x25(== s1 -1))carry)))($x23 i 1)))(while(u< i na)(if(and(== dst a)(== carry(and sm
+  1)))(break))(let*((x i64(loadx i64 ap i 8 0))(s1 i64(+ x sm)))(storex i64 dp i 8 0(+ s1 carry))(set! carry
+  (or($x25(u< s1 x))(and($x25(== s1 -1))carry)))($x23 i 1)))(if(and(== sm 0)(!= carry 0))(progn(storex i64
+  dp na 8 0 carry)(ret(+ na 1))))(while(and(> na 0)(==(loadx i64 dp(- na 1)8 0)0))($x24 na 1))(ret na)))")
 
     ;; Compare two trimmed unsigned 64-bit word arrays a[0..na) and b[0..nb), returning -1, 0, or 1.
     (parse-s "rt_w1n_u64_cmp" ((a i64) (na_in i64) (b i64) (nb_in i64)) (i64) (attrs noguard)
-      "(routine \"rt_w1n_u64_cmp\" ((a i64) (na_in i64) (b i64) (nb_in i64)) -> (i64) (attrs noguard) (let
-      ((ap ptr (i64->ptr a)) (bp ptr (i64->ptr b)) (na i64 na_in)) (if (u< na nb_in) (ret -1))
-      (if (u> na nb_in) (ret 1)) (while (> na 0) (set! na (- na 1)) (let
-      ((va i64 (loadx i64 ap na 8 0)) (vb i64 (loadx i64 bp na 8 0))) (if (!= va vb) (ret (select (u< va vb) -1 1)))))
-      (ret 0)))")
+      "(routine\"rt_w1n_u64_cmp\"((a i64)(na_in i64)(b i64)(nb_in i64))->(i64)(attrs noguard)(let((ap ptr(
+  i64->ptr a))(bp ptr(i64->ptr b))(na i64 na_in))($x14(u< na nb_in)-1)($x14(u> na nb_in)1)(while(> na 0)(
+  $x24 na 1)(let((va i64(loadx i64 ap na 8 0))(vb i64(loadx i64 bp na 8 0)))($x14(!= va vb)(select(u< va vb)
+  -1 1))))(ret 0)))")
 
     ;; Shift unsigned 64-bit word array src[0..n) left by s in [0, 63] bits into dst, returning word length.
     (parse-s "rt_w1n_u64_shl" ((dst i64) (src i64) (n i64) (s i64)) (i64) (attrs noguard)
-      "(routine \"rt_w1n_u64_shl\" ((dst i64) (src i64) (n i64) (s i64)) -> (i64) (attrs noguard)
-      (if (== s 0) (progn (call-void \"rt_w1n_copy8\" dst src (shl n 3)) (ret n))) (let
-      ((sp ptr (i64->ptr src)) (dp ptr (i64->ptr dst)) (rs i64 (- 64 s)) (i i64 0) (carry i64 0)) (while (u< i n)
-      (let ((w i64 (loadx i64 sp i 8 0))) (storex i64 dp i 8 0 (or (shl w s) carry)) (set! carry (shr w rs))
-      (set! i (+ i 1)))) (if (!= carry 0) (progn (storex i64 dp n 8 0 carry) (ret (+ n 1)))) (ret n)))")
+      "(routine\"rt_w1n_u64_shl\"((dst i64)(src i64)(n i64)(s i64))->(i64)(attrs noguard)(if(== s 0)(progn(
+  call-void\"rt_w1n_copy8\"dst src(shl n 3))(ret n)))(let((sp ptr(i64->ptr src))(dp ptr(i64->ptr dst))(rs
+  i64(- 64 s))(i i64 0)(carry i64 0))(while(u< i n)(let((w i64(loadx i64 sp i 8 0)))(storex i64 dp i 8 0(or(
+  shl w s)carry))(set! carry(shr w rs))($x23 i 1)))(if(!= carry 0)(progn(storex i64 dp n 8 0 carry)(ret(+ n
+  1))))(ret n)))")
 
     ;; Frameless zero-spill 64-bit schoolbook multiply leaf out[0..na+nb) = a[0..na) * b[0..nb) for Karatsuba & mul_big64.
     (parse-s "rt_w1n_u64_sb_mul" ((out i64) (a i64) (na i64) (b i64) (nb i64)) nil (attrs noguard)
-      "(routine \"rt_w1n_u64_sb_mul\" ((out i64) (a i64) (na i64) (b i64) (nb i64)) -> () (attrs noguard) (let
-      ((op ptr (i64->ptr out)) (ap ptr (i64->ptr a)) (bp ptr (i64->ptr b)) (tot i64 (+ na nb)) (z i64 0))
-      (while (u< z tot) (storex i64 op z 8 0 0) (set! z (+ z 1))) (let ((i i64 0)) (while (u< i na) (let
-      ((x i64 (loadx i64 ap i 8 0)) (row ptr (i64->ptr (+ out (shl i 3)))) (j i64 0) (carry i64 0)) (while (u< j nb)
-      (let* ((y i64 (loadx i64 bp j 8 0)) (pl i64 (* x y)) (ph i64 (umulh x y)) (cur i64 (loadx i64 row j 8 0))
-      (s1 i64 (+ cur carry)) (s2 i64 (+ s1 pl))) (storex i64 row j 8 0 s2)
-      (set! carry (+ ph (+ (select (u< s1 cur) 1 0) (select (u< s2 s1) 1 0)))) (set! j (+ j 1))))
-      (storex i64 row nb 8 0 carry) (set! i (+ i 1)))))))")
+      "(routine\"rt_w1n_u64_sb_mul\"((out i64)(a i64)(na i64)(b i64)(nb i64))->()(attrs noguard)(let((op ptr
+  (i64->ptr out))(ap ptr(i64->ptr a))(bp ptr(i64->ptr b))(tot i64(+ na nb))(z i64 0))(while(u< z tot)(storex
+  i64 op z 8 0 0)($x23 z 1))(let((i i64 0))(while(u< i na)(let((x i64(loadx i64 ap i 8 0))(row ptr(i64->ptr(
+  + out(shl i 3))))(j i64 0)(carry i64 0))(while(u< j nb)(let*((y i64(loadx i64 bp j 8 0))(pl i64(* x y))(ph
+  i64(umulh x y))(cur i64(loadx i64 row j 8 0))(s1 i64(+ cur carry))(s2 i64(+ s1 pl)))(storex i64 row j 8 0
+  s2)(set! carry(+ ph(+($x25(u< s1 cur))($x25(u< s2 s1)))))($x23 j 1)))(storex i64 row nb 8 0 carry)($x23 i
+  1))))))")
 
     ;; In-place zero-GC Karatsuba 64-bit word multiply out[0..na_in+nb_in) = a * b using caller scratch (>= 5*max+256 words).
     (parse-s "rt_w1n_kara_raw" ((out i64) (a_in i64) (na_in i64) (b_in i64) (nb_in i64) (scr i64)) nil (attrs noguard)
-      "(routine \"rt_w1n_kara_raw\" ((out i64) (a_in i64) (na_in i64) (b_in i64) (nb_in i64) (scr i64)) -> ()
-      (attrs noguard) (let ((a i64 a_in) (na i64 na_in) (b i64 b_in) (nb i64 nb_in) (tot i64 (+ na_in nb_in)))
-      (while (and (> na 0) (== (loadx i64 (i64->ptr a) (- na 1) 8 0) 0)) (set! na (- na 1)))
-      (while (and (> nb 0) (== (loadx i64 (i64->ptr b) (- nb 1) 8 0) 0)) (set! nb (- nb 1)))
-      (if (u> na nb) (let ((tp i64 a) (tn i64 na)) (set! a b) (set! na nb) (set! b tp) (set! nb tn))) (let*
-      ((used i64 (if (<= na 0) 0 (+ na nb))) (unbal i64 (select (and (u>= na 16) (u>= nb (- (shl na 1) 1))) 1 0))
-      (z i64 (select (!= unbal 0) 0 used))) (while (u< z tot) (storex i64 (i64->ptr out) z 8 0 0) (set! z (+ z 1)))
-      (if (<= used 0) (ret)) (if (u< na 16) (tailcall \"rt_w1n_u64_sb_mul\" out a na b nb)) (if (!= unbal 0)
-      (let ((pos i64 0)) (while (u< pos nb) (let*
-      ((rem i64 (- nb pos)) (cl i64 (select (u< na rem) na rem)) (pn i64 (+ na cl)))
-      (call-void \"rt_w1n_kara_raw\" scr a na (+ b (shl pos 3)) cl (+ scr (shl pn 3))) (let
-      ((_u i64 (call \"rt_w1n_u64_addsub\" (+ out (shl pos 3)) (+ out (shl pos 3)) pn scr pn 0)))
-      (set! pos (+ pos na))))) (ret))) (let*
-      ((m i64 (shr (+ nb 1) 1)) (mb i64 (shl m 3)) (sb i64 (+ scr (+ mb 8))) (p1 i64 (+ sb (+ mb 8))))
-      (call-void \"rt_w1n_kara_raw\" out a m b m scr)
-      (call-void \"rt_w1n_kara_raw\" (+ out (shl mb 1)) (+ a mb) (- na m) (+ b mb) (- nb m) scr) (let*
-      ((san i64 (call \"rt_w1n_u64_addsub\" scr a m (+ a mb) (- na m) 0))
-      (sbn i64 (call \"rt_w1n_u64_addsub\" sb b m (+ b mb) (- nb m) 0)))
-      (call-void \"rt_w1n_kara_raw\" p1 scr san sb sbn (+ p1 (shl (+ m 1) 4))) (let*
-      ((p1a i64 (call \"rt_w1n_u64_addsub\" p1 p1 (+ san sbn) out (shl m 1) -1))
-      (p1b i64 (call \"rt_w1n_u64_addsub\" p1 p1 p1a (+ out (shl mb 1)) (- used (shl m 1)) -1))
-      (_u i64 (call \"rt_w1n_u64_addsub\" (+ out mb) (+ out mb) (- used m) p1 p1b 0))) (ret)))))))")
+      "(routine\"rt_w1n_kara_raw\"((out i64)(a_in i64)(na_in i64)(b_in i64)(nb_in i64)(scr i64))->()(attrs
+  noguard)(let((a i64 a_in)(na i64 na_in)(b i64 b_in)(nb i64 nb_in)(tot i64(+ na_in nb_in)))(while(and(> na
+  0)(==(loadx i64(i64->ptr a)(- na 1)8 0)0))($x24 na 1))(while(and(> nb 0)(==(loadx i64(i64->ptr b)(- nb 1)8
+  0)0))($x24 nb 1))(if(u> na nb)(let((tp i64 a)(tn i64 na))(set! a b)(set! na nb)(set! b tp)(set! nb tn)))(
+  let*((used i64(if(<= na 0)0(+ na nb)))(unbal i64($x25(and(u>= na 16)(u>= nb(-(shl na 1)1)))))(z i64(select
+  (!= unbal 0)0 used)))(while(u< z tot)(storex i64(i64->ptr out)z 8 0 0)($x23 z 1))(if(<= used 0)(ret))(if(
+  u< na 16)(tailcall\"rt_w1n_u64_sb_mul\"out a na b nb))(if(!= unbal 0)(let((pos i64 0))(while(u< pos nb)(
+  let*((rem i64(- nb pos))(cl i64(select(u< na rem)na rem))(pn i64(+ na cl)))(call-void\"rt_w1n_kara_raw\"
+  scr a na(+ b(shl pos 3))cl(+ scr(shl pn 3)))(let((_u i64(call\"rt_w1n_u64_addsub\"(+ out(shl pos 3))(+ out
+  (shl pos 3))pn scr pn 0)))($x23 pos na))))(ret)))(let*((m i64(shr(+ nb 1)1))(mb i64(shl m 3))(sb i64(+ scr
+  (+ mb 8)))(p1 i64(+ sb(+ mb 8))))(call-void\"rt_w1n_kara_raw\"out a m b m scr)(call-void
+  \"rt_w1n_kara_raw\"(+ out(shl mb 1))(+ a mb)(- na m)(+ b mb)(- nb m)scr)(let*((san i64(call
+  \"rt_w1n_u64_addsub\"scr a m(+ a mb)(- na m)0))(sbn i64(call\"rt_w1n_u64_addsub\"sb b m(+ b mb)(- nb m)0))
+  )(call-void\"rt_w1n_kara_raw\"p1 scr san sb sbn(+ p1(shl(+ m 1)4)))(let*((p1a i64(call
+  \"rt_w1n_u64_addsub\"p1 p1(+ san sbn)out(shl m 1)-1))(p1b i64(call\"rt_w1n_u64_addsub\"p1 p1 p1a(+ out(shl
+  mb 1))(- used(shl m 1))-1))(_u i64(call\"rt_w1n_u64_addsub\"(+ out mb)(+ out mb)(- used m)p1 p1b 0)))(ret)
+  ))))))")
 
     ;; Entry point from rt_w1n_mul_slow for min(na, nb) >= 96 limbs: single BigInt scratch alloc + in-place Karatsuba.
     (parse-s "rt_w1n_mul_kara_top" ((a val) (b val)) (val) nil
-      "(routine \"rt_w1n_mul_kara_top\" ((a val) (b val)) -> (val) (let* ((oa ptr (i64->ptr (- (val->i64 a) 6)))
-      (ob ptr (i64->ptr (- (val->i64 b) 6))) (wa i64 (shr (+ (load i64 oa 16) 1) 1))
-      (wb i64 (shr (+ (load i64 ob 16) 1) 1)) (mn i64 (select (u< wa wb) wa wb)) (mx i64 (- (+ wa wb) mn))
-      (scr_w i64 (if (u>= mx (- (shl mn 1) 1)) (+ (* mn 7) 256) (+ (* mx 5) 256))))
-      (if (u> scr_w 67108860) (tailcall \"rt_w1n_mul_big64\" a b)) (let*
-      ((out val (call \"rt_w1n_alloc_big_raw\" (shl (+ wa wb) 1) (* (load i64 oa 8) (load i64 ob 8))))
-      (scr_v val (call \"rt_w1n_alloc_big_raw\" (shl scr_w 1) 1))) (call-void \"rt_w1n_kara_raw\" (+ (val->i64 out) 18)
-      (+ (val->i64 a) 18) wa (+ (val->i64 b) 18) wb (+ (val->i64 scr_v) 18)) (tailcall \"rt_big_norm\" out))))")))
+      "(routine\"rt_w1n_mul_kara_top\"((a val)(b val))->(val)(let*((oa ptr(i64->ptr(-(val->i64 a)6)))(ob ptr
+  (i64->ptr(-(val->i64 b)6)))(wa i64(shr(+(load i64 oa 16)1)1))(wb i64(shr(+(load i64 ob 16)1)1))(mn i64(
+  select(u< wa wb)wa wb))(mx i64(-(+ wa wb)mn))(scr_w i64(if(u>= mx(-(shl mn 1)1))(+(* mn 7)256)(+(* mx 5)
+  256))))(if(u> scr_w 67108860)(tailcall\"rt_w1n_mul_big64\"a b))(let*((out val(call\"rt_w1n_alloc_big_raw\"
+  (shl(+ wa wb)1)(*(load i64 oa 8)(load i64 ob 8))))(scr_v val(call\"rt_w1n_alloc_big_raw\"(shl scr_w 1)1)))
+  (call-void\"rt_w1n_kara_raw\"(+(val->i64 out)18)(+(val->i64 a)18)wa(+(val->i64 b)18)wb(+(val->i64 scr_v)18
+  ))(tailcall\"rt_big_norm\"out))))")))
 
 ;; Wave 1 numeric routines rt_w1n_s2n_chunk through rt_w1n_fmt_big_dc (part 14 of 15 of xa-air-rt-w1n-big-routines).
 (def- xa-air-rt-w1n-big-part-14 ()
   '(
     ;; Parse verified ASCII digit span sp[i0..e) in base-10^18 chunks into dst (no table lookup; chunk 0 has cur_p=0).
     (parse-s "rt_w1n_s2n_chunk" ((sp_i i64) (i0 i64) (e i64) (dst_i i64)) (i64) (attrs noguard)
-      "(routine \"rt_w1n_s2n_chunk\" ((sp_i i64) (i0 i64) (e i64) (dst_i i64)) -> (i64) (attrs noguard) (let*
-      ((sp ptr (i64->ptr sp_i)) (lp ptr (i64->ptr dst_i)) (d i64 (- e i0)) (cur_p i64 0) (i i64 i0) (r i64 (urem d 18))
-      (k i64 (select (== r 0) 18 r))) (while (< i e) (let ((cend i64 (+ i k)) (chunk i64 0))
-      (while (< i cend) (set! chunk (+ (* chunk 10) (- (zext i64 (load i8 sp i)) 48))) (set! i (+ i 1))) (let
-      ((j i64 0) (carry i64 chunk)) (while (u< j cur_p) (let* ((x i64 (loadx i64 lp j 8 0))
-      (pl i64 (* x 1000000000000000000)) (ph i64 (umulh x 1000000000000000000)) (t i64 (+ pl carry)))
-      (storex i64 lp j 8 0 t) (set! carry (+ ph (select (u< t pl) 1 0))) (set! j (+ j 1))))
-      (if (!= carry 0) (progn (storex i64 lp cur_p 8 0 carry) (set! cur_p (+ cur_p 1))))) (set! k 18))) (ret cur_p)))")
+      "(routine\"rt_w1n_s2n_chunk\"((sp_i i64)(i0 i64)(e i64)(dst_i i64))->(i64)(attrs noguard)(let*((sp ptr
+  (i64->ptr sp_i))(lp ptr(i64->ptr dst_i))(d i64(- e i0))(cur_p i64 0)(i i64 i0)(r i64(urem d 18))(k i64(
+  select(== r 0)18 r)))(while(< i e)(let((cend i64(+ i k))(chunk i64 0))(while(< i cend)(set! chunk(+(*
+  chunk 10)(-($x5 sp i)48)))($x23 i 1))(let((j i64 0)(carry i64 chunk))(while(u< j cur_p)(let*((x i64(loadx
+  i64 lp j 8 0))(pl i64(* x 1000000000000000000))(ph i64(umulh x 1000000000000000000))(t i64(+ pl carry)))(
+  storex i64 lp j 8 0 t)(set! carry(+ ph($x25(u< t pl))))($x23 j 1)))(if(!= carry 0)(progn(storex i64 lp
+  cur_p 8 0 carry)($x23 cur_p 1))))(set! k 18)))(ret cur_p)))")
 
     ;; Build pure 10^(1152 * 2^lvl) table in meta (+0 p, +8 plen, +24 span): lim > 0 caps digits (s2n), lim < 0 caps -nw (fmt).
     (parse-s "rt_w1n_pow10_tbl" ((meta i64) (p_in i64) (scr_hi i64) (lim i64)) (i64) (attrs noguard)
-      "(routine \"rt_w1n_pow10_tbl\" ((meta i64) (p_in i64) (scr_hi i64) (lim i64)) -> (i64) (attrs noguard)
-      (let ((pcur i64 p_in) (plen i64 1) (span i64 18) (top i64 -1)) (store i64 (i64->ptr pcur) 0 1000000000000000000)
-      (while (== 1 1) (if (>= span 1152) (let ((mp ptr (i64->ptr (+ meta (shl (+ top 1) 5))))) (set! top (+ top 1))
-      (store i64 mp 0 pcur) (store i64 mp 8 plen) (store i64 mp 24 span)
-      (if (> lim 0) (if (u>= (shl span 1) lim) (break)) (if (> (- (shl plen 1) 1) (- 0 lim)) (break))))) (let
-      ((cp i64 (+ pcur (shl plen 3))) (sqn i64 (shl plen 1)))
-      (call-void \"rt_w1n_kara_raw\" cp pcur plen pcur plen scr_hi)
-      (if (== (loadx i64 (i64->ptr cp) (- sqn 1) 8 0) 0) (set! sqn (- sqn 1)))
-      (if (and (< lim 0) (> sqn (- 0 lim))) (break)) (set! pcur cp) (set! plen sqn) (set! span (shl span 1))))
-      (ret top)))")
+      "(routine\"rt_w1n_pow10_tbl\"((meta i64)(p_in i64)(scr_hi i64)(lim i64))->(i64)(attrs noguard)(let((
+  pcur i64 p_in)(plen i64 1)(span i64 18)(top i64 -1))($x45 pcur 0 1000000000000000000)(while(== 1 1)(if(>=
+  span 1152)(let((mp ptr(i64->ptr(+ meta(shl(+ top 1)5)))))($x23 top 1)(store i64 mp 0 pcur)(store i64 mp 8
+  plen)(store i64 mp 24 span)(if(> lim 0)(if(u>=(shl span 1)lim)(break))(if(>(-(shl plen 1)1)(- 0 lim))(
+  break)))))(let((cp i64(+ pcur(shl plen 3)))(sqn i64(shl plen 1)))(call-void\"rt_w1n_kara_raw\"cp pcur plen
+  pcur plen scr_hi)(if(==(loadx i64(i64->ptr cp)(- sqn 1)8 0)0)($x24 sqn 1))(if(and(< lim 0)(> sqn(- 0 lim))
+  )(break))(set! pcur cp)(set! plen sqn)(set! span(shl span 1))))(ret top)))")
 
     ;; Recursive O(M(n) log n) decimal parser leaf/merge into caller scratch (ctx: +0 sp, +8 meta; depth <= 17).
     (parse-s "rt_w1n_s2n_rec" ((lo i64) (hi i64) (lvl i64) (ctx i64) (out i64) (scr i64)) (i64) (attrs noguard)
-      "(routine \"rt_w1n_s2n_rec\" ((lo i64) (hi i64) (lvl i64) (ctx i64) (out i64) (scr i64)) -> (i64) (attrs noguard)
-      (if (<= (- hi lo) 1152) (tailcall \"rt_w1n_s2n_chunk\" (load i64 (i64->ptr ctx) 0) lo hi out)) (let*
-      ((mp ptr (i64->ptr (+ (load i64 (i64->ptr ctx) 8) (shl lvl 5)))) (p i64 (load i64 mp 0)) (pl i64 (load i64 mp 8))
-      (span i64 (load i64 mp 24))) (if (<= (- hi lo) span) (tailcall \"rt_w1n_s2n_rec\" lo hi (- lvl 1) ctx out scr))
-      (let* ((mid i64 (- hi span)) (sb i64 (shl (+ pl 4) 3)) (lb i64 (+ scr sb)) (ns i64 (+ lb sb))
-      (hn i64 (call \"rt_w1n_s2n_rec\" lo mid (- lvl 1) ctx scr ns))
-      (ln i64 (call \"rt_w1n_s2n_rec\" mid hi (- lvl 1) ctx lb ns))) (call-void \"rt_w1n_kara_raw\" out scr hn p pl ns)
-      (tailcall \"rt_w1n_u64_addsub\" out out (+ hn pl) lb ln 0))))")
+      "(routine\"rt_w1n_s2n_rec\"((lo i64)(hi i64)(lvl i64)(ctx i64)(out i64)(scr i64))->(i64)(attrs noguard
+  )(if(<=(- hi lo)1152)(tailcall\"rt_w1n_s2n_chunk\"($x6 ctx 0)lo hi out))(let*((mp ptr(i64->ptr(+($x6 ctx 8
+  )(shl lvl 5))))(p i64(load i64 mp 0))(pl i64(load i64 mp 8))(span i64(load i64 mp 24)))(if(<=(- hi lo)span
+  )(tailcall\"rt_w1n_s2n_rec\"lo hi(- lvl 1)ctx out scr))(let*((mid i64(- hi span))(sb i64(shl(+ pl 4)3))(lb
+  i64(+ scr sb))(ns i64(+ lb sb))(hn i64(call\"rt_w1n_s2n_rec\"lo mid(- lvl 1)ctx scr ns))(ln i64(call
+  \"rt_w1n_s2n_rec\"mid hi(- lvl 1)ctx lb ns)))(call-void\"rt_w1n_kara_raw\"out scr hn p pl ns)(tailcall
+  \"rt_w1n_u64_addsub\"out out(+ hn pl)lb ln 0))))")
 
     ;; Top-down O(M(n) log n) decimal parser for >= 4,000 digits (writes directly into out BigInt, zero final copy).
     (parse-s "rt_w1n_s2n_dc" ((s val) (i0 i64) (e i64) (neg i64)) (val) nil
-      "(routine \"rt_w1n_s2n_dc\" ((s val) (i0 i64) (e i64) (neg i64)) -> (val) (let*
-      ((d i64 (- e i0)) (nw i64 (+ (shr (* d 1701) 15) 4)))
-      (if (u> nw 4473700) (tailcall \"rt_w1n_s2n_big_loop\" s i0 e neg)) (let*
-      ((out val (call \"rt_w1n_alloc_big_raw\" (shl nw 1) (select (!= neg 0) -1 1)))
-      (ws val (call \"rt_w1n_alloc_big_raw\" (shl (+ (* nw 15) 2048) 1) 1)) (meta i64 (ptr->i64 (alloca 768)))
-      (ctx i64 (ptr->i64 (alloca 16))) (ws_p i64 (+ (val->i64 ws) 18)) (scr_hi i64 (+ ws_p (shl (+ (shl nw 1) 128) 3))))
-      (store i64 (i64->ptr ctx) 0 (+ (- (val->i64 s) 2) 16)) (store i64 (i64->ptr ctx) 8 meta) (let*
-      ((top i64 (call \"rt_w1n_pow10_tbl\" meta ws_p scr_hi d))
-      (w i64 (call \"rt_w1n_s2n_rec\" i0 e top ctx (+ (val->i64 out) 18) scr_hi))) (if (<= w 0) (ret (i64->val 0)))
-      (let ((op ptr (i64->ptr (+ (val->i64 out) 18))) (z i64 w))
-      (while (u< z nw) (storex i64 op z 8 0 0) (set! z (+ z 1))))
-      (store i64 (i64->ptr (- (val->i64 out) 6)) 16 (shl w 1)) (tailcall \"rt_big_norm\" out)))))")
+      "(routine\"rt_w1n_s2n_dc\"((s val)(i0 i64)(e i64)(neg i64))->(val)(let*((d i64(- e i0))(nw i64(+(shr(*
+  d 1701)15)4)))(if(u> nw 4473700)(tailcall\"rt_w1n_s2n_big_loop\"s i0 e neg))(let*((out val(call
+  \"rt_w1n_alloc_big_raw\"(shl nw 1)(select(!= neg 0)-1 1)))(ws val(call\"rt_w1n_alloc_big_raw\"(shl(+(* nw
+  15)2048)1)1))(meta i64(ptr->i64(alloca 768)))(ctx i64(ptr->i64(alloca 16)))(ws_p i64(+(val->i64 ws)18))(
+  scr_hi i64(+ ws_p(shl(+(shl nw 1)128)3))))($x45 ctx 0(+(-(val->i64 s)2)16))($x45 ctx 8 meta)(let*((top i64
+  (call\"rt_w1n_pow10_tbl\"meta ws_p scr_hi d))(w i64(call\"rt_w1n_s2n_rec\"i0 e top ctx(+(val->i64 out)18)
+  scr_hi)))($x14(<= w 0)(i64->val 0))(let((op ptr(i64->ptr(+(val->i64 out)18)))(z i64 w))(while(u< z nw)(
+  storex i64 op z 8 0 0)($x23 z 1)))($x45(-(val->i64 out)6)16(shl w 1))(tailcall\"rt_big_norm\"out)))))")
 
     ;; Base-2^64 Newton-Raphson reciprocal out[0..k+1) = floor(B64^(2k) / dn[nd-k..nd)) given dn_end = dn + 8*nd.
     (parse-s "rt_w1n_u64_inv_norm" ((out i64) (dn_end i64) (k i64) (scr i64)) nil (attrs noguard)
-      "(routine \"rt_w1n_u64_inv_norm\" ((out i64) (dn_end i64) (k i64) (scr i64)) -> () (attrs noguard) (if (== k 1)
-      (let* ((d0 i64 (load i64 (i64->ptr (- dn_end 8)) 0)) (rem i64 (xor d0 -1)) (q i64 0) (st i64 0)) (while (< st 64)
-      (let ((hi i64 (shr rem 63))) (set! rem (or (shl rem 1) 1)) (set! q (shl q 1))
-      (if (or (!= hi 0) (u>= rem d0)) (progn (set! rem (- rem d0)) (set! q (or q 1)))) (set! st (+ st 1))))
-      (store i64 (i64->ptr out) 0 q) (store i64 (i64->ptr out) 8 1) (ret))) (let*
-      ((h i64 (select (== k 2) 1 (+ (shr k 1) 1))) (p i64 (+ scr (shl (+ h 1) 3))) (pr i64 (+ p (shl (+ (+ k h) 1) 3)))
-      (nscr i64 (+ pr (shl (+ (+ k h) 2) 3)))) (call-void \"rt_w1n_u64_inv_norm\" scr dn_end h nscr)
-      (call-void \"rt_w1n_kara_raw\" p (- dn_end (shl k 3)) k scr (+ h 1) nscr) (let
-      ((pp ptr (i64->ptr p)) (kh i64 (+ k h)) (i i64 0) (borrow i64 0)) (while (u< i kh) (let
-      ((y i64 (loadx i64 pp i 8 0))) (storex i64 pp i 8 0 (- (- 0 y) borrow))
-      (set! borrow (select (!= (or y borrow) 0) 1 0)) (set! i (+ i 1))))
-      (storex i64 pp kh 8 0 (- (- 2 (loadx i64 pp kh 8 0)) borrow)))
-      (call-void \"rt_w1n_kara_raw\" pr scr (+ h 1) (+ p (shl h 3)) (+ k 1) nscr)
-      (call-void \"rt_w1n_copy8\" out (+ pr (shl h 3)) (shl (+ k 1) 3))))")))
+      "(routine\"rt_w1n_u64_inv_norm\"((out i64)(dn_end i64)(k i64)(scr i64))->()(attrs noguard)(if(== k 1)(
+  let*((d0 i64($x6(- dn_end 8)0))(rem i64(xor d0 -1))(q i64 0)(st i64 0))(while(< st 64)(let((hi i64(shr rem
+  63)))(set! rem(or(shl rem 1)1))(set! q(shl q 1))(if(or(!= hi 0)(u>= rem d0))(progn($x24 rem d0)(set! q(or
+  q 1))))($x23 st 1)))($x45 out 0 q)($x45 out 8 1)(ret)))(let*((h i64(select(== k 2)1(+(shr k 1)1)))(p i64(+
+  scr(shl(+ h 1)3)))(pr i64(+ p(shl(+(+ k h)1)3)))(nscr i64(+ pr(shl(+(+ k h)2)3))))(call-void
+  \"rt_w1n_u64_inv_norm\"scr dn_end h nscr)(call-void\"rt_w1n_kara_raw\"p(- dn_end(shl k 3))k scr(+ h 1)nscr
+  )(let((pp ptr(i64->ptr p))(kh i64(+ k h))(i i64 0)(borrow i64 0))(while(u< i kh)(let((y i64(loadx i64 pp i
+  8 0)))(storex i64 pp i 8 0(-(- 0 y)borrow))(set! borrow($x25(!=(or y borrow)0)))($x23 i 1)))(storex i64 pp
+  kh 8 0(-(- 2(loadx i64 pp kh 8 0))borrow)))(call-void\"rt_w1n_kara_raw\"pr scr(+ h 1)(+ p(shl h 3))(+ k 1)
+  nscr)(call-void\"rt_w1n_copy8\"out(+ pr(shl h 3))(shl(+ k 1)3))))")))
 
 ;; Wave 1 numeric routines rt_w1n_emit_z through rt_w1n_fmt_big_dc (part 15 of 15 of xa-air-rt-w1n-big-routines).
 (def- xa-air-rt-w1n-big-part-15 ()
   '(
     ;; Emit cnt ASCII '0' bytes into ctx->out_p[ctx->wp..] and advance ctx->wp (frameless leaf).
     (parse-s "rt_w1n_emit_z" ((ctx i64) (cnt i64)) () (attrs noguard)
-      "(routine \"rt_w1n_emit_z\" ((ctx i64) (cnt i64)) -> () (attrs noguard) (let* ((cp ptr (i64->ptr
-        ctx)) (wp i64 (load i64 cp 16)) (dp ptr (i64->ptr (+ (load i64 cp 8) wp))) (i i64 0)) (while (u< i
-        cnt) (store i8 dp i (trunc i8 48)) (set! i (+ i 1))) (store i64 cp 16 (+ wp cnt))))")
+      "(routine\"rt_w1n_emit_z\"((ctx i64)(cnt i64))->()(attrs noguard)(let*((cp ptr(i64->ptr ctx))(wp i64(
+  load i64 cp 16))(dp ptr(i64->ptr(+(load i64 cp 8)wp)))(i i64 0))(while(u< i cnt)($x4 dp i 48)($x23 i 1))(
+  store i64 cp 16(+ wp cnt))))")
 
     ;; Recursively emit decimal digits of trimmed x[0..nx) < (10^span)^2 using in-place Barrett divmod (0 alloca).
     (parse-s "rt_w1n_fmt_dc_rec" ((x i64) (nx i64) (lvl i64) (pad i64) (ctx i64) (scr i64)) nil (attrs noguard)
-      "(routine \"rt_w1n_fmt_dc_rec\" ((x i64) (nx i64) (lvl i64) (pad i64) (ctx i64) (scr i64)) -> () (attrs noguard)
-      (if (<= nx 0) (tailcall \"rt_w1n_emit_z\" ctx (if (== pad 0) 0
-      (if (< lvl 0) 1152 (shl (load i64 (i64->ptr (+ (load i64 (i64->ptr ctx) 0) (shl lvl 5))) 24) 1))))) (if (< lvl 0)
-      (progn (call-void \"rt_w1n_copy8\" scr x (shl nx 3)) (let*
-      ((start i64 (call \"rt_w1n_fmt_big_digits\" (shl nx 1) 1 (i64->ptr scr) (i64->ptr (+ scr 512)) 1184))
-      (dlen i64 (select (< start 0) 0 (- 1184 start))))
-      (if (and (!= pad 0) (< dlen 1152)) (call-void \"rt_w1n_emit_z\" ctx (- 1152 dlen))) (let
-      ((wp i64 (load i64 (i64->ptr ctx) 16)))
-      (call-void \"rt_w1n_copy8\" (+ (load i64 (i64->ptr ctx) 8) wp) (+ (+ scr 512) start) dlen)
-      (store i64 (i64->ptr ctx) 16 (+ wp dlen)) (ret))))) (let*
-      ((mp_i i64 (+ (load i64 (i64->ptr ctx) 0) (shl lvl 5))) (d i64 (load i64 (i64->ptr mp_i) 0))
-      (k i64 (load i64 (i64->ptr mp_i) 8))) (if (< (call \"rt_w1n_u64_cmp\" x nx d k) 0) (progn
-      (if (!= pad 0) (call-void \"rt_w1n_emit_z\" ctx (load i64 (i64->ptr mp_i) 24)))
-      (tailcall \"rt_w1n_fmt_dc_rec\" x nx (- lvl 1) pad ctx scr))) (let* ((r_buf i64 (+ scr (shl (+ k 2) 3)))
-      (tmp i64 (+ r_buf (shl (+ k 2) 3))) (kscr i64 (+ tmp (shl (+ (shl k 1) 4) 3)))
-      (xnn i64 (call \"rt_w1n_u64_shl\" tmp x nx (clz (loadx i64 (i64->ptr d) (- k 1) 8 0)))) (qn i64 0)) (if (> xnn k)
-      (let ((xhin i64 (- xnn k))) (call-void \"rt_w1n_kara_raw\" kscr (+ tmp (shl k 3)) xhin
-      (load i64 (i64->ptr mp_i) 16) (+ k 1) (+ kscr (shl (+ xhin (+ k 1)) 3))) (set! qn (+ xhin 1))
-      (call-void \"rt_w1n_copy8\" scr (+ kscr (shl k 3)) (shl qn 3))
-      (while (and (> qn 0) (== (loadx i64 (i64->ptr scr) (- qn 1) 8 0) 0)) (set! qn (- qn 1)))))
-      (call-void \"rt_w1n_kara_raw\" tmp scr qn d k kscr) (let
-      ((rn i64 (call \"rt_w1n_u64_addsub\" r_buf x nx tmp (+ qn k) -1))) (while
-      (>= (call \"rt_w1n_u64_cmp\" r_buf rn d k) 0) (set! rn (call \"rt_w1n_u64_addsub\" r_buf r_buf rn d k -1))
-      (set! qn (call \"rt_w1n_u64_addsub\" scr scr qn scr 0 1)))
-      (call-void \"rt_w1n_fmt_dc_rec\" scr qn (- lvl 1) pad ctx tmp)
-      (tailcall \"rt_w1n_fmt_dc_rec\" r_buf rn (- lvl 1) 1 ctx tmp)))))")
+      "(routine\"rt_w1n_fmt_dc_rec\"((x i64)(nx i64)(lvl i64)(pad i64)(ctx i64)(scr i64))->()(attrs noguard)
+  (if(<= nx 0)(tailcall\"rt_w1n_emit_z\"ctx(if(== pad 0)0(if(< lvl 0)1152(shl($x6(+($x6 ctx 0)(shl lvl 5))24
+  )1)))))(if(< lvl 0)(progn(call-void\"rt_w1n_copy8\"scr x(shl nx 3))(let*((start i64(call
+  \"rt_w1n_fmt_big_digits\"(shl nx 1)1(i64->ptr scr)(i64->ptr(+ scr 512))1184))(dlen i64(select(< start 0)0(
+  - 1184 start))))(if(and(!= pad 0)(< dlen 1152))(call-void\"rt_w1n_emit_z\"ctx(- 1152 dlen)))(let((wp i64(
+  $x6 ctx 16)))(call-void\"rt_w1n_copy8\"(+($x6 ctx 8)wp)(+(+ scr 512)start)dlen)($x45 ctx 16(+ wp dlen))(
+  ret)))))(let*((mp_i i64(+($x6 ctx 0)(shl lvl 5)))(d i64($x6 mp_i 0))(k i64($x6 mp_i 8)))(if(<(call
+  \"rt_w1n_u64_cmp\"x nx d k)0)(progn(if(!= pad 0)(call-void\"rt_w1n_emit_z\"ctx($x6 mp_i 24)))(tailcall
+  \"rt_w1n_fmt_dc_rec\"x nx(- lvl 1)pad ctx scr)))(let*((r_buf i64(+ scr(shl(+ k 2)3)))(tmp i64(+ r_buf(shl(
+  + k 2)3)))(kscr i64(+ tmp(shl(+(shl k 1)4)3)))(xnn i64(call\"rt_w1n_u64_shl\"tmp x nx(clz(loadx i64(
+  i64->ptr d)(- k 1)8 0))))(qn i64 0))(if(> xnn k)(let((xhin i64(- xnn k)))(call-void\"rt_w1n_kara_raw\"kscr
+  (+ tmp(shl k 3))xhin($x6 mp_i 16)(+ k 1)(+ kscr(shl(+ xhin(+ k 1))3)))(set! qn(+ xhin 1))(call-void
+  \"rt_w1n_copy8\"scr(+ kscr(shl k 3))(shl qn 3))(while(and(> qn 0)(==(loadx i64(i64->ptr scr)(- qn 1)8 0)0)
+  )($x24 qn 1))))(call-void\"rt_w1n_kara_raw\"tmp scr qn d k kscr)(let((rn i64(call\"rt_w1n_u64_addsub\"
+  r_buf x nx tmp(+ qn k)-1)))(while(>=(call\"rt_w1n_u64_cmp\"r_buf rn d k)0)(set! rn(call
+  \"rt_w1n_u64_addsub\"r_buf r_buf rn d k -1))(set! qn(call\"rt_w1n_u64_addsub\"scr scr qn scr 0 1)))(
+  call-void\"rt_w1n_fmt_dc_rec\"scr qn(- lvl 1)pad ctx tmp)(tailcall\"rt_w1n_fmt_dc_rec\"r_buf rn(- lvl 1)1
+  ctx tmp)))))")
 
     ;; Entry point from rt_w1n_fmt_big for >= 256 limbs outside sandbox mode 2: single flat workspace, zero GC.
     (parse-s "rt_w1n_fmt_big_dc" ((n val) (nl i64) (sign i64)) (val) nil
-      "(routine \"rt_w1n_fmt_big_dc\" ((n val) (nl i64) (sign i64)) -> (val) (let ((nw i64 (shr (+ nl 1) 1)))
-      (if (u> nw 3195500) (tailcall \"rt_w1n_fmt_big_quad\" n nl sign)) (let*
-      ((ws val (call \"rt_w1n_alloc_big_raw\" (shl (+ (* nw 21) 2048) 1) 1)) (meta i64 (ptr->i64 (alloca 768)))
-      (ctx i64 (ptr->i64 (alloca 24))) (xp i64 (+ (val->i64 n) 18)) (ws_p i64 (+ (val->i64 ws) 18))
-      (out_off i64 (shl (+ (* nw 18) 1024) 3)) (scr_hi i64 (+ ws_p (shl (+ (* nw 5) 512) 3))))
-      (store i64 (i64->ptr ctx) 0 meta) (store i64 (i64->ptr ctx) 8 (+ ws_p out_off))
-      (store i64 (i64->ptr ctx) 16 (select (< sign 0) 1 0))
-      (if (< sign 0) (store i8 (i64->ptr (+ ws_p out_off)) 0 (trunc i8 45))) (let
-      ((top i64 (call \"rt_w1n_pow10_tbl\" meta ws_p scr_hi (- 0 nw))) (inv_p i64 (+ ws_p (shl (+ (* nw 3) 128) 3)))
-      (j i64 0)) (while (<= j top) (let* ((mp_i i64 (+ meta (shl j 5))) (pcur i64 (load i64 (i64->ptr mp_i) 0))
-      (plen i64 (load i64 (i64->ptr mp_i) 8))
-      (_dn i64 (call \"rt_w1n_u64_shl\" scr_hi pcur plen (clz (loadx i64 (i64->ptr pcur) (- plen 1) 8 0)))))
-      (call-void \"rt_w1n_u64_inv_norm\" inv_p (+ scr_hi (shl plen 3)) plen (+ scr_hi (shl (+ plen 2) 3)))
-      (store i64 (i64->ptr mp_i) 16 inv_p) (set! inv_p (+ inv_p (shl (+ plen 1) 3))) (set! j (+ j 1))))
-      (call-void \"rt_w1n_fmt_dc_rec\" xp nw top 0 ctx scr_hi)) (let*
-      ((flen i64 (load i64 (i64->ptr ctx) 16)) (res val (call \"rt_str_alloc\" flen)))
-      (call-void \"rt_w1n_copy8\" (+ (val->i64 res) 14) (+ (+ (val->i64 ws) 18) out_off) flen) (ret res)))))")))
+      "(routine\"rt_w1n_fmt_big_dc\"((n val)(nl i64)(sign i64))->(val)(let((nw i64(shr(+ nl 1)1)))(if(u> nw
+  3195500)(tailcall\"rt_w1n_fmt_big_quad\"n nl sign))(let*((ws val(call\"rt_w1n_alloc_big_raw\"(shl(+(* nw
+  21)2048)1)1))(meta i64(ptr->i64(alloca 768)))(ctx i64(ptr->i64(alloca 24)))(xp i64(+(val->i64 n)18))(ws_p
+  i64(+(val->i64 ws)18))(out_off i64(shl(+(* nw 18)1024)3))(scr_hi i64(+ ws_p(shl(+(* nw 5)512)3))))($x45
+  ctx 0 meta)($x45 ctx 8(+ ws_p out_off))($x45 ctx 16($x25(< sign 0)))(if(< sign 0)($x4(i64->ptr(+ ws_p
+  out_off))0 45))(let((top i64(call\"rt_w1n_pow10_tbl\"meta ws_p scr_hi(- 0 nw)))(inv_p i64(+ ws_p(shl(+(*
+  nw 3)128)3)))(j i64 0))(while(<= j top)(let*((mp_i i64(+ meta(shl j 5)))(pcur i64($x6 mp_i 0))(plen i64(
+  $x6 mp_i 8))(_dn i64(call\"rt_w1n_u64_shl\"scr_hi pcur plen(clz(loadx i64(i64->ptr pcur)(- plen 1)8 0)))))
+  (call-void\"rt_w1n_u64_inv_norm\"inv_p(+ scr_hi(shl plen 3))plen(+ scr_hi(shl(+ plen 2)3)))($x45 mp_i 16
+  inv_p)($x23 inv_p(shl(+ plen 1)3))($x23 j 1)))(call-void\"rt_w1n_fmt_dc_rec\"xp nw top 0 ctx scr_hi))(let*
+  ((flen i64($x6 ctx 16))(res val(call\"rt_str_alloc\"flen)))(call-void\"rt_w1n_copy8\"(+(val->i64 res)14)(+
+  (+(val->i64 ws)18)out_off)flen)(ret res)))))")))
 
 ;; Raw aggregator for the BigInt half of xa-air-rt-w1n-routines in canonical runtime order.
 (def- xa-air-rt-w1n-big-raw ()

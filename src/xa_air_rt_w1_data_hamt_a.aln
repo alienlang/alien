@@ -1324,20 +1324,18 @@
     ;; Compare two distinct HAMT leaf pairs (k1 . v1) and (k2 . v2) in probe mode: keys get a fresh 512-level
     ;; budget (1025) with cold hash disambiguation on eq==2; values use caller's budget (or rem 1). Returns 0/1/2.
     (parse-s "rt_w1d_hnode_eq_leaf" ((el1 val) (el2 val) (rem i64) (slim i64)) (i64) (attrs noguard)
-      "(routine \"rt_w1d_hnode_eq_leaf\" ((el1 val) (el2 val) (rem i64) (slim i64)) -> (i64) (attrs noguard)
-      (let* ((k1 val (load val (i64->ptr (- (val->i64 el1) 1)) 8)) (k2 val (load val (i64->ptr (- (val->i64 el2) 1)) 8))
-      (kw1 i64 (val->i64 k1)) (kw2 i64 (val->i64 k2))) (if (== kw1 kw2)
-      (if (== (and kw1 3) 1) (if (== (call \"rt_w1d_eq_self_fast\" kw1) 0) (ret 0))) (let ((tk1 i64 (and kw1 7)))
-      (if (or (!= tk1 (and kw2 7)) (== tk1 0) (== tk1 3) (== tk1 4) (== tk1 7)) (ret 0)) (let
-      ((eq i64 (call \"rt_w1d_key_eq_rem\" k1 k2 1025 slim))) (if (== eq 0) (ret 0))
-      (if (== eq 2) (if (!= (call \"rt_val_hash\" k1) (call \"rt_val_hash\" k2)) (ret 0) (ret 2)))))) (let*
-      ((v1 val (load val (i64->ptr (- (val->i64 el1) 1)) 16)) (v2 val (load val (i64->ptr (- (val->i64 el2) 1)) 16))
-      (vw1 i64 (val->i64 v1)) (vw2 i64 (val->i64 v2)))
-      (if (== vw1 vw2) (if (!= (and vw1 3) 1) (ret 1) (tailcall \"rt_w1d_eq_self_fast\" vw1)))
-      (let ((tv1 i64 (and vw1 7))) (if (or (!= tv1 (and vw2 7)) (== tv1 0) (== tv1 3) (== tv1 4) (== tv1 7)) (ret 0))
-      (if (and (== tv1 2) (!= (tc-load sandbox) 2)) (let ((la i64 (load i64 (i64->ptr vw1) 6)))
-      (if (!= la (load i64 (i64->ptr vw2) 6)) (ret 0)) (tailcall \"rt_w1d_eq_bytes_raw\" (+ vw1 14) la (+ vw2 14) la)))
-      (tailcall \"rt_w1d_eq_rec\" v1 v2 (or rem 1) slim)))))")
+      "(routine\"rt_w1d_hnode_eq_leaf\"((el1 val)(el2 val)(rem i64)(slim i64))->(i64)(attrs noguard)(let*((
+  k1 val(load val(i64->ptr(-(val->i64 el1)1))8))(k2 val(load val(i64->ptr(-(val->i64 el2)1))8))(kw1 i64(
+  val->i64 k1))(kw2 i64(val->i64 k2)))(if(== kw1 kw2)(if(==(and kw1 3)1)(if(==(call\"rt_w1d_eq_self_fast\"
+  kw1)0)(ret 0)))(let((tk1 i64(and kw1 7)))(if(or(!= tk1(and kw2 7))(== tk1 0)(== tk1 3)(== tk1 4)(== tk1 7)
+  )(ret 0))(let((eq i64(call\"rt_w1d_key_eq_rem\"k1 k2 1025 slim)))(if(== eq 0)(ret 0))(if(== eq 2)(if(!=(
+  call\"rt_val_hash\"k1)(call\"rt_val_hash\"k2))(ret 0)(ret 2))))))(let*((v1 val(load val(i64->ptr(-(
+  val->i64 el1)1))16))(v2 val(load val(i64->ptr(-(val->i64 el2)1))16))(vw1 i64(val->i64 v1))(vw2 i64(
+  val->i64 v2)))(if(== vw1 vw2)(if(!=(and vw1 3)1)(ret 1)(tailcall\"rt_w1d_eq_self_fast\"vw1)))(let((tv1 i64
+  (and vw1 7)))(if(or(!= tv1(and vw2 7))(== tv1 0)(== tv1 3)(== tv1 4)(== tv1 7))(ret 0))(if(and(== tv1 2)(
+  !=(tc-load sandbox)2))(let((la i64(load i64(i64->ptr vw1)6)))(if(!= la(load i64(i64->ptr vw2)6))(ret 0))(
+  tailcall\"rt_w1d_eq_bytes_raw\"(+ vw1 14)la(+ vw2 14)la)))(tailcall\"rt_w1d_eq_rec\"v1 v2(or rem 1)slim)))
+  ))")
 
     ;; Unordered equality over two depth-65 HAMT collision nodes (all keys share one 64-bit hash; slot order is
     ;; insertion-dependent). Preserves exact probe-mode tri-state 0/1/2 and order-independent depth errors.
