@@ -691,15 +691,12 @@
           (let* ((k (fxshl j 2)) (a0 (f64-vec-ref c k)) (a1 (f64-vec-ref c (fx+ k 1)))
                  (a2 (f64-vec-ref c (fx+ k 2))) (a3 (f64-vec-ref c (fx+ k 3)))
                  (yb (f64-vec-ref y (fx+ j 1)))
-                 (ymin (fmin2 a3 yb)) (ymax (fmax2 a3 yb))
-                 (my (fmax2 ymax (f64- 0.0 ymin))) (eps (f64* 1.0e-11 my))
-                 (rf (horner3 a0 a1 a2 a3 (f64- (f64-vec-ref xs i) lo)))
-                 (rl (horner3 a0 a1 a2 a3 (f64- (f64-vec-ref xs (fx- end 1)) lo)))
-                 (rlo (fmin2 rf rl)) (rhi (fmax2 rf rl))
                  (fin-ok (coefs-fin-ok? a0 a1 a2 a3 h))
                  ((o1 !f64-vec)
-                  (if (and fin-ok (f64> my 1.0e-280) (f64> (f64- rlo eps) ymin) (f64< (f64+ rhi eps) ymax))
-                    (cubic-fill! xs out i end lo a0 a1 a2 a3)
+                  (if (and fin-ok (not (f64= a3 0.0)) (not (f64= yb 0.0)))
+                    (if (f64< yb a3)
+                      (pchip-fill-clamp! xs out i end lo a0 a1 a2 a3 yb a3)
+                      (pchip-fill-clamp! xs out i end lo a0 a1 a2 a3 a3 yb))
                     (pchip-run-fallback! x c y xs out i end j fin-ok))))
             (if (or (not strict) fin-ok (all-finite o1 i end))
               (eval-pchip-sorted x c y xs o1 end nxs nm1 (fx+ j 1) inv-dq strict)
@@ -1409,7 +1406,7 @@
                   (res/Ok (build-sealed-spline x c 'pchip (make-interplimits 33554432) yn ex ey))
                   (is-err "interp: pchip derivative overflow")))))))))
 
-  ;; Builds the monotone PCHIP interpolant (scipy PchipInterpolator; uses 1-pass pchip-direct for all n >= 4).
+  ;; Builds the monotone PCHIP interpolant (scipy PchipInterpolator; uses 1-pass branchless pchip-direct for n >= 4).
   (def pchip ((x f64-vec) (y f64-vec)) -> (res/Result Spline1D str)
     (let ((n (f64-vec-len x)))
       (cond
