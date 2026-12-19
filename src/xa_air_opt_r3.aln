@@ -603,7 +603,7 @@
            (f4s (if (eq f4 f3u) f4 (xa-air-opt-r1-sar3-fn-ex f4 t)))
            (f5 (if sz-p f4s (xa-air-opt-r3-ml-loop-fn f4s)))
            (f5b (xa-air-opt-r4-post-fn f5))
-           (f6a (xa-air-opt-r3-order-latch-fn f5b))
+           (f6a (xa-air-opt-r3-order-latch-fn (if sz-p f5b (xa-air-opt-dom-stride-bce-fn (xa-air-opt-dom-load-fwd-fn f5b)))))
            (f6 (xa-air-r8-sink-call-addk-fn f6a)))
       (if (eq f6 fn) fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f6))))))
 ;; True when any block in `blks[i..n)` carries the `loop-header` attribute.

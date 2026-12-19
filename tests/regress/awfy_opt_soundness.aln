@@ -1,0 +1,185 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Positive + negative soundness regression suite for:
+;;   1. x86-64 streaming memory-op fusions (cmp-mi, movmi32/64, or32m, CFG liveness, 8-bit 0x40 REX)
+;;   2. AVX-128 VEX promotion (IEEE-754 -0.0/NaN/non-commutativity/non-FMA rounding, calls, xa-try)
+;;   3. Aligned-stride & constant-index BCE (negative-index cross-bucket traps!) & disjoint store-to-load fwd (aliasing!)
+;;   4. GC rooting R1-R4/P1 under GC64K + PAL/bytes runtime routines.
+
+;; Live-register negative test: loaded `x` must survive on BOTH taken and fallthrough branches of `cmp`.
+(def- cmp-live-both ((v i32-vec) (n i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((x (i32-vec-ref v i))
+           (bonus (if (fx= x 7) (fx+ x 100) (fx+ x 1))))
+      (cmp-live-both v n (fx+ i 1) (fx+ acc bonus)))))
+
+;; Self-recursive multi-field update triggering `cmp-mi`, `movmi32` (-1), and `or32m` with CFG liveness.
+(def- self-rec-fields ((v i32-vec) (n i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((old (i32-vec-ref v i))
+           (v1 (if (fx= old 3)
+                 (i32-vec-set v i -1)
+                 (i32-vec-set v i (fxor old 4))))
+           (cur (i32-vec-ref v1 i)))
+      (self-rec-fields v1 n (fx+ i 1) (fx+ acc cur)))))
+
+;; 8-bit SIB load/store exercising `sil`/`dil`/`bpl`/`spl` mandatory `0x40` REX prefix preservation.
+(def- u8-sib-check ((b u8-vec) (n i64) (i i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64)) -> i64
+  (if (fx>= i n)
+    (fx+ (fx+ s0 s1) (fx+ s2 s3))
+    (let* ((x (u8-vec-ref b i))
+           (y (fxand (fx+ x i) 255))
+           (b1 (u8-vec-set b i y))
+           (z (u8-vec-ref b1 i)))
+      (u8-sib-check b1 n (fx+ i 1) (fx+ s0 z) (fx+ s1 (fxand z 15)) (fx+ s2 (fxshr z 4)) (fxxor s3 z)))))
+
+;; AVX-128 VEX promoter positive + IEEE-754 exactness test (non-commutative sub/div, -0.0, NaN, no FMA contraction).
+(def- fp-ieee-loop ((xs f64-vec) (ys f64-vec) (n i64) (i i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (let* ((a (f64-vec-ref xs i))
+           (b (f64-vec-ref ys i))
+           (d (f64- a b))
+           (p (f64* d b))
+           (q (f64/ (f64+ p a) (f64+ (f64* b b) 1.0))))
+      (fp-ieee-loop xs ys n (fx+ i 1) (f64+ acc q)))))
+
+;; AVX2-guarded FP loop over `!f64-vec` exercising Pass 2 VEX-128 promotion, 3-op folding, and strict IEEE-754 order.
+(def- fp-avx-fma-loop ((xs f64-vec) (ys f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n)
+    out
+    (let* ((a (f64-vec-ref xs i))
+           (b (f64-vec-ref ys i))
+           (d (f64- a b))
+           (s (f64+ (f64* d (f64+ a 0.25)) (f64-fma a b d))))
+      (fp-avx-fma-loop xs ys (f64-vec-set out i s) (fx+ i 1) n))))
+
+;; Non-FMA contraction witness: `(1.0 + 2^-52) * (1.0 + 2^-52) - (1.0 + 2^-51)` must round twice (`0.0` in double, nonzero with FMA).
+(def- fp-no-fma-check ((v f64-vec)) -> i64
+  (let* ((a (f64-vec-ref v 0))
+         (b (f64-vec-ref v 1))
+         (c (f64-vec-ref v 2))
+         (r (f64- (f64* a b) c)))
+    (if (f64= r 0.0) 1 0)))
+
+;; Signed zero witness: `-0.0 + (-0.0)` must preserve negative zero (`1.0 / -0.0 < 0.0`), while `-0.0 + 0.0 = +0.0`.
+(def- fp-neg-zero-check ((v f64-vec)) -> i64
+  (let* ((nz (f64-vec-ref v 0))
+         (pz (f64-vec-ref v 1))
+         (s1 (f64+ nz nz))
+         (s2 (f64+ nz pz))
+         (ok1 (if (f64< (f64/ 1.0 s1) 0.0) 1 0))
+         (ok2 (if (f64> (f64/ 1.0 s2) 0.0) 1 0)))
+    (fx+ (fxshl ok1 1) ok2)))
+
+;; GC-allocating helper called inside an FP loop to test XMM/VEX call boundary & vzeroupper discipline.
+(def- alloc-pair-val ((k i64)) -> (list i64)
+  (cons k (cons (fx+ k 1) nil)))
+
+(def- fp-with-call-gc ((xs f64-vec) (n i64) (i i64) (acc f64) (keep (list (list i64)))) -> i64
+  (if (fx>= i n)
+    (fx+ (int (f64* acc 1000.0)) (len keep))
+    (let* ((a (f64-vec-ref xs i))
+           (b (f64* a 1.25))
+           (p (alloc-pair-val i))
+           (c (f64+ b (f64* a 0.5))))
+      (fp-with-call-gc xs n (fx+ i 1) (f64+ acc c) (cons p keep)))))
+
+;; Aliasing negative test for store-to-load forwarding: `a` and `b` alias the same `i32-vec` at runtime!
+(def- alias-store-load (a b (idx i64) (n i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((v0 (i32-vec-ref a idx))
+           (b1 (i32-vec-set b idx (fx+ v0 7)))
+           (v1 (i32-vec-ref a idx)))
+      (alias-store-load a b1 idx n (fx+ i 1) (fx+ acc v1)))))
+
+;; Disjoint same-base store-to-load forwarding positive test: slot `0` store must not clobber `base + idx*8 + 8`!
+(def- disjoint-store-load ((a i32-vec) (idx i64) (n i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((off (fx+ (fxshl idx 3) 8))
+           (a1 (i32-vec-set a off (fx+ i 11)))
+           (a2 (i32-vec-set a1 0 99))
+           (got (i32-vec-ref a2 off)))
+      (disjoint-store-load a2 idx n (fx+ i 1) (fx+ acc got)))))
+
+;; Aligned-stride BCE positive test: checking `v*8 + 20` implies `v*8 + 16..19` in the same mod-8 bucket.
+(def- stride-bce-same-bucket ((a i32-vec) (v i64) (n i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((base (fxshl v 3))
+           (x4 (i32-vec-ref a (fx+ base 20)))
+           (x3 (i32-vec-ref a (fx+ base 19)))
+           (x2 (i32-vec-ref a (fx+ base 18)))
+           (x1 (i32-vec-ref a (fx+ base 17)))
+           (x0 (i32-vec-ref a (fx+ base 16))))
+      (stride-bce-same-bucket a v n (fx+ i 1) (fx+ acc (fx+ x4 (fx+ x3 (fx+ x2 (fx+ x1 x0)))))))))
+
+;; Aligned-stride BCE NEGATIVE test 1: `v = -3`, `len = 8` -> `v*8 + 20 = -4` (in-bounds negative index 4!),
+;; while `v*8 + 15 = -9 < -8` (DIFFERENT bucket `15 >> 3 = 1 != 2`!) MUST TRAP!
+(def- stride-bce-neg-lower-bucket ((a i32-vec) (v i64)) -> i64
+  (let* ((base (fxshl v 3))
+         (ok (i32-vec-ref a (fx+ base 20)))
+         (oob (i32-vec-ref a (fx+ base 15))))
+    (fx+ ok oob)))
+
+;; Aligned-stride BCE NEGATIVE test 2: `v = 0`, `len = 24` -> `v*8 + 20 = 20 < 24` (in-bounds!),
+;; while `v*8 + 24 = 24 >= 24` (DIFFERENT bucket `24 >> 3 = 3 != 2`!) MUST TRAP!
+(def- stride-bce-neg-upper-bucket ((a i32-vec) (v i64)) -> i64
+  (let* ((base (fxshl v 3))
+         (ok (i32-vec-ref a (fx+ base 20)))
+         (oob (i32-vec-ref a (fx+ base 24))))
+    (fx+ ok oob)))
+
+;; Fill `i32-vec` with `i * 3 + 1`.
+(def- fill-i32 ((v i32-vec) (n i64) (i i64)) -> i32-vec
+  (if (fx>= i n) v (fill-i32 (i32-vec-set v i (fx+ (fx* i 3) 1)) n (fx+ i 1))))
+
+;; Fill `f64-vec` with deterministic values.
+(def- fill-f64 ((v f64-vec) (n i64) (i i64) (bias f64)) -> f64-vec
+  (if (fx>= i n)
+    v
+    (fill-f64 (f64-vec-set v i (f64+ (f64* (f64 i) 0.125) bias)) n (fx+ i 1) bias)))
+
+(def main () -> i64 (!io !try)
+  (let* ((v1 (fill-i32 (i32-vec-make 16 0) 16 0))
+         (r-cmp (cmp-live-both v1 16 0 0))
+         (v2 (i32-vec-set (fill-i32 (i32-vec-make 16 0) 16 0) 4 3))
+         (r-rec (self-rec-fields v2 16 0 0))
+         (ub (u8-sib-check (u8-vec-make 32 5) 32 0 0 0 0 0))
+         (xs (fill-f64 (f64-vec-make 32 0.0) 32 0 0.5))
+         (ys (fill-f64 (f64-vec-make 32 0.0) 32 0 -1.25))
+         (r-fp (int (f64* (fp-ieee-loop xs ys 32 0 0.0) 1000000.0)))
+         (ao (fp-avx-fma-loop xs ys (f64-vec-make 32 0.0) 0 32))
+         (r-avx (int (f64* (f64+ (f64-vec-ref ao 0) (f64+ (f64-vec-ref ao 15) (f64-vec-ref ao 31))) 1000000.0)))
+         ;; Non-FMA witness: a = b = 1.0 + 2^-52, c = 1.0 + 2^-51
+         (nfv (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 1.0000000000000002) 1 1.0000000000000002) 2 1.0000000000000004))
+         (r-nfma (fp-no-fma-check nfv))
+         ;; Signed zero witness: -0.0 = -1.0 * 0.0
+         (zv (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 (f64* -1.0 0.0)) 1 0.0))
+         (r-nz (fp-neg-zero-check zv))
+         ;; GC64K stress with FP + call boundary
+         (r-gc (fp-with-call-gc xs 32 0 0.0 nil))
+         ;; Aliasing test (`a` and `b` point to same vector!)
+         (av (i32-vec-make 8 10))
+         (r-alias (alias-store-load av av 3 5 0 0))
+         ;; Disjoint store-to-load forwarding test
+         (dv (i32-vec-make 32 0))
+         (r-disj (disjoint-store-load dv 1 10 0 0))
+         ;; Aligned-stride BCE positive + negative cross-bucket tests
+         (sv (fill-i32 (i32-vec-make 24 0) 24 0))
+         (r-sb (stride-bce-same-bucket sv 0 4 0 0))
+         (r-neg1 (let ((r (xa-try (lambda () (stride-bce-neg-lower-bucket (i32-vec-make 8 7) -3)))))
+                   (if (eq (at r 0) 'err) 901 (at r 1))))
+         (r-neg2 (let ((r (xa-try (lambda () (stride-bce-neg-upper-bucket (i32-vec-make 24 7) 0)))))
+                   (if (eq (at r 0) 'err) 902 (at r 1))))
+         ;; Bytes runtime check (Pillar 1 parse-s converted routines)
+         (bs (bytes-concat (list "alien-" (bytes-u32 305419896) (bytes-byte 119))))
+         (r-bs (fx+ (len bs) (byte bs 6))))
+    (print (cat (str r-cmp) " " (str r-rec) " " (str ub) " " (str r-fp) " " (str r-avx) " "
+                (str r-nfma) " " (str r-nz) " " (str r-gc) " "
+                (str r-alias) " " (str r-disj) " " (str r-sb) " "
+                (str r-neg1) " " (str r-neg2) " " (str r-bs)))
+    0))
