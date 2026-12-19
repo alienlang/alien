@@ -419,6 +419,10 @@ static bool rt_streams_sync_handle(RtState *st, CUstream s, char *errcode, char 
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuStreamSynchronize failed: %d", r);
         return false;
     }
+    if (st->cu.async_dma_pending && st->cu.async_dma_stream == s) {
+        st->cu.async_dma_pending = false;
+        st->cu.async_dma_stream = NULL;
+    }
     st->cuda_syncs++;
     return true;
 }

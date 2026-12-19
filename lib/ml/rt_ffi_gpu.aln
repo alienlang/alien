@@ -24,6 +24,7 @@
           ffi-gpu-cgraph-begin! ffi-gpu-cgraph-end! ffi-gpu-cgraph-launch!
           ffi-gpu-cgraph-launch-ex! ffi-gpu-cgraph-free!
           ffi-gpu-upload-new! ffi-gpu-upload-raw! ffi-gpu-download-raw! ffi-gpu-free!
+          ffi-gpu-upload-ptr! ffi-gpu-download-ptr! ffi-gpu-upload-ptr-async! ffi-gpu-download-ptr-async!
           ffi-gpu-upload-multi! ffi-gpu-upload-multi-into! ffi-gpu-download-multi!
           ffi-gpu-ext-multi! ffi-gpu-plan-run!
           ffi-plan-flag-async ffi-plan-flag-cg-patch ffi-plan-flag-reuse-outs
@@ -65,7 +66,11 @@
             ((st c-ptr) (dtype i32) (src c-ptr) (numel i64) (out-h c-ptr)) -> i32)
   (extern-c c-upload-direct "alien_ml_ffi_upload_direct"
             ((st c-ptr) (h i64) (src c-ptr) (nbytes u64)) -> i32)
+  (extern-c c-upload-async "alien_ml_ffi_upload_async"
+            ((st c-ptr) (h i64) (src c-ptr) (nbytes u64)) -> i32)
   (extern-c c-download "alien_ml_ffi_download"
+            ((st c-ptr) (h i64) (dst c-ptr) (cap u64) (out-n c-ptr)) -> i32)
+  (extern-c c-download-async "alien_ml_ffi_download_async"
             ((st c-ptr) (h i64) (dst c-ptr) (cap u64) (out-n c-ptr)) -> i32)
   (extern-c c-upload-multi "alien_ml_ffi_upload_multi"
             ((st c-ptr) (cnt i32) (dtypes c-ptr) (ptrs c-ptr) (numels c-ptr) (out-hs c-ptr)) -> i32)
@@ -579,6 +584,58 @@
                (c-free tmp)
                r2))))
         (t (ffi-err "ffi-gpu-download-raw!" rc)))))
+
+  ;; Zero-copy direct upload from a raw (e.g. pinned) host pointer into GPU/CPU handle h.
+  (def ffi-gpu-upload-ptr! ((ctx FfiGpuCtx) (h i64) (ptr i64) (nbytes i64)) -> (pair sym any) !ffi
+    (cond
+      ((dead-p ctx) (dead-err "ffi-gpu-upload-ptr!"))
+      ((fx< nbytes 0) (cons 'err "ffi-gpu-upload-ptr!: negative nbytes"))
+      (t
+       (let ((rc (c-upload-direct (ffigpuctx-st ctx) h ptr nbytes)))
+         (if (fx= rc 0) (cons 'ok t) (ffi-err "ffi-gpu-upload-ptr!" rc))))))
+
+  ;; Stream-ordered async H2D upload from host pointer ptr into GPU handle h (prefer pinned memory; keep ptr live
+  ;; and unmodified until ffi-gpu-sync! completes; rejected during capture or an adopted DLPack stream).
+  (def ffi-gpu-upload-ptr-async! ((ctx FfiGpuCtx) (h i64) (ptr i64) (nbytes i64)) -> (pair sym any) !ffi
+    (cond
+      ((dead-p ctx) (dead-err "ffi-gpu-upload-ptr-async!"))
+      ((fx< nbytes 0) (cons 'err "ffi-gpu-upload-ptr-async!: negative nbytes"))
+      (t
+       (let ((rc (c-upload-async (ffigpuctx-st ctx) h ptr nbytes)))
+         (if (fx= rc 0) (cons 'ok t) (ffi-err "ffi-gpu-upload-ptr-async!" rc))))))
+
+  ;; Zero-copy direct download from GPU/CPU handle h into raw (e.g. pinned) host pointer dst, returning (ok . nbytes).
+  (def ffi-gpu-download-ptr! ((ctx FfiGpuCtx) (h i64) (dst i64) (cap i64)) -> (pair sym any) !ffi
+    (cond
+      ((dead-p ctx) (dead-err "ffi-gpu-download-ptr!"))
+      ((fx< cap 0) (cons 'err "ffi-gpu-download-ptr!: negative cap"))
+      (t
+       (let* ((oc (open-cell ctx))
+              (cell (cdr oc))
+              (res (if (fx= cell 0)
+                     (cons 'err "ffi-gpu-download-ptr!: buffer allocation failed")
+                     (let* ((_z (ffi-write-i64 cell 0 0))
+                            (rc (c-download (ffigpuctx-st ctx) h dst cap cell)))
+                       (if (fx= rc 0) (cons 'ok (ffi-read-i64 cell 0)) (ffi-err "ffi-gpu-download-ptr!" rc))))))
+         (close-cell ctx oc)
+         res))))
+
+  ;; Stream-ordered async D2H download from GPU handle h into host pointer dst (prefer pinned memory; keep dst live
+  ;; and untouched until ffi-gpu-sync! completes; rejected during capture or an adopted DLPack stream).
+  (def ffi-gpu-download-ptr-async! ((ctx FfiGpuCtx) (h i64) (dst i64) (cap i64)) -> (pair sym any) !ffi
+    (cond
+      ((dead-p ctx) (dead-err "ffi-gpu-download-ptr-async!"))
+      ((fx< cap 0) (cons 'err "ffi-gpu-download-ptr-async!: negative cap"))
+      (t
+       (let* ((oc (open-cell ctx))
+              (cell (cdr oc))
+              (res (if (fx= cell 0)
+                     (cons 'err "ffi-gpu-download-ptr-async!: buffer allocation failed")
+                     (let* ((_z (ffi-write-i64 cell 0 0))
+                            (rc (c-download-async (ffigpuctx-st ctx) h dst cap cell)))
+                       (if (fx= rc 0) (cons 'ok (ffi-read-i64 cell 0)) (ffi-err "ffi-gpu-download-ptr-async!" rc))))))
+         (close-cell ctx oc)
+         res))))
 
   ;; Frees tensor handle h directly via alien_ml_ffi_free.
   (def ffi-gpu-free! ((ctx FfiGpuCtx) (h i64)) -> (pair sym any) !ffi
