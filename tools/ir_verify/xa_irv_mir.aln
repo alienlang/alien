@@ -1226,6 +1226,7 @@
        (not (equal tgt "rt_w1d_strbuf_writable"))
        (not (equal tgt "rt_x64_wr_slow"))
        (not (equal tgt "rt_w1f_u8_copy_fast"))
+       (not (equal tgt "rt_w1d_u8_move"))
        (not (equal tgt "rt_x64_u8_copy_fast"))
        (not (equal tgt "rt_x64_u8_copy_avx512"))
        (not (equal tgt "rt_w1d_hash_seed"))

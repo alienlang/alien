@@ -129691,7 +129691,9 @@ HJ U2 ^ !HJ0 xA8w
            (nogc-rt (and (equal op "call.rt")
                          (or (xa-air-opt-l-dp-nogc-call-p op (xa-air-inst-attrs ins))
                              (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
-                                  (equal (str (xa-air-v-op-arg1 (car as))) "rt_w1d_vec_writable"))))))
+                                  (let ((rn (str (xa-air-v-op-arg1 (car as)))))
+                                    (or (equal rn "rt_w1d_vec_writable") (equal rn "rt_w1f_u8_copy_fast")
+                                        (equal rn "rt_x64_u8_copy_fast") (equal rn "rt_w1d_u8_move"))))))))
       (if (and is-call (not nogc-rt)) t (xa-air-uiv2-iv-gc-p iv (fx+ i 1) n)))))
 ;; Iterates `xa-air-uiv2-pick-params` to a fixpoint so partner-slot chains (p0 -> p1 -> p2) close cleanly.
 (def- xa-air-uiv2-pick-fix (bps (h i64) bn body-set all-ks blocks (nb i64) idom valtbl fn frefs cm (only-pos i64) inc-m)
@@ -141650,7 +141652,7 @@ HJ U2 ^ !HJ0 xA8w
       (xa-air-ipa-svnm-rt-set-flat s (fx+ end 1) n (put m (sub s i end) t)))))
 
 (def xa-air-ipa-svnm-x64-rt-map ()
-  (let ((s "rt_prim_oob rt_prim_oob_val rt_err_i32_rng rt_err_u8_rng rt_err_type rt_err_type_val rt_err_match_arity rt_err_match_fail rt_err_val rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_i64_val rt_err_len_type rt_err_str_big rt_div_zero rt_sb_stack_err rt_sb_cap_err rt_b_error rt_b_error_str rt_fatal_str rt_rem_slot rt_alloc rt_alloc_slow rt_alloc_clo rt_cons_slow rt_str_alloc rt_str_alloc_slow rt_vec_slow rt_f64_box rt_i64_to_val rt_val_to_i64 rt_val_to_raw_i64 rt_try_unbox_i64 rt_w1d_vec_writable rt_w1d_in_nursery rt_w1f_u8_copy_fast rt_arena_enter rt_arena_exit rt_b_car rt_b_cdr rt_b_list rt_b_length rt_b_len rt_b_nth rt_b_elt rt_b_append rt_b_member rt_b_assoc rt_b_vec rt_b_vec_len rt_b_vec_set rt_fbip_vec_set rt_b_list_to_vec rt_b_put rt_b_make_map rt_b_map_has rt_b_map_del rt_b_map_keys rt_b_map_len rt_fbip_map_put rt_b_string_length rt_b_string_append rt_b_string_join rt_b_string_ref rt_b_char_code rt_b_char_code_at rt_b_string_downcase rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_b_symbol_to_string rt_b_string_to_symbol rt_b_number_to_string rt_b_string_to_number rt_b_int rt_b_str rt_b_sym rt_b_f64 rt_b_format_sexp rt_b_format_program rt_b_parse_lisp rt_b_print rt_b_print_str rt_b_print_err rt_b_print_err_str rt_b_write_stdout rt_b_read_file rt_b_write_file rt_b_read_line rt_b_bytes_write_file rt_b_write_elf_raw rt_b_sys_time_ns rt_b_sys_wall_seconds rt_b_sys_argv rt_b_cli_args rt_b_sys_stat rt_b_sys_exec rt_b_add rt_b_sub rt_b_mul rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_numberp rt_b_null rt_b_not rt_b_pairp rt_b_symbolp rt_b_stringp rt_b_functionp rt_b_vecp rt_b_eq rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fxmulhi rt_b_i64_vec_make rt_b_i64_vec_len rt_b_i64_vec_ref rt_b_i64_vec_set rt_fbip_i64_vec_set rt_b_i32_vec_make rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_i32_vec_set rt_fbip_i32_vec_set rt_b_u8_vec_make rt_w1d_u8_vec_make_uninit rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_set rt_fbip_u8_vec_set rt_b_u8_vec_copy rt_fbip_u8_vec_copy rt_b_f64_vec_make rt_b_f64_vec_len rt_b_f64_vec_ref rt_b_f64_vec_set rt_fbip_f64_vec_set rt_b_f32_vec_make rt_b_f32_vec_len rt_b_f32_vec_ref rt_b_f32_vec_set rt_fbip_f32_vec_set rt_b_strbuf_make rt_b_strbuf_push rt_b_strbuf_push_byte rt_b_strbuf_finish rt_fbip_strbuf_push rt_fbip_strbuf_push_byte rt_b_bytes_len rt_b_bytes_byte rt_b_bytes_concat rt_b_bytes_u32 rt_b_bytes_u64 rt_b_bytes_from_str rt_b_bytes_to_str rt_b_bytes_sub rt_b_pvec_make rt_b_pvec_len rt_b_pvec_get rt_b_pvec_set rt_b_pvec_push rt_b_slice_len rt_b_slice_ref rt_b_slice_to_string "))
+  (let ((s "rt_prim_oob rt_prim_oob_val rt_err_i32_rng rt_err_u8_rng rt_err_type rt_err_type_val rt_err_match_arity rt_err_match_fail rt_err_val rt_err_pair rt_err_pair_val rt_err_not_num rt_err_not_num_val rt_err_not_str rt_err_not_str_val rt_err_not_vec rt_err_arity rt_err_notfn rt_err_i64_val rt_err_len_type rt_err_str_big rt_div_zero rt_sb_stack_err rt_sb_cap_err rt_b_error rt_b_error_str rt_fatal_str rt_rem_slot rt_alloc rt_alloc_slow rt_alloc_clo rt_cons_slow rt_str_alloc rt_str_alloc_slow rt_vec_slow rt_f64_box rt_i64_to_val rt_val_to_i64 rt_val_to_raw_i64 rt_try_unbox_i64 rt_w1d_vec_writable rt_w1d_in_nursery rt_w1f_u8_copy_fast rt_w1d_u8_move rt_arena_enter rt_arena_exit rt_b_car rt_b_cdr rt_b_list rt_b_length rt_b_len rt_b_nth rt_b_elt rt_b_append rt_b_member rt_b_assoc rt_b_vec rt_b_vec_len rt_b_vec_set rt_fbip_vec_set rt_b_list_to_vec rt_b_put rt_b_make_map rt_b_map_has rt_b_map_del rt_b_map_keys rt_b_map_len rt_fbip_map_put rt_b_string_length rt_b_string_append rt_b_string_join rt_b_string_ref rt_b_char_code rt_b_char_code_at rt_b_string_downcase rt_b_string_eq_at rt_b_str_eq rt_b_string_find rt_b_symbol_to_string rt_b_string_to_symbol rt_b_number_to_string rt_b_string_to_number rt_b_int rt_b_str rt_b_sym rt_b_f64 rt_b_format_sexp rt_b_format_program rt_b_parse_lisp rt_b_print rt_b_print_str rt_b_print_err rt_b_print_err_str rt_b_write_stdout rt_b_read_file rt_b_write_file rt_b_read_line rt_b_bytes_write_file rt_b_write_elf_raw rt_b_sys_time_ns rt_b_sys_wall_seconds rt_b_sys_argv rt_b_cli_args rt_b_sys_stat rt_b_sys_exec rt_b_add rt_b_sub rt_b_mul rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_numberp rt_b_null rt_b_not rt_b_pairp rt_b_symbolp rt_b_stringp rt_b_functionp rt_b_vecp rt_b_eq rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fxmulhi rt_b_i64_vec_make rt_b_i64_vec_len rt_b_i64_vec_ref rt_b_i64_vec_set rt_fbip_i64_vec_set rt_b_i32_vec_make rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_i32_vec_set rt_fbip_i32_vec_set rt_b_u8_vec_make rt_w1d_u8_vec_make_uninit rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_set rt_fbip_u8_vec_set rt_b_u8_vec_copy rt_fbip_u8_vec_copy rt_b_f64_vec_make rt_b_f64_vec_len rt_b_f64_vec_ref rt_b_f64_vec_set rt_fbip_f64_vec_set rt_b_f32_vec_make rt_b_f32_vec_len rt_b_f32_vec_ref rt_b_f32_vec_set rt_fbip_f32_vec_set rt_b_strbuf_make rt_b_strbuf_push rt_b_strbuf_push_byte rt_b_strbuf_finish rt_fbip_strbuf_push rt_fbip_strbuf_push_byte rt_b_bytes_len rt_b_bytes_byte rt_b_bytes_concat rt_b_bytes_u32 rt_b_bytes_u64 rt_b_bytes_from_str rt_b_bytes_to_str rt_b_bytes_sub rt_b_pvec_make rt_b_pvec_len rt_b_pvec_get rt_b_pvec_set rt_b_pvec_push rt_b_slice_len rt_b_slice_ref rt_b_slice_to_string "))
     (xa-air-ipa-svnm-rt-set-flat s 0 (len s) (make-map))))
 
 ;; Strict O(1) allowlist check for runtime entries proven single-value and `gs:[224]`-neutral.
@@ -169108,7 +169110,7 @@ HJ U2 ^ !HJ0 xA8w
                  (xa-set-has rtn " rt_w1d_vec_writable rt_w1d_in_nursery rt_w1d_val_to_low_u64 rt_b_i64_vec_len rt_b_i32_vec_len rt_b_f64_vec_len rt_b_f32_vec_len rt_b_u8_vec_len rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr "))
             (and (fx= na 3)
                  (xa-set-has rtn " rt_b_i32_vec_ref rt_b_u8_vec_ref rt_b_char_code_at rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at "))
-            (and (fx= na 4) (equal rtn "rt_w1f_u8_copy_fast"))))
+            (and (fx= na 4) (or (equal rtn "rt_w1f_u8_copy_fast") (equal rtn "rt_w1d_u8_move")))))
       (xa-air-pwf-safe-op-p op))))
 
 ;; Count every `var` use in an operand worklist `stk` into map `m` (nested block-reference arguments, switch arms
@@ -184070,7 +184072,7 @@ HJ U2 ^ !HJ0 xA8w
     ((xa-be-x64-fpx-soft-nogc-p rt-name) t)
     ((xa-word-rt-nogc-p rt-name) t)
     ((and (fx= (char-code-at rt-name 3) 102) (xa-be-x64-ffi-nogc-p rt-name)) t)
-    (t (xa-set-has rt-name " rt_w1d_in_nursery rt_w1d_vec_writable rt_w1d_hash_seed rt_err_i32_rng rt_err_u8_rng rt_b_bytes_byte rt_b_bytes_u32_at rt_b_bytes_find_byte rt_b_bytes_find_non_ascii rt_b_bytes_skip_ws rt_b_bytes_find_html_special rt_b_bytes_find_byte_in rt_b_bytes_scan_atom rt_b_bytes_find_json_special rt_b_bytes_skip_json_ws rt_b_char_code rt_b_char_code_at rt_b_eq rt_b_equal rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fx_sub_v rt_b_functionp rt_b_futurep rt_b_f64p rt_b_f64_vecp rt_b_f32_vecp rt_b_f64_vec_len rt_b_f32_vec_len rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_vec_sum_u rt_b_f64_vec_dot_u rt_b_gt rt_b_ge rt_b_i64_vecp rt_b_i32_vecp rt_b_i64_vec_len rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_len rt_b_length rt_b_lt rt_b_le rt_b_map_get rt_b_map_has rt_b_map_len rt_b_mapp rt_b_map_get_raw rt_b_map_has_raw rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_b_null rt_b_not rt_b_numberp rt_b_num_eq rt_b_nth rt_b_pairp rt_b_pidp rt_b_recv_stash_take rt_b_recv_stash_put rt_b_recv_deadline rt_b_symbolp rt_b_stringp rt_b_slicep rt_b_string_length rt_b_slice_len rt_b_string_eq_at rt_b_string_find rt_b_slice_ref rt_b_slice_eq rt_b_shm_ring_attach rt_b_shm_ring_close rt_b_u8_vecp rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_find rt_b_u8_vec_sum rt_b_unix_close rt_b_vecp rt_b_vec_len rt_arena_enter rt_arena_exit_mv rt_arena_unwind_to rt_arena_unwind_to_depth rt_big_cmp_abs rt_cmp rt_cmp_i rt_crc32c_hw rt_equal_bool rt_el_core rt_f64_unbox rt_f64_from_i64_u rt_f64_both rt_fatal_str rt_map_get_str_range rt_rem_slot rt_ryu_ent_mv rt_slice_chk rt_str_range_eq rt_sha256_blocks_shani rt_sha1_blocks_shani rt_val_to_i64 rt_val_to_raw_i64 rt_x64_detect_avx2_fma rt_x64_detect_bmi2 rt_x64_detect_avx512vl_dq rt_x64_u8_copy_avx512 rt_x64_u8_copy_fast rt_w1f_u8_copy_fast rt_x64_detect_sse41 rt_x64_detect_sha_ni "))))
+    (t (xa-set-has rt-name " rt_w1d_in_nursery rt_w1d_vec_writable rt_w1d_hash_seed rt_err_i32_rng rt_err_u8_rng rt_b_bytes_byte rt_b_bytes_u32_at rt_b_bytes_find_byte rt_b_bytes_find_non_ascii rt_b_bytes_skip_ws rt_b_bytes_find_html_special rt_b_bytes_find_byte_in rt_b_bytes_scan_atom rt_b_bytes_find_json_special rt_b_bytes_skip_json_ws rt_b_char_code rt_b_char_code_at rt_b_eq rt_b_equal rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxor rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_fx_sub_v rt_b_functionp rt_b_futurep rt_b_f64p rt_b_f64_vecp rt_b_f32_vecp rt_b_f64_vec_len rt_b_f32_vec_len rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_vec_sum_u rt_b_f64_vec_dot_u rt_b_gt rt_b_ge rt_b_i64_vecp rt_b_i32_vecp rt_b_i64_vec_len rt_b_i32_vec_len rt_b_i32_vec_ref rt_b_len rt_b_length rt_b_lt rt_b_le rt_b_map_get rt_b_map_has rt_b_map_len rt_b_mapp rt_b_map_get_raw rt_b_map_has_raw rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_b_null rt_b_not rt_b_numberp rt_b_num_eq rt_b_nth rt_b_pairp rt_b_pidp rt_b_recv_stash_take rt_b_recv_stash_put rt_b_recv_deadline rt_b_symbolp rt_b_stringp rt_b_slicep rt_b_string_length rt_b_slice_len rt_b_string_eq_at rt_b_string_find rt_b_slice_ref rt_b_slice_eq rt_b_shm_ring_attach rt_b_shm_ring_close rt_b_u8_vecp rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_find rt_b_u8_vec_sum rt_b_unix_close rt_b_vecp rt_b_vec_len rt_arena_enter rt_arena_exit_mv rt_arena_unwind_to rt_arena_unwind_to_depth rt_big_cmp_abs rt_cmp rt_cmp_i rt_crc32c_hw rt_equal_bool rt_el_core rt_f64_unbox rt_f64_from_i64_u rt_f64_both rt_fatal_str rt_map_get_str_range rt_rem_slot rt_ryu_ent_mv rt_slice_chk rt_str_range_eq rt_sha256_blocks_shani rt_sha1_blocks_shani rt_val_to_i64 rt_val_to_raw_i64 rt_x64_detect_avx2_fma rt_x64_detect_bmi2 rt_x64_detect_avx512vl_dq rt_x64_u8_copy_avx512 rt_x64_u8_copy_fast rt_w1f_u8_copy_fast rt_w1d_u8_move rt_x64_detect_sse41 rt_x64_detect_sha_ni "))))
 ;; `rt_b_*` arity-lookup helper for the low char buckets 'a'..'i' (handles 'a','b','c','e','f','g','h','i').
 (def- xa-be-x64-rt-fixed-arity-b-lo (rt-name c5)
   (if (and (stringp rt-name) (fx> (len rt-name) 5) (fx= (char-code-at rt-name 5) c5))
@@ -184092,7 +184094,7 @@ HJ U2 ^ !HJ0 xA8w
     -1
     (let ((a (if (and (fx= (char-code-at rt-name 3) 98) (fx= (char-code-at rt-name 4) 95))
                (xa-be-x64-rt-fixed-arity-b rt-name)
-               (xa-kv-uint rt-name " rt_alloc:1 rt_add2:2 rt_add2_fold:2 rt_alloc_clo:4 rt_arena_enter:0 rt_arena_exit_mv:0 rt_arena_exit:1 rt_arena_unwind_to:2 rt_arena_unwind_to_depth:2 rt_cmp:2 rt_cmp_i:2 rt_cstr_to_num:2 rt_call_clo_vec:2 rt_call_clo:3 rt_crc32c_hw:3 rt_clone_thread:4 rt_div2:2 rt_equal_bool:2 rt_err_i32_rng:0 rt_err_u8_rng:0 rt_ffi_state_get:0 rt_ffi_null_ptr:0 rt_ffi_ptr_null_p:1 rt_f64_unbox:1 rt_f64_from_i64_u:1 rt_f64_box:1 rt_f64_box_slow:1 rt_f64_to_str_raw:1 rt_fbip_reverse:1 rt_ffi_alloc_buf:1 rt_ffi_state_set:1 rt_ffi_secret_alloc:1 rt_ffi_handle_new:1 rt_ffi_handle_get:1 rt_ffi_handle_take:1 rt_ffi_handle_poison:1 rt_ffi_handle_free:1 rt_ffi_handle_valid_p:1 rt_ffi_bmi2_probe:1 rt_ffi_free_buf:2 rt_ffi_zeroize:2 rt_ffi_cbytes_to_val:2 rt_ffi_cmutbytes_to_val:2 rt_ffi_cbytes_view_to_val:2 rt_ffi_handle_set:2 rt_ffi_handle_put:2 rt_ffi_crc32c:2 rt_ffi_read_i32_vec:2 rt_fbip_vec_set:3 rt_fbip_map_put:3 rt_fbip_ffi_read_f64_vec_into:3 rt_ffi_f64_dot_ptr_u:3 rt_ffi_read_f64_u:2 rt_ffi_read_f32_u:2 rt_ffi_write_f64_u:2 rt_ffi_write_f32_u:2 rt_ffi_err_int_ovf:0 rt_ffi_crc32:3 rt_ffi_xxh64:3 rt_ffi_read_bytes_into:3 rt_fbip_ffi_read_bytes_into:3 rt_ffi_read_i32_vec_into:3 rt_fbip_ffi_read_i32_vec_into:3 rt_ffi_write_i32_vec:3 rt_ffi_find_byte:4 rt_fbip_f64_vec_axpy_u:2 rt_ffi_leb128_dec_bmi2:5 rt_ffi_leb128_enc_bmi2:5 rt_i64_to_val:1 rt_jit_invoke_tramp:7 rt_mul2:2 rt_mod2:2 rt_mul2_fold:2 rt_map_get_str_range:4 rt_neg:1 rt_prim_oob:0 rt_prim_oob_val:0 rt_rem_slot:2 rt_sub2:2 rt_str_append2:2 rt_sub2_fold:2 rt_sb_longjmp:1 rt_slice_chk:3 rt_str_range_to_str:3 rt_str_range_to_sym:3 rt_str_range_to_sym_raw:3 rt_sha256_blocks_shani:3 rt_sha1_blocks_shani:3 rt_str_range_eq:4 rt_unwind_return:1 rt_u64_to_val:1 rt_val_to_i64:1 rt_val_to_raw_i64:1 rt_vref_f64s:2 rt_vref_i64s:2 rt_x64_detect_avx2_fma:0 rt_x64_detect_bmi2:0 rt_x64_detect_avx512vl_dq:0 rt_x64_u8_copy_avx512:3 rt_x64_u8_copy_fast:3 rt_x64_sys_time_ns:0 rt_w1f_u8_copy_fast:3 rt_x64_detect_sse41:0 rt_x64_detect_sha_ni:0 "))))
+               (xa-kv-uint rt-name " rt_alloc:1 rt_add2:2 rt_add2_fold:2 rt_alloc_clo:4 rt_arena_enter:0 rt_arena_exit_mv:0 rt_arena_exit:1 rt_arena_unwind_to:2 rt_arena_unwind_to_depth:2 rt_cmp:2 rt_cmp_i:2 rt_cstr_to_num:2 rt_call_clo_vec:2 rt_call_clo:3 rt_crc32c_hw:3 rt_clone_thread:4 rt_div2:2 rt_equal_bool:2 rt_err_i32_rng:0 rt_err_u8_rng:0 rt_ffi_state_get:0 rt_ffi_null_ptr:0 rt_ffi_ptr_null_p:1 rt_f64_unbox:1 rt_f64_from_i64_u:1 rt_f64_box:1 rt_f64_box_slow:1 rt_f64_to_str_raw:1 rt_fbip_reverse:1 rt_ffi_alloc_buf:1 rt_ffi_state_set:1 rt_ffi_secret_alloc:1 rt_ffi_handle_new:1 rt_ffi_handle_get:1 rt_ffi_handle_take:1 rt_ffi_handle_poison:1 rt_ffi_handle_free:1 rt_ffi_handle_valid_p:1 rt_ffi_bmi2_probe:1 rt_ffi_free_buf:2 rt_ffi_zeroize:2 rt_ffi_cbytes_to_val:2 rt_ffi_cmutbytes_to_val:2 rt_ffi_cbytes_view_to_val:2 rt_ffi_handle_set:2 rt_ffi_handle_put:2 rt_ffi_crc32c:2 rt_ffi_read_i32_vec:2 rt_fbip_vec_set:3 rt_fbip_map_put:3 rt_fbip_ffi_read_f64_vec_into:3 rt_ffi_f64_dot_ptr_u:3 rt_ffi_read_f64_u:2 rt_ffi_read_f32_u:2 rt_ffi_write_f64_u:2 rt_ffi_write_f32_u:2 rt_ffi_err_int_ovf:0 rt_ffi_crc32:3 rt_ffi_xxh64:3 rt_ffi_read_bytes_into:3 rt_fbip_ffi_read_bytes_into:3 rt_ffi_read_i32_vec_into:3 rt_fbip_ffi_read_i32_vec_into:3 rt_ffi_write_i32_vec:3 rt_ffi_find_byte:4 rt_fbip_f64_vec_axpy_u:2 rt_ffi_leb128_dec_bmi2:5 rt_ffi_leb128_enc_bmi2:5 rt_i64_to_val:1 rt_jit_invoke_tramp:7 rt_mul2:2 rt_mod2:2 rt_mul2_fold:2 rt_map_get_str_range:4 rt_neg:1 rt_prim_oob:0 rt_prim_oob_val:0 rt_rem_slot:2 rt_sub2:2 rt_str_append2:2 rt_sub2_fold:2 rt_sb_longjmp:1 rt_slice_chk:3 rt_str_range_to_str:3 rt_str_range_to_sym:3 rt_str_range_to_sym_raw:3 rt_sha256_blocks_shani:3 rt_sha1_blocks_shani:3 rt_str_range_eq:4 rt_unwind_return:1 rt_u64_to_val:1 rt_val_to_i64:1 rt_val_to_raw_i64:1 rt_vref_f64s:2 rt_vref_i64s:2 rt_x64_detect_avx2_fma:0 rt_x64_detect_bmi2:0 rt_x64_detect_avx512vl_dq:0 rt_x64_u8_copy_avx512:3 rt_x64_u8_copy_fast:3 rt_x64_sys_time_ns:0 rt_w1f_u8_copy_fast:3 rt_w1d_u8_move:3 rt_x64_detect_sse41:0 rt_x64_detect_sha_ni:0 "))))
       (if (fx>= a 0) a (xa-word-rt-arity rt-name)))))
 
 ;;; ============================================================================
@@ -217892,6 +217894,10 @@ HJ U2 ^ !HJ0 xA8w
        (not (equal callee "rt_w1d_vec_writable"))
        (not (equal callee "rt_w1d_hash_seed"))
        (not (equal callee "rt_w1d_strbuf_writable"))
+       (not (equal callee "rt_w1f_u8_copy_fast"))
+       (not (equal callee "rt_w1d_u8_move"))
+       (not (equal callee "rt_x64_u8_copy_fast"))
+       (not (equal callee "rt_x64_u8_copy_avx512"))
        (not (equal callee "rt_b_equal"))
        (not (equal callee "rt_equal_bool"))
        (not (equal callee "rt_b_map_get"))
@@ -264647,7 +264653,7 @@ HJ U2 ^ !HJ0 xA8w
     ((or (xa-word-rt-nogc-p rt-name) (xa-air-ffi-nogc-p rt-name)) t)
     (t
      (xa-set-has rt-name
-       " rt_cmp rt_b_eq rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_not rt_cmp_i rt_b_len rt_b_nth rt_b_fxor rt_b_null rt_b_vecp rt_b_mapp rt_b_pidp rt_b_f64p rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_pairp rt_b_equal rt_el_core rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_slicep rt_b_length rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_rem_slot rt_b_num_eq rt_f64_both rt_b_symbolp rt_b_stringp rt_b_numberp rt_b_futurep rt_b_u8_vecp rt_b_vec_len rt_b_map_len rt_slice_chk rt_b_map_has rt_b_map_get rt_f64_unbox rt_crc32c_hw rt_b_fx_sub_v rt_b_f64_vecp rt_b_i64_vecp rt_b_f32_vecp rt_b_i32_vecp rt_equal_bool rt_b_slice_eq rt_val_to_i64 rt_ryu_ent_mv rt_ryu_format rt_err_u8_rng rt_b_functionp rt_b_slice_len rt_b_char_code rt_b_slice_ref rt_arena_enter rt_big_cmp_abs rt_err_i32_rng rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_sum rt_str_range_eq rt_b_bytes_byte rt_b_unix_close rt_b_f64_vec_len rt_b_i64_vec_len rt_b_f32_vec_len rt_b_i32_vec_len rt_b_string_find rt_b_i32_vec_ref rt_b_u8_vec_find rt_b_map_get_raw rt_b_map_has_raw rt_arena_exit_mv rt_w1d_hash_seed rt_b_char_code_at rt_b_string_eq_at rt_b_bytes_u32_at rt_val_to_raw_i64 rt_f64_from_i64_u rt_w1d_in_nursery rt_ffi_memcpy_raw rt_b_string_length rt_b_bytes_skip_ws rt_arena_unwind_to rt_b_recv_deadline rt_b_f64_vec_sum_u rt_b_f64_vec_dot_u rt_b_recv_stash_put rt_b_shm_ring_close rt_w1d_vec_writable rt_b_map_get_id_sub rt_w1f_u8_copy_fast rt_map_get_str_range rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_str_sub rt_b_bytes_find_byte rt_b_recv_stash_take rt_b_shm_ring_attach rt_sha1_blocks_shani rt_sha256_blocks_shani rt_arena_unwind_to_depth rt_b_bytes_find_non_ascii rt_b_bytes_find_html_special "))))
+       " rt_cmp rt_b_eq rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_not rt_cmp_i rt_b_len rt_b_nth rt_b_fxor rt_b_null rt_b_vecp rt_b_mapp rt_b_pidp rt_b_f64p rt_b_fx_lt rt_b_fx_gt rt_b_fx_le rt_b_fx_ge rt_b_fx_eq rt_b_fxand rt_b_fxxor rt_b_fxshl rt_b_fxshr rt_b_pairp rt_b_equal rt_el_core rt_b_fx_add rt_b_fx_sub rt_b_fx_mul rt_b_fx_div rt_b_fx_mod rt_b_slicep rt_b_length rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_rem_slot rt_b_num_eq rt_f64_both rt_b_symbolp rt_b_stringp rt_b_numberp rt_b_futurep rt_b_u8_vecp rt_b_vec_len rt_b_map_len rt_slice_chk rt_b_map_has rt_b_map_get rt_f64_unbox rt_crc32c_hw rt_b_fx_sub_v rt_b_f64_vecp rt_b_i64_vecp rt_b_f32_vecp rt_b_i32_vecp rt_equal_bool rt_b_slice_eq rt_val_to_i64 rt_ryu_ent_mv rt_ryu_format rt_err_u8_rng rt_b_functionp rt_b_slice_len rt_b_char_code rt_b_slice_ref rt_arena_enter rt_big_cmp_abs rt_err_i32_rng rt_b_u8_vec_len rt_b_u8_vec_ref rt_b_u8_vec_sum rt_str_range_eq rt_b_bytes_byte rt_b_unix_close rt_b_f64_vec_len rt_b_i64_vec_len rt_b_f32_vec_len rt_b_i32_vec_len rt_b_string_find rt_b_i32_vec_ref rt_b_u8_vec_find rt_b_map_get_raw rt_b_map_has_raw rt_arena_exit_mv rt_w1d_hash_seed rt_b_char_code_at rt_b_string_eq_at rt_b_bytes_u32_at rt_val_to_raw_i64 rt_f64_from_i64_u rt_w1d_in_nursery rt_ffi_memcpy_raw rt_b_string_length rt_b_bytes_skip_ws rt_arena_unwind_to rt_b_recv_deadline rt_b_f64_vec_sum_u rt_b_f64_vec_dot_u rt_b_recv_stash_put rt_b_shm_ring_close rt_w1d_vec_writable rt_b_map_get_id_sub rt_w1f_u8_copy_fast rt_w1d_u8_move rt_map_get_str_range rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_str_sub rt_b_bytes_find_byte rt_b_recv_stash_take rt_b_shm_ring_attach rt_sha1_blocks_shani rt_sha256_blocks_shani rt_arena_unwind_to_depth rt_b_bytes_find_non_ascii rt_b_bytes_find_html_special "))))
 
 ;; Flat zero-allocation lookup table for all fixed-arity AArch64 runtime helpers (0..12 args; -1 if unknown).
 (def xa-be-a64-rt-fixed-arity-1 (rt-name)
@@ -419799,13 +419805,13 @@ HJ U2 ^ !HJ0 xA8w
         (xa-air-dsb-parse-uint s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
         (cons acc i)))))
 
-;; Build map `container-var -> (list len-var ...)` from `len-m` keys using `l.load` defs in `def-m`.
-(def- xa-air-dsb-len-by-base (ks def-m acc)
+;; Build map `container-var -> canonical-len-key` from `len-m` using `l.load` defs in `def-m`.
+(def- xa-air-dsb-len-by-base (ks def-m len-m acc)
   (if (null ks) acc
     (let* ((lv (car ks)) (d (get def-m lv))
            (bv (if (and (pairp d) (equal (car d) "l.load") (fx>= (xa-list-len (cdr d)) 2) (eq (xa-air-v-op-tag (nth 2 d)) 'var))
                  (xa-air-v-op-arg1 (nth 2 d)) nil)))
-      (xa-air-dsb-len-by-base (cdr ks) def-m (if (null bv) acc (put acc bv (cons lv (get acc bv))))))))
+      (xa-air-dsb-len-by-base (cdr ks) def-m len-m (if (or (null bv) (has acc bv)) acc (put acc bv (get len-m lv)))))))
 
 ;; Build map `val-var -> (list raw-i64-var ...)` from `l.val.bits` defs in `def-m`.
 (def- xa-air-dsb-vbs-by-val (ks def-m acc)
@@ -419838,16 +419844,15 @@ HJ U2 ^ !HJ0 xA8w
 (def- xa-air-dsb-unbox-list (vbs s3-m acc)
   (if (null vbs) acc (xa-air-dsb-unbox-list (cdr vbs) s3-m (xa-append-fast (get s3-m (car vbs)) acc))))
 
-;; Apply one `(pi pj K sh)` entry from `ipa-ub` across all length loads of `p_j`, `val.bits` of `p_i`, and unboxed `sar3` defs.
-(def- xa-air-dsb-seed-one-ub (lvs vs uvs (k i64) (sh i64) span-m)
-  (if (null lvs) span-m
-    (let* ((lv (car lvs)) (pfx (if (fx= sh 3) "ub3|" "ubt|"))
-           (s1 (xa-air-dsb-put-all vs pfx (cons lv k) span-m))
-           (s2 (cond
-                 ((and (fx= sh 3) (pairp uvs)) (xa-air-dsb-put-all uvs "ub3u|" (cons lv k) s1))
-                 ((and (fx= sh 0) (pairp uvs)) (xa-air-dsb-put-all uvs "ub|" (cons lv k) s1))
-                 (t s1))))
-      (xa-air-dsb-seed-one-ub (cdr lvs) vs uvs k sh s2))))
+;; Apply one `(pi pj K sh)` entry from `ipa-ub` using canonical length key `lk` across `val.bits` of `p_i` and unboxed `sar3` defs.
+(def- xa-air-dsb-seed-one-ub (lk vs uvs (k i64) (sh i64) span-m)
+  (if (null lk) span-m
+    (let* ((pfx (if (fx= sh 3) "ub3|" "ubt|"))
+           (s1 (xa-air-dsb-put-all vs pfx (cons lk k) span-m)))
+      (cond
+        ((and (fx= sh 3) (pairp uvs)) (xa-air-dsb-put-all uvs "ub3u|" (cons lk k) s1))
+        ((and (fx= sh 0) (pairp uvs)) (xa-air-dsb-put-all uvs "ub|" (cons lk k) s1))
+        (t s1)))))
 
 ;; Parse serialized `"pi:pj:K:sh;..."` `ipa-ub` attr and seed `ubt|`/`ub3|`/`ub3u|`/`ub|` facts into block-0 `span-m`.
 (def- xa-air-dsb-parse-ipa-ub ((s str) (i i64) (n i64) b0-ps len-by-base vb-by-val s3-m span-m)
@@ -419860,9 +419865,9 @@ HJ U2 ^ !HJ0 xA8w
            (ok (and (fx>= pi 0) (fx< pi np) (fx>= pj 0) (fx< pj np) (fx>= k 0) (or (fx= sh 0) (fx= sh 3))))
            (s1 (if (not ok) span-m
                  (let* ((pni (xa-air-v-param-name (nth pi b0-ps))) (pnj (xa-air-v-param-name (nth pj b0-ps)))
-                        (lvs (get len-by-base pnj)) (vbs (get vb-by-val pni))
+                        (lk (get len-by-base pnj)) (vbs (get vb-by-val pni))
                         (uvs (xa-air-dsb-unbox-list vbs s3-m nil)))
-                   (xa-air-dsb-seed-one-ub lvs (cons pni vbs) uvs k sh span-m)))))
+                   (xa-air-dsb-seed-one-ub lk (cons pni vbs) uvs k sh span-m)))))
       (xa-air-dsb-parse-ipa-ub s nxt n b0-ps len-by-base vb-by-val s3-m s1))))
 
 ;; Seed `@ge0` and `f57|` from entry block-0 param `(range lo hi)` facts into `span-m` (including unboxed `sar3` copies).
@@ -419893,7 +419898,7 @@ HJ U2 ^ !HJ0 xA8w
       (let* ((vb-by-val (xa-air-dsb-vbs-by-val (map-keys def-m) def-m (map)))
              (s3m (if has-ub (xa-air-dsb-sar3-by-src (map-keys def-m) def-m (map)) (map)))
              (s0 (xa-air-dsb-seed-b0-rng b0-ps vb-by-val s3m (map)))
-             (lbb (if has-ub (xa-air-dsb-len-by-base (map-keys len-m) def-m (map)) (map)))
+             (lbb (if has-ub (xa-air-dsb-len-by-base (map-keys len-m) def-m len-m (map)) (map)))
              (s1 (if has-ub (xa-air-dsb-parse-ipa-ub ub-s 0 (len ub-s) b0-ps lbb vb-by-val s3m s0) s0)))
         (cons s1 vb-by-val)))))
 
@@ -419903,13 +419908,13 @@ HJ U2 ^ !HJ0 xA8w
     (let* ((st (xa-air-opt-licm-site v valtbl blocks)) (ins (if (pairp st) (nth 1 st) nil)))
       (if (null ins) nil (cons (xa-air-opt-licm-opstr (xa-air-inst-op ins)) (xa-air-inst-args ins))))))
 
-;; True when `v` is directly defined by `(l.and _ imm)` with `0 <= imm <= 1048575`.
+;; True when `v` is directly defined by `(l.and _ imm)` with `0 <= imm <= 4194303`.
 (def- xa-air-snn-imm-mask-p (v def-m blocks valtbl) -> bool
   (let ((di (xa-air-snn-lookup v def-m blocks valtbl)))
     (and (pairp di) (equal (car di) "l.and") (fx= (xa-list-len (cdr di)) 2) (eq (xa-air-v-op-tag (nth 2 di)) 'imm-i)
-         (let ((m (xa-air-v-op-arg1 (nth 2 di)))) (and (numberp m) (not (f64p m)) (>= m 0) (<= m 1048575))))))
+         (let ((m (xa-air-v-op-arg1 (nth 2 di)))) (and (numberp m) (not (f64p m)) (>= m 0) (<= m 4194303))))))
 
-;; Shared tail-recursive worklist verifying every item in `wl` is provably in `[0, 2^28)` (`l.and <=1048575`, `l.shl 0..3`, `l.add`).
+;; Shared tail-recursive worklist verifying every item in `wl` is provably in `[0, 2^(22+3*d))` (`l.and <=4194303`, `l.shl 0..3`, `l.add`, << 2^50 for d<=4).
 (def- xa-air-snn-wl (wl def-m blocks valtbl (fuel i64)) -> bool
   (cond
     ((null wl) t)
@@ -419919,7 +419924,7 @@ HJ U2 ^ !HJ0 xA8w
            (let ((op (car di)) (as (cdr di)))
              (cond
                ((and (equal op "l.and") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (cadr as)) 'imm-i)
-                     (let ((m (xa-air-v-op-arg1 (cadr as)))) (and (xa-air-s3-fixnum-p m) (>= m 0) (<= m 1048575))))
+                     (let ((m (xa-air-v-op-arg1 (cadr as)))) (and (xa-air-s3-fixnum-p m) (>= m 0) (<= m 4194303))))
                 (xa-air-snn-wl (cdr wl) def-m blocks valtbl (fx- fuel 1)))
                ((and (equal op "l.and") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var)
                      (eq (xa-air-v-op-tag (cadr as)) 'var)
@@ -419938,7 +419943,7 @@ HJ U2 ^ !HJ0 xA8w
                   def-m blocks valtbl (fx- fuel 1)))
                (t nil))))))))
 
-;; True when `v` is provably in `[0, 2^29)` (masked small non-negative int `<= 1048575`, shifted <= 3, or bounded add tree).
+;; True when `v` is provably in `[0, 2^(22+3*d))` (masked small non-negative int `<= 4194303`, shifted <= 3, or bounded add tree, << 2^50 for d<=4).
 (def- xa-air-dsb-small-nonneg-p (v def-m (d i64)) -> bool
   (xa-air-snn-wl (list (cons v d)) def-m nil nil 32))
 
@@ -420149,9 +420154,9 @@ HJ U2 ^ !HJ0 xA8w
     (if (and (pairp di) (equal (car di) "l.and") (fx= (xa-list-len (cdr di)) 2) (eq (xa-air-v-op-tag (nth 2 di)) 'imm-i))
       (let ((m (xa-air-v-op-arg1 (nth 2 di)))) (if (and (xa-air-s3-fixnum-p m) (fx>= m 0) (fx<= m 4096)) m -1)) -1)))
 
-;; Bounded-depth (`d <= 4`) tail-recursive chained `l.add` upper-bound propagation for untagged `ub|` (summing masks/imms <= 4096).
+;; Bounded-depth (`d <= 5`) tail-recursive chained `l.add` upper-bound propagation for untagged `ub|` (summing masks/imms <= 4096).
 (def- xa-air-dsb-ub-add-rec (v def-m span-m (acc i64) (d i64))
-  (let ((u0 (if (fx= d 4) nil (get span-m (cat "ub|" v)))))
+  (let ((u0 (if (fx= d 5) nil (get span-m (cat "ub|" v)))))
     (cond
       ((pairp u0)
        (if (and (fx>= (cdr u0) acc) (xa-air-dsb-lo50-p v def-m span-m)) (cons (car u0) (fx- (cdr u0) acc)) nil))
@@ -420201,7 +420206,7 @@ HJ U2 ^ !HJ0 xA8w
       ((not (pairp di)) nil)
       ((equal (car di) "l.sub") (xa-air-dsb-sub-ub-wl v def-m span-m 4 nil))
       ((and (equal (car di) "l.add") (fx= (xa-list-len (cdr di)) 2))
-       (xa-air-dsb-ub-add-rec v def-m span-m 0 4))
+       (xa-air-dsb-ub-add-rec v def-m span-m 0 5))
       ((and (equal (car di) "l.sar") (fx= (xa-list-len (cdr di)) 2)
             (eq (xa-air-v-op-tag (nth 1 di)) 'var) (eq (xa-air-v-op-tag (nth 2 di)) 'imm-i))
        (let ((x (xa-air-v-op-arg1 (nth 1 di)))
@@ -420256,7 +420261,7 @@ HJ U2 ^ !HJ0 xA8w
                         (cond
                           ((and (pairp ub) (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 32768) (fx= (fxand c 7) 0))
                            (cons (car ub) (fx+ (cdr ub) (fxshr c 3))))
-                          ((and (pairp uu) (xa-air-s3-fixnum-p c) (fx>= c 1) (fx<= c 32768))
+                          ((and (pairp uu) (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 32768))
                            (cons (car uu) (fx+ (cdr uu) (fxshr (fx+ c 7) 3))))
                           (t nil))))
                      (t nil)))))))
@@ -420284,16 +420289,16 @@ HJ U2 ^ !HJ0 xA8w
                  (and (xa-air-dsb-nn-lo57-p b def-m span-m t) (fx>= (xa-air-dsb-small-mask a def-m) 0)))))
           (t nil))))))
 
-;; True when untagged `(l.add a b)` is provably in `[0, 2^60 - 1]` (via bounded 4-step chained `nn-lo57 + small_nonneg/imm`).
+;; True when untagged `(l.add a b)` is provably in `[0, 2^60 - 1]` (via bounded 5-step chained `nn-lo57 + small_nonneg/imm`).
 (def xa-air-dsb-add-ge0-p (a bop def-m span-m) -> bool
   (cond
     ((eq (xa-air-v-op-tag bop) 'imm-i)
      (let ((c (xa-air-v-op-arg1 bop)))
-       (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 4096) (xa-air-dsb-nn-add-rec a def-m span-m 3))))
+       (and (xa-air-s3-fixnum-p c) (fx>= c 0) (fx<= c 4096) (xa-air-dsb-nn-add-rec a def-m span-m 4))))
     ((eq (xa-air-v-op-tag bop) 'var)
      (let ((b (xa-air-v-op-arg1 bop)))
-       (or (and (xa-air-dsb-small-nonneg-p b def-m 4) (xa-air-dsb-nn-add-rec a def-m span-m 3))
-           (and (xa-air-dsb-small-nonneg-p a def-m 4) (xa-air-dsb-nn-add-rec b def-m span-m 3)))))
+       (or (and (xa-air-dsb-small-nonneg-p b def-m 4) (xa-air-dsb-nn-add-rec a def-m span-m 4))
+           (and (xa-air-dsb-small-nonneg-p a def-m 4) (xa-air-dsb-nn-add-rec b def-m span-m 4)))))
     (t nil)))
 
 ;; True when `hdr` dominates `b` along `idom`.
@@ -420607,7 +420612,7 @@ HJ U2 ^ !HJ0 xA8w
   (let ((rg (xa-air-opt-kb-param-rng (xa-air-v-val-facts v valtbl))))
     (and (pairp rg) (>= (car rg) 0) (<= (cdr rg) 144115188075855871))))
 
-;; True when `d` is defined by a bounded small non-negative tree (`l.and <= 1048575`, `l.shl 0..3`, `l.add`).
+;; True when `d` is defined by a bounded small non-negative tree (`l.and <= 4194303`, `l.shl 0..3`, `l.add`).
 (def- xa-air-uiv2-snn-wl (wl blocks valtbl (fuel i64)) -> bool
   (xa-air-snn-wl wl nil blocks valtbl fuel))
 
@@ -422463,6 +422468,25 @@ HJ U2 ^ !HJ0 xA8w
          (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car ok) nil src))
          (xa-air-h2l-open-blk (car ok) nil nil))))))
 
+;; Emit the in-place fast copy + cold `rt_w1d_u8_move` overlap fallback of `u8-vec-copy` (`dv` already proven writable
+;; and spans in bounds), jumping both paths straight to `jblk` with `dv` so PWF eliminates `rt_fbip_u8_vec_copy`.
+(def xa-air-h2l-u8copy-fast (dv sv do-op so-op cnt-op jblk src st)
+  (let* ((ov (xa-air-h2l-fresh-blk st))
+         (db (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list dv) (cdr ov)))
+         (sb (if (equal dv sv) db (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list sv) (cdr db))))
+         (dp0 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car db)) (xa-air-iop 11)) (cdr sb)))
+         (dp (if (null do-op) dp0 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car dp0)) do-op) (cdr dp0))))
+         (sp0 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car sb)) (xa-air-iop 11)) (cdr dp)))
+         (sp (if (null so-op) sp0 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car sp0)) so-op) (cdr sp0))))
+         (s0 (xa-air-h2l-u8copy-disj-guard (equal dv sv) (car db) (car sb) do-op so-op cnt-op (car ov) src (cdr sp)))
+         (s1 (xa-air-h2l-emit-inst (xa-air-mk-inst nil "call.rt"
+               (list (list 'imm-sym "rt_w1f_u8_copy_fast") (list 'var (car dp)) (list 'var (car sp)) cnt-op) nil src nil) s0))
+         (s2 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (xa-air-v-op-arg1 dv)) src) s1))
+         (s3 (xa-air-h2l-emit-inst (xa-air-mk-inst nil "call.rt"
+               (list (list 'imm-sym "rt_w1d_u8_move") (list 'var (car dp)) (list 'var (car sp)) cnt-op) nil src nil)
+               (xa-air-h2l-open-blk (car ov) nil (list "cold") s2))))
+    (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (xa-air-v-op-arg1 dv)) src) s3)))
+
 ;; Seed candidate map `sr -> x` for `(l.sar x 3)` defs with `x` in `sh3-m` and `sr` absent from `frefs`.
 (def- xa-air-t32-seed-cands (ks sar3-m sh3-m frefs acc)
   (if (null ks) acc
@@ -422750,7 +422774,7 @@ HJ U2 ^ !HJ0 xA8w
                                      (equal op "l.ge") (equal op "l.le") (equal op "l.gt") (equal op "l.lt") (equal op "l.ult") (equal op "l.uge")
                                      (equal op "l.sar") (equal op "l.shr") (equal op "l.shl") (equal op "l.zext") (equal op "l.sext") (equal op "l.select") (equal op "l.val.bits"))))
                   (put def-m dn (cons op as)) def-m))
-           (lm1 (if is-len (put len-m dn t) len-m))
+           (lm1 (if is-len (put len-m dn (cat (xa-air-v-op-arg1 (nth 1 as)) (cat ":" (str (xa-air-v-op-arg1 (nth 2 as)))))) len-m))
            (fm1 (if (and one (equal op "l.sar") (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (cadr as)) 'imm-i)
                          (let ((k (xa-air-v-op-arg1 (cadr as)))) (and (xa-air-s3-fixnum-p k) (fx>= k 3) (fx<= k 63))))
                   (put fit-m dn t) fit-m))
@@ -422776,16 +422800,16 @@ HJ U2 ^ !HJ0 xA8w
         (if (and (equal (str (xa-air-v-param-type p)) "i64") (fx>= (len nm) 5) (equal (substring nm 0 5) "uiv2_"))
           (put fm nm t) fm)))))
 
-;; Match `hi = (l.sub len (i W))` with `len` in `len-m` and `0 <= W <= 256`; returns `(cons len W)` or nil.
+;; Match `hi = (l.sub len (i W))` with `len` in `len-m` and `0 <= W <= 256`; returns `(cons canonical-len-key W)` or nil.
 (def xa-air-dsb-hi-len (hi def-m len-m)
   (let ((d (get def-m hi)))
     (cond
-      ((has len-m hi) (cons hi 0))
+      ((has len-m hi) (cons (get len-m hi) 0))
       ((and (pairp d) (equal (car d) "l.sub") (fx= (xa-list-len (cdr d)) 2)
             (eq (xa-air-v-op-tag (nth 1 d)) 'var) (has len-m (xa-air-v-op-arg1 (nth 1 d)))
             (eq (xa-air-v-op-tag (nth 2 d)) 'imm-i))
        (let ((w (xa-air-v-op-arg1 (nth 2 d))))
-         (if (and (xa-air-s3-fixnum-p w) (fx>= w 0) (fx<= w 256)) (cons (xa-air-v-op-arg1 (nth 1 d)) w) nil)))
+         (if (and (xa-air-s3-fixnum-p w) (fx>= w 0) (fx<= w 256)) (cons (get len-m (xa-air-v-op-arg1 (nth 1 d))) w) nil)))
       (t nil))))
 
 ;; Match single-span mask `m = (l.or idx (l.sub hi idx))` (either arg order); returns `(cons idx hi)` or nil.
@@ -422910,7 +422934,7 @@ HJ U2 ^ !HJ0 xA8w
                                (ub (if (pairp bl) (xa-air-dsb-ub-get ix def-m len-m span-m) nil)))
                           (and (pairp bl) (pairp ub) (equal (car ub) (car bl)) (fx>= (cdr ub) (fx+ (cdr bl) 1))))))
            (ult-hit (and ult-ub (xa-air-dsb-idx-ge0-p (xa-air-v-op-arg1 (car as)) def-m len-m fit-m span-m)))
-           (le-hit (and (null srw) (not ult-ub) (equal op "l.le") (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins))
+           (le-hit (and (null srw) (not ult-ub) (or (equal op "l.le") (equal op "l.ule")) (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins))
                         (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var) (eq (xa-air-v-op-tag (cadr as)) 'var)
                         (xa-air-dsb-proved-p (xa-air-v-op-arg1 (car as)) (xa-air-v-op-arg1 (cadr as)) def-m len-m fit-m span-m)))
            (hit (and (null srw) (not ult-ub) (not le-hit) (equal op "l.ge") (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins))
@@ -432689,9 +432713,9 @@ HJ U2 ^ !HJ0 xA8w
                        (or (has fit-m b) (has span-m (cat "f57|" b))))))
                (t nil))))))))
 
-;; Match `_bpl = (l.select (l.uge len W) (l.sub len W) 0)` (`len` in `len-m`, `0 <= W <= 4096`), returning `(len . W)` or nil.
+;; Match `_bpl = (l.select (l.uge len W) (l.sub len W) 0)` (`len` in `len-m`, `0 <= W <= 4096`), returning `(len-key . W)` or nil.
 (def xa-air-dsb-bpl-len (bpl def-m len-m)
-  (if (has len-m bpl) (cons bpl 0)
+  (if (has len-m bpl) (cons (get len-m bpl) 0)
     (let ((db (get def-m bpl)))
       (if (not (and (pairp db) (equal (car db) "l.select") (fx= (xa-list-len (cdr db)) 3)
                     (eq (xa-air-v-op-tag (nth 1 db)) 'var) (eq (xa-air-v-op-tag (nth 2 db)) 'var)
@@ -432700,7 +432724,7 @@ HJ U2 ^ !HJ0 xA8w
         (let* ((hl (xa-air-dsb-hi-len (xa-air-v-op-arg1 (nth 2 db)) def-m len-m))
                (dc (get def-m (xa-air-v-op-arg1 (nth 1 db)))))
           (if (and (pairp hl) (pairp dc) (equal (car dc) "l.uge") (fx= (xa-list-len (cdr dc)) 2)
-                   (eq (xa-air-v-op-tag (nth 1 dc)) 'var) (equal (xa-air-v-op-arg1 (nth 1 dc)) (car hl))
+                   (eq (xa-air-v-op-tag (nth 1 dc)) 'var) (equal (get len-m (xa-air-v-op-arg1 (nth 1 dc))) (car hl))
                    (equal (nth 2 dc) (list 'imm-i (cdr hl))))
             hl nil))))))
 
@@ -473636,7 +473660,7 @@ HJ U2 ^ !HJ0 xA8w
 ;; Compact flat arity table for wave-2/3 word/crypto/media runtime labels (backend ABI descriptors).
 (def- xa-word-rt-arity-code (rtn) -> i64
   (if (and (stringp rtn) (fx>= (len rtn) 11))
-    (xa-kv-code rtn " rt_b_i64_bit_raw:1 rt_b_bytes_ascii_upcase:1 rt_b_bytes_ascii_downcase:1 rt_b_list_to_vec:1 rt_w1d_strbuf_writable:1 rt_w1d_vec_writable:1 rt_w1d_in_nursery:1 rt_w1d_u8_vec_make_uninit:1 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes256_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_aes256_cbc_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_aes128_gcm_fast_hw:1 rt_aead_aes256_gcm_fast_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_b_bytes_keccak_f1600:1 rt_b_bytes_sha512:1 rt_b_bytes_sha384:1 rt_b_bytes_sha1:1 rt_b_bytes_hmac_sha256_init:1 rt_b_bytes_hmac_sha384_init:1 rt_b_bytes_sha256_midstate:1 rt_sha512_hw_probe:1 rt_b_bytes_keccak_f1600_4x:1 rt_pqc_hw_probe:1 rt_media_hw_probe:1 rt_ext_bytes_from_str:1 rt_ext_bytes_len:1 rt_ffi_ext_bytes_wrap:1 rt_mut_bytes_p:1 rt_mut_bytes_len:1 rt_b_secret_slot_from_bytes:1 rt_b_secret_slot_random:1 rt_b_secret_slot_len:1 rt_b_secret_slot_live_p:1 rt_b_secret_slot_wipe:1 rt_ffi_zc_aes128_ecb_ctx_wipe:1 rt_ffi_zc_aes256_ecb_ctx_wipe:1 rt_ffi_zc_aes128_gcm_ctx_wipe:1 rt_ffi_zc_aes256_gcm_ctx_wipe:1 rt_w1d_val_to_low_u64:1 rt_w1d_u64_to_val:1 rt_w1d_i64_to_val:1 rt_b_f64_vec_make:2 rt_b_vec_make:2 rt_b_bytes_aes128_ecb_block:2 rt_b_bytes_aes256_ecb_block:2 rt_b_bytes_aes128_ecb_decrypt_block:2 rt_b_bytes_aes256_ecb_decrypt_block:2 rt_b_bytes_hmac_sha1:2 rt_b_bytes_hmac_sha256_mac:2 rt_b_bytes_hmac_sha384_mac:2 rt_b_bytes_sha256_compress:2 rt_b_secret_slot_aes128_ecb:2 rt_b_secret_slot_aes256_ecb:2 rt_b_secret_slot_ct_eq:2 rt_b_secret_slot_concat:2 rt_b_secret_slot_from_ffi:2 rt_ext_bytes_u8_at:2 rt_ext_bytes_u16_at:2 rt_ext_bytes_u32_at:2 rt_ext_bytes_i64_at:2 rt_ext_bytes_u64_at:2 rt_ext_bytes_eq:2 rt_mut_bytes_u8_at:2 rt_mut_bytes_u16_at:2 rt_mut_bytes_u32_at:2 rt_mut_bytes_i64_at:2 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_b_bytes_keccak_absorb:3 rt_w1f_u8_copy_fast:3 rt_b_bytes_blake2b:3 rt_b_bytes_modexp_ct:3 rt_b_adler32_combine:3 rt_b_bytes_aes128_cbc_mac:3 rt_b_bytes_aes128_ctr32be:3 rt_b_bytes_aes256_cbc_encrypt:3 rt_b_bytes_aes256_cbc_decrypt:3 rt_b_bytes_chacha20_block:3 rt_b_bytes_hkdf_sha256_expand:3 rt_b_secret_slot_hmac_into:3 rt_b_secret_slot_hkdf_iv12:3 rt_b_secret_slot_slice:3 rt_b_secret_slot_aes128_ecb_u64:3 rt_b_secret_slot_aes128_hp_mask5:3 rt_b_u8_vec_set_u16:3 rt_fbip_u8_vec_set_u16:3 rt_b_u8_vec_set_u32:3 rt_fbip_u8_vec_set_u32:3 rt_b_u8_vec_set_u56:3 rt_fbip_u8_vec_set_u56:3 rt_ext_bytes_slice:3 rt_ext_bytes_to_str:3 rt_ext_bytes_eq_str_at:3 rt_mut_bytes_set_u8:3 rt_mut_bytes_set_u16:3 rt_mut_bytes_set_u32:3 rt_mut_bytes_set_i64:3 rt_ffi_zc_aes128_ecb_ctx_init:3 rt_ffi_zc_aes256_ecb_ctx_init:3 rt_ffi_zc_aes128_gcm_ctx_init:3 rt_ffi_zc_aes256_gcm_ctx_init:3 rt_b_bytes_xxh32:4 rt_b_bytes_xxh64:4 rt_b_bytes_xxh64_low:4 rt_b_bytes_aes128_gcm_seal:4 rt_b_bytes_aes128_gcm_open:4 rt_b_bytes_aes256_gcm_seal:4 rt_b_bytes_aes256_gcm_open:4 rt_b_bytes_aes128_gcm_seal_iv:4 rt_b_bytes_aes128_gcm_open_iv:4 rt_b_bytes_aes256_gcm_seal_iv:4 rt_b_bytes_aes256_gcm_open_iv:4 rt_b_bytes_chacha20_poly1305_seal:4 rt_b_bytes_chacha20_poly1305_open:4 rt_b_bytes_chacha20_xor:4 rt_b_bytes_aes256_gcm_siv_seal:4 rt_b_bytes_aes256_gcm_siv_open:4 rt_b_bytes_hkdf_sha256_expand_label:4 rt_b_secret_slot_aes128_ecb_into:4 rt_fbip_secret_slot_aes128_ecb_into:4 rt_b_secret_slot_aes256_ecb_into:4 rt_fbip_secret_slot_aes256_ecb_into:4 rt_ext_bytes_crc32c:4 rt_ext_bytes_cmp_str_range:4 rt_ext_bytes_f32_dot_at:4 rt_ext_bytes_f32_l2_at:4 rt_ext_bytes_f32_dot_at_u:4 rt_ext_bytes_f32_l2_at_u:4 rt_b_secret_slot_hkdf_expand:4 rt_b_secret_slot_tls13_open:4 rt_b_bytes_keccak_sponge:4 rt_b_i64_vec_ntt:4 rt_fbip_i64_vec_ntt:4 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_b_bytes_keccak_xof4x:4 rt_b_bytes_sha256_slice:4 rt_ntt_avx2:4 rt_b_i64_vec_pqmul:4 rt_fbip_i64_vec_pqmul:4 rt_b_i64_vec_ecc:4 rt_fbip_i64_vec_ecc:4 rt_b_crc32_ieee_str:4 rt_b_crc32_ieee_u8_vec:4 rt_crc32_ieee_hw:4 rt_b_adler32_update:4 rt_adler32_hw:4 rt_b_u8_vec_fill:4 rt_fbip_u8_vec_fill:4 rt_mut_bytes_fill:4 rt_r5_vp8l_xform_hw:4 rt_r5_idct8x8_hw:4 rt_r5_vp8_lpf_hw:4 rt_b_i32_vec_cms3_sum:4 rt_ffi_zc_sha256:4 rt_b_bytes_blake2b_param:5 rt_b_bytes_sha256_from_midstate:5 rt_b_bytes_aes128_ccm_star_seal:5 rt_b_bytes_aes128_ccm_star_open:5 rt_b_secret_slot_aead_seal:5 rt_b_secret_slot_aead_open:5 rt_b_secret_slot_tls13_seal:5 rt_b_u8_vec_copy:5 rt_fbip_u8_vec_copy:5 rt_b_u8_vec_eq_range:5 rt_keccak1x_absorb_avx512:5 rt_r4_swizzle4_hw:5 rt_r4_macc_u8_hw:5 rt_r4_nv12_hw:5 rt_r5_png_unfilter_hw:5 rt_r5_media_ext_hw:5 rt_r5_resize_hw:5 rt_r5_inflate_hw:5 rt_r5_color_hw:5 rt_r5_jdec_hw:5 rt_r5_jenc_hw:5 rt_b_i32_vec_jpeg_idct8x8:5 rt_fbip_i32_vec_jpeg_idct8x8:5 rt_b_i32_vec_simd_batch:5 rt_fbip_i32_vec_simd_batch:5 rt_b_i32_vec_cms3_add:5 rt_fbip_i32_vec_cms3_add:5 rt_mut_bytes_copy_from:5 rt_ffi_zc_aes128_ecb_ctx_encrypt_block:5 rt_ffi_zc_aes128_ecb_ctx_hp_mask:5 rt_ffi_zc_aes256_ecb_ctx_encrypt_block:5 rt_ffi_zc_aes256_ecb_ctx_hp_mask:5 rt_b_u8_vec_lut256:6 rt_fbip_u8_vec_lut256:6 rt_b_u8_vec_swizzle4:6 rt_fbip_u8_vec_swizzle4:6 rt_r4_byte_op_hw:6 rt_r4_deinterleave_hw:6 rt_r4_interleave_hw:6 rt_r4_resample_h_hw:6 rt_r4_resample_v16_hw:6 rt_r5_fdct8x8_hw:6 rt_simd_batch_hw:6 rt_b_i32_vec_vp8l_xform:6 rt_fbip_i32_vec_vp8l_xform:6 rt_b_u8_vec_vp8_lpf:6 rt_fbip_u8_vec_vp8_lpf:6 rt_mut_bytes_swizzle4:6 rt_ffi_zc_hmac_sha256:6 rt_ffi_zc_hmac_sha256_trunc:6 rt_ffi_zc_aes128_ecb_block:6 rt_ffi_zc_aes256_ecb_block:6 rt_ffi_zc_chacha20_hp_mask:6 rt_ffi_zc_hkdf_sha256_extract:6 rt_ffi_zc_hkdf_sha256_expand:6 rt_b_u8_vec_deinterleave:7 rt_fbip_u8_vec_deinterleave:7 rt_b_u8_vec_interleave:7 rt_fbip_u8_vec_interleave:7 rt_b_secret_slot_quic_1rtt_open_into:7 rt_fbip_secret_slot_quic_1rtt_open_into:7 rt_b_i32_vec_argon2_fill_block:7 rt_fbip_i32_vec_argon2_fill_block:7 rt_b_i64_vec_jpeg_fdct8x8:7 rt_fbip_i64_vec_jpeg_fdct8x8:7 rt_ffi_zc_chacha20_block:7 rt_b_u8_vec_byte_op:8 rt_fbip_u8_vec_byte_op:8 rt_b_u8_vec_macc_u8:8 rt_fbip_u8_vec_macc_u8:8 rt_b_u8_vec_resample_h:8 rt_fbip_u8_vec_resample_h:8 rt_b_u8_vec_resample_v16:8 rt_fbip_u8_vec_resample_v16:8 rt_b_secret_slot_quic_1rtt_seal_into:8 rt_fbip_secret_slot_quic_1rtt_seal_into:8 rt_ffi_zc_hkdf_sha256_expand_label:8 ")
+    (xa-kv-code rtn " rt_b_i64_bit_raw:1 rt_b_bytes_ascii_upcase:1 rt_b_bytes_ascii_downcase:1 rt_b_list_to_vec:1 rt_w1d_strbuf_writable:1 rt_w1d_vec_writable:1 rt_w1d_in_nursery:1 rt_w1d_u8_vec_make_uninit:1 rt_aead_hw_probe:1 rt_aead_aes128_ecb_hw:1 rt_aead_aes256_ecb_hw:1 rt_aead_aes_ecb_hw:1 rt_aead_aes128_cbcmac_hw:1 rt_aead_aes128_ctr_hw:1 rt_aead_aes256_cbc_hw:1 rt_aead_chacha20_block_hw:1 rt_aead_chacha20_xor_hw:1 rt_aead_aes128_gcm_hw:1 rt_aead_aes256_gcm_hw:1 rt_aead_aes128_gcm_fast_hw:1 rt_aead_aes256_gcm_fast_hw:1 rt_aead_chacha20_avx2:1 rt_aead_chacha20_avx512:1 rt_aead_aes256_gcm_siv_hw:1 rt_b_bytes_keccak_f1600:1 rt_b_bytes_sha512:1 rt_b_bytes_sha384:1 rt_b_bytes_sha1:1 rt_b_bytes_hmac_sha256_init:1 rt_b_bytes_hmac_sha384_init:1 rt_b_bytes_sha256_midstate:1 rt_sha512_hw_probe:1 rt_b_bytes_keccak_f1600_4x:1 rt_pqc_hw_probe:1 rt_media_hw_probe:1 rt_ext_bytes_from_str:1 rt_ext_bytes_len:1 rt_ffi_ext_bytes_wrap:1 rt_mut_bytes_p:1 rt_mut_bytes_len:1 rt_b_secret_slot_from_bytes:1 rt_b_secret_slot_random:1 rt_b_secret_slot_len:1 rt_b_secret_slot_live_p:1 rt_b_secret_slot_wipe:1 rt_ffi_zc_aes128_ecb_ctx_wipe:1 rt_ffi_zc_aes256_ecb_ctx_wipe:1 rt_ffi_zc_aes128_gcm_ctx_wipe:1 rt_ffi_zc_aes256_gcm_ctx_wipe:1 rt_w1d_val_to_low_u64:1 rt_w1d_u64_to_val:1 rt_w1d_i64_to_val:1 rt_b_f64_vec_make:2 rt_b_vec_make:2 rt_b_bytes_aes128_ecb_block:2 rt_b_bytes_aes256_ecb_block:2 rt_b_bytes_aes128_ecb_decrypt_block:2 rt_b_bytes_aes256_ecb_decrypt_block:2 rt_b_bytes_hmac_sha1:2 rt_b_bytes_hmac_sha256_mac:2 rt_b_bytes_hmac_sha384_mac:2 rt_b_bytes_sha256_compress:2 rt_b_secret_slot_aes128_ecb:2 rt_b_secret_slot_aes256_ecb:2 rt_b_secret_slot_ct_eq:2 rt_b_secret_slot_concat:2 rt_b_secret_slot_from_ffi:2 rt_ext_bytes_u8_at:2 rt_ext_bytes_u16_at:2 rt_ext_bytes_u32_at:2 rt_ext_bytes_i64_at:2 rt_ext_bytes_u64_at:2 rt_ext_bytes_eq:2 rt_mut_bytes_u8_at:2 rt_mut_bytes_u16_at:2 rt_mut_bytes_u32_at:2 rt_mut_bytes_i64_at:2 rt_keccak4x_hw:2 rt_keccak1x_hw:2 rt_keccak1x_avx512:2 rt_b_bytes_keccak_absorb:3 rt_w1f_u8_copy_fast:3 rt_w1d_u8_move:3 rt_b_bytes_blake2b:3 rt_b_bytes_modexp_ct:3 rt_b_adler32_combine:3 rt_b_bytes_aes128_cbc_mac:3 rt_b_bytes_aes128_ctr32be:3 rt_b_bytes_aes256_cbc_encrypt:3 rt_b_bytes_aes256_cbc_decrypt:3 rt_b_bytes_chacha20_block:3 rt_b_bytes_hkdf_sha256_expand:3 rt_b_secret_slot_hmac_into:3 rt_b_secret_slot_hkdf_iv12:3 rt_b_secret_slot_slice:3 rt_b_secret_slot_aes128_ecb_u64:3 rt_b_secret_slot_aes128_hp_mask5:3 rt_b_u8_vec_set_u16:3 rt_fbip_u8_vec_set_u16:3 rt_b_u8_vec_set_u32:3 rt_fbip_u8_vec_set_u32:3 rt_b_u8_vec_set_u56:3 rt_fbip_u8_vec_set_u56:3 rt_ext_bytes_slice:3 rt_ext_bytes_to_str:3 rt_ext_bytes_eq_str_at:3 rt_mut_bytes_set_u8:3 rt_mut_bytes_set_u16:3 rt_mut_bytes_set_u32:3 rt_mut_bytes_set_i64:3 rt_ffi_zc_aes128_ecb_ctx_init:3 rt_ffi_zc_aes256_ecb_ctx_init:3 rt_ffi_zc_aes128_gcm_ctx_init:3 rt_ffi_zc_aes256_gcm_ctx_init:3 rt_b_bytes_xxh32:4 rt_b_bytes_xxh64:4 rt_b_bytes_xxh64_low:4 rt_b_bytes_aes128_gcm_seal:4 rt_b_bytes_aes128_gcm_open:4 rt_b_bytes_aes256_gcm_seal:4 rt_b_bytes_aes256_gcm_open:4 rt_b_bytes_aes128_gcm_seal_iv:4 rt_b_bytes_aes128_gcm_open_iv:4 rt_b_bytes_aes256_gcm_seal_iv:4 rt_b_bytes_aes256_gcm_open_iv:4 rt_b_bytes_chacha20_poly1305_seal:4 rt_b_bytes_chacha20_poly1305_open:4 rt_b_bytes_chacha20_xor:4 rt_b_bytes_aes256_gcm_siv_seal:4 rt_b_bytes_aes256_gcm_siv_open:4 rt_b_bytes_hkdf_sha256_expand_label:4 rt_b_secret_slot_aes128_ecb_into:4 rt_fbip_secret_slot_aes128_ecb_into:4 rt_b_secret_slot_aes256_ecb_into:4 rt_fbip_secret_slot_aes256_ecb_into:4 rt_ext_bytes_crc32c:4 rt_ext_bytes_cmp_str_range:4 rt_ext_bytes_f32_dot_at:4 rt_ext_bytes_f32_l2_at:4 rt_ext_bytes_f32_dot_at_u:4 rt_ext_bytes_f32_l2_at_u:4 rt_b_secret_slot_hkdf_expand:4 rt_b_secret_slot_tls13_open:4 rt_b_bytes_keccak_sponge:4 rt_b_i64_vec_ntt:4 rt_fbip_i64_vec_ntt:4 rt_sha512_blocks_hw:4 rt_sha512_blocks_avx512:4 rt_argon2_fill_block_avx512:4 rt_argon2_fill_block_avx2:4 rt_b_bytes_keccak_xof4x:4 rt_b_bytes_sha256_slice:4 rt_ntt_avx2:4 rt_b_i64_vec_pqmul:4 rt_fbip_i64_vec_pqmul:4 rt_b_i64_vec_ecc:4 rt_fbip_i64_vec_ecc:4 rt_b_crc32_ieee_str:4 rt_b_crc32_ieee_u8_vec:4 rt_crc32_ieee_hw:4 rt_b_adler32_update:4 rt_adler32_hw:4 rt_b_u8_vec_fill:4 rt_fbip_u8_vec_fill:4 rt_mut_bytes_fill:4 rt_r5_vp8l_xform_hw:4 rt_r5_idct8x8_hw:4 rt_r5_vp8_lpf_hw:4 rt_b_i32_vec_cms3_sum:4 rt_ffi_zc_sha256:4 rt_b_bytes_blake2b_param:5 rt_b_bytes_sha256_from_midstate:5 rt_b_bytes_aes128_ccm_star_seal:5 rt_b_bytes_aes128_ccm_star_open:5 rt_b_secret_slot_aead_seal:5 rt_b_secret_slot_aead_open:5 rt_b_secret_slot_tls13_seal:5 rt_b_u8_vec_copy:5 rt_fbip_u8_vec_copy:5 rt_b_u8_vec_eq_range:5 rt_keccak1x_absorb_avx512:5 rt_r4_swizzle4_hw:5 rt_r4_macc_u8_hw:5 rt_r4_nv12_hw:5 rt_r5_png_unfilter_hw:5 rt_r5_media_ext_hw:5 rt_r5_resize_hw:5 rt_r5_inflate_hw:5 rt_r5_color_hw:5 rt_r5_jdec_hw:5 rt_r5_jenc_hw:5 rt_b_i32_vec_jpeg_idct8x8:5 rt_fbip_i32_vec_jpeg_idct8x8:5 rt_b_i32_vec_simd_batch:5 rt_fbip_i32_vec_simd_batch:5 rt_b_i32_vec_cms3_add:5 rt_fbip_i32_vec_cms3_add:5 rt_mut_bytes_copy_from:5 rt_ffi_zc_aes128_ecb_ctx_encrypt_block:5 rt_ffi_zc_aes128_ecb_ctx_hp_mask:5 rt_ffi_zc_aes256_ecb_ctx_encrypt_block:5 rt_ffi_zc_aes256_ecb_ctx_hp_mask:5 rt_b_u8_vec_lut256:6 rt_fbip_u8_vec_lut256:6 rt_b_u8_vec_swizzle4:6 rt_fbip_u8_vec_swizzle4:6 rt_r4_byte_op_hw:6 rt_r4_deinterleave_hw:6 rt_r4_interleave_hw:6 rt_r4_resample_h_hw:6 rt_r4_resample_v16_hw:6 rt_r5_fdct8x8_hw:6 rt_simd_batch_hw:6 rt_b_i32_vec_vp8l_xform:6 rt_fbip_i32_vec_vp8l_xform:6 rt_b_u8_vec_vp8_lpf:6 rt_fbip_u8_vec_vp8_lpf:6 rt_mut_bytes_swizzle4:6 rt_ffi_zc_hmac_sha256:6 rt_ffi_zc_hmac_sha256_trunc:6 rt_ffi_zc_aes128_ecb_block:6 rt_ffi_zc_aes256_ecb_block:6 rt_ffi_zc_chacha20_hp_mask:6 rt_ffi_zc_hkdf_sha256_extract:6 rt_ffi_zc_hkdf_sha256_expand:6 rt_b_u8_vec_deinterleave:7 rt_fbip_u8_vec_deinterleave:7 rt_b_u8_vec_interleave:7 rt_fbip_u8_vec_interleave:7 rt_b_secret_slot_quic_1rtt_open_into:7 rt_fbip_secret_slot_quic_1rtt_open_into:7 rt_b_i32_vec_argon2_fill_block:7 rt_fbip_i32_vec_argon2_fill_block:7 rt_b_i64_vec_jpeg_fdct8x8:7 rt_fbip_i64_vec_jpeg_fdct8x8:7 rt_ffi_zc_chacha20_block:7 rt_b_u8_vec_byte_op:8 rt_fbip_u8_vec_byte_op:8 rt_b_u8_vec_macc_u8:8 rt_fbip_u8_vec_macc_u8:8 rt_b_u8_vec_resample_h:8 rt_fbip_u8_vec_resample_h:8 rt_b_u8_vec_resample_v16:8 rt_fbip_u8_vec_resample_v16:8 rt_b_secret_slot_quic_1rtt_seal_into:8 rt_fbip_secret_slot_quic_1rtt_seal_into:8 rt_ffi_zc_hkdf_sha256_expand_label:8 ")
     0))
 
 ;; Single-pass fixed arity (1..12) of any wave-2/3 word/crypto/media runtime label, or -1 if absent.
@@ -474483,19 +474507,20 @@ HJ U2 ^ !HJ0 xA8w
          (s10 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (car ret)) src) (cdr ret))))
     (xa-air-h2l-open-blk (car join) (list (list dst "val" nil)) nil s10)))
 
-;; Validate offset and count bounds against vector `v`'s byte length (`l.ule` catches negatives); returns `(off-op . st)`.
-(def- xa-air-h2l-u8copy-bound (v off-op known-off const-off cnt-op fail src st)
+;; Validate offset and count bounds against vector `v`'s byte length (`l.ule` catches negatives); type errors go to `fail`,
+;; OOB goes to `trb`. Returns `(off-op . st)`.
+(def- xa-air-h2l-u8copy-bound (v off-op known-off const-off cnt-op fail trb src st)
   (let ((lenr (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") v (xa-air-iop 3)) st)))
     (if (equal const-off 0)
-      (cons nil (xa-air-h2l-guard "l.ule" (list cnt-op (list 'var (car lenr))) fail src (cdr lenr)))
+      (cons nil (xa-air-h2l-guard "l.ule" (list cnt-op (list 'var (car lenr))) trb src (cdr lenr)))
       (let* ((op-st (if (not (null const-off)) (cons (xa-air-iop const-off) (cdr lenr))
                       (let* ((s0 (if known-off (cdr lenr) (xa-air-h2l-emit-fix-guard off-op fail src (cdr lenr))))
                              (ow (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list off-op) s0))
                              (uo (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car ow)) (xa-air-iop 3)) (cdr ow))))
                         (cons (list 'var (car uo)) (cdr uo)))))
-             (s1 (xa-air-h2l-guard "l.ule" (list (car op-st) (list 'var (car lenr))) fail src (cdr op-st)))
+             (s1 (xa-air-h2l-guard "l.ule" (list (car op-st) (list 'var (car lenr))) trb src (cdr op-st)))
              (rem (xa-air-h2l-emit-fresh "i64" "l.sub" (list (list 'var (car lenr)) (car op-st)) s1)))
-        (cons (car op-st) (xa-air-h2l-guard "l.ule" (list cnt-op (list 'var (car rem))) fail src (cdr rem)))))))
+        (cons (car op-st) (xa-air-h2l-guard "l.ule" (list cnt-op (list 'var (car rem))) trb src (cdr rem)))))))
 
 ;; Untag fixnum `off-op` and compute sign-bit bounds mask `uo | (hiv - uo)` (non-negative iff `0 <= uo && uo + ccnt <= len`).
 (def- xa-air-h2l-u8copy-mask (hiv off-op known-off fail src st)
@@ -474552,19 +474577,6 @@ HJ U2 ^ !HJ0 xA8w
   (let* ((ty (cond ((fx= ccnt 4) "i32") ((fx= ccnt 8) "i64") (t (list 'vec "i8" 16)))) (step (cond ((fx= ccnt 4) 4) ((fx= ccnt 8) 8) (t 16))) (ld (xa-air-h2l-u8copy-ld sv so-op cso ty step 0 ccnt nil st)) (s1 (xa-air-h2l-u8copy-st dv do-op cdo ty (car ld) (cdr ld))))
     (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (xa-air-v-op-arg1 dv)) src) s1)))
 
-;; Emit the non-overlapping fast copy tail of `u8-vec-copy` (`dst != src` or disjoint spans, `cnt > 0`), jumping to `join` with `dv`.
-(def- xa-air-h2l-u8copy-fast (dv sv do-op so-op cnt-op fail jblk src st)
-  (let* ((db (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list dv) st))
-         (sb (if (equal dv sv) db (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list sv) (cdr db))))
-         (s0 (xa-air-h2l-u8copy-disj-guard (equal dv sv) (car db) (car sb) do-op so-op cnt-op fail src (cdr sb)))
-         (dp0 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car db)) (xa-air-iop 11)) s0))
-         (dp (if (null do-op) dp0 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car dp0)) do-op) (cdr dp0))))
-         (sp0 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car sb)) (xa-air-iop 11)) (cdr dp)))
-         (sp (if (null so-op) sp0 (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car sp0)) so-op) (cdr sp0))))
-         (s1 (xa-air-h2l-emit-inst (xa-air-mk-inst nil "call.rt"
-               (list (list 'imm-sym "rt_w1f_u8_copy_fast") (list 'var (car dp)) (list 'var (car sp)) cnt-op) nil src nil) (cdr sp))))
-    (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (xa-air-v-op-arg1 dv)) src) s1)))
-
 ;; Branch straight to `jblk` with `dv` when runtime `cnt-op == 0`, opening the non-zero continuation block.
 (def- xa-air-h2l-u8copy-nz (dv cnt-op jblk src st)
   (let* ((nz (xa-air-h2l-fresh-blk st))
@@ -474572,8 +474584,8 @@ HJ U2 ^ !HJ0 xA8w
     (xa-air-h2l-open-blk (car nz) nil nil
       (xa-air-h2l-close-blk (xa-air-h2l-br-term (car zr) jblk (list (xa-air-v-op-arg1 dv)) (car nz) nil src) (cdr zr)))))
 
-;; Lower certified-affine `rt_fbip_u8_vec_copy` inline with PWF writable-flag threading, exact OOB/overlap fallback,
-;; and zero-check `rt_w1f_u8_copy_fast` leaf copy on proven disjoint in-bounds spans.
+;; Lower certified-affine `rt_fbip_u8_vec_copy` inline with PWF writable-flag threading, local OOB trap,
+;; cold in-place `rt_w1d_u8_move` overlap fallback, and zero-check `rt_w1f_u8_copy_fast` leaf copy.
 (def- xa-air-h2l-word-emit-u8copy (args kd ks kdoff ksoff kcnt cdoff csoff ccnt dst st)
   (let* ((dv (nth 1 args)) (doff (nth 2 args)) (sv (nth 3 args)) (soff (nth 4 args)) (cnt (nth 5 args))
          (src (xa-air-h2l-st-src st)) (slow (xa-air-h2l-fresh-blk st)) (fail (car slow))
@@ -474584,34 +474596,36 @@ HJ U2 ^ !HJ0 xA8w
          (s2 (xa-air-h2l-word-owner-guard dv fail src s1))
          (s3 (if ks s2 (xa-air-h2l-emit-subtag-guard sv 248 fail src s2)))
          (inline-c (and (not (null ccnt)) (or (fx= ccnt 4) (fx= ccnt 8) (fx= ccnt 16) (fx= ccnt 32))))
-         (trb (if inline-c (xa-air-h2l-ensure-type-trap-blk "bounds" src s3) (cons nil s3)))
+         (trb (xa-air-h2l-ensure-type-trap-blk "bounds" src s3))
+         (tb (car trb))
          (s6 (if inline-c
-               (let* ((bs (xa-air-h2l-u8copy-bounds-c dv sv doff soff kdoff ksoff cdoff csoff ccnt (car trb) src (cdr trb)))
+               (let* ((bs (xa-air-h2l-u8copy-bounds-c dv sv doff soff kdoff ksoff cdoff csoff ccnt tb src (cdr trb)))
                       (s5 (xa-air-h2l-u8copy-inline dv sv (car bs) cdoff (cadr bs) csoff ccnt jblk src (cddr bs))))
-                 (xa-air-h2l-finish-local-trap-blk "bounds" (car trb) src s5))
-               (let* ((cr (if (not (null ccnt)) (cons (xa-air-iop ccnt) s3)
-                            (let* ((cw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list cnt) (if kcnt s3 (xa-air-h2l-emit-fix-guard cnt fail src s3))))
+                 (xa-air-h2l-finish-local-trap-blk "bounds" tb src s5))
+               (let* ((cr (if (not (null ccnt)) (cons (xa-air-iop ccnt) (cdr trb))
+                            (let* ((cw (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list cnt) (if kcnt (cdr trb) (xa-air-h2l-emit-fix-guard cnt fail src (cdr trb)))))
                                    (uc (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car cw)) (xa-air-iop 3)) (cdr cw))))
                               (cons (list 'var (car uc)) (cdr uc)))))
-                      (cnt-op (car cr)) (z0-p (and (equal cdoff 0) (equal csoff 0))))
-                 (cond
-                   ((and z0-p (equal ccnt 0)) (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (xa-air-v-op-arg1 dv)) src) (cdr cr)))
-                   (z0-p
-                    (let* ((s4 (if (not (null ccnt)) (cdr cr) (xa-air-h2l-u8copy-nz dv cnt-op jblk src (cdr cr))))
-                           (cm1 (if (not (null ccnt)) (cons (list 'imm-i (fx- ccnt 1)) s4)
-                                  (let ((r (xa-air-h2l-emit-fresh "i64" "l.sub" (list cnt-op (xa-air-iop 1)) s4))) (cons (list 'var (car r)) (cdr r)))))
-                           (dl (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") dv (xa-air-iop 3)) (cdr cm1)))
-                           (sl (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") sv (xa-air-iop 3))
-                                 (xa-air-h2l-guard "l.ult" (list (car cm1) (list 'var (car dl))) fail src (cdr dl)))))
-                      (xa-air-h2l-u8copy-fast dv sv nil nil cnt-op fail jblk src
-                        (xa-air-h2l-guard "l.ult" (list (car cm1) (list 'var (car sl))) fail src (cdr sl)))))
-                   (t (let* ((db (xa-air-h2l-u8copy-bound dv doff kdoff cdoff cnt-op fail src (cdr cr)))
-                             (sb (xa-air-h2l-u8copy-bound sv soff ksoff csoff cnt-op fail src (cdr db))))
-                        (cond
-                          ((equal ccnt 0) (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (xa-air-v-op-arg1 dv)) src) (cdr sb)))
-                          ((not (null ccnt)) (xa-air-h2l-u8copy-fast dv sv (car db) (car sb) cnt-op fail jblk src (cdr sb)))
-                          (t (xa-air-h2l-u8copy-fast dv sv (car db) (car sb) cnt-op fail jblk src
-                               (xa-air-h2l-u8copy-nz dv cnt-op jblk src (cdr sb)))))))))))
+                      (cnt-op (car cr)) (z0-p (and (equal cdoff 0) (equal csoff 0)))
+                      (s5 (cond
+                            ((and z0-p (equal ccnt 0)) (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (xa-air-v-op-arg1 dv)) src) (cdr cr)))
+                            (z0-p
+                             (let* ((s4 (if (not (null ccnt)) (cdr cr) (xa-air-h2l-u8copy-nz dv cnt-op jblk src (cdr cr))))
+                                    (cm1 (if (not (null ccnt)) (cons (xa-air-iop (fx- ccnt 1)) s4)
+                                           (let ((r (xa-air-h2l-emit-fresh "i64" "l.sub" (list cnt-op (xa-air-iop 1)) s4))) (cons (list 'var (car r)) (cdr r)))))
+                                    (dl (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") dv (xa-air-iop 3)) (cdr cm1)))
+                                    (sl (xa-air-h2l-emit-fresh "i64" "l.load" (list (list 'imm-type "i64") sv (xa-air-iop 3))
+                                          (xa-air-h2l-guard "l.ult" (list (car cm1) (list 'var (car dl))) tb src (cdr dl)))))
+                               (xa-air-h2l-u8copy-fast dv sv nil nil cnt-op jblk src
+                                 (xa-air-h2l-guard "l.ult" (list (car cm1) (list 'var (car sl))) tb src (cdr sl)))))
+                            (t (let* ((db (xa-air-h2l-u8copy-bound dv doff kdoff cdoff cnt-op fail tb src (cdr cr)))
+                                      (sb (xa-air-h2l-u8copy-bound sv soff ksoff csoff cnt-op fail tb src (cdr db))))
+                                 (cond
+                                   ((equal ccnt 0) (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (xa-air-v-op-arg1 dv)) src) (cdr sb)))
+                                   ((not (null ccnt)) (xa-air-h2l-u8copy-fast dv sv (car db) (car sb) cnt-op jblk src (cdr sb)))
+                                   (t (xa-air-h2l-u8copy-fast dv sv (car db) (car sb) cnt-op jblk src
+                                        (xa-air-h2l-u8copy-nz dv cnt-op jblk src (cdr sb))))))))))
+                 (xa-air-h2l-finish-local-trap-blk "bounds" tb src s5))))
          (ret (xa-air-h2l-emit-fresh "val" "call.rt" args (xa-air-h2l-open-blk fail nil (list "cold") s6))))
     (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil
       (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car ret)) src) (cdr ret)))))

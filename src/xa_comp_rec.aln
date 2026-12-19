@@ -2798,9 +2798,9 @@
                        (or (has fit-m b) (has span-m (cat "f57|" b))))))
                (t nil))))))))
 
-;; Match `_bpl = (l.select (l.uge len W) (l.sub len W) 0)` (`len` in `len-m`, `0 <= W <= 4096`), returning `(len . W)` or nil.
+;; Match `_bpl = (l.select (l.uge len W) (l.sub len W) 0)` (`len` in `len-m`, `0 <= W <= 4096`), returning `(len-key . W)` or nil.
 (def xa-air-dsb-bpl-len (bpl def-m len-m)
-  (if (has len-m bpl) (cons bpl 0)
+  (if (has len-m bpl) (cons (get len-m bpl) 0)
     (let ((db (get def-m bpl)))
       (if (not (and (pairp db) (equal (car db) "l.select") (fx= (xa-list-len (cdr db)) 3)
                     (eq (xa-air-v-op-tag (nth 1 db)) 'var) (eq (xa-air-v-op-tag (nth 2 db)) 'var)
@@ -2809,7 +2809,7 @@
         (let* ((hl (xa-air-dsb-hi-len (xa-air-v-op-arg1 (nth 2 db)) def-m len-m))
                (dc (get def-m (xa-air-v-op-arg1 (nth 1 db)))))
           (if (and (pairp hl) (pairp dc) (equal (car dc) "l.uge") (fx= (xa-list-len (cdr dc)) 2)
-                   (eq (xa-air-v-op-tag (nth 1 dc)) 'var) (equal (xa-air-v-op-arg1 (nth 1 dc)) (car hl))
+                   (eq (xa-air-v-op-tag (nth 1 dc)) 'var) (equal (get len-m (xa-air-v-op-arg1 (nth 1 dc))) (car hl))
                    (equal (nth 2 dc) (list 'imm-i (cdr hl))))
             hl nil))))))
 
