@@ -751,7 +751,7 @@
   cas i64(i64->ptr sp)0 r 0)($x14 ok r))))($x23 i 1))(tailcall\"rt_w2s_jit_mmap\")))(portable(tailcall
   \"rt_w2s_jit_mmap\"))))")
     (parse-s "rt_w2s_jit_release" ((base i64)) nil (attrs noguard)
-      "(routine\"rt_w2s_jit_release\"((base i64))-> nil(attrs noguard)(impl(static($x9(ext($x6 base 33554344
+      "(routine\"rt_w2s_jit_release\"((base i64))-> nil(attrs noguard)(impl(wasm32(progn))(portable($x9(ep(+(tc-load base)77384))($x45 ep 0(+($x6 ep 0)1)))))(impl(static($x9(ext($x6 base 33554344
   ))($x11(or(u> ext 1048576)(and(!= ext 0)(<(sys mprotect base ext 3)0)))(sys-void munmap base 33554432)(ret
   ))($x12 ext(memset(i64->ptr base)0 ext))(memset(i64->ptr(+ base 33554344))0 88)($x9(cells(call
   \"rt_w2s_jit_cache_cells\")i 0)(while(< i 2)(let-mv((old i64)(ok b1))(cas i64(i64->ptr(+ cells(+ 24(shl i
