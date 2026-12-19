@@ -6,7 +6,7 @@
   (export
     adgp-encode adsm-encode adrg-encode adrg-decode regckptpayload-rows
     sync-has-key-p sync-diff-write-ops sync-extract-changed-rows
-    reconstruct-sync-replica
+    sync-drain-open
     adsm-decode syncmergeframe-pt-ms syncmergeframe-rows make-regckptpayload sync-restore-from-adrg)
 
   (import result :as res)
@@ -44,17 +44,9 @@
   (struct GroupFramePayload (group-id i64))
 
   ;; Decoded ADSM v1 sync-merge log frame payload: wall-clock timestamp, ADMW row-diff bytes, and (tid . SyncRow) pairs.
-  (struct SyncMergeFrame
-    (pt-ms i64)
-    (admw-bytes str)
-    (rows (list (pair i64 sy/SyncRow))))
-
+  (struct SyncMergeFrame (pt-ms i64) (admw-bytes str) (rows (list (pair i64 sy/SyncRow))))
   ;; Decoded ADRG v1 register checkpoint payload: bind-kind (0=unbound, 1=pending, 2=confirmed), group-id, HLC, rows.
-  (struct RegCkptPayload
-    (bind-kind i64)
-    (group-id i64)
-    (hlc i64)
-    (rows (list (pair i64 sy/SyncRow))))
+  (struct RegCkptPayload (bind-kind i64) (group-id i64) (hlc i64) (rows (list (pair i64 sy/SyncRow))))
 
   ;; Read u60 from an 8-byte LE lane at off; returns -1 if top 4 bits are non-zero.
   (def- u60-at ((s str) (off i64)) -> i64
@@ -98,8 +90,7 @@
   ;; Extract all (tid . SyncRow) pairs from decoded SyncReqItems (100% tail-recursive).
   (def- items-to-pairs ((its (list sy/SyncReqItem)) (acc (list (pair i64 sy/SyncRow))))
       -> (res/Result (list (pair i64 sy/SyncRow)) SyncPersistErr)
-    (if (null its)
-      (res/Ok (reverse acc))
+    (if (null its) (res/Ok (reverse acc))
       (match (car its)
         ((sy/ReqPush tid rs) (items-to-pairs (cdr its) (push-rows-loop tid rs acc)))
         (_ (res/Err (SpBadPayload))))))
@@ -107,27 +98,19 @@
   ;; Encode one bounded batch of (tid . SyncRow) pairs as an ADMC request payload (empty string if no rows).
   (def- encode-rows-admc ((rows (list (pair i64 sy/SyncRow))) (schema-fp str)) -> (res/Result str SyncPersistErr)
     (let ((items (pairs-to-push-items rows 0 nil nil)))
-      (if (null items)
-        (res/Ok "")
-        (let ((hdr (sy/make-syncmsghdr (sy/SYNC-PROTO-VERSION) 1 schema-fp 1 1)))
-          (match (syc/admc-encode-req (sy/make-syncreq hdr items))
-            ((res/Err _) (res/Err (SpBadPayload)))
-            ((res/Ok b) (res/Ok b)))))))
+      (if (null items) (res/Ok "")
+        (match (syc/admc-encode-req (sy/make-syncreq (sy/make-syncmsghdr (sy/SYNC-PROTO-VERSION) 1 schema-fp 1 1) items))
+          ((res/Err _) (res/Err (SpBadPayload)))
+          ((res/Ok b) (res/Ok b))))))
 
   ;; Partition rows into bounded ADMC request chunks (<= SP-CHUNK-MAX-ROWS and <= SP-CHUNK-MAX-BYTES each).
   (def- split-row-chunks ((rows (list (pair i64 sy/SyncRow))) (schema-fp str) (cur (list (pair i64 sy/SyncRow)))
                           (cur-n i64) (cur-b i64) (acc (list str))) -> (res/Result (list str) SyncPersistErr)
     (if (null rows)
-      (if (null cur)
-        (res/Ok (reverse acc))
-        (match (encode-rows-admc (reverse cur) schema-fp)
-          ((res/Err e) (res/Err e))
-          ((res/Ok b) (res/Ok (reverse (cons b acc))))))
-      (let* ((p (car rows))
-             (rb (sy/sync-row-est-bytes (cdr p))))
-        (if (and (not (null cur))
-                 (or (fx>= cur-n (SP-CHUNK-MAX-ROWS))
-                     (fx> (fx+ cur-b rb) (SP-CHUNK-MAX-BYTES))))
+      (if (null cur) (res/Ok (reverse acc))
+        (match (encode-rows-admc (reverse cur) schema-fp) ((res/Err e) (res/Err e)) ((res/Ok b) (res/Ok (reverse (cons b acc))))))
+      (let* ((p (car rows)) (rb (sy/sync-row-est-bytes (cdr p))))
+        (if (and (not (null cur)) (or (fx>= cur-n (SP-CHUNK-MAX-ROWS)) (fx> (fx+ cur-b rb) (SP-CHUNK-MAX-BYTES))))
           (match (encode-rows-admc (reverse cur) schema-fp)
             ((res/Err e) (res/Err e))
             ((res/Ok b) (split-row-chunks (cdr rows) schema-fp (list p) 1 rb (cons b acc))))
@@ -139,29 +122,21 @@
 
   ;; Append [len:u32 admc-bytes] for each chunk into sb.
   (def- push-chunks-u32! ((sb !strbuf) (cs (list str))) -> !strbuf
-    (if (null cs)
-      sb
-      (let ((c (car cs)))
-        (push-chunks-u32! (strbuf-push-str! (strbuf-push-u32! sb (len c)) c) (cdr cs)))))
+    (if (null cs) sb (let ((c (car cs))) (push-chunks-u32! (strbuf-push-str! (strbuf-push-u32! sb (len c)) c) (cdr cs)))))
 
   ;; Decode nchunks length-prefixed ADMC chunks from raw[off..end) into accumulated (tid . SyncRow) pairs.
   (def- decode-chunks-u32 ((raw str) (off i64) (end i64) (rem i64) (acc (list (pair i64 sy/SyncRow)))) -> (res/Result (list (pair i64 sy/SyncRow)) SyncPersistErr)
     (cond
-      ((fx<= rem 0)
-       (if (fx= off end) (res/Ok (reverse acc)) (res/Err (SpBadPayload))))
+      ((fx<= rem 0) (if (fx= off end) (res/Ok (reverse acc)) (res/Err (SpBadPayload))))
       ((fx> (fx+ off 4) end) (res/Err (SpBadPayload)))
-      (t
-       (let* ((cl (bytes-u32-at raw off))
-              (nxt (fx+ (fx+ off 4) cl)))
-         (if (or (fx<= cl 0) (fx> nxt end))
-           (res/Err (SpBadPayload))
-           (match (syc/admc-decode-req (sub raw (fx+ off 4) nxt))
-             ((res/Err _) (res/Err (SpBadPayload)))
-             ((res/Ok req)
-              (match (items-to-pairs (sy/syncreq-items req) nil)
-                ((res/Err e) (res/Err e))
-                ((res/Ok ps)
-                 (decode-chunks-u32 raw nxt end (fx- rem 1) (sl/dbm-rev-append ps acc)))))))))))
+      (t (let* ((cl (bytes-u32-at raw off)) (nxt (fx+ (fx+ off 4) cl)))
+           (if (or (fx<= cl 0) (fx> nxt end)) (res/Err (SpBadPayload))
+             (match (syc/admc-decode-req (sub raw (fx+ off 4) nxt))
+               ((res/Err _) (res/Err (SpBadPayload)))
+               ((res/Ok req)
+                (match (items-to-pairs (sy/syncreq-items req) nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok ps) (decode-chunks-u32 raw nxt end (fx- rem 1) (sl/dbm-rev-append ps acc)))))))))))
 
   ;; Shared ADMC single-or-chunked row decoder used by both adsm-decode (v1/v2) and adrg-decode (v1/v2).
   (def- dec-admc-r ((raw str) (off i64) (end i64) (cfield i64) (is-v2 bool) (max-chunks i64))
@@ -228,15 +203,10 @@
   ;; Collect every live and tombstone SyncRow across all synced tables of rep.
   (def- collect-all-sync-rows ((tids (list i64)) (tbls (map i64 sy/SyncTable)) (acc (list (pair i64 sy/SyncRow))))
       -> (list (pair i64 sy/SyncRow))
-    (if (null tids)
-      (reverse acc)
-      (let* ((tid (car tids))
-             (st (get tbls tid))
-             (a1 (all-cell-rows tid (map-keys (sy/synctable-cell-rows st))
-                                (sy/synctable-cell-rows st) acc))
-             (a2 (all-gran-rows tid (map-keys (sy/synctable-row-rows st))
-                                (sy/synctable-row-rows st) a1)))
-        (collect-all-sync-rows (cdr tids) tbls a2))))
+    (if (null tids) (reverse acc)
+      (let* ((tid (car tids)) (st (get tbls tid))
+             (cr (sy/synctable-cell-rows st)) (rr (sy/synctable-row-rows st)))
+        (collect-all-sync-rows (cdr tids) tbls (all-gran-rows tid (map-keys rr) rr (all-cell-rows tid (map-keys cr) cr acc))))))
 
   ;; Encode ADRG checkpoint payload for a SyncReplica (v1 single-ADMC or v2 multi-chunk ADMC).
   (def adrg-encode ((rep sy/SyncReplica)) -> (res/Result str SyncPersistErr)
@@ -282,12 +252,10 @@
   ;; Shared loop merging (tid . SyncRow) pairs into rep (reused by ADRG restore and ADSM replay).
   (def- merge-row-pairs ((rep sy/SyncReplica) (ps (list (pair i64 sy/SyncRow))) (pt i64))
       -> (res/Result sy/SyncReplica sy/SyncErr)
-    (if (null ps)
-      (res/Ok rep)
-      (let ((p (car ps)))
-        (match (sy/sync-replica-merge-rows rep (car p) (list (cdr p)) pt)
-          ((res/Err se) (res/Err se))
-          ((res/Ok mr) (merge-row-pairs (sy/syncmergeresult-replica mr) (cdr ps) pt))))))
+    (if (null ps) (res/Ok rep)
+      (match (sy/sync-replica-merge-rows rep (car (car ps)) (list (cdr (car ps))) pt)
+        ((res/Err se) (res/Err se))
+        ((res/Ok mr) (merge-row-pairs (sy/syncmergeresult-replica mr) (cdr ps) pt)))))
 
   ;; Restore group binding, HLC, and all live/tombstone registers from ADRG onto an empty SyncReplica rep0.
   (def sync-restore-from-adrg ((rep0 sy/SyncReplica) (rcp RegCkptPayload) (confirm-pending bool))
@@ -295,10 +263,8 @@
     (match (rg/hlc-unpack (regckptpayload-hlc rcp))
       ((res/Err _) (sp-err (SpBadPayload)))
       ((res/Ok h0)
-       (let* ((bk (regckptpayload-bind-kind rcp))
-              (gid (regckptpayload-group-id rcp))
-              (rep-b (if (fx= bk 0)
-                       (res/Ok rep0)
+       (let* ((bk (regckptpayload-bind-kind rcp)) (gid (regckptpayload-group-id rcp))
+              (rep-b (if (fx= bk 0) (res/Ok rep0)
                        (match (sy/sync-join-group rep0 gid)
                          ((res/Err _) (sp-err (SpBadPayload)))
                          ((res/Ok r1)
@@ -312,34 +278,25 @@
               ((res/Err _) (sp-err (SpBadPayload)))
               ((res/Ok r2) (res/Ok (sy/sync-set-hlc r2 h0))))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Synced Key Presence (Including Tombstones) & Snapshot Diff Helpers
-  ;; ---------------------------------------------------------------------------
-
   ;; True iff pk exists in synced table tid of rep (either visible OR retained as a deleted tombstone, section 6.1).
   (def sync-has-key-p ((rep (? sy/SyncReplica)) (tid i64) (pk i64)) -> bool
-    (if (null rep)
-      nil
+    (if (null rep) nil
       (let ((tbls (sy/syncreplica-tables rep)))
-        (if (not (has tbls tid))
-          nil
-          (let ((st (get tbls tid)))
-            (or (has (sy/synctable-cell-rows st) pk) (has (sy/synctable-row-rows st) pk)))))))
+        (if (not (has tbls tid)) nil
+          (let ((st (get tbls tid))) (or (has (sy/synctable-cell-rows st) pk) (has (sy/synctable-row-rows st) pk)))))))
 
   ;; Diff all keys in synced table tid between SyncReplica and Engine DbSnap into cd/WriteOps (100% tail-recursive).
   (def- diff-table-keys ((rep sy/SyncReplica) (tid i64) (pks (list i64)) (snap-rows (map i64 dbt/DbRow))
                          (acc (list cd/WriteOp))) -> (list cd/WriteOp)
-    (if (null pks)
-      acc
+    (if (null pks) acc
       (let* ((pk (car pks))
              (vis (match (sy/sync-replica-read-row rep tid pk) ((res/Ok r) r) ((res/Err _) nil)))
              (cur (if (has snap-rows pk) (get snap-rows pk) nil)))
-        (cond
-          ((and (null vis) (not (null cur)))
-           (diff-table-keys rep tid (cdr pks) snap-rows (cons (cd/OpDel tid pk) acc)))
-          ((and (not (null vis)) (or (null cur) (not (equal vis cur))))
-           (diff-table-keys rep tid (cdr pks) snap-rows (cons (cd/OpPut tid vis) acc)))
-          (t (diff-table-keys rep tid (cdr pks) snap-rows acc))))))
+        (diff-table-keys rep tid (cdr pks) snap-rows
+                         (cond
+                           ((and (null vis) (not (null cur))) (cons (cd/OpDel tid pk) acc))
+                           ((and (not (null vis)) (or (null cur) (not (equal vis cur)))) (cons (cd/OpPut tid vis) acc))
+                           (t acc))))))
 
   ;; Merge two already-ascending i64 key lists in O(n) (100% tail-recursive).
   (def- merge-sorted-i64 ((xs (list i64)) (ys (list i64)) (acc (list i64))) -> (list i64)
@@ -354,21 +311,16 @@
   (def- diff-tables-loop ((rep sy/SyncReplica) (tids (list i64)) (dtbls (map i64 en/TableSnap))
                           (acc (list cd/WriteOp)) (vc vv/VerifiedCache) (dirty bool))
       -> (vv/VblkResult (res/Result (list cd/WriteOp) i64))
-    (if (null tids)
-      (vv/make-vblkresult vc dirty nil (res/Ok (reverse acc)))
-      (let* ((tid (car tids))
-             (st (get (sy/syncreplica-tables rep) tid))
-             (cks (map-keys (sy/synctable-cell-rows st)))
-             (rks (map-keys (sy/synctable-row-rows st)))
+    (if (null tids) (vv/make-vblkresult vc dirty nil (res/Ok (reverse acc)))
+      (let* ((tid (car tids)) (st (get (sy/syncreplica-tables rep) tid))
+             (cks (map-keys (sy/synctable-cell-rows st))) (rks (map-keys (sy/synctable-row-rows st)))
              (pks (cond ((null cks) rks) ((null rks) cks) (t (merge-sorted-i64 cks rks nil)))))
         (if (not (has dtbls tid))
           (diff-tables-loop rep (cdr tids) dtbls (diff-table-keys rep tid pks (map) acc) vc dirty)
-          (let* ((rm (en/tablesnap-rows-checked-vcache (get dtbls tid) vc))
-                 (d1 (or dirty (vv/vblkresult-dirty rm))))
+          (let* ((rm (en/tablesnap-rows-checked-vcache (get dtbls tid) vc)) (d1 (or dirty (vv/vblkresult-dirty rm))))
             (match (vv/vblkresult-val rm)
               ((res/Err ee)
-               (vv/make-vblkresult (vv/vblkresult-vcache rm) d1 (vv/vblkresult-corrupt-id rm)
-                                   (res/Err (sc/status-from-eng ee))))
+               (vv/make-vblkresult (vv/vblkresult-vcache rm) d1 (vv/vblkresult-corrupt-id rm) (res/Err (sc/status-from-eng ee))))
               ((res/Ok srows)
                (diff-tables-loop rep (cdr tids) dtbls (diff-table-keys rep tid pks srows acc)
                                  (vv/vblkresult-vcache rm) d1))))))))
@@ -381,136 +333,94 @@
   ;; Collect changed SyncRows in one table comparing new-st against old-st (100% tail-recursive).
   (def- diff-cell-rows ((tid i64) (pks (list i64)) (old-m (map i64 rg/CellRow)) (new-m (map i64 rg/CellRow))
                         (acc (list (pair i64 sy/SyncRow)))) -> (list (pair i64 sy/SyncRow))
-    (if (null pks)
-      acc
+    (if (null pks) acc
       (let* ((pk (car pks)) (nr (get new-m pk)))
-        (if (or (not (has old-m pk)) (not (equal (get old-m pk) nr)))
-          (diff-cell-rows tid (cdr pks) old-m new-m (cons (cons tid (sy/SyncRowCell nr)) acc))
-          (diff-cell-rows tid (cdr pks) old-m new-m acc)))))
+        (diff-cell-rows tid (cdr pks) old-m new-m
+                        (if (or (not (has old-m pk)) (not (equal (get old-m pk) nr))) (cons (cons tid (sy/SyncRowCell nr)) acc) acc)))))
 
   ;; Collect changed row-granularity SyncRows in one table comparing new-st against old-st.
   (def- diff-gran-rows ((tid i64) (pks (list i64)) (old-m (map i64 rg/RowGranRow)) (new-m (map i64 rg/RowGranRow))
                         (acc (list (pair i64 sy/SyncRow)))) -> (list (pair i64 sy/SyncRow))
-    (if (null pks)
-      acc
+    (if (null pks) acc
       (let* ((pk (car pks)) (nr (get new-m pk)))
-        (if (or (not (has old-m pk)) (not (equal (get old-m pk) nr)))
-          (diff-gran-rows tid (cdr pks) old-m new-m (cons (cons tid (sy/SyncRowGran nr)) acc))
-          (diff-gran-rows tid (cdr pks) old-m new-m acc)))))
+        (diff-gran-rows tid (cdr pks) old-m new-m
+                        (if (or (not (has old-m pk)) (not (equal (get old-m pk) nr))) (cons (cons tid (sy/SyncRowGran nr)) acc) acc)))))
 
   ;; Collect all changed (tid . SyncRow) pairs between old-rep and new-rep across synced tables (short-circuits unchanged maps).
   (def- diff-rep-loop ((tids (list i64)) (old-tbls (map i64 sy/SyncTable)) (new-tbls (map i64 sy/SyncTable))
                        (acc (list (pair i64 sy/SyncRow)))) -> (list (pair i64 sy/SyncRow))
-    (if (null tids)
-      (reverse acc)
-      (let* ((tid (car tids))
-             (ost (get old-tbls tid))
-             (nst (get new-tbls tid))
+    (if (null tids) (reverse acc)
+      (let* ((tid (car tids)) (ost (get old-tbls tid)) (nst (get new-tbls tid))
              (oc (sy/synctable-cell-rows ost)) (nc (sy/synctable-cell-rows nst))
              (orw (sy/synctable-row-rows ost)) (nrw (sy/synctable-row-rows nst))
-             (a1 (if (eq oc nc) acc (diff-cell-rows tid (map-keys nc) oc nc acc)))
-             (a2 (if (eq orw nrw) a1 (diff-gran-rows tid (map-keys nrw) orw nrw a1))))
-        (diff-rep-loop (cdr tids) old-tbls new-tbls a2))))
+             (a1 (if (eq oc nc) acc (diff-cell-rows tid (map-keys nc) oc nc acc))))
+        (diff-rep-loop (cdr tids) old-tbls new-tbls (if (eq orw nrw) a1 (diff-gran-rows tid (map-keys nrw) orw nrw a1))))))
 
   ;; Extract every SyncRow that changed or was inserted between old-rep and new-rep.
   (def sync-extract-changed-rows ((old-rep sy/SyncReplica) (new-rep sy/SyncReplica)) -> (list (pair i64 sy/SyncRow))
-    (diff-rep-loop (sy/syncreplica-table-ids new-rep) (sy/syncreplica-tables old-rep)
-                   (sy/syncreplica-tables new-rep) nil))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Recovery Replay Reconstruction of SyncReplica (from ADRG + Replayed ADML Frames)
-  ;; ---------------------------------------------------------------------------
+    (diff-rep-loop (sy/syncreplica-table-ids new-rep) (sy/syncreplica-tables old-rep) (sy/syncreplica-tables new-rep) nil))
 
   ;; Apply one list of WriteOps to SyncReplica during recovery replay (fail-closed on invalid synced write).
   (def- replay-sync-ops ((rep sy/SyncReplica) (ops (list cd/WriteOp)) (pt i64)) -> (res/Result sy/SyncReplica i64)
-    (if (null ops)
-      (res/Ok rep)
-      (let* ((op (car ops))
-             (tbls (sy/syncreplica-tables rep))
+    (if (null ops) (res/Ok rep)
+      (let* ((op (car ops)) (tbls (sy/syncreplica-tables rep))
              (tid (match op ((cd/OpPut t0 _) t0) ((cd/OpDel t0 _) t0))))
-        (if (not (has tbls tid))
-          (replay-sync-ops rep (cdr ops) pt)
+        (if (not (has tbls tid)) (replay-sync-ops rep (cdr ops) pt)
           (let* ((gr (val/mobiletable-sync-gran (sy/synctable-mt (get tbls tid))))
                  (r1 (match op
-                       ((cd/OpPut _ row)
-                        (match gr
-                          ((val/SyncCell) (sy/sync-local-upsert-cell rep tid row pt))
-                          ((val/SyncRow) (sy/sync-local-upsert-row rep tid row pt))
-                          (_ (res/Ok rep))))
-                       ((cd/OpDel _ pk)
-                        (match gr
-                          ((val/SyncCell) (sy/sync-local-delete-cell rep tid pk pt))
-                          ((val/SyncRow) (sy/sync-local-delete-row rep tid pk pt))
-                          (_ (res/Ok rep)))))))
+                       ((cd/OpPut _ row) (match gr ((val/SyncCell) (sy/sync-local-upsert-cell rep tid row pt))
+                                           ((val/SyncRow) (sy/sync-local-upsert-row rep tid row pt)) (_ (res/Ok rep))))
+                       ((cd/OpDel _ pk) (match gr ((val/SyncCell) (sy/sync-local-delete-cell rep tid pk pt))
+                                          ((val/SyncRow) (sy/sync-local-delete-row rep tid pk pt)) (_ (res/Ok rep)))))))
             (match r1
               ((res/Err se) (res/Err (sc/status-from-sync (sy/sync-err-code se))))
               ((res/Ok nr) (replay-sync-ops nr (cdr ops) pt))))))))
 
-  ;; Reconstruct SyncReplica across checkpoint rows and replayed ADML frames (group binding, registers, tombstones).
-  (def- replay-sync-frames ((rep sy/SyncReplica) (frs (list rc/ReplayedFrame)) (lmap (map str str))
-                            (fr i64) (confirm-all bool)) -> (res/Result sy/SyncReplica i64)
-    (if (null frs)
-      (res/Ok rep)
-      (let* ((rf (car frs)) (f (rc/replayedframe-frame rf)) (op (lg/frame-opcode f))
-             (pay (lg/adml-frame-payload (get lmap (rc/replayedframe-log-name rf)) f))
-             (dur (or confirm-all (fx<= (lg/frame-lsn f) fr)))
+  ;; Replay streamed (op . (lsn . payload)) sync frames into rep (100% tail-recursive, no raw WAL map retained).
+  (def- replay-sync-frames ((rep sy/SyncReplica) (frs (list (pair i64 (pair i64 str))))
+                            (fr i64)) -> (res/Result sy/SyncReplica i64)
+    (if (null frs) (res/Ok rep)
+      (let* ((it (car frs)) (op (car it)) (lsn (car (cdr it))) (pay (cdr (cdr it)))
              (bad-pay (sc/status-from-eng (en/EngBadPayload)))
              (step
                (cond
                  ((fx= op (lg/ADML-OP-GROUP))
-                  (match (adgp-decode pay)
-                    ((res/Err _) (res/Err bad-pay))
+                  (match (adgp-decode pay) ((res/Err _) (res/Err bad-pay))
                     ((res/Ok gp)
                      (match (sy/sync-join-group rep (groupframepayload-group-id gp))
                        ((res/Err se) (res/Err (sc/status-from-sync (sy/sync-err-code se))))
                        ((res/Ok rep1)
-                        (if dur
+                        (if (fx<= lsn fr)
                           (match (sy/sync-confirm-group rep1)
                             ((res/Err se) (res/Err (sc/status-from-sync (sy/sync-err-code se))))
                             ((res/Ok rep2) (res/Ok rep2)))
                           (res/Ok rep1)))))))
                  ((fx= op (lg/ADML-OP-WRITE))
-                  (match (cd/admw-decode pay)
-                    ((res/Err _) (res/Err bad-pay))
-                    ((res/Ok ops) (replay-sync-ops rep ops 0))))
+                  (match (cd/admw-decode pay) ((res/Err _) (res/Err bad-pay)) ((res/Ok ops) (replay-sync-ops rep ops 0))))
                  ((fx= op (lg/ADML-OP-SYNC-MERGE))
-                  (match (adsm-decode pay)
-                    ((res/Err _) (res/Err bad-pay))
+                  (match (adsm-decode pay) ((res/Err _) (res/Err bad-pay))
                     ((res/Ok mf)
                      (match (merge-row-pairs rep (syncmergeframe-rows mf) (syncmergeframe-pt-ms mf))
                        ((res/Err se) (res/Err (sc/status-from-sync (sy/sync-err-code se))))
                        ((res/Ok rep1) (res/Ok rep1))))))
                  (t (res/Ok rep)))))
-        (match step
-          ((res/Err code) (res/Err code))
-          ((res/Ok rep1) (replay-sync-frames rep1 (cdr frs) lmap fr confirm-all))))))
-
-  ;; Seed synced tables in SyncReplica from checkpoint row segments (before log replay above cut).
-  (def- seed-sync-from-snap-rows ((rep sy/SyncReplica) (tid i64) (pks (list i64)) (rows (map i64 dbt/DbRow)))
-      -> (res/Result sy/SyncReplica i64)
-    (if (null pks)
-      (res/Ok rep)
-      (let* ((pk (car pks)) (r (get rows pk)))
-        (match (replay-sync-ops rep (list (cd/OpPut tid r)) 0)
-          ((res/Err code) (res/Err code))
-          ((res/Ok rep1) (seed-sync-from-snap-rows rep1 tid (cdr pks) rows))))))
+        (match step ((res/Err code) (res/Err code)) ((res/Ok rep1) (replay-sync-frames rep1 (cdr frs) fr))))))
 
   ;; Seed all synced tables in rep from checkpoint DbSnap tables using fail-closed tablesnap-rows-checked-vcache.
-  (def- seed-sync-tables ((rep sy/SyncReplica) (tids (list i64)) (dtbls (map i64 en/TableSnap)) (vc vv/VerifiedCache))
+  (def- seed-sync-tables ((rep sy/SyncReplica) (tids (list i64)) (dtbls (map i64 en/TableSnap))
+                          (cur-tid i64) (pks (list i64)) (rows (map i64 dbt/DbRow)) (vc vv/VerifiedCache))
       -> (res/Result sy/SyncReplica i64)
-    (if (null tids)
-      (res/Ok rep)
-      (let ((tid (car tids)))
-        (if (not (has dtbls tid))
-          (seed-sync-tables rep (cdr tids) dtbls vc)
-          (let ((rm (en/tablesnap-rows-checked-vcache (get dtbls tid) vc)))
-            (match (vv/vblkresult-val rm)
-              ((res/Err ee) (res/Err (sc/status-from-eng ee)))
-              ((res/Ok rows)
-               (let ((pks (map-keys rows)))
-                 (match (seed-sync-from-snap-rows rep tid pks rows)
-                   ((res/Err code) (res/Err code))
-                   ((res/Ok rep1) (seed-sync-tables rep1 (cdr tids) dtbls (vv/vblkresult-vcache rm))))))))))))
+    (cond
+      ((not (null pks))
+       (match (replay-sync-ops rep (list (cd/OpPut cur-tid (get rows (car pks)))) 0)
+         ((res/Err code) (res/Err code))
+         ((res/Ok rep1) (seed-sync-tables rep1 tids dtbls cur-tid (cdr pks) rows vc))))
+      ((null tids) (res/Ok rep))
+      ((not (has dtbls (car tids))) (seed-sync-tables rep (cdr tids) dtbls 0 nil (map) vc))
+      (t (let* ((tid (car tids)) (rm (en/tablesnap-rows-checked-vcache (get dtbls tid) vc)))
+           (match (vv/vblkresult-val rm)
+             ((res/Err ee) (res/Err (sc/status-from-eng ee)))
+             ((res/Ok rmap) (seed-sync-tables rep (cdr tids) dtbls tid (map-keys rmap) rmap (vv/vblkresult-vcache rm))))))))
 
   ;; Find the first SEG-KIND-REGISTERS segment payload listed in manifest m from smap (or nil if absent).
   (def- find-reg-seg-payload ((segs (list sg/SegEntry)) (smap (map str ext-bytes))) -> (res/Result (? str) i64)
@@ -518,43 +428,36 @@
       ((null segs) (res/Ok nil))
       ((fx= (sg/segentry-kind (car segs)) (sg/SEG-KIND-REGISTERS))
        (let ((nm (sg/segentry-name (car segs))))
-         (if (not (has smap nm))
-           (res/Err (sc/status-from-eng (en/EngBadPayload)))
+         (if (not (has smap nm)) (res/Err (sc/status-from-eng (en/EngBadPayload)))
            (match (sg/adms-decode-ext (get smap nm))
-             ((res/Ok seg)
-              (let ((pay (sg/segmentext-payload seg)))
-                (res/Ok (ext-bytes-to-str pay 0 (ext-bytes-len pay)))))
+             ((res/Ok seg) (let ((pay (sg/segmentext-payload seg))) (res/Ok (ext-bytes-to-str pay 0 (ext-bytes-len pay)))))
              ((res/Err _) (res/Err (sc/status-from-eng (en/EngBadPayload))))))))
       (t (find-reg-seg-payload (cdr segs) smap))))
 
-  ;; Reconstruct SyncReplica from ADRG register checkpoint (if present) or pre-replay checkpoint tables + replayed
-  ;; frames (ADML-OP-GROUP, ADML-OP-WRITE, ADML-OP-SYNC-MERGE), applying final read-only mode.
-  (def reconstruct-sync-replica ((eng en/Engine) (m sg/Manifest) (smap (map str ext-bytes))
-                                 (cut-tbls (map i64 en/TableSnap)) (frs (list rc/ReplayedFrame))
-                                 (lmap (map str str)) (fr i64) (ro bool) (confirm-all bool))
+  ;; Lazily initialize SyncReplica from ADRG or cut-tbls on first streaming open step and apply pending sync frames.
+  (def sync-drain-open ((eng en/Engine) (m sg/Manifest) (smap (map str ext-bytes)) (cut-tbls (map i64 en/TableSnap))
+                        (cur (? sy/SyncReplica)) (frs (list (pair i64 (pair i64 str)))))
       -> (res/Result (? sy/SyncReplica) i64)
-    (match (cd/adsc-decode (en/dbsnap-schema-bytes (en/engine-pub-snap eng)))
-      ((res/Err _) (res/Ok nil))
-      ((res/Ok sc0)
-       (match (sy/sync-replica-new (en/engine-replica-id eng) (cd/adscpayload-tables sc0) nil nil
-                                   (ss/DEFAULT-MAX-SKEW-MS))
-         ((res/Err _) (res/Ok nil))
-         ((res/Ok rep0)
-          (match (find-reg-seg-payload (sg/manifest-segs m) smap)
-            ((res/Err code) (res/Err code))
-            ((res/Ok reg-pay)
-             (let ((seeded
-                     (if (not (null reg-pay))
-                       (match (adrg-decode reg-pay)
-                         ((res/Err _) (res/Err (sc/status-from-eng (en/EngBadPayload))))
-                         ((res/Ok rcp)
-                          (match (sync-restore-from-adrg rep0 rcp confirm-all)
-                            ((res/Err _) (res/Err (sc/status-from-eng (en/EngBadPayload))))
-                            ((res/Ok r1) (res/Ok r1)))))
-                       (seed-sync-tables rep0 (sy/syncreplica-table-ids rep0) cut-tbls (en/engine-vcache eng)))))
-               (match seeded
-                 ((res/Err code) (res/Err code))
-                 ((res/Ok rep1)
-                  (match (replay-sync-frames rep1 frs lmap fr confirm-all)
-                    ((res/Err code) (res/Err code))
-                    ((res/Ok rep2) (res/Ok (if ro (sy/sync-set-read-only rep2 t) rep2)))))))))))))))
+    (let ((init-res
+            (if (not (null cur)) (res/Ok cur)
+              (match (cd/adsc-decode (en/dbsnap-schema-bytes (en/engine-pub-snap eng)))
+                ((res/Err _) (res/Ok nil))
+                ((res/Ok sc0)
+                 (match (sy/sync-replica-new (en/engine-replica-id eng) (cd/adscpayload-tables sc0) nil nil (ss/DEFAULT-MAX-SKEW-MS))
+                   ((res/Err _) (res/Ok nil))
+                   ((res/Ok rep0)
+                    (match (find-reg-seg-payload (sg/manifest-segs m) smap)
+                      ((res/Err code) (res/Err code))
+                      ((res/Ok reg-pay)
+                       (if (null reg-pay)
+                         (seed-sync-tables rep0 (sy/syncreplica-table-ids rep0) cut-tbls 0 nil (map) (en/engine-vcache eng))
+                         (match (adrg-decode reg-pay)
+                           ((res/Err _) (res/Err (sc/status-from-eng (en/EngBadPayload))))
+                           ((res/Ok rcp)
+                            (match (sync-restore-from-adrg rep0 rcp nil)
+                              ((res/Err _) (res/Err (sc/status-from-eng (en/EngBadPayload))))
+                              ((res/Ok r1) (res/Ok r1)))))))))))))))
+      (match init-res
+        ((res/Err code) (res/Err code))
+        ((res/Ok rep1)
+         (if (or (null rep1) (null frs)) (res/Ok rep1) (replay-sync-frames rep1 frs (sg/manifest-durable-frontier m))))))))

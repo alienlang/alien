@@ -11,7 +11,7 @@
     TableSnap tablesnap-table tablesnap-pk-idx tablesnap-rows-checked tablesnap-rows-checked-vcache
     tablesnap-delta-rows tablesnap-delta-chunks tablesnap-packed-chunks tablesnap-tombstones tablesnap-seg-view
     tablesnap-all-delta-rows tablesnap-get-row tablesnap-get-row-vcache
-    tablesnap-row-count
+    tablesnap-row-count tablesnap-pinned-seg-bytes tablesnap-delta-bytes
     tablesnap-chunk-heap-bytes
     DbSnap dbsnap-schema-version dbsnap-schema-fp dbsnap-schema-bytes dbsnap-tables dbsnap-total-live-bytes
     PendingPub PubNone PubCkpt PubRotate
@@ -43,7 +43,8 @@
     eng-on-manifest-published eng-on-manifest-published-rebase eng-validate-ckpt-row-view
     eng-on-manifest-failed eng-on-abandoned-step-done eng-on-obsolete-deleted
     eng-migrate-add-nullable-col eng-load-row-segment
-    eng-load-row-segment-ext-v2-pre eng-apply-replay-frame eng-apply-replay-frame-checked)
+    eng-load-row-segment-ext-v2-pre eng-strip-table-views
+    eng-apply-replay-frame eng-apply-replay-frame-checked eng-apply-replay-frame-opt)
 
   (import result :as res)
   (import db_mobile.scalar :as sl)
@@ -170,8 +171,7 @@
     (log-sizes (map i64 i64)) (storage-ledger ad/StorageLedger) (stage-state ad/StageState)
     (heap-ledger ad/HeapLedger) (v2 vv/EngineV2Meta))
 
-  ;; Accessors for Engine ADMS v2 metadata (manifest feat-flags, listed segment versions, active seg-format, vcache).
-  (def- engine-feat-flags ((eng Engine)) -> i64 (vv/eng-v2-feat-flags (engine-v2 eng)))
+  ;; Accessors for Engine ADMS v2 metadata (listed segment versions, active seg-format, vcache).
   (def- engine-listed-seg-vers ((eng Engine)) -> (map str i64) (vv/eng-v2-listed-seg-vers (engine-v2 eng)))
   (def engine-seg-format ((eng Engine)) -> i64 (vv/eng-v2-seg-format (engine-v2 eng)))
   (def engine-vcache ((eng Engine)) -> vv/VerifiedCache (vv/eng-v2-vcache (engine-v2 eng)))
@@ -279,22 +279,23 @@
       (if (or (fx< base 0) (not (fx= seg-fmt 2))) base (cd/add-u60 base (sg/adms-v2-extra-bytes base)))))
   ;; Exact conservative ADMS v1 checkpoint segment byte estimate for snap (never undercharges multi-table schemas).
   (def snap-ckpt-est ((snap DbSnap)) -> i64 (snap-ckpt-est-for-fmt snap 1))
-  ;; Sum heap-resident bytes across tables in tbls in O(tables) (100% tail-recursive).
-  (def- sum-tables-heap-live ((tids (list i64)) (tbls (map i64 TableSnap)) (acc i64)) -> i64
+  ;; Sum heap-resident bytes across tables in tbls in O(tables); excludes RowSegView backing shared with `shared` via eq.
+  (def- sum-tables-heap-live ((tids (list i64)) (tbls (map i64 TableSnap)) (shared (? (map i64 TableSnap))) (acc i64)) -> i64
     (if (null tids) acc
-      (let* ((ts (get tbls (car tids))) (vw (tablesnap-seg-view ts))
-             (tb0 (if (and (not (null vw)) (rsv/rowsegview-host-mapped vw))
+      (let* ((tid (car tids)) (ts (get tbls tid)) (vw (tablesnap-seg-view ts))
+             (sh-vw (if (or (null vw) (null shared)) nil (let ((ns (get-or shared tid nil))) (if (null ns) nil (tablesnap-seg-view ns)))))
+             (tb0 (if (and (not (null vw)) (or (eq vw sh-vw) (rsv/rowsegview-host-mapped vw)))
                     (let ((d1 (cd/add-u60 (tablesnap-delta-bytes ts) (fx* (len (tablesnap-tombstones ts)) 24))))
-                      (if (fx< d1 0) -1 (cd/add-u60 (rsv/row-seg-heap-bytes vw) d1)))
+                      (if (or (fx< d1 0) (eq vw sh-vw)) d1 (cd/add-u60 (rsv/row-seg-heap-bytes vw) d1)))
                     (let* ((ov (if (null vw) 0 (vv/vv-heap-overhead (rsv/rowsegview-vv vw))))
                            (b0 (cd/add-u60 (tablesnap-live-bytes ts) (tablesnap-pinned-seg-bytes ts))))
                       (if (fx< b0 0) -1 (cd/add-u60 b0 ov)))))
              (tb (if (fx< tb0 0) -1 (cd/add-u60 tb0 (tablesnap-chunk-heap-bytes ts))))
              (nxt (if (fx< tb 0) -1 (cd/add-u60 acc tb))))
-        (if (fx< nxt 0) -1 (sum-tables-heap-live (cdr tids) tbls nxt)))))
+        (if (fx< nxt 0) -1 (sum-tables-heap-live (cdr tids) tbls shared nxt)))))
   ;; Base live heap bytes of snap: fixed engine overhead + schema bytes + heap-resident table bytes.
   (def- snap-heap-live ((snap DbSnap)) -> i64
-    (let* ((tbls (dbsnap-tables snap)) (th (sum-tables-heap-live (map-keys tbls) tbls 0))
+    (let* ((tbls (dbsnap-tables snap)) (th (sum-tables-heap-live (map-keys tbls) tbls nil 0))
            (b (cd/add-u60 (ENG-BASE-HEAP-BYTES) (len (dbsnap-schema-bytes snap)))))
       (if (or (fx< b 0) (fx< th 0)) -1 (cd/add-u60 b th))))
   ;; Sum retained prior-version bytes across pub-unflushed queue (100% tail-recursive).
@@ -437,7 +438,7 @@
            (fx< manifest-gen 1) (fx> manifest-gen (dbt/DB-U60-MAX))
            (and (not (fx= selected-slot 0)) (not (fx= selected-slot 1)))
            (fx< max-seen-ckpt-id 0) (fx< max-seen-log-seq active-log-seq)
-           (not (has log-sizes active-log-seq)))
+           (and (not (and read-only (fx= (map-len log-sizes) 0))) (not (has log-sizes active-log-seq))))
        (eng-err (EngBadArg)))
       (t
        (match (sg/adms-decode genesis-bytes)
@@ -468,8 +469,9 @@
                                     (snap (make-dbsnap sver sfp adsc-b tmap 0))
                                     (hl0 (ad/make-heapledger bud gc-headroom 0 0 0 0 0 0))
                                     (est (snap-ckpt-est-for-fmt snap (vv/eng-v2-seg-format v2)))
-                                    (act-b (get log-sizes active-log-seq))
-                                    (closed-b (rc/sum-closed-logs listed-logs active-log-seq log-sizes 0))
+                                    (ro-empty (and read-only (fx= (map-len log-sizes) 0)))
+                                    (act-b (if ro-empty 0 (get log-sizes active-log-seq)))
+                                    (closed-b (if ro-empty 0 (rc/sum-closed-logs listed-logs active-log-seq log-sizes 0)))
                                     (rep-s (rc/sum-replaceable-segs listed-segs 0)))
                                (if (or (fx< est 0) (fx< act-b 0) (fx< closed-b 0) (fx< rep-s 0))
                                  (eng-err (EngBadArg))
@@ -1275,7 +1277,7 @@
                        (obs-all (rc/append-str-lists obs-segs obs-logs))
                        (pinned (if (fx= cut (engine-published-lsn eng))
                                  0
-                                 (let ((dt (dbsnap-tables dsnap))) (sum-tables-heap-live (map-keys dt) dt 0))))
+                                 (let ((dt (dbsnap-tables dsnap))) (sum-tables-heap-live (map-keys dt) dt nil 0))))
                        (cfp (dbsnap-schema-fp dsnap)) (cver (dbsnap-schema-version dsnap))
                        (pp (PubCkpt new-gen tgt-slot ckpt-id sname sbytes nil cut cfp cver new-logs new-segs
                                     new-lsz obs-all obs-seg-bytes obs-log-bytes ret-closed pinned eff-fmt))
@@ -1823,31 +1825,86 @@
                                          saw-tgt rebuilt vc))))
                  (t (res/Err (EngSchemaErr)))))))))))
 
+  ;; Drop RowSegView and row-map references from TableSnaps while preserving row-count (for open-phase cut-tbls).
+  (def- strip-table-views-loop ((tids (list i64)) (tbls (map i64 TableSnap)) (acc (map i64 TableSnap))) -> (map i64 TableSnap)
+    (if (null tids) acc
+      (let* ((tid (car tids)) (ts (get tbls tid)))
+        (strip-table-views-loop (cdr tids) tbls
+          (put acc tid (make-tablesnap (tablesnap-table ts) (tablesnap-pk-idx ts) (map) (map) (map) (map) nil
+                                       (tablesnap-row-count ts) 0 0 0 0))))))
+
+  ;; Return a lightweight copy of tbls holding no RowSegView roots (preserves row-count metadata for search recovery).
+  (def eng-strip-table-views ((tbls (map i64 TableSnap))) -> (map i64 TableSnap)
+    (strip-table-views-loop (map-keys tbls) tbls (map)))
+
+  ;; True iff any table in tbls holds a heap-backed RowSegView with dead pinned segment bytes > 0.
+  (def- has-dead-heap-rsv-p ((tids (list i64)) (tbls (map i64 TableSnap))) -> bool
+    (if (null tids) nil
+      (let* ((ts (get tbls (car tids))) (vw (tablesnap-seg-view ts)))
+        (if (and (not (null vw)) (not (rsv/rowsegview-host-mapped vw)) (fx> (tablesnap-pinned-seg-bytes ts) 0)) t
+          (has-dead-heap-rsv-p (cdr tids) tbls)))))
+
+  ;; Materialize all heap-backed RowSegViews once dead pin > 0, then evict their lazy keys from vc (O(seg), once).
+  (def- compact-heap-rsv-tables ((tids (list i64)) (tbls (map i64 TableSnap)) (vc vv/VerifiedCache) (ev (list str)))
+      -> (res/Result (pair (map i64 TableSnap) vv/VerifiedCache) EngErr)
+    (if (null tids) (res/Ok (cons tbls (vv/vv-cache-evict-keys vc ev)))
+      (let* ((tid (car tids)) (ts (get tbls tid)) (vw (tablesnap-seg-view ts)))
+        (if (or (null vw) (rsv/rowsegview-host-mapped vw))
+          (compact-heap-rsv-tables (cdr tids) tbls vc ev)
+          (let ((rm (tablesnap-rows-checked-vcache ts vc)))
+            (match (vv/vblkresult-val rm) ((res/Err e) (res/Err e))
+              ((res/Ok rmap)
+               (bind (sp1 chs1 chb1) (cd/split-map-to-chunks-charged rmap)
+                 (if (fx< chb1 0) (res/Err (EngAdmitCapacityExceeded))
+                   (let* ((sk (vv/vv-seg-key (rsv/rowsegview-vv vw)))
+                          (ev1 (if (or (equal sk "") (and (not (null ev)) (equal (car ev) sk))) ev (cons sk ev))))
+                     (compact-heap-rsv-tables (cdr tids)
+                       (put tbls tid (make-tablesnap (tablesnap-table ts) (tablesnap-pk-idx ts) sp1 chs1 (map) (map) nil
+                                                     (tablesnap-row-count ts) (tablesnap-live-bytes ts) 0 (tablesnap-live-bytes ts) chb1))
+                       (vv/vblkresult-vcache rm) ev1)))))))))))
+
   ;; Finalize a replayed snapshot (non-acyclic: shared by replay-ops-frame and ADML-OP-MIGRATE).
-  (def- finish-replay-snap ((eng Engine) (s1 DbSnap) (lsn i64) (next-flsn i64) (peak i64) (confirm-durable bool)) -> (res/Result Engine EngErr)
+  (def- finish-replay-snap ((eng Engine) (s1 DbSnap) (lsn i64) (next-flsn i64) (peak i64) (confirm-durable bool)
+                            (allow-compact bool)) -> (res/Result Engine EngErr)
     (if (fx< (len (dbsnap-schema-fp s1)) 0)
-      (finish-replay-snap eng s1 lsn next-flsn peak confirm-durable)
+      (finish-replay-snap eng s1 lsn next-flsn peak confirm-durable allow-compact)
       (let* ((est (snap-ckpt-est-for-fmt s1 (engine-seg-format eng)))
              (df1 (if confirm-durable lsn (engine-durable-frontier eng)))
-             (ds1 (if confirm-durable s1 (engine-dur-snap eng)))
+             (rel-ds (or confirm-durable
+                         (and (fx> (engine-published-lsn eng) (engine-durable-frontier eng))
+                              (eq (engine-dur-snap eng) (engine-pub-snap eng)))))
+             (ds1 (if rel-ds s1 (engine-dur-snap eng)))
              (ret-ds
-               (if confirm-durable 0
-                 (let* ((dt (dbsnap-tables ds1)) (th (sum-tables-heap-live (map-keys dt) dt 0)))
+               (if rel-ds 0
+                 (let* ((dt (dbsnap-tables ds1)) (th (sum-tables-heap-live (map-keys dt) dt (dbsnap-tables s1) 0)))
                    (if (fx< th 0) -1 (cd/add-u60 (len (dbsnap-schema-bytes ds1)) th))))))
         (if (or (fx< est 0) (fx< peak 0) (fx< ret-ds 0)) (eng-err (EngAdmitCapacityExceeded))
-          (match (check-and-build-heap-ret (engine-heap-ledger eng) s1 nil nil (PubNone) ret-ds peak)
-            ((res/Err e) (eng-err e))
-            ((res/Ok hl1)
-             (match (if confirm-durable (ad/ledger-advance-durable-frontier (engine-storage-ledger eng) est)
-                      (res/Ok (engine-storage-ledger eng)))
-               ((res/Err e) (eng-err (map-admit-err e)))
-               ((res/Ok sl1)
-                (res/Ok (eng-upd-run eng next-flsn lsn df1 (fx+ lsn 1) s1 ds1 s1 nil nil
-                                     (engine-log-sizes eng) sl1 (engine-stage-state eng) hl1 (engine-v2 eng)))))))))))
+          (let ((step1 (match (check-and-build-heap-ret (engine-heap-ledger eng) s1 nil nil (PubNone) ret-ds peak)
+                         ((res/Ok hl1) (res/Ok (cons eng (cons s1 (cons ds1 hl1)))))
+                         ((res/Err e1)
+                          (let* ((t1 (dbsnap-tables s1)) (ks1 (map-keys t1)))
+                            (if (or (not allow-compact) (not (has-dead-heap-rsv-p ks1 t1)))
+                              (res/Err e1)
+                              (match (compact-heap-rsv-tables ks1 t1 (engine-vcache eng) nil) ((res/Err ce) (res/Err ce))
+                                ((res/Ok cpr)
+                                 (let* ((s2 (make-dbsnap (dbsnap-schema-version s1) (dbsnap-schema-fp s1) (dbsnap-schema-bytes s1) (car cpr) (dbsnap-total-live-bytes s1)))
+                                        (ec (eng-with-vcache eng (cdr cpr))))
+                                   (match (check-and-build-heap-ret (engine-heap-ledger ec) s2 nil nil (PubNone) 0 peak)
+                                     ((res/Err e2) (res/Err e2))
+                                     ((res/Ok hl2) (res/Ok (cons ec (cons s2 (cons s2 hl2)))))))))))))))
+            (match step1 ((res/Err e) (eng-err e))
+              ((res/Ok pr)
+               (let ((ef (car pr)) (sf (car (cdr pr))) (dsf (car (cdr (cdr pr)))) (hlf (cdr (cdr (cdr pr)))))
+                 (match (if confirm-durable (ad/ledger-advance-durable-frontier (engine-storage-ledger ef) est)
+                          (res/Ok (engine-storage-ledger ef)))
+                   ((res/Err e) (eng-err (map-admit-err e)))
+                   ((res/Ok sl1)
+                    (res/Ok (eng-upd-run ef next-flsn lsn df1 (fx+ lsn 1) sf dsf sf nil nil
+                                         (engine-log-sizes ef) sl1 (engine-stage-state ef) hlf (engine-v2 ef)))))))))))))
 
   ;; Shared replay helper for write ops (ADML-OP-WRITE, ADML-OP-SYNC-MERGE, ADML-OP-GROUP, ADML-OP-CHECKPOINT-MARKER).
-  (def- replay-ops-frame ((eng Engine) (ops (list cd/WriteOp)) (lsn i64) (pay-len i64) (confirm-durable bool))
-      -> (res/Result Engine EngErr)
+  (def- replay-ops-frame ((eng Engine) (ops (list cd/WriteOp)) (lsn i64) (pay-len i64) (confirm-durable bool)
+                          (allow-compact bool)) -> (res/Result Engine EngErr)
     (let* ((s0 (engine-pub-snap eng))
            (ar (apply-ops-cached s0 (dbsnap-tables s0) (dbsnap-total-live-bytes s0) ops 0 nil 0 nil nil
                                  (engine-vcache eng) nil)))
@@ -1855,12 +1912,13 @@
         ((res/Err e) (eng-err e))
         ((res/Ok pr)
          (finish-replay-snap (eng-with-vcache eng (vv/vblkresult-vcache ar)) (car pr) lsn (engine-rebuild-fence-lsn eng)
-                             (cd/add-u60 (car (cdr pr)) pay-len) confirm-durable)))))
+                             (cd/add-u60 (car (cdr pr)) pay-len) confirm-durable allow-compact)))))
 
-  ;; Apply one consecutive ADML frame during recovery replay with explicit confirm-durable control.
-  (def eng-apply-replay-frame-checked ((eng Engine) (op i64) (lsn i64) (payload str) (confirm-durable bool)) -> (res/Result Engine EngErr)
+  ;; Apply one consecutive ADML frame during recovery replay with explicit confirm-durable and compaction control.
+  (def eng-apply-replay-frame-opt ((eng Engine) (op i64) (lsn i64) (payload str) (confirm-durable bool)
+                                   (allow-compact bool)) -> (res/Result Engine EngErr)
     (cond
-      ((fx< (len payload) 0) (eng-apply-replay-frame-checked eng op lsn payload confirm-durable))
+      ((fx< (len payload) 0) (eng-apply-replay-frame-opt eng op lsn payload confirm-durable allow-compact))
       ((engine-poisoned eng) (eng-err (EngPoisoned)))
       ((or (and (not confirm-durable) (not (engine-read-only eng)))
            (and confirm-durable (fx< (engine-durable-frontier eng) (engine-published-lsn eng)))) (eng-err (EngBadArg)))
@@ -1870,7 +1928,7 @@
       ((fx>= lsn (dbt/DB-U60-MAX)) (eng-err (EngAdmitCapacityExceeded)))
       ((fx= op (lg/ADML-OP-WRITE))
        (match (cd/admw-decode payload) ((res/Err e) (eng-err (map-codec-err e)))
-         ((res/Ok ops) (replay-ops-frame eng ops lsn (len payload) confirm-durable))))
+         ((res/Ok ops) (replay-ops-frame eng ops lsn (len payload) confirm-durable allow-compact))))
       ((fx= op (lg/ADML-OP-SYNC-MERGE))
        (let ((plen (len payload)))
          (if (or (fx< plen 24) (not (string-eq-at payload 0 "ADSM"))) (eng-err (EngBadPayload))
@@ -1879,11 +1937,11 @@
                ((or (and (fx= ver 1) (not (fx= (fx+ 24 (fx+ al cl)) plen)))
                     (and (fx= ver 2) (or (fx<= cl 0) (fx> cl 4096) (fx> (fx+ 24 al) plen) (not (cd/adsm-v2-chunks-valid-p payload (fx+ 24 al) plen cl))))
                     (and (not (fx= ver 1)) (not (fx= ver 2)))) (eng-err (EngBadPayload)))
-               ((fx= al 0) (replay-ops-frame eng nil lsn plen confirm-durable))
+               ((fx= al 0) (replay-ops-frame eng nil lsn plen confirm-durable allow-compact))
                (t (match (cd/admw-decode (sub payload 24 (fx+ 24 al))) ((res/Err e) (eng-err (map-codec-err e)))
-                    ((res/Ok ops) (replay-ops-frame eng ops lsn plen confirm-durable)))))))))
+                    ((res/Ok ops) (replay-ops-frame eng ops lsn plen confirm-durable allow-compact)))))))))
       ((or (fx= op (lg/ADML-OP-GROUP)) (fx= op (lg/ADML-OP-CHECKPOINT-MARKER)))
-       (replay-ops-frame eng nil lsn (len payload) confirm-durable))
+       (replay-ops-frame eng nil lsn (len payload) confirm-durable allow-compact))
       ((fx= op (lg/ADML-OP-MIGRATE))
        (match (cd/admm-decode payload)
          ((res/Err e) (eng-err (map-codec-err e)))
@@ -1903,8 +1961,12 @@
                        (make-dbsnap (cd/adscpayload-schema-version sc) (cd/adscpayload-schema-fp sc)
                                     (cd/admmpayload-schema-bytes admm) (migreplayres-tables mr) (migreplayres-total-live mr))
                        lsn (if (migreplayres-actual-rebuild mr) lsn (engine-rebuild-fence-lsn eng-vc))
-                       (cd/add-u60 (migreplayres-old-peak mr) (len payload)) confirm-durable))))))))))
+                       (cd/add-u60 (migreplayres-old-peak mr) (len payload)) confirm-durable allow-compact))))))))))
       (t (eng-err (EngBadArg)))))
+
+  ;; Apply one consecutive ADML frame during recovery replay with explicit confirm-durable control.
+  (def eng-apply-replay-frame-checked ((eng Engine) (op i64) (lsn i64) (payload str) (confirm-durable bool)) -> (res/Result Engine EngErr)
+    (eng-apply-replay-frame-opt eng op lsn payload confirm-durable t))
   ;; Apply one consecutive ADML frame during recovery replay; confirms durable iff handle is writable.
   (def eng-apply-replay-frame ((eng Engine) (op i64) (lsn i64) (payload str)) -> (res/Result Engine EngErr)
     (eng-apply-replay-frame-checked eng op lsn payload (not (engine-read-only eng)))))
