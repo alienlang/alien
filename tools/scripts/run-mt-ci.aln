@@ -1,0 +1,246 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/run-mt-ci.aln -- Parallel Multi-Target CI test runner
+;;; Discovers every executable `*_test.aln` (first line mentions `alien-run`) under `--dir`
+;;; (default `tests/multi_target`), schedules known long-pole suites first to avoid tail stalls,
+;;; executes them in parallel via `sh/run-parallel`, verifies 1-to-1 job/result identity, and
+;;; prints clean `::group::` diagnostics.
+;;; Usage:
+;;;   build/alien-run --lib-dir lib tools/scripts/run-mt-ci.aln [--jobs N] [--shard I/N] [--no-skip]
+
+(import cli :as cli)
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+(type MtEnv (list (pair str str)))
+(type MtJob (tuple str (list str) (? MtEnv) str i64))
+(type MtRes (tuple str i64 str str i64))
+
+;; Declare CLI options for the parallel multi-target suite runner.
+(def- cli-specs () -> (list any)
+  (list
+    (list "dir" 'str nil "tests/multi_target" "Directory containing *_test.aln suites")
+    (list "jobs" 'pos-int "-j" 4 "Maximum parallel test processes (1..16; default 4)")
+    (list "shard" 'str nil nil "Run disjoint shard I/N (0 <= I < N; default 0/1)")
+    (list "timeout" 'pos-int nil 600 "Per-test timeout in seconds (default 600)")
+    (list "no-skip" 'flag nil nil "Export ALIEN_NO_SKIP=1 to child suites (enforced by suites honoring ALIEN_NO_SKIP)")
+    (list "strict-skips" 'flag nil nil "Also fail the run if any passing child suite emits a [SKIP] line")
+    (list "verbose" 'flag "-v" nil "Print full output of passing suites inside ::group:: blocks")
+    (list "help" 'flag "-h" nil "Show usage")))
+
+;; Parse `--shard I/N` (`0 <= I < N`) into `(cons I N)`, or `nil` when malformed.
+(def- parse-shard-spec (spec)
+  (cond
+    ((or (null spec) (not (stringp spec)) (equal spec "")) (cons 0 1))
+    (t
+     (let ((sl (string-find spec "/" 0)))
+       (if (or (fx<= sl 0) (fx>= (fx+ sl 1) (len spec)) (fx>= (string-find spec "/" (fx+ sl 1)) 0))
+         nil
+         (let ((si (s/parse-int-strict (sub spec 0 sl)))
+               (sn (s/parse-int-strict (sub spec (fx+ sl 1) (len spec)))))
+           (if (and (not (null si)) (not (null sn)) (fx> sn 0) (fx>= si 0) (fx< si sn))
+             (cons si sn)
+             nil)))))))
+
+;; Return the first line of `s` without trailing CR/LF.
+(def- first-line ((s str)) -> str
+  (let* ((nl (string-find s "\n" 0))
+         (line (if (fx< nl 0) s (sub s 0 nl)))
+         (n (len line)))
+    (if (and (fx> n 0) (fx= (byte line (fx- n 1)) 13))
+      (sub line 0 (fx- n 1))
+      line)))
+
+;; True when file `path` starts with a shebang/header line referencing `alien-run`; fails closed if unreadable.
+(def- executable-mt-suite-p ((path str)) -> bool (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> str (read-file path)))))
+    (if (not (at tr 0))
+      (error (cat "run-mt-ci: failed to read suite " path ": " (str (at tr 1))))
+      (let ((txt (at tr 1)))
+        (and (stringp txt) (fx> (len txt) 0) (s/contains (first-line txt) "alien-run"))))))
+
+;; Filter sorted directory entries to non-hidden `*_test.aln` paths whose first line mentions `alien-run`.
+(def- collect-suites-loop ((dir str) (ents (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null ents)
+    (reverse acc)
+    (let ((name (car ents)))
+      (if (and (not (s/starts-with name ".")) (s/ends-with name "_test.aln"))
+        (let ((path (sh/path-join dir name)))
+          (collect-suites-loop dir (cdr ents)
+            (if (executable-mt-suite-p path) (cons path acc) acc)))
+        (collect-suites-loop dir (cdr ents) acc)))))
+
+;; Build an O(1) map of known long-pole suites launched ahead of short suites to eliminate tail stalls.
+(def- build-heavy-map ((xs (list str)) (m (map str bool))) -> (map str bool)
+  (if (null xs) m (build-heavy-map (cdr xs) (put m (car xs) t))))
+
+;; Ordered list of slowest known multi-target suites (longest first).
+(def- heavy-names () -> (list str)
+  (list "leaf_cabi_test.aln"
+        "acr_lib_mobile_test.aln"
+        "freestanding_lib_and_air_opt_test.aln"
+        "macos_host_test.aln"
+        "e2e_multi_target_test.aln"
+        "compiler_concat_test.aln"
+        "phase2b_apple_test.aln"
+        "android_ndk_test.aln"
+        "e2e_mt_harden_r15_test.aln"
+        "wasm32_serial_par_r6_test.aln"
+        "w13b_mv_f64_abi_test.aln"
+        "irv_regress_test.aln"))
+
+;; Partition discovered paths into `(cons heavy-paths rest-paths)` in O(N) using `hmap`.
+(def- split-heavy-loop ((paths (list str)) (hmap (map str bool)) (found (map str str)) (rest (list str)))
+  -> (pair (map str str) (list str))
+  (if (null paths)
+    (cons found (reverse rest))
+    (let* ((p (car paths))
+           (bn (sh/basename p)))
+      (if (get-or hmap bn nil)
+        (split-heavy-loop (cdr paths) hmap (put found bn p) rest)
+        (split-heavy-loop (cdr paths) hmap found (cons p rest))))))
+
+;; Emit discovered heavy paths in `order` (longest first) followed by `tail`.
+(def- prepend-ordered-heavy ((order (list str)) (found (map str str)) (acc (list str)) (tail (list str))) -> (list str)
+  (if (null order)
+    (append (reverse acc) tail)
+    (let ((p (get-or found (car order) nil)))
+      (prepend-ordered-heavy (cdr order) found (if (null p) acc (cons p acc)) tail))))
+
+;; Tail-recursive modulo partition returning paths whose 0-based index satisfies `idx mod sn == si`.
+(def- shard-paths-loop ((xs (list str)) (idx i64) (si i64) (sn i64) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((fx= (fxmod idx sn) si) (shard-paths-loop (cdr xs) (fx+ idx 1) si sn (cons (car xs) acc)))
+    (t (shard-paths-loop (cdr xs) (fx+ idx 1) si sn acc))))
+
+;; Convert discovered suite paths into `sh/run-parallel` job tuples.
+(def- make-jobs-loop ((paths (list str)) (runner str) (env MtEnv) (cwd str) (tsecs i64) (acc (list MtJob))) -> (list MtJob)
+  (if (null paths)
+    (reverse acc)
+    (let ((p (car paths)))
+      (make-jobs-loop (cdr paths) runner env cwd tsecs
+        (cons (vec p (list runner "--lib-dir" "lib" p) env cwd tsecs) acc)))))
+
+;; Verify returned result labels match submitted job paths 1-to-1 in exact order.
+(def- labels-match-p ((jobs (list MtJob)) (results (list MtRes))) -> bool
+  (cond
+    ((and (null jobs) (null results)) t)
+    ((or (null jobs) (null results)) nil)
+    ((equal (at (car jobs) 0) (at (car results) 0)) (labels-match-p (cdr jobs) (cdr results)))
+    (t nil)))
+
+;; Print each child [SKIP] line indented beneath its parent result so skips are never hidden.
+(def- print-skip-lines ((lines (list str))) -> i64 !io
+  (if (null lines) 0
+    (progn (print (cat "  " (car lines))) (print-skip-lines (cdr lines)))))
+
+;; Report parallel suite results in deterministic order, returning #(passed failed skips).
+(def- report-results ((results (list MtRes)) (verbose bool) (pass i64) (fail i64) (skips i64))
+  -> (tuple i64 i64 i64) !io
+  (if (null results)
+    (vec pass fail skips)
+    (let* ((r (car results))
+           (path (at r 0))
+           (rc (at r 1))
+           (out (at r 2))
+           (err (at r 3))
+           (ms (at r 4))
+           (combined (if (fx> (len err) 0) (cat out "\n" err) out)))
+      (if (fx= rc 0)
+        (let ((skip-lines (tk/skip-scan combined)))
+          (print (cat (if (null skip-lines) "[PASS] " "[PASS-WITH-SKIPS] ") path " (" (str ms) " ms)"))
+          (print-skip-lines skip-lines)
+          (if verbose
+            (progn
+              (print (cat "::group::" path " (" (str ms) " ms)"))
+              (print (s/rstrip-nl combined))
+              (print "::endgroup::"))
+            nil)
+          (report-results (cdr results) verbose (fx+ pass 1) fail (fx+ skips (len skip-lines))))
+        (progn
+          (print (cat "::group::[FAIL] " path " (rc=" (str rc) ", " (str ms) " ms)"))
+          (print (s/rstrip-nl combined))
+          (print "::endgroup::")
+          (report-results (cdr results) verbose pass (fx+ fail 1) skips))))))
+
+;; Execute the discovered multi-target suites in parallel and return 0 iff every suite passed.
+(def- run-mt-suite ((dir str) (jobs i64) (si i64) (sn i64) (tsecs i64) (no-skip bool) (strict-skips bool) (verbose bool))
+  -> i64 (!io !fs-ro !exec !actors !try)
+  (let ((cwd (sh/cwd)))
+    (if (null cwd)
+      (progn (print-err "run-mt-ci: cannot determine cwd") 1)
+      (let* ((runner (sh/path-join cwd "build/alien-run"))
+             (ents (sys-readdir dir)))
+        (cond
+          ((not (sh/exec-p runner))
+           (print-err (cat "run-mt-ci: missing executable runner: " runner)) 1)
+          ((null ents)
+           (print-err (cat "run-mt-ci: cannot read directory: " dir)) 1)
+          (t
+           (let* ((sorted (s/sort-strings ents))
+                  (all (collect-suites-loop dir sorted nil))
+                  (hnames (heavy-names))
+                  (split (split-heavy-loop all (build-heavy-map hnames (make-map)) (make-map) nil))
+                  (ordered (prepend-ordered-heavy hnames (car split) nil (cdr split)))
+                  (selected (if (fx<= sn 1) ordered (shard-paths-loop ordered 0 si sn nil)))
+                  (cur-path (sh/getenv-or "PATH" "/usr/bin:/bin"))
+                  (env0 (list (cons "PATH" (cat (sh/path-join cwd "build") ":" cur-path))))
+                  (env (if no-skip (cons (cons "ALIEN_NO_SKIP" "1") env0) env0))
+                  (job-list (make-jobs-loop selected runner env cwd tsecs nil)))
+             (if (null job-list)
+               (progn (print-err (cat "run-mt-ci: discovered 0 executable suites in " dir)) 1)
+               (let* ((t0 (sys-time-ns))
+                      (_ (print (cat "=== Multi-target CI runner: " (str (len job-list)) "/" (str (len all))
+                                     " suites (jobs=" (str jobs)
+                                     (if (fx> sn 1) (cat " shard=" (str si) "/" (str sn)) "")
+                                     (if no-skip " ALIEN_NO_SKIP=1" "")
+                                     (if strict-skips " --strict-skips" "") ") ===")))
+                      (results (sh/run-parallel jobs job-list))
+                      (tally (report-results results verbose 0 0 0))
+                      (passed (at tally 0))
+                      (failed (at tally 1))
+                      (skips (at tally 2))
+                      (ids-ok (labels-match-p job-list results))
+                      (tot-fail (if ids-ok failed (fx+ failed 1)))
+                      (_id (if ids-ok nil (print "[FAIL] run-mt-ci: result job identity mismatch")))
+                      (skip-ok (or (not strict-skips) (fx= skips 0)))
+                      (_sk (if skip-ok nil (print (cat "[FAIL] run-mt-ci: --strict-skips rejected " (str skips) " [SKIP] line(s)"))))
+                      (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+                 (print (cat "=== Multi-target CI summary: PASS=" (str passed)
+                             " FAIL=" (str tot-fail) " SUB-SKIP=" (str skips)
+                             " (" (str ms) " ms) ==="))
+                 (if (and ids-ok skip-ok (fx= tot-fail 0) (fx= passed (len job-list))) 0 1))))))))))
+
+;; Script argv after program name, stripping an optional leading `--` separator passed via `alien-run`.
+(def- script-args () -> (list str) !io
+  (let ((a (cdr (sys-argv))))
+    (if (and (not (null a)) (equal (car a) "--")) (cdr a) a)))
+
+;; CLI entry point for parallel multi-target CI execution.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((specs (cli-specs))
+         (parsed (cli/parse-args (script-args) specs)))
+    (if (not (cli/ok-p parsed))
+      (progn (print-err (cat "run-mt-ci: " (cdr parsed))) 2)
+      (let* ((opts (cdr parsed))
+             (jobs (get opts "jobs"))
+             (sh-pair (parse-shard-spec (get opts "shard"))))
+        (cond
+          ((not (null (get-or opts "_pos" nil)))
+           (print-err (cat "run-mt-ci: unexpected argument(s): "
+                           (string-join (get opts "_pos") " ") " (see --help)"))
+           2)
+          ((get opts "help")
+           (print (cli/format-usage "run-mt-ci.aln"
+                    "Parallel multi-target CI runner for executable tests/multi_target/*_test.aln suites." specs))
+           0)
+          ((or (fx< jobs 1) (fx> jobs 16))
+           (print-err "run-mt-ci: --jobs must be in 1..16") 2)
+          ((null sh-pair)
+           (print-err (cat "run-mt-ci: invalid --shard (expected I/N with 0 <= I < N): "
+                           (str (get opts "shard"))))
+           2)
+          (t
+           (run-mt-suite (get opts "dir") jobs (car sh-pair) (cdr sh-pair)
+                         (get opts "timeout") (get opts "no-skip") (get opts "strict-skips") (get opts "verbose"))))))))
