@@ -297,7 +297,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src render-examples test test-quick test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-hw-leaves verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 test-os-capstone-dyn-pkg verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene check-perf-guard check-perf-guard-quick check-perf-guard-diff bisect-perf-guard setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-touch-kit test-touch-native-codegen test-browser test-ml-cpu test-ml-serve test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-touch-kit verify-browser verify-contracts verify-domains verify-zstd verify-codec verify-tv-x86 verify-fsm verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault test-otel-compiler test-otel-runtime test-otel verify-otel verify-train
+.PHONY: all check deps compiler compiler-fast tools render-src render-examples test test-quick test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-hw-leaves verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 test-os-capstone-dyn-pkg verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene check-perf-guard check-perf-guard-quick check-perf-guard-diff bisect-perf-guard setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-touch-kit test-touch-native-codegen test-browser test-ml-cpu test-ml-serve test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-touch-kit verify-browser verify-contracts verify-domains verify-zstd verify-codec verify-tv-x86 verify-fsm verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault test-otel-compiler test-otel-runtime test-otel verify-otel verify-train verify-vlm
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -2276,7 +2276,39 @@ verify-train: build/alien-compiler build/alien build/alien-run
 	done; \
 	./bench/verify/train/verify_lean.sh
 
-verify: all verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-tv-x86 verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-os-capstone verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-game verify-ml-mobile verify-os-whole-access verify-alienvault verify-otel verify-train
+# Verify AlienVLM Init-only Lean 4 arena, geometry/bijection/M-RoPE/allocator proofs,
+# and live 3-way Lean <-> Pure-Alien <-> C11 conformance bridge (zero .sh scripts).
+verify-vlm: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
+	for f in bench/verify/vlm/VlmArenaProofs.lean bench/verify/vlm/VlmGeometryProofs.lean bench/verify/vlm/diff_planner_check.lean; do \
+	  lean -DwarningAsError=true "$$f"; \
+	  build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file "$$f"; \
+	done; \
+	build/alien-run --lib-dir ext/ml/vlm bench/verify/vlm/check_vlm_conformance.aln; \
+	build/alien-run --lib-dir lib ext/ml/vlm/alien_vlm.aln; \
+	tmp_bin=$$(mktemp "$${TMPDIR:-/tmp}/vlm_c11_plan.XXXXXX"); \
+	tmp_obj=$$(mktemp "$${TMPDIR:-/tmp}/vlm_ffi.XXXXXX.o"); \
+	trap 'rm -f "$$tmp_bin" "$$tmp_obj"' EXIT; \
+	if command -v "$(CC)" >/dev/null 2>&1; then \
+	  $(CC) -std=c11 -Wall -Wextra -Werror -pedantic -Iext/ml/vlm bench/verify/vlm/check_c11_plan.c -o "$$tmp_bin"; \
+	  "$$tmp_bin"; \
+	else \
+	  echo "[SKIP] verify-vlm C11 conformance: $(CC) not found"; \
+	fi; \
+	./build/alien --compiler ./build/alien-compiler --no-macro-cache --lib-dir lib --file ext/ml/vlm/vlm_ffi.aln --lib --out-obj "$$tmp_obj"; \
+	if command -v nm >/dev/null 2>&1; then \
+	  for sym in vlm_smart_resize vlm_query_device_caps vlm_engine_create vlm_engine_destroy vlm_engine_load_model_dir vlm_seq_alloc vlm_seq_free vlm_engine_encode_images vlm_engine_prefill vlm_engine_decode; do \
+	    nm -u "$$tmp_obj" | grep -Eq "(^|[[:space:]])U[[:space:]]+_?$${sym}\$$"; \
+	  done; \
+	  echo "[OK] AlienVLM FFI ELF object compiled and all 10 C ABI imports verified"; \
+	else \
+	  echo "[SKIP] verify-vlm FFI import check: nm not found"; \
+	fi
+
+
+verify: all verify-acr verify-ml verify-crypto verify-mvc verify-domains verify-zstd verify-codec verify-tv-x86 verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-alien-s-extract verify-os-capstone verify-alienfs verify-aliennet verify-alienboot verify-alienhal verify-os-ui verify-interlock verify-audio-rt verify-game verify-ml-mobile verify-os-whole-access verify-alienvault verify-otel verify-train verify-vlm
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS="$${UPDATE_BENCH_DOCS:-1}" ./bench/verify/run_verify.aln
 

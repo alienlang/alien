@@ -1,0 +1,268 @@
+;;; vlm_planner.aln -- Pure Static VRAM Arena Planner, Binary64 smart_resize, & Page Allocator
+;;; Pure (--caps none) deterministic planner matching `ext/ml/vlm/vlm_arena_manifest.h`
+;;; and `bench/verify/vlm/diff_planner_check.lean`.
+
+(module vlm_planner
+  (export align-up-256
+          VlmPlan make-vlmplan
+          vlmplan-valid vlmplan-w-vit vlmplan-w-llm vlmplan-kv
+          vlmplan-a-persist vlmplan-a-work vlmplan-slab vlmplan-total
+          validate-qwen-cfg plan-qwen7b plan-siglip384
+          smart-resize-h smart-resize-w
+          check-siglip-chunks check-siglip-prod-alias)
+
+  (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  (def- min-i64 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  (def align-up-256 ((n i64)) -> i64
+    (if (fx<= n 0) 0
+      (fx* (fx/ (fx+ n 255) 256) 256)))
+
+  (struct VlmPlan
+    (valid i64)
+    (w-vit i64)
+    (w-llm i64)
+    (kv i64)
+    (a-persist i64)
+    (a-work i64)
+    (slab i64)
+    (total i64))
+
+  (def validate-qwen-cfg ((max-media i64) (max-batch i64) (max-pages i64)
+                          (max-prefill i64) (max-patches i64) (max-vis i64)
+                          (max-gen i64) (max-rope i64) (max-grid i64)) -> i64
+    (if (and (fx>= max-media 1) (fx<= max-media 64)
+             (fx>= max-batch 1) (fx<= max-batch 8)
+             (fx>= max-pages 1) (fx<= max-pages 2048)
+             (fx>= max-prefill 1) (fx<= max-prefill 8192)
+             (fx>= max-patches 1) (fx<= max-patches 16384)
+             (fx= (fxmod max-patches 4) 0)
+             (fx= max-vis (fx/ max-patches 4)) (fx<= max-vis 4096)
+             (fx>= max-gen 1) (fx<= max-gen 4096)
+             (fx>= max-rope 1) (fx<= max-rope 32768)
+             (fx>= max-grid 1) (fx<= max-grid 512))
+      1 0))
+
+  (def plan-qwen7b ((prec i64)) -> VlmPlan
+    (let* ((hv 1280) (iv 3424) (hl 3584) (il 18944) (kvl 512) (hm 5120)
+           (np 16384) (mv 4096) (sp 8192) (bm 8) (v 152064) (mib 1048576)
+           (vb (fx+ (align-up-256 (fx* hv 2))
+               (fx+ (align-up-256 (fx* (fx* 3 hv) (fx* hv 2)))
+               (fx+ (align-up-256 (fx* (fx* 3 hv) 2))
+               (fx+ (align-up-256 (fx* hv (fx* hv 2)))
+               (fx+ (align-up-256 (fx* hv 2))
+               (fx+ (align-up-256 (fx* hv 2))
+               (fx+ (align-up-256 (fx* (fx* 2 iv) (fx* hv 2)))
+               (fx+ (align-up-256 (fx* (fx* 2 iv) 2))
+               (fx+ (align-up-256 (fx* hv (fx* iv 2)))
+                    (align-up-256 (fx* hv 2))))))))))))
+           (lb (fx+ (align-up-256 (fx* hl 2))
+               (fx+ (align-up-256 (fx* (fx+ hl (fx* 2 kvl)) (fx* hl 2)))
+               (fx+ (align-up-256 (fx* (fx+ hl (fx* 2 kvl)) 2))
+               (fx+ (align-up-256 (fx* hl (fx* hl 2)))
+               (fx+ (align-up-256 (fx* hl 2))
+               (fx+ (align-up-256 (fx* (fx* 2 il) (fx* hl 2)))
+                    (align-up-256 (fx* hl (fx* il 2))))))))))
+           (w-vit0 (fx+ (align-up-256 (fx* hv (fx* 1176 2)))
+                   (fx+ (align-up-256 (fx* hv (fx* 592 2)))
+                   (fx+ (align-up-256 (fx* hv 2))
+                   (fx+ (align-up-256 (fx* hm (fx* hm 2)))
+                   (fx+ (align-up-256 (fx* hm 2))
+                   (fx+ (align-up-256 (fx* hl (fx* hm 2)))
+                   (fx+ (align-up-256 (fx* hl 2))
+                        (fx* 32 vb)))))))))
+           (w-llm0 (fx+ (align-up-256 (fx* v (fx* hl 2)))
+                   (fx+ (align-up-256 (fx* hl 2))
+                   (fx+ (align-up-256 (fx* v (fx* hl 2)))
+                        (fx* 28 lb)))))
+           (kv (align-up-256 (fx* 28 (fx* 2 (fx* 2048 (fx* 16 (fx* kvl 2)))))))
+           (a-persist
+             (fx+ (align-up-256 (fx* mv (fx* hl 2)))
+             (fx+ (align-up-256 (fx* 2 (fx* 32768 (fx* 64 4))))
+             (fx+ (align-up-256 (fx* 2 (fx* 512 (fx* 20 4))))
+             (fx+ (align-up-256 (fx* mv 4))
+             (fx+ (align-up-256 (fx* mv 4))
+             (fx+ (align-up-256 (fx* (fx+ (fx/ np 4) 1) 4))
+             (fx+ (align-up-256 (fx* (fx+ (fx/ np 4) 1) 4))
+             (fx+ (align-up-256 (fx* sp 4))
+             (fx+ (align-up-256 (fx* 3 (fx* sp 4)))
+             (fx+ (align-up-256 (fx* sp 8))
+             (fx+ (align-up-256 (fx* bm (fx* 2048 4)))
+             (fx+ (align-up-256 (fx* bm (fx* 4096 4)))
+                  (align-up-256 8192))))))))))))))
+           (vit-work
+             (fx+ (align-up-256 (fx* 64 mib))
+             (fx+ (align-up-256 (fx* 24 mib))
+             (fx+ (align-up-256 (fx* 20 mib))
+             (fx+ (align-up-256 (fx* np (fx* 1176 2)))
+             (fx+ (align-up-256 (fx* np (fx* hv 2)))
+             (fx+ (align-up-256 (fx* np (fx* hv 2)))
+             (fx+ (align-up-256 (fx* np (fx* 3 (fx* hv 2))))
+             (fx+ (align-up-256 (fx* 3 (fx* (fx+ np 128) (fx* hv 2))))
+             (fx+ (align-up-256 (fx* np (fx* hv 2)))
+             (fx+ (align-up-256 (fx* 4096 (fx* 2 (fx* iv 2))))
+             (fx+ (align-up-256 (fx* 4096 (fx* iv 2)))
+             (fx+ (align-up-256 (fx* mv (fx* hm 2)))
+                  (align-up-256 (fx* mv (fx* hl 2))))))))))))))))
+           (pre-work
+             (fx+ (align-up-256 (fx* sp (fx* hl 2)))
+             (fx+ (align-up-256 (fx* sp (fx* hl 2)))
+             (fx+ (align-up-256 (fx* sp (fx* (fx+ hl (fx* 2 kvl)) 2)))
+             (fx+ (align-up-256 (fx* (fx+ sp 128) (fx* hl 2)))
+             (fx+ (align-up-256 (fx* (fx+ sp 128) (fx* kvl 2)))
+             (fx+ (align-up-256 (fx* (fx+ sp 128) (fx* kvl 2)))
+             (fx+ (align-up-256 (fx* sp (fx* hl 2)))
+             (fx+ (align-up-256 (fx* 2048 (fx* 2 (fx* il 2))))
+             (fx+ (align-up-256 (fx* 2048 (fx* il 2)))
+             (fx+ (align-up-256 (fx* bm (fx* v 4)))
+                  (align-up-256 32768))))))))))))
+           (dec-work
+             (fx+ (align-up-256 (fx* bm (fx* hl 2)))
+             (fx+ (align-up-256 (fx* bm (fx* hl 2)))
+             (fx+ (align-up-256 (fx* bm (fx* (fx+ hl (fx* 2 kvl)) 2)))
+             (fx+ (align-up-256 (fx* bm (fx* 28 (fx* 32 (fx* 128 4)))))
+             (fx+ (align-up-256 (fx* bm (fx* 28 (fx* 32 4))))
+             (fx+ (align-up-256 (fx* bm (fx* hl 2)))
+             (fx+ (align-up-256 (fx* bm (fx* 2 (fx* il 2))))
+             (fx+ (align-up-256 (fx* bm (fx* il 2)))
+             (fx+ (align-up-256 (fx* bm (fx* v 4)))
+                  (align-up-256 32768)))))))))))
+           (a-work (max-i64 vit-work (max-i64 pre-work dec-work)))
+           (llm-lin (fx* 28 (fx+ (fx* (fx+ hl (fx* 2 kvl)) hl)
+                            (fx+ (fx* hl hl) (fx* 3 (fx* il hl))))))
+           (vit-lin (fx* 32 (fx+ (fx* 3 (fx* hv hv))
+                            (fx+ (fx* hv hv) (fx* 3 (fx* iv hv))))))
+           (scales (fx* 4 (fx+ (fx* 28 (fx+ (fx+ hl (fx* 2 kvl)) (fx+ (fx* 2 hl) (fx* 2 il))))
+                               (fx* 32 (fx+ (fx* 3 hv) (fx+ (fx* 2 hv) (fx* 2 iv)))))))
+           (fp8-ex (if (fx= prec 0) 0 (fx+ llm-lin (fx+ vit-lin (fx+ scales 56164352)))))
+           (w-base (if (fx= prec 1)
+                     (fx- (fx+ w-vit0 w-llm0) (fx* 2 (fx+ llm-lin vit-lin)))
+                     (fx+ w-vit0 w-llm0)))
+           (w-vit-out (if (fx= prec 1) w-base w-vit0))
+           (w-llm-out (if (fx= prec 1) 0 w-llm0))
+           (slab (fx+ w-base (fx+ kv (fx+ a-persist (fx+ a-work fp8-ex)))))
+           (ws (fx* 64 mib)))
+      (make-vlmplan 1 w-vit-out w-llm-out kv a-persist a-work slab (fx+ slab ws))))
+
+  (def plan-siglip384 () -> VlmPlan
+    (let* ((h 1152) (i 4304) (n (fx* 16 729)) (hp 1280) (mib 1048576)
+           (sb (fx+ (align-up-256 (fx* h 2))
+               (fx+ (align-up-256 (fx* h 2))
+               (fx+ (align-up-256 (fx* 3 (fx* h (fx* h 2))))
+               (fx+ (align-up-256 (fx* 3 (fx* h 2)))
+               (fx+ (align-up-256 (fx* h (fx* h 2)))
+               (fx+ (align-up-256 (fx* h 2))
+               (fx+ (align-up-256 (fx* h 2))
+               (fx+ (align-up-256 (fx* h 2))
+               (fx+ (align-up-256 (fx* i (fx* h 2)))
+               (fx+ (align-up-256 (fx* i 2))
+               (fx+ (align-up-256 (fx* h (fx* i 2)))
+                    (align-up-256 (fx* h 2))))))))))))))
+           (w-vit (fx+ (align-up-256 (fx* h (fx* 592 2)))
+                  (fx+ (align-up-256 (fx* h 2))
+                  (fx+ (align-up-256 (fx* 729 (fx* h 2)))
+                  (fx+ (align-up-256 (fx* h 2))
+                  (fx+ (align-up-256 (fx* h 2))
+                  (fx+ (align-up-256 (fx* h 2))
+                  (fx+ (align-up-256 (fx* 3 (fx* h (fx* h 2))))
+                  (fx+ (align-up-256 (fx* 3 (fx* h 2)))
+                  (fx+ (align-up-256 (fx* h (fx* h 2)))
+                  (fx+ (align-up-256 (fx* h 2))
+                  (fx+ (align-up-256 (fx* h 2))
+                  (fx+ (align-up-256 (fx* h 2))
+                  (fx+ (align-up-256 (fx* i (fx* h 2)))
+                  (fx+ (align-up-256 (fx* i 2))
+                  (fx+ (align-up-256 (fx* h (fx* i 2)))
+                  (fx+ (align-up-256 (fx* h 2))
+                       (fx* 27 sb))))))))))))))))))
+           (a-persist (fx+ (align-up-256 (fx* 16 (fx* h 2))) (align-up-256 (fx* 17 4))))
+           (a-work
+             (fx+ (align-up-256 (fx* 64 mib))
+             (fx+ (align-up-256 (fx* 24 mib))
+             (fx+ (align-up-256 (fx* 20 mib))
+             (fx+ (align-up-256 (fx* n (fx* 592 2)))
+             (fx+ (align-up-256 (fx* n (fx* h 2)))
+             (fx+ (align-up-256 (fx* n (fx* h 2)))
+             (fx+ (align-up-256 (fx* n (fx* 3 (fx* h 2))))
+             (fx+ (align-up-256 (fx* 3 (fx* (fx+ n 128) (fx* hp 2))))
+             (fx+ (align-up-256 (fx* n (fx* hp 2)))
+             (fx+ (align-up-256 (fx* n (fx* h 2)))
+             (fx+ (align-up-256 (fx* 4096 (fx* i 2)))
+             (fx+ (align-up-256 (fx* 2 (fx* n (fx* h 2))))
+                  (align-up-256 (fx* 16 (fx* (fx+ hp i) 2))))))))))))))))
+           (slab (fx+ w-vit (fx+ a-persist a-work)))
+           (ws (fx* 64 mib)))
+      (make-vlmplan 1 w-vit 0 0 a-persist a-work slab (fx+ slab ws))))
+
+  ;; Round-half-to-even for integer division n / factor (matching Python round(n / 28)).
+  (def- round-half-even-div ((n i64) (f i64)) -> i64
+    (let* ((q (fx/ n f))
+           (r (fxmod n f))
+           (r2 (fx* r 2)))
+      (cond
+        ((fx< r2 f) q)
+        ((fx> r2 f) (fx+ q 1))
+        ((fx= (fxmod q 2) 0) q)
+        (else (fx+ q 1)))))
+
+  (def- f64-floor-pos ((x f64)) -> i64
+    (let ((v (f64->int x)))
+      (if (fixnump v) (fx+ v 0) 0)))
+
+  (def- f64-ceil-pos ((x f64)) -> i64
+    (let ((q (f64-floor-pos x)))
+      (if (f64> x (f64 q)) (fx+ q 1) q)))
+
+  ;; Normative IEEE-754 binary64 smart_resize matching transformers 5.27.1 bit-for-bit.
+  (def- smart-resize-pair ((h i64) (w i64) (min-px i64) (max-px i64) (want-h i64)) -> i64
+    (if (or (fx<= h 0) (fx<= w 0) (fx<= min-px 0) (fx< max-px min-px)
+            (fx> (max-i64 h w) (fx* 200 (min-i64 h w))))
+      -1
+      (let* ((fac 28)
+             (hb0 (fx* (round-half-even-div h fac) fac))
+             (wb0 (fx* (round-half-even-div w fac) fac))
+             (hf (f64 h))
+             (wf (f64 w))
+             (area-f (f64* (f64 hb0) (f64 wb0)))
+             (ff 28.0))
+        (cond
+          ((f64< (f64 max-px) area-f)
+           (let* ((beta (f64sqrt (f64/ (f64* hf wf) (f64 max-px))))
+                  (hb (max-i64 fac (fx* (f64-floor-pos (f64/ (f64/ hf beta) ff)) fac)))
+                  (wb (max-i64 fac (fx* (f64-floor-pos (f64/ (f64/ wf beta) ff)) fac))))
+             (if (fx= want-h 1) hb wb)))
+          ((f64< area-f (f64 min-px))
+           (let* ((beta (f64sqrt (f64/ (f64 min-px) (f64* hf wf))))
+                  (hb (fx* (f64-ceil-pos (f64/ (f64* hf beta) ff)) fac))
+                  (wb (fx* (f64-ceil-pos (f64/ (f64* wf beta) ff)) fac)))
+             (if (fx= want-h 1) hb wb)))
+          (else (if (fx= want-h 1) hb0 wb0))))))
+
+  (def smart-resize-h ((h i64) (w i64) (min-px i64) (max-px i64)) -> i64
+    (smart-resize-pair h w min-px max-px 1))
+
+  (def smart-resize-w ((h i64) (w i64) (min-px i64) (max-px i64)) -> i64
+    (smart-resize-pair h w min-px max-px 0))
+
+  (def- check-siglip-loop ((b i64) (img-start i64)) -> i64
+    (if (fx>= img-start b) 1
+      (let* ((chunk-imgs (min-i64 4 (fx- b img-start)))
+             (m (fx* chunk-imgs 729))
+             (full-base (fx* img-start 729)))
+        (if (and (fx<= (fx+ full-base m) 11664) (fx<= m 4096))
+          (check-siglip-loop b (fx+ img-start chunk-imgs))
+          0))))
+
+  (def check-siglip-chunks ((b i64)) -> i64
+    (if (or (fx< b 1) (fx> b 16)) 0 (check-siglip-loop b 0)))
+
+  ;; Production SigLIP unchunked MLP alias check parameterized by (b, max-b):
+  ;; matches shared VlmSiglipWorkLayout in vlm_arena_manifest.h and diff_planner_check.lean.
+  (def check-siglip-prod-alias ((b i64) (max-b i64)) -> i64
+    (if (or (fx< max-b 1) (fx> max-b 16) (fx< b 1) (fx> b max-b)) 0
+      (let* ((nmax (fx* max-b 729))
+             (dead-split (align-up-256 (fx* 3 (fx* (fx+ nmax 128) (fx* 1280 2)))))
+             (dead-pad (align-up-256 (fx* nmax (fx* 1280 2))))
+             (dead-cap (fx+ dead-split dead-pad))
+             (need-bytes (fx* (fx* b 729) (fx* 4304 2))))
+        (if (fx<= need-bytes dead-cap) 1 0)))))

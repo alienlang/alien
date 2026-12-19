@@ -1,0 +1,54 @@
+;;; vlm_ckpt_plan.aln -- Pure Safetensors & Generation-Config Schema Validator (uses lib/sjson)
+;;; Pure (--caps none) validator for Qwen2.5-VL (requiring generation_config.json EOS/pad set)
+;;; and stock single-file SigLIP-SO400M-384 (allowlisting unused text_model.* / logit_* keys).
+
+(module vlm_ckpt_plan
+  (import sjson :as sj)
+  (export validate-qwen-gen-config validate-siglip-key-allowed validate-header-bounds)
+
+  ;; Validate every element in a decoded JSON EOS token array is an integer in [0, vocab_size).
+  (def- check-eos-vec ((v any) (idx i64) (n i64) (vocab-size i64)) -> i64
+    (if (fx>= idx n) 1
+      (let ((el (at v idx)))
+        (if (fixnump el)
+          (if (or (< el 0) (>= el vocab-size)) 0
+            (check-eos-vec v (fx+ idx 1) n vocab-size))
+          0))))
+
+  ;; Validate Qwen2.5-VL generation_config.json contains complete EOS stop set (1..8 ids) & pad_id.
+  (def validate-qwen-gen-config ((json-text str) (vocab-size i64)) -> i64
+    (if (fx<= vocab-size 0)
+      0
+      (let ((res (sj/decode json-text)))
+        (if (not (eq (car res) 'ok))
+          0
+          (let ((root (cdr res)))
+            (if (not (mapp root))
+              0
+              (let ((pad (get root "pad_token_id"))
+                    (eos (get root "eos_token_id")))
+                (cond
+                  ((or (not (fixnump pad)) (< pad 0) (>= pad vocab-size) (null eos))
+                   0)
+                  ((fixnump eos) (if (or (< eos 0) (>= eos vocab-size)) 0 1))
+                  ((vecp eos)
+                   (let ((n (len eos)))
+                     (if (or (< n 1) (> n 8)) 0 (check-eos-vec eos 0 n vocab-size))))
+                  (else 0)))))))))
+
+  ;; Allowlist check for stock single-file SigLIP checkpoints (text_model.* & logit_* ignored).
+  (def validate-siglip-key-allowed ((key str)) -> i64
+    (let ((n (len key)))
+      (cond
+        ((and (fx>= n 13) (= (sub key 0 13) "vision_model.")) 1)
+        ((and (fx>= n 11) (= (sub key 0 11) "text_model.")) 2)
+        ((or (= key "logit_scale") (= key "logit_bias")) 2)
+        (else 0))))
+
+  ;; Overflow-free subtraction-form file byte interval check against 64 MiB header cap & shard size.
+  (def validate-header-bounds ((header-len i64) (file-size i64) (off0 i64) (off1 i64)) -> i64
+    (if (or (fx<= header-len 0) (fx> header-len 67108864)
+            (fx< file-size 8) (fx> header-len (fx- file-size 8))
+            (fx< off0 0) (fx< off1 off0)
+            (fx> off1 (fx- (fx- file-size 8) header-len)))
+      0 1)))
