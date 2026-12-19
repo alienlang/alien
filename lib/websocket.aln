@@ -520,12 +520,39 @@
         (mask-u8-56 (u8-vec-set-u56 d7 (fx+ dp 49) (fxxor (u8-vec-u56-at src (fx+ p 49)) m1))
                     (fx+ dp 56) src (fx+ p 56) lim m0))))
 
+  ;; Doubles filled prefix m[0..have) across m[0..need) via disjoint self-copies (O(log need) SIMD copies).
+  (def- fill-mask-pow2 ((m !u8-vec) (have i64) (need i64)) -> u8-vec
+    (if (fx>= have need)
+      m
+      (let ((step (if (fx< (fx- need have) have) (fx- need have) have)))
+        (fill-mask-pow2 (u8-vec-copy m have m 0 step) (fx+ have step) need))))
+
+  ;; Unit-stride offset-indexed XOR tile: auto-vectorizes to 64-wide AVX-512BW vpxorq %zmm (32B AVX2, 16B SSE2/NEON/Wasm SIMD128).
+  (def- mask-u8-xor-tile ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (m u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      dst
+      (mask-u8-xor-tile (u8-vec-set dst (fx+ doff i) (fxxor (u8-vec-ref src (fx+ soff i)) (u8-vec-ref m i)))
+                        doff src soff m (fx+ i 1) n)))
+
+  ;; Applies repeating-key mask m[0..mlen) across src[soff..soff+rem) into dst[doff..doff+rem) in L1d-hot tiles.
+  (def- mask-u8-tiled ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (m u8-vec) (mlen i64) (rem i64)) -> !u8-vec
+    (if (fx<= rem 0)
+      dst
+      (let ((chunk (if (fx< rem mlen) rem mlen)))
+        (mask-u8-tiled (mask-u8-xor-tile dst doff src soff m 0 chunk)
+                       (fx+ doff chunk) src (fx+ soff chunk) m mlen (fx- rem chunk)))))
+
   ;; Zero-copy XOR masks src[soff..soff+n) with 32-bit LE key k directly into dst[doff..doff+n).
   (def ws-mask-u8 ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (n i64) (k i64)) -> !u8-vec
-    (cond
-      ((or (fx<= n 0) (fx< doff 0) (fx< soff 0) (fx> n (fx- (u8-vec-len dst) doff)) (fx> n (fx- (u8-vec-len src) soff))) dst)
-      ((fx= (fxand k 4294967295) 0) (u8-vec-copy dst doff src soff n))
-      (t (mask-u8-56 dst doff src soff (fx- (fx+ soff n) 57) (mask-word (fxand k 4294967295) 0)))))
+    (let ((ku (fxand k 4294967295)))
+      (cond
+        ((or (fx<= n 0) (fx< doff 0) (fx< soff 0) (fx> n (fx- (u8-vec-len dst) doff)) (fx> n (fx- (u8-vec-len src) soff))) dst)
+        ((fx= ku 0) (u8-vec-copy dst doff src soff n))
+        ((and (fx>= n 256) (not (eq dst src)))
+         (let* ((mlen (if (fx< n 8192) (fxand (fx+ n 3) -4) 8192))
+                (m (fill-mask-pow2 (u8-vec-set-u32 (u8-vec-make mlen 0) 0 ku) 4 mlen)))
+           (mask-u8-tiled dst doff src soff m mlen n)))
+        (t (mask-u8-56 dst doff src soff (fx- (fx+ soff n) 57) (mask-word ku 0))))))
 
   ;; Writes one minimal RFC 6455 masked frame carrying src[start..end) with 32-bit LE key k directly into dst[doff..).
   (def ws-frame-write-u8 ((dst !u8-vec) (doff i64) (fin bool) (rsv i64) (op i64) (src u8-vec) (start i64) (end i64) (k i64)) -> !u8-vec
@@ -751,16 +778,16 @@
 
   ;; Next state for octet b in state st (8 is sticky).
   (def- utf8-next ((st i64) (b i64)) -> i64
-    (case st
-      ((0) (utf8-lead b))
-      ((1) (if (and (fx>= b 128) (fx<= b 191)) 0 8))
-      ((2) (if (and (fx>= b 128) (fx<= b 191)) 1 8))
-      ((3) (if (and (fx>= b 128) (fx<= b 191)) 2 8))
-      ((4) (if (and (fx>= b 160) (fx<= b 191)) 1 8))
-      ((5) (if (and (fx>= b 128) (fx<= b 159)) 1 8))
-      ((6) (if (and (fx>= b 144) (fx<= b 191)) 2 8))
-      ((7) (if (and (fx>= b 128) (fx<= b 143)) 2 8))
-      (else 8)))
+    (cond
+      ((fx= st 0) (utf8-lead b))
+      ((fx= st 1) (if (and (fx>= b 128) (fx<= b 191)) 0 8))
+      ((fx= st 2) (if (and (fx>= b 128) (fx<= b 191)) 1 8))
+      ((fx= st 3) (if (and (fx>= b 128) (fx<= b 191)) 2 8))
+      ((fx= st 4) (if (and (fx>= b 160) (fx<= b 191)) 1 8))
+      ((fx= st 5) (if (and (fx>= b 128) (fx<= b 159)) 1 8))
+      ((fx= st 6) (if (and (fx>= b 144) (fx<= b 191)) 2 8))
+      ((fx= st 7) (if (and (fx>= b 128) (fx<= b 143)) 2 8))
+      (t 8)))
 
   ;; Advances an incomplete 3/4-byte UTF-8 boundary tail over at most 2 trailing bytes without recursing to utf8-run0.
   (def- utf8-tail ((st i64) (s str) (i i64) (n i64)) -> i64
