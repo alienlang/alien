@@ -1,5 +1,6 @@
 ;;; Adaptive likelihood tempering with systematic resampling and Metropolis or HMC rejuvenation.
 (module bayes_smc
+  (import math_tabs :as mt)
   (import bayes_limits :as b)
   (import ml.math_pure :as m)
   (import result :as r)
@@ -52,6 +53,34 @@
       ((fx< i n) (if (fin? (f64-vec-ref v i)) (fin-vec? v (fx+ i 1) n) nil))
       (t t)))
 
+  ;; Inline 4-lane finiteness check for SMC n=4 hot path (1 bounds check at lane 3, 0 function call!).
+  (defmacro fin4? (v)
+    `(let* ((v# ,v)
+            (a3# (f64-vec-ref v# 3)) (a0# (f64-vec-ref v# 0))
+            (a1# (f64-vec-ref v# 1)) (a2# (f64-vec-ref v# 2)))
+       (f64= (f64+ (f64+ (f64- a0# a0#) (f64- a1# a1#)) (f64+ (f64- a2# a2#) (f64- a3# a3#))) 0.0)))
+
+  ;; Core 64-entry table + degree-5 Estrin exp(y) for y in [-708, 0] (constants first -> 0 movsd copies, <= 1.5 ULP, 0 FMA).
+  (def- exp-core ((y f64)) -> f64
+    (let* ((tab (mt/exp64-tab))
+           (s (f64+ (f64* 92.33248261689366 y) 6755399441055744.0))
+           (k (f64- s 6755399441055744.0))
+           (r (f64- (f64- y (f64* 0.01083042469326756 k)) (f64* 2.9815858269852933e-12 k)))
+           (ki (f64->bits s))
+           (j (fxshl (u64-fix (u64-and ki 63)) 3))
+           (sc (bits->f64 (u64+ (bytes-u64-at tab j) (u64-shl (u64-shr ki 6) 52))))
+           (r2 (f64* r r))
+           (q (f64+ (f64* (f64+ (f64+ (f64* 0.16666666666666666 r) 0.5)
+                                (f64* (f64+ (f64* 0.008333333333333333 r) 0.041666666666666664) r2)) r2) r)))
+      (f64+ (f64* q sc) sc)))
+
+  ;; Fast FMA-free exp(x) for x <= 0 (single exp-core -> compact Wasm32, call-free -> 0 XMM spills, <= 1.8 ULP).
+  (def- exp-neg-strict ((x f64)) -> f64
+    (if (f64< x -746.0) 0.0
+      (let* ((sub (f64< x -708.0))
+             (v (exp-core (if sub (f64+ x 512.0) x))))
+        (if sub (f64* v 4.377491037053051e-223) v))))
+
   ;; Same reflected uniform as b/rng-uniform, rebuilt from the fixnum b/rng-bits60 without cross-module boxing.
   (def- unif ((s b/BayesRng)) -> f64 (bits-unif-m (b/rng-bits60 s)))
 
@@ -71,6 +100,8 @@
   ;; Holds immutable SMC parameters for both RW (hmc-steps = 0) and HMC (hmc-steps > 0) flat-bank execution.
   (struct SmcCfg (prior Density) (like Density) (gprior b/GaussianTarget) (glike b/GaussianTarget)
                  (hmc-steps i64) (scale f64) (moves i64) (n i64) (sch Schedule))
+  ;; Holds per-stage RW-MH parameters including beta so rw-moves-one! stays <= 8 args (ZERO f64 boxing/TLS spills!).
+  (struct RwStage (prior Density) (like Density) (scale f64) (beta f64) (moves i64) (n i64) (k i64))
 
   ;; Validates a bounded tuning policy without evaluating the model.
   (def- fields? ((stages int) (moves int) (ess f64) (scale f64)) -> bool
@@ -94,12 +125,12 @@
   ;; Rejects invalid bank geometry and bounds all bisections, flat tail buffers, and Markov steps before allocation.
   (def- bounds? ((cells i64) (n i64) (cap i64) (moves i64) (cost i64) (l b/BayesLimits)) -> bool
     (let ((room (b/cell-cap l)) (work (b/work-cap l)))
-      (and (fx<= (fx+ cells 5) room) (fx<= (fx+ (fx/ cells n) 4) room) (fx<= (fx+ cap 1) room)
+      (and (fx<= (fx+ (fx+ cells (fxshl (fx/ cells n) 1)) 5) room) (fx<= (fx+ (fx/ cells n) 4) room) (fx<= (fx+ cap 1) room)
            (fx>= (fx/ cells n) 2) (fx= (fxmod cells n) 0)
            (b/fits? (fx/ cells n) cap work)
            (b/fits? (fx* (fx/ cells n) cap) (fx+ 45 (fx* n (fx+ 3 (fx* cost moves)))) work))))
 
-  ;; Copies one contiguous slice src[at0..at0+n) into out[dst0..dst0+n) (fast 4-lane path for n=4, __pwf!).
+  ;; Copies one contiguous slice src[at0..at0+n) into out[dst0..dst0+n) (fast 4-lane path for gather-rows! n=4, __pwf!).
   (def- copy-row! ((out !f64-vec) (src &f64-vec) (dst0 i64) (at0 i64) (j i64) (n i64)) -> !f64-vec
     (cond
       ((and (fx= j 0) (fx= n 4))
@@ -110,6 +141,11 @@
       ((fx< j n)
        (copy-row! (f64-vec-set out (fx+ dst0 j) (f64-vec-ref src (fx+ at0 j))) src dst0 at0 (fx+ j 1) n))
       (t out)))
+
+  ;; Pure step-1 __pwf copy of k doubles src[soff..soff+k) -> dst[doff..doff+k) (auto-vectorizes to AVX-512 %zmm!).
+  (def- copy-slice! ((dst !f64-vec) (src &f64-vec) (doff i64) (soff i64) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i k) dst
+      (copy-slice! (f64-vec-set dst (fx+ doff i) (f64-vec-ref src (fx+ soff i))) src doff soff (fx+ i 1) k)))
 
   ;; Copies a contiguous prefix src[0..n) into a fresh f64-vec (out param-0 __pwf + AVX2).
   (def- slice-copy! ((out !f64-vec) (src &f64-vec) (j i64) (n i64)) -> f64-vec
@@ -141,7 +177,7 @@
     `(let* ((ll# (f64-vec-ref ,lls ,j)) (diff# (f64- ll# ,peak)))
        (m/exp (if (fin? diff#) (f64* ,delta diff#) (f64- (f64* ,delta ll#) (f64* ,delta ,peak))))))
 
-  ;; Unboxed __pwf weight+derivative accumulator writing (S1, S2, T1, T2) into wts[k..k+3] (ZERO f64 boxing!).
+  ;; Unboxed __pwf weight+derivative accumulator writing (S1, S2, T1, T2) into wts[k..k+3] via fast exp-neg-strict (ZERO boxing!).
   (def- moments-deriv! ((wts !f64-vec) (diffs &f64-vec) (i i64) (k i64) (delta f64)
                         (s1 f64) (s2 f64) (t1 f64) (t2 f64)) -> !f64-vec
     (if (fx>= i k)
@@ -149,16 +185,16 @@
       (let* ((d (f64-vec-ref diffs i)) (arg (f64* delta d)))
         (if (f64< arg -746.0)
           (moments-deriv! wts diffs (fx+ i 1) k delta s1 s2 t1 t2)
-          (let* ((w (m/exp arg)) (w2 (f64* w w)))
+          (let* ((w (exp-neg-strict arg)) (w2 (f64* w w)))
             (moments-deriv! wts diffs (fx+ i 1) k delta
               (f64+ s1 w) (f64+ s2 w2) (f64+ t1 (f64* d w)) (f64+ t2 (f64* d w2))))))))
 
-  ;; Fills final resampling weights wts[0..k) and writes (S1, S2) into wts[k..k+1] (param-0 __pwf).
+  ;; Fills final resampling weights wts[0..k) and writes (S1, S2) into wts[k..k+1] via fast exp-neg-strict (param-0 __pwf).
   (def- fill-wts-fast! ((wts !f64-vec) (diffs &f64-vec) (delta f64) (i i64) (k i64)
                         (s1 f64) (s2 f64)) -> !f64-vec
     (if (fx>= i k) (f64-vec-set (f64-vec-set wts (fx+ k 1) s2) k s1)
       (let* ((arg (f64* delta (f64-vec-ref diffs i)))
-             (w (if (f64< arg -746.0) 0.0 (m/exp arg))))
+             (w (if (f64< arg -746.0) 0.0 (exp-neg-strict arg))))
         (fill-wts-fast! (f64-vec-set wts i w) diffs delta (fx+ i 1) k (f64+ s1 w) (f64+ s2 (f64* w w))))))
 
   ;; Overflow-safe weight fill wts[0..k) and writes (S1, S2) into wts[k..k+1] (param-0 __pwf).
@@ -347,44 +383,63 @@
         ((r/Err msg) (r/Err msg))
         ((r/Ok y) (hmc-moves-one prior like zero eps steps (car y) beta (cdr y) (fx- left 1))))))
 
-  ;; Writes RW-MH particle completion metadata into yq's 5 tail slots [tb..tb+4] (high-index-first -> 1 check!).
-  (def- rw-store-tail! ((yq !f64-vec) (tb0 i64) (cp f64) (cl f64) (h i64) (l i64) (rc-chg i64)) -> !f64-vec
+  ;; Writes final RW-MH stage state [u32(h), u32(l), u32(rc)] into yq[tb+2..tb+4] (called once per stage).
+  (def- rw-store-end! ((yq !f64-vec) (tb0 i64) (h i64) (l i64) (rc i64)) -> !f64-vec
     (let* ((tb (fxand tb0 33554431))
-           ((y1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set yq (fx+ tb 4) (u32->f64 rc-chg)) tb cp) (fx+ tb 1) cl)))
-      (f64-vec-set (f64-vec-set y1 (fx+ tb 2) (u32->f64 h)) (fx+ tb 3) (u32->f64 l))))
+           ((y1 !f64-vec) (f64-vec-set (f64-vec-set yq (fx+ tb 4) (u32->f64 rc)) (fx+ tb 2) (u32->f64 h))))
+      (f64-vec-set y1 (fx+ tb 3) (u32->f64 l))))
 
-  ;; Lean 6-GPR + 3-XMM single-return RW-MH particle loop (ZERO values boxing, ZERO TLS spills!).
-  ;; om = (left << 26) | (chg << 25) | off; writes [cp, cl, u32(h), u32(l), u32((rc << 1) | chg)] to yq tail.
-  (def- rw-moves-one! ((yq !f64-vec) (cfg SmcCfg) (cur f64-vec) (om i64) (h i64) (l i64)
-                       (beta f64) (cp f64) (cl f64)) -> !f64-vec
-    (let* ((left (fxshr om 26)) (chg (fxand (fxshr om 25) 1)) (off (fxand om 33554431))
-           (n (smccfg-n cfg)) (tb (fx- (f64-vec-len yq) 5)))
+  ;; Non-inlined __pwf 1-pass commit for n=4: writes cur[0..3] -> yq[off..off+3] and (np, nl) -> yq[ip, il] in 1 call!
+  (def- rw-commit4! ((yq !f64-vec) (cur f64-vec) (off0 i64) (ip0 i64) (il0 i64) (np f64) (nl f64)) -> !f64-vec
+    (if (fx< off0 0) (rw-commit4! yq cur 0 ip0 il0 np nl)
+      (let* ((off (fxand off0 33554431)) (ip (fxand ip0 33554431)) (il (fxand il0 33554431))
+             (_l (f64-vec-ref yq il)) (_p (f64-vec-ref yq ip)) (_o (f64-vec-ref yq (fx+ off 3)))
+             (v3 (f64-vec-ref cur 3)) (v0 (f64-vec-ref cur 0)) (v1 (f64-vec-ref cur 1)) (v2 (f64-vec-ref cur 2))
+             ((y1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set yq il nl) ip np) (fx+ off 3) v3)))
+        (f64-vec-set (f64-vec-set (f64-vec-set y1 off v0) (fx+ off 1) v1) (fx+ off 2) v2))))
+
+  ;; Single fused 6-GPR + 2-XMM RW-MH stage driver over all k particles (ZERO boxing, 1 commit per particle, 0 per-move copy!).
+  ;; pm = (pidx << 27) | (left << 1) | chg. Starts with cur = dummy, left = moves, chg = 0.
+  (def- rw-stage-go! ((yq !f64-vec) (sc RwStage) (cur f64-vec) (pm i64) (h i64) (l i64) (cp f64) (cl f64)) -> !f64-vec
+    (let* ((pidx (fxshr pm 27)) (left (fxand (fxshr pm 1) 67108863)) (chg (fxand pm 1))
+           (k (rwstage-k sc)) (n (rwstage-n sc)) (sz (fx* k n)) (tb (fx+ sz (fxshl k 1))))
       (if (fx<= left 0)
-        (let (((y1 !f64-vec) (if (fx= chg 1) (copy-row! yq cur off 0 0 n) yq)))
-          (rw-store-tail! y1 tb cp cl h l chg))
+        (let* (((y1 !f64-vec)
+                (if (fx= chg 1)
+                  (if (fx= n 4)
+                    (rw-commit4! yq cur (fxshl pidx 2) (fx+ sz pidx) (fx+ (fx+ sz k) pidx) cp cl)
+                    (f64-vec-set (f64-vec-set (copy-row! yq cur (fx* pidx n) 0 0 n) (fx+ (fx+ sz k) pidx) cl)
+                      (fx+ sz pidx) cp))
+                  yq))
+               (nxt (fx+ pidx 1)))
+          (if (fx>= nxt k)
+            (rw-store-end! y1 tb h l 0)
+            (let ((np0 (f64-vec-ref y1 (fx+ sz nxt))) (nl0 (f64-vec-ref y1 (fx+ (fx+ sz k) nxt))))
+              (rw-stage-go! y1 sc cur (fxor (fxshl nxt 27) (fxshl (rwstage-moves sc) 1)) h l np0 nl0))))
         (let* ((q (if (fx= chg 1)
-                    (b/normal-axpy-at! (f64-vec-make n 0.0) cur 0 (smccfg-scale cfg) h l)
-                    (b/normal-axpy-at! (f64-vec-make n 0.0) yq off (smccfg-scale cfg) h l)))
+                    (b/normal-axpy-at! (f64-vec-make n 0.0) cur 0 (rwstage-scale sc) h l)
+                    (b/normal-axpy-at! (f64-vec-make n 0.0) yq (fx* pidx n) (rwstage-scale sc) h l)))
                (z2 (u64+ (u64-or (u64-shl h 32) l) (u64* (u64 (fx+ (fxshl n 1) 1)) 11400714819323198485)))
                (h2 (u64-fix (u64-shr z2 32))) (l2 (u64-fix (u64-and z2 4294967295)))
-               (om-rej (fxor (fxshl (fx- left 1) 26) (fxor (fxshl chg 25) off))))
-          (if (not (fin-vec? q 0 n))
-            (rw-moves-one! yq cfg cur om-rej h2 l2 beta cp cl)
-            (let ((p (funcall (smccfg-prior cfg) q)))
+               (pm-rej (fxor (fxshl pidx 27) (fxor (fxshl (fx- left 1) 1) chg)))
+               (q-ok (if (fx= n 4) (fin4? q) (fin-vec? q 0 n))))
+          (if (not q-ok)
+            (rw-stage-go! yq sc cur pm-rej h2 l2 cp cl)
+            (let ((p (f64+ (funcall (rwstage-prior sc) q) -0.0)))
               (cond
-                ((not (log-mass? p)) (rw-store-tail! yq tb cp cl h2 l2 2))
-                ((not (fin? p)) (rw-moves-one! yq cfg cur om-rej h2 l2 beta cp cl))
-                (t (let ((ll (funcall (smccfg-like cfg) q)))
+                ((not (log-mass? p)) (rw-store-end! yq tb h2 l2 1))
+                ((not (fin? p)) (rw-stage-go! yq sc cur pm-rej h2 l2 cp cl))
+                (t (let ((ll (f64+ (funcall (rwstage-like sc) q) -0.0)))
                      (cond
-                       ((not (log-mass? ll)) (rw-store-tail! yq tb cp cl h2 l2 4))
-                       ((not (fin? ll)) (rw-moves-one! yq cfg cur om-rej h2 l2 beta cp cl))
-                       (t (let ((ratio (density-ratio-f cp cl p ll beta)))
+                       ((not (log-mass? ll)) (rw-store-end! yq tb h2 l2 2))
+                       ((not (fin? ll)) (rw-stage-go! yq sc cur pm-rej h2 l2 cp cl))
+                       (t (let ((ratio (density-ratio-f cp cl p ll (rwstage-beta sc))))
                             (cond
                               ((or (f64> ratio 0.0)
                                    (f64> ratio (b/fast-log-unit (bits-unif-m (sm-mix60-u64 z2)))))
-                               (rw-moves-one! yq cfg q (fxor (fxshl (fx- left 1) 26) (fxor 33554432 off)) h2 l2 beta p ll))
-                              ((f64= ratio ratio) (rw-moves-one! yq cfg cur om-rej h2 l2 beta cp cl))
-                              (t (rw-store-tail! yq tb cp cl h2 l2 6)))))))))))))))
+                               (rw-stage-go! yq sc q (fxor (fxshl pidx 27) (fxor (fxshl (fx- left 1) 1) 1)) h2 l2 p ll))
+                              ((f64= ratio ratio) (rw-stage-go! yq sc cur pm-rej h2 l2 cp cl))
+                              (t (rw-store-end! yq tb h2 l2 3)))))))))))))))
 
   ;; Maps an unboxed RW-MH error code back to the exact contract error message.
   (def- rw-err-msg ((rc i64)) -> str
@@ -395,7 +450,7 @@
 
   ;; Single self-tail-recursive flat SMC driver for both RW (hmc-steps=0) and HMC (hmc-steps>0) (O(1) Wasm32 stack!).
   ;; phase: -2 = init prior bank [0..k), -1 = stage tempering & resample, >= 0 = rejuvenate particle pidx.
-  ;; xq/yq have length k*n + 5 (last 5 lanes hold rw-moves-one! return tail; sliced back to k*n on SmcFit return).
+  ;; xq/yq have length k*n + 2*k + 5 (trailing p/ll + rw-stage-go! return tail; sliced back to k*n on SmcFit return).
   (def- smc-loop! ((cfg SmcCfg) (phase i64) (pidx i64) (stage i64) (beta f64) (logz f64)
                    (h i64) (l i64) (xq !f64-vec) (xp !f64-vec) (xl !f64-vec)
                    (yq !f64-vec) (yp !f64-vec) (yl !f64-vec)
@@ -457,20 +512,19 @@
         ((fx>= pidx k)
          (smc-loop! cfg -1 0 stage beta logz h l yq yp yl xq xp xl wts diffs idx path hist dummy))
         ((fx= hst 0)
-         (let* ((off (fx* pidx n)) (cp0 (f64-vec-ref yp pidx)) (cl0 (f64-vec-ref yl pidx))
-                ((yq1 !f64-vec) (rw-moves-one! yq cfg dummy (fxor (fxshl (smccfg-moves cfg) 26) off) h l beta cp0 cl0))
-                (tb (fx* k n))
-                (rc-chg (f64->u32 (f64-vec-ref yq1 (fx+ tb 4))))
-                (rc (fxshr rc-chg 1))
+         (let* ((sz (fx* k n)) (tb (fx+ sz (fxshl k 1)))
+                (sc (make-RwStage (smccfg-prior cfg) (smccfg-like cfg) (smccfg-scale cfg) beta (smccfg-moves cfg) n k))
+                ((yq0a !f64-vec) (copy-slice! yq yp sz 0 0 k))
+                ((yq0b !f64-vec) (copy-slice! yq0a yl (fx+ sz k) 0 0 k))
+                (cp0 (f64-vec-ref yq0b sz)) (cl0 (f64-vec-ref yq0b (fx+ sz k)))
+                ((yq1 !f64-vec) (rw-stage-go! yq0b sc dummy (fxshl (smccfg-moves cfg) 1) h l cp0 cl0))
+                (rc (f64->u32 (f64-vec-ref yq1 (fx+ tb 4))))
                 (h1 (f64->u32 (f64-vec-ref yq1 (fx+ tb 2))))
                 (l1 (f64->u32 (f64-vec-ref yq1 (fx+ tb 3)))))
-           (cond
-             ((fx> rc 0) (r/Err (rw-err-msg rc)))
-             ((fx= (fxand rc-chg 1) 1)
-              (let ((np (f64-vec-ref yq1 tb)) (nl (f64-vec-ref yq1 (fx+ tb 1))))
-                (smc-loop! cfg 0 (fx+ pidx 1) stage beta logz h1 l1 xq xp xl
-                  yq1 (f64-vec-set yp pidx np) (f64-vec-set yl pidx nl) wts diffs idx path hist dummy)))
-             (t (smc-loop! cfg 0 (fx+ pidx 1) stage beta logz h1 l1 xq xp xl yq1 yp yl wts diffs idx path hist dummy)))))
+           (if (fx> rc 0) (r/Err (rw-err-msg rc))
+             (let* (((yp1 !f64-vec) (copy-slice! yp yq1 0 sz 0 k))
+                    ((yl1 !f64-vec) (copy-slice! yl yq1 0 (fx+ sz k) 0 k)))
+               (smc-loop! cfg -1 0 stage beta logz h1 l1 yq1 yp1 yl1 xq xp xl wts diffs idx path hist dummy)))))
         (t
          (let* ((off (fx* pidx n))
                 (q0 (copy-row! (f64-vec-make n 0.0) yq 0 off 0 n))
@@ -496,10 +550,11 @@
   (def- launch-smc ((cfg SmcCfg) (bank f64-vec) (size i64) (k i64) (cap i64) (seed i64)
                     (dummy f64-vec)) -> (r/Result SmcFit str)
     (let* ((s0 (b/rng-from-seed seed))
-           ((xq0 !f64-vec) (copy-row! (f64-vec-make (fx+ size 5) 0.0) bank 0 0 0 size)))
+           (bsz (fx+ (fx+ size (fxshl k 1)) 5))
+           ((xq0 !f64-vec) (copy-row! (f64-vec-make bsz 0.0) bank 0 0 0 size)))
       (smc-loop! cfg -2 0 0 0.0 0.0 (b/bayesrng-hi s0) (b/bayesrng-lo s0)
         xq0 (f64-vec-make k 0.0) (f64-vec-make k 0.0)
-        (f64-vec-make (fx+ size 5) 0.0) (f64-vec-make k 0.0) (f64-vec-make k 0.0)
+        (f64-vec-make bsz 0.0) (f64-vec-make k 0.0) (f64-vec-make k 0.0)
         (f64-vec-make (fx+ k 4) 0.0) (f64-vec-make k 0.0) (i32-vec-make k 0)
         (f64-vec-make (fx+ cap 1) 0.0) (f64-vec-make cap 0.0) dummy)))
 
