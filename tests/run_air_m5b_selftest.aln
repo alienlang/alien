@@ -596,6 +596,7 @@
     "src/xa_comp_mod_obj.aln"
     "src/xa_comp_mod_lib_rt.aln"
     "src/xa_comp_mod_freestanding.aln"
+    "src/xa_opt_notes.aln"
     "src/xa_comp_modscope.aln"
     "src/xa_comp_word.aln"
     "src/xa_comp_aead_x64.aln"

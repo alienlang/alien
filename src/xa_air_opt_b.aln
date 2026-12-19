@@ -1313,17 +1313,7 @@
       (if (and (not (null ent))
                (fx= (xa-list-len (cdr args)) (xa-list-len (xa-air-fn-params (car ent))))
                (xa-air-ipa-fix-args-ok-p (cdr args) 0 (cdr ent) blks vt inc-m))
-        (let* ((cl-m (nth 0 st)) (fm (nth 1 st)) (clones (nth 2 st)) (cnt (nth 3 st))
-               (existing (get cl-m cn)))
-          (cond
-            ((not (null existing))
-             (list (xa-air-mk-term "tailcall" (cons (list 'imm-sym existing) (cdr args)) (xa-air-term-src term) attrs) st t))
-            ((fx>= cnt 64) (list term st nil))
-            (t
-             (let* ((new-nm (xa-air-ipa-fix-fresh-name cn 0 fm))
-                    (cfn (xa-air-ipa-fix-make-clone (car ent) (cdr ent) new-nm))
-                    (nst (list (put cl-m cn new-nm) (put fm new-nm cfn) (cons cfn clones) (fx+ cnt 1))))
-               (list (xa-air-mk-term "tailcall" (cons (list 'imm-sym new-nm) (cdr args)) (xa-air-term-src term) attrs) nst t)))))
+        (xa-on-ipa-fix-tc-step term caller-nm cn ent args attrs st)
         (list term st nil)))))
 ;;; ============================================================================
 ;;; Mutual Tail-Call Trampoline Fusion (xa-air-opt-h-fuse-mutual-tc-fns)
@@ -1831,13 +1821,9 @@
       fn
       (let ((sp (xa-air-lv-fs-scan blocks 0 nb (xa-air-fn-blkidx fn) (xa-air-fn-valtbl fn))))
         (if (null sp) fn (xa-air-lv-fs-apply fn sp))))))
-;; Combined SIMD vectorization phase: runs `xa-air-opt-loop-vec-phase` plus 2-wide `f64` early-exit search vectorization.
+;; Combined SIMD vectorization phase: runs `xa-air-opt-loop-vec-phase-c-on` plus 2-wide `f64` early-exit search vectorization (relocated core `xa-air-opt-loop-vec-phase-all-c-on` in `src/xa_opt_notes.aln`).
 (def xa-air-opt-loop-vec-phase-all (fn done cnt lim cache)
-  (let ((pv0 (xa-air-opt-loop-vec-phase-c fn done cnt lim cache)))
-    (if (xa-air-opt-licm-tag-p (xa-air-fn-attrs (nth 0 pv0)) "acr-preempt")
-      pv0
-      (let ((fs (xa-air-opt-lv-f64-search-fn (nth 0 pv0))))
-        (if (eq fs (nth 0 pv0)) pv0 (list fs (nth 1 pv0) (fx+ (nth 2 pv0) 1) nil))))))
+  (xa-air-opt-loop-vec-phase-all-c-on fn done cnt lim cache nil))
 ;;; ============================================================================
 ;;; Post-Loop AIR-L Single-Caller Pure Read-Only Leaf-Loop Inlining
 ;;; ============================================================================
@@ -1902,11 +1888,8 @@
       (xa-air-l-inl-cands (cdr fns) cnts
         (if (and (fx>= ni 0) (or (fx= sites 1) (and (fx<= sites 2) (fx<= ni 40)) (fx<= ni 28))) (put acc nm (cons fn ni)) acc)))))
 
-;; Inline single-caller pure read-only AIR-L leaf loops into `-O2` callers right before PWF.
-(def xa-air-opt-l-inline-ro-loop-fns (fns)
-  (let* ((cnts (xa-air-opt-ll-cnt-fns fns (map)))
-         (cands (xa-air-l-inl-cands fns cnts (map))))
-    (if (fx= (map-len cands) 0) fns (xa-air-opt-ll-map-fns fns cands nil))))
+;; Inline single-caller pure read-only AIR-L leaf loops into `-O2` callers right before PWF (single implementation in `xa_opt_notes.aln`).
+(def xa-air-opt-l-inline-ro-loop-fns (fns) (xa-air-opt-l-inline-ro-loop-fns-on fns nil))
 
 ;; True when block params `ps` (all fact-free) match edge args `args` in exact 1-to-1 `(var p)` order; returns reversed param names or nil.
 (def- xa-air-opt-l-fwd-id-names (ps args acc)

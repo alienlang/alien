@@ -885,68 +885,13 @@
                 (car args))
               acc)))))
 
-;; Run the pass on a function that has at least one ownership probe: first fuse straight-line store chains, then
-;; run site discovery, proof walks, decisions, needed flags and the rewrite (followed by CFG cleanup when needed).
+;; Run the PWF pass (relocated single core `xa-air-pwf-run-on` lives in `src/xa_opt_notes.aln`).
 (def xa-air-pwf-run (fn blocks nb ro-fns)
-  (let* ((blkidx0 (xa-air-fn-blkidx fn))
-         (cfg0 (xa-air-pwf-cfg blocks 0 nb blkidx0 (map) (map)))
-         (preds0 (car cfg0))
-         (defs0 (xa-air-pwf-defs blocks 0 nb nil 0 (map)))
-         (uses0 (xa-air-pwf-uses blocks 0 nb (map)))
-         (sites0 (xa-air-pwf-sites blocks 0 nb preds0 defs0 uses0 blkidx0 nil))
-         (fn-c (if (and (fx>= (xa-list-len sites0) 2)
-                        (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size"))
-                        (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-compact")))
-                 (xa-air-pwf-fuse-chains fn blocks nb blkidx0 preds0 (cdr cfg0) uses0 sites0)
-                 fn))
-         (fused (not (eq fn-c fn)))
-         (fn fn-c)
-         (blocks (if fused (xa-air-fn-blocks fn) blocks))
-         (nb (if fused (vec-len blocks) nb))
-         (blkidx (if fused (xa-air-fn-blkidx fn) blkidx0))
-         (cfg (if fused (xa-air-pwf-cfg blocks 0 nb blkidx (map) (map)) cfg0))
-         (preds (car cfg))
-         (defs (if fused (xa-air-pwf-defs blocks 0 nb nil 0 (map)) defs0))
-         (uses (if fused (xa-air-pwf-uses blocks 0 nb (map)) uses0))
-         (sites (if fused (xa-air-pwf-sites blocks 0 nb preds defs uses blkidx nil) sites0))
-         (rr (if (null sites) nil (xa-air-opt-blks-rpo blocks blkidx)))
-         (wr (if (null sites)
-               nil
-               (xa-air-pwf-walks rr blocks preds (cdr cfg) (xa-air-pwf-wsite sites (map))
-                 (list 0 nil (xa-air-fn-valtbl fn) blkidx (map)) sites ro-fns)))
-         (decs (if (null wr) nil (xa-air-pwf-decide sites (nth 0 wr) nil))))
-    (if (null decs)
-      fn
-      (let* ((fl (nth 1 wr))
-             (fm (xa-obj-x64-sym-map (nth 1 fl) (map)))
-             (recs (xa-air-pwf-sanitize (nth 1 fl) fm nil))
-             (need (xa-air-pwf-need (xa-air-pwf-dec-flags decs nil) (xa-obj-x64-sym-map recs (map)) (map)))
-             (bv (xa-air-list-to-vec
-                   (xa-air-pwf-rw-blocks blocks 0 nb blkidx (xa-air-pwf-bflags recs need (map)) (nth 2 wr) nil)))
-             (sr (xa-air-pwf-rw-sites decs bv uses fl (map) nil nb))
-             (fn1 (xa-air-opt-rebuild-fn fn (xa-air-pwf-assemble bv 0 nb (nth 1 sr) (nth 2 sr) nil))))
-        (if (xa-air-pwf-any-elim-p decs) (xa-air-opt-l-cfg-dce fn1) fn1)))))
+  (xa-air-pwf-run-on fn blocks nb ro-fns nil))
 
-;; True when some decision is a proof t (a site whose checks the rewrite bypasses entirely).
-(def- xa-air-pwf-any-elim-p (decs)
-  (cond
-    ((null decs) nil)
-    ((eq (cdr (car decs)) t) t)
-    (t (xa-air-pwf-any-elim-p (cdr decs)))))
-
-;; Thread writable-container proofs between the chained inline FBIP updates of AIR-L function `fn` (see the module
-;; header), preserving proofs across calls to read-only leaves. The module pipeline schedules loop passes afterward.
+;; Thread writable-container proofs (relocated single core `xa-air-opt-pwf-fn-ro-on` lives in `src/xa_opt_notes.aln`).
 (def xa-air-opt-pwf-fn-ro (fn ro-fns)
-  (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)))
-    (cond
-      ((or (fx< nb 4) (not (xa-air-pwf-any-probe-p blocks 0 nb))) fn)
-      ((not (xa-air-pwf-entry-loop-p blocks 0 nb (xa-air-blk-name (vec-ref blocks 0)))) (xa-air-pwf-run fn blocks nb ro-fns))
-      (t (let* ((fn1 (xa-air-opt-rebuild-fn fn
-                       (xa-air-list-to-vec
-                         (xa-air-opt-licm-entry-pre (xa-air-opt-licm-vec-to-list blocks (fx- nb 1) nil) nil
-                           (xa-air-fn-blkidx fn) (xa-air-fn-valtbl fn)))))
-                (b1 (xa-air-fn-blocks fn1)) (fn2 (xa-air-pwf-run fn1 b1 (vec-len b1) ro-fns)))
-           (if (eq fn2 fn1) fn fn2))))))
+  (xa-air-opt-pwf-fn-ro-on fn ro-fns nil))
 
 ;; Apply writable-check elision without assuming any read-only callees.
 (def- xa-air-opt-pwf-fn (fn) (xa-air-opt-pwf-fn-ro fn nil))

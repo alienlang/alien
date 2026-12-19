@@ -565,16 +565,9 @@
         (xa-be-wasm-w256-blks-ok-p blks (fx+ b 1) nb valtbl mc)
         nil))))
 
-;; Legalize dual-width `lv-avx2` 256-bit arms into 2x128-bit Wasm32 SIMD128 loops via `xa-be-a64-neon-w256-fn`,
-;; failing closed to `xa-air-opt-lv-avx2-strip-fn` on any unsupported op or malformed select.
+;; Legalize dual-width `lv-avx2` arms into 2x128-bit Wasm32 SIMD128 (relocated single core `xa-be-wasm-w256-fn-on` in `src/xa_opt_notes.aln`).
 (def xa-be-wasm-w256-fn (fn0 mc)
-  (let ((fn (xa-air-opt-lv-avx512-strip-fn fn0)))
-    (if (not (xa-air-opt-lv-avx2-p fn))
-      fn
-      (let ((blks (xa-air-fn-blocks fn)))
-        (if (xa-be-wasm-w256-blks-ok-p blks 0 (xa-air-v-nblks blks) (xa-air-fn-valtbl fn) mc)
-          (xa-be-a64-neon-w256-fn fn)
-          (xa-air-opt-lv-avx2-strip-fn fn))))))
+  (xa-be-wasm-w256-fn-on fn0 mc nil))
 
 ;; True when operand `op` has an i64-backed Wasm representation suitable for offset+16 matching.
 (def- xa-be-wasm-vpair-i64-op-p (op lvt)

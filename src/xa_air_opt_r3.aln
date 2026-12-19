@@ -557,44 +557,12 @@
                     (let ((wblks (get wm (substring nm 0 (fx- n 5)))))
                       (and (not (null wblks)) (xa-air-r3-ptw-sb-targets wblks nm))))))
       (xa-air-r3-ptw-twins-loop (cdr fns) wm (if ok (put acc nm t) acc)))))
+;; Build map of verified compiler-generated PTW `<base>__pwf` twin names in `fns`.
 (def xa-air-r3-ptw-twins-map (fns)
   (xa-air-r3-ptw-twins-loop fns (xa-air-r3-ptw-wrap-map fns (map)) (map)))
-;; Public R2/R3 post-splice module pass driver (relocated from `xa_air_fmt` to keep it < 3000 LOC).
+;; Public R2/R3 post-splice function driver (relocated single core `xa-air-opt-r2-post-fn-on` lives in `src/xa_opt_notes.aln`).
 (def xa-air-opt-r2-post-fn (fn)
-  (if (or (not (xa-air-opt-loop-enabled-p fn)) (xa-air-ptw-cold-wrap-p fn)) fn
-    (let* ((at (xa-air-fn-attrs fn))
-           (sz-p (or (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact")))
-           (f0a (if sz-p fn (xa-air-opt-r2-rec-tc-peel-fn fn)))
-           (f0b (xa-air-opt-r2-rec-leaf-fn f0a))
-           (f0c (if sz-p f0b (xa-air-opt-r2-split-dom-eq-fn f0b)))
-           (f0 (if sz-p f0c (xa-air-opt-r3-split-dom-ule-fn f0c)))
-           (f1 (xa-air-r2u-rounds f0 10))
-           (f1b0 (if (eq f1 f0) f1 (xa-air-r2j-loop f1 64)))
-           (f1b (xa-air-opt-r3-fix-i32-param-fn f1b0))
-           (f1s (xa-air-opt-r1-sar3-fn-ex f1b t))
-           (f1c0 (if (and (eq f1b f0) (eq f1s f1b)) f1s (xa-air-opt-l-fn-core f1s)))
-           (f1d (xa-air-opt-r3-dom-sar3-fn f1c0))
-           (f1c (xa-air-opt-r3-win-guard-fn (xa-air-opt-fix-sar3-fold-fn (if (eq f1b f0) f1d (xa-air-opt-bw-fn f1d)))))
-           (f2a (xa-air-opt-r3-drop-dup-bce-fn (xa-air-opt-r3-wrap-cse-fn (xa-air-opt-r3-fold-i32-cmp-fn (xa-air-opt-r2-post-dom-fn f1c)))))
-           (f2m (xa-air-opt-r3-pred-st-fwd-fn f2a))
-           (f2a1 (if sz-p f2m (xa-air-opt-r2-slp2-fn f2m)))
-           (f2a2 (xa-air-opt-r3-dead-storex-fn (xa-air-opt-r2-memfwd-fn f2a1)))
-           (f2 (if sz-p f2a2 (xa-air-opt-r16-f64-divsqrt-slp-fn f2a2)))
-           (f2u (if sz-p f2 (xa-air-opt-r2-unswitch-leaf-fn f2)))
-           (f2u2 (if (eq f2u f2) f2u (xa-air-r2u-rounds f2u 4)))
-           (f2j (xa-air-opt-r2-jthread-fn f2u2))
-           (f2s (xa-air-opt-r3-sink-dom-fn f2j))
-           (f2b (xa-air-opt-r2-sched-sel-fn f2s))
-           (f3 (xa-air-opt-r2-const-hoist-fn f2b))
-           (f3u0 (xa-air-opt-unbox-tag-iv-fn f3))
-           (f3u (xa-air-opt-r3-unbox-cbound-iv-fn f3u0))
-           (f4 (xa-air-opt-r2-unroll2-strided-fn f3u))
-           (f4s (if (eq f4 f3u) f4 (xa-air-opt-r1-sar3-fn-ex f4 t)))
-           (f5 (if sz-p f4s (xa-air-opt-r3-ml-loop-fn f4s)))
-           (f5b (xa-air-opt-r4-post-fn f5))
-           (f6a (xa-air-opt-r3-order-latch-fn (if sz-p f5b (xa-air-opt-dom-stride-bce-fn (xa-air-opt-dom-load-fwd-fn f5b)))))
-           (f6 (xa-air-r8-sink-call-addk-fn f6a)))
-      (if (eq f6 fn) fn (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn f6))))))
+  (xa-air-opt-r2-post-fn-on fn nil))
 ;; Private inner loop for `xa-air-r2-has-lh-p` (zero per-iteration `vec`/`i64`/`bool` guards).
 (def- xa-air-r2-has-lh-lp ((blks vec) (i i64) (n i64)) -> bool
   (cond
@@ -620,23 +588,14 @@
     (xa-air-r2-os-loop (cdr fns) (cons (xa-air-r2-par-map-os-one (car fns)) acc))))
 ;; Run R2/R3/R4/R5/R9/R10 post-splice module passes with `mod-data` escape tracking.
 (def- xa-air-r2-par-map-one (f) (xa-air-opt-r2-post-fn f))
+;; Run `xa-air-opt-r2-post-fn` sequentially (< 8 fns) or via `pmap-vec` across `fns`.
 (def- xa-air-r2-par-map (fns)
   (if (fx< (xa-list-len fns) 8)
     (xa-air-opt-r2-post-mod-loop fns nil)
     (xa-be-x64-vec-to-list (pmap-vec xa-air-r2-par-map-one (xa-air-list-to-vec fns)))))
+;; Public R2/R3 post-splice module driver (relocated single core `xa-air-opt-r2-post-mod-data-on` lives in `src/xa_opt_notes.aln`).
 (def xa-air-opt-r2-post-mod-data (fns mod-data)
-  (cond
-    ((not (xa-air-opt-par-any-loop-opt-p fns)) fns)
-    ((not (xa-air-any-o2-non-size-p fns))
-     (cond
-       ((not (xa-air-r2-any-os-elig-p fns)) fns)
-       ((fx< (xa-list-len fns) 8) (xa-air-r2-os-loop fns nil))
-       (t
-        (xa-be-x64-vec-to-list (pmap-vec xa-air-r2-par-map-os-one (xa-air-list-to-vec fns))))))
-    (t
-     (let* ((f1 (xa-air-opt-r3-inl-pwf-fns fns))
-            (f2 (xa-air-opt-r3-prop-len-ret-fns-data (xa-air-opt-r3-ipa-i32-pwf-fns-data f1 mod-data) mod-data)))
-       (xa-air-opt-r4-post-mod-data (xa-air-r2-par-map f2) mod-data)))))
+  (xa-air-opt-r2-post-mod-data-on fns mod-data nil))
 (def- xa-air-opt-r2-post-mod-loop (fns acc)
   (if (null fns) (reverse acc)
     (xa-air-opt-r2-post-mod-loop (cdr fns) (cons (xa-air-opt-r2-post-fn (car fns)) acc))))
