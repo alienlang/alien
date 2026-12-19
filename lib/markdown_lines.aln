@@ -12,7 +12,7 @@
     lineview-vspaces listmarker-ordered listmarker-start listmarker-delim listmarker-content-col
     listmarker-first-lv listmarker-empty-first try-fence-open bq-nested-open-para-p para-state st-open? st-closed
     linebuf-meta parse-delim-row-packed count-header-cells-fast find-close-fence-fast extract-fast-task fast-item-text-ok?
-    strip-atx-closing scan-first-word-end count-hr-chars prescan-ref-defs try-scan-ref-def
+    strip-atx-closing scan-first-word-end count-hr-chars prescan-ref-defs try-scan-ref-def scan-pipe-bs-u64
     interrupts-paragraph-p try-parse-ref-def)
 
   ;; Slice view over one normalized line [pos, end) with column tracking and virtual spaces from partial tabs.
@@ -711,47 +711,76 @@
                       (values ls (if (fx< eol n) (fx+ eol 1) n))
                       (find-close-fence-fast s code-lo (if (fx< eol n) (fx+ eol 1) n) n fch flen)))))))))))
 
-  ;; Parses one GFM delimiter cell s[lo..hi) into alignment code 0..3, or -1 if invalid.
-  (def- parse-delim-cell-code ((s str) (lo i64) (hi i64)) -> i64
-    (let* ((a (skip-hws-fwd s lo hi)) (b (skip-hws-bwd s a hi)))
-      (if (fx>= a b) -1
-        (let* ((lc (fx= (byte s a) 58)) (rc (fx= (byte s (fx- b 1)) 58))
-               (d0 (if lc (fx+ a 1) a)) (d1 (if rc (fx- b 1) b)))
-          (cond ((or (fx<= d1 d0) (not (all-dash-p s d0 d1))) -1)
-                ((and lc rc) 2) (lc 1) (rc 3) (t 0))))))
+  ;; Broadcasts byte c (0..255) across all 8 lanes of an untagged u64 (folds to one movabs).
+  (defmacro lines-swar8 (c)
+    `(u64* (u64 72340172838076673) (u64 ,c)))
 
-  ;; Accumulates GFM delimiter cells in s[i..end) into packed (ncols | aligns<<6) for <= 24 cols, or -1 if invalid.
-  (def- parse-delim-cells-packed ((s str) (i i64) (end i64) (cnt i64) (aligns i64)) -> i64
+  ;; Converts an 8-byte u64 high-bit mask (bits 7,15,..,63) to first byte offset 0..7.
+  (defmacro lines-swar8-hit (m)
+    `(let ((sh# (u64->i64 (u64-shr ,m 7))))
+       (fxshr (i64-ctz (if (fixnump sh#) sh# 1)) 3)))
+
+  ;; 5-op 8-byte u64 SWAR scan for '|' (124) or '\' (92) with inlined scalar tail (zero BCE versioning prologue on short cells).
+  (def- scan-pipe-bs-u64 ((s str) (i i64) (end i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 8) end)
+       (let* ((z (u64-xor (u64-or (bytes-u64-at s i) (lines-swar8 32)) (lines-swar8 124)))
+              (m (u64-and (u64-and (u64- z (lines-swar8 1)) (u64-not z)) (lines-swar8 128))))
+         (if (u64= m (u64 0))
+           (scan-pipe-bs-u64 s (fx+ i 8) end)
+           (let ((hit (fx+ i (lines-swar8-hit m))))
+             (if (fx= (byte s hit) 124) hit -1)))))
+      ((fx>= i end) end)
+      (t (let ((b (byte s i)))
+           (cond ((fx= b 124) i) ((fx= b 92) -1) (t (scan-pipe-bs-u64 s (fx+ i 1) end)))))))
+
+  ;; Single-pass scanner for one GFM delimiter cell starting at s[i..end): skips hws, checks :?-+:?, returns next '|' or end.
+  (def- scan-delim-dashes ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (fx= (byte s i) 45)) (scan-delim-dashes s (fx+ i 1) end) i))
+
+  ;; Single-pass GFM delimiter row parser over s[i..end) (<= 24 cols), packing (ncols | aligns<<6) or -1 on invalid byte.
+  (def- parse-delim-cells-fast ((s str) (i i64) (end i64) (cnt i64) (aligns i64) (saw-pipe bool)) -> i64
     (if (fx>= cnt 24) -1
-      (let ((p (bytes-find-byte-in s i end 124)))
-        (if (fx< p 0)
-          (let ((code (parse-delim-cell-code s i end)))
-            (if (fx< code 0) -1 (fxor (fx+ cnt 1) (fxshl (fxor aligns (fxshl code (fx* cnt 2))) 6))))
-          (let ((code (parse-delim-cell-code s i p)))
-            (if (fx< code 0) -1
-              (parse-delim-cells-packed s (fx+ p 1) end (fx+ cnt 1) (fxor aligns (fxshl code (fx* cnt 2))))))))))
+      (let ((a (skip-hws-fwd s i end)))
+        (if (fx>= a end) -1
+          (let* ((lc (fx= (byte s a) 58))
+                 (d0 (if lc (fx+ a 1) a))
+                 (d1 (scan-delim-dashes s d0 end)))
+            (if (fx<= d1 d0) -1
+              (let* ((rc (and (fx< d1 end) (fx= (byte s d1) 58)))
+                     (after (skip-hws-fwd s (if rc (fx+ d1 1) d1) end))
+                     (code (cond ((and lc rc) 2) (lc 1) (rc 3) (t 0)))
+                     (al2 (fxor aligns (fxshl code (fx* cnt 2))))
+                     (c2 (fx+ cnt 1)))
+                (cond
+                  ((fx>= after end) (if saw-pipe (fxor c2 (fxshl al2 6)) -1))
+                  ((fx= (byte s after) 124) (parse-delim-cells-fast s (fx+ after 1) end c2 al2 t))
+                  (t -1)))))))))
 
-  ;; Validates a GFM pipe table delimiter line s[p..eol) (no '\', <= 24 cols), returning packed ncols+aligns or -1.
+  ;; Validates a GFM pipe table delimiter line s[p..eol) in one single pass (no '\', <= 24 cols), returning packed ncols+aligns or -1.
   (def- parse-delim-row-packed ((s str) (p i64) (eol i64)) -> i64
-    (if (or (fx>= p eol) (fx>= (bytes-find-byte-in s p eol 92) 0) (fx< (bytes-find-byte-in s p eol 124) 0))
-      -1
+    (if (fx>= p eol) -1
       (let* ((thi (skip-hws-bwd s p eol))
-             (lo (if (and (fx< p thi) (fx= (byte s p) 124)) (fx+ p 1) p))
-             (hi (if (and (fx> thi lo) (fx= (byte s (fx- thi 1)) 124)) (fx- thi 1) thi)))
-        (if (fx>= lo hi) -1 (parse-delim-cells-packed s lo hi 0 0)))))
+             (lp (and (fx< p thi) (fx= (byte s p) 124)))
+             (lo (if lp (fx+ p 1) p))
+             (rp (and (fx> thi lo) (fx= (byte s (fx- thi 1)) 124)))
+             (hi (if rp (fx- thi 1) thi)))
+        (if (fx>= lo hi) -1 (parse-delim-cells-fast s lo hi 0 0 (or lp rp))))))
 
-  ;; Counts pipe-separated cells in s[i..end) assuming no backslashes.
+  ;; Counts pipe-separated cells in s[i..end) in one 8-byte u64 SWAR pass, returning -1 if any backslash occurs.
   (def- count-pipe-loop ((s str) (i i64) (end i64) (cnt i64)) -> i64
-    (let ((p (bytes-find-byte-in s i end 124)))
-      (if (fx< p 0) (fx+ cnt 1) (count-pipe-loop s (fx+ p 1) end (fx+ cnt 1)))))
+    (let ((p (scan-pipe-bs-u64 s i end)))
+      (cond
+        ((fx< p 0) -1)
+        ((fx>= p end) (fx+ cnt 1))
+        (t (count-pipe-loop s (fx+ p 1) end (fx+ cnt 1))))))
 
-  ;; Counts header cells in s[p..eol) without allocations, returning -1 if backslash-escaped pipe is possible.
+  ;; Counts header cells in s[p..eol) in one 8-byte u64 SWAR pass without allocations, returning -1 on backslash.
   (def- count-header-cells-fast ((s str) (p i64) (eol i64)) -> i64
-    (if (fx>= (bytes-find-byte-in s p eol 92) 0) -1
-      (let* ((thi (skip-hws-bwd s p eol))
-             (lo (if (and (fx< p thi) (fx= (byte s p) 124)) (fx+ p 1) p))
-             (hi (if (and (fx> thi lo) (fx= (byte s (fx- thi 1)) 124)) (fx- thi 1) thi)))
-        (if (fx>= lo hi) 0 (count-pipe-loop s lo hi 0)))))
+    (let* ((thi (skip-hws-bwd s p eol))
+           (lo (if (and (fx< p thi) (fx= (byte s p) 124)) (fx+ p 1) p))
+           (hi (if (and (fx> thi lo) (fx= (byte s (fx- thi 1)) 124)) (fx- thi 1) thi)))
+      (if (fx>= lo hi) 0 (count-pipe-loop s lo hi 0))))
 
   ;; True when byte ch at start of a tight list item's text cannot open a nested block or ref-def.
   (def- fast-item-text-ok? ((s str) (ilo i64) (ihi i64)) -> bool
@@ -839,6 +868,15 @@
   ;; Public SIMD pre-scanner for single-line reference definitions before 1-pass zero-tape streaming.
   (def- prescan-ref-defs ((s str) (n i64)) -> (values (map str (pair str str)) i64 bool)
     (prescan-ref-loop s 0 n (map) 0))
+
+  ;; Parses one GFM delimiter cell s[lo..hi) into alignment code 0..3, or -1 if invalid.
+  (def- parse-delim-cell-code ((s str) (lo i64) (hi i64)) -> i64
+    (let* ((a (skip-hws-fwd s lo hi)) (b (skip-hws-bwd s a hi)))
+      (if (fx>= a b) -1
+        (let* ((lc (fx= (byte s a) 58)) (rc (fx= (byte s (fx- b 1)) 58))
+               (d0 (if lc (fx+ a 1) a)) (d1 (if rc (fx- b 1) b)))
+          (cond ((or (fx<= d1 d0) (not (all-dash-p s d0 d1))) -1)
+                ((and lc rc) 2) (lc 1) (rc 3) (t 0))))))
 
   ;; Validates all GFM delimiter cells in cells, returning cell count >= 1 or -1 if any cell is invalid.
   (def- count-valid-align-cells ((cells (list str)) (cnt i64)) -> i64

@@ -9,7 +9,7 @@
     m-sb-err-cap m-sb-err-depth m-sb-err-delims m-sb-push-byte m-sb-push-str m-sb-push-slice
     m-sb-push-esc-byte m-sb-push-escaped-range m-sb-push-escaped m-sb-push-str-c m-sb-push-esc-c
     m-escape-html-simd m-normalize-input
-    scan-entity-fast push-entity-fast! safe-simple-url-range? sb-push-esc-simd!)
+    scan-entity-fast push-entity-fast! safe-simple-url-range?)
 
   ;; Hard runtime string ceiling (64 MiB) enforced on every bounded HTML write.
   (def- hard-max-output-bytes () -> i64
@@ -787,23 +787,4 @@
         ((and (fx> n 7) (fx= (bytes-u32-at s lo) 1886680168) (fx= (byte s (fx+ lo 4)) 58)
               (fx= (byte s (fx+ lo 5)) 47) (fx= (byte s (fx+ lo 6)) 47) (not (fx= (byte s (fx+ lo 7)) 47)))
          t)
-        (t (safe-url-fixedpoint-p (sub s lo hi) 4)))))
-
-  ;; Escapes s[lo..hi) into sb using SIMD bytes-find-html-special starting from known first hit h >= lo (or -1).
-  (def- sb-push-esc-simd! ((sb !strbuf) (s str) (lo i64) (hi i64) (cap i64) (h i64)) -> !strbuf
-    (cond
-      ((fx>= lo hi) sb)
-      ((or (fx< h 0) (fx>= h hi))
-       (let ((span (fx- hi lo)))
-         (if (fx> span (fx- cap (strbuf-len sb))) (strbuf-clear! sb) (strbuf-push-slice! sb s lo hi))))
-      (t
-       (let ((span (fx- h lo)) (rem (fx- cap (strbuf-len sb))))
-         (if (fx> span rem)
-           (strbuf-clear! sb)
-           (let* (((s1 !strbuf) (if (fx> span 0) (strbuf-push-slice! sb s lo h) sb))
-                  (ent (html-entity (byte s h)))
-                  (en (len ent)))
-             (if (fx> en (fx- rem span))
-               (strbuf-clear! s1)
-               (sb-push-esc-simd! (strbuf-push-str! s1 ent) s (fx+ h 1) hi cap
-                 (bytes-find-html-special s (fx+ h 1)))))))))))
+        (t (safe-url-fixedpoint-p (sub s lo hi) 4))))))
