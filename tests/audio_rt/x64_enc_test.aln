@@ -302,7 +302,16 @@
     (check-insn (enc/x-vpermilps256 (enc/buf-new) 4 5 144) (list 196 227 125 4 229 144) (dec/OP-VSHUF))
     (check-insn (enc/x-vperm2f128 (enc/buf-new) 0 13 13 8) (list 196 195 21 6 197 8) (dec/OP-VSHUF))
     (check-insn (enc/x-vpalignr256 (enc/buf-new) 13 13 0 12) (list 196 99 21 15 232 12) (dec/OP-VSHUF))
-    (check-insn (enc/x-vblendps256 (enc/buf-new) 13 13 0 1) (list 196 99 21 12 232 1) (dec/OP-VSHUF))))
+    (check-insn (enc/x-vblendps256 (enc/buf-new) 13 13 0 1) (list 196 99 21 12 232 1) (dec/OP-VSHUF))
+    ;; `vroundss`, 4B SIB `vinsertps`, and 256-bit `vcvttps2dq` / `vcvtdq2ps` round-trips
+    (check-insn (enc/x-vroundss-rr (enc/buf-new) 2 11 11 9) (list 196 195 33 10 211 9) (dec/OP-VFP))
+    (check-dec-ok (enc/x-vinsertps-rsib (enc/buf-new) 4 4 (enc/RBX) (enc/RCX) 4 384 16) (dec/OP-VSHUF) 4 3 384)
+    (check-insn (enc/x-vcvttps2dq256-rr (enc/buf-new) 2 12) (list 196 193 126 91 212) (dec/OP-VCVT))
+    (check-insn (enc/x-vcvtdq2ps256-rr (enc/buf-new) 3 2) (list 197 252 91 218) (dec/OP-VCVT))
+    ;; Reject `#UD` non-zero `vvvv` on 256-bit `vcvttps2dq` (`C5 F6 5B DA`, vvvv=1 != 0)
+    (match (dec/decode-one (mk-bytes (list 197 246 91 218) (strbuf-new 4)) 0 4 (dec/MODE-DIRECT))
+      ((res/Err _) t)
+      (_ nil))))
 
 ;; Entry point: returns 0 on full pass, or bitmask of failed tests.
 (def main () -> i64

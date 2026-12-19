@@ -853,6 +853,47 @@
                     "w7-rnn-vad x86-64 ELF size must not regress from suppressed GPR evictions")))
     0))
 
+;; Regression test: proven-finite regions/delays, `expr-finite-p`/`expr-safe32-noop-p`, `IMask` reduction,
+;; and x86-64 `vroundss` floor + AVX2 8-wide LUT gather code-size budgets (`W6`, `fm4_synth`, `wt_synth`).
+(def- test-x64-soc-passes () -> i64
+  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+         (pw6 (kw2/w6-comp-lim t))
+         (fregs (ecom/prog-finite-regions pw6))
+         (fdls (ecom/prog-finite-delays pw6))
+         (_1 (need (and (fx>= (len fregs) 2) (fx= (len fdls) 4))
+                   "W6 comp/lim state regions and all 4 delay lines must be proven finite"))
+         ;; Negative: unguarded `SStore` to a `KState` region must NOT be marked proven finite.
+         (r-bad (ir/make-region "bad_st" (ir/EF32) 2 16 (ir/KState) "n"))
+         (st-bad (ir/make-step "n" (ir/SKFrame) 1 1
+                   (list (ir/SStore f32 "bad_st" (ir/IConst 0) (ir/XIn 0))
+                         (ir/SOut 0 (ir/XLoad f32 "bad_st" (ir/IConst 0))))))
+         (k-bad (ir/make-kernel "k_bad_fin" 16 1 1 (list 48000) 4 4 4 nil 100000 (list r-bad) (list st-bad)))
+         (p-bad (sc/program-build k-bad 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (_2 (need (not (or (map-get (ecom/prog-finite-regions p-bad) "bad_st") nil))
+                   "unguarded XIn store to KState must not be proven finite"))
+         ;; `expr-safe32-noop-p` positive on +0.0, 1.0, and `max(s14 - 1.0, +0.0)`; negative on -0.0 & subnormal.
+         (nn-s14 (map-put (map) "__s14_hc" t))
+         (hc-dec (ir/XFBin (ir/FPmax) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "hc") (ir/XF32 1065353216)) (ir/XF32 0)))
+         (_3 (need (and (xops/expr-safe32-noop-p nn-s14 (ir/XF32 0))
+                        (xops/expr-safe32-noop-p nn-s14 (ir/XF32 1065353216))
+                        (xops/expr-safe32-noop-p nn-s14 hc-dec)
+                        (not (xops/expr-safe32-noop-p nn-s14 (ir/XF32 2147483648)))
+                        (not (xops/expr-safe32-noop-p nn-s14 (ir/XF32 1)))
+                        (not (xops/expr-safe32-noop-p nn-s14 (ir/XIn 0))))
+                   "expr-safe32-noop-p soundness (must reject -0.0, subnormal, XIn)"))
+         ;; `IMask 4 (IAdd (IVar "wp") (IConst 16))` simplifies to `(IVar "wp")` when `wp in [0, 15]`.
+         (ib-wp (map-put (map) "wp" (cons 0 15)))
+         (ix-m (ir/IMask 4 (ir/IAdd (ir/IVar "wp") (ir/IConst 16))))
+         (_4 (need (equal (xops/simplify-iexpr ib-wp ix-m) (ir/IVar "wp"))
+                   "IMask 4 (wp + 16) with wp in [0, 15] must simplify to wp"))
+         ;; Verify compacted x86-64 ELF sizes from `vroundss` + proven-finite + AVX2 8-wide LUT gather.
+         (w6-bs (match (ex/emit-x64-elf pw6) ((res/Ok bs) bs) ((res/Err m) (error m))))
+         (fm-bs (match (ex/emit-x64-elf (nsp3/fm4-synth-program t)) ((res/Ok bs) bs) ((res/Err m) (error m))))
+         (wt-bs (match (ex/emit-x64-elf (nsp3/wt-synth-program t)) ((res/Ok bs) bs) ((res/Err m) (error m))))
+         (_5 (need (and (fx<= (len w6-bs) 19000) (fx<= (len fm-bs) 42500) (fx<= (len wt-bs) 22000))
+                   "W6/fm4/wt x86-64 ELF sizes must stay within optimized SoC budgets")))
+    0))
+
 (def main () -> i64
   (let* ((_1 (test-positives))
          (_2 (test-neg-biased-seed))
@@ -871,5 +912,6 @@
          (_15 (test-xf-safe-out-exclusion))
          (_16 (test-a64-linear-passes))
          (_17 (test-x64-linear-passes))
-         (_18 (test-x64-gowners-soundness)))
+         (_18 (test-x64-gowners-soundness))
+         (_19 (test-x64-soc-passes)))
     0))

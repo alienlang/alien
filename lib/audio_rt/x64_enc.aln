@@ -34,13 +34,14 @@
     x-vbroadcastss x-vbroadcastss-rm x-vbroadcastss-rip
     x-vmovddup x-vpbroadcastd x-vpbroadcastq x-vpbroadcastw
     x-vpermilps x-vpermilps-rm x-vshufps x-vshufpd x-vpshufd x-vunpcklpd x-vunpckhpd
-    x-vinsertps x-vpextrd x-vpextrq x-vpextrw x-vpinsrd x-vpinsrq x-vpinsrw
+    x-vroundss-rr x-vinsertps x-vinsertps-rsib x-vpextrd x-vpextrq x-vpextrw x-vpinsrd x-vpinsrq x-vpinsrw
     ;; VEX (AVX/AVX2/FMA3, 256-bit YMM `L=1`) instructions
     x-vmov256-rr x-vmov256-rm x-vmov256-mr x-vmov256-rsib x-vmov256-sibr x-vmov256-rip
     x-vfp256-rr x-vfp256-rm x-vfp256-rsib x-vfp256-rip x-vfma256-rr x-vfma256-rm x-vfma256-rsib x-vfma256-rip
     x-vcmp256-rr x-vcmp256-rm x-vcmp256-rsib x-vcmp256-rip
     x-vblendv256-rr x-vblendv256-rm x-vblendv256-rsib x-vblendv256-rip
     x-vint256-rr x-vint256-rm x-vint256-rip
+    x-vcvttps2dq256-rr x-vcvtdq2ps256-rr
     x-vbroadcastss256 x-vbroadcastss256-rm x-vbroadcastss256-rip
     x-vextractf128-rr x-vinsertf128-rr x-vpermilps256 x-vperm2f128 x-vshufps256 x-vpalignr256 x-vblendps256
     ;; Baseline SSE2-only encoders (for section 2.1 fallback dispatcher/wrapper ONLY)
@@ -699,9 +700,17 @@
   (def x-vunpckhpd ((b X64Buf) (dst i64) (s1 i64) (s2 i64)) -> X64Buf
     (modrm-rr (b1 (emit-vex b 1 0 1 dst s1 0 s2) 21) dst s2))
 
+  ;; Emit `vroundss dst, s1, s2, imm8` (`VEX.LIG.66.0F3A.W0 0A /r ib`; `imm8=9` = floor).
+  (def x-vroundss-rr ((b X64Buf) (dst i64) (s1 i64) (s2 i64) (imm i64)) -> X64Buf
+    (b1 (modrm-rr (b1 (emit-vex b 3 0 1 dst s1 0 s2) 10) dst s2) (fxand imm 255)))
+
   ;; Emit `vinsertps dst, s1, s2, imm8` (`VEX.128.66.0F3A.W0 21`).
   (def x-vinsertps ((b X64Buf) (dst i64) (s1 i64) (s2 i64) (imm i64)) -> X64Buf
     (b1 (modrm-rr (b1 (emit-vex b 3 0 1 dst s1 0 s2) 33) dst s2) (fxand imm 255)))
+
+  ;; Emit `vinsertps dst, s1, dword ptr [base + idx*sc + disp], imm8` (`VEX.128.66.0F3A.W0 21`).
+  (def x-vinsertps-rsib ((b X64Buf) (dst i64) (s1 i64) (base i64) (idx i64) (sc i64) (disp i64) (imm i64)) -> X64Buf
+    (b1 (modrm-sib (b1 (emit-vex b 3 0 1 dst s1 idx base) 33) dst base idx sc disp) (fxand imm 255)))
 
   ;; Emit `vpextrd gpr32, xmm, imm8` (`VEX.128.66.0F3A.W0 16`; `reg=xmm, rm=gpr`).
   (def x-vpextrd ((b X64Buf) (gpr i64) (xmm i64) (lane i64)) -> X64Buf
@@ -832,6 +841,14 @@
   ;; Emit `vbroadcastss ymm_dst, xmm_src` (`VEX.256.66.0F38.W0 18`).
   (def x-vbroadcastss256 ((b X64Buf) (dst i64) (src i64)) -> X64Buf
     (modrm-rr (b1 (emit-vex-l b 2 0 1 1 dst 0 0 src) 24) dst src))
+
+  ;; Emit 256-bit `vcvttps2dq ymm_dst, ymm_src` (`VEX.256.F3.0F.WIG 5B /r`).
+  (def x-vcvttps2dq256-rr ((b X64Buf) (dst i64) (src i64)) -> X64Buf
+    (modrm-rr (b1 (emit-vex-l b 1 0 1 2 dst 0 0 src) 91) dst src))
+
+  ;; Emit 256-bit `vcvtdq2ps ymm_dst, ymm_src` (`VEX.256.0F.WIG 5B /r`).
+  (def x-vcvtdq2ps256-rr ((b X64Buf) (dst i64) (src i64)) -> X64Buf
+    (modrm-rr (b1 (emit-vex-l b 1 0 1 0 dst 0 0 src) 91) dst src))
 
   ;; Emit `vbroadcastss ymm_dst, dword ptr [base + disp]` (`VEX.256.66.0F38.W0 18`).
   (def x-vbroadcastss256-rm ((b X64Buf) (dst i64) (base i64) (disp i64)) -> X64Buf
