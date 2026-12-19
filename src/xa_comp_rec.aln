@@ -1329,7 +1329,7 @@
 ;; `rt_b_bytes_byte` is excluded for lazy cache init; sandbox fuel charges touch only TC words and never run under `sandbox != 2`).
 (def xa-air-ptw-ro-rt-p (rtn)
   (xa-set-has rtn
-    " rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_char_code_at rt_b_char_code rt_b_u8_vec_eq_range rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr rt_b_caar rt_b_cadr rt_b_cdar rt_b_cddr rt_b_string_eq_at rt_b_str_eq rt_str_range_eq rt_b_slice_eq rt_b_slice_len rt_b_slice_ref rt_b_string_find rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_non_ascii rt_b_bytes_find_json_special rt_b_bytes_find_html_special rt_b_bytes_skip_ws rt_b_bytes_skip_json_ws rt_b_bytes_scan_atom rt_b_u8_vec_find rt_b_u8_vec_sum rt_b_len rt_b_length rt_b_nth rt_b_map_len rt_b_i64_vec_len rt_b_f64_vec_len rt_b_i32_vec_len rt_b_f32_vec_len rt_b_u8_vec_len rt_b_eq rt_b_equal rt_equal_bool rt_b_member rt_b_assoc rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_vec_sum_u rt_b_f64_vec_dot_u rt_b_i64_popcnt rt_b_i64_ctz rt_b_i64_clz rt_b_map_get rt_b_map_has rt_b_map_get_raw rt_b_map_has_raw rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_map_get_str_range rt_b_bytes_crc32c rt_b_crc32_ieee_str rt_b_crc32_ieee_u8_vec rt_b_adler32_update rt_b_adler32_combine rt_b_bytes_xxh32 rt_b_bytes_xxh64_low rt_ext_bytes_len rt_ext_bytes_u8_at rt_ext_bytes_u16_at rt_ext_bytes_u32_at rt_ext_bytes_eq rt_ext_bytes_eq_str_at rt_ext_bytes_cmp_str_range rt_ext_bytes_crc32c rt_mut_bytes_len rt_mut_bytes_u8_at rt_mut_bytes_u16_at rt_mut_bytes_u32_at "))
+    " rt_w1d_val_to_low_u64 rt_b_u8_vec_ref rt_b_i32_vec_ref rt_b_u8_vec_u16_at rt_b_u8_vec_u32_at rt_b_u8_vec_u56_at rt_b_u8_vec_msb16_mask rt_b_u8_vec_eq16_mask rt_b_f64_to_f32_bits rt_b_bytes_u16_at rt_b_bytes_u32_at rt_b_bytes_u56_at rt_b_bytes_u16be_at rt_b_bytes_u32be_at rt_b_char_code_at rt_b_char_code rt_b_u8_vec_eq_range rt_b_strbuf_len rt_b_string_length rt_b_vec_len rt_b_car rt_b_cdr rt_b_caar rt_b_cadr rt_b_cdar rt_b_cddr rt_b_string_eq_at rt_b_str_eq rt_str_range_eq rt_b_slice_eq rt_b_slice_len rt_b_slice_ref rt_b_string_find rt_b_bytes_find_byte rt_b_bytes_find_byte_in rt_b_bytes_find_non_ascii rt_b_bytes_find_json_special rt_b_bytes_find_html_special rt_b_bytes_skip_ws rt_b_bytes_skip_json_ws rt_b_bytes_scan_atom rt_b_u8_vec_find rt_b_u8_vec_sum rt_b_len rt_b_length rt_b_nth rt_b_map_len rt_b_i64_vec_len rt_b_f64_vec_len rt_b_i32_vec_len rt_b_f32_vec_len rt_b_u8_vec_len rt_b_eq rt_b_equal rt_equal_bool rt_b_member rt_b_assoc rt_b_lt rt_b_gt rt_b_le rt_b_ge rt_b_num_eq rt_b_f64_lt rt_b_f64_gt rt_b_f64_eq rt_b_f64_vec_sum_u rt_b_f64_vec_dot_u rt_b_i64_popcnt rt_b_i64_ctz rt_b_i64_clz rt_b_map_get rt_b_map_has rt_b_map_get_raw rt_b_map_has_raw rt_b_map_get_sym_raw rt_b_map_has_sym_raw rt_b_map_get_id_sub rt_b_map_get_str_sub rt_map_get_str_range rt_b_bytes_crc32c rt_b_crc32_ieee_str rt_b_crc32_ieee_u8_vec rt_b_adler32_update rt_b_adler32_combine rt_b_bytes_xxh32 rt_b_bytes_xxh64_low rt_ext_bytes_len rt_ext_bytes_u8_at rt_ext_bytes_u16_at rt_ext_bytes_u32_at rt_ext_bytes_eq rt_ext_bytes_eq_str_at rt_ext_bytes_cmp_str_range rt_ext_bytes_crc32c rt_mut_bytes_len rt_mut_bytes_u8_at rt_mut_bytes_u16_at rt_mut_bytes_u32_at "))
 
 (def xa-air-ptw-fbip-rt-p (rtn) (let ((k (xa-air-pwf-rt-kind rtn))) (and (not (null k)) (xa-air-ptw-kind-ok-p k))))
 
@@ -2740,20 +2740,24 @@
     (if (and (xa-air-r2-sfx-free-p vkeys sfx vt) (xa-air-r2-sfx-free-p bkeys sfx bi))
       sfx (xa-air-r2-pick-sfx pfx vkeys bkeys vt bi (fx+ k 1)))))
 
+;; Byte size of an AIR-L scalar or 128-bit vector load/store type for intra-block forwarding, or 0 if unsupported.
 (def xa-air-r2m-ty-sz (ty) -> i64
-  (cond ((and (pairp ty) (equal (car ty) 'vec) (equal (nth 1 ty) "f64") (equal (nth 2 ty) 2)) 16)
+  (cond ((and (pairp ty) (equal (car ty) 'vec)
+              (or (and (equal (nth 1 ty) "f64") (equal (nth 2 ty) 2))
+                  (and (equal (nth 1 ty) "i8") (equal (nth 2 ty) 16)))) 16)
         ((or (equal ty "f64") (equal ty "i64") (equal ty "val")) 8)
         ((or (equal ty "i32") (equal ty "f32")) 4)
         ((equal ty "i16") 2) ((equal ty "i8") 1) (t 0)))
 
 (def xa-air-r2m-ty-key (ty) -> str
   (if (pairp ty) (cat "v:" (cat (str (nth 1 ty)) (cat ":" (number-to-string (nth 2 ty))))) (str ty)))
-;; Keep ONLY entries on the EXACT SAME base SSA name whose byte range `[ed, ed+es)` is strictly disjoint from `[d, d+sz)`.
-;; Every entry on any different base SSA name (may alias!) and every overlapping entry on the same base is DROPPED.
+;; Keep ONLY constant-offset (`ed >= 0`) entries on the EXACT SAME base SSA name whose byte range `[ed, ed+es)` is
+;; strictly disjoint from `[d, d+sz)`. Every `'vld` entry (`ed = -1`), every different base (may alias), and every
+;; overlapping entry on the same base is unconditionally DROPPED.
 (def xa-air-r2m-kill (ent-list base (d i64) (sz i64) acc)
   (if (null ent-list) acc
     (let* ((e (car ent-list)) (eb (nth 0 e)) (ed (nth 2 e)) (es (nth 3 e))
-           (keep (and (equal eb base) (or (fx>= ed (fx+ d sz)) (fx>= d (fx+ ed es))))))
+           (keep (and (fx>= ed 0) (equal eb base) (or (fx>= ed (fx+ d sz)) (fx>= d (fx+ ed es))))))
       (xa-air-r2m-kill (cdr ent-list) base d sz (if keep (cons e acc) acc)))))
 ;; Transitively chase `sub-m` with cycle detection (fail-closed -> nil).
 (def- xa-air-r2m-chase (op sm seen (fuel i64))

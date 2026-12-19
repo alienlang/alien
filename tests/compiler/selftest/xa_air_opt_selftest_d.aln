@@ -2309,13 +2309,67 @@
          (o11 (not (funcall has-s mk-ns nd))))
     (and o1 o2 o3 o4 o5 o6 o7 o8 o9 o10 o11)))
 
-;; Regressions for `r3-sink-br-pure`, `r3-coal-i32-store`, `r2bs`, `vec-alias` entry-header / folded-select, and `dom-span-bce` signed-underflow guards.
+;; Verify `xa-air-r2m-off-key` only peels `i64` defs: `(l.add x 1)` into `i32` vs `i64` followed by `l.shr 30`
+;; and two `v.load (vec i8 16)`s produces distinct keys and keeps both loads, while identical `i64` chains still CSE.
+(def- xa-air-opt-cg-r2m-i64-off-ok-p () -> bool
+  (let* ((s (cat "(air-module cg_r2m_i64_off\n"
+                 "  (func distinct_i32_i64 ((base val) (x i64)) -> (i64) (attrs (effects read) loop-opt)\n"
+                 "    (block entry ((base val) (x i64))\n"
+                 "      (= (a i32) (l.add x (i 1)))\n"
+                 "      (= (o1 i64) (l.shr a (i 30)))\n"
+                 "      (= (v1 (vec i8 16)) (v.load (type (vec i8 16)) base o1))\n"
+                 "      (= (b i64) (l.add x (i 1)))\n"
+                 "      (= (o2 i64) (l.shr b (i 30)))\n"
+                 "      (= (v2 (vec i8 16)) (v.load (type (vec i8 16)) base o2))\n"
+                 "      (= (m1 i64) (v.movemask (type (vec i8 16)) v1))\n"
+                 "      (= (m2 i64) (v.movemask (type (vec i8 16)) v2))\n"
+                 "      (= (r i64) (l.add m1 m2))\n"
+                 "      (ret r)))\n"
+                 "  (func cse_same_i64 ((base val) (x i64)) -> (i64) (attrs (effects read) loop-opt)\n"
+                 "    (block entry ((base val) (x i64))\n"
+                 "      (= (a i64) (l.add x (i 1)))\n"
+                 "      (= (o1 i64) (l.shr a (i 30)))\n"
+                 "      (= (v1 (vec i8 16)) (v.load (type (vec i8 16)) base o1))\n"
+                 "      (= (b i64) (l.add x (i 1)))\n"
+                 "      (= (o2 i64) (l.shr b (i 30)))\n"
+                 "      (= (v2 (vec i8 16)) (v.load (type (vec i8 16)) base o2))\n"
+                 "      (= (m1 i64) (v.movemask (type (vec i8 16)) v1))\n"
+                 "      (= (m2 i64) (v.movemask (type (vec i8 16)) v2))\n"
+                 "      (= (r i64) (l.add m1 m2))\n"
+                 "      (ret r))))\n"))
+         (pr (xa-air-parse-str s))
+         (m0 (if (xa-air-err-p pr) nil (cdr pr)))
+         (vr0 (if (null m0) nil (xa-air-verify-mod m0)))
+         (fd0 (if (and (not (null vr0)) (not (null (car vr0)))) (nth 0 (xa-air-mod-funcs m0)) nil))
+         (fc0 (if (null fd0) nil (nth 1 (xa-air-mod-funcs m0))))
+         (ivd0 (if (null fd0) nil (xa-air-blk-insts (vec-ref (xa-air-fn-blocks fd0) 0))))
+         (vtd0 (if (null fd0) nil (xa-air-fn-valtbl fd0)))
+         (kd1 (if (null ivd0) "" (xa-air-r2m-off-key "o1" (list (vec-ref ivd0 1) (vec-ref ivd0 0)) vtd0 32 "")))
+         (kd2 (if (null ivd0) "" (xa-air-r2m-off-key "o2" (list (vec-ref ivd0 4) (vec-ref ivd0 3) (vec-ref ivd0 2) (vec-ref ivd0 1) (vec-ref ivd0 0)) vtd0 32 "")))
+         (ivc0 (if (null fc0) nil (xa-air-blk-insts (vec-ref (xa-air-fn-blocks fc0) 0))))
+         (vtc0 (if (null fc0) nil (xa-air-fn-valtbl fc0)))
+         (kc1 (if (null ivc0) "" (xa-air-r2m-off-key "o1" (list (vec-ref ivc0 1) (vec-ref ivc0 0)) vtc0 32 "")))
+         (kc2 (if (null ivc0) "" (xa-air-r2m-off-key "o2" (list (vec-ref ivc0 4) (vec-ref ivc0 3) (vec-ref ivc0 2) (vec-ref ivc0 1) (vec-ref ivc0 0)) vtc0 32 "")))
+         (fd1 (if (null fd0) nil (xa-air-opt-r2-memfwd-fn fd0)))
+         (fc1 (if (null fc0) nil (xa-air-opt-r2-memfwd-fn fc0)))
+         (m1 (if (or (null fd1) (null fc1)) nil (xa-air-mk-mod "cg_r2m_i64_off" nil (list fd1 fc1) nil)))
+         (vr1 (if (null m1) nil (xa-air-verify-mod m1)))
+         (ivd1 (if (null fd1) nil (xa-air-blk-insts (vec-ref (xa-air-fn-blocks fd1) 0))))
+         (ivc1 (if (null fc1) nil (xa-air-blk-insts (vec-ref (xa-air-fn-blocks fc1) 0)))))
+    (and (not (null vr1)) (not (null (car vr1)))
+         (not (equal kd1 "")) (not (equal kd2 "")) (not (equal kd1 kd2))
+         (not (equal kc1 "")) (equal kc1 kc2)
+         (fx= (xa-air-r5ai-eb-st-cnt ivd1 0 (vec-len ivd1) "v.load" 0) 2)
+         (fx= (xa-air-r5ai-eb-st-cnt ivc1 0 (vec-len ivc1) "v.load" 0) 1))))
+
+;; Regressions for `r3-sink-br-pure`, `r3-coal-i32-store`, `r2bs`, `vec-alias`, `dom-span-bce` signed-underflow guards, and `r2m-off-key` i64 width guards.
 (def xa-air-opt-core-guards-selftest ()
   (xa-air-opt-licm-st-fails
     (list (xa-air-opt-licm-st-check (xa-air-opt-cg-sink-ok-p) "r3sb-entry0-arena-pinned-guards")
           (xa-air-opt-licm-st-check (xa-air-opt-cg-ci32-r2bs-ok-p) "r3ci-loc-r2bs-eb0-foldm-o1dom-guards")
           (xa-air-opt-licm-st-check (xa-air-opt-cg-vec-alias-ok-p) "vec-alias-entry0-cp-and-jump-sel-strip")
-          (xa-air-opt-licm-st-check (xa-air-opt-dsb-span-underflow-ok-p) "dsb-span-underflow-guards"))
+          (xa-air-opt-licm-st-check (xa-air-opt-dsb-span-underflow-ok-p) "dsb-span-underflow-guards")
+          (xa-air-opt-licm-st-check (xa-air-opt-cg-r2m-i64-off-ok-p) "r2m-off-key-i64-width-distinct-vload"))
     nil))
 
 ;; Direct AIR-L text harness for `xa-air-opt-dom-stride-bce-fn`.
