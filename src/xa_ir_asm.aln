@@ -1714,7 +1714,7 @@
     (43 (xa-gas-xr-disp "  mov dword ptr " (nth 1 ins) (nth 2 ins) 4 (xa-idx-disp ins) (xa-reg32-name (nth 3 ins))))
     (44 (xa-gas-rx-disp "  mov " (xa-reg-name (nth 1 ins)) ", qword ptr " (nth 2 ins) (nth 3 ins) 8 (xa-idx-disp ins)))
     (45 (xa-gas-xr-disp "  mov qword ptr " (nth 1 ins) (nth 2 ins) 8 (xa-idx-disp ins) (xa-reg-name (nth 3 ins))))
-    (46 (xa-cat3 "  .quad " (str (nth 1 ins)) "\n")) (47 (xa-cat3 "  .quad " (xa-gas-lbl (nth 1 ins)) "\n"))
+    (46 (xa-gas-data-46 ins)) (47 (xa-gas-data-47 ins))
     (48 (xa-gas-ascii (nth 1 ins))) (49 (xa-cat3 "  .zero " (str (nth 1 ins)) "\n")) (50 "  .p2align 3\n")
     (51 "  .p2align 4\n") (52 "  cqo\n") (53 "  syscall\n") (54 "  rep movsb\n") (55 "  rep movsq\n")
     (56 (xa-cat5 "  mov " (xa-reg32-name (nth 1 ins)) ", " (xa-reg32-name (nth 2 ins)) "\n"))

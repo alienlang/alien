@@ -2083,10 +2083,12 @@
                (list (cons ins acc) next-id ven-map ven-rev)
                (list (cons (list 81 reg 11 0) (cons (list 4 11 addr) acc)) next-id ven-map ven-rev))))))
       ((fx= op 47)
-       (let ((ext (xa-be-x64-jit-ext-target (nth 1 ins) local-lbls)))
-         (if (null ext)
-           (list (cons ins acc) next-id ven-map ven-rev)
-           (list (cons (list 46 (xa-be-x64-jit-lookup-ext ext ext-tbl)) acc) next-id ven-map ven-rev))))
+       (if (pairp (cdr (cdr ins)))
+         (error "xa-be-x64-jit-rw-ins: compact 4B data op 47 unsupported in JIT")
+         (let ((ext (xa-be-x64-jit-ext-target (nth 1 ins) local-lbls)))
+           (if (null ext)
+             (list (cons ins acc) next-id ven-map ven-rev)
+             (list (cons (list 46 (xa-be-x64-jit-lookup-ext ext ext-tbl)) acc) next-id ven-map ven-rev)))))
       (t (list (cons ins acc) next-id ven-map ven-rev)))))
 ;; Rewrite normalized function IR, threading veneer state only for opcodes with possible external references.
 (def xa-be-x64-jit-rw-loop (insts jc next-id ven-map ven-rev acc)
@@ -2103,9 +2105,12 @@
   (if (null dforms)
     (reverse acc)
     (let* ((ins (car dforms))
-           (ext (if (fx= (car ins) 47) (xa-be-x64-jit-ext-target (nth 1 ins) local-lbls) nil)))
-      (xa-be-x64-jit-rewrite-data (cdr dforms) local-lbls ext-tbl
-        (cons (if (null ext) ins (list 46 (xa-be-x64-jit-lookup-ext ext ext-tbl))) acc)))))
+           (op (car ins)))
+      (if (and (or (fx= op 46) (fx= op 47)) (pairp (cdr (cdr ins))))
+        (error "xa-be-x64-jit-rewrite-data: compact 4B data directive unsupported in JIT")
+        (let ((ext (if (fx= op 47) (xa-be-x64-jit-ext-target (nth 1 ins) local-lbls) nil)))
+          (xa-be-x64-jit-rewrite-data (cdr dforms) local-lbls ext-tbl
+            (cons (if (null ext) ins (list 46 (xa-be-x64-jit-lookup-ext ext ext-tbl))) acc)))))))
 ;; Rewrite and stream each function IR into `sst` (per-function numeric label scopes), threading veneer state;
 ;; returns (sst next-id ven-map ven-rev).
 (def xa-be-x64-jit-stream-irs (irs jc next-id ven-map ven-rev sst)

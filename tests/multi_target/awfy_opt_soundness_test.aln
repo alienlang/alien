@@ -450,6 +450,49 @@
            (aos-run-eq (list x2 "--call" "main") want)
            (aos-run-eq (list x2 "--gc-size" "65536" "--call" "main") want)))))
 
+;; Format non-negative `u` as lowercase hex with `"0x"` prefix for GNU `ld -Ttext`/`-Tdata`.
+(def- aos-hex-loop ((u i64) (acc list)) -> str
+  (if (fx= u 0)
+    (cat "0x" (if (null acc) "0" (bytes-concat acc)))
+    (let ((d (fxand u 15)))
+      (aos-hex-loop (fxshr u 4) (cons (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))) acc)))))
+
+;; Verify compact 4B op 46/47 GAS emission, ELF/A64 validation, data-defs sizing, JIT rejection, and live ELF-vs-GAS parity.
+(def- aos-check-compact-data4 ((tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((st (tk/resolve-selftest-compiler))
+         (rs (sh/exec-cmd (list st "--call" "xa-be-x64-compact-data4-selftest" "--args" "()") ""))
+         (ok-st (aos-check "compact 4B op 46/47 GAS/ELF/A64/data-defs/JIT selftest passes"
+                  (and (= (at rs 0) 0) (equal (aos-line1 (at rs 1)) "\"OK\""))))
+         (as-bin (sh/which "as"))
+         (ld-bin (sh/which "ld"))
+         (oc-bin (sh/which "objcopy"))
+         (ok-par
+           (if (or (null as-bin) (null ld-bin) (null oc-bin))
+             (aos-skip "compact 4B op 46/47 live ELF-vs-GAS .data byte parity" "as/ld/objcopy")
+             (let* ((ir-args "(((0 \"_start\") (21)) ((0 \"base\") (46 305419896 u32) (47 \"base\" rel32) (47 \"base\" \"base\") (47 \"_start\" u32) (47 \"_start\" rel32) (0 \"after\") (46 99)) 0)")
+                    (de (cat tmp "/cd4_direct.elf"))
+                    (gs (cat tmp "/cd4_gas.s"))
+                    (go (cat tmp "/cd4_gas.o"))
+                    (ge (cat tmp "/cd4_gas.elf"))
+                    (gd (cat tmp "/cd4_gas.data"))
+                    (c1 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-emit-elf-packed" "--args" ir-args "--out-elf" de) ""))
+                    (c2 (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-emit-gas" "--raw" "--args" ir-args "--out" gs) ""))
+                    (eb (if (= (at c1 0) 0) (sh/read-file-or de "") ""))
+                    (tva (if (fx>= (len eb) 32) (bytes-u64-at eb 24) 0))
+                    (doff (if (fx>= (len eb) 160) (bytes-u64-at eb 128) 0))
+                    (dva (if (fx>= (len eb) 160) (bytes-u64-at eb 136) 0))
+                    (dfsz (if (fx>= (len eb) 160) (bytes-u64-at eb 152) 0))
+                    (c3 (if (and (= (at c1 0) 0) (= (at c2 0) 0)) (sh/exec-cmd (list as-bin "-64" gs "-o" go) "") (list 1 "" "")))
+                    (c4 (if (= (at c3 0) 0)
+                          (sh/exec-cmd (list ld-bin "-static" (cat "-Ttext=" (aos-hex-loop tva nil)) (cat "-Tdata=" (aos-hex-loop dva nil)) go "-o" ge) "")
+                          (list 1 "" "")))
+                    (c5 (if (= (at c4 0) 0) (sh/exec-cmd (list oc-bin "-O" "binary" "-j" ".data" ge gd) "") (list 1 "" "")))
+                    (db-gas (if (= (at c5 0) 0) (sh/read-file-or gd "") ""))
+                    (db-dir (if (and (fx> dfsz 0) (fx<= (fx+ doff dfsz) (len eb))) (sub eb doff (fx+ doff dfsz)) "")))
+               (aos-check "compact 4B op 46/47 direct ELF .data matches GNU as+ld byte-for-byte"
+                 (and (= (at c5 0) 0) (fx= dfsz 28) (equal db-dir db-gas)))))))
+    (and ok-st ok-par)))
+
 ;; Run all parity, IR-verify, image-verify, codegen, and runtime-table lanes inside temp dir `tmp`.
 (def- aos-run-lanes ((tmp str)) -> bool (!io !fs !exec !try)
   (let* ((src "tests/regress/awfy_opt_soundness.aln")
@@ -513,8 +556,9 @@
          (ok-w132 (aos-check-w132a-passes tmp (sh/which "objdump")))
          (ok-qv2b (aos-check-qsv2b-abs tmp q))
          (ok-ss (aos-check-satsub-spilled-mir))
-         (ok-rgp (aos-check-rgp-raw-f64-v2 tmp)))
-    (and ok-o1 ok-o2 ok-gc ok-noavx ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx ok-p3 ok-rt ok-wbt ok-w132 ok-qv2b ok-ss ok-rgp)))
+         (ok-rgp (aos-check-rgp-raw-f64-v2 tmp))
+         (ok-cd4 (aos-check-compact-data4 tmp)))
+    (and ok-o1 ok-o2 ok-gc ok-noavx ok-a64 ok-wasm ok-ir ok-im1 ok-im2 ok-im3 ok-cg ok-avx ok-p3 ok-rt ok-wbt ok-w132 ok-qv2b ok-ss ok-rgp ok-cd4)))
 
 ;; Entry point running all soundness lanes in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
