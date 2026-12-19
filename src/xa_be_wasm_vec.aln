@@ -284,7 +284,7 @@
   (if (null ins)
     (cond
       ((and (pairp body) (null lbls)) (error "xa-be-wasm-split-data-blocks: unlabeled data item"))
-      (t (reverse (if (pairp lbls) (cons (list lbls (xa-be-wasm-finalize-blk al body)) acc) acc))))
+      (t (reverse (if (pairp lbls) (xa-cl2 lbls (xa-be-wasm-finalize-blk al body) acc) acc))))
     (let* ((x (car ins))
            (op (car x)))
       (cond
@@ -293,7 +293,7 @@
                 (body1 (cons x body)))
            (if (and (fx= op 0) (equal (nth 1 x) "rt_static_roots_end"))
              (xa-be-wasm-split-data-blocks (cdr ins) nil nil nil nil
-               (cons (list lbls1 (xa-be-wasm-finalize-blk al body1)) acc))
+               (xa-cl2 lbls1 (xa-be-wasm-finalize-blk al body1) acc))
              (xa-be-wasm-split-data-blocks (cdr ins) al lbls1 body1 t acc))))
         ((or (fx= op 50) (fx= op 51))
          (cond
@@ -301,7 +301,7 @@
             (if (null lbls)
               (error "xa-be-wasm-split-data-blocks: unlabeled data item")
               (xa-be-wasm-split-data-blocks (cdr ins) (list x) nil nil nil
-                (cons (list lbls (xa-be-wasm-finalize-blk al body)) acc))))
+                (xa-cl2 lbls (xa-be-wasm-finalize-blk al body) acc))))
            ((pairp body)
             (xa-be-wasm-split-data-blocks (cdr ins) al lbls (cons x body) nil acc))
            (t (xa-be-wasm-split-data-blocks (cdr ins) (cons x al) lbls body nil acc))))
@@ -311,13 +311,13 @@
              ((equal nm "rt_static_roots_start")
               (if (and (pairp body) (null lbls))
                 (error "xa-be-wasm-split-data-blocks: unlabeled data item")
-                (let ((acc1 (if (pairp lbls) (cons (list lbls (xa-be-wasm-finalize-blk al body)) acc) acc)))
+                (let ((acc1 (if (pairp lbls) (xa-cl2 lbls (xa-be-wasm-finalize-blk al body) acc) acc)))
                   (xa-be-wasm-split-data-blocks (cdr ins) (if (pairp body) nil al) (list nm) (list x) t acc1))))
              ((xa-be-wasm-body-has-payload-p body)
               (if (null lbls)
                 (error "xa-be-wasm-split-data-blocks: unlabeled data item")
                 (xa-be-wasm-split-data-blocks (cdr ins) nil (list nm) (list x) nil
-                  (cons (list lbls (xa-be-wasm-finalize-blk al body)) acc))))
+                  (xa-cl2 lbls (xa-be-wasm-finalize-blk al body) acc))))
              (t
               (xa-be-wasm-split-data-blocks (cdr ins) al (cons nm lbls) (cons x body) nil acc)))))
         ((null lbls) (error (cat "xa-be-wasm-split-data-blocks: unlabeled data item op " (str op))))
@@ -426,7 +426,7 @@
            (b2 (fxand (fxshr n 16) 255))
            (b3 (fxand (fxshr n 24) 255))
            (hdr (bytes-concat (list (bytes-byte b0) (bytes-byte b1) (bytes-byte b2) (bytes-byte b3)))))
-      (xa-be-wasm-emit-packed-blob (cdr ents) (cons (list 48 s) (cons (list 48 hdr) acc))))))
+      (xa-be-wasm-emit-packed-blob (cdr ents) (xa-cl2 48 s (xa-cl2 48 hdr acc))))))
 ;; Build the globals/slots/blobs prefix `d7` for live BigInts, quotes, symbols, static-quote DAGs, and mutable globals.
 (def- xa-be-wasm-build-d7 (mod lbigs lquos lsyms qbss qdata)
   (let* ((d0a (->> (xa-asm nil (label "xa_user_globals_start") (label "xa_const_globals_start"))
@@ -1053,8 +1053,7 @@
          (nbigs (xa-list-len lbigs))
          (empty-p (and (fx= nsyms 0) (fx= nbigs 0) (null lquos) (not has-top))))
     (if empty-p
-      (cons (list "xa_init_program" nil nil nil nil)
-        (->> mc (xa-be-wasm-mput "live-syms" nil) (xa-be-wasm-mput "live-bigs" nil)
+      (xa-cl5 "xa_init_program" nil nil nil nil (->> mc (xa-be-wasm-mput "live-syms" nil) (xa-be-wasm-mput "live-bigs" nil)
           (xa-be-wasm-mput "live-quos" nil) (xa-be-wasm-mput "has-init" nil)))
       (let* ((qsr (xa-be-wasm-qs-build lquos mc))
              (equos (nth 0 qsr))
@@ -1101,8 +1100,7 @@
                      (if (null (xa-be-wasm-info-rvt info)) a (xa-obj-wasm-drop (xa-be-wasm-call-legacy info a))))
                    (car r3)))
              (a5 (if need-q (xa-be-wasm-epi fx mc3 a4) a4)))
-        (cons (list "xa_init_program" nil nil (if need-q (xa-be-wasm-gen-locals) nil) a5)
-          (->> mc3 (xa-be-wasm-mput "live-syms" lsyms) (xa-be-wasm-mput "live-bigs" lbigs)
+        (xa-cl5 "xa_init_program" nil nil (if need-q (xa-be-wasm-gen-locals) nil) a5 (->> mc3 (xa-be-wasm-mput "live-syms" lsyms) (xa-be-wasm-mput "live-bigs" lbigs)
             (xa-be-wasm-mput "live-quos" lquos) (xa-be-wasm-mput "qs-bss" qbss)
             (xa-be-wasm-mput "qs-data" qdata) (xa-be-wasm-mput "has-init" t)))))))
 
@@ -1790,7 +1788,7 @@
                              (l-hi (if (or (null hi) (< (- piv 1) hi)) (- piv 1) hi))
                              (r-lo (if (or (null lo) (> piv lo)) piv lo)))
                         (if (or (null lid) (null rid)) nil
-                          (xa-be-wasm-dt-walk (cons (list lid lo l-hi) (cons (list rid r-lo hi) rest))
+                          (xa-be-wasm-dt-walk (xa-cl3 lid lo l-hi (xa-cl3 rid r-lo hi rest))
                             scrut blks blkidx ic fdef vt ublk dref arms keys seen1))))
                      (t
                       (let ((kv (nth 2 m))
@@ -1807,7 +1805,7 @@
                                     (let ((eid (get blkidx (nth 1 eref))))
                                       (and (not (null eid)) (fx= (get ic eid) 1) (not (has seen1 eid))
                                            (not (null (xa-be-wasm-dt-match-blk (vec-ref blks eid) eid scrut fdef vt t))))))
-                               (xa-be-wasm-dt-walk (cons (list (get blkidx (nth 1 eref)) lo hi) rest)
+                               (xa-be-wasm-dt-walk (xa-cl3 (get blkidx (nth 1 eref)) lo hi rest)
                                  scrut blks blkidx ic fdef vt ublk dref arms1 keys1 seen1))
                               ((or (null dref) (equal dref eref))
                                (xa-be-wasm-dt-walk rest scrut blks blkidx ic fdef vt ublk eref arms1 keys1 seen1))
@@ -1823,7 +1821,7 @@
   (if (null arms)
     (reverse acc)
     (let* ((p (car arms)) (k (if div8 (/ (car p) 8) (car p))))
-      (xa-be-wasm-dt-mk-arms (cdr arms) div8 (cons (list 'sw-arm k (cdr p)) acc)))))
+      (xa-be-wasm-dt-mk-arms (cdr arms) div8 (xa-cl3 'sw-arm k (cdr p) acc)))))
 ;; Scan blocks `b..nb-1` for a pure `l.lt`/`l.eq` decision tree convertible to a dense Wasm `switch` (`br_table`).
 (def- xa-be-wasm-dt-scan (blks b nb blkidx ic fdef vt ublk)
   (if (fx>= b nb)

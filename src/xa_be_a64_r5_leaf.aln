@@ -47,15 +47,15 @@
 (def- xa-r5a-png-st-px (l23 lnext lloop acc)
   (->> acc
     (xa-sba-s "ci 5 4")
-    (cons (list 'bcond "ne" l23))
+    (xa-cl3 'bcond "ne" l23)
     (xa-sba-s "sw 12 1 0")
-    (cons (list 'b lnext)) (cons (list 'lbl l23))
+    (xa-cl2 'b lnext) (xa-cl2 'lbl l23)
     (xa-sba-s "str-h 12 1 0;ci 5 2")
-    (cons (list 'bcond "eq" lnext))
+    (xa-cl3 'bcond "eq" lnext)
     (xa-sba-s "ub 13 12 16 23;str-b 13 1 2")
-    (cons (list 'lbl lnext))
+    (xa-cl2 'lbl lnext)
     (xa-sba-s "ar 1 1 5;ar 2 2 5;ar 3 3 5;ar 6 6 5;ai 7 6 4;cr 7 4")
-    (cons (list 'bcond "ls" lloop))))
+    (xa-cl3 'bcond "ls" lloop)))
 
 ;; Emit PNG bpp=1 tight register loops for Sub/FirstPaeth (1/6), Avg (3), FirstRowAvg (5, never loads pp), Paeth (4).
 (def- xa-r5a-png-bpp1-onto (acc)
@@ -73,7 +73,7 @@
 (def- xa-r5a-inf-lit-step (mlbl acc)
   (->> acc
     (xa-sba-s "ub 11 9 0 10;ldr-rw 11 3 11 1;sr 12 11 17;cr 12 16")
-    (cons (list 'bcond "hs" mlbl))
+    (xa-cl3 'bcond "hs" mlbl)
     (xa-sba-s "ub 12 11 0 3;lsrv 9 9 12;sr 10 10 12;ub 12 11 8 23;str-h 12 7 0;ub 12 11 24 31;ar 7 7 12")))
 
 ;; Emit AArch64 `flt 13` (R5 DEFLATE fast inflate): zero stack frame (uses x0..x17 + v0), branchless 64b refill,
@@ -90,8 +90,8 @@
 ;; Broadcast 32-bit signed constant `c` into NEON `vd.4s` using x14 (`movz`/`movk` + `dup.4s`).
 (def xa-r5a-dup-s4-full (vd c acc)
   (let* ((u (fxand c 4294967295)) (lo (fxand u 65535)) (hi (fxshr u 16))
-         (a0 (if (= hi 0) (cons (list 'movz 14 lo 0) acc)
-               (cons (list 'movk 14 hi 1) (cons (list 'movz 14 lo 0) acc)))))
+         (a0 (if (= hi 0) (xa-cl4 'movz 14 lo 0 acc)
+               (xa-cl4 'movk 14 hi 1 (xa-cl4 'movz 14 lo 0 acc)))))
     (cons (xa-r4a-r2 1308888064 vd 14) a0)))
 
 ;; Hoist exact 16-bit JPEG BT.601 constants into v20..v23 (.8h): 13172 (R), -7471 (B), -22554 (G cb), 18734 (G cr).
@@ -110,9 +110,9 @@
       (cons (xa-r4a-r3 1312831488 v-lo 28 30))
       (cons (xa-r4a-r3 1312847872 v-hi 28 30)))
     (->> acc
-      (cons (list 'ldr-d 0 r0 0)) (cons (list 'ldr-d 1 r1 0))
+      (xa-cl4 'ldr-d 0 r0 0) (xa-cl4 'ldr-d 1 r1 0)
       (xa-sba-s "q1 0 0;q1 1 1;v-add h8 28 0 0;v-add h8 28 28 0;v-add h8 28 28 1")
-      (cons (list 'add-i 14 r0 2)) (cons (list 'add-i 15 r1 2))
+      (xa-cl4 'add-i 14 r0 2) (xa-cl4 'add-i 15 r1 2)
       (xa-sba-s "ldr-d 0 14 0;ldr-d 1 15 0;q1 0 0;q1 1 1;v-add h8 30 0 0;v-add h8 30 30 0;v-add h8 30 30 1;v-ext 29 28 30 2;ru 1847486429;v-add h8 31 29 29;v-add h8 31 31 29;v-add h8 31 31 27;v-add h8 28 31 28;r2 1864107008 28 28;v-add h8 30 31 30;r2 1864107008 30 30")
       (cons (xa-r4a-r3 1312831488 v-lo 28 30))
       (cons (xa-r4a-r3 1312847872 v-hi 28 30)))))
@@ -121,14 +121,14 @@
 ;; Uses 8-wide sqrdmulh.8h for R/B and smull/smlal+rshrn #16 for G; hoisted .8h: v20=13172, v21=-7471, v22=-22554, v23=18734.
 (def xa-r5a-jpeg-ycc8 (vy vcb vcr acc)
   (->> acc
-    (cons (xa-r4a-r3 1851831296 28 vcr 20)) (cons (list 'v-add 'h8 28 28 vcr)) (cons (list 'v-add 'h8 28 28 vy))
-    (cons (xa-r4a-r3 1851831296 30 vcb 21)) (cons (list 'v-add 'h8 30 30 vcb)) (cons (list 'v-add 'h8 30 30 vcb))
-    (cons (list 'v-add 'h8 30 30 vy)) (cons (xa-r4a-r3 241221632 2 vcb 22)) (cons (xa-r4a-r3 241205248 2 vcr 23))
+    (cons (xa-r4a-r3 1851831296 28 vcr 20)) (xa-cl5 'v-add 'h8 28 28 vcr) (xa-cl5 'v-add 'h8 28 28 vy)
+    (cons (xa-r4a-r3 1851831296 30 vcb 21)) (xa-cl5 'v-add 'h8 30 30 vcb) (xa-cl5 'v-add 'h8 30 30 vcb)
+    (xa-cl5 'v-add 'h8 30 30 vy) (cons (xa-r4a-r3 241221632 2 vcb 22)) (cons (xa-r4a-r3 241205248 2 vcr 23))
     (xa-sba-s "r2 252742656 29 2")
     (cons (xa-r4a-r3 1314963456 2 vcb 22)) (cons (xa-r4a-r3 1314947072 2 vcr 23))
     (xa-sba-s "r2 1326484480 29 2")
-    (cons (list 'v-sub 'h8 29 29 vcr))
-    (cons (list 'v-add 'h8 29 29 vy))))
+    (xa-cl5 'v-sub 'h8 29 29 vcr)
+    (xa-cl5 'v-add 'h8 29 29 vy)))
 
 ;; Convert 8 pixels (vy/vu/vv in 8h) -> R/G/B u8 directly into v16/v17/v18 (lo8 if !is-hi, hi8 if is-hi) via 8-wide 16-bit sqdmulh.8h!
 ;; Bit-exact across all 256^3 (Y,U,V) triples. Hoisted 8h: v20=19077, v21=26149, v22=6419, v23=13320, v24=282, v25=-14234, v26=8708, v2=-17685.
@@ -171,37 +171,37 @@
   (let* ((lok (cat pfx "_ok")) (lsl (cat pfx "_sl"))
          (a0 (->> acc
     (xa-sba-s "ci 25 29")
-    (cons (list 'bcond "hs" lok))
+    (xa-cl3 'bcond "hs" lok)
     (xa-sba-s "cr 22 23")
-    (cons (list 'bcond "hi" lsl))
+    (xa-cl3 'bcond "hi" lsl)
     (xa-sba-s "lw 0 22 0;ru 1522534400;mvn-r 6 0;sr 6 6 12;and-r 6 6 0;and-r 6 6 13")
-    (cons (list 'cbnz 6 lsl))
+    (xa-cl3 'cbnz 6 lsl)
     (xa-sba-s "mz 1 32 0;sr 1 1 25;lv 0 0 1;or 24 24 0;ai 25 25 32;ai 22 22 4")
-    (cons (list 'b lok))
-    (cons (list 'lbl lsl))))
+    (xa-cl2 'b lok)
+    (xa-cl2 'lbl lsl)))
          (a1 (if (>= send-off 0)
-               (cons (list 'ldr-x 2 31 send-off) a0)
+               (xa-cl4 'ldr-x 2 31 send-off a0)
                (xa-sba-s "mr 2 21" a0))))
-    (->> a1 (xa-sba-s "bl .Lqm") (cons (list 'lbl lok)))))
+    (->> a1 (xa-sba-s "bl .Lqm") (xa-cl2 'lbl lok))))
 
 ;; Emit inline 48-bit (6-byte) 64-bit-SWAR JPEG refill for `.Lq1f` (`x23 = send - 8`, `x12 = 0x0101..01`, `x13 = 0x8080..80`).
 ;; Callers trigger at `bc <= 12` so `bc_new <= 60` (lossless 61-bit fixnum; 6B loaded via 8B `ldr x0`, strictly within `x22 <= send - 8`).
 (def- xa-r5a-jdec-refill-48-body (lsl lok acc)
   (->> acc
-    (xa-sba-s "cr 22 23") (cons (list 'bcond "hi" lsl))
+    (xa-sba-s "cr 22 23") (xa-cl3 'bcond "hi" lsl)
     (xa-sba-s "lx 0 22 0;ru 3670019072;ub 0 0 16 63;mvn-r 6 0;sr 6 6 12;and-r 6 6 0;and-r 6 6 13")
-    (cons (list 'cbnz 6 lsl))
+    (xa-cl3 'cbnz 6 lsl)
     (xa-sba-s "mz 1 16 0;sr 1 1 25;lv 0 0 1;or 24 24 0;ai 25 25 48;ai 22 22 6")
-    (cons (list 'b lok)) (cons (list 'lbl lsl))
+    (xa-cl2 'b lok) (xa-cl2 'lbl lsl)
     (xa-sba-s "lx 2 31 536;bl .Lqm")))
 
 ;; Emit inline 48-bit SWAR JPEG refill for `.Lq1f` (send_ptr at [sp+536], triggers when `bc <= 12` so `bc_new <= 60`).
 (def- xa-r5a-jdec-refill (pfx acc)
   (let ((lok (cat pfx "_ok")) (lsl (cat pfx "_sl")))
     (->> acc
-      (xa-sba-s "ci 25 12") (cons (list 'bcond "hi" lok))
+      (xa-sba-s "ci 25 12") (xa-cl3 'bcond "hi" lok)
       (xa-r5a-jdec-refill-48-body lsl lok)
-      (cons (list 'lbl lok)))))
+      (xa-cl2 'lbl lok))))
 
 ;; Emit inline 1..16-bit canonical JPEG Huffman slow decode from MSB-aligned x24 (tbl-off=0 for DC, 512 for AC).
 ;; Refills when `bc < 16` (48-bit SWAR if `bc <= 12`, byte-wise `.Lqm` otherwise, preserving `bc <= 60`) and computes `slow_ptr` from `x21` + `[sp+624]`.
@@ -209,21 +209,21 @@
   (let ((llp (cat pfx "_lp")) (lnx (cat pfx "_nx")) (lok (cat pfx "_rok"))
         (lsl (cat pfx "_rsl")) (lcy (cat pfx "_cy")))
     (->> acc
-    (xa-sba-s "ci 25 16") (cons (list 'bcond "hs" lok))
-    (xa-sba-s "ci 25 12") (cons (list 'bcond "hi" lsl))
+    (xa-sba-s "ci 25 16") (xa-cl3 'bcond "hs" lok)
+    (xa-sba-s "ci 25 12") (xa-cl3 'bcond "hi" lsl)
     (xa-r5a-jdec-refill-48-body lsl lok)
-    (cons (list 'lbl lok))
-    (xa-sba-s "add-i12 11 21 4;lx 2 31 624") (cons (list 'cbz 2 lcy))
-    (xa-sba-s "ai 11 11 1024") (cons (list 'lbl lcy))
-    (cons (list 'add-i 11 11 (+ 512 tbl-off)))
+    (xa-cl2 'lbl lok)
+    (xa-sba-s "add-i12 11 21 4;lx 2 31 624") (xa-cl3 'cbz 2 lcy)
+    (xa-sba-s "ai 11 11 1024") (xa-cl2 'lbl lcy)
+    (xa-cl4 'add-i 11 11 (+ 512 tbl-off))
     (xa-sba-s "mz 6 1 0")
-    (cons (list 'lbl llp))
+    (xa-cl2 'lbl llp)
     (xa-sba-s "ci 6 16;bc hi .Lq1;cr 6 25;bc hi .Lq1;si 2 6 1;al 2 11 2 2;lw 9 2 0;sb 9 9 0 31;neg-r 1 6;lsrv 0 24 1;cr 0 9")
-    (cons (list 'bcond "ge" lnx))
+    (xa-cl3 'bcond "ge" lnx)
     (xa-sba-s "lv 24 24 6;sr 25 25 6;lw 9 2 64;sb 9 9 0 31;ar 0 0 9;ci 0 0;bc lt .Lq1;ci 0 255;bc hi .Lq1;ar 0 11 0;lb 0 0 128")
-    (cons (list 'b lgot)) (cons (list 'lbl lnx))
+    (xa-cl2 'b lgot) (xa-cl2 'lbl lnx)
     (xa-sba-s "ai 6 6 1")
-    (cons (list 'b llp)))))
+    (xa-cl2 'b llp))))
 
 ;; Emit compact `bs == 1` (1/8 thumbnail) AC skip loop (`x16 = k - 64`) so full/1/2/1/4 AC hot path never checks `x14 == 1`.
 (def- xa-r5a-jdec-ac-skip1 (acc)
@@ -266,7 +266,7 @@
          (lhead (cat pfx "_h"))
          (a0 (->> acc
     (xa-sba-s "mz 6 0 0")
-    (cons (list 'lbl lhead))
+    (xa-cl2 'lbl lhead)
     (xa-sba-s "ai 7 31 256;ar 7 7 6;lq 0 7 0;lq 1 7 32;lq 2 7 64;lq 3 7 96;lq 5 7 160;lq 6 7 192;lq 7 7 224")
     (xa-r5a-dup-s4 28 16384)
     (xa-sba-s "m 16 0 28")
@@ -276,7 +276,7 @@
     (xa-sba-s "v-mla s4 18 6 28;a 20 16 18;s 22 16 18")))
          (a1 (xa-r5a-s4-dot4 a0 24 7 -1730 5 11893 3 -17799 1 8697))
          (a2 (xa-r5a-s4-dot4 a1 25 7 -4176 5 -4926 3 7373 1 20995))
-         (a3 (let ((b0 (if (<= bias 65535) (cons (list 'movz 14 bias 0) a2) (cons (list 'movz 14 (fxshr bias 16) 1) a2))))
+         (a3 (let ((b0 (if (<= bias 65535) (xa-cl4 'movz 14 bias 0 a2) (xa-cl4 'movz 14 (fxshr bias 16) 1 a2))))
                (->> b0
     (xa-sba-s "q9 28 14;a 20 20 28;a 22 22 28")))))
     (->> a3
@@ -289,8 +289,8 @@
     (xa-sba-s "sq 0 7 64;s 0 20 25")
     (cons (xa-r4a-r2 sshr-base 0 0))
     (xa-sba-s "sq 0 7 96;ai 6 6 16")
-    (cons (list 'cmp-i 6 ncol-b))
-    (cons (list 'bcond "lo" lhead)))))
+    (xa-cl3 'cmp-i 6 ncol-b)
+    (xa-cl3 'bcond "lo" lhead))))
 
 ;; Emit one NEON exact s4 2x2 scaled IDCT pass (IJG jidctred) from [sp+256] to [sp+0] (ncol_b=32 for Pass 1, 16 for Pass 2).
 (def xa-r5a-idct2-pass-onto (acc pfx ncol-b bias shift)
@@ -298,12 +298,12 @@
          (lhead (cat pfx "_h"))
          (a0 (->> acc
     (xa-sba-s "mz 6 0 0")
-    (cons (list 'lbl lhead))
+    (xa-cl2 'lbl lhead)
     (xa-sba-s "ai 7 31 256;ar 7 7 6;lq 0 7 0;lq 1 7 32;lq 3 7 96;lq 5 7 160;lq 7 7 224")
     (xa-r5a-dup-s4 28 32768)
     (xa-sba-s "m 20 0 28")))
          (a1 (xa-r5a-s4-dot4 a0 24 7 -5906 5 6967 3 -10426 1 29692))
-         (a2 (let ((b0 (if (<= bias 65535) (cons (list 'movz 14 bias 0) a1) (cons (list 'movz 14 (fxshr bias 16) 1) a1))))
+         (a2 (let ((b0 (if (<= bias 65535) (xa-cl4 'movz 14 bias 0 a1) (xa-cl4 'movz 14 (fxshr bias 16) 1 a1))))
                (->> b0
     (xa-sba-s "q9 28 14;a 20 20 28")))))
     (->> a2
@@ -312,8 +312,8 @@
     (xa-sba-s "sq 0 7 0;s 0 20 24")
     (cons (xa-r4a-r2 sshr-base 0 0))
     (xa-sba-s "sq 0 7 32;ai 6 6 16")
-    (cons (list 'cmp-i 6 ncol-b))
-    (cons (list 'bcond "lo" lhead)))))
+    (xa-cl3 'cmp-i 6 ncol-b)
+    (xa-cl3 'bcond "lo" lhead))))
 
 ;; AArch64 NEON flt 16 baseline/scaled JPEG decoder lives in src/xa_be_a64_r5_leaf_b.aln.
 
@@ -324,27 +324,27 @@
         (llp (cat pfx "_lp")) (lff (cat pfx "_ff")))
     (->> acc
     (xa-sba-s "ar 2 25 1;ci 2 64")
-    (cons (list 'bcond "hs" lfl))
+    (xa-cl3 'bcond "hs" lfl)
     (xa-sba-s "lv 24 24 1;or 24 24 0;mr 25 2")
-    (cons (list 'b lnf)) (cons (list 'lbl lfl))
+    (xa-cl2 'b lnf) (xa-cl2 'lbl lfl)
     (xa-sba-s "si 2 2 64;mz 6 64 0;sr 6 6 25;lv 24 24 6;lsrv 6 0 2;or 24 24 6;ru 3670019840;mz 6 65535 0;movk 6 65535 1;movk 6 65535 2;movk 6 65535 3;eor-r 6 0 6;mz 7 257 0;movk 7 257 1;movk 7 257 2;movk 7 257 3;sr 6 6 7;and-r 6 6 0;mz 7 32896 0;movk 7 32896 1;movk 7 32896 2;movk 7 32896 3;and-r 6 6 7")
-    (cons (list 'cbnz 6 lsl))
+    (xa-cl3 'cbnz 6 lsl)
     (xa-sba-s "sx 0 22 0;ai 22 22 8")
-    (cons (list 'b lff)) (cons (list 'lbl lsl))
+    (xa-cl2 'b lff) (xa-cl2 'lbl lsl)
     (xa-sba-s "mz 6 8 0")
-    (cons (list 'lbl llp))
+    (xa-cl2 'lbl llp)
     (xa-sba-s "ub 7 0 0 7;str-b 7 22 0;ai 22 22 1;ci 7 255")
-    (cons (list 'bcond "ne" (cat pfx "_n0")))
+    (xa-cl3 'bcond "ne" (cat pfx "_n0"))
     (xa-sba-s "str-b 31 22 0;ai 22 22 1")
-    (cons (list 'lbl (cat pfx "_n0")))
+    (xa-cl2 'lbl (cat pfx "_n0"))
     (xa-sba-s "ub 0 0 8 63;si 6 6 1")
-    (cons (list 'cbnz 6 llp)) (cons (list 'lbl lff))
+    (xa-cl3 'cbnz 6 llp) (xa-cl2 'lbl lff)
     (xa-sba-s "mr 25 2")
-    (cons (list 'cbz 2 (cat pfx "_zr")))
+    (xa-cl3 'cbz 2 (cat pfx "_zr"))
     (xa-sba-s "mz 6 64 0;sr 6 6 2;lv 24 15 6;lsrv 24 24 6")
-    (cons (list 'b lnf)) (cons (list 'lbl (cat pfx "_zr")))
+    (xa-cl2 'b lnf) (xa-cl2 'lbl (cat pfx "_zr"))
     (xa-sba-s "mz 24 0 0")
-    (cons (list 'lbl lnf)))))
+    (xa-cl2 'lbl lnf))))
 
 ;; Emit AArch64 NEON 16x16 RGB24 -> Y420 into [sp+640..1023] (Y 256B + Cb 64B + Cr 64B) using ld3.16b!
 ;; Emit direct DC+AC Huffman encoding from zigzag s16[64] at [sp+512..639] + 64-bit nz_mask in x27.
@@ -440,21 +440,21 @@
 ;; Helper: load signed 16-bit immediate c into GPR x14 and broadcast to NEON v28.4s.
 (def xa-r5a-dup-s4 (vreg c acc)
   (let ((a0 (if (>= c 0)
-              (cons (list 'movz 14 c 0) acc)
-              (cons (list 'movn 14 (- (- 0 c) 1) 0) acc))))
+              (xa-cl4 'movz 14 c 0 acc)
+              (xa-cl4 'movn 14 (- (- 0 c) 1) 0 acc))))
     (cons (xa-r4a-r2 1308888064 vreg 14) a0)))
 
 ;; Helper: compute 4-term s4 dot product dst = c0*r0 + c1*r1 + c2*r2 + c3*r3 (uses v28, x14).
 (def- xa-r5a-s4-dot4 (acc dst r0 c0 r1 c1 r2 c2 r3 c3)
   (->> acc
     (xa-r5a-dup-s4 28 c0)
-    (cons (list 'v-mul 's4 dst r0 28))
+    (xa-cl5 'v-mul 's4 dst r0 28)
     (xa-r5a-dup-s4 28 c1)
-    (cons (list 'v-mla 's4 dst r1 28))
+    (xa-cl5 'v-mla 's4 dst r1 28)
     (xa-r5a-dup-s4 28 c2)
-    (cons (list 'v-mla 's4 dst r2 28))
+    (xa-cl5 'v-mla 's4 dst r2 28)
     (xa-r5a-dup-s4 28 c3)
-    (cons (list 'v-mla 's4 dst r3 28))))
+    (xa-cl5 'v-mla 's4 dst r3 28)))
 
 ;; Emit one NEON 8-col (2 x 4-col) exact s4 IDCT pass from [sp+in-off] to [sp+out-off] with (bias, shift).
 ;; Uses ARMv8 sshr.4s (0x4F200400 | (32-shift)<<16) for exact arithmetic right shift!
@@ -463,7 +463,7 @@
          (lhead (cat pfx "_h"))
          (a0 (->> acc
     (xa-sba-s "mz 6 0 0")
-    (cons (list 'lbl lhead)) (cons (list 'add-i 7 31 in-off))
+    (xa-cl2 'lbl lhead) (xa-cl4 'add-i 7 31 in-off)
     (xa-sba-s "ar 7 7 6;lq 0 7 0;lq 1 7 32;lq 2 7 64;lq 3 7 96;lq 4 7 128;lq 5 7 160;lq 6 7 192;lq 7 7 224;a 16 0 4;s 17 0 4")
     (xa-r5a-dup-s4 28 8192)
     (xa-sba-s "m 16 16 28;m 17 17 28")
@@ -480,12 +480,12 @@
          (a4 (xa-r5a-s4-dot4 a3 27 7 2260 5 6437 3 9633 1 11363))
          ;; Add bias (v28) to t10..t13.
          (a5 (let ((b0 (if (<= bias 65535)
-                         (cons (list 'movz 14 bias 0) a4)
-                         (cons (list 'movz 14 (fxshr bias 16) 1) a4))))
+                         (xa-cl4 'movz 14 bias 0 a4)
+                         (xa-cl4 'movz 14 (fxshr bias 16) 1 a4))))
                (->> b0
     (xa-sba-s "q9 28 14;a 20 20 28;a 21 21 28;a 22 22 28;a 23 23 28")))))
     (->> a5
-    (cons (list 'add-i 7 31 out-off))
+    (xa-cl4 'add-i 7 31 out-off)
     (xa-sba-s "ar 7 7 6;a 0 20 27")
     (cons (xa-r4a-r2 sshr-base 0 0))
     (xa-sba-s "sq 0 7 0;s 0 20 27")
@@ -503,7 +503,7 @@
     (xa-sba-s "sq 0 7 96;s 0 21 24")
     (cons (xa-r4a-r2 sshr-base 0 0))
     (xa-sba-s "sq 0 7 128;ai 6 6 16;ci 6 32")
-    (cons (list 'bcond "lo" lhead)))))
+    (xa-cl3 'bcond "lo" lhead))))
 
 ;; Emit one NEON 8-col hoisted-s4 FDCT pass using pre-hoisted constants v8..v15, v29..v31 (zero per-block dup-s4!).
 (def xa-r5a-fdct-hoisted-onto (acc pfx in-off out-off p2)
@@ -515,9 +515,9 @@
          (a0 (->> acc
            (xa-r5a-dup-s4 28 bias)
            (xa-sba-s "mz 6 0 0")
-           (cons (list 'lbl lhead)) (cons (list 'add-i 7 31 in-off))
+           (xa-cl2 'lbl lhead) (xa-cl4 'add-i 7 31 in-off)
            (xa-sba-s "ar 7 7 6;lq 0 7 0;lq 1 7 32;lq 2 7 64;lq 3 7 96;lq 4 7 128;lq 5 7 160;lq 6 7 192;lq 7 7 224;a 16 0 7;s 20 0 7;a 17 1 6;s 21 1 6;a 18 2 5;s 22 2 5;a 19 3 4;s 23 3 4;a 0 16 19;s 1 16 19;a 2 17 18;s 3 17 18")
-           (cons (list 'add-i 7 31 out-off))
+           (xa-cl4 'add-i 7 31 out-off)
            (xa-sba-s "ar 7 7 6;a 4 0 2;s 5 0 2")))
          (a1 (if p2
                (->> a0 (xa-r5a-dup-s4 27 2) (xa-sba-s "a 4 4 27;a 5 5 27")
@@ -531,7 +531,7 @@
       (cons (xa-r4a-r2 sshr-ac 25 25)) (xa-sba-s "sq 25 7 160")
       (cons (xa-r4a-r2 sshr-ac 26 26)) (xa-sba-s "sq 26 7 96")
       (cons (xa-r4a-r2 sshr-ac 27 27)) (xa-sba-s "sq 27 7 32;ai 6 6 16;ci 6 32")
-      (cons (list 'bcond "lo" lhead)))))
+      (xa-cl3 'bcond "lo" lhead))))
 
 ;; Emit `rt_r5_fdct8x8_hw(x0=wsp, x1=coff, x2=sp, x3=stride, x4=qp, x5=rtab) -> x0=1` (hoisted s4 FDCT, zero divides).
 (def xa-r5a-fdct8x8-ir (lbl)
@@ -551,13 +551,13 @@
 ;; Helper: apply signed saturating delta d (v20) to u8 vector reg r (via XOR 0x80 with v29): add when add-p, else sub.
 (def- xa-r5a-lpf-apply (r d add-p acc)
   (->> acc
-    (cons (list 'v-eor 'b16 r r 29)) (cons (xa-r4a-r3 (if add-p 1310723072 1310731264) r r d))
-    (cons (list 'v-eor 'b16 r r 29))))
+    (xa-cl5 'v-eor 'b16 r r 29) (cons (xa-r4a-r3 (if add-p 1310723072 1310731264) r r d))
+    (xa-cl5 'v-eor 'b16 r r 29)))
 
 ;; Helper: compute MB filter delta v20 = sqxtn/2(sshr.8h(a_nh_lo/hi (v18/v19) * fac + 63 (v21), 7)).
 (def- xa-r5a-lpf-mb-delta (fac acc)
   (->> acc
-    (cons (list 'movz 14 fac 0))
+    (xa-cl4 'movz 14 fac 0)
     (xa-sba-s "q3 28 14;p1 20 18 28;p1 28 19 28;v-add h8 20 20 21;v-add h8 28 28 21;r2 1327039488 20 20;r2 1327039488 28 28;r2 237062144 20 20;r2 1310803968 20 28")))
 
 ;; Helper: transpose 8x8 u8 in v0..v7 in-place (uses v16..v23; leaves rows 0..7 in v0..v7 low 64 bits).
@@ -571,9 +571,9 @@
     (cons (xa-r4a-r3 1321216000 25 25 30) acc)
     (->> acc
     (xa-sba-s "ci 4 16")
-    (cons (list 'bcond "eq" l8))
+    (xa-cl3 'bcond "eq" l8)
     (xa-sba-s "r3 1321216000 25 25 30")
-    (cons (list 'lbl l8)))))
+    (xa-cl2 'lbl l8))))
 
 ;; Core NEON RFC 6386 VP8 normal filter on 16 (or 8) parallel lanes in v0..v7 (p3..q3).
 ;; Inputs: x5=lim, x6=thresh2, x8=hev, x10=is_mb, x4=cnt. Sets x12=nonhev_any; jumps to lskip if fmask==0.
@@ -583,32 +583,32 @@
     (xa-sba-s "v-movi0 30;mz 14 128 0;q8 29 14;p3 16 2 3;p3 17 4 5;r3 1847616512 18 16 17;q8 28 8;r3 1847602176 24 18 28;v-cmeq b16 24 24 30;v-cmeq b16 28 30 30;e 24 24 28;p3 16 1 2;r3 1847616512 18 18 16;p3 16 5 6;r3 1847616512 18 18 16;p3 16 0 1;r3 1847616512 18 18 16;p3 16 6 7;r3 1847616512 18 18 16;q8 28 5;r3 1847602176 25 18 28;v-cmeq b16 25 25 30;p3 16 3 4;p3 17 2 5;ai 14 6 1;q3 28 14;q1 18 16;q1 19 17;r2 1326601216 18 18;v-add h8 18 18 19;r3 1314927616 20 28 18;q5 18 16;q5 19 17;r2 1326601216 18 18;v-add h8 18 18 19;r3 1314927616 21 28 18;r2 237062144 26 20;r2 1310803968 26 21;n 25 25 26")
     (xa-r5a-lpf-mask8 eight-only l8)
     (xa-sba-s "r2 1848682496 28 25;v-umov-s 14 28 0")
-    (cons (list 'cbz 14 lskip))
+    (xa-cl3 'cbz 14 lskip)
     (xa-sba-s "r3 1314921472 26 25 24;r2 1848682496 28 26;v-umov-s 12 28 0;e 18 2 29;e 19 5 29;r3 1310731264 20 18 19;r2 252224512 18 20;r2 1325966336 19 20;mz 14 3 0;q3 28 14;q1 16 4;q1 20 3;v-sub h8 16 16 20;p1 16 16 28;q5 17 4;q5 20 3;v-sub h8 17 17 20;p1 17 17 28;v-add h8 18 18 16;v-add h8 19 19 17;r2 237062144 27 18;r2 1310803968 27 19;n 27 27 25;mz 14 4 0;q8 28 14;r3 1310723072 22 27 28;r2 1326253056 22 22;mz 14 3 0;q8 28 14;r3 1310723072 23 27 28;r2 1326253056 23 23")
-    (cons (list 'cbz 10 lin))
+    (xa-cl3 'cbz 10 lin)
     (xa-sba-s "r3 1314921472 26 27 24;r2 252224512 18 26;r2 1325966336 19 26;mz 14 63 0;q3 21 14")
     (xa-r5a-lpf-mb-delta 27)
     (xa-sba-s "v-mov 28 24;v-bsl b16 28 23 20")
     (xa-r5a-lpf-apply 3 28 t)
     (xa-sba-s "v-mov 28 24;v-bsl b16 28 22 20")
     (xa-r5a-lpf-apply 4 28 nil)
-    (cons (list 'cbz 12 ldone))
+    (xa-cl3 'cbz 12 ldone)
     (xa-r5a-lpf-mb-delta 18)
     (xa-r5a-lpf-apply 2 20 t)
     (xa-r5a-lpf-apply 5 20 nil)
     (xa-r5a-lpf-mb-delta 9)
     (xa-r5a-lpf-apply 1 20 t)
     (xa-r5a-lpf-apply 6 20 nil)
-    (cons (list 'b ldone)) (cons (list 'lbl lin))
+    (xa-cl2 'b ldone) (xa-cl2 'lbl lin)
     (xa-sba-s "r2 237062144 27 16;r2 1310803968 27 17;n 27 27 26;mz 14 4 0;q8 28 14;r3 1310723072 20 27 28;r2 1326253056 20 20;mz 14 3 0;q8 28 14;r3 1310723072 21 27 28;r2 1326253056 21 21;v-mov 28 24;v-bsl b16 28 23 21")
     (xa-r5a-lpf-apply 3 28 t)
     (xa-sba-s "v-mov 28 24;v-bsl b16 28 22 20")
     (xa-r5a-lpf-apply 4 28 nil)
-    (cons (list 'cbz 12 ldone))
+    (xa-cl3 'cbz 12 ldone)
     (xa-sba-s "mz 14 1 0;q3 28 14;r2 252224512 18 20;r2 1325966336 19 20;v-add h8 18 18 28;v-add h8 19 19 28;r2 1327432704 18 18;r2 1327432704 19 19;r2 237062144 20 18;r2 1310803968 20 19")
     (xa-r5a-lpf-apply 2 20 t)
     (xa-r5a-lpf-apply 5 20 nil)
-    (cons (list 'lbl ldone)))))
+    (xa-cl2 'lbl ldone))))
 
 ;; Store 8 transposed V-chunk rows from v0..v7 into [x7 + r*x2]: kind 0=all-HEV (2B), 1=Inner (4B), 2=MB (6B).
 (def- xa-r5a-lpf-vst-loop (r kind acc)
@@ -837,7 +837,7 @@
            (let ((nop (case op1
                         (and-r (if bm0 'and-bm0 'and-bm)) (orr-r (if bm0 'orr-bm0 'orr-bm))
                         (else (if bm0 'eor-bm0 'eor-bm)))))
-             (cons (list nop d other immr imms) tail))
+             (xa-cl5 nop d other immr imms tail))
            nil)))
       ((and (eq op1 'tst-r) (fx< (nth 1 i1) 31) (fx< (nth 2 i1) 31))
        (let* ((a (nth 1 i1)) (b (nth 2 i1))
@@ -846,7 +846,7 @@
                            (t -1))))
          (if (and (fx>= other 0)
                   (xa-be-a64-pp-dead-after-p r tail lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32))
-           (cons (list (if bm0 'tst-bm0 'tst-bm) other immr imms) tail)
+           (xa-cl4 (if bm0 'tst-bm0 'tst-bm) other immr imms tail)
            nil)))
       (t nil))))
 
@@ -875,30 +875,30 @@
                   (or (and (fx= a d) (fx= b t2)) (and (fx= a t2) (fx= b d)))
                   (or (fx= dst d) (xa-be-a64-pp-dead-after-p d tail2 lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32))
                   (or (fx= dst t2) (xa-be-a64-pp-dead-after-p t2 tail2 lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32)))
-           (cons (list 'ror-i64 dst rn s) tail2)
+           (xa-cl4 'ror-i64 dst rn s tail2)
            nil)))
       ;; `lsr`/`asr` + low `and-bm` -> `ubfx`
       ((and (or (eq (car sk) 'lsr) (eq (car sk) 'asr)) (eq op1 'and-bm)
             (equal (nth 2 i1) d) (equal (nth 3 i1) 0) (fx<= (fx+ (cdr sk) (nth 4 i1)) 63) (fx< (nth 1 i1) 31)
             (or (equal (nth 1 i1) d) (xa-be-a64-pp-dead-after-p d tail lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32)))
-       (cons (list 'ubfm (nth 1 i1) rn (cdr sk) (fx+ (cdr sk) (nth 4 i1))) tail))
+       (xa-cl5 'ubfm (nth 1 i1) rn (cdr sk) (fx+ (cdr sk) (nth 4 i1)) tail))
       ;; `asr` + `sbfm 0 w` -> `sbfx`
       ((and (eq (car sk) 'asr) (eq op1 'sbfm)
             (equal (nth 2 i1) d) (equal (nth 3 i1) 0) (fx<= (fx+ (cdr sk) (nth 4 i1)) 63) (fx< (nth 1 i1) 31)
             (or (equal (nth 1 i1) d) (xa-be-a64-pp-dead-after-p d tail lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32)))
-       (cons (list 'sbfm (nth 1 i1) rn (cdr sk) (fx+ (cdr sk) (nth 4 i1))) tail))
+       (xa-cl5 'sbfm (nth 1 i1) rn (cdr sk) (fx+ (cdr sk) (nth 4 i1)) tail))
       ;; `shift` + `cmp-r`
       ((and (eq op1 'cmp-r) (equal (nth 2 i1) d) (not (equal (nth 1 i1) d)) (fx< (nth 1 i1) 31)
             (xa-be-a64-pp-dead-after-p d tail lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32))
-       (cons (list (case (car sk) (lsl 'cmp-r-lsl) (lsr 'cmp-r-lsr) (else 'cmp-r-asr)) (nth 1 i1) rn (cdr sk)) tail))
+       (xa-cl4 (case (car sk) (lsl 'cmp-r-lsl) (lsr 'cmp-r-lsr) (else 'cmp-r-asr)) (nth 1 i1) rn (cdr sk) tail))
       ;; `shift` + `tst-r`
       ((and (eq op1 'tst-r)
             (xa-be-a64-pp-dead-after-p d tail lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32))
        (let ((a (nth 1 i1)) (b (nth 2 i1))
              (top (case (car sk) (lsl 'tst-r-lsl) (lsr 'tst-r-lsr) (else 'tst-r-asr))))
          (cond
-           ((and (equal b d) (not (equal a d)) (fx< a 31)) (cons (list top a rn (cdr sk)) tail))
-           ((and (equal a d) (not (equal b d)) (fx< b 31)) (cons (list top b rn (cdr sk)) tail))
+           ((and (equal b d) (not (equal a d)) (fx< a 31)) (xa-cl4 top a rn (cdr sk) tail))
+           ((and (equal a d) (not (equal b d)) (fx< b 31)) (xa-cl4 top b rn (cdr sk) tail))
            (t nil))))
       ;; `shift` + `add/sub/and/orr/eor`
       (t (let ((mop (xa-be-a64-peep-sh-op op1 (car sk))))
@@ -908,9 +908,9 @@
              nil
              (let ((dst (nth 1 i1)) (a (nth 2 i1)) (b (nth 3 i1)))
                (cond
-                 ((and (equal b d) (not (equal a d)) (fx< a 31)) (cons (list mop dst a rn (cdr sk)) tail))
+                 ((and (equal b d) (not (equal a d)) (fx< a 31)) (xa-cl5 mop dst a rn (cdr sk) tail))
                  ((and (not (eq op1 'sub-r)) (equal a d) (not (equal b d)) (fx< b 31))
-                  (cons (list mop dst b rn (cdr sk)) tail))
+                  (xa-cl5 mop dst b rn (cdr sk) tail))
                  (t nil)))))))))
 
 ;; True when `ins` is a pure non-flag-touching op safe to cross for `cset r cc; <1..3 ops>; cmp-i r 0; csel`.
@@ -978,16 +978,16 @@
          (let ((d (nth 1 ins)) (ma (nth 2 ins)) (mb (nth 3 ins))
                (dst (nth 1 i1)) (x (nth 2 i1)) (y (nth 3 i1)))
            (cond
-             ((and (eq (car i1) 'add-r) (fx= x d) (not (fx= y d))) (cons (list 'madd dst ma mb y) tail))
-             ((and (eq (car i1) 'add-r) (fx= y d) (not (fx= x d))) (cons (list 'madd dst ma mb x) tail))
-             ((and (eq (car i1) 'sub-r) (fx= y d) (not (fx= x d))) (cons (list 'msub dst ma mb x) tail))
+             ((and (eq (car i1) 'add-r) (fx= x d) (not (fx= y d))) (xa-cl5 'madd dst ma mb y tail))
+             ((and (eq (car i1) 'add-r) (fx= y d) (not (fx= x d))) (xa-cl5 'madd dst ma mb x tail))
+             ((and (eq (car i1) 'sub-r) (fx= y d) (not (fx= x d))) (xa-cl5 'msub dst ma mb x tail))
              (t nil))))
         ;; (E4) Single-bit `(tst-bm r immr 0)` + `(bcond "eq"/"e"/"ne" tgt)` -> `(tbz/tbnz r bit tgt)` when flags dead.
         ((and (eq op 'tst-bm) (equal (nth 3 ins) 0) (fx< (nth 1 ins) 31)
               (eq (car i1) 'bcond) (or (equal (nth 1 i1) "eq") (equal (nth 1 i1) "e") (equal (nth 1 i1) "ne"))
               (not (null flag-m)) (xa-be-a64-peep-flags-dead-both-p tail (nth 2 i1) flag-m))
          (let ((bit (fxand (fx- 64 (nth 2 ins)) 63)))
-           (cons (list (if (equal (nth 1 i1) "ne") 'tbnz 'tbz) (nth 1 ins) bit (nth 2 i1)) tail)))
+           (xa-cl4 (if (equal (nth 1 i1) "ne") 'tbnz 'tbz) (nth 1 ins) bit (nth 2 i1) tail)))
         ;; (E5) Pure single-GPR-def writing `d` + `(mov-rr d2 d)` -> retarget op to `d2` when `d` dead after `mov-rr`.
         ((and (eq (car i1) 'mov-rr) (xa-be-a64-pp-retgt-ok-op-p op)
               (fx< (nth 1 ins) 29) (fx< (nth 1 i1) 29)
@@ -1102,7 +1102,7 @@
 ;; Split AArch64 IR list `xs` into basic blocks `(vec-of (list insns-list succ-lbls ft-p))` + `lbl -> bid` map, or nil if `br`.
 (def- xa-be-a64-acse-split (xs (bid i64) cur-rev lbl-m blks-rev)
   (if (null xs)
-    (let ((all (if (pairp cur-rev) (cons (list (reverse cur-rev) nil nil) blks-rev) blks-rev)))
+    (let ((all (if (pairp cur-rev) (xa-cl3 (reverse cur-rev) nil nil blks-rev) blks-rev)))
       (cons (xa-air-list-to-vec (reverse all)) lbl-m))
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
       (cond
@@ -1112,16 +1112,16 @@
            (xa-be-a64-acse-split r1 bid (list ins) (put lbl-m (cadr ins) bid) blks-rev)
            (let ((nb (fx+ bid 1)))
              (xa-be-a64-acse-split r1 nb (list ins) (put lbl-m (cadr ins) nb)
-               (cons (list (reverse cur-rev) nil t) blks-rev)))))
+               (xa-cl3 (reverse cur-rev) nil t blks-rev)))))
         ((or (eq op 'b) (eq op 'b-far))
          (xa-be-a64-acse-split r1 (fx+ bid 1) nil lbl-m
-           (cons (list (reverse (cons ins cur-rev)) (list (cadr ins)) nil) blks-rev)))
+           (xa-cl3 (reverse (cons ins cur-rev)) (list (cadr ins)) nil blks-rev)))
         ((or (eq op 'ret) (eq op 'brk))
          (xa-be-a64-acse-split r1 (fx+ bid 1) nil lbl-m
-           (cons (list (reverse (cons ins cur-rev)) nil nil) blks-rev)))
+           (xa-cl3 (reverse (cons ins cur-rev)) nil nil blks-rev)))
         ((let ((tgt (xa-be-a64-lh-jmp-tgt ins))) (not (null tgt)))
          (xa-be-a64-acse-split r1 (fx+ bid 1) nil lbl-m
-           (cons (list (reverse (cons ins cur-rev)) (list (xa-be-a64-lh-jmp-tgt ins)) t) blks-rev)))
+           (xa-cl3 (reverse (cons ins cur-rev)) (list (xa-be-a64-lh-jmp-tgt ins)) t blks-rev)))
         (t (xa-be-a64-acse-split r1 bid (cons ins cur-rev) lbl-m blks-rev))))))
 
 ;; Transfer one basic block's instruction list `insns` through available-expression map `vm`, returning `out-vm`.
@@ -1324,7 +1324,7 @@
               (let* ((bit (fxshl 1 rd))
                      ((st1 !vec) (if (fx= (fxand rm-mask bit) 0) st (xa-be-a64-fp-kill-reg rd st)))
                      (rm1 (fxand rm-mask (fxxor -1 bit))))
-                (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min st1 rm1 (cons (list 'mov-rr rd hit) acc) t)))
+                (xa-be-a64-pp-fwd-fp-loop r1 refl safe-min st1 rm1 (xa-cl3 'mov-rr rd hit acc) t)))
              (t
               (let* ((bit (fxshl 1 rd))
                      ((st1 !vec) (if (fx= (fxand rm-mask bit) 0) st (xa-be-a64-fp-kill-reg rd st)))
@@ -1591,7 +1591,7 @@
                                                    (e2 (if (fx< (fx+ p2 130) n) (fx+ p2 130) n))
                                                    (t16 (xa-air-opt-lv-vec-to-list v p2 e2 nil)))
                                               (xa-be-a64-pp-dead-after-p 16 t16 lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 128))))))
-                          (cons (list i op (nth 2 ins) (nth 3 ins)) cands)
+                          (xa-cl4 i op (nth 2 ins) (nth 3 ins) cands)
                           cands)))
                (xa-be-a64-lh-scan-loop v (fx+ i 1) h be n lpos jcnt jsrc lbl-m lin-m call-use-m single-ret-p raw-mv-p
                  p2b cyc-m ex-lbl allow-cd dm1 adm1 tm1 ex1 ij1 ll1 c1)))))))))
@@ -1611,7 +1611,7 @@
                 (if (fx< fr 0)
                   (cons km (reverse pins))
                   (xa-be-a64-lh-assign (cdr cands) def-m h-lin (fxor busy-m (fxshl 1 fr)) tail jtail lbl-m lin-m call-use-m single-ret-p raw-mv-p
-                    (fx+ fr 1) (fx- lim 1) (put km k fr) (cons (list op fr base disp) pins))))))))))
+                    (fx+ fr 1) (fx- lim 1) (put km k fr) (xa-cl4 op fr base disp pins))))))))))
 
 ;; Find next free caller-saved GPR `r in [r0..15]` not in `busy-m` and proven dead at loop fallthrough `tail` and `jtail`.
 (def- xa-be-a64-lh-find-free ((r i64) (busy-m i64) tail jtail lbl-m lin-m call-use-m single-ret-p raw-mv-p)
@@ -1696,7 +1696,7 @@
       (if (and (has rw-m i) (fx< (fx+ i 1) n))
         (let ((nx (vec-ref v (fx+ i 1))))
           (xa-be-a64-lh-apply v (fx+ i 2) n pre-m rw-m
-            (cons (list (car nx) (nth 1 nx) (get rw-m i) (nth 3 nx) (nth 4 nx)) acc1)))
+            (xa-cl5 (car nx) (nth 1 nx) (get rw-m i) (nth 3 nx) (nth 4 nx) acc1)))
         (xa-be-a64-lh-apply v (fx+ i 1) n pre-m rw-m (cons (vec-ref v i) acc1))))))
 
 ;; Hoist loop-invariant `(add-i/sub-i 16 base disp)` out of call-free single-entry AArch64 loops into dead caller-saved GPRs.
@@ -1744,7 +1744,7 @@
                       (lu1 (if hit (put luse (nth 2 ins) i) luse))
                       (cm1 (if hit (put cnt-m k (fx+ (if (has cnt-m k) (get cnt-m k) 0) 1)) cnt-m))
                       (pm1 (if hit (put pos-m i k) pos-m))
-                      (c1 (if (and hit (fx= (get cm1 k) 2)) (cons (list k op (nth 2 ins) (nth 3 ins)) cands) cands)))
+                      (c1 (if (and hit (fx= (get cm1 k) 2)) (xa-cl4 k op (nth 2 ins) (nth 3 ins) cands) cands)))
                  (xa-be-a64-ab-scan v (fx+ i 1) n lbl-m lin-m call-use-m single-ret-p raw-mv-p tm1 fd1 lu1 cm1 pm1 c1)))))))))
 
 ;; Record first write index `i` for every arg register `0..7` present in def-mask `d`.
@@ -1791,7 +1791,7 @@
          (if (not ok)
            (xa-be-a64-ab-assign (cdr cands) tch-m fdef luse v n lpos r km pins)
            (xa-be-a64-ab-assign (cdr cands) (fxor tch-m (fxshl 1 r)) fdef luse v n lpos (fx+ r 1)
-             (put km k r) (cons (list op r base disp) pins)))))))
+             (put km k r) (xa-cl4 op r base disp pins)))))))
 
 ;; Emit rewritten call-free function `v[0..n)` inserting hoisted `pins` at `ins-pos` and replacing `pos-m` uses.
 (def- xa-be-a64-ab-emit (v (i i64) (n i64) (ins-pos i64) pins km pos-m acc)
@@ -1802,7 +1802,7 @@
         (let ((nx (vec-ref v (fx+ i 1)))
               (rt (get km (get pos-m i))))
           (xa-be-a64-ab-emit v (fx+ i 2) n ins-pos pins km pos-m
-            (cons (list (car nx) (nth 1 nx) rt (nth 3 nx) (nth 4 nx)) a0)))
+            (xa-cl5 (car nx) (nth 1 nx) rt (nth 3 nx) (nth 4 nx) a0)))
         (xa-be-a64-ab-emit v (fx+ i 1) n ins-pos pins km pos-m (cons (vec-ref v i) a0))))))
 
 ;; Hoist repeated `add/sub x16, arg, #disp` in frameless call-free functions into unused caller-saved `x9..x15` (100% veneer-safe).

@@ -173,8 +173,7 @@
     (reverse acc)
     (let ((p (car xs)))
       (xa-acr-reactor-a64-stubs-l (cdr xs)
-        (cons (list 'ret) (cons (list 'svc 0) (cons (list 'movz 8 (nth 2 p) 0)
-          (cons (list 'lbl (nth 1 p)) acc))))))))
+        (cons (list 'ret) (xa-cl2 'svc 0 (xa-cl4 'movz 8 (nth 2 p) 0 (xa-cl2 'lbl (nth 1 p) acc))))))))
 
 ;; Emit Linux AArch64 reactor syscall stubs: epoll_create1=20, epoll_ctl=21, epoll_pwait=22, eventfd2=19,
 ;; getsockname=204, getpeername=205, sendmsg=211, recvmsg=212, sendfile=71, splice=76,
@@ -204,7 +203,7 @@
     ((null ir) (reverse acc))
     ((and (fx= (car (car ir)) 0) (xa-acr-android-blocked-stub-p (nth 1 (car ir))))
      (xa-acr-x64-android-stub-loop (xa-acr-x64-drop-to-ret (cdr ir))
-       (cons (list 21) (cons (list 4 0 -38) (cons (car ir) acc)))))
+       (cons (list 21) (xa-cl3 4 0 -38 (cons (car ir) acc)))))
     (t (xa-acr-x64-android-stub-loop (cdr ir) (cons (car ir) acc)))))
 
 ;; x86-64 reactor syscall stubs for x86-64 Android: io_uring and epoll_pwait2 return -ENOSYS without a syscall.
@@ -224,7 +223,7 @@
     ((null ir) (reverse acc))
     ((and (eq (car (car ir)) 'lbl) (xa-acr-android-blocked-stub-p (nth 1 (car ir))))
      (xa-acr-a64-android-stub-loop (xa-acr-a64-drop-to-ret (cdr ir))
-       (cons (list 'ret) (cons (list 'movn 0 37 0) (cons (car ir) acc)))))
+       (cons (list 'ret) (xa-cl4 'movn 0 37 0 (cons (car ir) acc)))))
     (t (xa-acr-a64-android-stub-loop (cdr ir) (cons (car ir) acc)))))
 
 ;; AArch64 reactor syscall stubs for aarch64-linux-android: io_uring and epoll_pwait2 return -ENOSYS without an svc.
@@ -241,14 +240,14 @@
     (reverse acc)
     (let ((p (car xs)))
       (xa-acr-reactor-roots-l (cdr xs)
-        (cons (list (cat "rt_acr_sys_" (car p)) (xa-acr-i64-n (cadr p) nil) (list "i64")) acc)))))
+        (xa-cl3 (cat "rt_acr_sys_" (car p)) (xa-acr-i64-n (cadr p) nil) (list "i64") acc)))))
 
 ;; Declare handwritten ASM root signatures; only Linux x86-64 supplies its own signal restorer.
 (def xa-acr-reactor-asm-roots (x64-p)
   (let ((rs (xa-acr-reactor-roots-l
               (xa-std-parse-lisp "(\"epoll_create1\" 1) (\"epoll_ctl\" 4) (\"epoll_pwait\" 6) (\"eventfd2\" 2) (\"getsockname\" 3) (\"getpeername\" 3) (\"sendmsg\" 3) (\"recvmsg\" 3) (\"sendfile\" 4) (\"splice\" 6) (\"io_uring_setup\" 2) (\"io_uring_enter\" 6) (\"io_uring_register\" 4) (\"epoll_pwait2\" 6) (\"recvmmsg\" 5) (\"sendmmsg\" 4) (\"membarrier\" 2)")
               nil)))
-    (if x64-p (cons (list "rt_acr_signal_return" nil nil) rs) rs)))
+    (if x64-p (xa-cl3 "rt_acr_signal_return" nil nil rs) rs)))
 
 ;;; ============================================================================
 ;;; 4. Trusted Alien-S v2 Reactor Core Routines
@@ -332,57 +331,57 @@
 ;; Emit kevent packing, filter application, fd arming, deletion, wakes and the epoll create/ctl shims.
 (def- xa-acr-reactor-apple-kqueue-routines ()
   (xa-std-parse-lisp
-    "(routine\"rt_acr_kqueue_pack_ev\"(($x7 kev_ptr ident filter flags fflags udata))->()(attrs noguard)(let
-  ((kp ptr(i64->ptr kev_ptr)))(store i64 kp 0 ident)(store i16 kp 8(trunc i16 filter))(store i16 kp 10(trunc
-  i16 flags))(store i32 kp 12(trunc i32 fflags))($x3 kp 16 0 24 udata)))(routine\"rt_acr_kqueue_apply\"(($x7
-  kq kevs nch))i64($x9(ts(ptr->i64(alloca 16))rc 0 i 0)($x3(i64->ptr ts)0 0 8 0)(while(== 1 1)(set! rc(sext
-  i64(trunc i32(call-ext-raw\"kevent\"0 kq kevs nch kevs nch ts))))(if(>= rc 0)(break))($x9(e(call
-  \"rt_pal_neg_errno\"))($x14(!= e -4)e)))(while(< i rc)($x8(kp(+ kevs(shl i 5))kfl(and(zext i64(load i16(
-  i64->ptr kp)10))65535)err($x6 kp 16))($x14(and(!=(and kfl 16384)0)(and(!= err 0)(!= err 2)))(- 0(call
-  \"rt_pal_map_os_errno\"err))))($x23 i 1))(ret 0)))(routine\"rt_acr_reactor_arm_fd\"(($x7 kq fd mask udata
-  persist))i64($x9(kevs(ptr->i64(alloca 128))rfl 66 wfl 66)($x12 persist(progn($x10 rfl 97 wfl 97))(progn(
-  $x12(and mask 1)(set! rfl 81))($x12(and mask 4)(set! wfl 81))))(call-void\"rt_acr_kqueue_pack_ev\"kevs fd
-  -1 66 0 0)(call-void\"rt_acr_kqueue_pack_ev\"(+ kevs 32)fd -2 66 0 0)(call-void\"rt_acr_kqueue_pack_ev\"(+
-  kevs 64)fd -1 rfl 0 udata)(call-void\"rt_acr_kqueue_pack_ev\"(+ kevs 96)fd -2 wfl 0 udata)(ret(call
-  \"rt_acr_kqueue_apply\"kq kevs 4))))(routine\"rt_acr_kqueue_del_fd\"(($x7 kq fd))i64($x9(kevs(ptr->i64(
-  alloca 64)))(call-void\"rt_acr_kqueue_pack_ev\"kevs fd -1 66 0 0)(call-void\"rt_acr_kqueue_pack_ev\"(+
-  kevs 32)fd -2 66 0 0)(call-void\"rt_acr_kqueue_apply\"kq kevs 2)(ret 0)))(routine\"rt_acr_kqueue_wake\"((
-  kq i64))->()(attrs noguard)($x9(kev(ptr->i64(alloca 32)))(call-void\"rt_acr_kqueue_pack_ev\"kev 1 -10 0
-  16777216 0)(while(<(sext i64(trunc i32(call-ext-raw\"kevent\"0 kq kev 1 0 0 0)))0)(if(!=(call
-  \"rt_pal_neg_errno\")-4)(break)))))(routine\"rt_acr_sys_epoll_create1\"((flags i64))i64($x9(kq -1 kev(
-  ptr->i64(alloca 32)))(while(== 1 1)(set! kq(sext i64(trunc i32(call-ext-raw\"kqueue\"0))))(if(>= kq 0)(
-  break))($x9(e(call\"rt_pal_neg_errno\"))($x14(!= e -4)e)))(call-void\"rt_pal_fcntl_cloexec\"kq)(call-void
-  \"rt_acr_kqueue_pack_ev\"kev 1 -10 33 0 0)(while(<(sext i64(trunc i32(call-ext-raw\"kevent\"0 kq kev 1 0 0
-  0)))0)($x9(e(call\"rt_pal_neg_errno\"))($x11(!= e -4)(sys-void close kq)(ret e))))(ret kq)))(routine
-  \"rt_acr_sys_epoll_ctl\"(($x7 kq op fd ev))i64($x16(== op 2)\"rt_acr_kqueue_del_fd\"kq fd)($x8(em(and($x29
-  (i64->ptr ev)0)4294967295)dat($x6(+ ev(if(==(arch-id)0)4 8))0))(tailcall\"rt_acr_reactor_arm_fd\"kq fd em
-  dat($x12(and em 2147483648)1 0))))"))
+"(routine\"rt_acr_kqueue_pack_ev\"(($x7 kev_ptr ident filter flags fflags udata))->()(attrs noguard)(let
+((kp ptr(i64->ptr kev_ptr)))(store i64 kp 0 ident)(store i16 kp 8(trunc i16 filter))(store i16 kp 10(trunc
+i16 flags))(store i32 kp 12(trunc i32 fflags))($x3 kp 16 0 24 udata)))(routine\"rt_acr_kqueue_apply\"(($x7
+kq kevs nch))i64($x9(ts(ptr->i64(alloca 16))rc 0 i 0)($x3(i64->ptr ts)0 0 8 0)(while(== 1 1)(set! rc(sext
+i64(trunc i32(call-ext-raw\"kevent\"0 kq kevs nch kevs nch ts))))(if(>= rc 0)(break))($x9(e(call
+\"rt_pal_neg_errno\"))($x14(!= e -4)e)))(while(< i rc)($x8(kp(+ kevs(shl i 5))kfl(and(zext i64(load i16(
+i64->ptr kp)10))65535)err($x6 kp 16))($x14(and(!=(and kfl 16384)0)(and(!= err 0)(!= err 2)))(- 0(call
+\"rt_pal_map_os_errno\"err))))($x23 i 1))(ret 0)))(routine\"rt_acr_reactor_arm_fd\"(($x7 kq fd mask udata
+persist))i64($x9(kevs(ptr->i64(alloca 128))rfl 66 wfl 66)($x12 persist(progn($x10 rfl 97 wfl 97))(progn(
+$x12(and mask 1)(set! rfl 81))($x12(and mask 4)(set! wfl 81))))(call-void\"rt_acr_kqueue_pack_ev\"kevs fd
+-1 66 0 0)(call-void\"rt_acr_kqueue_pack_ev\"(+ kevs 32)fd -2 66 0 0)(call-void\"rt_acr_kqueue_pack_ev\"(+
+kevs 64)fd -1 rfl 0 udata)(call-void\"rt_acr_kqueue_pack_ev\"(+ kevs 96)fd -2 wfl 0 udata)(ret(call
+\"rt_acr_kqueue_apply\"kq kevs 4))))(routine\"rt_acr_kqueue_del_fd\"(($x7 kq fd))i64($x9(kevs(ptr->i64(
+alloca 64)))(call-void\"rt_acr_kqueue_pack_ev\"kevs fd -1 66 0 0)(call-void\"rt_acr_kqueue_pack_ev\"(+
+kevs 32)fd -2 66 0 0)(call-void\"rt_acr_kqueue_apply\"kq kevs 2)(ret 0)))(routine\"rt_acr_kqueue_wake\"((
+kq i64))->()(attrs noguard)($x9(kev(ptr->i64(alloca 32)))(call-void\"rt_acr_kqueue_pack_ev\"kev 1 -10 0
+16777216 0)(while(<(sext i64(trunc i32(call-ext-raw\"kevent\"0 kq kev 1 0 0 0)))0)(if(!=(call
+\"rt_pal_neg_errno\")-4)(break)))))(routine\"rt_acr_sys_epoll_create1\"((flags i64))i64($x9(kq -1 kev(
+ptr->i64(alloca 32)))(while(== 1 1)(set! kq(sext i64(trunc i32(call-ext-raw\"kqueue\"0))))(if(>= kq 0)(
+break))($x9(e(call\"rt_pal_neg_errno\"))($x14(!= e -4)e)))(call-void\"rt_pal_fcntl_cloexec\"kq)(call-void
+\"rt_acr_kqueue_pack_ev\"kev 1 -10 33 0 0)(while(<(sext i64(trunc i32(call-ext-raw\"kevent\"0 kq kev 1 0 0
+0)))0)($x9(e(call\"rt_pal_neg_errno\"))($x11(!= e -4)(sys-void close kq)(ret e))))(ret kq)))(routine
+\"rt_acr_sys_epoll_ctl\"(($x7 kq op fd ev))i64($x16(== op 2)\"rt_acr_kqueue_del_fd\"kq fd)($x8(em(and($x29
+(i64->ptr ev)0)4294967295)dat($x6(+ ev(if(==(arch-id)0)4 8))0))(tailcall\"rt_acr_reactor_arm_fd\"kq fd em
+dat($x12(and em 2147483648)1 0))))"))
 
 ;; Emit the epoll wait shims and the libSystem syscall bridges.
 (def- xa-acr-reactor-apple-sys-routines ()
   (xa-std-parse-lisp
-    "(routine\"rt_acr_sys_epoll_pwait\"(($x7 kq buf maxev tmo sm ssz))i64(let((ts ptr(alloca 16))(one ptr(
-  alloca 32))($x2 ts_i 0 nk(shr maxev 1)kbuf buf stride(if(==(arch-id)0)12 16)n 0 i 0 o 0))($x14(< maxev 1)
-  -22)($x11(>= tmo 0)($x3 ts 0(sdiv tmo 1000)8(*(srem tmo 1000)1000000))(set! ts_i(ptr->i64 ts)))($x11(< nk
-  1)($x10 nk 1 kbuf(ptr->i64 one)))(set! n(sext i64(trunc i32(call-ext-raw\"kevent\"0 kq 0 0 kbuf nk ts_i)))
-  )(if(< n 0)(tailcall\"rt_pal_neg_errno\"))(while(< i n)($x8(kp(+ kbuf(shl i 5))filt(sext i64(load i16(
-  i64->ptr kp)8))kfl(and(zext i64(load i16(i64->ptr kp)10))65535)kff($x29(i64->ptr kp)12)ud($x6 kp 24)rev 0)
-  ($x11(!= filt -10)($x11(== filt -1)(set! rev 1)($x12(and kfl 32768)(set! rev(or rev 16))))($x11(== filt -2
-  )(set! rev 4)($x15(and(!=(and kfl 32768)0)(!= kff 0))rev(or rev 8)))($x15(!=(and kfl 16384)0)rev(or rev 8)
-  )(call-void\"rt_acr_reactor_pack_ev\"(+ buf(* o stride))rev ud)($x23 o 1)))($x23 i 1))(ret o)))(routine
-  \"rt_acr_sys_epoll_pwait2\"(($x7 kq buf maxev ts sm ssz))i64(ret -38))(routine\"rt_acr_sys_getsockname\"((
-  $x7 fd sa alen))i64(tailcall\"rt_pal_getsockname\"fd sa alen))(routine\"rt_acr_sys_getpeername\"(($x7 fd
-  sa alen))i64(tailcall\"rt_pal_getpeername\"fd sa alen))(routine\"rt_acr_sys_sendmsg\"(($x7 fd mh flags))
-  i64(tailcall\"rt_pal_sendmsg\"fd mh flags))(routine\"rt_acr_sys_sendfile\"(($x7 fd ffd offp count))i64(let
-  ((lenp ptr(alloca 8))(off i64($x6 offp 0)))(store i64 lenp 0 count)($x8(rc(sext i64(trunc i32(call-ext-raw
-  \"sendfile\"0 ffd fd off(ptr->i64 lenp)0 0)))sent(load i64 lenp 0))($x11(> sent 0)($x45 offp 0(+ off sent)
-  )(ret sent))(if(< rc 0)(tailcall\"rt_pal_neg_errno\"))(ret 0))))(routine\"rt_acr_sys_splice\"(($x7 fi oi
-  fo oo n fl))i64(ret -38))(routine\"rt_acr_sys_io_uring_setup\"(($x7 entries params))i64(ret -38))(routine
-  \"rt_acr_sys_io_uring_enter\"(($x7 rfd sub minc fl sig ssz))i64(ret -38))(routine
-  \"rt_acr_sys_io_uring_register\"(($x7 rfd op arg nargs))i64(ret -38))(routine\"rt_acr_sys_recvmmsg\"(($x7
-  fd mvec vlen fl tmo))i64(ret -38))(routine\"rt_acr_sys_sendmmsg\"(($x7 fd mvec vlen fl))i64(ret -38))(
-  routine\"rt_acr_sys_recvmsg\"(($x7 fd mh fl))i64(ret -38))(routine\"rt_acr_sys_membarrier\"(($x7 cmd fl))
-  i64(ret -38))"))
+"(routine\"rt_acr_sys_epoll_pwait\"(($x7 kq buf maxev tmo sm ssz))i64(let((ts ptr(alloca 16))(one ptr(
+alloca 32))($x2 ts_i 0 nk(shr maxev 1)kbuf buf stride(if(==(arch-id)0)12 16)n 0 i 0 o 0))($x14(< maxev 1)
+-22)($x11(>= tmo 0)($x3 ts 0(sdiv tmo 1000)8(*(srem tmo 1000)1000000))(set! ts_i(ptr->i64 ts)))($x11(< nk
+1)($x10 nk 1 kbuf(ptr->i64 one)))(set! n(sext i64(trunc i32(call-ext-raw\"kevent\"0 kq 0 0 kbuf nk ts_i)))
+)(if(< n 0)(tailcall\"rt_pal_neg_errno\"))(while(< i n)($x8(kp(+ kbuf(shl i 5))filt(sext i64(load i16(
+i64->ptr kp)8))kfl(and(zext i64(load i16(i64->ptr kp)10))65535)kff($x29(i64->ptr kp)12)ud($x6 kp 24)rev 0)
+($x11(!= filt -10)($x11(== filt -1)(set! rev 1)($x12(and kfl 32768)(set! rev(or rev 16))))($x11(== filt -2
+)(set! rev 4)($x15(and(!=(and kfl 32768)0)(!= kff 0))rev(or rev 8)))($x15(!=(and kfl 16384)0)rev(or rev 8)
+)(call-void\"rt_acr_reactor_pack_ev\"(+ buf(* o stride))rev ud)($x23 o 1)))($x23 i 1))(ret o)))(routine
+\"rt_acr_sys_epoll_pwait2\"(($x7 kq buf maxev ts sm ssz))i64(ret -38))(routine\"rt_acr_sys_getsockname\"((
+$x7 fd sa alen))i64(tailcall\"rt_pal_getsockname\"fd sa alen))(routine\"rt_acr_sys_getpeername\"(($x7 fd
+sa alen))i64(tailcall\"rt_pal_getpeername\"fd sa alen))(routine\"rt_acr_sys_sendmsg\"(($x7 fd mh flags))
+i64(tailcall\"rt_pal_sendmsg\"fd mh flags))(routine\"rt_acr_sys_sendfile\"(($x7 fd ffd offp count))i64(let
+((lenp ptr(alloca 8))(off i64($x6 offp 0)))(store i64 lenp 0 count)($x8(rc(sext i64(trunc i32(call-ext-raw
+\"sendfile\"0 ffd fd off(ptr->i64 lenp)0 0)))sent(load i64 lenp 0))($x11(> sent 0)($x45 offp 0(+ off sent)
+)(ret sent))(if(< rc 0)(tailcall\"rt_pal_neg_errno\"))(ret 0))))(routine\"rt_acr_sys_splice\"(($x7 fi oi
+fo oo n fl))i64(ret -38))(routine\"rt_acr_sys_io_uring_setup\"(($x7 entries params))i64(ret -38))(routine
+\"rt_acr_sys_io_uring_enter\"(($x7 rfd sub minc fl sig ssz))i64(ret -38))(routine
+\"rt_acr_sys_io_uring_register\"(($x7 rfd op arg nargs))i64(ret -38))(routine\"rt_acr_sys_recvmmsg\"(($x7
+fd mvec vlen fl tmo))i64(ret -38))(routine\"rt_acr_sys_sendmmsg\"(($x7 fd mvec vlen fl))i64(ret -38))(
+routine\"rt_acr_sys_recvmsg\"(($x7 fd mh fl))i64(ret -38))(routine\"rt_acr_sys_membarrier\"(($x7 cmd fl))
+i64(ret -38))"))
 
 ;; Return Alien-S v2 routines that replace the Linux epoll/eventfd/socket ASM stubs on Apple targets.
 (def- xa-acr-reactor-apple-routines ()

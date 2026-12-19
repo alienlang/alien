@@ -56,7 +56,7 @@
            (let ((nm (substring s i c1))
                  (ps (xa-acr-sig-types s (fx+ c1 1) c2 nil))
                  (rs (xa-acr-sig-types s (fx+ c2 1) end nil)))
-             (xa-acr-parse-sigs-loop s end n (cons (list nm ps rs) acc))))))))
+             (xa-acr-parse-sigs-loop s end n (xa-cl3 nm ps rs acc))))))))
 
 ;; Decode a compact space-delimited signature string ("name:ii:i ...") into manifest expected-sig triples.
 (def xa-acr-parse-sigs (s)

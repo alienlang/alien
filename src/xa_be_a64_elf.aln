@@ -760,7 +760,7 @@
                      (span2 (fxshr (nth 2 o2) k))
                      (l-after-o2 (car tail-lout))
                      (l-before-o2 (fxor l-after-o2 (xa-be-a64-peep-gbit dst))))
-                (list 'zrng ins (list 'sub-i dst d lo2) (cons (list 'cmp-i dst span2) (cdr tail-out)) tail-lout
+                (list 'zrng ins (list 'sub-i dst d lo2) (xa-cl3 'cmp-i dst span2 (cdr tail-out)) tail-lout
                   l-before-o2)))
              (t nil))))
         ((eq op 'cset)
@@ -1115,7 +1115,7 @@
 ;; `term-kind`: `'normal`, `'ret`, `'ext-jmp`, `'brk`, `'br`.
 (def- xa-be-a64-mv-split (xs bid cur-rev cur-nonlbl lbl-m bad-m acc)
   (if (null xs)
-    (let ((acc1 (if (null cur-rev) acc (cons (list bid (reverse cur-rev) nil nil 'ext-jmp) acc))))
+    (let ((acc1 (if (null cur-rev) acc (xa-cl5 bid (reverse cur-rev) nil nil 'ext-jmp acc))))
       (list (reverse acc1) lbl-m bad-m))
     (let* ((ins (car xs))
            (r1 (cdr xs))
@@ -1127,24 +1127,24 @@
            (if cur-nonlbl
              (let ((nbid (fx+ bid 1)))
                (xa-be-a64-mv-split r1 nbid (list ins) nil (put lbl-m l nbid) bm1
-                 (cons (list bid (reverse cur-rev) nil t 'normal) acc)))
+                 (xa-cl5 bid (reverse cur-rev) nil t 'normal acc)))
              (xa-be-a64-mv-split r1 bid (cons ins cur-rev) nil (put lbl-m l bid) bm1 acc))))
         ((b b-far)
          (xa-be-a64-mv-split r1 (fx+ bid 1) nil nil lbl-m bad-m
-           (cons (list bid (reverse (cons ins cur-rev)) (list (nth 1 ins)) nil 'normal) acc)))
+           (xa-cl5 bid (reverse (cons ins cur-rev)) (list (nth 1 ins)) nil 'normal acc)))
         ((bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far)
          (let ((tgt (if (or (eq op 'tbz) (eq op 'tbz-far) (eq op 'tbnz) (eq op 'tbnz-far)) (nth 3 ins) (nth 2 ins))))
            (xa-be-a64-mv-split r1 (fx+ bid 1) nil nil lbl-m bad-m
-             (cons (list bid (reverse (cons ins cur-rev)) (list tgt) t 'normal) acc))))
+             (xa-cl5 bid (reverse (cons ins cur-rev)) (list tgt) t 'normal acc))))
         (ret
          (xa-be-a64-mv-split r1 (fx+ bid 1) nil nil lbl-m bad-m
-           (cons (list bid (reverse (cons ins cur-rev)) nil nil 'ret) acc)))
+           (xa-cl5 bid (reverse (cons ins cur-rev)) nil nil 'ret acc)))
         (brk
          (xa-be-a64-mv-split r1 (fx+ bid 1) nil nil lbl-m bad-m
-           (cons (list bid (reverse (cons ins cur-rev)) nil nil 'brk) acc)))
+           (xa-cl5 bid (reverse (cons ins cur-rev)) nil nil 'brk acc)))
         (br
          (xa-be-a64-mv-split r1 (fx+ bid 1) nil nil lbl-m bad-m
-           (cons (list bid (reverse (cons ins cur-rev)) nil nil 'br) acc)))
+           (xa-cl5 bid (reverse (cons ins cur-rev)) nil nil 'br acc)))
         ((adr-lbl adr-lbl-add adr-ldr-x)
          (xa-be-a64-mv-split r1 bid (cons ins cur-rev) t lbl-m (put bad-m (nth 2 ins) t) acc))
         (adr-str-x (xa-be-a64-mv-split r1 bid (cons ins cur-rev) t lbl-m (put bad-m (nth 3 ins) t) acc))
@@ -1268,7 +1268,7 @@
 ;; Each block is `(bid rev-insns succ-lbls ft-p term-kind)`.
 (def- xa-be-a64-mv-split-rev (xs bid cur-rev cur-nonlbl lbl-m bad-m acc)
   (if (null xs)
-    (let ((acc1 (if (null cur-rev) acc (cons (list bid cur-rev nil nil 'ext-jmp) acc))))
+    (let ((acc1 (if (null cur-rev) acc (xa-cl5 bid cur-rev nil nil 'ext-jmp acc))))
       (list acc1 lbl-m bad-m))
     (let* ((ins (car xs))
            (r1 (cdr xs))
@@ -1280,24 +1280,24 @@
            (if cur-nonlbl
              (let ((nbid (fx+ bid 1)))
                (xa-be-a64-mv-split-rev r1 nbid (list ins) nil (put lbl-m l nbid) bm1
-                 (cons (list bid cur-rev nil t 'normal) acc)))
+                 (xa-cl5 bid cur-rev nil t 'normal acc)))
              (xa-be-a64-mv-split-rev r1 bid (cons ins cur-rev) nil (put lbl-m l bid) bm1 acc))))
         ((b b-far)
          (xa-be-a64-mv-split-rev r1 (fx+ bid 1) nil nil lbl-m bad-m
-           (cons (list bid (cons ins cur-rev) (list (cadr ins)) nil 'normal) acc)))
+           (xa-cl5 bid (cons ins cur-rev) (list (cadr ins)) nil 'normal acc)))
         ((bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far)
          (let ((tgt (if (or (eq op 'tbz) (eq op 'tbz-far) (eq op 'tbnz) (eq op 'tbnz-far)) (nth 3 ins) (nth 2 ins))))
            (xa-be-a64-mv-split-rev r1 (fx+ bid 1) nil nil lbl-m bad-m
-             (cons (list bid (cons ins cur-rev) (list tgt) t 'normal) acc))))
+             (xa-cl5 bid (cons ins cur-rev) (list tgt) t 'normal acc))))
         (ret
          (xa-be-a64-mv-split-rev r1 (fx+ bid 1) nil nil lbl-m bad-m
-           (cons (list bid (cons ins cur-rev) nil nil 'ret) acc)))
+           (xa-cl5 bid (cons ins cur-rev) nil nil 'ret acc)))
         (brk
          (xa-be-a64-mv-split-rev r1 (fx+ bid 1) nil nil lbl-m bad-m
-           (cons (list bid (cons ins cur-rev) nil nil 'brk) acc)))
+           (xa-cl5 bid (cons ins cur-rev) nil nil 'brk acc)))
         (br
          (xa-be-a64-mv-split-rev r1 (fx+ bid 1) nil nil lbl-m bad-m
-           (cons (list bid (cons ins cur-rev) nil nil 'br) acc)))
+           (xa-cl5 bid (cons ins cur-rev) nil nil 'br acc)))
         ((adr-lbl adr-lbl-add adr-ldr-x)
          (xa-be-a64-mv-split-rev r1 bid (cons ins cur-rev) t lbl-m (put bad-m (nth 2 ins) t) acc))
         (adr-str-x (xa-be-a64-mv-split-rev r1 bid (cons ins cur-rev) t lbl-m (put bad-m (nth 3 ins) t) acc))
@@ -1371,7 +1371,7 @@
                   (let ((tbid (get lbl-m (car succs))))
                     (if (null tbid) pm1 (put pm1 tbid (cons bid (get pm1 tbid)))))
                   pm1)))
-      (xa-be-a64-mv-fwd-prep (cdr rev-blks) lbl-m bad-m sv-m pm2 bb1 cm1 (cons (list bid r0 r1) sums)))))
+      (xa-be-a64-mv-fwd-prep (cdr rev-blks) lbl-m bad-m sv-m pm2 bb1 cm1 (xa-cl3 bid r0 r1 sums)))))
 
 ;; Rewrite `rev-blks` forward only on blocks present in `clr-m` (containing `(str-x 31 28 224)`), keeping reversed insns.
 (def- xa-be-a64-mv-fwd-rewrite-rev (rev-blks in-m clr-m sv-m acc)
@@ -1429,7 +1429,7 @@
                          ((or (eq tk 'ret) (eq tk 'ext-jmp) (eq tk 'br)) t)
                          ((and (pairp succs) (null tbid0) (not (xa-be-a64-peep-noreturn-trap-p (car succs)))) t)
                          (t nil))))
-      (xa-be-a64-mv-bwd-prep (cdr rev-blks) lbl-m sv-m (cons (list bid eff ft-bid tgt-bid const-lout) acc)))))
+      (xa-be-a64-mv-bwd-prep (cdr rev-blks) lbl-m sv-m (xa-cl5 bid eff ft-bid tgt-bid const-lout acc)))))
 
 ;; One backward sweep over precomputed block summaries without rescanning or reversing block instructions.
 (def- xa-be-a64-mv-bwd-sweep-sum (bsums lin-m chg)
@@ -1587,7 +1587,7 @@
       (if (null latch)
         (xa-be-a64-peep-rotate-loops-go rest (cons ins acc))
         (let* ((prev (if (null acc) nil (car (car acc))))
-               (entry (if (case prev ((b b-far br ret brk) t) (else nil)) acc (cons (list 'b hdr) acc)))
+               (entry (if (case prev ((b b-far br ret brk) t) (else nil)) acc (xa-cl2 'b hdr acc)))
                (body (xa-append-fast (car latch) entry))
                (end (cons (nth 1 test) (xa-append-fast (nth 0 test) (cons ins body)))))
           (xa-be-a64-peep-rotate-loops-go (cdr latch) end))))))
@@ -2004,7 +2004,7 @@
            (if (or (< delta -1048576) (>= delta 1048576))
              (let ((far-op (case op (bcond 'bcond-far) (cbz 'cbz-far) (else 'cbnz-far))))
                (xa-be-a64-fn-widen-bcond-loop (cdr forms) (+ pos sz) vbase ltbl fn-gtbl t
-                 (cons (list far-op (nth 1 form) lbl) acc)))
+                 (xa-cl3 far-op (nth 1 form) lbl acc)))
              (xa-be-a64-fn-widen-bcond-loop (cdr forms) (+ pos sz) vbase ltbl fn-gtbl changed (cons form acc)))))
         ((or (eq op 'tbz) (eq op 'tbnz))
          (let* ((lbl (nth 3 form))
@@ -2014,7 +2014,7 @@
            (if (or (< delta -32768) (>= delta 32768))
              (let ((far-op (if (eq op 'tbz) 'tbz-far 'tbnz-far)))
                (xa-be-a64-fn-widen-bcond-loop (cdr forms) (+ pos sz) vbase ltbl fn-gtbl t
-                 (cons (list far-op (nth 1 form) (nth 2 form) lbl) acc)))
+                 (xa-cl4 far-op (nth 1 form) (nth 2 form) lbl acc)))
              (xa-be-a64-fn-widen-bcond-loop (cdr forms) (+ pos sz) vbase ltbl fn-gtbl changed (cons form acc)))))
         (t (xa-be-a64-fn-widen-bcond-loop (cdr forms) (+ pos sz) vbase ltbl fn-gtbl changed (cons form acc)))))))
 
@@ -2043,7 +2043,7 @@
     (if (or is-num (has tbl lbl))
       (let ((w (xa-be-a64-branch-word base lbl pc-vaddr tbl)))
         (cons (cons (xa-pk-u32 w) acc) rels))
-      (cons (cons (xa-pk-u32 0) acc) (cons (list 'b26 widx lbl base) rels)))))
+      (cons (cons (xa-pk-u32 0) acc) (xa-cl4 'b26 widx lbl base rels)))))
 
 ;; Encode a 2-word far conditional branch (`b.!cc +8; b lbl` or `b lbl; nop`) into `(acc . rels)`.
 (def- xa-be-a64-fn-enc-bcond-far (cc lbl pos fenv widx acc rels)
@@ -2163,7 +2163,7 @@
                (w-ldp (xa-pk-u32 (xa-be-a64-inst-word '(ldp-post 29 30 31 2) 0 nil))))
            (xa-be-a64-fn-encode-loop-env (cdr forms) (fx+ pos 12) fenv
              (cons w-ldp (cons (xa-pk-u32 0) (cons w-stp acc)))
-             (cons (list 'qs-chk widx (cadr form) nil) rels)
+             (xa-cl4 'qs-chk widx (cadr form) nil rels)
              (fx+ widx 3) ven-gtbl)))
         (bcond-far
          (let ((pr (xa-be-a64-fn-enc-bcond-far (cadr form) (nth 2 form) pos fenv widx acc rels)))
@@ -2232,7 +2232,7 @@
     (let ((f (car forms)))
       (cond
         ((and (pairp f) (eq (car f) 'adr-ldr-x) (xa-air-dual-str-mem-p (nth 2 f) qsl))
-         (xa-be-a64-qs-guard-lbls-loop (cdr forms) qsl (cons f (cons (list 'qs-chk (nth 2 f)) acc))))
+         (xa-be-a64-qs-guard-lbls-loop (cdr forms) qsl (cons f (xa-cl2 'qs-chk (nth 2 f) acc))))
         ((and (pairp f) (not (eq (car f) 'lbl)) (xa-qs-ins-has-p (cdr f) qsl))
          (error (cat "xa-be-a64-qs-guard-fn-ir: unguarded static quote op: " (str (car f)))))
         (t (xa-be-a64-qs-guard-lbls-loop (cdr forms) qsl (cons f acc)))))))
@@ -2305,7 +2305,7 @@
            (sdefs (nth 3 ch))
            (cvbase (+ vbase pos))
            (gtbl1 (xa-be-a64-shift-sdefs sdefs cvbase gtbl)))
-      (xa-be-a64-shift-chunks-loop (cdr chunks) (+ pos cpos) vbase gtbl1 (cons (list pvec rels cvbase) rev-placed)))))
+      (xa-be-a64-shift-chunks-loop (cdr chunks) (+ pos cpos) vbase gtbl1 (xa-cl3 pvec rels cvbase rev-placed)))))
 
 ;; Fail closed when a `'qs-chk` guard relocation was not immediately paired with its static quote load.
 (def xa-be-a64-qs-chk-unpaired (prev-qs)
@@ -2625,7 +2625,7 @@
                   (xa-be-a64-peep-flags-dead-both-p tail (nth 2 ins2) flag-m))
              (if (and (eq op 'and-bm) (equal (nth 4 ins) 0)
                       (or (equal (nth 1 ins2) "eq") (equal (nth 1 ins2) "e") (equal (nth 1 ins2) "ne")))
-               (cons (list (if (equal (nth 1 ins2) "ne") 'tbnz 'tbz) (nth 2 ins) (fxand (fx- 64 (nth 3 ins)) 63) (nth 2 ins2)) tail)
+               (xa-cl4 (if (equal (nth 1 ins2) "ne") 'tbnz 'tbz) (nth 2 ins) (fxand (fx- 64 (nth 3 ins)) 63) (nth 2 ins2) tail)
                (cons tst-ins (cdr r1))))
             ((and (or (eq op2 'cset) (eq op2 'csel) (eq op2 'csinc) (eq op2 'csinv) (eq op2 'csneg))
                   (xa-be-a64-pp-zn-cc-p (if (eq op2 'cset) (nth 2 ins2) (nth 4 ins2)))

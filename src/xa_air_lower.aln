@@ -456,6 +456,14 @@
          (ins (xa-air-mk-inst (list (list vn ty)) op args nil nil nil)))
     (cons vn (xa-air-l-st-set-vid-inst st (cdr vr) ins))))
 
+;; Emit an AIR-L instruction with 1-argument list `(list a)` via `xa-air-l-emit1`.
+(def xa-air-l-e1 (pfx ty op a st) (xa-air-l-emit1 pfx ty op (list a) st))
+;; Emit an AIR-L instruction with 2-argument list `(list a b)` via `xa-air-l-emit1`.
+(def xa-air-l-e2 (pfx ty op a b st) (xa-air-l-emit1 pfx ty op (list a b) st))
+;; Emit an AIR-L instruction with 3-argument list `(list a b c)` via `xa-air-l-emit1`.
+(def xa-air-l-e3 (pfx ty op a b c st) (xa-air-l-emit1 pfx ty op (list a b c) st))
+
+
 ;; Emit a single-result AIR instruction with a fresh SSA destination and explicit attributes.
 (def xa-air-l-emit1-attrs (pfx ty op args attrs st)
   (let* ((vr (xa-air-l-fresh-val-loop pfx (xa-air-l-st-vid st) (xa-air-l-st-used st)))
@@ -494,22 +502,21 @@
 (def xa-air-l-emit-str-const (s st)
   (let* ((dr (xa-air-l-intern-data "str_" "string" (cat "S:" s) s st))
          (vr (xa-air-l-fresh-val-loop "v" (xa-air-l-st-vid (cdr dr)) (xa-air-l-st-used (cdr dr))))
-         (ins (xa-air-mk-inst (list (list (car vr) "val")) "h.const" (list (list 'imm-data (car dr)))
-                (list (list "kind" "string")) nil (list (list "slen" (len s))))))
+         (ins (xa-air-mki1 (list (list (car vr) "val")) "h.const" (list 'imm-data (car dr)) (list (list "kind" "string")) nil (list (list "slen" (len s))))))
     (cons (car vr) (xa-air-l-st-set-vid-inst (cdr dr) (cdr vr) ins))))
 
 ;; Emit an `h.const` producing the immediate `nil` value.
 (def xa-air-l-emit-nil (st)
-  (xa-air-l-emit1 "v" "val" "h.const" (list (list 'imm-nil)) st))
+  (xa-air-l-e1 "v" "val" "h.const" (list 'imm-nil) st))
 
 ;; Emit an `h.const` producing the immediate `t` value.
 (def xa-air-l-emit-t (st)
-  (xa-air-l-emit1 "v" "val" "h.const" (list (list 'imm-t)) st))
+  (xa-air-l-e1 "v" "val" "h.const" (list 'imm-t) st))
 
 ;; Emit an immediate `h.const` for 61-bit fixnums, or intern wider integers as `bigint` module data.
 (def xa-air-l-emit-int (n st)
   (if (xa-air-l-fixnum-fits n)
-    (let ((r (xa-air-l-emit1 "v" "val" "h.const" (list (xa-air-iop n)) st)))
+    (let ((r (xa-air-l-e1 "v" "val" "h.const" (xa-air-iop n) st)))
       (cons (car r) (xa-vlin-sv-put-ci (car r) n (cdr r))))
     (let ((dr (xa-air-l-intern-data "bi_" "bigint" (cat "B:" (number-to-string n)) n st)))
       (xa-air-l-emit1-facts "v" "val" "h.const" (list (list 'imm-data (car dr))) (list (list "kind" "bigint")) (cdr dr)))))
@@ -519,7 +526,7 @@
 ;; bounds-checked against the `f64` header window and rejected by `xa-air-verify-mod`.
 (def xa-air-l-emit-f64 (f st)
   (let ((dr (xa-air-l-intern-data "f64_" "f64" (cat "F:" (f64->str f)) f st)))
-    (xa-air-l-emit1 "v" "val" "h.const" (list (list 'imm-data (car dr))) (cdr dr))))
+    (xa-air-l-e1 "v" "val" "h.const" (list 'imm-data (car dr)) (cdr dr))))
 
 ;; True when element x is a list headed by the reader's `__xa_vec_lit` vector-literal marker.
 (def xa-air-l-vec-lit-head-p (x) -> bool
@@ -610,7 +617,7 @@
 (def- xa-air-l-emit-pair-data-src (src p0 st)
   (let* ((p (xa-air-l-materialize-vec-lits p0))
          (dr (xa-air-l-ident-data "pair_" "pair" src p st)))
-    (xa-air-l-emit1 "v" "val" "h.const" (list (list 'imm-data (car dr))) (cdr dr))))
+    (xa-air-l-e1 "v" "val" "h.const" (list 'imm-data (car dr)) (cdr dr))))
 
 ;; Emit a constant vector literal keyed by source datum identity `src` (distinct source literals never alias under
 ;; `eq`, while copies sharing one source datum share its label) with `(kind vec)` fact.
@@ -626,7 +633,7 @@
 
 ;; Emit an `h.const` producing an immediate symbol value.
 (def xa-air-l-emit-sym (s st)
-  (xa-air-l-emit1 "v" "val" "h.const" (list (list 'imm-sym s)) st))
+  (xa-air-l-e1 "v" "val" "h.const" (list 'imm-sym s) st))
 
 ;; Materialize a `b1` condition into a boxed Lisp boolean (`t` or `nil`) using a branch diamond and join block.
 (def xa-air-l-b1-to-val (cvar st)
@@ -639,16 +646,14 @@
          (vr (xa-air-l-fresh-val "b_" (cdr brj)))
          (rnm (car vr))
          (st1 (cdr vr))
-         (term (xa-air-mk-term "br"
-                 (list (xa-air-vop cvar) (xa-air-bref bt nil) (xa-air-bref bf nil))
-                 nil nil))
+         (term (xa-air-mkt3 "br" (xa-air-vop cvar) (xa-air-bref bt nil) (xa-air-bref bf nil) nil nil))
          (st2 (xa-air-l-close-blk term st1))
          (st3 (xa-air-l-open-blk bt nil nil st2))
          (rt (xa-air-l-emit-t st3))
-         (st4 (xa-air-l-close-blk (xa-air-mk-term "jump" (list (xa-air-bref bj (list (xa-air-vop (car rt))))) nil nil) (cdr rt)))
+         (st4 (xa-air-l-close-blk (xa-air-mkt1 "jump" (xa-air-bref bj (list (xa-air-vop (car rt)))) nil nil) (cdr rt)))
          (st5 (xa-air-l-open-blk bf nil nil st4))
          (rf (xa-air-l-emit-nil st5)))
-    (->> (xa-air-l-close-blk (xa-air-mk-term "jump" (list (xa-air-bref bj (list (xa-air-vop (car rf))))) nil nil) (cdr rf))
+    (->> (xa-air-l-close-blk (xa-air-mkt1 "jump" (xa-air-bref bj (list (xa-air-vop (car rf)))) nil nil) (cdr rf))
       (xa-air-l-open-blk bj (list (list rnm "val" nil)) nil)
       (cons rnm))))
 
@@ -1631,13 +1636,13 @@
   (if (null forms)
     (let* ((tfn (if (and (stringp top-fn-name) (fx> (len top-fn-name) 0)) top-fn-name "xa_main"))
            (base-res (cond
-                       ((null tops-rev) (xa-air-ok (list fn-sigs (reverse defs-rev))))
+                       ((null tops-rev) (xa-air-ok2 fn-sigs (reverse defs-rev)))
                        ((xa-sb-has-p tfn fn-sigs)
                         (xa-air-err (cat "air-lower: top-level expressions conflict with existing " (cat tfn " definition"))))
                        (t
                         (let* ((main-def (list tfn nil 1 0 (reverse tops-rev) t nil nil t nil))
                                (nsigs (xa-sb-put tfn (list 0 1 0) fn-sigs)))
-                          (xa-air-ok (list nsigs (reverse (cons main-def defs-rev)))))))))
+                          (xa-air-ok2 nsigs (reverse (cons main-def defs-rev))))))))
       (if (xa-air-err-p base-res)
         base-res
         (xa-air-ok (xa-air-l-resolve-retcnts (nth 1 (cdr base-res)) (nth 0 (cdr base-res))))))
@@ -1923,7 +1928,7 @@
 (def xa-air-l-fold-binop-loop (op acc vnames st)
   (if (null vnames)
     (cons acc st)
-    (let ((r (xa-air-l-emit1 "v" "val" op (list (xa-air-vop acc) (xa-air-vop (car vnames))) st)))
+    (let ((r (xa-air-l-e2 "v" "val" op (xa-air-vop acc) (xa-air-vop (car vnames)) st)))
       (xa-air-l-fold-binop-loop op (car r) (cdr vnames) (cdr r)))))
 
 ;; Fold the third and later operands of a direct +, - or * call, tagging each step `(attr vfold t)` so its cold path
@@ -1938,15 +1943,14 @@
 ;; Left-fold a direct 2+ operand +, - or *: the first binary step is a plain AIR-H op (so (+ 1.5 2) still raises
 ;; "Expected integer") and every later step continues the fold through xa-air-l-fold-arith-loop.
 (def xa-air-l-fold-arith (op vnames st)
-  (let ((r (xa-air-l-emit1 "v" "val" op (list (xa-air-vop (car vnames)) (xa-air-vop (car (cdr vnames)))) st)))
+  (let ((r (xa-air-l-e2 "v" "val" op (xa-air-vop (car vnames)) (xa-air-vop (car (cdr vnames))) st)))
     (xa-air-l-fold-arith-loop op (car r) (cdr (cdr vnames)) (cdr r))))
 
 ;; Right-fold reversed evaluated element SSA values into a linked list via `h.cons` instructions.
 (def xa-air-l-build-list-loop (rev-vs tail-v st)
   (if (null rev-vs)
     (cons tail-v st)
-    (let ((r (xa-air-l-emit1 "p" "val" "h.cons"
-               (list (xa-air-vop (car rev-vs)) (xa-air-vop tail-v)) st)))
+    (let ((r (xa-air-l-e2 "p" "val" "h.cons" (xa-air-vop (car rev-vs)) (xa-air-vop tail-v) st)))
       (xa-air-l-build-list-loop (cdr rev-vs) (car r) (cdr r)))))
 
 ;; Sequentially insert evaluated key/value SSA pairs into a map via `h.map.put` instructions.
@@ -1955,8 +1959,7 @@
     (cons cur-m st)
     (let* ((k (car vs))
            (v (nth 1 vs))
-           (r (xa-air-l-emit1 "m" "val" "h.map.put"
-                (list (xa-air-vop cur-m) (xa-air-vop k) (xa-air-vop v)) st)))
+           (r (xa-air-l-e3 "m" "val" "h.map.put" (xa-air-vop cur-m) (xa-air-vop k) (xa-air-vop v) st)))
       (xa-air-l-build-map-loop (cdr (cdr vs)) (car r) (cdr r)))))
 
 ;; Validate parallel `let` bindings for syntactic well-formedness and duplicate variable names.
@@ -2064,16 +2067,12 @@
 (def xa-air-l-jump-term (target arg-vars st)
   (let ((vargs (xa-air-l-map-vars arg-vars nil))
         (margs (xa-air-l-mut-blk-args st)))
-    (xa-air-mk-term "jump"
-      (list (xa-air-bref target (if (null margs) vargs (xa-append-fast vargs margs))))
-      nil nil)))
+    (xa-air-mkt1 "jump" (xa-air-bref target (if (null margs) vargs (xa-append-fast vargs margs))) nil nil)))
 
 ;; Build a conditional `br` terminator forwarding all active mutable-variable SSA values along both branches.
 (def xa-air-l-br-term (cvar t-blk f-blk st)
   (let ((margs (xa-air-l-mut-blk-args st)))
-    (xa-air-mk-term "br"
-      (list (xa-air-vop cvar) (xa-air-bref t-blk margs) (xa-air-bref f-blk margs))
-      nil nil)))
+    (xa-air-mkt3 "br" (xa-air-vop cvar) (xa-air-bref t-blk margs) (xa-air-bref f-blk margs) nil nil)))
 
 ;; Carry a known-struct proof (see `xa-air-l-sacc-note`) from SSA value `v` to its refinement `nv`.
 (def xa-air-l-sacc-copy (v nv st)
@@ -2090,8 +2089,7 @@
     (let* ((sym (nth 1 ref-info))
            (orig-v (nth 2 ref-info))
            (kind (nth 3 ref-info))
-           (rr (xa-air-l-emit1 (cat sym "_r") "val" "h.refine"
-                 (list (xa-air-vop orig-v) (list 'imm-fact (if (equal kind "fix") "fix" (list "kind" kind)))) st)))
+           (rr (xa-air-l-e2 (cat sym "_r") "val" "h.refine" (xa-air-vop orig-v) (list 'imm-fact (if (equal kind "fix") "fix" (list "kind" kind))) st)))
       (cons (xa-sb-put sym (car rr) env) (xa-air-l-refine-own-copy sym orig-v (car rr) (xa-air-l-s1-km-copy orig-v (car rr) (cdr rr)))))
     (cons env st)))
 
@@ -2105,8 +2103,7 @@
     ((null (car pguards))
      (xa-air-l-apply-pguards-loop (cdr vnames) (cdr pguards) st (cons (car vnames) acc)))
     ((stringp (xa-air-l-gk-expand (car pguards)))
-     (let ((r (xa-air-l-emit1 "pg" "val" "h.check"
-                (list (list 'imm-kind (xa-air-l-gk-expand (car pguards))) (xa-air-vop (car vnames))) st)))
+     (let ((r (xa-air-l-e2 "pg" "val" "h.check" (list 'imm-kind (xa-air-l-gk-expand (car pguards))) (xa-air-vop (car vnames)) st)))
        (xa-air-l-apply-pguards-loop (cdr vnames) (cdr pguards) (cdr r) (cons (car r) acc))))
     (t
      (let ((r (xa-air-l-emit-one-retguard-nonopt (car vnames) (xa-air-l-gk-expand (car pguards)) st)))
@@ -2114,25 +2111,21 @@
 
 ;; Build a plain conditional `br` terminator without mutable-variable block arguments for local guard checks.
 (def xa-air-l-emit-br-plain (cvar t-blk f-blk)
-  (xa-air-mk-term "br"
-    (list (xa-air-vop cvar) (xa-air-bref t-blk nil) (xa-air-bref f-blk nil))
-    nil nil))
+  (xa-air-mkt3 "br" (xa-air-vop cvar) (xa-air-bref t-blk nil) (xa-air-bref f-blk nil) nil nil))
 
 ;; Branch to `bok` iff `v` is a plain tag-5 boxed vector (subtag 104 only, rejecting raw structs 120/152), else `btr`.
 ;; The vec-family test goes through `h.is`, whose own header read is lowered in H->L (so no AIR-H kind window
 ;; applies), and the subtag read is taken through an `h.refine (kind vec)` justified by that test, keeping the
 ;; `-5` offset in bounds for `xa-air-verify-mod` even when `v` still carries a disjoint fact such as `(kind pair)`.
 (def- xa-air-l-emit-plain-vec-guard-br (v bok btr st)
-  (let* ((kr (xa-air-l-emit1 "pvk" "b1" "h.is" (list (list 'imm-kind "vec") (xa-air-vop v)) st))
+  (let* ((kr (xa-air-l-e2 "pvk" "b1" "h.is" (list 'imm-kind "vec") (xa-air-vop v) st))
          (bh (xa-air-l-fresh-blk "pvh_" (cdr kr)))
          (st1 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car kr) (car bh) btr) (cdr bh)))
          (st2 (xa-air-l-open-blk (car bh) nil nil st1))
-         (vvr (xa-air-l-emit1 "pvv" "val" "h.refine"
-                (list (xa-air-vop v) (list 'imm-fact (list "kind" "vec"))) st2))
-         (hdr (xa-air-l-emit1 "pvhd" "i64" "l.load"
-                (list (xa-air-top "i64") (xa-air-vop (car vvr)) (xa-air-iop -5)) (cdr vvr)))
-         (subr (xa-air-l-emit1 "pvsb" "i64" "l.and" (list (xa-air-vop (car hdr)) (xa-air-iop 248)) (cdr hdr)))
-         (i104 (xa-air-l-emit1 "pv104" "b1" "l.eq" (list (xa-air-vop (car subr)) (xa-air-iop 104)) (cdr subr))))
+         (vvr (xa-air-l-e2 "pvv" "val" "h.refine" (xa-air-vop v) (list 'imm-fact (list "kind" "vec")) st2))
+         (hdr (xa-air-l-e3 "pvhd" "i64" "l.load" (xa-air-top "i64") (xa-air-vop (car vvr)) (xa-air-iop -5) (cdr vvr)))
+         (subr (xa-air-l-e2 "pvsb" "i64" "l.and" (xa-air-vop (car hdr)) (xa-air-iop 248) (cdr hdr)))
+         (i104 (xa-air-l-e2 "pv104" "b1" "l.eq" (xa-air-vop (car subr)) (xa-air-iop 104) (cdr subr))))
     (xa-air-l-close-blk (xa-air-l-emit-br-plain (car i104) bok btr) (cdr i104))))
 
 ;; Mint a guard's success block, reusing the caller's block when a union member supplies one.
@@ -2145,7 +2138,7 @@
   (if (null bfail)
     (->> st
       (xa-air-l-open-blk btr nil (list "cold"))
-      (xa-air-l-close-blk (xa-air-mk-term "trap" (list (list 'imm-sym "type")) nil nil))
+      (xa-air-l-close-blk (xa-air-mkt1 "trap" (list 'imm-sym "type") nil nil))
       (xa-air-l-open-blk bok nil nil))
     st))
 
@@ -2162,9 +2155,9 @@
       (->> (xa-air-l-emit-plain-vec-guard-br v bok btr (cdr trr)) (xa-air-l-finish-guard-blks bok btr bfail) (cons v))
       (let* ((st1 (xa-air-l-emit-plain-vec-guard-br v (car bl) btr (cdr trr)))
              (st2 (xa-air-l-open-blk (car bl) nil nil st1))
-             (vvr (xa-air-l-emit1 "tgv" "val" "h.refine" (list (xa-air-vop v) (list 'imm-fact (list "kind" "vec"))) st2))
-             (lnr (xa-air-l-emit1 "tgln" "i64" "l.load" (list (xa-air-top "i64") (xa-air-vop (car vvr)) (xa-air-iop 3)) (cdr vvr)))
-             (lck (xa-air-l-emit1 "tglk" "b1" "l.eq" (list (xa-air-vop (car lnr)) (xa-air-iop n)) (cdr lnr))))
+             (vvr (xa-air-l-e2 "tgv" "val" "h.refine" (xa-air-vop v) (list 'imm-fact (list "kind" "vec")) st2))
+             (lnr (xa-air-l-e3 "tgln" "i64" "l.load" (xa-air-top "i64") (xa-air-vop (car vvr)) (xa-air-iop 3) (cdr vvr)))
+             (lck (xa-air-l-e2 "tglk" "b1" "l.eq" (xa-air-vop (car lnr)) (xa-air-iop n) (cdr lnr))))
         (->> (xa-air-l-close-blk (xa-air-l-emit-br-plain (car lck) bok btr) (cdr lck))
           (xa-air-l-finish-guard-blks bok btr bfail) (cons (car vvr)))))))
 
@@ -2178,12 +2171,12 @@
          (trr (xa-air-l-guard-ok-blk "tvtr_" bfail (cdr okr)))
          (bok (car okr))
          (btr (car trr))
-         (kr (xa-air-l-emit1 "tvk" "b1" "h.is" (list (list 'imm-kind kind) (xa-air-vop v)) (cdr trr)))
+         (kr (xa-air-l-e2 "tvk" "b1" "h.is" (list 'imm-kind kind) (xa-air-vop v) (cdr trr)))
          (st1 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car kr) (car bl) btr) (cdr kr)))
          (st2 (xa-air-l-open-blk (car bl) nil nil st1))
-         (vvr (xa-air-l-emit1 "tvv" "val" "h.refine" (list (xa-air-vop v) (list 'imm-fact (list "kind" kind))) st2))
-         (lnr (xa-air-l-emit1 "tvln" "i64" "l.load" (list (xa-air-top "i64") (xa-air-vop (car vvr)) (xa-air-iop 3)) (cdr vvr)))
-         (lck (xa-air-l-emit1 "tvlk" "b1" "l.eq" (list (xa-air-vop (car lnr)) (xa-air-iop n)) (cdr lnr))))
+         (vvr (xa-air-l-e2 "tvv" "val" "h.refine" (xa-air-vop v) (list 'imm-fact (list "kind" kind)) st2))
+         (lnr (xa-air-l-e3 "tvln" "i64" "l.load" (xa-air-top "i64") (xa-air-vop (car vvr)) (xa-air-iop 3) (cdr vvr)))
+         (lck (xa-air-l-e2 "tvlk" "b1" "l.eq" (xa-air-vop (car lnr)) (xa-air-iop n) (cdr lnr))))
     (->> (xa-air-l-close-blk (xa-air-l-emit-br-plain (car lck) bok btr) (cdr lck))
       (xa-air-l-finish-guard-blks bok btr bfail)
       (cons (car vvr)))))
@@ -2201,22 +2194,22 @@
          (btr (car trr))
          (st1 (xa-air-l-emit-plain-vec-guard-br v (car bl) btr (cdr trr)))
          (st2 (xa-air-l-open-blk (car bl) nil nil st1))
-         (vvr (xa-air-l-emit1 "agv" "val" "h.refine" (list (xa-air-vop v) (list 'imm-fact (list "kind" "vec"))) st2))
-         (lnr (xa-air-l-emit1 "agln" "i64" "l.load" (list (xa-air-top "i64") (xa-air-vop (car vvr)) (xa-air-iop 3)) (cdr vvr)))
-         (lck (xa-air-l-emit1 "aglk" "b1" "l.ge" (list (xa-air-vop (car lnr)) (xa-air-iop 1)) (cdr lnr)))
+         (vvr (xa-air-l-e2 "agv" "val" "h.refine" (xa-air-vop v) (list 'imm-fact (list "kind" "vec")) st2))
+         (lnr (xa-air-l-e3 "agln" "i64" "l.load" (xa-air-top "i64") (xa-air-vop (car vvr)) (xa-air-iop 3) (cdr vvr)))
+         (lck (xa-air-l-e2 "aglk" "b1" "l.ge" (xa-air-vop (car lnr)) (xa-air-iop 1) (cdr lnr)))
          (st3 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car lck) (car bt) btr) (cdr lck)))
          (st4 (xa-air-l-open-blk (car bt) nil nil st3))
-         (t0r (xa-air-l-emit1 "agtg" "val" "l.load" (list (xa-air-top "val") (xa-air-vop (car vvr)) (xa-air-iop 11)) st4))
-         (fkr (xa-air-l-emit1 "agfk" "b1" "h.is" (list (list 'imm-kind "fix") (xa-air-vop (car t0r))) (cdr t0r)))
+         (t0r (xa-air-l-e3 "agtg" "val" "l.load" (xa-air-top "val") (xa-air-vop (car vvr)) (xa-air-iop 11) st4))
+         (fkr (xa-air-l-e2 "agfk" "b1" "h.is" (list 'imm-kind "fix") (xa-air-vop (car t0r)) (cdr t0r)))
          (st5 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car fkr) (car blo) btr) (cdr fkr)))
          (st6 (xa-air-l-open-blk (car blo) nil nil st5))
-         (tfr (xa-air-l-emit1 "agtf" "val" "h.refine" (list (xa-air-vop (car t0r)) (list 'imm-fact "fix")) st6))
+         (tfr (xa-air-l-e2 "agtf" "val" "h.refine" (xa-air-vop (car t0r)) (list 'imm-fact "fix") st6))
          (cbr (xa-air-l-emit-int base (cdr tfr)))
-         (g1r (xa-air-l-emit1 "agg1" "b1" "h.fx.ge" (list (xa-air-vop (car tfr)) (xa-air-vop (car cbr))) (cdr cbr)))
+         (g1r (xa-air-l-e2 "agg1" "b1" "h.fx.ge" (xa-air-vop (car tfr)) (xa-air-vop (car cbr)) (cdr cbr)))
          (st7 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car g1r) (car bhi) btr) (cdr g1r)))
          (st8 (xa-air-l-open-blk (car bhi) nil nil st7))
          (cer (xa-air-l-emit-int (fx+ base nvars) st8))
-         (g2r (xa-air-l-emit1 "agg2" "b1" "h.fx.lt" (list (xa-air-vop (car tfr)) (xa-air-vop (car cer))) (cdr cer))))
+         (g2r (xa-air-l-e2 "agg2" "b1" "h.fx.lt" (xa-air-vop (car tfr)) (xa-air-vop (car cer)) (cdr cer))))
     (->> (xa-air-l-close-blk (xa-air-l-emit-br-plain (car g2r) bok btr) (cdr g2r))
       (xa-air-l-finish-guard-blks bok btr bfail)
       (cons (car vvr)))))
@@ -2241,26 +2234,25 @@
          (btr (car trr))
          (st1 (if is-boxed
                 (xa-air-l-emit-plain-vec-guard-br v (car bl) btr (cdr trr))
-                (let ((kr (xa-air-l-emit1 "sgk" "b1" "h.is" (list (list 'imm-kind kstr) (xa-air-vop v)) (cdr trr))))
+                (let ((kr (xa-air-l-e2 "sgk" "b1" "h.is" (list 'imm-kind kstr) (xa-air-vop v) (cdr trr))))
                   (xa-air-l-close-blk (xa-air-l-emit-br-plain (car kr) (car bl) btr) (cdr kr)))))
          (st2 (xa-air-l-open-blk (car bl) nil nil st1))
-         (vvr (xa-air-l-emit1 "sgv" "val" "h.refine" (list (xa-air-vop v) (list 'imm-fact (list "kind" kstr))) st2))
+         (vvr (xa-air-l-e2 "sgv" "val" "h.refine" (xa-air-vop v) (list 'imm-fact (list "kind" kstr)) st2))
          (sv (car vvr))
          (raw-p (not (eq (car gk) 'struct)))
          ;; raw structs: exact header size `8 * (nf + 2)` bytes and slot 0 at +3;
          ;; plain boxed structs (subtag 104 verified above): raw i64 len at +3 and slot 0 at +11.
          (lck (if raw-p
-                (let* ((hdr (xa-air-l-emit1 "sghd" "i64" "l.load" (list (xa-air-top "i64") (xa-air-vop sv) (xa-air-iop -5)) (cdr vvr)))
-                       (szr (xa-air-l-emit1 "sgsz" "i64" "l.shr" (list (xa-air-vop (car hdr)) (xa-air-iop 8)) (cdr hdr))))
-                  (xa-air-l-emit1 "sglk" "b1" "l.eq" (list (xa-air-vop (car szr)) (xa-air-iop (fx* 8 (fx+ nf 2)))) (cdr szr)))
-                (let ((lnr (xa-air-l-emit1 "sgln" "i64" "l.load" (list (xa-air-top "i64") (xa-air-vop sv) (xa-air-iop 3)) (cdr vvr))))
-                  (xa-air-l-emit1 "sglk" "b1" "l.eq" (list (xa-air-vop (car lnr)) (xa-air-iop (fx+ nf 1))) (cdr lnr)))))
+                (let* ((hdr (xa-air-l-e3 "sghd" "i64" "l.load" (xa-air-top "i64") (xa-air-vop sv) (xa-air-iop -5) (cdr vvr)))
+                       (szr (xa-air-l-e2 "sgsz" "i64" "l.shr" (xa-air-vop (car hdr)) (xa-air-iop 8) (cdr hdr))))
+                  (xa-air-l-e2 "sglk" "b1" "l.eq" (xa-air-vop (car szr)) (xa-air-iop (fx* 8 (fx+ nf 2))) (cdr szr)))
+                (let ((lnr (xa-air-l-e3 "sgln" "i64" "l.load" (xa-air-top "i64") (xa-air-vop sv) (xa-air-iop 3) (cdr vvr))))
+                  (xa-air-l-e2 "sglk" "b1" "l.eq" (xa-air-vop (car lnr)) (xa-air-iop (fx+ nf 1)) (cdr lnr)))))
          (st3 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car lck) (car bt) btr) (cdr lck)))
          (st4 (xa-air-l-open-blk (car bt) nil nil st3))
-         (t0r (xa-air-l-emit1 "sgt0" "val" "l.load"
-                (list (xa-air-top "val") (xa-air-vop sv) (xa-air-iop (if raw-p 3 11))) st4))
+         (t0r (xa-air-l-e3 "sgt0" "val" "l.load" (xa-air-top "val") (xa-air-vop sv) (xa-air-iop (if raw-p 3 11)) st4))
          (tgr (xa-air-l-quote-eval (string-to-symbol tsym-str) (cdr t0r)))
-         (tck (xa-air-l-emit1 "sgtk" "b1" "h.eq" (list (xa-air-vop (car t0r)) (xa-air-vop (car tgr))) (cdr tgr))))
+         (tck (xa-air-l-e2 "sgtk" "b1" "h.eq" (xa-air-vop (car t0r)) (xa-air-vop (car tgr)) (cdr tgr))))
     (->> (xa-air-l-close-blk (xa-air-l-emit-br-plain (car tck) bok btr) (cdr tck))
       (xa-air-l-finish-guard-blks bok btr bfail)
       (cons sv))))
@@ -2271,8 +2263,7 @@
   (let ((gk (xa-air-l-gk-expand gk0)))
     (cond
       ((stringp gk)
-       (xa-air-l-emit1 "rg" "val" "h.check"
-         (list (list 'imm-kind gk) (xa-air-vop v)) st))
+       (xa-air-l-e2 "rg" "val" "h.check" (list 'imm-kind gk) (xa-air-vop v) st))
       ((xa-air-l-gk-or-p gk) (xa-air-l-emit-or-retguard v (cdr gk) st))
       ((and (pairp gk) (eq (car gk) 'opt)) (xa-air-l-emit-one-retguard v gk st))
       ((and (pairp gk) (eq (car gk) 'adt))
@@ -2303,7 +2294,7 @@
          (bok (car okr))
          (btr (car trr))
          (sr (xa-air-l-emit-sym nm (cdr trr)))
-         (ck (xa-air-l-emit1 "ylk" "b1" "h.eq" (list (xa-air-vop v) (xa-air-vop (car sr))) (cdr sr))))
+         (ck (xa-air-l-e2 "ylk" "b1" "h.eq" (xa-air-vop v) (xa-air-vop (car sr)) (cdr sr))))
     (->> (xa-air-l-close-blk (xa-air-l-emit-br-plain (car ck) bok btr) (cdr ck))
       (xa-air-l-finish-guard-blks bok btr bfail)
       (cons v))))
@@ -2321,8 +2312,8 @@
          (trr (xa-air-l-guard-ok-blk "rctr_" bfail (cdr okr)))
          (bok (car okr))
          (btr (car trr))
-         (cr (xa-air-l-emit1 "rcc" "val" "call" (list (list 'imm-sym pname) (xa-air-vop v)) (cdr trr)))
-         (nr (xa-air-l-emit1 "rcn" "b1" "h.null?" (list (xa-air-vop (car cr))) (cdr cr))))
+         (cr (xa-air-l-e2 "rcc" "val" "call" (list 'imm-sym pname) (xa-air-vop v) (cdr trr)))
+         (nr (xa-air-l-e1 "rcn" "b1" "h.null?" (xa-air-vop (car cr)) (cdr cr))))
     (->> (xa-air-l-close-blk (xa-air-l-emit-br-plain (car nr) btr bok) (cdr nr))
       (xa-air-l-finish-guard-blks bok btr bfail)
       (cons v))))
@@ -2375,18 +2366,18 @@
 
 ;; Emit an unconditional jump to `blk`, used when a guard descriptor carries no runtime check.
 (def xa-air-l-emit-guard-jump (v blk st)
-  (cons v (xa-air-l-close-blk (xa-air-mk-term "jump" (list (xa-air-bref blk nil)) nil nil) st)))
+  (cons v (xa-air-l-close-blk (xa-air-mkt1 "jump" (xa-air-bref blk nil) nil nil) st)))
 
 ;; Emit a scalar kind test on `v` branching to `bok` or `bfail` (the non-trapping `h.is` form of `h.check`).
 (def- xa-air-l-emit-kind-test-br (v k bok bfail st)
   (if (null (xa-air-l-kind-testable-p k))
     (xa-air-l-emit-guard-jump v bok st)
-    (let ((kr (xa-air-l-emit1 "mgk" "b1" "h.is" (list (list 'imm-kind k) (xa-air-vop v)) st)))
+    (let ((kr (xa-air-l-e2 "mgk" "b1" "h.is" (list 'imm-kind k) (xa-air-vop v) st)))
       (cons v (xa-air-l-close-blk (xa-air-l-emit-br-plain (car kr) bok bfail) (cdr kr))))))
 
 ;; Emit a nullable guard test: `nil` short-circuits to `bok`, any other value must satisfy `inner`.
 (def- xa-air-l-emit-opt-test-br (v inner bok bfail st)
-  (let* ((knil (xa-air-l-emit1 "ogn" "b1" "h.null?" (list (xa-air-vop v)) st))
+  (let* ((knil (xa-air-l-e1 "ogn" "b1" "h.null?" (xa-air-vop v) st))
          (bchk (xa-air-l-fresh-blk "ogc_" (cdr knil)))
          (st1 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car knil) bok (car bchk)) (cdr bchk))))
     (xa-air-l-emit-guard-test-br v inner bok bfail (xa-air-l-open-blk (car bchk) nil nil st1))))
@@ -2431,20 +2422,17 @@
          (bok (xa-air-l-fresh-blk "orok_" (cdr bb)))
          (btr (xa-air-l-fresh-blk "ortr_" (cdr bok)))
          (vr (xa-air-l-fresh-val "ori_" (cdr btr)))
-         (kf (xa-air-l-emit1 "mgk" "b1" "h.is" (list (list 'imm-kind "fix") (xa-air-vop v)) (cdr vr)))
+         (kf (xa-air-l-e2 "mgk" "b1" "h.is" (list 'imm-kind "fix") (xa-air-vop v) (cdr vr)))
          (st1 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car kf) (car bf) (car bn)) (cdr kf)))
-         (rf (xa-air-l-emit1 "rfx" "val" "h.refine" (list (xa-air-vop v) (list 'imm-fact "fix"))
-               (xa-air-l-open-blk (car bf) nil nil st1)))
-         (st2 (xa-air-l-close-blk (xa-air-mk-term "jump" (list (xa-air-bref (car bok) (list (xa-air-vop (car rf))))) nil nil) (cdr rf)))
-         (kb (xa-air-l-emit1 "mgk" "b1" "h.is" (list (list 'imm-kind "bigint") (xa-air-vop v))
-               (xa-air-l-open-blk (car bn) nil nil st2)))
+         (rf (xa-air-l-e2 "rfx" "val" "h.refine" (xa-air-vop v) (list 'imm-fact "fix") (xa-air-l-open-blk (car bf) nil nil st1)))
+         (st2 (xa-air-l-close-blk (xa-air-mkt1 "jump" (xa-air-bref (car bok) (list (xa-air-vop (car rf)))) nil nil) (cdr rf)))
+         (kb (xa-air-l-e2 "mgk" "b1" "h.is" (list 'imm-kind "bigint") (xa-air-vop v) (xa-air-l-open-blk (car bn) nil nil st2)))
          (st3 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car kb) (car bb) (car btr)) (cdr kb)))
-         (rb (xa-air-l-emit1 "rbg" "val" "h.refine" (list (xa-air-vop v) (list 'imm-fact (list "kind" "bigint")))
-               (xa-air-l-open-blk (car bb) nil (list "cold") st3)))
-         (st4 (xa-air-l-close-blk (xa-air-mk-term "jump" (list (xa-air-bref (car bok) (list (xa-air-vop (car rb))))) nil nil) (cdr rb))))
+         (rb (xa-air-l-e2 "rbg" "val" "h.refine" (xa-air-vop v) (list 'imm-fact (list "kind" "bigint")) (xa-air-l-open-blk (car bb) nil (list "cold") st3)))
+         (st4 (xa-air-l-close-blk (xa-air-mkt1 "jump" (xa-air-bref (car bok) (list (xa-air-vop (car rb)))) nil nil) (cdr rb))))
     (->> st4
       (xa-air-l-open-blk (car btr) nil (list "cold"))
-      (xa-air-l-close-blk (xa-air-mk-term "trap" (list (list 'imm-sym "type")) nil nil))
+      (xa-air-l-close-blk (xa-air-mkt1 "trap" (list 'imm-sym "type") nil nil))
       (xa-air-l-open-blk (car bok) (list (list (car vr) "val" nil)) nil)
       (cons (car vr)))))
 
@@ -2458,20 +2446,20 @@
            (r (xa-air-l-emit-or-members-br v ms (car bok) (car btr) (cdr btr))))
       (->> (cdr r)
         (xa-air-l-open-blk (car btr) nil (list "cold"))
-        (xa-air-l-close-blk (xa-air-mk-term "trap" (list (list 'imm-sym "type")) nil nil))
+        (xa-air-l-close-blk (xa-air-mkt1 "trap" (list 'imm-sym "type") nil nil))
         (xa-air-l-open-blk (car bok) nil nil)
         (cons v)))))
 
 ;; Emit one return-type guard on `v`, handling optional `(? T)` (`(opt inner-gk)`) by short-circuiting `nil`.
 (def- xa-air-l-emit-one-retguard (v gk st)
   (if (and (pairp gk) (eq (car gk) 'opt))
-    (let* ((knil (xa-air-l-emit1 "ogn" "b1" "h.null?" (list (xa-air-vop v)) st))
+    (let* ((knil (xa-air-l-e1 "ogn" "b1" "h.null?" (xa-air-vop v) st))
            (bchk (xa-air-l-fresh-blk "ogc_" (cdr knil)))
            (bok (xa-air-l-fresh-blk "ogok_" (cdr bchk)))
            (st1 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car knil) (car bok) (car bchk)) (cdr bok)))
            (st2 (xa-air-l-open-blk (car bchk) nil nil st1))
            (ir (xa-air-l-emit-one-retguard-nonopt v (xa-air-l-gk-opt-inner gk) st2)))
-      (->> (xa-air-l-close-blk (xa-air-mk-term "jump" (list (xa-air-bref (car bok) nil)) nil nil) (cdr ir))
+      (->> (xa-air-l-close-blk (xa-air-mkt1 "jump" (xa-air-bref (car bok) nil) nil nil) (cdr ir))
         (xa-air-l-open-blk (car bok) nil nil)
         (cons v)))
     (xa-air-l-emit-one-retguard-nonopt v gk st)))
@@ -2501,76 +2489,76 @@
          ;; 1. plain vec (subtag 104) && vec-len(v) == 5 && vec-ref(v, 0) == '__pvec
          (st1 (xa-air-l-emit-plain-vec-guard-br v (car bl) btr (cdr trr)))
          (st2 (xa-air-l-open-blk (car bl) nil nil st1))
-         (lnr (xa-air-l-emit1 "pvln" "val" "h.vec.len" (list (xa-air-vop v)) st2))
+         (lnr (xa-air-l-e1 "pvln" "val" "h.vec.len" (xa-air-vop v) st2))
          (c5 (xa-air-l-emit-int 5 (cdr lnr)))
-         (lck (xa-air-l-emit1 "pvlk" "b1" "h.fx.eq" (list (xa-air-vop (car lnr)) (xa-air-vop (car c5))) (cdr c5)))
+         (lck (xa-air-l-e2 "pvlk" "b1" "h.fx.eq" (xa-air-vop (car lnr)) (xa-air-vop (car c5)) (cdr c5)))
          (st3 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car lck) (car bt) btr) (cdr lck)))
          (st4 (xa-air-l-open-blk (car bt) nil nil st3))
          (c0 (xa-air-l-emit-int 0 st4))
-         (t0r (xa-air-l-emit1 "pvt0" "val" "h.vec.ref" (list (xa-air-vop v) (xa-air-vop (car c0))) (cdr c0)))
+         (t0r (xa-air-l-e2 "pvt0" "val" "h.vec.ref" (xa-air-vop v) (xa-air-vop (car c0)) (cdr c0)))
          (tgr (xa-air-l-quote-eval '__pvec (cdr t0r)))
-         (tck (xa-air-l-emit1 "pvtk" "b1" "h.eq" (list (xa-air-vop (car t0r)) (xa-air-vop (car tgr))) (cdr tgr)))
+         (tck (xa-air-l-e2 "pvtk" "b1" "h.eq" (xa-air-vop (car t0r)) (xa-air-vop (car tgr)) (cdr tgr)))
          (st5 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car tck) (car bc) btr) (cdr tck)))
          ;; 2. cnt = vec-ref(v, 1): fixnum >= 0 (automatically <= 2^60-1)
          (st6 (xa-air-l-open-blk (car bc) nil nil st5))
          (c1 (xa-air-l-emit-int 1 st6))
-         (cntr (xa-air-l-emit1 "pvcnt" "val" "h.vec.ref" (list (xa-air-vop v) (xa-air-vop (car c1))) (cdr c1)))
-         (cfix (xa-air-l-emit1 "pvcf" "b1" "h.is" (list (list 'imm-kind "fix") (xa-air-vop (car cntr))) (cdr cntr)))
+         (cntr (xa-air-l-e2 "pvcnt" "val" "h.vec.ref" (xa-air-vop v) (xa-air-vop (car c1)) (cdr c1)))
+         (cfix (xa-air-l-e2 "pvcf" "b1" "h.is" (list 'imm-kind "fix") (xa-air-vop (car cntr)) (cdr cntr)))
          (st7 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car cfix) (car bcg) btr) (cdr cfix)))
          (st8 (xa-air-l-open-blk (car bcg) nil nil st7))
          (z0 (xa-air-l-emit-int 0 st8))
-         (cge (xa-air-l-emit1 "pvcg" "b1" "h.fx.ge" (list (xa-air-vop (car cntr)) (xa-air-vop (car z0))) (cdr z0)))
+         (cge (xa-air-l-e2 "pvcg" "b1" "h.fx.ge" (xa-air-vop (car cntr)) (xa-air-vop (car z0)) (cdr z0)))
          (st9 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car cge) (car bs) btr) (cdr cge)))
          ;; 3. shift = vec-ref(v, 2): fixnum in {5,10,...,60}
          (st10 (xa-air-l-open-blk (car bs) nil nil st9))
          (c2 (xa-air-l-emit-int 2 st10))
-         (shfr (xa-air-l-emit1 "pvshf" "val" "h.vec.ref" (list (xa-air-vop v) (xa-air-vop (car c2))) (cdr c2)))
-         (sfix (xa-air-l-emit1 "pvsf" "b1" "h.is" (list (list 'imm-kind "fix") (xa-air-vop (car shfr))) (cdr shfr)))
+         (shfr (xa-air-l-e2 "pvshf" "val" "h.vec.ref" (xa-air-vop v) (xa-air-vop (car c2)) (cdr c2)))
+         (sfix (xa-air-l-e2 "pvsf" "b1" "h.is" (list 'imm-kind "fix") (xa-air-vop (car shfr)) (cdr shfr)))
          (st11 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car sfix) (car bsg) btr) (cdr sfix)))
          (st12 (xa-air-l-open-blk (car bsg) nil nil st11))
          (k5 (xa-air-l-emit-int 5 st12))
-         (sge5 (xa-air-l-emit1 "pvsg5" "b1" "h.fx.ge" (list (xa-air-vop (car shfr)) (xa-air-vop (car k5))) (cdr k5)))
+         (sge5 (xa-air-l-e2 "pvsg5" "b1" "h.fx.ge" (xa-air-vop (car shfr)) (xa-air-vop (car k5)) (cdr k5)))
          (st13 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car sge5) (car bsl) btr) (cdr sge5)))
          (st14 (xa-air-l-open-blk (car bsl) nil nil st13))
          (k60 (xa-air-l-emit-int 60 st14))
-         (sle60 (xa-air-l-emit1 "pvsl60" "b1" "h.fx.le" (list (xa-air-vop (car shfr)) (xa-air-vop (car k60))) (cdr k60)))
+         (sle60 (xa-air-l-e2 "pvsl60" "b1" "h.fx.le" (xa-air-vop (car shfr)) (xa-air-vop (car k60)) (cdr k60)))
          (st15 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car sle60) (car bsm) btr) (cdr sle60)))
          (st16 (xa-air-l-open-blk (car bsm) nil nil st15))
          (k60b (xa-air-l-emit-int 60 st16))
-         (seq60 (xa-air-l-emit1 "pvse60" "b1" "h.fx.eq" (list (xa-air-vop (car shfr)) (xa-air-vop (car k60b))) (cdr k60b)))
+         (seq60 (xa-air-l-e2 "pvse60" "b1" "h.fx.eq" (xa-air-vop (car shfr)) (xa-air-vop (car k60b)) (cdr k60b)))
          (bmask (xa-air-l-fresh-blk "pvmk_" (cdr seq60)))
          (st17 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car seq60) (car btl) (car bmask)) (cdr bmask)))
          (st18 (xa-air-l-open-blk (car bmask) nil nil st17))
          (km (xa-air-l-emit-int 37191016277640224 st18))
          (k1 (xa-air-l-emit-int 1 (cdr km)))
-         (shr1 (xa-air-l-emit1 "pvshr" "val" "h.fx.shr" (list (xa-air-vop (car km)) (xa-air-vop (car shfr))) (cdr k1)))
-         (and1 (xa-air-l-emit1 "pvand" "val" "h.fx.and" (list (xa-air-vop (car shr1)) (xa-air-vop (car k1))) (cdr shr1)))
-         (meq1 (xa-air-l-emit1 "pvmeq" "b1" "h.fx.eq" (list (xa-air-vop (car and1)) (xa-air-vop (car k1))) (cdr and1)))
+         (shr1 (xa-air-l-e2 "pvshr" "val" "h.fx.shr" (xa-air-vop (car km)) (xa-air-vop (car shfr)) (cdr k1)))
+         (and1 (xa-air-l-e2 "pvand" "val" "h.fx.and" (xa-air-vop (car shr1)) (xa-air-vop (car k1)) (cdr shr1)))
+         (meq1 (xa-air-l-e2 "pvmeq" "b1" "h.fx.eq" (xa-air-vop (car and1)) (xa-air-vop (car k1)) (cdr and1)))
          (st19 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car meq1) (car btl) btr) (cdr meq1)))
          ;; 4. tail = vec-ref(v, 4): vec of length 32
          (st20 (xa-air-l-open-blk (car btl) nil nil st19))
          (c4 (xa-air-l-emit-int 4 st20))
-         (tlr (xa-air-l-emit1 "pvtl" "val" "h.vec.ref" (list (xa-air-vop v) (xa-air-vop (car c4))) (cdr c4)))
-         (tlvec (xa-air-l-emit1 "pvtlv" "b1" "h.is" (list (list 'imm-kind "vec") (xa-air-vop (car tlr))) (cdr tlr)))
+         (tlr (xa-air-l-e2 "pvtl" "val" "h.vec.ref" (xa-air-vop v) (xa-air-vop (car c4)) (cdr c4)))
+         (tlvec (xa-air-l-e2 "pvtlv" "b1" "h.is" (list 'imm-kind "vec") (xa-air-vop (car tlr)) (cdr tlr)))
          (st21 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car tlvec) (car btll) btr) (cdr tlvec)))
          (st22 (xa-air-l-open-blk (car btll) nil nil st21))
-         (tlln (xa-air-l-emit1 "pvtll" "val" "h.vec.len" (list (xa-air-vop (car tlr))) st22))
+         (tlln (xa-air-l-e1 "pvtll" "val" "h.vec.len" (xa-air-vop (car tlr)) st22))
          (k32a (xa-air-l-emit-int 32 (cdr tlln)))
-         (tllck (xa-air-l-emit1 "pvtlk" "b1" "h.fx.eq" (list (xa-air-vop (car tlln)) (xa-air-vop (car k32a))) (cdr k32a)))
+         (tllck (xa-air-l-e2 "pvtlk" "b1" "h.fx.eq" (xa-air-vop (car tlln)) (xa-air-vop (car k32a)) (cdr k32a)))
          (st23 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car tllck) (car br) btr) (cdr tllck)))
          ;; 5. root = vec-ref(v, 3): nil or vec of length 32
          (st24 (xa-air-l-open-blk (car br) nil nil st23))
          (c3 (xa-air-l-emit-int 3 st24))
-         (rtr (xa-air-l-emit1 "pvrt" "val" "h.vec.ref" (list (xa-air-vop v) (xa-air-vop (car c3))) (cdr c3)))
-         (rtnil (xa-air-l-emit1 "pvrn" "b1" "h.null?" (list (xa-air-vop (car rtr))) (cdr rtr)))
+         (rtr (xa-air-l-e2 "pvrt" "val" "h.vec.ref" (xa-air-vop v) (xa-air-vop (car c3)) (cdr c3)))
+         (rtnil (xa-air-l-e1 "pvrn" "b1" "h.null?" (xa-air-vop (car rtr)) (cdr rtr)))
          (st25 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car rtnil) bok (car brv)) (cdr rtnil)))
          (st26 (xa-air-l-open-blk (car brv) nil nil st25))
-         (rtvec (xa-air-l-emit1 "pvrv" "b1" "h.is" (list (list 'imm-kind "vec") (xa-air-vop (car rtr))) st26))
+         (rtvec (xa-air-l-e2 "pvrv" "b1" "h.is" (list 'imm-kind "vec") (xa-air-vop (car rtr)) st26))
          (st27 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car rtvec) (car brvl) btr) (cdr rtvec)))
          (st28 (xa-air-l-open-blk (car brvl) nil nil st27))
-         (rtln (xa-air-l-emit1 "pvrl" "val" "h.vec.len" (list (xa-air-vop (car rtr))) st28))
+         (rtln (xa-air-l-e1 "pvrl" "val" "h.vec.len" (xa-air-vop (car rtr)) st28))
          (k32b (xa-air-l-emit-int 32 (cdr rtln)))
-         (rtlck (xa-air-l-emit1 "pvrlk" "b1" "h.fx.eq" (list (xa-air-vop (car rtln)) (xa-air-vop (car k32b))) (cdr k32b))))
+         (rtlck (xa-air-l-e2 "pvrlk" "b1" "h.fx.eq" (xa-air-vop (car rtln)) (xa-air-vop (car k32b)) (cdr k32b))))
     (->> (xa-air-l-close-blk (xa-air-l-emit-br-plain (car rtlck) bok btr) (cdr rtlck))
       (xa-air-l-finish-guard-blks bok btr bfail)
       (cons v))))
@@ -2665,7 +2653,7 @@
                    (xa-air-l-apply-retguards-loop (car pr) rguards (cdr pr) nil)))
             ;; A raw `f64` return unboxes its (guarded or proven f64) single result.
             (gr (if (and (fx= rcnt 1) (pairp (car gr0)) (equal (xa-air-l-rcc-cur-rty (cdr gr0)) "f64"))
-                  (let ((u (xa-air-l-emit1 "ur" "f64" "h.f64.unbox" (list (xa-air-vop (car (car gr0)))) (cdr gr0))))
+                  (let ((u (xa-air-l-e1 "ur" "f64" "h.f64.unbox" (xa-air-vop (car (car gr0))) (cdr gr0))))
                     (cons (list (car u)) (cdr u)))
                   gr0))
             (rvars (car gr))
@@ -2734,11 +2722,11 @@
                   (t (if (or (equal lcmp "l.lt") (equal lcmp "l.le")) (fx< bi-sign 0) (fx> bi-sign 0)))))
          (c-imm (xa-air-iop (if res-p 0 1))))
     (if x-fix
-      (xa-air-h2l-emit-dst dst "b1" "l.eq" (list (xa-air-iop 0) c-imm) nil st)
+      (xa-air-h2l-ed2 dst "b1" "l.eq" (xa-air-iop 0) c-imm nil st)
       (let* ((src (xa-air-h2l-st-src st))
-             (wx (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list x-op) st))
-             (tg (xa-air-h2l-emit-fresh "i64" "l.and" (list (xa-air-vop (car wx)) (xa-air-iop 7)) (cdr wx)))
-             (ok (xa-air-h2l-emit-fresh "b1" "l.eq" (list (xa-air-vop (car tg)) (xa-air-iop 0)) (cdr tg)))
+             (wx (xa-air-h2l-ef1 "i64" "l.val.bits" x-op st))
+             (tg (xa-air-h2l-ef2 "i64" "l.and" (xa-air-vop (car wx)) (xa-air-iop 7) (cdr wx)))
+             (ok (xa-air-h2l-ef2 "b1" "l.eq" (xa-air-vop (car tg)) (xa-air-iop 0) (cdr tg)))
              (brf (xa-air-h2l-fresh-blk (cdr ok)))
              (fblk (car brf))
              (brs (xa-air-h2l-fresh-blk (cdr brf)))
@@ -2747,13 +2735,13 @@
              (jblk (car brj))
              (st1 (xa-air-h2l-close-blk (xa-air-h2l-br-term (car ok) fblk nil sblk nil src) (cdr brj)))
              (st2 (xa-air-h2l-open-blk fblk nil nil st1))
-             (fcr (xa-air-h2l-emit-fresh "b1" "l.eq" (list (xa-air-iop 0) c-imm) st2))
-             (st3 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car fcr)) src) (cdr fcr)))
+             (fcr (xa-air-h2l-ef2 "b1" "l.eq" (xa-air-iop 0) c-imm st2))
+             (st3 (xa-air-h2l-close-blk (xa-air-h2l-jt1 jblk (car fcr) src) (cdr fcr)))
              (st4 (xa-air-h2l-open-blk sblk nil (list "cold") st3))
-             (srr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym rt-lbl) a-op b-op) st4))
-             (swr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list (xa-air-vop (car srr))) (cdr srr)))
-             (scr (xa-air-h2l-emit-fresh "b1" "l.ne" (list (xa-air-vop (car swr)) (xa-air-iop 7)) (cdr swr)))
-             (st5 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car scr)) src) (cdr scr))))
+             (srr (xa-air-h2l-ef3 "val" "call.rt" (list 'imm-sym rt-lbl) a-op b-op st4))
+             (swr (xa-air-h2l-ef1 "i64" "l.val.bits" (xa-air-vop (car srr)) (cdr srr)))
+             (scr (xa-air-h2l-ef2 "b1" "l.ne" (xa-air-vop (car swr)) (xa-air-iop 7) (cdr swr)))
+             (st5 (xa-air-h2l-close-blk (xa-air-h2l-jt1 jblk (car scr) src) (cdr scr))))
         (xa-air-h2l-open-blk jblk (list (list dst "b1" nil)) nil st5)))))
 
 ;; Lower generic numeric comparisons into an inline fixnum comparison fast path with cold runtime
@@ -2786,7 +2774,7 @@
               (ok-v (car cr))
               (st1 (cdr cr)))
          (if (null ok-v)
-           (xa-air-h2l-emit-dst dst "b1" lcmp (list wa-op wb-op) nil st1)
+           (xa-air-h2l-ed2 dst "b1" lcmp wa-op wb-op nil st1)
            (let* ((brf (xa-air-h2l-fresh-blk st1))
                   (fblk (car brf))
                   (brs (xa-air-h2l-fresh-blk (cdr brf)))
@@ -2795,13 +2783,13 @@
                   (jblk (car brj))
                   (st2 (xa-air-h2l-close-blk (xa-air-h2l-br-term ok-v fblk nil sblk nil src) (cdr brj)))
                   (st3 (xa-air-h2l-open-blk fblk nil nil st2))
-                  (fcr (xa-air-h2l-emit-fresh "b1" lcmp (list wa-op wb-op) st3))
-                  (st4 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car fcr)) src) (cdr fcr)))
+                  (fcr (xa-air-h2l-ef2 "b1" lcmp wa-op wb-op st3))
+                  (st4 (xa-air-h2l-close-blk (xa-air-h2l-jt1 jblk (car fcr) src) (cdr fcr)))
                   (st5 (xa-air-h2l-open-blk sblk nil (list "cold") st4))
-                  (srr (xa-air-h2l-emit-fresh "val" "call.rt" (list (list 'imm-sym rt-lbl) a-op b-op) st5))
-                  (swr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list (xa-air-vop (car srr))) (cdr srr)))
-                  (scr (xa-air-h2l-emit-fresh "b1" "l.ne" (list (xa-air-vop (car swr)) (xa-air-iop 7)) (cdr swr)))
-                  (st6 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car scr)) src) (cdr scr))))
+                  (srr (xa-air-h2l-ef3 "val" "call.rt" (list 'imm-sym rt-lbl) a-op b-op st5))
+                  (swr (xa-air-h2l-ef1 "i64" "l.val.bits" (xa-air-vop (car srr)) (cdr srr)))
+                  (scr (xa-air-h2l-ef2 "b1" "l.ne" (xa-air-vop (car swr)) (xa-air-iop 7) (cdr swr)))
+                  (st6 (xa-air-h2l-close-blk (xa-air-h2l-jt1 jblk (car scr) src) (cdr scr))))
              (xa-air-h2l-open-blk jblk (list (list dst "b1" nil)) nil st6))))))))
 
 ;; Map compiler-emitted constant error messages to zero-arg AIR trap kinds with exact xa-try and stderr parity.
@@ -2837,8 +2825,7 @@
   (let* ((src (xa-air-h2l-st-src st))
          (ar (xa-air-h2l-unbox-f64-chk a-op t nil src st))
          (br (xa-air-h2l-unbox-f64-chk b-op t nil src (cdr ar))))
-    (xa-air-h2l-emit-dst dst "b1" "l.fcmp"
-      (list (list 'imm-sym cpred) (xa-air-vop (car ar)) (xa-air-vop (car br))) nil (cdr br))))
+    (xa-air-h2l-ed3 dst "b1" "l.fcmp" (list 'imm-sym cpred) (xa-air-vop (car ar)) (xa-air-vop (car br)) nil (cdr br))))
 
 ;; Shortlist box producers before edge kind propagation. An immediate runtime callee cannot change under SSA substitution.
 (def xa-air-h2l-f64-site-p (op args)
@@ -2912,30 +2899,27 @@
          (raw (xa-air-l-emit1 "ffv" "i64" "l.loadx"
                 (list (xa-air-top "i64") (xa-air-vop (nth 0 bo)) (xa-air-vop (nth 1 bo))
                       (xa-air-iop 1) (xa-air-iop 0)) (nth 2 bo)))
-         (sh (xa-air-l-emit1 "ffh" "i64" "l.shl" (list (xa-air-vop (car raw)) (xa-air-iop 3)) (cdr raw)))
-         (chk (xa-air-l-emit1 "ffk" "i64" "l.sar" (list (xa-air-vop (car sh)) (xa-air-iop 3)) (cdr sh)))
-         (fits (xa-air-l-emit1 "ffq" "b1" "l.eq" (list (xa-air-vop (car chk)) (xa-air-vop (car raw))) (cdr chk)))
+         (sh (xa-air-l-e2 "ffh" "i64" "l.shl" (xa-air-vop (car raw)) (xa-air-iop 3) (cdr raw)))
+         (chk (xa-air-l-e2 "ffk" "i64" "l.sar" (xa-air-vop (car sh)) (xa-air-iop 3) (cdr sh)))
+         (fits (xa-air-l-e2 "ffq" "b1" "l.eq" (xa-air-vop (car chk)) (xa-air-vop (car raw)) (cdr chk)))
          (bok (xa-air-l-fresh-blk "ffok_" (cdr fits)))
          (bov (xa-air-l-fresh-blk (if fx-p "ffov_" "ffbg_") (cdr bok)))
          (st1 (xa-air-l-close-blk
-                (xa-air-mk-term "br"
-                  (list (xa-air-vop (car fits)) (xa-air-bref (car bok) nil) (xa-air-bref (car bov) nil))
-                  nil nil)
+                (xa-air-mkt3 "br" (xa-air-vop (car fits)) (xa-air-bref (car bok) nil) (xa-air-bref (car bov) nil) nil nil)
                 (cdr bov)))
          (fwr (xa-air-l-emit1-attrs "ffx" "val" "l.fix.word"
                 (list (xa-air-vop (car sh))) (list (list "tag0" t))
                 (xa-air-l-open-blk (car bok) nil nil st1)))
          (st2 (xa-air-l-close-blk
-                (xa-air-mk-term "jump" (list (xa-air-bref b-join (list (xa-air-vop (car fwr))))) nil nil) (cdr fwr)))
+                (xa-air-mkt1 "jump" (xa-air-bref b-join (list (xa-air-vop (car fwr)))) nil nil) (cdr fwr)))
          (st3 (xa-air-l-open-blk (car bov) nil (list "cold") st2))
          (stf (if fx-p
                 (let ((tr (xa-air-l-emit1-attrs "ffo" "val" "call.rt"
                             (list (list 'imm-sym "rt_ffi_err_int_ovf")) (list (list "cap" "ffi")) st3)))
-                  (xa-air-l-close-blk (xa-air-mk-term "trap" (list (list 'imm-sym "type")) nil nil) (cdr tr)))
-                (let ((br (xa-air-l-emit1 "ffb" "val" "call.rt"
-                            (list (list 'imm-sym "rt_i64_to_val") (xa-air-vop (car raw))) st3)))
+                  (xa-air-l-close-blk (xa-air-mkt1 "trap" (list 'imm-sym "type") nil nil) (cdr tr)))
+                (let ((br (xa-air-l-e2 "ffb" "val" "call.rt" (list 'imm-sym "rt_i64_to_val") (xa-air-vop (car raw)) st3)))
                   (xa-air-l-close-blk
-                    (xa-air-mk-term "jump" (list (xa-air-bref b-join (list (xa-air-vop (car br))))) nil nil)
+                    (xa-air-mkt1 "jump" (xa-air-bref b-join (list (xa-air-vop (car br)))) nil nil)
                     (cdr br))))))
     (xa-air-l-emit-ffi-cold-join rt-name vnames b-cold b-join stf)))
 

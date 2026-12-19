@@ -1828,7 +1828,7 @@
          (u-irs (nth 0 u-pl))
          (cmod0c1 (xa-be-a64-cmod-reset-code (nth 1 u-pl)))
          (t-res (if (null (cdr f-sp))
-                  (xa-air-ok (list nil cmod0c1))
+                  (xa-air-ok2 nil cmod0c1)
                   (xa-air-xao-a64-compile-par (cdr f-sp) mod-data fn-lbl-map data-map cmod0c1 verify-ir)))
          (t-pl (if (xa-air-err-p t-res) (error (cdr t-res)) (cdr t-res)))
          (t-irs (nth 0 t-pl))

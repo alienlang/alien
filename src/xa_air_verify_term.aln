@@ -912,13 +912,11 @@
          (hdr-blk
            (xa-air-mk-blk -1 h-nm (if has-cnt (list (list bo "i64") (list c "i64")) (list (list bo "i64")))
              (xa-air-list-to-vec (xa-ac-run "b ok l.le $bo $lb" pfx vty it env))
-             (xa-air-mk-term "br"
-               (list (xa-air-vop (cat pfx "ok")) (xa-air-bref l-nm nil) (xa-air-bref next-fail bargs)) nil nil)
+             (xa-air-mkt3 "br" (xa-air-vop (cat pfx "ok")) (xa-air-bref l-nm nil) (xa-air-bref next-fail bargs) nil nil)
              (if loop-p (list "loop-header") nil)))
          (ld-blk
            (xa-air-mk-blk -1 l-nm nil (xa-air-list-to-vec (xa-ac-run ld-s pfx vty it env))
-             (xa-air-mk-term "br"
-               (list (xa-air-vop (cat pfx "okv")) (xa-air-bref b-nm nil) (xa-air-bref next-ok bargs)) nil nil)
+             (xa-air-mkt3 "br" (xa-air-vop (cat pfx "okv")) (xa-air-bref b-nm nil) (xa-air-bref next-ok bargs) nil nil)
              nil))
          (bd-blk
            (xa-air-mk-blk -1 b-nm nil (xa-air-list-to-vec bd-is)
@@ -1078,17 +1076,13 @@
            (xa-air-mk-blk -1 dnm (if has-cnt (list (list div "i64") (list dcnt "i32")) (list (list div "i64")))
              (xa-air-list-to-vec
                (xa-ac-run (cat d0 dc (car bx) (car by) ";b ok l.ne " (cdr by) " #0") pfx nil nil env))
-             (xa-air-mk-term "br" (list (xa-air-vop (cat pfx "ok")) (xa-air-bref snm nil) (xa-air-bref hnm h-args))
-               nil nil)
+             (xa-air-mkt3 "br" (xa-air-vop (cat pfx "ok")) (xa-air-bref snm nil) (xa-air-bref hnm h-args) nil nil)
              nil))
          (sel-blk
            (xa-air-mk-blk -1 snm nil
              (vec
-               (xa-air-mk-inst (list (list (cat pfx "a2") "b1")) "l.cpu.has" (list '(imm-sym "avx2-fma")) nil nil nil))
-             (xa-air-mk-term "br"
-               (list (xa-air-vop (cat pfx "a2")) (xa-air-bref (cat p8 "p") nil)
-                 (if x64-p (xa-air-bref hnm h-args) (xa-air-bref (cat p4 "p") nil)))
-               nil nil)
+               (xa-air-mki1 (list (list (cat pfx "a2") "b1")) "l.cpu.has" '(imm-sym "avx2-fma") nil nil nil))
+             (xa-air-mkt3 "br" (xa-air-vop (cat pfx "a2")) (xa-air-bref (cat p8 "p") nil) (if x64-p (xa-air-bref hnm h-args) (xa-air-bref (cat p4 "p") nil)) nil nil)
              (list "lv-avx2")))
          (arm8 (xa-air-opt-ac-emit-arm 8 p8 hnm base lim-op bnds pos-first has-cnt inter neg-only div cs))
          (arm4
@@ -1289,7 +1283,7 @@
               nil
               (let* ((fv (xa-air-opt-fresh-var "_afr_k" fid vt))
                      (vn (car fv))
-                     (ins (xa-air-mk-inst (list (list vn "i64")) "l.add" (list (xa-air-iop k) '(imm-i 0)) nil nil nil)))
+                     (ins (xa-air-mki2 (list (list vn "i64")) "l.add" (xa-air-iop k) '(imm-i 0) nil nil nil)))
                 (list (xa-air-vop vn) (put hm hk vn) (put pmap pre (cons ins cur)) (cdr fv))))))))))
 ;; Compose consecutive modular affine LCG steps `((x*a + c) & mask)` in `iv` into tree-height-reduced steps.
 (def- xa-air-opt-afr-scan-iv ((iv vec) (i i64) (n i64) (bid i64) (cx vec) chm rw hm pmap fid)
@@ -1392,9 +1386,7 @@
            (nins
              (if (null e)
                ins
-               (xa-air-mk-inst (xa-air-inst-dsts ins) (if (eq (nth 0 e) 'mul) "l.mul" "l.add")
-                 (list (xa-air-vop (nth 1 e)) (nth 2 e)) (xa-air-inst-facts ins) (xa-air-inst-src ins)
-                 (xa-air-inst-attrs ins)))))
+               (xa-air-mki2 (xa-air-inst-dsts ins) (if (eq (nth 0 e) 'mul) "l.mul" "l.add") (xa-air-vop (nth 1 e)) (nth 2 e) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))))
       (xa-air-opt-afr-rw-iv iv (fx+ i 1) n rw extra (cons nins acc)))))
 ;; Apply affine-chain instruction rewrites across all blocks.
 (def- xa-air-opt-afr-rw-blks ((blocks vec) (b i64) (nb i64) rw pmap acc)
@@ -1451,18 +1443,16 @@
         ((eq (nth 0 m) 'direct)
           (xa-air-opt-sst-iv iv (fx+ i 1) n dm vt fid t
             (cons
-              (xa-air-mk-inst (xa-air-inst-dsts ins) "l.trunc" (list (nth 0 as) (nth 1 m)) (xa-air-inst-facts ins)
-                (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+              (xa-air-mki2 (xa-air-inst-dsts ins) "l.trunc" (nth 0 as) (nth 1 m) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
               acc)))
         (t
           (let* ((fv (xa-air-opt-fresh-var "_sst_" fid vt))
                  (vn (car fv)))
             (xa-air-opt-sst-iv iv (fx+ i 1) n dm vt (cdr fv) t
               (cons
-                (xa-air-mk-inst (xa-air-inst-dsts ins) "l.trunc" (list (nth 0 as) (xa-air-vop vn))
-                  (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+                (xa-air-mki2 (xa-air-inst-dsts ins) "l.trunc" (nth 0 as) (xa-air-vop vn) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
                 (cons
-                  (xa-air-mk-inst (list (list vn "i64")) (nth 1 m) (list (nth 2 m) (xa-air-iop (nth 3 m))) nil nil nil)
+                  (xa-air-mki2 (list (list vn "i64")) (nth 1 m) (nth 2 m) (xa-air-iop (nth 3 m)) nil nil nil)
                   acc)))))))))
 ;; Apply shift-trunc folding across all blocks of a function.
 (def- xa-air-opt-sst-blks ((blocks vec) (b i64) (nb i64) dm vt fid chg acc)
@@ -1643,8 +1633,7 @@
                (na (xa-list-len as))
                (src (xa-air-inst-src ins))
                (itr
-                 (xa-air-mk-inst (list (list tn "i32")) "l.trunc" (list '(imm-type "i32") (xa-air-vop v64)) nil src
-                   nil))
+                 (xa-air-mki2 (list (list tn "i32")) "l.trunc" '(imm-type "i32") (xa-air-vop v64) nil src nil))
                (nas
                  (cond
                    ((fx= na 4) (list (nth 0 as) (nth 1 as) (nth 2 as) (xa-air-vop tn)))
@@ -2879,7 +2868,7 @@
 ;; Construct a single-call bridge block invoking `tgt` and returning its result.
 (def- xa-air-gels-call-blk (bnm rnm rty tgt args1)
   (xa-air-mk-blkl bnm nil (list (xa-air-mk-i1 rnm rty "call" (cons (list 'imm-sym tgt) args1)))
-    (xa-air-mk-term "ret" (list (xa-air-vop rnm)) nil nil) nil))
+    (xa-air-mkt1 "ret" (xa-air-vop rnm) nil nil) nil))
 ;; Convert a parameter descriptor list into a matching list of `var` operands.
 (def xa-air-gels-param-ops (ps acc)
   (if (null ps) (reverse acc) (xa-air-gels-param-ops (cdr ps) (cons (xa-air-vop (xa-air-v-param-name (car ps))) acc))))
