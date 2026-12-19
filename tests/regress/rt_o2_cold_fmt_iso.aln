@@ -1,0 +1,63 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Cold-only `-O2` formatter isolation: non-tail mutually exclusive `if`/`cond`/`case` arms with large base-case
+;; constants, conditional-binding `str`, small masked `str`, and dotted vector literals must stay on `_diet`.
+
+;; Vector literal carrying improper dotted pairs must compile cleanly at `-O2`.
+(def- cold-tbl () #(1 2 (3 . 4)))
+
+;; Mutually exclusive non-tail `if` arms: recursive arm has no large int, base-case arm has `123456789`.
+(def- walk-if ((n i64)) -> i64
+  (let ((s (str n)))
+    (fx+ (len s) (if (fx> n 0) (walk-if (fx- n 1)) 123456789))))
+
+;; Mutually exclusive non-tail `cond` arms: recursive arm has no large int, default arm has `987654321`.
+(def- walk-cond ((n i64)) -> i64
+  (let ((s (str n)))
+    (fx+ (len s) (cond ((fx> n 0) (walk-cond (fx- n 1))) (t 987654321)))))
+
+;; Mutually exclusive non-tail `case` arms: recursive arm has no large int, `0` arm has `555555555`.
+(def- walk-case ((n i64)) -> i64
+  (let ((s (str n)))
+    (fx+ (len s) (case n ((0) 555555555) (else (walk-case (fx- n 1)))))))
+
+;; Conditional binding format: `str` runs only on the base case, never on recursive iterations.
+(def- cond-bind-cold ((n i64) (x i64)) -> any
+  (let ((s (if (fx= n 0) (str x) nil)))
+    (if (fx= n 0) s (cond-bind-cold (fx- n 1) (fx+ x 100000000)))))
+
+;; Small masked format in loop paired with an unrelated large base-case constant.
+(def- small-mask-cold ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    123456789
+    (let ((s (str (fxand n 7))))
+      (small-mask-cold (fx- n 1) (fx+ acc (len s))))))
+
+;; `catch-return` / `return-val` if-arm probe: recursive early return must not bleed into cold base-case `123456789`.
+(def- walk-catch-if ((n i64)) -> i64
+  (let ((s (str n)))
+    (catch-return
+      (if (fx> n 0)
+        (return-val (fx+ (len s) (walk-catch-if (fx- n 1))))
+        123456789))))
+
+;; Sequential early-return probe inside `catch-return`: `return-val` never falls through to sibling `123456789`.
+(def- walk-catch-seq ((n i64)) -> i64
+  (let ((s (str n)))
+    (catch-return
+      (progn
+        (if (fx> n 0)
+          (return-val (fx+ (len s) (walk-catch-seq (fx- n 1))))
+          nil)
+        123456789))))
+
+;; Run cold-only `-O2` formatter isolation checks (no function in this module qualifies for the LUT formatter).
+(def main ()
+  (list
+    (cold-tbl)
+    (walk-if 5)
+    (walk-cond 4)
+    (walk-case 3)
+    (cond-bind-cold 5 1)
+    (small-mask-cold 32 0)
+    (walk-catch-if 3)
+    (walk-catch-seq 3)))

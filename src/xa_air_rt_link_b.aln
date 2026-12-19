@@ -263,13 +263,13 @@
          (arena-p (or par-p (xa-air-rt-refs-use-arena-p u-both) (xa-air-rt-refs-use-arena-p extra-roots)))
          (cli-args-p (or (xa-air-rt-in-list-p "rt_b_cli_args" u-both) (xa-air-rt-in-list-p "rt_clo_cli_args" u-both)))
          (all-zero-eff (and all-zero-p (not (xa-air-rt-in-list-p "rt_w2s_jit_cli_exec" extra-roots))))
-         (a0 (cons '("rt_w1n_fmt_u64_long" . "rt_w1n_fmt_u64_long_diet")
-               (if (or (xa-air-rt-in-list-p "rt_ffi_alloc_buf" u-both)
-                       (xa-air-rt-in-list-p "rt_clo_ffi_alloc_buf" u-both)
-                       (xa-air-rt-in-list-p "rt_ffi_alloc_buf" extra-roots))
-                 (xa-air-rt-standalone-jit-alts)
-                 (cons '("rt_ffi_slab_shutdown" . "rt_lib_stop_threads_nopar")
-                   (cons '("rt_ffi_slab_free" . "rt_ffi_slab_free_none") (xa-air-rt-standalone-jit-alts))))))
+         (a0 (let ((a0b (if (or (xa-air-rt-in-list-p "rt_ffi_alloc_buf" u-both)
+                                (xa-air-rt-in-list-p "rt_clo_ffi_alloc_buf" u-both)
+                                (xa-air-rt-in-list-p "rt_ffi_alloc_buf" extra-roots))
+                          (xa-air-rt-standalone-jit-alts)
+                          (cons '("rt_ffi_slab_shutdown" . "rt_lib_stop_threads_nopar")
+                            (cons '("rt_ffi_slab_free" . "rt_ffi_slab_free_none") (xa-air-rt-standalone-jit-alts))))))
+               (if (xa-air-rt-hot-fmt-u64-p cmod) a0b (cons '("rt_w1n_fmt_u64_long" . "rt_w1n_fmt_u64_long_diet") a0b))))
          (a1 (if par-p
                a0
                (xa-append-fast
@@ -388,17 +388,17 @@
          (try-p (or par-p (xa-air-rt-refs-use-try-p u-refs) (xa-air-rt-refs-use-try-p extra-roots)))
          (clo-p (or par-p try-p (xa-air-rt-refs-use-clo-p u-refs) (xa-air-rt-refs-use-clo-p extra-roots)))
          (arena-p (or par-p (xa-air-rt-refs-use-arena-p u-refs) (xa-air-rt-refs-use-arena-p extra-roots)))
-         (a0 (cons '("rt_w1n_fmt_u64_long" . "rt_w1n_fmt_u64_long_diet")
-               (xa-append-fast (xa-air-rt-standalone-jit-alts)
-                 (xa-append-fast (xa-air-rt-nonjit-sb-alts)
-                   '(("rt_ffi_sb_cap_val" . "rt_err_type")
-                     ("rt_ffi_sb_cap_i64" . "rt_err_type")
-                     ("rt_w1s_helper_spawn" . "rt_lib_stop_threads_nopar")
-                     ("rt_w1s_helper_reap" . "rt_aot_jit_unwind")
-                     ("rt_w1s_prefault_nursery" . "rt_freeze_noop")
-                     ("rt_w1s_prefault_init" . "rt_aot_jit_unwind")
-                     ("rt_w1s_nursery_grow_pf" . "rt_aot_jit_unwind")
-                     ("rt_w1s_exit_detach" . "rt_freeze_noop"))))))
+         (a0 (let ((a0b (xa-append-fast (xa-air-rt-standalone-jit-alts)
+                          (xa-append-fast (xa-air-rt-nonjit-sb-alts)
+                            '(("rt_ffi_sb_cap_val" . "rt_err_type")
+                              ("rt_ffi_sb_cap_i64" . "rt_err_type")
+                              ("rt_w1s_helper_spawn" . "rt_lib_stop_threads_nopar")
+                              ("rt_w1s_helper_reap" . "rt_aot_jit_unwind")
+                              ("rt_w1s_prefault_nursery" . "rt_freeze_noop")
+                              ("rt_w1s_prefault_init" . "rt_aot_jit_unwind")
+                              ("rt_w1s_nursery_grow_pf" . "rt_aot_jit_unwind")
+                              ("rt_w1s_exit_detach" . "rt_freeze_noop"))))))
+               (if (xa-air-rt-hot-fmt-u64-p cmod) a0b (cons '("rt_w1n_fmt_u64_long" . "rt_w1n_fmt_u64_long_diet") a0b))))
          (a1a (if par-p a0
                 (xa-append-fast
                   '(("rt_w2p_poa_drop" . "rt_lib_stop_threads_nopar")
@@ -1285,3 +1285,215 @@
                (cons '("rt_w1n_fmt_big_dc" . "rt_w1n_fmt_big_quad") a1) a1)))
     (if (and no-ext-big-p (xa-air-rt-no-kara-p cmod r1 r2 kara-ban ft))
       (cons '("rt_w1n_mul_kara_top" . "rt_w1n_mul_big64") a2) a2)))
+
+;; Reverse-prepend the proper prefix of `xs` onto `acc`, stopping safely on any non-pair (improper/dotted) tail.
+(def- xa-rev-prepend-safe (xs acc)
+  (if (pairp xs) (xa-rev-prepend-safe (cdr xs) (cons (car xs) acc)) acc))
+
+;; True when 16-bit path-set `ps` contains any single execution path confirming both a repeating non-small format
+;; and a large/computed 64-bit integer source: masks 7 (`bit0|bit1|bit2`), 12..15 (`bit2|bit3`), or bit 16 (hot lambda).
+(def- xa-air-rt-path-hot-p (ps)
+  (not (fx= (fxand ps 127104) 0)))
+
+;; Set every feature bit in 4-bit mask `m` (`1`=uncond str, `2`=self-call, `4`=large/computed i64, `8`=loop str) across `ps`.
+(def- xa-air-rt-pset-add-mask (ps m)
+  (let* ((p0 (if (fx= (fxand m 1) 0) ps (fxor (fxand ps 43690) (fxshl (fxand ps 21845) 1))))
+         (p1 (if (fx= (fxand m 2) 0) p0 (fxor (fxand p0 52428) (fxshl (fxand p0 13107) 2))))
+         (p2 (if (fx= (fxand m 4) 0) p1 (fxor (fxand p1 61680) (fxshl (fxand p1 3855) 4)))))
+    (if (fx= (fxand m 8) 0) p2 (fxor (fxand p2 65280) (fxshl (fxand p2 255) 8)))))
+
+;; Extract `(has-default-p . rev-arm-body-lists)` from `case` clauses `cls` without scanning quoted datum lists.
+(def- xa-air-rt-case-arms (cls has-def acc)
+  (if (not (pairp cls))
+    (cons has-def acc)
+    (let ((cl (car cls)))
+      (if (pairp cl)
+        (let* ((k (car cl))
+               (def-p (or has-def (and (symbolp k) (or (eq k 'else) (eq k t) (eq k 'otherwise)))))
+               (bdy (cdr cl)))
+          (xa-air-rt-case-arms (cdr cls) def-p (cons (if (pairp bdy) bdy (list nil)) acc)))
+        (xa-air-rt-case-arms (cdr cls) has-def acc)))))
+
+;; Tail-recursively push non-last elements of `xs` (at `br = 0`), a `br = -1` restore sentinel, then the last element.
+(def- xa-air-rt-push-seq-nt (xs pre rest)
+  (if (and (pairp xs) (pairp (cdr xs)))
+    (xa-air-rt-push-seq-nt (cdr xs) (cons (car xs) pre) rest)
+    (let ((ts (if (pairp xs) (cons (cons '__xa_s (cons 1 -1)) (cons (car xs) rest)) rest)))
+      (cons (cons '__xa_s (cons 1 0)) (xa-rev-prepend-safe pre ts)))))
+
+;; Push expression sequence `xs` onto `stk`: if `br < 0` (tail), non-last forms run at `br = 0` and only the last at `-1`.
+(def- xa-air-rt-push-seq (xs br rest)
+  (cond
+    ((not (pairp xs)) rest)
+    ((fx>= br 0) (xa-rev-prepend-safe (xa-rev-prepend-safe xs nil) rest))
+    ((not (pairp (cdr xs))) (cons (car xs) rest))
+    (t (xa-air-rt-push-seq-nt xs nil rest))))
+
+;; True when `xs` contains an integer literal in `[0, 10^8)` (e.g. a small mask in `fxand`/`u64-and`).
+(def- xa-air-rt-has-small-u-lit-p (xs)
+  (cond
+    ((not (pairp xs)) nil)
+    ((and (numberp (car xs)) (not (f64p (car xs))) (>= (car xs) 0) (< (car xs) 100000000)) t)
+    (t (xa-air-rt-has-small-u-lit-p (cdr xs)))))
+
+;; True when `arg` to `str`/`number-to-string` is provably small (`|arg| < 10^8`) or non-integer (e.g. `(fxand n 7)`).
+(def- xa-air-rt-small-fmt-arg-p (arg)
+  (cond
+    ((not (pairp arg))
+     (cond
+       ((numberp arg) (or (f64p arg) (and (> arg -100000000) (< arg 100000000))))
+       ((or (stringp arg) (null arg) (eq arg t)) t)
+       (t nil)))
+    ((symbolp (car arg))
+     (let* ((s0 (symbol-to-string (car arg)))
+            (s (if (and (fx>= (len s0) 7) (equal (sub s0 0 7) "__xa_b_")) (sub s0 7 (len s0)) s0))
+            (tl (cdr arg)))
+       (cond
+         ((or (equal s "fxand") (equal s "u64-and")) (xa-air-rt-has-small-u-lit-p tl))
+         ((or (equal s "fxmod") (equal s "mod") (equal s "u64-mod"))
+          (and (pairp tl) (pairp (cdr tl))
+               (let ((d (car (cdr tl))))
+                 (and (numberp d) (not (f64p d)) (> d -100000000) (< d 100000000)))))
+         ((xa-set-has s " quote __xa_vec_lit cat sub substring char-code char-code-at u8-vec-ref bytes-byte ") t)
+         (t nil))))
+    (t nil)))
+
+;; Single-pass O(N) tail-recursive worklist tracking exact 16-bit reachable path-set `ps` (bit `m` = path with feature
+;; mask `m` in `0..15`: bit 0 = unconditional non-small `str`/`number-to-string` at `ld == 0, br <= 0` outside `lambda`,
+;; bit 1 = self-call to `nm`, bit 2 = large/computed 64-bit integer source, bit 3 = non-small format inside `__xa_while`).
+;; `br = -1` marks tail position, `0` non-tail unconditional, `>= 1` inside a non-tail branch. Mutually exclusive
+;; `if`/`cond`/`case` arms evaluate independently from `ps_base` and join by path-set union (`fxor`); `return-val`
+;; accumulates into the enclosing `catch-return` frame in `cs` and emits `0` fall-through so early returns never bleed
+;; into sibling expressions, while `catch-return` joins normal and escaped exits. Skips `quote`/`__xa_vec_lit`, stops
+;; safely on improper lists, and isolates inner `lambda`s.
+(def- xa-air-rt-expr-fmt-bits (stk nm ld br ps cs)
+  (cond
+    ((xa-air-rt-path-hot-p ps) 65536)
+    ((null stk) ps)
+    ((pairp (car stk))
+     (let* ((e (car stk)) (h (car e)) (tl (cdr e)) (rest (cdr stk)) (tbr (if (fx< br 0) 0 br)))
+       (cond
+         ((and (eq h '__xa_s) (pairp tl))
+          (let ((tg (car tl)) (pl (cdr tl)))
+            (cond
+              ((fx= tg 0) (xa-air-rt-expr-fmt-bits rest nm (fx- ld 1) (cdr pl) (fxor (car pl) ps) cs))
+              ((fx= tg 1) (xa-air-rt-expr-fmt-bits rest nm ld pl ps cs))
+              ((fx= tg 2) (xa-air-rt-expr-fmt-bits rest (nth 0 pl) (nth 1 pl) (nth 2 pl) (if (xa-air-rt-path-hot-p ps) 65536 (nth 3 pl)) (nth 4 pl)))
+              ((fx= tg 3)
+               (let ((obr (nth 2 pl)))
+                 (xa-air-rt-expr-fmt-bits
+                   (cons (cons '__xa_s (cons 4 (list (nth 0 pl) ps (if (nth 1 pl) 0 ps) obr (if (fx< obr 0) -1 (fx+ obr 1))))) rest)
+                   nm ld obr 0 cs)))
+              ((fx= tg 4)
+               (let* ((more (nth 0 pl)) (pb (nth 1 pl)) (obr (nth 3 pl)) (abr (nth 4 pl)) (nj (fxor (nth 2 pl) ps)))
+                 (if (null more)
+                   (xa-air-rt-expr-fmt-bits rest nm ld obr nj cs)
+                   (xa-air-rt-expr-fmt-bits
+                     (xa-air-rt-push-seq (car more) abr (cons (cons '__xa_s (cons 4 (list (cdr more) pb nj obr abr))) rest))
+                     nm ld abr pb cs))))
+              ((fx= tg 5)
+               (let ((cls (nth 0 pl)) (pj (nth 1 pl)) (obr (nth 2 pl)) (ctbr (nth 3 pl)))
+                 (if (not (pairp cls))
+                   (xa-air-rt-expr-fmt-bits rest nm ld obr (fxor pj ps) cs)
+                   (let ((cl (car cls)) (more (cdr cls)))
+                     (if (not (pairp cl))
+                       (xa-air-rt-expr-fmt-bits (cons (cons '__xa_s (cons 5 (list more pj obr ctbr))) rest) nm ld obr ps cs)
+                       (let* ((tst (car cl)) (dp (or (eq tst t) (eq tst 'else))))
+                         (xa-air-rt-expr-fmt-bits (cons tst (cons (cons '__xa_s (cons 6 (list (cdr cl) more pj obr dp))) rest)) nm ld ctbr ps cs)))))))
+              ((fx= tg 6)
+               (let ((abr (if (fx< (nth 3 pl) 0) -1 (fx+ (nth 3 pl) 1))))
+                 (xa-air-rt-expr-fmt-bits
+                   (xa-air-rt-push-seq (nth 0 pl) abr (cons (cons '__xa_s (cons 7 (list (nth 1 pl) ps (nth 2 pl) (nth 3 pl) (nth 4 pl)))) rest))
+                   nm ld abr ps cs)))
+              ((fx= tg 7)
+               (let* ((obr (nth 3 pl)) (nj (fxor (nth 2 pl) ps)))
+                 (if (nth 4 pl)
+                   (xa-air-rt-expr-fmt-bits rest nm ld obr nj cs)
+                   (xa-air-rt-expr-fmt-bits (cons (cons '__xa_s (cons 5 (list (nth 0 pl) nj obr (if (fx< obr 0) 1 (fx+ obr 1))))) rest) nm ld obr (nth 1 pl) cs))))
+              ((fx= tg 8)
+               (xa-air-rt-expr-fmt-bits rest nm ld pl 0
+                 (if (pairp cs) (cons (cons (fxor (car (car cs)) ps) (cdr (car cs))) (cdr cs)) nil)))
+              ((fx= tg 9)
+               (xa-air-rt-expr-fmt-bits rest nm ld pl (fxor ps (if (pairp cs) (car (car cs)) 0)) (if (pairp cs) (cdr cs) nil)))
+              ((fx= tg 10) (xa-air-rt-expr-fmt-bits rest nm ld br (xa-air-rt-pset-add-mask ps pl) cs))
+              ((fx= tg 11)
+               (let ((rem (nth 0 pl)) (nj (fxor (nth 1 pl) ps)) (obr (nth 2 pl)))
+                 (if (not (pairp rem))
+                   (xa-air-rt-expr-fmt-bits rest nm ld obr nj cs)
+                   (let ((ebr (if (and (fx< obr 0) (not (pairp (cdr rem)))) -1 (nth 3 pl))))
+                     (xa-air-rt-expr-fmt-bits (cons (car rem) (cons (cons '__xa_s (cons 11 (list (cdr rem) nj obr (nth 3 pl)))) rest)) nm ld ebr ps cs)))))
+              (t (xa-air-rt-expr-fmt-bits (xa-rev-prepend-safe (xa-rev-prepend-safe (car pl) nil) (cons (cons '__xa_s (cons 0 (cons ps (cdr pl)))) rest)) nm ld tbr ps cs)))))
+         ((eq h '__xa_while)
+          (if (pairp tl)
+            (xa-air-rt-expr-fmt-bits (cons (car tl) (cons (cons '__xa_s (cons 12 (cons (cdr tl) br))) rest)) nm (fx+ ld 1) tbr ps cs)
+            (xa-air-rt-expr-fmt-bits rest nm ld br ps cs)))
+         ((eq h 'lambda)
+          (xa-air-rt-expr-fmt-bits (xa-air-rt-push-seq (if (pairp tl) (cdr tl) nil) -1 (cons (cons '__xa_s (cons 2 (list nm ld br ps cs))) rest)) "" 0 -1 1 nil))
+         ((eq h 'catch-return)
+          (xa-air-rt-expr-fmt-bits (xa-air-rt-push-seq tl br (cons (cons '__xa_s (cons 9 br)) rest)) nm ld br ps (cons (cons 0 br) cs)))
+         ((eq h 'return-val)
+          (let ((r1 (cons (cons '__xa_s (cons 8 br)) rest)))
+            (xa-air-rt-expr-fmt-bits (if (pairp tl) (cons (car tl) r1) r1) nm ld
+              (if (and (pairp tl) (or (null cs) (fx< (cdr (car cs)) 0))) -1 br) ps cs)))
+         ((or (eq h 'quote) (eq h '__xa_vec_lit) (eq h 'progn) (eq h 'with-arena) (eq h 'cond)
+              (and (or (eq h 'and) (eq h 'or)) (or (not (pairp tl)) (not (pairp (cdr tl)))))
+              (and (not (pairp tl)) (or (eq h 'let) (eq h 'let*) (eq h 'bind) (eq h 'mv-let) (eq h 'if) (eq h 'case))))
+          (let ((ns (cond ((or (eq h 'progn) (eq h 'with-arena)) (xa-air-rt-push-seq tl br rest))
+                          ((eq h 'cond) (cons (cons '__xa_s (cons 5 (list tl 0 br tbr))) rest))
+                          ((and (or (eq h 'and) (eq h 'or)) (pairp tl)) (cons (car tl) rest))
+                          (t rest))))
+            (xa-air-rt-expr-fmt-bits ns nm ld br ps cs)))
+         (t
+          (let ((ns (cond
+                      ((or (eq h 'let) (eq h 'let*))
+                       (xa-rev-prepend-safe (xa-push-mc-rhss-safe (car tl) nil) (cons (cons '__xa_s (cons 1 br)) (xa-air-rt-push-seq (cdr tl) br rest))))
+                      ((or (eq h 'bind) (eq h 'mv-let))
+                       (if (pairp (cdr tl))
+                         (cons (nth 1 tl) (cons (cons '__xa_s (cons 1 br)) (xa-air-rt-push-seq (cdr (cdr tl)) br rest)))
+                         (cons (cons '__xa_s (cons 1 br)) rest)))
+                      ((eq h 'if)
+                       (let ((t1 (cdr tl)))
+                         (if (not (pairp t1))
+                           (cons (car tl) (cons (cons '__xa_s (cons 1 br)) rest))
+                           (let* ((t2 (cdr t1)) (hd (pairp t2)) (arms (if hd (list (list (car t1)) (list (car t2))) (list (list (car t1))))))
+                             (cons (car tl) (cons (cons '__xa_s (cons 3 (list arms hd br))) rest))))))
+                      ((eq h 'case)
+                       (let ((cr (xa-air-rt-case-arms (cdr tl) nil nil)))
+                         (cons (car tl) (cons (cons '__xa_s (cons 3 (list (cdr cr) (car cr) br))) rest))))
+                      ((or (eq h 'and) (eq h 'or))
+                       (cons (car tl) (cons (cons '__xa_s (cons 11 (list (cdr tl) 0 br (fx+ tbr 1)))) rest)))
+                      (t
+                       (let* ((s0 (if (symbolp h) (symbol-to-string h) ""))
+                              (s (if (and (fx>= (len s0) 7) (equal (sub s0 0 7) "__xa_b_")) (sub s0 7 (len s0)) s0))
+                              (is-fmt (and (or (equal s "str") (equal s "number-to-string")) (pairp tl) (null (cdr tl)) (not (xa-air-rt-small-fmt-arg-p (car tl)))))
+                              (m0 (if is-fmt (cond ((fx> ld 0) 8) ((and (fx<= br 0) (not (equal nm ""))) 1) (t 0)) 0))
+                              (m1 (if (and (not (equal nm "")) (equal s0 nm)) (fxor m0 2) m0))
+                              (fm (if (xa-set-has s " u64* u64+ u64-shr u64-shl u64-xor fx* * fxshl int string-to-number i64-vec-ref bytes-u64-at bytes-i64-at sys-time-ns sys-wall-seconds ")
+                                    (fxor m1 4) m1))
+                              (r0 (if (fx< br 0) (cons (cons '__xa_s (cons 1 br)) rest) rest))
+                              (r1 (if (fx= fm 0) r0 (cons (cons '__xa_s (cons 10 fm)) r0)))
+                              (nxt (xa-rev-prepend-safe (xa-rev-prepend-safe tl nil) r1)))
+                         (if (pairp h) (cons h nxt) nxt))))))
+            (xa-air-rt-expr-fmt-bits ns nm ld tbr ps cs))))))
+    ((and (numberp (car stk)) (not (f64p (car stk))) (or (>= (car stk) 100000000) (<= (car stk) -100000000)))
+     (xa-air-rt-expr-fmt-bits (cdr stk) nm ld br (xa-air-rt-pset-add-mask ps 4) cs))
+    (t (xa-air-rt-expr-fmt-bits (cdr stk) nm ld br ps cs))))
+
+;; True when any function in `names` has a single execution path that repeats a non-small `str`/`number-to-string`
+;; (via `__xa_while` or along a path containing a self-call to `nm`, excluding base-case-only or conditional-binding
+;; branches) alongside a large/computed 64-bit integer source on that same path.
+(def- xa-air-rt-funs-hot-fmt-u64-p (names funs)
+  (if (null names)
+    nil
+    (let* ((nm (car names)) (rec (xa-sb-get-val nm funs)))
+      (if (and (pairp rec)
+               (xa-air-rt-path-hot-p
+                 (xa-air-rt-expr-fmt-bits (xa-air-rt-push-seq (nth 3 rec) -1 nil) nm 0 -1 1 nil)))
+        t
+        (xa-air-rt-funs-hot-fmt-u64-p (cdr names) funs)))))
+
+;; True at strict `-O2` (not `-O0`/`-O1`/`-Os`) when `xa-air-rt-funs-hot-fmt-u64-p` finds a repeating `str`/`number-to-string`
+;; call with a large/computed 64-bit integer source, selecting the fast 2-digit LUT `rt_w1n_fmt_u64_long` over `_diet`.
+(def- xa-air-rt-hot-fmt-u64-p (cmod)
+  (and (xa-cmod-o2-strict-p cmod)
+       (xa-air-rt-funs-hot-fmt-u64-p (xa-cmod-xcmfunord cmod) (xa-cmod-xcmfuns cmod))))
