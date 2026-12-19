@@ -1271,6 +1271,7 @@
          (_sw-live-check (xa-be-x64-sw-live-selftest))
          (_bs-scrub-check (xa-be-x64-backedge-scrub-selftest))
          (_stream-fuse-check (xa-be-x64-stream-fusions-selftest))
+         (_stream-fuse-edge-check (xa-be-x64-stream-fusions-edge-selftest))
          (_peep-sext-check (xa-be-x64-peep-sext-selftest))
          (_peep-ctz-check (xa-be-x64-peep-ctz-selftest))
          (_rotate-check (xa-be-x64-rotate-selftest))
