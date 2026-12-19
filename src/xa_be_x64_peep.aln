@@ -2320,7 +2320,7 @@
        (cond
          ((or (and (fx= op 2) (fx= (nth 1 ins) r) (not (fx= (nth 2 ins) r)))
               (and (fx= op 4) (fx= (nth 1 ins) r))
-              (and (fx= op 1) (fx= (nth 1 ins) r) (not (fx= (nth 2 ins) r)))
+              (and (or (fx= op 1) (fx= op 56)) (fx= (nth 1 ins) r) (not (fx= (nth 2 ins) r)))
               (and (or (fx= op 14) (fx= op 288)) (fx= (nth 1 ins) r) (not (fx= (nth 2 ins) r)))
               (and (or (fx= op 135) (fx= op 261)) (fx= (nth 1 ins) r) (not (fx= (nth 2 ins) r)))
               (and (or (fx= op 40) (fx= op 42) (fx= op 44) (fx= op 120) (fx= op 148))
@@ -2717,38 +2717,74 @@
             ir
             (cons hdr (xa-rev-prepend (cdr asg) (xa-be-x64-pp-cmov-rw body (car asg) no-mv-ret-p nil)))))))))
 
-;; R17-6: Exact-liveness `select(cmp, 0|1, 1|0) -> cmp; setcc d; movzx d` (called from `xa-be-x64-lv-rw-extra` in `opts_a2`).
-;; Matches `(4 d k1); cmp(10|22|28 a b); (4 t k2); (76 cc d t)` with `{k1,k2}=={0,1}`, `cmp` not touching `d`,
-;; flag-preserving `op 4` (`mov-ri`, NEVER flag-clobbering `op 163`!), and both `t` and RFLAGS provably dead in `l_mi`.
+;; True when `k` is a non-negative 31-bit integer `[0, 0x7fffffff]` (already sign-extended when loaded via `op 4`).
+(def- xa-be-x64-lv-u31-p (k) -> bool
+  (and (numberp k) (not (f64p k)) (>= k 0) (<= k 2147483647)))
+
+;; R17-6: Exact-liveness `select(cmp, 0|1, 1|0) -> cmp; setcc d; movzx d` and redundant `movslq` drop after u31 `cmov`.
+;; Handles both `cmp`-middle (`(4 d k1); cmp; (4 t k2); (76 cc d t)`) and `cmp`-first (`cmp; (4 d k1); (4 t k2); (76 cc d t)`).
 (def xa-be-x64-lv-fold-cmov-bool (ins rem out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
   (let ((d (nth 1 ins)) (k1 (nth 2 ins)))
-    (if (or (fx= d 4) (fx= d 5) (not (or (equal k1 0) (equal k1 1)))
-            (null out) (null (cdr out)) (null (cddr out))) nil
-      (let* ((ci (nth 0 out)) (cop (car ci))
-             (ti (nth 1 out)) (top (car ti))
-             (mi (nth 2 out)) (lmi (nth 2 out-lives))
-             (treg (if (fx= top 4) (nth 1 ti) -1))
-             (k2 (if (fx= top 4) (nth 2 ti) -1)))
-        (if (and (or (fx= cop 10) (fx= cop 22) (fx= cop 28)) (not (fx= (nth 1 ci) d))
-                 (or (fx= cop 10) (not (fx= (nth 2 ci) d))) (fx>= treg 0) (not (fx= treg d)) (not (fx= treg 4))
-                 (not (fx= treg 5)) (equal k2 (if (fx= k1 0) 1 0)) (fx= (car mi) 76) (fx= (nth 2 mi) d)
-                 (fx= (nth 3 mi) treg) (xa-be-x64-invertible-cc-p (nth 1 mi)) (fx= (fxand lmi 65536) 0)
-                 (fx= (fxand lmi (fxshl 1 treg)) 0))
-          (let* ((cc (nth 1 mi))
-                 (ncc (if (fx= k1 0) cc (xa-be-x64-invert-cc cc)))
-                 (tail-o0 (cdr (cddr out))) (tail-l0 (cdr (cddr out-lives)))
-                 (drop-sx (and (pairp tail-o0) (equal (car tail-o0) (list 145 32 d d))))
-                 (tail-o (if drop-sx (cdr tail-o0) tail-o0))
-                 (tail-l (if drop-sx (cdr tail-l0) tail-l0))
-                 (l-end (if drop-sx (car tail-l0) lmi))
-                 (i3 (list 141 d)) (l3 (xa-be-x64-lv-step i3 l-end lbl-to-bid live-in-m call-arity-m ret-mask))
-                 (i2 (list 140 ncc d)) (l2 (xa-be-x64-lv-step i2 l3 lbl-to-bid live-in-m call-arity-m ret-mask))
-                 (l1 (xa-be-x64-lv-step ci l2 lbl-to-bid live-in-m call-arity-m ret-mask)))
-            (list rem l1 (cons ci (cons i2 (cons i3 tail-o))) (cons l2 (cons l3 (cons l-end tail-l)))))
-          nil)))))
+    (if (or (fx= d 4) (fx= d 5) (not (xa-be-x64-lv-u31-p k1)) (null out) (null (cdr out))) nil
+      (let* ((o0 (nth 0 out)) (o1 (nth 1 out)))
+        (cond
+          ((and (fx= (car o0) 4) (fx= (car o1) 76))
+           (let* ((treg (nth 1 o0)) (k2 (nth 2 o0)) (lmi (nth 1 out-lives))
+                  (tail-o0 (cddr out)) (tail-l0 (cddr out-lives))
+                  (drop-sx (and (pairp tail-o0) (equal (car tail-o0) (list 145 32 d d))))
+                  (ok-c (and (not (fx= treg d)) (not (fx= treg 4)) (not (fx= treg 5))
+                             (fx= (nth 2 o1) d) (fx= (nth 3 o1) treg) (xa-be-x64-lv-u31-p k2)))
+                  (cop (if (pairp rem) (car (car rem)) -1)))
+             (cond
+               ((and ok-c (or (fx= cop 10) (fx= cop 22) (fx= cop 28)) (or (fx= k1 0) (fx= k1 1))
+                     (fx= k2 (if (fx= k1 0) 1 0)) (xa-be-x64-invertible-cc-p (nth 1 o1))
+                     (fx= (fxand lmi 65536) 0) (fx= (fxand lmi (fxshl 1 treg)) 0))
+                (let* ((ncc (if (fx= k1 0) (nth 1 o1) (xa-be-x64-invert-cc (nth 1 o1))))
+                       (tail-o (if drop-sx (cdr tail-o0) tail-o0)) (tail-l (if drop-sx (cdr tail-l0) tail-l0))
+                       (l-end (if drop-sx (car tail-l0) lmi))
+                       (i3 (list 141 d)) (l3 (xa-be-x64-lv-step i3 l-end lbl-to-bid live-in-m call-arity-m ret-mask))
+                       (i2 (list 140 ncc d))
+                       (l2 (fxand (xa-be-x64-lv-step i2 l3 lbl-to-bid live-in-m call-arity-m ret-mask) (fxxor (fxshl 1 d) -1))))
+                  (list rem l2 (cons i2 (cons i3 tail-o)) (cons l3 (cons l-end tail-l)))))
+               ((and ok-c drop-sx)
+                (let* ((lsx (car tail-l0)) (lm (xa-be-x64-lv-step o1 lsx lbl-to-bid live-in-m call-arity-m ret-mask))
+                       (lt (xa-be-x64-lv-step o0 lm lbl-to-bid live-in-m call-arity-m ret-mask))
+                       (li (xa-be-x64-lv-step ins lt lbl-to-bid live-in-m call-arity-m ret-mask)))
+                  (list rem li (cons ins (cons o0 (cons o1 (cdr tail-o0)))) (cons lt (cons lm (cons lsx (cdr tail-l0)))))))
+               (t nil))))
+          ((null (cddr out)) nil)
+          (t
+           (let* ((cop (car o0)) (mi (nth 2 out)) (lmi (nth 2 out-lives))
+                  (treg (if (fx= (car o1) 4) (nth 1 o1) -1)) (k2 (if (fx= (car o1) 4) (nth 2 o1) -1))
+                  (tail-o0 (cdr (cddr out))) (tail-l0 (cdr (cddr out-lives)))
+                  (drop-sx (and (pairp tail-o0) (equal (car tail-o0) (list 145 32 d d))))
+                  (ok-c (and (or (fx= cop 10) (fx= cop 22) (fx= cop 28)) (not (fx= (nth 1 o0) d))
+                             (or (fx= cop 10) (not (fx= (nth 2 o0) d))) (fx>= treg 0) (not (fx= treg d))
+                             (not (fx= treg 4)) (not (fx= treg 5)) (fx= (car mi) 76) (fx= (nth 2 mi) d)
+                             (fx= (nth 3 mi) treg) (xa-be-x64-lv-u31-p k2))))
+             (cond
+               ((and ok-c (or (fx= k1 0) (fx= k1 1)) (fx= k2 (if (fx= k1 0) 1 0))
+                     (xa-be-x64-invertible-cc-p (nth 1 mi)) (fx= (fxand lmi 65536) 0)
+                     (fx= (fxand lmi (fxshl 1 treg)) 0))
+                (let* ((ncc (if (fx= k1 0) (nth 1 mi) (xa-be-x64-invert-cc (nth 1 mi))))
+                       (tail-o (if drop-sx (cdr tail-o0) tail-o0)) (tail-l (if drop-sx (cdr tail-l0) tail-l0))
+                       (l-end (if drop-sx (car tail-l0) lmi))
+                       (i3 (list 141 d)) (l3 (xa-be-x64-lv-step i3 l-end lbl-to-bid live-in-m call-arity-m ret-mask))
+                       (i2 (list 140 ncc d))
+                       (l2 (fxand (xa-be-x64-lv-step i2 l3 lbl-to-bid live-in-m call-arity-m ret-mask) (fxxor (fxshl 1 d) -1)))
+                       (l1 (xa-be-x64-lv-step o0 l2 lbl-to-bid live-in-m call-arity-m ret-mask)))
+                  (list rem l1 (cons o0 (cons i2 (cons i3 tail-o))) (cons l2 (cons l3 (cons l-end tail-l))))))
+               ((and ok-c drop-sx)
+                (let* ((lsx (car tail-l0)) (lm (xa-be-x64-lv-step mi lsx lbl-to-bid live-in-m call-arity-m ret-mask))
+                       (lt (xa-be-x64-lv-step o1 lm lbl-to-bid live-in-m call-arity-m ret-mask))
+                       (lc (xa-be-x64-lv-step o0 lt lbl-to-bid live-in-m call-arity-m ret-mask))
+                       (li (xa-be-x64-lv-step ins lc lbl-to-bid live-in-m call-arity-m ret-mask)))
+                  (list rem li (cons ins (cons o0 (cons o1 (cons mi (cdr tail-o0)))))
+                    (cons lc (cons lt (cons lm (cons lsx (cdr tail-l0))))))))
+               (t nil)))))))))
 
 ;; R18-2: Exact-liveness `(1 t s)` folds (called from `xa-be-x64-lv-rw-extra`):
-;;   (A) Dead-copy cmp fold: `(1 t s); (10|22|28 cmp using t)` with `t` dead in `out-lives[0]` -> substitute `s`!
+;;   (A) Dead-copy cmp/bt fold: `(1 t s); (10|22|28|263 op using t)` with `t` dead in `out-lives[0]` -> substitute `s`!
 ;;   (B) Rule 28 (`bt-rr`, op 263) bitset membership collapse: `(1 t s); (31 t M); [(33 t K);] (10 t lim); (5 cc tgt)`.
 (def xa-be-x64-lv-fold-bt-mask (ins rem out out-lives lbl-to-bid live-in-m call-arity-m ret-mask)
   (let ((treg (nth 1 ins))
@@ -2760,7 +2796,8 @@
              (l0 (nth 0 out-lives)))
         (cond
           ((and (or (and (fx= o0 10) (fx= (nth 1 i0) treg))
-                    (and (or (fx= o0 22) (fx= o0 28)) (or (fx= (nth 1 i0) treg) (fx= (nth 2 i0) treg))))
+                    (and (or (fx= o0 22) (fx= o0 28) (fx= o0 263))
+                         (or (fx= (nth 1 i0) treg) (fx= (nth 2 i0) treg))))
                 (fx= (fxand l0 (fxshl 1 treg)) 0))
            (let* ((nci (if (fx= o0 10) (list 10 sreg (nth 2 i0))
                          (list o0 (if (fx= (nth 1 i0) treg) sreg (nth 1 i0))

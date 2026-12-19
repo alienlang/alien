@@ -1,1 +1,1 @@
-(4 0 1 5 4 10 222 444 888 999 err "i32 element out of range (expected -2147483648..2147483647)\n" err "Index out of bounds\n" 2)
+(4 0 1 5 4 10 222 444 888 999 err "i32 element out of range (expected -2147483648..2147483647)\n" err "Index out of bounds\n" 2 2 err err 50 -6 99 4 -8)
