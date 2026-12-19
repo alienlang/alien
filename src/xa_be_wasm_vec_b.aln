@@ -1242,7 +1242,7 @@
       (cons nm (fx+ nid 1)))))
 
 ;; Outline struct, ADT, scalar tag guards, and inline cons/vec1..8 allocations across `blks[bi..nb-1]`.
-(def- xa-be-wasm-gd-outline-blks (blks bi nb bmap uc dm vt nid acc)
+(def- xa-be-wasm-gd-outline-blks (blks bi nb bmap uc in0 dm vt nid acc)
   (if (fx>= bi nb)
     (list (xa-air-list-to-vec (reverse acc)) vt nid)
     (let* ((b (xa-air-v-blk-at blks bi))
@@ -1259,7 +1259,7 @@
                  (xa-be-wasm-gd-tag-tail insts ni) nil)))
       (cond
         ((and (equal top "br") (fx= (xa-list-len ta) 3) (equal (nth 1 ta) (nth 2 ta)))
-         (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc dm vt nid
+         (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc in0 dm vt nid
            (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) insts
                    (xa-air-mk-term "jump" (list (nth 1 ta)) tsrc (xa-air-term-attrs tm)) (xa-air-blk-attrs b))
                  acc)))
@@ -1290,7 +1290,7 @@
                                  (list (list 'imm-sym "rt_wasm_chk_struct") (xa-air-vop v) (xa-air-iop (nth 0 st-m))
                                        (xa-air-vop svar)) nil tsrc nil)
                            (cons (xa-air-mk-inst (list (list svar "val")) "h.const" (list (list 'imm-sym (nth 1 st-m))) nil tsrc nil) p0))))
-                (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc dm
+                (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc in0 dm
                   (put vt svar (list svar "val" nil)) (cdr fr)
                   (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) (xa-air-list-to-vec (reverse p1))
                           (xa-air-mk-term "jump" (list (xa-air-bref0 (nth 2 st-m))) tsrc nil) (xa-air-blk-attrs b))
@@ -1310,7 +1310,7 @@
                            p1
                            (cons (xa-air-mk-inst (list (list live-lv "i64")) "l.load"
                                    (list (xa-air-top "i64") (xa-air-vop v) (xa-air-iop 3)) nil tsrc nil) p1))))
-                (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc dm vt1 nid1
+                (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc in0 dm vt1 nid1
                   (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) (xa-air-list-to-vec (reverse p2))
                           (xa-air-mk-term "jump" (list (xa-air-bref0 (nth 3 adt-m))) tsrc nil) (xa-air-blk-attrs b))
                         acc))))
@@ -1323,7 +1323,7 @@
                                 ((equal ekind "i64") "rt_wasm_chk_i64") (t "rt_wasm_chk_int")))
                      (p0 (xa-be-wasm-gd-keep-tail insts ni bv av cv uc (xa-be-wasm-gd-prefix-rev insts 0 (fx- ni 3) nil)))
                      (p1 (cons (xa-air-mk-inst nil "call.rt" (list (list 'imm-sym rnm) (xa-air-vop v)) nil tsrc nil) p0)))
-                (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc dm vt nid
+                (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc in0 dm vt nid
                   (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) (xa-air-list-to-vec (reverse p1))
                           (xa-air-mk-term "jump" (list (xa-air-bref0 ok)) tsrc nil) (xa-air-blk-attrs b))
                         acc))))
@@ -1333,7 +1333,7 @@
                      (p0 (xa-be-wasm-gd-keep-tail insts ni bv av cv uc (xa-be-wasm-gd-prefix-rev insts 0 (fx- ni 3) nil)))
                      (p1 (cons (xa-air-mk-inst nil "call.rt"
                                  (list (list 'imm-sym "rt_wasm_chk_sub") (xa-air-vop v) (xa-air-iop (car sm))) nil tsrc nil) p0)))
-                (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc dm vt nid
+                (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc in0 dm vt nid
                   (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) (xa-air-list-to-vec (reverse p1))
                           (xa-air-mk-term "jump" (list (xa-air-bref0 (cdr sm))) tsrc nil) (xa-air-blk-attrs b))
                         acc))))
@@ -1343,24 +1343,24 @@
                      (p1 (cons (xa-air-mk-inst nil "call.rt"
                                  (list (list 'imm-sym "rt_wasm_chk_tag_msg") (xa-air-vop v) (xa-air-iop k) (xa-air-vop mvar)) nil tsrc nil)
                            (cons (xa-air-mk-inst (list (list mvar "val")) "h.const" (list (list 'imm-data estr)) nil tsrc nil) p0))))
-                (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc dm
+                (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc in0 dm
                   (put vt mvar (list mvar "val" nil)) (cdr fr)
                   (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) (xa-air-list-to-vec (reverse p1))
                           (xa-air-mk-term "jump" (list (xa-air-bref0 ok)) tsrc nil) (xa-air-blk-attrs b))
                         acc))))
-             (t (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc dm vt nid
+             (t (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc in0 dm vt nid
                   (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) insts tm (xa-air-blk-attrs b)) acc))))))
         (t
-         (let ((mg (xa-be-wasm-gd-match-map-raw insts ni tm bmap uc blks nb)))
+         (let ((mg (xa-be-wasm-gd-match-map-raw insts ni tm bmap uc in0)))
            (if (not (null mg))
              (let* ((p0 (xa-be-wasm-gd-prefix-rev insts 0 (fx- ni 3) nil))
                     (p1 (cons (nth 0 mg) p0)))
-               (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc dm vt nid
+               (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc in0 dm vt nid
                  (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) (xa-air-list-to-vec (reverse p1))
                          (xa-air-mk-term "jump" (list (xa-air-bref (nth 1 mg) (list (xa-air-vop (nth 2 mg))))) tsrc nil)
                          (xa-air-blk-attrs b))
                        acc)))
-             (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc dm vt nid
+             (xa-be-wasm-gd-outline-blks blks (fx+ bi 1) nb bmap uc in0 dm vt nid
                (cons (xa-air-mk-blk (xa-air-blk-id b) bn (xa-air-blk-params b) insts tm (xa-air-blk-attrs b)) acc)))))))))
 
 ;; Match `tag == 5` subtype guard `b_sub` (`[h.refine v] + l.load -5 + l.and 248 + l.eq sub -> br ok err`); return `(cons sub ok)` or nil.
@@ -1502,29 +1502,10 @@
                   (xa-air-blk-attrs b)))
               acc)))))
 
-;; Count incoming terminator edges across `blks[i..nb-1]` targeting block name `tgt` (capped at 2).
-(def- xa-be-wasm-gd-pred-of-ops (args tgt (c i64))
-  (cond
-    ((or (not (pairp args)) (fx>= c 2)) c)
-    ((and (pairp (car args)) (eq (car (car args)) 'blk-ref) (equal (nth 1 (car args)) tgt))
-     (xa-be-wasm-gd-pred-of-ops (cdr args) tgt (fx+ c 1)))
-    ((and (pairp (car args)) (eq (car (car args)) 'sw-arm) (pairp (nth 2 (car args)))
-          (equal (nth 1 (nth 2 (car args))) tgt))
-     (xa-be-wasm-gd-pred-of-ops (cdr args) tgt (fx+ c 1)))
-    (t (xa-be-wasm-gd-pred-of-ops (cdr args) tgt c))))
-
-;; Count incoming edges to block name `tgt` across `blks[i..nb-1]` (capped at 2).
-(def- xa-be-wasm-gd-pred-of (blks (i i64) (nb i64) tgt (c i64))
-  (if (or (fx>= i nb) (fx>= c 2))
-    c
-    (let* ((tm (xa-air-blk-term (xa-air-v-blk-at blks i)))
-           (c1 (if (null tm) c (xa-be-wasm-gd-pred-of-ops (xa-air-term-args tm) tgt c))))
-      (xa-be-wasm-gd-pred-of blks (fx+ i 1) nb tgt c1))))
-
 ;; Collapse empty-root diamond around `rt_b_map_get_raw` / `rt_b_map_has_raw` (which already return `nil` on empty root),
-;; strictly requiring both arms to have a single incoming edge so hoisting never creates duplicate SSA defs.
+;; strictly requiring both arms to have a single incoming edge (via precomputed `in0`) so hoisting never duplicates SSA defs.
 ;; Returns `(list call-inst join-blk res-var)` or nil.
-(def- xa-be-wasm-gd-match-map-raw (insts ni tm bmap uc blks nb)
+(def- xa-be-wasm-gd-match-map-raw (insts ni tm bmap uc in0)
   (if (or (fx< ni 3) (null tm) (not (equal (str (xa-air-term-op tm)) "br")))
     nil
     (let* ((ta (xa-air-term-args tm))
@@ -1546,8 +1527,7 @@
         (let* ((eb-nm (nth 1 (nth 1 ta))) (sb-nm (nth 1 (nth 2 ta)))
                (eb (get bmap eb-nm)) (sb (get bmap sb-nm)))
           (if (and (not (null eb)) (not (null sb)) (not (equal eb-nm sb-nm))
-                   (fx= (xa-be-wasm-gd-pred-of blks 0 nb eb-nm 0) 1)
-                   (fx= (xa-be-wasm-gd-pred-of blks 0 nb sb-nm 0) 1)
+                   (equal (get in0 eb-nm) 1) (equal (get in0 sb-nm) 1)
                    (null (xa-air-blk-params eb)) (null (xa-air-blk-params sb))
                    (not (xa-air-v-has-attr-p (xa-air-blk-attrs eb) "handler"))
                    (not (xa-air-v-has-attr-p (xa-air-blk-attrs sb) "handler"))
@@ -1662,8 +1642,9 @@
     (if (fx<= nb0 0)
       fn
       (let* ((sc (xa-be-wasm-gd-scan-blks blks0 0 nb0 (map) (map)))
+             (in0 (xa-be-wasm-gd-pred-counts blks0 0 nb0 (map)))
              (vt0 (let ((v (xa-air-fn-valtbl fn))) (if (null v) (map) v)))
-             (ol (xa-be-wasm-gd-outline-blks blks0 0 nb0 (car sc) (cdr sc) dm vt0 0 nil))
+             (ol (xa-be-wasm-gd-outline-blks blks0 0 nb0 (car sc) (cdr sc) in0 dm vt0 0 nil))
              (blks1 (nth 0 ol))
              (vt1 (nth 1 ol))
              (entry (xa-air-blk-name (xa-air-v-blk-at blks1 0)))
@@ -1688,14 +1669,21 @@
           (xa-air-opt-rebuild-fn fn))))))
 
 ;; Map `xa-be-wasm-diet-guards-fn` over function list `fns`.
-(def- xa-be-wasm-diet-guards-fns (fns dm dbg-p acc)
+(def- xa-be-wasm-diet-guards-fns (fns dm dbg-p o2-p acc)
   (if (null fns)
     (reverse acc)
-    (xa-be-wasm-diet-guards-fns (cdr fns) dm dbg-p (cons (xa-be-wasm-diet-guards-fn (car fns) dm dbg-p) acc))))
+    (let* ((f (car fns)) (at (xa-air-fn-attrs f))
+           (cmp-p (or (not o2-p) (xa-air-v-has-attr-p at "wasm-compact") (xa-air-v-has-attr-p at "opt-size"))))
+      (xa-be-wasm-diet-guards-fns (cdr fns) dm dbg-p o2-p
+        (cons (if cmp-p (xa-be-wasm-diet-guards-fn f dm dbg-p) f) acc)))))
 
-;; Apply compact Wasm32 guard/alloc outlining, cold-trap dedup, jump-chain merging, and immediate non-rooting.
-(def xa-be-wasm-diet-guards-mod (lmod dm dbg-p)
-  (let* ((fns1 (xa-be-wasm-diet-guards-fns (xa-air-mod-funcs lmod) dm dbg-p nil))
+;; Apply compact Wasm32 guard/alloc outlining, cold-trap dedup, jump-chain merging, and immediate non-rooting to `lmod`.
+(def xa-be-wasm-diet-guards-mod (lmod dm dbg-p) (xa-be-wasm-diet-guards-mod-o2 lmod dm dbg-p nil))
+
+;; Apply Wasm32 guard/alloc outlining (skipping hot `-O2` functions when `o2-p` is set), cold-trap dedup,
+;; jump-chain merging, and immediate non-rooting to `lmod` using data map `dm` and debug flag `dbg-p`.
+(def xa-be-wasm-diet-guards-mod-o2 (lmod dm dbg-p o2-p)
+  (let* ((fns1 (xa-be-wasm-diet-guards-fns (xa-air-mod-funcs lmod) dm dbg-p o2-p nil))
          (eng (map))
          (if1 (xa-be-wasm-imm-ret-round fns1 (map) (map) eng))
          (if2 (xa-be-wasm-imm-ret-round fns1 if1 if1 eng))
