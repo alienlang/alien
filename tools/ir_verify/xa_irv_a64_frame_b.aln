@@ -406,7 +406,7 @@
         (case op
           ((add-r sub-r orr-r eor-r and-r csel movk mul sdiv udiv madd msub add-r-lsl add-r-lsr add-r-asr orr-r-lsl
             add-ext sub-ext ldr-w ldur-w ldr-b ldur-b ldr-h ldur-h ldr-rx ldr-rb ldr-rd ldur-d ldr-d fcmp-d fadd-d
-            fsub-d fmul-d fdiv-d fmov-dd fmov-di v-movi0 addv-8b fmov-dx fmov-xd scvtf-dx fcvtzs-xd v-dup-gpr)
+            fsub-d fmul-d fdiv-d fmov-dd fmov-di v-movi0 v-movi-b16 addv-8b fmov-dx fmov-xd scvtf-dx fcvtzs-xd v-dup-gpr)
            (values sp-sa sp-unk tc 0))
           (else (xav-a64-sa-step-store ins nil -1 p0 p1 p2 p3 p4 p5 fp0 fp1 fph spm tcm tc sp-sa sp-unk sp-rel sp-off)))
         (bind (q0 q1 q2 q3 q4 q5) (xav-a64-p-set-mask w30 gv p0 p1 p2 p3 p4 p5)
