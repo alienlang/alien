@@ -2130,6 +2130,8 @@ static int32_t shell_call_seal(AdmShell *sh, AdmSealCallFn fn, void *arg, int64_
     return ADM_OK;
 }
 
+static uint64_t abi_short_buf_need(int64_t rc);
+
 /* Execute one ADMQ message on an engine handle and read the full ADMR response into an allocated buffer.
  * In R1 direct mode uses single-call ADM_CMD_EXEC_READ into a 4 KiB buffer (1 FFI call instead of 2, enabling
  * the zero-64KiB-copy OP-OPEN-SELECT fast path) with automatic resize + ADM_CMD_READ on short-buffer replies. */
@@ -2152,8 +2154,7 @@ static int32_t engine_exec_and_read_alloc(AdmShell *sh, int64_t engine_handle,
             return st;
         }
         if (got < -ADM_ABI_SHORT_BUF_BIAS) {
-            uint64_t mag = (uint64_t)(-(got + 1)) + 1u;
-            uint64_t need64 = (mag > (uint64_t)ADM_ABI_SHORT_BUF_BIAS) ? (mag - (uint64_t)ADM_ABI_SHORT_BUF_BIAS) : 0u;
+            uint64_t need64 = abi_short_buf_need(got);
             if (need64 == 0u || need64 > ADM_ADMR_MAX_BYTES) {
                 free(buf);
                 return ADM_ERR_BAD_RECORD;
@@ -2164,8 +2165,9 @@ static int32_t engine_exec_and_read_alloc(AdmShell *sh, int64_t engine_handle,
                 return ADM_ERR_CAPACITY_EXCEEDED;
             }
             buf = nbuf;
+            cap = (size_t)need64;
             got = 0;
-            st = shell_call_cmd(sh, ADM_CMD_READ, engine_handle, buf, (int64_t)need64, false, &got);
+            st = shell_call_cmd(sh, ADM_CMD_READ, engine_handle, buf, (int64_t)cap, false, &got);
             if (st != ADM_OK) {
                 free(buf);
                 return st;
@@ -2175,7 +2177,7 @@ static int32_t engine_exec_and_read_alloc(AdmShell *sh, int64_t engine_handle,
             free(buf);
             return map_abi_error(got);
         }
-        if (got < 16 || got > (int64_t)ADM_ADMR_MAX_BYTES) {
+        if (got < 16 || (size_t)got > cap || got > (int64_t)ADM_ADMR_MAX_BYTES) {
             free(buf);
             return ADM_ERR_BAD_RECORD;
         }
@@ -5508,12 +5510,25 @@ static int32_t engine_exec_and_read_scratch(AdmDbHandle *db, const uint8_t *req,
             want_cap = req_len;
         }
         if (db->scratch_cap < want_cap) {
-            uint8_t *nbuf = (uint8_t *)realloc(db->scratch_buf, want_cap);
-            if (nbuf == NULL) {
-                return ADM_ERR_CAPACITY_EXCEEDED;
+            if (db->scratch_sensitive) {
+                uint8_t *nbuf = (uint8_t *)malloc(want_cap);
+                if (nbuf == NULL) {
+                    return ADM_ERR_CAPACITY_EXCEEDED;
+                }
+                if (db->scratch_buf != NULL && db->scratch_cap > 0u) {
+                    adm_seal_wipe_bytes(db->scratch_buf, db->scratch_cap);
+                }
+                free(db->scratch_buf);
+                db->scratch_buf = nbuf;
+                db->scratch_cap = want_cap;
+            } else {
+                uint8_t *nbuf = (uint8_t *)realloc(db->scratch_buf, want_cap);
+                if (nbuf == NULL) {
+                    return ADM_ERR_CAPACITY_EXCEEDED;
+                }
+                db->scratch_buf = nbuf;
+                db->scratch_cap = want_cap;
             }
-            db->scratch_buf = nbuf;
-            db->scratch_cap = want_cap;
         }
         int64_t got = 0;
         int32_t st = shell_call_r1(sh, ADM_CMD_EXEC_READ, db->engine_handle,

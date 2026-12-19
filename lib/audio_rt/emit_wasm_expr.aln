@@ -387,7 +387,7 @@
              (we/SIMD-V128-BITSELECT))))
         (_ (error "audio_rt.emit_wasm_expr: unsupported type for FCanon")))))
 
-  ;; Emit fused `FFlush(XGuard(x, 0.0f))` in 4 single-cycle ops (`((|x|_bits - 0x0D800000) <_u 0x72000000) ? x : 0`),
+  ;; Emit fused `FFlush(XGuard(x, 0.0f))` in 4 single-cycle ops (scalar `<_u`, `TF32x4` signed `<_s` with `0x8D800000`/`0xF2000000`),
   ;; 0-ULP bit-exact on all 2^32 binary32 values (including -0.0, subnormals, +-Inf, and NaN).
   (def- emit-safe-f32! ((sb !strbuf) (pl Pool) (ty ir/Ty)) -> !strbuf
     (let* ((sc (pool-scr pl))
