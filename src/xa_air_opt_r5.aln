@@ -2785,9 +2785,9 @@
 ;; Add both `base` and `a0` to `dm` at dominating block `bid`.
 (def- xa-air-r2h-dm-add2 (dm bo a0 (bid i64))
   (let ((d1 (xa-air-r2h-dm-add dm (car bo) bid))) (if (fx= (cdr bo) 0) d1 (xa-air-r2h-dm-add d1 (xa-air-v-op-arg1 a0) bid))))
-;; True when any block in `ds` dominates `b` under `idom`.
-(def- xa-air-r2h-any-dom-p (ds (b i64) idom (nb i64)) -> bool
-  (cond ((null ds) nil) ((xa-air-r1-dom-p (car ds) b idom nb) t) (t (xa-air-r2h-any-dom-p (cdr ds) b idom nb))))
+;; True when any block in `ds` dominates `b` under O(1) Euler-tour table `euler`.
+(def- xa-air-r2h-any-dom-p (ds (b i64) euler) -> bool
+  (cond ((null ds) nil) ((xa-air-v-dom-p (car ds) b euler) t) (t (xa-air-r2h-any-dom-p (cdr ds) b euler))))
 ;; Return sole jump target of single-pred block `bid` (stepping 1 hop past `br _ next trap`), or `-1`.
 (def- xa-air-r2h-hop1 ((bid i64) (blks vec) bi pc) -> i64
   (if (or (null bid) (fx<= bid 0) (not (equal (get pc bid) 1))) -1
@@ -2868,8 +2868,8 @@
                     (e1 (if (eq (get rm v0) 'i32) (xa-air-r2h-dm-add edom v1 tid) edom)))
                (xa-air-r2h-br-dom blks (fx+ b 1) nb bi pc it def-m lm rm udom (if (eq (get rm v1) 'i32) (xa-air-r2h-dm-add e1 v0 tid) e1))))
             (t (xa-air-r2h-br-dom blks (fx+ b 1) nb bi pc it def-m lm rm udom edom))))))))
-;; Seed `'i32`/`'f59` range facts in RPO plus `l.shl x 3 + 8*k` map `sh3-m`.
-(def- xa-air-r2h-seed-iv ((iv vec) (i i64) (n i64) (b i64) vt lm idom (nb i64) def-m udom rm sh3-m)
+;; Seed `'i32`/`'f59` range facts in RPO plus `l.shl x 3 + 8*k` map `sh3-m` using O(1) Euler dominance.
+(def- xa-air-r2h-seed-iv ((iv vec) (i i64) (n i64) (b i64) vt lm euler def-m udom rm sh3-m)
   (if (fx>= i n) (cons rm sh3-m)
     (let* ((ins (vec-ref iv i)) (d (xa-air-sroa-dst1 ins))
            (is64 (and (not (null d)) (equal (str (xa-air-v-param-type (car (xa-air-inst-dsts ins)))) "i64")))
@@ -2893,14 +2893,14 @@
                             (let* ((sv (xa-air-v-op-arg1 (nth 0 as))) (pr (get sh3-m sv)) (vi (get def-m sv))
                                    (vas (if (and (not (null vi)) (equal (str (xa-air-inst-op vi)) "l.val.bits")) (xa-air-inst-args vi) nil))
                                    (rg (if (and (fx= (xa-list-len vas) 1) (eq (xa-air-v-op-tag (car vas)) 'var)) (xa-air-opt-bw-range-fact (xa-air-v-val-facts (xa-air-v-op-arg1 (car vas)) vt)) nil)))
-                              (cond ((and (not (null pr)) (fx>= (cdr pr) -1024) (fx<= (cdr pr) 1024) (not (null udom)) (xa-air-r2h-any-dom-p (get udom (car pr)) b idom nb)) 'i32)
+                              (cond ((and (not (null pr)) (fx>= (cdr pr) -1024) (fx<= (cdr pr) 1024) (not (null udom)) (xa-air-r2h-any-dom-p (get udom (car pr)) b euler)) 'i32)
                                     ((and (not (null pr)) (fx>= (cdr pr) -1024) (fx<= (cdr pr) 1024) (eq (get rm (car pr)) 'i32)) 'f59)
                                     ((and (pairp rg) (xa-air-s3-fixnum-p (car rg)) (xa-air-s3-fixnum-p (cdr rg)) (fx>= (car rg) -2147483648) (fx<= (cdr rg) 2147483647)) 'i32)
                                     ((and (pairp rg) (xa-air-s3-fixnum-p (car rg)) (xa-air-s3-fixnum-p (cdr rg)) (fx>= (car rg) -576460752303423488) (fx<= (cdr rg) 576460752303423487)) 'f59) (t nil))))
                            ((fx>= s (if (equal op "l.sar") 4 5)) 'f59) (t nil))))
                   ((and (equal op "l.add") (fx= (xa-list-len as) 2) (not (null udom)))
                    (let ((bo (xa-air-r2h-add-off (xa-air-vop d) def-m)))
-                     (cond ((and (not (null bo)) (not (equal (car bo) d)) (xa-air-r2h-any-dom-p (get udom (car bo)) b idom nb)) 'i32)
+                     (cond ((and (not (null bo)) (not (equal (car bo) d)) (xa-air-r2h-any-dom-p (get udom (car bo)) b euler)) 'i32)
                            ((and (not (null bo)) (not (equal (car bo) d)) (eq (get rm (car bo)) 'i32)) 'f59) (t nil))))
                   (t nil)))
            (sh1 (cond
@@ -2917,30 +2917,31 @@
                        (let ((nk (fx+ (cdr (car pr)) (fxshr (cdr pr) 3))))
                          (if (and (fx>= nk -1048576) (fx<= nk 1048576)) (put sh3-m d (cons (car (car pr)) nk)) sh3-m)) sh3-m)))
                   (t sh3-m))))
-      (xa-air-r2h-seed-iv iv (fx+ i 1) n b vt lm idom nb def-m udom (if (null tag) rm (put rm d tag)) sh1))))
-(def- xa-air-r2h-seed-rpo (rpo (blks vec) vt lm idom (nb i64) def-m udom rm sh3-m)
+      (xa-air-r2h-seed-iv iv (fx+ i 1) n b vt lm euler def-m udom (if (null tag) rm (put rm d tag)) sh1))))
+(def- xa-air-r2h-seed-rpo (rpo (blks vec) vt lm euler def-m udom rm sh3-m)
   (if (null rpo) (cons rm sh3-m)
-    (let* ((b (car rpo)) (iv (xa-air-blk-insts (vec-ref blks b))) (r (xa-air-r2h-seed-iv iv 0 (vec-len iv) b vt lm idom nb def-m udom rm sh3-m)))
-      (xa-air-r2h-seed-rpo (cdr rpo) blks vt lm idom nb def-m udom (car r) (cdr r)))))
-;; True when `v` is proven `'i32` (when `need-i32`) or `'f59`/`'i32` at block `b` under context `cx`.
+    (let* ((b (car rpo)) (iv (xa-air-blk-insts (vec-ref blks b))) (r (xa-air-r2h-seed-iv iv 0 (vec-len iv) b vt lm euler def-m udom rm sh3-m)))
+      (xa-air-r2h-seed-rpo (cdr rpo) blks vt lm euler def-m udom (car r) (cdr r)))))
+;; True when `v` is proven `'i32` (when `need-i32`) or `'f59`/`'i32` at block `b` under context `cx` using O(1) Euler dominance.
 (def xa-air-r2h-safe-at-p (v (b i64) need-i32 (cx vec)) -> bool
-  (let ((t0 (get (vec-ref cx 3) v)) (idom (vec-ref cx 1)) (nb (vec-ref cx 2)))
+  (let ((t0 (get (vec-ref cx 3) v)) (euler (vec-ref cx 1)))
     (or (eq t0 'i32) (and (not need-i32) (eq t0 'f59))
-        (xa-air-r2h-any-dom-p (get (vec-ref cx 4) v) b idom nb)
-        (xa-air-r2h-any-dom-p (get (vec-ref cx 5) v) b idom nb))))
-;; Build shared O(N) range context `(vec def-m idom nb rm udom edom sh3-m)` reusing precomputed `(pri def-m lm)` when provided.
+        (xa-air-r2h-any-dom-p (get (vec-ref cx 4) v) b euler)
+        (xa-air-r2h-any-dom-p (get (vec-ref cx 5) v) b euler))))
+;; Build shared O(N) range context `(vec def-m euler nb rm udom edom sh3-m)` with O(1) Euler-tour dominance.
 (def xa-air-r2h-range-ctx-pri (fn (blks vec) (nb i64) pri def-m lm do-i32 do-sh3)
   (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
          (p1 (if (null pri) (xa-air-opt-blks-pri blks bi) pri)) (rpo (nth 1 p1)) (idom (nth 2 p1)))
     (if (not (fx= (xa-list-len rpo) nb)) nil
-      (let* ((dm (if (null def-m) (xa-air-r4d3-all-defs blks 0 nb (map)) def-m))
+      (let* ((euler (xa-air-v-dom-euler idom nb))
+             (dm (if (null def-m) (xa-air-r4d3-all-defs blks 0 nb (map)) def-m))
              (lm1 (if (null lm) (xa-air-r2h-vlen-rpo rpo blks dm vt (map)) lm))
              (pc (xa-air-opt-l-dp-pred-counts blks 0 nb bi (map))) (it (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))
-             (s0 (xa-air-r2h-seed-rpo rpo blks vt lm1 idom nb dm nil (map) (map)))
+             (s0 (xa-air-r2h-seed-rpo rpo blks vt lm1 euler dm nil (map) (map)))
              (bd (xa-air-r2h-br-dom blks 0 nb bi pc it dm lm1 (car s0) (map) (map)))
-             (s1 (if (fx= (map-len (car bd)) 0) s0 (xa-air-r2h-seed-rpo rpo blks vt lm1 idom nb dm (car bd) (car s0) (cdr s0))))
-             (rm2 (xa-air-r2h-bp-refine-ex blks nb bi it dm idom (car s1) (car bd) (cdr bd) (cdr s1) lm1 do-i32 do-sh3)))
-        (vec dm idom nb rm2 (car bd) (cdr bd) (cdr s1))))))
+             (s1 (if (fx= (map-len (car bd)) 0) s0 (xa-air-r2h-seed-rpo rpo blks vt lm1 euler dm (car bd) (car s0) (cdr s0))))
+             (rm2 (xa-air-r2h-bp-refine-ex blks nb bi it dm euler (car s1) (car bd) (cdr bd) (cdr s1) lm1 do-i32 do-sh3)))
+        (vec dm euler nb rm2 (car bd) (cdr bd) (cdr s1))))))
 ;; Return `x` when `s = (l.sext (type i64) (l.trunc (type i32) x))`, else nil.
 (def- xa-air-r2h-sx-tr-var (s def-m)
   (let* ((si (get def-m s)) (sas (if (and (not (null si)) (equal (str (xa-air-inst-op si)) "l.sext")) (xa-air-inst-args si) nil))

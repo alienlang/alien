@@ -2761,10 +2761,13 @@
                     (and (fx= op1 135) (or (fx= op2 25) (fx= op2 281)) (pairp (cdr (cddr xs))) (fx= (car (cadr (cddr xs))) 5))))) t)
         (t (xa-be-x64-pp-has-m32-p (cdr xs)))))
 
-;; Public x86-64 MIR peephole entry fusing 32-bit memory-operand compares and ORs.
+;; Public x86-64 MIR peephole entry fusing 32-bit memory-operand compares and ORs, plus sinking single-target moves.
 (def xa-be-x64-pp-mem32-fuse (ir sr call-ar-m win64-p)
-  (if (or (not (xa-be-x64-pp-has-m32-p ir)) (xa-be-x64-lv-has-lcall-p ir nil nil)) ir
-    (xa-be-x64-pp-m32-walk ir (xa-be-x64-pp-lbl-tails ir (map)) sr call-ar-m win64-p nil)))
+  (if (xa-be-x64-lv-has-lcall-p ir nil nil) ir
+    (let ((ir1 (if (xa-be-x64-pp-has-m32-p ir)
+                 (xa-be-x64-pp-m32-walk ir (xa-be-x64-pp-lbl-tails ir (map)) sr call-ar-m win64-p nil)
+                 ir)))
+      (xa-be-x64-pp-sink-mov-jcc ir1 sr call-ar-m win64-p))))
 
 ;; Rule (22) worklist proof: returns `t` iff register `r` has ZERO reachable uses sensitive to bits 63..32
 ;; (i.e. `zext32(v)` is 100% observationally indistinguishable from `sext32(v)` on every reachable path).
@@ -2805,8 +2808,8 @@
          ;; `bt base, r` (`base != r`) reads only `r & 63` (bits 5..0, identical for zext32 vs sext32!).
          ((and (fx= op 263) (fx= (nth 2 ins) r) (not (fx= (nth 1 ins) r)))
           (xa-be-x64-pp-hi32-dead-wl r (cdr xs) wl seen lt-m single-ret-p (fx- fuel 1)))
-         ;; 32-bit stores `(43 base idx r [D])` (`base != r && idx != r`) or `(136 base off r)` (`base != r`) read ONLY `r32`!
-         ((or (and (fx= op 43) (fx= (nth 3 ins) r) (not (fx= (nth 1 ins) r)) (not (fx= (nth 2 ins) r)))
+         ;; 32-bit stores `(43|248 base idx r [D])` (`base != r && idx != r`) or `(136 base off r)` (`base != r`) read ONLY `r32`!
+         ((or (and (or (fx= op 43) (fx= op 248)) (fx= (nth 3 ins) r) (not (fx= (nth 1 ins) r)) (not (fx= (nth 2 ins) r)))
               (and (fx= op 136) (fx= (nth 3 ins) r) (not (fx= (nth 1 ins) r))))
           (xa-be-x64-pp-hi32-dead-wl r (cdr xs) wl seen lt-m single-ret-p (fx- fuel 1)))
          ;; `cmp r, imm` (`0 <= imm <= 2^31-1`) or `test r, r` + `je`/`jne tgt`: ZF is bit-identical for zext32 vs sext32;

@@ -780,7 +780,10 @@
       ev1 on-p)))
 ;; Single implementation of `xa-air-opt-r4-post-mod-data` delegating directly to `xa-air-opt-r5-post-mod-data-on`.
 (def xa-air-opt-r4-post-mod-data-on (fns0 mod-data on-p)
-  (xa-air-opt-r5-post-mod-data-on (xa-air-opt-r4-unbox-fix-param-fns (xa-air-opt-r4-ptw-dead-ret-fns (xa-air-opt-r4-spec-rec-d2-fns fns0))) mod-data on-p))
+  (xa-air-opt-r5-post-mod-data-on
+    (xa-air-opt-r4-ge-leaf-spec-fns
+      (xa-air-opt-r4-unbox-fix-param-fns (xa-air-opt-r4-ptw-dead-ret-fns (xa-air-opt-r4-spec-rec-d2-fns fns0))))
+    mod-data on-p))
 ;; Single straight-line / tail-loop sweep (`on-p` records exact callsite `I-from` edges under `snap`).
 (def- xa-on-sl-sweep (fns cands tl-p snap on-p acc chg ev) (if (null fns) (list (reverse acc) chg ev)
     (let* ((f0 (car fns)) (r (if tl-p (xa-air-opt-l-sl-tail-loop-fn-on f0 cands on-p) (xa-air-opt-l-sl-inline-fn-on f0 cands on-p)))
