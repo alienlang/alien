@@ -735,6 +735,64 @@
                 (r/err-p (sk/bloom-add-batch (put b0 8 4294967296) k512)))
       "4x-unrolled HLL merge/sums and #505-BCE Bloom loops reject corrupt values at every lane offset")))
 
+;; Run bloom-count-range (n=512) and cms-sum-range (n=64) at caller with-arena depth 64 to prove zero internal arena nesting.
+(def- arena-depth-range-ok ((depth i64) (b i64-vec) (c i64-vec)) -> bool
+  (if (fx<= depth 0)
+    (and (equal (sk/bloom-count-range b 0 512) (r/Ok 1))
+         (equal (sk/cms-sum-range c 0 64) (r/Ok 1)))
+    (with-arena (arena-depth-range-ok (fx- depth 1) b c))))
+
+;; Verify linear GC64K behavior on a populated w=524288 (16 Mbit) Bloom filter and depth-64 caller with-arena compatibility.
+(def- arena-and-max-bloom-checks () -> bool
+  (let* ((b1 (ok (sk/bloom-add (ok (sk/bloom-new 10000 0.01 42)) 7)))
+         (c1 (ok (sk/cms-add (ok (sk/cms-new 0.01 0.05 42)) 7 1)))
+         (z2m (bytes-from-tvec (u8-vec-make 2097152 0) 0 2097152))
+         (b-max (ok (sk/bloom-deserialize (cat "BLM1" (bytes-u32 524288) (bytes-byte 7) (bytes-u32 13) (bytes-u32 99) z2m))))
+         (k-pop (seq-i64-vec (i64-vec-make 65536 0) 0 0 65536))
+         (b-pop (ok (sk/bloom-add-batch b-max k-pop))))
+    (check (and (arena-depth-range-ok 64 b1 c1)
+                (fx= (at b-pop 1) 524288)
+                (fx= (ok (sk/bloom-count-range b-pop 0 65536)) 65536)
+                (fx= (ok (sk/bloom-count-range b-pop 65536 1024)) (bloom-ref-hits b-pop 65536 66560 0)))
+      "populated w=524288 Bloom count-range stays linear under GC64K and range queries work at with-arena depth 64")))
+
+;; Verify fused ZMM range hashing, CMS w=511 packed 3-row ZMM/4x tails, HLL 8x scatter/pigeon tails, and Bloom columnar ZMM/2-buf query tails.
+(def- zmm-chunk-tail-checks () -> bool
+  (let* ((seed64 18364758544493064720)
+         (c511 (ok (sk/cms-new 0.005324744 0.05 seed64)))
+         (c511-a (ok (sk/cms-add-range c511 -1500 1027)))
+         (c511-b (ok (sk/cms-add-range c511-a -473 1026)))
+         (c511-k (seq-i64-vec (i64-vec-make 1027 0) -1500 0 1027))
+         (c511-ba (ok (sk/cms-add-batch c511 c511-k)))
+         (c511-ref (ok (sk/cms-add-batch c511 (i64-to-box-vec c511-k (vec-make 1027 0) 0 1027))))
+         (h14 (ok (sk/hll-new 14 seed64)))
+         (h14-p (ok (sk/hll-add-range h14 -7000 12303)))
+         (h14-d (ok (sk/hll-add-range h14-p 6000 4103)))
+         (h14-k (seq-i64-vec (i64-vec-make 4103 0) 6000 0 4103))
+         (h14-db (ok (sk/hll-add-batch h14-p h14-k)))
+         (h14-ref (ok (sk/hll-add-batch h14-p (i64-to-box-vec h14-k (vec-make 4103 0) 0 4103))))
+         (b0 (ok (sk/bloom-new 30007 0.01 seed64)))
+         (bk1 (seq-i64-vec (i64-vec-make 65541 0) -500 0 65541))
+         (bk2 (seq-i64-vec (i64-vec-make 65543 0) 65041 0 65543))
+         (b1 (ok (sk/bloom-add-batch b0 bk1)))
+         (b12 (ok (sk/bloom-add-batch b1 bk2)))
+         (bm (ok (sk/bloom-merge b1 (ok (sk/bloom-add-batch b0 bk2)))))
+         (bad-b (put b1 (fx- (len b1) 1) 4294967296)))
+    (check (and (fx= (at c511 1) 511)
+                (equal c511-a c511-ba)
+                (equal c511-a c511-ref)
+                (fx= (ok (sk/cms-sum-range c511-b -1600 2053)) (cms-ref-sum c511-b -1600 453 0))
+                (fx= (at h14-p 2) -1)
+                (equal (ok (sk/hll-serialize h14-d)) (ok (sk/hll-serialize h14-db)))
+                (equal (ok (sk/hll-serialize h14-d)) (ok (sk/hll-serialize h14-ref)))
+                (equal (ok (sk/bloom-serialize b12)) (ok (sk/bloom-serialize bm)))
+                (fx= (ok (sk/bloom-count-range b1 -500 65541)) 65541)
+                (fx= (ok (sk/bloom-count-range b12 -520 517)) (bloom-ref-hits b12 -520 -3 0))
+                (fx= (ok (sk/bloom-count-range b12 -520 1031)) (bloom-ref-hits b12 -520 511 0))
+                (fx= (ok (sk/bloom-count-range b12 -500 131084)) 131084)
+                (r/err-p (sk/bloom-count-range bad-b -500 65543)))
+      "ZMM fused range, CMS w=511 packed 3-row tails, HLL 8x/pigeon tails, and Bloom columnar ZMM/2-buf tails")))
+
 ;; Exactly one marker is returned only after every zero-capability assertion succeeds.
 (def main () -> str
   (if (and (hash-checks) (hll-checks) (cms-checks) (bloom-checks) (batch-checks) (td-checks) (rv-checks)
@@ -744,5 +802,6 @@
            (hll-high-precision-checks) (batch-query-checks) (cms-sum-range-overflow-checks)
            (hll-fast-path-checks) (cms-fast-path-checks) (bloom-fast-path-checks) (hll-dup-batch-size-checks)
            (adversarial-fast-checks) (bloom-i64-and-unroll-checks)
-           (hll-kernel-exact-checks) (unrolled-lane-validation-checks))
+           (hll-kernel-exact-checks) (unrolled-lane-validation-checks)
+           (arena-and-max-bloom-checks) (zmm-chunk-tail-checks))
     "ALL_TESTS_PASSED" "sketch suite failed"))
