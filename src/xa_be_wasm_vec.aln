@@ -1378,7 +1378,7 @@
       (nth 0 dst) (nth 1 dst) (nth 2 dst) kc srm slots (map))))
 ;; Return the treed defining instruction of SSA name `nm`, or nil.
 (def xa-be-wasm-tree-of (nm fx) (let ((tm (get fx "tree"))) (if (null tm) nil (get tm nm))))
-;; Match a treed `l.shl`/`l.shr` half of a 64-bit rotate (`(list kind x k)` with `1 <= k <= 63`), else nil.
+;; Match a treed `l.shl`/`l.shr` half of a 64-bit rotate (`(list kind x cnt)` with `cnt = (imm . k)` or `(var . op)`), else nil.
 (def- xa-be-wasm-rot-half (opnd fx)
   (if (not (eq (xa-air-v-op-tag opnd) 'var))
     nil
@@ -1386,24 +1386,65 @@
       (if (null tr)
         nil
         (let* ((op (str (xa-air-inst-op tr))) (args (xa-air-inst-args tr)) (ds (xa-air-inst-dsts tr)))
-          (if (and (or (equal op "l.shl") (equal op "l.shr"))
-                   (pairp ds) (equal (xa-be-wasm-tyname (xa-air-v-param-type (car ds))) "i64")
-                   (pairp args) (pairp (cdr args))
-                   (eq (xa-air-v-op-tag (car args)) 'var)
-                   (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)
-                   (numberp (xa-air-v-op-arg1 (nth 1 args)))
-                   (>= (xa-air-v-op-arg1 (nth 1 args)) 1) (<= (xa-air-v-op-arg1 (nth 1 args)) 63))
-            (list (if (equal op "l.shl") 'shl 'shr) (car args) (xa-air-v-op-arg1 (nth 1 args)))
-            nil))))))
-;; Match `(l.or|l.xor|l.add (l.shl x k) (l.shr x (64-k)))` over treed shift halves, returning `(x . k)` or nil.
+          (if (not (and (or (equal op "l.shl") (equal op "l.shr"))
+                        (pairp ds) (equal (xa-be-wasm-tyname (xa-air-v-param-type (car ds))) "i64")
+                        (pairp args) (pairp (cdr args)) (eq (xa-air-v-op-tag (car args)) 'var)))
+            nil
+            (let* ((a1 (nth 1 args)) (tg1 (xa-air-v-op-tag a1)) (knd (if (equal op "l.shl") 'shl 'shr)))
+              (cond
+                ((and (eq tg1 'imm-i) (numberp (xa-air-v-op-arg1 a1))
+                      (>= (xa-air-v-op-arg1 a1) 1) (<= (xa-air-v-op-arg1 a1) 63))
+                 (list knd (car args) (cons 'imm (xa-air-v-op-arg1 a1))))
+                ((eq tg1 'var) (list knd (car args) (cons 'var a1)))
+                (t nil)))))))))
+;; Unwrap a treed i64 `(l.and (var base) (imm-i 63))` (in either order) to `(var base)`, else return `opnd`.
+(def- xa-be-wasm-rot-unwrap-m63 (opnd fx)
+  (let ((tr (xa-be-wasm-tree-of (xa-air-v-op-arg1 opnd) fx)))
+    (if (null tr)
+      opnd
+      (let ((as (xa-air-inst-args tr)) (ds (xa-air-inst-dsts tr)))
+        (if (and (equal (str (xa-air-inst-op tr)) "l.and") (pairp ds)
+                 (equal (xa-be-wasm-tyname (xa-air-v-param-type (car ds))) "i64")
+                 (pairp as) (pairp (cdr as)))
+          (cond
+            ((and (eq (xa-air-v-op-tag (car as)) 'var) (equal (nth 1 as) '(imm-i 63))) (car as))
+            ((and (eq (xa-air-v-op-tag (nth 1 as)) 'var) (equal (car as) '(imm-i 63))) (nth 1 as))
+            (t opnd))
+          opnd)))))
+;; Return `k-op` (unwrapping treed `& 63`) when `opnd` is a treed i64 `(l.sub 0|64 k)` or `(l.neg k)`, else nil.
+(def- xa-be-wasm-rot-neg-of (opnd fx)
+  (let ((tr (xa-be-wasm-tree-of (xa-air-v-op-arg1 opnd) fx)))
+    (if (null tr)
+      nil
+      (let ((op (str (xa-air-inst-op tr))) (as (xa-air-inst-args tr)) (ds (xa-air-inst-dsts tr)))
+        (cond
+          ((not (and (pairp ds) (equal (xa-be-wasm-tyname (xa-air-v-param-type (car ds))) "i64") (pairp as))) nil)
+          ((and (equal op "l.neg") (eq (xa-air-v-op-tag (car as)) 'var)) (xa-be-wasm-rot-unwrap-m63 (car as) fx))
+          ((and (equal op "l.sub") (pairp (cdr as)) (eq (xa-air-v-op-tag (car as)) 'imm-i)
+                (or (equal (xa-air-v-op-arg1 (car as)) 0) (equal (xa-air-v-op-arg1 (car as)) 64))
+                (eq (xa-air-v-op-tag (nth 1 as)) 'var))
+           (xa-be-wasm-rot-unwrap-m63 (nth 1 as) fx))
+          (t nil))))))
+;; Match constant (`1..63` under `or`/`xor`/`add`) or variable (`l.or` only, exact at `k mod 64 == 0`) 64-bit rotate,
+;; returning `(list x k-op wop)` or nil.
 (def- xa-be-wasm-rotl-pair (op64 a0 a1 fx)
   (if (not (or (fx= op64 132) (fx= op64 133) (fx= op64 124)))
     nil
     (let* ((h0 (xa-be-wasm-rot-half a0 fx)) (h1 (if (null h0) nil (xa-be-wasm-rot-half a1 fx))))
-      (if (and (not (null h1)) (not (eq (car h0) (car h1)))
-               (equal (nth 1 h0) (nth 1 h1)) (fx= (fx+ (nth 2 h0) (nth 2 h1)) 64))
-        (cons (nth 1 h0) (nth 2 (if (eq (car h0) 'shl) h0 h1)))
-        nil))))
+      (if (or (null h1) (eq (car h0) (car h1)) (not (equal (nth 1 h0) (nth 1 h1))))
+        nil
+        (let ((c0 (nth 2 h0)) (c1 (nth 2 h1)))
+          (cond
+            ((and (eq (car c0) 'imm) (eq (car c1) 'imm) (fx= (fx+ (cdr c0) (cdr c1)) 64))
+             (list (nth 1 h0) (xa-air-iop (cdr (nth 2 (if (eq (car h0) 'shl) h0 h1)))) 137))
+            ((and (fx= op64 132) (eq (car c0) 'var) (eq (car c1) 'var))
+             (cond
+               ((equal (xa-be-wasm-rot-neg-of (cdr c1) fx) (cdr c0))
+                (list (nth 1 h0) (cdr c0) (if (eq (car h0) 'shl) 137 138)))
+               ((equal (xa-be-wasm-rot-neg-of (cdr c0) fx) (cdr c1))
+                (list (nth 1 h0) (cdr c1) (if (eq (car h1) 'shl) 137 138)))
+               (t nil)))
+            (t nil)))))))
 ;; Tail-recursively verify every leaf in worklist `wl` is a treed `l.zext (imm-type "i64") b1` over `l.and`.
 (def- xa-be-wasm-zext-b1-wl-p (wl fx rem)
   (cond
@@ -1450,8 +1491,9 @@
     (cond
       (b1p (let ((r (xa-be-wasm-op2 args 127 fx mc acc))) (list (cons op32 (car r)) (cdr r) 127)))
       ((not (null rot))
-       (let ((r (xa-be-wasm-op (car rot) 126 nil fx mc acc)))
-         (list (cons 137 (xa-obj-wasm-i64-const (cdr rot) (car r))) (cdr r) 126)))
+       (let* ((r0 (xa-be-wasm-op (nth 0 rot) 126 nil fx mc acc))
+              (r1 (xa-be-wasm-op (nth 1 rot) 126 nil fx (cdr r0) (car r0))))
+         (list (cons (nth 2 rot) (car r1)) (cdr r1) 126)))
       ((and (equal dt "i64") (fx= op64 131) (xa-be-wasm-zext-b1-wl-p (list a0 a1) fx 16))
        (let* ((bs (xa-be-wasm-zext-b1-leaves (list a0 a1) fx nil))
               (r (xa-be-wasm-emit-b1-and-i32 bs t fx mc acc)))
