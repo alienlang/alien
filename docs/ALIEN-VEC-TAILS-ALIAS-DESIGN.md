@@ -275,7 +275,7 @@ Aggressive compression planners (hash chains, lazy/optimal matching, skip accele
 
 - **Untrusted Heuristic Planner (Zero Proof Burden):** Arbitrary fast Alien code (such as `plan-lz4-greedy` in `lib/codec_emit.aln`, leaving [`lib/lz4_encode.aln`](../lib/lz4_encode.aln) untouched) produces a flat **`i32-vec`** plan of `(lit-len, dist, match-len)` triples (`3 * n_toks` slots, 12 bytes/token). Using `i32-vec` guarantees every lane lies in `[-2^31, 2^31 - 1]`, strictly inside Alien's 61-bit fixnum domain `[-2^60, 2^60 - 1]` with **zero BigInt allocation and zero narrowing traps**.
 - **Mechanically Extracted True-O(N) Affine `!u8-vec` Validator & Preallocated Wire Serializer (`lib/codec_emit.aln`):** ALL 22 production validation, exact-size calculation, affine `!u8-vec` preallocated in-place `u8-vec-set` LZ4 wire serialization, and atomic Zstd repeat-offset transition functions are extracted directly via `./build/alien-lean` into Lean 4 (`bench/verify/codec/CodecEmitExtracted.lean`). Production calls ONLY extracted functions (zero unextracted fast-path bypass).
-- **Runtime O(N) In-Place Ownership Contract:** Every writer worker (`lz4-write-*`, `lz4-emit-lit-only-u8`, `checked-emit-lz4-u8`) carries affine **`!u8-vec`** parameter and return types, threading the freshly created `(u8-vec-make sz 0)` buffer linearly so Alien lowers `u8-vec-set` to `rt_fbip_u8_vec_set` ([`src/xa_air_rt_w1_data_pvec.aln`](../src/xa_air_rt_w1_data_pvec.aln#L1430)) and PWF-hoisted in-place `l.storex i8`. Under standard (`sandbox == 0`) and `sandbox == 3` modes without active outer arenas, [`rt_w1d_vec_writable`](../src/xa_air_rt_w1_data.aln#L508) returns `1` for freshly allocated nursery, old-gen, and unique large (`rc == 1`, `hdr & 4 != 0`) objects, giving O(1) in-place writes with zero buffer copies (verified empirically before v4: 8 MiB written in 7 ms, > 1.1 GB/s). Under `sandbox == 1`/`2` or non-nursery arena modes where `rt_w1d_vec_writable` disables old-gen mutation, fallback copying applies and linear-time scaling is explicitly scoped to standard/non-sandbox mode.
+- **Runtime O(N) In-Place Ownership Contract:** Every writer worker (`lz4-write-*`, `lz4-emit-lit-only-u8`, `checked-emit-lz4-u8`) carries affine **`!u8-vec`** parameter and return types, threading the freshly created `(u8-vec-make sz 0)` buffer linearly so Alien lowers `u8-vec-set` to `rt_fbip_u8_vec_set` ([`src/xa_air_rt_w1_data_pvec.aln`](../src/xa_air_rt_w1_data_pvec.aln#L1430)) and PWF-hoisted in-place `l.storex i8`. Under standard (`sandbox == 0`) and `sandbox == 3` modes without active outer arenas, [`rt_w1d_vec_writable`](../src/xa_air_rt_w1_data.aln#L502) returns `1` for freshly allocated nursery, old-gen, and unique large (`rc == 1`, `hdr & 4 != 0`) objects, giving O(1) in-place writes with zero buffer copies (verified empirically before v4: 8 MiB written in 7 ms, > 1.1 GB/s). Under `sandbox == 1`/`2` or non-nursery arena modes where `rt_w1d_vec_writable` disables old-gen mutation, fallback copying applies and linear-time scaling is explicitly scoped to standard/non-sandbox mode.
 
 ### 5.2 Empirically Verified 22-Root Extraction Manifest & API (`lib/codec_emit.aln`)
 
@@ -345,23 +345,24 @@ All proofs in proposed `bench/verify/codec/CodecEmitProof.lean` are `Init`-only,
     - When `res.pos < 0`: `res.pos = -1` AND `(res.r1, res.r2, res.r3) = (r1, r2, r3)` atomically (guaranteed unchanged history on failure!).
   - `extracted_zstd_resolve_dist_nonpos_zero`: proves `off_val <= 0 -> zstd_resolve_dist_typed ll off_val r1 r2 r3 = 0`.
   - `extracted_bad_tokens_rejected`: explicit rejection theorems for `dist = 0` with `ml > 0` (preserving valid literal-only sentinel `dist = 0, ml = 0`), `dist > pos`, `dist > max-win`, `ml > n - pos`, `ml < 0`, `off-val <= 0`, `ll == 0, off-val == 3, r1 == 1`, `win = 1024, rem-blk = 1024, rem-lits = 1, ll = 1, ml = 1024` (1 byte over `min(win, 131072)` budget), single-byte mismatch in overlapping RLE period, and LZ4 `< 5` final literals / `< 12` last match start.
-- **14-Mutant Semantic Mutation Gate (`bench/verify/codec/test-codec-mutants.aln`):**
-  - Each well-formed mutant is patched into a scratch copy of `lib/codec_emit.aln`, **re-extracted cleanly through `./build/alien-lean`**, and verified to be killed by a named semantic oracle (zero equivalent mutants):
-    - 13 `_typed` Lean 4 theorem-killed mutants:
-      - `M1`: drop `dist >= 1` in `check-match-meta`.
-      - `M2`: drop `dist <= pos` in `check-match-meta`.
-      - `M3`: drop `dist <= max-win` in `check-match-meta`.
-      - `M5`: drop `n-toks * 3 == plen` (allowing ignored trailing slots).
-      - `M6`: skip comparing the final byte in `bytes-match-at?` (`rem <= 1` instead of `rem <= 0`).
-      - `M7`: allow non-final `(0, 0, 0)` no-op tokens in `validate-plan-loop` (explicitly observed via generic `checked-plan-valid?` where LZ4's no-mid-literal rule cannot mask it).
-      - `M8`: drop `last-ll >= 5` in `lz4-plan-valid?`.
-      - `M9`: drop `last-ll + prev-ml >= 12` in `lz4-plan-valid?`.
+- **15-Mutant Constructive Refutation Gate (`bench/verify/codec/test-codec-mutants.aln`):**
+  - Each well-formed mutant is patched into a scratch copy of `lib/codec_emit.aln`, **re-extracted cleanly through `./build/alien-lean`** (single target root), and verified BOTH to break its named control theorem (`rc != 0`) AND to pass a constructive Lean 4.36.0 refutation witness (`Refute.lean`, `rc == 0`, making equivalent mutants impossible):
+    - 14 `_typed` Lean 4 theorem-killed mutants:
+      - `M1`: relax `(>= dist 1)` to `(>= dist 0)` in `check-match-meta`.
+      - `M2`: relax `(<= dist pos)` to `(<= dist (+ pos 1))` in `check-match-meta`.
+      - `M3`: relax `(<= dist max-win)` to `(<= dist (+ max-win 1))` in `check-match-meta`.
+      - `M5`: relax `(= (* n-toks 3) plen)` to `(<= (* n-toks 3) plen)` in `checked-plan-valid?`.
+      - `M6`: stop byte comparison one byte early (`(<= rem 1)` instead of `(<= rem 0)`) in `bytes-match-at?`.
+      - `M7`: permit non-final `(0, 0, 0)` no-op tokens in `validate-plan-loop` (`(<= (+ idx 1) n-toks)` instead of `(= (+ idx 1) n-toks)`).
+      - `M8`: relax `last-ll >= 5` to `last-ll >= 4` in `lz4-plan-valid?`.
+      - `M9`: relax `last-ll + prev-ml >= 12` to `>= 11` in `lz4-plan-valid?`.
       - `M10`: swap little-endian offset bytes `(hi, lo)` instead of `(lo, hi)` in `lz4-write-seq`.
-      - `M11`: emit continuation byte `254` instead of `255` when `rem >= 255` in `lz4-write-ext`, directly observable at the wire boundary and killed by `lz4_wire_roundtrip_exact` at `rem = 255` (never masked by zero-filled buffer preallocation; terminating-zero overwrite over nonzero memory is additionally proved by `extracted_lz4_write_ext_255_nonzero`).
-      - `M12`: replace `blk-cap = min(win, 131072)` with constant `131072` in `zstd-check-and-step-repeat`, explicitly killed by the constant-cap witness (`win = 1024, rem-blk = 1025, rem-lits = 1, pos = 0, ll = 1, ml = 3, off-val = 4`, history `(1, 4, 8)`, 4 identical source bytes: original rejects on `rem-blk <= blk-cap`, mutant accepts with `pos = 4`).
-      - `M13`: drop the `off-val <= 0 -> 0` guard in `zstd-resolve-dist`, explicitly killed directly by `extracted_zstd_resolve_dist_nonpos_zero`.
-      - `M14`: drop the trailing-literal reservation guard `ml <= rem-blk - rem-lits` in `zstd-check-and-step-repeat`, explicitly killed by `win = 1024, rem-blk = 1024, rem-lits = 1, pos = 0, ll = 1, ml = 1024` (original rejects `1024 > 1023`, mutant accepts past the reserved literal budget).
-    - 1 dual-oracle 61-bit wraparound mutant (`M4`): replace subtraction `(<= lit-len (- n pos))` with wrapping `(<= (fx+ pos lit-len) n)` in `check-lit-span`; explicitly killed BOTH by the Lean 4 `AVal`-model theorem `aval_check_lit_span_no_wrap` AND by a runtime differential test feeding `pos = 10, lit-len = 2^60 - 1` expecting `nil` with zero trap.
+      - `M11`: emit continuation byte `254` instead of `255` when `rem >= 255` in `lz4-write-ext`, directly observable at the wire boundary and killed by `lz4_wire_roundtrip_exact` at `rem = 255` (terminating-zero overwrite over nonzero memory is additionally proved by `extracted_lz4_write_ext_255_nonzero`).
+      - `M12`: replace `blk-cap = min(win, 131072)` with constant `131072` in `zstd-check-and-step-repeat`, explicitly killed by the constant-cap witness (`win = 1024, rem-blk = 1025, rem-lits = 1, pos = 0, ll = 1, ml = 3, off-val = 4`, history `(1, 4, 8)`).
+      - `M13`: relax `off-val <= 0` to `off-val < 0` in `zstd-resolve-dist`, killed directly by `extracted_zstd_resolve_dist_nonpos_zero`.
+      - `M14`: relax trailing-literal reservation `ml <= rem-blk - rem-lits` to `ml <= rem-blk` in `zstd-check-and-step-repeat`, killed by `win = 1024, rem-blk = 1024, rem-lits = 1, pos = 0, ll = 1, ml = 1024`.
+      - `M15`: swap the `ll == 0` repeat-offset cases (`off-val == 1 -> r2` / `off-val == 2 -> r3`) in `zstd-resolve-dist`, killed directly by the non-circular independent RFC 8878 Section 3.1.1.5 spec `rfc8878Dist` (`extracted_zstd_resolve_dist_rfc8878` & `extracted_zstd_atomic_step_rfc8878`).
+    - 1 dual-oracle 61-bit wraparound mutant (`M4`): replace subtraction `(<= lit-len (- n pos))` with wrapping `(<= (fx+ pos lit-len) n)` in `check-lit-span`; killed by (1) Lean 4 `AVal`-model theorem `aval_check_lit_span_no_wrap`, (2) constructive `Refute.lean` witness, AND (3) compiling and running the mutated module at `-O2 --strict-types` on `pos = 10, lit-len = 2^60 - 1` confirming runtime wraparound acceptance vs original rejection.
 
 ---
 

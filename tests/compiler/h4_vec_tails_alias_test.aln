@@ -221,6 +221,14 @@
     "           (o1 (f64-vec-set out i (f64* v 2.0))))\n"
     "      (cell-accum-alias a1 o1 x (fx+ i 1) n))\n"
     "    acc))\n"
+    ";; Pipe-quoted colon-containing parameter names (regression for injective alias-pair dedup keys)\n"
+    "(def colon-alias-go ((|b:x| !f64-vec) (|x:b| !f64-vec) (|b| f64-vec) (|x| f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx< i n)\n"
+    "    (let* ((vx (f64-vec-ref |b| i)) (vy (f64-vec-ref |x| i))\n"
+    "           ((a1 !f64-vec) (f64-vec-set |b:x| 0 (f64+ (f64-vec-ref |b:x| 0) vx)))\n"
+    "           ((a2 !f64-vec) (f64-vec-set |x:b| 0 (f64+ (f64-vec-ref |x:b| 0) vy))))\n"
+    "      (colon-alias-go a1 a2 |b| |x| (fx+ i 1) n))\n"
+    "    |x:b|))\n"
     "(def test-aliased ((h i64)) -> i64\n"
     "  (let* ((v1 (fill-f64-pat (f64-vec-make 33 0.0) 0 33 777))\n"
     "         (x1 (fill-f64-pat (f64-vec-make 33 0.0) 0 33 888))\n"
@@ -234,13 +242,14 @@
     "         (nz3 (ro-coeff-go (f64-vec-make 33 0.0) x1 v1 7 33))\n"
     "         (nz4 (cell-accum-go (f64-vec-make 4 2.0) (f64-vec-make 33 0.0) x1 3 33))\n"
     "         (ubx (unbox-only-f64-go x1 0 33 1.0))\n"
+    "         (cal (colon-alias-go (f64-vec-make 4 0.0) (f64-vec-make 33 1.0) v1 x1 0 33))\n"
     "         ;; Conditional never-taken sentinel must remain untouched (7.5 exact)\n"
     "         (r3 (cell-cond-go (f64-vec-make 4 7.5) (f64-vec-make 33 0.0) x1 999999.0 0 33)))\n"
     "    (if (not (= (f64-vec-ref r3 0) 7.5))\n"
     "      (error \"dirty flag wrote back on never-taken conditional store\")\n"
-    "      (hash-f64 (f64-vec-set (f64-vec-make 1 0.0) 0 ubx) 0 1\n"
+    "      (hash-f64 cal 0 33 (hash-f64 (f64-vec-set (f64-vec-make 1 0.0) 0 ubx) 0 1\n"
     "        (hash-f64 nz4 0 4 (hash-f64 nz3 0 33 (hash-f64 nz2 0 33 (hash-f64 nz1 0 33\n"
-    "          (hash-f64 r2 0 33 (hash-f64 r1 0 33 (hash-f64 r0 0 33 h)))))))))))\n"
+    "          (hash-f64 r2 0 33 (hash-f64 r1 0 33 (hash-f64 r0 0 33 h))))))))))))\n"
     "(def main () -> i64 !io\n"
     "  (let* ((h0 (sweep-n 0 2166136261))\n"
     "         (h-det (test-aliased h0))\n"
@@ -348,6 +357,7 @@
       (assert-has (fn-section ir "__air_lam_cell-cond-go_f64__pwf") "_cpd" t "P2 Mode RMW conditional store emits dirty guard")
       (assert-has (fn-section ir "cell-early-go__pwf") "_cpd" t "P2 Mode RMW early-exit emits dirty-guarded write-back")
       (assert-has (fn-section ir "cell-accum2-go__pwf") "lv-cp-fh" t "P2 Mode RMW promotes 2 same-base cells")
+      (assert-has (fn-section ir "colon-alias-go__pwf") "cp_dj_lv4" t "P2 injective alias-pair keys emit all 5 cp_dj guards on colon names")
       (assert-has (fn-section ir "__air_lam_unbox-only-f64-go_f64") " f64)" t "P2 early f64 unboxing retained without cell-prom/SIMD")
       (assert-has (fn-section ir "__air_lam_unbox-only-f64-go_f64") "lv-cp-fh" nil "P2 unbox-only negative: cell-prom did not fire")
       (assert-has (fn-section ir "__air_lam_unbox-only-f64-go_f64") "(v." nil "P2 unbox-only negative: SIMD did not fire"))
