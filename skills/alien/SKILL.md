@@ -147,6 +147,8 @@ For full-stack service patterns (typed router, `SafeHtml`, MVCC `db.store` owner
 - **IR & Constant-Time Audits (`--verify-ir`, `alien-ir-verify`):**
   - Pass `--verify-ir` when checking non-ACR compiler/optimizer/backend or hot-loop codegen changes.
   - For cryptographic code, annotate audited functions with `;; ct-check:` docblocks, run `build/alien-ir-verify --ct-check-all --file path/to/crypto.aln`, and confirm a nonzero audited function count in `CT-CHECK SUMMARY` (for example [`examples/crypto_ct_verified.aln`](../../examples/crypto_ct_verified.aln)). Audit hand-emitted leaves on a `-g` ELF via `build/alien-ir-verify --ct-leaf <debug.elf> --leaf <sym> --arch x86-64|aarch64` (see [`docs/CRYPTOGRAPHY.md`](../../docs/CRYPTOGRAPHY.md)).
+- **Structured Optimization-Bailout Diagnostics (`--opt-notes`, `--fail-on-opt-fallback`):**
+  - Pass `--opt-notes` (or `--opt-notes --json`, `--opt-notes-fn <spec>`, `--opt-notes-pass <pass>`) on `-O2` builds to see why any of the 8 `-O2` passes bailed out (`0 B` emitted binary overhead), and annotate hot kernels with `;; @opt-hot` + `--fail-on-opt-fallback` to fail CI closed on regressions (see [`docs/ALIEN-OPT-NOTES-DESIGN.md`](../../docs/ALIEN-OPT-NOTES-DESIGN.md)).
 - **Zero-Cost Tracing (`--otel` / `--no-otel`):**
   - Annotate traced functions with `!trace`; compiling with `--no-otel` (the default) erases instrumentation to `0` instructions and `0` bytes (see [`docs/ALIEN-OTEL-GUIDE.md`](../../docs/ALIEN-OTEL-GUIDE.md) and [`docs/ALIEN-OTEL-DESIGN.md`](../../docs/ALIEN-OTEL-DESIGN.md)).
 - **Planned Per-Compile Translation Validation:**

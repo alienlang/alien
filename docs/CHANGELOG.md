@@ -4,6 +4,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`74
 
 **Coverage:** `2026-12-02` through `2026-12-18` (`17` complete days, `5,243` first-parent commits on `main`).
 
+## Notable Landings (2026-12-19, In Progress)
+
+- **[Structured Optimization-Bailout Diagnostics (`--opt-notes` & `--fail-on-opt-fallback`)](ALIEN-OPT-NOTES-DESIGN.md) (`520e624b76`, `a70598047f`):** Added structured `--opt-notes` (text and `--json` `schema_version: 1`), `--opt-notes-fn`, `--opt-notes-pass`, `;; @opt-hot`, and fail-closed `--fail-on-opt-fallback` (exit `2`, zero emitted artifacts) across all 8 `-O2` passes (`sroa`, `ipa`, `licm`, `loop_vec`, `loop_slp`, `bw`, `pwf`, `wide_simd`) and 5 hosted routes with `0 B` emitted binary overhead (`notes-off == notes-on` byte-identical). Clean-room design inspiration credit: [anthropics/rattle](https://github.com/anthropics/rattle) (Anthropic PBC, Apache-2.0; `--notes` and `--no-fallback`); implemented 100% clean-room in pure Alien with zero verbatim copying.
+
 ## Daily Entries (Newest First)
 
 - **[2026-12-18](changelog/2026-12-18.md)** (229 commits): Alien shipped [AlienTrain-GPU](ALIEN-TRAIN-GPU-DESIGN.md) A100/H100 BF16 and Hopper FP8 training, [AlienTouch Kit](TOUCH-KIT.md), Waves 2-4 of [OpenTelemetry](ALIEN-OTEL-GUIDE.md) (thanks to [@richardhp](https://github.com/richardhp) for [#5](https://github.com/alienlang/alien/issues/5)), [Dual-Body Verified Hardware Leaves](VERIFIED-HARDWARE-LEAVES.md), overlapping vector tails and alias-guarded cell promotion, and a Lean 4.36.0 x86-64 Tier-1 model (clean-room inspiration credited to [anthropics/rattle](https://github.com/anthropics/rattle)). Broad compiler and stdlib gains swept 7/7 on [`bench/wasm`](../bench/wasm/README.md) vs V8 JIT, hit 12/14 #1 on AWFY (1.61x Clang, 1.51x GCC), and added Rattle permanently to Alien's official benchmarked languages ([`bench/rattle`](../bench/rattle/README.md)).
