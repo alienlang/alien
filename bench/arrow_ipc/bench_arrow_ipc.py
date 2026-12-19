@@ -58,7 +58,7 @@ def main():
         gen(path)
         return
     k = int(sys.argv[3]) if len(sys.argv) > 3 else 7
-    data = pa.py_buffer(open(path, "rb").read()) if mode != "read-file" else None
+    data = pa.py_buffer(open(path, "rb").read()) if mode not in ("read-file", "read-osfile") else None
     table = ipc.open_file(data).read_all() if mode in ("write", "write-lz4") else None
     r0 = resource.getrusage(resource.RUSAGE_SELF)
     ts, check = [], 0
@@ -69,8 +69,8 @@ def main():
     r1 = resource.getrusage(resource.RUSAGE_SELF)
     ts.sort()
     cpu = ((r1.ru_utime + r1.ru_stime) - (r0.ru_utime + r0.ru_stime)) * 1000.0 / k
-    print("RESULT impl=pyarrow mode=%s file=%s iters=%d check=%d median_ms=%.2f min_ms=%.2f cpu_ms=%d rss_kb=%d"
-          % (mode, path, k, check, ts[k // 2] / 1e6, ts[0] / 1e6, cpu, r1.ru_maxrss))
+    print("RESULT impl=pyarrow mode=%s iters=%d check=%d median_ms=%.2f min_ms=%.2f cpu_ms=%d rss_kb=%d file=%s"
+          % (mode, k, check, ts[k // 2] / 1e6, ts[0] / 1e6, cpu, r1.ru_maxrss, path))
 
 
 if __name__ == "__main__":

@@ -18,13 +18,86 @@
     (if (fx< p 0) ""
       (let* ((q (fx+ p (fx+ 2 (len key)))) (e (string-find line " " q))) (sub line q (if (fx< e 0) (len line) e))))))
 
-;; The RESULT line of a command's output, or "".
-(def- result-line ((out str)) -> str
-  (let ((p (string-find out "RESULT " 0))) (if (fx< p 0) "" (let ((e (string-find out "\n" p))) (sub out p (if (fx< e 0) (len out) e))))))
+;; Finds the first line in out that begins with "RESULT " (at offset 0 or immediately after '\n'), or "".
+(def- result-line-at ((out str) (pos i64)) -> str
+  (let ((p (string-find out "RESULT " pos)))
+    (cond
+      ((fx< p 0) "")
+      ((or (fx= p 0) (fx= (byte out (fx- p 1)) 10))
+       (let ((e (string-find out "\n" p))) (sub out p (if (fx< e 0) (len out) e))))
+      (t (result-line-at out (fx+ p 1))))))
 
-;; Runs one benchmark process pinned to cores; returns its RESULT line ("" on failure).
+;; The first line-anchored RESULT line of a command's output (rejecting prefixes like NOT_RESULT), or "".
+(def- result-line ((out str)) -> str (result-line-at out 0))
+
+;; True when s[i..end) is a strict non-negative ASCII decimal matching [0-9]+(\.[0-9]+)?.
+(def- dec-scan? ((s str) (i i64) (end i64) (seen-dot? bool) (seen-dig? bool)) -> bool
+  (if (fx>= i end)
+    seen-dig?
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (dec-scan? s (fx+ i 1) end seen-dot? t))
+        ((and (fx= c 46) (not seen-dot?) seen-dig? (fx< (fx+ i 1) end))
+         (dec-scan? s (fx+ i 1) end t nil))
+        (t nil)))))
+
+;; True when s is a strict non-negative ASCII decimal number (no leading '-', NaN, inf, or empty).
+(def- nonneg-dec? ((s str)) -> bool
+  (and (fx> (len s) 0) (fx<= (len s) 32) (dec-scan? s 0 (len s) nil nil)))
+
+;; Parses space-separated key=val tokens in line[p..end) into a map, treating a trailing "file=..." field as the rest
+;; of the line so benchmark directory paths containing spaces parse cleanly; returns nil on empty/malformed tokens or duplicates.
+(def- parse-result-kvs ((line str) (p i64) (end i64) (acc (map str str))) -> (? (map str str))
+  (cond
+    ((fx>= p end) acc)
+    ((fx= (byte line p) 32) (parse-result-kvs line (fx+ p 1) end acc))
+    ((and (fx<= (fx+ p 5) end) (equal (sub line p (fx+ p 5)) "file="))
+     (if (or (has acc "file") (fx>= (fx+ p 5) end))
+       nil
+       (put acc "file" (sub line (fx+ p 5) end))))
+    (t (let* ((sp (string-find line " " p))
+              (e (if (fx< sp 0) end sp))
+              (tok (sub line p e))
+              (eq (string-find tok "=" 0)))
+         (if (or (fx<= eq 0) (fx>= (fx+ eq 1) (len tok)))
+           nil
+           (let ((k (sub tok 0 eq)) (v (sub tok (fx+ eq 1) (len tok))))
+             (if (has acc k)
+               nil
+               (parse-result-kvs line e end (put acc k v)))))))))
+
+;; True when line starts with "RESULT ", has only well-formed unique key=val tokens (with trailing file= allowing spaces),
+;; and carries valid impl, mode, file, positive integer iters, non-negative integer check, and non-negative numeric
+;; median_ms, cpu_ms, rss_kb (plus valid min_ms/max_ms when present).
+(def- result-valid? ((line str)) -> bool
+  (if (not (s/starts-with line "RESULT "))
+    nil
+    (let ((kvs (parse-result-kvs line 7 (len line) (map))))
+      (if (null kvs)
+        nil
+        (let ((im (get-or kvs "impl" ""))
+              (md (get-or kvs "mode" ""))
+              (fl (get-or kvs "file" ""))
+              (it (get-or kvs "iters" ""))
+              (ck (get-or kvs "check" ""))
+              (ms (get-or kvs "median_ms" ""))
+              (cpu (get-or kvs "cpu_ms" ""))
+              (rss (get-or kvs "rss_kb" ""))
+              (mn (get-or kvs "min_ms" ""))
+              (mx (get-or kvs "max_ms" "")))
+          (and (fx> (len im) 0) (fx> (len md) 0) (fx> (len fl) 0)
+               (fx> (parse-pos-int it) 0)
+               (fx> (len ck) 0) (digits-only? ck 0 (len ck))
+               (nonneg-dec? ms) (nonneg-dec? cpu) (nonneg-dec? rss)
+               (or (fx= (len mn) 0) (nonneg-dec? mn))
+               (or (fx= (len mx) 0) (nonneg-dec? mx))))))))
+
+;; Runs one benchmark process pinned to cores; returns its RESULT line only when exit code is 0 and all metrics parse cleanly.
 (def- run-one ((cores str) (argv (list str))) -> str !exec
-  (let ((res (sh/exec-cmd (append (list "/usr/bin/taskset" "-c" cores) argv) ""))) (result-line (cat (at res 1) (at res 2)))))
+  (let* ((res (sh/exec-cmd (append (list "/usr/bin/taskset" "-c" cores) argv) ""))
+         (rc (at res 0))
+         (line (result-line (cat (at res 1) (at res 2)))))
+    (if (and (fx= rc 0) (fx> (len line) 0) (result-valid? line)) line "")))
 
 ;; One case: a label, the Alien argv tail and the pyarrow argv tail (nil when pyarrow has no counterpart).
 (struct Case (label str) (alien (list str)) (py (? (list str))))
@@ -33,9 +106,9 @@
 (def- cases ((dir str) (k str)) -> (list Case)
   (let ((f (lambda ((n str)) -> str (cat dir "/bench_" n ".arrow"))))
     (list (make-case "read file (plain)" (list "read-file" (f "plain") k) (list "read-file" (f "plain") k))
-          (make-case "read file via OSFile (plain)" (list "read-file" (f "plain") k) (list "read-osfile" (f "plain") k))
+          (make-case "read file via OSFile (plain)" (list "read-osfile" (f "plain") k) (list "read-osfile" (f "plain") k))
           (make-case "read in-memory bytes (plain)" (list "read-bytes" (f "plain") k) (list "read-bytes" (f "plain") k))
-          (make-case "read in-memory bytes + full validation (plain)" (list "read-bytes" (f "plain") k) (list "read-bytes-validate" (f "plain") k))
+          (make-case "read in-memory bytes + full validation (plain)" (list "read-bytes-validate" (f "plain") k) (list "read-bytes-validate" (f "plain") k))
           (make-case "read file (LZ4_FRAME)" (list "read-file" (f "lz4") k) (list "read-file" (f "lz4") k))
           (make-case "read in-memory bytes (LZ4_FRAME)" (list "read-bytes" (f "lz4") k) (list "read-bytes" (f "lz4") k))
           (make-case "read file (ZSTD)" (list "read-file" (f "zstd") k) (list "read-file" (f "zstd") k))
@@ -50,7 +123,7 @@
 (def- rounds ((c Case) (n i64) (cores str) (alien-run str) (py str) (script-a str) (script-p str) (acc-a (list str)) (acc-p (list str)))
   -> (pair (list str) (list str)) !exec
   (if (fx<= n 0) (cons acc-a acc-p)
-    (let* ((ra (run-one cores (append (list alien-run script-a) (case-alien c))))
+    (let* ((ra (run-one cores (append (list alien-run "-O2" script-a) (case-alien c))))
            (rp (if (null (case-py c)) "" (run-one cores (append (list py script-p) (case-py c))))))
       (rounds c (fx- n 1) cores alien-run py script-a script-p (if (equal ra "") acc-a (cons ra acc-a)) (if (equal rp "") acc-p (cons rp acc-p))))))
 
@@ -114,50 +187,90 @@
          "alien_rss_mib" (f64/ (med-field (car r) "rss_kb") 1024.0)
          "pyarrow_rss_mib" (f64/ (med-field (cdr r) "rss_kb") 1024.0))))
 
-;; Runs every case, prints the table, and writes JSON when out-json is non-empty.
+;; Runs every case, prints the table, and writes JSON when out-json is non-empty; fails closed on invalid rounds/iters or empty samples.
 (def- run-all ((dir str) (rounds-n i64) (k str) (cores str) (py str) (repo str) (out-json str)) -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((alien-run (sh/path-join repo "build/alien-run"))
-         (sa (sh/path-join repo "bench/arrow_ipc/bench_arrow_ipc.aln"))
-         (sp (sh/path-join repo "bench/arrow_ipc/bench_arrow_ipc.py"))
-         (lb (loadavg)))
-    (print (cat "load before: " lb "  cores: " cores "  rounds: " (str rounds-n) "  iterations: " k))
-    (print "| case | alien ms | pyarrow ms | alien/pyarrow | alien CPU ms | pyarrow CPU ms | alien RSS MiB | pyarrow RSS MiB |")
-    (print "|---|---|---|---|---|---|---|---|")
-    (let* ((crows (run-cases (cases dir k) rounds-n cores alien-run py sa sp nil))
-           (la (loadavg)))
-      (print (cat "load after: " la))
-      (if (fx> (len out-json) 0)
-        (let* ((tv (map "alien" "-O2"
-                        "python" (probe-ver (list py "--version"))
-                        "pyarrow" (probe-ver (list py "-c" "import pyarrow; print(pyarrow.__version__)"))))
-               (doc (map "schema" 1 "suite" "arrow_ipc"
-                         "timing_method" "interleaved rounds pinned via taskset"
-                         "cpu" (cpu-model) "cpu_pin" cores
-                         "rounds" rounds-n "iterations" (int k) "rows" 3000000
-                         "load_before" lb "load_after" la
-                         "tool_versions" tv
-                         "cases" (apply vec (reverse crows)))))
-          (if (not (sh/write-atomic out-json (cat (json/encode-pretty doc) "\n") nil))
-            (error (cat "failed to write " out-json))
-            (print (cat "[OK] wrote " out-json))))
-        nil)
-      0)))
+  (let ((k-n (parse-pos-int k)))
+    (if (or (fx< rounds-n 1) (fx< k-n 1))
+      (progn (print "ERROR: rounds and iterations must be integers >= 1") 1)
+      (let* ((alien-run (sh/path-join repo "build/alien-run"))
+             (sa (sh/path-join repo "bench/arrow_ipc/bench_arrow_ipc.aln"))
+             (sp (sh/path-join repo "bench/arrow_ipc/bench_arrow_ipc.py"))
+             (lb (loadavg)))
+        (print (cat "load before: " lb "  cores: " cores "  rounds: " (str rounds-n) "  iterations: " k))
+        (print "| case | alien ms | pyarrow ms | alien/pyarrow | alien CPU ms | pyarrow CPU ms | alien RSS MiB | pyarrow RSS MiB |")
+        (print "|---|---|---|---|---|---|---|---|")
+        (let* ((crows (run-cases (cases dir k) rounds-n cores alien-run py sa sp nil))
+               (la (loadavg)))
+          (print (cat "load after: " la))
+          (if (null crows)
+            (progn (print "ERROR: one or more benchmark processes failed or returned incomplete samples") 1)
+            (progn
+              (if (fx> (len out-json) 0)
+                (let* ((tv (map "alien" "-O2"
+                                "python" (probe-ver (list py "--version"))
+                                "pyarrow" (probe-ver (list py "-c" "import pyarrow; print(pyarrow.__version__)"))))
+                       (doc (map "schema" 1 "suite" "arrow_ipc"
+                                 "timing_method" "interleaved rounds pinned via taskset"
+                                 "cpu" (cpu-model) "cpu_pin" cores
+                                 "rounds" rounds-n "iterations" k-n "rows" 3000000
+                                 "load_before" lb "load_after" la
+                                 "tool_versions" tv
+                                 "cases" (apply vec (reverse crows)))))
+                  (if (not (sh/write-atomic out-json (cat (json/encode-pretty doc) "\n") nil))
+                    (error (cat "failed to write " out-json))
+                    (print (cat "[OK] wrote " out-json))))
+                nil)
+              0)))))))
 
-;; Prints one row per case and accumulates JSON case maps.
-(def- run-cases ((cs (list Case)) (n i64) (cores str) (alien-run str) (py str) (sa str) (sp str) (acc (list any))) -> (list any) (!io !exec)
-  (if (null cs) acc
-    (let ((r (rounds (car cs) n cores alien-run py sa sp nil nil)))
-      (print (row (car cs) r))
-      (run-cases (cdr cs) n cores alien-run py sa sp (cons (case-json (car cs) r) acc)))))
-
-;; Extracts --out-json <path> from args, returning (out-json . remaining-positional-args).
-(def- split-out-json ((args (list str)) (out str) (pos (list str))) -> (pair str (list str))
+;; Prints one row per case and accumulates JSON case maps; returns nil on any missing/failed, malformed, or empty sample.
+(def- run-cases ((cs (list Case)) (n i64) (cores str) (alien-run str) (py str) (sa str) (sp str) (acc (list any))) -> (? (list any)) (!io !exec)
   (cond
-    ((null args) (cons out (reverse pos)))
+    ((fx< n 1) nil)
+    ((null cs) acc)
+    (t
+     (let* ((c (car cs)) (r (rounds c n cores alien-run py sa sp nil nil))
+            (a-med (med-field (car r) "median_ms"))
+            (p-med (med-field (cdr r) "median_ms"))
+            (a-ok (and (fx> (len (car r)) 0) (fx= (len (car r)) n) (not (f64< a-med 0.0))))
+            (p-ok (or (null (case-py c)) (and (fx> (len (cdr r)) 0) (fx= (len (cdr r)) n) (not (f64< p-med 0.0))))))
+       (print (row c r))
+       (if (and a-ok p-ok)
+         (run-cases (cdr cs) n cores alien-run py sa sp (cons (case-json c r) acc))
+         (progn (print (cat "FAIL: incomplete or invalid samples for case '" (case-label c) "'")) nil))))))
+
+;; True when every byte of s[i..end) is an ASCII decimal digit '0'..'9'.
+(def- digits-only? ((s str) (i i64) (end i64)) -> bool
+  (or (fx>= i end)
+      (let ((c (byte s i)))
+        (and (fx>= c 48) (fx<= c 57) (digits-only? s (fx+ i 1) end)))))
+
+;; Parses a strictly positive base-10 integer, returning -1 on invalid, empty, or <= 0 input.
+(def- parse-pos-int ((x str)) -> i64
+  (if (or (fx= (len x) 0) (fx> (len x) 9) (not (digits-only? x 0 (len x))))
+    -1
+    (let ((v (int x))) (if (fx>= v 1) v -1))))
+
+;; Extracts --out-json <path>, --rounds <n>, and --iters <n> from args, failing immediately on any missing or invalid
+;; --rounds/--iters value (including empty "") so a later duplicate flag can never mask an earlier bad value.
+(def- parse-flags ((args (list str)) (out str) (r-opt (? str)) (k-opt (? str)) (pos (list str)))
+  -> (tuple str (? str) (? str) (list str) str)
+  (cond
+    ((null args) (vec out r-opt k-opt (reverse pos) ""))
     ((equal (car args) "--out-json")
-     (if (null (cdr args)) (error "--out-json requires a path")
-       (split-out-json (cddr args) (cadr args) pos)))
-    (t (split-out-json (cdr args) out (cons (car args) pos)))))
+     (if (or (null (cdr args)) (fx= (len (cadr args)) 0))
+       (vec out r-opt k-opt (reverse pos) "--out-json requires a non-empty path")
+       (parse-flags (cddr args) (cadr args) r-opt k-opt pos)))
+    ((equal (car args) "--rounds")
+     (if (or (null (cdr args)) (fx< (parse-pos-int (cadr args)) 1))
+       (vec out r-opt k-opt (reverse pos)
+            (cat "--rounds requires an integer >= 1 (got '" (if (null (cdr args)) "" (cadr args)) "')"))
+       (parse-flags (cddr args) out (cadr args) k-opt pos)))
+    ((or (equal (car args) "--iters") (equal (car args) "--iterations"))
+     (if (or (null (cdr args)) (fx< (parse-pos-int (cadr args)) 1))
+       (vec out r-opt k-opt (reverse pos)
+            (cat (car args) " requires an integer >= 1 (got '" (if (null (cdr args)) "" (cadr args)) "')"))
+       (parse-flags (cddr args) out r-opt (cadr args) pos)))
+    (t (parse-flags (cdr args) out r-opt k-opt (cons (car args) pos)))))
 
 ;; Generates data when missing, then runs the table.
 (def- start ((dir str) (n i64) (k str) (cores str) (py str) (repo str) (out-json str)) -> i64 (!io !fs !exec !try)
@@ -166,15 +279,36 @@
       (if (sh/file-p (cat dir "/bench_zstd.arrow")) nil (sh/exec-cmd (list py (sh/path-join repo "bench/arrow_ipc/bench_arrow_ipc.py") "gen" dir) ""))
       (run-all dir n k cores py repo out-json))))
 
-;; Entry point: resolves Python and the repository (the current directory), then starts.
-(def xa-cli-main () (!io !fs !exec !try)
+;; Entry point: validates all flags and rounds/iterations >= 1 fail-closed, resolves Python and repo root, then starts.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((def-out (sh/getenv-or "ALIEN_OUT_JSON" ""))
-         (sp (split-out-json (cdr (sys-argv)) def-out nil))
-         (out-json (car sp))
-         (args (cdr sp))
+         (pf (parse-flags (cdr (sys-argv)) def-out nil nil nil))
+         (out-json (at pf 0))
+         (r-flag (at pf 1))
+         (k-flag (at pf 2))
+         (args (at pf 3))
+         (ferr (at pf 4))
          (dir (if (pairp args) (car args) "/tmp/alien_arrow_ipc_bench"))
-         (n (if (and (pairp args) (pairp (cdr args))) (int (nth 1 args)) 3)) (k (if (fx> (len args) 2) (nth 2 args) "5"))
-         (cores (if (fx> (len args) 3) (nth 3 args) "8-15")) (pe (sh/getenv "ALIEN_PYTHON_BIN"))
-         (py (if (and (stringp pe) (fx> (len pe) 0)) pe (sh/which "python3"))) (repo (sh/cwd)))
-    (if (or (null py) (null repo)) (progn (print "[SKIP] arrow_ipc bench: python3 not found") 0)
-      (start dir n k cores py repo out-json))))
+         (r-str
+           (cond
+             ((not (null r-flag)) r-flag)
+             ((and (pairp args) (pairp (cdr args))) (nth 1 args))
+             (t "3")))
+         (k
+           (cond
+             ((not (null k-flag)) k-flag)
+             ((fx> (len args) 2) (nth 2 args))
+             (t "5")))
+         (n (parse-pos-int r-str))
+         (kn (parse-pos-int k))
+         (cores (if (fx> (len args) 3) (nth 3 args) "8-15"))
+         (pe (sh/getenv "ALIEN_PYTHON_BIN"))
+         (py (if (and (stringp pe) (fx> (len pe) 0)) pe (sh/which "python3")))
+         (repo (sh/cwd)))
+    (cond
+      ((fx> (len ferr) 0) (progn (print (cat "ERROR: " ferr)) 1))
+      ((or (fx< n 1) (fx< kn 1))
+       (progn (print (cat "ERROR: rounds ('" r-str "') and iterations ('" k "') must be integers >= 1")) 1))
+      ((or (null py) (null repo))
+       (progn (print "[SKIP] arrow_ipc bench: python3 not found") 0))
+      (t (start dir n k cores py repo out-json)))))

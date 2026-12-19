@@ -728,88 +728,95 @@
   (def- freeze-sb ((sb !strbuf)) -> str
     (strbuf-to-str sb))
 
-  ;; Computes exact total bytes for a pure multi-block raw-LZ4 bucket (capped at 16 MiB so worker stays inside LOS pool).
-  (def- raw-bucket-cap ((xs (list DecSpec)) (tot i64)) -> i64
-    (if (null xs) tot
-      (let* ((it (car xs)) (s (decspec-src it)) (pos (decspec-pos it)) (end (decspec-end it)) (lim (decspec-lim it)))
-        (bind ((rbp i64) (rtot i64)) (raw-blocks-span s pos end lim)
-          (if (fx>= rbp 0)
-            (let ((t2 (fx+ tot rtot)))
-              (raw-bucket-cap (cdr xs) (if (fx> t2 16777216) 16777216 t2)))
-            (raw-bucket-cap (cdr xs) tot))))))
+  ;; Pre-scanned bucket plan item: kind 0=compressed fast, 1=single raw block (p0=off,p1=len), 2=multi raw blocks (p0=bp,p1=tot), 3=fallback.
+  (struct DecPlan (spec DecSpec) (kind i64) (p0 i64) (p1 i64))
 
-  ;; Streams a bucket of multi-block all-raw LZ4 frames directly into ONE <= 16 MiB !strbuf via AVX2 strbuf-push-slice!
-  ;; and freezes zero-copy via freeze-sb (1 slab, 1x memcpy, zero u8-vec zero-fill, zero 64 KiB sub temps, zero double copy).
-  (def- raw-packed-loop ((xs (list DecSpec)) (sb !strbuf) (cur i64) (cap i64)
-                         (acc (list (tuple i64 i64 (r/Result str str)))))
-    -> (pair str (list (tuple i64 i64 (r/Result str str))))
+  ;; Classifies every DecSpec in a worker bucket in ONE pass (eliminating triple bytes-xxh32 + block-header scans),
+  ;; returning (comp-cap, raw-cap, plans) where both caps stay <= 16 MiB for slab-pool reuse.
+  (def- plan-bucket-dec ((xs (list DecSpec)) (ccap i64) (rcap i64) (acc (list DecPlan))) -> (tuple i64 i64 (list DecPlan))
     (if (null xs)
-      (cons (if (fx= cur 0) "" (freeze-sb sb)) (reverse acc))
-      (let* ((it (car xs)) (s (decspec-src it)) (pos (decspec-pos it)) (end (decspec-end it)) (lim (decspec-lim it)))
-        (if (not (range-ok? s pos end))
-          (raw-packed-loop (cdr xs) sb cur cap (cons (vec -1 0 (r/Err "arrow: LZ4 input range out of bounds")) acc))
-          (bind ((rbp i64) (rtot i64)) (raw-blocks-span s pos end lim)
-            (if (and (fx>= rbp 0) (fx<= rtot (fx- cap cur)))
-              (let (((sb2 !strbuf) (if (fx= rtot 0) sb (copy-raw-blocks-sb! s rbp end sb))))
-                (raw-packed-loop (cdr xs) sb2 (fx+ cur rtot) cap (cons (vec cur rtot (r/Ok "")) acc)))
-              (raw-packed-loop (cdr xs) sb cur cap
-                (cons (vec -1 0 (frame-decompress-range s pos end lim)) acc))))))))
-
-  ;; Computes packed !u8-vec arena size ONLY for compressed LZ4 frames in a worker bucket (capped at 16 MiB).
-  (def- bucket-cap-dec ((xs (list DecSpec)) (tot i64)) -> i64
-    (if (null xs)
-      tot
+      (vec ccap rcap (reverse acc))
       (let* ((it (car xs))
              (s (decspec-src it))
              (pos (decspec-pos it))
              (end (decspec-end it))
-             (clen (fx- end pos))
-             (lim (decspec-lim it)))
-        (bind ((rq i64) (_rn i64)) (raw-frame-span s pos end lim)
-          (if (fx>= rq 0)
-            (bucket-cap-dec (cdr xs) tot)
-            (bind ((rbp i64) (_rtot i64)) (raw-blocks-span s pos end lim)
-              (cond
-                ((fx>= rbp 0) (bucket-cap-dec (cdr xs) tot))
-                ((and (range-ok? s pos end) (fx> lim 0) (fx<= lim 16777216) (fx>= clen 11)
-                      (fx<= lim (fxshl clen 6)) (fast-frame? s pos end))
-                 (let ((t2 (fx+ tot lim)))
-                   (bucket-cap-dec (cdr xs) (if (fx> t2 16777216) 16777216 t2))))
-                (t (bucket-cap-dec (cdr xs) tot)))))))))
+             (lim (decspec-lim it))
+             (clen (fx- end pos)))
+        (cond
+          ((not (range-ok? s pos end))
+           (plan-bucket-dec (cdr xs) ccap rcap (cons (make-decplan it 3 -1 0) acc)))
+          ((is-raw-blocks-frame? s pos end)
+           (bind ((rq i64) (rn i64)) (raw-frame-span s pos end lim)
+             (if (fx>= rq 0)
+               (plan-bucket-dec (cdr xs) ccap rcap (cons (make-decplan it 1 rq rn) acc))
+               (bind ((rbp i64) (rtot i64)) (raw-blocks-span s pos end lim)
+                 (if (fx>= rbp 0)
+                   (let ((r2 (fx+ rcap rtot)))
+                     (plan-bucket-dec (cdr xs) ccap (if (fx> r2 16777216) 16777216 r2) (cons (make-decplan it 2 rbp rtot) acc)))
+                   (plan-bucket-dec (cdr xs) ccap rcap (cons (make-decplan it 3 0 0) acc)))))))
+          ((and (fx> lim 0) (fx<= lim 16777216) (fx>= clen 11) (fx<= lim (fxshl clen 6)) (fast-frame? s pos end))
+           (let ((c2 (fx+ ccap lim)))
+             (plan-bucket-dec (cdr xs) (if (fx> c2 16777216) 16777216 c2) rcap (cons (make-decplan it 0 0 0) acc))))
+          (t
+           (plan-bucket-dec (cdr xs) ccap rcap (cons (make-decplan it 3 0 0) acc)))))))
 
-  ;; Decompresses a worker bucket of compressed LZ4 frames into ONE <= 16 MiB packed !u8-vec (1 bytes-from-tvec).
-  (def- dec-packed-loop ((xs (list DecSpec)) (dst !u8-vec) (cur i64)
+  ;; Streams a pre-scanned bucket of multi-block all-raw LZ4 frames directly into ONE <= 16 MiB !strbuf via AVX2
+  ;; strbuf-push-slice! and freezes zero-copy via freeze-sb (1 scan, 1 slab, 1x memcpy, zero u8-vec zero-fill).
+  (def- raw-packed-loop ((ps (list DecPlan)) (sb !strbuf) (cur i64) (cap i64)
                          (acc (list (tuple i64 i64 (r/Result str str)))))
     -> (pair str (list (tuple i64 i64 (r/Result str str))))
-    (if (null xs)
-      (cons (if (fx= cur 0) "" (bytes-from-tvec dst 0 cur)) (reverse acc))
-      (let* ((it (car xs)) (s (decspec-src it)) (pos (decspec-pos it)) (end (decspec-end it)) (lim (decspec-lim it)))
-        (if (not (range-ok? s pos end))
-          (dec-packed-loop (cdr xs) dst cur (cons (vec -1 0 (r/Err "arrow: LZ4 input range out of bounds")) acc))
-          (bind ((rq i64) (rn i64)) (raw-frame-span s pos end lim)
-            (if (fx>= rq 0)
-              (dec-packed-loop (cdr xs) dst cur
-                (cons (vec -1 0 (r/Ok (if (fx= rn 0) "" (sub s rq (fx+ rq rn))))) acc))
-              (bind ((rbp i64) (rtot i64)) (raw-blocks-span s pos end lim)
-                (if (fx>= rbp 0)
-                  (let ((raw-str (if (fx= rtot 0) "" (freeze-sb (copy-raw-blocks-sb! s rbp end (strbuf-new rtot))))))
-                    (dec-packed-loop (cdr xs) dst cur (cons (vec -1 0 (r/Ok raw-str)) acc)))
-                  (let* (((d2 !u8-vec) (dec-one-at dst cur s pos end lim))
-                         (st (u8-vec-u32-at d2 (fx- (u8-vec-len d2) 4))))
-                    (if (fx< st 2147483648)
-                      (dec-packed-loop (cdr xs) d2 st (cons (vec cur (fx- st cur) (r/Ok "")) acc))
-                      (dec-packed-loop (cdr xs) d2 cur
-                        (cons (vec -1 0 (lz4/frame-decompress-limit (sub s pos end) lim)) acc))))))))))))
+    (if (null ps)
+      (cons (if (fx= cur 0) "" (freeze-sb sb)) (reverse acc))
+      (let* ((pl (car ps)) (it (decplan-spec pl)) (k (decplan-kind pl))
+             (s (decspec-src it)) (pos (decspec-pos it)) (end (decspec-end it)) (lim (decspec-lim it)))
+        (cond
+          ((and (fx= k 2) (fx<= (decplan-p1 pl) (fx- cap cur)))
+           (let* ((rtot (decplan-p1 pl))
+                  ((sb2 !strbuf) (if (fx= rtot 0) sb (copy-raw-blocks-sb! s (decplan-p0 pl) end sb))))
+             (raw-packed-loop (cdr ps) sb2 (fx+ cur rtot) cap (cons (vec cur rtot (r/Ok "")) acc))))
+          ((fx= k 1)
+           (let ((rq (decplan-p0 pl)) (rn (decplan-p1 pl)))
+             (raw-packed-loop (cdr ps) sb cur cap (cons (vec -1 0 (r/Ok (if (fx= rn 0) "" (sub s rq (fx+ rq rn))))) acc))))
+          ((fx< (decplan-p0 pl) 0)
+           (raw-packed-loop (cdr ps) sb cur cap (cons (vec -1 0 (r/Err "arrow: LZ4 input range out of bounds")) acc)))
+          (t
+           (raw-packed-loop (cdr ps) sb cur cap (cons (vec -1 0 (frame-decompress-range s pos end lim)) acc)))))))
 
-  ;; Decompresses a worker bucket of DecSpec LZ4 jobs into ONE <= 16 MiB packed string + slice descriptors:
-  ;; pure multi-block raw buckets stream into ONE zero-fill-free !strbuf (freeze-sb); compressed buckets pack into ONE !u8-vec
-  ;; (always allocating at least 48 bytes so dec-one-at can record fallback status safely even when cap == 0).
+  ;; Decompresses a pre-scanned worker bucket of compressed LZ4 frames into ONE <= 16 MiB packed !u8-vec (1 bytes-from-tvec).
+  (def- dec-packed-loop ((ps (list DecPlan)) (dst !u8-vec) (cur i64)
+                         (acc (list (tuple i64 i64 (r/Result str str)))))
+    -> (pair str (list (tuple i64 i64 (r/Result str str))))
+    (if (null ps)
+      (cons (if (fx= cur 0) "" (bytes-from-tvec dst 0 cur)) (reverse acc))
+      (let* ((pl (car ps)) (it (decplan-spec pl)) (k (decplan-kind pl))
+             (s (decspec-src it)) (pos (decspec-pos it)) (end (decspec-end it)) (lim (decspec-lim it)))
+        (cond
+          ((fx= k 0)
+           (let* (((d2 !u8-vec) (dec-one-at dst cur s pos end lim))
+                  (st (u8-vec-u32-at d2 (fx- (u8-vec-len d2) 4))))
+             (if (fx< st 2147483648)
+               (dec-packed-loop (cdr ps) d2 st (cons (vec cur (fx- st cur) (r/Ok "")) acc))
+               (dec-packed-loop (cdr ps) d2 cur (cons (vec -1 0 (lz4/frame-decompress-limit (sub s pos end) lim)) acc)))))
+          ((fx= k 1)
+           (let ((rq (decplan-p0 pl)) (rn (decplan-p1 pl)))
+             (dec-packed-loop (cdr ps) dst cur (cons (vec -1 0 (r/Ok (if (fx= rn 0) "" (sub s rq (fx+ rq rn))))) acc))))
+          ((fx= k 2)
+           (let* ((rtot (decplan-p1 pl))
+                  (raw-str (if (fx= rtot 0) "" (freeze-sb (copy-raw-blocks-sb! s (decplan-p0 pl) end (strbuf-new rtot))))))
+             (dec-packed-loop (cdr ps) dst cur (cons (vec -1 0 (r/Ok raw-str)) acc))))
+          ((fx< (decplan-p0 pl) 0)
+           (dec-packed-loop (cdr ps) dst cur (cons (vec -1 0 (r/Err "arrow: LZ4 input range out of bounds")) acc)))
+          (t
+           (dec-packed-loop (cdr ps) dst cur (cons (vec -1 0 (lz4/frame-decompress-limit (sub s pos end) lim)) acc)))))))
+
+  ;; Decompresses a worker bucket of DecSpec LZ4 jobs in a single scan into ONE <= 16 MiB packed string + slice descriptors:
+  ;; pure multi-block raw buckets stream into ONE zero-fill-free !strbuf (freeze-sb); compressed buckets pack into ONE !u8-vec.
   (def decompress-bucket-packed ((xs (list DecSpec)))
     -> (pair str (list (tuple i64 i64 (r/Result str str))))
-    (let ((cap (bucket-cap-dec xs 0)))
-      (if (fx= cap 0)
-        (let ((rcap (raw-bucket-cap xs 0)))
-          (if (fx> rcap 0)
-            (raw-packed-loop xs (strbuf-new rcap) 0 rcap nil)
-            (dec-packed-loop xs (u8-vec-make 48 0) 0 nil)))
-        (dec-packed-loop xs (u8-vec-make (fx+ cap 48) 0) 0 nil)))))
+    (let* ((pl (plan-bucket-dec xs 0 0 nil))
+           (ccap (at pl 0)) (rcap (at pl 1)) (ps (at pl 2)))
+      (if (fx= ccap 0)
+        (if (fx> rcap 0)
+          (raw-packed-loop ps (strbuf-new rcap) 0 rcap nil)
+          (dec-packed-loop ps (u8-vec-make 48 0) 0 nil))
+        (dec-packed-loop ps (u8-vec-make (fx+ ccap 48) 0) 0 nil)))))

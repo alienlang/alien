@@ -974,6 +974,300 @@
                             (fx>= (string-find db-proj "C 2:" 0) 0))))
     (and cc-ok meta-dump-ok)))
 
+;; Builds an n-row utf8 + int64 batch (when corrupt-idx >= 0, swaps offsets corrupt-idx and corrupt-idx+1).
+(def- mk-scan-batch ((n i64) (corrupt-idx i64)) -> m/Batch
+  (let* ((ib (pack-i64-seq 0 n (strbuf-new (fxshl n 3))))
+         (ob (pack-u32-offs 0 n corrupt-idx (strbuf-new (fxshl (fx+ n 1) 2))))
+         (db (bytes-from-tvec (u8-vec-make n 97) 0 n))
+         (ia (m/make-array (m/TInt 64 t) n 0 (m/empty-buf) (m/make-buf ib 0 (len ib)) (m/empty-buf) (vec) nil))
+         (sa (m/make-array (m/TUtf8) n 0 (m/empty-buf) (m/make-buf ob 0 (len ob)) (m/make-buf db 0 (len db)) (vec) nil)))
+    (m/make-batch n (vec ia sa) (vec 0 1))))
+
+;; Packs 0..n-1 as 8-byte little-endian integers into sb.
+(def- pack-i64-seq ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (pack-i64-seq (fx+ i 1) n (strbuf-push-u64! sb i))))
+
+;; Packs 0..n as 4-byte offsets (injecting one decreasing pair at corrupt-idx when >= 0).
+(def- pack-u32-offs ((i i64) (n i64) (corrupt-idx i64) (sb !strbuf)) -> str
+  (if (fx> i n) (strbuf-to-str sb)
+    (let ((v (cond ((and (fx>= corrupt-idx 0) (fx= i corrupt-idx)) (fx+ i 1))
+                   ((and (fx>= corrupt-idx 0) (fx= i (fx+ corrupt-idx 1))) corrupt-idx)
+                   (t i))))
+      (pack-u32-offs (fx+ i 1) n corrupt-idx (strbuf-push-u32! sb v)))))
+
+;; Concatenates a list of output parts into one string.
+(def- join-parts ((ps (list str))) -> str (bytes-concat ps))
+
+;; Builds a moderately compressible n-byte string (< 64x LZ4 ratio) for fast-path bucket tests.
+(def- mk-mod-str ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-mod-str (fx+ i 1) n (strbuf-push-byte! sb (fx+ 33 (fxmod (fx* i 37) 90))))))
+
+;; Verifies structural vs full validation, parallel validate-batches-parallel (>131k rows), 8 MiB parallel to-parts,
+;; and single-scan LZ4 decompress-bucket-packed across mixed raw/compressed/fallback specs.
+(def- structural-parallel-and-bucket-check? () -> bool
+  (let* ((sc (w/schema (list (w/field "x" (m/TInt 64 t) nil nil) (w/field "s" (m/TUtf8) nil nil)) nil))
+         (b0 (mk-scan-batch 36000 -1))
+         (bs4 (list b0 b0 b0 b0))
+         ;; Write 4 x 36,000 = 144,000 rows (>= 131,072 parallel validation threshold!) in plain and LZ4_FRAME.
+         (p-ok (match (w/write-file-parts sc bs4 (w/make-options -1 8 nil 67108864)) ((r/Ok ps) (join-parts ps)) (_ "")))
+         (z-ok (match (w/write-file-parts sc bs4 (w/make-options 0 8 nil 67108864)) ((r/Ok ps) (join-parts ps)) (_ "")))
+         (st-p (a/read-ipc-structural p-ok))
+         (fl-p (a/read-ipc p-ok))
+         (st-z (a/read-ipc-structural z-ok))
+         (fl-z (a/read-ipc z-ok))
+         (val-ok (match st-p ((r/Ok tb) (r/ok-p (a/validate-table tb))) (_ nil)))
+         ;; Structural reader still rejects truncated, bad-magic, and short-buffer files.
+         (bad-magic (r/err-p (a/read-ipc-structural "NOTARROW1234567890")))
+         (bad-trunc (r/err-p (a/read-ipc-structural (sub p-ok 0 (fx- (len p-ok) 12)))))
+         ;; Inject a decreasing offset into batch 3's utf8 offsets buffer inside a structurally valid table.
+         (bad-tb (a/make-table sc (list b0 b0 b0 (mk-scan-batch 36000 100)) nil))
+         (bad-arr (at (m/batch-columns (mk-scan-batch 36000 100)) 1))
+         (bad-val (r/err-p (a/validate-table bad-tb)))
+         (bad-write (r/err-p (w/write-file-parts sc (list b0 b0 b0 (mk-scan-batch 36000 100)) (w/make-options -1 8 nil 67108864))))
+         ;; Safe accessor returns "" on decreasing offset span [101, 100) with zero UB.
+         (safe-acc (and (equal (a/bytes-at bad-arr 100) "") (equal (a/bytes-span bad-arr 100) (cons 0 0))
+                        (equal (a/bytes-at bad-arr 0) "a")))
+         ;; Single-scan decompress-bucket-packed on mixed fast compressed + high-ratio fallback + bad/OOB specs.
+         (c-src (mk-mod-str 0 4096 (strbuf-new 4096)))
+         (c-fr (match (z4/frame c-src) ((r/Ok x) x) (_ "")))
+         (hi-src (bytes-from-tvec (u8-vec-make 4096 66) 0 4096))
+         (hi-fr (match (z4/frame hi-src) ((r/Ok x) x) (_ "")))
+         (bk (z4/decompress-bucket-packed (list (z4/make-decspec c-fr 0 (len c-fr) 4096)
+                                                (z4/make-decspec hi-fr 0 (len hi-fr) 4096)
+                                                (z4/make-decspec "bad" 0 3 4096)
+                                                (z4/make-decspec c-fr 100 50 4096))))
+         (bk-items (cdr bk))
+         (bk-ok (and (fx= (len bk-items) 4)
+                     (fx>= (at (car bk-items) 0) 0)
+                     (fx= (at (car bk-items) 1) 4096)
+                     (equal (sub (car bk) (at (car bk-items) 0) (fx+ (at (car bk-items) 0) 4096)) c-src)
+                     (match (at (car (cdr bk-items)) 2) ((r/Ok y) (equal y hi-src)) (_ nil))
+                     (r/err-p (at (car (cdr (cdr bk-items))) 2))
+                     (r/err-p (at (car (cdr (cdr (cdr bk-items)))) 2)))))
+    (and (fx> (len p-ok) 0) (fx> (len z-ok) 0)
+         (r/ok-p st-p) (r/ok-p fl-p) (r/ok-p st-z) (r/ok-p fl-z) val-ok
+         bad-magic bad-trunc bad-val bad-write safe-acc bk-ok
+         (match st-p
+           ((r/Ok tb)
+            (let ((c0 (at (m/batch-columns (car (a/table-batches tb))) 0))
+                  (c1 (at (m/batch-columns (car (a/table-batches tb))) 1)))
+              (and (fx= (len (a/table-batches tb)) 4)
+                   (= (a/int-at c0 0) 0) (= (a/int-at c0 35999) 35999)
+                   (equal (a/bytes-at c1 0) "a") (equal (a/bytes-at c1 35999) "a"))))
+           (_ nil)))))
+
+;; True when any string in ps is pointer-identical (eq) to target.
+(def- has-eq-part? ((ps (list str)) (target str)) -> bool
+  (cond
+    ((null ps) nil)
+    ((eq (car ps) target) t)
+    (t (has-eq-part? (cdr ps) target))))
+
+;; Builds a string from a list of byte values.
+(def- bytes-of ((bs (list i64)) (sb !strbuf)) -> str
+  (if (null bs) (strbuf-to-str sb) (bytes-of (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+;; Builds a 2-row Utf8 array from explicit offsets and raw data bytes (with optional validity bitmap & null count).
+(def- raw-utf8-arr ((n i64) (nulls i64) (vbuf m/Buf) (offs (list i64)) (data str)) -> m/Array
+  (let* ((ob (pack-explicit-u32 offs (strbuf-new (fxshl (len offs) 2)))))
+    (m/make-array (m/TUtf8) n nulls vbuf (m/make-buf ob 0 (len ob)) (m/make-buf data 0 (len data)) (vec) nil)))
+
+;; Packs explicit 32-bit integers little-endian into sb.
+(def- pack-explicit-u32 ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (pack-explicit-u32 (cdr xs) (strbuf-push-u32! sb (car xs)))))
+
+;; Repeats a Batch b k times into a list.
+(def- rep-batch ((b m/Batch) (k i64) (acc (list m/Batch))) -> (list m/Batch)
+  (if (fx<= k 0) acc (rep-batch b (fx- k 1) (cons b acc))))
+
+;; Verifies nested dictionary chunk validation in writer, O(1) dict-chunk dedup & schema/length checks in
+;; validate-table, list-span child bounds, whole-string zero-copy preservation across the 8 MiB parallel emit
+;; threshold, and strict UTF-8 + popcnt null-count validate-table-full.
+(def- audit-seal-check? () -> bool
+  (let* ((bad-u (raw-utf8-arr 2 0 (m/empty-buf) (list 0 2 1) "ab"))
+         ;; 1. Corrupt Dictionary<Struct<Utf8>> and Dictionary<List<Utf8>> rejected by write-file / write-file-parts / write-stream.
+         (st-f (w/dict-field "ds" (m/TStruct) (m/TInt 32 t) 1 nil (list (w/field "u" (m/TUtf8) nil nil))))
+         (st-sc (w/schema (list st-f) nil))
+         (bad-st-chunk (m/make-array (m/TStruct) 2 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec bad-u) nil))
+         (idx2 (pack-explicit-u32 (list 0 1) (strbuf-new 8)))
+         (bad-ds-arr (m/make-array (m/TStruct) 2 0 (m/empty-buf) (m/make-buf idx2 0 8) (m/empty-buf) (vec)
+                                   (m/make-dict 1 (m/TInt 32 t) (vec bad-st-chunk) 2)))
+         (bad-ds-b (w/batch 2 (list bad-ds-arr)))
+         (li-f (w/dict-field "dl" (m/TList) (m/TInt 32 t) 2 nil (list (w/field "item" (m/TUtf8) nil nil))))
+         (li-sc (w/schema (list li-f) nil))
+         (lo2 (pack-explicit-u32 (list 0 1 2) (strbuf-new 12)))
+         (bad-li-chunk (m/make-array (m/TList) 2 0 (m/empty-buf) (m/make-buf lo2 0 12) (m/empty-buf) (vec bad-u) nil))
+         (bad-dl-arr (m/make-array (m/TList) 2 0 (m/empty-buf) (m/make-buf idx2 0 8) (m/empty-buf) (vec)
+                                   (m/make-dict 2 (m/TInt 32 t) (vec bad-li-chunk) 2)))
+         (bad-dl-b (w/batch 2 (list bad-dl-arr)))
+         (h1-ok (and (r/err-p (w/write-file st-sc (list bad-ds-b) (w/default-options)))
+                     (r/err-p (w/write-file-parts st-sc (list bad-ds-b) (w/default-options)))
+                     (r/err-p (w/write-stream st-sc (list bad-ds-b) (w/default-options)))
+                     (r/err-p (w/write-file li-sc (list bad-dl-b) (w/default-options)))
+                     (r/err-p (w/write-stream li-sc (list bad-dl-b) (w/default-options)))))
+         ;; 2. list-span child length bounds checks on TList, TLargeList, TMap, TFixedList.
+         (child2 (arr (w/int-array (m/TInt 32 t) (list 10 20) nil)))
+         (oob-lo32 (pack-explicit-u32 (list 0 10) (strbuf-new 8)))
+         (oob-lo64 (strbuf-to-str (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 16) 0) 10)))
+         (oob-list (m/make-array (m/TList) 1 0 (m/empty-buf) (m/make-buf oob-lo32 0 8) (m/empty-buf) (vec child2) nil))
+         (oob-llist (m/make-array (m/TLargeList) 1 0 (m/empty-buf) (m/make-buf oob-lo64 0 16) (m/empty-buf) (vec child2) nil))
+         (oob-map (m/make-array (m/TMap nil) 1 0 (m/empty-buf) (m/make-buf oob-lo32 0 8) (m/empty-buf) (vec child2) nil))
+         (oob-flist (m/make-array (m/TFixedList 4) 1 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec child2) nil))
+         (list-ok (and (equal (a/list-span oob-list 0) (cons 0 0))
+                       (equal (a/list-span oob-llist 0) (cons 0 0))
+                       (equal (a/list-span oob-map 0) (cons 0 0))
+                       (equal (a/list-span oob-flist 0) (cons 0 0))))
+         ;; 3. validate-table rejects schema/type/column-count/length mismatches and deduplicates dicts across 200 batches.
+         (sc-i64 (w/schema (list (w/field "x" (m/TInt 64 t) nil nil)) nil))
+         (a-i32 (arr (w/int-array (m/TInt 32 t) (list 1 2) nil)))
+         (a-i64 (arr (w/int-array (m/TInt 64 t) (list 1 2) nil)))
+         (val-schema-ok (and (r/err-p (a/validate-table (a/make-table sc-i64 (list (w/batch 2 (list a-i32))) nil)))
+                             (r/err-p (a/validate-table (a/make-table sc-i64 (list (w/batch 2 (list a-i64 a-i64))) nil)))
+                             (r/err-p (a/validate-table (a/make-table sc-i64 (list (w/batch 3 (list a-i64))) nil)))
+                             (r/err-p (a/validate-table (a/make-table sc-i64 (list (w/batch -1 (list a-i64))) nil)))
+                             (r/ok-p (a/validate-table (a/make-table sc-i64 (list (w/batch 2 (list a-i64))) nil)))))
+         (good-u (arr (w/binary-array (m/TUtf8) (list "alpha" "beta") nil)))
+         (d-sc (w/schema (list (w/dict-field "d" (m/TUtf8) (m/TInt 32 t) 9 nil nil)) nil))
+         (d-arr (arr (w/dict-array 9 (m/TInt 32 t) (list 0 1) nil (list good-u))))
+         (dedup-ok (r/ok-p (a/validate-table-full (a/make-table d-sc (rep-batch (w/batch 2 (list d-arr)) 200 nil) nil))))
+         ;; 4. Whole-string zero-copy preservation across the >= 8 MiB parallel to-parts emit threshold.
+         (big-whole (bytes-from-tvec (u8-vec-make 1572864 65) 0 1572864))
+         (sub-src (bytes-from-tvec (u8-vec-make 2359312 66) 0 2359312))
+         (a-sub (m/make-array (m/TInt 64 t) 294912 0 (m/empty-buf) (m/make-buf sub-src 8 2359296) (m/empty-buf) (vec) nil))
+         (a-wh (m/make-array (m/TInt 64 t) 196608 0 (m/empty-buf) (m/make-buf big-whole 0 1572864) (m/empty-buf) (vec) nil))
+         (bs-sub (rep-batch (w/batch 294912 (list a-sub)) 4 nil))
+         (sc-m4 (w/schema (list (w/field "x" (m/TInt 64 t) nil nil)) nil))
+         (m4-ok (match (w/write-file-parts sc-m4 (cons (w/batch 196608 (list a-wh)) bs-sub) (w/make-options -1 8 nil 67108864))
+                  ((r/Ok ps)
+                   (and (has-eq-part? ps big-whole)
+                        (match (a/read-ipc (join-parts ps))
+                          ((r/Ok tb) (fx= (len (a/table-batches tb)) 5))
+                          (_ nil))))
+                  (_ nil)))
+         ;; 5. validate-table-full strict UTF-8 (including straddling C3 | A9 across entries!) and bitmap popcnt null count.
+         (sc-u (w/schema (list (w/field "s" (m/TUtf8) t nil)) nil))
+         (straddle-u (raw-utf8-arr 2 0 (m/empty-buf) (list 0 1 2) (bytes-of (list 195 169) (strbuf-new 2))))
+         (overlong-u (raw-utf8-arr 1 0 (m/empty-buf) (list 0 2) (bytes-of (list 192 175) (strbuf-new 2))))
+         (surrog-u (raw-utf8-arr 1 0 (m/empty-buf) (list 0 3) (bytes-of (list 237 160 128) (strbuf-new 3))))
+         (good-mb (raw-utf8-arr 2 0 (m/empty-buf) (list 0 2 6) (bytes-of (list 195 169 240 159 154 128) (strbuf-new 6))))
+         (v-one-null (m/make-buf (bytes-of (list 253) (strbuf-new 1)) 0 1))
+         (null-bad-utf8 (raw-utf8-arr 2 1 v-one-null (list 0 1 2) (bytes-of (list 97 255) (strbuf-new 2))))
+         (bad-nc-arr (raw-utf8-arr 2 2 v-one-null (list 0 1 2) "ab"))
+         (pad-nc-arr (raw-utf8-arr 2 1 (m/make-buf (bytes-of (list 1) (strbuf-new 1)) 0 1) (list 0 1 2) "ab"))
+         (utf8-nc-ok (and (r/err-p (a/validate-table-full (a/make-table sc-u (list (w/batch 2 (list straddle-u))) nil)))
+                          (r/err-p (a/validate-table-full (a/make-table sc-u (list (w/batch 1 (list overlong-u))) nil)))
+                          (r/err-p (a/validate-table-full (a/make-table sc-u (list (w/batch 1 (list surrog-u))) nil)))
+                          (r/ok-p (a/validate-table-full (a/make-table sc-u (list (w/batch 2 (list good-mb))) nil)))
+                          (r/ok-p (a/validate-table-full (a/make-table sc-u (list (w/batch 2 (list null-bad-utf8))) nil)))
+                          (r/err-p (a/validate-table-full (a/make-table sc-u (list (w/batch 2 (list bad-nc-arr))) nil)))
+                          (r/ok-p (a/validate-table-full (a/make-table sc-u (list (w/batch 2 (list pad-nc-arr))) nil))))))
+    (and h1-ok list-ok val-schema-ok dedup-ok m4-ok utf8-nc-ok)))
+
+;; Builds a 32-bit offsets buffer for n four-byte ASCII entries plus one trailing entry of tail-len bytes.
+(def- build-ascii-plus-tail-offs ((i i64) (n i64) (tail-len i64) (sb !strbuf)) -> str
+  (if (fx> i n)
+    (strbuf-to-str (strbuf-push-u32! sb (fx+ (fx* n 4) tail-len)))
+    (build-ascii-plus-tail-offs (fx+ i 1) n tail-len (strbuf-push-u32! sb (fx* i 4)))))
+
+;; Builds a chain of k delta-dictionary batches where batch j appends chunk c onto the previous chunk vector.
+(def- build-delta-batches ((j i64) (k i64) (id i64) (idx str) (c m/Array) (cs (vec m/Array)) (tot i64) (acc (list m/Batch))) -> (list m/Batch)
+  (if (fx>= j k) (reverse acc)
+    (let* ((cs1 (vec-push cs c)) (tot1 (fx+ tot (m/array-length c)))
+           (da (m/make-array (m/TUtf8) 2 0 (m/empty-buf) (m/make-buf idx 0 8) (m/empty-buf) (vec)
+                             (m/make-dict id (m/TInt 32 t) cs1 tot1))))
+      (build-delta-batches (fx+ j 1) k id idx c cs1 tot1 (cons (w/batch 2 (list da)) acc)))))
+
+;; Builds k batches each slicing 4 bytes from a shared 2 MiB ASCII string to test O(|slice|) bounded UTF-8 scanning.
+(def- build-shared-slice-batches ((j i64) (k i64) (big str) (o2 str) (acc (list m/Batch))) -> (list m/Batch)
+  (if (fx>= j k) (reverse acc)
+    (let ((u (m/make-array (m/TUtf8) 1 0 (m/empty-buf) (m/make-buf o2 0 8) (m/make-buf big (fx* j 4) 4) (vec) nil)))
+      (build-shared-slice-batches (fx+ j 1) k big o2 (cons (w/batch 1 (list u)) acc)))))
+
+;; Verifies Round-2 audit fixes: dict-count cache poisoning (exact & delta) across validate-table/full & writer,
+;; invalid table schema rejection (TInt(7), TList 0 children), O(N) mixed/shared UTF-8, and independent block alignment.
+(def- round2-audit-check? () -> bool
+  (let* ((good-u (arr (w/binary-array (m/TUtf8) (list "alpha" "beta") nil)))
+         (d-sc (w/schema (list (w/dict-field "d" (m/TUtf8) (m/TInt 32 t) 9 nil nil)) nil))
+         (v-cs (vec good-u))
+         (idx-ok (pack-explicit-u32 (list 0 1) (strbuf-new 8)))
+         (idx-bad (pack-explicit-u32 (list 0 50) (strbuf-new 8)))
+         (da-ok (m/make-array (m/TUtf8) 2 0 (m/empty-buf) (m/make-buf idx-ok 0 8) (m/empty-buf) (vec)
+                              (m/make-dict 9 (m/TInt 32 t) v-cs 2)))
+         (da-poison (m/make-array (m/TUtf8) 2 0 (m/empty-buf) (m/make-buf idx-bad 0 8) (m/empty-buf) (vec)
+                                  (m/make-dict 9 (m/TInt 32 t) v-cs 99)))
+         (poison-bs (list (w/batch 2 (list da-ok)) (w/batch 2 (list da-poison))))
+         (poison-tb (a/make-table d-sc poison-bs nil))
+         (da-delta-poison (m/make-array (m/TUtf8) 2 0 (m/empty-buf) (m/make-buf idx-bad 0 8) (m/empty-buf) (vec)
+                                        (m/make-dict 9 (m/TInt 32 t) (vec good-u good-u) 99)))
+         (delta-poison-tb (a/make-table d-sc (list (w/batch 2 (list da-ok)) (w/batch 2 (list da-delta-poison))) nil))
+         (delta-valid-tb (a/make-table d-sc (build-delta-batches 0 64 9 idx-ok good-u (vec) 0 nil) nil))
+         ;; Swapped-prefix forgery [EVIL_0, good_1, good_2] sharing tail pointer good_1 must NEVER bypass validation.
+         (evil-u (raw-utf8-arr 2 0 (m/empty-buf) (list 0 2 1) "ab"))
+         (cs-base2 (vec good-u good-u))
+         (cs-evil-swap (vec evil-u good-u good-u))
+         (da-base2 (m/make-array (m/TUtf8) 2 0 (m/empty-buf) (m/make-buf idx-ok 0 8) (m/empty-buf) (vec)
+                                 (m/make-dict 9 (m/TInt 32 t) cs-base2 4)))
+         (da-evil-swap (m/make-array (m/TUtf8) 2 0 (m/empty-buf) (m/make-buf idx-ok 0 8) (m/empty-buf) (vec)
+                                     (m/make-dict 9 (m/TInt 32 t) cs-evil-swap 6)))
+         (swap-bs (list (w/batch 2 (list da-base2)) (w/batch 2 (list da-evil-swap))))
+         (swap-tb (a/make-table d-sc swap-bs nil))
+         ;; Shorter prefix [good_0] followed by [good_0, good_1] alternating must succeed without cache eviction.
+         (alt-tb (a/make-table d-sc (list (w/batch 2 (list da-base2)) (w/batch 2 (list da-ok))
+                                          (w/batch 2 (list da-base2)) (w/batch 2 (list da-ok))) nil))
+         (cache-ok (and (r/err-p (a/validate-table poison-tb))
+                        (r/err-p (a/validate-table-full poison-tb))
+                        (r/err-p (w/write-file d-sc poison-bs (w/default-options)))
+                        (r/err-p (w/write-stream d-sc poison-bs (w/default-options)))
+                        (r/err-p (a/validate-table delta-poison-tb))
+                        (r/err-p (a/validate-table-full delta-poison-tb))
+                        (r/err-p (a/validate-table swap-tb))
+                        (r/err-p (a/validate-table-full swap-tb))
+                        (r/err-p (w/write-file d-sc swap-bs (w/default-options)))
+                        (r/err-p (w/write-stream d-sc swap-bs (w/default-options)))
+                        (r/ok-p (a/validate-table alt-tb))
+                        (r/ok-p (a/validate-table-full alt-tb))
+                        (r/ok-p (a/validate-table delta-valid-tb))
+                        (r/ok-p (a/validate-table-full delta-valid-tb))))
+         ;; Invalid schema rejection even when array matches forged schema type.
+         (bad-sc1 (m/make-schema (vec (m/make-field "bad7" nil (m/TInt 7 t) nil (vec) nil)) nil))
+         (bad-a1 (m/make-array (m/TInt 7 t) 0 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec) nil))
+         (bad-tb1 (a/make-table bad-sc1 (list (w/batch 0 (list bad-a1))) nil))
+         (bad-sc2 (m/make-schema (vec (m/make-field "badl" nil (m/TList) nil (vec) nil)) nil))
+         (bad-tb2 (a/make-table bad-sc2 nil nil))
+         (schema-ok (and (r/err-p (a/validate-table bad-tb1))
+                         (r/err-p (a/validate-table-full bad-tb1))
+                         (r/err-p (a/validate-table bad-tb2))
+                         (r/err-p (a/validate-table-full bad-tb2))))
+         ;; O(N) mixed UTF-8 (160,000 ASCII rows + 1 trailing non-ASCII valid / invalid), NULL non-ASCII skip,
+         ;; and 1,000 tiny slices over one 2 MiB shared ASCII string.
+         (sc-u (w/schema (list (w/field "s" (m/TUtf8) t nil)) nil))
+         (n-rows 160000)
+         (ascii-body (bytes-from-tvec (u8-vec-make (fx* n-rows 4) 97) 0 (fx* n-rows 4)))
+         (good-tail (bytes-of (list 97 98 99 195 169) (strbuf-new 5)))
+         (bad-tail (bytes-of (list 97 98 99 255) (strbuf-new 4)))
+         (o-good (build-ascii-plus-tail-offs 0 n-rows 5 (strbuf-new (fx* (fx+ n-rows 2) 4))))
+         (o-bad (build-ascii-plus-tail-offs 0 n-rows 4 (strbuf-new (fx* (fx+ n-rows 2) 4))))
+         (d-good (cat ascii-body good-tail))
+         (d-bad (cat ascii-body bad-tail))
+         (a-good (m/make-array (m/TUtf8) (fx+ n-rows 1) 0 (m/empty-buf) (m/make-buf o-good 0 (len o-good))
+                               (m/make-buf d-good 0 (len d-good)) (vec) nil))
+         (a-bad (m/make-array (m/TUtf8) (fx+ n-rows 1) 0 (m/empty-buf) (m/make-buf o-bad 0 (len o-bad))
+                              (m/make-buf d-bad 0 (len d-bad)) (vec) nil))
+         (null-mid (raw-utf8-arr 3 1 (m/make-buf (bytes-of (list 6) (strbuf-new 1)) 0 1)
+                                 (list 0 2 5 7) (bytes-of (list 255 255 97 98 99 195 169) (strbuf-new 7))))
+         (big-2m (bytes-from-tvec (u8-vec-make 2097152 65) 0 2097152))
+         (o-one (pack-explicit-u32 (list 0 4) (strbuf-new 8)))
+         (shared-tb (a/make-table sc-u (build-shared-slice-batches 0 1000 big-2m o-one nil) nil))
+         (utf8-ok (and (r/ok-p (a/validate-table-full (a/make-table sc-u (list (w/batch (fx+ n-rows 1) (list a-good))) nil)))
+                       (r/err-p (a/validate-table-full (a/make-table sc-u (list (w/batch (fx+ n-rows 1) (list a-bad))) nil)))
+                       (r/ok-p (a/validate-table-full (a/make-table sc-u (list (w/batch 3 (list null-mid))) nil)))
+                       (r/ok-p (a/validate-table-full shared-tb))))
+         ;; Independent 8-byte alignment check on block-frame (two odd fields off=1, ml=1 cannot cancel).
+         (align-ok (and (r/err-p (rd/block-frame "0123456789abcdef" (m/make-block 1 1 0) 16 (m/default-limits)))
+                        (r/err-p (rd/block-frame "0123456789abcdef" (m/make-block 1 9 0) 16 (m/default-limits))))))
+    (and cache-ok schema-ok utf8-ok align-ok)))
+
 ;; Entry point.
 (def main () -> str (!io !try)
   (let* ((pure (run-all (list (cons "H2a nested dictionary replacement" (lambda () (nested-replacement?)))
@@ -1001,9 +1295,12 @@
                               (cons "LZ4 reference acceleration and e-2 table fill ratio" (lambda () (lz4-ratio-parity-check?)))
                               (cons "61-bit fixnum wraparound in Arrow Buf/Array accessors" (lambda () (arrow-61bit-wrap-guards?)))
                               (cons "multi-block linked/indep LZ4 frames and 16x/4x offsets" (lambda () (swing234-lz4-and-offsets-check?)))
-                              (cons "high-ratio >64x LZ4 bucket (Opus C1) and raw-blocks bucket" (lambda () (high-ratio-lz4-bucket-and-raw-blocks?)))
+                              (cons "high-ratio >64x LZ4 bucket and raw-blocks bucket" (lambda () (high-ratio-lz4-bucket-and-raw-blocks?)))
                               (cons "IPC hardening (dict-count, schema trunc, O(1)-stack check-schema)" (lambda () (ipc-dict-schema-hardening?)))
-                              (cons "IPC hardening (concat multi-chunk, padded meta bounds, O(D) dump)" (lambda () (ipc-concat-meta-dump-hardening?))))
+                              (cons "IPC hardening (concat multi-chunk, padded meta bounds, O(D) dump)" (lambda () (ipc-concat-meta-dump-hardening?)))
+                              (cons "structural/parallel validate, 8MiB parts & single-scan LZ4 bucket" (lambda () (structural-parallel-and-bucket-check?)))
+                              (cons "audit seal (nested dict writer, list-span, dedup, M4 whole-str, UTF-8/popcnt)" (lambda () (audit-seal-check?)))
+                              (cons "Round-2 audit seal (dict-count poison, delta dedup, schema, O(N) UTF-8, align)" (lambda () (round2-audit-check?))))
                         t))
          (h6 (report "H6 builder raises" (builder-raises?))) (h7 (report "H7 vector shapes" (vector-shapes?)))
          (m2 (report "M2 decimal precision" (decimal-precision?))) (m3 (report "M3 list offsets" (list-offsets?))))

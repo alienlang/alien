@@ -9,9 +9,13 @@
   (import arrow_ipc_lz4 :as z4)
   (import lz4 :as lz4)
   (import zstd :as zstd)
-  (export Frame EndOfStream Framed read-frame block-frame Dicts empty-dicts dict-fields value-field load-batch load-dictionary
-          Job job-cost run-job run-jobs plan-batch plan-dictionary
-          validate-array validate-tree bit-set? index-at offset-at buf-ok?)
+  (export Frame EndOfStream Framed read-frame block-frame Dicts empty-dicts dict-fields value-field
+          load-batch load-batch-structural load-dictionary
+          Job make-job job-src job-cost run-job run-jobs plan-batch plan-dictionary
+          validate-array validate-array-nodict validate-array-structural validate-array-structural-nodict
+          validate-array-full validate-array-full-nodict validate-tree validate-tree-full
+          validate-batches-parallel validate-batches-parallel-full
+          DictSeen dict-total dict-chunks-sum dict-cache-check dict-cache-update schema-totals bitmap-bytes bit-set? index-at offset-at buf-ok?)
 
   ;; Sequential Result binder: binds each (var expr) to the Ok payload and returns the first Err unchanged.
   (defmacro ok-let (bnds body)
@@ -53,7 +57,8 @@
   ;; and flatbuffer inside the declared metadata length, the body right after it with exactly the declared length.
   (def block-frame ((s str) (b m/Block) (limit i64) (lim m/Limits)) -> (r/Result Frame str)
     (let ((o (m/block-offset b)) (ml (m/block-meta b)) (bl (m/block-body b)))
-      (cond ((not (fx= (fxand (fxor o (fxor ml bl)) 7) 0)) (r/Err "arrow: unaligned file block"))
+      (cond ((or (not (fx= (fxand o 7) 0)) (not (fx= (fxand ml 7) 0)) (not (fx= (fxand bl 7) 0)))
+             (r/Err "arrow: unaligned file block"))
             ((or (fx< o 0) (fx< bl 0) (fx< limit 0) (fx> limit (len s))
                  (fx< ml 8) (fx> ml (m/limits-metadata lim)) (fx> o limit) (fx> ml (fx- limit o)) (fx> bl (fx- (fx- limit o) ml)))
              (r/Err "arrow: file block out of bounds"))
@@ -72,19 +77,19 @@
   (struct Body (src str) (start i64) (size i64) (hdr m/RbHeader) (lim m/Limits))
 
   ;; Loader position: next FieldNode and Buffer index, bytes materialized so far, buffers decompressed ahead of
-  ;; time (by buffer index), and when planning, the decompression jobs a real load would run (newest first).
-  (struct Cur (node i64) (buf i64) (used i64) (pre (map i64 m/Buf)) (planning bool) (jobs (list (pair i64 Job))))
+  ;; time (by buffer index), mode (0 full validation, 1 planning, 2 structural-only), and planned jobs (newest first).
+  (struct Cur (node i64) (buf i64) (used i64) (pre (map i64 m/Buf)) (mode i64) (jobs (list (pair i64 Job))))
 
   ;; One buffer decompression job: the prefixed compressed buffer [pos, pos + len) of src and its codec
   ;; (0 LZ4_FRAME, 1 ZSTD).
   (struct Job (src str) (pos i64) (len i64) (codec i64))
 
-  ;; A fresh cursor at the first node and buffer.
-  (def- start-cur ((used i64) (pre (map i64 m/Buf)) (planning bool)) -> Cur (make-cur 0 0 used pre planning nil))
+  ;; A fresh cursor at the first node and buffer (mode: 0 full, 1 plan, 2 structural).
+  (def- start-cur ((used i64) (pre (map i64 m/Buf)) (mode i64)) -> Cur (make-cur 0 0 used pre mode nil))
 
   ;; The cursor moved by dn nodes and db buffers.
   (def- skip ((c Cur) (dn i64) (db i64)) -> Cur
-    (make-cur (fx+ (cur-node c) dn) (fx+ (cur-buf c) db) (cur-used c) (cur-pre c) (cur-planning c) (cur-jobs c)))
+    (make-cur (fx+ (cur-node c) dn) (fx+ (cur-buf c) db) (cur-used c) (cur-pre c) (cur-mode c) (cur-jobs c)))
 
   ;; Declared uncompressed size of a job: 0 for a raw (-1) buffer, -1 when the prefix is invalid or the buffer
   ;; is past the 64 MiB string limit either way.
@@ -146,10 +151,14 @@
            ((sb2 !strbuf) (if (fx= bsize 0) sb (strbuf-push-slice! sb s q be))))
       (if (fx= (fxand bh 1) 1) sb2 (copy-zstd-raw-sb! s be sb2))))
 
+  ;; Dedicated freeze wrapper so the compiler's FBIP pass emits zero-copy rt_fbip_strbuf_to_str.
+  (def- freeze-sb ((sb !strbuf)) -> str
+    (strbuf-to-str sb))
+
   ;; Decompresses one ZSTD frame s[pos..end) to exact length cost using pre-scanned raw-span sp (avoids re-scanning).
   (def- zstd-dec-str-sp ((s str) (pos i64) (end i64) (cost i64) (sp i64)) -> (r/Result str str)
     (if (fx>= sp 0)
-      (r/Ok (strbuf-to-str (copy-zstd-raw-sb! s (fxshr sp 1) (strbuf-new cost))))
+      (r/Ok (freeze-sb (copy-zstd-raw-sb! s (fxshr sp 1) (strbuf-new cost))))
       (match (zstd/decompress-range s pos end cost 134217728)
         ((r/Err e) (r/Err e))
         ((r/Ok x) (if (fx= (len x) cost) (r/Ok x) (r/Err "decompressed buffer length mismatch"))))))
@@ -353,13 +362,13 @@
           (let ((t2 (fx+ tot lim))) (zstd-raw-bucket-cap (cdr xs) (if (fx> t2 16777216) 16777216 t2)))
           (zstd-raw-bucket-cap (cdr xs) tot)))))
 
-  ;; Streams a ZSTD DecSpec bucket: multi-job all-raw buckets pack into ONE <= 16 MiB !strbuf (zero-copy strbuf-to-str),
+  ;; Streams a ZSTD DecSpec bucket: multi-job all-raw buckets pack into ONE <= 16 MiB !strbuf (zero-copy freeze-sb),
   ;; while cap == 0 (single-job buckets) or overflowed/compressed entries decode directly zero-copy via zstd-dec-str-sp.
   (def- dec-zstd-raw-loop ((xs (list z4/DecSpec)) (sb !strbuf) (cur i64) (cap i64)
                            (acc (list (tuple i64 i64 (r/Result str str)))))
     -> (pair str (list (tuple i64 i64 (r/Result str str))))
     (if (null xs)
-      (cons (strbuf-to-str sb) (reverse acc))
+      (cons (if (fx= cur 0) "" (freeze-sb sb)) (reverse acc))
       (let* ((sp (car xs)) (s (z4/decspec-src sp)) (pos (z4/decspec-pos sp)) (end (z4/decspec-end sp)) (lim (z4/decspec-lim sp))
              (rs (zstd-raw-span s pos end lim)))
         (if (and (fx> cap 0) (fx>= rs 0) (fx<= lim (fx- cap cur)))
@@ -409,21 +418,22 @@
       (cond ((fx< cost 0) (r/Err "arrow: invalid compressed buffer length prefix"))
             ((fx> cost (fx- (m/limits-bytes (body-lim b)) (cur-used c))) (r/Err "arrow: read exceeds the materialized byte limit"))
             (t (ok-let ((x (run-job j)))
-                 (r/Ok (cons x (make-cur (cur-node c) (cur-buf c) (fx+ (cur-used c) cost) (cur-pre c) (cur-planning c) (cur-jobs c)))))))))
+                 (r/Ok (cons x (make-cur (cur-node c) (cur-buf c) (fx+ (cur-used c) cost) (cur-pre c) (cur-mode c) (cur-jobs c)))))))))
 
-  ;; Resolves the next Buffer of the body: in bounds and 8-byte aligned; a compressed buffer is taken from the
-  ;; pre-decompressed set, recorded as a job when planning, or decompressed inline.
+  ;; Resolves the next Buffer of the body: in bounds and 8-byte aligned; a pre-loaded or pre-decompressed buffer in pre
+  ;; is taken first, otherwise uncompressed buffers slice body-src directly and compressed buffers plan or inflate.
   (def- take-buffer ((b Body) (c Cur)) -> (r/Result (pair m/Buf Cur) str)
     (let ((h (body-hdr b)) (i (cur-buf c)))
       (if (fx>= i (m/rbheader-buffer-count h)) (r/Err "arrow: missing buffer")
         (let* ((bf (m/buffer-at h i)) (off (car bf)) (n (cdr bf)) (c2 (skip c 0 1)) (pos (fx+ (body-start b) off)))
           (cond ((or (fx< off 0) (fx< n 0) (fx> off (body-size b)) (fx> n (fx- (body-size b) off))) (r/Err "arrow: buffer out of bounds"))
                 ((not (fx= (fxand off 7) 0)) (r/Err "arrow: unaligned buffer"))
-                ((or (fx= n 0) (fx< (m/rbheader-codec h) 0)) (r/Ok (cons (m/make-buf (body-src b) pos n) c2)))
-                ((cur-planning c)
-                 (r/Ok (cons (m/empty-buf) (make-cur (cur-node c2) (cur-buf c2) (cur-used c2) (cur-pre c2) t
+                ((fx= n 0) (r/Ok (cons (m/empty-buf) c2)))
+                ((and (fx= (cur-mode c) 1) (fx>= (m/rbheader-codec h) 0))
+                 (r/Ok (cons (m/empty-buf) (make-cur (cur-node c2) (cur-buf c2) (cur-used c2) (cur-pre c2) 1
                                                      (cons (cons i (make-job (body-src b) pos n (m/rbheader-codec h))) (cur-jobs c2))))))
-                ((has (cur-pre c) i) (r/Ok (cons (get-or (cur-pre c) i (m/empty-buf)) c2)))
+                ((and (fx> (len (cur-pre c)) 0) (has (cur-pre c) i)) (r/Ok (cons (get-or (cur-pre c) i (m/empty-buf)) c2)))
+                ((fx< (m/rbheader-codec h) 0) (r/Ok (cons (m/make-buf (body-src b) pos n) c2)))
                 (t (inflate b (make-job (body-src b) pos n (m/rbheader-codec h)) c2)))))))
 
   ;; The validity buffer: always checks the Buffer descriptor bounds and alignment; resolves and decompresses its
@@ -542,22 +552,91 @@
            (r/Err (cat "arrow: " what " offsets are decreasing or out of range")))
           (t (r/Ok t))))
 
-  ;; Sums dictionary chunk lengths safely, returning -1 if any chunk length is negative or the sum exceeds 2^31 - 1.
-  (def- dict-chunks-total ((cs (vec m/Array)) (j i64) (acc i64)) -> i64
+  ;; Per-dictionary validation cache entry: longest validated chunk vector, its exact entry sum best-cnt
+  ;; (avoiding O(C^2) prefix-sum array rebuilds on growing delta chains), value field vf, and up to 8 recent
+  ;; distinct (vec . total) pointers for O(1) pointer-identity hits.
+  (struct DictSeen (best (vec m/Array)) (best-cnt i64) (vf m/Field) (recent (list (pair (vec m/Array) i64))))
+
+  ;; Sums dictionary chunk lengths from index j..len-1 onto acc, returning -1 if any length is < 0 or sum > 2^31 - 1.
+  (def dict-chunks-sum ((cs (vec m/Array)) (j i64) (acc i64)) -> i64
     (if (fx>= j (len cs))
       acc
       (let ((k (m/array-length (at cs j))))
         (if (or (fx< k 0) (fx> k (fx- 2147483647 acc)))
           -1
-          (dict-chunks-total cs (fx+ j 1) (fx+ acc k))))))
+          (dict-chunks-sum cs (fx+ j 1) (fx+ acc k))))))
+
+  ;; Tail step of dict-common-prefix checking elements j..lim-1 one at a time.
+  (def- dict-common-prefix1 ((best (vec m/Array)) (cs (vec m/Array)) (j i64) (lim i64)) -> i64
+    (if (or (fx>= j lim) (not (eq (at best j) (at cs j)))) j (dict-common-prefix1 best cs (fx+ j 1) lim)))
+
+  ;; First index in 0..lim where cs[j] is not pointer-equal (eq) to best[j], 4x-unrolled with zero heap allocation.
+  ;; Inspecting every prefix slot of a new flat vec is required for soundness against [EVIL_0, good_1, ...] swaps.
+  (def- dict-common-prefix ((best (vec m/Array)) (cs (vec m/Array)) (j i64) (stop i64) (lim i64)) -> i64
+    (cond
+      ((fx> j stop) (dict-common-prefix1 best cs j lim))
+      ((and (eq (at best j) (at cs j))
+            (eq (at best (fx+ j 1)) (at cs (fx+ j 1)))
+            (eq (at best (fx+ j 2)) (at cs (fx+ j 2)))
+            (eq (at best (fx+ j 3)) (at cs (fx+ j 3))))
+       (dict-common-prefix best cs (fx+ j 4) stop lim))
+      (t (dict-common-prefix1 best cs j lim))))
+
+  ;; Looks up cs by pointer identity eq in the bounded recent list (<= 8 entries), returning cached total or -1.
+  (def- dict-recent-find ((rs (list (pair (vec m/Array) i64))) (cs (vec m/Array))) -> i64
+    (cond ((null rs) -1)
+          ((eq cs (car (car rs))) (cdr (car rs)))
+          (t (dict-recent-find (cdr rs) cs))))
+
+  ;; Keeps at most k entries from a recent list.
+  (def- take-recent ((rs (list (pair (vec m/Array) i64))) (k i64) (acc (list (pair (vec m/Array) i64))))
+    -> (list (pair (vec m/Array) i64))
+    (if (or (null rs) (fx<= k 0)) (reverse acc) (take-recent (cdr rs) (fx- k 1) (cons (car rs) acc))))
 
   ;; Exact entry count of a dictionary after verifying non-empty chunks match its recorded dict-count (-1 if forged).
-  (def- dict-total ((d m/Dict)) -> i64
+  (def dict-total ((d m/Dict)) -> i64
     (let ((cs (m/dict-chunks d)))
       (if (fx= (len cs) 0)
         -1
-        (let ((actual (dict-chunks-total cs 0 0)))
+        (let ((actual (dict-chunks-sum cs 0 0)))
           (if (fx= actual (m/dict-count d)) actual -1)))))
+
+  ;; Checks dictionary d against cached DictSeen for value field vf: returns (vec start total hit?). Pointer-identity
+  ;; hits on best or recent run in O(1); a new distinct flat chunk vector scans its leading pointer-identical prefix
+  ;; against best in O(min(len(best), len(cs))) with zero heap allocation so each distinct chunk is validated at most
+  ;; once along a growing delta chain while swapped prefixes like [EVIL_0, good_1, ...] stop at index 0.
+  (def dict-cache-check ((d m/Dict) (vf m/Field) (prev (? DictSeen))) -> (tuple i64 i64 bool)
+    (let ((cs (m/dict-chunks d))
+          (nc (len (m/dict-chunks d)))
+          (dcnt (m/dict-count d)))
+      (cond
+        ((fx= nc 0) (vec 0 -1 nil))
+        ((or (null prev) (not (equal vf (dictseen-vf prev)))) (vec 0 (dict-total d) nil))
+        ((eq cs (dictseen-best prev))
+         (let ((bcnt (dictseen-best-cnt prev)))
+           (vec nc (if (fx= dcnt bcnt) dcnt -1) t)))
+        (t (let ((rc (dict-recent-find (dictseen-recent prev) cs)))
+             (if (fx>= rc 0)
+               (vec nc (if (fx= dcnt rc) dcnt -1) t)
+               (let* ((best (dictseen-best prev))
+                      (nb (len best))
+                      (lim (if (fx< nc nb) nc nb))
+                      (cp (dict-common-prefix best cs 0 (fx- lim 4) lim))
+                      (actual (if (fx= cp nb)
+                                (dict-chunks-sum cs nb (dictseen-best-cnt prev))
+                                (dict-chunks-sum cs 0 0))))
+                 (vec cp (if (fx= actual dcnt) actual -1) nil))))))))
+
+  ;; Updates a DictSeen cache entry in O(1) with zero array rebuild after cs[start..len) has been validated: preserves
+  ;; the longest chunk vector as best and retains up to 8 recent distinct vec pointers.
+  (def dict-cache-update ((prev (? DictSeen)) (cs (vec m/Array)) (dcnt i64) (vf m/Field)) -> DictSeen
+    (let ((nc (len cs)))
+      (if (and (not (null prev)) (equal vf (dictseen-vf prev)))
+        (let ((best (dictseen-best prev)) (bcnt (dictseen-best-cnt prev)) (rec (dictseen-recent prev)))
+          (if (fx>= nc (len best))
+            (make-dictseen cs dcnt vf (cons (cons best bcnt) (take-recent rec 7 nil)))
+            (make-dictseen best bcnt vf (cons (cons cs dcnt) (take-recent rec 7 nil)))))
+        (make-dictseen cs dcnt vf nil))))
 
   ;; Fast 4x-unrolled validator for dense 32-bit dictionary indices in [0, count) (count <= 2^31 - 1).
   (def- indices32-dense ((s str) (q i64) (qstop i64) (qend i64) (count i64)) -> bool
@@ -604,8 +683,289 @@
     (or (fx= i (len cs)) (and (fx>= (m/array-length (at cs i)) min) (children-cover? cs (fx+ i 1) min))))
 
   ;; Byte length of an n-bit bitmap without 61-bit overflow for n near 2^60 - 1.
-  (def- bitmap-bytes ((n i64)) -> i64
+  (def bitmap-bytes ((n i64)) -> i64
     (if (fx= n 0) 0 (fx+ (fxshr (fx- n 1) 3) 1)))
+
+  ;; O(1) structural check that an offsets buffer holds at least n + 1 entries of width w (or is empty when n = 0).
+  (def- check-offsets-len ((o m/Buf) (n i64) (w i64) (what str)) -> (r/Result bool str)
+    (cond ((and (fx= n 0) (fx= (m/buf-len o) 0)) (r/Ok t))
+          ((fx> n (fx- (fx/ (m/buf-len o) w) 1)) (r/Err (cat "arrow: " what " offsets buffer too short")))
+          (t (r/Ok t))))
+
+  ;; O(1) structural check for dictionary indices (index type, chunk count, and buffer byte length without scanning).
+  (def- check-indices-structural ((a m/Array) (d m/Dict) (check-dict? bool)) -> (r/Result bool str)
+    (match (m/dict-index d)
+      ((m/TInt bits _signed)
+       (if (not (or (fx= bits 8) (fx= bits 16) (fx= bits 32) (fx= bits 64)))
+         (r/Err "arrow: invalid dictionary index type")
+         (let ((w (fxshr bits 3)) (n (m/array-length a))
+               (cnt (if check-dict? (dict-total d) (m/dict-count d))))
+           (cond ((fx< cnt 0) (r/Err "arrow: invalid dictionary chunk count"))
+                 ((fx> n (fx/ (m/buf-len (m/array-b1 a)) w)) (r/Err "arrow: dictionary indices buffer too short"))
+                 (t (r/Ok t))))))
+      (_ (r/Err "arrow: invalid dictionary index type"))))
+
+  ;; O(1) structural layout check: identical to check-layout except skipping the O(N) byte scan of offsets.
+  (def- check-layout-structural ((a m/Array)) -> (r/Result bool str)
+    (let* ((ty (m/array-type a)) (n (m/array-length a)) (b1 (m/array-b1 a)) (cs (m/array-children a)) (w (m/fixed-width ty)))
+      (match ty
+        ((m/TNull) (if (fx= (m/array-nulls a) n) (r/Ok t) (r/Err "arrow: null array with non-null entries")))
+        ((m/TBool) (if (fx< (m/buf-len b1) (bitmap-bytes n)) (r/Err "arrow: boolean data buffer too short") (r/Ok t)))
+        ((m/TUtf8) (check-offsets-len b1 n 4 "utf8"))
+        ((m/TBinary) (check-offsets-len b1 n 4 "binary"))
+        ((m/TLargeUtf8) (check-offsets-len b1 n 8 "large utf8"))
+        ((m/TLargeBinary) (check-offsets-len b1 n 8 "large binary"))
+        ((m/TList) (if (fx= (len cs) 1) (check-offsets-len b1 n 4 "list") (r/Err "arrow: list without one child")))
+        ((m/TMap _s) (if (fx= (len cs) 1) (check-offsets-len b1 n 4 "map") (r/Err "arrow: map without one child")))
+        ((m/TLargeList) (if (fx= (len cs) 1) (check-offsets-len b1 n 8 "large list")
+                          (r/Err "arrow: large list without one child")))
+        ((m/TFixedList k) (cond ((not (fx= (len cs) 1)) (r/Err "arrow: fixed-size list without one child"))
+                                ((and (fx> k 0) (fx> n (fx/ (m/array-length (at cs 0)) k))) (r/Err "arrow: fixed-size list child too short"))
+                                (t (r/Ok t))))
+        ((m/TStruct) (if (children-cover? cs 0 n) (r/Ok t) (r/Err "arrow: struct child too short")))
+        (_ (if (and (fx> w 0) (fx> n (fx/ (m/buf-len b1) w))) (r/Err "arrow: data buffer too short") (r/Ok t))))))
+
+  ;; Shallow O(1) structural array validation (all buffer bounds, bitmap sizes, and layout lengths without O(N) scan).
+  (def- validate-array-struct-core ((a m/Array) (check-dict? bool)) -> (r/Result bool str)
+    (let ((n (m/array-length a)) (nulls (m/array-nulls a)) (d (m/array-dict a)))
+      (cond ((or (fx< n 0) (fx< nulls 0) (fx> nulls n)) (r/Err "arrow: invalid length or null count"))
+            ((not (and (buf-ok? (m/array-validity a)) (buf-ok? (m/array-b1 a)) (buf-ok? (m/array-b2 a)))) (r/Err "arrow: buffer view out of range"))
+            ((and (fx> nulls 0) (not (and (null d) (match (m/array-type a) ((m/TNull) t) (_ nil))))
+                  (fx< (m/buf-len (m/array-validity a)) (bitmap-bytes n)))
+             (r/Err "arrow: validity bitmap too short"))
+            ((not (null d)) (check-indices-structural a d check-dict?))
+            (t (check-layout-structural a)))))
+
+  ;; O(1) structural validation of one array (verifies buffer extents, bitmap sizes, and minimum buffer lengths).
+  (def validate-array-structural ((a m/Array)) -> (r/Result bool str)
+    (validate-array-struct-core a t))
+
+  ;; O(1) structural validation of one array assuming any dictionary chunk sum has already been verified.
+  (def validate-array-structural-nodict ((a m/Array)) -> (r/Result bool str)
+    (validate-array-struct-core a nil))
+
+  ;; Finds the first non-ASCII byte in s[p..end) using 56-bit SWAR + hardware ctz and a byte tail (never reads >= end).
+  (def- find-na-7 ((s str) (p i64) (end i64)) -> i64
+    (cond
+      ((fx<= (fx+ p 7) end)
+       (let ((m (fxand (bytes-u56-at s p) 36170086419038336)))
+         (if (fx= m 0) (find-na-7 s (fx+ p 7) end) (fx+ p (fxshr (i64-ctz m) 3)))))
+      ((fx< p end)
+       (if (fx>= (byte s p) 128) p (find-na-7 s (fx+ p 1) end)))
+      (t end)))
+
+  ;; Finds the first non-ASCII byte in s[p..end) 4x-unrolled (28 bytes/iter, strictly bounded to [p..end)).
+  (def- find-na-28 ((s str) (p i64) (stop i64) (end i64)) -> i64
+    (if (fx> p stop)
+      (find-na-7 s p end)
+      (let ((m (fxor (fxor (fxand (bytes-u56-at s p) 36170086419038336)
+                           (fxand (bytes-u56-at s (fx+ p 7)) 36170086419038336))
+                     (fxor (fxand (bytes-u56-at s (fx+ p 14)) 36170086419038336)
+                           (fxand (bytes-u56-at s (fx+ p 21)) 36170086419038336)))))
+        (if (fx= m 0) (find-na-28 s (fx+ p 28) stop end) (find-na-7 s p end)))))
+
+  ;; Finds the first non-ASCII byte in s[p..end), returning a position >= end when pure ASCII. Uses AVX2
+  ;; bytes-find-non-ascii only when tail <= span (work <= 2*span, never O(B*|s|) on shared backing strings).
+  (def- find-na-slice ((s str) (p i64) (end i64)) -> i64
+    (if (fx>= p end) end
+      (let ((span (fx- end p)) (tail (fx- (len s) end)))
+        (if (and (fx>= span 4096) (fx<= tail span))
+          (bytes-find-non-ascii s p)
+          (find-na-28 s p (fx- end 28) end)))))
+
+  ;; Validates UTF-8 strictly inside entry s[i..e1) using monotonic non-ASCII cursor na (invariant: na >= i and
+  ;; s[i..na) is pure ASCII), bounded by column end-all. Returns updated monotonic cursor na' >= e1, or -1 on error.
+  (def- utf8-range-cursor ((s str) (i i64) (e1 i64) (end-all i64) (na i64)) -> i64
+    (if (or (fx>= i e1) (fx>= na e1))
+      na
+      (let ((j na)
+            (b (byte s na)))
+        (cond
+          ((and (fx>= b 194) (fx< b 224))
+           (if (and (fx< (fx+ j 1) e1) (fx= (fxand (byte s (fx+ j 1)) 192) 128))
+             (let* ((i1 (fx+ j 2))
+                    (na1
+                      (cond
+                        ((fx>= i1 end-all) end-all)
+                        ((fx>= (byte s i1) 128) i1)
+                        (t (find-na-slice s i1 end-all)))))
+               (utf8-range-cursor s i1 e1 end-all na1))
+             -1))
+          ((and (fx>= b 224) (fx< b 240))
+           (if (fx>= (fx+ j 2) e1)
+             -1
+             (let ((c1 (byte s (fx+ j 1)))
+                   (c2 (byte s (fx+ j 2))))
+               (if (and (fx>= c1 (if (fx= b 224) 160 128))
+                        (fx<= c1 (if (fx= b 237) 159 191))
+                        (fx= (fxand c2 192) 128))
+                 (let* ((i1 (fx+ j 3))
+                        (na1
+                          (cond
+                            ((fx>= i1 end-all) end-all)
+                            ((fx>= (byte s i1) 128) i1)
+                            (t (find-na-slice s i1 end-all)))))
+                   (utf8-range-cursor s i1 e1 end-all na1))
+                 -1))))
+          ((and (fx>= b 240) (fx<= b 244))
+           (if (fx>= (fx+ j 3) e1)
+             -1
+             (let ((c1 (byte s (fx+ j 1)))
+                   (c2 (byte s (fx+ j 2)))
+                   (c3 (byte s (fx+ j 3))))
+               (if (and (fx>= c1 (if (fx= b 240) 144 128))
+                        (fx<= c1 (if (fx= b 244) 143 191))
+                        (fx= (fxand c2 192) 128)
+                        (fx= (fxand c3 192) 128))
+                 (let* ((i1 (fx+ j 4))
+                        (na1
+                          (cond
+                            ((fx>= i1 end-all) end-all)
+                            ((fx>= (byte s i1) 128) i1)
+                            (t (find-na-slice s i1 end-all)))))
+                   (utf8-range-cursor s i1 e1 end-all na1))
+                 -1))))
+          (t -1)))))
+
+  ;; Validates UTF-8 strictly per non-null entry i..n-1 in O(n + |bytes|) using monotonic non-ASCII cursor na.
+  (def- utf8-entries-ok? ((s str) (base i64) (o m/Buf) (w i64) (v m/Buf) (nulls i64)
+                          (i i64) (n i64) (prev i64) (end-all i64) (na i64)) -> bool
+    (cond
+      ((or (fx>= i n) (fx>= na end-all)) t)
+      (t (let* ((nxt (offset-at o (fx+ i 1) w)) (e0 (fx+ base prev)) (e1 (fx+ base nxt)))
+           (if (or (fx<= e1 na) (and (fx> nulls 0) (not (bit-set? v i))))
+             (utf8-entries-ok? s base o w v nulls (fx+ i 1) n nxt end-all na)
+             (let* ((na0 (if (fx< na e0) (find-na-slice s e0 end-all) na))
+                    (na1 (utf8-range-cursor s e0 e1 end-all na0)))
+               (and (fx>= na1 0)
+                    (utf8-entries-ok? s base o w v nulls (fx+ i 1) n nxt end-all na1))))))))
+
+  ;; Validates UTF-8 over an already-offset-validated TUtf8 / TLargeUtf8 array in strictly O(n + |bytes|).
+  (def- check-utf8 ((a m/Array) (w i64)) -> (r/Result bool str)
+    (let ((n (m/array-length a)) (nulls (m/array-nulls a)))
+      (if (or (fx= n 0) (fx= nulls n))
+        (r/Ok t)
+        (let* ((o (m/array-b1 a)) (b2 (m/array-b2 a))
+               (a0 (offset-at o 0 w)) (an (offset-at o n w))
+               (s (m/buf-src b2)) (base (m/buf-off b2))
+               (start-all (fx+ base a0)) (end-all (fx+ base an)))
+          (if (fx= a0 an)
+            (r/Ok t)
+            (let ((na0 (find-na-slice s start-all end-all)))
+              (cond
+                ((fx>= na0 end-all) (r/Ok t))
+                ((utf8-entries-ok? s base o w (m/array-validity a) nulls 0 n a0 end-all na0) (r/Ok t))
+                (t (r/Err "arrow: invalid UTF-8 bytes in utf8 array")))))))))
+
+  ;; Counts set bits in s[p..end) using 56-bit hardware i64-popcnt words and byte tail.
+  (def- popcnt-bytes ((s str) (p i64) (end i64) (acc i64)) -> i64
+    (cond
+      ((fx<= (fx+ p 7) end) (popcnt-bytes s (fx+ p 7) end (fx+ acc (i64-popcnt (bytes-u56-at s p)))))
+      ((fx< p end) (popcnt-bytes s (fx+ p 1) end (fx+ acc (i64-popcnt (byte s p)))))
+      (t acc)))
+
+  ;; Verifies that the validity bitmap's actual 0-bit count over entries 0..n-1 equals array-nulls.
+  (def- check-null-count ((a m/Array)) -> (r/Result bool str)
+    (let ((n (m/array-length a)) (nulls (m/array-nulls a)) (v (m/array-validity a)) (d (m/array-dict a)))
+      (cond
+        ((fx= n 0) (r/Ok t))
+        ((and (null d) (match (m/array-type a) ((m/TNull) t) (_ nil))) (r/Ok t))
+        ((fx= (m/buf-len v) 0) (if (fx= nulls 0) (r/Ok t) (r/Err "arrow: validity bitmap too short")))
+        ((fx< (m/buf-len v) (bitmap-bytes n)) (r/Err "arrow: validity bitmap too short"))
+        (t (let* ((s (m/buf-src v)) (base (m/buf-off v)) (full (fxshr n 3)) (rem (fxand n 7))
+                  (ones0 (popcnt-bytes s base (fx+ base full) 0))
+                  (ones (if (fx= rem 0) ones0
+                          (fx+ ones0 (i64-popcnt (fxand (byte s (fx+ base full)) (fx- (fxshl 1 rem) 1)))))))
+             (if (fx= (fx- n ones) nulls) (r/Ok t) (r/Err "arrow: validity bitmap null count mismatch")))))))
+
+  ;; Full array validation: offsets/dictionary indices plus strict UTF-8 and bitmap null-count verification.
+  (def- validate-array-full-core ((a m/Array) (check-dict? bool)) -> (r/Result bool str)
+    (ok-let ((_b (validate-array-core a check-dict?))
+             (_n (check-null-count a)))
+      (if (not (null (m/array-dict a)))
+        (r/Ok t)
+        (match (m/array-type a)
+          ((m/TUtf8) (check-utf8 a 4))
+          ((m/TLargeUtf8) (check-utf8 a 8))
+          (_ (r/Ok t))))))
+
+  ;; Validates one array in full (layout, monotonic offsets, dict indices, strict UTF-8, and bitmap null count).
+  (def validate-array-full ((a m/Array)) -> (r/Result bool str)
+    (validate-array-full-core a t))
+
+  ;; Validates one array in full assuming any dictionary chunk sum has already been verified.
+  (def validate-array-full-nodict ((a m/Array)) -> (r/Result bool str)
+    (validate-array-full-core a nil))
+
+  ;; True when an array needs O(N) scanning (with full? t, also includes arrays carrying a validity bitmap).
+  (def- array-needs-scan? ((a m/Array) (full? bool)) -> bool
+    (or (not (null (m/array-dict a)))
+        (and full? (or (fx> (m/array-nulls a) 0) (fx> (m/buf-len (m/array-validity a)) 0)))
+        (match (m/array-type a)
+          ((m/TUtf8) t) ((m/TBinary) t) ((m/TLargeUtf8) t) ((m/TLargeBinary) t)
+          ((m/TList) t) ((m/TLargeList) t) ((m/TMap _s) t) (_ nil))))
+
+  ;; Collects arrays requiring O(N) validation across a worklist of array vectors in O(1) stack, returning (list . rows),
+  ;; with total rows saturated at 131,072 to prevent 61-bit fixnum wraparound on crafted lengths.
+  (def- collect-scan-work ((xs (vec m/Array)) (i i64) (stk (list (pair (vec m/Array) i64)))
+                           (full? bool) (acc (list m/Array)) (tot i64)) -> (pair (list m/Array) i64)
+    (if (fx>= i (len xs))
+      (if (null stk) (cons (reverse acc) tot)
+        (collect-scan-work (car (car stk)) (cdr (car stk)) (cdr stk) full? acc tot))
+      (let* ((a (at xs i)) (i1 (fx+ i 1)) (cs (m/array-children a))
+             (scan? (array-needs-scan? a full?))
+             (acc1 (if scan? (cons a acc) acc))
+             (tot1 (if (or (not scan?) (fx>= tot 131072)) tot
+                     (let ((al (m/array-length a)))
+                       (cond ((fx<= al 0) tot)
+                             ((fx>= al 131072) 131072)
+                             (t (fx+ tot al))))))
+             (stk1 (if (fx< i1 (len xs)) (cons (cons xs i1) stk) stk)))
+        (if (fx> (len cs) 0)
+          (collect-scan-work cs 0 stk1 full? acc1 tot1)
+          (collect-scan-work xs i1 stk full? acc1 tot1)))))
+
+  ;; Collects scan-requiring arrays across all batches in bs, returning (list . total-rows).
+  (def- collect-batch-scans ((bs (list m/Batch)) (full? bool) (acc (list m/Array)) (tot i64)) -> (pair (list m/Array) i64)
+    (if (null bs) (cons (reverse acc) tot)
+      (let ((pr (collect-scan-work (m/batch-columns (car bs)) 0 nil full? nil 0)))
+        (collect-batch-scans (cdr bs) full? (rev-arrays (car pr) acc) (fx+ tot (cdr pr))))))
+
+  ;; Prepends xs onto acc in reverse order.
+  (def- rev-arrays ((xs (list m/Array)) (acc (list m/Array))) -> (list m/Array)
+    (if (null xs) acc (rev-arrays (cdr xs) (cons (car xs) acc))))
+
+  ;; Returns the first Err in a validation result vector, or (Ok t) when all pass.
+  (def- check-scan-res ((rs (vec (r/Result bool str))) (i i64) (n i64)) -> (r/Result bool str)
+    (if (fx>= i n) (r/Ok t)
+      (match (at rs i) ((r/Err e) (r/Err e)) ((r/Ok _v) (check-scan-res rs (fx+ i 1) n)))))
+
+  ;; Validates scan-requiring arrays sequentially.
+  (def- validate-scans-seq ((xs (list m/Array)) (check-dict? bool) (full? bool)) -> (r/Result bool str)
+    (if (null xs) (r/Ok t)
+      (ok-let ((_v (if full? (validate-array-full-core (car xs) check-dict?) (validate-array-core (car xs) check-dict?))))
+        (validate-scans-seq (cdr xs) check-dict? full?))))
+
+  ;; Shared parallel/sequential batch scanner (full? nil: offsets + dict indices; t: plus UTF-8 + bitmap null counts).
+  (def- validate-batches-par-core ((bs (list m/Batch)) (check-dict? bool) (full? bool)) -> (r/Result bool str)
+    (let* ((pr (collect-batch-scans bs full? nil 0)) (xs (car pr)) (tot (cdr pr)))
+      (cond
+        ((null xs) (r/Ok t))
+        ((and (not (null (cdr xs))) (fx>= tot 131072))
+         (let* ((av (apply vec xs))
+                (rs (pmap-vec (lambda ((a m/Array)) -> (r/Result bool str)
+                                (if full? (validate-array-full-core a check-dict?) (validate-array-core a check-dict?))) av)))
+           (check-scan-res rs 0 (len rs))))
+        (t (validate-scans-seq xs check-dict? full?)))))
+
+  ;; Runs O(N) monotonic-offset and dictionary-index validation over structurally loaded batches;
+  ;; uses pmap-vec across cores when >= 2 scan tasks cover >= 131,072 entries, else runs sequentially with zero dispatch cost.
+  (def validate-batches-parallel ((bs (list m/Batch)) (check-dict? bool)) -> (r/Result bool str)
+    (validate-batches-par-core bs check-dict? nil))
+
+  ;; Like validate-batches-parallel, also verifying strict UTF-8 on TUtf8/TLargeUtf8 and bitmap null counts via popcnt.
+  (def validate-batches-parallel-full ((bs (list m/Batch)) (check-dict? bool)) -> (r/Result bool str)
+    (validate-batches-par-core bs check-dict? t))
 
   ;; Validates the buffers and children of an array by its type (the shallow part of validate-array).
   (def- check-layout ((a m/Array)) -> (r/Result bool str)
@@ -643,28 +1003,36 @@
   (def validate-array ((a m/Array)) -> (r/Result bool str)
     (validate-array-core a t))
 
-  ;; Validates an array vector and all descendants iteratively in O(1) Wasm32 stack.
-  (def- validate-work ((xs (vec m/Array)) (i i64) (depth i64)
+  ;; Like validate-array, assuming any dictionary chunk sum has already been verified.
+  (def validate-array-nodict ((a m/Array)) -> (r/Result bool str)
+    (validate-array-core a nil))
+
+  ;; Validates an array vector and all descendants iteratively in O(1) Wasm32 stack (full? t adds UTF-8 & null-count checks).
+  (def- validate-work ((xs (vec m/Array)) (i i64) (depth i64) (full? bool)
                        (stk (list (tuple (vec m/Array) i64 i64)))) -> (r/Result bool str)
     (cond
       ((fx= i (len xs))
        (if (null stk) (r/Ok t)
-         (let ((top (car stk))) (validate-work (at top 0) (at top 1) (at top 2) (cdr stk)))))
+         (let ((top (car stk))) (validate-work (at top 0) (at top 1) (at top 2) full? (cdr stk)))))
       ((fx> depth 64) (r/Err "arrow: array nesting exceeds the depth limit"))
       (t
        (let ((a (at xs i)) (i1 (fx+ i 1)))
-         (ok-let ((_a (validate-array a)))
+         (ok-let ((_a (if full? (validate-array-full a) (validate-array a))))
            (let* ((d (m/array-dict a)) (cs (m/array-children a)) (nd (fx+ depth 1))
                   (s1 (if (fx< i1 (len xs)) (cons (vec xs i1 depth) stk) stk))
                   (s2 (if (or (null d) (fx= (len (m/dict-chunks d)) 0)) s1
                         (cons (vec (m/dict-chunks d) 0 nd) s1))))
              (if (fx> (len cs) 0)
-               (validate-work cs 0 nd s2)
-               (validate-work xs (len xs) depth s2))))))))
+               (validate-work cs 0 nd full? s2)
+               (validate-work xs (len xs) depth full? s2))))))))
 
   ;; Validates an array and all its descendants, including dictionary chunks (for arrays built outside the reader).
   (def validate-tree ((a m/Array) (depth i64)) -> (r/Result bool str)
-    (validate-work (vec a) 0 depth nil))
+    (validate-work (vec a) 0 depth nil nil))
+
+  ;; Like validate-tree, also checking strict UTF-8 and validity bitmap null counts across all descendants and dict chunks.
+  (def validate-tree-full ((a m/Array) (depth i64)) -> (r/Result bool str)
+    (validate-work (vec a) 0 depth t nil))
 
   ;; ---------------------------------------------------------------------------
   ;; Loading
@@ -680,10 +1048,13 @@
   (struct LoadFrm (ty m/DType) (n i64) (nulls i64) (v m/Buf) (o m/Buf)
                   (pfs (vec m/Field)) (pi i64) (pacc (list m/Array)))
 
-  ;; Validates a freshly built array and pairs it with the cursor (planning skips validation: no data is read).
+  ;; Validates a freshly built array and pairs it with the cursor (mode 0 full, mode 1 planning skips, mode 2 structural).
   ;; Dictionaries come only from opaque Dicts built by load-dictionary, so the O(C) chunk recount is skipped here.
   (def- finish-array ((a m/Array) (c Cur)) -> (r/Result (pair m/Array Cur) str)
-    (if (cur-planning c) (r/Ok (cons a c)) (ok-let ((_v (validate-array-core a nil))) (r/Ok (cons a c)))))
+    (case (cur-mode c)
+      ((1) (r/Ok (cons a c)))
+      ((2) (ok-let ((_v (validate-array-struct-core a nil))) (r/Ok (cons a c))))
+      (else (ok-let ((_v (validate-array-core a nil))) (r/Ok (cons a c))))))
 
   ;; Buffer layout class of a type: 0 one data buffer, 1 offsets and data, 2 offsets and a child, 3 children only.
   (def- layout-kind ((ty m/DType)) -> i64
@@ -694,7 +1065,7 @@
   ;; Loads the validity and indices of a dictionary-encoded field; its dictionary must already be known.
   (def- load-indices ((b Body) (f m/Field) (de m/DictEnc) (ds Dicts) (c Cur) (n i64) (nulls i64)) -> (r/Result (pair m/Array Cur) str)
     (let ((d (get-or (dicts-table ds) (m/dictenc-id de) nil)))
-      (if (and (null d) (not (cur-planning c))) (r/Err "arrow: record batch refers to a dictionary not yet read")
+      (if (and (null d) (not (fx= (cur-mode c) 1))) (r/Err "arrow: record batch refers to a dictionary not yet read")
         (ok-let ((v (take-validity b c nulls)) (ix (take-buffer b (cdr v))))
           (finish-array (m/make-array (m/field-type f) n nulls (car v) (car ix) (m/empty-buf) (vec) d) (cdr ix))))))
 
@@ -741,15 +1112,30 @@
                          (ok-let ((x (load-leaf b ty c1 n nulls)))
                            (load-loop b fs i1 ds (cdr x) (cons (car x) acc) stk)))))))))))
 
-  ;; Loads the array of field f at the cursor: one FieldNode, the field's buffers, then its children.
+  ;; Loads the array of field f at the cursor: direct fast path for leaf and dictionary fields avoids wrapper vec/list allocs.
   (def- load-field ((b Body) (f m/Field) (ds Dicts) (c Cur)) -> (r/Result (pair m/Array Cur) str)
-    (ok-let ((res (load-loop b (vec f) 0 ds c nil nil)))
-      (r/Ok (cons (at (car res) 0) (cdr res)))))
+    (let ((h (body-hdr b)) (ni (cur-node c)))
+      (if (fx>= ni (m/rbheader-node-count h))
+        (r/Err "arrow: missing field node")
+        (let* ((nd (m/node-at h ni)) (n (car nd)) (nulls (cdr nd)) (de (m/field-dict f)))
+          (cond
+            ((or (fx< n 0) (fx< nulls 0) (fx> nulls n)) (r/Err "arrow: invalid field node"))
+            ((fx> n (m/limits-rows (body-lim b))) (r/Err "arrow: array exceeds the row limit"))
+            ((not (null de)) (load-indices b f de ds (skip c 1 0) n nulls))
+            (t (let ((ty (m/field-type f)))
+                 (if (fx< (layout-kind ty) 2)
+                   (load-leaf b ty (skip c 1 0) n nulls)
+                   (ok-let ((res (load-loop b (vec f) 0 ds c nil nil)))
+                     (r/Ok (cons (at (car res) 0) (cdr res))))))))))))
 
   ;; Sums nodes and buffers over a schema's fields.
   (def- totals ((fs (vec m/Field)) (i i64) (nodes i64) (bufs i64)) -> (pair i64 i64)
     (if (fx= i (len fs)) (cons nodes bufs)
       (totals fs (fx+ i 1) (fx+ nodes (m/count-nodes (at fs i))) (fx+ bufs (m/count-buffers (at fs i))))))
+
+  ;; Total (nodes . buffers) expected in every RecordBatch of schema sc.
+  (def schema-totals ((sc m/Schema)) -> (pair i64 i64)
+    (totals (m/schema-fields sc) 0 0 0))
 
   ;; Empty placeholder array used when pre-sizing flat column vectors.
   (def- dummy-array () -> m/Array
@@ -801,14 +1187,21 @@
   ;; and already charged) or decompressing them inline. Returns the batch and the updated materialized bytes.
   (def load-batch ((s str) (start i64) (size i64) (h m/RbHeader) (sc m/Schema) (sel (vec i64)) (ds Dicts) (lim m/Limits) (used i64)
                    (pre (map i64 m/Buf))) -> (r/Result (pair m/Batch i64) str)
-    (ok-let ((got (walk-batch s start size h sc sel ds lim (start-cur used pre nil))))
+    (ok-let ((got (walk-batch s start size h sc sel ds lim (start-cur used pre 0))))
+      (r/Ok (cons (m/make-batch (m/rbheader-length h) (car got) sel) (cur-used (cdr got))))))
+
+  ;; Like load-batch, validating all header, node, buffer alignment/bounds, and O(1) layout sizes while deferring
+  ;; the O(N) monotonic-offset and dictionary-index scan (callers may run validate-batches-parallel afterward).
+  (def load-batch-structural ((s str) (start i64) (size i64) (h m/RbHeader) (sc m/Schema) (sel (vec i64)) (ds Dicts) (lim m/Limits)
+                              (used i64) (pre (map i64 m/Buf))) -> (r/Result (pair m/Batch i64) str)
+    (ok-let ((got (walk-batch s start size h sc sel ds lim (start-cur used pre 2))))
       (r/Ok (cons (m/make-batch (m/rbheader-length h) (car got) sel) (cur-used (cdr got))))))
 
   ;; The decompression jobs (by buffer index, in order) that loading the selected columns would run.
   (def plan-batch ((s str) (start i64) (size i64) (h m/RbHeader) (sc m/Schema) (sel (vec i64)) (lim m/Limits))
     -> (r/Result (list (pair i64 Job)) str)
     (if (fx< (m/rbheader-codec h) 0) (r/Ok nil)
-      (ok-let ((got (walk-batch s start size h sc sel (empty-dicts) lim (start-cur 0 (map) t)))) (r/Ok (reverse (cur-jobs (cdr got)))))))
+      (ok-let ((got (walk-batch s start size h sc sel (empty-dicts) lim (start-cur 0 (map) 1)))) (r/Ok (reverse (cur-jobs (cdr got)))))))
 
   ;; Collects dictionary-encoded fields iteratively in O(1) Wasm32 stack.
   (def- dict-fields-loop ((fs (vec m/Field)) (i i64) (stk (list (pair (vec m/Field) i64)))
@@ -841,7 +1234,7 @@
             ((null f) (r/Err "arrow: dictionary id not in the schema"))
             ((not (and (fx= (m/count-nodes (value-field f)) (m/rbheader-node-count h)) (fx= (m/count-buffers (value-field f)) (m/rbheader-buffer-count h))))
              (r/Err "arrow: dictionary batch node or buffer count does not match its field"))
-            (t (ok-let ((x (load-field (make-body s start size h lim) (value-field f) (empty-dicts) (start-cur 0 (map) t))))
+            (t (ok-let ((x (load-field (make-body s start size h lim) (value-field f) (empty-dicts) (start-cur 0 (map) 1))))
                  (r/Ok (reverse (cur-jobs (cdr x)))))))))
 
   ;; Applies one DictionaryBatch: decodes its single column with the value field (compressed buffers from pre or
@@ -857,7 +1250,7 @@
                 ((null de) (r/Err "arrow: dictionary field without an encoding"))
                 ((and (m/dbheader-delta d) (null old)) (r/Err "arrow: delta dictionary without a base dictionary"))
                 ((and (not (m/dbheader-delta d)) (not (null old)) file?) (r/Err "arrow: dictionary replacement is not supported in IPC files"))
-                (t (ok-let ((x (load-field (make-body s start size h lim) vf ds (start-cur used pre nil))))
+                (t (ok-let ((x (load-field (make-body s start size h lim) vf ds (start-cur used pre 0))))
                      (let ((a (car x)))
                        (cond ((not (fx= (m/array-length a) (m/rbheader-length h))) (r/Err "arrow: dictionary length differs from its batch length"))
                              ((null old) (r/Ok (cons (make-dicts (put tbl id (m/make-dict id (m/dictenc-index de) (vec a) (m/array-length a)))) (cur-used (cdr x)))))
