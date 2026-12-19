@@ -7,7 +7,7 @@
 (module db_mobile.step_local
   (export
     LocalState LocalStepOut
-    local-state-new local-step-msg local-step-raw local-step-raw-budget
+    local-state-new local-step-msg local-step-raw local-step-raw-budget local-fast-stage-write
     local-stepout-state local-stepout-resp local-stepout-poisoned
     handle-stats handle-poll handle-new-id handle-get fast-step-get fast-get-body fast-range-body
     fast-get-body-vcache fast-range-body-vcache
@@ -225,9 +225,15 @@
               (sv (if (null ts) nil (en/tablesnap-seg-view ts))))
          (if (null sv)
            (res/Err (sl/ADM-ABI-ERR-NOT-FOUND))
-           (match (rsv/row-seg-decode-at-span sv tid pk o0 o1 (ss/r2extstate-verified-blocks (ss/corestate-r2 st)))
-             ((res/Err _) (res/Err (sl/ADM-ABI-ERR-CORRUPT)))
-             ((res/Ok r0) (res/Ok (sc/encode-get-body r0)))))))
+           (let ((vc (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
+             (match (rsv/row-seg-encode-get-at-span sv tid pk o0 o1 vc)
+               ((res/Err _) (res/Err (sl/ADM-ABI-ERR-CORRUPT)))
+               ((res/Ok body)
+                (if (fx> (len body) 0)
+                  (res/Ok body)
+                  (match (rsv/row-seg-decode-at-span sv tid pk o0 o1 vc)
+                    ((res/Err _) (res/Err (sl/ADM-ABI-ERR-CORRUPT)))
+                    ((res/Ok r0) (res/Ok (sc/encode-get-body r0)))))))))))
       (t (cdr (fast-get-body-vcache st tid pk)))))
 
   ;; True iff direct range scan on tid cannot mutate VerifiedCache (no lazy RowSegView -> 100% safe in with-arena).
@@ -1372,13 +1378,13 @@
                (t
                 (let* ((st (ss/core-state-commit-vcache (ss/core-state-clear-step-meta st0) vc1 d1 nil))
                        (eng-vc (en/eng-with-vcache eng vc1))
-                       (svr (en/eng-stage-write-parts-vcache eng-vc wops free-b))
+                       (svr (en/eng-stage-write-nofb-vcache eng-vc wops free-b))
                        (st-s (ss/core-state-commit-vcache st (vv/vblkresult-vcache svr) (vv/vblkresult-dirty svr)
                                                           (vv/vblkresult-corrupt-id svr))))
                   (match (vv/vblkresult-val svr)
                     ((res/Err ee) (ss/core-eng-fail st-s ee))
                     ((res/Ok pr)
-                     (let* ((sr (car pr)) (fcrc (cdr pr))
+                     (let* ((sr (car pr)) (plen (cdr pr))
                             (eng1 (en/stageresult-engine sr))
                             (lsn (en/stageresult-lsn sr))
                             (swi (ss/make-stagedwriteinfo tids nil drops 0 0 nil 0))
@@ -1388,9 +1394,50 @@
                                                                 (ss/corestate-pending-flush-lsn st-vc)
                                                                 (put (ss/corestate-staged-tids st-vc) lsn swi)
                                                                 lsn nil nil))
-                            (resp (sc/encode-write-ok-resp-parts lsn (en/stageresult-frame-bytes sr) fcrc
-                                                                 (en/stageresult-flush-before-publish sr) tids)))
+                            (resp (sc/encode-write-ok-resp-direct (en/engine-active-log-salt eng-vc) lsn wops plen
+                                                                  (en/stageresult-flush-before-publish sr) tids)))
                        (ss/make-stepout st1 resp nil))))))))))))))
+
+  ;; Zero-GC-response OP-WRITE staging fast path for native R1 LocalState: encodes ADML+ADMR inside with-arena.
+  (def local-fast-stage-write ((st0 LocalState) (raw str)) -> (values (? LocalState) i64 i64 (? sc/WriteEmitSpec))
+    (let ((eng (ss/corestate-eng st0)))
+      (cond
+        ((or (not (fx= (ss/corestate-phase st0) (ss/PHASE-READY))) (null eng)
+             (ss/r2extstate-ckpt-active (ss/corestate-r2 st0))
+             (ss/core-state-quarantined-p st0)
+             (fx< (len raw) 36) (not (fx= (bytes-u32-at raw 12) (pr/OP-WRITE))))
+         (values nil -1 0 nil))
+        (t
+         (let ((vc0 (ss/r2extstate-verified-blocks (ss/corestate-r2 st0))))
+           (bind (wops tids drops free-b _pt fst vr1)
+                 (sc/fast-decode-write-req-vcache eng raw (ss/corestate-decode-budget st0) vc0)
+             (if (not (fx= fst 0))
+               (values nil -1 0 nil)
+               (let* ((vc1 (vv/vblkresult-vcache vr1)) (d1 (vv/vblkresult-dirty vr1))
+                      (st (ss/core-state-commit-vcache (ss/core-state-clear-step-meta st0) vc1 d1 nil))
+                      (eng-vc (en/eng-with-vcache eng vc1))
+                      (svr (en/eng-stage-write-nofb-vcache eng-vc wops free-b)))
+                 (match (vv/vblkresult-val svr)
+                   ((res/Err _) (values nil -1 0 nil))
+                   ((res/Ok pr)
+                    (let* ((sr (car pr)) (plen (cdr pr))
+                           (tot (sc/write-ok-resp-total plen tids)))
+                      (if (fx< tot 0)
+                        (values nil -1 0 nil)
+                        (let* ((st-s (ss/core-state-commit-vcache st (vv/vblkresult-vcache svr) (vv/vblkresult-dirty svr)
+                                                                  (vv/vblkresult-corrupt-id svr)))
+                               (eng1 (en/stageresult-engine sr))
+                               (lsn (en/stageresult-lsn sr))
+                               (swi (ss/make-stagedwriteinfo tids nil drops 0 0 nil 0))
+                               (st-vc (ss/core-state-with-r2 st-s (ss/r2-with-vcache (ss/corestate-r2 st-s)
+                                                                                     (en/engine-vcache eng1))))
+                               (st1 (ss/core-state-with-ready-step st-vc eng1 (ss/corestate-live st-vc) 0 0 0
+                                                                   (ss/corestate-pending-flush-lsn st-vc)
+                                                                   (put (ss/corestate-staged-tids st-vc) lsn swi)
+                                                                   lsn nil nil))
+                               (spec (sc/make-writeemitspec (en/engine-active-log-salt eng-vc) lsn wops plen
+                                                            (en/stageresult-flush-before-publish sr) tids)))
+                          (values st1 0 tot spec))))))))))))))
 
   ;; Decode one raw ADMQ binary request under an explicit heap budget and execute it on LocalState.
   (def local-step-raw-budget ((st LocalState) (raw str) (budget i64)) -> LocalStepOut
