@@ -2157,8 +2157,8 @@
         },
         "release_sizes_no_demo_assets": {
           "apk_bytes": 772299,
-          "classes_dex_bytes": 1265220,
-          "classes_dex_gzip9_bytes": 612777
+          "classes_dex_bytes": 1265496,
+          "classes_dex_gzip9_bytes": 613237
         }
       },
       {
