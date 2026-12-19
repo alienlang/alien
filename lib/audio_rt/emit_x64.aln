@@ -195,11 +195,20 @@
         ((ir/SIf _ th el) (or (stmts-has-loop-p th) (stmts-has-loop-p el) (stmts-has-loop-p (cdr ss))))
         (_ (stmts-has-loop-p (cdr ss))))))
 
+  ;; Build initial `nn` map seeded with statically proven-finite `KState`/`KConst` regions and delay lines.
+  (def- prog-base-nn ((p sc/Program)) -> (map str bool)
+    (let* ((m1 (map-fold (lambda ((acc (map str bool)) (rn str) (_ bool)) -> (map str bool)
+                           (map-put acc (cat "__freg_" rn) t))
+                         (map) (ec/prog-finite-regions p))))
+      (map-fold (lambda ((acc (map str bool)) (ln str) (_ bool)) -> (map str bool)
+                  (map-put acc (cat "__fdl_" ln) t))
+                m1 (ec/prog-finite-delays p))))
+
   ;; Emit segment-hoisted `SLet`s and register-resident `KState` promotions (leaving XMM/YMM headroom for inner loops).
   (def- emit-seg-hoist ((b enc/X64Buf) (p sc/Program) (sts (list ir/Step)) (si i64) (n-fr i64) (rem-b i64)
                         (eval-base i64) (loc-base i64) (out-base i64)
                         (out-map (map i64 i64)) (dmap (map str i64)) (lp ex/LocPool) (stride i64) (pin-p bool)
-                        (plans (list SegPlan))) -> (pair enc/X64Buf (pair ex/LocPool (list SegPlan)))
+                        (base-nn (map str bool)) (plans (list SegPlan))) -> (pair enc/X64Buf (pair ex/LocPool (list SegPlan)))
     (if (null sts) (cons b (cons lp (reverse plans)))
       (let ((st0 (car sts)))
         (match (ir/step-kind st0)
@@ -214,10 +223,12 @@
                   (spr (opt/step-split-licm-budget k st cap))
                   (sp (car spr))
                   (rem1 (fx- rem-b (fx- cap (cdr spr))))
-                  (ctx0 (ex/stepctx-with-stride
-                          (ex/stepctx-with-pin
-                            (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 -1 (map) out-map nil dmap) pin-p)
-                          stride))
+                  (ctx0 (ex/stepctx-with-nn
+                          (ex/stepctx-with-stride
+                            (ex/stepctx-with-pin
+                              (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 -1 (map) out-map nil dmap) pin-p)
+                            stride)
+                          base-nn))
                   (ctx (ex/stepctx-with-accum-v4s (ex/stepctx-with-ymm ctx0 ymm-p) av4))
                   (used-v0 (fx- vcap (ra/lp-free-vregs-cap lp vcap)))
                   (inner-pk (car (ra/stmts-peak-regs (cdr sp))))
@@ -251,7 +262,7 @@
                           (t rem-hoist-v)))
                   (hr (ex/emit-hoist-stmts-cap b ctx lp (car sp) (cdr sp) hcap))
                   (b1 (car hr)) (lp1 (car (cdr hr))) (henv1 (cdr (cdr hr)))
-                  (h-nn (ex/stmts-collect-nn (car sp) (map)))
+                  (h-nn0 (ex/stmts-collect-nn (car sp) base-nn))
                   (h-tw (ex/stmts-collect-twos (car sp) (map)))
                   (h-ib (ex/stmts-collect-ib (car sp) (map)))
                   (free-v (ra/lp-free-vregs-cap lp1 vcap))
@@ -261,6 +272,7 @@
                             (let ((c (fx- free-v ks-res))) (if (fx> c 10) 10 c)) 0))
                   (kp (if (fx= ks-cap ks-cap0) kp0 (opt/step-promote-kstate k excl (car sp) (cdr sp) ks-cap)))
                   (kpre (car kp)) (body1 (car (cdr kp))) (flushes (cdr (cdr kp)))
+                  (h-nn (ex/stmts-collect-nn kpre h-nn0))
                   (kr (if (null kpre) (cons b1 (cons lp1 henv1)) (ex/emit-stmts b1 ctx lp1 henv1 kpre)))
                   (b2 (car kr)) (lp2 (car (cdr kr))) (henv2 (cdr (cdr kr)))
                   (body-pg (ra/stmts-peak-gregs-no-xmasks body1 (ra/find-xmm-mask-vars body1)))
@@ -273,8 +285,8 @@
                         (cons b2 (cons lp2 (map)))))
                   (b3 (car hk)) (lp3 (car (cdr hk))) (kregs2 (cdr (cdr hk))))
              (emit-seg-hoist b3 p (cdr sts) (fx+ si 1) n-fr rem1 eval-base loc-base out-base out-map dmap lp3 stride pin-p
-                             (cons (make-SegPlan si body1 henv2 flushes h-nn h-tw h-ib kregs2 ymm-p av4) plans))))
-          (_ (emit-seg-hoist b p (cdr sts) (fx+ si 1) n-fr rem-b eval-base loc-base out-base out-map dmap lp stride pin-p plans))))))
+                             base-nn (cons (make-SegPlan si body1 henv2 flushes h-nn h-tw h-ib kregs2 ymm-p av4) plans))))
+          (_ (emit-seg-hoist b p (cdr sts) (fx+ si 1) n-fr rem-b eval-base loc-base out-base out-map dmap lp stride pin-p base-nn plans))))))
 
   ;; Lookup `SegPlan` for step `si`.
   (def- find-plan ((plans (list SegPlan)) (si i64)) -> SegPlan
@@ -351,13 +363,13 @@
                           (si i64) (eval-base i64) (loc-base i64) (out-base i64)
                           (out-map (map i64 i64)) (xf-map (map i64 i64)) (dmap (map str i64))
                           (dregs (map str i64)) (lp ex/LocPool) (vconsts (map i64 i64))
-                          (stride i64) (direct-io bool) (pin-p bool) (safe-outs (map i64 (map i64 bool))))
+                          (stride i64) (dir-io-si i64) (pin-p bool) (safe-outs (map i64 (map i64 bool))))
       -> (pair enc/X64Buf ex/LocPool)
     (if (null sts) (cons b lp)
       (let ((st (car sts)) (ws (car sws)))
         (match (ir/step-kind st)
           ((ir/SKFrame)
-           (let* ((a-slot (if direct-io -2
+           (let* ((a-slot (if (fx= si dir-io-si) -2
                             (or (map-get out-map si) (error (cat "emit_x64: missing out-slot for step " (str si))))))
                   (pl (find-plan plans si))
                   (ctx0 (ex/make-stepctx p eval-base loc-base out-base ws -1 0 0 a-slot (map) out-map nil dmap))
@@ -378,9 +390,9 @@
                                                (or (map-get xf-map si) (error (cat "emit_x64: missing xf-slot " (str si))))
                                                eval-base loc-base out-base out-map dmap (cdr ra) stride pin-p))))
              (emit-frame-steps (car rb) p (cdr sts) (cdr sws) plans (fx+ si 1)
-                               eval-base loc-base out-base out-map xf-map dmap dregs (cdr rb) vconsts stride direct-io pin-p safe-outs)))
+                               eval-base loc-base out-base out-map xf-map dmap dregs (cdr rb) vconsts stride dir-io-si pin-p safe-outs)))
           (_ (emit-frame-steps b p (cdr sts) (cdr sws) plans (fx+ si 1)
-                               eval-base loc-base out-base out-map xf-map dmap dregs lp vconsts stride direct-io pin-p safe-outs))))))
+                               eval-base loc-base out-base out-map xf-map dmap dregs lp vconsts stride dir-io-si pin-p safe-outs))))))
 
   ;; True when wire `w` is statically proven non-NaN (safe to skip output `FCanon`).
   (def- wire-non-nan-p ((p sc/Program) (w sc/Wire)) -> bool
@@ -850,13 +862,23 @@
            (b25 (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri (car rt) 0 0 (enc/R15) 1) l-t) l-td)))
       (cons b25 (ex/lp-reset-to lp (cdr rt)))))
 
-  ;; Find index of the sole `SKFrame` step in `sts`, or `-1`.
-  (def- find-sole-frame-step ((sts (list ir/Step)) (si i64) (found i64)) -> i64
+  ;; Find index of the last `SKFrame` step in `sts`, or `-1`.
+  (def- find-last-frame-step ((sts (list ir/Step)) (si i64) (found i64)) -> i64
     (cond
       ((null sts) found)
-      ((equal (ir/step-kind (car sts)) (ir/SKFrame))
-       (if (fx>= found 0) -1 (find-sole-frame-step (cdr sts) (fx+ si 1) si)))
-      (t (find-sole-frame-step (cdr sts) (fx+ si 1) found))))
+      ((equal (ir/step-kind (car sts)) (ir/SKFrame)) (find-last-frame-step (cdr sts) (fx+ si 1) si))
+      (t (find-last-frame-step (cdr sts) (fx+ si 1) found))))
+
+  ;; True when wire list `ws` references `(sc/WireOut fsi _)`.
+  (def- wires-read-step-p ((ws (list sc/Wire)) (fsi i64)) -> bool
+    (cond
+      ((null ws) nil)
+      ((match (car ws) ((sc/WireOut si _) (fx= si fsi)) (_ nil)) t)
+      (t (wires-read-step-p (cdr ws) fsi))))
+
+  ;; True when any wire list in `sws` references `(sc/WireOut fsi _)`.
+  (def- any-wire-reads-step-p ((sws (list (list sc/Wire))) (fsi i64)) -> bool
+    (cond ((null sws) nil) ((wires-read-step-p (car sws) fsi) t) (t (any-wire-reads-step-p (cdr sws) fsi))))
 
   ;; True when `ows` are strictly direct 1-to-1 `WireOut fsi 0 .. co-1`.
   (def- direct-outs-for-p ((ows (list sc/Wire)) (fsi i64) (ch i64) (co i64)) -> bool
@@ -866,15 +888,17 @@
            ((sc/WireOut si pt) (and (fx= si fsi) (fx= pt ch) (direct-outs-for-p (cdr ows) fsi (fx+ ch 1) co)))
            (_ nil)))))
 
-  ;; True when a sole-`SKFrame` kernel (including `SKBlock + SKFrame`) can write `SOut` directly to `_adsp_io_out`.
-  (def- direct-io-ok-p ((p sc/Program) (sts (list ir/Step))) -> bool
+  ;; Return the final `SKFrame` step index eligible to write `SOut` directly to `_adsp_io_out`, or `-1`.
+  (def- direct-io-step-idx ((p sc/Program) (sts (list ir/Step))) -> i64
     (let ((co (ir/kernel-chans-out (sc/program-kernel p)))
-          (fsi (find-sole-frame-step sts 0 -1)))
-      (and (fx>= fsi 0)
-           (null (sc/step-xf-bank p fsi))
-           (not (any-blk-wire-out-p sts (sc/program-step-wires p)))
-           (fx= (ir/step-outs (nth fsi sts)) co)
-           (direct-outs-for-p (sc/program-out-wires p) fsi 0 co))))
+          (fsi (find-last-frame-step sts 0 -1)))
+      (if (and (fx>= fsi 0)
+               (null (sc/step-xf-bank p fsi))
+               (not (any-blk-wire-out-p sts (sc/program-step-wires p)))
+               (not (any-wire-reads-step-p (sc/program-step-wires p) fsi))
+               (fx= (ir/step-outs (nth fsi sts)) co)
+               (direct-outs-for-p (sc/program-out-wires p) fsi 0 co))
+        fsi -1)))
 
   ;; Emit general (non-interchanged) segment body: hoist, `KState`/delay promotion, frame loop, bulk push, and flush.
   (def- emit-gen-seg ((b enc/X64Buf) (p sc/Program) (sts (list ir/Step)) (nb i64)
@@ -882,8 +906,9 @@
                       (out-map (map i64 i64)) (xf-map (map i64 i64)) (dmap (map str i64))
                       (ctx-io ex/StepCtx) (lp ex/LocPool) (stride i64) (pin-p bool)) -> (pair enc/X64Buf ex/LocPool)
     (let* ((n-fr (count-frame-steps sts 0))
-           (dir-io (direct-io-ok-p p sts))
-           (hr (emit-seg-hoist b p sts 0 n-fr 2048 eval-base loc-base out-base out-map dmap lp stride pin-p nil))
+           (dir-io-si (direct-io-step-idx p sts))
+           (base-nn (prog-base-nn p))
+           (hr (emit-seg-hoist b p sts 0 n-fr 2048 eval-base loc-base out-base out-map dmap lp stride pin-p base-nn nil))
            (b30a (car hr)) (lp-ha (car (cdr hr))) (plans (cdr (cdr hr)))
            (spare-g (fx- (ra/lp-free-gregs lp-ha) (plans-peak-gregs plans 0)))
            (cap-map (if (null (sc/program-delays p)) (map)
@@ -901,8 +926,8 @@
            (b34 (enc/x-jcc (enc/x-alu-rr (enc/x-mov-rm (enc/buf-def-lbl b33 l-fr) 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 52))
                                          7 0 (enc/R15) (enc/RAX)) (enc/CC-AE) l-fdn))
            (rf (emit-frame-steps b34 p sts (sc/program-step-wires p) plans 0
-                                 eval-base loc-base out-base out-map xf-map dmap dregs lp-h (map) stride dir-io pin-p safe-outs))
-           (b35 (if dir-io (car rf) (emit-out-writes (car rf) p (sc/program-out-wires p) 0 ctx-io)))
+                                 eval-base loc-base out-base out-map xf-map dmap dregs lp-h (map) stride dir-io-si pin-p safe-outs))
+           (b35 (if (fx>= dir-io-si 0) (car rf) (emit-out-writes (car rf) p (sc/program-out-wires p) 0 ctx-io)))
            (b36 (emit-delay-adv b35 cap-map d-soff (sc/program-delays p) 0 dregs nil))
            (b37 (emit-per-frame-periodic b36 p ctx-io sts (sc/program-step-wires p) 0 0 0 nb))
            (b38a (flush-delay-regs (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri b37 0 0 (enc/R15) 1) l-fr) l-fdn) dsls))
