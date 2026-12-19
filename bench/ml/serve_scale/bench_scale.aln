@@ -1,0 +1,965 @@
+;;; bench/ml/serve_scale/bench_scale.aln -- Pure-Alien Concurrent HTTP/1.1 + SSE Benchmark Driver
+;;; Gate B benchmark driver for AlienServe-Scale vs vLLM 0.35.0 and SGLang 1.0.0 (v6 Section 8.2).
+;;;
+;;; Workloads supported (--workload):
+;;;   W1         c=1, temp=0.0, max_tokens=128, ignore_eos=true
+;;;   W2_c16     c=16, temp=0.0, unique nonces
+;;;   W2_c64     c=64, temp=0.0, unique nonces
+;;;   W2_c128    c=128, temp=0.0, unique nonces
+;;;   W3         c=64, temp=0.0, shared 2,048-token primed prefix + hit verification
+;;;   W4         Pinned open-loop Poisson trace (seed=42, N=256, exact scheduled-arrival denominator)
+;;;   W5_stoch   c=32, temp=0.7, top_p=0.9, top_k=50
+;;;   all        Run warmup + W1, W2_c16, W2_c64, W2_c128, W3, W4, W5_stoch in sequence
+;;;
+;;; Compile with:
+;;;   build/alien --acr --lib-dir lib --file bench/ml/serve_scale/bench_scale.aln -O2 --out-elf build/bench_scale
+
+(import acr_net :as net)
+(import str :as s)
+(import sjson :as j)
+
+;; ============================================================================
+;; Basic Helpers & Deterministic Pure-Alien Math (SplitMix-style PRNG & ln(u))
+;; ============================================================================
+(def- fx!= ((a i64) (b i64)) -> bool (not (fx= a b)))
+
+(def- now-ns () -> i64 !io (net/acr-monotonic-ns))
+(def- now-ms () -> i64 !io (fx/ (net/acr-monotonic-ns) 1000000))
+
+(def- opt-map ((m any) (k any) (fb any)) -> any
+  (if (and (mapp m) (has m k)) (get m k) fb))
+
+(def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+(def- min-i64 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+(def- max-f64 ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+;; Simple strict positive decimal float parser (handles digits with optional single '.')
+(def- parse-f64-frac ((txt str) (i i64) (n i64) (acc f64) (scale f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (let ((b (byte txt i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (parse-f64-frac txt (fx+ i 1) n (f64+ acc (f64* (f64 (fx- b 48)) scale)) (f64* scale 0.1))
+        acc))))
+
+(def- parse-f64-int ((txt str) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (let ((b (byte txt i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (parse-f64-int txt (fx+ i 1) n (f64+ (f64* acc 10.0) (f64 (fx- b 48)))))
+        ((fx= b 46)
+         (parse-f64-frac txt (fx+ i 1) n acc 0.1))
+        (t acc)))))
+
+(def- parse-f64-opt ((txt str) (fb f64)) -> f64
+  (let* ((ts (s/trim txt))
+         (n (len ts)))
+    (if (fx= n 0)
+      fb
+      (if (fx= (byte ts 0) 45)
+        (f64- 0.0 (parse-f64-int ts 1 n 0.0))
+        (parse-f64-int ts 0 n 0.0)))))
+
+;; Overflow-safe 56-bit PRNG step (stays strictly within 61-bit fixnums)
+(def- prng-step ((st i64)) -> i64
+  (let* ((lo (fxand st 268435455))
+         (hi (fxand (fxshr st 28) 268435455))
+         (a (fxand (fx+ (fx* lo 1664525) 1013904223) 268435455))
+         (b (fxand (fx+ (fx* (fxxor hi (fxshr a 7)) 22695477) 1) 268435455))
+         (c (fxand (fx* (fxxor a (fxshr b 9)) 2654435761) 268435455)))
+    (fxor c (fxshl b 28))))
+
+;; Uniform float in (0, 1) strictly away from 0 and 1
+(def- prng-u01 ((st i64)) -> f64
+  (let ((bits (fxand st 33554431)))
+    (f64/ (f64+ (f64 bits) 0.5) 33554432.0)))
+
+;; Pure-Alien natural logarithm ln(x) for x > 0 via range reduction to [0.5, 1.0]
+;; and atanh series: ln(y) = 2 * (t + t^3/3 + t^5/5 + ...) where t = (y-1)/(y+1).
+;; For y in [0.7071, 1.4142], |t| <= 0.1716 so 10 terms give < 1e-15 accuracy.
+(def- ln-reduce-hi ((x f64) (k i64)) -> (pair f64 i64)
+  (if (f64> x 1.4142135623730951)
+    (ln-reduce-hi (f64* x 0.5) (fx+ k 1))
+    (cons x k)))
+
+(def- ln-reduce-lo ((x f64) (k i64)) -> (pair f64 i64)
+  (if (f64< x 0.7071067811865476)
+    (ln-reduce-lo (f64* x 2.0) (fx- k 1))
+    (cons x k)))
+
+(def- ln-series ((t2 f64) (term f64) (denom i64) (acc f64) (rem i64)) -> f64
+  (if (fx<= rem 0)
+    acc
+    (let ((nt (f64* term t2)))
+      (ln-series t2 nt (fx+ denom 2) (f64+ acc (f64/ nt (f64 denom))) (fx- rem 1)))))
+
+(def- f64-ln ((x f64)) -> f64
+  (let* ((r1 (if (f64> x 1.4142135623730951) (ln-reduce-hi x 0) (ln-reduce-lo x 0)))
+         (y (car r1))
+         (k (cdr r1))
+         (t1 (f64/ (f64- y 1.0) (f64+ y 1.0)))
+         (t2 (f64* t1 t1))
+         (sval (ln-series t2 t1 3 t1 11))
+         (ln2 0.6931471805599453))
+    (f64+ (f64* 2.0 sval) (f64* (f64 k) ln2))))
+
+;; Generate deterministic pinned Poisson arrival offsets (ns) for seed & rate lambda (QPS)
+(def- gen-poisson-offsets-go ((n i64) (rate f64) (st i64) (acc-ns f64) (out (list i64))) -> (list i64)
+  (if (fx<= n 0)
+    (reverse out)
+    (let* ((st2 (prng-step st))
+           (u (prng-u01 st2))
+           (dt-s (f64/ (f64- 0.0 (f64-ln u)) rate))
+           (next-ns (f64+ acc-ns (f64* dt-s 1000000000.0))))
+      (gen-poisson-offsets-go (fx- n 1) rate st2 next-ns (cons (f64->int next-ns) out)))))
+
+(def- gen-poisson-offsets ((n i64) (rate f64) (seed i64)) -> (list i64)
+  (let ((s0 (prng-step (fxxor seed 2654435761))))
+    (gen-poisson-offsets-go n rate s0 0.0 nil)))
+
+;; Cooperative actor sleep for ms > 0 using ACR timer
+(def- actor-sleep-ms ((ms i64)) -> bool !actors
+  (if (fx<= ms 0)
+    t
+    (recv-match
+      ((:after ms) t))))
+
+;; ============================================================================
+;; Percentiles & List Stats (O(n log n) via s/sort-f64s)
+;; ============================================================================
+(def- list-len-f64 ((xs (list f64)) (acc i64)) -> i64
+  (if (null xs) acc (list-len-f64 (cdr xs) (fx+ acc 1))))
+
+(def- list-nth-f64 ((xs (list f64)) (idx i64)) -> f64
+  (if (or (null xs) (fx<= idx 0))
+    (if (null xs) 0.0 (car xs))
+    (list-nth-f64 (cdr xs) (fx- idx 1))))
+
+(def- percentile-sorted ((sorted (list f64)) (n i64) (p f64)) -> f64
+  (if (fx<= n 0)
+    0.0
+    (let* ((pos (f64* p (f64 (fx- n 1))))
+           (lo (f64->int pos))
+           (hi (min-i64 (fx+ lo 1) (fx- n 1)))
+           (frac (f64- pos (f64 lo)))
+           (vlo (list-nth-f64 sorted lo))
+           (vhi (list-nth-f64 sorted hi)))
+      (f64+ vlo (f64* frac (f64- vhi vlo))))))
+
+(def- sum-f64 ((xs (list f64)) (acc f64)) -> f64
+  (if (null xs) acc (sum-f64 (cdr xs) (f64+ acc (car xs)))))
+
+;; ============================================================================
+;; /proc RSS / PSS / VmHWM Sampler (Process + Children Tree)
+;; ============================================================================
+(def- parse-proc-kb-line ((txt str) (key str)) -> i64
+  (let ((idx (string-find txt key 0)))
+    (if (fx< idx 0)
+      0
+      (let* ((p0 (fx+ idx (len key)))
+             (nl (bytes-find-byte txt p0 10))
+             (end (if (fx< nl 0) (len txt) nl))
+             (seg (s/trim (sub txt p0 end)))
+             (sp (bytes-find-byte seg 0 32))
+             (num-s (if (fx< sp 0) seg (sub seg 0 sp)))
+             (v (s/parse-int-strict num-s)))
+        (if (null v) 0 v)))))
+
+(def- read-file-opt ((path str)) -> (? str) (!io !fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+(def- list-dir-opt ((path str)) -> (list str) (!io !fs-ro !try)
+  (let ((r (xa-try (lambda () -> (list str) (sys-readdir path)))))
+    (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+(def- collect-child-pids-tids ((pid-s str) (tids (list str)) (acc (list str))) -> (list str) (!io !fs-ro !try)
+  (if (null tids)
+    acc
+    (let* ((tid (car tids))
+           (cpath (cat "/proc/" pid-s "/task/" tid "/children"))
+           (ctxt (read-file-opt cpath))
+           (more (if (null ctxt) nil (s/split-ws (s/trim ctxt)))))
+      (collect-child-pids-tids pid-s (cdr tids) (append more acc)))))
+
+(def- collect-tree-pids ((queue (list str)) (seen (map str bool)) (acc (list str))) -> (list str) (!io !fs-ro !try)
+  (if (null queue)
+    acc
+    (let ((p (car queue)))
+      (if (or (fx= (len p) 0) (has seen p))
+        (collect-tree-pids (cdr queue) seen acc)
+        (let* ((tids (list-dir-opt (cat "/proc/" p "/task")))
+               (kids (collect-child-pids-tids p tids nil)))
+          (collect-tree-pids (append kids (cdr queue)) (put seen p t) (cons p acc)))))))
+
+;; Returns (vec rss_kb pss_kb vmhwm_kb) aggregated across root PID + all descendants
+(def- sample-proc-tree-go ((pids (list str)) (rss i64) (pss i64) (hwm i64)) -> (vec i64) (!io !fs-ro !try)
+  (if (null pids)
+    (vec rss pss hwm)
+    (let* ((p (car pids))
+           (st (read-file-opt (cat "/proc/" p "/status")))
+           (sm (read-file-opt (cat "/proc/" p "/smaps_rollup")))
+           (r1 (if (null st) 0 (parse-proc-kb-line st "VmRSS:")))
+           (h1 (if (null st) 0 (parse-proc-kb-line st "VmHWM:")))
+           (p1 (if (null sm) r1 (parse-proc-kb-line sm "Pss:"))))
+      (sample-proc-tree-go (cdr pids) (fx+ rss r1) (fx+ pss p1) (fx+ hwm h1)))))
+
+(def- sample-proc-tree ((root-pid i64)) -> (vec i64) (!io !fs-ro !try)
+  (if (fx<= root-pid 0)
+    (vec 0 0 0)
+    (let ((pids (collect-tree-pids (list (str root-pid)) (map) nil)))
+      (sample-proc-tree-go pids 0 0 0))))
+
+(def- mem-monitor-loop ((root-pid i64) (max-rss i64) (max-pss i64) (max-hwm i64)) -> bool (!io !fs-ro !try !actors)
+  (recv-match
+    ((list 'stop reply)
+     (let* ((cur (sample-proc-tree root-pid))
+            (nr (max-i64 max-rss (at cur 0)))
+            (np (max-i64 max-pss (at cur 1)))
+            (nh (max-i64 max-hwm (at cur 2))))
+       (progn (send reply (list 'mem-done nr np nh)) t)))
+    ((:after 500)
+     (let* ((cur (sample-proc-tree root-pid))
+            (nr (max-i64 max-rss (at cur 0)))
+            (np (max-i64 max-pss (at cur 1)))
+            (nh (max-i64 max-hwm (at cur 2))))
+       (mem-monitor-loop root-pid nr np nh)))))
+
+;; ============================================================================
+;; Low-Level HTTP/1.1 + Incremental Chunked SSE Client (acr_net)
+;; ============================================================================
+(def- tcp-write-all ((fd i64) (data str) (off i64) (timeout-ms i64)) -> bool !io
+  (let ((n (len data)))
+    (if (fx>= off n)
+      t
+      (let* ((chunk (if (fx= off 0) data (sub data off n)))
+             (w (net/acr-tcp-write-opt fd chunk timeout-ms)))
+        (if (or (null w) (fx<= w 0))
+          nil
+          (tcp-write-all fd data (fx+ off w) timeout-ms))))))
+
+(def- parse-hex-size ((s-in str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i n)
+    (if seen acc -1)
+    (let ((b (byte s-in i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57))
+         (parse-hex-size s-in (fx+ i 1) n (fx+ (fxshl acc 4) (fx- b 48)) t))
+        ((and (fx>= b 65) (fx<= b 70))
+         (parse-hex-size s-in (fx+ i 1) n (fx+ (fxshl acc 4) (fx- b 55)) t))
+        ((and (fx>= b 97) (fx<= b 102))
+         (parse-hex-size s-in (fx+ i 1) n (fx+ (fxshl acc 4) (fx- b 87)) t))
+        ((or (fx= b 59) (fx= b 32) (fx= b 9) (fx= b 13))
+         (if seen acc -1))
+        (t -1)))))
+
+(def- parse-http-status ((hdr str)) -> i64
+  (let* ((eol (string-find hdr "\r\n" 0))
+         (line (if (fx< eol 0) hdr (sub hdr 0 eol)))
+         (sp1 (bytes-find-byte line 0 32)))
+    (if (fx< sp1 0)
+      0
+      (let* ((rest (sub line (fx+ sp1 1) (len line)))
+             (sp2 (bytes-find-byte rest 0 32))
+             (code-s (if (fx< sp2 0) rest (sub rest 0 sp2)))
+             (v (s/parse-int-strict code-s)))
+        (if (null v) 0 v)))))
+
+(def- header-is-chunked-p ((hdr str)) -> bool
+  (let ((low (string-downcase hdr)))
+    (and (fx>= (string-find low "transfer-encoding:" 0) 0)
+         (fx>= (string-find low "chunked" 0) 0))))
+
+;; Read until "\r\n\r\n" returning (vec 'ok hdr rest) or (vec 'err msg "")
+(def- read-http-headers ((fd i64) (buf str) (timeout-ms i64)) -> (vec any) !io
+  (let ((idx (string-find buf "\r\n\r\n" 0)))
+    (if (fx>= idx 0)
+      (vec 'ok (sub buf 0 idx) (sub buf (fx+ idx 4) (len buf)))
+      (let ((chunk (net/acr-tcp-read-opt fd 16384 timeout-ms)))
+        (if (or (null chunk) (fx= (len chunk) 0))
+          (vec 'err "eof before http headers" "")
+          (read-http-headers fd (cat buf chunk) timeout-ms))))))
+
+;; Simple HTTP GET helper (for /v1/models and /health)
+(def- read-until-eof ((fd i64) (acc str) (timeout-ms i64)) -> str !io
+  (let ((chunk (net/acr-tcp-read-opt fd 65536 timeout-ms)))
+    (if (or (null chunk) (fx= (len chunk) 0))
+      acc
+      (read-until-eof fd (cat acc chunk) timeout-ms))))
+
+(def- decode-chunked-full ((raw str) (pos i64) (parts (list str))) -> str
+  (let ((crlf (string-find raw "\r\n" pos)))
+    (if (fx< crlf 0)
+      (bytes-concat (reverse parts))
+      (let* ((sz-s (sub raw pos crlf))
+             (sz (parse-hex-size sz-s 0 (len sz-s) 0 nil))
+             (dstart (fx+ crlf 2)))
+        (if (or (fx<= sz 0) (fx> (fx+ dstart sz) (len raw)))
+          (bytes-concat (reverse parts))
+          (decode-chunked-full raw (fx+ (fx+ dstart sz) 2) (cons (sub raw dstart (fx+ dstart sz)) parts)))))))
+
+(def- http-get-simple ((host str) (port i64) (path str) (timeout-ms i64)) -> (pair i64 str) !io
+  (let ((fd (net/acr-tcp-connect-opt host port timeout-ms)))
+    (if (null fd)
+      (cons 0 "connect failed")
+      (let* ((req (cat "GET " path " HTTP/1.1\r\nHost: " host ":" (str port) "\r\nConnection: close\r\n\r\n"))
+             (wok (tcp-write-all fd req 0 timeout-ms)))
+        (if (not wok)
+          (progn (net/acr-tcp-close fd) (cons 0 "write failed"))
+          (let ((hr (read-http-headers fd "" timeout-ms)))
+            (if (not (eq (at hr 0) 'ok))
+              (progn (net/acr-tcp-close fd) (cons 0 (str (at hr 1))))
+              (let* ((hdr (str (at hr 1)))
+                     (rest (str (at hr 2)))
+                     (st (parse-http-status hdr))
+                     (raw-body (read-until-eof fd rest timeout-ms))
+                     (body (if (header-is-chunked-p hdr) (decode-chunked-full raw-body 0 nil) raw-body)))
+                (progn (net/acr-tcp-close fd) (cons st body))))))))))
+
+(def- discover-model-id ((host str) (port i64)) -> str !io
+  (let ((r (http-get-simple host port "/v1/models" 10000)))
+    (if (fx!= (car r) 200)
+      "default"
+      (let ((dr (j/decode (cdr r))))
+        (if (not (eq (car dr) 'ok))
+          "default"
+          (let* ((root (cdr dr))
+                 (arr (opt-map root "data" nil)))
+            (if (and (vecp arr) (fx> (len arr) 0))
+              (let ((first (at arr 0)))
+                (if (mapp first) (str (opt-map first "id" "default")) "default"))
+              "default")))))))
+
+;; ============================================================================
+;; Incremental SSE Parser State & Per-Request Streaming Driver
+;; ============================================================================
+;; sse-st map keys:
+;;   't0-ns 't-send-ns 't-first-ns 't-last-chunk-ns 'gaps (list f64)
+;;   'ptoks 'ctoks 'cached 'saw-done 'saw-err 'err-msg 'line-buf
+(def- sse-st-new ((t0-ns i64) (t-send-ns i64)) -> (map sym any)
+  (map 't0-ns t0-ns
+       't-send-ns t-send-ns
+       't-first-ns 0
+       't-last-chunk-ns 0
+       'gaps nil
+       'ptoks 0
+       'ctoks -1
+       'cached 0
+       'cached-rep nil
+       'saw-done nil
+       'saw-err nil
+       'err-msg ""
+       'line-buf ""))
+
+(def- sse-extract-text ((obj any)) -> str
+  (if (not (mapp obj))
+    ""
+    (let ((choices (opt-map obj "choices" nil)))
+      (if (and (vecp choices) (fx> (len choices) 0))
+        (let ((c0 (at choices 0)))
+          (if (not (mapp c0))
+            ""
+            (let ((txt (opt-map c0 "text" nil)))
+              (if (stringp txt)
+                txt
+                (let ((delta (opt-map c0 "delta" nil)))
+                  (if (mapp delta)
+                    (let ((ct (opt-map delta "content" nil)))
+                      (if (stringp ct) ct ""))
+                    ""))))))
+        ""))))
+
+;; Return t ONLY when the SSE data event carries an actual generated token:
+;; non-empty "text"/"content" delta, OR a choices[0] delta with explicit
+;; "finish_reason":null (NOT missing finish_reason) and NO "usage" key at all
+;; (regardless of whether usage is null or an object). Exclude finish-only
+;; empty-text frames AND empty usage frames so they never inflate W4 t_last_token.
+(def- sse-has-choice-delta ((obj any)) -> bool
+  (if (not (mapp obj))
+    nil
+    (let ((choices (opt-map obj "choices" nil)))
+      (if (and (vecp choices) (fx> (len choices) 0))
+        (let ((c0 (at choices 0)))
+          (if (not (mapp c0))
+            nil
+            (let* ((txt (sse-extract-text obj))
+                   (has-usage (has obj "usage"))
+                   (has-fr (has c0 "finish_reason"))
+                   (fr (if has-fr (get c0 "finish_reason") nil))
+                   (fr-null (and has-fr (or (null fr) (j/json-null-p fr)))))
+              (cond
+                ((fx> (len txt) 0) t)
+                (has-usage nil)
+                (t (and fr-null (or (has c0 "text") (has c0 "delta"))))))))
+        nil))))
+
+(def- sse-process-data-line ((st (map sym any)) (payload str) (now i64)) -> (map sym any)
+  (cond
+    ((equal payload "[DONE]")
+     (put st 'saw-done t))
+    (t
+     (let ((dr (j/decode payload)))
+       (if (not (eq (car dr) 'ok))
+         st
+         (let* ((obj (cdr dr))
+                (has-err (and (mapp obj) (has obj "error")))
+                (st1 (if has-err (put (put st 'saw-err t) 'err-msg payload) st))
+                (usage (if (mapp obj) (opt-map obj "usage" nil) nil))
+                (st2 (if (mapp usage)
+                       (let* ((pt (opt-map usage "prompt_tokens" (get st1 'ptoks)))
+                              (ct (opt-map usage "completion_tokens" (get st1 'ctoks)))
+                              (ptd (opt-map usage "prompt_tokens_details" nil))
+                              (has-cd (and (mapp ptd) (has ptd "cached_tokens") (numberp (get ptd "cached_tokens"))))
+                              (cd (if has-cd (get ptd "cached_tokens") (get st1 'cached))))
+                         (put (put (put (put st1 'ptoks (if (numberp pt) pt (get st1 'ptoks)))
+                                        'ctoks (if (numberp ct) ct (get st1 'ctoks)))
+                                   'cached cd)
+                              'cached-rep (or (get st1 'cached-rep) has-cd)))
+                       st1))
+                (has-choice (sse-has-choice-delta obj))
+                (txt (sse-extract-text obj)))
+           ;; Update t-last-chunk-ns ONLY on SSE data frames carrying an actual generated token
+           ;; (non-empty text/content delta or finish_reason:null choice delta), excluding [DONE],
+           ;; usage-only choices:[] frames, and finish-only empty-text frames.
+           (cond
+             ((fx> (len txt) 0)
+              (let* ((prev-first (get st2 't-first-ns))
+                     (prev-ch (get st2 't-last-chunk-ns))
+                     (new-first (if (fx= prev-first 0) now prev-first))
+                     (new-gaps (if (fx> prev-ch 0)
+                                 (cons (f64/ (f64 (fx- now prev-ch)) 1000000.0) (get st2 'gaps))
+                                 (get st2 'gaps))))
+                (put (put (put st2 't-first-ns new-first) 't-last-chunk-ns now) 'gaps new-gaps)))
+             (has-choice
+              (let* ((prev-ch (get st2 't-last-chunk-ns))
+                     (new-gaps (if (fx> prev-ch 0)
+                                 (cons (f64/ (f64 (fx- now prev-ch)) 1000000.0) (get st2 'gaps))
+                                 (get st2 'gaps))))
+                (put (put st2 't-last-chunk-ns now) 'gaps new-gaps)))
+             (t st2))))))))
+
+(def- sse-feed-lines ((st (map sym any)) (buf str) (now i64)) -> (map sym any)
+  (let ((nl (bytes-find-byte buf 0 10)))
+    (if (fx< nl 0)
+      (put st 'line-buf buf)
+      (let* ((line (s/trim (sub buf 0 nl)))
+             (rest (sub buf (fx+ nl 1) (len buf)))
+             (st2 (if (s/starts-with line "data: ")
+                    (sse-process-data-line st (sub line 6 (len line)) now)
+                    (if (s/starts-with line "data:")
+                      (sse-process-data-line st (s/trim (sub line 5 (len line))) now)
+                      st))))
+        (sse-feed-lines st2 rest now)))))
+
+(def- sse-feed-bytes ((st (map sym any)) (data str) (now i64)) -> (map sym any)
+  (if (fx= (len data) 0)
+    st
+    (sse-feed-lines st (cat (str (get st 'line-buf)) data) now)))
+
+;; Incremental chunked-transfer decoder over TCP socket
+;; chunk-rem: -1 = waiting for hex size line; >= 0 = remaining bytes in current chunk; -2 = waiting for trailing CRLF
+(def- sse-drain-chunked-buf ((raw str) (chunk-rem i64) (st (map sym any)) (now i64)) -> (vec any)
+  (cond
+    ((fx= chunk-rem -2)
+     (if (fx>= (len raw) 2)
+       (sse-drain-chunked-buf (sub raw 2 (len raw)) -1 st now)
+       (vec raw -2 st nil)))
+    ((fx= chunk-rem -1)
+     (let ((crlf (string-find raw "\r\n" 0)))
+       (if (fx< crlf 0)
+         (vec raw -1 st nil)
+         (let* ((sz-s (sub raw 0 crlf))
+                (sz (parse-hex-size sz-s 0 (len sz-s) 0 nil))
+                (rest (sub raw (fx+ crlf 2) (len raw))))
+           (cond
+             ((fx< sz 0) (vec "" -1 (put (put st 'saw-err t) 'err-msg "bad chunk size") t))
+             ((fx= sz 0) (vec "" 0 st t))
+             (t (sse-drain-chunked-buf rest sz st now)))))))
+    (t
+     (let ((avail (len raw)))
+       (if (fx= avail 0)
+         (vec "" chunk-rem st nil)
+         (let* ((take (min-i64 avail chunk-rem))
+                (piece (sub raw 0 take))
+                (rest (sub raw take avail))
+                (st2 (sse-feed-bytes st piece now))
+                (nrem (fx- chunk-rem take)))
+           (if (fx= nrem 0)
+             (sse-drain-chunked-buf rest -2 st2 now)
+             (vec rest nrem st2 nil))))))))
+
+(def- sse-read-chunked-loop ((fd i64) (raw str) (chunk-rem i64) (st (map sym any)) (timeout-ms i64)) -> (map sym any) !io
+  (let* ((now0 (now-ns))
+         (step (sse-drain-chunked-buf raw chunk-rem st now0))
+         (raw2 (str (at step 0)))
+         (rem2 (at step 1))
+         (st2 (at step 2))
+         (done (at step 3)))
+    (if (or done (get st2 'saw-done) (get st2 'saw-err))
+      st2
+      (let ((more (net/acr-tcp-read-opt fd 16384 timeout-ms)))
+        (if (or (null more) (fx= (len more) 0))
+          st2
+          (sse-read-chunked-loop fd (cat raw2 more) rem2 st2 timeout-ms))))))
+
+(def- sse-read-plain-loop ((fd i64) (st (map sym any)) (timeout-ms i64)) -> (map sym any) !io
+  (if (or (get st 'saw-done) (get st 'saw-err))
+    st
+    (let ((more (net/acr-tcp-read-opt fd 16384 timeout-ms)))
+      (if (or (null more) (fx= (len more) 0))
+        st
+        (let ((st2 (sse-feed-bytes st more (now-ns))))
+          (sse-read-plain-loop fd st2 timeout-ms))))))
+
+;; Execute one streaming SSE /v1/completions request and return structured result map
+(def- send-one-sse ((host str) (port i64) (model-id str) (prompt str)
+                    (max-tokens i64) (temp f64) (top-p f64) (top-k i64)
+                    (seed i64) (intended-t0-ns i64)) -> (map sym any) !io
+  (let* ((t-send (now-ns))
+         (t0 (if (fx> intended-t0-ns 0) intended-t0-ns t-send))
+         (base-body (map "model" model-id
+                         "prompt" prompt
+                         "max_tokens" max-tokens
+                         "temperature" temp
+                         "stream" (j/json-true)
+                         "ignore_eos" (j/json-true)
+                         "stream_options" (map "include_usage" (j/json-true))))
+         (body-map (if (f64> temp 0.0)
+                     (put (put (put base-body "top_p" top-p) "top_k" top-k) "seed" seed)
+                     base-body))
+         (body-json (j/encode body-map))
+         (req-wire (cat "POST /v1/completions HTTP/1.1\r\n"
+                        "Host: " host ":" (str port) "\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Connection: close\r\n"
+                        "Content-Length: " (str (len body-json)) "\r\n\r\n"
+                        body-json))
+         (fd (net/acr-tcp-connect-opt host port 30000)))
+    (if (null fd)
+      (map 'ok nil 'err "tcp connect failed")
+      (if (not (tcp-write-all fd req-wire 0 30000))
+        (progn (net/acr-tcp-close fd) (map 'ok nil 'err "tcp write failed"))
+        (let ((hr (read-http-headers fd "" 180000)))
+          (if (not (eq (at hr 0) 'ok))
+            (progn (net/acr-tcp-close fd) (map 'ok nil 'err (str (at hr 1))))
+            (let* ((hdr (str (at hr 1)))
+                   (rest (str (at hr 2)))
+                   (status (parse-http-status hdr)))
+              (if (fx!= status 200)
+                (progn (net/acr-tcp-close fd) (map 'ok nil 'err (cat "HTTP " (str status))))
+                (let* ((st0 (sse-st-new t0 t-send))
+                       (st-final (if (header-is-chunked-p hdr)
+                                   (sse-read-chunked-loop fd rest -1 st0 180000)
+                                   (sse-read-plain-loop fd (sse-feed-bytes st0 rest (now-ns)) 180000)))
+                       (t-end (now-ns))
+                       (_cl (net/acr-tcp-close fd))
+                       (saw-done (get st-final 'saw-done))
+                       (saw-err (get st-final 'saw-err))
+                       (ctoks (get st-final 'ctoks))
+                       (ptoks (get st-final 'ptoks))
+                       (cached (get st-final 'cached))
+                       (t-first (get st-final 't-first-ns))
+                       (t-last (get st-final 't-last-chunk-ns)))
+                  (cond
+                    (saw-err (map 'ok nil 'err (str (get st-final 'err-msg))))
+                    ((not saw-done) (map 'ok nil 'err "missing [DONE] SSE sentinel"))
+                    ((fx<= ctoks 0) (map 'ok nil 'err (cat "invalid usage.completion_tokens=" (str ctoks))))
+                    ((or (fx<= t-first 0) (fx<= t-last 0)) (map 'ok nil 'err "no non-empty token delta received"))
+                    (t
+                     (let* ((ttft-ms (f64/ (f64 (fx- t-first t0)) 1000000.0))
+                            (e2e-ms (f64/ (f64 (fx- t-last t0)) 1000000.0))
+                            (dec-ms (max-f64 0.0 (f64/ (f64 (fx- t-last t-first)) 1000000.0)))
+                            (denom (max-i64 1 (fx- ctoks 1)))
+                            (tpot-ms (f64/ dec-ms (f64 denom))))
+                       (map 'ok t
+                            'ttft-ms ttft-ms
+                            'e2e-ms e2e-ms
+                            'tpot-ms tpot-ms
+                            'gaps (get st-final 'gaps)
+                            'ptoks ptoks
+                            'ctoks ctoks
+                            'cached cached
+                            'cached-rep (get st-final 'cached-rep)
+                            't-last-tok-ns t-last
+                            't-end-ns t-last
+                            'exact (fx= ctoks max-tokens))))))))))))))
+
+;; ============================================================================
+;; Concurrent Closed-Loop & Open-Loop Poisson Workload Drivers (ACR Actors)
+;; ============================================================================
+(def- closed-worker ((coord any) (host str) (port i64) (model-id str)
+                     (max-tokens i64) (temp f64) (top-p f64) (top-k i64)) -> bool (!io !actors)
+  (progn
+    (send coord (list 'next (self)))
+    (recv-match
+      ((list 'job idx prompt)
+       (let ((res (send-one-sse host port model-id prompt max-tokens temp top-p top-k (fx+ 1000 idx) 0)))
+         (progn
+           (send coord (list 'res idx res))
+           (closed-worker coord host port model-id max-tokens temp top-p top-k))))
+      ((list 'done) t))))
+
+(def- spawn-closed-workers ((n i64) (coord any) (host str) (port i64) (model-id str)
+                            (max-tokens i64) (temp f64) (top-p f64) (top-k i64)) -> bool (!io !actors)
+  (if (fx<= n 0)
+    t
+    (progn
+      (spawn (lambda () -> bool
+               (closed-worker coord host port model-id max-tokens temp top-p top-k)) nil)
+      (spawn-closed-workers (fx- n 1) coord host port model-id max-tokens temp top-p top-k))))
+
+(def- closed-coord-loop ((prompts (vec str)) (next-i i64) (total i64) (done-cnt i64)
+                         (active-w i64) (results (list (map sym any)))) -> (list (map sym any)) (!io !actors)
+  (if (and (fx>= done-cnt total) (fx<= active-w 0))
+    results
+    (recv-match
+      ((list 'next wpid)
+       (if (fx< next-i total)
+         (progn
+           (send wpid (list 'job next-i (at prompts next-i)))
+           (closed-coord-loop prompts (fx+ next-i 1) total done-cnt active-w results))
+         (progn
+           (send wpid (list 'done))
+           (closed-coord-loop prompts next-i total done-cnt (fx- active-w 1) results))))
+      ((list 'res _idx r)
+       (closed-coord-loop prompts next-i total (fx+ done-cnt 1) active-w (cons r results))))))
+
+;; Summarize list of per-request result maps into structured metrics map
+(def- summarize-results-go ((rs (list (map sym any)))
+                            (ok-cnt i64) (err-cnt i64) (exact-cnt i64)
+                            (tot-out i64) (tot-ptoks i64) (tot-cached i64)
+                            (cached-rep-cnt i64) (max-end-ns i64)
+                            (ttfts (list f64)) (tpots (list f64)) (gaps (list f64))
+                            (first-err str)) -> (map sym any)
+  (if (null rs)
+    (map 'ok-cnt ok-cnt 'err-cnt err-cnt 'exact-cnt exact-cnt
+         'tot-out tot-out 'tot-ptoks tot-ptoks 'tot-cached tot-cached
+         'cached-rep-cnt cached-rep-cnt 'max-end-ns max-end-ns
+         'ttfts ttfts 'tpots tpots 'gaps gaps 'first-err first-err)
+    (let ((r (car rs)))
+      (if (get r 'ok)
+        (summarize-results-go (cdr rs)
+          (fx+ ok-cnt 1) err-cnt
+          (if (get r 'exact) (fx+ exact-cnt 1) exact-cnt)
+          (fx+ tot-out (get r 'ctoks))
+          (fx+ tot-ptoks (get r 'ptoks))
+          (fx+ tot-cached (get r 'cached))
+          (if (get r 'cached-rep) (fx+ cached-rep-cnt 1) cached-rep-cnt)
+          (max-i64 max-end-ns (get r 't-end-ns))
+          (cons (get r 'ttft-ms) ttfts)
+          (cons (get r 'tpot-ms) tpots)
+          (append (get r 'gaps) gaps)
+          first-err)
+        (summarize-results-go (cdr rs)
+          ok-cnt (fx+ err-cnt 1) exact-cnt
+          tot-out tot-ptoks tot-cached cached-rep-cnt max-end-ns
+          ttfts tpots gaps
+          (if (fx= (len first-err) 0) (str (get r 'err)) first-err))))))
+
+(def- build-metrics-map ((name str) (total i64) (wall-s f64) (conc i64)
+                         (agg (map sym any)) (mem-vec (vec i64))) -> (map str any)
+  (let* ((ok-cnt (get agg 'ok-cnt))
+         (err-cnt (get agg 'err-cnt))
+         (exact-cnt (get agg 'exact-cnt))
+         (tot-out (get agg 'tot-out))
+         (tot-ptoks (get agg 'tot-ptoks))
+         (tot-cached (get agg 'tot-cached))
+         (ttfts-s (s/sort-f64s (get agg 'ttfts)))
+         (tpots-s (s/sort-f64s (get agg 'tpots)))
+         (gaps-s (s/sort-f64s (get agg 'gaps)))
+         (nt (list-len-f64 ttfts-s 0))
+         (np (list-len-f64 tpots-s 0))
+         (ng (list-len-f64 gaps-s 0))
+         (safe-w (if (f64> wall-s 0.0) wall-s 1.0))
+         (out-tok-s (f64/ (f64 tot-out) safe-w))
+         (qps (f64/ (f64 ok-cnt) safe-w))
+         (err-rate (if (fx> total 0) (f64/ (f64 err-cnt) (f64 total)) 0.0))
+         (avg-pt (if (fx> ok-cnt 0) (f64/ (f64 tot-ptoks) (f64 ok-cnt)) 0.0))
+         (rss-mb (f64/ (f64 (at mem-vec 0)) 1024.0))
+         (pss-mb (f64/ (f64 (at mem-vec 1)) 1024.0))
+         (hwm-mb (f64/ (f64 (at mem-vec 2)) 1024.0)))
+    (map "workload" name
+         "concurrency" conc
+         "total_reqs" total
+         "ok_reqs" ok-cnt
+         "error_reqs" err-cnt
+         "error_rate" err-rate
+         "exact_max_tok_reqs" exact-cnt
+         "wall_s" wall-s
+         "qps" qps
+         "out_tok_s" out-tok-s
+         "total_output_tokens" tot-out
+         "total_prompt_tokens" tot-ptoks
+         "avg_prompt_tokens" avg-pt
+         "total_cached_tokens" tot-cached
+         "cached_tokens_reported" (j/json-bool (fx> (get agg 'cached-rep-cnt) 0))
+         "ttft_p50_ms" (percentile-sorted ttfts-s nt 0.50)
+         "ttft_p99_ms" (percentile-sorted ttfts-s nt 0.99)
+         "tpot_p50_ms" (percentile-sorted tpots-s np 0.50)
+         "tpot_p99_ms" (percentile-sorted tpots-s np 0.99)
+         "chunk_tpot_p50_ms" (percentile-sorted gaps-s ng 0.50)
+         "chunk_tpot_p99_ms" (percentile-sorted gaps-s ng 0.99)
+         "peak_rss_mb" rss-mb
+         "peak_pss_mb" pss-mb
+         "peak_vmhwm_mb" hwm-mb
+         "sample_err" (get agg 'first-err))))
+
+(def- run-closed-workload ((name str) (host str) (port i64) (model-id str)
+                           (prompts (vec str)) (concurrency i64) (max-tokens i64)
+                           (temp f64) (top-p f64) (top-k i64) (server-pid i64)) -> (map str any) (!io !fs-ro !try !actors)
+  (let* ((total (len prompts))
+         (eff-c (min-i64 concurrency (max-i64 1 total)))
+         (mon (spawn (lambda () -> bool (mem-monitor-loop server-pid 0 0 0)) nil))
+         (coord (self))
+         (t0 (now-ns))
+         (_sp (spawn-closed-workers eff-c coord host port model-id max-tokens temp top-p top-k))
+         (results (closed-coord-loop prompts 0 total 0 eff-c nil))
+         (t1 (now-ns))
+         (wall-s (f64/ (f64 (fx- t1 t0)) 1000000000.0))
+         (_st (send mon (list 'stop coord)))
+         (mem-vec (recv-match ((list 'mem-done r p h) (vec r p h)) ((:after 3000) (vec 0 0 0))))
+         (agg (summarize-results-go results 0 0 0 0 0 0 0 0 nil nil nil ""))
+         (m (build-metrics-map name total wall-s concurrency agg mem-vec)))
+    (progn
+      (print (cat "  [" name "] out=" (s/fmt-f64-1 (get m "out_tok_s")) " tok/s"
+                  " | QPS=" (s/fmt-f64-2 (get m "qps"))
+                  " | TTFT p50=" (s/fmt-f64-1 (get m "ttft_p50_ms"))
+                  " p99=" (s/fmt-f64-1 (get m "ttft_p99_ms")) " ms"
+                  " | TPOT p50=" (s/fmt-f64-2 (get m "tpot_p50_ms"))
+                  " p99=" (s/fmt-f64-2 (get m "tpot_p99_ms")) " ms"
+                  " | exact=" (str (get m "exact_max_tok_reqs")) "/" (str total)
+                  " | err=" (str (get m "error_reqs"))
+                  " | RSS=" (s/fmt-f64-1 (get m "peak_rss_mb")) "MB"
+                  " PSS=" (s/fmt-f64-1 (get m "peak_pss_mb")) "MB"))
+      m)))
+
+;; Open-loop Poisson driver (W4: seed=42, N=256, exact scheduled-arrival denominator!)
+(def- poisson-spawn-go ((prompts (vec str)) (offsets (list i64)) (idx i64) (t-base-ns i64)
+                        (parent any) (host str) (port i64) (model-id str) (max-tokens i64)) -> i64 (!io !actors)
+  (if (or (null offsets) (fx>= idx (len prompts)))
+    idx
+    (let* ((off-ns (car offsets))
+           (intended-ns (fx+ t-base-ns off-ns))
+           (prompt (at prompts idx)))
+      (progn
+        (spawn (lambda () -> bool
+                 (let* ((now0 (now-ns))
+                        (wait-ms (fx/ (fx- intended-ns now0) 1000000))
+                        (_sl (actor-sleep-ms wait-ms))
+                        (res (send-one-sse host port model-id prompt max-tokens 0.0 1.0 0 (fx+ 4200 idx) intended-ns)))
+                   (progn (send parent (list 'pres res)) t))) nil)
+        (poisson-spawn-go prompts (cdr offsets) (fx+ idx 1) t-base-ns parent host port model-id max-tokens)))))
+
+(def- poisson-collect-go ((rem i64) (acc (list (map sym any)))) -> (list (map sym any)) !actors
+  (if (fx<= rem 0)
+    acc
+    (recv-match
+      ((list 'pres r) (poisson-collect-go (fx- rem 1) (cons r acc))))))
+
+(def- run-poisson-workload ((host str) (port i64) (model-id str) (prompts (vec str))
+                            (rate-qps f64) (seed i64) (max-tokens i64) (server-pid i64)) -> (map str any) (!io !fs-ro !try !actors)
+  (let* ((total (len prompts))
+         (offsets (gen-poisson-offsets total rate-qps seed))
+         (first-off-ns (if (null offsets) 0 (car offsets)))
+         (mon (spawn (lambda () -> bool (mem-monitor-loop server-pid 0 0 0)) nil))
+         (me (self))
+         (t-base (now-ns))
+         (t-first-sched (fx+ t-base first-off-ns))
+         (spawned (poisson-spawn-go prompts offsets 0 t-base me host port model-id max-tokens))
+         (results (poisson-collect-go spawned nil))
+         (t-end-wall (now-ns))
+         (_st (send mon (list 'stop me)))
+         (mem-vec (recv-match ((list 'mem-done r p h) (vec r p h)) ((:after 3000) (vec 0 0 0))))
+         (agg (summarize-results-go results 0 0 0 0 0 0 0 0 nil nil nil ""))
+         (t-last-tok (let ((mx (get agg 'max-end-ns))) (if (fx> mx t-first-sched) mx t-end-wall)))
+         ;; Exact W4 denominator per v6 Section 8.2: total_output_tokens / (t_last_token - t_first_scheduled_arrival)
+         (exact-span-s (f64/ (f64 (max-i64 1 (fx- t-last-tok t-first-sched))) 1000000000.0))
+         (m0 (build-metrics-map "W4" total exact-span-s 0 agg mem-vec))
+         (m (put (put (put m0 "offered_qps" rate-qps) "poisson_seed" seed) "exact_span_s" exact-span-s)))
+    (progn
+      (print (cat "  [W4 @" (s/fmt-f64-2 rate-qps) "qps] out=" (s/fmt-f64-1 (get m "out_tok_s")) " tok/s"
+                  " | TTFT p50=" (s/fmt-f64-1 (get m "ttft_p50_ms"))
+                  " p99=" (s/fmt-f64-1 (get m "ttft_p99_ms")) " ms"
+                  " | chunkTPOT p50=" (s/fmt-f64-2 (get m "chunk_tpot_p50_ms"))
+                  " p99=" (s/fmt-f64-2 (get m "chunk_tpot_p99_ms")) " ms"
+                  " | exact=" (str (get m "exact_max_tok_reqs")) "/" (str total)
+                  " | err=" (str (get m "error_reqs"))))
+      m)))
+
+;; ============================================================================
+;; Fallback Prompt Generator (when --prompts-file is not provided)
+;; ============================================================================
+(def- repeat-str-go ((piece str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (repeat-str-go piece (fx- n 1) (cons piece acc))))
+
+(def- fill-rev-str-vec ((acc (list str)) (dst (!vec str)) (idx i64)) -> (vec str)
+  (if (fx< idx 0)
+    (let ((done dst)) done)
+    (fill-rev-str-vec (cdr acc) (put dst idx (car acc)) (fx- idx 1))))
+
+(def- make-fallback-prompts-go ((prefix str) (reps i64) (i i64) (n i64) (acc (list str))) -> (vec str)
+  (if (fx>= i n)
+    (if (fx<= n 0)
+      (vec-make 0 "")
+      (fill-rev-str-vec acc (vec-make n "") (fx- n 1)))
+    (let ((p (cat "[" prefix " req-" (str i) "] "
+                  (repeat-str-go "Analyze distributed tensor-parallel GPU inference memory bandwidth and paged KV caching. " reps nil)
+                  "Provide a detailed engineering breakdown for case " (str i) ".")))
+      (make-fallback-prompts-go prefix reps (fx+ i 1) n (cons p acc)))))
+
+(def- load-prompts-map ((path str) (poisson-n i64)) -> (map str any) (!io !fs-ro !try)
+  (if (fx= (len path) 0)
+    (let ((shared-p (repeat-str-go "System specification for AlienServe-Scale tensor parallel paged attention and prefix trees. " 140 nil)))
+      (map "W1" (make-fallback-prompts-go "W1-COLD" 32 0 6 nil)
+           "W2_c16" (make-fallback-prompts-go "W2-C16" 32 0 48 nil)
+           "W2_c64" (make-fallback-prompts-go "W2-C64" 32 0 128 nil)
+           "W2_c128" (make-fallback-prompts-go "W2-C128" 32 0 192 nil)
+           "W3_prime" (cat shared-p "\nUser query: Prime prefix cache for shared system prompt.")
+           "W3" (make-fallback-prompts-go (cat shared-p "\nUser query W3") 8 0 128 nil)
+           "W4" (make-fallback-prompts-go "W4-POISSON" 32 0 poisson-n nil)
+           "W5_stoch" (make-fallback-prompts-go "W5-STOCH" 32 0 64 nil)))
+    (let ((raw (read-file-opt path)))
+      (if (null raw)
+        (map)
+        (let ((dr (j/decode raw)))
+          (if (eq (car dr) 'ok) (cdr dr) (map)))))))
+
+;; ============================================================================
+;; Startup Probe Mode (Polls /v1/models -> First Token)
+;; ============================================================================
+(def- poll-models-loop ((host str) (port i64) (t0-ns i64) (deadline-ns i64)) -> (pair i64 str) (!io !actors)
+  (let ((now (now-ns)))
+    (if (fx>= now deadline-ns)
+      (cons -1 "")
+      (let ((r (http-get-simple host port "/v1/models" 2000)))
+        (if (fx= (car r) 200)
+          (let ((mid (discover-model-id host port)))
+            (cons (fx/ (fx- (now-ns) t0-ns) 1000000) mid))
+          (progn
+            (actor-sleep-ms 50)
+            (poll-models-loop host port t0-ns deadline-ns)))))))
+
+;; ============================================================================
+;; CLI Parsing & Main Entrypoint
+;; ============================================================================
+(def- parse-cli ((args (list str)) (m (map str str))) -> (map str str)
+  (cond
+    ((null args) m)
+    ((equal (car args) "--startup-probe")
+     (parse-cli (cdr args) (put m "--startup-probe" "1")))
+    ((null (cdr args)) m)
+    (t (parse-cli (cdr (cdr args)) (put m (car args) (car (cdr args)))))))
+
+(def- cli-int ((m (map str str)) (k str) (fb i64)) -> i64
+  (if (has m k)
+    (let ((v (s/parse-int-strict (get m k))))
+      (if (null v) fb v))
+    fb))
+
+(def- run-warmup-go ((host str) (port i64) (model-id str) (i i64) (n i64)) -> bool !io
+  (if (fx>= i n)
+    t
+    (progn
+      (send-one-sse host port model-id (cat "[WARMUP-ONLY-" (str i) "] Hello warmup.") 16 0.0 1.0 0 1 0)
+      (run-warmup-go host port model-id (fx+ i 1) n))))
+
+(def- run-selected-workloads ((wl str) (host str) (port i64) (model-id str)
+                              (pmap (map str any)) (max-tokens i64)
+                              (poisson-qps f64) (poisson-seed i64)
+                              (server-pid i64)) -> (map str any) (!io !fs-ro !try !actors)
+  (let* ((w0 (map))
+         (w1 (if (or (equal wl "all") (equal wl "W1"))
+               (put w0 "W1" (run-closed-workload "W1" host port model-id (get pmap "W1") 1 max-tokens 0.0 1.0 0 server-pid))
+               w0))
+         (w2 (if (or (equal wl "all") (equal wl "W2_c16"))
+               (put w1 "W2_c16" (run-closed-workload "W2_c16" host port model-id (get pmap "W2_c16") 16 max-tokens 0.0 1.0 0 server-pid))
+               w1))
+         (w3 (if (or (equal wl "all") (equal wl "W2_c64"))
+               (put w2 "W2_c64" (run-closed-workload "W2_c64" host port model-id (get pmap "W2_c64") 64 max-tokens 0.0 1.0 0 server-pid))
+               w2))
+         (w4 (if (or (equal wl "all") (equal wl "W2_c128"))
+               (put w3 "W2_c128" (run-closed-workload "W2_c128" host port model-id (get pmap "W2_c128") 128 max-tokens 0.0 1.0 0 server-pid))
+               w3))
+         (w5 (if (or (equal wl "all") (equal wl "W3"))
+               (let* ((prime-p (if (has pmap "W3_prime") (str (get pmap "W3_prime")) ""))
+                      (pr (if (fx> (len prime-p) 0)
+                            (send-one-sse host port model-id prime-p 8 0.0 1.0 0 99 0)
+                            (map 'ok nil 'err "missing W3_prime prompt")))
+                      (prime-ok (if (and (mapp pr) (get pr 'ok)) t nil))
+                      (prime-err (if prime-ok "" (str (opt-map pr 'err "prime failed"))))
+                      (prime-ctoks (if prime-ok (opt-map pr 'ctoks 0) 0))
+                      (prime-ttft (if prime-ok (opt-map pr 'ttft-ms 0.0) 0.0))
+                      (w3m0 (run-closed-workload "W3" host port model-id (get pmap "W3") 64 max-tokens 0.0 1.0 0 server-pid))
+                      (w3m (put (put (put (put w3m0 "prime_ok" (j/json-bool prime-ok))
+                                          "prime_err" prime-err)
+                                     "prime_completion_tokens" prime-ctoks)
+                                "prime_ttft_ms" prime-ttft)))
+                 (put w4 "W3" w3m))
+               w4))
+         (w6 (if (or (equal wl "all") (equal wl "W4"))
+               (put w5 "W4" (run-poisson-workload host port model-id (get pmap "W4") poisson-qps poisson-seed max-tokens server-pid))
+               w5))
+         (w7 (if (or (equal wl "all") (equal wl "W5_stoch"))
+               (put w6 "W5_stoch" (run-closed-workload "W5_stoch" host port model-id (get pmap "W5_stoch") 32 max-tokens 0.7 0.9 50 server-pid))
+               w6)))
+    w7))
+
+(def- bench-entry ((raw-args (list str))) -> i64 (!io !fs-ro !fs-rw !try !actors)
+  (let* ((args (parse-cli raw-args (map)))
+         (host (if (has args "--host") (get args "--host") "127.0.0.1"))
+         (port (cli-int args "--port" 8000))
+         (wl (if (has args "--workload") (get args "--workload") "all"))
+         (prompts-file (if (has args "--prompts-file") (get args "--prompts-file") ""))
+         (max-tokens (cli-int args "--max-tokens" 128))
+         (poisson-qps (if (has args "--poisson-qps") (parse-f64-opt (get args "--poisson-qps") 12.0) 12.0))
+         (poisson-seed (cli-int args "--poisson-seed" 42))
+         (poisson-n (cli-int args "--poisson-n" 256))
+         (warmup-n (cli-int args "--warmup" 4))
+         (server-pid (cli-int args "--server-pid" 0))
+         (out-json (if (has args "--out-json") (get args "--out-json") "")))
+    (if (has args "--startup-probe")
+      (let* ((t0 (now-ns))
+             (pr (poll-models-loop host port t0 (fx+ t0 300000000000)))
+             (models-ms (car pr))
+             (mid (cdr pr)))
+        (if (fx< models-ms 0)
+          (progn (print "[bench_scale] startup probe timed out") 1)
+          (let* ((r1 (send-one-sse host port mid "[STARTUP-PROBE] Hello." 4 0.0 1.0 0 1 t0))
+                 (ft-ms (if (get r1 'ok) (get r1 'ttft-ms) -1.0))
+                 (out (map "model_id" mid "models_200_ms" (f64 models-ms) "first_token_ms" ft-ms "ok" (j/json-bool (get r1 'ok))))
+                 (enc (j/encode out)))
+            (progn
+              (if (fx> (len out-json) 0) (write-file out-json enc) nil)
+              (print enc)
+              (if (get r1 'ok) 0 1)))))
+      (let* ((model-id (if (has args "--model-id") (get args "--model-id") (discover-model-id host port)))
+             (pmap (load-prompts-map prompts-file poisson-n))
+             (_w (run-warmup-go host port model-id 0 warmup-n))
+             (wres (run-selected-workloads wl host port model-id pmap max-tokens poisson-qps poisson-seed server-pid))
+             (final-mem (sample-proc-tree server-pid))
+             (report (map "driver" "bench_scale.aln"
+                          "host" host
+                          "port" port
+                          "model_id" model-id
+                          "max_tokens" max-tokens
+                          "poisson_seed" poisson-seed
+                          "poisson_qps" poisson-qps
+                          "final_rss_mb" (f64/ (f64 (at final-mem 0)) 1024.0)
+                          "final_pss_mb" (f64/ (f64 (at final-mem 1)) 1024.0)
+                          "final_vmhwm_mb" (f64/ (f64 (at final-mem 2)) 1024.0)
+                          "workloads" wres))
+             (enc (j/encode report)))
+        (progn
+          (if (fx> (len out-json) 0) (write-file out-json enc) nil)
+          (print (cat "[bench_scale] completed workload=" wl " model_id=" model-id))
+          0)))))
+
+;; Standalone --out-elf CLI entrypoint (invoked as: bench_scale -- --host ... --port ...)
+(def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !try !actors)
+  (bench-entry (cli-args)))
+
+;; Native --out-obj C-linked entrypoint (invoked as: bench_scale --host ... --port ...)
+(def main () -> i64 (!io !fs-ro !fs-rw !try !actors)
+  (bench-entry (cdr (sys-argv))))
