@@ -404,6 +404,7 @@
     ;; rt_hash_seed from getrandom (with non-zero deterministic fallback), maps the 65536-bucket symbol table plus its
     ;; 8 KiB young-symbol bitmap (demand-zero, its address in rt_sym_buckets), then maps the nursery of sz bytes
     ;; and, for a large init program, starts its background prefault (rt_w1s_prefault_init).
+    ;; Aliased directly to rt_w1s_map_nursery in closed-world non-daemon binaries with no dynamic symbols or maps.
     (routine "rt_w1s_init_heap" ((sz i64)) -> (i64)
       (attrs noguard)
       (let ((sbuf ptr (alloca 8)))
@@ -1170,11 +1171,11 @@
       ($x11 (!= res 0) ($x3 (i64->ptr res) 0 0 8 0) (break)) (while (!= ev_h 0) ($x9
       (nxt (load i64 (i64->ptr ev_h) 0) eb (load i64 (i64->ptr ev_h) 8)) (sys-void munmap ev_h eb) (set! ev_h nxt)))
       (if (or (== op 1) (== b 0)) (break)) (set! res (sys mmap 0 a 3 34 -1 0))
-      (if (and (> res 0) (u<= res -4096)) (break)) (set! res 0) (if (or (!= op 0) (== (load-acq i64 p 8) 0)) (break))
+      (if (and (> res 0) (u<= res -4096)) (progn (set! res (or res (shr b 1))) (break))) (set! res 0) (if (or (!= op 0) (== (load-acq i64 p 8) 0)) (break))
       (set! op 2)) (ret res))) (apple
-      (if (and (== op 0) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 m))))
+      (if (and (== op 0) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 (or m (shr b 1))))))
       (if (== op 1) (call-void \"rt_pal_munmap_raw\" a b)) (ret 0)) (portable
-      (if (and (== op 0) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 m))))
+      (if (and (== op 0) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 (or m (shr b 1))))))
       (if (== op 1) (sys-void munmap a b)) (ret 0))))")
     (routine "rt_w1s_slab_drop_tc" (($x7 tc m))
       ->
@@ -1201,31 +1202,47 @@
         (while (and (u< c t) (u< c 16777216)) (set! c (shl c 1)))
         ($x14 (u<= t c) (+ c 16384))
         (tailcall "rt_w1s_los_map_bytes" need)))
+    ;; Allocate a non-moving LOS slab directly for large pointer-free leaves (1..16 MiB on pool workers from rt_slab_pool,
+    ;; or >16 MiB+16 KiB..512 MiB on regular threads with 2 MiB-aligned interior THP hints and bounded LOS GC pressure).
+    ;; Returns (m+16)|fresh, where bit 0 is 1 iff the backing pages came from a fresh OS-zeroed mmap, or 0 to fall back.
     (routine "rt_w1s_worker_slab_alloc" (($x7 totb sub n))
-      i64
+      ->
+      (i64)
       (impl
-        (linux-kernel
-          ($x9 (tc (tc-load base) sb (tc-load sandbox))
+        (wasm32 (ret 0))
+        (portable
+          ($x8 (tc (tc-load base) sb (tc-load sandbox) nm (tc-load non-main)
+                w2 (select (== nm 2) 1 0) lo (select (!= w2 0) 1048576 16793600) hi (select (!= w2 0) 16777232 536870912))
             (if
-              (or (!= (tc-load non-main) 2)
-                (u< totb 1048576)
-                (u> totb 16777232)
-                (!= (tc-load arena-base) 0)
-                (!= (tc-load arena-depth) 0)
-                (u< (- sb 1) 2)
-                (> (call "rt_w1s_max_heap_cap") 0)
+              (or (u< totb lo) (u> totb hi)
+                (!= (tc-load arena-base) 0) (!= (tc-load arena-depth) 0)
+                (u< (- sb 1) 2) (> (call "rt_w1s_max_heap_cap") 0)
                 (!= (load i64 (i64->ptr (+ tc 122888)) 0) 0)
-                (and (!= (tc-load nursery-size) 0) (u< (tc-load nursery-size) 1048576))
-                (u>= (load i64 (i64->ptr (+ tc 69704)) 0) 16777216))
+                (!= (load i64 (i64->ptr (+ tc 122904)) 0) 0)
+                (u< (- (tc-load nursery-size) 1) 1048575))
               (ret 0))
+            (if (!= w2 0)
+              (if (u>= (load i64 (i64->ptr (+ tc 69704)) 0) 16777216) (ret 0))
+              ($x8 (ho (shr (tc-load gc-bytes-live) 1) thr (if (u> ho 268435456) ho 268435456))
+                (if
+                  (or (u>= (load i64 (i64->ptr (+ tc 69712)) 0) 128)
+                    (u>= (load i64 (i64->ptr (+ tc 69704)) 0) thr))
+                  (progn (tc-store is-major 1) (call-void "rt_gc_entry") (set! tc (tc-load base))))))
             ($x8
-              (bytes (call "rt_w1s_slab_leaf_bytes" (+ totb 24)) m (call "rt_w1s_slab_pool_op" 0 bytes 0))
+              (bytes (call "rt_w1s_slab_leaf_bytes" (+ totb 24))
+               raw (call "rt_w1s_slab_pool_op" 0 bytes (select (!= w2 0) 0 2))
+               fresh (and raw 1)
+               m (and raw -2))
               (if (== m 0) (ret 0))
+              (if (!= fresh 0) (call-void "rt_w1s_thp_hint" m (and (+ totb 16) -2097152) 0))
               (let ((mp ptr (i64->ptr m)))
-                ($x3 mp 0 bytes 8 1 16 (or (shl totb 8) (or sub 4)) 24 n (+ totb 16) 0)
-                ($x13 (call "rt_w1s_los_reg" tc m totb 0) (progn (sys-void munmap m bytes) (ret 0)))
-                (ret (+ m 16))))))
-        (portable (ret 0))))))
+                ($x3 mp 0 bytes 8 1 16 (or (shl totb 8) (or sub 4)) 24 n)
+                (if (== fresh 0) (store i64 mp (+ totb 16) 0))
+                ($x13 (call "rt_w1s_los_reg" tc m totb 0)
+                  (progn
+                    (impl (apple (call-void "rt_pal_munmap_raw" m bytes)) (portable (sys-void munmap m bytes)))
+                    (ret 0)))
+                (ret (or (+ m 16) fresh))))))))))
 
 ;; Non-moving Large-Object Space (LOS) promotion helpers for pointer-free leaves (>= 256 KiB): slabs use the exact
 ;; xf-leaf layout ([bytes, refcnt, hdr|4, payload..., freeze_memo=0]) tracked in TC+69648 so major GC marks in O(1)
@@ -1233,10 +1250,14 @@
 (def- xa-air-rt-w1s-los-routines ()
   (xa-air-rt-subst '_ (xa-air-rt-gc-form 1 'totb nil)
    '(
-    ;; Page-align LOS slab mappings (16 KiB on AArch64/Apple, 4 KiB on x86-64) so promoted slabs avoid 4x virtual
-    ;; address waste under RLIMIT_AS; rt_w2p_xf_leaf_valid accepts both this exact page size and rt_w2p_xf_map_bytes.
+    ;; Page-align LOS slab mappings (16 KiB on AArch64/Apple, 4 KiB on x86-64; 2 MiB on Linux x86-64 above the 16 MiB
+    ;; slab-pool cap so the kernel aligns the VMA to 2 MiB for THP faulting); rt_w2p_xf_leaf_valid accepts both exact
+    ;; page size and rt_w1s_slab_leaf_bytes (which tail-calls here above 16 MiB + 16 KiB).
     (routine "rt_w1s_los_map_bytes" ((need i64)) -> (i64)
       (attrs noguard no-tc)
+      (impl
+        (linux-kernel (if (and (== (arch-id) 0) (u> need 16793600)) (ret (and (+ need 2097151) -2097152))))
+        (portable (progn)))
       (let ((mask i64 (if (== (arch-id) 1) 16383 4095)))
         (ret (and (+ need mask) (xor mask -1)))))
     ;; Register a fresh LOS slab m in tc's hold table (TC+69648): marked live during major GC, unmarked during minor GC

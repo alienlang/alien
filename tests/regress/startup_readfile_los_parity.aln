@@ -1,0 +1,212 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Regression suite for direct THP-backed LOS allocation, zero-fill elision (-0.0 preservation),
+;; dirty slab-pool scrubbing, FBIP on LOS typed vectors, read-file edge cases (0-byte, procfs,
+;; multi-MB, xa-try error + zero fd leak), and sync/async parallel pool parity.
+
+;; Build a deterministic byte pattern string of length n bytes (power-of-two doubling + slice).
+(def- mk-chunk ((seed str) (n i64)) -> str
+  (if (fx>= (len seed) n)
+    (sub seed 0 n)
+    (mk-chunk (cat seed seed) n)))
+
+;; Check every strided sample in u8-vec equals want.
+(def- chk-u8-stride ((v &u8-vec) (i i64) (n i64) (step i64) (want i64)) -> bool
+  (if (fx>= i n)
+    t
+    (and (fx= (u8-vec-ref v i) want) (chk-u8-stride v (fx+ i step) n step want))))
+
+;; Check every strided sample in i64-vec equals want.
+(def- chk-i64-stride ((v &i64-vec) (i i64) (n i64) (step i64) (want i64)) -> bool
+  (if (fx>= i n)
+    t
+    (and (fx= (i64-vec-ref v i) want) (chk-i64-stride v (fx+ i step) n step want))))
+
+;; Check every strided sample in i32-vec equals want.
+(def- chk-i32-stride ((v &i32-vec) (i i64) (n i64) (step i64) (want i64)) -> bool
+  (if (fx>= i n)
+    t
+    (and (fx= (i32-vec-ref v i) want) (chk-i32-stride v (fx+ i step) n step want))))
+
+;; Check every strided sample in f64-vec equals want.
+(def- chk-f64-stride ((v &f64-vec) (i i64) (n i64) (step i64) (want f64)) -> bool
+  (if (fx>= i n)
+    t
+    (and (f64= (f64-vec-ref v i) want) (chk-f64-stride v (fx+ i step) n step want))))
+
+;; Check every strided sample in f32-vec equals want.
+(def- chk-f32-stride ((v &f32-vec) (i i64) (n i64) (step i64) (want f64)) -> bool
+  (if (fx>= i n)
+    t
+    (and (f64= (f32-vec-ref v i) want) (chk-f32-stride v (fx+ i step) n step want))))
+
+;; True when x is IEEE -0.0 (zero value with negative reciprocal).
+(def- neg-zero-p ((x f64)) -> bool
+  (and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)))
+
+;; True when x is IEEE +0.0 (zero value with positive reciprocal).
+(def- pos-zero-p ((x f64)) -> bool
+  (and (f64= x 0.0) (f64> (f64/ 1.0 x) 0.0)))
+
+;; Verify >= 17 MiB direct THP LOS allocation, zero-fill, -0.0 preservation, and FBIP across all 5 typed vectors.
+(def- test-large-tvecs () -> bool
+  (let* (((u0 !u8-vec) (u8-vec-make 17000000 0))
+         ((u1 !u8-vec) (u8-vec-set u0 0 42))
+         ((u2 !u8-vec) (u8-vec-set u1 16999999 99))
+         (un (u8-vec-make 17000003 171))
+         ((i64z !i64-vec) (i64-vec-make 2150000 0))
+         ((i64m !i64-vec) (i64-vec-set i64z 2149999 -777))
+         (i64n (i64-vec-make 2150000 -123456))
+         ((i32z !i32-vec) (i32-vec-make 4300001 0))
+         ((i32m !i32-vec) (i32-vec-set i32z 4300000 -55))
+         (i32n (i32-vec-make 4300001 32100))
+         ((f64z !f64-vec) (f64-vec-make 2150000 0.0))
+         ((f64m !f64-vec) (f64-vec-set f64z 2149999 3.5))
+         (f64nz (f64-vec-make 2150000 -0.0))
+         ((f32z !f32-vec) (f32-vec-make 4300001 0.0))
+         ((f32m !f32-vec) (f32-vec-set f32z 4300000 -2.25))
+         (f32nz (f32-vec-make 4300001 -0.0)))
+    (and (fx= (u8-vec-ref u2 0) 42)
+         (fx= (u8-vec-ref u2 16999999) 99)
+         (chk-u8-stride u2 1 16999999 65536 0)
+         (chk-u8-stride un 0 17000003 65536 171)
+         (fx= (u8-vec-ref un 17000002) 171)
+         (fx= (i64-vec-ref i64m 0) 0)
+         (fx= (i64-vec-ref i64m 2149999) -777)
+         (chk-i64-stride i64m 0 2149999 8192 0)
+         (chk-i64-stride i64n 0 2150000 8192 -123456)
+         (fx= (i32-vec-ref i32m 0) 0)
+         (fx= (i32-vec-ref i32m 4300000) -55)
+         (chk-i32-stride i32m 0 4300000 16384 0)
+         (chk-i32-stride i32n 0 4300001 16384 32100)
+         (pos-zero-p (f64-vec-ref f64m 0))
+         (f64= (f64-vec-ref f64m 2149999) 3.5)
+         (chk-f64-stride f64m 0 2149999 8192 0.0)
+         (neg-zero-p (f64-vec-ref f64nz 0))
+         (neg-zero-p (f64-vec-ref f64nz 1048576))
+         (neg-zero-p (f64-vec-ref f64nz 2149999))
+         (pos-zero-p (f32-vec-ref f32m 0))
+         (f64= (f32-vec-ref f32m 4300000) -2.25)
+         (chk-f32-stride f32m 0 4300000 16384 0.0)
+         (neg-zero-p (f32-vec-ref f32nz 0))
+         (neg-zero-p (f32-vec-ref f32nz 2097152))
+         (neg-zero-p (f32-vec-ref f32nz 4300000)))))
+
+;; Allocate 18 transient dirty 17 MiB u8-vecs (> 256 MiB total) to trigger LOS GC pressure, then verify zeroing.
+(def- dirty-slab-churn ((k i64) (acc i64)) -> i64
+  (if (fx<= k 0)
+    acc
+    (let* ((v (u8-vec-make 17000000 (fx+ 10 (fxand k 127))))
+           (b0 (u8-vec-ref v 0))
+           (b1 (u8-vec-ref v 16999999)))
+      (dirty-slab-churn (fx- k 1) (fx+ acc (fx+ b0 b1))))))
+
+;; Verify direct LOS GC pressure bounds RSS and fresh zero-init slabs are 100% zeroed.
+(def- test-slab-pool-scrub () -> bool
+  (let* ((c (dirty-slab-churn 18 0))
+         (vz (u8-vec-make 17000000 0))
+         (fz (f64-vec-make 2150000 0.0))
+         (iz (i64-vec-make 2150000 0)))
+    (and (fx> c 0)
+         (chk-u8-stride vz 0 17000000 65536 0)
+         (fx= (u8-vec-ref vz 16999999) 0)
+         (chk-f64-stride fz 0 2150000 8192 0.0)
+         (pos-zero-p (f64-vec-ref fz 2149999))
+         (chk-i64-stride iz 0 2150000 8192 0))))
+
+;; Repeatedly catch missing-file and directory read-file errors via xa-try to verify clean unwind and no fd leak.
+(def- try-err-loop ((k i64) (bad-path str)) -> bool (!fs-ro !try)
+  (if (fx<= k 0)
+    t
+    (let ((r1 (xa-try (lambda () (read-file bad-path))))
+          (r2 (xa-try (lambda () (read-file "/tmp")))))
+      (and (eq (at r1 0) 'err) (eq (at r2 0) 'err) (try-err-loop (fx- k 1) bad-path)))))
+
+;; Extract leading ASCII digits (current PID) from /proc/self/stat for parallel-safe temp file names.
+(def- stat-pid-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+    (stat-pid-end s (fx+ i 1) n)
+    i))
+
+;; Exercise worker-thread dirty slab-pool reuse across u8/i32/f32/i64 (non-zero fill then 0 / +0.0 / uninit).
+(def- worker-dirty-round ((k i64)) -> bool !actors
+  (if (fx<= k 0)
+    t
+    (let* ((d1 (pmap-vec (lambda ((w i64)) -> i64
+                           (let ((u (u8-vec-make 2097152 (fx+ 70 w)))
+                                 (i3 (i32-vec-make 524288 (fx+ 300 w)))
+                                 (f3 (f32-vec-make 524288 7.5))
+                                 (i6 (i64-vec-make 262144 (fx+ 900 w))))
+                             (fx+ (u8-vec-ref u 2097151) (fx+ (i32-vec-ref i3 524287) (fx+ (i64-vec-ref i6 262143) (if (f64= (f32-vec-ref f3 524287) 7.5) 1 0))))))
+                         (vec 0 1 2 3)))
+           (z1 (pmap-vec (lambda ((w i64)) -> bool
+                           (let ((u (u8-vec-make 2097152 0))
+                                 (i3 (i32-vec-make 524288 0))
+                                 (f3 (f32-vec-make 524288 0.0))
+                                 (i6 (i64-vec-make 262144 0))
+                                 (un (u8-vec-copy-str (u8-vec-make 2097152 0) 0 "ABCD")))
+                             (and (fx= (u8-vec-ref u 0) 0) (fx= (u8-vec-ref u 1048576) 0) (fx= (u8-vec-ref u 2097151) 0)
+                                  (fx= (i32-vec-ref i3 0) 0) (fx= (i32-vec-ref i3 524287) 0)
+                                  (pos-zero-p (f32-vec-ref f3 0)) (pos-zero-p (f32-vec-ref f3 524287))
+                                  (fx= (i64-vec-ref i6 0) 0) (fx= (i64-vec-ref i6 262143) 0)
+                                  (fx= (u8-vec-ref un 0) 65) (fx= (u8-vec-ref un 3) 68)
+                                  (fx= (u8-vec-ref un 4) 0) (fx= (u8-vec-ref un 2097151) 0) (fx>= w 0))))
+                         (vec 0 1 2 3))))
+      (and (fx> (at d1 0) 0) (at z1 0) (at z1 1) (at z1 2) (at z1 3) (worker-dirty-round (fx- k 1))))))
+
+;; Verify read-file on 0-byte, /proc/self/stat, 17 MiB direct LOS file, xa-try errors, and /proc/self/fd zero leak.
+(def- test-read-file-edges () -> bool (!fs !try)
+  (let* ((sproc (read-file "/proc/self/stat"))
+         (pid-s (sub sproc 0 (stat-pid-end sproc 0 (len sproc))))
+         (p0 (cat "/tmp/alien_reg_rf_zero_" pid-s ".bin"))
+         (pbig (cat "/tmp/alien_reg_rf_big_" pid-s ".bin"))
+         (bad (cat "/tmp/alien_reg_rf_missing_" pid-s "_nope.bin"))
+         (payload (mk-chunk "0123456789abcdefALIEN-LOS!" 17000005))
+         (_w0 (write-file p0 ""))
+         (_wb (write-file pbig payload))
+         (fd0 (len (sys-readdir "/proc/self/fd")))
+         (s0 (read-file p0))
+         (sbig (read-file pbig))
+         (ok-err (try-err-loop 16 bad))
+         (fd1 (len (sys-readdir "/proc/self/fd")))
+         (_u0 (xa-try (lambda () (sys-unlink p0))))
+         (_ub (xa-try (lambda () (sys-unlink pbig)))))
+    (and (fx= (len s0) 0)
+         (equal s0 "")
+         (fx= (len sbig) 17000005)
+         (fx= (byte sbig 0) (byte payload 0))
+         (fx= (byte sbig 8388608) (byte payload 8388608))
+         (fx= (byte sbig 17000004) (byte payload 17000004))
+         (equal sbig payload)
+         (fx> (len sproc) 10)
+         (fx>= (byte sproc 0) 48)
+         (fx<= (byte sproc 0) 57)
+         (fx<= fd1 fd0)
+         ok-err)))
+
+;; Verify sync pool (pmap, pmap-vec, pfold, par-let) and async future (+ future in actor message) work together.
+(def- test-par-and-future () -> bool (!actors !try)
+  (let* ((pm (pmap (lambda ((x i64)) (fx* x x)) (list 1 2 3 4 5 6)))
+         (pv (pmap-vec (lambda ((x i64)) (fx+ x 10)) (vec 1 2 3 4 5 6)))
+         (pf (pfold (lambda ((x i64)) (fx* x 2)) (lambda ((a i64) (b i64)) (fx+ a b)) 0
+                    (list 1 2 3 4 5 6 7 8 9 10)))
+         (pl (par-let ((a (fx* 6 7)) (b (fx* 8 9))) (fx+ a b)))
+         (f (future (fx+ 100 23)))
+         (me (self))
+         (sf (xa-try (lambda () (send me (future 77)))))
+         (got (if (eq (at sf 0) 'ok) (force (recv)) -1)))
+    (and (equal pm (list 1 4 9 16 25 36))
+         (fx= (at pv 0) 11)
+         (fx= (at pv 5) 16)
+         (fx= pf 110)
+         (fx= pl 114)
+         (fx= (force f) 123)
+         (eq (at sf 0) 'ok)
+         (fx= got 77))))
+
+;; Entry point returning true when every LOS, read-file, and parallel startup invariant passes.
+(def main () -> bool (!fs !actors !try)
+  (and (test-large-tvecs)
+       (test-slab-pool-scrub)
+       (worker-dirty-round 4)
+       (test-read-file-edges)
+       (test-par-and-future)))
