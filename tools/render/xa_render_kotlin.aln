@@ -566,6 +566,43 @@
          (t nil))))
     (t nil)))
 
+;; Check whether a rendered Kotlin type spelling represents a non-nullable numeric primitive.
+(def xar-kt-is-num-ty-p ((ty str)) -> bool
+  (or (equal ty "Double") (equal ty "Float") (equal ty "Long") (equal ty "Int")
+      (and (fx>= (len ty) 7) (string-eq-at ty 0 "Double "))
+      (and (fx>= (len ty) 6) (string-eq-at ty 0 "Float "))
+      (and (fx>= (len ty) 5) (string-eq-at ty 0 "Long "))
+      (and (fx>= (len ty) 4) (string-eq-at ty 0 "Int "))))
+
+;; Check whether a built-in Alien operation always returns a Kotlin numeric type (`Double` or `Long`).
+(def- xar-kt-num-builtin-p ((hn str)) -> bool
+  (or (equal hn "f32-round") (equal hn "f64-floor") (equal hn "f64-ceil") (equal hn "f64-trunc")
+      (equal hn "f64") (equal hn "int") (equal hn "string-to-number")
+      (equal hn "f64-fma") (equal hn "f32-fma") (equal hn "f16-bits->f32") (equal hn "f32->f16-bits")))
+
+;; Check whether an expression statically produces a non-nullable Kotlin `Number` subtype.
+(def xar-kt-num-expr-p (expr env stbl) -> bool
+  (cond
+    ((or (f64p expr) (numberp expr)) t)
+    ((symbolp expr)
+     (and (not (null stbl))
+          (let ((nm (get stbl "__kt_lnums")))
+            (and (not (null nm)) (has nm (xar-kt-env-lookup (str expr) env stbl))))))
+    ((and (pairp expr) (symbolp (car expr)))
+     (let ((hn (str (car expr)))
+           (args (cdr expr)))
+       (cond
+         ((and (null (get (xar-env-rmap env) hn))
+               (not (xar-fpx-shadowed-p hn env stbl))
+               (xar-kt-num-builtin-p hn))
+          t)
+         ((or (equal hn "progn") (equal hn "with-arena"))
+          (and (pairp args) (xar-kt-num-expr-p (xar-list-last args) env stbl)))
+         ((and (equal hn "if") (fx>= (xar-proper-list-len args) 3))
+          (and (xar-kt-num-expr-p (cadr args) env stbl) (xar-kt-num-expr-p (car (cddr args)) env stbl)))
+         (t nil))))
+    (t nil)))
+
 ;; Render an expression in Kotlin boolean context using native `!`, `&&`, `||`, and `!= null` only for non-booleans.
 (def xar-kt-render-cond (expr env stbl) -> str
   (let* ((hn (if (and (pairp expr) (symbolp (car expr))) (str (car expr)) ""))
@@ -826,12 +863,17 @@
      (cat (xar-kt-wrap-recv (xar-kt-render-expr (car args) env stbl)) ".toLong()"))
     ((and (equal hn "f64") (fx= n 1))
      (cat (xar-kt-wrap-recv (xar-kt-render-expr (car args) env stbl)) ".toDouble()"))
-    ((and (equal hn "f64-floor") (fx= n 1))
+    ((and (equal hn "f64-floor") (fx= n 1) (not (xar-fpx-shadowed-p hn env stbl)))
      (cat "kotlin.math.floor(" (xar-kt-render-expr (car args) env stbl) ")"))
-    ((and (equal hn "f64-ceil") (fx= n 1))
+    ((and (equal hn "f64-ceil") (fx= n 1) (not (xar-fpx-shadowed-p hn env stbl)))
      (cat "kotlin.math.ceil(" (xar-kt-render-expr (car args) env stbl) ")"))
-    ((and (equal hn "f64-trunc") (fx= n 1))
+    ((and (equal hn "f64-trunc") (fx= n 1) (not (xar-fpx-shadowed-p hn env stbl)))
      (cat "kotlin.math.truncate(" (xar-kt-render-expr (car args) env stbl) ")"))
+    ((and (equal hn "f32-round") (fx= n 1) (not (xar-fpx-shadowed-p hn env stbl)))
+     (let ((rx (xar-kt-wrap-recv (xar-kt-render-expr (car args) env stbl))))
+       (if (xar-kt-num-expr-p (car args) env stbl)
+         (cat rx ".toDouble().toFloat().toDouble()")
+         (cat "((" rx " as Number).toDouble()).toFloat().toDouble()"))))
     ((and (equal hn "cons") (fx= n 2))
      (bind (cnt hs tail) (xar-peel-cons-chain (cons 'cons args) env nil 0)
        (if (fx>= cnt 16)
@@ -961,6 +1003,21 @@
                 (xar-fmt-delim-packed (cat (xar-kt-env-lookup hn env stbl) "(") ")"
                   (xar-kt-render-expr-list args env stbl nil) "    " nil 96))))))))))
 
+;; Resolve a first-class reference to an inline module function as a Kotlin `Mod::fn` callable reference.
+(def- xar-kt-lookup-mod-fun ((raw str) env stbl)
+  (let ((fns (if (null stbl) nil (get stbl "__kt_fns"))))
+    (if (null fns)
+      nil
+      (bind (tmod mem) (xar-resolve-mod-sym raw nil env stbl)
+        (if (null tmod)
+          nil
+          (let* ((exact (get fns (cat tmod "/" mem)))
+                 (fname (if (not (null exact)) exact (get fns (cat tmod "/" (string-downcase mem))))))
+            (cond
+              ((null fname) nil)
+              ((equal (xar-env-curmod env) tmod) (cat "::" fname))
+              (t (cat (xar-kt-mod-ns tmod (xar-env-kw env)) "::" fname)))))))))
+
 ;; Render any Alien expression in value position to an idiomatic Kotlin expression string.
 (def xar-kt-render-expr (expr env stbl) -> str
   (cond
@@ -973,12 +1030,17 @@
     ((symbolp expr)
      (let ((raw (str expr)))
        (if (null (get (xar-env-rmap env) raw))
-         (let ((vinfo (xar-sw-prescan-lookup "__kt_adts" raw env stbl)))
-           (if (and (not (null vinfo)) (at vinfo 3))
-             (let ((owner (xar-kt-qual-type (at vinfo 0) (at vinfo 1) env (xar-env-kw env)))
-                   (vcls (at vinfo 2)))
-               (if (at vinfo 4) (cat owner "." vcls) (cat owner "." vcls "()")))
-             (xar-kt-env-lookup raw env stbl)))
+         (let ((vinfo (xar-sw-prescan-lookup "__kt_adts" raw env stbl))
+               (mfun (xar-kt-lookup-mod-fun raw env stbl)))
+           (cond
+             ((and (not (null vinfo)) (at vinfo 3))
+              (let ((owner (xar-kt-qual-type (at vinfo 0) (at vinfo 1) env (xar-env-kw env)))
+                    (vcls (at vinfo 2)))
+                (if (at vinfo 4) (cat owner "." vcls) (cat owner "." vcls "()"))))
+             ((not (null mfun)) mfun)
+             ((and (equal (string-downcase raw) "f32-round") (not (xar-fpx-shadowed-p raw env stbl)))
+              "{ x: Any? -> ((x as Number).toDouble()).toFloat().toDouble() }")
+             (t (xar-kt-env-lookup raw env stbl))))
          (xar-kt-env-lookup raw env stbl))))
     ((vecp expr)
      (bind (cnt inner) (xar-peel-singleton-vec expr 0)

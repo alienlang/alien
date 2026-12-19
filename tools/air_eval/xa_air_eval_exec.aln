@@ -146,15 +146,21 @@
              (values t (list (xaire-wrap-arena r astk)))))))
       (("rt_b_f64_fma" "rt_b_f32_fma" "rt_b_f16_bits_to_f32" "rt_b_f32_to_f16_bits")
        (xaire-call-rt-fpx rname vals st))
-      (("rt_b_f64_sqrt" "rt_b_f64_floor" "rt_b_f64_ceil" "rt_b_f64_trunc")
+      (("rt_b_f64_sqrt" "rt_b_f64_floor" "rt_b_f64_ceil" "rt_b_f64_trunc" "rt_b_f32_round")
        (xaire-req-arity 1 rname vals
-         (xaire-ok* ((fa (xaire-rt-unbox-f64 (nth 0 vals) dgen mem)))
-           (let ((r (case rname
-                      ("rt_b_f64_sqrt" (f64sqrt fa))
-                      ("rt_b_f64_floor" (f64-floor fa))
-                      ("rt_b_f64_ceil" (f64-ceil fa))
-                      (else (f64-trunc fa)))))
-             (values t (list (xaire-wrap-arena r astk)))))))
+         (bind (okf fa) (xaire-rt-unbox-f64 (nth 0 vals) dgen mem)
+           (cond
+             (okf
+              (let ((r (case rname
+                         ("rt_b_f64_sqrt" (f64sqrt fa))
+                         ("rt_b_f64_floor" (f64-floor fa))
+                         ("rt_b_f64_ceil" (f64-ceil fa))
+                         ("rt_b_f32_round" (xaire-round-f32-quiet fa))
+                         (else (f64-trunc fa)))))
+                (values t (list (xaire-wrap-arena r astk)))))
+             ((and (xaire-tag-head-p fa 'trap) (equal (nth 1 fa) "type"))
+              (xaire-trap "type" "Expected integer"))
+             (t (values nil fa))))))
       (("rt_b_f64_lt" "rt_b_f64_gt" "rt_b_f64_eq")
        (xaire-req-arity 2 rname vals
          (xaire-ok* ((fa (xaire-rt-unbox-f64 (nth 0 vals) dgen mem))
@@ -1000,11 +1006,11 @@
       ("l.cvt.f32.f64"
        (xaire-req-min-arity 1 "l.cvt.f32.f64" args
          (xaire-ok* ((a (xaire-req-f64 (nth 0 args) op)))
-           (values t (xaire-mk-f64 (xaire-round-f32 a))))))
+           (values t (xaire-mk-f64 (xaire-round-f32-quiet a))))))
       ("l.cvt.f64.f32"
        (xaire-req-min-arity 1 "l.cvt.f64.f32" args
          (xaire-ok* ((a (xaire-req-f64 (nth 0 args) op)))
-           (values t (xaire-mk-f64 a)))))
+           (values t (xaire-mk-f64 (xaire-round-f32-quiet a))))))
       (else (xaire-trap "user" (cat "unknown float op " op))))))
 
 ;; SIMD helpers (float lanes stored as raw bits u64/u32)

@@ -2707,6 +2707,28 @@
       (xaire-st-check "74mu.host_loadx_str_negf" (xaire-st-loadx-mod s-str "f64" "-1" "8" "14") "main" nil 500 nil 'trap "bounds")
       (xaire-st-check "74mv.host_loadx_str_oobf" (xaire-st-loadx-mod s-str "f64" "0" "1" "15") "main" nil 500 nil 'trap "bounds"))))
 
+;; Verifies `l.bitcast` preserves raw sNaN bits (`0x7f800001`) while `rt_b_f32_round` and `l.cvt.f32.f64` quiet to `0x7fc00001`.
+(def- xaire-tests-30-f32-snan ((acc xaae-st-list)) -> xaae-st-list (!io !try)
+  (let ((m75 "(air-module m75
+                (func xa_main () -> (i64 i64 i64)
+                  (block entry ()
+                    (= (s0 i32) (l.trunc (type i32) (i 2139095041)))
+                    (= (sf f32) (l.bitcast (type f32) s0))
+                    (= (sb i32) (l.bitcast (type i32) sf))
+                    (= (raw64 i64) (l.zext (type i64) sb))
+                    (= (sf64 f64) (l.bitcast (type f64) (i 9218868437764276224)))
+                    (= (v0 val) (h.f64.box sf64))
+                    (= (vr val) (call.rt (sym rt_b_f32_round) v0))
+                    (= (qf f64) (h.f64.unbox vr))
+                    (= (qb i32) (l.bitcast (type i32) qf))
+                    (= (quiet64 i64) (l.zext (type i64) qb))
+                    (= (cf f32) (l.cvt.f32.f64 sf64))
+                    (= (cb i32) (l.bitcast (type i32) cf))
+                    (= (cvt64 i64) (l.zext (type i64) cb))
+                    (ret raw64 quiet64 cvt64))))"))
+    (xaire-st-check "75.bitcast_snan_vs_f32_round_quiet" m75 "xa_main" nil 500 nil 'done
+      "(values 2139095041 2143289345 2143289345)" acc)))
+
 ;; Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 ;; fact-check, and privileged-op regression suite.
 (def xaire-run-all-self-tests () -> xaae-st-list (!io !try)
@@ -2744,6 +2766,7 @@
     (xaire-tests-29c-host-vload-pins)
     (xaire-tests-29d-host-load-pins)
     (xaire-tests-29e-host-load-traps)
+    (xaire-tests-30-f32-snan)
     reverse))
 
 ;; Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.

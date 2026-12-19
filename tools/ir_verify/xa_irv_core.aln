@@ -959,7 +959,7 @@
     ;; xmm0..3 + xmm15 (mask = 32783): scalar f64 ops and f64-vec set whose slow/round paths use xmm15 scratch
     (xav-build-mask-map-loop
       (list "rt_b_f64" "rt_b_f64_add" "rt_b_f64_sub" "rt_b_f64_mul" "rt_b_f64_div"
-            "rt_b_f64_floor" "rt_b_f64_ceil" "rt_b_f64_trunc" "rt_b_f64_eq" "rt_b_f64_lt" "rt_b_f64_gt"
+            "rt_b_f64_floor" "rt_b_f64_ceil" "rt_b_f64_trunc" "rt_b_f32_round" "rt_b_f64_eq" "rt_b_f64_lt" "rt_b_f64_gt"
             "rt_b_int" "rt_b_f64_vec_set" "rt_fbip_f64_vec_set")
       32783)
     ;; xmm0..14 (mask = 32767): rt_sha256_blocks_shani loads constants into xmm11..14 and zeroes xmm0..14

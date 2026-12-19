@@ -140,13 +140,21 @@
                  (c-al (xa-air-opt-le2 (cdr al) "lv_oc" "b1" "l.eq" (car al) '(imm-i 0) fx)))
             (list (car boff) (cons (car c-al) cs0) (cdr c-al)))
           (list (car boff) cs0 (cdr boff)))))))
-;; Materializes base, preheader bounds/overflow guards, byte offset and optional mask broadcast for one `v.sdot` term.
-(def xa-air-opt-lv-u8-chk-term (term pr b0 lm1 iv lp fx am ms)
+;; Materializes base, optional byte offset, optional mask broadcast, and (when not `bce-p`) bounds guards for one `v.sdot` term.
+(def- xa-air-opt-lv-u8-chk-term-ex (term pr b0 lm1 iv lp fx am ms bce-p)
   (let* ((mb (xa-air-opt-loop-mat (nth 1 term) lp fx am ms 0)) (os (nth 2 term)) (vbty (list 'vec "i8" 16))
          (prep (cond ((null mb) nil)
                  ((eq (car os) 'zero)
-                  (let ((cl (xa-air-opt-lv-chk-len (car mb) 3 (vec-ref pr 3) (cdr mb) fx)))
-                    (list nil (list (car cl)) (cdr cl))))
+                  (if bce-p (list nil nil (cdr mb))
+                    (let ((cl (xa-air-opt-lv-chk-len (car mb) 3 (vec-ref pr 3) (cdr mb) fx)))
+                      (list nil (list (car cl)) (cdr cl)))))
+                 (bce-p
+                  (let ((mo (xa-air-opt-loop-mat (cdr os) lp fx am (cdr mb) 0)))
+                    (if (null mo) nil
+                      (let* ((ob (if (eq (car os) 'tag)
+                                   (xa-air-opt-loop-emit (cdr mo) "lv_ou" "i64" "l.sar" (list (car mo) '(imm-i 3)) fx) mo))
+                             (boff (xa-air-opt-loop-emit (cdr ob) "lv_bo" "i64" "l.add" (list (car ob) '(imm-i 11)) fx)))
+                        (list (car boff) nil (cdr boff))))))
                  (t (xa-air-opt-lv-u8-chk-off (car mb) os pr b0 lm1 iv lp fx am (cdr mb))))))
     (cond
       ((null prep) nil)
@@ -154,9 +162,13 @@
        (let ((vm (xa-air-opt-le2 (nth 2 prep) "lv_vm" vbty "v.broadcast" (xa-air-top vbty) (xa-air-iop (nth 3 term)) fx)))
          (list (car mb) (nth 0 prep) (car vm) (nth 1 prep) (cdr vm))))
       (t (list (car mb) (nth 0 prep) nil (nth 1 prep) (nth 2 prep))))))
+;; 9-arg public wrapper for `xa-air-opt-lv-u8-chk-term-ex` with full bounds/overflow guards enabled.
+(def xa-air-opt-lv-u8-chk-term (term pr b0 lm1 iv lp fx am ms)
+  (xa-air-opt-lv-u8-chk-term-ex term pr b0 lm1 iv lp fx am ms nil))
 ;; Checks `b0 >= 0`, `(b0 & 7) == 0`, and `tc <= max_tc`, then builds the 16-wide `v.sdot` loop: `(fn . vhdr)` or nil.
 (def xa-air-opt-lv-emit-u8-sdot (fn (fx vec) (lp vec) iv spec)
-  (let* ((dk (xa-air-opt-loop-disp lp fx (map))) (am (vec-ref dk 2)) (pr (xa-air-opt-lv-pre-range lp iv fx dk 16))
+  (let* ((bce-p (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref (vec-ref fx 0) (vec-ref lp 0))) "lv-bce-fh"))
+         (dk (xa-air-opt-loop-disp lp fx (map))) (am (vec-ref dk 2)) (pr (xa-air-opt-lv-pre-range lp iv fx dk 16))
          (b0 (if (null pr) nil (xa-air-opt-loop-b0 iv dk (vec-ref pr 4) fx)))
          (lm1 (if (null b0) nil (xa-air-opt-le2 (cdr b0) "lv_lm" "i64" "l.sub" (vec-ref pr 2) '(imm-i 1) fx)))
          (tc (if (null lm1) nil (xa-air-opt-le2 (cdr lm1) "lv_tc" "i64" "l.sub" (vec-ref pr 2) (car b0) fx)))
@@ -167,8 +179,8 @@
                   (let ((ba (xa-air-opt-le2 (cdr c-tc) "lv_ba" "i64" "l.and" (car b0) '(imm-i 7) fx)))
                     (xa-air-opt-le2 (cdr ba) "lv_bc" "b1" "l.eq" (car ba) '(imm-i 0) fx)))
                  (t (cons nil (cdr c-tc)))))
-         (ta (if (null c-al) nil (xa-air-opt-lv-u8-chk-term (vec-ref spec 1) pr (car b0) (car lm1) iv lp fx am (cdr c-al))))
-         (tb (if (null ta) nil (xa-air-opt-lv-u8-chk-term (vec-ref spec 2) pr (car b0) (car lm1) iv lp fx am (nth 4 ta)))))
+         (ta (if (null c-al) nil (xa-air-opt-lv-u8-chk-term-ex (vec-ref spec 1) pr (car b0) (car lm1) iv lp fx am (cdr c-al) bce-p)))
+         (tb (if (null ta) nil (xa-air-opt-lv-u8-chk-term-ex (vec-ref spec 2) pr (car b0) (car lm1) iv lp fx am (nth 4 ta) bce-p))))
     (if (null tb) nil
       (let* ((vty (list 'vec "i32" 4))
              (vz (xa-air-opt-le2 (nth 4 tb) "lv_vz" vty "v.broadcast" (xa-air-top vty) '(imm-i 0) fx))

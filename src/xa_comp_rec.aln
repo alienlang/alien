@@ -2491,7 +2491,7 @@
   (let* ((fns0 (xa-air-wproof-l-check-pre-ipa fns nil)) (lo-p (xa-air-opt-par-any-loop-opt-p fns0))
          (o2-p (xa-air-any-o2-non-size-p fns0))
          (r1 (xa-air-opt-l-inline-ro-loop-fns-on (xa-air-ipa-len-range-l-mod fns0 mod-data) on-p))
-         (fns1 (xa-on-v r1 on-p)) (ev1 (xa-on-e r1 on-p))
+         (fns1 (if o2-p (xa-air-opt-l-inline-vsdot-fast-fns (xa-on-v r1 on-p)) (xa-on-v r1 on-p))) (ev1 (xa-on-e r1 on-p))
          (fns2 (if (and o2-p (xa-air-fns-x64-tgt-p fns1)) (xa-air-ipa-svnm-promote-x64 fns1) fns1))
          (rp (xa-air-ptw-post-fns-ro-core fns2 (xa-air-pwf-ro-fns fns2 (map)) nil nil on-p))
          (rsl (xa-air-opt-l-inline-straight-mod-on (xa-on-v rp on-p) on-p (xa-on-cat ev1 (xa-on-e rp on-p))))

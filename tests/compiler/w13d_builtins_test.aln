@@ -10,6 +10,7 @@
     "(def via3 ((f (fn (f64 f64 f64) f64)) (a f64) (b f64) (c f64)) -> f64 (funcall f a b c))\n"
     "(def via1 ((f (fn (int) f64)) (a int)) -> f64 (funcall f a))\n"
     "(def via-narrow ((f (fn (f64) i64)) (a f64)) -> i64 (funcall f a))\n"
+    "(def via-f1 ((f (fn (f64) f64)) (a f64)) -> f64 (funcall f a))\n"
     "(def direct64 ((a f64) (b f64) (c f64)) -> f64 (f64-fma a b c))\n"
     "(def direct32 ((a f64) (b f64) (c f64)) -> f64 (f32-fma a b c))\n"
     "(def check () -> i64\n"
@@ -28,7 +29,19 @@
     "           (= (f64->bits (f16-bits->f32 64513)) 18444496671942377472)\n"
     "           (= (f32->f16-bits (bits->f64 18444492273895866369)) 32256)\n"
     "           (= (f32->f16-bits 65520.0) 31744)\n"
-    "           (= (via-narrow f32->f16-bits 1.00146484375) 15362)) 42 0))\n"
+    "           (= (via-narrow f32->f16-bits 1.00146484375) 15362)\n"
+    "           (= (f64->bits (f32-round 0.0)) 0)\n"
+    "           (= (f64->bits (f32-round (bits->f64 9223372036854775808))) 9223372036854775808)\n"
+    "           (f64= (f32-round 16777217.0) 16777216.0)\n"
+    "           (f64= (f32-round 16777219.0) 16777220.0)\n"
+    "           (= (f64->bits (f32-round (bits->f64 3931642474694443008))) 0)\n"
+    "           (= (f64->bits (f32-round (bits->f64 3938397874135498752))) 3940649673949184000)\n"
+    "           (f64= (f32-round 1.0e300) (f64/ 1.0 0.0))\n"
+    "           (f64= (f32-round -1.0e300) (f64/ -1.0 0.0))\n"
+    "           (not (f64= (f32-round (bits->f64 9221120237041090561)) (f32-round (bits->f64 9221120237041090561))))\n"
+    "           (= (f64->bits (f32-round (bits->f64 9218868437764276224))) 9221120237577961472)\n"
+    "           (f64= (via-f1 f32-round 16777217.0) 16777216.0)\n"
+    "           (= (f64->bits (via-f1 f32-round (bits->f64 9223372036854775808))) 9223372036854775808)) 42 0))\n"
     "(print (check))\n"))
 
 ;; Report all child failures, including an exit-zero run with an incorrect result.

@@ -5,11 +5,13 @@
 ;; Emit the Python float bridge. FastTwoSum and round-to-odd leave only one binary32 rounding.
 (def- xar-py-fpx-prelude ((used map)) -> str
   (cat
-    (if (or (has used "al_f32_fma") (has used "al_f16_narrow"))
+    (if (or (has used "al_f32_fma") (has used "al_f16_narrow") (has used "al_f32_round"))
       (cat "def al_round_f32(x):\n"
         "    import math, struct\n"
-        "    try:\n        return struct.unpack('>f', struct.pack('>f', x))[0]\n"
-        "    except OverflowError:\n        return math.copysign(math.inf, x)\n") "")
+        "    if not isinstance(x, (int, float)) or isinstance(x, bool):\n"
+        "        raise TypeError(\"Expected number\")\n"
+        "    try:\n        return struct.unpack('>f', struct.pack('>f', float(x)))[0]\n"
+        "    except OverflowError:\n        return -math.inf if x < 0 else math.inf\n") "")
     (xar-pjtr-m-prelude used
       ("al_f64_fma" (cat "def al_f64_fma(a, b, c):\n"
         "    from math import fma  # Python 3.13+; no unfused fallback.\n"
@@ -27,6 +29,7 @@
         "    if not math.isfinite(x) or x == 0.0: return x\n"
         "    r = float(math.trunc(x))\n"
         "    return -0.0 if (r == 0.0 and x < 0.0) else r\n"))
+      ("al_f32_round" "def al_f32_round(x):\n    return al_round_f32(x)\n")
       ("al_f32_fma" (cat "def al_f32_fma(a, b, c):\n"
         "    import math, struct\n"
         "    a, b, c = al_round_f32(a), al_round_f32(b), al_round_f32(c)\n"
@@ -59,6 +62,7 @@
     ("al_f64_floor" "fn al_f64_floor(x: f64) -> f64 { f64::floor(x) }\n")
     ("al_f64_ceil" "fn al_f64_ceil(x: f64) -> f64 { f64::ceil(x) }\n")
     ("al_f64_trunc" "fn al_f64_trunc(x: f64) -> f64 { f64::trunc(x) }\n")
+    ("al_f32_round" "fn al_f32_round(x: f64) -> f64 { (x as f32) as f64 }\n")
     ("al_f32_fma" (cat "fn al_f32_fma(a: f64, b: f64, c: f64) -> f64 {\n"
       "    f32::mul_add(a as f32, b as f32, c as f32) as f64\n}\n"))
     ("al_f16_widen" (cat "fn al_f16_widen(h: i64) -> f64 {\n"
@@ -123,6 +127,10 @@
         ("al_f64_floor" (cat "function al_f64_floor(x" num ")" num " { return Math.floor(x); }\n"))
         ("al_f64_ceil" (cat "function al_f64_ceil(x" num ")" num " { return Math.ceil(x); }\n"))
         ("al_f64_trunc" (cat "function al_f64_trunc(x" num ")" num " { return Math.trunc(x); }\n"))
+        ("al_f32_round" (cat "function al_f32_round(x" (if ts ": unknown" "") ")" num " {\n"
+          "  if (typeof x === \"bigint\") return Math.fround(Number(x));\n"
+          "  if (typeof x !== \"number\") throw new TypeError(\"Expected number\");\n"
+          "  return Math.fround(x);\n}\n"))
         ("al_f32_fma" (cat "function al_f32_fma(a" num ", b" num ", c" num ")" num " {\n"
           "  return Math.fround(al_soft_fma(Math.fround(a), Math.fround(b), Math.fround(c), 24, -149));\n}\n"))
         ("al_f16_widen" (cat "function al_f16_widen(h" big ")" num " {\n"

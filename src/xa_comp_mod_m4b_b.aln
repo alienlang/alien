@@ -2868,7 +2868,7 @@
          (f0 (xa-air-wproof-l-check-pre-ipa mid nil))
          (f1 (xa-air-ipa-len-range-l-mod f0 mod-data))
          (r1b (xa-air-opt-l-inline-ro-loop-fns-on f1 on-p))
-         (f1b (xa-on-v r1b on-p)) (ev3 (xa-on-cat ev2b (xa-on-e r1b on-p)))
+         (f1b (if o2-p (xa-air-opt-l-inline-vsdot-fast-fns (xa-on-v r1b on-p)) (xa-on-v r1b on-p))) (ev3 (xa-on-cat ev2b (xa-on-e r1b on-p)))
          (f2a (if (and o2-p (xa-air-any-o2-non-size-p f1b)) (xa-air-ipa-svnm-promote-x64 f1b) f1b))
          (f2 (xa-air-ipa-svnm-tag-clean-x64 f2a))
          (ro-fns (xa-air-pwf-ro-fns f2 (map)))
