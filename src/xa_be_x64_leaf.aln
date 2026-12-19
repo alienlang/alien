@@ -2768,7 +2768,7 @@
          ((or (eq tag 'imm-sym) (eq tag 'imm-data))
           (let* ((nm (xa-air-v-op-arg1 o))
                  (s (if (stringp nm) nm (str nm))))
-            (if (if p (or (xa-sb-get-val s p) (and (not (stringp nm)) (xa-sb-get-val nm p)))
+            (if (if p (or (string-eq-at s 0 "rt_has_") (xa-sb-get-val s p) (and (not (stringp nm)) (xa-sb-get-val nm p)))
                   (xa-be-x64-fpx-private-label-p s))
               t
               (xa-be-x64-fpx-args-priv-p (cdr args) rem p))))

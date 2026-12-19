@@ -1785,7 +1785,7 @@
 (def- xav-amir-pre-step-err ((ins list) (op i64) (st xai-amir-st) (imap xai-inst-vec) (lrip list)
                              (jspan-map xai-str-int-map) (rt-tbls any) (fn-name str) (idx i64) (cfi-p bool)) -> str
   (cond
-    ((and (fx= op 44) (not (null lrip)))
+    ((and (or (fx= op 44) (fx= op 42)) (not (null lrip)))
      (let ((ent (xav-amir-lrip-ent lrip (xav-i2 ins))))
        (if (and (pairp ent) (stringp (nth 1 ent)) (xav-amir-user-ns-p (nth 1 ent) "xjtbl_"))
          (let ((tlbl (nth 1 ent)))
@@ -1851,7 +1851,7 @@
      (let* ((ins (at imap cur-idx))
             (op (car ins)))
        (cond
-         ((and (fx= op 44) (fx= (nth 1 ins) dst-reg))
+         ((and (or (fx= op 44) (fx= op 42)) (fx= (nth 1 ins) dst-reg))
           (if (and (fx> cur-idx start-idx) (fx= (xav-list-len ins) 4))
             (let ((i2 (at imap (fx- cur-idx 1))))
               (if (and (fx= (car i2) 15) (fx= (nth 1 i2) (nth 2 ins))

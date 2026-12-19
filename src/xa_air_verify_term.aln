@@ -764,6 +764,7 @@
                ((equal k "ex32") (list '(imm-type "i32") a0 a1))
                ((equal k "st32")
                  (list '(imm-type "i32") a0 a1 '(imm-i 1) (xa-ac-op (nth 5 s) pfx env) (xa-ac-op (nth 6 s) pfx env)))
+               ((equal k "u1") (list a0))
                (t (list a0 a1)))))
       (xa-ac-run-list (cdr specs) pfx vty it env
         (cons (xa-air-mk-inst (if (null dn) nil (list (list dn ty))) op as nil nil nil) acc)))))
@@ -896,13 +897,8 @@
                  (if (fx= sw-w 8)
                    "i ks8 l.shl $k1 #8;i km l.or $k0 ks8;i ks1 l.shr km #1;i ko l.or km ks1;i kb l.and ko #21845"
                    (cat "i ks1 l.shr $k0 #1;i ko l.or $k0 ks1;i kb l.and ko #" (if (fx= sw-w 4) "85" "5")))
-                 (cond
-                   ((fx= sw-w 8)
-                     ";i s2 l.shr kb #2;i a1 l.add kb s2;i p1 l.and a1 #13107;i mp l.mul p1 #4369;i s12 l.shr mp #12;i dc l.and s12 #15")
-                   ((fx= sw-w 4)
-                     ";i s2 l.shr kb #2;i a1 l.add kb s2;i p1 l.and a1 #51;i s4 l.shr p1 #4;i a2 l.add p1 s4;i dc l.and a2 #15")
-                   (t ";i s2 l.and kb #1;i a1 l.shr kb #2;i dc l.add s2 a1"))
-                 ";i $cout l.add $cin dc")
+                 ;; On x86-64 this stage runs solely in arm8, strictly dominated by `l.cpu.has avx2-fma` (implies POPCNT).
+                 ";u1 dc l.popcnt kb;i $cout l.add $cin dc")
                pfx nil nil
                (put (put (put (put (map) "k0" (cdr ck0)) "k1" (if (null ck1) "" (cdr ck1))) "cin" c) "cout" cn))))
          (bd-is
