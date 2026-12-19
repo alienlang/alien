@@ -92,7 +92,9 @@
         (error (cdr res))
         (let* ((payload (cdr res))
                (ir-list (nth 0 payload))
-               (new-cmod (nth 1 payload))
+               (new-cmod0 (nth 1 payload))
+               (on-ev (if (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))) (xa-nth-safe 6 (nth 2 payload)) nil))
+               (new-cmod (if (null on-ev) new-cmod0 (xa-on-cmod-add-ev new-cmod0 on-ev)))
                (opt (xa-peephole-for-mod ir-list new-cmod))
                (nsst (xa-stream-add-fn-ir-user-mode opt 4194304 sst (xa-air-fn-user-stream-mode afn))))
           (xa-air-compile-fns-tgt-facts-loop (cdr funcs) fn-lbl-map data-map new-cmod fast-ra-p nsst target nogc-fns nhr-ctx))))))
@@ -117,7 +119,9 @@
         (error (cdr res))
         (let* ((payload (cdr res))
                (ir-list (nth 0 payload))
-               (new-mod (nth 1 payload))
+               (new-mod0 (nth 1 payload))
+               (on-ev (if (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))) (xa-nth-safe 6 (nth 2 payload)) nil))
+               (new-mod (if (null on-ev) new-mod0 (xa-on-cmod-add-ev new-mod0 on-ev)))
                (opt (if (xa-cmod-sandbox-p new-mod) (xa-peephole-for-mod ir-list new-mod) (xa-peephole-o2 ir-list)))
                (streamed (xa-par-stream-fn-mode opt sst sdefs (xa-air-fn-user-stream-mode afn)))
                (nsst (car streamed))
@@ -136,9 +140,10 @@
          (facts (nth 6 task))
          (nogc-fns (if (pairp facts) (car facts) nil))
          (nhr-ctx (if (pairp facts) (cdr facts) 'local))
-         (m0 (xa-cmod-upd mod1b :code nil :cold nil :id base-id :lams nil
-               :symord nil :strord nil :bigord nil :quos nil :data nil
-               :dbg (xa-dws-dbg-worker (xa-cmod-xcmdbg mod1b) base-id)))
+         (m0 (xa-on-cmod-worker-clear
+               (xa-cmod-upd mod1b :code nil :cold nil :id base-id :lams nil
+                 :symord nil :strord nil :bigord nil :quos nil :data nil
+                 :dbg (xa-dws-dbg-worker (xa-cmod-xcmdbg mod1b) base-id))))
          (target (xa-air-ra-target-x64))
          (res (xa-air-par-compile-chunk-loop chunk-funcs fn-lbl-map data-map m0 fast-ra-p (xa-stream-new 0 nil) nil target nogc-fns nhr-ctx))
          (mf (car res))
@@ -149,18 +154,15 @@
          (cpos (fx+ cpos0 cpad))
          (cacc (xa-push-nops cpad (nth 2 csst)))
          (packed (xa-par-pack-cacc cacc 0 nil nil)))
-    (list cpos
-          (nth 0 packed)
-          (nth 1 packed)
-          (nth 2 packed)
-          sdefs
-          (xa-cmod-xcmcold mf)
-          (xa-cmod-xcmsymord mf)
-          (xa-cmod-xcmstrord mf)
-          (xa-cmod-xcmbigord mf)
-          (xa-cmod-xcmquos mf)
-          (xa-cmod-xcmdata mf)
-          (xa-cmod-xcmdbg mf))))
+    (if (xa-on-cmod-on-p mf)
+      (list cpos (nth 0 packed) (nth 1 packed) (nth 2 packed) sdefs
+            (xa-cmod-xcmcold mf) (xa-cmod-xcmsymord mf) (xa-cmod-xcmstrord mf)
+            (xa-cmod-xcmbigord mf) (xa-cmod-xcmquos mf) (xa-cmod-xcmdata mf)
+            (xa-cmod-xcmdbg mf) (cons (xa-on-cmod-get-ev mf) (xa-sb-get-val " ?on_fns" (xa-cmod-utbl mf))))
+      (list cpos (nth 0 packed) (nth 1 packed) (nth 2 packed) sdefs
+            (xa-cmod-xcmcold mf) (xa-cmod-xcmsymord mf) (xa-cmod-xcmstrord mf)
+            (xa-cmod-xcmbigord mf) (xa-cmod-xcmquos mf) (xa-cmod-xcmdata mf)
+            (xa-cmod-xcmdbg mf)))))
 
 ;; Deterministic round-robin bucket distributor for balanced parallel compilation chunks
 (def xa-air-rr-deal-loop (items k nworkers bmap)
@@ -188,10 +190,11 @@
 
 ;; Drop bulky `funs`, `tops`, and `typtbl` payloads from `cmod` before cloning it to parallel workers (when profiling is off).
 (def xa-air-strip-cmod-worker (cmodp prof)
-  (if (null prof)
-    (let ((m1 (xa-cmod-upd cmodp :funs nil :tops nil)))
-      (if (null (xa-cmod-typtbl m1)) m1 (xa-cmod-set-typtbl m1 nil)))
-    cmodp))
+  (let ((w (if (null prof)
+             (let ((m1 (xa-cmod-upd cmodp :funs nil :tops nil)))
+               (if (null (xa-cmod-typtbl m1)) m1 (xa-cmod-set-typtbl m1 nil)))
+             cmodp)))
+    (xa-on-cmod-worker-clear w)))
 
 ;; Compile AIR-L functions via 8-way `pmap-vec` parallelism when `>= 48` non-sandbox functions exist, else sequentially.
 (def xa-air-par-compile-fns (funcs mod-data labels data-map cmod fast-ra-p sst0)
@@ -1015,11 +1018,12 @@
                     flm1 dm1 cmod1 sst0 nil (xa-air-ra-target-x64) nil nil)))
         (list (car res) (nth 1 res) (nth 3 res))))))
 
-;; Run AIR-H opt, optional AIR-H verification, H-to-L lowering, and AIR-L opt over one chunk of functions.
-(def xa-air-par-vhl-list (fns data-kinds vctx acc)
+;; Run AIR-H opt, optional AIR-H verification, H-to-L lowering, and AIR-L opt over one chunk with optional opt-notes (`on-p`).
+(def xa-air-par-vhl-list-on (fns data-kinds vctx acc on-p ev)
   (if (null fns)
-    (reverse acc)
-    (let* ((afn1 (xa-air-opt-h-fn-dk (car fns) data-kinds))
+    (xa-on-ret (reverse acc) ev on-p)
+    (let* ((r1 (xa-air-opt-h-fn-dk-on (car fns) data-kinds on-p))
+           (afn1 (xa-on-v r1 on-p))
            (_vr1 (if (null vctx)
                    nil
                    (let ((vr (xa-air-v-verify-fn-opts afn1 (nth 0 vctx) (nth 1 vctx) (nth 2 vctx) nil)))
@@ -1027,8 +1031,13 @@
                        (error (xa-air-drv-join-errs (nth 1 vr) ""))
                        nil))))
            (afn2 (xa-air-h2l-fn-with-data afn1 data-kinds))
-           (afn3 (xa-air-opt-l-fn afn2)))
-      (xa-air-par-vhl-list (cdr fns) data-kinds vctx (cons afn3 acc)))))
+           (r3 (xa-air-opt-l-fn-on afn2 on-p)))
+      (xa-air-par-vhl-list-on (cdr fns) data-kinds vctx (cons (xa-on-v r3 on-p) acc) on-p
+        (if on-p (xa-on-cat (xa-on-cat ev (xa-on-e r1 on-p)) (xa-on-e r3 on-p)) nil)))))
+
+;; Run AIR-H opt, optional AIR-H verification, H-to-L lowering, and AIR-L opt over one chunk of functions.
+(def xa-air-par-vhl-list (fns data-kinds vctx acc)
+  (xa-air-par-vhl-list-on fns data-kinds vctx acc nil nil))
 
 ;; Partition `items` evenly across `nworkers` tasks with disjoint base IDs for `pmap-vec` execution.
 (def xa-air-split-chunks-loop (items k nworkers q r id0 id-step a1 a2 a3 a4 a5 acc)
@@ -1057,17 +1066,22 @@
          (st0a (xa-air-l-st-set-opts st0 pure-clo-p nil nil top-fn)))
     (xa-air-l-lower-defs-loop chunk-defs st0a nil)))
 
-;; Merge parallel lowering worker results into flat `(funcs . data)` lists, propagating any worker error.
-(def xa-air-merge-lower-chunks (res-vec idx facc-rev dacc-rev)
+;; Merge parallel lowering worker results into flat `(funcs . data)` or `(list funcs data ev)` when `on-p`.
+(def xa-air-merge-lower-chunks-on (res-vec idx facc-rev dacc-rev on-p ev)
   (if (fx>= idx (vec-len res-vec))
-    (cons (reverse facc-rev) (reverse dacc-rev))
+    (if on-p (list (reverse facc-rev) (reverse dacc-rev) ev) (cons (reverse facc-rev) (reverse dacc-rev)))
     (let ((cr (at res-vec idx)))
       (if (xa-air-err-p cr)
         (error (cdr cr))
-        (let ((payload (cdr cr)))
-          (xa-air-merge-lower-chunks res-vec (fx+ idx 1)
-            (xa-rev-prepend (car payload) facc-rev)
-            (xa-rev-prepend (cdr payload) dacc-rev)))))))
+        (let ((pl (cdr cr)))
+          (xa-air-merge-lower-chunks-on res-vec (fx+ idx 1)
+            (xa-rev-prepend (if on-p (nth 0 pl) (car pl)) facc-rev)
+            (xa-rev-prepend (if on-p (nth 1 pl) (cdr pl)) dacc-rev)
+            on-p (if on-p (xa-on-cat ev (nth 2 pl)) nil)))))))
+
+;; Merge parallel lowering worker results into flat `(funcs . data)` lists, propagating any worker error.
+(def xa-air-merge-lower-chunks (res-vec idx facc-rev dacc-rev)
+  (xa-air-merge-lower-chunks-on res-vec idx facc-rev dacc-rev nil nil))
 
 ;; Predicate recognizing the synthetic `top-fn` or its non-user-defined lifted lambdas so they emit after `xa_init_program`.
 (def- xa-air-top-fn-p (fname top-fn funs)
@@ -1119,20 +1133,28 @@
 (def xa-air-merge-chunk-cmod (cres mod)
   (let* ((csyms (nth 6 cres))
          (cstrs (nth 7 cres))
-         (cbigs (nth 8 cres)))
-    (xa-cmod-upd mod
-      :code nil
-      :cold (xa-append-fast (nth 5 cres) (xa-cmod-xcmcold mod))
-      :id (+ (xa-cmod-xcmid mod) 10000000)
-      :syms (xa-par-merge-intern-map csyms (xa-cmod-xcmsyms mod))
-      :symord (xa-append-fast csyms (xa-cmod-xcmsymord mod))
-      :strs (xa-par-merge-intern-map cstrs (xa-cmod-xcmstrs mod))
-      :strord (xa-append-fast cstrs (xa-cmod-xcmstrord mod))
-      :bigs (xa-par-merge-intern-map cbigs (xa-cmod-xcmbigs mod))
-      :bigord (xa-append-fast cbigs (xa-cmod-xcmbigord mod))
-      :quos (xa-append-fast (nth 9 cres) (xa-cmod-xcmquos mod))
-      :data (xa-append-fast (nth 10 cres) (xa-cmod-xcmdata mod))
-      :dbg (xa-dws-merge-dbg (xa-cmod-xcmdbg mod) (if (fx> (xa-list-len cres) 11) (nth 11 cres) nil)))))
+         (cbigs (nth 8 cres))
+         (m1 (xa-cmod-upd mod
+               :code nil
+               :cold (xa-append-fast (nth 5 cres) (xa-cmod-xcmcold mod))
+               :id (+ (xa-cmod-xcmid mod) 10000000)
+               :syms (xa-par-merge-intern-map csyms (xa-cmod-xcmsyms mod))
+               :symord (xa-append-fast csyms (xa-cmod-xcmsymord mod))
+               :strs (xa-par-merge-intern-map cstrs (xa-cmod-xcmstrs mod))
+               :strord (xa-append-fast cstrs (xa-cmod-xcmstrord mod))
+               :bigs (xa-par-merge-intern-map cbigs (xa-cmod-xcmbigs mod))
+               :bigord (xa-append-fast cbigs (xa-cmod-xcmbigord mod))
+               :quos (xa-append-fast (nth 9 cres) (xa-cmod-xcmquos mod))
+               :data (xa-append-fast (nth 10 cres) (xa-cmod-xcmdata mod))
+               :dbg (xa-dws-merge-dbg (xa-cmod-xcmdbg mod) (if (fx> (xa-list-len cres) 11) (nth 11 cres) nil))))
+         (on-p12 (if (fx> (xa-list-len cres) 12) (nth 12 cres) nil)))
+    (if (not (pairp on-p12))
+      m1
+      (let* ((m2 (xa-on-cmod-add-ev m1 (car on-p12)))
+             (cfns (cdr on-p12)))
+        (if (null cfns) m2
+          (let ((ut (xa-cmod-utbl m2)))
+            (xa-cmod-set-utbl m2 (xa-sb-put " ?on_fns" (xa-append-fast cfns (xa-sb-get-val " ?on_fns" ut)) ut))))))))
 
 ;; Append a compiled worker chunk's aligned machine bytes and shifted symbol definitions onto `sst`.
 (def xa-air-append-chunk-code (cres vbase sst)
@@ -1151,31 +1173,35 @@
     (list (fx+ pos0a cpos) gtbl1 acc1)))
 
 ;; Compile forms through the AIR AArch64 backend with full flags plus `--profile`, `--check-contracts`, and `--trace`.
-(def xa-compile-air-a64-to-elf-full-prof (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !try)
+(def xa-compile-air-a64-to-elf-full-prof (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !fs !try)
   (xa-be-a64-build-elf-from-air-opts forms caps-str shk prof pure o2 contracts trace-fn))
 
 ;; Compile forms through the AIR AArch64 backend into an AArch64 ELF64 binary with full option flags.
-(def xa-compile-air-a64-to-elf-full (forms caps-str shk pure o2) (!jit !io !try)
+(def xa-compile-air-a64-to-elf-full (forms caps-str shk pure o2) (!jit !io !fs !try)
   (xa-be-a64-build-elf-from-air forms caps-str shk pure o2))
 
 ;; Compile forms at `-O0` (fast dev compile: skips AIR-H/AIR-L optimization passes) into a packed AArch64 ELF64 binary.
-(def xa-compile-air-a64-to-elf-o0 (forms) (!jit !io !try)
-  (xa-be-a64-build-elf-from-cmod (xa-air-prep-cmod-opts forms "all" t nil t nil nil nil t) 'o0))
+(def xa-compile-air-a64-to-elf-o0 (forms) (!jit !io !fs !try)
+  (let* ((on-p (xa-on-cli-raw-path))
+         (cmod0 (xa-air-prep-cmod-opts forms "all" t nil t nil nil nil t))
+         (cmod (if (null on-p) cmod0 (xa-on-cmod-enable cmod0))))
+    (xa-on-finish-elf-res on-p forms (xa-on-cli-origins-path)
+      (xa-be-a64-build-elf-from-cmod cmod 'o0) "O0" "aarch64-linux" "a64-elf")))
 
 ;; Compile forms through the AIR AArch64 backend into a packed AArch64 ELF64 binary.
-(def xa-compile-air-a64-to-elf-packed (forms) (!jit !io !try)
+(def xa-compile-air-a64-to-elf-packed (forms) (!jit !io !fs !try)
   (xa-be-a64-compile-elf-packed forms))
 
 ;; Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed AArch64 ELF64 binary with actor stash ops admitted.
-(def xa-compile-air-a64-to-elf-eval (forms) (!jit !io !try)
+(def xa-compile-air-a64-to-elf-eval (forms) (!jit !io !fs !try)
   (xa-be-a64-compile-elf-eval forms))
 
 ;; Compile forms at `-O2` through the AIR AArch64 backend into a packed shaken AArch64 ELF64 binary.
-(def xa-compile-air-a64-to-elf-o2 (forms) (!jit !io !try)
+(def xa-compile-air-a64-to-elf-o2 (forms) (!jit !io !fs !try)
   (xa-compile-air-a64-to-elf-full forms "all" t t t))
 
 ;; Compile forms through the AIR AArch64 backend and serialize the ELF64 binary to hex (string or chunk list).
-(def xa-compile-air-a64-to-elf (forms) (!jit !io !try)
+(def xa-compile-air-a64-to-elf (forms) (!jit !io !fs !try)
   (let ((packed (xa-compile-air-a64-to-elf-packed forms)))
     (xa-chunks-to-hex-safe (cdr packed))))
 

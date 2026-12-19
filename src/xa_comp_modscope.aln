@@ -551,12 +551,16 @@
 ;; `xs` without its first `n` elements.
 (def- xa-mpp-drop (xs n) (if (or (<= n 0) (null (pairp xs))) xs (xa-mpp-drop (cdr xs) (- n 1))))
 
-;; Module-preserving source of `forms0` equal (up to gensym numbering) to its flattened reference expansion `ref`, or
-;; nil: the leading modules stay `(module ...)` forms (own macros expanded inside, as in Tier 1), the rest comes from
-;; `ref`. Flattened text loses the privacy only `__xa_mod_priv_meta` gives struct/data/trait helpers, so a Tier-2
-;; cached build of it would export what the direct build keeps private; macro-free programs print the same way, so a
-;; Tier-1 pre-expanded bundle and its uncached original give identical `--expand-macros` text.
-(def- xa-mpp-source (forms0 ref) (!try !jit)
+;; Build integer range `(0 1 ... n-1)` in order.
+(def- xa-mpp-iota ((i i64) (n i64) acc)
+  (if (fx>= i n) (reverse acc) (xa-mpp-iota (fx+ i 1) n (cons i acc))))
+
+;; Format integer ordinals `ords` as newline-separated decimal text.
+(def- xa-mpp-fmt-ords (ords acc)
+  (if (null ords) (bytes-concat (reverse acc)) (xa-mpp-fmt-ords (cdr ords) (cons (cat (str (car ords)) "\n") acc))))
+
+;; Module-preserving source of `forms0` returning `(cons txt out-ords)` when `ref-ords` is non-nil (or bare `txt` when nil).
+(def- xa-mpp-source-ex (forms0 ref ref-ords) (!try !jit)
   (let* ((forms (xa-norm-vec-lits forms0))
          (sp (xa-mpp-split forms nil))
          (mods (car sp))
@@ -573,8 +577,16 @@
                               (if (xa-umac-has-defmacro-p back) nil (xa-expand-program back)))))))
         (if (and (equal (at chk 0) 'ok) (not (null (at chk 1)))
                  (xa-mpm-alpha-eq (xa-norm-vec-lits ref) (xa-norm-vec-lits (at chk 1))))
-          txt
+          (if (null ref-ords)
+            txt
+            (let* ((nm (xa-list-len mods)) (ms (xa-mpp-iota 0 nm nil))
+                   (o-all (xa-append-fast ms (xa-append-fast ms (xa-mpp-drop ref-ords (xa-list-len (at fr 1)))))))
+              (cons txt o-all)))
           nil)))))
+
+;; Module-preserving source of `forms0` equal (up to gensym numbering) to its flattened reference expansion `ref`, or nil.
+(def- xa-mpp-source (forms0 ref) (!try !jit)
+  (xa-mpp-source-ex forms0 ref nil))
 
 ;; The private `(name . owning-module)` a lowercase name resolves to in `privmap`, or nil. An impl helper
 ;; `__xat_impl_*` is as private as the trait it implements, and a specialization or check copy
@@ -606,27 +618,39 @@
        (xa-xif-pub-trait-metas (cdr metas) privmap sig-types (if keep (cons m acc) acc))))))
 
 ;; Print the canonical macro expansion for tooling, preserving module structure when possible.
-(def xa-expand-program-source (forms0) (!try !jit) (xa-expand-program-source-mode forms0 nil))
+(def xa-expand-program-source (forms0) (!io !fs !try !jit) (xa-expand-program-source-mode forms0 nil))
 
 ;; Return only the nocache marker when the expansion cannot be safely read back for compilation.
-(def xa-expand-program-source-cacheable (forms0) (!try !jit) (xa-expand-program-source-mode forms0 t))
+(def xa-expand-program-source-cacheable (forms0) (!io !fs !try !jit) (xa-expand-program-source-mode forms0 t))
 
-;; Share the source printer, but let tooling request text even when flattening loses privacy or vector identity.
-(def- xa-expand-program-source-mode (forms0 cacheable) (!try !jit)
-  (let* ((fp (xa-expand-program-pm forms0 nil))
-         (forms (car fp)))
+;; Expand `forms0` returning `(list forms privmap ordinals)` tracking exact 0-based input-form ordinals.
+(def xa-expand-program-ords (forms0 ifm) !jit
+  (if (xa-umac-has-defmacro-p forms0) (xa-expand-user-macros-ords forms0 nil ifm)
+    (let* ((forms (xa-norm-vec-lits forms0)) (_chk (xa-check-no-internal-ops forms))
+           (_chkx (xa-umac-chk-no-xam-defs forms)) (_nchk (xa-mod-chk-nested-modimp forms)))
+      (if (null (xa-mod-has-forms-p forms))
+        (let ((df (xa-nt-desugar-forms forms))) (list df nil (xa-mpp-iota 0 (xa-list-len df) nil)))
+        (let* ((mr (xa-expand-modules-if-ords (xa-nt-desugar-forms forms) ifm)) (ex (nth 0 mr)) (ords0 (nth 2 mr))
+               (pm (nth 1 (xa-mod-find-privmeta ex nil nil nil nil)))
+               (drop0 (and (pairp ex) (pairp (car ex)) (symbolp (car (car ex))) (equal (string-downcase (str (car (car ex)))) "__xa_mod_priv_meta"))))
+          (list (xa-mod-enforce-privs ex) pm (if drop0 (cdr ords0) ords0)))))))
+;; Share the source printer, optionally writing exact per-output-form 0-based input-form ordinals to `--opt-notes-ords`.
+(def- xa-expand-program-source-mode (forms0 cacheable) (!io !fs !try !jit)
+  (let* ((ords-p (xa-on-cli-ords-path))
+         (fp (if (stringp ords-p) (xa-expand-program-ords forms0 nil) (xa-expand-program-pm forms0 nil)))
+         (forms (if (stringp ords-p) (nth 0 fp) (car fp))) (pm (if (stringp ords-p) (nth 1 fp) (cdr fp)))
+         (ref-ords (if (stringp ords-p) (nth 2 fp) nil)))
     (cond
-      ((null forms) "")
+      ((null forms) (if (stringp ords-p) (write-file ords-p "") nil) "")
       ((and cacheable (xa-esq-loop forms (map))) ";; xa-nocache: shared vector literal\n")
-      (t
-       (let ((mp (xa-mpp-source forms0 forms)))
-         (if (stringp mp)
-           mp
-           (let ((loses-p (xa-mod-flat-drops-privacy-p forms (cdr fp))))
-             (if (and cacheable loses-p)
-               ";; xa-nocache: flattened module privacy\n"
-               (cat (if loses-p (xa-mod-nocache-marker) "")
-                 (xa-fmt-src-prog-loop forms nil (xa-std-lparen) (xa-std-rparen)))))))))))
+      (t (let ((mp (xa-mpp-source-ex forms0 forms ref-ords)))
+           (cond
+             ((and (stringp ords-p) (pairp mp)) (write-file ords-p (xa-mpp-fmt-ords (cdr mp) nil)) (car mp))
+             ((stringp mp) mp)
+             (t (let ((loses-p (xa-mod-flat-drops-privacy-p forms pm)))
+                  (if (and cacheable loses-p) ";; xa-nocache: flattened module privacy\n"
+                    (progn (if (stringp ords-p) (write-file ords-p (xa-mpp-fmt-ords ref-ords nil)) nil)
+                           (cat (if loses-p (xa-mod-nocache-marker) "") (xa-fmt-src-prog-loop forms nil (xa-std-lparen) (xa-std-rparen)))))))))))))
 
 ;; Whether flattening `forms` loses privacy the expansion knew: a definition keeps it as `defun-local`, but a
 ;; `struct`, `data`, `trait` or `impl` declaration of a module with private names expands into helpers only the

@@ -2358,15 +2358,15 @@
 (def- xa-umac-plan-pass (forms)
   (xa-umac-plan-pass-if forms nil nil))
 
-;; Internal wave loop threading optional cached gensym-owner map `prev-gm` across consecutive fast-path waves.
-(def- xa-umac-run-pass-core-gm (forms start-id pass-num allow-pre hset left ifm seen-unit imp-unqual prev-gm) !jit
+;; Internal wave loop threading optional cached gensym-owner map `prev-gm` and optional 0-based form ordinals `ords` (`nil` when disabled).
+(def- xa-umac-run-pass-core-gm-ords (forms ords start-id pass-num allow-pre hset left ifm seen-unit imp-unqual prev-gm) !jit
   (let* ((uforms (if allow-pre (xa-xao-after-sep forms) forms))
          (seen-unit2 (xa-tr-macro-names uforms seen-unit))
          (_tmc (xa-tr-chk-macro-set uforms ifm seen-unit2))
          (_tic (xa-tr-chk-unqual-imports uforms ifm imp-unqual))
          (_tnc (xa-umac-chk-trait-names uforms imp-unqual)))
     (cond
-      ((null (xa-umac-has-defmacro-p forms)) (cons t (list forms hset seen-unit2)))
+      ((null (xa-umac-has-defmacro-p forms)) (cons t (if (null ords) (list forms hset seen-unit2) (list forms hset seen-unit2 ords))))
       ((>= pass-num 16) (cons nil "Macro expansion meta-pass limit exceeded (max 16)"))
       (t
        (let* ((_pchk (if (equal pass-num 0) (xa-mod-chk-privs-pre uforms) t))
@@ -2374,26 +2374,29 @@
          (if (null (car plan))
            plan
            (let* ((pi (cdr plan))
-                  (ready (nth 0 pi))
-                  (helpers (nth 1 pi))
-                  (skel (nth 2 pi))
-                  (work (nth 3 pi))
-                  (rset (nth 4 pi))
+                  (ready (nth 0 pi)) (helpers (nth 1 pi)) (skel (nth 2 pi)) (work (nth 3 pi)) (rset (nth 4 pi))
+                  (sords (if (null ords) nil (xa-umac-part-ords (nth 12 pi) ords (nth 13 pi) nil)))
                   (hset2 (xa-umac-record-priv-helpers helpers hset))
                   (fast (xa-umac-fast-exec-wave ready helpers work (nth 12 pi) start-id
                           (nth 5 pi) (nth 9 pi) (nth 10 pi) rset (nth 13 pi) (nth 11 pi) prev-gm left)))
              (if (not (null fast))
-               (let ((nforms (xa-umac-splice-skel skel (nth 0 fast) nil)))
-                 (xa-umac-run-pass-core-gm nforms (nth 1 fast) (+ pass-num 1) allow-pre hset2 (nth 4 fast) ifm seen-unit2 imp-unqual (nth 3 fast)))
+               (let ((nforms (xa-umac-splice-skel skel (nth 0 fast) nil))
+                     (nords (if (null ords) nil (xa-umac-splice-ords skel sords (nth 0 fast) nil))))
+                 (xa-umac-run-pass-core-gm-ords nforms nords (nth 1 fast) (+ pass-num 1) allow-pre hset2 (nth 4 fast) ifm seen-unit2 imp-unqual (nth 3 fast)))
                (let* ((bundle (xa-umac-build-bundle ready helpers (nth 5 pi) (nth 6 pi) (nth 7 pi) (nth 8 pi) (nth 10 pi)))
                       (smgs (xa-umac-mg-uniq-loop (list forms) nil nil))
                       (bres (xa-umac-exec-batches bundle work start-id 0 nil t 512 left rset smgs)))
                  (if (null (car bres))
                    bres
                    (let* ((bo (cdr bres))
-                          (nforms (xa-umac-splice-skel skel (nth 0 bo) nil)))
-                     (xa-umac-run-pass-core-gm nforms (nth 1 bo) (+ pass-num 1) allow-pre hset2 (nth 3 bo)
+                          (nforms (xa-umac-splice-skel skel (nth 0 bo) nil))
+                          (nords (if (null ords) nil (xa-umac-splice-ords skel sords (nth 0 bo) nil))))
+                     (xa-umac-run-pass-core-gm-ords nforms nords (nth 1 bo) (+ pass-num 1) allow-pre hset2 (nth 3 bo)
                        ifm seen-unit2 imp-unqual nil))))))))))))
+
+;; Internal wave loop threading optional cached gensym-owner map `prev-gm` without ordinal tracking.
+(def- xa-umac-run-pass-core-gm (forms start-id pass-num allow-pre hset left ifm seen-unit imp-unqual prev-gm) !jit
+  (xa-umac-run-pass-core-gm-ords forms nil start-id pass-num allow-pre hset left ifm seen-unit imp-unqual prev-gm))
 
 ;; Execute iterative macro-expansion waves (up to 16 passes), preferring the direct pure host fast path when eligible
 ;; and falling back seamlessly to sandbox batches, tracking every macro name defined in the unit across all waves.
@@ -2612,6 +2615,66 @@
         (if (car r)
           (cons (xa-umac-nt-desugar-fast (car (cdr r))) (if (null (cdr (cdr r))) spm (cdr (cdr r))))
           (error (cat "Macro expansion error: " (cdr r))))))))
+
+;; Build 0-based ordinal list `(0 1 ... n-1)` parallel to `forms`.
+(def- xa-umac-iota-ords (forms (i i64) acc)
+  (if (null forms) (reverse acc) (xa-umac-iota-ords (cdr forms) (fx+ i 1) (cons i acc))))
+;; Partition `ords` in lockstep with `xa-umac-partition-fast` (dropping ready `defmacro`s, keeping one ordinal per `skel` slot).
+(def- xa-umac-part-ords (forms ords rmeta acc)
+  (if (or (null forms) (null ords)) (reverse acc)
+    (let ((f (car forms)))
+      (xa-umac-part-ords (cdr forms) (cdr ords) rmeta
+        (if (and (pairp f) (symbolp (car f)) (or (eq (car f) 'defmacro) (equal (string-downcase (str (car f))) "defmacro"))
+                 (pairp (cdr f)) (symbolp (nth 1 f)) (xa-umac-sym-in-rmeta-p (nth 1 f) rmeta))
+          acc (cons (car ords) acc))))))
+;; Repeat integer `o` `k` times onto reversed list `acc`.
+(def- xa-umac-rep-ord ((k i64) (o i64) acc) (if (fx<= k 0) acc (xa-umac-rep-ord (fx- k 1) o (cons o acc))))
+;; Splice `skel-ords` in lockstep with `xa-umac-splice-skel` so macro-generated forms inherit their call-site ordinal.
+(def- xa-umac-splice-ords (skel skel-ords amap acc)
+  (if (or (null skel) (null skel-ords)) (reverse acc)
+    (let ((it (car skel)) (o (car skel-ords)))
+      (if (eq (car it) 'keep)
+        (xa-umac-splice-ords (cdr skel) (cdr skel-ords) amap (cons o acc))
+        (let ((hit (xa-avl-get (str (cdr it)) amap)))
+          (xa-umac-splice-ords (cdr skel) (cdr skel-ords) amap (xa-umac-rep-ord (if (null hit) 0 (xa-list-len (cdr hit))) o acc)))))))
+;; Filter dead private helpers from `(forms, ords)` in lockstep matching `xa-umac-filter-live-privs`.
+(def- xa-umac-filter-live-privs-ords (forms ords cmap dups live facc oacc)
+  (if (or (null forms) (null ords)) (cons (reverse facc) (reverse oacc))
+    (let ((f (car forms)))
+      (if (and (xa-umac-is-prunable-cand-p f cmap dups) (null (xa-avl-get (xa-umac-priv-def-name f) live)))
+        (xa-umac-filter-live-privs-ords (cdr forms) (cdr ords) cmap dups live facc oacc)
+        (xa-umac-filter-live-privs-ords (cdr forms) (cdr ords) cmap dups live (cons f facc) (cons (car ords) oacc))))))
+;; Filter `ords` in lockstep with `xa-mh-strip` + `xa-mod-enforce-privs` (dropping `__xa_mod_priv_meta` and macro-helper copies).
+(def- xa-umac-strip-mh-pm-ords (forms ords acc)
+  (if (or (null forms) (null ords)) (reverse acc)
+    (let* ((f (car forms))
+           (drop (or (xa-mh-copy-form-p f)
+                     (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "__xa_mod_priv_meta")))))
+      (xa-umac-strip-mh-pm-ords (cdr forms) (cdr ords) (if drop acc (cons (car ords) acc))))))
+;; Expand user macros returning `(list expanded-forms privmap ordinals)` tracking exact 0-based input-form ordinals.
+(def xa-expand-user-macros-ords (forms0 allow-stash ifm) !jit
+  (let* ((forms1 (xa-nt-desugar-forms forms0)) (ords0 (xa-umac-iota-ords forms1 0 nil)))
+    (if (null (xa-umac-scan-mf-top forms1 nil nil)) (list forms1 nil ords0)
+      (let* ((forms (xa-norm-vec-lits forms1)) (_chk (xa-check-no-internal-syms-only-opts forms allow-stash))
+             (_chkx (xa-umac-chk-no-xam-defs forms)) (_nchk (xa-mod-chk-nested-modimp forms)) (hasm (xa-mod-has-forms-p forms))
+             (mres (if hasm (xa-expand-modules-if-ords forms ifm) (list forms nil ords0)))
+             (mforms (nth 0 mres)) (imp-unqual (nth 1 mres)) (mords (nth 2 mres))
+             (_pchk (if hasm (xa-mod-enforce-privs mforms) nil))
+             (_clash (xa-umac-chk-fn-macro-clash mforms (xa-umac-top-macro-names mforms nil)))
+             (_tmc (xa-tr-chk-macro-collide mforms ifm))
+             (max-mg (xa-umac-max-mg-loop (list mforms) -1)) (start-id (if (< max-mg 0) 1 (+ max-mg 1)))
+             (scope (if hasm (xa-mod-scope-bind-map forms ifm) nil))
+             (res (xa-umac-run-pass-core-gm-ords mforms mords start-id 0 nil nil (xa-umac-total-fuel) ifm nil imp-unqual nil)))
+        (if (null (car res)) (error (cat "Macro expansion error: " (cdr res)))
+          (let* ((out0 (nth 0 (cdr res))) (hset (nth 1 (cdr res))) (ords1 (nth 3 (cdr res)))
+                 (out1 (if hasm (xa-mod-enforce-privs (xa-mh-strip out0)) out0))
+                 (ords2 (if hasm (xa-umac-strip-mh-pm-ords out0 ords1 nil) ords1))
+                 (_chk2 (xa-check-no-internal-ops-opts out1 allow-stash)) (_msc (xa-umac-chk-scope-traits out1 scope))
+                 (idx (if (null hset) nil (xa-umac-index-prune-cands out1 hset nil nil)))
+                 (pr (if (or (null idx) (null (car idx))) (cons out1 ords2)
+                       (xa-umac-filter-live-privs-ords out1 ords2 (car idx) (cdr idx)
+                         (xa-umac-live-priv-loop (xa-umac-collect-noncand-syms out1 (car idx) (cdr idx) nil) (car idx) (cdr idx) nil) nil nil))))
+            (list (xa-umac-nt-desugar-fast (car pr)) (xa-umac-out-privmap hasm out0) (cdr pr))))))))
 
 ;; Expand user macros after recognizing field type names supplied by sibling XIF metadata.
 (def- xa-expand-user-macros-if (forms0 allow-stash ifm) !jit

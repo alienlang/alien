@@ -2140,7 +2140,8 @@
         (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map fn-fix-m
           cur-bid cur-bname cur-bparams cur-battrs orig-nb
           used-names cur-vt cnt used-bnames b-cnt next-bid
-          ret-subst added blks-m extra-blks-m (cons ins acc) (or chg sub-chg))
+          ret-subst added blks-m extra-blks-m (cons ins acc)
+          (if (pairp chg) (if (or (not sub-chg) (nth 2 chg)) chg (list 'on (nth 1 chg) t)) (or chg sub-chg)))
         (let* ((callee-caps (let ((c (xa-air-fn-caps callee))) (if (numberp c) c 0)))
                (cargs (cdr args))
                (cblocks (xa-air-fn-blocks callee))
@@ -2170,7 +2171,8 @@
              (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map fn-fix-m
                cur-bid cur-bname cur-bparams cur-battrs orig-nb
                used-names cur-vt cnt used-bnames b-cnt next-bid
-               ret-subst added blks-m extra-blks-m (cons ins acc) (or chg sub-chg)))
+               ret-subst added blks-m extra-blks-m (cons ins acc)
+               (if (pairp chg) (if (or (not sub-chg) (nth 2 chg)) chg (list 'on (nth 1 chg) t)) (or chg sub-chg))))
             ((fx= cnb 1)
              (let* ((cinsts (xa-air-blk-insts cblk0))
                     (cni (vec-len cinsts))
@@ -2186,7 +2188,8 @@
                (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map fn-fix-m
                  cur-bid cur-bname cur-bparams cur-battrs orig-nb
                  (nth 0 cl) (nth 1 cl) (nth 2 cl) used-bnames b-cnt next-bid
-                 (nth 0 br) (fx+ added net-added) blks-m extra-blks-m (nth 1 br) t)))
+                 (nth 0 br) (fx+ added net-added) blks-m extra-blks-m (nth 1 br)
+                 (if (pairp chg) (list 'on (put (nth 1 chg) (xa-air-fn-name callee) t) t) t))))
             (t
              (let* ((csrc (xa-air-inst-src ins))
                     (bp (xa-air-opt-h-inline-bind-params cparams cargs csrc used-names cur-vt cnt (map) acc 0))
@@ -2235,21 +2238,22 @@
                (xa-air-opt-h-inline-insts insts (fx+ i 1) n caller-name caller-caps cand-map fn-fix-m
                  post-bid post-bn post-params nil orig-nb
                  u2 vt2 cnt2 ub2 bc2 next-bid2
-                 ret-subst (fx+ added net-added) blks-m1 ex2 nil t)))))))))
+                 ret-subst (fx+ added net-added) blks-m1 ex2 nil
+                 (if (pairp chg) (list 'on (put (nth 1 chg) (xa-air-fn-name callee) t) t) t))))))))))
 
-;; Walks caller blocks in RPO order to inline calls, rewrite terminators with ret-subst, and collect split blocks.
+;; Walks caller blocks in RPO order to inline calls, rewrite terminators with ret-subst, and collect split blocks (tracking exact spliced callees when `spl` is non-nil).
 (def- xa-air-opt-h-inline-rpo-loop (rpo blocks orig-nb caller-name caller-caps cand-map fn-fix-m
                                    used-names cur-vt cnt used-bnames b-cnt next-bid
-                                   ret-subst added blks-m extra-blks-m)
+                                   ret-subst added blks-m extra-blks-m spl)
   (if (null rpo)
-    (list ret-subst blks-m extra-blks-m next-bid)
+    (list ret-subst blks-m extra-blks-m next-bid spl)
     (let* ((b (car rpo))
            (blk (vec-ref blocks b))
            (insts (xa-air-blk-insts blk))
            (ir (xa-air-opt-h-inline-insts insts 0 (vec-len insts) caller-name caller-caps cand-map fn-fix-m
                  b (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-attrs blk) orig-nb
                  used-names cur-vt cnt used-bnames b-cnt next-bid
-                 ret-subst added blks-m extra-blks-m nil nil))
+                 ret-subst added blks-m extra-blks-m nil (if (mapp spl) (list 'on spl nil) nil)))
            (ninsts (nth 0 ir))
            (fin-bid (nth 1 ir))
            (fin-bn (nth 2 ir))
@@ -2265,7 +2269,9 @@
            (add1 (nth 12 ir))
            (blks-m1 (nth 13 ir))
            (ex1 (nth 14 ir))
-           (ichg (nth 15 ir))
+           (ichg0 (nth 15 ir))
+           (ichg (if (pairp ichg0) (nth 2 ichg0) ichg0))
+           (spl1 (if (pairp ichg0) (nth 1 ichg0) spl))
            (term0 (xa-air-blk-term blk))
            (nterm (xa-air-opt-subst-term term0 rsub1))
            (bchg (or ichg (not (eq nterm term0))))
@@ -2275,7 +2281,7 @@
            (nblks-m (if (and (fx< fin-bid orig-nb) (not (null fin-blk))) (put blks-m1 fin-bid fin-blk) blks-m1))
            (nex (if (fx>= fin-bid orig-nb) (put ex1 fin-bid fin-blk) ex1)))
       (xa-air-opt-h-inline-rpo-loop (cdr rpo) blocks orig-nb caller-name caller-caps cand-map fn-fix-m
-        u1 vt1 cnt1 ub1 bc1 nbid1 rsub1 add1 nblks-m nex))))
+        u1 vt1 cnt1 ub1 bc1 nbid1 rsub1 add1 nblks-m nex spl1))))
 
 ;; Appends newly cloned callee and continuation blocks in ID order onto the caller's block vector.
 (def- xa-air-opt-h-inline-append-extra (b end-b extra-blks-m acc)
@@ -2283,28 +2289,27 @@
     (xa-air-list-to-vec (reverse acc))
     (xa-air-opt-h-inline-append-extra (fx+ b 1) end-b extra-blks-m (cons (get extra-blks-m b) acc))))
 
-;; Runs bounded leaf and small-DAG AIR-H inlining on one caller function and rebuilds metadata if modified.
-(def xa-air-opt-h-inline-fn (fn cand-map fn-fix-m)
+;; Runs bounded leaf and small-DAG AIR-H inlining on one caller returning `(cons nf spl-map)` when `on-p`, else bare `nf`.
+(def xa-air-opt-h-inline-fn-on (fn cand-map fn-fix-m on-p)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks)))
     (if (or (fx<= nb 0) (xa-air-opt-h-inline-pinned-p fn)
             (not (xa-air-opt-h-inline-has-site-p blocks 0 nb cand-map (xa-air-fn-name fn))))
-      fn
+      (if on-p (cons fn (map)) fn)
       (let* ((valtbl (let ((v (xa-air-fn-valtbl fn))) (if (mapp v) v (map))))
-             ;; Used-SSA-name set: only ever probed with `has` and extended with `put`, so the value
-             ;; table itself (keyed by every existing SSA name) seeds it without copying or sorting its keys.
              (used-names valtbl)
              (used-bnames (xa-air-opt-h-inline-seed-bnames blocks 0 nb (map)))
              (caller-caps (let ((c (xa-air-fn-caps fn))) (if (numberp c) c 0)))
              (rpo (if (fx= nb 1) (list 0) (car (xa-air-opt-blks-rpo blocks (xa-air-fn-blkidx fn)))))
              (rr (xa-air-opt-h-inline-rpo-loop rpo blocks nb (xa-air-fn-name fn) caller-caps cand-map fn-fix-m
-                   used-names valtbl 0 used-bnames 0 nb (map) 0 (map) (map)))
+                   used-names valtbl 0 used-bnames 0 nb (map) 0 (map) (map) (if on-p (map) nil)))
              (ret-subst (nth 0 rr))
              (blks-m (nth 1 rr))
              (extra-blks-m (nth 2 rr))
-             (end-bid (nth 3 rr)))
+             (end-bid (nth 3 rr))
+             (spl (nth 4 rr)))
         (if (and (fx= (map-len blks-m) 0) (fx= (map-len extra-blks-m) 0) (fx= (map-len ret-subst) 0))
-          fn
+          (if on-p (cons fn (map)) fn)
           (let* ((blks0 (if (fx= (map-len blks-m) 0) blocks (xa-air-opt-h-merge-blks blocks 0 nb blks-m nil)))
                  (blks1 (if (fx= (map-len extra-blks-m) 0)
                           blks0
@@ -2312,16 +2317,25 @@
                             (xa-air-l-small-vec-push blks0 0 (vec-len blks0) nil))))
                  (blks2 (if (fx= (map-len ret-subst) 0)
                           blks1
-                          (xa-air-opt-apply-subst-blks blks1 0 (vec-len blks1) ret-subst nil))))
-            (xa-air-opt-rebuild-fn (if (fx= (map-len ret-subst) 0) fn (xa-dws-h-subst-locals fn ret-subst)) blks2)))))))
+                          (xa-air-opt-apply-subst-blks blks1 0 (vec-len blks1) ret-subst nil)))
+                 (nf (xa-air-opt-rebuild-fn (if (fx= (map-len ret-subst) 0) fn (xa-dws-h-subst-locals fn ret-subst)) blks2)))
+            (if on-p (cons nf spl) nf)))))))
 
-;; Applies AIR-H inlining to every function in a module's function list, preserving list identity when unchanged.
-(def- xa-air-opt-h-inline-fns-loop (fns orig cand-map fn-fix-m acc chg)
+;; Runs bounded leaf and small-DAG AIR-H inlining on one caller function and rebuilds metadata if modified.
+(def xa-air-opt-h-inline-fn (fn cand-map fn-fix-m)
+  (xa-air-opt-h-inline-fn-on fn cand-map fn-fix-m nil))
+
+;; Applies AIR-H inlining to every function with optional exact callsite `#('I-from ...)` capture (`on-p`).
+(def- xa-air-opt-h-inline-fns-loop-on (fns orig cand-map fn-fix-m acc chg snap on-p ev)
   (if (null fns)
-    (if chg (reverse acc) orig)
+    (let ((out (if chg (reverse acc) orig))) (if on-p (cons out ev) out))
     (let* ((fn (car fns))
-           (nfn (xa-air-opt-h-inline-fn fn cand-map fn-fix-m)))
-      (xa-air-opt-h-inline-fns-loop (cdr fns) orig cand-map fn-fix-m (cons nfn acc) (or chg (not (eq nfn fn)))))))
+           (r (xa-air-opt-h-inline-fn-on fn cand-map fn-fix-m on-p))
+           (nfn (if on-p (car r) r))
+           (spl (if on-p (cdr r) nil))
+           (ev1 (if (and on-p (mapp spl) (fx> (map-len spl) 0))
+                  (xa-on-emit-spliced-ks (map-keys spl) (xa-air-fn-name fn) (map) snap ev) ev)))
+      (xa-air-opt-h-inline-fns-loop-on (cdr fns) orig cand-map fn-fix-m (cons nfn acc) (or chg (not (eq nfn fn))) snap on-p ev1))))
 
 ;; Linear scan over one block's instructions for a direct `call` or `call.u` opcode.
 (def- xa-air-opt-h-fn-insts-have-call-p (insts i n)
@@ -2427,29 +2441,16 @@
       (let ((sc (xa-air-opt-l-simp-cfg-core bs bs (xa-air-fn-blkidx f1) (xa-air-fn-valtbl f1) 'no-pf nil (xa-air-opt-l-ic-has-hcase-p bs 0 nb))))
         (if (null (nth 2 sc)) f1 (xa-air-opt-h-fn-with-literals (xa-air-opt-rebuild-fn-bi f1 (nth 0 sc) (nth 1 sc)) nil))))))
 
+;; Fold changed `-O2` functions between local-inlining passes (returns nil when no function changed).
 (def- xa-air-opt-h-inline-fold-o2 (old new acc chg)
   (if (or (null old) (null new)) (if chg (reverse acc) nil)
     (let* ((f0 (car old)) (f1 (car new))
            (nf (if (and (not (eq f0 f1)) (xa-air-ipa-loop-opt-p f1)) (xa-air-opt-h-inline-fold-one f1) f1)))
       (xa-air-opt-h-inline-fold-o2 (cdr old) (cdr new) (cons nf acc) (or chg (not (eq nf f1)))))))
 
-;; Bounded multi-pass AIR-H local inlining loop (2 passes at -O1, up to 4 with inter-pass fold at -O2).
-(def- xa-air-opt-h-inline-pass-loop (funcs data-kinds rets-map cand-map rem)
-  (if (or (fx<= rem 0) (fx= (map-len cand-map) 0)) funcs
-    (let* ((devirt-fns (xa-air-opt-par-tc-devirt-fns funcs funcs cand-map))
-           (cand-map2 (if (eq devirt-fns funcs) cand-map (xa-air-opt-h-inline-update-cands funcs devirt-fns data-kinds rets-map cand-map)))
-           (fix-m (if (xa-air-opt-h-mv-cands-p (map-keys cand-map2) cand-map2)
-                    (xa-air-opt-h-fn-slot-fix-build (xa-air-opt-h-filter-mv-fns devirt-fns nil)) (map)))
-           (pass1 (xa-air-opt-h-inline-fns-loop devirt-fns devirt-fns cand-map2 fix-m nil nil)))
-      (if (or (eq pass1 devirt-fns) (fx<= rem 1)) pass1
-        (let* ((p1f0 (xa-air-opt-h-inline-fold-o2 devirt-fns pass1 nil nil)) (pass1b (if (null p1f0) pass1 p1f0))
-               (cand-next (xa-air-opt-h-inline-update-cands devirt-fns pass1b data-kinds rets-map cand-map2)))
-          (xa-air-opt-h-inline-pass-loop pass1b data-kinds rets-map cand-next (fx- rem 1)))))))
-
+;; Local AIR-H inliner with optional exact callsite `#('I-from ...)` capture (relocated core in `src/xa_opt_notes.aln`).
 (def xa-air-opt-h-inline-local-fns (funcs data-kinds)
-  (let* ((rets-map (xa-air-opt-h-inline-build-rets-map funcs (map)))
-         (cand-map (xa-air-opt-h-inline-build-cands-loop funcs data-kinds rets-map (map))))
-    (xa-air-opt-h-inline-pass-loop funcs data-kinds rets-map cand-map (if (xa-air-opt-par-any-loop-opt-p funcs) 4 2))))
+  (xa-air-opt-h-inline-local-fns-on funcs data-kinds nil))
 
 ;; Resolve a statically made closure through the caller's SSA table, without following phi or mutable loads.
 (def- xa-air-opt-h-known-clo-origin (opnd caller)
@@ -2600,13 +2601,9 @@
                     (xa-air-opt-h-inline-tc-rets-match-p blks 0 (vec-len blks) (xa-air-fn-rets fn) rets-map))))
       (xa-air-opt-h-inline-mv-cands (cdr fns) dk-pack rets-map (if ok (put acc (xa-air-fn-name fn) fn) acc)))))
 
-;; Post-IPA-ret-SROA `-O2` pass: inlines newly created/eligible 2..4-return multi-value helpers before ABI promotion,
-;; under `keep-frames` (a ret-SROA clone calling its recursive owner must keep that frame in runtime backtraces).
+;; Post-IPA-ret-SROA `-O2` pass (relocated single core `xa-air-opt-h-inline-mv-post-fns-on` lives in `src/xa_opt_notes.aln`).
 (def- xa-air-opt-h-inline-mv-post-fns (funcs data-kinds)
-  (if (not (xa-air-opt-par-any-loop-opt-p funcs)) funcs
-    (let* ((dk (put data-kinds 'keep-frames t)) (rets-map (xa-air-opt-h-inline-build-rets-map funcs (map)))
-           (cand-map (xa-air-opt-h-inline-mv-cands funcs (xa-air-opt-sroa-inl-kinds-pack dk) rets-map (map))))
-      (if (fx= (map-len cand-map) 0) funcs (xa-air-opt-h-inline-pass-loop funcs dk rets-map cand-map 2)))))
+  (xa-air-opt-h-inline-mv-post-fns-on funcs data-kinds nil))
 
 ;; Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, post-SROA MV inlining,
 ;; and W13-B ABI promotion (x86-64 `-O2` M4b path; may clone non-tail direct calls).
@@ -2636,23 +2633,9 @@
 (def- xa-air-opt-h-any-compact-p (fns)
   (cond ((null fns) nil) ((xa-air-v-has-attr-p (xa-air-fn-attrs (car fns)) "wasm-compact") t) (t (xa-air-opt-h-any-compact-p (cdr fns)))))
 
-;; Public AIR-H module inline entry (`keep-frames` preserves non-tail backtrace frames; `--wasm-compact` skips bloat).
+;; Public AIR-H module inline entry (relocated single implementation `xa-air-opt-h-inline-mod-on` lives in `src/xa_opt_notes.aln`).
 (def xa-air-opt-h-inline-mod (hmod)
-  (if (not (and (pairp hmod) (eq (car hmod) 'air-mod)))
-    hmod
-    (let* ((funcs (xa-air-mod-funcs hmod))
-           (compact-p (xa-air-opt-h-any-compact-p funcs))
-           (data-kinds (put (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)) 'keep-frames t))
-           (nfuns (if compact-p
-                    (xa-air-opt-h-mv-stamp-fns-dk (xa-air-sroa-clo-fns funcs data-kinds) data-kinds)
-                    (xa-air-ipa-plist-mod
-                      (xa-air-hfx-cse-fns (xa-air-opt-h-mv-stamp-fns-dk (xa-air-m4b-o1-unbox-rmv-fns (xa-air-opt-h-inline-mv-post-fns
-                        (xa-air-ipa-ret-sroa (xa-air-opt-h-inline-leaf-loops-fns (xa-air-ipa-spec-fixnum
-                          (xa-air-opt-h-inline-local-fns (xa-air-pcall-opt-fns (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns funcs data-kinds)
-                            data-kinds) data-kinds) data-kinds)) data-kinds) data-kinds) data-kinds) data-kinds) data-kinds) nil) data-kinds))))
-      (if (eq nfuns funcs)
-        hmod
-        (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns (xa-air-mod-attrs hmod))))))
+  (xa-air-opt-h-inline-mod-on hmod nil))
 
 ;; Public AIR-H Entry Points
 ;; Maps each non-entry empty passthrough block's name to its jump target, the index that drives

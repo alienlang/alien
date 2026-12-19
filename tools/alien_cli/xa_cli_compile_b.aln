@@ -175,37 +175,48 @@
             (progn (xac-emit-build-ok-sized opts out-p "mod-cache" "" t0 (len art-hit)) 0)
             (xac-err-opts opts "compile" (cat "could not publish output: " out-p) 1 t0)))))))
 
+;; Rebind Tier-2 macro ordinals against live per-form origins when `mac` returned `'expanded-ords`, returning `(cons t (cons mpair opts'))` or `(cons nil err)`.
+(def- xac-apply-macro-ords ((opts-w xac-Opts) (mac any)) -> (xac-Result any) (!fs !exec !try)
+  (cond
+    ((eq (car mac) 'expanded-ords)
+     (let* ((stage (car (cdr mac))) (ords (cdr (cdr mac)))
+            (in-orig (or (get opts-w "_on-dep-orig-txt") ""))
+            (rb (if (fx> (len in-orig) 0) (xac-on-rebind-ords in-orig ords) (cons t ""))))
+       (if (null (car rb))
+         (progn (xac-cleanup-mac stage) rb)
+         (cons t (cons stage (if (fx> (len (cdr rb)) 0) (put opts-w "_on-dep-orig-txt" (cdr rb)) opts-w))))))
+    ((eq (car mac) 'expanded) (cons t (cons (cdr mac) opts-w)))
+    (t (cons t (cons nil opts-w)))))
+
 ;; Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass (reusing `pre-src` when non-nil),
-;; compile, and publish Layer-3 artifact.
+;; rebind cached Tier-2 input-form ordinals against live origins, compile, and publish Layer-3 artifact.
 (def- xac-compile-staged-miss ((eff-opts xac-Opts) (compiler str) (self-dir str) (t0 i64) (mc-dir any) (comp-fp any) (art-key any) (art-path any) (eff-work-path str) (bpair any) (direct-stage any) (pre-src any)) -> i64 (!io !fs !net !exec !try)
   (let* ((opts-mc (if (and (stringp mc-dir) (stringp comp-fp))
                     (put (put eff-opts "_mc-dir" mc-dir) "_mc-comp-fp" comp-fp)
                     eff-opts))
          (opts-w (put (put opts-mc "orig-file" (xac-orig-label eff-opts "file")) "file" eff-work-path))
          (rc (if (get opts-w "opt")
-               (xac-let-tagged (e (progn (xac-cleanup-source-stage direct-stage)
-                                         (xac-cleanup-bundle bpair)
-                                         (xac-err-opts opts-w "opt" e 1 t0)))
-                 'expanded mac-path mpair (xac-macro-source-input-src opts-w (cons nil compiler) eff-work-path bpair t pre-src)
-                 (xac-let-ok-with (e (progn (xac-cleanup-mac mpair)
-                                            (xac-cleanup-source-stage direct-stage)
-                                            (xac-cleanup-bundle bpair)
-                                            (xac-err-opts opts-w "opt" e 1 t0)))
-                   ((opt-pair (xac-run-egraph-opt opts-w self-dir mac-path)))
-                   (let ((r2 (xac-do-compile-with (put opts-w "file" (cdr opt-pair)) compiler self-dir t0)))
-                     (xac-cleanup-opt-pair opt-pair)
-                     (xac-cleanup-mac mpair)
-                     (xac-cleanup-source-stage direct-stage)
-                     (xac-cleanup-bundle bpair)
-                     r2)))
+               (let ((mac (xac-macro-source-input-src opts-w (cons nil compiler) eff-work-path bpair t pre-src)))
+                 (if (eq (car mac) 'err)
+                   (progn (xac-cleanup-source-stage direct-stage) (xac-cleanup-bundle bpair) (xac-err-opts opts-w "opt" (cdr mac) 1 t0))
+                   (let ((mr (xac-apply-macro-ords opts-w mac)))
+                     (if (null (car mr))
+                       (progn (xac-cleanup-source-stage direct-stage) (xac-cleanup-bundle bpair) (xac-err-opts opts-w "opt-notes" (cdr mr) 1 t0))
+                       (let* ((mpair (car (cdr mr))) (opts-m (cdr (cdr mr))) (mac-path (if mpair (cdr mpair) eff-work-path)))
+                         (xac-let-ok-with (e (progn (xac-cleanup-mac mpair) (xac-cleanup-source-stage direct-stage)
+                                                    (xac-cleanup-bundle bpair) (xac-err-opts opts-m "opt" e 1 t0)))
+                           ((opt-pair (xac-run-egraph-opt opts-m self-dir mac-path)))
+                           (let ((r2 (xac-do-compile-with (put opts-m "file" (cdr opt-pair)) compiler self-dir t0)))
+                             (xac-cleanup-opt-pair opt-pair) (xac-cleanup-mac mpair)
+                             (xac-cleanup-source-stage direct-stage) (xac-cleanup-bundle bpair) r2)))))))
                (let* ((mac (xac-macro-compile-input-src opts-w (cons nil compiler) eff-work-path bpair pre-src))
-                      (mpair (if (eq (car mac) 'expanded) (cdr mac) nil))
-                      (run-opts (if mpair (put opts-w "file" (cdr mpair)) opts-w))
-                      (r2 (xac-do-compile-with run-opts compiler self-dir t0)))
-                 (xac-cleanup-mac mpair)
-                 (xac-cleanup-source-stage direct-stage)
-                 (xac-cleanup-bundle bpair)
-                 r2))))
+                      (mr (xac-apply-macro-ords opts-w mac)))
+                 (if (null (car mr))
+                   (progn (xac-cleanup-source-stage direct-stage) (xac-cleanup-bundle bpair) (xac-err-opts opts-w "opt-notes" (cdr mr) 1 t0))
+                   (let* ((mpair (car (cdr mr))) (opts-m (cdr (cdr mr)))
+                          (run-opts (if mpair (put opts-m "file" (cdr mpair)) opts-m))
+                          (r2 (xac-do-compile-with run-opts compiler self-dir t0)))
+                     (xac-cleanup-mac mpair) (xac-cleanup-source-stage direct-stage) (xac-cleanup-bundle bpair) r2))))))
     (if (and (fx= rc 0) (stringp art-path) (stringp art-key) (stringp mc-dir))
       (let* ((out-p (or (get eff-opts "out-obj") (get eff-opts "bin")))
              (rd (xa-try (lambda () (read-file out-p)))))
@@ -215,9 +226,24 @@
       nil)
     rc))
 
+;; Update `_on-dep-orig-txt` from post-Tier-1 bundle `parts` (preserving each module's live `--lib-dir` origin across Tier-1 cache hits!).
+(def- xac-on-update-post-t1-origs ((opts xac-Opts) (parts any)) -> xac-Opts (!fs-ro !try)
+  (if (and (xac-on-active-p opts) (pairp parts))
+    (let* ((ld0 (or (get opts "lib-dir") "lib")) (ld (or (xac-realpath ld0) ld0)))
+      (put opts "_on-dep-orig-txt" (xac-on-build-pair-origs parts ld nil)))
+    opts))
+
 ;; Compile a single --file input via import bundling + optional `--mod-cache` (single batched stat, zero-disk-write Layer-3 hit).
-(def- xac-do-compile-bundled ((eff-opts xac-Opts) (file-p str) (compiler str) (self-dir str) (t0 i64) (lib-ok bool)) -> i64 (!io !fs !net !exec !try)
-  (let ((mc-res (xac-mc-resolve-dir-checked eff-opts)))
+(def- xac-do-compile-bundled ((eff-opts0 xac-Opts) (file-p str) (compiler str) (self-dir str) (t0 i64) (lib-ok bool)) -> i64 (!io !fs !net !exec !try)
+  (let* ((dep-att (if (and (xac-on-active-p eff-opts0) (null (get eff-opts0 "_on-snap-dir")))
+                    (let* ((dr (xac-resolve-entry-deps-ex eff-opts0 file-p lib-ok))
+                           (a0 (if (eq (car dr) 'mods) (xac-on-attach-dep-pairs eff-opts0 (cdr dr)) (cons t eff-opts0))))
+                      (if (null (car a0)) a0 (xac-on-early-phase-a-check (cdr a0) compiler self-dir)))
+                    (cons t eff-opts0))))
+    (if (null (car dep-att))
+      (xac-err-opts eff-opts0 "compile" (cdr dep-att) 1 t0)
+      (let* ((eff-opts (cdr dep-att))
+             (mc-res (xac-mc-resolve-dir-checked eff-opts)))
     (if (eq (car mc-res) 'err)
       (xac-err-opts eff-opts "compile" (cdr mc-res) 1 t0)
       (let* ((mc-dir (if (eq (car mc-res) 'ok) (cdr mc-res) nil))
@@ -244,16 +270,17 @@
                (let* ((mv (if is-dir nil
                             (let ((rv (cdr bres)))
                               (xac-finish-bundle-macros eff-opts self-dir (cons nil compiler) comp-rec (at rv 0) (at rv 1)))))
+                      (eff-opts2 (if mv (xac-on-update-post-t1-origs eff-opts (at mv 4)) eff-opts))
                       (work-src (if is-dir raw-src (at mv 3)))
                       (st-res (if (or (not is-dir) (stringp art-key)) (xac-stage-source work-src) (cons t nil))))
                  (if (not (car st-res))
-                   (xac-err-opts eff-opts "compile" (cdr st-res) 1 t0)
+                   (xac-err-opts eff-opts2 "compile" (cdr st-res) 1 t0)
                    (let* ((st-pair (cdr st-res))
                           (bpair (if is-dir nil
                                    (cons (vec st-pair (at mv 0) (at mv 1) (at mv 2)) (cdr st-pair))))
                           (direct-stage (if is-dir st-pair nil))
                           (eff-work-path (if st-pair (cdr st-pair) (car (cdr bres)))))
-                     (xac-compile-staged-miss eff-opts compiler self-dir t0 mc-dir comp-fp art-key art-path
+                     (xac-compile-staged-miss eff-opts2 compiler self-dir t0 mc-dir comp-fp art-key art-path
                        eff-work-path bpair direct-stage (if is-dir raw-src work-src))))))))
           ((eq (car bres) 'direct-fast)
            (xac-compile-staged-miss eff-opts compiler self-dir t0 mc-dir comp-fp nil nil
@@ -261,9 +288,12 @@
           (t
            (let* ((is-b (eq (car bres) 'bundled))
                   (bpair (if is-b (cdr bres) nil))
+                  (eff-opts2 (if (and is-b (fx> (len (car bpair)) 4))
+                               (xac-on-update-post-t1-origs eff-opts (at (car bpair) 4))
+                               eff-opts))
                   (work-path (if is-b (cdr bpair) (cdr bres))))
-             (xac-compile-staged-miss eff-opts compiler self-dir t0 mc-dir comp-fp nil nil
-               work-path bpair nil nil))))))))
+             (xac-compile-staged-miss eff-opts2 compiler self-dir t0 mc-dir comp-fp nil nil
+               work-path bpair nil nil))))))))))
 
 ;; Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 (def- xac-do-compile-file-ex ((opts xac-Opts) (file-p str) (compiler str) (self-dir str) (t0 i64) (lib-ok bool)) -> i64 (!io !fs !net !exec !try)
@@ -652,43 +682,59 @@
        (xac-err-opts opts "cli" (cat "input file not found: " file-p) 1 t0))
       ((and (not (null man-p)) (not (xac-regular-file-p man-p)))
        (xac-err-opts opts "cli" (cat "manifest file not found: " man-p) 1 t0))
+      (t
+       (let ((lib-err (xac-validate-lib-dir opts)))
+         (if (not (null lib-err))
+           (xac-err-opts opts "cli" lib-err 1 t0)
+           (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
+             ((comp-pair (xac-resolve-compiler-st opts self-dir)))
+             (xac-do-compile-with-snap opts (car comp-pair) (cdr comp-pair) file-st self-dir t0)))))))))
+
+;; Snapshot inputs once when `--opt-notes` is active, run all early guards and compilation strictly against the immutable
+;; snapshot inventory, and clean up `_on-snap-dir` on every exit path.
+(def- xac-do-compile-with-snap ((opts0 xac-Opts) (compiler str) (comp-st any) (file-st any) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
+  (let ((sr (if (xac-on-active-p opts0) (xac-on-init-session-snap opts0 compiler self-dir) (cons t opts0))))
+    (if (null (car sr))
+      (xac-err-opts opts0 "compile" (cdr sr) 1 t0)
+      (let* ((opts (cdr sr))
+             (sdir (get opts "_on-snap-dir"))
+             (rc (xac-do-compile-post-snap opts compiler comp-st file-st self-dir t0)))
+        (if (stringp sdir) (xac-rm-temp-dir sdir) nil)
+        rc))))
+
+;; Run early source guards (`run-shadow`, `manifest-dup`, output validation, static warnings) and dispatch compile on `opts`.
+(def- xac-do-compile-post-snap ((opts xac-Opts) (compiler str) (comp-st any) (file-st any) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
+  (let* ((file-p (get opts "file"))
+         (man-p (or (get opts "_on-dup-manifest") (get opts "manifest")))
+         (binary (get opts "bin"))
+         (dup-err (if (null man-p) nil (xac-manifest-dup-err man-p (null (get opts "xao-cache")))))
+         (obj-err (xac-validate-obj-outputs opts compiler))
+         (bin-err
+           (cond
+             ((not (null obj-err)) nil)
+             ((xac-build-output-alias-with-st-p opts binary compiler comp-st file-st)
+              "output aliases a compiler input")
+             (t (xac-validate-out-path-ex opts "--out-elf" binary compiler t)))))
+    (cond
       ((and (not (null file-p)) (xac-run-shadowed-p file-p (get opts "run")))
        (xac-err-opts opts "run"
          (cat "--run " (get opts "run") " would run xa-cli-main instead: the program exports xa-cli-main, which owns argv"
               " and ignores --call (pass --run xa-cli-main to run the script entry, or use --jit-aln to call "
               (get opts "run") ")")
          1 t0))
+      ((stringp dup-err)
+       (xac-err-opts opts "compile" dup-err 1 t0))
+      ((not (null obj-err))
+       (xac-err-opts opts "compile" obj-err 1 t0))
+      ((not (null bin-err))
+       (xac-err-opts opts "compile" bin-err 1 t0))
+      (file-p
+       (let ((wr (xac-run-static-warnings opts file-p t0)))
+         (if (car wr)
+           (xac-do-compile-file-ex (cdr wr) file-p compiler self-dir t0 t)
+           (cdr wr))))
       (t
-       (let ((dup-err (if (null man-p) nil (xac-manifest-dup-err man-p (null (get opts "xao-cache"))))))
-         (if (stringp dup-err)
-           (xac-err-opts opts "compile" dup-err 1 t0)
-           (let ((lib-err (xac-validate-lib-dir opts)))
-             (if (not (null lib-err))
-               (xac-err-opts opts "cli" lib-err 1 t0)
-               (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
-                 ((comp-pair (xac-resolve-compiler-st opts self-dir)))
-                 (let* ((compiler (car comp-pair))
-                        (comp-st (cdr comp-pair))
-                        (binary (get opts "bin"))
-                        (obj-err (xac-validate-obj-outputs opts compiler))
-                        (bin-err
-                          (cond
-                            ((not (null obj-err)) nil)
-                            ((xac-build-output-alias-with-st-p opts binary compiler comp-st file-st)
-                             "output aliases a compiler input")
-                            (t (xac-validate-out-path-ex opts "--out-elf" binary compiler t)))))
-                   (cond
-                     ((not (null obj-err))
-                      (xac-err-opts opts "compile" obj-err 1 t0))
-                     ((not (null bin-err))
-                      (xac-err-opts opts "compile" bin-err 1 t0))
-                     (file-p
-                      (let ((wr (xac-run-static-warnings opts file-p t0)))
-                        (if (car wr)
-                          (xac-do-compile-file-ex (cdr wr) file-p compiler self-dir t0 t)
-                          (cdr wr))))
-                     (t
-                      (xac-do-compile-with opts compiler self-dir t0))))))))))))))
+       (xac-do-compile-with opts compiler self-dir t0)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Mode 4b: --eval-fast <code-str> (Warm AF_UNIX Sandbox Evaluation)

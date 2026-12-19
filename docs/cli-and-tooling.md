@@ -69,7 +69,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make build/alien-compiler-selftest`:** Builds the on-demand Linux selftest compiler (`build/alien-compiler-selftest`) by combining [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) with the 17 compiler unit-selftest modules under `tests/compiler/selftest/` (keeping selftest fixtures out of the shipped `build/alien-compiler` binary and Stage-1/2/3 bootstrap). Built automatically by `make test`, `make check`, Linux `make test-mt`, `alien-test`, and `tk/resolve-selftest-compiler` (override with `SELFTEST_COMPILER=/path/to/bin`; on macOS, selftests dispatch via `tests/multi_target/darwin_portable_test.aln`).
 - **`make compiler-fast`:** Incremental per-module `.xao` developer build (`build/alien-compiler-fast`) via `build/alien-link`. Uses `XAO_CACHE_DIR` (default `~/.cache/alien-xao`) and `XAO_WORKERS` (default `4`); `NO_CACHE=1` keeps linker intermediates in disposable scratch.
 - **`make tools`:** Builds all 16 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`.
-- **`make assemble`:** Re-assembles [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) from the 242 modules in `COMPILER_MODULES` (`222` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
+- **`make assemble`:** Re-assembles [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) from the 243 modules in `COMPILER_MODULES` (`223` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
 - **`make test`:** Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-lib` ([`lib/`](../lib/)), tool self-tests (`alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`), and AIR/runtime/backend self-tests via `build/alien-runner`. Auto-generates `ALIEN_NODE_COOKIE` for TCP actor suites.
 - **`make test-quick`:** Runs the fast, offline-safe cross-pillar suite ([`tests/run_quick_tests.aln`](../tests/run_quick_tests.aln), `QUICK_TEST_JOBS=4` default) covering core `alien-test` phases, core `lib/` suites, the full AlienDB runner, AlienDW, AlienBrowser, AlienWeb, AlienMVC, AlienACR, AlienFS, and AlienNet inside `--network=none` containers (loopback `127.0.0.1` only, zero external network or DNS calls; typical warm-build target at `QUICK_TEST_JOBS=4` is ~2 to 3 minutes wall time and ~1.5 GiB peak process RSS).
 - **`make test-mt`:** Runs multi-target smoke checks (swarm selftest, seeded multi-target differential oracle, Win64 SIMD spill, and native macOS host/SDK checks on Darwin).
@@ -484,6 +484,8 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--opt`:** Run proof-carrying E-Graph AST optimizer (`alien-opt`) before compile or verify.
 - **`--opt-laws <path>`:** Custom agent rewrite laws file for `--opt` (disallowed with `--verify` / `--verify-native`).
 - **`--opt-stats`:** Pass `--stats` to `alien-opt` and print OPT summary before compile.
+- **`--opt-notes`:** Capture structured, deterministic per-function optimization-bailout diagnostics inline inside the single real compiler invocation across all eight `-O2` passes (`sroa`, `ipa`, `licm`, `loop_vec`, `loop_slp`, `bw`, `pwf`, `wide_simd`). Combine with `--json` for versioned single-line JSON (`schema_version: 1`) or `--opt-notes-out <path>` for a standalone deterministic report. Target hot functions with repeatable `--opt-notes-fn <spec>` (unquoted CSV or One-Reader bar-quoted `|...|`), narrow passes with `--opt-notes-pass <pass[,pass...]>`, or mark hot functions directly in source with `;; @opt-hot` immediately above `def`/`def-`/`defun`/`defun-local`.
+- **`--fail-on-opt-fallback`:** Fail closed with exit code `2` (publishing zero staged build outputs while atomically writing `--opt-notes-out` if set) whenever any targeted hot function hits a witnessed `"fallback"` bailout under effective `-O2`. See [Structured Optimization-Bailout Diagnostics Design](ALIEN-OPT-NOTES-DESIGN.md) (design inspiration credit: `anthropics/rattle`, Anthropic PBC, Apache-2.0; 100% clean-room pure Alien implementation).
 - **`--opt-bin <path>`:** Override path to `alien-opt`.
 - **`--out`, `--lean-out`, `--render-out <path>`:** Output path for `--lean`, `--render`, `--expand-macros`, `--emit-air`, or `--emit-air-l` (default: stdout).
 - **`--module`, `--lean-module <Name>`:** Lean 4 namespace name for `--lean` (default: `AlienExtracted`).
@@ -657,7 +659,7 @@ Across all CLI modes, `--json` emits a single-line JSON object containing:
 
 ## 4. Runtime Flags & Telemetry of Compiled Binaries
 
-Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod_mir.aln#L1292)) accept the following runtime flags directly:
+Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod_mir.aln#L1318)) accept the following runtime flags directly:
 
 - **`--call <fn>`:**
   - **Value / Range:** Exported function name

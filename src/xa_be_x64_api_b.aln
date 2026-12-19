@@ -672,19 +672,76 @@
 ;; allocator, or xa-be-x64-wide-unlowered-p: a spilled vector, or a load / store whose base and offset both spilled) is
 ;; allocated again with every select sent to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn), so it never fails to
 ;; compile.
-(def xa-be-x64-ra-remat-ipra (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
+;; Single implementation of `xa-be-x64-ra-remat-ipra` with optional opt-notes (`on-p`): records exact Design §4.8
+;; wide-SIMD codes (`x64_wide_fast_ra_stripped`, `x64_wide_vec_unallocated`, `x64_wide_inst_unlowered`) when `on-p` is truthy.
+(def xa-be-x64-ra-remat-ipra-on (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map on-p)
   (let* ((a512 (xa-air-opt-lv-avx512-p air-fn00))
-         (dual (or a512 (xa-air-opt-lv-avx2-p air-fn00)))
+         (a256 (xa-air-opt-lv-avx2-p air-fn00))
+         (dual (or a512 a256))
          (r0 (if (and dual fast-ra-p) nil
                (xa-be-x64-ra-remat-core air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)))
-         (bad0 (and dual (or (null r0) (xa-be-x64-wide-unlowered-p (nth 0 r0) (nth 1 (nth 1 r0)) (xa-air-ra-res-loc-map (nth 2 r0))))))
+         (rsn0
+           (if (and dual (not (null r0)))
+             (cond
+               (on-p
+                (xa-be-x64-wide-unlowered-reason (nth 0 r0) (nth 1 (nth 1 r0)) (xa-air-ra-res-loc-map (nth 2 r0))))
+               ((xa-be-x64-wide-unlowered-p (nth 0 r0) (nth 1 (nth 1 r0)) (xa-air-ra-res-loc-map (nth 2 r0)))
+                t)
+               (t nil))
+             nil))
+         (bad0 (and dual (or (null r0) (not (null rsn0)))))
          (r1 (if (and bad0 a512 (not fast-ra-p))
                (xa-be-x64-ra-remat-core (xa-air-opt-lv-avx512-strip-fn air-fn00) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
                r0))
-         (bad1 (and bad0 (or (null r1) (xa-be-x64-wide-unlowered-p (nth 0 r1) (nth 1 (nth 1 r1)) (xa-air-ra-res-loc-map (nth 2 r1)))))))
-    (if bad1
-      (xa-be-x64-ra-remat-core (xa-air-opt-lv-avx2-strip-fn air-fn00) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
-      r1)))
+         (rsn1
+           (if (and bad0 (not (null r1)))
+             (cond
+               (on-p
+                (xa-be-x64-wide-unlowered-reason (nth 0 r1) (nth 1 (nth 1 r1)) (xa-air-ra-res-loc-map (nth 2 r1))))
+               ((xa-be-x64-wide-unlowered-p (nth 0 r1) (nth 1 (nth 1 r1)) (xa-air-ra-res-loc-map (nth 2 r1)))
+                t)
+               (t nil))
+             nil))
+         (bad1 (and bad0 (or (null r1) (not (null rsn1)))))
+         (res (if bad1
+                (xa-be-x64-ra-remat-core (xa-air-opt-lv-avx2-strip-fn air-fn00) fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
+                r1)))
+    (if (not on-p)
+      res
+      (let* ((fname (xa-air-fn-name air-fn00))
+             (ev0
+               (cond
+                 ((and dual fast-ra-p)
+                  (list (xa-on-ev-n fname "wide_simd" "fallback" "x64_wide_fast_ra_stripped" "ra"
+                          (cat "stripped=" (cond ((and a512 a256) "avx512+avx2") (a512 "avx512") (t "avx2"))) nil)))
+                 (bad0
+                  (let* ((st0 (if a512 "avx512" "avx2"))
+                         (c0 (if (pairp rsn0) (nth 0 rsn0) "x64_wide_vec_unallocated"))
+                         (k0 (if (pairp rsn0) (nth 1 rsn0) "non_vec"))
+                         (w0
+                           (cond
+                             ((pairp rsn0) (nth 2 rsn0))
+                             (a512 "zmm")
+                             (t "ymm")))
+                         (d0 (if (equal c0 "x64_wide_vec_unallocated")
+                               (cat "failed=" w0 ",cause=" k0 ",stripped=" st0)
+                               (cat "failed=" w0 ",stripped=" st0)))
+                         (e0 (list (xa-on-ev-n fname "wide_simd" "fallback" c0 "ra" d0 nil))))
+                    (if (and bad1 a512)
+                      (let* ((c1 (if (pairp rsn1) (nth 0 rsn1) "x64_wide_vec_unallocated"))
+                             (k1 (if (pairp rsn1) (nth 1 rsn1) "non_vec"))
+                             (w1 (if (pairp rsn1) (nth 2 rsn1) "ymm"))
+                             (d1 (if (equal c1 "x64_wide_vec_unallocated")
+                                   (cat "failed=" w1 ",cause=" k1 ",stripped=avx2")
+                                   (cat "failed=" w1 ",stripped=avx2"))))
+                        (cons (xa-on-ev-n fname "wide_simd" "fallback" c1 "ra" d1 nil) e0))
+                      e0)))
+                 (t nil))))
+        (list (nth 0 res) (nth 1 res) (nth 2 res) ev0)))))
+
+;; Wrapper over `xa-be-x64-ra-remat-ipra-on` with opt-notes disabled.
+(def xa-be-x64-ra-remat-ipra (air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map)
+  (xa-be-x64-ra-remat-ipra-on air-fn00 fast-ra-p check-p target nogc-fns ipra-m fn-lbl-map nil))
 ;; Collect all `val` function parameter names of `params` (candidates whose tag witness may be elided or split).
 (def- xa-be-x64-r1w-fix-params (params acc)
   (if (null params)
@@ -1695,7 +1752,9 @@
                      ((has nogc-fns fn0-name) nogc-fns)
                      (t (put nogc-fns fn0-name t))))
          (air-l-fn0a (if fast-ra-p air-l-fn0 (xa-be-x64-mark-os-direct-allocs air-l-fn0)))
-         (rm (xa-be-x64-ra-remat-ipra air-l-fn0a fast-ra-p check-p target eff-nogc ipra-m fn-lbl-map))
+         (on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))))
+         (rm (xa-be-x64-ra-remat-ipra-on air-l-fn0a fast-ra-p check-p target eff-nogc ipra-m fn-lbl-map on-p))
+         (on-ev (if on-p (nth 3 rm) nil))
          (air-l-fn (nth 0 rm))
          (mir-res (nth 1 rm))
          (mfn (nth 0 mir-res))
@@ -1772,10 +1831,14 @@
           (xa-air-ok
             (list ir-list
                   new-cmod
-                  (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)
-                        ;; The post-emission check's frame facts, so a checked caller can re-check its peepholed IR.
-                        (if check-p (list (xa-be-x64-fr-counted-p fr) n-gc-min noguard-p min-guard) nil)
-                        (if (not (null leaf-plan)) (xa-be-x64-leaf-param-homes air-l-fn leaf-plan loc-map vmap fr use-cnt-m) nil))))))))))))
+                  (if on-p
+                    (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)
+                          (if check-p (list (xa-be-x64-fr-counted-p fr) n-gc-min noguard-p min-guard) nil)
+                          (if (not (null leaf-plan)) (xa-be-x64-leaf-param-homes air-l-fn leaf-plan loc-map vmap fr use-cnt-m) nil)
+                          on-ev)
+                    (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)
+                          (if check-p (list (xa-be-x64-fr-counted-p fr) n-gc-min noguard-p min-guard) nil)
+                          (if (not (null leaf-plan)) (xa-be-x64-leaf-param-homes air-l-fn leaf-plan loc-map vmap fr use-cnt-m) nil)))))))))))))
 ;; Re-run the post-emission check on a checked function's peepholed IR, the instructions the assembler encodes, with
 ;; the frame facts its compile meta carries; nil when it passes, else the diagnostic (also when the facts are absent).
 (def xa-be-x64-final-ir-err (fname ir meta)
