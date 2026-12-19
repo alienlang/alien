@@ -154,7 +154,7 @@
                                       (ic (fx+ (if ze0 (cdr ze0) 0) d))
                                       (zm1 (if (fx> ic 0) (put zm0 zid (cons ins ic)) (del zm0 zid)))
                                       (tc (fx+ (if e0 (cdr e0) 0) d)))
-                                 (if (fx> (map-len zm1) 0) (put m0 sk (cons (list bn 'z0 zm1) tc)) (del m0 sk))))))
+                                 (if (fx> (map-len zm1) 0) (put m0 sk (xa-cl3 bn 'z0 zm1 tc)) (del m0 sk))))))
                     (if (fx> (map-len m1) 0) (put usm nm m1) (del usm nm)))))
                 (sb1 (if (not (and (mapp sb) (has sb nm))) sb
                        (let* ((df (if (has dm nm) (get dm nm) nil))
@@ -449,7 +449,7 @@
 
 ;; Append exact `(bn 'inst ins)` sites across sorted integer `zid` keys `ks` of `zmap` onto `acc`.
 (def- xa-be-leaf-rw-zmap-emit (bn zm ks acc)
-  (if (null ks) acc (xa-be-leaf-rw-zmap-emit bn zm (cdr ks) (cons (list bn 'inst (car (get zm (car ks)))) acc))))
+  (if (null ks) acc (xa-be-leaf-rw-zmap-emit bn zm (cdr ks) (xa-cl3 bn 'inst (car (get zm (car ks))) acc))))
 ;; Append exact site(s) from one `usm` entry `e = (site . occ-cnt)` onto `acc` (`ord-p` nil: strict O(deg) unordered `map-fold`).
 (def- xa-be-leaf-rw-usm-emit (e acc ord-p)
   (let ((s (car e)))
@@ -457,7 +457,7 @@
       (let ((bn (nth 0 s)) (zm (nth 2 s)))
         (if ord-p
           (xa-be-leaf-rw-zmap-emit bn zm (map-keys zm) acc)
-          (map-fold (lambda (ac _zid ze) (cons (list bn 'inst (car ze)) ac)) acc zm))))))
+          (map-fold (lambda (ac _zid ze) (xa-cl3 bn 'inst (car ze) ac)) acc zm))))))
 ;; Unordered exact use sites of `nm` in strict O(deg(nm)) when `usm` is warmed (zero sorting), else unordered `useb` fold.
 (def xa-be-leaf-rw-sites-u (ref nm)
   (let ((usm (get ref "usm")))
@@ -470,7 +470,7 @@
                       (let* ((b (xa-be-leaf-rw-blk ref bn))
                              (a1 (xa-be-leaf-rw-sites-insts bn (xa-be-leaf-rb-insts b) nm acc)))
                         (if (fx> (xa-be-leaf-rw-count-ops (xa-air-term-args (xa-be-leaf-rb-term b)) nm 0) 0)
-                          (cons (list bn 'term (xa-be-leaf-rb-term b)) a1) a1)))
+                          (xa-cl3 bn 'term (xa-be-leaf-rb-term b) a1) a1)))
             nil bm))))))
 ;; Use sites of nm: list of `(blkname kind inst)`; O(deg(nm) log deg(nm)) via `usm` when warmed, else `useb` scan.
 (def xa-be-leaf-rw-sites (ref nm)
@@ -485,11 +485,11 @@
   (if (null names) (reverse acc) (let* ((b (xa-be-leaf-rw-blk ref (car names)))
            (a1 (xa-be-leaf-rw-sites-insts (car names) (xa-be-leaf-rb-insts b) nm acc))
            (a2 (if (fx> (xa-be-leaf-rw-count-ops (xa-air-term-args (xa-be-leaf-rb-term b)) nm 0) 0)
-                 (cons (list (car names) 'term (xa-be-leaf-rb-term b)) a1) a1)))
+                 (xa-cl3 (car names) 'term (xa-be-leaf-rb-term b) a1) a1)))
       (xa-be-leaf-rw-sites-blks ref (cdr names) nm a2))))
 (def- xa-be-leaf-rw-sites-insts (bn is nm acc)
   (cond ((null is) acc) ((fx> (xa-be-leaf-rw-count-ops (xa-air-inst-args (car is)) nm 0) 0)
-     (xa-be-leaf-rw-sites-insts bn (cdr is) nm (cons (list bn 'inst (car is)) acc)))
+     (xa-be-leaf-rw-sites-insts bn (cdr is) nm (xa-cl3 bn 'inst (car is) acc)))
     (t (xa-be-leaf-rw-sites-insts bn (cdr is) nm acc))))
 
 ;; Defining `(blkname . inst)` of SSA name nm, `(blkname . 'param)` for a block parameter, or nil (O(1) via `defm`).
@@ -679,7 +679,7 @@
     (t (xa-be-leaf-rw-refs-to-in ref (cdr names) pm nm acc))))
 (def xa-be-leaf-rw-refs-match (pb rs nm acc)
   (cond ((null rs) acc)
-        ((equal (nth 1 (car rs)) nm) (xa-be-leaf-rw-refs-match pb (cdr rs) nm (cons (list pb (nth 0 (car rs)) (nth 2 (car rs))) acc)))
+        ((equal (nth 1 (car rs)) nm) (xa-be-leaf-rw-refs-match pb (cdr rs) nm (xa-cl3 pb (nth 0 (car rs)) (nth 2 (car rs)) acc)))
         (t (xa-be-leaf-rw-refs-match pb (cdr rs) nm acc))))
 
 ;; True when block attrs carry `cold`.
@@ -1236,7 +1236,7 @@
       (let* ((d0 (xa-be-leaf-rw-d0 ins)) (dm1 (xa-be-leaf-rw-idx-defs-ds dm bn ins (xa-air-inst-dsts ins) nil))
              (u1 (xa-be-leaf-rw-idx-ops (cons uc ub) bn (xa-air-inst-args ins) -1))
              (ds0 (if (has delm bn) (get delm bn) (map))) (delm1 (put delm bn (put ds0 d0 ins))))
-        (list delm1 dm1 (car u1) (cdr u1) (cons (list 'R10 bn nm (xa-be-leaf-rw-op ins)) log) ins)))))
+        (list delm1 dm1 (car u1) (cdr u1) (xa-cl4 'R10 bn nm (xa-be-leaf-rw-op ins) log) ins)))))
 (def- xa-be-leaf-rw-r10-filter-is (is dset acc)
   (if (null is) (reverse acc) (let* ((i (car is)) (d0 (xa-be-leaf-rw-d0 i)))
       (xa-be-leaf-rw-r10-filter-is (cdr is) dset (if (and (stringp d0) (has dset d0)) acc (cons i acc))))))
@@ -1311,10 +1311,10 @@
 (def xa-be-leaf-rw-clr-ops-map (os clrs acc)
   (cond ((null os) (reverse acc))
     ((and (pairp (car os)) (eq (car (car os)) 'blk-ref) (has clrs (nth 1 (car os))))
-     (xa-be-leaf-rw-clr-ops-map (cdr os) clrs (cons (list 'blk-ref (nth 1 (car os)) nil) acc)))
+     (xa-be-leaf-rw-clr-ops-map (cdr os) clrs (xa-cl3 'blk-ref (nth 1 (car os)) nil acc)))
     ((and (pairp (car os)) (eq (car (car os)) 'sw-arm) (pairp (nth 2 (car os))) (has clrs (nth 1 (nth 2 (car os)))))
      (xa-be-leaf-rw-clr-ops-map (cdr os) clrs
-       (cons (list 'sw-arm (nth 1 (car os)) (list 'blk-ref (nth 1 (nth 2 (car os))) nil)) acc)))
+       (xa-cl3 'sw-arm (nth 1 (car os)) (list 'blk-ref (nth 1 (nth 2 (car os))) nil) acc)))
     (t (xa-be-leaf-rw-clr-ops-map (cdr os) clrs (cons (car os) acc)))))
 (def- xa-be-leaf-rw-r10s-drop (ref pbn bn j)
   (if (fx< j 0) ref (let* ((b (xa-be-leaf-rw-blk ref bn))
@@ -1326,7 +1326,7 @@
   (let* ((b (xa-be-leaf-rw-blk ref bn)) (ps (if b (xa-be-leaf-rb-params b) nil))
          (pn (if (and ps (fx< j (xa-list-len ps))) (xa-air-v-param-name (nth j ps)) nil)))
     (if (or (null pn) (equal bn (car (get ref "order"))) (not (fx= (xa-be-leaf-rw-nuses ref pn) 0))) 'fail
-      (xa-be-leaf-rw-r10p-multi-flush ref (put (map) bn (put (map) j t)) (cons (list 'R10p bn pn) (get ref "log"))))))
+      (xa-be-leaf-rw-r10p-multi-flush ref (put (map) bn (put (map) j t)) (xa-cl3 'R10p bn pn (get ref "log"))))))
 (def xa-be-leaf-rw-drop-nth (xs j) (xa-be-leaf-rw-drop-nth-acc xs j nil))
 (def- xa-be-leaf-rw-drop-nth-acc (xs j acc)
   (cond ((null xs) (reverse acc)) ((fx= j 0) (xa-rev-prepend acc (cdr xs)))

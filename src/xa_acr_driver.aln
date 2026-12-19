@@ -59,8 +59,7 @@
              (xa-acr-parse-sigs-loop s end n (xa-cl3 nm ps rs acc))))))))
 
 ;; Decode a compact space-delimited signature string ("name:ii:i ...") into manifest expected-sig triples.
-(def xa-acr-parse-sigs (s)
-  (xa-acr-parse-sigs-loop s 0 (len s) nil))
+(def xa-acr-parse-sigs (s) (xa-acr-parse-sigs-loop s 0 (len s) nil))
 
 ;; Return the manifest's forward x86-64 static .data IR list.
 (def- xa-acr-man-extra-data-ir (m) (nth 6 m))
@@ -86,10 +85,7 @@
 
 ;; True iff every element of a type-name list equals "val".
 (def- xa-acr-all-val-types-p (tys)
-  (cond
-    ((null tys) t)
-    ((not (equal (car tys) "val")) nil)
-    (t (xa-acr-all-val-types-p (cdr tys)))))
+  (cond ((null tys) t) ((not (equal (car tys) "val")) nil) (t (xa-acr-all-val-types-p (cdr tys)))))
 
 ;; Collect (entry ...) alias strings from parsed Alien-S v2 routine attrs.
 (def- xa-acr-collect-entry-aliases (attrs acc)
@@ -104,19 +100,15 @@
 (def- xa-acr-merge-map-keys (ks src dst)
   (if (null ks)
     dst
-    (let* ((k (car ks))
-           (hit (xa-sb-get k src)))
-      (xa-acr-merge-map-keys (cdr ks) src
-        (if (null hit) dst (xa-sb-put k (cdr hit) dst))))))
+    (let* ((k (car ks)) (hit (xa-sb-get k src)))
+      (xa-acr-merge-map-keys (cdr ks) src (if (null hit) dst (xa-sb-put k (cdr hit) dst))))))
 
 ;; Merge map src onto map dst, overwriting matching keys.
-(def xa-acr-merge-map (src dst)
-  (xa-acr-merge-map-keys (map-keys src) src dst))
+(def xa-acr-merge-map (src dst) (xa-acr-merge-map-keys (map-keys src) src dst))
 
 ;; Build the complete set of stock .data and AIR (data ...) labels to prevent collisions.
 (def- xa-acr-stock-data-names-from (items)
-  (xa-o2-total-candset-loop items
-    (xa-air-m4b-collect-data-lbls (xa-air-m4b-rt-data-opts nil nil) (map))))
+  (xa-o2-total-candset-loop items (xa-air-m4b-collect-data-lbls (xa-air-m4b-rt-data-opts nil nil) (map))))
 
 ;; Target-aware `xa-acr-prepare-manifest` using `td` (so `--otel` stock routines are visible in `stock-raw`).
 (def xa-acr-prepare-manifest-td (man td)
@@ -125,12 +117,10 @@
 
 ;; Index trusted stock symbols once and pass the same snapshot to validation and runtime lowering.
 ;; Returns (validation-result . stock-raw), so no caller can supply a competing stock symbol set.
-(def xa-acr-prepare-manifest (man)
-  (xa-acr-prepare-manifest-td man "x86-64"))
+(def xa-acr-prepare-manifest (man) (xa-acr-prepare-manifest-td man "x86-64"))
 
 ;; Validate a standalone optional runtime manifest using the compiler's bundled stock runtime.
-(def xa-acr-validate-manifest (man)
-  (car (xa-acr-prepare-manifest man)))
+(def xa-acr-validate-manifest (man) (car (xa-acr-prepare-manifest man)))
 
 ;; Index expected signature allowlist ((name ptypes rtypes) ...) into a map; fail closed on duplicates.
 (def- xa-acr-index-expected-sigs (xs seen)
@@ -142,23 +132,20 @@
         (let ((nm (nth 0 it)))
           (if (not (null (xa-sb-get nm seen)))
             (xa-acr-err (cat "acr-manifest: duplicate expected signature for " nm))
-            (xa-acr-index-expected-sigs (cdr xs)
-              (xa-sb-put nm (cons (nth 1 it) (nth 2 it)) seen))))))))
+            (xa-acr-index-expected-sigs (cdr xs) (xa-sb-put nm (cons (nth 1 it) (nth 2 it)) seen))))))))
 
 ;; Scan normalized x86-64 IR instructions for (label name) [opcode 0] and (quad-label name) [opcode 47].
 ;; Returns (cons label-map reloc-list) or (xa-acr-err ...) on duplicate label definitions.
 (def- xa-acr-scan-asm-ir (insts lbls relocs)
   (if (null insts)
     (xa-acr-ok (cons lbls (reverse relocs)))
-    (let* ((ins (car insts))
-           (op (if (pairp ins) (car ins) -1)))
+    (let* ((ins (car insts)) (op (if (pairp ins) (car ins) -1)))
       (cond
         ((and (numberp op) (= op 0))
          (let ((nm (nth 1 ins)))
            (cond
              ((not (stringp nm)) (xa-acr-err "acr-manifest: non-string label in IR"))
-             ((not (null (xa-sb-get nm lbls)))
-              (xa-acr-err (cat "acr-manifest: duplicate IR label " nm)))
+             ((not (null (xa-sb-get nm lbls))) (xa-acr-err (cat "acr-manifest: duplicate IR label " nm)))
              (t (xa-acr-scan-asm-ir (cdr insts) (xa-sb-put nm t lbls) relocs)))))
         ((and (numberp op) (= op 47))
          (let ((tgt (nth 1 ins)))
@@ -201,8 +188,7 @@
              (let ((dr (xa-air-parse-data f)))
                (if (xa-air-err-p dr)
                  (xa-acr-err (cat "acr-manifest: invalid data form: " (cdr dr)))
-                 (let* ((drec (cdr dr))
-                        (dnm (nth 0 drec)))
+                 (let* ((drec (cdr dr)) (dnm (nth 0 drec)))
                    (cond
                      ((not (null (xa-sb-get dnm stock-rt)))
                       (xa-acr-err (cat "acr-manifest: AIR data collides with stock routine " dnm)))
@@ -230,8 +216,7 @@
                   (xa-acr-err (cat "acr-manifest: routine collides with stock data " nm)))
                  ((not (null (xa-sb-get nm seen-syms)))
                   (xa-acr-err (cat "acr-manifest: duplicate routine " nm)))
-                 ((null ehit)
-                  (xa-acr-err (cat "acr-manifest: routine not in signature allowlist: " nm)))
+                 ((null ehit) (xa-acr-err (cat "acr-manifest: routine not in signature allowlist: " nm)))
                  ((or (not (equal ptypes (car (cdr ehit)))) (not (equal rets (cdr (cdr ehit)))))
                   (xa-acr-err (cat "acr-manifest: signature mismatch for routine " nm)))
                  (t
@@ -285,9 +270,7 @@
       (if (not (and (pairp it) (xa-air-proper-list-p it) (= (xa-list-len it) 3)
                     (stringp (nth 0 it)) (xa-air-proper-list-p (nth 1 it)) (xa-air-proper-list-p (nth 2 it))))
         (xa-acr-err "acr-manifest: malformed asm-roots entry")
-        (let ((nm (nth 0 it))
-              (arity (xa-list-len (nth 1 it)))
-              (rets (nth 2 it)))
+        (let ((nm (nth 0 it)) (arity (xa-list-len (nth 1 it))) (rets (nth 2 it)))
           (cond
             ((not (null (xa-sb-get nm stock-rt)))
              (xa-acr-err (cat "acr-manifest: asm root collides with stock routine " nm)))
@@ -362,10 +345,7 @@
       (if (not (and (pairp it) (xa-air-proper-list-p it) (= (xa-list-len it) 3)
                     (stringp (nth 0 it)) (stringp (nth 1 it)) (numberp (nth 2 it))))
         (xa-acr-err "acr-manifest: malformed bridge-map entry")
-        (let* ((ufn (nth 0 it))
-               (rtgt (nth 1 it))
-               (arity (nth 2 it))
-               (rhit (xa-sb-get rtgt rt-ptypes)))
+        (let* ((ufn (nth 0 it)) (rtgt (nth 1 it)) (arity (nth 2 it)) (rhit (xa-sb-get rtgt rt-ptypes)))
           (cond
             ((not (null (xa-sb-get ufn seen-users)))
              (xa-acr-err (cat "acr-manifest: duplicate bridge user function " ufn)))
@@ -520,21 +500,12 @@
 (def- xa-acr-data-bclo-at-p (xs)
   (if (or (null xs) (null (cdr xs)) (null (cdr (cdr xs))))
     nil
-    (let* ((i0 (car xs))
-           (xs1 (cdr xs))
-           (i1 (car xs1))
-           (xs2 (cdr xs1))
-           (i2 (car xs2))
-           (xs3 (cdr xs2)))
+    (let* ((i0 (car xs)) (xs1 (cdr xs)) (i1 (car xs1)) (xs2 (cdr xs1)) (i2 (car xs2)) (xs3 (cdr xs2)))
       (if (and (pairp i0) (fx= (car i0) 0) (stringp (nth 1 i0))
                (pairp i1) (fx= (car i1) 46) (equal (nth 1 i1) 10272)
                (pairp i2) (fx= (car i2) 47) (stringp (nth 1 i2))
                (pairp xs3) (pairp (cdr xs3)) (pairp (cdr (cdr xs3))))
-        (let* ((i3 (car xs3))
-               (xs4 (cdr xs3))
-               (i4 (car xs4))
-               (xs5 (cdr xs4))
-               (i5 (car xs5)))
+        (let* ((i3 (car xs3)) (xs4 (cdr xs3)) (i4 (car xs4)) (xs5 (cdr xs4)) (i5 (car xs5)))
           (if (and (pairp i3) (fx= (car i3) 46)
                    (pairp i4) (fx= (car i4) 46) (equal (nth 1 i4) 0)
                    (pairp i5) (fx= (car i5) 46) (equal (nth 1 i5) 7))
@@ -548,9 +519,7 @@
     (cons bclo-m extra-relocs)
     (let ((hit (xa-acr-data-bclo-at-p xs)))
       (if (not (null hit))
-        (xa-acr-scan-data-bclos (nth 2 hit)
-          (xa-sb-put (nth 0 hit) (nth 1 hit) bclo-m)
-          extra-relocs)
+        (xa-acr-scan-data-bclos (nth 2 hit) (xa-sb-put (nth 0 hit) (nth 1 hit) bclo-m) extra-relocs)
         (let ((ins (car xs)))
           (xa-acr-scan-data-bclos (cdr xs) bclo-m
             (if (and (pairp ins) (fx= (car ins) 47) (stringp (nth 1 ins)))
@@ -567,11 +536,7 @@
                (canon (xa-sb-get-val flbl alias-m0))
                (keep (or (null canon) (xa-sb-has-p canon visited))))
           (if keep
-            (let* ((xs1 (cdr xs))
-                   (xs2 (cdr xs1))
-                   (xs3 (cdr xs2))
-                   (xs4 (cdr xs3))
-                   (xs5 (cdr xs4)))
+            (let* ((xs1 (cdr xs)) (xs2 (cdr xs1)) (xs3 (cdr xs2)) (xs4 (cdr xs3)) (xs5 (cdr xs4)))
               (xa-acr-shake-data-norm (nth 2 hit) visited alias-m0
                 (cons (car xs5) (cons (car xs4) (cons (car xs3)
                   (cons (car xs2) (cons (car xs1) (cons (car xs) acc))))))))
@@ -603,8 +568,7 @@
 (def xa-acr-scan-x64-asm-refs (insts acc)
   (if (null insts)
     acc
-    (let* ((ins (car insts))
-           (op (if (pairp ins) (car ins) -1)))
+    (let* ((ins (car insts)) (op (if (pairp ins) (car ins) -1)))
       (cond
         ((or (fx= op 5) (fx= op 15) (fx= op 16))
          (let ((t2 (nth 2 ins)))
@@ -618,8 +582,7 @@
 (def xa-acr-scan-a64-asm-refs (insts acc)
   (if (null insts)
     acc
-    (let* ((ins (car insts))
-           (op (if (pairp ins) (car ins) nil)))
+    (let* ((ins (car insts)) (op (if (pairp ins) (car ins) nil)))
       (cond
         ((or (eq op 'b) (eq op 'b-far) (eq op 'bl) (eq op 'u64-lbl) (eq op 'addr))
          (let ((t1 (nth 1 ins)))
@@ -651,8 +614,7 @@
 ;; Detect any visited routine from the reactor manifest, including UDP, Unix, signals and probe hooks.
 (def- xa-acr-reached-reactor-p (sigs visited)
   (and (pairp sigs)
-       (or (xa-sb-has-p (car (car sigs)) visited)
-           (xa-acr-reached-reactor-p (cdr sigs) visited))))
+       (or (xa-sb-has-p (car (car sigs)) visited) (xa-acr-reached-reactor-p (cdr sigs) visited))))
 
 ;; Stock node builtin labels may also be roots (e.g. address-taken aliases).
 (def- xa-acr-stock-node-ref-p (refs)
@@ -663,8 +625,7 @@
 
 ;; Return true iff refs contains string name nm.
 (def xa-acr-refs-has-p (nm refs)
-  (and (pairp refs)
-       (or (equal (car refs) nm) (xa-acr-refs-has-p nm (cdr refs)))))
+  (and (pairp refs) (or (equal (car refs) nm) (xa-acr-refs-has-p nm (cdr refs)))))
 
 ;; Remove stock rt_b_recv_stash_{put,take} from refs when a closed ACR executable links its own TC+122968 wrappers.
 (def xa-acr-drop-stash-refs (refs acc)
@@ -702,12 +663,10 @@
 (def- xa-acr-reactor-asm-leaves (roots m)
   (if (null roots)
     m
-    (let ((nm (car (car roots))))
-      (xa-acr-reactor-asm-leaves (cdr roots) (xa-sb-put nm nm m)))))
+    (let ((nm (car (car roots)))) (xa-acr-reactor-asm-leaves (cdr roots) (xa-sb-put nm nm m)))))
 
 ;; Add the optional reactor syscall labels to the assembly leaf map.
-(def- xa-acr-optional-asm-leaves (m)
-  (xa-acr-reactor-asm-leaves (xa-acr-reactor-asm-roots t) m))
+(def- xa-acr-optional-asm-leaves (m) (xa-acr-reactor-asm-leaves (xa-acr-reactor-asm-roots t) m))
 
 ;; Omit unreferenced syscall stub bodies. The x86-64 sigreturn failure label is local to its stub.
 (def- xa-acr-prune-asm-leaves (ir lbl-op leaves visited keep acc)
@@ -719,8 +678,7 @@
                     ((or (null label) (equal label "rt_acr_signal_return_failed")) keep)
                     ((xa-sb-has-p label leaves) (xa-sb-has-p label visited))
                     (t t))))
-      (xa-acr-prune-asm-leaves (cdr ir) lbl-op leaves visited keep1
-        (if keep1 (cons ins acc) acc)))))
+      (xa-acr-prune-asm-leaves (cdr ir) lbl-op leaves visited keep1 (if keep1 (cons ins acc) acc)))))
 
 ;; Closed ELF images retain only reachable optional syscall stubs.
 (def xa-acr-shake-asm (ir lbl-op shaken)
@@ -798,20 +756,16 @@
              (bp i64 (val->i64 (data "acr_d_probe_bytes")))
              (b0 i64 (zext i64 (load i8 (i64->ptr bp) 0)))
              (b4 i64 (zext i64 (load i8 (i64->ptr bp) 4))))
-        (if (or (!= magic 322420463) (!= stub_p stub_sym) (!= b0 66) (!= b4 48))
-          (ret -1))
+        (if (or (!= magic 322420463) (!= stub_p stub_sym) (!= b0 66) (!= b4 48)) (ret -1))
         (store i64 (i64->ptr state_p) 0 (+ old_s x))
-        (let ((stub_res i64 (call "rt_acr_probe_stub" x old_s)))
-          (ret (+ (+ stub_res old_s) x)))))
+        (let ((stub_res i64 (call "rt_acr_probe_stub" x old_s))) (ret (+ (+ stub_res old_s) x)))))
     (routine "rt_acr_probe_entry" ((arg val)) -> (val)
       (attrs noguard (entry "rt_acr_probe_alias"))
-      (let* ((raw_x i64 (sar (val->i64 arg) 3))
-             (res i64 (call "rt_acr_probe_helper" raw_x)))
+      (let* ((raw_x i64 (sar (val->i64 arg) 3)) (res i64 (call "rt_acr_probe_helper" raw_x)))
         (ret (i64->val (shl res 3)))))
     (routine "rt_acr_probe_read_state" () -> (val)
       (attrs noguard)
-      (let* ((sp i64 (sym-addr "acr_probe_state"))
-             (v i64 (load i64 (i64->ptr sp) 0)))
+      (let* ((sp i64 (sym-addr "acr_probe_state")) (v i64 (load i64 (i64->ptr sp) 0)))
         (ret (i64->val (shl v 3)))))))
 
 ;; Exact-signature allowlist matching xa-acr-p0-rt-forms.
@@ -887,8 +841,7 @@
 
 ;; Stamp `--acr-rt-qos` into user forms: lib/acr_qos.aln's `qos-build-flag-p` becomes t. Programs
 ;; that do not import acr_qos compile byte-identically to the stock ACR entry.
-(def xa-acr-rt-qos-stamp-forms (forms)
-  (cdr (xa-acr-rt-qos-stamp-loop forms nil 0)))
+(def xa-acr-rt-qos-stamp-forms (forms) (cdr (xa-acr-rt-qos-stamp-loop forms nil 0)))
 
 ;; `--acr-rt-qos` variant of xa-acr-compile-elf-packed (x86-64, -O1, preemptive).
 (def xa-acr-compile-elf-rt-qos-packed (forms) (!jit !io !fs !try)
@@ -927,8 +880,7 @@
                (cat label (cat "): " (format-sexp r))))))))
 
 ;; Run xa-acr-verify-post-ra-cfg on a mutant IR list and assert that acr-cfg fails closed.
-(def- xa-acr-st-expect-cfg-err (label fn-name ir) !try
-  (xa-acr-st-expect-cfg-err-jt label fn-name ir nil))
+(def- xa-acr-st-expect-cfg-err (label fn-name ir) !try (xa-acr-st-expect-cfg-err-jt label fn-name ir nil))
 
 ;; Run xa-acr-verify-post-ra-cfg-opts with jump-table map jm on a mutant IR list and assert that acr-cfg fails closed.
 (def- xa-acr-st-expect-cfg-err-jt (label fn-name ir jm) !try
@@ -939,8 +891,7 @@
                (cat label (cat "): " (format-sexp r))))))))
 
 ;; Assert that condition cond-p holds, otherwise abort selftest with msg.
-(def- xa-acr-st-assert (cond-p msg)
-  (if cond-p t (error (cat "acr-pass-selftest FAILED: " msg))))
+(def- xa-acr-st-assert (cond-p msg) (if cond-p t (error (cat "acr-pass-selftest FAILED: " msg))))
 
 ;; Verify inline 2-instruction x86-64 preemption fast-path acceptance (GS + tc-r15) and fail-closed mutation rejection.
 (def- xa-acr-st-inline-poll-cases () !try

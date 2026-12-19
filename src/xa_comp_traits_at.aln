@@ -26,8 +26,7 @@
     (xa-sb-has-p (cat "at:" (string-downcase (str (car x)))) ctx)))
 
 ;; Owning trait of an associated type name, or nil.
-(def xa-trat-owner (alow ctx)
-  (let ((h (xa-avl-get (cat "at:" alow) ctx))) (if (null h) nil (cdr h))))
+(def xa-trat-owner (alow ctx) (let ((h (xa-avl-get (cat "at:" alow) ctx))) (if (null h) nil (cdr h))))
 
 ;; Registers each associated type of a trait in the program-wide member namespace.
 (def xa-trat-add-names (assocs tlow ctx)
@@ -43,8 +42,7 @@
     ((null (and (pairp xs) (symbolp (car xs)) (not (null (car xs))) (null (xa-trmp-kw-p (car xs)))))
      (error (cat "Trait error: malformed bound of associated type " (cat adisp (cat " in trait " disp)))))
     (t
-     (let* ((blow (string-downcase (str (car xs))))
-            (br (xa-trmp-trec blow ctx)))
+     (let* ((blow (string-downcase (str (car xs)))) (br (xa-trmp-trec blow ctx)))
        (cond
          ((and (null br) (xa-sb-has-p " ?iface" ctx)) (xa-trat-bounds (cdr xs) adisp disp ctx (cons blow acc)))
          ((null br) (error (cat "Trait error: unknown trait " (cat (str (car xs)) (cat " bounding associated type " adisp)))))
@@ -112,8 +110,7 @@
 (def xa-trat-bare-ty (ty env)
   (cond
     ((null ty) ty)
-    ((symbolp ty)
-     (let ((h (xa-avl-get (string-downcase (str ty)) env))) (if (null h) ty (cdr h))))
+    ((symbolp ty) (let ((h (xa-avl-get (string-downcase (str ty)) env))) (if (null h) ty (cdr h))))
     ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))) (xa-sb-has-p (string-downcase (str (car ty))) env))
      (cons (car ty) (xa-trat-bare-list (cdr ty) env nil)))
     ((pairp ty) (xa-trat-bare-list ty env nil))
@@ -127,8 +124,7 @@
     (t (xa-trat-bare-list (cdr xs) env (cons (xa-trat-bare-ty1 (car xs) env) acc)))))
 
 ;; Indirection keeping `xa-trat-bare-ty` free of non-tail direct self-recursion.
-(def- xa-trat-bare-ty1 (ty env)
-  (xa-trat-bare-ty ty env))
+(def- xa-trat-bare-ty1 (ty env) (xa-trat-bare-ty ty env))
 
 ;; Rewrites bare associated type names inside the method entries of a trait (`binds` nil) or the method
 ;; definitions of an impl: signature types directly, and the type annotations of a default body through the
@@ -203,13 +199,11 @@
     (t (xa-trat-chk-all-bound (cdr assocs) binds tdisp tydisp))))
 
 ;; Tests whether a type alias name is a refinement alias `(type Port (i64 p pred))`.
-(def- xa-trat-refined-alias-p (nm ctx)
-  (let ((h (xa-avl-get (cat "tyar:" nm) ctx))) (and h (cdr h))))
+(def- xa-trat-refined-alias-p (nm ctx) (let ((h (xa-avl-get (cat "tyar:" nm) ctx))) (and h (cdr h))))
 
 ;; Validates the shape of one associated type binding: no uniqueness annotation, no effect, length or row
 ;; variable the impl does not declare (it declares none), and no refined alias.
-(def- xa-trat-chk-binding (ty adisp ivs ctx)
-  (xa-trat-chk-bind-loop (list ty) ty adisp ivs ctx))
+(def- xa-trat-chk-binding (ty adisp ivs ctx) (xa-trat-chk-bind-loop (list ty) ty adisp ivs ctx))
 
 ;; Diagnostic for a binding naming an undeclared variable.
 (def- xa-trat-undeclared (whole x)
@@ -219,8 +213,7 @@
 (def- xa-trat-chk-bind-loop (stk whole adisp ivs ctx)
   (if (null stk)
     t
-    (let ((x (car stk))
-          (rem (cdr stk)))
+    (let ((x (car stk)) (rem (cdr stk)))
       (cond
         ((or (null x) (numberp x) (stringp x)) (xa-trat-chk-bind-loop rem whole adisp ivs ctx))
         ((symbolp x) (let ((_s (xa-trat-chk-bind-sym x whole adisp ivs ctx))) (xa-trat-chk-bind-loop rem whole adisp ivs ctx)))
@@ -235,14 +228,12 @@
       ((equal (at h 0) 33) (error (cat "Type error: associated type " (cat adisp " cannot be bound to a unique type"))))
       ((equal h "quote") nil)
       ((equal h "record") (xa-trat-bind-rec-kids x whole))
-      ((and (equal h "dyn") (equal (xa-list-len x) 2))
-       (xa-trat-bind-dyn-kids (nth 1 x) whole adisp ctx))
+      ((and (equal h "dyn") (equal (xa-list-len x) 2)) (xa-trat-bind-dyn-kids (nth 1 x) whole adisp ctx))
       ((xa-trdyn-name-p h) (xa-trat-dyn-eff-kids (cdr x) nil))
       ((not (null (xa-vecn-parse x)))
        (let ((pr (xa-vecn-parse x)))
          (cond
-           ((null (xa-vecn-len-ok-p (nth 2 pr)))
-            (xa-trat-undeclared whole (nth 2 pr)))
+           ((null (xa-vecn-len-ok-p (nth 2 pr))) (xa-trat-undeclared whole (nth 2 pr)))
            ((equal (nth 0 pr) "vec") (list (nth 1 pr)))
            (t nil))))
       ((and (equal h "fn") (pairp (cdr x)) (xa-asm-proper-list-p (nth 1 x)))
@@ -258,9 +249,7 @@
 ;; field grammar checked by `xa-rec-parse`). A binding names no row variable (Section 3.3), not even an impl variable.
 (def- xa-trat-bind-rec-kids (x whole)
   (let ((rv (xa-rec-p-row (xa-rec-parse x))))
-    (if (not (null rv))
-      (xa-trat-undeclared whole rv)
-      (xa-rec-raw-field-types x))))
+    (if (not (null rv)) (xa-trat-undeclared whole rv) (xa-rec-raw-field-types x))))
 
 ;; Type positions of a `(dyn spec)` associated type binding: validates the spec's trait and collects its effect
 ;; arguments and associated-type binding values for the binding walk.
@@ -292,8 +281,7 @@
 ;; Checks one symbol in a type position of a binding: a declared or builtin type, an impl variable, a projection
 ;; head or a concrete capability; a uniqueness annotation or any other name is rejected.
 (def- xa-trat-chk-bind-sym (x whole adisp ivs ctx)
-  (let* ((raw (str x))
-         (low (string-downcase raw)))
+  (let* ((raw (str x)) (low (string-downcase raw)))
     (cond
       ((equal (at raw 0) 33)
        (let ((k (xa-eff-token-name x)))
@@ -337,8 +325,7 @@
     (car (xa-trat-norm ty ctx self (xa-trmp-budget) nil))))
 
 ;; Tests whether a type expression contains any projection.
-(def xa-trat-has-proj-p (ty ctx)
-  (xa-trat-has-proj-loop (list ty) ctx))
+(def xa-trat-has-proj-p (ty ctx) (xa-trat-has-proj-loop (list ty) ctx))
 
 ;; Explicit-stack walk of `xa-trat-has-proj-p`.
 (def- xa-trat-has-proj-loop (stk ctx)
@@ -355,9 +342,7 @@
     ((xa-trat-proj-p ty ctx)
      (let ((ra (xa-trat-norm-list (cdr ty) ctx self bud path nil)))
        (xa-trat-norm-proj (cons (car ty) (car ra)) ctx self (cdr ra) path)))
-    (t
-     (let ((ra (xa-trat-norm-list ty ctx self bud path nil)))
-       (cons (car ra) (cdr ra))))))
+    (t (let ((ra (xa-trat-norm-list ty ctx self bud path nil))) (cons (car ra) (cdr ra))))))
 
 ;; Normalizes each element of a list, threading the budget; returns `(list . budget)` (a dotted tail is kept).
 (def- xa-trat-norm-list (xs ctx self bud path acc)
@@ -369,8 +354,7 @@
        (xa-trat-norm-list (cdr xs) ctx self (cdr r) path (cons (car r) acc))))))
 
 ;; Indirection keeping `xa-trat-norm` free of non-tail direct self-recursion.
-(def- xa-trat-norm1 (ty ctx self bud path)
-  (xa-trat-norm ty ctx self bud path))
+(def- xa-trat-norm1 (ty ctx self bud path) (xa-trat-norm ty ctx self bud path))
 
 ;; Resolves one projection whose arguments are already normalized: the bound type of the impl its arguments
 ;; select, normalized in turn; the projection itself when no impl is selected.
@@ -385,9 +369,7 @@
                (error (cat "Type error: trait resolution for " (cat (xa-tr-trait-disp tlow ctx) " is cyclic")))
                t))
          (hit (xa-trat-lookup alow tlow (cdr p) ctx self)))
-    (if (null hit)
-      (cons p (- bud 1))
-      (xa-trat-norm1 hit ctx self (- bud 1) (cons key path)))))
+    (if (null hit) (cons p (- bud 1)) (xa-trat-norm1 hit ctx self (- bud 1) (cons key path)))))
 
 ;; Bound type of associated type `alow` at the argument tuple `tys` of trait `tlow`, or nil when no impl matches.
 (def- xa-trat-lookup (alow tlow tys ctx self)
@@ -424,10 +406,7 @@
 ;; One binding of an impl's bindings, instantiated at the pattern environment `env` (nil when none).
 (def- xa-trat-bound-in (alow binds env)
   (let ((b (xa-trat-bind-of-base alow binds)))
-    (cond
-      ((null b) nil)
-      ((null env) b)
-      (t (xa-tr-subst-env b env)))))
+    (cond ((null b) nil) ((null env) b) (t (xa-tr-subst-env b env)))))
 
 ;; One binding by base name.
 (def xa-trat-bind-of-base (nm binds)
@@ -445,8 +424,7 @@
 (def xa-trat-fix-ty (ty tps ctx)
   (if (or (null (pairp ty)) (null (xa-sb-has-p " ?hasat" ctx)))
     ty
-    (let ((n (xa-trmp-norm-prot ty tps ctx)))
-      (if (xa-tr-abs-p tps) (xa-trat-skolemize n tps ctx) n))))
+    (let ((n (xa-trmp-norm-prot ty tps ctx))) (if (xa-tr-abs-p tps) (xa-trat-skolemize n tps ctx) n))))
 
 ;; Replaces every open projection of a normalized type by its equality-constrained type or synthetic parameter.
 (def- xa-trat-skolemize (ty tps ctx)
@@ -469,15 +447,11 @@
     (t (xa-trat-skolem-list (cdr xs) tps ctx (cons (xa-trat-skolemize1 (car xs) tps ctx) acc)))))
 
 ;; Indirection keeping `xa-trat-skolemize` free of non-tail direct self-recursion.
-(def- xa-trat-skolemize1 (ty tps ctx)
-  (xa-trat-skolemize ty tps ctx))
+(def- xa-trat-skolemize1 (ty tps ctx) (xa-trat-skolemize ty tps ctx))
 
 ;; Type an equality constraint `((projection-key . T) ...)` fixes a projection to, or nil.
 (def- xa-trat-eq-lookup (k eqs)
-  (cond
-    ((null eqs) nil)
-    ((equal k (car (car eqs))) (cdr (car eqs)))
-    (t (xa-trat-eq-lookup k (cdr eqs)))))
+  (cond ((null eqs) nil) ((equal k (car (car eqs))) (cdr (car eqs))) (t (xa-trat-eq-lookup k (cdr eqs)))))
 
 ;; Name of the synthetic rigid parameter of a projection: `__xat_at_<name>_<arg>...` (z-encoded components), so
 ;; equal projections share one name and no user name can take it (`__xat_` is reserved).
@@ -543,8 +517,7 @@
 ;; Substitution through a specialization's or check copy's `" ?sub"` map, then projection fixing through its
 ;; `" ?fix"` entry `(ctx . mode-map)`: the instantiation of every local annotation of a rewritten body.
 (def xa-trat-subst-sub (ty sub)
-  (let ((r (xa-tr-subst-env ty sub))
-        (fx (xa-avl-get " ?fix" sub)))
+  (let ((r (xa-tr-subst-env ty sub)) (fx (xa-avl-get " ?fix" sub)))
     (if (null fx) r (xa-trat-fix-ty r (cdr (cdr fx)) (car (cdr fx))))))
 
 ;; Pushes the field value types of a `(record ...)` / `(!record ...)` form onto `stk`, stopping at `&open` so a
@@ -566,8 +539,7 @@
 (def- xa-trat-ty-has-ref-p (stk tps tnames ctx)
   (if (null stk)
     nil
-    (let ((x (car stk))
-          (rem (cdr stk)))
+    (let ((x (car stk)) (rem (cdr stk)))
       (cond
         ((or (null x) (numberp x) (stringp x)) (xa-trat-ty-has-ref-p rem tps tnames ctx))
         ((symbolp x)
@@ -583,8 +555,7 @@
              ((or (equal h "quote") (equal h "struct")) (xa-trat-ty-has-ref-p rem tps tnames ctx))
              ((and tnames (equal (xa-ref-spec-kind x tnames tps) 2)) t)
              ((and (null (and tps (xa-sb-has-p h tps))) (xa-trat-refined-alias-p h ctx)) t)
-             ((xa-rec-type-p x)
-              (xa-trat-ty-has-ref-p (xa-trat-rec-ref-kids (cdr x) rem) tps tnames ctx))
+             ((xa-rec-type-p x) (xa-trat-ty-has-ref-p (xa-trat-rec-ref-kids (cdr x) rem) tps tnames ctx))
              ((and (equal h "fn") (pairp (cdr x)) (xa-asm-proper-list-p (nth 1 x)))
               (xa-trat-ty-has-ref-p (xa-append-fast (nth 1 x) (xa-append-fast (xa-trat-fn-tail (cdr (cdr x))) rem))
                 tps tnames ctx))
@@ -616,8 +587,7 @@
 (def- xa-trat-ref-step (aliases tnames ctx chg)
   (if (null aliases)
     (cons chg ctx)
-    (let* ((a (car aliases))
-           (low (nth 0 a)))
+    (let* ((a (car aliases)) (low (nth 0 a)))
       (if (or (xa-trat-refined-alias-p low ctx) (null (xa-trat-ty-has-ref-p (list (nth 2 a)) (nth 1 a) tnames ctx)))
         (xa-trat-ref-step (cdr aliases) tnames ctx chg)
         (xa-trat-ref-step (cdr aliases) tnames (xa-avl-put (cat "tyar:" low) t ctx) t)))))
@@ -639,8 +609,7 @@
 
 ;; Seed context marking the program's refined aliases (`tyar:`), read from the forms before `xa-ref-desugar`
 ;; rewrites each into a plain alias, so Pass A can reject an associated type bound to one; nil when there is none.
-(def xa-trat-refined-seed (forms00)
-  (xa-trat-refined-seed-into forms00 nil))
+(def xa-trat-refined-seed (forms00) (xa-trat-refined-seed-into forms00 nil))
 
 ;; Puts `tyar:<name>` for each refined alias name.
 (def- xa-trat-refined-put (ns ctx)
@@ -984,9 +953,7 @@
 
 ;; 28-bit FNV-1a style hash of a string's bytes from `h`, kept in fixnum range on every target.
 (def- xa-trmp-fnv (s i n h)
-  (if (>= i n)
-    h
-    (xa-trmp-fnv s (+ i 1) n (mod (* (fxxor h (at s i)) 16777619) 268435399))))
+  (if (>= i n) h (xa-trmp-fnv s (+ i 1) n (mod (* (fxxor h (at s i)) 16777619) 268435399))))
 
 ;; Generated-body identity of one compiled function: two independent hashes of its normalized definition record,
 ;; combined into one 56-bit value (never zero).
@@ -1028,8 +995,7 @@
     (xa-xao-fmt-cap-exports pubs mod acc)))
 
 ;; Function signature table of a unit (`xa-cmod-typtbl`), whose parameter and return types join each identity.
-(def- xa-trmp-gid-sigs (mod)
-  (let ((tt (xa-cmod-typtbl mod))) (if (pairp tt) (car tt) nil)))
+(def- xa-trmp-gid-sigs (mod) (let ((tt (xa-cmod-typtbl mod))) (if (pairp tt) (car tt) nil)))
 
 ;; XAO7 CAP_EXPORT map of a unit: its public functions' capability masks plus its generated-body identities.
 (def xa-trmp-cexp-gid (pubs mod objid)
@@ -1050,8 +1016,7 @@
 
 ;; The part of a compiled function record that describes the function itself: its arity, parameters and body,
 ;; without the unit-local function index that leads the record.
-(def xa-trmp-fn-body-rec (hit)
-  (let ((r (cdr hit))) (if (pairp r) (cdr r) r)))
+(def xa-trmp-fn-body-rec (hit) (let ((r (cdr hit))) (if (pairp r) (cdr r) r)))
 
 ;; The definition text with every occurrence of the unit's own object id (the prefix of its unit-local symbols)
 ;; removed, so the identity of one generated body is the same in every unit that generates it.

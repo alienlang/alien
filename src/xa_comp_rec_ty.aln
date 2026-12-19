@@ -25,8 +25,7 @@
 ;;; ---------------------------------------------------------------------------
 
 ;; True for a reserved record term name (`" rec:<shape>"`).
-(def xa-gtrec-name-p (nm)
-  (and (stringp nm) (>= (len nm) 6) (string-eq-at nm 0 " rec:")))
+(def xa-gtrec-name-p (nm) (and (stringp nm) (>= (len nm) 6) (string-eq-at nm 0 " rec:")))
 
 ;; True for a record term `("g" " rec:<shape>" args)`.
 (def xa-gtrec-term-p (t0)
@@ -48,11 +47,7 @@
 
 ;; Shape tag of a field's requiredness: `:r` required, `:h` required only by `has` narrowing (still deletable),
 ;; `:o` optional.
-(def- xa-gtrec-req-tag (rq)
-  (cond
-    ((eq rq 'has) ":h")
-    (rq ":r")
-    (t ":o")))
+(def- xa-gtrec-req-tag (rq) (cond ((eq rq 'has) ":h") (rq ":r") (t ":o")))
 
 ;; Injective shape name of a record: open flag, then each sorted key length-prefixed with its requiredness.
 (def- xa-gtrec-shape (fields open-p)
@@ -60,9 +55,7 @@
 
 ;; Field types of a field list, in order.
 (def xa-gtrec-field-types (fields acc)
-  (if (null fields)
-    (reverse acc)
-    (xa-gtrec-field-types (cdr fields) (cons (nth 2 (car fields)) acc))))
+  (if (null fields) (reverse acc) (xa-gtrec-field-types (cdr fields) (cons (nth 2 (car fields)) acc))))
 
 ;; Builds a record term from sorted fields `((key req type) ...)`, the open flag, the row (nil when none) and
 ;; the mode leaf. A row variable makes the record open.
@@ -96,8 +89,7 @@
     (list (car z) (equal (at nm 5) 111) (if (equal row " rec-nil") nil row) mode)))
 
 ;; Display name of a row variable term for diagnostics.
-(def xa-gtrec-row-name (row)
-  (if (and (pairp row) (equal (car row) "tp")) (str (nth 1 row)) "r"))
+(def xa-gtrec-row-name (row) (if (and (pairp row) (equal (car row) "tp")) (str (nth 1 row)) "r"))
 
 ;; Flattening worker: follows bound rows, merging their fields, until an unbound row variable, a rigid row, an
 ;; anonymous open tail (`any`), or the end of a closed record.
@@ -116,8 +108,7 @@
 ;; Flattened view `(fields open-p row mode)` of a record term under `subst`: bound rows are merged in, so `row` is
 ;; nil (closed or anonymous open) or an unbound / rigid row variable.
 (def xa-gtrec-flat (t0 subst)
-  (let ((v (xa-gtrec-view t0)))
-    (xa-gtrec-flat-loop (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v) subst 0)))
+  (let ((v (xa-gtrec-view t0))) (xa-gtrec-flat-loop (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v) subst 0)))
 
 ;; Fields of a flattened view.
 (def xa-gtrec-f-fields (fv) (nth 0 fv))
@@ -132,8 +123,7 @@
 (def- xa-gtrec-f-rigid-p (fv) (not (equal (nth 3 fv) " rec-lit")))
 
 ;; Rebuilds a term from a flattened view.
-(def- xa-gtrec-of-flat (fv)
-  (xa-gtrec-mk (nth 0 fv) (nth 1 fv) (nth 2 fv) (nth 3 fv)))
+(def- xa-gtrec-of-flat (fv) (xa-gtrec-mk (nth 0 fv) (nth 1 fv) (nth 2 fv) (nth 3 fv)))
 
 ;; Normalizes a resolved record term (every row already substituted) into one flat term, so `xa-gtyp-resolve-eval`
 ;; never leaves a record nested in another's row slot; any other term is returned unchanged.
@@ -187,8 +177,7 @@
 ;; Frame kind 11 of `xa-gtyp-raw-cont`: records the evaluated type of the current field and either evaluates the
 ;; next field type or assembles the record term.
 (def xa-gtrec-raw-cont (val tmap st0 fr rem)
-  (let ((done (cons val (nth 2 fr)))
-        (todo (nth 3 fr)))
+  (let ((done (cons val (nth 2 fr))) (todo (nth 3 fr)))
     (if (null todo)
       (xa-gtyp-raw-cont (xa-gtrec-mk (xa-gtrec-zip-types (nth 1 fr) (reverse done) nil) (nth 4 fr) (nth 5 fr) (xa-gtrec-rigid))
         tmap st0 rem)
@@ -201,8 +190,7 @@
     (xa-gtrec-zip-types (cdr fields) (cdr ts) (cons (list (car (car fields)) (nth 1 (car fields)) (car ts)) acc))))
 
 ;; Generic term of a record mono code (`"rec:<canon>"`), for signatures the checker reads from the mono table.
-(def xa-gtrec-from-code (c)
-  (xa-gtyp-raw-eval (xa-rec-code-tree c) nil nil nil))
+(def xa-gtrec-from-code (c) (xa-gtyp-raw-eval (xa-rec-code-tree c) nil nil nil))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Section 3: subtyping / unification and the unguarded-cast rules
@@ -218,18 +206,14 @@
     ((or (null as) (xa-rec-str-lt (car (car es)) (car (car as))))
      (xa-gtrec-cmp as (cdr es) ok pairs extra (cons (car es) missing)))
     (t
-     (let ((a (car as))
-           (e (car es)))
+     (let ((a (car as)) (e (car es)))
        (xa-gtrec-cmp (cdr as) (cdr es)
          (and ok (or (null (nth 1 e)) (nth 1 a)))
          (cons (cons (nth 2 a) (nth 2 e)) pairs) extra missing)))))
 
 ;; True when every field of `fs` is optional.
 (def- xa-gtrec-all-opt-p (fs)
-  (cond
-    ((null fs) t)
-    ((nth 1 (car fs)) nil)
-    (t (xa-gtrec-all-opt-p (cdr fs)))))
+  (cond ((null fs) t) ((nth 1 (car fs)) nil) (t (xa-gtrec-all-opt-p (cdr fs)))))
 
 ;; True when unbound row variable `rv` occurs in the actual's field types or row.
 (def- xa-gtrec-row-occurs-p (rv fa subst)
@@ -284,22 +268,19 @@
   (if (null fields) rem (xa-gtrec-push-to-one (cdr fields) v (cons (cons (nth 2 (car fields)) v) rem))))
 
 ;; True when a type is unknown or an unbound unification variable.
-(def- xa-gtrec-open-or-any-p (d)
-  (or (null d) (and (pairp d) (equal (car d) "uv"))))
+(def- xa-gtrec-open-or-any-p (d) (or (null d) (and (pairp d) (equal (car d) "uv"))))
 
 ;; Record actual against a non-record expected type: widening to bare `map` (and `any`), to `(map K V)` for closed
 ;; records (`sym <: K`, fields `<: V`), to `(map any any)` only for open ones, never when a field makes a negative
 ;; effect claim.
 (def- xa-gtrec-unify-rm (t1 t2 rem subst n)
-  (let* ((fa (xa-gtrec-flat t1 subst))
-         (fs (xa-gtrec-f-fields fa)))
+  (let* ((fa (xa-gtrec-flat t1 subst)) (fs (xa-gtrec-f-fields fa)))
     (cond
       ((xa-gtrec-neg-claim-p fs subst) (cons nil subst))
       ((equal t2 "map") (xa-gtyp-unify-loop-n rem subst n))
       ((and (pairp t2) (or (equal (car t2) "g") (equal (car t2) "m")) (equal (nth 1 t2) "map")
             (equal (xa-list-len (nth 2 t2)) 2))
-       (let ((dk (xa-gtyp-deref (nth 0 (nth 2 t2)) subst))
-             (dv (xa-gtyp-deref (nth 1 (nth 2 t2)) subst)))
+       (let ((dk (xa-gtyp-deref (nth 0 (nth 2 t2)) subst)) (dv (xa-gtyp-deref (nth 1 (nth 2 t2)) subst)))
          (cond
            ((xa-gtrec-f-open fa)
             (if (and (xa-gtrec-open-or-any-p dk) (xa-gtrec-open-or-any-p dv))
@@ -378,9 +359,7 @@
 (def- xa-gtrec-cast-bad-loop (stk subst n)
   (if (or (null stk) (> n 4096))
     nil
-    (let* ((t0 (xa-gtyp-deref (car (car stk)) subst))
-           (inside (cdr (car stk)))
-           (rem (cdr stk)))
+    (let* ((t0 (xa-gtyp-deref (car (car stk)) subst)) (inside (cdr (car stk))) (rem (cdr stk)))
       (cond
         ((xa-gtrec-term-p t0)
          (let ((fv (xa-gtrec-flat t0 subst)))
@@ -400,18 +379,15 @@
 
 ;; True when a record's row slot holds a row variable term (instantiated or rigid), whatever it is bound to: the
 ;; cast checks run after an unknown actual already bound open variables to `any`.
-(def- xa-gtrec-row-var-p (row)
-  (and (pairp row) (or (equal (car row) "uv") (equal (car row) "tp"))))
+(def- xa-gtrec-row-var-p (row) (and (pairp row) (or (equal (car row) "uv") (equal (car row) "tp"))))
 
 ;; True when no unknown value may be cast to `t2` even at a guarded boundary (a named row, or a record nested in
 ;; a container); joined into `xa-gtyp-eff-cast-bad-p`.
-(def xa-gtrec-cast-bad-p (t2 subst)
-  (xa-gtrec-cast-bad-loop (list (cons t2 nil)) subst 0))
+(def xa-gtrec-cast-bad-p (t2 subst) (xa-gtrec-cast-bad-loop (list (cons t2 nil)) subst 0))
 
 ;; True when a declared type holds a record at the top (directly, nullable, or as a union member), the binder
 ;; positions that reject an implicit cast.
-(def xa-gtrec-top-rec-p (declt subst)
-  (xa-gtrec-top-any-p (list declt) subst 'rec 0))
+(def xa-gtrec-top-rec-p (declt subst) (xa-gtrec-top-any-p (list declt) subst 'rec 0))
 
 ;; Explicit-stack test that some member of the types in `stk`, looking through `?` and `or`, is a record (`what`
 ;; `'rec`) or an unchecked map-like actual (`'unchecked`: unknown, bare `map`, or a typed/inferred map).
@@ -432,8 +408,7 @@
 ;; True when a bare `map` (or `(? map)`) actual meets a record (or `(? record)`) at a top-level guarded boundary
 ;; (parameter, return or struct field): the runtime predicate checks it, so the gradual cast is allowed there.
 (def xa-gtrec-map-boundary-p (t1 t2 subst)
-  (let ((d1 (xa-gtyp-deref t1 subst))
-        (d2 (xa-gtyp-deref t2 subst)))
+  (let ((d1 (xa-gtyp-deref t1 subst)) (d2 (xa-gtyp-deref t2 subst)))
     (and (or (equal d1 "map") (and (pairp d1) (equal (car d1) "?") (equal (xa-gtyp-deref (nth 1 d1) subst) "map")))
          (or (xa-gtrec-term-p d2) (and (pairp d2) (equal (car d2) "?") (xa-gtrec-term-p (xa-gtyp-deref (nth 1 d2) subst))))
          (null (xa-gtyp-eff-cast-bad-p d2 subst)))))
@@ -536,10 +511,7 @@
 
 ;; Arity each record operation takes.
 (def- xa-gtrec-op-arity (op)
-  (cond
-    ((xa-str-in op "get" "has" "del" "merge") 2)
-    ((xa-str-in op "get-or" "put") 3)
-    (t 1)))
+  (cond ((xa-str-in op "get" "has" "del" "merge") 2) ((xa-str-in op "get-or" "put") 3) (t 1)))
 
 ;; Keyword name a key's type pins (`"sym::host"` -> `":host"`), else nil.
 (def- xa-gtrec-key-lit (kt subst)
@@ -563,8 +535,7 @@
                (not (null (xa-gtrec-key-lit (nth 1 arg_vals) subst))))))))
 
 ;; Raises a record diagnostic inside function `fn`.
-(def- xa-gtrec-err (state msg)
-  (error (cat "Type error in " (cat (vec-ref state 0) (cat ": " msg)))))
+(def- xa-gtrec-err (state msg) (error (cat "Type error in " (cat (vec-ref state 0) (cat ": " msg)))))
 
 ;; `record has no key :k (declared keys: ...)`.
 (def- xa-gtrec-no-key (state k fields)
@@ -572,8 +543,7 @@
     (cat "record has no key " (cat k (cat " (declared keys: " (cat (xa-rec-join-keys (xa-air-wproof-term-idxs fields nil) "") ")"))))))
 
 ;; Value type of a field read: the field type, nullable when the key is optional.
-(def- xa-gtrec-read-type (f)
-  (if (nth 1 f) (nth 2 f) (xa-gtyp-mk-opt (nth 2 f))))
+(def- xa-gtrec-read-type (f) (if (nth 1 f) (nth 2 f) (xa-gtyp-mk-opt (nth 2 f))))
 
 ;; Join of every field's read type plus `acc` (`'none` when nothing joined yet); returns `(type . dyn)`.
 (def- xa-gtrec-join-all (fields acc dyn strict-p)
@@ -585,8 +555,7 @@
 
 ;; Keyword names of a closed union of keyword singletons (`(or ':a ':b)`), else nil.
 (def- xa-gtrec-key-union (kt subst)
-  (let* ((d (xa-gtyp-deref kt subst))
-         (ms (xa-sym-members-gen d)))
+  (let* ((d (xa-gtyp-deref kt subst)) (ms (xa-sym-members-gen d)))
     (if (and (xa-gtyp-or-p d) (pairp ms)) (xa-gtrec-lit-names ms nil) nil)))
 
 ;; Names of singleton members.
@@ -634,8 +603,7 @@
       ((equal d "__err__") dyn)
       ((and (xa-gtrec-top-rec-p ft (car dyn)) (xa-gtrec-uncheck-actual-p vt (car dyn))) nil)
       ((null d) (if (xa-gtyp-eff-cast-bad-p ft (car dyn)) nil dyn))
-      (t (let ((ur (xa-gtyp-compat-one vt ft dyn)))
-           (if (car ur) (cdr ur) nil))))))
+      (t (let ((ur (xa-gtyp-compat-one vt ft dyn))) (if (car ur) (cdr ur) nil))))))
 
 ;; Types `(get-or r k d)` (Section 4.4): presence-based, the default must fit the field's type on a declared record;
 ;; on an inferred literal record (pre-Wave-T15 map code such as a `'not-found` sentinel) the two types join.
@@ -647,8 +615,7 @@
     (cond
       ((and (null k) (xa-gtrec-f-open fv) sp)
        (xa-gtrec-err state "dynamic-key read of an open record is any, rejected under --strict-types"))
-      ((null k)
-       (if (xa-gtrec-f-open fv) (cons nil dyn) (xa-gtrec-join-all fs dt dyn sp)))
+      ((null k) (if (xa-gtrec-f-open fv) (cons nil dyn) (xa-gtrec-join-all fs dt dyn sp)))
       ((null (xa-air-opt-bw-head-group fs k))
        (if (xa-gtrec-f-rigid-p fv) (xa-gtrec-no-key state k fs) (cons dt dyn)))
       (t
@@ -771,8 +738,7 @@
 ;; record (whose optional keys are all declared on the left) stays an open record; otherwise delegates to
 ;; `xa-gtrec-merge-widen`.
 (def- xa-gtrec-op-merge (t1 t2 state dyn)
-  (let ((d1 (xa-gtyp-deref t1 (car dyn)))
-        (d2 (xa-gtyp-deref t2 (car dyn))))
+  (let ((d1 (xa-gtyp-deref t1 (car dyn))) (d2 (xa-gtyp-deref t2 (car dyn))))
     (if (and (xa-gtrec-term-p d1) (xa-gtrec-term-p d2))
       (let* ((f1 (xa-gtrec-flat d1 (car dyn)))
              (f2 (xa-gtrec-flat d2 (car dyn)))
@@ -831,8 +797,7 @@
 ;; Types a record operation site (`xa-gtrec-op-site-p`); returns `(type . dyn)`. The first `put` of a literal
 ;; chain `(map ':k v ...)` starts a closed literal record.
 (def xa-gtrec-op (hn args_orig arg_vals state dyn)
-  (let* ((op (xa-gtrec-op-name (xa-bi-name hn)))
-         (t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
+  (let* ((op (xa-gtrec-op-name (xa-bi-name hn))) (t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
     (cond
       ((equal op "merge") (xa-gtrec-op-merge (nth 0 arg_vals) (nth 1 arg_vals) state dyn))
       ((and (equal op "put") (null (xa-gtrec-term-p t0)))
@@ -857,8 +822,7 @@
   (let ((d (xa-gtyp-deref cur subst)))
     (if (null (xa-gtrec-term-p d))
       nil
-      (let* ((fv (xa-gtrec-flat d subst))
-             (f (xa-air-opt-bw-head-group (xa-gtrec-f-fields fv) k)))
+      (let* ((fv (xa-gtrec-flat d subst)) (f (xa-air-opt-bw-head-group (xa-gtrec-f-fields fv) k)))
         (if (or (null f) (nth 1 f))
           nil
           (xa-gtrec-mk (xa-gtrec-field-put (xa-gtrec-f-fields fv) k 'has (nth 2 f) nil) (nth 1 fv) (nth 2 fv) (nth 3 fv)))))))
@@ -944,8 +908,7 @@
 ;; Explanation of a record-related mismatch between an actual and an expected type (or nil when neither side is a
 ;; record): missing / extra / optional keys, wrong field types, and maps that prove no record key.
 (def- xa-gtrec-why (ta te subst)
-  (let ((a (xa-gtyp-deref ta subst))
-        (e (xa-gtyp-deref te subst)))
+  (let ((a (xa-gtyp-deref ta subst)) (e (xa-gtyp-deref te subst)))
     (cond
       ((and (pairp e) (equal (car e) "?") (xa-gtrec-term-p (xa-gtyp-deref (nth 1 e) subst)))
        (xa-gtrec-why a (nth 1 e) subst))
@@ -960,8 +923,7 @@
 ;; Raises the precise record mismatch message for an actual/expected pair when one applies (prefixed by the
 ;; checker's usual `Type error in <fn>:`), else returns nil so the caller raises its generic mismatch.
 (def xa-gtrec-raise-why (state ta te subst)
-  (let ((w (xa-gtrec-why ta te subst)))
-    (if (null w) nil (xa-gtrec-err state w))))
+  (let ((w (xa-gtrec-why ta te subst))) (if (null w) nil (xa-gtrec-err state w))))
 
 ;; Rebinds local `vnm` to its `has`-narrowed record type in `env` (unchanged when nothing narrows).
 (def xa-gtrec-narrow-has-env (vnm k env dyn)
@@ -1051,10 +1013,8 @@
 (def xa-air-ptw-seed-est (plist sk acc)
   (if (null plist)
     acc
-    (let* ((p (car plist))
-           (pk (xa-air-ptw-param-kind sk (car p))))
-      (xa-air-ptw-seed-est (cdr plist) sk
-        (if (null pk) acc (put acc (cdr p) (cons pk (cdr p))))))))
+    (let* ((p (car plist)) (pk (xa-air-ptw-param-kind sk (car p))))
+      (xa-air-ptw-seed-est (cdr plist) sk (if (null pk) acc (put acc (cdr p) (cons pk (cdr p))))))))
 
 (def- xa-air-ptw-local-xfer (insts i n st)
   (if (fx>= i n)
@@ -1171,8 +1131,7 @@
 (def- xa-air-ptw-has-ext-tc-p (cs cands ro-fns ext-tc)
   (if (null cs) nil
     (let* ((c (car cs)) (tag (car c)) (cn (car (cdr c))))
-      (if (or (has ext-tc cn)
-              (and (eq tag 'tc) (not (has cands cn)) (not (has ro-fns cn))))
+      (if (or (has ext-tc cn) (and (eq tag 'tc) (not (has cands cn)) (not (has ro-fns cn))))
         t
         (xa-air-ptw-has-ext-tc-p (cdr cs) cands ro-fns ext-tc)))))
 
@@ -1467,11 +1426,7 @@
                (sw (cond ((and (eq (xa-air-v-op-tag a0) 'var) (equal (xa-air-v-op-arg1 a0) ivx)) nil)
                          ((and (eq (xa-air-v-op-tag a1) 'var) (equal (xa-air-v-op-arg1 a1) ivx)) t)
                          (t 'no)))
-               (lo
-                 (cond
-                   ((eq sw 'no) nil)
-                   (sw a0)
-                   (t a1))))
+               (lo (cond ((eq sw 'no) nil) (sw a0) (t a1))))
           (cond
             ((eq sw 'no) (xa-air-usv-find-hdr-cmp fi (fx+ i 1) n ivx valtbl eps))
             ((and (eq (xa-air-v-op-tag lo) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 lo)) (fx= (fxand (xa-air-v-op-arg1 lo) 7) 0))
@@ -1626,12 +1581,10 @@
            (tas (if (null tm) nil (xa-air-term-args tm)))
            (hits (xa-air-usv-brefs-to tas hnm 0 nil)))
       (cond
-        ((null hits)
-         (xa-air-usv-collect-preds blocks (fx+ b 1) nb hnm ent-acc back-acc))
+        ((null hits) (xa-air-usv-collect-preds blocks (fx+ b 1) nb hnm ent-acc back-acc))
         ((and (equal (str (xa-air-term-op tm)) "jump") (fx= (xa-list-len hits) 1))
          (xa-air-usv-collect-preds blocks (fx+ b 1) nb hnm ent-acc (cons (cons b (car hits)) back-acc)))
-        (t
-         (xa-air-usv-collect-preds blocks (fx+ b 1) nb hnm (cons (cons b hits) ent-acc) back-acc))))))
+        (t (xa-air-usv-collect-preds blocks (fx+ b 1) nb hnm (cons (cons b hits) ent-acc) back-acc))))))
 
 ;; Collect all incoming edges targeting `hnm`, including nested `sw-arm` targets (which mark `'sw` so the pass rejects).
 (def- xa-air-usv-brefs-to (tas hnm (idx i64) acc)
@@ -1847,8 +1800,7 @@
   (if (not (xa-air-opt-loop-enabled-p fn)) fn
     (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (blkidx (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
            (nb2 (xa-air-usv-scan-hdrs blocks 0 nb blkidx vt)))
-      (if (null nb2) fn
-        (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn nb2))))))
+      (if (null nb2) fn (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn nb2))))))
 
 (def- xa-air-usv-scan-hdrs ((blocks vec) (b i64) (nb i64) blkidx vt)
   (if (fx>= b nb) nil
@@ -1907,8 +1859,7 @@
 (def- xa-air-s3-try-op0 (opnd def-m uw-m valtbl)
   (cond
     ((eq (xa-air-v-op-tag opnd) 'imm-i)
-     (let ((k (xa-air-v-op-arg1 opnd)))
-       (if (xa-air-s3-fixnum-p k) (list 'imm (fxshr k 3)) nil)))
+     (let ((k (xa-air-v-op-arg1 opnd))) (if (xa-air-s3-fixnum-p k) (list 'imm (fxshr k 3)) nil)))
     ((eq (xa-air-v-op-tag opnd) 'var)
      (let* ((v (xa-air-v-op-arg1 opnd)) (r0 (xa-air-s3-try-rw v def-m uw-m valtbl)))
        (if (not (null r0)) r0
@@ -2227,8 +2178,7 @@
 (def- xa-air-r1-scan-u ((blocks vec) (b i64) (nb i64) insts (i i64) (ni i64) (def-m !map) (dpos-m !map) (s3e-m !map) (s3a-m !map))
   (cond
     ((fx< i ni)
-     (let* ((ins (vec-ref insts i))
-            (ds (xa-air-inst-dsts ins)))
+     (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)))
        (if (not (and (pairp ds) (null (cdr ds))))
          (xa-air-r1-scan-u blocks b nb insts (fx+ i 1) ni def-m dpos-m s3e-m s3a-m)
          (let* ((d0 (car ds))
@@ -2278,8 +2228,7 @@
       ((and (equal op "l.sar") (fx= na 2) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)
             (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 1 as))))
        (let ((k (xa-air-v-op-arg1 (nth 1 as))) (w0 (xa-air-r1-op-sw (nth 0 as) sw-m)))
-         (cons (if (and (fx>= k 1) (fx<= k 63))
-                 (let ((w1 (fx- w0 k))) (if (fx< w1 1) 1 w1)) 64) nil)))
+         (cons (if (and (fx>= k 1) (fx<= k 63)) (let ((w1 (fx- w0 k))) (if (fx< w1 1) 1 w1)) 64) nil)))
       ((and (equal op "l.shr") (fx= na 2) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)
             (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 1 as))))
        (let ((k (xa-air-v-op-arg1 (nth 1 as))))
@@ -2399,9 +2348,7 @@
 (def- xa-air-r1-ucnt-u ((blocks vec) (b i64) (nb i64) (cur-b i64) insts (i i64) (ni i64) tm wl (ucnt !map) (bm !map) (buse-m !map))
   (cond
     ((pairp wl)
-     (let* ((a (car wl))
-            (rem (cdr wl))
-            (tg (xa-air-v-op-tag a)))
+     (let* ((a (car wl)) (rem (cdr wl)) (tg (xa-air-v-op-tag a)))
        (cond
          ((eq tg 'var)
           (let* ((v (xa-air-v-op-arg1 a)) (c (get ucnt v)))
@@ -2420,10 +2367,7 @@
               i
               ni
               tm
-              (cond
-                ((null ba) rem)
-                ((null rem) ba)
-                (t (xa-rev-prepend ba rem)))
+              (cond ((null ba) rem) ((null rem) ba) (t (xa-rev-prepend ba rem)))
               ucnt
               bm
               buse-m)))
@@ -2684,8 +2628,7 @@
       (if (or (null ins) (not (equal (str (xa-air-inst-op ins)) "l.mul"))) nil
         (let ((as (xa-air-inst-args ins)))
           (if (not (fx= (xa-list-len as) 2)) nil
-            (let ((s1 (xa-air-r1-raw-shl3 (nth 1 as) def-m))
-                  (s0 (xa-air-r1-raw-shl3 (nth 0 as) def-m)))
+            (let ((s1 (xa-air-r1-raw-shl3 (nth 1 as) def-m)) (s0 (xa-air-r1-raw-shl3 (nth 0 as) def-m)))
               (cond ((not (null s1)) (cons (nth 0 as) s1))
                     ((not (null s0)) (cons (nth 1 as) s0))
                     (t nil)))))))))
@@ -2703,11 +2646,9 @@
 (def- xa-air-r1-all-sar3-iv ((iv vec) (i i64) (n i64) v) -> bool
   (if (fx>= i n)
     t
-    (let* ((ins (vec-ref iv i))
-           (as (xa-air-inst-args ins)))
+    (let* ((ins (vec-ref iv i)) (as (xa-air-inst-args ins)))
       (cond
-        ((not (xa-air-r1-op-uses-v-p as v))
-         (xa-air-r1-all-sar3-iv iv (fx+ i 1) n v))
+        ((not (xa-air-r1-op-uses-v-p as v)) (xa-air-r1-all-sar3-iv iv (fx+ i 1) n v))
         ((and (equal (str (xa-air-inst-op ins)) "l.sar") (fx= (xa-list-len as) 2)
               (eq (xa-air-v-op-tag (nth 0 as)) 'var) (equal (xa-air-v-op-arg1 (nth 0 as)) v)
               (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (equal (xa-air-v-op-arg1 (nth 1 as)) 3))
@@ -2973,8 +2914,7 @@
 
 (def xa-air-opt-r1-sar3-fn-ex (fn post-p)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn
-    (let* ((f0 (xa-air-r2-s3-factor-fn fn post-p))
-           (f1 (xa-air-opt-r1-sar3-once f0)))
+    (let* ((f0 (xa-air-r2-s3-factor-fn fn post-p)) (f1 (xa-air-opt-r1-sar3-once f0)))
       (if (and (eq f1 f0) (eq f0 fn)) fn (xa-air-opt-r1-sar3-once f1)))))
 
 (def xa-air-opt-r1-sar3-fn (fn) (xa-air-opt-r1-sar3-fn-ex fn nil))

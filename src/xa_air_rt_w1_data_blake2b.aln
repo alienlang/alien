@@ -49,16 +49,11 @@
 
 ;; RFC 7693 Section 2.7 message-word permutation rows 0..9 (rounds 10 and 11 wrap to rows 0 and 1 in the loop).
 (def- xa-air-rt-w1d-b2b-sigma ()
-  '((0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
-    (14 10 4 8 9 15 13 6 1 12 0 2 11 7 5 3)
-    (11 8 12 0 5 2 15 13 10 14 3 6 7 1 9 4)
-    (7 9 3 1 13 12 11 14 2 6 5 10 4 0 15 8)
-    (9 0 5 7 2 4 10 15 14 1 11 12 6 8 3 13)
-    (2 12 6 10 0 11 8 3 4 13 7 5 15 14 1 9)
-    (12 5 1 15 14 13 4 10 0 7 6 3 9 2 8 11)
-    (13 11 7 14 12 1 3 9 5 0 15 4 8 6 2 10)
-    (6 15 14 9 11 3 0 8 12 2 13 7 1 4 10 5)
-    (10 2 8 4 7 6 1 5 15 11 9 14 3 12 13 0)))
+  '((0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) (14 10 4 8 9 15 13 6 1 12 0 2 11 7 5 3)
+    (11 8 12 0 5 2 15 13 10 14 3 6 7 1 9 4) (7 9 3 1 13 12 11 14 2 6 5 10 4 0 15 8)
+    (9 0 5 7 2 4 10 15 14 1 11 12 6 8 3 13) (2 12 6 10 0 11 8 3 4 13 7 5 15 14 1 9)
+    (12 5 1 15 14 13 4 10 0 7 6 3 9 2 8 11) (13 11 7 14 12 1 3 9 5 0 15 4 8 6 2 10)
+    (6 15 14 9 11 3 0 8 12 2 13 7 1 4 10 5) (10 2 8 4 7 6 1 5 15 11 9 14 3 12 13 0)))
 
 ;; Emit one RFC 7693 G(v, a, b, c, d, m[sig[jx]], m[sig[jy]]) quarter-round indexed by public round row `sp`.
 (def- xa-air-rt-w1d-b2b-g (va vb vc vd jx jy)
@@ -83,26 +78,13 @@
     (list 'routine "rt_w1d_blake2b_compress" '((st ptr) (blk i64) (t0 i64) (t1 i64) (f0 i64)) '-> '()
       '(attrs noguard)
       (list 'let*
-        '((bp ptr (i64->ptr blk))
-          (iv ptr (i64->ptr (val->i64 (data "rt_d_blake2b_iv"))))
-          (sp ptr (ptr+ iv 64))
-          (r i64 0)
-          (v0 i64 (load i64 st 0))
-          (v1 i64 (load i64 st 8))
-          (v2 i64 (load i64 st 16))
-          (v3 i64 (load i64 st 24))
-          (v4 i64 (load i64 st 32))
-          (v5 i64 (load i64 st 40))
-          (v6 i64 (load i64 st 48))
-          (v7 i64 (load i64 st 56))
-          (v8 i64 (load i64 iv 0))
-          (v9 i64 (load i64 iv 8))
-          (v10 i64 (load i64 iv 16))
-          (v11 i64 (load i64 iv 24))
-          (v12 i64 (xor (load i64 iv 32) t0))
-          (v13 i64 (xor (load i64 iv 40) t1))
-          (v14 i64 (xor (load i64 iv 48) f0))
-          (v15 i64 (load i64 iv 56)))
+        '((bp ptr (i64->ptr blk)) (iv ptr (i64->ptr (val->i64 (data "rt_d_blake2b_iv"))))
+          (sp ptr (ptr+ iv 64)) (r i64 0) (v0 i64 (load i64 st 0)) (v1 i64 (load i64 st 8))
+          (v2 i64 (load i64 st 16)) (v3 i64 (load i64 st 24)) (v4 i64 (load i64 st 32))
+          (v5 i64 (load i64 st 40)) (v6 i64 (load i64 st 48)) (v7 i64 (load i64 st 56))
+          (v8 i64 (load i64 iv 0)) (v9 i64 (load i64 iv 8)) (v10 i64 (load i64 iv 16))
+          (v11 i64 (load i64 iv 24)) (v12 i64 (xor (load i64 iv 32) t0)) (v13 i64 (xor (load i64 iv 40) t1))
+          (v14 i64 (xor (load i64 iv 48) f0)) (v15 i64 (load i64 iv 56)))
         (list 'while '(< r 12)
           (cons 'progn body)
           '(set! r (+ r 1))
@@ -258,7 +240,7 @@
            (off (+ (* pair pstep) (* word 8)))
            (nm (sym (cat "v" (str i)))))
       (xa-air-rt-w1d-a2-loads (+ i 1) pstep
-        (cons (list nm 'i64 (list 'load 'i64 'base off)) acc)))))
+        (xa-cl3 nm 'i64 (list 'load 'i64 'base off) acc)))))
 
 ;; Build stores writing v0..v15 back to `base` with 128-bit pair stride `pstep` (16 for row, 128 for col).
 (def- xa-air-rt-w1d-a2-stores (i pstep acc)
@@ -269,7 +251,7 @@
            (off (+ (* pair pstep) (* word 8)))
            (nm (sym (cat "v" (str i)))))
       (xa-air-rt-w1d-a2-stores (+ i 1) pstep
-        (cons (list 'store 'i64 'base off nm) acc)))))
+        (xa-cl5 'store 'i64 'base off nm acc)))))
 
 ;; Build one portable 64-bit RFC 9106 Argon2 permutation routine (`rt_w1d_argon2_p_row` or `rt_w1d_argon2_p_col`).
 (def- xa-air-rt-w1d-a2-p-routine (rname pstep)

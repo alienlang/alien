@@ -3,19 +3,14 @@
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;; Tests whether an ASCII byte is a valid leading character for a module name segment (`A-Z`, `a-z`, `_`).
-(def- xa-mod-alpha-p (c)
-  (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (equal c 95)))
+(def- xa-mod-alpha-p (c) (or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (equal c 95)))
 
 ;; Tests whether an ASCII byte is valid after the first character of a module name segment (alphanumeric, `_`, `-`).
-(def- xa-mod-rest-p (c)
-  (or (xa-mod-alpha-p c) (and (>= c 48) (<= c 57)) (equal c 45)))
+(def- xa-mod-rest-p (c) (or (xa-mod-alpha-p c) (and (>= c 48) (<= c 57)) (equal c 45)))
 
 ;; Tail-recursive character check over positions `1..n-1` of a single module name or alias segment.
 (def- xa-mod-valid-seg-loop (s i n)
-  (cond
-    ((>= i n) t)
-    ((xa-mod-rest-p (at s i)) (xa-mod-valid-seg-loop s (+ i 1) n))
-    (t nil)))
+  (cond ((>= i n) t) ((xa-mod-rest-p (at s i)) (xa-mod-valid-seg-loop s (+ i 1) n)) (t nil)))
 
 ;; Validates a single module alias segment (1–64 chars, leading alpha/underscore, rest alphanumeric/`_`/`-`).
 (def- xa-mod-valid-seg-p (s)
@@ -37,22 +32,16 @@
            (xa-mod-valid-name-loop s (+ i 1) n (+ i 1) (+ seg-cnt 1))))
         ((equal i dotstart)
          (if (xa-mod-alpha-p c) (xa-mod-valid-name-loop s (+ i 1) n dotstart seg-cnt) nil))
-        ((xa-mod-rest-p c)
-         (xa-mod-valid-name-loop s (+ i 1) n dotstart seg-cnt))
+        ((xa-mod-rest-p c) (xa-mod-valid-name-loop s (+ i 1) n dotstart seg-cnt))
         (t nil)))))
 
 ;; Validates a module name string (1–64 chars, 1–8 dot-separated identifier segments).
 (def xa-mod-valid-name-p (s)
-  (and (stringp s)
-    (>= (len s) 1)
-    (<= (len s) 64)
-    (xa-mod-valid-name-loop s 0 (len s) 0 1)))
+  (and (stringp s) (>= (len s) 1) (<= (len s) 64) (xa-mod-valid-name-loop s 0 (len s) 0 1)))
 
 ;; Tail-recursively locates the last `/` byte index in a symbol name (or `-1` if unqualified).
 (def xa-mod-last-slash (s i last)
-  (if (>= i (len s))
-    last
-    (xa-mod-last-slash s (+ i 1) (if (equal (at s i) 47) i last))))
+  (if (>= i (len s)) last (xa-mod-last-slash s (+ i 1) (if (equal (at s i) 47) i last))))
 
 ;; Fast-path scan checking whether top-level forms contain any `module` or `import` declarations.
 (def xa-mod-has-forms-p (forms)
@@ -61,9 +50,7 @@
     (let ((f (car forms)))
       (if (and (pairp f) (symbolp (car f)))
         (let ((hn (string-downcase (str (car f)))))
-          (if (or (equal hn "module") (equal hn "import"))
-            t
-            (xa-mod-has-forms-p (cdr forms))))
+          (if (or (equal hn "module") (equal hn "import")) t (xa-mod-has-forms-p (cdr forms))))
         (xa-mod-has-forms-p (cdr forms))))))
 
 ;; Validates that a declared or exported identifier is a symbol without `/` and returns its lowercased name.
@@ -159,11 +146,7 @@
   (if (not (pairp vars))
     (cons defmap adtset)
     (let* ((v (car vars))
-           (vsym
-             (cond
-               ((symbolp v) v)
-               ((pairp v) (car v))
-               (t nil)))
+           (vsym (cond ((symbolp v) v) ((pairp v) (car v)) (t nil)))
            (vn (xa-mod-check-no-slash-sym vsym (cat "variant of " tname)))
            (fspecs (if (symbolp v) nil (cdr v)))
            (_fchk (xa-mod-chk-no-slash-names fspecs))
@@ -188,8 +171,7 @@
         (let ((hn (string-downcase (str (car f)))))
           (cond
             ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type"))
-             (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Type error"))
-                    (tn (nth 0 hinfo)))
+             (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Type error")) (tn (nth 0 hinfo)))
                (xa-mod-prescan-types (cdr body) (xa-avl-put tn (nth 1 hinfo) acc))))
             (t (xa-mod-prescan-types (cdr body) acc))))
         (xa-mod-prescan-types (cdr body) acc)))))
@@ -212,8 +194,7 @@
 ;; Non-throwing parser for a type header (`Name` or `(Name T ...)`) returning `(name . arity)` or nil.
 (def- xa-mod-try-type-hdr (hdr)
   (cond
-    ((and (symbolp hdr) (not (null hdr)) (not (eq hdr t)))
-     (cons (string-downcase (str hdr)) 0))
+    ((and (symbolp hdr) (not (null hdr)) (not (eq hdr t))) (cons (string-downcase (str hdr)) 0))
     ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr))) (not (eq (car hdr) t)))
      (let ((n (xa-mod-sym-list-len (cdr hdr) 0)))
        (if (>= n 0) (cons (string-downcase (str (car hdr))) n) nil)))
@@ -310,8 +291,7 @@
 ;; Updates a module body's field-type declaration table when an unqualified `(import mod ...)` brings types in scope.
 (def- xa-mod-scan-imp-decls (impform mod-exptyps decls)
   (if (and (xa-asm-proper-list-p impform) (pairp (cdr impform)) (symbolp (nth 1 impform)))
-    (let* ((tname (string-downcase (str (nth 1 impform))))
-           (mhit (xa-avl-get tname mod-exptyps)))
+    (let* ((tname (string-downcase (str (nth 1 impform)))) (mhit (xa-avl-get tname mod-exptyps)))
       (if (null mhit)
         decls
         (let* ((opts (xa-mod-scan-imp-opts (cdr (cdr impform)) nil nil nil))
@@ -333,8 +313,7 @@
       (if (and (pairp f) (symbolp (car f)))
         (let ((hn (string-downcase (str (car f)))))
           (cond
-            ((equal hn "module")
-             (error "Module error: nested modules are not allowed"))
+            ((equal hn "module") (error "Module error: nested modules are not allowed"))
             ((equal hn "import")
              (xa-mod-scan-body (cdr body) mname exps defmap typmap adtset
                (xa-mod-scan-imp-decls f mod-exptyps field-decls) mod-exptyps))
@@ -342,10 +321,7 @@
              (if (null (xa-asm-proper-list-p f))
                (error (cat "Module error: invalid export form in module " mname))
                (xa-mod-scan-body (cdr body) mname (xa-mod-add-exports-loop (cdr f) mname exps) defmap typmap adtset field-decls mod-exptyps)))
-            ((or (equal hn "def")
-               (equal hn "def-")
-               (equal hn "defun")
-               (equal hn "defun-local"))
+            ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
              (let* ((hdr (nth 1 f))
                     (nm (if (pairp hdr)
                           (let ((hi (xa-parse-fn-hdr hdr "Function error")))
@@ -426,9 +402,7 @@
         (let ((hn (string-downcase (str (car f)))))
           (cond
             ((equal hn "module")
-             (if (or (null (xa-asm-proper-list-p f))
-                   (null (pairp (cdr f)))
-                   (null (symbolp (nth 1 f))))
+             (if (or (null (xa-asm-proper-list-p f)) (null (pairp (cdr f))) (null (symbolp (nth 1 f))))
                (error "Module error: expected (module name ...)")
                (let ((mname (string-downcase (str (nth 1 f)))))
                  (cond
@@ -448,10 +422,7 @@
                            (mrec (list expmap defmap typmap adtset (xa-mod-macro-names (cdr (cdr f)) nil)
                                    (xa-mod-nt-carriers (cdr (cdr f)) nil))))
                       (xa-mod-collect-loop (cdr forms) (xa-avl-put mname mrec modmap) topdefs toptypes topadt global-decls mod-exptyps)))))))
-            ((or (equal hn "def")
-               (equal hn "def-")
-               (equal hn "defun")
-               (equal hn "defun-local"))
+            ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
              (let* ((hdr (nth 1 f))
                     (nm (if (pairp hdr)
                           (let ((hi (xa-parse-fn-hdr hdr "Function error")))
@@ -504,8 +475,7 @@
           (cond
             ((equal ks ":as")
              (cond
-               ((not (null alias))
-                (error (cat "Module error: duplicate :as option in import of " tname)))
+               ((not (null alias)) (error (cat "Module error: duplicate :as option in import of " tname)))
                ((or (null (pairp (cdr opts))) (null (symbolp (nth 1 opts))))
                 (error (cat "Module error: invalid :as option in import of " tname)))
                (t
@@ -514,9 +484,7 @@
                     (error (cat "Module error: invalid import alias " (str (nth 1 opts))))
                     (xa-mod-parse-imp-opts (cdr (cdr opts)) tname expmap al onlyset hasonly))))))
             ((equal ks ":only")
-             (if (or hasonly
-                   (null (pairp (cdr opts)))
-                   (null (xa-asm-proper-list-p (nth 1 opts))))
+             (if (or hasonly (null (pairp (cdr opts))) (null (xa-asm-proper-list-p (nth 1 opts))))
                (error (cat "Module error: invalid :only option in import of " tname))
                (let ((os (xa-mod-parse-only-list (nth 1 opts) tname expmap nil)))
                  (xa-mod-parse-imp-opts (cdr (cdr opts)) tname expmap alias os t))))
@@ -554,8 +522,7 @@
           (cond
             ((equal ks ":as")
              (cond
-               ((not (null alias))
-                (error (cat "Module error: duplicate :as option in import of " tname)))
+               ((not (null alias)) (error (cat "Module error: duplicate :as option in import of " tname)))
                ((or (null (pairp (cdr opts))) (null (symbolp (nth 1 opts))))
                 (error (cat "Module error: invalid :as option in import of " tname)))
                (t
@@ -564,9 +531,7 @@
                     (error (cat "Module error: invalid import alias " (str (nth 1 opts))))
                     (xa-mod-parse-deferred-imp-opts (cdr (cdr opts)) tname al hasonly))))))
             ((equal ks ":only")
-             (if (or hasonly
-                   (null (pairp (cdr opts)))
-                   (null (xa-asm-proper-list-p (nth 1 opts))))
+             (if (or hasonly (null (pairp (cdr opts))) (null (xa-asm-proper-list-p (nth 1 opts))))
                (error (cat "Module error: invalid :only option in import of " tname))
                (xa-mod-parse-deferred-imp-opts (cdr (cdr opts)) tname alias t)))
             (t (error (cat "Module error: unknown import option " ks)))))))))
@@ -633,27 +598,22 @@
       (let ((mrec (cdr mhit)))
         (if (null (xa-sb-has-p nm (nth 0 mrec)))
           nil
-          (let ((thit (xa-avl-get nm (nth 2 mrec))))
-            (if (null thit) nil (cdr thit))))))))
+          (let ((thit (xa-avl-get nm (nth 2 mrec)))) (if (null thit) nil (cdr thit))))))))
 
 ;; Tests whether a name is recorded as a nullary ADT variant constructor in an `adtset` table.
 (def xa-mod-is-nullary-adt-p (nm adtset)
-  (let ((hit (xa-avl-get nm adtset)))
-    (and (not (null hit)) (eq (cdr hit) 'nullary))))
+  (let ((hit (xa-avl-get nm adtset))) (and (not (null hit)) (eq (cdr hit) 'nullary))))
 
 ;; Checks whether an unqualified name resolves to a local or imported nullary ADT variant (rather than a
 ;; pattern variable).
 (def- xa-mod-is-adt-ctor-p (nm unqual env)
-  (let* ((curmod (nth 0 env))
-         (adtset (nth 3 env))
-         (modmap (nth 6 env)))
+  (let* ((curmod (nth 0 env)) (adtset (nth 3 env)) (modmap (nth 6 env)))
     (if (and (not (null curmod)) (xa-mod-is-nullary-adt-p nm adtset))
       t
       (let ((uhit (xa-avl-get nm unqual)))
         (if (null uhit)
           nil
-          (let* ((tmod (car (cdr uhit)))
-                 (mhit (xa-avl-get tmod modmap)))
+          (let* ((tmod (car (cdr uhit))) (mhit (xa-avl-get tmod modmap)))
             (if (null mhit)
               nil
               (let ((mrec (cdr mhit)))
@@ -678,8 +638,7 @@
                 (sl (xa-mod-last-slash nm 0 -1)))
            (cond
              ((>= sl 0)
-              (let* ((pfx (sub nm 0 sl))
-                     (mem (sub nm (+ sl 1) (len nm))))
+              (let* ((pfx (sub nm 0 sl)) (mem (sub nm (+ sl 1) (len nm))))
                 (if (or (equal (len pfx) 0) (equal (len mem) 0))
                   (error (cat "Module error: invalid qualified symbol " nm))
                   (let ((ahit (xa-avl-get pfx aliases)))
@@ -692,11 +651,9 @@
                            (error (cat "Module error: symbol " (cat mem (cat " is not exported by module " pfx)))))
                           (t
                            (error (cat "Module error: module " (cat pfx (cat " is not imported for " nm)))))))
-                      (let* ((rec (cdr ahit))
-                             (tm (nth 0 rec)))
+                      (let* ((rec (cdr ahit)) (tm (nth 0 rec)))
                         (cond
-                          ((and (pairp (cdr (cdr (cdr rec)))) (nth 3 rec))
-                           (sym (cat tm (cat "/" mem))))
+                          ((and (pairp (cdr (cdr (cdr rec)))) (nth 3 rec)) (sym (cat tm (cat "/" mem))))
                           ((null (xa-sb-has-p mem (nth 2 rec)))
                            (error (cat "Module error: symbol " (cat mem (cat " is not exported by module " tm)))))
                           ((null (xa-sb-has-p mem (nth 1 rec)))
@@ -733,8 +690,7 @@
     ((and (pairp texpr) (symbolp (car texpr)) (equal (string-downcase (str (car texpr))) "dyn") (pairp (cdr texpr))
        (null (cdr (cdr texpr))))
      (xa-mod-rw-type-cont (list (car texpr) (xa-mod-rw-dyn-spec (nth 1 texpr) tpset env)) tpset env kstk))
-    ((and (pairp texpr) (xa-asm-proper-list-p texpr))
-     (xa-mod-rw-type-list texpr tpset env kstk))
+    ((and (pairp texpr) (xa-asm-proper-list-p texpr)) (xa-mod-rw-type-list texpr tpset env kstk))
     (t (xa-mod-rw-type-cont texpr tpset env kstk))))
 
 ;; Qualifies the effect and associated-type binding items of a `dyn` spec (`(= (Assoc) Ty)` qualifies `Assoc`
@@ -765,18 +721,14 @@
 (def- xa-mod-rw-type-cont (val tpset env kstk)
   (if (null kstk)
     val
-    (let* ((fr (car kstk))
-           (rem (cdr kstk))
-           (ndone (cons val (nth 1 fr)))
-           (todo (nth 2 fr)))
+    (let* ((fr (car kstk)) (rem (cdr kstk)) (ndone (cons val (nth 1 fr))) (todo (nth 2 fr)))
       (if (null todo)
         (xa-mod-rw-type-cont (reverse ndone) tpset env rem)
         (xa-mod-rw-type-eval (car todo) tpset env (cons (list 0 ndone (cdr todo)) rem))))))
 
 ;; Entry point qualifying module-scoped type references in a surface type annotation written outside any lexical
 ;; scope (a top-level `type`, an `impl` header); a refinement spec's predicates see only its binder.
-(def xa-mod-rw-type (texpr tpset env)
-  (xa-mod-rw-type-lex texpr tpset env nil))
+(def xa-mod-rw-type (texpr tpset env) (xa-mod-rw-type-lex texpr tpset env nil))
 
 ;; `xa-mod-rw-type` for an annotation written inside lexical scope `lex`: a refinement spec's predicates are qualified
 ;; as expressions with `lex` and the spec binder in scope, so a predicate naming a parameter or enclosing local that
@@ -825,8 +777,7 @@
 (def- xa-mod-rw-rec-items (items tpset env lex acc)
   (if (null (pairp items))
     (xa-rev-prepend acc items)
-    (let* ((a (car items))
-           (n (if (and (pairp a) (xa-asm-proper-list-p a)) (xa-list-len a) 0)))
+    (let* ((a (car items)) (n (if (and (pairp a) (xa-asm-proper-list-p a)) (xa-list-len a) 0)))
       (xa-mod-rw-rec-items (cdr items) tpset env lex
         (cons
           (cond
@@ -861,8 +812,7 @@
 ;; read as a non-atomic base, so a binder sharing any type's name (`p` beside `(struct P ...)`, `str`) turned the spec
 ;; into a type application that qualified the binder or left the module helper unbound.
 (def- xa-mod-rspec-kind (texpr tpset env)
-  (let ((ar (xa-mod-type-arity (car texpr) env))
-        (top (xa-nth-safe 12 env)))
+  (let ((ar (xa-mod-type-arity (car texpr) env)) (top (xa-nth-safe 12 env)))
     (if (and (numberp ar) (> ar 0))
       0
       (let ((m (xa-mod-merge-arities (xa-avl-keys-stk (list top) nil) top (xa-mod-all-types-env env))))
@@ -964,27 +914,21 @@
 ;; True when no tail of a template element list is an unquote hole, the dotted `(values . ,rest)` shape that
 ;; `xa-mtp-type` rewrites as one hole.
 (def- xa-mtp-no-hole-tail-p (xs)
-  (cond
-    ((null (pairp xs)) t)
-    ((xa-mtp-hole-p xs) nil)
-    (t (xa-mtp-no-hole-tail-p (cdr xs)))))
+  (cond ((null (pairp xs)) t) ((xa-mtp-hole-p xs) nil) (t (xa-mtp-no-hole-tail-p (cdr xs)))))
 
 ;; Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
 ;; pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
 (def- xa-mod-pat-eval (pat headp env pvars kstk)
   (cond
     ((and (null headp) (pairp pat) (xa-mpat-rich-p pat)) (xa-mod-pat-rich pat env pvars kstk))
-    ((or (null pat) (eq pat t) (numberp pat) (stringp pat))
-     (xa-mod-pat-cont pat pvars env kstk))
+    ((or (null pat) (eq pat t) (numberp pat) (stringp pat)) (xa-mod-pat-cont pat pvars env kstk))
     ((symbolp pat)
      (let ((sn (string-downcase (str pat))))
        (cond
          ((or (equal sn "_") (equal sn "nil") (equal sn "t") (and (equal sn "else") (null kstk) (null headp)))
           (xa-mod-pat-cont pat pvars env kstk))
-         ((eq headp t)
-          (xa-mod-pat-cont (xa-mod-rw-sym pat nil nil env) pvars env kstk))
-         ((or (>= (xa-mod-last-slash sn 0 -1) 0)
-              (xa-mod-is-adt-ctor-p sn (nth 4 env) env))
+         ((eq headp t) (xa-mod-pat-cont (xa-mod-rw-sym pat nil nil env) pvars env kstk))
+         ((or (>= (xa-mod-last-slash sn 0 -1) 0) (xa-mod-is-adt-ctor-p sn (nth 4 env) env))
           (xa-mod-pat-cont (xa-mod-rw-sym pat nil nil env) pvars env kstk))
          ((and (null (xa-mod-is-nullary-adt-p sn (nth 3 env)))
                (null (xa-avl-get sn (nth 4 env)))
@@ -998,16 +942,12 @@
          (xa-mod-pat-cont pat pvars env kstk)
          (let ((hn (string-downcase (str hd))))
            (cond
-             ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
-              (xa-mod-pat-cont pat pvars env kstk))
+             ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-mod-pat-cont pat pvars env kstk))
              ((null (xa-asm-proper-list-p (cdr pat)))
               (error (if (equal hn "or") "match: invalid or pattern" "match: invalid pattern list")))
              (t
               (let ((nhd
-                      (if (or (equal hn "cons")
-                            (equal hn "vec")
-                            (equal hn "list")
-                            (equal hn "or"))
+                      (if (or (equal hn "cons") (equal hn "vec") (equal hn "list") (equal hn "or"))
                         hd
                         (xa-mod-rw-sym hd nil nil env))))
                 (xa-mod-pat-list (cdr pat) env pvars (cons (list 0 (list nhd)) kstk)))))))))))
@@ -1022,9 +962,7 @@
 (def- xa-mod-pat-rich-slots (slots env lex pvars acc)
   (if (null slots)
     (cons (reverse acc) pvars)
-    (let* ((s (car slots))
-           (k (car s))
-           (v (nth 1 s)))
+    (let* ((s (car slots)) (k (car s)) (v (nth 1 s)))
       (cond
         ((equal k "H") (xa-mod-pat-rich-slots (cdr slots) env lex pvars (cons (xa-mod-rw-sym v nil nil env) acc)))
         ((equal k "P")
@@ -1053,8 +991,7 @@
     (t (cons hd args))))
 
 ;; First `n` elements of a list.
-(def- xa-list-head-n (xs n)
-  (xa-list-head-n-acc xs n nil))
+(def- xa-list-head-n (xs n) (xa-list-head-n-acc xs n nil))
 
 ;; Worker of `xa-list-head-n`.
 (def xa-list-head-n-acc (xs n acc)
@@ -1088,12 +1025,10 @@
 (def- xa-mod-pat-cont (val pvars env kstk)
   (if (null kstk)
     (cons val pvars)
-    (let* ((fr (car kstk))
-           (rem (cdr kstk)))
+    (let* ((fr (car kstk)) (rem (cdr kstk)))
       (if (equal (car fr) 0)
         (xa-mod-pat-cont (xa-append-fast (nth 1 fr) val) pvars env rem)
-        (let* ((ndone (cons val (nth 1 fr)))
-               (todo (nth 2 fr)))
+        (let* ((ndone (cons val (nth 1 fr))) (todo (nth 2 fr)))
           (if (null todo)
             (xa-mod-pat-cont (reverse ndone) pvars env rem)
             (xa-mod-pat-eval (car todo) nil env pvars (cons (list 1 ndone (cdr todo)) rem))))))))
@@ -1141,18 +1076,14 @@
 
 ;; Tests whether `xs` is a proper (nil-terminated) list before module rewriting.
 (def- xa-mod-proper-list-p (xs)
-  (cond
-    ((null xs) t)
-    ((null (pairp xs)) nil)
-    (t (xa-mod-proper-list-p (cdr xs)))))
+  (cond ((null xs) t) ((null (pairp xs)) nil) (t (xa-mod-proper-list-p (cdr xs)))))
 
 ;; Tests whether `xs` is a proper list whose every element is a non-empty proper list (for cond/case/match clauses).
 (def- xa-mod-all-proper-pairs-p (xs)
   (cond
     ((null xs) t)
     ((null (pairp xs)) nil)
-    ((and (pairp (car xs)) (xa-mod-proper-list-p (cdr (car xs))))
-     (xa-mod-all-proper-pairs-p (cdr xs)))
+    ((and (pairp (car xs)) (xa-mod-proper-list-p (cdr (car xs)))) (xa-mod-all-proper-pairs-p (cdr xs)))
     (t nil)))
 
 ;;; Module macro hygiene. A module macro's quasiquote TEMPLATE that can reach the macro's result is code that will
@@ -1180,19 +1111,13 @@
   (xa-set-has hn " equal eq null not pairp symbolp numberp stringp atom length len has map-has str cat format-sexp error = < > <= >= + - * / mod fx= fx< fx> fx<= fx>= fx+ fx- "))
 
 ;; results are (parts of) their arguments: the arguments flow when the call's value does
-(def- xa-mfl-derive-p (hn)
-  (xa-set-has hn " car cdr cadr cddr caar nth first second third rest last "))
+(def- xa-mfl-derive-p (hn) (xa-set-has hn " car cdr cadr cddr caar nth first second third rest last "))
 
 ;; Table-lookup primitives (`assoc`, `member`, `map-get`, `get`) whose quoted key probes do not flow into macro output.
-(def- xa-mfl-lookup-p (hn)
-  (xa-set-has hn " assoc member map-get get "))
+(def- xa-mfl-lookup-p (hn) (xa-set-has hn " assoc member map-get get "))
 
 ;; Pointer-identity (`eq`) list membership check matching AST cons nodes collected by macro-hygiene flow analysis.
-(def- xa-mfl-memq (x xs)
-  (cond
-    ((null xs) nil)
-    ((eq x (car xs)) t)
-    (t (xa-mfl-memq x (cdr xs)))))
+(def- xa-mfl-memq (x xs) (cond ((null xs) nil) ((eq x (car xs)) t) (t (xa-mfl-memq x (cdr xs)))))
 
 ;; Checks whether a symbol appears in the current flowing-names AVL set `fv` during macro-hygiene fixpoint iteration.
 (def- xa-mfl-name-in-p (v fv)
@@ -1200,10 +1125,7 @@
 
 ;; Tests whether any variable in a `bind`/`mv-let` binder list is in the flowing-names set `fv`.
 (def- xa-mfl-names-in-p (vs fv)
-  (cond
-    ((null (pairp vs)) nil)
-    ((xa-mfl-name-in-p (car vs) fv) t)
-    (t (xa-mfl-names-in-p (cdr vs) fv))))
+  (cond ((null (pairp vs)) nil) ((xa-mfl-name-in-p (car vs) fv) t) (t (xa-mfl-names-in-p (cdr vs) fv))))
 
 ;; Recognizes `(quote ...)` forms during macro-hygiene flow analysis.
 (def- xa-mfl-quote-form-p (x)
@@ -1215,28 +1137,21 @@
        (xa-set-has (string-downcase (str (nth 1 x))) " def defun def- defun-local defmacro ")))
 
 ;; Thin recursive dispatch helper invoking `xa-mfl-expr` on a subexpression during macro-hygiene flow analysis.
-(def- xa-mfl-sub (e fl rvfl lex fv acc)
-  (xa-mfl-expr e fl rvfl lex fv acc))
+(def- xa-mfl-sub (e fl rvfl lex fv acc) (xa-mfl-expr e fl rvfl lex fv acc))
 
 ;; Folds `xa-mfl-sub` across an expression list under a uniform flow flag `fl`.
 (def- xa-mfl-list (xs fl rvfl lex fv acc)
-  (if (pairp xs)
-    (xa-mfl-list (cdr xs) fl rvfl lex fv (xa-mfl-sub (car xs) fl rvfl lex fv acc))
-    acc))
+  (if (pairp xs) (xa-mfl-list (cdr xs) fl rvfl lex fv (xa-mfl-sub (car xs) fl rvfl lex fv acc)) acc))
 
 ;; lookup arguments: quoted probes are only compared, the other arguments (the table) flow with the call
 ;; a table that is itself computed (a call) and probed with a quoted key is data: its quoted keys must keep matching the
 ;; plain probe, so it is not a template and the helpers building it keep their run-time values
 ;; Recognizes non-quote call expressions so computed lookup tables probed by quoted keys stay unrewritten data.
-(def- xa-mfl-call-form-p (x)
-  (and (pairp x) (symbolp (car x)) (not (xa-mfl-quote-form-p x))))
+(def- xa-mfl-call-form-p (x) (and (pairp x) (symbolp (car x)) (not (xa-mfl-quote-form-p x))))
 
 ;; Checks whether any argument to a lookup call is a quoted probe literal.
 (def- xa-mfl-any-quote-p (xs)
-  (cond
-    ((not (pairp xs)) nil)
-    ((xa-mfl-quote-form-p (car xs)) t)
-    (t (xa-mfl-any-quote-p (cdr xs)))))
+  (cond ((not (pairp xs)) nil) ((xa-mfl-quote-form-p (car xs)) t) (t (xa-mfl-any-quote-p (cdr xs)))))
 
 ;; Propagates macro-hygiene flow to lookup table arguments while excluding quoted probes and computed tables
 ;; probed by quotes.
@@ -1264,10 +1179,7 @@
 (def- xa-mfl-qq-loop (stk fl rvfl lex fv acc)
   (if (null stk)
     acc
-    (let* ((top (car stk))
-           (q (car top))
-           (depth (cdr top))
-           (rem (cdr stk)))
+    (let* ((top (car stk)) (q (car top)) (depth (cdr top)) (rem (cdr stk)))
       (if (null (pairp q))
         (xa-mfl-qq-loop rem fl rvfl lex fv acc)
         (let* ((hd (car q))
@@ -1324,8 +1236,7 @@
 (def xa-mfl-bind-sym (p lex)
   (let ((s (if (pairp p) (car p) p)))
     (if (and (symbolp s) (not (null s)))
-      (let ((sn (string-downcase (str s))))
-        (if (xa-str-in sn "_" "&rest") lex (xa-avl-put sn t lex)))
+      (let ((sn (string-downcase (str s)))) (if (xa-str-in sn "_" "&rest") lex (xa-avl-put sn t lex)))
       lex)))
 
 ;; Adds parameter names (bare symbols, typed `(name T)` pairs, or dotted rest tails) into `lex`.
@@ -1340,8 +1251,7 @@
 (def xa-mfl-add-bnds (bnds lex)
   (if (null (pairp bnds))
     lex
-    (let ((b (car bnds)))
-      (xa-mfl-add-bnds (cdr bnds) (xa-mfl-bind-sym (if (pairp b) (car b) nil) lex)))))
+    (let ((b (car bnds))) (xa-mfl-add-bnds (cdr bnds) (xa-mfl-bind-sym (if (pairp b) (car b) nil) lex)))))
 
 ;; Builds reversed `(bnd . lex)` pairs for sequential `let*`/`if-some` bindings together with the final body `lex`.
 (def- xa-mfl-letstar-prep (bnds lex rev)
@@ -1380,12 +1290,10 @@
 (def- xa-mfl-app-args (ps args fl rvfl lex fv acc)
   (cond
     ((null (pairp args)) acc)
-    ((symbolp ps)
-     (xa-mfl-list args (and fl (xa-mfl-name-in-p ps fv)) rvfl lex fv acc))
+    ((symbolp ps) (xa-mfl-list args (and fl (xa-mfl-name-in-p ps fv)) rvfl lex fv acc))
     ((null (pairp ps)) (xa-mfl-list args fl rvfl lex fv acc))
     (t
-     (let* ((p (car ps))
-            (s (if (pairp p) (car p) p)))
+     (let* ((p (car ps)) (s (if (pairp p) (car p) p)))
        (if (and (symbolp s) (not (null s)) (equal (string-downcase (str s)) "&rest"))
          (let ((rs (if (pairp (cdr ps)) (car (cdr ps)) nil)))
            (xa-mfl-list args (and fl (xa-mfl-name-in-p rs fv)) rvfl lex fv acc))
@@ -1402,16 +1310,11 @@
 
 ;; True when any string in `ks` is present in `fv`.
 (def- xa-mfl-some-in-p (ks fv)
-  (cond
-    ((null ks) nil)
-    ((not (null (xa-sb-has-p (car ks) fv))) t)
-    (t (xa-mfl-some-in-p (cdr ks) fv))))
+  (cond ((null ks) nil) ((not (null (xa-sb-has-p (car ks) fv))) t) (t (xa-mfl-some-in-p (cdr ks) fv))))
 
 ;; Explicit-stack check returning true when any variable bound by a `match`/`if-match` pattern is in `fv`.
 (def- xa-mfl-pat-in-fv-p (stk fv)
-  (if (null fv)
-    nil
-    (xa-mfl-some-in-p (xa-avl-keys-stk (list (xa-mtp-pat-syms stk nil)) nil) fv)))
+  (if (null fv) nil (xa-mfl-some-in-p (xa-avl-keys-stk (list (xa-mtp-pat-syms stk nil)) nil) fv)))
 
 ;; True when any clause pattern in a `match` binds a variable currently in `fv`.
 (def- xa-mfl-match-in-fv-p (cls fv)
@@ -1447,11 +1350,8 @@
     (let ((f (car forms)))
       (xa-mod-nt-carriers (cdr forms)
         (if (xa-nt-carrier-p f)
-          (let* ((hdr (nth 1 f))
-                 (h (if (pairp hdr) (car hdr) hdr)))
-            (if (and (symbolp h) (not (null h)))
-              (xa-avl-put (string-downcase (str h)) t acc)
-              acc))
+          (let* ((hdr (nth 1 f)) (h (if (pairp hdr) (car hdr) hdr)))
+            (if (and (symbolp h) (not (null h))) (xa-avl-put (string-downcase (str h)) t acc) acc))
           acc)))))
 
 ;; Classifies call head `hn` for `xa-mfl-call` and `xa-mfl-thread-step`, returning `(isloc ismac isopq fl1)`.
@@ -1477,8 +1377,7 @@
          (acc1 (if (and fl1 (not (null hd)))
                  (if isloc
                    (cons hn acc)
-                   (let ((a0 (cons e (cons hn acc))))
-                     (if rvfl (cons (cat "R" hn) a0) a0)))
+                   (let ((a0 (cons e (cons hn acc)))) (if rvfl (cons (cat "R" hn) a0) a0)))
                  acc)))
     (cond
       ((or isloc ismac) (xa-mfl-list tl fl1 rvfl1 lex fv acc1))
@@ -1507,8 +1406,7 @@
             (pfl (cond ((or isloc (nth 1 hf)) fl1) ((xa-mfl-consume-p hn) nil) (t fl1))))
        (cons pfl acc1)))
     ((pairp s)
-     (let ((hd (car s))
-           (args (cdr s)))
+     (let ((hd (car s)) (args (cdr s)))
        (cond
          ((and (symbolp hd) (not (null hd)))
           (let* ((hn (string-downcase (str hd)))
@@ -1553,20 +1451,15 @@
      (if (not (null e))
        (let* ((sn (string-downcase (str e)))
               (rvh (xa-sb-get-val " RVH" fv))
-              (inrv (and (not (null rvh))
-                         (null (xa-sb-has-p sn lex))
-                         (not (null (xa-sb-has-p sn rvh))))))
+              (inrv (and (not (null rvh)) (null (xa-sb-has-p sn lex)) (not (null (xa-sb-has-p sn rvh))))))
          (if (or fl inrv)
            (let ((acc1 (cons sn acc)))
-             (if (and (null (xa-sb-has-p sn lex)) (or rvfl inrv))
-               (cons (cat "R" sn) acc1)
-               acc1))
+             (if (and (null (xa-sb-has-p sn lex)) (or rvfl inrv)) (cons (cat "R" sn) acc1) acc1))
            acc))
        acc))
     ((null (pairp e)) acc)
     (t
-     (let ((hd (car e))
-           (tl (cdr e)))
+     (let ((hd (car e)) (tl (cdr e)))
        (if (null (symbolp hd))
          (if (and (pairp hd) (symbolp (car hd)) (not (null (car hd)))
                   (equal (string-downcase (str (car hd))) "lambda")
@@ -1648,8 +1541,7 @@
                   (xa-mfl-sub (car tl) (and bfl2 (xa-mfl-match-in-fv-p (cdr tl) fv)) rvfl lex fv acc2))
                 acc))
              ((equal hn "recv-match") (xa-mfl-match-clauses tl t fl rvfl lex fv acc))
-             ((equal hn "pack-dyn")
-              (if (pairp tl) (xa-mfl-list (cdr tl) fl rvfl lex fv acc) acc))
+             ((equal hn "pack-dyn") (if (pairp tl) (xa-mfl-list (cdr tl) fl rvfl lex fv acc) acc))
              ((equal hn "->>")
               (if (pairp tl) (xa-mfl-thread (reverse (cdr tl)) (car tl) fl rvfl lex fv acc) acc))
              ((equal hn "catch-return") (xa-mfl-list tl fl fl lex fv acc))
@@ -1687,10 +1579,7 @@
 
 ;; Fast-path check reporting whether a module defines at least one `defmacro` needing hygiene flow analysis.
 (def- xa-mfl-has-macro-p (specs)
-  (cond
-    ((null specs) nil)
-    ((car (car specs)) t)
-    (t (xa-mfl-has-macro-p (cdr specs)))))
+  (cond ((null specs) nil) ((car (car specs)) t) (t (xa-mfl-has-macro-p (cdr specs)))))
 
 ;; Adds newly discovered flowing variable and helper names from a pass accumulator into the `fv` AVL set.
 (def- xa-mfl-grow (acc fv)
@@ -1723,8 +1612,7 @@
   (if (null specs)
     acc
     (let ((sp (car specs)))
-      (xa-mfl-macro-bodies (cdr specs)
-        (if (nth 0 sp) (cons (list (nth 2 sp) (nth 3 sp) nil) acc) acc)))))
+      (xa-mfl-macro-bodies (cdr specs) (if (nth 0 sp) (cons (list (nth 2 sp) (nth 3 sp) nil) acc) acc)))))
 
 ;; Pushes `(body params rvfl)` worklist items for every `(body . params)` entry in `hbs` onto `wl`.
 (def- xa-mfl-push-hitems (hbs rvfl wl)
@@ -1734,11 +1622,8 @@
 
 ;; Iterates per-body local flow fixpoint for `body` under `rvfl` and initial parameter scope `lex`.
 (def- xa-mfl-spec-fix-loop (body rvfl lex lv)
-  (let* ((acc (xa-mfl-body-loop body rvfl lex lv nil))
-         (nlv (xa-mfl-grow acc lv)))
-    (if (eq nlv lv)
-      (cons lv (xa-mfl-nodes acc nil))
-      (xa-mfl-spec-fix-loop body rvfl lex nlv))))
+  (let* ((acc (xa-mfl-body-loop body rvfl lex lv nil)) (nlv (xa-mfl-grow acc lv)))
+    (if (eq nlv lv) (cons lv (xa-mfl-nodes acc nil)) (xa-mfl-spec-fix-loop body rvfl lex nlv))))
 
 ;; Runs a per-function/macro local fixpoint over `(body params rvfl)` so local variable names never bleed across macros.
 (def- xa-mfl-spec-fix (item lv)
@@ -1784,20 +1669,16 @@
          (or (equal hn "unquote") (equal hn "unquote-splicing")))))
 
 ;; Rewrites the expression inside a macro-template `,x` or `,@x` hole in the defining macro's lexical environment.
-(def- xa-mtp-hole (x mlex env)
-  (list (car x) (xa-mod-rw-expr (nth 1 x) mlex env)))
+(def- xa-mtp-hole (x mlex env) (list (car x) (xa-mod-rw-expr (nth 1 x) mlex env)))
 
 ;; template data / unsupported shapes: nothing is renamed, only unquote holes are processed
-(def- xa-mtp-opaque (f mlex env)
-  (xa-mod-rw-qq-eval f 0 mlex env nil))
+(def- xa-mtp-opaque (f mlex env) (xa-mod-rw-qq-eval f 0 mlex env nil))
 
 ;; Qualifies a free symbol inside a macro template while leaving unrecognized pre-qualified `other/name`
 ;; symbols untouched.
 (def- xa-mtp-sym (s sc env)
-  (let* ((nm (string-downcase (str s)))
-         (sl (xa-mod-last-slash nm 0 -1)))
-    (if (and (>= sl 0)
-             (or (<= sl 0) (null (xa-sb-has-p (sub nm 0 sl) (nth 5 env)))))
+  (let* ((nm (string-downcase (str s))) (sl (xa-mod-last-slash nm 0 -1)))
+    (if (and (>= sl 0) (or (<= sl 0) (null (xa-sb-has-p (sub nm 0 sl) (nth 5 env)))))
       s
       (xa-mod-rw-sym s sc nil env))))
 
@@ -1809,8 +1690,7 @@
       sc)))
 
 ;; Thin dispatch helper invoking `xa-mtp-expr-tp` on a template subform with the active type-parameter set.
-(def- xa-mtp-sub (f sc mlex env tpset)
-  (xa-mtp-expr-tp f sc mlex env tpset))
+(def- xa-mtp-sub (f sc mlex env tpset) (xa-mtp-expr-tp f sc mlex env tpset))
 
 ;; Rewrites a template list element-by-element while preserving improper tails and unquote-tail holes.
 (def- xa-mtp-list-loop (xs sc mlex env tpset acc)
@@ -1821,8 +1701,7 @@
     (t (xa-mtp-list-loop (cdr xs) sc mlex env tpset (cons (xa-mtp-sub (car xs) sc mlex env tpset) acc)))))
 
 ;; Entry point rewriting all elements of a code list inside a macro quasiquote template.
-(def- xa-mtp-list (xs sc mlex env tpset)
-  (xa-mtp-list-loop xs sc mlex env tpset nil))
+(def- xa-mtp-list (xs sc mlex env tpset) (xa-mtp-list-loop xs sc mlex env tpset nil))
 
 ;; names a (proper) parameter / variable list binds; nil when the shape is not a plain list of symbols,
 ;; typed pairs (name type [default]) and unquote holes
@@ -1845,16 +1724,12 @@
 (def- xa-mtp-type-sym (s tpset env)
   (let ((raw (str s)))
     (if (and (> (len raw) 1) (or (equal (at raw 0) 33) (equal (at raw 0) 38)))
-      (let* ((rlow (string-downcase (sub raw 1 (len raw))))
-             (sl (xa-mod-last-slash rlow 0 -1)))
-        (if (and (>= sl 0)
-                 (or (<= sl 0) (null (xa-sb-has-p (sub rlow 0 sl) (nth 5 env)))))
+      (let* ((rlow (string-downcase (sub raw 1 (len raw)))) (sl (xa-mod-last-slash rlow 0 -1)))
+        (if (and (>= sl 0) (or (<= sl 0) (null (xa-sb-has-p (sub rlow 0 sl) (nth 5 env)))))
           s
           (xa-nt-mod-rw-prefixed s tpset env)))
-      (let* ((nm (string-downcase raw))
-             (sl (xa-mod-last-slash nm 0 -1)))
-        (if (and (>= sl 0)
-                 (or (<= sl 0) (null (xa-sb-has-p (sub nm 0 sl) (nth 5 env)))))
+      (let* ((nm (string-downcase raw)) (sl (xa-mod-last-slash nm 0 -1)))
+        (if (and (>= sl 0) (or (<= sl 0) (null (xa-sb-has-p (sub nm 0 sl) (nth 5 env)))))
           s
           (xa-mod-rw-sym s tpset t env))))))
 
@@ -1897,8 +1772,7 @@
 ;; routing unquote holes at any depth through `xa-mtp-hole` in the macro's lexical environment.
 (def- xa-mtp-type-eval (texpr tpset mlex env kstk)
   (cond
-    ((xa-mtp-hole-p texpr)
-     (xa-mtp-type-cont (xa-mtp-hole texpr mlex env) tpset mlex env kstk))
+    ((xa-mtp-hole-p texpr) (xa-mtp-type-cont (xa-mtp-hole texpr mlex env) tpset mlex env kstk))
     ((and (symbolp texpr) (not (null texpr)))
      (xa-mtp-type-cont (xa-mtp-type-sym texpr tpset env) tpset mlex env kstk))
     ((and (pairp texpr) (symbolp (car texpr)) (not (null (car texpr)))
@@ -1906,32 +1780,24 @@
           (null (xa-sb-has-p "dyn" tpset))
           (pairp (cdr texpr)) (null (cdr (cdr texpr))))
      (xa-mtp-type-cont (list (car texpr) (xa-mtp-dyn-spec (nth 1 texpr) tpset mlex env)) tpset mlex env kstk))
-    ((pairp texpr)
-     (xa-mtp-type-eval (car texpr) tpset mlex env (cons (list 0 nil (cdr texpr)) kstk)))
+    ((pairp texpr) (xa-mtp-type-eval (car texpr) tpset mlex env (cons (list 0 nil (cdr texpr)) kstk)))
     (t (xa-mtp-type-cont texpr tpset mlex env kstk))))
 
 ;; Continuation step of `xa-mtp-type-eval` rebuilding rewritten compound template type lists and unquote tails.
 (def- xa-mtp-type-cont (val tpset mlex env kstk)
   (if (null kstk)
     val
-    (let* ((fr (car kstk))
-           (rem (cdr kstk))
-           (ndone (cons val (nth 1 fr)))
-           (todo (nth 2 fr)))
+    (let* ((fr (car kstk)) (rem (cdr kstk)) (ndone (cons val (nth 1 fr))) (todo (nth 2 fr)))
       (cond
-        ((null todo)
-         (xa-mtp-type-cont (reverse ndone) tpset mlex env rem))
+        ((null todo) (xa-mtp-type-cont (reverse ndone) tpset mlex env rem))
         ((xa-mtp-hole-p todo)
          (xa-mtp-type-cont (xa-obj-wasm-bs ndone (xa-mtp-hole todo mlex env)) tpset mlex env rem))
-        ((null (pairp todo))
-         (xa-mtp-type-cont (xa-obj-wasm-bs ndone todo) tpset mlex env rem))
-        (t
-         (xa-mtp-type-eval (car todo) tpset mlex env (cons (list 0 ndone (cdr todo)) rem)))))))
+        ((null (pairp todo)) (xa-mtp-type-cont (xa-obj-wasm-bs ndone todo) tpset mlex env rem))
+        (t (xa-mtp-type-eval (car todo) tpset mlex env (cons (list 0 ndone (cdr todo)) rem)))))))
 
 ;; Rewrites a template type annotation recursively so unquote holes at any depth run in the macro's lexical
 ;; environment while non-hole type names are module-qualified with `tpset` left unprefixed.
-(def- xa-mtp-type (texpr tpset mlex env)
-  (xa-mtp-type-eval texpr tpset mlex env nil))
+(def- xa-mtp-type (texpr tpset mlex env) (xa-mtp-type-eval texpr tpset mlex env nil))
 
 ;; Collects literal parameter binders before any refinement is rewritten, leaving unquote holes opaque.
 (def- xa-mtp-params-scope (ps sc)
@@ -1961,15 +1827,13 @@
 
 ;; Returns the rewritten binder list and its full lexical scope for the template's body and contracts.
 (def- xa-mtp-params (ps sc mlex env tpset)
-  (let ((psc (xa-mtp-params-scope ps sc)))
-    (cons (xa-mtp-params-loop ps psc mlex env tpset nil) psc)))
+  (let ((psc (xa-mtp-params-scope ps sc))) (cons (xa-mtp-params-loop ps psc mlex env tpset nil) psc)))
 
 ;; Rewrites a `(lambda params [-> ret] body...)` form inside a macro template with parameter scoping, falling back to
 ;; opaque on exotic shapes.
 (def- xa-mtp-lambda (f sc mlex env tpset)
   (if (and (pairp (cdr f)) (xa-mtp-params-ok (nth 1 f)))
-    (let* ((pr (xa-mtp-params (nth 1 f) sc mlex env tpset))
-           (rest (cdr (cdr f))))
+    (let* ((pr (xa-mtp-params (nth 1 f) sc mlex env tpset)) (rest (cdr (cdr f))))
       (if (xa-defun-has-ret-p rest)
         (cons (car f) (cons (car pr) (cons '-> (cons (xa-mtp-ret (nth 1 rest) (cdr pr) mlex env tpset)
                                                   (xa-mtp-list (cdr (cdr rest)) (cdr pr) mlex env tpset)))))
@@ -1989,24 +1853,18 @@
 
 ;; Tests that every element of a proper list is a non-nil symbol (template generic type parameters).
 (def xa-mtp-syms-p (xs)
-  (cond
-    ((null xs) t)
-    ((and (symbolp (car xs)) (not (null (car xs)))) (xa-mtp-syms-p (cdr xs)))
-    (t nil)))
+  (cond ((null xs) t) ((and (symbolp (car xs)) (not (null (car xs)))) (xa-mtp-syms-p (cdr xs))) (t nil)))
 
 ;; Explicit-stack predicate detecting whether a template return-annotation subform mentions `result` outside
 ;; quoted data and unquote holes.
 (def- xa-mtp-mentions-result-p (stk)
   (if (null stk)
     nil
-    (let* ((expr (car stk))
-           (rem (cdr stk)))
+    (let* ((expr (car stk)) (rem (cdr stk)))
       (cond
         ((xa-mtp-hole-p expr) (xa-mtp-mentions-result-p rem))
         ((symbolp expr)
-         (if (equal (string-downcase (str expr)) "result")
-           t
-           (xa-mtp-mentions-result-p rem)))
+         (if (equal (string-downcase (str expr)) "result") t (xa-mtp-mentions-result-p rem)))
         ((pairp expr)
          (let ((hd (car expr)))
            (if (and (symbolp hd)
@@ -2247,15 +2105,13 @@
          (xa-mtp-pat-syms (cdr stk) sc)
          (xa-mtp-pat-syms (cdr stk) (xa-avl-put s t sc)))))
     ((pairp (car stk))
-     (let ((p (car stk))
-           (rem (cdr stk)))
+     (let ((p (car stk)) (rem (cdr stk)))
        (if (and (symbolp (car p)) (not (null (car p))))
          (let ((hs (string-downcase (str (car p)))))
            (cond
              ((or (equal hs "quote") (equal hs "__xa_vec_lit")) (xa-mtp-pat-syms rem sc))
              ((or (equal hs "unquote") (equal hs "unquote-splicing")) (xa-mtp-pat-syms rem sc))
-             ((and (equal hs ":") (pairp (cdr p)))
-              (xa-mtp-pat-syms (cons (car (cdr p)) rem) sc))
+             ((and (equal hs ":") (pairp (cdr p))) (xa-mtp-pat-syms (cons (car (cdr p)) rem) sc))
              ((and (> (len hs) 1) (equal (at hs 0) 58))
               (cond
                 ((null (cdr p))
@@ -2312,8 +2168,7 @@
     ((symbolp pat)
      (let ((sn (string-downcase (str pat))))
        (if (and (not (null pat)) (null (xa-set-has sn " _ nil t "))
-                (or (>= (xa-mod-last-slash sn 0 -1) 0)
-                    (xa-mod-is-adt-ctor-p sn (nth 4 env) env)))
+                (or (>= (xa-mod-last-slash sn 0 -1) 0) (xa-mod-is-adt-ctor-p sn (nth 4 env) env)))
          (xa-mtp-sym pat nil env)
          pat)))
     ((null (pairp pat)) pat)
@@ -2341,8 +2196,7 @@
     sc
     (let ((sn (car ks)))
       (xa-mtp-add-hole-binders (cdr ks)
-        (if (or (>= (xa-mod-last-slash sn 0 -1) 0)
-                (xa-mod-is-adt-ctor-p sn (nth 4 env) env))
+        (if (or (>= (xa-mod-last-slash sn 0 -1) 0) (xa-mod-is-adt-ctor-p sn (nth 4 env) env))
           sc
           (xa-avl-put sn t sc))
         env))))
@@ -2382,18 +2236,14 @@
   (let ((r (xa-mtp-sym s sc env)))
     (if (and (symbolp r) (eq r s) (not (null s)))
       (let ((nm (string-downcase (str s))))
-        (if (and (null (xa-sb-has-p nm sc))
-                 (xa-mtp-shielded-bi-p nm))
-          (sym (cat "__xa_b_" nm))
-          r))
+        (if (and (null (xa-sb-has-p nm sc)) (xa-mtp-shielded-bi-p nm)) (sym (cat "__xa_b_" nm)) r))
       r)))
 
 ;; Rewrites a template `if-some` or `when-some` form with sequential binder scoping over `then`/body only (not `else`).
 (def- xa-mtp-some-form (f is-if sc mlex env tpset)
   (if (null (pairp (cdr f)))
     (xa-mtp-opaque f mlex env)
-    (let ((spec (nth 1 f))
-          (rest (cdr (cdr f))))
+    (let ((spec (nth 1 f)) (rest (cdr (cdr f))))
       (cond
         ((xa-mtp-hole-p spec)
          (cons (car f) (cons (xa-mtp-hole spec mlex env) (xa-mtp-list rest sc mlex env tpset))))
@@ -2407,8 +2257,7 @@
                                          (xa-mtp-list (cdr rest) sc mlex env tpset))))
              (cons (car f) (cons nspec (xa-mtp-list rest bsc mlex env tpset))))))
         ((and (pairp spec) (xa-mtp-bnds-ok spec))
-         (let* ((br (xa-mtp-bnds-loop spec sc t sc mlex env tpset nil))
-                (bsc (cdr br)))
+         (let* ((br (xa-mtp-bnds-loop spec sc t sc mlex env tpset nil)) (bsc (cdr br)))
            (if (and is-if (pairp rest))
              (cons (car f) (cons (car br) (cons (xa-mtp-sub (car rest) bsc mlex env tpset)
                                             (xa-mtp-list (cdr rest) sc mlex env tpset))))
@@ -2436,10 +2285,7 @@
 ;; type annotations and leaving binders, quotes, and decls intact.
 (def- xa-mtp-expr-tp (f sc mlex env tpset)
   (cond
-    ((null (pairp f))
-     (if (and (symbolp f) (not (null f)))
-       (xa-mtp-sym f sc env)
-       f))
+    ((null (pairp f)) (if (and (symbolp f) (not (null f))) (xa-mtp-sym f sc env) f))
     ((xa-mtp-hole-p f) (xa-mtp-hole f mlex env))
     ((null (xa-asm-proper-list-p f)) (xa-mtp-opaque f mlex env))
     ((null (symbolp (car f))) (xa-mtp-list f sc mlex env tpset))
@@ -2455,8 +2301,7 @@
          ((or (equal hn "if-match") (equal hn "when-match")) (xa-mtp-ifmatch-form f (equal hn "if-match") sc mlex env tpset))
          ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local") (equal hn "defmacro"))
           (xa-mtp-def f sc mlex env tpset))
-         ((equal hn "cond")
-          (cons (car f) (xa-mtp-cond-cls (cdr f) sc mlex env tpset nil)))
+         ((equal hn "cond") (cons (car f) (xa-mtp-cond-cls (cdr f) sc mlex env tpset nil)))
          ((equal hn "case")
           (if (pairp (cdr f))
             (cons (car f)
@@ -2469,8 +2314,7 @@
               (cons (xa-mtp-sub (nth 1 f) sc mlex env tpset)
                 (xa-mtp-match-cls (cdr (cdr f)) nil sc mlex env tpset nil)))
             f))
-         ((equal hn "recv-match")
-          (cons (car f) (xa-mtp-match-cls (cdr f) t sc mlex env tpset nil)))
+         ((equal hn "recv-match") (cons (car f) (xa-mtp-match-cls (cdr f) t sc mlex env tpset nil)))
          ((and (equal hn "pack-dyn") (null (xa-sb-has-p "pack-dyn" sc))
                (pairp (cdr f)) (pairp (cdr (cdr f))) (null (cdr (cdr (cdr f)))))
           (cons (car f)
@@ -2480,12 +2324,10 @@
               (equal hn "__xa_while") (equal hn "catch-return") (equal hn "return-val")
               (equal hn "values") (equal hn "with-arena") (equal hn "future") (equal hn "->>"))
           (cons (car f) (xa-mtp-list (cdr f) sc mlex env tpset)))
-         (t
-          (cons (xa-mtp-call-head (car f) sc env) (xa-mtp-list (cdr f) sc mlex env tpset))))))))
+         (t (cons (xa-mtp-call-head (car f) sc env) (xa-mtp-list (cdr f) sc mlex env tpset))))))))
 
 ;; Entry point for scope-aware macro-template expression walking with an initially empty type-parameter set.
-(def- xa-mtp-expr (f sc mlex env)
-  (xa-mtp-expr-tp f sc mlex env nil))
+(def- xa-mtp-expr (f sc mlex env) (xa-mtp-expr-tp f sc mlex env nil))
 
 ;; names a template defines itself (def/defun/defmacro heads at any depth): they belong to the use site
 (def- xa-mtp-def-names (stk sc)
@@ -2505,8 +2347,7 @@
 
 ;; Entry point for template hygiene rewriting; pre-seeds scope with names defined by the template so they
 ;; stay use-site local.
-(def- xa-mod-tpl-root (form mlex env)
-  (xa-mtp-expr form (xa-mtp-def-names (list form) nil) mlex env))
+(def- xa-mod-tpl-root (form mlex env) (xa-mtp-expr form (xa-mtp-def-names (list form) nil) mlex env))
 
 ;; Element-by-element quasiquote rewriter for `__xa_vec_lit` bodies so literal `unquote`/`quasiquote` symbols
 ;; inside vectors never hijack the tail spine.
@@ -2520,8 +2361,7 @@
 (def- xa-mod-rw-qq-eval (form depth lex env kstk)
   (if (null (pairp form))
     (xa-mod-rw-qq-cont form lex env kstk)
-    (let* ((hd (car form))
-           (tl (cdr form)))
+    (let* ((hd (car form)) (tl (cdr form)))
       (cond
         ((and (symbolp hd) (equal (string-downcase (str hd)) "__xa_vec_lit"))
          (xa-mod-rw-qq-vec tl depth lex env (cons (list 1 hd) kstk)))
@@ -2532,9 +2372,7 @@
          (if (equal depth 0)
            (xa-mod-rw-qq-cont (list hd (xa-mod-rw-expr (car tl) lex env)) lex env kstk)
            (xa-mod-rw-qq-eval (car tl) (- depth 1) lex env (cons (list 2 hd) kstk))))
-        ((and (symbolp hd)
-              (equal (string-downcase (str hd)) "quasiquote")
-              (pairp tl) (null (cdr tl)))
+        ((and (symbolp hd) (equal (string-downcase (str hd)) "quasiquote") (pairp tl) (null (cdr tl)))
          (xa-mod-rw-qq-eval (car tl) (+ depth 1) lex env (cons (list 2 hd) kstk)))
         (t (xa-mod-rw-qq-eval hd depth lex env (cons (list 0 tl depth) kstk)))))))
 
@@ -2542,9 +2380,7 @@
 (def- xa-mod-rw-qq-cont (val lex env kstk)
   (if (null kstk)
     val
-    (let* ((fr (car kstk))
-           (rem (cdr kstk))
-           (kind (car fr)))
+    (let* ((fr (car kstk)) (rem (cdr kstk)) (kind (car fr)))
       (cond
         ((equal kind 0) (xa-mod-rw-qq-eval (nth 1 fr) (nth 2 fr) lex env (cons (list 1 val) rem)))
         ((equal kind 1) (xa-mod-rw-qq-cont (cons (nth 1 fr) val) lex env rem))
@@ -2572,11 +2408,9 @@
      (if (symbolp expr)
        (xa-mod-rw-expr-cont (xa-mod-rw-csym expr lex env t) lex env kstk)
        (xa-mod-rw-expr-cont expr lex env kstk)))
-    ((null (xa-mod-proper-list-p (cdr expr)))
-     (xa-mod-rw-expr-cont expr lex env kstk))
+    ((null (xa-mod-proper-list-p (cdr expr))) (xa-mod-rw-expr-cont expr lex env kstk))
     (t
-     (let* ((hd (car expr))
-            (args (cdr expr)))
+     (let* ((hd (car expr)) (args (cdr expr)))
       (if (null (symbolp hd))
         (xa-mod-rw-expr-list expr lex env kstk)
         (let ((hn (string-downcase (str hd))))
@@ -2598,19 +2432,16 @@
                      (xa-mod-rw-qq-eval (car args) 0 lex env nil)))
                  lex env kstk)
                (error "Malformed quasiquote: expects 1 argument")))
-            ((equal hn "module")
-             (error "Module error: module must be at top level"))
+            ((equal hn "module") (error "Module error: module must be at top level"))
             ((equal hn "import")
              (error "Module error: (import ...) is only allowed at top level or inside (module ...)"))
             ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
                   (pairp args)
                   (xa-mod-bnds-pair-list-p (car args)))
-             (let* ((bnds (car args))
-                    (body (cdr args)))
+             (let* ((bnds (car args)) (body (cdr args)))
                (if (null bnds)
                  (xa-mod-rw-expr-list body lex env (cons (list 1 (list hd nil)) kstk))
-                 (let* ((b0 (car bnds))
-                        (nlhs (xa-mod-rw-bnd-pair b0 lex nil env)))
+                 (let* ((b0 (car bnds)) (nlhs (xa-mod-rw-bnd-pair b0 lex nil env)))
                    (xa-mod-rw-expr-eval (nth 1 b0) lex env (cons (list 2 hd nil (cdr bnds) body nlhs lex (equal hn "let*") lex) kstk))))))
             ((and (or (equal hn "mv-let") (equal hn "bind"))
                   (pairp args)
@@ -2618,28 +2449,20 @@
                   (xa-mod-proper-list-p (car args)))
              (let ((pr (xa-mod-rw-params (car args) lex env)))
                (xa-mod-rw-expr-eval (nth 1 args) lex env (cons (list 3 hd (nth 0 pr) (cdr (cdr args)) (nth 1 pr)) kstk))))
-            ((and (equal hn "lambda")
-                  (pairp args)
-                  (xa-mod-proper-list-p (car args)))
+            ((and (equal hn "lambda") (pairp args) (xa-mod-proper-list-p (car args)))
              (let* ((lh (xa-parse-lambda-hdr args))
                     (pr (xa-mod-rw-params (nth 0 lh) lex env))
                     (pfx (if (nth 2 lh)
                            (list hd (nth 0 pr) '-> (xa-mod-rw-ret-sig (nth 3 lh) (nth 1 pr) env))
                            (list hd (nth 0 pr)))))
                (xa-mod-rw-expr-list (nth 4 lh) (nth 1 pr) env (cons (list 1 pfx) kstk))))
-            ((and (equal hn "case")
-                  (pairp args)
-                  (xa-mod-all-proper-pairs-p (cdr args)))
+            ((and (equal hn "case") (pairp args) (xa-mod-all-proper-pairs-p (cdr args)))
              (xa-mod-rw-expr-eval (car args) lex env (cons (list 4 hd (cdr args) lex) kstk)))
-            ((and (equal hn "cond")
-                  (xa-mod-all-proper-pairs-p args))
+            ((and (equal hn "cond") (xa-mod-all-proper-pairs-p args))
              (xa-mod-rw-expr-cond args lex env kstk))
-            ((and (equal hn "match")
-                  (pairp args)
-                  (xa-mod-all-proper-pairs-p (cdr args)))
+            ((and (equal hn "match") (pairp args) (xa-mod-all-proper-pairs-p (cdr args)))
              (xa-mod-rw-expr-eval (car args) lex env (cons (list 6 hd (cdr args) lex) kstk)))
-            ((and (equal hn "recv-match")
-                  (xa-mod-all-proper-pairs-p args))
+            ((and (equal hn "recv-match") (xa-mod-all-proper-pairs-p args))
              (xa-mod-rw-expr-matchcls args t lex env (cons (list 1 (list hd)) kstk)))
             ((xa-set-has hn " if and or progn __xa_while catch-return return-val values with-arena let let* par-let mv-let bind lambda case cond match recv-match future ->> ")
              (xa-mod-rw-expr-list args lex env (cons (list 1 (list hd)) kstk)))
@@ -2677,9 +2500,7 @@
             (equal (string-downcase (str (car (car cl0)))) ":after"))
         (let ((a0 (car cl0)))
           (xa-mod-rw-expr-eval (nth 1 a0) lex env (cons (list 9 nil (cdr cls) (cdr cl0) isrecv lex) kstk)))
-        (let* ((pr (xa-mod-pat-eval (car cl0) nil env lex nil))
-               (npat (car pr))
-               (clex (cdr pr)))
+        (let* ((pr (xa-mod-pat-eval (car cl0) nil env lex nil)) (npat (car pr)) (clex (cdr pr)))
           (xa-mod-rw-expr-list (cdr cl0) clex env (cons (list 8 nil (cdr cls) npat isrecv lex) kstk)))))))
 
 ;; Continuation machine for `xa-mod-rw-expr-eval` reconstructing qualified `let*`, `mv-let`, `case`, `cond`,
@@ -2687,18 +2508,14 @@
 (def- xa-mod-rw-expr-cont (val lex env kstk)
   (if (null kstk)
     val
-    (let* ((fr (car kstk))
-           (rem (cdr kstk))
-           (kind (car fr)))
+    (let* ((fr (car kstk)) (rem (cdr kstk)) (kind (car fr)))
       (cond
         ((equal kind 0)
-         (let* ((ndone (cons val (nth 1 fr)))
-                (todo (nth 2 fr)))
+         (let* ((ndone (cons val (nth 1 fr))) (todo (nth 2 fr)))
            (if (null todo)
              (xa-mod-rw-expr-cont (reverse ndone) lex env rem)
              (xa-mod-rw-expr-eval (car todo) (nth 3 fr) env (cons (list 0 ndone (cdr todo) (nth 3 fr)) rem)))))
-        ((equal kind 1)
-         (xa-mod-rw-expr-cont (xa-append-fast (nth 1 fr) val) lex env rem))
+        ((equal kind 1) (xa-mod-rw-expr-cont (xa-append-fast (nth 1 fr) val) lex env rem))
         ((equal kind 2)
          (let* ((hd (nth 1 fr))
                 (ndone (cons (list (nth 5 fr) val) (nth 2 fr)))
@@ -2713,33 +2530,27 @@
              (let* ((rbnds (reverse ndone))
                     (f_lex (if isstar nextlex (xa-mod-lex-add-bnds rbnds baselex))))
                (xa-mod-rw-expr-list body f_lex env (cons (list 1 (list hd rbnds)) rem)))
-             (let* ((bn (car btodo))
-                    (nlhs (xa-mod-rw-bnd-pair bn nextlex nil env)))
+             (let* ((bn (car btodo)) (nlhs (xa-mod-rw-bnd-pair bn nextlex nil env)))
                (xa-mod-rw-expr-eval (nth 1 bn) nextlex env (cons (list 2 hd ndone (cdr btodo) body nlhs nextlex isstar baselex) rem))))))
         ((equal kind 3)
          (xa-mod-rw-expr-list (nth 3 fr) (nth 4 fr) env (cons (list 1 (list (nth 1 fr) (nth 2 fr) val)) rem)))
         ((equal kind 4)
          (xa-mod-rw-expr-casecls (nth 2 fr) (nth 3 fr) env (cons (list 1 (list (nth 1 fr) val)) rem)))
         ((equal kind 5)
-         (let* ((ndone (cons val (nth 1 fr)))
-                (todo (nth 2 fr)))
+         (let* ((ndone (cons val (nth 1 fr))) (todo (nth 2 fr)))
            (if (null todo)
              (xa-mod-rw-expr-cont (reverse ndone) lex env rem)
              (xa-mod-rw-expr-list (car todo) (nth 3 fr) env (cons (list 5 ndone (cdr todo) (nth 3 fr)) rem)))))
         ((equal kind 6)
          (xa-mod-rw-expr-matchcls (nth 2 fr) nil (nth 3 fr) env (cons (list 1 (list (nth 1 fr) val)) rem)))
         ((equal kind 7)
-         (let* ((ncl (cons (nth 3 fr) val))
-                (ndone (cons ncl (nth 1 fr)))
-                (todo (nth 2 fr)))
+         (let* ((ncl (cons (nth 3 fr) val)) (ndone (cons ncl (nth 1 fr))) (todo (nth 2 fr)))
            (if (null todo)
              (xa-mod-rw-expr-cont (reverse ndone) lex env rem)
              (let ((nxt (car todo)))
                (xa-mod-rw-expr-list (cdr nxt) (nth 4 fr) env (cons (list 7 ndone (cdr todo) (car nxt) (nth 4 fr)) rem))))))
         ((equal kind 8)
-         (let* ((ncl (cons (nth 3 fr) val))
-                (ndone (cons ncl (nth 1 fr)))
-                (todo (nth 2 fr)))
+         (let* ((ncl (cons (nth 3 fr) val)) (ndone (cons ncl (nth 1 fr))) (todo (nth 2 fr)))
            (if (null todo)
              (xa-mod-rw-expr-cont (reverse ndone) lex env rem)
              (let ((nxt (car todo)))
@@ -2757,19 +2568,14 @@
                 (todo (nth 2 fr)))
            (if (null todo)
              (xa-mod-rw-expr-cont (reverse ndone) lex env rem)
-             (let* ((nxt (car todo))
-                    (pr (xa-mod-pat-eval (car nxt) nil env (nth 5 fr) nil)))
+             (let* ((nxt (car todo)) (pr (xa-mod-pat-eval (car nxt) nil env (nth 5 fr) nil)))
                (xa-mod-rw-expr-list (cdr nxt) (cdr pr) env (cons (list 8 ndone (cdr todo) (car pr) t (nth 5 fr)) rem))))))))))
 
 ;; Entry point qualifying all module-scoped references in an expression under a given lexical scope.
-(def xa-mod-rw-expr (expr lex env)
-  (xa-mod-rw-expr-eval expr lex env nil))
+(def xa-mod-rw-expr (expr lex env) (xa-mod-rw-expr-eval expr lex env nil))
 
 ;; Qualifies a list of expressions under a shared lexical scope during module expansion.
-(def xa-mod-rw-exprs (xs lex env)
-  (if (null xs)
-    nil
-    (xa-mod-rw-exprs-loop xs lex env nil)))
+(def xa-mod-rw-exprs (xs lex env) (if (null xs) nil (xa-mod-rw-exprs-loop xs lex env nil)))
 
 ;; Tail-recursive driver applying `xa-mod-rw-expr` across a list of expressions.
 (def xa-mod-rw-exprs-loop (xs lex env acc)
@@ -2782,8 +2588,7 @@
 (def- xa-mod-param-lex-loop (ps lex)
   (if (not (pairp ps))
     lex
-    (let* ((p (car ps))
-           (nm (string-downcase (if (pairp p) (str (car p)) (str p)))))
+    (let* ((p (car ps)) (nm (string-downcase (if (pairp p) (str (car p)) (str p)))))
       (xa-mod-param-lex-loop (cdr ps) (xa-avl-put nm t lex)))))
 
 ;; Qualifies parameter type annotations and optional refinement predicates while building the rewritten parameter list;
@@ -2798,8 +2603,7 @@
 ;; `(x . T)`, extra elements, a dotted tail) so the post-expansion checks reject it exactly as in a module-free program.
 (def- xa-mod-rw-param-spec (p lex env)
   (if (and (pairp p) (pairp (cdr p)))
-    (let ((nt (xa-mod-rw-type-lex (nth 1 p) (xa-nth-safe 11 env) env lex))
-          (tl (cdr (cdr p))))
+    (let ((nt (xa-mod-rw-type-lex (nth 1 p) (xa-nth-safe 11 env) env lex)) (tl (cdr (cdr p))))
       (if (pairp tl)
         (cons (car p) (cons nt (cons (xa-mod-rw-expr (car tl) lex env) (cdr tl))))
         (cons (car p) (cons nt tl))))
@@ -2808,8 +2612,7 @@
 ;; Qualifies a parameter list and returns `(rewritten-params extended-lex-scope)` with parameters in scope
 ;; for predicates.
 (def xa-mod-rw-params (ps lex env)
-  (let ((nlex (xa-mod-param-lex-loop ps lex)))
-    (xa-mod-rw-params-loop ps nlex env nil)))
+  (let ((nlex (xa-mod-param-lex-loop ps lex))) (xa-mod-rw-params-loop ps nlex env nil)))
 
 ;; Qualifies leading `requires`/`ensures`/`decreases` clauses (adding `result` to scope for `ensures`) and
 ;; the function body.

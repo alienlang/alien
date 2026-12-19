@@ -18,8 +18,7 @@
     acc
     (let ((it (car aliases)))
       (if (and (pairp it) (equal (str (car it)) "entry"))
-        (xa-air-rt-reg-entry-aliases (cdr aliases) arity
-          (xa-air-rt-reg-entry-names (cdr it) arity acc))
+        (xa-air-rt-reg-entry-aliases (cdr aliases) arity (xa-air-rt-reg-entry-names (cdr it) arity acc))
         (xa-air-rt-reg-entry-aliases (cdr aliases) arity acc)))))
 
 ;; Inserts each entry-alias symbol into the (label nil arity) dispatch map.
@@ -27,8 +26,7 @@
   (if (null names)
     acc
     (let ((s (str (car names))))
-      (xa-air-rt-reg-entry-names (cdr names) arity
-        (xa-sb-put s (list s nil arity) acc)))))
+      (xa-air-rt-reg-entry-names (cdr names) arity (xa-sb-put s (list s nil arity) acc)))))
 
 ;; Builds the runtime function-label map (name -> (label nil arity)) from lowered AIR-L functions.
 (def xa-air-rt-build-fn-lbl-loop (fns acc)
@@ -44,8 +42,7 @@
 
 ;; Flattens the static (data ...) forms of core, W1 (num/data/sys), W2 (sb/par), and PAL in merge order: the data
 ;; prefix of `xa-air-rt-full-merged-forms`, built without touching any routine form.
-(def- xa-air-rt-full-data-forms ()
-  (xa-air-rt-full-data-forms-pal (xa-air-rt-pal-data)))
+(def- xa-air-rt-full-data-forms () (xa-air-rt-full-data-forms-pal (xa-air-rt-pal-data)))
 
 ;; `xa-air-rt-full-data-forms` over an already computed PAL data list (callers that also index the PAL labels).
 (def xa-air-rt-full-data-forms-pal (pal)
@@ -64,15 +61,7 @@
 ;; Internal helper assembling merged runtime forms with caller-supplied core/w1n/w1d/w1s/w1f/w1u/w2s/w2p/pal routine lists (eager or lazy).
 (def- xa-air-rt-full-merged-forms-with (core-rs w1n-rs w1d-rs w1s-rs w1f-rs w1u-rs w2s-rs w2p-rs pal-rs)
   (let* ((dlist (xa-air-rt-full-data-forms))
-         (routine-lists (list core-rs
-                              w1n-rs
-                              w1d-rs
-                              w1s-rs
-                              w1f-rs
-                              w1u-rs
-                              w2s-rs
-                              w2p-rs
-                              pal-rs))
+         (routine-lists (list core-rs w1n-rs w1d-rs w1s-rs w1f-rs w1u-rs w2s-rs w2p-rs pal-rs))
          (routines (xa-air-rt-merge-routine-groups routine-lists nil)))
     (xa-append-fast dlist routines)))
 
@@ -101,8 +90,7 @@
 ;; True when `target` (string or target descriptor) uses x86-64 SysV ABI (where hand-assembled AEAD/ECC/ModExp HW leaves are linked).
 (def- xa-air-rt-target-x64-sysv-p (target)
   (let ((ch (xa-air-rt-target-chain target)))
-    (and (not (null (xa-air-rt-in-list-p "x86-64" ch)))
-         (null (xa-air-rt-in-list-p "windows" ch)))))
+    (and (not (null (xa-air-rt-in-list-p "x86-64" ch))) (null (xa-air-rt-in-list-p "windows" ch)))))
 
 ;; True when `target` is a non-Apple, non-Windows, non-freestanding AArch64 target whose backend substitutes the
 ;; hand-written AESE/PMULL AEAD leaves (`xa_comp_aead_a64.aln`) for the `a64-aead-hw` stubs.
@@ -116,8 +104,7 @@
 ;; True when `target` is an Apple arm64 target (macOS, iOS, or iOS Simulator) with mandatory ARMv8.0-Crypto AEAD.
 (def- xa-air-rt-target-apple-a64-p (target)
   (let ((ch (xa-air-rt-target-chain target)))
-    (and (not (null (xa-air-rt-in-list-p "aarch64" ch)))
-         (xa-air-rt-target-apple-p target))))
+    (and (not (null (xa-air-rt-in-list-p "aarch64" ch))) (xa-air-rt-target-apple-p target))))
 ;; Internal helper assembling merged runtime forms for a specific target (eager or lazy w1n/w1d bodies).
 (def- xa-air-rt-full-merged-forms-for-opt (target lazy-p)
   (cond
@@ -163,12 +150,10 @@
        (if (xa-air-rt-target-x64-sysv-p target) f1 (xa-append-fast f1 (xa-air-rt-pal-ffi-bmi2-nonx64-stubs)))))))
 
 ;; Assembles merged runtime forms for a specific target, layering Win32 PAL overrides and non-x64 HW stubs.
-(def xa-air-rt-full-merged-forms-for (target)
-  (xa-air-rt-full-merged-forms-for-opt target nil))
+(def xa-air-rt-full-merged-forms-for (target) (xa-air-rt-full-merged-forms-for-opt target nil))
 
 ;; Lazy target-specific merged runtime forms keeping compact w1_num/w1_data_bytes bodies unexpanded until reachable.
-(def xa-air-rt-full-merged-forms-for-lazy (target)
-  (xa-air-rt-full-merged-forms-for-opt target t))
+(def xa-air-rt-full-merged-forms-for-lazy (target) (xa-air-rt-full-merged-forms-for-opt target t))
 
 ;; Lowers the complete merged portable runtime (xa_rt_full) with effect inference for the requested target.
 (def xa-air-rt-full-mod (target)
@@ -212,8 +197,7 @@
            (arity (nth 1 sp))
            (flbl (if (null (cddr sp)) (cat "rt_b_" sfx) (nth 2 sp)))
            (clbl (cat "rt_clo_" sfx)))
-      (xa-air-rt-bclo-add-specs (cdr specs)
-        (xa-sb-put clbl (list flbl arity) m)))))
+      (xa-air-rt-bclo-add-specs (cdr specs) (xa-sb-put clbl (list flbl arity) m)))))
 
 ;; First half of the builtin-closure descriptor map (core, collections, strings, packed vectors, concurrency).
 (def- xa-air-rt-bclo-add-flat (s (i i64) (n i64) m)
@@ -229,10 +213,8 @@
            (flbl
              (if (not has2)
                (cat "rt_b_" sfx)
-               (let ((f2 (sub s (fx+ c2 1) sp)))
-                 (if (equal f2 "R") (cat "rt_" sfx) f2)))))
-      (xa-air-rt-bclo-add-flat s (fx+ sp 1) n
-        (xa-sb-put (cat "rt_clo_" sfx) (list flbl ar) m)))))
+               (let ((f2 (sub s (fx+ c2 1) sp))) (if (equal f2 "R") (cat "rt_" sfx) f2)))))
+      (xa-air-rt-bclo-add-flat s (fx+ sp 1) n (xa-sb-put (cat "rt_clo_" sfx) (list flbl ar) m)))))
 
 (def- xa-air-rt-bclo-table-a ()
   (let ((s "cons:2 car:1 cdr:1 cadr:1 cddr:1 caar:1 cdar:1 list:v null:1 not:1 pairp:1 symbolp:1 stringp:1 numberp:1 functionp:1 eq:2 equal:2 append:v reverse:1 length:1 nth:2 elt:2 assoc:2 member:2 add:v sub:v mul:v div:2:rt_div2 mod:2:rt_mod2 lt:2 gt:2 le:2 ge:2 num_eq:2 string_length:1 string_ref:2 substring:3 string_append:v string_downcase:1 char_code:1 string_to_symbol:1 symbol_to_string:1 string_to_number:1 number_to_string:1 funcall:v apply:v read_file:1 write_file:2 write_stdout:1 read_line:0 cli_args:0 format_sexp:1 format_program:1 parse_lisp:1 print:v print_err:v xa_try:1 error:v vec:v vec_ref:2 vec_set:3 vec_len:1 vecp:1 make_map:0 map:v:rt_b_map_new map_get:2 map_put:3 map_has:2 map_del:2 map_len:1 map_keys:1 mapp:1 bytes_byte:1 bytes_u32:1 bytes_u64:1 bytes_concat:1 bytes_patch_u32:3 bytes_write_file:3 spawn:2 self:0 pidp:1 send:2 recv:0 recv_timeout:1 recv_mbox_raw:1 recv_deadline:1 recv_stash_put:1 recv_stash_take:0 monitor:1 node_listen:2 node_connect:3 make_pid:2 char_code_at:2 string_eq_at:3 string_find:3 string_join:2 xa_jit_call:3 xa_jit_sandbox:v fx_add:2 fx_sub:v:rt_b_fx_sub_v fx_mul:2 fx_div:2 fx_mod:2 fx_lt:2 fx_gt:2 fx_le:2 fx_ge:2 fx_eq:2 fxand:2 fxor:2 fxxor:2 fxshl:2 fxshr:2 sys_argv:0 sys_stat:1 sys_random_bytes:1 sys_lstat:1 sys_readlink:1 sys_getcwd:0 append_file:2 sys_mkdir:1 sys_rename:2 sys_unlink:1 sys_time_ns:0 sys_wall_seconds:0 sys_readdir:1 sys_exec:2 proc_spawn:1 proc_write:2 proc_read_line:1 proc_wait:1 bytes_u32_at:2 bytes_u64_at:2 mmap_file:1 f64_vec_axpy:3 xa_jit_sandbox_stats:v unix_listen:1 unix_accept:1 unix_connect:1 unix_read_line_bounded:3 unix_read_line:1 unix_write_bounded:3 unix_write:2 unix_close:1 write_elf_raw:2 shm_ring_attach:1 shm_ring_call:3 shm_ring_close:1 bytes_skip_ws:2 bytes_scan_atom:2 bytes_find_byte:3 bytes_find_non_ascii:2 bytes_find_html_special:2 bytes_find_byte_in:4 bytes_find_json_special:3 bytes_skip_json_ws:3 strbuf_new:1 strbufp:1 strbuf_len:1 strbuf_to_str:1 strbuf_clear:1 strbuf_push_byte:2 strbuf_push_str:2 strbuf_push_i64:2 strbuf_push_slice:4 strbuf_push_backref:3 bytes_i64_at:2 slice:3 slicep:1 slice_len:1 slice_ref:2 slice_to_string:1 slice_to_symbol:1 slice_eq:2 map_from_pairs:1 map_merge:2 map_fold:3 f64_vec_from_list:1 f64_vec_len:1 f64_vec_ref:2 f64_vec_dot:2 f64:1 f64_to_int:1 f64_to_str:1 f64p:1 f64_add:2 f64_sub:2 f64_mul:2 f64_div:2 f64_sqrt:1 f64_floor:1 f64_ceil:1 f64_trunc:1 f64_lt:2 f64_gt:2 f64_eq:2 pmap:2 len:1 at:2 put:3 str:1 sym:1 int:1 i64_vecp:1 i64_vec_len:1 i64_vec_make:2 i64_vec_from_list:1 i64_vec_ref:2 i64_vec_set:3 i64_vec_sum:1 f64_vec_add:2 f64_vec_mul:2 f64_vec_scale:2 f64_vec_sum:1 f64_vec_set:3 f32_vec_make:2 f32_vec_from_list:1 f32_vecp:1 f64_vecp:1 f32_vec_len:1 f32_vec_ref:2 f32_vec_set:3 f32_vec_dot:2 f32_vec_add:2 f32_vec_scale:2 f32_vec_sum:1 i32_vec_make:2 i32_vec_from_list:1 i32_vecp:1 i32_vec_len:1 i32_vec_ref:2 i32_vec_set:3 i32_vec_add:2 i32_vec_dot:2 i32_vec_sum:1 i32_vec_argon2_fill_block:7 i32_vec_vp8l_xform:6 i32_vec_jpeg_idct8x8:5 i64_vec_jpeg_fdct8x8:7 u8_vec_make:2 u8_vec_from_list:1 u8_vecp:1 u8_vec_len:1 u8_vec_ref:2 u8_vec_set:3 u8_vec_find:3 u8_vec_copy_str:3 u8_vec_copy_str_2d:5 u8_vec_blit_2d:8 u8_vec_u16_at:2 u8_vec_u32_at:2 u8_vec_u56_at:2 u8_vec_set_u16:3 u8_vec_set_u32:3 u8_vec_set_u56:3 u8_vec_copy:5 u8_vec_fill:4 u8_vec_eq_range:5 u8_vec_byte_op:8 u8_vec_lut256:6 u8_vec_swizzle4:6 u8_vec_deinterleave:7 u8_vec_interleave:7 u8_vec_macc_u8:8 u8_vec_resample_h:8 u8_vec_resample_v16:8 u8_vec_png_unfilter_row:9 u8_vec_vp8_lpf:6 u8_vec_sum:1 pmap_vec:2 pfold:4 par_run:1 future:1 force:1 futurep:1 sha256:1 hmac_sha256:2 xa_jit_sandbox_isolated:v "))
@@ -268,8 +250,7 @@
 
 ;; Return the keys of `bclo-tbl` appropriate for `otel-p` (omitting `rt_clo_otel_*` when `otel-p` is nil).
 (def xa-air-rt-bclo-keys-for (bclo-tbl otel-p)
-  (let ((ks (map-keys bclo-tbl)))
-    (if otel-p ks (xa-air-rt-bclo-drop-otel-loop ks nil))))
+  (let ((ks (map-keys bclo-tbl))) (if otel-p ks (xa-air-rt-bclo-drop-otel-loop ks nil))))
 
 ;; Returns the complete map of first-class builtin closure descriptors (rt_clo_*) emitted on demand.
 (def xa-air-rt-bclo-table ()
@@ -305,15 +286,11 @@
                   (sub cname 7 (len cname))
                   cname))
          (bi (xa-builtin-info subnm)))
-    (if (not (null bi))
-      (nth 2 bi)
-      cname)))
+    (if (not (null bi)) (nth 2 bi) cname)))
 
 ;; Pushes vector elements onto an iterative scan stack for S-expression builtin-closure discovery.
 (def xa-air-rt-push-vec-elems (v i n stk)
-  (if (fx>= i n)
-    stk
-    (xa-air-rt-push-vec-elems v (fx+ i 1) n (cons (at v i) stk))))
+  (if (fx>= i n) stk (xa-air-rt-push-vec-elems v (fx+ i 1) n (cons (at v i) stk))))
 
 ;; Fast-rejects the common AIR operand tag symbols so symbol-to-string is never called on them during scanning.
 (def xa-air-rt-air-tag-sym-p (x)
@@ -324,16 +301,12 @@
 (def- xa-air-rt-scan-list-bclos (xs stk tbl seen acc)
   (cond
     ((null xs)
-     (if (null stk)
-       (cons seen acc)
-       (xa-air-rt-scan-list-bclos (car stk) (cdr stk) tbl seen acc)))
+     (if (null stk) (cons seen acc) (xa-air-rt-scan-list-bclos (car stk) (cdr stk) tbl seen acc)))
     ((pairp xs)
-     (let ((hd (car xs))
-           (tl (cdr xs)))
+     (let ((hd (car xs)) (tl (cdr xs)))
        (cond
          ((pairp hd)
-          (let ((h1 (car hd))
-                (h2 (cdr hd)))
+          (let ((h1 (car hd)) (h2 (cdr hd)))
             (cond
               ((and (pairp h2) (null (cdr h2)) (eq h1 'imm-str))
                (xa-air-rt-scan-list-bclos tl stk tbl seen acc))
@@ -344,8 +317,7 @@
                     (if (xa-air-rt-new-bclo-p v tbl seen)
                       (xa-air-rt-scan-list-bclos tl stk tbl (xa-sb-put v t seen) (cons v acc))
                       (xa-air-rt-scan-list-bclos tl stk tbl seen acc)))
-                   ((or (numberp v) (null v) (f64p v))
-                    (xa-air-rt-scan-list-bclos tl stk tbl seen acc))
+                   ((or (numberp v) (null v) (f64p v)) (xa-air-rt-scan-list-bclos tl stk tbl seen acc))
                    (t (xa-air-rt-scan-list-bclos h2 (if (null tl) stk (cons tl stk)) tbl seen acc)))))
               (t (xa-air-rt-scan-list-bclos hd (if (null tl) stk (cons tl stk)) tbl seen acc)))))
          ((stringp hd)
@@ -363,13 +335,11 @@
           (xa-air-rt-scan-list-bclos (xa-air-rt-push-vec-elems hd 0 (vec-len hd) nil)
             (if (null tl) stk (cons tl stk)) tbl seen acc))
          (t (xa-air-rt-scan-list-bclos tl stk tbl seen acc)))))
-    ((or (stringp xs) (symbolp xs) (vecp xs))
-     (xa-air-rt-scan-list-bclos (list xs) stk tbl seen acc))
+    ((or (stringp xs) (symbolp xs) (vecp xs)) (xa-air-rt-scan-list-bclos (list xs) stk tbl seen acc))
     (t (xa-air-rt-scan-list-bclos nil stk tbl seen acc))))
 
 ;; Iteratively walks AIR/compiler data structures to find all referenced rt_clo_* builtin closure labels.
-(def xa-air-rt-scan-sexp-bclos (stk tbl seen acc)
-  (xa-air-rt-scan-list-bclos stk nil tbl seen acc))
+(def xa-air-rt-scan-sexp-bclos (stk tbl seen acc) (xa-air-rt-scan-list-bclos stk nil tbl seen acc))
 
 ;; Scans one block's instructions (including h.clo.new callees) for referenced builtin closure labels.
 (def- xa-air-rt-collect-insts-bclos (insts i n tbl seen acc)
@@ -449,9 +419,7 @@
                   (sub cname 7 (len cname))
                   cname))
          (bi (xa-builtin-info subnm)))
-    (if (null bi)
-      (cons cname acc)
-      (cons (nth 1 bi) (cons (nth 2 bi) acc)))))
+    (if (null bi) (cons cname acc) (cons (nth 1 bi) (cons (nth 2 bi) acc)))))
 
 ;; Select the exact software fallback by opcode, floating-point lane type and lane count.
 ;; Scalar operations use one lane; integer vectors and preconditioned 32-byte FMA need no helper.
@@ -497,14 +465,11 @@
             (cons "rt_b_f32_vec_len"
               (cons "rt_b_i64_vec_len"
                 (cons "rt_b_i32_vec_len"
-                  (cons "rt_b_u8_vec_len"
-                    (cons "rt_b_slice_ref" (cons "rt_w1d_hnode_eq" acc))))))))))))
+                  (cons "rt_b_u8_vec_len" (cons "rt_b_slice_ref" (cons "rt_w1d_hnode_eq" acc))))))))))))
 
 ;; Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction (`fpx-soft-p` = nil on AArch64).
 (def- xa-air-rt-shake-fn-refs-inst-opts (ins fpx-soft-p acc)
-  (let* ((op0 (xa-air-inst-op ins))
-         (op (if (stringp op0) op0 (str op0)))
-         (args (xa-air-inst-args ins)))
+  (let* ((op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))) (args (xa-air-inst-args ins)))
     (cond
       ((or (equal op "call") (equal op "call.u") (equal op "call.rt"))
        (cons (xa-air-v-callee-name args) acc))
@@ -515,14 +480,11 @@
          (xa-air-rt-shake-add-clo-ref (xa-air-v-callee-name args) acc1)))
       ((or (equal op "h.const") (equal op "l.const"))
        (if (pairp args)
-         (let ((tg (xa-air-v-op-tag (car args)))
-               (v (xa-air-v-op-arg1 (car args))))
+         (let ((tg (xa-air-v-op-tag (car args))) (v (xa-air-v-op-arg1 (car args))))
            (cond
              ((eq tg 'imm-sym)
               (let ((s (if (stringp v) v (str v))))
-                (if (or (equal s "t") (equal s "T"))
-                  acc
-                  (cons "rt_intern_buf" acc))))
+                (if (or (equal s "t") (equal s "T")) acc (cons "rt_intern_buf" acc))))
              ((eq tg 'imm-f) (cons "rt_f64_box" acc))
              ((and (eq tg 'imm-i) (numberp v) (not (f64p v)) (not (xa-air-rt-fixnum-fits-p v))
                    (or (equal op "h.const")
@@ -532,10 +494,8 @@
              ((eq tg 'imm-data)
               (let ((ds (if (stringp v) v (str v))))
                 (cond
-                  ((and (fx>= (len ds) 3) (equal (sub ds 0 3) "bi_"))
-                   (cons "rt_cstr_to_num" acc))
-                  ((and (fx>= (len ds) 4) (equal (sub ds 0 4) "sym_"))
-                   (cons "rt_intern_buf" acc))
+                  ((and (fx>= (len ds) 3) (equal (sub ds 0 3) "bi_")) (cons "rt_cstr_to_num" acc))
+                  ((and (fx>= (len ds) 4) (equal (sub ds 0 4) "sym_")) (cons "rt_intern_buf" acc))
                   ((or (and (fx>= (len ds) 4) (equal (sub ds 0 4) "f64_"))
                        (and (fx>= (len ds) 5) (equal (sub ds 0 5) "xf64_")))
                    (cons "rt_f64_box" acc))
@@ -573,16 +533,13 @@
       (t acc))))
 
 ;; Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking.
-(def- xa-air-rt-shake-fn-refs-inst (ins acc)
-  (xa-air-rt-shake-fn-refs-inst-opts ins t acc))
+(def- xa-air-rt-shake-fn-refs-inst (ins acc) (xa-air-rt-shake-fn-refs-inst-opts ins t acc))
 
 ;; Extracts direct and implicit runtime routine dependencies from a block terminator (tailcalls, catch-ret, traps).
 (def- xa-air-rt-shake-fn-refs-term (tm acc)
   (if (null tm)
     acc
-    (let* ((op0 (xa-air-term-op tm))
-           (op (if (stringp op0) op0 (str op0)))
-           (args (xa-air-term-args tm)))
+    (let* ((op0 (xa-air-term-op tm)) (op (if (stringp op0) op0 (str op0))) (args (xa-air-term-args tm)))
       (cond
         ((or (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.rt"))
          (let ((a1 (cons (xa-air-v-callee-name args) acc)))
@@ -597,8 +554,7 @@
         ((equal op "h.catch-ret") (cons "rt_arena_unwind_to" (cons "rt_unwind_return" acc)))
         ((equal op "trap")
          (if (pairp args)
-           (let* ((k0 (xa-air-v-op-arg1 (car args)))
-                  (kind (if (stringp k0) k0 (str k0))))
+           (let* ((k0 (xa-air-v-op-arg1 (car args))) (kind (if (stringp k0) k0 (str k0))))
              (cons (if (equal kind "user")
                      (if (fx= (xa-list-len args) 2) "rt_err_val" "rt_b_error")
                      (xa-air-rt-trap-label kind))
@@ -618,16 +574,14 @@
 (def- xa-air-rt-shake-scan-blks-opts (blks i n fpx-soft-p acc)
   (if (fx>= i n)
     acc
-    (let* ((blk (xa-air-v-blk-at blks i))
-           (insts (xa-air-blk-insts blk)))
+    (let* ((blk (xa-air-v-blk-at blks i)) (insts (xa-air-blk-insts blk)))
       (->> acc
         (xa-air-rt-shake-scan-insts-opts insts 0 (xa-air-v-ninsts insts) fpx-soft-p)
         (xa-air-rt-shake-fn-refs-term (xa-air-blk-term blk))
         (xa-air-rt-shake-scan-blks-opts blks (fx+ i 1) n fpx-soft-p)))))
 
 ;; Collects runtime routine references across all blocks and terminators of an AIR function.
-(def xa-air-rt-shake-scan-blks (blks i n acc)
-  (xa-air-rt-shake-scan-blks-opts blks i n t acc))
+(def xa-air-rt-shake-scan-blks (blks i n acc) (xa-air-rt-shake-scan-blks-opts blks i n t acc))
 
 ;; Scans every function in a user AIR module to seed the runtime tree-shaker root set (`fpx-soft-p` = nil on AArch64).
 (def- xa-air-rt-shake-scan-mod-fns-opts (fns fpx-soft-p acc)
@@ -638,12 +592,10 @@
         (xa-air-rt-shake-scan-blks-opts blks 0 (xa-air-v-nblks blks) fpx-soft-p acc)))))
 
 ;; Scans every function in a user AIR module to seed the runtime tree-shaker root set.
-(def xa-air-rt-shake-scan-mod-fns (fns acc)
-  (xa-air-rt-shake-scan-mod-fns-opts fns t acc))
+(def xa-air-rt-shake-scan-mod-fns (fns acc) (xa-air-rt-shake-scan-mod-fns-opts fns t acc))
 
 ;; Scans every function in a user AIR module for AArch64 (omitting x86-64/Wasm32 soft-FMA/floor/f16 fallback roots).
-(def xa-air-rt-shake-scan-mod-fns-nofpx (fns acc)
-  (xa-air-rt-shake-scan-mod-fns-opts fns nil acc))
+(def xa-air-rt-shake-scan-mod-fns-nofpx (fns acc) (xa-air-rt-shake-scan-mod-fns-opts fns nil acc))
 
 ;; True when integer `n` fits in a 61-bit tagged fixnum without needing a `xbig_*` / `rt_cstr_to_num` slot.
 (def- xa-air-rt-fixnum-fits-p (n)
@@ -657,15 +609,11 @@
 
 ;; Push elements of vector `v` onto quote-root worklist `stk` at init-frame slot `slot`.
 (def- xa-air-rt-qval-push-vec (v i slot stk)
-  (if (fx< i 0)
-    stk
-    (xa-air-rt-qval-push-vec v (fx- i 1) slot (cons (cons slot (vec-ref v i)) stk))))
+  (if (fx< i 0) stk (xa-air-rt-qval-push-vec v (fx- i 1) slot (cons (cons slot (vec-ref v i)) stk))))
 
 ;; Push every element of proper list `xs` onto quote-root worklist `stk` at `slot`.
 (def xa-air-rt-qval-push-elems (xs slot stk)
-  (if (null xs)
-    stk
-    (xa-air-rt-qval-push-elems (cdr xs) slot (cons (cons slot (car xs)) stk))))
+  (if (null xs) stk (xa-air-rt-qval-push-elems (cdr xs) slot (cons (cons slot (car xs)) stk))))
 
 ;; Push every car and non-nil tail of proper or improper list `xs` onto quote-root worklist `stk` at `slot`,
 ;; preserving dotted `__xa_vec_lit` / `__xa_map_lit` tails as single values (matching `xa-be-a64-q-list-split`).
@@ -692,29 +640,20 @@
 (def- xa-air-rt-scan-qval-loop (stk flags)
   (if (null stk)
     flags
-    (let* ((it (car stk))
-           (rem (cdr stk))
-           (slot (car it))
-           (x (cdr it)))
+    (let* ((it (car stk)) (rem (cdr stk)) (slot (car it)) (x (cdr it)))
       (cond
         ((null x) (xa-air-rt-scan-qval-loop rem flags))
         ((f64p x) (xa-air-rt-scan-qval-loop rem (fxor flags 1)))
-        ((numberp x)
-         (xa-air-rt-scan-qval-loop rem (if (xa-air-rt-fixnum-fits-p x) flags (fxor flags 2))))
+        ((numberp x) (xa-air-rt-scan-qval-loop rem (if (xa-air-rt-fixnum-fits-p x) flags (fxor flags 2))))
         ((stringp x) (xa-air-rt-scan-qval-loop rem flags))
         ((symbolp x)
-         (xa-air-rt-scan-qval-loop rem
-           (if (equal (string-downcase (str x)) "t") flags (fxor flags 128))))
+         (xa-air-rt-scan-qval-loop rem (if (equal (string-downcase (str x)) "t") flags (fxor flags 128))))
         ((mapp x)
          (xa-air-rt-scan-qval-loop (xa-air-rt-qval-push-map (map-keys x) x slot rem) (fxor flags 4)))
         ((vecp x)
          (let* ((n (vec-len x))
                 (staged (or (fx= n 0) (xa-init-qvec-staged-p slot n)))
-                (slot1
-                  (cond
-                    ((fx= n 0) slot)
-                    (staged (fx+ slot n))
-                    (t (fx+ slot 1))))
+                (slot1 (cond ((fx= n 0) slot) (staged (fx+ slot n)) (t (fx+ slot 1))))
                 (f1 (fxor flags (if staged 64 72))))
            (xa-air-rt-scan-qval-loop (xa-air-rt-qval-push-vec x (fx- n 1) slot1 rem) f1)))
         ((pairp x)
@@ -728,11 +667,7 @@
                   (error "Malformed vector literal: improper argument list")
                   (let* ((n (xa-list-len elems))
                          (staged (or (fx= n 0) (xa-init-qvec-staged-p slot n)))
-                         (slot1
-                           (cond
-                             ((fx= n 0) slot)
-                             (staged (fx+ slot n))
-                             (t (fx+ slot 1))))
+                         (slot1 (cond ((fx= n 0) slot) (staged (fx+ slot n)) (t (fx+ slot 1))))
                          (f1 (fxor flags (if staged 64 72))))
                     (xa-air-rt-scan-qval-loop (xa-air-rt-qval-push-elems elems slot1 rem) f1)))))
              (t
@@ -764,17 +699,13 @@
 
 ;; Scan `(qid . datum)` quote entries `quos` and prepend only the runtime initializer helpers they actually need.
 (def xa-air-rt-scan-quos-roots (quos f64-p acc)
-  (if (null quos)
-    acc
-    (xa-air-rt-qflags-to-roots (xa-air-rt-scan-quos-flags quos 0) f64-p acc)))
+  (if (null quos) acc (xa-air-rt-qflags-to-roots (xa-air-rt-scan-quos-flags quos 0) f64-p acc)))
 
 ;; Accumulate quote-requirement bitmask across AIR module `(data name kind payload)` entries `ds`.
 (def- xa-air-rt-scan-mod-data-flags (ds flags)
   (if (null ds)
     flags
-    (let* ((d (car ds))
-           (kd (nth 1 d))
-           (pl (nth 2 d)))
+    (let* ((d (car ds)) (kd (nth 1 d)) (pl (nth 2 d)))
       (cond
         ((equal kd "bigint") (xa-air-rt-scan-mod-data-flags (cdr ds) (fxor flags 2)))
         ((equal kd "symbol")
@@ -797,9 +728,7 @@
 
 ;; Scan AIR module data `ds` and prepend only the runtime initializer helpers required by bigint/f64/quote entries.
 (def xa-air-rt-scan-mod-data-roots (ds f64-p acc)
-  (if (null ds)
-    acc
-    (xa-air-rt-qflags-to-roots (xa-air-rt-scan-mod-data-flags ds 0) f64-p acc)))
+  (if (null ds) acc (xa-air-rt-qflags-to-roots (xa-air-rt-scan-mod-data-flags ds 0) f64-p acc)))
 
 ;; True when any operand in `ops` is a non-static `imm-f` literal that x86-64 codegen lowers via `rt_b_f64`.
 (def- xa-air-rt-ops-has-immf-p (ops)
@@ -822,9 +751,7 @@
 (def- xa-air-rt-blks-has-immf-p (blks i n)
   (cond
     ((fx>= i n) nil)
-    ((let* ((blk (xa-air-v-blk-at blks i))
-            (insts (xa-air-blk-insts blk))
-            (tm (xa-air-blk-term blk)))
+    ((let* ((blk (xa-air-v-blk-at blks i)) (insts (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)))
        (or (xa-air-rt-insts-has-immf-p insts 0 (xa-air-v-ninsts insts))
            (and (not (null tm)) (xa-air-rt-ops-has-immf-p (xa-air-term-args tm)))))
      t)
@@ -834,8 +761,7 @@
 (def xa-air-rt-scan-fns-immf-p (fns)
   (cond
     ((null fns) nil)
-    ((let ((blks (xa-air-fn-blocks (car fns))))
-       (xa-air-rt-blks-has-immf-p blks 0 (xa-air-v-nblks blks)))
+    ((let ((blks (xa-air-fn-blocks (car fns)))) (xa-air-rt-blks-has-immf-p blks 0 (xa-air-v-nblks blks)))
      t)
     (t (xa-air-rt-scan-fns-immf-p (cdr fns)))))
 
@@ -843,8 +769,7 @@
 (def- xa-air-rt-shake-collect-entry-names (names canon alias-m)
   (if (null names)
     alias-m
-    (xa-air-rt-shake-collect-entry-names (cdr names) canon
-      (xa-sb-put (str (car names)) canon alias-m))))
+    (xa-air-rt-shake-collect-entry-names (cdr names) canon (xa-sb-put (str (car names)) canon alias-m))))
 
 ;; Extracts (entry ...) aliases from a routine's attribute list into the canonical-name alias map.
 (def xa-air-rt-shake-reg-attr-aliases (attrs canon alias-m)
@@ -887,8 +812,7 @@
 (def xa-air-rt-raw-scan-body (stk target bclo-tbl acc)
   (if (null stk)
     acc
-    (let ((form (car stk))
-          (rem (cdr stk)))
+    (let ((form (car stk)) (rem (cdr stk)))
       (cond
         ((stringp form)
          (if (and (fx>= (len form) 7) (equal (sub form 0 7) "rt_clo_"))
@@ -896,17 +820,14 @@
              (xa-air-rt-raw-scan-body rem target bclo-tbl
                (if (null h) (cons form acc) (cons (car (cdr h)) (cons form acc)))))
            (xa-air-rt-raw-scan-body rem target bclo-tbl acc)))
-        ((f64p form)
-         (xa-air-rt-raw-scan-body rem target bclo-tbl acc))
-        ((not (pairp form))
-         (xa-air-rt-raw-scan-body rem target bclo-tbl acc))
+        ((f64p form) (xa-air-rt-raw-scan-body rem target bclo-tbl acc))
+        ((not (pairp form)) (xa-air-rt-raw-scan-body rem target bclo-tbl acc))
         ((eq (car form) 'xa-lazy-rt)
          (xa-air-rt-raw-scan-body (xa-obj-wasm-bs (xa-air-rt-w1n-expand-lazy-body (list form)) rem) target bclo-tbl acc))
         ((not (xa-air-proper-list-p form))
          (xa-air-rt-raw-scan-body (cons (car form) (cons (cdr form) rem)) target bclo-tbl acc))
         (t
-         (let* ((hd (xa-air-rt-kw-str (car form)))
-                (acc (xa-air-rt-raw-fpx-refs hd target acc)))
+         (let* ((hd (xa-air-rt-kw-str (car form))) (acc (xa-air-rt-raw-fpx-refs hd target acc)))
            (cond
              ((equal hd "impl")
               (let ((branch (xa-air-rt-pick-impl (cdr form) target)))
@@ -918,19 +839,14 @@
                      (stk2 (xa-air-rt-raw-push-let-inits (nth 1 form) stk1)))
                 (xa-air-rt-raw-scan-body stk2 target bclo-tbl acc)))
              ((equal hd "let-mv")
-              (let* ((stk1 (xa-obj-wasm-bs (cdr (cdr (cdr form))) rem))
-                     (stk2 (cons (nth 2 form) stk1)))
+              (let* ((stk1 (xa-obj-wasm-bs (cdr (cdr (cdr form))) rem)) (stk2 (cons (nth 2 form) stk1)))
                 (xa-air-rt-raw-scan-body stk2 target bclo-tbl acc)))
              ((or (equal hd "call") (equal hd "call-void") (equal hd "call-rt") (equal hd "tailcall"))
-              (let ((nm (xa-air-rt-lbl-str (nth 1 form)))
-                    (stk1 (xa-obj-wasm-bs (cdr (cdr form)) rem)))
-                (xa-air-rt-raw-scan-body stk1 target bclo-tbl
-                  (if (stringp nm) (cons nm acc) acc))))
+              (let ((nm (xa-air-rt-lbl-str (nth 1 form))) (stk1 (xa-obj-wasm-bs (cdr (cdr form)) rem)))
+                (xa-air-rt-raw-scan-body stk1 target bclo-tbl (if (stringp nm) (cons nm acc) acc))))
              ((or (equal hd "call-ext") (equal hd "call-ext-raw")
                   (equal hd "call-ext-void") (equal hd "call-ext-raw-void"))
-              (xa-air-rt-raw-scan-body
-                (xa-obj-wasm-bs (cdr (cdr (cdr form))) rem)
-                target bclo-tbl acc))
+              (xa-air-rt-raw-scan-body (xa-obj-wasm-bs (cdr (cdr (cdr form))) rem) target bclo-tbl acc))
              ((or (equal hd "call-ext-ty") (equal hd "call-ext-raw-ty"))
               (xa-air-rt-raw-scan-body
                 (xa-obj-wasm-bs (cdr (cdr (cdr (cdr form)))) rem)
@@ -943,8 +859,7 @@
                   (xa-air-rt-raw-scan-body stk1 target bclo-tbl acc))))
              ((or (equal hd "sym-addr") (equal hd "data") (equal hd "sym"))
               (let ((nm (xa-air-rt-lbl-str (nth 1 form))))
-                (xa-air-rt-raw-scan-body rem target bclo-tbl
-                  (if (stringp nm) (cons nm acc) acc))))
+                (xa-air-rt-raw-scan-body rem target bclo-tbl (if (stringp nm) (cons nm acc) acc))))
              ((or (equal hd "call-clo") (equal hd "tailcall-clo"))
               (xa-air-rt-raw-scan-body (xa-obj-wasm-bs (cdr form) rem) target bclo-tbl
                 (cons "rt_call_clo" acc)))
@@ -969,8 +884,7 @@
               (let ((nm (xa-air-rt-lbl-str (nth 1 form))))
                 (xa-air-rt-raw-scan-body (xa-obj-wasm-bs (cdr (cdr form)) rem) target bclo-tbl
                   (if (stringp nm) (cons nm acc) acc))))
-             ((equal hd "f")
-              (xa-air-rt-raw-scan-body rem target bclo-tbl acc))
+             ((equal hd "f") (xa-air-rt-raw-scan-body rem target bclo-tbl acc))
              ((equal hd "trap")
               (let ((kind (xa-air-rt-kw-str (nth 1 form))))
                 (xa-air-rt-raw-scan-body rem target bclo-tbl
@@ -978,8 +892,7 @@
                           (if (fx= (xa-list-len form) 3) "rt_err_val" "rt_b_error")
                           (xa-air-rt-trap-label kind))
                         acc))))
-             (t
-              (xa-air-rt-raw-scan-body (xa-obj-wasm-bs (cdr form) rem) target bclo-tbl acc)))))))))
+             (t (xa-air-rt-raw-scan-body (xa-obj-wasm-bs (cdr form) rem) target bclo-tbl acc)))))))))
 
 ;; Indexes raw merged runtime routines into body, alias, signature, error-root, and label maps in one pass.
 (def xa-air-rt-raw-build-maps-and-lbls (forms body-m alias-m sigs err-acc lbl-m)
@@ -1017,16 +930,13 @@
 (def- xa-air-rt-raw-worklist-loop (wl visited alias-m body-m target bclo-tbl cache)
   (if (null wl)
     visited
-    (let* ((sym (car wl))
-           (rest (cdr wl))
-           (ch (if (stringp sym) (xa-sb-get sym alias-m) nil)))
+    (let* ((sym (car wl)) (rest (cdr wl)) (ch (if (stringp sym) (xa-sb-get sym alias-m) nil)))
       (if (null ch)
         (xa-air-rt-raw-worklist-loop rest visited alias-m body-m target bclo-tbl cache)
         (let ((cname (cdr ch)))
           (if (not (null (xa-sb-get cname visited)))
             (xa-air-rt-raw-worklist-loop rest visited alias-m body-m target bclo-tbl cache)
-            (let* ((visited1 (xa-sb-put cname t visited))
-                   (bh (xa-sb-get cname body-m)))
+            (let* ((visited1 (xa-sb-put cname t visited)) (bh (xa-sb-get cname body-m)))
               (if (null bh)
                 (xa-air-rt-raw-worklist-loop rest visited1 alias-m body-m target bclo-tbl cache)
                 (let* ((bc (xa-air-rt-w1n-expand-lazy-body-cached (cdr bh) cache))
@@ -1074,8 +984,7 @@
 
 ;; Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) or FFI table (`rt_d_pow10_16`).
 (def xa-air-rt-pal-ffi-str-p (nm)
-  (or (and (fx>= (len nm) 9) (equal (sub nm 0 9) "rt_d_ffi_"))
-      (equal nm "rt_d_pow10_16")))
+  (or (and (fx>= (len nm) 9) (equal (sub nm 0 9) "rt_d_ffi_")) (equal nm "rt_d_pow10_16")))
 
 ;; Maps PAL data labels that static x86-64 ELFs drop unconditionally (excluding `rt_d_ffi_*`, gated by `rt_ffi_trap_msg`).
 (def xa-air-rt-pal-nonffi-label-set (ds m)
@@ -1113,8 +1022,7 @@
   (list "rt_restore_heap_regs" "rt_err_notfn" "rt_err_arity" "rt_err_type" "rt_sb_stack_err" "rt_prim_oob"))
 
 ;; Compact core roots for non-JIT `--lib` objects: minimal core trap set.
-(def xa-air-rt-compact-lib-core-roots ()
-  (xa-air-rt-compact-core-roots))
+(def xa-air-rt-compact-lib-core-roots () (xa-air-rt-compact-core-roots))
 
 ;; Transitive runtime dependencies of hand-assembled native trampolines for exact reachability worklists.
 (def xa-air-rt-tramp-deps (key rest)
@@ -1146,11 +1054,8 @@
 (def- xa-air-rt-parse-pairs (s (i i64) (n i64) acc)
   (if (fx>= i n)
     (reverse acc)
-    (let* ((sp (string-find s " " i))
-           (end (if (fx< sp 0) n sp))
-           (co (string-find s ":" i)))
-      (xa-air-rt-parse-pairs s (fx+ end 1) n
-        (cons (cons (sub s i co) (sub s (fx+ co 1) end)) acc)))))
+    (let* ((sp (string-find s " " i)) (end (if (fx< sp 0) n sp)) (co (string-find s ":" i)))
+      (xa-air-rt-parse-pairs s (fx+ end 1) n (cons (cons (sub s i co) (sub s (fx+ co 1) end)) acc)))))
 
 (def xa-air-rt-nonjit-sb-alts ()
   (let ((s "rt_w2s_jev_memo_end:rt_aot_jit_unwind rt_w1d_sb_charge:rt_aot_jit_unwind rt_w1n_sb_charge:rt_aot_jit_unwind rt_w1n_s2n_ws_fuel:rt_aot_jit_unwind rt_sb_charge:rt_aot_jit_unwind rt_w1d_sb_fuel_chk:rt_aot_jit_unwind rt_w1s_chk_cap:rt_aot_jit_unwind rt_w1d_key_cmp_charge:rt_aot_jit_unwind rt_w1s_sb_charge_evac:rt_aot_jit_unwind rt_w1s_sb_gc_entry:rt_w1s_gc_entry_nosb rt_w1d_hnode_eq_sb:rt_err_type rt_w1d_hnode_no_nan_sb:rt_err_type rt_w1d_string_join_sb:rt_err_type rt_w1d_substring_sb:rt_err_type rt_w1d_str_append2_sb:rt_err_type rt_w1d_nth_sb:rt_err_type rt_w1d_length_sb:rt_err_type rt_w1d_hash_bytes_sb:rt_err_type rt_w2p_sb_sym_cap:rt_err_type rt_w1s_fatal_sb_mem:rt_err_type rt_w1n_fatal_sb_mem:rt_err_type rt_w1n_s2n_sb:rt_err_type rt_w1n_mul_gen:rt_err_type rt_w1n_sub_sb:rt_err_type rt_w1n_cmp_sb:rt_err_type rt_w1n_fmt_big_sb:rt_err_type rt_sandbox_mem_err:rt_err_type rt_sandbox_fuel_err:rt_err_type "))
@@ -1197,8 +1102,7 @@
 ;; Closed-world static-ELF aliases for minimal programs with no arenas, vectors, or file writes.
 (def xa-air-rt-cli-min-elf-alts ()
   (cons '("rt_b_vec" . "rt_pal_futex_table_init")
-    (cons '("rt_w1s_file_str_storage" . "rt_pal_futex_table_init")
-      (xa-air-rt-no-arena-elf-alts))))
+    (cons '("rt_w1s_file_str_storage" . "rt_pal_futex_table_init") (xa-air-rt-no-arena-elf-alts))))
 
 ;; Closed-world static-ELF subtype and pool-kind aliases, each family bound to its own exclusive 3-6 B target.
 (def- xa-air-rt-sub-elf-alts ()
@@ -1227,8 +1131,7 @@
     (t (xa-air-rt-refs-use-apply-p (cdr refs)))))
 
 ;; True when substring `pat` occurs anywhere in string `s`.
-(def xa-air-rt-diet-has-sub-p (s pat)
-  (fx>= (string-find s pat 0) 0))
+(def xa-air-rt-diet-has-sub-p (s pat) (fx>= (string-find s pat 0) 0))
 
 ;; Accumulate lower 8 capability bits (flt, fut, f64v, f32v, i64v, i32v, u8v, slice) for symbol `nm`.
 (def xa-air-rt-diet-ref-bits-lo (nm bits)
@@ -1280,8 +1183,7 @@
 
 ;; True when `rtn` is the multiplexed R5 builtin entrypoint eligible for per-codec specialization.
 (def- xa-air-r5sp-target-p (rtn)
-  (or (equal rtn "rt_b_u8_vec_png_unfilter_row")
-      (equal rtn "rt_fbip_u8_vec_png_unfilter_row")))
+  (or (equal rtn "rt_b_u8_vec_png_unfilter_row") (equal rtn "rt_fbip_u8_vec_png_unfilter_row")))
 
 ;; Quick check whether any instruction or terminator in block `blk` calls the multiplexed R5 entrypoint.
 (def- xa-air-r5sp-blk-has-p (insts i n tm)
@@ -1331,8 +1233,7 @@
 (def- xa-air-r5sp-scan-insts (insts i n ret06-m ci64 cfix in06 chg)
   (if (fx>= i n)
     (list ci64 cfix in06 chg)
-    (let* ((ins (vec-ref insts i))
-           (dsts (xa-air-inst-dsts ins)))
+    (let* ((ins (vec-ref insts i)) (dsts (xa-air-inst-dsts ins)))
       (if (or (null dsts) (not (null (cdr dsts))))
         (xa-air-r5sp-scan-insts insts (fx+ i 1) n ret06-m ci64 cfix in06 chg)
         (let* ((dn (car (car dsts)))
@@ -1402,8 +1303,7 @@
 ;; Record one `blk-ref`'s edge arguments into `edges-m` keyed by target block name.
 (def- xa-air-r5sp-add-bref (bref edges-m)
   (if (and (pairp bref) (eq (car bref) 'blk-ref))
-    (let* ((tgt (nth 1 bref)) (eargs (nth 2 bref)))
-      (put edges-m tgt (cons eargs (get edges-m tgt))))
+    (let* ((tgt (nth 1 bref)) (eargs (nth 2 bref))) (put edges-m tgt (cons eargs (get edges-m tgt))))
     edges-m))
 
 ;; Collect all `blk-ref` and `sw-arm` edge argument lists from terminator operand list `args`.
@@ -1526,9 +1426,7 @@
         ((xa-air-r5sp-in06-p flt-op in06) "png_core")
         ((null fv) nil)
         (t
-         (let ((k (cdr fv))
-               (has-b (not (null bv)))
-               (b (if (null bv) -1 (cdr bv))))
+         (let ((k (cdr fv)) (has-b (not (null bv))) (b (if (null bv) -1 (cdr bv))))
            (cond
              ((and (= k 7) has-b (= b 11)) "pal8_rows")
              ((and (= k 7) has-b) "media_row")
@@ -1572,7 +1470,7 @@
            (sfx (if (xa-air-r5sp-target-p cn) (xa-air-r5sp-pick-sfx args cfix in06) nil)))
       (if (null sfx)
         (xa-air-r5sp-rw-insts insts (fx+ i 1) n cfix in06 (cons ins acc) chg)
-        (let* ((nargs (cons (list 'imm-sym (xa-air-r5sp-callee cn sfx)) (cdr args)))
+        (let* ((nargs (xa-cl2 'imm-sym (xa-air-r5sp-callee cn sfx) (cdr args)))
                (nins (xa-air-mk-inst (xa-air-inst-dsts ins) op0 nargs
                        (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
           (xa-air-r5sp-rw-insts insts (fx+ i 1) n cfix in06 (cons nins acc) t))))))
@@ -1591,7 +1489,7 @@
            (cn (if (and (equal top "tailcall.rt") (pairp targs)) (xa-air-v-callee-name targs) ""))
            (sfx (if (xa-air-r5sp-target-p cn) (xa-air-r5sp-pick-sfx targs cfix in06) nil))
            (ntm (if (null sfx) tm
-                  (xa-air-mk-term top0 (cons (list 'imm-sym (xa-air-r5sp-callee cn sfx)) (cdr targs))
+                  (xa-air-mk-term top0 (xa-cl2 'imm-sym (xa-air-r5sp-callee cn sfx) (cdr targs))
                     (xa-air-term-src tm) (xa-air-term-attrs tm))))
            (bchg (or (cdr ir) (not (null sfx))))
            (nblk (if bchg
@@ -1604,9 +1502,7 @@
 (def- xa-air-r5sp-rw-fns (fns ret06-m acc)
   (if (null fns)
     (reverse acc)
-    (let* ((fn (car fns))
-           (blocks (xa-air-fn-blocks fn))
-           (nb (vec-len blocks)))
+    (let* ((fn (car fns)) (blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
       (if (not (xa-air-r5sp-blks-has-p blocks 0 nb))
         (xa-air-r5sp-rw-fns (cdr fns) ret06-m (cons fn acc))
         (let* ((ar (xa-air-r5sp-analyze-fn fn ret06-m))
@@ -1628,8 +1524,7 @@
 
 ;; Specialize `rt_{b,fbip}_u8_vec_png_unfilter_row` calls inside a single lowered AIR-L function (zero-alloc when absent).
 (def xa-air-rt-r5-split-fn (fn)
-  (let* ((blocks (xa-air-fn-blocks fn))
-         (nb (vec-len blocks)))
+  (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
     (if (not (xa-air-r5sp-blks-has-p blocks 0 nb))
       fn
       (let* ((ar (xa-air-r5sp-analyze-fn fn (map)))

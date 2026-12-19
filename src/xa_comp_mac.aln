@@ -45,9 +45,7 @@
 
 ;; Functionally replaces the 24-slot metadata vector of an xa-cmod while keeping its hot/cold code lists and id counter.
 (def xa-cmod-with-v (mod nv)
-  (let* ((r1 (cdr mod))
-         (r2 (cdr r1)))
-    (cons (car mod) (cons (car r1) (cons (car r2) nv)))))
+  (let* ((r1 (cdr mod)) (r2 (cdr r1))) (cons (car mod) (cons (car r1) (cons (car r2) nv)))))
 
 ;; Returns the module's hot IR instruction stream (stored in reverse emission order).
 (def xa-cmod-xcmcode (item) (car item))
@@ -125,63 +123,47 @@
 (def xa-cmod-xcmo2 (item) (at (cdr (cdr (cdr item))) 21))
 
 ;; Reports whether `-O2` optimization mode is enabled, handling both bare boolean, `'size` (`-Os`), and tuple `xcmo2` forms.
-(def xa-cmod-o2-p (mod)
-  (let ((o2 (xa-cmod-xcmo2 mod))) (if (pairp o2) (car o2) o2)))
+(def xa-cmod-o2-p (mod) (let ((o2 (xa-cmod-xcmo2 mod))) (if (pairp o2) (car o2) o2)))
 
 ;; Reports whether `-Os` size-aware optimization mode (`'size`) is enabled on `mod`.
-(def xa-cmod-opt-size-p (mod)
-  (let ((o2 (xa-cmod-xcmo2 mod))) (eq (if (pairp o2) (car o2) o2) 'size)))
+(def xa-cmod-opt-size-p (mod) (let ((o2 (xa-cmod-xcmo2 mod))) (eq (if (pairp o2) (car o2) o2) 'size)))
 
 ;; Reports whether strict `-O2` (excluding `-O0`, `-O1`, and `-Os`) is enabled on `mod`.
-(def xa-cmod-o2-strict-p (mod)
-  (and (not (null mod)) (xa-cmod-o2-p mod) (not (xa-cmod-opt-size-p mod))))
+(def xa-cmod-o2-strict-p (mod) (and (not (null mod)) (xa-cmod-o2-p mod) (not (xa-cmod-opt-size-p mod))))
 
 ;; Extracts the FBIP linear-ownership table from slot 1 of the module's `xcmo2` tuple.
 (def xa-cmod-lintbl (mod)
-  (let ((o2 (xa-cmod-xcmo2 mod)))
-    (if (pairp o2) (let ((r1 (cdr o2))) (if (pairp r1) (car r1) r1)) nil)))
+  (let ((o2 (xa-cmod-xcmo2 mod))) (if (pairp o2) (let ((r1 (cdr o2))) (if (pairp r1) (car r1) r1)) nil)))
 
 ;; Extracts the gradual type-checker table `(fntypes . stypes)` from slot 2 of `xcmo2`.
 (def xa-cmod-typtbl (mod)
   (let ((o2 (xa-cmod-xcmo2 mod)))
-    (if (and (pairp o2) (pairp (cdr o2)) (pairp (cdr (cdr o2))))
-      (nth 2 o2)
-      nil)))
+    (if (and (pairp o2) (pairp (cdr o2)) (pairp (cdr (cdr o2)))) (nth 2 o2) nil)))
 
 ;; Extracts the compiler-flags tuple `(contracts caps sandbox trace-fn)` from slot 3 of `xcmo2`.
 (def xa-cmod-cflags (mod)
   (let ((o2 (xa-cmod-xcmo2 mod)))
-    (if (and (pairp o2)
-          (pairp (cdr o2))
-          (pairp (cdr (cdr o2)))
-          (pairp (cdr (cdr (cdr o2)))))
+    (if (and (pairp o2) (pairp (cdr o2)) (pairp (cdr (cdr o2))) (pairp (cdr (cdr (cdr o2)))))
       (nth 3 o2)
       nil)))
 
 ;; Reports whether runtime `requires`/`ensures`/`decreases` contract checking is active.
 (def xa-cmod-contracts-p (mod)
-  (let ((cf (xa-cmod-cflags mod)))
-    (if (pairp cf) (not (null (car cf))) nil)))
+  (let ((cf (xa-cmod-cflags mod))) (if (pairp cf) (not (null (car cf))) nil)))
 
 ;; Extracts the static `--caps` capability allowlist from the module's compiler flags.
 (def xa-cmod-caps (mod)
-  (let ((cf (xa-cmod-cflags mod)))
-    (if (and (pairp cf) (pairp (cdr cf))) (nth 1 cf) nil)))
+  (let ((cf (xa-cmod-cflags mod))) (if (and (pairp cf) (pairp (cdr cf))) (nth 1 cf) nil)))
 
 ;; Reports whether sandbox compilation mode is enabled (disallowing JIT and capability escapes).
 (def xa-cmod-sandbox-p (mod)
   (let ((cf (xa-cmod-cflags mod)))
-    (if (and (pairp cf) (pairp (cdr cf)) (pairp (cdr (cdr cf))))
-      (not (null (nth 2 cf)))
-      nil)))
+    (if (and (pairp cf) (pairp (cdr cf)) (pairp (cdr (cdr cf)))) (not (null (nth 2 cf))) nil)))
 
 ;; Extracts the optional `--trace` target function pattern from the module's compiler flags.
 (def xa-cmod-trace-fn (mod)
   (let ((cf (xa-cmod-cflags mod)))
-    (if (and (pairp cf)
-          (pairp (cdr cf))
-          (pairp (cdr (cdr cf)))
-          (pairp (cdr (cdr (cdr cf)))))
+    (if (and (pairp cf) (pairp (cdr cf)) (pairp (cdr (cdr cf))) (pairp (cdr (cdr (cdr cf)))))
       (nth 3 cf)
       nil)))
 
@@ -199,8 +181,7 @@
 (def xa-trace-matches-p (tfn (fname str)) -> bool
   (cond
     ((or (null tfn) (equal (len tfn) 0) (equal (len fname) 0)) nil)
-    ((equal tfn "*")
-     (not (xa-trace-std-helper-p fname)))
+    ((equal tfn "*") (not (xa-trace-std-helper-p fname)))
     (t (equal tfn fname))))
 
 ;; Bounds-safe list indexing helper for reading optional trailing slots of versioned metadata tuples.
@@ -220,18 +201,13 @@
       t)))
 
 ;; Extracts the return-guard analysis table from slot 4 of the module's `xcmo2` tuple.
-(def xa-cmod-retguard (mod)
-  (let ((o2 (xa-cmod-xcmo2 mod)))
-    (if (pairp o2) (xa-nth-safe 4 o2) nil)))
+(def xa-cmod-retguard (mod) (let ((o2 (xa-cmod-xcmo2 mod))) (if (pairp o2) (xa-nth-safe 4 o2) nil)))
 
 ;; Extracts the extended analysis pair `(utbl fncaps)` from slot 5 of `xcmo2`.
-(def xa-cmod-extra (mod)
-  (let ((o2 (xa-cmod-xcmo2 mod)))
-    (if (pairp o2) (xa-nth-safe 5 o2) nil)))
+(def xa-cmod-extra (mod) (let ((o2 (xa-cmod-xcmo2 mod))) (if (pairp o2) (xa-nth-safe 5 o2) nil)))
 
 ;; Functionally replaces slot 21 (`xcmo2`) inside the module's metadata vector.
-(def xa-cmod-set-o2 (mod o2val)
-  (xa-cmod-with-v mod (put (cdr (cdr (cdr mod))) 21 o2val)))
+(def xa-cmod-set-o2 (mod o2val) (xa-cmod-with-v mod (put (cdr (cdr (cdr mod))) 21 o2val)))
 
 ;; Updates the FBIP linear-ownership table inside `xcmo2` while preserving all sibling slots.
 (def xa-cmod-set-lintbl (mod lintbl)
@@ -250,8 +226,7 @@
   (xa-cmod-set-o2 mod (list (xa-cmod-o2-p mod) (xa-cmod-lintbl mod) (xa-cmod-typtbl mod) (xa-cmod-cflags mod) (xa-cmod-retguard mod) extra)))
 
 ;; Extracts the affine/linear uniqueness (`!T`) ownership table from the module's extra payload.
-(def xa-cmod-utbl (mod)
-  (let ((ex (xa-cmod-extra mod))) (if (pairp ex) (car ex) nil)))
+(def xa-cmod-utbl (mod) (let ((ex (xa-cmod-extra mod))) (if (pairp ex) (car ex) nil)))
 
 ;; Updates the uniqueness-ownership table in the module's extra payload while keeping `fncaps` and `ffi`.
 (def xa-cmod-set-utbl (mod utbl)
@@ -268,13 +243,10 @@
 ;; Extracts the FFI declarations pair `(externs . exports)` from slot 2 of the module's extra payload.
 (def xa-cmod-ffi (mod)
   (let ((ex (xa-cmod-extra mod)))
-    (if (and (pairp ex) (pairp (cdr ex)) (pairp (cdr (cdr ex))))
-      (car (cdr (cdr ex)))
-      nil)))
+    (if (and (pairp ex) (pairp (cdr ex)) (pairp (cdr (cdr ex)))) (car (cdr (cdr ex))) nil)))
 
 ;; Updates the FFI declarations pair `(externs . exports)` in the module's extra payload while keeping `utbl` and `fncaps`.
-(def xa-cmod-set-ffi (mod ffi)
-  (xa-cmod-set-extra mod (list (xa-cmod-utbl mod) (xa-cmod-fncaps mod) ffi)))
+(def xa-cmod-set-ffi (mod ffi) (xa-cmod-set-extra mod (list (xa-cmod-utbl mod) (xa-cmod-fncaps mod) ffi)))
 
 ;; Constructs the 14-slot per-function codegen context tracking stack layout, lexical env, TCO/leaf state, and regs.
 (def make-xa-fnctx (xfcfn xfcbodylbl xfcenv xfcparlocs xfcslot xfcmaxslot xfcboxed xfccapt xfcparams xfcmut xfcleaf xfcfreeregs xfcinlinedepth xfcfix)
@@ -338,28 +310,20 @@
 
 ;; Linear string-key alist lookup used by the `xa-cmod-upd` and `xa-fnctx-upd` record-update macros.
 (def xa-upd-assoc-get (k al)
-  (cond
-    ((null al) nil)
-    ((equal k (car (car al))) (car al))
-    (t (xa-upd-assoc-get k (cdr al)))))
+  (cond ((null al) nil) ((equal k (car (car al))) (car al)) (t (xa-upd-assoc-get k (cdr al)))))
 
 ;; Validates keyword/value pairs for record-update macros, rejecting odd counts, unknown fields, and duplicates.
 (def- xa-upd-parse-kvs (kvs fields seen)
   (cond
     ((null kvs) seen)
-    ((null (pairp (cdr kvs)))
-     (error "xa-upd: odd number of keyword/value arguments"))
-    ((null (symbolp (car kvs)))
-     (error "xa-upd: expected keyword symbol"))
+    ((null (pairp (cdr kvs))) (error "xa-upd: odd number of keyword/value arguments"))
+    ((null (symbolp (car kvs))) (error "xa-upd: expected keyword symbol"))
     (t
      (let ((kn (string-downcase (str (car kvs)))))
        (cond
-         ((null (xa-upd-assoc-get kn fields))
-          (error (cat "xa-upd: unknown field " kn)))
-         ((not (null (xa-upd-assoc-get kn seen)))
-          (error (cat "xa-upd: duplicate field " kn)))
-         (t
-          (xa-upd-parse-kvs (cdr (cdr kvs)) fields (cons (cons kn (car (cdr kvs))) seen))))))))
+         ((null (xa-upd-assoc-get kn fields)) (error (cat "xa-upd: unknown field " kn)))
+         ((not (null (xa-upd-assoc-get kn seen))) (error (cat "xa-upd: duplicate field " kn)))
+         (t (xa-upd-parse-kvs (cdr (cdr kvs)) fields (cons (cons kn (car (cdr kvs))) seen))))))))
 
 ;; Builds the positional constructor argument list for a record-update macro, keeping unchanged fields via getters.
 (def- xa-upd-build-args (fields mvar kvmap acc)
@@ -400,30 +364,25 @@
 
 ;; Functional record-update macro for `xa-cmod`; binds non-symbol targets once to avoid duplicate evaluation.
 (defmacro xa-cmod-upd (mod &rest kvs)
-  (let* ((fields (xa-cmod-fields-alist))
-         (kvmap (xa-upd-parse-kvs kvs fields nil)))
+  (let* ((fields (xa-cmod-fields-alist)) (kvmap (xa-upd-parse-kvs kvs fields nil)))
     (if (symbolp mod)
       (cons 'make-xa-cmod (xa-upd-build-args fields mod kvmap nil))
       (let ((mv `m#))
-        `(let ((,mv ,mod))
-           ,(cons 'make-xa-cmod (xa-upd-build-args fields mv kvmap nil)))))))
+        `(let ((,mv ,mod)) ,(cons 'make-xa-cmod (xa-upd-build-args fields mv kvmap nil)))))))
 
 ;; Functional record-update macro for `xa-fnctx`; binds non-symbol targets once to avoid duplicate evaluation.
 (defmacro xa-fnctx-upd (ctx &rest kvs)
-  (let* ((fields (xa-fnctx-fields-alist))
-         (kvmap (xa-upd-parse-kvs kvs fields nil)))
+  (let* ((fields (xa-fnctx-fields-alist)) (kvmap (xa-upd-parse-kvs kvs fields nil)))
     (if (symbolp ctx)
       (cons 'make-xa-fnctx (xa-upd-build-args fields ctx kvmap nil))
       (let ((cv `c#))
-        `(let ((,cv ,ctx))
-           ,(cons 'make-xa-fnctx (xa-upd-build-args fields cv kvmap nil)))))))
+        `(let ((,cv ,ctx)) ,(cons 'make-xa-fnctx (xa-upd-build-args fields cv kvmap nil)))))))
 
 ;; Expands a list of string keys into `(equal v ...)` test forms for `xa-str-in` and `xa-str-case`.
 (def- xa-str-eq-list (v ks acc)
   (cond
     ((null ks) (reverse acc))
-    ((and (pairp ks) (stringp (car ks)))
-     (xa-str-eq-list v (cdr ks) (cons (list 'equal v (car ks)) acc)))
+    ((and (pairp ks) (stringp (car ks))) (xa-str-eq-list v (cdr ks) (cons (list 'equal v (car ks)) acc)))
     (t (error "xa-str-case: invalid key pattern"))))
 
 ;; Lowers `xa-str-case` branches into `cond` clauses, validating string/list keys and requiring `else`/`t` last.
@@ -433,15 +392,13 @@
     (let ((cl (car cls)))
       (if (or (null (pairp cl)) (null (cdr cl)))
         (error "xa-str-case: malformed clause")
-        (let ((pat (car cl))
-              (body (cdr cl)))
+        (let ((pat (car cl)) (body (cdr cl)))
           (cond
             ((and (symbolp pat) (or (eq pat t) (equal (string-downcase (str pat)) "else")))
              (if (not (null (cdr cls)))
                (error "xa-str-case: else/t clause must be last")
                (xa-str-case-clauses v (cdr cls) (cons (cons t body) acc))))
-            ((stringp pat)
-             (xa-str-case-clauses v (cdr cls) (cons (cons (list 'equal v pat) body) acc)))
+            ((stringp pat) (xa-str-case-clauses v (cdr cls) (cons (cons (list 'equal v pat) body) acc)))
             ((and (pairp pat) (null (cdr pat)) (stringp (car pat)))
              (xa-str-case-clauses v (cdr cls) (cons (cons (list 'equal v (car pat)) body) acc)))
             ((pairp pat)
@@ -452,15 +409,10 @@
 ;; Stage-0 string membership macro expanding to `equal` tests while evaluating non-atomic scrutinees once.
 (defmacro xa-str-in (v &rest ks)
   (cond
-    ((null ks)
-     (if (or (symbolp v) (stringp v) (numberp v)) nil `(progn ,v nil)))
+    ((null ks) (if (or (symbolp v) (stringp v) (numberp v)) nil `(progn ,v nil)))
     ((null (cdr ks)) `(equal ,v ,(car ks)))
-    ((and (symbolp v) (not (null v)) (not (eq v t)))
-     (cons 'or (xa-str-eq-list v ks nil)))
-    (t
-     (let ((sv `v#))
-       `(let ((,sv ,v))
-          ,(cons 'or (xa-str-eq-list sv ks nil)))))))
+    ((and (symbolp v) (not (null v)) (not (eq v t))) (cons 'or (xa-str-eq-list v ks nil)))
+    (t (let ((sv `v#)) `(let ((,sv ,v)) ,(cons 'or (xa-str-eq-list sv ks nil)))))))
 
 ;; Stage-0 string dispatch macro expanding to `cond` over `equal` tests with single scrutinee evaluation.
 (defmacro xa-str-case (v &rest clauses)
@@ -468,9 +420,7 @@
     (if (or (symbolp v) (stringp v) (numberp v)) nil `(progn ,v nil))
     (if (and (symbolp v) (not (null v)) (not (eq v t)))
       (cons 'cond (xa-str-case-clauses v clauses nil))
-      (let ((sv `v#))
-        `(let ((,sv ,v))
-           ,(cons 'cond (xa-str-case-clauses sv clauses nil)))))))
+      (let ((sv `v#)) `(let ((,sv ,v)) ,(cons 'cond (xa-str-case-clauses sv clauses nil)))))))
 
 ;; Initializes a fresh empty `xa-cmod` with label counter 1, `--pure` enabled by default, and empty tables.
 (def xa-cmod-new ()
@@ -478,13 +428,8 @@
 
 ;; Allocates the next monotonic integer id from `xa-cmod` in O(1) without copying the 23-slot metadata vector.
 (def xa-cmod-next-id (mod)
-  (let* ((r1 (cdr mod))
-         (r2 (cdr r1))
-         (nid (car r2)))
-    (->> (cons (fx+ nid 1) (cdr r2))
-      (cons (car r1))
-      (cons (car mod))
-      (cons nid))))
+  (let* ((r1 (cdr mod)) (r2 (cdr r1)) (nid (car r2)))
+    (->> (cons (fx+ nid 1) (cdr r2)) (cons (car r1)) (cons (car mod)) (cons nid))))
 
 ;; Allocates a fresh numeric code label id on the module.
 (def xa-cmod-label (pfx mod) (xa-cmod-next-id mod))
@@ -494,13 +439,11 @@
 
 ;; Prepends one static data item to the module's data segment (metadata slot 13).
 (def xa-cmod-emit-data (ins mod)
-  (let ((v (cdr (cdr (cdr mod)))))
-    (xa-cmod-with-v mod (put v 13 (cons ins (at v 13))))))
+  (let ((v (cdr (cdr (cdr mod))))) (xa-cmod-with-v mod (put v 13 (cons ins (at v 13))))))
 
 ;; Case-insensitively interns a symbol in the module table, assigning a deterministic id and recording emission order.
 (def xa-cmod-intern-sym (sname mod)
-  (let* ((low (string-downcase sname))
-         (hit (xa-sb-get-val low (xa-cmod-xcmsyms mod))))
+  (let* ((low (string-downcase sname)) (hit (xa-sb-get-val low (xa-cmod-xcmsyms mod))))
     (if (not (null hit))
       (cons hit mod)
       (let* ((pair (xa-cmod-next-id mod))
@@ -508,10 +451,7 @@
              (mod2 (cdr pair))
              (v (cdr (cdr (cdr mod2))))
              (ntbl (xa-sb-put low sid (at v 6))))
-        (->> (cons (cons sid low) (at v 7))
-          (put (put v 6 ntbl) 7)
-          (xa-cmod-with-v mod2)
-          (cons sid))))))
+        (->> (cons (cons sid low) (at v 7)) (put (put v 6 ntbl) 7) (xa-cmod-with-v mod2) (cons sid))))))
 
 ;; Interns a string literal in the module pool, deduplicating static data while preserving emission order.
 (def xa-cmod-intern-str (sval mod)
@@ -523,10 +463,7 @@
              (mod2 (cdr pair))
              (v (cdr (cdr (cdr mod2))))
              (ntbl (xa-sb-put sval sid (at v 8))))
-        (->> (cons (cons sid sval) (at v 9))
-          (put (put v 8 ntbl) 9)
-          (xa-cmod-with-v mod2)
-          (cons sid))))))
+        (->> (cons (cons sid sval) (at v 9)) (put (put v 8 ntbl) 9) (xa-cmod-with-v mod2) (cons sid))))))
 
 ;; Interns a decimal bigint literal string in the module pool for static initialization.
 (def xa-cmod-intern-big (decstr mod)
@@ -574,21 +511,16 @@
                  (if (or (fx< sp 0) (fx>= (fx+ sp 1) tl)) -1 (xa-tbl-find tbl k kl (fx+ sp 1)))))))))))
 
 ;; Zero-allocation flat-table 1-byte value-code lookup returning the ASCII code right after ` k:`, or 0 if absent.
-(def xa-kv-code (k tbl) -> i64
-  (let ((p0 (xa-kv-pos k tbl)))
-    (if (fx< p0 0) 0 (char-code-at tbl p0))))
+(def xa-kv-code (k tbl) -> i64 (let ((p0 (xa-kv-pos k tbl))) (if (fx< p0 0) 0 (char-code-at tbl p0))))
 
 ;; Parses unsigned decimal digits starting at `i` in `tbl` until space; zero-alloc helper for `xa-kv-uint`.
 (def- xa-kv-uint-loop (tbl (i i64) (acc i64)) -> i64
   (let ((c (char-code-at tbl i)))
-    (if (and (fx>= c 48) (fx<= c 57))
-      (xa-kv-uint-loop tbl (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)))
-      acc)))
+    (if (and (fx>= c 48) (fx<= c 57)) (xa-kv-uint-loop tbl (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48))) acc)))
 
 ;; Zero-allocation flat-table unsigned-integer lookup (`" k:N "` entries); returns `-1` if absent.
 (def xa-kv-uint (k tbl) -> i64
-  (let ((p0 (xa-kv-pos k tbl)))
-    (if (fx< p0 0) -1 (xa-kv-uint-loop tbl p0 0))))
+  (let ((p0 (xa-kv-pos k tbl))) (if (fx< p0 0) -1 (xa-kv-uint-loop tbl p0 0))))
 
 ;; Zero-allocation scan for `" " + k + " "` in space-padded set table `tbl` starting at `p`, advancing by space boundaries.
 (def- xa-set-find (k tbl (kl i64) (tl i64) (p i64))
@@ -619,18 +551,13 @@
   (let ((p0 (xa-kv-pos name tbl)))
     (if (fx< p0 0)
       nil
-      (let* ((sp (string-find tbl " " p0))
-             (c1 (string-find tbl ":" p0)))
+      (let* ((sp (string-find tbl " " p0)) (c1 (string-find tbl ":" p0)))
         (if (or (fx< c1 0) (fx> c1 sp))
-          (let ((ar (xa-bi-parse-int tbl p0 sp 0 0))
-                (st (xa-bi-stem-u name 0 (len name) nil)))
+          (let ((ar (xa-bi-parse-int tbl p0 sp 0 0)) (st (xa-bi-stem-u name 0 (len name) nil)))
             (list ar (cat "rt_b_" st) (cat "rt_clo_" st)))
-          (let* ((ar (xa-bi-parse-int tbl p0 c1 0 0))
-                 (p1 (fx+ c1 1))
-                 (c2 (string-find tbl ":" p1)))
+          (let* ((ar (xa-bi-parse-int tbl p0 c1 0 0)) (p1 (fx+ c1 1)) (c2 (string-find tbl ":" p1)))
             (if (or (fx< c2 0) (fx> c2 sp))
-              (let ((st (sub tbl p1 sp)))
-                (list ar (cat "rt_b_" st) (cat "rt_clo_" st)))
+              (let ((st (sub tbl p1 sp))) (list ar (cat "rt_b_" st) (cat "rt_clo_" st)))
               (list ar (sub tbl p1 c2) (sub tbl (fx+ c2 1) sp)))))))))
 
 (def xa-builtin-info-a (name)
@@ -674,8 +601,7 @@
           (list ar (cat "rt_ffi_" st) (cat "rt_clo_ffi_" st)))
         (let ((d (xa-word-zc-ffi-lower-builtin name)))
           (if (null d) nil
-            (let ((rtn (nth 2 d)))
-              (list (car d) rtn (cat "rt_clo_ffi_" (sub rtn 10 (len rtn)))))))))))
+            (let ((rtn (nth 2 d))) (list (car d) rtn (cat "rt_clo_ffi_" (sub rtn 10 (len rtn)))))))))))
 
 ;; Second-char dispatcher for `f*` builtins (`fx*`, `f64*`, `f32*`, `ffi-*`, function/future/format/force).
 (def- xa-builtin-info-f (name)
@@ -689,8 +615,7 @@
       (49 (xa-word-builtin-info name))
       (117
         (cond
-          ((equal name "functionp")
-           (list 1 "rt_b_functionp" "rt_clo_functionp"))
+          ((equal name "functionp") (list 1 "rt_b_functionp" "rt_clo_functionp"))
           ((equal name "funcall") (list -1 "rt_b_funcall" "rt_clo_funcall"))
           ((equal name "futurep") (list 1 "rt_b_futurep" "rt_clo_futurep"))
           (t nil)))
@@ -826,8 +751,7 @@
       (104
         (cond
           ((equal name "has") (list 2 "rt_b_map_has" "rt_clo_map_has"))
-          ((equal name "hmac-sha256")
-           (list 2 "rt_b_hmac_sha256" "rt_clo_hmac_sha256"))
+          ((equal name "hmac-sha256") (list 2 "rt_b_hmac_sha256" "rt_clo_hmac_sha256"))
           (t nil)))
       (108
         (cond
@@ -851,16 +775,13 @@
           (t nil)))
       (120
         (cond
-          ((equal name "xa-jit-call")
-           (list 3 "rt_b_xa_jit_call" "rt_clo_xa_jit_call"))
-          ((equal name "xa-jit-sandbox")
-           (list -1 "rt_b_xa_jit_sandbox" "rt_clo_xa_jit_sandbox"))
+          ((equal name "xa-jit-call") (list 3 "rt_b_xa_jit_call" "rt_clo_xa_jit_call"))
+          ((equal name "xa-jit-sandbox") (list -1 "rt_b_xa_jit_sandbox" "rt_clo_xa_jit_sandbox"))
           ((equal name "xa-jit-sandbox-stats")
            (list -1 "rt_b_xa_jit_sandbox_stats" "rt_clo_xa_jit_sandbox_stats"))
           ((equal name "xa-jit-sandbox-isolated")
            (list -1 "rt_b_xa_jit_sandbox_isolated" "rt_clo_xa_jit_sandbox_isolated"))
-          ((equal name "xa-write-elf-raw")
-           (list 2 "rt_b_write_elf_raw" "rt_clo_write_elf_raw"))
+          ((equal name "xa-write-elf-raw") (list 2 "rt_b_write_elf_raw" "rt_clo_write_elf_raw"))
           ((equal name "xa-try") (list 1 "rt_b_xa_try" "rt_clo_xa_try"))
           (t nil)))
       (else nil))))
@@ -874,10 +795,8 @@
     ((equal name "apply") (cons 2 -1))
     ((equal name "funcall") (cons 1 -1))
     ((equal name "fx-") (cons 1 2))
-    ((or (equal name "xa-jit-sandbox") (equal name "xa-jit-sandbox-stats"))
-     (cons 6 6))
-    ((equal name "xa-jit-sandbox-isolated")
-     (cons 6 7))
+    ((or (equal name "xa-jit-sandbox") (equal name "xa-jit-sandbox-stats")) (cons 6 6))
+    ((equal name "xa-jit-sandbox-isolated") (cons 6 7))
     (t (cons 0 -1))))
 
 ;; Formats and raises a compile-time arity mismatch error from an `(min . max)` range and actual count.
@@ -892,8 +811,7 @@
                (cat (str (car rng)) (if (equal (car rng) 1) " argument" " arguments")))
               ((< (cdr rng) 0)
                (cat "at least " (cat (str (car rng)) (if (equal (car rng) 1) " argument" " arguments"))))
-              (t
-               (cat (str (car rng)) (cat " to " (cat (str (cdr rng)) " arguments")))))
+              (t (cat (str (car rng)) (cat " to " (cat (str (cdr rng)) " arguments")))))
             (cat ", got " (str argc))))))))
 
 ;; Verifies an argument count satisfies an `(min . max)` range (negative max = unbounded), failing on mismatch.
@@ -920,11 +838,9 @@
   (cond
     ((xa-nt-ntu-p typ) t)
     ((or (symbolp typ) (stringp typ))
-     (let ((s (if (stringp typ) typ (str typ))))
-       (and (> (len s) 0) (equal (at s 0) 33))))
+     (let ((s (if (stringp typ) typ (str typ)))) (and (> (len s) 0) (equal (at s 0) 33))))
     ((and (pairp typ) (symbolp (car typ)))
-     (let ((s (str (car typ))))
-       (and (> (len s) 0) (equal (at s 0) 33))))
+     (let ((s (str (car typ)))) (and (> (len s) 0) (equal (at s 0) 33))))
     (t nil)))
 
 ;; Strips the `!` prefix and enforces that only FBIP-capable container types carry uniqueness annotations.
@@ -978,8 +894,7 @@
 ;; Recognizes the Wave-T11 numeric type names `num` / `number`. They are ordinary built-in types that any
 ;; declaration may still shadow (a pre-existing `(trait (Num a) ...)` or `(type num i64)` keeps working), so
 ;; they stay out of the reserved-name list and are recognized as atomic type arguments here instead.
-(def xa-numeric-type-name-p (s)
-  (or (equal s "num") (equal s "number")))
+(def xa-numeric-type-name-p (s) (or (equal s "num") (equal s "number")))
 
 ;; Recognizes reserved built-in type names so generic declarations reject them as type parameter names.
 (def xa-builtin-type-name-p (s)
@@ -993,15 +908,13 @@
 ;; True for the two Wave-T11 numeric-tower spellings. They name the `num` primitive in every signature, but a
 ;; user program may still declare a `Num` struct, ADT, alias or trait that shadows them, so they are kept out
 ;; of `xa-builtin-type-name-p`, which is what guards declaration names.
-(def xa-num-prim-name-p (s)
-  (or (equal s "num") (equal s "number")))
+(def xa-num-prim-name-p (s) (or (equal s "num") (equal s "number")))
 
 ;; True for every name a type annotation resolves to a primitive: the builtin type names plus `num` and
 ;; `number`. This is the predicate a type-parameter name is rejected against, so `(trait (Ord num) ...)`,
 ;; `(def (pick (num Ord)) ...)` and `(impl ((num Show)) ...)` are refused exactly as `alien-eval` and
 ;; `alien-verify` refuse them.
-(def xa-prim-type-name-p (s)
-  (or (xa-builtin-type-name-p s) (xa-num-prim-name-p s)))
+(def xa-prim-type-name-p (s) (or (xa-builtin-type-name-p s) (xa-num-prim-name-p s)))
 
 ;; True when the program declares a struct, ADT or type alias named `s`. The normalizer is handed two shapes
 ;; of declaration table: the `__typ_decl:` map macro expansion builds, and the `struct:` / `data:` /
@@ -1026,14 +939,11 @@
 ;; Tail-recursive scan locating the final `/` in a qualified name to separate module prefix from local name.
 (def- xa-split-mod-prefix-loop ((s str) (i i64) (last i64)) -> xa-comp-ana-str-pair
   (if (>= i (len s))
-    (if (< last 0)
-      (cons "" s)
-      (cons (sub s 0 (+ last 1)) (sub s (+ last 1) (len s))))
+    (if (< last 0) (cons "" s) (cons (sub s 0 (+ last 1)) (sub s (+ last 1) (len s))))
     (xa-split-mod-prefix-loop s (+ i 1) (if (equal (at s i) 47) i last))))
 
 ;; Splits a qualified name into `(mod-prefix-with-slash . base-name)` so generated helpers preserve module scope.
-(def xa-split-mod-prefix ((s str)) -> xa-comp-ana-str-pair
-  (xa-split-mod-prefix-loop s 0 -1))
+(def xa-split-mod-prefix ((s str)) -> xa-comp-ana-str-pair (xa-split-mod-prefix-loop s 0 -1))
 
 ;; Builds an AVL membership set from a list of strings for O(log n) type-parameter and name lookups.
 (def xa-str-list-to-avl (xs acc)
@@ -1048,8 +958,7 @@
     (let ((p (car ps)))
       (if (null (symbolp p))
         (error (cat "Type error: invalid type parameter " (cat (str p) (cat " in " nstr))))
-        (let* ((raw (str p))
-               (low (string-downcase raw)))
+        (let* ((raw (str p)) (low (string-downcase raw)))
           (cond
             ((or (equal (len raw) 0) (>= (string-find raw "/" 0) 0) (equal (at raw 0) 32))
              (error (cat "Type error: invalid type parameter " (cat raw (cat " in " nstr)))))
@@ -1124,8 +1033,7 @@
     ((and (xa-asm-proper-list-p p) (symbolp (car p)) (null (null (car p)))
        (null (xa-sym-bang-p (car p))) (pairp (cdr p)) (xa-tr-cnames-ok-p (cdr p)))
      (car p))
-    (t
-     (error (cat "Type error: invalid type parameter " (cat (format-sexp p) (cat " in " nstr)))))))
+    (t (error (cat "Type error: invalid type parameter " (cat (format-sexp p) (cat " in " nstr)))))))
 
 ;; Wave-T15 keyword hardening of one header element: nil for an ordinary element, `'where` for the `:where` marker
 ;; that starts a non-empty constraint tail, and an error for an empty `:where` or any other keyword, which is never a
@@ -1147,8 +1055,7 @@
     (let ((p (xa-tr-hdr-param-sym (car ps) nstr)))
       (if (null (symbolp p))
         (error (cat "Type error: invalid type parameter " (cat (str p) (cat " in " nstr))))
-        (let* ((raw (str p))
-               (low (string-downcase raw)))
+        (let* ((raw (str p)) (low (string-downcase raw)))
           (cond
             ((or (equal (len raw) 0) (>= (string-find raw "/" 0) 0) (equal (at raw 0) 32))
              (error (cat "Type error: invalid type parameter " (cat raw (cat " in " nstr)))))
@@ -1192,8 +1099,7 @@
     ((null xs) t)
     ((null (pairp xs)) nil)
     ((symbolp (car xs))
-     (let* ((raw (str (car xs)))
-            (low (if (> (len raw) 1) (string-downcase (sub raw 1 (len raw))) "")))
+     (let* ((raw (str (car xs))) (low (if (> (len raw) 1) (string-downcase (sub raw 1 (len raw))) "")))
        (if (and (> (len raw) 1)
              (equal (at raw 0) 33)
              (< (string-find raw "/" 0) 0)
@@ -1224,14 +1130,12 @@
   (cond
     ((null eff) t)
     ((symbolp eff)
-     (let* ((raw (str eff))
-            (low (if (> (len raw) 1) (string-downcase (sub raw 1 (len raw))) "")))
+     (let* ((raw (str eff)) (low (if (> (len raw) 1) (string-downcase (sub raw 1 (len raw))) "")))
        (and (> (len raw) 1)
          (equal (at raw 0) 33)
          (< (string-find raw "/" 0) 0)
          (or (equal low "pure") (xa-cap-name-valid-p low) (null (xa-type-fbip-base-p low))))))
-    ((and (pairp eff) (xa-asm-proper-list-p eff))
-     (xa-fn-eff-list-syntax-p eff))
+    ((and (pairp eff) (xa-asm-proper-list-p eff)) (xa-fn-eff-list-syntax-p eff))
     (t nil)))
 
 ;; Parses a non-empty list of `!cap`/`!e` items inside `(fn (A ...) R (!c ...))` into `("eff" mask evars)`.
@@ -1246,12 +1150,10 @@
             (error (cat "Type error: invalid fn effect specifier " raw))
             (let ((low (string-downcase (sub raw 1 (len raw)))))
               (cond
-                ((equal low "pure")
-                 (error "Type error: !pure cannot be combined inside an effect list"))
+                ((equal low "pure") (error "Type error: !pure cannot be combined inside an effect list"))
                 ((xa-cap-name-valid-p low)
                  (xa-parse-fn-type-eff-list (cdr xs) effset check-scope (fxor mask (xa-cap-one-mask low)) seen evs))
-                ((xa-type-fbip-base-p low)
-                 (error (cat "Type error: invalid fn effect specifier " raw)))
+                ((xa-type-fbip-base-p low) (error (cat "Type error: invalid fn effect specifier " raw)))
                 ((and check-scope (or (null effset) (null (xa-sb-has-p low effset))))
                  (error (cat "Capability error: undeclared effect variable " raw)))
                 ((xa-sb-has-p low seen)
@@ -1271,8 +1173,7 @@
            (cond
              ((equal low "pure") (list "eff" 0 nil))
              ((xa-cap-name-valid-p low) (list "eff" (xa-cap-one-mask low) nil))
-             ((xa-type-fbip-base-p low)
-              (error (cat "Type error: invalid fn effect specifier " raw)))
+             ((xa-type-fbip-base-p low) (error (cat "Type error: invalid fn effect specifier " raw)))
              ((and check-scope (or (null effset) (null (xa-sb-has-p low effset))))
               (error (cat "Capability error: undeclared effect variable " raw)))
              (t (list "eff" 0 (list low))))))))
@@ -1286,10 +1187,7 @@
   (if (or isstypes (null stbl))
     nil
     (let ((at (xa-avl-get "__assoc_types" stbl)))
-      (if (null at)
-        nil
-        (let ((h (xa-avl-get hs (cdr at))))
-          (if (null h) nil (cdr h)))))))
+      (if (null at) nil (let ((h (xa-avl-get hs (cdr at)))) (if (null h) nil (cdr h)))))))
 
 ;; Queries declared type existence and generic arity from either the typechecker's `stypes` or macro AVL table.
 (def xa-lookup-tdecl-info (nm stbl isstypes)
@@ -1304,9 +1202,7 @@
          (t nil))))
     (t
      (let ((th (xa-avl-get (cat "__typ_decl:" nm) stbl)))
-       (if (null (null th))
-         (list t (nth 1 (cdr th)))
-         nil)))))
+       (if (null (null th)) (list t (nth 1 (cdr th))) nil)))))
 
 ;; Non-nil members of a closed union's member list, in order. A `nil` member spells nullability, so
 ;; `(or nil T ...)` is exactly `(? (or T ...))`; only the other members are type arguments.
@@ -1338,8 +1234,7 @@
 ;; Tests whether a lowercase name is a struct, ADT or newtype the unit declares with no type parameters, so a bare
 ;; mention of it in a type position is that declared type.
 (def xa-tparam-shadowed-p (low stbl isstypes)
-  (let ((td (xa-lookup-tdecl-info low stbl isstypes)))
-    (and (not (null td)) (equal (nth 1 td) 0))))
+  (let ((td (xa-lookup-tdecl-info low stbl isstypes))) (and (not (null td)) (equal (nth 1 td) 0))))
 
 ;; `xa-all-tparams-has-p` for a type-name position: a generic declaration's header parameter is implicitly in scope
 ;; outside its own header, but never over a declared nullary type of the same name (`(struct Foo ...)` next to
@@ -1351,13 +1246,10 @@
 (def- xa-ret-mentions-result-loop (stk)
   (if (null stk)
     nil
-    (let* ((expr (car stk))
-           (rem (cdr stk)))
+    (let* ((expr (car stk)) (rem (cdr stk)))
       (cond
         ((symbolp expr)
-         (if (equal (string-downcase (str expr)) "result")
-           t
-           (xa-ret-mentions-result-loop rem)))
+         (if (equal (string-downcase (str expr)) "result") t (xa-ret-mentions-result-loop rem)))
         ((pairp expr)
          (let ((hd (car expr)))
            (if (and (symbolp hd) (or (equal (string-downcase (str hd)) "quote") (equal (string-downcase (str hd)) "dyn") (equal (str hd) "__xa_vec_lit")))
@@ -1366,8 +1258,7 @@
         (t (xa-ret-mentions-result-loop rem))))))
 
 ;; Detects whether a return-annotation subform mentions `result`, distinguishing refinement predicates from type args.
-(def xa-ret-mentions-result-p (expr)
-  (xa-ret-mentions-result-loop (list expr)))
+(def xa-ret-mentions-result-p (expr) (xa-ret-mentions-result-loop (list expr)))
 
 ;; Recognizes the list spelling of an effect type argument, `(!io !actors)`, so an effect-parameterized struct,
 ;; ADT or alias takes several effects where a bare `!io` token supplies one; `(!vec i64)` stays a uniqueness
@@ -1379,9 +1270,7 @@
 (def xa-is-type-expr-loop (stk stbl isstypes tpset allow_alltp strict)
   (if (null stk)
     t
-    (let* ((expr (car (car stk)))
-           (intarg (cdr (car stk)))
-           (rem (cdr stk)))
+    (let* ((expr (car (car stk))) (intarg (cdr (car stk))) (rem (cdr stk)))
       (cond
         ((and (null intarg) (or (xa-nt-ntu-p expr) (xa-nt-marker-p expr)))
          (xa-is-type-expr-loop (cons (cons (nth 1 expr) nil) rem) stbl isstypes tpset allow_alltp strict))
@@ -1422,8 +1311,7 @@
                   ((null td)
                    (if (or strict intarg) nil (xa-is-type-expr-loop rem stbl isstypes tpset allow_alltp strict)))
                   ((> (nth 1 td) 0) nil)
-                  (t
-                   (xa-is-type-expr-loop rem stbl isstypes tpset allow_alltp strict))))))))
+                  (t (xa-is-type-expr-loop rem stbl isstypes tpset allow_alltp strict))))))))
         ((and (pairp expr) (xa-asm-proper-list-p expr) (symbolp (car expr)))
          (let* ((s (string-downcase (str (car expr))))
                 (args (cdr expr))
@@ -1502,9 +1390,7 @@
 (def- xa-norm-type-validate-core (stk stbl isstypes tpset allow_alltp partial pending)
   (if (null stk)
     (null pending)
-    (let* ((expr (car (car stk)))
-           (intarg (cdr (car stk)))
-           (rem (cdr stk)))
+    (let* ((expr (car (car stk))) (intarg (cdr (car stk))) (rem (cdr stk)))
       (cond
         ((or (null expr) (equal expr 0) (equal expr 1))
          (if intarg
@@ -1524,19 +1410,15 @@
               (cond
                 ((not (null (xa-eff-token-name expr)))
                  (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending))
-                (intarg
-                 (error "Type error: uniqueness annotation ! is only allowed at top level"))
+                (intarg (error "Type error: uniqueness annotation ! is only allowed at top level"))
                 (t
                  (let ((_ub (xa-type-unique-base s)))
                    (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending)))))
              ((xa-prim-type-name-in-p s stbl isstypes)
               (cond
-                ((equal s "?")
-                 (error "Type error: Type ? expects 1 type argument, got 0"))
-                ((equal s "or")
-                 (error "Type error: Type or expects at least 2 type arguments, got 0"))
-                ((equal s "tuple")
-                 (error "Type error: tuple expects at least 1 type argument"))
+                ((equal s "?") (error "Type error: Type ? expects 1 type argument, got 0"))
+                ((equal s "or") (error "Type error: Type or expects at least 2 type arguments, got 0"))
+                ((equal s "tuple") (error "Type error: tuple expects at least 1 type argument"))
                 ((and (null intarg) (equal s "values"))
                  (error "Type error: invalid type expression values"))
                 ((or (equal s "values")
@@ -1593,8 +1475,7 @@
        (let ((_qn (xa-sym-type-quote-name expr)))
          (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending)))
       ((not (null (xa-vecn-parse expr)))
-       (let* ((pr (xa-vecn-parse expr))
-              (_n (xa-vecn-norm-len pr expr stbl isstypes tpset allow_alltp)))
+       (let* ((pr (xa-vecn-parse expr)) (_n (xa-vecn-norm-len pr expr stbl isstypes tpset allow_alltp)))
          (cond
            ((and (equal (at hs 0) 33) (not (null intarg)))
             (error "Type error: uniqueness annotation ! is only allowed at top level"))
@@ -1605,8 +1486,7 @@
        (cond
          ((and (not (null intarg)) (xa-eff-list-targ-p expr))
           (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending))
-         (intarg
-          (error "Type error: uniqueness annotation ! is only allowed at top level"))
+         (intarg (error "Type error: uniqueness annotation ! is only allowed at top level"))
          (t
           (let ((_ub (xa-type-unique-base expr)))
             (xa-norm-type-validate-core (xa-air-opt-kd-add-ref-aliases (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending)))))
@@ -1638,8 +1518,7 @@
             (xa-norm-type-validate-core (xa-air-opt-kd-add-ref-aliases (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending)))
          ((equal hs "values")
           (cond
-            ((< got 1)
-             (error "Type error: Type values expects at least 1 type argument, got 0"))
+            ((< got 1) (error "Type error: Type values expects at least 1 type argument, got 0"))
             ((and intarg (not (eq intarg 'fnret)))
              (error (cat "Type error: (values ...) is only allowed as a return type, got " (format-sexp expr))))
             (t (xa-norm-type-validate-core (xa-air-opt-kd-add-ref-aliases (reverse args) t rem) stbl isstypes tpset allow_alltp partial pending))))
@@ -1710,13 +1589,11 @@
 
 ;; Tests whether a normalized runtime type descriptor is the closed-union form `(or m1 m2 ...)`
 ;; (or the flow-narrowed `(or-inf m1 m2 ...)` variant the mono pass builds on false branches).
-(def xa-norm-or-desc-p (c)
-  (and (pairp c) (or (eq (car c) 'or) (eq (car c) 'or-inf))))
+(def xa-norm-or-desc-p (c) (and (pairp c) (or (eq (car c) 'or) (eq (car c) 'or-inf))))
 
 ;; Tests whether a normalized runtime type descriptor carries no runtime information (`any`-like), so a
 ;; union containing it degrades to the unguarded `0` descriptor.
-(def- xa-norm-or-trivial-p (c)
-  (or (equal c 0) (equal c "any") (equal c "bool")))
+(def- xa-norm-or-trivial-p (c) (or (equal c 0) (equal c "any") (equal c "bool")))
 
 ;; Prepends one normalized member to a union accumulator `(reversed-members . nullable-flag)`, flattening
 ;; nested `(or ...)` / `(opt ...)` descriptors, hoisting `"opt:<inner>"` nullability, and skipping duplicates.
@@ -1730,9 +1607,7 @@
 
 ;; Folds a member list into a deduplicated union accumulator.
 (def- xa-norm-or-add-list (ms acc)
-  (if (null ms)
-    acc
-    (xa-norm-or-add-list (cdr ms) (xa-norm-or-add (car ms) acc))))
+  (if (null ms) acc (xa-norm-or-add-list (cdr ms) (xa-norm-or-add (car ms) acc))))
 
 ;; Finalizes normalized union members into a runtime descriptor, keeping the legacy `"opt:<inner>"` string
 ;; form for a single nullable member so existing guard emitters stay unchanged.
@@ -1741,11 +1616,7 @@
     ((null rs) 0)
     ((and (null (cdr rs)) (null optp)) (car rs))
     ((null (cdr rs))
-     (let ((m (car rs)))
-       (cond
-         ((equal m 1) "opt:i64")
-         ((stringp m) (cat "opt:" m))
-         (t (cons 'opt m)))))
+     (let ((m (car rs))) (cond ((equal m 1) "opt:i64") ((stringp m) (cat "opt:" m)) (t (cons 'opt m)))))
     (optp (cons 'opt (cons 'or rs)))
     (t (cons 'or rs))))
 
@@ -1810,8 +1681,7 @@
             (cat "struct:" s))
            (t (xa-norm-sym-type s)))))
       ((and (pairp typ) (symbolp (car typ)))
-       (let* ((hs (string-downcase (str (car typ))))
-              (td (xa-lookup-tdecl-info hs stbl isstypes)))
+       (let* ((hs (string-downcase (str (car typ)))) (td (xa-lookup-tdecl-info hs stbl isstypes)))
          (cond
            ((xa-sym-type-quote-p typ) (xa-sym-type-quote-norm typ))
            ((and (not (null td)) (> (nth 1 td) 0)) (cat "struct:" hs))
@@ -1883,26 +1753,19 @@
 
 ;; Appends space-separated displayable names of every union member onto `acc`.
 (def- xa-typ-name-join (xs acc)
-  (if (null xs)
-    acc
-    (xa-typ-name-join (cdr xs) (cat acc (cat " " (xa-typ-name (car xs)))))))
+  (if (null xs) acc (xa-typ-name-join (cdr xs) (cat acc (cat " " (xa-typ-name (car xs)))))))
 
 ;; Tests whether an internal gradual type represents a user-defined struct or ADT (`"struct:..."`).
-(def xa-typ-is-struct-p (tp)
-  (and (stringp tp) (>= (len tp) 7) (equal (sub tp 0 7) "struct:")))
+(def xa-typ-is-struct-p (tp) (and (stringp tp) (>= (len tp) 7) (equal (sub tp 0 7) "struct:")))
 
 ;; Tests whether an internal gradual type represents a nullable wrapper (`"opt:..."`).
-(def xa-typ-is-opt-p (tp)
-  (and (stringp tp) (>= (len tp) 4) (equal (sub tp 0 4) "opt:")))
+(def xa-typ-is-opt-p (tp) (and (stringp tp) (>= (len tp) 4) (equal (sub tp 0 4) "opt:")))
 
 ;; Unwraps an `"opt:..."` internal gradual type to its underlying non-nullable code (`"opt:i64"` -> `1`).
-(def xa-typ-opt-inner (tp)
-  (let ((s (sub tp 4 (len tp))))
-    (if (equal s "i64") 1 s)))
+(def xa-typ-opt-inner (tp) (let ((s (sub tp 4 (len tp)))) (if (equal s "i64") 1 s)))
 
 ;; Tests whether an internal gradual type represents a fixed-arity tuple (`"tup:..."`).
-(def xa-typ-is-tup-p (tp)
-  (and (stringp tp) (>= (len tp) 4) (equal (sub tp 0 4) "tup:")))
+(def xa-typ-is-tup-p (tp) (and (stringp tp) (>= (len tp) 4) (equal (sub tp 0 4) "tup:")))
 
 ;; Exact-integer and numeric widening of the mono pass's descriptors: `i64 <: int <: num` and `f64 <: num`
 ;; hold one way only; signed 62..64-bit integer literals (`"i64b"`) widen to `i64`, `int`, and `num` (matching
@@ -1926,8 +1789,7 @@
     ((and (xa-typ-is-struct-p t1) (equal t2 "vec")) t)
     ((and (xa-typ-is-tup-p t1) (equal t2 "vec")) t)
     ((and (equal t1 "vec") (xa-typ-is-tup-p t2)) t)
-    (t
-     (or (and (equal t1 "list") (equal t2 "pair")) (and (equal t1 "pair") (equal t2 "list"))))))
+    (t (or (and (equal t1 "list") (equal t2 "pair")) (and (equal t1 "pair") (equal t2 "list"))))))
 
 ;; Coarse gradual type compatibility predicate for the legacy mono pass: enforces `"nil"` vs non-nullable
 ;; types while unwrapping `opt:` so flow-sensitive narrowing is enforced by `xa-gtyp-check-mod-lim`. Closed-union
@@ -1938,12 +1800,9 @@
     ((and (equal t1 "nil") (xa-norm-or-desc-p t2)) (xa-typ-nil-ok-some-p (cdr t2)))
     ((xa-norm-or-desc-p t2) (xa-typ-compat-into-some-p (cdr t2) t1))
     ((xa-norm-or-desc-p t1) (xa-typ-compat-some-p (cdr t1) t2))
-    ((and (pairp t2) (eq (car t2) 'opt))
-     (or (equal t1 "nil") (xa-typ-compat-p t1 (cdr t2))))
-    ((and (pairp t1) (eq (car t1) 'opt))
-     (xa-typ-compat-p (cdr t1) t2))
-    ((equal t1 "nil")
-     (or (equal t2 "nil") (equal t2 "bool") (equal t2 "list") (xa-typ-is-opt-p t2)))
+    ((and (pairp t2) (eq (car t2) 'opt)) (or (equal t1 "nil") (xa-typ-compat-p t1 (cdr t2))))
+    ((and (pairp t1) (eq (car t1) 'opt)) (xa-typ-compat-p (cdr t1) t2))
+    ((equal t1 "nil") (or (equal t2 "nil") (equal t2 "bool") (equal t2 "list") (xa-typ-is-opt-p t2)))
     ((equal t2 "nil") nil)
     ((equal t1 t2) t)
     ((or (xa-typ-is-opt-p t1) (xa-typ-is-opt-p t2))
@@ -1964,8 +1823,7 @@
             (cond
               ((not (null hit)) hit)
               ((and (>= (len sname) 7) (equal (sub sname 0 7) "struct:")) nil)
-              (t
-               (xa-sb-get-val (cat "struct:" (string-downcase sname)) st)))))))))
+              (t (xa-sb-get-val (cat "struct:" (string-downcase sname)) st)))))))))
 
 ;; Looks up an ADT's metadata entry in `stypes`, normalizing bare or `"struct:"` keys to `"data:<name>"`.
 (def xa-typ-data-rec (dname mod)
@@ -1978,8 +1836,7 @@
           (let* ((low (string-downcase dname))
                  (key
                    (cond
-                     ((and (>= (len low) 5) (equal (sub low 0 5) "data:"))
-                      low)
+                     ((and (>= (len low) 5) (equal (sub low 0 5) "data:")) low)
                      ((and (>= (len low) 7) (equal (sub low 0 7) "struct:"))
                       (cat "data:" (sub low 7 (len low))))
                      (t (cat "data:" low)))))
@@ -1987,11 +1844,7 @@
 
 ;; Returns a struct's field count from `stypes`, or nil for unknown or negative-tagged ADT records.
 (def xa-typ-struct-nf (sname mod)
-  (let ((rec (xa-typ-struct-rec sname mod)))
-    (cond
-      ((null rec) nil)
-      ((< (car rec) 0) nil)
-      (t (car rec)))))
+  (let ((rec (xa-typ-struct-rec sname mod))) (cond ((null rec) nil) ((< (car rec) 0) nil) (t (car rec)))))
 
 ;; Verifies a struct has 1–6 fields and all are `f64`, qualifying it for unboxed raw-f64 layout.
 (def- xa-typ-all-f64-fields-loop (ftypes cnt)
@@ -2002,8 +1855,7 @@
     (t nil)))
 
 ;; Tests whether a field-type list qualifies for unboxed raw-f64 struct representation (1–6 `f64` fields).
-(def xa-typ-all-f64-fields-p (ftypes)
-  (xa-typ-all-f64-fields-loop ftypes 0))
+(def xa-typ-all-f64-fields-p (ftypes) (xa-typ-all-f64-fields-loop ftypes 0))
 
 ;; Checks `" ?typmeta:"` in `stypes` to see if a struct/ADT is generic (generic types stay boxed).
 (def xa-typ-stypes-generic-p (sname stypes)
@@ -2017,20 +1869,14 @@
 
 ;; Reports whether a named struct/ADT in the module is parameterized, blocking raw unboxed struct lowering.
 (def- xa-typ-struct-generic-p (sname mod)
-  (let ((tt (xa-cmod-typtbl mod)))
-    (if (null tt)
-      nil
-      (xa-typ-stypes-generic-p sname (car (cdr tt))))))
+  (let ((tt (xa-cmod-typtbl mod))) (if (null tt) nil (xa-typ-stypes-generic-p sname (car (cdr tt))))))
 
 ;; Reports whether a non-generic struct uses the unboxed raw-f64 struct representation.
 (def xa-typ-struct-all-f64-p (st mod)
   (if (or (null (stringp st)) (xa-typ-struct-generic-p st mod))
     nil
     (let ((rec (xa-typ-struct-rec st mod)))
-      (cond
-        ((null rec) nil)
-        ((< (car rec) 0) nil)
-        (t (xa-typ-all-f64-fields-p (cdr rec)))))))
+      (cond ((null rec) nil) ((< (car rec) 0) nil) (t (xa-typ-all-f64-fields-p (cdr rec)))))))
 
 ;; Verifies a struct has 1–6 fields and all are `i64`, qualifying it for unboxed raw-i64 layout.
 (def- xa-typ-all-i64-fields-loop (ftypes cnt)
@@ -2042,18 +1888,14 @@
     (t nil)))
 
 ;; Tests whether a field-type list qualifies for unboxed raw-i64 struct representation (1–6 `i64` fields).
-(def xa-typ-all-i64-fields-p (ftypes)
-  (xa-typ-all-i64-fields-loop ftypes 0))
+(def xa-typ-all-i64-fields-p (ftypes) (xa-typ-all-i64-fields-loop ftypes 0))
 
 ;; Reports whether a non-generic struct uses the unboxed raw-i64 struct representation.
 (def xa-typ-struct-all-i64-p (st mod)
   (if (or (null (stringp st)) (xa-typ-struct-generic-p st mod))
     nil
     (let ((rec (xa-typ-struct-rec st mod)))
-      (cond
-        ((null rec) nil)
-        ((< (car rec) 0) nil)
-        (t (xa-typ-all-i64-fields-p (cdr rec)))))))
+      (cond ((null rec) nil) ((< (car rec) 0) nil) (t (xa-typ-all-i64-fields-p (cdr rec)))))))
 
 ;; Builtin gradual-type return table partition for tagged-fixnum (`1`) returning primitives by arity.
 ;; True when 1-byte arity code `c` (`0`..`7`, `9`, or `a` for `{1, 2}`) matches `argc` (exact `equal`, safe for any value).
@@ -2228,12 +2070,10 @@
 (def- xa-mfl-add-fields (pfx fs withp acc)
   (if (null (pairp fs))
     acc
-    (let* ((f (car fs))
-           (s (if (pairp f) (car f) f)))
+    (let* ((f (car fs)) (s (if (pairp f) (car f) f)))
       (xa-mfl-add-fields pfx (cdr fs) withp
         (if (and (symbolp s) (not (null s)))
-          (let* ((fn (string-downcase (str s)))
-                 (a1 (xa-avl-put (cat pfx (cat "-" fn)) t acc)))
+          (let* ((fn (string-downcase (str s))) (a1 (xa-avl-put (cat pfx (cat "-" fn)) t acc)))
             (if withp (xa-avl-put (cat pfx (cat "-with-" fn)) t a1) a1))
           acc)))))
 
@@ -2245,12 +2085,10 @@
       (xa-mfl-add-data-vars (cdr vs)
         (cond
           ((and (symbolp v) (not (null v)))
-           (let ((vn (string-downcase (str v))))
-             (xa-avl-put vn t (xa-avl-put (cat vn "-p") t acc))))
+           (let ((vn (string-downcase (str v)))) (xa-avl-put vn t (xa-avl-put (cat vn "-p") t acc))))
           ((and (pairp v) (symbolp (car v)) (not (null (car v))))
            (let ((vn (string-downcase (str (car v)))))
-             (xa-mfl-add-fields vn (cdr v) nil
-               (xa-avl-put vn t (xa-avl-put (cat vn "-p") t acc)))))
+             (xa-mfl-add-fields vn (cdr v) nil (xa-avl-put vn t (xa-avl-put (cat vn "-p") t acc)))))
           (t acc))))))
 
 ;; Collects local struct and ADT constructor, predicate, accessor, and updater names from module forms.
@@ -2263,16 +2101,14 @@
           (let ((hn (string-downcase (str (car f)))))
             (cond
               ((or (equal hn "struct") (equal hn "defstruct"))
-               (let* ((hdr (nth 1 f))
-                      (hs (if (pairp hdr) (car hdr) hdr)))
+               (let* ((hdr (nth 1 f)) (hs (if (pairp hdr) (car hdr) hdr)))
                  (if (and (symbolp hs) (not (null hs)))
                    (let* ((sn (string-downcase (str hs)))
                           (a1 (xa-avl-put sn t (xa-avl-put (cat "make-" sn) t (xa-avl-put (cat sn "-p") t acc)))))
                      (xa-mfl-add-fields sn (cdr (cdr f)) t a1))
                    acc)))
               ((equal hn "data")
-               (let* ((hdr (nth 1 f))
-                      (hs (if (pairp hdr) (car hdr) hdr)))
+               (let* ((hdr (nth 1 f)) (hs (if (pairp hdr) (car hdr) hdr)))
                  (if (and (symbolp hs) (not (null hs)))
                    (let* ((tn (string-downcase (str hs)))
                           (a1 (xa-avl-put tn t (xa-avl-put (cat tn "-p") t acc))))
@@ -2293,10 +2129,7 @@
 (def- xa-mfl-push-qq (qstk flag lex scoped stk)
   (if (null qstk)
     stk
-    (let* ((top (car qstk))
-           (q (car top))
-           (depth (cdr top))
-           (rem (cdr qstk)))
+    (let* ((top (car qstk)) (q (car top)) (depth (cdr top)) (rem (cdr qstk)))
       (if (null (pairp q))
         (xa-mfl-push-qq rem flag lex scoped stk)
         (let* ((hd (car q))
@@ -2318,9 +2151,7 @@
     (cons lex stk)
     (let* ((b (car bnds))
            (nlex (xa-mfl-bind-sym (if (pairp b) (car b) nil) lex))
-           (nstk (if (and (pairp b) (pairp (cdr b)))
-                   (cons (list flag lex (nth 1 b)) stk)
-                   stk)))
+           (nstk (if (and (pairp b) (pairp (cdr b))) (cons (list flag lex (nth 1 b)) stk) stk)))
       (xa-mfl-push-let-ind (cdr bnds) flag (if isstar nlex lex) isstar nstk))))
 
 ;; Pushes `cond` clauses (`skiphd` nil) or `case` clause bodies (`skiphd` t) onto scoped or unscoped worklist `stk`.
@@ -2335,8 +2166,7 @@
 (def xa-mfl-collect-pat-dflts (pstk acc)
   (if (null pstk)
     acc
-    (let ((p (car pstk))
-          (rem (cdr pstk)))
+    (let ((p (car pstk)) (rem (cdr pstk)))
       (cond
         ((null (pairp p)) (xa-mfl-collect-pat-dflts rem acc))
         ((and (symbolp (car p)) (not (null (car p))))
@@ -2348,8 +2178,7 @@
                    (pairp (cdr p)) (symbolp (car (cdr p)))
                    (equal (string-downcase (str (car (cdr p)))) ":opt")
                    (pairp (cdr (cdr p))))
-              (let ((pat (car (cdr (cdr p))))
-                    (dtail (cdr (cdr (cdr p)))))
+              (let ((pat (car (cdr (cdr p)))) (dtail (cdr (cdr (cdr p)))))
                 (xa-mfl-collect-pat-dflts (cons pat rem) (if (pairp dtail) (cons (cons pat (car dtail)) acc) acc))))
              ((and (not (null (cdr p))) (not (pairp (cdr p))))
               (xa-mfl-collect-pat-dflts (cons (car p) (cons (cdr p) rem)) acc))
@@ -2458,17 +2287,12 @@
 (def- xa-mfl-scan-p (stk mode rset0 hmap ctors macs)
   (if (null stk)
     nil
-    (let* ((fr (car stk))
-           (flag (nth 0 fr))
-           (lex (nth 1 fr))
-           (e (nth 2 fr))
-           (rem (cdr stk)))
+    (let* ((fr (car stk)) (flag (nth 0 fr)) (lex (nth 1 fr)) (e (nth 2 fr)) (rem (cdr stk)))
       (cond
         ((and (equal mode 2) (symbolp e) (not (null e)))
          (let ((sn (string-downcase (str e))))
            (if (and (null (xa-sb-has-p sn lex))
-                    (or (not (null (xa-sb-has-p sn rset0)))
-                        (xa-mfl-opaque-val-p sn hmap ctors macs)))
+                    (or (not (null (xa-sb-has-p sn rset0))) (xa-mfl-opaque-val-p sn hmap ctors macs)))
              t
              (xa-mfl-scan-p rem mode rset0 hmap ctors macs))))
         ((null (pairp e)) (xa-mfl-scan-p rem mode rset0 hmap ctors macs))
@@ -2518,10 +2342,7 @@
 (def- xa-mfl-collect-refs (stk hmap seen acc)
   (if (null stk)
     acc
-    (let* ((top (car stk))
-           (caught (car top))
-           (e (cdr top))
-           (rem (cdr stk)))
+    (let* ((top (car stk)) (caught (car top)) (e (cdr top)) (rem (cdr stk)))
       (cond
         ((and (symbolp e) (not (null e)))
          (let* ((sn (string-downcase (str e)))
@@ -2622,5 +2443,4 @@
                  rset0))
              (rset (if has-fv (xa-avl-put " LAM" t rset1) rset1)))
         (xa-avl-put " RVH" rset
-          (xa-avl-put " HMAP" hmap
-            (xa-avl-put " CTOR" ctors (xa-avl-put " MACS" macs nil))))))))
+          (xa-avl-put " HMAP" hmap (xa-avl-put " CTOR" ctors (xa-avl-put " MACS" macs nil))))))))

@@ -79,24 +79,21 @@
 (def xa-fncap-push-cond (cls bnd stk)
   (if (null cls)
     stk
-    (let* ((cl (car cls))
-           (s1 (if (pairp cl) (xa-push-exprs-with bnd stk cl) stk)))
+    (let* ((cl (car cls)) (s1 (if (pairp cl) (xa-push-exprs-with bnd stk cl) stk)))
       (xa-fncap-push-cond (cdr cls) bnd s1))))
 
 ;; Pushes all `case` clause bodies onto the per-function capability scan stack.
 (def xa-fncap-push-case (cls bnd stk)
   (if (null cls)
     stk
-    (let* ((cl (car cls))
-           (s1 (if (pairp cl) (xa-push-exprs-with bnd stk (cdr cl)) stk)))
+    (let* ((cl (car cls)) (s1 (if (pairp cl) (xa-push-exprs-with bnd stk (cdr cl)) stk)))
       (xa-fncap-push-case (cdr cls) bnd s1))))
 
 ;; Pushes `let` initializer RHS expressions onto the per-function capability scan stack.
 (def xa-fncap-push-let-rhss (bnds bnd stk)
   (if (null bnds)
     stk
-    (let* ((b (car bnds))
-           (s1 (if (and (pairp b) (pairp (cdr b))) (cons (cons (nth 1 b) bnd) stk) stk)))
+    (let* ((b (car bnds)) (s1 (if (and (pairp b) (pairp (cdr b))) (cons (cons (nth 1 b) bnd) stk) stk)))
       (xa-fncap-push-let-rhss (cdr bnds) bnd s1))))
 
 ;; Sequentially pushes `let*` initializer RHSs while extending lexical shadowing `bnd` for capability scanning.
@@ -106,8 +103,7 @@
     (let ((b (car bnds)))
       (if (or (null (pairp b)) (null (pairp (cdr b))))
         (xa-fncap-push-letstar (cdr bnds) bnd stk)
-        (let* ((s1 (cons (cons (nth 1 b) bnd) stk))
-               (nm (str (xa-mac-bnd-var b))))
+        (let* ((s1 (cons (cons (nth 1 b) bnd) stk)) (nm (str (xa-mac-bnd-var b))))
           (xa-fncap-push-letstar (cdr bnds) (xa-avl-put nm t bnd) s1))))))
 
 ;; Scan state: (caps_mask calset callist ind effesc escfns esclams pmapfns pmaplams escbis hasu targs evars)
@@ -249,8 +245,7 @@
 (def- xa-fncap-rawt-or-fn-eff-loop (ms found mask evs)
   (if (null (pairp ms))
     (if found (list "eff" mask evs) nil)
-    (let* ((m (car ms))
-           (pe (xa-fncap-rawt-fn-eff m)))
+    (let* ((m (car ms)) (pe (xa-fncap-rawt-fn-eff m)))
       (cond
         ((not (null pe))
          (xa-fncap-rawt-or-fn-eff-loop (cdr ms) t (fxor mask (nth 1 pe)) (xa-fncap-union-caps (nth 2 pe) evs)))
@@ -340,8 +335,7 @@
       (if (and (pairp rhs) (symbolp (car rhs)) (equal (str (car rhs)) "__xa_uniq")
                (pairp (cdr rhs)) (pairp (cdr (cdr rhs))) (pairp (cdr (cdr (cdr rhs))))
                (pairp (nth 3 rhs)) (equal (car (nth 3 rhs)) 'quote) (pairp (cdr (nth 3 rhs))))
-        (let ((pe (xa-fncap-rawt-fn-eff (nth 1 (nth 3 rhs))))
-              (val (nth 2 rhs)))
+        (let ((pe (xa-fncap-rawt-fn-eff (nth 1 (nth 3 rhs)))) (val (nth 2 rhs)))
           (if (and (pairp val) (symbolp (car val)) (equal (string-downcase (str (car val))) "lambda")
                    (or (null notc) (and (not (eq funs 'no-funs)) (xa-fncap-pure-err-lam-p val bnd funs))))
             pe
@@ -416,8 +410,7 @@
 ;; A `"cont"` container binding is deliberately NOT returned here: projecting a callback out of a container
 ;; is not a call of it and not an escape of it, so every caller of this lookup keeps its previous behavior.
 (def- xa-fncap-bnd-peff (nm bnd)
-  (let ((pe (xa-fncap-bnd-peff-any nm bnd)))
-    (if (and (not (null pe)) (null (xa-nth-safe 3 pe))) pe nil)))
+  (let ((pe (xa-fncap-bnd-peff-any nm bnd))) (if (and (not (null pe)) (null (xa-nth-safe 3 pe))) pe nil)))
 
 ;; Same lookup as `xa-fncap-bnd-peff`, but container (`"cont"`) bindings count too: used only to decide
 ;; whether a dynamic call target is effect-tracked.
@@ -452,8 +445,7 @@
 (def- xa-fncap-rawt-calls-eff-p (stk)
   (if (null stk)
     t
-    (let ((x (car stk))
-          (rem (cdr stk)))
+    (let ((x (car stk)) (rem (cdr stk)))
       (cond
         ((numberp x) (xa-fncap-rawt-calls-eff-p rem))
         ((symbolp x) (if (xa-fncap-rawt-scalar-p (string-downcase (str x))) (xa-fncap-rawt-calls-eff-p rem) nil))
@@ -478,16 +470,14 @@
 (def- xa-fncap-rawt-nom-evars (stk acc)
   (if (null stk)
     acc
-    (let ((x (car stk))
-          (rem (cdr stk)))
+    (let ((x (car stk)) (rem (cdr stk)))
       (cond
         ((symbolp x)
          (let ((ev (xa-eff-token-name x)))
            (xa-fncap-rawt-nom-evars rem (if (stringp ev) (xa-fncap-add-cap ev acc) acc))))
         ((or (null (pairp x)) (null (xa-asm-proper-list-p x))) (xa-fncap-rawt-nom-evars rem acc))
         ((and (symbolp (car x)) (equal (string-downcase (str (car x))) "fn"))
-         (let ((ps (xa-nth-safe 1 x))
-               (r1 (cons (xa-nth-safe 2 x) rem)))
+         (let ((ps (xa-nth-safe 1 x)) (r1 (cons (xa-nth-safe 2 x) rem)))
            (xa-fncap-rawt-nom-evars (if (xa-asm-proper-list-p ps) (xa-rev-prepend ps r1) r1) acc)))
         ((xa-eff-list-targ-p x) (xa-fncap-rawt-nom-evars (xa-rev-prepend x rem) acc))
         (t (xa-fncap-rawt-nom-evars (xa-rev-prepend (cdr x) rem) acc))))))
@@ -557,10 +547,7 @@
 ;; calling the name later stays an accounted dynamic call), else an opaque `t`.
 (def- xa-fncap-let-bnd-val (b rhs bnd funs effctx)
   (let ((pe (xa-fncap-let-bnd-peff b (xa-nth-safe 3 effctx) bnd funs)))
-    (cond
-      ((not (null pe)) pe)
-      ((xa-fncap-eff-tracked-ctx-p rhs bnd effctx) 'tracked-val)
-      (t t))))
+    (cond ((not (null pe)) pe) ((xa-fncap-eff-tracked-ctx-p rhs bnd effctx) 'tracked-val) (t t))))
 
 ;; Verifies every effect variable in `evars` is declared in `effdecl-set` on `curfn`, raising a capability error if missing.
 (def- xa-fncap-chk-evars-decl (evars effdecl-set curfn what)
@@ -674,8 +661,7 @@
 ;; Analyzes higher-order calls (`spawn`, `xa-try`, `funcall`/`apply`, `pmap*`, `pfold`, `par-let`, `future`)
 ;; for caps, indirection, and worker purity.
 (def- xa-fncap-scan-ho (kind args bnd rem funs st effctx)
-  (let ((st0 (xa-fncap-st-cap st (xa-fncap-ho-req kind)))
-        (nbd (xa-fncap-noret bnd effctx)))
+  (let ((st0 (xa-fncap-st-cap st (xa-fncap-ho-req kind))) (nbd (xa-fncap-noret bnd effctx)))
     (cond
       ((null (pairp args))
        (if (equal kind 7)
@@ -701,8 +687,7 @@
               (p0 (xa-fncap-scan-pure-arg (car args) kind bnd funs (nth 0 effctx) st0 sr0)))
          (xa-fncap-scan-loop (cdr p0) funs (car p0) effctx)))
       (t
-       (let* ((targ (car args))
-              (sr (xa-push-exprs-with nbd rem (cdr args))))
+       (let* ((targ (car args)) (sr (xa-push-exprs-with nbd rem (cdr args))))
          (cond
            ((and (symbolp targ) (not (null (xa-fncap-bnd-peff (str targ) bnd))))
             (let* ((pe (xa-fncap-bnd-peff (str targ) bnd))
@@ -766,9 +751,7 @@
            (pe (xa-air-l-bce-assoc idx eps))
            (sp (if (null pe) nil (xa-fncap-cont-split a bnd))))
       (if (not (null sp))
-        (let* ((es (car sp))
-               (os (cdr sp))
-               (ne (xa-list-len es)))
+        (let* ((es (car sp)) (os (cdr sp)) (ne (xa-list-len es)))
           (xa-fncap-expand-eff-args (cdr args) (+ idx 1) eps bnd
             (xa-rev-prepend os (xa-rev-prepend es aacc))
             (xa-fncap-all-eff-eps es nidx pe eacc)
@@ -781,13 +764,10 @@
 (def- xa-fncap-scan-eff-args-loop (callee args idx eps bnd funs stypes notc st sr)
   (if (null args)
     (cons st sr)
-    (let ((a (car args))
-          (pe (xa-air-l-bce-assoc idx eps)))
+    (let ((a (car args)) (pe (xa-air-l-bce-assoc idx eps)))
       (if (null pe)
         (xa-fncap-scan-eff-args-loop callee (cdr args) (+ idx 1) eps bnd funs stypes notc st (cons (cons a bnd) sr))
-        (let ((emask (nth 1 pe))
-              (eevars (nth 2 pe))
-              (ecnt (xa-nth-safe 3 pe)))
+        (let ((emask (nth 1 pe)) (eevars (nth 2 pe)) (ecnt (xa-nth-safe 3 pe)))
           (cond
             ((or (null a) (numberp a) (stringp a))
              (xa-fncap-scan-eff-args-loop callee (cdr args) (+ idx 1) eps bnd funs stypes notc st sr))
@@ -874,10 +854,7 @@
     ((null stk) (cons (reverse elems) (reverse others)))
     ((> n 512) nil)
     (t
-     (let* ((it (car stk))
-            (x (car it))
-            (rem (cdr stk))
-            (k (xa-fncap-cont-kind x bnd)))
+     (let* ((it (car stk)) (x (car it)) (rem (cdr stk)) (k (xa-fncap-cont-kind x bnd)))
        (cond
          ((equal k 1)
           (xa-fncap-cont-split-loop (xa-append-fast (xa-fncap-cont-items (cdr x) nil) rem) bnd elems others (+ n 1)))
@@ -910,8 +887,7 @@
   (if (and (pairp args) (symbolp (car args)) (not (null (car args))) (null (xa-sb-has-p (str (car args)) bnd)))
     (let ((tn (str (car args))))
       (if (xa-sb-has-p tn funs)
-        (let ((eps (xa-fncap-callee-eff-params tn stypes)))
-          (if (null eps) nil (cons tn eps)))
+        (let ((eps (xa-fncap-callee-eff-params tn stypes))) (if (null eps) nil (cons tn eps)))
         nil))
     nil))
 
@@ -981,10 +957,7 @@
 (def- xa-fncap-targs-in-up-p (stk up)
   (if (null stk)
     nil
-    (let* ((ta (car stk))
-           (rem (cdr stk))
-           (kind (nth 3 ta))
-           (aval (nth 4 ta)))
+    (let* ((ta (car stk)) (rem (cdr stk)) (kind (nth 3 ta)) (aval (nth 4 ta)))
       (cond
         ((eq kind 'fn)
          (if (or (has (car up) aval) (and (xa-str-has-upper-p aval 0 (len aval)) (has (cdr up) (string-downcase aval))))
@@ -997,8 +970,7 @@
 (def- xa-fncap-build-upstr-loop (ks utbl em lm)
   (if (null ks)
     (if (fx= (map-len em) 0) nil (cons em lm))
-    (let* ((fn (car ks))
-           (uhit (xa-sb-get-val fn utbl)))
+    (let* ((fn (car ks)) (uhit (xa-sb-get-val fn utbl)))
       (if (and (pairp uhit) (not (null (car uhit))))
         (xa-fncap-build-upstr-loop (cdr ks) utbl (put em fn t) (put lm (string-downcase fn) t))
         (xa-fncap-build-upstr-loop (cdr ks) utbl em lm)))))
@@ -1163,17 +1135,13 @@
 (def- xa-fncap-var-direct-loop (stk nm)
   (if (null stk)
     t
-    (let* ((it (car stk))
-           (rem (cdr stk))
-           (expr (car it))
-           (in-lam (cdr it)))
+    (let* ((it (car stk)) (rem (cdr stk)) (expr (car it)) (in-lam (cdr it)))
       (cond
         ((symbolp expr) (if (equal (str expr) nm) nil (xa-fncap-var-direct-loop rem nm)))
         ((null (pairp expr)) (xa-fncap-var-direct-loop rem nm))
         ((null (xa-asm-proper-list-p expr)) nil)
         (t
-         (let ((hd (car expr))
-               (args (cdr expr)))
+         (let ((hd (car expr)) (args (cdr expr)))
            (if (null (symbolp hd))
              (xa-fncap-var-direct-loop (xa-push-exprs-with in-lam rem expr) nm)
              (case hd
@@ -1242,9 +1210,7 @@
     (let ((b (car bnds)))
       (if (or (null (pairp b)) (null (pairp (cdr b))))
         (xa-fncap-scan-let-bnds (cdr bnds) allb body obnd nbnd funs st stk effctx)
-        (let* ((v0 (car b))
-               (rhs (nth 1 b))
-               (nm (str (xa-mac-bnd-var b))))
+        (let* ((v0 (car b)) (rhs (nth 1 b)) (nm (str (xa-mac-bnd-var b))))
           (if (and (symbolp v0) (not (null v0)) (null (cdr (cdr b)))
                 (xa-fncap-is-inline-lam-p rhs)
                 (null (xa-fncap-dup-bnd-p nm allb 0))
@@ -1269,10 +1235,7 @@
     (let ((b (car bnds)))
       (if (or (null (pairp b)) (null (pairp (cdr b))))
         (xa-fncap-scan-letstar-bnds (cdr bnds) body cbnd funs st stk effctx)
-        (let* ((v0 (car b))
-               (rhs (nth 1 b))
-               (nm (str (xa-mac-bnd-var b)))
-               (tail (cdr bnds)))
+        (let* ((v0 (car b)) (rhs (nth 1 b)) (nm (str (xa-mac-bnd-var b))) (tail (cdr bnds)))
           (if (and (symbolp v0) (not (null v0)) (null (cdr (cdr b)))
                 (xa-fncap-is-inline-lam-p rhs)
                 (let ((lh (xa-parse-lambda-hdr (cdr rhs))))
@@ -1312,8 +1275,7 @@
 (def- xa-fncap-push-case-ret (cls bnd stk effctx)
   (if (null (pairp cls))
     stk
-    (let* ((cl (car cls))
-           (s1 (if (pairp cl) (xa-fncap-push-seq bnd stk (cdr cl) effctx) stk)))
+    (let* ((cl (car cls)) (s1 (if (pairp cl) (xa-fncap-push-seq bnd stk (cdr cl) effctx) stk)))
       (xa-fncap-push-case-ret (cdr cls) bnd s1 effctx))))
 
 ;; Pushes an `if` form's test (outside return position, skipped when testing an effect-tracked param) and branches.
@@ -1354,14 +1316,10 @@
 (def- xa-fncap-scan-loop (stk funs st effctx)
   (if (null stk)
     st
-    (let* ((it (car stk))
-           (rem (cdr stk))
-           (expr (car it))
-           (bnd (cdr it)))
+    (let* ((it (car stk)) (rem (cdr stk)) (expr (car it)) (bnd (cdr it)))
       (cond
         ((symbolp expr)
-         (let* ((nm (str expr))
-                (bh (xa-avl-get nm bnd)))
+         (let* ((nm (str expr)) (bh (xa-avl-get nm bnd)))
            (cond
              ((null bh)
               (if (or (and (fx> (len nm) 0) (fx= (at nm 0) 95)
@@ -1394,8 +1352,7 @@
                   (xa-fncap-scan-loop rem funs st effctx)))))))
         ((null (pairp expr)) (xa-fncap-scan-loop rem funs st effctx))
         (t
-         (let* ((hd (car expr))
-                (args (cdr expr)))
+         (let* ((hd (car expr)) (args (cdr expr)))
            (if (null (symbolp hd))
              (xa-fncap-scan-loop (xa-push-exprs-with bnd rem expr) funs (xa-fncap-st-ind st) effctx)
              (case hd
@@ -1537,8 +1494,7 @@
 (def- xa-fncap-analyze-targs-loop (todo funs effctx ind effesc escfns pmapfns pmaplams escbis hasu esclams acc)
   (if (null todo)
     (list ind pmapfns pmaplams hasu (reverse acc) effesc escfns escbis esclams)
-    (let* ((ta (car todo))
-           (kind (nth 3 ta)))
+    (let* ((ta (car todo)) (kind (nth 3 ta)))
       (if (eq kind 'lam)
         (let* ((lr (xa-fncap-analyze-lam-work (list (nth 4 ta)) funs 0 nil nil nil nil nil nil nil 0 nil nil nil effctx))
                (ntodo (xa-append-fast (nth 9 lr) (cdr todo)))
@@ -1591,8 +1547,7 @@
 (def xa-fncap-has-unknown-ext-p (deps funs globs)
   (if (null deps)
     nil
-    (let* ((d (car deps))
-           (frec (xa-sb-get-val d funs)))
+    (let* ((d (car deps)) (frec (xa-sb-get-val d funs)))
       (if (and (not (null frec)) (null (nth 3 frec)) (null (xa-fncap-ext-lookup d globs)))
         t
         (xa-fncap-has-unknown-ext-p (cdr deps) funs globs)))))
@@ -1661,8 +1616,7 @@
 (def xa-fncap-rawt-evars (stk acc)
   (if (null stk)
     acc
-    (let ((x (car stk))
-          (rem (cdr stk)))
+    (let ((x (car stk)) (rem (cdr stk)))
       (cond
         ((symbolp x)
          (let ((ev (xa-eff-token-name x)))
@@ -1674,8 +1628,7 @@
 (def- xa-fncap-rawt-has-evar-p (stk)
   (if (null stk)
     nil
-    (let ((x (car stk))
-          (rem (cdr stk)))
+    (let ((x (car stk)) (rem (cdr stk)))
       (cond
         ((symbolp x) (if (stringp (xa-eff-token-name x)) t (xa-fncap-rawt-has-evar-p rem)))
         ((pairp x) (xa-fncap-rawt-has-evar-p (cons (car x) (cons (cdr x) rem))))
@@ -1683,17 +1636,13 @@
 
 ;; True when any element of a raw parameter type list is a compound list (only compound types can carry `(fn ... eff)`).
 (def- xa-fncap-rawps-has-pair-p (ps)
-  (cond
-    ((null ps) nil)
-    ((pairp (car ps)) t)
-    (t (xa-fncap-rawps-has-pair-p (cdr ps)))))
+  (cond ((null ps) nil) ((pairp (car ps)) t) (t (xa-fncap-rawps-has-pair-p (cdr ps)))))
 
 ;; Single pass over `stypes` keys indexing `" ?gfn:"` and `" ?fneffdecl:"` entries and detecting return-effect polymorphism.
 (def- xa-fncap-index-stypes (ks stypes gfn fneff retp)
   (if (null ks)
     (list gfn fneff retp)
-    (let* ((k (car ks))
-           (n (len k)))
+    (let* ((k (car ks)) (n (len k)))
       (cond
         ((and (fx>= n 6) (string-eq-at k 0 " ?gfn:"))
          (let* ((fn (sub k 6 n))
@@ -1708,8 +1657,7 @@
 (def- xa-fncap-build-epm (ks gfn fneff acc)
   (if (null ks)
     acc
-    (let* ((fn (car ks))
-           (rawps (car (get gfn fn))))
+    (let* ((fn (car ks)) (rawps (car (get gfn fn))))
       (if (xa-fncap-rawps-has-pair-p rawps)
         (let ((eps (xa-fncap-eff-params-loop rawps 0 (if (null fneff) nil (get fneff fn)) nil)))
           (xa-fncap-build-epm (cdr ks) gfn fneff (if (null eps) acc (put acc fn eps))))
@@ -1772,8 +1720,7 @@
 (def- xa-fncap-init-info-seq (names fncaps funs globs stypes notc fidx tbl depnames hasu uqfns lafns sqfns)
   (if (null names)
     (list tbl (reverse depnames) hasu uqfns (reverse lafns) (reverse sqfns))
-    (let* ((fn (car names))
-           (r (xa-fncap-init-one fn fncaps funs globs stypes notc fidx)))
+    (let* ((fn (car names)) (r (xa-fncap-init-one fn fncaps funs globs stypes notc fidx)))
       (if (null r)
         (xa-fncap-init-info-seq (cdr names) fncaps funs globs stypes notc fidx tbl depnames hasu uqfns lafns sqfns)
         (let* ((rec1 (car r))
@@ -1790,12 +1737,10 @@
 (def- xa-fncap-init-chunk-loop (names fncaps funs globs stypes notc fidx acc)
   (if (null names)
     (reverse acc)
-    (let* ((fn (car names))
-           (r (xa-fncap-init-one fn fncaps funs globs stypes notc fidx)))
+    (let* ((fn (car names)) (r (xa-fncap-init-one fn fncaps funs globs stypes notc fidx)))
       (if (null r)
         (xa-fncap-init-chunk-loop (cdr names) fncaps funs globs stypes notc fidx acc)
-        (let ((rec1 (car r))
-              (has5 (cdr r)))
+        (let ((rec1 (car r)) (has5 (cdr r)))
           (xa-fncap-init-chunk-loop (cdr names) fncaps funs globs stypes notc fidx
             (cons (if (xa-ast-exceeds-depth-p rec1 200) (cons 'deep fn) (list fn rec1 has5)) acc)))))))
 
@@ -1864,8 +1809,7 @@
 (def xa-fncap-merge-deps (deps info globs mask)
   (if (null deps)
     mask
-    (let* ((d (car deps))
-           (irec (xa-sb-get-val d info)))
+    (let* ((d (car deps)) (irec (xa-sb-get-val d info)))
       (if (not (null irec))
         (xa-fncap-merge-deps (cdr deps) info globs (fxor (nth 0 irec) mask))
         (let ((xhit (xa-fncap-ext-lookup d globs)))
@@ -1877,10 +1821,7 @@
 (def- xa-fncap-targ-mask-work (stk info globs stypes acc)
   (if (null stk)
     acc
-    (let* ((ta (car stk))
-           (rem (cdr stk))
-           (kind (nth 3 ta))
-           (aval (nth 4 ta)))
+    (let* ((ta (car stk)) (rem (cdr stk)) (kind (nth 3 ta)) (aval (nth 4 ta)))
       (cond
         ((eq kind 'fn) (xa-fncap-targ-mask-work rem info globs stypes (fxor acc (xa-fncap-fn-mask aval info globs))))
         ((eq kind 'bi) (xa-fncap-targ-mask-work rem info globs stypes (fxor acc (cdr aval))))
@@ -1897,8 +1838,7 @@
 (def xa-fncap-targs-has-dyn-p (stk)
   (if (null stk)
     nil
-    (let* ((ta (car stk))
-           (kind (nth 3 ta)))
+    (let* ((ta (car stk)) (kind (nth 3 ta)))
       (cond
         ((eq kind 'dyn) t)
         ((eq kind 'lamrec) (xa-fncap-targs-has-dyn-p (xa-append-fast (nth 9 (nth 4 ta)) (cdr stk))))
@@ -1908,10 +1848,7 @@
 (def- xa-fncap-targs-has-poly-or-ind-p (stk funs info globs stypes)
   (if (null stk)
     nil
-    (let* ((ta (car stk))
-           (rem (cdr stk))
-           (kind (nth 3 ta))
-           (aval (nth 4 ta)))
+    (let* ((ta (car stk)) (rem (cdr stk)) (kind (nth 3 ta)) (aval (nth 4 ta)))
       (cond
         ((eq kind 'dyn) t)
         ((and (eq kind 'peff) (not (null (nth 2 aval)))) t)
@@ -1976,9 +1913,7 @@
 (def xa-fncap-targs-dyn-ee-p (targs funs fncaps info globs stypes)
   (if (null targs)
     nil
-    (let* ((ta (car targs))
-           (callee (nth 0 ta))
-           (eevars (nth 2 ta)))
+    (let* ((ta (car targs)) (callee (nth 0 ta)) (eevars (nth 2 ta)))
       (if (and (not (null eevars))
                (xa-fncap-fn-hasdyn-p callee fncaps info globs)
                (or (not (equal (xa-fncap-targ-mask-work (list ta) info globs stypes 0) 0))
@@ -1998,8 +1933,7 @@
 (def xa-fncap-targs-cont-ee-p (targs encl funs info globs stypes)
   (if (null targs)
     nil
-    (let* ((ta (car targs))
-           (cont (not (null (xa-nth-safe 5 ta)))))
+    (let* ((ta (car targs)) (cont (not (null (xa-nth-safe 5 ta)))))
       (if (and (or cont (xa-fncap-ret-pubs-evars-p (nth 0 ta) (nth 2 ta) stypes))
             (or (not (equal (xa-fncap-targ-mask-work (list ta) info globs stypes 0) 0))
               (and (xa-fncap-targs-has-poly-or-unk-p (list ta) funs info globs)
@@ -2045,8 +1979,7 @@
 (def- xa-fncap-fp-step (names fncaps info globs stypes changed)
   (if (null names)
     (cons changed info)
-    (let* ((fn (car names))
-           (rec (xa-sb-get-val fn info)))
+    (let* ((fn (car names)) (rec (xa-sb-get-val fn info)))
       (if (null rec)
         (xa-fncap-fp-step (cdr names) fncaps info globs stypes changed)
         (let* ((ocaps (nth 0 rec))
@@ -2132,10 +2065,7 @@
 (def- xa-fncap-targs-has-poly-or-unk-p (stk funs info globs)
   (if (null stk)
     nil
-    (let* ((ta (car stk))
-           (rem (cdr stk))
-           (kind (nth 3 ta))
-           (aval (nth 4 ta)))
+    (let* ((ta (car stk)) (rem (cdr stk)) (kind (nth 3 ta)) (aval (nth 4 ta)))
       (cond
         ((and (eq kind 'peff) (not (null (nth 2 aval)))) t)
         ((and (eq kind 'fn) (xa-fncap-unknown-ext-p aval funs info globs)) t)
@@ -2224,8 +2154,7 @@
 (def xa-fncap-pass1-loop (names fncaps funs info globs stypes check-mod-p allowed-mod has-modcaps has-ee)
   (if (null names)
     (cons has-ee globs)
-    (let* ((fn (car names))
-           (rec (xa-sb-get-val fn info)))
+    (let* ((fn (car names)) (rec (xa-sb-get-val fn info)))
       (if (null rec)
         (xa-fncap-pass1-loop (cdr names) fncaps funs info globs stypes check-mod-p allowed-mod has-modcaps has-ee)
         (let* ((chit (xa-sb-get fn fncaps))
@@ -2286,8 +2215,7 @@
 (def- xa-fncap-pmapfns-ind-p (pmapfns info stypes)
   (if (null pmapfns)
     nil
-    (let* ((pfn (car pmapfns))
-           (irec (xa-sb-get-val pfn info)))
+    (let* ((pfn (car pmapfns)) (irec (xa-sb-get-val pfn info)))
       (if (or (and (not (null irec)) (nth 1 irec))
             (and (not (null irec)) (xa-fncap-deps-poly-or-ind-p (nth 2 irec) info stypes))
             (and (not (null stypes)) (not (null (xa-sb-get-val (cat " ?fneffdecl:" pfn) stypes))))
@@ -2317,14 +2245,10 @@
 (def xa-fncap-param-ind-loop (stk pmap pset funs info globs stypes pidxs)
   (if (null stk)
     pidxs
-    (let* ((it (car stk))
-           (rem (cdr stk))
-           (expr (car it))
-           (sh (cdr it)))
+    (let* ((it (car stk)) (rem (cdr stk)) (expr (car it)) (sh (cdr it)))
       (if (null (pairp expr))
         (xa-fncap-param-ind-loop rem pmap pset funs info globs stypes pidxs)
-        (let ((hd (car expr))
-              (args (cdr expr)))
+        (let ((hd (car expr)) (args (cdr expr)))
           (if (null (symbolp hd))
             'bad
             (case hd
@@ -2393,12 +2317,10 @@
                         ((equal hk 3)
                          (if (null (pairp args))
                            'bad
-                           (let ((t0 (car args))
-                                 (s1 (xa-push-exprs-with sh rem (cdr args))))
+                           (let ((t0 (car args)) (s1 (xa-push-exprs-with sh rem (cdr args))))
                              (cond
                                ((and (symbolp t0) (null (xa-sb-has-p (str t0) sh)))
-                                (let* ((tn (str t0))
-                                       (ph (xa-avl-get tn pmap)))
+                                (let* ((tn (str t0)) (ph (xa-avl-get tn pmap)))
                                   (cond
                                     ((not (null ph))
                                      (let* ((pidx (cdr ph))
@@ -2419,8 +2341,7 @@
                         ((or (equal hk 0) (equal hk 8) (equal hk 1))
                          (if (null (pairp args))
                            'bad
-                           (let ((t0 (car args))
-                                 (s1 (xa-push-exprs-with sh rem (cdr args))))
+                           (let ((t0 (car args)) (s1 (xa-push-exprs-with sh rem (cdr args))))
                              (cond
                                ((xa-fncap-is-inline-lam-p t0)
                                 (let* ((lh (xa-parse-lambda-hdr (cdr t0)))

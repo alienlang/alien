@@ -16,8 +16,7 @@
            (a (car args))
            (ak (cond
                  ((eq (xa-air-v-op-tag a) 'imm-i) "fix")
-                 ((eq (xa-air-v-op-tag a) 'var)
-                  (xa-sb-get-val (xa-air-v-op-arg1 a) kind-map))
+                 ((eq (xa-air-v-op-tag a) 'var) (xa-sb-get-val (xa-air-v-op-arg1 a) kind-map))
                  (t nil)))
            (nkm (if (and (not (null ak)) (null (xa-sb-has-p pnm kind-map)))
                   (xa-sb-put pnm ak kind-map)
@@ -57,13 +56,10 @@
 (def xa-air-h2l-mark-inst-blkrefs (ops acc)
   (if (null ops)
     acc
-    (let* ((o (car ops))
-           (tag (if (pairp o) (car o) nil)))
+    (let* ((o (car ops)) (tag (if (pairp o) (car o) nil)))
       (cond
-        ((eq tag 'blk-ref)
-         (xa-air-h2l-mark-inst-blkrefs (cdr ops) (xa-sb-put (cadr o) t acc)))
-        ((eq tag 'sw-arm)
-         (xa-air-h2l-mark-inst-blkrefs (cons (nth 2 o) (cdr ops)) acc))
+        ((eq tag 'blk-ref) (xa-air-h2l-mark-inst-blkrefs (cdr ops) (xa-sb-put (cadr o) t acc)))
+        ((eq tag 'sw-arm) (xa-air-h2l-mark-inst-blkrefs (cons (nth 2 o) (cdr ops)) acc))
         (t (xa-air-h2l-mark-inst-blkrefs (cdr ops) acc))))))
 ;; True iff every recorded edge passes exactly np arguments.
 (def xa-air-h2l-mp-edges-arity-p (edges np)
@@ -119,11 +115,9 @@
      k)
     (t nil)))
 ;; True for the members of the numeric family (`fix`, `bigint`, `int`, `f64`, `number`).
-(def- xa-air-h2l-mp-num-fam-p (k)
-  (or (xa-air-l-int-kind-p k) (equal k "f64") (equal k "number")))
+(def- xa-air-h2l-mp-num-fam-p (k) (or (xa-air-l-int-kind-p k) (equal k "f64") (equal k "number")))
 ;; True for the members of the list family (`pair`, `nil`, `list`).
-(def- xa-air-h2l-mp-list-fam-p (k)
-  (or (equal k "pair") (equal k "nil") (equal k "list")))
+(def- xa-air-h2l-mp-list-fam-p (k) (or (equal k "pair") (equal k "nil") (equal k "list")))
 ;; True for the members of the vector family (every one a tag-5 object with subtag 104, 120 or 152).
 (def- xa-air-h2l-mp-vec-fam-p (k)
   (or (equal k "vec") (equal k "struct") (equal k "raw-f64-struct") (equal k "raw-i64-struct")))
@@ -135,15 +129,11 @@
       ((eq tg 'imm-i) (if (xa-air-l-fixnum-fits (xa-air-v-op-arg1 a)) "fix" 'none))
       ((eq tg 'imm-nil) "nil")
       ((eq tg 'var)
-       (let* ((vn (xa-air-v-op-arg1 a))
-              (k (xa-sb-get-val vn kind-map)))
+       (let* ((vn (xa-air-v-op-arg1 a)) (k (xa-sb-get-val vn kind-map)))
          (if (not (null k))
            (let ((ck (xa-air-h2l-mp-kind k))) (if (null ck) 'none ck))
            (let ((p (xa-sb-get-val vn pk)))
-             (cond
-               ((not (null p)) p)
-               ((xa-sb-has-p vn cset) 'top)
-               (t 'none))))))
+             (cond ((not (null p)) p) ((xa-sb-has-p vn cset) 'top) (t 'none))))))
       (t 'none))))
 ;; Lattice join of edge kinds: 'top is the identity, 'none absorbs, equal kinds stay, two members of the list or vector
 ;; family widen to `list` or `vec`, and any other pair is 'none.
@@ -199,8 +189,7 @@
   (if (null ks)
     kind-map
     (let ((k (xa-sb-get-val (car ks) pk)))
-      (xa-air-h2l-mp-merge (cdr ks) pk
-        (if (stringp k) (xa-sb-put (car ks) k kind-map) kind-map)))))
+      (xa-air-h2l-mp-merge (cdr ks) pk (if (stringp k) (xa-sb-put (car ks) k kind-map) kind-map)))))
 ;; Edge-based kinds for params of multi-predecessor blocks (loop headers, joins): a param gets the join of the kinds
 ;; every incoming terminator edge passes, with params passed around a cycle optimistically assumed to agree until some
 ;; edge disagrees (`sc` is the edge pair from xa-air-h2l-scan-meta). Lets h2l drop tag checks on loop-carried typed counters,
@@ -298,8 +287,7 @@
                   (xa-air-h2l-op-is-kind-p (nth 1 args) kmap "f64"))))
         ((and (equal op "call.rt") (or (null d0ty) (equal d0ty "val"))
               (pairp args) (eq (xa-air-v-op-tag (nth 0 args)) 'imm-sym))
-         (let ((cname (str (xa-air-v-op-arg1 (nth 0 args))))
-               (ca (xa-air-v-get-attr attrs "cap")))
+         (let ((cname (str (xa-air-v-op-arg1 (nth 0 args)))) (ca (xa-air-v-get-attr attrs "cap")))
            (cond
              ((and (or (null ca) (equal (str (cdr ca)) "ffi"))
                    (or (xa-air-h2l-ffi-f64-read-p cname args valtbl)
@@ -348,8 +336,7 @@
 (def xa-air-h2l-mark-vars-stk (stk subst must-box)
   (if (null stk)
     must-box
-    (let ((opnd (car stk))
-          (rem (cdr stk)))
+    (let ((opnd (car stk)) (rem (cdr stk)))
       (if (not (pairp opnd))
         (xa-air-h2l-mark-vars-stk rem subst must-box)
         (let ((tag (car opnd)))
@@ -361,8 +348,7 @@
                (xa-air-h2l-mark-vars-stk rem subst (if (equal rv vn) mb1 (xa-sb-put rv t mb1)))))
             ((eq tag 'blk-ref)
              (xa-air-h2l-mark-vars-stk (xa-append-fast (nth 2 opnd) rem) subst must-box))
-            ((eq tag 'sw-arm)
-             (xa-air-h2l-mark-vars-stk (cons (nth 2 opnd) rem) subst must-box))
+            ((eq tag 'sw-arm) (xa-air-h2l-mark-vars-stk (cons (nth 2 opnd) rem) subst must-box))
             (t (xa-air-h2l-mark-vars-stk rem subst must-box))))))))
 ;; Mark an f64 consumer operand as `must-box` if it crosses a basic-block boundary, differs from its
 ;; substitution alias, or pairs with a non-f64 sibling.
@@ -374,12 +360,10 @@
                 must-box)))
     (if (not (eq (xa-air-v-op-tag opnd) 'var))
       mb0
-      (let* ((vn (xa-air-v-op-arg1 opnd))
-             (db (xa-sb-get-val vn def-blk)))
+      (let* ((vn (xa-air-v-op-arg1 opnd)) (db (xa-sb-get-val vn def-blk)))
         (cond
           ;; Valid SSA guarantees def-blk[vn] dominates every use in b; db <= b ensures db is lowered into f64map first.
-          ((and (or (null db) (fx> db b)) (not (xa-sb-has-p vn pbox)))
-           (xa-sb-put vn t mb0))
+          ((and (or (null db) (fx> db b)) (not (xa-sb-has-p vn pbox))) (xa-sb-put vn t mb0))
           ((and is-bin
                 (not (or (xa-air-h2l-op-is-kind-p other-orig-op kmap "f64")
                          (xa-air-h2l-op-is-kind-p other-op kmap "f64"))))
@@ -430,8 +414,7 @@
                              (nth 1 args) (nth 1 orig-args) t def-blk kmap pbox must-box)))
                   (xa-air-h2l-mark-f64-arg (nth 1 args) (nth 1 orig-args) b
                     (nth 0 args) (nth 0 orig-args) t def-blk kmap pbox mb1)))
-               (t
-                (xa-air-h2l-mark-vars-stk orig-args subst must-box)))))
+               (t (xa-air-h2l-mark-vars-stk orig-args subst must-box)))))
       (xa-air-h2l-scan-f64-uses-insts insts (fx+ i 1) n b valtbl subst def-blk kmap pbox nmb))))
 ;; Mark the edge arguments of one `blk-ref` as `must-box`, except an argument defined in this block `b` that flows into
 ;; an unboxed f64 parameter (`conv`): its raw value is still in the block's `f64-unbox-map` at the terminator.
@@ -477,8 +460,7 @@
   (if (null cands)
     acc
     (let ((v (car cands)))
-      (xa-air-h2l-build-elide-set (cdr cands) must-box
-        (if (has must-box v) acc (put acc v t))))))
+      (xa-air-h2l-build-elide-set (cdr cands) must-box (if (has must-box v) acc (put acc v t))))))
 ;; For converted loop edges, preserve the same-block test even when substitution roots are not box candidates.
 (def- xa-air-h2l-single-def-blocks (blocks b nb insts i n acc)
   (cond
@@ -562,13 +544,10 @@
 (def- xa-air-h2l-fp-edges-ok-p (edges ps blocks kmap)
   (if (null edges)
     t
-    (let* ((edge (car edges))
-           (args (cdr edge))
-           (term (xa-air-blk-term (vec-ref blocks (car edge)))))
+    (let* ((edge (car edges)) (args (cdr edge)) (term (xa-air-blk-term (vec-ref blocks (car edge)))))
       (and (fx= (xa-list-len args) (xa-list-len ps))
            (xa-air-h2l-fp-all-vars-p args)
-           (or (equal (str (xa-air-term-op term)) "jump")
-               (xa-air-h2l-fp-args-known-p args ps kmap))
+           (or (equal (str (xa-air-term-op term)) "jump") (xa-air-h2l-fp-args-known-p args ps kmap))
            (xa-air-h2l-fp-edges-ok-p (cdr edges) ps blocks kmap)))))
 ;; True when every edge argument bound to an `f64`-kind parameter is a known `f64` variable.
 (def- xa-air-h2l-fp-args-known-p (args ps kmap)
@@ -609,8 +588,7 @@
 (def- xa-air-h2l-fp-bad-ops (stk cands bad)
   (if (null stk)
     bad
-    (let ((o (car stk))
-          (rem (cdr stk)))
+    (let ((o (car stk)) (rem (cdr stk)))
       (cond
         ((not (pairp o)) (xa-air-h2l-fp-bad-ops rem cands bad))
         ((eq (car o) 'var)
@@ -689,8 +667,7 @@
          (xa-air-h2l-fp-scan-term (cons (nth 2 o) (cdr ops)) cands bpm bad deps))
         (t (xa-air-h2l-fp-scan-term (cdr ops) cands bpm (xa-air-h2l-fp-bad-ops (list o) cands bad) deps))))))
 ;; True for a terminator that leaves the function (`ret`, `tailcall`, `trap`).
-(def- xa-air-h2l-fp-exit-op-p (top)
-  (or (equal top "ret") (equal top "tailcall") (equal top "trap")))
+(def- xa-air-h2l-fp-exit-op-p (top) (or (equal top "ret") (equal top "tailcall") (equal top "trap")))
 ;; Names of the blocks a terminator's operands branch to (`blk-ref`, also inside `sw-arm`).
 (def- xa-air-h2l-fp-term-succs (ops acc)
   (cond
@@ -737,8 +714,7 @@
 ;; Box events of block `b`: the candidates its top re-boxes (`mat`) and the candidate its single-value `ret` returns
 ;; (`r1`). Each event boxes its value afresh when the value's memo is `nil` (its box was elided).
 (def- xa-air-h2l-fp-evs (b mat r1)
-  (let ((ms (xa-sb-get-val b mat))
-        (rv (xa-sb-get-val b r1)))
+  (let ((ms (xa-sb-get-val b mat)) (rv (xa-sb-get-val b r1)))
     (if (or (null rv) (xa-air-dual-str-mem-p rv ms)) ms (cons rv ms))))
 ;; Box events of every block of `bs`, prepended to `acc`.
 (def xa-air-h2l-fp-evs-of (bs mat r1 acc)
@@ -829,8 +805,7 @@
 (def xa-air-h2l-fp-edges (blocks b nb subst acc)
   (if (fx>= b nb)
     acc
-    (let* ((blk (vec-ref blocks b))
-           (term (xa-air-blk-term blk)))
+    (let* ((blk (vec-ref blocks b)) (term (xa-air-blk-term blk)))
       (xa-air-h2l-fp-edges blocks (fx+ b 1) nb subst
         (if (null term)
           acc
@@ -874,8 +849,7 @@
        (xa-sb-put (car (car prs)) (cons (cdr (car prs)) (xa-sb-get-val (car (car prs)) acc)) acc)))
     (t (xa-air-h2l-fp-rdeps-pairs (cdr prs) ncap rb acc))))
 ;; Origin set recorded for the may-alias fact of `x` and `y` in `al`, or nil.
-(def- xa-air-h2l-fp-al-get (al x y)
-  (xa-sb-get-val y (xa-sb-get-val x al)))
+(def- xa-air-h2l-fp-al-get (al x y) (xa-sb-get-val y (xa-sb-get-val x al)))
 ;; Add origin set `os` to the symmetric may-alias fact of `x` and `y`; returns `(al . changed)`.
 (def- xa-air-h2l-fp-al-add (al x y os)
   (let* ((old (xa-air-h2l-fp-al-get al x y))
@@ -905,10 +879,7 @@
            (a (cdr (car ps)))
            (r1 (xa-air-h2l-fp-al-r1 y a prs ncap al changed))
            (am (xa-sb-get-val a (car r1)))
-           (zs (cond
-                 ((not (xa-sb-has-p a ncap)) nil)
-                 ((null am) (list a))
-                 (t (cons a (map-keys am)))))
+           (zs (cond ((not (xa-sb-has-p a ncap)) nil) ((null am) (list a)) (t (cons a (map-keys am)))))
            (r2 (xa-air-h2l-fp-al-r2 y a zs prs dmap ti idom (car r1) (cdr r1))))
       (xa-air-h2l-fp-al-edge (cdr ps) prs ncap dmap ti idom (car r2) (cdr r2)))))
 ;; Rule 1: parameter `y` (argument `a`) aliases each other parameter of the edge whose argument is `a` or aliases it.
@@ -938,10 +909,7 @@
       (xa-air-h2l-fp-al-r2 y a (cdr zs) prs dmap ti idom (car r) (or changed (cdr r))))))
 ;; True when `z` is the parameter of some `(param . arg)` pair of `prs`.
 (def xa-air-h2l-fp-pair-name-p (z prs)
-  (cond
-    ((null prs) nil)
-    ((equal z (car (car prs))) t)
-    (t (xa-air-h2l-fp-pair-name-p z (cdr prs)))))
+  (cond ((null prs) nil) ((equal z (car (car prs))) t) (t (xa-air-h2l-fp-pair-name-p z (cdr prs)))))
 ;; The loop-region may-alias facts: `xa-air-h2l-fp-al-pass` iterated to its fixpoint (facts and origins only grow).
 (def xa-air-h2l-fp-al-fix (es bpm er cands ncap dmap blkidx idom al)
   (let ((r (xa-air-h2l-fp-al-pass es bpm er cands ncap dmap blkidx idom al nil)))
@@ -1017,18 +985,13 @@
 (def- xa-air-h2l-fp-prune (names deps keep changed)
   (if (null names)
     (cons keep changed)
-    (let* ((v (car names))
-           (ds (xa-sb-get-val v deps))
-           (ok (xa-air-h2l-fp-all-in-p ds keep)))
+    (let* ((v (car names)) (ds (xa-sb-get-val v deps)) (ok (xa-air-h2l-fp-all-in-p ds keep)))
       (if (or ok (not (xa-sb-has-p v keep)))
         (xa-air-h2l-fp-prune (cdr names) deps keep changed)
         (xa-air-h2l-fp-prune (cdr names) deps (del keep v) t)))))
 ;; True when every name of a list is in set `m`.
 (def- xa-air-h2l-fp-all-in-p (xs m)
-  (cond
-    ((null xs) t)
-    ((xa-sb-has-p (car xs) m) (xa-air-h2l-fp-all-in-p (cdr xs) m))
-    (t nil)))
+  (cond ((null xs) t) ((xa-sb-has-p (car xs) m) (xa-air-h2l-fp-all-in-p (cdr xs) m)) (t nil)))
 ;; Iterate `xa-air-h2l-fp-prune` to its fixpoint (each pass removes at least one name, so it terminates).
 (def xa-air-h2l-fp-prune-fix (deps keep)
   (let ((r (xa-air-h2l-fp-prune (map-keys keep) deps keep nil)))
@@ -1047,10 +1010,7 @@
         (xa-air-h2l-fp-memo-pass (cdr names) deps keep (xa-sb-put v t memo) t)))))
 ;; True when some name of a list is in set `m`.
 (def xa-air-h2l-fp-any-in-p (xs m)
-  (cond
-    ((null xs) nil)
-    ((xa-sb-has-p (car xs) m) t)
-    (t (xa-air-h2l-fp-any-in-p (cdr xs) m))))
+  (cond ((null xs) nil) ((xa-sb-has-p (car xs) m) t) (t (xa-air-h2l-fp-any-in-p (cdr xs) m))))
 ;; Kept members of a candidate set.
 (def xa-air-h2l-fp-only-kept (names keep acc)
   (if (null names)
@@ -1094,8 +1054,7 @@
 (def xa-air-h2l-fp-block-params (ps conv pacc macc)
   (if (null ps)
     (xa-append-fast (reverse pacc) (reverse macc))
-    (let* ((p (car ps))
-           (c (xa-sb-get-val (nth 0 p) conv)))
+    (let* ((p (car ps)) (c (xa-sb-get-val (nth 0 p) conv)))
       (if (null c)
         (xa-air-h2l-fp-block-params (cdr ps) conv (cons p pacc) macc)
         (xa-air-h2l-fp-block-params (cdr ps) conv (cons (list (car c) "f64" nil) pacc)
@@ -1123,8 +1082,7 @@
 (def- xa-air-h2l-fp-edge-args (args qs conv racc macc st)
   (if (null args)
     (cons (xa-append-fast (reverse racc) (reverse macc)) st)
-    (let* ((a (car args))
-           (q (if (pairp qs) (car qs) nil)))
+    (let* ((a (car args)) (q (if (pairp qs) (car qs) nil)))
       (if (and (pairp q) (xa-sb-has-p (nth 0 q) conv))
         (let* ((wm (not (null (cdr (xa-sb-get-val (nth 0 q) conv)))))
                (r (xa-air-h2l-fp-edge-arg a conv wm st)))
@@ -1194,7 +1152,7 @@
                             (xa-air-h2l-br-term (car cr) (car brb) nil (car brj) (list (cdr c)) src) (cdr jv)))
                      (bxr (xa-air-h2l-box-f64-to (car c) nil nil nil (xa-air-h2l-open-blk (car brb) nil nil st1)))
                      (st2 (xa-air-h2l-close-blk (xa-air-h2l-jt1 (car brj) (car bxr) src) (cdr bxr))))
-                (cons (car jv) (xa-air-h2l-open-blk (car brj) (list (list (car jv) "val" nil)) nil st2)))))
+                (cons (car jv) (xa-air-h2l-ob1 (car brj) (list (car jv) "val" nil) nil st2)))))
          (st3 (cdr r))
          (st4 (xa-air-h2l-st-set-kinds st3 (xa-sb-put (car r) "f64" (xa-air-h2l-st-kmap st3)) (xa-air-h2l-st-dkmap st3))))
     (xa-air-h2l-st-set-f64map
@@ -1250,8 +1208,7 @@
                    ((null term) nil)
                    ((fx= (map-len sub2) 0) term)
                    (t
-                    (let* ((targs (xa-air-term-args term))
-                           (ntargs (xa-air-h2l-subst-ops targs sub2)))
+                    (let* ((targs (xa-air-term-args term)) (ntargs (xa-air-h2l-subst-ops targs sub2)))
                       (if (eq ntargs targs)
                         term
                         (xa-air-mk-term (xa-air-term-op term) ntargs (xa-air-term-src term) (xa-air-term-attrs term)))))))
@@ -1262,13 +1219,11 @@
 (def- xa-air-h2l-emit-shared-trap-blks (ents st)
   (if (null ents)
     st
-    (let* ((e (car ents))
-           (kind (car e)))
+    (let* ((e (car ents)) (kind (car e)))
       (xa-air-h2l-emit-shared-trap-blks (cdr ents)
         (if (equal kind "no-i64")
           st
-          (let ((tblk (car (cdr e)))
-                (rest (cdr (cdr e))))
+          (let ((tblk (car (cdr e))) (rest (cdr (cdr e))))
             (if (equal kind "i64")
               (xa-air-h2l-emit-trap-blk-param tblk kind (cdr rest) (car rest) st)
               (xa-air-h2l-emit-trap-blk tblk kind rest st))))))))
@@ -1333,8 +1288,7 @@
     (t nil)))
 ;; Kind tags of the typed length families, in key order: the facts a polymorphic `len` may soundly reuse, since
 ;; each one was established by a routine that proved its container kind before returning the element/byte count.
-(def- xa-air-h2l-vs-kind-tags ()
-  (list "vec" "f64v" "i64v" "f32v" "i32v" "u8v" "str"))
+(def- xa-air-h2l-vs-kind-tags () (list "vec" "f64v" "i64v" "f32v" "i32v" "u8v" "str"))
 ;; True for the runtime element-read routines of a typed vector: a completed read proves the stored count
 ;; exceeds the index (unlike `rt_b_at` on a list, which yields nil past the end).
 (def xa-air-h2l-vs-tref-rt-p (cn)
@@ -1358,8 +1312,7 @@
 (def xa-air-h2l-vs-desc (op ins subst valtbl blocks)
   (if (not (or (equal op "call.rt") (equal op "h.str.len") (string-eq-at op 0 "h.vec.")))
     nil
-    (let ((args (xa-air-inst-args ins))
-          (dsts (xa-air-inst-dsts ins)))
+    (let ((args (xa-air-inst-args ins)) (dsts (xa-air-inst-dsts ins)))
       (cond
         ((or (not (pairp dsts)) (pairp (cdr dsts)) (not (equal (xa-air-v-param-type (car dsts)) "val"))) nil)
         ((equal op "h.vec.len")
@@ -1414,9 +1367,7 @@
   (let ((ve (xa-air-v-val-entry vn valtbl)))
     (if (not (pairp ve))
       nil
-      (let* ((t3 (cdr (cdr (cdr ve))))
-             (vb (car t3))
-             (vi (car (cdr t3))))
+      (let* ((t3 (cdr (cdr (cdr ve)))) (vb (car t3)) (vi (car (cdr t3))))
         (if (or (not (numberp vb)) (not (numberp vi)) (fx< vb 0) (fx< vi 0) (fx>= vb (vec-len blocks)))
           nil
           (let ((insts (xa-air-blk-insts (vec-ref blocks vb))))
@@ -1432,12 +1383,7 @@
     (t nil)))
 ;; Relation with its operands swapped.
 (def- xa-air-h2l-vs-flip (rel)
-  (cond
-    ((eq rel 'ge) 'le)
-    ((eq rel 'gt) 'lt)
-    ((eq rel 'le) 'ge)
-    ((eq rel 'lt) 'gt)
-    (t rel)))
+  (cond ((eq rel 'ge) 'le) ((eq rel 'gt) 'lt) ((eq rel 'le) 'ge) ((eq rel 'lt) 'gt) (t rel)))
 ;; Raise the proven minimum length of `root` in `ml` to `n` (bounds below 1 prove nothing).
 (def xa-air-h2l-vs-raise (root n ml)
   (let ((old (xa-sb-get-val root ml)))
@@ -1446,8 +1392,7 @@
 ;; length read of `root` on this edge is exactly `N`, not merely at least `N`, and the routine that proved it
 ;; verified kind `kt`. Partitioning by kind keeps a fact a polymorphic `len` (or one vector family) established
 ;; from folding a read that must still verify a different kind. `P|` and `A|` (`at` reads) share the same map.
-(def- xa-air-h2l-vs-exact-key (root kt)
-  (xa-cat4 "E|" kt "|" root))
+(def- xa-air-h2l-vs-exact-key (root kt) (xa-cat4 "E|" kt "|" root))
 ;; Record `length(root) == n` as verified under kind `kt` (a `len == N` branch edge, or the exact size of an
 ;; `h.vec.new`). A later contradictory fact of the same kind simply replaces this one: it dominates, and two
 ;; different exact lengths of one value make the code holding both unreachable.
@@ -1488,8 +1433,7 @@
   (let ((ins (if (eq (xa-air-v-op-tag c-op) 'var) (xa-air-h2l-vs-def-inst (xa-air-v-op-arg1 c-op) valtbl blocks) nil)))
     (if (null ins)
       ml
-      (let* ((rel (xa-air-h2l-vs-rel (str (xa-air-inst-op ins))))
-             (args (xa-air-inst-args ins)))
+      (let* ((rel (xa-air-h2l-vs-rel (str (xa-air-inst-op ins)))) (args (xa-air-inst-args ins)))
         (if (or (null rel) (not (fx= (xa-list-len args) 2)))
           ml
           (let* ((a (nth 0 args))
@@ -1512,8 +1456,7 @@
 ;; Length facts on entry to block `b` from its single predecessor `p`'s `br` terminator: the constant length bounds of
 ;; `xa-air-h2l-vs-cond-fact`, then the relational facts of `xa-air-h2l-bce-cond-fact`.
 (def- xa-air-h2l-vs-edge-fact (p b (blocks vec) subst valtbl lenof ml)
-  (let* ((term (xa-air-blk-term (vec-ref blocks p)))
-         (targs (if (null term) nil (xa-air-term-args term))))
+  (let* ((term (xa-air-blk-term (vec-ref blocks p))) (targs (if (null term) nil (xa-air-term-args term))))
     (if (or (null term) (not (equal (str (xa-air-term-op term)) "br")) (not (fx= (xa-list-len targs) 3))
             (not (eq (xa-air-v-op-tag (nth 1 targs)) 'blk-ref)) (not (eq (xa-air-v-op-tag (nth 2 targs)) 'blk-ref)))
       ml
@@ -1533,9 +1476,7 @@
 ;; minimum lengths `ml` (lengths are never negative): 't, 'f, or nil when undecided. Only plain `ml` keys count: the
 ;; `A|` keys that `at` reads raise do not bound list lengths (`at` past a list's end yields nil).
 (def- xa-air-h2l-vs-cmp-truth (op ins valtbl blocks lenof ml)
-  (let* ((rel (xa-air-h2l-vs-rel op))
-         (args (xa-air-inst-args ins))
-         (dsts (xa-air-inst-dsts ins)))
+  (let* ((rel (xa-air-h2l-vs-rel op)) (args (xa-air-inst-args ins)) (dsts (xa-air-inst-dsts ins)))
     (if (or (null rel) (not (fx= (xa-list-len args) 2)) (not (pairp dsts)) (pairp (cdr dsts))
             (not (equal (xa-air-v-param-type (car dsts)) "b1")))
       nil
@@ -1595,8 +1536,7 @@
               nil)))))))
 ;; Plain-vector (`subtag 104`) edge facts on entry to block `b` from its single predecessor `p`'s `br` terminator.
 (def- xa-air-h2l-vs-edge-plain (p b (blocks vec) subst valtbl plain)
-  (let* ((term (xa-air-blk-term (vec-ref blocks p)))
-         (targs (if (null term) nil (xa-air-term-args term))))
+  (let* ((term (xa-air-blk-term (vec-ref blocks p))) (targs (if (null term) nil (xa-air-term-args term))))
     (if (or (null term) (not (equal (str (xa-air-term-op term)) "br")) (not (fx= (xa-list-len targs) 3))
             (not (eq (xa-air-v-op-tag (nth 1 targs)) 'blk-ref)) (not (eq (xa-air-v-op-tag (nth 2 targs)) 'blk-ref)))
       plain
@@ -1648,8 +1588,7 @@
       nil)))
 ;; True when a call, raw write, volatile read or fence invalidates heap-vector forwarding.
 (def- xa-air-h2l-vs-call-clobbers-p (ins)
-  (let* ((op0 (xa-air-inst-op ins))
-         (op (if (stringp op0) op0 (str op0))))
+  (let* ((op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))))
     (cond
       ((or (equal op "call") (equal op "call.clo") (equal op "call.u") (equal op "h.mv.call")
            (equal op "l.store") (equal op "l.storex") (equal op "l.store.rel")
@@ -1828,10 +1767,7 @@
 
 ;; Member test on a list of SSA name strings.
 (def xa-air-h2l-bce-mem-p (s xs)
-  (cond
-    ((null xs) nil)
-    ((equal (car xs) s) t)
-    (t (xa-air-h2l-bce-mem-p s (cdr xs)))))
+  (cond ((null xs) nil) ((equal (car xs) s) t) (t (xa-air-h2l-bce-mem-p s (cdr xs)))))
 ;; True when some name of `xs` is a member of `ys`.
 (def- xa-air-h2l-bce-any-mem-p (xs ys)
   (cond
@@ -1845,9 +1781,7 @@
     ((xa-air-h2l-bce-mem-p (car ys) xs) (xa-air-h2l-bce-union xs (cdr ys)))
     (t (xa-air-h2l-bce-union (cons (car ys) xs) (cdr ys)))))
 ;; Equal-length class of `r`, which always contains `r` itself.
-(def- xa-air-h2l-bce-class (r ml)
-  (let ((q (xa-sb-get-val (cat "Q|" r) ml)))
-    (if (null q) (list r) q)))
+(def- xa-air-h2l-bce-class (r ml) (let ((q (xa-sb-get-val (cat "Q|" r) ml))) (if (null q) (list r) q)))
 ;; Publish class `cls` under the `Q|` key of every member in `ms`, so the relation stays symmetric.
 (def- xa-air-h2l-bce-put-class (ms cls ml)
   (if (null ms) ml (xa-air-h2l-bce-put-class (cdr ms) cls (xa-sb-put (cat "Q|" (car ms)) cls ml))))
@@ -1865,8 +1799,7 @@
       (xa-air-h2l-bce-minlen-loop (cdr ms) ml (if (and (numberp v) (fx> v best)) v best)))))
 ;; Proven minimum length of `r` through its equal-length class, or nil when none is positive.
 (def- xa-air-h2l-bce-minlen (r ml)
-  (let ((m (xa-air-h2l-bce-minlen-loop (xa-air-h2l-bce-class r ml) ml 0)))
-    (if (fx> m 0) m nil)))
+  (let ((m (xa-air-h2l-bce-minlen-loop (xa-air-h2l-bce-class r ml) ml 0))) (if (fx> m 0) m nil)))
 ;; Record `i < len r` and propagate through dominating H2L-local ` lin:` length relations.
 (def xa-air-h2l-bce-add-ub (i r ml)
   (let* ((cur (xa-sb-get-val (cat "B|" i) ml))
@@ -1877,12 +1810,10 @@
   (let ((cur (xa-sb-get-val (cat "K|" i) ml)))
     (if (or (fx< k 1) (fx> k 268435454) (and (numberp cur) (fx<= cur k))) ml (xa-sb-put (cat "K|" i) k ml))))
 ;; Record `i >= 0`.
-(def- xa-air-h2l-bce-add-ge0 (i ml)
-  (if (null i) ml (xa-sb-put (cat "Z|" i) t ml)))
+(def- xa-air-h2l-bce-add-ge0 (i ml) (if (null i) ml (xa-sb-put (cat "Z|" i) t ml)))
 ;; Fixnum value of an operand defined by a fixnum `h.const`, else nil (AIR-H comparisons take `val` operands only).
 (def xa-air-h2l-bce-const (op valtbl blocks)
-  (let ((c (xa-air-h2l-const-fixnum op valtbl blocks)))
-    (if (pairp c) (cdr c) nil)))
+  (let ((c (xa-air-h2l-const-fixnum op valtbl blocks))) (if (pairp c) (cdr c) nil)))
 ;; True when operand `op` is proven non-negative: a non-negative fixnum constant, or a value with a `Z|` fact.
 (def- xa-air-h2l-bce-ge0-p (op subst valtbl blocks ml)
   (let ((k (xa-air-h2l-bce-const op valtbl blocks)))
@@ -1927,9 +1858,7 @@
   (let ((ins (if (eq (xa-air-v-op-tag c-op) 'var) (xa-air-h2l-vs-def-inst (xa-air-v-op-arg1 c-op) valtbl blocks) nil)))
     (if (null ins)
       ml
-      (let* ((op (str (xa-air-inst-op ins)))
-             (rel (xa-air-h2l-vs-rel op))
-             (args (xa-air-inst-args ins)))
+      (let* ((op (str (xa-air-inst-op ins))) (rel (xa-air-h2l-vs-rel op)) (args (xa-air-inst-args ins)))
         (if (or (null rel) (not (fx= (xa-list-len args) 2)))
           ml
           (xa-air-h2l-bce-cmp-fact op rel truth (nth 0 args) (nth 1 args) subst valtbl blocks lenof ml))))))
@@ -1955,8 +1884,7 @@
 ;; `Z|` fact for the result of `x + c` (`0 <= c <= 1024`, either operand order) when `x` is non-negative and bounded
 ;; above by a length or a constant, so the fixnum sum can neither wrap nor go negative.
 (def- xa-air-h2l-bce-add-fact (op ins subst valtbl blocks ml)
-  (let ((args (xa-air-inst-args ins))
-        (dsts (xa-air-inst-dsts ins)))
+  (let ((args (xa-air-inst-args ins)) (dsts (xa-air-inst-dsts ins)))
     (if (not (and (or (equal op "h.fx.add") (equal op "h.add")) (fx= (xa-list-len args) 2)
                   (pairp dsts) (null (cdr dsts))))
       ml
@@ -1971,8 +1899,7 @@
 ;; `(root . index-root)` of an element read with a variable `val` index: `h.vec.ref` or a typed `rt_b_*_vec_ref`
 ;; reader. Constant indices take the `R`/`T` descriptor path instead, so they yield nil here.
 (def xa-air-h2l-bce-var-read (op ins subst valtbl blocks)
-  (let ((args (xa-air-inst-args ins))
-        (dsts (xa-air-inst-dsts ins)))
+  (let ((args (xa-air-inst-args ins)) (dsts (xa-air-inst-dsts ins)))
     (cond
       ((not (and (pairp dsts) (null (cdr dsts)))) nil)
       ((and (or (equal op "h.vec.ref") (equal op "h.str.byte")) (fx= (xa-list-len args) 2))
@@ -1983,8 +1910,7 @@
       (t nil))))
 ;; Roots of a read's vector and `val` index operands, nil for an immediate or constant index.
 (def- xa-air-h2l-bce-var-read-ops (v-op i-op subst valtbl blocks)
-  (let ((r (xa-air-h2l-vs-root v-op subst))
-        (ir (xa-air-h2l-vs-root i-op subst)))
+  (let ((r (xa-air-h2l-vs-root v-op subst)) (ir (xa-air-h2l-vs-root i-op subst)))
     (if (or (null r) (null ir) (not (equal (xa-air-v-op-type i-op valtbl) "val"))
             (not (null (xa-air-h2l-bce-const i-op valtbl blocks))))
       nil
@@ -1993,20 +1919,16 @@
 ;; class (directly or via ` lin:` relations) or below a constant that the class's proven minimum length reaches.
 (def- xa-air-h2l-bce-inb-p (r i ml)
   (and (not (null (xa-sb-get-val (cat "Z|" i) ml)))
-       (let ((bi (xa-sb-get-val (cat "B|" i) ml))
-             (cls (xa-air-h2l-bce-class r ml)))
+       (let ((bi (xa-sb-get-val (cat "B|" i) ml)) (cls (xa-air-h2l-bce-class r ml)))
          (or (xa-air-h2l-bce-any-mem-p bi cls)
              (and (pairp bi) (not (null (xa-sb-get-val (cat " lin?|" r) ml)))
                   (xa-air-lin-bfs bi nil cls ml (map) 32))
-             (let ((k (xa-sb-get-val (cat "K|" i) ml))
-                   (m (xa-air-h2l-bce-minlen r ml)))
+             (let ((k (xa-sb-get-val (cat "K|" i) ml)) (m (xa-air-h2l-bce-minlen r ml)))
                (and (numberp k) (numberp m) (fx<= k m)))))))
 ;; Loop-header induction for block `b`: proves `ge0` obligations `(pred param arg)` and exact-unchanged-SSA linear
 ;; relation obligations `('lin pred param src fwd arg)` checked by `xa-air-h2l-bce-obl-fail`; `deny` blocks retries.
 (def- xa-air-h2l-bce-induct (b blocks preds-m subst valtbl ends deny ml obl)
-  (let* ((blk (vec-ref blocks b))
-         (ps (xa-air-blk-params blk))
-         (preds (xa-sb-get-val b preds-m)))
+  (let* ((blk (vec-ref blocks b)) (ps (xa-air-blk-params blk)) (preds (xa-sb-get-val b preds-m)))
     (if (or (null ps) (null preds) (eq deny t))
       (cons ml obl)
       (xa-air-h2l-bce-induct-params ps 0 (xa-air-blk-name blk) preds blocks subst valtbl ends deny ml obl))))
@@ -2044,9 +1966,7 @@
 (def- xa-air-h2l-bce-induct-args (eds j pn pend subst valtbl blocks acc)
   (if (null eds)
     (cons t acc)
-    (let* ((ed (car eds))
-           (args (cdr ed))
-           (a (if (fx< j (xa-list-len args)) (nth j args) nil)))
+    (let* ((ed (car eds)) (args (cdr ed)) (a (if (fx< j (xa-list-len args)) (nth j args) nil)))
       (cond
         ((null a) (cons nil nil))
         ((not (null pend))
@@ -2059,8 +1979,7 @@
 ;; Back-edge argument shape worth assuming for parameter `pn`: the parameter itself, a non-negative constant, or a
 ;; value an `h.fx.add`/`h.add` defines (the obligation check still proves it).
 (def- xa-air-h2l-bce-back-arg-p (a pn subst valtbl blocks)
-  (let ((k (xa-air-h2l-bce-const a valtbl blocks))
-        (r (xa-air-h2l-vs-root a subst)))
+  (let ((k (xa-air-h2l-bce-const a valtbl blocks)) (r (xa-air-h2l-vs-root a subst)))
     (cond
       ((not (null k)) (fx>= k 0))
       ((null r) nil)
@@ -2085,8 +2004,7 @@
       (xa-air-h2l-bce-obl-fail (cdr obl) subst valtbl blocks ends
         (if ok acc (xa-sb-put (if is-lin (cat "L|" (nth 2 o)) (nth 1 o)) t acc))))))
 ;; True when `n` is an exact integer within the H2L linear arithmetic budget.
-(def xa-air-lin-ok-p (n)
-  (and (numberp n) (not (f64p n)) (>= n -268435454) (<= n 268435454)))
+(def xa-air-lin-ok-p (n) (and (numberp n) (not (f64p n)) (>= n -268435454) (<= n 268435454)))
 ;; Add `sc * len(root)` into term alist `ts` (removing zero entries); returns `'bad` on overflow or > 16 terms.
 (def xa-air-lin-add-term (root sc ts acc)
   (cond
@@ -2296,9 +2214,7 @@
 (def- xa-air-h2l-bce-param-fact-list (fs pn cls ml)
   (if (null fs)
     (cons cls ml)
-    (let* ((f (car fs))
-           (hd (if (pairp f) (str (car f)) ""))
-           (n (if (pairp f) (xa-list-len f) 0)))
+    (let* ((f (car fs)) (hd (if (pairp f) (str (car f)) "")) (n (if (pairp f) (xa-list-len f) 0)))
       (cond
         ((and (equal hd "range") (fx= n 3) (numberp (nth 1 f)) (>= (nth 1 f) 0))
          (xa-air-h2l-bce-param-fact-list (cdr fs) pn cls (xa-air-h2l-bce-add-ge0 pn ml)))
@@ -2308,8 +2224,7 @@
         ((and (equal hd "cert") (fx= n 2))
          (xa-air-h2l-bce-param-fact-list (cdr fs) pn cls (xa-air-wproof-seed-cert pn (nth 1 f) ml)))
         ((and (equal hd "len-class") (fx= n 2))
-         (let* ((id (str (nth 1 f)))
-                (hit (xa-sb-get-val id cls)))
+         (let* ((id (str (nth 1 f))) (hit (xa-sb-get-val id cls)))
            (if (null hit)
              (xa-air-h2l-bce-param-fact-list (cdr fs) pn (xa-sb-put id pn cls) ml)
              (xa-air-h2l-bce-param-fact-list (cdr fs) pn cls (xa-air-h2l-bce-eqlen hit pn ml)))))
@@ -2767,8 +2682,7 @@
           (let ((lr (xa-air-h2l-mod hmod)))
             (if (xa-air-err-p lr)
               lr
-              (let* ((lmod (cdr lr))
-                     (vr2 (xa-air-verify-mod-opts lmod priv-p)))
+              (let* ((lmod (cdr lr)) (vr2 (xa-air-verify-mod-opts lmod priv-p)))
                 (if (null (car vr2))
                   (xa-air-err (xa-air-l-join-errs (nth 1 vr2) ""))
                   (xa-air-ok lmod))))))))))

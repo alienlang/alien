@@ -61,8 +61,7 @@
                (nact (if isshad nil active))
                (s1 (xa-o2-lin-push-seq lbody tail nact nshad rem)))
           (cons t (xa-o2-lin-push-all-nontail (xa-o2-collect-rhss bnds nil) active shad s1)))
-        (let* ((aidx (car ahit))
-               (aname (cdr ahit)))
+        (let* ((aidx (car ahit)) (aname (cdr ahit)))
           (cond
             ((xa-o2-let-other-binds-p bnds aidx 0 aname) nil)
             ((and (not (equal aname active)) (xa-exprs-use-var-p lbody active)) nil)
@@ -75,8 +74,7 @@
 (def- xa-o2-lin-letstar (args tail active shad rem)
   (if (or (null (pairp args)) (null (pairp (cdr args))))
     nil
-    (let* ((bnds (car args))
-           (lbody (cdr args)))
+    (let* ((bnds (car args)) (lbody (cdr args)))
       (if (null bnds)
         (cons t (xa-o2-lin-push-seq lbody tail active shad rem))
         (let ((b0 (car bnds)))
@@ -103,8 +101,7 @@
     ((and (null (xa-sb-has-p "cdr" shad)) (xa-o2-is-cdr-of-p ak active)) (cons 0 nil))
     ((and (pairp ak) (symbolp (car ak)) (equal (str (car ak)) "cons") (null (xa-sb-has-p "cons" shad))
        (equal (xa-list-len (cdr ak)) 2))
-     (let* ((e (nth 1 ak))
-            (tl (nth 2 ak)))
+     (let* ((e (nth 1 ak)) (tl (nth 2 ak)))
        (cond
          ((xa-o2-is-var-p tl active) (cons 1 e))
          ((and (null (xa-sb-has-p "cdr" shad)) (xa-o2-is-cdr-of-p tl active)) (cons 2 e))
@@ -133,8 +130,7 @@
         ((symbolp expr) (if (and active (equal (str expr) active)) nil (xa-o2-lin-loop rem fname arity k has-reuse)))
         ((null (pairp expr)) (xa-o2-lin-loop rem fname arity k has-reuse))
         (t
-         (let* ((hd (car expr))
-                (args (cdr expr)))
+         (let* ((hd (car expr)) (args (cdr expr)))
            (if (null (symbolp hd))
              (xa-o2-lin-loop (xa-o2-lin-push-all-nontail expr active shad rem) fname arity k has-reuse)
              (let ((hn (str hd)))
@@ -264,8 +260,7 @@
 (def xa-o2-body-mentions-tbl-loop (stk tbl)
   (if (null stk)
     nil
-    (let ((e (car stk))
-          (rem (cdr stk)))
+    (let ((e (car stk)) (rem (cdr stk)))
       (cond
         ((pairp e) (xa-o2-body-mentions-spine e rem tbl))
         ((symbolp e) (if (xa-sb-has-p (str e) tbl) t (xa-o2-body-mentions-tbl-loop rem tbl)))
@@ -278,8 +273,7 @@
 (def xa-o2-fbip-body-mask-loop (stk fname mask)
   (if (or (null stk) (fx= mask 31))
     mask
-    (let ((e (car stk))
-          (rem (cdr stk)))
+    (let ((e (car stk)) (rem (cdr stk)))
       (if (null (pairp e))
         (xa-o2-fbip-body-mask-loop rem fname mask)
         (let ((hd (car e)))
@@ -355,10 +349,7 @@
 (def xa-o2-lin-scan-loop (stk curfn mod tbl)
   (if (null stk)
     tbl
-    (let* ((top (car stk))
-           (rem (cdr stk))
-           (expr (car top))
-           (shad (cdr top)))
+    (let* ((top (car stk)) (rem (cdr stk)) (expr (car top)) (shad (cdr top)))
       (cond
         ((symbolp expr)
          (let ((nm (str expr)))
@@ -367,8 +358,7 @@
              (xa-o2-lin-scan-loop rem curfn mod tbl))))
         ((null (pairp expr)) (xa-o2-lin-scan-loop rem curfn mod tbl))
         (t
-         (let* ((hd (car expr))
-                (args (cdr expr)))
+         (let* ((hd (car expr)) (args (cdr expr)))
            (if (null (symbolp hd))
              (xa-o2-lin-scan-loop (xa-push-exprs-with shad rem expr) curfn mod tbl)
              (let ((hn (str hd)))
@@ -401,9 +391,7 @@
 (def xa-o2-lin-scan-defuns (names mod tbl)
   (if (null names)
     tbl
-    (let* ((fn (car names))
-           (frec (cdr (xa-sb-get fn (xa-cmod-xcmfuns mod))))
-           (body (nth 3 frec)))
+    (let* ((fn (car names)) (frec (cdr (xa-sb-get fn (xa-cmod-xcmfuns mod)))) (body (nth 3 frec)))
       (if (null (xa-o2-body-mentions-tbl-loop body tbl))
         (xa-o2-lin-scan-defuns (cdr names) mod tbl)
         (let* ((shad0 (xa-sym-set-add-list (nth 2 frec) nil))
@@ -428,8 +416,7 @@
 (def xa-o2-lin-finalize (names funs rawtbl out)
   (if (null names)
     out
-    (let* ((fn (car names))
-           (hit (xa-sb-get fn rawtbl)))
+    (let* ((fn (car names)) (hit (xa-sb-get fn rawtbl)))
       (if (null hit)
         (xa-o2-lin-finalize (cdr names) funs rawtbl out)
         (let ((ent (cdr hit)))
@@ -452,8 +439,7 @@
             expr)))
     (if (or (null (pairp uexpr)) (null (symbolp (car uexpr))))
       nil
-      (let* ((hn (str (car uexpr)))
-             (funs (xa-cmod-xcmfuns mod)))
+      (let* ((hn (str (car uexpr))) (funs (xa-cmod-xcmfuns mod)))
         (if (or (not (null (xa-sb-has-p hn shad))) (not (null (xa-sb-get hn funs))))
           nil
           (let ((argc (xa-list-len (cdr uexpr))))
@@ -529,8 +515,7 @@
               "i32-vec-ref" "u8-vec-ref" "u8-vec-u16-at" "u8-vec-u32-at" "u8-vec-u56-at" "at")
             (if (xa-o2-is-var-p (car args) active) (cons t (cons (list (nth 1 args) nil active shad) rem)) nil))
            ((xa-str-in hn "f64-vec-dot" "f32-vec-dot" "i32-vec-dot")
-            (let* ((a0 (car args))
-                   (a1 (nth 1 args)))
+            (let* ((a0 (car args)) (a1 (nth 1 args)))
               (cond
                 ((xa-o2-is-var-p a0 active)
                  (if (xa-o2-is-var-p a1 active) (cons t rem) (cons t (cons (list a1 nil active shad) rem))))
@@ -559,8 +544,7 @@
     ((xa-o2-is-var-p ak active) (cons 0 nil))
     ((or (null (pairp ak)) (null (symbolp (car ak)))) nil)
     (t
-     (let* ((op (str (car ak)))
-            (args (cdr ak)))
+     (let* ((op (str (car ak))) (args (cdr ak)))
        (cond
          ((or (not (null (xa-sb-has-p op shad))) (not (null (xa-sb-get op funs)))) nil)
          ((not (equal (xa-list-len args) 3)) nil)
@@ -590,8 +574,7 @@
            (xa-o2-vlin-loop rem fname arity k funs has-reuse)))
         ((null (pairp expr)) (xa-o2-vlin-loop rem fname arity k funs has-reuse))
         (t
-         (let* ((hd (car expr))
-                (args (cdr expr)))
+         (let* ((hd (car expr)) (args (cdr expr)))
            (if (null (symbolp hd))
              (xa-o2-vlin-loop (xa-o2-lin-push-all-nontail expr active shad rem) fname arity k funs has-reuse)
              (let ((hn (str hd)))
@@ -710,9 +693,7 @@
 (def- xa-o2-vlin-merge-self (args params flags shad lshad mod acc)
   (if (null flags)
     (reverse acc)
-    (let* ((flg (car flags))
-           (a0 (car args))
-           (pn (str (car params))))
+    (let* ((flg (car flags)) (a0 (car args)) (pn (str (car params))))
       (cond
         ((equal flg 0) (xa-o2-vlin-merge-self (cdr args) (cdr params) (cdr flags) shad lshad mod (cons 0 acc)))
         ((or (xa-o2-fresh-vec-p a0 shad mod)
@@ -745,11 +726,7 @@
 (def xa-o2-vlin-scan-loop (stk curfn mod tbl)
   (if (null stk)
     tbl
-    (let* ((top (car stk))
-           (rem (cdr stk))
-           (expr (nth 0 top))
-           (shad (nth 1 top))
-           (lshad (nth 2 top)))
+    (let* ((top (car stk)) (rem (cdr stk)) (expr (nth 0 top)) (shad (nth 1 top)) (lshad (nth 2 top)))
       (cond
         ((symbolp expr)
          (let ((nm (str expr)))
@@ -758,8 +735,7 @@
              (xa-o2-vlin-scan-loop rem curfn mod tbl))))
         ((null (pairp expr)) (xa-o2-vlin-scan-loop rem curfn mod tbl))
         (t
-         (let* ((hd (car expr))
-                (args (cdr expr)))
+         (let* ((hd (car expr)) (args (cdr expr)))
            (if (null (symbolp hd))
              (xa-o2-vlin-scan-loop (xa-pure-push-items expr shad lshad rem) curfn mod tbl)
              (case hd
@@ -801,9 +777,7 @@
 (def xa-o2-vlin-scan-defuns (names mod tbl)
   (if (null names)
     tbl
-    (let* ((fn (car names))
-           (frec (cdr (xa-sb-get fn (xa-cmod-xcmfuns mod))))
-           (body (nth 3 frec)))
+    (let* ((fn (car names)) (frec (cdr (xa-sb-get fn (xa-cmod-xcmfuns mod)))) (body (nth 3 frec)))
       (if (null (xa-o2-body-mentions-tbl-loop body tbl))
         (xa-o2-vlin-scan-defuns (cdr names) mod tbl)
         (let* ((shad0 (xa-sym-set-add-list (nth 2 frec) nil))
@@ -850,8 +824,7 @@
             expr)))
     (if (or (null (pairp uexpr)) (null (symbolp (car uexpr))) (not (null (cdr uexpr))))
       nil
-      (let* ((hn (str (car uexpr)))
-             (funs (xa-cmod-xcmfuns mod)))
+      (let* ((hn (str (car uexpr))) (funs (xa-cmod-xcmfuns mod)))
         (if (or (not (null (xa-sb-has-p hn shad))) (not (null (xa-sb-get hn funs))))
           nil
           (or (equal hn "make-map") (equal hn "map")))))))
@@ -940,8 +913,7 @@
 (def- xa-o2-join-arg-walk (stk mode active funs upd checks)
   (if (null stk)
     (cons (if upd 1 0) checks)
-    (let* ((e (car (car stk)))
-           (sh (cdr (car stk))))
+    (let* ((e (car (car stk))) (sh (cdr (car stk))))
       (cond
         ((symbolp e) (if (xa-o2-is-var-p e active) (xa-o2-join-arg-walk (cdr stk) mode active funs upd checks) nil))
         ((not (and (pairp e) (symbolp (car e)) (not (null (car e))) (xa-asm-proper-list-p e))) nil)
@@ -1045,8 +1017,7 @@
            (xa-o2-mlin-loop rem fname arity k funs has-reuse)))
         ((null (pairp expr)) (xa-o2-mlin-loop rem fname arity k funs has-reuse))
         (t
-         (let* ((hd (car expr))
-                (args (cdr expr)))
+         (let* ((hd (car expr)) (args (cdr expr)))
            (if (null (symbolp hd))
              (xa-o2-mlin-loop (xa-o2-mlin-push-nontail expr active shad canread rem) fname arity k funs has-reuse)
              (let ((hn (str hd)))
@@ -1169,9 +1140,7 @@
 (def- xa-o2-mlin-merge-self (args params flags shad lshad mod acc)
   (if (null flags)
     (reverse acc)
-    (let* ((flg (car flags))
-           (a0 (car args))
-           (pn (str (car params))))
+    (let* ((flg (car flags)) (a0 (car args)) (pn (str (car params))))
       (cond
         ((equal flg 0) (xa-o2-mlin-merge-self (cdr args) (cdr params) (cdr flags) shad lshad mod (cons 0 acc)))
         ((or (xa-o2-fresh-map-p a0 shad mod)
@@ -1203,11 +1172,7 @@
 (def xa-o2-mlin-scan-loop (stk curfn mod tbl)
   (if (null stk)
     tbl
-    (let* ((top (car stk))
-           (rem (cdr stk))
-           (expr (nth 0 top))
-           (shad (nth 1 top))
-           (lshad (nth 2 top)))
+    (let* ((top (car stk)) (rem (cdr stk)) (expr (nth 0 top)) (shad (nth 1 top)) (lshad (nth 2 top)))
       (cond
         ((symbolp expr)
          (let ((nm (str expr)))
@@ -1216,8 +1181,7 @@
              (xa-o2-mlin-scan-loop rem curfn mod tbl))))
         ((null (pairp expr)) (xa-o2-mlin-scan-loop rem curfn mod tbl))
         (t
-         (let* ((hd (car expr))
-                (args (cdr expr)))
+         (let* ((hd (car expr)) (args (cdr expr)))
            (if (null (symbolp hd))
              (xa-o2-mlin-scan-loop (xa-pure-push-items expr shad lshad rem) curfn mod tbl)
              (let ((hn (str hd)))
@@ -1255,9 +1219,7 @@
 (def xa-o2-mlin-scan-defuns (names mod tbl)
   (if (null names)
     tbl
-    (let* ((fn (car names))
-           (frec (cdr (xa-sb-get fn (xa-cmod-xcmfuns mod))))
-           (body (nth 3 frec)))
+    (let* ((fn (car names)) (frec (cdr (xa-sb-get fn (xa-cmod-xcmfuns mod)))) (body (nth 3 frec)))
       (if (null (xa-o2-body-mentions-tbl-loop body tbl))
         (xa-o2-mlin-scan-defuns (cdr names) mod tbl)
         (let* ((shad0 (xa-sym-set-add-list (nth 2 frec) nil))
@@ -1317,8 +1279,7 @@
         ((symbolp expr) (if (equal (str expr) active) nil (xa-o2-rlin-loop rem fname arity k has-rev)))
         ((null (pairp expr)) (xa-o2-rlin-loop rem fname arity k has-rev))
         (t
-         (let* ((hd (car expr))
-                (args (cdr expr)))
+         (let* ((hd (car expr)) (args (cdr expr)))
            (if (null (symbolp hd))
              (xa-o2-rlin-loop (xa-o2-lin-push-all-nontail expr active shad rem) fname arity k has-rev)
              (let ((hn (str hd)))
@@ -1461,8 +1422,7 @@
     (let ((b (car bnds)))
       (if (or (null (pairp b)) (null (pairp (cdr b))))
         (xa-o2-rlin-scan-letstar (cdr bnds) shad lshad stk)
-        (let* ((s1 (cons (list (nth 1 b) shad lshad) stk))
-               (vn (str (xa-mac-bnd-var b))))
+        (let* ((s1 (cons (list (nth 1 b) shad lshad) stk)) (vn (str (xa-mac-bnd-var b))))
           (xa-o2-rlin-scan-letstar (cdr bnds) (xa-avl-put vn t shad) (xa-avl-put vn t lshad) s1))))))
 
 ;; Tests whether a self-call passes accumulator `pn` directly, via `(cons _ pn)` or through a join of those
@@ -1481,9 +1441,7 @@
 (def- xa-o2-rlin-merge-self (args params flags shad lshad mod acc)
   (if (null flags)
     (reverse acc)
-    (let* ((flg (car flags))
-           (a0 (car args))
-           (pn (str (car params))))
+    (let* ((flg (car flags)) (a0 (car args)) (pn (str (car params))))
       (cond
         ((equal flg 0) (xa-o2-rlin-merge-self (cdr args) (cdr params) (cdr flags) shad lshad mod (cons 0 acc)))
         ((or (xa-o2-fresh-spine-p a0 shad mod)
@@ -1514,11 +1472,7 @@
 (def xa-o2-rlin-scan-loop (stk curfn mod tbl)
   (if (null stk)
     tbl
-    (let* ((top (car stk))
-           (rem (cdr stk))
-           (expr (nth 0 top))
-           (shad (nth 1 top))
-           (lshad (nth 2 top)))
+    (let* ((top (car stk)) (rem (cdr stk)) (expr (nth 0 top)) (shad (nth 1 top)) (lshad (nth 2 top)))
       (cond
         ((symbolp expr)
          (let ((nm (str expr)))
@@ -1527,8 +1481,7 @@
              (xa-o2-rlin-scan-loop rem curfn mod tbl))))
         ((null (pairp expr)) (xa-o2-rlin-scan-loop rem curfn mod tbl))
         (t
-         (let* ((hd (car expr))
-                (args (cdr expr)))
+         (let* ((hd (car expr)) (args (cdr expr)))
            (if (null (symbolp hd))
              (xa-o2-rlin-scan-loop (xa-pure-push-items expr shad lshad rem) curfn mod tbl)
              (let ((hn (str hd)))
@@ -1566,9 +1519,7 @@
 (def xa-o2-rlin-scan-defuns (names mod tbl)
   (if (null names)
     tbl
-    (let* ((fn (car names))
-           (frec (cdr (xa-sb-get fn (xa-cmod-xcmfuns mod))))
-           (body (nth 3 frec)))
+    (let* ((fn (car names)) (frec (cdr (xa-sb-get fn (xa-cmod-xcmfuns mod)))) (body (nth 3 frec)))
       (if (null (xa-o2-body-mentions-tbl-loop body tbl))
         (xa-o2-rlin-scan-defuns (cdr names) mod tbl)
         (let* ((shad0 (xa-sym-set-add-list (nth 2 frec) nil))
@@ -1582,8 +1533,7 @@
 (def xa-o2-has-raw-struct-loop (stk)
   (if (null stk)
     nil
-    (let* ((e (car stk))
-           (rem (cdr stk)))
+    (let* ((e (car stk)) (rem (cdr stk)))
       (cond
         ((symbolp e)
          (let ((nm (str e)))
@@ -1656,8 +1606,7 @@
 
 ;; True when instruction `ins` is a pinned op (such as `h.refine`) that must stay in the leading prefix of its block.
 (def xa-air-r1-pinned-inst-p (ins)
-  (let* ((op (xa-air-inst-op ins))
-         (opstr (if (stringp op) op (str op))))
+  (let* ((op (xa-air-inst-op ins)) (opstr (if (stringp op) op (str op))))
     (if (equal opstr "h.refine")
       t
       (let ((info (xa-air-op-info opstr)))
@@ -1773,15 +1722,12 @@
 
 ;; Insert forward-ordered instructions `xs` immediately after the leading pinned-op prefix of `v`.
 (def xa-air-r1-prepend-vec (xs (v vec) (i i64) (n i64) acc)
-  (let* ((pr (xa-air-r1-push-pinned v i n nil))
-         (p (car pr))
-         (a1 (xa-rev-prepend xs (cdr pr))))
+  (let* ((pr (xa-air-r1-push-pinned v i n nil)) (p (car pr)) (a1 (xa-rev-prepend xs (cdr pr))))
     (xa-air-opt-ll-vec-slice v p n a1)))
 
 (def- xa-air-r1-subst-insts ((insts vec) (i i64) (n i64) sm acc)
   (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
-    (let* ((ins (vec-ref insts i))
-           (nas (xa-air-opt-subst-ops (xa-air-inst-args ins) sm nil)))
+    (let* ((ins (vec-ref insts i)) (nas (xa-air-opt-subst-ops (xa-air-inst-args ins) sm nil)))
       (xa-air-r1-subst-insts insts (fx+ i 1) n sm
         (cons (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins) nas
                 (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)) acc)))))
@@ -1993,8 +1939,7 @@
 
 ;; True when attribute list `attrs` binds `key` to value `val`.
 (def xa-air-v-attr-eq-p (attrs key val)
-  (let ((r (xa-air-v-get-attr attrs key)))
-    (and (pairp r) (equal (cdr r) val))))
+  (let ((r (xa-air-v-get-attr attrs key))) (and (pairp r) (equal (cdr r) val))))
 
 ;; True when instruction vector `iv[i..n)` references SSA variable `v`.
 (def- xa-air-r1-vec-has-p ((iv vec) (i i64) (n i64) v)
@@ -2175,10 +2120,7 @@
 
 ;; True when every key in `arms` is an exact multiple of 8 (tagged fixnum constants).
 (def- xa-air-opt-af-all-m8-p (arms)
-  (cond
-    ((null arms) t)
-    ((= (mod (car (car arms)) 8) 0) (xa-air-opt-af-all-m8-p (cdr arms)))
-    (t nil)))
+  (cond ((null arms) t) ((= (mod (car (car arms)) 8) 0) (xa-air-opt-af-all-m8-p (cdr arms))) (t nil)))
 
 ;; True when `i64` `scrut` is proven tag-0 (multiple of 8) from its defining instruction in `fdef` and `vt`.
 (def- xa-air-opt-af-scrut-m8-p (scrut fdef vt)
@@ -2200,9 +2142,7 @@
 (def- xa-air-opt-af-build-mask (arms lo scale acc)
   (if (null arms)
     (if (>= acc 9223372036854775808) (- acc 18446744073709551616) acc)
-    (let* ((k0 (car (car arms)))
-           (k (if (fx= scale 8) (/ k0 8) k0))
-           (bit (- k lo)))
+    (let* ((k0 (car (car arms))) (k (if (fx= scale 8) (/ k0 8) k0)) (bit (- k lo)))
       (xa-air-opt-af-build-mask (cdr arms) lo scale (+ acc (xa-air-opt-af-pow2 bit 1))))))
 
 ;; True when loop bound `lim` is proven tag-0 (multiple of 8) either from its def or from `(attr k0/k1 "fix")` on `gbid`'s guard.
@@ -2304,8 +2244,7 @@
 ;; Rewrite header-only `hsub` substitutions on `hiv` (never touching blocks not dominated by `pre-b`).
 (def- xa-air-uiv2-sub-hiv ((iv vec) (i i64) (n i64) hsub acc)
   (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
-    (let* ((ins (vec-ref iv i))
-           (nargs (xa-air-opt-subst-ops (xa-air-inst-args ins) hsub nil)))
+    (let* ((ins (vec-ref iv i)) (nargs (xa-air-opt-subst-ops (xa-air-inst-args ins) hsub nil)))
       (xa-air-uiv2-sub-hiv iv (fx+ i 1) n hsub
         (cons (xa-air-mk-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins) nargs
                 (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)) acc)))))
@@ -2508,8 +2447,7 @@
     (t (xa-air-ra-sp-reach-wl (cdr wl) (vec-ref pv (car wl)) pv sp))))
 
 ;; Entry for reverse loop-reachability BFS marking loop-reaching blocks `>= 1` in `sp`.
-(def xa-air-ra-sp-reach (wl pv (sp !i64-vec)) -> !i64-vec
-  (xa-air-ra-sp-reach-wl wl nil pv sp))
+(def xa-air-ra-sp-reach (wl pv (sp !i64-vec)) -> !i64-vec (xa-air-ra-sp-reach-wl wl nil pv sp))
 
 ;; Collect initial reverse-BFS seeds (all loop headers from back-edge list `hl`) for `xa-air-ra-sp-reach`.
 (def xa-air-ra-sp-hdr-seeds (hl acc)
@@ -2537,14 +2475,12 @@
     (let ((b0 (car bnds)))
       (if (or (null (pairp b0)) (null (pairp (cdr b0))) (null (symbolp (xa-mac-bnd-var b0))))
         (xa-o2-let-bnd-counts (cdr bnds) m)
-        (let* ((bnm (str (xa-mac-bnd-var b0)))
-               (c (get m bnm)))
+        (let* ((bnm (str (xa-mac-bnd-var b0))) (c (get m bnm)))
           (xa-o2-let-bnd-counts (cdr bnds) (put m bnm (if (null c) 1 (fx+ c 1)))))))))
 
 ;; True when `nm` occurs more than once in `bcnt`, or occurs at all when `nm != self`.
 (def- xa-o2-let-other-in-bcnt-p (bcnt self nm)
-  (let ((c (get bcnt nm)))
-    (and (not (null c)) (if (equal nm self) (fx> c 1) t))))
+  (let ((c (get bcnt nm))) (and (not (null c)) (if (equal nm self) (fx> c 1) t))))
 
 ;; True when no watched variable in `ws` (other than `self`) is bound by the enclosing parallel `let` (`bcnt`).
 (def- xa-o2-let-watched-clean-p (ws self bcnt)
@@ -2557,8 +2493,7 @@
 (def- xa-o2-let-suffix-pure (rbnds cur-pure shad acc)
   (if (null rbnds)
     acc
-    (let* ((rhs (nth 1 (car rbnds)))
-           (p1 (and cur-pure (xa-o2-trapfree-pure-p rhs shad))))
+    (let* ((rhs (nth 1 (car rbnds))) (p1 (and cur-pure (xa-o2-trapfree-pure-p rhs shad))))
       (xa-o2-let-suffix-pure (cdr rbnds) p1 shad (cons cur-pure acc)))))
 
 ;; Single-pass O(N) collector building `(avail . cpenv)` for parallel `let` top-down body copy-prop and CSE.
@@ -2861,8 +2796,7 @@
 ;; and a constant budget `fb-rem` on per-binding body-scanning fallbacks (slice-sinking, fallback copy-prop, fallback CSE).
 (def- xa-o2-simplify-let-fast-loop (bnds allb (idx i64) spure body bcnt fvs cex (fb-rem i64) mset globs shad bshad otenv osf ctxinfo kept)
   (if (null bnds)
-    (let ((rk (reverse kept)))
-      (if (null rk) (xa-mac-mk-progn body) (cons 'let (cons rk body))))
+    (let ((rk (reverse kept))) (if (null rk) (xa-mac-mk-progn body) (cons 'let (cons rk body))))
     (let* ((b (car bnds)) (vname (str (xa-mac-bnd-var b))) (rhs (nth 1 b))
            (keep (or (pairp (car b)) (xa-o2-let-other-in-bcnt-p bcnt vname vname)))
            (used-p (has fvs vname))

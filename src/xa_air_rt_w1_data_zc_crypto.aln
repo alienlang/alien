@@ -51,10 +51,9 @@
 ;; Build `rt_zc_aead_check_seal` (`open-p = nil`) or `rt_zc_aead_check_open` (`open-p = t`), reading `args[0..95]` once.
 (def- xa-air-rt-w1d-zc-aead-check-one (open-p)
   (let ((binds (xa-append-fast
-                 '((kp i64 (load i64 args 0)) (klen i64 (load i64 args 8))
-                   (np i64 (load i64 args 16)) (nlen i64 (load i64 args 24))
-                   (ap i64 (load i64 args 32)) (alen i64 (load i64 args 40))
-                   (sp i64 (load i64 args 48)) (slen i64 (load i64 args 56)))
+                 '((kp i64 (load i64 args 0)) (klen i64 (load i64 args 8)) (np i64 (load i64 args 16))
+                  (nlen i64 (load i64 args 24)) (ap i64 (load i64 args 32)) (alen i64 (load i64 args 40))
+                  (sp i64 (load i64 args 48)) (slen i64 (load i64 args 56)))
                  (if open-p
                    '((tp i64 (load i64 args 64)) (tlen i64 (load i64 args 72))
                      (dp i64 (load i64 args 80)) (dcap i64 (load i64 args 88)))
@@ -85,8 +84,7 @@
 (def- xa-air-rt-w1d-zc-helpers ()
   (xa-append-fast
     '(
-      (routine "rt_zc_span_bad" (($x7 p n max_n req_nonnull)) -> (i64)
-        (attrs noguard no-tc)
+      (routine "rt_zc_span_bad" (($x7 p n max_n req_nonnull)) -> (i64) (attrs noguard no-tc)
         ($x14 (or (< n 0) (> n max_n)) 1)
         (impl
           (aarch64
@@ -95,25 +93,21 @@
               ($x14 (and (> n 0) (or (u< (+ pn n) pn) (u> (+ pn n) 72057594037927935))) 1)))
           (portable ($x14 (and (== p 0) (or (!= req_nonnull 0) (> n 0))) 1) ($x14 (and (> n 0) (u< (+ p n) p)) 1)))
         (ret 0))
-      (routine "rt_zc_overlaps" (($x7 a alen b blen)) -> (i64)
-        (attrs noguard no-tc)
+      (routine "rt_zc_overlaps" (($x7 a alen b blen)) -> (i64) (attrs noguard no-tc)
         (impl
           (aarch64
             ($x9 (an (and a 72057594037927935) bn (and b 72057594037927935))
               ($x14 (and (> alen 0) (> blen 0) (u< an (+ bn blen)) (u< bn (+ an alen))) 1)))
           (portable ($x14 (and (> alen 0) (> blen 0) (u< a (+ b blen)) (u< b (+ a alen))) 1)))
         (ret 0))
-      (routine "rt_zc_partial_overlaps" (($x7 a alen b blen)) -> (i64)
-        (attrs noguard no-tc)
+      (routine "rt_zc_partial_overlaps" (($x7 a alen b blen)) -> (i64) (attrs noguard no-tc)
         (impl
           (aarch64
             ($x9 (an (and a 72057594037927935) bn (and b 72057594037927935))
               ($x14 (and (!= an bn) (> alen 0) (> blen 0) (u< an (+ bn blen)) (u< bn (+ an alen))) 1)))
           (portable ($x14 (and (!= a b) (> alen 0) (> blen 0) (u< a (+ b blen)) (u< b (+ a alen))) 1)))
         (ret 0))
-      (routine "rt_zc_zero_bytes" (($x7 p n)) -> ()
-        (attrs noguard no-tc noinline)
-        (if (<= n 0) (ret))
+      (routine "rt_zc_zero_bytes" (($x7 p n)) -> () (attrs noguard no-tc noinline) (if (<= n 0) (ret))
         (impl (aarch64 ($x13 (and p 72057594037927935) (ret))) (portable ($x13 p (ret))))
         ($x9 (i 0)
           (while (and (< i n) (!= (and (+ p i) 7) 0)) (store-rel i8 (i64->ptr (+ p i)) 0 (trunc i8 0)) ($x23 i 1))
@@ -170,8 +164,7 @@
 (def- xa-air-rt-w1d-zc-kernels ()
   (xa-append-fast
     (list
-      '(routine "rt_zc_aes_gcm_seal_k" ((args ptr) ($x7 klen nr)) -> (i64)
-        (attrs noguard no-tc)
+      '(routine "rt_zc_aes_gcm_seal_k" ((args ptr) ($x7 klen nr)) -> (i64) (attrs noguard no-tc)
         (let ((ctx ptr (alloca 112))) ($x14 (!= (call "rt_zc_aead_check_seal" args klen ctx) 0) -1)
           ($x9 (slen (load i64 ctx 40))
             ($x3 ctx 64 0 80 12 88 0 96 0 104 0)
@@ -184,15 +177,12 @@
       (xa-air-rt-w1d-zc-tc-args "rt_zc_aes256_gcm_seal_ctx" "rt_zc_aes_gcm_seal_k" 32 14)
       (xa-air-rt-w1d-zc-tc-args "rt_zc_aes256_gcm_open_ctx" "rt_zc_aes_gcm_open_k" 32 14)
       (xa-air-rt-w1d-zc-tc-args "rt_zc_aes256_gcm_open_noclobb_ctx" "rt_zc_aes_gcm_open_noclobb_k" 32 14)
-      '(routine "rt_zc_cc_aead_hw" ((ctx ptr) (isdec i64)) -> (i64)
-        (attrs noguard no-tc)
+      '(routine "rt_zc_cc_aead_hw" ((ctx ptr) (isdec i64)) -> (i64) (attrs noguard no-tc)
         ($x3 ctx 64 isdec 72 0)
         ($x9 (fl (load i64 ctx 80) ilen (load i64 ctx 40) rc -1)
           ($x15 (and (!= (and fl 16) 0) (> ilen 512)) rc (call "rt_aead_chacha20_avx512" (ptr->i64 ctx)))
-          ($x15 (< rc 0) rc (call "rt_aead_chacha20_avx2" (ptr->i64 ctx)))
-          (ret rc)))
-      '(routine "rt_zc_cc_seal_sw_inner" ((ctx ptr) (slen i64)) -> (i64)
-        (attrs noguard no-tc noinline)
+          ($x15 (< rc 0) rc (call "rt_aead_chacha20_avx2" (ptr->i64 ctx))) (ret rc)))
+      '(routine "rt_zc_cc_seal_sw_inner" ((ctx ptr) (slen i64)) -> (i64) (attrs noguard no-tc noinline)
         (let ((otk ptr (alloca 64)) ($x2 kp (load i64 ctx 0) np (load i64 ctx 8) dp (load i64 ctx 48)))
           (call-void "rt_w1d_chacha20_block_sw" kp np 0 otk)
           (if (> slen 0) (call-void "rt_w1d_chacha20_xor_sw" kp np 1 (load i64 ctx 32) slen dp))
@@ -208,47 +198,38 @@
             (call-void "rt_w1d_aead_zero_buf" ctag 16)
             (if (> slen 0) (call-void "rt_w1d_chacha20_xor_open_sw" kp np sp slen dp mode))
             (ret (select (== ok 1) slen -2)))))
-      '(routine "rt_zc_chacha20_poly1305_seal_ctx" ((args ptr)) -> (i64)
-        (attrs noguard no-tc)
+      '(routine "rt_zc_chacha20_poly1305_seal_ctx" ((args ptr)) -> (i64) (attrs noguard no-tc)
         (let ((ctx ptr (alloca 88))) ($x14 (!= (call "rt_zc_aead_check_seal" args 32 ctx) 0) -1)
           ($x9 (slen (load i64 ctx 40) fl (call "rt_w1d_aead_hw_flags"))
             ($x11 (!= (and fl 68) 0) (store i64 ctx 80 fl) (ret (select (== (call "rt_zc_cc_aead_hw" ctx 0) 1) slen -1)))
             ($x9 (rc (call "rt_zc_cc_seal_sw_inner" ctx slen)) (call-void "rt_w1d_aes_scrub_stack") (ret rc)))))
       (xa-air-rt-w1d-zc-cc-open-one "rt_zc_chacha20_poly1305_open_ctx" nil)
       (xa-air-rt-w1d-zc-cc-open-one "rt_zc_chacha20_poly1305_open_noclobb_ctx" t)
-      '(routine "rt_zc_sha256_raw" (($x7 mp mlen op ocap)) -> (i64)
-        (attrs noguard no-tc)
+      '(routine "rt_zc_sha256_raw" (($x7 mp mlen op ocap)) -> (i64) (attrs noguard no-tc)
         ($x14
           (or (!= (call "rt_zc_span_bad" mp mlen 1073741824 0) 0) (!= (call "rt_zc_span_bad" op ocap 1073741824 1) 0) (< ocap 32)
             (!= (call "rt_zc_partial_overlaps" op 32 mp mlen) 0))
           -1)
-        (call-void "rt_sha256_raw" mp mlen op)
-        (ret 32))
-      '(routine "rt_zc_hmac_sha256_raw" (($x7 kp klen mp mlen op ocap)) -> (i64)
-        (attrs noguard no-tc)
+        (call-void "rt_sha256_raw" mp mlen op) (ret 32))
+      '(routine "rt_zc_hmac_sha256_raw" (($x7 kp klen mp mlen op ocap)) -> (i64) (attrs noguard no-tc)
         ($x14
           (or (!= (call "rt_zc_span_bad" kp klen 1073741824 0) 0) (!= (call "rt_zc_span_bad" mp mlen 1073741824 0) 0)
             (!= (call "rt_zc_span_bad" op ocap 1073741824 1) 0) (< ocap 32) (!= (call "rt_zc_partial_overlaps" op 32 mp mlen) 0)
             (!= (call "rt_zc_overlaps" op 32 kp klen) 0))
           -1)
-        (call-void "rt_hmac_sha256_raw" kp klen mp mlen op)
-        (ret 32))
-      '(routine "rt_zc_hmac_sha256_trunc_raw" (($x7 kp klen mp mlen op olen)) -> (i64)
-        (attrs noguard no-tc)
+        (call-void "rt_hmac_sha256_raw" kp klen mp mlen op) (ret 32))
+      '(routine "rt_zc_hmac_sha256_trunc_raw" (($x7 kp klen mp mlen op olen)) -> (i64) (attrs noguard no-tc)
         ($x14
           (or (!= (call "rt_zc_span_bad" kp klen 1073741824 0) 0) (!= (call "rt_zc_span_bad" mp mlen 1073741824 0) 0) (< olen 1) (> olen 32)
             (!= (call "rt_zc_span_bad" op olen 32 1) 0) (!= (call "rt_zc_partial_overlaps" op olen mp mlen) 0)
             (!= (call "rt_zc_overlaps" op olen kp klen) 0))
           -1)
         ($x9 (shani (call "rt_w1d_sha256_hw_flag"))
-          (if (== olen 32)
-            (call-void "rt_hmac_sha256_raw" kp klen mp mlen op)
+          (if (== olen 32) (call-void "rt_hmac_sha256_raw" kp klen mp mlen op)
             (let ((tmp ptr (alloca 32))) (call-void "rt_hmac_sha256_raw" kp klen mp mlen (ptr->i64 tmp))
               (call "rt_zc_hkdf_copy_blk" tmp op 0 olen) (call-void "rt_w1d_aead_zero_buf" tmp 32)))
-          (if (== shani 0) (call-void "rt_w1d_aes_scrub_stack"))
-          (ret olen)))
-      '(routine "rt_zc_aes_ecb_block_k" (($x7 kp klen ip ilen op ocap)) -> (i64)
-        (attrs noguard no-tc)
+          (if (== shani 0) (call-void "rt_w1d_aes_scrub_stack")) (ret olen)))
+      '(routine "rt_zc_aes_ecb_block_k" (($x7 kp klen ip ilen op ocap)) -> (i64) (attrs noguard no-tc)
         ($x14
           (or (!= ilen 16) (< ocap 16) (> ocap 1073741824) (!= (call "rt_zc_span_bad" kp klen 32 1) 0)
             (!= (call "rt_zc_span_bad" ip 16 16 1) 0) (!= (call "rt_zc_span_bad" op ocap 1073741824 1) 0)
@@ -308,20 +289,17 @@
 ;; Standalone SIMD ChaCha20 1-block dispatcher and pure `bytes-chacha20-{block,xor}` builtins.
 (def- xa-air-rt-w1d-zc-cc-builtins ()
   (list
-    '(routine "rt_w1d_chacha20_block_hw" (($x7 kp np ctr outp fl)) -> ()
-      (attrs noguard no-tc)
+    '(routine "rt_w1d_chacha20_block_hw" (($x7 kp np ctr outp fl)) -> () (attrs noguard no-tc)
       ($x12 (and fl 102)
         (let ((ctx ptr (alloca 40))) ($x3 ctx 0 kp 8 np 16 ctr 24 outp 32 fl) (call "rt_aead_chacha20_block_hw" (ptr->i64 ctx)) (ret)))
-      (call-void "rt_w1d_chacha20_block_sw" kp np ctr (i64->ptr outp))
-      (call-void "rt_w1d_aes_scrub_stack"))
+      (call-void "rt_w1d_chacha20_block_sw" kp np ctr (i64->ptr outp)) (call-void "rt_w1d_aes_scrub_stack"))
     (xa-air-rt-w1d-zc-cc-b-one '(routine "rt_b_bytes_chacha20_block") nil)
     (xa-air-rt-w1d-zc-cc-b-one '(routine "rt_b_bytes_chacha20_xor") t)))
 
 ;; Zero-copy TC-free ChaCha20 block, QUIC HP mask, and multi-block XOR kernels (TBI/56-bit wrap & overlap safe).
 (def- xa-air-rt-w1d-zc-cc-stream-kernels ()
   '(
-    (routine "rt_zc_chacha20_block_raw" ((args ptr)) -> (i64)
-      (attrs noguard no-tc)
+    (routine "rt_zc_chacha20_block_raw" ((args ptr)) -> (i64) (attrs noguard no-tc)
       ($x14 (== (ptr->i64 args) 0) -1)
       ($x8 (kp (load i64 args 0) klen (load i64 args 8) ctr (load i64 args 16) np (load i64 args 24) nlen (load i64 args 32) op
           (load i64 args 40) ocap (load i64 args 48))
@@ -335,8 +313,7 @@
             (let ((ctx ptr (alloca 40))) ($x3 ctx 0 kp 8 np 16 ctr 24 op 32 fl) (call "rt_aead_chacha20_block_hw" (ptr->i64 ctx)))
             (progn (call-void "rt_w1d_chacha20_block_sw" kp np ctr (i64->ptr op)) (call-void "rt_w1d_aes_scrub_stack")))
           (ret 64))))
-    (routine "rt_zc_chacha20_hp_mask_raw" (($x7 kp klen sp slen mp mcap)) -> (i64)
-      (attrs noguard no-tc)
+    (routine "rt_zc_chacha20_hp_mask_raw" (($x7 kp klen sp slen mp mcap)) -> (i64) (attrs noguard no-tc)
       ($x14
         (or (!= klen 32) (!= slen 16) (< mcap 5) (!= (call "rt_zc_span_bad" kp 32 32 1) 0) (!= (call "rt_zc_span_bad" sp 16 16 1) 0)
           (!= (call "rt_zc_span_bad" mp mcap 1073741824 1) 0) (!= (call "rt_zc_overlaps" mp 5 kp 32) 0)
@@ -350,8 +327,7 @@
         (store i32 (i64->ptr mp) 0 (load i32 blk 0)) (store i8 (i64->ptr mp) 4 (load i8 blk 4)) (store-rel i64 blk 0 0)
         (store-rel i64 blk 8 0) (store-rel i64 blk 16 0) (store-rel i64 blk 24 0) (store-rel i64 blk 32 0) (store-rel i64 blk 40 0)
         (store-rel i64 blk 48 0) (store-rel i64 blk 56 0) (fence) (ret 5)))
-    (routine "rt_zc_chacha20_xor_raw" ((args ptr)) -> (i64)
-      (attrs noguard no-tc)
+    (routine "rt_zc_chacha20_xor_raw" ((args ptr)) -> (i64) (attrs noguard no-tc)
       ($x14 (== (ptr->i64 args) 0) -1)
       ($x8 (kp (load i64 args 0) klen (load i64 args 8) ctr (load i64 args 16) np (load i64 args 24) nlen (load i64 args 32) sp
           (load i64 args 40) slen (load i64 args 48) dp (load i64 args 56) dcap (load i64 args 64))
@@ -397,8 +373,7 @@
           (wasm32 ($x14 (or (< n 0) (> n 1073741824)) 0)
             ($x9 (top (shl (call "rt_wasm_memory_size") 16))
               ($x14 (== n 0) (if (or (== p 0) (and (u>= p 4096) (u<= p top))) 1 0))
-              ($x14 (or (u< p 4096) (u> p top) (u> n (- top p))) 0)
-              (ret 1)))
+              ($x14 (or (u< p 4096) (u> p top) (u> n (- top p))) 0) (ret 1)))
           (portable (ret 1))))
       (routine "rt_ffi_zc_pack2" (($x7 args off) (pv val) (nv val)) i64
         (let* (($x2 p (call "rt_ffi_val_to_u64" pv) n (call "rt_ffi_val_to_i64" nv)) (ap ptr (i64->ptr args))) ($x3 ap off p (+ off 8) n)
@@ -494,10 +469,8 @@
             ($x3 cp 320 (bswap64 (load i64 hraw 0)) 328 (bswap64 (load i64 hraw 8))) (call-void "rt_w1d_aead_zero_buf" pl 64)
             (call-void "rt_w1d_aead_zero_buf" hraw 16) (call-void "rt_w1d_aes_scrub_stack")))
         ($x3 cp 8 alg 16 fl 24 mode_tag) (store-rel i64 cp 0 4705288259029381424) (fence) (ret 0)))
-    '(routine "rt_zc_aes_gcm_ctx_seal_k" ((args ptr) ($x7 alg nr)) -> (i64)
-      (attrs noguard no-tc)
-      (let ((gctx ptr (alloca 112)))
-        ($x14 (!= (call "rt_zc_gcm_ctx_check" args alg gctx 0) 0) -1)
+    '(routine "rt_zc_aes_gcm_ctx_seal_k" ((args ptr) ($x7 alg nr)) -> (i64) (attrs noguard no-tc)
+      (let ((gctx ptr (alloca 112))) ($x14 (!= (call "rt_zc_gcm_ctx_check" args alg gctx 0) 0) -1)
         ($x9 (slen (load i64 gctx 40) fl (load i64 gctx 72) ok 0)
           ($x12 (and fl 2)
             (impl
@@ -536,15 +509,12 @@
       '(vstore (vec i8 16) st 0 (vload (vec i8 16) mid64 0))
       '(vstore (vec i8 16) st 16 (vload (vec i8 16) mid64 16))
       '(if (> ctr 1)
-         (let ((pp ptr (i64->ptr prevp)))
-           (vstore (vec i8 16) blk 0 (vload (vec i8 16) pp 0))
-           (vstore (vec i8 16) blk 16 (vload (vec i8 16) pp 16))
-           (set! bfill 32)))
+        (let ((pp ptr (i64->ptr prevp))) (vstore (vec i8 16) blk 0 (vload (vec i8 16) pp 0))
+          (vstore (vec i8 16) blk 16 (vload (vec i8 16) pp 16)) (set! bfill 32)))
       (if buf-p
-        '(while (< pos ilen)
-           (store i8 blk (and bfill 63) (load i8 hbuf (and pos 1023)))
-           (set! bfill (+ bfill 1)) (set! pos (+ pos 1))
-           (if (== bfill 64)
+        '(while (< pos ilen) (store i8 blk (and bfill 63) (load i8 hbuf (and pos 1023)))
+          (set! bfill (+ bfill 1)) (set! pos (+ pos 1))
+          (if (== bfill 64)
              (progn (if (!= shani 0) (call-void "rt_sha256_blocks_shani" st (ptr->i64 blk) 1) (call-void "rt_w1d_sha256_blocks_scalar" st (ptr->i64 blk) 1))
                     (set! bfill 0))))
         '(progn
@@ -588,33 +558,19 @@
         (vstore (vec i8 16) st 16 (vload (vec i8 16) mid64 48))
         ($x12 shani (call-void "rt_sha256_blocks_shani" st (ptr->i64 blk) 1) (call-void "rt_w1d_sha256_blocks_scalar" st (ptr->i64 blk) 1))
         ($x9 (i 0) (while (< i 32) (store i32 out32 (and i 28) (bswap32 (load i32 st (and i 28)))) ($x23 i 4)))))
-    '(routine "rt_w1d_hmac_init_pads" (($x7 kp klen) (ipad ptr) (opad ptr)) -> ()
-      (attrs noguard no-tc)
+    '(routine "rt_w1d_hmac_init_pads" (($x7 kp klen) (ipad ptr) (opad ptr)) -> () (attrs noguard no-tc)
       (if (or (== klen 32) (> klen 64))
-        (let ((src ptr (if (== klen 32) (i64->ptr kp) ipad))) (if (> klen 64) (call-void "rt_sha256_raw" kp klen (ptr->i64 ipad)))
+        (let ((src ptr (if (== klen 32) (i64->ptr kp) ipad)))
+          (if (> klen 64) (call-void "rt_sha256_raw" kp klen (ptr->i64 ipad)))
           (let*
             (($x2 k0 (load i64 src 0) k1 (load i64 src 8) k2 (load i64 src 16) k3 (load i64 src 24))
               (hcp ptr (i64->ptr (val->i64 (data "rt_d_hmac_consts")))) (ip16 (vec i8 16) (vload (vec i8 16) hcp 0))
               (op16 (vec i8 16) (vload (vec i8 16) hcp 16)))
-            ($x3 ipad
-              0
-              (xor k0 3906369333256140342)
-              8
-              (xor k1 3906369333256140342)
-              16
-              (xor k2 3906369333256140342)
-              24
-              (xor k3 3906369333256140342))
+            ($x3 ipad 0 (xor k0 3906369333256140342) 8 (xor k1 3906369333256140342) 16
+              (xor k2 3906369333256140342) 24 (xor k3 3906369333256140342))
             (vstore (vec i8 16) ipad 32 ip16) (vstore (vec i8 16) ipad 48 ip16)
-            ($x3 opad
-              0
-              (xor k0 6655295901103053916)
-              8
-              (xor k1 6655295901103053916)
-              16
-              (xor k2 6655295901103053916)
-              24
-              (xor k3 6655295901103053916))
+            ($x3 opad 0 (xor k0 6655295901103053916) 8 (xor k1 6655295901103053916) 16
+              (xor k2 6655295901103053916) 24 (xor k3 6655295901103053916))
             (vstore (vec i8 16) opad 32 op16) (vstore (vec i8 16) opad 48 op16)))
         (let ((kptr ptr (i64->ptr kp)) ($x2 k8 (and klen -8) i 0 j 0)) ($x3 ipad 0 0 8 0 16 0 24 0 32 0 40 0 48 0 56 0)
           (while (< i k8) (store i64 ipad (and i 56) (load i64 kptr i)) ($x23 i 8))
@@ -624,8 +580,7 @@
               (storex i64 ipad j 8 0 (xor kw 3906369333256140342))
               (storex i64 opad j 8 0 (xor kw 6655295901103053916)))
             ($x23 j 1)))))
-    '(routine "rt_w1d_hmac_sha256_midstate_raw" (($x7 kp klen) (mid64 ptr)) -> ()
-      (attrs noguard no-tc)
+    '(routine "rt_w1d_hmac_sha256_midstate_raw" (($x7 kp klen) (mid64 ptr)) -> () (attrs noguard no-tc)
       (let* ((scratch ptr (alloca 128)) (opad ptr (ptr+ scratch 64)) (shani i64 (call "rt_w1d_sha256_hw_flag")))
         (call-void "rt_w1d_hmac_init_pads" kp klen scratch opad)
         (let*
@@ -647,8 +602,7 @@
 ;; Fused short-message 1-block HMAC helper for zero-copy HKDF-SHA256 (`ilen <= 54`).
 (def- xa-air-rt-w1d-zc-hkdf-1blk ()
   '(
-    (routine "rt_zc_hmac_sha256_1blk_raw" (($x7 kp klen infop ilen out32)) -> ()
-      (attrs noguard no-tc)
+    (routine "rt_zc_hmac_sha256_1blk_raw" (($x7 kp klen infop ilen out32)) -> () (attrs noguard no-tc)
       (let*
         ((scratch ptr (alloca 288)) (ipad ptr (ptr+ scratch 32)) (mblk ptr (ptr+ scratch 96)) (opad ptr (ptr+ scratch 160))
           (shani i64 (call "rt_w1d_sha256_hw_flag")))
@@ -795,20 +749,17 @@
 (def- xa-air-rt-w1d-zc-test-roots ()
   '("rt_zc_aes128_gcm_seal_ctx" "rt_zc_aes128_gcm_open_ctx" "rt_zc_aes128_gcm_open_noclobb_ctx"
     "rt_zc_aes256_gcm_seal_ctx" "rt_zc_aes256_gcm_open_ctx" "rt_zc_aes256_gcm_open_noclobb_ctx"
-    "rt_zc_chacha20_poly1305_seal_ctx" "rt_zc_chacha20_poly1305_open_ctx" "rt_zc_chacha20_poly1305_open_noclobb_ctx"
-    "rt_zc_sha256_raw" "rt_zc_hmac_sha256_raw" "rt_zc_hmac_sha256_trunc_raw"
-    "rt_zc_aes128_ecb_block_raw" "rt_zc_aes256_ecb_block_raw"
+    "rt_zc_chacha20_poly1305_seal_ctx" "rt_zc_chacha20_poly1305_open_ctx"
+    "rt_zc_chacha20_poly1305_open_noclobb_ctx" "rt_zc_sha256_raw" "rt_zc_hmac_sha256_raw"
+    "rt_zc_hmac_sha256_trunc_raw" "rt_zc_aes128_ecb_block_raw" "rt_zc_aes256_ecb_block_raw"
     "rt_zc_chacha20_block_raw" "rt_zc_chacha20_hp_mask_raw" "rt_zc_chacha20_xor_raw"
-    "rt_zc_aes128_ecb_ctx_init" "rt_zc_aes128_ecb_ctx_encrypt_block"
-    "rt_zc_aes128_ecb_ctx_hp_mask" "rt_zc_aes128_ecb_ctx_wipe"
-    "rt_zc_aes256_ecb_ctx_init" "rt_zc_aes256_ecb_ctx_encrypt_block"
-    "rt_zc_aes256_ecb_ctx_hp_mask" "rt_zc_aes256_ecb_ctx_wipe"
-    "rt_zc_aes128_gcm_ctx_init" "rt_zc_aes128_gcm_ctx_seal_ctx"
-    "rt_zc_aes128_gcm_ctx_open_ctx" "rt_zc_aes128_gcm_ctx_open_noclobb_ctx" "rt_zc_aes128_gcm_ctx_wipe"
-    "rt_zc_aes256_gcm_ctx_init" "rt_zc_aes256_gcm_ctx_seal_ctx"
+    "rt_zc_aes128_ecb_ctx_init" "rt_zc_aes128_ecb_ctx_encrypt_block" "rt_zc_aes128_ecb_ctx_hp_mask"
+    "rt_zc_aes128_ecb_ctx_wipe" "rt_zc_aes256_ecb_ctx_init" "rt_zc_aes256_ecb_ctx_encrypt_block"
+    "rt_zc_aes256_ecb_ctx_hp_mask" "rt_zc_aes256_ecb_ctx_wipe" "rt_zc_aes128_gcm_ctx_init"
+    "rt_zc_aes128_gcm_ctx_seal_ctx" "rt_zc_aes128_gcm_ctx_open_ctx" "rt_zc_aes128_gcm_ctx_open_noclobb_ctx"
+    "rt_zc_aes128_gcm_ctx_wipe" "rt_zc_aes256_gcm_ctx_init" "rt_zc_aes256_gcm_ctx_seal_ctx"
     "rt_zc_aes256_gcm_ctx_open_ctx" "rt_zc_aes256_gcm_ctx_open_noclobb_ctx" "rt_zc_aes256_gcm_ctx_wipe"
-    "rt_zc_hkdf_sha256_extract_raw" "rt_zc_hkdf_sha256_expand_raw"
-    "rt_zc_hkdf_sha256_expand_label_raw"
+    "rt_zc_hkdf_sha256_extract_raw" "rt_zc_hkdf_sha256_expand_raw" "rt_zc_hkdf_sha256_expand_label_raw"
     "rt_zc_zero_bytes" "rt_w1d_aead_hw_flags" "rt_w1d_sha256_hw_flag" "rt_w1d_aead_tag_eq"))
 
 ;; Filter out HW leaf stub functions from `fns` so CT dumps keep HW leaves external for audited leaf summaries.
@@ -816,12 +767,10 @@
   (if (null fns) (reverse acc)
     (let* ((afn (car fns)) (nm (str (xa-air-fn-name afn)))
            (stub (or (xa-air-v-has-attr-p (xa-air-fn-attrs afn) "a64-aead-hw")
-                     (not (null (member nm '("rt_aead_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes256_ecb_hw"
-                                             "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw"
-                                             "rt_aead_aes128_gcm_fast_hw" "rt_aead_aes256_gcm_fast_hw"
-                                             "rt_aead_chacha20_avx2" "rt_aead_chacha20_avx512"
-                                             "rt_aead_chacha20_block_hw" "rt_aead_chacha20_xor_hw"
-                                             "rt_sha256_blocks_shani")))))))
+                     (not (null (member nm '("rt_aead_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes256_ecb_hw" "rt_aead_aes128_gcm_hw"
+                  "rt_aead_aes256_gcm_hw" "rt_aead_aes128_gcm_fast_hw" "rt_aead_aes256_gcm_fast_hw"
+                  "rt_aead_chacha20_avx2" "rt_aead_chacha20_avx512" "rt_aead_chacha20_block_hw"
+                  "rt_aead_chacha20_xor_hw" "rt_sha256_blocks_shani")))))))
       (xa-air-rt-w1d-zc-filter-stubs (cdr fns) (if stub acc (cons afn acc))))))
 
 ;; Parse CLI args, shake `rt_zc_*` call tree (optionally filtering HW stubs), optimize, and preintern data.

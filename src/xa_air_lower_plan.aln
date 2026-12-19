@@ -4,8 +4,9 @@
 ;; Finalize a lowered expression value for the current tail/multi-value context and invoke the
 ;; continuation machine.
 (def xa-air-l-return (vres in-tail want-mv kstk st)
-  (let ((fr (xa-air-l-finish-val vres in-tail want-mv st)))
-    (xa-air-l-cont (car fr) kstk (cdr fr))))
+  (let ((fr (xa-air-l-finish-val vres in-tail want-mv st))) (xa-air-l-cont (car fr) kstk (cdr fr))))
+;; Emit an AIR-L return passing 2 values `(list a b)`.
+(def xa-air-l-ret2 (a b in-tail want-mv kstk st) (xa-air-l-return (list a b) in-tail want-mv kstk st))
 ;; Compact 1-value wrapper for `xa-air-l-cont` avoiding inline 1-element list cons.
 (def xa-air-l-cont1 (v kstk st) (xa-air-l-cont (list v) kstk st))
 
@@ -25,16 +26,13 @@
          (jparams (xa-air-l-params-add-nil-facts (xa-air-l-mk-dst-specs pnames nil) nil))
          (st1 (xa-air-l-open-blk-mut jblk jparams nil (cdr vr))))
     (xa-air-l-return
-      (if (fx= want-mv 1)
-        (list 'ok (car pnames))
-        (list 'mv pnames nil (list "join" jblk)))
+      (if (fx= want-mv 1) (list 'ok (car pnames)) (list 'mv pnames nil (list "join" jblk)))
       in-tail want-mv rem st1)))
 
 ;; Normalize an `(ok v)` or `(mv vs ...)` result to an exact list of `want-n` SSA variables, padding with
 ;; `nil` or truncating.
 (def xa-air-l-res-to-vars (vres want-n st)
-  (let* ((vs (if (eq (car vres) 'ok) (list (nth 1 vres)) (nth 1 vres)))
-         (n (xa-list-len vs)))
+  (let* ((vs (if (eq (car vres) 'ok) (list (nth 1 vres)) (nth 1 vres))) (n (xa-list-len vs)))
     (cond
       ((fx= n want-n) (cons vs st))
       ((fx< n want-n) (xa-air-l-pad-vals-loop vs want-n st nil))
@@ -44,17 +42,14 @@
 ;; (bit 256) AND either the module-wide pure-clo flag is set or the capability checker already verified
 ;; this module (pureclop = `'caps-verified`), so per-function declared caps are authoritative.
 (def xa-air-l-pure-clo-ok-p (st)
-  (and (not (null (xa-air-l-st-pureclop st)))
-       (fx= (fxand (xa-air-l-st-fncaps st) 256) 0)))
+  (and (not (null (xa-air-l-st-pureclop st))) (fx= (fxand (xa-air-l-st-fncaps st) 256) 0)))
 
 ;; Return `((pure t))` when closure calls are statically known pure, otherwise `nil`.
-(def- xa-air-l-clo-call-attrs (st)
-  (if (xa-air-l-pure-clo-ok-p st) (list (list "pure" t)) nil))
+(def- xa-air-l-clo-call-attrs (st) (if (xa-air-l-pure-clo-ok-p st) (list (list "pure" t)) nil))
 
 ;; Recognize a `case` catch-all clause key (`t` or `else`).
 (def xa-air-l-is-case-default-p (hd)
-  (or (eq hd t)
-      (and (symbolp hd) (equal (symbol-to-string hd) "else"))))
+  (or (eq hd t) (and (symbolp hd) (equal (symbol-to-string hd) "else"))))
 
 ;; Recognize an unshadowed `cond` default clause test (`t`, `else`, or `otherwise`).
 (def- xa-air-l-is-cond-default-p (tst env fn-sigs)
@@ -82,12 +77,9 @@
   (cond
     ((null exprs)
      (let ((nr (xa-air-l-emit-nil st)))
-       (xa-air-l-return (list 'ok (car nr)) in-tail want-mv kstk (cdr nr))))
-    ((null (cdr exprs))
-     (xa-air-l-eval (car exprs) env in-tail want-mv kstk st))
-    (t
-     (xa-air-l-eval (car exprs) env nil 1
-       (cons (list 'seq (cdr exprs) env in-tail want-mv) kstk) st))))
+       (xa-air-l-ret2 'ok (car nr) in-tail want-mv kstk (cdr nr))))
+    ((null (cdr exprs)) (xa-air-l-eval (car exprs) env in-tail want-mv kstk st))
+    (t (xa-air-l-eval (car exprs) env nil 1 (cons (list 'seq (cdr exprs) env in-tail want-mv) kstk) st))))
 
 ;; Check whether `args` of an `and` condition is the exact shadow-proof 61-bit fixnum guard pattern
 ;; `((__xa_b_numberp x) (__xa_b_not (__xa_b_f64p x)) (__xa_b_>= x -2^60) (__xa_b_<= x 2^60-1))`, returning `x` or nil.
@@ -99,10 +91,7 @@
                     (xa-air-l-sym-eq (car c0) "__xa_b_numberp")
                     (symbolp (nth 1 c0)) (not (null (nth 1 c0))) (not (eq (nth 1 c0) t))))
         nil
-        (let* ((vs (nth 1 c0))
-               (c-nf (nth 1 args))
-               (c-lo (nth 2 args))
-               (c-hi (nth 3 args)))
+        (let* ((vs (nth 1 c0)) (c-nf (nth 1 args)) (c-lo (nth 2 args)) (c-hi (nth 3 args)))
           (if (and (pairp c-nf) (xa-air-proper-list-p c-nf) (fx= (xa-list-len c-nf) 2)
                    (xa-air-l-sym-eq (car c-nf) "__xa_b_not")
                    (let ((nf1 (nth 1 c-nf)))
@@ -123,9 +112,7 @@
 ;; Return the immutable lexical variable name of symbol expression `e` when `allow` is true, else nil.
 (def- xa-air-l-cond-ref-sym (allow e env)
   (if (and allow (symbolp e) (not (null e)) (not (eq e t)))
-    (let* ((sn (symbol-to-string e))
-           (vh (xa-sb-get-val sn env)))
-      (if (stringp vh) sn nil))
+    (let* ((sn (symbol-to-string e)) (vh (xa-sb-get-val sn env))) (if (stringp vh) sn nil))
     nil))
 
 ;; Return the proven non-nil refinement kind of an elided `opt:<inner>` parameter named by symbol `e`, else nil.
@@ -151,8 +138,7 @@
   (if (not (and (pairp test) (xa-air-proper-list-p test) (symbolp (car test))))
     (let* ((okind (if allow-t (xa-air-l-known-opt-kind test env st) nil))
            (rsym (if (null okind) nil (xa-air-l-cond-ref-sym allow-t test env))))
-      (xa-air-l-eval test env nil 1
-        (cons (list 'cond-val true-blk false-blk env rsym okind) kstk) st))
+      (xa-air-l-eval test env nil 1 (cons (list 'cond-val true-blk false-blk env rsym okind) kstk) st))
     (let* ((hn0 (symbol-to-string (car test)))
            (is-alias (xa-bi-alias-p hn0))
            (hn (if is-alias (xa-bi-name hn0) hn0))
@@ -172,9 +158,7 @@
              ((null (cdr args))
               (xa-air-l-eval-cond (car args) env true-blk false-blk allow-t allow-f kstk st))
              (t
-              (let* ((br (xa-air-l-fresh-blk "and_" st))
-                     (nxt (car br))
-                     (st1 (cdr br)))
+              (let* ((br (xa-air-l-fresh-blk "and_" st)) (nxt (car br)) (st1 (cdr br)))
                 (xa-air-l-eval-cond (car args) env nxt false-blk t nil
                   (cons (list 'cond-and-next nxt (cdr args) env true-blk false-blk allow-t allow-f) kstk)
                   st1))))))
@@ -186,9 +170,7 @@
            ((null (cdr args))
             (xa-air-l-eval-cond (car args) env true-blk false-blk allow-t allow-f kstk st))
            (t
-            (let* ((br (xa-air-l-fresh-blk "or_" st))
-                   (nxt (car br))
-                   (st1 (cdr br)))
+            (let* ((br (xa-air-l-fresh-blk "or_" st)) (nxt (car br)) (st1 (cdr br)))
               (xa-air-l-eval-cond (car args) env true-blk nxt nil t
                 (cons (list 'cond-or-next nxt (cdr args) env true-blk false-blk allow-t allow-f) kstk)
                 st1)))))
@@ -199,14 +181,12 @@
         ((and (not is-alias) (or (equal hn "let") (equal hn "let*")) (xa-air-l-cond-let-ok-p (equal hn "let*") args st))
          (xa-air-l-eval-cond-let (equal hn "let*") args env true-blk false-blk allow-t allow-f kstk st))
         ((and (not is-alias) (equal hn "__xa_plain_vec_p") (fx= (xa-list-len args) 1))
-         (let* ((a0 (car args))
-                (ref-sym (xa-air-l-cond-ref-sym allow-t a0 env)))
+         (let* ((a0 (car args)) (ref-sym (xa-air-l-cond-ref-sym allow-t a0 env)))
            (xa-air-l-eval a0 env nil 1
              (cons (list 'cond-plain-vec-p ref-sym true-blk false-blk env) kstk) st)))
         ((and (not is-alias) (or (equal hn "__xa_raw_f64_struct_p") (equal hn "__xa_raw_i64_struct_p"))
               (fx= (xa-list-len args) 3)
-              (let ((nf (nth 1 args))
-                    (tag-sym (xa-air-l-unwrap-tag-sym (nth 2 args))))
+              (let ((nf (nth 1 args)) (tag-sym (xa-air-l-unwrap-tag-sym (nth 2 args))))
                 (and (numberp nf) (not (f64p nf)) (>= nf 0) (xa-air-l-fixnum-fits (+ nf 1)) (symbolp tag-sym))))
          (let* ((sub (if (equal hn "__xa_raw_f64_struct_p") 120 152))
                 (a0 (car args))
@@ -216,8 +196,7 @@
            (xa-air-l-eval a0 env nil 1
              (cons (list 'cond-raw-struct-p sub nf tag-sym ref-sym true-blk false-blk env) kstk) st)))
         ((and (not is-alias) (not (xa-air-l-kw-free-p hn env fn-sigs)))
-         (xa-air-l-eval test env nil 1
-           (cons (list 'cond-val true-blk false-blk env nil nil) kstk) st))
+         (xa-air-l-eval test env nil 1 (cons (list 'cond-val true-blk false-blk env nil nil) kstk) st))
         ((and (equal hn "not") (fx= (xa-list-len args) 1))
          (xa-air-l-eval-cond (car args) env false-blk true-blk allow-f allow-t
            (cons (list 'cond-swap) kstk) st))
@@ -235,8 +214,7 @@
          (let* ((pk (xa-air-l-pred-kind hn))
                 (a0 (car args))
                 (ref-sym (if (not (equal pk "number")) (xa-air-l-cond-ref-sym allow-t a0 env) nil)))
-           (xa-air-l-eval a0 env nil 1
-             (cons (list 'cond-is pk ref-sym true-blk false-blk env) kstk) st)))
+           (xa-air-l-eval a0 env nil 1 (cons (list 'cond-is pk ref-sym true-blk false-blk env) kstk) st)))
         (t
          (xa-air-l-eval test env nil 1
            (cons (list 'cond-val true-blk false-blk env nil nil) kstk) st))))))
@@ -277,8 +255,7 @@
 ;; Lower a well-formed `let`/`let*` in test position: bindings evaluate exactly as in value position, then the body
 ;; runs in test position (`xa-air-l-eval-cond-body`) and the branch scopes revert to `env`.
 (def- xa-air-l-eval-cond-let (seq-p args env true-blk false-blk allow-t allow-f kstk st)
-  (let ((bs (car args))
-        (body (cdr args)))
+  (let ((bs (car args)) (body (cdr args)))
     (if (null bs)
       (xa-air-l-eval-cond-body body env true-blk false-blk allow-t allow-f nil kstk st)
       (let ((b0 (xa-air-l-let-bind-name (car bs))))
@@ -297,8 +274,7 @@
     (let* ((k (car keys))
            (rem (cdr keys))
            (kr (cond
-                 ((null k)
-                  (xa-air-l-e1 "c" "b1" "h.null?" (xa-air-vop subj) st))
+                 ((null k) (xa-air-l-e1 "c" "b1" "h.null?" (xa-air-vop subj) st))
                  ((eq k t)
                   (let* ((r0 (xa-air-l-emit-t st))
                          (r1 (xa-air-l-e2 "c" "b1" "h.eq" (xa-air-vop subj) (list 'var (car r0)) (cdr r0))))
@@ -320,8 +296,7 @@
       (if (null rem)
         (let ((st2 (xa-air-l-close-blk (xa-air-l-br-term cvar hit-blk next-blk st1) st1)))
           (xa-air-l-cont1 'case-keys-done kstk st2))
-        (let* ((br (xa-air-l-fresh-blk "ck_" st1))
-               (nk (car br)))
+        (let* ((br (xa-air-l-fresh-blk "ck_" st1)) (nk (car br)))
           (->> br
             cdr
             (xa-air-l-close-blk (xa-air-l-br-term cvar hit-blk nk (cdr br)))
@@ -332,14 +307,11 @@
 (def xa-air-l-step-case-clause (cls subj env in-tail want-mv jblk jcnt kstk st)
   (if (null cls)
     (let ((nr (xa-air-l-emit-nil st)))
-      (xa-air-l-return (list 'ok (car nr)) in-tail want-mv
-        (cons (list 'cond-def-end in-tail want-mv jblk jcnt) kstk) (cdr nr)))
-    (let ((cl (car cls))
-          (rem (cdr cls)))
+      (xa-air-l-ret2 'ok (car nr) in-tail want-mv (cons (list 'cond-def-end in-tail want-mv jblk jcnt) kstk) (cdr nr)))
+    (let ((cl (car cls)) (rem (cdr cls)))
       (if (not (and (pairp cl) (xa-air-proper-list-p cl)))
         (xa-air-l-cont (list 'err "air-lower: malformed case clause") kstk st)
-        (let ((hd (car cl))
-              (body (cdr cl)))
+        (let ((hd (car cl)) (body (cdr cl)))
           (cond
             ((xa-air-l-is-case-default-p hd)
              (xa-air-l-eval-seq body env in-tail want-mv
@@ -364,20 +336,16 @@
 (def xa-air-l-step-cond-clause (cls env in-tail want-mv jblk jcnt kstk st)
   (if (null cls)
     (let ((nr (xa-air-l-emit-nil st)))
-      (xa-air-l-return (list 'ok (car nr)) in-tail want-mv
-        (cons (list 'cond-def-end in-tail want-mv jblk jcnt) kstk) (cdr nr)))
-    (let ((cl (car cls))
-          (rem (cdr cls)))
+      (xa-air-l-ret2 'ok (car nr) in-tail want-mv (cons (list 'cond-def-end in-tail want-mv jblk jcnt) kstk) (cdr nr)))
+    (let ((cl (car cls)) (rem (cdr cls)))
       (if (not (and (pairp cl) (xa-air-proper-list-p cl)))
         (xa-air-l-cont (list 'err "air-lower: malformed cond clause") kstk st)
-        (let ((tst (car cl))
-              (body (cdr cl)))
+        (let ((tst (car cl)) (body (cdr cl)))
           (cond
             ((xa-air-l-is-cond-default-p tst env (xa-air-l-st-fnsigs st))
              (if (null body)
                (let ((tr (xa-air-l-emit-t st)))
-                 (xa-air-l-return (list 'ok (car tr)) in-tail want-mv
-                   (cons (list 'cond-def-end in-tail want-mv jblk jcnt) kstk) (cdr tr)))
+                 (xa-air-l-ret2 'ok (car tr) in-tail want-mv (cons (list 'cond-def-end in-tail want-mv jblk jcnt) kstk) (cdr tr)))
                (xa-air-l-eval-seq body env in-tail want-mv
                  (cons (list 'cond-def-end in-tail want-mv jblk jcnt) kstk) st)))
             ((and (not (null body)) (or (numberp tst) (stringp tst)))
@@ -600,30 +568,29 @@
 (def- xa-air-l-finish-args-simple (tag data vnames kstk st)
   (cond
     ((eq tag 'values)
-     (let ((in-tail (nth 0 data))
-           (want-mv (nth 1 data)))
-       (xa-air-l-return (list 'mv vnames) in-tail want-mv kstk st)))
+     (let ((in-tail (nth 0 data)) (want-mv (nth 1 data)))
+       (xa-air-l-ret2 'mv vnames in-tail want-mv kstk st)))
     ((eq tag 'prim-h)
      (let* ((op (nth 0 data))
             (r (xa-air-l-emit1 "v" "val" op (xa-air-l-map-vars vnames nil) st))
             (st1 (if (equal op "h.vec.new") (xa-vlin-sv-put-vs (car r) 104 (xa-list-len vnames) (cdr r)) (cdr r))))
-       (xa-air-l-return (list 'ok (car r)) (nth 1 data) (nth 2 data) kstk st1)))
+       (xa-air-l-ret2 'ok (car r) (nth 1 data) (nth 2 data) kstk st1)))
     ((eq tag 'prim-pair2)
      (let* ((r1 (xa-air-l-e1 "v" "val" (nth 0 data) (list 'var (car vnames)) st))
             (r2 (xa-air-l-e1 "v" "val" (nth 1 data) (list 'var (car r1)) (cdr r1))))
-       (xa-air-l-return (list 'ok (car r2)) (nth 2 data) (nth 3 data) kstk (cdr r2))))
+       (xa-air-l-ret2 'ok (car r2) (nth 2 data) (nth 3 data) kstk (cdr r2))))
     ((eq tag 'prim-null)
      (let* ((rc (xa-air-l-e1 "c" "b1" "h.null?" (list 'var (car vnames)) st))
             (rb (xa-air-l-b1-to-val (car rc) (cdr rc))))
-       (xa-air-l-return (list 'ok (car rb)) (nth 0 data) (nth 1 data) kstk (cdr rb))))
+       (xa-air-l-ret2 'ok (car rb) (nth 0 data) (nth 1 data) kstk (cdr rb))))
     ((eq tag 'prim-is)
      (let* ((rc (xa-air-l-e2 "c" "b1" "h.is" (list 'imm-kind (nth 0 data)) (list 'var (car vnames)) st))
             (rb (xa-air-l-b1-to-val (car rc) (cdr rc))))
-       (xa-air-l-return (list 'ok (car rb)) (nth 1 data) (nth 2 data) kstk (cdr rb))))
+       (xa-air-l-ret2 'ok (car rb) (nth 1 data) (nth 2 data) kstk (cdr rb))))
     ((eq tag 'val-cmp)
      (let* ((rc (xa-air-l-emit1 "c" "b1" (nth 0 data) (xa-air-l-map-vars vnames nil) st))
             (rb (xa-air-l-b1-to-val (car rc) (cdr rc))))
-       (xa-air-l-return (list 'ok (car rb)) (nth 1 data) (nth 2 data) kstk (cdr rb))))))
+       (xa-air-l-ret2 'ok (car rb) (nth 1 data) (nth 2 data) kstk (cdr rb))))))
 
 ;; Arithmetic primitive completion for finished call arguments, folding empty and singleton argument lists.
 (def- xa-air-l-finish-args-arith (tag data vnames kstk st)
@@ -632,43 +599,43 @@
      (cond
        ((null vnames)
         (let ((r (xa-air-l-emit-int 0 st)))
-          (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r))))
+          (xa-air-l-ret2 'ok (car r) (nth 0 data) (nth 1 data) kstk (cdr r))))
        ((null (cdr vnames))
         (let* ((rz (xa-air-l-emit-int 0 st))
                (r (xa-air-l-e2 "v" "val" "h.add" (list 'var (car vnames)) (list 'var (car rz)) (cdr rz))))
-          (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r))))
+          (xa-air-l-ret2 'ok (car r) (nth 0 data) (nth 1 data) kstk (cdr r))))
        (t
         (let ((r (xa-air-l-fold-arith "h.add" vnames st)))
-          (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r))))))
+          (xa-air-l-ret2 'ok (car r) (nth 0 data) (nth 1 data) kstk (cdr r))))))
     ((eq tag 'prim-sub)
      (if (null (cdr vnames))
        (let* ((rz (xa-air-l-emit-int 0 st))
               (r (xa-air-l-e2 "v" "val" "h.sub" (list 'var (car rz)) (list 'var (car vnames)) (cdr rz))))
-         (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r)))
+         (xa-air-l-ret2 'ok (car r) (nth 0 data) (nth 1 data) kstk (cdr r)))
        (let ((r (xa-air-l-fold-arith "h.sub" vnames st)))
-         (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r)))))
+         (xa-air-l-ret2 'ok (car r) (nth 0 data) (nth 1 data) kstk (cdr r)))))
     ((eq tag 'prim-mul)
      (cond
        ((null vnames)
         (let ((r (xa-air-l-emit-int 1 st)))
-          (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r))))
+          (xa-air-l-ret2 'ok (car r) (nth 0 data) (nth 1 data) kstk (cdr r))))
        ((null (cdr vnames))
         (let* ((ro (xa-air-l-emit-int 1 st))
                (r (xa-air-l-e2 "v" "val" "h.mul" (list 'var (car vnames)) (list 'var (car ro)) (cdr ro))))
-          (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r))))
+          (xa-air-l-ret2 'ok (car r) (nth 0 data) (nth 1 data) kstk (cdr r))))
        (t
         (let ((r (xa-air-l-fold-arith "h.mul" vnames st)))
-          (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r))))))
+          (xa-air-l-ret2 'ok (car r) (nth 0 data) (nth 1 data) kstk (cdr r))))))
     ((eq tag 'prim-div)
      (let ((r (xa-air-l-fold-binop-loop "h.div" (car vnames) (cdr vnames) st)))
-       (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r))))
+       (xa-air-l-ret2 'ok (car r) (nth 0 data) (nth 1 data) kstk (cdr r))))
     ((eq tag 'prim-fxsub)
      (if (null (cdr vnames))
        (let* ((rz (xa-air-l-emit-int 0 st))
               (r (xa-air-l-e2 "v" "val" "h.fx.sub" (list 'var (car rz)) (list 'var (car vnames)) (cdr rz))))
-         (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r)))
+         (xa-air-l-ret2 'ok (car r) (nth 0 data) (nth 1 data) kstk (cdr r)))
        (let ((r (xa-air-l-emit1 "v" "val" "h.fx.sub" (xa-air-l-map-vars vnames nil) st)))
-         (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r)))))))
+         (xa-air-l-ret2 'ok (car r) (nth 0 data) (nth 1 data) kstk (cdr r)))))))
 
 ;; Collection primitive completion for finished call arguments, building lists, strings, and maps.
 (def- xa-air-l-finish-args-coll (tag data vnames kstk st)
@@ -676,38 +643,38 @@
     ((eq tag 'prim-list)
      (if (null vnames)
        (let ((rn (xa-air-l-emit-nil st)))
-         (xa-air-l-return (list 'ok (car rn)) (nth 0 data) (nth 1 data) kstk (cdr rn)))
+         (xa-air-l-ret2 'ok (car rn) (nth 0 data) (nth 1 data) kstk (cdr rn)))
        (let* ((rn (xa-air-l-emit-nil st))
               (rl (xa-air-l-build-list-loop (reverse vnames) (car rn) (cdr rn))))
-         (xa-air-l-return (list 'ok (car rl)) (nth 0 data) (nth 1 data) kstk (cdr rl)))))
+         (xa-air-l-ret2 'ok (car rl) (nth 0 data) (nth 1 data) kstk (cdr rl)))))
     ((eq tag 'prim-cat)
      (cond
        ((null vnames)
         (let ((r (xa-air-l-emit-str-const "" st)))
-          (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r))))
+          (xa-air-l-ret2 'ok (car r) (nth 0 data) (nth 1 data) kstk (cdr r))))
        ((null (cdr vnames))
         (let* ((re (xa-air-l-emit-str-const "" st))
                (rc (xa-air-l-e2 "s" "val" "h.str.cat" (list 'var (car vnames)) (list 'var (car re)) (cdr re))))
-          (xa-air-l-return (list 'ok (car rc)) (nth 0 data) (nth 1 data) kstk (cdr rc))))
+          (xa-air-l-ret2 'ok (car rc) (nth 0 data) (nth 1 data) kstk (cdr rc))))
        (t
         (let ((r (xa-air-l-emit1 "v" "val" "h.str.cat" (xa-air-l-map-vars vnames nil) st)))
-          (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r))))))
+          (xa-air-l-ret2 'ok (car r) (nth 0 data) (nth 1 data) kstk (cdr r))))))
     ((eq tag 'prim-map)
      (let* ((rm (xa-air-l-e1 "m" "val" "call.rt" (list 'imm-sym "rt_b_make_map") st))
             (rp (xa-air-l-build-map-loop vnames (car rm) (cdr rm))))
-       (xa-air-l-return (list 'ok (car rp)) (nth 0 data) (nth 1 data) kstk (cdr rp))))))
+       (xa-air-l-ret2 'ok (car rp) (nth 0 data) (nth 1 data) kstk (cdr rp))))))
 
 ;; Foreign and external call completion for finished call arguments, including error traps.
 (def- xa-air-l-finish-args-ffi-ext (tag data vnames kstk st)
   (cond
     ((eq tag 'prim-ffi-null-ptr)
      (let ((r (xa-air-l-emit-int 0 st)))
-       (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r))))
+       (xa-air-l-ret2 'ok (car r) (nth 0 data) (nth 1 data) kstk (cdr r))))
     ((eq tag 'prim-ffi-ptr-null-p)
      (let* ((rz (xa-air-l-emit-int 0 st))
             (rc (xa-air-l-e2 "c" "b1" "h.eq" (list 'var (car vnames)) (list 'var (car rz)) (cdr rz)))
             (rb (xa-air-l-b1-to-val (car rc) (cdr rc))))
-       (xa-air-l-return (list 'ok (car rb)) (nth 0 data) (nth 1 data) kstk (cdr rb))))
+       (xa-air-l-ret2 'ok (car rb) (nth 0 data) (nth 1 data) kstk (cdr rb))))
     ((eq tag 'call-ext)
      (let* ((csym (nth 0 data))
             (params (nth 1 data))
@@ -725,7 +692,7 @@
             (raw-ret (car cr))
             (st2 (xa-air-l-ext-emit-cleanups cstr-cnt (cdr cr)))
             (ur (xa-air-l-ext-unmarshal-ret rty raw-ret st2)))
-       (xa-air-l-return (list 'ok (car ur)) in-tail want-mv kstk (cdr ur))))
+       (xa-air-l-ret2 'ok (car ur) in-tail want-mv kstk (cdr ur))))
     ((eq tag 'prim-error)
      (if (null vnames)
        (let* ((rm (xa-air-l-emit-str-const "error" st))
@@ -745,30 +712,30 @@
   (cond
     ((eq tag 'raw-f64-struct)
      (let ((r (xa-air-l-emit-raw-f64-struct (nth 0 data) vnames st)))
-       (xa-air-l-return (list 'ok (car r)) (nth 1 data) (nth 2 data) kstk (cdr r))))
+       (xa-air-l-ret2 'ok (car r) (nth 1 data) (nth 2 data) kstk (cdr r))))
     ((eq tag 'raw-i64-struct)
      (let ((r (xa-air-l-emit-raw-i64-struct (nth 0 data) vnames st)))
-       (xa-air-l-return (list 'ok (car r)) (nth 1 data) (nth 2 data) kstk (cdr r))))
+       (xa-air-l-ret2 'ok (car r) (nth 1 data) (nth 2 data) kstk (cdr r))))
     ((eq tag 'raw-f64-ref)
      (let ((ci (nth 0 data)))
        (if (numberp ci)
          (let ((r (if (nth 3 data)
                     (xa-air-l-emit-raw-known-f64-ref (nth 0 vnames) ci st)
                     (xa-air-l-emit-raw-checked-ref 120 (nth 0 vnames) ci st))))
-           (xa-air-l-return (list 'ok (car r)) (nth 1 data) (nth 2 data) kstk (cdr r)))
+           (xa-air-l-ret2 'ok (car r) (nth 1 data) (nth 2 data) kstk (cdr r)))
          (let ((r (xa-air-l-emit1 "rr" "val" "call.rt"
                     (cons (list 'imm-sym "rt_b_vec_ref") (xa-air-l-map-vars vnames nil)) st)))
-           (xa-air-l-return (list 'ok (car r)) (nth 1 data) (nth 2 data) kstk (cdr r))))))
+           (xa-air-l-ret2 'ok (car r) (nth 1 data) (nth 2 data) kstk (cdr r))))))
     ((eq tag 'raw-i64-ref)
      (let ((ci (nth 0 data)))
        (if (numberp ci)
          (let ((r (if (nth 3 data)
                     (xa-air-l-emit-raw-known-i64-ref (nth 0 vnames) ci st)
                     (xa-air-l-emit-raw-checked-ref 152 (nth 0 vnames) ci st))))
-           (xa-air-l-return (list 'ok (car r)) (nth 1 data) (nth 2 data) kstk (cdr r)))
+           (xa-air-l-ret2 'ok (car r) (nth 1 data) (nth 2 data) kstk (cdr r)))
          (let ((r (xa-air-l-emit1 "rr" "val" "call.rt"
                     (cons (list 'imm-sym "rt_b_vec_ref") (xa-air-l-map-vars vnames nil)) st)))
-           (xa-air-l-return (list 'ok (car r)) (nth 1 data) (nth 2 data) kstk (cdr r))))))))
+           (xa-air-l-ret2 'ok (car r) (nth 1 data) (nth 2 data) kstk (cdr r))))))))
 
 ;; True when `rt-name` is a provably non-allocating `ext-bytes` or `mut-bytes` runtime leaf eligible for `(attr nogc t)`.
 (def- xa-air-l-ext-bytes-nogc-rt-p (rt-name)
@@ -812,8 +779,7 @@
                     (xa-air-mk-term "tailcall.clo" (xa-air-l-map-vars vnames nil) nil a1)
                     st1)))
         (xa-air-l-cont1 'term kstk st2)))
-     ((and mv-rt-p in-tail tg-ok (fx= (xa-air-l-st-adepth st1) 0)
-           (null (xa-air-l-st-cstack st1)))
+     ((and mv-rt-p in-tail tg-ok (fx= (xa-air-l-st-adepth st1) 0) (null (xa-air-l-st-cstack st1)))
       (let* ((a1 (if (stringp tg) (cons (list "ret-guard" tg) attrs) attrs))
              (st2 (xa-air-l-close-blk (xa-air-mk-term "tailcall.rt" call-args nil a1) st1)))
         (xa-air-l-cont1 'term kstk st2)))
@@ -828,14 +794,14 @@
                          (equal rt-name "rt_ffi_write_ptr"))
                      (xa-sb-has-p " ?wasm" (xa-air-l-st-fnsigs st1)))))
       (let ((r (xa-air-l-emit-ffi-scalar rt-name vnames st1)))
-        (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
+        (xa-air-l-ret2 'ok (car r) in-tail want-mv kstk (cdr r))))
      (t
       (let ((svr (xa-vlin-sv-try-call-rt rt-name vnames st1)))
         (if (not (null svr))
-          (xa-air-l-return (list 'ok (car svr)) in-tail want-mv kstk (cdr svr))
+          (xa-air-l-ret2 'ok (car svr) in-tail want-mv kstk (cdr svr))
           (let* ((r (xa-air-l-emit1-attrs "r" "val" "call.rt" call-args attrs st1))
                  (st2 (xa-vlin-sv-note-rt-res rt-name vnames (car r) (cdr r))))
-            (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk st2))))))))
+            (xa-air-l-ret2 'ok (car r) in-tail want-mv kstk st2))))))))
 
 ;; Direct function call completion for finished call arguments, covering self tail calls, guarded tail calls, and multi-value returns.
 (def- xa-air-l-finish-args-call-fn (data vnames kstk st)
@@ -878,18 +844,17 @@
      ;; -O2 struct field accessor: inline field load with a cold call to the accessor on any check failure.
      ((and (pairp (xa-air-l-nth-or-nil data 8)) (fx= retcnt 1) (null rcc) (fx= (xa-list-len vnames) 1))
       (let ((r (xa-air-l-emit-sacc-inline fname (xa-air-l-nth-or-nil data 8) (car vnames) st0)))
-        (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
+        (xa-air-l-ret2 'ok (car r) in-tail want-mv kstk (cdr r))))
      ;; Call to the unshadowed stdlib `get-or`/`map-get-or` (`xa-air-l-std-getor-p`): a plain call marked `std-getor`
      ;; (even in tail position: the callee is a non-recursive leaf) that H->L lowers to an inline HAMT lookup.
      ((and (fx= retcnt 1) (null rcc) (fx= (xa-list-len vnames) 3)
            (xa-air-l-std-getor-call-p fname (xa-air-l-st-fnsigs st0)))
       (let ((r (xa-air-l-emit1-attrs "r" "val" "call" (cons (list 'imm-sym fname) vargs) (list (list "std-getor" t)) st0)))
-        (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
+        (xa-air-l-ret2 'ok (car r) in-tail want-mv kstk (cdr r))))
      ((and eff-tail (not has-rg) rty-ok
            (or (fx= retcnt (xa-air-l-st-retcnt st0))
                (and (fx>= retcnt 0)
-                    (or (fx< (xa-air-l-st-retcnt st0) 0)
-                        (fx<= retcnt (xa-air-l-st-retcnt st0))))))
+                    (or (fx< (xa-air-l-st-retcnt st0) 0) (fx<= retcnt (xa-air-l-st-retcnt st0))))))
       (let ((st1 (xa-air-l-close-blk (xa-air-mk-term "tailcall" (cons (list 'imm-sym fname) vargs) nil nil) st0)))
         (xa-air-l-cont1 'term kstk st1)))
      ((and eff-tail (stringp tg) rty-ok)
@@ -902,19 +867,18 @@
       (let ((st1 (if (null battrs)
                    (xa-air-l-emit-0 "call" (cons (list 'imm-sym fname) vargs) st0)
                    (xa-air-l-emit-inst (xa-air-mk-inst nil "call" (cons (list 'imm-sym fname) vargs) nil nil battrs) st0))))
-        (xa-air-l-return (list 'mv nil) in-tail want-mv kstk st1)))
+        (xa-air-l-ret2 'mv nil in-tail want-mv kstk st1)))
      ((and (fx= retcnt 1) (equal callee-rty "f64"))
       ;; Raw `f64` result: box it for the caller (H->L lowering elides the box for f64 consumers).
       (let* ((r (xa-air-l-emit1-attrs "rf" "f64" "call" (cons (list 'imm-sym fname) vargs) battrs st0))
              (b (xa-air-l-emit1-facts "r" "val" "h.f64.box" (list (list 'var (car r))) (list (list "kind" "f64")) (cdr r))))
-        (xa-air-l-return (list 'ok (car b)) in-tail want-mv kstk (cdr b))))
+        (xa-air-l-ret2 'ok (car b) in-tail want-mv kstk (cdr b))))
      ((fx= retcnt 1)
       ;; A callee with a single-value return guard checks every value it returns (tail calls are only emitted when
       ;; the target's guards cover the caller's), so its single result carries the verifier-valid return fact.
       (let* ((rg0 (if (and (pairp callee-rg) (null (cdr callee-rg))) (car callee-rg) nil))
              (r (xa-air-l-emit-call1-attrs fname vargs rg0 battrs st0)))
-        (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk
-          (xa-vlin-sv-note-retguard (car r) rg0 (xa-air-l-sacc-note (car r) rg0 (cdr r))))))
+        (xa-air-l-ret2 'ok (car r) in-tail want-mv kstk (xa-vlin-sv-note-retguard (car r) rg0 (xa-air-l-sacc-note (car r) rg0 (cdr r))))))
      (t
       ;; `mv-exact`: the callee returns exactly `retcnt` values on every path (xa-air-l-exact-mv-loop).
       (let ((r (xa-air-l-emit-mv "r" (xa-air-l-retcnt-capacity retcnt)
@@ -941,23 +905,20 @@
        ((xa-air-l-gk-rec-p rg0) (list "kind" "map"))
        ((eq (car rg0) 'raw-f64-struct) (list "kind" "raw-f64-struct"))
        ((eq (car rg0) 'raw-i64-struct) (list "kind" "raw-i64-struct"))
-       ((or (xa-air-l-gk-symlit-p rg0)
-            (and (xa-air-l-gk-or-p rg0) (xa-air-l-cw-all-symlit-p (cdr rg0))))
+       ((or (xa-air-l-gk-symlit-p rg0) (and (xa-air-l-gk-or-p rg0) (xa-air-l-cw-all-symlit-p (cdr rg0))))
         (list "kind" "symbol"))
        (t nil)))
     (t nil)))
 
 ;; Emit a direct single-value `call` whose result carries the fact its callee's return guard `rg0` proves, plus `attrs`.
 (def- xa-air-l-emit-call1-attrs (fname vargs rg0 attrs st)
-  (let* ((rfact (xa-air-l-retguard-fact rg0))
-         (cargs (cons (list 'imm-sym fname) vargs)))
+  (let* ((rfact (xa-air-l-retguard-fact rg0)) (cargs (cons (list 'imm-sym fname) vargs)))
     (cond
       ((null attrs)
        (if (null rfact)
          (xa-air-l-emit1 "r" "val" "call" cargs st)
          (xa-air-l-emit1-facts "r" "val" "call" cargs (list rfact) st)))
-      ((null rfact)
-       (xa-air-l-emit1-attrs "r" "val" "call" cargs attrs st))
+      ((null rfact) (xa-air-l-emit1-attrs "r" "val" "call" cargs attrs st))
       (t
        (let* ((vr (xa-air-l-fresh-val-loop "r" (xa-air-l-st-vid st) (xa-air-l-st-used st)))
               (vn (car vr))
@@ -965,12 +926,10 @@
          (cons vn (xa-air-l-st-set-vid-inst st (cdr vr) ins)))))))
 
 ;; Emit a direct single-value `call` whose result carries the fact its callee's return guard `rg0` proves.
-(def xa-air-l-emit-call1 (fname vargs rg0 st)
-  (xa-air-l-emit-call1-attrs fname vargs rg0 nil st))
+(def xa-air-l-emit-call1 (fname vargs rg0 st) (xa-air-l-emit-call1-attrs fname vargs rg0 nil st))
 
 ;; Key of the known-struct map entry proving that SSA value `v` is an exact boxed struct `(nf . tag)`.
-(def xa-air-l-sacc-key (v)
-  (cat v " st"))
+(def xa-air-l-sacc-key (v) (cat v " st"))
 
 ;; Record that SSA value `v` passed the boxed struct guard `rg0` (a `(struct nf tag)` descriptor), so later -O2
 ;; accessor inlining on `v` skips its shape test; any other descriptor leaves the state unchanged.
@@ -991,9 +950,7 @@
 ;; proves (pinned `h.refine`), so the accessor's join keeps it. Returns `(value . st)`.
 (def- xa-air-l-sacc-refine-field (v rg0 st)
   (let ((f (xa-air-l-retguard-fact rg0)))
-    (if (null f)
-      (cons v st)
-      (xa-air-l-e2 "sarf" "val" "h.refine" (xa-air-vop v) (list 'imm-fact f) st))))
+    (if (null f) (cons v st) (xa-air-l-e2 "sarf" "val" "h.refine" (xa-air-vop v) (list 'imm-fact f) st))))
 
 ;; Load field slot `k` of `obj` (a value of `vec` kind) into a fresh block: the current block jumps to it and its
 ;; leading pinned `h.refine` gives the constant-offset load an in-bounds `vec` base. Returns `(field . st)`.
@@ -1070,7 +1027,7 @@
         (xa-air-l-return (list 'mv (car r) nil "call") in-tail want-mv kstk (cdr r))))
      (t
       (let ((r (xa-air-l-emit1-attrs "r" "val" "call.clo" vargs cattrs st0)))
-        (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r)))))))
+        (xa-air-l-ret2 'ok (car r) in-tail want-mv kstk (cdr r)))))))
 
 ;; Emit the AIR-H instruction or terminator for a planned primitive, raw-struct op, direct call, runtime
 ;; call, or closure call after all arguments are evaluated.
@@ -1106,13 +1063,10 @@
            (is-alias (xa-bi-alias-p raw))
            (nm (if is-alias (xa-bi-name raw) raw)))
       (cond
-        (is-alias
-         (and (xa-air-l-builtin-sym-p nm)
-              (null (xa-fncap-ho-kind nm))))
+        (is-alias (and (xa-air-l-builtin-sym-p nm) (null (xa-fncap-ho-kind nm))))
         ((xa-sb-has-p nm env) nil)
         ((xa-sb-has-p nm fn-sigs) t)
-        ((xa-air-l-builtin-sym-p nm)
-         (null (xa-fncap-ho-kind nm)))
+        ((xa-air-l-builtin-sym-p nm) (null (xa-fncap-ho-kind nm)))
         (t nil)))))
 
 ;; Check whether a `funcall`/`apply` callee expression is a statically known non-HO symbol or unshadowed inline
@@ -1130,12 +1084,10 @@
         (cat " expects "
           (cat
             (cond
-              ((fx= lo hi)
-               (cat (number-to-string lo) (if (fx= lo 1) " argument" " arguments")))
+              ((fx= lo hi) (cat (number-to-string lo) (if (fx= lo 1) " argument" " arguments")))
               ((fx< hi 0)
                (cat "at least " (cat (number-to-string lo) (if (fx= lo 1) " argument" " arguments"))))
-              (t
-               (cat (number-to-string lo) (cat " to " (cat (number-to-string hi) " arguments")))))
+              (t (cat (number-to-string lo) (cat " to " (cat (number-to-string hi) " arguments")))))
             (cat ", got " (number-to-string argc))))))))
 
 ;; Validate arity and select the AIR-H lowering plan (tag + metadata) for a builtin or runtime primitive call.
@@ -1153,14 +1105,12 @@
      (if (not (fx= argc 2))
        (xa-air-l-arity-err fn-name 2 2 argc)
        (xa-air-ok2 'val-cmp (list (xa-air-l-cmp-op fn-name) in-tail want-mv))))
-    ((equal fn-name "+")
-     (xa-air-ok2 'prim-add (list in-tail want-mv)))
+    ((equal fn-name "+") (xa-air-ok2 'prim-add (list in-tail want-mv)))
     ((equal fn-name "-")
      (if (fx= argc 0)
        (xa-air-l-arity-err fn-name 1 -1 argc)
        (xa-air-ok2 'prim-sub (list in-tail want-mv))))
-    ((equal fn-name "*")
-     (xa-air-ok2 'prim-mul (list in-tail want-mv)))
+    ((equal fn-name "*") (xa-air-ok2 'prim-mul (list in-tail want-mv)))
     ((equal fn-name "/")
      (if (not (fx= argc 2))
        (xa-air-l-arity-err fn-name 2 2 argc)
@@ -1186,10 +1136,8 @@
      (if (not (fx= argc 3))
        (xa-air-l-arity-err fn-name 3 3 argc)
        (xa-air-ok2 'prim-h (list (xa-air-l-ternary-h-op fn-name) in-tail want-mv))))
-    ((equal fn-name "list")
-     (xa-air-ok2 'prim-list (list in-tail want-mv)))
-    ((equal fn-name "vec")
-     (xa-air-ok2 'prim-h (list "h.vec.new" in-tail want-mv)))
+    ((equal fn-name "list") (xa-air-ok2 'prim-list (list in-tail want-mv)))
+    ((equal fn-name "vec") (xa-air-ok2 'prim-h (list "h.vec.new" in-tail want-mv)))
     ((or (equal fn-name "cat") (equal fn-name "string-append"))
      (xa-air-ok2 'prim-cat (list in-tail want-mv)))
     ((equal fn-name "map")
@@ -1204,8 +1152,7 @@
      (if (not (fx= argc 1))
        (xa-air-l-arity-err fn-name 1 1 argc)
        (xa-air-ok2 'prim-ffi-ptr-null-p (list in-tail want-mv))))
-    ((or (equal fn-name "error") (equal fn-name "__xa_contract_fail"))
-     (xa-air-ok2 'prim-error nil))
+    ((or (equal fn-name "error") (equal fn-name "__xa_contract_fail")) (xa-air-ok2 'prim-error nil))
     ((not (null (xa-air-l-rt-builtin fn-name)))
      (let* ((bi (xa-air-l-rt-builtin fn-name))
             (mn (nth 0 bi))
@@ -1219,12 +1166,10 @@
                    nil
                    cap0)))
        (cond
-         ((or (fx< argc mn) (and (fx>= mx 0) (fx> argc mx)))
-          (xa-air-l-arity-err fn-name mn mx argc))
+         ((or (fx< argc mn) (and (fx>= mx 0) (fx> argc mx))) (xa-air-l-arity-err fn-name mn mx argc))
          ((and (equal rtn "rt_b_funcall") (fx> (fx- argc 1) 1030))
           (xa-air-err "Too many call arguments (max 1030)"))
-         (t
-          (xa-air-ok2 'prim-call-rt (list rtn cap in-tail want-mv))))))
+         (t (xa-air-ok2 'prim-call-rt (list rtn cap in-tail want-mv))))))
     (t
      ;; the unknown-function text for a name that is neither a user function nor a builtin; known builtins AIR cannot lower keep the AIR text
      (if (null (xa-builtin-info fn-name))
@@ -1258,13 +1203,11 @@
                  (t5 (if (pairp t4) (cdr t4) nil))
                  (t6 (if (pairp t5) (cdr t5) nil)))
             (cond
-              ((not (fx= argc arity))
-               (xa-air-l-arity-err fn-name arity arity argc))
+              ((not (fx= argc arity)) (xa-air-l-arity-err fn-name arity arity argc))
               ((and (pairp t6) (eq (car t6) 'extern-c))
                (let* ((t7 (cdr t6)) (t8 (cdr t7)))
                  (xa-air-ok2 'call-ext (list (car t7) (car t8) (car (cdr t8)) in-tail want-mv))))
-              ((fx> argc 1030)
-               (xa-air-err "Too many call arguments (max 1030)"))
+              ((fx> argc 1030) (xa-air-err "Too many call arguments (max 1030)"))
               (t
                ;; A dual-entry function (xa-air-l-dual-target) is called through its raw worker.
                (let* ((wn (if (and (pairp t6) (eq (car t6) 'dual) (pairp (cdr t6))) (car (cdr t6)) nil))
@@ -1279,8 +1222,7 @@
           (if (fx> argc 1030)
             (xa-air-err "Too many call arguments (max 1030)")
             (xa-air-ok2 'call-clo-sym (list in-tail want-mv))))
-         (t
-          (xa-air-l-plan-builtin-opts fn-name argc args env fn-sigs in-tail want-mv pure-clo-ok)))))))
+         (t (xa-air-l-plan-builtin-opts fn-name argc args env fn-sigs in-tail want-mv pure-clo-ok)))))))
 
 ;; Lower one `->>` pipeline step by planning the step callee with the threaded value appended as its
 ;; final argument.
@@ -1294,9 +1236,7 @@
              (pr (xa-air-l-plan-call-opts fn-name argc explicit-args env (xa-air-l-st-fnsigs st) in-tail want-mv (xa-air-l-pure-clo-ok-p st))))
         (if (xa-air-err-p pr)
           (xa-air-l-cont (list 'err (cdr pr)) kstk st)
-          (let* ((plan (cdr pr))
-                 (tag (nth 0 plan))
-                 (data (nth 1 plan)))
+          (let* ((plan (cdr pr)) (tag (nth 0 plan)) (data (nth 1 plan)))
             (if (eq tag 'call-clo-sym)
               (xa-air-l-eval-args-last (cons hd explicit-args) (list last-v) env 'call-clo data kstk st)
               (xa-air-l-eval-args-last explicit-args (list last-v) env tag data kstk st))))))))
@@ -1306,8 +1246,7 @@
   (cond
     ((null xs) acc)
     ((not (pairp xs)) orig)
-    (t (let ((e (car xs)))
-         (xa-air-l-push-setq-proper (cdr xs) orig (if (pairp e) (cons e acc) acc))))))
+    (t (let ((e (car xs))) (xa-air-l-push-setq-proper (cdr xs) orig (if (pairp e) (cons e acc) acc))))))
 
 ;; Queue all `cond` clause test and body forms onto the `__xa_setq` scanner worklist.
 (def- xa-air-l-push-cond-scan (cls acc)
@@ -1329,16 +1268,12 @@
     acc
     (let ((e (car stk)) (rem (cdr stk)))
       (cond
-        ((not (pairp e))
-         (xa-air-l-scan-setq-loop rem acc))
-        ((not (symbolp (car e)))
-         (xa-air-l-scan-setq-loop (xa-air-l-push-setq-proper e rem rem) acc))
+        ((not (pairp e)) (xa-air-l-scan-setq-loop rem acc))
+        ((not (symbolp (car e))) (xa-air-l-scan-setq-loop (xa-air-l-push-setq-proper e rem rem) acc))
         (t
-         (let ((hn (car e))
-               (args (cdr e)))
+         (let ((hn (car e)) (args (cdr e)))
            (cond
-             ((or (eq hn 'quote) (eq hn 'lambda) (eq hn '__xa_vec_lit))
-              (xa-air-l-scan-setq-loop rem acc))
+             ((or (eq hn 'quote) (eq hn 'lambda) (eq hn '__xa_vec_lit)) (xa-air-l-scan-setq-loop rem acc))
              ((eq hn '__xa_setq)
               (if (not (xa-air-proper-list-p args))
                 (xa-air-l-scan-setq-loop rem acc)
@@ -1355,18 +1290,14 @@
               (if (not (xa-air-proper-list-p args))
                 (xa-air-l-scan-setq-loop rem acc)
                 (xa-air-l-scan-setq-loop (xa-air-l-push-cond-scan args rem) acc)))
-             (t
-              (xa-air-l-scan-setq-loop (xa-air-l-push-setq-proper args rem rem) acc)))))))))
+             (t (xa-air-l-scan-setq-loop (xa-air-l-push-setq-proper args rem rem) acc)))))))))
 
 ;; Pre-scan a function or lambda body (which may be entirely immutable) for `__xa_setq` targets.
-(def xa-air-l-scan-setq-names (body)
-  (xa-air-l-scan-setq-loop body nil))
+(def xa-air-l-scan-setq-names (body) (xa-air-l-scan-setq-loop body nil))
 
 ;; Push every expression in a list onto a scope-aware AST worklist paired with the current bound-names set.
 (def- xa-air-l-push-bound-all (xs bnd acc)
-  (if (null xs)
-    acc
-    (xa-air-l-push-bound-all (cdr xs) bnd (cons (list (car xs) bnd) acc))))
+  (if (null xs) acc (xa-air-l-push-bound-all (cdr xs) bnd (cons (list (car xs) bnd) acc))))
 
 ;; Queue `let`/`let*` RHS expressions with their active bound-name set and return the extended sequential
 ;; binding set.
@@ -1376,8 +1307,7 @@
     (let ((bn (xa-air-l-let-bind-name (car bs))))
       (if (null bn)
         (xa-air-l-push-let-bnd (cdr bs) seq-p bnd acc)
-        (let ((s1 (cons (list (nth 1 bn) bnd) acc))
-              (nb (if seq-p (xa-sb-put (car bn) t bnd) bnd)))
+        (let ((s1 (cons (list (nth 1 bn) bnd) acc)) (nb (if seq-p (xa-sb-put (car bn) t bnd) bnd)))
           (xa-air-l-push-let-bnd (cdr bs) seq-p nb s1))))))
 
 ;; Queue `cond` clause test and body forms paired with the current lexical bound-name set.
@@ -1415,29 +1345,22 @@
 (def xa-air-l-free-vars-loop (stk env st seen acc-rev)
   (if (null stk)
     (reverse acc-rev)
-    (let* ((it (car stk))
-           (rem (cdr stk))
-           (e (nth 0 it))
-           (bnd (nth 1 it)))
+    (let* ((it (car stk)) (rem (cdr stk)) (e (nth 0 it)) (bnd (nth 1 it)))
       (cond
         ((symbolp e)
          (let ((nm (symbol-to-string e)))
-           (if (and (not (xa-bi-alias-p nm))
-                    (null (xa-sb-has-p nm bnd))
-                    (null (xa-sb-has-p nm seen)))
+           (if (and (not (xa-bi-alias-p nm)) (null (xa-sb-has-p nm bnd)) (null (xa-sb-has-p nm seen)))
              (let ((ev (xa-sb-get-val nm env)))
                (if (not (null ev))
                  (let ((ssa (xa-air-l-lookup-var ev st)))
                    (xa-air-l-free-vars-loop rem env st (xa-sb-put nm t seen) (cons (cons nm ssa) acc-rev)))
                  (xa-air-l-free-vars-loop rem env st seen acc-rev)))
              (xa-air-l-free-vars-loop rem env st seen acc-rev))))
-        ((not (and (pairp e) (xa-air-proper-list-p e)))
-         (xa-air-l-free-vars-loop rem env st seen acc-rev))
+        ((not (and (pairp e) (xa-air-proper-list-p e))) (xa-air-l-free-vars-loop rem env st seen acc-rev))
         ((not (symbolp (car e)))
          (xa-air-l-free-vars-loop (xa-air-l-push-bound-all e bnd rem) env st seen acc-rev))
         (t
-         (let ((hn (symbol-to-string (car e)))
-               (args (cdr e)))
+         (let ((hn (symbol-to-string (car e))) (args (cdr e)))
            (cond
              ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
               (xa-air-l-free-vars-loop rem env st seen acc-rev))
@@ -1447,8 +1370,7 @@
                 (let ((pr (xa-air-l-parse-params-full (car args))))
                   (if (xa-air-err-p pr)
                     (xa-air-l-free-vars-loop rem env st seen acc-rev)
-                    (let* ((rns (nth 2 (cdr pr)))
-                           (nbnd (xa-air-l-seed-param-names-set rns bnd)))
+                    (let* ((rns (nth 2 (cdr pr))) (nbnd (xa-air-l-seed-param-names-set rns bnd)))
                       (xa-air-l-free-vars-loop (xa-air-l-push-bound-all (cdr args) nbnd rem)
                         env st seen acc-rev))))))
              ((or (equal hn "let") (equal hn "let*"))
@@ -1481,8 +1403,7 @@
                   env st seen acc-rev)))
              ((or (xa-air-l-special-form-p hn) (xa-bi-alias-p hn))
               (xa-air-l-free-vars-loop (xa-air-l-push-bound-all args bnd rem) env st seen acc-rev))
-             (t
-              (xa-air-l-free-vars-loop (xa-air-l-push-bound-all e bnd rem) env st seen acc-rev)))))))))
+             (t (xa-air-l-free-vars-loop (xa-air-l-push-bound-all e bnd rem) env st seen acc-rev)))))))))
 
 ;; Seed a function or lambda entry environment from parameters, allocating mutable slots for any
 ;; parameter mutated by `__xa_setq`.
@@ -1500,9 +1421,7 @@
 (def xa-air-l-bind-body-params-mut (raw-pnames bnames env bparams-acc st)
   (if (null raw-pnames)
     (list env (reverse bparams-acc) st)
-    (let* ((raw-nm (car raw-pnames))
-           (bnm (car bnames))
-           (br (xa-air-l-bind-lex raw-nm bnm env st)))
+    (let* ((raw-nm (car raw-pnames)) (bnm (car bnames)) (br (xa-air-l-bind-lex raw-nm bnm env st)))
       (xa-air-l-bind-body-params-mut (cdr raw-pnames) (cdr bnames)
         (car br) (cons (list bnm "val" nil) bparams-acc) (cdr br)))))
 
@@ -1560,8 +1479,7 @@
           (cond
             ((fx> (xa-list-len params) 1030)
              (cons (xa-air-err "air-lower: Too many function parameters (max 1030)") st))
-            ((null body)
-             (cons (xa-air-err "air-lower: empty lambda body") st))
+            ((null body) (cons (xa-air-err "air-lower: empty lambda body") st))
             (t
              (let* ((bnd0 (xa-air-l-seed-param-names-set raw-pnames (map)))
                     (caps (xa-air-l-free-vars-loop (xa-air-l-push-bound-all body bnd0 nil) env st (map) nil))
@@ -1789,9 +1707,7 @@
 (def xa-air-l-known-struct-map (kst env acc)
   (if (null kst)
     acc
-    (let* ((it (car kst))
-           (vh (xa-sb-get-val (nth 0 it) env))
-           (tag (nth 1 it)))
+    (let* ((it (car kst)) (vh (xa-sb-get-val (nth 0 it) env)) (tag (nth 1 it)))
       (xa-air-l-known-struct-map (cdr kst) env
         (cond
           ((eq tag 'notc) (xa-sb-put " ?notc" t acc))
@@ -1865,8 +1781,7 @@
 ;; Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error` (also its
 ;; `__xa_b_error` alias, the `match` fallthrough), or nil.
 (def- xa-air-l-uniq-bi-step (bn args argc sh env st)
-  (let* ((fp (xa-air-l-uniq-fresh-base bn argc))
-         (ui (if (null fp) (xa-air-l-uniq-upd-idx bn argc) -1)))
+  (let* ((fp (xa-air-l-uniq-fresh-base bn argc)) (ui (if (null fp) (xa-air-l-uniq-upd-idx bn argc) -1)))
     (cond
       ((not (null fp)) fp)
       ((fx>= ui 0) (list (cons (nth ui args) sh)))
@@ -2002,10 +1917,7 @@
 
 ;; Return true when every byte of `s` from index `i` through `n - 1` is 7-bit ASCII (< 128).
 (def xa-air-l-symcase-ascii-p (s i n)
-  (cond
-    ((fx>= i n) t)
-    ((fx>= (char-code-at s i) 128) nil)
-    (t (xa-air-l-symcase-ascii-p s (fx+ i 1) n))))
+  (cond ((fx>= i n) t) ((fx>= (char-code-at s i) 128) nil) (t (xa-air-l-symcase-ascii-p s (fx+ i 1) n))))
 
 ;; Sample one discriminating byte from a symbol name (`>= 0` fixed offset, `-1` last, `-2` mid, `<= -100` clamped).
 (def- xa-air-l-symcase-byte-at (s sel)
@@ -2013,9 +1925,7 @@
     ((fx>= sel 0) (char-code-at s sel))
     ((fx= sel -1) (char-code-at s (fx- (len s) 1)))
     ((fx<= sel -100)
-     (let ((k (fx- -100 sel))
-           (lst (fx- (len s) 1)))
-       (char-code-at s (if (fx< k lst) k lst))))
+     (let ((k (fx- -100 sel)) (lst (fx- (len s) 1))) (char-code-at s (if (fx< k lst) k lst))))
     (t (char-code-at s (fxshr (len s) 1)))))
 
 ;; Pack symbol length and up to two sampled bytes into a compact hash pre-key.
@@ -2055,8 +1965,7 @@
 (def- xa-air-l-symcase-pair-keys (syms sel1 sel2 seen acc)
   (if (null syms)
     (reverse acc)
-    (let* ((it (car syms))
-           (k (xa-air-l-symcase-key (car it) sel1 sel2)))
+    (let* ((it (car syms)) (k (xa-air-l-symcase-key (car it) sel1 sel2)))
       (if (xa-sb-has-p k seen)
         nil
         (xa-air-l-symcase-pair-keys (cdr syms) sel1 sel2 (xa-sb-put k t seen) (cons (cons k it) acc))))))
@@ -2065,8 +1974,7 @@
 (def- xa-air-l-symcase-pair-keys3 (syms sel1 sel2 sel3 seen acc)
   (if (null syms)
     (reverse acc)
-    (let* ((it (car syms))
-           (k (xa-air-l-symcase-key3 (car it) sel1 sel2 sel3)))
+    (let* ((it (car syms)) (k (xa-air-l-symcase-key3 (car it) sel1 sel2 sel3)))
       (if (xa-sb-has-p k seen)
         nil
         (xa-air-l-symcase-pair-keys3 (cdr syms) sel1 sel2 sel3 (xa-sb-put k t seen) (cons (cons k it) acc))))))
@@ -2077,9 +1985,7 @@
     ((null c1) nil)
     ((null rem2)
      (let ((nx (cdr c1)))
-       (if (or (null nx) (null (cdr nx)))
-         nil
-         (xa-air-l-symcase-find-sels2 syms nx (cdr nx) allc))))
+       (if (or (null nx) (null (cdr nx))) nil (xa-air-l-symcase-find-sels2 syms nx (cdr nx) allc))))
     (t
      (let ((res (xa-air-l-symcase-pair-keys syms (car c1) (car rem2) nil nil)))
        (if (not (null res))
@@ -2104,8 +2010,7 @@
        nil
        (let ((n2 (cdr (cdr c1))))
          (xa-air-l-symcase-find-sels3 syms (cdr c1) n2 (if (pairp n2) (cdr n2) nil)))))
-    ((null c3)
-     (xa-air-l-symcase-find-sels3 syms c1 (cdr c2) (cdr (cdr c2))))
+    ((null c3) (xa-air-l-symcase-find-sels3 syms c1 (cdr c2) (cdr (cdr c2))))
     (t
      (let ((r (xa-air-l-symcase-pair-keys3 syms (car c1) (car c2) (car c3) nil nil)))
        (if (not (null r))
@@ -2132,16 +2037,13 @@
                   (if (and (pairp tc) (pairp (cdr tc))) (cdr (cdr tc)) nil))))))))))
 
 ;; Round a symbol count up to the next power of two (minimum `p`) for perfect-hash table sizing.
-(def- xa-air-l-symcase-next-pow2 (n p)
-  (if (fx>= p n) p (xa-air-l-symcase-next-pow2 n (fx* p 2))))
+(def- xa-air-l-symcase-next-pow2 (n p) (if (fx>= p n) p (xa-air-l-symcase-next-pow2 n (fx* p 2))))
 
 ;; Test whether `((key * mult) >> sh) & mask` maps every symbol pre-key to a distinct table slot.
 (def- xa-air-l-symcase-try-slots (klist mask mult sh smap)
   (if (null klist)
     smap
-    (let* ((it (car klist))
-           (key (car it))
-           (slot (fxand (fxshr (fx* key mult) sh) mask)))
+    (let* ((it (car klist)) (key (car it)) (slot (fxand (fxshr (fx* key mult) sh) mask)))
       (if (xa-sb-has-p slot smap)
         nil
         (xa-air-l-symcase-try-slots (cdr klist) mask mult sh (xa-sb-put slot (cdr it) smap))))))
@@ -2150,28 +2052,21 @@
 (def- xa-air-l-symcase-try-shifts (klist mask mult shifts)
   (if (null shifts)
     nil
-    (let* ((sh (car shifts))
-           (hit (xa-air-l-symcase-try-slots klist mask mult sh nil)))
-      (if (not (null hit))
-        (cons sh hit)
-        (xa-air-l-symcase-try-shifts klist mask mult (cdr shifts))))))
+    (let* ((sh (car shifts)) (hit (xa-air-l-symcase-try-slots klist mask mult sh nil)))
+      (if (not (null hit)) (cons sh hit) (xa-air-l-symcase-try-shifts klist mask mult (cdr shifts))))))
 
 ;; Search candidate hash multipliers for a collision-free slot mapping.
 (def- xa-air-l-symcase-try-mults (klist mask mults shifts)
   (if (null mults)
     nil
-    (let* ((mult (car mults))
-           (hit (xa-air-l-symcase-try-shifts klist mask mult shifts)))
-      (if (not (null hit))
-        (cons mult hit)
-        (xa-air-l-symcase-try-mults klist mask (cdr mults) shifts)))))
+    (let* ((mult (car mults)) (hit (xa-air-l-symcase-try-shifts klist mask mult shifts)))
+      (if (not (null hit)) (cons mult hit) (xa-air-l-symcase-try-mults klist mask (cdr mults) shifts)))))
 
 ;; Search candidate power-of-two table sizes (up to 256) for a minimal collision-free perfect hash.
 (def- xa-air-l-symcase-try-ms (klist ms mults shifts)
   (if (null ms)
     nil
-    (let* ((m (car ms))
-           (hit (xa-air-l-symcase-try-mults klist (fx- m 1) mults shifts)))
+    (let* ((m (car ms)) (hit (xa-air-l-symcase-try-mults klist (fx- m 1) mults shifts)))
       (if (not (null hit))
         (list m (car hit) (car (cdr hit)) (cdr (cdr hit)))
         (xa-air-l-symcase-try-ms klist (cdr ms) mults shifts)))))
@@ -2201,9 +2096,7 @@
                       (list 1103515245 1664525 2147483629 1597334677 2050157723
                             1839767929 134775813 2000000033 1013904223 48271)
                       s1))))
-        (if (null sol)
-          nil
-          (list sel1 sel2 (car sol) (nth 1 sol) (nth 2 sol) (nth 3 sol) sel3))))))
+        (if (null sol) nil (list sel1 sel2 (car sol) (nth 1 sol) (nth 2 sol) (nth 3 sol) sel3))))))
 
 ;; Bucket canonical symbol names by first byte and length. Reject skewed tables rather than growing a linear search.
 (def- xa-air-l-symcase-prefix-slots (syms mask slots)
@@ -2215,8 +2108,7 @@
            (bucket (xa-sb-get-val k slots)))
       (if (and (pairp bucket) (pairp (cdr bucket)) (pairp (cddr bucket)))
         nil
-        (xa-air-l-symcase-prefix-slots (cdr syms) mask
-          (xa-sb-put k (cons (cdr it) bucket) slots))))))
+        (xa-air-l-symcase-prefix-slots (cdr syms) mask (xa-sb-put k (cons (cdr it) bucket) slots))))))
 
 ;; Prefer a cheap bounded prefix dispatch on medium-sized, well-distributed cases; keep the PHF for skewed names.
 (def- xa-air-l-symcase-prefix (syms cnt)
@@ -2252,24 +2144,14 @@
            (xa-air-l-case-scan-keys rem arm-idx
              (list seen-sym seen-fx seen-nil arm-idx pi nonphf fi (cons (list 't t arm-idx) all-rev)) t)))
         ((symbolp k)
-         (let* ((orig (symbol-to-string k))
-                (low (string-downcase orig)))
+         (let* ((orig (symbol-to-string k)) (low (string-downcase orig)))
            (if (xa-sb-has-p low seen-sym)
              (xa-air-l-case-scan-keys rem arm-idx pst kept-p)
-             (let ((nsym (xa-sb-put low t seen-sym))
-                   (slen (len low)))
+             (let ((nsym (xa-sb-put low t seen-sym)) (slen (len low)))
                (if (and (fx>= slen 1) (fx< slen 256) (xa-air-l-symcase-ascii-p low 0 slen))
                  (let* ((pc (nth 1 pi))
-                        (nmin
-                          (cond
-                            ((fx= pc 0) slen)
-                            ((fx< slen (nth 2 pi)) slen)
-                            (t (nth 2 pi))))
-                        (nmax
-                          (cond
-                            ((fx= pc 0) slen)
-                            ((fx> slen (nth 3 pi)) slen)
-                            (t (nth 3 pi))))
+                        (nmin (cond ((fx= pc 0) slen) ((fx< slen (nth 2 pi)) slen) (t (nth 2 pi))))
+                        (nmax (cond ((fx= pc 0) slen) ((fx> slen (nth 3 pi)) slen) (t (nth 3 pi))))
                         (npi (list (cons (list low orig arm-idx) (nth 0 pi)) (fx+ pc 1) nmin nmax)))
                    (xa-air-l-case-scan-keys rem arm-idx
                      (list nsym seen-fx seen-nil t-arm npi nonphf fi (cons (list 'phf-sym orig arm-idx) all-rev)) t))
@@ -2282,16 +2164,8 @@
            (xa-air-l-case-scan-keys rem arm-idx pst kept-p)
            (let* ((nfx (xa-sb-put k t seen-fx))
                   (fc (nth 1 fi))
-                  (nmin
-                    (cond
-                      ((fx= fc 0) k)
-                      ((< k (nth 2 fi)) k)
-                      (t (nth 2 fi))))
-                  (nmax
-                    (cond
-                      ((fx= fc 0) k)
-                      ((> k (nth 3 fi)) k)
-                      (t (nth 3 fi))))
+                  (nmin (cond ((fx= fc 0) k) ((< k (nth 2 fi)) k) (t (nth 2 fi))))
+                  (nmax (cond ((fx= fc 0) k) ((> k (nth 3 fi)) k) (t (nth 3 fi))))
                   (nfi (list (cons (cons k arm-idx) (nth 0 fi)) (fx+ fc 1) nmin nmax)))
              (xa-air-l-case-scan-keys rem arm-idx
                (list seen-sym nfx seen-nil t-arm pi nonphf nfi (cons (list 'fix k arm-idx) all-rev)) t))))
@@ -2303,17 +2177,13 @@
 (def- xa-air-l-case-scan-clauses (cls pst arms-rev next-arm)
   (if (null cls)
     (list pst (reverse arms-rev) nil)
-    (let ((cl (car cls))
-          (rem (cdr cls)))
+    (let ((cl (car cls)) (rem (cdr cls)))
       (if (not (and (pairp cl) (xa-air-proper-list-p cl)))
         nil
-        (let ((hd (car cl))
-              (body (cdr cl)))
+        (let ((hd (car cl)) (body (cdr cl)))
           (cond
-            ((xa-air-l-is-case-default-p hd)
-             (list pst (reverse arms-rev) body))
-            ((and (pairp hd) (not (xa-air-proper-list-p hd)))
-             nil)
+            ((xa-air-l-is-case-default-p hd) (list pst (reverse arms-rev) body))
+            ((and (pairp hd) (not (xa-air-proper-list-p hd))) nil)
             (t
              (let ((keys (cond ((null hd) nil) ((pairp hd) hd) (t (list hd)))))
                (if (null keys)
@@ -2327,9 +2197,7 @@
 (def- xa-air-l-case-filter-rem (items use-sym use-fx acc)
   (if (null items)
     (reverse acc)
-    (let* ((it (car items))
-           (kd (nth 0 it))
-           (rem (cdr items)))
+    (let* ((it (car items)) (kd (nth 0 it)) (rem (cdr items)))
       (cond
         ((or (eq kd 'phf-sym) (eq kd 'nonphf-sym))
          (if use-sym
@@ -2343,8 +2211,7 @@
          (if use-fx
            (xa-air-l-case-filter-rem rem use-sym use-fx acc)
            (xa-air-l-case-filter-rem rem use-sym use-fx (cons it acc))))
-        (t
-         (xa-air-l-case-filter-rem rem use-sym use-fx (cons it acc)))))))
+        (t (xa-air-l-case-filter-rem rem use-sym use-fx (cons it acc)))))))
 
 ;; Plan fast-path `case` lowering (symbol PHF and/or fixnum switch/BST plus remaining chain), or nil to use the linear chain.
 (def xa-air-l-case-plan (cls)
@@ -2387,9 +2254,7 @@
 (def- xa-air-l-case-alloc-arms (arms ab-map ab-acc st)
   (if (null arms)
     (list ab-map (reverse ab-acc) st)
-    (let* ((a (car arms))
-           (br (xa-air-l-fresh-blk "csa_" st))
-           (ab (car br)))
+    (let* ((a (car arms)) (br (xa-air-l-fresh-blk "csa_" st)) (ab (car br)))
       (xa-air-l-case-alloc-arms (cdr arms) (xa-sb-put (car a) ab ab-map) (cons (cons ab (cdr a)) ab-acc) (cdr br)))))
 
 ;; Emit AIR-L instructions loading and zero-extending one discriminating byte from symbol name `nm` (length `ln`).
@@ -2455,9 +2320,7 @@
       (if (null hit)
         (xa-air-l-symcase-build-slots (fx+ idx 1) lim smap ab-map miss-b margs
           (cons (list 'sw-arm idx (list 'blk-ref miss-b margs)) sw-acc) sb-acc st)
-        (let* ((br (xa-air-l-fresh-blk "css_" st))
-               (sb (car br))
-               (ab (xa-sb-get-val (nth 2 hit) ab-map)))
+        (let* ((br (xa-air-l-fresh-blk "css_" st)) (sb (car br)) (ab (xa-sb-get-val (nth 2 hit) ab-map)))
           (xa-air-l-symcase-build-slots (fx+ idx 1) lim smap ab-map miss-b margs
             (cons (list 'sw-arm idx (list 'blk-ref sb margs)) sw-acc)
             (cons (list sb (nth 1 hit) ab) sb-acc)
@@ -2486,8 +2349,7 @@
          (er (xa-air-l-e2 "csne" "b1" "h.eq" (xa-air-vop subj) (list 'var (car sr)) (cdr sr))))
     (if (null rem)
       (xa-air-l-close-blk (xa-air-l-br-term (car er) ab def-b (cdr er)) (cdr er))
-      (let* ((br (xa-air-l-fresh-blk "csnt_" (cdr er)))
-             (nb (car br)))
+      (let* ((br (xa-air-l-fresh-blk "csnt_" (cdr er))) (nb (car br)))
         (->> br
           cdr
           (xa-air-l-close-blk (xa-air-l-br-term (car er) ab nb (cdr br)))
@@ -2608,10 +2470,8 @@
   (cond
     ((null a) (xa-rev-prepend acc b))
     ((null b) (xa-rev-prepend acc a))
-    ((< (car (car a)) (car (car b)))
-     (xa-air-l-case-fx-merge (cdr a) b (cons (car a) acc)))
-    (t
-     (xa-air-l-case-fx-merge a (cdr b) (cons (car b) acc)))))
+    ((< (car (car a)) (car (car b))) (xa-air-l-case-fx-merge (cdr a) b (cons (car a) acc)))
+    (t (xa-air-l-case-fx-merge a (cdr b) (cons (car b) acc)))))
 
 ;; Perform one pairwise merge pass over a list of sorted fixnum-key runs.
 (def- xa-air-l-case-fx-merge-pass (runs acc)
@@ -2633,8 +2493,7 @@
 (def- xa-air-l-case-fx-mk-arms (items ab-map margs acc)
   (if (null items)
     (reverse acc)
-    (let* ((it (car items))
-           (ab (xa-sb-get-val (cdr it) ab-map)))
+    (let* ((it (car items)) (ab (xa-sb-get-val (cdr it) ab-map)))
       (xa-air-l-case-fx-mk-arms (cdr items) ab-map margs
         (cons (list 'sw-arm (car it) (list 'blk-ref ab margs)) acc)))))
 
@@ -2701,11 +2560,9 @@
 
 ;; Emit one condition check (`h.null?`, `h.eq`, or `h.equal`) for a fallback-chain `case` key item.
 (def- xa-air-l-case-emit-rem-test (it subj st)
-  (let ((kd (nth 0 it))
-        (k (nth 1 it)))
+  (let ((kd (nth 0 it)) (k (nth 1 it)))
     (cond
-      ((eq kd 'nil)
-       (xa-air-l-e1 "c" "b1" "h.null?" (xa-air-vop subj) st))
+      ((eq kd 'nil) (xa-air-l-e1 "c" "b1" "h.null?" (xa-air-vop subj) st))
       ((eq kd 't)
        (let ((r0 (xa-air-l-emit-t st)))
          (xa-air-l-e2 "c" "b1" "h.eq" (xa-air-vop subj) (list 'var (car r0)) (cdr r0))))
@@ -2727,8 +2584,7 @@
          (cr (xa-air-l-case-emit-rem-test it subj st)))
     (if (null rem)
       (xa-air-l-close-blk (xa-air-l-br-term (car cr) ab def-b (cdr cr)) (cdr cr))
-      (let* ((br (xa-air-l-fresh-blk "csr_" (cdr cr)))
-             (nb (car br)))
+      (let* ((br (xa-air-l-fresh-blk "csr_" (cdr cr))) (nb (car br)))
         (->> br
           cdr
           (xa-air-l-close-blk (xa-air-l-br-term (car cr) ab nb (cdr br)))
@@ -2741,8 +2597,7 @@
     (let ((st1 (xa-air-l-open-blk-mut def-b nil nil st)))
       (if (null def-body)
         (let ((nr (xa-air-l-emit-nil st1)))
-          (xa-air-l-return (list 'ok (car nr)) in-tail want-mv
-            (cons (list 'cond-def-end in-tail want-mv jblk jcnt) kstk) (cdr nr)))
+          (xa-air-l-ret2 'ok (car nr) in-tail want-mv (cons (list 'cond-def-end in-tail want-mv jblk jcnt) kstk) (cdr nr)))
         (xa-air-l-eval-seq def-body env in-tail want-mv
           (cons (list 'cond-def-end in-tail want-mv jblk jcnt) kstk) st1)))
     (let* ((arm (car arm-blks))
@@ -2752,9 +2607,7 @@
            (st1 (xa-air-l-open-blk-mut ab nil nil st)))
       (if (null body)
         (let ((nr (xa-air-l-emit-nil st1)))
-          (xa-air-l-return (list 'ok (car nr)) in-tail want-mv
-            (cons (list 'switch-after-arm rem def-b def-body env in-tail want-mv jblk jcnt) kstk)
-            (cdr nr)))
+          (xa-air-l-ret2 'ok (car nr) in-tail want-mv (cons (list 'switch-after-arm rem def-b def-body env in-tail want-mv jblk jcnt) kstk) (cdr nr)))
         (xa-air-l-eval-seq body env in-tail want-mv
           (cons (list 'switch-after-arm rem def-b def-body env in-tail want-mv jblk jcnt) kstk)
           st1)))))
@@ -2833,8 +2686,7 @@
 ;; Under a Tier-1 sandbox, branch to block `b-tier1` (an inline FFI op's cold `call.rt` path, whose runtime entry gate
 ;; raises "Capability violation"); returns the state positioned in a fresh fall-through block.
 (def- xa-air-l-emit-sb2-br (b-tier1 st)
-  (let* ((cr (xa-air-l-emit-sb2-test st))
-         (bo (xa-air-l-fresh-blk "sbo_" (cdr cr))))
+  (let* ((cr (xa-air-l-emit-sb2-test st)) (bo (xa-air-l-fresh-blk "sbo_" (cdr cr))))
     (->> (cdr bo)
       (xa-air-l-close-blk (xa-air-l-emit-br-plain (car cr) b-tier1 (car bo)))
       (xa-air-l-open-blk (car bo) nil nil))))
