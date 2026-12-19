@@ -108,8 +108,7 @@
     (slab f32-vec)
     (norms2 f64-vec)
     (levels i32-vec)
-    (up-off i32-vec)
-    (qforms (vec f32-vec)))
+    (up-off i32-vec))
 
   ;; Unpacked internal query view avoiding repeated int-to-i64 narrowing during batch searches.
   (struct SearchCtx
@@ -601,22 +600,10 @@
   (def- search-qform ((sc SearchCtx) (q f32-vec) (qoff i64) (qn2 f64)) -> f32-vec
     (search-qform-into! sc q qoff qn2 (f32-vec-make (searchctx-stride sc) 0.0)))
 
-  ;; Builds an augmented query form from already-prepared slab row u (cosine rows are already unit-normalized).
-  (def- slab-row-qform ((smc i64) (slab f32-vec) (u i64) (dim i64) (stride i64)) -> f32-vec
+  ;; Fills an augmented query form from already-prepared slab row u into reusable affine out (zero heap alloc).
+  (def- slab-row-qform-into! ((smc i64) (slab f32-vec) (u i64) (dim i64) (stride i64) (out !f32-vec)) -> !f32-vec
     (let ((scale (if (fx= smc 0) -2.0 -1.0)))
-      (ann-qform-into! smc slab (fx* u stride) dim stride scale 0 (f32-vec-make stride 0.0))))
-
-  ;; Populates precomputed query forms for all rows [i..n) of slab into affine vec out.
-  (def- build-qforms-into! ((smc i64) (slab f32-vec) (i i64) (n i64) (dim i64) (stride i64)
-                            (out (!vec f32-vec))) -> (vec f32-vec)
-    (if (fx>= i n)
-      out
-      (build-qforms-into! smc slab (fx+ i 1) n dim stride
-        (vec-set out i (slab-row-qform smc slab i dim stride)))))
-
-  ;; Builds precomputed query forms for all rows [0..n) of slab during HNSW construction.
-  (def- build-qforms ((smc i64) (slab f32-vec) (n i64) (dim i64) (stride i64)) -> (vec f32-vec)
-    (build-qforms-into! smc slab 0 n dim stride (vec-make n (f32-vec-make 0 0.0))))
+      (ann-qform-into! smc slab (fx* u stride) dim stride scale 0 out)))
 
   ;; 4x-unrolled #505-BCE exact f64 squared L2 loop preserving exact left-to-right summation order.
   (def- exact-l2-loop4 ((a f32-vec) (ao i64) (b f32-vec) (bo i64) (j i64) (end4 i64) (acc f64)) -> f64
@@ -914,15 +901,6 @@
     (let ((g (f64+ (f64-vec-ref s (fx- sl 1)) 1.0)))
       (f64-beam-reset (f64-vec-set s (fx- sl 1) g) 520 ef ccap)))
 
-  ;; Scores neighbor block g[off..off+cnt) against query form q and keeps the closest single neighbor in beam tb.
-  (def- hop-best ((s !f64-vec) (q &f32-vec) (slab f32-vec) (stride i64) (g i32-vec)
-                  (off i64) (cnt i64) (tb i64) (eu u8-vec)) -> !f64-vec
-    (let* (((s0 !f64-vec) (f64-beam-reset s tb 1 0)))
-      (if (fx<= cnt 0)
-        s0
-        (let* (((s1 !f64-vec) (f32-vec-dot-batch q slab stride stride g off cnt s0)))
-          (f64-beam-merge s1 0 g off cnt tb eu)))))
-
   ;; Zero-fills trailing unused neighbor slots [base+j .. base+max-deg) after pruning so padding is canonical zero.
   (def- zero-pad-adj! ((g !i32-vec) (base i64) (j i64) (max-deg i64)) -> !i32-vec
     (if (fx>= j max-deg)
@@ -945,64 +923,64 @@
              ((uo1 !i32-vec) (i32-vec-set uo i (if (fx> l 0) up-cur -1))))
         (assign-levels (fx+ i 1) n ml (car st) (fx+ up-cur l) lv1 uo1))))
 
-  ;; Computes exact key = dot(qform_u, slab_v) for two nodes during build.
-  (def- build-pair-key ((ctx BuildCtx) (u i64) (v i64)) -> f64
-    (let ((stride (buildctx-stride ctx)))
-      (f32-vec-dot-at (vec-ref (buildctx-qforms ctx) u) 0 (buildctx-slab ctx) (fx* v stride) stride)))
+  ;; Leaf argmin over cnt scores s[0..cnt) returning best index idx where s[idx] < bestk (or -1 if none improve bestk).
+  (def- argmin-hop ((s &f64-vec) (i i64) (cnt i64) (bi i64) (bk f64)) -> i64
+    (if (fx>= i cnt) bi
+      (let ((v (f64-vec-ref s i)))
+        (if (f64< v bk) (argmin-hop s (fx+ i 1) cnt i v) (argmin-hop s (fx+ i 1) cnt bi bk)))))
 
   ;; Greedy descent above new node u's level (strictly self-tail-recursive); stores final (cur, ckey, layer) in s[0..2].
-  (def- hb-greedy ((g &i32-vec) (s !f64-vec) (ctx BuildCtx) (u i64) (ulvl i64)
+  (def- hb-greedy ((g &i32-vec) (s !f64-vec) (ctx BuildCtx) (qu &f32-vec) (ulvl i64)
                    (cur i64) (ckey f64) (layer i64) (hops i64) (eu u8-vec)) -> !f64-vec
     (cond
       ((fx<= layer ulvl) (f64-vec-set (f64-vec-set (f64-vec-set s 0 (f64 cur)) 1 ckey) 2 (f64 layer)))
       ((fx< (i32-vec-ref (buildctx-levels ctx) cur) layer)
-       (hb-greedy g s ctx u ulvl cur ckey (fx- layer 1) 0 eu))
+       (hb-greedy g s ctx qu ulvl cur ckey (fx- layer 1) 0 eu))
       (t
        (let* ((b (graph-blk (buildctx-n ctx) (buildctx-b0 ctx) (buildctx-bu ctx)
                    (buildctx-up-off ctx) cur layer))
-              (cnt (imin (buildctx-m ctx) (imax 0 (i32-vec-ref g b))))
-              (tb (buildctx-tb ctx))
-              ((s0 !f64-vec) (f64-beam-reset s tb 1 0))
-              ((s1 !f64-vec) (if (fx<= cnt 0)
-                               s0
-                               (let* (((sd !f64-vec) (f32-vec-dot-batch (vec-ref (buildctx-qforms ctx) u)
-                                                       (buildctx-slab ctx) (buildctx-stride ctx)
-                                                       (buildctx-stride ctx) g (fx+ b 1) cnt s0)))
-                                 (f64-beam-merge sd 0 g (fx+ b 1) cnt tb eu))))
-              (bk (f64-vec-ref s1 (fx+ tb 4))))
-         (if (and (fx< hops (buildctx-n ctx)) (f64< bk 1.0e299) (f64< bk ckey))
-           (let ((bu (f64->int (f64-vec-ref s1 (fx+ tb 5)))))
-             (if (fx>= (i32-vec-ref (buildctx-levels ctx) bu) layer)
-               (hb-greedy g s1 ctx u ulvl bu bk layer (fx+ hops 1) eu)
-               (hb-greedy g s1 ctx u ulvl cur ckey (fx- layer 1) 0 eu)))
-           (hb-greedy g s1 ctx u ulvl cur ckey (fx- layer 1) 0 eu))))))
+              (cnt (imin (buildctx-m ctx) (imax 0 (i32-vec-ref g b)))))
+         (if (or (fx<= cnt 0) (fx>= hops (buildctx-n ctx)))
+           (hb-greedy g s ctx qu ulvl cur ckey (fx- layer 1) 0 eu)
+           (let* (((sd !f64-vec) (f32-vec-dot-batch qu (buildctx-slab ctx) (buildctx-stride ctx)
+                                   (buildctx-stride ctx) g (fx+ b 1) cnt s))
+                  (bi (argmin-hop sd 0 cnt -1 ckey)))
+             (if (fx>= bi 0)
+               (let ((bu (i32-vec-ref g (fx+ b (fx+ 1 bi))))
+                     (bk (f64-vec-ref sd bi)))
+                 (if (fx>= (i32-vec-ref (buildctx-levels ctx) bu) layer)
+                   (hb-greedy g sd ctx qu ulvl bu bk layer (fx+ hops 1) eu)
+                   (hb-greedy g sd ctx qu ulvl cur ckey (fx- layer 1) 0 eu)))
+               (hb-greedy g sd ctx qu ulvl cur ckey (fx- layer 1) 0 eu))))))))
 
   ;; Runs layer-0 search in one native f32-beam-search call, or steps upper layers via f32-beam-step, returning sorted s.
-  (def- hb-search ((g &i32-vec) (s !f64-vec) (ctx BuildCtx) (u i64) (layer i64) (eu u8-vec)) -> !f64-vec
+  (def- hb-search ((g &i32-vec) (s !f64-vec) (ctx BuildCtx) (qu &f32-vec) (layer i64) (ef i64) (eu u8-vec)) -> !f64-vec
     (let ((cand (f64->int (f64-vec-ref s 519))))
       (cond
         ((and (fx= layer 0) (fx>= cand 0))
-         (let (((s1 !f64-vec) (f32-beam-search s 520 (vec-ref (buildctx-qforms ctx) u)
-                                (buildctx-slab ctx) (buildctx-stride ctx) g 0 (buildctx-b0 ctx)
-                                eu (buildctx-sl ctx))))
-           (f64-beam-sort s1 520 (buildctx-efc ctx))))
-        ((fx< cand 0) (f64-beam-sort s 520 (buildctx-efc ctx)))
+         (let (((s1 !f64-vec) (f32-beam-search s 520 qu (buildctx-slab ctx) (buildctx-stride ctx)
+                                g 0 (buildctx-b0 ctx) eu (buildctx-sl ctx))))
+           (f64-beam-sort s1 520 ef)))
+        ((fx< cand 0) (f64-beam-sort s 520 ef))
         ((fx< (i32-vec-ref (buildctx-levels ctx) cand) layer)
-         (let (((s1 !f64-vec) (f32-beam-step s 520 (vec-ref (buildctx-qforms ctx) u)
+         (let (((s1 !f64-vec) (f32-beam-step s 520 qu
                                 (buildctx-slab ctx) (buildctx-stride ctx) g 0 0 eu (buildctx-sl ctx))))
-           (hb-search g s1 ctx u layer eu)))
+           (hb-search g s1 ctx qu layer ef eu)))
         (t
          (let* ((b (graph-blk (buildctx-n ctx) (buildctx-b0 ctx) (buildctx-bu ctx)
                      (buildctx-up-off ctx) cand layer))
                 (cnt (imin (buildctx-m ctx) (imax 0 (i32-vec-ref g b))))
-                ((s1 !f64-vec) (f32-beam-step s 520 (vec-ref (buildctx-qforms ctx) u)
+                ((s1 !f64-vec) (f32-beam-step s 520 qu
                                  (buildctx-slab ctx) (buildctx-stride ctx) g (fx+ b 1)
                                  cnt eu (buildctx-sl ctx))))
-           (hb-search g s1 ctx u layer eu))))))
+           (hb-search g s1 ctx qu layer ef eu))))))
 
   ;; Strictly self-tail-recursive HNSW builder driver (O(1) stack on Wasm32 --wasm-no-tail-call).
-  ;; phase 0: start node u + greedy descent; phase 1: layer search + RNG select; phase 2: reverse-link & prune loop.
-  (def- hb-node ((g !i32-vec) (s !f64-vec) (ctx BuildCtx) (phase i64) (u i64) (ulvl i64)
+  ;; phase 0: start node u + fresh young-gen qu + greedy descent; phase 1: layer search + RNG select; phase 2: reverse-link.
+  ;; Intentional approximations in phase 1: upper-layer construction beam ef-l is capped at min(efc, max(2*M, 32))
+  ;; (full efc kept on layer 0), and RNG diversity selection examines the top rng-k = min(ef-l, max(4*mt, 64)) candidates.
+  (def- hb-node ((g !i32-vec) (s !f64-vec) (qu f32-vec)
+                 (ctx BuildCtx) (phase i64) (u i64) (ulvl i64)
                  (ep i64) (maxl i64) (cur i64) (ckey f64) (layer i64)
                  (j i64) (nsel i64) (ob i64) (eu u8-vec) (tmp !i32-vec)) -> !i32-vec
     (cond
@@ -1011,39 +989,47 @@
          g
          (let ((nlvl (i32-vec-ref (buildctx-levels ctx) u)))
            (if (fx< ep 0)
-             (hb-node g s ctx 0 (fx+ u 1) 0 u nlvl 0 0.0 0 0 0 0 eu tmp)
-             (let* ((key (build-pair-key ctx u ep))
-                    ((s1 !f64-vec) (hb-greedy g s ctx u nlvl ep key maxl 0 eu))
+             (hb-node g s qu ctx 0 (fx+ u 1) 0 u nlvl 0 0.0 0 0 0 0 eu tmp)
+             (let* ((stride (buildctx-stride ctx))
+                    (qu1 (slab-row-qform-into! (buildctx-mc ctx) (buildctx-slab ctx) u
+                           (buildctx-dim ctx) stride (f32-vec-make stride 0.0)))
+                    (key (f32-vec-dot-at qu1 0 (buildctx-slab ctx) (fx* ep stride) stride))
+                    ((s1 !f64-vec) (hb-greedy g s ctx qu1 nlvl ep key maxl 0 eu))
                     (c1 (f64->int (f64-vec-ref s1 0)))
                     (k1 (f64-vec-ref s1 1))
                     (l1 (f64->int (f64-vec-ref s1 2))))
-               (hb-node g s1 ctx 1 u nlvl ep maxl c1 k1 l1 0 0 0 eu tmp))))))
+               (hb-node g s1 qu1 ctx 1 u nlvl ep maxl c1 k1 l1 0 0 0 eu tmp))))))
       ((fx= phase 1)
        (if (fx< layer 0)
          (let ((up (fx> ulvl maxl)))
-           (hb-node g s ctx 0 (fx+ u 1) 0 (if up u ep) (if up ulvl maxl) 0 0.0 0 0 0 0 eu tmp))
+           (hb-node g s qu ctx 0 (fx+ u 1) 0 (if up u ep) (if up ulvl maxl) 0 0.0 0 0 0 0 eu tmp))
          (let* ((efc (buildctx-efc ctx))
-                ((s1 !f64-vec) (beam-prepare s efc (fx* efc 2) (buildctx-sl ctx)))
+                ;; Bounded upper-layer construction beam (intentional approximation; layer 0 uses full efc).
+                (ef-l (if (fx= layer 0) efc (imin efc (imax (fx* (buildctx-m ctx) 2) 32))))
+                ((s1 !f64-vec) (beam-prepare s ef-l (fx* ef-l 2) (buildctx-sl ctx)))
                 ((tmp1 !i32-vec) (i32-vec-set tmp 0 cur))
-                ((s2 !f64-vec) (f32-beam-step s1 520 (vec-ref (buildctx-qforms ctx) u)
-                                 (buildctx-slab ctx) (buildctx-stride ctx) tmp1 0 1 eu (buildctx-sl ctx)))
-                ((s3 !f64-vec) (hb-search g s2 ctx u layer eu))
-                (mt (imin (buildctx-m ctx) (buildctx-efc ctx)))
+                ((s2 !f64-vec) (f32-beam-step s1 520 qu (buildctx-slab ctx) (buildctx-stride ctx)
+                                 tmp1 0 1 eu (buildctx-sl ctx)))
+                ((s3 !f64-vec) (hb-search g s2 ctx qu layer ef-l eu))
+                (mt (imin (buildctx-m ctx) ef-l))
                 (full (f64< (f64-vec-ref s3 (fx+ 524 (fx* 2 (fx- mt 1)))) 1.0e299))
                 (ob1 (graph-blk (buildctx-n ctx) (buildctx-b0 ctx) (buildctx-bu ctx)
                        (buildctx-up-off ctx) u layer))
                 (quc (query-const (buildctx-mc ctx) (f64-vec-ref (buildctx-norms2 ctx) u)))
                 (qadd (if full quc -1.0e300))
-                ((g1 !i32-vec) (f32-vec-rng-select g ob1 mt s3 520 qadd (buildctx-slab ctx)
+                ;; Bounded RNG candidate window (intentional approximation capping diversity scan to top rng-k).
+                (rng-k (imin ef-l (imax (fx* mt 4) 64)))
+                ((s4 !f64-vec) (f64-vec-set s3 520 (f64 rng-k)))
+                ((g1 !i32-vec) (f32-vec-rng-select g ob1 mt s4 520 qadd (buildctx-slab ctx)
                                  (buildctx-dim ctx) (buildctx-stride ctx) (buildctx-mc ctx)))
                 (ns (i32-vec-ref g1 ob1)))
-           (hb-node g1 s3 ctx 2 u ulvl ep maxl cur ckey layer 0 ns ob1 eu tmp1))))
+           (hb-node g1 s4 qu ctx 2 u ulvl ep maxl cur ckey layer 0 ns ob1 eu tmp1))))
       ((fx>= j nsel)
        (let ((nk (f64-vec-ref s 524)))
          (if (f64< nk 1.0e299)
            (let ((nxt (f64->int (f64-vec-ref s 525))))
-             (hb-node g s ctx 1 u ulvl ep maxl nxt nk (fx- layer 1) 0 0 0 eu tmp))
-           (hb-node g s ctx 1 u ulvl ep maxl cur ckey (fx- layer 1) 0 0 0 eu tmp))))
+             (hb-node g s qu ctx 1 u ulvl ep maxl nxt nk (fx- layer 1) 0 0 0 eu tmp))
+           (hb-node g s qu ctx 1 u ulvl ep maxl cur ckey (fx- layer 1) 0 0 0 eu tmp))))
       (t
        (let* ((e (i32-vec-ref g (fx+ ob (fx+ 1 j))))
               (eb (graph-blk (buildctx-n ctx) (buildctx-b0 ctx) (buildctx-bu ctx)
@@ -1051,23 +1037,22 @@
               (ce (i32-vec-ref g eb))
               (mm (if (fx= layer 0) (buildctx-m0 ctx) (buildctx-m ctx))))
          (if (fx< ce mm)
-           (let (((g1 !i32-vec) (i32-vec-set g (fx+ eb (fx+ 1 ce)) u)))
-             (hb-node (i32-vec-set g1 eb (fx+ ce 1)) s ctx 2 u ulvl ep maxl cur ckey layer (fx+ j 1) nsel ob eu tmp))
-           (let* ((tb (buildctx-tb ctx))
-                  (stride (buildctx-stride ctx))
-                  (qe (query-const (buildctx-mc ctx) (f64-vec-ref (buildctx-norms2 ctx) e)))
-                  (du (build-pair-key ctx e u))
+           (let (((g1 !i32-vec) (i32-vec-set (i32-vec-set g (fx+ eb (fx+ 1 ce)) u) eb (fx+ ce 1))))
+             (hb-node g1 s qu ctx 2 u ulvl ep maxl cur ckey layer (fx+ j 1) nsel ob eu tmp))
+           (let* ((tb (buildctx-tb ctx)) (stride (buildctx-stride ctx))
+                  (smc (buildctx-mc ctx)) (slab (buildctx-slab ctx)) (dim (buildctx-dim ctx))
+                  (qeb (slab-row-qform-into! smc slab e dim stride (f32-vec-make stride 0.0)))
+                  (qe (query-const smc (f64-vec-ref (buildctx-norms2 ctx) e)))
+                  (du (f32-vec-dot-at qeb 0 slab (fx* u stride) stride))
                   ((s1 !f64-vec) (f64-vec-set (f64-beam-reset s tb (fx+ mm 1) 0) 0 du))
                   ((tmp1 !i32-vec) (i32-vec-set tmp 0 u))
                   ((s2 !f64-vec) (f64-beam-merge s1 0 tmp1 0 1 tb eu))
-                  ((s3 !f64-vec) (f32-vec-dot-batch (vec-ref (buildctx-qforms ctx) e)
-                                   (buildctx-slab ctx) stride stride g (fx+ eb 1) ce s2))
+                  ((s3 !f64-vec) (f32-vec-dot-batch qeb slab stride stride g (fx+ eb 1) ce s2))
                   ((s4 !f64-vec) (f64-beam-sort (f64-beam-merge s3 0 g (fx+ eb 1) ce tb eu) tb (fx+ mm 1)))
-                  ((g1 !i32-vec) (f32-vec-rng-select g eb mm s4 tb qe (buildctx-slab ctx)
-                                   (buildctx-dim ctx) stride (buildctx-mc ctx)))
+                  ((g1 !i32-vec) (f32-vec-rng-select g eb mm s4 tb qe slab dim stride smc))
                   (kept (i32-vec-ref g1 eb))
                   ((g2 !i32-vec) (zero-pad-adj! g1 (fx+ eb 1) kept mm)))
-             (hb-node g2 s4 ctx 2 u ulvl ep maxl cur ckey layer (fx+ j 1) nsel ob eu tmp1)))))))
+             (hb-node g2 s4 qu ctx 2 u ulvl ep maxl cur ckey layer (fx+ j 1) nsel ob eu tmp1)))))))
 
   ;; Finds the first node achieving the maximum level (exact entry point after sequential insertion).
   (def- find-entry ((lv i32-vec) (i i64) (n i64) (best i64) (bl i64)) -> (pair i64 i64)
@@ -1145,10 +1130,10 @@
                                    (n2s (slabprep-norms2 sp))
                                    (gl (fx+ (fx* n b0) (fx* uslots bu)))
                                    (lay (scratch-layout efc (fx* efc 2) (fx+ m0 1)))
-                                   (qfs (build-qforms smc slab n d stride))
                                    (ctx (make-buildctx smc n d stride m m0 efc b0 bu
-                                          (car lay) (cdr lay) slab n2s lvls uoff qfs))
+                                          (car lay) (cdr lay) slab n2s lvls uoff))
                                    (g (hb-node (i32-vec-make gl 0) (make-scratch n (cdr lay))
+                                        (f32-vec-make 0 0.0)
                                         ctx 0 0 0 -1 -1 0 0.0 0 0 0 0 (u8-vec-make 0 0) (i32-vec-make 1 0)))
                                    (te (find-entry lvls 0 n -1 -1)))
                               (res/Ok (make-hnswindex (hnswconfig-metric vc) mc smc n n d stride m m0
@@ -1256,12 +1241,12 @@
                            ((g0 !i32-vec) (copy-i32-span! (hnswindex-graph idx) 0 (i32-vec-make gl1 0) 0 0 (fx* n b0)))
                            ((g1 !i32-vec) (copy-i32-span! (hnswindex-graph idx) (fx* n b0) g0 (fx* n1 b0) 0 (fx* us0 bu)))
                            (lay (scratch-layout efc (fx* efc 2) (fx+ m0 1)))
-                           (qfs (build-qforms smc slab1 n1 d stride))
                            (ctx (make-buildctx smc n1 d stride m m0 efc b0 bu
-                                  (car lay) (cdr lay) slab1 norms1 lvls1 uoff1 qfs))
+                                  (car lay) (cdr lay) slab1 norms1 lvls1 uoff1))
                            (ep0 (ann-fix (hnswindex-entry-point idx)))
                            (ml0 (ann-fix (hnswindex-max-layer idx)))
-                           (g2 (hb-node g1 (make-scratch n1 (cdr lay)) ctx 0 n 0 ep0 ml0 0 0.0 0 0 0 0
+                           (g2 (hb-node g1 (make-scratch n1 (cdr lay)) (f32-vec-make 0 0.0)
+                                 ctx 0 n 0 ep0 ml0 0 0.0 0 0 0 0
                                  (u8-vec-make 0 0) (i32-vec-make 1 0)))
                            (up (or (fx< ep0 0) (fx> ulvl ml0))))
                       (res/Ok (make-hnswindex (hnswindex-metric idx) mc smc n1
@@ -1318,7 +1303,7 @@
                             (searchctx-graph sc) 0 (searchctx-b0 sc) (searchctx-skip sc) sl)))
       (f64-beam-sort s3 520 k)))
 
-  ;; Greedy upper-layer descent from max-layer down to layer 1, handing exact i64 entry directly to layer-0 beam.
+  ;; Greedy upper-layer descent from max-layer down to layer 1, using zero-beam argmin-hop directly on dot scores.
   (def- hq-greedy-l0 ((s !f64-vec) (sc SearchCtx) (qf &f32-vec) (cur i64) (ckey f64)
                       (layer i64) (hops i64) (k i64) (ef i64) (ccap i64)
                       (tb i64) (sl i64) (eu u8-vec) (tmp i32-vec)) -> !f64-vec
@@ -1330,17 +1315,20 @@
        (let* ((g (searchctx-graph sc))
               (b (graph-blk (searchctx-n sc) (searchctx-b0 sc) (searchctx-bu sc)
                    (searchctx-up-off sc) cur layer))
-              (cnt (imin (searchctx-m sc) (imax 0 (i32-vec-ref g b))))
-              ((s1 !f64-vec) (hop-best s qf (searchctx-slab sc) (searchctx-stride sc)
-                               g (fx+ b 1) cnt tb eu))
-              (bk (f64-vec-ref s1 (fx+ tb 4))))
-         (if (and (fx< hops (searchctx-n sc)) (f64< bk 1.0e299) (f64< bk ckey))
-           (let ((bu (f64->int (f64-vec-ref s1 (fx+ tb 5)))))
-             (if (and (fx>= bu 0) (fx< bu (searchctx-n sc))
-                      (fx>= (i32-vec-ref (searchctx-levels sc) bu) layer))
-               (hq-greedy-l0 s1 sc qf bu bk layer (fx+ hops 1) k ef ccap tb sl eu tmp)
-               (hq-greedy-l0 s1 sc qf cur ckey (fx- layer 1) 0 k ef ccap tb sl eu tmp)))
-           (hq-greedy-l0 s1 sc qf cur ckey (fx- layer 1) 0 k ef ccap tb sl eu tmp))))))
+              (cnt (imin (searchctx-m sc) (imax 0 (i32-vec-ref g b)))))
+         (if (or (fx<= cnt 0) (fx>= hops (searchctx-n sc)))
+           (hq-greedy-l0 s sc qf cur ckey (fx- layer 1) 0 k ef ccap tb sl eu tmp)
+           (let* (((sd !f64-vec) (f32-vec-dot-batch qf (searchctx-slab sc) (searchctx-stride sc)
+                                   (searchctx-stride sc) g (fx+ b 1) cnt s))
+                  (bi (argmin-hop sd 0 cnt -1 ckey)))
+             (if (fx>= bi 0)
+               (let ((bu (i32-vec-ref g (fx+ b (fx+ 1 bi))))
+                     (bk (f64-vec-ref sd bi)))
+                 (if (and (fx>= bu 0) (fx< bu (searchctx-n sc))
+                          (fx>= (i32-vec-ref (searchctx-levels sc) bu) layer))
+                   (hq-greedy-l0 sd sc qf bu bk layer (fx+ hops 1) k ef ccap tb sl eu tmp)
+                   (hq-greedy-l0 sd sc qf cur ckey (fx- layer 1) 0 k ef ccap tb sl eu tmp)))
+               (hq-greedy-l0 sd sc qf cur ckey (fx- layer 1) 0 k ef ccap tb sl eu tmp))))))))
 
   ;; Extracts up to k sorted hits from beam 520, refining distances in exact f64 and sorting by (dist asc, id asc).
   (def- extract-hits ((s f64-vec) (sc SearchCtx) (q f32-vec) (qoff i64) (qn2 f64)

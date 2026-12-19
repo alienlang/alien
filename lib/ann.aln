@@ -879,7 +879,7 @@
               (exact-cert-extract s boff ctx queries qn2 i qn2-eff kw (fx+ j 1)
                 (cons (h/make-annhit id dist) hacc) allow-retry)))))))
 
-  ;; In-place 5-param 256-bit AVX2 add s[j] += norms[row0 + j] for j in [0..cnt) over an L1-hot row tile.
+  ;; In-place 5-param auto-vectorizable add s[j] += norms[row0 + j] for j in [0..cnt) over an L1-hot row tile.
   (def- add-norms-off! ((s !f64-vec) (norms &f64-vec) (row0 i64) (j i64) (cnt i64)) -> !f64-vec
     (if (fx>= j cnt) s
       (add-norms-off! (f64-vec-set s j (f64+ (f64-vec-ref s j) (f64-vec-ref norms (fx+ row0 j))))
@@ -977,10 +977,50 @@
   (def- copy-f64-into! ((src &f64-vec) (dst !f64-vec) (j i64) (cnt i64)) -> !f64-vec
     (if (fx>= j cnt) dst (copy-f64-into! src (f64-vec-set dst j (f64-vec-ref src j)) (fx+ j 1) cnt)))
 
-  ;; Evaluates acc = pnorms + sum_{t=0..nk-1} pq[t] * cols[t] in place via 256-bit AVX2+FMA rt_fbip_f64_vec_axpy_u.
-  (def- axpy-cols! ((cols (vec f64-vec)) (pq f64-vec) (t0 i64) (nk i64) (acc !f64-vec)) -> !f64-vec
-    (if (fx>= t0 nk) acc
-      (axpy-cols! cols pq (fx+ t0 1) nk (f64-vec-axpy (f64-vec-ref pq t0) (vec-ref cols t0) acc))))
+  ;; Fused 4-column init+axpy loop (auto-vectorizes to AVX-512/AVX2 on x86-64): w[i] = pn[i] + sum c_k*q_k[i].
+  (def- init-axpy4-f64! ((w !f64-vec) (pn &f64-vec) (q0 &f64-vec) (q1 &f64-vec) (q2 &f64-vec) (q3 &f64-vec)
+                         (c0 f64) (c1 f64) (c2 f64) (c3 f64) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) w
+      (let* ((v0 (f64+ (f64-vec-ref pn i) (f64* c0 (f64-vec-ref q0 i))))
+             (v1 (f64+ v0 (f64* c1 (f64-vec-ref q1 i))))
+             (v2 (f64+ v1 (f64* c2 (f64-vec-ref q2 i))))
+             (v3 (f64+ v2 (f64* c3 (f64-vec-ref q3 i)))))
+        (init-axpy4-f64! (f64-vec-set w i v3) pn q0 q1 q2 q3 c0 c1 c2 c3 (fx+ i 1) end))))
+
+  ;; Fused 4-column axpy loop (auto-vectorizes to AVX-512/AVX2 on x86-64): w[i] += c0*q0[i] + c1*q1[i] + c2*q2[i] + c3*q3[i].
+  (def- axpy4-f64! ((w !f64-vec) (q0 &f64-vec) (q1 &f64-vec) (q2 &f64-vec) (q3 &f64-vec)
+                    (c0 f64) (c1 f64) (c2 f64) (c3 f64) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) w
+      (let* ((v0 (f64+ (f64-vec-ref w i) (f64* c0 (f64-vec-ref q0 i))))
+             (v1 (f64+ v0 (f64* c1 (f64-vec-ref q1 i))))
+             (v2 (f64+ v1 (f64* c2 (f64-vec-ref q2 i))))
+             (v3 (f64+ v2 (f64* c3 (f64-vec-ref q3 i)))))
+        (axpy4-f64! (f64-vec-set w i v3) q0 q1 q2 q3 c0 c1 c2 c3 (fx+ i 1) end))))
+
+  ;; Evaluates remaining columns [t0..nk) in 4-way fused groups plus f64-vec-axpy tail.
+  (def- axpy-cols-fused! ((cols (vec f64-vec)) (pq f64-vec) (t0 i64) (nk i64) (cnt i64) (acc !f64-vec)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ t0 4) nk)
+       (axpy-cols-fused! cols pq (fx+ t0 4) nk cnt
+         (axpy4-f64! acc (vec-ref cols t0) (vec-ref cols (fx+ t0 1))
+           (vec-ref cols (fx+ t0 2)) (vec-ref cols (fx+ t0 3))
+           (f64-vec-ref pq t0) (f64-vec-ref pq (fx+ t0 1))
+           (f64-vec-ref pq (fx+ t0 2)) (f64-vec-ref pq (fx+ t0 3)) 0 cnt)))
+      ((fx< t0 nk)
+       (axpy-cols-fused! cols pq (fx+ t0 1) nk cnt
+         (f64-vec-axpy (f64-vec-ref pq t0) (vec-ref cols t0) acc)))
+      (t acc)))
+
+  ;; Evaluates acc = pnorms + sum_{t=0..nk-1} pq[t] * cols[t] in place via 4-way fused passes (4 passes vs 17).
+  (def- eval-proj-axpy! ((acc !f64-vec) (pnorms &f64-vec) (cols (vec f64-vec)) (pq f64-vec)
+                         (nk i64) (cnt i64)) -> !f64-vec
+    (if (fx>= nk 4)
+      (let (((a1 !f64-vec) (init-axpy4-f64! acc pnorms (vec-ref cols 0) (vec-ref cols 1)
+                             (vec-ref cols 2) (vec-ref cols 3)
+                             (f64-vec-ref pq 0) (f64-vec-ref pq 1)
+                             (f64-vec-ref pq 2) (f64-vec-ref pq 3) 0 cnt)))
+        (axpy-cols-fused! cols pq 4 nk cnt a1))
+      (axpy-cols-fused! cols pq 0 nk cnt (copy-f64-into! pnorms acc 0 cnt))))
 
   ;; Prepares m scaled/shifted query vectors, AVX2-projected query vectors, exact norms, effective norms, and pruning pads.
   (def- prep-qtile ((ctx ExactCtx) (queries f32-vec) (lo i64) (q i64) (m i64)
@@ -1076,8 +1116,7 @@
               (lo (projchunk-lo ch)) (cnt (projchunk-cnt ch))
               (d (exactctx-dim ctx)) (nk (exactctx-d1 ctx)) (boff (fx+ b0 (fx* q bstr)))
               (kcand (exactctx-kcand ctx)) (qv (vec-ref qvs q)) (pad (f64-vec-ref qpad q))
-              ((a1 !f64-vec) (copy-f64-into! (projchunk-pnorms ch) acc 0 cnt))
-              ((a2 !f64-vec) (axpy-cols! (projchunk-cols ch) (vec-ref qpvs q) 0 nk a1)))
+              ((a2 !f64-vec) (eval-proj-axpy! acc (projchunk-pnorms ch) (projchunk-cols ch) (vec-ref qpvs q) nk cnt)))
          (if (fx= ci 0)
            (let* ((swin (_cu/imin cnt 512))
                   (seed-k (_cu/imin swin (_cu/imax 16 (fx+ kcand 4))))

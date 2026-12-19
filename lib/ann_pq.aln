@@ -895,225 +895,334 @@
 
   ;; Conservative IEEE-754-safe partial threshold t1 * (1 + 1e-12) - rem * (1 - 1e-12) (never prunes d <= t1).
   (def- adc16-thresh ((t1 f64) (rem f64)) -> f64
-    (if (and (f64> rem 0.0) (f64< rem 1.0e299) (f64< t1 1.0e299) (f64> t1 1.0e-290))
-      (f64- (f64* t1 1.000000000001) (f64* rem 0.999999999999))
+    (if (and (f64< t1 1.0e299) (f64> t1 1.0e-290))
+      (let ((hi (f64* t1 1.000000000001)))
+        (if (and (f64> rem 0.0) (f64< rem 1.0e299))
+          (f64- hi (f64* rem 0.999999999999))
+          hi))
       t1))
 
-  ;; Two-stage subspaces 4..7 -> 8..15 evaluation in exact u8-vec-adc-rows order given preloaded subspaces 0..3.
-  ;; Rejects at 8 subspaces via t8 (returning -1.0 without loading w2/w3) when partial8 > t8.
-  (defmacro adc16-eval-rest (cs lut rp l0 l1 l2 l3 t8)
-    `(let* ((_w1 (bytes-u32-at ,cs (fx+ ,rp 4)))
-            (_q0 (f64+ ,l0 (adc16-lu ,lut 4 (fxand _w1 255))))
-            (_q1 (f64+ ,l1 (adc16-lu ,lut 5 (fxand (fxshr _w1 8) 255))))
-            (_q2 (f64+ ,l2 (adc16-lu ,lut 6 (fxand (fxshr _w1 16) 255))))
-            (_q3 (f64+ ,l3 (adc16-lu ,lut 7 (fxshr _w1 24)))))
-       (if (f64< ,t8 (f64+ (f64+ _q0 _q1) (f64+ _q2 _q3)))
-         -1.0
-         (let* ((_w2 (bytes-u32-at ,cs (fx+ ,rp 8)))
-                (_w3 (bytes-u32-at ,cs (fx+ ,rp 12)))
-                (_s0 (f64+ (f64+ _q0 (adc16-lu ,lut 8 (fxand _w2 255)))
-                           (adc16-lu ,lut 12 (fxand _w3 255))))
-                (_s1 (f64+ (f64+ _q1 (adc16-lu ,lut 9 (fxand (fxshr _w2 8) 255)))
-                           (adc16-lu ,lut 13 (fxand (fxshr _w3 8) 255))))
-                (_s2 (f64+ (f64+ _q2 (adc16-lu ,lut 10 (fxand (fxshr _w2 16) 255)))
-                           (adc16-lu ,lut 14 (fxand (fxshr _w3 16) 255))))
-                (_s3 (f64+ (f64+ _q3 (adc16-lu ,lut 11 (fxshr _w2 24)))
-                           (adc16-lu ,lut 15 (fxshr _w3 24)))))
-           (f64+ (f64+ _s0 _s1) (f64+ _s2 _s3))))))
+  ;; c0-bucketed 16-subspace code table and transposed dsub=8 centroids for zero-spill pure-leaf PQ16 ADC search.
+  (struct PqBucket
+    (c0off i32-vec)
+    (w123 i32-vec)
+    (wrest i32-vec)
+    (oid i32-vec)
+    (ct (vec f64-vec)))
 
-  ;; 6-GPR #505-BCE 8->16 early-abandon ADC scan for dsub == 1 (1D subspaces have high per-subspace variance so 8->16
-  ;; avoids redundant 4-subspace branch mispredicts while still using tight t8 = t1 - rem8 and zero TLS spills).
-  (def- adc16-scan8 ((s !f64-vec) (cs str) (lut &f64-vec) (emp (pair i32-vec u8-vec))
-                     (rp i64) (re i64) (t1 f64) (t8 f64)) -> !f64-vec
-    (if (fx>= rp re)
-      s
-      (let* ((w0 (bytes-u32-at cs rp))
-             (w1 (bytes-u32-at cs (fx+ rp 4)))
-             (q0 (f64+ (adc16-lu lut 0 (fxand w0 255)) (adc16-lu lut 4 (fxand w1 255))))
-             (q1 (f64+ (adc16-lu lut 1 (fxand (fxshr w0 8) 255)) (adc16-lu lut 5 (fxand (fxshr w1 8) 255))))
-             (q2 (f64+ (adc16-lu lut 2 (fxand (fxshr w0 16) 255)) (adc16-lu lut 6 (fxand (fxshr w1 16) 255))))
-             (q3 (f64+ (adc16-lu lut 3 (fxshr w0 24)) (adc16-lu lut 7 (fxshr w1 24)))))
-        (if (f64< t8 (f64+ (f64+ q0 q1) (f64+ q2 q3)))
-          (adc16-scan8 s cs lut emp (fx+ rp 16) re t1 t8)
-          (let* ((w2 (bytes-u32-at cs (fx+ rp 8)))
-                 (w3 (bytes-u32-at cs (fx+ rp 12)))
-                 (s0 (f64+ (f64+ q0 (adc16-lu lut 8 (fxand w2 255))) (adc16-lu lut 12 (fxand w3 255))))
-                 (s1 (f64+ (f64+ q1 (adc16-lu lut 9 (fxand (fxshr w2 8) 255))) (adc16-lu lut 13 (fxand (fxshr w3 8) 255))))
-                 (s2 (f64+ (f64+ q2 (adc16-lu lut 10 (fxand (fxshr w2 16) 255))) (adc16-lu lut 14 (fxand (fxshr w3 16) 255))))
-                 (s3 (f64+ (f64+ q3 (adc16-lu lut 11 (fxshr w2 24))) (adc16-lu lut 15 (fxshr w3 24))))
+  ;; Transposes one coordinate column (subspace s, offset t0) across 256 centroids for auto-vectorized LUT loops.
+  (def- pq-trans-col! ((cents f64-vec) (s i64) (t0 i64) (c i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= c 256) out
+      (pq-trans-col! cents s t0 (fx+ c 1)
+        (f64-vec-set out c (f64-vec-ref cents (fx+ (fx+ (fxshl s 11) (fxshl c 3)) t0))))))
+
+  ;; Builds 128 transposed length-256 centroid columns for 16-subspace dsub=8 ksub=256 codebooks.
+  (def- pq-trans-cents! ((cents f64-vec) (idx i64) (out (!vec f64-vec))) -> (vec f64-vec)
+    (if (fx>= idx 128) out
+      (pq-trans-cents! cents (fx+ idx 1)
+        (vec-set out idx (pq-trans-col! cents (fxshr idx 3) (fxand idx 7) 0 (f64-vec-make 256 0.0))))))
+
+  ;; Auto-vectorizable dsub=8 ksub=256 LUT builder over transposed centroid columns c0..c7 (AVX-512/AVX2 on x86-64).
+  (def- fill-lut-zmm! ((lut !f64-vec) (lb i64)
+                       (c0 &f64-vec) (c1 &f64-vec) (c2 &f64-vec) (c3 &f64-vec)
+                       (c4 &f64-vec) (c5 &f64-vec) (c6 &f64-vec) (c7 &f64-vec)
+                       (q0 f64) (q1 f64) (q2 f64) (q3 f64)
+                       (q4 f64) (q5 f64) (q6 f64) (q7 f64) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) lut
+      (let* ((d0 (f64- q0 (f64-vec-ref c0 i))) (d1 (f64- q1 (f64-vec-ref c1 i)))
+             (d2 (f64- q2 (f64-vec-ref c2 i))) (d3 (f64- q3 (f64-vec-ref c3 i)))
+             (d4 (f64- q4 (f64-vec-ref c4 i))) (d5 (f64- q5 (f64-vec-ref c5 i)))
+             (d6 (f64- q6 (f64-vec-ref c6 i))) (d7 (f64- q7 (f64-vec-ref c7 i)))
+             (s0 (f64+ (f64+ (f64* d0 d0) (f64* d1 d1)) (f64+ (f64* d2 d2) (f64* d3 d3))))
+             (s1 (f64+ (f64+ (f64* d4 d4) (f64* d5 d5)) (f64+ (f64* d6 d6) (f64* d7 d7)))))
+        (fill-lut-zmm! (f64-vec-set lut (fx+ lb i) (f64+ s0 s1)) lb
+          c0 c1 c2 c3 c4 c5 c6 c7 q0 q1 q2 q3 q4 q5 q6 q7 (fx+ i 1) end))))
+
+  ;; Populates all 16 x 256 LUT entries for a dsub=8 query via transposed-column fill-lut-zmm!.
+  (def- fill-lut-all-zmm! ((qs f32-vec) (qoff i64) (ct (vec f64-vec)) (s i64) (lut !f64-vec)) -> !f64-vec
+    (if (fx>= s 16) lut
+      (let* ((qo (fx+ qoff (fxshl s 3))) (b (fxshl s 3))
+             ((l1 !f64-vec) (fill-lut-zmm! lut (fxshl s 8)
+                              (vec-ref ct b) (vec-ref ct (fx+ b 1)) (vec-ref ct (fx+ b 2)) (vec-ref ct (fx+ b 3))
+                              (vec-ref ct (fx+ b 4)) (vec-ref ct (fx+ b 5)) (vec-ref ct (fx+ b 6)) (vec-ref ct (fx+ b 7))
+                              (f32-vec-ref qs qo) (f32-vec-ref qs (fx+ qo 1))
+                              (f32-vec-ref qs (fx+ qo 2)) (f32-vec-ref qs (fx+ qo 3))
+                              (f32-vec-ref qs (fx+ qo 4)) (f32-vec-ref qs (fx+ qo 5))
+                              (f32-vec-ref qs (fx+ qo 6)) (f32-vec-ref qs (fx+ qo 7)) 0 256)))
+        (fill-lut-all-zmm! qs qoff ct (fx+ s 1) l1))))
+
+  ;; Counts occurrences of subspace-0 code byte c0 across n 4-word rows cw[0..4*n).
+  (def- pq-count-c0! ((cw &i32-vec) (i i64) (n i64) (cnts !i32-vec)) -> !i32-vec
+    (if (fx>= i n) cnts
+      (let ((c0 (fxand (i32-vec-ref cw (fxshl i 2)) 255)))
+        (pq-count-c0! cw (fx+ i 1) n (i32-vec-set cnts c0 (fx+ (i32-vec-ref cnts c0) 1))))))
+
+  ;; Scatters n 16-byte rows into c0-grouped (oid, w123, wrest) arrays in one linear O(n) pass.
+  (def- pq-scatter-c0! ((cw &i32-vec) (i i64) (n i64) (cur !i32-vec)
+                        (oid !i32-vec) (w123 !i32-vec) (wrest !i32-vec)) -> (tuple i32-vec i32-vec i32-vec)
+    (if (fx>= i n) (vec oid w123 wrest)
+      (let* ((o (fxshl i 2)) (w0 (i32-vec-ref cw o)) (c0 (fxand w0 255))
+             (pos (i32-vec-ref cur c0)) (po (fxshl pos 2))
+             ((c1 !i32-vec) (i32-vec-set cur c0 (fx+ pos 1)))
+             ((o1 !i32-vec) (i32-vec-set oid pos i))
+             ((w1 !i32-vec) (i32-vec-set w123 pos (fxand (fxshr w0 8) 16777215)))
+             ((r1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set wrest po w0)
+                              (fx+ po 1) (i32-vec-ref cw (fx+ o 1)))
+                              (fx+ po 2) (i32-vec-ref cw (fx+ o 2)))
+                              (fx+ po 3) (i32-vec-ref cw (fx+ o 3)))))
+        (pq-scatter-c0! cw (fx+ i 1) n c1 o1 w1 r1))))
+
+  ;; Builds a PqBucket table once per pq-search-batch call (amortized ~0.85 ms across all batch queries).
+  (def- build-pq-bucket ((idx PqIndex) (n i64) (dsub i64)) -> PqBucket
+    (let* ((cw (bytes-to-i32-vec (bytes-from-tvec (pqindex-codes idx) 0 (fx* n 16)) 0 (fx* n 4)))
+           (c0c (pq-count-c0! cw 0 n (i32-vec-make 256 0)))
+           (c0off (prefix-list-off! c0c 0 256 0 (i32-vec-make 257 0)))
+           (sc (pq-scatter-c0! cw 0 n (copy-i32-prefix! c0off 0 256 (i32-vec-make 256 0))
+                 (i32-vec-make n 0) (i32-vec-make n 0) (i32-vec-make (fx* n 4) 0)))
+           (ct (if (fx= dsub 8)
+                 (pq-trans-cents! (pqindex-centroids idx) 0 (vec-make 128 (f64-vec-make 0 0.0)))
+                 (vec))))
+      (make-pqbucket c0off (at sc 1) (at sc 2) (at sc 0) ct)))
+
+  ;; Returns top-2 smallest-LUT c0 bucket indices packed as (b0 | (b1 << 8)) to seed a tight t1 threshold immediately.
+  (def- lut-argmin2 ((lut &f64-vec) (i i64) (b0 i64) (v0 f64) (b1 i64) (v1 f64)) -> i64
+    (if (fx>= i 256) (fxor b0 (fxshl b1 8))
+      (let ((v (f64-vec-ref lut i)))
+        (cond
+          ((f64< v v0) (lut-argmin2 lut (fx+ i 1) i v b0 v0))
+          ((f64< v v1) (lut-argmin2 lut (fx+ i 1) b0 v0 i v))
+          (t (lut-argmin2 lut (fx+ i 1) b0 v0 b1 v1))))))
+
+  ;; Pure-leaf 4x-unrolled #505-BCE 3-subspace (c1,c2,c3) filter: zero calls, zero bounds checks, zero TLS spills.
+  (def- filter-c123-4x! ((w123 &i32-vec) (lut &f64-vec) (surv !i32-vec)
+                         (i i64) (end4 i64) (ns i64) (t3 f64)) -> !i32-vec
+    (if (fx>= i end4) (i32-vec-set surv 0 ns)
+      (let* ((w0 (i32-vec-ref w123 i))
+             (p0 (f64+ (f64+ (adc16-lu lut 1 (fxand w0 255)) (adc16-lu lut 2 (fxand (fxshr w0 8) 255)))
+                       (adc16-lu lut 3 (fxand (fxshr w0 16) 255))))
+             (w1 (i32-vec-ref w123 (fx+ i 1)))
+             (p1 (f64+ (f64+ (adc16-lu lut 1 (fxand w1 255)) (adc16-lu lut 2 (fxand (fxshr w1 8) 255)))
+                       (adc16-lu lut 3 (fxand (fxshr w1 16) 255))))
+             (w2 (i32-vec-ref w123 (fx+ i 2)))
+             (p2 (f64+ (f64+ (adc16-lu lut 1 (fxand w2 255)) (adc16-lu lut 2 (fxand (fxshr w2 8) 255)))
+                       (adc16-lu lut 3 (fxand (fxshr w2 16) 255))))
+             (w3 (i32-vec-ref w123 (fx+ i 3)))
+             (p3 (f64+ (f64+ (adc16-lu lut 1 (fxand w3 255)) (adc16-lu lut 2 (fxand (fxshr w3 8) 255)))
+                       (adc16-lu lut 3 (fxand (fxshr w3 16) 255)))))
+        (if (and (f64< t3 p0) (f64< t3 p1) (f64< t3 p2) (f64< t3 p3))
+          (filter-c123-4x! w123 lut surv (fx+ i 4) end4 ns t3)
+          (let* (((s1 !i32-vec) (if (f64< t3 p0) surv (i32-vec-set surv (fx+ ns 1) i)))
+                 (n1 (if (f64< t3 p0) ns (fx+ ns 1)))
+                 ((s2 !i32-vec) (if (f64< t3 p1) s1 (i32-vec-set s1 (fx+ n1 1) (fx+ i 1))))
+                 (n2 (if (f64< t3 p1) n1 (fx+ n1 1)))
+                 ((s3 !i32-vec) (if (f64< t3 p2) s2 (i32-vec-set s2 (fx+ n2 1) (fx+ i 2))))
+                 (n3 (if (f64< t3 p2) n2 (fx+ n2 1)))
+                 ((s4 !i32-vec) (if (f64< t3 p3) s3 (i32-vec-set s3 (fx+ n3 1) (fx+ i 3))))
+                 (n4 (if (f64< t3 p3) n3 (fx+ n3 1))))
+            (filter-c123-4x! w123 lut s4 (fx+ i 4) end4 n4 t3))))))
+
+  ;; Tail handler for <=3 trailing rows of a c0 strip in filter-c123-4x!.
+  (def- filter-c123-tail! ((w123 &i32-vec) (lut &f64-vec) (surv !i32-vec)
+                           (i i64) (hi i64) (ns i64) (t3 f64)) -> !i32-vec
+    (if (fx>= i hi) (i32-vec-set surv 0 ns)
+      (let* ((w (i32-vec-ref w123 i))
+             (p (f64+ (f64+ (adc16-lu lut 1 (fxand w 255)) (adc16-lu lut 2 (fxand (fxshr w 8) 255)))
+                      (adc16-lu lut 3 (fxand (fxshr w 16) 255)))))
+        (if (f64< t3 p)
+          (filter-c123-tail! w123 lut surv (fx+ i 1) hi ns t3)
+          (filter-c123-tail! w123 lut (i32-vec-set surv (fx+ ns 1) i) (fx+ i 1) hi (fx+ ns 1) t3)))))
+
+  ;; Fills sequential row indices [lo..end) into surv[1..1+cnt) for seeding strips via eval-cw-leaf!.
+  (def- fill-surv-seq! ((surv !i32-vec) (lo i64) (j i64) (cnt i64)) -> !i32-vec
+    (if (fx>= j cnt) (i32-vec-set surv 0 cnt)
+      (fill-surv-seq! (i32-vec-set surv (fx+ j 1) (fx+ lo j)) lo (fx+ j 1) cnt)))
+
+  ;; Pure-leaf 6-GPR Stage-2 evaluator (4->12->16 skipping low-yield t8 branch; exact tie admission d <= t1).
+  ;; Writes hits into out[0..2*nh) with count in out[1030]; bounded to <=512 rows per strip so out never overflows.
+  (def- eval-cw-leaf! ((cw &i32-vec) (lut &f64-vec) (surv &i32-vec) (out !f64-vec)
+                       (j i64) (ns i64) (l0 f64) (t1 f64) (t12 f64)) -> !f64-vec
+    (if (fx> j ns) out
+      (let* ((r (i32-vec-ref surv j)) (o (fxshl r 2))
+             (w0 (i32-vec-ref cw o)) (w1 (i32-vec-ref cw (fx+ o 1))) (w2 (i32-vec-ref cw (fx+ o 2)))
+             (r0 (f64+ (f64+ l0 (adc16-lu lut 4 (fxand w1 255))) (adc16-lu lut 8 (fxand w2 255))))
+             (r1 (f64+ (f64+ (adc16-lu lut 1 (fxand (fxshr w0 8) 255)) (adc16-lu lut 5 (fxand (fxshr w1 8) 255)))
+                       (adc16-lu lut 9 (fxand (fxshr w2 8) 255))))
+             (r2 (f64+ (f64+ (adc16-lu lut 2 (fxand (fxshr w0 16) 255)) (adc16-lu lut 6 (fxand (fxshr w1 16) 255)))
+                       (adc16-lu lut 10 (fxand (fxshr w2 16) 255))))
+             (r3 (f64+ (f64+ (adc16-lu lut 3 (fxand (fxshr w0 24) 255)) (adc16-lu lut 7 (fxand (fxshr w1 24) 255)))
+                       (adc16-lu lut 11 (fxand (fxshr w2 24) 255)))))
+        (if (f64< t12 (f64+ (f64+ r0 r1) (f64+ r2 r3)))
+          (eval-cw-leaf! cw lut surv out (fx+ j 1) ns l0 t1 t12)
+          (let* ((w3 (i32-vec-ref cw (fx+ o 3)))
+                 (s0 (f64+ r0 (adc16-lu lut 12 (fxand w3 255))))
+                 (s1 (f64+ r1 (adc16-lu lut 13 (fxand (fxshr w3 8) 255))))
+                 (s2 (f64+ r2 (adc16-lu lut 14 (fxand (fxshr w3 16) 255))))
+                 (s3 (f64+ r3 (adc16-lu lut 15 (fxand (fxshr w3 24) 255))))
                  (d (f64+ (f64+ s0 s1) (f64+ s2 s3))))
-            (if (or (f64< d t1) (f64< (f64-vec-ref s 1035) (f64-vec-ref s 1032)))
-              (let* (((sm !f64-vec) (f64-beam-merge (f64-vec-set s 0 d) 0 (car emp) (fxshr rp 4) 1 1032 (cdr emp)))
-                     (nt1 (if (f64< (f64-vec-ref sm 1035) (f64-vec-ref sm 1032)) (adc16-inf) (f64-vec-ref sm 1036)))
-                     (nt8 (adc16-thresh nt1 (f64-vec-ref sm 2))))
-                (adc16-scan8 sm cs lut emp (fx+ rp 16) re nt1 nt8))
-              (adc16-scan8 s cs lut emp (fx+ rp 16) re t1 t8)))))))
+            (if (not (f64< t1 d))
+              (let* ((nh (f64->int (f64-vec-ref out 1030)))
+                     ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set out (fxshl nh 1) d)
+                                      (fx+ (fxshl nh 1) 1) (f64 r)) 1030 (f64 (fx+ nh 1)))))
+                (eval-cw-leaf! cw lut surv o1 (fx+ j 1) ns l0 t1 t12))
+              (eval-cw-leaf! cw lut surv out (fx+ j 1) ns l0 t1 t12)))))))
 
-  ;; Initializes adc16 lower-bound scratch slots (s[1]=rem4, s[2]=rem8) and dispatches 8->16 (dsub==1) or 4->8->16.
-  (def- adc16-run ((s !f64-vec) (cs str) (lut &f64-vec) (emp (pair i32-vec u8-vec))
-                   (rp i64) (re i64) (ksub i64) (dsub i64)) -> !f64-vec
-    (let* ((rem8 (lut-rem-sum lut 8 16 ksub 0.0))
-           (inf (adc16-inf)))
-      (if (fx<= dsub 1)
-        (adc16-scan8 (f64-vec-set s 2 rem8) cs lut emp rp re inf inf)
-        (let* ((rem4 (lut-rem-sum lut 4 16 ksub 0.0))
-               ((s1 !f64-vec) (f64-vec-set (f64-vec-set s 1 rem4) 2 rem8))
-               (re2 (fx- re 16)))
-          (adc16-scan s1 cs lut emp rp re2 inf inf inf)))))
+  ;; Sifts (d, pf) up in the canonical (dist, id) max-heap at s[rb..].
+  (def- heap-up! ((s !f64-vec) (rb i64) (j i64) (d f64) (pf f64)) -> !f64-vec
+    (if (fx<= j 0)
+      (f64-vec-set (f64-vec-set s rb d) (fx+ rb 1) pf)
+      (let* ((pj (fxshr (fx- j 1) 1))
+             (po (fx+ rb (fxshl pj 1)))
+             (pk (f64-vec-ref s po))
+             (pp (f64-vec-ref s (fx+ po 1)))
+             (jo (fx+ rb (fxshl j 1))))
+        (if (or (f64> d pk) (and (f64= d pk) (f64> pf pp)))
+          (heap-up! (f64-vec-set (f64-vec-set s jo pk) (fx+ jo 1) pp) rb pj d pf)
+          (f64-vec-set (f64-vec-set s jo d) (fx+ jo 1) pf)))))
 
-  ;; 2-row-unrolled #505-BCE 4->8->16 early-abandon ADC scan of 16-byte code rows [rp..re2+16) into beam 1032 of s.
-  ;; Keeps all 6 integer/ptr params in GPRs (zero TLS spills) and 3 f64 bounds (t1, t4, t8) in XMMs; uses (fx>= rp re2)
-  ;; exit so #505 BCE hoists both u32 loads, rejects on 4 subspaces then 8 subspaces before loading w2/w3, exact sums/ties.
-  ;; Self-tail-recursive 2x-unrolled 4->8->16 early-abandon ADC scan (O(1) Wasm32 call stack).
-  (def- adc16-scan ((s !f64-vec) (cs str) (lut &f64-vec) (emp (pair i32-vec u8-vec))
-                    (rp i64) (re2 i64) (t1 f64) (t4 f64) (t8 f64)) -> !f64-vec
-    (if (fx>= rp re2)
-      (adc16-tail s cs lut emp rp (fx+ re2 16) t1 t4 t8)
-      (let* ((wa (bytes-u32-at cs rp))
-             (wb (bytes-u32-at cs (fx+ rp 16)))
-             (a0 (adc16-lu lut 0 (fxand wa 255)))
-             (a1 (adc16-lu lut 1 (fxand (fxshr wa 8) 255)))
-             (a2 (adc16-lu lut 2 (fxand (fxshr wa 16) 255)))
-             (a3 (adc16-lu lut 3 (fxshr wa 24)))
-             (b0 (adc16-lu lut 0 (fxand wb 255)))
-             (b1 (adc16-lu lut 1 (fxand (fxshr wb 8) 255)))
-             (b2 (adc16-lu lut 2 (fxand (fxshr wb 16) 255)))
-             (b3 (adc16-lu lut 3 (fxshr wb 24)))
-             (pa (f64+ (f64+ a0 a1) (f64+ a2 a3)))
-             (pb (f64+ (f64+ b0 b1) (f64+ b2 b3))))
-        (if (and (f64< t4 pa) (f64< t4 pb))
-          (adc16-scan s cs lut emp (fx+ rp 32) re2 t1 t4 t8)
-          (let ((da (if (f64< t4 pa) -1.0 (adc16-eval-rest cs lut rp a0 a1 a2 a3 t8))))
-            (cond
-              ((and (not (f64< da 0.0))
-                    (or (f64< da t1) (f64< (f64-vec-ref s 1035) (f64-vec-ref s 1032))))
-               (let* (((sm !f64-vec) (f64-beam-merge (f64-vec-set s 0 da) 0 (car emp) (fxshr rp 4) 1 1032 (cdr emp)))
-                      (nt1 (if (f64< (f64-vec-ref sm 1035) (f64-vec-ref sm 1032)) (adc16-inf) (f64-vec-ref sm 1036)))
-                      (nt4 (adc16-thresh nt1 (f64-vec-ref sm 1)))
-                      (nt8 (adc16-thresh nt1 (f64-vec-ref sm 2))))
-                 (adc16-scan sm cs lut emp (fx+ rp 16) re2 nt1 nt4 nt8)))
-              ((f64< t4 pb) (adc16-scan s cs lut emp (fx+ rp 32) re2 t1 t4 t8))
-              (t
-               (let ((db (adc16-eval-rest cs lut (fx+ rp 16) b0 b1 b2 b3 t8)))
-                 (if (and (not (f64< db 0.0))
-                          (or (f64< db t1) (f64< (f64-vec-ref s 1035) (f64-vec-ref s 1032))))
-                   (let* (((sm !f64-vec) (f64-beam-merge (f64-vec-set s 0 db) 0 (car emp) (fxshr (fx+ rp 16) 4) 1 1032 (cdr emp)))
-                          (nt1 (if (f64< (f64-vec-ref sm 1035) (f64-vec-ref sm 1032)) (adc16-inf) (f64-vec-ref sm 1036)))
-                          (nt4 (adc16-thresh nt1 (f64-vec-ref sm 1)))
-                          (nt8 (adc16-thresh nt1 (f64-vec-ref sm 2))))
-                     (adc16-scan sm cs lut emp (fx+ rp 32) re2 nt1 nt4 nt8))
-                   (adc16-scan s cs lut emp (fx+ rp 32) re2 t1 t4 t8))))))))))
+  ;; Sifts (d, pf) down in the canonical (dist, id) max-heap of size k at s[rb..].
+  (def- heap-down! ((s !f64-vec) (rb i64) (k i64) (j i64) (d f64) (pf f64)) -> !f64-vec
+    (let ((l (fx+ (fxshl j 1) 1))
+          (jo (fx+ rb (fxshl j 1))))
+      (if (fx>= l k)
+        (f64-vec-set (f64-vec-set s jo d) (fx+ jo 1) pf)
+        (let* ((r (fx+ l 1))
+               (lo (fx+ rb (fxshl l 1)))
+               (lk (f64-vec-ref s lo))
+               (lp (f64-vec-ref s (fx+ lo 1)))
+               (use-r (and (fx< r k)
+                           (let ((rk (f64-vec-ref s (fx+ lo 2))))
+                             (or (f64> rk lk) (and (f64= rk lk) (f64> (f64-vec-ref s (fx+ lo 3)) lp))))))
+               (c (if use-r r l))
+               (ck (if use-r (f64-vec-ref s (fx+ lo 2)) lk))
+               (cp (if use-r (f64-vec-ref s (fx+ lo 3)) lp)))
+          (if (or (f64> ck d) (and (f64= ck d) (f64> cp pf)))
+            (heap-down! (f64-vec-set (f64-vec-set s jo ck) (fx+ jo 1) cp) rb k c d pf)
+            (f64-vec-set (f64-vec-set s jo d) (fx+ jo 1) pf))))))
 
-  ;; Trailing single-row handler when remaining bytes <= 16.
-  (def- adc16-tail ((s !f64-vec) (cs str) (lut &f64-vec) (emp (pair i32-vec u8-vec))
-                    (rp i64) (re i64) (t1 f64) (t4 f64) (t8 f64)) -> !f64-vec
-    (if (fx>= rp re)
-      s
-      (let* ((w0 (bytes-u32-at cs rp))
-             (l0 (adc16-lu lut 0 (fxand w0 255)))
-             (l1 (adc16-lu lut 1 (fxand (fxshr w0 8) 255)))
-             (l2 (adc16-lu lut 2 (fxand (fxshr w0 16) 255)))
-             (l3 (adc16-lu lut 3 (fxshr w0 24))))
-        (if (f64< t4 (f64+ (f64+ l0 l1) (f64+ l2 l3)))
-          s
-          (let ((d (adc16-eval-rest cs lut rp l0 l1 l2 l3 t8)))
-            (if (and (not (f64< d 0.0))
-                     (or (f64< d t1) (f64< (f64-vec-ref s 1035) (f64-vec-ref s 1032))))
-              (f64-beam-merge (f64-vec-set s 0 d) 0 (car emp) (fxshr rp 4) 1 1032 (cdr emp))
-              s))))))
+  ;; Inserts (d, id) into beam b maintaining exact canonical (dist asc, id asc) top-k max-heap order.
+  (def- beam-push-tie! ((s !f64-vec) (b i64) (d f64) (id i64)) -> !f64-vec
+    (let* ((k (f64->int (f64-vec-ref s b)))
+           (rn (f64->int (f64-vec-ref s (fx+ b 3))))
+           (rb (fx+ b 4))
+           (pf (f64 id)))
+      (cond
+        ((fx< rn k) (heap-up! (f64-vec-set s (fx+ b 3) (f64 (fx+ rn 1))) rb rn d pf))
+        ((let ((rk (f64-vec-ref s rb)))
+           (or (f64< d rk) (and (f64= d rk) (f64< pf (f64-vec-ref s (fx+ rb 1))))))
+         (heap-down! s rb k 0 d pf))
+        (t s))))
 
-  ;; Cold beam-admission path for adc16-scan: merges row rp/16 with exact distance d, refreshes (t1, t4, t8), resumes.
-  ;; Positive infinity: the admission bound of adc16-scan while its beam is still filling.
+  ;; Merges nh buffered hits from s[0..2*nh) into beam 1032 with original corpus ids oid[r] in canonical (dist, id) order.
+  (def- merge-c0-hits! ((s !f64-vec) (oid &i32-vec) (i i64) (nh i64)) -> !f64-vec
+    (if (fx>= i nh) s
+      (let* ((d (f64-vec-ref s (fxshl i 1)))
+             (id (i32-vec-ref oid (f64->int (f64-vec-ref s (fx+ (fxshl i 1) 1))))))
+        (merge-c0-hits! (beam-push-tie! s 1032 d id) oid (fx+ i 1) nh))))
+
+  ;; Scans buckets in order: step -2 -> b0, step -1 -> b1, steps 0..255 -> remaining buckets, in <=512-row strips.
+  (def- scan-c0-buckets! ((s !f64-vec) (surv !i32-vec) (step i64) (pos i64) (b0 i64) (b1 i64)
+                          (pb PqBucket) (lut &f64-vec) (rem1 f64) (rem4 f64) (rem12 f64)) -> !f64-vec
+    (cond
+      ((fx>= step 256) s)
+      ((or (and (fx= step -1) (fx= b1 b0)) (fx= step b0) (fx= step b1))
+       (scan-c0-buckets! s surv (fx+ step 1) -1 b0 b1 pb lut rem1 rem4 rem12))
+      (t
+       (let* ((c0
+                (cond
+                  ((fx= step -2) b0)
+                  ((fx= step -1) b1)
+                  (t step)))
+              (c0off (pqbucket-c0off pb))
+              (lo (if (fx< pos 0) (i32-vec-ref c0off c0) pos))
+              (hi (i32-vec-ref c0off (fx+ c0 1))))
+         (if (fx>= lo hi)
+           (scan-c0-buckets! s surv (fx+ step 1) -1 b0 b1 pb lut rem1 rem4 rem12)
+           (let* ((full (not (f64< (f64-vec-ref s 1035) (f64-vec-ref s 1032))))
+                  (t1 (if full (f64-vec-ref s 1036) (adc16-inf)))
+                  (l0 (f64-vec-ref lut c0)))
+             (if (and full (f64< t1 1.0e299) (f64< (adc16-thresh t1 rem1) l0))
+               (scan-c0-buckets! s surv (fx+ step 1) -1 b0 b1 pb lut rem1 rem4 rem12)
+               (let* ((end (imin hi (fx+ lo 512)))
+                      (cnt (fx- end lo)))
+                 (if (or (not full) (not (f64< t1 1.0e299)))
+                   (let* ((inf (adc16-inf))
+                          ((sv1 !i32-vec) (fill-surv-seq! surv lo 0 cnt))
+                          ((s1 !f64-vec) (eval-cw-leaf! (pqbucket-wrest pb) lut sv1 (f64-vec-set s 1030 0.0) 1 cnt l0 inf inf))
+                          (nh (f64->int (f64-vec-ref s1 1030)))
+                          ((s2 !f64-vec) (merge-c0-hits! s1 (pqbucket-oid pb) 0 nh)))
+                     (scan-c0-buckets! s2 sv1 step end b0 b1 pb lut rem1 rem4 rem12))
+                   (let* ((t4 (adc16-thresh t1 rem4))
+                          (t12 (adc16-thresh t1 rem12))
+                          (t3 (if (f64> t1 1.0e-290) (f64- t4 l0) (adc16-inf)))
+                          (end4 (fx+ lo (fxand cnt -4)))
+                          (w123 (pqbucket-w123 pb))
+                          ((sv1 !i32-vec) (filter-c123-4x! w123 lut surv lo end4 0 t3))
+                          (ns0 (i32-vec-ref sv1 0))
+                          ((sv2 !i32-vec) (if (fx< end4 end) (filter-c123-tail! w123 lut sv1 end4 end ns0 t3) sv1))
+                          (ns (i32-vec-ref sv2 0)))
+                     (if (fx<= ns 0)
+                       (scan-c0-buckets! s sv2 step end b0 b1 pb lut rem1 rem4 rem12)
+                       (let* (((s1 !f64-vec) (eval-cw-leaf! (pqbucket-wrest pb) lut sv2 (f64-vec-set s 1030 0.0) 1 ns l0 t1 t12))
+                              (nh (f64->int (f64-vec-ref s1 1030)))
+                              ((s2 !f64-vec) (if (fx<= nh 0) s1 (merge-c0-hits! s1 (pqbucket-oid pb) 0 nh))))
+                         (scan-c0-buckets! s2 sv2 step end b0 b1 pb lut rem1 rem4 rem12)))))))))))))
+
+  ;; Runs one PQ16 query against PqBucket: seeds top-2 closest c0 buckets, then filters remaining 254 buckets.
+  (def- pq-c0-scan-one! ((s !f64-vec) (lut &f64-vec) (pb PqBucket) (cand i64)) -> !f64-vec
+    (let* ((rem12 (lut-rem-sum lut 12 16 256 0.0))
+           (rem4 (f64+ (lut-rem-sum lut 4 12 256 0.0) rem12))
+           (rem1 (f64+ (lut-rem-sum lut 1 4 256 0.0) rem4))
+           (b01 (lut-argmin2 lut 1 0 (f64-vec-ref lut 0) 0 1.0e308))
+           ((s1 !f64-vec) (scan-c0-buckets! s (i32-vec-make 516 0) -2 -1 (fxand b01 255) (fxshr b01 8)
+                            pb lut rem1 rem4 rem12)))
+      (f64-beam-sort s1 (adc-beam) cand)))
+
+  ;; Positive infinity: the admission bound while the beam is still filling.
   (def- adc16-inf () -> f64 (f64/ 1.0 0.0))
+
+  ;; Merges cnt chunk scores s[0..cnt) into beam b in canonical (dist asc, id asc) order (fast skip on d > w).
+  (def- merge-adc-chunk! ((s !f64-vec) (ids i32-vec) (start i64) (i i64) (cnt i64) (b i64) (w f64)) -> !f64-vec
+    (if (fx>= i cnt)
+      s
+      (let ((d (f64-vec-ref s i)))
+        (if (f64< w d)
+          (merge-adc-chunk! s ids start (fx+ i 1) cnt b w)
+          (let* ((id (if (fx> (i32-vec-len ids) 0) (i32-vec-ref ids (fx+ start i)) (fx+ start i)))
+                 ((s1 !f64-vec) (beam-push-tie! s b d id))
+                 (nw (if (f64< (f64-vec-ref s1 (fx+ b 3)) (f64-vec-ref s1 b))
+                       (adc16-inf)
+                       (f64-vec-ref s1 (fx+ b 4)))))
+            (merge-adc-chunk! s1 ids start (fx+ i 1) cnt b nw))))))
 
   ;; Scans PQ code rows [start..end) using native u8-vec-adc-rows in L1-sized chunks, merging into beam b.
   (def- scan-adc-range! ((s !f64-vec) (codes u8-vec) (m i64) (lut &f64-vec) (ids i32-vec)
-                         (start i64) (end i64) (b i64) (eu u8-vec)) -> !f64-vec
+                         (start i64) (end i64) (b i64)) -> !f64-vec
     (if (fx>= start end)
       s
       (let* ((cnt (imin (adc-chunk) (fx- end start)))
-             ((s1 !f64-vec) (u8-vec-adc-rows codes m lut start cnt s)))
-        (scan-adc-range! (f64-beam-merge s1 0 ids start cnt b eu) codes m lut ids
-          (fx+ start cnt) end b eu))))
-
-  ;; Extracts up to k sorted ADC hits from beam b directly (keeping exact ADC distances).
-  (def- extract-adc-hits ((s &f64-vec) (b i64) (j i64) (k i64) (acc (list h/AnnHit))) -> (vec h/AnnHit)
-    (if (fx>= j k)
-      (h/ann-sort-hits acc)
-      (let ((d (f64-vec-ref s (fx+ b (fx+ 4 (fx* 2 j))))))
-        (if (not (f64< d 1.0e299))
-          (h/ann-sort-hits acc)
-          (let ((id (f64->int (f64-vec-ref s (fx+ b (fx+ 5 (fx* 2 j)))))))
-            (extract-adc-hits s b (fx+ j 1) k (cons (h/make-annhit id d) acc)))))))
+             ((s1 !f64-vec) (u8-vec-adc-rows codes m lut start cnt s))
+             (w (if (f64< (f64-vec-ref s1 (fx+ b 3)) (f64-vec-ref s1 b))
+                  (adc16-inf)
+                  (f64-vec-ref s1 (fx+ b 4)))))
+        (scan-adc-range! (merge-adc-chunk! s1 ids start 0 cnt b w) codes m lut ids
+          (fx+ start cnt) end b))))
 
   ;; Takes the first ki entries of a sorted hit vector.
   (def- take-top-hits ((v (vec h/AnnHit)) (i i64) (ki i64) (acc (list h/AnnHit))) -> (vec h/AnnHit)
     (if (fx>= i ki) (apply vec (reverse acc)) (take-top-hits v (fx+ i 1) ki (cons (vec-ref v i) acc))))
 
-  ;; Rescores up to cand candidates in beam b using exact f64 L2 directly against raw f32 vectors (zero cancellation!).
-  (def- rerank-beam-exact ((s &f64-vec) (b i64) (q f32-vec) (qoff i64) (raw f32-vec) (d i64)
-                           (j i64) (cand i64) (acc (list h/AnnHit))) -> (list h/AnnHit)
-    (if (fx>= j cand)
-      acc
-      (let ((v (f64-vec-ref s (fx+ b (fx+ 4 (fx* 2 j))))))
-        (if (not (f64< v 1.0e299))
-          acc
-          (let* ((id (f64->int (f64-vec-ref s (fx+ b (fx+ 5 (fx* 2 j))))))
-                 (dist (h/ann-exact-l2-at q qoff raw (fx* id d) 0 d 0.0)))
-            (rerank-beam-exact s b q qoff raw d (fx+ j 1) cand (cons (h/make-annhit id dist) acc)))))))
-
-  ;; Runs one PQ search (with optional exact f64 rerank) into affine scratch s and lut, returning sorted hits.
-  (def- pq-search-one-hits ((idx PqIndex) (q f32-vec) (qoff i64) (ki i64) (cand i64)
-                            (do-rerank bool) (s !f64-vec) (lut !f64-vec)
-                            (ei i32-vec) (eu u8-vec)) -> (vec h/AnnHit)
-    (let* ((n (h/ann-fix (pqindex-n idx)))
-           (d (h/ann-fix (pqindex-dim idx)))
-           (m (h/ann-fix (pqindex-m idx)))
-           (ksub (h/ann-fix (pqindex-ksub idx)))
-           ((lut1 !f64-vec) (fill-lut-f32! q qoff (pqindex-centroids idx) m
-                              (h/ann-fix (pqindex-dsub idx)) ksub 0 0 lut))
-           ((s0 !f64-vec) (f64-beam-reset s (adc-beam) cand 0))
-           ((s1 !f64-vec) (scan-adc-range! s0 (pqindex-codes idx) m lut1 ei 0 n (adc-beam) eu))
-           ((s2 !f64-vec) (f64-beam-sort s1 (adc-beam) cand)))
-      (if (not do-rerank)
-        (extract-adc-hits s2 (adc-beam) 0 ki nil)
-        (let ((sorted (h/ann-sort-hits (rerank-beam-exact s2 (adc-beam) q qoff (pqindex-raw-slab idx) d 0 cand nil))))
-          (take-top-hits sorted 0 (imin ki (len sorted)) nil)))))
-
   ;; Searches PqIndex via ADC table scan and optional exact top-rerank-k f64 L2 rescoring (0 = pure ADC).
   (def pq-search ((idx PqIndex) (query f32-vec) (k int) (rerank-k int)) -> (res/Result (vec h/AnnHit) str)
-    (if (not (pq-index-valid? idx))
-      (res/Err "pq: invalid index")
-      (let* ((lim (pqindex-limits idx))
-             (d (h/ann-fix (pqindex-dim idx)))
-             (n (h/ann-fix (pqindex-n idx)))
-             (m (h/ann-fix (pqindex-m idx)))
-             (max-ef (h/ann-fix (h/annlimits-max-ef lim)))
-             (max-l (h/ann-fix (h/annlimits-max-lanes lim))))
-        (cond
-          ((not (fx= (f32-vec-len query) d)) (res/Err "pq: query dimension mismatch"))
-          ((not (h/ann-in-range? k 1 max-ef)) (res/Err "pq: k out of allowed range"))
-          ((not (h/ann-in-range? rerank-k 0 max-ef)) (res/Err "pq: rerank-k out of allowed range"))
-          ((not (h/ann-vec-finite? query)) (res/Err "pq: non-finite query entry"))
-          ((fx= n 0) (res/Ok (vec)))
-          (t
-           (let* ((ki (imin (h/ann-fix k) n))
-                  (rk (h/ann-fix rerank-k))
-                  (cand (imin n (imax ki rk)))
-                  (slanes (fx+ (adc-beam) (fx+ 4 (fx* 2 cand)))))
-             (cond
-               ((and (fx> rk 0) (fx= (f32-vec-len (pqindex-raw-slab idx)) 0))
-                (res/Err "pq: index has no raw vectors for reranking"))
-               ((or (fx> slanes max-l) (fx> (fx* m 256) max-l))
-                (res/Err "pq: scratch exceeds AnnLimits max-lanes"))
-               (t
-                (res/Ok (pq-search-one-hits idx query 0 ki cand (fx> rk 0)
-                          (f64-vec-make slanes 0.0) (f64-vec-make (fx* m 256) 0.0)
-                          (i32-vec-make 0 0) (u8-vec-make 0 0)))))))))))
+    (cond
+      ((not (pq-index-valid? idx)) (res/Err "pq: invalid index"))
+      ((not (fx= (f32-vec-len query) (h/ann-fix (pqindex-dim idx)))) (res/Err "pq: query dimension mismatch"))
+      (t
+       (match (pq-search-batch idx query k rerank-k)
+         ((res/Err e) (res/Err e))
+         ((res/Ok batch) (res/Ok (vec-ref batch 0)))))))
 
-  ;; Extracts ADC hits from affine scratch s and tail-calls back into pq-batch-loop (zero scratch allocs).
   ;; Extracts top-k hits for query i from borrowed beam s (strictly self-tail, O(1) stack).
-  (def- pq-batch-extract ((s &f64-vec) (idx PqIndex) (queries f32-vec) (i i64) (d i64) (ki i64) (cand i64)
+  (def- pq-batch-extract ((s &f64-vec) (raw f32-vec) (queries f32-vec) (i i64) (d i64) (ki i64) (cand i64)
                           (do-rerank bool) (j i64) (hacc (list h/AnnHit))) -> (vec h/AnnHit)
     (let ((lim (if do-rerank cand ki)))
       (if (fx>= j lim)
@@ -1125,31 +1234,15 @@
               (if do-rerank (take-top-hits sorted 0 (imin ki (len sorted)) nil) sorted))
             (let* ((id (f64->int (f64-vec-ref s (fx+ (adc-beam) (fx+ 5 (fx* 2 j))))))
                    (dist (if do-rerank
-                           (h/ann-exact-l2-at queries (fx* i d) (pqindex-raw-slab idx) (fx* id d) 0 d 0.0)
+                           (h/ann-exact-l2-at queries (fx* i d) raw (fx* id d) 0 d 0.0)
                            v)))
-              (pq-batch-extract s idx queries i d ki cand do-rerank (fx+ j 1)
+              (pq-batch-extract s raw queries i d ki cand do-rerank (fx+ j 1)
                 (cons (h/make-annhit id dist) hacc))))))))
-
-  ;; Scans code rows [start..n) into beam b using borrowed lut, returning sorted affine scratch s (O(1) stack).
-  (def- pq-batch-scan ((s !f64-vec) (lut &f64-vec) (idx PqIndex) (cand i64)
-                       (start i64) (n i64) (m i64) (emp (pair i32-vec u8-vec)) (cs str)) -> !f64-vec
-    (cond
-      ((fx>= start n) (f64-beam-sort s (adc-beam) cand))
-      ((and (fx= m 16) (fx> (len cs) 0))
-       (f64-beam-sort
-         (adc16-run s cs lut emp (fx* start 16) (fx* n 16)
-                    (h/ann-fix (pqindex-ksub idx)) (h/ann-fix (pqindex-dsub idx)))
-         (adc-beam) cand))
-      (t
-       (let* ((cnt (imin (adc-chunk) (fx- n start)))
-              ((s1 !f64-vec) (u8-vec-adc-rows (pqindex-codes idx) m lut start cnt s))
-              ((s2 !f64-vec) (f64-beam-merge s1 0 (car emp) start cnt (adc-beam) (cdr emp))))
-         (pq-batch-scan s2 lut idx cand (fx+ start cnt) n m emp cs)))))
 
   ;; Runs a batch of PQ queries reusing one affine scratch s and one affine LUT (strictly self-tail, O(1) stack).
   (def- pq-batch-loop ((s !f64-vec) (lut !f64-vec) (idx PqIndex) (queries f32-vec)
                        (i i64) (nq i64) (d i64) (ki i64) (cand i64) (do-rerank bool)
-                       (emp (pair i32-vec u8-vec)) (cs str) (acc (list (vec h/AnnHit)))) -> (list (vec h/AnnHit))
+                       (ei i32-vec) (acc (list (vec h/AnnHit)))) -> (list (vec h/AnnHit))
     (if (fx>= i nq)
       (reverse acc)
       (let* ((n (h/ann-fix (pqindex-n idx)))
@@ -1157,9 +1250,25 @@
              ((lut1 !f64-vec) (fill-lut-f32! queries (fx* i d) (pqindex-centroids idx) m
                                 (h/ann-fix (pqindex-dsub idx)) (h/ann-fix (pqindex-ksub idx)) 0 0 lut))
              ((s0 !f64-vec) (f64-beam-reset s (adc-beam) cand 0))
-             ((s1 !f64-vec) (pq-batch-scan s0 lut1 idx cand 0 n m emp cs))
-             (hits (pq-batch-extract s1 idx queries i d ki cand do-rerank 0 nil)))
-        (pq-batch-loop s1 lut1 idx queries (fx+ i 1) nq d ki cand do-rerank emp cs (cons hits acc)))))
+             ((s1 !f64-vec) (f64-beam-sort (scan-adc-range! s0 (pqindex-codes idx) m lut1 ei 0 n (adc-beam))
+                              (adc-beam) cand))
+             (hits (pq-batch-extract s1 (pqindex-raw-slab idx) queries i d ki cand do-rerank 0 nil)))
+        (pq-batch-loop s1 lut1 idx queries (fx+ i 1) nq d ki cand do-rerank ei (cons hits acc)))))
+
+  ;; Runs a batch of PQ16 (ksub=256) queries over PqBucket with transposed LUT (dsub=8) and c0-bucketed pure-leaf filter.
+  (def- pq-c0-batch-loop ((s !f64-vec) (lut !f64-vec) (idx PqIndex) (pb PqBucket) (queries f32-vec)
+                          (i i64) (nq i64) (d i64) (dsub i64) (ki i64) (cand i64) (do-rerank bool)
+                          (acc (list (vec h/AnnHit)))) -> (list (vec h/AnnHit))
+    (if (fx>= i nq)
+      (reverse acc)
+      (let* ((ct (pqbucket-ct pb))
+             ((lut1 !f64-vec) (if (fx= (vec-len ct) 128)
+                                (fill-lut-all-zmm! queries (fx* i d) ct 0 lut)
+                                (fill-lut-f32! queries (fx* i d) (pqindex-centroids idx) 16 dsub 256 0 0 lut)))
+             ((s0 !f64-vec) (f64-beam-reset s (adc-beam) cand 0))
+             ((s1 !f64-vec) (pq-c0-scan-one! s0 lut1 pb cand))
+             (hits (pq-batch-extract s1 (pqindex-raw-slab idx) queries i d ki cand do-rerank 0 nil)))
+        (pq-c0-batch-loop s1 lut1 idx pb queries (fx+ i 1) nq d dsub ki cand do-rerank (cons hits acc)))))
 
   ;; Builds nq empty hit vectors for empty-index batch queries.
   (def- empty-pq-batch ((nq i64) (acc (list (vec h/AnnHit)))) -> (vec (vec h/AnnHit))
@@ -1198,11 +1307,16 @@
                     ((or (fx> slanes max-l) (fx> (fx* m 256) max-l))
                      (res/Err "pq: scratch exceeds AnnLimits max-lanes"))
                     (t
-                     (let ((cs (if (and (fx= m 16) (fx> nq 1)) (bytes-from-tvec (pqindex-codes idx) 0 (fx* n 16)) ""))
-                           (emp (cons (i32-vec-make 0 0) (u8-vec-make 0 0))))
-                       (res/Ok (apply vec
-                                 (pq-batch-loop (f64-vec-make slanes 0.0) (f64-vec-make (fx* m 256) 0.0)
-                                   idx queries 0 nq d ki cand (fx> rk 0) emp cs nil)))))))))))))))
+                     (let ((dsub (h/ann-fix (pqindex-dsub idx)))
+                           (ksub (h/ann-fix (pqindex-ksub idx))))
+                       (if (and (fx= m 16) (fx= ksub 256) (fx>= nq 4) (fx>= n 256) (fx<= (fx* n 4) max-l))
+                         (let ((pb (build-pq-bucket idx n dsub)))
+                           (res/Ok (apply vec
+                                     (pq-c0-batch-loop (f64-vec-make slanes 0.0) (f64-vec-make 4096 0.0)
+                                       idx pb queries 0 nq d dsub ki cand (fx> rk 0) nil))))
+                         (res/Ok (apply vec
+                                   (pq-batch-loop (f64-vec-make slanes 0.0) (f64-vec-make (fx* m 256) 0.0)
+                                     idx queries 0 nq d ki cand (fx> rk 0) (i32-vec-make 0 0) nil))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. IVF-PQ (coarse k-means inverted file + residual PQ encoding)
@@ -1604,12 +1718,7 @@
            (ivfpq-batch-run s0 rq lut idx queries qi nq d ki np cand do-rerank pr 0 ei eu acc))))
       ((fx>= p np)
        (let* (((s2 !f64-vec) (f64-beam-sort s (adc-beam) cand))
-              (qoff (fx* qi d))
-              (hits (if (not do-rerank)
-                      (extract-adc-hits s2 (adc-beam) 0 ki nil)
-                      (let ((sorted (h/ann-sort-hits (rerank-beam-exact s2 (adc-beam) queries qoff
-                                                       (ivfpqindex-raw-slab idx) d 0 cand nil))))
-                        (take-top-hits sorted 0 (imin ki (len sorted)) nil)))))
+              (hits (pq-batch-extract s2 (ivfpqindex-raw-slab idx) queries qi d ki cand do-rerank 0 nil)))
          (ivfpq-batch-run s2 rq lut idx queries (fx+ qi 1) nq d ki np cand do-rerank probes -1 ei eu (cons hits acc))))
       (t
        (let* ((lid (i32-vec-ref probes p))
@@ -1622,46 +1731,19 @@
                   ((lut1 !f64-vec) (fill-lut-f64! rq1 (ivfpqindex-pq-cents idx) m
                                      (h/ann-fix (ivfpqindex-dsub idx)) (h/ann-fix (ivfpqindex-ksub idx)) 0 0 lut))
                   ((s1 !f64-vec) (scan-adc-range! s (ivfpqindex-list-codes idx) m lut1
-                                   (ivfpqindex-list-ids idx) lo hi (adc-beam) eu)))
+                                   (ivfpqindex-list-ids idx) lo hi (adc-beam))))
              (ivfpq-batch-run s1 rq1 lut1 idx queries qi nq d ki np cand do-rerank probes (fx+ p 1) ei eu acc)))))))
-
-  ;; Entry wrapper running IVF-PQ search across flat query batch queries[0..nq*dim) in O(1) Wasm32 stack.
-  (def- ivfpq-batch-loop ((s !f64-vec) (rq !f64-vec) (lut !f64-vec) (idx IvfPqIndex) (queries f32-vec)
-                          (qi i64) (nq i64) (d i64) (ki i64) (np i64) (cand i64) (do-rerank bool)
-                          (ei i32-vec) (eu u8-vec) (acc (list (vec h/AnnHit)))) -> (vec (vec h/AnnHit))
-    (ivfpq-batch-run s rq lut idx queries qi nq d ki np cand do-rerank ei -1 ei eu acc))
 
   ;; Searches IvfPqIndex by probing nprobe nearest coarse lists with residual PQ ADC and optional exact f64 rerank.
   (def ivfpq-search ((idx IvfPqIndex) (query f32-vec) (k int) (nprobe int) (rerank-k int))
       -> (res/Result (vec h/AnnHit) str)
-    (if (not (ivfpq-index-valid? idx))
-      (res/Err "ivfpq: invalid index")
-      (let* ((lim (ivfpqindex-limits idx))
-             (d (h/ann-fix (ivfpqindex-dim idx)))
-             (n (h/ann-fix (ivfpqindex-n idx)))
-             (nl (h/ann-fix (ivfpqindex-nlist idx)))
-             (m (h/ann-fix (ivfpqindex-m idx)))
-             (max-ef (h/ann-fix (h/annlimits-max-ef lim)))
-             (max-l (h/ann-fix (h/annlimits-max-lanes lim))))
-        (cond
-          ((not (fx= (f32-vec-len query) d)) (res/Err "ivfpq: query dimension mismatch"))
-          ((not (h/ann-in-range? k 1 max-ef)) (res/Err "ivfpq: k out of allowed range"))
-          ((not (h/ann-in-range? nprobe 1 max-ef)) (res/Err "ivfpq: nprobe out of allowed range"))
-          ((not (h/ann-in-range? rerank-k 0 max-ef)) (res/Err "ivfpq: rerank-k out of allowed range"))
-          ((not (h/ann-vec-finite? query)) (res/Err "ivfpq: non-finite query entry"))
-          ((fx= n 0) (res/Ok (vec)))
-          (t
-           (let* ((ki (imin (h/ann-fix k) n))
-                  (np (imin (h/ann-fix nprobe) nl))
-                  (rk (h/ann-fix rerank-k))
-                  (cand (imin n (imax ki rk)))
-                  (slanes (fx+ (adc-beam) (fx+ 4 (fx* 2 (imax cand np))))))
-             (if (or (fx> slanes max-l) (fx> (fx* m 256) max-l))
-               (res/Err "ivfpq: scratch exceeds AnnLimits max-lanes")
-               (let ((resv (ivfpq-batch-loop (f64-vec-make slanes 0.0) (f64-vec-make d 0.0)
-                             (f64-vec-make (fx* m 256) 0.0) idx query 0 1 d ki np cand (fx> rk 0)
-                             (i32-vec-make 0 0) (u8-vec-make 0 0) nil)))
-                 (res/Ok (vec-ref resv 0))))))))))
+    (cond
+      ((not (ivfpq-index-valid? idx)) (res/Err "ivfpq: invalid index"))
+      ((not (fx= (f32-vec-len query) (h/ann-fix (ivfpqindex-dim idx)))) (res/Err "ivfpq: query dimension mismatch"))
+      (t
+       (match (ivfpq-search-batch idx query k nprobe rerank-k)
+         ((res/Err e) (res/Err e))
+         ((res/Ok batch) (res/Ok (vec-ref batch 0)))))))
 
   ;; Batch IVF-PQ search over flat queries[0..nq*dim).
   (def ivfpq-search-batch ((idx IvfPqIndex) (queries f32-vec) (k int) (nprobe int) (rerank-k int))
@@ -1695,6 +1777,7 @@
                        (slanes (fx+ (adc-beam) (fx+ 4 (fx* 2 (imax cand np))))))
                   (if (or (fx> slanes max-l) (fx> (fx* m 256) max-l))
                     (res/Err "ivfpq: scratch exceeds AnnLimits max-lanes")
-                    (res/Ok (ivfpq-batch-loop (f64-vec-make slanes 0.0) (f64-vec-make d 0.0)
-                              (f64-vec-make (fx* m 256) 0.0) idx queries 0 nq d ki np cand (fx> rk 0)
-                              (i32-vec-make 0 0) (u8-vec-make 0 0) nil)))))))))))))
+                    (let ((ei (i32-vec-make 0 0)))
+                      (res/Ok (ivfpq-batch-run (f64-vec-make slanes 0.0) (f64-vec-make d 0.0)
+                                (f64-vec-make (fx* m 256) 0.0) idx queries 0 nq d ki np cand (fx> rk 0)
+                                ei -1 ei (u8-vec-make 0 0) nil))))))))))))))

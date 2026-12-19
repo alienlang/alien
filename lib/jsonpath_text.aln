@@ -4,7 +4,8 @@
   (export text-cost key-bytes max-text-bytes str-size emit-str
           str-cmp ptr-toks ptr-valid? escape-tok ptr-join qtok
           arr-index arr-index-span index-msg toks-equal? toks-prefix? esc-len
-          loc-len loc-ptr max-path-bytes steps-bytes path-join)
+          loc-len loc-ptr max-path-bytes steps-bytes path-join
+          emit-fail plain-keys? emit-jstr stringify-err sort-kv-pairs jpath-code-msg escape-checked)
   (import result :as res)
   (import common_util :as _cu)
   (import json :as json)
@@ -290,4 +291,67 @@
       ((fx>= i n) (strbuf-push-slice! out k st n))
       ((norm-special? (byte k i))
        (norm-name-run k (fx+ i 1) (fx+ i 1) n (push-esc (strbuf-push-slice! out k st i) (byte k i))))
-      (t (norm-name-run k st (fx+ i 1) n out)))))
+      (t (norm-name-run k st (fx+ i 1) n out))))
+
+  ;; Records an internal stringify failure code (1..6) as a single control byte in out.
+  (def- emit-fail ((out !strbuf) (code i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-clear! out) code))
+
+  ;; True when every key in ks is a plain <=64 KiB ASCII string requiring no JSON escaping.
+  (def- plain-keys? ((ks (list str))) -> bool
+    (or (null ks)
+        (let* ((k (car ks)) (n (len k)))
+          (and (fx<= n 65536) (fx= (bytes-find-json-special k 0 n) n) (plain-keys? (cdr ks))))))
+
+  ;; Writes quoted UTF-8 string x into out: fast SIMD path on clean ASCII, checked emit-str fallback otherwise.
+  (def- emit-jstr ((x str) (out !strbuf)) -> !strbuf
+    (let ((n (len x)))
+      (cond
+        ((fx= n 0) (if (fx> 2 (fx- 67108864 (strbuf-len out))) (emit-fail out 5) (strbuf-push-u16! out 8738)))
+        ((fx= (bytes-find-json-special x 0 n) n)
+         (if (fx> (fx+ n 2) (fx- 67108864 (strbuf-len out)))
+           (emit-fail out 5)
+           (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! out 34) x) 34)))
+        (t
+         (let ((sz (str-size x (strbuf-len out))))
+           (cond
+             ((fx= sz -4) (emit-fail out 4))
+             ((fx> sz 67108864) (emit-fail out 5))
+             (t (emit-str x out))))))))
+
+  ;; Maps a deterministic json-size negative error code to the public jval-stringify Err diagnostic.
+  (def- stringify-err ((n i64)) -> (res/Result str str)
+    (cond ((fx= n -1) (res/Err "jsonpath: value nesting exceeds 128 levels"))
+          ((fx= n -2) (res/Err "jsonpath: non-finite number has no JSON form"))
+          ((fx= n -3) (res/Err "jsonpath: malformed JBig digits"))
+          ((fx= n -4) (res/Err "jsonpath: string is not valid UTF-8"))
+          (t (res/Err "jsonpath: JSON text exceeds 64 MiB"))))
+
+  ;; Prepends elements of rev onto tail in reverse order.
+  (def- (rev-prepend a) ((rev (list a)) (tail (list a))) -> (list a)
+    (if (null rev) tail (rev-prepend (cdr rev) (cons (car rev) tail))))
+
+  ;; Inserts (k . v) into sorted pair list xs by bytewise key order (O(k), called only for <= 8 container kids).
+  (def- (ins-kv a) ((p (pair str a)) (xs (list (pair str a))) (acc (list (pair str a)))) -> (list (pair str a))
+    (cond
+      ((null xs) (rev-prepend acc (list p)))
+      ((fx<= (str-cmp (car p) (car (car xs))) 0) (rev-prepend acc (cons p xs)))
+      (t (ins-kv p (cdr xs) (cons (car xs) acc)))))
+
+  ;; Insertion-sorts a short (<= 8) list of (key . val) pairs by bytewise key order (larger objects fall back to O(n log n) map-keys).
+  (def- (sort-kv-pairs a) ((ps (list (pair str a))) (acc (list (pair str a)))) -> (list (pair str a))
+    (if (null ps) acc (sort-kv-pairs (cdr ps) (ins-kv (car ps) acc nil))))
+
+  ;; Error message for a negative JSONPath evaluation cap code (-1 steps, -2 nodes, -3 depth).
+  (def- jpath-code-msg ((code i64) (ms i64) (mn i64) (md i64)) -> str
+    (cond
+      ((fx= code -1) (cat "jsonpath: query exceeds max-steps (" (str ms) ")"))
+      ((fx= code -2) (cat "jsonpath: nodelist exceeds max-nodes (" (str mn) ")"))
+      (t (cat "jsonpath: document nesting exceeds max-depth (" (str md) ")"))))
+
+  ;; Escapes one RFC 6901 pointer token ("~" -> "~0", "/" -> "~1"), or Err when output exceeds 64 MiB.
+  (def- escape-checked ((tok str)) -> (res/Result str str)
+    (let* ((n (len tok)) (m (esc-len tok 0 n 0)))
+      (cond ((fx> m (max-text-bytes)) (res/Err "jsonpath: pointer exceeds 64 MiB"))
+            ((fx= m n) (res/Ok tok))
+            (t (res/Ok (strbuf-to-str (escape-tok tok 0 0 n (strbuf-new m)))))))))
