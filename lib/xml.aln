@@ -1686,12 +1686,12 @@
                  (values 2 nil nil 0 0))))
             (t (values 2 nil nil 0 0)))))))
 
-  ;; Forward-order 7-param bounded direct-recursive child parser for hot phase (dr packs (depth<<8)|remk, single continuation).
+  ;; Forward-order 7-param bounded direct-recursive child parser for hot phase (dr packs (depth<<8)|rem-frames; bounded <=16 total frames for Wasm32).
   (def- parse-ns-sub ((env NsEnv) (i0 i64) (left0 i64) (rname str) (scope NsScope) (ca NsFast) (dr i64))
       -> (values i64 (list XmlNode) (list XmlNsElem) i64 i64)
-    (let ((s (nsenv-s env)) (n (nsenv-n env)) (remk (fxand dr 255)) (depth (fxshr dr 8)))
+    (let ((s (nsenv-s env)) (n (nsenv-n env)) (remf (fxand dr 255)) (depth (fxshr dr 8)))
       (cond
-        ((fx<= remk 0) (values 2 nil nil 0 0))
+        ((fx<= remf 0) (values 2 nil nil 0 0))
         ((fx>= i0 n) (values 0 nil nil 0 0))
         (t
          (bind (i left inod)
@@ -1734,8 +1734,8 @@
                                   (cond
                                     ((fx= knd 0) (values 0 nil nil 0 0))
                                     ((fx= knd 1) (let ((rw (XElem cn cattrs nil))) (values 1 rw (make-xmlnselem cxnm cxattrs nil rw) nx0 rem0)))
-                                    ((fx>= depth 22) (values 2 nil nil 0 0))
-                                    (t (bind (cs cr cn2 cend cl2) (parse-ns-sub env nx0 rem0 cn cloc ca (fxor (fxshl (fx+ depth 1) 8) 32))
+                                    ((or (fx>= depth 16) (fx<= remf 1)) (values 2 nil nil 0 0))
+                                    (t (bind (cs cr cn2 cend cl2) (parse-ns-sub env nx0 rem0 cn cloc ca (fxor (fxshl (fx+ depth 1) 8) (fx- remf 1)))
                                          (if (not (fx= cs 1)) (values cs nil nil 0 0)
                                            (let ((rw (XElem cn cattrs cr))) (values 1 rw (make-xmlnselem cxnm cxattrs cn2 rw) cend cl2))))))))))))))
                   (if (or (fx= ks 0) (fx= ks 2)) (values ks nil nil 0 0)
@@ -1776,7 +1776,7 @@
                           ((fx= knd 0) (values nil cn 0 0))
                           ((fx= knd 1) (let ((rw (XElem cn cattrs nil)))
                                          (parse-ns-root-hot env nx rem cur (cons rw rrev) (cons (make-xmlnselem cxnm cxattrs nil rw) nrev) ca)))
-                          (t (bind (cs cr cn2 cend cl2) (parse-ns-sub env nx rem cn cloc ca 544)
+                          (t (bind (cs cr cn2 cend cl2) (parse-ns-sub env nx rem cn cloc ca 528)
                                (cond
                                  ((fx= cs 1) (let ((rw (XElem cn cattrs cr)))
                                                (parse-ns-root-hot env cend cl2 cur (cons rw rrev) (cons (make-xmlnselem cxnm cxattrs cn2 rw) nrev) ca)))
