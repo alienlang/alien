@@ -238,6 +238,204 @@ static void test_slab_validator() {
     {
         AD_CHECK(ad_validate_slab_plan(&mc, &rc, &plan, 1024LL * 1024LL, err, sizeof(err)) == AD_ERR_OOM, "budget overflow returns OOM");
     }
+    /* Negative/overflowing AdModelConfig dims & dynamic-shift int32 subtraction overflow */
+    {
+        AdModelConfig bad_mc = mc;
+        bad_mc.hidden_dim = -1;
+        uint64_t req[AD_REG_COUNT] {};
+        AD_CHECK(!ad::compute_required_region_sizes(&bad_mc, &rc, req), "negative hidden_dim rejected by size calc");
+        AD_CHECK(ad_validate_slab_plan(&bad_mc, &rc, &plan, budget, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "negative hidden_dim rejected by ad_validate_slab_plan");
+
+        AdModelConfig ovf_mc = mc;
+        ovf_mc.num_heads = 1073741824;
+        ovf_mc.head_dim = 1073741824;
+        ovf_mc.hidden_dim = 1073741824;
+        AD_CHECK(!ad::compute_required_region_sizes(&ovf_mc, &rc, req), "uint64 wraparound in NH*HD rejected");
+        AD_CHECK(ad_validate_slab_plan(&ovf_mc, &rc, &plan, budget, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "mismatched NH*HD != hidden_dim rejected");
+
+        AdModelConfig mis_mc = mc;
+        mis_mc.hidden_dim = 2048; /* 24 * 128 = 3072 != 2048 */
+        AD_CHECK(ad::validate_run_config(&mis_mc, &rc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "validate_run_config rejects hidden_dim != num_heads * head_dim");
+
+        /* Negative NH/HD sign cancellation ((-1)*(-3072) == 3072) & zero dims rejected */
+        AdModelConfig sign_mc = mc;
+        sign_mc.num_heads = -1;
+        sign_mc.head_dim = -3072;
+        sign_mc.hidden_dim = 3072;
+        AD_CHECK(ad::validate_run_config(&sign_mc, &rc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "validate_run_config rejects negative num_heads & head_dim with positive product");
+        AD_CHECK(!ad::compute_required_region_sizes(&sign_mc, &rc, req),
+                 "compute_required_region_sizes rejects negative num_heads & head_dim");
+        sign_mc.num_heads = 0;
+        sign_mc.head_dim = 0;
+        sign_mc.hidden_dim = 0;
+        AD_CHECK(ad::validate_run_config(&sign_mc, &rc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "validate_run_config rejects zero hidden_dim/num_heads/head_dim");
+        AD_CHECK(!ad::compute_required_region_sizes(&sign_mc, &rc, req),
+                 "compute_required_region_sizes rejects zero hidden_dim/num_heads/head_dim");
+
+        /* has_text_encoders must be 0 or 1 */
+        AdModelConfig te_mc = mc;
+        te_mc.has_text_encoders = 2;
+        AD_CHECK(ad::validate_run_config(&te_mc, &rc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "validate_run_config rejects has_text_encoders=2");
+        te_mc.has_text_encoders = -1;
+        AD_CHECK(ad::validate_run_config(&te_mc, &rc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "validate_run_config rejects has_text_encoders=-1");
+        te_mc.has_text_encoders = 0;
+        AD_CHECK(ad::validate_run_config(&te_mc, &rc, err, sizeof(err)) == AD_OK,
+                 "validate_run_config accepts has_text_encoders=0");
+        te_mc.has_text_encoders = 1;
+        AD_CHECK(ad::validate_run_config(&te_mc, &rc, err, sizeof(err)) == AD_OK,
+                 "validate_run_config accepts has_text_encoders=1");
+
+        /* compute_required_region_sizes early-guard contract on every invalid parameter */
+        AD_CHECK(!ad::compute_required_region_sizes(nullptr, &rc, req), "null mc rejected");
+        AD_CHECK(!ad::compute_required_region_sizes(&mc, nullptr, req), "null rc rejected");
+        {
+            AdModelConfig m0 = mc; m0.num_heads = 0;
+            AD_CHECK(!ad::compute_required_region_sizes(&m0, &rc, req), "num_heads=0 rejected");
+            AdModelConfig m1 = mc; m1.head_dim = 0;
+            AD_CHECK(!ad::compute_required_region_sizes(&m1, &rc, req), "head_dim=0 rejected");
+            AdRunConfig r0 = rc; r0.batch_size = 0;
+            AD_CHECK(!ad::compute_required_region_sizes(&mc, &r0, req), "batch_size=0 rejected");
+            AdRunConfig r1 = rc; r1.height = 0;
+            AD_CHECK(!ad::compute_required_region_sizes(&mc, &r1, req), "height=0 rejected");
+            AdRunConfig r2 = rc; r2.width = 0;
+            AD_CHECK(!ad::compute_required_region_sizes(&mc, &r2, req), "width=0 rejected");
+            AdRunConfig r3 = rc; r3.txt_len = -1;
+            AD_CHECK(!ad::compute_required_region_sizes(&mc, &r3, req), "txt_len=-1 rejected");
+        }
+
+        /* Exact golden region-size verification across FLUX (te=1/0, short txt) & DiT (DPM2M/DDIM) */
+        {
+            auto check_golden_regions = [&](const AdModelConfig& gmc, const AdRunConfig& grc, const char* tag) {
+                uint64_t got[AD_REG_COUNT] {};
+                AD_CHECK(ad::compute_required_region_sizes(&gmc, &grc, got), tag);
+                const bool is_flux = (gmc.arch == AD_ARCH_FLUX);
+                const uint64_t B = static_cast<uint64_t>(grc.batch_size);
+                const uint64_t H = static_cast<uint64_t>(grc.height);
+                const uint64_t W = static_cast<uint64_t>(grc.width);
+                const uint64_t H_lat = H / 8ULL, W_lat = W / 8ULL;
+                const uint64_t C_lat = is_flux ? 16ULL : 4ULL;
+                const uint64_t B_eff = is_flux ? B : (2ULL * B);
+                const uint64_t S_img = (H_lat / 2ULL) * (W_lat / 2ULL);
+                const uint64_t S_txt = is_flux ? static_cast<uint64_t>(grc.txt_len) : 0ULL;
+                const uint64_t S_tot = S_img + S_txt;
+                const uint64_t D = static_cast<uint64_t>(gmc.hidden_dim);
+                const uint64_t NH = static_cast<uint64_t>(gmc.num_heads);
+                const uint64_t HD = static_cast<uint64_t>(gmc.head_dim);
+                const uint64_t lat = B * C_lat * H_lat * W_lat;
+                const uint64_t S_te = std::max<uint64_t>(77ULL, S_txt);
+                uint64_t want[AD_REG_COUNT] {};
+                want[AD_REG_Z0] = lat * 4ULL;
+                want[AD_REG_LAT_F32] = lat * 4ULL;
+                want[AD_REG_LAT_BF16] = lat * 2ULL;
+                want[AD_REG_PROMPT_EMBEDS] = is_flux ? (B * S_txt * 4096ULL * 2ULL) : 0ULL;
+                want[AD_REG_POOLED_EMBEDS] = is_flux ? (B * 768ULL * 2ULL) : 0ULL;
+                want[AD_REG_CLASS_IDS] = is_flux ? 0ULL : (B_eff * 4ULL);
+                want[AD_REG_ROPE_COS] = is_flux ? (S_tot * 64ULL * 4ULL) : 0ULL;
+                want[AD_REG_ROPE_SIN] = is_flux ? (S_tot * 64ULL * 4ULL) : 0ULL;
+                want[AD_REG_POS_EMB] = is_flux ? 0ULL : (S_img * D * 2ULL);
+                want[AD_REG_SCHED_TABLES] = sizeof(AdScheduleTables);
+                want[AD_REG_STEP_IDX] = 256ULL;
+                want[AD_REG_CUBLAS_WS] = 32ULL * 1024ULL * 1024ULL;
+                want[AD_REG_GEMM_F32_STRIP] = 16ULL * 1024ULL * 1024ULL;
+                want[AD_REG_RGB8_OUT] = B * H * W * 3ULL;
+                want[AD_REG_RAW_MODEL_OUT] = is_flux ? (lat * 4ULL) : (B_eff * 8ULL * H_lat * W_lat * 4ULL);
+                want[AD_REG_CFG_EPS] = is_flux ? 0ULL : (lat * 4ULL);
+                want[AD_REG_DPM_PREV_X0] = (!is_flux && grc.sched_kind == AD_SCHED_DPM2M) ? (lat * 4ULL) : 0ULL;
+                if (is_flux && gmc.has_text_encoders) {
+                    want[AD_REG_TXT_TOK_IDS] = B * (77ULL + S_txt) * 4ULL;
+                    want[AD_REG_TXT_HIDDEN] = B * S_te * 4096ULL * 2ULL;
+                    want[AD_REG_TXT_QKV] = B * S_te * 3ULL * 4096ULL * 2ULL;
+                    want[AD_REG_TXT_ATTN_OUT] = B * S_te * 4096ULL * 2ULL;
+                    want[AD_REG_TXT_FFN_A] = B * S_te * 10240ULL * 2ULL;
+                    want[AD_REG_TXT_FFN_B] = B * S_te * 10240ULL * 2ULL;
+                    want[AD_REG_T5_BUCKET_LUT] = 2ULL * S_txt;
+                }
+                want[AD_REG_TXT_STREAM] = is_flux ? (B * S_txt * D * 2ULL) : 0ULL;
+                want[AD_REG_IMG_STREAM] = B_eff * S_img * D * 2ULL;
+                want[AD_REG_JOINT_HIDDEN] = B_eff * S_tot * D * 2ULL;
+                want[AD_REG_NORM_TMP] = B_eff * S_tot * D * 2ULL;
+                want[AD_REG_QKV_BUF] = B_eff * (is_flux ? S_tot : S_img) * 3ULL * D * 2ULL;
+                want[AD_REG_Q_PACK] = B_eff * S_tot * NH * HD * 2ULL;
+                want[AD_REG_K_PACK] = want[AD_REG_Q_PACK];
+                want[AD_REG_V_PACK] = want[AD_REG_Q_PACK];
+                want[AD_REG_ATTN_MLP_CAT] = is_flux ? (B_eff * S_tot * 3ULL * D * 2ULL) : (B_eff * S_img * D * 2ULL);
+                want[AD_REG_FF_HIDDEN] = B_eff * S_tot * 4ULL * D * 2ULL;
+                want[AD_REG_MOD_PARAMS] = is_flux ? (B_eff * 12ULL * D * 2ULL) : (B_eff * 6ULL * D * 2ULL);
+                want[AD_REG_TEMB] = B_eff * D * 2ULL;
+                want[AD_REG_VAE_PING] = B * H * W * 256ULL * 2ULL;
+                want[AD_REG_VAE_PONG] = std::max(B * (H / 2ULL) * (W / 2ULL) * 512ULL * 2ULL, B * H * W * 128ULL * 2ULL);
+                want[AD_REG_VAE_RES] = want[AD_REG_VAE_PONG];
+                uint64_t S_vae = H_lat * W_lat;
+                want[AD_REG_VAE_IM2COL] = std::max<uint64_t>(48ULL * 1024ULL * 1024ULL, S_vae * 1536ULL * 2ULL);
+                want[AD_REG_VAE_ATTN_SCRATCH] = std::min<uint64_t>(256ULL, S_vae) * S_vae * 6ULL;
+                want[AD_REG_VAE_GN_STATS] = 4ULL * 1024ULL * 1024ULL;
+                want[AD_REG_VAE_OUT] = B * H * W * 3ULL * 2ULL;
+                for (int r = 0; r < AD_REG_COUNT; ++r) {
+                    AD_CHECK(got[r] == want[r], tag);
+                }
+            };
+            check_golden_regions(mc, rc, "golden FLUX te=1");
+            AdModelConfig f_note = mc; f_note.has_text_encoders = 0;
+            check_golden_regions(f_note, rc, "golden FLUX te=0");
+            AdRunConfig f_short = rc; f_short.txt_len = 32;
+            check_golden_regions(mc, f_short, "golden FLUX te=1 short txt");
+            AdRunConfig f_dpm = rc; f_dpm.sched_kind = AD_SCHED_DPM2M;
+            check_golden_regions(mc, f_dpm, "golden FLUX DPM_PREV_X0=0");
+
+            AdModelConfig dmc {};
+            dmc.abi_version = AD_ABI_VERSION;
+            dmc.arch = AD_ARCH_DIT;
+            dmc.quant_mode = AD_QUANT_BF16;
+            dmc.has_text_encoders = 0;
+            dmc.num_layers = 28;
+            dmc.num_heads = 16;
+            dmc.head_dim = 72;
+            dmc.hidden_dim = 1152;
+            dmc.num_classes = 1000;
+            dmc.num_train_timesteps = 1000;
+            AdRunConfig drc {};
+            drc.abi_version = AD_ABI_VERSION;
+            drc.height = 256;
+            drc.width = 256;
+            drc.batch_size = 2;
+            drc.txt_len = 0;
+            drc.num_steps = 25;
+            drc.sched_kind = AD_SCHED_DPM2M;
+            check_golden_regions(dmc, drc, "golden DiT DPM2M");
+            drc.sched_kind = AD_SCHED_DDIM;
+            check_golden_regions(dmc, drc, "golden DiT DDIM");
+        }
+
+        AdModelConfig seq_mc = mc;
+        seq_mc.use_dynamic_shifting = 1;
+        seq_mc.max_image_seq_len = std::numeric_limits<int32_t>::max();
+        seq_mc.base_image_seq_len = -1;
+        AD_CHECK(ad::validate_run_config(&seq_mc, &rc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "int32 max_image_seq_len - base_image_seq_len overflow rejected without UB");
+        seq_mc.base_image_seq_len = 0;
+        seq_mc.max_image_seq_len = 4096;
+        AD_CHECK(ad::validate_run_config(&seq_mc, &rc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "base_image_seq_len=0 rejected");
+        seq_mc.base_image_seq_len = 256;
+        seq_mc.max_image_seq_len = 256;
+        AD_CHECK(ad::validate_run_config(&seq_mc, &rc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "equal max_image_seq_len == base_image_seq_len rejected");
+        seq_mc.max_image_seq_len = 4096;
+        seq_mc.sched_base_shift = std::numeric_limits<double>::quiet_NaN();
+        AD_CHECK(ad::validate_run_config(&seq_mc, &rc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "NaN sched_base_shift rejected");
+        seq_mc.sched_base_shift = 0.5;
+        seq_mc.sched_max_shift = std::numeric_limits<double>::infinity();
+        AD_CHECK(ad::validate_run_config(&seq_mc, &rc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "Inf sched_max_shift rejected");
+    }
 }
 
 static void test_schedule_and_run_cfg_validator() {
@@ -417,6 +615,9 @@ static void test_safetensors_and_path_hygiene() {
         std::set<std::string> sh;
         AD_CHECK(ad::parse_shard_index_json(rfd.fd, "bad.index.json", &wm, &sh, err, sizeof(err)) == AD_ERR_SAFETENSORS,
                  "shard ../ traversal rejected");
+        write_str(root + "/nul.index.json", "{\"weight_map\":{\"a\":\"ok.safetensors\\u0000/../escape\"}}");
+        AD_CHECK(ad::parse_shard_index_json(rfd.fd, "nul.index.json", &wm, &sh, err, sizeof(err)) == AD_ERR_SAFETENSORS,
+                 "shard embedded NUL rejected");
     }
 
     /* 10. Intermediate directory symlink, no-writer FIFO, and tokenizer ad_ffi_read_model_file confinement (R15-S2) */
@@ -503,6 +704,136 @@ static void test_safetensors_and_path_hygiene() {
             "\"patch_size\":1,\"guidance_embeds\":true,\"axes_dims_rope\":[16,56,56]}");
         AD_CHECK(ad::load_and_validate_model_config(mdir.c_str(), AD_ARCH_FLUX, AD_QUANT_BF16, 0, &mc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
                  "wrong descriptor topology hidden_dim=2048 rejected");
+
+        /* 64->32 truncation bypass (positive & negative) on axes_dims_rope and block_out_channels rejected */
+        {
+            int32_t i32_out = 0;
+            AD_CHECK(ad::checked_i64_to_i32(std::numeric_limits<int32_t>::min(), &i32_out), "INT32_MIN accepted");
+            AD_CHECK(!ad::checked_i64_to_i32(static_cast<int64_t>(std::numeric_limits<int32_t>::min()) - 1LL, &i32_out), "INT32_MIN-1 rejected");
+            AD_CHECK(ad::checked_i64_to_i32(std::numeric_limits<int32_t>::max(), &i32_out), "INT32_MAX accepted");
+            AD_CHECK(!ad::checked_i64_to_i32(static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 1LL, &i32_out), "INT32_MAX+1 rejected");
+            float f32_out = 0.0f;
+            const double d_flt_max = static_cast<double>(std::numeric_limits<float>::max());
+            AD_CHECK(ad::checked_f64_to_f32(d_flt_max, &f32_out), "+FLT_MAX accepted");
+            AD_CHECK(ad::checked_f64_to_f32(-d_flt_max, &f32_out), "-FLT_MAX accepted");
+            AD_CHECK(!ad::checked_f64_to_f32(3.5e38, &f32_out), ">FLT_MAX rejected");
+            AD_CHECK(!ad::checked_f64_to_f32(-3.5e38, &f32_out), "<-FLT_MAX rejected");
+            AD_CHECK(!ad::checked_f64_to_f32(-1e300, &f32_out), "-1e300 rejected");
+            AD_CHECK(!ad::checked_f64_to_f32(std::numeric_limits<double>::quiet_NaN(), &f32_out), "NaN rejected");
+            AD_CHECK(!ad::checked_f64_to_f32(std::numeric_limits<double>::infinity(), &f32_out), "+Inf rejected");
+        }
+        write_str(mdir + "/transformer/config.json",
+            "{\"num_layers\":8,\"num_single_layers\":38,\"num_attention_heads\":24,\"attention_head_dim\":128,"
+            "\"in_channels\":64,\"joint_attention_dim\":4096,\"pooled_projection_dim\":768,"
+            "\"patch_size\":1,\"guidance_embeds\":true,\"axes_dims_rope\":[4294967312,56,56]}");
+        AD_CHECK(ad::load_and_validate_model_config(mdir.c_str(), AD_ARCH_FLUX, AD_QUANT_BF16, 0, &mc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "axes_dims_rope positive 64->32 truncation rejected");
+        write_str(mdir + "/transformer/config.json",
+            "{\"num_layers\":8,\"num_single_layers\":38,\"num_attention_heads\":24,\"attention_head_dim\":128,"
+            "\"in_channels\":64,\"joint_attention_dim\":4096,\"pooled_projection_dim\":768,"
+            "\"patch_size\":1,\"guidance_embeds\":true,\"axes_dims_rope\":[-4294967280,56,56]}");
+        AD_CHECK(ad::load_and_validate_model_config(mdir.c_str(), AD_ARCH_FLUX, AD_QUANT_BF16, 0, &mc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "axes_dims_rope negative 64->32 truncation rejected");
+        write_str(mdir + "/transformer/config.json", good_xf);
+
+        write_str(mdir + "/vae/config.json",
+            "{\"latent_channels\":16,\"layers_per_block\":2,\"norm_num_groups\":32,"
+            "\"block_out_channels\":[4294967424,256,512,512],\"use_post_quant_conv\":false,"
+            "\"scaling_factor\":0.3611,\"shift_factor\":0.1159}");
+        AD_CHECK(ad::load_and_validate_model_config(mdir.c_str(), AD_ARCH_FLUX, AD_QUANT_BF16, 0, &mc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "FLUX block_out_channels positive 64->32 truncation rejected");
+        write_str(mdir + "/vae/config.json",
+            "{\"latent_channels\":16,\"layers_per_block\":2,\"norm_num_groups\":32,"
+            "\"block_out_channels\":[-4294967168,256,512,512],\"use_post_quant_conv\":false,"
+            "\"scaling_factor\":0.3611,\"shift_factor\":0.1159}");
+        AD_CHECK(ad::load_and_validate_model_config(mdir.c_str(), AD_ARCH_FLUX, AD_QUANT_BF16, 0, &mc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "FLUX block_out_channels negative 64->32 truncation rejected");
+
+        /* double -> float overflow & exact FLT_MAX boundary on FLUX & DiT */
+        write_str(mdir + "/vae/config.json",
+            "{\"latent_channels\":16,\"layers_per_block\":2,\"norm_num_groups\":32,"
+            "\"block_out_channels\":[128,256,512,512],\"use_post_quant_conv\":false,"
+            "\"scaling_factor\":1e300,\"shift_factor\":0.0}");
+        AD_CHECK(ad::load_and_validate_model_config(mdir.c_str(), AD_ARCH_FLUX, AD_QUANT_BF16, 0, &mc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "FLUX vae scaling_factor=1e300 overflow rejected");
+        write_str(mdir + "/vae/config.json",
+            "{\"latent_channels\":16,\"layers_per_block\":2,\"norm_num_groups\":32,"
+            "\"block_out_channels\":[128,256,512,512],\"use_post_quant_conv\":false,"
+            "\"scaling_factor\":0.0,\"shift_factor\":0.0}");
+        AD_CHECK(ad::load_and_validate_model_config(mdir.c_str(), AD_ARCH_FLUX, AD_QUANT_BF16, 0, &mc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "FLUX vae scaling_factor=0 rejected");
+        write_str(mdir + "/vae/config.json",
+            "{\"latent_channels\":16,\"layers_per_block\":2,\"norm_num_groups\":32,"
+            "\"block_out_channels\":[128,256,512,512],\"use_post_quant_conv\":false,"
+            "\"scaling_factor\":0.3611,\"shift_factor\":1e300}");
+        AD_CHECK(ad::load_and_validate_model_config(mdir.c_str(), AD_ARCH_FLUX, AD_QUANT_BF16, 0, &mc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "FLUX vae shift_factor=1e300 overflow rejected");
+        write_str(mdir + "/vae/config.json",
+            "{\"latent_channels\":16,\"layers_per_block\":2,\"norm_num_groups\":32,"
+            "\"block_out_channels\":[128,256,512,512],\"use_post_quant_conv\":false,"
+            "\"scaling_factor\":0.3611,\"shift_factor\":-1e300}");
+        AD_CHECK(ad::load_and_validate_model_config(mdir.c_str(), AD_ARCH_FLUX, AD_QUANT_BF16, 0, &mc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "FLUX vae shift_factor=-1e300 overflow rejected");
+        write_str(mdir + "/vae/config.json",
+            "{\"latent_channels\":16,\"layers_per_block\":2,\"norm_num_groups\":32,"
+            "\"block_out_channels\":[128,256,512,512],\"use_post_quant_conv\":false,"
+            "\"scaling_factor\":0.3611,\"shift_factor\":3.4028234663852886e+38}");
+        AD_CHECK(ad::load_and_validate_model_config(mdir.c_str(), AD_ARCH_FLUX, AD_QUANT_BF16, 0, &mc, err, sizeof(err)) == AD_OK,
+                 "FLUX vae shift_factor=+FLT_MAX accepted");
+        write_str(mdir + "/vae/config.json", good_vae);
+
+        /* DiT 64->32 truncation (positive & negative), norm_eps <= 0 & double->float overflow */
+        std::string ddir = root + "/dit_cfg";
+        ::mkdir(ddir.c_str(), 0755);
+        ::mkdir((ddir + "/transformer").c_str(), 0755);
+        ::mkdir((ddir + "/vae").c_str(), 0755);
+        ::mkdir((ddir + "/scheduler").c_str(), 0755);
+        const std::string dit_xf =
+            "{\"num_layers\":28,\"num_attention_heads\":16,\"attention_head_dim\":72,"
+            "\"in_channels\":4,\"out_channels\":8,\"patch_size\":2,\"sample_size\":32,\"num_embeds_ada_norm\":1000}";
+        const std::string dit_vae =
+            "{\"latent_channels\":4,\"layers_per_block\":2,\"norm_num_groups\":32,"
+            "\"block_out_channels\":[128,256,512,512],\"use_post_quant_conv\":true,"
+            "\"scaling_factor\":0.18215,\"shift_factor\":0.0}";
+        write_str(ddir + "/transformer/config.json", dit_xf);
+        write_str(ddir + "/vae/config.json",
+            "{\"latent_channels\":4,\"layers_per_block\":2,\"norm_num_groups\":32,"
+            "\"block_out_channels\":[4294967424,256,512,512],\"use_post_quant_conv\":true,"
+            "\"scaling_factor\":0.18215,\"shift_factor\":0.0}");
+        write_str(ddir + "/scheduler/scheduler_config.json", "{\"num_train_timesteps\":1000}");
+        AD_CHECK(ad::load_and_validate_model_config(ddir.c_str(), AD_ARCH_DIT, AD_QUANT_BF16, 0, &mc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "DiT block_out_channels positive 64->32 truncation rejected");
+        write_str(ddir + "/vae/config.json",
+            "{\"latent_channels\":4,\"layers_per_block\":2,\"norm_num_groups\":32,"
+            "\"block_out_channels\":[-4294967168,256,512,512],\"use_post_quant_conv\":true,"
+            "\"scaling_factor\":0.18215,\"shift_factor\":0.0}");
+        AD_CHECK(ad::load_and_validate_model_config(ddir.c_str(), AD_ARCH_DIT, AD_QUANT_BF16, 0, &mc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "DiT block_out_channels negative 64->32 truncation rejected");
+        write_str(ddir + "/vae/config.json",
+            "{\"latent_channels\":4,\"layers_per_block\":2,\"norm_num_groups\":32,"
+            "\"block_out_channels\":[128,256,512,512],\"use_post_quant_conv\":true,"
+            "\"scaling_factor\":0.0,\"shift_factor\":0.0}");
+        AD_CHECK(ad::load_and_validate_model_config(ddir.c_str(), AD_ARCH_DIT, AD_QUANT_BF16, 0, &mc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "DiT vae scaling_factor=0 rejected");
+        write_str(ddir + "/vae/config.json", dit_vae);
+        write_str(ddir + "/transformer/config.json",
+            "{\"num_layers\":28,\"num_attention_heads\":16,\"attention_head_dim\":72,"
+            "\"in_channels\":4,\"out_channels\":8,\"patch_size\":2,\"sample_size\":32,\"num_embeds_ada_norm\":1000,\"norm_eps\":1e300}");
+        AD_CHECK(ad::load_and_validate_model_config(ddir.c_str(), AD_ARCH_DIT, AD_QUANT_BF16, 0, &mc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "DiT norm_eps=1e300 overflow rejected");
+        write_str(ddir + "/transformer/config.json",
+            "{\"num_layers\":28,\"num_attention_heads\":16,\"attention_head_dim\":72,"
+            "\"in_channels\":4,\"out_channels\":8,\"patch_size\":2,\"sample_size\":32,\"num_embeds_ada_norm\":1000,\"norm_eps\":0.0}");
+        AD_CHECK(ad::load_and_validate_model_config(ddir.c_str(), AD_ARCH_DIT, AD_QUANT_BF16, 0, &mc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "DiT norm_eps=0 rejected");
+        write_str(ddir + "/transformer/config.json",
+            "{\"num_layers\":28,\"num_attention_heads\":16,\"attention_head_dim\":72,"
+            "\"in_channels\":4,\"out_channels\":8,\"patch_size\":2,\"sample_size\":32,\"num_embeds_ada_norm\":1000,\"norm_eps\":-1e-6}");
+        AD_CHECK(ad::load_and_validate_model_config(ddir.c_str(), AD_ARCH_DIT, AD_QUANT_BF16, 0, &mc, err, sizeof(err)) == AD_ERR_INVALID_ARG,
+                 "DiT norm_eps<0 rejected");
+        write_str(ddir + "/transformer/config.json", dit_xf);
+        AD_CHECK(ad::load_and_validate_model_config(ddir.c_str(), AD_ARCH_DIT, AD_QUANT_BF16, 0, &mc, err, sizeof(err)) == AD_OK,
+                 "valid DiT config accepted");
 
         /* 12. Ambiguous single-file + sharded-index checkpoint directory rejected fail-closed */
         std::string amb = root + "/amb_comp";

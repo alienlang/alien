@@ -2,7 +2,7 @@
 ;; Complete UAX #15 NFC/NFKC + General Categories (\p{L}, \p{N}, \s) + .lower()
 ;; covering all 1,114,112 scalar values U+0000..U+10FFFF with zero approximations.
 (module diff_unicode_tables
-  (export uni-utf8-len uni-utf8-cp uni-is-letter uni-is-number uni-is-space
+  (export uni-utf8-len uni-utf8-next uni-utf8-cp uni-is-letter uni-is-number uni-is-space
           uni-next-grapheme uni-ccc uni-push-cp! uni-push-lower! uni-compose-pair
           uni-nfc-str uni-nfkc-str uni-nfc-with-offs uni-nfkc-with-offs)
 
@@ -57,29 +57,67 @@
          (fx+ (fx* (hex2 s (fx+ off 2)) 256)
               (hex2 s (fx+ off 4)))))
 
+  (def- is-cont ((b i64)) -> bool
+    (fx= (fxand b 192) 128))
+
   (def uni-utf8-len ((b i64)) -> i64
     (cond
       ((fx< b 128) 1)
+      ((fx< b 194) 1)
       ((fx< b 224) 2)
       ((fx< b 240) 3)
-      (t 4)))
+      ((fx< b 245) 4)
+      (t 1)))
+
+  (def- utf8-valid-len ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) 0
+      (let ((b0 (byte s i)))
+        (cond
+          ((fx< b0 128) 1)
+          ((fx< b0 194) 0)
+          ((fx< b0 224)
+            (if (and (fx< (fx+ i 1) n) (is-cont (byte s (fx+ i 1)))) 2 0))
+          ((fx< b0 240)
+            (if (fx< (fx+ i 2) n)
+              (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
+                (if (and (is-cont b1) (is-cont b2)
+                         (or (not (fx= b0 224)) (fx>= b1 160))
+                         (or (not (fx= b0 237)) (fx<= b1 159)))
+                  3 0))
+              0))
+          ((fx< b0 245)
+            (if (fx< (fx+ i 3) n)
+              (let ((b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))) (b3 (byte s (fx+ i 3))))
+                (if (and (is-cont b1) (is-cont b2) (is-cont b3)
+                         (or (not (fx= b0 240)) (fx>= b1 144))
+                         (or (not (fx= b0 244)) (fx<= b1 143)))
+                  4 0))
+              0))
+          (t 0)))))
+
+  (def uni-utf8-next ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((vl (utf8-valid-len s i n)))
+        (fx+ i (if (fx> vl 0) vl 1)))))
 
   (def uni-utf8-cp ((s str) (i i64) (n i64)) -> i64
-    (let ((b0 (byte s i)))
-      (cond
-        ((fx< b0 128) b0)
-        ((and (fx< b0 224) (fx< (fx+ i 1) n))
-          (fx+ (fx* (fxand b0 31) 64) (fxand (byte s (fx+ i 1)) 63)))
-        ((and (fx< b0 240) (fx< (fx+ i 2) n))
-          (fx+ (fx* (fxand b0 15) 4096)
-               (fx+ (fx* (fxand (byte s (fx+ i 1)) 63) 64)
-                    (fxand (byte s (fx+ i 2)) 63))))
-        ((fx< (fx+ i 3) n)
-          (fx+ (fx* (fxand b0 7) 262144)
-               (fx+ (fx* (fxand (byte s (fx+ i 1)) 63) 4096)
-                    (fx+ (fx* (fxand (byte s (fx+ i 2)) 63) 64)
-                         (fxand (byte s (fx+ i 3)) 63)))))
-        (t b0))))
+    (if (fx>= i n) 65533
+      (let ((vl (utf8-valid-len s i n))
+            (b0 (byte s i)))
+        (cond
+          ((fx= vl 1) b0)
+          ((fx= vl 2)
+            (fx+ (fx* (fxand b0 31) 64) (fxand (byte s (fx+ i 1)) 63)))
+          ((fx= vl 3)
+            (fx+ (fx* (fxand b0 15) 4096)
+                 (fx+ (fx* (fxand (byte s (fx+ i 1)) 63) 64)
+                      (fxand (byte s (fx+ i 2)) 63))))
+          ((fx= vl 4)
+            (fx+ (fx* (fxand b0 7) 262144)
+                 (fx+ (fx* (fxand (byte s (fx+ i 1)) 63) 4096)
+                      (fx+ (fx* (fxand (byte s (fx+ i 2)) 63) 64)
+                           (fxand (byte s (fx+ i 3)) 63)))))
+          (t 65533)))))
 
   (def- in-ranges-go ((tbl str) (cp i64) (lo i64) (hi i64)) -> bool
     (if (fx> lo hi) nil
@@ -160,8 +198,7 @@
   (def- next-grapheme-go ((s str) (j i64) (n i64) (pcat i64) (ep i64) (incb i64) (ri-odd bool)) -> i64
     (if (fx>= j n) n
       (let* ((cp (uni-utf8-cp s j n))
-             (cl (uni-utf8-len (byte s j)))
-             (nxt (if (fx> (fx+ j cl) n) n (fx+ j cl)))
+             (nxt (uni-utf8-next s j n))
              (ccat (gcb-cat cp)))
         (if (not (gcb-join-p pcat ccat ep incb ri-odd cp))
           j
@@ -171,8 +208,7 @@
   (def uni-next-grapheme ((s str) (i i64) (n i64)) -> i64
     (if (fx>= i n) n
       (let* ((cp (uni-utf8-cp s i n))
-             (cl (uni-utf8-len (byte s i)))
-             (nxt (if (fx> (fx+ i cl) n) n (fx+ i cl)))
+             (nxt (uni-utf8-next s i n))
              (cat (gcb-cat cp)))
         (next-grapheme-go s nxt n cat (ep-step 0 cp cat) (incb-step 0 cp) (fx= cat 6)))))
 
@@ -208,23 +244,24 @@
       (push-slice-go (strbuf-push-byte! sb (byte s i)) s (fx+ i 1) end)))
 
   (def uni-push-cp! ((sb strbuf) (cp i64)) -> strbuf
-    (cond
-      ((fx< cp 128) (strbuf-push-byte! sb cp))
-      ((fx< cp 2048)
-        (let* ((sb1 (strbuf-push-byte! sb (fx+ 192 (fx/ cp 64))))
-               (sb2 (strbuf-push-byte! sb1 (fx+ 128 (fxand cp 63)))))
-          sb2))
-      ((fx< cp 65536)
-        (let* ((sb1 (strbuf-push-byte! sb (fx+ 224 (fx/ cp 4096))))
-               (sb2 (strbuf-push-byte! sb1 (fx+ 128 (fxand (fx/ cp 64) 63))))
-               (sb3 (strbuf-push-byte! sb2 (fx+ 128 (fxand cp 63)))))
-          sb3))
-      (t
-        (let* ((sb1 (strbuf-push-byte! sb (fx+ 240 (fx/ cp 262144))))
-               (sb2 (strbuf-push-byte! sb1 (fx+ 128 (fxand (fx/ cp 4096) 63))))
-               (sb3 (strbuf-push-byte! sb2 (fx+ 128 (fxand (fx/ cp 64) 63))))
-               (sb4 (strbuf-push-byte! sb3 (fx+ 128 (fxand cp 63)))))
-          sb4))))
+    (let ((c (if (or (fx< cp 0) (fx> cp 1114111) (and (fx>= cp 55296) (fx<= cp 57343))) 65533 cp)))
+      (cond
+        ((fx< c 128) (strbuf-push-byte! sb c))
+        ((fx< c 2048)
+          (let* ((sb1 (strbuf-push-byte! sb (fx+ 192 (fx/ c 64))))
+                 (sb2 (strbuf-push-byte! sb1 (fx+ 128 (fxand c 63)))))
+            sb2))
+        ((fx< c 65536)
+          (let* ((sb1 (strbuf-push-byte! sb (fx+ 224 (fx/ c 4096))))
+                 (sb2 (strbuf-push-byte! sb1 (fx+ 128 (fxand (fx/ c 64) 63))))
+                 (sb3 (strbuf-push-byte! sb2 (fx+ 128 (fxand c 63)))))
+            sb3))
+        (t
+          (let* ((sb1 (strbuf-push-byte! sb (fx+ 240 (fx/ c 262144))))
+                 (sb2 (strbuf-push-byte! sb1 (fx+ 128 (fxand (fx/ c 4096) 63))))
+                 (sb3 (strbuf-push-byte! sb2 (fx+ 128 (fxand (fx/ c 64) 63))))
+                 (sb4 (strbuf-push-byte! sb3 (fx+ 128 (fxand c 63)))))
+            sb4)))))
 
   (def uni-push-lower! ((sb strbuf) (cp i64) (s str) (i i64) (end i64)) -> strbuf
     (let ((hit (map-find-go (tbl-lo-idx) cp 0 (fx- (tbl-lo-n) 1))))
@@ -285,8 +322,7 @@
   (def- decomp-str-go ((s str) (i i64) (n i64) (compat bool) (acc (pvec i64))) -> (pvec i64)
     (if (fx>= i n) acc
       (let* ((cp (uni-utf8-cp s i n))
-             (cl (uni-utf8-len (byte s i)))
-             (nxt (if (fx> (fx+ i cl) n) n (fx+ i cl))))
+             (nxt (uni-utf8-next s i n)))
         (decomp-str-go s nxt n compat (push-decomp-cp cp compat acc)))))
 
   ;; UAX #15 Canonical Ordering: O(n + k log k) stable merge sort over contiguous ccc > 0 runs
@@ -313,10 +349,10 @@
         (ccc-merge-go ls rs '()))))
 
   (def- ccc-scan-run-end ((v (pvec i64)) (i i64) (n i64)) -> i64
-    (if (fx>= i n) i
-      (if (fx> (uni-ccc (pvec-ref v i)) 0)
-        (ccc-scan-run-end v (fx+ i 1) n)
-        i)))
+    (cond
+      ((fx>= i n) i)
+      ((fx> (uni-ccc (pvec-ref v i)) 0) (ccc-scan-run-end v (fx+ i 1) n))
+      (t i)))
 
   (def- ccc-collect-run ((v (pvec i64)) (i i64) (end i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (fx>= i end) (ccc-rev-go acc '())
@@ -423,23 +459,22 @@
 
   (def- collect-char-offs-go ((s str) (offs (pvec i64)) (i i64) (n i64) (acc (pvec i64))) -> (pvec i64)
     (if (fx>= i n) acc
-      (let* ((cl (uni-utf8-len (byte s i)))
-             (nxt (if (fx> (fx+ i cl) n) n (fx+ i cl))))
+      (let ((nxt (uni-utf8-next s i n)))
         (collect-char-offs-go s offs nxt n (pvec-push acc (pvec-ref offs i))))))
 
   (def- decomp-str-chg-go ((s str) (i i64) (n i64) (compat bool)
                            (acc (pvec (pair i64 i64)))) -> (pvec (pair i64 i64))
     (if (fx>= i n) acc
       (let* ((cp (uni-utf8-cp s i n))
-             (cl (uni-utf8-len (byte s i)))
-             (nxt (if (fx> (fx+ i cl) n) n (fx+ i cl))))
+             (nxt (uni-utf8-next s i n)))
         (decomp-str-chg-go s nxt n compat (push-decomp-cp-chg cp compat acc)))))
 
   (def- chg-scan-run-end ((v (pvec (pair i64 i64))) (i i64) (n i64)) -> i64
-    (if (fx>= i n) i
-      (if (fx> (uni-ccc (car (pvec-ref v i))) 0)
-        (chg-scan-run-end v (fx+ i 1) n)
-        i)))
+    (cond
+      ((fx>= i n) i)
+      ((fx> (uni-ccc (car (pvec-ref v i))) 0)
+       (chg-scan-run-end v (fx+ i 1) n))
+      (t i)))
 
   (def- chg-collect-run ((v (pvec (pair i64 i64))) (i i64) (end i64)
                          (acc (list (pair (pair i64 i64) i64)))) -> (list (pair (pair i64 i64) i64))
@@ -489,7 +524,13 @@
               (compose-chg-go src (fx+ i 1) n out1 starter-idx cc)))))))
 
   (def- cp-utf8-len ((cp i64)) -> i64
-    (cond ((fx< cp 128) 1) ((fx< cp 2048) 2) ((fx< cp 65536) 3) (t 4)))
+    (cond
+      ((or (fx< cp 0) (fx> cp 1114111) (and (fx>= cp 55296) (fx<= cp 57343)))
+       3)
+      ((fx< cp 128) 1)
+      ((fx< cp 2048) 2)
+      ((fx< cp 65536) 3)
+      (t 4)))
 
   (def- push-n-offs ((v i64) (k i64) (acc (pvec i64))) -> (pvec i64)
     (if (fx<= k 0) acc (push-n-offs v (fx- k 1) (pvec-push acc v))))
@@ -497,13 +538,17 @@
   (def- apply-chg-offs-go ((v (pvec (pair i64 i64))) (i i64) (n i64)
                            (coffs (pvec i64)) (nc i64) (cidx i64)
                            (sb strbuf) (oacc (pvec i64))) -> (pair str (pvec i64))
-    (if (fx>= i n) (cons (strbuf-to-str sb) oacc)
+    (if (fx>= i n)
+      (cons (strbuf-to-str sb) oacc)
       (let* ((item (pvec-ref v i))
              (cp (car item))
              (chg (cdr item))
-             (align (if (fx> chg 0)
-                      (if (fx< cidx 1) 0 (pvec-ref coffs (fx- cidx 1)))
-                      (if (fx< cidx nc) (pvec-ref coffs cidx) 0)))
+             (align
+               (cond
+                 ((fx> chg 0)
+                  (if (fx< cidx 1) 0 (pvec-ref coffs (fx- cidx 1))))
+                 ((fx< cidx nc) (pvec-ref coffs cidx))
+                 (t 0)))
              (nxt-cidx (if (fx> chg 0) cidx (fx- (fx+ cidx 1) chg))))
         (apply-chg-offs-go v (fx+ i 1) n coffs nc nxt-cidx
                            (uni-push-cp! sb cp)
@@ -528,5 +573,4 @@
     (normalize-uax15 s nil))
 
   (def uni-nfkc-str ((s str)) -> str
-    (normalize-uax15 s t))
-)
+    (normalize-uax15 s t)))

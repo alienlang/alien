@@ -83,6 +83,24 @@ static inline bool is_safe_basename(const char* name) {
     return true;
 }
 
+static inline bool is_safe_basename_str(const std::string& name) {
+    if (name.empty() || name.find('\0') != std::string::npos) return false;
+    return is_safe_basename(name.c_str());
+}
+
+static inline bool checked_f64_to_f32(double v, float* out) {
+    if (!std::isfinite(v)) return false;
+    if (std::fabs(v) > static_cast<double>(std::numeric_limits<float>::max())) return false;
+    *out = static_cast<float>(v);
+    return true;
+}
+
+static inline bool checked_i64_to_i32(int64_t v, int32_t* out) {
+    if (v < std::numeric_limits<int32_t>::min() || v > std::numeric_limits<int32_t>::max()) return false;
+    *out = static_cast<int32_t>(v);
+    return true;
+}
+
 /* Allowlisted component subdirectories under model_dir */
 static inline bool is_allowed_component_dir(const char* sub) {
     static const char* kAllowed[] = {
@@ -747,7 +765,7 @@ static inline int32_t parse_shard_index_json(int dir_fd, const char* index_leaf,
     out_weight_map->clear();
     out_shards->clear();
     for (const auto& kv : wm->obj) {
-        if (kv.second.kind != JsonVal::J_STRING || !is_safe_basename(kv.second.sval.c_str())) {
+        if (kv.second.kind != JsonVal::J_STRING || !is_safe_basename_str(kv.second.sval)) {
             set_err(err, cap, "shard index '%s' unsafe shard filename '%s'",
                     index_leaf, kv.second.kind == JsonVal::J_STRING ? kv.second.sval.c_str() : "(non-string)");
             return AD_ERR_SAFETENSORS;
@@ -902,9 +920,13 @@ static inline int32_t load_and_validate_model_config(
             set_err(err, cap, "FLUX transformer/config.json invalid axes_dims_rope");
             return AD_ERR_INVALID_ARG;
         }
-        int32_t r0 = static_cast<int32_t>(j_rope->arr[0].ival);
-        int32_t r1 = static_cast<int32_t>(j_rope->arr[1].ival);
-        int32_t r2 = static_cast<int32_t>(j_rope->arr[2].ival);
+        int32_t r0 = 0, r1 = 0, r2 = 0;
+        if (!checked_i64_to_i32(j_rope->arr[0].ival, &r0) ||
+            !checked_i64_to_i32(j_rope->arr[1].ival, &r1) ||
+            !checked_i64_to_i32(j_rope->arr[2].ival, &r2)) {
+            set_err(err, cap, "FLUX transformer/config.json axes_dims_rope int32 overflow");
+            return AD_ERR_INVALID_ARG;
+        }
         if (num_layers < 1 || num_layers > 64 || num_single_layers < 0 || num_single_layers > 64 ||
             num_heads != 24 || head_dim != 128 || in_ch != 64 || joint_dim != 4096 ||
             pooled_dim != 768 || patch_sz != 1 || r0 != 16 || r1 != 56 || r2 != 56) {
@@ -947,8 +969,10 @@ static inline int32_t load_and_validate_model_config(
         }
         int32_t boc[4];
         for (int i = 0; i < 4; ++i) {
-            if (j_boc->arr[i].kind != JsonVal::J_INT) return AD_ERR_INVALID_ARG;
-            boc[i] = static_cast<int32_t>(j_boc->arr[i].ival);
+            if (j_boc->arr[i].kind != JsonVal::J_INT || !checked_i64_to_i32(j_boc->arr[i].ival, &boc[i])) {
+                set_err(err, cap, "FLUX vae/config.json invalid block_out_channels element");
+                return AD_ERR_INVALID_ARG;
+            }
         }
         if (vae_lat_ch != 16 || vae_lpb != 2 || vae_groups != 32 ||
             boc[0] != 128 || boc[1] != 256 || boc[2] != 512 || boc[3] != 512) {
@@ -961,13 +985,10 @@ static inline int32_t load_and_validate_model_config(
         cfg.vae_norm_num_groups = vae_groups;
         cfg.vae_use_post_quant_conv = vae_pqc;
         cfg.norm_eps = 1e-6f;
-        cfg.vae_scaling_factor = static_cast<float>(vae_scale);
-        cfg.vae_shift_factor = static_cast<float>(vae_shift);
-
-        /* Numeric domain enforcement after runtime float conversion (R15-S1) */
-        if (!std::isfinite(cfg.norm_eps) || cfg.norm_eps <= 0.0f ||
-            !std::isfinite(cfg.vae_scaling_factor) || cfg.vae_scaling_factor <= 0.0f ||
-            !std::isfinite(cfg.vae_shift_factor)) {
+        if (!checked_f64_to_f32(vae_scale, &cfg.vae_scaling_factor) ||
+            !checked_f64_to_f32(vae_shift, &cfg.vae_shift_factor) ||
+            !std::isfinite(cfg.norm_eps) || cfg.norm_eps <= 0.0f ||
+            cfg.vae_scaling_factor <= 0.0f) {
             set_err(err, cap, "FLUX invalid runtime norm_eps/vae_scaling_factor/vae_shift_factor");
             return AD_ERR_INVALID_ARG;
         }
@@ -1110,8 +1131,10 @@ static inline int32_t load_and_validate_model_config(
         }
         int32_t boc[4];
         for (int i = 0; i < 4; ++i) {
-            if (j_boc->arr[i].kind != JsonVal::J_INT) return AD_ERR_INVALID_ARG;
-            boc[i] = static_cast<int32_t>(j_boc->arr[i].ival);
+            if (j_boc->arr[i].kind != JsonVal::J_INT || !checked_i64_to_i32(j_boc->arr[i].ival, &boc[i])) {
+                set_err(err, cap, "DiT vae/config.json invalid block_out_channels element");
+                return AD_ERR_INVALID_ARG;
+            }
         }
         if (vae_lat_ch != 4 || vae_lpb != 2 || vae_groups != 32 ||
             boc[0] != 128 || boc[1] != 256 || boc[2] != 512 || boc[3] != 512) {
@@ -1128,13 +1151,10 @@ static inline int32_t load_and_validate_model_config(
         cfg.vae_layers_per_block = vae_lpb;
         cfg.vae_norm_num_groups = vae_groups;
         cfg.vae_use_post_quant_conv = vae_pqc;
-        cfg.norm_eps = static_cast<float>(dit_norm_eps);
-        cfg.vae_scaling_factor = static_cast<float>(vae_scale);
-        cfg.vae_shift_factor = static_cast<float>(vae_shift);
-
-        if (!std::isfinite(cfg.norm_eps) || cfg.norm_eps <= 0.0f ||
-            !std::isfinite(cfg.vae_scaling_factor) || cfg.vae_scaling_factor <= 0.0f ||
-            !std::isfinite(cfg.vae_shift_factor)) {
+        if (!checked_f64_to_f32(dit_norm_eps, &cfg.norm_eps) ||
+            !checked_f64_to_f32(vae_scale, &cfg.vae_scaling_factor) ||
+            !checked_f64_to_f32(vae_shift, &cfg.vae_shift_factor) ||
+            cfg.norm_eps <= 0.0f || cfg.vae_scaling_factor <= 0.0f) {
             set_err(err, cap, "DiT invalid runtime norm_eps/vae_scaling_factor/vae_shift_factor");
             return AD_ERR_INVALID_ARG;
         }
@@ -1199,6 +1219,15 @@ static inline int32_t validate_run_config(const AdModelConfig* mc, const AdRunCo
         set_err(err, cap, "num_steps=%d out of [1, %d]", rc->num_steps, AD_MAX_STEPS);
         return AD_ERR_INVALID_ARG;
     }
+    if (mc->hidden_dim <= 0 || mc->num_heads <= 0 || mc->head_dim <= 0 ||
+        static_cast<int64_t>(mc->num_heads) * static_cast<int64_t>(mc->head_dim) != static_cast<int64_t>(mc->hidden_dim)) {
+        set_err(err, cap, "invalid model_cfg hidden_dim/num_heads/head_dim");
+        return AD_ERR_INVALID_ARG;
+    }
+    if (mc->has_text_encoders != 0 && mc->has_text_encoders != 1) {
+        set_err(err, cap, "invalid model_cfg has_text_encoders=%d", mc->has_text_encoders);
+        return AD_ERR_INVALID_ARG;
+    }
     if (mc->arch == AD_ARCH_FLUX) {
         if (rc->sched_kind != AD_SCHED_FLOW_EULER) {
             set_err(err, cap, "AD_ARCH_FLUX requires AD_SCHED_FLOW_EULER (got %d)", rc->sched_kind);
@@ -1219,9 +1248,14 @@ static inline int32_t validate_run_config(const AdModelConfig* mc, const AdRunCo
             return AD_ERR_INVALID_ARG;
         }
         if (mc->use_dynamic_shifting) {
+            if (mc->base_image_seq_len <= 0 || mc->max_image_seq_len <= mc->base_image_seq_len ||
+                !std::isfinite(mc->sched_base_shift) || !std::isfinite(mc->sched_max_shift)) {
+                set_err(err, cap, "FLUX dynamic shifting model_cfg out of domain");
+                return AD_ERR_INVALID_ARG;
+            }
             uint64_t s_img = static_cast<uint64_t>(rc->height / 16) * static_cast<uint64_t>(rc->width / 16);
-            double m = (mc->sched_max_shift - mc->sched_base_shift) /
-                       static_cast<double>(mc->max_image_seq_len - mc->base_image_seq_len);
+            double seq_span = static_cast<double>(mc->max_image_seq_len) - static_cast<double>(mc->base_image_seq_len);
+            double m = (mc->sched_max_shift - mc->sched_base_shift) / seq_span;
             double b = mc->sched_base_shift - m * static_cast<double>(mc->base_image_seq_len);
             double mu = static_cast<double>(s_img) * m + b;
             if (!std::isfinite(mu) || mu < -4.0 || mu > 4.0) {
@@ -1256,6 +1290,18 @@ static inline bool compute_required_region_sizes(
     const AdRunConfig* rc,
     uint64_t out_sizes[AD_REG_COUNT]) {
     for (int i = 0; i < AD_REG_COUNT; ++i) out_sizes[i] = 0;
+    if (!mc || !rc || mc->hidden_dim <= 0 || mc->num_heads <= 0 || mc->head_dim <= 0 ||
+        rc->batch_size <= 0 || rc->height <= 0 || rc->width <= 0 || rc->txt_len < 0) {
+        return false;
+    }
+    auto cmul3 = [](uint64_t a, uint64_t b, uint64_t c, uint64_t* out) -> bool {
+        uint64_t t = 0;
+        return checked_mul_u64(a, b, &t) && checked_mul_u64(t, c, out);
+    };
+    auto cmul4 = [&](uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t* out) -> bool {
+        uint64_t t = 0;
+        return cmul3(a, b, c, &t) && checked_mul_u64(t, d, out);
+    };
 
     const uint64_t B = static_cast<uint64_t>(rc->batch_size);
     const uint64_t H = static_cast<uint64_t>(rc->height);
@@ -1270,71 +1316,81 @@ static inline bool compute_required_region_sizes(
     const uint64_t B_eff = is_flux ? B : (2ULL * B);
     const uint64_t S_img = (H_lat / 2ULL) * (W_lat / 2ULL);
     const uint64_t S_txt = is_flux ? static_cast<uint64_t>(rc->txt_len) : 0ULL;
-    const uint64_t S_tot = S_img + S_txt;
+    uint64_t S_tot = 0;
+    if (!checked_add_u64(S_img, S_txt, &S_tot)) return false;
     const uint64_t D     = static_cast<uint64_t>(mc->hidden_dim);   /* 3072 FLUX, 1152 DiT */
     const uint64_t NH    = static_cast<uint64_t>(mc->num_heads);    /* 24 FLUX, 16 DiT */
     const uint64_t HD    = static_cast<uint64_t>(mc->head_dim);     /* 128 FLUX, 72 DiT */
-    const uint64_t FF_D  = 4ULL * D;                                /* 12288 FLUX, 4608 DiT */
+    uint64_t FF_D = 0, nh_hd = 0, d3 = 0;
+    if (!checked_mul_u64(4ULL, D, &FF_D) || !checked_mul_u64(NH, HD, &nh_hd) || !checked_mul_u64(3ULL, D, &d3)) {
+        return false;
+    }
 
     /* Persistent regions (AD_PHASE_ALL = 7) */
-    uint64_t lat_elems = 0;
-    if (!checked_mul_u64(B * C_lat, H_lat * W_lat, &lat_elems)) return false;
+    uint64_t lat_elems = 0, lat4 = 0, lat2 = 0;
+    if (!checked_mul_u64(B * C_lat, H_lat * W_lat, &lat_elems) ||
+        !checked_mul_u64(lat_elems, 4ULL, &lat4) ||
+        !checked_mul_u64(lat_elems, 2ULL, &lat2)) return false;
 
-    out_sizes[AD_REG_Z0]            = lat_elems * 4ULL;
-    out_sizes[AD_REG_LAT_F32]       = lat_elems * 4ULL;
-    out_sizes[AD_REG_LAT_BF16]      = lat_elems * 2ULL;
-    out_sizes[AD_REG_PROMPT_EMBEDS] = is_flux ? (B * S_txt * 4096ULL * 2ULL) : 0ULL;
-    out_sizes[AD_REG_POOLED_EMBEDS] = is_flux ? (B * 768ULL * 2ULL) : 0ULL;
-    out_sizes[AD_REG_CLASS_IDS]     = is_flux ? 0ULL : (B_eff * 4ULL);
-    out_sizes[AD_REG_ROPE_COS]      = is_flux ? (S_tot * 64ULL * 4ULL) : 0ULL;
-    out_sizes[AD_REG_ROPE_SIN]      = is_flux ? (S_tot * 64ULL * 4ULL) : 0ULL;
-    out_sizes[AD_REG_POS_EMB]       = is_flux ? 0ULL : (S_img * D * 2ULL);
+    out_sizes[AD_REG_Z0]            = lat4;
+    out_sizes[AD_REG_LAT_F32]       = lat4;
+    out_sizes[AD_REG_LAT_BF16]      = lat2;
+    if (is_flux) {
+        if (!cmul3(B, S_txt, 4096ULL * 2ULL, &out_sizes[AD_REG_PROMPT_EMBEDS])) return false;
+        if (!checked_mul_u64(B, 768ULL * 2ULL, &out_sizes[AD_REG_POOLED_EMBEDS])) return false;
+        if (!checked_mul_u64(S_tot, 64ULL * 4ULL, &out_sizes[AD_REG_ROPE_COS])) return false;
+        out_sizes[AD_REG_ROPE_SIN] = out_sizes[AD_REG_ROPE_COS];
+        out_sizes[AD_REG_RAW_MODEL_OUT] = lat4;
+    } else {
+        if (!checked_mul_u64(B_eff, 4ULL, &out_sizes[AD_REG_CLASS_IDS])) return false;
+        if (!cmul3(S_img, D, 2ULL, &out_sizes[AD_REG_POS_EMB])) return false;
+        if (!cmul3(B_eff, 8ULL * 4ULL, H_lat * W_lat, &out_sizes[AD_REG_RAW_MODEL_OUT])) return false;
+        out_sizes[AD_REG_CFG_EPS] = lat4;
+        if (rc->sched_kind == AD_SCHED_DPM2M) out_sizes[AD_REG_DPM_PREV_X0] = lat4;
+    }
     out_sizes[AD_REG_SCHED_TABLES]  = sizeof(AdScheduleTables);
     out_sizes[AD_REG_STEP_IDX]      = 256ULL;
     out_sizes[AD_REG_CUBLAS_WS]     = 32ULL * 1024ULL * 1024ULL;
     out_sizes[AD_REG_GEMM_F32_STRIP]= 16ULL * 1024ULL * 1024ULL;
-    out_sizes[AD_REG_RGB8_OUT]      = B * H * W * 3ULL;
-    out_sizes[AD_REG_RAW_MODEL_OUT] = is_flux ? (lat_elems * 4ULL) : (B_eff * 8ULL * H_lat * W_lat * 4ULL);
-    out_sizes[AD_REG_CFG_EPS]       = is_flux ? 0ULL : (lat_elems * 4ULL);
-    out_sizes[AD_REG_DPM_PREV_X0]   = (!is_flux && rc->sched_kind == AD_SCHED_DPM2M) ? (lat_elems * 4ULL) : 0ULL;
+    if (!cmul4(B, H, W, 3ULL, &out_sizes[AD_REG_RGB8_OUT])) return false;
 
     /* Text-encoder overlay (AD_PHASE_TEXT = 1) */
     if (is_flux && mc->has_text_encoders) {
         const uint64_t S_te = std::max<uint64_t>(77ULL, S_txt);
-        out_sizes[AD_REG_TXT_TOK_IDS]   = B * (77ULL + S_txt) * 4ULL;
-        out_sizes[AD_REG_TXT_HIDDEN]    = B * S_te * 4096ULL * 2ULL;
-        out_sizes[AD_REG_TXT_QKV]       = B * S_te * (3ULL * 4096ULL) * 2ULL;
-        out_sizes[AD_REG_TXT_ATTN_OUT]  = B * S_te * 4096ULL * 2ULL;
-        out_sizes[AD_REG_TXT_FFN_A]     = B * S_te * 10240ULL * 2ULL;
-        out_sizes[AD_REG_TXT_FFN_B]     = B * S_te * 10240ULL * 2ULL;
-        out_sizes[AD_REG_T5_BUCKET_LUT] = (2ULL * S_txt) * 1ULL; /* >= 2*S_txt - 1 bytes */
+        uint64_t tok_sum = 0;
+        if (!checked_add_u64(77ULL, S_txt, &tok_sum)) return false;
+        if (!cmul3(B, tok_sum, 4ULL, &out_sizes[AD_REG_TXT_TOK_IDS])) return false;
+        if (!cmul3(B, S_te, 4096ULL * 2ULL, &out_sizes[AD_REG_TXT_HIDDEN])) return false;
+        if (!cmul3(B, S_te, 3ULL * 4096ULL * 2ULL, &out_sizes[AD_REG_TXT_QKV])) return false;
+        out_sizes[AD_REG_TXT_ATTN_OUT] = out_sizes[AD_REG_TXT_HIDDEN];
+        if (!cmul3(B, S_te, 10240ULL * 2ULL, &out_sizes[AD_REG_TXT_FFN_A])) return false;
+        out_sizes[AD_REG_TXT_FFN_B] = out_sizes[AD_REG_TXT_FFN_A];
+        if (!checked_mul_u64(2ULL, S_txt, &out_sizes[AD_REG_T5_BUCKET_LUT])) return false;
     }
 
     /* Transformer overlay (AD_PHASE_XFORM = 2) */
-    out_sizes[AD_REG_TXT_STREAM]    = is_flux ? (B * S_txt * D * 2ULL) : 0ULL;
-    out_sizes[AD_REG_IMG_STREAM]    = B_eff * S_img * D * 2ULL;
-    out_sizes[AD_REG_JOINT_HIDDEN]  = B_eff * S_tot * D * 2ULL;
-    out_sizes[AD_REG_NORM_TMP]      = B_eff * S_tot * D * 2ULL;
-    out_sizes[AD_REG_QKV_BUF]       = is_flux
-        ? (B_eff * S_tot * (3ULL * D) * 2ULL)        /* QKV [B, S_tot, 3*D] (MLP 4*D writes directly to FF_HIDDEN) */
-        : (B_eff * S_img * (3ULL * D) * 2ULL);
-    out_sizes[AD_REG_Q_PACK]        = B_eff * S_tot * NH * HD * 2ULL;
-    out_sizes[AD_REG_K_PACK]        = B_eff * S_tot * NH * HD * 2ULL;
-    out_sizes[AD_REG_V_PACK]        = B_eff * S_tot * NH * HD * 2ULL;
-    out_sizes[AD_REG_ATTN_MLP_CAT]  = is_flux
-        ? (B_eff * S_tot * (3ULL * D) * 2ULL)        /* attn_out [D BF16] + split proj_out_f32 [D FP32 = 2*D BF16] */
-        : (B_eff * S_img * D * 2ULL);
-    out_sizes[AD_REG_FF_HIDDEN]     = B_eff * S_tot * FF_D * 2ULL;
-    out_sizes[AD_REG_MOD_PARAMS]    = is_flux
-        ? (B_eff * 12ULL * D * 2ULL)                 /* double block: 6 img + 6 txt mod params */
-        : (B_eff * 6ULL * D * 2ULL);                 /* DiT: 6 mod params */
-    out_sizes[AD_REG_TEMB]          = B_eff * D * 2ULL;
+    if (is_flux && !cmul4(B, S_txt, D, 2ULL, &out_sizes[AD_REG_TXT_STREAM])) return false;
+    if (!cmul4(B_eff, S_img, D, 2ULL, &out_sizes[AD_REG_IMG_STREAM])) return false;
+    if (!cmul4(B_eff, S_tot, D, 2ULL, &out_sizes[AD_REG_JOINT_HIDDEN])) return false;
+    out_sizes[AD_REG_NORM_TMP] = out_sizes[AD_REG_JOINT_HIDDEN];
+    if (!cmul4(B_eff, is_flux ? S_tot : S_img, d3, 2ULL, &out_sizes[AD_REG_QKV_BUF])) return false;
+    if (!cmul4(B_eff, S_tot, nh_hd, 2ULL, &out_sizes[AD_REG_Q_PACK])) return false;
+    out_sizes[AD_REG_K_PACK] = out_sizes[AD_REG_Q_PACK];
+    out_sizes[AD_REG_V_PACK] = out_sizes[AD_REG_Q_PACK];
+    if (is_flux) {
+        out_sizes[AD_REG_ATTN_MLP_CAT] = out_sizes[AD_REG_QKV_BUF];
+    } else {
+        out_sizes[AD_REG_ATTN_MLP_CAT] = out_sizes[AD_REG_IMG_STREAM];
+    }
+    if (!cmul4(B_eff, S_tot, FF_D, 2ULL, &out_sizes[AD_REG_FF_HIDDEN])) return false;
+    if (!cmul3(B_eff, is_flux ? 24ULL : 12ULL, D, &out_sizes[AD_REG_MOD_PARAMS])) return false;
+    if (!cmul3(B_eff, D, 2ULL, &out_sizes[AD_REG_TEMB])) return false;
 
     /* VAE overlay (AD_PHASE_VAE = 4) */
     uint64_t ping_bytes = 0, pong_a = 0, pong_b = 0;
-    if (!checked_mul_u64(B * H * W, 256ULL * 2ULL, &ping_bytes)) return false;
-    if (!checked_mul_u64(B * (H / 2ULL) * (W / 2ULL), 512ULL * 2ULL, &pong_a)) return false;
-    if (!checked_mul_u64(B * H * W, 128ULL * 2ULL, &pong_b)) return false;
+    if (!cmul4(B, H, W, 256ULL * 2ULL, &ping_bytes)) return false;
+    if (!cmul4(B, H / 2ULL, W / 2ULL, 512ULL * 2ULL, &pong_a)) return false;
+    if (!cmul4(B, H, W, 128ULL * 2ULL, &pong_b)) return false;
     uint64_t pong_bytes = std::max(pong_a, pong_b);
 
     out_sizes[AD_REG_VAE_PING]         = ping_bytes;
@@ -1343,9 +1399,9 @@ static inline bool compute_required_region_sizes(
     uint64_t vae_qkv_bytes = 0;
     if (!checked_mul_u64(S_vae, 1536ULL * 2ULL, &vae_qkv_bytes)) return false;
     out_sizes[AD_REG_VAE_IM2COL]       = std::max<uint64_t>(48ULL * 1024ULL * 1024ULL, vae_qkv_bytes);
-    out_sizes[AD_REG_VAE_ATTN_SCRATCH] = Br_eff * S_vae * 6ULL;
+    if (!cmul3(Br_eff, S_vae, 6ULL, &out_sizes[AD_REG_VAE_ATTN_SCRATCH])) return false;
     out_sizes[AD_REG_VAE_GN_STATS]     = 4ULL * 1024ULL * 1024ULL;
-    out_sizes[AD_REG_VAE_OUT]          = B * H * W * 3ULL * 2ULL;
+    if (!cmul4(B, H, W, 3ULL * 2ULL, &out_sizes[AD_REG_VAE_OUT])) return false;
 
     return true;
 }
