@@ -475,7 +475,7 @@
 
 ;; Maps a Linux syscall name to its PAL compatibility bridge routine when lowering for Apple or Windows.
 (def xa-air-rt-sys-pal-name (sname)
-  (case (xa-kv-code sname " mmap:s munmap:p mprotect:p madvise:p close:p read:p write:p openat:s exit_group:e sched_yield:p gettid:t getrandom:s clock_gettime:s nanosleep:s futex:s fcntl:s socket:p bind:p listen:p accept4:s connect:p sendto:p recvfrom:p setsockopt:p shutdown:p ppoll:s pipe2:s mkdirat:s unlinkat:s renameat:s readlinkat:s getcwd:p fchmod:s fchmodat:s wait4:s kill:s dup3:s ioctl:s rt_sigaction:a prlimit64:s getrlimit:s prctl:5 seccomp:3 close_range:3 clone:5 execve:3 statx:s newfstatat:f getdents64:3 pread64:4 pwrite64:4 fdatasync:1 ftruncate:2 fallocate:4 fsync:1 flock:2 io_uring_setup:2 io_uring_enter:6 ")
+  (case (xa-kv-code sname " mmap:s munmap:p mprotect:p madvise:p close:p read:p write:p openat:s exit_group:e sched_yield:p gettid:t getrandom:s clock_gettime:s nanosleep:s futex:s fcntl:s socket:p bind:p listen:p accept4:s connect:p sendto:p recvfrom:p setsockopt:p shutdown:p ppoll:s pipe2:s mkdirat:s unlinkat:s renameat:s readlinkat:s getcwd:p fchmod:s fchmodat:s wait4:s kill:s dup3:s ioctl:s rt_sigaction:a prlimit64:s getrlimit:s prctl:5 seccomp:3 close_range:3 clone:5 execve:3 statx:s newfstatat:f getdents64:3 pread64:s pwrite64:s fdatasync:s ftruncate:s fallocate:4 fsync:s flock:s io_uring_setup:2 io_uring_enter:6 ")
     (112 (cat "rt_pal_" sname))
     (115 (cat "rt_pal_sys_" sname))
     (49 "rt_pal_sys_enosys1")
