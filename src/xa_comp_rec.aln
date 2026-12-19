@@ -1295,12 +1295,13 @@
             (xa-air-opt-br-select-loop fn0 (nth 0 cd) (nth 1 cd) (vec-ref res 2) (fx- rem 1) t))
           (cons any-chg (if any-chg (xa-air-opt-rebuild-fn-bi fn0 blocks bidx) fn0)))))))
 
-;; Pre-GVN `-O1` `br -> l.select` + `r12` unbox pass returning `(list changed-p blks blkidx valtbl)`.
+;; Pre-GVN `-O1` `br -> l.select` pass (post-`simp-cfg` so agreeing join params are already pruned) returning
+;; `(list changed-p blks blkidx valtbl)`.
 (def xa-air-opt-l-pre-brs (fn (blks vec) bidx valtbl)
   (let ((brs (xa-air-opt-br-select-loop fn blks bidx (cons (xa-air-fn-params fn) valtbl) 8 nil)))
     (if (not (car brs))
       (list nil blks bidx valtbl)
-      (let ((f1 (xa-air-opt-r12-unbox-fix-sel-fn (cdr brs))))
+      (let ((f1 (cdr brs)))
         (list t (xa-air-fn-blocks f1) (xa-air-fn-blkidx f1) (xa-air-fn-valtbl f1))))))
 
 ;; Same-target and 1-const-diamond `br` -> `l.select` + `jump` if-conversion so `cmp + l.select` fuses to
