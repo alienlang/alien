@@ -14754,8 +14754,9 @@ static void st_bf16_ws_lifecycle(void) {
 static void st_lv_gemv_and_q4_vnni_parity(void) {
     /* Verify rt_lv_gemv_rows_f32 matches M x rt_gemv_f32_nrange bit-for-bit across M=2..6,
      * odd/non-multiple-of-32 K, N tails, and cancellation witnesses. */
-    const int64_t ks[] = {32, 37, 64, 99};
+    const int64_t ks[] = {32, 37, 48, 64, 99, 512};
     const int64_t ns[] = {4, 7, 34, 35};
+    const int64_t n0s[] = {0, 3};
     uint32_t seed = 0x51A7F321u;
     for (int64_t M = 2; M <= 6; ++M) {
         for (size_t ki = 0; ki < sizeof(ks) / sizeof(ks[0]); ++ki) {
@@ -14776,7 +14777,7 @@ static void st_lv_gemv_and_q4_vnni_parity(void) {
                         seed = seed * 1664525u + 1013904223u;
                         B[i] = ((float)((seed >> 8) & 8191u) - 4096.0f) / 1024.0f;
                     }
-                    /* Inject cancellation witnesses on col 1 (horizontal) and tail col N-2 (n4 split). */
+                    /* Inject cancellation witnesses on col 1 (horizontal) and tail col 32 (n4 split). */
                     for (int64_t r = 0; r < M; ++r) {
                         A[r * K + 0] = 1.0f; A[r * K + 1] = 1.0f; A[r * K + 2] = 1.0f;
                         if (K >= 33) { A[r * K + 16] = 1.0f; A[r * K + 32] = 1.0f; }
@@ -14785,21 +14786,28 @@ static void st_lv_gemv_and_q4_vnni_parity(void) {
                     if (N >= 34 && K >= 64) {
                         B[32 * K + 0] = 33554432.0f; B[32 * K + 16] = 1.0f; B[32 * K + 32] = -33554432.0f;
                     }
-                    for (int64_t r = 0; r < M; ++r)
-                        rt_gemv_f32_nrange(A + r * K, B, ref + r * N, N, K, true, 0, N);
-                    memset(got, 0xA5, (size_t)(M * N) * sizeof(float));
-                    rt_lv_gemv_rows_f32(A, B, got, M, N, K, 0, N);
-                    st_check(memcmp(ref, got, (size_t)(M * N) * sizeof(float)) == 0,
-                             "lv_gemv_rows_f32 bit-exact vs M x rt_gemv_f32_nrange");
+                    for (size_t oi = 0; oi < sizeof(n0s) / sizeof(n0s[0]); ++oi) {
+                        const int64_t n0 = n0s[oi];
+                        if (n0 >= N) continue;
+                        memset(ref, 0xA5, (size_t)(M * N) * sizeof(float));
+                        memset(got, 0xA5, (size_t)(M * N) * sizeof(float));
+                        for (int64_t r = 0; r < M; ++r)
+                            rt_gemv_f32_nrange(A + r * K, B, ref + r * N, N, K, true, n0, N);
+                        rt_lv_gemv_rows_f32(A, B, got, M, N, K, n0, N);
+                        st_check(memcmp(ref, got, (size_t)(M * N) * sizeof(float)) == 0,
+                                 "lv_gemv_rows_f32 bit-exact vs M x rt_gemv_f32_nrange");
+                    }
                 }
                 free(A); free(B); free(ref); free(got);
             }
         }
     }
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512F__)
-    /* Verify rt_ls_q4g32_quant_a_vnni rejects NaN (even paired with finite lane 16) and subnormal overflow. */
+    /* Verify rt_ls_q4g32_quant_a_vnni rejects NaN (both halves), tiny subnormals without overflow,
+     * and yields exact 0.0f dot products against all-0x88 (zero) weights under FE_UPWARD. */
     {
-        float a[128];
+        float a[128], out[4], sw[16];
+        uint8_t qw[4 * 64];
         int8_t qe[64], qo[64];
         float da[4];
         int32_t gsum8[4];
@@ -14814,11 +14822,18 @@ static void st_lv_gemv_and_q4_vnni_parity(void) {
         memset(a, 0, sizeof(a));
         a[0] = 1e-40f;
         st_check(!rt_ls_q4g32_quant_a_vnni(a, 128, qe, qo, da, gsum8),
-                 "q4g32_quant_a_vnni rejects subnormal amax whose 127/amax overflows to +Inf");
+                 "q4g32_quant_a_vnni rejects subnormal amax without overflow");
         memset(a, 0, sizeof(a));
-        a[0] = 1.0f; a[1] = -0.5f;
-        st_check(rt_ls_q4g32_quant_a_vnni(a, 128, qe, qo, da, gsum8),
-                 "q4g32_quant_a_vnni accepts normal finite activations");
+        a[0] = 3.0f;
+        memset(qw, 0x88, sizeof(qw));
+        for (int i = 0; i < 16; ++i) sw[i] = 1.0f;
+        int saved_rm = fegetround();
+        fesetround(FE_UPWARD);
+        bool ok_up = rt_ls_q4g32_quant_a_vnni(a, 128, qe, qo, da, gsum8);
+        rt_ls_q4g32_vnni(qe, qo, da, gsum8, qw, sw, out, 128, 0, 4);
+        fesetround(saved_rm);
+        st_check(ok_up && qe[0] == 127 && gsum8[0] == 8 * 127 && out[0] == 0.0f && out[3] == 0.0f,
+                 "q4g32_quant_a_vnni rounds to nearest and clamps before gsum8 under FE_UPWARD");
     }
 #endif
 }
@@ -14836,7 +14851,7 @@ int main(int argc, char **argv) {
     st_lv_gemv_and_q4_vnni_parity();
     st_bf16_ws_lifecycle();
     st_check(rt_ffi_shampoo_selftest() == 0, "optimizer FFI selftest");
-    const int64_t sizes[2] = {1024, 2 * 1024 * 1024}; /* a pooled 4 KiB class and an 8 MiB direct allocation */
+    const int64_t sizes[2] = {1024, 5 * 1024 * 1024}; /* a pooled 4 KiB class and a 20 MiB direct allocation */
     for (int si = 0; si < 2; ++si) {
         for (int mode = 0; mode < ST_DL_NMODES; ++mode) st_dlpack_mode(mode, sizes[si]);
     }
