@@ -9,36 +9,56 @@
   (import ml.math_pure :as m)
 
   (def- fx!= ((a i64) (b i64)) -> bool (not (fx= a b)))
-  (def- f64<= ((a f64) (b f64)) -> bool (not (f64> a b)))
+  (def- fx-max-i64 () -> i64 1152921504606846975)
+  (def- f64-finite? ((x f64)) -> bool (and (f64= x x) (f64= (f64- x x) 0.0)))
+  (def- f64-ge0? ((x f64)) -> bool (and (f64-finite? x) (or (f64= x 0.0) (f64> x 0.0))))
 
-  ;; Canonical slot ID for (layer, proj in 0..6, is-b in 0..1) -> [0, 14*L).
+  (def- checked-add ((a i64) (b i64)) -> i64
+    (if (or (fx< a 0) (fx< b 0) (fx> a (fx- (fx-max-i64) b))) -1 (fx+ a b)))
+
+  (def- checked-mul ((a i64) (b i64)) -> i64
+    (cond
+      ((or (fx< a 0) (fx< b 0)) -1)
+      ((or (fx= a 0) (fx= b 0)) 0)
+      ((fx> a (fx/ (fx-max-i64) b)) -1)
+      (t (fx* a b))))
+
+  ;; Canonical slot ID for (layer >= 0, proj in 0..6, is-b in 0..1) -> [0, 14*L), or -1 on invalid/overflow args.
   (def lora-slot-id ((layer i64) (proj i64) (is-b i64)) -> i64
-    (fx+ (fx+ (fx* layer 14) (fx* proj 2)) (if (fx= is-b 0) 0 1)))
+    (if (or (fx< proj 0) (fx>= proj 7) (and (fx!= is-b 0) (fx!= is-b 1)))
+      -1
+      (checked-add (checked-mul layer 14) (fx+ (fx* proj 2) is-b))))
 
-  ;; Total trainable logical LoRA parameters across L layers (7 projections: Q,K,V,O,Gate,Up,Down).
+  ;; Total trainable logical LoRA parameters across L layers (7 projections: Q,K,V,O,Gate,Up,Down); -1 on invalid/overflow.
   (def lora-param-count ((l i64) (h i64) (iw i64) (nh i64) (nkv i64) (dh i64) (r i64)) -> i64
-    (let* ((q-dim (fx* nh dh))
-           (kv-dim (fx* nkv dh))
-           ;; A: A_qkv [3r, H], A_o [r, q_dim], A_gu [2r, H], A_down [r, I]
-           (a-elems (fx+ (fx+ (fx* (fx* 5 r) h) (fx* r q-dim)) (fx* r iw)))
-           ;; B: B_q [q_dim, r], B_k/v [kv_dim, r], B_o [H, r], B_g/u [I, r], B_d [H, r]
-           (b-elems (fx* r (fx+ (fx+ (fx+ q-dim (fx* 2 kv-dim)) (fx* 2 h)) (fx* 2 iw)))))
-      (fx* l (fx+ a-elems b-elems))))
+    (let* ((q-dim (checked-mul nh dh))
+           (kv-dim (checked-mul nkv dh))
+           ;; A: 5*r*H + r*q_dim + r*I; B: r*(q_dim + 2*kv_dim + 2*H + 2*I) => r*(7*H + 2*q_dim + 2*kv_dim + 3*I)
+           (t0 (checked-mul 7 h))
+           (t1 (checked-mul 2 q-dim))
+           (t2 (checked-mul 2 kv-dim))
+           (t3 (checked-mul 3 iw))
+           (per-r (checked-add (checked-add t0 t1) (checked-add t2 t3)))
+           (per-l (checked-mul r per-r)))
+      (checked-mul l per-l)))
 
-  ;; Linear warmup + cosine decay learning rate schedule.
+  ;; Linear warmup + cosine decay learning rate schedule (clamps negative step/warmup; returns NaN on invalid LR).
   (def cosine-lr-schedule
     ((step i64) (warmup i64) (total i64) (max-lr f64) (min-lr f64)) -> f64
-    (cond
-      ((fx<= total 0) max-lr)
-      ((and (fx> warmup 0) (fx< step warmup))
-       (f64* max-lr (f64/ (f64 (fx+ step 1)) (f64 warmup))))
-      ((fx>= step total) min-lr)
-      (t
-       (let* ((denom (fx- total warmup))
-              (prog (if (fx<= denom 0) 1.0 (f64/ (f64 (fx- step warmup)) (f64 denom))))
-              (cos-val (m/cos (f64* 3.141592653589793 prog)))
-              (coeff (f64* 0.5 (f64+ 1.0 cos-val))))
-         (f64+ min-lr (f64* (f64- max-lr min-lr) coeff))))))
+    (let ((s (if (fx< step 0) 0 step))
+          (w (if (fx< warmup 0) 0 warmup)))
+      (cond
+        ((or (not (f64-ge0? max-lr)) (not (f64-ge0? min-lr))) (f64/ 0.0 0.0))
+        ((fx<= total 0) max-lr)
+        ((and (fx> w 0) (fx< s w))
+         (f64* max-lr (f64/ (f64 (fx+ s 1)) (f64 w))))
+        ((fx>= s total) min-lr)
+        (t
+         (let* ((denom (fx- total w))
+                (prog (if (fx<= denom 0) 1.0 (f64/ (f64 (fx- s w)) (f64 denom))))
+                (cos-val (m/cos (f64* 3.141592653589793 prog)))
+                (coeff (f64* 0.5 (f64+ 1.0 cos-val))))
+           (f64+ min-lr (f64* (f64- max-lr min-lr) coeff)))))))
 
   ;; Exact PPO clipping mask matching k_chunked_grpo_fwd_bwd & TrainLoraGrpoProofs.lean.
   (def grpo-is-clipped-mask ((ratio f64) (adv f64) (clip-eps f64)) -> i64
@@ -47,13 +67,19 @@
       1
       0))
 
-  ;; Validate GRPO hyperparameters fail-closed (requires G >= 2).
+  ;; Validate GRPO hyperparameters fail-closed (requires G >= 2 and strictly finite bounds).
   (def validate-grpo-params ((n-prompts i64) (grp-sz i64) (seq-len i64) (clip-eps f64) (beta-kl f64) (eps-adv f64)) -> i64
     (if (and (fx> n-prompts 0) (fx>= grp-sz 2) (fx> seq-len 0)
-             (f64<= 0.0 clip-eps) (f64< clip-eps 1.0)
-             (f64<= 0.0 beta-kl) (f64> eps-adv 0.0))
+             (f64-ge0? clip-eps) (f64< clip-eps 1.0)
+             (f64-ge0? beta-kl) (f64-finite? eps-adv) (f64> eps-adv 0.0))
       1
       0))
+
+  (def- all-finite-vec ((xs (vec f64)) (idx i64) (n i64)) -> bool
+    (cond
+      ((fx>= idx n) t)
+      ((f64-finite? (at xs idx)) (all-finite-vec xs (fx+ idx 1) n))
+      (t nil)))
 
   (def- all-eq-range ((xs (vec f64)) (start i64) (end i64) (v0 f64)) -> bool
     (cond
@@ -97,7 +123,12 @@
             (norm-all-groups xs (fx+ p-idx 1) n-prompts grp-sz eps-adv acc2))))))
 
   ;; Canonical FP64 population-variance group advantages with exact constant-group shortcut.
+  ;; Fails closed with an explicit error on invalid shape, invalid eps-adv, or non-finite rewards.
   (def grpo-group-advantages ((rewards (vec f64)) (n-prompts i64) (grp-sz i64) (eps-adv f64)) -> (vec f64)
-    (if (or (fx<= n-prompts 0) (fx< grp-sz 2) (fx!= (len rewards) (fx* n-prompts grp-sz)))
-      (vec)
-      (apply vec (norm-all-groups rewards 0 n-prompts grp-sz eps-adv (list))))))
+    (let ((n (len rewards)))
+      (if (or (fx<= n-prompts 0) (fx< grp-sz 2)
+              (not (f64-finite? eps-adv)) (not (f64> eps-adv 0.0))
+              (fx!= (fxmod n grp-sz) 0) (fx!= (fx/ n grp-sz) n-prompts)
+              (not (all-finite-vec rewards 0 n)))
+        (error "grpo-group-advantages: invalid dimensions, eps-adv, or non-finite rewards")
+        (apply vec (norm-all-groups rewards 0 n-prompts grp-sz eps-adv (list)))))))

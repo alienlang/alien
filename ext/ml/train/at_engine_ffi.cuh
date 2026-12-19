@@ -3,6 +3,7 @@
 
 #include "alien_train_cuda.h"
 #include "at_engine_step.cuh"
+#include "at_train_guards.h"
 
 #include <mutex>
 #include <condition_variable>
@@ -12,7 +13,7 @@
 
 namespace at_ffi {
 
-static constexpr int MAX_HANDLES = 64;
+static constexpr int MAX_HANDLES = AT_FFI_MAX_HANDLES;
 
 struct HandleSlot {
     AtEngine *eng = nullptr;
@@ -36,18 +37,11 @@ static HandleSlot g_slots[MAX_HANDLES];
 static int64_t g_next_lease_token = 1;
 
 static inline int64_t encode_handle(int idx, uint32_t gen) {
-    return (int64_t)(((uint64_t)gen << 16) | (uint64_t)(idx & 0xffff));
+    return at_ffi_encode_handle(idx, gen);
 }
 
 static inline bool decode_handle(int64_t h, int *out_idx, uint32_t *out_gen) {
-    if (h <= 0) return false;
-    uint64_t u = (uint64_t)h;
-    int idx = (int)(u & 0xffffULL);
-    uint32_t gen = (uint32_t)(u >> 16);
-    if (idx < 0 || idx >= MAX_HANDLES || gen == 0u) return false;
-    *out_idx = idx;
-    *out_gen = gen;
-    return true;
+    return at_ffi_decode_handle(h, out_idx, out_gen) != 0;
 }
 
 struct HandleGuard {
@@ -326,22 +320,23 @@ int64_t at_ffi_commit_window(
     }
 
     int32_t rc = AT_ERR_INVALID_ARG;
-    if (num_tokens >= 0 && (size_t)num_tokens == g.slot->window_tokens) {
+    const int32_t do_sync = at_ffi_norm_sync_after(sync_after);
+    if (at_ffi_valid_lr_f64(lr) && num_tokens >= 0 && (size_t)num_tokens == g.slot->window_tokens) {
         AtStepMetrics met{};
         AtEngine *eng = g.slot->eng;
         if (eng->cfg.mode == AT_MODE_PRETRAIN) {
             rc = at_engine_step_pretrain(
                 eng, g.slot->host_win_ids.data(), g.slot->host_win_targets.data(),
-                (size_t)num_tokens, (float)lr, (int32_t)sync_after, &met);
+                (size_t)num_tokens, (float)lr, do_sync, &met);
         } else if (eng->cfg.mode == AT_MODE_LORA_SFT) {
             rc = at_engine_step_lora_sft(
                 eng, g.slot->host_win_ids.data(), g.slot->host_win_targets.data(),
-                (size_t)num_tokens, (float)lr, (int32_t)sync_after, &met);
+                (size_t)num_tokens, (float)lr, do_sync, &met);
         } else {
             rc = at_engine_step_grpo(
                 eng, g.slot->host_win_ids.data(), g.slot->host_win_targets.data(),
                 g.slot->host_win_lp_old.data(), g.slot->host_win_adv.data(),
-                (size_t)num_tokens, (float)lr, (int32_t)sync_after, &met);
+                (size_t)num_tokens, (float)lr, do_sync, &met);
         }
     }
 
@@ -360,6 +355,7 @@ int64_t at_ffi_init_weights(int64_t h, int64_t seed) {
 }
 
 int64_t at_ffi_step_synthetic(int64_t h, int64_t step_idx, double lr, int64_t sync_after) {
+    if (!at_ffi_valid_lr_f64(lr)) return (int64_t)AT_ERR_INVALID_ARG;
     int64_t tok = at_ffi_window_acquire(h);
     if (tok <= 0) return tok;
 

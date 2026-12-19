@@ -30,16 +30,12 @@
       0))
 
   ;; Validate .safetensors framing: header <= 64 MiB, payload origin = 8 + header-len,
-  ;; tensor [beg, end) inside payload and non-empty.
+  ;; tensor [beg, end) inside payload and non-empty (guarded against negative file-bytes underflow).
   (def validate-safetensors-frame ((file-bytes i64) (header-len i64) (max-end i64)) -> i64
-    (let ((payload-bytes (fx- file-bytes (fx+ 8 header-len))))
-      (if (and (fx> header-len 0)
-               (fx<= header-len 67108864)
-               (fx>= payload-bytes 0)
-               (fx>= max-end 0)
-               (fx<= max-end payload-bytes))
-        1
-        0)))
+    (if (or (fx< file-bytes 8) (fx<= header-len 0) (fx> header-len 67108864) (fx< max-end 0))
+      0
+      (let ((payload-bytes (fx- file-bytes (fx+ 8 header-len))))
+        (if (and (fx>= payload-bytes 0) (fx<= max-end payload-bytes)) 1 0))))
 
   ;; Check finite float64 fits BF16 destination range (|x| <= 3.38953139e38, matching C AT_BF16_MAX).
   (def validate-bf16-range ((x f64)) -> i64

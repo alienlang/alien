@@ -378,9 +378,12 @@
           (cons (make-check (vec (cat nm " db_mobile c_store_conformance_test")
                                  (list (art wd t0 "dbm_c_store_conformance")) (san-env) nil 120)
                             "[PASS] c_store_conformance_test")
-                (append (append (mlm-format-checks wd t0) (mlm-fenv-checks wd t0 (mlm-tiers)))
-                        (append (smoke-checks vm nm (stage0-smokes) nil)
-                                (touch-checks wd t0 (touch-harnesses) nil)))))))
+                (cons (make-check (vec (cat nm " ml/train host-whitebox")
+                                       (list (art wd t0 "at_host_whitebox")) (san-env) nil 120)
+                                  "[ALL PASS] AlienTrain-GPU host whitebox")
+                      (append (append (mlm-format-checks wd t0) (mlm-fenv-checks wd t0 (mlm-tiers)))
+                              (append (smoke-checks vm nm (stage0-smokes) nil)
+                                      (touch-checks wd t0 (touch-harnesses) nil))))))))
 
 ;; Valgrind leak + memcheck of one Stage-0 evaluation with the trapping-UBSan binary (ASan binaries cannot run under
 ;; Valgrind), or nil when valgrind or that tier is unavailable.
@@ -440,6 +443,11 @@
                 (cond
                   ((eq kind 'compile) (compile-specs wd t0))
                   ((eq kind 'link)
+                   (cons (vec (cat (tier-name t0) " ml/train host-whitebox build")
+                              (append (tier-base t0)
+                                      (list "-pedantic" "-Iext/ml/train" "ext/ml/train/test_at_host_whitebox.c" "-lm"
+                                            "-o" (art wd t0 "at_host_whitebox")))
+                              nil nil 120)
                    (cons (vec (cat (tier-name t0) " db_mobile c_store_conformance_test build")
                               (append (tier-base t0)
                                       (cons "-DADM_NO_NATIVE_ENGINE"
@@ -471,7 +479,7 @@
                                                                                                   (art wd t0 "ampk_tier_i8mm.o")
                                                                                                   "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
-                         (link-specs wd t0 (touch-harnesses) nil)))))))))
+                         (link-specs wd t0 (touch-harnesses) nil))))))))))
                   (t (run-checks wd t0))))))))
 
 ;; Job specs of a check list, in order.

@@ -5,6 +5,7 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 #include <math.h>
+#include "at_train_guards.h"
 
 namespace at_fa {
 
@@ -24,6 +25,11 @@ static __device__ __forceinline__ u32 smem_u32(const void *p) {
 }
 
 static __device__ __forceinline__ int imin_d(int a, int b) { return a < b ? a : b; }
+
+/* Propagates NaN via shared host/device production helper in at_train_guards.h. */
+static __device__ __forceinline__ float fmax_nan(float a, float b) {
+    return at_fa_fmax_nan(a, b);
+}
 
 static __device__ __forceinline__ float ex2_approx(float x) {
     float r;
@@ -251,28 +257,23 @@ static __device__ __forceinline__ void fa2_fwd_impl(
                     sc[t].x[2] = (q_row_hi < T && k_col0 < T && k_col0 <= q_row_hi) ? (sc[t].x[2] * scale) : -INFINITY;
                     sc[t].x[3] = (q_row_hi < T && k_col1 < T && k_col1 <= q_row_hi) ? (sc[t].x[3] * scale) : -INFINITY;
                 }
-                tile_m_lo = fmaxf(tile_m_lo, fmaxf(sc[t].x[0], sc[t].x[1]));
-                tile_m_hi = fmaxf(tile_m_hi, fmaxf(sc[t].x[2], sc[t].x[3]));
+                tile_m_lo = fmax_nan(tile_m_lo, fmax_nan(sc[t].x[0], sc[t].x[1]));
+                tile_m_hi = fmax_nan(tile_m_hi, fmax_nan(sc[t].x[2], sc[t].x[3]));
             }
             /* Reduce max across 4 lanes sharing the same row */
-            tile_m_lo = fmaxf(tile_m_lo, __shfl_xor_sync(0xffffffffu, tile_m_lo, 1));
-            tile_m_lo = fmaxf(tile_m_lo, __shfl_xor_sync(0xffffffffu, tile_m_lo, 2));
-            tile_m_hi = fmaxf(tile_m_hi, __shfl_xor_sync(0xffffffffu, tile_m_hi, 1));
-            tile_m_hi = fmaxf(tile_m_hi, __shfl_xor_sync(0xffffffffu, tile_m_hi, 2));
+            tile_m_lo = fmax_nan(tile_m_lo, __shfl_xor_sync(0xffffffffu, tile_m_lo, 1));
+            tile_m_lo = fmax_nan(tile_m_lo, __shfl_xor_sync(0xffffffffu, tile_m_lo, 2));
+            tile_m_hi = fmax_nan(tile_m_hi, __shfl_xor_sync(0xffffffffu, tile_m_hi, 1));
+            tile_m_hi = fmax_nan(tile_m_hi, __shfl_xor_sync(0xffffffffu, tile_m_hi, 2));
 
-            /* Empty tile makes zero state advance */
-            const bool has_lo = isfinite(tile_m_lo);
-            const bool has_hi = isfinite(tile_m_hi);
-            const float new_m_lo = has_lo ? fmaxf(m_lo, tile_m_lo) : m_lo;
-            const float new_m_hi = has_hi ? fmaxf(m_hi, tile_m_hi) : m_hi;
-
-            const float alpha_lo = (has_lo && isfinite(m_lo)) ? exp_shifted(m_lo - new_m_lo) : (has_lo ? 0.0f : 1.0f);
-            const float alpha_hi = (has_hi && isfinite(m_hi)) ? exp_shifted(m_hi - new_m_hi) : (has_hi ? 0.0f : 1.0f);
+            /* Empty masked-out tile (-INFINITY) makes zero state advance; NaN/+Inf propagate. */
+            int has_lo = 0;
+            int has_hi = 0;
+            const float alpha_lo = at_fa_tile_advance(tile_m_lo, &m_lo, &has_lo);
+            const float alpha_hi = at_fa_tile_advance(tile_m_hi, &m_hi, &has_hi);
 
             l_lo *= alpha_lo;
             l_hi *= alpha_hi;
-            m_lo = new_m_lo;
-            m_hi = new_m_hi;
 #pragma unroll
             for (int n = 0; n < D / 8; ++n) {
                 acc[n].x[0] *= alpha_lo;
@@ -285,15 +286,15 @@ static __device__ __forceinline__ void fa2_fwd_impl(
             frag_a pa[NP];
 #pragma unroll
             for (int j = 0; j < NP; ++j) {
-                const float p00 = (has_lo && isfinite(sc[2 * j].x[0])) ? exp_shifted(sc[2 * j].x[0] - m_lo) : 0.0f;
-                const float p01 = (has_lo && isfinite(sc[2 * j].x[1])) ? exp_shifted(sc[2 * j].x[1] - m_lo) : 0.0f;
-                const float p02 = (has_hi && isfinite(sc[2 * j].x[2])) ? exp_shifted(sc[2 * j].x[2] - m_hi) : 0.0f;
-                const float p03 = (has_hi && isfinite(sc[2 * j].x[3])) ? exp_shifted(sc[2 * j].x[3] - m_hi) : 0.0f;
+                const float p00 = at_fa_score_prob(has_lo, sc[2 * j].x[0], m_lo);
+                const float p01 = at_fa_score_prob(has_lo, sc[2 * j].x[1], m_lo);
+                const float p02 = at_fa_score_prob(has_hi, sc[2 * j].x[2], m_hi);
+                const float p03 = at_fa_score_prob(has_hi, sc[2 * j].x[3], m_hi);
 
-                const float p10 = (has_lo && isfinite(sc[2 * j + 1].x[0])) ? exp_shifted(sc[2 * j + 1].x[0] - m_lo) : 0.0f;
-                const float p11 = (has_lo && isfinite(sc[2 * j + 1].x[1])) ? exp_shifted(sc[2 * j + 1].x[1] - m_lo) : 0.0f;
-                const float p12 = (has_hi && isfinite(sc[2 * j + 1].x[2])) ? exp_shifted(sc[2 * j + 1].x[2] - m_hi) : 0.0f;
-                const float p13 = (has_hi && isfinite(sc[2 * j + 1].x[3])) ? exp_shifted(sc[2 * j + 1].x[3] - m_hi) : 0.0f;
+                const float p10 = at_fa_score_prob(has_lo, sc[2 * j + 1].x[0], m_lo);
+                const float p11 = at_fa_score_prob(has_lo, sc[2 * j + 1].x[1], m_lo);
+                const float p12 = at_fa_score_prob(has_hi, sc[2 * j + 1].x[2], m_hi);
+                const float p13 = at_fa_score_prob(has_hi, sc[2 * j + 1].x[3], m_hi);
 
                 p_sum_lo += p00 + p01 + p10 + p11;
                 p_sum_hi += p02 + p03 + p12 + p13;
@@ -331,19 +332,19 @@ static __device__ __forceinline__ void fa2_fwd_impl(
     }
 
     /* Normalize and store O (BF16) and shifted (fa_m, fa_logl) strictly predicated on q < T */
-    const float inv_l_lo = (l_lo > 0.0f) ? (1.0f / l_lo) : 0.0f;
-    const float inv_l_hi = (l_hi > 0.0f) ? (1.0f / l_hi) : 0.0f;
+    const float inv_l_lo = at_fa_inv_l(l_lo);
+    const float inv_l_hi = at_fa_inv_l(l_hi);
     const int row_lo = q0 + qr0 + g;
     const int row_hi = row_lo + 8;
 
     if (qq == 0) {
         if (row_lo < T) {
             fa_m[(u64)bh * T + row_lo] = m_lo;
-            fa_logl[(u64)bh * T + row_lo] = (l_lo > 0.0f) ? logf(l_lo) : 0.0f;
+            fa_logl[(u64)bh * T + row_lo] = at_fa_log_l(l_lo);
         }
         if (row_hi < T) {
             fa_m[(u64)bh * T + row_hi] = m_hi;
-            fa_logl[(u64)bh * T + row_hi] = (l_hi > 0.0f) ? logf(l_hi) : 0.0f;
+            fa_logl[(u64)bh * T + row_hi] = at_fa_log_l(l_hi);
         }
     }
 
@@ -687,26 +688,21 @@ static __device__ __forceinline__ void fa3_fwd_sm90_impl(
                     sc[4 * t + 2] = (q_row_hi < T && k_col0 < T && k_col0 <= q_row_hi) ? __fmul_rn(sc[4 * t + 2], scale) : -INFINITY;
                     sc[4 * t + 3] = (q_row_hi < T && k_col1 < T && k_col1 <= q_row_hi) ? __fmul_rn(sc[4 * t + 3], scale) : -INFINITY;
                 }
-                tile_m_lo = fmaxf(tile_m_lo, fmaxf(sc[4 * t + 0], sc[4 * t + 1]));
-                tile_m_hi = fmaxf(tile_m_hi, fmaxf(sc[4 * t + 2], sc[4 * t + 3]));
+                tile_m_lo = fmax_nan(tile_m_lo, fmax_nan(sc[4 * t + 0], sc[4 * t + 1]));
+                tile_m_hi = fmax_nan(tile_m_hi, fmax_nan(sc[4 * t + 2], sc[4 * t + 3]));
             }
-            tile_m_lo = fmaxf(tile_m_lo, __shfl_xor_sync(0xffffffffu, tile_m_lo, 1));
-            tile_m_lo = fmaxf(tile_m_lo, __shfl_xor_sync(0xffffffffu, tile_m_lo, 2));
-            tile_m_hi = fmaxf(tile_m_hi, __shfl_xor_sync(0xffffffffu, tile_m_hi, 1));
-            tile_m_hi = fmaxf(tile_m_hi, __shfl_xor_sync(0xffffffffu, tile_m_hi, 2));
+            tile_m_lo = fmax_nan(tile_m_lo, __shfl_xor_sync(0xffffffffu, tile_m_lo, 1));
+            tile_m_lo = fmax_nan(tile_m_lo, __shfl_xor_sync(0xffffffffu, tile_m_lo, 2));
+            tile_m_hi = fmax_nan(tile_m_hi, __shfl_xor_sync(0xffffffffu, tile_m_hi, 1));
+            tile_m_hi = fmax_nan(tile_m_hi, __shfl_xor_sync(0xffffffffu, tile_m_hi, 2));
 
-            const bool has_lo = isfinite(tile_m_lo);
-            const bool has_hi = isfinite(tile_m_hi);
-            const float new_m_lo = has_lo ? fmaxf(m_lo, tile_m_lo) : m_lo;
-            const float new_m_hi = has_hi ? fmaxf(m_hi, tile_m_hi) : m_hi;
-
-            const float alpha_lo = (has_lo && isfinite(m_lo)) ? exp_shifted(m_lo - new_m_lo) : (has_lo ? 0.0f : 1.0f);
-            const float alpha_hi = (has_hi && isfinite(m_hi)) ? exp_shifted(m_hi - new_m_hi) : (has_hi ? 0.0f : 1.0f);
+            int has_lo = 0;
+            int has_hi = 0;
+            const float alpha_lo = at_fa_tile_advance(tile_m_lo, &m_lo, &has_lo);
+            const float alpha_hi = at_fa_tile_advance(tile_m_hi, &m_hi, &has_hi);
 
             l_lo *= alpha_lo;
             l_hi *= alpha_hi;
-            m_lo = new_m_lo;
-            m_hi = new_m_hi;
 
 #pragma unroll
             for (int t = 0; t < HALVES * 8; ++t) {
@@ -720,15 +716,15 @@ static __device__ __forceinline__ void fa3_fwd_sm90_impl(
             frag_a pa[NP];
 #pragma unroll
             for (int j = 0; j < NP; ++j) {
-                const float p00 = (has_lo && isfinite(sc[8 * j + 0])) ? exp_shifted(sc[8 * j + 0] - m_lo) : 0.0f;
-                const float p01 = (has_lo && isfinite(sc[8 * j + 1])) ? exp_shifted(sc[8 * j + 1] - m_lo) : 0.0f;
-                const float p02 = (has_hi && isfinite(sc[8 * j + 2])) ? exp_shifted(sc[8 * j + 2] - m_hi) : 0.0f;
-                const float p03 = (has_hi && isfinite(sc[8 * j + 3])) ? exp_shifted(sc[8 * j + 3] - m_hi) : 0.0f;
+                const float p00 = at_fa_score_prob(has_lo, sc[8 * j + 0], m_lo);
+                const float p01 = at_fa_score_prob(has_lo, sc[8 * j + 1], m_lo);
+                const float p02 = at_fa_score_prob(has_hi, sc[8 * j + 2], m_hi);
+                const float p03 = at_fa_score_prob(has_hi, sc[8 * j + 3], m_hi);
 
-                const float p10 = (has_lo && isfinite(sc[8 * j + 4])) ? exp_shifted(sc[8 * j + 4] - m_lo) : 0.0f;
-                const float p11 = (has_lo && isfinite(sc[8 * j + 5])) ? exp_shifted(sc[8 * j + 5] - m_lo) : 0.0f;
-                const float p12 = (has_hi && isfinite(sc[8 * j + 6])) ? exp_shifted(sc[8 * j + 6] - m_hi) : 0.0f;
-                const float p13 = (has_hi && isfinite(sc[8 * j + 7])) ? exp_shifted(sc[8 * j + 7] - m_hi) : 0.0f;
+                const float p10 = at_fa_score_prob(has_lo, sc[8 * j + 4], m_lo);
+                const float p11 = at_fa_score_prob(has_lo, sc[8 * j + 5], m_lo);
+                const float p12 = at_fa_score_prob(has_hi, sc[8 * j + 6], m_hi);
+                const float p13 = at_fa_score_prob(has_hi, sc[8 * j + 7], m_hi);
 
                 p_sum_lo += p00 + p01 + p10 + p11;
                 p_sum_hi += p02 + p03 + p12 + p13;
@@ -771,19 +767,19 @@ static __device__ __forceinline__ void fa3_fwd_sm90_impl(
         }
     }
 
-    const float inv_l_lo = (l_lo > 0.0f) ? (1.0f / l_lo) : 0.0f;
-    const float inv_l_hi = (l_hi > 0.0f) ? (1.0f / l_hi) : 0.0f;
+    const float inv_l_lo = at_fa_inv_l(l_lo);
+    const float inv_l_hi = at_fa_inv_l(l_hi);
     const int row_lo = q0 + qr0 + g;
     const int row_hi = row_lo + 8;
 
     if (qq == 0) {
         if (row_lo < T) {
             fa_m[(u64)bh * T + row_lo] = m_lo;
-            fa_logl[(u64)bh * T + row_lo] = (l_lo > 0.0f) ? logf(l_lo) : 0.0f;
+            fa_logl[(u64)bh * T + row_lo] = at_fa_log_l(l_lo);
         }
         if (row_hi < T) {
             fa_m[(u64)bh * T + row_hi] = m_hi;
-            fa_logl[(u64)bh * T + row_hi] = (l_hi > 0.0f) ? logf(l_hi) : 0.0f;
+            fa_logl[(u64)bh * T + row_hi] = at_fa_log_l(l_hi);
         }
     }
 
@@ -2005,9 +2001,8 @@ static inline cudaError_t at_fa2_launch_bwd(
     int B, int T, int n_h, int n_kv, int Dh, int deterministic, int use_sm90_fa3, cudaStream_t stream
 ) {
     const float scale = 1.0f / sqrtf((float)Dh);
-    const int total_rows = B * n_h * T;
-    const int heads_per_cta = (Dh == 64) ? 16 : 8;
-    k_fa2_bwd_preprocess<<<(total_rows + heads_per_cta - 1) / heads_per_cta, 128, 0, stream>>>(
+    const unsigned int prep_grid = (unsigned int)at_fa2_bwd_prep_grid(B, n_h, T, Dh);
+    k_fa2_bwd_preprocess<<<prep_grid, 128, 0, stream>>>(
         attn_o, d_attn_o, fa_delta, deterministic ? nullptr : dq, B, T, n_h, Dh);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return err;
