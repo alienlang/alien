@@ -465,7 +465,7 @@
   ;; e^x with IEEE-754 special cases: NaN propagates, +inf above 709.7827, +0.0 below -745.1332. For |x| < 670
   ;; (checked in 1 unsigned 32-bit compare, avoiding a 4-cycle x*x mul), s * tmp stays normal in one straight-line block.
   (def- exp-k ((x f64)) -> f64
-    (if (u64< (u64-and (u64-shr (f64->bits x) 32) 2147483647) 1082454016) (exp-fast x none) (exp-slow x)))
+    (if (u64>= (u64-and (u64-shr (f64->bits x) 32) 2147483647) 1082454016) (exp-slow x) (exp-fast x none)))
 
   ;; Fast straight-line 2^(x + xt) for |x| < 968 (top in [-968, 968]) with fused exponent scaling.
   (defmacro exp2-fast (x xt)
