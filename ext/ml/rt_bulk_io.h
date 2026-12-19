@@ -2225,12 +2225,39 @@ static const char *rt_bulk_fused_upload(RtState *st, RtBulkBatch *b, uint8_t *bu
     return rt_bulk_fused_upload_ex(st, b, buf, pinned, pipe, NULL, NULL);
 }
 
-/* Run the plan through PLAN_RUN ASYNC with the result sink armed; on success *n_out output handles
- * are in rt_plan_sink.hs. On failure code, msg and at describe the error (no reply was sent). */
+/* Per-session non-aliasing scratch for fused bulk UL_RUN_DL handlers (owned by RtState.bulk_scratch). */
+typedef struct {
+    char *ptoks[RT_PLAN_MAX_IO + 16];
+    RtSlot *in_slots[RT_PLAN_MAX_IO];
+    RtBulkBatch b;
+    RtBulkBatch ob;
+    RtBulkBatch cg_ob;
+} RtBulkScratch;
+
+static inline RtBulkScratch *rt_bulk_ensure_scratch(RtState *st) {
+    if (!st) return NULL;
+    if (st->bulk_scratch) return (RtBulkScratch *)st->bulk_scratch;
+    if (RT_SCRATCH_OOM_HIT(5)) return NULL;
+    RtBulkScratch *bs = (RtBulkScratch *)malloc(sizeof(*bs));
+    if (!bs) return NULL;
+    st->bulk_scratch = bs;
+    return bs;
+}
+
+/* Run the plan through PLAN_RUN ASYNC with the per-session result sink armed; on success *n_out
+ * output handles are in ps->sink.hs. On failure code, msg and at describe the error (no reply was sent). */
 static bool rt_bulk_fused_plan(RtState *st, uint64_t id, char **toks, int ntoks, const char **code,
                                const char **msg, int *at) {
-    static char *ptoks[RT_PLAN_MAX_IO + 16];
-    static char id_tok[24];
+    RtBulkScratch *bs = rt_bulk_ensure_scratch(st);
+    RtPlanScratch *ps = rt_plan_ensure_scratch(st);
+    if (!bs || !ps) {
+        *code = "ERR_OOM";
+        *msg = "fused bulk scratch allocation failed";
+        *at = 0;
+        return false;
+    }
+    char **ptoks = bs->ptoks;
+    char id_tok[24];
     int n = 0;
     (void)snprintf(id_tok, sizeof(id_tok), "%" PRIu64, id);
     ptoks[n++] = (char *)"V1";
@@ -2245,7 +2272,7 @@ static bool rt_bulk_fused_plan(RtState *st, uint64_t id, char **toks, int ntoks,
         *msg = RT_MMAP_OP_ERR;
         return false;
     }
-    RtPlanSink *k = &rt_plan_sink;
+    RtPlanSink *k = &ps->sink;
     memset(k, 0, sizeof(*k));
     k->active = true;
     handle_plan_run(st, -1, id, ptoks, n);
@@ -2381,7 +2408,9 @@ static bool rt_bulk_fused_sync_cg_direct(RtState *st, int fd, uint64_t id, RtBul
         !pl->cg_captured || pl->cg_bind_pending || pl->cg_n_out <= 0 || (unsigned)pl->cg_n_out > RT_BULK_COUNT ||
         rt_plan_has_dirty_zero_once(pl))
         return false;
-    static RtSlot *in_slots[RT_PLAN_MAX_IO];
+    RtBulkScratch *bs = rt_bulk_ensure_scratch(st);
+    if (!bs) return false;
+    RtSlot **in_slots = bs->in_slots;
     for (uint64_t i = 0; i < ni; ++i) {
         uint64_t h = 0;
         if (!rt_parse_u64(ptoks[2 + i], &h) || !(in_slots[i] = rt_lookup_handle_peek(st, h))) return false;
@@ -2391,12 +2420,12 @@ static bool rt_bulk_fused_sync_cg_direct(RtState *st, int fd, uint64_t id, RtBul
     if (!rt_plan_cg_sig_match(st, pl, in_slots, (int)ni) || !rt_plan_ref_handles_live(st, pl) ||
         rt_plan_input_aliases_update(st, pl, in_slots, (int)ni))
         return false;
-    static RtBulkBatch ob;
+    RtBulkBatch *ob = &bs->cg_ob;
     CUdeviceptr src_ptrs[RT_BULK_COUNT];
-    ob.count = (size_t)pl->cg_n_out;
-    ob.size = 8u + ob.count * RT_BULK_DESC;
-    for (size_t j = 0; j < ob.count; ++j) {
-        RtBulkEntry *e = &ob.entries[j];
+    ob->count = (size_t)pl->cg_n_out;
+    ob->size = 8u + ob->count * RT_BULK_DESC;
+    for (size_t j = 0; j < ob->count; ++j) {
+        RtBulkEntry *e = &ob->entries[j];
         /* Synthetic slot-0 handle: positive, distinct, and guaranteed ERR_STALE_HANDLE if passed back. */
         e->handle = ((uint64_t)(1u + j) << RT_HANDLE_SLOT_BITS);
         e->slot = NULL;
@@ -2404,9 +2433,9 @@ static bool rt_bulk_fused_sync_cg_direct(RtState *st, int fd, uint64_t id, RtBul
         e->numel = pl->cg_out_numel[j];
         e->bytes = pl->cg_out_nbytes[j];
         src_ptrs[j] = e->bytes ? rt_plan_cg_out_src(pl, (int)j) : 0;
-        if ((e->bytes && !src_ptrs[j]) || !rt_bulk_extent(&ob.size, e->bytes, &e->off, RT_BULK_CAP)) return false;
+        if ((e->bytes && !src_ptrs[j]) || !rt_bulk_extent(&ob->size, e->bytes, &e->off, RT_BULK_CAP)) return false;
     }
-    if (!rt_bulk_arena_pin(st, ob.size, false)) return false;
+    if (!rt_bulk_arena_pin(st, ob->size, false)) return false;
 
     /* Committed to the direct zero-copy path. Stamp input use epochs to match handle_plan_run. */
     uint64_t ep = st->comp_epoch ? st->comp_epoch : 1u;
@@ -2425,9 +2454,9 @@ static bool rt_bulk_fused_sync_cg_direct(RtState *st, int fd, uint64_t id, RtBul
     }
     bool staged = rt_plan_cg_stage_inputs(st, pl, in_slots);
     bool launched = staged && st->cu.cuGraphLaunch(pl->cg_exec, st->cu.stream) == CUDA_SUCCESS;
-    uint8_t *dst = launched ? rt_bulk_dl_begin(&ob) : NULL;
+    uint8_t *dst = launched ? rt_bulk_dl_begin(ob) : NULL;
     bool d2h_q = false;
-    CUresult drc = launched ? rt_bulk_dma_d2h_ptrs(st, &ob, src_ptrs, dst, st->cu.stream, &d2h_q) : CUDA_SUCCESS;
+    CUresult drc = launched ? rt_bulk_dma_d2h_ptrs(st, ob, src_ptrs, dst, st->cu.stream, &d2h_q) : CUDA_SUCCESS;
     if (launched && drc == CUDA_SUCCESS && rt_cuda_sync(st) == CUDA_SUCCESS) {
         if (pl->cg_async_pending && pl->cg_async_stream == st->cu.stream) {
             pl->cg_async_pending = false;
@@ -2436,7 +2465,7 @@ static bool rt_bulk_fused_sync_cg_direct(RtState *st, int fd, uint64_t id, RtBul
         }
         pl->cg_replays++;
         rt_plan_cg_track_ptrs(pl, in_slots, (int)ni);
-        rt_bulk_fused_reply(fd, id, &ob);
+        rt_bulk_fused_reply(fd, id, ob);
         return true;
     }
     bool synced = rt_cuda_sync(st) == CUDA_SUCCESS;
@@ -2455,16 +2484,21 @@ static bool rt_bulk_fused_sync_cg_direct(RtState *st, int fd, uint64_t id, RtBul
 
 /* sync: H2D, plan and D2H all queued on st->cu.stream, one join, outputs released, one reply. */
 static void rt_bulk_fused_sync(RtState *st, int fd, uint64_t id, char **toks, int ntoks) {
-    static RtBulkBatch b, ob;
+    RtBulkScratch *bs = rt_bulk_ensure_scratch(st);
+    if (!bs) {
+        rt_bulk_fused_fail(st, fd, id, 0, "ERR_OOM", "fused bulk scratch allocation failed");
+        return;
+    }
+    RtBulkBatch *b = &bs->b, *ob = &bs->ob;
     uint8_t *buf = NULL;
     bool pinned = false;
-    const char *err = rt_bulk_fused_input(st, toks, &b, &buf, &pinned);
+    const char *err = rt_bulk_fused_input(st, toks, b, &buf, &pinned);
     if (err) {
         rt_bulk_fused_fail_str(st, fd, id, err);
         return;
     }
-    if (rt_bulk_fused_sync_cg_direct(st, fd, id, &b, buf, pinned, toks + 3, ntoks - 3)) return;
-    err = rt_bulk_fused_upload(st, &b, buf, pinned, false);
+    if (rt_bulk_fused_sync_cg_direct(st, fd, id, b, buf, pinned, toks + 3, ntoks - 3)) return;
+    err = rt_bulk_fused_upload(st, b, buf, pinned, false);
     if (err) {
         rt_bulk_fused_fail_str(st, fd, id, err);
         return;
@@ -2475,27 +2509,33 @@ static void rt_bulk_fused_sync(RtState *st, int fd, uint64_t id, char **toks, in
         rt_bulk_fused_fail(st, fd, id, at, code, msg);
         return;
     }
-    err = rt_bulk_describe_hs(st, rt_plan_sink.hs, (size_t)rt_plan_sink.n_out, &ob);
+    RtPlanSink *sink = &((RtPlanScratch *)st->plan_scratch)->sink;
+    err = rt_bulk_describe_hs(st, sink->hs, (size_t)sink->n_out, ob);
     if (!err) {
-        bool dpin = rt_bulk_arena_pin(st, ob.size, false);
-        uint8_t *dst = rt_bulk_dl_begin(&ob);
-        bool queued = false, tried = dpin && rt_bulk_device_only(st, &ob) && st->cu.stream;
-        CUresult rc = tried ? rt_bulk_dma_enqueue(st, &ob, dst, false, st->cu.stream, &queued) : CUDA_SUCCESS;
+        bool dpin = rt_bulk_arena_pin(st, ob->size, false);
+        uint8_t *dst = rt_bulk_dl_begin(ob);
+        bool queued = false, tried = dpin && rt_bulk_device_only(st, ob) && st->cu.stream;
+        CUresult rc = tried ? rt_bulk_dma_enqueue(st, ob, dst, false, st->cu.stream, &queued) : CUDA_SUCCESS;
         if (tried && rc == CUDA_SUCCESS) err = rt_cuda_sync(st) == CUDA_SUCCESS ? NULL : "ERR_SESSION_POISONED fused bulk join failed";
         else if (tried && (queued || !rt_bulk_cuda_rejected(rc))) {
             st->poisoned = true;
             err = "ERR_SESSION_POISONED fused bulk download failed";
-        } else err = rt_bulk_dl_joined(st, &ob, dst, dpin);
+        } else err = rt_bulk_dl_joined(st, ob, dst, dpin);
     }
-    for (int i = 0; i < rt_plan_sink.n_out; ++i)
-        if (rt_lookup_handle_raw(st, rt_plan_sink.hs[i])) rt_free_slot_idx(st, rt_handle_slot(rt_plan_sink.hs[i]));
+    for (int i = 0; i < sink->n_out; ++i)
+        if (rt_lookup_handle_raw(st, sink->hs[i])) rt_free_slot_idx(st, rt_handle_slot(sink->hs[i]));
     if (err) rt_bulk_fused_fail_str(st, fd, id, err);
-    else rt_bulk_fused_reply(fd, id, &ob);
+    else rt_bulk_fused_reply(fd, id, ob);
 }
 
 /* pipe / drain: D2H(previous) on d2h_stream || H2D(this) || compute(this); joins only the D2H (+ deferred H2D). */
 static void rt_bulk_fused_pipe(RtState *st, int fd, uint64_t id, char **toks, int ntoks, bool drain) {
-    static RtBulkBatch b, pb;
+    RtBulkScratch *bs = rt_bulk_ensure_scratch(st);
+    if (!bs) {
+        rt_bulk_fused_fail(st, fd, id, 0, "ERR_OOM", "fused bulk scratch allocation failed");
+        return;
+    }
+    RtBulkBatch *b = &bs->b, *pb = &bs->ob;
     RtBulkPipe *q = &rt_bulk_pipe;
     bool had_prev = q->active, dl_async = false;
     const char *err = NULL;
@@ -2503,13 +2543,13 @@ static void rt_bulk_fused_pipe(RtState *st, int fd, uint64_t id, char **toks, in
     bool pinned = false;
     CUevent h2d_ev = NULL;
     uint64_t h2d_wait_epoch = 0;
-    if (!drain) err = rt_bulk_fused_input(st, toks, &b, &buf, &pinned);
+    if (!drain) err = rt_bulk_fused_input(st, toks, b, &buf, &pinned);
     if (err) {
         rt_bulk_fused_fail_str(st, fd, id, err);
         return;
     }
-    if (had_prev) err = rt_bulk_pipe_dl_start(st, &pb, &dl_async);
-    if (!err && !drain) err = rt_bulk_fused_upload_ex(st, &b, buf, pinned, true, &h2d_ev, &h2d_wait_epoch);
+    if (had_prev) err = rt_bulk_pipe_dl_start(st, pb, &dl_async);
+    if (!err && !drain) err = rt_bulk_fused_upload_ex(st, b, buf, pinned, true, &h2d_ev, &h2d_wait_epoch);
     const char *code = NULL, *msg = NULL;
     int at = 0;
     bool ran = !err && !drain && rt_bulk_fused_plan(st, id, toks + 3, ntoks - 3, &code, &msg, &at);
@@ -2526,10 +2566,11 @@ static void rt_bulk_fused_pipe(RtState *st, int fd, uint64_t id, char **toks, in
     if (!err && !drain && !ran) err = "";
     if (!h2d_ok && !err) err = "ERR_SESSION_POISONED pipelined upload join failed";
     if (!joined && !err) err = "ERR_SESSION_POISONED pipelined download join failed";
+    RtPlanSink *sink = ran ? &((RtPlanScratch *)st->plan_scratch)->sink : NULL;
     if (ran && !err) {
-        q->n = (size_t)rt_plan_sink.n_out;
+        q->n = (size_t)sink->n_out;
         for (size_t i = 0; i < q->n; ++i) {
-            q->hs[i] = rt_plan_sink.hs[i];
+            q->hs[i] = sink->hs[i];
             st->slots[rt_handle_slot(q->hs[i])].epoch = 0;
         }
         q->comp_recorded = st->is_cuda && rt_bulk_pipe_event(st, &q->comp_ev) &&
@@ -2539,12 +2580,12 @@ static void rt_bulk_fused_pipe(RtState *st, int fd, uint64_t id, char **toks, in
         st->comp_epoch = ep + 1u;
         q->active = true;
     } else if (ran) {
-        for (int i = 0; i < rt_plan_sink.n_out; ++i)
-            if (rt_lookup_handle_raw(st, rt_plan_sink.hs[i])) rt_free_slot_idx(st, rt_handle_slot(rt_plan_sink.hs[i]));
+        for (int i = 0; i < sink->n_out; ++i)
+            if (rt_lookup_handle_raw(st, sink->hs[i])) rt_free_slot_idx(st, rt_handle_slot(sink->hs[i]));
     }
     if (err && err[0]) rt_bulk_fused_fail_str(st, fd, id, err);
     else if (err) rt_bulk_fused_fail(st, fd, id, at, code, msg);
-    else rt_bulk_fused_reply(fd, id, had_prev ? &pb : NULL);
+    else rt_bulk_fused_reply(fd, id, had_prev ? pb : NULL);
 }
 
 /* Parse the fused verb's mode and fixed tokens, then serve it. */
@@ -2580,7 +2621,7 @@ static void rt_bulk_run_ul_dl(RtState *st, int fd, uint64_t id, char **toks, int
 }
 
 /* Slow-path verb dispatch: don't add parsing or allocation to unrelated V1 requests. */
-static bool rt_bulk_dispatch(RtState *st, int fd, uint64_t id, const char *verb, char *rest) {
+RT_NOINLINE static bool rt_bulk_dispatch(RtState *st, int fd, uint64_t id, const char *verb, char *rest) {
     bool download = strcmp(verb, "DOWNLOAD_MULTI") == 0;
     bool dl_shared = strcmp(verb, "DOWNLOAD_MULTI_ARENA") == 0;
     bool dl_async = strcmp(verb, "DOWNLOAD_MULTI_ARENA_ASYNC") == 0;

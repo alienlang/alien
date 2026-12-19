@@ -4023,7 +4023,7 @@ static int rt_cublaslt_gemm_acc(RtState *st, RtLtKey key, bool prepare, RtSlot *
 }
 
 /* Returns 1 on success, -1 for a rejected request, and 0 for another verb. */
-static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
+RT_NOINLINE static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                      char *errcode, char *errbuf, size_t errsz) {
     if (strcmp(verb, "LT_SYM_STATS") == 0 || strcmp(verb, "LT_SYM_PREPARE") == 0)
         return rt_lt_sym_verb(st, verb, toks, ntoks, errcode, errbuf, errsz);

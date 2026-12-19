@@ -364,8 +364,9 @@ static bool rt_hr_setup(RtState *st, RtDistGroup *pg, RtHrChan *c, char *errcode
     rec.rank = pg->rank;
     rec.phase = 1;
     if (pg->rank == 0) {
-        static uint32_t ctr;
-        snprintf(c->shm_name, sizeof(c->shm_name), "/alien-hr-%d-%d-%" PRIu64 "-%u", (int)getpid(), pg->pg_id, c->gen, ++ctr);
+        static _Atomic uint32_t ctr = 0;
+        uint32_t id = atomic_fetch_add_explicit(&ctr, 1u, memory_order_relaxed) + 1u;
+        snprintf(c->shm_name, sizeof(c->shm_name), "/alien-hr-%d-%d-%" PRIu64 "-%u", (int)getpid(), pg->pg_id, c->gen, id);
         int fd = shm_open(c->shm_name, O_RDWR | O_CREAT | O_EXCL, 0600);
         bool ok0 = false;
         if (fd >= 0) {

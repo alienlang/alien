@@ -14,11 +14,76 @@
  * ------------------------------------------------------------------------- */
 
 #define RT_PLAN_MAX_OPS 16384
+#ifndef RT_PLAN_MAX_IO
 #define RT_PLAN_MAX_IO  4096
+#endif
 #define RT_PLAN_MAX_CG_BUFS (RT_PLAN_MAX_OPS + RT_PLAN_MAX_IO)
 /* CR5-W1: the warm-up frees one buffer per op (plus the inputs) into cu_pool before capture. */
 _Static_assert(RT_MAX_POOL >= RT_PLAN_MAX_OPS + RT_PLAN_MAX_IO,
                "cu_pool must hold a full plan's warm-up buffers so any plan can be graph-captured");
+
+/* Per-session sink armed around one handle_plan_run call by fused bulk verbs. */
+typedef struct {
+    bool active, failed;
+    int n_out, failed_at;
+    uint64_t hs[RT_PLAN_MAX_IO];
+    char code[64], msg[256];
+} RtPlanSink;
+
+/* Per-session non-aliasing scratch for plan compilation and execution (owned by RtState.plan_scratch). */
+typedef struct {
+    char *create_lines[RT_PLAN_MAX_OPS + 8];
+    char *create_toks[RT_PLAN_MAX_IO + 16];
+    RtPlanSink sink;
+    char out_buf[RT_PLAN_MAX_IO * 22 + 16];
+    CUdeviceptr slot_dst[RT_PLAN_MAX_IO];
+    RtCudaCopy stage_copies[RT_PLAN_MAX_IO];
+    RtCudaCopy out_copies[RT_PLAN_MAX_IO];
+    RtSlot *run_in_slots[RT_PLAN_MAX_IO];
+    uint64_t run_out_hs[RT_PLAN_MAX_IO];
+    int run_donate_slots[RT_PLAN_MAX_IO];
+    uint64_t run_reg_h[RT_PLAN_MAX_OPS];
+    size_t run_arena_rec_nbytes[RT_PLAN_MAX_OPS];
+} RtPlanScratch;
+
+/* Per-session lazily allocated scratch for optional CUDA Graph plan capture (owned by
+ * RtState.plan_capture_scratch; freed in rt_cleanup_all_ex and ffi_fork_drop_abandoned_ctxs). */
+typedef struct {
+    RtSlot in_slots[RT_PLAN_MAX_IO];
+    RtSlot *in_slot_ptrs[RT_PLAN_MAX_IO];
+    int detached_for_reg[RT_PLAN_MAX_OPS];
+    bool is_out[RT_PLAN_MAX_OPS];
+    uint64_t warm_reg_h[RT_PLAN_MAX_OPS];
+    bool patch_in_ok[RT_PLAN_MAX_IO];
+    bool patch_reg_ok[RT_PLAN_MAX_OPS];
+    RtCgpBufDesc patch_desc[2 * RT_PLAN_MAX_IO];
+    RtCgpInterval patch_iv[2 * RT_PLAN_MAX_IO];
+    uint64_t patch_seg_alive_max[4 * RT_PLAN_MAX_IO];
+    uint8_t patch_seg_has_alive[4 * RT_PLAN_MAX_IO];
+} RtPlanCaptureScratch;
+
+_Static_assert(((2 * RT_PLAN_MAX_IO) & ((2 * RT_PLAN_MAX_IO) - 1)) == 0,
+               "2 * RT_PLAN_MAX_IO must be a power of 2 for patch segment tree scratch");
+
+static inline RtPlanScratch *rt_plan_ensure_scratch(RtState *st) {
+    if (!st) return NULL;
+    if (st->plan_scratch) return (RtPlanScratch *)st->plan_scratch;
+    if (RT_SCRATCH_OOM_HIT(0)) return NULL;
+    RtPlanScratch *ps = (RtPlanScratch *)calloc(1, sizeof(*ps));
+    if (!ps) return NULL;
+    st->plan_scratch = ps;
+    return ps;
+}
+
+static inline RtPlanCaptureScratch *rt_plan_ensure_capture_scratch(RtState *st) {
+    if (!st) return NULL;
+    if (st->plan_capture_scratch) return (RtPlanCaptureScratch *)st->plan_capture_scratch;
+    if (RT_SCRATCH_OOM_HIT(1)) return NULL;
+    RtPlanCaptureScratch *cs = (RtPlanCaptureScratch *)malloc(sizeof(*cs));
+    if (!cs) return NULL;
+    st->plan_capture_scratch = cs;
+    return cs;
+}
 
 typedef enum {
     POP_FILL = 1,
@@ -2312,7 +2377,7 @@ static bool rt_plan_exec_adamw_multi(RtState *st, const RtPlanOp *op, const uint
 }
 
 /* Standalone RPC: V1 <req_id> ADAMW_MULTI_STEP <state_h> <lr> <b1> <b2> <eps> <wd> <flags> <K> <p0> <g0> <m0> <v0> ... */
-static void handle_adamw_multi_step(RtState *st, int fd, uint64_t req_id, char **toks, int ntoks) {
+RT_NOINLINE static void handle_adamw_multi_step(RtState *st, int fd, uint64_t req_id, char **toks, int ntoks) {
     if (ntoks < 15) {
         send_err(fd, req_id, 0, "ERR_PARSE", "ADAMW_MULTI_STEP expects state lr b1 b2 eps wd flags K p0 g0 m0 v0 ...");
         return;
@@ -3231,12 +3296,18 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
         snprintf(errbuf, errsz, "plan table full (max %d)", RT_MAX_PLANS - 1);
         return false;
     }
+    RtPlanScratch *ps = rt_plan_ensure_scratch(st);
+    if (!ps) {
+        strcpy(errcode, "ERR_OOM");
+        snprintf(errbuf, errsz, "plan scratch allocation failed");
+        return false;
+    }
     char *copy = (char *)malloc(raw_len + 1);
     if (!copy) { strcpy(errcode, "ERR_OOM"); return false; }
     memcpy(copy, raw, raw_len);
     copy[raw_len] = '\0';
 
-    static char *lines[RT_PLAN_MAX_OPS + 8];
+    char **lines = ps->create_lines;
     int nlines = 0;
     char *p = copy;
     char *end = copy + raw_len;
@@ -3261,7 +3332,7 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
         snprintf(errbuf, errsz, "plan too short");
         return false;
     }
-    static char *toks[RT_PLAN_MAX_IO + 16];
+    char **toks = ps->create_toks;
     int nt = split_ws(lines[0], toks, 8);
     uint64_t ni = 0;
     if (nt != 2 || strcmp(toks[0], "INPUTS") != 0 || !rt_parse_u64(toks[1], &ni) || ni > RT_PLAN_MAX_IO) {
@@ -4506,18 +4577,11 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
 /* CR9-W3: result sink for fused bulk verbs (UL_RUN_DL in rt_bulk_io.h). While active, PLAN_RUN records
  * its output handles or its error here instead of replying, so one RPC can chain upload, run and download.
  * The dispatcher is single threaded; the sink is armed and disarmed around one handle_plan_run call. */
-typedef struct {
-    bool active, failed;
-    int n_out, failed_at;
-    uint64_t hs[RT_PLAN_MAX_IO];
-    char code[64], msg[256];
-} RtPlanSink;
-static RtPlanSink rt_plan_sink;
-
-/* Reply with a PLAN_RUN error, or record it in the armed sink (the fused caller replies itself). */
-static void rt_plan_reply_err(int fd, uint64_t req_id, int at, const char *code, const char *msg) {
-    RtPlanSink *k = &rt_plan_sink;
-    if (!k->active) {
+/* Reply with a PLAN_RUN error, or record it in the armed per-session sink (the fused caller replies itself). */
+static void rt_plan_reply_err(RtState *st, int fd, uint64_t req_id, int at, const char *code, const char *msg) {
+    RtPlanScratch *ps = st ? (RtPlanScratch *)st->plan_scratch : NULL;
+    RtPlanSink *k = ps ? &ps->sink : NULL;
+    if (!k || !k->active) {
         send_err(fd, req_id, at, code, msg);
         return;
     }
@@ -4557,19 +4621,24 @@ static void rt_plan_async_mark(RtState *st, RtCompiledPlan *pl) {
 /* Emits the PLAN_RUN OK response with the output handle list (or fills the armed fused-verb sink). */
 static void rt_plan_send_outputs(RtState *st, int fd, uint64_t req_id,
                                  const uint64_t *out_hs, int n_out) {
-    if (rt_plan_sink.active) {
-        for (int i = 0; i < n_out; ++i) rt_plan_sink.hs[i] = out_hs[i];
-        rt_plan_sink.n_out = n_out;
+    RtPlanScratch *ps = rt_plan_ensure_scratch(st);
+    if (!ps) {
+        send_err(fd, req_id, 0, "ERR_OOM", "plan scratch allocation failed");
         return;
     }
-    static char out_buf[RT_PLAN_MAX_IO * 22 + 16];
+    if (ps->sink.active) {
+        for (int i = 0; i < n_out; ++i) ps->sink.hs[i] = out_hs[i];
+        ps->sink.n_out = n_out;
+        return;
+    }
+    char *out_buf = ps->out_buf;
     size_t pos = 0;
     out_buf[0] = '\0';
     for (int i = 0; i < n_out; ++i) {
         RtSlot *os = rt_lookup_handle(st, out_hs[i]);
         if (os) os->epoch = st->epoch_depth;
-        int w = snprintf(out_buf + pos, sizeof(out_buf) - pos, "%s%" PRIu64, i == 0 ? "" : " ", out_hs[i]);
-        if (w > 0 && pos + (size_t)w < sizeof(out_buf)) pos += (size_t)w;
+        int w = snprintf(out_buf + pos, sizeof(ps->out_buf) - pos, "%s%" PRIu64, i == 0 ? "" : " ", out_hs[i]);
+        if (w > 0 && pos + (size_t)w < sizeof(ps->out_buf)) pos += (size_t)w;
     }
     send_ok(fd, req_id, out_buf);
 }
@@ -4706,37 +4775,157 @@ static bool rt_plan_cgp_clean(const RtCompiledPlan *pl, bool *in_ok, bool *reg_o
     return true;
 }
 
-/* True when the capture handed out [base, base + span) exactly once, as one block starting at base:
- * no other captured op (an opaque cuBLAS workspace included) ever owned those bytes. */
-static bool rt_plan_cgp_unique(const RtState *st, CUdeviceptr base, size_t span) {
-    const RtCgAllocLog *lg = &st->cg_alloc_log;
-    if (!lg->active || lg->overflow || !base || !span) return false;
-    int hits = 0;
-    bool exact = false;
-    for (int k = 0; k < lg->n; ++k) {
-        if (lg->ptrs[k] < base + span && base < lg->ptrs[k] + lg->bytes[k]) {
-            hits++;
-            exact = lg->ptrs[k] == base && lg->bytes[k] >= span;
-        }
-    }
-    return hits == 1 && exact;
+/* Static max-last segment tree over RtCgAllocLog closed intervals: O(A log A) build,
+ * strict worst-case O(log A) per uniqueness query (even with enclosing [0, HUGE] entries). */
+typedef struct {
+    RtCgpSegTree tree;
+    bool valid;
+    bool has_overflow;
+} RtCgAllocIdx;
+
+static void rt_cg_alloc_idx_free(RtCgAllocIdx *idx) {
+    if (!idx) return;
+    rt_cgp_segtree_free(&idx->tree);
+    memset(idx, 0, sizeof(*idx));
 }
 
-/* Drops every proposed buffer whose range holds one of the plan's literal 64-bit scalars (a FILL
- * value, a KERNEL_LAUNCH scalar argument): the graph scan would otherwise read that scalar as an
- * address. Device addresses below 4 GiB are never proposed, so lengths and strides cannot match. */
-static void rt_plan_cgp_scalar_clash(const RtCompiledPlan *pl, RtCgpBufDesc *desc, int nb) {
-    for (int b = 0; b < nb; ++b)
-        if (desc[b].base < (UINT64_C(1) << 32)) desc[b].cand = false;
+static void rt_cg_alloc_idx_build(const RtCgAllocLog *lg, RtCgAllocIdx *idx) {
+    memset(idx, 0, sizeof(*idx));
+    if (!lg || !lg->active || lg->overflow || lg->n <= 0 || lg->n > (1 << 29)) return;
+    int n = lg->n;
+    RtCgpInterval *iv = RT_SCRATCH_OOM_HIT(9) ? NULL : (RtCgpInterval *)malloc((size_t)n * sizeof(*iv));
+    if (!iv) return;
+    int n_iv = 0;
+    for (int k = 0; k < n; ++k) {
+        uint64_t ptr = (uint64_t)lg->ptrs[k];
+        uint64_t bytes = (uint64_t)lg->bytes[k];
+        if (bytes == 0u) {
+            /* Conservatively index non-null zero-byte log entries as non-exact points [ptr, ptr]
+             * (idx = 0) so any query spanning ptr fails closed. */
+            if (ptr != 0u) iv[n_iv++] = (RtCgpInterval){ ptr, ptr, 0 };
+            continue;
+        }
+        uint64_t last = 0u;
+        if (!rt_closed_range_u64(ptr, bytes, &last)) {
+            free(iv);
+            idx->has_overflow = true;
+            return;
+        }
+        iv[n_iv++] = (RtCgpInterval){ ptr, last, 1 };
+    }
+    if (n_iv == 0) {
+        free(iv);
+        idx->valid = true;
+        return;
+    }
+    uint32_t P = rt_cgp_next_pow2(n_iv);
+    uint64_t *seg_max = (uint64_t *)malloc((size_t)P * 2u * sizeof(*seg_max));
+    if (!seg_max) {
+        free(iv);
+        return;
+    }
+    rt_cgp_segtree_build_inplace(&idx->tree, iv, n_iv, seg_max, NULL, NULL, true);
+    idx->valid = true;
+}
+
+/* True when the capture handed out closed range [base, base + span - 1] exactly once as a
+ * single non-empty allocation starting at base with bytes >= span: no other captured op ever
+ * owned any byte in that range. Fails closed on empty/overflowing query or overflowing log.
+ * Stops on the 1st non-exact overlap or 2nd exact hit: strict worst-case O(log A). */
+static bool rt_plan_cgp_unique_indexed(const RtCgAllocIdx *idx, CUdeviceptr base, size_t span) {
+    uint64_t q_last = 0u;
+    if (!idx || !idx->valid || idx->has_overflow || idx->tree.n <= 0 || !idx->tree.seg_max ||
+        !rt_closed_range_u64((uint64_t)base, (uint64_t)span, &q_last))
+        return false;
+    const RtCgpInterval *iv = idx->tree.iv;
+    const uint64_t *seg_max = idx->tree.seg_max;
+    uint32_t n = (uint32_t)idx->tree.n;
+    uint32_t P = idx->tree.P;
+    uint64_t q_lo = (uint64_t)base;
+    RtCgpItNode stk[64];
+    int sp = 0;
+    int exact_hits = 0;
+    if (iv[0].lo <= q_last && seg_max[1u] >= q_lo) stk[sp++] = (RtCgpItNode){ 1u, 0u, P - 1u };
+    while (sp > 0) {
+        RtCgpItNode cur = stk[--sp];
+        if (cur.l == cur.r) {
+            const RtCgpInterval *e = &iv[cur.l];
+            if (e->lo <= q_last && e->last >= q_lo) {
+                if (e->idx == 0 || e->lo != q_lo || e->last < q_last) return false;
+                exact_hits++;
+                if (exact_hits > 1) return false;
+            }
+            continue;
+        }
+        uint32_t mid = cur.l + ((cur.r - cur.l) >> 1);
+        uint32_t rc = (cur.u << 1) | 1u;
+        uint32_t lc = cur.u << 1;
+        if (mid + 1u < n && iv[mid + 1u].lo <= q_last && seg_max[rc] >= q_lo)
+            stk[sp++] = (RtCgpItNode){ rc, mid + 1u, cur.r };
+        if (iv[cur.l].lo <= q_last && seg_max[lc] >= q_lo)
+            stk[sp++] = (RtCgpItNode){ lc, cur.l, mid };
+    }
+    return exact_hits == 1;
+}
+
+/* Drops every proposed buffer whose closed range holds one of the plan's literal 64-bit scalars
+ * (a FILL value, a KERNEL_LAUNCH scalar argument), or whose base < 4 GiB, or whose range is empty
+ * or overflows u64. Uses a dynamic alive-max segment tree: strict worst-case O((nb + n_scalars) log nb). */
+static void rt_plan_cgp_scalar_clash(const RtCompiledPlan *pl, RtCgpBufDesc *desc, int nb,
+                                     RtCgpInterval *iv_buf, uint64_t *seg_alive_max_buf,
+                                     uint8_t *seg_has_alive_buf) {
+    if (!desc || nb <= 0) return;
+    int nc = 0;
+    for (int b = 0; b < nb; ++b) {
+        if (!desc[b].cand) continue;
+        uint64_t last = 0u;
+        if ((uint64_t)desc[b].base < (UINT64_C(1) << 32) ||
+            !rt_closed_range_u64((uint64_t)desc[b].base, (uint64_t)desc[b].span, &last)) {
+            desc[b].cand = false;
+            continue;
+        }
+        iv_buf[nc++] = (RtCgpInterval){ (uint64_t)desc[b].base, last, b };
+    }
+    if (!pl || nc == 0) return;
+    RtCgpSegTree tree;
+    rt_cgp_segtree_build_inplace(&tree, iv_buf, nc, NULL, seg_alive_max_buf, seg_has_alive_buf, false);
+    const RtCgpInterval *iv = tree.iv;
+    uint32_t n = (uint32_t)tree.n;
+    uint32_t P = tree.P;
     for (int i = 0; i < pl->n_ops; ++i) {
+        if (!tree.seg_has_alive[1u]) return;
         const RtPlanOp *op = &pl->ops[i];
         int na = op->kind == POP_KERNEL_LAUNCH && op->klaunch ? op->klaunch->nargs : 0;
         for (int a = -1; a < na; ++a) {
+            if (!tree.seg_has_alive[1u]) return;
             if (a < 0 && op->kind != POP_FILL) continue;
             if (a >= 0 && op->klaunch->args[a].arg_kind != 3) continue;
             uint64_t v = a < 0 ? op->scalar.val.u64 : op->klaunch->args[a].scalar.val.u64;
-            for (int b = 0; b < nb; ++b)
-                if (desc[b].cand && v >= desc[b].base && v - desc[b].base < desc[b].span) desc[b].cand = false;
+            if (v < (UINT64_C(1) << 32)) continue;
+            RtCgpItNode stk[64];
+            int sp = 0;
+            if (iv[0].lo <= v && tree.seg_alive_max[1u] >= v)
+                stk[sp++] = (RtCgpItNode){ 1u, 0u, P - 1u };
+            while (sp > 0) {
+                RtCgpItNode cur = stk[--sp];
+                if (cur.l == cur.r) {
+                    if (iv[cur.l].lo <= v && iv[cur.l].last >= v) {
+                        desc[iv[cur.l].idx].cand = false;
+                        rt_cgp_segtree_kill(&tree, cur.l);
+                    }
+                    continue;
+                }
+                uint32_t mid = cur.l + ((cur.r - cur.l) >> 1);
+                uint32_t rc = (cur.u << 1) | 1u;
+                uint32_t lc = cur.u << 1;
+                if (mid + 1u < n && tree.seg_has_alive[rc] &&
+                    iv[mid + 1u].lo <= v && tree.seg_alive_max[rc] >= v)
+                    stk[sp++] = (RtCgpItNode){ rc, mid + 1u, cur.r };
+                if (tree.seg_has_alive[lc] &&
+                    iv[cur.l].lo <= v && tree.seg_alive_max[lc] >= v)
+                    stk[sp++] = (RtCgpItNode){ lc, cur.l, mid };
+            }
+            if (!tree.seg_has_alive[1u]) return;
         }
     }
 }
@@ -4745,30 +4934,35 @@ static void rt_plan_cgp_scalar_clash(const RtCompiledPlan *pl, RtCgpBufDesc *des
  * template graph (ownership taken) and closes the capture allocation log. Patchable inputs leave
  * the CR3-W1 bind policy (a patched replay already reads them in place). */
 static void rt_plan_cg_patch_attach(RtState *st, RtCompiledPlan *pl, CUgraph graph) {
-    static bool in_ok[RT_PLAN_MAX_IO], reg_ok[RT_PLAN_MAX_OPS];
-    static RtCgpBufDesc desc[2 * RT_PLAN_MAX_IO];
     rt_cgp_free(st, pl->cg_patch);
     pl->cg_patch = NULL;
     pl->cg_patch_n_in = pl->cg_patch_n_out = 0;
-    if (!pl->cg_patch_enable || !graph || !rt_plan_cgp_clean(pl, in_ok, reg_ok)) {
+    RtPlanCaptureScratch *cs = pl->cg_patch_enable && graph ? rt_plan_ensure_capture_scratch(st) : NULL;
+    if (!cs || !rt_plan_cgp_clean(pl, cs->patch_in_ok, cs->patch_reg_ok)) {
         if (graph && st->cu.cuGraphDestroy) (void)st->cu.cuGraphDestroy(graph);
         if (pl->cg_patch_enable) st->cg_patch_rejects++;
         rt_cg_alloc_log_set(st, false);
         return;
     }
+    bool *in_ok = cs->patch_in_ok;
+    bool *reg_ok = cs->patch_reg_ok;
+    RtCgpBufDesc *desc = cs->patch_desc;
     int ni = pl->cg_n_in, no = pl->cg_n_out;
     for (int i = 0; i < ni; ++i)
         desc[i] = (RtCgpBufDesc){ pl->cg_in_bufs[i].dev_ptr, pl->cg_in_bufs[i].alloc_bytes, pl->cg_in_nbytes[i],
                                   in_ok[i] && !pl->cg_in_bound[i] && pl->cg_in_nbytes[i] > 0 };
+    RtCgAllocIdx alloc_idx;
+    rt_cg_alloc_idx_build(&st->cg_alloc_log, &alloc_idx);
     for (int j = 0; j < no; ++j) {
         const RtPlanCgBuf *b = &pl->cg_out_bufs[j];
         bool owner = pl->cg_out_src[j] == j && b->dev_ptr != 0;
         desc[ni + j] = (RtCgpBufDesc){ b->dev_ptr, b->alloc_bytes, pl->cg_out_nbytes[j],
                                        owner && reg_ok[pl->out_regs[j]] && pl->cg_out_nbytes[j] > 0 &&
-                                           rt_plan_cgp_unique(st, b->dev_ptr, b->alloc_bytes) };
+                                           rt_plan_cgp_unique_indexed(&alloc_idx, b->dev_ptr, b->alloc_bytes) };
     }
+    rt_cg_alloc_idx_free(&alloc_idx);
     rt_cg_alloc_log_set(st, false);
-    rt_plan_cgp_scalar_clash(pl, desc, ni + no);
+    rt_plan_cgp_scalar_clash(pl, desc, ni + no, cs->patch_iv, cs->patch_seg_alive_max, cs->patch_seg_has_alive);
     pl->cg_patch = rt_cgp_create(st, graph, desc, ni + no);
     if (!pl->cg_patch) {
         st->cg_patch_rejects++;
@@ -4880,9 +5074,11 @@ static CUdeviceptr rt_plan_cg_out_from(const RtCompiledPlan *pl, int j, const CU
     return pl->cg_zc_out[s] ? dst[s] : pl->cg_out_bufs[s].dev_ptr;
 }
 
-/* Fills dst[j] with the device address of reserved output slot j (the daemon's patch targets). */
+/* Fills ps->slot_dst[j] with the device address of reserved output slot j (the daemon's patch targets). */
 static const CUdeviceptr *rt_plan_cg_slot_dsts(RtState *st, const RtCompiledPlan *pl, const uint64_t *out_hs) {
-    static CUdeviceptr dst[RT_PLAN_MAX_IO];
+    RtPlanScratch *ps = rt_plan_ensure_scratch(st);
+    if (!ps) return NULL;
+    CUdeviceptr *dst = ps->slot_dst;
     for (int j = 0; j < pl->cg_n_out; ++j) dst[j] = st->slots[rt_handle_slot(out_hs[j])].dev_ptr;
     return dst;
 }
@@ -4892,7 +5088,9 @@ static const CUdeviceptr *rt_plan_cg_slot_dsts(RtState *st, const RtCompiledPlan
  * nonzero out_dst[j] are written in place) and stages every other input the graph does not read in
  * place into its plan-owned buffer. False on a bind or copy failure, before any launch. */
 static bool rt_plan_cg_stage_io(RtState *st, RtCompiledPlan *pl, RtSlot *const *in_slots, const CUdeviceptr *out_dst) {
-    static RtCudaCopy copies[RT_PLAN_MAX_IO];
+    RtPlanScratch *ps = rt_plan_ensure_scratch(st);
+    if (!ps) return false;
+    RtCudaCopy *copies = ps->stage_copies;
     if (!rt_plan_cgp_bind(st, pl, in_slots, out_dst)) return false;
     int n = 0;
     for (int i = 0; i < pl->cg_n_in; ++i) {
@@ -4927,7 +5125,9 @@ static CUdeviceptr rt_plan_cg_out_src(const RtCompiledPlan *pl, int j) {
  * skipping the outputs the graph wrote in place (CR11-W5). False on a CUDA error or a missing
  * source buffer, which is refused before anything is queued. */
 static bool rt_plan_cg_copy_outputs_to(RtState *st, RtCompiledPlan *pl, const CUdeviceptr *dst) {
-    static RtCudaCopy copies[RT_PLAN_MAX_IO];
+    RtPlanScratch *ps = rt_plan_ensure_scratch(st);
+    if (!ps) return false;
+    RtCudaCopy *copies = ps->out_copies;
     int n = 0;
     for (int j = 0; j < pl->cg_n_out; ++j) {
         if (pl->cg_out_nbytes[j] == 0) continue;
@@ -4968,43 +5168,38 @@ static bool rt_plan_cg_prepare_input(RtState *st, RtCompiledPlan *pl, int i, con
 }
 /* CR3-W1 end */
 
-/* PLAN_RUN is serialized by the dispatcher. Keep the infrequently used CUDA
- * capture scratch on the heap for reuse across runs, not in each RPC frame. */
-typedef struct {
-    RtSlot in_slots[RT_PLAN_MAX_IO];
-    RtSlot *in_slot_ptrs[RT_PLAN_MAX_IO];
-    int detached_for_reg[RT_PLAN_MAX_OPS];
-    bool is_out[RT_PLAN_MAX_OPS];
-} RtPlanCaptureScratch;
-
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((noinline))
 #endif
-static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, int ntoks) {
+RT_NOINLINE static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, int ntoks) {
     /* V1 <req_id> PLAN_RUN <plan_id> <ni> [in_h...] <nd> [don_h...] */
     if (ntoks < 6) {
-        rt_plan_reply_err(fd, req_id, 0, "ERR_PARSE", "PLAN_RUN expects plan_id ni ... nd ...");
+        rt_plan_reply_err(st, fd, req_id, 0, "ERR_PARSE", "PLAN_RUN expects plan_id ni ... nd ...");
         return;
     }
     int plan_id = 0;
     uint64_t ni = 0;
     RtCompiledPlan *pl = NULL;
     if (!rt_parse_int(toks[3], &plan_id) || !(pl = rt_plan_lookup(st, plan_id))) {
-        rt_plan_reply_err(fd, req_id, 0, "ERR_INVALID_ARG", "unknown plan_id");
+        rt_plan_reply_err(st, fd, req_id, 0, "ERR_INVALID_ARG", "unknown plan_id");
         return;
     }
     if (!rt_parse_u64(toks[4], &ni) || ni > RT_PLAN_MAX_IO ||
         ni != (uint64_t)pl->n_inputs || ntoks < 6 + (int)ni) {
-        rt_plan_reply_err(fd, req_id, 0, "ERR_INVALID_ARG", "PLAN_RUN input count mismatch");
+        rt_plan_reply_err(st, fd, req_id, 0, "ERR_INVALID_ARG", "PLAN_RUN input count mismatch");
         return;
     }
-    /* The daemon's dispatcher serializes invocations; no worker reads scratch outside this call. */
-    static RtSlot *in_slots[RT_PLAN_MAX_IO];
-    static uint64_t out_hs[RT_PLAN_MAX_IO];
+    RtPlanScratch *ps = rt_plan_ensure_scratch(st);
+    if (!ps) {
+        rt_plan_reply_err(st, fd, req_id, 0, "ERR_OOM", "plan scratch allocation failed");
+        return;
+    }
+    RtSlot **in_slots = ps->run_in_slots;
+    uint64_t *out_hs = ps->run_out_hs;
     for (uint64_t i = 0; i < ni; ++i) {
         uint64_t h;
         if (!rt_parse_u64(toks[5 + i], &h) || !(in_slots[i] = rt_lookup_handle(st, h))) {
-            rt_plan_reply_err(fd, req_id, 0, "ERR_STALE_HANDLE", "invalid PLAN_RUN input handle");
+            rt_plan_reply_err(st, fd, req_id, 0, "ERR_STALE_HANDLE", "invalid PLAN_RUN input handle");
             return;
         }
     }
@@ -5013,7 +5208,7 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     /* Reject stale weights and incompatible pools before any layer can write KV. */
     if (pl->has_paged_append) {
         if (!rt_plan_ref_handles_live(st, pl)) {
-            rt_plan_reply_err(fd, req_id, 0, "ERR_STALE_HANDLE", "invalid resident decode handle");
+            rt_plan_reply_err(st, fd, req_id, 0, "ERR_STALE_HANDLE", "invalid resident decode handle");
             return;
         }
         /* One page address space per decode plan, with disjoint layer storage. */
@@ -5030,14 +5225,14 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
                 kp->kv_meta.block_size != op->dims[3] || vp->kv_meta.block_size != op->dims[3] ||
                 kp->kv_meta.head_dim != op->dims[4] || vp->kv_meta.head_dim != op->dims[4] ||
                 kp->kv_meta.n_kv_heads != op->dims[1] || vp->kv_meta.n_kv_heads != op->dims[1]) {
-                rt_plan_reply_err(fd, req_id, i, "BAD_SHAPE", "invalid paged decode pools");
+                rt_plan_reply_err(st, fd, req_id, i, "BAD_SHAPE", "invalid paged decode pools");
                 return;
             }
             blocks = kp->kv_meta.num_blocks;
             size_t k = (size_t)(kp - st->slots), v = (size_t)(vp - st->slots);
             uint64_t kb = UINT64_C(1) << (k % 64), vb = UINT64_C(1) << (v % 64);
             if ((paged_slots[k / 64] & kb) || (paged_slots[v / 64] & vb)) {
-                rt_plan_reply_err(fd, req_id, i, "BAD_SHAPE", "paged decode pools cannot alias other layers");
+                rt_plan_reply_err(st, fd, req_id, i, "BAD_SHAPE", "paged decode pools cannot alias other layers");
                 return;
             }
             paged_slots[k / 64] |= kb;
@@ -5046,7 +5241,7 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
                 size_t row_bytes = (size_t)op->dims[1] * (size_t)op->dims[4] * sizeof(float);
                 if (__builtin_add_overflow(undo_bytes, row_bytes, &undo_bytes) ||
                     __builtin_add_overflow(undo_bytes, row_bytes, &undo_bytes)) {
-                    rt_plan_reply_err(fd, req_id, i, "OVERFLOW", "paged KV undo size overflow");
+                    rt_plan_reply_err(st, fd, req_id, i, "OVERFLOW", "paged KV undo size overflow");
                     return;
                 }
                 undo_count++;
@@ -5062,26 +5257,26 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     /* The in-process library shares no stream bookkeeping across sessions: it always joins. */
     async = async && rt_plan_async_allowed(st);
     if (!rt_parse_u64(toks[don_pos], &nd) || nd > RT_PLAN_MAX_IO || ntoks != don_pos + 1 + (int)nd) {
-        rt_plan_reply_err(fd, req_id, 0, "ERR_PARSE", "malformed PLAN_RUN donate handles");
+        rt_plan_reply_err(st, fd, req_id, 0, "ERR_PARSE", "malformed PLAN_RUN donate handles");
         return;
     }
     uint64_t donate_bits[(RT_MAX_SLOTS + 63) / 64];
-    static int donate_slots[RT_PLAN_MAX_IO];
+    int *donate_slots = ps->run_donate_slots;
     if (nd) memset(donate_bits, 0, sizeof(donate_bits));
     for (uint64_t i = 0; i < nd; ++i) {
         uint64_t h;
         if (!rt_parse_u64(toks[don_pos + 1 + i], &h) || !rt_lookup_handle(st, h)) {
-            rt_plan_reply_err(fd, req_id, 0, "ERR_STALE_HANDLE", "invalid PLAN_RUN donate handle");
+            rt_plan_reply_err(st, fd, req_id, 0, "ERR_STALE_HANDLE", "invalid PLAN_RUN donate handle");
             return;
         }
         int slot = rt_handle_slot(h);
         uint64_t bit = UINT64_C(1) << (slot % 64);
         if (pl->has_paged_append && (paged_slots[slot / 64] & bit)) {
-            rt_plan_reply_err(fd, req_id, 0, "ERR_INVALID_ARG", "cannot donate a paged decode pool");
+            rt_plan_reply_err(st, fd, req_id, 0, "ERR_INVALID_ARG", "cannot donate a paged decode pool");
             return;
         }
         if (donate_bits[slot / 64] & bit) {
-            rt_plan_reply_err(fd, req_id, 0, "ERR_INVALID_ARG", "duplicate donate handle");
+            rt_plan_reply_err(st, fd, req_id, 0, "ERR_INVALID_ARG", "duplicate donate handle");
             return;
         }
         donate_bits[slot / 64] |= bit;
@@ -5091,14 +5286,14 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     /* CR9-W3: a replay this plan left unjoined on another stream may still read its staging buffers or
      * write its outputs and scratch: join it before this run stages, launches or recaptures. */
     if (pl->cg_async_pending && !rt_plan_async_wait_stream(st, pl, st->cu.stream)) {
-        rt_plan_reply_err(fd, req_id, 0, "ERR_SESSION_POISONED", "join of the plan's async replay failed");
+        rt_plan_reply_err(st, fd, req_id, 0, "ERR_SESSION_POISONED", "join of the plan's async replay failed");
         return;
     }
     if (undo_count) {
         size_t alloc_bytes;
         if (__builtin_add_overflow(undo_count * sizeof(RtPlanKvUndo), undo_bytes, &alloc_bytes) ||
             !(pl->kv_undo = (RtPlanKvUndo *)malloc(alloc_bytes))) {
-            rt_plan_reply_err(fd, req_id, 0, "OOM", "could not allocate paged KV undo buffer");
+            rt_plan_reply_err(st, fd, req_id, 0, "OOM", "could not allocate paged KV undo buffer");
             return;
         }
         pl->kv_undo_data = (uint8_t *)(pl->kv_undo + undo_count);
@@ -5119,7 +5314,7 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
     bool cg_alias = st->is_cuda && st->cu.loaded && !st->cu.is_capturing && pl->cgraph_enable &&
                     rt_plan_input_aliases_update(st, pl, in_slots, (int)ni);
     if (cg_alias && !rt_plan_cg_destroy(st, pl)) {
-        rt_plan_reply_err(fd, req_id, pl->n_ops, "ERR_SESSION_POISONED",
+        rt_plan_reply_err(st, fd, req_id, pl->n_ops, "ERR_SESSION_POISONED",
                           "join before aliased plan teardown failed");
         return;
     }
@@ -5128,7 +5323,7 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
      * is counted in cg_bind_captures, apart from first-run and signature-change captures. */
     bool cg_dirty_zo = rt_plan_has_dirty_zero_once(pl);
     if (cg_dirty_zo && !st->cu.is_capturing && pl->cg_captured && !rt_plan_cg_destroy(st, pl)) {
-        rt_plan_reply_err(fd, req_id, pl->n_ops, "ERR_SESSION_POISONED",
+        rt_plan_reply_err(st, fd, req_id, pl->n_ops, "ERR_SESSION_POISONED",
                           "join before dirty ZERO_ONCE reset failed");
         return;
     }
@@ -5145,14 +5340,14 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
         for (int j = 0; j < pl->cg_n_out; ++j) {
             if (rt_alloc_slot(st, pl->cg_out_dtype[j], pl->cg_out_numel[j], &out_hs[j], errbuf, sizeof(errbuf)) < 0) {
                 for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
-                rt_plan_reply_err(fd, req_id, pl->n_ops, "ERR_OOM", errbuf[0] ? errbuf : "plan output allocation failed");
+                rt_plan_reply_err(st, fd, req_id, pl->n_ops, "ERR_OOM", errbuf[0] ? errbuf : "plan output allocation failed");
                 return;
             }
             n_alloced = j + 1;
         }
         /* CR11-W5: patched inputs / outputs are bound to the caller's buffers instead of staged. */
         const CUdeviceptr *out_dst = rt_plan_cg_slot_dsts(st, pl, out_hs);
-        if (!rt_plan_cg_stage_io(st, pl, in_slots, out_dst)) goto cg_replay_fail;
+        if (!out_dst || !rt_plan_cg_stage_io(st, pl, in_slots, out_dst)) goto cg_replay_fail;
         /* From here a failure may follow a (partial) graph run that already updated tables. */
         launched = true;
         if (st->cu.cuGraphLaunch(pl->cg_exec, st->cu.stream) != CUDA_SUCCESS) goto cg_replay_fail;
@@ -5169,7 +5364,7 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
                 if (donate_bits[slot / 64] & (UINT64_C(1) << (slot % 64))) {
                     for (int k = 0; k < pl->cg_n_out; ++k)
                         if (out_hs[k]) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
-                    rt_plan_reply_err(fd, req_id, pl->n_ops, "ERR_INVALID_ARG", "donate handle aliases plan output");
+                    rt_plan_reply_err(st, fd, req_id, pl->n_ops, "ERR_INVALID_ARG", "donate handle aliases plan output");
                     return;
                 }
             }
@@ -5200,7 +5395,7 @@ cg_replay_fail:
              * or the stream already faulted (CR3-W1: e.g. in the batch-copy probe, before any
              * launch): either way nothing more may be submitted in this RPC. */
             st->poisoned = true;
-            rt_plan_reply_err(fd, req_id, pl->n_ops, "ERR_SESSION_POISONED",
+            rt_plan_reply_err(st, fd, req_id, pl->n_ops, "ERR_SESSION_POISONED",
                      launched ? "CUDA Graph replay of an in-place plan failed after launch"
                               : "CUDA stream faulted while staging a CUDA Graph replay");
             return;
@@ -5211,7 +5406,7 @@ cg_replay_fail:
     /* ------------------------------------------------------------------
      * Capture path: (re)build the CUDA Graph on this run.
      * ------------------------------------------------------------------ */
-    static uint64_t reg_h[RT_PLAN_MAX_OPS];
+    uint64_t *reg_h = ps->run_reg_h;
     memset(reg_h, 0, (size_t)pl->n_ops * sizeof(uint64_t));
     bool mutated_ext = false;
     int failed_at = 0, n_written = 0;
@@ -5220,13 +5415,13 @@ cg_replay_fail:
                        st->plan_cgraph_mode >= 0 && !pl->cg_disabled && !cg_alias &&
                        rt_cgraph_plan_supported(st) && pl->n_ops <= RT_MAX_POOL);
     bool capture_active = false;
-    static RtPlanCaptureScratch *plan_capture_scratch;
+    RtPlanCaptureScratch *plan_capture_scratch = NULL;
     /* Set once this run begins its own capture; the warm-up has then already run every op. */
     bool capture_attempted = false;
     RtSlot *const *cg_in_slot_ptrs_for_exec = NULL;
 
-    if (do_capture && !plan_capture_scratch) {
-        plan_capture_scratch = malloc(sizeof(*plan_capture_scratch));
+    if (do_capture) {
+        plan_capture_scratch = rt_plan_ensure_capture_scratch(st);
         /* Capture is optional. On OOM, run eagerly without touching capture state. */
         if (!plan_capture_scratch) do_capture = false;
     }
@@ -5297,7 +5492,7 @@ cg_replay_fail:
          * freed output buffers land in st->cu_pool AFTER cg_in_bufs are reserved
          * (otherwise the warmup pool entries would be consumed by cg_in_bufs). */
         if (!rt_plan_cg_destroy(st, pl)) {
-            rt_plan_reply_err(fd, req_id, pl->n_ops, "ERR_SESSION_POISONED",
+            rt_plan_reply_err(st, fd, req_id, pl->n_ops, "ERR_SESSION_POISONED",
                               "join before plan recapture failed");
             return;
         }
@@ -5319,7 +5514,7 @@ cg_replay_fail:
          * exact SIMULTANEOUS live buffer footprint the capture pass needs when
          * 3+ same-sized ops are live at once. */
         if (prep_ok) {
-            static uint64_t warm_reg_h[RT_PLAN_MAX_OPS];
+            uint64_t *warm_reg_h = plan_capture_scratch->warm_reg_h;
             memset(warm_reg_h, 0, (size_t)pl->n_ops * sizeof(uint64_t));
             bool warm_ok = true;
             char wec[64] = {0}, web[256] = {0};
@@ -5391,7 +5586,7 @@ cg_replay_fail:
             do_capture = false;
             cg_in_slot_ptrs_for_exec = NULL;
             if (st->poisoned) {
-                rt_plan_reply_err(fd, req_id, pl->n_ops, "ERR_SESSION_POISONED",
+                rt_plan_reply_err(st, fd, req_id, pl->n_ops, "ERR_SESSION_POISONED",
                                   "CUDA stream fault during plan capture prep");
                 return;
             }
@@ -5403,7 +5598,7 @@ cg_replay_fail:
      * as cg_scratch/cg_out buffers right after cuStreamEndCapture. */
     /* CR1-W3 begin */
     uint64_t host_allocs_before = st->host_allocs;
-    static size_t arena_rec_nbytes[RT_PLAN_MAX_OPS];
+    size_t *arena_rec_nbytes = ps->run_arena_rec_nbytes;
     bool use_cpu_arena = false;
     bool rec_cpu_arena = false;
     if (!st->is_cuda && pl->arena_enable) {
@@ -5649,7 +5844,7 @@ plan_exec:
         /* CR11-W5: bind patched buffers to the caller's inputs and the reserved outputs (the staged
          * inputs already hold this run's bytes). A failed bind never launched: report it as is. */
         const CUdeviceptr *first_dst = rt_plan_cg_slot_dsts(st, pl, out_hs);
-        if (!rt_plan_cgp_bind(st, pl, in_slots, first_dst)) {
+        if (!first_dst || !rt_plan_cgp_bind(st, pl, in_slots, first_dst)) {
             for (int k = 0; k < n_alloced; ++k) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
             failed_at = pl->n_ops; strcpy(errcode, "ERR_CUDA");
             strcpy(errbuf, "CUDA Graph pointer patch before the first launch failed");
@@ -5695,7 +5890,7 @@ plan_exec:
                     for (int k = 0; k < pl->cg_n_out; ++k)
                         if (out_hs[k]) rt_free_slot_idx(st, rt_handle_slot(out_hs[k]));
                     rt_plan_pool_trim(st, RT_POOL_EAGER_MAX); /* CR5-W1 */
-                    rt_plan_reply_err(fd, req_id, pl->n_ops, "ERR_INVALID_ARG", "donate handle aliases plan output");
+                    rt_plan_reply_err(st, fd, req_id, pl->n_ops, "ERR_INVALID_ARG", "donate handle aliases plan output");
                     return;
                 }
             }
@@ -5880,9 +6075,9 @@ plan_failed:
     rt_plan_pool_trim(st, RT_POOL_EAGER_MAX); /* CR5-W1 */
     if (mutated_ext || st->poisoned) {
         st->poisoned = true;
-        rt_plan_reply_err(fd, req_id, failed_at, "ERR_SESSION_POISONED", errbuf[0] ? errbuf : "plan failure");
+        rt_plan_reply_err(st, fd, req_id, failed_at, "ERR_SESSION_POISONED", errbuf[0] ? errbuf : "plan failure");
     } else {
-        rt_plan_reply_err(fd, req_id, failed_at, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+        rt_plan_reply_err(st, fd, req_id, failed_at, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
     }
 }
 

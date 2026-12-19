@@ -959,9 +959,10 @@ static bool rt_dma_setup(RtState *st, RtDistGroup *pg, RtDmaChan *c,
     rec.rank = pg->rank;
     rec.phase = 1;
     if (pg->rank == 0) {
-        static uint32_t ctr;
+        static _Atomic uint32_t ctr = 0;
+        uint32_t id = atomic_fetch_add_explicit(&ctr, 1u, memory_order_relaxed) + 1u;
         snprintf(c->shm_name, sizeof(c->shm_name), "/alien-dma-%d-%d-%" PRIu64 "-%u",
-                 (int)getpid(), pg->pg_id, c->gen, ++ctr);
+                 (int)getpid(), pg->pg_id, c->gen, id);
         rec.ok = rt_dma_shm_create_sized(c->shm_name, c->bytes, RT_DMA_CTL_BYTES, &c->linked) ? 1u : 0u;
         snprintf(rec.shm_name, sizeof(rec.shm_name), "%s", c->shm_name);
     } else {
@@ -1660,9 +1661,10 @@ static bool rt_dma_cp_prepare(RtState *st, int pg_id, size_t kv_bytes, size_t dk
     rec.aux0 = kv_st;
     rec.aux1 = dkv_st;
     if (c->rank == 0) {
-        static uint32_t cctr;
+        static _Atomic uint32_t cctr = 0;
+        uint32_t cid = atomic_fetch_add_explicit(&cctr, 1u, memory_order_relaxed) + 1u;
         snprintf(c->cp_shm_name, sizeof(c->cp_shm_name), "/alien-cp-%d-%d-%" PRIu64 "-%u",
-                 (int)getpid(), pg_id, c->gen, ++cctr);
+                 (int)getpid(), pg_id, c->gen, cid);
         rec.ok = rt_dma_shm_create_sized(c->cp_shm_name, total, 0u, &c->cp_linked) ? 1u : 0u;
         snprintf(rec.shm_name, sizeof(rec.shm_name), "%s", c->cp_shm_name);
     } else {
@@ -4836,9 +4838,10 @@ static bool rt_dma_cap_setup(RtState *st, RtDistGroup *pg, RtDmaCap *c,
     rec.chunk_kb = cfg_chunk_kb;
     rec.min_bytes = cfg_min_b;
     if (pg->rank == 0 && eligible_local) {
-        static uint32_t cap_ctr;
+        static _Atomic uint32_t cap_ctr = 0;
+        uint32_t cap_id = atomic_fetch_add_explicit(&cap_ctr, 1u, memory_order_relaxed) + 1u;
         snprintf(c->shm_name, sizeof(c->shm_name), "/alien-dmacap-%d-%d-%" PRIu64 "-%u",
-                 (int)getpid(), pg->pg_id, c->gen, ++cap_ctr);
+                 (int)getpid(), pg->pg_id, c->gen, cap_id);
         rec.ok = rt_dma_shm_create_sized(c->shm_name, c->bytes, RT_DMA_CAP_CTL_BYTES, &c->linked) ? 1u : 0u;
         snprintf(rec.shm_name, sizeof(rec.shm_name), "%s", c->shm_name);
     } else {

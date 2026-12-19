@@ -105517,7 +105517,7 @@ static bool rt_cuda_flash_validate_graph_slots(RtState *st, const RtCudaGraph *c
 /* Each launch writes preallocated buffers on the session stream. For graph
  * capture, allocate all slots and load the module before CGRAPH_BEGIN and
  * retain the slot handles through CGRAPH_FREE. */
-static int rt_cuda_flash_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
+RT_NOINLINE static int rt_cuda_flash_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                       char *errcode, char *errbuf, size_t errsz) {
     if (strcmp(verb, "FLASH_ATTN_PREPARE") == 0) {
         if (ntoks == 3) return rt_cuda_flash_prepare(st, errcode, errbuf, errsz) ? 1 : -1;

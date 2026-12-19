@@ -988,7 +988,7 @@ static bool rt_op_dyn_emb_import(RtState *st, RtDynEmb *e,
  * Verb Dispatch (returns 0 if not a DYN_EMB_* verb, >0 OK, <0 ERR)
  * ------------------------------------------------------------------------- */
 
-static int rt_dyn_emb_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
+RT_NOINLINE static int rt_dyn_emb_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                    char *payload, size_t payload_sz,
                                    char *errcode, char *errbuf, size_t errsz) {
     if (strncmp(verb, "DYN_EMB_", 8) != 0) return 0;
