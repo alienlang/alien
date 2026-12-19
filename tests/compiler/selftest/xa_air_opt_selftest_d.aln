@@ -868,10 +868,35 @@
          (dp-keep (null (xa-air-opt-dp-fast-sub t "l.load" "i64"
                           (list (list 'imm-type "i64") (list 'var "v") (list 'imm-i 3))
                           (list (list "len-of" "v")) nil (map) (map) (map) nil)))
-         (kb-ovf (null (xa-air-opt-kb-mk nil 0 -8 9223372036854775804 nil))))
+         (kb-ovf (null (xa-air-opt-kb-mk nil 0 -8 9223372036854775804 nil)))
+         ;; H1: handler-free function with `h.case` targeting branch arm `b1` must count `b1`'s extra edge in dom-prop.
+         (dsrc (cat "(air-module st_dp_hcase (func f ((x i64) (k val)) -> (i64) (attrs (effects read trap))\n"
+                    "  (block b0 ((x i64) (k val)) (= (c b1) (l.lt x (i 0))) (br c (b1) (b2)))\n"
+                    "  (block b2 () (h.case k (((i 1) (b1))) (default (b3))) (jump (b3)))\n"
+                    "  (block b1 () (= (t1 b1) (l.lt x (i 0))) (br t1 (b5) (b6)))\n"
+                    "  (block b3 () (ret (i 9))) (block b5 () (ret (i 1))) (block b6 () (ret (i 2)))))"))
+         (dp-p (xa-air-parse-str dsrc))
+         (dp-f (if (xa-air-err-p dp-p) nil (xa-air-opt-l-dom-prop-fn (car (xa-air-mod-funcs (cdr dp-p))))))
+         (dp-hcase-ok (and (not (null dp-f))
+                           (equal (str (xa-air-term-op (xa-air-blk-term (vec-ref (xa-air-fn-blocks dp-f) 2)))) "br")))
+         ;; Neon M1: `-O1` leaf filter rejects untyped `h.fx.add` and `rt_b_eq` -> `h.f64.unbox`, admits proven-fix `h.fx.add`.
+         (o1src (cat "(air-module st_o1_leaf\n"
+                     "  (func u_fx ((x val) (y val)) -> (val) (attrs (effects trap))\n"
+                     "    (block b0 ((x val) (y val)) (= (r val) (h.fx.add x y)) (ret r)))\n"
+                     "  (func t_fx ((x val (fix)) (y val (fix))) -> (val) (attrs)\n"
+                     "    (block b0 ((x val (fix)) (y val (fix))) (= (r val) (h.fx.add x y)) (ret r)))\n"
+                     "  (func bad_u ((x val) (y val)) -> (f64) (attrs (effects trap))\n"
+                     "    (block b0 ((x val) (y val)) (= (e val) (call.rt (sym rt_b_eq) x y)) (= (d f64) (h.f64.unbox e)) (ret d))))"))
+         (o1p (xa-air-parse-str o1src))
+         (o1fs (if (xa-air-err-p o1p) nil (xa-air-mod-funcs (cdr o1p))))
+         (o1cm (if (and (pairp o1fs) (pairp (cdr o1fs)) (pairp (cddr o1fs)))
+                 (put (put (put (map) "u_fx" (nth 0 o1fs)) "t_fx" (nth 1 o1fs)) "bad_u" (nth 2 o1fs)) nil))
+         (o1res (if (null o1cm) nil (xa-air-m4b-o1-leaf-cands '("u_fx" "t_fx" "bad_u") o1cm (map) (map) (map))))
+         (o1-leaf-ok (and (not (null o1res)) (not (has (car o1res) "u_fx")) (not (has (car o1res) "bad_u"))
+                          (has (car o1res) "t_fx"))))
     (and (not (null pblk)) (null pfs)
          (not (null lcal)) (null (xa-air-opt-kb-param-rng lfs))
-         dp-keep kb-ovf)))
+         dp-keep kb-ovf dp-hcase-ok o1-leaf-ok)))
 
 ;; Applies xa-air-opt-licm-fn to every function of an AIR-L module record (verification is the caller's job).
 (def xa-air-opt-licm-mod (lmod)

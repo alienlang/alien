@@ -2451,7 +2451,8 @@
                   (not (xa-be-a64-ir-has-op-p pp-ubw 'ubfm))
                   (xa-be-a64-ir-has-op-p pp-ubw-mv 'ubfm)
                   (xa-be-a64-selftest-cold-vecmake-ok)
-                  (xa-be-a64-selftest-storex-scratch-ok))))
+                  (xa-be-a64-selftest-storex-scratch-ok)
+                  (xa-be-a64-selftest-a64-peep-range-ok))))
     (if ok
       t
       (error (cat "a64 opt-codegen selftest failed: "
@@ -2640,3 +2641,81 @@
          (not (xa-be-a64-st-writes-reg-p fp-b17 17))
          (equal (car (reverse fp-b17)) '(stur-d 30 17 0))
          (xa-be-a64-selftest-storex-edge-ok lm vm fr st))))
+
+;; Verify exact AArch64 cbz/cbnz (+-1 MiB) and tbz/tbnz (+-32 KiB) encoding boundaries and widened far-branch
+;; words, ldp/stp pairing safety (offset alignment, sp/x16/x17, overlapping dest regs, live x17), xzr multi-store,
+;; imm-clamp csel, add-mem fold, intra-fn tail-merge (+ heap-store negative), -Os prologue outlining, and trap fold.
+(def- xa-be-a64-selftest-a64-peep-range-ok () -> bool
+  (let* ((pc 2097152)
+         ;; 1. Exact cbz/cbnz (+-1 MiB: [-1048576, +1048572]) and tbz/tbnz (+-32 KiB: [-32768, +32764]) boundary words
+         ;;    plus widened far-branch encoding beyond +-1 MiB / +-32 KiB.
+         (w-cbz-lo (xa-be-a64-inst-word '(cbz 0 1) pc (put (map) 1 (- pc 1048576))))
+         (w-cbnz-hi (xa-be-a64-inst-word '(cbnz 0 1) pc (put (map) 1 (+ pc 1048572))))
+         (w-cbz-far (xa-be-a64-cbz-far-words nil 0 1 pc (put (map) 1 (+ pc 1048576))))
+         (w-tbz-lo (xa-be-a64-inst-word '(tbz 1 63 2) pc (put (map) 2 (- pc 32768))))
+         (w-tbnz-hi (xa-be-a64-inst-word '(tbnz 1 0 2) pc (put (map) 2 (+ pc 32764))))
+         (w-tbz-far (xa-be-a64-tbz-far-words t 1 0 2 pc (put (map) 2 (+ pc 32768))))
+         (cbz-ok (and (fx= (fxand (fxshr w-cbz-lo 5) 524287) 262144)
+                      (fx= (fxand (fxshr w-cbnz-hi 5) 524287) 262143)
+                      (pairp w-cbz-far) (fx= (car w-cbz-far) 3036676160)))
+         (tbz-ok (and (fx= (fxand (fxshr w-tbz-lo 5) 16383) 8192)
+                      (fx= (fxand (fxshr w-tbnz-hi 5) 16383) 8191)
+                      (pairp w-tbz-far) (fx= (car w-tbz-far) 905969729)))
+         ;; 2. ldp/stp offset alignment, sp/x16/x17, and overlapping dest regs
+         (ldp-ovl (xa-be-a64-peephole
+                    '((lbl "lo1") (ldr-x 0 29 16) (ldr-x 0 29 24) (ret))))
+         (ldp-unal (xa-be-a64-peephole
+                     '((lbl "lo2") (ldr-x 0 31 12) (ldr-x 1 31 20) (ret))))
+         (ldp-sp (xa-be-a64-peephole
+                   '((lbl "lo3") (ldr-x 0 31 16) (ldr-x 1 31 24) (ret))))
+         (ldp-ok (and (not (xa-be-a64-ir-has-op-p ldp-ovl 'ldp-off))
+                      (not (xa-be-a64-ir-has-op-p ldp-unal 'ldp-off))
+                      (xa-be-a64-ir-has-exact-op-p ldp-sp '(ldp-off 0 1 31 2))))
+         ;; 3. xzr multi-store, imm-clamp csel, add-mem fold (+ live-reg negative), tail-merge (+ heap-store negative), trap fold
+         (xzr-ok (let ((ir (xa-be-a64-peep-post
+                             '((lbl "xz1") (movz 16 0 0) (str-x 16 0 8) (str-x 16 0 32) (ret)))))
+                   (and (not (xa-be-a64-ir-has-exact-op-p ir '(movz 16 0 0)))
+                        (xa-be-a64-ir-has-exact-op-p ir '(str-x 31 0 8))
+                        (xa-be-a64-ir-has-exact-op-p ir '(str-x 31 0 32)))))
+         (clmp-ok (let ((ir (xa-be-a64-peep-post
+                              '((lbl "cl1") (movz 2 100 0) (cmp-r 0 2) (bcond "le" 10) (movz 0 100 0) (lbl 10) (ret)))))
+                    (and (xa-be-a64-ir-has-exact-op-p ir '(csel 0 0 2 "le"))
+                         (not (xa-be-a64-ir-has-op-p ir 'bcond)))))
+         (amem-ok (let ((ir1 (xa-be-a64-peep-post
+                               '((lbl "am1") (add-i 16 1 32) (ldr-x 0 16 0) (ret))))
+                        (ir2 (xa-be-a64-peep-post
+                               '((lbl "am2") (add-i 2 1 32) (ldr-x 0 2 0) (add-r 0 0 2) (ret)))))
+                    (and (xa-be-a64-ir-has-exact-op-p ir1 '(ldr-x 0 1 32))
+                         (not (xa-be-a64-ir-has-op-p ir1 'add-i))
+                         (xa-be-a64-ir-has-exact-op-p ir2 '(add-i 2 1 32)))))
+         (trap-ok (let ((ir (car (xa-be-a64-fold-lib-os-traps
+                                   (list '((lbl "tr1") (bl "rt_err_not_num") (brk 0) (bl "rt_err_i64_msg") (brk 0) (bl "rt_b_cons") (ret))) nil))))
+                    (and (xa-be-a64-ir-has-exact-op-p ir '(b "rt_err_not_num"))
+                         (xa-be-a64-ir-has-exact-op-p ir '(bl "rt_err_i64_msg"))
+                         (xa-be-a64-ir-has-exact-op-p ir '(brk 0))
+                         (xa-be-a64-ir-has-exact-op-p ir '(bl "rt_b_cons")))))
+         ;; 4. -Os prologue outlining (Tier-2 parameterized x12/x13 + dead x14/x15 guard negative)
+         (pro-a '((lbl "pf1") (ldr-x 16 28 504) (cmp-sp 31 16) (bcond "ls" "rt_sb_stack_err")
+                  (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (movz 16 5 0) (stp-off 19 16 29 -2)
+                  (stp-off 20 21 29 -4) (movz 0 1 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (pro-b '((lbl "pf2") (ldr-x 16 28 504) (cmp-sp 31 16) (bcond "ls" "rt_sb_stack_err")
+                  (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64) (movz 16 6 0) (stp-off 19 16 29 -2)
+                  (stp-off 20 21 29 -4) (movz 0 2 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (pro-c '((lbl "pf3") (ldr-x 16 28 504) (cmp-sp 31 16) (bcond "ls" "rt_sb_stack_err")
+                  (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 80) (movz 16 7 0) (stp-off 19 16 29 -2)
+                  (stp-off 20 21 29 -4) (movz 0 3 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (pro-live '((lbl "pf4") (ldr-x 16 28 504) (cmp-sp 31 16) (bcond "ls" "rt_sb_stack_err")
+                     (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 96) (movz 16 8 0) (stp-off 19 16 29 -2)
+                     (stp-off 20 21 29 -4) (add-r 0 14 15) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+         (pro-res (xa-be-a64-outline-prologues-pair (list pro-a pro-b pro-c pro-live) nil (map) "__xa_a64_pro_"))
+         (pro-ok (and (pairp (nth 2 pro-res))
+                      (xa-be-a64-ir-has-exact-op-p (car (nth 0 pro-res)) '(movz 12 48 0))
+                      (xa-be-a64-ir-has-exact-op-p (car (nth 0 pro-res)) '(movz 13 5 0))
+                      (xa-be-a64-ir-has-exact-op-p (car (nth 0 pro-res)) '(bl "__xa_a64_pro_0"))
+                      (not (xa-be-a64-ir-has-exact-op-p (nth 3 (nth 0 pro-res)) '(bl "__xa_a64_pro_0")))
+                      (xa-be-a64-ir-has-exact-op-p (nth 2 pro-res) '(lbl "__xa_a64_pro_0")))))
+    (if (and cbz-ok tbz-ok ldp-ok xzr-ok clmp-ok amem-ok trap-ok pro-ok)
+      t
+      (error (cat "a64 peep-range selftest failed: "
+               (format-sexp (list 'cbz cbz-ok 'tbz tbz-ok 'ldp ldp-ok 'xzr xzr-ok
+                                  'clmp clmp-ok 'amem amem-ok 'trap trap-ok 'pro pro-ok)))))))

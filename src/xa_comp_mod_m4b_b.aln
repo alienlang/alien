@@ -1355,7 +1355,7 @@
                   (pure-clo (xa-air-l-cmod-pure-clo-p cmod0 t))
                   (nchunks (xa-air-choose-nchunks (xa-list-len defs) pre-jit-p))
                   (o1-par-p (and (not (xa-cmod-o2-p cmod0)) (null sb) (null no-inl) (not pre-jit-p)))
-                  (o1-prep (if o1-par-p (xa-air-m4b-o1-par-prep cmod0 fn-sigs defs top-defs top-fn pure-clo nchunks) nil))
+                  (o1-prep (if o1-par-p (xa-air-m4b-o1-par-prep-opts cmod0 fn-sigs defs top-defs top-fn pure-clo nchunks t) nil))
                   (u-chunks (if (null o1-prep) (xa-air-lpt-partition (xa-air-weight-defs-loop defs nil) nchunks) (nth 0 o1-prep)))
                   (has-rc (and (not (null o1-prep)) (nth 1 o1-prep)))
                   (o1-std-ctx (if (and (not (null o1-prep)) (fx> (map-len (nth 2 o1-prep)) 0))

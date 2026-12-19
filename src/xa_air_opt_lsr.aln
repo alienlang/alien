@@ -8,7 +8,7 @@
 
 ;; True when block `b` is tagged `cold` or `pwf-cold`, or is dominated inside the loop (below `h`) by such a block.
 (def xa-air-opt-loop-lsr-cold-dom-p ((b i64) (h i64) blocks idom (fuel i64))
-  (let ((at (xa-air-blk-attrs (vec-ref blocks b))) (p (get idom b)))
+  (let ((at (xa-air-blk-attrs (vec-ref blocks b))) (p (xa-air-opt-dp-idom-at idom b)))
     (cond ((or (xa-air-opt-licm-tag-p at "cold") (xa-air-opt-licm-tag-p at "pwf-cold")) t)
           ((or (fx= b h) (fx<= fuel 0) (null p) (fx= p b)) nil)
           (t (xa-air-opt-loop-lsr-cold-dom-p p h blocks idom (fx- fuel 1))))))
@@ -336,7 +336,7 @@
 ;; Build `idom[b] -> ascending list of direct dom-tree children` in O(nb) for fast dominated-subtree walks.
 (def xa-air-r5-dom-children ((b i64) idom m)
   (if (fx<= b 0) m
-    (let ((p (get idom b)))
+    (let ((p (xa-air-opt-dp-idom-at idom b)))
       (xa-air-r5-dom-children (fx- b 1) idom (if (null p) m (put m p (cons b (get m p))))))))
 
 ;; O(deg_in) check whether any predecessor of `b` in `preds-m` is non-cold (`not cold` and `not pwf-cold`).
@@ -938,7 +938,7 @@
 (def- xa-air-r19sb-rounds (fn (rem i64))
   (if (fx<= rem 0) fn
     (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)) (vt (xa-air-fn-valtbl fn))
-           (bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri blks bi))
+           (bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri-iv blks bi))
            (preds-m (nth 0 pri)) (rpo (nth 1 pri)) (idom (nth 2 pri)))
       (if (not (fx= (xa-list-len rpo) nb)) fn
         (let* ((def-m (xa-air-r4d3-all-defs blks 0 nb (map)))
@@ -1453,7 +1453,7 @@
 ;; Structural matcher for R19-1 -> match list (27 elems) or nil.
 (def- xa-air-r19ve-match (fn (blks vec) (nb i64))
   (let* ((vt (xa-air-fn-valtbl fn)) (bi (xa-air-fn-blkidx fn))
-         (pri (xa-air-opt-blks-pri blks bi)) (preds-m (nth 0 pri))
+         (pri (xa-air-opt-blks-pri-iv blks bi)) (preds-m (nth 0 pri))
          (def-m (xa-air-r4d3-all-defs blks 0 nb (map)))
          (b0 (vec-ref blks 0)) (t0 (xa-air-blk-term b0)))
     (if (not (and (fx>= nb 8) (fx= (xa-list-len (nth 1 pri)) nb)
@@ -1955,7 +1955,7 @@
       fn
       (let* ((bi (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
              (p0 (cat "_r20d" (cat (str rd) "x")))
-             (preds-m (nth 0 (xa-air-opt-blks-pri blks bi)))
+             (preds-m (nth 0 (xa-air-opt-blks-pri-iv blks bi)))
              (it (if (xa-air-opt-has-handler-p blks 0 nb) (xa-air-dbp-inst-tgts-blks blks 0 nb (map)) (map)))
              (hit (xa-air-r20dd-find-cand blks 1 nb bi preds-m it)))
         (if (or (null hit) (not (xa-air-opt-bw-pfx-free-m bi p0)) (not (xa-air-opt-bw-pfx-free-m vt p0))) fn
@@ -2571,7 +2571,7 @@
 (def- xa-air-r17us-unsc-blks (rpo (blks vec) bi preds-m idom def-m vt out-u out-r out-g out-t out-s sub-m edits chg)
   (if (null rpo) (list (xa-air-r2-apply-edits blks 0 (vec-len blks) edits nil) sub-m chg)
     (let* ((b (car rpo)) (blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
-           (sp (if (and (fx> b 0) (has idom b)) (get idom b) -1))
+           (sp (let ((ip (if (fx> b 0) (xa-air-opt-dp-idom-at idom b) nil))) (if (null ip) -1 ip)))
            (iu (if (and (fx>= sp 0) (has out-u sp)) (get out-u sp) (map)))
            (ir0 (if (and (fx>= sp 0) (has out-r sp)) (get out-r sp) (map)))
            (ir (xa-air-r17us-seed-br-rng b sp blks bi preds-m def-m vt ir0))
@@ -2616,7 +2616,7 @@
         fn
         (let* ((vt (xa-air-fn-valtbl fn))
                (bi (xa-air-fn-blkidx fn))
-               (pri (xa-air-opt-blks-pri blks bi))
+               (pri (xa-air-opt-blks-pri-iv blks bi))
                (rpo (nth 1 pri))
                (def-m (if (fx= (xa-list-len rpo) nb) (xa-air-r4d3-all-defs blks 0 nb (map)) nil))
                (r1 (if (and (not (null def-m)) (not (fx= (fxand fl 1) 0))) (xa-air-r17us-hoist-blks rpo blks def-m vt (map) (map) (map) nil) nil))
@@ -2633,7 +2633,7 @@
                    (nb2 (if same nb (vec-len blks2)))
                    (vt2 (if same vt (xa-air-fn-valtbl f1)))
                    (bi2 (if same bi (xa-air-fn-blkidx f1)))
-                   (pri2 (if same pri (xa-air-opt-blks-pri blks2 bi2)))
+                   (pri2 (if same pri (xa-air-opt-blks-pri-iv blks2 bi2)))
                    (rpo2 (nth 1 pri2))
                    (def-m2
                      (cond

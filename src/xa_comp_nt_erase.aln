@@ -1225,7 +1225,7 @@
         (if (or (and is-lh (or (not cold-ok) (xa-air-v-has-attr-p at "cold"))) (xa-air-v-has-attr-p at "handler")
                 (has inst-tgts (str (xa-air-blk-name blk))))
           nil
-          (let ((p (get idom cur)))
+          (let ((p (xa-air-opt-dp-idom-at idom cur)))
             (if (or (null p) (fx= p cur))
               nil
               (xa-air-r3sd-path-ok-ex p src blocks idom inst-tgts (fx- fuel 1) cold-ok))))))))
@@ -1243,7 +1243,7 @@
          (not (xa-air-r3sd-has-backedge-p (get preds-m cur) cur idom (vec-len blocks))))))
 ;; Derive dominated unsigned upper-bound facts `um` along a single-pred `l.ult` edge or 2-pred DAG join.
 (def xa-air-r18rf-um-edge ((b i64) (blks vec) bi preds-m def-m vt out-um-m idom rm0 iref-m out-rm-m eidx)
-  (let* ((idb (get idom b))
+  (let* ((idb (xa-air-opt-dp-idom-at idom b))
          (um0 (if (and (fx> b 0) (not (null idb)) (has out-um-m idb)) (get out-um-m idb) (map)))
          (ps (get preds-m b))
          (bblk (if (fx> b 0) (vec-ref blks b) nil)))
@@ -1620,7 +1620,7 @@
     (let ((km1 (xa-air-r20rf-br-keys (vec-ref blks cur) def-m km)))
       (if (fx= cur stop)
         km1
-        (let ((p (get idom cur)))
+        (let ((p (xa-air-opt-dp-idom-at idom cur)))
           (if (or (null p) (fx= p cur)) km1 (xa-air-r20rf-chain-keys p stop blks idom def-m (fx- hops 1) km1)))))))
 ;; Collect branch-tested variable keys along predecessor chains terminating at `stop`.
 (def- xa-air-r20rf-preds-keys (ps (stop i64) (blks vec) idom def-m km)
@@ -1876,7 +1876,7 @@
   (or (null perms) (and (eq (cdr (car perms)) rm0) (xa-air-r20rf-all-eq-p (cdr perms) rm0))))
 ;; Compute the entry range map for block `b` via single-pred refinement or DAG predecessor join.
 (def xa-air-r20-rf-edge-rm ((b i64) (blks vec) bi preds-m def-m vt out-rm-m idom iref-m eidx)
-  (let* ((idb (get idom b))
+  (let* ((idb (xa-air-opt-dp-idom-at idom b))
          (rm0
            (if (and (fx> b 0) (not (null idb)) (has out-rm-m idb) (not (eq (get out-rm-m idb) 'dead)))
              (get out-rm-m idb)
@@ -2544,7 +2544,7 @@
                (rm-in
                  (if (fx= b 0)
                    rm-entry
-                   (let* ((idb (get idom b))
+                   (let* ((idb (xa-air-opt-dp-idom-at idom b))
                           (r0
                             (if (and (not (null idb)) (has out-rm-m idb) (not (eq (get out-rm-m idb) 'dead)))
                               (get out-rm-m idb)
