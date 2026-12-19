@@ -87,15 +87,17 @@ endif
 $(HOST_BUILD_DIR)/alien_serve_host_test: alien_serve_cuda.cu alien_serve_cuda.h as_kernels.cuh as_awq_decode.cuh as_awq_prefill.cuh as_awq_hopper.cuh as_decode_attn.cuh as_fused_epilogue.cuh as_fsm.h \
     $(MOCK_CUDA_HDRS) \
     ../../../tests/ml/alien_serve_host_test.cpp ../../../tests/ml/alien_serve_cudart_mock.cpp \
-    ../../../tests/ml/alien_serve_sample_emul.cpp | $(HOST_BUILD_DIR)
+    ../../../tests/ml/alien_serve_sample_emul.cpp ../../../tests/ml/alien_serve_awq_emul.cpp | $(HOST_BUILD_DIR)
 	$(HOST_CXX) -x cuda --cuda-host-only -nocudainc -nocudalib $(HOST_CXXFLAGS) $(HOST_SAN_FLAGS) \
 	  -I../../../tests/ml/mock_cuda -I. -c ../../../tests/ml/alien_serve_host_test.cpp -o $(HOST_BUILD_DIR)/host_test.o
 	$(HOST_CXX) $(HOST_CXXFLAGS) $(HOST_SAN_FLAGS) -I../../../tests/ml/mock_cuda -I. \
 	  -c ../../../tests/ml/alien_serve_cudart_mock.cpp -o $(HOST_BUILD_DIR)/cudart_mock.o
 	$(HOST_CXX) $(HOST_CXXFLAGS) $(HOST_SAN_FLAGS) -I. \
 	  -c ../../../tests/ml/alien_serve_sample_emul.cpp -o $(HOST_BUILD_DIR)/sample_emul.o
+	$(HOST_CXX) $(HOST_CXXFLAGS) $(HOST_SAN_FLAGS) -I../../../tests/ml/mock_cuda -I. \
+	  -c ../../../tests/ml/alien_serve_awq_emul.cpp -o $(HOST_BUILD_DIR)/awq_emul.o
 	$(HOST_CXX) $(HOST_CXXFLAGS) $(HOST_SAN_FLAGS) $(HOST_BUILD_DIR)/host_test.o $(HOST_BUILD_DIR)/cudart_mock.o \
-	  $(HOST_BUILD_DIR)/sample_emul.o -lstdc++ -lm -lpthread -o $@
+	  $(HOST_BUILD_DIR)/sample_emul.o $(HOST_BUILD_DIR)/awq_emul.o -lstdc++ -lm -lpthread -o $@
 
 test-host: $(HOST_BUILD_DIR)/alien_serve_host_test
 	@echo "[test-host] cxx=$(HOST_CXX) san=$(HOST_SAN_MODE) build_dir=$(HOST_BUILD_DIR)"
