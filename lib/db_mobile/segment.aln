@@ -28,7 +28,7 @@
     SegBadPadding SegBadStruct SegBadSeg SegBadLog SegNoGenesis SegActiveLogMissing SegDupEntry SegNoValidSlot
     SegSlotConflict SegPayloadTooLarge seg-err-msg seg-err-code
     durability-valid-p seg-filename-valid-p log-filename-valid-p
-    admn-structurally-valid-p admn-slot-header admn-encode admn-decode admn-decode-at admn-select
+    admn-structurally-valid-p admn-slot-header admn-encode admn-decode admn-decode-at admn-decode-prefix admn-select
     adms-v2-block-count adms-v2-file-len adms-v2-extra-bytes adms-envelope-version-ext
     compute-feat-flags seg-vers-update-for-segs
     adms-encode adms-encode-v2 adms-header-decode adms-decode adms-header-decode-ext adms-decode-ext
@@ -598,6 +598,46 @@
                                                            cut fr aseq structs segs logs r1))
                                     (verr (validate-manifest m)))
                                (if (not (null verr)) (seg-err verr) (res/Ok m))))))))))))))))))
+
+  ;; Decode and semantically validate an ADMN v1 manifest from its compact prefix raw[0..off-pad) after the caller
+  ;; has already verified exact 64 KiB slot length, trailing CRC32C, and zero-padding across [off-pad..65532).
+  (def admn-decode-prefix ((raw str)) -> (res/Result Manifest SegErr)
+    (let ((rlen (len raw)))
+      (if (or (fx< rlen (ADMN-HEADER-BYTES))
+              (not (string-eq-at raw 0 "ADMN"))
+              (not (fx= (bytes-u32-at raw 4) (ADMN-VERSION))))
+        (seg-err (SegBadHeader))
+        (let* ((gen (read-u60 raw 8)) (mode (at raw 16)) (cls (at raw 17))
+               (r1 (read-u16 raw 18)) (bud (read-u60 raw 20))
+               (fp (sub raw 28 60)) (sv (bytes-u32-at raw 60))
+               (cut (read-u60 raw 64)) (fr (read-u60 raw 72)) (aseq (read-u60 raw 80))
+               (ns (read-u16 raw 88)) (ng (read-u16 raw 90)) (nl (read-u16 raw 92))
+               (r2 (read-u16 raw 94)))
+          (cond
+            ((or (fx< gen 1) (not (durability-valid-p mode cls))) (seg-err (SegBadDurability)))
+            ((or (and (not (fx= r1 0)) (not (fx= r1 (ADMN-FEAT-ADMS-V2)))) (not (fx= r2 0)))
+             (seg-err (SegBadPadding)))
+            ((or (fx> ns (ADMN-MAX-STRUCTS)) (fx> ng (ADMN-MAX-SEGS)) (fx< nl 1) (fx> nl (ADMN-MAX-LOGS)))
+             (seg-err (SegBadCounts)))
+            ((or (fx< bud 1) (fx< sv 1) (fx< cut 0) (fx< fr cut) (fx< aseq 1)) (seg-err (SegBadHeader)))
+            (t
+             (let* ((off-segs (fx+ (ADMN-HEADER-BYTES) (fx* ns (ADMN-STRUCT-BYTES))))
+                    (off-logs (fx+ off-segs (fx* ng (ADMN-SEG-BYTES))))
+                    (off-pad (fx+ off-logs (fx* nl (ADMN-LOG-BYTES)))))
+               (if (not (fx= rlen off-pad))
+                 (seg-err (SegBadLength))
+                 (match (dec-structs raw (ADMN-HEADER-BYTES) ns nil)
+                   ((res/Err e) (seg-err e))
+                   ((res/Ok structs)
+                    (match (dec-segs raw off-segs ng nil)
+                      ((res/Err e) (seg-err e))
+                      ((res/Ok segs)
+                       (match (dec-logs raw off-logs nl nil)
+                         ((res/Err e) (seg-err e))
+                         ((res/Ok logs)
+                          (let* ((m (make-manifest-feat gen mode cls bud fp sv cut fr aseq structs segs logs r1))
+                                 (verr (validate-manifest m)))
+                            (if (not (null verr)) (seg-err verr) (res/Ok m)))))))))))))))))
 
   ;; Decode and fully validate a 64 KiB ADMN v1 manifest slot.
   (def admn-decode ((slot str)) -> (res/Result Manifest SegErr)

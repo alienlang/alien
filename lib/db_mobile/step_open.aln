@@ -6,7 +6,7 @@
 ;;; Pure (--caps none --strict-types); zero generic (str x); 100% tail-recursive.
 (module db_mobile.step_open
   (export
-    handle-create handle-open-select fast-step-open-select handle-open-begin handle-inspect handle-load
+    handle-create handle-open-select fast-step-open-select fast-step-open-select-prefix handle-open-begin handle-inspect handle-load
     handle-load-chunk handle-open-defs step-load-ext handle-open-end)
 
   (import result :as res)
@@ -134,6 +134,17 @@
           ((and (fx= n0 0) (fx= (char-code-at raw 26) 6) (fx= (bytes-u32-at raw 27) 65536))
            (match (sg/admn-decode-at raw 31) ((res/Ok m0) (finish-open-select st 1 m0)) ((res/Err _) nil)))
           (t nil)))))
+
+  ;; Zero-64KiB-copy fast path for single-slot OP-OPEN-SELECT after caller verified ADMQ + ADMN CRC32C and zero-pad
+  ;; directly on foreign memory; decodes only the compact manifest prefix and returns nil on any mismatch for fallback.
+  (def (fast-step-open-select-prefix r m) ((st (ss/CoreState r m)) (sl i64) (prefix str) (budget i64))
+      -> (? (ss/StepOut (ss/CoreState r m)))
+    (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-UNINIT))) (fx< budget 66560)
+            (and (not (fx= sl 0)) (not (fx= sl 1))))
+      nil
+      (match (sg/admn-decode-prefix prefix)
+        ((res/Ok m0) (finish-open-select st sl m0))
+        ((res/Err _) nil))))
 
   ;; OP-OPEN-SELECT body: [slot0-bytes, slot1-bytes]. Bounded manifest selection only (section 6.10 S7).
   (def (handle-open-select r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
@@ -478,7 +489,7 @@
                  (res/Ok (cons e-cur (cons ls-cur (cons smap (cons ct-cur (ss/r2extstate-loaded-seg-vers r2))))))
                  (let ((ov (ss/r2extstate-open-verify r2)) (logs (sg/manifest-logs m0))
                        (cut (sg/manifest-cut-lsn m0)) (fr (sg/manifest-durable-frontier m0)))
-                   (match (rc/verify-segments-ext-v2-views m0 smap ov)
+                   (match (rc/verify-segments-ext-v2-views-vc m0 smap ov (ss/r2extstate-verified-blocks r2))
                      ((res/Err re) (res/Err (sc/status-from-rec re)))
                      ((res/Ok vpr)
                       (cond
@@ -486,11 +497,11 @@
                         ((or (fx< fr cut) (fx> (fx- (sg/logentry-first-lsn (car logs)) 1) cut))
                          (res/Err (sc/status-from-rec (rc/RecInconsistentManifest))))
                         (t
-                         (let* ((svers (car vpr)) (ale (find-log-entry logs "" (sg/manifest-active-log-seq m0)))
+                         (let* ((svers (car vpr)) (vviews (car (cdr vpr))) (vc0 (cdr (cdr vpr)))
+                                (ale (find-log-entry logs "" (sg/manifest-active-log-seq m0)))
                                 (asalt (if (null ale) nil (sg/logentry-salt ale)))
                                 (gen-eb (get smap "genesis.adms"))
-                                (v2m (vv/eng-v2-make (sg/manifest-feat-flags m0) svers (ss/r2extstate-seg-format r2)
-                                                     (ss/r2extstate-verified-blocks r2))))
+                                (v2m (vv/eng-v2-make (sg/manifest-feat-flags m0) svers (ss/r2extstate-seg-format r2) vc0)))
                            (if (null asalt)
                              (res/Err (sc/status-from-rec (rc/RecInconsistentManifest)))
                              (match (en/eng-open-for-recovery-v2 (ext-bytes-to-str gen-eb 0 (ext-bytes-len gen-eb))
@@ -502,7 +513,7 @@
                                 (let ((sb0 (en/dbsnap-schema-bytes (en/engine-pub-snap e0))))
                                   (if (not (schema-bytes-supported-for-profile-p prof sb0))
                                     (res/Err (sc/STATUS-UNSUPPORTED-PROFILE))
-                                    (match (load-row-segs-loop e0 (sg/manifest-segs m0) smap (ss/r2extstate-loaded-mapped r2) ov (cdr vpr))
+                                    (match (load-row-segs-loop e0 (sg/manifest-segs m0) smap (ss/r2extstate-loaded-mapped r2) ov vviews)
                                       ((res/Err ee) (res/Err (sc/status-from-eng ee)))
                                       ((res/Ok lpr)
                                        (let* ((e1 (car lpr)) (ct (en/dbsnap-tables (en/engine-pub-snap e1)))

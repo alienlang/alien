@@ -946,7 +946,52 @@
                                (not (vv/vv-cache-block-verified-p vv0 vc1 2))
                                (vv/vv-cache-block-verified-p vv0 vc2 2))))))))))))))))
 
-;; Main entrypoint: return 0 when all 7 groups pass, else 1-based failing group index.
+;; Group 8: Direct ADRS->Mv transcode parity (ASCII & non-ASCII UTF-8 fallback) and admn-decode-prefix validation.
+(def- g8-direct-mv-transcode-and-prefix-decode () -> bool
+  (let* ((mt (mk-table 1 (val/SyncLocal)))
+         (r-asc (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "hello-ascii-123") (dbt/DbInt 42))))
+         (r-utf (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText (cat "utf8-" (bytes-byte 195) (bytes-byte 169))) (dbt/DbInt 99))))
+         (pr0 (mk-adms-v2-seg (list mt) 1 (list r-asc r-utf) 1 1))
+         (seg (car pr0)) (mcrc (cdr pr0))
+         (eb (ext-bytes-from-str seg))
+         (vc0 (vv/vv-cache-new 90))
+         (ro (rsv/row-seg-open-adms-ext-lazy eb "seg-1-0.adms" mcrc t vc0))
+         (mv-ok
+           (match (vv/vblkresult-val ro)
+             ((res/Err _) nil)
+             ((res/Ok hvw)
+              (let ((vw (cdr hvw)) (vc1 (vv/vblkresult-vcache ro)))
+                (bind (i1 o0a o1a ok1 vc2 _d1 _c1) (rsv/row-seg-prepare-get-vcache vw 1 1 vc1)
+                  (bind (i2 o0u o1u ok2 vc3 _d2 _c2) (rsv/row-seg-prepare-get-vcache vw 1 2 vc2)
+                    (let* ((asc-fast (rsv/row-seg-encode-get-at-span vw 1 1 o0a o1a vc3))
+                           (asc-ref (match (rsv/row-seg-decode-at-span vw 1 1 o0a o1a vc3)
+                                      ((res/Ok r0) (sc/encode-get-body r0))
+                                      ((res/Err _) "")))
+                           (utf-fast (rsv/row-seg-encode-get-at-span vw 1 2 o0u o1u vc3)))
+                      (and ok1 (fx= i1 0) ok2 (fx= i2 1)
+                           (match asc-fast ((res/Ok b) (and (fx> (len b) 0) (equal b asc-ref))) ((res/Err _) nil))
+                           (match utf-fast ((res/Ok b) (equal b "")) ((res/Err _) nil))))))))))
+         (fp (rep-str "a" 32 (strbuf-new 32)))
+         (gse (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 128 12345 0 0 0))
+         (le1 (sg/make-logentry 1 "log-1.adml" "12345678" 1 0))
+         (m0 (sg/make-manifest-feat 2 1 2 4194304 fp 1 0 0 1 nil (list gse) (list le1) 0))
+         (pref-ok
+           (match (sg/admn-encode m0)
+             ((res/Err _) nil)
+             ((res/Ok slot)
+              (let ((off-pad (fx+ 96 (fx+ 72 64))))
+                (and (match (sg/admn-decode-prefix (sub slot 0 off-pad))
+                       ((res/Ok m1) (and (fx= (sg/manifest-generation m1) 2)
+                                         (fx= (sg/manifest-heap-budget m1) 4194304)
+                                         (fx= (len (sg/manifest-segs m1)) 1)))
+                       ((res/Err _) nil))
+                     (match (sg/admn-decode-prefix (sub slot 0 (fx- off-pad 1)))
+                       ((res/Err _) t) ((res/Ok _) nil))
+                     (match (sg/admn-decode-prefix (sub slot 0 (fx+ off-pad 1)))
+                       ((res/Err _) t) ((res/Ok _) nil))))))))
+    (and mv-ok pref-ok)))
+
+;; Main entrypoint: return 0 when all 8 groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g1-envelope-and-caps)) 1)
@@ -956,4 +1001,5 @@
     ((not (g5-lifecycle-quarantine-and-action30)) 5)
     ((not (g6-lean-adms-v2-fixture-parity)) 6)
     ((not (g7-m5-session-lookup-and-fork-safety)) 7)
+    ((not (g8-direct-mv-transcode-and-prefix-decode)) 8)
     (t 0)))

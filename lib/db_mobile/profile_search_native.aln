@@ -106,12 +106,32 @@
                       -999
                       (progn (ffi-write-bytes dst rlen resp) rlen))))))))))))
 
+;; Zero-64KiB-copy OP-OPEN-SELECT prefix callback bridging SearchState to fast-step-open-select-prefix.
+(def- search-open-select-cb ((st sstep/SearchState) (sl i64) (prefix str))
+    -> (? (pair sstep/SearchState (pair str bool)))
+  (let ((out (sopen/fast-step-open-select-prefix (sstep/searchstate-core st) sl prefix (pr/ADMP-MAX-HEAP-BYTES))))
+    (if (null out)
+      nil
+      (cons (sstep/search-state-with-core st (core/stepout-state out))
+            (cons (core/stepout-resp out) (core/stepout-poisoned out))))))
+
+;; Zero-GC-response OP-WRITE staging callback bridging SearchState to core-fast-stage-write (when no search index exists).
+(def- search-write-stage-cb ((st sstep/SearchState) (raw str))
+    -> (values (? sstep/SearchState) i64 i64 (? sc/WriteEmitSpec))
+  (if (not (fx= (map-len (sstep/searchstate-indexes st)) 0))
+    (values nil -1 0 nil)
+    (bind (nc wst tot wspec) (core/core-fast-stage-write (sstep/searchstate-core st) raw)
+      (if (or (not (fx= wst 0)) (null nc) (null wspec))
+        (values nil -1 0 nil)
+        (values (sstep/search-state-with-core st nc) 0 tot wspec)))))
+
 ;; Execute one ADMQ request on per-thread R1 handle h and write the ADMR response directly into dst[0..cap).
 (def adm-exec-into-r1 ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
   (let ((fast (try-fast-search-into h req-ptr req-len dst cap)))
     (if (fx> fast 0)
       fast
-      (flib/r1-adm-exec-into h req-ptr req-len dst cap search-step-cb))))
+      (flib/r1-adm-exec-into-fast h req-ptr req-len dst cap search-step-cb search-open-select-cb
+                                  search-write-stage-cb sc/emit-write-ok-spec))))
 
 ;; Direct point PK lookup on per-thread R1 handle h (zero-GC with-arena decode/encode + VerifiedCache commit).
 (def adm-get-r1 ((h int) (tid int) (pk int) (dst int) (cap int)) -> i64 !ffi
