@@ -836,11 +836,22 @@
       (xa-air-m4b-par-fused-lower-loop (cdr hfuncs) data-kinds bclo-tbl
         jit1 nb-seen nb-acc (car rr) (cdr rr) pctx kd-ctx meta1 (cons afn4 acc)))))
 
+;; Compile one AIR-L function in a fused parallel M4b worker (where whole-module `xa-air-l-fix-effects-opts` did not run),
+;; tagging `"unfixed-eff"` so backend passes like `xa-be-x64-crf-nogc-fn-p` fail closed instead of trusting `effects = 0`.
+(def- xa-air-m4b-compile-fused-fn (fn fn-lbl-map data-map mod target nogc-fns nhr-ctx)
+  (let* ((at (xa-air-fn-attrs fn))
+         (ufn (if (xa-air-v-has-attr-p at "unfixed-eff")
+                fn
+                (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
+                  (xa-air-fn-effects fn) (xa-air-fn-caps fn) (xa-air-fn-blocks fn)
+                  (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (cons "unfixed-eff" at)))))
+    (xa-be-x64-compile-fn-with-facts-nhr ufn fn-lbl-map data-map mod nil nil target nil nogc-fns nhr-ctx)))
+
 ;; Compile and stream already-lowered chunk `lfuncs` with chunk-wide GC and no-heap-regs facts.
 (def- xa-air-m4b-par-fused-be-loop (lfuncs fn-lbl-map data-map mod sst sdefs target nogc-fns nhr-ctx)
   (if (null lfuncs)
     (list mod sst sdefs)
-    (let ((res (xa-be-x64-compile-fn-with-facts-nhr (car lfuncs) fn-lbl-map data-map mod nil nil target nil nogc-fns nhr-ctx)))
+    (let ((res (xa-air-m4b-compile-fused-fn (car lfuncs) fn-lbl-map data-map mod target nogc-fns nhr-ctx)))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
@@ -874,7 +885,7 @@
     (list mod sst sdefs t bclo-seen bclo-acc rt-acc nil)
     (let* ((afn3 (xa-air-m4b-lower-opt-jit-one (car hfuncs) data-kinds kd-ctx))
            (afn4 (if (null pctx) afn3 (xa-air-attach-prof-fid-one afn3 (car pctx) (cdr pctx))))
-           (res (xa-be-x64-compile-fn-with-facts-nhr afn4 fn-lbl-map data-map mod nil nil target nil ptw-nogc nhr-ctx)))
+           (res (xa-air-m4b-compile-fused-fn afn4 fn-lbl-map data-map mod target ptw-nogc nhr-ctx)))
       (if (xa-air-err-p res)
         (error (cdr res))
         (let* ((payload (cdr res))
@@ -922,7 +933,7 @@
                   (cons rt-seen rt-acc)
                   (xa-air-m4b-dedup-refs-loop fn-refs rt-seen rt-acc)))
             (afn4b (if (and (not jit-p) (not jit1) (not (null kd-ctx)) (null (xa-cmod-sandbox-p mod))) (xa-air-opt-no-sb2-fn afn4) afn4))
-            (res (xa-be-x64-compile-fn-with-facts-nhr afn4b fn-lbl-map data-map mod nil nil target nil ptw-nogc nhr-ctx)))
+            (res (xa-air-m4b-compile-fused-fn afn4b fn-lbl-map data-map mod target ptw-nogc nhr-ctx)))
        (if (xa-air-err-p res)
          (error (cdr res))
          (let* ((payload (cdr res))

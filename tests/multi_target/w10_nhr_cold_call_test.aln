@@ -13,6 +13,33 @@
 ;; The regression source whose functions this test inspects (xfn_N numbers its definitions in order).
 (def- w10t-src () -> str "tests/regress/w10_nhr_cold_call.aln")
 
+;; Dynamic-k variant keeping `w10c-step` non-inlined even under `-O2` constant-trip unrolling so `-O2` exercises
+;; 5 live values across nogc calls and cold-block safepoints (`r12`/`r13` unlock in both xfn_2 and xfn_3).
+(def- w10t-dyn-src () -> str
+  (cat "(def w10c-step ((k i64) (x i64) (y i64)) -> i64\n"
+       "  (if (fx<= k 0) (fxxor (fx+ x y) (fxshr x 3))\n"
+       "    (w10c-step (fx- k 1) (fxxor x (fx+ y k)) (fx+ y 1))))\n"
+       "(def- w10c-frameless ((n i64) (i i64) (a i64) (b i64) (c i64)) -> i64\n"
+       "  (if (fx>= i n) (fx+ (fx+ a b) c)\n"
+       "    (let* ((k (fx+ 2 (fxand i 1))) (h1 (w10c-step k a i)) (h2 (w10c-step k b h1)) (h3 (w10c-step k c h2)))\n"
+       "      (w10c-frameless n (fx+ i 1) (fx+ a h1) (fx+ b h2) (fx+ c h3)))))\n"
+       "(def- w10c-cold ((v any) (n i64) (i i64) (a i64) (b i64) (c i64)) -> i64\n"
+       "  (if (fx>= i n) (fx+ (fx+ a b) c)\n"
+       "    (let* ((k (fx+ 2 (fxand i 1))) (h1 (w10c-step k a i))\n"
+       "           (h2 (w10c-step k b (fx+ h1 (u8-vec-ref v 0)))) (h3 (w10c-step k c h2)))\n"
+       "      (w10c-cold v n (fx+ i 1) (fx+ a h1) (fx+ b h2) (fx+ c h3)))))\n"
+       "(def- w10c-alloc-sum ((n i64) (acc list) (s i64)) -> i64\n"
+       "  (cond ((fx> n 0) (w10c-alloc-sum (fx- n 1) (cons n acc) s))\n"
+       "        ((null acc) s)\n"
+       "        (t (w10c-alloc-sum 0 (cdr acc) (fx+ s (car acc))))))\n"
+       "(def- w10c-try (f) (!try)\n"
+       "  (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (list 'ok (at r 1)) (list 'err))))\n"
+       "(def main () (!try)\n"
+       "  (let* ((u (u8-vec-make 4 7)) (f1 (w10c-frameless 50 0 1 2 3)) (c1 (w10c-cold u 50 0 1 2 3))\n"
+       "         (c0 (w10c-cold 42 0 0 1 2 3)) (e1 (w10c-try (lambda () (w10c-cold 42 50 0 1 2 3))))\n"
+       "         (s1 (w10c-alloc-sum 20000 nil 0)))\n"
+       "    (list f1 c1 c0 e1 s1 (fx= f1 (w10c-frameless 50 0 1 2 3)))))\n"))
+
 ;; Body text of function `fname` in `objdump -d` output (after its "<fname>:" header, up to the next blank line).
 (def- w10t-body ((dis str) (fname str)) -> str
   (let ((p (string-find dis (cat "<" fname ">:\n") 0)))
@@ -27,29 +54,38 @@
   (print (cat (if ok "[PASS] " "[FAIL] ") label))
   ok)
 
-;; True when function `fname` unlocks r12/r13: it saves r12 into its frame and pushes the no-heap-regs frame tag
-;; (mnemonic spelling differs across objdump versions, so only the operands are matched).
+;; True when any single disassembly line in `ls` emits a direct `call` to a user symbol (`<xfn_...>` with no `+0x` offset).
+(def- w10t-has-user-call-p ((ls (list str))) -> bool
+  (cond
+    ((null ls) nil)
+    ((let ((ln (car ls)))
+       (and (s/contains ln "call") (s/contains ln "<xfn_") (not (s/contains ln "+0x"))))
+     t)
+    (t (w10t-has-user-call-p (cdr ls)))))
+
+;; True when function `fname` unlocks r12/r13 across a live non-inlined user helper call: saves r12, pushes no-heap-regs
+;; tag, and still emits a direct `call` to a user symbol (`<xfn_...>`) on the same disassembly line.
 (def- w10t-unlocked-p ((dis str) (fname str)) -> bool
   (let ((b (w10t-body dis fname)))
-    (and (s/contains b "%r12,-0x") (s/contains b "$0x5a5a5a5"))))
+    (and (s/contains b "%r12,-0x") (s/contains b "$0x5a5a5a5") (w10t-has-user-call-p (s/split-lines b)))))
 
-;; Compile the source at `opt` to an object, then check the unlock pattern of xfn_2, xfn_3 and xfn_4.
-(def- w10t-lane ((opt str) (tmp str) (od (? str))) -> bool (!io !exec)
-  (let* ((obj (cat tmp "/w10c" opt ".o"))
-         (c (sh/exec-cmd (list "./build/alien" opt "--file" (w10t-src) "--out-obj" obj) ""))
-         (built (w10t-check (cat "w10 nhr + cold call: " opt " compiles with no counted-frame error")
+;; Compile `src` at `opt` to an object, then check the unlock pattern of xfn_2, xfn_3 and xfn_4.
+(def- w10t-lane ((src str) (tag str) (opt str) (tmp str) (od (? str))) -> bool (!io !exec)
+  (let* ((obj (cat tmp "/w10c_" tag opt ".o"))
+         (c (sh/exec-cmd (list "./build/alien" opt "--file" src "--out-obj" obj) ""))
+         (built (w10t-check (cat "w10 nhr + cold call (" tag "): " opt " compiles with no counted-frame error")
                   (and (= (at c 0) 0) (not (s/contains (at c 2) "counted GC frame"))))))
     (cond
       ((not built) (progn (print-err (at c 2)) nil))
-      ((null od) (progn (print (cat "[SKIP] w10 nhr + cold call: " opt " r12/r13 unlock: objdump not found")) t))
+      ((null od) (progn (print (cat "[SKIP] w10 nhr + cold call (" tag "): " opt " r12/r13 unlock: objdump not found")) t))
       (t
        (let* ((d (sh/exec-cmd (list od "-d" "--no-show-raw-insn" obj) ""))
               (dis (at d 1))
-              (a (w10t-check (cat "w10 nhr: " opt " frameless no-heap-regs loop unlocks r12/r13")
+              (a (w10t-check (cat "w10 nhr (" tag "): " opt " frameless no-heap-regs loop unlocks r12/r13")
                    (and (= (at d 0) 0) (w10t-unlocked-p dis "xfn_2"))))
-              (b (w10t-check (cat "w10 nhr: " opt " no-heap-regs loop with a cold-block call unlocks r12/r13")
+              (b (w10t-check (cat "w10 nhr (" tag "): " opt " no-heap-regs loop with a cold-block call unlocks r12/r13")
                    (w10t-unlocked-p dis "xfn_3")))
-              (p (w10t-check (cat "w10 nhr: " opt " allocating function keeps r12/r13 pinned")
+              (p (w10t-check (cat "w10 nhr (" tag "): " opt " allocating function keeps r12/r13 pinned")
                    (let ((b4 (w10t-body dis "xfn_4")))
                      (and (fx> (len b4) 0) (not (s/contains b4 "%r12,-0x")))))))
          (and a b p))))))
@@ -58,10 +94,27 @@
   (if (not (sh/exec-p "./build/alien"))
     (progn (print "[FAIL] w10 nhr cold-call test requires build/alien") 1)
     (let* ((tmp (sh/mktemp-dir "w10_nhr_cold_call"))
+           (dyn (cat tmp "/w10_dyn.aln"))
+           (_wd (write-file dyn (w10t-dyn-src)))
            (od (sh/which "objdump"))
-           (o1 (w10t-lane "-O1" tmp od))
-           (o2 (w10t-lane "-O2" tmp od))
+           (o1 (w10t-lane (w10t-src) "reg" "-O1" tmp od))
+           (c2 (let ((r (sh/exec-cmd (list "./build/alien" "-O2" "--file" (w10t-src) "--out-obj" (cat tmp "/w10c_reg-O2.o")) "")))
+                 (w10t-check "w10 nhr + cold call (reg): -O2 compiles with no counted-frame error"
+                   (and (= (at r 0) 0) (not (s/contains (at r 2) "counted GC frame"))))))
+           (d1 (w10t-lane dyn "dyn" "-O1" tmp od))
+           (d2 (w10t-lane dyn "dyn" "-O2" tmp od))
+           (b1 (cat tmp "/w10_dyn_o1"))
+           (b2 (cat tmp "/w10_dyn_o2"))
+           (cb1 (sh/exec-cmd (list "./build/alien" "-O1" "--file" dyn "--bin" b1) ""))
+           (cb2 (sh/exec-cmd (list "./build/alien" "-O2" "--file" dyn "--bin" b2) ""))
+           (rb1 (if (= (at cb1 0) 0) (sh/exec-cmd (list b1 "--call" "main") "") cb1))
+           (rb2 (if (= (at cb2 0) 0) (sh/exec-cmd (list b2 "--call" "main") "") cb2))
+           (par (w10t-check "w10 nhr + cold call (dyn): -O1 == -O2 runtime parity"
+                  (and (= (at cb1 0) 0) (= (at cb2 0) 0) (= (at rb1 0) 0) (= (at rb2 0) 0)
+                       (fx> (len (at rb1 1)) 10) (equal (at rb1 1) (at rb2 1)))))
            (iv (let ((r (sh/exec-cmd (list "./build/alien-ir-verify" "--file" (w10t-src)) "")))
-                 (w10t-check "w10 nhr + cold call: alien-ir-verify --file" (= (at r 0) 0)))))
+                 (w10t-check "w10 nhr + cold call (reg): alien-ir-verify --file" (= (at r 0) 0))))
+           (ivd (let ((r (sh/exec-cmd (list "./build/alien-ir-verify" "--file" dyn) "")))
+                  (w10t-check "w10 nhr + cold call (dyn): alien-ir-verify --file" (= (at r 0) 0)))))
       (sh/rm-rf tmp)
-      (if (and o1 o2 iv) 0 1))))
+      (if (and o1 c2 d1 d2 par iv ivd) 0 1))))
