@@ -152,6 +152,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
   - **38.48 ms** 50k-actor fan-out (**2.77x** faster than Go)
 - **Compact Standalone Native Binaries:**
   - Emits **301.3-314.2 KB** static zero-libc ELF64 executables with no VM or runtime dependencies ([binary footprint](docs/benchmarks.md#72-code--compiled-binary-footprint)).
+  - **Freestanding & 1-page 64 KiB MCU Wasm32 ([`bench/embedded/`](bench/embedded/README.md) · [`MULTI-TARGET.md`](docs/MULTI-TARGET.md)):** Native freestanding x86-64 sweeps **`4/4 #1`** vs Clang 23.1 (**1.02x-1.15x**) and Rust `no_std` (**1.08x-1.38x**); Wasm32 V8 hits `soc` (**`3/4 #1`**, **1.04x-1.31x** vs Clang `-O3`, `0.965x` measured 61-bit/ABI ceiling on `power_duty_admit`) in **1.0-2.3 KB** raw (**612-1,054 B** gz9) `.wasm` modules.
   - **18.7x** smaller than Go (`5.65 MB`)
   - **35.8x** smaller than Rust (`10.78 MB`), second only to dynamic C (`68.9 KB`)
 - **Machine-Checked Safety & Self-Hosting:**
