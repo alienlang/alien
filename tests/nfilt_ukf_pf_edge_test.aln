@@ -1218,6 +1218,42 @@
          (check rej-qhuge "KinLazy 1e8*qiso -> +Inf overflow bypassed frame5-p-wt or IMM")
          (check ok-big "valid extreme-scale KinLazy outside fast Frobenius bound was falsely rejected")
          (check ok-imm3-entry "nfilt-imm3-run5 accepted or crashed on forged entry states"))))
+;; Verifies schur5-body rejects grossly non-SPD symmetric 5x5 matrices whose row-4 off-diagonals overflow detS to +Inf.
+(def- schur5-row4-overflow-nonspd-test () -> bool
+  (let* ((l (g/nfilt-default-limits))
+         (z5 (f64-vec-make 5 0.0))
+         ;; Diagonal [1, 1, 1, 1e-4, 1], P[2,3]=9e-3, P[2,4]=9e155, P[3,4]=1e154: eigenvalue ~ -9e155, detS -> +Inf without row-4 minor guards.
+         (p-ovf (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                  (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                    (f64-vec-set (f64-vec-make 25 0.0) 0 1.0)
+                    6 1.0) 12 1.0) 18 1.0e-4) 24 1.0)
+                  13 9.0e-3) 17 9.0e-3)
+                  14 9.0e155) 22 9.0e155)
+                  19 1.0e154) 23 1.0e154))
+         ;; Second variant with s20^2 > s00*s22 while s21=0 (tests s00*s22 > s20*s20 guard independently of m21).
+         (p-ovf2 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                   (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                     (f64-vec-make 25 0.0) 0 1.0) 6 1.0) 12 1.0e-4) 18 1.0) 24 1.0)
+                   13 9.0e-3) 17 9.0e-3) 14 1.0e154) 22 1.0e154))
+         (p-ovf2b (f64-vec-set (f64-vec-set p-ovf2 19 9.0e155) 23 9.0e155))
+         ;; Positive control: valid symmetric SPD matrix on the same scale passes fast path.
+         (p-good (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+                   (f64-vec-set (f64-vec-set (f64-vec-make 25 0.0) 0 1.0) 6 1.0) 12 1.0) 18 1.0e-4) 24 1.0)
+                   13 9.0e-3) 17 9.0e-3))
+         (st-forged (cast-st (vec (quote __struct_nfilt_ukf/nfiltstate) z5 nil p-ovf)))
+         (st-ok (ok (g/nfilt-state z5 (eye5 1.0) l)))
+         (p-tr (f64-vec-from-list (list 0.90 0.05 0.05 0.08 0.84 0.08 0.05 0.05 0.90)))
+         (y1 (f64-vec-from-list (list 0.1 -0.1)))
+         (mk-dummy (lambda ((tk i64) (_e f64-vec) (_a g/NfiltState) (_b g/NfiltState) (_c g/NfiltState) (_d g/NfiltState) (_w f64-vec) (_ll f64)) -> i64 tk))
+         (cb-ovf (lambda ((_m int) (_s g/NfiltState) (_y f64-vec)) -> (r/Result g/NfiltFrame str)
+                   (r/Ok (cast-fr (vec (quote __struct_nfilt_ukf/nfiltframe) st-ok st-forged (eye5 1.0) nil -1.0 0.5)))))
+         (imm-rej (match (g/nfilt-imm3-run5 p-tr cb-ovf y1 2 0 0 0.0 nil mk-dummy -0.5 -1.0 -1.5 st-ok st-ok st-ok)
+                    ((r/Ok tup) (and (fx= (at tup 3) 0) (not (null (at tup 4))))) ((r/Err _) nil))))
+    (and (check (null (g/nfilt-state5-from-p25 z5 p-ovf)) "nfilt-state5-from-p25 accepted non-SPD matrix with detS -> +Inf")
+         (check (null (g/nfilt-state5-from-p25 z5 p-ovf2b)) "nfilt-state5-from-p25 accepted swapped row-4 non-SPD matrix")
+         (check (mv-let (okp _x _p) (g/nfilt-state5-p-unpack st-forged) (not okp)) "nfilt-state5-p-unpack accepted non-SPD matrix")
+         (check imm-rej "nfilt-imm3-run5 accepted non-SPD posterior frame via Weyl-2 overflow")
+         (check (not (null (g/nfilt-state5-from-p25 z5 p-good))) "nfilt-state5-from-p25 rejected valid SPD positive control"))))
 ;; Emits a marker only after all error and positive-control cases succeed.
 (def main () -> str
   (let* ((a (fixture)) (n (fuzz 0 a)) (s (stress a)) (c (sparse-control a)) (o (offset-control a)) (im (imm-recovery a)))
@@ -1230,5 +1266,5 @@
              (forged-budget-sealed-test) (swing211-nfilt-opt-regress-test) (swing221-nfilt-imm-regress-test)
              (swing221-review-regress-test) (swing233-review-regress-test)
              (ekf5-cross-and-unpack-overflow-test) (swing296-kinlazy-security-test)
-             (kinlazy-overflow-and-imm3-entry-test))
+             (kinlazy-overflow-and-imm3-entry-test) (schur5-row4-overflow-nonspd-test))
       (cat "NFILT_EDGE_OK trials=" (str n) " raises=0 invalid_ok=0 PF_N=50000 ALL_TESTS_PASSED") "failed")))

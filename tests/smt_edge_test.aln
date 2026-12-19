@@ -599,13 +599,43 @@
          (fx= (len (l/lra-mask-conflict (i32-vec-make 0 0) empty 0)) 0)
          (null (l/lra-mask-block (i32-vec-make 0 0) empty 0)))))
 
+;; Verifies smt-verify-model fast path rejects forged unreduced power-of-2 q/Rat values (2/2, 0/2, 2/4)
+;; while accepting canonical reduced rationals (1/2, 3/4, 1) on parse-fast programs.
+(def- (cast-rat a) ((x a)) -> q/Rat (let ((y (if (eq 0 1) 0 x))) y))
+
+(def- smt-verify-unreduced-rat-ok? () -> bool
+  (let ((lim (s/smt-default-limits)))
+    (match (s/smt-parse lim "(set-logic QF_LRA) (declare-const x Real) (assert (= (* 2 x) 1))")
+      ((r/Err _) nil)
+      ((r/Ok p)
+       (match (s/smt-solve p)
+         ((r/Err _) nil)
+         ((r/Ok (s/SmtSat m))
+          (let* ((half (match (q/rat-make 1 2) ((r/Ok rv) rv) ((r/Err _) (q/rat-zero))))
+                 (m-ok (put m 0 (s/RealValue half)))
+                 (m-24 (put m 0 (s/RealValue (cast-rat (vec (quote __struct_rational/rat) 2 4)))))
+                 (m-48 (put m 0 (s/RealValue (cast-rat (vec (quote __struct_rational/rat) 4 8))))))
+            (and (s/smt-verify-model p m-ok)
+                 (not (s/smt-verify-model p m-24))
+                 (not (s/smt-verify-model p m-48))
+                 (match (s/smt-parse lim "(set-logic QF_LRA) (declare-const x Real) (assert (= x 1))")
+                   ((r/Err _) nil)
+                   ((r/Ok p1)
+                    (match (s/smt-solve p1)
+                      ((r/Err _) nil)
+                      ((r/Ok (s/SmtSat m1))
+                       (and (s/smt-verify-model p1 m1)
+                            (not (s/smt-verify-model p1 (put m1 0 (s/RealValue (cast-rat (vec (quote __struct_rational/rat) 2 2))))))))
+                      (_ nil)))))))
+         (_ nil))))))
+
 ;; Runs the exact same corpus under default and 64 KiB GC settings.
 ;; Runs cutoff? (which allocates a 2.1 MiB oversized-input fixture) last so dead fixture bytes do not linger in old gen across fuzz.
 (def main () -> str
   (if (and (wides? '(1152921504606846976 4611686018427387904 -9223372036854775808 1267650600228229401496703205376))
         (euf-chain-ok? 172) (euf-chain-ok? 352) (comments-ok?)
         (lra-bigint-ok?) (lra-strict-ok?) (push-pop-ok?) (euf-cyclic-ok?) (smt-dpllt-ok?) (smt-swing115-ok?) (smt-adv-regress-ok?)
-        (lra-mask-guards-ok?))
+        (lra-mask-guards-ok?) (smt-verify-unreduced-rat-ok?))
     (let ((res (fuzz 50000 719)))
       (if (cutoff?) res "SMT_EDGE_FAIL limits"))
     "SMT_EDGE_FAIL limits"))

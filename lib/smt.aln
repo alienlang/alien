@@ -1358,7 +1358,7 @@
                    (if (and (fixnump nu) (fixnump de) (fx>= nu -3000000) (fx<= nu 3000000))
                      (cond
                        ((fx= de 1) (verify-st-seed (i32-vec-set ev i (fxshl nu 8)) st v (fx+ i 1) nn))
-                       ((and (fx> de 0) (fx<= de 256) (fx= (fxand de (fx- de 1)) 0))
+                       ((and (fx> de 0) (fx<= de 256) (fx= (fxand de (fx- de 1)) 0) (not (fx= (fxand nu 1) 0)))
                         (verify-st-seed (i32-vec-set ev i (fx* nu (fx/ 256 de))) st v (fx+ i 1) nn))
                        (t (i32-vec-set ev 63 2)))
                      (i32-vec-set ev 63 2))))
