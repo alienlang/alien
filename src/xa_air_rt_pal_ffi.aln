@@ -468,6 +468,19 @@
           (if (u< x 1152921504606846976) (ret (i64->val (shl x 3))))
           (tailcall "rt_u64_to_val" x))
         (tailcall "rt_ffi_u64_to_val" (load i64 (i64->ptr addr) 0)))
+      (w "rt_ffi_write_u64" 8
+        (let ((wp i64 (val->i64 pv)) (wo i64 (val->i64 offv)) (wv i64 (val->i64 v)))
+          (if (and (== (and (or (or wp wo) wv) 7) 0) (> wp 0) (>= wv 0))
+            (let ((sum i64 (+ wp wo)))
+              (if (and (> sum 0) (if (>= wo 0) (>= sum wp) (<= sum wp)))
+                (progn (store i64 (i64->ptr (sar sum 3)) 0 (shr wv 3)) (ret (nil)))))))
+        (let* ((p i64 (call "rt_ffi_val_to_u64" pv)) (off i64 (call "rt_ffi_val_to_i64" offv))
+               (addr i64 (call "rt_ffi_ptr_add_raw" p off)))
+          (if (== addr 0) __NUL__)
+          (call "rt_ffi_ptr_add_raw" addr 8)
+          (let ((x i64 (call "rt_ffi_val_to_u64" v)))
+            (store i64 (i64->ptr addr) 0 x)
+            (ret (nil)))))
       (r "rt_ffi_read_i32" 4
         (let ((w i32 (load i32 (i64->ptr (sar sum 3)) 0))) (ret (i64->val (shl (sext i64 w) 3))))
         (let ((w i32 (load i32 (i64->ptr addr) 0))) (ret (i64->val (shl (sext i64 w) 3)))))
@@ -494,6 +507,65 @@
         (attrs noguard)
         (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_int_ovf"))
         (ret (nil))))))
+
+;; Pointer-sized unsigned foreign memory reads and writes (`ffi-read-ptr`, `ffi-write-ptr`):
+;; 8 bytes on 64-bit targets (preserving ARM64/Android TBI bit-63-set addresses via `rt_ffi_u64_to_val`/`rt_ffi_val_to_u64`),
+;; 4 bytes zero-extended / u32-range-checked on 32-bit `wasm32`.
+(def- xa-air-rt-pal-ffi-ptr-scalars ()
+  '(
+    (routine "rt_ffi_read_ptr" ((pv val) (offv val)) -> (val)
+      (attrs noguard)
+      __SB__
+      (impl
+        (wasm32
+          (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
+                 (off i64 (call "rt_ffi_val_to_i64" offv))
+                 (addr i64 (call "rt_ffi_ptr_add_raw" p off)))
+            (if (== addr 0) __NUL__)
+            (call "rt_ffi_ptr_add_raw" addr 4)
+            (let ((w i32 (load i32 (i64->ptr addr) 0)))
+              (ret (i64->val (shl (zext i64 w) 3))))))
+        (portable
+          (let ((wp i64 (val->i64 pv)) (wo i64 (val->i64 offv)))
+            (if (and (== (and (or wp wo) 7) 0) (> wp 0))
+              (let ((sum i64 (+ wp wo)))
+                (if (and (> sum 0) (if (>= wo 0) (>= sum wp) (<= sum wp)))
+                  (let ((x i64 (load i64 (i64->ptr (sar sum 3)) 0)))
+                    (if (u< x 1152921504606846976) (ret (i64->val (shl x 3))))
+                    (tailcall "rt_u64_to_val" x))))))
+          (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
+                 (off i64 (call "rt_ffi_val_to_i64" offv))
+                 (addr i64 (call "rt_ffi_ptr_add_raw" p off)))
+            (if (== addr 0) __NUL__)
+            (call "rt_ffi_ptr_add_raw" addr 8)
+            (tailcall "rt_ffi_u64_to_val" (load i64 (i64->ptr addr) 0))))))
+    (routine "rt_ffi_write_ptr" ((pv val) (offv val) (v val)) -> (val)
+      (attrs noguard)
+      __SB__
+      (impl
+        (wasm32
+          (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
+                 (off i64 (call "rt_ffi_val_to_i64" offv))
+                 (addr i64 (call "rt_ffi_ptr_add_raw" p off)))
+            (if (== addr 0) __NUL__)
+            (call "rt_ffi_ptr_add_raw" addr 4)
+            (let ((x i64 (call "rt_ffi_val_to_u32" v)))
+              (store i32 (i64->ptr addr) 0 (trunc i32 x))
+              (ret (nil)))))
+        (portable
+          (let ((wp i64 (val->i64 pv)) (wo i64 (val->i64 offv)) (wv i64 (val->i64 v)))
+            (if (and (== (and (or (or wp wo) wv) 7) 0) (> wp 0) (>= wv 0))
+              (let ((sum i64 (+ wp wo)))
+                (if (and (> sum 0) (if (>= wo 0) (>= sum wp) (<= sum wp)))
+                  (progn (store i64 (i64->ptr (sar sum 3)) 0 (shr wv 3)) (ret (nil)))))))
+          (let* ((p i64 (call "rt_ffi_val_to_u64" pv))
+                 (off i64 (call "rt_ffi_val_to_i64" offv))
+                 (addr i64 (call "rt_ffi_ptr_add_raw" p off)))
+            (if (== addr 0) __NUL__)
+            (call "rt_ffi_ptr_add_raw" addr 8)
+            (let ((x i64 (call "rt_ffi_val_to_u64" v)))
+              (store i64 (i64->ptr addr) 0 x)
+              (ret (nil)))))))))
 
 ;; Secret key storage outside the moving GC heap: a page-aligned anonymous mapping excluded from core dumps and
 ;; dropped from fork children, plus a wipe that the optimizer can never merge, sink or delete.
@@ -1165,6 +1237,7 @@
     (xa-append-fast (xa-air-rt-pal-ffi-f64-vectors))
     (xa-append-fast (xa-air-rt-pal-ffi-byte-memory))
     (xa-append-fast (xa-air-rt-pal-ffi-secret-memory))
+    (xa-append-fast (xa-air-rt-pal-ffi-ptr-scalars))
     (xa-append-fast (xa-air-rt-pal-ffi-wide-scalars))
     (xa-append-fast (xa-air-rt-pal-ffi-bytes-slow))
     (xa-append-fast (xa-air-rt-pal-ffi-bytes-and-strings))
