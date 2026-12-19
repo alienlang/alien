@@ -2723,16 +2723,20 @@
 (def xa-air-opt-lv-avx512-p (fn)
   (let ((blocks (xa-air-fn-blocks fn)))
     (and (vecp blocks) (xa-air-opt-loop-attr-any-p blocks 0 (vec-len blocks) "lv-avx512"))))
-;; Blocks `b..nb-1` with every `attr` select `br c T F` rewritten to unmarked `jump F`.
+;; Blocks `b..nb-1` with every `attr` select `br c T F` rewritten to unmarked `jump F` (or unmarked if already `jump`).
 (def- xa-air-opt-lv-attr-unsel (blocks (b i64) (nb i64) (attr str) acc)
   (if (fx>= b nb) (reverse acc)
-    (let* ((blk (vec-ref blocks b)) (term (xa-air-blk-term blk)) (targs (if (null term) nil (xa-air-term-args term))))
+    (let* ((blk (vec-ref blocks b)) (term (xa-air-blk-term blk)) (targs (if (null term) nil (xa-air-term-args term)))
+           (top (if (null term) "" (xa-air-opt-licm-opstr (xa-air-term-op term)))))
       (xa-air-opt-lv-attr-unsel blocks (fx+ b 1) nb attr
-        (cons (if (and (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) attr) (not (null term))
-                       (equal (xa-air-opt-licm-opstr (xa-air-term-op term)) "br") (fx= (xa-list-len targs) 3))
-                (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk)
-                  (xa-air-opt-loop-jump (nth 2 targs)) nil)
-                blk) acc)))))
+        (cons (cond
+                ((not (xa-air-opt-licm-tag-p (xa-air-blk-attrs blk) attr)) blk)
+                ((and (equal top "br") (fx= (xa-list-len targs) 3))
+                 (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk)
+                   (xa-air-opt-loop-jump (nth 2 targs)) nil))
+                ((equal top "jump")
+                 (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-blk-insts blk) term nil))
+                (t blk)) acc)))))
 ;; Names of blocks `b..nb-1` carrying attribute `attr`, as a set.
 (def xa-air-opt-lv-attr-names (blocks (b i64) (nb i64) (attr str) m)
   (cond ((fx>= b nb) m)
