@@ -2280,40 +2280,97 @@
            (w0 (if a0 (xa-be-leaf-iv-immw a0) nil)) (w1 (if a1 (xa-be-leaf-iv-immw a1) nil)))
       (cond ((and w1 (>= (car w1) 0)) (car w1)) ((and w0 (>= (car w0) 0)) (car w0)) (t nil))) nil))
 (def- xa-be-leaf-iv-arg-mask-hi (st cfg a env)
-  (let ((av (xa-be-leaf-iv-opv-env st env a))) (cond
+  (let ((av (xa-be-leaf-iv-opv-env st env a)))
+    (cond
       ((and (not (eq av 'bot)) (= (xa-be-leaf-iv-lo av) (xa-be-leaf-iv-hi av)) (>= (xa-be-leaf-iv-hi av) 0))
-       (xa-be-leaf-iv-hi av)) ((and (pairp a) (eq (car a) 'var))
-       (let* ((ins (xa-be-leaf-iv-def cfg (nth 1 a))) (op (if ins (str (xa-air-inst-op ins)) ""))
-              (m0 (xa-be-leaf-iv-and-mask ins))) (cond (m0 m0) ((and ins (or (equal op "l.sar") (equal op "l.shr")))
-            (let* ((as (xa-air-inst-args ins)) (s (if (and (pairp as) (pairp (cdr as))) (xa-be-leaf-iv-shcnt (nth 1 as)) nil))
+       (xa-be-leaf-iv-hi av))
+      ((and (pairp a) (eq (car a) 'var))
+       (let* ((ins0 (xa-be-leaf-iv-def cfg (nth 1 a)))
+              (fw-p (and ins0 (equal (str (xa-air-inst-op ins0)) "l.fix.word") (xa-be-leaf-iv-a0var ins0)))
+              (ins (if fw-p (xa-be-leaf-iv-def cfg (xa-be-leaf-iv-a0var ins0)) ins0))
+              (op (if ins (str (xa-air-inst-op ins)) ""))
+              (m0 (xa-be-leaf-iv-and-mask ins)))
+         (cond
+           (m0 m0)
+           ((and ins (or (equal op "l.sar") (equal op "l.shr")))
+            (let* ((as (xa-air-inst-args ins))
+                   (s (if (and (pairp as) (pairp (cdr as))) (xa-be-leaf-iv-shcnt (nth 1 as)) nil))
                    (m1 (if (and s (pairp (car as)) (eq (car (car as)) 'var))
-                         (xa-be-leaf-iv-and-mask (xa-be-leaf-iv-def cfg (nth 1 (car as)))) nil)))
-              (if m1 (xa-be-leaf-iv-fdiv m1 (xa-be-leaf-iv-pow2 s)) nil))) (t nil)))) (t nil))))
+                         (xa-be-leaf-iv-and-mask (xa-be-leaf-iv-def cfg (nth 1 (car as))))
+                         nil)))
+              (cond
+                (m1 (xa-be-leaf-iv-fdiv m1 (xa-be-leaf-iv-pow2 s)))
+                ((and s (fx>= s 1) (equal op "l.shr")) (- (xa-be-leaf-iv-pow2 (fx- 64 s)) 1))
+                (t nil))))
+           (t nil))))
+      (t nil))))
 (def xa-be-leaf-iv-mask-hi (st cfg rs j acc)
-  (if (null rs) acc (let* ((r (car rs)) (as (nth 2 r)) (a (if (vecp as) (vec-ref as j) (nth j as)))
+  (if (null rs)
+    acc
+    (let* ((r (car rs))
+           (as (nth 2 r))
+           (a (if (vecp as) (vec-ref as j) (nth j as)))
            (mh (xa-be-leaf-iv-arg-mask-hi st cfg a (nth 3 r))))
-      (if (null mh) nil (xa-be-leaf-iv-mask-hi st cfg (cdr rs) j (if (or (null acc) (> mh acc)) mh acc))))))
+      (if (null mh)
+        nil
+        (xa-be-leaf-iv-mask-hi st cfg (cdr rs) j (if (or (null acc) (> mh acc)) mh acc))))))
 
-;; Widening-with-thresholds index built lazily ONCE per analysis in O(B + I): maps congruence key `ck` to the list of
-;; integer comparison constants appearing against `ck`, so each widening parameter scans only its own candidates.
+;; Flip ordered/equality compare opcode for symmetric `(a1 op' a0)` threshold entries.
+(def- xa-be-leaf-iv-thr-flip (op)
+  (cond
+    ((equal op "l.lt") "l.gt")
+    ((equal op "l.le") "l.ge")
+    ((equal op "l.gt") "l.lt")
+    ((equal op "l.ge") "l.le")
+    ((equal op "l.ult") "l.ugt")
+    ((equal op "l.ule") "l.uge")
+    ((equal op "l.ugt") "l.ult")
+    ((equal op "l.uge") "l.ule")
+    (t op)))
+
+;; Push threshold candidate `v` onto `acc[ck]` skipping immediate duplicates.
+(def- xa-be-leaf-iv-thr-put (acc ck v)
+  (let ((cur (if (has acc ck) (get acc ck) nil)))
+    (if (and (pairp cur) (equal (car cur) v)) acc (put acc ck (cons v cur)))))
+
+;; Record compare threshold against `lhs` (and its `addk` base when `lhs = base + off`) in block `bi`.
+(def- xa-be-leaf-iv-thr-add-side (cfg bi op lhs rhs acc)
+  (if (not (and (pairp lhs) (eq (car lhs) 'var)))
+    acc
+    (let* ((ln (nth 1 lhs))
+           (ck (xa-be-leaf-iv-ckey cfg ln))
+           (akm (get cfg "addk"))
+           (ak (if (and akm (fx> (map-len akm) 0) (has akm ln)) (get akm ln) nil))
+           (bck (if (and ak (not (= (cdr ak) 0))) (xa-be-leaf-iv-ckey cfg (nth 1 (car ak))) nil)))
+      (cond
+        ((and (pairp rhs) (eq (car rhs) 'imm-i))
+         (let* ((c (nth 1 rhs))
+                (a1 (xa-be-leaf-iv-thr-put acc ck c)))
+           (if bck (xa-be-leaf-iv-thr-put (xa-be-leaf-iv-thr-put a1 bck c) bck (- c (cdr ak))) a1)))
+        ((and (pairp rhs) (eq (car rhs) 'var))
+         (let* ((ent (list bi op (nth 1 rhs)))
+                (a1 (xa-be-leaf-iv-thr-put acc ck ent)))
+           (if bck (xa-be-leaf-iv-thr-put a1 bck ent) a1)))
+        (t acc)))))
+
+;; Widening-with-thresholds index built lazily ONCE per analysis in O(B + I): maps congruence key `ck` to
+;; integer comparison constants and dynamic `(blk op peer-var)` compare entries (including `addk` bases).
 (def xa-be-leaf-iv-thr-build (cfg bs i k acc)
-  (if (fx>= i (xa-air-v-nblks bs)) acc (let ((is (xa-air-blk-insts (xa-air-v-blk-at bs i))))
-      (if (fx>= k (xa-air-v-ninsts is)) (xa-be-leaf-iv-thr-build cfg bs (fx+ i 1) 0 acc)
+  (if (fx>= i (xa-air-v-nblks bs))
+    acc
+    (let ((is (xa-air-blk-insts (xa-air-v-blk-at bs i))))
+      (if (fx>= k (xa-air-v-ninsts is))
+        (xa-be-leaf-iv-thr-build cfg bs (fx+ i 1) 0 acc)
         (let* ((ins (xa-air-v-inst-at is k))
-               (as (if (xa-be-leaf-iv-cmp-op-p (str (xa-air-inst-op ins))) (xa-air-inst-args ins) nil))
-               (a0 (if (and (pairp as) (pairp (cdr as))) (car as) nil)) (a1 (if a0 (nth 1 as) nil))
-               (kv (cond ((and (pairp a0) (eq (car a0) 'var) (pairp a1) (eq (car a1) 'imm-i))
-                          (cons (xa-be-leaf-iv-ckey cfg (nth 1 a0)) (nth 1 a1)))
-                         ((and (pairp a1) (eq (car a1) 'var) (pairp a0) (eq (car a0) 'imm-i))
-                          (cons (xa-be-leaf-iv-ckey cfg (nth 1 a1)) (nth 1 a0))) (t nil))) (acc1 (if (null kv) acc
-                       (let* ((ck (car kv)) (c (cdr kv)) (cur (if (has acc ck) (get acc ck) nil)))
-                         (if (and (pairp cur) (= (car cur) c)) acc (put acc ck (cons c cur)))))))
+               (op (str (xa-air-inst-op ins)))
+               (as (if (xa-be-leaf-iv-cmp-op-p op) (xa-air-inst-args ins) nil))
+               (a0 (if (and (pairp as) (pairp (cdr as))) (car as) nil))
+               (a1 (if a0 (nth 1 as) nil))
+               (acc1 (if a1
+                       (xa-be-leaf-iv-thr-add-side cfg i (xa-be-leaf-iv-thr-flip op) a1 a0
+                         (xa-be-leaf-iv-thr-add-side cfg i op a0 a1 acc))
+                       acc)))
           (xa-be-leaf-iv-thr-build cfg bs i (fx+ k 1) acc1))))))
-(def xa-be-leaf-iv-thr-pick (cs tgt up-p best)
-  (if (null cs) (if (null best) (if up-p (xa-be-leaf-iv-smax) (xa-be-leaf-iv-smin)) best) (let* ((c (car cs))
-           (nb (cond ((and up-p (>= c tgt) (or (null best) (< c best))) c)
-                     ((and (not up-p) (<= c tgt) (or (null best) (> c best))) c) (t best))))
-      (xa-be-leaf-iv-thr-pick (cdr cs) tgt up-p nb))))
 
 ;; Pure persistent RPO-ordered binary min-heap (`hp`: map `idx -> blk`, `inm`: pending map `blk -> t`, `sz`: size):
 ;; O(1) duplicate rejection + O(log K) push/pop, strictly tail-recursive.

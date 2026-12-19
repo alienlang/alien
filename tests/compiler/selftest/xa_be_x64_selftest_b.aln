@@ -1792,10 +1792,11 @@
          (st2 (xa-be-x64-lsr-sw2-find-stub (car sw-r) ".L_t2" nil))
          (sw-ok (and (null f2-bad) (not (null f2-ok))
                      (not (null st1)) (not (xa-be-x64-lsr-sw2-has-p st1 '(1 12 7)))
-                     (not (null st2)) (xa-be-x64-lsr-sw2-has-p st2 '(1 12 7)))))
-    (if (and lsr-ok sw-ok)
+                     (not (null st2)) (xa-be-x64-lsr-sw2-has-p st2 '(1 12 7))))
+         (sf-ok (xa-be-x64-sf-user-obj-selftest-p)))
+    (if (and lsr-ok sw-ok sf-ok)
       t
-      (error (cat "x64 selftest: lsr-sw2: " (str (list lsr-ok sw-ok st1 st2)))))))
+      (error (cat "x64 selftest: lsr-sw2: " (str (list lsr-ok sw-ok sf-ok st1 st2)))))))
 
 ;; True when x86-64 MIR list `ir` contains at least one instruction with opcode `want`.
 (def- xa-be-x64-st-has-op (ir (want i64)) -> bool
@@ -2093,3 +2094,108 @@
       t
       (error (cat "x64 selftest: stream fusions edge: "
                (str (list m2-ok m38-ok m135-ok m245-ok m42-ok m4-ok mxdbg-ok m15-ok fenv-nil-ok lea-ok p1-sym-ok and-ok ej-ok rk-ok)))))))
+
+;; Count occurrences of instruction opcode string `op` across all blocks of AIR function `fn`.
+(def- xa-be-x64-st-air-op-cnt (fn op)
+  (let ((bs (xa-air-fn-blocks fn)))
+    (xa-be-x64-st-air-op-blks bs 0 (xa-air-v-nblks bs) op 0)))
+
+;; Accumulate opcode `op` matches across AIR blocks `b..nb-1` of block vector `bs`.
+(def- xa-be-x64-st-air-op-blks (bs b nb op acc)
+  (if (fx>= b nb)
+    acc
+    (let ((iv (xa-air-blk-insts (xa-air-v-blk-at bs b))))
+      (xa-be-x64-st-air-op-blks bs (fx+ b 1) nb op (xa-be-x64-st-air-op-is iv 0 (xa-air-v-ninsts iv) op acc)))))
+
+;; Accumulate opcode `op` matches across instructions `i..n-1` of instruction vector `iv`.
+(def- xa-be-x64-st-air-op-is (iv i n op acc)
+  (if (fx>= i n)
+    acc
+    (let ((iop (str (xa-air-inst-op (xa-air-v-inst-at iv i)))))
+      (xa-be-x64-st-air-op-is iv (fx+ i 1) n op (if (equal iop op) (fx+ acc 1) acc)))))
+
+;; Unit regressions for Target 2 (no untag->mask->retag roundtrip on mixed tagged+sar3 uses) and
+;; Target 3 (`'user-obj`/`'user1-obj` streaming fusions, zero-addend lea-tag exclusion, and exact `.o` relocs).
+(def- xa-be-x64-sf-user-obj-selftest-p ()
+  (let* ((mix-m (xa-air-parse-str
+                  "(air-module m (func f ((r val) (n val)) -> (val) (attrs (effects read) loop-opt)
+                     (block entry ((r val) (n val))
+                       (= (rw i64) (l.val.bits r))
+                       (= (c i64) (l.and rw (i 17179869176)))
+                       (= (nw i64) (l.val.bits n))
+                       (= (lt b1) (l.lt c nw))
+                       (br lt fast slow))
+                     (block fast ()
+                       (= (fv val) (l.fix.word c) (attr tag0 t))
+                       (ret fv))
+                     (block slow ()
+                       (= (u i64) (l.sar c (i 3)))
+                       (= (u2 i64) (l.add u (i 1)))
+                       (= (s i64) (l.shl u2 (i 3)))
+                       (= (sv val) (l.fix.word s) (attr tag0 t))
+                       (ret sv))))"))
+         (mix-f0 (car (xa-air-mod-funcs (cdr mix-m))))
+         (mix-f1 (xa-air-opt-l-shl-factor-fn mix-f0))
+         (mix-ok (and (fx= (xa-be-x64-st-air-op-cnt mix-f1 "l.sar") 1)
+                      (fx= (xa-be-x64-st-air-op-cnt mix-f1 "l.shl") 1)))
+         (all-m (xa-air-parse-str
+                  "(air-module m (func f ((r val)) -> (i64) (attrs (effects read) loop-opt)
+                     (block entry ((r val))
+                       (= (rw i64) (l.val.bits r))
+                       (= (c i64) (l.and rw (i 17179869176)))
+                       (= (u i64) (l.sar c (i 3)))
+                       (= (w i64) (l.shl u (i 1)))
+                       (ret w))))"))
+         (all-f0 (car (xa-air-mod-funcs (cdr all-m))))
+         (all-cmask (xa-air-opt-sf-has-cand-p (xa-air-fn-blocks all-f0) 0 (vec-len (xa-air-fn-blocks all-f0)) 0))
+         (all-f1 (xa-air-opt-dce-fn (xa-air-opt-l-shl-factor-fn all-f0)))
+         (all-s (xa-air-print-mod (list 'air-mod "m" nil (list all-f1) nil)))
+         (all-ok (and (fx= all-cmask 3)
+                      (not (eq all-f1 all-f0))
+                      (fx= (xa-be-x64-st-air-op-cnt all-f1 "l.shl") 1)
+                      (fx= (xa-be-x64-st-air-op-cnt all-f1 "l.sar") 1)
+                      (fx>= (string-find all-s "(i 2147483647)" 0) 0)
+                      (fx< (string-find all-s "17179869176" 0) 0)))
+         (lea-ok (and (xa-stream-user-mode-p 'user-obj)
+                      (xa-stream-user-mode-p 'user1-obj)
+                      (not (xa-stream-lea-tag-p 'user-obj "xfn_t" '(15 0 "xstr_0") '((11 0 2) (21))))
+                      (not (xa-stream-lea-tag-p 'user1-obj "xfn_t" '(15 0 "xstr_0") '((11 0 2) (21))))
+                      (xa-stream-lea-tag-p 'user "xfn_t" '(15 0 "xstr_0") '((11 0 2) (21)))))
+         (u-ir '((51) (0 "xfn_u") (70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err")
+                 (18 5) (1 5 4) (31 0 7) (15 1 "xstr_0") (9 "ext_fn") (1 4 5) (19 5) (21)))
+         (u-res (xa-obj-x64-stream-user-irs (list u-ir) (list 'user1-obj) 0 nil nil))
+         (ncode '((0 "rt_sb_stack_err") (21)))
+         (ndata '((0 "xstr_0") (48 "hi") (49 1)))
+         (bnd (xa-obj-x64-emit-bundle-with-streams ncode ndata 0 (list "xfn_u") (list "ext_fn")
+                (list (cons 'lib-p t) (cons 'lib-pfx ""))
+                (nth 0 u-res) 15 (nth 1 u-res) (nth 2 u-res) 0 nil nil))
+         (trels (xa-obj-b-trelocs bnd))
+         (has-pc32 (and (pairp trels)
+                        (not (null (xa-be-x64-st-find-trel trels 'x64-pc32 "xstr_0")))))
+         (has-plt32 (and (pairp trels)
+                         (not (null (xa-be-x64-st-find-trel trels 'x64-plt32 "ext_fn")))))
+         ;; 9B stk-guard + 6B jbe + 1B push rbp + 3B mov rbp,rsp + 3B and32 + 7B lea + 5B call + 1B leave + 1B ret = 36 B.
+         (sz-ok (fx= (nth 0 u-res) 36)))
+    (and mix-ok all-ok lea-ok has-pc32 has-plt32 sz-ok)))
+
+;; Negative unit regressions verifying streamed `.o` emitter rejects call/jmp to `.data` labels and op 47 in `.text`.
+(def xa-be-x64-stream-obj-neg-selftest () (!try)
+  (let* ((ncode '((0 "rt_sb_stack_err") (21)))
+         (ndata '((0 "xstr_0") (48 "hi") (49 1)))
+         (bad-dc-res (xa-obj-x64-stream-user-irs (list '((0 "xfn_bad") (9 "xstr_0") (21))) (list 'user1-obj) 0 nil nil))
+         (bad-dc (xa-try (lambda ()
+                   (xa-obj-x64-emit-bundle-with-streams ncode ndata 0 (list "xfn_bad") nil
+                     (list (cons 'lib-p t) (cons 'lib-pfx ""))
+                     (nth 0 bad-dc-res) 15 (nth 1 bad-dc-res) (nth 2 bad-dc-res) 0 nil nil))))
+         (bad-ql (xa-try (lambda ()
+                   (xa-obj-x64-stream-user-irs (list '((0 "xfn_ql") (47 "xfn_ql") (21))) (list 'user1-obj) 0 nil nil)))))
+    (if (and (not (eq (at bad-dc 0) 'ok)) (not (eq (at bad-ql 0) 'ok)))
+      t
+      (error (cat "x64 selftest: stream-obj-neg: " (str (list bad-dc bad-ql)))))))
+
+;; Find relocation record matching `(kind, sym-name)` in `trels`.
+(def- xa-be-x64-st-find-trel (trels kind nm)
+  (cond
+    ((null trels) nil)
+    ((and (eq (xa-obj-tr-kind (car trels)) kind) (equal (xa-obj-tr-sname (car trels)) nm)) (car trels))
+    (t (xa-be-x64-st-find-trel (cdr trels) kind nm))))

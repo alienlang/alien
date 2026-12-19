@@ -2428,7 +2428,7 @@
 ;; True when `(15 r lbl)` followed by `(11 r tag)` in a `'user`-mode ELF stream (never runtime templates or `.o`
 ;; bundles, whose reloc consumers require zero addend) fuses safely into `lea r, [rip + lbl + tag]`.
 (def xa-stream-lea-tag-p (mode rk ins rest)
-  (if (not (xa-stream-user-mode-p mode))
+  (if (not (or (eq mode 'user) (eq mode 'user1)))
     nil
     (let ((r1 (xa-stream-skip-xdbg rest)))
       (and (pairp r1)
@@ -2884,7 +2884,7 @@
                (cmpmi-env
                  (if (not cmp-c)
                    nil
-                   (let* ((ret-rd (cond ((null rk) 65535) ((eq mode 'user1) 61497) (t 61759)))
+                   (let* ((ret-rd (cond ((null rk) 65535) ((or (eq mode 'user1) (eq mode 'user1-obj)) 61497) (t 61759)))
                           (scan-xs (if (and (not (null elbl)) (not (at pre 3))) (cdr insts) insts))
                           (sc (xa-stream-cmpmi-scan scan-xs lbl-m rk ret-rd 0 65535 nil 0 0 (map) t t))
                           (km (xa-stream-cfg-dead-map scan-xs lbl-m rk ret-rd (at sc 1))))
@@ -7959,8 +7959,9 @@
 ;;; Extended x86-64 User-Mode Streaming Fusions (SIB/s32/test cmp-mi, movl-mi, orl-rm)
 ;;; ============================================================================
 
-;; True when streaming fusion mode `mode` denotes user ELF code (`'user` or single-value `'user1`).
-(def xa-stream-user-mode-p (mode) (or (eq mode 'user) (eq mode 'user1)))
+;; True when streaming fusion mode `mode` denotes user code (`'user`, `'user1`, `'user-obj`, or `'user1-obj`).
+(def xa-stream-user-mode-p (mode)
+  (or (eq mode 'user) (eq mode 'user1) (eq mode 'user-obj) (eq mode 'user1-obj)))
 
 ;; True when branch condition `cc` is valid for flag-narrowing class `kind` (`1`=u/eq, `2`=s/eq, `3`=eq-only).
 (def- xa-stream-cc-k-p (cc kind)
@@ -122660,7 +122661,8 @@ KJ U2 ^ !KJ0 xA8w
                 (ss
                   (cond
                     ((not (null ss0)) ss0)
-                    ((and (pairp sc) (fx> (car sc) 0) (>= (xa-air-v-op-arg1 (nth 1 args)) 65536))
+                    ((and (pairp sc) (fx> (car sc) 0) (fx= (cdr sc) (xa-air-opt-sf-uses uses-m d0))
+                          (>= (xa-air-v-op-arg1 (nth 1 args)) 65536))
                      (cons (nth 0 args) 3))
                     (t nil))))
            (if (null ss)
@@ -225709,6 +225711,25 @@ KJ U2 ^ !KJ0 xA8w
       (xa-be-leaf-iv-ubit m (/ u1 2) (/ u2 2) (* bit 2)
         (if (cond ((fx= m 0) (and b1 b2)) ((fx= m 1) (or b1 b2)) (t (not (eq b1 b2)))) (+ acc bit) acc)))))
 
+;; Return positive power of 2 `p = -ms >= 8` when signed mask `ms` is `-2^k` (`3 <= k <= 62`), else nil.
+(def- xa-be-leaf-iv-negp2 (ms)
+  (if (and (< ms 0) (> ms (xa-be-leaf-iv-smin)))
+    (let ((p (- 0 ms)))
+      (if (and (>= p 8) (= (xa-be-leaf-iv-bcm (- p 1) 0) (- p 1))) p nil))
+    nil))
+;; Exact Euclidean floor to a multiple of `p = 2^k` (`p >= 8`).
+(def- xa-be-leaf-iv-floorp (x p)
+  (if (and (xa-be-leaf-iv-fx-p x) (xa-be-leaf-iv-fx-p p)) (fxand x (fx- 0 p)) (- x (mod x p))))
+;; Exact 64-bit `x & (-p)` transfer for power-of-2 `p = 2^k >= 8` (sets `Z = t`).
+(def- xa-be-leaf-iv-maskp (a p)
+  (xa-be-leaf-iv-norm
+    (xa-be-leaf-iv-floorp (xa-be-leaf-iv-lo a) p) (xa-be-leaf-iv-floorp (xa-be-leaf-iv-hi a) p)
+    (xa-be-leaf-iv-floorp (xa-be-leaf-iv-ulo a) p) (xa-be-leaf-iv-floorp (xa-be-leaf-iv-uhi a) p) t))
+;; Return positive power of 2 `p >= 8` when operand `o` is `(imm-i -p)`, else nil.
+(def- xa-be-leaf-iv-negp2-op (o)
+  (let ((w (xa-be-leaf-iv-immw o)))
+    (if w (xa-be-leaf-iv-negp2 (car w)) nil)))
+
 ;; `l.and` with a constant/singleton mask (either order) or general intervals; Z(x) with mask in [0, 7] is 0.
 (def- xa-be-leaf-iv-and (a b oa ob)
   (let* ((wb (let ((iw (xa-be-leaf-iv-immw ob))) (if iw iw (xa-be-leaf-iv-singw b))))
@@ -225719,10 +225740,15 @@ KJ U2 ^ !KJ0 xA8w
               (nn (and (>= (xa-be-leaf-iv-lo a) 0) (>= (xa-be-leaf-iv-lo b) 0))))
          (xa-be-leaf-iv-svu nn 0 (xa-be-leaf-iv-min (xa-be-leaf-iv-hi a) (xa-be-leaf-iv-hi b))
            t 0 (xa-be-leaf-iv-min (xa-be-leaf-iv-uhi a) (xa-be-leaf-iv-uhi b)) z))) (t
-       (let* ((ms (car w)) (mu (cdr w)) (z (or (xa-be-leaf-iv-z x) (= (mod mu 8) 0))))
-         (if (and (xa-be-leaf-iv-z x) (>= ms 0) (<= ms 7)) (xa-be-leaf-iv-const 0)
-           (xa-be-leaf-iv-svu (>= ms 0) 0 (if (>= (xa-be-leaf-iv-lo x) 0) (xa-be-leaf-iv-min (xa-be-leaf-iv-hi x) ms) ms)
-             t 0 (xa-be-leaf-iv-min (xa-be-leaf-iv-uhi x) mu) z)))))))
+       (let* ((ms (car w)) (mu (cdr w)) (z (or (xa-be-leaf-iv-z x) (= (mod mu 8) 0)))
+              (np (xa-be-leaf-iv-negp2 ms)))
+         (cond
+           ((and (xa-be-leaf-iv-z x) (>= ms 0) (<= ms 7)) (xa-be-leaf-iv-const 0))
+           ((not (null np)) (xa-be-leaf-iv-maskp x np))
+           (t
+            (xa-be-leaf-iv-svu (>= ms 0) 0
+              (if (>= (xa-be-leaf-iv-lo x) 0) (xa-be-leaf-iv-min (xa-be-leaf-iv-hi x) ms) ms)
+              t 0 (xa-be-leaf-iv-min (xa-be-leaf-iv-uhi x) mu) z))))))))
 
 ;; `l.or` / `l.xor` of non-negative signed intervals (exact on singletons); `l.or` also has an unsigned rule. Z when both.
 (def- xa-be-leaf-iv-orxor (xor-p a b)
@@ -225743,6 +225769,13 @@ KJ U2 ^ !KJ0 xA8w
          (var-ok (and (not imm-p) (pairp ob) (eq (car ob) 'var) (not (null b)) (<= (xa-be-leaf-iv-uhi b) 63)))) (cond
       ((not (null k)) (xa-be-leaf-iv-shift-rng op a k k))
       (var-ok (xa-be-leaf-iv-shift-rng op a (xa-be-leaf-iv-ulo b) (xa-be-leaf-iv-uhi b)))
+      ((and (not imm-p) (pairp ob) (eq (car ob) 'var) (equal op "l.shr"))
+       (xa-be-leaf-iv-svu (>= (xa-be-leaf-iv-lo a) 0) 0 (xa-be-leaf-iv-hi a)
+         t (if (>= (xa-be-leaf-iv-ulo a) (xa-be-leaf-iv-p63)) 1 0) (xa-be-leaf-iv-uhi a) nil))
+      ((and (not imm-p) (pairp ob) (eq (car ob) 'var) (equal op "l.sar"))
+       (let ((alo (xa-be-leaf-iv-lo a))
+             (ahi (xa-be-leaf-iv-hi a)))
+         (xa-be-leaf-iv-sv t (if (>= alo 0) 0 alo) (if (>= ahi 0) ahi -1) nil)))
       ((and (equal op "l.shl") (pairp ob) (eq (car ob) 'var) (xa-be-leaf-iv-z a))
        (xa-be-leaf-iv-norm (xa-be-leaf-iv-smin) (xa-be-leaf-iv-smax) 0 (xa-be-leaf-iv-umax) t))
       (t (xa-be-leaf-iv-top)))))
@@ -226062,7 +226095,15 @@ KJ U2 ^ !KJ0 xA8w
                (um1 (xa-be-leaf-iv-uses-ops as b um))
                (a2 (and (pairp as) (pairp (cdr as))))
                (als1 (if (and d0 (or (equal op "l.val.bits") (equal op "h.refine"))) (cons d0 als) als))
-               (s3s1 (if (and d0 a2 (or (equal op "l.shl") (equal op "l.sar") (equal op "l.shr")) (equal (nth 1 as) '(imm-i 3)))
+               (s3s1 (if (and d0 a2
+                              (or (and (or (equal op "l.shl") (equal op "l.sar") (equal op "l.shr"))
+                                       (pairp (car as)) (eq (car (car as)) 'var)
+                                       (not (null (xa-be-leaf-iv-shcnt (nth 1 as)))))
+                                  (and (equal op "l.and")
+                                       (or (and (pairp (car as)) (eq (car (car as)) 'var)
+                                                (not (null (xa-be-leaf-iv-negp2-op (nth 1 as)))))
+                                           (and (pairp (nth 1 as)) (eq (car (nth 1 as)) 'var)
+                                                (not (null (xa-be-leaf-iv-negp2-op (car as)))))))))
                        (cons d0 s3s) s3s))
                (aks1 (if (and d0 a2 (or (equal op "l.add") (equal op "l.sub") (equal op "l.add.ovf") (equal op "l.sub.ovf"))
                               (or (and (pairp (car as)) (eq (car (car as)) 'imm-i))
@@ -226082,7 +226123,7 @@ KJ U2 ^ !KJ0 xA8w
       (if (has seen b) (xa-be-leaf-iv-uses-add-uniq (cdr bs) seen cur)
         (xa-be-leaf-iv-uses-add-uniq (cdr bs) (put seen b t) (cons b cur))))))
 
-;; Propagate direct block readers of each hoisted shift-by-3 dst in `sh3` to its base variable (deduplicated 1-hop parity).
+;; Propagate direct block readers of each hoisted shift or `-2^k` mask dst in `sh3` to its base variable (deduplicated 1-hop parity).
 (def- xa-be-leaf-iv-sh3-uses (s3s sh3 um0 um sm)
   (if (null s3s) (cons um sm)
     (let ((snm (car s3s)))
@@ -226092,14 +226133,38 @@ KJ U2 ^ !KJ0 xA8w
                (s0 (if (has sm v) (get sm v) (xa-be-leaf-iv-bset cur (map))))
                (r (xa-be-leaf-iv-uses-add-uniq (get um0 snm) s0 cur)))
           (xa-be-leaf-iv-sh3-uses (cdr s3s) sh3 um0 (put um v (cdr r)) (put sm v (car r))))))))
-;; Build sparse `sh3` map (`dst -> (var x)`) for `i64` `(l.shl|l.sar|l.shr (var x) (i 3))` instructions once per CFG.
-(def- xa-be-leaf-iv-build-sh3 (cfg s3s m)
-  (if (null s3s) m
-    (let* ((nm (car s3s)) (ins (if (equal (xa-be-leaf-iv-ty cfg nm) "i64") (xa-be-leaf-iv-def cfg nm) nil))
+;; Build sparse `sh3` map (`dst -> (var x)`) for `i64` constant shifts (`0 <= k <= 63`).
+(def- xa-be-leaf-iv-build-sh3-sh (cfg s3s m)
+  (if (null s3s)
+    m
+    (let* ((nm (car s3s))
+           (ins (if (equal (xa-be-leaf-iv-ty cfg nm) "i64") (xa-be-leaf-iv-def cfg nm) nil))
+           (op (if ins (str (xa-air-inst-op ins)) ""))
            (as (if ins (xa-air-inst-args ins) nil))
-           (ok (and (pairp as) (pairp (cdr as)) (pairp (car as)) (eq (car (car as)) 'var)
-                    (equal (nth 1 as) '(imm-i 3)) (equal (xa-be-leaf-iv-oty cfg (car as)) "i64"))))
-      (xa-be-leaf-iv-build-sh3 cfg (cdr s3s) (if ok (put m nm (car as)) m)))))
+           (ok (and (or (equal op "l.shl") (equal op "l.sar") (equal op "l.shr"))
+                    (pairp as) (pairp (cdr as))
+                    (pairp (car as)) (eq (car (car as)) 'var)
+                    (not (null (xa-be-leaf-iv-shcnt (nth 1 as))))
+                    (equal (xa-be-leaf-iv-oty cfg (car as)) "i64"))))
+      (xa-be-leaf-iv-build-sh3-sh cfg (cdr s3s) (if ok (put m nm (car as)) m)))))
+;; Extend sparse `sh3` map with `i64` negative power-of-2 alignment masks (`l.and x (-2^k)`) rooted at `x` (or its `sh3` base).
+(def- xa-be-leaf-iv-build-sh3-m8 (cfg s3s m)
+  (if (null s3s)
+    m
+    (let* ((nm (car s3s))
+           (ins (if (and (not (has m nm)) (equal (xa-be-leaf-iv-ty cfg nm) "i64")) (xa-be-leaf-iv-def cfg nm) nil))
+           (as (if (and ins (equal (str (xa-air-inst-op ins)) "l.and")) (xa-air-inst-args ins) nil))
+           (vop (cond
+                  ((not (and (pairp as) (pairp (cdr as)))) nil)
+                  ((and (pairp (car as)) (eq (car (car as)) 'var) (not (null (xa-be-leaf-iv-negp2-op (nth 1 as))))) (car as))
+                  ((and (pairp (nth 1 as)) (eq (car (nth 1 as)) 'var) (not (null (xa-be-leaf-iv-negp2-op (car as))))) (nth 1 as))
+                  (t nil)))
+           (ok (and vop (equal (xa-be-leaf-iv-oty cfg vop) "i64")))
+           (root (if ok (let ((vn (nth 1 vop))) (if (has m vn) (get m vn) vop)) nil)))
+      (xa-be-leaf-iv-build-sh3-m8 cfg (cdr s3s) (if root (put m nm root) m)))))
+;; Build sparse `sh3` map covering both `i64` constant shifts (`0 <= k <= 63`) and `-2^k` alignment masks.
+(def- xa-be-leaf-iv-build-sh3 (cfg s3s m)
+  (xa-be-leaf-iv-build-sh3-m8 cfg s3s (xa-be-leaf-iv-build-sh3-sh cfg s3s m)))
 ;; Build sparse `addk` map (`dst -> (base-var . offset)`) for `i64` `l.add|l.sub|l.add.ovf|l.sub.ovf (var, imm)` once per CFG.
 (def- xa-be-leaf-iv-build-addk (cfg aks m)
   (if (null aks) m
@@ -226182,7 +226247,7 @@ KJ U2 ^ !KJ0 xA8w
 (def xa-be-leaf-iv-xuses-op (o b um)
   (if (and (pairp o) (eq (car o) 'var) (stringp (nth 1 o))) (xa-be-leaf-iv-uses-add-u um (nth 1 o) b) um))
 
-;; Base `(var x)` of an `i64` `(l.shl|l.sar|l.shr (var x) (i 3))` operand `o` via O(1) sparse `cfg["sh3"]`, or nil.
+;; Base `(var x)` of an `i64` constant shift or `-2^k` alignment-mask operand `o` via O(1) sparse `cfg["sh3"]`, or nil.
 (def- xa-be-leaf-iv-sh3-base (cfg o)
   (let ((sh3 (get cfg "sh3")))
     (if (and sh3 (fx> (map-len sh3) 0) (pairp o) (eq (car o) 'var) (has sh3 (nth 1 o))) (get sh3 (nth 1 o)) nil)))
@@ -226243,7 +226308,8 @@ KJ U2 ^ !KJ0 xA8w
                (f1 (fx- fuel 1))) (cond
             ((and (or (equal op "l.fix.word") (equal op "l.sar") (equal op "l.shr") (equal op "l.shl")) (pairp as))
              (xa-be-leaf-iv-xuses-sel cfg (cons (cons (car as) f1) rest) b (xa-be-leaf-iv-xuses-op (car as) b um)))
-            ((and (or (equal op "l.add") (equal op "l.sub")) (pairp as) (pairp (cdr as)))
+            ((and (or (equal op "l.add") (equal op "l.sub") (equal op "l.and") (equal op "l.or") (equal op "l.xor"))
+                  (pairp as) (pairp (cdr as)))
              (xa-be-leaf-iv-xuses-sel cfg (cons (cons (car as) f1) (cons (cons (nth 1 as) f1) rest)) b
                (xa-be-leaf-iv-xuses-op (nth 1 as) b (xa-be-leaf-iv-xuses-op (car as) b um))))
             (t (xa-be-leaf-iv-xuses-sel cfg rest b um))))))))
@@ -226384,6 +226450,24 @@ KJ U2 ^ !KJ0 xA8w
 ;; Stored base AV of key k (top when not yet computed).
 (def xa-be-leaf-iv-base (st k) (let ((vals (get st "vals"))) (if (has vals k) (get vals k) (xa-be-leaf-iv-top))))
 
+;; Re-evaluate a hoisted constant shift or `-2^k` alignment mask (over a constant shift) `nm` given refined root AV `xv`.
+(def- xa-be-leaf-iv-sh3-reeval (cfg nm xv)
+  (let* ((ins (xa-be-leaf-iv-def cfg nm))
+         (op (str (xa-air-inst-op ins)))
+         (as (xa-air-inst-args ins)))
+    (if (equal op "l.and")
+      (let* ((v0 (and (pairp (car as)) (eq (car (car as)) 'var)))
+             (vop (if v0 (car as) (nth 1 as)))
+             (mop (if v0 (nth 1 as) (car as)))
+             (vn (nth 1 vop))
+             (root (get (get cfg "sh3") nm))
+             (yv (if (equal vn (nth 1 root))
+                   xv
+                   (let ((sins (xa-be-leaf-iv-def cfg vn)))
+                     (xa-be-leaf-iv-shift (str (xa-air-inst-op sins)) xv (nth 1 (xa-air-inst-args sins)))))))
+        (xa-be-leaf-iv-maskp yv (xa-be-leaf-iv-negp2-op mop)))
+      (xa-be-leaf-iv-shift op xv (nth 1 as)))))
+
 ;; AV of SSA variable name nm under refinement map env (zero-alloc fast path avoiding `(list 'var nm)`).
 (def- xa-be-leaf-iv-var-av-env (st env nm)
   (let* ((cfg (get st "cfg")) (k (xa-be-leaf-iv-ckey cfg nm)) (b (xa-be-leaf-iv-base st k))
@@ -226394,7 +226478,7 @@ KJ U2 ^ !KJ0 xA8w
         (if (has env xk)
           (let ((xv (xa-be-leaf-iv-meet (xa-be-leaf-iv-base st xk) (get env xk))))
             (if (eq xv 'bot) 'bot
-              (xa-be-leaf-iv-meet r0 (xa-be-leaf-iv-shift2 (str (xa-air-inst-op (xa-be-leaf-iv-def cfg nm))) xv (xa-be-leaf-iv-const 3) '(imm-i 3)))))
+              (xa-be-leaf-iv-meet r0 (xa-be-leaf-iv-sh3-reeval cfg nm xv))))
           r0))
       r0)))
 
@@ -226622,23 +226706,42 @@ KJ U2 ^ !KJ0 xA8w
              (vy (if (eq ef 'bot) 'bot (xa-be-leaf-iv-sel-op st ef cfg oy 3))))
         (cond ((eq vx 'bot) (if (eq vy 'bot) (xa-be-leaf-iv-top) vy)) ((eq vy 'bot) vx)
               (t (xa-be-leaf-iv-join vx vy)))))))
+;; Re-evaluate operand `o` under refined select-arm environment `env`, bounded by recursion `fuel`.
 (def- xa-be-leaf-iv-sel-op (st env cfg o fuel)
   (let ((base (xa-be-leaf-iv-opv-env st env o)))
-    (if (or (eq base 'bot) (fx<= fuel 0) (not (and (pairp o) (eq (car o) 'var)))) base
+    (if (or (eq base 'bot) (fx<= fuel 0) (not (and (pairp o) (eq (car o) 'var))))
+      base
       (let ((r (xa-be-leaf-iv-sel-op-step st env cfg (xa-be-leaf-iv-ckey cfg (nth 1 o)) (fx- fuel 1))))
         (if r (xa-be-leaf-iv-meet base r) base)))))
+;; Single step of path-sensitive select-arm re-evaluation for defining SSA key `k`.
 (def- xa-be-leaf-iv-sel-op-step (st env cfg k fuel)
-  (let* ((ins (xa-be-leaf-iv-def cfg k)) (op (if ins (str (xa-air-inst-op ins)) ""))
-         (as (if ins (xa-be-leaf-iv-vargs ins) nil))) (cond ((and (equal op "l.fix.word") (pairp as))
-       (let ((a (xa-be-leaf-iv-sel-op st env cfg (car as) fuel))) (if (eq a 'bot) 'bot (let ((m (xa-be-leaf-iv-mask8 a))
+  (let* ((ins (xa-be-leaf-iv-def cfg k))
+         (op (if ins (str (xa-air-inst-op ins)) ""))
+         (as (if ins (xa-be-leaf-iv-vargs ins) nil)))
+    (cond
+      ((and (equal op "l.fix.word") (pairp as))
+       (let ((a (xa-be-leaf-iv-sel-op st env cfg (car as) fuel)))
+         (if (eq a 'bot)
+           'bot
+           (let ((m (xa-be-leaf-iv-mask8 a))
                  (t0 (xa-be-x64-attr-flag-p (xa-air-inst-attrs ins) "tag0")))
              (if (and t0 (not (xa-be-leaf-iv-z a))) (xa-be-leaf-iv-join a m) m)))))
       ((and (or (equal op "l.sar") (equal op "l.shr") (equal op "l.shl")) (pairp as) (pairp (cdr as)))
        (let ((a (xa-be-leaf-iv-sel-op st env cfg (car as) fuel)))
          (if (eq a 'bot) 'bot (xa-be-leaf-iv-shift op a (nth 1 as)))))
       ((and (or (equal op "l.add") (equal op "l.sub")) (pairp as) (pairp (cdr as)))
-       (let ((a (xa-be-leaf-iv-sel-op st env cfg (car as) fuel)) (b (xa-be-leaf-iv-sel-op st env cfg (nth 1 as) fuel)))
-         (if (or (eq a 'bot) (eq b 'bot)) 'bot (xa-be-leaf-iv-addsub (equal op "l.sub") a b)))) (t nil))))
+       (let ((a (xa-be-leaf-iv-sel-op st env cfg (car as) fuel))
+             (b (xa-be-leaf-iv-sel-op st env cfg (nth 1 as) fuel)))
+         (if (or (eq a 'bot) (eq b 'bot)) 'bot (xa-be-leaf-iv-addsub (equal op "l.sub") a b))))
+      ((and (equal op "l.and") (pairp as) (pairp (cdr as)))
+       (let ((a (xa-be-leaf-iv-sel-op st env cfg (car as) fuel))
+             (b (xa-be-leaf-iv-sel-op st env cfg (nth 1 as) fuel)))
+         (if (or (eq a 'bot) (eq b 'bot)) 'bot (xa-be-leaf-iv-and a b (car as) (nth 1 as)))))
+      ((and (or (equal op "l.or") (equal op "l.xor")) (pairp as) (pairp (cdr as)))
+       (let ((a (xa-be-leaf-iv-sel-op st env cfg (car as) fuel))
+             (b (xa-be-leaf-iv-sel-op st env cfg (nth 1 as) fuel)))
+         (if (or (eq a 'bot) (eq b 'bot)) 'bot (xa-be-leaf-iv-orxor (equal op "l.xor") a b))))
+      (t nil))))
 
 ;; Verify exact Granlund-Montgomery constant-divisor unsigned remainder `x - q * d` (from `-O2` strength reduction of
 ;; `l.urem` by constant d >= 2): checks exact arbitrary-precision bounds proving `q == floor(x / d)` for every unsigned
@@ -227544,43 +227647,115 @@ KJ U2 ^ !KJ0 xA8w
                 (t (list 'join (xa-be-leaf-iv-hull (xa-be-leaf-iv-pcontribs-p st b frs j p) 'bot))))))
       (xa-be-leaf-iv-plist st b frs ents aps (cdr ps) (fx+ j 1) lp fr gm (cons (list pn pty (nth 0 r) (nth 1 r)) acc)))))
 
-;; Store one block parameter result under the per-SSA widening budget (Neon R4-3): at most 4 `(S, U)` growths per
+;; Update best threshold candidate `best` against integer `c` for direction `up-p` and target `tgt`.
+(def- xa-be-leaf-iv-thr-upd (c tgt up-p best)
+  (cond
+    ((and up-p (>= c tgt) (or (null best) (< c best))) c)
+    ((and (not up-p) (<= c tgt) (or (null best) (> c best))) c)
+    (t best)))
+
+;; Pick the tightest static or dynamic variable-compare threshold from `cs` at widening time (`st` provides live peer AVs).
+(def- xa-be-leaf-iv-thr-pick-st (st z-p cs tgt up-p best)
+  (if (null cs)
+    (if (null best) (if up-p (xa-be-leaf-iv-smax) (xa-be-leaf-iv-smin)) best)
+    (let ((e (car cs)))
+      (if (numberp e)
+        (xa-be-leaf-iv-thr-pick-st st z-p (cdr cs) tgt up-p (xa-be-leaf-iv-thr-upd e tgt up-p best))
+        (let* ((bi (nth 0 e))
+               (op (nth 1 e))
+               (yn (nth 2 e))
+               (rv (if (has (get st "reach") bi)
+                     (xa-be-leaf-iv-var-av-env st (xa-be-leaf-iv-env st bi) yn)
+                     'bot))
+               (step (if z-p 8 1))
+               (b1 (cond
+                     ((eq rv 'bot) best)
+                     (up-p
+                      (let ((rhi (xa-be-leaf-iv-hi rv)))
+                        (if (>= rhi (xa-be-leaf-iv-smax))
+                          best
+                          (let ((b0 (xa-be-leaf-iv-thr-upd rhi tgt t best)))
+                            (if (or (equal op "l.lt") (equal op "l.ge")
+                                    (equal op "l.ult") (equal op "l.uge") (equal op "l.ne"))
+                              (xa-be-leaf-iv-thr-upd (- rhi step) tgt t b0)
+                              b0)))))
+                     (t
+                      (let ((rlo (xa-be-leaf-iv-lo rv)))
+                        (if (<= rlo (xa-be-leaf-iv-smin))
+                          best
+                          (let ((b0 (xa-be-leaf-iv-thr-upd rlo tgt nil best)))
+                            (if (or (equal op "l.gt") (equal op "l.le")
+                                    (equal op "l.ugt") (equal op "l.ule") (equal op "l.ne"))
+                              (xa-be-leaf-iv-thr-upd (+ rlo step) tgt nil b0)
+                              b0))))))))
+          (xa-be-leaf-iv-thr-pick-st st z-p (cdr cs) tgt up-p b1))))))
+
+;; Compute widened AV and optional newly-built threshold map for growing parameter `pn` at growth `gn >= 2`.
+(def- xa-be-leaf-iv-widen-param (st cfg frsv j pn pty old v0 gn)
+  (let ((z-p (xa-be-leaf-iv-z v0)))
+    (if (and (equal pty "val") (not z-p))
+      (cons (xa-be-leaf-iv-norm (xa-be-leaf-iv-smin) (xa-be-leaf-iv-smax) 0 (xa-be-leaf-iv-umax) nil) nil)
+      (let* ((lo-dec (< (xa-be-leaf-iv-lo v0) (xa-be-leaf-iv-lo old)))
+             (hi-inc (> (xa-be-leaf-iv-hi v0) (xa-be-leaf-iv-hi old)))
+             (try-thr (and (or (fx= gn 2) (fx= gn 3)) (or lo-dec hi-inc)))
+             (tm0 (get st "thr"))
+             (thrm (if (and try-thr (not (mapp tm0)))
+                     (xa-be-leaf-iv-thr-build cfg (get cfg "blks") 0 0 (map))
+                     tm0))
+             (ck (if try-thr (xa-be-leaf-iv-ckey cfg pn) nil))
+             (cs (if (and try-thr (mapp thrm) (has thrm ck)) (get thrm ck) nil))
+             (wlo (cond
+                    ((not lo-dec) (xa-be-leaf-iv-lo old))
+                    (try-thr (xa-be-leaf-iv-thr-pick-st st z-p cs (xa-be-leaf-iv-lo v0) nil nil))
+                    (t (xa-be-leaf-iv-smin))))
+             (whi (cond
+                    ((not hi-inc) (xa-be-leaf-iv-hi old))
+                    (try-thr
+                     (let* ((th (xa-be-leaf-iv-thr-pick-st st z-p cs (xa-be-leaf-iv-hi v0) t nil))
+                            (mh (if (and (fx= gn 2) (not lo-dec))
+                                  (xa-be-leaf-iv-mask-hi st cfg frsv j nil)
+                                  nil)))
+                       (if (and mh (>= mh (xa-be-leaf-iv-hi v0)) (< mh th)) mh th)))
+                    (t (xa-be-leaf-iv-smax)))))
+        (cons (xa-be-leaf-iv-sv t wlo whi z-p)
+              (if (and try-thr (not (mapp tm0))) thrm nil))))))
+
+;; Store one block parameter result under the per-SSA widening budget: at most 4 `(S, U)` growths per
 ;; round (a 5th is absorbing top), unmatched loop-header parameters widen still-growing bounds after 2 visits.
 ;; Returns `(st . changed-p)`.
 (def- xa-be-leaf-iv-put-param (st frsv j pe)
-  (let* ((pn (nth 0 pe)) (pty (nth 1 pe)) (kind (nth 2 pe)) (val (nth 3 pe))) (if (equal pty "b1")
-      (let* ((bc (get st "bc")) (old (if (has bc pn) (get bc pn) 'none))
+  (let* ((pn (nth 0 pe))
+         (pty (nth 1 pe))
+         (kind (nth 2 pe))
+         (val (nth 3 pe)))
+    (if (equal pty "b1")
+      (let* ((bc (get st "bc"))
+             (old (if (has bc pn) (get bc pn) 'none))
              (v (cond ((eq old 'none) val) ((eq old val) val) (t nil))))
-        (cons (put st "bc" (put bc pn v)) (not (eq old v)))) (let* ((vals (get st "vals"))
-             (old (if (has vals pn) (get vals pn) 'bot)) (nv (if (eq val 'bot) (xa-be-leaf-iv-top) val))
-             (v0 (if (eq kind 'cf) nv (xa-be-leaf-iv-join old nv))) (sug (and (not (eq old 'bot))
+        (cons (put st "bc" (put bc pn v)) (not (eq old v))))
+      (let* ((vals (get st "vals"))
+             (old (if (has vals pn) (get vals pn) 'bot))
+             (nv (if (eq val 'bot) (xa-be-leaf-iv-top) val))
+             (v0 (if (eq kind 'cf) nv (xa-be-leaf-iv-join old nv)))
+             (sug (and (not (eq old 'bot))
                        (or (< (xa-be-leaf-iv-lo v0) (xa-be-leaf-iv-lo old))
                            (> (xa-be-leaf-iv-hi v0) (xa-be-leaf-iv-hi old))
                            (< (xa-be-leaf-iv-ulo v0) (xa-be-leaf-iv-ulo old))
-                           (> (xa-be-leaf-iv-uhi v0) (xa-be-leaf-iv-uhi old))))) (gm (get st "grow")) (gn (cond
-                 (sug (fx+ (if (has gm pn) (get gm pn) 0) 1)) ((has gm pn) (get gm pn)) (t 0))) (vm (get st "vis"))
-             (vn (fx+ (if (has vm pn) (get vm pn) 0) 1)) (vt (cond ((fx> gn 4) (cons (xa-be-leaf-iv-top) nil))
-                       ((and (eq kind 'widen) sug (fx> gn 1)) (if (xa-be-leaf-iv-z v0) (let* ((cfg (get st "cfg"))
-                                 (lo-dec (< (xa-be-leaf-iv-lo v0) (xa-be-leaf-iv-lo old)))
-                                 (hi-inc (> (xa-be-leaf-iv-hi v0) (xa-be-leaf-iv-hi old)))
-                                 (need-thr (and (fx= gn 2) (or lo-dec hi-inc))) (tm0 (get st "thr"))
-                                 (thrm (if (and need-thr (not (mapp tm0)))
-                                         (xa-be-leaf-iv-thr-build cfg (get cfg "blks") 0 0 (map)) tm0))
-                                 (ck (if need-thr (xa-be-leaf-iv-ckey cfg pn) nil))
-                                 (cs (if (and need-thr (has thrm ck)) (get thrm ck) nil)) (wlo (cond
-                                        ((not lo-dec) (xa-be-leaf-iv-lo old))
-                                        ((fx= gn 2) (xa-be-leaf-iv-thr-pick cs (xa-be-leaf-iv-lo v0) nil nil))
-                                        (t (xa-be-leaf-iv-smin)))) (whi (cond ((not hi-inc) (xa-be-leaf-iv-hi old))
-                                        ((fx= gn 2) (xa-be-leaf-iv-thr-pick cs (xa-be-leaf-iv-hi v0) t nil))
-                                        (t (xa-be-leaf-iv-smax)))))
-                            (cons (xa-be-leaf-iv-sv t wlo whi t) (if (and need-thr (not (mapp tm0))) thrm nil)))
-                          (let ((mh (if (and (fx= gn 2) (not (< (xa-be-leaf-iv-lo v0) (xa-be-leaf-iv-lo old)))
-                                             (> (xa-be-leaf-iv-hi v0) (xa-be-leaf-iv-hi old)))
-                                      (xa-be-leaf-iv-mask-hi st (get st "cfg") frsv j nil) nil)))
-                            (cons (if (and mh (>= mh (xa-be-leaf-iv-hi v0)))
-                                    (xa-be-leaf-iv-sv t (xa-be-leaf-iv-lo old) mh nil)
-                                    (xa-be-leaf-iv-norm (xa-be-leaf-iv-smin) (xa-be-leaf-iv-smax) 0 (xa-be-leaf-iv-umax) nil)) nil))))
-                       (t (cons v0 nil)))) (v (car vt)) (new-thr (cdr vt))
+                           (> (xa-be-leaf-iv-uhi v0) (xa-be-leaf-iv-uhi old)))))
+             (gm (get st "grow"))
+             (gn (cond
+                   (sug (fx+ (if (has gm pn) (get gm pn) 0) 1))
+                   ((has gm pn) (get gm pn))
+                   (t 0)))
+             (vm (get st "vis"))
+             (vn (fx+ (if (has vm pn) (get vm pn) 0) 1))
+             (vt (cond
+                   ((fx> gn 4) (cons (xa-be-leaf-iv-top) nil))
+                   ((and (eq kind 'widen) sug (fx> gn 1))
+                    (xa-be-leaf-iv-widen-param st (get st "cfg") frsv j pn pty old v0 gn))
+                   (t (cons v0 nil))))
+             (v (car vt))
+             (new-thr (cdr vt))
              (st1 (put (put (put st "vals" (put vals pn v)) "grow" (put gm pn gn)) "vis" (put vm pn vn))))
         (cons (if (mapp new-thr) (put st1 "thr" new-thr) st1)
               (not (and (not (eq old 'bot)) (xa-be-leaf-iv-eqv v old))))))))
@@ -230170,40 +230345,97 @@ KJ U2 ^ !KJ0 xA8w
            (w0 (if a0 (xa-be-leaf-iv-immw a0) nil)) (w1 (if a1 (xa-be-leaf-iv-immw a1) nil)))
       (cond ((and w1 (>= (car w1) 0)) (car w1)) ((and w0 (>= (car w0) 0)) (car w0)) (t nil))) nil))
 (def- xa-be-leaf-iv-arg-mask-hi (st cfg a env)
-  (let ((av (xa-be-leaf-iv-opv-env st env a))) (cond
+  (let ((av (xa-be-leaf-iv-opv-env st env a)))
+    (cond
       ((and (not (eq av 'bot)) (= (xa-be-leaf-iv-lo av) (xa-be-leaf-iv-hi av)) (>= (xa-be-leaf-iv-hi av) 0))
-       (xa-be-leaf-iv-hi av)) ((and (pairp a) (eq (car a) 'var))
-       (let* ((ins (xa-be-leaf-iv-def cfg (nth 1 a))) (op (if ins (str (xa-air-inst-op ins)) ""))
-              (m0 (xa-be-leaf-iv-and-mask ins))) (cond (m0 m0) ((and ins (or (equal op "l.sar") (equal op "l.shr")))
-            (let* ((as (xa-air-inst-args ins)) (s (if (and (pairp as) (pairp (cdr as))) (xa-be-leaf-iv-shcnt (nth 1 as)) nil))
+       (xa-be-leaf-iv-hi av))
+      ((and (pairp a) (eq (car a) 'var))
+       (let* ((ins0 (xa-be-leaf-iv-def cfg (nth 1 a)))
+              (fw-p (and ins0 (equal (str (xa-air-inst-op ins0)) "l.fix.word") (xa-be-leaf-iv-a0var ins0)))
+              (ins (if fw-p (xa-be-leaf-iv-def cfg (xa-be-leaf-iv-a0var ins0)) ins0))
+              (op (if ins (str (xa-air-inst-op ins)) ""))
+              (m0 (xa-be-leaf-iv-and-mask ins)))
+         (cond
+           (m0 m0)
+           ((and ins (or (equal op "l.sar") (equal op "l.shr")))
+            (let* ((as (xa-air-inst-args ins))
+                   (s (if (and (pairp as) (pairp (cdr as))) (xa-be-leaf-iv-shcnt (nth 1 as)) nil))
                    (m1 (if (and s (pairp (car as)) (eq (car (car as)) 'var))
-                         (xa-be-leaf-iv-and-mask (xa-be-leaf-iv-def cfg (nth 1 (car as)))) nil)))
-              (if m1 (xa-be-leaf-iv-fdiv m1 (xa-be-leaf-iv-pow2 s)) nil))) (t nil)))) (t nil))))
+                         (xa-be-leaf-iv-and-mask (xa-be-leaf-iv-def cfg (nth 1 (car as))))
+                         nil)))
+              (cond
+                (m1 (xa-be-leaf-iv-fdiv m1 (xa-be-leaf-iv-pow2 s)))
+                ((and s (fx>= s 1) (equal op "l.shr")) (- (xa-be-leaf-iv-pow2 (fx- 64 s)) 1))
+                (t nil))))
+           (t nil))))
+      (t nil))))
 (def xa-be-leaf-iv-mask-hi (st cfg rs j acc)
-  (if (null rs) acc (let* ((r (car rs)) (as (nth 2 r)) (a (if (vecp as) (vec-ref as j) (nth j as)))
+  (if (null rs)
+    acc
+    (let* ((r (car rs))
+           (as (nth 2 r))
+           (a (if (vecp as) (vec-ref as j) (nth j as)))
            (mh (xa-be-leaf-iv-arg-mask-hi st cfg a (nth 3 r))))
-      (if (null mh) nil (xa-be-leaf-iv-mask-hi st cfg (cdr rs) j (if (or (null acc) (> mh acc)) mh acc))))))
+      (if (null mh)
+        nil
+        (xa-be-leaf-iv-mask-hi st cfg (cdr rs) j (if (or (null acc) (> mh acc)) mh acc))))))
 
-;; Widening-with-thresholds index built lazily ONCE per analysis in O(B + I): maps congruence key `ck` to the list of
-;; integer comparison constants appearing against `ck`, so each widening parameter scans only its own candidates.
+;; Flip ordered/equality compare opcode for symmetric `(a1 op' a0)` threshold entries.
+(def- xa-be-leaf-iv-thr-flip (op)
+  (cond
+    ((equal op "l.lt") "l.gt")
+    ((equal op "l.le") "l.ge")
+    ((equal op "l.gt") "l.lt")
+    ((equal op "l.ge") "l.le")
+    ((equal op "l.ult") "l.ugt")
+    ((equal op "l.ule") "l.uge")
+    ((equal op "l.ugt") "l.ult")
+    ((equal op "l.uge") "l.ule")
+    (t op)))
+
+;; Push threshold candidate `v` onto `acc[ck]` skipping immediate duplicates.
+(def- xa-be-leaf-iv-thr-put (acc ck v)
+  (let ((cur (if (has acc ck) (get acc ck) nil)))
+    (if (and (pairp cur) (equal (car cur) v)) acc (put acc ck (cons v cur)))))
+
+;; Record compare threshold against `lhs` (and its `addk` base when `lhs = base + off`) in block `bi`.
+(def- xa-be-leaf-iv-thr-add-side (cfg bi op lhs rhs acc)
+  (if (not (and (pairp lhs) (eq (car lhs) 'var)))
+    acc
+    (let* ((ln (nth 1 lhs))
+           (ck (xa-be-leaf-iv-ckey cfg ln))
+           (akm (get cfg "addk"))
+           (ak (if (and akm (fx> (map-len akm) 0) (has akm ln)) (get akm ln) nil))
+           (bck (if (and ak (not (= (cdr ak) 0))) (xa-be-leaf-iv-ckey cfg (nth 1 (car ak))) nil)))
+      (cond
+        ((and (pairp rhs) (eq (car rhs) 'imm-i))
+         (let* ((c (nth 1 rhs))
+                (a1 (xa-be-leaf-iv-thr-put acc ck c)))
+           (if bck (xa-be-leaf-iv-thr-put (xa-be-leaf-iv-thr-put a1 bck c) bck (- c (cdr ak))) a1)))
+        ((and (pairp rhs) (eq (car rhs) 'var))
+         (let* ((ent (list bi op (nth 1 rhs)))
+                (a1 (xa-be-leaf-iv-thr-put acc ck ent)))
+           (if bck (xa-be-leaf-iv-thr-put a1 bck ent) a1)))
+        (t acc)))))
+
+;; Widening-with-thresholds index built lazily ONCE per analysis in O(B + I): maps congruence key `ck` to
+;; integer comparison constants and dynamic `(blk op peer-var)` compare entries (including `addk` bases).
 (def xa-be-leaf-iv-thr-build (cfg bs i k acc)
-  (if (fx>= i (xa-air-v-nblks bs)) acc (let ((is (xa-air-blk-insts (xa-air-v-blk-at bs i))))
-      (if (fx>= k (xa-air-v-ninsts is)) (xa-be-leaf-iv-thr-build cfg bs (fx+ i 1) 0 acc)
+  (if (fx>= i (xa-air-v-nblks bs))
+    acc
+    (let ((is (xa-air-blk-insts (xa-air-v-blk-at bs i))))
+      (if (fx>= k (xa-air-v-ninsts is))
+        (xa-be-leaf-iv-thr-build cfg bs (fx+ i 1) 0 acc)
         (let* ((ins (xa-air-v-inst-at is k))
-               (as (if (xa-be-leaf-iv-cmp-op-p (str (xa-air-inst-op ins))) (xa-air-inst-args ins) nil))
-               (a0 (if (and (pairp as) (pairp (cdr as))) (car as) nil)) (a1 (if a0 (nth 1 as) nil))
-               (kv (cond ((and (pairp a0) (eq (car a0) 'var) (pairp a1) (eq (car a1) 'imm-i))
-                          (cons (xa-be-leaf-iv-ckey cfg (nth 1 a0)) (nth 1 a1)))
-                         ((and (pairp a1) (eq (car a1) 'var) (pairp a0) (eq (car a0) 'imm-i))
-                          (cons (xa-be-leaf-iv-ckey cfg (nth 1 a1)) (nth 1 a0))) (t nil))) (acc1 (if (null kv) acc
-                       (let* ((ck (car kv)) (c (cdr kv)) (cur (if (has acc ck) (get acc ck) nil)))
-                         (if (and (pairp cur) (= (car cur) c)) acc (put acc ck (cons c cur)))))))
+               (op (str (xa-air-inst-op ins)))
+               (as (if (xa-be-leaf-iv-cmp-op-p op) (xa-air-inst-args ins) nil))
+               (a0 (if (and (pairp as) (pairp (cdr as))) (car as) nil))
+               (a1 (if a0 (nth 1 as) nil))
+               (acc1 (if a1
+                       (xa-be-leaf-iv-thr-add-side cfg i (xa-be-leaf-iv-thr-flip op) a1 a0
+                         (xa-be-leaf-iv-thr-add-side cfg i op a0 a1 acc))
+                       acc)))
           (xa-be-leaf-iv-thr-build cfg bs i (fx+ k 1) acc1))))))
-(def xa-be-leaf-iv-thr-pick (cs tgt up-p best)
-  (if (null cs) (if (null best) (if up-p (xa-be-leaf-iv-smax) (xa-be-leaf-iv-smin)) best) (let* ((c (car cs))
-           (nb (cond ((and up-p (>= c tgt) (or (null best) (< c best))) c)
-                     ((and (not up-p) (<= c tgt) (or (null best) (> c best))) c) (t best))))
-      (xa-be-leaf-iv-thr-pick (cdr cs) tgt up-p nb))))
 
 ;; Pure persistent RPO-ordered binary min-heap (`hp`: map `idx -> blk`, `inm`: pending map `blk -> t`, `sz`: size):
 ;; O(1) duplicate rejection + O(log K) push/pop, strictly tail-recursive.
@@ -463728,13 +463960,13 @@ KJ U2 ^ !KJ0 xA8w
         (xa-obj-x64-split-tmpl-rforms (cdr rforms) tmpl cmod km1 (cons st tmpl-rev) live-rev)
         (xa-obj-x64-split-tmpl-rforms (cdr rforms) tmpl cmod km1 tmpl-rev (cons f live-rev))))))
 ;; Collect all label strings referenced by deferred rel32 entries in a template code accumulator `cacc`.
-(def- xa-obj-x64-cacc-ref-lbls (cacc m)
+(def xa-obj-x64-cacc-ref-lbls (cacc m)
   (if (null cacc)
     m
     (let ((el (car cacc)))
       (xa-obj-x64-cacc-ref-lbls (cdr cacc) (if (pairp el) (put m (car el) t) m)))))
 ;; Scan forward template code accumulator `cacc` for undefined external symbol references not in `def-m`.
-(def- xa-obj-x64-cacc-collect-exts (cacc def-m seen acc)
+(def xa-obj-x64-cacc-collect-exts (cacc def-m seen acc)
   (if (null cacc)
     (reverse acc)
     (let ((el (car cacc)))
@@ -463742,7 +463974,7 @@ KJ U2 ^ !KJ0 xA8w
         (xa-obj-x64-cacc-collect-exts (cdr cacc) def-m (put seen (car el) t) (cons (car el) acc))
         (xa-obj-x64-cacc-collect-exts (cdr cacc) def-m seen acc)))))
 ;; Check template-defined labels `sdefs` (`(lbl . off)`) against exported symbol watch set `watch`.
-(def- xa-obj-x64-sdefs-check-dup (sdefs watch seen)
+(def xa-obj-x64-sdefs-check-dup (sdefs watch seen)
   (if (null sdefs)
     seen
     (let ((lbl (car (car sdefs))))
@@ -463775,6 +464007,143 @@ KJ U2 ^ !KJ0 xA8w
       (if (has text-m lbl)
         (error (cat "xa-emit-x64-obj-bundle: duplicate label definition: " (str lbl)))
         (xa-obj-x64-shift-sdefs (cdr sdefs) base (put text-m lbl off) (cons (cons lbl off) ord-rev))))))
+;; Append forward-ordered user streamed chunks `cacc` at `base`, emitting exact `x64-pc32` for RIP-relative
+;; loads/LEAs (`prev-len >= 3`) and `x64-plt32` only for `prev-len == 1` with external (`'ext`) target
+;; (`prev-len == 2` undefined intra-text branches and `.data`/`.bss` call/jmp targets raise an error).
+(def- xa-obj-x64-emit-stream-cacc (cacc base text-m data-m bss-m ext-m prev-len bytes-acc rels-rev)
+  (if (null cacc)
+    (cons bytes-acc (reverse rels-rev))
+    (let ((el (car cacc)))
+      (if (pairp el)
+        (let* ((lbl (car el))
+               (abs-next (fx+ base (cdr el)))
+               (patch-off (fx- abs-next 4)))
+          (cond
+            ((fx>= prev-len 3)
+             (let* ((skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m))
+                    (local-p (and (eq skind 'text) (not (stringp lbl)))))
+               (if local-p
+                 (xa-obj-x64-emit-stream-cacc (cdr cacc) base text-m data-m bss-m ext-m 0
+                   (cons (xa-pk-u32 (fx- (get text-m lbl) abs-next)) bytes-acc) rels-rev)
+                 (xa-obj-x64-emit-stream-cacc (cdr cacc) base text-m data-m bss-m ext-m 0
+                   (cons (xa-pk-u32 0) bytes-acc)
+                   (cons (list patch-off 'x64-pc32 skind lbl 0 abs-next) rels-rev)))))
+            ((has text-m lbl)
+             (xa-obj-x64-emit-stream-cacc (cdr cacc) base text-m data-m bss-m ext-m 0
+               (cons (xa-pk-u32 (fx- (get text-m lbl) abs-next)) bytes-acc) rels-rev))
+            (t
+             (let ((skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m)))
+               (cond
+                 ((fx= prev-len 2)
+                  (error (cat "xa-obj-x64-emit-stream-cacc: undefined intra-text branch target: " (str lbl))))
+                 ((or (not (fx= prev-len 1)) (not (eq skind 'ext)))
+                  (error (cat "xa-obj-x64-emit-stream-cacc: invalid call/jmp target: " (str lbl))))
+                 (t
+                  (xa-obj-x64-emit-stream-cacc (cdr cacc) base text-m data-m bss-m ext-m 0
+                    (cons (xa-pk-u32 0) bytes-acc)
+                    (cons (list patch-off 'x64-plt32 'ext lbl 0 abs-next) rels-rev))))))))
+        (let ((pl (if (numberp el) (fxshr el 56) 0)))
+          (xa-obj-x64-emit-stream-cacc (cdr cacc) base text-m data-m bss-m ext-m pl (cons el bytes-acc) rels-rev))))))
+
+;; Map each user AIR function in `funcs` to `'user1-obj` (single-value non-raw-mv) or `'user-obj`.
+(def- xa-obj-x64-user-modes-loop (fns acc)
+  (if (null fns)
+    (reverse acc)
+    (let ((m (if (eq (xa-air-fn-user-stream-mode (car fns)) 'user1) 'user1-obj 'user-obj)))
+      (xa-obj-x64-user-modes-loop (cdr fns) (cons m acc)))))
+;; Tag user AIR functions for single-value non-raw-mv status and map each to `'user1-obj` or `'user-obj`.
+(def xa-obj-x64-user-modes (funcs fn-lbl-map)
+  (xa-obj-x64-user-modes-loop (xa-air-ipa-svnm-tag-fns-x64 funcs (xa-be-x64-fpx-label-map fn-lbl-map)) nil))
+
+;; Return the alignment mask (`15`, `31`, or `63`) for an x86-64 code alignment directive `(51)`/`(191)`/`(267)`, or `0`.
+(def- xa-obj-x64-align-mask-of (ins)
+  (if (not (pairp ins))
+    0
+    (let ((op (car ins)))
+      (cond
+        ((or (equal op 267) (eq op 'align64)) 63)
+        ((or (equal op 191) (eq op 'align32)) 31)
+        ((or (equal op 51) (eq op 'align16)) 15)
+        (t 0)))))
+;; Maximum alignment mask (`15`, `31`, or `63`) required across one user IR list.
+(def- xa-obj-x64-align-mask-ir (ir m)
+  (if (or (null ir) (fx= m 63))
+    m
+    (let ((am (xa-obj-x64-align-mask-of (car ir))))
+      (xa-obj-x64-align-mask-ir (cdr ir) (if (fx> am m) am m)))))
+;; Maximum alignment mask (`15`, `31`, or `63`) required across all streamed user IR lists.
+(def xa-obj-x64-align-mask-irs (irs m)
+  (if (or (null irs) (fx= m 63))
+    m
+    (xa-obj-x64-align-mask-irs (cdr irs) (xa-obj-x64-align-mask-ir (car irs) m))))
+;; True when string `lbl` names a standalone `xa_cz_*` callable-zone user clone.
+(def- xa-obj-x64-cz-lbl-p (lbl)
+  (and (stringp lbl) (fx>= (len lbl) 6) (string-eq-at lbl 0 "xa_cz_")))
+;; Split standalone `(0 "xa_cz_*")` user clone functions out of `exp-ir`, keeping `c_sym`/`xa_lf_fast_*`/`xa_lf_slow_*`
+;; intact in `keep-rev` for leaf metadata and unwind descriptor verification. Returns `(cons keep-ir cz-irs)`.
+(def- xa-obj-x64-split-cz-loop (xs cur-cz keep-rev cz-rev)
+  (if (null xs)
+    (cons (reverse keep-rev) (reverse (if (null cur-cz) cz-rev (cons (reverse cur-cz) cz-rev))))
+    (let* ((ins (car xs))
+           (rest (cdr xs))
+           (op (if (pairp ins) (car ins) -1)))
+      (cond
+        ((and (equal op 0) (pairp (cdr ins)) (stringp (nth 1 ins)) (not (xa-obj-dot-lbl-p (nth 1 ins))))
+         (let ((cz1 (if (null cur-cz) cz-rev (cons (reverse cur-cz) cz-rev))))
+           (if (xa-obj-x64-cz-lbl-p (nth 1 ins))
+             (xa-obj-x64-split-cz-loop rest (list ins) keep-rev cz1)
+             (xa-obj-x64-split-cz-loop rest nil (cons ins keep-rev) cz1))))
+        ((and (not (null cur-cz)) (fx> (xa-obj-x64-align-mask-of ins) 0) (pairp rest) (pairp (car rest))
+              (equal (car (car rest)) 0) (stringp (nth 1 (car rest))) (not (xa-obj-dot-lbl-p (nth 1 (car rest)))))
+         (let ((cz1 (cons (reverse cur-cz) cz-rev)))
+           (if (xa-obj-x64-cz-lbl-p (nth 1 (car rest)))
+             (xa-obj-x64-split-cz-loop rest (list ins) keep-rev cz1)
+             (xa-obj-x64-split-cz-loop rest nil (cons ins keep-rev) cz1))))
+        ((not (null cur-cz))
+         (xa-obj-x64-split-cz-loop rest (cons ins cur-cz) keep-rev cz-rev))
+        (t
+         (xa-obj-x64-split-cz-loop rest nil (cons ins keep-rev) cz-rev))))))
+;; Split standalone `xa_cz_*` callable-zone clones out of `exp-ir`, returning `(cons keep-ir cz-irs)`.
+(def xa-obj-x64-split-cz-exp (exp-ir)
+  (xa-obj-x64-split-cz-loop exp-ir nil nil nil))
+
+;; Reject `quad-label` (op `47`) directives in `.text` user IR before streaming, matching `xa-obj-x64-pass2-code`.
+(def- xa-obj-x64-reject-qlabel-ir (ir)
+  (if (null ir)
+    t
+    (let ((ins (car ir)))
+      (if (and (pairp ins) (or (equal (car ins) 47) (equal (car ins) "quad-label") (eq (car ins) 'quad-label)))
+        (error (cat "xa-emit-x64-obj-bundle: quad-label (op 47) is not permitted in .text: " (str (nth 1 ins))))
+        (xa-obj-x64-reject-qlabel-ir (cdr ir))))))
+
+;; Peel leading alignment directives of one user IR onto `(pos, acc)` so the entry label sits at index 0 for `fenv`.
+(def- xa-obj-x64-peel-align (ir pos acc)
+  (if (null ir)
+    (list ir pos acc)
+    (let ((am (xa-obj-x64-align-mask-of (car ir))))
+      (if (fx> am 0)
+        (let ((pad (fxand (fx- 0 pos) am)))
+          (xa-obj-x64-peel-align (cdr ir) (fx+ pos pad) (xa-push-nops pad acc)))
+        (list ir pos acc)))))
+
+;; Stream user function IR lists `irs` with per-function `'user-obj`/`'user1-obj` modes (isolated per-fn `gtbl` so
+;; cross-function RIP refs emit exact relocations). Returns `(list pos sdefs cacc)`.
+(def xa-obj-x64-stream-user-irs (irs modes pos acc sdefs)
+  (if (null irs)
+    (list pos sdefs acc)
+    (let* ((pa (xa-obj-x64-peel-align (car irs) pos acc))
+           (ir1 (nth 0 pa))
+           (pos1 (nth 1 pa))
+           (acc1 (nth 2 pa))
+           (mode (if (pairp modes) (car modes) 'user-obj))
+           (mrest (if (pairp modes) (cdr modes) nil)))
+      (if (null ir1)
+        (xa-obj-x64-stream-user-irs (cdr irs) mrest pos1 acc1 sdefs)
+        (let* ((_ (xa-obj-x64-reject-qlabel-ir ir1))
+               (sr (xa-par-stream-fn-mode ir1 (list pos1 (map) acc1) sdefs mode))
+               (out (car sr)))
+          (xa-obj-x64-stream-user-irs (cdr irs) mrest (car out) (nth 2 out) (cdr sr)))))))
+
 ;; Append forward-ordered template chunks `cacc` at `base`, patching intra-.text rel32s and recording cross-section relocs.
 (def- xa-obj-x64-emit-tmpl-cacc (cacc base text-m data-m bss-m ext-m bytes-acc rels-rev)
   (if (null cacc)
@@ -463793,18 +464162,25 @@ KJ U2 ^ !KJ0 xA8w
                 (cons (xa-pk-u32 0) bytes-acc)
                 (cons (list patch-off rk skind lbl 0 abs-next) rels-rev)))))
         (xa-obj-x64-emit-tmpl-cacc (cdr cacc) base text-m data-m bss-m ext-m (cons el bytes-acc) rels-rev)))))
-;; Assemble a Linux x86-64 ELF64 ObjBundle splicing preassembled runtime template chunks at the end of `.text`.
-(def- xa-obj-x64-emit-bundle-with-tmpl (code-insts data-insts bss-size global-defs ext-syms opts rt-pos rt-sdefs rt-cacc)
+;; Assemble a Linux x86-64 ELF64 ObjBundle splicing optional `'user-obj` streamed user code and runtime templates.
+(def xa-obj-x64-emit-bundle-with-streams (code-insts data-insts bss-size global-defs ext-syms opts u-pos u-align u-sdefs u-cacc rt-pos rt-sdefs rt-cacc)
   (let* ((ncode (nth 2 (xa-relax-code-chunk (xa-norm-insts code-insts) 0 0 nil)))
          (ndata (xa-norm-insts data-insts))
          (cp1 (xa-obj-x64-pass1 ncode 0 (map) nil))
          (text-sz0 (nth 0 cp1))
-         (rt-pad (xa-align32-pad text-sz0))
-         (rt-base (fx+ text-sz0 rt-pad))
+         (u-pad (if (fx> u-pos 0) (fxand (fx- 0 text-sz0) u-align) 0))
+         (u-base (fx+ text-sz0 u-pad))
+         (u-end (fx+ u-base u-pos))
+         (rt-pad (if (fx> rt-pos 0) (xa-align32-pad u-end) 0))
+         (rt-base (fx+ u-end rt-pad))
          (text-sz (fx+ rt-base rt-pos))
-         (shifted (xa-obj-x64-shift-sdefs (reverse rt-sdefs) rt-base (nth 1 cp1) nil))
-         (text-m (car shifted))
-         (text-ord (xa-append-fast (nth 2 cp1) (cdr shifted)))
+         (sh-u (if (null u-sdefs) (cons (nth 1 cp1) nil)
+                 (xa-obj-x64-shift-sdefs (reverse u-sdefs) u-base (nth 1 cp1) nil)))
+         (sh-rt (if (null rt-sdefs) (cons (car sh-u) nil)
+                  (xa-obj-x64-shift-sdefs (reverse rt-sdefs) rt-base (car sh-u) nil)))
+         (text-m (car sh-rt))
+         (text-ord0 (if (null (cdr sh-u)) (nth 2 cp1) (xa-append-fast (nth 2 cp1) (cdr sh-u))))
+         (text-ord (if (null (cdr sh-rt)) text-ord0 (xa-append-fast text-ord0 (cdr sh-rt))))
          (dp1 (xa-obj-x64-pass1 ndata 0 (map) nil))
          (data-sz (nth 0 dp1))
          (data-m (nth 1 dp1))
@@ -463825,18 +464201,26 @@ KJ U2 ^ !KJ0 xA8w
          (sym-m (xa-obj-x64-sym-map local-defs (map)))
          (gdefs-resolved (xa-obj-x64-resolve-globals global-defs sym-m nil))
          (cp2 (xa-obj-x64-pass2-code ncode 0 text-m data-m bss-m ext-m nil nil))
-         (tp2 (xa-obj-x64-emit-tmpl-cacc (reverse rt-cacc) rt-base text-m data-m bss-m ext-m
-                (xa-push-nops rt-pad (car cp2)) nil))
+         (up2 (if (fx> u-pos 0)
+                (xa-obj-x64-emit-stream-cacc (reverse u-cacc) u-base text-m data-m bss-m ext-m 0
+                  (xa-push-nops u-pad (car cp2)) nil)
+                (cons (car cp2) nil)))
+         (tp2 (if (fx> rt-pos 0)
+                (xa-obj-x64-emit-tmpl-cacc (reverse rt-cacc) rt-base text-m data-m bss-m ext-m
+                  (xa-push-nops rt-pad (car up2)) nil)
+                (cons (car up2) nil)))
          (text-bytes (xa-obj-chunks-str (car tp2)))
          (_tchk (if (fx= (len text-bytes) text-sz) t
-                  (error (cat "xa-obj-x64-emit-bundle-with-tmpl: text size mismatch: "
+                  (error (cat "xa-obj-x64-emit-bundle-with-streams: text size mismatch: "
                            (cat (str (len text-bytes)) (cat " vs " (str text-sz)))))))
          (dp2 (xa-obj-x64-pass2-data ndata 0 text-m data-m bss-m ext-m nil nil))
          (data-bytes (xa-obj-chunks-str (car dp2)))
          (_dchk (if (fx= (len data-bytes) data-sz) t
-                  (error (cat "xa-obj-x64-emit-bundle-with-tmpl: data size mismatch: "
+                  (error (cat "xa-obj-x64-emit-bundle-with-streams: data size mismatch: "
                            (cat (str (len data-bytes)) (cat " vs " (str data-sz)))))))
-         (tmap (xa-obj-map-num-trelocs (xa-append-fast (cdr cp2) (cdr tp2)) text-m data-m (map) nil nil))
+         (trels0 (if (null (cdr up2)) (cdr cp2) (xa-append-fast (cdr cp2) (cdr up2))))
+         (trels (if (null (cdr tp2)) trels0 (xa-append-fast trels0 (cdr tp2))))
+         (tmap (xa-obj-map-num-trelocs trels text-m data-m (map) nil nil))
          (dmap (xa-obj-map-num-drelocs (cdr dp2) text-m data-m (nth 2 tmap) (nth 1 tmap) nil))
          (local-defs-all (xa-append-fast local-defs (reverse (nth 1 dmap))))
          (lib-p (xa-obj-x64-opt-get opts 'lib-p nil))
@@ -464047,9 +464431,9 @@ KJ U2 ^ !KJ0 xA8w
       (xa-obj-x64-collect-ref-lbls entry-ir) (xa-obj-x64-collect-ref-lbls cb-enter-ir)
       (xa-obj-x64-collect-ref-lbls exp-ir) (xa-obj-x64-collect-ref-lbls cb-ir)
       (xa-obj-x64-irs-collect-ref-lbls rt-irs) (xa-obj-x64-irs-collect-ref-lbls u-irs))))
-;; Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
+;; Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates and `'user-obj` streaming for `--lib` user code.
 (def- xa-obj-finish-x64-tmpl (cmod0 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
-                              has-ffi cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p btbl-p mv-skip) (!fs-ro !try)
+                              has-ffi cmod2 u-irs u-modes exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p btbl-p mv-skip) (!fs-ro !try)
   (let* ((_chk-chain (if (equal (xa-air-rt-target-chain "x86-64") (cons "static" (xa-air-rt-target-chain "x86-64-linux"))) nil (error "xa-obj-finish-x64-tmpl: x86-64 impl chain diverged")))
          (hyb (xa-obj-x64-compile-rt-hybrid tgt-desc u-refs0 extra-roots link-mode bclo-refs0 bclo-tbl cmod0 cmod2 ra-tgt))
          (cmod3 (nth 0 hyb))
@@ -464087,14 +464471,27 @@ KJ U2 ^ !KJ0 xA8w
          (mv-res (if (eq mv-skip 'off)
                    (list rt-irs u-irs nil)
                    (xa-be-x64-outline-mvclr-ret-skip rt-irs u-irs mv-skip nil)))
+         (exp-sp (if lib-p (xa-obj-x64-split-cz-exp exp-ir) (cons exp-ir nil)))
+         (exp-nc (car exp-sp))
+         (cz-irs (cdr exp-sp))
+         (u-stream-irs (if lib-p (xa-append-fast (nth 1 mv-res) cz-irs) nil))
+         (u-res (if (null u-stream-irs)
+                  (list 0 nil nil)
+                  (xa-obj-x64-stream-user-irs u-stream-irs u-modes 0 nil nil)))
+         (u-pos (nth 0 u-res))
+         (u-sdefs (nth 1 u-res))
+         (u-cacc (nth 2 u-res))
+         (u-align (if (fx> u-pos 0) (xa-obj-x64-align-mask-irs u-stream-irs 15) 0))
          (code-all (xa-obj-flatten-irs-rev
-                     (list entry-ir cb-enter-ir exp-ir cb-ir (xa-append-fast tramp-base cstubs) pthr-ir
+                     (list entry-ir cb-enter-ir exp-nc cb-ir (xa-append-fast tramp-base cstubs) pthr-ir
                            (xa-obj-flatten-irs-rev (nth 0 mv-res) nil)
-                           (xa-obj-flatten-irs-rev (nth 1 mv-res) nil)
+                           (if lib-p nil (xa-obj-flatten-irs-rev (nth 1 mv-res) nil))
                            (nth 2 mv-res) init-ir)
                      nil))
          (ncode (xa-norm-insts code-all))
-         (live-lbls (xa-obj-x64-collect-ref-lbls ncode (xa-obj-x64-collect-ref-lbls udata tmpl-refs)))
+         (live-lbls (xa-obj-x64-collect-ref-lbls ncode
+                      (xa-obj-x64-collect-ref-lbls udata
+                        (xa-obj-x64-cacc-ref-lbls u-cacc tmpl-refs))))
          (rt-base (xa-air-m4b-rt-data-shaken bclo-refs nil live-lbls))
          (rt-pal (xa-obj-x64-shake-pal-data (xa-air-m4b-rt-data-pal-for tgt-desc) live-lbls nil nil nil))
          (rt-split (xa-rt-bss-split (xa-append-fast rt-base rt-pal) 0 49))
@@ -464103,16 +464500,20 @@ KJ U2 ^ !KJ0 xA8w
          (watch (xa-obj-x64-str-set (if lib-p (xa-obj-life-names-opt lib-pfx eb-p) (list "main"))
                   (xa-obj-x64-str-set (xa-obj-export-c-syms exps nil) (map))))
          (_dup (xa-obj-x64-sdefs-check-dup rt-sdefs watch
-                 (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map)))))
+                 (xa-obj-x64-sdefs-check-dup u-sdefs watch
+                   (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map))))))
          (def-m (->> (put (map) "xa_bss_base" t)
                   (xa-rt-bss-bind-labels rt-bss-labels 0)
                   (xa-obj-x64-collect-defs ncode)
                   (xa-obj-x64-collect-defs ndata)
+                  (xa-air-opt-sb-add-ps u-sdefs)
                   (xa-air-opt-sb-add-ps rt-sdefs)))
          (_xcol (xa-obj-check-extern-collisions exts def-m))
          (ext-syms0 (xa-obj-x64-collect-exts ncode def-m (map) nil))
-         (ext-syms (xa-append-fast ext-syms0 (xa-obj-x64-cacc-collect-exts (reverse rt-cacc) def-m
-                                               (xa-obj-x64-str-set ext-syms0 (map)) nil)))
+         (ext-syms1 (xa-append-fast ext-syms0 (xa-obj-x64-cacc-collect-exts (reverse u-cacc) def-m
+                                                (xa-obj-x64-str-set ext-syms0 (map)) nil)))
+         (ext-syms (xa-append-fast ext-syms1 (xa-obj-x64-cacc-collect-exts (reverse rt-cacc) def-m
+                                               (xa-obj-x64-str-set ext-syms1 (map)) nil)))
          (_xchk (xa-obj-check-exts ext-syms (xa-obj-allowed-exts-td exts tgt-desc)))
          (exp-csyms (xa-obj-export-c-syms exps nil))
          (gdefs0 (if lib-p (xa-append-fast (xa-obj-life-names-opt lib-pfx eb-p) exp-csyms) (cons "main" exp-csyms)))
@@ -464121,7 +464522,10 @@ KJ U2 ^ !KJ0 xA8w
                       (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
                       (cons 'rt-bss-labels rt-bss-labels)
                       (cons 'target tgt-desc)))
-         (bundle (xa-obj-mark-ro-ok (xa-obj-leaf-attach (xa-obj-x64-emit-bundle-with-tmpl ncode ndata (cadr rt-split) gdefs ext-syms bopts rt-pos rt-sdefs rt-cacc) ncode "x86-64" (if lib-p exp-csyms nil)))))
+         (bundle (xa-obj-mark-ro-ok (xa-obj-leaf-attach
+                   (xa-obj-x64-emit-bundle-with-streams ncode ndata (cadr rt-split) gdefs ext-syms bopts
+                     u-pos u-align u-sdefs u-cacc rt-pos rt-sdefs rt-cacc)
+                   ncode "x86-64" (if lib-p exp-csyms nil)))))
     (xa-obj-emit-elf-with-dbg bundle modf tgt-desc)))
 ;; Emit x86-64 `rt_thr_pthread_start` trampoline when needed (tc-r15 clean on Linux `--lib-tc=r15`, else gs:).
 (def xa-obj-x64-pthr-ir (win64-p tc-r15-p uses-jit-p pre-refs sa-p)
@@ -464214,7 +464618,8 @@ KJ U2 ^ !KJ0 xA8w
     (if (and (not tc-r15-p) (not win64-p) (not uses-jit-p) (xa-air-m4b-tmpl-have-p)
              (or (null tgt-desc) (equal (xa-tgt-name tgt-desc) "x86-64-linux")))
       (xa-obj-finish-x64-tmpl cmod0 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
-        has-ffi cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p btbl-p mv-skip)
+        has-ffi cmod2 u-irs (if lib-p (xa-obj-x64-user-modes (xa-air-mod-funcs lmod1) fn-lbl-map-c) nil)
+        exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots u-refs0 obj-alts link-mode kept-fns kept-flbls eb-p btbl-p mv-skip)
       (xa-obj-finish-x64-live cmod0 lmod1 top-fn lib-p lib-pfx exps exts tgt-desc ra-tgt bclo-tbl bclo-refs0
         has-ffi uses-jit-p tc-r15-p android-p win64-p cmod2 u-irs exp-ir cb-ir sa-p cb-enter-ir entry-ir extra-roots obj-alts link-mode kept-fns kept-flbls eb-p qs-p btbl-p mv-skip))))))))
 ;; Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
@@ -466803,16 +467208,23 @@ KJ U2 ^ !KJ0 xA8w
         (xa-lrt-x64-exts-data (cdr insts) def-m (put seen lbl t) (cons lbl acc-rev))
         (xa-lrt-x64-exts-data (cdr insts) def-m seen acc-rev)))))
 
-;; Scan x86-64 `ncode` for `jcc`/`jcc-s`/`jmp-s` targeting undefined external labels, rewriting them to 5-byte local
-;; cold thunks `(label .Lext_jcc_<lbl>) (jmp <lbl>)` so `x64-plt32` resolves them cleanly across `.o` files.
-(def- xa-lrt-x64-fix-ext-jcc (insts def-m seen acc thunks)
-  (if (null insts) (if (null thunks) (reverse acc) (xa-append-fast (reverse acc) (reverse thunks))) (let* ((ins (car insts))
-           (op (if (pairp ins) (car ins) -1)) (lbl (cond ((or (fx= op 5) (fx= op 6)) (nth 2 ins)) ((fx= op 8) (nth 1 ins)) (t nil))))
-      (if (and (stringp lbl) (null (get def-m lbl))) (let* ((tlbl (cat ".Lext_jcc_" lbl))
-               (nins (if (fx= op 8) (list 7 lbl) (list 5 (nth 1 ins) tlbl))) (add-p (and (not (fx= op 8)) (null (get seen lbl))))
-               (seen1 (if add-p (put seen lbl t) seen)) (th1 (if add-p (cons (list 7 lbl) (cons (list 0 tlbl) thunks)) thunks)))
-          (xa-lrt-x64-fix-ext-jcc (cdr insts) def-m seen1 (cons nins acc) th1))
-        (xa-lrt-x64-fix-ext-jcc (cdr insts) def-m seen (cons ins acc) thunks)))))
+;; Rewrite x86-64 conditional branches (ops `5`/`6`) targeting undefined external labels through cold thunks
+;; `(label .Lext_jcc_<lbl>) (jmp <lbl>)` and widen short `jmp` (op `8`) to near `jmp` (op `7`) so `x64-plt32`
+;; resolves them cleanly across `.o` files; returns `(acc seen thunks)`.
+(def- xa-lrt-x64-fix-ext-jcc-split (insts def-m seen acc thunks)
+  (if (null insts)
+    (list (reverse acc) seen thunks)
+    (let* ((ins (car insts))
+           (op (if (pairp ins) (car ins) -1))
+           (lbl (cond ((or (fx= op 5) (fx= op 6)) (nth 2 ins)) ((fx= op 8) (nth 1 ins)) (t nil))))
+      (if (and (stringp lbl) (null (get def-m lbl)))
+        (let* ((tlbl (cat ".Lext_jcc_" lbl))
+               (nins (if (fx= op 8) (list 7 lbl) (list 5 (nth 1 ins) tlbl)))
+               (add-p (and (not (fx= op 8)) (null (get seen lbl))))
+               (seen1 (if add-p (put seen lbl t) seen))
+               (th1 (if add-p (cons (list 7 lbl) (cons (list 0 tlbl) thunks)) thunks)))
+          (xa-lrt-x64-fix-ext-jcc-split (cdr insts) def-m seen1 (cons nins acc) th1))
+        (xa-lrt-x64-fix-ext-jcc-split (cdr insts) def-m seen (cons ins acc) thunks)))))
 
 ;; Reject user `extern-c` C symbols in the reserved `rt_*` namespace under `--lib-shared-rt`
 ;; so a host call cannot bind to an incompatible hidden runtime routine in `alien_rt.o`.
@@ -466875,33 +467287,82 @@ KJ U2 ^ !KJ0 xA8w
 (def- xa-lrt-mark-tramp-ir (exp-ir a64-p otel-sym)
   (xa-lrt-mark-tramp-loop exp-ir a64-p otel-sym nil 0 nil))
 
+;; Collect all label definitions across a list of IR lists (normalizing on demand) into `m`.
+(def- xa-lrt-x64-irs-defs (irs m)
+  (if (null irs)
+    m
+    (xa-lrt-x64-irs-defs (cdr irs) (xa-obj-x64-collect-defs (xa-norm-insts (car irs)) m))))
+
+;; Normalize and rewrite external conditional branches across a list of user IR lists, threading shared thunk state.
+(def- xa-lrt-x64-fix-ext-jcc-irs (irs def-m seen thunks acc)
+  (if (null irs)
+    (list (reverse acc) seen thunks)
+    (let ((r (xa-lrt-x64-fix-ext-jcc-split (xa-norm-insts (car irs)) def-m seen nil thunks)))
+      (xa-lrt-x64-fix-ext-jcc-irs (cdr irs) def-m (nth 1 r) (nth 2 r) (cons (nth 0 r) acc)))))
+
 ;; Emit an x86-64 `--lib-shared-rt` module `.o` (ZERO `rt_*` definitions; all `rt_*` references remain undefined).
 (def- xa-lrt-emit-x64-shared-mod (cmod0 lmod1 top-fn lib-pfx exps exts cbs tgt-desc cmod2 u-irs exp-ir cb-ir kept-fns kept-flbls eb-p) (!fs-ro !try)
-  (if (pairp cbs) (error "Target error: --lib-shared-rt does not yet support ffi-callback")
+  (if (pairp cbs)
+    (error "Target error: --lib-shared-rt does not yet support ffi-callback")
     (let* ((tc-r15-p (and (not (null tgt-desc)) (xa-tgt-tc-r15-p tgt-desc)))
-         (otel-sym (xa-lrt-otel-abi-sym (xa-cmod-otel-p cmod0)))
-         (ipr (xa-obj-x64-init-program-ir-opts cmod2 top-fn tc-r15-p)) (modf (car ipr))
-         (init-ir (xa-lrt-strip-freeze-ir (cdr ipr) nil nil)) (entry-ir (xa-lrt-x64-shared-mod-entry lib-pfx eb-p tgt-desc otel-sym))
-         (exp-mk (xa-lrt-mark-tramp-ir exp-ir nil otel-sym)) (code-all (xa-obj-flatten-irs-rev
-                     (list entry-ir (car exp-mk) cb-ir (xa-obj-flatten-irs-rev u-irs nil) init-ir) nil))
-         (ncode0 (xa-norm-insts code-all)) (code-def0 (xa-obj-x64-collect-defs ncode0 (map)))
-         (ncode (xa-lrt-x64-fix-ext-jcc ncode0 code-def0 (map) nil nil)) (code-refs (xa-obj-x64-collect-ref-lbls ncode (map)))
-         (udata0 (xa-build-user-data-shaken-fns-opts modf code-refs kept-fns kept-flbls (xa-obj-keep-btbl-p t lmod1 cmod0 tgt-desc)))
-         (ndata (xa-norm-insts (xa-append-fast udata0 (xa-lrt-x64-mod-desc-data)))) (exp-csyms (xa-obj-export-c-syms exps nil))
-         (gdefs (xa-append-fast (xa-obj-life-names-opt lib-pfx eb-p) exp-csyms))
-         (_rtdef (xa-lrt-reject-user-rt-defs gdefs t (xa-obj-allowed-exts-td nil tgt-desc))) (_rtext (xa-lrt-reject-user-rt-exts exts))
-         (watch (xa-obj-x64-str-set gdefs (map)))
-         (_dup (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map))))
-         (def-m (->> (put (map) "xa_bss_base" t)
-                  (xa-obj-x64-collect-defs ncode) (xa-obj-x64-collect-defs ndata))) (_xcol (xa-obj-check-extern-collisions exts def-m))
-         (ext-syms0 (xa-lrt-x64-collect-all-exts ncode ndata def-m))
-         (ext-syms (if (and (fx> (cdr exp-mk) 0) (not (has def-m "rt_lib_export_eh_personality")))
-                     (cons "rt_lib_export_eh_personality" ext-syms0) ext-syms0))
-         (allowed (xa-lrt-add-known-rt-syms tgt-desc (xa-obj-allowed-exts-td exts tgt-desc)))
-         (_xchk (xa-obj-check-exts ext-syms allowed)) (bopts (list (cons 'lib-p t) (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
-                      (cons 'rt-bss-labels nil) (cons 'tc-r15 tc-r15-p) (cons 'win64 nil) (cons 'target tgt-desc)))
-         (bundle (xa-obj-mark-ro-ok (xa-obj-leaf-attach (xa-emit-x64-obj-bundle-opts ncode ndata 0 gdefs ext-syms bopts)
-                   ncode "x86-64" exp-csyms)))) (xa-obj-emit-elf-with-dbg bundle modf tgt-desc))))
+           (stream-u (not tc-r15-p))
+           (otel-sym (xa-lrt-otel-abi-sym (xa-cmod-otel-p cmod0)))
+           (ipr (xa-obj-x64-init-program-ir-opts cmod2 top-fn tc-r15-p))
+           (modf (car ipr))
+           (init-ir (xa-lrt-strip-freeze-ir (cdr ipr) nil nil))
+           (entry-ir (xa-lrt-x64-shared-mod-entry lib-pfx eb-p tgt-desc otel-sym))
+           (exp-mk (xa-lrt-mark-tramp-ir exp-ir nil otel-sym))
+           (exp-sp (if stream-u (xa-obj-x64-split-cz-exp (car exp-mk)) (cons (car exp-mk) nil)))
+           (exp-nc (car exp-sp))
+           (cz-irs (cdr exp-sp))
+           (u-raw (if stream-u (xa-append-fast u-irs cz-irs) nil))
+           (code-all (xa-obj-flatten-irs-rev
+                       (list entry-ir exp-nc cb-ir (if stream-u nil (xa-obj-flatten-irs-rev u-irs nil)) init-ir)
+                       nil))
+           (ncode0 (xa-norm-insts code-all))
+           (code-def0 (xa-lrt-x64-irs-defs u-raw (xa-obj-x64-collect-defs ncode0 (map))))
+           (fx0 (xa-lrt-x64-fix-ext-jcc-split ncode0 code-def0 (map) nil nil))
+           (fxu (if stream-u
+                  (xa-lrt-x64-fix-ext-jcc-irs u-raw code-def0 (nth 1 fx0) (nth 2 fx0) nil)
+                  (list nil (nth 1 fx0) (nth 2 fx0))))
+           (ncode (if (null (nth 2 fxu)) (nth 0 fx0) (xa-append-fast (nth 0 fx0) (reverse (nth 2 fxu)))))
+           (u-fixed (nth 0 fxu))
+           (u-res (if (null u-fixed) (list 0 nil nil) (xa-obj-x64-stream-user-irs u-fixed nil 0 nil nil)))
+           (u-pos (nth 0 u-res))
+           (u-sdefs (nth 1 u-res))
+           (u-cacc (nth 2 u-res))
+           (u-align (if (fx> u-pos 0) (xa-obj-x64-align-mask-irs u-fixed 15) 0))
+           (code-refs (xa-obj-x64-collect-ref-lbls ncode (xa-obj-x64-cacc-ref-lbls u-cacc (map))))
+           (udata0 (xa-build-user-data-shaken-fns-opts modf code-refs kept-fns kept-flbls (xa-obj-keep-btbl-p t lmod1 cmod0 tgt-desc)))
+           (ndata (xa-norm-insts (xa-append-fast udata0 (xa-lrt-x64-mod-desc-data))))
+           (exp-csyms (xa-obj-export-c-syms exps nil))
+           (gdefs (xa-append-fast (xa-obj-life-names-opt lib-pfx eb-p) exp-csyms))
+           (_rtdef (xa-lrt-reject-user-rt-defs gdefs t (xa-obj-allowed-exts-td nil tgt-desc)))
+           (_rtext (xa-lrt-reject-user-rt-exts exts))
+           (watch (xa-obj-x64-str-set gdefs (map)))
+           (_dup (xa-obj-x64-sdefs-check-dup u-sdefs watch
+                   (xa-obj-x64-check-dup-labels ndata watch (xa-obj-x64-check-dup-labels ncode watch (map)))))
+           (def-m (->> (put (map) "xa_bss_base" t)
+                    (xa-obj-x64-collect-defs ncode)
+                    (xa-obj-x64-collect-defs ndata)
+                    (xa-air-opt-sb-add-ps u-sdefs)))
+           (_xcol (xa-obj-check-extern-collisions exts def-m))
+           (ext-syms0a (xa-lrt-x64-collect-all-exts ncode ndata def-m))
+           (ext-syms0 (xa-append-fast ext-syms0a
+                        (xa-obj-x64-cacc-collect-exts (reverse u-cacc) def-m
+                          (xa-obj-x64-str-set ext-syms0a (map)) nil)))
+           (ext-syms (if (and (fx> (cdr exp-mk) 0) (not (has def-m "rt_lib_export_eh_personality")))
+                       (cons "rt_lib_export_eh_personality" ext-syms0) ext-syms0))
+           (allowed (xa-lrt-add-known-rt-syms tgt-desc (xa-obj-allowed-exts-td exts tgt-desc)))
+           (_xchk (xa-obj-check-exts ext-syms allowed))
+           (bopts (list (cons 'lib-p t) (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
+                        (cons 'rt-bss-labels nil) (cons 'tc-r15 tc-r15-p) (cons 'win64 nil) (cons 'target tgt-desc)))
+           (raw-b (if stream-u
+                    (xa-obj-x64-emit-bundle-with-streams ncode ndata 0 gdefs ext-syms bopts
+                      u-pos u-align u-sdefs u-cacc 0 nil nil)
+                    (xa-emit-x64-obj-bundle-opts ncode ndata 0 gdefs ext-syms bopts)))
+           (bundle (xa-obj-mark-ro-ok (xa-obj-leaf-attach raw-b ncode "x86-64" exp-csyms))))
+      (xa-obj-emit-elf-with-dbg bundle modf tgt-desc))))
 
 ;; Emit AArch64 80-byte local `xa_lib_mod_desc` descriptor in `.data`.
 (def- xa-lrt-a64-mod-desc-data ()
