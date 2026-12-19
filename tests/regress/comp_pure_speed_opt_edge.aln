@@ -1,0 +1,195 @@
+;; regress: modes=o1,o2,gc64k
+;; Regression coverage for compile-speed and runtime parser/HAMT/intern/layout optimizations:
+;; 16-byte SIMD bytes-scan-atom (all offsets 0..15, non-delim < 0x2d, backtick, UTF-8, EOF tail),
+;; ALU 1..7B symbol mask & 128-slot C3 17..32B intern cache, 512 KiB shr5 HAMT cache & FBIP/arena invalidation,
+;; tailcall.rt non-raising allowlist + backtrace preservation (tail-sym/tail-vset/tail-app), gs:[224] MV-marker
+;; soundness across intern/HAMT fast paths, m8 shl3(sar3) folding, and guarded call-diamond layout.
+
+;; Scan atoms across all 16-byte SIMD offsets 0..15, non-delimiter < 0x2d bytes, UTF-8, and near-EOF tails.
+(def- check-simd16-scan-atom ()
+  (let ((s16 "0123456789abcdef)tail")
+        (s17 "0123456789abcdefg(tail"))
+    (list (bytes-scan-atom " aaaaaaaaaaaaaaaa" 0)
+          (bytes-scan-atom "a bbbbbbbbbbbbbbb" 0)
+          (bytes-scan-atom "abcdefg;hijklmnop" 0)
+          (bytes-scan-atom "abcdefgh`ijklmnop" 0)
+          (bytes-scan-atom "a+b*c!d-e$f%g&h)z" 0)
+          (bytes-scan-atom s16 0)
+          (bytes-scan-atom s16 1)
+          (bytes-scan-atom s17 0)
+          (bytes-scan-atom "0123456789abcde" 0)
+          (bytes-scan-atom "0123456789abcdef" 0)
+          (bytes-scan-atom (bytes-concat (list "ab" (bytes-byte 195) (bytes-byte 169) "defghijklmnop q")) 0)
+          (bytes-scan-atom "abc" 3)
+          (bytes-scan-atom "abc" 9))))
+
+;; Exercise ALU shift-mask symbol interning for every 1..7B length plus 128-slot C3 17..32B symbols.
+(def- fill-c3-syms ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((s (cat "long_c3_symbol_key_" (str (fxmod i 96)) "_tail"))
+           (k1 (sym (slice s 0 (len s))))
+           (k2 (sym (slice s 0 (len s)))))
+      (fill-c3-syms (fx+ i 1) n (fx+ acc (if (eq k1 k2) 1 0))))))
+
+(def- check-sym-lengths ()
+  (let ((s "a bc def ghij klmno pqrstu vwxyz01 1234567890abcdef x"))
+    (list (eq (sym (slice s 0 1)) 'a)
+          (eq (sym (slice s 2 4)) 'bc)
+          (eq (sym (slice s 5 8)) 'def)
+          (eq (sym (slice s 9 13)) 'ghij)
+          (eq (sym (slice s 14 19)) 'klmno)
+          (eq (sym (slice s 20 26)) 'pqrstu)
+          (eq (sym (slice s 27 34)) 'vwxyz01)
+          (eq (sym (slice s 35 51)) '1234567890abcdef)
+          (fill-c3-syms 0 320 0))))
+
+;; Tail-position runtime call eligible for tailcall.rt promotion (and sv-clean-x64).
+(def- tail-intern-or-int ((s str) (i i64) (j i64) (as-int bool))
+  (let ((d (fx- j i)))
+    (if (and as-int (fx> d 0))
+      (int (sub s i j))
+      (sym (slice s i j)))))
+
+;; Multi-value caller verifying tailcall.rt never leaves a stale gs:[224] multi-value marker.
+(def- mv-pair-fn ((x i64)) (values (fx+ x 1) (fx+ x 2)))
+
+(def- check-tailcall-rt-mv () !try
+  (let* ((a (tail-intern-or-int "alpha 12345 beta" 0 5 nil))
+         (b (tail-intern-or-int "alpha 12345 beta" 6 11 t))
+         (oob (xa-try (lambda () (tail-intern-or-int "abc" 2 1 nil)))))
+    (bind (p q) (mv-pair-fn 10)
+      (list a b (at oob 0) p q))))
+
+;; Exercise m8 (l.shl (l.sar x 3) 3) folding across positive, negative, zero, and boundary fixnums.
+(def- shl-sar-m8-diff ((s str) (i i64) (j i64)) -> i64
+  (let ((c (byte s i)))
+    (fx+ c (fx- j i))))
+
+(def- check-shl-sar-m8 ()
+  (list (shl-sar-m8-diff "abcdef" 0 6)
+        (shl-sar-m8-diff "abcdef" 2 5)
+        (shl-sar-m8-diff "abcdef" 5 0)))
+
+;; Populate a large symbol map (320 keys across all 32 HAMT subtrees) and verify 512 KiB shr5 cache + FBIP.
+(def- fill-big-smap ((i i64) (n i64) (base i64) (m !map)) -> !map
+  (if (fx>= i n) m (fill-big-smap (fx+ i 1) n base (put m (sym (cat "k512_" (str i))) (fx+ base i)))))
+
+(def- sum-big-smap ((i i64) (n i64) (m &map) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-big-smap (fx+ i 1) n m (fx+ acc (get m (sym (cat "k512_" (str i))))))))
+
+(def- check-big-hamt-cache ()
+  (let* (((m0 !map) (fill-big-smap 0 320 1000 (make-map)))
+         (s1 (sum-big-smap 0 320 m0 0))
+         (s2 (sum-big-smap 0 320 m0 0))
+         ((m1 !map) (put m0 'k512_177 99999))
+         (v1 (get m1 'k512_177))
+         (v2 (with-arena
+               (let (((ma !map) (fill-big-smap 0 96 5000 (make-map))))
+                 (get ma 'k512_50)))))
+    (list (fx= s1 s2) s1 v1 v2)))
+
+;; Exercise guarded 1-block and 3-block call-diamond sinking on both hot fallthrough and cold call paths.
+(def- cold-skip-helper ((s str) (i i64) (n i64)) -> i64
+  (let ((nl (bytes-find-byte s i 10)))
+    (if (fx< nl 0) n (bytes-skip-ws s (fx+ nl 1)))))
+
+(def- cold-cont-helper ((s str) (i i64) (n i64)) -> i64
+  (if (fx< i n) (fx+ i 1) i))
+
+(def- scan-diamond-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (let* ((i0 (bytes-skip-ws s i))
+         (i1 (if (and (fx< i0 n) (fx= (byte s i0) 59)) (cold-skip-helper s i0 n) i0)))
+    (if (fx>= i1 n)
+      acc
+      (let* ((e0 (bytes-scan-atom s (fx+ i1 1)))
+             (e1 (if (and (fx< e0 n) (fx>= (byte s e0) 44)) (cold-cont-helper s e0 n) e0)))
+        (scan-diamond-loop s e1 n (fx+ acc (fx- e1 i1)))))))
+
+(def- check-call-diamonds ()
+  (let ((s "  foo bar ; comment\n  baz,qux "))
+    (scan-diamond-loop s 0 (len s) 0)))
+
+;; Tail-position raising helpers must NOT be promoted to tailcall.rt so caller frames remain in backtraces.
+(def- has-all-toks (s toks)
+  (cond
+    ((null toks) t)
+    ((< (string-find s (car toks) 0) 0) nil)
+    (t (has-all-toks s (cdr toks)))))
+
+(def- run-self-bt (fn) (!exec !io)
+  (let* ((bin (car (sys-argv)))
+         (r (sys-exec (list bin "--call" fn) "")))
+    (list (car r) (nth 2 r))))
+
+(def- tail-sym-bt (s n k)
+  (if (> k 0) (tail-sym-bt s n (- k 1)) (sym (slice s 0 n))))
+
+(def- tail-vset-bt (v i x k)
+  (if (> k 0) (tail-vset-bt v i x (- k 1)) (vec-set v i x)))
+
+(def- tail-app-bt (a b k)
+  (if (> k 0) (tail-app-bt a b (- k 1)) (string-append a b)))
+
+(def trigger-tail-sym-bt () (cons 1 (tail-sym-bt "abc" 99 1)))
+(def trigger-tail-vset-bt () (cons 1 (tail-vset-bt (vec 1 2) 9 42 1)))
+(def trigger-tail-app-bt () (cons 1 (tail-app-bt "ok" 123 1)))
+
+(def- check-tail-bt-pins () (!exec !io)
+  (let ((r1 (run-self-bt "trigger-tail-sym-bt"))
+        (r2 (run-self-bt "trigger-tail-vset-bt"))
+        (r3 (run-self-bt "trigger-tail-app-bt")))
+    (list (and (= (car r1) 1) (has-all-toks (cadr r1) (list "LispError: Index out of bounds" "Backtrace:" "  at tail-sym-bt")))
+          (and (= (car r2) 1) (has-all-toks (cadr r2) (list "LispError: Index out of bounds" "Backtrace:" "  at tail-vset-bt")))
+          (and (= (car r3) 1) (has-all-toks (cadr r3) (list "LispError:" "Backtrace:" "  at tail-app-bt"))))))
+
+;; Verify gs:[224] MV-marker clearing across rt_str_range_to_sym (C2/C3), rt_b_map_get (str), and rt_b_map_get_id_sub.
+(def- mv5-noninline ((n i64) (x i64))
+  (if (fx> n 0) (mv5-noninline (fx- n 1) (fx+ x 1)) (values (+ x 1) (+ x 2) (+ x 3) (+ x 4) (+ x 5))))
+
+(def- pick-clo-sym (k)
+  (if (= k 0) (lambda (s) (sym (slice s 0 22))) (lambda (s) (sym (slice s 0 12)))))
+
+(def- pick-clo-smap (k)
+  (if (= k 0) (lambda (m ky) (get m ky)) (lambda (m ky) (get m "sk_1"))))
+
+(def- pick-clo-idsub (k)
+  (if (= k 0) (lambda ((m map) (ky sym)) (get m ky)) (lambda ((m map) (ky sym)) (get m 'k_1))))
+
+(def- mv-clear-sym-pin (k s x)
+  (let* ((f (pick-clo-sym k)) (_ (mv5-noninline 3 x)) (_ (sym (slice s 0 22))))
+    (mv-let (a b c d e) (f s) (list a b c d e))))
+
+(def- mv-clear-smap-pin (k m ky x)
+  (let* ((f (pick-clo-smap k)) (_ (mv5-noninline 3 x)) (_ (get m ky)))
+    (mv-let (a b c d e) (f m ky) (list a b c d e))))
+
+(def- mv-clear-idsub-pin (k s m ky x)
+  (let* ((f (pick-clo-idsub k)) (_ (mv5-noninline 3 x)) (_ (sym (slice s 0 22))))
+    (mv-let (a b c d e) (f m ky) (list a b c d e))))
+
+(def- fill-str-map ((i i64) (n i64) (m map)) -> map
+  (if (fx>= i n) m (fill-str-map (fx+ i 1) n (put m (cat "sk_" (str i)) i))))
+
+(def- fill-sym-map ((i i64) (n i64) (m map)) -> map
+  (if (fx>= i n) m (fill-sym-map (fx+ i 1) n (put m (sym (cat "k_" (str i))) i))))
+
+(def- check-mv-rt-clear-pins ()
+  (let* ((sm (fill-str-map 0 96 (make-map)))
+         (m (fill-sym-map 0 200 (make-map)))
+         (s22 "abcdefghijklmnopqrstuv ")
+         (_ (sym (slice s22 0 22)))
+         (_ (get m 'k_150)))
+    (list (equal (mv-clear-sym-pin 0 s22 10) '(abcdefghijklmnopqrstuv nil nil nil nil))
+          (equal (mv-clear-smap-pin 0 sm "sk_50" 10) '(50 nil nil nil nil))
+          (equal (mv-clear-idsub-pin 0 s22 m 'k_150 10) '(150 nil nil nil nil)))))
+
+(def main () (!exec !io !try)
+  (list (check-simd16-scan-atom)
+        (check-sym-lengths)
+        (check-tailcall-rt-mv)
+        (check-shl-sar-m8)
+        (check-big-hamt-cache)
+        (check-call-diamonds)
+        (check-tail-bt-pins)
+        (check-mv-rt-clear-pins)))
