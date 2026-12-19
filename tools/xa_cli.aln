@@ -140,7 +140,7 @@
     "xa_comp_mod_obj.aln" "xa_comp_mod_lib_rt.aln" "xa_comp_mod_freestanding.aln" "xa_opt_notes.aln"
     "xa_comp_modscope.aln"
     "xa_comp_word.aln"
-    "xa_comp_aead_x64.aln" "xa_comp_aead_simd_x64.aln"
+    "xa_comp_aead_x64.aln" "xa_comp_aead_simd_x64.aln" "xa_comp_modexp_x64.aln"
     "xa_comp_aead_a64.aln"
     "xa_dwarf_cfi.aln"
     "xa_dwarf.aln"

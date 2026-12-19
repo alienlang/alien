@@ -601,6 +601,7 @@
     "src/xa_comp_word.aln"
     "src/xa_comp_aead_x64.aln"
     "src/xa_comp_aead_simd_x64.aln"
+    "src/xa_comp_modexp_x64.aln"
     "src/xa_comp_aead_a64.aln"
     "src/xa_dwarf_cfi.aln"
     "src/xa_dwarf.aln"

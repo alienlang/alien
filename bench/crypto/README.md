@@ -246,6 +246,15 @@ Paired C11 benchmark (`./bench/crypto/run_cabi.aln /tmp/cabi-bench 165 11 --out-
   - SHA-256: **1.04x-1.30x faster** at `16 B` to `1 KiB` (`16 B`: `70.4 ns` vs `87.4 ns`; `64 B`: `105.3 ns` vs `136.4 ns`; `256 B`: `240.2 ns`; `1 KiB`: `781.1 ns`), and parity at `8 KiB` (`5,788.4 ns` vs `5,823.1 ns`) and `16 KiB` (`11,508.7 ns` vs `11,526.2 ns`).
   - HMAC-SHA256: **1.03x-2.14x faster** (`16 B`: `214.1 ns` vs `457.2 ns`; `64 B`: `277.5 ns`; `256 B`: `412.5 ns`; `1 KiB`: `947.1 ns`; `8 KiB`: `5,960.2 ns` vs `6,205.1 ns`; `16 KiB`: `11,728.2 ns` vs `12,039.7 ns`).
 
+### Constant-Time Modular Exponentiation vs OpenSSL 3.5.9 (`bench/crypto/modexp_results.json`)
+
+Paired benchmark ([`run_modexp.aln`](run_modexp.aln), `./bench/crypto/run_modexp.aln /tmp/modexp-bench 2 7 --out-json bench/crypto/modexp_results.json`) comparing Alien `-O2` `bytes-modexp-ct` / `bytes-modexp-ct-x2` across all 3 hardware tiers (AVX-512 IFMA52, `ALIEN_NO_HW_MOD=2` BMI2+ADX+AVX2, `ALIEN_NO_HW_MOD=1` portable SW) against OpenSSL 3.5.9 `BN_mod_exp_mont_consttime` and `BN_mod_exp_mont_consttime_x2` (both fresh and precomputed `BN_MONT_CTX`) on pinned AMD EPYC Genoa core 2 (7 interleaved rounds, 4/4 bit-exact SHA-256 parity across all arms):
+
+- **`1x 1024-bit` (`bytes-modexp-ct`):** Alien IFMA52 **215.3 us** (BMI2+ADX `417.0 us`, SW `1,257.6 us`) vs OpenSSL `326.6 us` fresh / `326.1 us` precomp (**1.52x / 1.52x faster**).
+- **`2x 1024-bit` RSA-2048 CRT (`bytes-modexp-ct-x2`):** Alien IFMA52 **247.9 us** (BMI2+ADX `828.5 us`, SW `2,475.5 us`) vs OpenSSL `BN_mod_exp_mont_consttime_x2` `303.3 us` fresh / `282.3 us` precomp (**1.22x / 1.14x faster**).
+- **`1x 2048-bit` (`bytes-modexp-ct`):** Alien IFMA52 **838.6 us** (BMI2+ADX `2,845.9 us`, SW `10,021.4 us`) vs OpenSSL `2,309.1 us` fresh / `2,293.2 us` precomp (**2.75x / 2.73x faster**).
+- **`2x 2048-bit` RSA-4096 CRT (`bytes-modexp-ct-x2`):** Alien IFMA52 **1,649.0 us** (BMI2+ADX `5,248.9 us`, SW `20,586.6 us`) vs OpenSSL `BN_mod_exp_mont_consttime_x2` `1,829.8 us` fresh / `1,775.8 us` precomp (**1.11x / 1.08x faster**).
+
 ### Additional Head-to-Head Measurements (AES-256-GCM-SIV and FIPS 205 SLH-DSA)
 
 Separate pinned head-to-head measurements (outside `bench/crypto/results.json` and `bench/crypto/tls_results.json`), measured on the same host (AMD EPYC Genoa x86-64, 5 interleaved rounds on `taskset -c 163` for SLH-DSA, `taskset -c 140` for AES-256-GCM-SIV) against OpenSSL 3.5.9 (reusing `EVP_PKEY_CTX` across iterations) with SHA-256 bit-exact output parity:

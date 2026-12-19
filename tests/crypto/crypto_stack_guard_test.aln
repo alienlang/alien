@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/crypto/crypto_stack_guard_test.aln -- Live 16 KiB PTHREAD_STACK_MIN + canary stack-guard regression suite
 ;;; Verifies pre-entry stack-headroom guards (TC[504] native, shadow_soft Wasm32) and guarded large-alloca prologues:
-;;;   1. rt_w1d_modexp_raw (alloca 12800) & rt_w1d_modexp_scrub_stack (alloca 14336) via bytes-modexp-ct (18 KiB guard)
+;;;   1. rt_w1d_modexp_raw / rt_w1d_modexp_x2_ifma_run (alloca 12864) & rt_w1d_modexp_scrub_stack (alloca 15360)
+;;;      via bytes-modexp-ct and bytes-modexp-ct-x2 (both IFMA lockstep and >128 B fallback, 18 KiB guard + dead-stack residue)
 ;;;   2. rt_w1d_ecc_p256_straus (alloca 4160), rt_w1d_ecc_p384_mulp, & rt_w1d_ecc_scrub_stack (alloca 7168)
 ;;;      via i64-vec-ecc (copying and real rt_fbip_i64_vec_ecc in-place paths; 9 KiB guard on non-empty ranges only)
 ;;; Covers: 16 KiB guard-page pthreads, 16/32/64 KiB custom pthread_attr_setstack with 64 KiB 0xA5 canaries (AES-GCM,
@@ -66,6 +67,20 @@
     "         (e (cat (bytes-byte 1) (cat (bytes-byte 0) (bytes-byte 1))))\n"
     "         (m (cat (bytes-byte 129) (cat (bytes-byte 37) (cat (bytes-byte 199) (bytes-byte 11)))))\n"
     "         (r (bytes-modexp-ct b e m)))\n"
+    "    (fx+ n (fxand (sum-bytes r 0 (len r) 0) 1073741823))))\n"
+    "(def run-modexp-x2-ifma ((n i64)) -> i64\n"
+    "  (let* ((b (mk-bytes-loop 128 90 (strbuf-new 128)))\n"
+    "         (e (mk-bytes-loop 32 77 (strbuf-new 32)))\n"
+    "         (m1 (cat (mk-bytes-loop 127 193 (strbuf-new 127)) (bytes-byte 7)))\n"
+    "         (m2 (cat (mk-bytes-loop 127 177 (strbuf-new 127)) (bytes-byte 9)))\n"
+    "         (r (bytes-modexp-ct-x2 b e m1 b e m2)))\n"
+    "    (fx+ n (fxand (sum-bytes r 0 (len r) 0) 1073741823))))\n"
+    "(def run-modexp-x2-fb ((n i64)) -> i64\n"
+    "  (let* ((b (mk-bytes-loop 129 90 (strbuf-new 129)))\n"
+    "         (e (mk-bytes-loop 24 77 (strbuf-new 24)))\n"
+    "         (m1 (cat (mk-bytes-loop 128 193 (strbuf-new 128)) (bytes-byte 7)))\n"
+    "         (m2 (cat (mk-zero 128) (bytes-byte 3)))\n"
+    "         (r (bytes-modexp-ct-x2 b e m1 b e m2)))\n"
     "    (fx+ n (fxand (sum-bytes r 0 (len r) 0) 1073741823))))\n"
     "(def run-ecc-straus ((n i64)) -> i64\n"
     "  (let* ((st (i64-vec-make 256 0))\n"
@@ -173,6 +188,8 @@
     "      (if (and (vecp r) (eq (at r 0) 'err) (stringp (at r 1))\n"
     "               (fx>= (string-find (at r 1) \"Stack overflow\" 0) 0)) -1 -2))))\n"
     "(export-c \"al_modexp\" run-modexp ((n i64)) -> i64)\n"
+    "(export-c \"al_modexp_x2_ifma\" run-modexp-x2-ifma ((n i64)) -> i64)\n"
+    "(export-c \"al_modexp_x2_fb\" run-modexp-x2-fb ((n i64)) -> i64)\n"
     "(export-c \"al_ecc_straus\" run-ecc-straus ((n i64)) -> i64)\n"
     "(export-c \"al_ecc_copy\" run-ecc-copy ((n i64)) -> i64)\n"
     "(export-c \"al_ecc_fbip\" run-ecc-fbip ((n i64)) -> i64)\n"
@@ -217,10 +234,13 @@
     "#include \"csg.h\"\n"
     "#define CHK(c, msg) do { if (!(c)) { fprintf(stderr, \"FAIL %s\\n\", (msg)); return 1; } } while (0)\n"
     "#ifdef TEST_TC_EDGE\n"
+    "extern char **environ;\n"
+    "extern char **rt_cli_envp;\n"
+    "extern int64_t rt_modexp_hw_probe(void);\n"
     "extern uint64_t rt_lib_eb_peek_tc(void);\n"
     "extern void rt_w1d_crypto_stk_chk(uint64_t need);\n"
     "#endif\n"
-    "static int64_t g_m, g_es, g_ec, g_ef, g_ep, g_ee, g_ag, g_s5, g_b2, g_sv, g_fa;\n"
+    "static int64_t g_m, g_mx1, g_mx2, g_es, g_ec, g_ef, g_ep, g_ee, g_ag, g_s5, g_b2, g_sv, g_fa;\n"
     "static int64_t g_fbip_tag = 424200000000LL;\n"
     "static int is_ovf(int64_t r) { const char *e = alien_last_error(); return r == 0 && e && strstr(e, \"Stack overflow\") != NULL; }\n"
     "static int canary_clean(const unsigned char *b, size_t n) {\n"
@@ -265,6 +285,32 @@
     "  size_t lo = 0;\n"
     "  while (lo < sizeof(buf) && buf[lo] == 0xCC) lo++;\n"
     "  return sizeof(buf) - lo;\n}\n"
+    "static unsigned char g_res_snap[36864];\n"
+    "__attribute__((noinline)) static void res_paint(void) {\n"
+    "  volatile unsigned char b[36864]; for (size_t i = 0; i < sizeof(b); i++) b[i] = 0xCC;\n"
+    "  __asm__ volatile (\"\" : : \"r\"(b) : \"memory\");\n}\n"
+    "__attribute__((noinline)) static void res_snap(void) {\n"
+    "  volatile unsigned char b[36864]; __asm__ volatile (\"\" : : \"r\"(b) : \"memory\");\n"
+    "  for (size_t i = 0; i < sizeof(b); i++) g_res_snap[i] = b[i];\n}\n"
+    "static uint64_t mont_k0_64(uint64_t m0) {\n"
+    "  uint64_t x = 1;\n"
+    "  for (int i = 0; i < 6; i++) x *= 2ULL - m0 * x;\n"
+    "  return 0ULL - x;\n}\n"
+    "__attribute__((noinline)) static int check_modexp_residue(int64_t (*fn)(int64_t), int64_t want) {\n"
+    "  res_paint(); int64_t r = fn(1); res_snap();\n"
+    "  if (r != want || alien_last_error() != NULL) return 0;\n"
+    "  size_t n = sizeof(g_res_snap), deepest = 0;\n"
+    "  for (size_t i = 0; i < n; i++) if (g_res_snap[n - 1 - i] != 0xCC) deepest = i + 1;\n"
+    "  if (deepest > 18000) return 0;\n"
+    "  uint64_t m1 = 0xc1c1c1c1c1c1c107ULL, m2 = 0xb1b1b1b1b1b1b109ULL;\n"
+    "  uint64_t k1_64 = mont_k0_64(m1), k2_64 = mont_k0_64(m2), k3_64 = mont_k0_64(3ULL);\n"
+    "  uint64_t k1_52 = k1_64 & ((1ULL << 52) - 1ULL), k2_52 = k2_64 & ((1ULL << 52) - 1ULL), k3_52 = k3_64 & ((1ULL << 52) - 1ULL);\n"
+    "  for (size_t i = 0; i + 8 <= n; i += 8) {\n"
+    "    uint64_t w; memcpy(&w, &g_res_snap[i], 8);\n"
+    "    if (w == m1 || w == m2 || w == k1_64 || w == k2_64 || w == k3_64 ||\n"
+    "        w == k1_52 || w == k2_52 || w == k3_52) return 0;\n"
+    "  }\n"
+    "  return 1;\n}\n"
     "static int nursery_check_fbip(uint64_t tc, int64_t tag, int expect_mut) {\n"
     "  uint64_t ns = *(uint64_t *)(uintptr_t)(tc + 16), hp = *(uint64_t *)(uintptr_t)(tc + 70016);\n"
     "  if (ns == 0 || hp <= ns || hp - ns > (64ULL << 20)) return 0;\n"
@@ -292,6 +338,8 @@
     "  if (w->pad > 0) { volatile char *sp = __builtin_alloca((size_t)w->pad); memset((void *)sp, 0x5A, (size_t)w->pad); }\n"
     "  int ok = 1;\n"
     "  if (!is_ovf(al_modexp(1))) ok = 0;\n"
+    "  if (!is_ovf(al_modexp_x2_ifma(1))) ok = 0;\n"
+    "  if (!is_ovf(al_modexp_x2_fb(1))) ok = 0;\n"
     "  if (!is_ovf(al_ecc_straus(1))) ok = 0;\n"
     "  if (!is_ovf(al_ecc_copy(1))) ok = 0;\n"
     "  if (!is_ovf(al_ecc_fbip(1))) ok = 0;\n"
@@ -321,6 +369,8 @@
     "static void *w_32k(void *p) {\n"
     "  WA *w = (WA *)p; int ok = 1;\n"
     "  if (!is_ovf(al_modexp(1))) ok = 0;\n"
+    "  if (!is_ovf(al_modexp_x2_ifma(1))) ok = 0;\n"
+    "  if (!is_ovf(al_modexp_x2_fb(1))) ok = 0;\n"
     "  if (al_ecc_straus(1) != g_es || alien_last_error() != NULL) ok = 0;\n"
     "  if (al_ecc_copy(1) != g_ec || alien_last_error() != NULL) ok = 0;\n"
     "  if (al_ecc_fbip(1) != g_ef || alien_last_error() != NULL) ok = 0;\n"
@@ -337,6 +387,8 @@
     "static void *w_64k(void *p) {\n"
     "  WA *w = (WA *)p; int ok = 1;\n"
     "  if (al_modexp(1) != g_m || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_modexp_x2_ifma(1) != g_mx1 || alien_last_error() != NULL) ok = 0;\n"
+    "  if (al_modexp_x2_fb(1) != g_mx2 || alien_last_error() != NULL) ok = 0;\n"
     "  if (al_ecc_straus(1) != g_es || alien_last_error() != NULL) ok = 0;\n"
     "  if (al_ecc_copy(1) != g_ec || alien_last_error() != NULL) ok = 0;\n"
     "  if (al_ecc_fbip(1) != g_ef || alien_last_error() != NULL) ok = 0;\n"
@@ -382,10 +434,12 @@
     "  volatile uint64_t sp_probe = 0; uint64_t cur_sp = (uint64_t)(uintptr_t)&sp_probe;\n"
     "  *slim = cur_sp - 6000; CHK(al_ecc_empty(1) == g_ee && alien_last_error() == NULL, \"empty_at_6k\");\n"
     "  *slim = cur_sp - 6000; CHK(is_ovf(al_modexp(1)), \"tc6k_m\");\n"
+    "  *slim = cur_sp - 6000; CHK(is_ovf(al_modexp_x2_ifma(1)), \"tc6k_mx1\");\n"
+    "  *slim = cur_sp - 6000; CHK(is_ovf(al_modexp_x2_fb(1)), \"tc6k_mx2\");\n"
     "  *slim = cur_sp - 6000; CHK(is_ovf(al_ecc_straus(1)), \"tc6k_es\");\n"
     "  *slim = cur_sp - 6000; CHK(is_ovf(al_ecc_fbip(1)), \"tc6k_ef\");\n"
     "  *slim = cur_sp - 6000; CHK(is_ovf(al_ecc_p384(1)), \"tc6k_ep\");\n"
-    "  int saw_m_ovf = 0, saw_m_ok = 0, saw_e_ovf = 0, saw_e_ok = 0;\n"
+    "  int saw_m_ovf = 0, saw_m_ok = 0, saw_mx2_ovf = 0, saw_mx2_ok = 0, saw_e_ovf = 0, saw_e_ok = 0;\n"
     "  int saw_f_ovf = 0, saw_f_ok = 0, saw_p_ovf = 0, saw_p_ok = 0;\n"
     "  for (uint64_t k = 10240; k <= 22528; k += 64) {\n"
     "    spray_below(); *slim = cur_sp - k;\n"
@@ -393,6 +447,11 @@
     "    size_t touched = measure_touched();\n"
     "    if (alien_last_error() == NULL && r == g_m) { CHK(touched > 14000, \"sweep_modexp_pos\"); saw_m_ok = 1; }\n"
     "    else { CHK(is_ovf(r) && !saw_m_ok && touched < 4096, \"sweep_modexp_pre\"); saw_m_ovf = 1; }\n"
+    "    spray_below(); *slim = cur_sp - k;\n"
+    "    int64_t rx = al_modexp_x2_fb(1);\n"
+    "    size_t tx = measure_touched();\n"
+    "    if (alien_last_error() == NULL && rx == g_mx2) { CHK(tx > 14000 && tx < 18432, \"sweep_mx2_pos\"); saw_mx2_ok = 1; }\n"
+    "    else { CHK(is_ovf(rx) && !saw_mx2_ok && tx < 4096, \"sweep_mx2_pre\"); saw_mx2_ovf = 1; }\n"
     "  }\n"
     "  for (uint64_t k = 3072; k <= 13312; k += 64) {\n"
     "    spray_below(); *slim = cur_sp - k;\n"
@@ -413,7 +472,7 @@
     "      CHK(nursery_check_fbip(tc, tag, 0), \"sweep_fbip_unmod\"); saw_f_ovf = 1;\n"
     "    }\n"
     "  }\n"
-    "  CHK(saw_m_ovf && saw_m_ok && saw_e_ovf && saw_e_ok && saw_p_ovf && saw_p_ok && saw_f_ovf && saw_f_ok, \"sweep_both\");\n"
+    "  CHK(saw_m_ovf && saw_m_ok && saw_mx2_ovf && saw_mx2_ok && saw_e_ovf && saw_e_ok && saw_p_ovf && saw_p_ok && saw_f_ovf && saw_f_ok, \"sweep_both\");\n"
     "  return 0;\n}\n"
     "#endif\n"))
 
@@ -429,8 +488,23 @@
     "  if (pthread_create(&t, &a, fn, &w) != 0) { free(b); return 0; }\n"
     "  pthread_join(t, NULL); pthread_attr_destroy(&a); free(b); return w.ok;\n}\n"
     "int main(void) {\n"
+    "#ifdef TEST_TC_EDGE\n"
+    "  rt_cli_envp = NULL;\n"
+    "  int64_t base_tier = rt_modexp_hw_probe();\n"
+    "  rt_cli_envp = environ;\n"
+    "  { const char *no_mod = getenv(\"ALIEN_NO_HW_MOD\");\n"
+    "    int64_t tier = rt_modexp_hw_probe();\n"
+    "    if (no_mod && no_mod[0] == '1' && no_mod[1] == '\\0') CHK(tier == 1, \"mod_tier_1\");\n"
+    "    else if (no_mod && no_mod[0] == '2' && no_mod[1] == '\\0')\n"
+    "      CHK(base_tier >= 3 ? tier == 3 : tier == 1, \"mod_tier_2\"); }\n"
+    "#endif\n"
     "  CHK(alien_lib_init() == 0, \"init\");\n"
     "  g_m = al_modexp(1); CHK(alien_last_error() == NULL, \"main_m\");\n"
+    "  g_mx1 = al_modexp_x2_ifma(1); CHK(alien_last_error() == NULL, \"main_mx1\");\n"
+    "  g_mx2 = al_modexp_x2_fb(1); CHK(alien_last_error() == NULL, \"main_mx2\");\n"
+    "  CHK(check_modexp_residue(al_modexp, g_m), \"residue_m\");\n"
+    "  CHK(check_modexp_residue(al_modexp_x2_ifma, g_mx1), \"residue_mx1\");\n"
+    "  CHK(check_modexp_residue(al_modexp_x2_fb, g_mx2), \"residue_mx2\");\n"
     "  g_es = al_ecc_straus(1); CHK(alien_last_error() == NULL, \"main_es\");\n"
     "  g_ec = al_ecc_copy(1); CHK(alien_last_error() == NULL, \"main_ec\");\n"
     "  g_ef = al_ecc_fbip(1); CHK(alien_last_error() == NULL, \"main_ef\");\n"
@@ -477,21 +551,25 @@
            (dis (at r 1))
            (chk (csg-sym-body dis "rt_w1d_crypto_stk_chk"))
            (bm (csg-sym-body dis "rt_b_bytes_modexp_ct"))
+           (bm2 (csg-sym-body dis "rt_b_bytes_modexp_ct_x2"))
            (ec (csg-sym-body dis "rt_w1d_ecc_chk"))
            (mr (csg-sym-body dis "rt_w1d_modexp_raw"))
+           (m2r (csg-sym-body dis "rt_w1d_modexp_x2_ifma_run"))
            (ms (csg-sym-body dis "rt_w1d_modexp_scrub_stack"))
            (es (csg-sym-body dis "rt_w1d_ecc_scrub_stack"))
            (ps (csg-sym-body dis "rt_w1d_ecc_p256_straus"))
            (ok (and (fx= (at r 0) 0)
                     (s/contains chk tc-tok) (s/contains chk "test") (s/contains chk "<rt_sb_stack_err>")
                     (s/contains bm "$0x4800") (s/contains bm "<rt_w1d_crypto_stk_chk>")
+                    (s/contains bm2 "$0x4800") (s/contains bm2 "<rt_w1d_crypto_stk_chk>")
                     (s/contains ec "$0x2400") (s/contains ec "<rt_w1d_crypto_stk_chk>")
                     (s/contains dis "<rt_fbip_i64_vec_ecc>\n")
                     (s/contains mr tc-tok) (s/contains mr "jb") (s/contains mr "<rt_sb_stack_err>")
+                    (s/contains m2r tc-tok) (s/contains m2r "jb") (s/contains m2r "<rt_sb_stack_err>")
                     (s/contains ms tc-tok) (s/contains ms "jb") (s/contains ms "<rt_sb_stack_err>")
                     (s/contains es tc-tok) (s/contains es "jb") (s/contains es "<rt_sb_stack_err>")
                     (s/contains ps tc-tok) (s/contains ps "jb") (s/contains ps "<rt_sb_stack_err>"))))
-      (csg-chk st (cat label ": 18K/9K pre-checks, 4 large-alloca TC[504] guards & real rt_fbip_i64_vec_ecc") ok ""))))
+      (csg-chk st (cat label ": 18K/9K pre-checks, 5 large-alloca TC[504] guards & real rt_fbip_i64_vec_ecc") ok ""))))
 
 ;; Verify AArch64 disassembly of 18 KiB/9 KiB pre-checks, large-alloca prologues, and real FBIP ECC call.
 (def- csg-audit-a64-disasm ((st (list i64)) (od (? str)) (obj str)) -> (list i64) (!io !exec)
@@ -501,21 +579,25 @@
            (dis (at r 1))
            (chk (csg-sym-body dis "rt_w1d_crypto_stk_chk"))
            (bm (csg-sym-body dis "rt_b_bytes_modexp_ct"))
+           (bm2 (csg-sym-body dis "rt_b_bytes_modexp_ct_x2"))
            (ec (csg-sym-body dis "rt_w1d_ecc_chk"))
            (mr (csg-sym-body dis "rt_w1d_modexp_raw"))
+           (m2r (csg-sym-body dis "rt_w1d_modexp_x2_ifma_run"))
            (ms (csg-sym-body dis "rt_w1d_modexp_scrub_stack"))
            (es (csg-sym-body dis "rt_w1d_ecc_scrub_stack"))
            (ps (csg-sym-body dis "rt_w1d_ecc_p256_straus"))
            (ok (and (fx= (at r 0) 0)
                     (s/contains chk "[x28, #504]") (s/contains chk "cbz") (s/contains chk "<rt_sb_stack_err>")
                     (s/contains bm "#0x4800") (s/contains bm "<rt_w1d_crypto_stk_chk>")
+                    (s/contains bm2 "#0x4800") (s/contains bm2 "<rt_w1d_crypto_stk_chk>")
                     (s/contains ec "#0x2400") (s/contains ec "<rt_w1d_crypto_stk_chk>")
                     (s/contains dis "<rt_fbip_i64_vec_ecc>\n")
                     (s/contains mr "[x28, #504]") (s/contains mr "b.cs") (s/contains mr "<rt_sb_stack_err>")
+                    (s/contains m2r "[x28, #504]") (s/contains m2r "b.cs") (s/contains m2r "<rt_sb_stack_err>")
                     (s/contains ms "[x28, #504]") (s/contains ms "b.cs") (s/contains ms "<rt_sb_stack_err>")
                     (s/contains es "[x28, #504]") (s/contains es "b.cs") (s/contains es "<rt_sb_stack_err>")
                     (s/contains ps "[x28, #504]") (s/contains ps "b.cs") (s/contains ps "<rt_sb_stack_err>"))))
-      (csg-chk st "aarch64: 18K/9K pre-checks, 4 large-alloca [x28,#504] guards & real rt_fbip_i64_vec_ecc" ok ""))))
+      (csg-chk st "aarch64: 18K/9K pre-checks, 5 large-alloca [x28,#504] guards & real rt_fbip_i64_vec_ecc" ok ""))))
 
 ;; Extract the first `PARITY ...` line from stdout, or "".
 (def- csg-parity-line ((lines (list str))) -> str
@@ -567,10 +649,12 @@
     (csg-core-aln-p1)
     (csg-core-aln-p2)
     "(def w32-modexp-rec ((d i64)) -> i64 (if (fx<= d 0) (run-modexp 1) (fx+ 1 (w32-modexp-rec (fx- d 1)))))\n"
+    "(def w32-modexp-x2-rec ((d i64)) -> i64 (if (fx<= d 0) (run-modexp-x2-fb 1) (fx+ 1 (w32-modexp-x2-rec (fx- d 1)))))\n"
     "(def w32-fbip-rec ((d i64) (tag i64)) -> i64\n"
     "  (if (fx<= d 0) (run-ecc-fbip-tagged tag 1) (fx+ 1 (w32-fbip-rec (fx- d 1) tag))))\n"
     "(def w32-empty-rec ((d i64)) -> i64 (if (fx<= d 0) (run-ecc-empty 1) (fx+ 1 (w32-empty-rec (fx- d 1)))))\n"
     "(export-c \"al_w32_modexp_rec\" w32-modexp-rec ((d i64)) -> i64)\n"
+    "(export-c \"al_w32_modexp_x2_rec\" w32-modexp-x2-rec ((d i64)) -> i64)\n"
     "(export-c \"al_w32_fbip_rec\" w32-fbip-rec ((d i64) (tag i64)) -> i64)\n"
     "(export-c \"al_w32_empty_rec\" w32-empty-rec ((d i64)) -> i64)\n"
     "(export-c \"al_w32_ffi_aes\" run-ffi-aes-gcm ((check-bad-span i64)) -> i64)\n"))
@@ -618,8 +702,9 @@
     "      if (expectMut) { if (l0 !== 1123446789n) throw new Error('expected FBIP mutation, got ' + l0); }\n"
     "      else { if (l0 !== 135792468n || l1 !== 246813579n || l2 !== 357924681n || l3 !== 468135792n) throw new Error('partial FBIP mutation: ' + l0); }\n"
     "    }\n  }\n  return found;\n};\n"
-    "let dm = -1, de = -1, tag = 919100000000n;\n"
+    "let dm = -1, dm2 = -1, de = -1, tag = 919100000000n;\n"
     "for (let d = 0; d < 400; d++) { e.al_w32_modexp_rec(BigInt(d)); if (lastErr().includes('Stack overflow')) { dm = d; break; } }\n"
+    "for (let d = 0; d < 400; d++) { e.al_w32_modexp_x2_rec(BigInt(d)); if (lastErr().includes('Stack overflow')) { dm2 = d; break; } }\n"
     "for (let d = 0; d < 400; d++) {\n"
     "  tag += 1n; const r = e.al_w32_fbip_rec(BigInt(d), tag); const err = lastErr();\n"
     "  if (err.includes('Stack overflow')) {\n"
@@ -629,14 +714,14 @@
     "  }\n"
     "  if (r !== 1123446789n + BigInt(d) || scanTag(tag, true) !== 1) throw new Error('unexpected Wasm32 fbip pass at d=' + d);\n"
     "}\n"
-    "if (!(dm > 0 && de > dm)) throw new Error('bad Wasm32 cutoffs dm=' + dm + ' de=' + de);\n"
+    "if (!(dm > 0 && dm2 > 0 && Math.abs(dm - dm2) <= 4 && de > dm)) throw new Error('bad Wasm32 cutoffs dm=' + dm + ' dm2=' + dm2 + ' de=' + de);\n"
     "const em = e.al_w32_empty_rec(BigInt(de));\n"
     "if (em !== 78n + BigInt(de) || lastErr() !== '') throw new Error('Wasm32 empty-range failed at de=' + de + ' err=' + lastErr());\n"
     "tag += 1n;\n"
     "if (e.al_w32_fbip_rec(0n, tag) !== 1123446789n || lastErr() !== '') throw new Error('Wasm32 post-trap recovery failed');\n"
     "const fa = e.al_w32_ffi_aes(1n);\n"
     "if (fa < 0n || lastErr() !== '') throw new Error('Wasm32 boxed FFI AES/span check failed: ' + fa + ' ' + lastErr());\n"
-    "console.log('W32_GUARD_OK dm=' + dm + ' de=' + de + ' fa=' + fa);\n"))
+    "console.log('W32_GUARD_OK dm=' + dm + ' dm2=' + dm2 + ' de=' + de + ' fa=' + fa);\n"))
 
 ;; Run Wasm32 `--lib --wasm-stack-size 128` low-headroom pre-entry trap & zero-partial-FBIP-mutation check.
 (def- csg-run-w32-guard ((st (list i64)) (alien str) (dir str) (node (? str))) -> (list i64) (!io !fs !fs-ro !exec)
@@ -715,30 +800,51 @@
       (let* ((h-gs (sh/path-join dir "host_gs"))
              (h-r15 (sh/path-join dir "host_r15"))
              (oc (sh/which "objcopy"))
-             (have-oc (and (not (null oc))
-                           (fx= (at (sh/exec-cmd (list oc "--globalize-symbol=rt_lib_eb_peek_tc"
-                                                       "--globalize-symbol=rt_w1d_crypto_stk_chk" o-gs) "") 0) 0)
-                           (fx= (at (sh/exec-cmd (list oc "--globalize-symbol=rt_lib_eb_peek_tc"
-                                                       "--globalize-symbol=rt_w1d_crypto_stk_chk" o-r15) "") 0) 0)))
-             (s0 (if have-oc st (csg-skip st "live direct stk_chk + boundary sweep probe" "objcopy not found")))
+             (oc1 (if (null oc) (vec 0 "" "")
+                    (sh/exec-cmd (list oc "--globalize-symbol=rt_lib_eb_peek_tc"
+                                       "--globalize-symbol=rt_w1d_crypto_stk_chk"
+                                       "--globalize-symbol=rt_cli_envp"
+                                       "--globalize-symbol=rt_modexp_hw_probe" o-gs) "")))
+             (oc2 (if (null oc) (vec 0 "" "")
+                    (sh/exec-cmd (list oc "--globalize-symbol=rt_lib_eb_peek_tc"
+                                       "--globalize-symbol=rt_w1d_crypto_stk_chk"
+                                       "--globalize-symbol=rt_cli_envp"
+                                       "--globalize-symbol=rt_modexp_hw_probe" o-r15) "")))
+             (have-oc (and (not (null oc)) (fx= (at oc1 0) 0) (fx= (at oc2 0) 0)))
+             (s0 (cond ((null oc) (csg-skip st "live direct stk_chk + boundary sweep probe" "objcopy not found"))
+                       (have-oc st)
+                       (t (csg-chk st "objcopy globalizes stack-guard probe symbols" nil (cat (at oc1 2) (at oc2 2))))))
              (df (if have-oc "-DTEST_TC_EDGE=1" "-DTEST_TC_EDGE_OFF=1"))
-             (lg (sh/exec-cmd (list gcc "-O2" df "-DTEST_TC_GS=1" (cat "-I" dir) hc o-gs "-lpthread" "-o" h-gs) ""))
-             (lr (sh/exec-cmd (list gcc "-O2" df "-DTEST_TC_R15=1" (cat "-I" dir) hc o-r15 "-lpthread" "-o" h-r15) ""))
+             (lg (sh/exec-cmd (list gcc "-O2" "-fno-stack-protector" df "-DTEST_TC_GS=1" (cat "-I" dir) hc o-gs "-lpthread" "-o" h-gs) ""))
+             (lr (sh/exec-cmd (list gcc "-O2" "-fno-stack-protector" df "-DTEST_TC_R15=1" (cat "-I" dir) hc o-r15 "-lpthread" "-o" h-r15) ""))
              (s1 (csg-chk s0 "gcc links x86-64 gs + r15 pthread canary/sweep hosts"
                    (and (fx= (at lg 0) 0) (fx= (at lr 0) 0)) (cat (at lg 2) (at lr 2))))
-             (rg (if (fx= (at lg 0) 0) (sh/exec-cmd (list h-gs) "") (vec 1 "" "")))
-             (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list h-r15) "") (vec 1 "" "")))
+             (rg (if (fx= (at lg 0) 0) (sh/exec-cmd (list "env" "-u" "ALIEN_NO_HW_MOD" h-gs) "") (vec 1 "" "")))
+             (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list "env" "-u" "ALIEN_NO_HW_MOD" h-r15) "") (vec 1 "" "")))
+             (rm2 (if (and have-oc (fx= (at lg 0) 0)) (sh/exec-cmd (list "env" "ALIEN_NO_HW_MOD=2" h-gs) "") (vec 1 "" "")))
+             (rm1 (if (and have-oc (fx= (at lg 0) 0)) (sh/exec-cmd (list "env" "ALIEN_NO_HW_MOD=1" h-gs) "") (vec 1 "" "")))
              (rsw (if (fx= (at lg 0) 0)
-                    (sh/exec-cmd (list "/bin/sh" "-c" "ALIEN_NO_HW_AEAD=1 exec \"$1\"" "--" h-gs) "")
+                    (sh/exec-cmd (list "env" "ALIEN_NO_HW_AEAD=1" h-gs) "")
                     (vec 1 "" "")))
              (pg (csg-parity-line (s/split-lines (at rg 1))))
              (pr (csg-parity-line (s/split-lines (at rr 1))))
+             (pm2 (csg-parity-line (s/split-lines (at rm2 1))))
+             (pm1 (csg-parity-line (s/split-lines (at rm1 1))))
              (psw (csg-parity-line (s/split-lines (at rsw 1))))
-             (s2 (csg-chk s1 "x86-64 gs: 16K(4 pads AES/SHA512/BLAKE2b/empty), 32K, 64K, direct stk_chk, 0xCC sweep & FBIP"
+             (s2 (csg-chk s1 "x86-64 gs (IFMA52/auto): 16K/32K/64K, direct stk_chk, 0xCC sweep, modexp/k0 residue & FBIP"
                    (and (fx= (at rg 0) 0) (fx> (len pg) 0)) (cat (at rg 1) (at rg 2))))
-             (s3 (csg-chk s2 "x86-64 r15: 16K(4 pads AES/SHA512/BLAKE2b/empty), 32K, 64K, direct stk_chk, 0xCC sweep & FBIP"
+             (s3 (csg-chk s2 "x86-64 r15 (IFMA52/auto): 16K/32K/64K, direct stk_chk, 0xCC sweep, modexp/k0 residue & FBIP"
                    (and (fx= (at rr 0) 0) (equal pr pg)) (cat (at rr 1) (at rr 2))))
-             (s4 (csg-chk s3 "x86-64 gs (ALIEN_NO_HW_AEAD=1): 16K 4-pad SW AES-GCM + rt_w1d_aes_scrub_stack canary clean"
+             (s3b (cond (have-oc
+                          (csg-chk s3 "x86-64 gs (ALIEN_NO_HW_MOD=2 BMI2+ADX & =1 SW): 16K/32K/64K + modexp/k0 dead-stack residue"
+                            (and (fx= (at rm2 0) 0) (equal pm2 pg) (fx= (at rm1 0) 0) (equal pm1 pg))
+                            (cat (at rm2 1) (at rm2 2) (at rm1 1) (at rm1 2))))
+                        ((null oc)
+                          (csg-skip s3 "x86-64 gs (ALIEN_NO_HW_MOD=2 BMI2+ADX & =1 SW) modexp/k0 residue" "objcopy not found"))
+                        (t
+                          (csg-chk s3 "x86-64 gs (ALIEN_NO_HW_MOD=2 BMI2+ADX & =1 SW) modexp/k0 residue"
+                            nil "objcopy failed to globalize rt_cli_envp / rt_modexp_hw_probe"))))
+             (s4 (csg-chk s3b "x86-64 gs (ALIEN_NO_HW_AEAD=1): 16K 4-pad SW AES-GCM + rt_w1d_aes_scrub_stack canary clean"
                    (and (fx= (at rsw 0) 0) (equal psw pg)) (cat (at rsw 1) (at rsw 2)))))
         (cons s4 pg)))))
 

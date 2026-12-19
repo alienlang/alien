@@ -1,0 +1,368 @@
+#!/usr/bin/env alien-run
+;;; bench/crypto/run_modexp.aln -- Reproducible constant-time modular exponentiation benchmark:
+;;; Alien `bytes-modexp-ct` / `bytes-modexp-ct-x2` (IFMA52, BMI2+ADX, SW) vs linked OpenSSL
+;;; `BN_mod_exp_mont_consttime` / `BN_mod_exp_mont_consttime_x2` (both fresh and precomputed BN_MONT_CTX)
+;;; across 1x 1024-bit, 2x 1024-bit (RSA-2048 CRT), 1x 2048-bit, and 2x 2048-bit (RSA-4096 CRT).
+;;; Usage: ./bench/crypto/run_modexp.aln <scratch-dir> <cpu-pin> [rounds] [--out-json <path>]
+
+(import bench :as b)
+(import sh :as sh)
+(import str :as s)
+
+;; Run a checked command and return stdout, aborting on nonzero exit.
+(def- step ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat "modexp bench command failed: " (str argv) "\n" (at r 1) (at r 2))))))
+
+;; Require an external command on PATH before starting compilation or timing.
+(def- require-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((p (sh/which name)))
+    (if (null p)
+      (error (cat "modexp bench missing required tool: " name))
+      p)))
+
+;; Parse one positive f64 string.
+(def- parse-f64 ((raw str)) -> f64
+  (let ((v (car (parse-lisp raw))))
+    (cond ((f64p v) v) ((integerp v) (f64 v)) (t (error (cat "invalid f64: " raw))))))
+
+;; Parse a strictly positive integer argument, failing loudly on non-integer or non-positive input.
+(def- parse-pos-int ((raw str) (label str)) -> i64
+  (let ((ps (parse-lisp raw)))
+    (if (and (pairp ps) (null (cdr ps)) (integerp (car ps)) (fx> (int (car ps)) 0))
+      (int (car ps))
+      (error (cat label " must be a positive integer, got: " raw)))))
+
+;; Parse a non-negative integer argument, failing loudly on non-integer or negative input.
+(def- parse-nonneg-int ((raw str) (label str)) -> i64
+  (let ((ps (parse-lisp raw)))
+    (if (and (pairp ps) (null (cdr ps)) (integerp (car ps)) (fx>= (int (car ps)) 0))
+      (int (car ps))
+      (error (cat label " must be a non-negative integer, got: " raw)))))
+
+;; Compute exact f64 median via `lib/bench.aln` (O(n) introselect + average of middle pair on even counts).
+(def- med-f64 ((xs (list f64))) -> f64
+  (let ((m (b/median-f64 xs)))
+    (if (null m) (error "empty sample list for median") (f64 m))))
+
+;; Escape double quotes and backslashes for safe JSON string literals.
+(def- json-esc-loop ((raw str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((c (byte raw i)))
+      (cond
+        ((fx= c 34) (json-esc-loop raw (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+        ((fx= c 92) (json-esc-loop raw (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+        ((fx< c 32) (json-esc-loop raw (fx+ i 1) n (strbuf-push-byte! sb 32)))
+        (t (json-esc-loop raw (fx+ i 1) n (strbuf-push-byte! sb c)))))))
+
+;; Escape a runtime-measured metadata string for JSON output.
+(def- json-esc ((raw str)) -> str
+  (json-esc-loop raw 0 (len raw) (strbuf-new (len raw))))
+
+;; Find the first `model name` line from `/proc/cpuinfo` lines.
+(def- cpuinfo-model ((lines (list str))) -> str
+  (if (null lines)
+    ""
+    (let ((ln (car lines)))
+      (if (s/starts-with ln "model name")
+        (let ((colon (s/index-of ln ":")))
+          (if (fx>= colon 0) (s/trim (sub ln (fx+ colon 1) (len ln))) ""))
+        (cpuinfo-model (cdr lines))))))
+
+;; Detect measured host CPU model and architecture dynamically.
+(def- detect-host-cpu () -> str (!fs-ro !exec)
+  (let* ((arch (s/trim (step (list "uname" "-m"))))
+         (model (if (sh/file-p "/proc/cpuinfo")
+                  (cpuinfo-model (s/split-lines (read-file "/proc/cpuinfo")))
+                  "")))
+    (if (fx> (len model) 0) (cat model " (" arch ")") arch)))
+
+;; Alien benchmark runner source covering all 4 workloads with SHA-256 digest parity output.
+(def- alien-bench-src () -> str
+  (cat
+    "(import crypto :as c)\n"
+    "(def- mk-vec ((n i64) (seed i64) (i i64) (sb !strbuf)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (let* ((v (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))\n"
+    "           (b (fxand (fxshr v 16) 255))\n"
+    "           (b1 (if (fx= i 0) (fxor b 128) (if (fx= i (fx- n 1)) (fxor b 1) b))))\n"
+    "      (mk-vec n v (fx+ i 1) (strbuf-push-byte! sb b1)))))\n"
+    "(def- loop-1x ((n i64) (b str) (e str) (m str) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc (loop-1x (fx- n 1) b e m (fx+ acc (byte (bytes-modexp-ct b e m) 0)))))\n"
+    "(def- loop-2x ((n i64) (b1 str) (e1 str) (m1 str) (b2 str) (e2 str) (m2 str) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc (loop-2x (fx- n 1) b1 e1 m1 b2 e2 m2 (fx+ acc (byte (bytes-modexp-ct-x2 b1 e1 m1 b2 e2 m2) 0)))))\n"
+    "(def- time-1x ((lbl str) (iters i64) (b str) (e str) (m str)) -> i64 !io\n"
+    "  (let* ((_w (loop-1x 20 b e m 0)) (t0 (sys-time-ns)) (a (loop-1x iters b e m 0)) (t1 (sys-time-ns))\n"
+    "         (us (f64/ (f64 (fx- t1 t0)) (f64* (f64 iters) 1000.0)))\n"
+    "         (dg (c/hex-encode (sha256 (bytes-modexp-ct b e m)))))\n"
+    "    (print (cat \"ROW \" lbl \" \" (str us) \" \" dg)) a))\n"
+    "(def- time-2x ((lbl str) (iters i64) (b1 str) (e1 str) (m1 str) (b2 str) (e2 str) (m2 str)) -> i64 !io\n"
+    "  (let* ((_w (loop-2x 20 b1 e1 m1 b2 e2 m2 0)) (t0 (sys-time-ns)) (a (loop-2x iters b1 e1 m1 b2 e2 m2 0)) (t1 (sys-time-ns))\n"
+    "         (us (f64/ (f64 (fx- t1 t0)) (f64* (f64 iters) 1000.0)))\n"
+    "         (dg (c/hex-encode (sha256 (bytes-modexp-ct-x2 b1 e1 m1 b2 e2 m2)))))\n"
+    "    (print (cat \"ROW \" lbl \" \" (str us) \" \" dg)) a))\n"
+    "(def main () -> i64 !io\n"
+    "  (let* ((b1 (mk-vec 128 11 0 (strbuf-new 128))) (e1 (mk-vec 128 23 0 (strbuf-new 128)))\n"
+    "         (m1 (mk-vec 128 37 0 (strbuf-new 128))) (b2 (mk-vec 128 53 0 (strbuf-new 128)))\n"
+    "         (e2 (mk-vec 128 71 0 (strbuf-new 128))) (m2 (mk-vec 128 89 0 (strbuf-new 128)))\n"
+    "         (b4a (mk-vec 256 101 0 (strbuf-new 256))) (e4a (mk-vec 256 103 0 (strbuf-new 256)))\n"
+    "         (m4a (mk-vec 256 107 0 (strbuf-new 256))) (b4b (mk-vec 256 109 0 (strbuf-new 256)))\n"
+    "         (e4b (mk-vec 256 113 0 (strbuf-new 256))) (m4b (mk-vec 256 127 0 (strbuf-new 256)))\n"
+    "         (s1 (time-1x \"modexp_1x1024\" 400 b1 e1 m1))\n"
+    "         (s2 (time-2x \"modexp_2x1024_crt\" 400 b1 e1 m1 b2 e2 m2))\n"
+    "         (s3 (time-1x \"modexp_1x2048\" 120 b4a e4a m4a))\n"
+    "         (s4 (time-2x \"modexp_2x2048_crt\" 80 b4a e4a m4a b4b e4b m4b)))\n"
+    "    (fxand (fx+ s1 (fx+ s2 (fx+ s3 s4))) 1)))\n"))
+
+;; Minimal Alien `--lib` source exposing `rt_modexp_hw_probe` so the harness verifies actual tier selection.
+(def- tier-probe-aln-src () -> str
+  (cat
+    "(def dummy-me () -> i64 (len (bytes-modexp-ct \"a\" \"b\" \"c\")))\n"
+    "(export-c \"al_dummy_me\" dummy-me () -> i64)\n"))
+
+;; C driver calling Alien's own `rt_modexp_hw_probe()` with live `environ` to verify exact runtime tier (`7`/`3`/`1`).
+(def- tier-probe-c-src () -> str
+  (cat
+    "#include <stdio.h>\n#include <stdint.h>\n"
+    "extern char **environ;\n"
+    "extern char **rt_cli_envp;\n"
+    "extern int64_t rt_modexp_hw_probe(void);\n"
+    "int main(void) { rt_cli_envp = environ; printf(\"%lld\\n\", (long long)rt_modexp_hw_probe()); return 0; }\n"))
+
+;; Linked OpenSSL C baseline source (same deterministic vectors + SHA-256 digest parity + linked OpenSSL version).
+(def- ossl-bench-src () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <time.h>\n"
+    "#include <openssl/bn.h>\n#include <openssl/sha.h>\n#include <openssl/crypto.h>\n#include <openssl/opensslv.h>\n"
+    "#define OCHK(cond, msg) do { if (!(cond)) { fprintf(stderr, \"OpenSSL check failed: %s\\n\", (msg)); exit(1); } } while (0)\n"
+    "static uint64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec*1000000000ULL + ts.tv_nsec; }\n"
+    "static void mk_vec(unsigned char *o, int n, uint64_t seed) {\n"
+    "  for (int i = 0; i < n; i++) {\n"
+    "    seed = (seed * 1103515245ULL + 12345ULL) & 2147483647ULL;\n"
+    "    unsigned char b = (unsigned char)((seed >> 16) & 255);\n"
+    "    if (i == 0) b |= 128; else if (i == n - 1) b |= 1;\n"
+    "    o[i] = b;\n  }\n}\n"
+    "static void print_sha(const unsigned char *buf, size_t n) {\n"
+    "  unsigned char d[32]; OCHK(SHA256(buf, n, d) != NULL, \"sha256\");\n"
+    "  for (int i = 0; i < 32; i++) printf(\"%02x\", d[i]);\n}\n"
+    "static void run_1x(const char *lbl, int iters, int n, const unsigned char *bb, const unsigned char *eb, const unsigned char *mb) {\n"
+    "  BN_CTX *ctx = BN_CTX_new(); BIGNUM *b = BN_bin2bn(bb, n, NULL), *e = BN_bin2bn(eb, n, NULL), *m = BN_bin2bn(mb, n, NULL);\n"
+    "  BIGNUM *rf = BN_new(), *rp = BN_new(); BN_MONT_CTX *mc = BN_MONT_CTX_new();\n"
+    "  OCHK(ctx && b && e && m && rf && rp && mc, \"alloc_1x\");\n"
+    "  OCHK(BN_MONT_CTX_set(mc, m, ctx) == 1, \"mont_set_1x\");\n"
+    "  for (int i = 0; i < 20; i++) OCHK(BN_mod_exp_mont_consttime(rf, b, e, m, ctx, NULL) == 1, \"warm_1x\");\n"
+    "  uint64_t t0 = now_ns(); for (int i = 0; i < iters; i++) OCHK(BN_mod_exp_mont_consttime(rf, b, e, m, ctx, NULL) == 1, \"fresh_1x\"); uint64_t t1 = now_ns();\n"
+    "  uint64_t t2 = now_ns(); for (int i = 0; i < iters; i++) OCHK(BN_mod_exp_mont_consttime(rp, b, e, m, ctx, mc) == 1, \"pre_1x\"); uint64_t t3 = now_ns();\n"
+    "  unsigned char out_f[512], out_p[512];\n"
+    "  OCHK(BN_bn2binpad(rf, out_f, n) == n && BN_bn2binpad(rp, out_p, n) == n, \"pad_1x\");\n"
+    "  OCHK(memcmp(out_f, out_p, (size_t)n) == 0, \"fresh_pre_eq_1x\");\n"
+    "  printf(\"ROW %s %.4f %.4f \", lbl, (double)(t1-t0)/(iters*1000.0), (double)(t3-t2)/(iters*1000.0));\n"
+    "  print_sha(out_f, (size_t)n); printf(\" \"); print_sha(out_p, (size_t)n); printf(\"\\n\");\n"
+    "  BN_MONT_CTX_free(mc); BN_free(rf); BN_free(rp); BN_free(b); BN_free(e); BN_free(m); BN_CTX_free(ctx);\n}\n"
+    "static void run_2x(const char *lbl, int iters, int n, const unsigned char *b1b, const unsigned char *e1b, const unsigned char *m1b,\n"
+    "                   const unsigned char *b2b, const unsigned char *e2b, const unsigned char *m2b) {\n"
+    "  BN_CTX *ctx = BN_CTX_new(); BIGNUM *b1 = BN_bin2bn(b1b, n, NULL), *e1 = BN_bin2bn(e1b, n, NULL), *m1 = BN_bin2bn(m1b, n, NULL);\n"
+    "  BIGNUM *b2 = BN_bin2bn(b2b, n, NULL), *e2 = BN_bin2bn(e2b, n, NULL), *m2 = BN_bin2bn(m2b, n, NULL);\n"
+    "  BIGNUM *r1f = BN_new(), *r2f = BN_new(), *r1p = BN_new(), *r2p = BN_new();\n"
+    "  BN_MONT_CTX *mc1 = BN_MONT_CTX_new(), *mc2 = BN_MONT_CTX_new();\n"
+    "  OCHK(ctx && b1 && e1 && m1 && b2 && e2 && m2 && r1f && r2f && r1p && r2p && mc1 && mc2, \"alloc_2x\");\n"
+    "  OCHK(BN_MONT_CTX_set(mc1, m1, ctx) == 1 && BN_MONT_CTX_set(mc2, m2, ctx) == 1, \"mont_set_2x\");\n"
+    "  for (int i = 0; i < 20; i++) OCHK(BN_mod_exp_mont_consttime_x2(r1f, b1, e1, m1, NULL, r2f, b2, e2, m2, NULL, ctx) == 1, \"warm_2x\");\n"
+    "  uint64_t t0 = now_ns(); for (int i = 0; i < iters; i++) OCHK(BN_mod_exp_mont_consttime_x2(r1f, b1, e1, m1, NULL, r2f, b2, e2, m2, NULL, ctx) == 1, \"fresh_2x\"); uint64_t t1 = now_ns();\n"
+    "  uint64_t t2 = now_ns(); for (int i = 0; i < iters; i++) OCHK(BN_mod_exp_mont_consttime_x2(r1p, b1, e1, m1, mc1, r2p, b2, e2, m2, mc2, ctx) == 1, \"pre_2x\"); uint64_t t3 = now_ns();\n"
+    "  unsigned char out_f[1024], out_p[1024];\n"
+    "  OCHK(BN_bn2binpad(r1f, out_f, n) == n && BN_bn2binpad(r2f, out_f + n, n) == n, \"pad_2x_f\");\n"
+    "  OCHK(BN_bn2binpad(r1p, out_p, n) == n && BN_bn2binpad(r2p, out_p + n, n) == n, \"pad_2x_p\");\n"
+    "  OCHK(memcmp(out_f, out_p, (size_t)(2*n)) == 0, \"fresh_pre_eq_2x\");\n"
+    "  printf(\"ROW %s %.4f %.4f \", lbl, (double)(t1-t0)/(iters*1000.0), (double)(t3-t2)/(iters*1000.0));\n"
+    "  print_sha(out_f, (size_t)(2*n)); printf(\" \"); print_sha(out_p, (size_t)(2*n)); printf(\"\\n\");\n"
+    "  BN_MONT_CTX_free(mc1); BN_MONT_CTX_free(mc2); BN_free(r1f); BN_free(r2f); BN_free(r1p); BN_free(r2p); BN_free(b1); BN_free(e1); BN_free(m1); BN_free(b2); BN_free(e2); BN_free(m2); BN_CTX_free(ctx);\n}\n"
+    "int main(void) {\n"
+    "  unsigned char b1[128], e1[128], m1[128], b2[128], e2[128], m2[128], b4a[256], e4a[256], m4a[256], b4b[256], e4b[256], m4b[256];\n"
+    "  printf(\"META_OPENSSL %s\\n\", OpenSSL_version(OPENSSL_VERSION));\n"
+    "  mk_vec(b1,128,11); mk_vec(e1,128,23); mk_vec(m1,128,37); mk_vec(b2,128,53); mk_vec(e2,128,71); mk_vec(m2,128,89);\n"
+    "  mk_vec(b4a,256,101); mk_vec(e4a,256,103); mk_vec(m4a,256,107); mk_vec(b4b,256,109); mk_vec(e4b,256,113); mk_vec(m4b,256,127);\n"
+    "  run_1x(\"modexp_1x1024\", 400, 128, b1, e1, m1);\n"
+    "  run_2x(\"modexp_2x1024_crt\", 400, 128, b1, e1, m1, b2, e2, m2);\n"
+    "  run_1x(\"modexp_1x2048\", 120, 256, b4a, e4a, m4a);\n"
+    "  run_2x(\"modexp_2x2048_crt\", 80, 256, b4a, e4a, m4a, b4b, e4b, m4b);\n"
+    "  return 0;\n}\n"))
+
+;; Extract linked OpenSSL version from `META_OPENSSL ...` output lines.
+(def- extract-ossl-ver ((lines (list str))) -> str
+  (if (null lines)
+    (error "missing META_OPENSSL line from linked OpenSSL binary")
+    (let ((ln (s/trim (car lines))))
+      (if (s/starts-with ln "META_OPENSSL ")
+        (s/trim (sub ln 13 (len ln)))
+        (extract-ossl-ver (cdr lines))))))
+
+;; Verify Alien's compiled `rt_modexp_hw_probe()` selects exact tiers `7` (IFMA52), `3` (BMI2+ADX), and `1` (SW).
+(def- verify-hw-tiers ((dir str) (alien str) (gcc str) (objcopy str)) -> i64 (!fs !exec)
+  (let* ((psrc (sh/path-join dir "tier_probe.aln"))
+         (pobj (sh/path-join dir "tier_probe.o"))
+         (pc (sh/path-join dir "tier_probe.c"))
+         (pbin (sh/path-join dir "tier_probe")))
+    (write-file psrc (tier-probe-aln-src))
+    (write-file pc (tier-probe-c-src))
+    (step (list alien "--strict-types" "-O2" "--lib" "--file" psrc "--out-obj" pobj))
+    (step (list objcopy "--globalize-symbol=rt_modexp_hw_probe" "--globalize-symbol=rt_cli_envp" pobj))
+    (step (list gcc "-O2" pc pobj "-lpthread" "-o" pbin))
+    (let ((t-ifma (s/trim (step (list "env" "-u" "ALIEN_NO_HW_MOD" pbin))))
+          (t-bmi2 (s/trim (step (list "env" "ALIEN_NO_HW_MOD=2" pbin))))
+          (t-sw (s/trim (step (list "env" "ALIEN_NO_HW_MOD=1" pbin)))))
+      (if (not (equal t-ifma "7"))
+        (error (cat "expected IFMA52 tier 7 with ALIEN_NO_HW_MOD unset, got tier " t-ifma
+                    " (host lacks AVX-512F+DQ+IFMA+VL or probe failed)")))
+      (if (not (equal t-bmi2 "3"))
+        (error (cat "expected BMI2+ADX tier 3 with ALIEN_NO_HW_MOD=2, got tier " t-bmi2)))
+      (if (not (equal t-sw "1"))
+        (error (cat "expected SW tier 1 with ALIEN_NO_HW_MOD=1, got tier " t-sw)))
+      7)))
+
+;; Parse Alien `ROW <name> <us> <sha256>` lines into map `name -> (us . sha256)`.
+(def- parse-alien-out ((lines (list str)) (m (map str (pair f64 str)))) -> (map str (pair f64 str))
+  (if (null lines) m
+    (let ((ln (s/trim (car lines))))
+      (if (s/starts-with ln "ROW ")
+        (let ((ps (s/split-ws ln)))
+          (parse-alien-out (cdr lines) (put m (nth 1 ps) (cons (parse-f64 (nth 2 ps)) (nth 3 ps)))))
+        (parse-alien-out (cdr lines) m)))))
+
+;; Parse OpenSSL `ROW <name> <fresh_us> <precomp_us> <sha_fresh> <sha_pre>` lines, checking fresh == precomp digest.
+(def- parse-ossl-out ((lines (list str)) (m (map str vec))) -> (map str vec)
+  (if (null lines) m
+    (let ((ln (s/trim (car lines))))
+      (if (s/starts-with ln "ROW ")
+        (let* ((ps (s/split-ws ln))
+               (df (nth 4 ps))
+               (dp (nth 5 ps)))
+          (if (not (equal df dp))
+            (error (cat "OpenSSL fresh vs precomp SHA-256 mismatch on " (nth 1 ps) ": " df " vs " dp))
+            (parse-ossl-out (cdr lines)
+              (put m (nth 1 ps) (vec (parse-f64 (nth 2 ps)) (parse-f64 (nth 3 ps)) df)))))
+        (parse-ossl-out (cdr lines) m)))))
+
+;; Append one value per key from `src` onto list-valued map `acc` while verifying SHA-256 parity against `ref`.
+(def- accum-alien ((ks (list str)) (src (map str (pair f64 str))) (ref (map str vec))
+                   (acc (map str (list f64)))) -> (map str (list f64))
+  (if (null ks) acc
+    (let* ((k (car ks))
+           (pr (get src k))
+           (want (str (at (get ref k) 2))))
+      (if (not (equal (cdr pr) want))
+        (error (cat "SHA-256 parity mismatch on " k ": got " (cdr pr) " want " want))
+        (accum-alien (cdr ks) src ref (put acc k (cons (car pr) (if (has acc k) (get acc k) nil))))))))
+
+;; Append OpenSSL fresh/precomp values onto `(cons fresh-map precomp-map)` while verifying round-to-round digest parity.
+(def- accum-ossl ((ks (list str)) (src (map str vec)) (ref (map str vec))
+                  (af (map str (list f64))) (ap (map str (list f64)))) -> (pair (map str (list f64)) (map str (list f64)))
+  (if (null ks) (cons af ap)
+    (let* ((k (car ks)) (v (get src k)) (want (str (at (get ref k) 2))))
+      (if (not (equal (str (at v 2)) want))
+        (error (cat "OpenSSL round-to-round SHA-256 mismatch on " k ": got " (str (at v 2)) " want " want))
+        (accum-ossl (cdr ks) src ref
+          (put af k (cons (f64 (at v 0)) (if (has af k) (get af k) nil)))
+          (put ap k (cons (f64 (at v 1)) (if (has ap k) (get ap k) nil))))))))
+
+;; Run `rem` interleaved rounds pinned to `pin`, returning `(vec ifma bmi2 sw ossl-fresh ossl-precomp ossl-ver)`.
+(def- run-rounds ((rem i64) (pin str) (abin str) (obin str) (ks (list str)) (over str)
+                  (ref (map str vec)) (mi (map str (list f64))) (mb (map str (list f64)))
+                  (ms (map str (list f64))) (of (map str (list f64))) (op (map str (list f64)))) -> vec !exec
+  (if (fx<= rem 0)
+    (vec mi mb ms of op over)
+    (let* ((o-lines (s/split-lines (step (list "env" "-u" "ALIEN_NO_HW_MOD" "taskset" "-c" pin obin))))
+           (over1 (if (fx= (len over) 0) (extract-ossl-ver o-lines) over))
+           (r-o (parse-ossl-out o-lines (map)))
+           (r-i (parse-alien-out (s/split-lines (step (list "env" "-u" "ALIEN_NO_HW_MOD" "taskset" "-c" pin abin "--call" "main"))) (map)))
+           (r-b (parse-alien-out (s/split-lines (step (list "env" "ALIEN_NO_HW_MOD=2" "taskset" "-c" pin abin "--call" "main"))) (map)))
+           (r-s (parse-alien-out (s/split-lines (step (list "env" "ALIEN_NO_HW_MOD=1" "taskset" "-c" pin abin "--call" "main"))) (map)))
+           (ref1 (if (fx= (map-len ref) 0) r-o ref))
+           (op2 (accum-ossl ks r-o ref1 of op)))
+      (run-rounds (fx- rem 1) pin abin obin ks over1 ref1
+        (accum-alien ks r-i ref1 mi)
+        (accum-alien ks r-b ref1 mb)
+        (accum-alien ks r-s ref1 ms)
+        (car op2) (cdr op2)))))
+
+;; Format one JSON workload row and print concise human-readable line.
+(def- fmt-row ((k str) (res vec) (last-p bool)) -> str !io
+  (let* ((ui (med-f64 (get (at res 0) k)))
+         (ub (med-f64 (get (at res 1) k)))
+         (us (med-f64 (get (at res 2) k)))
+         (uf (med-f64 (get (at res 3) k)))
+         (up (med-f64 (get (at res 4) k)))
+         (sf (f64/ uf ui))
+         (sp (f64/ up ui)))
+    (print (cat "- " k ": Alien IFMA52 " (s/fmt-f64-1 ui) " us (BMI2+ADX " (s/fmt-f64-1 ub)
+                " us, SW " (s/fmt-f64-1 us) " us) vs OpenSSL " (s/fmt-f64-1 uf) " us fresh / "
+                (s/fmt-f64-1 up) " us precomp (" (s/fmt-f64-2 sf) "x / " (s/fmt-f64-2 sp) "x)"))
+    (cat "    \"" k "\": {\"unit\": \"us/op\", \"alien_ifma52_us\": " (s/fmt-f64-2 ui)
+         ", \"alien_bmi2_adx_us\": " (s/fmt-f64-2 ub)
+         ", \"alien_sw_us\": " (s/fmt-f64-2 us)
+         ", \"openssl_fresh_us\": " (s/fmt-f64-2 uf)
+         ", \"openssl_precomp_us\": " (s/fmt-f64-2 up)
+         ", \"speedup_vs_fresh\": " (s/fmt-f64-2 sf)
+         ", \"speedup_vs_precomp\": " (s/fmt-f64-2 sp)
+         "}" (if last-p "\n" ",\n"))))
+
+;; Serialize all workload rows into JSON.
+(def- fmt-rows ((ks (list str)) (res vec) (acc (list str))) -> str !io
+  (if (null ks)
+    (bytes-concat (reverse acc))
+    (fmt-rows (cdr ks) res (cons (fmt-row (car ks) res (null (cdr ks))) acc))))
+
+;; Parse optional `--out-json <path>` argument from CLI argv.
+(def- find-out-json ((xs (list str))) -> (? str)
+  (cond ((or (null xs) (null (cdr xs))) nil)
+        ((equal (car xs) "--out-json") (car (cdr xs)))
+        (t (find-out-json (cdr xs)))))
+
+;; CLI entrypoint compiling both arms, verifying tiers `7/3/1`, running interleaved rounds, and optionally writing JSON.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (dir (if (fx>= (len args) 1) (nth 0 args) "/tmp/modexp-bench"))
+         (pin (str (if (fx>= (len args) 2) (parse-nonneg-int (nth 1 args) "cpu-pin") 0)))
+         (rounds (if (and (fx>= (len args) 3) (not (equal (nth 2 args) "--out-json")))
+                   (parse-pos-int (nth 2 args) "rounds") 7))
+         (out-json (find-out-json args))
+         (alien (or (sh/getenv "ALIEN_BIN") "build/alien"))
+         (gcc (require-tool "gcc"))
+         (objcopy (require-tool "objcopy"))
+         (_ts (require-tool "taskset"))
+         (_ev (require-tool "env"))
+         (asrc (sh/path-join dir "modexp_alien.aln"))
+         (abin (sh/path-join dir "modexp_alien"))
+         (osrc (sh/path-join dir "modexp_ossl.c"))
+         (obin (sh/path-join dir "modexp_ossl"))
+         (ks (list "modexp_1x1024" "modexp_2x1024_crt" "modexp_1x2048" "modexp_2x2048_crt")))
+    (step (list "mkdir" "-p" dir))
+    (verify-hw-tiers dir alien gcc objcopy)
+    (write-file asrc (alien-bench-src))
+    (write-file osrc (ossl-bench-src))
+    (step (list alien "--strict-types" "-O2" "--lib-dir" "lib" "--file" asrc "--bin" abin))
+    (step (list gcc "-O3" "-march=native" osrc "-lcrypto" "-o" obin))
+    (let* ((host-cpu (detect-host-cpu))
+           (res (run-rounds rounds pin abin obin ks "" (map) (map) (map) (map) (map) (map)))
+           (ossl-ver (str (at res 5)))
+           (rows-json (fmt-rows ks res nil))
+           (json (cat "{\n"
+                      "  \"meta\": {\n"
+                      "    \"host_cpu\": \"" (json-esc host-cpu) "\",\n"
+                      "    \"verified_tiers\": \"7=IFMA52, 3=BMI2+ADX, 1=SW (rt_modexp_hw_probe)\",\n"
+                      "    \"cpu_pin\": " pin ",\n"
+                      "    \"rounds\": " (str rounds) ",\n"
+                      "    \"openssl_version\": \"" (json-esc ossl-ver) "\",\n"
+                      "    \"digest_parity\": \"4/4 SHA-256 bit-exact across IFMA52, BMI2+ADX, SW, and OpenSSL\"\n"
+                      "  },\n"
+                      "  \"workloads\": {\n"
+                      rows-json
+                      "  }\n"
+                      "}\n")))
+      (if (not (null out-json)) (write-file out-json json))
+      (print "MODEXP_BENCH_OK")
+      0)))
