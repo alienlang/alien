@@ -25,7 +25,7 @@
     (list 'ev 1 (list 'csp-v1 (car fr) (cdr fr) '(imap) '(def) '(use) (cons 'calls (xav-a64-csp-t-calls v 0 nil))))))
 
 ;; `-v2` dump of `insts` with its derived evidence.
-(def- xav-a64-csp-t-dump ((fname str) (ngc i64) (insts list)) -> list
+(def xav-a64-csp-t-dump ((fname str) (ngc i64) (insts list)) -> list
   (xav-a64-csp-v2 fname ngc insts (xav-a64-csp-t-ev insts)))
 
 ;; `xs` with the first element equal to `old` replaced by the elements of `new` (none: deleted).
@@ -77,6 +77,7 @@
     (append (xav-a64-csp-pos-tag0-cases)
       (append (xav-a64-csp-pos-movw-cases)
         (append (xav-a64-csp-pos-tstbm-slot-cases)
+          (append (xav-a64-csp-pos-ffi-fx-cases)
         (append
         (list
     (list "a64-csp-pos-trap-user" nil (xav-a64-csp-t-dump "xfn_csp3" 5 (xav-a64-csp-f-trapu "xfn_csp3")))
@@ -194,7 +195,7 @@
         '((stur-d 8 29 -32) (movz 5 7 0) (v-dup-gpr d2 8 5))
         '((fmov-xd 4 8))
         '((ldur-d 8 29 -32)))))
-    (xav-a64-pos-r703-cases)))))))
+    (xav-a64-pos-r703-cases))))))))
 
 ;; Build an AIR-bound `-v2` dump with a verified all-fixnum quote vector `xq_r703` for R703 bounds-checked load fixtures.
 (def- xav-a64-r703-fxv-dump ((fname str) (tail list)) -> list
@@ -2460,7 +2461,7 @@
       "stores a word of unproven type")))
 
 ;; Build an AArch64 framed fixture that calls `rt-nm`, adds 8 to `x0`, and stores `x0` in GC slot `[x29-24]` across `rt_b_cons`.
-(def- xav-a64-csp-fx-cmp-dump ((fname str) (rt-nm str)) -> list
+(def xav-a64-csp-fx-cmp-dump ((fname str) (rt-nm str)) -> list
   (xav-a64-csp-t-dump fname 2
     (list (list 'lbl fname) '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 32)
           '(movz 16 2 0) '(stp-off 19 16 29 -2) '(movz 16 7 0) '(stur-x 16 29 -24)
@@ -2468,16 +2469,19 @@
           '(movz 0 7 0) '(movz 1 7 0) '(bl "rt_b_cons")
           '(ldur-x 19 29 -16) '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret))))
 
-;; Negative AArch64 GC-R14 fixtures: boolean `rt_b_fx_{eq,lt,gt,le,ge}` (nil/t) and `rt_b_bytes_byte` (cached 1-byte string) never return fixnums, so `add-i 0 0 8` is raw.
+;; Negative AArch64 GC-R14 fixtures: boolean `rt_b_fx_{eq,lt,gt,le,ge}` (nil/t), `rt_b_bytes_byte` (cached 1-byte string),
+;; and non-fixnum `rt_ffi_*` helpers never return fixnums, so `add-i 0 0 8` is raw.
 (def- xav-a64-csp-neg-fx-cmp-cases () -> list
   (let ((msg "R1 violation: raw/uninit value live in GC-root slot [x29-24] at call rt_b_cons"))
-    (list
-      (list "a64-r14-neg-fx-eq-not-fixnum" nil (xav-a64-csp-fx-cmp-dump "xfn_fxc_n1" "rt_b_fx_eq") msg)
-      (list "a64-r14-neg-fx-lt-not-fixnum" nil (xav-a64-csp-fx-cmp-dump "xfn_fxc_n2" "rt_b_fx_lt") msg)
-      (list "a64-r14-neg-fx-gt-not-fixnum" nil (xav-a64-csp-fx-cmp-dump "xfn_fxc_n3" "rt_b_fx_gt") msg)
-      (list "a64-r14-neg-fx-le-not-fixnum" nil (xav-a64-csp-fx-cmp-dump "xfn_fxc_n4" "rt_b_fx_le") msg)
-      (list "a64-r14-neg-fx-ge-not-fixnum" nil (xav-a64-csp-fx-cmp-dump "xfn_fxc_n5" "rt_b_fx_ge") msg)
-      (list "a64-r14-neg-bytes-byte-not-fixnum" nil (xav-a64-csp-fx-cmp-dump "xfn_fxc_n6" "rt_b_bytes_byte") msg))))
+    (append
+      (list
+        (list "a64-r14-neg-fx-eq-not-fixnum" nil (xav-a64-csp-fx-cmp-dump "xfn_fxc_n1" "rt_b_fx_eq") msg)
+        (list "a64-r14-neg-fx-lt-not-fixnum" nil (xav-a64-csp-fx-cmp-dump "xfn_fxc_n2" "rt_b_fx_lt") msg)
+        (list "a64-r14-neg-fx-gt-not-fixnum" nil (xav-a64-csp-fx-cmp-dump "xfn_fxc_n3" "rt_b_fx_gt") msg)
+        (list "a64-r14-neg-fx-le-not-fixnum" nil (xav-a64-csp-fx-cmp-dump "xfn_fxc_n4" "rt_b_fx_le") msg)
+        (list "a64-r14-neg-fx-ge-not-fixnum" nil (xav-a64-csp-fx-cmp-dump "xfn_fxc_n5" "rt_b_fx_ge") msg)
+        (list "a64-r14-neg-bytes-byte-not-fixnum" nil (xav-a64-csp-fx-cmp-dump "xfn_fxc_n6" "rt_b_bytes_byte") msg))
+      (xav-a64-csp-neg-ffi-fx-cases))))
 
 ;; Build a counted-frame AArch64 GC-R14 dump exercising `(tst-bm 3 ...)` on stack slot `[x29-24]` followed by `mid`,
 ;; `br`, and a reload-plus-`add-i 8` store back into `[x29-24]` before `(bl "rt_b_cons")`.
@@ -2717,7 +2721,7 @@
   (cond ((or (fx< i 0) (fx>= i (vec-len v))) -1) ((p (at v i)) i) (t (xav-a64-csp-find v (fx+ i step) step p))))
 
 ;; `f` applied to every element of `xs`, in order.
-(def- xav-a64-csp-lmap ((f (fn (any) any)) (xs any)) -> list
+(def xav-a64-csp-lmap ((f (fn (any) any)) (xs any)) -> list
   (reverse (xav-list-fold (lambda ((acc list) x) -> list (cons (f x) acc)) nil (if (pairp xs) xs nil))))
 
 ;; Register number of a plan register name ("x3" -> 3).
@@ -2931,7 +2935,8 @@
         (fe (xav-a64-csp-real-dump comp td "a64_csp_fused_sel" (xav-a64-csp-fused-sel-chain-src) t))
         (ff (xav-a64-csp-real-dump comp td "a64_csp_simd_vmov" (xav-a64-csp-simd-vmov-src) t))
         (fg (xav-a64-csp-real-dump comp td "a64_csp_sw_lanes" (xav-a64-csp-sw-lanes-src) t))
-        (fh (xav-a64-csp-real-dump comp td "a64_csp_jtbl_fv" (xav-a64-csp-jtbl-fixvec-src) t)))
+        (fh (xav-a64-csp-real-dump comp td "a64_csp_jtbl_fv" (xav-a64-csp-jtbl-fixvec-src) t))
+        (fi (xav-a64-csp-real-dump comp td "a64_csp_ffi_nogc" (xav-a64-csp-ffi-nogc-src) t)))
     (cond
       ((stringp fa) fa)
       ((stringp fb) fb)
@@ -2941,6 +2946,7 @@
       ((stringp ff) ff)
       ((stringp fg) fg)
       ((stringp fh) fh)
+      ((stringp fi) fi)
       (t
        (let ((pick (xav-a64-csp-pick-site (nth 4 fa) 0))
              (pfar (xav-a64-csp-pick-far (nth 4 fb) 0)))
@@ -2956,7 +2962,8 @@
                       (cons (list "a64-csp-real-fused-sel-chain-o2" nil fe)
                         (cons (list "a64-csp-real-simd-vmov-o2" nil ff)
                           (cons (list "a64-csp-real-sw-lanes-o2" nil fg)
-                            (cons (list "a64-csp-real-jtbl-fixvec-o2" nil fh) (nth 0 far))))))))
+                            (cons (list "a64-csp-real-jtbl-fixvec-o2" nil fh)
+                              (cons (list "a64-csp-real-ffi-nogc-o2" nil fi) (nth 0 far)))))))))
                 (append (xav-a64-csp-site-muts fa pick)
                   (append (xav-a64-csp-capture-mut fa pick) (append (xav-a64-csp-bind-muts fa (nth 0 pick)) (nth 1 far))))
                 (list (list "a64-csp-real-neg-v1-root"
