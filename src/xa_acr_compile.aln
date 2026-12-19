@@ -1018,7 +1018,9 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
          (b1 (if (xa-rt-aead-needed-p rt-names) (xa-append-fast base (xa-rt-aead-x64-ir)) base))
          (b1b (if (xa-rt-aes256-cbc-needed-p rt-names) (xa-append-fast b1 (xa-rt-aes256-cbc-x64-ir)) b1))
          (b2 (if (xa-rt-ecc-needed-p rt-names) (xa-append-fast b1b (xa-rt-ecc-x64-ir)) b1b))
-         (b3 (if (xa-rt-modexp-needed-p rt-names) (xa-append-fast b2 (xa-rt-modexp-x64-ir)) b2)))
+         (b3 (if (xa-rt-modexp-needed-p rt-names)
+               (xa-append-fast b2 (xa-rt-modexp-x64-ir-for (xa-sb-has-p "rt_w1d_modexp_x2_ifma20" rt-names)))
+               b2)))
     (if (xa-rt-ffi-bmi2-needed-p rt-names) (xa-append-fast b3 (xa-rt-ffi-bmi2-x64-ir)) b3)))
 
 ;; Resolve an x86-64 ACR .o target: Linux and Android x86-64 both use the tc-r15 pthread runtime (zero %gs conflicts).

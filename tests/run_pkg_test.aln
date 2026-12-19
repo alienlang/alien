@@ -1326,9 +1326,12 @@
                     (a64 (list (cons "ALIEN_A64_SHA2" "1") (cons "ALIEN_NO_SHA_NI" nil)))
                     (t (list (cons "ALIEN_NO_SHA_NI" nil))))))
     (if (fx> (len sha) 0)
-      (->> tally
-        (run-line-check repo-dir (cat label " SHA dispatch") cmd auto marker)
-        (run-line-check repo-dir (cat label " scalar SHA") cmd scalar marker))
+      (let ((base (->> tally
+                    (run-line-check repo-dir (cat label " SHA dispatch") cmd auto marker)
+                    (run-line-check repo-dir (cat label " scalar SHA") cmd scalar marker))))
+        (if (equal sha "modexp")
+          (run-line-check repo-dir (cat label " BMI2+ADX fallback") cmd (list (cons "ALIEN_NO_HW_MOD" "2")) marker base)
+          base))
       (run-line-check repo-dir label cmd nil marker tally))))
 
 ;; Compile once per target/optimization mode, then run with default and 64 KiB GC heaps.
@@ -1429,6 +1432,10 @@
     (run-crypto-strict-reject repo-dir alien tmp-dir "rej_crypto_apply_modexp_m.aln"
       "strict apply bytes-modexp-ct rejects i64 mod"
       "(def main () -> str (apply bytes-modexp-ct (list \"a\" \"b\" 42)))"
+      "Type error in main: argument to apply expected str, got i64")
+    (run-crypto-strict-reject repo-dir alien tmp-dir "rej_crypto_apply_modexp_x2_m2.aln"
+      "strict apply bytes-modexp-ct-x2 rejects i64 mod2"
+      "(def main () -> str (apply bytes-modexp-ct-x2 (list \"a\" \"b\" (bytes-byte 3) \"a\" \"b\" 42)))"
       "Type error in main: argument to apply expected str, got i64")
     (run-crypto-strict-reject repo-dir alien tmp-dir "rej_crypto_apply_sha1_list.aln"
       "strict apply bytes-sha1 rejects typed (list i64) spread"
@@ -1745,6 +1752,64 @@
         "(def main () -> i64 (len (bytes-aes256-cbc-decrypt \"0123456789abcdef0123456789abcdef\" \"0123456789abcdef\" \"0123456789abcdef\")))\n"
         "16"))))
 
+;; Compile and run `modexp_ct_test.aln` on Wasm32 WASI via Node.js when available.
+(def- run-modexp-wasm32 ((repo-dir str) (alien str) (tmp-dir str) (marker str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((node (sh/which "node")))
+    (if (null node)
+      (progn (print "[SKIP] modexp_ct_test wasm32-wasi: node not found") tally)
+      (let* ((wasm (sh/path-join tmp-dir "modexp_ct_test.wasm"))
+             (built (run-marker-check repo-dir "modexp_ct_test wasm32-wasi -O2 build"
+                      (list alien "--strict-types" "-O2" "--target" "wasm32-wasi" "--lib-dir" "lib"
+                            "--file" "tests/crypto/modexp_ct_test.aln" "--out-obj" wasm)
+                      nil nil tally))
+             (js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                      "const w=new WASI({version:'preview1',args:['m.wasm']});"
+                      "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{wasi_snapshot_preview1:w.wasiImport})"
+                      ".then(r=>w.start(r.instance));")))
+        (if (fx> (car built) (car tally))
+          (run-marker-check repo-dir "modexp_ct_test wasm32-wasi -O2 (node)" (list node "-e" js wasm) nil marker built)
+          built)))))
+
+;; Verify exact sandbox fuel charging & swap symmetry for `bytes-modexp-ct` and `bytes-modexp-ct-x2`.
+(def- run-modexp-fuel ((repo-dir str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((compiler (sh/path-join repo-dir "build/alien-compiler"))
+         (src (sh/path-join tmp-dir "modexp_fuel_check.aln"))
+         (_w (write-file src
+               (cat "(def- mk ((n i64) (v i64) (sb !strbuf)) -> str\n"
+                    "  (if (fx<= n 0) (strbuf-to-str sb) (mk (fx- n 1) v (strbuf-push-byte! sb v))))\n"
+                    "(def- fuel-err-p ((r any)) -> i64\n"
+                    "  (if (and (vecp r) (fx>= (len r) 3) (eq (at r 0) 'err)\n"
+                    "           (stringp (at r 1)) (equal (at r 1) \"Sandbox fuel limit exceeded\")) 1 0))\n"
+                    "(def- ok-steps ((r any)) -> i64\n"
+                    "  (if (and (vecp r) (fx>= (len r) 3) (eq (at r 0) 'ok)) (int (at r 2)) -1))\n"
+                    "(def main () -> i64 (!io !jit)\n"
+                    "  (let* ((g '((def s1 ((b str) (e str) (m str)) (len (bytes-modexp-ct b e m)))\n"
+                    "              (def s2 ((b1 str) (e1 str) (m1 str) (b2 str) (e2 str) (m2 str)) (len (bytes-modexp-ct-x2 b1 e1 m1 b2 e2 m2)))))\n"
+                    "         (b512 (mk 512 65 (strbuf-new 512))) (m3 (bytes-byte 3))\n"
+                    "         (m128 (cat (mk 127 0 (strbuf-new 127)) (bytes-byte 3)))\n"
+                    "         (e16 (mk 16 1 (strbuf-new 16))) (e32 (mk 32 1 (strbuf-new 32)))\n"
+                    "         (s0 (ok-steps (xa-jit-sandbox-stats g \"s1\" (list \"\" \"\" m3) \"none\" 8388608 200)))\n"
+                    "         (s512 (ok-steps (xa-jit-sandbox-stats g \"s1\" (list b512 \"\" m3) \"none\" 8388608 200)))\n"
+                    "         (s512-rej (fuel-err-p (xa-jit-sandbox-stats g \"s1\" (list b512 \"\" m3) \"none\" 8388608 (fx- s512 1))))\n"
+                    "         (x0 (ok-steps (xa-jit-sandbox-stats g \"s2\" (list \"\" \"\" m3 \"\" \"\" m3) \"none\" 8388608 400)))\n"
+                    "         (x512 (ok-steps (xa-jit-sandbox-stats g \"s2\" (list b512 \"\" m3 b512 \"\" m3) \"none\" 8388608 400)))\n"
+                    "         (x512-rej (fuel-err-p (xa-jit-sandbox-stats g \"s2\" (list b512 \"\" m3 b512 \"\" m3) \"none\" 8388608 (fx- x512 1))))\n"
+                    "         (nl-a (ok-steps (xa-jit-sandbox-stats g \"s2\" (list b512 \"\" m128 \"\" e32 m3) \"none\" 8388608 10000)))\n"
+                    "         (nl-b (ok-steps (xa-jit-sandbox-stats g \"s2\" (list \"\" e32 m3 b512 \"\" m128) \"none\" 8388608 10000)))\n"
+                    "         (nl-a-rej (fuel-err-p (xa-jit-sandbox-stats g \"s2\" (list b512 \"\" m128 \"\" e32 m3) \"none\" 8388608 (fx- nl-a 1))))\n"
+                    "         (nl-b-rej (fuel-err-p (xa-jit-sandbox-stats g \"s2\" (list \"\" e32 m3 b512 \"\" m128) \"none\" 8388608 (fx- nl-b 1))))\n"
+                    "         (ls-a (ok-steps (xa-jit-sandbox-stats g \"s2\" (list b512 e16 m128 \"\" e32 m128) \"none\" 8388608 60000)))\n"
+                    "         (ls-b (ok-steps (xa-jit-sandbox-stats g \"s2\" (list \"\" e32 m128 b512 e16 m128) \"none\" 8388608 60000)))\n"
+                    "         (ls-a-rej (fuel-err-p (xa-jit-sandbox-stats g \"s2\" (list b512 e16 m128 \"\" e32 m128) \"none\" 8388608 (fx- ls-a 1))))\n"
+                    "         (ls-b-rej (fuel-err-p (xa-jit-sandbox-stats g \"s2\" (list \"\" e32 m128 b512 e16 m128) \"none\" 8388608 (fx- ls-b 1)))))\n"
+                    "    (if (and (fx> s0 0) (fx= (fx- s512 s0) 128) (fx= s512-rej 1)\n"
+                    "             (fx> x0 0) (fx= (fx- x512 x0) 256) (fx= x512-rej 1)\n"
+                    "             (fx= nl-a nl-b) (fx> nl-a 5500) (fx= nl-a-rej 1) (fx= nl-b-rej 1)\n"
+                    "             (fx= ls-a ls-b) (fx> ls-a 42500) (fx= ls-a-rej 1) (fx= ls-b-rej 1))\n"
+                    "      (progn (print \"MODEXP_FUEL_OK\") 0) 1)))\n"))))
+    (run-marker-check repo-dir "modexp sandbox fuel (single + x2 base reduction + non-lockstep & lockstep swap symmetry)"
+      (list compiler "--jit-aln" src "--call" "main") nil "MODEXP_FUEL_OK" tally)))
+
 ;; Run the package crypto gate: module builds, unit/linked suites and static strict-type rejects, folding (pass . fail).
 (def run-crypto (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
@@ -1773,7 +1838,10 @@
     (run-linked-crypto repo-dir alien tmp-dir "hmac_sha256_keyed_test"
       "PASS HMAC-SHA256 keyed: RFC 4231 7/7, 330 boundary + 400 random pairs, 64 KiB/arena, closures, and 5 error checks")
     (run-linked-crypto repo-dir alien tmp-dir "modexp_ct_test"
-      "PASS MODEXP-CT: 324-case sweep (48690 B, 8..4096 bits), RSA-2048 CRT+full, KATs, and 10 error checks")
+      "PASS MODEXP-CT: 324-case sweep (48690 B, 8..4096 bits), RSA-2048 CRT+full, KATs, 15 x2 edges, and 17 error checks")
+    (run-modexp-wasm32 repo-dir alien tmp-dir
+      "PASS MODEXP-CT: 324-case sweep (48690 B, 8..4096 bits), RSA-2048 CRT+full, KATs, 15 x2 edges, and 17 error checks")
+    (run-modexp-fuel repo-dir tmp-dir)
     (run-linked-crypto-gradual repo-dir alien tmp-dir "crypto_builtin_guard_test"
       "PASS CRYPTO-BUILTIN-GUARDS: 10 apply + 10 direct dynamic wrong-type traps + 5 bounds traps + 21 first-class @crypto closures")
     (run-crypto-strict-apply-rejects repo-dir alien tmp-dir)
