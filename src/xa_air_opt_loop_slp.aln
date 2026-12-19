@@ -1713,7 +1713,10 @@
              (arm4 (if (null arm2) nil (xa-air-opt-lv-u-arm fx lp iv cx plan4 (fx* 2 w128) lim4 (vec-ref nm 2) (vec-ref nm 4) (vec-ref nm 6) (nth 2 sp) (nth 3 sp) rsel (vec-ref ms2 2) (nth 4 arm2) ovl-p)))
              (wf (and (not (null (nth 0 d2))) (xa-air-opt-lv-u-has-w-p (vec-ref wa 5))))
              (r512 (if (or (null arm4) (null plan8)) nil (xa-air-opt-lv-u-avx512 fx lp iv cx plan8 d1 rsel sp ms2 wf (vec-ref nm 1) (nth 4 arm4) ovl-p))))
-        (if (null arm4) nil (xa-air-opt-lv-u-dual-asm fn fx lp dk wa d1 d2 nm arm2 arm4 r512 chk256-nm chk256))))))
+        (cond
+          ((null arm4) nil)
+          ((and ovl-p (null (nth 7 arm4))) (xa-air-opt-lv-u-dual fn fx lp iv dk cx plan plan4 plan8 wa cm nil))
+          (t (xa-air-opt-lv-u-dual-asm fn fx lp dk wa d1 d2 nm arm2 arm4 r512 chk256-nm chk256)))))))
 ;; Blocks of a dual/triple-width rewrite.
 (def- xa-air-opt-lv-u-dual-asm (fn (fx vec) (lp vec) (dk vec) (wa vec) d1 d2 (nm vec) arm2 arm4 r512 chk256-nm chk256)
   (let* ((a2 (nth 0 d2)) (ms2 (nth 2 (nth 1 d2))) (href (xa-air-bref (vec-ref lp 5) (nth 2 d2)))
