@@ -45,14 +45,10 @@
 (def- xa-air-rt-w1d-modexp-mul-routines ()
   '(
     ;; Return cached modexp HW flags (calling `rt_modexp_hw_probe` once): bit 1 = BMI2+ADX+AVX2 leaves.
-    (routine "rt_w1d_modexp_hw_flags" () -> (i64)
-      (attrs noguard)
-      (let* ((fp ptr (i64->ptr (val->i64 (data "rt_d_modexp_hw_flags"))))
-             (f i64 (load i64 fp 0)))
-        (if (!= f 0) (ret f))
-        (let ((v i64 (call "rt_modexp_hw_probe" 0)))
-          (store i64 fp 0 v)
-          (ret v))))
+    (parse-s "rt_w1d_modexp_hw_flags" () (i64) (attrs noguard)
+      "(routine \"rt_w1d_modexp_hw_flags\" () -> (i64) (attrs noguard) (let* ((fp ptr (i64->ptr (val->i64
+        (data \"rt_d_modexp_hw_flags\")))) (f i64 (load i64 fp 0))) (if (!= f 0) (ret f)) (let ((v i64 (call
+        \"rt_modexp_hw_probe\" 0))) (store i64 fp 0 v) (ret v))))")
 
     ;; Portable constant-time 64-bit CIOS Montgomery multiplication: d = (a * b * R^-1) mod N.
     ;; Reads n0_inv = -N[0]^-1 mod 2^64 from `tbuf[1040]`; requires 1 <= nl <= 64, a < R, b < N < R; d may alias a/b.
@@ -87,14 +83,11 @@
         (call-void "rt_w1d_modexp_mont_mul_sw" dp ap bp sb (+ sb 3072) nl)))
 
     ;; Dispatched repeated Montgomery squaring (`cnt >= 1` iterations in place at `dp`).
-    (routine "rt_w1d_modexp_mont_sqr_n" ((dp i64) (sb i64) (nl i64) (cnt i64) (hw i64)) -> ()
-      (attrs noguard)
-      (if (!= (and hw 2) 0)
-        (call-void "rt_mont_sqr_hw" dp dp sb (+ sb 3072) nl cnt)
-        (let ((i i64 0))
-          (while (< i cnt)
-            (call-void "rt_w1d_modexp_mont_mul_sw" dp dp dp sb (+ sb 3072) nl)
-            (set! i (+ i 1))))))
+    (parse-s "rt_w1d_modexp_mont_sqr_n" ((dp i64) (sb i64) (nl i64) (cnt i64) (hw i64)) () (attrs noguard)
+      "(routine \"rt_w1d_modexp_mont_sqr_n\" ((dp i64) (sb i64) (nl i64) (cnt i64) (hw i64)) -> () (attrs
+        noguard) (if (!= (and hw 2) 0) (call-void \"rt_mont_sqr_hw\" dp dp sb (+ sb 3072) nl cnt) (let ((i
+        i64 0)) (while (< i cnt) (call-void \"rt_w1d_modexp_mont_mul_sw\" dp dp dp sb (+ sb 3072) nl) (set!
+        i (+ i 1))))))")
   ))
 
 ;; Constant-time limb arithmetic helpers: fused 2-pass modular doubling and modular addition.
@@ -172,41 +165,24 @@
       (set! e (shr e 1)) (if (> e 0) (call-void \"rt_w1d_modexp_mont_sqr_n\" winp sb nl 1 hw))))))")
 
     ;; Convert big-endian `base[0..blen-1]` (0..512 B, including `base >= mod`) into `acc = base * R mod N` at `sb+1536`.
-    (routine "rt_w1d_modexp_reduce_base" ((sb i64) (bp i64) (blen i64) (nl i64) (hw i64)) -> ()
-      (attrs noguard)
-      (let ((accp i64 (+ sb 1536))
-            (r2p i64 (+ sb 512))
-            (tmpp i64 (+ sb 2048))
-            (winp i64 (+ sb 2560))
-            (ap ptr (i64->ptr (+ sb 1536)))
-            (cbytes i64 (shl nl 3))
-            (j i64 0))
-        (while (< j cbytes)
-          (store i64 ap j 0)
-          (set! j (+ j 8)))
-        (if (> blen 0)
-          (let ((first i64 blen))
-            (while (> first cbytes)
-              (set! first (- first cbytes)))
-            (call-void "rt_w1d_modexp_unpack_be" winp bp first nl)
-            (call-void "rt_w1d_modexp_mont_mul" accp winp r2p sb nl hw)
-            (let ((pos i64 first))
-              (while (< pos blen)
-                (call-void "rt_w1d_modexp_mont_mul" tmpp accp r2p sb nl hw)
-                (call-void "rt_w1d_modexp_unpack_be" winp (+ bp pos) cbytes nl)
-                (call-void "rt_w1d_modexp_mont_mul" accp winp r2p sb nl hw)
-                (call-void "rt_w1d_modexp_add_mod" accp tmpp accp sb winp nl)
-                (set! pos (+ pos cbytes))))))))
+    (parse-s "rt_w1d_modexp_reduce_base" ((sb i64) (bp i64) (blen i64) (nl i64) (hw i64)) () (attrs noguard)
+      "(routine \"rt_w1d_modexp_reduce_base\" ((sb i64) (bp i64) (blen i64) (nl i64) (hw i64)) -> () (attrs
+        noguard) (let ((accp i64 (+ sb 1536)) (r2p i64 (+ sb 512)) (tmpp i64 (+ sb 2048)) (winp i64 (+ sb
+        2560)) (ap ptr (i64->ptr (+ sb 1536))) (cbytes i64 (shl nl 3)) (j i64 0)) (while (< j cbytes)
+        (store i64 ap j 0) (set! j (+ j 8))) (if (> blen 0) (let ((first i64 blen)) (while (> first
+        cbytes) (set! first (- first cbytes))) (call-void \"rt_w1d_modexp_unpack_be\" winp bp first nl)
+        (call-void \"rt_w1d_modexp_mont_mul\" accp winp r2p sb nl hw) (let ((pos i64 first)) (while (< pos
+        blen) (call-void \"rt_w1d_modexp_mont_mul\" tmpp accp r2p sb nl hw) (call-void
+        \"rt_w1d_modexp_unpack_be\" winp (+ bp pos) cbytes nl) (call-void \"rt_w1d_modexp_mont_mul\" accp winp
+        r2p sb nl hw) (call-void \"rt_w1d_modexp_add_mod\" accp tmpp accp sb winp nl) (set! pos (+ pos
+        cbytes))))))))")
 
     ;; Square `acc` four times in Montgomery domain and multiply by `T[nib]` gathered in constant time.
-    (routine "rt_w1d_modexp_step4" ((sb i64) (nib i64) (nl i64) (hw i64)) -> ()
-      (attrs noguard)
-      (let ((accp i64 (+ sb 1536))
-            (winp i64 (+ sb 2560))
-            (tblp i64 (+ sb 4128)))
-        (call-void "rt_w1d_modexp_mont_sqr_n" accp sb nl 4 hw)
-        (call-void "rt_w1d_modexp_ct_gather" winp tblp nib nl hw)
-        (call-void "rt_w1d_modexp_mont_mul" accp accp winp sb nl hw)))
+    (parse-s "rt_w1d_modexp_step4" ((sb i64) (nib i64) (nl i64) (hw i64)) () (attrs noguard)
+      "(routine \"rt_w1d_modexp_step4\" ((sb i64) (nib i64) (nl i64) (hw i64)) -> () (attrs noguard) (let
+        ((accp i64 (+ sb 1536)) (winp i64 (+ sb 2560)) (tblp i64 (+ sb 4128))) (call-void
+        \"rt_w1d_modexp_mont_sqr_n\" accp sb nl 4 hw) (call-void \"rt_w1d_modexp_ct_gather\" winp tblp nib nl
+        hw) (call-void \"rt_w1d_modexp_mont_mul\" accp accp winp sb nl hw)))")
   ))
 
 ;; Exponentiation driver and `bytes-modexp-ct` builtin entrypoint.
@@ -376,13 +352,10 @@
       (call-void \"rt_w1d_ecc_p384_csub\" dp tp (load i64 t 48)) (memset t 0 64)))")
 
     ;; Portable repeated P-384 Montgomery squaring `d = a^(2^n) mod p384` for `n >= 1`.
-    (routine "rt_w1d_ecc_p384_sqr_sw" ((dp i64) (ap i64) (n i64) (tp i64)) -> ()
-      (attrs noguard)
-      (let ((src i64 ap) (k i64 0))
-        (while (< k n)
-          (call-void "rt_w1d_ecc_p384_mul_sw" dp src src tp)
-          (set! src dp)
-          (set! k (+ k 1)))))
+    (parse-s "rt_w1d_ecc_p384_sqr_sw" ((dp i64) (ap i64) (n i64) (tp i64)) () (attrs noguard)
+      "(routine \"rt_w1d_ecc_p384_sqr_sw\" ((dp i64) (ap i64) (n i64) (tp i64)) -> () (attrs noguard) (let
+        ((src i64 ap) (k i64 0)) (while (< k n) (call-void \"rt_w1d_ecc_p384_mul_sw\" dp src src tp) (set!
+        src dp) (set! k (+ k 1)))))")
 
     ;; Dispatched P-384 Montgomery mul, sqr, add, and sub (BMI2+ADX HW when `hw != 0`, else portable `umulh`).
     (routine "rt_w1d_ecc_p384_mul" ((dp i64) (ap i64) (bp i64) (hw i64) (tp i64)) -> ()
@@ -446,39 +419,24 @@
 (def- xa-air-rt-w1d-p384-pt-ops ()
   '(
     ;; Constant-time Jacobian a = -3 doubling (`dbl-2001-b`, 3M + 5S): `cnt >= 1` iterations on P at `pp` (144 B).
-    (routine "rt_w1d_ecc_p384_dbl" ((pp i64) (cnt i64) (hw i64) (tp i64)) -> ()
-      (attrs noguard)
-      (let* ((st ptr (alloca 336))
-             (t0 i64 (ptr->i64 st)) (t1 i64 (+ t0 48)) (t2 i64 (+ t0 96)) (t3 i64 (+ t0 144))
-             (t4 i64 (+ t0 192)) (t5 i64 (+ t0 240)) (t6 i64 (+ t0 288))
-             (px i64 pp) (py i64 (+ pp 48)) (pz i64 (+ pp 96)) (i i64 0))
-        (while (< i cnt)
-          (call-void "rt_w1d_ecc_p384_sqr" t0 pz 1 hw tp)
-          (call-void "rt_w1d_ecc_p384_sqr" t1 py 1 hw tp)
-          (call-void "rt_w1d_ecc_p384_mul" t2 px t1 hw tp)
-          (call-void "rt_w1d_ecc_p384_sub" t4 px t0 hw)
-          (call-void "rt_w1d_ecc_p384_add" t5 px t0 hw)
-          (call-void "rt_w1d_ecc_p384_mul" t3 t4 t5 hw tp)
-          (call-void "rt_w1d_ecc_p384_add" t4 t3 t3 hw)
-          (call-void "rt_w1d_ecc_p384_add" t3 t4 t3 hw)
-          (call-void "rt_w1d_ecc_p384_add" t4 py pz hw)
-          (call-void "rt_w1d_ecc_p384_sqr" t4 t4 1 hw tp)
-          (call-void "rt_w1d_ecc_p384_sub" t4 t4 t1 hw)
-          (call-void "rt_w1d_ecc_p384_sub" pz t4 t0 hw)
-          (call-void "rt_w1d_ecc_p384_add" t4 t2 t2 hw)
-          (call-void "rt_w1d_ecc_p384_add" t4 t4 t4 hw)
-          (call-void "rt_w1d_ecc_p384_add" t5 t4 t4 hw)
-          (call-void "rt_w1d_ecc_p384_sqr" t6 t3 1 hw tp)
-          (call-void "rt_w1d_ecc_p384_sub" px t6 t5 hw)
-          (call-void "rt_w1d_ecc_p384_sub" t4 t4 px hw)
-          (call-void "rt_w1d_ecc_p384_mul" t4 t3 t4 hw tp)
-          (call-void "rt_w1d_ecc_p384_sqr" t6 t1 1 hw tp)
-          (call-void "rt_w1d_ecc_p384_add" t6 t6 t6 hw)
-          (call-void "rt_w1d_ecc_p384_add" t6 t6 t6 hw)
-          (call-void "rt_w1d_ecc_p384_add" t6 t6 t6 hw)
-          (call-void "rt_w1d_ecc_p384_sub" py t4 t6 hw)
-          (set! i (+ i 1)))
-        (call-void "rt_w1d_aead_zero_buf" st 336)))
+    (parse-s "rt_w1d_ecc_p384_dbl" ((pp i64) (cnt i64) (hw i64) (tp i64)) () (attrs noguard)
+      "(routine \"rt_w1d_ecc_p384_dbl\" ((pp i64) (cnt i64) (hw i64) (tp i64)) -> () (attrs noguard) (let*
+        ((st ptr (alloca 336)) (t0 i64 (ptr->i64 st)) (t1 i64 (+ t0 48)) (t2 i64 (+ t0 96)) (t3 i64 (+ t0
+        144)) (t4 i64 (+ t0 192)) (t5 i64 (+ t0 240)) (t6 i64 (+ t0 288)) (px i64 pp) (py i64 (+ pp 48))
+        (pz i64 (+ pp 96)) (i i64 0)) (while (< i cnt) (call-void \"rt_w1d_ecc_p384_sqr\" t0 pz 1 hw tp)
+        (call-void \"rt_w1d_ecc_p384_sqr\" t1 py 1 hw tp) (call-void \"rt_w1d_ecc_p384_mul\" t2 px t1 hw tp)
+        (call-void \"rt_w1d_ecc_p384_sub\" t4 px t0 hw) (call-void \"rt_w1d_ecc_p384_add\" t5 px t0 hw)
+        (call-void \"rt_w1d_ecc_p384_mul\" t3 t4 t5 hw tp) (call-void \"rt_w1d_ecc_p384_add\" t4 t3 t3 hw)
+        (call-void \"rt_w1d_ecc_p384_add\" t3 t4 t3 hw) (call-void \"rt_w1d_ecc_p384_add\" t4 py pz hw)
+        (call-void \"rt_w1d_ecc_p384_sqr\" t4 t4 1 hw tp) (call-void \"rt_w1d_ecc_p384_sub\" t4 t4 t1 hw)
+        (call-void \"rt_w1d_ecc_p384_sub\" pz t4 t0 hw) (call-void \"rt_w1d_ecc_p384_add\" t4 t2 t2 hw)
+        (call-void \"rt_w1d_ecc_p384_add\" t4 t4 t4 hw) (call-void \"rt_w1d_ecc_p384_add\" t5 t4 t4 hw)
+        (call-void \"rt_w1d_ecc_p384_sqr\" t6 t3 1 hw tp) (call-void \"rt_w1d_ecc_p384_sub\" px t6 t5 hw)
+        (call-void \"rt_w1d_ecc_p384_sub\" t4 t4 px hw) (call-void \"rt_w1d_ecc_p384_mul\" t4 t3 t4 hw tp)
+        (call-void \"rt_w1d_ecc_p384_sqr\" t6 t1 1 hw tp) (call-void \"rt_w1d_ecc_p384_add\" t6 t6 t6 hw)
+        (call-void \"rt_w1d_ecc_p384_add\" t6 t6 t6 hw) (call-void \"rt_w1d_ecc_p384_add\" t6 t6 t6 hw)
+        (call-void \"rt_w1d_ecc_p384_sub\" py t4 t6 hw) (set! i (+ i 1))) (call-void \"rt_w1d_aead_zero_buf\"
+        st 336)))")
 
     ;; Constant-time Jacobian addition `P += +-Q` (`add-2007-bl`, 11M + 5S), handling P=O, Q=O, P=-Q, and optional
     ;; P=Q doubling fallback (`dbl_fb != 0`; unreachable for valid P-384 scalars < n, reachable only from raw-VM k >= n).
@@ -561,14 +519,10 @@
       (progn (store i64 (i64->ptr dp) 0 (and (call \"rt_w1d_ecc_p384_zero_mask\" ap) 1)) (ret 1)) (ret 0))) (ret 0)))")
 
     ;; Extra sandbox fuel surcharge (above base 4) for P-384 VM ops 17..25, calibrated against measured cycles.
-    (routine "rt_w1d_ecc_p384_fuel" ((w i64) (op i64) (c i64)) -> (i64)
-      (attrs noguard)
-      (if (== op 17) (ret 8))
-      (if (== op 18) (ret (* (and (shr w 35) 8191) 10)))
-      (if (and (u>= op 19) (u<= op 22)) (ret 2))
-      (if (== op 23) (ret (* c 6)))
-      (if (== op 24) (ret 81920))
-      (ret 0))
+    (parse-s "rt_w1d_ecc_p384_fuel" ((w i64) (op i64) (c i64)) (i64) (attrs noguard)
+      "(routine \"rt_w1d_ecc_p384_fuel\" ((w i64) (op i64) (c i64)) -> (i64) (attrs noguard) (if (== op 17)
+        (ret 8)) (if (== op 18) (ret (* (and (shr w 35) 8191) 10))) (if (and (u>= op 19) (u<= op 22)) (ret
+        2)) (if (== op 23) (ret (* c 6))) (if (== op 24) (ret 81920)) (ret 0))")
 
     ;; Scrub dead stack frames below `rt_w1d_ecc_exec` (overwriting `rt_w1d_ecc_run`, P-384/P-256 callees, and spill slots).
     (routine "rt_w1d_ecc_scrub_stack" () -> ()
@@ -673,36 +627,24 @@
 
     ;; Mask every lane of st to 52 bits ([0, 2^52)) when the sanitize bit (4096) was set on hi, so subsequent
     ;; `at` reads from st stay provably in fixnum range (zero secret-dependent BigInt boxing).
-    (routine "rt_w1d_ecc_san" ((sb i64) (n i64)) -> ()
-      (attrs noguard)
-      (let ((p ptr (i64->ptr sb))
-            (i i64 0))
-        (while (< i n)
-          (let ((o i64 (shl i 3)))
-            (store i64 p o (and (load i64 p o) 4503599627370495)))
-          (set! i (+ i 1)))))
+    (parse-s "rt_w1d_ecc_san" ((sb i64) (n i64)) () (attrs noguard)
+      "(routine \"rt_w1d_ecc_san\" ((sb i64) (n i64)) -> () (attrs noguard) (let ((p ptr (i64->ptr sb)) (i
+        i64 0)) (while (< i n) (let ((o i64 (shl i 3))) (store i64 p o (and (load i64 p o)
+        4503599627370495))) (set! i (+ i 1)))))")
 
     ;; 1 when st is an i64-vec, code a string and lo, hi fixnums with 0 <= lo <= (hi & 4095) <= len(code) / 8
     ;; and 0 <= hi < 16384 (bit 12 = 4096 requests 52-bit lane sanitization on exit; bit 13 = 8192 skips the
     ;; dead-stack scrub on normal exit strictly for public-only inputs; error paths ok == 0 always scrub);
     ;; else raises and returns 0. Enforces a pre-entry 9 KiB headroom check only when `u_lo < r_hi`.
-    (routine "rt_w1d_ecc_chk" ((st val) (code val) (lo val) (hi val)) -> (i64)
-      (let ((ws i64 (val->i64 st))
-            (wc i64 (val->i64 code))
-            (wl i64 (val->i64 lo))
-            (wh i64 (val->i64 hi)))
-        (if (or (!= (and ws 7) 5) (!= (and (load i64 (i64->ptr ws) -5) 248) 136))
-          (progn (call-void "rt_err_not_i64v" ws) (ret 0)))
-        (if (!= (and wc 7) 2) (progn (call-void "rt_err_not_str") (ret 0)))
-        (if (!= (or (and wl 7) (and wh 7)) 0) (progn (call-void "rt_err_not_num") (ret 0)))
-        (let* ((u_lo i64 (sar wl 3))
-               (u_hi i64 (sar wh 3))
-               (r_hi i64 (and u_hi 4095)))
-          (if (or (< u_lo 0) (< u_hi 0) (>= u_hi 16384) (> u_lo r_hi)
-                  (u> r_hi (shr (load i64 (i64->ptr (- wc 2)) 8) 3)))
-            (progn (call-void "rt_fatal_str" (data "rt_d_ecc_bad")) (ret 0)))
-          (if (< u_lo r_hi) (call-void "rt_w1d_crypto_stk_chk" 9216)))
-        (ret 1)))
+    (parse-s "rt_w1d_ecc_chk" ((st val) (code val) (lo val) (hi val)) (i64) nil
+      "(routine \"rt_w1d_ecc_chk\" ((st val) (code val) (lo val) (hi val)) -> (i64) (let ((ws i64 (val->i64
+        st)) (wc i64 (val->i64 code)) (wl i64 (val->i64 lo)) (wh i64 (val->i64 hi))) (if (or (!= (and ws
+        7) 5) (!= (and (load i64 (i64->ptr ws) -5) 248) 136)) (progn (call-void \"rt_err_not_i64v\" ws) (ret
+        0))) (if (!= (and wc 7) 2) (progn (call-void \"rt_err_not_str\") (ret 0))) (if (!= (or (and wl 7)
+        (and wh 7)) 0) (progn (call-void \"rt_err_not_num\") (ret 0))) (let* ((u_lo i64 (sar wl 3)) (u_hi
+        i64 (sar wh 3)) (r_hi i64 (and u_hi 4095))) (if (or (< u_lo 0) (< u_hi 0) (>= u_hi 16384) (> u_lo
+        r_hi) (u> r_hi (shr (load i64 (i64->ptr (- wc 2)) 8) 3))) (progn (call-void \"rt_fatal_str\" (data
+        \"rt_d_ecc_bad\")) (ret 0))) (if (< u_lo r_hi) (call-void \"rt_w1d_crypto_stk_chk\" 9216))) (ret 1)))")
   ))
 
 ;; Field VM execution driver, sandbox fuel precharge, and `i64-vec-ecc` copying/FBIP entrypoints.

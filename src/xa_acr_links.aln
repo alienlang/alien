@@ -1307,26 +1307,12 @@
 
 ;; Emit static .data globals for the grown-nursery slab pool, chunk-grow serialization and idle-trim hysteresis.
 (def xa-acr-links-data-ir (acc)
-  (xa-asm acc
-    ;; Single-grower serialization flags preventing 64-worker speculative mmap/munmap herds on slab/TC chunks.
-    (label "acr_slab_growing") (quad-data 0)
-    (label "acr_tcp_growing") (quad-data 0)
-    ;; Idle-trim hysteresis for slab slots/TCs (20 ms) and capture blocks (250 ms).
-    (label "acr_slab_act") (quad-data 0)
-    (label "acr_slab_trim_seen") (quad-data 0)
-    (label "acr_slab_trim_ns") (quad-data 0)
-    (label "acr_cap_act") (quad-data 0)
-    (label "acr_cap_trim_seen") (quad-data 0)
-    (label "acr_cap_trim_ns") (quad-data 0)
-    ;; Byte-capped power-of-2 grown-nursery pool (4 buckets: 32K, 64K, 128K, 256K) with 250 ms idle hysteresis.
-    (label "acr_nur_pool_lock") (quad-data 0)
-    (label "acr_nur_pool_free") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (label "acr_nur_pool_cnt") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (label "acr_nur_pool_cap") (quad-data 0)
-    (label "acr_nur_pool_bytes") (quad-data 0)
-    (label "acr_nur_bkt_act") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (label "acr_nur_bkt_seen") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
-    (label "acr_nur_bkt_ns") (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)))
+  (xa-acr-emit-qspecs
+    '("acr_slab_growing" "acr_tcp_growing" "acr_slab_act" "acr_slab_trim_seen" "acr_slab_trim_ns"
+      "acr_cap_act" "acr_cap_trim_seen" "acr_cap_trim_ns" "acr_nur_pool_lock" "acr_nur_pool_free" 3
+      "acr_nur_pool_cnt" 3 "acr_nur_pool_cap" "acr_nur_pool_bytes" "acr_nur_bkt_act" 3
+      "acr_nur_bkt_seen" 3 "acr_nur_bkt_ns" 3)
+    acc))
 
 ;; Return the static .data labels emitted by xa-acr-links-data-ir.
 (def xa-acr-links-data-labels ()

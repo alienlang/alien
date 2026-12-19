@@ -623,6 +623,31 @@
             (cat "Wasm32 zero-bloat routine must not be parse-s: " nm)
             (xa-air-rt-st-check-wasm-eb (cdr nms) by-name)))))))
 
+;; Return t if S-expression `x` contains the string literal `needle` anywhere inside it (tail-worklist).
+(def- xa-air-rt-st-has-str-p (wl needle)
+  (if (null wl)
+    nil
+    (let ((x (car wl))
+          (rest (cdr wl)))
+      (cond
+        ((equal x needle) t)
+        ((pairp x) (xa-air-rt-st-has-str-p (cons (car x) (cons (cdr x) rest)) needle))
+        (t (xa-air-rt-st-has-str-p rest needle))))))
+
+;; Verify every compact Wasm32 byte-string override in `nms` is expanded and stripped of static `rt_d_byte_strs`.
+(def- xa-air-rt-st-check-wasm-bs (nms by-name)
+  (if (null nms)
+    nil
+    (let* ((nm (car nms))
+           (f (get by-name nm)))
+      (cond
+        ((null f) (cat "missing compact Wasm32 byte-str override: " nm))
+        ((not (null (xa-air-rt-w1n-form-lazy-tag f)))
+         (cat "unexpanded lazy Wasm32 byte-str override: " nm))
+        ((xa-air-rt-st-has-str-p (list f) "rt_d_byte_strs")
+         (cat "compact Wasm32 override still references rt_d_byte_strs: " nm))
+        (t (xa-air-rt-st-check-wasm-bs (cdr nms) by-name))))))
+
 ;; Index routine forms in `forms` into map `m` by exact routine name.
 (def- xa-air-rt-st-index-routines (forms m)
   (if (null forms)
@@ -684,12 +709,18 @@
                 e14
                 (cons "xa-air-rt-pal-ext-walk AST parity check failed on parse-s / bar-escape / mixed-case / rt_crc32c_raw / PAL / Win64" e14)))
          ;; Pin the 12 Wasm32 zero-bloat routines referenced by xa-be-wasm-eb-names as uncompressed (routine ...) forms.
-         (wasm-m (xa-air-rt-st-index-routines
-                   (xa-append-fast (xa-air-rt-full-merged-forms-for-lazy (xa-tgt-lookup "wasm32-wasi"))
-                     (xa-append-fast (xa-be-wasm-rt-override-routines) (xa-be-wasm-rt-sys-routines)))
-                   (map)))
-         (wasm-err (xa-air-rt-st-check-wasm-eb (xa-be-wasm-eb-names) wasm-m)))
-    (if (null wasm-err) e15 (cons wasm-err e15))))
+         (wasm-forms (xa-append-fast (xa-air-rt-full-merged-forms-for-lazy (xa-tgt-lookup "wasm32-wasi"))
+                       (xa-append-fast (xa-be-wasm-rt-override-routines) (xa-be-wasm-rt-sys-routines))))
+         (wasm-m (xa-air-rt-st-index-routines wasm-forms (map)))
+         (wasm-err (xa-air-rt-st-check-wasm-eb (xa-be-wasm-eb-names) wasm-m))
+         (e16 (if (null wasm-err) e15 (cons wasm-err e15)))
+         ;; Pin compact Wasm32 zero-bloat overrides: expand lazy `(parse-s ...)` shells and strip 6 KiB `rt_d_byte_strs`.
+         (eb-fmap (xa-be-wasm-eb-collect-forms wasm-forms t (map) nil))
+         (bs-ovrs (xa-be-wasm-eb-zero-bloat-overrides (map "has-ext-bytes" t "has-mut-bytes" t)
+                    eb-fmap (list nil nil nil nil (map)) t))
+         (bs-err (xa-air-rt-st-check-wasm-bs (xa-be-wasm-byte-str-names)
+                   (xa-air-rt-st-index-routines bs-ovrs (map)))))
+    (if (null bs-err) e16 (cons bs-err e16))))
 
 ;; Self-test suite verifying M4a core and M4b Alien-S v2 lowering, print/parse roundtrip, noguard GC invariants, and regressions.
 (def xa-air-rt-selftest ()

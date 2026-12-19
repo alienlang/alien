@@ -1006,141 +1006,75 @@
 
     ;; Major-GC helper invoked on an idle `--lib` TC from `rt_lib_run_trim_gc_on_tc`: runs one major GC and
     ;; refreshes the 48-bit idle-live baseline in `TC[73800]` (clearing backoff and root-dirty bits 48..63).
-    (routine "rt_lib_trim_gc_body" () -> ()
-      (attrs noguard)
-      (impl
-        (windows (ret)) (wasm32 (ret))
-        (portable
-          (let ((tc i64 (tc-load base)))
-            (if (or (!= (tc-load arena-depth) 0)
-                    (!= (tc-load catch-top) 0)
-                    (!= (load i64 (i64->ptr (+ tc 70064)) 0) 0))
-              (ret))
-            (tc-store is-major 1)
-            (call-void "rt_gc_run")
-            (let* ((l1 i64 (tc-load gc-bytes-live))
-                   (l2 i64 (load i64 (i64->ptr (+ tc 69992)) 0))
-                   (m48 i64 281474976710655))
-              (store i64 (i64->ptr (+ tc 73800)) 0
-                (if (u> l1 (- m48 l2)) m48 (+ l1 l2)))
-              (ret))))))
+    (parse-s "rt_lib_trim_gc_body" () () (attrs noguard)
+      "(routine \"rt_lib_trim_gc_body\" () -> () (attrs noguard) (impl (windows (ret)) (wasm32 (ret))
+        (portable (let ((tc i64 (tc-load base))) (if (or (!= (tc-load arena-depth) 0) (!= (tc-load
+        catch-top) 0) (!= (load i64 (i64->ptr (+ tc 70064)) 0) 0)) (ret)) (tc-store is-major 1) (call-void
+        \"rt_gc_run\") (let* ((l1 i64 (tc-load gc-bytes-live)) (l2 i64 (load i64 (i64->ptr (+ tc 69992)) 0))
+        (m48 i64 281474976710655)) (store i64 (i64->ptr (+ tc 73800)) 0 (if (u> l1 (- m48 l2)) m48 (+ l1
+        l2))) (ret))))))")
 
     ;; Zero-libc pre-GC planner for `rt_lib_thread_trim` (templated into `src/xa_air_rt_x64_tmpl_pal.aln`).
     ;; Returns 0 (no GC), -1 (`need_alloc` GC), or `u_ten > 0` (`need_dirty` GC).
-    (routine "rt_lib_thread_trim_plan" ((tc i64) (hp0 i64) (ct0 i64)) -> (i64)
-      (attrs noguard no-tc)
-      (impl
-        (windows (ret 0)) (wasm32 (ret 0))
-        (portable
-          (let* ((ad0 b1 (== (load i64 (i64->ptr (+ tc 65496)) 0) 0))
-                 (cln0 b1 (== (load i64 (i64->ptr (+ tc 70064)) 0) 0))
-                 (ns0 i64 (load i64 (i64->ptr (+ tc 16)) 0))
-                 (ne0 i64 (load i64 (i64->ptr (+ tc 24)) 0))
-                 (os0 i64 (load i64 (i64->ptr (+ tc 40)) 0))
-                 (oe0 i64 (load i64 (i64->ptr (+ tc 48)) 0))
-                 (ob0 i64 (load i64 (i64->ptr (+ tc 56)) 0))
-                 (u_nur i64 (if (and (!= ns0 0) (u>= hp0 ns0) (u<= hp0 ne0)) (- hp0 ns0) 0))
-                 (u_old i64 (if (and (!= os0 0) (u>= ob0 os0) (u<= ob0 oe0)) (- ob0 os0) 0))
-                 (u_los i64 (load i64 (i64->ptr (+ tc 69992)) 0))
-                 (m48 i64 281474976710655)
-                 (u_ten i64 (if (u> u_old (- m48 u_los)) m48 (+ u_old u_los)))
-                 (idle_raw i64 (load i64 (i64->ptr (+ tc 73800)) 0))
-                 (root_dirty b1 (< idle_raw 0))
-                 (idle0 i64 (and idle_raw m48))
-                 (cd i64 (and (shr idle_raw 48) 255))
-                 (ex i64 (and (shr idle_raw 56) 15))
-                 (idle_live i64 (if (u< u_ten idle0) u_ten idle0))
-                 (delta_ten i64 (if (u> u_ten idle_live) (- u_ten idle_live) 0))
-                 (gc_thr0 i64 (shr idle_live 3))
-                 (gc_thr1 i64 (if (u> gc_thr0 4194304) 4194304 gc_thr0))
-                 (gc_thr i64 (if (u> gc_thr1 65536) gc_thr1 65536))
-                 (need_alloc b1 (or (u> u_nur gc_thr) (u> delta_ten gc_thr)))
-                 (dirty_due b1 (and (not need_alloc) root_dirty (u> u_ten 65536)))
-                 (need_dirty b1 (and dirty_due (== cd 0))))
-            (if (u< u_ten idle0)
-              (store i64 (i64->ptr (+ tc 73800)) 0 (or u_ten (and idle_raw -281474976710656))))
-            (if (and ad0 cln0 (== ct0 0) dirty_due (not need_dirty))
-              (store i64 (i64->ptr (+ tc 73800)) 0
-                (or (or (or idle_live (shl (- cd 1) 48)) (shl ex 56)) -9223372036854775808)))
-            (if (and ad0 cln0 (== ct0 0))
-              (if need_alloc (ret -1) (if need_dirty (ret u_ten))))
-            (ret 0)))))))
+    (parse-s "rt_lib_thread_trim_plan" ((tc i64) (hp0 i64) (ct0 i64)) (i64) (attrs noguard no-tc)
+      "(routine \"rt_lib_thread_trim_plan\" ((tc i64) (hp0 i64) (ct0 i64)) -> (i64) (attrs noguard no-tc)
+        (impl (windows (ret 0)) (wasm32 (ret 0)) (portable (let* ((ad0 b1 (== (load i64 (i64->ptr (+ tc
+        65496)) 0) 0)) (cln0 b1 (== (load i64 (i64->ptr (+ tc 70064)) 0) 0)) (ns0 i64 (load i64 (i64->ptr
+        (+ tc 16)) 0)) (ne0 i64 (load i64 (i64->ptr (+ tc 24)) 0)) (os0 i64 (load i64 (i64->ptr (+ tc 40))
+        0)) (oe0 i64 (load i64 (i64->ptr (+ tc 48)) 0)) (ob0 i64 (load i64 (i64->ptr (+ tc 56)) 0)) (u_nur
+        i64 (if (and (!= ns0 0) (u>= hp0 ns0) (u<= hp0 ne0)) (- hp0 ns0) 0)) (u_old i64 (if (and (!= os0
+        0) (u>= ob0 os0) (u<= ob0 oe0)) (- ob0 os0) 0)) (u_los i64 (load i64 (i64->ptr (+ tc 69992)) 0))
+        (m48 i64 281474976710655) (u_ten i64 (if (u> u_old (- m48 u_los)) m48 (+ u_old u_los))) (idle_raw
+        i64 (load i64 (i64->ptr (+ tc 73800)) 0)) (root_dirty b1 (< idle_raw 0)) (idle0 i64 (and idle_raw
+        m48)) (cd i64 (and (shr idle_raw 48) 255)) (ex i64 (and (shr idle_raw 56) 15)) (idle_live i64 (if
+        (u< u_ten idle0) u_ten idle0)) (delta_ten i64 (if (u> u_ten idle_live) (- u_ten idle_live) 0))
+        (gc_thr0 i64 (shr idle_live 3)) (gc_thr1 i64 (if (u> gc_thr0 4194304) 4194304 gc_thr0)) (gc_thr
+        i64 (if (u> gc_thr1 65536) gc_thr1 65536)) (need_alloc b1 (or (u> u_nur gc_thr) (u> delta_ten
+        gc_thr))) (dirty_due b1 (and (not need_alloc) root_dirty (u> u_ten 65536))) (need_dirty b1 (and
+        dirty_due (== cd 0)))) (if (u< u_ten idle0) (store i64 (i64->ptr (+ tc 73800)) 0 (or u_ten (and
+        idle_raw -281474976710656)))) (if (and ad0 cln0 (== ct0 0) dirty_due (not need_dirty)) (store i64
+        (i64->ptr (+ tc 73800)) 0 (or (or (or idle_live (shl (- cd 1) 48)) (shl ex 56))
+        -9223372036854775808))) (if (and ad0 cln0 (== ct0 0)) (if need_alloc (ret -1) (if need_dirty (ret
+        u_ten)))) (ret 0)))))")))
 
 ;; Pure-OSS C-FFI attached-thread RSS/VMA page trimming (`rt_lib_trim_tc_unused`, `rt_lib_thread_trim`).
 (def xa-air-rt-pal-lib-trim-routines ()
   (append (xa-air-rt-pal-lib-trim-core-routines)
   '(
     ;; Zero-libc post-GC backoff & page-trim finisher for `rt_lib_thread_trim` (templated into `src/xa_air_rt_x64_tmpl_pal.aln`).
-    (routine "rt_lib_thread_trim_finish" ((tc i64) (old_raw i64) (plan i64)) -> (i64)
-      (attrs noguard no-tc)
-      (impl
-        (windows (ret 0)) (wasm32 (ret 0))
-        (portable
-          (if (> plan 0)
-            (let* ((m48 i64 281474976710655)
-                   (idle0 i64 (and old_raw m48))
-                   (ex i64 (and (shr old_raw 56) 15))
-                   (idle_live i64 (if (u< plan idle0) plan idle0))
-                   (gc_thr0 i64 (shr idle_live 3))
-                   (gc_thr1 i64 (if (u> gc_thr0 4194304) 4194304 gc_thr0))
-                   (gc_thr i64 (if (u> gc_thr1 65536) gc_thr1 65536))
-                   (live_a i64 (and (load i64 (i64->ptr (+ tc 73800)) 0) m48))
-                   (recl i64 (if (u> plan live_a) (- plan live_a) 0)))
-              (if (u< recl gc_thr)
-                (let* ((nex i64 (if (< ex 5) (+ ex 1) 5))
-                       (ncd i64 (- (shl 1 nex) 1)))
-                  (store i64 (i64->ptr (+ tc 73800)) 0
-                    (or (or live_a (shl ncd 48)) (shl nex 56)))))))
-          (let* ((ad0 b1 (== (load i64 (i64->ptr (+ tc 65496)) 0) 0))
-                 (hp i64 (load i64 (i64->ptr (+ tc 70016)) 0))
-                 (advised i64 (call "rt_lib_trim_tc_unused" tc hp 262144 262144))
-                 (ns2 i64 (load i64 (i64->ptr (+ tc 16)) 0))
-                 (ne2 i64 (load i64 (i64->ptr (+ tc 24)) 0))
-                 (nsz2 i64 (if (and (!= ns2 0) (u> ne2 ns2)) (- ne2 ns2) 0))
-                 (mn2 i64 (load i64 (i64->ptr (+ tc 144)) 0))
-                 (mj2 i64 (load i64 (i64->ptr (+ tc 152)) 0))
-                 (nf_loc i64 8388608))
-            (impl (apple (set! nf_loc 4194304)))
-            (let ((ep2 i64 (if (u> nsz2 nf_loc)
-                             (or (+ (+ mn2 mj2) 1) 4611686018427387904)
-                             (+ mj2 1))))
-              (impl
-                (apple
-                  (let ((rlo i64 (load i64 (i64->ptr (+ tc 73776)) 0))
-                        (shl i64 (load i64 (i64->ptr (+ tc 70024)) 0)))
-                    (if (and (!= rlo 0) (u>= rlo hp) (u< rlo shl))
-                      (store i64 (i64->ptr (+ tc 70024)) 0 rlo)))))
-              (if ad0 (store i64 (i64->ptr (+ tc 70136)) 0 ep2))
-              (ret advised))))))
+    (parse-s "rt_lib_thread_trim_finish" ((tc i64) (old_raw i64) (plan i64)) (i64) (attrs noguard no-tc)
+      "(routine \"rt_lib_thread_trim_finish\" ((tc i64) (old_raw i64) (plan i64)) -> (i64) (attrs noguard
+        no-tc) (impl (windows (ret 0)) (wasm32 (ret 0)) (portable (if (> plan 0) (let* ((m48 i64
+        281474976710655) (idle0 i64 (and old_raw m48)) (ex i64 (and (shr old_raw 56) 15)) (idle_live i64
+        (if (u< plan idle0) plan idle0)) (gc_thr0 i64 (shr idle_live 3)) (gc_thr1 i64 (if (u> gc_thr0
+        4194304) 4194304 gc_thr0)) (gc_thr i64 (if (u> gc_thr1 65536) gc_thr1 65536)) (live_a i64 (and
+        (load i64 (i64->ptr (+ tc 73800)) 0) m48)) (recl i64 (if (u> plan live_a) (- plan live_a) 0))) (if
+        (u< recl gc_thr) (let* ((nex i64 (if (< ex 5) (+ ex 1) 5)) (ncd i64 (- (shl 1 nex) 1))) (store i64
+        (i64->ptr (+ tc 73800)) 0 (or (or live_a (shl ncd 48)) (shl nex 56))))))) (let* ((ad0 b1 (== (load
+        i64 (i64->ptr (+ tc 65496)) 0) 0)) (hp i64 (load i64 (i64->ptr (+ tc 70016)) 0)) (advised i64
+        (call \"rt_lib_trim_tc_unused\" tc hp 262144 262144)) (ns2 i64 (load i64 (i64->ptr (+ tc 16)) 0))
+        (ne2 i64 (load i64 (i64->ptr (+ tc 24)) 0)) (nsz2 i64 (if (and (!= ns2 0) (u> ne2 ns2)) (- ne2
+        ns2) 0)) (mn2 i64 (load i64 (i64->ptr (+ tc 144)) 0)) (mj2 i64 (load i64 (i64->ptr (+ tc 152)) 0))
+        (nf_loc i64 8388608)) (impl (apple (set! nf_loc 4194304))) (let ((ep2 i64 (if (u> nsz2 nf_loc) (or
+        (+ (+ mn2 mj2) 1) 4611686018427387904) (+ mj2 1)))) (impl (apple (let ((rlo i64 (load i64
+        (i64->ptr (+ tc 73776)) 0)) (shl i64 (load i64 (i64->ptr (+ tc 70024)) 0))) (if (and (!= rlo 0)
+        (u>= rlo hp) (u< rlo shl)) (store i64 (i64->ptr (+ tc 70024)) 0 rlo))))) (if ad0 (store i64
+        (i64->ptr (+ tc 70136)) 0 ep2)) (ret advised))))))")
 
     ;; Public C-ABI `<pfx>alien_lib_thread_trim()`: collects idle dead nursery/old-gen/LOS garbage on the calling
     ;; `--lib` TC when quiescent, then trims unused pages past a 256 KiB warm floor in old-gen and nursery.
     ;; Note: on Win64 COFF, `rt_lib_thread_trim` returns -1 when uninitialized or active and 0 when idle.
-    (routine "rt_lib_thread_trim" () -> (i64)
-      (attrs noguard no-tc)
-      (impl
-        (static (ret 0)) (windows (ret 0)) (wasm32 (ret 0))
-        (portable
-          (call-void "rt_lib_lock_acquire")
-          (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
-            (progn (call-void "rt_lib_lock_release") (ret -1)))
-          (let* ((key i64 (load i64 (i64->ptr (sym-addr "rt_lib_tc_key")) 0))
-                 (tc i64 (call-ext-raw "pthread_getspecific" 0 key)))
-            (if (== tc 0) (progn (call-void "rt_lib_lock_release") (ret 0)))
-            (if (or (!= (load i64 (i64->ptr (+ tc 70040)) 0) 0)
-                    (!= (load i64 (i64->ptr (+ tc 70072)) 0) 0)
-                    (!= (load i64 (i64->ptr (+ tc 65496)) 0) 0)
-                    (!= (load i64 (i64->ptr (+ tc 70064)) 0) 0)
-                    (!= (load i64 (i64->ptr (+ tc 70056)) 0) 0))
-              (progn (call-void "rt_lib_lock_release") (ret -1)))
-            (let ((hp0 i64 (load i64 (i64->ptr (+ tc 70016)) 0))
-                  (ct0 i64 (load i64 (i64->ptr (+ tc 208)) 0)))
-              (call-void "rt_lib_lock_release")
-              (let ((old_raw i64 (load i64 (i64->ptr (+ tc 73800)) 0))
-                    (plan i64 (call "rt_lib_thread_trim_plan" tc hp0 ct0)))
-                (if (!= plan 0)
-                  (let* ((em0 i64 (load i64 (i64->ptr (+ tc 320)) 0))
-                         (rc i64 (call "rt_lib_run_trim_gc_on_tc" tc)))
-                    (store i64 (i64->ptr (+ tc 320)) 0 em0)
-                    (if (!= rc 0) (ret -1))))
-                (tailcall "rt_lib_thread_trim_finish" tc old_raw plan))))))))))
+    (parse-s "rt_lib_thread_trim" () (i64) (attrs noguard no-tc)
+      "(routine \"rt_lib_thread_trim\" () -> (i64) (attrs noguard no-tc) (impl (static (ret 0)) (windows
+        (ret 0)) (wasm32 (ret 0)) (portable (call-void \"rt_lib_lock_acquire\") (if (!= (load-acq i64
+        (i64->ptr (sym-addr \"rt_lib_init_state\")) 0) 1) (progn (call-void \"rt_lib_lock_release\") (ret
+        -1))) (let* ((key i64 (load i64 (i64->ptr (sym-addr \"rt_lib_tc_key\")) 0)) (tc i64 (call-ext-raw
+        \"pthread_getspecific\" 0 key))) (if (== tc 0) (progn (call-void \"rt_lib_lock_release\") (ret 0)))
+        (if (or (!= (load i64 (i64->ptr (+ tc 70040)) 0) 0) (!= (load i64 (i64->ptr (+ tc 70072)) 0) 0)
+        (!= (load i64 (i64->ptr (+ tc 65496)) 0) 0) (!= (load i64 (i64->ptr (+ tc 70064)) 0) 0) (!= (load
+        i64 (i64->ptr (+ tc 70056)) 0) 0)) (progn (call-void \"rt_lib_lock_release\") (ret -1))) (let ((hp0
+        i64 (load i64 (i64->ptr (+ tc 70016)) 0)) (ct0 i64 (load i64 (i64->ptr (+ tc 208)) 0))) (call-void
+        \"rt_lib_lock_release\") (let ((old_raw i64 (load i64 (i64->ptr (+ tc 73800)) 0)) (plan i64 (call
+        \"rt_lib_thread_trim_plan\" tc hp0 ct0))) (if (!= plan 0) (let* ((em0 i64 (load i64 (i64->ptr (+ tc
+        320)) 0)) (rc i64 (call \"rt_lib_run_trim_gc_on_tc\" tc))) (store i64 (i64->ptr (+ tc 320)) 0 em0)
+        (if (!= rc 0) (ret -1)))) (tailcall \"rt_lib_thread_trim_finish\" tc old_raw plan)))))))"))))
