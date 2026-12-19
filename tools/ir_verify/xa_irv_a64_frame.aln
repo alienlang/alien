@@ -33,7 +33,8 @@
   (and (fx< lo hi)
        (or (and (fx>= lo 144) (fx<= hi 176)) (and (fx>= lo 200) (fx<= hi 208)) (and (fx>= lo 216) (fx<= hi 224))
            (and (fx>= lo 232) (fx<= hi 264)) (and (fx>= lo 320) (fx<= hi 344)) (and (fx>= lo 496) (fx<= hi 504))
-           (and (fx>= lo 512) (fx<= hi 8704)) (and (fx>= lo 65496) (fx<= hi 65504)))))
+           (and (fx>= lo 512) (fx<= hi 8704)) (and (fx>= lo 65496) (fx<= hi 65504))
+           (and (fx>= lo 77352) (fx<= hi 77360)) (and (fx>= lo 77368) (fx<= hi 77376)))))
 
 ;; True when immediate-offset load `ins` (GPR or FP/SIMD, single, pair or acquire) through a TC base at exact offset
 ;; `toff` reads only plain-data TC bytes over its whole width (xav-a64-tc-plain-span-p).
@@ -502,6 +503,13 @@
          ((not (fx= (fxand pm8 1) 0)) (xav-a64-arg-bad-msg 1 pm-ptr tgt fn-name idx))
          ((xav-a64-forged-val-p st) (cat fn-name "@" (str idx) ": forged tagged constant in x0 passed to " tgt))
          (t "")))
+      ((and (fx>= (len tgt) 10) (string-eq-at tgt 0 "rt_otel_"))
+       (let* ((ar (xav-amir-rt-arity-otel tgt))
+              (bad (if (fx<= ar 0) 0 (fxand pm8 (fx- (fxshl 1 ar) 1)))))
+         (cond
+           ((not (fx= bad 0)) (xav-a64-arg-bad-msg bad pm-ptr tgt fn-name idx))
+           ((fx> ar 0) (xav-a64-otel-forged-arg-err tgt ar 0 st fn-name idx))
+           (t ""))))
       ((fx= pm8 0) "")
       ((or (equal tgt "rt_tail_guard") (equal tgt "rt_unwind_return") (xav-a64-trap-lbl-p tgt)) "")
       (t
@@ -646,7 +654,8 @@
               (is-tc (or (fx= base 28) (has tc-ptrs base)))
               (tc-off (if is-tc (fx+ (if (fx= base 28) 0 (get tc-ptrs base)) lo) -1))
               (is-crec (or (and (fx< base 31) (not (fx= (fxand crec-m (xav-bit base)) 0)))
-                           (and is-tc (fx>= tc-off 8704) (fx<= tc-off 8728)))))
+                           (and is-tc (or (and (fx>= tc-off 8704) (fx<= tc-off 8728))
+                                          (and (fx>= tc-off 8736) (fx<= tc-off 8760)))))))
          (cond
            ((and (eq (car ins) 'stp-pre) (equal ins '(stp-pre 29 30 31 -2))) "")
            ((and (eq (car ins) 'stp-pre) (equal ins '(stp-pre 9 30 31 -2)) (not (fx= (fxand (at st 20) 2) 0))) "")
@@ -655,7 +664,7 @@
             "")
            ((and (eq op 'str-x) is-tc (fx= tc-off 208)
                  (or (not (fx= (fxand (fxor crec-m (at st 17)) (xav-bit (xav-i1 ins))) 0))
-                     (and (has tc-ptrs (xav-i1 ins)) (fx= (get tc-ptrs (xav-i1 ins)) 8704))))
+                     (and (has tc-ptrs (xav-i1 ins)) (or (fx= (get tc-ptrs (xav-i1 ins)) 8704) (fx= (get tc-ptrs (xav-i1 ins)) 8736)))))
             "")
            ((and (eq op 'str-x) is-crec
                  (or (and (fx= lo 0) (not (fx= (fxand (at st 17) (xav-bit (xav-i1 ins))) 0)))
@@ -757,9 +766,14 @@
                            ((and (fx< elo 336) (fx> ehi 328) (not (xav-a64-fuel-store-ok-p ins st elo)))
                             (cat fn-name "@" (str idx) ": sandbox fuel [x28 + 328] written with a value that is not the current"
                                  " fuel minus a positive immediate"))
-                           ((and (fx< elo 8736) (fx> ehi 8704) (not (xav-a64-crec-store-ok-p ins (fx- elo 8704) st)))
+                           ((and (fx= boff 8736) (not strict-p) (eq op 'stur-x) (or (fx= lo -32) (fx= lo -24))
+                                 in-pat (not (fx= (fxand (at st 20) 8) 0))) "")
+                           ((and (fx< elo 8768) (fx> ehi 8704) (not (fx= boff 8736)) (fx> ehi 8736))
+                            (cat fn-name "@" (str idx) ": forbidden write to private TC slot [x28 + " (str elo) "]"))
+                           ((and (fx< elo 8768) (fx> ehi 8704)
+                                 (not (xav-a64-crec-store-ok-p ins (fx- elo (if (fx= boff 8736) 8736 8704)) st)))
                             (cat fn-name "@" (str idx) ": unverified catch record field store at [x28 + " (str elo) "]"))
-                           ((and (fx< elo 8736) (fx> ehi 8704) (not in-pat))
+                           ((and (fx< elo 8768) (fx> ehi 8704) (not in-pat))
                             (cat fn-name "@" (str idx) ": catch record field store outside the verified catch-enter sequence"))
                            ((and (fx< elo 216) (fx> ehi 208)
                                  (or (not (fx= elo 208)) (not (fx= ehi 216)) (not (xav-a64-catch-top-src-ok-p ins st))))
@@ -769,6 +783,8 @@
                            (t ""))))
                       ((and (fx< base 31) (not (fx= (fxand crec-m (xav-bit base)) 0)))
                        (cond
+                         ((and (not strict-p) (eq op 'stur-x) (or (fx= lo -32) (fx= lo -24)) in-pat
+                               (not (fx= (fxand (get-or (at st 13) 9002 0) (xav-bit base)) 0))) "")
                          ((not (xav-a64-crec-store-ok-p ins lo st))
                           (cat fn-name "@" (str idx) ": unverified catch record field store at offset " (str lo)))
                          ((not in-pat)

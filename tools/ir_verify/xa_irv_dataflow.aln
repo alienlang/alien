@@ -114,7 +114,9 @@
     (cond
       ((not (pairp p)) p)
       ((and (eq (car p) 'ctop) (equal (cdr p) 32)) (if (eq cf 'cnonempty) (cons 'cslot 0) 'raw))
+      ((and (eq (car p) 'ctop) (equal (cdr p) 64)) (if (eq cf 'cnonempty) (cons 'ocslot 0) 'raw))
       ((and (eq cf 'cempty) (eq (car p) 'tcb) (equal (cdr p) 8704)) (cons 'cslot 0))
+      ((and (eq cf 'cempty) (eq (car p) 'tcb) (equal (cdr p) 8736)) (cons 'ocslot 0))
       (t p))))
 
 ;; Drop the catch-chain facts of `fpm` where gs:[208] may change (calls, unwinds, gs: stores), since each describes the
@@ -188,7 +190,8 @@
         (and (fx>= off 65480) (fx<= end 65504))
         (and (fx>= off 69744) (fx<= end 69800))
         (and (fx>= off 70016) (fx<= end 70032))
-        (and (fx>= off 77352) (fx<= end 77360)))))
+        (and (fx>= off 77352) (fx<= end 77360))
+        (and (fx>= off 77368) (fx<= end 77376)))))
 
 ;; Taint mask of loading `[disp, disp + w)` through TC provenance `p`: bit 1 when the bytes may hold a TC pointer, bit
 ;; 2 when they may hold a stack address. Through the TC base both bits are set unless the bytes are plain data
@@ -2986,11 +2989,11 @@
   (let ((rt (xav-i1 ins)))
     (and (eq (car ins) 'str-x) (fx< rt 31)
          (or (not (fx= (fxand (fxor (at st 17) (at st 19)) (xav-bit rt)) 0))
-             (and (has (at st 14) rt) (fx= (get (at st 14) rt) 8704))))))
+             (and (has (at st 14) rt) (or (fx= (get (at st 14) rt) 8704) (fx= (get (at st 14) rt) 8736)))))))
 
 ;; True when storing GPR `rt` to the catch top would install a new record (a verified record or the TC initial catch
 ;; frame), as opposed to restoring a previous catch top.
 (def xav-a64-crec-install-src-p ((rt i64) (st vec)) -> bool
   (and (fx< rt 31)
        (or (not (fx= (fxand (at st 19) (xav-bit rt)) 0))
-           (and (has (at st 14) rt) (fx= (get (at st 14) rt) 8704)))))
+           (and (has (at st 14) rt) (or (fx= (get (at st 14) rt) 8704) (fx= (get (at st 14) rt) 8736))))))

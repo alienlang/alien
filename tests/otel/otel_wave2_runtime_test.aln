@@ -978,6 +978,129 @@
       (and ok-o1 ok-o2 ok-dis)
       (cat "o1=" (str ok-o1) " o2=" (str ok-o2) " dis=" (str ok-dis) " " (nth 3 cr1) " " (nth 3 cr2)) fails)))
 
+;; Verify --acr --otel `xa-try` OTel scope/sync-op unwind, full-rt `!jit` `xa-try` OTel unwind, and AArch64 ACR `catch-return` (`rt_otel_catch_unwind`).
+(def- test-w4-acr-try-and-catch-regress ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((src
+           (cat
+             "(def noop () -> i64 !actors 0)\n"
+             "(def throw-rv ((cap any)) -> i64 (!trace !io)\n"
+             "  (with-span \"dyn.in\" (list (otel-kv-i64 \"k\" 1)) (return-val 888)))\n"
+             "(def main () -> i64 (!trace !io !actors !try)\n"
+             "  (let* ((_sp (spawn noop nil))\n"
+             "         (cap (cdr (otel-claim-drain-cap)))\n"
+             "         (inc (cdr (otel-provider-activate cap 4096 4194304)))\n"
+             "         (_s (otel-set-sampler-cfg cap 1 0))\n"
+             "         ;; 1) xa-try around with-span: must unwind, export ERROR span, and leave 0 active spans\n"
+             "         (t1 (xa-try (lambda () (with-span \"err.span\" (list (otel-kv-i64 \"k\" 1)) (error \"b1\")))))\n"
+             "         (v1 (cdr (otel-ring-drain cap 16)))\n"
+             "         (ok1 (and (eq (at t1 0) 'err) (fx= (len v1) 1)\n"
+             "                   (fx= (fxand (fxshr (bytes-u32-at (at v1 0) 4) 19) 3) 2)))\n"
+             "         ;; 2) xa-try around otel-with-sync-op: must release sync_op and account sync_lost=1\n"
+             "         (_e2 (with-span \"pre.so\" nil nil))\n"
+             "         (t2 (xa-try (lambda ()\n"
+             "                       (otel-with-sync-op (tok cap)\n"
+             "                         (let ((_d (otel-ring-drain-op tok 16))) (error \"b2\"))))))\n"
+             "         (st2 (cdr (otel-stats-snapshot cap)))\n"
+             "         (_e3 (with-span \"post.so\" nil nil))\n"
+             "         (dr2 (otel-ring-drain cap 16))\n"
+             "         (ok2 (and (eq (at t2 0) 'err) (fx= (at st2 6) 1) (car dr2) (fx= (len (cdr dr2)) 1)))\n"
+             "         ;; 3) cross-fn catch-return / return-val unwind (exercises rt_otel_catch_unwind)\n"
+             "         (rv (catch-return (with-span \"dyn.out\" nil (throw-rv cap))))\n"
+             "         (v3 (cdr (otel-ring-drain cap 16)))\n"
+             "         (ok3 (and (fx= rv 888) (fx= (len v3) 2)))\n"
+             "         (bs (otel-provider-begin-shutdown cap))\n"
+             "         (fs (otel-provider-finish-shutdown cap t inc))\n"
+             "         (_rl (otel-release-drain-cap cap)))\n"
+             "    (if (and ok1 ok2 ok3 (fx= (cdr bs) 0) (car fs)) 0 1)))\n"))
+         (cx (compile-bin dir "w4_acr_try_x64" src '("--acr" "-O2")))
+         (rx (if (fx= (nth 1 cx) 0)
+               (run-cmd (list "env" "ALIEN_ACR_WORKERS=4" (car cx) "--gc-size" "65536" "--call" "main" "--args" "()"))
+               '(-1 "" "" "")))
+         (f1 (check "wave4-acr-x64-try-syncop-catch-unwind-GC64K"
+               (and (fx= (nth 1 cx) 0) (fx= (nth 0 rx) 0) (exact-out-p (nth 1 rx) "0"))
+               (cat (nth 4 cx) (nth 3 rx)) fails))
+         (src-j (cat "(def main () -> i64 (!trace !io !try !jit)\n"
+                     "  (let* ((cap (cdr (otel-claim-drain-cap)))\n"
+                     "         (inc (cdr (otel-provider-activate cap 4096 4194304)))\n"
+                     "         (_s (otel-set-sampler-cfg cap 1 0))\n"
+                     "         (t1 (xa-try (lambda () (with-span \"jit.err\" nil (error \"bj\")))))\n"
+                     "         (v1 (cdr (otel-ring-drain cap 16)))\n"
+                     "         (_j (if (fx= (len v1) 999) (xa-jit-sandbox \"\" \"f\" nil 1000 1000 1000) nil))\n"
+                     "         (bs (otel-provider-begin-shutdown cap))\n"
+                     "         (fs (otel-provider-finish-shutdown cap t inc))\n"
+                     "         (_rl (otel-release-drain-cap cap)))\n"
+                     "    (if (and (eq (at t1 0) 'err) (fx= (len v1) 1) (fx= (cdr bs) 0) (car fs)) 0 1)))\n"))
+         (cj (compile-bin dir "w4_jit_try_x64" src-j '("-O2")))
+         (rj (if (fx= (nth 1 cj) 0) (run-cmd (list (car cj) "--call" "main" "--args" "()")) '(-1 "" "" "")))
+         (f1b (check "wave4-x64-fullrt-jit-try-otel-unwind"
+                (and (fx= (nth 1 cj) 0) (fx= (nth 0 rj) 0) (exact-out-p (nth 1 rj) "0"))
+                (cat (nth 4 cj) (nth 3 rj)) f1))
+         (ca (compile-bin dir "w4_acr_try_a64" src '("--target" "aarch64-linux" "--acr" "-O2")))
+         (f2 (check "wave4-acr-a64-compile-with-catch-unwind"
+               (fx= (nth 1 ca) 0) (nth 4 ca) f1b))
+         (qpath (which-path "qemu-aarch64")))
+    (if (not (equal qpath ""))
+      (let ((ra (if (fx= (nth 1 ca) 0)
+                  (run-cmd (list "env" "ALIEN_ACR_WORKERS=4" qpath (car ca) "--gc-size" "65536" "--call" "main" "--args" "()"))
+                  '(-1 "" "" ""))))
+        (check "wave4-acr-a64-qemu-try-syncop-catch-unwind-GC64K"
+          (and (fx= (nth 0 ra) 0) (exact-out-p (nth 1 ra) "0"))
+          (nth 3 ra) f2))
+      (progn (print "[SKIP] wave4-acr-a64-qemu-try-syncop-catch-unwind-GC64K: qemu-aarch64 not found") f2))))
+
+;; Build an N-def `--otel` `!jit` program exercising `xa-try` unwind for both `with-span` and `otel-with-sync-op`.
+(def- mk-jit-otel-try-src ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n)
+    (cat acc
+      "(def main () -> i64 (!trace !io !try !jit)\n"
+      "  (let* ((cap (cdr (otel-claim-drain-cap)))\n"
+      "         (inc (cdr (otel-provider-activate cap 4096 4194304)))\n"
+      "         (_s (otel-set-sampler-cfg cap 1 0))\n"
+      "         (t1 (xa-try (lambda () (with-span \"jit.span\" nil (error \"bs\")))))\n"
+      "         (v1 (cdr (otel-ring-drain cap 16)))\n"
+      "         (_j (if (fx= (len v1) 999) (xa-jit-sandbox \"\" \"f\" nil 1000 1000 1000) nil))\n"
+      "         (_p (with-span \"jit.pre\" nil nil))\n"
+      "         (t2 (xa-try (lambda () (otel-with-sync-op (tok cap) (let ((_d (otel-ring-drain-op tok 16))) (error \"bo\"))))))\n"
+      "         (st2 (cdr (otel-stats-snapshot cap)))\n"
+      "         (_q (with-span \"jit.post\" nil nil))\n"
+      "         (dr2 (otel-ring-drain cap 16))\n"
+      "         (bs (otel-provider-begin-shutdown cap))\n"
+      "         (fs (otel-provider-finish-shutdown cap t inc))\n"
+      "         (_rl (otel-release-drain-cap cap)))\n"
+      "    (if (and (eq (at t1 0) 'err) (fx= (len v1) 1)\n"
+      "             (eq (at t2 0) 'err) (fx= (at st2 6) 1) (car dr2) (fx= (len (cdr dr2)) 1)\n"
+      "             (fx= (cdr bs) 0) (car fs)) 0 1)))\n")
+    (mk-jit-otel-try-src (fx+ i 1) n (cat acc "(def pp" (str i) " ((x i64)) -> i64 (fx+ x " (str i) "))\n"))))
+
+;; Verify >=64-def x86-64 parallel unified-JIT M4b (`-O1`/`-O2`) and AArch64 stock JIT (`-O1`/`-O2`, qemu) `--otel` `xa-try` unwind.
+(def- test-w4-par-jit-and-a64-jit-otel ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((src80 (mk-jit-otel-try-src 0 80 ""))
+         (src8 (mk-jit-otel-try-src 0 8 ""))
+         (cx1 (compile-bin dir "w4_par_jit_x64_o1" src80 '("-O1")))
+         (rx1 (if (fx= (nth 1 cx1) 0) (run-cmd (list (car cx1) "--gc-size" "65536" "--call" "main" "--args" "()")) '(-1 "" "" "")))
+         (f1 (check "wave4-x64-par-unified-jit-80def-try-span-and-syncop-O1"
+               (and (fx= (nth 1 cx1) 0) (fx= (nth 0 rx1) 0) (exact-out-p (nth 1 rx1) "0"))
+               (cat (nth 4 cx1) (nth 3 rx1)) fails))
+         (cx2 (compile-bin dir "w4_par_jit_x64_o2" src80 '("-O2")))
+         (rx2 (if (fx= (nth 1 cx2) 0) (run-cmd (list (car cx2) "--gc-size" "65536" "--call" "main" "--args" "()")) '(-1 "" "" "")))
+         (f2 (check "wave4-x64-par-unified-jit-80def-try-span-and-syncop-O2"
+               (and (fx= (nth 1 cx2) 0) (fx= (nth 0 rx2) 0) (exact-out-p (nth 1 rx2) "0"))
+               (cat (nth 4 cx2) (nth 3 rx2)) f1))
+         (ca1 (compile-bin dir "w4_jit_a64_o1" src8 '("--target" "aarch64-linux" "-O1")))
+         (ca2 (compile-bin dir "w4_jit_a64_o2" src80 '("--target" "aarch64-linux" "-O2")))
+         (f3 (check "wave4-a64-jit-compile-O1-and-80def-O2"
+               (and (fx= (nth 1 ca1) 0) (fx= (nth 1 ca2) 0))
+               (cat (nth 4 ca1) (nth 4 ca2)) f2))
+         (qpath (which-path "qemu-aarch64")))
+    (if (not (equal qpath ""))
+      (let* ((ra1 (if (fx= (nth 1 ca1) 0) (run-cmd (list qpath (car ca1) "--gc-size" "65536" "--call" "main" "--args" "()")) '(-1 "" "" "")))
+             (ra2 (if (fx= (nth 1 ca2) 0) (run-cmd (list qpath (car ca2) "--gc-size" "65536" "--call" "main" "--args" "()")) '(-1 "" "" ""))))
+        (check "wave4-a64-jit-qemu-try-span-and-syncop-O1-O2-GC64K"
+          (and (fx= (nth 0 ra1) 0) (exact-out-p (nth 1 ra1) "0")
+               (fx= (nth 0 ra2) 0) (exact-out-p (nth 1 ra2) "0"))
+          (cat "o1=" (nth 3 ra1) " o2=" (nth 3 ra2)) f3))
+      (progn (print "[SKIP] wave4-a64-jit-qemu-try-span-and-syncop-O1-O2-GC64K: qemu-aarch64 not found") f3))))
+
 ;; Entry point running all Wave 2 OTel runtime end-to-end tests.
 (def xa-cli-main () (!io !fs !exec)
   (let* ((dir (cat "/tmp/alien-otel-w2-" (str (sys-time-ns))))
@@ -992,7 +1115,9 @@
          (f8 (test-w4-r2-drain-shutdown dir f7))
          (f9 (test-obj-lit-and-jit-otel dir f8))
          (f10 (test-w4-par-m4b-otel dir f9))
+         (f11 (test-w4-acr-try-and-catch-regress dir f10))
+         (f12 (test-w4-par-jit-and-a64-jit-otel dir f11))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
-    (if (fx= f10 0)
+    (if (fx= f12 0)
       (progn (print "=== ALL WAVE 2 OTEL RUNTIME TESTS PASSED ===") 0)
-      (progn (print (cat "=== WAVE 2 OTEL RUNTIME TESTS FAILED: " (str f10) " ===")) (error "otel_wave2_runtime_test failed")))))
+      (progn (print (cat "=== WAVE 2 OTEL RUNTIME TESTS FAILED: " (str f12) " ===")) (error "otel_wave2_runtime_test failed")))))

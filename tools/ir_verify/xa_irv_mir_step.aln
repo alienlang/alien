@@ -118,11 +118,13 @@
                       (and (fx= op 14) (let ((b (xav-i2 ins))) (or (fx= b 4) (fx= b 5))))
                       (and (not (fx= wmask 0)) (not (fx= (fxand rmask 48) 0))))))
       fpm
-      (let ((fpm0 (xav-amir-llbl-step ins prev-ins fpm
-                    (xav-amir-cstack-step ins fpm
-                      (xav-amir-cslot-fill-step ins prev-ins rsp fpm
-                        (xav-step-fpm ins rsp framed (xav-amir-pair-fpm ins prev-ins fpm) rmask wmask)))
-                    l2b rmask wmask code-lbls)))
+      (let* ((fpm0a (xav-amir-llbl-step ins prev-ins fpm
+                      (xav-amir-cstack-step ins fpm
+                        (xav-amir-cslot-fill-step ins prev-ins rsp fpm
+                          (xav-step-fpm ins rsp framed (xav-amir-pair-fpm ins prev-ins fpm) rmask wmask)))
+                      l2b rmask wmask code-lbls))
+             (fpm0 (if (and (has fpm0a 44) (not (fx= (fxand wmask 512) 0)))
+                     (del fpm0a 44) fpm0a)))
         (cond
           ((not (fx= nhr-cs3 0)) (put fpm0 39 nhr-cs3))
           ((and (fx> (map-len fpm0) 0) (has fpm0 39)) (del fpm0 39))
@@ -1108,7 +1110,8 @@
                         (if is-wrs (xav-fpm-del-mask fpm wcall) (xav-fpm-catch-changed (xav-fpm-del-mask fpm wcall)))
                         (cond (is-wrs wcall) ((equal tgt "rt_tail_guard_chk") 0) (t gclr)))))
              (nfpm1 (xav-amir-nz-step-call (if is-wrs keep 49160) fpm (xav-amir-hp-step-call tgt fpm nfpm0)))
-             (nfpm (if (has nfpm1 43) (del nfpm1 43) nfpm1))
+             (nfpm (let ((n43 (if (has nfpm1 43) (del nfpm1 43) nfpm1)))
+                     (if (has n43 44) (del n43 44) n43)))
              (ncd (xav-amir-call-dead-cd (at st 13) tgt gset gclr))
              (nfl-call (let ((fc (xav-flag-clr f4 31232)))
                          (if (and is-user-call (not ipra-call-p)) (xav-flag-set fc 16384) fc))))
@@ -1518,30 +1521,7 @@
        (equal (at imap (fx- e 2)) (list 10 9 0))
        (equal (at imap (fx- e 1)) (list 5 "e" "rt_unwind_return"))))
 
-;; Return true when `imap[idx..end-1]` matches the exact 20-instruction multi-value `h.catch-ret` arena-unwind block
-;; that saves MV regs, aligns `rsp`, calls no-GC `rt_arena_unwind_to`, and restores `rsp` and the saved MV regs.
-(def xav-amir-catch-arena-unwind-p ((imap xai-inst-vec) (idx i64) (end i64)) -> bool
-  (and (fx= (fx+ idx 20) end)
-       (equal (at imap idx) (list 18 7))
-       (equal (at imap (fx+ idx 1)) (list 18 2))
-       (equal (at imap (fx+ idx 2)) (list 18 1))
-       (equal (at imap (fx+ idx 3)) (list 18 8))
-       (equal (at imap (fx+ idx 4)) (list 18 9))
-       (equal (at imap (fx+ idx 5)) (list 1 10 4))
-       (equal (at imap (fx+ idx 6)) (list 31 4 -16))
-       (equal (at imap (fx+ idx 7)) (list 18 10))
-       (equal (at imap (fx+ idx 8)) (list 12 4 8))
-       (equal (at imap (fx+ idx 9)) (list 2 7 9 8))
-       (equal (at imap (fx+ idx 10)) (list 1 6 9))
-       (equal (at imap (fx+ idx 11)) (list 9 "rt_arena_unwind_to"))
-       (equal (at imap (fx+ idx 12)) (list 11 4 8))
-       (equal (at imap (fx+ idx 13)) (list 19 10))
-       (equal (at imap (fx+ idx 14)) (list 1 4 10))
-       (equal (at imap (fx+ idx 15)) (list 19 9))
-       (equal (at imap (fx+ idx 16)) (list 19 8))
-       (equal (at imap (fx+ idx 17)) (list 19 1))
-       (equal (at imap (fx+ idx 18)) (list 19 2))
-       (equal (at imap (fx+ idx 19)) (list 19 7))))
+;; (`xav-amir-catch-arena-unwind-p` lives in `xa_irv_encoder.aln`.)
 
 ;; Return true when `imap[idx..end-1]` is the exact 11-instruction multi-value `h.catch-ret` unwind tail
 ;; publishing MV count/marker, popping the catch frame, restoring handler `rbp`/`rsp` from `[r9+8]`/`[r9+16]`, and jumping to `[r9+24]`.
@@ -1645,6 +1625,16 @@
   (cond
     ((fx>= idx end)
      (values t st catch-edges nil))
+    ((and (eq (get-or (at st 10) 44 nil) 'hdl-r9) (fx<= (fx+ idx 11) end)
+          (xav-amir-otel-catch-unwind-p imap idx end)
+          (let ((rsp (at st 0)) (fl (at st 2)) (soffs (at st 7)))
+            (and (xav-flag-pm fl 1) (xav-flag-pm fl 2) (not (xav-flag-pm fl 512))
+                 (fx<= rsp -16) (fx= (fxand rsp 7) 0) (not (xav-amir-soffs-overlap-p soffs (fx- rsp 32) rsp))
+                 (not (and (fx> (map-len (at st 10)) 0)
+                           (or (has (at st 10) 38) (not (fx= (get-or (at st 10) 39 0) 0))))))))
+     (let ((nst (xav-amir-step-otel-catch-uw st)))
+       (xav-amir-exec-blk (fx+ idx 11) end imap nst fn-name meta-ngc is-jtbl jinfo next-tail-k l2b rt-tbls code-lbls
+         catch-edges (at imap (fx+ idx 10)) (at nst 5) (at nst 8) (at nst 9) nil need jspan-map)))
     ((and (xav-flag-pm (at st 2) 2048) (fx= (fx+ idx 20) end)
           (xav-amir-catch-arena-unwind-p imap idx end)
           (let ((rsp (at st 0))
@@ -2087,7 +2077,7 @@
       (let ((i1 (at imap (fx- e 2)))
             (i0 (at imap (fx- e 1))))
         (if (not (and (eq (car i1) 22) (or (eq (car i0) 5) (eq (car i0) 6))
-                      (eq (xav-fpm-tc-kind fpm (xav-i1 i1)) 'cslot)
+                      (xav-cslot-kind-p (xav-fpm-tc-kind fpm (xav-i1 i1)))
                       (equal (xav-fpm-tc-prov fpm (xav-i2 i1)) (cons 'tcb 63392))))
           -1
           (let* ((cc (xav-i1 i0))
@@ -2301,7 +2291,7 @@
            (cat fn-name ": AIR MIR function must start with (0 fn-lbl)"))
           ((and (null (nth 3 fent)) (not (xav-amir-has-guard-p insts req-frame)))
            (cat fn-name ": missing entry stack guard (gs:[504])"))
-          (t (xav-amir-check-bounds-loop insts 0 fn-name (if (null ll) (map) ll) fn-entries code-lbls strict-p bopts)))))))
+          (t (xav-amir-check-bounds-loop insts 0 fn-name (if (null ll) (map) ll) fn-entries code-lbls strict-p bopts (apply vec insts))))))))
 
 ;; Worklist verification of one function body from its entry state `in0` (xav-amir-wl-loop; `has-jt` with the jump-table
 ;; maps): (values ok msg). A rejected body runs once more with `need` bit 3, which turns the stack read guard

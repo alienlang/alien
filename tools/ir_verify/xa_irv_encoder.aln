@@ -1,4 +1,3 @@
-
 ;;; ============================================================================
 ;;; Section 6: Part B -- Exhaustive 0..179 (177-Opcode) x86-64 Encoder Cross-Checker
 ;;; ============================================================================
@@ -1149,3 +1148,401 @@
             (let ((imm (if (fx= op 150) (nth 2 ins) (nth 3 ins))))
               (if (or (equal imm 7) (equal (mod imm 8) 0)) "" (cat "raw immediate stored into the GC-scanned " rgn))))
            (t (cat "XMM or atomic store into the GC-scanned " rgn))))))))
+
+;; Public ACR entrypoints emitted by the ACR pass and their exact SysV GPR arities (`0..6`).
+;; Return -1 for everything else, including raw reactor, dirty worker, and UDP buffer helpers.
+(def xav-amir-rt-arity-acr ((nm str)) -> i64
+  (cond
+    ((fx< (len nm) 9) -1)
+    ((string-eq-at nm 7 "io_")
+     (cond
+       ((or (equal nm "rt_acr_io_read_line") (equal nm "rt_acr_io_sys_getcwd")) 0)
+       ((or (equal nm "rt_acr_io_proc_read_line") (equal nm "rt_acr_io_proc_spawn")
+            (equal nm "rt_acr_io_proc_wait") (equal nm "rt_acr_io_read_file")
+            (equal nm "rt_acr_io_sys_lstat") (equal nm "rt_acr_io_sys_mkdir")
+            (equal nm "rt_acr_io_sys_readdir") (equal nm "rt_acr_io_sys_readlink")
+            (equal nm "rt_acr_io_sys_stat") (equal nm "rt_acr_io_sys_unlink")
+            (equal nm "rt_acr_io_fd_fdatasync") (equal nm "rt_acr_io_fd_fsync_dir")) 1)
+       ((or (equal nm "rt_acr_io_append_file") (equal nm "rt_acr_io_proc_write")
+            (equal nm "rt_acr_io_sys_exec") (equal nm "rt_acr_io_sys_rename")
+            (equal nm "rt_acr_io_write_file") (equal nm "rt_acr_io_fd_flock")) 2)
+       ((or (equal nm "rt_acr_io_bytes_write_file") (equal nm "rt_acr_io_shm_ring_call")) 3)
+       (t -1)))
+    ((string-eq-at nm 7 "tcp")
+     (cond
+       ((or (equal nm "rt_acr_tcp_close") (equal nm "rt_acr_tcp_listen")
+            (equal nm "rt_acr_tcp_listen_reuseport") (equal nm "rt_acr_tcp6_listen")
+            (equal nm "rt_acr_tcp6_listen_reuseport")) 1)
+       ((equal nm "rt_acr_tcp_accept") 2)
+       ((or (equal nm "rt_acr_tcp_connect") (equal nm "rt_acr_tcp6_connect")
+            (equal nm "rt_acr_tcp_read") (equal nm "rt_acr_tcp_sendfile")
+            (equal nm "rt_acr_tcp_write")) 3)
+       ((equal nm "rt_acr_tcp_owner_cas") 4)
+       (t -1)))
+    ((string-eq-at nm 7 "udp_")
+     (cond
+       ((equal nm "rt_acr_udp_close") 1)
+       ((or (equal nm "rt_acr_udp_bind") (equal nm "rt_acr_udp_set_gro")) 2)
+       ((or (equal nm "rt_acr_udp_recv_from") (equal nm "rt_acr_udp_recv_gro")) 3)
+       ((equal nm "rt_acr_udp_recv_batch") 4)
+       ((or (equal nm "rt_acr_udp_send_batch") (equal nm "rt_acr_udp_send_to")) 5)
+       ((equal nm "rt_acr_udp_send_gso") 6)
+       (t -1)))
+    ((string-eq-at nm 7 "unix_")
+     (cond
+       ((or (equal nm "rt_acr_unix_accept") (equal nm "rt_acr_unix_close")
+            (equal nm "rt_acr_unix_connect") (equal nm "rt_acr_unix_listen")
+            (equal nm "rt_acr_unix_read_line")) 1)
+       ((equal nm "rt_acr_unix_write") 2)
+       ((or (equal nm "rt_acr_unix_read_line_bounded") (equal nm "rt_acr_unix_write_bounded")) 3)
+       (t -1)))
+    ((or (equal nm "rt_acr_make_ref") (equal nm "rt_acr_poll") (equal nm "rt_acr_recv")
+         (equal nm "rt_acr_self") (equal nm "rt_acr_sys_time_ns") (equal nm "rt_acr_sys_wall_seconds")) 0)
+    ((or (equal nm "rt_acr_demonitor") (equal nm "rt_acr_force") (equal nm "rt_acr_future")
+         (equal nm "rt_acr_recv_deadline")
+         (equal nm "rt_acr_link") (equal nm "rt_acr_monitor") (equal nm "rt_acr_monotonic_ns")
+         (equal nm "rt_acr_par_run") (equal nm "rt_acr_pid_alive") (equal nm "rt_acr_recv_f64_vec")
+         (equal nm "rt_acr_recv_i64_vec") (equal nm "rt_acr_recv_mbox_raw")
+         (equal nm "rt_acr_recv_timeout") (equal nm "rt_acr_trap_exit") (equal nm "rt_acr_unlink")) 1)
+    ((or (equal nm "rt_acr_exit_signal") (equal nm "rt_acr_node_listen") (equal nm "rt_acr_pmap")
+         (equal nm "rt_acr_pmap_vec") (equal nm "rt_acr_send") (equal nm "rt_acr_send_move")
+         (equal nm "rt_acr_spawn")) 2)
+    ((equal nm "rt_acr_node_connect") 3)
+    ((equal nm "rt_acr_pfold") 4)
+    (t -1)))
+
+;; Exact arity lookup (`0..4`, or `-1` for internal/unknown names) for all 36 audited public `rt_otel_*` entrypoints.
+(def xav-amir-rt-arity-otel ((nm str)) -> i64
+  (if (or (fx< (len nm) 10) (not (string-eq-at nm 0 "rt_otel_")))
+    -1
+    (case (at nm 8)
+      (97 (cond ((equal nm "rt_otel_after_fork") 0) ((equal nm "rt_otel_allow_degraded_prng") 1)
+                ((equal nm "rt_otel_ack_export_op") 2) (t -1)))
+      (99 (cond ((or (equal nm "rt_otel_ctx_get") (equal nm "rt_otel_ctx_ts")
+                     (equal nm "rt_otel_ctx_bag") (equal nm "rt_otel_claim_drain_cap")) 0)
+                ((or (equal nm "rt_otel_ctx_exit") (equal nm "rt_otel_ctx_exit_mv")) 1)
+                ((or (equal nm "rt_otel_ctx_enter") (equal nm "rt_otel_ctx_install_root")) 3)
+                (t -1)))
+      (102 (cond ((equal nm "rt_otel_flush_fence_begin") 1) ((equal nm "rt_otel_flush_fence_check") 2)
+                 ((equal nm "rt_otel_finish_shutdown_op") 3) (t -1)))
+      (105 (if (equal nm "rt_otel_incarnation_status") 1 -1))
+      (112 (cond ((equal nm "rt_otel_provider_begin_shutdown") 1)
+                 ((or (equal nm "rt_otel_provider_activate") (equal nm "rt_otel_provider_finish_shutdown")) 3)
+                 (t -1)))
+      (114 (cond ((or (equal nm "rt_otel_release_drain_cap") (equal nm "rt_otel_refresh_clock_offset")) 1)
+                 ((or (equal nm "rt_otel_ring_drain") (equal nm "rt_otel_ring_drain_op")) 2)
+                 (t -1)))
+      (115 (cond ((equal nm "rt_otel_span_enter") 0)
+                 ((or (equal nm "rt_otel_span_end") (equal nm "rt_otel_span_end_mv")
+                      (equal nm "rt_otel_sync_op_enter") (equal nm "rt_otel_sync_op_exit")
+                      (equal nm "rt_otel_sync_op_exit_mv") (equal nm "rt_otel_stats_snapshot")) 1)
+                 ((or (equal nm "rt_otel_set_status") (equal nm "rt_otel_seed_prng")) 2)
+                 ((equal nm "rt_otel_set_sampler_cfg") 3)
+                 ((equal nm "rt_otel_span_commit") 4)
+                 (t -1)))
+      (116 (cond ((equal nm "rt_otel_trace_attr") 1) ((equal nm "rt_otel_trace_event") 2)
+                 ((equal nm "rt_otel_trace_link") 3) (t -1)))
+      (else -1))))
+
+;; True when TC provenance kind `k` names either a standard 32-byte (`'cslot`) or OTel 64-byte (`'ocslot`) free catch slot.
+(def xav-cslot-kind-p (k) -> bool
+  (or (eq k 'cslot) (eq k 'ocslot)))
+
+;; True when `imap[idx..idx+11)` inside `[idx, end)` is the exact x86-64 `--otel` handler-entry `rt_otel_catch_unwind` bracket.
+(def xav-amir-otel-catch-unwind-p ((imap xai-inst-vec) (idx i64) (end i64)) -> bool
+  (and (fx>= idx 0) (fx<= (fx+ idx 11) end)
+       (equal (at imap idx) '(18 0))
+       (equal (at imap (fx+ idx 1)) '(18 1))
+       (equal (at imap (fx+ idx 2)) '(18 2))
+       (equal (at imap (fx+ idx 3)) '(18 8))
+       (equal (at imap (fx+ idx 4)) '(70 7 0))
+       (equal (at imap (fx+ idx 5)) '(1 6 9))
+       (equal (at imap (fx+ idx 6)) '(9 "rt_otel_catch_unwind"))
+       (equal (at imap (fx+ idx 7)) '(19 8))
+       (equal (at imap (fx+ idx 8)) '(19 2))
+       (equal (at imap (fx+ idx 9)) '(19 1))
+       (equal (at imap (fx+ idx 10)) '(19 0))))
+
+;; Post-state after stepping the verified 11-instruction x86-64 `--otel` handler-entry `rt_otel_catch_unwind` bracket:
+;; preserves `rax/rcx/rdx/r8`, callee-saved regs, and `mv-regs-clean`, clobbers `rdi/rsi/r9/r10/r11` (mask 3776), and
+;; consumes `fpm[44]` (`'hdl-r9`) so the bracket cannot execute twice.
+(def xav-amir-step-otel-catch-uw ((st xai-amir-st)) -> xai-amir-st
+  (let* ((fpm (at st 10))
+         (f0 (if (has fpm 44) (del fpm 44) fpm))
+         (f1 (xav-amir-llbl-clr (xav-fpm-del-mask (xav-fpm-drop-catch-facts f0) 3776) 3776))
+         (cd0 (at st 13))
+         (cd1 (fxor (xav-cd-clr-ptr60 (xav-cd-clr-adr cd0 3776) 3776) (fxor 3776 9007199254740992))))
+    (bind (nub num) (if (fx= (at st 12) 0) (values (at st 11) 0) (xav-ubnd-del-mask (at st 11) (at st 12) 3776))
+      (let* ((nst (xav-amir-mk-st (at st 0) (at st 1) (xav-flag-clr (at st 2) 10240)
+                    (fxand (at st 3) 61759) (fxand (at st 4) 61759)
+                    (xav-vk-clobber-mask-loop (at st 5) 3776 0) (at st 6) (at st 7)
+                    (xav-amir-pack-aux 0 (fxand (fxshr (at st 8) 16) 61759) 0)
+                    (fxand (fxor (at st 9) 3776) (fxxor (fxshl 3776 16) -1))
+                    f1 nub num cd1))
+             (ncfa (fxor (fxand (at st 14) (fxxor 16218065354752 -1)) 3776))
+             (ncfb (fxand (fxand (at st 15) 4294967295) (fxxor 247467712 -1))))
+        (xav-amir-st-cfi nst ncfa ncfb (at st 16))))))
+
+;; True when `imap[i..i+11)` inside `[i, e)` is the exact AArch64 `--otel` handler-entry `rt_otel_catch_unwind` bracket.
+(def xav-a64-otel-catch-uw-bracket-p ((imap vec) (i i64) (e i64)) -> bool
+  (and (fx>= i 0) (fx<= (fx+ i 11) e)
+       (equal (at imap i) '(stp-pre 0 1 31 -8))
+       (equal (at imap (fx+ i 1)) '(stp-off 2 3 31 2))
+       (equal (at imap (fx+ i 2)) '(stp-off 4 5 31 4))
+       (equal (at imap (fx+ i 3)) '(stp-off 6 7 31 6))
+       (equal (at imap (fx+ i 4)) '(mov-rr 0 28))
+       (equal (at imap (fx+ i 5)) '(mov-rr 1 9))
+       (equal (at imap (fx+ i 6)) '(bl "rt_otel_catch_unwind"))
+       (equal (at imap (fx+ i 7)) '(ldp-off 6 7 31 6))
+       (equal (at imap (fx+ i 8)) '(ldp-off 4 5 31 4))
+       (equal (at imap (fx+ i 9)) '(ldp-off 2 3 31 2))
+       (equal (at imap (fx+ i 10)) '(ldp-post 0 1 31 8))))
+
+;; True when `v[j]` is one of the 4 `stp-pre`/`stp-off` saves of `xav-a64-otel-catch-uw-bracket-p`.
+(def xav-a64-csp-otel-uw-push-p ((v vec) (j i64)) -> bool
+  (let ((n (vec-len v)))
+    (and (fx>= j 0) (fx< j n) (or (eq (car (at v j)) 'stp-pre) (eq (car (at v j)) 'stp-off))
+         (or (xav-a64-otel-catch-uw-bracket-p v j n)
+             (and (fx>= j 1) (xav-a64-otel-catch-uw-bracket-p v (fx- j 1) n))
+             (and (fx>= j 2) (xav-a64-otel-catch-uw-bracket-p v (fx- j 2) n))
+             (and (fx>= j 3) (xav-a64-otel-catch-uw-bracket-p v (fx- j 3) n))))))
+
+;; True when `imap[k-5..k)` inside `[s, lim)` is the exact AArch64 `--otel` catch-enter depth-save prefix for record `r`.
+(def xav-a64-otel-catch-prefix-at-p ((imap vec) (s i64) (lim i64) (k i64) (r i64)) -> bool
+  (and (fx>= (fx- k 5) s) (fx<= k lim) (fx>= r 0) (fx< r 31)
+       (let ((p0 (at imap (fx- k 5))) (p1 (at imap (fx- k 4))))
+         (and (eq (car p0) 'add-i12) (equal (xav-i2 p0) 28) (equal (xav-i3 p0) 18)
+              (eq (car p1) 'ldr-x) (equal (xav-i3 p1) 3624)
+              (let ((t0 (xav-i1 p0)) (t1 (xav-i1 p1)))
+                (and (fixnump t0) (fx>= t0 0) (fx< t0 28) (not (fx= t0 r))
+                     (fixnump t1) (fx>= t1 0) (fx< t1 28) (not (fx= t1 r)) (not (fx= t1 t0))
+                     (equal (xav-i2 p1) t0)
+                     (equal (at imap (fx- k 3)) (list 'stur-x t1 r -32))
+                     (equal (at imap (fx- k 2)) (list 'ldr-x t1 t0 3640))
+                     (equal (at imap (fx- k 1)) (list 'stur-x t1 r -24))))))))
+
+;; Delete every key in `[0..30]` whose bit is set in `mask` from `m`.
+(def- xav-iim-del-mask ((m xai-int-int-map) (mask i64) (r i64)) -> xai-int-int-map
+  (cond
+    ((or (fx>= r 31) (fx= mask 0) (fx= (map-len m) 0)) m)
+    ((and (not (fx= (fxand mask (xav-bit r)) 0)) (has m r)) (xav-iim-del-mask (del m r) mask (fx+ r 1)))
+    (t (xav-iim-del-mask m mask (fx+ r 1)))))
+
+;; Update AArch64 `consts` OTel metadata keys: `9000` (untouched handler-entry `x9`), `9001` (`ftop+64` OTel candidate
+;; bitmask), and `9002` (verified 64-byte OTel `crec` bitmask). Zero allocation on non-OTel instructions.
+(def xav-a64-step-otel-consts ((ins list) (st vec) (nc xai-int-int-map) (wmask i64) (is-call bool)) -> xai-int-int-map
+  (let* ((op (car ins))
+         (h0 (has nc 9000))
+         (c1 (get-or nc 9001 0))
+         (c2 (get-or nc 9002 0))
+         (add64 (and (eq op 'add-i) (equal (xav-i3 ins) 64))))
+    (if (and (not h0) (fx= c1 0) (fx= c2 0) (not add64))
+      nc
+      (let* ((keep (fxxor wmask 2147483647))
+             (nc1 (if (and h0 (or is-call (not (fx= (fxand wmask 512) 0)))) (del nc 9000) nc))
+             (rd (if (and (pairp (cdr ins)) (fixnump (xav-i1 ins))) (xav-i1 ins) -1))
+             (rbit (if (and (fx>= rd 0) (fx< rd 31)) (xav-bit rd) 0))
+             (nc1-m0 (fxand c1 keep))
+             (nc2-m0 (fxand c2 keep))
+             (nc1-m (cond
+                      ((and add64 (fx> rbit 0) (fx< (xav-i2 ins) 31)
+                            (not (fx= (fxand (at st 27) (xav-bit (xav-i2 ins))) 0)))
+                       (fxor nc1-m0 rbit))
+                      ((and (eq op 'mov-rr) (fx> rbit 0) (fx< (xav-i2 ins) 31)
+                            (not (fx= (fxand c1 (xav-bit (xav-i2 ins))) 0)))
+                       (fxor nc1-m0 rbit))
+                      (t nc1-m0)))
+             (nc2-m (if (and (eq op 'mov-rr) (fx> rbit 0) (fx< (xav-i2 ins) 31)
+                             (not (fx= (fxand c2 (xav-bit (xav-i2 ins))) 0)))
+                      (fxor nc2-m0 rbit) nc2-m0))
+             (nc2 (cond ((not (fx= nc1-m 0)) (put nc1 9001 nc1-m)) ((has nc1 9001) (del nc1 9001)) (t nc1))))
+        (cond ((not (fx= nc2-m 0)) (put nc2 9002 nc2-m)) ((has nc2 9002) (del nc2 9002)) (t nc2))))))
+
+;; Collect bitmask of GPRs mapped to exact OTel initial catch-record offset `8736` in `tc-ptrs`.
+(def xav-a64-tc-ocrec-mask ((tc xai-int-int-map)) -> i64
+  (map-fold (lambda ((acc i64) (k i64) (v i64)) -> i64 (if (fx= v 8736) (fxor acc (xav-bit k)) acc)) 0 tc))
+
+;; Merge AArch64 `consts` OTel catch-record keys (`9001`, `9002`) across CFG join of states `a` and `b`.
+(def xav-a64-merge-otel-consts ((c xai-int-int-map) (a vec) (b vec)) -> xai-int-int-map
+  (let* ((a13 (at a 13)) (b13 (at b 13))
+         (m1 (fxand (get-or a13 9001 0) (get-or b13 9001 0)))
+         (oa (fxor (get-or a13 9002 0) (if (fx= (fxand (at a 20) 8) 0) 0 (xav-a64-tc-ocrec-mask (at a 14)))))
+         (ob (fxor (get-or b13 9002 0) (if (fx= (fxand (at b 20) 8) 0) 0 (xav-a64-tc-ocrec-mask (at b 14)))))
+         (m2 (fxand oa ob))
+         (c1 (cond ((not (fx= m1 0)) (put c 9001 m1)) ((has c 9001) (del c 9001)) (t c))))
+    (cond ((not (fx= m2 0)) (put c1 9002 m2)) ((has c1 9002) (del c1 9002)) (t c1))))
+
+;; Post-state of the AArch64 frame/pointer verifier after stepping `xav-a64-otel-catch-uw-bracket-p`:
+;; preserves `x0..x7`, `x18..x29`, `sp`, frame, and `hdlv`, clobbers `x8..x17` (mask 261888), and consumes `consts[9000]`.
+(def xav-a64-step-otel-catch-uw ((st vec)) -> vec
+  (let* ((clob 261888)
+         (keep (fxxor clob 2147483647))
+         (c0 (xav-iim-del-mask (at st 13) clob 0))
+         (c1 (if (has c0 9000) (del c0 9000) c0))
+         (c2
+           (let* ((m1 (fxand (get-or c1 9001 0) keep))
+                  (m2 (fxand (get-or c1 9002 0) keep))
+                  (ca (cond ((not (fx= m1 0)) (put c1 9001 m1)) ((has c1 9001) (del c1 9001)) (t c1))))
+             (cond ((not (fx= m2 0)) (put ca 9002 m2)) ((has ca 9002) (del ca 9002)) (t ca))))
+         (nub (xav-iim-del-mask (at st 6) clob 0))
+         (num (fxand (at st 7) keep))
+         (nhp (xav-iim-del-mask (at st 8) clob 0))
+         (ntc (put (xav-iim-del-mask (at st 14) clob 0) 28 0))
+         (nstk (xav-iim-del-mask (at st 15) clob 0))
+         (sa-raw (at st 25))
+         (nsa (fxor (fxand (fxand sa-raw 1073741823) keep) (fxshl (fxand (fxshr sa-raw 30) keep) 30)))
+         (ncd (fxor (at st 33) clob)))
+    (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) nub num nhp (fxand (at st 9) keep) (at st 10)
+      (fxand (at st 11) keep) (fxand (at st 12) keep) c2 ntc nstk (fxand (at st 16) keep)
+      (fxand (at st 17) keep) (fxand (at st 18) keep) (fxand (at st 19) keep)
+      (fxand (at st 20) (fxxor 9 67108863)) (at st 21) (fxand (at st 22) keep) (at st 23) (at st 24)
+      nsa (at st 26) (fxand (at st 27) keep) (at st 28) (fxand (at st 29) keep) 0 (at st 31) (at st 32) ncd)))
+
+;; Post-state of the AArch64 R1-R4 GC-root verifier after stepping `xav-a64-otel-catch-uw-bracket-p`:
+;; preserves `x0..x7`, callee-saved roots, and frame; marks `x8..x17` (mask 261888) raw/clobbered.
+(def xav-a64-gc-step-otel-catch-uw ((st vec)) -> vec
+  (let* ((clob 261888)
+         (keep (fxxor clob -1))
+         (cs (xav-iim-del-mask (at st 9) clob 0))
+         (om0 (at st 15))
+         (om (if (fx= (map-len om0) 0)
+               om0
+               (map-fold (lambda ((acc xai-int-int-map) (k i64) (v i64)) -> xai-int-int-map
+                           (cond
+                             ((and (fx>= k 256) (fx< k 287)
+                                   (or (not (fx= (fxand clob (xav-bit (fx- k 256))) 0))
+                                       (and (fx>= v 0) (fx< v 31) (not (fx= (fxand clob (xav-bit v)) 0)))))
+                              (del acc k))
+                             ((and (fx>= k 600) (fx< k 631) (not (fx= (fxand clob (xav-bit (fx- k 600))) 0))) (del acc k))
+                             ((and (fx>= k 750) (fx< k 781) (not (fx= (fxand clob (xav-bit (fx- k 750))) 0))) (del acc k))
+                             (t acc)))
+                 om0 om0))))
+    (vec (at st 0) (at st 1) (at st 2) (at st 3) (fxor (at st 4) clob) (fxand (at st 5) keep)
+      (fxand (at st 6) keep) (at st 7) (at st 8) cs (at st 10) (at st 11) 0 0 (fxand (at st 14) keep) om)))
+
+;; True when `st` proves GPR `r` holds an exact integer constant (`k48`) with a forged heap-pointer tag (`1..6`, excl. `nil`=7).
+(def xav-a64-forged-val-reg-p ((st vec) (r i64)) -> bool
+  (and (has (at st 13) r)
+       (let* ((v (get (at st 13) r)) (tg (fxand v 7)))
+         (and (fx>= v -281474976710656) (fx<= v 281474976710655) (not (fx= tg 0)) (not (fx= v 7))))))
+
+;; Check AArch64 `rt_otel_*` value arguments `x0..x(ar-1)` for forged tagged constants (`xav-a64-forged-val-reg-p`).
+(def xav-a64-otel-forged-arg-err ((tgt str) (ar i64) (r i64) (st vec) (fn-name str) (idx i64)) -> str
+  (cond
+    ((fx>= r ar) "")
+    ((xav-a64-forged-val-reg-p st r)
+     (cat fn-name "@" (str idx) ": forged tagged constant in x" (str r) " passed to " tgt))
+    (t (xav-a64-otel-forged-arg-err tgt ar (fx+ r 1) st fn-name idx))))
+
+;; Return the first argument GPR `r` (`0..3`) holding a raw/forged value (`rr` bit `r`) at a call/tail to
+;; `rt_err_val`/`rt_err_i64_val` or an audited public `rt_otel_*` entrypoint in the AArch64 GC worklist, or `-1`.
+(def xav-a64-gc-val-arg-bad-reg ((tgt any) (st vec)) -> i64
+  (if (not (stringp tgt))
+    -1
+    (let ((rr (at st 4)))
+      (cond
+        ((or (equal tgt "rt_err_val") (equal tgt "rt_err_i64_val"))
+         (if (not (fx= (fxand rr 1) 0)) 0 -1))
+        ((string-eq-at tgt 0 "rt_otel_")
+         (let ((ar (xav-amir-rt-arity-otel tgt)))
+           (if (fx<= ar 0)
+             -1
+             (let ((bad (fxand rr (fx- (fxshl 1 ar) 1))))
+               (if (fx= bad 0) -1 (xav-first-bit-loop bad 0))))))
+        (t -1)))))
+
+;; Return true when `imap[idx..end-1]` matches the exact 20-instruction multi-value `h.catch-ret` arena-unwind block
+;; that saves MV regs, aligns `rsp`, calls no-GC `rt_arena_unwind_to`, and restores `rsp` and the saved MV regs.
+(def xav-amir-catch-arena-unwind-p ((imap xai-inst-vec) (idx i64) (end i64)) -> bool
+  (and (fx= (fx+ idx 20) end)
+       (equal (at imap idx) (list 18 7))
+       (equal (at imap (fx+ idx 1)) (list 18 2))
+       (equal (at imap (fx+ idx 2)) (list 18 1))
+       (equal (at imap (fx+ idx 3)) (list 18 8))
+       (equal (at imap (fx+ idx 4)) (list 18 9))
+       (equal (at imap (fx+ idx 5)) (list 1 10 4))
+       (equal (at imap (fx+ idx 6)) (list 31 4 -16))
+       (equal (at imap (fx+ idx 7)) (list 18 10))
+       (equal (at imap (fx+ idx 8)) (list 12 4 8))
+       (equal (at imap (fx+ idx 9)) (list 2 7 9 8))
+       (equal (at imap (fx+ idx 10)) (list 1 6 9))
+       (equal (at imap (fx+ idx 11)) (list 9 "rt_arena_unwind_to"))
+       (equal (at imap (fx+ idx 12)) (list 11 4 8))
+       (equal (at imap (fx+ idx 13)) (list 19 10))
+       (equal (at imap (fx+ idx 14)) (list 1 4 10))
+       (equal (at imap (fx+ idx 15)) (list 19 9))
+       (equal (at imap (fx+ idx 16)) (list 19 8))
+       (equal (at imap (fx+ idx 17)) (list 19 1))
+       (equal (at imap (fx+ idx 18)) (list 19 2))
+       (equal (at imap (fx+ idx 19)) (list 19 7))))
+
+;; True when `imap[i..i+13)` (inside `[i, e)`) is the exact AArch64 `h.catch-ret` save/restore bracket around
+;; `rt_arena_unwind_to` (`stp-pre` x0..x7 + x9/x30, `ldr-x 0 9 8; mov-rr 1 9; bl rt_arena_unwind_to`, `ldp-post` back),
+;; which preserves `x0..x7` identically without consuming dead argument lanes.
+(def xav-a64-arena-uw-bracket-p ((imap vec) (i i64) (e i64)) -> bool
+  (and (fx<= (fx+ i 13) e)
+       (equal (at imap i) '(stp-pre 0 1 31 -2))
+       (equal (at imap (fx+ i 1)) '(stp-pre 2 3 31 -2))
+       (equal (at imap (fx+ i 2)) '(stp-pre 4 5 31 -2))
+       (equal (at imap (fx+ i 3)) '(stp-pre 6 7 31 -2))
+       (equal (at imap (fx+ i 4)) '(stp-pre 9 30 31 -2))
+       (equal (at imap (fx+ i 5)) '(ldr-x 0 9 8))
+       (equal (at imap (fx+ i 6)) '(mov-rr 1 9))
+       (equal (at imap (fx+ i 7)) '(bl "rt_arena_unwind_to"))
+       (equal (at imap (fx+ i 8)) '(ldp-post 9 30 31 2))
+       (equal (at imap (fx+ i 9)) '(ldp-post 6 7 31 2))
+       (equal (at imap (fx+ i 10)) '(ldp-post 4 5 31 2))
+       (equal (at imap (fx+ i 11)) '(ldp-post 2 3 31 2))
+       (equal (at imap (fx+ i 12)) '(ldp-post 0 1 31 2))))
+
+;; True when `[k, k + 6)` inside `[s, lim)` is the exact compiler catch-enter sequence installing record R with handler
+;; L: `(stp-off P 29 R 0) (mov-rr T 31) (str-x T R 16) (adr-lbl T L) (str-x T R 24) (str-x R 28 208)`.
+(def xav-a64-catch-enter-at-p ((imap vec) (s i64) (lim i64) (k i64)) -> bool
+  (and (fx>= k s) (fx< (fx+ k 5) lim)
+       (let ((i0 (at imap k)) (i1 (at imap (fx+ k 1))) (i3 (at imap (fx+ k 3))))
+         (and (eq (car i0) 'stp-off) (fx= (xav-i2 i0) 29) (fx= (xav-i4 i0) 0) (fx< (xav-i3 i0) 31)
+              (eq (car i1) 'mov-rr) (fx= (xav-i2 i1) 31) (fx< (xav-i1 i1) 31) (not (fx= (xav-i1 i1) (xav-i3 i0)))
+              (let ((r (xav-i3 i0)) (tt (xav-i1 i1)))
+                (and (equal (at imap (fx+ k 2)) (list 'str-x tt r 16))
+                     (eq (car i3) 'adr-lbl) (fx= (nth 1 i3) tt) (xav-a64-local-lbl-p (nth 2 i3))
+                     (equal (at imap (fx+ k 4)) (list 'str-x tt r 24))
+                     (equal (at imap (fx+ k 5)) (list 'str-x r 28 208))))))))
+
+;; True when `[k, k + 5)` inside `[s, lim)` is the 5-instruction paired catch-enter sequence:
+;; `(stp-off P 29 R 0) (mov-rr T1 31) (adr-lbl T2 L) (stp-off T1 T2 R 2) (str-x R 28 208)`.
+(def xav-a64-catch-enter-5-at-p ((imap vec) (s i64) (lim i64) (k i64)) -> bool
+  (and (fx>= k s) (fx< (fx+ k 4) lim)
+       (let ((i0 (at imap k)) (i1 (at imap (fx+ k 1))) (i2 (at imap (fx+ k 2))))
+         (and (eq (car i0) 'stp-off) (fx= (xav-i2 i0) 29) (fx= (xav-i4 i0) 0) (fx< (xav-i3 i0) 31)
+              (eq (car i1) 'mov-rr) (fx= (xav-i2 i1) 31) (fx< (xav-i1 i1) 31) (not (fx= (xav-i1 i1) (xav-i3 i0)))
+              (eq (car i2) 'adr-lbl) (fx< (xav-i1 i2) 31) (not (fx= (xav-i1 i2) (xav-i3 i0)))
+              (not (fx= (xav-i1 i2) (xav-i1 i1))) (xav-a64-local-lbl-p (nth 2 i2))
+              (let ((r (xav-i3 i0)) (t1 (xav-i1 i1)) (t2 (xav-i1 i2)))
+                (and (equal (at imap (fx+ k 3)) (list 'stp-off t1 t2 r 2))
+                     (equal (at imap (fx+ k 4)) (list 'str-x r 28 208))))))))
+
+;; Return the start of the 6- or 5-instruction catch-enter sequence that store instruction `i` belongs to, or -1.
+(def xav-a64-catch-enter-k ((imap vec) (s i64) (lim i64) (i i64)) -> i64
+  (let ((op (car (at imap i))))
+    (cond
+      ((eq op 'stur-x)
+       (let ((r (xav-i2 (at imap i))) (o (xav-i3 (at imap i))))
+         (cond
+           ((and (equal o -32) (xav-a64-otel-catch-prefix-at-p imap s lim (fx+ i 3) r)
+                 (or (xav-a64-catch-enter-at-p imap s lim (fx+ i 3)) (xav-a64-catch-enter-5-at-p imap s lim (fx+ i 3)))
+                 (equal (xav-i3 (at imap (fx+ i 3))) r))
+            (fx+ i 3))
+           ((and (equal o -24) (xav-a64-otel-catch-prefix-at-p imap s lim (fx+ i 1) r)
+                 (or (xav-a64-catch-enter-at-p imap s lim (fx+ i 1)) (xav-a64-catch-enter-5-at-p imap s lim (fx+ i 1)))
+                 (equal (xav-i3 (at imap (fx+ i 1))) r))
+            (fx+ i 1))
+           (t -1))))
+      ((not (or (eq op 'str-x) (eq op 'stp-off))) -1)
+      ((xav-a64-catch-enter-at-p imap s lim i) i)
+      ((xav-a64-catch-enter-at-p imap s lim (fx- i 2)) (fx- i 2))
+      ((xav-a64-catch-enter-at-p imap s lim (fx- i 4)) (fx- i 4))
+      ((xav-a64-catch-enter-at-p imap s lim (fx- i 5)) (fx- i 5))
+      ((xav-a64-catch-enter-5-at-p imap s lim i) i)
+      ((xav-a64-catch-enter-5-at-p imap s lim (fx- i 3)) (fx- i 3))
+      ((xav-a64-catch-enter-5-at-p imap s lim (fx- i 4)) (fx- i 4))
+      (t -1))))
