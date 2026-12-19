@@ -584,56 +584,132 @@
              (e (if (equal sep "") (len s0) (string-find s0 sep 0))))
         (if (fx<= e 0) "" (s/trim (sub s0 0 e)))))))
 
-;; Commit one `DW_TAG_subprogram` DIE `(nm, pc)` into `m` when both attributes are present (order-independent).
-(def- p2b-dw-flush ((in-sub bool) (nm str) (pc str) (m any)) -> any
-  (if (and in-sub (fx> (len nm) 0) (fx> (len pc) 0)) (put m pc nm) m))
+;; Parse a normalized lowercase hex string (e.g. "10a8c") into a non-negative i64, or -1 on invalid input or overflow
+;; (`acc > 36028797018963967` rejects anything >= 2^59, staying strictly inside 61-bit signed fixnums).
+(def- p2b-hex-to-i64 ((s str) (i i64) (acc i64)) -> i64
+  (cond
+    ((fx>= i (len s)) (if (fx= (len s) 0) -1 acc))
+    ((fx> acc 36028797018963967) -1)
+    (t
+     (let* ((c (byte s i))
+            (d (cond
+                 ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                 ((and (fx>= c 97) (fx<= c 102)) (fx+ 10 (fx- c 97)))
+                 (t -1))))
+       (if (fx< d 0) -1 (p2b-hex-to-i64 s (fx+ i 1) (fx+ (fx* acc 16) d)))))))
 
-;; Parse `DW_TAG_subprogram` entries from `llvm-dwarfdump --debug-info` output into `norm-hex-pc -> DW_AT_name` map,
-;; independent of `DW_AT_name` / `DW_AT_low_pc` attribute order; fails closed (`nil`) on `rt_clone_thread`.
-(def- p2b-dw-pc-names-loop ((ls (list str)) (in-sub bool) (cur-nm str) (cur-pc str) (m any)) -> any
+;; Commit one `DW_TAG_subprogram` DIE `(nm, pc, hi)` into `m` when `in-sub` and `nm` is present (order-independent).
+;; Records valid half-open bounds `(lo . hi)` only when `0 <= lo < hi` (explicit `(0x...)` absolute `DW_AT_high_pc`);
+;; invalid, missing, repeated (`"BAD"`), or duplicate `rt_w2p_pool_park` DIEs always mark `"__pk_rng"` as `'bad` even
+;; when `low_pc` is absent, so range-based authorization fails closed.
+(def- p2b-dw-flush ((in-sub bool) (nm str) (pc str) (hi str) (m any)) -> any
+  (if (not (and in-sub (fx> (len nm) 0)))
+    m
+    (let* ((lo-i (if (fx> (len pc) 0) (p2b-hex-to-i64 pc 0 0) -1))
+           (hi-i (if (fx> (len hi) 0) (p2b-hex-to-i64 hi 0 0) -1))
+           (rng (if (and (fx>= lo-i 0) (fx> hi-i lo-i)) (cons lo-i hi-i) (cons -1 -1)))
+           (m1 (if (fx>= lo-i 0) (put m pc (cons nm rng)) m)))
+      (if (equal nm "rt_w2p_pool_park")
+        (put m1 "__pk_rng" (if (or (has m1 "__pk_rng") (fx< (car rng) 0)) 'bad rng))
+        m1))))
+
+;; Index of the first space or tab in `s` starting at `i`, or `(len s)` if none.
+(def- p2b-first-ws ((s str) (i i64)) -> i64
+  (cond
+    ((fx>= i (len s)) i)
+    ((let ((c (byte s i))) (or (fx= c 32) (fx= c 9))) i)
+    (t (p2b-first-ws s (fx+ i 1)))))
+
+;; Extract the `DW_TAG_*` token from a validated DIE header line (`0x<hex>: DW_TAG_*`), or `""` for malformed/other lines.
+(def- p2b-dw-tag-of ((l str)) -> str
+  (let ((t0 (s/trim l)))
+    (if (not (s/starts-with t0 "0x"))
+      ""
+      (let ((col (string-find t0 ":" 2)))
+        (if (or (fx<= col 2) (fx< (p2b-hex-to-i64 (p2b-norm-hex (sub t0 0 col)) 0 0) 0))
+          ""
+          (let ((rest (s/trim (sub t0 (fx+ col 1) (len t0)))))
+            (if (not (s/starts-with rest "DW_TAG_"))
+              ""
+              (sub rest 0 (p2b-first-ws rest 0)))))))))
+
+;; True when trimmed DWARF attribute line `l` starts with exact token `attr` followed by whitespace (or end of line).
+(def- p2b-dw-attr-is-p ((l str) (attr str)) -> bool
+  (let ((t0 (s/trim l))
+        (n (len attr)))
+    (and (s/starts-with t0 attr)
+         (or (fx= (len t0) n) (fx= (byte t0 n) 32) (fx= (byte t0 n) 9)))))
+
+;; Parse `DW_TAG_subprogram` entries from `llvm-dwarfdump --debug-info` output into `norm-hex-pc -> (nm . (lo . hi))`
+;; map (plus `"__pk_rng"` for `rt_w2p_pool_park`), independent of attribute order; repeated `low_pc`/`high_pc` mark
+;; `"BAD"` so bounds fail closed, and any `rt_clone_thread` DIE or repeated `DW_AT_name` fails closed (`nil`).
+(def- p2b-dw-pc-names-loop ((ls (list str)) (in-sub bool) (cur-nm str) (cur-pc str) (cur-hi str) (m any)) -> any
   (if (null ls)
-    (p2b-dw-flush in-sub cur-nm cur-pc m)
-    (let ((l (car ls)))
+    (p2b-dw-flush in-sub cur-nm cur-pc cur-hi m)
+    (let* ((l (car ls))
+           (tag (p2b-dw-tag-of l)))
       (cond
-        ((p2b-has-p l "DW_TAG_subprogram")
-         (p2b-dw-pc-names-loop (cdr ls) t "" "" (p2b-dw-flush in-sub cur-nm cur-pc m)))
-        ((p2b-has-p l "DW_TAG_")
-         (p2b-dw-pc-names-loop (cdr ls) nil "" "" (p2b-dw-flush in-sub cur-nm cur-pc m)))
-        ((and in-sub (p2b-has-p l "DW_AT_name"))
+        ((equal tag "DW_TAG_subprogram")
+         (p2b-dw-pc-names-loop (cdr ls) t "" "" "" (p2b-dw-flush in-sub cur-nm cur-pc cur-hi m)))
+        ((fx> (len tag) 0)
+         (p2b-dw-pc-names-loop (cdr ls) nil "" "" "" (p2b-dw-flush in-sub cur-nm cur-pc cur-hi m)))
+        ((and in-sub (p2b-dw-attr-is-p l "DW_AT_name"))
          (let* ((q1 (string-find l "(\"" 0))
                 (q2 (if (fx>= q1 0) (string-find l "\")" (fx+ q1 2)) -1))
                 (nm (if (fx> q2 q1) (sub l (fx+ q1 2) q2) "")))
-           (if (equal nm "rt_clone_thread")
+           (if (or (equal nm "rt_clone_thread") (fx> (len cur-nm) 0) (fx= (len nm) 0))
              nil
-             (p2b-dw-pc-names-loop (cdr ls) t nm cur-pc m))))
-        ((and in-sub (p2b-has-p l "DW_AT_low_pc"))
+             (p2b-dw-pc-names-loop (cdr ls) t nm cur-pc cur-hi m))))
+        ((and in-sub (p2b-dw-attr-is-p l "DW_AT_low_pc"))
          (let* ((p1 (string-find l "(0x" 0))
                 (p2 (if (fx>= p1 0) (string-find l ")" (fx+ p1 3)) -1))
-                (pc (if (fx> p2 p1) (p2b-norm-hex (sub l (fx+ p1 1) p2)) "")))
-           (p2b-dw-pc-names-loop (cdr ls) t cur-nm pc m)))
-        (t (p2b-dw-pc-names-loop (cdr ls) in-sub cur-nm cur-pc m))))))
+                (pc
+                  (cond
+                    ((fx> (len cur-pc) 0) "BAD")
+                    ((fx> p2 p1) (p2b-norm-hex (sub l (fx+ p1 1) p2)))
+                    (t "BAD"))))
+           (p2b-dw-pc-names-loop (cdr ls) t cur-nm pc cur-hi m)))
+        ((and in-sub (p2b-dw-attr-is-p l "DW_AT_high_pc"))
+         (let* ((p1 (string-find l "(0x" 0))
+                (p2 (if (fx>= p1 0) (string-find l ")" (fx+ p1 3)) -1))
+                (hi
+                  (cond
+                    ((fx> (len cur-hi) 0) "BAD")
+                    ((fx> p2 p1) (p2b-norm-hex (sub l (fx+ p1 1) p2)))
+                    (t "BAD"))))
+           (p2b-dw-pc-names-loop (cdr ls) t cur-nm cur-pc hi m)))
+        (t (p2b-dw-pc-names-loop (cdr ls) in-sub cur-nm cur-pc cur-hi m))))))
 
-;; Build `objdump-label -> DWARF-name` map in O(N) by joining `<hex-pc> <label>:` headers with `pc -> DW_AT_name`.
-(def- p2b-lbl-dw-loop ((ls (list str)) (pc->dw any) (m any)) -> any
+;; Build `objdump-label -> DWARF-name` map in O(N) by joining `<hex-pc> <label>:` headers with `pc -> (nm . (lo . hi))`,
+;; mapping internal labels strictly inside `[lo, hi)` (`lo <= pc < hi`) to their owning subprogram name and forwarding `"__pk_rng"`.
+(def- p2b-lbl-dw-loop ((ls (list str)) (pc->dw any) (cur-nm str) (cur-lo i64) (cur-hi i64) (m any)) -> any
   (if (null ls)
-    m
+    (let ((pr (get pc->dw "__pk_rng")))
+      (if (and (not (null pr)) (not (null (map-keys m)))) (put m "__pk_rng" pr) m))
     (let* ((l (car ls))
            (lab (p2b-header-label l)))
       (if (equal lab "")
-        (p2b-lbl-dw-loop (cdr ls) pc->dw m)
+        (p2b-lbl-dw-loop (cdr ls) pc->dw cur-nm cur-lo cur-hi m)
         (let* ((sp (string-find l " <" 0))
                (pc (if (fx> sp 0) (p2b-norm-hex (sub l 0 sp)) ""))
-               (nm (get pc->dw pc)))
-          (p2b-lbl-dw-loop (cdr ls) pc->dw (if (stringp nm) (put m lab nm) m)))))))
+               (pc-i (p2b-hex-to-i64 pc 0 0))
+               (ent (get pc->dw pc)))
+          (cond
+            ((pairp ent)
+             (let ((rng (cdr ent)))
+               (p2b-lbl-dw-loop (cdr ls) pc->dw (car ent) (car rng) (cdr rng) (put m lab (car ent)))))
+            ((and (fx> (len cur-nm) 0) (fx>= cur-lo 0) (fx>= pc-i cur-lo) (fx< pc-i cur-hi))
+             (p2b-lbl-dw-loop (cdr ls) pc->dw cur-nm cur-lo cur-hi (put m lab cur-nm)))
+            (t (p2b-lbl-dw-loop (cdr ls) pc->dw "" -1 -1 m))))))))
 
 (def- p2b-build-lbl-dw ((dd str) (obj str) (dis str)) -> any (!fs-ro !exec)
   (let ((r (p2b-run (list dd "--debug-info" obj))))
     (if (not (fx= (nth 0 r) 0))
       nil
-      (let ((pc->dw (p2b-dw-pc-names-loop (s/split-lines (nth 1 r)) nil "" "" (map))))
+      (let ((pc->dw (p2b-dw-pc-names-loop (s/split-lines (nth 1 r)) nil "" "" "" (map))))
         (if (or (null pc->dw) (null (map-keys pc->dw)))
           nil
-          (let ((lbl->dw (p2b-lbl-dw-loop (s/split-lines dis) pc->dw (map))))
+          (let ((lbl->dw (p2b-lbl-dw-loop (s/split-lines dis) pc->dw "" -1 -1 (map))))
             (if (null (map-keys lbl->dw)) nil lbl->dw)))))))
 
 ;; True when any entry in map `m` has value `want`.
@@ -821,9 +897,73 @@
                 (not (p2b-has-p body "_pthread_create"))
                 (p2b-alias-callers-ok-p (cdr chunks) alias alias-m al-pcs fb-m fb-pcs lbl->dw (fx+ calls c)))))))))
 
+;; Partition `labels` into `(cons park-trim-labels other-labels)` by exact DWARF subprogram name.
+(def- p2b-split-park-stubs ((labels (list str)) (lbl->dw any) (pk (list str)) (ot (list str))) -> any
+  (cond
+    ((null labels) (cons (reverse pk) (reverse ot)))
+    ((equal (get lbl->dw (car labels)) "rt_w2p_pool_park_trim")
+     (p2b-split-park-stubs (cdr labels) lbl->dw (cons (car labels) pk) ot))
+    (t (p2b-split-park-stubs (cdr labels) lbl->dw pk (cons (car labels) ot)))))
+
+;; Count exact 0-offset `bl <target>` calls in `ins` targeting `tgt` whose instruction PC lies strictly inside
+;; `[lo, hi)`, returning -1 on any non-`bl`, offset, out-of-range PC, or >1 hit.
+(def- p2b-exact-bl-calls ((ins (list str)) (tgt str) (tgt-m any) (tgt-pcs any) (lo i64) (hi i64) (calls i64)) -> i64
+  (if (null ins)
+    calls
+    (let* ((ln (car ins))
+           (tg (p2b-line-tgt ln tgt-m tgt-pcs)))
+      (cond
+        ((not (and (pairp tg) (equal (car tg) tgt)))
+         (p2b-exact-bl-calls (cdr ins) tgt tgt-m tgt-pcs lo hi calls))
+        ((or (fx>= calls 1) (cdr tg) (not (p2b-has-p ln "\tbl\t"))) -1)
+        (t
+         (let ((pc-i (p2b-hex-to-i64 (p2b-ins-pc ln) 0 0)))
+           (if (and (fx>= lo 0) (fx>= pc-i lo) (fx< pc-i hi))
+             (p2b-exact-bl-calls (cdr ins) tgt tgt-m tgt-pcs lo hi (fx+ calls 1))
+             -1)))))))
+
+;; True when any line in `ls` referencing `_pthread_create` carries an instruction/reloc PC inside `[lo, hi)` (or has an
+;; unparseable PC when `owned` is true), catching `_pthread_create` across the entire DWARF interval even under unmapped labels.
+(def- p2b-lines-pthread-in-rng-p ((ls (list str)) (owned bool) (lo i64) (hi i64)) -> bool
+  (if (null ls)
+    nil
+    (let ((ln (car ls)))
+      (if (not (p2b-has-p ln "_pthread_create"))
+        (p2b-lines-pthread-in-rng-p (cdr ls) owned lo hi)
+        (let ((pc-i (p2b-hex-to-i64 (p2b-ins-pc ln) 0 0)))
+          (if (or (and (fx>= pc-i lo) (fx< pc-i hi)) (and owned (fx< pc-i 0)))
+            t
+            (p2b-lines-pthread-in-rng-p (cdr ls) owned lo hi)))))))
+
+;; Single O(N) pass verifying every reference to the portable `-1` `rt_w2p_pool_park_trim` stub is at most one exact
+;; 0-offset `bl` whose instruction PC lies strictly inside `rt_w2p_pool_park`'s validated DWARF `[lo, hi)` interval,
+;; with zero `_pthread_create` anywhere inside `[lo, hi)` (independent of chunk label) or in any `rt_w2p_pool_park` chunk.
+(def- p2b-park-trim-callers-ok-p ((chunks (list any)) (pk str) (pk-m any) (pk-pcs any) (lbl->dw any) (lo i64) (hi i64) (calls i64)) -> bool
+  (if (null chunks)
+    (fx<= calls 1)
+    (let* ((ch (car chunks))
+           (lbl (car ch))
+           (body (cdr ch))
+           (owned (equal (get lbl->dw lbl) "rt_w2p_pool_park"))
+           (lns (s/split-lines body)))
+      (if (or (and owned (p2b-has-p body "_pthread_create"))
+              (and (p2b-has-p body "_pthread_create") (p2b-lines-pthread-in-rng-p lns owned lo hi)))
+        nil
+        (let* ((ins (p2b-insns lns nil))
+               (hk (p2b-ins-hit-kind ins pk-m pk-pcs nil)))
+          (cond
+            ((null hk) (p2b-park-trim-callers-ok-p (cdr chunks) pk pk-m pk-pcs lbl->dw lo hi calls))
+            ((or (eq hk 'off) (not owned) (fx< lo 0) (fx<= hi lo)) nil)
+            (t
+             (let ((c (p2b-exact-bl-calls ins pk pk-m pk-pcs lo hi 0)))
+               (and (fx= c 1)
+                    (fx= calls 0)
+                    (p2b-park-trim-callers-ok-p (cdr chunks) pk pk-m pk-pcs lbl->dw lo hi (fx+ calls c)))))))))))
+
 ;; True when `rt_clone_thread` is absent from DWARF and every standalone `mov x0, #-1; ret` stub in `labels` is either
-;; unreferenced or reached solely via the single DWARF-bound chain `rt_w1s_max_heap_cap_tc -> rt_w1s_env_max_heap -> rt_ret_neg1`
-;; (exactly 1 call site with verified `tbz x0, #0x3f` + `cmp`/`csinv`/`str #0x1f0` result handling, zero offset/numeric refs, O(N)).
+;; unreferenced, reached solely via `rt_w1s_max_heap_cap_tc -> rt_w1s_env_max_heap -> rt_ret_neg1` (exact fallback/store
+;; register flow), or the portable `rt_w2p_pool_park_trim` stub called solely via exact `bl` inside `rt_w2p_pool_park`'s
+;; validated DWARF `[low_pc, high_pc)` interval with zero `_pthread_create` across the entire `rt_w2p_pool_park` subprogram.
 (def p2b-unref-p ((chunks (list any)) (labels (list str)) (lbl->dw any)) -> bool
   (let ((dks (if (null lbl->dw) nil (map-keys lbl->dw))))
     (cond
@@ -832,20 +972,35 @@
       ((p2b-map-has-val-p dks lbl->dw "rt_clone_thread") nil)
       ((null labels) t)
       (t
-       (let* ((stub-m (p2b-lbl-set labels (map)))
-              (stub-pcs (p2b-tgt-pc-map chunks stub-m (map)))
-              (al (p2b-find-stub-alias chunks stub-m stub-pcs nil)))
-         (cond
-           ((eq al 'bad) nil)
-           ((null al) t)
-           (t
-            (let* ((al-m (put (map) (car al) t))
-                   (al-pcs (p2b-tgt-pc-map chunks al-m (map)))
-                   (fb-m (p2b-lbls-for-dw dks lbl->dw "rt_w1s_baked_max_heap" (map)))
-                   (fb-pcs (p2b-tgt-pc-map chunks fb-m (map))))
-              (and (equal (get lbl->dw (cdr al)) "rt_ret_neg1")
-                   (equal (get lbl->dw (car al)) "rt_w1s_env_max_heap")
-                   (p2b-alias-callers-ok-p chunks (car al) al-m al-pcs fb-m fb-pcs lbl->dw 0))))))))))
+       (let* ((sp (p2b-split-park-stubs labels lbl->dw nil nil))
+              (pk-lbls (car sp))
+              (ot-lbls (cdr sp))
+              (pk-rng (get lbl->dw "__pk_rng"))
+              (pk-ok (cond
+                       ((null pk-lbls) t)
+                       ((not (fx= (len pk-lbls) 1)) nil)
+                       ((not (and (pairp pk-rng) (fx>= (car pk-rng) 0) (fx> (cdr pk-rng) (car pk-rng)))) nil)
+                       (t (let* ((pk (car pk-lbls))
+                                 (pk-m (put (map) pk t))
+                                 (pk-pcs (p2b-tgt-pc-map chunks pk-m (map))))
+                            (p2b-park-trim-callers-ok-p chunks pk pk-m pk-pcs lbl->dw (car pk-rng) (cdr pk-rng) 0)))))
+              (ot-ok (if (null ot-lbls)
+                       t
+                       (let* ((stub-m (p2b-lbl-set ot-lbls (map)))
+                              (stub-pcs (p2b-tgt-pc-map chunks stub-m (map)))
+                              (al (p2b-find-stub-alias chunks stub-m stub-pcs nil)))
+                         (cond
+                           ((eq al 'bad) nil)
+                           ((null al) t)
+                           (t
+                            (let* ((al-m (put (map) (car al) t))
+                                   (al-pcs (p2b-tgt-pc-map chunks al-m (map)))
+                                   (fb-m (p2b-lbls-for-dw dks lbl->dw "rt_w1s_baked_max_heap" (map)))
+                                   (fb-pcs (p2b-tgt-pc-map chunks fb-m (map))))
+                              (and (equal (get lbl->dw (cdr al)) "rt_ret_neg1")
+                                   (equal (get lbl->dw (car al)) "rt_w1s_env_max_heap")
+                                   (p2b-alias-callers-ok-p chunks (car al) al-m al-pcs fb-m fb-pcs lbl->dw 0)))))))))
+         (and pk-ok ot-ok))))))
 
 ;; Positive and fail-closed negative unit fixtures for audit H1 (`p2b-unref-p` + DWARF parser).
 (def- p2b-h1-neg-ok-p () -> bool
@@ -855,20 +1010,95 @@
          (dw-unmatched-clone
           (p2b-dw-pc-names-loop
             (list "0x10: DW_TAG_subprogram" "DW_AT_name\t(\"rt_clone_thread\")"
-                  "DW_AT_low_pc\t(0x0000000000099999)") nil "" "" (map)))
+                  "DW_AT_low_pc\t(0x0000000000099999)") nil "" "" "" (map)))
          (dw-rev-order
           (p2b-dw-pc-names-loop
             (list "0x10: DW_TAG_subprogram" "DW_AT_low_pc\t(0x0000000000001234)"
-                  "DW_AT_name\t(\"rt_ret_neg1\")"
+                  "DW_AT_linkage_name\t(\"_foo_DW_TAG_label\")"
+                  "DW_AT_high_pc\t(0x0000000000001260)" "DW_AT_name\t(\"rt_w2p_pool_park\")"
                   "0x20: DW_TAG_subprogram" "DW_AT_name\t(\"rt_w1s_env_max_heap\")"
-                  "DW_AT_low_pc\t(0x0000000000005678)") nil "" "" (map)))
-         (dw-order-ok (and (not (null dw-rev-order))
-                           (equal (get dw-rev-order "1234") "rt_ret_neg1")
-                           (equal (get dw-rev-order "5678") "rt_w1s_env_max_heap")))
+                  "DW_AT_linkage_name\t(\"_foo_DW_AT_name\")"
+                  "DW_AT_low_pc\t(0x0000000000005678)") nil "" "" "" (map)))
+         (dw-rng-map (if (null dw-rev-order) nil
+                       (p2b-lbl-dw-loop
+                         (list "0000000000001234 <pk_entry>:" "0000000000001220 <before_pk>:"
+                               "0000000000001250 <pk_inner>:" "0000000000001260 <after_pk>:"
+                               "0000000000005678 <env_fn>:")
+                         dw-rev-order "" -1 -1 (map))))
+         ;; Reversed bounds (high <= low), missing high_pc, and hex overflow must all fail closed on `__pk_rng`.
+         (dw-bad-rev (p2b-dw-pc-names-loop
+                       (list "0x10: DW_TAG_subprogram" "DW_AT_name\t(\"rt_w2p_pool_park\")"
+                             "DW_AT_low_pc\t(0x0000000000001260)" "DW_AT_high_pc\t(0x0000000000001234)")
+                       nil "" "" "" (map)))
+         (dw-no-hi (p2b-dw-pc-names-loop
+                     (list "0x10: DW_TAG_subprogram" "DW_AT_name\t(\"rt_w2p_pool_park\")"
+                           "DW_AT_low_pc\t(0x0000000000001234)")
+                     nil "" "" "" (map)))
+         (dw-ovf (p2b-dw-pc-names-loop
+                   (list "0x10: DW_TAG_subprogram" "DW_AT_name\t(\"rt_w2p_pool_park\")"
+                         "DW_AT_low_pc\t(0x1000000000000000)" "DW_AT_high_pc\t(0x1000000000000010)")
+                   nil "" "" "" (map)))
+         ;; Second incomplete park DIE (no low_pc) or repeated low_pc/high_pc attrs must fail closed on `__pk_rng`.
+         (dw-dup-nolo (p2b-dw-pc-names-loop
+                        (list "0x10: DW_TAG_subprogram" "DW_AT_name\t(\"rt_w2p_pool_park\")"
+                              "DW_AT_low_pc\t(0x0000000000001234)" "DW_AT_high_pc\t(0x0000000000001260)"
+                              "0x20: DW_TAG_subprogram" "DW_AT_name\t(\"rt_w2p_pool_park\")")
+                        nil "" "" "" (map)))
+         (dw-rep-lo (p2b-dw-pc-names-loop
+                      (list "0x10: DW_TAG_subprogram" "DW_AT_name\t(\"rt_w2p_pool_park\")"
+                            "DW_AT_low_pc\t(0x0000000000001234)" "DW_AT_low_pc\t(0x0000000000001240)"
+                            "DW_AT_high_pc\t(0x0000000000001260)")
+                      nil "" "" "" (map)))
+         (dw-rep-hi (p2b-dw-pc-names-loop
+                      (list "0x10: DW_TAG_subprogram" "DW_AT_name\t(\"rt_w2p_pool_park\")"
+                            "DW_AT_low_pc\t(0x0000000000001234)" "DW_AT_high_pc\t(0x0000000000001250)"
+                            "DW_AT_high_pc\t(0x0000000000001260)")
+                      nil "" "" "" (map)))
+         ;; Repeated `DW_AT_name` inside a subprogram DIE must fail the entire DWARF parse closed (`nil`).
+         (dw-dup-nm (p2b-dw-pc-names-loop
+                      (list "0x10: DW_TAG_subprogram" "DW_AT_name\t(\"rt_w2p_pool_park\")"
+                            "DW_AT_low_pc\t(0x0000000000001234)" "DW_AT_high_pc\t(0x0000000000001260)"
+                            "0x20: DW_TAG_subprogram" "DW_AT_name\t(\"rt_w2p_pool_park\")"
+                            "DW_AT_name\t(\"other_fn\")")
+                      nil "" "" "" (map)))
+         (dw-order-ok (and (not (null dw-rev-order)) (not (null dw-rng-map))
+                           (equal (get dw-rng-map "pk_entry") "rt_w2p_pool_park")
+                           (null (get dw-rng-map "before_pk"))
+                           (null (get dw-rng-map "pk_inner"))
+                           (null (get dw-rng-map "after_pk"))
+                           (equal (get dw-rng-map "env_fn") "rt_w1s_env_max_heap")
+                           (equal (get dw-rng-map "__pk_rng") (cons 4660 4704))
+                           (eq (get dw-bad-rev "__pk_rng") 'bad)
+                           (eq (get dw-no-hi "__pk_rng") 'bad)
+                           (eq (get dw-ovf "__pk_rng") 'bad)
+                           (eq (get dw-dup-nolo "__pk_rng") 'bad)
+                           (eq (get dw-rep-lo "__pk_rng") 'bad)
+                           (eq (get dw-rep-hi "__pk_rng") 'bad)
+                           (null dw-dup-nm)
+                           (equal (p2b-dw-tag-of "0x: DW_TAG_subprogram") "")
+                           (equal (p2b-dw-tag-of "0xnothex: DW_TAG_subprogram") "")
+                           (equal (p2b-dw-tag-of "0x10: DW_TAG_subprogram\textra") "DW_TAG_subprogram")
+                           (fx= (p2b-hex-to-i64 "1000000000000000" 0 0) -1)))
+         (dw-in-rng (if (null dw-rev-order) nil
+                      (p2b-lbl-dw-loop
+                        (list "0000000000001234 <pk_entry>:" "0000000000001250 <pk_inner>:"
+                              "0000000000001260 <after_pk>:")
+                        dw-rev-order "" -1 -1 (map))))
+         (dw-in-ok (and (not (null dw-in-rng))
+                        (equal (get dw-in-rng "pk_entry") "rt_w2p_pool_park")
+                        (equal (get dw-in-rng "pk_inner") "rt_w2p_pool_park")
+                        (null (get dw-in-rng "after_pk"))))
          (st-ch (cons "st0" " 100:\tmov\tx0, #-0x1\n 104:\tret\n"))
+         (pt-ch (cons "pt0" " 300:\tmov\tx0, #-0x1\n 304:\tret\n"))
          (al-ch (cons "al0" " 200:\tb\t0x100 <st0>\n"))
          (al2-ch (cons "al1" " 204:\tb\t0x100 <st0>\n"))
          (bk-ch (cons "baked" "  40:\tmov\tx0, #0x0\n  44:\tret\n"))
+         (pk-ent (cons "pk_ent" " 400:\tret\n"))
+         (pk-ch (cons "pk0" " 410:\tbl\t0x300 <pt0>\n 414:\tret\n"))
+         ;; `rt_w2p_pool_park` range [0x400, 0x420) = [1024, 1056).
+         (dw-pk (put (put (put (put dw-ok "pt0" "rt_w2p_pool_park_trim") "pk_ent" "rt_w2p_pool_park")
+                          "pk0" "rt_w2p_pool_park")
+                     "__pk_rng" (cons 1024 1056)))
          (ok-seq (cat "  8:\tbl\t0x200 <al0>\n"
                       "  c:\ttbz\tx0, #0x3f, 0x18 <f3+0x18>\n"
                       " 10:\tmov\tx0, x23\n"
@@ -879,10 +1109,37 @@
                       " 24:\tstr\tx1, [x17, #0x1f0]\n"))
          (ok-ch (cons "f3" ok-seq))
          (bad-f (lambda ((body str)) (not (p2b-unref-p (list st-ch al-ch bk-ch (cons "f3" body)) (list "st0") dw-ok)))))
-    (and (null dw-unmatched-clone) dw-order-ok
+    (and (null dw-unmatched-clone) dw-order-ok dw-in-ok
          (not (p2b-unref-p (list st-ch) (list "st0") (map)))
          (not (p2b-unref-p (list st-ch) nil (put (map) "x" "other_fn")))
          (p2b-unref-p (list st-ch al-ch bk-ch ok-ch) (list "st0") dw-ok)
+         (p2b-unref-p (list st-ch pt-ch al-ch bk-ch ok-ch pk-ent pk-ch) (list "st0" "pt0") dw-pk)
+         ;; Instruction PC at `high_pc` (0x420) without an intervening header must fail closed.
+         (not (p2b-unref-p (list st-ch pt-ch al-ch bk-ch ok-ch pk-ent (cons "pk0" " 420:\tbl\t0x300 <pt0>\n 424:\tret\n")) (list "st0" "pt0") dw-pk))
+         ;; Split-label `_pthread_create` in `pk_ent` while `pk0` calls `pt0` must fail closed across the whole subprogram.
+         (not (p2b-unref-p (list st-ch pt-ch al-ch bk-ch ok-ch (cons "pk_ent" " 400:\tbl\t0x0 <_pthread_create>\n") pk-ch) (list "st0" "pt0") dw-pk))
+         ;; Unmapped label `pk_inner` inside `[0x1234, 0x1260)` calling `_pthread_create` (direct or reloc line) fails closed.
+         (let ((dw-u (put (put (put (put dw-rng-map "st0" "rt_ret_neg1") "al0" "rt_w1s_env_max_heap")
+                               "f3" "rt_w1s_max_heap_cap_tc")
+                          "pt0" "rt_w2p_pool_park_trim")))
+           (and (not (p2b-unref-p
+                       (list st-ch pt-ch al-ch bk-ch ok-ch
+                             (cons "pk_entry" " 1240:\tbl\t0x300 <pt0>\n 1244:\tret\n")
+                             (cons "pk_inner" " 1250:\tbl\t0x0 <_pthread_create>\n"))
+                       (list "st0" "pt0") (put dw-u "baked" "rt_w1s_baked_max_heap")))
+                (not (p2b-unref-p
+                       (list st-ch pt-ch al-ch bk-ch ok-ch
+                             (cons "pk_entry" " 1240:\tbl\t0x300 <pt0>\n 1244:\tret\n")
+                             (cons "pk_inner" " 1250:\tbl\t0x1250 <pk_inner>\n\t\t0000000000001250:  ARM64_RELOC_BRANCH26\t_pthread_create\n"))
+                       (list "st0" "pt0") (put dw-u "baked" "rt_w1s_baked_max_heap")))))
+         ;; Missing/invalid `__pk_rng` fails closed even when labels are named `rt_w2p_pool_park`.
+         (not (p2b-unref-p (list st-ch pt-ch al-ch bk-ch ok-ch pk-ent pk-ch) (list "st0" "pt0") (put dw-pk "__pk_rng" 'bad)))
+         (not (p2b-unref-p (list st-ch pt-ch al-ch bk-ch ok-ch pk-ent pk-ch) (list "st0" "pt0") (put dw-pk "pk0" "rt_w2p_pool_grow")))
+         (not (p2b-unref-p (list st-ch pt-ch al-ch bk-ch ok-ch pk-ent pk-ch) (list "st0" "pt0") (put dw-pk "pt0" "rt_other_neg1")))
+         (not (p2b-unref-p (list st-ch pt-ch al-ch bk-ch ok-ch (cons "pk0" " 410:\tb\t0x300 <pt0>\n")) (list "st0" "pt0") dw-pk))
+         (not (p2b-unref-p (list st-ch pt-ch al-ch bk-ch ok-ch (cons "pk0" " 410:\tbl\t0x304 <pt0+0x4>\n")) (list "st0" "pt0") dw-pk))
+         (not (p2b-unref-p (list st-ch pt-ch al-ch bk-ch ok-ch (cons "pk0" " 410:\tbl\t0x300 <pt0>\n 414:\tbl\t0x300 <pt0>\n")) (list "st0" "pt0") dw-pk))
+         (not (p2b-unref-p (list st-ch pt-ch al-ch bk-ch ok-ch (cons "pk0" " 410:\tbl\t0x0 <_pthread_create>\n 414:\tbl\t0x300 <pt0>\n")) (list "st0" "pt0") dw-pk))
          (not (p2b-unref-p (list st-ch al-ch bk-ch) (list "st0") dw-ok))
          (not (p2b-unref-p (list st-ch (cons "f0" "  0:\tbl\t0x100 <st0>\n  4:\tret\n")) (list "st0") dw-ok))
          (not (p2b-unref-p (list st-ch (cons "f0n" "  0:\tbl\t0x100\n  4:\tret\n")) (list "st0") dw-ok))
