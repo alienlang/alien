@@ -3545,11 +3545,12 @@
     (vec "ExtractedRuntimeLeaves" 'alien-s-extracted "bench/verify/alien_s/ExtractedRuntimeLeaves.lean"
          "src/xa_air_rt_w1_data_hamt_a.aln,src/xa_air_rt_w1_data_pvec.aln,src/xa_air_rt_w1_num.aln"
          (list "--standalone-leaves"
-               "--source" "src/xa_air_rt_w1_data_hamt_a.aln:xa-air-rt-w1d-cmp-bytes-routine,xa-air-rt-w1d-eq-bytes-raw-portable"
+               "--source" "src/xa_air_rt_w1_data_hamt_a.aln:xa-air-rt-w1d-cmp-bytes-portable,xa-air-rt-w1d-eq-bytes-raw-portable"
                "--source" "src/xa_air_rt_w1_data_pvec.aln:xa-air-rt-w1d-find-byte-raw-routine"
                "--source" "src/xa_air_rt_w1_num.aln:xa-air-rt-w1n-scan-dec-exp-routine"
                "--import-prelude" "--module" "AlienRuntime.ExtractedLeaves"))
     (vec "RuntimeLeavesProofs" 'proof "bench/verify/alien_s/RuntimeLeavesProofs.lean" nil nil)
+    (vec "DualBodyLeafContract" 'proof "bench/verify/alien_s/DualBodyLeafContract.lean" nil nil)
     (vec "ExtractedIsrAtomics" 'alien-s-extracted "bench/verify/alien_s/ExtractedIsrAtomics.lean"
          "bench/verify/alien_s/isr_atomics_fixture.aln"
          (list "--file" "bench/verify/alien_s/isr_atomics_fixture.aln"
@@ -9140,7 +9141,8 @@
                             (equal label "TouchKitExtractedProof.lean")
                             (equal label "GameProofs.lean")
                             (equal label "AlienDbExtractedProof.lean")
-                            (equal label "AlienDbSafety.lean"))
+                            (equal label "AlienDbSafety.lean")
+                            (equal label "DualBodyLeafContract.lean"))
                         (rv-check-proof-file-gates raw (at (cdr g) 0) (at (cdr g) 3) label root))
                        (t (rv-check-extracted-shadowing raw (at (cdr g) 3) label root)))))
             (if (not (eq (car mc) 'ok))
@@ -9971,12 +9973,79 @@
     (cons "afs_s2_snap_pin_rejects_quota_full" "d6d48417144dffd76365ec26066b8b6293fd27a0f6cff55dfe17b8f076331c06")
     (cons "afs_s2_snap_pin_positive_witness" "cf62c34fa9a31bbd22a72dfb89d99dec33bf6e8dad9b5ef8645a2073abe4767e")))
 
+;; Statement SHA-256 pins for bench/verify/alien_s/DualBodyLeafContract.lean (20 public theorems).
+(def rv-alien-s-dual-body-pins ()
+  (list
+    (cons "dual_body_dispatch_opt_out_is_ref" "0461d857e3fb7e2baaadb5bb8c7957d49afe2e9142b5cf75094b70c734cdb472")
+    (cons "dual_body_dispatch_no_cap_is_ref" "04bb6f9d5243df04b7cb8f02581960563c37afda061411e3eac1e9e9fc168d02")
+    (cons "dual_body_dispatch_fast_when_enabled" "1e20c27fe2b25549ec3f8a13eae79ef53c3047635e43f2c464cc628a93390cd4")
+    (cons "dual_body_dispatch_refines_spec" "9f38a1cabf91e711695689fe7b44b55395e26803155b153854f0c77a73ee1e9d")
+    (cons "dual_body_dispatch_config_invariant" "fd9e2a20939bb7147784efa66cc923943802e4c423d16c77d6a1af3fae4b77cf")
+    (cons "dual_body_dispatch_composition" "28d9b23e11fb82fc7a7dfc7efb0d3f779c3caf9999b9514de45151056cbc9cb5")
+    (cons "maskAllows_zero_allow_false" "e1d1fc55661d9bb517445ff6e3971131f9f719c0ef8d73ecfb160a9d424022d7")
+    (cons "maskAllows_zero_hw_false" "216e70188567a15a7dd842319c8a7261f4118cbb5aabfce819bdfe85ddc8dc75")
+    (cons "tiered_dispatch_zero_allow_is_ref" "b1735933645e5ef3e542615a297cb32317444e6cfad73b04799fa48d07c5f7a5")
+    (cons "tiered_dispatch_zero_hw_is_ref" "49d7cf5d603c53c15d9f941cc06470707d93ebca4ccaf2c298c8ea24a5c41dba")
+    (cons "tiered_dispatch_refines_spec" "a10af5e94139c661cdfe6fd7d264a97f973fb05eabcfb55a89613eec0ed97ae5")
+    (cons "tiered_dispatch_mask_invariant" "e47f13e4d612a3aa8587738884fbcb103e0752dad49f873e76ae07e972a7b320")
+    (cons "approx_dual_body_dispatch_bound" "2e9f23f36a620ccaf920e437349429258e622f04381d65db111d5a6ad1ee9e3a")
+    (cons "approx_dual_body_zero_ulp_exact" "e46e02db1f3c53860095f00bb1fab47d80a1c5588bf9c09744ea09ee02811aaf")
+    (cons "approx_tiered_dispatch_bound" "60b1c0452803148c0eee7cb28dc811c28631d6b34507998623d4675768aa2671")
+    (cons "checked_dual_body_refines_spec" "f5b1a1e5465a15e2e43394437782b5882c2b10603ebc2b88deab6ea395accfe1")
+    (cons "checked_dual_body_rejection_parity" "63ca29a1680bae9bf3831435ddd4bfd650c766bc0f1e36b39e3c7602b14b4c26")
+    (cons "checked_tiered_rejection_parity" "2e24d97c31da883fdc3b32fef7a314cbe17cbe491a61f7907207f4d494be97a1")
+    (cons "three_tier_simd_cascade_selects_expected" "c70b5b908b7d5b3eacbcee4e391d32ca0f52e59b09ebf066e0d382bf60e2278a")
+    (cons "int_abs_dual_body_bound" "efdf02ca7894a7af8b70c16d69ba7586c78b0f7911e98b7736a5fa8b7348dee6")))
+
+;; Frozen SHA-256 pins of every core structure and definition in `DualBodyLeafContract.lean`
+;; (paired with the 20 theorem statement pins in `rv-alien-s-dual-body-pins` so contract
+;; definitions like `isErr`, `maskAllows`, `tieredDispatch`, and `MetricBound` cannot be
+;; weakened without failing both `make verify-alien-s-extract` and `--verify-acr-file`).
+(def rv-alien-s-dual-body-def-pins ()
+  (list
+    (list "structure DualBodyLeaf" "def DualBodyLeaf.dispatch" "0d5796f7f943b57405d2855f7b6900e5c92505c3ac20abcdf7ad0a1c10093fd1")
+    (list "def DualBodyLeaf.dispatch" "theorem dual_body_dispatch_opt_out_is_ref" "14ec2337a2ee7c45bdcb15d050b397222f96a660fe413c385a75c8b1dca2ef60")
+    (list "structure FastTier" "def maskAllows" "73cb0fe24f05f661c6ced5e44ec631989bc4649ac853232d593c21c509098df2")
+    (list "def maskAllows" "def tieredDispatch" "ad0c5f31147165cddf694b6f53834e7e8acbdc01827ed8ab77fd2b6dc8804394")
+    (list "def tieredDispatch" "theorem maskAllows_zero_allow_false" "4405af056798395e6487807d91adb4abd9075e45e61c52563596074580e3793f")
+    (list "structure MetricBound" "theorem approx_dual_body_dispatch_bound" "ba21ec7aefc0ac769c3363a4f626b7f3348bf58d5781762f7b248db27d952ca3")
+    (list "def isErr" "theorem checked_dual_body_refines_spec" "cd7065958b4575a05c7ca046c4caa10d22ba6bce914b1cf622fd40010671aef7")
+    (list "def intAbsMetric" "def threeTierSimdCascade" "f9d419c269b55d537fe4b55864db3ef431b2072cb89397fd65916a369edba748")
+    (list "def threeTierSimdCascade" "theorem three_tier_simd_cascade_selects_expected" "41d8605e32f180aafce69db9cec8ae9430738e4c6ac1bc52039b816386d9333c")))
+
+;; Verifies every (start-tok stop-tok expected-sha256) definition pin in norm, ensuring exact
+;; single occurrence and matching SHA-256 of the trimmed whitespace-normalized definition body.
+(def rv-check-dual-body-defs-loop (norm pins label)
+  (if (null pins)
+    (cons 'ok nil)
+    (let* ((p (car pins))
+           (st (nth 0 p))
+           (sp (nth 1 p))
+           (want (nth 2 p))
+           (a (string-find norm st 0)))
+      (if (fx< a 0)
+        (cons 'err (cat label ": missing pinned contract definition '" st "'"))
+        (let ((dup (string-find norm st (fx+ a (len st))))
+              (b (string-find norm sp (fx+ a (len st)))))
+          (cond
+            ((fx>= dup 0)
+             (cons 'err (cat label ": duplicate contract definition '" st "'")))
+            ((fx< b 0)
+             (cons 'err (cat label ": missing delimiter '" sp "' after pinned definition '" st "'")))
+            (t
+             (let ((got (rv-sha256-hex (s/trim (sub norm a b)))))
+               (if (not (equal got want))
+                 (cons 'err (cat label ": pinned definition SHA-256 mismatch on '" st
+                                 "' (expected " want ", got " got ")"))
+                 (rv-check-dual-body-defs-loop norm (cdr pins) label))))))))))
+
 ;; Returns (namespace-prefix . pin-list) for an Alien-S Lean file with pinned public theorems, or nil.
 (def rv-alien-s-pins-for (label)
   (cond
     ((equal label "AlienSModel.lean") (cons "AlienSModel." (rv-alien-s-model-pins)))
     ((equal label "A64HalRefinementProofs.lean") (cons "AlienOS.A64HalRefinementProofs." (rv-alien-s-a64-pins)))
     ((equal label "RuntimeLeavesProofs.lean") (cons "AlienRuntime.RuntimeLeavesProofs." (rv-alien-s-rt-pins)))
+    ((equal label "DualBodyLeafContract.lean") (cons "AlienRuntime.DualBodyLeafContract." (rv-alien-s-dual-body-pins)))
     ((equal label "IsrAtomicsProofs.lean") (cons "AlienOS.IsrAtomicsProofs." (rv-alien-s-isr-pins)))
     ((equal label "AlienFsS2Proofs.lean") (cons "AlienOS.AlienFsS2Proofs." (rv-alien-s-afs-pins)))
     (t nil)))
@@ -10060,8 +10129,11 @@
     ((not (null (rv-alien-s-pins-for label)))
      (let* ((spec (rv-alien-s-pins-for label))
             (code (rv-strip-comments-keep-strings-loop raw 0 (len raw) (strbuf-new (len raw))))
-            (norm (string-join (s/split-ws code) " ")))
-       (rv-check-alien-s-pins-loop norm (cdr spec) label)))
+            (norm (string-join (s/split-ws code) " "))
+            (r1 (rv-check-alien-s-pins-loop norm (cdr spec) label)))
+       (if (and (eq (car r1) 'ok) (equal label "DualBodyLeafContract.lean"))
+         (rv-check-dual-body-defs-loop norm (rv-alien-s-dual-body-def-pins) label)
+         r1)))
     (t (cons 'ok nil))))
 
 ;; Stable N19 clause ids (first column of bench/verify/os/n19_clauses.txt, Appendix A.7 right column).
@@ -10298,7 +10370,7 @@
        (if (null bad)
          (cons 'ok nil)
          (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienDB Init-only allowlist")))))
-    ((equal label "AlienSModel.lean")
+    ((or (equal label "AlienSModel.lean") (equal label "DualBodyLeafContract.lean"))
      (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) (list "Init"))))
        (if (null bad)
          (cons 'ok nil)
@@ -11108,7 +11180,8 @@
 (def rv-check-proof-file-gates (raw pub dcl label root) (!fs-ro !exec !try)
   (let* ((rq0 (rv-check-required-theorems pub label))
          (rq1 (if (eq (car rq0) 'ok) (rv-check-module-imports raw label) rq0))
-         (rq2 (if (eq (car rq1) 'ok) (rv-check-file-contract raw label root) rq1)))
+         (rq1b (if (eq (car rq1) 'ok) (rv-check-pinned-statements raw label) rq1))
+         (rq2 (if (eq (car rq1b) 'ok) (rv-check-file-contract raw label root) rq1b)))
     (if (eq (car rq2) 'ok) (rv-check-extracted-shadowing raw dcl label root) rq2)))
 
 ;; Required public theorems of bench/verify/media/MediaProofs.lean (mobile media obligations P1-P25).
