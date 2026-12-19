@@ -146,9 +146,105 @@
     ((null (sys-stat (car fs))) (runtime-forms (cdr fs) acc))
     (t (runtime-forms (cdr fs) (append acc (parse-lisp (read-file (car fs))))))))
 
-;; Phase 1: parse the ACR runtime sources and check the madvise / mremap call graph and argument shapes.
+;; Extract the `(def- xa-air-rt-w1n-stmpl-1 () '(...))` symbol-shorthand table directly from `src/xa_air_rt_w1_num.aln`.
+(def- load-stmpl-list ((forms (list any))) -> (list any)
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'def-) (pairp (cdr (car forms)))
+          (eq (car (cdr (car forms))) 'xa-air-rt-w1n-stmpl-1))
+     (let ((q (nth 3 (car forms))))
+       (if (and (pairp q) (eq (car q) 'quote) (pairp (cdr q))) (car (cdr q)) nil)))
+    (t (load-stmpl-list (cdr forms)))))
+
+;; Populate a symbol -> (keys body) map from `stmpl` entries.
+(def- stmpl-to-map ((xs (list any)) (m (map any any))) -> (map any any)
+  (if (null xs) m
+    (let ((e (car xs)))
+      (stmpl-to-map (cdr xs) (if (pairp e) (put m (car e) (cdr e)) m)))))
+
+;; Zip parameter symbols and argument forms into an alist, failing closed on arity mismatch.
+(def- x-zip ((ks (list any)) (vs (list any)) (acc (list any))) -> (list any)
+  (cond
+    ((and (null ks) (null vs)) (reverse acc))
+    ((or (null ks) (null vs)) (error "t_r16_acr_madvise_inward FAIL: $x shorthand arity mismatch"))
+    (t (x-zip (cdr ks) (cdr vs) (cons (cons (car ks) (car vs)) acc)))))
+
+;; Substitute symbol bindings from `env` across S-expression `x`.
+(def- x-subst ((x any) (env (list any))) -> any
+  (cond
+    ((symbolp x) (let ((hit (assoc x env))) (if (null hit) x (cdr hit))))
+    ((not (pairp x)) x)
+    (t (cons (x-subst (car x) env) (x-subst (cdr x) env)))))
+
+;; Expand `($x2 k v ...)` -> `((k i64 v) ...)` prepended onto `tail` (fails closed on odd arg count).
+(def- x-exp-i64-binds ((xs (list any)) (acc (list any)) (tail (list any))) -> (list any)
+  (cond
+    ((null xs) (append (reverse acc) tail))
+    ((null (cdr xs)) (error "t_r16_acr_madvise_inward FAIL: odd $x2 binding count"))
+    (t (x-exp-i64-binds (cdr (cdr xs)) (cons (list (car xs) 'i64 (car (cdr xs))) acc) tail))))
+
+;; Expand `($x3 pa o v ...)` -> `((store i64 pa o v) ...)` prepended onto `tail` (fails closed on odd arg count).
+(def- x-exp-stores ((pa any) (xs (list any)) (acc (list any)) (tail (list any))) -> (list any)
+  (cond
+    ((null xs) (append (reverse acc) tail))
+    ((null (cdr xs)) (error "t_r16_acr_madvise_inward FAIL: odd $x3 store count"))
+    (t (x-exp-stores pa (cdr (cdr xs)) (cons (list 'store 'i64 pa (car xs) (car (cdr xs))) acc) tail))))
+
+;; Expand `($x7 x ...)` -> `((x i64) ...)` prepended onto `tail`.
+(def- x-exp-params ((xs (list any)) (acc (list any)) (tail (list any))) -> (list any)
+  (if (null xs) (append (reverse acc) tail)
+    (x-exp-params (cdr xs) (cons (list (car xs) 'i64) acc) tail)))
+
+;; Expand `($x10 k v ...)` -> `((set! k v) ...)` prepended onto `tail` (fails closed on odd arg count).
+(def- x-exp-sets ((xs (list any)) (acc (list any)) (tail (list any))) -> (list any)
+  (cond
+    ((null xs) (append (reverse acc) tail))
+    ((null (cdr xs)) (error "t_r16_acr_madvise_inward FAIL: odd $x10 set! count"))
+    (t (x-exp-sets (cdr (cdr xs)) (cons (list 'set! (car xs) (car (cdr xs))) acc) tail))))
+
+;; True when any list inside `x` still begins with an unexpanded `$x*` shorthand symbol.
+(def- has-unexpanded-x-p ((x any)) -> bool
+  (cond
+    ((not (pairp x)) nil)
+    ((and (symbolp (car x)) (let ((s (str (car x)))) (and (fx>= (len s) 2) (fx= (byte s 0) 36) (fx= (byte s 1) 120)))) t)
+    (t (or (has-unexpanded-x-p (car x)) (has-unexpanded-x-p (cdr x))))))
+
+;; Expand Alien-S `$x*` shorthands (matching `xa-air-rt-w1n-walk`) so Phase 1 checks canonical expanded IR.
+(def- expand-x-list ((pend (list any)) (done (list any)) (stk (list any)) (smap (map any any))) -> any
+  (if (null pend)
+    (let ((res (reverse done)))
+      (if (null stk) res
+        (let ((fr (car stk)))
+          (expand-x-list (car fr) (cons res (cdr fr)) (cdr stk) smap))))
+    (let ((el (car pend)) (rest (cdr pend)))
+      (if (pairp el)
+        (let ((hd (car el)) (args (cdr el)))
+          (cond
+            ((eq hd '$x2) (expand-x-list (x-exp-i64-binds args nil rest) done stk smap))
+            ((eq hd '$x3) (expand-x-list (x-exp-stores (car args) (cdr args) nil rest) done stk smap))
+            ((eq hd '$x7) (expand-x-list (x-exp-params args nil rest) done stk smap))
+            ((eq hd '$x8) (expand-x-list (cons (cons 'let* (cons (list (cons '$x2 (car args))) (cdr args))) rest) done stk smap))
+            ((eq hd '$x9) (expand-x-list (cons (cons 'let (cons (list (cons '$x2 (car args))) (cdr args))) rest) done stk smap))
+            ((eq hd '$x10) (expand-x-list (x-exp-sets args nil rest) done stk smap))
+            ((eq hd '$x11) (expand-x-list (cons (list 'if (car args) (cons 'progn (cdr args))) rest) done stk smap))
+            ((eq hd '$x12) (expand-x-list (cons (cons 'if (cons (list '!= (car args) 0) (cdr args))) rest) done stk smap))
+            ((eq hd '$x13) (expand-x-list (cons (cons 'if (cons (list '== (car args) 0) (cdr args))) rest) done stk smap))
+            ((eq hd '$x16) (expand-x-list (cons (list 'if (car args) (cons 'tailcall (cdr args))) rest) done stk smap))
+            ((and (symbolp hd) (has smap hd))
+             (let* ((hit (get smap hd))
+                    (sub (x-subst (car (cdr hit)) (x-zip (car hit) args nil))))
+               (expand-x-list (cons sub rest) done stk smap)))
+            (t (expand-x-list el nil (cons (cons rest done) stk) smap))))
+        (expand-x-list rest (cons el done) stk smap)))))
+
+;; Phase 1: parse the ACR runtime sources, expand `$x*` shorthands to canonical Alien-S IR, and check the madvise /
+;; mremap call graph and argument shapes.
 (def- phase1-source () -> bool (!io !fs-ro)
-  (let* ((whole (runtime-forms (runtime-files) nil))
+  (let* ((stmpl (load-stmpl-list (parse-lisp (read-file "src/xa_air_rt_w1_num.aln"))))
+         (_ok-st (assert-ok "loaded xa-air-rt-w1n-stmpl-1 from src/xa_air_rt_w1_num.aln" (not (null stmpl))))
+         (smap (stmpl-to-map stmpl (map)))
+         (whole (expand-x-list (runtime-forms (runtime-files) nil) nil nil smap))
+         (_ok-ex (assert-ok "all $x* shorthands expanded in ACR runtime sources" (not (has-unexpanded-x-p whole))))
          (rs (reverse (routines-in whole nil)))
          (pages (body-of rs "rt_acr_madvise_pages"))
          (inward (body-of rs "rt_acr_madvise_inward"))
