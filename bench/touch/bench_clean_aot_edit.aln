@@ -621,11 +621,20 @@
          "        \"android_arm64_obj_bytes\": " (str sz) "\n"
          "      }")))
 
-;; Generate the Java HeadlessSession ATOB behavioral oracle for a Kotlin workload.
-(def- java-oracle-src ((w EditWorkload)) -> str
+;; Generate the Java HeadlessSession ATOB behavioral oracle (and directStr parity when present) for a Kotlin workload.
+(def- java-oracle-src ((w EditWorkload) (has-direct bool)) -> str
   (let* ((app (editworkload-app-name w))
          (pkg (editworkload-pkg w))
          (cls (cat "Verify" app))
+         (direct-stmt (if has-direct
+                        (cat "    String ds = null;\n"
+                             "    for (java.lang.reflect.Method m : " app "Kernel.class.getDeclaredMethods()) {\n"
+                             "      if (m.getName().equals(\"directStr\") || m.getName().startsWith(\"directStr$\")) {\n"
+                             "        m.setAccessible(true); ds = (String) m.invoke(" app "Kernel.INSTANCE, " (str (editworkload-pool-idx w)) "); break;\n"
+                             "      }\n"
+                             "    }\n")
+                        ""))
+         (direct-chk (if has-direct " && s.equals(ds)" ""))
          (req-line (if (editworkload-use-sample-req w)
                      (cat "java.util.List<" app "Runtime.SampleReq> reqs = java.util.List.of(new "
                           app "Runtime.SampleReq(1L, new long[]{0L, 1L}));\n")
@@ -634,11 +643,12 @@
          "import " pkg "." app "Runtime;\n"
          "import java.nio.charset.StandardCharsets;\n"
          "public class " cls " {\n"
-         "  public static void main(String[] args) {\n"
+         "  public static void main(String[] args) throws Exception {\n"
          "    String expect = args[0];\n"
          "    String forbid = args[1];\n"
          "    " app "Runtime.AlienBytes[] pool = " app "Kernel.INSTANCE.getSTR_POOL();\n"
          "    String s = pool[" (str (editworkload-pool-idx w)) "].toUtf8String();\n"
+         direct-stmt
          "    " app "Runtime.HeadlessSession sess = new " app "Runtime.HeadlessSession("
          app "Kernel.INSTANCE.callbacks(), 2, 63L, new " app "Runtime.AlienTurnRunner(\"verify\"));\n"
          "    try {\n"
@@ -650,7 +660,7 @@
          "      " app "Runtime.TurnOutput t0 = sess.stepAmev(b.toByteArray(), reqs);\n"
          "      byte[] atob = " app "Runtime.AtobSerializer.INSTANCE.serializeTrace(java.util.List.of(t0));\n"
          "      String ascii = new String(atob, StandardCharsets.ISO_8859_1);\n"
-         "      boolean ok = (t0.getStatus() == 0) && ascii.contains(expect) && !ascii.replace(expect, \"\").contains(forbid);\n"
+         "      boolean ok = (t0.getStatus() == 0)" direct-chk " && ascii.contains(expect) && !ascii.replace(expect, \"\").contains(forbid);\n"
          "      System.out.println(\"pool=\" + s + \" atob=\" + atob.length + \" ok=\" + ok);\n"
          "      if (!ok) System.exit(9);\n"
          "    } finally { sess.close(); }\n"
@@ -1186,16 +1196,14 @@
              (list "awk" "/Incremental compilation in daemon:/ { print $5 \" \" $6; exit }" rep-path)
              "parse daemon ic time")))
 
-;; Run k alternating warm incremental Gradle trials, verifying Kotlin and dex evidence on every trial.
-(def- gradle-inc-loop ((w EditWorkload) (te ToolEnv) (proj str) (kt-file str) (rep-dir str)
-                       (task str) (extra-flags (list str)) (check-dex bool) (secs i64) (k i64)
+;; Run k alternating warm incremental Gradle trials using the freshly emitted base/edit Kernel.kt sources.
+(def- gradle-inc-loop ((w EditWorkload) (te ToolEnv) (proj str) (kt-file str) (kt-base str) (kt-edit str)
+                       (rep-dir str) (task str) (extra-flags (list str)) (check-dex bool) (secs i64) (k i64)
                        (expect-edit bool) (acc (list i64))) -> (list i64) (!exec !fs !fs-ro !io)
   (if (<= k 0) acc
     (let* ((cur (read-file kt-file))
-           (from-h (if expect-edit (editworkload-kt-hex-orig w) (editworkload-kt-hex-edit w)))
-           (to-h (if expect-edit (editworkload-kt-hex-edit w) (editworkload-kt-hex-orig w)))
-           (nxt (replace-once cur (cat "\"" from-h "\"") (cat "\"" to-h "\"") 0))
-           (_ (if (equal cur nxt) (error (cat "failed to toggle hex in " kt-file)) nil))
+           (nxt (if expect-edit kt-edit kt-base))
+           (_ (if (equal cur nxt) (error (cat "failed to toggle emitted source in " kt-file)) nil))
            (_ (write-file kt-file nxt))
            (report-dir (cat rep-dir "/" (str k)))
            (log-p (cat proj "/trial_" (str k) ".log"))
@@ -1208,7 +1216,7 @@
       (if check-dex
         (verify-assemble-log-text (read-file log-p) (cat (editworkload-id w) " " task " trial " (str k)))
         0)
-      (gradle-inc-loop w te proj kt-file rep-dir task extra-flags check-dex secs (- k 1) (not expect-edit) (cons dt acc)))))
+      (gradle-inc-loop w te proj kt-file kt-base kt-edit rep-dir task extra-flags check-dex secs (- k 1) (not expect-edit) (cons dt acc)))))
 
 ;; Probe generated Kotlin 1-line edit under warm Gradle incremental compilation with full verification.
 (def- probe-kotlin-gradle ((w EditWorkload) (te ToolEnv) (opts ProbeOpts) (work-dir str) (edit-aln str)) -> str (!exec !fs !fs-ro !io)
@@ -1245,6 +1253,11 @@
          (_ (if (not (and (= (execresult-status diff-r) 1) (equal (trim-ws (execresult-stdout diff-r)) expected-diff)))
               (error (cat id ": expected exactly 1 changed .kt file, got:\n" (execresult-stdout diff-r) (execresult-stderr diff-r)))
               nil))
+         (kt-base (read-file kt-file))
+         (kt-edit (read-file (cat proj-v1 "/app/src/main/kotlin/" (editworkload-pkg-path w) "/" app "Kernel.kt")))
+         (has-direct (str-has kt-base "fun directStr("))
+         (lit-orig (sub (editworkload-aln-orig w) 1 (- (len (editworkload-aln-orig w)) 1)))
+         (lit-edit (sub (editworkload-aln-edit w) 1 (- (len (editworkload-aln-edit w)) 1)))
          (_ (write-file (cat proj "/local.properties") (cat "sdk.dir=" (toolenv-sdk-dir te) "\n")))
          (kt-files (listed-files kt-dir "*.kt" "list Kotlin source files"))
          (total-kt-loc (source-line-count kt-files 0))
@@ -1252,22 +1265,23 @@
          ;; Initial warm assembleDebug to populate Gradle/Kotlin caches and compile all classes.
          (init-us (run-gradle te proj (probeopts-init-timeout opts) (list ":app:assembleDebug")
                               (cat work-dir "/" id "_gradle_init.log") (cat id " initial assembleDebug")))
-         ;; Compile and verify baseline JVM oracle + APK dex.
+         ;; Compile and verify baseline JVM oracle + APK dex (both hex pool and directStr literal when present).
          (oracle-cls (cat "Verify" app))
          (oracle-src (cat work-dir "/" oracle-cls ".java"))
-         (_ (write-file oracle-src (java-oracle-src w)))
+         (_ (write-file oracle-src (java-oracle-src w has-direct)))
          (_ (must-exec-to 20 (list (toolenv-javac-bin te) "-cp" (cat cls-root ":" (toolenv-kt-stdlib te))
                                    oracle-src "-d" work-dir) (cat id " javac oracle")))
          (_ (must-exec-to 20 (list (toolenv-java-bin te) "-cp" (cat work-dir ":" cls-root ":" (toolenv-kt-stdlib te))
                                    oracle-cls (editworkload-txt-orig w) (editworkload-txt-edit w))
                           (cat id " baseline JVM oracle")))
          (_ (verify-apk-dex-hex te apk work-dir (editworkload-kt-hex-orig w) (editworkload-kt-hex-edit w) (cat id " base APK")))
+         (_ (if has-direct (verify-apk-dex-hex te apk work-dir lit-orig lit-edit (cat id " base APK directStr")) 0))
          ;; Capture pre-edit epoch, sleep 2s so filesystem second-granularity mtime check is unambiguous.
          (base-epoch (parse-int (must-exec-to 10 (list "date" "+%s") "epoch")))
          (_ (must-exec-to 10 (list "sleep" "2") "mtime tick"))
          ;; Run timed incremental :app:compileDebugKotlin trials (odd reps ends on edited state).
          (reps (let ((r (probeopts-reps opts))) (if (= (mod r 2) 0) (+ r 1) r)))
-         (ck-times (gradle-inc-loop w te proj kt-file (cat rep-dir "/compile") ":app:compileDebugKotlin" nil nil
+         (ck-times (gradle-inc-loop w te proj kt-file kt-base kt-edit (cat rep-dir "/compile") ":app:compileDebugKotlin" nil nil
                                     (probeopts-inc-timeout opts) reps t nil))
          (ck-stat (summarize-us ck-times))
          (updated-classes (count-updated-top-classes cls-pkg base-epoch))
@@ -1277,19 +1291,18 @@
          (_ (must-exec-to 20 (list (toolenv-java-bin te) "-cp" (cat work-dir ":" cls-root ":" (toolenv-kt-stdlib te))
                                    oracle-cls (editworkload-txt-edit w) (editworkload-txt-orig w))
                           (cat id " edited JVM oracle after compileDebugKotlin")))
-         ;; Revert to base, then run timed incremental :app:assembleDebug trials ending on edited state.
-         (_ (write-file kt-file (replace-once (read-file kt-file)
-                                              (cat "\"" (editworkload-kt-hex-edit w) "\"")
-                                              (cat "\"" (editworkload-kt-hex-orig w) "\"") 0)))
+         ;; Revert to exact emitted base Kernel.kt, then run timed incremental :app:assembleDebug trials ending on edited state.
+         (_ (write-file kt-file kt-base))
          (_ (run-gradle te proj (probeopts-inc-timeout opts) (list ":app:assembleDebug")
                         (cat work-dir "/" id "_gradle_reset.log") (cat id " reset assembleDebug")))
-         (ad-times (gradle-inc-loop w te proj kt-file (cat rep-dir "/assemble") ":app:assembleDebug" (list "--info") t
+         (ad-times (gradle-inc-loop w te proj kt-file kt-base kt-edit (cat rep-dir "/assemble") ":app:assembleDebug" (list "--info") t
                                     (probeopts-inc-timeout opts) reps t nil))
          (ad-stat (summarize-us ad-times))
          (_ (must-exec-to 20 (list (toolenv-java-bin te) "-cp" (cat work-dir ":" cls-root ":" (toolenv-kt-stdlib te))
                                    oracle-cls (editworkload-txt-edit w) (editworkload-txt-orig w))
                           (cat id " edited JVM oracle after assembleDebug")))
          (_ (verify-apk-dex-hex te apk work-dir (editworkload-kt-hex-edit w) (editworkload-kt-hex-orig w) (cat id " edit APK")))
+         (_ (if has-direct (verify-apk-dex-hex te apk work-dir lit-edit lit-orig (cat id " edit APK directStr")) 0))
          (last-rep (single-report (cat rep-dir "/assemble/1") "last assembleDebug report"))
          (analyzed-lines (extract-analyzed-lines last-rep))
          (daemon-ic-str (extract-daemon-ic-str last-rep)))
