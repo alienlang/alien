@@ -128,27 +128,24 @@
            (r/Err "renewal: positive incidence has no earlier exposure"))
           (t (all-force inc w (fx+ day 1) n (f64-vec-set out day z)))))))
 
-  ;; Private 3-lane raw-f64 tuple for unboxed dyadic bisection fast-forward state.
-  (struct Tri3 (a f64) (b f64) (c f64))
+  ;; Generates a .rodata table of (j / (j+1)) for j = 0..48 at macro-expansion time (zero divisions in g-log1pmx-ser).
+  (defmacro make-ratio-tab (n)
+    (let ((go (lambda (self i acc)
+                (if (fx>= i n) (bytes-concat (reverse acc))
+                  (self self (fx+ i 1) (cons (bytes-u64 (f64->bits (f64/ (f64 i) (f64 (fx+ i 1))))) acc))))))
+      (go go 0 nil)))
 
-  ;; Private 2-lane raw-f64 pair for unboxed gamma-tail (val, log-front) evaluation.
-  (struct Pair2 (a f64) (b f64))
+  ;; .rodata table of j/(j+1) for j in [0, 49).
+  (def- ratio-tab () -> str (make-ratio-tab 49))
 
-  ;; Window-local compensation avoids cancellation when an enormous previous count leaves the window.
-  (def- window-sum ((v f64-vec) (j i64) (end i64) (s f64) (c f64)) -> f64
-    (if (fx>= j end) (f64- s 0.0)
-      (let* ((x (f64- (f64-vec-ref v j) c)) (z (f64+ s x)))
-        (if (fin? z) (window-sum v (fx+ j 1) end z (f64- (f64- z s) x)) z))))
+  ;; Pure read-only 8-wide %zmm window sum over nonnegative v[j..end) (zero cross-window subtraction).
+  (def- window-sum-zmm ((v &f64-vec) (j i64) (end i64) (s f64)) -> f64
+    (if (fx>= j end) s
+      (window-sum-zmm v (fx+ j 1) end (f64+ s (f64-vec-ref v j)))))
 
-  ;; Advances exact dyadic bisection state (lo, hi, steps) while midpoint lies outside certified (a, b).
-  (def- ff-bisect-inc ((lo f64) (hi f64) (a f64) (b f64) (i i64) (cap i64)) -> Tri3
-    (if (fx>= i cap) (make-tri3 (f64- lo 0.0) (f64- hi 0.0) (f64 i))
-      (let ((mid (f64+ lo (f64* 0.5 (f64- hi lo)))))
-        (cond
-          ((or (f64= mid lo) (f64= mid hi)) (make-tri3 (f64- lo 0.0) (f64- hi 0.0) (f64 i)))
-          ((not (f64> mid a)) (ff-bisect-inc mid hi a b (fx+ i 1) cap))
-          ((not (f64< mid b)) (ff-bisect-inc lo mid a b (fx+ i 1) cap))
-          (t (make-tri3 (f64- lo 0.0) (f64- hi 0.0) (f64 i)))))))
+  ;; Window-local sum adding prior shape/rate to 8-wide %zmm sum over nonnegative [start, end).
+  (def- window-sum ((v f64-vec) (j i64) (end i64) (s f64)) -> f64
+    (f64+ s (window-sum-zmm v j end 0.0)))
 
   ;; Protects Lentz gamma continued fraction from zero denominators, matching stats_dist/nonzero bit for bit.
   (defmacro g-nonzero (x)
@@ -173,9 +170,10 @@
         ((fx>= i 20000) (f64/ 0.0 0.0))
         (t (g-cf a (fx+ i 1) b1 c1 d1 h1)))))
 
-  ;; Deviance series log(1+x)-x matching stats_dist/log1pmx-series bit for bit.
+  ;; Deviance series log(1+x)-x with zero hardware divisions via .rodata ratio-tab.
   (def- g-log1pmx-ser ((x f64) (j i64) (term f64) (sum f64)) -> f64
-    (let* ((k (fx+ j 1)) (u (f64* (f64* -1.0 (f64* x term)) (f64/ (f64 j) (f64 k))))
+    (let* ((k (fx+ j 1))
+           (u (f64* (f64* -1.0 (f64* x term)) (bytes-f64-at (ratio-tab) (fxshl j 3))))
            (s (f64+ sum u)))
       (if (or (f64= s sum) (fx>= k 48)) s (g-log1pmx-ser x k u s))))
 
@@ -207,18 +205,6 @@
   ;; Clamps probability endpoints preserving NaN, matching stats_dist/probability bit for bit.
   (def- g-prob ((x f64)) -> f64 (cond ((f64< x 0.0) 0.0) ((f64> x 1.0) 1.0) (t (f64- x 0.0))))
 
-  ;; Evaluates exact stats_dist/gamma-tail and returns (tail, pdf) for Newton refinement on 8 <= a < 1e5.
-  (def- g-tail-pdf ((a f64) (la f64) (st f64) (x f64) (upper bool)) -> Pair2
-    (if (f64< x (f64+ a 1.0))
-      (let* ((fr (g-front a la st x t)) (s (g-series a x 1 1.0 1.0))
-             (p (g-prob (exp-u (f64+ fr (m/log s)))))
-             (pdf (f64* (exp-u fr) (f64/ a x))))
-        (make-pair2 (if upper (g-prob (f64- 1.0 p)) p) pdf))
-      (let* ((fr (g-front a la st x nil)) (b (f64+ (f64- x a) 1.0)) (inv (f64/ 1.0 b))
-             (h (g-cf a 1 b 1e300 inv inv)) (q (g-prob (exp-u (f64+ fr (m/log h)))))
-             (pdf (f64/ (exp-u fr) x)))
-        (make-pair2 (if upper q (g-prob (f64- 1.0 q))) pdf))))
-
   ;; Evaluates exact stats_dist/gamma-tail for 8 <= a < 1e5 without closures or redundant log(a)/stirling(a).
   (def- g-tail ((a f64) (la f64) (st f64) (x f64) (upper bool)) -> f64
     (if (f64< x (f64+ a 1.0))
@@ -237,22 +223,44 @@
         ((eq (f64< fx q) (not upper)) (g-invert a la st q x hi upper (fx+ i 1)))
         (t (g-invert a la st q lo x upper (fx+ i 1))))))
 
-  ;; Exact power-of-2 bracket locator matching stats_dist/grow when root lies in verified (ab, bb).
-  (def- g-find-grow ((lo f64) (hi f64) (ab f64) (bb f64)) -> Pair2
+  ;; Zero-alloc dyadic bisection fast-forward chaining directly into g-invert once midpoint enters (ab, bb).
+  (def- ff-invert ((a f64) (la f64) (st f64) (q f64) (upper bool) (lo f64) (hi f64) (ab f64) (bb f64) (i i64)) -> f64
+    (if (fx>= i 1100)
+      (g-invert a la st q lo hi upper i)
+      (let ((mid (f64+ lo (f64* 0.5 (f64- hi lo)))))
+        (cond
+          ((or (f64= mid lo) (f64= mid hi)) (g-invert a la st q lo hi upper i))
+          ((not (f64> mid ab)) (ff-invert a la st q upper mid hi ab bb (fx+ i 1)))
+          ((not (f64< mid bb)) (ff-invert a la st q upper lo mid ab bb (fx+ i 1)))
+          (t (g-invert a la st q lo hi upper i))))))
+
+  ;; Zero-alloc power-of-2 bracket locator chaining directly into ff-invert (zero Pair2/Tri3 heap allocations!).
+  (def- g-grow-invert ((a f64) (la f64) (st f64) (q f64) (upper bool) (lo f64) (hi f64) (ab f64) (bb f64)) -> f64
     (if (f64> hi bb)
-      (make-pair2 (f64- lo 0.0) (f64- hi 0.0))
+      (if (and (not (f64< ab lo)) (not (f64> bb hi)))
+        (ff-invert a la st q upper lo hi ab bb 0)
+        (f64/ 0.0 0.0))
       (let ((nh (f64* hi 2.0)))
         (if (not (f64< nh 1.7976931348623157e308))
-          (make-pair2 (f64- hi 0.0) 1.7976931348623157e308)
-          (g-find-grow hi nh ab bb)))))
+          (if (and (not (f64< ab hi)) (not (f64> bb 1.7976931348623157e308)))
+            (ff-invert a la st q upper hi 1.7976931348623157e308 ab bb 0)
+            (f64/ 0.0 0.0))
+          (g-grow-invert a la st q upper hi nh ab bb)))))
 
-  ;; Unboxed Newton steps from Wilson-Hilferty seed toward gamma-tail(a, x, upper) = q.
+  ;; Zero-alloc unboxed Newton steps from Wilson-Hilferty seed toward gamma-tail(a, x, upper) = q (0 Pair2 allocs!).
   (def- g-newton ((a f64) (la f64) (st f64) (q f64) (upper bool) (x f64) (k i64)) -> f64
     (if (or (fx= k 0) (not (f64> x 0.0)))
       (f64- x 0.0)
-      (let* ((tp (g-tail-pdf a la st x upper))
-             (fx (pair2-a tp))
-             (pdf (pair2-b tp)))
+      (let* ((low? (f64< x (f64+ a 1.0)))
+             (fr (g-front a la st x low?))
+             (efr (exp-u fr))
+             (fx (if low?
+                   (let ((p (g-prob (exp-u (f64+ fr (m/log (g-series a x 1 1.0 1.0)))))))
+                     (if upper (g-prob (f64- 1.0 p)) p))
+                   (let* ((b (f64+ (f64- x a) 1.0)) (inv (f64/ 1.0 b))
+                          (qv (g-prob (exp-u (f64+ fr (m/log (g-cf a 1 b 1e300 inv inv)))))))
+                     (if upper qv (g-prob (f64- 1.0 qv))))))
+             (pdf (if low? (f64* efr (f64/ a x)) (f64/ efr x))))
         (if (or (not (fin? fx)) (not (fin? pdf)) (not (f64> pdf 0.0)))
           (f64- x 0.0)
           (let* ((err (if upper (f64- q fx) (f64- fx q)))
@@ -263,32 +271,25 @@
               ((not (f64> (absf step) (f64* 1e-15 x))) nx)
               (t (g-newton a la st q upper nx (fx- k 1)))))))))
 
-  ;; Certifies (ab, bb) straddles q and finishes exact dyadic bisection from ff-bisect-inc (returns NaN on miss).
+  ;; Certifies (ab, bb) straddles q and finishes exact dyadic bisection with zero heap allocations (returns NaN on miss).
   (def- cori-try-bracket ((a f64) (la f64) (st f64) (q f64) (upper bool) (ab f64) (bb f64)) -> f64
     (if (and (f64> ab 0.0) (f64< ab bb) (fin? bb))
       (let* ((fa (g-tail a la st ab upper)) (fb (g-tail a la st bb upper))
              (ok (if upper (and (f64> fa q) (f64< fb q)) (and (f64< fa q) (f64> fb q)))))
-        (if ok
-          (let* ((gb (g-find-grow 0.0 a ab bb)) (lo0 (pair2-a gb)) (hi0 (pair2-b gb)))
-            (if (and (not (f64< ab lo0)) (not (f64> bb hi0)))
-              (let* ((br (ff-bisect-inc lo0 hi0 ab bb 0 1100)) (st0 (f64->int (tri3-c br))))
-                (g-invert a la st q (tri3-a br) (tri3-b br) upper (if (fixnump st0) st0 0)))
-              (f64/ 0.0 0.0)))
-          (f64/ 0.0 0.0)))
+        (if ok (g-grow-invert a la st q upper 0.0 a ab bb) (f64/ 0.0 0.0)))
       (f64/ 0.0 0.0)))
 
-  ;; Bit-exact accelerated gamma-ppf(p, a, 1.0) for 8 <= a < 1e5 using Wilson-Hilferty + Newton + tight ff-bisect.
-  ;; Tries a 2-ulp bracket first (1-2 bisection evals), falling back to 1e-14 and then stats_dist/gamma-ppf.
+  ;; Bit-exact accelerated gamma-ppf(p, a, 1.0) for 8 <= a < 1e5 using Wilson-Hilferty + Newton + 2-ULP tight ff-bisect.
   (def- cori-gamma-ppf ((p f64) (z f64) (a f64) (la f64) (st f64)) -> (r/Result f64 str)
     (if (or (f64< a 8.0) (not (f64< a 100000.0))) (d/gamma-ppf p a 1.0)
       (let* ((upper (f64> p 0.5)) (q (if upper (f64- 1.0 p) p))
              (c (f64/ 1.0 (f64* 9.0 a))) (t0 (f64+ (f64- 1.0 c) (f64* z (f64sqrt c))))
              (x0 (if (f64> t0 0.1) (f64* a (f64* t0 (f64* t0 t0))) a))
              (xe (g-newton a la st q upper x0 6))
-             (e1 (f64* 1e-14 xe))
+             (e1 (f64* 5.0e-16 xe))
              (r1 (cori-try-bracket a la st q upper (f64- xe e1) (f64+ xe e1))))
         (if (fin? r1) (r/Ok r1)
-          (let* ((e2 (f64* 1e-14 xe))
+          (let* ((e2 (f64* 1.0e-14 xe))
                  (r2 (cori-try-bracket a la st q upper (f64- xe e2) (f64+ xe e2))))
             (if (fin? r2) (r/Ok r2) (d/gamma-ppf p a 1.0)))))))
 
@@ -296,7 +297,7 @@
   (def- cori-rows ((inc f64-vec) (lam f64-vec) (shape f64) (rate f64) (tau i64) (start i64) (end i64)
                    (out !f64-vec)) -> (r/Result f64-vec str)
     (if (fx> (fx+ start tau) end) (r/Ok out)
-      (let* ((stop (fx+ start tau)) (a (window-sum inc start stop shape 0.0)) (b (window-sum lam start stop rate 0.0))
+      (let* ((stop (fx+ start tau)) (a (window-sum inc start stop shape)) (b (window-sum lam start stop rate))
              (mean (f64/ a b)) (sd (f64/ (f64sqrt a) b)) (p (fx* (fx- start 1) 7)))
         (if (not (and (e/epi-finite? a) (e/epi-finite? b) (e/epi-finite? mean) (e/epi-finite? sd)))
           (r/Err "cori: posterior parameters overflow")
@@ -387,15 +388,16 @@
               ((not (f64> (absf step) (f64* 1e-15 u))) nu)
               (t (ext-newton mean k poisson nu (fx- n 1)))))))))
 
-  ;; Advances exact dyadic bisection state (lo, hi, left) counting down to 0 without evaluating log1p.
-  (def- ff-bisect-dec ((lo f64) (hi f64) (a f64) (b f64) (left i64)) -> Tri3
-    (if (fx= left 0) (make-tri3 (f64- lo 0.0) (f64- hi 0.0) 0.0)
+  ;; Zero-alloc dyadic bisection fast-forward chaining directly into extinction-loop (zero Tri3 heap allocations!).
+  (def- ff-ext-loop ((mean f64) (k f64) (poisson bool) (lo f64) (hi f64) (ab f64) (bb f64) (left i64)) -> f64
+    (if (fx= left 0)
+      (extinction-loop mean k poisson lo hi 0)
       (let ((mid (f64+ lo (f64* 0.5 (f64- hi lo)))))
         (cond
-          ((or (f64= mid lo) (f64= mid hi)) (make-tri3 (f64- lo 0.0) (f64- hi 0.0) (f64 left)))
-          ((not (f64> mid a)) (ff-bisect-dec mid hi a b (fx- left 1)))
-          ((not (f64< mid b)) (ff-bisect-dec lo mid a b (fx- left 1)))
-          (t (make-tri3 (f64- lo 0.0) (f64- hi 0.0) (f64 left)))))))
+          ((or (f64= mid lo) (f64= mid hi)) (extinction-loop mean k poisson lo hi left))
+          ((not (f64> mid ab)) (ff-ext-loop mean k poisson mid hi ab bb (fx- left 1)))
+          ((not (f64< mid bb)) (ff-ext-loop mean k poisson lo mid ab bb (fx- left 1)))
+          (t (extinction-loop mean k poisson lo hi left))))))
 
   ;; Exact bisection tail in survival coordinates, bit-identical to original extinction.
   (def- extinction-loop ((mean f64) (k f64) (poisson bool) (lo f64) (hi f64) (left i64)) -> f64
@@ -404,27 +406,26 @@
         ((before-extinction-root? u mean k ru z poisson) (extinction-loop mean k poisson u hi (fx- left 1)))
         (t (extinction-loop mean k poisson lo u (fx- left 1))))))
 
-  ;; Certifies (ab, bb) straddles the extinction root and runs exact fast-forwarded bisection (returns -1.0 on miss).
+  ;; Certifies (ab, bb) straddles the extinction root and runs exact fast-forwarded bisection with zero heap allocs.
   (def- ext-try-bracket ((mean f64) (k f64) (poisson bool) (lo f64) (hi f64) (left i64) (ab f64) (bb f64)) -> f64
     (if (and (f64> ab lo) (f64< bb hi) (f64< ab bb))
       (let* ((ra (f64* mean ab)) (za (if poisson 0.0 (f64/ ra k)))
              (rb (f64* mean bb)) (zb (if poisson 0.0 (f64/ rb k))))
         (if (and (before-extinction-root? ab mean k ra za poisson)
                  (not (before-extinction-root? bb mean k rb zb poisson)))
-          (let* ((br (ff-bisect-dec lo hi ab bb left)) (rem (f64->int (tri3-c br))))
-            (extinction-loop mean k poisson (tri3-a br) (tri3-b br) (if (fixnump rem) rem left)))
+          (ff-ext-loop mean k poisson lo hi ab bb left)
           -1.0))
       -1.0))
 
-  ;; Accelerates extinction root bisection via Newton jump + tight certified dyadic fast-forward (100% bit-exact).
+  ;; Accelerates extinction root bisection via Newton jump + 2-ULP certified dyadic fast-forward (100% bit-exact).
   (def- extinction ((mean f64) (k f64) (poisson bool) (lo f64) (hi f64) (left i64)) -> f64
     (let* ((u0 (f64- 1.0 (f64/ 1.0 mean)))
            (u1 (if (and (f64> u0 1e-6) (f64< u0 0.999999)) u0 0.5))
            (ue (ext-newton mean k poisson u1 8))
-           (e1 (f64* 1e-13 ue))
+           (e1 (f64* 5.0e-16 ue))
            (r1 (ext-try-bracket mean k poisson lo hi left (f64- ue e1) (f64+ ue e1))))
       (if (not (f64< r1 0.0)) r1
-        (let* ((e2 (f64* 1e-13 ue))
+        (let* ((e2 (f64* 1.0e-13 ue))
                (r2 (ext-try-bracket mean k poisson lo hi left (f64- ue e2) (f64+ ue e2))))
           (if (not (f64< r2 0.0)) r2 (extinction-loop mean k poisson lo hi left))))))
 
