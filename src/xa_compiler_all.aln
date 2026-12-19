@@ -502284,16 +502284,14 @@ ret(fix-word(shl -9 3))))($x45 job 104 0))(progn($x3(i64->ptr job)40 0 48 0)))(c
 )($x16(or(== act 0)(and(!= opw 8)(!= opw 16)))\"rt_b_fd_flock\"fd_v op_v)(let*((nb i64(or opw 32))(probe
 val(call\"rt_b_fd_flock\"fd_v(fix-word nb))))($x14(!=(val->i64 probe)(shl -11 3))probe)(tailcall
 \"rt_acr_dio_fd_job\"act 23(sar(val->i64 fd_v)3)(sar nb 3)))))(routine\"rt_acr_io_fd_fdatasync\"((fd_v val
-))->(val)(impl(apple(tailcall\"rt_b_fd_fdatasync\"fd_v))(portable(let((act i64($x6(+(tc-load base)122888)0
-)))($x16(== act 0)\"rt_b_fd_fdatasync\"fd_v)(call-void\"rt_w1s_chk_cap\"4)(if(!=(and(val->i64 fd_v)7)0)(
-progn(call-void\"rt_err_not_num\")(ret(nil))))(let((fd i64(sar(val->i64 fd_v)3)))($x14(u> fd 2147483647)(
-fix-word(shl -9 3)))(tailcall\"rt_acr_dio_fd_job\"act 24 fd 0))))))(routine\"rt_acr_io_fd_fsync_dir\"((
-path val))->(val)(impl(apple(tailcall\"rt_b_fd_fsync_dir\"path))(portable(let((act i64($x6(+(tc-load base)
-122888)0)))($x16(== act 0)\"rt_b_fd_fsync_dir\"path)(call-void\"rt_w1s_chk_cap\"4)(call-void
-\"rt_w1s_str_check_no_nul\"path)($x8(obj(-(val->i64 path)2)scratch(ptr->i64(alloca 4096)))(let-mv((buf i64
-)(cap i64))(call\"rt_acr_dio_detach_cstr\"(+ obj 16)($x6 obj 8)scratch)($x14(== buf 0)(fix-word(shl -12 3)
-))(let((res val(call\"rt_acr_dio_fd_job\"act 25 buf 0)))(call-void\"rt_acr_dio_free_buf\"buf cap)(ret res)
-)))))))"))
+))->(val)(let((act i64($x6(+(tc-load base)122888)0)))($x16(== act 0)\"rt_b_fd_fdatasync\"fd_v)(
+call-void\"rt_w1s_chk_cap\"4)(if(!=(and(val->i64 fd_v)7)0)(progn(call-void\"rt_err_not_num\")(ret(nil))))
+(let((fd i64(sar(val->i64 fd_v)3)))($x14(u> fd 2147483647)(fix-word(shl -9 3)))(tailcall
+\"rt_acr_dio_fd_job\"act 24 fd 0))))(routine\"rt_acr_io_fd_fsync_dir\"((path val))->(val)(let((act i64($x6(+(tc-load base)122888)0)))($x16(
+== act 0)\"rt_b_fd_fsync_dir\"path)(call-void\"rt_w1s_chk_cap\"4)(call-void\"rt_w1s_str_check_no_nul\"
+path)($x8(obj(-(val->i64 path)2)scratch(ptr->i64(alloca 4096)))(let-mv((buf i64)(cap i64))(call
+\"rt_acr_dio_detach_cstr\"(+ obj 16)($x6 obj 8)scratch)($x14(== buf 0)(fix-word(shl -12 3)))(let((res val(
+call\"rt_acr_dio_fd_job\"act 25 buf 0)))(call-void\"rt_acr_dio_free_buf\"buf cap)(ret res))))))"))
 
 ;; Collect actor-side wrappers in declaration order for both runtime manifests.
 (def- xa-acr-dio-abi-routines ()
@@ -503368,7 +503366,9 @@ sig 0)(and(shr status 8)255)(+ 128 sig)))($x3(i64->ptr job)56 code 88 0))))))"))
 ;; Emit the cancellable lock wait and filesystem sync operations for fd jobs.
 (def- xa-acr-dio-pool-fd ()
   (xa-std-parse-lisp
-"(routine\"rt_acr_dio_flock_identity\"(($x7 job fd capture))i64(impl(apple(ret -9))(portable(let((st ptr
+"(routine\"rt_acr_dio_flock_identity\"(($x7 job fd capture))i64(impl(apple(let((st ptr(alloca 48)))($x12(call\"rt_pal_fstat\"fd(ptr->i64 st))(ret -9))($x9(dev(load
+i64 st 40)ino(load i64 st 32))($x12 capture(progn($x3(i64->ptr job)40 dev 48 ino))($x14(or(!= dev($x6 job
+40))(!= ino($x6 job 48)))-9))(ret 0))))(portable(let((st ptr
 (alloca 144)))($x12(sys fstat fd(ptr->i64 st))(ret -9))($x9(dev(load i64 st 0)ino(load i64 st 8))($x12
 capture(progn($x3(i64->ptr job)40 dev 48 ino))($x14(or(!= dev($x6 job 40))(!= ino($x6 job 48)))-9))(ret 0)
 )))))(routine\"rt_acr_dio_flock_wait\"(($x7 job fd op))i64(let((rc i64 -4))(while(== rc -4)($x14(!=(call

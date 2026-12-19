@@ -288,6 +288,11 @@
     (let (((v1 !f32-vec) (put v i (car xs))))
       (fill-f32-ls (cdr xs) v1 (fx+ i 1)))))
 
+;; True when thunk raises an error whose message contains sub-s.
+(def- raises-with-p ((thunk (fn () any)) (sub-s str)) -> bool !try
+  (let ((r (xa-try thunk)))
+    (and (eq (at r 0) 'err) (fx>= (string-find (str (at r 1)) sub-s 0) 0))))
+
 ;; True when thunk raises an error.
 (def- raises-p ((thunk (fn () any))) -> bool !try
   (eq (at (xa-try thunk) 0) 'err))
@@ -306,9 +311,13 @@
          (a-inf (rl/rl-grpo-advantages (list 1.0 (f64/ 1.0 0.0) 2.0 3.0) 2))
          (v-pt (fill-f32-ls (list -9.0 -0.5 -0.3 -9.0 -1.2 -0.8) (f32-vec-make 6 0.0) 0))
          (v-pr (fill-f32-ls (list -9.0 -0.9 -0.6 -9.0 -1.0 -0.7) (f32-vec-make 6 0.0) 0))
+         (v-short (fill-f32-ls (list -9.0 -0.5 -0.3 -9.0 -1.2) (f32-vec-make 5 0.0) 0))
          (tgts (list -100 5 6 -100 7 8))
+         (tgts-short (list -100 5 6 -100 7))
          (dpo-ok (rl/rl-dpo-pair-weights v-pt v-pr tgts 3 1 0.2))
-         (wv (nth 5 dpo-ok)))
+         (dpo-b0 (rl/rl-dpo-pair-weights v-pt v-pr tgts 3 1 0.0))
+         (wv (nth 5 dpo-ok))
+         (wv0 (nth 5 dpo-b0)))
     (check! "grpo-adv normal group parity" (and (fx= (length a-norm) 4)
                                                 (f64= (nth 0 a-norm)
                                                       (f64/ 0.625 (f64+ (f64sqrt 0.328125) 0.000001)))))
@@ -336,6 +345,11 @@
                                                  (f64= (f64 (at wv 0)) 0.0)
                                                  (f64> (f64 (at wv 1)) 0.0)
                                                  (f64< (f64 (at wv 4)) 0.0)))
+    (check! "dpo-pair-weights accepts beta=0 boundary"
+            (and (f64< (f64abs (f64- (nth 0 dpo-b0) 0.6931471805599453)) 1e-12)
+                 (f64= (nth 1 dpo-b0) 0.0) (f64= (nth 2 dpo-b0) 0.0)
+                 (f64= (nth 3 dpo-b0) 0.0) (f64= (nth 4 dpo-b0) 0.0)
+                 (f64= (f64 (at wv0 1)) 0.0) (f64= (f64 (at wv0 4)) 0.0)))
     (check! "dpo-pair-weights rejects n-pairs<=0"
             (raises-p (lambda () (rl/rl-dpo-pair-weights v-pt v-pr tgts 3 0 0.2))))
     (check! "dpo-pair-weights rejects seq<=0"
@@ -344,8 +358,16 @@
             (raises-p (lambda () (rl/rl-dpo-pair-weights v-pt v-pr tgts 3 1 -0.1))))
     (check! "dpo-pair-weights rejects NaN beta"
             (raises-p (lambda () (rl/rl-dpo-pair-weights v-pt v-pr tgts 3 1 (f64/ 0.0 0.0)))))
-    (check! "dpo-pair-weights rejects short buffer"
-            (raises-p (lambda () (rl/rl-dpo-pair-weights v-pt v-pr tgts 3 2 0.2))))
+    (check! "dpo-pair-weights rejects Inf beta"
+            (raises-p (lambda () (rl/rl-dpo-pair-weights v-pt v-pr tgts 3 1 (f64/ 1.0 0.0)))))
+    (check! "dpo-pair-weights rejects 2*n-pairs*seq overflow"
+            (raises-p (lambda () (rl/rl-dpo-pair-weights v-pt v-pr tgts 1073741824 4 0.2))))
+    (check! "dpo-pair-weights rejects short lpt alone"
+            (raises-with-p (lambda () (rl/rl-dpo-pair-weights v-short v-pr tgts 3 1 0.2)) "smaller than"))
+    (check! "dpo-pair-weights rejects short lpr alone"
+            (raises-with-p (lambda () (rl/rl-dpo-pair-weights v-pt v-short tgts 3 1 0.2)) "smaller than"))
+    (check! "dpo-pair-weights rejects short targets alone"
+            (raises-with-p (lambda () (rl/rl-dpo-pair-weights v-pt v-pr tgts-short 3 1 0.2)) "smaller than"))
     t))
 
 ;; CLI entrypoint: runs unconditional DPO/GRPO parity + rollout tests plus optional --ckpt-dir 32L smoke.

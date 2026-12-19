@@ -11,13 +11,16 @@
 (def- assert-true ((ok any) (label str)) -> bool !io
   (if ok t (error (cat "t72_acr_chaselev_steal_stress FAIL: " label))))
 
-;; Parse a positive base-10 integer from str s starting at i, returning -1 on invalid characters.
+;; Parse a positive base-10 integer from str s starting at i, returning -1 on invalid characters or 61-bit overflow.
 (def- parse-pos-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n)
     acc
     (let ((b (byte s i)))
       (if (and (fx>= b 48) (fx<= b 57))
-        (parse-pos-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+        (let ((d (fx- b 48)))
+          (if (or (fx> acc 115292150460684697) (and (fx= acc 115292150460684697) (fx> d 5)))
+            -1
+            (parse-pos-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))
         -1))))
 
 ;; Find the next NUL byte in s starting at i.
@@ -384,12 +387,19 @@
     ((fx< b a) b)
     (t a)))
 
+;; Return the index of the first ASCII whitespace byte (<= 32) at or after i in s, or -1 if none.
+(def- first-ws-at ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx<= (byte s i) 32) i)
+    (t (first-ws-at s (fx+ i 1) n))))
+
 ;; Parse cgroup v2 `cpu.max` (`"<quota> <period>"`) into integer CPU cap (>= 1), or 0 when unlimited/unreadable.
 (def- parse-cgroup-v2-cap ((s (? str))) -> i64
   (if (null s)
     0
     (let* ((t0 (trim-ws s))
-           (sp (string-find t0 " " 0)))
+           (sp (first-ws-at t0 0 (len t0))))
       (if (or (fx<= sp 0) (string-eq-at t0 0 "max"))
         0
         (let* ((ps (trim-ws (sub t0 (fx+ sp 1) (len t0))))
@@ -446,9 +456,11 @@
         (let ((d0 (oct-dig (byte s (fx+ i 1))))
               (d1 (oct-dig (byte s (fx+ i 2))))
               (d2 (oct-dig (byte s (fx+ i 3)))))
-          (if (and (fx>= d0 0) (fx>= d1 0) (fx>= d2 0))
-            (unescape-mount-loop s (fx+ i 4) n
-              (cons (bytes-byte (fx+ (fx* d0 64) (fx+ (fx* d1 8) d2))) acc))
+          (if (and (fx>= d0 0) (fx<= d0 3) (fx>= d1 0) (fx>= d2 0))
+            (let ((code (fx+ (fx* d0 64) (fx+ (fx* d1 8) d2))))
+              (if (fx> code 0)
+                (unescape-mount-loop s (fx+ i 4) n (cons (bytes-byte code) acc))
+                (unescape-mount-loop s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc))))
             (unescape-mount-loop s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc))))
         (unescape-mount-loop s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc))))))
 
@@ -462,7 +474,7 @@
     (reverse acc)
     (let* ((nl0 (string-find mi "\n" i))
            (end (if (fx< nl0 0) n nl0))
-           (line (sub mi i end))
+           (line (trim-ws (sub mi i end)))
            (sep (string-find line " - " 0)))
       (if (fx< sep 0)
         (cgroup-mounts-from-info mi v2-p (fx+ end 1) n acc)
@@ -481,65 +493,60 @@
               (cons (cons (unescape-mountinfo-path mroot) (unescape-mountinfo-path mpoint)) acc)
               acc)))))))
 
-;; Probe one cgroup ancestor `rel` on disk under `mpoint` (v2 `cpu.max` when `v2-p` is true, else v1 `cpu.cfs_*`).
-(def- cgroup-probe-fs ((mpoint str) (rel str) (v2-p bool)) -> i64 (!fs-ro !try)
+;; Read cgroup path `p` from inline map `tbl` when non-nil, else from disk via `try-read-small`.
+(def- cgroup-read-path ((tbl (? (map str str))) (p str)) -> (? str) (!fs-ro !try)
+  (if (null tbl) (try-read-small p) (get tbl p)))
+
+;; Probe one cgroup ancestor `rel` via `tbl` (nil = disk; map = inline fixture) for v2 `cpu.max` or v1 `cpu.cfs_*`.
+(def- cgroup-probe-with ((mpoint str) (rel str) (v2-p bool) (tbl (? (map str str)))) -> i64 (!fs-ro !try)
   (let ((dir (cat mpoint rel)))
     (if v2-p
-      (parse-cgroup-v2-cap (try-read-small (cat dir "/cpu.max")))
-      (parse-cgroup-v1-cap (try-read-small (cat dir "/cpu.cfs_quota_us"))
-                           (try-read-small (cat dir "/cpu.cfs_period_us"))))))
+      (parse-cgroup-v2-cap (cgroup-read-path tbl (cat dir "/cpu.max")))
+      (parse-cgroup-v1-cap (cgroup-read-path tbl (cat dir "/cpu.cfs_quota_us"))
+                           (cgroup-read-path tbl (cat dir "/cpu.cfs_period_us"))))))
 
 ;; Walk `rel` and every visible ancestor up to root "" under `mpoint`, returning the tightest finite CPU cap found.
 ;; Terminates unconditionally because `cgroup-parent-rel` strictly shrinks `rel` until reaching `nil`.
-(def- cgroup-walk-fs ((mpoint str) (rel (? str)) (v2-p bool) (best i64)) -> i64 (!fs-ro !try)
+(def- cgroup-walk-with ((mpoint str) (rel (? str)) (v2-p bool) (tbl (? (map str str))) (best i64)) -> i64 (!fs-ro !try)
   (if (null rel)
     best
-    (let ((next-best (cgroup-tighter-cap best (cgroup-probe-fs mpoint rel v2-p))))
-      (cgroup-walk-fs mpoint (cgroup-parent-rel rel) v2-p next-best))))
+    (let ((next-best (cgroup-tighter-cap best (cgroup-probe-with mpoint rel v2-p tbl))))
+      (cgroup-walk-with mpoint (cgroup-parent-rel rel) v2-p tbl next-best))))
 
 ;; Walk every matching mount in `ms` whose root covers `rel`, keeping the tightest finite CPU cap across all views.
-(def- cgroup-mounts-cap-fs ((ms (list (pair str str))) (rel str) (v2-p bool) (best i64)) -> i64 (!fs-ro !try)
+(def- cgroup-mounts-cap-with ((ms (list (pair str str))) (rel str) (v2-p bool)
+                              (tbl (? (map str str))) (best i64)) -> i64 (!fs-ro !try)
   (if (null ms)
     best
     (let* ((m (car ms))
            (sub-rel (cgroup-rel-under-root rel (car m)))
-           (next-best (if (null sub-rel) best (cgroup-walk-fs (cdr m) sub-rel v2-p best))))
-      (cgroup-mounts-cap-fs (cdr ms) rel v2-p next-best))))
+           (next-best (if (null sub-rel) best (cgroup-walk-with (cdr m) sub-rel v2-p tbl best))))
+      (cgroup-mounts-cap-with (cdr ms) rel v2-p tbl next-best))))
 
-;; Pure ancestor walk using an inline `(full-path -> raw text)` map for deterministic unit testing of v2 and v1 mounts.
-(def- cgroup-walk-map ((mpoint str) (rel (? str)) (v2-p bool) (tbl (map str str)) (best i64)) -> i64
-  (if (null rel)
-    best
-    (let ((dir (cat mpoint rel)))
-      (->>
-        (if v2-p
-          (parse-cgroup-v2-cap (get tbl (cat dir "/cpu.max")))
-          (parse-cgroup-v1-cap (get tbl (cat dir "/cpu.cfs_quota_us"))
-                               (get tbl (cat dir "/cpu.cfs_period_us"))))
-        (cgroup-tighter-cap best)
-        (cgroup-walk-map mpoint (cgroup-parent-rel rel) v2-p tbl)))))
-
-;; Pure mount-list walk across all covering mounts using an inline path->content map.
-(def- cgroup-mounts-cap-map ((ms (list (pair str str))) (rel str) (v2-p bool) (tbl (map str str)) (best i64)) -> i64
-  (if (null ms)
-    best
-    (let* ((m (car ms))
-           (sub-rel (cgroup-rel-under-root rel (car m)))
-           (next-best (if (null sub-rel) best (cgroup-walk-map (cdr m) sub-rel v2-p tbl best))))
-      (cgroup-mounts-cap-map (cdr ms) rel v2-p tbl next-best))))
+;; Resolve tightest cgroup CPU quota cap across all covering v2 and v1 mounts via `tbl` (nil = disk), or 0 if unlimited.
+(def- cgroup-cpu-cap-with ((tbl (? (map str str)))) -> i64 (!fs-ro !try)
+  (let* ((cg (cgroup-read-path tbl "/proc/self/cgroup"))
+         (mi (cgroup-read-path tbl "/proc/self/mountinfo")))
+    (if (or (null cg) (null mi))
+      0
+      (let* ((rel2 (cgroup-rel-path cg t "" 0 (len cg)))
+             (c2 (if (null rel2) 0 (cgroup-mounts-cap-with (cgroup-mounts-from-info mi t 0 (len mi) nil) rel2 t tbl 0)))
+             (rel1 (cgroup-rel-path cg nil "cpu" 0 (len cg)))
+             (c1 (if (null rel1) 0 (cgroup-mounts-cap-with (cgroup-mounts-from-info mi nil 0 (len mi) nil) rel1 nil tbl 0))))
+        (cgroup-tighter-cap c2 c1)))))
 
 ;; Repeat path segment `seg` `k` times onto `acc` (used to verify deep cgroup ancestor walks beyond 64 levels).
 (def- repeat-seg ((seg str) (k i64) (acc str)) -> str
   (if (fx<= k 0) acc (repeat-seg seg (fx- k 1) (cat acc seg))))
 
 ;; Verify ancestor quota inheritance, unrelated bind-mount skipping, mountinfo octal unescaping, deep hierarchies
-;; (>= 64 parent steps), and taking the tightest cap across multiple covering v2/v1 mounts.
-(def- verify-cgroup-ancestor-cap () -> bool !io
+;; (>= 64 parent steps), overflow/malformed quota handling, out-of-range octal escapes, and production hybrid v2+v1 caps.
+(def- verify-cgroup-ancestor-cap () -> bool (!io !fs-ro !try)
   (let* ((mi (cat "11 1 0:26 /other /mnt/other-cg rw - cgroup2 cgroup2 rw\n"
                   "12 1 0:26 /ci/job /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
                   "13 1 0:26 / /mnt/cpu\\040quota rw - cgroup2 cgroup2 rw\n"
-                  "33 12 0:29 /other /mnt/other-v1 ro - cgroup cgroup rw,cpu,cpuacct\n"
-                  "34 12 0:29 /ns /sys/fs/cgroup/cpu,cpuacct ro - cgroup cgroup rw,cpu,cpuacct\n"))
+                  "33 12 0:29 /other /mnt/other-v1 ro - cgroup cgroup rw,cpuacct,cpu\r\n"
+                  "34 12 0:29 /ns /sys/fs/cgroup/cpu,cpuacct ro - cgroup cgroup rw,cpuacct,cpu\r\n"))
          (m2s (cgroup-mounts-from-info mi t 0 (len mi) nil))
          (m1s (cgroup-mounts-from-info mi nil 0 (len mi) nil))
          ;; First covering v2 mount (/ci/job -> /sys/fs/cgroup) sees cap=4; second covering escaped mount
@@ -549,30 +556,60 @@
                             "/mnt/cpu quota/ci/job/cpu.max" "max 100000\n")
                        "/mnt/cpu quota/ci/cpu.max" "100000 100000\n")
                   "/mnt/cpu quota/cpu.max" "max 100000\n"))
-         (g2 (cgroup-mounts-cap-map m2s "/ci/job" t t2 0))
+         (g2 (cgroup-mounts-cap-with m2s "/ci/job" t t2 0))
          (deep-rel (repeat-seg "/d" 64 "/ci"))
-         (gd (cgroup-mounts-cap-map m2s deep-rel t t2 0))
+         (gd (cgroup-mounts-cap-with m2s deep-rel t t2 0))
          (t1 (put (put (put (put (map)
                                  "/sys/fs/cgroup/cpu,cpuacct/ci/job/cpu.cfs_quota_us" "-1\n")
                             "/sys/fs/cgroup/cpu,cpuacct/ci/job/cpu.cfs_period_us" "100000\n")
                        "/sys/fs/cgroup/cpu,cpuacct/ci/cpu.cfs_quota_us" "100000\n")
                   "/sys/fs/cgroup/cpu,cpuacct/ci/cpu.cfs_period_us" "100000\n"))
-         (g1 (cgroup-mounts-cap-map m1s "/ns/ci/job" nil t1 0)))
-    (assert-true (and (fx= g2 1) (fx= gd 1) (fx= g1 1))
-                 (cat "cgroup ancestor quota walk failed: g2=" (str g2) " gd=" (str gd) " g1=" (str g1)))))
+         (g1 (cgroup-mounts-cap-with m1s "/ns/ci/job" nil t1 0))
+         ;; Production hybrid resolver (cgroup-cpu-cap-with): v2=4, v1=2 -> 2; v2=2, v1=4 -> 2;
+         ;; v2=unlimited, v1=3 -> 3; v2=3, v1=unlimited -> 3.
+         (hyb-cg "0::/ci/job\n4:cpu,cpuacct:/ns/ci/job\n")
+         (base-hyb (put (put (map) "/proc/self/cgroup" hyb-cg) "/proc/self/mountinfo" mi))
+         (hyb-v1-tight (put (put (put base-hyb "/sys/fs/cgroup/cpu.max" "400000 100000\n")
+                                 "/sys/fs/cgroup/cpu,cpuacct/ci/job/cpu.cfs_quota_us" "200000\n")
+                            "/sys/fs/cgroup/cpu,cpuacct/ci/job/cpu.cfs_period_us" "100000\n"))
+         (hyb-v2-tight (put (put (put base-hyb "/sys/fs/cgroup/cpu.max" "200000 100000\n")
+                                 "/sys/fs/cgroup/cpu,cpuacct/ci/job/cpu.cfs_quota_us" "400000\n")
+                            "/sys/fs/cgroup/cpu,cpuacct/ci/job/cpu.cfs_period_us" "100000\n"))
+         (hyb-v1-only (put (put (put base-hyb "/sys/fs/cgroup/cpu.max" "max 100000\n")
+                                "/sys/fs/cgroup/cpu,cpuacct/ci/job/cpu.cfs_quota_us" "300000\n")
+                           "/sys/fs/cgroup/cpu,cpuacct/ci/job/cpu.cfs_period_us" "100000\n"))
+         (hyb-v2-only (put base-hyb "/sys/fs/cgroup/cpu.max" "300000 100000\n"))
+         (ghyb1 (cgroup-cpu-cap-with hyb-v1-tight))
+         (ghyb2 (cgroup-cpu-cap-with hyb-v2-tight))
+         (ghyb3 (cgroup-cpu-cap-with hyb-v1-only))
+         (ghyb4 (cgroup-cpu-cap-with hyb-v2-only))
+         ;; 61-bit fixnum wrap overflow (INT61_MAX+1, 2^61+1, INT64_MAX) must return 0 (unlimited), while INT61_MAX parses cleanly.
+         (maxok (parse-pos-loop "1152921504606846975" 0 19 0))
+         (maxovf (parse-pos-loop "1152921504606846976" 0 19 0))
+         (ovf1 (parse-cgroup-v2-cap "2305843009213693953 100000\n"))
+         (ovf2 (parse-cgroup-v2-cap "9223372036854775807 100000\n"))
+         (ovf3 (parse-cgroup-v1-cap "2305843009213693953\n" "100000\n"))
+         (tabc (parse-cgroup-v2-cap "200000\t100000\n"))
+         (zeroc (parse-cgroup-v2-cap "0 100000\n"))
+         (negc (parse-cgroup-v2-cap "-100000 100000\n"))
+         ;; Out-of-range octal escapes (\400, \777, \000) must stay literal without wrapping to NUL or high bytes.
+         (u400 (unescape-mountinfo-path "/mnt/\\400x"))
+         (u777 (unescape-mountinfo-path "/mnt/\\777"))
+         (u000 (unescape-mountinfo-path "/mnt/\\000")))
+    (assert-true (and (fx= g2 1) (fx= gd 1) (fx= g1 1)
+                      (fx= ghyb1 2) (fx= ghyb2 2) (fx= ghyb3 3) (fx= ghyb4 3)
+                      (fx= maxok 1152921504606846975) (fx= maxovf -1)
+                      (fx= ovf1 0) (fx= ovf2 0) (fx= ovf3 0)
+                      (fx= tabc 2) (fx= zeroc 0) (fx= negc 0)
+                      (equal u400 "/mnt/\\400x") (equal u777 "/mnt/\\777") (equal u000 "/mnt/\\000"))
+                 (cat "cgroup ancestor quota walk failed: g2=" (str g2) " gd=" (str gd) " g1=" (str g1)
+                      " ghyb=" (str ghyb1) "/" (str ghyb2) "/" (str ghyb3) "/" (str ghyb4)
+                      " ovf=" (str ovf1) "/" (str ovf2) "/" (str ovf3)
+                      " tab=" (str tabc)))))
 
-;; Return tightest cgroup CPU quota cap across all covering v2/v1 mounts in `/proc/self/mountinfo`, or 0 if unlimited.
+;; Return tightest cgroup CPU quota cap across all covering v2 and v1 mounts in `/proc/self/mountinfo`, or 0 if unlimited.
 (def- cgroup-cpu-cap () -> i64 (!fs-ro !try)
-  (let* ((cg (try-read-small "/proc/self/cgroup"))
-         (mi (try-read-small "/proc/self/mountinfo")))
-    (if (null mi)
-      0
-      (let* ((rel2 (if (null cg) nil (cgroup-rel-path cg t "" 0 (len cg))))
-             (c2 (if (null rel2) 0 (cgroup-mounts-cap-fs (cgroup-mounts-from-info mi t 0 (len mi) nil) rel2 t 0))))
-        (if (fx> c2 0)
-          c2
-          (let ((rel1 (if (null cg) nil (cgroup-rel-path cg nil "cpu" 0 (len cg)))))
-            (if (null rel1) 0 (cgroup-mounts-cap-fs (cgroup-mounts-from-info mi nil 0 (len mi) nil) rel1 nil 0))))))))
+  (cgroup-cpu-cap-with nil))
 
 ;; Count distinct physical cores backing allowed logical CPUs via `/sys/.../topology/thread_siblings_list` so
 ;; SMT hyperthreads sharing one ALU core are not over-counted as independent integer-burn cores.
