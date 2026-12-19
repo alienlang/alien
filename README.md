@@ -39,7 +39,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#2-machine-learning-alien-ml"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-ml-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-ml-icon.svg"><img src="docs/assets/alien-ml-icon.svg" alt="2. Machine Learning (Alien-ML)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#2-machine-learning-alien-ml">2. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="docs/ALIEN-SERVE.md">AlienServe</a> · <a href="docs/ALIEN-EMBED.md">AlienEmbed</a> · <a href="docs/ALIEN-FSM.md">AlienFSM</a> · <a href="docs/RECSYS.md">RecSys</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
+      <strong><a href="#2-machine-learning-alien-ml">2. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="docs/ALIEN-SERVE.md">AlienServe</a> · <a href="docs/ALIEN-EMBED.md">AlienEmbed</a> · <a href="docs/ALIEN-FSM.md">AlienFSM</a> · <a href="docs/ALIEN-VLM.md">AlienVLM</a> · <a href="docs/RECSYS.md">RecSys</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A unified ML stack with pure autodiff, direct PTX GPU kernels, and LLM serving.<br>
       • Up to <strong>4.32x</strong> PyTorch on A100 Llama-3 (60 wins, 0 ties, 0 losses), <strong>1.54x</strong> 8xA100 70B TP8, <strong>4.52x-6.03x</strong> faster live 70B cold start vs vLLM/SGLang, <strong>600</strong> Lean proofs.
     </td>
@@ -343,6 +343,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - **[`AlienFSM`](docs/ALIEN-FSM.md) ([`ext/ml/fsm/`](ext/ml/fsm/), [`results.json`](bench/ml/fsm/results.json), pure-`.aln` DPDA + thin CUDA logit-mask kernel, `35` public Lean 4 proofs with `0 sorry`):**
     - **`0.221-0.521 us`** native mask fill (`V = 151,936`), beating `xgrammar 0.2.9` (**3.5x-9.4x**), `llguidance 1.11.0` (**4.3x-187x**), and `outlines-core` (trails hand-tuned C++20 `0.160-0.211 us`, `Active WIP (optimization in progress)`)
     - **`1.74-1.80 us`** A100 CUDA Graph (`0` measurable decode overhead in 8B fp16)
+  - **[`AlienVLM`](docs/ALIEN-VLM.md) ([`ext/ml/vlm/`](ext/ml/vlm/), [`results.json`](bench/ml/vlm/results.json), `sm_80` + Hopper `sm_90a` zero-spill, `54` Lean 4 proofs):** Zero-Python `Qwen2.5-VL-7B` & `SigLIP2` multimodal engine achieving **42.75 ms** W1 TTFT (**2.20x** faster than vLLM / **4.55x** PyTorch SDPA) and **168.0 TFLOPS** Hopper FA3
   - **On-Device Mobile ML (`ml_mobile` AMPK, [`real_model_m4pro_vm_measurements.json`](bench/ml_mobile/real_model_m4pro_vm_measurements.json), non-headline diagnostic on virtualized Apple M4 Pro `VirtualMac2,1`, `device.physical=false`; `models.json` remains `status=proposed` pending bare-metal physical Apple Silicon qualification):** **< 200 KB** stripped full runtime (**196.9 KB** macOS / **197.9 KB** iOS / **194.4 KB** Linux AArch64 / **149.4 KB** Wasm32 SIMD128; **55.98 KB** stripped `w7_lib.wasm`), sweeping `llama.cpp` across all Qwen2.5-0.5B Q8_0 decode threads (`+2.4%` to `+30.7%`), all Llama-3.2-1B Q4_K_M prefill threads + `t=4/8` decode, and Metal across all models, plus portable NEON `whisper.cpp` (`-16.3%` to `-37.0%`) and Apple AMX at `t=8` (`-30.0%`), with live `-ffp-contract=off` vs `fast` ceiling proofs and `62` pinned Lean 4 proofs.
 - **Single- & Multi-GPU Training & RL (vs PyTorch `torch.compile` + NCCL):**
   - **`AlienTrain-GPU` Dual-Arch + Hopper FP8 ([Design](docs/ALIEN-TRAIN-GPU-DESIGN.md), `114/114` zero-spill kernels, `77/77` Lean 4 proofs via `make verify-train`):**
@@ -372,7 +373,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - Pure `nn`, higher-order `autograd`, `.safetensors`, LoRA/QLoRA, DDP/FSDP/TP, Metal/Vulkan compute, and **1,380** built-in plus **31** pure-Alien Conv/SDPA/RoPE/Pad zero-spill direct PTX kernels with zero `torch.compile` warmup overhead
   - **Pure-Alien A100 Conv / SDPA / RoPE / Pad & `LT_GEMM_ACC` ([24-cell results](bench/ml/results_a100_pr1_ops.json), vs PyTorch `2.8` `torch.compile max-autotune`):** **1.252x** geomean faster (**1.694x** vs eager, up to **5.043x** on `conv2d_patch_bf16`, `24/24` win-or-tie under 3% threshold, `24/24` float64 parity)
     - Verified across `155/155` 5-arch `ptxas -v` builds (`0` register spills, `0` stack bytes, `0` warnings), `3/3` `compute-sanitizer` (`0/0/0`), `0` leaked handles, and `29/29` GPU edge repros
-  - **737** public Lean 4 GPU/ML/FSM/Train proofs (`0 sorry`, zero skipped proof steps inside Lean: **209** compiler-extracted from `.aln` + **416** ML models under [`bench/verify/ml/`](bench/verify/ml/) + **77** `AlienTrain-GPU` proofs under [`bench/verify/train/`](bench/verify/train/) + **35** `AlienFSM` proofs under [`bench/verify/fsm/`](bench/verify/fsm/); [Verification](docs/ML-INTERNALS.md#full-stack-verifiability-and-turnkey-proof-certificates))
+  - **791** public Lean 4 GPU/ML/FSM/Train/VLM proofs (`0 sorry`, zero skipped proof steps inside Lean: **209** compiler-extracted from `.aln` + **416** ML models under [`bench/verify/ml/`](bench/verify/ml/) + **77** `AlienTrain-GPU` proofs under [`bench/verify/train/`](bench/verify/train/) + **54** `AlienVLM` proofs under [`bench/verify/vlm/`](bench/verify/vlm/) + **35** `AlienFSM` proofs under [`bench/verify/fsm/`](bench/verify/fsm/); [Verification](docs/ML-INTERNALS.md#full-stack-verifiability-and-turnkey-proof-certificates))
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-a100-1-light.svg"><img src="docs/assets/bench/ml-a100-1-light.svg" alt="Alien-ML A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
@@ -384,7 +385,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-train-a100-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-train-a100-light.svg"><img src="docs/assets/bench/ml-train-a100-light.svg" alt="AlienTrain-GPU A100 (sm_80): Training and RL vs PyTorch" width="390"></picture>
 </p>
 
-**Start here:** **[Alien-ML User Guide](docs/ML-GUIDE.md)** · **[AlienServe](docs/ALIEN-SERVE.md)** · **[AlienEmbed](docs/ALIEN-EMBED.md)** · **[AlienFSM](docs/ALIEN-FSM.md)** · **[Alien-ML RecSys Guide](docs/RECSYS.md)**
+**Start here:** **[Alien-ML User Guide](docs/ML-GUIDE.md)** · **[AlienServe](docs/ALIEN-SERVE.md)** · **[AlienEmbed](docs/ALIEN-EMBED.md)** · **[AlienFSM](docs/ALIEN-FSM.md)** · **[AlienVLM](docs/ALIEN-VLM.md)** · **[Alien-ML RecSys Guide](docs/RECSYS.md)**
 
 **Alien** (pure `--caps none` model block & reverse-mode AD from [`examples/ml/guide/guide_02_autograd.aln`](examples/ml/guide/guide_02_autograd.aln)):
 
