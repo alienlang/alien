@@ -2,12 +2,17 @@
 ;;; positive + adversarial negative counterexample coverage. Pure (--caps none --strict-types).
 (import result :as res)
 (import audio_rt.ir :as ir)
+(import audio_rt.eval :as ev)
 (import audio_rt.f32_exact :as fe)
 (import audio_rt.sched :as sc)
 (import audio_rt.opt_licm :as opt)
 (import audio_rt.regalloc_common :as rc)
 (import audio_rt.a64_regalloc :as ra)
 (import audio_rt.x64_regalloc :as xra)
+(import audio_rt.x64_enc :as xenc)
+(import audio_rt.x64_dec :as xdec)
+(import audio_rt.x64_obj_dec :as xod)
+(import audio_rt.x64_audit :as xau)
 (import audio_rt.emit_common :as ecom)
 (import audio_rt.emit_x64_ops :as xops)
 (import audio_rt.emit_x64_fold :as xfold)
@@ -977,6 +982,412 @@
                    "crossfade target xf_state must be excluded from prog-finite-regions")))
     0))
 
+;; Build depth-`d` shared `denan(prev, 0.0f)` DAG of type `ty` (`TF32` or `TF32x4`; 3^d paths if bit-eq is unbounded).
+(def- mk-shared-denan-dag ((d i64) (ty ir/Ty) (base ir/Expr)) -> ir/Expr
+  (if (fx<= d 0) base
+    (let ((p (mk-shared-denan-dag (fx- d 1) ty base))
+          (z (if (equal ty (ir/TF32)) (ir/XF32 0) (ir/XSplat ty (ir/XF32 0)))))
+      (ir/XSelect ty (ir/XFCmp (ir/FEq) ty p p) p z))))
+
+;; Build depth-`d` shared `i32` clamp DAG `min(max(prev, 0), 10)` (4^d paths if bit-eq is unbounded).
+(def- mk-shared-i32-clamp-dag ((d i64) (base ir/Expr)) -> ir/Expr
+  (if (fx<= d 0) base
+    (let* ((i32 (ir/TI32))
+           (p (mk-shared-i32-clamp-dag (fx- d 1) base))
+           (lo (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 p (ir/XInt i32 0)) (ir/XInt i32 0) p)))
+      (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XInt i32 10) lo) (ir/XInt i32 10) lo))))
+
+;; Build depth-`d` shared `IAdd(prev, prev)` `IExpr` DAG (2^d paths if `iexpr-bit-eq-p` lacked `eq` fast-path).
+(def- mk-shared-iexpr-dag ((d i64) (base ir/IExpr)) -> ir/IExpr
+  (if (fx<= d 0) base (let ((p (mk-shared-iexpr-dag (fx- d 1) base))) (ir/IAdd p p))))
+
+;; Build linear `n`-step `FAdd` chain (`> 64` AST nodes for `n = 35`) to test >64-node uncapped `expr-bit-eq-p` fusion.
+(def- mk-fadd-chain ((n i64) (acc ir/Expr)) -> ir/Expr
+  (if (fx<= n 0) acc (mk-fadd-chain (fx- n 1) (ir/XFBin (ir/FAdd) (ir/TF32) acc (ir/XF32 1065353216)))))
+
+;; Count `vaddss` (`OP-VFP`, `subop = 88`, `width = 4`) instructions in `[off, lim)` of `.text`.
+(def- count-vaddss-span ((text str) (off i64) (lim i64) (acc i64)) -> i64
+  (if (fx>= off lim) acc
+    (match (xdec/decode-one text off lim (xdec/MODE-DIRECT))
+      ((res/Err _) -1)
+      ((res/Ok ins)
+       (let ((hit (and (fx= (xdec/decinsn-op ins) (xdec/OP-VFP))
+                       (fx= (xdec/decinsn-subop ins) 88)
+                       (fx= (xdec/decinsn-width ins) 4))))
+         (count-vaddss-span text (fx+ off (xdec/decinsn-len ins)) lim (if hit (fx+ acc 1) acc)))))))
+
+;; Sum `vaddss` counts across all `.text` function symbols in `syms` (returns `-1` on decode error).
+(def- count-vaddss-syms ((text str) (tidx i64) (syms (list xod/DecSym)) (acc i64)) -> i64
+  (if (null syms) acc
+    (let* ((sy (car syms))
+           (in-t (and (fx= (xod/decsym-shndx sy) tidx) (fx= (xod/decsym-stype sy) 2) (fx> (xod/decsym-size sy) 0)))
+           (n (if in-t (count-vaddss-span text (xod/decsym-val sy) (fx+ (xod/decsym-val sy) (xod/decsym-size sy)) 0) 0)))
+      (if (fx< n 0) -1 (count-vaddss-syms text tidx (cdr syms) (fx+ acc n))))))
+
+;; Decode ELF64 `bs` and count `vaddss` instructions across all `.text` functions (`-1` on error).
+(def- count-vaddss-elf ((bs str)) -> i64
+  (match (xod/decode-x64-elf64 bs)
+    ((res/Err _) -1)
+    ((res/Ok obj) (count-vaddss-syms (xod/decobj-text obj) (xod/decobj-text-idx obj) (xod/decobj-syms obj) 0))))
+
+;; Walk decoded x86-64 instructions returning `(last-store-width . last-store-disp)`.
+(def- last-store-info ((bs str) (off i64) (n i64) (lw i64) (ld i64)) -> (pair i64 i64)
+  (if (fx>= off n) (cons lw ld)
+    (match (xdec/decode-one bs off n (xdec/MODE-DIRECT))
+      ((res/Err _) (cons -1 -1))
+      ((res/Ok ins)
+       (let ((nx (fx+ off (xdec/decinsn-len ins))))
+         (if (xdec/decinsn-mem-write ins)
+           (last-store-info bs nx n (xdec/decinsn-width ins) (xdec/decinsn-mem-disp ins))
+           (last-store-info bs nx n lw ld)))))))
+
+;; Build `n` constant `ev/Val` f32 items for minimal `ConstInit`.
+(def- mk-f32-vals ((n i64) (acc (list ev/Val))) -> (list ev/Val)
+  (if (fx<= n 0) acc (mk-f32-vals (fx- n 1) (cons (ev/VF 1.0) acc))))
+
+;; Build one scalar LUT lane for `try-emit-lut8` remat regression test.
+(def- mk-lut8-lane ((ln i64)) -> (list ir/Stmt)
+  (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
+        (s (cat "s" (str ln))) (ik (cat "i" (str ln))) (fk (cat "f" (str ln))) (v (cat "v" (str ln))))
+    (list
+      (ir/SLet s f32 (ir/XExtract v4 ln (ir/XVar "vs")))
+      (ir/SLet ik i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar s)))
+      (ir/SLet fk f32 (ir/XFBin (ir/FSub) f32 (ir/XVar s) (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar ik))))
+      (ir/SLet v f32 (ir/XLoad f32 "tbl" (ir/IMask 4 (ir/IVar ik)))))))
+
+;; Pack 4 `XVar` names into `TF32x4`.
+(def- mk-pack4-vars ((a str) (b str) (c str) (d str)) -> ir/Expr
+  (let ((v4 (ir/TF32x4)))
+    (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (ir/XSplat v4 (ir/XF32 0))
+      (ir/XVar a)) (ir/XVar b)) (ir/XVar c)) (ir/XVar d))))
+
+;; Build a 4-statement `try-emit-floor4` sequence naming its final fraction variable `rf-nm`.
+(def- mk-floor4-stmts ((rf-nm str)) -> (list ir/Stmt)
+  (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
+    (list
+      (ir/SLet "kt" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "x")))
+      (ir/SLet "ktf" f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "kt")))
+      (ir/SLet "kf" i32 (ir/XSelect i32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "x") (ir/XVar "ktf"))
+                          (ir/XIBin (ir/ISubW) i32 (ir/XVar "kt") (ir/XInt i32 1))
+                          (ir/XVar "kt")))
+      (ir/SLet rf-nm f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "x")
+                           (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "kf")))))))
+
+;; Build a single-output frame program with `tbl` KConst region and output expression `out-e`.
+(def- mk-tbl-out-prog ((nm str) (fused bool) (ss (list ir/Stmt))) -> sc/Program
+  (let* ((r-tbl (ir/make-region "tbl" (ir/EF32) 16 16 (ir/KConst) ""))
+         (st (ir/make-step "n" (ir/SKFrame) 1 1 ss))
+         (k (ir/make-kernel nm 16 1 1 (list 48000) 4 4 4 fused 500000 (list r-tbl) (list st))))
+    (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil
+                      (list (sc/make-constinit "tbl" (mk-f32-vals 16 nil))) nil)))
+
+;; Regression test: `try-emit-lut8` remat slab slot, `try-emit-floor4` 4B scalar spill width (stride 16 & prod stride 32),
+;; depth-24 shared DAG precision & O(1) `eq` fast-path, and 74-node `denan` fusion (72 `vaddss`, not 216).
+(def- test-x64-soc-peephole-and-o1-eq () -> i64
+  (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
+         ;; 1. `try-emit-lut8` with remat slab `LocSlot(nil, -65, TF32x4)` MUST load `[RBX+64]` into `ymm0` (base=3, disp=64, width=32, dst=0).
+         (r-tbl (ir/make-region "tbl" (ir/EF32) 16 16 (ir/KConst) ""))
+         (st-l (ir/make-step "n" (ir/SKFrame) 0 1 (list (ir/SOut 0 (ir/XF32 0)))))
+         (k-l (ir/make-kernel "rt_lut8_rm" 16 0 1 (list 48000) 4 4 4 t 100000 (list r-tbl) (list st-l)))
+         (p-l (sc/program-build k-l 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil
+                                (list (sc/make-constinit "tbl" (mk-f32-vals 16 nil))) nil))
+         (ss-l (append (mk-lut8-lane 0) (append (mk-lut8-lane 1) (append (mk-lut8-lane 2) (append (mk-lut8-lane 3)
+                 (append (list (ir/SLet "vflo" v4 (mk-pack4-vars "f0" "f1" "f2" "f3"))
+                               (ir/SLet "vlo" v4 (mk-pack4-vars "v0" "v1" "v2" "v3")))
+                   (append (mk-lut8-lane 4) (append (mk-lut8-lane 5) (append (mk-lut8-lane 6) (append (mk-lut8-lane 7)
+                     (list (ir/SLet "vfhi" v4 (mk-pack4-vars "f4" "f5" "f6" "f7"))
+                           (ir/SLet "vf" v4 (ir/XInsert v4 4 (ir/XVar "vflo") (ir/XVar "vfhi")))
+                           (ir/SLet "vhi" v4 (mk-pack4-vars "v4" "v5" "v6" "v7"))
+                           (ir/SLet "vo" v4 (ir/XInsert v4 4 (ir/XVar "vlo") (ir/XVar "vhi"))))))))))))))
+         (ph-l (xfold/try-emit-peephole (xenc/buf-new) p-l (map) 256 32 t nil (map) (map) (xra/lp-new)
+                                        (map-put (map) "vs" (xra/make-locslot nil -65 v4)) (map)
+                                        (map-put (map-put (map) "vs" t) "__i32_vs" t) ss-l 0 t 10 4 (xra/compute-last-use ss-l) (map)))
+         (remat-ok (if (null ph-l) nil
+                     (let ((bs (car (xenc/buf-finish (car ph-l) 0))))
+                       (match (xdec/decode-one bs 0 (len bs) (xdec/MODE-DIRECT))
+                         ((res/Err _) nil)
+                         ((res/Ok ins)
+                          (and (fx= (xdec/decinsn-mem-base ins) 3) (fx= (xdec/decinsn-mem-disp ins) 64)
+                               (fx= (xdec/decinsn-width ins) 32) (fx= (xdec/decinsn-dst ins) 0)))))))
+         (_1 (need remat-ok "try-emit-lut8 with remat slab LocSlot must load [RBX+64] into ymm0"))
+         ;; 2. `try-emit-floor4` spilled scalar `sl-rf` MUST emit 4B `vmovss` for both stride-16 (reserved name) & prod stride-32 (normal name).
+         (ss-f1 (mk-floor4-stmts "__fin_z"))
+         (fl-r1 (xfold/try-emit-floor4 (xenc/buf-new) 160 16 t (xra/lp-new)
+                                       (map-put (map) "x" (xra/make-locslot t 4 f32)) (map)
+                                       (map-put (map-put (map) "x" t) "__s14_x" t) ss-f1 0 t 0 0 (xra/compute-last-use ss-f1) (map)))
+         (fl-ok1 (if (null fl-r1) nil
+                   (let* ((bs (car (xenc/buf-finish (car fl-r1) 0)))
+                          (si (last-store-info bs 0 (len bs) 0 0))
+                          (nn-out (car (cdr (cdr (cdr (cdr fl-r1)))))))
+                     (and (fx= (car si) 4) (fx= (cdr si) 176)
+                          (not (or (map-get nn-out "__unit___fin_z") nil))))))
+         (ss-f2 (mk-floor4-stmts "rf"))
+         (fl-r2 (xfold/try-emit-floor4 (xenc/buf-new) 160 32 t (xra/lp-new)
+                                       (map-put (map) "x" (xra/make-locslot t 4 f32)) (map)
+                                       (map-put (map-put (map) "x" t) "__s14_x" t) ss-f2 0 t 0 0 (xra/compute-last-use ss-f2) (map)))
+         (fl-ok2 (if (null fl-r2) nil
+                   (let* ((bs (car (xenc/buf-finish (car fl-r2) 0)))
+                          (si (last-store-info bs 0 (len bs) 0 0))
+                          (nn-out (car (cdr (cdr (cdr (cdr fl-r2)))))))
+                     (and (fx= (car si) 4) (fx= (cdr si) 192)
+                          (or (map-get nn-out "__unit_rf") nil)))))
+         (_2 (need (and fl-ok1 fl-ok2) "try-emit-floor4 must emit 4B vmovss (stride 16 & prod stride 32) and guard __unit_ fact"))
+         ;; 3. Depth-24 shared DAGs MUST finish in O(1) via `eq` fast-path AND return exact precise answers!
+         (dag24 (mk-shared-denan-dag 24 f32 (ir/XIn 0)))
+         (ld-i (ir/XLoad v4 "st" (ir/IMask 2 (ir/IVar "i"))))
+         (dag24-v4 (mk-shared-denan-dag 24 v4 ld-i))
+         (idag24-ix (mk-shared-iexpr-dag 34 (ir/IVar "i")))
+         (cl24 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 dag24 (ir/XF32 0)) (ir/XF32 1065353216)))
+         (r-st (ir/make-region "st" (ir/EF32) 8 16 (ir/KState) "n"))
+         (st-d (ir/make-step "n" (ir/SKFrame) 1 1 (list (ir/SStore f32 "st" (ir/IConst 0) cl24) (ir/SOut 0 (ir/XLoad f32 "st" (ir/IConst 0))))))
+         (k-d (ir/make-kernel "rt_dag24" 16 1 1 (list 48000) 4 4 4 t 500000 (list r-st) (list st-d)))
+         (p-d (sc/program-build k-d 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         (dn-bad (ir/XFBin (ir/FAdd) f32 dag24 (ir/XIn 0)))
+         (dn-wrap (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 dn-bad dn-bad) dn-bad (ir/XF32 0)))
+         (idag20 (mk-shared-i32-clamp-dag 20 (ir/XVar "x")))
+         (ixc-dag (xfold/update-rdi-ixc p-d (map) (map) (map) (map) (map) nil (ir/SLet "dv" v4 dag24-v4)))
+         (_3 (need (and (or (map-get (ecom/prog-finite-regions p-d) "st") nil)
+                        (not (null (ecom/denan-match-bound f32 dag24 (ir/XF32 0))))
+                        (opt/expr-nonnan-f32-p (map) dn-wrap)
+                        (xops/expr-non-nan-p (map) dag24)
+                        (xops/expr-non-nan-p (map) dn-wrap)
+                        (equal (xops/expr-i32-bounds (map) idag20) (cons 0 10))
+                        (opt/expr-bit-eq-p (ir/XIdx idag24-ix) (ir/XIdx idag24-ix))
+                        (fx= (len ixc-dag) 1))
+                   "eq fast-path bit-eq must prevent DAG blowup while returning exact precise answers"))
+         ;; 4. 74-node linear `denan` with distinct rebuilt operand copies MUST stay fused (72 `vaddss`, not 216!) across x86-64, x64_audit, and Wasm32!
+         (big-e1 (mk-fadd-chain 35 (ir/XFBin (ir/FAdd) f32 (ir/XIn 0) (ir/XLoad f32 "tbl" (ir/IConst 0)))))
+         (big-e2 (mk-fadd-chain 35 (ir/XFBin (ir/FAdd) f32 (ir/XIn 0) (ir/XLoad f32 "tbl" (ir/IConst 0)))))
+         (big-e3 (mk-fadd-chain 35 (ir/XFBin (ir/FAdd) f32 (ir/XIn 0) (ir/XLoad f32 "tbl" (ir/IConst 0)))))
+         (big-ed (mk-fadd-chain 35 (ir/XFBin (ir/FAdd) f32 (ir/XIn 0) (ir/XLoad f32 "tbl" (ir/IConst 1)))))
+         (big-dn (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 big-e1 big-e2) big-e3 (ir/XF32 0)))
+         (p-bf (mk-tbl-out-prog "rt_bigdn_f" t (list (ir/SOut 0 big-dn))))
+         (p-bs (mk-tbl-out-prog "rt_bigdn_s" nil (list (ir/SOut 0 big-dn))))
+         (st-sm (list (ir/SLet "be" f32 big-e1)
+                      (ir/SOut 0 (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 (ir/XVar "be") (ir/XVar "be")) (ir/XVar "be") (ir/XF32 0)))))
+         (p-smf (mk-tbl-out-prog "rt_bigdn_f" t st-sm))
+         (p-sms (mk-tbl-out-prog "rt_bigdn_s" nil st-sm))
+         (x64-bs (match (ex/emit-x64-elf p-bf) ((res/Ok bs) bs) ((res/Err _) "")))
+         (x64-sm (match (ex/emit-x64-elf p-smf) ((res/Ok bs) bs) ((res/Err _) "")))
+         (wasm-bs (match (ew/emit-wasm p-bs nil) ((res/Ok bs) bs) ((res/Err _) "")))
+         (wasm-sm (match (ew/emit-wasm p-sms nil) ((res/Ok bs) bs) ((res/Err _) "")))
+         (_4 (need (and (ecom/expr-o1-bit-eq-p big-e1 big-e2)
+                        (not (ecom/expr-o1-bit-eq-p big-e1 big-ed))
+                        (fx> (len x64-bs) 0) (null (xau/audit-x64-elf p-bf x64-bs))
+                        (fx= (count-vaddss-elf x64-bs) 72)
+                        (fx= (count-vaddss-elf x64-sm) 72)
+                        (fx<= (len x64-bs) (fx+ (len x64-sm) 128))
+                        (fx> (len wasm-bs) 0)
+                        (fx<= (len wasm-bs) (fx+ (len wasm-sm) 64)))
+                   "74-node denan must fuse to exact 72 vaddss on x86-64 and compact fused Wasm32")))
+    0))
+
+;; Helper: assert distinct-allocation `a == b` and `a != c` through both `expr-bit-eq-p` and `expr-o1-bit-eq-p`.
+(def- eq-pin-ok ((a ir/Expr) (b ir/Expr) (c ir/Expr)) -> bool
+  (and (opt/expr-bit-eq-p a b) (ecom/expr-o1-bit-eq-p a b)
+       (not (opt/expr-bit-eq-p a c)) (not (ecom/expr-o1-bit-eq-p a c))))
+
+;; Comprehensive field-level pins across all 6 `IExpr` and all 23 `Expr` constructors (distinct allocations).
+(def- test-bit-eq-full-field-pins () -> i64
+  (let* ((f32 (ir/TF32)) (f64 (ir/TF64)) (i32 (ir/TI32)) (i64t (ir/TI64)) (v4 (ir/TF32x4)) (vi4 (ir/TI32x4))
+         (x1 (ir/XVar "x")) (x2 (ir/XVar "x")) (y1 (ir/XVar "y")) (y2 (ir/XVar "y"))
+         (z1 (ir/XVar "z")) (z2 (ir/XVar "z")) (m1 (ir/XVar "m")) (m2 (ir/XVar "m"))
+         (ok-ix (and
+                  (eq-pin-ok (ir/XIdx (ir/IConst 3)) (ir/XIdx (ir/IConst 3)) (ir/XIdx (ir/IConst 4)))
+                  (eq-pin-ok (ir/XIdx (ir/IVar "i")) (ir/XIdx (ir/IVar "i")) (ir/XIdx (ir/IVar "j")))
+                  (eq-pin-ok (ir/XIdx (ir/IAdd (ir/IVar "i") (ir/IConst 1)))
+                             (ir/XIdx (ir/IAdd (ir/IVar "i") (ir/IConst 1)))
+                             (ir/XIdx (ir/IAdd (ir/IVar "j") (ir/IConst 1))))
+                  (not (opt/expr-bit-eq-p (ir/XIdx (ir/IAdd (ir/IVar "i") (ir/IConst 1)))
+                                          (ir/XIdx (ir/IAdd (ir/IVar "i") (ir/IConst 2)))))
+                  (eq-pin-ok (ir/XIdx (ir/IMulc 2 (ir/IVar "i"))) (ir/XIdx (ir/IMulc 2 (ir/IVar "i")))
+                             (ir/XIdx (ir/IMulc 3 (ir/IVar "i"))))
+                  (not (opt/expr-bit-eq-p (ir/XIdx (ir/IMulc 2 (ir/IVar "i"))) (ir/XIdx (ir/IMulc 2 (ir/IVar "j")))))
+                  (eq-pin-ok (ir/XIdx (ir/IMask 4 (ir/IVar "i"))) (ir/XIdx (ir/IMask 4 (ir/IVar "i")))
+                             (ir/XIdx (ir/IMask 5 (ir/IVar "i"))))
+                  (not (opt/expr-bit-eq-p (ir/XIdx (ir/IMask 4 (ir/IVar "i"))) (ir/XIdx (ir/IMask 4 (ir/IVar "j")))))
+                  (eq-pin-ok (ir/XIdx (ir/IClamp 0 8 (ir/IVar "i"))) (ir/XIdx (ir/IClamp 0 8 (ir/IVar "i")))
+                             (ir/XIdx (ir/IClamp 1 8 (ir/IVar "i"))))
+                  (not (opt/expr-bit-eq-p (ir/XIdx (ir/IClamp 0 8 (ir/IVar "i"))) (ir/XIdx (ir/IClamp 0 9 (ir/IVar "i")))))
+                  (not (opt/expr-bit-eq-p (ir/XIdx (ir/IClamp 0 8 (ir/IVar "i"))) (ir/XIdx (ir/IClamp 0 8 (ir/IVar "j")))))
+                  (not (opt/expr-bit-eq-p (ir/XIdx (ir/IConst 1)) (ir/XIdx (ir/IVar "i"))))))
+         (ok-leaf (and
+                    (eq-pin-ok (ir/XF32 1065353216) (ir/XF32 1065353216) (ir/XF32 0))
+                    (not (opt/expr-bit-eq-p (ir/XF32 0) (ir/XF32 2147483648)))
+                    (opt/expr-bit-eq-p (ir/XF32 1065353216) (ir/XF32 (fx+ 1065353216 4294967296)))
+                    (eq-pin-ok (ir/XF64 0.0) (ir/XF64 0.0) (ir/XF64 -0.0))
+                    (not (opt/expr-bit-eq-p (ir/XF64 1.0) (ir/XF64 2.0)))
+                    (eq-pin-ok (ir/XInt i32 7) (ir/XInt i32 7) (ir/XInt i64t 7))
+                    (not (opt/expr-bit-eq-p (ir/XInt i32 7) (ir/XInt i32 8)))
+                    (opt/expr-bit-eq-p (ir/XInt i64t 100000000000000000000) (ir/XInt i64t 100000000000000000000))
+                    (not (opt/expr-bit-eq-p (ir/XInt i64t 100000000000000000000) (ir/XInt i64t 100000000000000000001)))
+                    (eq-pin-ok (ir/XVar "a") (ir/XVar "a") (ir/XVar "b"))
+                    (eq-pin-ok (ir/XIn 0) (ir/XIn 0) (ir/XIn 1))
+                    (eq-pin-ok (ir/XLoad f32 "r1" (ir/IConst 0)) (ir/XLoad f32 "r1" (ir/IConst 0)) (ir/XLoad f32 "r2" (ir/IConst 0)))
+                    (not (opt/expr-bit-eq-p (ir/XLoad f32 "r1" (ir/IConst 0)) (ir/XLoad f64 "r1" (ir/IConst 0))))
+                    (not (opt/expr-bit-eq-p (ir/XLoad f32 "r1" (ir/IConst 0)) (ir/XLoad f32 "r1" (ir/IConst 1))))
+                    (eq-pin-ok (ir/XDelayRead "d0" x1) (ir/XDelayRead "d0" x2) (ir/XDelayRead "d1" x1))
+                    (not (opt/expr-bit-eq-p (ir/XDelayRead "d0" x1) (ir/XDelayRead "d0" y1)))
+                    (eq-pin-ok (ir/XBlockIn 0 (ir/IConst 1)) (ir/XBlockIn 0 (ir/IConst 1)) (ir/XBlockIn 1 (ir/IConst 1)))
+                    (not (opt/expr-bit-eq-p (ir/XBlockIn 0 (ir/IConst 1)) (ir/XBlockIn 0 (ir/IConst 2))))
+                    (not (opt/expr-bit-eq-p (ir/XVar "a") (ir/XIn 0)))))
+         (ok-ops (and
+                   (eq-pin-ok (ir/XFBin (ir/FAdd) f32 x1 y1) (ir/XFBin (ir/FAdd) f32 x2 y2) (ir/XFBin (ir/FSub) f32 x1 y1))
+                   (not (opt/expr-bit-eq-p (ir/XFBin (ir/FAdd) f32 x1 y1) (ir/XFBin (ir/FAdd) f64 x1 y1)))
+                   (not (opt/expr-bit-eq-p (ir/XFBin (ir/FAdd) f32 x1 y1) (ir/XFBin (ir/FAdd) f32 z1 y1)))
+                   (not (opt/expr-bit-eq-p (ir/XFBin (ir/FAdd) f32 x1 y1) (ir/XFBin (ir/FAdd) f32 x1 z1)))
+                   (eq-pin-ok (ir/XFUn (ir/FNeg) f32 x1) (ir/XFUn (ir/FNeg) f32 x2) (ir/XFUn (ir/FAbs) f32 x1))
+                   (not (opt/expr-bit-eq-p (ir/XFUn (ir/FNeg) f32 x1) (ir/XFUn (ir/FNeg) f64 x1)))
+                   (not (opt/expr-bit-eq-p (ir/XFUn (ir/FNeg) f32 x1) (ir/XFUn (ir/FNeg) f32 y1)))
+                   (eq-pin-ok (ir/XFma f32 x1 y1 z1) (ir/XFma f32 x2 y2 z2) (ir/XFma f64 x1 y1 z1))
+                   (not (opt/expr-bit-eq-p (ir/XFma f32 x1 y1 z1) (ir/XFma f32 m1 y1 z1)))
+                   (not (opt/expr-bit-eq-p (ir/XFma f32 x1 y1 z1) (ir/XFma f32 x1 m1 z1)))
+                   (not (opt/expr-bit-eq-p (ir/XFma f32 x1 y1 z1) (ir/XFma f32 x1 y1 m1)))
+                   (eq-pin-ok (ir/XFCmp (ir/FEq) f32 x1 y1) (ir/XFCmp (ir/FEq) f32 x2 y2) (ir/XFCmp (ir/FLt) f32 x1 y1))
+                   (not (opt/expr-bit-eq-p (ir/XFCmp (ir/FEq) f32 x1 y1) (ir/XFCmp (ir/FEq) f64 x1 y1)))
+                   (not (opt/expr-bit-eq-p (ir/XFCmp (ir/FEq) f32 x1 y1) (ir/XFCmp (ir/FEq) f32 z1 y1)))
+                   (not (opt/expr-bit-eq-p (ir/XFCmp (ir/FEq) f32 x1 y1) (ir/XFCmp (ir/FEq) f32 x1 z1)))
+                   (eq-pin-ok (ir/XIBin (ir/IAddW) i32 x1 y1) (ir/XIBin (ir/IAddW) i32 x2 y2) (ir/XIBin (ir/ISubW) i32 x1 y1))
+                   (not (opt/expr-bit-eq-p (ir/XIBin (ir/IAddW) i32 x1 y1) (ir/XIBin (ir/IAddW) i64t x1 y1)))
+                   (not (opt/expr-bit-eq-p (ir/XIBin (ir/IAddW) i32 x1 y1) (ir/XIBin (ir/IAddW) i32 z1 y1)))
+                   (not (opt/expr-bit-eq-p (ir/XIBin (ir/IAddW) i32 x1 y1) (ir/XIBin (ir/IAddW) i32 x1 z1)))
+                   (eq-pin-ok (ir/XIUn (ir/INot) i32 x1) (ir/XIUn (ir/INot) i32 x2) (ir/XIUn (ir/IClz) i32 x1))
+                   (not (opt/expr-bit-eq-p (ir/XIUn (ir/INot) i32 x1) (ir/XIUn (ir/INot) i64t x1)))
+                   (not (opt/expr-bit-eq-p (ir/XIUn (ir/INot) i32 x1) (ir/XIUn (ir/INot) i32 y1)))
+                   (eq-pin-ok (ir/XICmp (ir/ILtS) i32 x1 y1) (ir/XICmp (ir/ILtS) i32 x2 y2) (ir/XICmp (ir/ILeS) i32 x1 y1))
+                   (not (opt/expr-bit-eq-p (ir/XICmp (ir/ILtS) i32 x1 y1) (ir/XICmp (ir/ILtS) i64t x1 y1)))
+                   (not (opt/expr-bit-eq-p (ir/XICmp (ir/ILtS) i32 x1 y1) (ir/XICmp (ir/ILtS) i32 z1 y1)))
+                   (not (opt/expr-bit-eq-p (ir/XICmp (ir/ILtS) i32 x1 y1) (ir/XICmp (ir/ILtS) i32 x1 z1)))))
+         (ok-vec (and
+                   (eq-pin-ok (ir/XSelect f32 m1 x1 y1) (ir/XSelect f32 m2 x2 y2) (ir/XSelect f64 m1 x1 y1))
+                   (not (opt/expr-bit-eq-p (ir/XSelect f32 m1 x1 y1) (ir/XSelect f32 z1 x1 y1)))
+                   (not (opt/expr-bit-eq-p (ir/XSelect f32 m1 x1 y1) (ir/XSelect f32 m1 z1 y1)))
+                   (not (opt/expr-bit-eq-p (ir/XSelect f32 m1 x1 y1) (ir/XSelect f32 m1 x1 z1)))
+                   (eq-pin-ok (ir/XGuard f32 x1 y1) (ir/XGuard f32 x2 y2) (ir/XGuard f64 x1 y1))
+                   (not (opt/expr-bit-eq-p (ir/XGuard f32 x1 y1) (ir/XGuard f32 z1 y1)))
+                   (not (opt/expr-bit-eq-p (ir/XGuard f32 x1 y1) (ir/XGuard f32 x1 z1)))
+                   (eq-pin-ok (ir/XCvt (ir/CvtS) i32 f32 x1) (ir/XCvt (ir/CvtS) i32 f32 x2) (ir/XCvt (ir/CvtU) i32 f32 x1))
+                   (not (opt/expr-bit-eq-p (ir/XCvt (ir/CvtS) i32 f32 x1) (ir/XCvt (ir/CvtS) i64t f32 x1)))
+                   (not (opt/expr-bit-eq-p (ir/XCvt (ir/CvtS) i32 f32 x1) (ir/XCvt (ir/CvtS) i32 f64 x1)))
+                   (not (opt/expr-bit-eq-p (ir/XCvt (ir/CvtS) i32 f32 x1) (ir/XCvt (ir/CvtS) i32 f32 y1)))
+                   (eq-pin-ok (ir/XSplat v4 x1) (ir/XSplat v4 x2) (ir/XSplat vi4 x1))
+                   (not (opt/expr-bit-eq-p (ir/XSplat v4 x1) (ir/XSplat v4 y1)))
+                   (eq-pin-ok (ir/XExtract v4 1 x1) (ir/XExtract v4 1 x2) (ir/XExtract vi4 1 x1))
+                   (not (opt/expr-bit-eq-p (ir/XExtract v4 1 x1) (ir/XExtract v4 2 x1)))
+                   (not (opt/expr-bit-eq-p (ir/XExtract v4 1 x1) (ir/XExtract v4 1 y1)))
+                   (eq-pin-ok (ir/XInsert v4 1 x1 y1) (ir/XInsert v4 1 x2 y2) (ir/XInsert vi4 1 x1 y1))
+                   (not (opt/expr-bit-eq-p (ir/XInsert v4 1 x1 y1) (ir/XInsert v4 2 x1 y1)))
+                   (not (opt/expr-bit-eq-p (ir/XInsert v4 1 x1 y1) (ir/XInsert v4 1 z1 y1)))
+                   (not (opt/expr-bit-eq-p (ir/XInsert v4 1 x1 y1) (ir/XInsert v4 1 x1 z1)))
+                   (eq-pin-ok (ir/XHadd v4 x1) (ir/XHadd v4 x2) (ir/XHadd vi4 x1))
+                   (not (opt/expr-bit-eq-p (ir/XHadd v4 x1) (ir/XHadd v4 y1)))))
+         (_1 (need (and ok-ix ok-leaf ok-ops ok-vec) "expr-bit-eq-p / iexpr-bit-eq-p must discriminate every constructor and field")))
+    0))
+
+;; Build a 1-state-region finite-region probe program storing `v` into `st[0]`.
+(def- mk-fin-probe ((v ir/Expr)) -> sc/Program
+  (let* ((f32 (ir/TF32))
+         (r-st (ir/make-region "st" (ir/EF32) 8 16 (ir/KState) "n"))
+         (st (ir/make-step "n" (ir/SKFrame) 1 1 (list (ir/SStore f32 "st" (ir/IConst 0) v)
+                                                      (ir/SOut 0 (ir/XLoad f32 "st" (ir/IConst 0))))))
+         (k (ir/make-kernel "rt_finp" 16 1 1 (list 48000) 4 4 4 t 500000 (list r-st) (list st))))
+    (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
+
+;; Analysis + emitter near-miss pins covering every conjunct of `denan-match-bound`, `prog-finite-regions`,
+;; `expr-nonnan-f32-p`, `expr-i32-bounds`, `expr-single-fp-load`, `eval-select-to`, `emit_wasm_expr`, and `x64_audit`.
+(def- test-dag-pass-nearmiss-pins () -> i64
+  (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
+         (z0 (ir/XF32 0)) (zm0 (ir/XF32 2147483648)) (f1 (ir/XF32 1065353216)) (qnan (ir/XF32 2143289344))
+         (in0 (ir/XIn 0)) (vx (ir/XVar "x")) (vy (ir/XVar "y"))
+         (dn0 (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 in0 in0) in0 z0))
+         ;; 1. `denan-match-bound` positive + every conjunct near-miss (`ca!=cb`, `ca!=sa`, `fb!=bound`, `-0.0` vs `+0.0`, `sty`/`cty`).
+         (ok-dmb (and (not (null (ecom/denan-match-bound f32 dn0 (ir/XF32 0))))
+                      (null (ecom/denan-match-bound f32 (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 in0 f1) in0 z0) z0))
+                      (null (ecom/denan-match-bound f32 (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 in0 in0) f1 z0) z0))
+                      (null (ecom/denan-match-bound f32 (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 in0 in0) in0 f1) z0))
+                      (null (ecom/denan-match-bound f32 (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 in0 in0) in0 zm0) z0))
+                      (null (ecom/denan-match-bound v4 dn0 z0))
+                      (null (ecom/denan-match-bound f32 (ir/XSelect f32 (ir/XFCmp (ir/FEq) v4 in0 in0) in0 z0) z0))))
+         ;; 2. `prog-finite-regions` (`denan-finite-fb-p`) & `expr-nonnan-f32-p` positive + `a != s` & NaN-fb near-misses.
+         (cl-ok (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 dn0 z0) f1))
+         (dn-bad-s (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 z0 z0) in0 z0))
+         (dn-bad-fb (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 in0 in0) in0 qnan))
+         (cl-bad-s (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 dn-bad-s z0) f1))
+         (cl-bad-fb (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 dn-bad-fb z0) f1))
+         (ok-fin (and (or (map-get (ecom/prog-finite-regions (mk-fin-probe cl-ok)) "st") nil)
+                      (not (or (map-get (ecom/prog-finite-regions (mk-fin-probe cl-bad-s)) "st") nil))
+                      (not (or (map-get (ecom/prog-finite-regions (mk-fin-probe cl-bad-fb)) "st") nil))
+                      (opt/expr-nonnan-f32-p (map) dn0)
+                      (not (opt/expr-nonnan-f32-p (map) dn-bad-s))
+                      (not (opt/expr-nonnan-f32-p (map) dn-bad-fb))
+                      (not (xops/expr-non-nan-p (map) dn-bad-s))))
+         ;; 3. `expr-i32-bounds`: all 4 clamp matchers (positive + `x1 != x2` + `k != k2`) and both `lo <= hi` checks (`lo > hi` & `lo == hi`).
+         (max-lt (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 vx (ir/XInt i32 0)) (ir/XInt i32 0) vx))
+         (max-lt-bad (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 vx (ir/XInt i32 0)) (ir/XInt i32 0) vy))
+         (max-lt-bk (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 vx (ir/XInt i32 0)) (ir/XInt i32 1) vx))
+         (max-le (ir/XSelect i32 (ir/XICmp (ir/ILeS) i32 (ir/XInt i32 0) vx) vx (ir/XInt i32 0)))
+         (max-le-bad (ir/XSelect i32 (ir/XICmp (ir/ILeS) i32 (ir/XInt i32 0) vx) vy (ir/XInt i32 0)))
+         (min-lt-of (lambda ((e ir/Expr) (hi i64)) -> ir/Expr
+                      (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XInt i32 hi) e) (ir/XInt i32 hi) e)))
+         (min-le-of (lambda ((e ir/Expr) (hi i64)) -> ir/Expr
+                      (ir/XSelect i32 (ir/XICmp (ir/ILeS) i32 e (ir/XInt i32 hi)) e (ir/XInt i32 hi))))
+         (max-lt-of (lambda ((e ir/Expr) (lo i64)) -> ir/Expr
+                      (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 e (ir/XInt i32 lo)) (ir/XInt i32 lo) e)))
+         (min-lt-bad (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XInt i32 10) max-lt) (ir/XInt i32 10) vy))
+         (min-le-bad (ir/XSelect i32 (ir/XICmp (ir/ILeS) i32 max-lt (ir/XInt i32 10)) vy (ir/XInt i32 10)))
+         (ok-ib (and (equal (xops/expr-i32-bounds (map) (funcall min-lt-of max-lt 10)) (cons 0 10))
+                     (equal (xops/expr-i32-bounds (map) (funcall min-lt-of max-le 10)) (cons 0 10))
+                     (equal (xops/expr-i32-bounds (map) (funcall min-le-of max-lt 10)) (cons 0 10))
+                     (equal (xops/expr-i32-bounds (map) (funcall max-lt-of (funcall min-lt-of vx 10) 0)) (cons 0 10))
+                     (null (xops/expr-i32-bounds (map) (funcall min-lt-of max-lt-bad 10)))
+                     (null (xops/expr-i32-bounds (map) (funcall min-lt-of max-lt-bk 10)))
+                     (null (xops/expr-i32-bounds (map) (funcall min-lt-of max-le-bad 10)))
+                     (null (xops/expr-i32-bounds (map) min-lt-bad))
+                     (null (xops/expr-i32-bounds (map) min-le-bad))
+                     (null (xops/expr-i32-bounds (map) (funcall min-lt-of (funcall max-lt-of vx 10) 0)))
+                     (null (xops/expr-i32-bounds (map) (funcall max-lt-of (funcall min-lt-of vx 0) 10)))
+                     (equal (xops/expr-i32-bounds (map) (funcall min-lt-of (funcall max-lt-of vx 5) 5)) (cons 5 5))
+                     (equal (xops/expr-i32-bounds (map) (funcall max-lt-of (funcall min-lt-of vx 5) 5)) (cons 5 5))))
+         ;; 4. `emit_x64_fold` `expr-single-fp-load` positive + `x1 != x2` & `x1 != a` near-misses via `update-rdi-ixc`.
+         (p-fp (mk-fin-probe cl-ok))
+         (ld1 (ir/XLoad v4 "st" (ir/IMask 2 (ir/IVar "i"))))
+         (ld2 (ir/XLoad v4 "st" (ir/IMask 1 (ir/IVar "i"))))
+         (zv4 (ir/XSplat v4 z0))
+         (ixc-ok (xfold/update-rdi-ixc p-fp (map) (map) (map) (map) (map) nil
+                   (ir/SLet "d0" v4 (ir/XSelect v4 (ir/XFCmp (ir/FEq) v4 ld1 ld1) ld1 zv4))))
+         (ixc-b1 (xfold/update-rdi-ixc p-fp (map) (map) (map) (map) (map) nil
+                   (ir/SLet "d1" v4 (ir/XSelect v4 (ir/XFCmp (ir/FEq) v4 ld1 ld2) ld1 zv4))))
+         (ixc-b2 (xfold/update-rdi-ixc p-fp (map) (map) (map) (map) (map) nil
+                   (ir/SLet "d2" v4 (ir/XSelect v4 (ir/XFCmp (ir/FEq) v4 ld1 ld1) ld2 zv4))))
+         (ok-fold (and (fx= (len ixc-ok) 1) (fx= (len ixc-b1) 0) (fx= (len ixc-b2) 0)))
+         ;; 5. Emitter & auditor near-miss witnesses (`eval-select-to`, `emit_wasm_expr` XSelect scalar & v4, `x64_audit` `expr-const-refs`).
+         (s-i (ir/SLet "i" i32 (ir/XCvt (ir/CvtFI32) f32 i32 in0)))
+         (xadd (ir/XFBin (ir/FAdd) f32 in0 (ir/XLoad f32 "tbl" (ir/IMask 4 (ir/IVar "i")))))
+         (e-nm1 (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 in0 xadd) in0 z0))
+         (e-nm2 (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 xadd xadd) in0 z0))
+         (p-dn-f (mk-tbl-out-prog "rt_nm" t (list s-i (ir/SOut 0 dn0))))
+         (p-n1-f (mk-tbl-out-prog "rt_nm" t (list s-i (ir/SOut 0 e-nm1))))
+         (p-n2-f (mk-tbl-out-prog "rt_nm" t (list s-i (ir/SOut 0 e-nm2))))
+         (x-dn (match (ex/emit-x64-elf p-dn-f) ((res/Ok bs) bs) ((res/Err _) "")))
+         (x-n1 (match (ex/emit-x64-elf p-n1-f) ((res/Ok bs) bs) ((res/Err _) "")))
+         (x-n2 (match (ex/emit-x64-elf p-n2-f) ((res/Ok bs) bs) ((res/Err _) "")))
+         (w-dn (match (ew/emit-wasm (mk-tbl-out-prog "rt_nm" nil (list s-i (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 dn0 in0)))) nil) ((res/Ok bs) bs) ((res/Err _) "")))
+         (w-n1 (match (ew/emit-wasm (mk-tbl-out-prog "rt_nm" nil (list s-i (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 e-nm1 in0)))) nil) ((res/Ok bs) bs) ((res/Err _) "")))
+         (w-n2 (match (ew/emit-wasm (mk-tbl-out-prog "rt_nm" nil (list s-i (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 e-nm2 in0)))) nil) ((res/Ok bs) bs) ((res/Err _) "")))
+         (xv (ir/XSplat v4 in0))
+         (xv-add (ir/XFBin (ir/FAdd) v4 xv (ir/XSplat v4 f1)))
+         (w-vdn (match (ew/emit-wasm (mk-tbl-out-prog "rt_nmv" nil (list (ir/SOut 0 (ir/XExtract v4 0 (ir/XSelect v4 (ir/XFCmp (ir/FEq) v4 xv xv) xv zv4))))) nil) ((res/Ok bs) bs) ((res/Err _) "")))
+         (w-vn1 (match (ew/emit-wasm (mk-tbl-out-prog "rt_nmv" nil (list (ir/SOut 0 (ir/XExtract v4 0 (ir/XSelect v4 (ir/XFCmp (ir/FEq) v4 xv xv-add) xv zv4))))) nil) ((res/Ok bs) bs) ((res/Err _) "")))
+         (ok-emit (and (fx> (len x-dn) 0) (null (xau/audit-x64-elf p-dn-f x-dn))
+                       (fx> (len x-n1) 0) (null (xau/audit-x64-elf p-n1-f x-n1))
+                       (fx> (len x-n2) 0) (null (xau/audit-x64-elf p-n2-f x-n2))
+                       (not (equal x-n1 x-dn)) (not (equal x-n2 x-dn))
+                       (fx= (count-vaddss-elf x-dn) 0) (fx> (count-vaddss-elf x-n1) 0) (fx> (count-vaddss-elf x-n2) 0)
+                       (fx> (len w-dn) 0) (not (equal w-n1 w-dn)) (not (equal w-n2 w-dn))
+                       (fx> (len w-vdn) 0) (not (equal w-vn1 w-vdn))))
+         (_1 (need (and ok-dmb ok-fin ok-ib ok-fold ok-emit) "near-miss pins must reject every unsound denan/clamp/emitter mismatch")))
+    0))
+
 (def main () -> i64
   (let* ((_1 (test-positives))
          (_2 (test-neg-biased-seed))
@@ -997,5 +1408,8 @@
          (_17 (test-x64-linear-passes))
          (_18 (test-x64-gowners-soundness))
          (_19 (test-x64-soc-passes))
-         (_20 (test-x64-soc-audit-regressions)))
+         (_20 (test-x64-soc-audit-regressions))
+         (_21 (test-x64-soc-peephole-and-o1-eq))
+         (_22 (test-bit-eq-full-field-pins))
+         (_23 (test-dag-pass-nearmiss-pins)))
     0))

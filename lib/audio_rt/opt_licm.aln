@@ -1211,33 +1211,46 @@
       ((ir/XVar na) (match b ((ir/XVar nb) (equal na nb)) (_ nil)))
       (_ nil)))
 
-  ;; Bit-exact structural equality on `ir/Expr` trees (compares `XF64` via `f64->bits` so `-0.0 != +0.0`
-  ;; and `XF32` via 32-bit masked payload, never conflating signed zeros inside subexpressions).
+  ;; Exact structural equality on `ir/IExpr` with O(1) pointer-identity fast path (`eq`) at every step.
+  (def- iexpr-bit-eq-p ((a ir/IExpr) (b ir/IExpr)) -> bool
+    (if (eq a b) t
+      (match a
+        ((ir/IConst c1) (match b ((ir/IConst c2) (fx= c1 c2)) (_ nil)))
+        ((ir/IVar v1) (match b ((ir/IVar v2) (equal v1 v2)) (_ nil)))
+        ((ir/IAdd x1 y1) (match b ((ir/IAdd x2 y2) (and (iexpr-bit-eq-p x1 x2) (iexpr-bit-eq-p y1 y2))) (_ nil)))
+        ((ir/IMulc k1 x1) (match b ((ir/IMulc k2 x2) (and (fx= k1 k2) (iexpr-bit-eq-p x1 x2))) (_ nil)))
+        ((ir/IMask m1 x1) (match b ((ir/IMask m2 x2) (and (fx= m1 m2) (iexpr-bit-eq-p x1 x2))) (_ nil)))
+        ((ir/IClamp lo1 hi1 x1)
+         (match b ((ir/IClamp lo2 hi2 x2) (and (fx= lo1 lo2) (fx= hi1 hi2) (iexpr-bit-eq-p x1 x2))) (_ nil))))))
+
+  ;; Bit-exact structural equality on `ir/Expr` trees with O(1) pointer-identity fast path (`eq`) at every step
+  ;; (compares `XF64` via `f64->bits` so `-0.0 != +0.0` and `XF32` via 32-bit masked payload, with no node cap).
   (def expr-bit-eq-p ((a ir/Expr) (b ir/Expr)) -> bool
-    (match a
-      ((ir/XF32 ba) (match b ((ir/XF32 bb) (fx= (fxand ba 4294967295) (fxand bb 4294967295))) (_ nil)))
-      ((ir/XF64 va) (match b ((ir/XF64 vb) (= (f64->bits va) (f64->bits vb))) (_ nil)))
-      ((ir/XInt ta va) (match b ((ir/XInt tb vb) (and (equal ta tb) (= va vb))) (_ nil)))
-      ((ir/XVar na) (match b ((ir/XVar nb) (equal na nb)) (_ nil)))
-      ((ir/XLoad ta ra ia) (match b ((ir/XLoad tb rb ib) (and (equal ta tb) (equal ra rb) (equal ia ib))) (_ nil)))
-      ((ir/XIdx ia) (match b ((ir/XIdx ib) (equal ia ib)) (_ nil)))
-      ((ir/XFBin oa ta x1 y1) (match b ((ir/XFBin ob tb x2 y2) (and (equal oa ob) (equal ta tb) (expr-bit-eq-p x1 x2) (expr-bit-eq-p y1 y2))) (_ nil)))
-      ((ir/XFUn oa ta x1) (match b ((ir/XFUn ob tb x2) (and (equal oa ob) (equal ta tb) (expr-bit-eq-p x1 x2))) (_ nil)))
-      ((ir/XFma ta x1 y1 z1) (match b ((ir/XFma tb x2 y2 z2) (and (equal ta tb) (expr-bit-eq-p x1 x2) (expr-bit-eq-p y1 y2) (expr-bit-eq-p z1 z2))) (_ nil)))
-      ((ir/XFCmp oa ta x1 y1) (match b ((ir/XFCmp ob tb x2 y2) (and (equal oa ob) (equal ta tb) (expr-bit-eq-p x1 x2) (expr-bit-eq-p y1 y2))) (_ nil)))
-      ((ir/XIBin oa ta x1 y1) (match b ((ir/XIBin ob tb x2 y2) (and (equal oa ob) (equal ta tb) (expr-bit-eq-p x1 x2) (expr-bit-eq-p y1 y2))) (_ nil)))
-      ((ir/XIUn oa ta x1) (match b ((ir/XIUn ob tb x2) (and (equal oa ob) (equal ta tb) (expr-bit-eq-p x1 x2))) (_ nil)))
-      ((ir/XICmp oa ta x1 y1) (match b ((ir/XICmp ob tb x2 y2) (and (equal oa ob) (equal ta tb) (expr-bit-eq-p x1 x2) (expr-bit-eq-p y1 y2))) (_ nil)))
-      ((ir/XSelect ta m1 x1 y1) (match b ((ir/XSelect tb m2 x2 y2) (and (equal ta tb) (expr-bit-eq-p m1 m2) (expr-bit-eq-p x1 x2) (expr-bit-eq-p y1 y2))) (_ nil)))
-      ((ir/XGuard ta x1 r1) (match b ((ir/XGuard tb x2 r2) (and (equal ta tb) (expr-bit-eq-p x1 x2) (expr-bit-eq-p r1 r2))) (_ nil)))
-      ((ir/XCvt oa fa ta x1) (match b ((ir/XCvt ob fb tb x2) (and (equal oa ob) (equal fa fb) (equal ta tb) (expr-bit-eq-p x1 x2))) (_ nil)))
-      ((ir/XSplat ta x1) (match b ((ir/XSplat tb x2) (and (equal ta tb) (expr-bit-eq-p x1 x2))) (_ nil)))
-      ((ir/XExtract ta la x1) (match b ((ir/XExtract tb lb x2) (and (equal ta tb) (fx= la lb) (expr-bit-eq-p x1 x2))) (_ nil)))
-      ((ir/XInsert ta la x1 v1) (match b ((ir/XInsert tb lb x2 v2) (and (equal ta tb) (fx= la lb) (expr-bit-eq-p x1 x2) (expr-bit-eq-p v1 v2))) (_ nil)))
-      ((ir/XHadd ta x1) (match b ((ir/XHadd tb x2) (and (equal ta tb) (expr-bit-eq-p x1 x2))) (_ nil)))
-      ((ir/XIn pa) (match b ((ir/XIn pb) (fx= pa pb)) (_ nil)))
-      ((ir/XDelayRead la d1) (match b ((ir/XDelayRead lb d2) (and (equal la lb) (expr-bit-eq-p d1 d2))) (_ nil)))
-      ((ir/XBlockIn pa ja) (match b ((ir/XBlockIn pb jb) (and (fx= pa pb) (equal ja jb))) (_ nil)))))
+    (if (eq a b) t
+      (match a
+        ((ir/XF32 ba) (match b ((ir/XF32 bb) (fx= (fxand ba 4294967295) (fxand bb 4294967295))) (_ nil)))
+        ((ir/XF64 va) (match b ((ir/XF64 vb) (= (f64->bits va) (f64->bits vb))) (_ nil)))
+        ((ir/XInt ta va) (match b ((ir/XInt tb vb) (and (equal ta tb) (= va vb))) (_ nil)))
+        ((ir/XVar na) (match b ((ir/XVar nb) (equal na nb)) (_ nil)))
+        ((ir/XLoad ta ra ia) (match b ((ir/XLoad tb rb ib) (and (equal ta tb) (equal ra rb) (iexpr-bit-eq-p ia ib))) (_ nil)))
+        ((ir/XIdx ia) (match b ((ir/XIdx ib) (iexpr-bit-eq-p ia ib)) (_ nil)))
+        ((ir/XFBin oa ta x1 y1) (match b ((ir/XFBin ob tb x2 y2) (and (equal oa ob) (equal ta tb) (expr-bit-eq-p x1 x2) (expr-bit-eq-p y1 y2))) (_ nil)))
+        ((ir/XFUn oa ta x1) (match b ((ir/XFUn ob tb x2) (and (equal oa ob) (equal ta tb) (expr-bit-eq-p x1 x2))) (_ nil)))
+        ((ir/XFma ta x1 y1 z1) (match b ((ir/XFma tb x2 y2 z2) (and (equal ta tb) (expr-bit-eq-p x1 x2) (expr-bit-eq-p y1 y2) (expr-bit-eq-p z1 z2))) (_ nil)))
+        ((ir/XFCmp oa ta x1 y1) (match b ((ir/XFCmp ob tb x2 y2) (and (equal oa ob) (equal ta tb) (expr-bit-eq-p x1 x2) (expr-bit-eq-p y1 y2))) (_ nil)))
+        ((ir/XIBin oa ta x1 y1) (match b ((ir/XIBin ob tb x2 y2) (and (equal oa ob) (equal ta tb) (expr-bit-eq-p x1 x2) (expr-bit-eq-p y1 y2))) (_ nil)))
+        ((ir/XIUn oa ta x1) (match b ((ir/XIUn ob tb x2) (and (equal oa ob) (equal ta tb) (expr-bit-eq-p x1 x2))) (_ nil)))
+        ((ir/XICmp oa ta x1 y1) (match b ((ir/XICmp ob tb x2 y2) (and (equal oa ob) (equal ta tb) (expr-bit-eq-p x1 x2) (expr-bit-eq-p y1 y2))) (_ nil)))
+        ((ir/XSelect ta m1 x1 y1) (match b ((ir/XSelect tb m2 x2 y2) (and (equal ta tb) (expr-bit-eq-p m1 m2) (expr-bit-eq-p x1 x2) (expr-bit-eq-p y1 y2))) (_ nil)))
+        ((ir/XGuard ta x1 r1) (match b ((ir/XGuard tb x2 r2) (and (equal ta tb) (expr-bit-eq-p x1 x2) (expr-bit-eq-p r1 r2))) (_ nil)))
+        ((ir/XCvt oa fa ta x1) (match b ((ir/XCvt ob fb tb x2) (and (equal oa ob) (equal fa fb) (equal ta tb) (expr-bit-eq-p x1 x2))) (_ nil)))
+        ((ir/XSplat ta x1) (match b ((ir/XSplat tb x2) (and (equal ta tb) (expr-bit-eq-p x1 x2))) (_ nil)))
+        ((ir/XExtract ta la x1) (match b ((ir/XExtract tb lb x2) (and (equal ta tb) (fx= la lb) (expr-bit-eq-p x1 x2))) (_ nil)))
+        ((ir/XInsert ta la x1 v1) (match b ((ir/XInsert tb lb x2 v2) (and (equal ta tb) (fx= la lb) (expr-bit-eq-p x1 x2) (expr-bit-eq-p v1 v2))) (_ nil)))
+        ((ir/XHadd ta x1) (match b ((ir/XHadd tb x2) (and (equal ta tb) (expr-bit-eq-p x1 x2))) (_ nil)))
+        ((ir/XIn pa) (match b ((ir/XIn pb) (fx= pa pb)) (_ nil)))
+        ((ir/XDelayRead la d1) (match b ((ir/XDelayRead lb d2) (and (equal la lb) (expr-bit-eq-p d1 d2))) (_ nil)))
+        ((ir/XBlockIn pa ja) (match b ((ir/XBlockIn pb jb) (and (fx= pa pb) (iexpr-bit-eq-p ja jb))) (_ nil))))))
 
   ;; True when scalar `TF32` expression `e` is statically guaranteed never to evaluate to NaN given `nn` non-NaN var map.
   (def expr-nonnan-f32-p ((nn (map str bool)) (e ir/Expr)) -> bool
