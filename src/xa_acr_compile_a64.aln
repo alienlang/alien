@@ -611,20 +611,184 @@
         (t
          (xa-acr-a64-extract-jtbls (cdr cur) stop-tail nil acc))))))
 
-;; Run post-RA AArch64 preemption CFG verification on one compiled user function when preempt-p is truthy.
-(def- xa-acr-a64-verify-user-ir (fname ir-list jtbl-map preempt-p)
-  (if (null preempt-p)
+;; True iff `x` is a `-g` zero-size DWARF debug marker label string (`xdbg_*`).
+(def- xa-acr-a64-dbg-lbl-p (x)
+  (and (stringp x) (xa-acr-a64-starts-with-p x "xdbg_")))
+
+;; Push elements `v[i..n)` onto worklist `wl` (tail-recursive helper for `xa-acr-a64-wl-dbg-refs`).
+(def- xa-acr-a64-wl-push-vec (v i n wl)
+  (if (fx>= i n) wl (xa-acr-a64-wl-push-vec v (fx+ i 1) n (cons (at v i) wl))))
+
+;; Tail-recursive O(N) worklist scanner collecting every `"xdbg_*"` string anywhere in `wl` (flat or nested
+;; pairs/lists/vectors) into `acc`.
+(def- xa-acr-a64-wl-dbg-refs (wl acc)
+  (if (null wl)
+    acc
+    (let ((x (car wl)) (rest (cdr wl)))
+      (cond
+        ((xa-acr-a64-dbg-lbl-p x) (xa-acr-a64-wl-dbg-refs rest (cons x acc)))
+        ((pairp x) (xa-acr-a64-wl-dbg-refs (cons (car x) (cons (cdr x) rest)) acc))
+        ((vecp x) (xa-acr-a64-wl-dbg-refs (xa-acr-a64-wl-push-vec x 0 (vec-len x) rest) acc))
+        (t (xa-acr-a64-wl-dbg-refs rest acc))))))
+
+;; Insert every string in `xs` into set map `m`, failing closed on duplicate debug marker definitions.
+(def- xa-acr-a64-put-list-set-uniq (xs m msg)
+  (cond
+    ((null xs) m)
+    ((xa-sb-has-p (car xs) m) (error (cat msg (car xs))))
+    (t (xa-acr-a64-put-list-set-uniq (cdr xs) (xa-sb-put (car xs) t m) msg))))
+
+;; Fail closed if any string in `refs` is present in `dropped-m`.
+(def- xa-acr-a64-check-refs-vs-dropped (refs dropped-m msg)
+  (cond
+    ((null refs) t)
+    ((xa-sb-has-p (car refs) dropped-m) (error (cat msg (car refs))))
+    (t (xa-acr-a64-check-refs-vs-dropped (cdr refs) dropped-m msg))))
+
+;; Collect any `"xdbg_*"` string references from all jump-table target lists in `jtbl-map`.
+(def- xa-acr-a64-collect-jtbl-dbg-refs (ks jtbl-map acc)
+  (if (null ks)
+    acc
+    (let ((ts (xa-sb-get-val (car ks) jtbl-map)))
+      (xa-acr-a64-collect-jtbl-dbg-refs (cdr ks) jtbl-map
+        (if (null ts) acc (xa-acr-a64-wl-dbg-refs (list ts) acc))))))
+
+;; Single-pass O(N) stripper for zero-size `-g` `(lbl "xdbg_*")` markers after the function's entry label.
+;; Preserves the first `(lbl ...)` unconditionally (even if named `xdbg_*`) and any duplicate of `entry-lbl`,
+;; fails closed on duplicate stripped `xdbg_*` definitions, and collects all `"xdbg_*"` non-`lbl` refs (flat or nested)
+;; plus kept `xdbg_*` entry labels in `refs` so cross-function duplicates with stripped markers also fail closed.
+(def- xa-acr-a64-drop-dbg-lbls-loop (xs seen-entry entry-lbl fn-name drops dropped-m refs acc)
+  (if (null xs)
+    (list (reverse acc) drops dropped-m refs)
+    (let ((ins (car xs)))
+      (if (and (pairp ins) (eq (car ins) 'lbl) (pairp (cdr ins)))
+        (let ((lbl (nth 1 ins)))
+          (cond
+            ((not seen-entry)
+             (let ((refs1 (if (xa-acr-a64-dbg-lbl-p lbl) (cons lbl refs) refs)))
+               (xa-acr-a64-drop-dbg-lbls-loop (cdr xs) t lbl fn-name drops dropped-m refs1 (cons ins acc))))
+            ((and (xa-acr-a64-dbg-lbl-p lbl) (not (equal lbl entry-lbl)))
+             (if (xa-sb-has-p lbl dropped-m)
+               (error (cat "acr-cfg-a64: duplicate debug marker label in " fn-name ": " lbl))
+               (xa-acr-a64-drop-dbg-lbls-loop (cdr xs) t entry-lbl fn-name (cons lbl drops)
+                 (xa-sb-put lbl t dropped-m) refs acc)))
+            (t
+             (xa-acr-a64-drop-dbg-lbls-loop (cdr xs) t entry-lbl fn-name drops dropped-m refs (cons ins acc)))))
+        (let ((refs1 (if (pairp ins) (xa-acr-a64-wl-dbg-refs (list (cdr ins)) refs) refs)))
+          (xa-acr-a64-drop-dbg-lbls-loop (cdr xs) seen-entry entry-lbl fn-name drops dropped-m refs1 (cons ins acc)))))))
+
+;; `-g` AArch64 IR without its zero-size `xdbg_*` statement/marker labels, which encode no bytes and are excluded from
+;; `.symtab`. Fails closed on duplicate stripped markers or any flat/nested non-`lbl` operand or jump-table target
+;; referencing a stripped marker, returning `(list clean drops refs)` for module-scope emission checks.
+(def- xa-acr-a64-drop-dbg-lbls (ir-list jtbl-map fn-name)
+  (if (null ir-list)
+    (list ir-list nil nil)
+    (let* ((res (xa-acr-a64-drop-dbg-lbls-loop ir-list nil nil fn-name nil (map) nil nil))
+           (clean (nth 0 res))
+           (drops (nth 1 res))
+           (dropped-m (nth 2 res))
+           (refs0 (nth 3 res))
+           (refs (if (mapp jtbl-map) (xa-acr-a64-collect-jtbl-dbg-refs (map-keys jtbl-map) jtbl-map refs0) refs0)))
+      (if (not (null drops))
+        (xa-acr-a64-check-refs-vs-dropped refs dropped-m
+          (cat "acr-cfg-a64: debug marker label referenced in " fn-name ": "))
+        t)
+      (list (if (null drops) ir-list clean) drops refs))))
+
+;; Fail closed if any form in IR or data list `xs` references a stripped `xdbg_*` label in `dropped-m` (when
+;; `check-lbl-p` is truthy, `(lbl ...)` definitions in `xs` are also checked for collisions with `dropped-m`).
+(def- xa-acr-a64-check-ir-no-dbg-ref (xs dropped-m check-lbl-p msg)
+  (if (null xs)
     t
-    (let ((vr (xa-acr-verify-post-ra-cfg-a64-opts fname ir-list jtbl-map)))
+    (let ((ins (car xs)))
+      (if (and (pairp ins) (or check-lbl-p (not (eq (car ins) 'lbl))))
+        (xa-acr-a64-check-refs-vs-dropped (xa-acr-a64-wl-dbg-refs (list (cdr ins)) nil) dropped-m msg)
+        t)
+      (xa-acr-a64-check-ir-no-dbg-ref (cdr xs) dropped-m check-lbl-p msg))))
+
+;; Fail closed if any stripped `xdbg_*` marker appears more than once across chunk symbol definitions `sdefs`.
+(def- xa-acr-a64-check-sdefs-uniq (sdefs dropped-m seen msg)
+  (if (null sdefs)
+    seen
+    (let* ((ent (car sdefs))
+           (nm (if (pairp ent) (car ent) nil)))
+      (cond
+        ((and (stringp nm) (xa-sb-has-p nm dropped-m))
+         (if (xa-sb-has-p nm seen)
+           (error (cat msg nm))
+           (xa-acr-a64-check-sdefs-uniq (cdr sdefs) dropped-m (xa-sb-put nm t seen) msg)))
+        (t (xa-acr-a64-check-sdefs-uniq (cdr sdefs) dropped-m seen msg))))))
+
+;; Fail closed if any relocation in `chunks` targets a stripped `xdbg_*` label or defines a stripped marker twice.
+(def- xa-acr-a64-check-chunks-no-dbg-ref (chunks dropped-m seen msg-rel msg-dup)
+  (if (null chunks)
+    t
+    (let ((ch (car chunks)))
+      (xa-acr-a64-check-refs-vs-dropped (xa-acr-a64-wl-dbg-refs (list (nth 2 ch)) nil) dropped-m msg-rel)
+      (xa-acr-a64-check-chunks-no-dbg-ref (cdr chunks) dropped-m
+        (xa-acr-a64-check-sdefs-uniq (nth 3 ch) dropped-m seen msg-dup) msg-rel msg-dup))))
+
+;; Fail closed if any stripped `xdbg_*` label in `dropped-m` is defined more than once in `code-all`.
+(def- xa-acr-a64-check-code-lbl-uniq (xs dropped-m seen msg)
+  (if (null xs)
+    t
+    (let ((ins (car xs)))
+      (if (and (pairp ins) (eq (car ins) 'lbl) (pairp (cdr ins)) (stringp (nth 1 ins)) (xa-sb-has-p (nth 1 ins) dropped-m))
+        (let ((nm (nth 1 ins)))
+          (if (xa-sb-has-p nm seen)
+            (error (cat msg nm))
+            (xa-acr-a64-check-code-lbl-uniq (cdr xs) dropped-m (xa-sb-put nm t seen) msg)))
+        (xa-acr-a64-check-code-lbl-uniq (cdr xs) dropped-m seen msg)))))
+
+;; Module-scope fail-closed check for ELF output: rejects duplicate stripped `xdbg_*` definitions (across functions,
+;; chunks, or data) and any cross-function instruction, jump table, chunk relocation, or data relocation targeting
+;; any stripped `xdbg_*` marker while allowing external undefined `xdbg_*`.
+(def- xa-acr-a64-check-elf-scope-dbg (all-drops all-refs code-chunks rt-data extra-data)
+  (if (null all-drops)
+    t
+    (let ((dropped-m (xa-acr-a64-put-list-set-uniq all-drops (map) "acr-cfg-a64: duplicate debug marker label: ")))
+      (xa-acr-a64-check-refs-vs-dropped all-refs dropped-m "acr-cfg-a64: debug marker label referenced: ")
+      (xa-acr-a64-check-chunks-no-dbg-ref code-chunks dropped-m (map)
+        "acr-cfg-a64: debug marker label referenced: " "acr-cfg-a64: duplicate debug marker label: ")
+      (xa-acr-a64-check-ir-no-dbg-ref rt-data dropped-m t "acr-cfg-a64: debug marker label in data: ")
+      (xa-acr-a64-check-ir-no-dbg-ref extra-data dropped-m t "acr-cfg-a64: debug marker label in data: ")
+      t)))
+
+;; Module-scope fail-closed check for relocatable `.o` ObjBundle output: rejects duplicate stripped `xdbg_*`
+;; definitions (across code, data, or `bss-lbls`) and any cross-function instruction, code/data form, or global
+;; export targeting a stripped marker.
+(def- xa-acr-a64-check-obj-scope-dbg (all-drops all-refs code-all data-all bss-lbls gdefs)
+  (if (null all-drops)
+    t
+    (let ((dropped-m (xa-acr-a64-put-list-set-uniq all-drops (map) "acr-cfg-a64: duplicate debug marker label: ")))
+      (xa-acr-a64-check-refs-vs-dropped all-refs dropped-m "acr-cfg-a64: debug marker label referenced: ")
+      (xa-acr-a64-check-code-lbl-uniq code-all dropped-m (map) "acr-cfg-a64: duplicate debug marker label: ")
+      (xa-acr-a64-check-ir-no-dbg-ref code-all dropped-m nil "acr-cfg-a64: debug marker label referenced: ")
+      (xa-acr-a64-check-ir-no-dbg-ref data-all dropped-m t "acr-cfg-a64: debug marker label in data: ")
+      (xa-acr-a64-check-refs-vs-dropped
+        (xa-acr-a64-wl-dbg-refs (list (if (mapp bss-lbls) (map-keys bss-lbls) bss-lbls)) nil) dropped-m
+        "acr-cfg-a64: duplicate debug marker label: ")
+      (xa-acr-a64-check-refs-vs-dropped (xa-acr-a64-wl-dbg-refs (list gdefs) nil) dropped-m
+        "acr-cfg-a64: debug marker label referenced: ")
+      t)))
+
+;; Run post-RA AArch64 preemption CFG verification on one compiled user function when preempt-p is truthy.
+;; Returns `(cons drops refs)` for module-scope cross-function debug marker validation (both `nil` when non-`-g`).
+(def- xa-acr-a64-verify-user-ir (fname ir-list jtbl-map preempt-p dbg-p)
+  (if (null preempt-p)
+    (cons nil nil)
+    (let* ((dr (if dbg-p (xa-acr-a64-drop-dbg-lbls ir-list jtbl-map fname) (list ir-list nil nil)))
+           (vir (nth 0 dr))
+           (vr (xa-acr-verify-post-ra-cfg-a64-opts fname vir jtbl-map)))
       (if (and (pairp vr) (car vr))
-        t
+        (cons (nth 1 dr) (nth 2 dr))
         (error (cat "acr-compile-a64: post-RA AArch64 CFG verification failed in " fname))))))
 
 ;; Compile a list of user AIR-L functions to AArch64 IR via stock xa-be-a64-compile-fn-with-tgt-sv,
-;; verify post-RA CFG when preempt-p is truthy, track the max frame size, and stream into one chunk.
-(def- xa-acr-a64-compile-user-loop (funcs fn-lbl-map data-map cmod preempt-p target sst mf sv-m)
+;; verify post-RA CFG when preempt-p is truthy, track the max frame size + `-g` debug markers, and stream into one chunk.
+(def- xa-acr-a64-compile-user-loop (funcs fn-lbl-map data-map cmod preempt-p target sst mf sv-m dbg-drops dbg-refs)
   (if (null funcs)
-    (list (xa-be-a64-stream-finish-chunk sst) cmod mf)
+    (list (xa-be-a64-stream-finish-chunk sst) cmod mf dbg-drops dbg-refs)
     (let* ((afn (car funcs))
            (fname (xa-air-fn-name afn))
            (old-data (xa-cmod-xcmdata cmod))
@@ -639,14 +803,16 @@
                (new-cmod (if (null be-ev) new-cmod0 (xa-on-cmod-add-ev new-cmod0 be-ev)))
                (jtbl-map (if preempt-p
                            (xa-acr-a64-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
-                           nil)))
-          (xa-acr-a64-verify-user-ir fname ir-list jtbl-map preempt-p)
+                           nil))
+               (vdr (xa-acr-a64-verify-user-ir fname ir-list jtbl-map preempt-p (not (null (xa-cmod-xcmdbg new-cmod))))))
           (xa-acr-a64-compile-user-loop (cdr funcs) fn-lbl-map data-map
             (xa-be-a64-cmod-reset-code new-cmod) preempt-p target
             (xa-be-a64-stream-add-fn-ir (xa-be-a64-qs-guard-fn-ir ir-list new-cmod cmod) 0 sst)
-            (xa-acr-a64-max-frame mf ir-list) sv-m))))))
+            (xa-acr-a64-max-frame mf ir-list) sv-m
+            (if (null (car vdr)) dbg-drops (xa-rev-prepend (car vdr) dbg-drops))
+            (if (null (cdr vdr)) dbg-refs (xa-rev-prepend (cdr vdr) dbg-refs))))))))
 
-;; Parallel AArch64 ACR user codegen worker: compiles, post-RA verifies, tracks max frame, and packs one chunk.
+;; Parallel AArch64 ACR user codegen worker: compiles, post-RA verifies, tracks max frame + debug markers, and packs one chunk.
 (def- xa-acr-a64-par-compile-user-chunk (task)
   (let* ((base-id (nth 0 task))
          (chunk-funcs (nth 1 task))
@@ -657,24 +823,29 @@
          (sv-m (nth 6 task))
          (m0 (xa-be-a64-cmod-chunk-init cmod base-id))
          (r (xa-acr-a64-compile-user-loop chunk-funcs fn-lbl-map data-map m0 preempt-p
-              (xa-air-ra-target-a64) (xa-be-a64-stream-new 0 nil) 0 sv-m)))
+              (xa-air-ra-target-a64) (xa-be-a64-stream-new 0 nil) 0 sv-m nil nil)))
     (xa-air-ok r)))
 
-;; Fold the maximum frame byte claim across all parallel AArch64 worker chunk results.
-(def- xa-acr-a64-fold-chunk-mf (res-vec i n mf)
+;; Fold max frame byte claim plus stripped `-g` debug markers and `xdbg_*` refs across all parallel worker chunks.
+(def- xa-acr-a64-fold-chunk-meta (res-vec i n mf drops refs)
   (if (fx>= i n)
-    mf
+    (list mf drops refs)
     (let ((cr (at res-vec i)))
       (if (xa-air-err-p cr)
         (error (cdr cr))
-        (let ((cmf (nth 2 (cdr cr))))
-          (xa-acr-a64-fold-chunk-mf res-vec (fx+ i 1) n (if (> cmf mf) cmf mf)))))))
+        (let* ((pl (cdr cr))
+               (cmf (nth 2 pl))
+               (cd (nth 3 pl))
+               (crfs (nth 4 pl)))
+          (xa-acr-a64-fold-chunk-meta res-vec (fx+ i 1) n (if (> cmf mf) cmf mf)
+            (if (null cd) drops (xa-rev-prepend cd drops))
+            (if (null crfs) refs (xa-rev-prepend crfs refs))))))))
 
-;; Compile a possibly empty list of user AIR-L functions into (list chunks cmod max-frame-bytes),
+;; Compile a possibly empty list of user AIR-L functions into (list chunks cmod max-frame-bytes dbg-drops dbg-refs),
 ;; parallelizing across pmap-vec workers when >= 16 functions exist.
 (def- xa-acr-a64-compile-user-chunks (funcs fn-lbl-map data-map cmod preempt-p target mf sv-m)
   (if (null funcs)
-    (list nil cmod mf)
+    (list nil cmod mf nil nil)
     (let ((nfuncs (xa-list-len funcs)))
       (if (and (>= nfuncs 16) (null (xa-cmod-sandbox-p cmod)))
         (let* ((nworkers (if (>= nfuncs 24) 8 4))
@@ -683,7 +854,7 @@
                (id-step 10000000)
                (tasks (xa-air-split-chunks-rr funcs nworkers id0 id-step cmodw fn-lbl-map data-map preempt-p sv-m))
                (res-vec (pmap-vec xa-acr-a64-par-compile-user-chunk tasks))
-               (mf1 (xa-acr-a64-fold-chunk-mf res-vec 0 nworkers mf))
+               (meta (xa-acr-a64-fold-chunk-meta res-vec 0 nworkers mf nil nil))
                (new-id (+ id0 (* (+ nworkers 1) id-step)))
                (mres (xa-be-a64-par-merge-packed-res res-vec 0 nworkers cmod new-id nil
                        (xa-cmod-xcmsyms cmod) (xa-cmod-xcmsymord cmod)
@@ -693,10 +864,10 @@
           (if (xa-air-err-p mres)
             (error (cdr mres))
             (let ((pl (cdr mres)))
-              (list (nth 0 pl) (nth 1 pl) mf1))))
+              (list (nth 0 pl) (nth 1 pl) (nth 0 meta) (nth 1 meta) (nth 2 meta)))))
         (let ((r (xa-acr-a64-compile-user-loop funcs fn-lbl-map data-map cmod preempt-p target
-                   (xa-be-a64-stream-new 0 nil) mf sv-m)))
-          (list (list (nth 0 r)) (nth 1 r) (nth 2 r)))))))
+                   (xa-be-a64-stream-new 0 nil) mf sv-m nil nil)))
+          (list (list (nth 0 r)) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r)))))))
 
 ;;; ============================================================================
 ;;; 5. Full AArch64 ACR Compilation Pipeline (Trusted Bundled Manifest Only)
@@ -858,8 +1029,12 @@
                               (xa-be-a64-x86data-to-a64-loop
                                 (xa-acr-a64-patch-max-frame (car data-split) mf nil) nil)))
                   (udata (xa-be-a64-x86data-to-a64-loop
-                           (xa-append-fast (xa-build-user-data modf) (cdr data-split)) nil)))
-             (xa-dwarf-a64-link modf code-chunks rt-data (xa-append-fast acr-data udata) nil))))))))
+                           (xa-append-fast (xa-build-user-data modf) (cdr data-split)) nil))
+                  (extra-data (xa-append-fast acr-data udata))
+                  (all-drops (xa-append-fast (nth 3 u-pr) (nth 3 t-pr)))
+                  (all-refs (xa-append-fast (nth 4 u-pr) (nth 4 t-pr)))
+                  (_dbg-ok (xa-acr-a64-check-elf-scope-dbg all-drops all-refs code-chunks rt-data extra-data)))
+             (xa-dwarf-a64-link modf code-chunks rt-data extra-data nil))))))))
 
 ;;; ============================================================================
 ;;; 6. Public Entrypoints & AArch64 Pipeline Self-Test
@@ -942,10 +1117,10 @@
       (cons opt-fns (xa-air-mk-mod (xa-acr-man-name man) opt-data opt-fns (list "privileged"))))))
 
 ;; Compile user AIR-L functions to AArch64 IR lists for an ACR object, verifying the post-RA preemption CFG
-;; when preempt-p is set. Returns (list cmod irs-rev max-frame-bytes).
-(def- xa-acr-a64-obj-compile-user (funcs fn-lbl-map data-map cmod preempt-p ra-tgt sv-m irs mf)
+;; when preempt-p is set. Returns (list cmod irs-rev max-frame-bytes dbg-drops dbg-refs).
+(def- xa-acr-a64-obj-compile-user (funcs fn-lbl-map data-map cmod preempt-p ra-tgt sv-m irs mf dbg-drops dbg-refs)
   (if (null funcs)
-    (list cmod irs mf)
+    (list cmod irs mf dbg-drops dbg-refs)
     (let* ((afn (car funcs))
            (fname (xa-air-fn-name afn))
            (old-data (xa-cmod-xcmdata cmod))
@@ -960,11 +1135,13 @@
                (new-cmod (if (null be-ev) new-cmod0 (xa-on-cmod-add-ev new-cmod0 be-ev)))
                (jtbl-map (if preempt-p
                            (xa-acr-a64-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
-                           nil)))
-          (xa-acr-a64-verify-user-ir fname ir-list jtbl-map preempt-p)
+                           nil))
+               (vdr (xa-acr-a64-verify-user-ir fname ir-list jtbl-map preempt-p (not (null (xa-cmod-xcmdbg new-cmod))))))
           (xa-acr-a64-obj-compile-user (cdr funcs) fn-lbl-map data-map
             (xa-be-a64-cmod-reset-code new-cmod) preempt-p ra-tgt sv-m
-            (cons ir-list irs) (xa-acr-a64-max-frame mf ir-list)))))))
+            (cons ir-list irs) (xa-acr-a64-max-frame mf ir-list)
+            (if (null (car vdr)) dbg-drops (xa-rev-prepend (car vdr) dbg-drops))
+            (if (null (cdr vdr)) dbg-refs (xa-rev-prepend (cdr vdr) dbg-refs))))))))
 
 ;; Point the AArch64 `<pfx>alien_lib_shutdown` lifecycle wrapper at rt_acr_lib_shutdown when gate-p (every ACR library),
 ;; which stops and joins every ACR thread before the stock teardown (or fails closed with -1).
@@ -1057,10 +1234,12 @@
                   (cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod1) cmod0b))
                   (ra-tgt (xa-air-ra-target-a64))
                   (sv-m (xa-be-a64-compute-sv-lbls user-lfuncs fn-lbl-map))
-                  (ur (xa-acr-a64-obj-compile-user user-lfuncs fn-lbl-map data-map cmod0p preempt-p ra-tgt sv-m nil 0))
+                  (ur (xa-acr-a64-obj-compile-user user-lfuncs fn-lbl-map data-map cmod0p preempt-p ra-tgt sv-m nil 0 nil nil))
                   (cmod0c (nth 0 ur))
                   (u-irs (reverse (nth 1 ur)))
                   (mf (nth 2 ur))
+                  (u-dbg-drops (nth 3 ur))
+                  (u-dbg-refs (nth 4 ur))
                   (bclo-tbl (xa-air-rt-bclo-table))
                   (bclo-refs2 (xa-be-a64-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs opt-lmod cmod0c)))
                   (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs2 bclo-tbl nil))
@@ -1142,6 +1321,7 @@
                            (cons "main" exp-csyms)))
                   (opts (list (cons 'lib-p lib-p1) (cons 'lib-pfx pfx) (cons 'minos nil) (cons 'sdk nil)
                               (cons 'bss-lbls (cddr rt-split))))
+                  (_dbg-ok (xa-acr-a64-check-obj-scope-dbg u-dbg-drops u-dbg-refs code-all data-all (cddr rt-split) gdefs))
                   (bundle (xa-obj-mark-ro-ok (xa-be-a64-emit-obj-bundle code-all data-all (cadr rt-split) gdefs nil td1 opts))))
              (xa-acr-a64-obj-emit-fin bundle opt-rforms0 exts td1 apple-p ffi on-p user-lfuncs modf))))))))
 
@@ -1249,10 +1429,107 @@
                         (list 'adr-lbl 16 "xjtbl_1") (list 'ldr-rx 16 16 0 1) (list 'br 16)
                         (list 'lbl "xjtb_2") (list 'b "other_fn")
                         (list 'lbl "xjtb_3") (list 'ret))
-                  (xa-sb-put "xjtbl_1" (list "xjtb_2" "xjtb_3") (map)))))
-    (if (not (and (pairp p-ok) (car p-ok) (pairp dt-ok) (car dt-ok) (pairp jt-ok) (car jt-ok)))
+                  (xa-sb-put "xjtbl_1" (list "xjtb_2" "xjtb_3") (map))))
+         (dbg-ok (xa-acr-a64-st-dbg-cfg-cases)))
+    (if (not (and (pairp p-ok) (car p-ok) (pairp dt-ok) (car dt-ok) (pairp jt-ok) (car jt-ok) dbg-ok))
       (error "acr-a64-selftest: positive CFG check failed")
       t)))
+
+;; Assert that thunk `fn` raises an error whose text contains `want`.
+(def- xa-acr-a64-st-expect-err-sub (label want fn) !try
+  (let ((r (xa-try fn)))
+    (if (and (eq (at r 0) 'err) (fx>= (string-find (str (at r 1)) want 0) 0))
+      t
+      (error (cat "acr-a64-selftest: expected reject for " label)))))
+
+;; Positive + fail-closed `-g` debug marker CFG tests (intra-function flat/nested/jtbl + cross-function ELF & Obj).
+(def- xa-acr-a64-st-dbg-cfg-cases () !try
+  (let* ((dbg-ir (list (list 'lbl "f_dbg") (list 'bl "rt_acr_poll")
+                       (list 'lbl "xdbg_f_dbg_0_1") (list 'b "other_fn")))
+         (v-pos (xa-acr-a64-verify-user-ir "f_dbg" dbg-ir nil t t))
+         (_nog (xa-acr-a64-st-expect-cfg-err "dbg-lbl-rejected-without-g" "f_dbg" dbg-ir))
+         ;; Undefined external C symbol starting with xdbg_ stays accepted on both ELF and Obj scopes.
+         (ext-ir (list (list 'lbl "f_dbg_ext") (list 'bl "rt_acr_poll")
+                       (list 'lbl "xdbg_f_dbg_ext_0_1") (list 'bl "xdbg_ext_c") (list 'ret)))
+         (v-ext (xa-acr-a64-verify-user-ir "f_dbg_ext" ext-ir nil t t))
+         (_ext-elf (xa-acr-a64-check-elf-scope-dbg (car v-ext) (cdr v-ext) nil nil nil))
+         (_ext-obj (xa-acr-a64-check-obj-scope-dbg (car v-ext) (cdr v-ext) ext-ir nil nil nil))
+         ;; Intra-function cycle, address-taken, jump-table, and nested operand references fail closed.
+         (_cyc (xa-acr-a64-st-expect-err-sub "dbg-cyc" "debug marker label"
+                 (lambda () (xa-acr-a64-verify-user-ir "f_dbg_cyc"
+                              (list (list 'lbl "f_dbg_cyc") (list 'bl "rt_acr_poll")
+                                    (list 'lbl "xdbg_f_dbg_cyc_0_1") (list 'b "xdbg_f_dbg_cyc_0_1"))
+                              nil t t))))
+         (_adr (xa-acr-a64-st-expect-err-sub "dbg-adr" "debug marker label"
+                 (lambda () (xa-acr-a64-verify-user-ir "f_dbg_adr"
+                              (list (list 'lbl "f_dbg_adr") (list 'adr-lbl 0 "xdbg_f_dbg_adr_0_1")
+                                    (list 'bl "rt_acr_poll") (list 'ret)
+                                    (list 'lbl "xdbg_f_dbg_adr_0_1") (list 'b "other_fn"))
+                              nil t t))))
+         (_jt (xa-acr-a64-st-expect-err-sub "dbg-jt" "debug marker label"
+                (lambda () (xa-acr-a64-verify-user-ir "f_dbg_jt"
+                             (list (list 'lbl "f_dbg_jt") (list 'bl "rt_acr_poll")
+                                   (list 'adr-lbl 16 "xjtbl_1") (list 'ldr-rx 16 16 0 1) (list 'br 16)
+                                   (list 'lbl "xdbg_f_dbg_jt_0_1") (list 'b "other_fn"))
+                             (xa-sb-put "xjtbl_1" (list "xdbg_f_dbg_jt_0_1") (map)) t t))))
+         (_nest (xa-acr-a64-st-expect-err-sub "dbg-nested-op" "debug marker label"
+                  (lambda () (xa-acr-a64-verify-user-ir "f_dbg_nest"
+                               (list (list 'lbl "f_dbg_nest") (list 'bl "rt_acr_poll")
+                                     (list 'lbl "xdbg_f_dbg_nest_0_1")
+                                     (list 'nop (list 'reloc "xdbg_f_dbg_nest_0_1")) (list 'ret))
+                               nil t t))))
+         ;; Cross-function bypass (`f` jumps to `g`'s stripped `xdbg_g_0_1`) fails closed on BOTH ELF and Obj paths.
+         (xf-ir (list (list 'lbl "f_x") (list 'bl "rt_acr_poll") (list 'b "xdbg_g_0_1")))
+         (xg-ir (list (list 'lbl "g_x") (list 'bl "rt_acr_poll") (list 'lbl "xdbg_g_0_1") (list 'b "other_fn")))
+         (vf (xa-acr-a64-verify-user-ir "f_x" xf-ir nil t t))
+         (vg (xa-acr-a64-verify-user-ir "g_x" xg-ir nil t t))
+         (xdrops (xa-append-fast (car vf) (car vg)))
+         (xrefs (xa-append-fast (cdr vf) (cdr vg)))
+         (_xelf (xa-acr-a64-st-expect-err-sub "dbg-xfunc-elf" "debug marker label"
+                  (lambda () (xa-acr-a64-check-elf-scope-dbg xdrops xrefs nil nil nil))))
+         (_xelf-rel (xa-acr-a64-st-expect-err-sub "dbg-xchunk-rel" "debug marker label"
+                      (lambda () (xa-acr-a64-check-elf-scope-dbg xdrops nil
+                                   (list (list 0 nil (list (list 'b 0 "xdbg_g_0_1")) nil)) nil nil))))
+         (_xelf-dat (xa-acr-a64-st-expect-err-sub "dbg-xelf-data" "debug marker label"
+                      (lambda () (xa-acr-a64-check-elf-scope-dbg xdrops nil nil nil (list (list 'u64-lbl "xdbg_g_0_1"))))))
+         (_xobj (xa-acr-a64-st-expect-err-sub "dbg-xfunc-obj" "debug marker label"
+                  (lambda () (xa-acr-a64-check-obj-scope-dbg xdrops xrefs (xa-append-fast xf-ir xg-ir) nil nil nil))))
+         (_xobj-dat (xa-acr-a64-st-expect-err-sub "dbg-xobj-data" "debug marker label"
+                      (lambda () (xa-acr-a64-check-obj-scope-dbg xdrops nil xg-ir (list (list 'u64-lbl "xdbg_g_0_1")) nil nil))))
+         (_xobj-gd (xa-acr-a64-st-expect-err-sub "dbg-xobj-gdef" "debug marker label"
+                     (lambda () (xa-acr-a64-check-obj-scope-dbg xdrops nil xg-ir nil nil (list (cons "sym" "xdbg_g_0_1"))))))
+         ;; Duplicate stripped markers (zero references): intra-function, cross-function ELF & Obj, BSS, and entry clash.
+         (_dup-fn (xa-acr-a64-st-expect-err-sub "dbg-dup-fn" "duplicate debug marker label"
+                    (lambda () (xa-acr-a64-verify-user-ir "f_dup"
+                                 (list (list 'lbl "f_dup") (list 'bl "rt_acr_poll")
+                                       (list 'lbl "xdbg_dup") (list 'nop)
+                                       (list 'lbl "xdbg_dup") (list 'b "other_fn"))
+                                 nil t t))))
+         (_dup-xelf (xa-acr-a64-st-expect-err-sub "dbg-dup-xelf" "duplicate debug marker label"
+                      (lambda () (xa-acr-a64-check-elf-scope-dbg (list "xdbg_dup" "xdbg_dup") nil nil nil nil))))
+         (_dup-xchunk (xa-acr-a64-st-expect-err-sub "dbg-dup-xchunk" "duplicate debug marker label"
+                        (lambda () (xa-acr-a64-check-elf-scope-dbg (list "xdbg_dup") nil
+                                     (list (list 0 nil nil (list (cons "xdbg_dup" 4)))
+                                           (list 0 nil nil (list (cons "xdbg_dup" 8))))
+                                     nil nil))))
+         (_dup-xobj (xa-acr-a64-st-expect-err-sub "dbg-dup-xobj" "duplicate debug marker label"
+                      (lambda () (xa-acr-a64-check-obj-scope-dbg (list "xdbg_dup" "xdbg_dup") nil nil nil nil nil))))
+         (_dup-xbss (xa-acr-a64-st-expect-err-sub "dbg-dup-xbss" "duplicate debug marker label"
+                      (lambda () (xa-acr-a64-check-obj-scope-dbg (list "xdbg_dup") nil
+                                   (list (list 'lbl "f_b") (list 'bl "rt_acr_poll") (list 'lbl "xdbg_dup") (list 'ret))
+                                   nil (put (map) "xdbg_dup" 0) nil))))
+         (_dup-kept (xa-acr-a64-st-expect-err-sub "dbg-dup-kept-entry" "debug marker label"
+                      (lambda () (let ((ve (xa-acr-a64-verify-user-ir "xdbg_dup"
+                                             (list (list 'lbl "xdbg_dup") (list 'bl "rt_acr_poll") (list 'ret))
+                                             nil t t))
+                                       (vs (xa-acr-a64-verify-user-ir "g_dup"
+                                             (list (list 'lbl "g_dup") (list 'bl "rt_acr_poll")
+                                                   (list 'lbl "xdbg_dup") (list 'ret))
+                                             nil t t)))
+                                   (xa-acr-a64-check-elf-scope-dbg
+                                     (xa-append-fast (car ve) (car vs))
+                                     (xa-append-fast (cdr ve) (cdr vs)) nil nil nil))))))
+    (and (pairp v-pos) (pairp v-ext))))
 
 ;; Verify AArch64 inline preemption fast-path acceptance and fail-closed mutation rejection.
 (def- xa-acr-a64-st-inline-poll () !try
