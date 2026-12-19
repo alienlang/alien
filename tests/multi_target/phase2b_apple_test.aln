@@ -368,8 +368,18 @@
     "         (ds (sys-readdir d))\n"
     "         (_w (write-file f \"x\"))\n"
     "         (_a (append-file f \"y\"))\n"
+    "         (fd (fd-open f 86 420))\n"
+    "         (_pw (if (fx>= fd 0) (fd-pwrite fd \"hello\" 0) 0))\n"
+    "         (sz (if (fx>= fd 0) (fd-size fd) 0))\n"
+    "         (rd (if (fx>= fd 0) (fd-pread fd 5 0) \"\"))\n"
+    "         (_tr (if (fx>= fd 0) (fd-ftruncate fd 3) 0))\n"
+    "         (_fl (if (fx>= fd 0) (fd-flock fd 2) 0))\n"
+    "         (_un (if (fx>= fd 0) (fd-flock fd 8) 0))\n"
+    "         (_ds (if (fx>= fd 0) (fd-fdatasync fd) 0))\n"
+    "         (_cl (if (fx>= fd 0) (fd-close fd) 0))\n"
+    "         (_sd (fd-fsync-dir d))\n"
     "         (_u (sys-unlink f)))\n"
-    "    (fx+ (if (null st) 0 1) (len ds))))\n"
+    "    (fx+ (fx+ (if (null st) 0 1) (len ds)) (fx+ sz (len rd)))))\n"
     "(def p2b-anode ((port i64)) -> i64 (!net !actors)\n"
     "  (if (null (node-listen 7 port)) 0 1))\n"
     "(export-c \"p2b_aw\" p2b-aw ((n i64)) -> i64)\n"
@@ -505,7 +515,8 @@
         "_pthread_cond_timedwait_relative_np" "_pthread_cond_broadcast" "_pthread_attr_init"
         "_pthread_attr_setstacksize" "_pthread_key_create" "_kevent" "_kqueue" "_openat" "_unlinkat" "_posix_spawn"
         "_posix_spawnattr_init" "_posix_spawn_file_actions_init" "_accept" "_bind" "_listen" "_socket" "_fcntl"
-        "_close" "_stat" "_lstat" "_fstat" "_poll" "_shutdown" "_pipe"))
+        "_close" "_stat" "_lstat" "_fstat" "_poll" "_shutdown" "_pipe"
+        "_ftruncate" "_fsync" "_flock"))
 
 ;; True when the last instruction of a non-empty chunk terminates control flow (no fall-through to next label).
 (def- p2b-term-p ((ins (list str))) -> bool
@@ -1353,8 +1364,12 @@
                       (p2b-has-p uat "#0x64") (p2b-has-p uat "#0x200") (p2b-has-p uat "; =128"))))
            (s9 (p2b-check s8 "audit H5: Apple pipe2 bridge applies O_CLOEXEC (bit 19) and O_NONBLOCK (bit 11) to both fds"
                  (and b-racr (p2b-has-p pip "#0x13,") (p2b-has-p pip "#0xb,"))))
+           ;; Darwin fd-* bridges: pread/pwrite/ftruncate/fsync/fdatasync/flock bind real libSystem symbols (no -ENOSYS).
+           (s9b (p2b-check s9 "audit fd-PAL: Apple fd-pread/pwrite/ftruncate/fdatasync/fsync-dir/flock import real libSystem symbols"
+                  (and b-dlib (p2b-all-p n-dlib (list "_pread\n" "_pwrite\n" "_ftruncate\n" "_fsync\n" "_flock\n"))
+                       (fx>= (len (p2b-chunks-with c-dlib "BRANCH26\t_fsync\n" nil)) 2))))
            ;; M1: every int-returning libSystem call is sign-extended before its result is tested.
-           (s10 (p2b-check s9 "audit M1: every int-returning libSystem / pthread call site is sign-extended (sxtw xN, w0)"
+           (s10 (p2b-check s9b "audit M1: every int-returning libSystem / pthread call site is sign-extended (sxtw xN, w0)"
                   (and b-ilib b-dlib b-racr
                        (p2b-sxtw-all-p (s/split-lines d-ilib) (p2b-int-syms) 0 10)
                        (p2b-sxtw-all-p (s/split-lines d-dlib) (p2b-int-syms) 0 10)
