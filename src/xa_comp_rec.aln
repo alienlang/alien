@@ -1244,7 +1244,7 @@
           (vec (vec-ref pm 0) (vec-ref pm 1) (vec-ref pm 2) spm (or (fx<= (vec-len av) 4) (vec-ref av 4))))))))
 
 ;; Accumulate SSA variable uses only for candidate names in `want-m` (zero puts for non-candidates).
-(def- xa-air-brs-ucnt-ops (ops want-m uses-m)
+(def- xa-air-brs-ucnt-ops (ops want-m (uses-m !map)) -> !map
   (if (null ops)
     uses-m
     (let* ((op (car ops)) (tg (if (pairp op) (car op) nil)))
@@ -1258,7 +1258,7 @@
         (t (xa-air-brs-ucnt-ops (cdr ops) want-m uses-m))))))
 
 ;; Build a candidate-only use-count map across `blocks[b..nb)` instructions `is[i..ni)` and terminators.
-(def- xa-air-brs-count-uses-blks ((blocks vec) (b i64) (nb i64) is (i i64) (ni i64) want-m uses-m)
+(def- xa-air-brs-count-uses-blks ((blocks vec) (b i64) (nb i64) is (i i64) (ni i64) want-m (uses-m !map)) -> !map
   (cond
     ((fx< i ni)
      (xa-air-brs-count-uses-blks blocks b nb is (fx+ i 1) ni want-m
@@ -1270,7 +1270,7 @@
          (if (null tm) uses-m (xa-air-brs-ucnt-ops (vec-ref tm 2) want-m uses-m)))))))
 
 ;; Collect dst names of 0-param 1-inst hoistable `h.const` jump blocks into `acc` (only names `uses-m` queries).
-(def- xa-air-brs-const-dsts ((blocks vec) (i i64) (nb i64) acc)
+(def- xa-air-brs-const-dsts ((blocks vec) (i i64) (nb i64) (acc !map)) -> !map
   (if (fx>= i nb) acc
     (let* ((b (vec-ref blocks i)) (tm (vec-ref b 5)) (insv (vec-ref b 4))
            (hit (and (null (vec-ref b 3)) (not (null tm))
@@ -1285,8 +1285,10 @@
   (let ((nb (vec-len blocks)))
     (if (or (fx<= rem 0) (fx< nb 2) (not (xa-air-brs-has-cand-p blocks bidx 0 nb)))
       (cons any-chg (if any-chg (xa-air-opt-rebuild-fn-bi fn0 blocks bidx) fn0))
-      (let* ((want-m (xa-air-brs-const-dsts blocks 0 nb (map)))
-             (uses-m (if (fx> (map-len want-m) 0) (xa-air-brs-count-uses-blks blocks 0 nb nil 0 0 want-m (map)) (map)))
+      (let* (((wm0 !map) (map))
+             (want-m (xa-air-brs-const-dsts blocks 0 nb wm0))
+             ((um0 !map) (map))
+             (uses-m (if (fx> (map-len want-m) 0) (xa-air-brs-count-uses-blks blocks 0 nb nil 0 0 want-m um0) um0))
              (tk (if (null taken) (cons (xa-air-fn-params fn0) (xa-air-fn-valtbl fn0)) taken))
              (res (xa-air-brs-rewrite-blks blocks 0 nb bidx uses-m
                     (list (map) (map) (map) (list 0 (map) (map)) (map)) 0 tk nil nil)))
@@ -1318,7 +1320,7 @@
                    ((not (eq f2 f1)) f2)
                    (o2-or-w (xa-air-opt-l-fn-core f2))
                    (t (xa-air-opt-l-gvn-tidy f2)))))
-        (if (and (not o2-or-w) (eq f3 f1))
+        (if (eq f3 f1)
           f3
           (let ((r2 (xa-air-opt-br-select-loop f3 (xa-air-fn-blocks f3) (xa-air-fn-blkidx f3) nil 2 nil)))
             (if (car r2) (xa-air-opt-r12-unbox-fix-sel-fn (cdr r2)) (cdr r2))))))))
@@ -2401,6 +2403,75 @@
   (cond ((null fns) nil)
         ((let ((at (xa-air-fn-attrs (car fns)))) (and (xa-air-v-has-attr-p at "loop-opt") (not (xa-air-v-has-attr-p at "opt-size")))) t)
         (t (xa-air-any-o2-non-size-p (cdr fns)))))
+;; Audited non-raising, strictly single-`val`-returning fixed-GPR-arg (`<= 4` args) runtime routines eligible for
+;; `call.rt` + `ret` -> `tailcall.rt` sibling tail-call promotion on native targets. Reuses the exact proven
+;; non-raising `xa-be-x64-tco-rt-ok-p` set so raising helpers (`rt_str_range_to_sym*`, `rt_str_range_to_str`,
+;; `rt_str_append2`, `rt_b_substring`, `rt_b_*_vec_set`, ...) stay calls and preserve caller frames in backtraces.
+(def- xa-air-opt-l-tcrt-rt-ok-p (cn)
+  (xa-be-x64-tco-rt-ok-p cn))
+
+;; True when every argument in `cargs` has type `"val"` or `"i64"` and there are at most 4 arguments (GPR-only on SysV/Win64/AArch64).
+(def- xa-air-opt-l-tcrt-args-ok-p (cargs valtbl (n i64)) -> bool
+  (cond
+    ((fx> n 4) nil)
+    ((null cargs) t)
+    (t
+     (let ((ty (xa-air-v-op-type (car cargs) valtbl)))
+       (if (or (equal ty "val") (equal ty "i64"))
+         (xa-air-opt-l-tcrt-args-ok-p (cdr cargs) valtbl (fx+ n 1))
+         nil)))))
+
+;; Slice instruction vector `iv[0..n)` into a fresh vector (dropping the promoted trailing `call.rt`).
+(def- xa-air-opt-l-tcrt-prefix (iv (i i64) (n i64) acc)
+  (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
+    (xa-air-opt-l-tcrt-prefix iv (fx+ i 1) n (cons (vec-ref iv i) acc))))
+
+;; Promote trailing `dst = call.rt <rt>(a0..ak); ret dst` into `tailcall.rt <rt>(a0..ak)` across blocks `b..nb-1`.
+(def- xa-air-opt-l-tcrt-blks ((blks vec) (b i64) (nb i64) valtbl chg acc)
+  (if (fx>= b nb)
+    (cons chg (if chg (xa-air-list-to-vec (reverse acc)) blks))
+    (let* ((blk (vec-ref blks b))
+           (tm (xa-air-blk-term blk))
+           (iv (xa-air-blk-insts blk))
+           (ni (vec-len iv))
+           (targs (if (and (not (null tm)) (fx> ni 0) (equal (str (xa-air-term-op tm)) "ret")) (xa-air-term-args tm) nil))
+           (ret-nm (if (and (pairp targs) (null (cdr targs)) (eq (xa-air-v-op-tag (car targs)) 'var))
+                     (xa-air-v-op-arg1 (car targs)) nil))
+           (ins (if (null ret-nm) nil (vec-ref iv (fx- ni 1))))
+           (ds (if (and (not (null ins)) (equal (str (xa-air-inst-op ins)) "call.rt")) (xa-air-inst-dsts ins) nil))
+           (iargs (if (and (pairp ds) (null (cdr ds)) (equal (xa-air-v-dst-name (car ds)) ret-nm)
+                           (equal (str (xa-air-v-param-type (car ds))) "val"))
+                    (xa-air-inst-args ins) nil))
+           (cn (if (and (pairp iargs) (eq (xa-air-v-op-tag (car iargs)) 'imm-sym)) (str (xa-air-v-op-arg1 (car iargs))) nil))
+           (iat (if (null cn) nil (xa-air-inst-attrs ins)))
+           (ok (and (not (null cn)) (xa-air-opt-l-tcrt-rt-ok-p cn)
+                    (null (xa-air-v-get-attr iat "abi")) (null (xa-air-v-get-attr iat "ret-guard"))
+                    (xa-air-opt-l-tcrt-args-ok-p (cdr iargs) valtbl 0))))
+      (if ok
+        (let ((nb1 (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                     (xa-air-opt-l-tcrt-prefix iv 0 (fx- ni 1) nil)
+                     (xa-air-mk-term "tailcall.rt" iargs (xa-air-term-src tm) iat)
+                     (xa-air-blk-attrs blk))))
+          (xa-air-opt-l-tcrt-blks blks (fx+ b 1) nb valtbl t (cons nb1 acc)))
+        (xa-air-opt-l-tcrt-blks blks (fx+ b 1) nb valtbl chg (cons blk acc))))))
+
+;; Promote tail-position single-`val` fixed-arg `call.rt` + `ret` sequences to `tailcall.rt` on native functions so
+;; register allocation drops call-clobber interference and enables zero-callee-save frameless fast paths.
+(def xa-air-opt-l-tailcall-rt-fn (fn)
+  (let* ((rs (xa-air-fn-rets fn))
+         (at (xa-air-fn-attrs fn))
+         (blks (xa-air-fn-blocks fn))
+         (nb (vec-len blks)))
+    (if (or (not (and (pairp rs) (null (cdr rs)) (equal (str (car rs)) "val")))
+            (xa-air-v-has-attr-p at "sandbox") (xa-air-v-has-attr-p at "tgt-wasm")
+            (xa-air-v-has-attr-p at "tgt-a64") (xa-air-v-has-attr-p at "noguard")
+            (xa-air-v-has-attr-p at "no-tc") (xa-air-v-has-attr-p at "raw-mv")
+            (xa-air-v-has-attr-p at "raw-f64-v2") (xa-air-v-has-attr-p at "var-results")
+            (xa-air-v-has-attr-p at "isr") (xa-air-opt-has-handler-p blks 0 nb))
+      fn
+      (let ((r (xa-air-opt-l-tcrt-blks blks 0 nb (xa-air-fn-valtbl fn) nil nil)))
+        (if (car r) (xa-air-opt-rebuild-fn fn (cdr r)) fn)))))
+
 ;; True when `fns` targets native x86-64 (neither AArch64 nor Wasm32).
 (def- xa-air-fns-x64-tgt-p (fns)
   (if (null fns) nil

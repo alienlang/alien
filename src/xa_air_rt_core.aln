@@ -445,6 +445,10 @@
             (hp-set new_hp)
             (hl-set to_e)))))
 
+    ;; Clear TC L1 symbol intern caches strictly within [TC+81920..114688):
+    ;; C1 1..7B = TC+81920..98304 (16384 B); C2 8..16B = TC+98304..106496 (8192 B);
+    ;; C3 17..32B = TC+106496..114688 (128 x 64 B = 8192 B). Must end strictly at TC+114688
+    ;; because ACR scheduler TC steal/peer-stall snapshots occupy TC+114688..122880.
     (routine "rt_sym_cache_clr" ((tc i64)) -> ()
       (attrs noguard)
       (let ((scp ptr (i64->ptr (+ tc 73712))))
