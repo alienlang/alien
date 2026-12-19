@@ -4265,6 +4265,11 @@
           (tail (rep-str (- w 1) " (State-flag s)" nil)))
       (cat "(" op " " inner tail ")"))))
 
+;; Build n sibling v-text nodes with distinct literal keys to test the <= 64 VNode JVM method-size cap (Sol R6).
+(def- mk-many-vtexts ((n i64) (acc (list str))) -> str
+  (if (<= n 0) (bytes-concat acc)
+    (mk-many-vtexts (- n 1) (cons (cat " (v-text " (str (+ n 10)) " (default-style) \"x\")") acc))))
+
 ;; Build k right-nested str-cat copies of atom to probe pre-flattening C frame-arena exhaustion (Sol H2b/L1).
 (def- mk-right-cat ((k i64) (atom str)) -> str
   (if (<= k 1) atom (cat "(str-cat " atom " " (mk-right-cat (- k 1) atom) ")")))
@@ -4300,11 +4305,11 @@
                        (str-contains? fb-ui "Modifier.fillMaxSize().background("))
                   "wave3 r2/r3 seal: flat-init whole-State + fillMaxWidth/Height + root LTR + ZStack stretch"))
          (_ (need (and (not (null fb-sw0))
-                       (str-contains? fb-sw "Spacer().frame(maxWidth: .infinity, minHeight: 20, maxHeight: 20, alignment: .topLeading)")
+                       (str-contains? fb-sw "Color.clear.frame(width: 0, height: 0).frame(maxWidth: .infinity, minHeight: 20, maxHeight: 20, alignment: .topLeading)")
                        (not (str-contains? fb-sw "maxWidth: .infinity, height:"))
                        (str-contains? fb-sw ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background(")
                        (str-contains? fb-sw ".environment(\\.layoutDirection, .leftToRight)"))
-                  "wave3 r2/r3 seal: SwiftUI exact flexible frame + ZStack stretch + root LTR"))
+                  "wave3 r2/r3/r6 seal: SwiftUI exact flexible frame + non-expanding Color.clear spacer + ZStack stretch + root LTR"))
          (fbi (str-find-idx fb-ui "private data class FlatBugDirectState" 0))
          (_ (run-ok (list "mkdir" "-p" (cat dd "/fb_kt")) "mkdir fb_kt"))
          (fb-non-ui (write-kt-except (cat dd "/fb_kt") fb-kt "FlatBugUi.kt"))
@@ -4389,8 +4394,17 @@
          (rs-sw (if (null rs-sw0) "" rs-sw0))
          (_ (need (and (str-contains? rs-ui "Spacer(modifier = Modifier.fillMaxSize().background(")
                        (not (null rs-sw0))
-                       (str-contains? rs-sw "Spacer().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background("))
-                  "wave3 r4 seal: root v-spacer stretches to full screen on Compose & SwiftUI"))
+                       (str-contains? rs-sw "Color.clear.frame(width: 0, height: 0).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background("))
+                  "wave3 r4/r6 seal: root v-spacer stretches to full screen on Compose & SwiftUI"))
+         ;; 2c. Unstretched decorated v-spacer inside fixed al=0 ZStack stays 0x0 on SwiftUI (Opus R6 L1)
+         (dsp-src (cat "(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (e Event)) (cons s nil))\n"
+                       "(def view ((s State)) (v-zstack 1 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) (vec (v-zstack 2 (make-style 3200 1600 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) (vec (v-node 11 3 (vec (make-prop 1 4278190335)) nil nil (default-style) nil))))))\n"))
+         (dsp-sw0 (dn/aot-compile-swift-direct-eject dsp-src (nc/make-swiftemitopts "DecSp" t nil 2 63)))
+         (dsp-sw (if (null dsp-sw0) "" dsp-sw0))
+         (_ (need (and (not (null dsp-sw0))
+                       (str-contains? dsp-sw "Color.clear.frame(width: 0, height: 0).background(")
+                       (not (str-contains? dsp-sw "Spacer()")))
+                  "wave3 r6 seal: SwiftUI unstretched decorated v-spacer uses 0x0 Color.clear instead of greedy Spacer()"))
          ;; 3. Swift 6 exact two-overload frame() + 5-deep binary if-in-str-cat + 63-deep nested (and) (64 leaves) + empty (and)
          (nt-src (cat "(struct State (flag bool))\n(def init () -> State (make-State t))\n(def update ((s State) (e Event)) (cons s nil))\n"
                       "(def view ((s State))\n"
@@ -4471,7 +4485,7 @@
                        "        (make-style 800 800 0 536870911 0 536870911 16 16 16 16 0 0 1 -1 3 0 255) nil)\n"
                        "      (v-hstack 4 (make-style -1 480 0 536870911 0 536870911 0 0 0 0 32 0 1 -1 0 0 255 0) (vec\n"
                        "        (v-node 4 5 (vec (make-prop 100 \"light\") (make-prop 4 300)) nil nil (default-style) nil)))\n"
-                       "      (v-lazy-list 6 (make-style -1 1600 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) 12 (State-n s) 160 2 2 0 0 0))))))\n"
+                       "      (v-lazy-list 6 (make-style 1600 1600 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) 12 (State-n s) 160 2 2 0 0 0))))))\n"
                        "(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"r\"))\n"))
          (sty-sw0 (dn/aot-compile-swift-direct-eject sty-src (nc/make-swiftemitopts "Sty" t nil 2 63)))
          (sty-sw (if (null sty-sw0) "" sty-sw0))
@@ -4683,13 +4697,13 @@
                              "public enum LayoutDir { case leftToRight, rightToLeft }\n"
                              "public struct EnvVals { public var layoutDirection: LayoutDir = .leftToRight }\n"
                              "public struct NeverView: View { public var body: NeverView { self } }\n"
-                             "extension View { public func frame(maxWidth: Double = 0, minHeight: Double = 0, maxHeight: Double = 0, alignment: Align = .topLeading) -> NeverView { NeverView() }; public func environment<V>(_ kp: WritableKeyPath<EnvVals, V>, _ v: V) -> NeverView { NeverView() } }\n"
+                             "extension View { public func frame(width: Double? = nil, height: Double? = nil, alignment: Align = .topLeading) -> NeverView { NeverView() }; public func frame(maxWidth: Double = 0, minHeight: Double = 0, maxHeight: Double = 0, alignment: Align = .topLeading) -> NeverView { NeverView() }; public func environment<V>(_ kp: WritableKeyPath<EnvVals, V>, _ v: V) -> NeverView { NeverView() } }\n"
                              "@resultBuilder public struct VB { public static func buildBlock(_ xs: any View...) -> NeverView { NeverView() }; public static func buildEither(first: any View) -> NeverView { NeverView() }; public static func buildEither(second: any View) -> NeverView { NeverView() } }\n"
                              "public enum FontWeight { case ultraLight, thin, light, regular, medium, semibold, bold, heavy, black }\n"
                              "public enum FontStyle { case system(size: Double, weight: FontWeight = .regular) }\n"
                              "public enum Align { case leading, top, topLeading, topTrailing }\n"
                              "public enum ColorSpace { case sRGB }\n"
-                             "public struct Color { public init(_ cs: ColorSpace, red: Double, green: Double, blue: Double, opacity: Double) {} }\n"
+                             "public struct Color: View, Sendable { public static let clear = Color(.sRGB, red: 0, green: 0, blue: 0, opacity: 0); public init(_ cs: ColorSpace, red: Double, green: Double, blue: Double, opacity: Double) {}; public var body: NeverView { NeverView() } }\n"
                              "public struct LocalizedStringKey: ExpressibleByStringLiteral { public init(stringLiteral: String) {} }\n"
                              "public struct Text: View { public init(_ k: LocalizedStringKey) { swOut.append(\"LOCALIZED_BUG\") }; public init(verbatim s: String) { swOut.append(s) }; public func font(_ f: FontStyle) -> Text { self }; public func foregroundStyle(_ c: Color) -> NeverView { NeverView() }; public var body: NeverView { NeverView() } }\n"
                              "public struct Spacer: View { public init() {}; public var body: NeverView { NeverView() } }\n"
@@ -4720,6 +4734,7 @@
          (alt18 (mk-alt-bool 18 2 t))
          (alt28 (mk-alt-bool 28 64 t))
          (wide-bool (cat "(or " (rep-str 5 (cat " " (mk-flat-and 64 nil)) nil) ")"))
+         (many65 (mk-many-vtexts 64 nil))
          (neg-cases
            (list
              ;; 0: listId == 0
@@ -4779,7 +4794,13 @@
              ;; 27 (Sol R5): wide shallow (or (and 64) x 5) = 320 leaves exceeds single-expr 256-node cap
              (cat "(struct State (flag bool))\n(def init () -> State (make-State t))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) (if " wide-bool " \"ok\" \"bad\")))\n")
              ;; 28 (Sol R5): stretched auto-height lazy list inside fixed h=4336 box exceeds 255*17 Q4 limit statically
-             "(struct State (n i64))\n(def init () -> State (make-State 1000))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-box 1 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) (vec (v-box 2 (make-style 3200 4336 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (vec (v-lazy-list 3 (default-style) 1 (State-n s) 17 0 0 0 0 0))))))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"row\"))\n"))
+             "(struct State (n i64))\n(def init () -> State (make-State 1000))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-box 1 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) (vec (v-box 2 (make-style 3200 4336 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (vec (v-lazy-list 3 (default-style) 1 (State-n s) 17 0 0 0 0 0))))))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"row\"))\n"
+             ;; 29 (Opus R6 M1): sole auto-width v-lazy-list inside v-hstack has C width 0 (must fail closed)
+             "(struct State (n i64))\n(def init () -> State (make-State 5))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-hstack 1 (default-style) (vec (v-lazy-list 2 (default-style) 3 (State-n s) 640 1 1 0 0 0))))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"r\"))\n"
+             ;; 30 (Opus R6 M1): auto-width v-lazy-list inside al=0 v-zstack has C width 0 (must fail closed)
+             "(struct State (n i64))\n(def init () -> State (make-State 5))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-zstack 1 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) (vec (v-lazy-list 2 (make-style -1 1600 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) 3 (State-n s) 160 1 1 0 0 0))))\n(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"r\"))\n"
+             ;; 31 (Sol R6 H1): 65-VNode screen exceeds <= 64 VNode cap (prevents JVM 64 KB MethodTooLargeException in DirectView)
+             (cat "(struct State (n i64))\n(def init () -> State (make-State 0))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-box 1 (default-style) (vec" many65 ")))\n")))
          (_ (check-w3-neg-cases neg-cases 0)))
     0))
 
