@@ -955,6 +955,53 @@
              (not (is-ok (ctx/otel-parse-traceparent tp-v01-del)))
              (not (is-ok (ctx/otel-traceparent-to-ctx tp-v01-del t))))))))
 
+;; Verify PbBatchCache multi-span fast paths and fallbacks match per-span canonical encoding byte-for-byte.
+(def- test-batch-cache-parity () -> bool
+  (let* ((tid16 "0123456789abcdef")
+         (sid8 "01234567")
+         (pid0 (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0)
+                    (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 0)))))))))
+         (pid1 "ABCDEFGH")
+         (pid2 "IJKLMNOP")
+         (u1 (pw/make-otelu64 395812094 908722176))
+         (u2 (pw/make-otelu64 395812094 908972176))
+         (res0 (pw/make-otelresource (vec (pw/make-otelattr "service.name" (pw/OVStr "svc"))) 0))
+         (sc0 (pw/make-otelscope "sc" "1.0" (vec) 0))
+         (schema "https://opentelemetry.io/schemas/1.26.0")
+         (env (pw/otel-pb-trace-env-new res0 sc0 schema))
+         (mk4 (lambda ((p str) (ts str) (nm str) (kind i64) (sc i64) (fl i64) (v3 pw/OtelVal))
+                (pw/make-otelrawspan tid16 sid8 p fl t t kind sc "" ts nm u1 u2 0 0 0
+                  (vec (pw/make-otelattr "http.request.method" (pw/OVStr "GET"))
+                       (pw/make-otelattr "url.path" (pw/OVStr "/api/v1/orders"))
+                       (pw/make-otelattr "http.response.status_code" (pw/OVInt64 (pw/make-otelu64 0 200)))
+                       (pw/make-otelattr "net.peer.port" v3))
+                  (vec) (vec))))
+         ;; Batch 1: mixed 4-attr spans exercising 1B varint (<128), 2B varint (>=128), cached pid, different pid, scode=0, and miss.
+         (b1 (vec (mk4 pid0 "congo=t61rcWkgMzE" "GET /api/v1/orders" 2 1 1 (pw/OVInt64 (pw/make-otelu64 0 443)))
+                  (mk4 pid1 "congo=t61rcWkgMzE" "GET /api/v1/orders" 2 1 1 (pw/OVInt64 (pw/make-otelu64 0 80)))
+                  (mk4 pid1 "congo=t61rcWkgMzE" "GET /api/v1/orders" 2 1 1 (pw/OVInt64 (pw/make-otelu64 0 8443)))
+                  (mk4 pid2 "congo=t61rcWkgMzE" "GET /api/v1/orders" 2 0 1 (pw/OVInt64 (pw/make-otelu64 0 9000)))
+                  (mk4 pid1 "other=1" "POST /x" 3 1 0 (pw/OVStr "dyn"))))
+         (w1-fast (pw/otel-pb-encode-trace-request res0 sc0 b1 schema))
+         (w1-ref (pw/otel-pb-trace-env-wrap env
+                   (cat (pw/otel-pb-encode-span-field (at b1 0))
+                     (cat (pw/otel-pb-encode-span-field (at b1 1))
+                       (cat (pw/otel-pb-encode-span-field (at b1 2))
+                         (cat (pw/otel-pb-encode-span-field (at b1 3))
+                              (pw/otel-pb-encode-span-field (at b1 4))))))))
+         ;; Batch 2: all-4-static OVStr match (-2 path) + type change to OVInt64 on same key k3.
+         (b2 (vec (mk4 pid1 "congo=t61rcWkgMzE" "GET /api/v1/orders" 2 1 1 (pw/OVStr "static"))
+                  (mk4 pid1 "congo=t61rcWkgMzE" "GET /api/v1/orders" 2 1 1 (pw/OVStr "static"))
+                  (mk4 pid1 "congo=t61rcWkgMzE" "GET /api/v1/orders" 2 1 1 (pw/OVInt64 (pw/make-otelu64 0 500)))))
+         (w2-fast (pw/otel-pb-encode-trace-request res0 sc0 b2 schema))
+         (w2-ref (pw/otel-pb-trace-env-wrap env
+                   (cat (pw/otel-pb-encode-span-field (at b2 0))
+                     (cat (pw/otel-pb-encode-span-field (at b2 1))
+                          (pw/otel-pb-encode-span-field (at b2 2)))))))
+    (and
+      (chk "batch-cache-mixed-4attr-byte-parity" (equal w1-fast w1-ref))
+      (chk "batch-cache-all4-static-and-type-switch-parity" (equal w2-fast w2-ref)))))
+
 ;; Entrypoint executing all Wave 1 Lane A pure lib/otel unit tests.
 (def main () -> i64
   (if (and (test-context-traceparent)
@@ -966,6 +1013,7 @@
            (test-facade-and-web-parity)
            (test-audit-regressions)
            (test-perf-audit-regressions)
-           (test-round2-audit-regressions))
+           (test-round2-audit-regressions)
+           (test-batch-cache-parity))
     0
     1))
