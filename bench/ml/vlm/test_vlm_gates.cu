@@ -1,7 +1,8 @@
 /* Gate C & Edge-Case Native CUDA Verification Suite (GPU 0 only).
  * Covers:
  *  - SigLIP native CUDA suite: smart_resize (19x19->84x84, 1x100->28x560), create-time
- *    one-over-cap rejection (max_media_items=65, max_batch=9), zero-H/W & 16x4096x4096 rejection,
+ *    config validation rejection (max_media_items=65, max_batch=9, tie_word_emb=2, min_pixels=0),
+ *    zero-H/W, SigLIP required_encode_bytes H_in=0, & 16x4096x4096 rejection,
  *    cudaMalloc pointer mis-tagged VLM_MEM_HOST rejection, live cudaMalloc & cudaMallocAsync pool
  *    H2D/D2H encode, 2-mapping read-only VMM input, writable VMM rejection (VLM_ERR_UNSUPPORTED),
  *    denied second VMM mapping & denied interior VMM subspan at seg_base+16, second-thread
@@ -39,14 +40,26 @@ int main(int argc, char **argv) {
     CHECK(vlm_smart_resize(1024, 1536, 3136, 12845056, &ho, &wo) == VLM_OK && ho == 1036 && wo == 1540, "smart_resize 1024x1536");
     CHECK(vlm_smart_resize(0, 100, 3136, 12845056, &ho, &wo) == VLM_ERR_INVALID_ARG, "smart_resize h=0 rejected");
 
-    /* 2. Create-time vlm_validate_config one-over-cap rejection */
+    /* 2. Create-time vlm_validate_config rejection (caps, tie_word_emb, min_pixels) */
     {
         VlmModelConfig bad = vlm_preset_qwen25_vl_7b(VLM_PREC_BF16);
         bad.max_media_items = 65u;
         VlmEngine *e = nullptr;
-        CHECK(vlm_engine_create(0, &bad, nullptr, &e, &err) == VLM_ERR_INVALID_ARG && !e, "max_media_items=65 rejected");
+        CHECK(!vlm_validate_config(&bad) &&
+              vlm_engine_create(0, &bad, nullptr, &e, &err) == VLM_ERR_INVALID_ARG &&
+              !e && strstr(err.msg, "vlm_validate_config") != nullptr, "max_media_items=65 rejected");
         bad = vlm_preset_qwen25_vl_7b(VLM_PREC_BF16); bad.max_batch = 9u;
-        CHECK(vlm_engine_create(0, &bad, nullptr, &e, &err) == VLM_ERR_INVALID_ARG && !e, "max_batch=9 rejected");
+        CHECK(!vlm_validate_config(&bad) &&
+              vlm_engine_create(0, &bad, nullptr, &e, &err) == VLM_ERR_INVALID_ARG &&
+              !e && strstr(err.msg, "vlm_validate_config") != nullptr, "max_batch=9 rejected");
+        bad = vlm_preset_qwen25_vl_7b(VLM_PREC_BF16); bad.tie_word_emb = 2u;
+        CHECK(!vlm_validate_config(&bad) &&
+              vlm_engine_create(0, &bad, nullptr, &e, &err) == VLM_ERR_INVALID_ARG &&
+              !e && strstr(err.msg, "vlm_validate_config") != nullptr, "tie_word_emb=2 rejected");
+        bad = vlm_preset_qwen25_vl_7b(VLM_PREC_BF16); bad.min_pixels = 0u;
+        CHECK(!vlm_validate_config(&bad) &&
+              vlm_engine_create(0, &bad, nullptr, &e, &err) == VLM_ERR_INVALID_ARG &&
+              !e && strstr(err.msg, "vlm_validate_config") != nullptr, "min_pixels=0 rejected");
     }
 
     /* 3. SigLIP engine: native CUDA pool, VMM read-only input, denied 4B interior subspan, writable VMM rejection,
@@ -66,6 +79,8 @@ int main(int argc, char **argv) {
         VlmMediaDesc zmd_w{ VLM_MEDIA_IMAGE, 384, 0, 384, 384, 1, 1.0f, 0 };
         VlmEncodeRequest zreq_w{ 1, 0, &zmd_w, &si, &so };
         CHECK(vlm_engine_encode_images(seng, &zreq_w, nullptr, &err) == VLM_ERR_INVALID_ARG, "siglip W_in=0 rejected");
+        uint64_t req_b = 0ULL;
+        CHECK(vlm_engine_required_encode_bytes(seng, 1, &zmd, &req_b, &err) == VLM_ERR_INVALID_ARG, "siglip required_encode_bytes rejects H_in=0");
 
         /* 16 x 4096x4096 rejection */
         std::vector<VlmMediaDesc> big16(16, VlmMediaDesc{ VLM_MEDIA_IMAGE, 4096, 4096, 384, 384, 1, 1.0f, 0 });
