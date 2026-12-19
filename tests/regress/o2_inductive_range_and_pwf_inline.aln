@@ -118,6 +118,126 @@
          (d (if (u64< y 100) (fx* y z) (fx+ y z))))
     (fx+ c d)))
 
+;; Exercise negative-index merge domination (`i32-vec-ref` followed by `i32-vec-set` at same `(v, idx)`).
+(def- neg-dom-rw ((v !i32-vec) (idx i64) (val i64)) -> !i32-vec
+  (let ((old (i32-vec-ref v idx)))
+    (i32-vec-set v idx (fx+ old val))))
+
+;; Exercise user `(u64< idx (len v))` after `(i32-vec-ref v idx)`: negative `idx` must STILL take false arm.
+(def- neg-dom-user-ult ((v &i32-vec) (idx i64)) -> i64
+  (let ((x (i32-vec-ref v idx)))
+    (if (u64< idx (len v)) (fx+ x 100) (fx+ x 200))))
+
+;; Exercise negative-offset window-guard fusion `(sp - 3, sp - 1)` including wraparound edge `sp = 1` / `sp = 2`.
+(def- neg-off-wg ((v &i32-vec) (sp i64)) -> i64
+  (fx+ (i32-vec-ref v (fx- sp 3)) (i32-vec-ref v (fx- sp 1))))
+
+;; Exercise constant header window-guard fusion `(0, 2, 3, 5, 7)` with early return before index 7 on short vec.
+(def- const-hdr-wg ((v &i32-vec) (early bool)) -> i64
+  (let ((a (i32-vec-ref v 0)) (b (i32-vec-ref v 2)))
+    (if early
+      (fx+ a b)
+      (fx+ (fx+ a b) (fx+ (i32-vec-ref v 3) (fx+ (i32-vec-ref v 5) (i32-vec-ref v 7)))))))
+
+;; Exercise downward monotonic loop-versioned BCE (`w >= 16, w -= 8`) with OOB & 0-trip edge cases.
+(def- down-bce-sum ((v &i32-vec) (w i64) (acc i64)) -> i64
+  (if (fx< w 16)
+    acc
+    (down-bce-sum v (fx- w 8) (fx+ acc (i32-vec-ref v (fx+ w 2))))))
+
+;; Exercise upward counted loop-versioned BCE (`i < n, i += 1`) with OOB & 0-trip edge cases.
+(def- up-bce-sum ((v &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (up-bce-sum v (fx+ i 1) n (fx+ acc (i32-vec-ref v i)))))
+
+;; Exercise `i32` overflow traps at `INT32_MAX + 1` and `INT32_MIN - 1` when NOT bounded by `l.ult len`.
+(def- i32-store-raw ((v !i32-vec) (x i64)) -> !i32-vec
+  (i32-vec-set v 0 x))
+
+;; Audit #3: raw struct field 0 shares `(kind vec)` +3 offset; storing 5000000000 into i32-vec MUST trap.
+(struct big-box (x i64) (y i64))
+
+;; Store struct field 0 into an `i32-vec` (verifies `xa-air-r2h-vlen-iv` does not treat struct field 0 as vec len).
+(def- struct-field0-i32-store ((v !i32-vec) (b big-box)) -> !i32-vec
+  (i32-vec-set v 0 (big-box-x b)))
+
+;; Audit #4: 8-deep SSA join chain propagating `5000000000` past 6 GFP rounds into `i32-vec-set!` MUST trap.
+(def- join8-i32-store ((v !i32-vec) (f i64)) -> !i32-vec
+  (let* ((x0 (if (fx= (fxand f 1) 0) 1 5000000000))
+         (x1 (if (fx= (fxand f 2) 0) x0 2))
+         (x2 (if (fx= (fxand f 4) 0) x1 3))
+         (x3 (if (fx= (fxand f 8) 0) x2 4))
+         (x4 (if (fx= (fxand f 16) 0) x3 5))
+         (x5 (if (fx= (fxand f 32) 0) x4 6))
+         (x6 (if (fx= (fxand f 64) 0) x5 7))
+         (x7 (if (fx= (fxand f 128) 0) x6 8))
+         (x8 (if (fx= (fxand f 256) 0) x7 9)))
+    (i32-vec-set v 0 x8)))
+
+;; Audit #5: TCO self-loop at block 0 (`pc[0] == 1`) with initial arg `5000000000` MUST trap, not truncate.
+(def- tco-blk0-i32-store ((v !i32-vec) (x i64) (n i64)) -> !i32-vec
+  (cond
+    ((fx<= n 0) (i32-vec-set v 0 x))
+    ((u64< x (len v)) (tco-blk0-i32-store v x (fx- n 1)))
+    (t (i32-vec-set v 0 x))))
+
+;; Audit #6a: strict trap fallback after dominated `(i32-vec-ref v idx)` MUST trap on `idx = -1`, not wraparound.
+(def- neg-dom-strict-trap ((v !i32-vec) (idx i64)) -> !i32-vec
+  (let ((x (i32-vec-ref v idx)))
+    (if (u64< idx (len v))
+      (i32-vec-set v idx (fx+ x 1))
+      (error "strict-nonneg"))))
+
+;; Audit #6b: non-matching fallback store after dominated `(i32-vec-ref v idx)` MUST store `222` on `idx = -1`.
+(def- neg-dom-diff-val ((v !i32-vec) (idx i64)) -> !i32-vec
+  (let ((x (i32-vec-ref v idx)))
+    (if (u64< idx (len v))
+      (i32-vec-set v idx (fx+ x 111))
+      (i32-vec-set v idx 222))))
+
+;; Audit #7: self-loop header accessing `v[i]` before exit check `i + 1 < n` MUST trap when initial `i >= len`.
+(def- self-loop-ult-before-exit ((v &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (let ((a (fx+ acc (i32-vec-ref v i))))
+    (if (fx< (fx+ i 1) n)
+      (self-loop-ult-before-exit v (fx+ i 1) n a)
+      a)))
+
+;; Audit #8: `(fxshr x 64)` shifts mod 64 (= 0) so `5000000000` MUST trap on `i32-vec-set`, and `i32` wrap stays exact.
+(def- shift64-i32-store ((v !i32-vec) (x i64)) -> !i32-vec
+  (i32-vec-set v 0 (fxshr x 64)))
+
+;; Audit C2-H1: block-0 TCO loop whose backedge runs through the false arm of `(u64>= x 64)` must not assume `x >= 0` on entry.
+(def- blk0-uge-backedge ((v !i32-vec) (x i64)) -> i64
+  (let* (((v1 !i32-vec) (i32-vec-set v (fx+ x 1) 77))
+         ((v2 !i32-vec) (i32-vec-set v1 0 99))
+         (z (i32-vec-ref v2 (fx+ x 1))))
+    (if (u64>= x 64) z (blk0-uge-backedge v2 (fx+ x 64)))))
+
+;; Audit C2-H2: `|...|` SSA names containing `|` must not collide in `r6-neg-idx-dom`'s `(idx . lim)` merge map.
+(def- pipe-ssa-neg-dom ((v !i32-vec) (|x\|y| i64) (x i64)) -> i64
+  (let* ((z (i32-vec-ref v |x\|y|))
+         ((v1 !i32-vec) (i32-vec-set v x (fx+ z 77))))
+    (i32-vec-ref v1 0)))
+
+;; Run Audit #3..#8 + Confirm-Audit C2-H1/H2 soundness counterexamples and return a summary bool.
+(def- run-audit-checks () -> bool !try
+  (let* ((a3-trap (traps? (lambda () (struct-field0-i32-store (i32-vec-make 4 0) (make-big-box (hide 5000000000) 0)))))
+         (a3-ok (fx= (i32-vec-ref (struct-field0-i32-store (i32-vec-make 4 0) (make-big-box (hide 42) 0)) 0) 42))
+         (a4-trap (traps? (lambda () (join8-i32-store (i32-vec-make 4 0) (hide 1)))))
+         (a4-ok (fx= (i32-vec-ref (join8-i32-store (i32-vec-make 4 0) (hide 0)) 0) 1))
+         (a5-trap (traps? (lambda () (tco-blk0-i32-store (i32-vec-make 4 0) (hide 5000000000) (hide 0)))))
+         (a5-ok (fx= (i32-vec-ref (tco-blk0-i32-store (i32-vec-make 4 0) (hide 2) (hide 2)) 0) 2))
+         (a6a-trap (traps? (lambda () (neg-dom-strict-trap (i32-vec-make 4 7) (hide -1)))))
+         (a6b-ok (fx= (i32-vec-ref (neg-dom-diff-val (i32-vec-make 4 7) (hide -1)) 3) 222))
+         (a7-trap (traps? (lambda () (self-loop-ult-before-exit (i32-vec-make 4 5) (hide 10) (hide 4) 0))))
+         (a7-ok (fx= (self-loop-ult-before-exit (i32-vec-make 4 5) (hide 0) (hide 4) 0) 20))
+         (a8-trap (traps? (lambda () (shift64-i32-store (i32-vec-make 4 0) (hide 5000000000)))))
+         (a8-ok (fx= (i32-vec-ref (shift64-i32-store (i32-vec-make 4 0) (hide 123)) 0) 123))
+         (h1-ok (fx= (blk0-uge-backedge (i32-vec-make 4 0) (hide -1)) 99))
+         (h2-ok (fx= (pipe-ssa-neg-dom (i32-vec-make 4 0) (hide 0) (hide 1)) 0)))
+    (and a3-trap a3-ok a4-trap a4-ok a5-trap a5-ok a6a-trap a6b-ok a7-trap a7-ok a8-trap a8-ok h1-ok h2-ok)))
+
 ;; Run normal, negative-index, adjacent-OOB, i32-overflow, sar-cmp, sext-storex, subloop-layout, and audit reproducers.
 (def main () !try
   (let* (((v0 !i32-vec) (i32-vec-make 64 0))
@@ -157,5 +277,32 @@
          (c1a-traps (traps? (lambda () (bit-rng-i32-trap bsrc (i32-vec-make 1 0) (hide 0)))))
          (c1b-false (not (bit-rng-35b-hi (hide 2147483646) (hide 8))))
          (c2-neg (and (clamp0-neg-check (hide -1)) (clamp0-neg-check (hide -20))))
-         (c3-ok (fx= (boom-s3-blk0 (hide 5) (hide 10) (hide 7)) 71)))
-    (list res neg-ok adj-oob adj-in ovf-traps sar-res sx-ok sl-res c1a-traps c1b-false c2-neg c3-ok)))
+         (c3-ok (fx= (boom-s3-blk0 (hide 5) (hide 10) (hide 7)) 71))
+         ((nd0 !i32-vec) (i32-vec-make 4 10))
+         ((nd1 !i32-vec) (i32-vec-set nd0 3 33))
+         ((nd2 !i32-vec) (neg-dom-rw nd1 (hide -1) (hide 5)))
+         ((nd3 !i32-vec) (neg-dom-rw nd2 (hide -4) (hide 2)))
+         (r2-neg-rw
+           (and (fx= (i32-vec-ref nd3 3) 38) (fx= (i32-vec-ref nd3 0) 12)
+                (fx= (neg-dom-user-ult nd3 (hide -1)) 238) (fx= (neg-dom-user-ult nd3 (hide 0)) 112)))
+         (r2-neg-traps
+           (and (traps? (lambda () (neg-dom-rw (i32-vec-make 4 1) (hide -5) (hide 1))))
+                (traps? (lambda () (neg-dom-rw (i32-vec-make 4 1) (hide 4) (hide 1))))))
+         (r2-i32-traps
+           (and (traps? (lambda () (i32-store-raw (i32-vec-make 2 0) (hide 2147483648))))
+                (traps? (lambda () (i32-store-raw (i32-vec-make 2 0) (hide -2147483649))))))
+         (r2-wg-ok
+           (let ((s4 (i32-vec-set (i32-vec-set (i32-vec-make 4 5) 0 11) 2 19)))
+             (and (fx= (neg-off-wg s4 (hide 3)) 30) (fx= (neg-off-wg s4 (hide 1)) 30)
+                  (fx= (neg-off-wg s4 (hide 2)) 10) (traps? (lambda () (neg-off-wg s4 (hide -2))))
+                  (fx= (const-hdr-wg s4 (hide t)) 30) (fx= (const-hdr-wg (i32-vec-make 8 3) (hide nil)) 15)
+                  (traps? (lambda () (const-hdr-wg s4 (hide nil)))))))
+         (r2-bce-ok
+           (let ((v32 (i32-vec-make 32 4)))
+             (and (fx= (down-bce-sum v32 (hide 24) 0) 8) (fx= (down-bce-sum v32 (hide 8) 7) 7)
+                  (traps? (lambda () (down-bce-sum v32 (hide 32) 0)))
+                  (fx= (up-bce-sum v32 (hide 0) (hide 32) 0) 128) (fx= (up-bce-sum v32 (hide 50) (hide 40) 9) 9)
+                  (traps? (lambda () (up-bce-sum v32 (hide 0) (hide 33) 0))))))
+         (r2-audit-ok (run-audit-checks)))
+    (list res neg-ok adj-oob adj-in ovf-traps sar-res sx-ok sl-res c1a-traps c1b-false c2-neg c3-ok
+      r2-neg-rw r2-neg-traps r2-i32-traps r2-wg-ok r2-bce-ok r2-audit-ok)))

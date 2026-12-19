@@ -389,6 +389,115 @@
           (hash-vec i1 0 160 0) (hash-vec g1 0 160 0) (hash-vec g2 0 80 0) (hash-vec g4 0 80 0)
           (hash-vec iv1 0 160 0))))
 
+;; Dynamic-trip-count counted clamp-reflect step with counter in slot 400 (exercises 0, 1, 7, 8, 16, 100 balls).
+(def- step-cnt-dyn ((b !i32-vec) (idx i64) (lim i64)) -> !i32-vec
+  (if (fx>= idx lim) b
+    (let* ((xv (i32-vec-ref b (fx+ idx 2)))
+           (yv (i32-vec-ref b (fx+ idx 3)))
+           (x (fx+ (i32-vec-ref b idx) xv))
+           (y (fx+ (i32-vec-ref b (fx+ idx 1)) yv)))
+      (if (and (fx>= x 0) (fx<= x 500) (fx>= y 0) (fx<= y 500))
+        (let* (((b1 !i32-vec) (i32-vec-set b idx x))
+               ((b2 !i32-vec) (i32-vec-set b1 (fx+ idx 1) y)))
+          (step-cnt-dyn b2 (fx+ idx 4) lim))
+        (let* ((bx (cond ((fx> x 500) 500) ((fx< x 0) 0) (t x)))
+               (nxv (cond ((fx> x 500) (fx- 0 (if (fx< xv 0) (fx- 0 xv) xv)))
+                          ((fx< x 0)   (if (fx< xv 0) (fx- 0 xv) xv))
+                          (t xv)))
+               (by (cond ((fx> y 500) 500) ((fx< y 0) 0) (t y)))
+               (nyv (cond ((fx> y 500) (fx- 0 (if (fx< yv 0) (fx- 0 yv) yv)))
+                          ((fx< y 0)   (if (fx< yv 0) (fx- 0 yv) yv))
+                          (t yv)))
+               ((b1 !i32-vec) (i32-vec-set b idx bx))
+               ((b2 !i32-vec) (i32-vec-set b1 (fx+ idx 1) by))
+               ((b3 !i32-vec) (i32-vec-set b2 (fx+ idx 2) nxv))
+               ((b4 !i32-vec) (i32-vec-set b3 (fx+ idx 3) nyv))
+               ((b5 !i32-vec) (i32-vec-set b4 400 (fx+ (i32-vec-ref b4 400) 1))))
+          (step-cnt-dyn b5 (fx+ idx 4) lim))))))
+
+;; Populate a ball at slot `4*k` with explicit `(x, y, xv, yv)`.
+(def- set-ball ((b !i32-vec) (k i64) (x i64) (y i64) (xv i64) (yv i64)) -> !i32-vec
+  (let* ((o (fx* k 4))
+         ((b1 !i32-vec) (i32-vec-set b o x))
+         ((b2 !i32-vec) (i32-vec-set b1 (fx+ o 1) y))
+         ((b3 !i32-vec) (i32-vec-set b2 (fx+ o 2) xv))
+         ((b4 !i32-vec) (i32-vec-set b3 (fx+ o 3) yv)))
+    b4))
+
+;; Fill 16 boundary/simultaneous-bounce balls covering lo-1/lo/lo+1/hi-1/hi/hi+1 and X-only, Y-only, both-XY, none.
+(def- fill-boundary-balls ((b !i32-vec) (k i64) (n i64)) -> !i32-vec
+  (if (fx>= k n) b
+    (let* ((m (fxmod k 16))
+           ((b1 !i32-vec)
+             (cond
+               ((fx= m 0)  (set-ball b k 0 0 0 0))          ;; lo, lo -> no bounce
+               ((fx= m 1)  (set-ball b k 1 500 0 0))        ;; lo+1, hi -> no bounce
+               ((fx= m 2)  (set-ball b k 499 1 0 0))        ;; hi-1, lo+1 -> no bounce
+               ((fx= m 3)  (set-ball b k 500 499 0 0))      ;; hi, hi-1 -> no bounce
+               ((fx= m 4)  (set-ball b k 0 250 -1 0))       ;; X=lo-1 only -> +1
+               ((fx= m 5)  (set-ball b k 500 250 1 0))      ;; X=hi+1 only -> +1
+               ((fx= m 6)  (set-ball b k 250 0 0 -1))       ;; Y=lo-1 only -> +1
+               ((fx= m 7)  (set-ball b k 250 500 0 1))      ;; Y=hi+1 only -> +1
+               ((fx= m 8)  (set-ball b k 0 0 -1 -1))        ;; BOTH lo-1, lo-1 -> +1 (NOT +2!)
+               ((fx= m 9)  (set-ball b k 0 500 -1 1))       ;; BOTH lo-1, hi+1 -> +1 (NOT +2!)
+               ((fx= m 10) (set-ball b k 500 0 1 -1))       ;; BOTH hi+1, lo-1 -> +1 (NOT +2!)
+               ((fx= m 11) (set-ball b k 500 500 1 1))      ;; BOTH hi+1, hi+1 -> +1 (NOT +2!)
+               ((fx= m 12) (set-ball b k 10 10 -10 490))    ;; X=lo, Y=hi exact -> no bounce
+               ((fx= m 13) (set-ball b k 10 10 -11 491))    ;; BOTH lo-1, hi+1 -> +1 (NOT +2!)
+               ((fx= m 14) (set-ball b k 490 490 10 -490))  ;; X=hi, Y=lo exact -> no bounce
+               (t          (set-ball b k 490 490 11 -491))))) ;; BOTH hi+1, lo-1 -> +1 (NOT +2!)
+      (fill-boundary-balls b1 (fx+ k 1) n))))
+
+;; Simulate `steps` iterations of dynamic-size counted clamp-reflect returning `b[400]` (triggers `_ac_` with `has-cnt=t`).
+(def- sim-cnt-dyn ((b !i32-vec) (s i64) (steps i64) (lim i64)) -> i64
+  (if (fx>= s steps) (i32-vec-ref b 400)
+    (let (((b1 !i32-vec) (step-cnt-dyn b 0 lim)))
+      (sim-cnt-dyn b1 (fx+ s 1) steps lim))))
+
+;; Run one counted step over `nb` boundary/simultaneous-bounce balls via vectorized `sim-cnt-dyn`.
+(def- run-cnt-bnds ((nb i64)) -> i64
+  (let* (((b0 !i32-vec) (i32-vec-make 401 0))
+         ((b1 !i32-vec) (fill-boundary-balls b0 0 nb)))
+    (sim-cnt-dyn b1 0 1 (fx* nb 4))))
+
+;; Shift-folded negative-coeff affine recurrence loop mirroring `init-balls` fixnum seed chaining.
+(def- fill-neg-afr ((b !i32-vec) (i i64) (seed i64)) -> !i32-vec
+  (if (fx>= i 64) b
+    (let* ((s1 (fxand (fx+ (fx* seed -1309) -13849) 65535))
+           (s2 (fxand (fx+ (fx* s1 -1309) -13849) 65535))
+           (s3 (fxand (fx+ (fx* s2 -1309) -13849) 65535))
+           (s4 (fxand (fx+ (fx* s3 -1309) -13849) 65535))
+           ((b1 !i32-vec) (i32-vec-set b i (fxmod s1 500)))
+           ((b2 !i32-vec) (i32-vec-set b1 (fx+ i 1) (fxmod s2 500)))
+           ((b3 !i32-vec) (i32-vec-set b2 (fx+ i 2) (fx- (fxmod s3 300) 150)))
+           ((b4 !i32-vec) (i32-vec-set b3 (fx+ i 3) (fx- (fxmod s4 300) 150))))
+      (fill-neg-afr b4 (fx+ i 4) s4))))
+
+;; Verify shift-folded affine recurrence parity across zero, positive, negative, and large wraparound seeds.
+(def- test-afr-seeds () -> list
+  (list
+    (hash-vec (fill-balls-400 (i32-vec-make 401 0) 0 0) 0 400 0)
+    (hash-vec (fill-balls-400 (i32-vec-make 401 0) 0 -1) 0 400 0)
+    (hash-vec (fill-balls-400 (i32-vec-make 401 0) 0 -12345) 0 400 0)
+    (hash-vec (fill-balls-400 (i32-vec-make 401 0) 0 -65536) 0 400 0)
+    (hash-vec (fill-balls-400 (i32-vec-make 401 0) 0 65535) 0 400 0)
+    (hash-vec (fill-balls-400 (i32-vec-make 401 0) 0 2147483647) 0 400 0)
+    (hash-vec (fill-balls-400 (i32-vec-make 401 0) 0 1000000000000) 0 400 0)
+    (hash-vec (fill-neg-afr (i32-vec-make 64 0) 0 -77777) 0 64 0)
+    (hash-vec (fill-neg-afr (i32-vec-make 64 0) 0 1000000000000) 0 64 0)))
+
+;; Verify signed `v.max`/`v.min` clamp boundaries `lo-1, lo, lo+1, hi-1, hi, hi+1` on `[-200, 450]`.
+(def- test-signed-clamp-bnds () -> i64
+  (let* (((b0 !i32-vec) (i32-vec-make 64 0))
+         ((b1 !i32-vec) (set-ball b0 0 -200 -200 -1 0))
+         ((b2 !i32-vec) (set-ball b1 1 -200 -200 1 -1))
+         ((b3 !i32-vec) (set-ball b2 2 450 450 -1 0))
+         ((b4 !i32-vec) (set-ball b3 3 450 450 1 1))
+         ((b5 !i32-vec) (set-ball b4 4 -1000 1000 -500 500))
+         ((b6 !i32-vec) (set-ball b5 5 1073741822 -1073741823 1 -1))
+         ((b7 !i32-vec) (step-grouped-neg b6 0 64 -200 450)))
+    (hash-vec b7 0 64 0)))
+
 ;; Main test entrypoint printing deterministic results across all modes.
 (def main () !try
   (let* (((fb0 !i32-vec) (i32-vec-make 401 0))
@@ -423,6 +532,15 @@
       (test-nocnt-add-ovf)
       (test-zero-hi)
       (test-gen-aos)
+      (run-cnt-bnds 0)
+      (run-cnt-bnds 1)
+      (run-cnt-bnds 7)
+      (run-cnt-bnds 8)
+      (run-cnt-bnds 16)
+      (run-cnt-bnds 100)
+      (sim-cnt (fill-boundary-balls (i32-vec-make 401 0) 0 100) 0 1)
+      (test-afr-seeds)
+      (test-signed-clamp-bnds)
       (try1 (lambda () (test-cnt-int32-min-trap)))
       (try1 (lambda () (test-nocnt-int32-min-trap)))
       (try1 (lambda () (test-cnt-ovf-trap))))))

@@ -101,9 +101,54 @@
 ;; Trigger cold i32 range trap and OOB trap to verify DTS 2-call trap deduplication preserves exact error strings.
 (def- trigger-traps ((mode i64)) -> i64
   (let (((v !i32-vec) (i32-vec-make 16 0)))
-    (if (fx= mode 0)
-      (i32-vec-ref (i32-vec-set v 0 3000000000) 0)
-      (i32-vec-ref v 20))))
+    (cond
+      ((fx= mode 0) (i32-vec-ref (i32-vec-set v 0 3000000000) 0))
+      ((fx= mode 1) (i32-vec-ref v 20))
+      ((fx= mode 2)
+       (let (((v1 !i32-vec) (i32-vec-set v 0 2147483647)))
+         (i32-vec-ref (i32-vec-set v1 0 (fx+ (i32-vec-ref v1 0) 1)) 0)))
+      (t
+       (let (((v1 !i32-vec) (i32-vec-set v 1 -2147483648)))
+         (i32-vec-ref (i32-vec-set v1 1 (fx- (i32-vec-ref v1 1) 1)) 1))))))
+
+;; Opt #1: In-place i32 `+K`/`-K` increments/decrements via fused `movslq` (`op 261`) -> `add32-ri + jo`.
+(def- i32-inc-dec-loop ((v !i32-vec) (n i64)) -> i64
+  (if (fx<= n 0)
+    (fx+ (i32-vec-ref v 0) (i32-vec-ref v 1))
+    (let* (((v1 !i32-vec) (i32-vec-set v 0 (fx+ (i32-vec-ref v 0) 5)))
+           ((v2 !i32-vec) (i32-vec-set v1 1 (fx- (i32-vec-ref v1 1) 3))))
+      (i32-inc-dec-loop v2 (fx- n 1)))))
+
+;; Opt #3: `cmp`-first `cmov` boolean fold + non-negative u31 `movslq` elision, preserving negative arm sign extension.
+(def- cmov-bool-and-neg ((v !i32-vec) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* ((x (i32-vec-ref v (fxand n 7)))
+           (b1 (if (not (fx= x -1)) 1 0))
+           (b2 (if (fx= x 0) 0 1))
+           (neg (if (fx= x 0) -7 9))
+           ((v1 !i32-vec) (i32-vec-set v 0 b1)))
+      (cmov-bool-and-neg v1 (fx- n 1) (fx+ acc (fx+ b1 (fx+ b2 neg)))))))
+
+;; Opt #4: Write-only fixed slot `st[2]` inside a closed loop (0-trip preserves initial value; negative i32 round-trips).
+(def- wo-slot-loop ((st !i32-vec) (cur i64) (steps i64) (neg-p bool)) -> !i32-vec
+  (if (fx<= steps 0)
+    st
+    (let* ((cb (fx+ 8 (fxshl (fxand cur 7) 3)))
+           ((s1 !i32-vec) (i32-vec-set st (fx+ cb 3) (fx+ (i32-vec-ref st (fx+ cb 3)) 1)))
+           (wval (if neg-p (fx- 0 (fx+ cur 1)) (fx+ cur 1)))
+           ((s2 !i32-vec) (i32-vec-set s1 2 wval)))
+      (wo-slot-loop s2 (fxand (fx+ cur 1) 7) (fx- steps 1) neg-p))))
+
+;; Audit #2: `r17sf` join with negative initial seed `-8` on `(select flag 0 (fxshr p 3)) << 3` must alias `st[0]`.
+(def- r17sf-neg-seed-join ((st !i32-vec) (p i64) (n i64) (flag bool)) -> i64
+  (let* ((x (fxshl (if flag 0 (fxshr p 3)) 3))
+         (j (if (u64< x 64) x x))
+         ((s1 !i32-vec) (i32-vec-set st 0 77))
+         ((s2 !i32-vec) (i32-vec-set s1 (fx+ j 8) 99)))
+    (if (fx<= n 0)
+      (i32-vec-ref s2 0)
+      (r17sf-neg-seed-join s2 x (fx- n 1) nil))))
 
 ;; Run all positive and adversarial regression cases and verify exact error messages.
 (def main () -> (list any) !try
@@ -118,10 +163,23 @@
          ((s3 !i32-vec) (stride-step s2 2 10))
          (c6 (fx+ (i32-vec-ref s3 (fx+ 8 (fx+ (fxshl 2 3) 6)))
                   (i32-vec-ref s3 (fx+ 8 (fx+ (fxshl 3 3) 6)))))
+         ;; Exercise CSF-v2 fast path (`tprio > cprio`) explicitly via initial `cur = 3` (prio 100 < prio 200).
+         ((s3f !i32-vec) (stride-step (i32-vec-set (i32-vec-set (i32-vec-make 128 0) 25 200) 33 100) 3 10))
          (e1 (xa-try (lambda () (trigger-traps 0))))
          (e2 (xa-try (lambda () (trigger-traps 1))))
+         (e3 (xa-try (lambda () (trigger-traps 2))))
+         (e4 (xa-try (lambda () (trigger-traps 3))))
          (a1 (same-res-alias (i32-vec-make 128 0) 0 6))
          (a2 (dyn-idx-alias (i32-vec-make 128 0) 1 (fx+ 56 (fx+ (fxshl 1 3) 1))))
          (a3 (rot10-m8-alias (i32-vec-make 128 0) 9 8 16 24 32 40 48 56 64 72 2))
-         (a4 (nest12-m8-alias (i32-vec-make 128 0) 1)))
-    (list t1 t2 t3 t4 tc c6 a1 a2 a3 a4 (at e1 0) (at e1 1) (at e2 0) (at e2 1) (i32-vec-ref s3 2))))
+         (a4 (nest12-m8-alias (i32-vec-make 128 0) 1))
+         (id1 (i32-inc-dec-loop (i32-vec-make 8 10) 15))
+         ((cv0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 8 0) 1 -1) 2 5))
+         (cm1 (cmov-bool-and-neg cv0 12 0))
+         ((w0 !i32-vec) (i32-vec-set (i32-vec-make 128 0) 2 99))
+         ((w0z !i32-vec) (wo-slot-loop w0 0 0 nil))
+         ((w1 !i32-vec) (wo-slot-loop (i32-vec-make 128 0) 0 12 nil))
+         ((w2 !i32-vec) (wo-slot-loop (i32-vec-make 128 0) 3 5 t))
+         (r17n (r17sf-neg-seed-join (i32-vec-make 32 0) -8 0 nil)))
+    (list t1 t2 t3 t4 tc c6 a1 a2 a3 a4 (at e1 0) (at e1 1) (at e2 0) (at e2 1) (i32-vec-ref s3 2)
+          (i32-vec-ref s3f 2) (at e3 0) (at e4 0) id1 cm1 (i32-vec-ref w0z 2) (i32-vec-ref w1 2) (i32-vec-ref w2 2) r17n)))
