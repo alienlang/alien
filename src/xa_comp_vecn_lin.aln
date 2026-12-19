@@ -1812,16 +1812,22 @@
            (as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins))
            (one (and (pairp ds) (null (cdr ds))))
            (dn (if one (xa-air-v-dst-name (car ds)) nil))
+           (d64 (and one (equal (str (xa-air-v-param-type (car ds))) "i64")))
+           (c64 (and one (or (equal op "l.ult") (equal op "l.uge")) (fx= (xa-list-len as) 2)
+                     (if (eq (xa-air-v-op-tag (nth 1 as)) 'var)
+                       (equal (str (xa-air-v-op-type (nth 1 as) vt)) "i64")
+                       (and (eq (xa-air-v-op-tag (nth 0 as)) 'var)
+                            (equal (str (xa-air-v-op-type (nth 0 as) vt)) "i64")))))
            (ha1 (or ha (xa-air-dlf-atomic-op-p op)))
            (hlx1 (or hlx (equal op "l.loadx") (equal op "l.storex")))
-           (dm1 (if (and one (or (equal op "l.ult") (equal op "l.uge") (equal op "l.sub") (equal op "l.select") (equal op "l.add") (equal op "l.shl")))
+           (dm1 (if (or c64 (and d64 (or (equal op "l.sub") (equal op "l.select") (equal op "l.add") (equal op "l.shl"))))
                   (put def-m dn (cons op as)) def-m))
-           (sm1 (if (and one (equal op "l.shl") (fx= (xa-list-len as) 2)
+           (sm1 (if (and d64 (equal op "l.shl") (fx= (xa-list-len as) 2)
                          (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)
                          (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 1 as)))
                          (fx>= (xa-air-v-op-arg1 (nth 1 as)) 1) (fx<= (xa-air-v-op-arg1 (nth 1 as)) 6))
                   (put shl-m dn (xa-air-v-op-arg1 (nth 1 as))) shl-m))
-           (am1 (if (and one (equal op "l.add") (fx= (xa-list-len as) 2))
+           (am1 (if (and d64 (equal op "l.add") (fx= (xa-list-len as) 2))
                   (let ((a0 (nth 0 as)) (a1 (nth 1 as)))
                     (cond
                       ((and (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'imm-i)
@@ -1846,7 +1852,7 @@
       (xa-air-dlf-scan-blks blks (fx+ b 1) nb vt
         (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r)))))
 
-;; Record proven non-negative bounded `i64` index (`0 <= idx < 2^56`) along single-pred `l.ult` true branch.
+;; Record proven non-negative `i64` index (< vec-len or const <= 2^28, safe on Wasm32 & 64-bit) on `l.ult` true edge.
 (def- xa-air-dlf-nn-edge (cv def-m len-m nn-m)
   (let ((cd (get def-m cv)))
     (if (and (pairp cd) (equal (car cd) "l.ult") (fx= (xa-list-len (cdr cd)) 2) (eq (xa-air-v-op-tag (nth 1 cd)) 'var))
@@ -1854,7 +1860,7 @@
              (ok (cond
                    ((eq (xa-air-v-op-tag a1) 'var) (has len-m (xa-air-v-op-arg1 a1)))
                    ((and (eq (xa-air-v-op-tag a1) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 a1)))
-                    (let ((k (xa-air-v-op-arg1 a1))) (and (fx> k 0) (fx<= k 1125899906842624))))
+                    (let ((k (xa-air-v-op-arg1 a1))) (and (fx> k 0) (fx<= k 268435456))))
                    (t nil))))
         (if ok (put nn-m a0 t) nn-m))
       nn-m)))
@@ -1911,7 +1917,7 @@
         ((and clean (equal op "l.load") (fx= (xa-list-len as) 3) (pairp ds) (null (cdr ds))
               (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type) (eq (xa-air-v-op-tag (nth 1 as)) 'var)
               (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 2 as)))
-              (fx>= (xa-air-v-op-arg1 (nth 2 as)) 0))
+              (fx>= (xa-air-v-op-arg1 (nth 2 as)) 0) (fx<= (xa-air-v-op-arg1 (nth 2 as)) 1073741824))
          (let* ((ty (str (xa-air-v-op-arg1 (nth 0 as)))) (sz (xa-air-dlf-scalar-sz ty))
                 (dty (str (xa-air-v-param-type (car ds)))) (ptr (xa-air-v-op-arg1 (nth 1 as)))
                 (disp (xa-air-v-op-arg1 (nth 2 as)))
@@ -1927,7 +1933,7 @@
               (eq (xa-air-v-op-tag (nth 4 as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 3 as)))
               (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 4 as)))
               (fx> (xa-air-v-op-arg1 (nth 3 as)) 0) (fx<= (xa-air-v-op-arg1 (nth 3 as)) 8)
-              (fx>= (xa-air-v-op-arg1 (nth 4 as)) 0))
+              (fx>= (xa-air-v-op-arg1 (nth 4 as)) 0) (fx<= (xa-air-v-op-arg1 (nth 4 as)) 1073741824))
          (let* ((ty (str (xa-air-v-op-arg1 (nth 0 as)))) (sz (xa-air-dlf-scalar-sz ty))
                 (dty (str (xa-air-v-param-type (car ds)))) (ptr (xa-air-v-op-arg1 (nth 1 as)))
                 (idx (xa-air-v-op-arg1 (nth 2 as))) (sc (xa-air-v-op-arg1 (nth 3 as))) (disp (xa-air-v-op-arg1 (nth 4 as)))
@@ -1940,7 +1946,7 @@
         ((and clean (equal op "l.store") (fx= (xa-list-len as) 4)
               (eq (xa-air-v-op-tag (nth 0 as)) 'imm-type) (eq (xa-air-v-op-tag (nth 1 as)) 'var)
               (eq (xa-air-v-op-tag (nth 2 as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 2 as)))
-              (fx>= (xa-air-v-op-arg1 (nth 2 as)) 0))
+              (fx>= (xa-air-v-op-arg1 (nth 2 as)) 0) (fx<= (xa-air-v-op-arg1 (nth 2 as)) 1073741824))
          (let* ((ty (str (xa-air-v-op-arg1 (nth 0 as)))) (sz (xa-air-dlf-scalar-sz ty))
                 (ptr (xa-air-v-op-arg1 (nth 1 as))) (disp (xa-air-v-op-arg1 (nth 2 as))) (val (nth 3 as))
                 (k1 (if (fx> sz 0) (xa-air-dlf-kill-fx ents ptr disp sz nn-m nil) nil))
@@ -1953,7 +1959,7 @@
               (eq (xa-air-v-op-tag (nth 4 as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 3 as)))
               (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 4 as)))
               (fx> (xa-air-v-op-arg1 (nth 3 as)) 0) (fx<= (xa-air-v-op-arg1 (nth 3 as)) 8)
-              (fx>= (xa-air-v-op-arg1 (nth 4 as)) 0))
+              (fx>= (xa-air-v-op-arg1 (nth 4 as)) 0) (fx<= (xa-air-v-op-arg1 (nth 4 as)) 1073741824))
          (let* ((ty (str (xa-air-v-op-arg1 (nth 0 as)))) (sz (xa-air-dlf-scalar-sz ty))
                 (ptr (xa-air-v-op-arg1 (nth 1 as))) (idx (xa-air-v-op-arg1 (nth 2 as)))
                 (sc (xa-air-v-op-arg1 (nth 3 as))) (disp (xa-air-v-op-arg1 (nth 4 as))) (val (nth 5 as))
@@ -1961,7 +1967,7 @@
                 (e1 (if (and (fx> sz 0) (eq (xa-air-v-op-tag val) 'var) (equal (str (xa-air-v-op-type val vt)) ty))
                       (xa-air-dlf-push (list 'ix ptr ty idx sc disp sz val cpos) k1) k1)))
            (xa-air-dlf-fwd-iv iv (fx+ i 1) n pos0 vt e1 nn-m sub-m (cons ins acc) chg)))
-        ((xa-air-dlf-pure-op-p op)
+        ((and (null (xa-air-inst-attrs ins)) (xa-air-dlf-pure-op-p op))
          (xa-air-dlf-fwd-iv iv (fx+ i 1) n pos0 vt ents nn-m sub-m (cons ins acc) chg))
         (t (xa-air-dlf-fwd-iv iv (fx+ i 1) n pos0 vt nil nn-m sub-m (cons ins acc) chg))))))
 
@@ -2063,9 +2069,9 @@
                    kb4)))))
           (t kb))))))
 
-;; True when `(l.ult a0 a1)` is strictly implied by dominating facts in `kb`.
-(def- xa-air-dsbce-implied-p (a0 a1 shl-m add-m kb)
-  (if (not (eq (xa-air-v-op-tag a1) 'var))
+;; True when `(l.ult a0 a1)` (strictly `i64`) is implied by dominating facts in `kb`.
+(def- xa-air-dsbce-implied-p (a0 a1 vt shl-m add-m kb)
+  (if (not (and (eq (xa-air-v-op-tag a1) 'var) (equal (str (xa-air-v-op-type a1 vt)) "i64")))
     nil
     (let ((ln (xa-air-v-op-arg1 a1)))
       (cond
@@ -2084,21 +2090,21 @@
         (t nil)))))
 
 ;; Rewrite implied `(l.ult ...)` instructions in block `iv` to `(l.eq 0 0)`.
-(def- xa-air-dsbce-rw-iv ((iv vec) (i i64) (n i64) shl-m add-m kb acc chg)
+(def- xa-air-dsbce-rw-iv ((iv vec) (i i64) (n i64) vt shl-m add-m kb acc chg)
   (if (fx>= i n) (cons (if chg (xa-air-list-to-vec (reverse acc)) iv) chg)
     (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
       (if (and (equal op "l.ult") (null (xa-air-inst-facts ins)) (null (xa-air-inst-attrs ins))
-               (fx= (xa-list-len as) 2) (xa-air-dsbce-implied-p (nth 0 as) (nth 1 as) shl-m add-m kb))
-        (xa-air-dsbce-rw-iv iv (fx+ i 1) n shl-m add-m kb
+               (fx= (xa-list-len as) 2) (xa-air-dsbce-implied-p (nth 0 as) (nth 1 as) vt shl-m add-m kb))
+        (xa-air-dsbce-rw-iv iv (fx+ i 1) n vt shl-m add-m kb
           (cons (xa-air-mk-inst (xa-air-inst-dsts ins) "l.eq" '((imm-i 0) (imm-i 0)) nil (xa-air-inst-src ins) nil) acc) t)
-        (xa-air-dsbce-rw-iv iv (fx+ i 1) n shl-m add-m kb (cons ins acc) chg)))))
+        (xa-air-dsbce-rw-iv iv (fx+ i 1) n vt shl-m add-m kb (cons ins acc) chg)))))
 
 ;; Dominator-tree RPO walk for `xa-air-opt-dom-stride-bce-fn`.
-(def- xa-air-dsbce-rpo (rpo (blks vec) bi idom pc def-m shl-m add-m len-m st-m em ed)
+(def- xa-air-dsbce-rpo (rpo (blks vec) bi idom pc vt def-m shl-m add-m len-m st-m em ed)
   (if (null rpo) ed
     (let* ((b (car rpo)) (blk (vec-ref blks b)) (d (if (fx> b 0) (get idom b) nil))
            (kb (cond ((has em b) (get em b)) ((not (null d)) (get st-m d)) (t (map))))
-           (rw (xa-air-dsbce-rw-iv (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) shl-m add-m kb nil nil))
+           (rw (xa-air-dsbce-rw-iv (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) vt shl-m add-m kb nil nil))
            (ed1 (if (cdr rw)
                   (put ed b (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
                               (car rw) (xa-air-blk-term blk) (xa-air-blk-attrs blk))) ed))
@@ -2113,7 +2119,7 @@
                              (not (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blks tbi)) "handler")))
                       (put em tbi (xa-air-dsbce-edge (xa-air-v-op-arg1 (car tas)) def-m shl-m add-m len-m kb)) em))
                   em)))
-      (xa-air-dsbce-rpo (cdr rpo) blks bi idom pc def-m shl-m add-m len-m (put st-m b kb) em1 ed1))))
+      (xa-air-dsbce-rpo (cdr rpo) blks bi idom pc vt def-m shl-m add-m len-m (put st-m b kb) em1 ed1))))
 
 ;; Dominated aligned-stride (`(v << s) + K2 <= (v << s) + K1` in same `2^s` bucket) & constant-index BCE.
 (def xa-air-opt-dom-stride-bce-fn (fn)
@@ -2125,6 +2131,6 @@
           (let* ((bi (xa-air-fn-blkidx fn)) (pri (xa-air-opt-blks-pri blks bi))
                  (rpo (nth 1 pri)) (idom (nth 2 pri))
                  (pc (xa-air-opt-l-dp-pred-counts blks 0 nb bi (map)))
-                 (ed (xa-air-dsbce-rpo rpo blks bi idom pc (nth 2 sc) (nth 3 sc) (nth 4 sc) (nth 5 sc) (map) (map) (map))))
+                 (ed (xa-air-dsbce-rpo rpo blks bi idom pc vt (nth 2 sc) (nth 3 sc) (nth 4 sc) (nth 5 sc) (map) (map) (map))))
             (if (fx= (map-len ed) 0) fn
               (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn fn (xa-air-r2-apply-edits blks 0 nb ed nil))))))))))

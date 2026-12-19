@@ -2447,7 +2447,7 @@
        (fxshl 1 (fx+ 16 (nth 1 ins))))
       ((case op ((96 98 107 115 122 128 151) t) (else nil))
        (fxshl 1 (nth 3 ins)))
-      ((case op ((152 164 165 166 167 173 209 214 225 226 253 254 255 256 265 274 275 320 323 360) t) (else nil))
+      ((case op ((133 152 164 165 166 167 173 209 214 225 226 253 254 255 256 265 274 275 320 323 360) t) (else nil))
        (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (fx+ 16 (nth 1 ins)))))
       ((case op ((112 258) t) (else nil))
        (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (fx+ 16 (nth 1 ins)))))
@@ -2519,10 +2519,15 @@
               (let ((u1 (fxor xu (fxand 65535 (fxxor xd 65535)))))
                 (xa-avx-cfg-build rest lbl-m bid lbls u1 xd nil 0 nil hsse t blks))))
          ((15 47)
-          (if (or (and (pairp (cdr ins)) (stringp (nth 1 ins)) (has lbl-m (nth 1 ins)))
-                  (and (pairp (cdr ins)) (pairp (cddr ins)) (stringp (nth 2 ins)) (has lbl-m (nth 2 ins))))
-            nil
-            (xa-avx-cfg-build rest lbl-m bid lbls xu xd safe 0 vzu hsse t blks)))
+           (let ((lbl
+                   (cond
+                     ((fx= op 15)
+                      (if (and (pairp (cdr ins)) (pairp (cddr ins))) (nth 2 ins) nil))
+                     ((pairp (cdr ins)) (nth 1 ins))
+                     (t nil))))
+             (if (and (not (null lbl)) (has lbl-m lbl))
+               nil
+               (xa-avx-cfg-build rest lbl-m bid lbls xu xd safe 0 vzu hsse t blks))))
          ((7 8)
           (let ((tgt (nth 1 ins)))
             (if (has lbl-m tgt)
