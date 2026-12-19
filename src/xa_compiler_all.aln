@@ -460819,7 +460819,10 @@ BJ U2 ^ !BJ0 xA8w
                       (t (list "rt_w2s_qs_prefault" "rt_w2s_qs_pf_kick" "rt_w2p_alloc_vec_nil" "rt_rem_slot"
                                "rt_b_cons" "rt_b_map_from_pairs" "rt_f64_box" "rt_cstr_to_num"))))
            (u-all (xa-append-fast bclo-fns (xa-append-fast init-q q-extra)))
-           (er0 (if compact-p
+           (full-cmp-p (eq compact-p t))
+           (nonjit-p (eq compact-p 'nonjit))
+           (cmp-any-p (or full-cmp-p nonjit-p))
+           (er0 (if full-cmp-p
                   (let* ((sb (xa-air-m4b-static-rt-roots-compact dd-p))
                          (s1 (if cli-main-p sb (xa-rev-prepend (xa-air-m4b-generic-cli-roots) sb))))
                     (xa-rev-prepend u-all s1))
@@ -460828,18 +460831,20 @@ BJ U2 ^ !BJ0 xA8w
                       (xa-air-m4b-extra-roots-opts cmod0b bclo-refs0 bclo-tbl nil)))))))
            (roots (if cli-main-p
                     er0
-                    (xa-air-m4b-unbacked-jit-roots u-refs bclo-refs0 er0 compact-p)))
+                    (xa-air-m4b-unbacked-jit-roots u-refs bclo-refs0 er0 cmp-any-p)))
            (daemon-p (xa-air-m4b-daemon-export-p cmod0b))
            (all-zero-p (and (not cli-main-p) (xa-air-m4b-exports-all-zero-p cmod0b)))
            (has-repl-p (and (not cli-main-p) (xa-air-m4b-exports-has-repl-step-p cmod0b)))
-           (alts (if compact-p
-                   (xa-air-rt-compact-elf-alts-ext u-refs u-all roots daemon-p cmod0b cli-main-p all-zero-p has-repl-p)
-                   nil))
+           (alts (cond
+                   (full-cmp-p
+                    (xa-air-rt-compact-elf-alts-ext u-refs u-all roots daemon-p cmod0b cli-main-p all-zero-p has-repl-p))
+                   (nonjit-p (xa-air-rt-standalone-jit-alts))
+                   (t nil)))
            (par-p (or (xa-air-rt-refs-use-par-p u-refs) (xa-air-rt-refs-use-par-p roots)))
-           (link-mode (if compact-p (cons 'compact alts) t))
+           (link-mode (if cmp-any-p (cons 'compact alts) t))
            (fast (if (or (null index) (xa-cmod-sandbox-p cmod0b) otel-p)
                    nil
-                   (xa-air-m4b-select-rt-tmpl-alts index u-refs roots bclo-tbl prep compact-p alts par-p))))
+                   (xa-air-m4b-select-rt-tmpl-alts index u-refs roots bclo-tbl prep cmp-any-p alts par-p))))
       (if (not (null fast))
         fast
         (let* ((roots1 (if otel-p (xa-append-fast '("rt_otel_retire_tc" "rt_otel_unwind_to_depth" "rt_otel_catch_unwind") roots) roots))
@@ -515864,27 +515869,34 @@ BJ U2 ^ !BJ0 xA8w
     (t (xa-acr-c-gc-run-gate-x64 (cdr ir) need-ih seen-gc seen-ih (cons (car ir) acc)))))
 
 ;; Link the shaken stock runtime for an x86-64 ACR ELF, routing rt_gc_entry to ACR's pooled rt_acr_gc_run.
+;; ACR rejects JIT and sandbox modes at compile time (`TC[320]` is always 0), so `'nonjit` strips unreachable
+;; JIT evacuation (`rt_w2s_jev_*`), sandbox slow paths, and the full sandbox trampoline with zero-stub aliases.
 (def- xa-acr-c-stage2-rt (u-refs cmod0b bclo-refs0)
   (let* ((bclo-tbl (xa-air-rt-bclo-table))
          (index (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts)))
-         (raw (xa-air-m4b-select-rt-raw-prep u-refs cmod0b nil bclo-refs0 nil bclo-tbl index nil nil))
+         (raw (xa-air-m4b-select-rt-raw-prep u-refs cmod0b nil bclo-refs0 nil bclo-tbl index nil 'nonjit))
          (rt-data (nth 0 raw))
          (rt-rforms (nth 1 raw))
          (rt-fn-lbl-map (nth 3 raw))
          (cli-main-p (xa-air-m4b-main-export-p cmod0b))
+         ;; `fxor` is Alien's bitwise OR: force gc_entry(2)|clone_thread(8)|sse41(4096)|avx2(8192)|bmi2(131072),
+         ;; and `fxand -17` explicitly clears bit 16 (`full-sb-jit`).
          (tramp (xa-acr-c-gc-run-gate-x64
                   (xa-air-m4b-trampoline-ir-mask
-                    (fxor (if cli-main-p 146431 146430)
-                          (fxand (xa-air-m4b-tramp-mask-from-kept cli-main-p (nth 4 raw) u-refs bclo-refs0) 32768)))
+                    (fxand (fxor (xa-air-m4b-tramp-mask-from-kept cli-main-p (nth 4 raw) u-refs bclo-refs0) 143370) -17))
                   t nil nil nil))
          (sst1a (xa-stream-add-ir tramp 4194304 (xa-stream-new (xa-elf-code-off) nil)))
          (stubs (xa-air-m4b-nonjit-stubs-ir (nth 4 raw)))
          (sst1 (if (null stubs) sst1a (xa-stream-add-ir stubs 4194304 sst1a)))
          (rpr (xa-air-par-lower-compile-rt rt-rforms "x86-64" (nth 2 raw) bclo-tbl
                 rt-data rt-fn-lbl-map nil cmod0b sst1 index))
+         (sst2a (nth 1 rpr))
+         (sst2 (list (car sst2a)
+                     (xa-m4b-apply-zero-stub-lbls (xa-air-rt-nonjit-sb-alts) (nth 1 sst2a))
+                     (nth 2 sst2a)))
          (bclo-refs (xa-air-m4b-merge-bclos bclo-refs0
                       (xa-air-rt-bclo-refs-from-fn-lists (nth 2 rpr) rt-data nil bclo-tbl))))
-    (list (nth 0 rpr) (nth 1 rpr) bclo-refs)))
+    (list (nth 0 rpr) sst2 bclo-refs)))
 
 ;; Compile user forms with the bundled ACR green-actor runtime into a packed static ELF64 binary.
 ;; Runs the shared ACR front half (stage 1, fail-closed JIT-host rejection, audit/rewrite + preemption poll pass),
