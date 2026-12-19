@@ -68,28 +68,21 @@
         (error (cat "populate-log-entries failed: " (fsoutcome-err o)))
         (populate-log-entries (fsoutcome-store o) slot oid entry (fx+ i 1) n)))))
 
-;; 5-field inline sparse 4 KiB RAM page table: direct-indexed Section 5.1 reserved blocks 0..3 (AOSB 0/1 + AOSK 0/1) + sparse map for log-ring blocks >= 4.
-(struct SparseRam (b0 (? str)) (b1 (? str)) (b2 (? str)) (b3 (? str)) (rest (map i64 str)))
-
-;; Read one reserved 4 KiB block `pi` (0..3) from `SparseRam`.
-(def- sram-res-get ((sr SparseRam) (pi i64)) -> (? str)
-  (case pi (0 (sparseram-b0 sr)) (1 (sparseram-b1 sr)) (2 (sparseram-b2 sr)) (t (sparseram-b3 sr))))
-
-;; Update one reserved 4 KiB block `pi` (0..3) on `SparseRam` via 5-field inline struct.
-(def- sram-res-set ((sr SparseRam) (pi i64) (pg (? str))) -> SparseRam
+;; 5-slot sparse 4 KiB RAM page table [b0 b1 b2 b3 rest]: direct-indexed reserved blocks 0..3 + sparse map for blocks >= 4.
+(def- sram-res-set ((sr (vec any)) (pi i64) (pg (? str))) -> (vec any)
   (case pi
-    (0 (make-sparseram pg (sparseram-b1 sr) (sparseram-b2 sr) (sparseram-b3 sr) (sparseram-rest sr)))
-    (1 (make-sparseram (sparseram-b0 sr) pg (sparseram-b2 sr) (sparseram-b3 sr) (sparseram-rest sr)))
-    (2 (make-sparseram (sparseram-b0 sr) (sparseram-b1 sr) pg (sparseram-b3 sr) (sparseram-rest sr)))
-    (t (make-sparseram (sparseram-b0 sr) (sparseram-b1 sr) (sparseram-b2 sr) pg (sparseram-rest sr)))))
+    (0 (vec pg (at sr 1) (at sr 2) (at sr 3) (at sr 4)))
+    (1 (vec (at sr 0) pg (at sr 2) (at sr 3) (at sr 4)))
+    (2 (vec (at sr 0) (at sr 1) pg (at sr 3) (at sr 4)))
+    (t (vec (at sr 0) (at sr 1) (at sr 2) pg (at sr 4)))))
 
 ;; Merge direct-indexed reserved blocks 0..3 into a flat sparse map (cold path for cross-boundary ops).
-(def- sram-to-map ((sr SparseRam)) -> (map i64 str)
-  (let* ((m0 (sparseram-rest sr))
-         (p0 (sparseram-b0 sr)) (m1 (if (null p0) m0 (put m0 0 p0)))
-         (p1 (sparseram-b1 sr)) (m2 (if (null p1) m1 (put m1 1 p1)))
-         (p2 (sparseram-b2 sr)) (m3 (if (null p2) m2 (put m2 2 p2)))
-         (p3 (sparseram-b3 sr)))
+(def- sram-to-map ((sr (vec any))) -> (map i64 str)
+  (let* ((m0 (at sr 4))
+         (p0 (at sr 0)) (m1 (if (null p0) m0 (put m0 0 p0)))
+         (p1 (at sr 1)) (m2 (if (null p1) m1 (put m1 1 p1)))
+         (p2 (at sr 2)) (m3 (if (null p2) m2 (put m2 2 p2)))
+         (p3 (at sr 3)))
     (if (null p3) m3 (put m3 3 p3))))
 
 ;; Construct a sparse 4 KiB page-mapped RAM FsBackend of `usable` bytes reusing lib/os_fs_sim.aln.
@@ -102,11 +95,11 @@
           (res/Err "ERR_IO: read out of range")
           (let ((sr st))
             (cond
-              ((fx>= off 16384) (res/Ok (sim/os-fs-sim-read-range (sparseram-rest sr) usable off n blank)))
+              ((fx>= off 16384) (res/Ok (sim/os-fs-sim-read-range (at sr 4) usable off n blank)))
               ((and (fx= n 4096) (fx= (fxand off 4095) 0))
-               (let ((pg (sram-res-get sr (fxshr off 12)))) (res/Ok (if (null pg) blank pg))))
+               (let ((pg (at sr (fxshr off 12)))) (res/Ok (if (null pg) blank pg))))
               ((fx= (fxshr off 12) (fxshr (fx- (fx+ off n) 1) 12))
-               (let ((pg (sram-res-get sr (fxshr off 12))) (lo (fxand off 4095)))
+               (let ((pg (at sr (fxshr off 12))) (lo (fxand off 4095)))
                  (res/Ok (if (null pg) (sub blank 0 n) (sub pg lo (fx+ lo n))))))
               (t (res/Ok (sim/os-fs-sim-read-range (sram-to-map sr) usable off n blank)))))))
       (lambda ((st any) (off i64) (data str)) -> (pair any (res/Result bool str))
@@ -116,28 +109,28 @@
             (let ((sr st))
               (cond
                 ((fx>= off 16384)
-                 (cons (make-sparseram (sparseram-b0 sr) (sparseram-b1 sr) (sparseram-b2 sr) (sparseram-b3 sr)
-                                       (sim/os-fs-sim-splice-pages (sparseram-rest sr) usable off data blank)) ok-t))
+                 (cons (vec (at sr 0) (at sr 1) (at sr 2) (at sr 3)
+                            (sim/os-fs-sim-splice-pages (at sr 4) usable off data blank)) ok-t))
                 ((and (fx> dlen 0) (fx<= (fx+ (fxand off 4095) dlen) 4096))
                  (let ((pi (fxshr off 12)))
-                   (cons (sram-res-set sr pi (sim/os-fs-sim-splice-one-4k (sram-res-get sr pi) (fxand off 4095) data blank)) ok-t)))
+                   (cons (sram-res-set sr pi (sim/os-fs-sim-splice-one-4k (at sr pi) (fxand off 4095) data blank)) ok-t)))
                 (t (let ((m5 (sim/os-fs-sim-splice-pages (sram-to-map sr) usable off data blank)))
-                     (cons (make-sparseram (get m5 0) (get m5 1) (get m5 2) (get m5 3) (del (del (del (del m5 0) 1) 2) 3)) ok-t))))))))
+                     (cons (vec (get m5 0) (get m5 1) (get m5 2) (get m5 3) (del (del (del (del m5 0) 1) 2) 3)) ok-t))))))))
       (lambda ((st any) (blk i64)) -> (pair any (res/Result bool str))
         (let ((sr st))
           (if (and (fx>= blk 0) (fx< blk 4))
             (cons (sram-res-set sr blk nil) ok-t)
-            (cons (make-sparseram (sparseram-b0 sr) (sparseram-b1 sr) (sparseram-b2 sr) (sparseram-b3 sr)
-                                  (del (sparseram-rest sr) blk)) ok-t))))
+            (cons (vec (at sr 0) (at sr 1) (at sr 2) (at sr 3)
+                       (del (at sr 4) blk)) ok-t))))
       (lambda ((st any) (off i64) (n i64)) -> (res/Result bool str)
         (if (or (fx< off 0) (fx< n 0) (fx> off usable) (fx> n (fx- usable off)))
           (res/Err "ERR_IO: blank check out of range")
           (let ((sr st) (end (fx+ off n)))
             (cond
               ((fx= n 0) ok-t)
-              ((fx>= off 16384) (if (sim/os-fs-sim-blank-p (sparseram-rest sr) usable off end) ok-t ok-nil))
+              ((fx>= off 16384) (if (sim/os-fs-sim-blank-p (at sr 4) usable off end) ok-t ok-nil))
               ((fx= (fxshr off 12) (fxshr (fx- end 1) 12))
-               (let ((pg (sram-res-get sr (fxshr off 12))) (lo (fxand off 4095)))
+               (let ((pg (at sr (fxshr off 12))) (lo (fxand off 4095)))
                  (if (or (null pg) (sim/os-fs-sim-all-ff-p pg lo (fx+ lo n))) ok-t ok-nil)))
               (t (if (sim/os-fs-sim-blank-p (sram-to-map sr) usable off end) ok-t ok-nil))))))
       (lambda ((st any) (off i64) (n i64)) -> (res/Result bool str) ok-nil)
@@ -148,7 +141,7 @@
       (lambda ((st any) (slot-ab i64)) -> (res/Result str str)
         (if (or (fx< slot-ab 0) (fx> slot-ab 1))
           (res/Err "ERR_INVAL: bad key slot")
-          (let ((pg (sram-res-get st (fx+ 2 slot-ab)))) (res/Ok (if (null pg) blank pg)))))
+          (let ((pg (at st (fx+ 2 slot-ab)))) (res/Ok (if (null pg) blank pg)))))
       (lambda ((st any) (slot-ab i64) (data str)) -> (pair any (res/Result bool str))
         (if (or (fx< slot-ab 0) (fx> slot-ab 1) (fx> (len data) 4096))
           (cons st (res/Err "ERR_INVAL: bad key slot"))
@@ -158,7 +151,7 @@
 ;; Format a RAM-backed FsStore at profile `tier`, register domains 1 and 3, create Space 1, and mint root cap.
 (def- init-ram-store-tier ((nonce str) (tier i64) (usable i64) (max-b i64) (max-sb i64) (max-ckpt i64)) -> (pair FsStore i64)
   (let* ((be (make-sparse-ram-backend usable))
-         (med (make-sparseram nil nil nil nil (map)))
+         (med (vec nil nil nil nil (map)))
          (rf (os-fs-format be med tier (make-uuid16) nonce))
          (st0 (if (res/err-p rf) (error (res/err-err rf)) (res/ok-val rf)))
          (st1 (os-fs-register-domain (os-fs-register-domain st0 1 "kernel" nil) 3 "bench" nil))
