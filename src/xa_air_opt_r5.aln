@@ -2772,21 +2772,21 @@
 ;; Round-2 `l.ult` Typed-Vec Length `i32` Range Proof, Inductive GFP & Elision
 ;; (`xa-air-r2h-vlen-rpo` lives in `src/xa_air_opt_vec_alias.aln` to keep `r5.aln` <= 3,000 LOC.)
 ;; Extract `(x . off)` from `a0 = (var v)` where `v` is `x + k` (`|k| <= 1024`) or `v` itself (`off = 0`).
-(def- xa-air-r2h-add-off (a0 def-m)
+(def xa-air-r2h-add-off (a0 def-m)
   (if (not (eq (xa-air-v-op-tag a0) 'var)) nil
     (let* ((v (xa-air-v-op-arg1 a0)) (di (get def-m v)) (as (if (and (not (null di)) (equal (str (xa-air-inst-op di)) "l.add")) (xa-air-inst-args di) nil)))
       (cond ((and (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 1 as))) (fx>= (xa-air-v-op-arg1 (nth 1 as)) -1024) (fx<= (xa-air-v-op-arg1 (nth 1 as)) 1024)) (cons (xa-air-v-op-arg1 (nth 0 as)) (xa-air-v-op-arg1 (nth 1 as))))
             ((and (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 1 as)) 'var) (eq (xa-air-v-op-tag (nth 0 as)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 0 as))) (fx>= (xa-air-v-op-arg1 (nth 0 as)) -1024) (fx<= (xa-air-v-op-arg1 (nth 0 as)) 1024)) (cons (xa-air-v-op-arg1 (nth 1 as)) (xa-air-v-op-arg1 (nth 0 as))))
             (t (cons v 0))))))
 ;; Add dominating block `bid` to `dm[v]` (capped at 32 entries per var for O(1) lookup).
-(def- xa-air-r2h-dm-add (dm v (bid i64))
+(def xa-air-r2h-dm-add (dm v (bid i64))
   (let ((old (get dm v)))
     (cond ((null old) (put dm v (list bid))) ((or (fx>= (xa-list-len old) 32) (xa-air-opt-list-has-eq-p old bid)) dm) (t (put dm v (cons bid old))))))
 ;; Add both `base` and `a0` to `dm` at dominating block `bid`.
 (def- xa-air-r2h-dm-add2 (dm bo a0 (bid i64))
   (let ((d1 (xa-air-r2h-dm-add dm (car bo) bid))) (if (fx= (cdr bo) 0) d1 (xa-air-r2h-dm-add d1 (xa-air-v-op-arg1 a0) bid))))
 ;; True when any block in `ds` dominates `b` under O(1) Euler-tour table `euler`.
-(def- xa-air-r2h-any-dom-p (ds (b i64) euler) -> bool
+(def xa-air-r2h-any-dom-p (ds (b i64) euler) -> bool
   (cond ((null ds) nil) ((xa-air-v-dom-p (car ds) b euler) t) (t (xa-air-r2h-any-dom-p (cdr ds) b euler))))
 ;; Return sole jump target of single-pred block `bid` (stepping 1 hop past `br _ next trap`), or `-1`.
 (def- xa-air-r2h-hop1 ((bid i64) (blks vec) bi pc) -> i64
@@ -2854,7 +2854,12 @@
                       (and (eq (xa-air-v-op-tag (nth 1 cas)) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 (nth 1 cas)))
                            (fx> (xa-air-v-op-arg1 (nth 1 cas)) 0) (fx<= (xa-air-v-op-arg1 (nth 1 cas)) 268435456))))
              (let* ((a0 (nth 0 cas)) (bo (xa-air-r2h-add-off a0 def-m))
-                    (u1 (if (or (not t-ok) (null bo)) udom (xa-air-r2h-dm-add2 udom bo a0 tid)))
+                    (u0 (if (or (not t-ok) (null bo)) udom (xa-air-r2h-dm-add2 udom bo a0 tid)))
+                    (wi (if (and t-ok (eq (xa-air-v-op-tag a0) 'var)) (get def-m (xa-air-v-op-arg1 a0)) nil))
+                    (was (if (and (not (null wi)) (equal (str (xa-air-inst-op wi)) "l.add")) (xa-air-inst-args wi) nil))
+                    (wx (cond ((not (fx= (xa-list-len was) 2)) nil) ((equal (nth 1 was) (nth 1 cas)) (nth 0 was)) ((equal (nth 0 was) (nth 1 cas)) (nth 1 was)) (t nil)))
+                    (wbo (if (null wx) nil (xa-air-r2h-add-off wx def-m)))
+                    (u1 (if (null wbo) u0 (xa-air-r2h-dm-add2 u0 wbo wx tid)))
                     (mid (if (null bo) -1 (xa-air-r2h-neg-merge fid a0 (nth 1 cas) blks bi pc def-m)))
                     (ttm (if t-ok (xa-air-blk-term (vec-ref blks tid)) nil)) (ttas (if (null ttm) nil (xa-air-term-args ttm)))
                     (tb1 (if (and (not (null ttm)) (equal (str (xa-air-term-op ttm)) "br") (fx>= (xa-list-len ttas) 3)) (get bi (str (xa-air-v-op-arg1 (nth 1 ttas)))) -1))
@@ -2939,9 +2944,10 @@
              (pc (xa-air-opt-l-dp-pred-counts blks 0 nb bi (map))) (it (xa-air-dbp-inst-tgts-blks blks 0 nb (map)))
              (s0 (xa-air-r2h-seed-rpo rpo blks vt lm1 euler dm nil (map) (map)))
              (bd (xa-air-r2h-br-dom blks 0 nb bi pc it dm lm1 (car s0) (map) (map)))
-             (s1 (if (fx= (map-len (car bd)) 0) s0 (xa-air-r2h-seed-rpo rpo blks vt lm1 euler dm (car bd) (car s0) (cdr s0))))
-             (rm2 (xa-air-r2h-bp-refine-ex blks nb bi it dm euler (car s1) (car bd) (cdr bd) (cdr s1) lm1 do-i32 do-sh3)))
-        (vec dm euler nb rm2 (car bd) (cdr bd) (cdr s1))))))
+             (ud (if (fx= (map-len (car bd)) 0) (car bd) (xa-air-r2h-udom-enrich rpo blks nb bi (nth 0 p1) it dm euler (car bd))))
+             (s1 (if (fx= (map-len ud) 0) s0 (xa-air-r2h-seed-rpo rpo blks vt lm1 euler dm ud (car s0) (cdr s0))))
+             (rm2 (xa-air-r2h-bp-refine-ex blks nb bi it dm euler (car s1) ud (cdr bd) (cdr s1) lm1 do-i32 do-sh3)))
+        (vec dm euler nb rm2 ud (cdr bd) (cdr s1))))))
 ;; Return `x` when `s = (l.sext (type i64) (l.trunc (type i32) x))`, else nil.
 (def- xa-air-r2h-sx-tr-var (s def-m)
   (let* ((si (get def-m s)) (sas (if (and (not (null si)) (equal (str (xa-air-inst-op si)) "l.sext")) (xa-air-inst-args si) nil))

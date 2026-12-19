@@ -197,6 +197,41 @@
       (r3-interval-count v lo hi (fx+ i 1) n
         (if (and (fx>= x lo) (fx<= x hi) (not (fx= x lo))) (fx+ acc 1) acc)))))
 
+;; R4: Fused 2-level tail-recursive loop (`split-inner` + combined `(or a0 (sub lim bd)) >= 0` guard + invariant BCE).
+(def- r4-fused-nested ((a &i32-vec) (cfg &i32-vec) (w i64) (ei i64) (e-end i64) (acc i64)) -> i64
+  (if (fx>= ei e-end)
+    (let ((nw (fx+ w 8)))
+      (if (fx>= nw (i32-vec-ref a 0))
+        acc
+        (let ((e0 (i32-vec-ref cfg nw)) (e1 (i32-vec-ref cfg (fx+ nw 1))))
+          (r4-fused-nested a cfg nw e0 e1 acc))))
+    (let ((v (i32-vec-ref cfg ei))
+          (cur (i32-vec-ref a (fx+ w 3))))
+      (r4-fused-nested a cfg w (fx+ ei 1) e-end (fx+ acc (fx+ cur v))))))
+
+;; R4: Simultaneous back-edge parameter update `(ei, j) <- (j, j + 1)` must use single-hop (not transitive) substitution.
+(def- r4-fused-swap ((a &i32-vec) (cfg &i32-vec) (w i64) (ei i64) (j i64) (e-end i64) (acc i64)) -> i64
+  (if (fx>= ei e-end)
+    (let ((nw (fx+ w 8)))
+      (if (fx>= nw (i32-vec-ref a 0))
+        acc
+        (let ((e0 (i32-vec-ref cfg nw)) (e1 (i32-vec-ref cfg (fx+ nw 1))))
+          (r4-fused-swap a cfg nw e0 (fx+ e0 1) e1 acc))))
+    (let ((v (i32-vec-ref cfg ei))
+          (cur (i32-vec-ref a (fx+ w 3))))
+      (r4-fused-swap a cfg w j (fx+ j 1) e-end (fx+ acc (fx+ cur v))))))
+
+;; R4: Interval-fused `ult-add + ge0` BCE + `(l.and (l.shl x 3) m)` CSE + negative/OOB trap safety.
+(def- r4-ult-add-sum ((f &i32-vec) (w i64) (hi i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((raw (i32-vec-ref f i))
+           (t (fxand raw 32767))
+           (x (i32-vec-ref f (fx+ t 4))))
+      (if (and (fx>= w 0) (fx<= w x) (fx<= x hi) (not (fx= x w)))
+        (r4-ult-add-sum f w hi (fx+ i 1) n (fx+ acc (fx+ (i32-vec-ref f x) (fx+ t 1))))
+        (r4-ult-add-sum f w hi (fx+ i 1) n acc)))))
+
 ;; Run all positive and adversarial regression cases and verify exact error messages.
 (def main () -> (list any) !try
   (let* ((t1 (lst-len (tak-list (mk-list 10 (list)) (mk-list 6 (list)) (mk-list 3 (list))) 0))
@@ -244,8 +279,16 @@
          (ifn (r3-interval-count iv0 5 15 0 5 0))
          (ife (r3-interval-count iv0 10 10 0 5 0))
          (ifi (r3-interval-count iv0 15 5 0 5 0))
-         (ifx (r3-interval-count iv0 -2147483648 2147483647 0 5 0)))
+         (ifx (r3-interval-count iv0 -2147483648 2147483647 0 5 0))
+         ;; R4 positive & negative controls (inner-loop extraction, fused guard OOB/neg, ult-add BCE):
+         ((r4a !i32-vec) (i32-vec-set (i32-vec-make 32 0) 0 24))
+         ((r4c !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 32 3) 8 0) 9 3) 16 2) 17 2) 0 10) 1 20))
+         (r4ok (r4-fused-nested r4a r4c 0 0 0 0))
+         (r4sw (fx+ (r4-fused-swap r4a r4c 0 0 1 0 0) (r4-fused-swap (i32-vec-make 40 0) (i32-vec-make 40 0) 0 0 1 0 0)))
+         (r4oob (xa-try (lambda () (r4-fused-nested (i32-vec-set (i32-vec-make 40 0) 0 16) (i32-vec-set (i32-vec-set (i32-vec-make 40 0) 8 0) 9 99) 0 0 0 0))))
+         ((r4f !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 32 7) 0 2) 6 10) 10 42) 1 1))
+         (r4u (r4-ult-add-sum r4f 4 12 0 2 0)))
     (list t1 t2 t3 t4 tc c6 a1 a2 a3 a4 (at e1 0) (at e1 1) (at e2 0) (at e2 1) (i32-vec-ref s3 2)
           (i32-vec-ref s3f 2) (at e3 0) (at e4 0) id1 cm1 (i32-vec-ref w0z 2) (i32-vec-ref w1 2) (i32-vec-ref w2 2) r17n
           r3z r3s0 r3s1 (at r3se 0) (u8-vec-u32-at sp0 16) (u8-vec-u32-at sp0 20) (at spe 0) (at spn 0)
-          (i32-vec-ref tr0 7) (i32-vec-ref tr0 4) (i32-vec-ref tr8 7) ifn ife ifi ifx)))
+          (i32-vec-ref tr0 7) (i32-vec-ref tr0 4) (i32-vec-ref tr8 7) ifn ife ifi ifx r4ok r4sw (at r4oob 0) r4u)))
