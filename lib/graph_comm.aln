@@ -316,7 +316,7 @@
                (orient-simple-loop off adj n u1 (fx- hi end) end hi q (i32-vec-set d u1 q) a seen)))))))
 
   ;; BCE inner row loop fusing undirected unweighted bijection check, simplicity check, and degree-oriented DAG build.
-  ;; sda = [seen(n) | fo(n+1) | fa(half) | meta_qo | meta_bl]; udu = (u << 26) | du; qb = (qo << 27) | (bal << 1) | ns.
+  ;; Forward arcs (q > p) verify a[q] == u & mates[q] == p; backward arcs (q < p) skip q-in-row check via bijection.
   (def- vo-row ((sda !i32-vec) (off i32-vec) (a i32-vec) (mates i32-vec) (p i64) (end i64) (udu i64) (qb i64)) -> !i32-vec
     (if (fx>= p end)
       (let ((m0 (fx- (len sda) 2)))
@@ -324,27 +324,24 @@
       (let ((q (i32-vec-ref mates p)) (v (i32-vec-ref a p)) (n (fx- (len off) 1)))
         (if (or (fx= q p) (fx< v 0) (fx>= v n))
           (i32-vec-set sda (fx- (len sda) 2) -1)
-          (let ((ov (i32-vec-ref off v)) (ov1 (i32-vec-ref off (fx+ v 1))))
-            (if (or (fx< q ov) (fx>= q ov1))
-              (i32-vec-set sda (fx- (len sda) 2) -1)
-              (let ((qb1
-                      (cond
-                        ((fx< q p) (if (fx> (fxand qb 134217726) 0) (fx- qb 2) -1))
-                        ((fx= (i32-vec-ref mates q) p) (fx+ qb 2))
+          (let* ((ov (i32-vec-ref off v)) (ov1 (i32-vec-ref off (fx+ v 1))) (u (fxshr udu 26))
+                 (qb1 (cond
+                        ((fx< q p) (if (and (fx>= q 0) (fx> (fxand qb 134217726) 0)) (fx- qb 2) -1))
+                        ((and (fx>= q ov) (fx< q ov1) (fx= (i32-vec-ref a q) u) (fx= (i32-vec-ref mates q) p)) (fx+ qb 2))
                         (t -1))))
-                (if (fx< qb1 0)
-                  (i32-vec-set sda (fx- (len sda) 2) -1)
-                  (let* ((u (fxshr udu 26)) (st (fx+ u 1)))
-                    (if (or (fx= v u) (fx= (i32-vec-ref sda v) st))
-                      (vo-row sda off a mates (fx+ p 1) end udu (fxor qb1 1))
-                      (let* (((s1 !i32-vec) (i32-vec-set sda v st))
-                             (du (fxand udu 67108863)) (dv (fx- ov1 ov)))
-                        (if (and (fx= (fxand qb1 1) 0) (or (fx< du dv) (and (fx= du dv) (fx< u v))))
-                          (let ((qo (fxshr qb1 27)))
-                            (if (fx>= qo (fx- (len s1) 2))
-                              (i32-vec-set s1 (fx- (len s1) 2) -1)
-                              (vo-row (i32-vec-set s1 qo v) off a mates (fx+ p 1) end udu (fx+ qb1 134217728))))
-                          (vo-row s1 off a mates (fx+ p 1) end udu qb1)))))))))))))
+            (if (fx< qb1 0)
+              (i32-vec-set sda (fx- (len sda) 2) -1)
+              (let ((st (fx+ u 1)))
+                (if (or (fx= v u) (fx= (i32-vec-ref sda v) st))
+                  (vo-row sda off a mates (fx+ p 1) end udu (fxor qb1 1))
+                  (let* (((s1 !i32-vec) (i32-vec-set sda v st))
+                         (du (fxand udu 67108863)) (dv (fx- ov1 ov)))
+                    (if (and (fx= (fxand qb1 1) 0) (or (fx< du dv) (and (fx= du dv) (fx< u v))))
+                      (let ((qo (fxshr qb1 27)))
+                        (if (fx>= qo (fx- (len s1) 2))
+                          (i32-vec-set s1 (fx- (len s1) 2) -1)
+                          (vo-row (i32-vec-set s1 qo v) off a mates (fx+ p 1) end udu (fx+ qb1 134217728))))
+                      (vo-row s1 off a mates (fx+ p 1) end udu qb1)))))))))))
 
   ;; Outer row loop for single-pass fused validation + simplicity check + degree-oriented DAG build into sda.
   (def- vo-rows ((sda !i32-vec) (off i32-vec) (a i32-vec) (mates i32-vec) (u i64) (n i64) (lo i64) (qo i64) (bl i64)) -> !i32-vec
@@ -534,27 +531,26 @@
            (r/Ok (make-clustering a (if (fx= w 0) 0.0 (f64/ (f64 (* 3 (triangles-total tri))) (f64 w))))))))))
 
   ;; BCE inner row loop fusing undirected unweighted bijection check and simplicity check into ws[0..n] (zero extra seen!).
-  ;; ubl = (u << 27) | (bal << 1) | ns; writes final (bal<<1)|ns or -1 (malformed) into ws[len-1].
+  ;; Forward arcs (q > p) verify a[q] == u & mates[q] == p; backward arcs (q < p) skip off[v]/off[v+1] via bijection (bal == 0).
   (def- vs-row ((ws !i32-vec) (off i32-vec) (a i32-vec) (mates i32-vec) (p i64) (end i64) (ubl i64)) -> !i32-vec
     (if (fx>= p end)
       (i32-vec-set ws (fx- (len ws) 1) (fxand ubl 134217727))
       (let ((q (i32-vec-ref mates p)) (v (i32-vec-ref a p)) (n (fx- (len off) 1)))
         (if (or (fx= q p) (fx< v 0) (fx>= v n))
           (i32-vec-set ws (fx- (len ws) 1) -1)
-          (let ((ov (i32-vec-ref off v)) (ov1 (i32-vec-ref off (fx+ v 1))))
-            (if (or (fx< q ov) (fx>= q ov1))
+          (let* ((u (fxshr ubl 27))
+                 (ubl1 (cond
+                         ((fx< q p) (if (and (fx>= q 0) (fx> (fxand ubl 134217726) 0)) (fx- ubl 2) -1))
+                         ((and (fx>= q (i32-vec-ref off v)) (fx< q (i32-vec-ref off (fx+ v 1)))
+                               (fx= (i32-vec-ref a q) u) (fx= (i32-vec-ref mates q) p))
+                          (fx+ ubl 2))
+                         (t -1))))
+            (if (fx< ubl1 0)
               (i32-vec-set ws (fx- (len ws) 1) -1)
-              (let ((ubl1
-                      (cond
-                        ((fx< q p) (if (fx> (fxand ubl 134217726) 0) (fx- ubl 2) -1))
-                        ((fx= (i32-vec-ref mates q) p) (fx+ ubl 2))
-                        (t -1))))
-                (if (fx< ubl1 0)
-                  (i32-vec-set ws (fx- (len ws) 1) -1)
-                  (let* ((u (fxshr ubl1 27)) (st (fx+ u 1)))
-                    (if (or (fx= v u) (fx= (i32-vec-ref ws v) st))
-                      (vs-row ws off a mates (fx+ p 1) end (fxor ubl1 1))
-                      (vs-row (i32-vec-set ws v st) off a mates (fx+ p 1) end ubl1)))))))))))
+              (let ((st (fx+ u 1)))
+                (if (or (fx= v u) (fx= (i32-vec-ref ws v) st))
+                  (vs-row ws off a mates (fx+ p 1) end (fxor ubl1 1))
+                  (vs-row (i32-vec-set ws v st) off a mates (fx+ p 1) end ubl1)))))))))
 
   ;; Outer row loop for fused bijection + simplicity validation over ws[0..n].
   (def- vs-rows ((ws !i32-vec) (off i32-vec) (a i32-vec) (mates i32-vec) (u i64) (n i64) (lo i64) (bl i64)) -> !i32-vec
@@ -591,34 +587,34 @@
         (core-order-p (i32-vec-set (i32-vec-set (i32-vec-set ws bd (fx+ p 1)) (fx+ n u) p) (fx+ (fxshl n 1) p) u)
           (fx+ u 1) n b0))))
 
-  ;; 6-GP-param BCE inner k-core peeling loop over ws = [deg(n) | pos(n) | vert(n) | bin(n+1)] (deg at offset 0!).
-  (def- peel-row ((ws !i32-vec) (adj i32-vec) (n i64) (du i64) (p i64) (end i64)) -> !i32-vec
-    (if (fx>= p end) ws
-      (let* ((v (i32-vec-ref adj p)) (d (i32-vec-ref ws v)))
+  ;; Copies ws[base..base+n) into an exact-length output i32-vec.
+  (def- slice-i32 ((out !i32-vec) (src i32-vec) (base i64) (i i64) (n i64)) -> i32-vec
+    (if (fx>= i n) out (slice-i32 (i32-vec-set out i (i32-vec-ref src (fx+ base i))) src base (fx+ i 1) n)))
+
+  ;; Fused 6-GP-param k-core peeling loop over packed ws = [deg(n) | pos(n) | vert(n) | bin(n+1)] (1 wr_chk total, 0 per-row calls!).
+  ;; idu = (i << 28) | du; n = (len(ws) - 1) >> 2 (computed in 1 shift on row advance only, n <= 8,388,607).
+  (def- peel-p-loop ((ws !i32-vec) (off i32-vec) (adj i32-vec) (idu i64) (p i64) (end i64)) -> i32-vec
+    (if (fx< p end)
+      (let* ((v (i32-vec-ref adj p)) (d (i32-vec-ref ws v)) (du (fxand idu 268435455)))
         (if (fx<= d du)
-          (peel-row ws adj n du (fx+ p 1) end)
-          (let* ((n2 (fxshl n 1)) (b (fx+ (fx+ n2 n) d))
+          (peel-p-loop ws off adj idu (fx+ p 1) end)
+          (let* ((n (fxshr (fx- (len ws) 1) 2)) (n2 (fxshl n 1)) (b (fx+ (fx+ n2 n) d))
                  (j (i32-vec-ref ws (fx+ n v))) (s (i32-vec-ref ws b))
                  ((ws1 !i32-vec)
                   (if (fx= j s) ws
                     (let ((w (i32-vec-ref ws (fx+ n2 s))))
                       (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ws (fx+ n2 j) w) (fx+ n2 s) v)
                                      (fx+ n w) j) (fx+ n v) s)))))
-            (peel-row (i32-vec-set (i32-vec-set ws1 b (fx+ s 1)) v (fx- d 1))
-              adj n du (fx+ p 1) end))))))
+            (peel-p-loop (i32-vec-set (i32-vec-set ws1 b (fx+ s 1)) v (fx- d 1)) off adj idu (fx+ p 1) end))))
+      (let ((n (fxshr (fx- (len ws) 1) 2)) (i (fxshr idu 28)))
+        (if (fx>= i n)
+          (slice-i32 (i32-vec-make n 0) ws 0 0 n)
+          (let* ((u (i32-vec-ref ws (fx+ (fxshl n 1) i))) (du (i32-vec-ref ws u)))
+            (peel-p-loop ws off adj (fxor (fxshl (fx+ i 1) 28) du) (i32-vec-ref off u) (i32-vec-ref off (fx+ u 1))))))))
 
-  ;; Copies ws[base..base+n) into an exact-length output i32-vec.
-  (def- slice-i32 ((out !i32-vec) (src i32-vec) (base i64) (i i64) (n i64)) -> i32-vec
-    (if (fx>= i n) out (slice-i32 (i32-vec-set out i (i32-vec-ref src (fx+ base i))) src base (fx+ i 1) n)))
-
-  ;; Outer k-core vertex peeling loop over packed ws = [deg(n) | pos(n) | vert(n) | bin(n+1)].
+  ;; Entrypoint for fused packed k-core peeling over ws = [deg(n) | pos(n) | vert(n) | bin(n+1)].
   (def- peel-p ((ws !i32-vec) (off i32-vec) (adj i32-vec) (n i64) (i i64)) -> i32-vec
-    (if (fx>= i n) (slice-i32 (i32-vec-make n 0) ws 0 0 n)
-      (let* ((u (i32-vec-ref ws (fx+ (fxshl n 1) i))) (du (i32-vec-ref ws u))
-             (lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1))))
-        (if (fx>= lo hi)
-          (peel-p ws off adj n (fx+ i 1))
-          (peel-p (peel-row ws adj n du lo hi) off adj n (fx+ i 1))))))
+    (peel-p-loop ws off adj (fxshl i 28) 0 0))
 
   ;; Histograms degrees into separate arrays when 4*n + 1 exceeds the packed vector ceiling.
   (def- core-hist ((off i32-vec) (adj i32-vec) (n i64) (u i64) (bin !i32-vec) (deg !i32-vec)) -> i32-vec
@@ -826,22 +822,21 @@
   ;; labels(n) is borrowed read-only during scan; tc=[cnt(n)|touched(n)|other-cnt|nt] (128 KiB, 2x smaller cache, 0 base2!).
   (struct UnitCtx (off i32-vec) (adj i32-vec) (nd f64-vec) (total f64) (eps f64) (slack f64) (n i64) (base2 i64) (base3 i64) (loop-free bool))
 
-  ;; 6-GP-param zero-spill loop-free unweighted Louvain edge scan for deg < 65536 (full BCE on adj[p]).
-  ;; state = (own << 32) | (nt_rel << 16) | other; writes other and (n + nt_rel) into tc[2n..2n+1].
-  (def- scan-unit-simple6 ((tc !i32-vec) (adj i32-vec) (labels &i32-vec) (p i64) (end i64) (state i64)) -> !i32-vec
+  ;; 7-GP-param loop-free unweighted Louvain edge scan with unpacked register own (zero shift/mask on c == own!).
+  ;; nts = (nt << 16) | other; writes other and nt into tc[2n..2n+1].
+  (def- scan-unit-simple6 ((tc !i32-vec) (adj i32-vec) (labels &i32-vec) (p i64) (end i64) (own i64) (nts i64)) -> !i32-vec
     (if (fx>= p end)
       (let ((m0 (fx- (len tc) 2)))
-        (i32-vec-set (i32-vec-set tc m0 (fxand state 65535))
-          (fx+ m0 1) (fxand (fxshr state 16) 65535)))
+        (i32-vec-set (i32-vec-set tc m0 (fxand nts 65535)) (fx+ m0 1) (fxshr nts 16)))
       (let* ((v (i32-vec-ref adj p)) (c (i32-vec-ref labels v)))
-        (if (fx= c (fxshr state 32))
-          (scan-unit-simple6 tc adj labels (fx+ p 1) end state)
+        (if (fx= c own)
+          (scan-unit-simple6 tc adj labels (fx+ p 1) end own nts)
           (let ((prev (i32-vec-ref tc c)))
             (if (fx= prev 0)
-              (scan-unit-simple6 (i32-vec-set (i32-vec-set tc (fxand (fxshr state 16) 65535) c) c 1)
-                adj labels (fx+ p 1) end (fx+ state 65537))
+              (scan-unit-simple6 (i32-vec-set (i32-vec-set tc (fxshr nts 16) c) c 1)
+                adj labels (fx+ p 1) end own (fx+ nts 65537))
               (scan-unit-simple6 (i32-vec-set tc c (fx+ prev 1))
-                adj labels (fx+ p 1) end (fx+ state 1))))))))
+                adj labels (fx+ p 1) end own (fx+ nts 1))))))))
 
   ;; Unpacked loop-free unweighted Louvain edge scan fallback for giant hubs (deg >= 65536).
   (def- scan-unit-simple ((tc !i32-vec) (adj i32-vec) (labels &i32-vec) (p i64) (end i64) (own i64) (nt i64) (other i64)) -> !i32-vec
@@ -924,7 +919,7 @@
                ((tc1 !i32-vec)
                 (cond
                   ((and lf (fx<= n 32767) (fx< (fx- hi lo) 32768))
-                   (scan-unit-simple6 tc adj labels lo hi (fxor (fxshl own 32) (fxshl n 16))))
+                   (scan-unit-simple6 tc adj labels lo hi own (fxshl n 16)))
                   (lf (scan-unit-simple tc adj labels lo hi own n 0))
                   (t (scan-unit-row tc adj labels lo hi own n 0 u))))
                (mval (i32-vec-ref tc1 m0)) (own-cnt (if lf (fx- (fx- hi lo) mval) mval))
@@ -996,7 +991,7 @@
                    ((tc1 !i32-vec)
                     (cond
                       ((and lf (fx<= n 32767) (fx< (fx- hi lo) 32768))
-                       (scan-unit-simple6 tc adj labels lo hi (fxor (fxshl own 32) (fxshl n 16))))
+                       (scan-unit-simple6 tc adj labels lo hi own (fxshl n 16)))
                       (lf (scan-unit-simple tc adj labels lo hi own n 0))
                       (t (scan-unit-row tc adj labels lo hi own n 0 u))))
                    (mval (i32-vec-ref tc1 base2)) (own-cnt (if lf (fx- (fx- hi lo) mval) mval))

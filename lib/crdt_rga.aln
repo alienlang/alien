@@ -499,59 +499,52 @@
   (def- cv-at ((v i32-vec) (i i64) (dci i64) (dd i64)) -> i64
     (let ((x (i32-vec-ref v i))) (if (fx= i dci) (fx+ x dd) x)))
 
-  ;; Parallel-load tree-sum-of-4 visible-count scan over chunk cvis with optional single-chunk delta (dci, dd).
+  ;; Parallel-load tree-sum-of-4 visible-count scan over chunk cvis (1 delta range check per 4 chunks!).
   (def- scan-vis ((v i32-vec) (i i64) (rem i64) (n i64) (dci i64) (dd i64)) -> (values i64 i64)
     (if (fx<= (fx+ i 4) n)
-      (let* ((c0 (cv-at v i dci dd)) (c1 (cv-at v (fx+ i 1) dci dd))
-             (c2 (cv-at v (fx+ i 2) dci dd)) (c3 (cv-at v (fx+ i 3) dci dd))
-             (s4 (fx+ (fx+ c0 c1) (fx+ c2 c3))))
-        (cond
-          ((fx>= rem s4) (scan-vis v (fx+ i 4) (fx- rem s4) n dci dd))
-          ((fx< rem c0) (values i rem))
-          (t (let ((r1 (fx- rem c0)))
-               (if (fx< r1 c1) (values (fx+ i 1) r1)
-                 (let ((r2 (fx- r1 c1)))
-                   (if (fx< r2 c2) (values (fx+ i 2) r2) (values (fx+ i 3) (fx- r2 c2)))))))))
-      (let ((c (cv-at v i dci dd)))
-        (if (fx>= rem c) (scan-vis v (fx+ i 1) (fx- rem c) n dci dd) (values i rem)))))
+      (let* ((c0 (i32-vec-ref v i)) (c1 (i32-vec-ref v (fx+ i 1))) (c2 (i32-vec-ref v (fx+ i 2))) (c3 (i32-vec-ref v (fx+ i 3)))
+             (s4 (fx+ (fx+ (fx+ c0 c1) (fx+ c2 c3)) (if (and (fx>= dci i) (fx< dci (fx+ i 4))) dd 0))))
+        (if (fx>= rem s4) (scan-vis v (fx+ i 4) (fx- rem s4) n dci dd)
+          (let ((d0 (if (fx= i dci) (fx+ c0 dd) c0)) (d1 (if (fx= (fx+ i 1) dci) (fx+ c1 dd) c1)) (d2 (if (fx= (fx+ i 2) dci) (fx+ c2 dd) c2)))
+            (cond ((fx< rem d0) (values i rem)) ((fx< (fx- rem d0) d1) (values (fx+ i 1) (fx- rem d0)))
+                  ((fx< (fx- (fx- rem d0) d1) d2) (values (fx+ i 2) (fx- (fx- rem d0) d1)))
+                  (t (values (fx+ i 3) (fx- (fx- (fx- rem d0) d1) d2)))))))
+      (let ((c (cv-at v i dci dd))) (if (fx>= rem c) (scan-vis v (fx+ i 1) (fx- rem c) n dci dd) (values i rem)))))
 
-  ;; Backward parallel-load tree-sum-of-4 visible-count scan over chunk cvis with optional single-chunk delta.
+  ;; Backward parallel-load tree-sum-of-4 visible-count scan over chunk cvis (1 delta range check per 4 chunks!).
   (def- scan-vis-back ((v i32-vec) (i i64) (rem-from-end i64) (dci i64) (dd i64)) -> (values i64 i64)
     (if (fx>= i 3)
-      (let* ((c0 (cv-at v i dci dd)) (c1 (cv-at v (fx- i 1) dci dd))
-             (c2 (cv-at v (fx- i 2) dci dd)) (c3 (cv-at v (fx- i 3) dci dd))
-             (s4 (fx+ (fx+ c0 c1) (fx+ c2 c3))))
-        (cond
-          ((fx>= rem-from-end s4) (scan-vis-back v (fx- i 4) (fx- rem-from-end s4) dci dd))
-          ((fx< rem-from-end c0) (values i (fx- (fx- c0 1) rem-from-end)))
-          (t (let ((r1 (fx- rem-from-end c0)))
-               (if (fx< r1 c1) (values (fx- i 1) (fx- (fx- c1 1) r1))
-                 (let ((r2 (fx- r1 c1)))
-                   (if (fx< r2 c2) (values (fx- i 2) (fx- (fx- c2 1) r2))
-                     (values (fx- i 3) (fx- (fx- c3 1) (fx- r2 c2))))))))))
+      (let* ((c0 (i32-vec-ref v i)) (c1 (i32-vec-ref v (fx- i 1))) (c2 (i32-vec-ref v (fx- i 2))) (c3 (i32-vec-ref v (fx- i 3)))
+             (s4 (fx+ (fx+ (fx+ c0 c1) (fx+ c2 c3)) (if (and (fx<= dci i) (fx> dci (fx- i 4))) dd 0))))
+        (if (fx>= rem-from-end s4) (scan-vis-back v (fx- i 4) (fx- rem-from-end s4) dci dd)
+          (let ((d0 (if (fx= i dci) (fx+ c0 dd) c0)) (d1 (if (fx= (fx- i 1) dci) (fx+ c1 dd) c1))
+                (d2 (if (fx= (fx- i 2) dci) (fx+ c2 dd) c2)) (d3 (if (fx= (fx- i 3) dci) (fx+ c3 dd) c3)))
+            (cond ((fx< rem-from-end d0) (values i (fx- (fx- d0 1) rem-from-end)))
+                  ((fx< (fx- rem-from-end d0) d1) (values (fx- i 1) (fx- (fx- d1 1) (fx- rem-from-end d0))))
+                  ((fx< (fx- (fx- rem-from-end d0) d1) d2) (values (fx- i 2) (fx- (fx- d2 1) (fx- (fx- rem-from-end d0) d1))))
+                  (t (values (fx- i 3) (fx- (fx- d3 1) (fx- (fx- (fx- rem-from-end d0) d1) d2))))))))
       (let ((c (cv-at v i dci dd)))
-        (if (fx>= rem-from-end c) (scan-vis-back v (fx- i 1) (fx- rem-from-end c) dci dd)
-          (values i (fx- (fx- c 1) rem-from-end))))))
+        (if (fx>= rem-from-end c) (scan-vis-back v (fx- i 1) (fx- rem-from-end c) dci dd) (values i (fx- (fx- c 1) rem-from-end))))))
 
-  ;; SWAR 4-block-at-a-time scan over 32-byte chunk slice v[p..endp) (stops cleanly at p == endp!).
+  ;; SWAR 8-block / 4-block scan over 64-byte chunk slice v[p..endp) (parallel dual u32 SWAR halves loop iters!).
   (def- scan-cbvis-at ((v u8-vec) (p i64) (rem i64) (endp i64)) -> (values i64 i64)
     (cond
+      ((fx<= (fx+ p 8) endp)
+       (let* ((ps0 (fx* (u8-vec-u32-at v p) 16843009)) (s0 (fxand (fxshr ps0 24) 255))
+              (ps1 (fx* (u8-vec-u32-at v (fx+ p 4)) 16843009)) (s8 (fx+ s0 (fxand (fxshr ps1 24) 255))))
+         (if (fx>= rem s8) (scan-cbvis-at v (fx+ p 8) (fx- rem s8) endp)
+           (let* ((hi (fx>= rem s0)) (ps (if hi ps1 ps0)) (q (if hi (fx+ p 4) p)) (r (if hi (fx- rem s0) rem))
+                  (c0 (fxand ps 255)) (c01 (fxand (fxshr ps 8) 255)) (c012 (fxand (fxshr ps 16) 255)))
+             (cond ((fx< r c0) (values q r)) ((fx< r c01) (values (fx+ q 1) (fx- r c0)))
+                   ((fx< r c012) (values (fx+ q 2) (fx- r c01))) (t (values (fx+ q 3) (fx- r c012))))))))
       ((fx<= (fx+ p 4) endp)
-       (let* ((w (u8-vec-u32-at v p))
-              (ps (fx* w 16843009))
-              (s4 (fxand (fxshr ps 24) 255)))
-         (if (fx>= rem s4)
-           (scan-cbvis-at v (fx+ p 4) (fx- rem s4) endp)
-           (let ((c0 (fxand ps 255)))
-             (if (fx< rem c0) (values p rem)
-               (let ((c01 (fxand (fxshr ps 8) 255)))
-                 (if (fx< rem c01) (values (fx+ p 1) (fx- rem c0))
-                   (let ((c012 (fxand (fxshr ps 16) 255)))
-                     (if (fx< rem c012) (values (fx+ p 2) (fx- rem c01))
-                       (values (fx+ p 3) (fx- rem c012)))))))))))
+       (let* ((ps (fx* (u8-vec-u32-at v p) 16843009)) (s4 (fxand (fxshr ps 24) 255)))
+         (if (fx>= rem s4) (scan-cbvis-at v (fx+ p 4) (fx- rem s4) endp)
+           (let ((c0 (fxand ps 255)) (c01 (fxand (fxshr ps 8) 255)) (c012 (fxand (fxshr ps 16) 255)))
+             (cond ((fx< rem c0) (values p rem)) ((fx< rem c01) (values (fx+ p 1) (fx- rem c0)))
+                   ((fx< rem c012) (values (fx+ p 2) (fx- rem c01))) (t (values (fx+ p 3) (fx- rem c012))))))))
       ((fx>= p endp) (values p rem))
-      (t (let ((c (u8-vec-ref v p)))
-           (if (fx>= rem c) (scan-cbvis-at v (fx+ p 1) (fx- rem c) endp) (values p rem))))))
+      (t (let ((c (u8-vec-ref v p))) (if (fx>= rem c) (scan-cbvis-at v (fx+ p 1) (fx- rem c) endp) (values p rem))))))
 
   ;; Returns 4-value (values packed-pos b m cv32) where packed-pos = (ser:24<<29)|(ci:17<<12)|(bi:6<<6)|off:6.
   (def- vis-pos ((d RgaText) (i i64)) -> (values i64 u8-vec i64 (? u8-vec))
@@ -1158,16 +1151,11 @@
   ;; Non-inlined affine bufs update after a batch split (keeps hot batch-loop-2rep compact in L1I!).
   (def- batch-split-bufs ((bufs (!vec u8-vec)) (so BSplitOut) (ser i64) (ser1 i64)) -> (!vec u8-vec)
     (if (fx< ser 0) (batch-split-bufs bufs so 0 ser1)
-      (let ((nser (fx+ ser1 1)))
-        (vec-set (vec-set (if (fx<= nser (vec-len bufs)) bufs (bufs-grow-for bufs nser))
-                   ser (bsplitout-p0 so)) ser1 (bsplitout-p1 so)))))
+      (let ((nser (fx+ ser1 1))) (vec-set (vec-set (if (fx<= nser (vec-len bufs)) bufs (bufs-grow-for bufs nser)) ser (bsplitout-p0 so)) ser1 (bsplitout-p1 so)))))
 
   ;; Crisp 1x stride-8 compact 8B/elem scan (414 B, hoists at >= 8 elems -> zero 4x BCE prologue overhead!).
   (def- scan-id-c8-fast ((b u8-vec) (id24 i64) (p i64) (endp i64)) -> i64
-    (cond
-      ((fx>= p endp) -1)
-      ((fx= (fxand (u8-vec-u32-at b p) 16777215) id24) p)
-      (t (scan-id-c8-fast b id24 (fx+ p 8) endp))))
+    (cond ((fx>= p endp) -1) ((fx= (fxand (u8-vec-u32-at b p) 16777215) id24) p) (t (scan-id-c8-fast b id24 (fx+ p 8) endp))))
 
   ;; Non-inlined cold batch split computation returning BSplitOut so batch-loop-2rep self-tail-calls in O(1) Wasm32 stack!
   (def- batch-split-exec ((ctx BatchCtx2) (bmeta &i64-vec) (biw i64) (b u8-vec) (m i64) (ser i64) (ser1 i64)
@@ -1237,6 +1225,15 @@
                                         (fx+ oi 2) (i64-vec-ref sd (fx+ 128 posB)))))
                   (merge-plan-loop sd rA rB bA bB sumA posA remA rlA wA npB nrB (fx+ lB (fx- k 1)) nwB o1 (fx+ oi 3)))))))))))
 
+  ;; Non-inlined cold first-block initializer for empty doc inside batch-loop-2rep (keeps hot loop compact in L1I!).
+  (def- batch-empty-go ((ctx BatchCtx2) (plan i64-vec) (pr i64) (bufs (!vec u8-vec)) (bmeta !i64-vec) (bwt !u8-vec) (w0 i64) (idx i64) (l i64)) -> (res/Result RgaText str)
+    (if (fx< l 0) (batch-empty-go ctx plan pr bufs bmeta bwt w0 idx 0)
+      (let* ((k (fxand (fxshr w0 22) 15)) (rsb (i64-vec-ref plan (fx+ idx 1))) (bi-wt (fxand rsb 127))
+             (cell (batch-empty-block (fxshr rsb 27) (fxand (fxshr rsb 7) 1048575) l k (i64-vec-ref plan (fx+ idx 2)))))
+        (batch-loop-2rep (batchctx2-with-cs ctx (vec (i32-vec-make 1 0))) plan (fx+ pr 131075) (vec-set bufs 0 (car cell))
+          (i64-vec-set bmeta 0 (cdr cell)) (u8-vec-set (u8-vec-make 192 0) 0 k) (i64-vec-make 64 0)
+          (fill-u32-hints bwt (fxshl bi-wt 2) (fxshl (fx+ bi-wt k) 2) 1)))))
+
   ;; Ultra-slim 8-param affine batch loop with direct typed `plan` param (1w del, 3w ins; zero sdata L1D pressure!).
   ;; pr packs: nbp:23 << 17 | ndel_vis:8 << 9 | idx:9 (idx starts at 1, del +1, ins +3; ndel_vis +512; nbp +131072).
   (def- batch-loop-2rep ((ctx BatchCtx2) (plan i64-vec) (pr i64) (bufs (!vec u8-vec)) (bmeta !i64-vec)
@@ -1255,12 +1252,7 @@
                            (fxor (fxshl dsl 24) ds) wbl))))))
           (cond
             ((fx= wv -1) (batch-fallback ctx))
-            ((and (not is-del) (fx= (fxshr pr 17) 0))
-             (let* ((k (fxand (fxshr w0 22) 15)) (rsb (i64-vec-ref plan (fx+ idx 1))) (bi-wt (fxand rsb 127))
-                    (cell (batch-empty-block (fxshr rsb 27) (fxand (fxshr rsb 7) 1048575) l k (i64-vec-ref plan (fx+ idx 2)))))
-               (batch-loop-2rep (batchctx2-with-cs ctx (vec (i32-vec-make 1 0))) plan (fx+ pr 131075)
-                 (vec-set bufs 0 (car cell)) (i64-vec-set bmeta 0 (cdr cell)) (u8-vec-set (u8-vec-make 192 0) 0 k)
-                 (i64-vec-make 64 0) (fill-u32-hints bwt (fxshl bi-wt 2) (fxshl (fx+ bi-wt k) 2) 1))))
+            ((and (not is-del) (fx= (fxshr pr 17) 0)) (batch-empty-go ctx plan pr bufs bmeta bwt w0 idx l))
             (t
              (bind ((qser i64) (qoff i64) (qlam i64) (qb u8-vec))
                (if (fx= wv -2)
@@ -1430,6 +1422,13 @@
                                        ((and (fx= n 3) (fx< (fxor (byte t0 0) (fxor (byte t0 1) (byte t0 2))) 128))
                                         (fxor 13510798882111488
                                           (fxor (byte t0 0) (fxor (fxshl (byte t0 1) 7) (fxshl (byte t0 2) 14)))))
+                                       ((and (fx= n 5) (fx>= (byte t0 0) 240) (fx<= (byte t0 0) 244) (fx< (byte t0 4) 128))
+                                        (let ((b0 (byte t0 0)) (b1 (byte t0 1)) (b2 (byte t0 2)) (b3 (byte t0 3)))
+                                          (if (and (fx= (fxand b1 192) 128) (fx= (fxand b2 192) 128) (fx= (fxand b3 192) 128)
+                                                   (not (and (fx= b0 240) (fx< b1 144))) (not (and (fx= b0 244) (fx> b1 143))))
+                                            (fxor 9007199254740992 (fxor (fxshl (byte t0 4) 21)
+                                              (fxor (fxshl (fxand b0 7) 18) (fxor (fxshl (fxand b1 63) 12) (fxor (fxshl (fxand b2 63) 6) (fxand b3 63))))))
+                                            -1)))
                                        (t (utf8-pack6-i64 t0 n)))))
                             (if (fx< kpk 0)
                               (rga-apply-ops-seq (scctx-d sc) (scctx-orig sc))
