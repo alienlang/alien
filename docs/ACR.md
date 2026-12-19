@@ -505,36 +505,36 @@ Within-round paired ratios (**median ratio, wins/11**):
 
 The [concurrency runner](../bench/acr/conc_bench/run_conc_bench.sh) checks all 252 samples across seven rounds (`W=4`). The six arms and shared HTTP client inherit the same 16-CPU mask. The [results JSON](../bench/acr/conc_bench/results.json) stores one elapsed-time median run per cell.
 
-- **Ping-pong:** **50.83 ns/hop** (**2.96x** Go).
-- **1,000-actor ring:** **107.33 ns/hop** (**1.70x** Go).
-- **50,000-actor fan-out:** **31.55 ms** wall time (**2.84x** Go).
-- **Fan-out memory:** **0.64 KiB/actor** (**4.34x** less peak RSS than Go).
-- **Actor churn:** **0.41 µs/actor** (**1.48x** Node.js by elapsed time).
-- **HTTP/1.1 keep-alive (`http_ka`):** **479,934.7 req/s** (**1.12x** Rust `std`, **2.72x** Go, near-tie `-0.1%` vs C `epoll` `480,427.4`).
-- **HTTP/1.1 unique request IDs (`http_ka_varied`):** **480,995.9 req/s** (**1.12x** Rust `std`, **2.77x** Go, within `-2.4%` of C `epoll` `492,970.1`).
+- **Ping-pong:** **53.05 ns/hop** (**2.96x** Go).
+- **1,000-actor ring:** **97.87 ns/hop** (**1.87x** Go).
+- **50,000-actor fan-out:** **38.48 ms** wall time (**2.77x** Go).
+- **Fan-out memory:** **0.64 KiB/actor** (**4.38x** less peak RSS than Go).
+- **Actor churn:** **0.41 µs/actor** (**1.67x** Node.js by elapsed time).
+- **HTTP/1.1 keep-alive (`http_ka`):** **519,449.8 req/s** (**#1**: **1.17x** C `epoll` `442,804.9`, **1.30x** Rust `std` `400,703.9`, **2.97x** Go `174,729.4`).
+- **HTTP/1.1 unique request IDs (`http_ka_varied`):** **480,604.8 req/s** (narrow `+2.7%` / `1.03x` median lead over C `epoll` `468,027.1`; **1.19x** Rust `std` `403,911.1`, **2.73x** Go `176,330.6`; single median sample stored per cell).
 
 ### Protocol and actor scale benchmark
 
 The [protocol scorecard](../bench/acr/proto_bench/README.md) records **155 checksum-verified samples** across ten default workloads and 31 implemented cells with zero failures or skips (default `epoll` backend):
 
-- **HTTPS keep-alive:** **335,306.84 req/s** (**1.73x** Go), p99 **358.46 us** (**4.35x** lower than Go).
-- **HTTPS server peak RSS:** **13,340 KiB** (**-17.9%** lower than Go's **16,248 KiB**).
-- **Fresh TLS 1.3 handshakes:** **5,764.56 req/s** (**1.36x** Go), **11,848 KiB** peak RSS (**-20.3%** lower than Go).
-- **TLS 1.3 resumption (`https-psk`):** **8,142.26 req/s** (**1.58x** Go `5,155.71 req/s`, **7.55x** Node.js), p99 **714.46 us** (**2.02x** lower than Go), **11,952 KiB** peak RSS (**-20.6%** lower than Go `15,044 KiB`). Rates include native client overhead.
-- **gRPC over TLS:** **169,749.06 calls/s** (**1.72x** Go), **11,496 KiB** peak RSS (**-27.1%** lower than Go).
-- **gRPC over h2c:** **197,301.15 calls/s** (**2.27x** Go), **11,584 KiB** peak RSS (**-23.3%** lower than Go).
-- **Raft consensus (in-process):** **139,206.96 commits/s** (**1.49x** Go `93,409.31`, **1.55x** Erlang `89,721.17`) at **5,224 KiB** peak RSS (**2.84x** less than Go `14,820 KiB`, **12.2x** less than Erlang `63,752 KiB`).
+- **HTTPS keep-alive:** **342,627.78 req/s** (**1.66x** Go), p99 **361.18 us** (**3.80x** lower than Go).
+- **HTTPS server peak RSS:** **13,328 KiB** (**-17.6%** lower than Go's **16,184 KiB**).
+- **Fresh TLS 1.3 handshakes:** **5,500.79 req/s** (**1.33x** Go), **12,624 KiB** peak RSS (**-15.2%** lower than Go).
+- **TLS 1.3 resumption (`https-psk`):** **7,603.21 req/s** (**1.58x** Go `4,801.06 req/s`, **7.15x** Node.js), p99 **768.24 us** (**2.06x** lower than Go), **12,328 KiB** peak RSS (**-16.5%** lower than Go `14,764 KiB`). Rates include native client overhead.
+- **gRPC over TLS:** **166,707.14 calls/s** (**1.75x** Go), **11,612 KiB** peak RSS (**-27.6%** lower than Go).
+- **gRPC over h2c:** **212,718.31 calls/s** (**2.40x** Go), **11,784 KiB** peak RSS (**-23.2%** lower than Go).
+- **Raft consensus (in-process):** **135,967.91 commits/s** (**1.43x** Go `94,872.99`, **1.61x** Erlang `84,541.94`) at **5,280 KiB** peak RSS (**2.78x** less than Go `14,664 KiB`, **12.1x** less than Erlang `63,760 KiB`).
 - **Actor scale, total wall time vs Node.js:**
-  - **100k:** **98.78 ms** (**1.72x** faster than Node.js, **1.62x** Go).
-  - **250k:** **205.14 ms** (**1.89x** faster than Node.js, **2.05x** Go).
-  - **500k:** **381.78 ms** (**2.05x** faster than Node.js, **2.11x** Go).
+  - **100k:** **93.28 ms** (**1.86x** faster than Node.js, **1.70x** Go).
+  - **250k:** **207.31 ms** (**1.89x** faster than Node.js, **2.04x** Go).
+  - **500k:** **399.69 ms** (**2.00x** faster than Node.js, **2.18x** Go).
 - **Actor scale, peak memory vs Node.js:**
-  - **100k:** **0.65 KiB/actor** (**3.42x** less than Node.js, **4.47x** Go).
-  - **250k:** **0.62 KiB/actor** (**2.87x** less than Node.js, **4.64x** Go).
+  - **100k:** **0.66 KiB/actor** (**3.40x** less than Node.js, **4.45x** Go).
+  - **250k:** **0.62 KiB/actor** (**2.87x** less than Node.js, **4.65x** Go).
   - **500k:** **0.57 KiB/actor** (**2.45x** less than Node.js, **5.04x** Go).
 - **HTTP/3 loopback (Alien-only, unranked):**
-  - **30,193.54 GETs/s**.
-  - **9,204.57** 8 KiB echoes/s.
+  - **30,589.48 GETs/s**.
+  - **9,331.39** 8 KiB echoes/s.
 
 The shared TLS client offers hybrid `X25519MLKEM768` and `X25519` shares (HTTPS/gRPC probes negotiate ChaCha20-Poly1305 on Alien/Go and AES-256-GCM on Node.js); these are stack-default results rather than cipher-matched ablations.
 
