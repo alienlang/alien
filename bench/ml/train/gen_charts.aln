@@ -1,0 +1,203 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/train/gen_charts.aln -- Deterministic Light/Dark mobile SVG chart generator
+;;; for AlienTrain-GPU dual-arch results (bench/ml/train/results_h100.json & results.json).
+;;; Generates 4 width="390" publication-grade SVG cards under docs/assets/bench/:
+;;;   - ml-train-h100-{light,dark}.svg
+;;;   - ml-train-a100-{light,dark}.svg
+;;; Usage: ./build/alien-run --lib-dir lib bench/ml/train/gen_charts.aln [--root <dir>] [--check]
+
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+
+;; Extract a numeric field from a decoded JSON map as f64.
+(def- jnum ((m (map str any)) (k str) (d f64)) -> f64
+  (let ((v (get m k)))
+    (j/jget-f64 m k d)))
+
+;; Parse optional --root <dir> and --check flags.
+(def- parse-args ((args (list str)) (root str) (chk bool)) -> (list any)
+  (cond
+    ((null args) (list root chk))
+    ((and (equal (car args) "--root") (pairp (cdr args)))
+     (parse-args (cdr (cdr args)) (car (cdr args)) chk))
+    ((equal (car args) "--check")
+     (parse-args (cdr args) root t))
+    (t (error (cat "train gen_charts: unknown arg: " (car args))))))
+
+;; Escape XML special characters for SVG text nodes.
+(def- xml-esc ((x str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all x "&" "&amp;") "<" "&lt;") ">" "&gt;"))
+
+;; Format a non-negative integer with thousands commas.
+(def- fmt-int-commas ((n i64)) -> str
+  (let* ((raw (str n))
+         (len-r (len raw)))
+    (if (fx<= len-r 3)
+      raw
+      (cat (fmt-int-commas (fx/ n 1000)) ","
+           (let ((rem (fxmod n 1000)))
+             (cond ((fx< rem 10) (cat "00" (str rem)))
+                   ((fx< rem 100) (cat "0" (str rem)))
+                   (t (str rem))))))))
+
+;; Format f64 to fixed 2 or 3 decimal places.
+(def- fmt-dec ((val f64) (digits i64)) -> str
+  (let* ((sc
+           (cond
+             ((fx= digits 3) 1000)
+             ((fx= digits 2) 100)
+             (t 10)))
+         (scale
+           (cond
+             ((fx= digits 3) 1000.0)
+             ((fx= digits 2) 100.0)
+             (t 10.0)))
+         (n (int (f64+ (f64* val scale) 0.5)))
+         (whole (fx/ n sc))
+         (frac (fxmod n sc)))
+    (cond
+      ((fx= digits 1) (cat (str whole) "." (str frac)))
+      ((fx= digits 2) (cat (str whole) "." (if (fx< frac 10) (cat "0" (str frac)) (str frac))))
+      (t (cat (str whole) "."
+              (cond ((fx< frac 10) (cat "00" (str frac)))
+                    ((fx< frac 100) (cat "0" (str frac)))
+                    (t (str frac))))))))
+
+;; Compute bar pixel width scaled against vmax within [12, 184].
+(def- bar-w ((v f64) (vmax f64)) -> i64
+  (if (not (f64> vmax 0.0))
+    16
+    (let ((w (int (f64+ (f64* (f64/ v vmax) 184.0) 0.5))))
+      (cond ((fx< w 12) 12) ((fx> w 184) 184) (t w)))))
+
+;; Palette for Light/Dark GitHub SVG embeds.
+(def- theme-pal ((dark bool)) -> (list str)
+  (if dark
+    (list "#0d1117" "#30363d" "#f0f6fc" "#8b949e" "#21262d" "#3fb950" "#58a6ff" "#1f3d2b" "#56d364" "#2d2210" "#e3b341")
+    (list "#ffffff" "#d0d7de" "#1f2328" "#59636e" "#eaeef2" "#1a7f37" "#0969da" "#dafbe1" "#116329" "#fff8c5" "#7d4e00")))
+
+;; Read a median f64 from a workload metric object or bare number.
+(def- metric-med ((m any)) -> f64
+  (cond
+    ((mapp m) (jnum m "median" 0.0))
+    ((f64p m) m)
+    ((integerp m) (f64 m))
+    (t 0.0)))
+
+;; Render one 2-bar Alien vs PyTorch throughput comparison panel.
+(def- render-wl ((y i64) (title str) (sub str) (al-tok f64) (pt-tok f64) (sp f64) (pal (list str))) -> str
+  (let* ((fg (nth 2 pal)) (mut (nth 3 pal)) (trk (nth 4 pal))
+         (g (nth 5 pal)) (bl (nth 6 pal))
+         (win (not (f64< sp 1.0)))
+         (pbg (if win (nth 7 pal) (nth 9 pal)))
+         (pfg (if win (nth 8 pal) (nth 10 pal)))
+         (vmax (if (f64> al-tok pt-tok) al-tok pt-tok))
+         (wa (bar-w al-tok vmax))
+         (wb (bar-w pt-tok vmax))
+         (badge (cat (fmt-dec sp 3) "x"))
+         (al-s (cat (fmt-int-commas (int (f64+ al-tok 0.5))) " tok/s"))
+         (pt-s (cat (fmt-int-commas (int (f64+ pt-tok 0.5))) " tok/s")))
+    (cat
+      "  <text x=\"16\" y=\"" (str y) "\" class=\"s\" fill=\"" fg "\">" (xml-esc title) "</text>\n"
+      "  <text x=\"16\" y=\"" (str (fx+ y 12)) "\" class=\"n\" fill=\"" mut "\">" (xml-esc sub) "</text>\n"
+      "  <rect x=\"308\" y=\"" (str (fx- y 10)) "\" width=\"66\" height=\"16\" rx=\"8\" fill=\"" pbg "\"/>\n"
+      "  <text x=\"341\" y=\"" (str (fx+ y 1)) "\" text-anchor=\"middle\" class=\"p\" fill=\"" pfg "\">" badge "</text>\n"
+      "  <text x=\"16\" y=\"" (str (fx+ y 28)) "\" class=\"l\" fill=\"" fg "\">AlienTrain</text>\n"
+      "  <rect x=\"84\" y=\"" (str (fx+ y 18)) "\" width=\"184\" height=\"12\" rx=\"3\" fill=\"" trk "\"/>\n"
+      "  <rect x=\"84\" y=\"" (str (fx+ y 18)) "\" width=\"" (str wa) "\" height=\"12\" rx=\"3\" fill=\"" g "\"/>\n"
+      "  <text x=\"374\" y=\"" (str (fx+ y 28)) "\" text-anchor=\"end\" class=\"v\" fill=\"" g "\">" al-s "</text>\n"
+      "  <text x=\"16\" y=\"" (str (fx+ y 45)) "\" class=\"l\" fill=\"" mut "\">PyTorch TC</text>\n"
+      "  <rect x=\"84\" y=\"" (str (fx+ y 35)) "\" width=\"184\" height=\"12\" rx=\"3\" fill=\"" trk "\"/>\n"
+      "  <rect x=\"84\" y=\"" (str (fx+ y 35)) "\" width=\"" (str wb) "\" height=\"12\" rx=\"3\" fill=\"" bl "\"/>\n"
+      "  <text x=\"374\" y=\"" (str (fx+ y 45)) "\" text-anchor=\"end\" class=\"v\" fill=\"" mut "\">" pt-s "</text>\n")))
+
+;; Build one complete 5-workload AlienTrain-GPU SVG card from parsed JSON.
+(def- build-card ((doc (map str any)) (title str) (subtitle str) (footer str) (dark bool)) -> str
+  (let* ((pal (theme-pal dark))
+         (bg (nth 0 pal)) (bd (nth 1 pal)) (fg (nth 2 pal)) (mut (nth 3 pal))
+         (wls (get doc "workloads"))
+         (specs (list
+                  (list "W1_1B_none" "W1: 1B Pretrain (no ckpt)" 68)
+                  (list "W1_1B_full" "W1: 1B Pretrain (full ckpt)" 132)
+                  (list "W2_3B_full" "W2: 3B Pretrain (full ckpt)" 196)
+                  (list "W3_8B_lora" "W3: 8B LoRA Fine-Tune" 260)
+                  (list "W4_8B_grpo" "W4: 8B GRPO RL Step" 324)))
+         (body (build-panels wls specs pal "")))
+    (cat
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 390 400\" width=\"390\" height=\"400\" role=\"img\" aria-label=\"" (xml-esc title) "\">\n"
+      "  <style>\n"
+      "    .t{font:700 13.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .sub{font:400 10px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .s{font:600 11px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .l{font:500 10.5px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "    .v{font:600 10px ui-monospace,SFMono-Regular,Menlo,monospace}\n"
+      "    .p{font:700 9.5px ui-monospace,SFMono-Regular,Menlo,monospace}\n"
+      "    .n{font:400 9.2px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif}\n"
+      "  </style>\n"
+      "  <rect x=\"0.5\" y=\"0.5\" width=\"389\" height=\"399\" rx=\"10\" fill=\"" bg "\" stroke=\"" bd "\"/>\n"
+      "  <text x=\"16\" y=\"24\" class=\"t\" fill=\"" fg "\">" (xml-esc title) "</text>\n"
+      "  <text x=\"16\" y=\"39\" class=\"sub\" fill=\"" mut "\">" (xml-esc subtitle) "</text>\n"
+      "  <line x1=\"16\" y1=\"48\" x2=\"374\" y2=\"48\" stroke=\"" bd "\" stroke-width=\"1\"/>\n"
+      body
+      "  <text x=\"16\" y=\"388\" class=\"n\" fill=\"" mut "\">" (xml-esc footer) "</text>\n"
+      "</svg>\n")))
+
+;; Render all 5 workload panels sequentially.
+(def- build-panels ((wls (map str any)) (specs (list (list any))) (pal (list str)) (acc str)) -> str
+  (if (null specs)
+    acc
+    (let* ((sp (car specs))
+           (key (nth 0 sp)) (lbl (nth 1 sp)) (y (nth 2 sp))
+           (w (get wls key))
+           (al (get w "alien")) (pt (get w "pytorch_chunked_compiled"))
+           (al-tok (metric-med (get al "tok_per_s")))
+           (pt-tok (metric-med (get pt "tok_per_s")))
+           (spd (let ((s0 (get w "speedup_pooled_median")))
+                  (if (or (numberp s0) (mapp s0)) (metric-med s0) (f64/ al-tok pt-tok))))
+           (al-c (metric-med (get al "cold_start_s")))
+           (pt-c (metric-med (get pt "cold_start_clean_s")))
+           (cold-x (if (f64> al-c 0.0) (f64/ pt-c al-c) 0.0))
+           (al-v (metric-med (get al "driver_delta_gib")))
+           (pt-v (let ((nv (get pt "nvml_peak_gib")))
+                   (if (and (not (null nv)) (f64> (metric-med nv) 0.0))
+                     (metric-med nv)
+                     (metric-med (get pt "reserved_gib")))))
+           (dv (f64- al-v pt-v))
+           (vstr (if (f64< dv 0.0)
+                   (cat "-" (fmt-dec (f64- 0.0 dv) 2) " GiB VRAM")
+                   (cat "+" (fmt-dec dv 2) " GiB VRAM")))
+           (sub (cat "Cold start " (fmt-dec cold-x 1) "x faster  |  " vstr)))
+      (build-panels wls (cdr specs) pal (cat acc (render-wl y lbl sub al-tok pt-tok spd pal))))))
+
+;; Write or drift-check one generated SVG file.
+(def- emit-one ((path str) (content str) (chk bool)) -> i64 (!fs !fs-ro !try)
+  (cond
+    (chk
+     (if (and (sh/file-p path) (equal (read-file path) content))
+       0
+       (error (cat "stale AlienTrain-GPU SVG: " path " (run bench/ml/train/gen_charts.aln)"))))
+    ((sh/write-atomic path content 420) 0)
+    (t (error (cat "failed to write " path)))))
+
+;; Main entrypoint: load both JSONs and generate or check all 4 SVGs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let* ((pa (parse-args (cdr (sys-argv)) "." nil))
+         (root (nth 0 pa)) (chk (nth 1 pa))
+         (r-h100 (j/decode (read-file (sh/path-join root "bench/ml/train/results_h100.json"))))
+         (r-a100 (j/decode (read-file (sh/path-join root "bench/ml/train/results.json"))))
+         (d-h100 (if (car r-h100) (cdr r-h100) (error "parse h100 failed")))
+         (d-a100 (if (car r-a100) (cdr r-a100) (error "parse a100 failed")))
+         (out-dir (sh/path-join root "docs/assets/bench"))
+         (h-title "AlienTrain-GPU H100 (sm_90a): 5/5 #1 vs PyTorch")
+         (h-sub "BF16+FP32 master, ABBA/BAAB vs PyTorch 2.17 + torch.compile (higher = better)")
+         (h-foot "Source: bench/ml/train/results_h100.json | 63/63 Lean 4 proofs | 92/92 0-spill kernels")
+         (a-title "AlienTrain-GPU A100 (sm_80): Training & RL vs PyTorch")
+         (a-sub "BF16+FP32 master, ABBA/BAAB vs PyTorch 2.16 + torch.compile (higher = better)")
+         (a-foot "Source: bench/ml/train/results.json | up to 62.7x faster cold start & -14.91 GiB VRAM"))
+    (emit-one (sh/path-join out-dir "ml-train-h100-light.svg") (build-card d-h100 h-title h-sub h-foot nil) chk)
+    (emit-one (sh/path-join out-dir "ml-train-h100-dark.svg") (build-card d-h100 h-title h-sub h-foot t) chk)
+    (emit-one (sh/path-join out-dir "ml-train-a100-light.svg") (build-card d-a100 a-title a-sub a-foot nil) chk)
+    (emit-one (sh/path-join out-dir "ml-train-a100-dark.svg") (build-card d-a100 a-title a-sub a-foot t) chk)
+    (print (if chk "[OK] all 4 AlienTrain-GPU SVG charts are up to date" "[OK] wrote 4 AlienTrain-GPU SVG charts"))
+    0))
